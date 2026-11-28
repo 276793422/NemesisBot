@@ -295,3 +295,79 @@ fn test_init_error_debug() {
     let debug = format!("{:?}", e);
     assert!(debug.contains("Failed"));
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261129-021 回归锁：panic 的 init fn 必须降级为 InitError::Failed
+// 上抛，不得因 JoinError 被吞而 Ok(()) 假成功
+// ---------------------------------------------------------------------------
+
+/// 声明返回 Result、实际恒 panic 的辅助（panic! 的 `!` 合法协变到 Result，
+/// 编译器无 unreachable 警告）。
+fn panicking_init() -> Result<(), String> {
+    panic!("init exploded")
+}
+
+/// blocking 版（spawn_blocking 线程上 panic）。
+fn panicking_init_blocking() -> Result<(), String> {
+    panic!("blocking init exploded")
+}
+
+#[tokio::test]
+async fn test_parallel_init_panic_reported_not_swallowed() {
+    let inits: Vec<
+        Box<dyn FnOnce() -> futures::future::BoxFuture<'static, Result<(), String>> + Send>,
+    > = vec![
+        Box::new(|| Box::pin(async { Ok(()) })),
+        Box::new(|| Box::pin(async { panicking_init() })),
+    ];
+    let result = parallel_init(inits).await;
+    let err = result.expect_err("panic 的 init 必须报 Failed，不得 Ok 假成功");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("panicked"),
+        "失败信息必须点明 panic，得到: {}",
+        msg
+    );
+    assert!(
+        msg.contains("init exploded"),
+        "panic payload 必须保留可定位，得到: {}",
+        msg
+    );
+}
+
+#[tokio::test]
+async fn test_parallel_init_blocking_panic_reported_not_swallowed() {
+    let inits: Vec<Box<dyn FnOnce() -> Result<(), String> + Send>> =
+        vec![Box::new(|| Ok(())), Box::new(panicking_init_blocking)];
+    let result = parallel_init_blocking(inits).await;
+    let err = result.expect_err("panic 的 blocking init 必须报 Failed，不得 Ok 假成功");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("panicked"),
+        "失败信息必须点明 panic，得到: {}",
+        msg
+    );
+    assert!(
+        msg.contains("blocking init exploded"),
+        "panic payload 必须保留可定位，得到: {}",
+        msg
+    );
+}
+
+#[tokio::test]
+async fn test_parallel_init_explicit_err_takes_precedence_over_panic() {
+    // 显式 Err 优先于 panic 降级（裁决顺序契约）
+    let inits: Vec<
+        Box<dyn FnOnce() -> futures::future::BoxFuture<'static, Result<(), String>> + Send>,
+    > = vec![
+        Box::new(|| Box::pin(async { Err("explicit failure".to_string()) })),
+        Box::new(|| Box::pin(async { panicking_init() })),
+    ];
+    let err = parallel_init(inits).await.expect_err("应有错误");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("explicit failure"),
+        "显式 Err 必须优先上报，得到: {}",
+        msg
+    );
+}
