@@ -278,6 +278,8 @@ pub fn append_path_snippet_at(profile: &Path) -> Result<bool> {
         }
     };
     let local_bin = local_bin_path()?;
+    // needs_path_append 契约（BUG-20261129-019）：传完整二进制路径，函数
+    // 自取父目录与 PATH 条目（目录）比对。
     if !content::needs_path_append(
         &std::env::var("PATH").unwrap_or_default(),
         &existing,
