@@ -183,7 +183,10 @@ async fn run_process(
     Ok(RunOutput {
         success: status.success(),
         exit_code: status.code(),
-        output_tail: tail_string(&String::from_utf8_lossy(&combined), 4096),
+        output_tail: tail_string(
+            &nemesis_utils::child_decode::decode_child_output(&combined),
+            4096,
+        ),
     })
 }
 

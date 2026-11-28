@@ -640,8 +640,8 @@ impl NodeExecutor for ScriptNodeExecutor {
             .await
             .map_err(|e| format!("failed to execute script: {}", e))?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let stdout = nemesis_utils::child_decode::decode_child_output(&output.stdout).to_string();
+        let stderr = nemesis_utils::child_decode::decode_child_output(&output.stderr).to_string();
         let exit_code = output.status.code().unwrap_or(-1) as i64;
 
         Ok(script_output_node_result(

@@ -163,7 +163,7 @@ impl ChildProcess {
     /// 排水职责已上移到 spawn_child 的专用线程，诊断面改为读快照。
     pub fn stderr_snapshot(&self) -> String {
         let tail = self.stderr_tail.lock().unwrap_or_else(|p| p.into_inner());
-        String::from_utf8_lossy(&tail).into_owned()
+        nemesis_utils::child_decode::decode_child_output(&tail)
     }
 
     /// Terminate the process (graceful then forced).

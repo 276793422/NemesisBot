@@ -183,7 +183,7 @@ pub fn delete_box_contents(start_exe: &Path, box_name: &str) -> Result<()> {
         bail!(
             "delete_sandbox failed (status {}): {}",
             out.status,
-            String::from_utf8_lossy(&out.stderr)
+            nemesis_utils::child_decode::decode_child_output(&out.stderr)
         );
     }
     Ok(())

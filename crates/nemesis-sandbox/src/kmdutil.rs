@@ -70,8 +70,8 @@ pub fn run(mut cmd: Command, tolerant: bool) -> Result<()> {
     let output = cmd
         .output()
         .with_context(|| format!("spawn {}", format_command(&cmd)))?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = nemesis_utils::child_decode::decode_child_output(&output.stderr);
+    let stdout = nemesis_utils::child_decode::decode_child_output(&output.stdout);
     if !output.status.success() {
         let msg = format!(
             "kmdutil failed (status {}): cmd={}; stderr={stderr}; stdout={stdout}",
@@ -142,7 +142,7 @@ fn reg_add_sz(key: &str, value: &str, data: &str) -> Result<()> {
     if !out.status.success() {
         anyhow::bail!(
             "reg add {key}\\{value} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            nemesis_utils::child_decode::decode_child_output(&out.stderr)
         );
     }
     Ok(())
@@ -166,7 +166,7 @@ fn reg_add_dword(key: &str, value: &str, data: &str) -> Result<()> {
     if !out.status.success() {
         anyhow::bail!(
             "reg add {key}\\{value} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            nemesis_utils::child_decode::decode_child_output(&out.stderr)
         );
     }
     Ok(())

@@ -88,7 +88,7 @@ pub async fn create_overlay(
         return Err(format!(
             "qemu-img create 退出码非 0（{}）：{}",
             out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            nemesis_utils::child_decode::decode_child_output(&out.stderr).trim()
         ));
     }
     Ok(())

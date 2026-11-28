@@ -648,10 +648,11 @@ $results | ConvertTo-Json -Compress
             .map_err(|_| "PowerShell execution timed out".to_string())?
             .map_err(|e| format!("failed to execute PowerShell: {}", e))?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stdout = nemesis_utils::child_decode::decode_child_output(&output.stdout).to_string();
 
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            let stderr =
+                nemesis_utils::child_decode::decode_child_output(&output.stderr).to_string();
             let mut err_detail = format!("PowerShell exited with status {}", output.status);
             if !stderr.is_empty() {
                 err_detail.push_str(&format!("\nSTDERR: {}", stderr));

@@ -589,7 +589,7 @@ pub fn stdio_txn_raw(
     let _ = stderr_done_rx.recv_timeout(std::time::Duration::from_secs(5));
     let stderr_tail = stderr_buf
         .lock()
-        .map(|g| String::from_utf8_lossy(&g).into_owned())
+        .map(|g| nemesis_utils::child_decode::decode_child_output(&g))
         .unwrap_or_default();
     let _ = stderr_reader; // 完成臂已结束；超时臂 detach（自持句柄自收）
 

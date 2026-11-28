@@ -177,7 +177,9 @@ fn find_system_7z() -> Option<PathBuf> {
     crate::suppress_console(&mut c);
     if let Ok(out) = c.output()
         && out.status.success()
-        && let Some(line) = String::from_utf8_lossy(&out.stdout).lines().next()
+        && let Some(line) = nemesis_utils::child_decode::decode_child_output(&out.stdout)
+            .lines()
+            .next()
     {
         let p = PathBuf::from(line.trim());
         if p.exists() {
@@ -209,8 +211,8 @@ pub fn extract(installer: &Path, runtime_dir: &Path, seven_zip: &Path) -> Result
         .output()
         .with_context(|| format!("spawn 7z at {}", seven_zip.display()))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = nemesis_utils::child_decode::decode_child_output(&output.stderr);
+        let stdout = nemesis_utils::child_decode::decode_child_output(&output.stdout);
         bail!(
             "7z extraction failed (status {}): stderr={stderr}; stdout={stdout}",
             output.status

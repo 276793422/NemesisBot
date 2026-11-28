@@ -79,7 +79,7 @@ async fn run_cli_subcmd(home: &std::path::Path, cmd: &str) -> Result<(), String>
     .map_err(|_| format!("nemesisbot sandbox {cmd} timed out (5min)"))?
     .map_err(|e| format!("spawn nemesisbot sandbox {cmd}: {e}"))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = nemesis_utils::child_decode::decode_child_output(&output.stderr);
         return Err(format!(
             "nemesisbot sandbox {cmd} failed (status {}): {}",
             output.status,
@@ -961,7 +961,7 @@ impl SandboxHandler {
             .map_err(|_| "selftest child timed out (30s)".to_string())?
             .map_err(|e| format!("spawn selftest child: {e}"))?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout = nemesis_utils::child_decode::decode_child_output(&output.stdout);
         // Reverse-scan for the first PARSEABLE line: wrapper backends (bwrap
         // 等) may print trailing noise after the child's JSON verdict line.
         let verdict = stdout
@@ -1006,7 +1006,7 @@ impl SandboxHandler {
                 Ok(Some(serde_json::Value::Object(o)))
             }
             None => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stderr = nemesis_utils::child_decode::decode_child_output(&output.stderr);
                 let mut o = obj.clone();
                 o.insert("probe_ok".into(), serde_json::Value::Bool(false));
                 o.insert(
