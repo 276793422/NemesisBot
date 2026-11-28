@@ -1027,16 +1027,14 @@ impl GatewayCtx {
         {
             let bus_for_cron = bus.clone();
             let router_for_cron = conv_router.clone();
-            // autopilot 分支捕获（board store + 集群槽位）。
+            // autopilot 分支捕获（board store + moderator 槽 + home）。
             #[cfg(feature = "board")]
             let store_for_ap = board_store.clone();
-            #[cfg(all(feature = "board", feature = "cluster"))]
-            let slot_for_ap = autopilot_cluster_slot.clone();
             // 全自动流转：auto_plan 的 moderator 槽（board_moderator_loop 在
             // 本闭包装配前创建、agent_loop 建成后 set——同 OnceLock 模式）。
-            #[cfg(all(feature = "board", feature = "cluster"))]
+            #[cfg(feature = "board")]
             let mod_slot_for_ap = board_moderator_loop.clone();
-            #[cfg(all(feature = "board", feature = "cluster"))]
+            #[cfg(feature = "board")]
             let home_for_ap = home.clone();
             // F-：急停中 autopilot 定时触发诚实跳过（与手动 autopilot.run
             // 同一面；释放后下个周期自然恢复）。
@@ -1080,25 +1078,22 @@ impl GatewayCtx {
                                     .to_string(),
                             );
                         }
-                        #[cfg(feature = "cluster")]
-                        {
-                            // auto_plan 上下文在触发时现构（槽引用 + home + 集群；
-                            // hub 传 None——闭包装配早于 web server，SSE 诚实降级）。
-                            let ap_ctx = nemesis_web::handlers::board::AutoPlanContext {
-                                moderator_slot: mod_slot_for_ap.clone(),
-                                home: home_for_ap.clone(),
-                                hub: None,
-                                cluster: slot_for_ap.get().cloned(),
-                            };
-                            return fire_board_autopilot(
-                                &job.name,
-                                store_for_ap.as_ref(),
-                                slot_for_ap.get(),
-                                Some(&ap_ctx),
-                            );
-                        }
-                        #[cfg(not(feature = "cluster"))]
-                        return fire_board_autopilot(&job.name, store_for_ap.as_ref());
+                        // auto_plan 上下文在触发时现构（moderator 槽引用 +
+                        // home；hub 传 None——闭包装配早于 web server，SSE
+                        // 诚实降级）。④-g 单臂统一：集群不再直配本闭包——
+                        // 派发走 fire_board_autopilot 内部 owning_backend_
+                        // for_remote，发链走 post_agent S3 装配闭包（从
+                        // autopilot_cluster_slot 现场取值，late-fill 生效）。
+                        let ap_ctx = nemesis_web::handlers::board::AutoPlanContext {
+                            moderator_slot: mod_slot_for_ap.clone(),
+                            home: home_for_ap.clone(),
+                            hub: None,
+                        };
+                        return fire_board_autopilot(
+                            &job.name,
+                            store_for_ap.as_ref(),
+                            Some(&ap_ctx),
+                        );
                     }
                     // 记忆 dreaming sweep job（名 `memory-dreaming:sweep`）→
                     // 全量条目 6 信号打分 + LLM 决策 + 宿主产出，不走消息总线。

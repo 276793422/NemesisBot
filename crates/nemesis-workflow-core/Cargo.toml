@@ -1,0 +1,21 @@
+[package]
+name = "nemesis-workflow-core"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+parking_lot = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true }
+nemesis-board = { workspace = true }
+nemesis-config = { workspace = true }
+nemesis-prompts = { workspace = true }
+nemesis-taskstore = { workspace = true }
+nemesis-utils = { workspace = true }
+uuid = { workspace = true }
+
+[lints]
+workspace = true

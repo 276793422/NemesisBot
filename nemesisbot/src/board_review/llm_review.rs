@@ -169,28 +169,10 @@ pub(super) async fn run_review_llm(
     Err(format!("评审输出连续 3 轮无法解析：{last_err}"))
 }
 
-/// agent 引擎系统终态文本判定（run_loop.rs / recovery.rs / tool_batch.rs /
-/// turn_guard.rs 的 Done 文本）：急停 / 取消 / 轮次预算暂停 / LLM hook 拦截 /
-/// 退化输出放弃。评审链拿这类文本当模型输出是污染源（压测①），回灌重试
-/// 只会放大——检测到直接诚实失败。特征串均为引擎独有措辞，评审 JSON 正常
-/// 内容不可能逐字命中；「已取消」引擎产出恒为整串，用整串比对避免理由段
-/// 偶含同词的误伤。
-///
-/// A起对交付写入路径开放（pub(crate)）：
-/// `write_back_board_dispatch`（board_dispatch.rs）在落库终态判定前用本
-/// 谓词守卫——系统暂停/取消文本不是 worker 汇报，不得当交付收货。
-pub(crate) fn is_system_terminal_text(raw: &str) -> bool {
-    if raw.trim() == "已取消" {
-        return true;
-    }
-    const MARKERS: [&str; 4] = [
-        "(E-STOP)",                             // 急停三形态（任务/LLM 调用/工具调用）
-        "轮工具调用后暂停，已完成的工作已保存", // max_turns 暂停（预算/非预算两分支）
-        "HOOK BLOCKED",                         // LLM hook 拦截终局
-        "模型多次未给出有效答复",               // turn_guard 退化输出 GiveUp
-    ];
-    MARKERS.iter().any(|m| raw.contains(m))
-}
+/// agent 引擎系统终态文本判定——本体已下沉 `nemesis_board::report`
+/// （B1.5 回灌漏斗收编：写回交付守卫与评审防污染双侧公共词汇，单一
+/// 真相源落 nemesis-board）。此处 re-export 保全既有消费路径。
+pub(crate) use nemesis_board::report::is_system_terminal_text;
 
 /// 多检查员面板并发上限（/：N 路评审同时最多 4 路在飞，多余排队）。
 pub(super) const PANEL_CONCURRENCY: usize = 4;

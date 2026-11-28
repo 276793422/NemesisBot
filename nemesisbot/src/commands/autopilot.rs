@@ -322,21 +322,18 @@ pub fn run(action: AutopilotAction, local: bool) -> Result<()> {
             // 重复装配保留首份；未装 = 影子只留看板评论不留本地文件）。
             {
                 let ws = common::workspace_path(&common::resolve_home(local));
-                nemesis_web::handlers::board::install_handoff_workspace(ws);
+                nemesis_workflow_core::funnel::install_handoff_workspace(ws);
             }
+            // ④-g 统一签名（单臂，两编译形态字节同形）：CLI 进程无集群
+            // 连接 → 恒 None backend 闭包（目标规则由 fire_autopilot 前置闸
+            // 明确拒绝「集群未运行」）；auto_plan 需 moderator/事件上下文，
+            // 同样诚实降级（None）。
             let out = {
-                #[cfg(feature = "cluster")]
-                {
-                    // CLI 进程无集群连接：目标规则由 fire_autopilot 明确拒绝；
-                    // auto_plan 需 moderator/事件上下文，同样诚实降级（None）。
-                    nemesis_web::handlers::board::fire_autopilot(&store, None, &ap, &actor, None)
-                        .map_err(err)?
-                }
-                #[cfg(not(feature = "cluster"))]
-                {
-                    nemesis_web::handlers::board::fire_autopilot(&store, &ap, &actor)
-                        .map_err(err)?
-                }
+                let backend_of = |_: &str| {
+                    None::<std::sync::Arc<dyn nemesis_workflow_core::backend::ExecutionBackend>>
+                };
+                nemesis_web::handlers::board::fire_autopilot(&store, &backend_of, &ap, &actor, None)
+                    .map_err(err)?
             };
             println!(
                 "已触发：建单 {}",

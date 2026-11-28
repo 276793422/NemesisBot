@@ -54,8 +54,10 @@ pub(crate) fn pick_redispatch_target(
     }
     let historical: std::collections::HashSet<&str> =
         dispatches.iter().map(|d| d.worker_id.as_str()).collect();
+    // B2.4 编排穿透收敛：候选投影（matcher 单一入口）+ 核心 rank pub API。
+    let candidates = nemesis_web::handlers::board::matcher_candidates(&deps.store, &deps.cluster);
     let ranked =
-        nemesis_web::handlers::board::rank_dispatch_candidates(&deps.store, &deps.cluster, issue);
+        nemesis_workflow_core::selector::rank_dispatch_candidates(&deps.store, &candidates, issue);
     let ranked = fingerprint_weighted_ranked(deps, issue, ranked);
     // （引入）：耗时估计次级重排——指纹
     // （成功率）先行，速度在成功率中性段内细分；正交信号按此序叠加。
@@ -102,8 +104,10 @@ pub(crate) fn pick_sweep_switch_target(
     issue: &nemesis_board::Issue,
     exclude_worker: &str,
 ) -> Option<String> {
+    // B2.4 编排穿透收敛：候选投影（matcher 单一入口）+ 核心 rank pub API。
+    let candidates = nemesis_web::handlers::board::matcher_candidates(&deps.store, &deps.cluster);
     let ranked =
-        nemesis_web::handlers::board::rank_dispatch_candidates(&deps.store, &deps.cluster, issue);
+        nemesis_workflow_core::selector::rank_dispatch_candidates(&deps.store, &candidates, issue);
     let ranked = fingerprint_weighted_ranked(deps, issue, ranked);
     let ranked = duration_weighted_ranked(&deps.store, issue, ranked);
     let picked = ranked.into_iter().find(|c| c != exclude_worker);
@@ -561,7 +565,7 @@ impl ReviewCtx {
 /// pub(crate)：board_replan.rs 重规划起草共用。
 pub(crate) fn spawn_watched<F>(
     store: Arc<nemesis_board::BoardStore>,
-    cluster: Arc<nemesis_cluster::cluster::Cluster>,
+    node_id: String,
     issue_id: Option<i64>,
     what: &'static str,
     fut: F,
@@ -581,7 +585,7 @@ pub(crate) fn spawn_watched<F>(
                 let _ = post_review_comment(
                     &store,
                     issue_id,
-                    &cluster,
+                    &node_id,
                     &format!(
                         "❌ {what}后台任务异常终止（内部错误 panic）：{short}——请人工检查或重试"
                     ),
@@ -593,8 +597,8 @@ pub(crate) fn spawn_watched<F>(
 
 pub(crate) fn spawn_board_review(deps: BoardReviewDeps, issue_id: i64) {
     let store = deps.store.clone();
-    let cluster = deps.cluster.clone();
-    spawn_watched(store, cluster, Some(issue_id), "评审", async move {
+    let node_id = deps.identity.node_id().to_string();
+    spawn_watched(store, node_id, Some(issue_id), "评审", async move {
         match review_issue(&deps, issue_id, ReviewCtx::first_stage()).await {
             Ok(outcome) if outcome => {}
             Ok(_) => {} // 跳过类结果已在 review_issue 内记日志
@@ -612,8 +616,8 @@ pub(super) const REVIEW_RETRY_DELAY_SECS: u64 = 60;
 /// 天然生效；ctx.retry 记账让重评再失败时预算判定继续累积。
 pub(super) fn spawn_review_retry(deps: BoardReviewDeps, issue_id: i64, attempt: u32) {
     let store = deps.store.clone();
-    let cluster = deps.cluster.clone();
-    spawn_watched(store, cluster, Some(issue_id), "评审重试", async move {
+    let node_id = deps.identity.node_id().to_string();
+    spawn_watched(store, node_id, Some(issue_id), "评审重试", async move {
         tokio::time::sleep(std::time::Duration::from_secs(REVIEW_RETRY_DELAY_SECS)).await;
         let ctx = ReviewCtx {
             allow_selfcheck: true,

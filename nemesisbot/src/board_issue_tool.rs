@@ -262,7 +262,7 @@ impl nemesis_agent::r#loop::Tool for BoardIssueTool {
                 let plan_id = format!("plan-{}", uuid::Uuid::new_v4());
                 // 同步 await（调用方决定阻塞）：agent 拿完整链结果向用户汇报，
                 // SSE 事件照发（hub 在手）。
-                let out = nemesis_web::handlers::board::execute_plan_chain(
+                let out = crate::board_plan_effect::execute_plan_chain(
                     &self.store,
                     self.cluster.clone(),
                     moderator,

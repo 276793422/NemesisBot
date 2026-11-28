@@ -40,6 +40,7 @@ fn deps_with_issue(dir_name: &str) -> (BoardReviewDeps, nemesis_board::Issue) {
         workspace: dir.clone(),
         home: dir,
         moderator_loop: Arc::new(parking_lot::RwLock::new(None)),
+        identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(cluster.clone())),
         cluster,
         estop: Arc::new(nemesis_agent::estop::EstopState::new()),
         estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),

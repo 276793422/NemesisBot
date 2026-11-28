@@ -23,8 +23,8 @@ use nemesis_board::assignment::{Actor, AssignmentType};
 use nemesis_board::models::{
     CommentType, IssueFilter, IssuePatch, IssueStatus, NewComment, NewIssue, ProjectPatch,
 };
-// 只被 cluster 门控的 sync/cascade 系函数使用（batch-3 SAN-06/08）。
-#[cfg(feature = "cluster")]
+// sync/cascade 系函数使用（batch-3 SAN-06/08）。B1.5 起 sync_parent_status/
+// sync_one_parent 解除 cfg（零 cfg 纪律：回灌接缝消费），导入随行解闸。
 use nemesis_board::store::DescendantEdges;
 use std::sync::Arc;
 
@@ -186,16 +186,12 @@ impl ModuleHandler for BoardHandler {
                 let total = issues.len();
                 // goal /：逐单附环节（issue_stage 统一定义）——前端
                 // 子单行环节徽标数据源；加法变更，旧前端兼容。
-                // 拆解运行期投影（cluster 编译时）：命中 RUNNING_PLANS
+                // 拆解运行期投影：命中 RUNNING_PLANS
                 // 的单附 `planning: {elapsed_secs, attempt, phase}`（纯展示叠
                 // 加，不改 issue 状态机——backlog 语义不变）。phase=
                 // planning（planner LLM 运行中）/ dispatching（auto_confirm
                 // 发车派发中——子单已可见，前端徽标应显示「发车中」）。
-                #[cfg(feature = "cluster")]
-                let planning_now: std::collections::HashMap<
-                    i64,
-                    (u64, u32, &'static str),
-                > = {
+                let planning_now: std::collections::HashMap<i64, (u64, u32, &'static str)> = {
                     let now = std::time::Instant::now();
                     RUNNING_PLANS
                         .lock()
@@ -237,7 +233,6 @@ impl ModuleHandler for BoardHandler {
                 // 一次快照，per-issue 只做 map 命中与一条 last_system_comment
                 // 查询（仅 in_progress 单，indexed）。
                 let handoffs = scan_live_handoffs();
-                #[cfg(feature = "cluster")]
                 let plan_ready = plan_ready_by_issue();
                 for issue in &issues {
                     let mut v =
@@ -285,7 +280,6 @@ impl ModuleHandler for BoardHandler {
                             );
                         }
                         // 中信号：拆解完成等确认发车（📋 计划待确认徽标数据源）。
-                        #[cfg(feature = "cluster")]
                         if let Some((plan_id, subs_count, age)) = plan_ready.get(&issue.id) {
                             obj.insert(
                                 "plan_ready".to_string(),
@@ -300,7 +294,6 @@ impl ModuleHandler for BoardHandler {
                         if issue_needs_attention(&store, issue) {
                             obj.insert("attention".to_string(), serde_json::json!(true));
                         }
-                        #[cfg(feature = "cluster")]
                         if let Some((elapsed, attempt, phase)) = planning_now.get(&issue.id) {
                             obj.insert(
                                 "planning".to_string(),
@@ -349,7 +342,6 @@ impl ModuleHandler for BoardHandler {
                 } else {
                     None
                 };
-                #[cfg(feature = "cluster")]
                 let plan_ready = plan_ready_by_issue().remove(&issue.id).map(
                     |(plan_id, subs_count, created_age_secs)| {
                         serde_json::json!({
@@ -359,8 +351,6 @@ impl ModuleHandler for BoardHandler {
                         })
                     },
                 );
-                #[cfg(not(feature = "cluster"))]
-                let plan_ready: Option<serde_json::Value> = None;
                 let attention = issue_needs_attention(&store, &issue);
                 // 在线节点清单（重派下拉数据源）：非本节点、在线者。非
                 // cluster 编译恒空（派发本就无从谈起）。
@@ -477,11 +467,17 @@ impl ModuleHandler for BoardHandler {
                 // 即指派 worker 时同样发车，否则「创建+选目标」永远静默
                 // 躺 backlog。失败不回滚创建（与 assign 路径同语义：⛔ 评论
                 // 留痕在钩子内）。派发推进了状态 → 响应重取反映 in_progress。
+                // ④-f 编排无条件在，只差 backend：cluster 形态用注册表+兜底，
+                // 非 cluster 形态 backend 恒 None → 派发波诚实停车（⛔ 留痕在钩子内）。
                 #[cfg(feature = "cluster")]
-                let dispatched =
-                    auto_dispatch_after_assign(&store, ctx.state.cluster.as_ref(), &issue, &actor);
+                let backend_of = |t: &str| {
+                    dispatch::resolve_remote_backend(t, ctx.state.cluster.as_ref(), &store)
+                };
                 #[cfg(not(feature = "cluster"))]
-                let dispatched = auto_dispatch_after_assign(&store, &issue, &actor);
+                let backend_of = |_: &str| {
+                    None::<std::sync::Arc<dyn nemesis_workflow_core::backend::ExecutionBackend>>
+                };
+                let dispatched = auto_dispatch_after_assign(&store, &backend_of, &issue, &actor);
                 if dispatched {
                     let issue = store.get_issue(issue.id)?;
                     out["issue"] = issue_to_view(&store, &issue)?;
@@ -515,11 +511,17 @@ impl ModuleHandler for BoardHandler {
                 // 自动派发接口（.5 预留，默认关；board.auto_dispatch=true
                 // 且指派给 worker 时触发）。触发后重取 issue，响应反映派发
                 // 推进的 in_progress 态。
+                // ④-f 编排无条件在，只差 backend：cluster 形态用注册表+兜底，
+                // 非 cluster 形态 backend 恒 None → 派发波诚实停车（⛔ 留痕在钩子内）。
                 #[cfg(feature = "cluster")]
-                let dispatched =
-                    auto_dispatch_after_assign(&store, ctx.state.cluster.as_ref(), &issue, &actor);
+                let backend_of = |t: &str| {
+                    dispatch::resolve_remote_backend(t, ctx.state.cluster.as_ref(), &store)
+                };
                 #[cfg(not(feature = "cluster"))]
-                let dispatched = auto_dispatch_after_assign(&store, &issue, &actor);
+                let backend_of = |_: &str| {
+                    None::<std::sync::Arc<dyn nemesis_workflow_core::backend::ExecutionBackend>>
+                };
+                let dispatched = auto_dispatch_after_assign(&store, &backend_of, &issue, &actor);
                 let issue = if dispatched {
                     store.get_issue(id)?
                 } else {
@@ -632,7 +634,10 @@ impl ModuleHandler for BoardHandler {
                     return Err("issue.draft_ac 需要 number（NB-N）或 id 之一".into());
                 };
                 let prompt = build_issue_ac_draft_prompt(&store, &issue)?;
-                let draft = run_ac_draft(&agent_loop, &prompt, None).await?;
+                // ④-d：LLM 调用经 S2 接缝回调 bot 效果层（run_ac_draft 已迁
+                // nemesisbot::board_plan_effect；None=主模型由 bot 侧闭包
+                // 形态固化——draft_ac 从不带覆盖模型）。
+                let draft = effect_seams::ac_draft_run(&agent_loop, &prompt).await?;
                 tracing::info!(
                     "[Board] issue.draft_ac issue={} by {}/{}（{} 字草稿回前端预填）",
                     issue.number,
@@ -811,35 +816,34 @@ impl ModuleHandler for BoardHandler {
                     .ok_or("missing field: id")?;
                 let ap = store.get_autopilot(id)?;
                 let out = {
+                    // ④-g：编排无条件在，只差 backend。auto_plan 上下文
+                    // WSAPI 有现成 moderator/事件上下文——直接共享 AppState
+                    // 的动态解析槽（槽空 = agent 未运行，auto_plan 走诚实
+                    // 降级；agent 重启后自动跟随，BUG-20261108-012：此前
+                    // 本地 OnceLock 快照一次，重启后打死旧 loop）。集群
+                    // 引用不再随上下文 travels——bot 侧 S3 闭包持 autopilot
+                    // 集群槽句柄在发车时刻现读。
+                    let auto_plan_ctx = AutoPlanContext {
+                        moderator_slot: ctx.state.agent_loop.clone(),
+                        home: ctx
+                            .home
+                            .clone()
+                            .map(std::path::PathBuf::from)
+                            .unwrap_or_default(),
+                        hub: Some(ctx.state.event_hub.clone()),
+                    };
+                    // ④-f 同款接缝：cluster 形态用注册表+临时兜底，
+                    // 非 cluster 形态 backend 恒 None → target 非空的规则
+                    // 建单前诚实拒绝（⛔ 不留半成品）。
                     #[cfg(feature = "cluster")]
-                    {
-                        // WSAPI 有现成 moderator/事件上下文——直接共享
-                        // AppState 的动态解析槽（槽空 = agent 未运行，
-                        // auto_plan 走诚实降级；agent 重启后自动跟随，
-                        // BUG-20261108-012：此前本地 OnceLock 快照一次，
-                        // 重启后打死旧 loop）。
-                        let auto_plan_ctx = AutoPlanContext {
-                            moderator_slot: ctx.state.agent_loop.clone(),
-                            home: ctx
-                                .home
-                                .clone()
-                                .map(std::path::PathBuf::from)
-                                .unwrap_or_default(),
-                            hub: Some(ctx.state.event_hub.clone()),
-                            cluster: ctx.state.cluster.clone(),
-                        };
-                        fire_autopilot(
-                            &store,
-                            ctx.state.cluster.as_ref(),
-                            &ap,
-                            &actor,
-                            Some(&auto_plan_ctx),
-                        )?
-                    }
+                    let backend_of = |t: &str| {
+                        dispatch::resolve_remote_backend(t, ctx.state.cluster.as_ref(), &store)
+                    };
                     #[cfg(not(feature = "cluster"))]
-                    {
-                        fire_autopilot(&store, &ap, &actor)?
-                    }
+                    let backend_of = |_: &str| {
+                        None::<std::sync::Arc<dyn nemesis_workflow_core::backend::ExecutionBackend>>
+                    };
+                    fire_autopilot(&store, &backend_of, &ap, &actor, Some(&auto_plan_ctx))?
                 };
                 Ok(Some(out))
             }
@@ -994,18 +998,34 @@ impl ModuleHandler for BoardHandler {
                 {
                     return Err("⛔ 急停（E-STOP）生效中：恢复发车被拒绝（先释放急停）".to_string());
                 }
-                // as_ref 借用而非 clone：feature 关时字段退化为 Option<>（Copy），
-                // `.clone()` 会撞 clippy clone_on_copy（裁剪构建 clippy -p 现实告警）；
-                // 两个 cfg 臂的 project_resume 形参（&Arc<Cluster> / &）都恰好收借用。
-                let cluster = ctx
+                // ④-g：编排无条件在，只差 backend。cluster 形态候选池 =
+                // 在线快照 ∪ 授予标签（matcher_candidates 单一入口）+
+                // 注册表→临时兜底执行面；非 cluster 形态候选池空 + 恒 None
+                // backend → 无匹配候选诚实停车（预览/失败行附明细），
+                // 「集群未运行」Err 桩退役。
+                #[cfg(feature = "cluster")]
+                let c = ctx
                     .state
                     .cluster
                     .as_ref()
                     .ok_or("集群未运行，无法恢复派发")?;
+                #[cfg(feature = "cluster")]
+                let candidates = dispatch::matcher_candidates(&store, c);
+                #[cfg(not(feature = "cluster"))]
+                let candidates = std::vec::Vec::<nemesis_board::PeerCandidate>::new();
+                // 非 move 闭包借 c/store（两者存活至调用点；move 会把 Arc
+                // store 吃进闭包，随后 &store 借用即 E0382）。
+                #[cfg(feature = "cluster")]
+                let backend_of = |t: &str| dispatch::resolve_remote_backend(t, Some(c), &store);
+                #[cfg(not(feature = "cluster"))]
+                let backend_of = |_: &str| {
+                    None::<std::sync::Arc<dyn nemesis_workflow_core::backend::ExecutionBackend>>
+                };
                 let board_cfg = live_board_config();
                 let out = project_resume(
                     &store,
-                    cluster,
+                    &candidates,
+                    &backend_of,
                     board_cfg.as_ref(),
                     project_id,
                     dry_run,
@@ -1536,23 +1556,22 @@ impl ModuleHandler for BoardHandler {
             // U-B（无人值守）：端点不可用封存观测 + 手动放行。
             // status = 状态机快照 + 待续做中断档案清单（不 load 内容）。
             "unavailable.status" => {
-                let mut snap = super::board_unavailable::snapshot_json();
+                let mut snap = unavailable::snapshot_json();
                 if let Some(ws) = handoff_workspace_root().map(|p| p.as_path()) {
-                    let pending: Vec<String> =
-                        super::board_unavailable::read_pending_interruptions(ws)
-                            .iter()
-                            .filter_map(|d| {
-                                d.get("issue")
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string())
-                            })
-                            .collect();
+                    let pending: Vec<String> = unavailable::read_pending_interruptions(ws)
+                        .iter()
+                        .filter_map(|d| {
+                            d.get("issue")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                        })
+                        .collect();
                     snap["pending_interruptions"] = serde_json::json!(pending);
                 }
                 Ok(Some(snap))
             }
             "unavailable.release" => {
-                let was = super::board_unavailable::manual_release();
+                let was = unavailable::manual_release();
                 tracing::info!(
                     "[Board] board.unavailable.release by {}/{} (was_frozen={was})",
                     actor.kind,
@@ -1668,6 +1687,7 @@ fn board_config_set(
             "auto_review" => board.auto_review = need_bool(value)?,
             "auto_accept" => board.auto_accept = need_bool(value)?,
             "auto_close_parent" => board.auto_close_parent = need_bool(value)?,
+            "allow_local_dispatch" => board.allow_local_dispatch = need_bool(value)?,
             "unlimited_mode" => {
                 let v = need_bool(value)?;
                 // 矛盾态硬拒（关闭方向）：autonomy=autonomous
@@ -1975,7 +1995,7 @@ fn board_config_set(
             _ => {
                 return Err(format!(
                     "未知或不允许的 board 配置键：{key}（允许：auto_review / auto_accept / \
-                 auto_close_parent / unlimited_mode / autonomy / conflict_auto_resolve / dispatch_fallback / \
+                 auto_close_parent / allow_local_dispatch / unlimited_mode / autonomy / conflict_auto_resolve / dispatch_fallback / \
                  dispatch_fallback_target / fingerprint_weighting / \
                  max_redispatch / dispatch_timeout_secs / worker_max_inflight / \
                  worker.tool_trim.enabled / \
@@ -2102,19 +2122,76 @@ mod l23_tests;
 #[cfg(test)]
 mod touchpoint_tests;
 
+// B1.6 全流程自证：FakeBackend（内存假执行体）驱动拆解→派发→回灌→
+// 评审三态→收口全链（cluster=None 全程 = 编排核心不硬持集群的活证）。
+#[cfg(all(test, feature = "cluster"))]
+mod fake_flow_tests;
+
 // 机械拆分：按域分文件。纯代码搬家，行为零变更；
 // 各子模块项经 pub use 保持原 handlers::board:路径不变。
 mod cascade;
 mod dispatch;
 mod plan;
 mod views;
+// B1.5 结果回灌单一漏斗（四臂确定性面 + 回灌接缝 + 钩子槽收编面）。
+mod writeback;
+// estop 闸装配适配面（B2.2：槽区真相源迁 nemesis-workflow-core——④→funnel /
+// ⑦⑩→plan_chain / ⑧→touchpoints / ②→gates；本文件只剩 EstopState 适配器
+// + 安装签名 shim）。
+mod core_state;
+// U-B（无人值守）LLM 端点不可用本地封存数据面（原 handlers/board_unavailable
+// 整文件随迁 board 模块内——裁定表 ⑪ 入核心；恢复探针在 nemesisbot 侧，
+// 见 nemesisbot/src/board_unavailable.rs）。
+pub mod unavailable;
+// 集群执行面 backend（B1.3 套壳；整体挂 cluster 闸——外围真实环境件，
+// 与核心编排层的零 cfg 纪律分界见 nemesis-workflow-core backend 模块头）。
+#[cfg(feature = "cluster")]
+mod cluster_backend;
 
 // 触点漏斗单独 pub：nemesisbot 侧（P2 resume hook 装配 + gateway sweep
 // ticker）与 workbench handler 直达此模块（不复经 board::* 再导出——
 // 漏斗面是跨 crate 契约，不是 board handler 的别名面）。
 pub mod touchpoints;
 
+// web→bot 效果面接缝三槽（B2.3 ④-d）：效果面迁 nemesisbot::board_plan_effect
+// 后 WSAPI 薄壳臂的回调通道（gateway 装配期安装；槽空=诚实 Err）。单独
+// pub：bot post_agent 装配点直达（跨 crate 契约，同 touchpoints 纪律）。
+pub mod effect_seams;
+
 pub use cascade::*;
+#[cfg(feature = "cluster")]
+pub use cluster_backend::*;
+pub use core_state::*;
 pub use dispatch::*;
+// B2.2 下沉：执行面 trait/注册表/身份源已迁 nemesis-workflow-core
+// （backend + identity 模块）——本模块 pub use 再导出保持
+// handlers::board:: 路径稳定（web/bot 消费面 B2.4 才翻直连 import；
+// 注册表测试串行锁随迁解除 cfg，恒编译——生产装配路径零取锁面）。
+pub use nemesis_workflow_core::backend::*;
+pub use nemesis_workflow_core::identity::*;
+// B2.2 下沉（步②）：进程级槽区 + estop 探针闸 + plan 链运行态迁入核心——
+// 消费面（plan.rs / dispatch.rs / touchpoints / bot archive_ingest 等）经
+// 本模块再导出解析不变。gates 只择名再导出：install_board_estop 的
+// EstopState 签名 shim 留在 core_state（同名单以本模块 shim 为准）。
+pub use nemesis_workflow_core::funnel::*;
+pub use nemesis_workflow_core::gates::{
+    EstopProbe, board_estop_engaged, dispatch_gates, estop_dispatch_frozen, estop_frozen_error,
+};
+// B2.2 下沉（步③-b）：项目状态联动（core cascade，零集群类型纯效果面）。
+pub use nemesis_workflow_core::cascade::link_project_on_dispatch;
+// B2.2 下沉（步②）+ B2.3 ④-a 伴生件：进程级槽区 + plan 链运行态/消费
+// 内核迁入核心——消费面（plan.rs / tests / bot archive_ingest 等）经本模块
+// 再导出解析不变。**择名再导出**（gates 同款纪律）：plan_chain_cfg /
+// board_discussion_wait_secs 两件配置现读**刻意不在列**——本体已下沉 core，
+// plan.rs 保本地薄转发持有名字，若经本 glob 再导出会与 `pub use plan::*`
+// 再导出腿同名相撞（plan.rs `use super::*` 私有导入腿 + 本模块回再导出
+// 成环——ambiguous_glob_reexports 告警 / 裸名 E0603 的根因，实证）。
+pub use nemesis_workflow_core::plan_chain::{
+    PLAN_CACHE, PLAN_TTL, PlanPreview, RUNNING_PLANS, ReplanInflightGuard, RunningPlan,
+    RunningPlanGuard, claim_replan_inflight, consume_plan_preview, plan_ready_by_issue,
+    running_plans_snapshot,
+};
+pub use nemesis_workflow_core::touchpoints::*;
 pub use plan::*;
 pub use views::*;
+pub use writeback::*;

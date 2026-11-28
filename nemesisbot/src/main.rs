@@ -66,6 +66,12 @@ mod board_evidence_tool;
 /// execute_plan_chain 四入口统一定义）。
 #[cfg(all(feature = "board", feature = "cluster"))]
 mod board_issue_tool;
+/// 看板拆解链效果面（混源计划 B2.3 ④-d 自 web plan.rs 迁入：planner/AC
+/// 起草/规格蒸馏 LLM 调用 + 覆盖模型解析 + 编排主体 execute_plan_chain +
+/// spawn/恢复/续拆包装 + autopilot auto_plan 发车）。web WSAPI 臂经
+/// effect_seams 三槽回调本模块（gateway 装配期安装）。
+#[cfg(all(feature = "board", feature = "cluster"))]
+mod board_plan_effect;
 /// 重规划器编排（四类触发点挂接 + LLM 起草 + assisted
 /// 审批/autonomous 策略闸执行；建议≠授权；纯逻辑层在 nemesis_board::replan）。
 #[cfg(all(feature = "board", feature = "cluster"))]

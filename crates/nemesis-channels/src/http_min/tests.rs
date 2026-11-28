@@ -39,6 +39,21 @@ async fn connect_and_write(
     s
 }
 
+/// 客户端：写完全部分片后**半关闭写侧**（FIN = EOF 语义）并返回流。
+/// 不整体拆连接——Windows 高负载下整体 close 可能以 RST 形态送达服务端
+/// 读侧（`Err(Io(ConnectionReset))`），EOF 语义测试在全量批闸并行负载下
+/// 假红（2026-11-28 实录 2/3）。调用方持流至服务端断言完成后随作用域
+/// drop——服务端读窗口内连接永不整体拆除，abortive RST 路径不存在。
+async fn connect_write_halfclose(
+    addr: std::net::SocketAddr,
+    chunks: &[&[u8]],
+    gap: Duration,
+) -> TcpStream {
+    let mut s = connect_and_write(addr, chunks, gap).await;
+    s.shutdown().await.unwrap();
+    s
+}
+
 /// 组装带 CL 的最小请求字节。
 fn request_with_cl(body: &str, extra_headers: &str) -> Vec<u8> {
     format!(
@@ -118,7 +133,7 @@ async fn buffer_over_cap_without_cl() {
 async fn eof_before_headers() {
     let (addr, handle) = spawn_server(short_cfg()).await;
     let partial = b"POST /x HTTP/1.1\r\nHost: t\r\n".to_vec();
-    drop(connect_and_write(addr, &[&partial], Duration::ZERO).await);
+    let _client = connect_write_halfclose(addr, &[&partial], Duration::ZERO).await;
     match handle.await.unwrap() {
         Err(MinReadError::Eof) => {}
         other => panic!("应 Eof，实际 {other:?}"),
@@ -131,7 +146,7 @@ async fn cl_body_truncated_by_eof() {
     let (addr, handle) = spawn_server(short_cfg()).await;
     let head =
         b"POST /x HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\n\r\nonly-20-bytes--".to_vec();
-    drop(connect_and_write(addr, &[&head], Duration::ZERO).await);
+    let _client = connect_write_halfclose(addr, &[&head], Duration::ZERO).await;
     match handle.await.unwrap() {
         Err(MinReadError::Eof) => {}
         other => panic!("应 Eof，实际 {other:?}"),
@@ -143,7 +158,7 @@ async fn cl_body_truncated_by_eof() {
 async fn no_cl_eof_terminated_http10() {
     let (addr, handle) = spawn_server(short_cfg()).await;
     let req = b"POST /x HTTP/1.0\r\nHost: t\r\n\r\nbody-until-eof".to_vec();
-    drop(connect_and_write(addr, &[&req], Duration::ZERO).await);
+    let _client = connect_write_halfclose(addr, &[&req], Duration::ZERO).await;
     let got = handle.await.unwrap().expect("EOF 终止的无 CL 请求应成功");
     assert_eq!(got, req.to_vec());
 }

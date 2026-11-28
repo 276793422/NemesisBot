@@ -23,13 +23,15 @@
 //! max_turns 1）、传输失败即时 Err 不重试、系统终态文本不重试防污染、
 //! 解析失败回灌自纠 ≤2 次（共 3 轮）。
 
-use std::collections::HashSet;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
-use parking_lot::Mutex;
 use tracing::{info, warn};
 
 use crate::board_review::{BoardReviewDeps, is_system_terminal_text};
+// B1.5b ⑦ 接缝化：起草 in-flight 去重闸（REPLAN_INFLIGHT + guard + claim）
+// 物理迁 nemesis-workflow-core plan_chain（裁定 ⑦ 入核心，零 cfg）——
+// B2.4 起直连核心 import（不再经 handlers::board:: 再导出路径）。
+use nemesis_workflow_core::plan_chain::claim_replan_inflight;
 
 /// 策略闸拒绝的审计评论前缀（系统评论识别标记）：与建议评论同为
 /// 「重规划在声」标记——人工评论其后出现即接管（去重闸放行下一轮）。
@@ -113,32 +115,13 @@ fn proposal_state(
 }
 
 // ---------- 起草 in-flight 去重----------
-
-/// 起草中根单集合（进程内）。去重闸检查与建议落盘之间隔着分钟级 LLM
-/// 起草，评审 FAIL / sweep ticker / 收口评审等多触发源可在窗口内对同一
-/// 根单双过闸，各跑一次完整 LLM 后落两份重复建议（版本号同为 v1）。
-/// claim 在 root 解析后立刻占位（spawn 层只有 trigger_issue_id 拿不到
-/// root.id，必须放 draft 主体内），guard RAII 释放（`?` 早退路径覆盖）。
-static REPLAN_INFLIGHT: LazyLock<Mutex<HashSet<i64>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
-
-struct ReplanInflightGuard(i64);
-
-impl Drop for ReplanInflightGuard {
-    fn drop(&mut self) {
-        REPLAN_INFLIGHT.lock().remove(&self.0);
-    }
-}
-
-/// 尝试占位：插入成功返回 guard，已有在飞起草返回 None。
-fn claim_replan_inflight(root_id: i64) -> Option<ReplanInflightGuard> {
-    let mut g = REPLAN_INFLIGHT.lock();
-    if g.insert(root_id) {
-        Some(ReplanInflightGuard(root_id))
-    } else {
-        None
-    }
-}
+//
+// B1.5b ⑦ 接缝化：去重闸本体（REPLAN_INFLIGHT 静态槽 + ReplanInflightGuard
+// RAII + claim_replan_inflight）已迁 nemesis-web core_state（裁定 ⑦ 入
+// 核心，零 cfg）。claim 在 root 解析后立刻占位（spawn 层只有
+// trigger_issue_id 拿不到 root.id，必须放 draft 主体内），guard RAII
+// 释放（`?` 早退路径覆盖）——消费点 `claim_replan_inflight` 按名导入
+// 语义零变更。
 
 /// 触发点④ 候选扫描（sweep ticker 周期体检）：非终态单满足「直接子单
 /// 全终态 + 子单存在未裁决 unknown 批 + 最老批龄 ≥ timeout」→ 返回该单
@@ -354,10 +337,10 @@ pub(crate) fn spawn_replan_draft(
         return;
     }
     let store = deps.store.clone();
-    let cluster = deps.cluster.clone();
+    let node_id = deps.identity.node_id().to_string();
     crate::board_review::spawn_watched(
         store,
-        cluster,
+        node_id,
         Some(trigger_issue_id),
         "重规划起草",
         async move {
@@ -691,9 +674,17 @@ fn autonomous_execute(
     let mut added_ok = false;
     if add_count > 0 {
         let adds = nemesis_board::replan::replan_adds_as_planned(output);
+        // ④-f 候选池/执行面按 core 接缝构造（deps.cluster 非 Option，
+        // 恒构造全量候选 + 注册表归属 backend）。
+        let candidates = nemesis_workflow_core::selector::merge_granted_tags(
+            store,
+            nemesis_web::handlers::board::project_dispatch_candidates(&deps.cluster),
+        );
+        let backend_of = |t: &str| nemesis_workflow_core::backend::owning_backend_for_remote(t);
         match nemesis_web::handlers::board::confirm_plan(
             store,
-            Some(&deps.cluster),
+            &candidates,
+            &backend_of,
             root,
             adds,
             &actor,

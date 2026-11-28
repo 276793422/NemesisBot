@@ -2,77 +2,14 @@
 
 use super::*;
 
+/// issue → 看板视图 JSON：本体已下沉 core dispatch（B2.2 ③-c-1，store
+/// 纯读投影）——本转发保 `views::issue_to_view` / `super::` 路径与
+/// pub(super) 签名稳定（消费面含 board-only 形态，转发行不带 cfg）。
 pub(super) fn issue_to_view(
     store: &BoardStore,
     issue: &nemesis_board::Issue,
 ) -> Result<serde_json::Value, String> {
-    let comments = store.list_comments(issue.id)?;
-    let activity = store.list_activity(issue.id)?;
-    let subscribers = store.list_subscribers(issue.id)?;
-    // 依赖上游投影（用户需求：列表/详情可见「等 NB-x」徽标）：
-    // 每上游 {id, number, status}——前端渲染阻塞态（非 done = 等待）与
-    // 跳转文案。单数场景上游 ≤ 拆解上限，逐点查无感；FK 保证上游存在，
-    // 查询失败（防御性）降级 unknown 占位不炸视图。
-    let mut depends_on = Vec::new();
-    for dep_id in store.dependencies_of(issue.id)? {
-        let (number, status) = match store.get_issue(dep_id) {
-            Ok(up) => (up.number, up.status.as_str().to_string()),
-            Err(_) => ("?".to_string(), "unknown".to_string()),
-        };
-        depends_on.push(serde_json::json!({
-            "id": dep_id,
-            "number": number,
-            "status": status,
-        }));
-    }
-    let mut v = serde_json::to_value(issue).map_err(|e| format!("serialize issue: {e}"))?;
-    if let Some(obj) = v.as_object_mut() {
-        obj.insert(
-            "comments".to_string(),
-            serde_json::to_value(comments).unwrap_or_default(),
-        );
-        obj.insert(
-            "activity".to_string(),
-            serde_json::to_value(activity).unwrap_or_default(),
-        );
-        obj.insert(
-            "subscribers".to_string(),
-            serde_json::to_value(subscribers).unwrap_or_default(),
-        );
-        obj.insert("depends_on".to_string(), serde_json::json!(depends_on));
-        // 在途派发投影：撤回派发按钮的显示依据（有在途才显示）；
-        // None 不插键（前端 undefined falsy）。只投影撤回需要的最小面。
-        if let Some(d) = store.get_active_dispatch(issue.id)? {
-            obj.insert(
-                "active_dispatch".to_string(),
-                serde_json::json!({
-                    "task_id": d.task_id,
-                    "worker_id": d.worker_id,
-                    "state": d.state,
-                    "dispatched_at": d.dispatched_at,
-                }),
-            );
-        }
-        // 人工触点投影（P1 看板层轻徽标）：最近一条触点（含终态——超时
-        // 横条要能显示「已按默认动作收口」）。轻量面不含 payload/audit/
-        // human_input（重正文归工作台 workbench.get 单独取）；None 不插键
-        // （无触点单 = undefined falsy，存量单零感）。
-        if let Ok(Some(tp)) = store.get_latest_touchpoint_by_issue(issue.id) {
-            obj.insert(
-                "latest_touchpoint".to_string(),
-                serde_json::json!({
-                    "id": tp.id,
-                    "kind": tp.kind.as_str(),
-                    "status": tp.status.as_str(),
-                    "deadline_ms": tp.deadline_ms,
-                    "veto_rounds": tp.veto_rounds,
-                    "created_at": tp.created_at,
-                    "updated_at": tp.updated_at,
-                }),
-            );
-        }
-    }
-    Ok(v)
+    nemesis_workflow_core::dispatch::issue_to_view(store, issue)
 }
 
 pub(super) fn build_filter(data: &serde_json::Value) -> Result<IssueFilter, String> {

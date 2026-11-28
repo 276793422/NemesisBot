@@ -2417,9 +2417,15 @@ fn handle_claim(deps: &MasterBusDeps, env: &Envelope, from_node: &str) -> Envelo
     // 守卫式回滚（rollback_claim）：仅当 assignee 仍是本认领者时清空——
     // claim→dispatch 窗口内并发派发赢家（手动派发/补派抢先占用并回填
     // assignee）的指派不得被无条件清空踩掉（字段与事实脱节回归）。
-    if let Err(e) = nemesis_web::handlers::board::dispatch_issue_core(
-        &deps.store,
+    // B2.4 编排穿透收敛：执行面解析装配侧现求值，编排本体走核心 pub API。
+    let backend = nemesis_web::handlers::board::resolve_remote_backend(
+        from_node,
         Some(&deps.cluster),
+        &deps.store,
+    );
+    if let Err(e) = nemesis_workflow_core::dispatch::dispatch_issue_core(
+        &deps.store,
+        backend,
         issue.id,
         from_node,
         &actor,

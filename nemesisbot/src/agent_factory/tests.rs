@@ -2170,6 +2170,12 @@ fn anchor_root_contract_single_source() {
 
     // gateway 装配形态（agent_build.rs：canonical 显式写出）。
     let shared = base_shared(&home);
+    let cluster = Arc::new(nemesis_cluster::cluster::Cluster::new(ClusterConfig {
+        node_id: "n1".to_string(),
+        bind_address: "127.0.0.1:0".to_string(),
+        peers: Vec::new(),
+        node_name: String::new(),
+    }));
     let deps = crate::board_review::BoardReviewDeps {
         store: Arc::new(
             nemesis_board::BoardStore::open(&tmp.path().join("board.db"), "NB").unwrap(),
@@ -2178,12 +2184,8 @@ fn anchor_root_contract_single_source() {
         workspace: shared.workspace_dir(),
         home: home.clone(),
         moderator_loop: Arc::new(parking_lot::RwLock::new(None)),
-        cluster: Arc::new(nemesis_cluster::cluster::Cluster::new(ClusterConfig {
-            node_id: "n1".to_string(),
-            bind_address: "127.0.0.1:0".to_string(),
-            peers: Vec::new(),
-            node_name: String::new(),
-        })),
+        identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(cluster.clone())),
+        cluster,
         estop: Arc::new(nemesis_agent::estop::EstopState::new()),
         estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),
         selfcheck: crate::board_review::SelfcheckRegistry::new(),

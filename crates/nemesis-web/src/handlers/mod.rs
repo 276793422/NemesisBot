@@ -21,11 +21,6 @@ pub mod board;
 // c：交付账本 WSAPI（deliveries.list/by_run/get/confirm/
 // reject/patch；bridge 未装配时诚实报错——headless/独立 web 测试形态）。
 pub mod deliveries;
-// U-B（无人值守）：LLM 端点不可用本地封存——检测/封存/中断档案
-// 数据面 + WSAPI status/release（恢复探针在 nemesisbot 侧，见
-// nemesisbot/src/board_unavailable.rs）。
-#[cfg(feature = "board")]
-pub mod board_unavailable;
 // Swarm：看板资产下载端点（HTTP，非 WSAPI；token 即凭据）。
 #[cfg(feature = "board")]
 pub mod board_asset;

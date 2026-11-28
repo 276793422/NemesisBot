@@ -239,6 +239,7 @@ fn settle_deps_with_store(
         workspace: dir.clone(),
         home: dir,
         moderator_loop: Arc::new(parking_lot::RwLock::new(None)),
+        identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(cluster.clone())),
         cluster,
         estop: Arc::new(nemesis_agent::estop::EstopState::new()),
         estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -356,6 +357,9 @@ fn review_deps_ex(name: &str, seed_worker_nodes: bool) -> (BoardReviewDeps, std:
             workspace: workspace.clone(),
             home: dir,
             moderator_loop: Arc::new(parking_lot::RwLock::new(None)),
+            identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(
+                cluster.clone(),
+            )),
             cluster,
             estop: Arc::new(nemesis_agent::estop::EstopState::new()),
             estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -395,6 +399,7 @@ fn review_deps_ex(name: &str, seed_worker_nodes: bool) -> (BoardReviewDeps, std:
         workspace: workspace.clone(),
         home: dir,
         moderator_loop: Arc::new(parking_lot::RwLock::new(None)),
+        identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(cluster.clone())),
         cluster,
         estop: Arc::new(nemesis_agent::estop::EstopState::new()),
         estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -445,6 +450,7 @@ fn review_deps_taskdb(name: &str) -> (BoardReviewDeps, std::path::PathBuf) {
         workspace: workspace.clone(),
         home: dir,
         moderator_loop: Arc::new(parking_lot::RwLock::new(None)),
+        identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(cluster.clone())),
         cluster,
         estop: Arc::new(nemesis_agent::estop::EstopState::new()),
         estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -552,7 +558,13 @@ async fn anchor_fail_short_circuits_llm_and_redispatches() {
     assert_eq!(
         deps.store.get_issue(issue.id).unwrap().status,
         IssueStatus::InProgress,
-        "锚点 FAIL 语义 = ReviewVerdict::Fail，重派臂应发车"
+        "锚点 FAIL 语义 = ReviewVerdict::Fail，重派臂应发车（现场评论：{:?}）",
+        deps.store
+            .list_comments(issue.id)
+            .unwrap()
+            .iter()
+            .map(|c| &c.content)
+            .collect::<Vec<_>>()
     );
     assert_eq!(deps.store.list_dispatches(issue.id).unwrap().len(), 2);
 }
@@ -4155,19 +4167,21 @@ async fn summary_generation_failure_leaves_trace_and_keeps_completed() {
         })
         .unwrap();
 
+    let cluster = Arc::new(nemesis_cluster::cluster::Cluster::new(
+        nemesis_cluster::types::ClusterConfig {
+            node_id: "node-a".to_string(),
+            bind_address: "127.0.0.1:0".to_string(),
+            peers: vec![],
+            node_name: String::new(),
+        },
+    ));
     let deps = BoardReviewDeps {
         store: store.clone(),
         workspace: dir.clone(),
         home: dir.clone(),
         moderator_loop: Arc::new(parking_lot::RwLock::new(None)), // 空槽 = 主 agent 未就绪
-        cluster: Arc::new(nemesis_cluster::cluster::Cluster::new(
-            nemesis_cluster::types::ClusterConfig {
-                node_id: "node-a".to_string(),
-                bind_address: "127.0.0.1:0".to_string(),
-                peers: vec![],
-                node_name: String::new(),
-            },
-        )),
+        identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(cluster.clone())),
+        cluster,
         estop: Arc::new(nemesis_agent::estop::EstopState::new()),
         estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),
         selfcheck: SelfcheckRegistry::new(),
@@ -7237,7 +7251,7 @@ async fn degraded_delivery_cursor_survives_review_meta_comments() {
     post_review_comment(
         &deps.store,
         issue.id,
-        &deps.cluster,
+        deps.identity.node_id(),
         "⏳ 验收暂缓（board.review.selfcheck）：评审 agent 需要更多证据（测试模拟 NB-21 现场文本）",
     )
     .unwrap();
@@ -8793,6 +8807,9 @@ mod w5r2parent {
             workspace: workspace.clone(),
             home: dir.clone(),
             moderator_loop: Arc::new(parking_lot::RwLock::new(None)),
+            identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(
+                cluster.clone(),
+            )),
             cluster,
             estop: Arc::new(nemesis_agent::estop::EstopState::new()),
             estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -9236,6 +9253,7 @@ mod w5r2parent {
             home: deps.home.clone(),
             moderator_loop: Arc::new(parking_lot::RwLock::new(None)),
             cluster: deps.cluster.clone(),
+            identity: deps.identity.clone(),
             estop: Arc::new(nemesis_agent::estop::EstopState::new()),
             estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),
             selfcheck: SelfcheckRegistry::new(),
@@ -10697,19 +10715,67 @@ async fn fail_redispatch_to_self_uses_local_executor_not_cluster() {
     use nemesis_board::IssueStatus;
 
     struct RecordingExecutor(std::sync::Mutex<Vec<(String, i64)>>);
-    impl nemesis_web::handlers::board::LocalDispatchExecutor for RecordingExecutor {
+    impl nemesis_web::handlers::board::ExecutionBackend for RecordingExecutor {
+        fn id(&self) -> &str {
+            "local"
+        }
+
+        fn declares(&self) -> Vec<nemesis_web::handlers::board::BackendCandidate> {
+            vec![]
+        }
+
+        fn can_run(
+            &self,
+            req: &nemesis_web::handlers::board::DispatchRequest,
+        ) -> Result<bool, String> {
+            Ok(req.target.eq_ignore_ascii_case("self"))
+        }
+
+        fn max_inflight(&self, _node_id: &str) -> Option<u32> {
+            None
+        }
+
+        fn supports_file_anchor(&self, _node_id: &str) -> bool {
+            true
+        }
+
+        fn begin(
+            &self,
+            _req: &nemesis_web::handlers::board::DispatchRequest,
+        ) -> Result<String, String> {
+            Ok(format!("local-{}", uuid::Uuid::new_v4()))
+        }
+
         fn submit(
             &self,
-            req: nemesis_web::handlers::board::LocalDispatchRequest,
-        ) -> Result<(), String> {
-            self.0.lock().unwrap().push((req.task_id, req.issue_id));
+            task_id: &str,
+            req: nemesis_web::handlers::board::DispatchRequest,
+        ) -> Result<nemesis_web::handlers::board::BackendAdmission, String> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((task_id.to_string(), req.issue_id));
+            Ok(nemesis_web::handlers::board::BackendAdmission {
+                canonical_worker: "self".into(),
+                baseline_commit: None,
+            })
+        }
+
+        fn cancel(&self, _task_id: &str, _reason: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn status(&self) -> Result<(), String> {
             Ok(())
         }
     }
-    // OnceLock 进程级首装胜出：本测试是唯一装 stub 的测试，且 stub 只在
-    // target="self" 分臂被调（集群路径测试不受影响）。
+    // 注册表多槽 upsert（B1.2）：本测试是 nemesisbot 测试二进制内唯一装
+    // stub 的测试，且 stub 只在 target="self" 分臂被调（集群路径测试不受
+    // 影响）。
     let submits = std::sync::Arc::new(RecordingExecutor(Default::default()));
-    nemesis_web::handlers::board::install_local_dispatch_executor(submits.clone());
+    nemesis_web::handlers::board::register_execution_backend(
+        submits.clone() as std::sync::Arc<dyn nemesis_web::handlers::board::ExecutionBackend>
+    );
 
     // seed_worker_nodes=false = 集群注册表留空——旧行为（走 core）在此
     // 必报「未知节点：self」，与「本地执行器被调」互斥，定性零歧义。

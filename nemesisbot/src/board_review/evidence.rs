@@ -144,10 +144,10 @@ pub(super) fn store_experience(
 /// 旗标，此处只做装配兜底与验收执行。
 pub(crate) fn spawn_parent_review(deps: BoardReviewDeps, parent_id: i64) {
     let store = deps.store.clone();
-    let cluster = deps.cluster.clone();
+    let node_id = deps.identity.node_id().to_string();
     spawn_watched(
         store,
-        cluster,
+        node_id,
         Some(parent_id),
         "父单收口评审",
         async move {
@@ -730,9 +730,17 @@ pub(super) fn try_parent_remediation(
         required_capabilities: parent.required_capabilities.clone(),
         ..Default::default()
     })?;
-    let dispatched = match nemesis_web::handlers::board::dispatch_subissue_auto(
+    // B2.4 编排穿透收敛：候选投影（matcher 单一入口）+ 执行面解析 + 核心
+    // pub API（live_board_config / matcher_candidates 为 web 装配投影库）。
+    let candidates = nemesis_web::handlers::board::matcher_candidates(store, &deps.cluster);
+    let backend_of = |t: &str| {
+        nemesis_web::handlers::board::resolve_remote_backend(t, Some(&deps.cluster), store)
+    };
+    let dispatched = match nemesis_workflow_core::dispatch::dispatch_subissue_auto_core(
+        nemesis_web::handlers::board::live_board_config().as_ref(),
         store,
-        Some(&deps.cluster),
+        &candidates,
+        &backend_of,
         rem.id,
         &nemesis_board::Actor::system("board-review"),
         true,

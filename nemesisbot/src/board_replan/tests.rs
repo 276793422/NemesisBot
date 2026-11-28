@@ -38,6 +38,7 @@ fn replan_deps(name: &str) -> (BoardReviewDeps, std::path::PathBuf) {
         workspace,
         home: dir.clone(),
         moderator_loop: Arc::new(parking_lot::RwLock::new(None)),
+        identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(cluster.clone())),
         cluster,
         estop: Arc::new(nemesis_agent::estop::EstopState::new()),
         estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),

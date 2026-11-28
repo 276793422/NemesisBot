@@ -26,7 +26,12 @@ use std::time::Duration;
 use nemesis_bus::MessageBus;
 use nemesis_types::channel::{InboundMessage, OutboundMessage};
 
-use nemesis_web::handlers::board::{LocalDispatchExecutor, LocalDispatchRequest};
+// B2.4 编排穿透收敛：执行面 trait/注册表契约住 core backend 模块——
+// 直连 import（不再经 handlers::board:: 再导出路径）。
+use nemesis_workflow_core::backend::{
+    BackendAdmission, BackendCandidate, DispatchRequest, ExecutionBackend,
+    register_execution_backend,
+};
 
 /// 本地派发超时缺省（与 board.dispatch_timeout_secs 配置缺省一致）。
 const DEFAULT_TIMEOUT_SECS: u64 = 3600;
@@ -45,6 +50,9 @@ pub(crate) struct GatewayLocalExecutor {
     home: PathBuf,
     moderator_loop: Arc<parking_lot::RwLock<Option<Arc<nemesis_agent::r#loop::AgentLoop>>>>,
     cluster: Arc<nemesis_cluster::cluster::Cluster>,
+    /// 节点身份源（B1.4 拆出）：交付账本记账身份走它，编排层不直读
+    /// cluster。装配层注入（生产 = ClusterNodeIdentity(cluster)）。
+    identity: Arc<dyn nemesis_workflow_core::identity::NodeIdentity>,
     estop: Arc<nemesis_agent::estop::EstopState>,
     /// estop 冻结停车的 (种类, issue_id) 队列（与评审闭包共享同一份）。
     estop_parked: Arc<std::sync::Mutex<Vec<(crate::board_review::ParkedKind, i64)>>>,
@@ -78,6 +86,7 @@ impl GatewayLocalExecutor {
         home: PathBuf,
         moderator_loop: Arc<parking_lot::RwLock<Option<Arc<nemesis_agent::r#loop::AgentLoop>>>>,
         cluster: Arc<nemesis_cluster::cluster::Cluster>,
+        identity: Arc<dyn nemesis_workflow_core::identity::NodeIdentity>,
         estop: Arc<nemesis_agent::estop::EstopState>,
         estop_parked: Arc<std::sync::Mutex<Vec<(crate::board_review::ParkedKind, i64)>>>,
         selfcheck: crate::board_review::SelfcheckRegistry,
@@ -95,6 +104,7 @@ impl GatewayLocalExecutor {
             home,
             moderator_loop,
             cluster,
+            identity,
             estop,
             estop_parked,
             selfcheck,
@@ -150,7 +160,7 @@ impl GatewayLocalExecutor {
             );
             return;
         };
-        let node_id = self.cluster.node_id().to_string();
+        let node_id = self.identity.node_id().to_string();
         #[cfg(feature = "security")]
         let security_plugin = self
             .security_slot
@@ -206,6 +216,7 @@ impl GatewayLocalExecutor {
                     home: self.home.clone(),
                     moderator_loop: self.moderator_loop.clone(),
                     cluster: self.cluster.clone(),
+                    identity: self.identity.clone(),
                     estop: self.estop.clone(),
                     estop_parked: self.estop_parked.clone(),
                     selfcheck: self.selfcheck.clone(),
@@ -224,8 +235,23 @@ impl GatewayLocalExecutor {
             let actor = nemesis_board::Actor::system("board");
             let cluster = self.cluster.clone();
             tokio::spawn(async move {
+                // B2.4 编排穿透收敛：候选投影（matcher 单一入口）+ 执行面
+                // 解析 + 封存态现场求值（web 装配投影库现求值）后直调核心
+                // sweep pub API（web sweep 薄壳只余装配消费面豁免）。
+                let candidates = nemesis_web::handlers::board::matcher_candidates(&store, &cluster);
+                let backend_of = |t: &str| {
+                    nemesis_web::handlers::board::resolve_remote_backend(t, Some(&cluster), &store)
+                };
                 let (_cands, dispatched, failed) =
-                    nemesis_web::handlers::board::sweep_parked_dispatches(&store, &cluster, &actor);
+                    nemesis_workflow_core::dispatch::sweep_parked_dispatches_core(
+                        nemesis_web::handlers::board::live_board_config().as_ref(),
+                        &store,
+                        &candidates,
+                        &backend_of,
+                        nemesis_web::handlers::board::unavailable::frozen_now(),
+                        &actor,
+                        false,
+                    );
                 if dispatched > 0 || failed > 0 {
                     tracing::info!("[LocalDispatch] R-9 重估波：重派 {dispatched} / 失败 {failed}");
                 }
@@ -298,9 +324,48 @@ impl GatewayLocalExecutor {
     }
 }
 
-impl LocalDispatchExecutor for GatewayLocalExecutor {
-    fn submit(&self, req: LocalDispatchRequest) -> Result<(), String> {
-        let session_key = format!("board_dispatch:{}", req.task_id);
+impl ExecutionBackend for GatewayLocalExecutor {
+    fn id(&self) -> &str {
+        "local"
+    }
+
+    /// 候选池投影："self" 伪节点（本机 AgentLoop 直驱）。Phase 1 该投影
+    /// 尚无消费方（选择器 B2.2 落地前自动派发池仍 = 集群在线节点，行为
+    /// 零变化）；落选择器时本机自动承接需 config 显式开门（混源池是
+    /// 结构性红利，不静默改变现网派发面）。
+    fn declares(&self) -> Vec<BackendCandidate> {
+        vec![BackendCandidate {
+            id: "self".into(),
+            name: "本机".into(),
+            role: "worker".into(),
+            tags: vec![],
+            capabilities: vec![],
+            professions: vec![],
+            tier: None,
+            runtime_backend: None,
+        }]
+    }
+
+    fn can_run(&self, req: &DispatchRequest) -> Result<bool, String> {
+        Ok(req.target.eq_ignore_ascii_case("self"))
+    }
+
+    fn max_inflight(&self, _node_id: &str) -> Option<u32> {
+        None
+    }
+
+    fn supports_file_anchor(&self, _node_id: &str) -> bool {
+        true
+    }
+
+    fn begin(&self, _req: &DispatchRequest) -> Result<String, String> {
+        Ok(format!("local-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn submit(&self, task_id: &str, req: DispatchRequest) -> Result<BackendAdmission, String> {
+        // 穿越异步边界前持有（spawn 的等待任务要 'static task_id）。
+        let task_id = task_id.to_string();
+        let session_key = format!("board_dispatch:{task_id}");
 
         // 项目解析（执行根裁决）。绑定失败/无匹配都回落主 loop——执行
         // 照常，只留 WARN 注明执行根实际位置。绑定成功臂钉交付基线
@@ -312,25 +377,21 @@ impl LocalDispatchExecutor for GatewayLocalExecutor {
                 match self.projects_manager.bind_session(&session_key, &pid) {
                     Ok(_) => {
                         tracing::info!(
-                            "[LocalDispatch] task {} → 项目 loop（{pid} / {name}），执行根 = 项目目录",
-                            req.task_id
+                            "[LocalDispatch] task {task_id} → 项目 loop（{pid} / {name}），执行根 = 项目目录"
                         );
-                        baseline = pin_local_baseline(&dir, &req.task_id);
+                        baseline = pin_local_baseline(&dir, &task_id);
                     }
                     Err(e) => tracing::warn!(
-                        "[LocalDispatch] task {} 项目绑定失败（{pid}）：{e} —— 回落主 loop",
-                        req.task_id
+                        "[LocalDispatch] task {task_id} 项目绑定失败（{pid}）：{e} —— 回落主 loop"
                     ),
                 }
             }
             Ok(None) => tracing::warn!(
-                "[LocalDispatch] task {} 无对应 L6++ 项目（issue 无项目 / 项目目录未注册）——回落主 loop",
-                req.task_id
+                "[LocalDispatch] task {task_id} 无对应 L6++ 项目（issue 无项目 / 项目目录未注册）——回落主 loop"
             ),
-            Err(e) => tracing::warn!(
-                "[LocalDispatch] task {} 项目解析失败：{e} —— 回落主 loop",
-                req.task_id
-            ),
+            Err(e) => {
+                tracing::warn!("[LocalDispatch] task {task_id} 项目解析失败：{e} —— 回落主 loop")
+            }
         }
 
         // 先订阅后发布：出站订阅先于入站消息建立，最终回复帧（meta
@@ -345,13 +406,12 @@ impl LocalDispatchExecutor for GatewayLocalExecutor {
         self.bus.publish_inbound(InboundMessage::instruction(
             nemesis_types::channel::InstructionKind::BoardDispatch,
             "web",
-            &req.task_id,
+            &task_id,
             &session_key,
             req.prompt.clone(),
         ));
         tracing::info!(
-            "[LocalDispatch] task {}（issue {}）已入总线（session {session_key}），等待最终回复",
-            req.task_id,
+            "[LocalDispatch] task {task_id}（issue {}）已入总线（session {session_key}），等待最终回复",
             req.issue_number
         );
 
@@ -360,18 +420,32 @@ impl LocalDispatchExecutor for GatewayLocalExecutor {
         let estop_rx = self.estop.subscribe();
         let me = self.clone();
         tokio::spawn(async move {
-            me.wait_and_write_back(
-                req.task_id,
-                session_key,
-                baseline,
-                req.generation,
-                rx,
-                estop_rx,
-            )
-            .await
+            me.wait_and_write_back(task_id, session_key, baseline, req.generation, rx, estop_rx)
+                .await
         });
+        Ok(BackendAdmission {
+            canonical_worker: "self".into(),
+            baseline_commit: None,
+        })
+    }
+
+    /// 本地执行体无按任务叫停面（总线消息不可撤回；等待任务靠 estop
+    /// 全局冻结臂 + 超时兜底收场）——诚实回 false，调用方按「未叫停」
+    /// 处理（rebalance/estop 遍历注册表时本 backend 天然跳过）。reason
+    /// 参数为 trait 统一签名面（本地臂无远端可留痕）。
+    fn cancel(&self, _task_id: &str, _reason: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    fn status(&self) -> Result<(), String> {
         Ok(())
     }
+}
+
+/// 装配期注册（B1.2：取代 `install_local_dispatch_executor` OnceLock 单槽
+/// ——注册表多槽 upsert，网关重新装配 = 同 id 原位替换）。
+pub(crate) fn register_gateway_local_executor(executor: Arc<GatewayLocalExecutor>) {
+    register_execution_backend(executor as Arc<dyn ExecutionBackend>);
 }
 
 /// 按 session_key 捕获最终回复（首条匹配且非回执即返回）。receipt=true

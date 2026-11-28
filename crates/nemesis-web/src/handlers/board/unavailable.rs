@@ -20,10 +20,10 @@
 //! - **与 estop 的关系**：estop 优先级更高（estop 挂起时探针不探测不恢复）；
 //!   封存独立于 estop（estop release 不解封，只有探针/手动放行解封）。
 //!
-//! 状态是进程级单例（[`UNAVAILABLE`] OnceLock）——同 [`super::board:BOARD_ESTOP`]
-//! 理由（AppState 字面量测试点太多）：**判定逻辑全部在可实例化的
-//! [`UnavailableState`] 方法上**，单测自建实例零全局污染（estop 纯函数
-//! 内核同款纪律）；全局壳函数只做一行委托。
+//! 状态是进程级单例（[`UNAVAILABLE`] OnceLock）——同核心 `gates`
+//! estop 探针槽理由（AppState 字面量测试点太多）：**判定
+//! 逻辑全部在可实例化的 [`UnavailableState`] 方法上**，单测自建实例零
+//! 全局污染（estop 纯函数内核同款纪律）；全局壳函数只做一行委托。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -31,6 +31,10 @@ use std::sync::{Mutex, OnceLock};
 
 use nemesis_board::models::Issue;
 use nemesis_board::store::BoardStore;
+// 消费面（在途拆解中断档案扫描）在 cluster 形态——board-only 无派发
+// 无在途拆解，快照恒空不消费。
+#[cfg(feature = "cluster")]
+use nemesis_workflow_core::plan_chain::running_plans_snapshot;
 
 /// 模块级状态单例（gateway 未装配也恒有实例——get_or_init 零成本懒构造；
 /// 未装配 config 读取失败的默认值 freeze=true，封存语义是无人值守默认正确
@@ -299,7 +303,7 @@ pub fn write_trip_interruptions(
     if let Some((issue, pending, hint, env)) = focus {
         write_interruption(ws, store, issue, pending, hint, env);
     }
-    for (plan_id, issue_id, attempt) in super::board::running_plans_snapshot() {
+    for (plan_id, issue_id, attempt) in running_plans_snapshot() {
         if Some(issue_id) == focus_id {
             continue; // focus 已写（同单双 pending 无意义）
         }

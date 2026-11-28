@@ -263,6 +263,20 @@ pub fn load_or_create_secret(path: &std::path::Path) -> Result<Vec<u8>, String> 
     Ok(bytes.to_vec())
 }
 
+/// 本节点资产身份读取（引用束签发伴随件）：读 workspace 资产 node id
+/// 文件（路径解析走 nemesis-path 单一真相源），trim 后返回；缺席/读失败 =
+/// 空串（签发方在 bundle 中省略节点身份字段——诚实降级，不猜）。
+///
+/// B1.5 回灌漏斗收编下沉：写回交付线程（超限汇报落资产签发引用束）与
+/// bot 资产工具（publish 面）双侧消费，单一真相源落本模块。
+pub fn read_asset_node_id(workspace: &std::path::Path) -> String {
+    std::fs::read_to_string(nemesis_path::resolve_asset_node_id_path_in_workspace(
+        workspace,
+    ))
+    .map(|s| s.trim().to_string())
+    .unwrap_or_default()
+}
+
 /// dispatch 侧资产签发上下文：secret + 本节点对外 web 基址槽 + 集群
 /// node_id。gateway 装配时构造并 set 进 [`crate::store:BoardStore`]
 /// （dispatch 链全部函数已持有 store——资产段渲染零参数蔓延）。

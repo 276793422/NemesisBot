@@ -12,9 +12,7 @@
 //!
 //! 纪律对齐 archive_writer（/C）：写失败不阻塞主流程，WARN + 审计留痕。
 
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 
 use nemesis_board::assignment::Actor;
 use nemesis_board::models::{CommentType, IssueFilter, IssueStatus, NewComment, dispatch_state};
@@ -23,6 +21,9 @@ use nemesis_cluster::outbox::TransferTransport;
 use nemesis_cluster::transfer::{TransferOverlimit, copy_dir_recursive};
 
 use crate::board_review::BoardReviewDeps;
+// B2.4 编排穿透收敛：合并四件套真相源 = core funnel（web mod.rs 再导出
+// 路径同步保稳定），消费点直连核心。
+use nemesis_workflow_core::funnel::{MERGE_SERIAL, MERGED, ORPHAN_NOTED, PLACED};
 
 /// 决策流 / 收件箱动作词：档案超护栏。
 pub const ACTION_ARCHIVE_OVERLIMIT: &str = "archive_overlimit";
@@ -281,10 +282,9 @@ pub fn note_overlimit(store: &BoardStore, req: &TransferOverlimit) {
 /// 时同 task 每分钟重复 WARN + 审计入账（965 条/数小时），并把决策流面板
 /// 的 500 条窗口完全挤占。同 (task, reason) 只记首次——重试静默（档案仍在
 /// 收件箱，后补绑项目的成功安置路径不受影响；重启清零后首个周期再记一次，
-/// 低频可接受）。
+/// 低频可接受）。B1.5b：去重表 ORPHAN_NOTED 迁 nemesis-web core_state
+///（原函数局部 static 本就进程全局，提升为模块级 pub = 形态归位零语义）。
 fn orphan_note(store: &BoardStore, issue: &nemesis_board::models::Issue, task_id: &str, why: &str) {
-    static ORPHAN_NOTED: std::sync::LazyLock<Mutex<HashSet<(String, String)>>> =
-        std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
     if !ORPHAN_NOTED
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -478,73 +478,19 @@ pub async fn sweep_missing_archives(
 // [`MERGE_SERIAL`] 串行闸（每收一个变更集合一次 commit 一次）。
 // ---------------------------------------------------------------------------
 
-/// 已安置执行档案注册表：task_id → 安置目录（records/<issue>/execution/<ts>）。
-/// [`ingest_landed`] 成功安置后登记；合并消费（remove）。estop 挂起的合并
-/// 条目保留在表内，release 后 [`retry_placed_merges`] 补跑。
-static PLACED: std::sync::LazyLock<Mutex<HashMap<String, PathBuf>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+// B1.5b ④ 接缝化：PLACED / MERGED / MERGE_SERIAL 三静态槽物理迁
+// nemesis-web core_state（裁定 ④ 入核心，零 cfg）——按名导入消费，
+// 语义零变更（std Mutex 形态原样）。
 
-/// 已合并 task 集合（幂等防线：同任务档案重推/合并触发重入时不再二次
-/// 合并+二次评审；含空集宽容路径。进程重启清零——重启后 PLACED 同样为空，
-/// 语义一致）。
-static MERGED: std::sync::LazyLock<Mutex<HashSet<String>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
-
-/// 合并全局串行闸（合并时序钦定串行；std Mutex 持锁不跨 await）。
-/// 起冲突硬解的落盘 commit（commit_resolution）同走本闸——AI 硬解耗时
-/// 与合并解耦，但落盘那一下必须与在途合并互斥。
-pub(crate) static MERGE_SERIAL: Mutex<()> = Mutex::new(());
-
-/// 合并依赖（gateway 装配后期注入——BoardReviewDeps 全件可用的回调闭包
-/// 构造点）。模块级 OnceLock 而非 AppState 字段：AppState 全库字面构造
-/// 测试点太多（PARENT_REVIEW_HOOK 先例）。
-static MERGE_DEPS: OnceLock<BoardReviewDeps> = OnceLock::new();
-
-/// gateway 装配期注入合并依赖（重复注入 = 保留首份并返回 false——依赖集
-/// 不可变，语义安全）。
-pub fn install_merge_deps(deps: BoardReviewDeps) -> bool {
-    MERGE_DEPS.set(deps).is_ok()
-}
-
-/// 合并触发裁决（调用方据此决定补评论/走既有路径）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MergeAttempt {
-    /// 无基线记录（存量派发/非档案管线）——调用方走既有写回路径。
-    NotArchivePipeline,
-    /// 派发未终态（在途）——等写回腿触发。
-    WaitingDispatch,
-    /// 派发已 done 但变更集未落地——等落地腿触发。
-    WaitingChangeset,
-    /// 急停中（护栏三不变：estop 下合并一律拒绝）。PLACED 条目保留，
-    /// release 后 [`retry_placed_merges`] 补跑。
-    EstopHalted,
-    /// 变更集按 superseded 丢弃 + 审计（派发终态失败/取消，或申报基线
-    /// 与派发基线失配——旧轮次/换人迟到交付）。
-    Superseded,
-    /// 已合并（含空集宽容 no-op）；评审已 spawn。
-    Merged,
-    /// 合并撞冲突/数据损坏——停车（最小停车形态； 起「冲突」停车
-    /// 附带项目域冻结，纯损坏仍走本形态）。
-    Parked { reason: String },
-    /// 项目冲突冻结中——变更集已入档案 + 登记待补合并队列
-    /// （pending_merges，持久化 board.db），不合入不评审；解冻时串行补合并。
-    FrozenDeferred,
-    /// auto 档：冲突已移交 AI 硬解执行体（异步）——本函数同步部分
-    /// 到此为止，后续硬解/重派/换人由 [`crate::conflict_resolver`] 接管。
-    AutoResolveStarted,
-}
-
-/// 合并触发外入口（读模块级 MERGE_DEPS；gateway 运行时必已装配）。
-pub fn merge_and_maybe_review(task_id: &str) -> MergeAttempt {
-    let Some(deps) = MERGE_DEPS.get() else {
-        tracing::warn!(
-            task_id = %task_id,
-            "[BoardArchive] 合并依赖未装配，触发跳过（装配缺失属装配缺陷，仅留 WARN）"
-        );
-        return MergeAttempt::WaitingChangeset;
-    };
-    merge_and_maybe_review_with(deps, task_id)
-}
+/// B1.5 钩子槽收编：合并触发外入口/裁决枚举/合并收口三件已迁
+/// `nemesis_web::handlers::board::writeback`（结果回灌单一漏斗臂④ +
+/// BOARD_REVIEW_TRIGGER_HOOK 接缝），此处 `pub(crate) use` 再导出保原路径
+/// （conflict_resolver / tests / board_dispatch 哨兵的消费点零改动）。
+/// MERGE_DEPS / install_merge_deps 随迁退役——装配面改经
+/// set_archive_merge_hook 等四钩子挂载（post_agent.rs）。
+pub(crate) use nemesis_web::handlers::board::{
+    MergeAttempt, finish_merged_review, merge_and_maybe_review,
+};
 
 /// 合并触发内入口（deps 显式传入，单测直驱）。
 pub fn merge_and_maybe_review_with(deps: &BoardReviewDeps, task_id: &str) -> MergeAttempt {
@@ -1320,59 +1266,6 @@ fn changeset_skipped_note(manifest: &nemesis_cluster::changeset::ChangesetManife
         manifest.skipped.len(),
         manifest.skipped.join("；")
     )
-}
-
-/// 合并收口：系统评论 + 转 in_review + spawn 评审（正常合并与空集宽容
-/// 共用）。transition 失败 = 单据已被别处推进（人工/并发）——不 spawn 评审
-/// 不代推进，留 WARN 诚实让位。`root` 在场时补 timeline。
-/// 起冲突硬解成功路径（conflict_resolver）共用本收口。
-pub(crate) fn finish_merged_review(
-    store: &BoardStore,
-    issue: &nemesis_board::models::Issue,
-    comment: &str,
-    root: Option<&Path>,
-) -> MergeAttempt {
-    if let Some(root) = root
-        && let Err(e) = nemesis_board::archive::append_timeline(
-            root,
-            "archive",
-            Some(&issue.number),
-            "board",
-            comment,
-        )
-    {
-        tracing::warn!("[BoardArchive] 合并 timeline 写入失败（不阻塞）: {e}");
-    }
-    if let Err(e) = store.add_comment(NewComment {
-        issue_id: issue.id,
-        author: Actor::system("board-archive"),
-        content: comment.to_string(),
-        parent_id: None,
-        ctype: CommentType::System,
-    }) {
-        tracing::warn!("[BoardArchive] 合并评论失败 issue {}: {e}", issue.number);
-    }
-    match store.transition_issue(
-        issue.id,
-        IssueStatus::InReview,
-        &Actor::system("board-archive"),
-    ) {
-        Ok(_) => {
-            // 评审触发：模块级 MERGE_DEPS 在场才 spawn（外入口链路必在；
-            // 直接持 deps 的调用方——estop 补跑——同样成立）。
-            if let Some(deps) = MERGE_DEPS.get() {
-                crate::board_review::spawn_board_review(deps.clone(), issue.id);
-            }
-            MergeAttempt::Merged
-        }
-        Err(e) => {
-            tracing::warn!(
-                "[BoardArchive] 合并后转 in_review 失败 issue {}（单据已被别处推进？不 spawn 评审）: {e}",
-                issue.number
-            );
-            MergeAttempt::Merged
-        }
-    }
 }
 
 /// superseded 审计：决策流卡 + 系统评论 + WARN。执行档案已安置的留在

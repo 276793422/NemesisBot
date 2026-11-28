@@ -6,8 +6,8 @@
 //!
 //! 隔离：PLACED/MERGED 是模块级 static（跨测试共享同进程）——各测试用
 //! 唯一 task_id 前缀防串扰；他人残留的 PLACED 条目在本测试 store 里查无
-//! 基线行 → NotArchivePipeline 静默跳过，互不污染。MERGE_DEPS 保持未装
-//! （OnceLock 进程级单份，装了会跨测试串 store）——finish_merged_review
+//! 基线行 → NotArchivePipeline 静默跳过，互不污染。合并触发钩子槽保持未装
+//!（writeback.rs 槽是进程级单份，装了会跨测试串 store）——finish_merged_review
 //! 的评审 spawn 在单测里自然跳过，断言聚焦 store/仓库/评论状态。
 
 use std::path::{Path, PathBuf};
@@ -88,6 +88,7 @@ fn fixture(name: &str) -> Fixture {
         workspace: dir.clone(),
         home: dir,
         moderator_loop: Arc::new(parking_lot::RwLock::new(None)),
+        identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(cluster.clone())),
         cluster,
         estop: Arc::new(nemesis_agent::estop::EstopState::new()),
         estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -468,8 +469,8 @@ fn estop_halts_merge_then_release_retries() {
     );
 }
 
-/// ingest 全链：ingest_landed 安置 + 登记 + 触发（落地腿）——MERGE_DEPS 未
-/// 装（单测态）时外入口诚实延后，内入口直驱完成合并；收件箱清空。
+/// ingest 全链：ingest_landed 安置 + 登记 + 触发（落地腿）——合并触发钩子
+/// 槽未装（单测态）时外入口诚实延后，内入口直驱完成合并；收件箱清空。
 #[test]
 fn ingest_registers_and_merge_converges() {
     let f = fixture("ingest");
@@ -729,9 +730,9 @@ fn retry_merge_skips_foreign_task_bindings() {
 // 双腿（fake transport 注入）、ghost 基线、冻结期交付登记（FrozenDeferred）、
 // 停车臂（目录缺失/仓库 ensure 失败/变更集损坏）、冲突明细渲染、retry 守卫
 // 臂、replay_pending_merges 全矩阵 + 再冻结。
-// 纪律：MERGE_DEPS / install_merge_deps 是进程级 OnceLock——本套件任何测试
-// 都不安装（装了会跨测试串 store，见文件头注释）；外入口
-// merge_and_maybe_review 与 install_merge_deps 两行保持未覆盖（豁免项）。
+// 纪律：writeback.rs 的合并/评审触发钩子槽是进程级 OnceLock——本套件任何
+// 测试都不安装（装了会跨测试串 store，见文件头注释）；外入口
+// merge_and_maybe_review 保持未覆盖（豁免项）。
 // ===========================================================================
 
 use std::collections::VecDeque;

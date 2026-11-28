@@ -8088,12 +8088,13 @@ mod w5bdisp {
     /// 档案管线派发（基线行在场）+ 交付成功 → merge WaitingChangeset →
     /// 「📦 变更集在途」系统评论，且不转 in_review。
     ///
-    /// 📦 评论断言已放宽（F-， 全量跑）：merge_and_maybe_review
-    /// 读进程级 MERGE_DEPS OnceLock，gateway 装配（post_agent.rs:168）在任何
-    /// 引导类测试先跑时会装上「异店」deps——异店 get_dispatch_baseline(本
-    /// task) 落空 → NotArchivePipeline → 静默 `_ => {}`，📦 不落。全量并行
-    /// 下测试顺序不可控，故只锁与装载顺序无关的契约：settled + 不转
-    /// in_review + ✅ 交付首评必在；📦（Waiting 臂）顺序相依，不作硬断言。
+    /// 📦 评论断言已放宽（F-， 全量跑）：merge_and_maybe_review 读
+    /// writeback.rs 进程级合并钩子槽，gateway 装配（post_agent 四钩子挂载）
+    /// 在任何引导类测试先跑时会装上「异店」deps——异店
+    /// get_dispatch_baseline(本 task) 落空 → NotArchivePipeline → 静默
+    /// `_ => {}`，📦 不落。全量并行下测试顺序不可控，故只锁与装载顺序无关
+    /// 的契约：settled + 不转 in_review + ✅ 交付首评必在；📦（Waiting 臂）
+    /// 顺序相依，不作硬断言。
     #[test]
     fn w5_writeback_archive_pipeline_waiting_changeset_comments() {
         let (store, _tmp) = w5_store("w5bdisp-archive");

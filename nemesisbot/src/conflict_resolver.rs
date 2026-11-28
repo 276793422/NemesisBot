@@ -217,7 +217,7 @@ async fn run_resolver(
     // 合并串行闸：落盘 commit 与在途合并互斥（std Mutex 持锁不跨 await
     // ——本段无 await，同步持锁安全）。
     let commit = {
-        let _serial = crate::board_archive_ingest::MERGE_SERIAL
+        let _serial = nemesis_workflow_core::funnel::MERGE_SERIAL
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         nemesis_board::git_repo::commit_resolution(&root, overrides, &message)
@@ -387,9 +387,13 @@ async fn redispatch_after_failed_resolve(
         };
         let historical: std::collections::HashSet<&str> =
             dispatches.iter().map(|d| d.worker_id.as_str()).collect();
-        let next = nemesis_web::handlers::board::rank_dispatch_candidates(
+        // B2.4 编排穿透收敛：候选投影（在线节点 ∪ 授予标签合并，matcher
+        // 单一入口）+ 核心 rank pub API。
+        let candidates =
+            nemesis_web::handlers::board::matcher_candidates(&deps.store, &deps.cluster);
+        let next = nemesis_workflow_core::selector::rank_dispatch_candidates(
             &deps.store,
-            &deps.cluster,
+            &candidates,
             &issue,
         )
         .into_iter()
@@ -441,9 +445,15 @@ async fn redispatch_after_failed_resolve(
         target
     };
     // 发车（新派发 = 新 task_id = 新基线下发；旧变更集由 归属校验作废）。
-    match nemesis_web::handlers::board::dispatch_issue_core(
-        &deps.store,
+    // B2.4 编排穿透收敛：执行面解析装配侧现求值 + 核心 pub API。
+    let backend = nemesis_web::handlers::board::resolve_remote_backend(
+        &target,
         Some(&deps.cluster),
+        &deps.store,
+    );
+    match nemesis_workflow_core::dispatch::dispatch_issue_core(
+        &deps.store,
+        backend,
         issue.id,
         &target,
         &Actor::system("conflict-resolver"),

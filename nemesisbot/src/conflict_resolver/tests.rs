@@ -240,6 +240,7 @@ pub(crate) fn resolver_deps(name: &str) -> crate::board_review::BoardReviewDeps 
         workspace,
         home: dir,
         moderator_loop: Arc::new(parking_lot::RwLock::new(None)),
+        identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(cluster.clone())),
         cluster,
         estop: Arc::new(nemesis_agent::estop::EstopState::new()),
         estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -964,7 +965,7 @@ async fn run_resolver_hard_resolve_success_commits_and_audits() {
     let (_n, _bytes) = nemesis_board::git_repo::export_head_tree(&root, &exported).unwrap();
     let merged = std::fs::read(exported.join("a.txt")).expect("HEAD 树必须含 a.txt");
     assert_eq!(merged, b"merged line\n".to_vec(), "HEAD 必须是硬解产出内容");
-    // 收口：评论 + 转 in_review（评审触发因 MERGE_DEPS 未装配而天然跳过）。
+    // 收口：评论 + 转 in_review（评审触发因合并触发钩子槽未装配而天然跳过）。
     assert!(
         deps.store
             .list_comments(issue.id)

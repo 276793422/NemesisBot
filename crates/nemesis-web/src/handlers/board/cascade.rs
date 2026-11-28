@@ -5,11 +5,12 @@ use super::*;
 /// 父单状态联动：子树（Subtree 闭包，SAN-06/08）全部 done → 父单
 /// in_review；子树任一 cancelled → 父单 in_review + 系统评论标注缺口（人工
 /// 裁决重开或取消）。backlog/todo 先推 in_progress（状态机不允许跨列）。
-/// **沿祖先链向上传播**（visited 防环）：终态父单不再早退阻断——状态机
+/// 沿祖先链向上传播**（visited 防环）：终态父单不再早退阻断——状态机
 /// 拒绝终态转移（不强行推列）但缺口评论照写、上层继续重估。旧实现只动
 /// 直接父单且终态早退，中间层 done 之后其下取消叶子对上层永久冻结（收口
 /// 汇报声称完成而子树实际存在取消缺口）。
-#[cfg(feature = "cluster")]
+/// B1.5 零 cfg 纪律解除 cfg 门：store-only 体（回灌接缝 apply_review_decision
+/// 的 Accept 臂与 on_issue_settled 双侧消费），核心编排层不随 cluster 裁剪。
 pub fn sync_parent_status(
     store: &Arc<BoardStore>,
     parent_id: i64,
@@ -28,7 +29,7 @@ pub fn sync_parent_status(
 
 /// 单层联动（[`sync_parent_status`] 内部）：评估 parent 的整棵子树并推
 /// 进状态 → 返回再上一层父单 id（None = 已到顶）。
-#[cfg(feature = "cluster")]
+/// B1.5 零 cfg 纪律随 sync_parent_status 同步解除（同体）。
 fn sync_one_parent(
     store: &Arc<BoardStore>,
     parent_id: i64,
@@ -145,6 +146,9 @@ fn sync_one_parent(
 /// 附加动作，不阻断落定本身）。接线点：WSAPI `issue.status` / `issue.move`
 /// 落到 done/cancelled 时（CLI 直写 store 不经此路径—— 已知边界）。
 /// 返回级联取消的编号列表（`issue.cancel` 响应体披露）。
+/// B1.5：下行动作拆出 [`settle_dispatch_downlink`]（落定接缝的簇下行实现，
+/// 经 ISSUE_SETTLED_DISPATCH_HOOK 回调装配——本函数保留头部父单/项目联动
+/// + 尾部转调）。
 #[cfg(feature = "cluster")]
 pub fn on_issue_settled(
     store: &Arc<BoardStore>,
@@ -152,10 +156,6 @@ pub fn on_issue_settled(
     issue_id: i64,
     actor: &Actor,
 ) -> Vec<String> {
-    let cancelled = store
-        .get_issue(issue_id)
-        .map(|i| i.status == IssueStatus::Cancelled)
-        .unwrap_or(false);
     if let Ok(issue) = store.get_issue(issue_id)
         && let Some(pid) = issue.parent_issue_id
         && let Err(e) = sync_parent_status(store, pid, actor)
@@ -165,6 +165,26 @@ pub fn on_issue_settled(
     // 顶层父单落定是项目收口验收的触发面（前置聚合检查在 notify 内，
     // 不过 = no-op）。
     notify_project_review_on_parent_done(store, issue_id);
+    settle_dispatch_downlink(store, cluster, issue_id, actor)
+}
+
+/// 落定下行动作（B1.5 回灌接缝的簇下行实现；cfg 纪律：签名携带 cluster
+/// 类型——外围真实环境件随 cluster 门，与 cluster_backend.rs 分界一致；
+/// 零 cfg 核心是 writeback.rs 的 apply_review_decision + 钩子槽，本函数
+/// 是 bot 装配层经 ISSUE_SETTLED_DISPATCH_HOOK 回调注入的实现面）。
+/// 取消 → 依赖闸死链级联取消；非取消 → 依赖满足的待派子单补派。
+/// 返回级联取消的编号列表（`issue.cancel` 响应体披露）。
+#[cfg(feature = "cluster")]
+pub fn settle_dispatch_downlink(
+    store: &Arc<BoardStore>,
+    cluster: Option<&Arc<nemesis_cluster::cluster::Cluster>>,
+    issue_id: i64,
+    actor: &Actor,
+) -> Vec<String> {
+    let cancelled = store
+        .get_issue(issue_id)
+        .map(|i| i.status == IssueStatus::Cancelled)
+        .unwrap_or(false);
     if cancelled {
         // 依赖闸只认 done 且状态机无 reopen——依赖取消后 dependents
         // 永远无法派发（死链）。级联取消让死链显形：各自留痕 + 父单经
@@ -176,7 +196,26 @@ pub fn on_issue_settled(
         match store.dependents_of(issue_id) {
             Ok(deps) => {
                 for dep_id in deps {
-                    if let Err(e) = dispatch_subissue_auto(store, cluster, dep_id, actor, true) {
+                    // B2.4 编排穿透收敛：候选投影（matcher 单一入口）+ 执行
+                    // 面解析 + 核心 subissue pub API（集群缺席 = 空候选自然
+                    // 停车，同薄壳裁定）。
+                    let candidates = cluster
+                        .map(|c| super::dispatch::matcher_candidates(store, c))
+                        .unwrap_or_default();
+                    let backend_of = |t: &str| {
+                        cluster.and_then(|c| {
+                            super::dispatch::resolve_remote_backend(t, Some(c), store)
+                        })
+                    };
+                    if let Err(e) = nemesis_workflow_core::dispatch::dispatch_subissue_auto_core(
+                        super::dispatch::live_board_config().as_ref(),
+                        store,
+                        &candidates,
+                        &backend_of,
+                        dep_id,
+                        actor,
+                        true,
+                    ) {
                         tracing::warn!("[Board] 补派子单 {dep_id} 失败：{e}");
                     }
                 }
@@ -409,8 +448,9 @@ pub(super) async fn issue_cancel(
     // 无声——用户据此知道哪些单被连带、可用 issue.reopen 拉回。
     let cascade_cancelled = on_issue_settled(store, ctx.state.cluster.as_ref(), id, &actor);
 
-    // 取消 = 已裁决（恢复动作之一）：归档停车档案。
-    archive_handoff_best_effort(&issue.number);
+    // 取消 = 已裁决（恢复动作之一）：归档停车档案。（B2.4：归档单一
+    // 真相源 = core funnel，使用点全路径直连。）
+    nemesis_workflow_core::funnel::archive_handoff_best_effort(&issue.number);
     Ok(Some(serde_json::json!({
         "cancelled": true,
         "task_id": (!task_id.is_empty()).then_some(task_id),

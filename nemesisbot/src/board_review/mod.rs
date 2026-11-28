@@ -115,6 +115,10 @@ pub(crate) fn transient_retry_count_for_tests(key: &str) -> Option<u32> {
 #[derive(Clone)]
 pub struct BoardReviewDeps {
     pub store: Arc<nemesis_board::BoardStore>,
+    /// 节点身份源（混源计划 B1.4 拆出：评审署名/缺口归属/worker 身份比对
+    /// 走 NodeIdentity 抽象，不再直读 cluster——核心下沉时抽象随核心走，
+    /// cluster 字段只留传输/取证/结果存储职责）。
+    pub identity: std::sync::Arc<dyn nemesis_workflow_core::identity::NodeIdentity>,
     /// workspace 根（/ 锚点检查的路径安全边界：[CHECK] file: 类锚点
     /// 只在此子树内解析；后续带工具实核/资产读取的评审形态同用此根）。
     pub workspace: PathBuf,
@@ -146,6 +150,18 @@ pub struct BoardReviewDeps {
     #[cfg(feature = "security")]
     pub security_slot:
         Option<Arc<std::sync::OnceLock<Option<Arc<nemesis_security::pipeline::SecurityPlugin>>>>>,
+}
+
+/// 节点身份源的集群适配器（装配层构造：7 个 BoardReviewDeps 装配点 +
+/// 本地执行体装配点共用）。评审链署名/归属判定走
+/// [`nemesis_workflow_core::identity::NodeIdentity`] 抽象——cluster Arc 只
+/// 剩传输/取证职责（post_agent 装配注释自认的遗留耦合自此拆净）。
+pub struct ClusterNodeIdentity(pub Arc<nemesis_cluster::cluster::Cluster>);
+
+impl nemesis_workflow_core::identity::NodeIdentity for ClusterNodeIdentity {
+    fn node_id(&self) -> &str {
+        self.0.node_id()
+    }
 }
 
 /// 自检在途注册表：task_id → issue_id。selfcheck 派发**不写**
@@ -442,8 +458,8 @@ async fn review_issue(
     // U-B：LLM 端点不可用封存闸——评审挂起（不烧 重评链）。
     // 挂起即写中断档案，恢复探针解封后逐单续评（review pending）。手动
     // review.retrigger 期间撞封存也走此路：诚实挂起 + 自动续做，意图不丢。
-    if nemesis_web::handlers::board_unavailable::frozen_now() {
-        nemesis_web::handlers::board_unavailable::write_interruption(
+    if nemesis_web::handlers::board::unavailable::frozen_now() {
+        nemesis_web::handlers::board::unavailable::write_interruption(
             &deps.workspace,
             &deps.store,
             &issue,
@@ -482,7 +498,7 @@ async fn review_issue(
     // 工具通路，NoTools 保持历史文案）；预算块与 run_review_panel 消费同值。
     let tool_mode = pick_review_tool_mode(
         dispatches.last().map(|d| d.worker_id.as_str()),
-        deps.cluster.node_id(),
+        deps.identity.node_id(),
         eff_review.max_turns,
     );
     // worker 汇报 = **最新**一次交付（重派轮次取新汇报，不拿首轮旧账）；
@@ -511,7 +527,7 @@ async fn review_issue(
     // 2) 无派发记录（手工单）：宽松回退但排除评审者自身署名（无派发行
     //    可依时只能靠身份排除；评审者 ⏳/FAIL 意见同样不是 worker 汇报）。
     let last_worker_id = dispatches.last().map(|d| d.worker_id.clone());
-    let self_node_id = deps.cluster.node_id();
+    let self_node_id = deps.identity.node_id();
     let (delivery_id, worker_report) = match &delivery {
         Some(c) => (Some(c.id), c.content.clone()),
         None => {
@@ -573,7 +589,7 @@ async fn review_issue(
         String::new()
     };
     // 评审评论作者（解析失败分支与三态分派共用）。
-    let reviewer = Actor::agent(deps.cluster.node_id());
+    let reviewer = Actor::agent(deps.identity.node_id());
 
     // 子单评审内联上限 = 交付上限 + 8KB 余量（资产引用束根修）：
     // >64KB 交付写回形态是「64KB 头 + 尾部全文引用束注记」，默认 64KB 截断
@@ -1202,18 +1218,18 @@ async fn review_issue(
             Ok(ok) => {
                 // U-B：评审成功 = 端点活证据（连击清零；封存中不可能到这里
                 // ——入口闸已拦，此处是成功路径对账）。
-                nemesis_web::handlers::board_unavailable::record_llm_success(&cfg.unavailable);
+                nemesis_web::handlers::board::unavailable::record_llm_success(&cfg.unavailable);
                 ok
             }
             Err(last_err) => {
                 // U-B：评审失败喂封存判定；恰好触发封存 = 在途工作逐一写
                 // 中断档案（本单 + 在途拆解链）。
-                let tripped = nemesis_web::handlers::board_unavailable::record_llm_failure(
+                let tripped = nemesis_web::handlers::board::unavailable::record_llm_failure(
                     &cfg.unavailable,
                     &last_err,
                 );
                 if tripped {
-                    nemesis_web::handlers::board_unavailable::write_trip_interruptions(
+                    nemesis_web::handlers::board::unavailable::write_trip_interruptions(
                         Some(deps.workspace.as_path()),
                         &deps.store,
                         Some((
@@ -1250,7 +1266,7 @@ async fn review_issue(
                     post_review_comment(
                         store,
                         issue_id,
-                        &deps.cluster,
+                        deps.identity.node_id(),
                         &format!(
                             "🔁 验收评审自身失败（非交付质量问题），{REVIEW_RETRY_DELAY_SECS}s 后自动重评（第 {attempt}/{total} 次）。\n\n原因：{last_err}"
                         ),
@@ -1293,7 +1309,7 @@ async fn review_issue(
                     "{}🤷 验收 agent 无法判定（验收评审自身失败），请人工裁决。评审侧故障不惩罚交付：修好环境（如调大 board.review.max_turns（0=不限）/ 检查模型端点）后，用 review.retrigger（number=NB-N）一键重试验收。\n\n原因：{last_err}{handoff_note}",
                     human_mention
                 );
-                post_review_comment(store, issue_id, &deps.cluster, &comment)?;
+                post_review_comment(store, issue_id, deps.identity.node_id(), &comment)?;
                 return Ok(true);
             }
         }
@@ -1338,7 +1354,7 @@ async fn review_issue(
     {
         if deps.selfcheck.has_inflight(issue_id) {
             warn!("[BoardReview] issue {issue_id} 已有在途自检取证，跳过重复挂起，按现有结论处置");
-        } else if dispatches.last().map(|d| d.worker_id.as_str()) == Some(deps.cluster.node_id()) {
+        } else if dispatches.last().map(|d| d.worker_id.as_str()) == Some(deps.identity.node_id()) {
             // 本机 worker：工件就在本机，取证走 执行型评审轮（或人工），
             // 不绕 peer_chat 自发自收。
             info!(
@@ -1357,7 +1373,7 @@ async fn review_issue(
             // 缺失/为空 = 诚实回落 dispatch_selfcheck（旧行为不变）。
             if let Some(evidence) = gather_execution_evidence(deps, &issue) {
                 let note = "🔎 执行档案直读取证：评审需要更多证据，已从项目执行档案本地读取 worker 执行记录（免 worker 取证轮），自动进行二段验收。";
-                let _ = post_review_comment(store, issue_id, &deps.cluster, note);
+                let _ = post_review_comment(store, issue_id, deps.identity.node_id(), note);
                 spawn_selfcheck_second_stage(
                     deps.clone(),
                     issue_id,
@@ -1381,7 +1397,7 @@ async fn review_issue(
                     let note = format!(
                         "⏳ 验收暂缓（board.review.selfcheck）：评审 agent 需要更多证据，已向执行 worker 发起取证（task {task_id}）。\n\n取证请求：{request}\n\nworker 回报后自动进行二段验收。"
                     );
-                    let _ = post_review_comment(store, issue_id, &deps.cluster, &note);
+                    let _ = post_review_comment(store, issue_id, deps.identity.node_id(), &note);
                     info!(
                         "[BoardReview] issue {issue_id} 验收挂起等取证（task {task_id}），二段验收待回报"
                     );
@@ -1394,7 +1410,7 @@ async fn review_issue(
                     let _ = post_review_comment(
                         store,
                         issue_id,
-                        &deps.cluster,
+                        deps.identity.node_id(),
                         &format!("⛔ 取证派发失败（{e}），验收按现有材料处置或人工介入。"),
                     );
                 }
@@ -1592,7 +1608,7 @@ async fn review_issue(
             let _ = post_review_comment(
                 store,
                 issue_id,
-                &deps.cluster,
+                deps.identity.node_id(),
                 &format!(
                     "🔍 交付证据闸：评审结论 PASS 但交付证据结构校验未通过，按缺证据降级 FAIL 处置（重派/转人工走既有 FAIL 流程）。\n\n缺口：{gap}"
                 ),
@@ -1608,7 +1624,7 @@ async fn review_issue(
             let _ = post_review_comment(
                 store,
                 issue_id,
-                &deps.cluster,
+                deps.identity.node_id(),
                 "🔍 交付证据闸：评审结论 PASS 但最新派发任务在交付账本无 delivered/confirmed 记录，按缺证据降级 FAIL 处置（重派/转人工走既有 FAIL 流程）。",
             );
             warn!("[BoardReview] issue {issue_id} 交付证据缺失：PASS 降级 FAIL（缺交付记录）");
@@ -1658,7 +1674,7 @@ async fn review_issue(
                 let _ = post_review_comment(
                     store,
                     issue_id,
-                    &deps.cluster,
+                    deps.identity.node_id(),
                     &format!(
                         "🔍 必检计划闸：评审结论 PASS 但计划内必检项未全部执行通过，按交付不完整降级 FAIL 处置（重派/转人工走既有 FAIL 流程）。\n\n{}",
                         nemesis_board::render_check_plan_reconciliation(&statuses)
@@ -1716,7 +1732,7 @@ async fn review_issue(
     store_experience(
         store,
         &issue.number,
-        deps.cluster.node_id(),
+        deps.identity.node_id(),
         &output.experience,
     );
 
@@ -1774,14 +1790,16 @@ async fn review_issue(
                         "⏳ 上次执行失败为瞬态（fail_class: {fc}，环境拥塞）：{}s 后第 {attempt}/{cap} 次退避重试（同目标 {target}，重派轮次预算不消耗；超限后落回常规决策）",
                         cfg.review.transient_retry_delay_secs
                     );
-                    post_review_comment(store, issue_id, &deps.cluster, &msg)?;
-                    let dispatch_result = nemesis_web::handlers::board::dispatch_issue_core(
-                        store,
-                        Some(&deps.cluster),
-                        issue_id,
+                    post_review_comment(store, issue_id, deps.identity.node_id(), &msg)?;
+                    // B2.4 编排穿透收敛：执行面解析（注册表归属 → 临时集群
+                    // 适配器兜底）在装配侧现求值，编排本体走核心 pub API。
+                    let backend = nemesis_web::handlers::board::resolve_remote_backend(
                         &target,
-                        &reviewer,
-                        None,
+                        Some(&deps.cluster),
+                        store,
+                    );
+                    let dispatch_result = nemesis_workflow_core::dispatch::dispatch_issue_core(
+                        store, backend, issue_id, &target, &reviewer, None,
                     );
                     return match dispatch_result {
                         Ok(_) => {
@@ -1984,7 +2002,7 @@ async fn review_issue(
             if let Some(marker) = detect_worker_loop_marker(
                 store,
                 issue_id,
-                deps.cluster.node_id(),
+                deps.identity.node_id(),
                 // 轮次绑定：标记只认最新派发（含）之后写入的评论——旧轮喊停
                 // 已由重派动作答复，历史标记不得阻塞换条件后的新轮（
                 // 死循环根修，语义见 fn 文档）。
@@ -2257,7 +2275,7 @@ async fn review_issue(
                     let note = format!(
                         "⚠ 能力类失败（fail_class: {fc}）且重派目标未换——同节点重放大概率原样复现（unlimited_mode 仅告警继续，estop 可随时止血）"
                     );
-                    let _ = post_review_comment(store, issue_id, &deps.cluster, &note);
+                    let _ = post_review_comment(store, issue_id, deps.identity.node_id(), &note);
                     warn!(
                         "[BoardReview] issue {issue_id} 能力类失败（{fc}）+ 同目标重派（unlimited_mode 告警继续）"
                     );
@@ -2431,7 +2449,7 @@ async fn review_issue(
                         "{}🛑 自动重派预算超限，停止自动重派，请人工裁决。\n\n超限项：{breach}{handoff_note}",
                         human_mention
                     );
-                    post_review_comment(store, issue_id, &deps.cluster, &msg)?;
+                    post_review_comment(store, issue_id, deps.identity.node_id(), &msg)?;
                     // 决策审计（重构）：预算超限转人工是终局决策，
                     // 落 escalate_human 记录——重放守卫（review_already_
                     // concluded）据此判「已定案」不再重放（否则每次重启都把
@@ -2482,7 +2500,7 @@ async fn review_issue(
                         let _ = post_review_comment(
                             store,
                             issue_id,
-                            &deps.cluster,
+                            deps.identity.node_id(),
                             &format!("🔁 连续多轮未通过，本次重派换节点执行 → {target}{note}"),
                         );
                     }
@@ -2530,16 +2548,22 @@ async fn review_issue(
             // 全断。语义与 WSAPI issue.dispatch / flow 自动
             // 派发的 self 分臂同源；其余目标照旧走集群 core。
             let dispatch_result = if target.eq_ignore_ascii_case("self") {
-                nemesis_web::handlers::board::dispatch_issue_local(
+                nemesis_workflow_core::dispatch::dispatch_issue_local(
                     store,
                     issue_id,
                     &reviewer,
                     Some(&gap),
                 )
             } else {
-                nemesis_web::handlers::board::dispatch_issue_core(
-                    store,
+                // B2.4 编排穿透收敛：执行面解析装配侧现求值 + 核心 pub API。
+                let backend = nemesis_web::handlers::board::resolve_remote_backend(
+                    &target,
                     Some(&deps.cluster),
+                    store,
+                );
+                nemesis_workflow_core::dispatch::dispatch_issue_core(
+                    store,
+                    backend,
                     issue_id,
                     &target,
                     &reviewer,
@@ -2701,7 +2725,7 @@ pub(crate) fn record_auto_decide(
     extra: serde_json::Value,
 ) {
     let store = deps.store.as_ref();
-    let node_id = deps.cluster.node_id();
+    let node_id = deps.identity.node_id();
     let mut details = serde_json::json!({ "decision": decision, "verdict": verdict });
     if let (Some(obj), Some(ex)) = (details.as_object_mut(), extra.as_object()) {
         for (k, v) in ex {

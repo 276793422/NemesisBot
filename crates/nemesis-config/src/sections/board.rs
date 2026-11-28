@@ -202,6 +202,14 @@ pub struct BoardFlagConfig {
     /// 意图，后果自担）。
     #[serde(default = "default_worker_max_inflight")]
     pub worker_max_inflight: i64,
+    /// 混源候选池开关（混源计划；默认 **false = 现网派发面零变化**）。
+    /// true：自动派发候选池除集群在线节点外，并入注册表非集群 backend 的
+    /// declares()（本机 "self" 伪节点——GatewayLocalExecutor，status 问询
+    /// 不过 = 跳过）。本地单机无需 worker 节点即可承接看板派发（单机全
+    /// 自动流水线）。显式开门纪律：混源池是结构性红利，不静默改变现网
+    /// 派发面（集群部署开闸后 master 本机也进池参与匹配——执行位置变化
+    /// 必须是用户决策）。
+    pub allow_local_dispatch: bool,
     /// 验收 agent 行为配置（全自动流转；`board.review` 段）。
     pub review: BoardReviewConfig,
     /// 自动流转预算保险丝（全自动流转；`board.budget` 段；0 = 该项关闭）。
@@ -283,6 +291,7 @@ impl Default for BoardFlagConfig {
             dispatch_fallback: DispatchFallbackMode::default(),
             dispatch_fallback_target: None,
             worker_max_inflight: 1,
+            allow_local_dispatch: false,
             review: BoardReviewConfig::default(),
             budget: BoardBudgetConfig::default(),
             archive: BoardArchiveConfig::default(),

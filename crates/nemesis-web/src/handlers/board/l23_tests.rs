@@ -3,8 +3,8 @@
 //! home 单例经 HomeGuard 重定向到 tempdir（sessions_snooze_tests 同款纪律，
 //! test_home::lock_home 可重入锁跨测试串行）：chat_log 的 append/read/clear
 //! 全走 default_path_manager 单例，fire 侧存活判定与注入读同一寻址路径。
-//! fire 走 fire_autopilot 单一真相源（cluster 版直调 None cluster——target
-//! 空 + estop 未装配，离线可跑；非 cluster 编译只跑不依赖 fire 的子集）。
+//! fire 走 fire_autopilot 单一真相源（④-g 统一签名：恒 None backend 闭包
+//! ——target 空 + estop 未装配，离线可跑；非 cluster 编译同形态）。
 
 use super::*;
 use crate::handlers::sessions::SessionsHandler;
@@ -83,7 +83,7 @@ async fn l23_bound_rule_injects_parent_context_into_issue() {
         .create_autopilot(&new_ap("绑定规则", Some(key.to_string()), true))
         .unwrap();
     let actor = nemesis_board::assignment::Actor::admin("admin");
-    let out = fire_autopilot(&store, None, &ap, &actor, None).unwrap();
+    let out = fire_autopilot(&store, &super::tests::no_backend, &ap, &actor, None).unwrap();
     assert_eq!(out["ran"], true);
     let issue = store.get_issue(out["issue_id"].as_i64().unwrap()).unwrap();
     assert!(
@@ -118,7 +118,7 @@ async fn l23_bound_rule_injects_parent_context_into_issue() {
     // 父会话存活 → 规则不暂停；二次触发照常。
     assert!(store.get_autopilot(ap.id).unwrap().enabled);
     let ap2 = store.get_autopilot(ap.id).unwrap();
-    let out2 = fire_autopilot(&store, None, &ap2, &actor, None).unwrap();
+    let out2 = fire_autopilot(&store, &super::tests::no_backend, &ap2, &actor, None).unwrap();
     assert_eq!(out2["ran"], true);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -135,7 +135,7 @@ async fn l23_unbound_rule_zero_change() {
         .create_autopilot(&new_ap("不绑定规则", None, true))
         .unwrap();
     let actor = nemesis_board::assignment::Actor::admin("admin");
-    let out = fire_autopilot(&store, None, &ap, &actor, None).unwrap();
+    let out = fire_autopilot(&store, &super::tests::no_backend, &ap, &actor, None).unwrap();
     let issue = store.get_issue(out["issue_id"].as_i64().unwrap()).unwrap();
     assert_eq!(issue.description, "原始描述");
     let _ = std::fs::remove_dir_all(&dir);
@@ -160,7 +160,7 @@ async fn l23_bound_rule_pauses_when_parent_missing_or_cleared() {
             true,
         ))
         .unwrap();
-    let err = fire_autopilot(&store, None, &ap, &actor, None).unwrap_err();
+    let err = fire_autopilot(&store, &super::tests::no_backend, &ap, &actor, None).unwrap_err();
     assert!(err.contains("父会话"), "{err}");
     assert!(err.contains("已自动暂停"), "{err}");
     assert!(!store.get_autopilot(ap.id).unwrap().enabled, "规则已停用");
@@ -179,7 +179,7 @@ async fn l23_bound_rule_pauses_when_parent_missing_or_cleared() {
         .create_autopilot(&new_ap("清空绑定", Some(key2.to_string()), true))
         .unwrap();
     let _ = nemesis_agent::chat_log::clear_chat_log(key2);
-    let err2 = fire_autopilot(&store, None, &ap2, &actor, None).unwrap_err();
+    let err2 = fire_autopilot(&store, &super::tests::no_backend, &ap2, &actor, None).unwrap_err();
     assert!(err2.contains("已自动暂停"), "{err2}");
     assert!(!store.get_autopilot(ap2.id).unwrap().enabled);
     let _ = std::fs::remove_dir_all(&dir);

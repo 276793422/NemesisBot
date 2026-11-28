@@ -288,7 +288,8 @@ async fn test_confirm_plan_anchor_downgrade_check_three_states() {
     let p1 = mk_parent("父甲", "整体可用\n[CHECK] re:全部交付");
     confirm_plan(
         &store,
-        None, // 集群未装配 → 子单派发诚实降级（不撞本断言关注点）
+        &[], // 集群未装配 → 候选池空，派发波诚实停车（不撞本断言关注点）
+        &no_backend,
         &p1,
         vec![
             sub("子甲1", "普通标准"),
@@ -305,7 +306,8 @@ async fn test_confirm_plan_anchor_downgrade_check_three_states() {
     let p2 = mk_parent("父乙", "整体可用\n[CHECK] re:全部交付");
     let out = confirm_plan(
         &store,
-        None,
+        &[],
+        &no_backend,
         &p2,
         vec![
             sub("子乙1", "普通标准"),
@@ -326,7 +328,8 @@ async fn test_confirm_plan_anchor_downgrade_check_three_states() {
     let p3 = mk_parent("父丙", "普通验收标准");
     confirm_plan(
         &store,
-        None,
+        &[],
+        &no_backend,
         &p3,
         vec![sub("子丙1", "普通标准")],
         &actor,
@@ -958,17 +961,59 @@ async fn test_estop_blocks_dispatch_family_entries() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// BUG 共享本地执行器 stub：LOCAL_DISPATCH_EXECUTOR 是进程级
-/// OnceLock（首装胜出）——本测试二进制内的 self 分臂测试共用同一 Arc，
-/// 各自持 PLAN_TEST_LOCK 串行 + delta 计数，互不踩计数。stub 只在
-/// target="self" 分臂被调（集群路径不受影响）。
+/// BUG 共享本地执行器 stub：执行面注册表是进程级共享全局——本测试
+/// 二进制内的 self 分臂测试共用同一 Arc，各自持注册表串行锁 +
+/// PLAN_TEST_LOCK + delta 计数，互不踩计数。stub 只在 target="self"
+/// 分臂被调（集群路径不受影响）。
 #[cfg(feature = "cluster")]
 struct RecordingLocalExecutor(std::sync::Mutex<Vec<(String, i64)>>);
 
 #[cfg(feature = "cluster")]
-impl crate::handlers::board::LocalDispatchExecutor for RecordingLocalExecutor {
-    fn submit(&self, req: crate::handlers::board::LocalDispatchRequest) -> Result<(), String> {
-        self.0.lock().unwrap().push((req.task_id, req.issue_id));
+impl crate::handlers::board::ExecutionBackend for RecordingLocalExecutor {
+    fn id(&self) -> &str {
+        "local"
+    }
+
+    fn declares(&self) -> Vec<crate::handlers::board::BackendCandidate> {
+        vec![]
+    }
+
+    fn can_run(&self, req: &crate::handlers::board::DispatchRequest) -> Result<bool, String> {
+        Ok(req.target.eq_ignore_ascii_case("self"))
+    }
+
+    fn max_inflight(&self, _node_id: &str) -> Option<u32> {
+        None
+    }
+
+    fn supports_file_anchor(&self, _node_id: &str) -> bool {
+        true
+    }
+
+    fn begin(&self, _req: &crate::handlers::board::DispatchRequest) -> Result<String, String> {
+        Ok(format!("local-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn submit(
+        &self,
+        task_id: &str,
+        req: crate::handlers::board::DispatchRequest,
+    ) -> Result<crate::handlers::board::BackendAdmission, String> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((task_id.to_string(), req.issue_id));
+        Ok(crate::handlers::board::BackendAdmission {
+            canonical_worker: "self".into(),
+            baseline_commit: None,
+        })
+    }
+
+    fn cancel(&self, _task_id: &str, _reason: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    fn status(&self) -> Result<(), String> {
         Ok(())
     }
 }
@@ -977,13 +1022,18 @@ impl crate::handlers::board::LocalDispatchExecutor for RecordingLocalExecutor {
 fn shared_local_executor() -> std::sync::Arc<RecordingLocalExecutor> {
     static SHARED: std::sync::OnceLock<std::sync::Arc<RecordingLocalExecutor>> =
         std::sync::OnceLock::new();
-    SHARED
-        .get_or_init(|| {
-            let exec = std::sync::Arc::new(RecordingLocalExecutor(Default::default()));
-            crate::handlers::board::install_local_dispatch_executor(exec.clone());
-            exec
-        })
-        .clone()
+    let exec = SHARED
+        .get_or_init(|| std::sync::Arc::new(RecordingLocalExecutor(Default::default())))
+        .clone();
+    // 每次调用都重注册（upsert-by-id 幂等）：注册表是进程级共享全局，
+    // 其他测试（execution_backend/tests.rs 注册表清场）会把本注册摘掉——
+    // OnceLock 只在首调注册的话，后续 get_or_init 命中缓存却不重新注册，
+    // 派发测试全部撞「本地执行器未装配」（幽灵缓存）。重注册 = 注册表
+    // 自愈，O(1) 原位替换。
+    crate::handlers::board::register_execution_backend(
+        exec.clone() as std::sync::Arc<dyn crate::handlers::board::ExecutionBackend>
+    );
+    exec
 }
 
 /// BUG 回归锁（手动派发缺 self 分臂）：WSAPI issue.dispatch 带
@@ -996,8 +1046,10 @@ fn shared_local_executor() -> std::sync::Arc<RecordingLocalExecutor> {
 #[cfg(feature = "cluster")]
 #[tokio::test]
 async fn test_issue_dispatch_self_targets_local_executor() {
+    // 注册表是进程级共享全局（B1.2）：与注册表清场测试互斥全程持有；
     // 派发路径读 PLAN_CACHE/RUNNING_PLANS 进程级全局（BUG-② 派发闸），
     // 与 plan 链测试按 issue id 撞库——串行持锁 + 开场清残留。
+    let _registry_serial = BACKEND_REGISTRY_TEST_LOCK.lock().await;
     let _serial = PLAN_TEST_LOCK.lock().await;
     clear_plan_globals();
 
@@ -1095,6 +1147,8 @@ async fn test_issue_dispatch_self_targets_local_executor() {
 #[cfg(feature = "cluster")]
 #[tokio::test]
 async fn test_dispatch_issue_core_self_delegates_to_local_executor() {
+    // 注册表是进程级共享全局（B1.2）：与注册表清场测试互斥全程持有。
+    let _registry_serial = BACKEND_REGISTRY_TEST_LOCK.lock().await;
     // 派发路径读 PLAN_CACHE/RUNNING_PLANS 进程级全局（BUG-② 派发闸）。
     let _serial = PLAN_TEST_LOCK.lock().await;
     clear_plan_globals();
@@ -1779,12 +1833,9 @@ async fn test_autopilot_crud_manual_run_and_history() {
         "placeholder must be substituted: {number}"
     );
 
-    // target 非空 + 集群缺失 → 建单前拒绝（不留半成品）。拒绝臂随编译形态：
-    // cluster 编译但未运行（nemesisbot 全量常态）→「集群未运行」；cluster
-    // 未编译（minimal-iot 裁剪档 / nightly feature-matrix 同形态）→
-    // 「cluster feature 未编译」。两者都是正确生产行为，按实际编译形态断言
-    // 对应臂（CI 本测试未像 dispatch/cancel 测试那样整体
-    // 门控，在无 cluster 编译下钉死单臂假红）。
+    // target 非空 + 集群缺失 → 建单前拒绝（不留半成品）。④-g 统一编排：
+    // 拒绝文案两编译形态同文「集群未运行」（backend_of 恒 None 判定，
+    // 不再按 feature 分叉文案）。
     let err = dispatch(
         &ctx,
         "autopilot.run",
@@ -1792,12 +1843,7 @@ async fn test_autopilot_crud_manual_run_and_history() {
     )
     .await
     .expect_err("dispatch target without cluster must error");
-    let expected = if cfg!(feature = "cluster") {
-        "集群未运行"
-    } else {
-        "cluster feature 未编译"
-    };
-    assert!(err.contains(expected), "{err}");
+    assert!(err.contains("集群未运行"), "{err}");
 
     // run 历史：origin=autopilot 的 issue（只有 target 空的那次）。
     let out = dispatch(&ctx, "autopilot.runs", serde_json::json!({ "id": ap_id }))
@@ -1948,7 +1994,8 @@ async fn auto_dispatch_on_without_cluster_leaves_trace_comment() {
         auto_dispatch: true,
         ..Default::default()
     };
-    let dispatched = super::auto_dispatch_with_config(Some(&on), &store, None, &issue, &actor);
+    let dispatched =
+        super::auto_dispatch_with_config(Some(&on), &store, &no_backend, &issue, &actor);
     assert!(!dispatched, "no cluster → dispatch must not succeed");
 
     let comments = store.list_comments(issue.id).unwrap();
@@ -1979,7 +2026,7 @@ async fn auto_dispatch_on_without_cluster_leaves_trace_comment() {
     assert!(!super::auto_dispatch_with_config(
         Some(&off),
         &store,
-        None,
+        &no_backend,
         &issue2,
         &actor,
     ));
@@ -1999,6 +2046,17 @@ async fn auto_dispatch_on_without_cluster_leaves_trace_comment() {
 #[cfg(feature = "cluster")]
 pub(super) fn store_of(ctx: &RequestContext) -> Arc<BoardStore> {
     ctx.state.board.as_ref().unwrap().store().clone()
+}
+
+/// ④-f/④-g 测试辅助：恒 None backend——派发波诚实停车（子单躺
+/// Backlog）/ target 规则建单前拒绝。调用方（锚点/w5/auto_dispatch/
+/// autopilot 直测族）全部集群形态 → helper 同闸；l23_tests 跨模块经
+/// pub(super) 复用。
+#[cfg(feature = "cluster")]
+pub(super) fn no_backend(
+    _: &str,
+) -> Option<std::sync::Arc<dyn nemesis_workflow_core::backend::ExecutionBackend>> {
+    None
 }
 
 /// 把 plan 预览直接种进缓存（绕过 LLM 一段；LLM 路径由 nemesis-board
@@ -2211,28 +2269,30 @@ async fn issue_plan_confirm_creates_children_with_deps_origin_and_honest_degrade
     for cid in &created {
         assert_eq!(store.get_issue(*cid).unwrap().status, IssueStatus::Backlog);
     }
-    // 无集群 → 首张（无依赖、走到派发核心）留诚实降级评论；后两张依赖
-    // 未满足（首张没派出去）→ 走依赖闸暂缓，进响应 deferred 数组（标准
-    // 流程，不刷评论——补派触发器会在依赖 done 后重试）。
+    // 无集群（候选池空）→ 首张（无依赖、走到目标解析）走停车路径：⏸
+    // 暂缓评论 + 进响应 deferred 数组；后两张依赖未满足（首张没派出去）
+    // → 走依赖闸暂缓，同样进 deferred（标准流程，不刷评论——补派触发器
+    // 会在依赖 done 后重试）。集群缺席 = 候选池空自然停车，不再 Err
+    // （③-c-2 派发核心化口径）。
     let deferred: Vec<i64> = out["deferred"]
         .as_array()
         .unwrap()
         .iter()
         .map(|v| v.as_i64().unwrap())
         .collect();
-    assert_eq!(deferred, vec![ib, ic]);
+    assert_eq!(deferred, vec![ia, ib, ic]);
     let comments_a = store.list_comments(ia).unwrap();
     assert!(
         comments_a
             .iter()
-            .any(|c| c.content.contains("自动派发失败")),
-        "first child should carry honest degrade comment"
+            .any(|c| c.content.contains(nemesis_board::PARK_NOTICE_MARK)),
+        "first child should carry ⏸ park notice"
     );
     assert!(store.list_comments(ib).unwrap().is_empty());
-    // 无派发 → 父单保持 backlog。
+    // 无派发且全部子单未开工 → 父单转 blocked 显形（停车场父单受阻联动）。
     assert_eq!(
         store.get_issue(parent_id).unwrap().status,
-        IssueStatus::Backlog
+        IssueStatus::Blocked
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2283,14 +2343,24 @@ async fn dispatch_subissue_auto_gates_dependency_status_and_active_dispatch() {
         super::dispatch_subissue_auto(&store, None, a.id, &actor, true).unwrap(),
         None
     );
-    // 依赖 done 后放行 → 无集群时走到派发核心，诚实报集群缺失（证明
-    // 已越过依赖闸）。
+    // 依赖 done 后放行 → 无集群（候选池空）走到目标解析停车路径：⏸
+    // 暂缓评论落盘（证明已越过依赖闸——依赖未满足时在闸上早退
+    // Ok(None)，不落评论）。集群缺席 = 候选池空自然停车，不再 Err
+    // （③-c-2 派发核心化口径）。
     store
         .transition_issue(a.id, IssueStatus::Done, &actor)
         .unwrap();
-    let err = super::dispatch_subissue_auto(&store, None, b.id, &actor, true)
-        .expect_err("past dep gate + no cluster must reach dispatch core error");
-    assert!(err.contains("集群未运行"), "{err}");
+    assert_eq!(
+        super::dispatch_subissue_auto(&store, None, b.id, &actor, true).unwrap(),
+        None
+    );
+    let comments_b = store.list_comments(b.id).unwrap();
+    assert!(
+        comments_b
+            .iter()
+            .any(|c| c.content.contains(nemesis_board::PARK_NOTICE_MARK)),
+        "past dep gate + no cluster must park with ⏸ notice"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2515,8 +2585,9 @@ async fn on_issue_settled_syncs_parent_and_attempts_redispatch() {
     store.set_issue_dependencies(b.id, &[a.id]).unwrap();
 
     // A 落定 done：父单联动（B 未 done → 不收口）+ B 补派尝试（依赖闸
-    // 已放行，无集群 → 派发核心报错，仅 warn 留痕——集群缺失是系统性
-    // 状态，不逐单刷评论）。B 保持 backlog 等真机路径。
+    // 已放行，无集群 = 候选池空 → 停车路径落 ⏸ 暂缓评论留痕，B 保持
+    // backlog 等 sweep 重试；a 已 done → 兄弟不全未开工，父单不转
+    // blocked）。③-c-2 口径：集群缺席不再 Err。
     store
         .transition_issue(a.id, IssueStatus::Done, &actor)
         .unwrap();
@@ -2527,7 +2598,13 @@ async fn on_issue_settled_syncs_parent_and_attempts_redispatch() {
     );
     let b_issue = store.get_issue(b.id).unwrap();
     assert_eq!(b_issue.status, IssueStatus::Backlog);
-    assert!(store.list_comments(b.id).unwrap().is_empty());
+    let comments_b = store.list_comments(b.id).unwrap();
+    assert!(
+        comments_b
+            .iter()
+            .any(|c| c.content.contains(nemesis_board::PARK_NOTICE_MARK)),
+        "redispatch attempt under no cluster must park with ⏸ notice"
+    );
 
     // B 也落定 done → 父单收口 in_review。
     store
@@ -3210,7 +3287,14 @@ async fn test_fire_autopilot_auto_plan_false_unchanged() {
     let ctx = make_ctx_with_board(&dir);
     let store = ctx.state.board.as_ref().unwrap().store().clone();
     let actor = nemesis_board::Actor::admin("admin");
-    let out = fire_autopilot(&store, None, &p3_ap(&store, "常规", false), &actor, None).unwrap();
+    let out = fire_autopilot(
+        &store,
+        &no_backend,
+        &p3_ap(&store, "常规", false),
+        &actor,
+        None,
+    )
+    .unwrap();
     assert_eq!(out["ran"], true);
     assert!(out["auto_plan"].is_null(), "auto_plan=false → null: {out}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -3241,7 +3325,7 @@ async fn test_fire_autopilot_passes_acceptance_criteria_to_issue() {
         session_key: None,
     };
     let ap = store.create_autopilot(&n).unwrap();
-    let out = fire_autopilot(&store, None, &ap, &actor, None).unwrap();
+    let out = fire_autopilot(&store, &no_backend, &ap, &actor, None).unwrap();
     let issue = store.get_issue(out["issue_id"].as_i64().unwrap()).unwrap();
     assert_eq!(
         issue.acceptance_criteria.as_deref(),
@@ -3251,7 +3335,7 @@ async fn test_fire_autopilot_passes_acceptance_criteria_to_issue() {
     );
 
     let ap_empty = p3_ap(&store, "不填", false);
-    let out2 = fire_autopilot(&store, None, &ap_empty, &actor, None).unwrap();
+    let out2 = fire_autopilot(&store, &no_backend, &ap_empty, &actor, None).unwrap();
     let issue2 = store.get_issue(out2["issue_id"].as_i64().unwrap()).unwrap();
     // 契约更新（根修）：规则不填 → issue 萭 store 自动
     // 生成 AC（任务形态）——此前「为空保守转人工」语义被自动生成取代，
@@ -3270,13 +3354,36 @@ async fn test_fire_autopilot_passes_acceptance_criteria_to_issue() {
 
 #[cfg(feature = "cluster")]
 #[tokio::test]
-async fn test_fire_autopilot_auto_plan_true_without_context_skips_honestly() {
-    // CLI 手跑（auto_plan=None）+ auto_plan=true → skipped 说明，不报错不炸。
+async fn test_fire_autopilot_auto_plan_true_without_context_seam_passthrough() {
+    // ④-d：CLI 手跑（auto_plan=None）+ auto_plan=true → web 臂把 None
+    // 透传 S3 接缝，skipped 判定在 bot 效果层（double 模拟其响应形态；
+    // 槽是进程级全局，持锁串行防互踩）。
+    let _serial = PLAN_TEST_LOCK.lock().await;
     let dir = unique_dir("ap-auto-plan-cli");
     let ctx = make_ctx_with_board(&dir);
     let store = ctx.state.board.as_ref().unwrap().store().clone();
     let actor = nemesis_board::Actor::admin("admin");
-    let out = fire_autopilot(&store, None, &p3_ap(&store, "CLI 触发", true), &actor, None).unwrap();
+    let got_none = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    effect_seams::install_autoplan_fire(Arc::new({
+        let got_none = got_none.clone();
+        move |req| {
+            if req.auto_plan.is_none() {
+                got_none.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(serde_json::json!({
+                "status": "skipped",
+                "reason": "auto_plan=true 但本入口无 moderator/事件上下文（CLI 手跑），未触发拆解",
+            }))
+        }
+    }));
+    let out = fire_autopilot(
+        &store,
+        &no_backend,
+        &p3_ap(&store, "CLI 触发", true),
+        &actor,
+        None,
+    )
+    .unwrap();
     assert_eq!(out["auto_plan"]["status"], "skipped");
     assert!(
         out["auto_plan"]["reason"]
@@ -3285,13 +3392,21 @@ async fn test_fire_autopilot_auto_plan_true_without_context_skips_honestly() {
             .contains("无 moderator/事件上下文"),
         "reason 应说明入口缺上下文: {out}"
     );
+    assert!(
+        got_none.load(std::sync::atomic::Ordering::SeqCst),
+        "web 臂应把 auto_plan=None 透传接缝"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(feature = "cluster")]
 #[tokio::test]
-async fn test_fire_autopilot_auto_plan_true_empty_slot_degrades_with_comment() {
-    // 槽空（moderator 未装配）→ WARN + 系统评论诚实降级，cron 回调不炸。
+async fn test_fire_autopilot_auto_plan_true_empty_seam_slot_reports_failed() {
+    // ④-d：S3 接缝 Err → auto_plan 落 failed JSON 诚实降级，cron 回调不炸。
+    // 装「拒绝 double」模拟槽空（S1/S3 槽是进程级全局且装后不清除——其他
+    // 装 double 的测试先跑会让真槽非空，拒绝 double 保证顺序无关；真实
+    // 槽空文案由 effect_seams 槽空臂与 bot 侧测试覆盖）。
+    let _serial = PLAN_TEST_LOCK.lock().await;
     let dir = unique_dir("ap-auto-plan-empty-slot");
     let ctx = make_ctx_with_board(&dir);
     let store = ctx.state.board.as_ref().unwrap().store().clone();
@@ -3300,26 +3415,25 @@ async fn test_fire_autopilot_auto_plan_true_empty_slot_degrades_with_comment() {
         moderator_slot: Arc::new(parking_lot::RwLock::new(None)), // 永不填充
         home: dir.clone(),
         hub: None,
-        cluster: None,
     };
+    effect_seams::install_autoplan_fire(Arc::new(|_req| {
+        Err("autopilot 发车效果面未装配（gateway 未安装 board 效果层）".to_string())
+    }));
     let out = fire_autopilot(
         &store,
-        None,
+        &no_backend,
         &p3_ap(&store, "槽空", true),
         &actor,
         Some(&ap_ctx),
     )
     .unwrap();
-    assert_eq!(out["auto_plan"]["status"], "skipped");
-    assert_eq!(out["auto_plan"]["reason"], "moderator loop 未就绪");
-    // 系统评论落痕（下轮触发自动恢复的可观测性）。
-    let issue_id = out["issue_id"].as_i64().unwrap();
-    let comments = store.list_comments(issue_id).unwrap();
+    assert_eq!(out["auto_plan"]["status"], "failed");
     assert!(
-        comments
-            .iter()
-            .any(|c| c.content.contains("moderator agent 未就绪")),
-        "应有降级系统评论: {comments:?}"
+        out["auto_plan"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("autopilot 发车效果面未装配"),
+        "reason 应说明接缝槽空: {out}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3460,7 +3574,8 @@ async fn test_confirm_plan_subs_inherit_parent_project_id() {
         .unwrap();
     confirm_plan(
         &store,
-        None, // 集群未装配 → 子单派发诚实降级（不撞本断言关注点）
+        &[], // 集群未装配 → 候选池空，派发波诚实停车（不撞本断言关注点）
+        &no_backend,
         &parent,
         vec![nemesis_board::PlannedSubIssue {
             title: "子单".to_string(),
@@ -4988,14 +5103,18 @@ async fn fallback_sweep_revives_parked_issue() {
 }
 
 // 拓扑硬闸（双端真机 根修）：远端目标 + file: 锚点 = 拒绝派发
-// （被测 fn 本体 cluster-gated → 测试同守卫，无 feature 编译期消失）
+// （被测 fn 本体 cluster-gated → 测试同守卫，无 feature 编译期消失）。
+// B1.4 后可达性判定收编进 backend `supports_file_anchor`（本节点 id/名
+// 谓词，cluster_backend 测试覆盖）——本面只测「可达性入参 × 锚点形态」
+// 矩阵：reachable=false 模拟远端，reachable=true 模拟同 workspace 目标。
 
 #[test]
 #[cfg(feature = "cluster")]
 fn remote_file_anchor_gate_rejects_remote_target() {
     let ac = "文件存在\n[CHECK] file:deploy_demo/index.html exists\n[CHECK] re:已创建";
-    let reason = super::reject_remote_file_anchors(Some(ac), "Node-B", "node-a-xyz", "Node-A")
-        .expect("远端目标 + file: 锚点必须拒绝");
+    let reason =
+        nemesis_workflow_core::dispatch::reject_remote_file_anchors(Some(ac), "Node-B", false)
+            .expect("远端目标 + file: 锚点必须拒绝");
     assert!(reason.contains("拒绝派发"), "拒绝理由需说明闸门：{reason}");
     assert!(
         reason.contains("Node-B"),
@@ -5016,40 +5135,48 @@ fn remote_file_anchor_gate_rejects_remote_target() {
 fn remote_file_anchor_gate_allows_content_regex_only() {
     let ac = "[CHECK] re:已创建 index[.]html\n普通语义验收行";
     assert!(
-        super::reject_remote_file_anchors(Some(ac), "Node-B", "node-a-xyz", "Node-A").is_none(),
+        nemesis_workflow_core::dispatch::reject_remote_file_anchors(Some(ac), "Node-B", false)
+            .is_none(),
         "纯 re: 锚点跨节点安全，不得拦截"
     );
 }
 
 #[test]
 #[cfg(feature = "cluster")]
-fn remote_file_anchor_gate_allows_local_target_by_id_and_name() {
+fn remote_file_anchor_gate_allows_reachable_target() {
     let ac = "[CHECK] file:deploy_demo/index.html exists";
-    // 按 id 命中本节点。
+    // 可达目标（同 workspace）放行——不管 target 写的是 id 还是名称
+    // （归属判定已收编进 backend supports_file_anchor）。
     assert!(
-        super::reject_remote_file_anchors(Some(ac), "node-a-xyz", "node-a-xyz", "Node-A").is_none()
+        nemesis_workflow_core::dispatch::reject_remote_file_anchors(Some(ac), "node-a-xyz", true)
+            .is_none()
     );
-    // 按名称命中本节点。
     assert!(
-        super::reject_remote_file_anchors(Some(ac), "Node-A", "node-a-xyz", "Node-A").is_none()
+        nemesis_workflow_core::dispatch::reject_remote_file_anchors(Some(ac), "Node-A", true)
+            .is_none()
     );
-    // 大小写不敏感。
     assert!(
-        super::reject_remote_file_anchors(Some(ac), "node-a", "node-a-xyz", "Node-A").is_none()
+        nemesis_workflow_core::dispatch::reject_remote_file_anchors(Some(ac), "node-a", true)
+            .is_none()
     );
 }
 
 #[test]
 #[cfg(feature = "cluster")]
 fn remote_file_anchor_gate_no_criteria_or_no_file_anchor() {
-    assert!(super::reject_remote_file_anchors(None, "Node-B", "node-a-xyz", "Node-A").is_none());
     assert!(
-        super::reject_remote_file_anchors(Some(""), "Node-B", "node-a-xyz", "Node-A").is_none()
+        nemesis_workflow_core::dispatch::reject_remote_file_anchors(None, "Node-B", false)
+            .is_none()
+    );
+    assert!(
+        nemesis_workflow_core::dispatch::reject_remote_file_anchors(Some(""), "Node-B", false)
+            .is_none()
     );
     // 混合形态：有 file: 就拦（file: 是误杀源，re: 不救）。
     let mixed = "[CHECK] re:交付完成\n[CHECK] file:info.txt contains:kangjinlong";
     assert!(
-        super::reject_remote_file_anchors(Some(mixed), "Node-B", "node-a-xyz", "Node-A").is_some()
+        nemesis_workflow_core::dispatch::reject_remote_file_anchors(Some(mixed), "Node-B", false)
+            .is_some()
     );
 }
 
@@ -5061,7 +5188,8 @@ fn remote_file_anchor_gate_ignores_unsafe_path_anchors() {
     // review 侧已有降级路径，不在派发面重复惩罚）。
     let ac = r"[CHECK] file:C:\evil\x exists";
     assert!(
-        super::reject_remote_file_anchors(Some(ac), "Node-B", "node-a-xyz", "Node-A").is_none()
+        nemesis_workflow_core::dispatch::reject_remote_file_anchors(Some(ac), "Node-B", false)
+            .is_none()
     );
 }
 
@@ -5700,18 +5828,34 @@ async fn project_resume_no_match_carries_b1_detail() {
         .unwrap();
 
     // 离线集群：无任何候选 → dry_run 预览行附「无在线候选节点」明细。
-    let out = super::project_resume(&store, &cluster, None, project.id, true, &actor)
-        .await
-        .unwrap();
+    let out = super::project_resume(
+        &store,
+        &super::dispatch::matcher_candidates(&store, &cluster),
+        &|t: &str| super::dispatch::resolve_remote_backend(t, Some(&cluster), &store),
+        None,
+        project.id,
+        true,
+        &actor,
+    )
+    .await
+    .unwrap();
     let row = &out["candidates"][0];
     assert_eq!(row["issue_id"], child.id);
     assert_eq!(row["target"], "无匹配（兜底未开或无在线节点）");
     assert_eq!(row["match_detail"], "无在线候选节点");
 
     // 执行路径：失败行同样附明细。
-    let out = super::project_resume(&store, &cluster, None, project.id, false, &actor)
-        .await
-        .unwrap();
+    let out = super::project_resume(
+        &store,
+        &super::dispatch::matcher_candidates(&store, &cluster),
+        &|t: &str| super::dispatch::resolve_remote_backend(t, Some(&cluster), &store),
+        None,
+        project.id,
+        false,
+        &actor,
+    )
+    .await
+    .unwrap();
     assert_eq!(out["dispatched"], 0);
     assert_eq!(out["failed"][0]["match_detail"], "无在线候选节点");
 
@@ -5736,15 +5880,198 @@ async fn project_resume_no_match_carries_b1_detail() {
         build: String::new(),
         security_level: None,
     });
-    let out = super::project_resume(&store, &cluster, None, project.id, true, &actor)
-        .await
-        .unwrap();
+    let out = super::project_resume(
+        &store,
+        &super::dispatch::matcher_candidates(&store, &cluster),
+        &|t: &str| super::dispatch::resolve_remote_backend(t, Some(&cluster), &store),
+        None,
+        project.id,
+        true,
+        &actor,
+    )
+    .await
+    .unwrap();
     let row = &out["candidates"][0];
     assert_eq!(row["target"], "node-rs");
     assert!(
         row.get("match_detail").is_none(),
         "有匹配行不得附明细：{row}"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 混源候选池接线回归锁（混源计划；冒烟 A 生产接线缺口）：候选池单一
+/// 入口必须实现「集群在线节点 ∪（开关开）注册表非集群 backend declares()」。
+/// 四臂：①缺省关 = 池恒等于在线节点投影（现网零变化——本地 backend 在场
+/// 也不进池）；②开 = "self" 伪节点并入同池（并集不替换）；③status 问询
+/// Err 的 backend 跳过（status 契约「Err = 合并跳过」）；④集群已宣告同 id
+/// 不双计（首宣告者胜出，owner_backend_of_node 同语义）。
+#[cfg(feature = "cluster")]
+struct MixedPoolProbeBackend {
+    nodes: Vec<(&'static str, &'static str)>,
+    fail_status: bool,
+}
+
+#[cfg(feature = "cluster")]
+impl crate::handlers::board::ExecutionBackend for MixedPoolProbeBackend {
+    fn id(&self) -> &str {
+        "mixed-pool-probe"
+    }
+
+    fn declares(&self) -> Vec<crate::handlers::board::BackendCandidate> {
+        self.nodes
+            .iter()
+            .map(|(id, name)| crate::handlers::board::BackendCandidate {
+                id: (*id).into(),
+                name: (*name).into(),
+                role: "worker".into(),
+                tags: vec![],
+                capabilities: vec![],
+                professions: vec![],
+                tier: None,
+                runtime_backend: None,
+            })
+            .collect()
+    }
+
+    fn can_run(&self, _req: &crate::handlers::board::DispatchRequest) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    fn max_inflight(&self, _node_id: &str) -> Option<u32> {
+        None
+    }
+
+    fn supports_file_anchor(&self, _node_id: &str) -> bool {
+        false
+    }
+
+    fn begin(&self, _req: &crate::handlers::board::DispatchRequest) -> Result<String, String> {
+        Err("probe 不承接派发".into())
+    }
+
+    fn submit(
+        &self,
+        _task_id: &str,
+        _req: crate::handlers::board::DispatchRequest,
+    ) -> Result<crate::handlers::board::BackendAdmission, String> {
+        Err("probe 不承接派发".into())
+    }
+
+    fn cancel(&self, _task_id: &str, _reason: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    fn status(&self) -> Result<(), String> {
+        if self.fail_status {
+            Err("probe 未就绪".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn matcher_candidates_mixed_pool_flag_gate() {
+    // 注册表是进程级共享全局——全程持锁串行（BACKEND_REGISTRY_TEST_LOCK 纪律）。
+    let _serial = BACKEND_REGISTRY_TEST_LOCK.lock().await;
+    let dir = unique_dir("mixed-pool");
+    let store = Arc::new(BoardStore::open(&dir.join("board.db"), "NB").unwrap());
+    let cluster = offline_cluster(&dir, "node-master");
+    // 一个在线 worker 节点（生产路径 = merge_real_node_info，与
+    // project_resume_no_match 测试同形态）。
+    cluster.set_rpc_client(Arc::new(nemesis_cluster::rpc::client::RpcClient::new()));
+    cluster.merge_real_node_info(&nemesis_cluster::cluster::RealNodeInfo {
+        id: "node-rs".into(),
+        name: "RsWorker".into(),
+        address: "127.0.0.1:19998".into(),
+        rpc_port: 0,
+        addresses: Vec::new(),
+        role: NodeRole::Worker,
+        category: "development".into(),
+        capabilities: vec![],
+        tags: vec!["rust".into()],
+        professions: Vec::new(),
+        tier: None,
+        agents: Vec::new(),
+        runtime_backend: None,
+        node_type: "agent".into(),
+        build: String::new(),
+        security_level: None,
+    });
+
+    // 本地 backend（declares "self"）在场注册——关闸也必须不进池。
+    crate::handlers::board::register_execution_backend(Arc::new(MixedPoolProbeBackend {
+        nodes: vec![("self", "本机")],
+        fail_status: false,
+    })
+        as Arc<dyn crate::handlers::board::ExecutionBackend>);
+
+    // ① 缺省关：池 = 在线节点投影，self 不进池（现网零变化）。
+    let off = super::dispatch::matcher_candidates_with_flag(&store, &cluster, false);
+    let ids: Vec<&str> = off.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["node-rs"],
+        "关闸：本地 backend 在场也不进池：{ids:?}"
+    );
+
+    // ② 开：self 并入同池（并集不替换；granted-tags 合并链照常收尾）。
+    let on = super::dispatch::matcher_candidates_with_flag(&store, &cluster, true);
+    let mut ids: Vec<&str> = on.iter().map(|c| c.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec!["node-rs", "self"],
+        "开闸：本地池并入同池匹配：{ids:?}"
+    );
+
+    // ③ status Err 的 backend 跳过（不进池，诚实停车优于发车撞墙）。
+    crate::handlers::board::register_execution_backend(Arc::new(MixedPoolProbeBackend {
+        nodes: vec![("node-neg", "NegNode")],
+        fail_status: true,
+    })
+        as Arc<dyn crate::handlers::board::ExecutionBackend>);
+    let neg = super::dispatch::matcher_candidates_with_flag(&store, &cluster, true);
+    assert!(
+        neg.iter().all(|c| c.id != "node-neg"),
+        "status Err = 合并跳过：{neg:?}"
+    );
+
+    // ④ 同 backend status 恢复：declares 进池；集群已宣告同 id（node-rs）
+    // 不双计；首宣告者胜出（保留集群投影真名）。
+    crate::handlers::board::register_execution_backend(Arc::new(MixedPoolProbeBackend {
+        nodes: vec![("node-neg", "NegNode"), ("node-rs", "DupNode")],
+        fail_status: false,
+    })
+        as Arc<dyn crate::handlers::board::ExecutionBackend>);
+    let ok = super::dispatch::matcher_candidates_with_flag(&store, &cluster, true);
+    assert!(
+        ok.iter().any(|c| c.id == "node-neg"),
+        "status Ok 后进池：{ok:?}"
+    );
+    assert_eq!(
+        ok.iter().filter(|c| c.id == "node-rs").count(),
+        1,
+        "集群同 id 不双计：{ok:?}"
+    );
+    assert_eq!(
+        ok.iter()
+            .find(|c| c.id == "node-rs")
+            .map(|c| c.name.as_str()),
+        Some("RsWorker"),
+        "首宣告者胜出：保留集群投影真名"
+    );
+
+    // 清场：probe 改声明空集（注册表残留声明唯一化——防 owner_backend_of_node
+    // 劫持其他测试的节点查找；upsert 幂等，进程级注册表自愈惯例）。
+    crate::handlers::board::register_execution_backend(Arc::new(MixedPoolProbeBackend {
+        nodes: vec![],
+        fail_status: false,
+    })
+        as Arc<dyn crate::handlers::board::ExecutionBackend>);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -6277,6 +6604,7 @@ async fn test_cascade_cancels_through_terminal_middle_node() {
 /// 「已取消」谎言评论。单线程确定性回归锁：成功路径上 ⛔ 评论必须出现在
 /// status_change（"→ cancelled"）之后（list_comments 按 id ASC = 插入序）；
 /// 竞态失败路径（转移被终态拒绝）由此结构性零评论——无谎言可留。
+#[cfg(feature = "cluster")]
 #[tokio::test]
 async fn cascade_cancel_comment_lands_after_transition() {
     let dir = unique_dir("cascade-comment-order");
@@ -6329,20 +6657,21 @@ async fn cascade_cancel_comment_lands_after_transition() {
 /// EST 闸判定可测内核：未装配/已释放 = 不冻结（等价旧行为），engaged =
 /// 冻结；文案含释放指引。BOARD_ESTOP 全局槽的 engaged 态不在单测内联
 /// 装配（OnceLock 进程级，与并行派发测试互踩）——接线由 gateway 装配点
-/// 保证（BASELINE_PUSHER 同款先例）。
-#[cfg(feature = "cluster")]
+/// 保证（BASELINE_PUSHER 同款先例）。B2.2 探针化后判定面走
+/// AgentEstopProbe 适配器（EstopState 不实现核心 trait——孤儿规则 newtype）。
 #[test]
 fn test_estop_dispatch_frozen_pure_helper() {
     assert!(!super::estop_dispatch_frozen(None), "未装配 = 不冻结");
     let estop = Arc::new(nemesis_agent::estop::EstopState::new());
+    let probe = super::AgentEstopProbe(estop.clone());
     assert!(
-        !super::estop_dispatch_frozen(Some(&estop)),
+        !super::estop_dispatch_frozen(Some(&probe)),
         "released = 不冻结"
     );
     estop.trigger();
-    assert!(super::estop_dispatch_frozen(Some(&estop)), "engaged = 冻结");
+    assert!(super::estop_dispatch_frozen(Some(&probe)), "engaged = 冻结");
     estop.release();
-    assert!(!super::estop_dispatch_frozen(Some(&estop)), "释放后恢复");
+    assert!(!super::estop_dispatch_frozen(Some(&probe)), "释放后恢复");
     let err = super::estop_frozen_error();
     assert!(err.contains("estop") && err.contains("release"), "{err}");
 }
@@ -6492,7 +6821,7 @@ fn agt_dispatch_prompt_renders_all_optional_sections() {
         .unwrap();
     issue.acceptance_criteria = None;
     // 验收标准 None → 兜底文案（231-232）；assets/experience/feedback 全 Some（247/252/236-243）
-    let p = build_dispatch_prompt(
+    let p = nemesis_workflow_core::dispatch::build_dispatch_prompt(
         &issue,
         Some("## 任务资产\nASSET-SECTION"),
         Some("上轮差距：缺测试"),
@@ -6513,7 +6842,8 @@ fn agt_dispatch_prompt_renders_all_optional_sections() {
             ..Default::default()
         })
         .unwrap();
-    let p2 = build_dispatch_prompt(&issue2, None, None, None, None);
+    let p2 =
+        nemesis_workflow_core::dispatch::build_dispatch_prompt(&issue2, None, None, None, None);
     assert!(p2.contains("必须包含回归测试"), "{p2}");
     assert!(!p2.contains("上轮验收意见"), "{p2}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -6537,12 +6867,14 @@ fn dispatch_prompt_renders_redispatch_round_and_loop_marker_contract() {
         .unwrap();
 
     // 首派（attempt=None）：不渲染重派段（prompt 字节与历史一致）。
-    let first = build_dispatch_prompt(&issue, None, None, None, None);
+    let first =
+        nemesis_workflow_core::dispatch::build_dispatch_prompt(&issue, None, None, None, None);
     assert!(!first.contains("重派轮次"), "{first}");
     assert!(!first.contains("REDISPATCH_LOOP"), "{first}");
 
     // 第 3 次派发（第 2 次重派）：渲染轮次段 + 循环升级契约。
-    let third = build_dispatch_prompt(&issue, None, None, None, Some(3));
+    let third =
+        nemesis_workflow_core::dispatch::build_dispatch_prompt(&issue, None, None, None, Some(3));
     assert!(third.contains("重派轮次（第 3 次派发）"), "{third}");
     assert!(third.contains("此前已被派发 2 次"), "{third}");
     assert!(third.contains("REDISPATCH_LOOP:"), "{third}");
@@ -7499,10 +7831,6 @@ struct AgtBadPlannerProvider;
 /// 恒输出合法 plan JSON 的 provider。
 #[cfg(feature = "cluster")]
 struct AgtGoodPlannerProvider;
-/// 恒 Err 的 provider（planner LLM 调用失败臂）。
-#[cfg(feature = "cluster")]
-struct AgtDownProvider;
-
 #[cfg(feature = "cluster")]
 const AGT_PLAN_JSON: &str = r#"[{"title":"子任务甲","acceptance_criteria":"存在回归测试"},{"title":"子任务乙","depends_on":[0]}]"#;
 
@@ -7554,270 +7882,6 @@ impl LlmProvider for AgtGoodPlannerProvider {
     }
 }
 
-#[cfg(feature = "cluster")]
-#[async_trait::async_trait]
-impl LlmProvider for AgtDownProvider {
-    async fn chat(
-        &self,
-        _: &str,
-        _: Vec<LlmMessage>,
-        _: Option<nemesis_agent::types::ChatOptions>,
-        _: Vec<nemesis_agent::types::ToolDefinition>,
-    ) -> Result<LlmResponse, String> {
-        Err("provider down".to_string())
-    }
-}
-
-/// 捕获全部 user 消息文本的 provider（等待预算注入断言；恒回合法计划）。
-#[cfg(feature = "cluster")]
-struct AgtPromptCaptureProvider(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
-
-#[cfg(feature = "cluster")]
-#[async_trait::async_trait]
-impl LlmProvider for AgtPromptCaptureProvider {
-    async fn chat(
-        &self,
-        _: &str,
-        messages: Vec<LlmMessage>,
-        _: Option<nemesis_agent::types::ChatOptions>,
-        _: Vec<nemesis_agent::types::ToolDefinition>,
-    ) -> Result<LlmResponse, String> {
-        if let Some(m) = messages.iter().rfind(|m| m.role == "user") {
-            self.0.lock().unwrap().push(m.content.clone());
-        }
-        Ok(LlmResponse {
-            finish_reason: None,
-            escalated_to: None,
-            content: AGT_PLAN_JSON.to_string(),
-            tool_calls: Vec::new(),
-            finished: true,
-            reasoning_content: None,
-            usage: None,
-            raw_request_body: None,
-            raw_response_body: None,
-        })
-    }
-}
-
-/// 等待预算注入（run_planner 新参）：Some(secs) → user prompt 带
-/// 「讨论评审等待预算」段与具体值；None → 段不渲染（字节与历史一致）。
-#[cfg(feature = "cluster")]
-#[tokio::test]
-async fn agt_run_planner_discussion_wait_hint_injected() {
-    let dir = unique_dir("agt-wait-hint");
-    let ctx = make_ctx_with_board(&dir);
-    let store = store_of(&ctx);
-    let parent = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "预算注入父单".into(),
-            ..Default::default()
-        })
-        .unwrap();
-
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let al = Arc::new(AgentLoop::new(
-        Box::new(AgtPromptCaptureProvider(seen.clone())),
-        AgentConfig::default(),
-    ));
-    super::run_planner(&al, &parent, Vec::new(), None, Some(600), None)
-        .await
-        .unwrap();
-    let first = seen.lock().unwrap()[0].clone();
-    assert!(first.contains("讨论评审等待预算"), "{first}");
-    assert!(first.contains("review_wait_secs = 600"), "{first}");
-    assert!(first.contains("0=不等直接裁决"), "{first}");
-
-    // None = 不渲染（无该段——传导面关断时不污染既有 prompt 字节）。
-    super::run_planner(&al, &parent, Vec::new(), None, None, None)
-        .await
-        .unwrap();
-    let second = seen.lock().unwrap()[1].clone();
-    assert!(!second.contains("讨论评审等待预算"), "{second}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[cfg(feature = "cluster")]
-#[tokio::test]
-async fn agt_run_planner_surrender_llm_fail_and_success() {
-    let dir = unique_dir("agt-planner");
-    let ctx = make_ctx_with_board(&dir);
-    let store = store_of(&ctx);
-    let parent = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "拆解父单".into(),
-            ..Default::default()
-        })
-        .unwrap();
-
-    // 解析失败重试 ≤2 → 3 轮后诚实放弃（重试循环全臂）
-    let al = Arc::new(AgentLoop::new(
-        Box::new(AgtBadPlannerProvider),
-        AgentConfig::default(),
-    ));
-    let err = super::run_planner(&al, &parent, Vec::new(), None, None, None)
-        .await
-        .unwrap_err();
-    assert!(err.contains("连续 3 轮无法解析"), "{err}");
-
-    // LLM 调用失败：不消耗解析轮，独立归类
-    let al_down = Arc::new(AgentLoop::new(
-        Box::new(AgtDownProvider),
-        AgentConfig::default(),
-    ));
-    let err2 = super::run_planner(&al_down, &parent, Vec::new(), None, None, None)
-        .await
-        .unwrap_err();
-    assert!(err2.contains("planner LLM 调用失败"), "{err2}");
-
-    // 合法 JSON → 直接成功返回（Ok 臂）
-    let al_ok = Arc::new(AgentLoop::new(
-        Box::new(AgtGoodPlannerProvider),
-        AgentConfig::default(),
-    ));
-    let (subs, downgrades) = super::run_planner(
-        &al_ok,
-        &parent,
-        vec!["过往经验: 先补测试".into()],
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(subs.len(), 2);
-    assert_eq!(subs[1].depends_on, vec![0]);
-    assert!(downgrades.is_empty(), "严格可过的计划零降级");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[cfg(feature = "cluster")]
-#[tokio::test]
-async fn agt_execute_plan_chain_planned_failure_and_auto_confirm() {
-    // 写/读进程级 plan 全局——串行持锁 + 开场清残留（与派发闸测试同纪律）。
-    let _serial = PLAN_TEST_LOCK.lock().await;
-    clear_plan_globals();
-    let dir = unique_dir("agt-chain");
-    std::fs::create_dir_all(&dir).unwrap();
-    let ctx = make_ctx_with_board(&dir);
-    let store = store_of(&ctx);
-    let parent = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "链父单".into(),
-            ..Default::default()
-        })
-        .unwrap();
-    let actor = Actor::admin("agt");
-    let hub = EventHub::new();
-    let al_bad = Arc::new(AgentLoop::new(
-        Box::new(AgtBadPlannerProvider),
-        AgentConfig::default(),
-    ));
-
-    // planner 失败 → 链内发布 plan_failed + Err 透传
-    let err = super::execute_plan_chain(
-        &store,
-        None,
-        al_bad.clone(),
-        parent.clone(),
-        actor.clone(),
-        "agt-plan-fail",
-        None,
-        Some(&hub),
-        1,
-    )
-    .await
-    .unwrap_err();
-    assert!(err.contains("连续 3 轮无法解析"), "{err}");
-
-    // 成功拆解 + auto_confirm 关（home None → fail-closed 回人工）→ planned
-    let al_ok = Arc::new(AgentLoop::new(
-        Box::new(AgtGoodPlannerProvider),
-        AgentConfig::default(),
-    ));
-    let out = super::execute_plan_chain(
-        &store,
-        None,
-        al_ok.clone(),
-        parent.clone(),
-        actor.clone(),
-        "agt-plan-ok",
-        None,
-        Some(&hub),
-        1,
-    )
-    .await
-    .unwrap();
-    assert_eq!(out["status"], serde_json::json!("planned"));
-    assert_eq!(out["subs"], serde_json::json!(2));
-    // 预览已入缓存 → 二段确认可消费（confirm_plan 走建单 + 依赖边）
-    let out2 = dispatch(
-        &ctx,
-        "issue.plan",
-        serde_json::json!({ "id": parent.id, "confirm": true, "plan_id": "agt-plan-ok" }),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(out2["created"].as_array().unwrap().len(), 2, "子单落库");
-    // 依赖边落库：乙依赖甲
-    let children = store.list_children(parent.id).unwrap();
-    let with_dep = children.iter().find(|c| c.title == "子任务乙").unwrap();
-    assert!(
-        !store.dependencies_of(with_dep.id).unwrap().is_empty(),
-        "depends_on → 依赖边"
-    );
-
-    // auto_confirm 开（home 下 config.json）→ 直接发车 + 系统评论 + 决策审计
-    let home = unique_dir("agt-chain-home");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(
-        home.join("config.json"),
-        r#"{"board":{"plan":{"auto_confirm":true}}}"#,
-    )
-    .unwrap();
-    let parent2 = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "自动发车父单".into(),
-            ..Default::default()
-        })
-        .unwrap();
-    let out3 = super::execute_plan_chain(
-        &store,
-        None,
-        al_ok,
-        parent2.clone(),
-        actor,
-        "agt-plan-auto",
-        Some(&home),
-        Some(&hub),
-        1,
-    )
-    .await
-    .unwrap();
-    assert_eq!(out3["status"], serde_json::json!("dispatched"), "{out3}");
-    assert_eq!(
-        store.list_children(parent2.id).unwrap().len(),
-        2,
-        "自动发车已建子单"
-    );
-    let comments = store.list_comments(parent2.id).unwrap();
-    assert!(
-        comments
-            .iter()
-            .any(|c| c.content.contains("auto_confirm 已开启")),
-        "系统评论留痕: {:?}",
-        comments
-    );
-    // 决策审计：auto_decide 已入活动流
-    let acts = store.list_activity(parent2.id).unwrap();
-    assert!(
-        acts.iter().any(|a| a.action == "auto_decide"),
-        "auto_decide 审计: {acts:?}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&home);
-}
-
 /// 按提示词分流的 provider：起草形态（user prompt 含「起草」）回可配置
 /// 的 AC 文本；planner 形态回合法计划 JSON。`draft_reply: None` = 起草
 /// 形态也回 JSON 数组（护栏拒绝臂——模型误入拆解角色）。
@@ -7861,169 +7925,14 @@ impl LlmProvider for AgtAcDraftProvider {
         })
     }
 }
-
-/// 预防层（AC 缺失根修）：父单 AC 为空 → 拆解链自动起草落库 +
-/// 系统评论留痕；已有基线不动（用户显式 AC 最大）。
-#[cfg(feature = "cluster")]
-#[tokio::test]
-async fn agt_execute_plan_chain_drafts_parent_ac_when_empty() {
-    let _serial = PLAN_TEST_LOCK.lock().await;
-    clear_plan_globals();
-    let dir = unique_dir("agt-ac-draft");
-    std::fs::create_dir_all(&dir).unwrap();
-    let ctx = make_ctx_with_board(&dir);
-    let store = store_of(&ctx);
-    let actor = Actor::admin("agt");
-    let hub = EventHub::new();
-    let al = Arc::new(AgentLoop::new(
-        Box::new(AgtAcDraftProvider {
-            draft_reply: Some("- 游戏可打开\n- 无脚本错误"),
-        }),
-        AgentConfig::default(),
-    ));
-
-    // 空基线父单：起草落库 + 评论留痕。 契约更新：store 建单
-    // 自动生成 AC——LLM 起草闸只在 AC 真空时触发（存量单形态），本地抹掉
-    // 生成值保持该路径覆盖。
-    let mut parent = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "无基线父单".into(),
-            ..Default::default()
-        })
-        .unwrap();
-    parent.acceptance_criteria = None;
-    let out = super::execute_plan_chain(
-        &store,
-        None,
-        al.clone(),
-        parent.clone(),
-        actor.clone(),
-        "agt-ac-draft-1",
-        None,
-        Some(&hub),
-        1,
-    )
-    .await
-    .unwrap();
-    assert_eq!(out["status"], serde_json::json!("planned"), "{out}");
-    let reloaded = store.get_issue(parent.id).unwrap();
-    assert_eq!(
-        reloaded.acceptance_criteria.as_deref(),
-        Some("- 游戏可打开\n- 无脚本错误"),
-        "父单 AC 已起草落库"
-    );
-    let comments = store.list_comments(parent.id).unwrap();
-    assert!(
-        comments
-            .iter()
-            .any(|c| c.content.contains("已依据子单计划自动起草")),
-        "起草评论留痕: {comments:?}"
-    );
-
-    // 已有基线父单：不动（起草只补空，不覆盖用户显式 AC）
-    let parent2 = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "有基线父单".into(),
-            acceptance_criteria: Some("用户基线".into()),
-            ..Default::default()
-        })
-        .unwrap();
-    super::execute_plan_chain(
-        &store,
-        None,
-        al,
-        parent2.clone(),
-        actor,
-        "agt-ac-draft-2",
-        None,
-        Some(&hub),
-        1,
-    )
-    .await
-    .unwrap();
-    let reloaded2 = store.get_issue(parent2.id).unwrap();
-    assert_eq!(
-        reloaded2.acceptance_criteria.as_deref(),
-        Some("用户基线"),
-        "已有基线不被起草覆盖"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 预防层失败臂：起草产物为 JSON 形态（护栏拒绝）/ LLM 失败都不阻塞
-/// 发车——链照常 planned，父单 AC 保持空，失败评论指路 AI 起草。
-#[cfg(feature = "cluster")]
-#[tokio::test]
-async fn agt_execute_plan_chain_ac_draft_failure_does_not_block() {
-    let _serial = PLAN_TEST_LOCK.lock().await;
-    clear_plan_globals();
-    let dir = unique_dir("agt-ac-draft-fail");
-    std::fs::create_dir_all(&dir).unwrap();
-    let ctx = make_ctx_with_board(&dir);
-    let store = store_of(&ctx);
-    // 契约更新：本地抹掉 store 生成值，保持「AC 真空 → 起草失败
-    // 不落坏草稿」路径覆盖。
-    let mut parent = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "起草失败父单".into(),
-            ..Default::default()
-        })
-        .unwrap();
-    parent.acceptance_criteria = None;
-    let al = Arc::new(AgentLoop::new(
-        Box::new(AgtAcDraftProvider { draft_reply: None }),
-        AgentConfig::default(),
-    ));
-    let out = super::execute_plan_chain(
-        &store,
-        None,
-        al,
-        parent.clone(),
-        Actor::admin("agt"),
-        "agt-ac-draft-fail",
-        None,
-        Some(&EventHub::new()),
-        1,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        out["status"],
-        serde_json::json!("planned"),
-        "起草失败不阻塞: {out}"
-    );
-    // 契约更新：起草失败不落坏草稿——store 基线（建单自动生成
-    // AC）逐字节不变，没有被失败产物污染。
-    let ac_baseline = store
-        .get_issue(parent.id)
-        .unwrap()
-        .acceptance_criteria
-        .clone();
-    assert!(
-        ac_baseline.is_some(),
-        "建单自动生成 AC 已在场（新契约基线）"
-    );
-    assert_eq!(
-        store.get_issue(parent.id).unwrap().acceptance_criteria,
-        ac_baseline,
-        "护栏拒绝后父单 AC 基线不变（不落库坏草稿）"
-    );
-    let comments = store.list_comments(parent.id).unwrap();
-    assert!(
-        comments
-            .iter()
-            .any(|c| c.content.contains("自动起草失败") && c.content.contains("AI 起草")),
-        "失败评论指路: {comments:?}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// WSAPI `issue.draft_ac`：草稿回前端、不落库；父单 prompt 汇总子单材料。
 #[cfg(feature = "cluster")]
 #[tokio::test]
 async fn agt_issue_draft_ac_returns_draft_without_persisting() {
     let dir = unique_dir("agt-draft-ac-ws");
     let store = Arc::new(BoardStore::open(&dir.join("board.db"), "NB").expect("open store"));
+    // ④-d：起草走 S2 接缝——装 recording double 断言接缝调用契约（真实
+    // 链效果语义归 bot 侧 board_plan_effect 测试）；agent loop 构造保留
+    // （web 臂仍要求 agent 在场才可达接缝）。
     let al = Arc::new(AgentLoop::new(
         Box::new(AgtAcDraftProvider {
             draft_reply: Some("- 草稿条目一\n- 草稿条目二"),
@@ -8037,6 +7946,14 @@ async fn agt_issue_draft_ac_returns_draft_without_persisting() {
         Some(al),
         None,
     );
+    let prompts: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    effect_seams::install_ac_draft_run(Arc::new({
+        let prompts = prompts.clone();
+        move |_al, user_prompt| {
+            prompts.lock().unwrap().push(user_prompt.clone());
+            Box::pin(async move { Ok("- 草稿条目一\n- 草稿条目二".to_string()) })
+        }
+    }));
     let parent = store
         .create_issue(nemesis_board::NewIssue {
             title: "待起草父单".into(),
@@ -8078,6 +7995,21 @@ async fn agt_issue_draft_ac_returns_draft_without_persisting() {
         out["draft"],
         serde_json::json!("- 草稿条目一\n- 草稿条目二")
     );
+    // 接缝调用契约：恰一次、prompt 携带父单材料与子单交付评论。
+    {
+        let got = prompts.lock().unwrap();
+        assert_eq!(got.len(), 1, "S2 接缝应恰好调用一次: {got:?}");
+        assert!(
+            got[0].contains("待起草父单"),
+            "prompt 应含父单材料: {}",
+            got[0]
+        );
+        assert!(
+            got[0].contains("交付完成"),
+            "prompt 应含子单交付评论: {}",
+            got[0]
+        );
+    }
     assert_eq!(
         store.get_issue(parent.id).unwrap().acceptance_criteria,
         ac_before,
@@ -8105,12 +8037,14 @@ async fn agt_issue_draft_ac_returns_draft_without_persisting() {
 
 #[cfg(feature = "cluster")]
 #[tokio::test]
-async fn agt_issue_plan_stage_one_spawns_chain_when_agent_ready() {
-    // 写/读进程级 plan 全局——串行持锁 + 开场清残留（与派发闸测试同纪律）。
+async fn agt_issue_plan_stage_one_spawns_seam_contract() {
+    // 写/读进程级 plan 全局——串行持锁 + 开场清残留（与派发闸测试同纪律）；
+    // S1 接缝槽是进程级全局，装 double 的测试同锁串行防互踩。
     let _serial = PLAN_TEST_LOCK.lock().await;
     clear_plan_globals();
     let dir = unique_dir("agt-plan1");
     let store = BoardStore::open(&dir.join("board.db"), "NB").unwrap();
+    // agent loop 构造保留（web 臂要求 agent 在场），真实链效果语义归 bot 侧。
     let al = Arc::new(AgentLoop::new(
         Box::new(AgtGoodPlannerProvider),
         AgentConfig::default(),
@@ -8122,6 +8056,18 @@ async fn agt_issue_plan_stage_one_spawns_chain_when_agent_ready() {
         Some(al),
         None,
     );
+    let calls: Arc<std::sync::Mutex<Vec<(i64, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    effect_seams::install_plan_chain_spawn(Arc::new({
+        let calls = calls.clone();
+        move |req| {
+            calls
+                .lock()
+                .unwrap()
+                .push((req.issue.id, req.plan_id.clone()));
+            Ok(())
+        }
+    }));
     let issue = store_of(&ctx)
         .create_issue(nemesis_board::NewIssue {
             title: "一段拆解单".into(),
@@ -8132,34 +8078,13 @@ async fn agt_issue_plan_stage_one_spawns_chain_when_agent_ready() {
         .await
         .unwrap()
         .unwrap();
+    // 一段契约：响应 planning + plan- 前缀新 id；S1 接缝恰一次且参数对号。
     assert_eq!(out["status"], serde_json::json!("planning"));
     let plan_id = out["plan_id"].as_str().unwrap().to_string();
     assert!(plan_id.starts_with("plan-"), "{out}");
-    // 后台链以 GoodPlanner 收尾（预览入缓存）；轮询等它就绪后 confirm 走
-    // 通二段（一段 spawn 全臂）。缓存未就绪时 confirm 报「不存在」且不
-    // 消费——安全重试。
-    let mut out2 = None;
-    for _ in 0..50 {
-        match dispatch(
-            &ctx,
-            "issue.plan",
-            serde_json::json!({ "id": issue.id, "confirm": true, "plan_id": plan_id }),
-        )
-        .await
-        {
-            Ok(Some(v)) => {
-                out2 = Some(v);
-                break;
-            }
-            Ok(None) => break,
-            Err(e) if e.contains("plan_id 不存在") => {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            Err(e) => panic!("unexpected confirm error: {e}"),
-        }
-    }
-    let out2 = out2.expect("后台 plan 链应在轮询窗口内就绪");
-    assert_eq!(out2["created"].as_array().unwrap().len(), 2);
+    let got = calls.lock().unwrap();
+    assert_eq!(got.len(), 1, "S1 接缝应恰好调用一次: {got:?}");
+    assert_eq!(got[0], (issue.id, plan_id), "接缝参数应对号: {got:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -8488,9 +8413,17 @@ async fn agt_project_resume_frozen_replay_refreeze_and_candidate_filter() {
 
     // ① 未冻结 + dry_run → 候选预览（三类非候选全过滤；无目标行附
     //    match_detail 差什么明细）
-    let out = super::project_resume(&store, &cluster, None, proj.id, true, &actor)
-        .await
-        .unwrap();
+    let out = super::project_resume(
+        &store,
+        &super::dispatch::matcher_candidates(&store, &cluster),
+        &|t: &str| super::dispatch::resolve_remote_backend(t, Some(&cluster), &store),
+        None,
+        proj.id,
+        true,
+        &actor,
+    )
+    .await
+    .unwrap();
     assert_eq!(out["dry_run"], serde_json::json!(true), "{out}");
     let cands = out["candidates"].as_array().unwrap();
     assert_eq!(cands.len(), 2, "{out:?}");
@@ -8513,16 +8446,32 @@ async fn agt_project_resume_frozen_replay_refreeze_and_candidate_filter() {
 
     // ② 冻结 + dry_run → 预览不落副作用（冻结先行段 dry_run 臂）
     store.set_project_conflict_frozen(proj.id, true).unwrap();
-    let out2 = super::project_resume(&store, &cluster, None, proj.id, true, &actor)
-        .await
-        .unwrap();
+    let out2 = super::project_resume(
+        &store,
+        &super::dispatch::matcher_candidates(&store, &cluster),
+        &|t: &str| super::dispatch::resolve_remote_backend(t, Some(&cluster), &store),
+        None,
+        proj.id,
+        true,
+        &actor,
+    )
+    .await
+    .unwrap();
     assert_eq!(out2["frozen"], serde_json::json!(true), "{out2}");
     assert!(out2.get("candidates").is_none(), "冻结预览无候选: {out2}");
 
     // ③ 冻结 + 执行 + 钩子保留冻结 → 补合并再冲突 → 重新冻结回人工
-    let out3 = super::project_resume(&store, &cluster, None, proj.id, false, &actor)
-        .await
-        .unwrap();
+    let out3 = super::project_resume(
+        &store,
+        &super::dispatch::matcher_candidates(&store, &cluster),
+        &|t: &str| super::dispatch::resolve_remote_backend(t, Some(&cluster), &store),
+        None,
+        proj.id,
+        false,
+        &actor,
+    )
+    .await
+    .unwrap();
     assert_eq!(out3["resumed"], serde_json::json!(false), "{out3}");
     assert_eq!(out3["frozen"], serde_json::json!(true));
     assert_eq!(
@@ -8534,9 +8483,17 @@ async fn agt_project_resume_frozen_replay_refreeze_and_candidate_filter() {
     // ④ 钩子解冻 → 走完整恢复：候选 1、离线无目标 → failed 行；
     // conflict_replay 披露。
     unfreeze.store(true, std::sync::atomic::Ordering::SeqCst);
-    let out4 = super::project_resume(&store, &cluster, None, proj.id, false, &actor)
-        .await
-        .unwrap();
+    let out4 = super::project_resume(
+        &store,
+        &super::dispatch::matcher_candidates(&store, &cluster),
+        &|t: &str| super::dispatch::resolve_remote_backend(t, Some(&cluster), &store),
+        None,
+        proj.id,
+        false,
+        &actor,
+    )
+    .await
+    .unwrap();
     assert_eq!(out4["dry_run"], serde_json::json!(false));
     assert_eq!(out4["dispatched"], serde_json::json!(0));
     assert_eq!(out4["total_candidates"], serde_json::json!(2));
@@ -8584,26 +8541,25 @@ async fn agt_sweep_and_rebalance_offline_arms() {
         super::sweep_parked_dispatches_with_config(None, &store, &cluster, &actor, false);
     assert_eq!((n2, d2), (1, 0));
 
-    // 重平衡早退臂：
-    let mut cfg = nemesis_config::BoardFlagConfig::default();
-    // ① cap=0（不限）→ 无意义 → 0
-    cfg.worker_max_inflight = 0;
+    // 重平衡早退臂（B1.4 后 cap 由 backend 问询：测试环境无 live config
+    // → 集群 backend 兜底 cap=1，与旧显式 cfg=1 同值；cap=0 早退臂在
+    // 测试环境不可达——0=不限只有 live config 能表达）。
+    // ① 队列空 → 0
     assert_eq!(
-        super::rebalance_queued_to_worker(&store, &cluster, Some(&cfg), "node-a", &actor).await,
+        super::rebalance_queued_to_worker(&store, &cluster, "node-a", &actor).await,
         0
     );
     // ② 目标已满载（node-a 在途 1 ≥ cap 1）→ 0
-    cfg.worker_max_inflight = 1;
     store
         .try_claim_dispatch("agt-task-a1", parked.id, "node-a", &actor)
         .unwrap();
     assert_eq!(
-        super::rebalance_queued_to_worker(&store, &cluster, Some(&cfg), "node-a", &actor).await,
+        super::rebalance_queued_to_worker(&store, &cluster, "node-a", &actor).await,
         0
     );
     // ③ 排队队列为空（排除目标自身后）→ 0
     assert_eq!(
-        super::rebalance_queued_to_worker(&store, &cluster, Some(&cfg), "node-a", &actor).await,
+        super::rebalance_queued_to_worker(&store, &cluster, "node-a", &actor).await,
         0
     );
     // ④ 有排队单（node-b 在途）但目标不在在线候选 → 0
@@ -8616,15 +8572,17 @@ async fn agt_sweep_and_rebalance_offline_arms() {
     store
         .try_claim_dispatch("agt-task-b1", moved.id, "node-b", &actor)
         .unwrap();
-    cfg.worker_max_inflight = 2;
     assert_eq!(
-        super::rebalance_queued_to_worker(&store, &cluster, Some(&cfg), "node-zzz", &actor).await,
+        super::rebalance_queued_to_worker(&store, &cluster, "node-zzz", &actor).await,
         0,
         "目标无候选（不在线）"
     );
     // ⑤ 目标在线候选存在但 RPC client 缺失（离线集群）→ 0
+    //    （先解除 ② 的在途占用让 cap 闸放行——否则 cap=1 先拦，命中
+    //    不到 RPC client 臂。）
+    store.cancel_dispatch("agt-task-a1", &actor).unwrap();
     assert_eq!(
-        super::rebalance_queued_to_worker(&store, &cluster, Some(&cfg), "node-a", &actor).await,
+        super::rebalance_queued_to_worker(&store, &cluster, "node-a", &actor).await,
         0,
         "RPC client 缺失臂"
     );
@@ -8813,7 +8771,8 @@ async fn agt_push_dispatch_baseline_paths() {
     }
 
     // ① pusher 未安装（OnceLock 先装先赢——本测试必须在安装前覆盖此臂）
-    let out = super::push_dispatch_baseline(&store, &with_proj, "agt-baseline-0", "node-b");
+    let out =
+        super::push_dispatch_baseline(&store, with_proj.project_id, "agt-baseline-0", "node-b");
     assert_eq!(out.unwrap(), None, "未安装 pusher = 直通");
 
     // 安装（mode 0=dedup；护栏 0=不限，AtomicU64 现场切换）
@@ -8830,11 +8789,12 @@ async fn agt_push_dispatch_baseline_paths() {
     assert!(installed, "本测试是进程内唯一安装点");
 
     // ② 无 project_id → 直通
-    let out = super::push_dispatch_baseline(&store, &no_proj, "agt-baseline-1", "node-b");
+    let out = super::push_dispatch_baseline(&store, no_proj.project_id, "agt-baseline-1", "node-b");
     assert_eq!(out.unwrap(), None);
 
     // ③ project_id 指向已删除项目（存量幽灵行）→ get_project Err 中止派发
-    let out = super::push_dispatch_baseline(&store, &ghost_issue, "agt-baseline-2", "node-b");
+    let out =
+        super::push_dispatch_baseline(&store, ghost_issue.project_id, "agt-baseline-2", "node-b");
     assert!(out.is_err(), "幽灵项目必须中止: {out:?}");
 
     // ④ 项目无 directory → 直通
@@ -8844,29 +8804,34 @@ async fn agt_push_dispatch_baseline_paths() {
     let plain_issue = store
         .create_issue(mk("无目录", Some(plain_proj.id)))
         .unwrap();
-    let out = super::push_dispatch_baseline(&store, &plain_issue, "agt-baseline-3", "node-b");
+    let out =
+        super::push_dispatch_baseline(&store, plain_issue.project_id, "agt-baseline-3", "node-b");
     assert_eq!(out.unwrap(), None);
 
     // ⑤ dedup → Delivered → 基线落账（40 位 HEAD commit）
-    let out = super::push_dispatch_baseline(&store, &with_proj, "agt-baseline-5", "node-b");
+    let out =
+        super::push_dispatch_baseline(&store, with_proj.project_id, "agt-baseline-5", "node-b");
     let commit = out.unwrap().expect("dedup 应返回基线 commit");
     assert_eq!(commit.len(), 40, "{commit}");
 
     // ⑥ 本地护栏（max_bytes=1 < 文件字节）→ 不出网直接 Overlimit
     limit.store(1, std::sync::atomic::Ordering::SeqCst);
-    let out = super::push_dispatch_baseline(&store, &with_proj, "agt-baseline-6", "node-b");
+    let out =
+        super::push_dispatch_baseline(&store, with_proj.project_id, "agt-baseline-6", "node-b");
     let err = out.unwrap_err();
     assert!(err.contains("超护栏"), "{err}");
     limit.store(0, std::sync::atomic::Ordering::SeqCst);
 
     // ⑦ 对端 over_limit 状态 → 诚实弃派
     mode.store(3, std::sync::atomic::Ordering::SeqCst);
-    let out = super::push_dispatch_baseline(&store, &with_proj, "agt-baseline-7", "node-b");
+    let out =
+        super::push_dispatch_baseline(&store, with_proj.project_id, "agt-baseline-7", "node-b");
     assert!(out.unwrap_err().contains("超护栏"));
 
     // ⑧ 传输 Err 含 no handler → 版本升级提示
     mode.store(1, std::sync::atomic::Ordering::SeqCst);
-    let out = super::push_dispatch_baseline(&store, &with_proj, "agt-baseline-8", "node-b");
+    let out =
+        super::push_dispatch_baseline(&store, with_proj.project_id, "agt-baseline-8", "node-b");
     let err = out.unwrap_err();
     assert!(
         err.contains("no handler") && err.contains("版本过旧"),
@@ -8875,7 +8840,8 @@ async fn agt_push_dispatch_baseline_paths() {
 
     // ⑨ 传输普通 Err → 原样透传（无升级提示）
     mode.store(2, std::sync::atomic::Ordering::SeqCst);
-    let out = super::push_dispatch_baseline(&store, &with_proj, "agt-baseline-9", "node-b");
+    let out =
+        super::push_dispatch_baseline(&store, with_proj.project_id, "agt-baseline-9", "node-b");
     let err = out.unwrap_err();
     assert!(err.contains("boom") && !err.contains("版本过旧"), "{err}");
 
@@ -9003,7 +8969,7 @@ fn w5_estop_slot_install_and_prompt_description_arm() {
     // 派发 prompt：非空 description 走「## 描述」正文段（225）。
     let mut issue = bare_issue(None, &[]);
     issue.description = "先跑回归再改实现".to_string();
-    let prompt = super::build_dispatch_prompt(
+    let prompt = nemesis_workflow_core::dispatch::build_dispatch_prompt(
         &issue,
         None,
         Some("评审意见：补边界用例"),
@@ -9020,42 +8986,6 @@ fn w5_estop_slot_install_and_prompt_description_arm() {
     );
     assert!(prompt.contains("经验：先写测试"), "{prompt}");
 }
-
-/// run_planner 重试轮带集群画像（1355-1361）：解析连续失败 3 轮，第 2/3
-/// 轮 prompt 追加 cluster_profile 段——放弃文案与无画像路径一致。
-#[cfg(feature = "cluster")]
-#[tokio::test]
-async fn w5_run_planner_retry_appends_cluster_profile() {
-    // 写/读进程级 plan 全局——串行持锁 + 开场清残留（与派发闸测试同纪律）。
-    let _serial = PLAN_TEST_LOCK.lock().await;
-    clear_plan_globals();
-    let dir = unique_dir("w5-planner-profile");
-    let ctx = make_ctx_with_board(&dir);
-    let store = store_of(&ctx);
-    let parent = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "画像父单".into(),
-            ..Default::default()
-        })
-        .unwrap();
-    let al = Arc::new(AgentLoop::new(
-        Box::new(AgtBadPlannerProvider),
-        AgentConfig::default(),
-    ));
-    let err = super::run_planner(
-        &al,
-        &parent,
-        Vec::new(),
-        Some("- PyWorker [role=worker tags=python]".to_string()),
-        None,
-        None,
-    )
-    .await
-    .unwrap_err();
-    assert!(err.contains("连续 3 轮无法解析"), "{err}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// confirm_plan（1665-1742）：空标题子单（绕过 parse_plan 直构）→ 落库
 /// `?` 诚实失败（1693）；合法子单 + 匹配 peer 在线 → 派发波 Ok(Some)
 /// 计入 dispatched（1718），依赖未满足的子单 deferred、父单 in_progress。
@@ -9088,7 +9018,8 @@ async fn w5_confirm_plan_empty_title_err_and_dispatch_wave() {
         depends_on: Vec::new(),
         milestone: false,
     };
-    let err = super::confirm_plan(&store, None, &parent, vec![bad], &actor, &[]).unwrap_err();
+    let err =
+        super::confirm_plan(&store, &[], &no_backend, &parent, vec![bad], &actor, &[]).unwrap_err();
     assert!(err.contains("title must not be empty"), "{err}");
 
     let cluster = offline_cluster(&dir, "w5-coord");
@@ -9096,7 +9027,8 @@ async fn w5_confirm_plan_empty_title_err_and_dispatch_wave() {
     w5_online_peer(&cluster, "node-py", &["python"], &[]);
     let out = super::confirm_plan(
         &store,
-        Some(&cluster),
+        &super::dispatch::matcher_candidates(&store, &cluster),
+        &|t: &str| super::dispatch::resolve_remote_backend(t, Some(&cluster), &store),
         &parent,
         vec![sub("子甲", vec![]), sub("子乙", vec![0])],
         &actor,
@@ -9142,7 +9074,7 @@ async fn w5_gates_active_dispatch_stalled_parent_childless_cascade() {
     );
 
     // 兄弟有在途 → all_unstarted=false → 父单保持 backlog（2047-2049）。
-    super::mark_parent_blocked_if_stalled(&store, &b, &actor);
+    nemesis_workflow_core::dispatch::mark_parent_blocked_if_stalled(&store, &b, &actor);
     assert_eq!(
         store.get_issue(parent.id).unwrap().status,
         IssueStatus::Backlog,
@@ -9167,15 +9099,27 @@ fn w5_rank_out_of_vocab_role_and_empty_tags_detail() {
     let store = store_of(&ctx);
     let cluster = offline_cluster(&dir, "w5-rank-c");
 
-    // 无候选：角色归一照常返回空。
+    // 无候选：角色归一照常返回空。（④-g：web rank 适配器退役，改走
+    // matcher_candidates + core 直通——同一候选投影 + 同一决策内核。）
+    let candidates = super::dispatch::matcher_candidates(&store, &cluster);
     assert!(
-        super::rank_dispatch_candidates(&store, &cluster, &bare_issue(Some("qa"), &[])).is_empty()
+        nemesis_workflow_core::selector::rank_dispatch_candidates(
+            &store,
+            &candidates,
+            &bare_issue(Some("qa"), &[])
+        )
+        .is_empty()
     );
 
     // qa 标签节点上线 → 转标签后命中。
     w5_inject_rpc(&cluster);
     w5_online_peer(&cluster, "node-qa", &["qa"], &[]);
-    let ranked = super::rank_dispatch_candidates(&store, &cluster, &bare_issue(Some("qa"), &[]));
+    let candidates = super::dispatch::matcher_candidates(&store, &cluster);
+    let ranked = nemesis_workflow_core::selector::rank_dispatch_candidates(
+        &store,
+        &candidates,
+        &bare_issue(Some("qa"), &[]),
+    );
     assert_eq!(ranked, vec!["node-qa".to_string()], "{ranked:?}");
 
     // 明细：候选无 tags → 段位显示「—」。
@@ -9204,8 +9148,12 @@ fn w5_rank_in_vocab_role_capitalized_is_role_not_tag() {
     // 标签 "Worker" 全灭；修复后按角色命中（rank_peers 角色比对双侧小写）。
     w5_inject_rpc(&cluster);
     w5_online_peer(&cluster, "node-w", &[], &[]);
-    let ranked =
-        super::rank_dispatch_candidates(&store, &cluster, &bare_issue(Some("Worker"), &[]));
+    let candidates = super::dispatch::matcher_candidates(&store, &cluster);
+    let ranked = nemesis_workflow_core::selector::rank_dispatch_candidates(
+        &store,
+        &candidates,
+        &bare_issue(Some("Worker"), &[]),
+    );
     assert_eq!(
         ranked,
         vec!["node-w".to_string()],
@@ -9249,7 +9197,7 @@ async fn w5_auto_dispatch_without_id_false_then_ok_true() {
     assert!(!super::auto_dispatch_with_config(
         Some(&cfg),
         &store,
-        Some(&cluster),
+        &|t: &str| super::dispatch::resolve_remote_backend(t, Some(&cluster), &store),
         &ghost,
         &actor
     ));
@@ -9268,7 +9216,7 @@ async fn w5_auto_dispatch_without_id_false_then_ok_true() {
     assert!(super::auto_dispatch_with_config(
         Some(&cfg),
         &store,
-        Some(&cluster),
+        &|t: &str| super::dispatch::resolve_remote_backend(t, Some(&cluster), &store),
         &issue,
         &actor
     ));
@@ -9311,7 +9259,14 @@ async fn w5_autopilot_target_assignee_and_fire_dispatch_fail() {
 
     // 集群在（无 RPC client、无 peer）→ 派发核心失败 → map_err 文案。
     let cluster = offline_cluster(&dir, "w5-ap-c");
-    let err = super::fire_autopilot(&store, Some(&cluster), &ap, &actor, None).unwrap_err();
+    let err = super::fire_autopilot(
+        &store,
+        &|t: &str| super::dispatch::resolve_remote_backend(t, Some(&cluster), &store),
+        &ap,
+        &actor,
+        None,
+    )
+    .unwrap_err();
     assert!(err.contains("已创建但派发失败"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -9483,14 +9438,11 @@ async fn w5_rebalance_moves_queued_from_overloaded_worker() {
     let cluster = offline_cluster(&dir, "w5-rb-c");
     w5_inject_rpc(&cluster);
     w5_online_peer(&cluster, "node-tgt", &[], &[]);
-    let cfg = nemesis_config::BoardFlagConfig {
-        worker_max_inflight: 1,
-        ..Default::default()
-    };
+    // cap=1：B1.4 后由 backend 问询（测试环境无 live config → 兜底 1）。
 
     // 空队列：无处可挪（2175-2176）。
     assert_eq!(
-        super::rebalance_queued_to_worker(&store, &cluster, Some(&cfg), "node-tgt", &actor).await,
+        super::rebalance_queued_to_worker(&store, &cluster, "node-tgt", &actor).await,
         0
     );
 
@@ -9510,7 +9462,7 @@ async fn w5_rebalance_moves_queued_from_overloaded_worker() {
 
     // 源在途 1 = cap → 非超载，排队单不动（2196-2198）。
     assert_eq!(
-        super::rebalance_queued_to_worker(&store, &cluster, Some(&cfg), "node-tgt", &actor).await,
+        super::rebalance_queued_to_worker(&store, &cluster, "node-tgt", &actor).await,
         0
     );
 
@@ -9518,8 +9470,7 @@ async fn w5_rebalance_moves_queued_from_overloaded_worker() {
     store
         .insert_dispatch("w5-rb-y", y.id, "node-src", &actor)
         .unwrap();
-    let moved =
-        super::rebalance_queued_to_worker(&store, &cluster, Some(&cfg), "node-tgt", &actor).await;
+    let moved = super::rebalance_queued_to_worker(&store, &cluster, "node-tgt", &actor).await;
     assert_eq!(moved, 1, "free=1 只搬一单");
     let comments = store.list_comments(x.id).unwrap();
     assert!(
@@ -9880,58 +9831,11 @@ async fn w5_handler_misc_arms() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-
-/// execute_plan_chain 集群画像注入（1414-1434）：有在线节点 → planner
-/// prompt 带节点画像（tags「—」/空 caps 与非空两态都渲染）→ planned +
-/// planner done 收尾（1461-1465）。
+/// 一段拆解 spawn 经 S1 接缝（④-d）：web 臂契约 = planning 响应 + 接缝
+/// 恰一次对号（链失败语义归 bot 侧 board_plan_effect 测试）。
 #[cfg(feature = "cluster")]
 #[tokio::test]
-async fn w5_plan_chain_renders_cluster_profile() {
-    // 写/读进程级 plan 全局——串行持锁 + 开场清残留（与派发闸测试同纪律）。
-    let _serial = PLAN_TEST_LOCK.lock().await;
-    clear_plan_globals();
-    let dir = unique_dir("w5-chain-profile");
-    let ctx = make_ctx_with_board(&dir);
-    let store = store_of(&ctx);
-    let actor = Actor::admin("w5");
-    let hub = EventHub::new();
-    let cluster = offline_cluster(&dir, "w5-cp-c");
-    w5_inject_rpc(&cluster);
-    w5_online_peer(&cluster, "node-py", &["python"], &["cpu"]);
-    w5_online_peer(&cluster, "node-bare", &[], &[]);
-    let parent = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "画像链父单".into(),
-            ..Default::default()
-        })
-        .unwrap();
-    let al = Arc::new(AgentLoop::new(
-        Box::new(AgtGoodPlannerProvider),
-        AgentConfig::default(),
-    ));
-    let out = super::execute_plan_chain(
-        &store,
-        Some(cluster),
-        al,
-        parent.clone(),
-        actor,
-        "w5-chain-cp",
-        None,
-        Some(&hub),
-        1,
-    )
-    .await
-    .unwrap();
-    assert_eq!(out["status"], serde_json::json!("planned"), "{out}");
-    assert_eq!(out["subs"], serde_json::json!(2));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 一段拆解 spawn 链失败（1622-1637）：BadProvider → 后台链三连败 →
-/// board.plan_failed 事件 + 链内收尾 warn（1636）。事件订阅做确定性观察。
-#[cfg(feature = "cluster")]
-#[tokio::test]
-async fn w5_spawned_plan_chain_failure_publishes_event() {
+async fn w5_issue_plan_spawn_seam_contract() {
     // 写/读进程级 plan 全局——串行持锁 + 开场清残留（与派发闸测试同纪律）。
     let _serial = PLAN_TEST_LOCK.lock().await;
     clear_plan_globals();
@@ -9948,43 +9852,40 @@ async fn w5_spawned_plan_chain_failure_publishes_event() {
         Some(al),
         None,
     );
+    let calls: Arc<std::sync::Mutex<Vec<(i64, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    effect_seams::install_plan_chain_spawn(Arc::new({
+        let calls = calls.clone();
+        move |req| {
+            calls
+                .lock()
+                .unwrap()
+                .push((req.issue.id, req.plan_id.clone()));
+            Ok(())
+        }
+    }));
     let issue = store
         .create_issue(nemesis_board::NewIssue {
             title: "失败链单".into(),
             ..Default::default()
         })
         .unwrap();
-    let mut rx = ctx.state.event_hub.subscribe();
     let out = dispatch(&ctx, "issue.plan", serde_json::json!({ "id": issue.id }))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(out["status"], serde_json::json!("planning"));
-    let mut got = false;
-    for _ in 0..100 {
-        match tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await {
-            Ok(Ok(ev)) if ev.event_type == "board.plan_failed" => {
-                got = true;
-                break;
-            }
-            Ok(Ok(_)) => continue,
-            _ => continue,
-        }
-    }
-    assert!(got, "后台链失败必须发布 board.plan_failed");
-    // 收尾 warn 在事件发布之后落——再放几拍调度权（无断言）。
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
+    let got = calls.lock().unwrap();
+    assert_eq!(got.len(), 1, "S1 接缝应恰好调用一次: {got:?}");
+    assert_eq!(got[0].0, issue.id, "接缝 issue_id 应对号: {got:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 项目自动开工（3084-3148）：agent 在 → 建父单 + spawn 链跑完（预览按
-/// issue 入缓存，3123-3147）；空项目名 → create_issue `?` 诚实失败
-///（3093-3104）。
+/// 项目自动开工经 S1 接缝（④-d）：建父单 + 接缝恰一次对号；空项目名 →
+/// create_issue `?` 诚实失败且接缝零调用（3084-3148）。
 #[cfg(feature = "cluster")]
 #[tokio::test]
-async fn w5_project_auto_start_with_agent_and_empty_name() {
+async fn w5_project_auto_start_seam_contract() {
     // 写/读进程级 plan 全局——串行持锁 + 开场清残留（与派发闸测试同纪律）。
     let _serial = PLAN_TEST_LOCK.lock().await;
     clear_plan_globals();
@@ -10001,6 +9902,18 @@ async fn w5_project_auto_start_with_agent_and_empty_name() {
         Some(al),
         None,
     );
+    let calls: Arc<std::sync::Mutex<Vec<(i64, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    effect_seams::install_plan_chain_spawn(Arc::new({
+        let calls = calls.clone();
+        move |req| {
+            calls
+                .lock()
+                .unwrap()
+                .push((req.issue.id, req.plan_id.clone()));
+            Ok(())
+        }
+    }));
     let actor = Actor::admin("w5");
     let proj = store
         .create_project(
@@ -10014,13 +9927,17 @@ async fn w5_project_auto_start_with_agent_and_empty_name() {
         )
         .unwrap();
 
-    // 空名 → create_issue 失败透传。
+    // 空名 → create_issue 失败透传，接缝零调用（不发半截车）。
     let err =
         super::spawn_project_auto_start(&store, &ctx, &actor, "", "d", None, proj.id).unwrap_err();
     assert!(err.contains("title must not be empty"), "{err}");
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "失败路径不得发车: {:?}",
+        calls.lock().unwrap()
+    );
 
-    // 正常：父单建出 + 后台链写预览（按 issue_id 定位，不受并行测试的
-    // 全局 PLAN_CACHE 污染）。
+    // 正常：父单建出 + S1 接缝恰一次对号。
     let issue = super::spawn_project_auto_start(
         &store,
         &ctx,
@@ -10032,27 +9949,17 @@ async fn w5_project_auto_start_with_agent_and_empty_name() {
     )
     .unwrap();
     assert_eq!(issue.project_id, Some(proj.id));
-    let mut chained = false;
-    for _ in 0..100 {
-        if super::PLAN_CACHE
-            .lock()
-            .values()
-            .any(|p| p.issue_id == issue.id)
-        {
-            chained = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    assert!(chained, "后台链应把预览写进缓存 issue={}", issue.id);
+    let got = calls.lock().unwrap();
+    assert_eq!(got.len(), 1, "S1 接缝应恰好调用一次: {got:?}");
+    assert_eq!(got[0].0, issue.id, "接缝 issue_id 应对号: {got:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// auto_plan 有 moderator 槽（3184-3214）：同步段装配 spawn 返回
-/// planning + plan_id；后台链 GoodPlanner → 预览按 plan_id 入缓存。
+/// auto_plan 发车经 S3 接缝（④-d）：web 臂契约 = ran + planning 状态 +
+/// plan_id 透传（moderator 槽消费语义归 bot 侧效果层测试——double 不读槽）。
 #[cfg(feature = "cluster")]
 #[tokio::test]
-async fn w5_fire_autopilot_plan_chain_filled_slot() {
+async fn w5_fire_autopilot_plan_chain_seam_contract() {
     // 写/读进程级 plan 全局——串行持锁 + 开场清残留（与派发闸测试同纪律）。
     let _serial = PLAN_TEST_LOCK.lock().await;
     clear_plan_globals();
@@ -10061,35 +9968,41 @@ async fn w5_fire_autopilot_plan_chain_filled_slot() {
     let store = store_of(&ctx);
     let actor = Actor::admin("w5");
     let ap = p3_ap(&store, "w5-slot", true);
-    // 动态解析槽（RwLock 无 OnceLock 的 set-once 语义，直接填充）。
-    let slot = Arc::new(parking_lot::RwLock::new(None::<Arc<AgentLoop>>));
-    *slot.write() = Some(Arc::new(AgentLoop::new(
-        Box::new(AgtGoodPlannerProvider),
-        AgentConfig::default(),
-    )));
     let ap_ctx = super::AutoPlanContext {
-        moderator_slot: slot,
+        moderator_slot: Arc::new(parking_lot::RwLock::new(None)), // double 不读槽
         home: dir.clone(),
         hub: Some(Arc::new(EventHub::new())),
-        cluster: None,
     };
-    let out = super::fire_autopilot(&store, None, &ap, &actor, Some(&ap_ctx)).unwrap();
+    let fired: Arc<std::sync::Mutex<Vec<i64>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    effect_seams::install_autoplan_fire(Arc::new({
+        let fired = fired.clone();
+        move |req| {
+            fired.lock().unwrap().push(req.issue_id);
+            Ok(serde_json::json!({
+                "status": "planning",
+                "plan_id": "plan-seam-ap-1",
+            }))
+        }
+    }));
+    let out = super::fire_autopilot(&store, &no_backend, &ap, &actor, Some(&ap_ctx)).unwrap();
     assert_eq!(out["ran"], serde_json::json!(true), "{out}");
     assert_eq!(
         out["auto_plan"]["status"],
         serde_json::json!("planning"),
         "{out}"
     );
-    let plan_id = out["auto_plan"]["plan_id"].as_str().unwrap().to_string();
-    let mut chained = false;
-    for _ in 0..100 {
-        if super::PLAN_CACHE.lock().contains_key(&plan_id) {
-            chained = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    assert!(chained, "后台链应把预览写进缓存 plan_id={plan_id}");
+    assert_eq!(
+        out["auto_plan"]["plan_id"],
+        serde_json::json!("plan-seam-ap-1"),
+        "plan_id 应透传: {out}"
+    );
+    let got = fired.lock().unwrap();
+    assert_eq!(got.len(), 1, "S3 接缝应恰好调用一次: {got:?}");
+    assert_eq!(
+        got[0],
+        out["issue_id"].as_i64().unwrap(),
+        "接缝 issue_id 应对号: {got:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -10112,7 +10025,7 @@ fn w5_render_assets_section_with_signing_context() {
         })
         .unwrap();
     assert_eq!(
-        super::render_dispatch_assets_section(&store, issue.id).unwrap(),
+        nemesis_workflow_core::dispatch::render_dispatch_assets_section(&store, issue.id).unwrap(),
         None,
         "未注入 → None 早退"
     );
@@ -10122,7 +10035,7 @@ fn w5_render_assets_section_with_signing_context() {
         node_id: "w5-node".to_string(),
     });
     assert_eq!(
-        super::render_dispatch_assets_section(&store, issue.id).unwrap(),
+        nemesis_workflow_core::dispatch::render_dispatch_assets_section(&store, issue.id).unwrap(),
         None,
         "注入后无资产 → Ok(None)"
     );
@@ -10167,7 +10080,8 @@ fn confirm_plan_writes_downgrade_comments_and_keeps_valid_professions() {
     let downgrades = vec![(0usize, "BAD SLUG".to_string())];
     let out = super::confirm_plan(
         &store,
-        None, // 集群未装配 → 派发诚实降级（不撞本断言关注点）
+        &[], // 集群未装配 → 派发波诚实停车（不撞本断言关注点）
+        &no_backend,
         &parent,
         subs,
         &nemesis_board::Actor::system("board"),
@@ -10226,10 +10140,7 @@ async fn w5_rebalance_skips_file_anchor_queued_but_moves_plain() {
     let cluster = offline_cluster(&dir, "w5-rbf-c");
     w5_inject_rpc(&cluster);
     w5_online_peer(&cluster, "node-tgt", &[], &[]);
-    let cfg = nemesis_config::BoardFlagConfig {
-        worker_max_inflight: 1,
-        ..Default::default()
-    };
+    // cap=1：B1.4 后由 backend 问询（测试环境无 live config → 兜底 1）。
 
     let mk = |t: &str, ac: Option<&str>| {
         store
@@ -10253,8 +10164,7 @@ async fn w5_rebalance_skips_file_anchor_queued_but_moves_plain() {
         .insert_dispatch("w5-rbf-y", plain.id, "node-src", &actor)
         .unwrap();
 
-    let moved =
-        super::rebalance_queued_to_worker(&store, &cluster, Some(&cfg), "node-tgt", &actor).await;
+    let moved = super::rebalance_queued_to_worker(&store, &cluster, "node-tgt", &actor).await;
     assert_eq!(
         moved, 1,
         "file: 锚点单跳过、无锚点单搬走（free=1 只搬一单）"
@@ -10308,10 +10218,7 @@ async fn w5_rebalance_failure_leaves_compensation_comment() {
     let cluster = offline_cluster(&dir, "w5-rbc-c");
     w5_inject_rpc(&cluster);
     w5_online_peer(&cluster, "node-tgt", &[], &[]);
-    let cfg = nemesis_config::BoardFlagConfig {
-        worker_max_inflight: 1,
-        ..Default::default()
-    };
+    // cap=1：B1.4 后由 backend 问询（测试环境无 live config → 兜底 1）。
 
     // 垫行：file: 锚点排队单把 node-src 推成超载（load 2 > cap 1）且自身
     // 被拓扑过滤跳过（不消耗 free）——补偿测试只需关注 Blocked 单。
@@ -10341,8 +10248,7 @@ async fn w5_rebalance_failure_leaves_compensation_comment() {
         .transition_issue(issue.id, IssueStatus::Blocked, &actor)
         .unwrap();
 
-    let moved =
-        super::rebalance_queued_to_worker(&store, &cluster, Some(&cfg), "node-tgt", &actor).await;
+    let moved = super::rebalance_queued_to_worker(&store, &cluster, "node-tgt", &actor).await;
     assert_eq!(moved, 0, "重派失败不得计入 moved");
 
     // 原排队派发已被 cancel（不可逆），issue 无活跃派发。
@@ -10396,22 +10302,47 @@ fn w5_rank_and_fallback_return_empty_for_file_anchor_issue() {
     let mut anchored = file_anchored.clone();
     anchored.acceptance_criteria = Some("[CHECK] file:deliverables/spec.md exists".to_string());
 
-    // rank_dispatch_candidates：file: 锚点 → 空候选（即使匹配节点在线）。
+    // rank：file: 锚点 → 空候选（即使匹配节点在线）。④-g：web 适配器
+    // 退役，改走 matcher_candidates + core 直通（同一候选池构造）。
+    let candidates = super::dispatch::matcher_candidates(&store, &cluster);
     assert!(
-        super::rank_dispatch_candidates(&store, &cluster, &anchored).is_empty(),
+        nemesis_workflow_core::selector::rank_dispatch_candidates(&store, &candidates, &anchored)
+            .is_empty(),
         "file: 锚点单必须返回空候选"
     );
     // 对照：同单去掉锚点 → 候选恢复（过滤是锚点驱动的，不是别的什么）。
     assert_eq!(
-        super::rank_dispatch_candidates(&store, &cluster, &file_anchored),
+        nemesis_workflow_core::selector::rank_dispatch_candidates(
+            &store,
+            &candidates,
+            &file_anchored
+        ),
         vec!["node-qa".to_string()]
     );
 
     // pick_fallback_target：file: 锚点 → None（兜底产物全是远端节点）。
+    // ④-g：web 适配器退役，改走 matcher_candidates + core 直通（同一候选
+    // 池构造，语义等价）。
     let cfg = nemesis_config::BoardFlagConfig::default();
-    assert!(super::pick_fallback_target(Some(&cfg), &store, &cluster, &anchored).is_none());
+    assert!(
+        nemesis_workflow_core::selector::pick_fallback_target(
+            Some(&cfg),
+            &store,
+            &candidates,
+            &anchored
+        )
+        .is_none()
+    );
     // 对照：无锚点单兜底照常（在线节点存在 → Some）。
-    assert!(super::pick_fallback_target(Some(&cfg), &store, &cluster, &file_anchored).is_some());
+    assert!(
+        nemesis_workflow_core::selector::pick_fallback_target(
+            Some(&cfg),
+            &store,
+            &candidates,
+            &file_anchored
+        )
+        .is_some()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -10548,44 +10479,7 @@ async fn test_board_config_set_require_check_plan_roundtrip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// 观测面：plan 预览查询（plan.list/plan.get）+ planner
-// 结果评论留痕（execute_plan_chain 三发布点）
-
-/// planner 链测试用迷你 provider（同 nemesis-agent spawn_detached 形状）：
-/// `content=Some` 输出固定文本（放合法 plan JSON 走成功链），`None` 恒 Err
-///（走 LLM 调用失败臂）。
-#[cfg(feature = "cluster")]
-struct PlanChainMockProvider {
-    content: Option<String>,
-}
-
-#[cfg(feature = "cluster")]
-#[async_trait::async_trait]
-impl nemesis_agent::r#loop::LlmProvider for PlanChainMockProvider {
-    async fn chat(
-        &self,
-        _model: &str,
-        _messages: Vec<nemesis_agent::r#loop::LlmMessage>,
-        _options: Option<nemesis_agent::types::ChatOptions>,
-        _tools: Vec<nemesis_agent::types::ToolDefinition>,
-    ) -> Result<nemesis_agent::r#loop::LlmResponse, String> {
-        match &self.content {
-            Some(c) => Ok(nemesis_agent::r#loop::LlmResponse {
-                finish_reason: None,
-                escalated_to: None,
-                content: c.clone(),
-                tool_calls: Vec::new(),
-                finished: true,
-                reasoning_content: None,
-                usage: None,
-                raw_request_body: None,
-                raw_response_body: None,
-            }),
-            None => Err("provider exploded".to_string()),
-        }
-    }
-}
-
+// 观测面：plan 预览查询（plan.list/plan.get）
 #[cfg(feature = "cluster")]
 #[tokio::test]
 async fn plan_query_list_and_get_full_fields() {
@@ -10776,249 +10670,6 @@ async fn plan_query_missing_and_expired_states() {
     super::PLAN_CACHE.lock().remove("pl-a3-fresh");
     let _ = std::fs::remove_dir_all(&dir);
 }
-
-#[cfg(feature = "cluster")]
-#[tokio::test]
-async fn planner_chain_success_comment_trace() {
-    // 写/读进程级 plan 全局——串行持锁 + 开场清残留（与派发闸测试同纪律）。
-    let _serial = PLAN_TEST_LOCK.lock().await;
-    clear_plan_globals();
-    // 一段拆解成功（mock provider 输出合法 plan JSON，home 无 config.json →
-    // auto_confirm fail-closed 关）→ 预览在缓存 + 完成系统评论带 plan_id/
-    // 子单数/TTL 提示。
-    let dir = unique_dir("planner-success-comment");
-    let ctx = make_ctx_with_board(&dir);
-    let store = store_of(&ctx);
-    let issue = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "链路成功父单".to_string(),
-            ..Default::default()
-        })
-        .unwrap();
-    let plan_json =
-        r#"[{"title":"子单甲","depends_on":[]},{"title":"子单乙","depends_on":[0]}]"#.to_string();
-    let agent_loop = Arc::new(nemesis_agent::r#loop::AgentLoop::new(
-        Box::new(PlanChainMockProvider {
-            content: Some(plan_json),
-        }),
-        nemesis_agent::AgentConfig::default(),
-    ));
-    let hub = crate::events::EventHub::new();
-    let mut rx = hub.subscribe();
-    // 拆解运行期可观测（「停着」事故）回归：链开头应注册 running
-    // 条目（in-flight 可查）——execute_plan_chain 同步 await 无法在运行中
-    // 抽查，改为断言结束后条目已摘除（guard Drop 三退出路径中的正常路径）。
-    let out = super::execute_plan_chain(
-        &store,
-        None, // 集群未装配 → 拆解照常，发车面不进本断言
-        agent_loop,
-        issue.clone(),
-        nemesis_board::Actor::admin("tester"),
-        "pl-a3-chain-ok",
-        Some(&dir),
-        Some(&hub),
-        1,
-    )
-    .await
-    .unwrap();
-    assert_eq!(out["status"], "planned", "{out}");
-    assert_eq!(out["plan_id"], "pl-a3-chain-ok");
-    assert!(
-        super::PLAN_CACHE.lock().get("pl-a3-chain-ok").is_some(),
-        "成功拆解应留预览待确认"
-    );
-    let comments = store.list_comments(issue.id).unwrap();
-    let trace = comments
-        .iter()
-        .find(|c| c.content.contains("🧩 planner 拆解完成"))
-        .expect("应有完成系统评论");
-    assert!(
-        trace.content.contains("pl-a3-chain-ok"),
-        "{:?}",
-        trace.content
-    );
-    assert!(trace.content.contains("2 个子单"), "{:?}", trace.content);
-    assert!(
-        trace.content.contains("600s 内确认派发"),
-        "人工确认模式应带 TTL 提示: {:?}",
-        trace.content
-    );
-    assert!(
-        matches!(trace.ctype, nemesis_board::models::CommentType::System),
-        "留痕应为系统评论"
-    );
-    // 开始评论（运行期持久通道）：与完成评论成对。
-    let comments = store.list_comments(issue.id).unwrap();
-    let started = comments
-        .iter()
-        .find(|c| c.content.contains("已开始自动拆解"))
-        .expect("应有「已开始自动拆解」系统评论");
-    assert!(
-        started.content.contains("3~8 分钟"),
-        "开始评论应带预期时长: {:?}",
-        started.content
-    );
-    // board.plan_started 事件（运行期实时通道）+ issue_number 附属。
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let got_started = loop {
-        match rx.try_recv() {
-            Ok(evt) => {
-                assert_eq!(evt.event_type, "board.plan_started", "{:?}", evt.event_type);
-                assert_eq!(evt.data["issue_id"], issue.id);
-                assert_eq!(evt.data["plan_id"], "pl-a3-chain-ok");
-                assert_eq!(evt.data["issue_number"], issue.number);
-                break true;
-            }
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "board.plan_started 事件未在 5s 内到达"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-            Err(e) => panic!("事件通道异常: {e}"),
-        }
-    };
-    let _ = got_started;
-    // 正常结束后 running 条目必须摘除（guard Drop）。
-    assert!(
-        super::RUNNING_PLANS.lock().get("pl-a3-chain-ok").is_none(),
-        "链结束后 running 条目应被摘除"
-    );
-
-    super::PLAN_CACHE.lock().remove("pl-a3-chain-ok");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[cfg(feature = "cluster")]
-#[tokio::test]
-async fn planner_chain_failure_comment_trace() {
-    // 写/读进程级 plan 全局——串行持锁 + 开场清残留（与派发闸测试同纪律）。
-    let _serial = PLAN_TEST_LOCK.lock().await;
-    clear_plan_globals();
-    // LLM 调用失败（mock 恒 Err）→ 失败系统评论带原因，缓存不残留。
-    let dir = unique_dir("planner-fail-comment");
-    let ctx = make_ctx_with_board(&dir);
-    let store = store_of(&ctx);
-    let issue = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "链路失败父单".to_string(),
-            ..Default::default()
-        })
-        .unwrap();
-    let agent_loop = Arc::new(nemesis_agent::r#loop::AgentLoop::new(
-        Box::new(PlanChainMockProvider { content: None }),
-        nemesis_agent::AgentConfig::default(),
-    ));
-    let err = super::execute_plan_chain(
-        &store,
-        None,
-        agent_loop,
-        issue.clone(),
-        nemesis_board::Actor::admin("tester"),
-        "pl-a3-chain-bad",
-        Some(&dir),
-        None, // hub=None：评论/落库链路照常（cron 路径同形态）
-        1,
-    )
-    .await
-    .unwrap_err();
-    assert!(err.contains("planner LLM 调用失败"), "{err}");
-    let comments = store.list_comments(issue.id).unwrap();
-    let trace = comments
-        .iter()
-        .find(|c| c.content.contains("❌ planner 拆解失败"))
-        .expect("应有失败系统评论");
-    assert!(
-        trace.content.contains("provider exploded"),
-        "失败原因应留痕: {:?}",
-        trace.content
-    );
-    assert!(
-        super::PLAN_CACHE.lock().get("pl-a3-chain-bad").is_none(),
-        "失败不得留缓存条目"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// panic 留痕闭环回归锁（planner 截断 panic 事故）：后台 plan
-/// 链任务 panic 时，监视壳必须往 issue 落系统评论 + 发 `board.plan_failed`
-/// 事件——无声死亡（用户体感「建了不动」）不得再发生。
-#[cfg(feature = "cluster")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn plan_chain_panic_leaves_issue_comment_and_event() {
-    // 写/读进程级 plan 全局——串行持锁 + 开场清残留（与派发闸测试同纪律）。
-    let _serial = PLAN_TEST_LOCK.lock().await;
-    clear_plan_globals();
-    let dir = unique_dir("plan-chain-panic-watch");
-    std::fs::create_dir_all(&dir).unwrap();
-    let ctx = make_ctx_with_board(&dir);
-    let store = ctx.state.board.as_ref().unwrap().store().clone();
-    let issue = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "panic 留痕回归锁".into(),
-            ..Default::default()
-        })
-        .unwrap();
-    let hub = ctx.state.event_hub.clone();
-    let mut rx = hub.subscribe();
-
-    super::spawn_plan_chain_watched(
-        store.clone(),
-        Some(hub.clone()),
-        issue.id,
-        "plan-watch-test".to_string(),
-        async {
-            panic!("截断中文 panic 靶点");
-        },
-    );
-
-    // 轮询等监视任务落评论（任务 spawn 链两跳，不等固定时长）。
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let comments = store.list_comments(issue.id).unwrap();
-        if comments
-            .iter()
-            .any(|c| c.content.contains("异常终止") && c.content.contains("panic 靶点"))
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "panic 评论未在 5s 内落盘"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    // board.plan_failed 事件同发（监视壳在评论之后 publish，同样轮询防竞速）。
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let got = loop {
-        match rx.try_recv() {
-            Ok(evt) => {
-                assert_eq!(evt.event_type, "board.plan_failed");
-                assert_eq!(evt.data["issue_id"], issue.id);
-                assert!(
-                    evt.data["error"].as_str().unwrap().contains("panic"),
-                    "error 应带 panic 摘要: {:?}",
-                    evt.data["error"]
-                );
-                break true;
-            }
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "board.plan_failed 事件未在 5s 内到达"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-            Err(e) => panic!("事件通道异常: {e}"),
-        }
-    };
-    let _ = got;
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// plan.list running 态回归（「停着」事故）：in-flight 拆解必须
-/// 可查（status=running + elapsed_secs），与 ready 条目并列——此前 PLAN_CACHE
 /// 完成才写入，查询「正在跑」返回空，编排者无法区分拆解中与没跑。
 #[cfg(feature = "cluster")]
 #[tokio::test]
@@ -11154,515 +10805,14 @@ async fn project_create_duplicate_name_friendly_error() {
 /// 的规格闸链测试（P2）消费同一组全局，同锁串行。
 pub(super) static PLAN_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// 派发闸读的两个进程级全局的开场清残留（cluster 门控；无 feature 编译为
-/// 空调用）。持 PLAN_TEST_LOCK 期间调用——plan 链测试按设计会留条目
-///（superseded mock 中途摘除后不回填等），不清则后续派发测试按 issue id
-/// 撞库确定性误拦（首 个派发测试假红）。
-#[cfg(feature = "cluster")]
+/// 派发闸读的两个进程级全局的开场清残留（B2.2 起两族恒编译——board-only
+/// 形态缓存恒空，清场幂等零波及）。持 PLAN_TEST_LOCK 期间调用——plan 链
+/// 测试按设计会留条目（superseded mock 中途摘除后不回填等），不清则后续
+/// 派发测试按 issue id 撞库确定性误拦（首个派发测试假红）。
 pub(super) fn clear_plan_globals() {
     super::PLAN_CACHE.lock().clear();
     super::RUNNING_PLANS.lock().clear();
 }
-
-#[cfg(not(feature = "cluster"))]
-pub(super) fn clear_plan_globals() {}
-
-/// superseded 双闸专用 mock：LLM 返回前先摘 RUNNING_PLANS 条目——模拟超时
-/// 监视已判定超时并摘除、旧链 LLM future 不可取消仍在飞的形态。
-#[cfg(feature = "cluster")]
-struct SupersededMockProvider {
-    plan_id: String,
-    content: Option<String>,
-}
-
-#[cfg(feature = "cluster")]
-#[async_trait::async_trait]
-impl nemesis_agent::r#loop::LlmProvider for SupersededMockProvider {
-    async fn chat(
-        &self,
-        _model: &str,
-        _messages: Vec<nemesis_agent::r#loop::LlmMessage>,
-        _options: Option<nemesis_agent::types::ChatOptions>,
-        _tools: Vec<nemesis_agent::types::ToolDefinition>,
-    ) -> Result<nemesis_agent::r#loop::LlmResponse, String> {
-        super::RUNNING_PLANS.lock().remove(&self.plan_id);
-        match &self.content {
-            Some(c) => Ok(nemesis_agent::r#loop::LlmResponse {
-                finish_reason: None,
-                escalated_to: None,
-                content: c.clone(),
-                tool_calls: Vec::new(),
-                finished: true,
-                reasoning_content: None,
-                usage: None,
-                raw_request_body: None,
-                raw_response_body: None,
-            }),
-            None => Err("provider exploded".to_string()),
-        }
-    }
-}
-
-/// 轮询等评论出现（监视任务两跳 spawn，不等固定时长）。`min_count` = 该
-/// needle 需出现的最少条数（恢复/重拆场景夹具自带同文首评论，用 2 等新链）。
-#[cfg(feature = "cluster")]
-async fn wait_for_comment(store: &Arc<BoardStore>, issue_id: i64, needle: &str, min_count: usize) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let n = store
-            .list_comments(issue_id)
-            .unwrap()
-            .iter()
-            .filter(|c| c.content.contains(needle))
-            .count();
-        if n >= min_count {
-            return;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "评论未在 5s 内落盘: {needle}（{n}/{min_count}）"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-}
-
-/// 轮询取事件（类型匹配即返回；空转超时 panic）。
-#[cfg(feature = "cluster")]
-async fn wait_for_event(
-    rx: &mut tokio::sync::broadcast::Receiver<crate::events::Event>,
-    event_type: &str,
-) -> crate::events::Event {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        match rx.try_recv() {
-            Ok(evt) if evt.event_type == event_type => return evt,
-            Ok(_) => continue,
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "事件未在 5s 内到达: {event_type}"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-            Err(e) => panic!("事件通道异常: {e}"),
-        }
-    }
-}
-
-/// 超时重拆主链路：短阈值注入 → 监视摘条目 → ⏰ 评论 → attempt+1
-/// 新链（plan_started 载荷带 attempt=2）。mock 恒 Err → 新链快速失败收口
-///（失败评论 + plan_failed），不影响本断言面。
-#[cfg(feature = "cluster")]
-#[tokio::test]
-async fn plan_timeout_watch_replans_with_next_attempt() {
-    let _serial = PLAN_TEST_LOCK.lock().await;
-    let dir = unique_dir("plan-timeout-replan");
-    let ctx = make_ctx_with_board(&dir);
-    let store = store_of(&ctx);
-    let issue = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "超时重拆父单".to_string(),
-            ..Default::default()
-        })
-        .unwrap();
-    let agent_loop = Arc::new(nemesis_agent::r#loop::AgentLoop::new(
-        Box::new(PlanChainMockProvider { content: None }),
-        nemesis_agent::AgentConfig::default(),
-    ));
-    let hub = Arc::new(EventHub::new());
-    let mut rx = hub.subscribe();
-    let plan_id = "pl-to-1".to_string();
-    super::RUNNING_PLANS.lock().insert(
-        plan_id.clone(),
-        super::RunningPlan {
-            issue_id: issue.id,
-            // checked_sub 而非裸减：Instant 自系统启动起算，CI 新启 VM 纪元余量
-            // 不足会下溢 panic。监视超时只由 timeout_secs
-            // 睡眠驱动（不读 started_at），回拨不出时用当下时刻语义不变。
-            started_at: std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_secs(1201))
-                .unwrap_or_else(std::time::Instant::now),
-            attempt: 1,
-            phase: "planning",
-        },
-    );
-    let env = Arc::new(super::PlanChainEnv {
-        store: store.clone(),
-        cluster: None,
-        agent_loop,
-        issue: issue.clone(),
-        actor: nemesis_board::Actor::admin("tester"),
-        home: Some(dir.clone()),
-        hub: Some(hub.clone()),
-    });
-    super::spawn_plan_timeout_watch(
-        env,
-        plan_id.clone(),
-        1,
-        nemesis_config::BoardPlanConfig {
-            timeout_secs: 1,
-            max_attempts: 3,
-            timeout_reattempt: true,
-            restart_recover: true,
-            ..Default::default()
-        },
-    );
-    // 旧条目被监视摘除（新链用新 plan_id，本断言只盯旧 id）。
-    wait_for_comment(&store, issue.id, "⏰ 拆解超时", 1).await;
-    assert!(super::RUNNING_PLANS.lock().get("pl-to-1").is_none());
-    let evt = wait_for_event(&mut rx, "board.plan_started").await;
-    assert_eq!(evt.data["issue_id"], issue.id);
-    assert_eq!(
-        evt.data["attempt"], 2,
-        "重拆链 plan_started 应带 attempt=2: {:?}",
-        evt.data
-    );
-    assert_ne!(evt.data["plan_id"], "pl-to-1", "重拆链应用新 plan_id");
-    // 新链真实发车：新链自己的「已开始自动拆解」评论（本测试未跑首链，
-    // 手工只插了注册表条目——首条即重拆链所发）。
-    wait_for_comment(&store, issue.id, "已开始自动拆解", 1).await;
-    let started_count = store
-        .list_comments(issue.id)
-        .unwrap()
-        .iter()
-        .filter(|c| c.content.contains("已开始自动拆解"))
-        .count();
-    assert_eq!(started_count, 1, "重拆链应发自己的开始评论");
-    // 清理：重拆链（默认 cfg）的监视任务不阻塞测试进程，条目兜底清。
-    super::RUNNING_PLANS
-        .lock()
-        .retain(|_, r| r.issue_id != issue.id);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// attempt 耗尽停车：max_attempts=1 时第 1 次超时即停车——停车评论
-/// + board.plan_failed 事件 + 无新链（无第二条开始评论）。
-#[cfg(feature = "cluster")]
-#[tokio::test]
-async fn plan_timeout_watch_parks_when_attempts_exhausted() {
-    let _serial = PLAN_TEST_LOCK.lock().await;
-    let dir = unique_dir("plan-timeout-park");
-    let ctx = make_ctx_with_board(&dir);
-    let store = store_of(&ctx);
-    let issue = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "attempt 耗尽停车父单".to_string(),
-            ..Default::default()
-        })
-        .unwrap();
-    let agent_loop = Arc::new(nemesis_agent::r#loop::AgentLoop::new(
-        Box::new(PlanChainMockProvider { content: None }),
-        nemesis_agent::AgentConfig::default(),
-    ));
-    let hub = Arc::new(EventHub::new());
-    let mut rx = hub.subscribe();
-    let plan_id = "pl-park-1".to_string();
-    super::RUNNING_PLANS.lock().insert(
-        plan_id.clone(),
-        super::RunningPlan {
-            issue_id: issue.id,
-            started_at: std::time::Instant::now(),
-            attempt: 1,
-            phase: "planning",
-        },
-    );
-    let env = Arc::new(super::PlanChainEnv {
-        store: store.clone(),
-        cluster: None,
-        agent_loop,
-        issue: issue.clone(),
-        actor: nemesis_board::Actor::admin("tester"),
-        home: Some(dir.clone()),
-        hub: Some(hub.clone()),
-    });
-    super::spawn_plan_timeout_watch(
-        env,
-        plan_id.clone(),
-        1,
-        nemesis_config::BoardPlanConfig {
-            timeout_secs: 1,
-            max_attempts: 1,
-            timeout_reattempt: true,
-            restart_recover: true,
-            ..Default::default()
-        },
-    );
-    wait_for_comment(&store, issue.id, "已连续超时 1 次", 1).await;
-    wait_for_comment(&store, issue.id, "请人工处理", 1).await;
-    let evt = wait_for_event(&mut rx, "board.plan_failed").await;
-    assert_eq!(evt.data["issue_id"], issue.id);
-    // 停车 = 无新链：无「已开始自动拆解」评论（本测试没跑过首链）。
-    let started = store
-        .list_comments(issue.id)
-        .unwrap()
-        .iter()
-        .filter(|c| c.content.contains("已开始自动拆解"))
-        .count();
-    assert_eq!(started, 0, "停车后不得有新拆解链");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// timeout_reattempt=false：超时不重拆直接转人工（开关语义独立于 attempt）。
-#[cfg(feature = "cluster")]
-#[tokio::test]
-async fn plan_timeout_watch_parks_when_reattempt_disabled() {
-    let _serial = PLAN_TEST_LOCK.lock().await;
-    let dir = unique_dir("plan-timeout-noretry");
-    let ctx = make_ctx_with_board(&dir);
-    let store = store_of(&ctx);
-    let issue = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "reattempt 关停车父单".to_string(),
-            ..Default::default()
-        })
-        .unwrap();
-    let agent_loop = Arc::new(nemesis_agent::r#loop::AgentLoop::new(
-        Box::new(PlanChainMockProvider { content: None }),
-        nemesis_agent::AgentConfig::default(),
-    ));
-    let plan_id = "pl-noretry-1".to_string();
-    super::RUNNING_PLANS.lock().insert(
-        plan_id.clone(),
-        super::RunningPlan {
-            issue_id: issue.id,
-            started_at: std::time::Instant::now(),
-            attempt: 1,
-            phase: "planning",
-        },
-    );
-    let env = Arc::new(super::PlanChainEnv {
-        store: store.clone(),
-        cluster: None,
-        agent_loop,
-        issue: issue.clone(),
-        actor: nemesis_board::Actor::admin("tester"),
-        home: Some(dir.clone()),
-        hub: None,
-    });
-    super::spawn_plan_timeout_watch(
-        env,
-        plan_id.clone(),
-        1,
-        nemesis_config::BoardPlanConfig {
-            timeout_secs: 1,
-            max_attempts: 3,
-            timeout_reattempt: false,
-            restart_recover: true,
-            ..Default::default()
-        },
-    );
-    wait_for_comment(&store, issue.id, "自动重拆未开启", 1).await;
-    let started = store
-        .list_comments(issue.id)
-        .unwrap()
-        .iter()
-        .filter(|c| c.content.contains("已开始自动拆解"))
-        .count();
-    assert_eq!(started, 0, "reattempt 关不得有新拆解链");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// timeout_secs=0 = 不限：不挂监视（条目原样保留、零评论零事件）。
-#[cfg(feature = "cluster")]
-#[tokio::test]
-async fn plan_timeout_watch_disabled_when_zero() {
-    let _serial = PLAN_TEST_LOCK.lock().await;
-    let dir = unique_dir("plan-timeout-zero");
-    let ctx = make_ctx_with_board(&dir);
-    let store = store_of(&ctx);
-    let issue = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "不限时父单".to_string(),
-            ..Default::default()
-        })
-        .unwrap();
-    let agent_loop = Arc::new(nemesis_agent::r#loop::AgentLoop::new(
-        Box::new(PlanChainMockProvider { content: None }),
-        nemesis_agent::AgentConfig::default(),
-    ));
-    let plan_id = "pl-zero-1".to_string();
-    super::RUNNING_PLANS.lock().insert(
-        plan_id.clone(),
-        super::RunningPlan {
-            issue_id: issue.id,
-            started_at: std::time::Instant::now(),
-            attempt: 1,
-            phase: "planning",
-        },
-    );
-    let env = Arc::new(super::PlanChainEnv {
-        store: store.clone(),
-        cluster: None,
-        agent_loop,
-        issue: issue.clone(),
-        actor: nemesis_board::Actor::admin("tester"),
-        home: Some(dir.clone()),
-        hub: None,
-    });
-    super::spawn_plan_timeout_watch(
-        env,
-        plan_id.clone(),
-        1,
-        nemesis_config::BoardPlanConfig {
-            timeout_secs: 0,
-            ..Default::default()
-        },
-    );
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(
-        super::RUNNING_PLANS.lock().get("pl-zero-1").is_some(),
-        "0=不限：监视不摘条目"
-    );
-    assert!(store.list_comments(issue.id).unwrap().is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// superseded 双闸·成功路径：LLM 返回前条目被监视摘除（已被重拆链
-/// 取代）→ 静默放弃：status=superseded、不落缓存、无完成评论、无 plan_ready。
-#[cfg(feature = "cluster")]
-#[tokio::test]
-async fn plan_chain_superseded_success_path_is_silent() {
-    let _serial = PLAN_TEST_LOCK.lock().await;
-    let dir = unique_dir("plan-superseded-ok");
-    let ctx = make_ctx_with_board(&dir);
-    let store = store_of(&ctx);
-    let issue = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "被取代父单".to_string(),
-            ..Default::default()
-        })
-        .unwrap();
-    let plan_id = "pl-sup-ok".to_string();
-    super::RUNNING_PLANS.lock().insert(
-        plan_id.clone(),
-        super::RunningPlan {
-            issue_id: issue.id,
-            started_at: std::time::Instant::now(),
-            attempt: 1,
-            phase: "planning",
-        },
-    );
-    let agent_loop = Arc::new(nemesis_agent::r#loop::AgentLoop::new(
-        Box::new(SupersededMockProvider {
-            plan_id: plan_id.clone(),
-            content: Some(r#"[{"title":"旧链子单","depends_on":[]}]"#.to_string()),
-        }),
-        nemesis_agent::AgentConfig::default(),
-    ));
-    let hub = Arc::new(EventHub::new());
-    let mut rx = hub.subscribe();
-    let out = super::execute_plan_chain(
-        &store,
-        None,
-        agent_loop,
-        issue.clone(),
-        nemesis_board::Actor::admin("tester"),
-        &plan_id,
-        Some(&dir),
-        Some(hub.as_ref()),
-        1,
-    )
-    .await
-    .unwrap();
-    assert_eq!(out["status"], "superseded", "{out}");
-    assert!(
-        super::PLAN_CACHE.lock().get("pl-sup-ok").is_none(),
-        "被取代链不得落预览缓存"
-    );
-    let comments = store.list_comments(issue.id).unwrap();
-    assert!(
-        !comments
-            .iter()
-            .any(|c| c.content.contains("planner 拆解完成")),
-        "被取代链不得发完成评论: {comments:?}"
-    );
-    // 事件面：只允许链起点自己的 plan_started（链自身发的），无 plan_ready /
-    // plan_failed（旧链迟到事件会撤掉新链横幅——双闸本意）。
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
-    while std::time::Instant::now() < deadline {
-        match rx.try_recv() {
-            Ok(evt) if evt.event_type == "board.plan_started" => continue,
-            Ok(evt) => panic!("被取代链不得再发事件: {}", evt.event_type),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
-            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
-            Err(e) => panic!("事件通道异常: {e}"),
-        }
-    }
-    super::RUNNING_PLANS.lock().remove(&plan_id);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// superseded 双闸·失败路径：旧链 planner 失败且已被取代 → 返回
-/// Ok(superseded)（不外抛错误），无失败评论、无 plan_failed（旧链迟到的
-/// 失败事件会撤掉新链横幅——双闸的本意）。
-#[cfg(feature = "cluster")]
-#[tokio::test]
-async fn plan_chain_superseded_failure_path_is_silent() {
-    let _serial = PLAN_TEST_LOCK.lock().await;
-    let dir = unique_dir("plan-superseded-err");
-    let ctx = make_ctx_with_board(&dir);
-    let store = store_of(&ctx);
-    let issue = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "被取代且失败父单".to_string(),
-            ..Default::default()
-        })
-        .unwrap();
-    let plan_id = "pl-sup-err".to_string();
-    super::RUNNING_PLANS.lock().insert(
-        plan_id.clone(),
-        super::RunningPlan {
-            issue_id: issue.id,
-            started_at: std::time::Instant::now(),
-            attempt: 1,
-            phase: "planning",
-        },
-    );
-    let agent_loop = Arc::new(nemesis_agent::r#loop::AgentLoop::new(
-        Box::new(SupersededMockProvider {
-            plan_id: plan_id.clone(),
-            content: None,
-        }),
-        nemesis_agent::AgentConfig::default(),
-    ));
-    let hub = Arc::new(EventHub::new());
-    let mut rx = hub.subscribe();
-    let out = super::execute_plan_chain(
-        &store,
-        None,
-        agent_loop,
-        issue.clone(),
-        nemesis_board::Actor::admin("tester"),
-        &plan_id,
-        Some(&dir),
-        Some(hub.as_ref()),
-        1,
-    )
-    .await
-    .unwrap();
-    assert_eq!(out["status"], "superseded", "{out}");
-    let comments = store.list_comments(issue.id).unwrap();
-    assert!(
-        !comments
-            .iter()
-            .any(|c| c.content.contains("planner 拆解失败")),
-        "被取代链不得发失败评论: {comments:?}"
-    );
-    // 事件面：只允许链起点自己的 plan_started，无 plan_failed。
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
-    while std::time::Instant::now() < deadline {
-        match rx.try_recv() {
-            Ok(evt) if evt.event_type == "board.plan_started" => continue,
-            Ok(evt) => panic!("被取代链不得再发事件: {}", evt.event_type),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
-            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
-            Err(e) => panic!("事件通道异常: {e}"),
-        }
-    }
-    super::RUNNING_PLANS.lock().remove(&plan_id);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// issue.list planning 投影（A）：命中 RUNNING_PLANS 的单带
 /// planning{elapsed_secs, attempt}（重拆后 attempt 正确）；未命中单无该键。
 #[cfg(feature = "cluster")]
@@ -11720,163 +10870,6 @@ async fn issue_list_includes_planning_projection() {
     super::RUNNING_PLANS.lock().remove("pl-proj-1");
     let _ = std::fs::remove_dir_all(&dir);
 }
-
-/// 重启恢复（单测臂）：中断形态命中（backlog/todo + 最新系统评论=
-/// 拆解中 + 无子单 + 不在 RUNNING_PLANS）→ 自动重拆；守卫臂：开关关 /
-/// estop 挂起 / 有子单 / 最新系统评论已被顶掉 / 非 backlog 状态均不恢复。
-#[cfg(feature = "cluster")]
-#[tokio::test]
-async fn recover_interrupted_plans_scans_and_respects_guards() {
-    let _serial = PLAN_TEST_LOCK.lock().await;
-    let dir = unique_dir("plan-recover-n1");
-    let ctx = make_ctx_with_board(&dir);
-    let store = store_of(&ctx);
-    let agent_loop = Arc::new(nemesis_agent::r#loop::AgentLoop::new(
-        Box::new(PlanChainMockProvider { content: None }),
-        nemesis_agent::AgentConfig::default(),
-    ));
-    let hub = Arc::new(EventHub::new());
-    let started_comment = |id: i64| nemesis_board::models::NewComment {
-        issue_id: id,
-        author: nemesis_board::Actor::system("board"),
-        content: "🧩 已开始自动拆解（planner 运行中，通常 3~8 分钟）".to_string(),
-        parent_id: None,
-        ctype: nemesis_board::models::CommentType::System,
-    };
-    // 命中形态。
-    let hit = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "中断残留父单".to_string(),
-            ..Default::default()
-        })
-        .unwrap();
-    store.add_comment(started_comment(hit.id)).unwrap();
-    // 守卫臂 1：最新系统评论被失败评论顶掉（非中断形态）。
-    let done = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "已收口父单".to_string(),
-            ..Default::default()
-        })
-        .unwrap();
-    store.add_comment(started_comment(done.id)).unwrap();
-    store
-        .add_comment(nemesis_board::models::NewComment {
-            issue_id: done.id,
-            author: nemesis_board::Actor::system("board"),
-            content: "❌ planner 拆解失败：provider exploded".to_string(),
-            parent_id: None,
-            ctype: nemesis_board::models::CommentType::System,
-        })
-        .unwrap();
-    // 守卫臂 2：已有子单（拆解实际发过车）→ 让位。
-    let parent = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "有子单父单".to_string(),
-            ..Default::default()
-        })
-        .unwrap();
-    store.add_comment(started_comment(parent.id)).unwrap();
-    store
-        .create_issue(nemesis_board::NewIssue {
-            title: "历史子单".to_string(),
-            parent_issue_id: Some(parent.id),
-            ..Default::default()
-        })
-        .unwrap();
-    // 守卫臂 3：非 backlog 状态（in_progress 天然不在扫描集）。
-    let active = store
-        .create_issue(nemesis_board::NewIssue {
-            title: "进行中父单".to_string(),
-            ..Default::default()
-        })
-        .unwrap();
-    store.add_comment(started_comment(active.id)).unwrap();
-    store
-        .transition_issue(
-            active.id,
-            nemesis_board::IssueStatus::InProgress,
-            &nemesis_board::Actor::admin("tester"),
-        )
-        .unwrap();
-
-    // 守卫臂 4：estop 挂起 → 全跳过（急停意志优先）。
-    let estop = Arc::new(nemesis_agent::estop::EstopState::new());
-    estop.trigger();
-    assert_eq!(
-        super::recover_interrupted_plans(
-            &store,
-            None,
-            agent_loop.clone(),
-            Some(dir.clone()),
-            Some(hub.clone()),
-            Some(&estop)
-        ),
-        0,
-        "estop 挂起不得恢复拆解"
-    );
-    estop.release();
-
-    // 守卫臂 5：开关关（config.json board.plan.restart_recover=false）→ 0。
-    std::fs::write(
-        dir.join("config.json"),
-        serde_json::json!({"board": {"plan": {"restart_recover": false}}}).to_string(),
-    )
-    .unwrap();
-    assert_eq!(
-        super::recover_interrupted_plans(
-            &store,
-            None,
-            agent_loop.clone(),
-            Some(dir.clone()),
-            Some(hub.clone()),
-            None
-        ),
-        0,
-        "restart_recover=false 不得恢复拆解"
-    );
-    std::fs::remove_file(dir.join("config.json")).unwrap();
-
-    // 主臂：恢复命中形态 1 个（done/parent/active 三守卫臂被排除）。
-    let recovered = super::recover_interrupted_plans(
-        &store,
-        None,
-        agent_loop,
-        Some(dir.clone()),
-        Some(hub.clone()),
-        None,
-    );
-    assert_eq!(recovered, 1, "只有中断残留父单应被恢复");
-    wait_for_comment(&store, hit.id, "检测到上次拆解因重启中断", 1).await;
-    // 恢复链真实发车：恢复链自己的「已开始自动拆解」（夹具首评论同文——
-    // 等第 2 条，防 wait 被夹具立即满足后 count 跑在 spawn 落盘前）。
-    wait_for_comment(&store, hit.id, "已开始自动拆解", 2).await;
-    let started_count = store
-        .list_comments(hit.id)
-        .unwrap()
-        .iter()
-        .filter(|c| c.content.contains("已开始自动拆解"))
-        .count();
-    assert_eq!(started_count, 2, "恢复应发起新拆解链");
-    // 幂等：恢复后单子已在 RUNNING_PLANS（新链在途）——再扫不重复恢复。
-    let again = super::recover_interrupted_plans(
-        &store,
-        None,
-        Arc::new(nemesis_agent::r#loop::AgentLoop::new(
-            Box::new(PlanChainMockProvider { content: None }),
-            nemesis_agent::AgentConfig::default(),
-        )),
-        Some(dir.clone()),
-        Some(hub.clone()),
-        None,
-    );
-    assert_eq!(again, 0, "在途链让位：不得重复恢复");
-    // 清理：恢复链（默认 cfg 1200s 监视）条目兜底清。
-    super::RUNNING_PLANS
-        .lock()
-        .retain(|_, r| r.issue_id != hit.id);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 // U-C：issue.timeline 表面契约 ---
 
 #[tokio::test]
@@ -12196,7 +11189,7 @@ async fn recover_review_feedback_anchored_prefix_not_contains() {
         })
         .unwrap();
     assert_eq!(
-        super::recover_review_feedback(&store, issue.id),
+        nemesis_workflow_core::dispatch::recover_review_feedback(&store, issue.id),
         None,
         "无评论不造空意见"
     );
@@ -12215,19 +11208,20 @@ async fn recover_review_feedback_anchored_prefix_not_contains() {
     // 人工评审引用「## 差距」字样（非 ❌ 开头）——contains 语义会误捞。
     user_comment("worker 自述里写了 ## 差距 这几个字，但我这条是人工意见");
     assert_eq!(
-        super::recover_review_feedback(&store, issue.id),
+        nemesis_workflow_core::dispatch::recover_review_feedback(&store, issue.id),
         None,
         "引用字样的人工评论不得误捞"
     );
     // 自动重派差距评论（❌ 开头）——唯一合法来源。
     user_comment("❌ agent 验收未通过（第 1/2 次重派）## 差距\n- 缺测试");
-    let fb = super::recover_review_feedback(&store, issue.id).expect("❌ 开头必须捞起");
+    let fb = nemesis_workflow_core::dispatch::recover_review_feedback(&store, issue.id)
+        .expect("❌ 开头必须捞起");
     assert!(fb.starts_with("❌ agent 验收未通过"), "整段原文：{fb}");
     assert!(fb.contains("缺测试"));
     // 更新的一条覆盖旧条（取最后）。
     user_comment("❌ agent 验收未通过（第 2/2 次重派）## 差距\n- 仍缺测试");
     assert!(
-        super::recover_review_feedback(&store, issue.id)
+        nemesis_workflow_core::dispatch::recover_review_feedback(&store, issue.id)
             .unwrap()
             .contains("仍缺测试"),
         "取最后一条 ❌ 开头评论"
@@ -12264,6 +11258,8 @@ async fn pick_send_failure_target_prefers_last_worker_then_best_online() {
         build: String::new(),
         security_level: None,
     });
+    // ③-d 核心化：web 包装已撤（消费面仅测试），直接以候选池投影调 core。
+    let candidates = matcher_candidates(&store, &cluster);
 
     // 无派发记录的单：在线候选存在时会走 rank 榜首臂；None 臂在下方
     // 空注册表 cluster 上断言（全员离线 = 调用方留池的语义面）。
@@ -12285,7 +11281,12 @@ async fn pick_send_failure_target_prefers_last_worker_then_best_online() {
         .insert_dispatch("task-t1", online.id, "node-py", &actor)
         .unwrap();
     assert_eq!(
-        super::pick_send_failure_redispatch_target(&store, &cluster, online.id).as_deref(),
+        nemesis_workflow_core::dispatch::pick_send_failure_redispatch_target(
+            &store,
+            &candidates,
+            online.id
+        )
+        .as_deref(),
         Some("node-py"),
         "末次 worker 在线 = 原地重试"
     );
@@ -12301,7 +11302,12 @@ async fn pick_send_failure_target_prefers_last_worker_then_best_online() {
         .insert_dispatch("task-t2", gone.id, "node-vanished", &actor)
         .unwrap();
     assert_eq!(
-        super::pick_send_failure_redispatch_target(&store, &cluster, gone.id).as_deref(),
+        nemesis_workflow_core::dispatch::pick_send_failure_redispatch_target(
+            &store,
+            &candidates,
+            gone.id
+        )
+        .as_deref(),
         Some("node-py"),
         "末次 worker 消失 → 在线候选首选"
     );
@@ -12309,76 +11315,27 @@ async fn pick_send_failure_target_prefers_last_worker_then_best_online() {
     // 全员离线（换空注册表的 cluster）→ None。
     let empty_cluster = offline_cluster(&dir, "coord-sf-empty");
     empty_cluster.set_rpc_client(Arc::new(nemesis_cluster::rpc::client::RpcClient::new()));
+    let empty_candidates = matcher_candidates(&store, &empty_cluster);
     assert_eq!(
-        super::pick_send_failure_redispatch_target(&store, &empty_cluster, bare.id),
+        nemesis_workflow_core::dispatch::pick_send_failure_redispatch_target(
+            &store,
+            &empty_candidates,
+            bare.id
+        ),
         None,
         "无派发记录 + 无在线节点 → None（调用方留池）"
     );
     assert_eq!(
-        super::pick_send_failure_redispatch_target(&store, &empty_cluster, gone.id),
+        nemesis_workflow_core::dispatch::pick_send_failure_redispatch_target(
+            &store,
+            &empty_candidates,
+            gone.id
+        ),
         None,
         "末次 worker 消失 + 无在线节点 → None"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
-
-/// BUG `board.plan.model` dead-key 修复回归：覆盖解析 helper 的
-/// 三臂（解析成功 / 未配置·空别名回落 None / 未知别名回落 None——不
-/// fail-closed，warn 留痕）。
-#[cfg(feature = "cluster")]
-#[test]
-fn board_plan_model_swap_resolution_arms() {
-    // ① home 无 config.json → None（无覆盖 = 主模型，安静回落）。
-    let dir = unique_dir("plan-swap-empty");
-    std::fs::create_dir_all(&dir).unwrap();
-    assert!(super::board_plan_model_swap(Some(&dir)).is_none());
-
-    // ② 合法别名 → Some，模型名是解析后的裸名（provider 前缀剥掉）。
-    let dir = unique_dir("plan-swap-ok");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("config.json"),
-        r#"{
-            "model_list": [
-                {"model_name": "planner-model", "model": "openai/planner-x", "api_key": "k"}
-            ],
-            "board": {"plan": {"model": "planner-model"}}
-        }"#,
-    )
-    .unwrap();
-    let swap = super::board_plan_model_swap(Some(&dir)).expect("alias resolves");
-    assert_eq!(swap.1, "planner-x");
-
-    // ③ 显式空串 = 显式不覆盖 → None。
-    let dir = unique_dir("plan-swap-blank");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("config.json"),
-        r#"{"board": {"plan": {"model": ""}}}"#,
-    )
-    .unwrap();
-    assert!(super::board_plan_model_swap(Some(&dir)).is_none());
-
-    // ④ 未知别名 → None（warn + 回落主模型，不 panic 不 fail-closed）。
-    let dir = unique_dir("plan-swap-unknown");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("config.json"),
-        r#"{"board": {"plan": {"model": "no-such-alias"}}}"#,
-    )
-    .unwrap();
-    assert!(super::board_plan_model_swap(Some(&dir)).is_none());
-
-    for d in [
-        unique_dir("plan-swap-empty"),
-        unique_dir("plan-swap-ok"),
-        unique_dir("plan-swap-blank"),
-        unique_dir("plan-swap-unknown"),
-    ] {
-        let _ = std::fs::remove_dir_all(&d);
-    }
-}
-
 // 依赖徽标投影：issue.list / issue.get 都带 depends_on
 // [{id, number, status}]；status 变化后投影跟随（前端阻塞态判断数据源）。
 #[tokio::test]

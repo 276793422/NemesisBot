@@ -54,8 +54,8 @@ pub(super) async fn review_parent_issue(
         .resolve_for_profession(parent.required_profession.as_deref());
     // U-B：LLM 端点不可用封存闸——父单收口挂起（pending=review，
     // resume 走 spawn_board_review → review_issue 分流回本函数）。
-    if nemesis_web::handlers::board_unavailable::frozen_now() {
-        nemesis_web::handlers::board_unavailable::write_interruption(
+    if nemesis_web::handlers::board::unavailable::frozen_now() {
+        nemesis_web::handlers::board::unavailable::write_interruption(
             &deps.workspace,
             store,
             &parent,
@@ -388,18 +388,18 @@ pub(super) async fn review_parent_issue(
         {
             Ok(ok) => {
                 // U-B：评审成功 = 端点活证据（入口闸保证封存期到不了这里）。
-                nemesis_web::handlers::board_unavailable::record_llm_success(&cfg.unavailable);
+                nemesis_web::handlers::board::unavailable::record_llm_success(&cfg.unavailable);
                 ok
             }
             Err(last_err) => {
                 // U-B：评审失败喂封存判定；恰好触发封存 = 在途工作逐一写
                 // 中断档案（本父单 + 在途拆解链）。
-                let tripped = nemesis_web::handlers::board_unavailable::record_llm_failure(
+                let tripped = nemesis_web::handlers::board::unavailable::record_llm_failure(
                     &cfg.unavailable,
                     &last_err,
                 );
                 if tripped {
-                    nemesis_web::handlers::board_unavailable::write_trip_interruptions(
+                    nemesis_web::handlers::board::unavailable::write_trip_interruptions(
                         Some(deps.workspace.as_path()),
                         store,
                         Some((
@@ -432,7 +432,7 @@ pub(super) async fn review_parent_issue(
                 let comment = format!(
                     "🤷 父单收口验收无法完成（验收评审自身失败），请人工裁决。\n\n原因：{last_err}{handoff_note}"
                 );
-                post_review_comment(store, parent_id, &deps.cluster, &comment)?;
+                post_review_comment(store, parent_id, deps.identity.node_id(), &comment)?;
                 return Ok(true);
             }
         }
@@ -441,11 +441,11 @@ pub(super) async fn review_parent_issue(
     store_experience(
         store,
         &parent.number,
-        deps.cluster.node_id(),
+        deps.identity.node_id(),
         &output.experience,
     );
 
-    let reviewer = Actor::agent(deps.cluster.node_id());
+    let reviewer = Actor::agent(deps.identity.node_id());
     // S- 迟到评审守卫（同子单验收）：收口评审期间父单被人工改状态则
     // 结论整体让位（PASS 直推 done 是 backlog→done 合法边的同型竞态面）。
     if !review_still_relevant(deps, parent_id, output.verdict.as_str(), "父单收口") {
@@ -696,10 +696,10 @@ pub(super) async fn review_parent_issue(
 /// notify 做过，此处 estop/配置双保险 + 验收执行 + 三态处置。
 pub(crate) fn spawn_project_review(deps: BoardReviewDeps, project_id: i64) {
     let store = deps.store.clone();
-    let cluster = deps.cluster.clone();
+    let node_id = deps.identity.node_id().to_string();
     // 项目级任务没有单一 issue 挂评论 → issue_id=None（panic 只记日志，
     // Err 路径的缺口评论/人工兜底链路不变）。
-    spawn_watched(store, cluster, None, "项目收口评审", async move {
+    spawn_watched(store, node_id, None, "项目收口评审", async move {
         match review_project_completion(&deps, project_id).await {
             Ok(true) => {}
             Ok(false) => {} // 跳过类结果已在 review_project_completion 内记日志
@@ -736,8 +736,8 @@ pub(super) async fn review_project_completion(
 
     // U-B 入口闸：LLM 端点封存期不进语义评审（项目档案单独落——项目无
     // comment 载体，`project-<id>.json` 是其唯一现场），恢复后探针续评。
-    if nemesis_web::handlers::board_unavailable::frozen_now() {
-        nemesis_web::handlers::board_unavailable::write_interruption_doc(
+    if nemesis_web::handlers::board::unavailable::frozen_now() {
+        nemesis_web::handlers::board::unavailable::write_interruption_doc(
             &deps.workspace,
             &format!("project-{}", project.id),
             project.id,
@@ -807,7 +807,7 @@ pub(super) async fn review_project_completion(
             "[BoardReview] 项目 {project_id} 存在 {} 条未闭环缺陷声明，自动收口转人工",
             project_defects.len()
         );
-        let reviewer = Actor::agent(deps.cluster.node_id());
+        let reviewer = Actor::agent(deps.identity.node_id());
         let body = format!(
             "🚨 [缺陷闸门] 项目「{name}」交付中存在 {n} 条未闭环缺陷声明（交付/评论**行首** `[P0]`/`[P1]` 声明、`[FIXED]` 闭环），项目自动收口转人工，修复闭环后请人工收口：\n\n{list}",
             name = project.name,
@@ -993,7 +993,7 @@ pub(super) async fn review_project_completion(
         warn!(
             "[BoardReview] 项目 {project_id} 锚点根不可达（基础设施故障）→ 转人工，不产出锚点 FAIL：{root_err}"
         );
-        let reviewer = Actor::agent(deps.cluster.node_id());
+        let reviewer = Actor::agent(deps.identity.node_id());
         let body = format!(
             "🏛 项目「{name}」收口的客观锚点检查无法执行：锚点主根与项目目录均不可达（基础设施故障，非交付质量问题），请人工核查工作区环境后裁决。\n\n{root_err}",
             name = project.name,
@@ -1140,25 +1140,25 @@ pub(super) async fn review_project_completion(
         {
             Ok(ok) => {
                 // U-B：评审成功 = 端点活证据（入口闸保证封存期到不了这里）。
-                nemesis_web::handlers::board_unavailable::record_llm_success(&cfg.unavailable);
+                nemesis_web::handlers::board::unavailable::record_llm_success(&cfg.unavailable);
                 ok
             }
             Err(last_err) => {
                 // U-B：失败喂封存判定；恰好触发封存时在途拆解链逐一写中断
                 // 档案（focus=None），项目档案单独落（issue_key=project-<id>，
                 // 项目无 comment 载体，档案是其唯一现场）。
-                let tripped = nemesis_web::handlers::board_unavailable::record_llm_failure(
+                let tripped = nemesis_web::handlers::board::unavailable::record_llm_failure(
                     &cfg.unavailable,
                     &last_err,
                 );
                 if tripped {
-                    nemesis_web::handlers::board_unavailable::write_trip_interruptions(
+                    nemesis_web::handlers::board::unavailable::write_trip_interruptions(
                         Some(deps.workspace.as_path()),
                         store,
                         None,
                         &last_err,
                     );
-                    nemesis_web::handlers::board_unavailable::write_interruption_doc(
+                    nemesis_web::handlers::board::unavailable::write_interruption_doc(
                         &deps.workspace,
                         &format!("project-{}", project.id),
                         project.id,
@@ -1203,7 +1203,7 @@ pub(super) async fn review_project_completion(
                     let _ = post_review_comment(
                         store,
                         p.id,
-                        &deps.cluster,
+                        deps.identity.node_id(),
                         &format!("{comment_head}{handoff_note}"),
                     );
                 }
@@ -1215,7 +1215,7 @@ pub(super) async fn review_project_completion(
     store_experience(
         store,
         &format!("project:{}", project.name),
-        deps.cluster.node_id(),
+        deps.identity.node_id(),
         &output.experience,
     );
 
@@ -1237,7 +1237,7 @@ pub(super) fn apply_project_review_outcome(
     output: &nemesis_board::ReviewOutput,
 ) -> Result<(), String> {
     let store = &deps.store;
-    let reviewer = Actor::agent(deps.cluster.node_id());
+    let reviewer = Actor::agent(deps.identity.node_id());
     match output.verdict {
         nemesis_board::ReviewVerdict::Pass => {
             // 评审窗口内人工可能已动过项目状态（评审可跑数分钟）——按**新鲜
@@ -1442,7 +1442,7 @@ pub(super) fn auto_accept_and_settle(
     reasons: &[String],
 ) -> Result<(), String> {
     let store = &deps.store;
-    let reviewer = Actor::agent(deps.cluster.node_id());
+    let reviewer = Actor::agent(deps.identity.node_id());
     store.add_comment(NewComment {
         issue_id,
         author: reviewer.clone(),
@@ -1482,7 +1482,7 @@ pub(super) fn estop_fuse_engaged(deps: &BoardReviewDeps, issue_id: i64, kind: Pa
     let _ = post_review_comment(
         &deps.store,
         issue_id,
-        &deps.cluster,
+        deps.identity.node_id(),
         "⛔ estop 急停中：自动验收/重派已冻结（保险丝）。急停释放后自动恢复。",
     );
     true
@@ -1769,13 +1769,13 @@ pub(crate) fn replay_stuck_reviews(deps: &BoardReviewDeps, skip: &[(ParkedKind, 
 pub(super) fn post_review_comment(
     store: &nemesis_board::BoardStore,
     issue_id: i64,
-    cluster: &nemesis_cluster::cluster::Cluster,
+    node_id: &str,
     content: &str,
 ) -> Result<(), String> {
     store
         .add_comment(NewComment {
             issue_id,
-            author: Actor::agent(cluster.node_id()),
+            author: Actor::agent(node_id),
             content: content.to_string(),
             parent_id: None,
             ctype: CommentType::Comment,
@@ -1802,8 +1802,8 @@ use nemesis_prompts::board::PROJECT_SUMMARY_SYSTEM_PROMPT;
 /// 目录缺失全部诚实跳过）。
 pub(crate) fn spawn_project_summary(deps: BoardReviewDeps, project_id: i64) {
     let store = deps.store.clone();
-    let cluster = deps.cluster.clone();
-    spawn_watched(store, cluster, None, "项目收口总结", async move {
+    let node_id = deps.identity.node_id().to_string();
+    spawn_watched(store, node_id, None, "项目收口总结", async move {
         if let Err(e) = run_project_summary(&deps, project_id).await {
             warn!("[BoardReview] 项目 {project_id} 收口总结生成失败（不阻塞收口）: {e}");
             summarize_fail_note(&deps, project_id, &e);
@@ -1820,8 +1820,8 @@ pub(crate) fn spawn_project_summary(deps: BoardReviewDeps, project_id: i64) {
 /// 顶层父单系统评论留痕，不阻塞收口。
 pub(crate) fn spawn_project_dossier(deps: BoardReviewDeps, project_id: i64) {
     let store = deps.store.clone();
-    let cluster = deps.cluster.clone();
-    spawn_watched(store, cluster, None, "项目档案导出", async move {
+    let node_id = deps.identity.node_id().to_string();
+    spawn_watched(store, node_id, None, "项目档案导出", async move {
         let flags = match load_board_flags(&deps.home) {
             Ok(f) => f,
             Err(e) => {
@@ -1852,8 +1852,8 @@ pub(crate) fn spawn_project_dossier(deps: BoardReviewDeps, project_id: i64) {
 ///（dossier_fail_note 同款），不阻塞收口。
 pub(crate) fn spawn_project_report(deps: BoardReviewDeps, project_id: i64) {
     let store = deps.store.clone();
-    let cluster = deps.cluster.clone();
-    spawn_watched(store, cluster, None, "项目汇报包", async move {
+    let node_id = deps.identity.node_id().to_string();
+    spawn_watched(store, node_id, None, "项目汇报包", async move {
         if let Err(e) = run_project_report(&deps, project_id) {
             warn!("[BoardReview] 项目 {project_id} 汇报包生成失败（不阻塞收口）: {e}");
             dossier_fail_note(&deps, project_id, &e);
@@ -1911,7 +1911,7 @@ fn run_project_report(deps: &BoardReviewDeps, project_id: i64) -> Result<(), Str
     for pid in &top_parents {
         if let Err(ce) = store.add_comment(NewComment {
             issue_id: *pid,
-            author: Actor::agent(deps.cluster.node_id()),
+            author: Actor::agent(deps.identity.node_id()),
             content: comment.clone(),
             parent_id: None,
             ctype: CommentType::System,
@@ -1990,7 +1990,7 @@ fn dossier_fail_note(deps: &BoardReviewDeps, project_id: i64, err: &str) {
             for p in issues.iter().filter(|i| i.parent_issue_id.is_none()) {
                 if let Err(ce) = deps.store.add_comment(NewComment {
                     issue_id: p.id,
-                    author: Actor::agent(deps.cluster.node_id()),
+                    author: Actor::agent(deps.identity.node_id()),
                     content: comment.clone(),
                     parent_id: None,
                     ctype: CommentType::System,
@@ -2026,7 +2026,7 @@ pub(super) fn summarize_fail_note(deps: &BoardReviewDeps, project_id: i64, err: 
             for p in issues.iter().filter(|i| i.parent_issue_id.is_none()) {
                 if let Err(ce) = deps.store.add_comment(NewComment {
                     issue_id: p.id,
-                    author: Actor::agent(deps.cluster.node_id()),
+                    author: Actor::agent(deps.identity.node_id()),
                     content: comment.clone(),
                     parent_id: None,
                     ctype: CommentType::System,

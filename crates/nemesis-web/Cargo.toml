@@ -62,6 +62,9 @@ nemesis-plugins-wasm = { workspace = true, optional = true }
 # cluster-roaming feature 已删，代理代码恒编译）。
 nemesis-plugin = { workspace = true }
 nemesis-workflow = { workspace = true, optional = true }
+# 看板派发编排核心（混源计划 B2.2 下沉：trait/注册表/身份源/五闸/漏斗）；
+# `board` feature 门控随 nemesis-board 进出（handlers/board 模块的唯一消费方）。
+nemesis-workflow-core = { workspace = true, optional = true }
 nemesis-utils = { workspace = true, features = ["http"] }
 # 提示词资产单一真相源（M7）：cluster_persona_gen（人格生成三阶段）消费；
 # 零依赖纯静态文本，直接非 optional。
@@ -168,7 +171,7 @@ history-search = ["nemesis-agent/history-search"]
 # 看板管理面（board.* WSAPI + team_memory + 看板资产下载端点 + server/board
 # 注入槽）。由 nemesisbot 的 board feature 穿透；关 =nemesis-board 整包退出
 # 依赖图（rusqlite bundled 随之消失），board 命令从注册表面消失。
-board = ["dep:nemesis-board"]
+board = ["dep:nemesis-board", "dep:nemesis-workflow-core"]
 # 事件驱动唤醒管理面（events.* WSAPI；由 nemesisbot 的 events feature 穿透）。
 # 关 = handler 整体退出注册表面（events.status 形态=unknown command）。
 events = ["dep:nemesis-events"]

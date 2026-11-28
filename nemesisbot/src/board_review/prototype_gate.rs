@@ -209,7 +209,7 @@ async fn dispatch_playtest(
     prompt: &str,
 ) -> Result<String, String> {
     let cluster = &deps.cluster;
-    let source_node_id = cluster.node_id().to_string();
+    let source_node_id = deps.identity.node_id().to_string();
     let chat_id = format!("board:{}", issue.number);
     let source_payload = serde_json::json!({
         "node_id": source_node_id,
@@ -344,7 +344,7 @@ pub(crate) async fn run_prototype_gate(
         }
     };
     deps.playtest.register(task_id.clone(), issue_id, &worker);
-    let reviewer = Actor::agent(deps.cluster.node_id());
+    let reviewer = Actor::agent(deps.identity.node_id());
     store.add_comment(NewComment {
         issue_id,
         author: reviewer.clone(),
@@ -395,7 +395,7 @@ async fn gate_infra_arm(
         &cfg,
         nemesis_board::TouchpointKind::Prototype,
     );
-    let reviewer = Actor::agent(deps.cluster.node_id());
+    let reviewer = Actor::agent(deps.identity.node_id());
     nemesis_web::handlers::board::touchpoints::create_touchpoint_card(
         &deps.store,
         &reviewer,
@@ -441,8 +441,8 @@ pub(crate) fn spawn_prototype_verdict(
         deps.playtest.mark_verdict_started(tid);
     }
     let store = deps.store.clone();
-    let cluster = deps.cluster.clone();
-    spawn_watched(store, cluster, Some(issue_id), "试玩定案", async move {
+    let node_id = deps.identity.node_id().to_string();
+    spawn_watched(store, node_id, Some(issue_id), "试玩定案", async move {
         run_prototype_verdict(&deps, issue_id, status, response).await;
         if let Some(tid) = task_id {
             deps.playtest.mark_verdict_finished(&tid);
@@ -532,7 +532,7 @@ fn render_gate_report_brief(raw: &str) -> String {
 async fn gate_pass_arm(deps: &BoardReviewDeps, issue: &nemesis_board::Issue, raw: &str) {
     let issue_id = issue.id;
     let store = deps.store.clone();
-    let reviewer = Actor::agent(deps.cluster.node_id());
+    let reviewer = Actor::agent(deps.identity.node_id());
     let brief = render_gate_report_brief(raw);
     // 机器闸通过 = 此前语义评审失败签名全部过时（issue 级清账）。
     let mut fail_streaks = nemesis_board::fail_streak::FailStreakLedger::load(&deps.workspace);
@@ -698,7 +698,7 @@ async fn gate_fail_arm(
 ) {
     let issue_id = issue.id;
     let store = deps.store.clone();
-    let reviewer = Actor::agent(deps.cluster.node_id());
+    let reviewer = Actor::agent(deps.identity.node_id());
     let human_mention = if issue.creator.kind == "admin" {
         format!("@{} ", issue.creator.id)
     } else {
@@ -853,11 +853,22 @@ async fn gate_fail_arm(
         return;
     }
     let dispatch_result = if target.eq_ignore_ascii_case("self") {
-        nemesis_web::handlers::board::dispatch_issue_local(&store, issue_id, &reviewer, Some(&gap))
-    } else {
-        nemesis_web::handlers::board::dispatch_issue_core(
+        nemesis_workflow_core::dispatch::dispatch_issue_local(
             &store,
+            issue_id,
+            &reviewer,
+            Some(&gap),
+        )
+    } else {
+        // B2.4 编排穿透收敛：执行面解析装配侧现求值 + 核心 pub API。
+        let backend = nemesis_web::handlers::board::resolve_remote_backend(
+            &target,
             Some(&deps.cluster),
+            &store,
+        );
+        nemesis_workflow_core::dispatch::dispatch_issue_core(
+            &store,
+            backend,
             issue_id,
             &target,
             &reviewer,
@@ -981,7 +992,7 @@ async fn playtest_sweep_unrouted(
         id: row.task_id.clone(),
         action: nemesis_cluster::rpc_types::ActionType::Custom("query_task_result".to_string()),
         payload: serde_json::json!({ "task_id": row.task_id }),
-        source: deps.cluster.node_id().to_string(),
+        source: deps.identity.node_id().to_string(),
         target: Some(row.worker_id.clone()),
     };
     let resp = match rpc_client

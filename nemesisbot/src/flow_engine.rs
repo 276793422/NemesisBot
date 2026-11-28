@@ -50,8 +50,7 @@ pub(crate) use crate::flow_proto::{
 };
 
 // 派发面私有别名：cluster 编译形态挂 Cluster 引用做派发，非 cluster 形态
-// 诚实不可派发（web 侧 dispatch_issue_for_flow 的非 cluster 臂恒 false，
-// 同款纪律）。
+// 诚实不可派发（集群未启用时 flow 派发臂恒 false——同款纪律）。
 #[cfg(feature = "cluster")]
 type ClusterOwned = Option<Arc<nemesis_cluster::cluster::Cluster>>;
 #[cfg(not(feature = "cluster"))]
@@ -826,10 +825,11 @@ fn start_board_land(
 }
 
 /// 执行面声明物化（词法层纯函数）：trim 后原样透传。`self`（大小写不
-/// 敏感）= **单机本地执行面字面量**，消费端 dispatch_issue_for_flow 识别
-/// 后走 dispatch_issue_local（一等公民，与集群是否装配无关）；其余值 =
+/// 敏感）= **单机本地执行面字面量**，消费端
+/// `nemesis_workflow_core::dispatch::dispatch_issue_for_flow_core` 识别后走
+/// dispatch_issue_local（一等公民，与集群是否装配无关）；其余值 =
 /// 显式节点名/id 原样透传（不在注册表 = 消费端诚实停车）。trim 与消费端
-/// dispatch_issue_for_flow 同口径。声明是一等选择：钉住即走，不在线诚实
+/// dispatch_issue_for_flow_core 同口径。声明是一等选择：钉住即走，不在线诚实
 /// 停车——无匹配器无兜底（无回退语义）。
 #[cfg(feature = "cluster")]
 fn materialize_exec_target(raw: &str) -> String {
@@ -2417,7 +2417,7 @@ impl FlowEngine {
         }
     }
 
-    /// 派发当前步骤对应的 board 单（cluster 编译形态走 web 同款双臂；
+    /// 派发当前步骤对应的 board 单（cluster 编译形态走核心 pub API；
     /// 非 cluster 形态诚实不可派发）。`declared` = fixloop 步显式声明的
     /// 执行面（模板 args `target`）：`self` = 本节点 / 节点名 = 指定节点
     /// ——一等声明、钉住即走、不在线诚实停车，不走匹配器与兜底阶梯
@@ -2426,9 +2426,35 @@ impl FlowEngine {
     fn dispatch_issue(&self, issue: &nemesis_board::Issue, declared: Option<&str>) -> bool {
         let explicit = declared.map(materialize_exec_target);
         let actor = nemesis_board::Actor::system("flow-engine");
-        nemesis_web::handlers::board::dispatch_issue_for_flow(
+        // B2.4 编排穿透收敛：self 臂与集群无关且与核心内核 byte 同形——交
+        // 核心 pub API；集群缺席臂是装配语义（warn 留 backlog，不落停车
+        // 评论——与核心空候选臂的 ⏸ 停车评论不同语义），保留在本体，置于
+        // self 之后（原薄壳臂序逐位保留：self 优先于集群缺席判定）。
+        let pinned = explicit.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        let is_self = pinned.map(|t| t.eq_ignore_ascii_case("self")) == Some(true);
+        if !is_self && self.cluster.is_none() {
+            tracing::warn!(
+                "[Board] flow: 集群未启用，issue #{} 留 backlog 等手动处理",
+                issue.number
+            );
+            return false;
+        }
+        // 候选投影（matcher 单一入口）+ 执行面解析闭包（装配投影库现求值）。
+        let candidates = self
+            .cluster
+            .as_ref()
+            .map(|c| nemesis_web::handlers::board::matcher_candidates(&self.store, c))
+            .unwrap_or_default();
+        let backend_of = |t: &str| {
+            self.cluster.as_ref().and_then(|c| {
+                nemesis_web::handlers::board::resolve_remote_backend(t, Some(c), &self.store)
+            })
+        };
+        nemesis_workflow_core::dispatch::dispatch_issue_for_flow_core(
             &self.store,
-            self.cluster.as_ref(),
+            &candidates,
+            &backend_of,
+            nemesis_web::handlers::board::live_board_config().as_ref(),
             issue,
             explicit.as_deref(),
             &actor,
@@ -2437,7 +2463,7 @@ impl FlowEngine {
 
     #[cfg(not(feature = "cluster"))]
     fn dispatch_issue(&self, _issue: &nemesis_board::Issue, _declared: Option<&str>) -> bool {
-        false // 非 cluster 编译形态：诚实不可派发（web 侧同款纪律）
+        false // 非 cluster 编译形态：诚实不可派发（同款纪律）
     }
 
     // -- 回写轮询（C-2） ----------------------------------------------------

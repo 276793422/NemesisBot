@@ -4919,6 +4919,7 @@ dependencies = [
  "nemesis-verify",
  "nemesis-voice",
  "nemesis-workflow",
+ "nemesis-workflow-core",
  "nemesis-ziwei",
  "parking_lot",
  "portable-pty",
@@ -4974,6 +4975,23 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "nemesis-workflow-core"
+version = "0.1.0"
+dependencies = [
+ "nemesis-board",
+ "nemesis-config",
+ "nemesis-prompts",
+ "nemesis-taskstore",
+ "nemesis-utils",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
  "tracing",
  "uuid",
 ]
@@ -5093,6 +5111,7 @@ dependencies = [
  "nemesis-voice",
  "nemesis-web",
  "nemesis-workflow",
+ "nemesis-workflow-core",
  "nemesis-ziwei",
  "parking_lot",
  "regex",
