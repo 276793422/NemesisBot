@@ -477,3 +477,64 @@ fn redact_url_secrets_value_terminators() {
         "https://example.com/hook"
     );
 }
+
+#[test]
+fn sanitize_agent_id_confines_and_keeps_uuid_identity() {
+    use super::sanitize_agent_id;
+    // 穿越形态逐字符替换 `_`：无 `..`、无分隔符、无盘符冒号。
+    for hostile in [r"..\..\evil", "../../evil", "a/b", "a:b", "a\nb"] {
+        let out = sanitize_agent_id(hostile);
+        assert!(
+            !out.contains('\\') && !out.contains('/') && !out.contains(':') && !out.contains('\n'),
+            "hostile={hostile:?} 消毒后不得含分隔/穿越/控制字符: {out:?}"
+        );
+        // 输出只含白名单字符（字母数字/_/-）——confine 语义而非全替换
+        // （`evil` 等字母数字段合法直通）。
+        assert!(
+            out.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "hostile={hostile:?} 消毒后不得含白名单外字符: {out:?}"
+        );
+        assert!(!out.contains(".."), "hostile={hostile:?} 不得残留穿越组件");
+    }
+    // 生产形态（uuid simple hex）恒等——消毒零破坏。
+    assert_eq!(
+        sanitize_agent_id("0af9c1e2d3b4"),
+        "0af9c1e2d3b4",
+        "uuid 形态必须恒等"
+    );
+    // 常规带分隔符 id（agent_x-1）恒等。
+    assert_eq!(sanitize_agent_id("agent_x-1"), "agent_x-1");
+}
+
+#[test]
+fn strip_outer_code_fence_strips_only_the_shell() {
+    use super::strip_outer_code_fence;
+    // 无围栏：trim 后原样。
+    assert_eq!(strip_outer_code_fence("  正文  "), "正文");
+    // 裸围栏包裹。
+    assert_eq!(strip_outer_code_fence("```\nX\n```"), "X");
+    // 语言标注围栏包裹。
+    assert_eq!(strip_outer_code_fence("```markdown\nX\n```"), "X");
+    // 未闭合（LLM 忘收尾）：返回首行后内容，不猜。
+    assert_eq!(strip_outer_code_fence("```json\n{\"a\":1}"), "{\"a\":1}");
+    // 孤标记无换行：原样。
+    assert_eq!(strip_outer_code_fence("```json"), "```json");
+    // 空包裹：剥壳后为空。
+    assert_eq!(strip_outer_code_fence("```\n\n```"), "");
+    // BUG-20261128-022 核心：正文自带 fenced 代码块（内层收尾 ``` 是
+    // 中间行）+ 外层包裹 + 内层之后还有正文——只动结尾，中间零触碰。
+    let wrapped = "```markdown\nHEAD\n```bash\nrun x\n```\nTAIL\n```";
+    assert_eq!(
+        strip_outer_code_fence(wrapped),
+        "HEAD\n```bash\nrun x\n```\nTAIL",
+        "内层代码块与其后正文必须原样保留"
+    );
+    // 正文以围栏起头且无外层包裹（无收尾 ```）：不把首行围栏当外壳猜——
+    // 返回首行后内容（首行围栏是正文一部分还是外壳本就二义，未闭合形态
+    // 诚实不剥）。
+    assert_eq!(
+        strip_outer_code_fence("```bash\nrun x\n```\nTAIL"),
+        "run x\n```\nTAIL"
+    );
+}

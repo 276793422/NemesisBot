@@ -362,7 +362,7 @@ fn make_shared(home: &std::path::Path) -> Arc<SharedResources> {
     // `ConfigStore::load(config_path)` 再把句柄交给工厂（gateway.rs 同款顺序），
     // 而 build_agent_loop 的 executor 通道装配读的是 shared.config_store.handle()
     // 运行时缓存，不是磁盘 config.json。此前夹具把 executor 段只写进磁盘、store
-    // 却留在 Config::default() → build_executor_channel 恒返回 None → Layer 1
+    // 却留在 Config::default() → build_executor_channel_with_extra_roots 恒返回 None → Layer 1
     // MOVE 工具替换循环从未被真实命中（假绿）。这里按 gateway 顺序把磁盘配置
     // 装进 store；load 失败（config.json 缺失/坏 JSON 时 load_config 有内嵌默认
     // 回落，Err 极罕）退回默认 store，与旧夹具行为一致。
@@ -585,7 +585,7 @@ async fn build_agent_loop_with_executor_layer1_wraps_move_tools() {
     // 配置必须经 ConfigStore 注入（夹具真相源）：工厂的通道装配读
     // shared.config_store.handle()，不读磁盘。RemoteExecutorTool 的元数据故意
     // 全量委托给本地实现（prompt-cache 逐字节同源保证），注册边界无任何外部
-    // 可观测物 —— 所以能钉住的确定性契约是「同一句柄喂给 build_executor_channel
+    // 可观测物 —— 所以能钉住的确定性契约是「同一句柄喂给 build_executor_channel_with_extra_roots
     // 必须出 Some」：它失守即意味着有人把注入改回只写磁盘（替换循环随之静默失活）。
     let tmp = tempfile::TempDir::new().unwrap();
     let home = tmp.path().to_path_buf();
@@ -595,10 +595,13 @@ async fn build_agent_loop_with_executor_layer1_wraps_move_tools() {
     );
 
     let shared = make_shared(&home);
-    let channel = crate::exec_world::build_executor_channel(
+    let channel = crate::exec_world::build_executor_channel_with_extra_roots(
         &home,
         &home.join("workspace"),
         shared.config_store.handle(),
+        Vec::new(),
+        true,
+        None,
     )
     .expect("channel build must not error offline");
     assert!(
@@ -958,8 +961,15 @@ mod r10 {
         let store = nemesis_config::ConfigStore::load(&home.join("config.json"))
             .expect("valid fixture config");
         let workspace = home.join("workspace");
-        let channel = crate::exec_world::build_executor_channel(&home, &workspace, store.handle())
-            .expect("channel build must not error on unready sandbox");
+        let channel = crate::exec_world::build_executor_channel_with_extra_roots(
+            &home,
+            &workspace,
+            store.handle(),
+            Vec::new(),
+            true,
+            None,
+        )
+        .expect("channel build must not error on unready sandbox");
         // 沙盒未就绪 ≠ 失败：降级为 stdio（Layer 1）通道仍然给出。
         assert!(
             channel.is_some(),
@@ -1187,7 +1197,7 @@ async fn spawn_closure_foreground_refuse_and_stop_fires() {
     let (_loop_arc, slot) = spawn_fixture(&doc);
     let spawn = slot.get().expect("closure injected");
     let err = spawn(
-        "agent-1", "do task", "", "", "", "readonly", 1, false, "", "", "", "",
+        "agent-1", "do task", "", "", "", "readonly", 1, false, "", "", "", "", "",
     )
     .await
     .expect_err("exit 2 must refuse spawn");
@@ -1207,7 +1217,7 @@ async fn spawn_closure_foreground_refuse_and_stop_fires() {
     let spawn = slot.get().expect("closure injected");
     let _keep_alive = loop_arc; // Weak 升级需要 loop 活着
     let result = spawn(
-        "agent-1", "do task", "", "", "", "readonly", 1, false, "", "", "", "",
+        "agent-1", "do task", "", "", "", "readonly", 1, false, "", "", "", "", "",
     )
     .await;
     assert!(result.is_err(), "stub provider never chats: {result:?}");
@@ -1235,7 +1245,7 @@ async fn spawn_closure_background_fires_start_then_stop() {
     let spawn = slot.get().expect("closure injected");
     let _keep_alive = loop_arc;
     let marker = spawn(
-        "agent-1", "bg task", "", "", "", "readonly", 1, true, "", "", "", "",
+        "agent-1", "bg task", "", "", "", "readonly", 1, true, "", "", "", "", "",
     )
     .await
     .expect("background spawn returns marker");
@@ -1285,7 +1295,7 @@ async fn project_spawn_closure_refuses_on_start_exit_2() {
     );
     let spawn = slot.get().expect("closure injected");
     let err = spawn(
-        "agent-1", "do task", "", "", "", "readonly", 1, false, "", "", "", "",
+        "agent-1", "do task", "", "", "", "readonly", 1, false, "", "", "", "", "",
     )
     .await
     .expect_err("project spawn must refuse on exit 2");
@@ -1812,12 +1822,13 @@ async fn project_spawn_closure_rejects_unknown_profile_and_background() {
         "",
         "",
         "",
+        "",
     )
     .await
     .expect_err("unknown profile must be refused");
     assert!(err.contains("Unknown tools profile"), "err={err}");
     let marker = spawn(
-        "p-agent", "task", "", "", "", "readonly", 1, true, "", "", "", "",
+        "p-agent", "task", "", "", "", "readonly", 1, true, "", "", "", "", "",
     )
     .await
     .expect("background spawn returns marker in project mode (D7)");
@@ -1842,7 +1853,7 @@ async fn project_spawn_closure_foreground_runs_and_fires_stop() {
     let _keep_alive = loop_arc;
     let spawn = slot.get().expect("closure injected");
     let result = spawn(
-        "p-agent", "task", "", "", "", "readonly", 1, false, "", "", "", "",
+        "p-agent", "task", "", "", "", "readonly", 1, false, "", "", "", "", "",
     )
     .await;
     assert!(result.is_err(), "stub provider never chats: {result:?}");
@@ -1880,6 +1891,7 @@ async fn project_spawn_expert_dispatch_passes_gate_and_rewrites_agent_id() {
         "",
         "",
         "rust-guru",
+        "",
         "",
     )
     .await
@@ -1920,6 +1932,7 @@ async fn project_spawn_prompt_adhoc_passes_gate() {
         "",
         "",
         "你是资深数据工程师",
+        "",
     )
     .await
     .expect_err("stub provider never chats");
@@ -1949,6 +1962,7 @@ async fn project_spawn_expert_without_handle_honest_error() {
         "",
         "rust-guru",
         "",
+        "",
     )
     .await
     .expect_err("None handle must honestly refuse");
@@ -1977,6 +1991,7 @@ async fn project_spawn_expert_resolve_error_propagates() {
         "",
         "",
         "ghost-expert",
+        "",
         "",
     )
     .await
@@ -2018,7 +2033,7 @@ async fn background_spawn_publishes_error_continuation_to_bus() {
     let _keep_alive = loop_arc.clone();
     let spawn = slot.get().expect("closure injected");
     let marker = spawn(
-        "b-agent", "bg task", "", "", "", "readonly", 1, true, "", "", "", "",
+        "b-agent", "bg task", "", "", "", "readonly", 1, true, "", "", "", "", "",
     )
     .await
     .expect("background spawn returns marker");
@@ -2056,7 +2071,7 @@ async fn background_spawn_publishes_cancelled_when_loop_dropped() {
     let mut rx = bus.subscribe_inbound();
     let spawn = slot.get().expect("closure injected");
     let marker = spawn(
-        "c-agent", "bg task", "", "", "", "readonly", 1, true, "", "", "", "",
+        "c-agent", "bg task", "", "", "", "readonly", 1, true, "", "", "", "", "",
     )
     .await
     .expect("background spawn returns marker");

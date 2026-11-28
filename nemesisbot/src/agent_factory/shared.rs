@@ -256,6 +256,25 @@ pub(super) fn resolve_small_model_slot(
     }
 }
 
+/// 知识库配对双根围栏放行集合（天工系统 v1，2026-11-26）——薄委托
+/// [`nemesis_agent::knowledge::KnowledgeHandle::fence_roots`]（**单一真相
+/// 源**已下沉到 handle 方法：第四轮横扫 2026-11-27 全局盒写穿透需要第五
+/// 消费点 nemesis-web `sandbox.set_network`，lib 拿不到本 pub(crate) 函数；
+/// 语义 = boundary.extra_roots（gateway 侧工具围栏）与 executor 通道
+/// extra_roots（分离子进程围栏 env 透传，exec_world 注释钦定「开关两侧
+/// 围栏同根」）必须同源，杜绝第三处装配漏配对目录（UAT 横扫实录：
+/// 主臂 executor channel 只放 workspace、selfbuilt 臂漏双根——同族于
+/// code_root 围栏缺口）。
+///
+/// None → 空集；enabled=false → 空集（功能不存在零放行）；enabled 时
+/// 全部 code_root + info_root 排序去重。装配期读一次配置（mtime 缓存）=
+/// 重启网关生效。
+pub(crate) fn knowledge_fence_roots(
+    knowledge: Option<&std::sync::Arc<nemesis_agent::knowledge::KnowledgeHandle>>,
+) -> Vec<std::path::PathBuf> {
+    knowledge.map(|k| k.fence_roots()).unwrap_or_default()
+}
+
 /// Build SharedToolConfig from shared resources + fresh config.
 ///
 /// Extracted from build_agent_loop so both main and cluster agents
@@ -269,6 +288,7 @@ pub(super) fn build_shared_tool_config(
     shared: &Arc<SharedResources>,
     cfg: &nemesis_config::Config,
     model_name: &str,
+    knowledge: Option<std::sync::Arc<nemesis_agent::knowledge::KnowledgeHandle>>,
 ) -> (
     nemesis_agent::SharedToolConfig,
     Arc<std::sync::OnceLock<nemesis_agent::loop_tools::SpawnFn>>,
@@ -335,6 +355,21 @@ pub(super) fn build_shared_tool_config(
     #[cfg(not(feature = "security"))]
     let deny_audit_hook = None::<nemesis_agent::loop_tools::DenyAuditHook>;
 
+    // 知识库重定向（天工系统 v1，2026-11-26）围栏放行根（PLAN 决策 11
+    // 实现形态）：塞 boundary.extra_roots——restrict=true 下知识库镜像
+    // 路径与项目目录本身经现成多根机制放行，围栏代码零改动。
+    // code_root 放行（UAT 横扫 2026-11-26 修正）：overlay 本地优先臂
+    // 「本地有三件套 → 本地生效」要求 code_root 可读——初版只放行
+    // info_root，主对话 + restrict=true + 外部 code_root 形态下本地臂被
+    // 围栏 access denied（真实链路 UAT 轮 4 实证），overlay 承诺虚假。
+    // 配对声明 = 用户明确「agent 为此项目工作」的意志，整树放行与项目
+    // loop 围栏根=项目目录同语义（PLAN 决策 11 原文「联动 projects.add_dir
+    // 进项目目录列表」的本质；项目会话砍除后联动语境落到主对话装配面）。
+    // Arc 注册期烧入 = **重启网关生效**（UI 注明）；重定向与声明即时生效。
+    // 构造逻辑单一真相源 = knowledge_fence_roots（executor 分离子进程
+    // 围栏同源消费，两侧围栏同根）。
+    let knowledge_extra_roots = knowledge_fence_roots(knowledge.as_ref());
+
     let config = nemesis_agent::SharedToolConfig {
         workspace: Some(workspace_dir.to_string_lossy().to_string()),
         // bot 域产物根：None = 回落 workspace。本装配器的所有调用方
@@ -349,7 +384,7 @@ pub(super) fn build_shared_tool_config(
         workspace_boundary: Some(Arc::new(nemesis_agent::loop_tools::WorkspaceBoundary {
             root: workspace_dir.clone(),
             restrict: cfg.agents.defaults.restrict_to_workspace,
-            extra_roots: Vec::new(),
+            extra_roots: knowledge_extra_roots,
             // editor 开关（Full Access）闸：界外即将拒绝的分支先问一次
             // （热生效，与审批层同一开关同一判定）。
             editor_gate,
@@ -359,6 +394,10 @@ pub(super) fn build_shared_tool_config(
             // agent 工具写删族不得触碰）。
             protect_log_tree: true,
         })),
+        // 知识库重定向句柄（read/write/edit/multiedit 四文件工具接线；
+        // None = 功能不存在，行为与引入前一致）。实体相关：调用方决定
+        // （main/selfbuilt 传 Some，集群 worker/项目 loop 传 None）。
+        knowledge,
         // todowrite tool — workspace storage + TodoUpdated
         // broadcast（与 ToolEventHook 共用同一 sender；gateway 建、
         // web pump 消费）。
@@ -602,7 +641,8 @@ pub(super) fn inject_spawn_fn(
               role: &str,
               parent_session_key: &str,
               expert: &str,
-              prompt: &str| {
+              prompt: &str,
+              parent_root: &str| {
             let weak = weak.clone();
             let bus = bus.clone();
             // SpawnFn 的 Future 是 'static——&str 参数先拷贝成 owned。
@@ -614,6 +654,9 @@ pub(super) fn inject_spawn_fn(
             // 父会话房间）+ 父会话键（注册表台账 + 后台回灌路由信号）。
             let chat_id = chat_id.to_string();
             let parent_session_key = parent_session_key.to_string();
+            // 所有权血统（2026-11-28 堵洞①）：父根会话键透传给子代理
+            // RequestContext（套娃继承；子代理开的浏览器父会话同权关闭）。
+            let parent_root = parent_root.to_string();
             // 专家点名（"" = 默认子代理，旧路径字节不变）；克隆进 async 块。
             let expert = expert.trim().to_string();
             // 自拟提示词（"" = 非降级流；非空 = ad-hoc 派发，见上注）。
@@ -796,6 +839,8 @@ pub(super) fn inject_spawn_fn(
                                 session_key_override: Some(registry_id.clone()),
                                 cancel_token: Some(cancel_token.clone()),
                                 registry_id: Some(registry_id.clone()),
+                                // 所有权血统（堵洞①）：子代理 root 盖父 root。
+                                root_session_key: Some(parent_root.as_str()),
                                 ..Default::default()
                             },
                         )
@@ -922,6 +967,8 @@ pub(super) fn inject_spawn_fn(
                                         session_key_override: Some(bg_registry_id.clone()),
                                         cancel_token: Some(bg_cancel_token.clone()),
                                         registry_id: Some(bg_registry_id.clone()),
+                                        // 所有权血统（堵洞①）：后台子代理同盖父 root。
+                                        root_session_key: Some(parent_root.as_str()),
                                         ..Default::default()
                                     },
                                 )
@@ -1733,13 +1780,39 @@ pub(super) fn spawn_rpc_cache_cleanup(mgr: Arc<nemesis_agent::ContinuationManage
     });
 }
 
+/// 每日午夜 spill retention 现读（BUG-20261128-019：删除面 fail-closed）。
+///
+/// config **读失败**（并发改写窗口 / 坏 JSON / 权限抖动）= `None` 跳过
+/// 今夜，下夜重读——与 `logs_sweeper::read_logs_ttl`（BUG-20261127-034
+/// 同一裁决）语义分层一致：读失败意味着用户策略**存在但此刻不可读**，
+/// 按「猜的策略」（默认 7 天）删除会把用户显式设置的长保留
+/// （如 `spill_retention_days: 3650`）降维成一晚清空——fail-open 方向；
+/// 跳一夜只是延迟 24h，代价不对称。缺文件走 `load_config` 的 Ok 默认
+/// Config 分支（用户无覆盖 = 默认语义，非读失败）。`Some(0)` = 用户关。
+///
+/// 返回：`None` = 本夜跳过；`Some(0)` = 永不清扫；`Some(n)` = 保留 n 天。
+pub(super) fn read_spill_retention(config_path: &std::path::Path) -> Option<u64> {
+    match nemesis_config::load_config(config_path) {
+        Ok(c) => Some(c.agents.defaults.spill_retention_days.max(0) as u64),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "[AgentFactory] spill retention config read failed — skip tonight's sweep (retry tomorrow)"
+            );
+            None
+        }
+    }
+}
+
 /// daily-midnight spill retention sweep (mirrors `spawn_daily_cleanup`).
 ///
 /// Retention days are re-read from config.json on EVERY run, so a dashboard
 /// edit of `agents.spill_retention_days` applies at the next midnight without
-/// a restart; `0` skips that night's sweep. Once-guard: `build_agent_loop`
-/// runs again on agent rebuilds (persona activate etc.) — only the first
-/// spawn survives for the process lifetime (one home per process).
+/// a restart; `0` skips that night's sweep; a config **read failure** skips
+/// that night too (BUG-20261128-019 fail-closed — see [`read_spill_retention`]).
+/// Once-guard: `build_agent_loop` runs again on agent rebuilds (persona
+/// activate etc.) — only the first spawn survives for the process lifetime
+/// (one home per process).
 pub(super) fn spawn_daily_spill_cleanup(
     spill_root: std::path::PathBuf,
     config_path: std::path::PathBuf,
@@ -1764,11 +1837,11 @@ pub(super) fn spawn_daily_spill_cleanup(
                 break;
             }
 
-            // Live-read retention (default 7 on unreadable config; negative -> 0 -> skip).
-            let retention = nemesis_config::load_config(&config_path)
-                .map(|c| c.agents.defaults.spill_retention_days)
-                .unwrap_or(7)
-                .max(0) as u64;
+            // 每晚现读（热生效语义）；读失败 = 跳过今夜（BUG-20261128-019
+            // fail-closed，见 `read_spill_retention` 文档），0 = 用户关。
+            let Some(retention) = read_spill_retention(&config_path) else {
+                continue;
+            };
             if retention == 0 {
                 continue;
             }

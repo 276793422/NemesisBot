@@ -562,7 +562,8 @@ async fn test_spawn_tool_with_fn() {
          _r: &str,
          _psk: &str,
          _expert: &str,
-         _prompt: &str| {
+         _prompt: &str,
+         _root: &str| {
             let agent_id = agent_id.to_string();
             let task = task.to_string();
             let model = model.to_string();
@@ -1698,7 +1699,8 @@ async fn test_spawn_tool_allowlist_allowed() {
          _r: &str,
          _psk: &str,
          _expert: &str,
-         _prompt: &str| {
+         _prompt: &str,
+         _root: &str| {
             let agent_id = agent_id.to_string();
             let task = task.to_string();
             let model = model.to_string();
@@ -3284,7 +3286,8 @@ async fn test_spawn_tool_set_context() {
          _r: &str,
          _psk: &str,
          _expert: &str,
-         _prompt: &str| {
+         _prompt: &str,
+         _root: &str| {
             let ch = channel.to_string();
             let cid = chat_id.to_string();
             Box::pin(async move { Ok(format!("ch={}, cid={}", ch, cid)) })
@@ -3910,13 +3913,21 @@ async fn test_cli_reference_tool_overview() {
         result.contains("scanner"),
         "overview should contain 'scanner'"
     );
+    // 概览必须覆盖真实顶层命令（BUG-20261128-023 漂移修复换版：旧断言钉
+    // 「不含 gateway/shutdown」的 16 命令残缺目录——正是漂移事故要修的形态；
+    // 机器闸在 nemesisbot 侧 cli_reference_drift_tests.rs，这里只钉关键成员）。
     assert!(
-        !result.contains("gateway"),
-        "overview should NOT contain 'gateway'"
+        result.contains("gateway"),
+        "overview should contain 'gateway'"
     );
     assert!(
-        !result.contains("shutdown"),
-        "overview should NOT contain 'shutdown'"
+        result.contains("shutdown"),
+        "overview should contain 'shutdown'"
+    );
+    assert!(result.contains("vault"), "overview should contain 'vault'");
+    assert!(
+        result.contains("本目录由漂移守卫测试与真实 CLI 枚举对齐"),
+        "overview should carry the drift caveat"
     );
 }
 
@@ -5983,7 +5994,8 @@ fn stub_spawn_fn(tool: &mut SpawnTool) {
          _r: &str,
          _psk: &str,
          _expert: &str,
-         _prompt: &str| { Box::pin(async move { Ok("[Spawn] ok".to_string()) }) },
+         _prompt: &str,
+         _root: &str| { Box::pin(async move { Ok("[Spawn] ok".to_string()) }) },
     ));
 }
 
@@ -6122,7 +6134,8 @@ async fn test_expert_mutual_exclusion_and_prompt_passthrough() {
          _r: &str,
          _psk: &str,
          _expert: &str,
-         prompt: &str| {
+         prompt: &str,
+         _root: &str| {
             let prompt = prompt.to_string();
             Box::pin(async move { Ok(format!("PROMPT_WAS:{prompt}")) })
         },

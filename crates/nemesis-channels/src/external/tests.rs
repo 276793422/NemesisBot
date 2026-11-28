@@ -689,8 +689,9 @@ async fn test_stop_takes_cancel_tx_after_start() {
 
     // After stop, the cancel_tx sender has been taken out (None).
     assert!(ch.cancel_tx.lock().is_none());
-    // input_child slot stays None (spawn_input_reader never populated it).
-    assert!(ch.input_child.lock().is_none());
+    // BUG-20261128-032：input_child 死字段已删（spawn 后 child 生命周期全程
+    // 在 reader task 内，字段从未被写入过，stop 的 kill 死路径由 cancel 臂
+    // 承担）——残留引用同步清除。
 }
 
 #[tokio::test]
@@ -1221,9 +1222,18 @@ async fn input_exe_stderr_flood_does_not_block_stdout_lines_unix() {
     let script = tmp.path().join("input_flood.sh");
     std::fs::write(
         &script,
-        "head -c 200000 /dev/zero 1>&2\necho READY\nsleep 30\n",
+        "#!/bin/sh\nhead -c 200000 /dev/zero 1>&2\necho READY\nsleep 30\n",
     )
     .unwrap();
+    // BUG-20261128-005：fs::write 落 0644 无执行位——Linux execve 直接
+    // EACCES（std 只对 ENOEXEC 回落 /bin/sh，EACCES 原样报错）→ input EXE
+    // spawn 失败 → READY 永不到（coverage 五连红才见光的潜伏死）。+x 后
+    // 无 shebang 亦走 sh 回落；shebang 一并补上双保险。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     let (bus, mut rx) = tokio::sync::broadcast::channel(16);
     let config = ExternalConfig {
@@ -1287,5 +1297,412 @@ async fn b019_start_stop_maintain_base_running_flag_and_guard_duplicate_start() 
     assert!(
         !ch.base.is_running(),
         "stop 后 trait is_running 必须为 false"
+    );
+}
+
+// ===========================================================================
+// BUG-20261128-032 回归锁：input EXE 意外死亡（非零退出码）曾被当正常关停
+// （INFO + break，无重启），通道 input 面静默死亡、后续消息全丢、base running
+// 旗标恒 true（半死状态无人知晓）。实证根因：Windows python 管道 stdout 默认
+// locale 编码，`print("你好")` 直接 UnicodeEncodeError 退出（rc=1）。
+// 修复后语义：非停机期死亡带退避自动重启；连续快速死亡达上限放弃并诚实翻转
+// base running 旗标。两则测试在旧实现上都红（重启永不发生 / 旗标永不翻）。
+// ===========================================================================
+
+/// 哨兵路径（测试进程 pid 隔离，防并行测试互踩）。
+#[cfg(target_os = "windows")]
+fn b032_win_sentinel(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("w4c_b032_{}_{}.flg", tag, std::process::id()))
+}
+
+/// 回归锁 ①：input EXE 第一次异常死亡（打印 ready1 后 exit 1）→ 框架自动
+/// 重启 → 第二次实例打印 ready2 后挂住 → 两条都必须到达 bus。
+/// 旧实现：ready1 后 EOF 即静默 break，ready2 永不到达（旧红）。
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn b032_input_exe_abnormal_death_is_restarted_windows() {
+    let sentinel = b032_win_sentinel("restart");
+    let _ = std::fs::remove_file(&sentinel);
+    let in_bat = w4c_write_bat(
+        "w4c_b032_restart_in",
+        format!(
+            "@echo off\r\nif exist \"{}\" goto second\r\necho first> \"{}\"\r\necho ready1\r\nexit /b 1\r\n:second\r\necho ready2\r\nping -n 60 127.0.0.1 >nul\r\n",
+            sentinel.to_string_lossy(),
+            sentinel.to_string_lossy()
+        )
+        .as_str(),
+    );
+    let out_bat = w4c_write_bat("w4c_b032_restart_out", "@echo off\r\n");
+
+    let (bus, mut rx) = tokio::sync::broadcast::channel(16);
+    let config = ExternalConfig {
+        input_exe: in_bat.to_string_lossy().to_string(),
+        output_exe: out_bat.to_string_lossy().to_string(),
+        chat_id: "b032-restart".to_string(),
+        sync_to: vec![],
+        allow_from: vec![],
+        working_dir: None,
+    };
+    let ch = ExternalChannel::new(config, bus).unwrap();
+    ch.start().await.unwrap();
+
+    // 收两条消息（ready1 + ready2），总窗口 20s（含 1s 重启退避 + spawn 开销）。
+    let mut got = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < deadline && got.len() < 2 {
+        match rx.try_recv() {
+            Ok(msg) => got.push(msg.content),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(_) => break,
+        }
+    }
+    // 重启自愈后通道全功能旗标保持 true（必须在 stop 前采样：stop 本身会翻 false）。
+    let still_running = ch.base.is_running();
+    let _ = std::fs::remove_file(&in_bat);
+    let _ = std::fs::remove_file(&out_bat);
+    let _ = std::fs::remove_file(&sentinel);
+    ch.stop().await.unwrap();
+
+    assert_eq!(
+        got,
+        vec!["ready1".to_string(), "ready2".to_string()],
+        "input EXE 异常死亡后必须自动重启：ready2 未到达说明重启未发生（BUG-20261128-032）"
+    );
+    assert!(
+        still_running,
+        "重启自愈后 base running 旗标必须保持 true（BUG-20261128-032）"
+    );
+}
+
+/// 回归锁 ②：input EXE 连续秒死（exit 1）达上限 → 放弃重启 + base running
+/// 旗标诚实翻转（manager status 上报可见）；`running` AtomicBool（出站 send
+/// 面）保持 true（半死通道出站语义独立）。旧实现旗标恒 true（旧红）。
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn b032_consecutive_fast_deaths_flip_running_flag_windows() {
+    let in_bat = w4c_write_bat("w4c_b032_giveup_in", "@echo off\r\nexit /b 1\r\n");
+    let out_bat = w4c_write_bat("w4c_b032_giveup_out", "@echo off\r\n");
+
+    let (bus, _rx) = tokio::sync::broadcast::channel(16);
+    let config = ExternalConfig {
+        input_exe: in_bat.to_string_lossy().to_string(),
+        output_exe: out_bat.to_string_lossy().to_string(),
+        chat_id: "b032-giveup".to_string(),
+        sync_to: vec![],
+        allow_from: vec![],
+        working_dir: None,
+    };
+    let ch = ExternalChannel::new(config, bus).unwrap();
+    ch.start().await.unwrap();
+
+    // 时序预算：5 次 spawn（秒死）+ 4 次退避 1+2+4+8 = 15s + spawn 开销。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        if !ch.base.is_running() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let _ = std::fs::remove_file(&in_bat);
+    let _ = std::fs::remove_file(&out_bat);
+
+    assert!(
+        !ch.base.is_running(),
+        "连续快速死亡达上限后 base running 旗标必须翻转（放弃重启的诚实状态）"
+    );
+    assert!(
+        ch.running.load(Ordering::SeqCst),
+        "出站 send 面的 running AtomicBool 与 input 面语义独立，保持 true"
+    );
+    ch.stop().await.unwrap();
+}
+
+/// 回归锁 ① Unix 臂（Linux nightly 兜底）。
+#[cfg(not(target_os = "windows"))]
+#[tokio::test]
+async fn b032_input_exe_abnormal_death_is_restarted_unix() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sentinel = tmp.path().join("sentinel.flg");
+    let script = tmp.path().join("input_restart.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif [ -f \"{}\" ]; then echo ready2; sleep 60; else echo first > \"{}\"; echo ready1; exit 1; fi\n",
+            sentinel.to_string_lossy(),
+            sentinel.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (bus, mut rx) = tokio::sync::broadcast::channel(16);
+    let config = ExternalConfig {
+        input_exe: script.to_string_lossy().to_string(),
+        output_exe: "true".to_string(),
+        chat_id: "b032-restart".to_string(),
+        sync_to: vec![],
+        allow_from: vec![],
+        working_dir: None,
+    };
+    let ch = ExternalChannel::new(config, bus).unwrap();
+    ch.start().await.unwrap();
+
+    let mut got = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < deadline && got.len() < 2 {
+        match rx.try_recv() {
+            Ok(msg) => got.push(msg.content),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(_) => break,
+        }
+    }
+    // BUG-20261128-033：健康断言必须在 stop 之前——stop() 无条件翻 base
+    // 旗标为 false（见 Channel::stop 顺序纪律），stop 后断言 is_running()
+    // 恒假，Linux CI 首跑即确定性红。
+    assert!(
+        ch.base.is_running(),
+        "两条消息都到、重启循环存活时 base running 旗标必须为 true"
+    );
+    ch.stop().await.unwrap();
+
+    assert_eq!(
+        got,
+        vec!["ready1".to_string(), "ready2".to_string()],
+        "input EXE 异常死亡后必须自动重启：ready2 未到达说明重启未发生（BUG-20261128-032）"
+    );
+}
+
+// ===========================================================================
+// BUG-20261128-034 回归锁：stop() 必须整树收尸——旧实现两段缺口：
+// ① stop() 发完 cancel 即返回（不等 reader kill 执行完），gateway 侧通道
+//    停机又是 fire-and-forget（adapter stop 是 tokio::spawn）——进程退出时
+//    子进程树孤儿化（R3258 实证：graceful 停机后 3 个 python 残留）；
+// ② reader cancel 臂裸 child.kill() 只杀 cmd 包装层本体，脚本派生的孙进程
+//    （python 等）必残留。
+// 修复后：stop() 有界等 reader 退出 + 树杀（taskkill /T /F）；send 面在飞
+// output 子进程经登记表 stop sweep 收尸。
+// 探针 fixture：ping.exe 复制为唯一名（image name 级隔离——并行测试/其它
+// 实例的 ping 不串扰）。timeout.exe 在 stdin 重定向下直接报错（ERROR: Input
+// redirection is not supported），ping 对 stdin 无要求，故选 ping。
+// ===========================================================================
+
+/// tasklist 按 image name 查进程在位（Windows 探针断言用）。
+#[cfg(target_os = "windows")]
+async fn b034_tasklist_has_image(image: &str) -> bool {
+    let mut cmd = tokio::process::Command::new("tasklist");
+    cmd.args(["/FI", &format!("IMAGENAME eq {image}"), "/NH", "/FO", "CSV"]);
+    cmd.creation_flags(0x0800_0000);
+    match cmd.output().await {
+        Ok(out) => String::from_utf8_lossy(&out.stdout).contains(image),
+        Err(_) => false,
+    }
+}
+
+/// pgrep -f 按命令行查进程在位（Unix 探针断言用）。
+#[cfg(not(target_os = "windows"))]
+async fn b034_pgrep_has(pattern: &str) -> bool {
+    match tokio::process::Command::new("pgrep")
+        .args(["-f", pattern])
+        .output()
+        .await
+    {
+        Ok(out) => !out.stdout.is_empty(),
+        Err(_) => false,
+    }
+}
+
+/// 复制 ping.exe 为唯一名探针（每次调用独立名，测试间零串扰）。
+#[cfg(target_os = "windows")]
+fn b034_make_ping_probe(tag: &str) -> std::path::PathBuf {
+    let probe = std::env::temp_dir().join(format!("b034_{tag}_{}.exe", std::process::id()));
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+    std::fs::copy(format!("{windir}\\System32\\ping.exe"), &probe)
+        .expect("copy ping.exe as tree probe");
+    probe
+}
+
+/// 回归锁 ①：input 树（cmd 包装层 → 探针孙进程）stop() 后必须整树死亡。
+/// 旧实现：裸 kill 只死 cmd，探针残留（旧红）。
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn b034_stop_kills_input_tree_windows() {
+    let probe = b034_make_ping_probe("in");
+    let image = probe.file_name().unwrap().to_string_lossy().to_string();
+    let in_bat = w4c_write_bat(
+        "w4c_b034_tree_in",
+        format!(
+            "@echo off\r\n\"{}\" -n 60 127.0.0.1 >nul\r\n",
+            probe.to_string_lossy()
+        )
+        .as_str(),
+    );
+    let out_bat = w4c_write_bat("w4c_b034_tree_out", "@echo off\r\n");
+
+    let (bus, _rx) = tokio::sync::broadcast::channel(16);
+    let config = ExternalConfig {
+        input_exe: in_bat.to_string_lossy().to_string(),
+        output_exe: out_bat.to_string_lossy().to_string(),
+        chat_id: "b034-tree".to_string(),
+        sync_to: vec![],
+        allow_from: vec![],
+        working_dir: None,
+    };
+    let ch = ExternalChannel::new(config, bus).unwrap();
+    ch.start().await.unwrap();
+
+    // 等 cmd 包装层把探针孙进程拉起来（≤10s）。
+    let mut seen = false;
+    for _ in 0..50 {
+        if b034_tasklist_has_image(&image).await {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+
+    ch.stop().await.unwrap();
+    // 树杀后探针消失（≤10s）；残留 = 树杀未生效。
+    let mut gone = false;
+    for _ in 0..50 {
+        if !b034_tasklist_has_image(&image).await {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+
+    let _ = std::fs::remove_file(&in_bat);
+    let _ = std::fs::remove_file(&out_bat);
+    let _ = std::fs::remove_file(&probe); // 探针运行中删除会失败（Windows 文件锁）——尽力清理
+
+    assert!(seen, "探针孙进程未拉起（fixture 失效：{image}）");
+    assert!(
+        gone,
+        "stop() 后探针孙进程残留——input 树杀未生效（BUG-20261128-034）"
+    );
+}
+
+/// 回归锁 ②：send 面在飞 output 子进程（登记表）stop() sweep 收尸。
+/// 旧实现：send 任务 fire-and-forget，stop 对 output 子进程零收尸（旧红）。
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn b034_stop_sweeps_pending_output_tree_windows() {
+    let probe = b034_make_ping_probe("out");
+    let image = probe.file_name().unwrap().to_string_lossy().to_string();
+    let in_bat = w4c_write_bat("w4c_b034_sweep_in", "@echo off\r\n");
+    let out_bat = w4c_write_bat(
+        "w4c_b034_sweep_out",
+        format!(
+            "@echo off\r\n\"{}\" -n 60 127.0.0.1 >nul\r\n",
+            probe.to_string_lossy()
+        )
+        .as_str(),
+    );
+
+    let (bus, _rx) = tokio::sync::broadcast::channel(16);
+    let config = ExternalConfig {
+        input_exe: in_bat.to_string_lossy().to_string(),
+        output_exe: out_bat.to_string_lossy().to_string(),
+        chat_id: "b034-sweep".to_string(),
+        sync_to: vec![],
+        allow_from: vec![],
+        working_dir: None,
+    };
+    let ch = ExternalChannel::new(config, bus).unwrap();
+    ch.start().await.unwrap();
+
+    ch.send(OutboundMessage::new("external", "b034-sweep", "hi"))
+        .await
+        .unwrap();
+
+    // 等 output EXE 拉起（≤10s）。
+    let mut seen = false;
+    for _ in 0..50 {
+        if b034_tasklist_has_image(&image).await {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+
+    ch.stop().await.unwrap();
+    let mut gone = false;
+    for _ in 0..50 {
+        if !b034_tasklist_has_image(&image).await {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+
+    let _ = std::fs::remove_file(&in_bat);
+    let _ = std::fs::remove_file(&out_bat);
+    let _ = std::fs::remove_file(&probe);
+
+    assert!(seen, "output 探针进程未拉起（fixture 失效：{image}）");
+    assert!(
+        gone,
+        "stop() 后 output 子进程残留——登记表 sweep 未生效（BUG-20261128-034）"
+    );
+}
+
+/// 回归锁 ① Unix 臂（Linux nightly 兜底）：进程组杀覆盖脚本派生的孙进程。
+#[cfg(not(target_os = "windows"))]
+#[tokio::test]
+async fn b034_stop_kills_input_tree_unix() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("input_tree.sh");
+    // 孙进程探针：子 shell exec 改名（pgrep -f 可寻址），脚本 wait 保持存活
+    // ——gateway(spawn, process_group(0)) → script → probe 三代同进程组。
+    std::fs::write(
+        &script,
+        "#!/bin/bash\n( exec -a b034_unix_input_probe sleep 60 ) &\nwait\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (bus, _rx) = tokio::sync::broadcast::channel(16);
+    let config = ExternalConfig {
+        input_exe: script.to_string_lossy().to_string(),
+        output_exe: "true".to_string(),
+        chat_id: "b034-tree".to_string(),
+        sync_to: vec![],
+        allow_from: vec![],
+        working_dir: None,
+    };
+    let ch = ExternalChannel::new(config, bus).unwrap();
+    ch.start().await.unwrap();
+
+    let mut seen = false;
+    for _ in 0..50 {
+        if b034_pgrep_has("b034_unix_input_probe").await {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+
+    ch.stop().await.unwrap();
+    let mut gone = false;
+    for _ in 0..50 {
+        if !b034_pgrep_has("b034_unix_input_probe").await {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+
+    assert!(seen, "探针孙进程未拉起（fixture 失效）");
+    assert!(
+        gone,
+        "stop() 后探针孙进程残留——进程组树杀未生效（BUG-20261128-034）"
     );
 }

@@ -92,6 +92,33 @@ pub fn sanitize_path_segment(raw: &str) -> String {
     format!("{head}__{:016x}", fnv1a64(out.as_bytes()))
 }
 
+/// Agent 实体 id 消毒（路径层防线，第十一轮横扫 2026-11-27）：只保留
+/// ASCII 字母数字 `_` `-`，其余替换 `_`。生产形态 agent_id 是受控生成的
+/// uuid simple hex（消毒 = 恒等）；防御对象 = 外部输入解析出的 id 形态
+/// （WSAPI session_key 纯字符串解析 `agents:{id}:session:{sid}` 的 id 段、
+/// 远端集群元数据等）——含 `..` / 路径分隔符 / 控制字符的 id 经
+/// `Path::join` 原样保留组件，可拼出 workspace 外路径（nemesis-path
+/// `resolve_agent_home_in_workspace` 注释声明的「禁止用户输入直拼」前提
+/// 曾只靠调用方约定，knowledge handler 实证违反——`agents:..\..\evil:
+/// session:x` 可把配置写出 workspace，`write_file_atomic` 的
+/// `create_dir_all` 让穿越写真实落盘）。confine 而非报错：路径层无法
+/// 区分恶意与未来合法 id 字符集扩展，白名单替换把任何形态钉进
+/// `<workspace>/agents/` 单段之内（先例：nemesis-sandbox
+/// `sanitize_box_suffix` 同字符规则同理由）。消费方：nemesis-path 全部
+/// `resolve_agent_*_in_workspace` join 点（home / memory 物理目录）。
+pub fn sanitize_agent_id(agent_id: &str) -> String {
+    agent_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 /// Validate a model identifier at every write entry point that creates a
 /// `model_list` entry (CLI `model add`, WSAPI `models.add` — the only two
 /// creators; `copy` reuses an existing legal string and `update_field`'s
@@ -276,6 +303,37 @@ pub fn escape_closing_tag(content: &str, tag: &str) -> String {
     }
     out.push_str(&content[copied..]);
     out
+}
+
+/// 剥一层**包裹型** markdown 代码围栏（LLM 回复清理单一真相源，
+/// BUG-20261128-022）。
+///
+/// 语义：trim 后以三反引号（fence）开头 → 丢首行（裸 fence 或 fence +
+/// 语言标注）→ 剩余部分末尾恰为 fence 时剥外壳（`strip_suffix` 只动
+/// 结尾），否则原样返回首行之后的内容。**中间内容零触碰**——正文自带
+/// 的 fenced 代码块（其收尾 fence 是中间行）不受影响。
+///
+/// 为什么必须是「只动结尾」：skill_gate 旧实现按「首个独立 fence 行」
+/// 截断，修正稿正文含 fenced 代码块时内层收尾被当外壳——其后正文静默
+/// 丢失且截断稿照常过闸落盘（内容丢失无任何诊断）。三个消费点同源：
+/// nemesis-forge `skill_gate`（refine 修正稿剥壳）/ nemesis-web
+/// `cluster_persona_gen`（persona JSON 提取）/ nemesis-web `board plan
+/// sanitize_ac_draft`（验收标准起草；旧 `trim_start_matches` 形态还会把
+/// 语言标签泄漏进正文首行）。
+pub fn strip_outer_code_fence(s: &str) -> String {
+    let t = s.trim();
+    if !t.starts_with("```") {
+        return t.to_string();
+    }
+    let Some(i) = t.find('\n') else {
+        // 裸标记（"```json" 无换行）：无内容可剥，原样返回。
+        return t.to_string();
+    };
+    let after = t[i + 1..].trim_end();
+    match after.strip_suffix("```") {
+        Some(stripped) => stripped.trim().to_string(),
+        None => after.to_string(),
+    }
 }
 
 /// FNV-1a 64-bit（零依赖确定性哈希，仅供超长段的区分后缀）。
