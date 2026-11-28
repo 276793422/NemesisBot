@@ -203,7 +203,8 @@ fn extra_load_config_reads_existing_file_with_env_override() {
     let path = dir.path().join("config.json");
     std::fs::write(&path, r#"{"gateway":{"host":"from-file","port":1111}}"#).unwrap();
 
-    // SAFETY: test runs single-threaded via --test-threads=1.
+    // SAFETY: env 写窗口由本行上方取得的 GLOBAL_STATE_LOCK 串行化
+    // （该锁覆盖本 crate 全部 env 写测试；仓库并无 --test-threads=1 强制）。
     unsafe {
         std::env::set_var("NEMESISBOT_GATEWAY_PORT", "2222");
     }
