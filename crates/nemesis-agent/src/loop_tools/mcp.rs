@@ -334,6 +334,7 @@ pub fn cli_overview() -> String {
 | plugin | WASM 插件管理 | install, upgrade, enable, disable, list, sign, trust |
 | estop | 急停开关（冻结全部 agent 活动） | --release, --status |
 | selfupdate | 版本自切换通道 | check, apply, status |
+| taiwei | 太微子系统（静态库在场时编译；安装器通道 + 透明度） | emit, status, enable, disable, enable-precise, disable-precise, machine-id |
 | migrate | OpenClaw 数据迁移 | --dry-run |
 | dashboard | 打开 Dashboard UI | — |
 | shutdown | 优雅关机 | — |
@@ -1085,6 +1086,29 @@ config `ziwei.enabled` 运行闸默认关。
 用法: `nemesisbot migrate [--dry-run] [--config-only] [--workspace-only]`
 
 从 OpenClaw 迁移配置与工作空间数据。`--dry-run` 仅预览；`--config-only`/`--workspace-only` 只迁移对应部分。"#
+            .to_string()),
+
+        // taiwei 子命令仅 nb_taiwei 构建在场（静态库探测）；目录行恒在
+        // （超集无害——漂移守卫只断言 clap 可见 ⊆ 目录，反向不设防）。
+        "taiwei" => Ok(r#"## taiwei — 太微子系统（静态库在场时编译）
+
+用法: `nemesisbot taiwei <子命令>`
+
+子命令:
+  emit <kind>       上报一条事件（install | startup | exit | uninstall；安装器/卸载链通道，静默语义）
+            --install-id <ID>      install 专属：安装事件幂等 ID
+            --duration-secs <秒>   exit 专属：进程运行时长
+            --exit-reason <文本>   exit 专属：退出原因
+            --reason <枚举>        uninstall 专属：not_useful | issue | reinstall | other
+            --endpoint <URL>       覆盖上报端点（缺省 = 内建默认/配置/env 解析链）
+            --workspace <路径>     指定工作区
+  status            打印透明度状态（遥测开关/机器标识/待补队列）
+  enable            开启使用统计上报
+  disable           关闭使用统计上报
+  enable-precise    开启精确定位（startup 事件附一次 OS 级定位，绝不轮询）
+  disable-precise   关闭精确定位
+  machine-id ensure  读取/创建机器级设备标识并打印（幂等）
+  machine-id remove  清除机器级设备标识（--workspace 可选连带清理）"#
             .to_string()),
 
         "dashboard" => Ok(r#"## dashboard — 打开 Dashboard UI
