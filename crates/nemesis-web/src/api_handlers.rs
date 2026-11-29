@@ -905,6 +905,18 @@ fn read_log_entries(file_path: &str, n: usize) -> Vec<serde_json::Value> {
     lines[start..]
         .iter()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .map(|mut entry| {
+            // BUG-20261129-039: log-event seq = boot_ms<<20 ≈ 1.9e18 超出
+            // JS Number.MAX_SAFE_INTEGER（2^53）——数字形态经浏览器 JSON.parse
+            // 时相邻 seq 碰撞（该量级 double ulp=256），前端 seq 去重会把
+            // ~255/256 的 live 事件当「重复」静默丢弃。seq 以精确十进制
+            // 字符串过线。serde 写出的行恒为整数形态（as_u64 覆盖真实
+            // 生产者）；异形非整数 seq 值保留原形态（诚实透传不改写）。
+            if let Some(seq) = entry.get("seq").and_then(|s| s.as_u64()) {
+                entry["seq"] = serde_json::Value::String(seq.to_string());
+            }
+            entry
+        })
         .collect()
 }
 

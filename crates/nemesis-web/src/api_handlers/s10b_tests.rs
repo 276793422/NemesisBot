@@ -609,3 +609,42 @@ async fn fork_with_title_writes_session_meta_sidecar() {
     nemesis_agent::chat_log::delete_chat_log(&key);
     nemesis_agent::chat_log::delete_chat_log(new_key);
 }
+
+#[tokio::test]
+async fn api_logs_seq_emitted_as_string_preserving_u64_precision() {
+    // BUG-20261129-039 红证：log-event seq = (boot_unix_ms << 20) + counter
+    // ≈ 1.9e18（19 位），远超 JS Number.MAX_SAFE_INTEGER（2^53 ≈ 9.0e15）——
+    // double 在该量级 ulp=256，相邻 seq（逐 1 递增）经浏览器 JSON.parse
+    // 碰撞为同一个 number，前端 seq 去重（seq <= maxSeqSeen → drop）把
+    // ~255/256 的 live 日志当「重复」静默丢弃。/api/logs 的 seq 必须
+    // 以字符串形态过线（精确十进制数字串），跨语言边界零精度丢失。
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path(); // make_state: workspace == home == dir
+    std::fs::create_dir_all(home.join("logs/gateway")).unwrap();
+    const BIG_SEQ: u64 = 1_883_500_000_000_000_037; // boot_ms<<20 量级（19 位，> 2^53）
+    let body = format!(
+        "{{\"seq\":{BIG_SEQ},\"level\":\"INFO\",\"source\":\"general\",\"component\":\"c\",\"message\":\"BIG_SEQ_LINE\"}}\n{{\"seq\":42,\"level\":\"INFO\",\"source\":\"general\",\"component\":\"c\",\"message\":\"SMALL_SEQ_LINE\"}}\n",
+    );
+    std::fs::write(home.join("logs/gateway/nemesisbot.2026-11-29"), body).unwrap();
+
+    let state = make_state(Some(home));
+    let Json(v) = handle_api_logs(
+        State(state),
+        Query(LogsQuery {
+            source: Some("general".to_string()),
+            n: Some(200),
+        }),
+    )
+    .await
+    .expect("ok");
+    let entries = v["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 2, "got {v}");
+    let big = &entries[0]["seq"];
+    assert!(
+        big.is_string(),
+        "seq > 2^53 must be wired as string (number form collapses adjacent seqs in JS), got {big}"
+    );
+    assert_eq!(big.as_str().unwrap(), "1883500000000000037");
+    // 统一契约：小 seq 同样字符串化（消费方单一比较域，不做双形态）
+    assert_eq!(entries[1]["seq"].as_str().unwrap(), "42");
+}
