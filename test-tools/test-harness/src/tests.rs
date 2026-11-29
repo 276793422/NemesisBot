@@ -345,3 +345,75 @@ async fn run_cli_with_timeout_kills_child_on_timeout() {
          child leaked (kill_on_drop missing on the .output() chain); last listing: {listing}"
     );
 }
+
+// ===========================================================================
+// 端口占用解析（BUG-20261129-060，R3409）：TIME_WAIT 剔除 + 真占用保留
+// ===========================================================================
+
+/// R3408 实录形态：T40 退出后 :48449 残留 TIME_WAIT（PID 0）——
+/// 解析必须剔除 TIME_WAIT、保留 LISTENING（precheck 不再时序假红）。
+#[test]
+fn netstat_parse_time_wait_row_excluded() {
+    let text = "\
+  Proto  Local Address          Foreign Address        State           PID
+  TCP    127.0.0.1:48449        127.0.0.1:52134        TIME_WAIT       0
+  TCP    127.0.0.1:48449        127.0.0.1:52135        TIME_WAIT       0
+  TCP    127.0.0.1:48449        0.0.0.0:0              LISTENING       4321
+";
+    let occ = parse_netstat_occupants(text, &[48449]);
+    assert_eq!(
+        occ.len(),
+        1,
+        "TIME_WAIT 行必须剔除，LISTENING 保留: {occ:?}"
+    );
+    assert_eq!(occ[0].state, "LISTENING");
+    assert_eq!(occ[0].pid, "4321");
+}
+
+/// LISTEN/ESTABLISHED/UDP（无 state 列）三类真占用全保留。
+#[test]
+fn netstat_parse_live_occupants_kept() {
+    let text = "\
+  TCP    0.0.0.0:37300          0.0.0.0:0              LISTENING       999
+  TCP    127.0.0.1:37300        127.0.0.1:60000        ESTABLISHED     888
+  UDP    127.0.0.1:38449        *:*                                    777
+";
+    let occ = parse_netstat_occupants(text, &[37300, 38449]);
+    assert_eq!(occ.len(), 3, "LISTEN/ESTABLISHED/UDP 全保留: {occ:?}");
+    assert!(
+        occ.iter()
+            .any(|o| o.proto == "UDP" && o.state == "-" && o.pid == "777")
+    );
+    assert!(
+        occ.iter()
+            .any(|o| o.state == "ESTABLISHED" && o.pid == "888")
+    );
+}
+
+/// CLOSE_WAIT = 本地进程未关、socket 有活体持有者 → 真占用，不剔除。
+#[test]
+fn netstat_parse_close_wait_is_real_occupancy() {
+    let text = "\
+  TCP    127.0.0.1:48450        127.0.0.1:53000        CLOSE_WAIT      555
+";
+    let occ = parse_netstat_occupants(text, &[48450]);
+    assert_eq!(occ.len(), 1);
+    assert_eq!(occ[0].state, "CLOSE_WAIT");
+}
+
+/// 非目标端口行 / GBK 表头乱码行 / 垃圾行 / 无冒号地址行全部忽略。
+#[test]
+fn netstat_parse_filters_ports_and_garbage() {
+    let text = "\
+  活动连接
+
+  协议  本地地址          外部地址        状态           PID
+  TCP    127.0.0.1:9999         0.0.0.0:0              LISTENING       111
+  TCP    [::]:37305             [::]:0                 LISTENING       222
+  junk line without cols
+  TCP    notanaddress           0.0.0.0:0              LISTENING       333
+";
+    let occ = parse_netstat_occupants(text, &[37305]);
+    assert_eq!(occ.len(), 1, "只留目标端口行: {occ:?}");
+    assert_eq!(occ[0].pid, "222");
+}

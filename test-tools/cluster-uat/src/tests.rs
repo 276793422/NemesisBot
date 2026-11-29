@@ -308,3 +308,59 @@ fn sweep_live_enumeration_guard_consistency() {
         }
     }
 }
+
+// ===========================================================================
+// U 链前置自动补齐谓词（BUG-20261129-059，R3409）
+// ===========================================================================
+
+use crate::u_chain_prep_needed;
+
+/// 便捷构造：filter/exclude 字符串切片 → 谓词判定。
+fn sel(filter: Option<&str>, excludes: &[&str]) -> bool {
+    u_chain_prep_needed(
+        &filter.map(str::to_string),
+        &excludes.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+    )
+}
+
+/// 无 filter（全量跑）恒不补齐——链头自然先行。
+#[test]
+fn u_prep_needed_false_without_filter() {
+    assert!(!sel(None, &[]));
+}
+
+/// 单跑链内非链头成员 → 补齐（R3408 8 段假红实录的主场景）。
+#[test]
+fn u_prep_needed_true_for_chain_member_solo() {
+    assert!(sel(Some("U5"), &[]));
+    assert!(sel(Some("图像降级"), &[])); // U6 名片段
+    assert!(sel(Some("tier 闸"), &[])); // U2 名片段
+}
+
+/// 链头自身被选中 → 不补齐（U-Prep 会自己跑前置，重复跑纯浪费）。
+#[test]
+fn u_prep_needed_false_when_head_selected() {
+    assert!(!sel(Some("U-Prep"), &[]));
+    assert!(!sel(Some("U"), &[])); // "U" 命中全链含链头
+    assert!(!sel(Some("职能"), &[])); // 链头名含「职能」字样
+}
+
+/// exclude 把链头剔出选择集 → 补齐（--filter U --exclude U-Prep 切段形态）。
+#[test]
+fn u_prep_needed_true_when_head_excluded() {
+    assert!(sel(Some("U"), &["U-Prep"]));
+}
+
+/// filter/exclude 组合把目标成员剔除 → 不补齐。
+#[test]
+fn u_prep_needed_false_when_member_excluded() {
+    assert!(!sel(Some("U5"), &["U5"]));
+}
+
+/// 非 U 链 filter → 不补齐。
+#[test]
+fn u_prep_needed_false_for_other_tests() {
+    assert!(!sel(Some("T43"), &[]));
+    assert!(!sel(Some("T-MRG"), &[]));
+    assert!(!sel(Some("VM-BROWSER"), &[]));
+}
