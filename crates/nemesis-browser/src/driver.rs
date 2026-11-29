@@ -649,9 +649,11 @@ impl ChromiumCdpDriver {
     /// （commit 前），旧文档 readyState 仍是 complete——无脑 poll 会在首轮
     /// 假命中旧文档的 complete 提前返回，模型立刻 extract 读到旧页内容
     /// （慢站必翻车）。以 performance.timeOrigin 为文档身份锚：新文档
-    /// commit + load 完成 = origin 已变再 complete。same_doc（同 URL 去
-    /// fragment）= 同文档导航无新文档，跳过身份闸。origin 读失败 = 旧文档
-    /// 上下文已销毁（导航已 commit）——视为已换文档。
+    /// commit + load 完成 = origin 已变再 complete。same_doc（**仅
+    /// fragment 不同**的导航，BUG-20261130-077 收紧——完全同 URL 是刷新
+    /// = 新文档导航，照走身份闸）= 同文档导航无新文档，跳过身份闸。
+    /// origin 读失败 = 旧文档上下文已销毁（导航已 commit）——视为已换
+    /// 文档。
     ///
     /// 六轮复核（2026-11-18）：新页面加载期弹 alert 是常见形态（解析期
     /// alert 阻塞渲染器 = readyState 停滞 + 轮询撞框）——轮询用
@@ -798,10 +800,11 @@ impl BrowserDriver for ChromiumCdpDriver {
                     .await
                     .ok();
                 let old_href = self.eval_string(target_id, "location.href").await.ok();
-                let same_doc = matches!(
-                    (&old_href, url.as_str()),
-                    (Some(h), u) if h.split('#').next().unwrap_or("") == u.split('#').next().unwrap_or("")
-                );
+                // BUG-20261130-077：same_doc = 仅 fragment 差异（fragment
+                // 滚动）；完全同 URL（含 fragment 相同）是刷新 = 新文档导航
+                // ，必须走身份闸——旧判定只比去 fragment 的 base，刷新首轮
+                // 撞旧文档 complete 假命中。
+                let same_doc = matches!((&old_href, url.as_str()), (Some(h), u) if is_same_doc_navigation(h, u));
                 conn.call("Page.navigate", json!({"url": url}), cdp::CDP_CMD_TIMEOUT)
                     .await?;
                 let (load_state, dismissed_during) = self
@@ -1254,6 +1257,19 @@ impl BrowserDriver for ChromiumCdpDriver {
 // ---------------------------------------------------------------------------
 // JS 对话框守卫（F33，2026-11-15 六审）
 // ---------------------------------------------------------------------------
+
+/// F14 同文档导航判定（BUG-20261130-077 纯函数面）：仅 fragment 不同
+/// （base 相同 + fragment 差异至少一侧存在）= fragment 滚动，同文档无
+/// 新文档；base 相同且 fragment 相同（**含双无 = 完全同 URL**）= 刷新，
+/// HTML 规范的**新文档导航**（timeOrigin 更新）——旧实现只比去 fragment
+/// 的 base，把刷新误判成同文档跳过身份闸，wait_document_ready 首轮撞
+/// 旧文档 complete 假命中（F14 要防的形态在刷新动作上复活）；base 不同
+/// = 跨页导航。
+fn is_same_doc_navigation(old_href: &str, target: &str) -> bool {
+    let (old_base, old_frag) = old_href.split_once('#').unwrap_or((old_href, ""));
+    let (tgt_base, tgt_frag) = target.split_once('#').unwrap_or((target, ""));
+    old_base == tgt_base && old_frag != tgt_frag
+}
 
 /// 截图参数构造（F32 纯函数面；F38 滚动词域修正）：视口尺寸可读时加
 /// clip scale:1 归一到 CSS 像素坐标系（与 Input.dispatchMouseEvent 坐标
