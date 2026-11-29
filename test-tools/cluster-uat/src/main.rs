@@ -249,7 +249,12 @@ fn tree_kill(pid: u32) {
 // Ghost sweep（BUG-20261129-058：按路径限定，绝不映像名全杀）
 // ---------------------------------------------------------------------------
 
+// BUG-20261129-059：本段纯函数只被下方 #[cfg(windows)] 的枚举/清扫链使用，
+// 工具本体仅 Windows 形态（taskkill/CIM）——非 Windows 上是死代码，CI
+// `-D warnings` 下 Linux clippy 必炸。门随调用链：纯函数与测试同 cfg(windows)。
+
 /// 解析 sweep 枚举输出的 `pid|path` 行；path 可为空串（权限/竞态取不到）。
+#[cfg(windows)]
 fn parse_pid_path_line(line: &str) -> Option<(u32, String)> {
     let line = line.trim();
     let (pid, path) = line.split_once('|')?;
@@ -261,6 +266,7 @@ fn parse_pid_path_line(line: &str) -> Option<(u32, String)> {
 /// 只比较 Normal 组件——天然免疫 `\\?\` 前缀/盘符形态差异；且组件整体
 /// 比较（非字符串前缀），`C:\AI\NemesisBot_Rust` 不会误匹配
 /// `C:\AI\NemesisBot_Rust_2`（相邻 checkout 共存是这台机器的现实形态）。
+#[cfg(windows)]
 fn path_under_root(path: &str, root: &Path) -> bool {
     fn norm(p: &Path) -> Vec<String> {
         p.components()
@@ -304,6 +310,7 @@ fn enumerate_image_processes(image: &str) -> std::io::Result<Vec<(u32, String)>>
 
 /// 从枚举结果里筛出应清扫的目标：(杀名单, 外部路径跳过数, 未知路径跳过数)。
 /// 纯函数——活体探针测试用它复算杀名单一致性，不触发真杀。
+#[cfg(windows)]
 fn select_sweep_targets(procs: &[(u32, String)], root: &Path) -> (Vec<u32>, usize, usize) {
     let mut targets = Vec::new();
     let mut skipped_foreign = 0usize;

@@ -85,9 +85,15 @@ fn no_dispatches_errs_when_db_corrupt() {
 // 幽灵清扫路径守卫（BUG-20261129-058，R3407）
 // ===========================================================================
 
+// BUG-20261129-059：sweep 全家（纯函数 + 测试）随工具本体 cfg(windows)——
+// 夹具钉 Windows 路径语义（反斜杠组件分隔 + 大小写不敏感），Linux 全仓
+// 分片上反斜杠不是分隔符 → 恒假红；且非 Windows 上生产函数缺席（同门），
+// parse 测试也不得不随门。Linux 保留 board 四测（平台中立）。
+#[cfg(windows)]
 use crate::{parse_pid_path_line, path_under_root, select_sweep_targets};
 
 /// `pid|path` 行解析：正常行。
+#[cfg(windows)]
 #[test]
 fn sweep_parse_basic() {
     let (pid, path) =
@@ -102,6 +108,7 @@ fn sweep_parse_basic() {
 
 /// `pid|path` 行解析：ExecutablePath 取不到（空路径）保留为空串——
 /// 上层按「未知归属不杀」处理，绝不丢行。
+#[cfg(windows)]
 #[test]
 fn sweep_parse_empty_path_kept() {
     let (pid, path) = parse_pid_path_line("5678|").expect("parse ok");
@@ -110,6 +117,7 @@ fn sweep_parse_empty_path_kept() {
 }
 
 /// `pid|path` 行解析：垃圾行（非数字 pid / 无分隔符 / 空行）→ None。
+#[cfg(windows)]
 #[test]
 fn sweep_parse_garbage_rejected() {
     assert!(parse_pid_path_line("notapid|C:\\x").is_none());
@@ -119,6 +127,7 @@ fn sweep_parse_garbage_rejected() {
 }
 
 /// 组件级前缀匹配：本 checkout 命中（含深子路径）。
+#[cfg(windows)]
 #[test]
 fn sweep_path_under_root_hits() {
     let root = std::path::Path::new("C:\\AI\\NemesisBot_Rust");
@@ -134,6 +143,7 @@ fn sweep_path_under_root_hits() {
 
 /// 前缀串匹配陷阱（本案核心回归锁）：`NemesisBot_Rust` 不得字符串前缀
 /// 误匹配相邻 checkout `NemesisBot_Rust_2`——组件整体比较才挡得住。
+#[cfg(windows)]
 #[test]
 fn sweep_path_under_root_rejects_sibling_checkout() {
     let root = std::path::Path::new("C:\\AI\\NemesisBot_Rust");
@@ -148,6 +158,7 @@ fn sweep_path_under_root_rejects_sibling_checkout() {
 }
 
 /// 大小写不敏感（Windows 路径语义）+ 完全相等命中 + 反向/短路径不命中。
+#[cfg(windows)]
 #[test]
 fn sweep_path_under_root_case_and_direction() {
     let root = std::path::Path::new("C:\\AI\\NemesisBot_Rust");
@@ -164,6 +175,7 @@ fn sweep_path_under_root_case_and_direction() {
 
 /// 筛选纯函数：混合枚举结果 → 杀名单只含 root 下进程，
 /// 外部/未知计数正确（共享机器三态全覆盖）。
+#[cfg(windows)]
 #[test]
 fn sweep_select_targets_three_states() {
     let root = std::path::Path::new("C:\\AI\\NemesisBot_Rust");
