@@ -371,22 +371,5 @@ pub fn jaccard_similarity(a: &[u32], b: &[u32]) -> f64 {
     (2.0 * intersection as f64) / total as f64
 }
 
-/// Convert a string to lowercase (ASCII-only, efficient).
-///
-/// Mirrors Go `toLower` from `search_cache.go`. More efficient than
-/// `String::to_lowercase` for ASCII-only matching since it avoids
-/// Unicode case-folding overhead.
-pub fn to_lower(s: &str) -> String {
-    s.bytes()
-        .map(|c| {
-            if c.is_ascii_uppercase() {
-                c.to_ascii_lowercase() as char
-            } else {
-                c as char
-            }
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests;

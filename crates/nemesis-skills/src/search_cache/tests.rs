@@ -253,14 +253,6 @@ fn test_jaccard_similarity_different_sizes() {
 }
 
 #[test]
-fn test_to_lower() {
-    assert_eq!(to_lower("Hello World"), "hello world");
-    assert_eq!(to_lower("ABC"), "abc");
-    assert_eq!(to_lower("already lower"), "already lower");
-    assert_eq!(to_lower(""), "");
-}
-
-#[test]
 fn test_cache_update_lru() {
     let config = SearchCacheConfig {
         max_size: 2,
@@ -340,19 +332,6 @@ fn test_cache_short_query_no_similarity() {
 // ============================================================
 // Additional search_cache tests for missing coverage
 // ============================================================
-
-#[test]
-fn test_to_lower_ascii() {
-    assert_eq!(to_lower("HELLO WORLD"), "hello world");
-    assert_eq!(to_lower("Already Lower"), "already lower");
-    assert_eq!(to_lower(""), "");
-    assert_eq!(to_lower("123ABC"), "123abc");
-}
-
-#[test]
-fn test_to_lower_unicode() {
-    assert_eq!(to_lower("NEMESIS"), "nemesis");
-}
 
 #[test]
 fn test_build_trigrams_normal_word() {
