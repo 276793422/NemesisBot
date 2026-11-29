@@ -420,7 +420,12 @@ impl Channel for MastodonChannel {
 
                 let notifications: Vec<serde_json::Value> = match resp.json().await {
                     Ok(n) => n,
-                    Err(_) => continue,
+                    // BUG-20261129-046（BUG-20261125-031 同族）：解析失败诚实告警
+                    // 而非静默 continue；poll_interval 在 loop 头节流，无洪水风险。
+                    Err(e) => {
+                        warn!("[MastodonChannel] notification poll parse failed: {e}");
+                        continue;
+                    }
                 };
 
                 // Update last_notification_id from newest first

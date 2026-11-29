@@ -4,7 +4,7 @@
 //! via long polling on the /v1/receive endpoint.
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -112,14 +112,6 @@ pub fn process_envelope(envelope: &SignalEnvelopeInner) -> Option<(String, Strin
     ))
 }
 
-/// Signal send request.
-#[derive(Serialize)]
-struct SignalSendRequest {
-    message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    group: Option<String>,
-}
-
 /// Signal channel using signal-cli-rest-api.
 pub struct SignalChannel {
     base: BaseChannel,
@@ -222,15 +214,6 @@ impl SignalChannel {
             self.config.api_url, self.config.phone_number
         );
 
-        let mut request = SignalSendRequest {
-            message: content.to_string(),
-            group: None,
-        };
-
-        if is_group {
-            request.group = Some(to.to_string());
-        }
-
         let resp = self
             .http
             .post(&url)
@@ -320,7 +303,13 @@ impl Channel for SignalChannel {
 
                 let envelopes: Vec<SignalEnvelope> = match resp.json().await {
                     Ok(e) => e,
-                    Err(_) => continue,
+                    // BUG-20261129-046（BUG-20261125-031 同族）：解析失败静默
+                    // continue 让畸形响应不可观测——诚实告警；固定 poll_interval
+                    // 在 loop 头节流，无洪水风险，不加重试。
+                    Err(e) => {
+                        warn!("[SignalChannel] notification poll parse failed: {e}");
+                        continue;
+                    }
                 };
 
                 for envelope in envelopes {

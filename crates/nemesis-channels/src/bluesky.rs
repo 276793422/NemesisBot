@@ -550,12 +550,21 @@ impl Channel for BlueskyChannel {
 
                 let body: serde_json::Value = match resp.json().await {
                     Ok(b) => b,
-                    Err(_) => continue,
+                    // BUG-20261129-046（BUG-20261125-031 同族）：解析失败诚实告警
+                    // 而非静默 continue；poll_dur 在 loop 头节流，无洪水风险。
+                    Err(e) => {
+                        warn!("[BlueskyChannel] notification poll parse failed: {e}");
+                        continue;
+                    }
                 };
 
                 let notifications = match body["notifications"].as_array() {
                     Some(arr) => arr,
-                    None => continue,
+                    // 同形态：响应体可解析但缺 notifications 数组，同样不可静默丢弃。
+                    None => {
+                        warn!("[BlueskyChannel] notification poll missing notifications array");
+                        continue;
+                    }
                 };
 
                 // 首轮基线（nostr since=now / mastodon 同款家族语义）：进程
