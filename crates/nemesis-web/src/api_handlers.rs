@@ -9,7 +9,8 @@
 //! - `handle_api_models` — list configured LLM models
 //! - `handle_api_sessions` — active WebSocket session info
 //! - `handle_api_events` — recent event hub events
-//! - Log reading helpers: `resolve_log_file_path`, `read_log_entries`, `sanitize_map`
+//! - Log reading helpers: `resolve_log_file_path` (+ `_with_home` config-
+//!   aware variant), `read_log_entries`, `sanitize_map`
 //! - Utility helpers: `write_json_response`, `write_json_error`, `verify_token`
 
 use crate::events::EventHub;
@@ -279,7 +280,7 @@ pub async fn handle_api_logs(
         n = 200;
     }
 
-    let log_file_path = resolve_log_file_path(&workspace, &source);
+    let log_file_path = resolve_log_file_path_with_home(state.home.as_deref(), &workspace, &source);
     let entries = match log_file_path {
         Some(path) => read_log_entries(&path, n),
         None => vec![],
@@ -633,22 +634,44 @@ pub(crate) fn load_scanner_status(workspace: &str) -> serde_json::Value {
     })
 }
 
-/// Resolve the log file path for a given source type.
+/// Resolve the log file path for a given source type (legacy entry: no home
+/// context → hardcoded default dir/prefix for the "general" arm).
+/// Production goes through [`resolve_log_file_path_with_home`]; this form is
+/// the no-home-context entry kept for the pre-existing default-shape tests.
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolve_log_file_path(workspace: &str, source: &str) -> Option<String> {
+    resolve_log_file_path_with_home(None, workspace, source)
+}
+
+/// `resolve_log_file_path` with home context (BUG-20261129-038): the
+/// "general" arm derives both the directory and the filename prefix from
+/// `config.json` (`/logging/general/file`), mirroring the writer side
+/// (nemesisbot/src/common.rs `parse_general_logging` + `init_logger_from_config`:
+/// relative paths anchor at `{home}/workspace/`, files land as
+/// `{stem}.{YYYY-MM-DD}` — common.rs documents the dashboard contract as
+/// `^{stem}\.\d{4}-\d{2}-\d{2}$`). When home is None, config is
+/// missing/corrupt, or the key is absent/empty, falls back to the hardcoded
+/// legacy defaults (`{workspace}/logs/gateway/` + `nemesisbot` prefix) —
+/// the same shape the default config (`logs/gateway/nemesisbot.log`) yields.
+fn resolve_log_file_path_with_home(
+    home: Option<&str>,
+    workspace: &str,
+    source: &str,
+) -> Option<String> {
     match source {
         "general" => {
-            // New JSONL daily rotation: files are `nemesisbot.YYYY-MM-DD` (no `.log` extension
-            // because tracing-appender 0.2 doesn't support suffixes). Match strictly by date
-            // pattern to avoid hitting any legacy unrotated `nemesisbot.log`.
-            // 统一收编：滚动日志移入 logs/gateway/ 子目录；
+            // New JSONL daily rotation: files are `{prefix}.{YYYY-MM-DD}` (no
+            // `.log` extension because tracing-appender 0.2 doesn't support
+            // suffixes). Match strictly by date pattern to avoid hitting any
+            // legacy unrotated `{prefix}.log`.
+            // 统一收编：滚动日志移入 logs/gateway/ 子目录（默认形态）；
             // logs 根的旧文件为历史归档，不再被本 glob 匹配。
-            let logs_dir = nemesis_path::logs_dir_in_workspace(std::path::Path::new(workspace))
-                .join("gateway");
+            let (logs_dir, prefix) = general_log_dir_prefix(home, workspace);
             let mut matches: Vec<String> = Vec::new();
             if let Ok(entries) = std::fs::read_dir(&logs_dir) {
                 for entry in entries.flatten() {
                     let name = entry.file_name().to_string_lossy().to_string();
-                    if is_daily_nemesisbot_log(&name) {
+                    if is_daily_log_with_prefix(&name, &prefix) {
                         matches.push(entry.path().to_string_lossy().to_string());
                     }
                 }
@@ -708,6 +731,54 @@ fn resolve_log_file_path(workspace: &str, source: &str) -> Option<String> {
     }
 }
 
+/// Derive (dir, prefix) for the general JSONL log — the reader-side mirror of
+/// the writer (`parse_general_logging` + `init_logger_from_config`, one
+/// naming contract both sides must honor): config `/logging/general/file` →
+/// dir = resolved path's parent, prefix = file stem. Fallback (home None /
+/// config missing or corrupt / key absent or empty) = the hardcoded legacy
+/// defaults. Read via the same BOM-tolerant helper the writer uses.
+fn general_log_dir_prefix(home: Option<&str>, workspace: &str) -> (PathBuf, String) {
+    let legacy_dir =
+        nemesis_path::logs_dir_in_workspace(std::path::Path::new(workspace)).join("gateway");
+    let legacy = (legacy_dir, "nemesisbot".to_string());
+    let Some(home) = home else {
+        return legacy;
+    };
+    let parsed =
+        nemesis_utils::fsutil::read_config_string(std::path::Path::new(home).join("config.json"))
+            .ok()
+            .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())
+            .and_then(|cfg| {
+                cfg.get("logging")?
+                    .get("general")?
+                    .get("file")?
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .filter(|fp| !fp.is_empty());
+    let Some(fp) = parsed else {
+        return legacy;
+    };
+    // Mirror parse_general_logging: absolute as-is, relative anchored at
+    // {home}/workspace/.
+    let p = std::path::Path::new(&fp);
+    let resolved = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::path::Path::new(home).join("workspace").join(p)
+    };
+    let dir = resolved
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf();
+    let prefix = resolved
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("nemesisbot")
+        .to_string();
+    (dir, prefix)
+}
+
 /// Find the most recently modified `.md` file inside the latest `request_logs` subdirectory.
 ///
 /// Each LLM call is stored as `{ts}_{NNN}/` containing multiple Markdown files
@@ -757,14 +828,16 @@ fn find_latest_request_summary(dir: &std::path::Path) -> Option<String> {
     latest_file
 }
 
-/// Match `nemesisbot.YYYY-MM-DD` exactly — the JSONL daily-rotation file naming.
-/// Used to exclude legacy unrotated `nemesisbot.log` files from the dashboard.
-fn is_daily_nemesisbot_log(name: &str) -> bool {
-    const PREFIX: &str = "nemesisbot.";
-    if !name.starts_with(PREFIX) {
+/// Match `{prefix}.YYYY-MM-DD` exactly — the JSONL daily-rotation file naming
+/// for the (config-derived or default) prefix. The strict date check excludes
+/// legacy unrotated `{prefix}.log` files from the dashboard.
+fn is_daily_log_with_prefix(name: &str, prefix: &str) -> bool {
+    let Some(date) = name
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('.'))
+    else {
         return false;
-    }
-    let date = &name[PREFIX.len()..];
+    };
     // Strict YYYY-MM-DD (10 chars, dashes at positions 4 and 7, digits elsewhere).
     if date.len() != 10 {
         return false;
@@ -775,6 +848,15 @@ fn is_daily_nemesisbot_log(name: &str) -> bool {
         && b[5..7].iter().all(u8::is_ascii_digit)
         && b[7] == b'-'
         && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+/// Match `nemesisbot.YYYY-MM-DD` exactly (the default general-log prefix).
+/// Used to exclude legacy unrotated `nemesisbot.log` files from the dashboard.
+/// Production matches via [`is_daily_log_with_prefix`]; this pinned-default
+/// form is kept for the matcher contract tests.
+#[cfg_attr(not(test), allow(dead_code))]
+fn is_daily_nemesisbot_log(name: &str) -> bool {
+    is_daily_log_with_prefix(name, "nemesisbot")
 }
 
 /// Read the last `n` JSONL entries from a file efficiently.
