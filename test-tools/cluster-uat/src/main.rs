@@ -15871,10 +15871,16 @@ async fn main() {
         }
         // 长名化（8.3 短名教训同源）：TEMP 常见 LOCALA~1 短名形态——
         // canonicalize 消解短名组件 + 剥 verbatim 前缀，注册表存常规长名。
+        // UNC TEMP（重定向 profile）先转回 \\server\share 常规形态再剥
+        // （BUG-20261130-078：只剥 \\?\ 产出 UNC\server\share 破碎路径）。
         let proj_dir = {
             let canon = std::fs::canonicalize(&proj_dir).unwrap_or(proj_dir.clone());
             let s = canon.to_string_lossy().to_string();
-            std::path::PathBuf::from(s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s))
+            let s = match s.strip_prefix(r"\\?\UNC\") {
+                Some(rest) => format!(r"\\{rest}"),
+                None => s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s),
+            };
+            std::path::PathBuf::from(s)
         };
         let hello = proj_dir.join("hello.txt");
         if let Err(e) = std::fs::write(&hello, "PUSH_ARM_V1\n") {

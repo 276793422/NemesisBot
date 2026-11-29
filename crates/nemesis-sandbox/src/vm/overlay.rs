@@ -13,12 +13,17 @@
 
 use std::path::{Path, PathBuf};
 
-/// 规范化 canonicalize 产出的 Windows `\\?\C:\...` UNC 前缀（QEMU 对
-/// `\\?\` 形态的兼容不稳，落回常规盘符路径）。
+/// 规范化 canonicalize 产出的 Windows verbatim 前缀（QEMU 对 `\\?\` 形态
+/// 的兼容不稳，落回常规盘符路径；UNC 形态 `\\?\UNC\server\share` 转回
+/// `\\server\share` 常规形态——BUG-20261130-078：旧实现只剥 `\\?\`，UNC
+/// backing 产出 `UNC\server\share` 破碎路径进 qemu-img `-b` 参数）。
 fn strip_verbatim(p: PathBuf) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         let s = p.as_os_str().to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
         if let Some(rest) = s.strip_prefix(r"\\?\") {
             return PathBuf::from(rest.to_string());
         }
