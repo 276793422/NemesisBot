@@ -959,3 +959,58 @@ fn decision_prompt_contains_contract() {
     assert!(user.contains("candidate content here"));
     assert!(user.contains("疑似重复条目数: 1"));
 }
+
+// ============================================================
+// BUG-20261130-072：非有限权重 choke point（inf/NaN 权重和 → 0 分不 panic）
+// ============================================================
+
+#[test]
+fn score_entry_infinite_total_weight_returns_zero() {
+    // 回归锁：权重和 inf → w*s 溢出 / inf/inf = NaN，NaN 进
+    // select_candidates 的 partial_cmp 比较器违反全序 → driftsort
+    // "does not correctly implement a total order" panic 打断每日 sweep。
+    let signals = crate::dreaming::DreamSignals {
+        recall_count: 3,
+        days_since_last_recall: 2.0,
+        duplicate_count: 0,
+        conflict_count: 0,
+        age_days: 1.0,
+        source_reliability: 0.5,
+    };
+    let inf_weights = DreamingWeights {
+        recall: f64::INFINITY,
+        decay: 0.0,
+        conflict: 0.0,
+        redundancy: 0.0,
+        age: 0.0,
+        source: 0.0,
+    };
+    let score = score_entry(&signals, &inf_weights);
+    assert!(
+        score == 0.0,
+        "inf 权重和必须诚实返回 0 分（沉底，sweep 照常完成），实际 {score}"
+    );
+}
+
+#[test]
+fn score_entry_nan_weight_returns_zero() {
+    // NaN 权重直接混入求和 → total_w = NaN → !is_finite 分支兜底。
+    let signals = crate::dreaming::DreamSignals {
+        recall_count: 0,
+        days_since_last_recall: 0.0,
+        duplicate_count: 0,
+        conflict_count: 0,
+        age_days: 0.0,
+        source_reliability: 0.5,
+    };
+    let nan_weights = DreamingWeights {
+        recall: f64::NAN,
+        decay: 1.0,
+        conflict: 1.0,
+        redundancy: 1.0,
+        age: 1.0,
+        source: 1.0,
+    };
+    let score = score_entry(&signals, &nan_weights);
+    assert!(score == 0.0, "NaN 权重必须兜底返回 0 分，实际 {score}");
+}

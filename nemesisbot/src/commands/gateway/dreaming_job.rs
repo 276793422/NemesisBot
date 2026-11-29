@@ -373,13 +373,19 @@ impl DreamingLlm for GatewayDreamLlm {
 ///（语义相同：只覆盖用户显式给出的项，其余用内置默认）。
 fn weights_from_config(w: &nemesis_config::DreamingWeightsConfig) -> DreamingWeights {
     let d = DreamingWeights::default();
+    // 非有限值（JSON 超界字面量解析为 inf 等）视作未配置回落默认——
+    // 极端权重会让 score_entry 除出 NaN / inf 污染分数（BUG-20261130-072；
+    // score_entry 侧另有 choke point 兜底），这里让显式配置的坏值不参与
+    // 加权。与 dreaming::source_reliability_of 的 `.filter(is_finite)`
+    // 解析域自守同款纪律。
+    let fin = |v: Option<f64>, fallback: f64| v.filter(|x| x.is_finite()).unwrap_or(fallback);
     DreamingWeights {
-        recall: w.recall.unwrap_or(d.recall),
-        decay: w.decay.unwrap_or(d.decay),
-        conflict: w.conflict.unwrap_or(d.conflict),
-        redundancy: w.redundancy.unwrap_or(d.redundancy),
-        age: w.age.unwrap_or(d.age),
-        source: w.source.unwrap_or(d.source),
+        recall: fin(w.recall, d.recall),
+        decay: fin(w.decay, d.decay),
+        conflict: fin(w.conflict, d.conflict),
+        redundancy: fin(w.redundancy, d.redundancy),
+        age: fin(w.age, d.age),
+        source: fin(w.source, d.source),
     }
 }
 

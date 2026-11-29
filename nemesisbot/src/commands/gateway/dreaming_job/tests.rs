@@ -121,3 +121,34 @@ fn prune_ignores_non_json_and_missing_dir() {
     // 目录不存在 = 静默返回（幂等，清扫失败不致命的边界形态）。
     prune_old_reports(&dir.join("no_such_dir"), 2);
 }
+
+// ============================================================
+// BUG-20261130-072：weights_from_config 非有限值回落默认
+// ============================================================
+
+#[test]
+fn weights_from_config_non_finite_falls_back_to_default() {
+    use nemesis_config::DreamingWeightsConfig;
+    use nemesis_memory::dreaming::DreamingWeights;
+
+    // 配置侧过滤：inf/NaN 显式值视作未配置，回落内置默认——坏值不得
+    // 参与加权（score_entry 侧另有 choke point 兜底）。
+    let cfg = DreamingWeightsConfig {
+        recall: Some(f64::INFINITY),
+        decay: Some(f64::NAN),
+        ..Default::default()
+    };
+    let w = super::weights_from_config(&cfg);
+    let d = DreamingWeights::default();
+    assert_eq!(w.recall, d.recall, "inf 显式值必须回落默认");
+    assert_eq!(w.decay, d.decay, "NaN 显式值必须回落默认");
+    assert_eq!(w.conflict, d.conflict);
+    assert_eq!(w.age, d.age);
+
+    // 有限显式值照常采纳。
+    let cfg2 = DreamingWeightsConfig {
+        recall: Some(2.0),
+        ..Default::default()
+    };
+    assert_eq!(super::weights_from_config(&cfg2).recall, 2.0);
+}

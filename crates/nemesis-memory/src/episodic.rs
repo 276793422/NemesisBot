@@ -101,6 +101,16 @@ pub trait EpisodicStore: Send + Sync {
 /// inside the configured `data_dir`.
 pub struct FileEpisodicStore {
     data_dir: PathBuf,
+    /// 实例级写互斥（BUG-20261130-070 F2）：`append` / `delete_session` /
+    /// `delete_by_id` / `cleanup` 全是「读文件快照 → 改 → 整文件重写」
+    /// 或追加写，零锁形态下两个并发调用交错 = 删除复活（T1 重写
+    /// [B,C] 后 T2 用旧快照重写回 [A,C]，两调用都报成功）/ 追加丢失
+    /// （重写快照取在新 episode 落盘前）。必须是 tokio Mutex 而非
+    /// parking_lot：方法体内有 `.await`（tokio fs），std/parking_lot
+    /// 守卫跨 await 既不 Send 也会阻塞执行线程。`get_session` /
+    /// `list_sessions` 只读不锁：重写走 `write_file_atomic`
+    /// （temp+rename），并发读到旧或新整文件，无撕裂面。
+    io_lock: tokio::sync::Mutex<()>,
 }
 
 impl FileEpisodicStore {
@@ -109,6 +119,7 @@ impl FileEpisodicStore {
     pub fn new(data_dir: impl AsRef<Path>) -> Self {
         Self {
             data_dir: data_dir.as_ref().to_path_buf(),
+            io_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -137,11 +148,36 @@ impl FileEpisodicStore {
         };
         self.data_dir.join(format!("{safe_name}.jsonl"))
     }
+
+    /// `delete_session` 的无锁内核：供已持 `io_lock` 的调用方
+    ///（`delete_by_id` / `cleanup`）内部复用——tokio Mutex 不可重入，
+    /// 锁内再锁即死锁。
+    async fn delete_session_inner(&self, session_key: &str) -> Result<usize, String> {
+        let path = self.session_file(session_key);
+        if !path.exists() {
+            return Ok(0);
+        }
+
+        let data = fs::read_to_string(&path)
+            .await
+            .map_err(|e| format!("Failed to read session file: {e}"))?;
+
+        let count = data.lines().filter(|l| !l.trim().is_empty()).count();
+
+        fs::remove_file(&path)
+            .await
+            .map_err(|e| format!("Failed to delete session file: {e}"))?;
+
+        Ok(count)
+    }
 }
 
 #[async_trait]
 impl EpisodicStore for FileEpisodicStore {
     async fn append(&self, episode: Episode) -> Result<String, String> {
+        // 写互斥（io_lock 文档注释）：追加写与并发重写交错 = 新 episode
+        // 被旧快照重写抹掉。
+        let _io = self.io_lock.lock().await;
         // Ensure directory exists.
         fs::create_dir_all(&self.data_dir)
             .await
@@ -191,25 +227,17 @@ impl EpisodicStore for FileEpisodicStore {
     }
 
     async fn delete_session(&self, session_key: &str) -> Result<usize, String> {
-        let path = self.session_file(session_key);
-        if !path.exists() {
-            return Ok(0);
-        }
-
-        let data = fs::read_to_string(&path)
-            .await
-            .map_err(|e| format!("Failed to read session file: {e}"))?;
-
-        let count = data.lines().filter(|l| !l.trim().is_empty()).count();
-
-        fs::remove_file(&path)
-            .await
-            .map_err(|e| format!("Failed to delete session file: {e}"))?;
-
-        Ok(count)
+        // 写互斥（io_lock 文档注释）：外部入口加锁；cleanup / delete_by_id
+        // 的内部复用走 delete_session_inner（tokio Mutex 不可重入，已在
+        // 锁内的调用方再锁即死锁）。
+        let _io = self.io_lock.lock().await;
+        self.delete_session_inner(session_key).await
     }
 
     async fn delete_by_id(&self, id: &str) -> Result<bool, String> {
+        // 写互斥（io_lock 文档注释）：读快照 → 过滤 → 原子重写全程持锁，
+        // 并发同族调用交错 = 删除复活（旧快照重写回已删条目）。
+        let _io = self.io_lock.lock().await;
         let sessions = self.list_sessions().await?;
         for session_key in &sessions {
             let episodes = self.get_session(session_key).await?;
@@ -224,7 +252,8 @@ impl EpisodicStore for FileEpisodicStore {
             }
             if found {
                 if remaining.is_empty() {
-                    self.delete_session(session_key).await?;
+                    // 已持锁：走无锁内核（delete_session 外部入口会重入死锁）。
+                    self.delete_session_inner(session_key).await?;
                 } else {
                     let path = self.session_file(session_key);
                     let mut out = String::new();
@@ -304,6 +333,10 @@ impl EpisodicStore for FileEpisodicStore {
     }
 
     async fn cleanup(&self, older_than_days: usize) -> Result<usize, String> {
+        // 写互斥（io_lock 文档注释）：逐会话「读快照 → 过滤 → 重写」全程
+        // 持锁，与并发 append / delete_by_id 交错 = 新 episode 被旧快照
+        // 抹掉 / 已删条目复活。
+        let _io = self.io_lock.lock().await;
         // 上界钳制（R735）：usize→i64 回绕负值 = cutoff 落未来（全删），
         // 巨值 = Duration::days panic；单一真相源 time_bounds::MAX_AGE_DAYS。
         let cutoff = chrono::Local::now()
@@ -328,7 +361,8 @@ impl EpisodicStore for FileEpisodicStore {
                 total_removed += removed;
                 if remaining.is_empty() {
                     // Delete the whole session file
-                    self.delete_session(session_key).await?;
+                    // 已持锁：走无锁内核（delete_session 外部入口会重入死锁）。
+                    self.delete_session_inner(session_key).await?;
                 } else {
                     // Rewrite the session file with remaining episodes
                     let path = self.session_file(session_key);

@@ -571,10 +571,13 @@ fn test_load_persisted_sync_skips_blank_and_invalid_lines() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mixed.jsonl");
     let valid = make_entry("valid-1", "valid");
+    // 第二条有效行用不同 id——同 id 双行如今在加载面 keep-last 去重
+    //（BUG-20261130-070），本测试的意图是 blank/invalid 行跳过。
+    let valid2 = make_entry("valid-2", "valid too");
     let content = format!(
         "{}\n\nnot json\n{}\n",
         serde_json::to_string(&valid).unwrap(),
-        serde_json::to_string(&valid).unwrap()
+        serde_json::to_string(&valid2).unwrap()
     );
     std::fs::write(&path, content).unwrap();
 
@@ -809,4 +812,101 @@ fn query_with_threshold_recalls_docs_below_store_bar() {
         .unwrap();
     let ids: Vec<&str> = recall.entries.iter().map(|e| e.id.as_str()).collect();
     assert_eq!(ids, vec!["hi", "lo"], "0.35 阈值下 0.6 分的 lo 必须被召回");
+}
+
+// ============================================================
+// BUG-20261130-070 F1：store+persist 组合 / 加载同 id 去重自愈
+// ============================================================
+
+#[test]
+fn store_entry_persisted_writes_index_and_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sp.jsonl");
+    let cfg = make_store_config(&path.to_string_lossy());
+    let store = VectorStore::new_from_embed(stub_embed(), cfg);
+
+    store
+        .store_entry_persisted(&make_entry("sp-1", "alpha"))
+        .unwrap();
+    assert_eq!(store.len(), 1, "组合方法必须同时入索引");
+    let disk = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(disk.lines().count(), 1, "组合方法必须同时落盘一行");
+    assert!(disk.contains("sp-1"));
+}
+
+#[test]
+fn store_then_delete_other_keeps_single_line_on_disk() {
+    // 组合方法的排序契约：store_entry_persisted 的 append 在 docs.write()
+    // 临界区内，delete_entry 的全量重写与之互斥——先存 X 再删 Y 的序列
+    // 重放后盘上 X 恒一行，不出现「重写快照已含 X → append X 落在重写
+    // 之后」的双行形态（两步分离版的竞态残留形态）。
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("race.jsonl");
+    let cfg = make_store_config(&path.to_string_lossy());
+    let store = VectorStore::new_from_embed(stub_embed(), cfg);
+
+    store
+        .store_entry_persisted(&make_entry("race-x", "keep me"))
+        .unwrap();
+    store
+        .store_entry_persisted(&make_entry("race-y", "delete me"))
+        .unwrap();
+    assert!(store.delete_entry("race-y"));
+
+    let disk = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        disk.lines().filter(|l| l.contains("race-x")).count(),
+        1,
+        "X 在重写后必须恰好一行"
+    );
+    assert!(!disk.contains("race-y"));
+    assert_eq!(store.len(), 1);
+}
+
+#[test]
+fn load_dedupes_same_id_duplicates_keep_last() {
+    // 加载面自愈回归锁：修复前竞态残留的同 id 双行在 load_persisted_sync
+    // 逐行 push 下双份入索引、且此后每次重写都带着双份（永久自持）。
+    // 修复后 keep-last 折叠为一份，重写时被覆盖行从盘上消失。
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dup.jsonl");
+    let older = make_entry("dup-1", "older version");
+    let newer = make_entry("dup-1", "newer version");
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&older).unwrap(),
+            serde_json::to_string(&newer).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let cfg = make_store_config(&path.to_string_lossy());
+    // new_from_embed 构造即 auto-load（load_persisted_sync 单一实现，
+    // 去重在其中生效）——同 id 双行折叠为一份。
+    let store = VectorStore::new_from_embed(stub_embed(), cfg);
+
+    let listed = store.list_entries(&[], 0, 10);
+    assert_eq!(listed.total, 1, "同 id 双行必须折叠为一份");
+    assert_eq!(listed.entries[0].id, "dup-1");
+    assert_eq!(
+        listed.entries[0].content, "newer version",
+        "keep-last：后行覆盖前行"
+    );
+
+    // 自愈落盘：触发一次全量重写（存入+删除第三条）后，盘上 dup-1 只剩
+    // 一行且是 newer 内容。
+    store
+        .store_entry_persisted(&make_entry("third", "trigger rewrite"))
+        .unwrap();
+    assert!(store.delete_entry("third"));
+    let disk = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        disk.lines().filter(|l| l.contains("dup-1")).count(),
+        1,
+        "重写必须把被覆盖的旧行从盘上清掉（自愈）"
+    );
+    assert!(disk.contains("newer version"));
+    assert!(!disk.contains("older version"));
 }

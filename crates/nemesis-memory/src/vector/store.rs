@@ -211,6 +211,34 @@ impl VectorStore {
         Ok(())
     }
 
+    /// 存入并持久化（原子组合）：内存 push 与磁盘 append 在同一个
+    /// `docs.write()` 临界区内完成。
+    ///
+    /// 此前 manager 侧「[`Self::store_entry`] →
+    /// [`Self::persist_entry_sync`]」两步之间无锁，与
+    /// `delete_entry` / `patch_entry_fields` 的持锁全量重写交错时：
+    /// push X（X 已入内存索引）→ 重写（快照已含 X，整文件重写落 X）
+    /// → append X → 同 id 在 JSONL 落双行；`load_persisted_sync` 逐行
+    /// push 无去重，双份入索引且此后每次重写都带着双份——永久自持
+    /// （BUG-20261130-070）。组合后与重写天然互斥：重写要么在 push 前
+    ///（快照无 X，append 照常补一行），要么在临界区结束之后（快照已含
+    /// X，不再有本条目的 append）。
+    ///
+    /// embed 推理仍在锁外（与 `store_entry` 同一守卫纪律）；append
+    /// 的同步磁盘 IO 在写守卫内，与 `rewrite_persist_file` 在
+    /// `delete_entry` 写守卫内的既有形态一致（单行 append，阻塞窗口远
+    /// 小于全量重写）。
+    pub fn store_entry_persisted(&self, entry: &VectorEntry) -> Result<(), String> {
+        let embedding = (self.embed)(&entry.content)?;
+        let doc = IndexedDoc {
+            entry: entry.clone(),
+            embedding,
+        };
+        let mut docs = self.docs.write();
+        docs.push(doc);
+        Self::persist_entry_sync_inner(&self.persist_path, entry)
+    }
+
     /// Query the vector store for similar entries.
     /// Clone the embedding handle out: lets callers run inference
     /// WITHOUT holding the store's RwLock across the (slow) embed call.
@@ -514,32 +542,63 @@ impl VectorStore {
             e.to_string()
         })?;
 
-        for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
+        // 同 id 去重（keep-last，append 日志语义 = 后行覆盖前行）：历史
+        // 竞态残留的同 id 双行（BUG-20261130-070 修复前写入的盘上存量）
+        // 在加载面自愈——被覆盖行不再入索引，也不进留档，下次重写自然
+        // 从盘上消失；否则双份入索引（memory_search 同一条记忆返回两次）
+        // 且每次重写都带着双份，永久自持。解析失败行无 id 可比对，照旧
+        // 全量留档（宁多勿丢）。
+        let lines: Vec<&str> = content
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let mut last_by_id: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut parsed: Vec<Option<VectorEntry>> = Vec::with_capacity(lines.len());
+        for line in &lines {
             match serde_json::from_str::<VectorEntry>(line) {
                 Ok(entry) => {
-                    if let Err(e) = self.store_entry(&entry) {
-                        tracing::warn!(
-                            error = %e,
-                            id = %entry.id,
-                            path = %self.persist_path.display(),
-                            "[VectorStore] entry skipped at load (kept on disk): embed failed"
-                        );
-                        self.unloaded_raw_lines.write().push(line.to_string());
-                    }
+                    // 后行覆盖前行：记录最后出现位置即可，被覆盖位置在
+                    // 下一段循环里按 idx 比对淘汰。
+                    last_by_id.insert(entry.id.clone(), parsed.len());
+                    parsed.push(Some(entry));
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        path = %self.persist_path.display(),
-                        "[VectorStore] unparsable line kept on disk at load"
-                    );
-                    self.unloaded_raw_lines.write().push(line.to_string());
-                }
+                Err(_) => parsed.push(None),
             }
+        }
+
+        let mut duplicate_lines = 0usize;
+        for (idx, entry) in parsed.into_iter().enumerate() {
+            let Some(entry) = entry else {
+                tracing::warn!(
+                    path = %self.persist_path.display(),
+                    "[VectorStore] unparsable line kept on disk at load"
+                );
+                self.unloaded_raw_lines.write().push(lines[idx].to_string());
+                continue;
+            };
+            if last_by_id.get(&entry.id) != Some(&idx) {
+                duplicate_lines += 1;
+                continue;
+            }
+            if let Err(e) = self.store_entry(&entry) {
+                tracing::warn!(
+                    error = %e,
+                    id = %entry.id,
+                    path = %self.persist_path.display(),
+                    "[VectorStore] entry skipped at load (kept on disk): embed failed"
+                );
+                self.unloaded_raw_lines.write().push(lines[idx].to_string());
+            }
+        }
+        if duplicate_lines > 0 {
+            tracing::warn!(
+                path = %self.persist_path.display(),
+                duplicates = duplicate_lines,
+                "[VectorStore] deduped same-id duplicate lines at load \
+                 (legacy race residue; kept last occurrence)"
+            );
         }
 
         Ok(())
