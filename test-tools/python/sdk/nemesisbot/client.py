@@ -283,9 +283,20 @@ class NemesisBot:
                 "data": {"content": prompt},
             }
             await ws.send(json.dumps(send_frame))
+            # BUG-20261129-041：timeout 是「等到助手回复」的整轮上限，不是
+            # 单帧不活跃窗口。gateway 会向 /ws 连接推 tool_event / chat_dirty
+            # 等 push 帧（M1a 事件基建向全部活房间扇出）——逐帧重置计时会让
+            # 长任务（每帧间隔 < timeout、总时长 > timeout）永远等不到超时。
+            # 整轮 deadline：每帧只等剩余时间，到点诚实超时。
+            deadline = asyncio.get_running_loop().time() + timeout
             while True:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise NemesisBotError(
+                        f"no assistant reply within {timeout}s"
+                    )
                 try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
+                    raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
                 except asyncio.TimeoutError:
                     raise NemesisBotError(
                         f"no assistant reply within {timeout}s"
