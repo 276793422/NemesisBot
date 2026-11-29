@@ -508,9 +508,9 @@ pub fn build_agent_loop_from_spec(
         agent_loop.add_tool_hook(Arc::new(
             nemesis_agent::discipline::DisciplineGateHook::new(discipline_state.clone()),
         ));
-        agent_loop.add_lifecycle_hook(Arc::new(
-            nemesis_agent::discipline::DisciplineFalsificationHook::new(discipline_state.clone()),
-        ));
+        // 证伪 hook 装配单一真相源（BUG-20261107-001 横扫补齐后收口；
+        // 项目会话不是安全旁路）。
+        super::attach_discipline_falsification_hook(&agent_loop, &discipline_state, shared);
         agent_loop.set_discipline(discipline_state);
     }
     // Class A 根修：安全 8 层管线与 gateway 同源是硬约束
