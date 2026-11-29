@@ -352,7 +352,11 @@ describe('setupSkinProjection 装配', () => {
 
   it('会话分组：今天/昨天/7天内/更早 + relTime 四档 + 标题三级回退 + active 随路由', async () => {
     const today = startOfToday()
-    const tJust = Date.now() - 30000
+    // BUG-20261129-024：tJust 原为裸 Date.now()-30000——午夜后 30s 窗口内
+    // 该值落回前一日历日，被 groupSessions 的本地零点阈值（t >= startOfToday）
+    // 踢出「今天」组，组空即被 filter 剔除，四组变三组（CI 00:00:19Z 起跑实锤）。
+    // clamp 到同一枚 today 零点：任意墙钟时刻都保证落「今天」且 relTime 仍「刚刚」。
+    const tJust = Math.max(Date.now() - 30000, today)
     const tYesterday = today - 3600000
     const tWeek = today - 3 * DAY
     const tOld = today - 40 * DAY
