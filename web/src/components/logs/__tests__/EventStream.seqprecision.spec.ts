@@ -164,4 +164,24 @@ describe('EventStream seq 跨语言精度（BUG-20261129-039）', () => {
 
     wrapper.unmount()
   })
+
+  it('前导零归一：同值异形视为同一 seq，cmpSeq 无前导零前提由入口守卫（BUG-20261129-040）', async () => {
+    // 修复前 normalizeSeq 放行 "0077" 原样（4 位）→ maxSeqSeen="0077"；
+    // 后续真实 seq "78"（2 位、数值 78>77）被 cmpSeq 位数优先误判为旧帧
+    // 丢弃——前导零输入直接打破比较器前提。修复后入口归一 "0077"→"77"，
+    // "78" 正常放行；且 "007" 与 "7" 归一后同串，同值异形去重成立。
+    historyPages = [[strEntry('0077', 'old-padded')]]
+    const wrapper = mount(EventStream)
+    await flushPromises()
+    expect((wrapper.vm as any).entries.length).toBe(1)
+
+    fire('log', strEntry('0077', 'replay-same-value-different-form')) // 同值异形 → 去重
+    fire('log', strEntry('78', 'live-next')) // 数值 78 > 77 → 必须接受（修复前被误丢）
+    await flushPromises()
+    const entries = (wrapper.vm as any).entries
+    expect(entries.length).toBe(2)
+    expect(entries[1].message).toBe('live-next')
+
+    wrapper.unmount()
+  })
 })

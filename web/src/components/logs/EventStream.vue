@@ -137,7 +137,10 @@ function normalizeSource(src: unknown): LogSource {
 // （稳态恒被去重闸丢弃）。
 function normalizeSeq(v: unknown): string | null {
   if (typeof v === 'number' && Number.isInteger(v) && v >= 0) return String(v)
-  if (typeof v === 'string' && /^\d+$/.test(v)) return v
+  // 字符串分支归一前导零（"007"→"7"、"000"→"0"）：cmpSeq 的「位数多者大」
+  // 只对无前导零数字串成立，入口不归一会让前导零输入打破比较器前提
+  // （"0077" 被误判大于 "78"）并让同值异形（"007" vs "7"）漏过去重。
+  if (typeof v === 'string' && /^\d+$/.test(v)) return v.replace(/^0+(?=\d)/, '')
   return null
 }
 
