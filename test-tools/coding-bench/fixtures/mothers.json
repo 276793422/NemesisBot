@@ -37,8 +37,8 @@
       "pin": "091fb72c5e9cd1f06f4d3df1315ed7011a201084",
       "fix_target": "68c127e52156690d061b54e2ccb25a58bc46c6de",
       "patch": "patches/B-UNISEG.patch",
-      "tree_sha256": "fbc27ec525929f4bb29fc6ee43c1bd3b32a4afb59f542f2403a0668dcd7cf004",
-      "note": "任务：空句子 split_sentence_boundaries size_hint"
+      "tree_sha256": "c058a8f319506d0d48fdec20eedddebd0dfb2f600860c89fc64950a599d744ed",
+      "note": "任务：空句子 split_sentence_boundaries size_hint。指纹 2026-11-29 随 add -A -f 快照完整性修复重算（旧值 fbc27ec5… 是上游 .gitignore 挡掉 benches/texts/*.txt 9 个测试数据文件的丢失形态；-f 形态复现 pin 完整 tracked 集）"
     },
     "B-UUIDV7": {
       "source": "github",
@@ -62,15 +62,15 @@
       "source": "main-repo",
       "pin": "4ba2efc241bae6334c5552c50c32bbee09925895",
       "patch": null,
-      "tree_sha256": "75962a9f1b9c77a0e60d305e3eab4ee3a558fc376fd99ba71569a9ff897c6d0f",
-      "note": "本仓修复前一版快照（git archive 物化）；CODE-FSTREE / CODE-MEMFORGET / CODE-W6GATE / CODE-W7SOCKET 用"
+      "tree_sha256": "4b999057ce232af42d1efb9540c5e8bee3f219e0a8964043758f71c0badc0b03",
+      "note": "本仓修复前一版快照（git archive 物化）；CODE-FSTREE / CODE-MEMFORGET / CODE-W6GATE / CODE-W7SOCKET 用。指纹 2026-11-29 随 add -A -f 快照完整性修复重算（旧值 75962a9f… 是丢 11 个 tracked-yet-ignored resource PNG 的缺损形态；-f 形态复现 pin 完整 tracked 集）"
     },
     "pathC": {
       "source": "main-repo",
       "pin": "b9141580402a649968be95db8a48a79e4862a242",
       "patch": null,
-      "tree_sha256": "9b6fef0654c16f3f0d3f6fd27cc351360c26bc256ed70faccc221e17b17cf38f",
-      "note": "本仓修复后基线快照（git archive 物化）；CODE-CKPTGC / CODE-FEATCFG / CODE-UIALIGN / CODE-UITHEME / CODE-USAGECSV / CODE-WHOOKFAIL 用"
+      "tree_sha256": "680a2f867ccc60583af0ef96ddbc9a8a0cf2621db140fd4eec044d687fddd1e0",
+      "note": "本仓修复后基线快照（git archive 物化）；CODE-CKPTGC / CODE-FEATCFG / CODE-UIALIGN / CODE-UITHEME / CODE-USAGECSV / CODE-WHOOKFAIL 用。指纹 2026-11-29 随 add -A -f 快照完整性修复重算（旧值 9b6fef06… 是丢 11 个 tracked-yet-ignored resource PNG 的缺损形态；-f 形态复现 pin 完整 tracked 集）"
     }
   },
   "task_to_mother": {

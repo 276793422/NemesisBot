@@ -87,7 +87,11 @@ foreach ($prop in $spec.mothers.PSObject.Properties) {
         } else {
             git -C $dest init -q -b main
         }
-        git -C $dest add -A
+        # -f is load-bearing (see coding-bench/scripts/New-Fixture.ps1): tracked-
+        # yet-gitignored source files (e.g. /test-tools/resource PNGs) match the
+        # copied .gitignore in the fresh dest and bare `add -A` silently drops
+        # them from the mother snapshot — completeness over ignore-policy echo.
+        git -C $dest add -A -f
         git -C $dest -c user.name=fixture -c user.email=fixture@local commit -qm "fixture $name @ $($m.pin)"
         $fp = Get-TreeFingerprint $dest
         if ($fp -ne $m.tree_sha256) { throw "fingerprint mismatch after materialization: got $fp want $($m.tree_sha256)" }
