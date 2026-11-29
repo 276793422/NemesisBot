@@ -235,8 +235,19 @@ impl Transport for HttpTransport {
             .unwrap_or("")
             .to_lowercase();
 
-        // 202 Accepted — typical for notifications.
+        // 202 Accepted — MCP Streamable HTTP 规范保留给通知（无 id 请求）：
+        // server 收下消息且**永不会回响应**。带 id 请求收到 202 = 规范违例
+        // ——合成空成功会静默吞掉调用（tools/call → 空 CallToolResult 且
+        // is_error=false 直喂模型；BUG-20261118-163 已在 client 解析层封住
+        // 同形态静默空表，本臂是 transport 层的同纪律收口）。
         if status.as_u16() == 202 {
+            if request.id.is_some() {
+                return Err(TransportError::send_failed(format!(
+                    "MCP protocol violation: HTTP 202 for id-bearing request '{}' \
+                     (202 is reserved for notifications; no response will arrive)",
+                    request.method
+                )));
+            }
             let id = request.id.clone().unwrap_or(serde_json::Value::Null);
             return Ok(TransportResponse {
                 jsonrpc: "2.0".to_string(),
@@ -280,6 +291,16 @@ impl Transport for HttpTransport {
             let body = capped_response_body(response).await?;
             let trimmed = body.trim();
             if trimmed.is_empty() {
+                // 同 202 臂：空体成功只对通知（无 id）可容忍（部分 server
+                // 对通知回 200 空体而非 202）；带 id 请求 200 却不带
+                // JSON-RPC 响应 = 规范违例——合成空成功静默吞调用。
+                if request.id.is_some() {
+                    return Err(TransportError::send_failed(format!(
+                        "MCP protocol violation: empty response body for id-bearing \
+                         request '{}' (HTTP 200 must carry a JSON-RPC response)",
+                        request.method
+                    )));
+                }
                 let id = request.id.clone().unwrap_or(serde_json::Value::Null);
                 return Ok(TransportResponse {
                     jsonrpc: "2.0".to_string(),
