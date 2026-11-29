@@ -1639,7 +1639,10 @@ pub(super) fn memory_manager_for_data_dir(
 /// rpc_cache / spill 三条 TTL 循环进程内永久停摆。naive 墙钟差天然免疫：
 /// 跳变夜墙钟差比真实时长短 1h，睡完恰好落在跳变后第一个有效时刻
 /// （01:00）；回拨夜会早醒一次（幂等清理，无害）。
-pub(super) fn secs_until_next_local_midnight<Tz: chrono::TimeZone>(
+///
+/// `pub(crate)`：`cluster_service::spawn_results_midnight_sweeper`
+/// （rpc_cache/results 运行期午夜清扫，BUG-20261129-025）同源消费。
+pub(crate) fn secs_until_next_local_midnight<Tz: chrono::TimeZone>(
     now: chrono::DateTime<Tz>,
 ) -> u64 {
     let tomorrow_midnight = now
