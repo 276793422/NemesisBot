@@ -190,22 +190,36 @@ fn write_home_config(dir: &std::path::Path, body: &str) {
 }
 
 #[test]
-fn read_executor_strict_defaults_false_and_reads_true() {
+fn read_executor_strict_intent_table() {
     let dir = tempfile::tempdir().expect("tempdir");
-    // 无 config.json → false（fail-open 现状）
-    assert!(!read_executor_strict(dir.path()));
-    // 缺 executor 段 / 缺 strict 键 → false
+    // 无 config.json → None（意图不可证实；生产链上 executor 必由已读
+    // config 的 gateway spawn，文件在 engage 时刻缺席 = 异常事件，保守处理）
+    assert_eq!(read_executor_strict(dir.path()), None);
+    // 缺 executor 段 / 缺 strict 键 → Some(false)（显式缺省档）
     write_home_config(dir.path(), r#"{ "executor": { "sandbox": true } }"#);
-    assert!(!read_executor_strict(dir.path()));
-    // 显式 true → true
+    assert_eq!(read_executor_strict(dir.path()), Some(false));
+    // 显式 true → Some(true)
     write_home_config(
         dir.path(),
         r#"{ "executor": { "enabled": true, "sandbox": true, "strict": true } }"#,
     );
-    assert!(read_executor_strict(dir.path()));
-    // 损坏 JSON → false（不 panic）
+    assert_eq!(read_executor_strict(dir.path()), Some(true));
+    // 显式 false → Some(false)
+    write_home_config(
+        dir.path(),
+        r#"{ "executor": { "enabled": true, "sandbox": true, "strict": false } }"#,
+    );
+    assert_eq!(read_executor_strict(dir.path()), Some(false));
+    // strict 键类型非法（非 bool）→ None（意图不可证实，不猜）
+    write_home_config(
+        dir.path(),
+        r#"{ "executor": { "enabled": true, "sandbox": true, "strict": "yes" } }"#,
+    );
+    assert_eq!(read_executor_strict(dir.path()), None);
+    // 损坏 JSON → None（不 panic；BUG-20261129-026 之前回落 false =
+    // fail-open 继续降级，已根修为意图未知 → 调用方保守拒绝）
     write_home_config(dir.path(), "{ not json");
-    assert!(!read_executor_strict(dir.path()));
+    assert_eq!(read_executor_strict(dir.path()), None);
 }
 
 /// 逐后端探测： 起 Windows 列 acl 档（feature 裁掉时如实 Unavailable，
@@ -616,6 +630,6 @@ fn read_executor_allow_network_decision_table() {
         r#"{"executor":{"allow_network":true,"strict":false}}"#,
     )
     .unwrap();
-    assert!(!read_executor_strict(home));
+    assert_eq!(read_executor_strict(home), Some(false));
     assert!(read_executor_allow_network(home));
 }

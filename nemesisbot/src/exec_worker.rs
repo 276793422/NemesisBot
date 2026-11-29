@@ -399,12 +399,15 @@ mod userland {
 
     /// 沙盒介入点（executor 专用线程上调用）。默认降级语义 = warn + 无盒
     /// 继续、永不因沙盒失败而 Err（验收「Landlock 不可用降级无盒+warn
-    /// 不崩」）。Err 出口有二：
+    /// 不崩」）。Err 出口有三：
     /// 1. re-exec 的进程层失败（spawn 不起来 = 代理模式根本没法跑）；
     /// 2. ** 严格模式**（`executor.strict=true`）：无可用后端 / 自装失败
     ///    时改判为 Err（fail-closed 拒绝）——gateway 侧闸门已在 spawn 前拒
     ///    绝过一遍，这里是子进程侧的第二道防线（防两边探测结果分叉，如
     ///    bwrap 在闸门过后、子进程启动前的窗口里被卸载）。
+    /// 3. **意图不可证实**（BUG-20261129-026）：config.json 读失败/损坏，
+    ///    `executor.strict` 无法证实时同样拒绝（fail-closed）——读失败
+    ///    不得回落 false 继续降级（034/019 裁纪律）。
     ///    注意 **Partial 强制不算失败**（规则已装、有能力缺口如 landlock 不
     ///    覆盖网络）——严格模式保证「有盒」，不保证「盒无能力缺口」，缺口
     ///    照旧 warn + 状态页如实展示。
@@ -418,7 +421,12 @@ mod userland {
     /// （用户视角围栏明明活着）。backend="acl" 显式选装的叠加层（SelfApply）
     /// 不受影响——那是另一条 arm，其 strict fail-closed 语义保留。
     pub fn engage(workspace: &str, home: Option<&Path>, spawn_fenced: bool) -> Result<Outcome> {
-        let strict = home.map(backend::read_executor_strict).unwrap_or(false);
+        // strict 裁决面（BUG-20261129-026）：`Some(Some(true))` = 显式
+        // strict；`Some(Some(false))` = 显式 off / 键缺席（默认档）；
+        // `Some(None)` = config 读失败/损坏——意图不可证实，按保守拒绝；
+        // 外层 `None` = 无 home（无 config 面，测试/裸构造）——维持 lenient
+        // 默认（字节不变）。
+        let strict = home.map(backend::read_executor_strict);
         // 先读网络要求再选后端——禁网 + bwrap 可用 → 选
         // bwrap（unshare-net 真禁网）；landlock 仅在允许网络或无 bwrap 时
         // 上岗（降级时 apply_to_self 的 gaps 仍诚实标注网络缺口）。
@@ -464,8 +472,28 @@ mod userland {
                     );
                     return Ok(Outcome::Continue);
                 }
-                if strict {
+                if strict == Some(Some(true)) {
                     let reason = "no userland sandbox backend is available on this system";
+                    sandbox_denial::record(
+                        "none",
+                        "sandbox_engage_refused",
+                        workspace,
+                        reason,
+                        true,
+                        workspace,
+                    );
+                    anyhow::bail!(
+                        "strict mode (fail-closed): executor.sandbox is on but {} — \
+                         refusing to run unsandboxed",
+                        reason
+                    );
+                }
+                if strict == Some(None) {
+                    // BUG-20261129-026：config 读失败/损坏 = strict 意图不可
+                    // 证实——按保守拒绝（fail-closed），不回落 false 继续
+                    // 降级（034/019 裁纪律：读失败不得回落默认值继续降级）。
+                    let reason = "executor.strict intent cannot be verified (config.json \
+                                  unreadable or corrupt)";
                     sandbox_denial::record(
                         "none",
                         "sandbox_engage_refused",
@@ -509,7 +537,17 @@ mod userland {
                         )
                     }
                     Err(err) => {
-                        if strict {
+                        // BUG-20261129-026：`Some(None)`（config 读失败/损坏，
+                        // strict 意图不可证实）与 `Some(Some(true))` 同向保守
+                        // 拒绝；`Some(Some(false))` / `None`（无 config 面）
+                        // 维持既有 lenient（字节不变）。
+                        if strict == Some(Some(false)) || strict.is_none() {
+                            tracing::warn!(
+                                "[executor] userland sandbox '{}' apply failed: {err} — \
+                                 running unsandboxed",
+                                backend.name()
+                            );
+                        } else {
                             sandbox_denial::record(
                                 backend.name(),
                                 "sandbox_engage_refused",
@@ -518,17 +556,21 @@ mod userland {
                                 true,
                                 workspace,
                             );
+                            if strict == Some(None) {
+                                anyhow::bail!(
+                                    "strict mode (fail-closed): executor.strict intent \
+                                     cannot be verified (config.json unreadable or corrupt); \
+                                     userland sandbox '{}' apply failed: {err} — refusing \
+                                     to run unsandboxed",
+                                    backend.name()
+                                );
+                            }
                             anyhow::bail!(
                                 "strict mode (fail-closed): userland sandbox '{}' apply \
                                  failed: {err} — refusing to run unsandboxed",
                                 backend.name()
                             );
                         }
-                        tracing::warn!(
-                            "[executor] userland sandbox '{}' apply failed: {err} — running \
-                             unsandboxed",
-                            backend.name()
-                        );
                     }
                 }
                 Ok(Outcome::Continue)
