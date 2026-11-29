@@ -276,7 +276,9 @@ fn cmd_show(dir: &Path, id: &str) -> Result<()> {
         "  预算:       turns {}/{} · wall_clock {}/{}s · tokens {}/{}",
         st.spent.turns,
         st.budget.max_turns_total,
-        st.spent.wall_clock_secs,
+        // 墙钟已耗现算（BUG-20261129-032：旧 spent.wall_clock_secs 零写入
+        // 点恒 0 谎报；换算单一真相源在 nemesis-loop）。
+        nemesis_loop::wall_clock_elapsed_secs(st.started_at_ms, now_ms()),
         st.budget.wall_clock_budget_secs,
         st.spent.tokens,
         st.budget.max_tokens

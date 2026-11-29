@@ -40,8 +40,8 @@ mod wake_tests;
 
 pub use resources::DurableLoopsResourceProvider;
 pub use state::{
-    cap_text, LoopBudget, LoopSpent, LoopState, LoopStatus, ProgressEntry, MAX_TEXT_CHARS,
-    PROGRESS_LOG_CAP,
+    cap_text, wall_clock_elapsed_secs, LoopBudget, LoopSpent, LoopState, LoopStatus, ProgressEntry,
+    MAX_TEXT_CHARS, PROGRESS_LOG_CAP,
 };
 pub use store::{
     alloc_id, create_loop, list_loops, load_loop, loops_dir, remove_loop, save_loop, update_loop,

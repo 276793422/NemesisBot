@@ -6,7 +6,7 @@
 //! goals gate 评估材料封顶同族口径。消费侧（唤醒消息对存量超长文件的
 //! 兜底）见 wake_tests。
 
-use crate::state::LoopState;
+use crate::state::{wall_clock_elapsed_secs, LoopState};
 
 // 预期封顶值（字面量钉死契约值；实现侧常量漂移会被这里抓住）。
 const EXPECTED_CAP: usize = 4000;
@@ -62,4 +62,22 @@ fn short_texts_pass_through() {
     let mut st = st;
     st.push_progress(1, "完成一步");
     assert_eq!(st.progress_log[0].text, "完成一步");
+}
+
+// ── 墙钟已耗换算（BUG-20261129-032 单一真相源）────────────────────
+
+#[test]
+fn wall_clock_elapsed_secs_positive_with_second_floor() {
+    // 毫秒截到秒：99999ms = 99s，100000ms = 100s（预算闸 >= 判定同口径）。
+    assert_eq!(wall_clock_elapsed_secs(0, 99_999), 99);
+    assert_eq!(wall_clock_elapsed_secs(0, 100_000), 100);
+    assert_eq!(wall_clock_elapsed_secs(1_000, 6_500), 5);
+}
+
+#[test]
+fn wall_clock_elapsed_secs_clamps_clock_skew() {
+    // 时钟倒挂（now < started）钳 0：与 budget_exhausted 既有 max(0) 语义
+    // 一致，不得负数回绕成巨值把预算闸误触。
+    assert_eq!(wall_clock_elapsed_secs(10_000, 9_999), 0);
+    assert_eq!(wall_clock_elapsed_secs(5_000, 5_000), 0);
 }

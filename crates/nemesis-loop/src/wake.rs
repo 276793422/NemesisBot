@@ -4,7 +4,7 @@
 //! （Wake / Park / None）。宿主（gateway 驱动器）消费返回值执行注入与
 //! 落盘——本模块零 IO，全可单测。
 
-use crate::state::{cap_text, LoopState, LoopStatus};
+use crate::state::{cap_text, wall_clock_elapsed_secs, LoopState, LoopStatus};
 
 /// 唤醒消息标记（注入内容前缀——脚本模型/测试按此识别唤醒轮）。
 pub const WAKE_MARKER: &str = "[循环:";
@@ -17,11 +17,10 @@ pub fn budget_exhausted(st: &LoopState, now_ms: i64) -> Option<&'static str> {
     if b.max_turns_total > 0 && st.spent.turns >= b.max_turns_total {
         return Some("max_turns_total");
     }
-    if b.wall_clock_budget_secs > 0 {
-        let elapsed = ((now_ms - st.started_at_ms).max(0) / 1000) as u64;
-        if elapsed >= b.wall_clock_budget_secs {
-            return Some("wall_clock_budget_secs");
-        }
+    if b.wall_clock_budget_secs > 0
+        && wall_clock_elapsed_secs(st.started_at_ms, now_ms) >= b.wall_clock_budget_secs
+    {
+        return Some("wall_clock_budget_secs");
     }
     if b.max_tokens > 0 && st.spent.tokens >= b.max_tokens {
         return Some("max_tokens");

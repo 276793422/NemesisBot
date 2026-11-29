@@ -81,9 +81,18 @@ pub struct LoopSpent {
     #[serde(default)]
     pub turns: u64,
     #[serde(default)]
-    pub wall_clock_secs: u64,
-    #[serde(default)]
     pub tokens: u64,
+}
+
+/// 墙钟已耗秒（`started_at_ms` 起算，跨重启；时钟倒挂钳 0）。换算的
+/// **单一真相源**：预算闸（[`crate::wake::budget_exhausted`]）与全部展示
+/// 面（CLI `loop show` / WSAPI `loops.list`·`get` / `loop_status` 工具）
+/// 同源消费。墙钟是时间的派生物不是事件累计物——[`LoopSpent`] 不落盘
+/// 此值（旧状态文件遗留的同名字段反序列化时忽略，落盘恒无此键；此前
+/// 存在的 `spent.wall_clock_secs` 字段零写入点却四处展示恒 0，是账面
+/// 谎报，BUG-20261129-032 删除，展示面改为本函数现算）。
+pub fn wall_clock_elapsed_secs(started_at_ms: i64, now_ms: i64) -> u64 {
+    ((now_ms - started_at_ms).max(0) / 1000) as u64
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

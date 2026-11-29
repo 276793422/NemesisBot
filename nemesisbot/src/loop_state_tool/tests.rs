@@ -185,6 +185,36 @@ async fn status_view_read_only_with_progress_tail() {
 }
 
 #[tokio::test]
+async fn status_reports_live_wall_clock_spent() {
+    // BUG-20261129-032 回归锁：spent.wall_clock_secs 旧字段零写入点恒 0
+    // （假账——agent 会拿 0/N 误判预算余量）；修复后 loop_status 按
+    // started_at 现算回真实已耗秒。
+    let dir = tempfile::tempdir().unwrap();
+    let loops = dir.path().join("loops");
+    std::fs::create_dir_all(&loops).unwrap();
+    let mut st = LoopState::new(
+        "L1".to_string(),
+        "把仓库 issue 清零".to_string(),
+        SESSION_KEY.to_string(),
+        now_ms() - 125_000, // 创建于 125s 前
+    );
+    st.budget.wall_clock_budget_secs = 600;
+    save_loop(&loops, &st).unwrap();
+    let out = LoopStatusTool::new(loops.clone())
+        .execute("{}", &ctx())
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let wc = v["spent"]["wall_clock_secs"].as_u64().unwrap();
+    assert!(
+        (125..=132).contains(&wc),
+        "wall_clock_secs 应现算 ≈125s（慢机容差 +7s），got {wc}"
+    );
+    assert_eq!(v["spent"]["turns"].as_u64(), Some(0));
+    assert_eq!(v["budget"]["wall_clock_budget_secs"].as_u64(), Some(600));
+}
+
+#[tokio::test]
 async fn finish_requires_summary_then_terminal_idempotent() {
     let dir = tempfile::tempdir().unwrap();
     let loops = dir.path().join("loops");
