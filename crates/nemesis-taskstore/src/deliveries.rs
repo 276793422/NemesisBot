@@ -457,6 +457,10 @@ impl TaskDb {
     /// 落账原子化——状态与 PR 留痕要么同落要么都不落，杜绝「状态已
     /// published 而 payload 无 pr_number」的半行账让重试误判）。事务语义同
     /// `merge_delivery_payload`（Immediate 写锁前置）。幂等键不存在 = `Err`。
+    /// UPDATE 未命中（状态已滑出可发布射程——preflight 后到达的 rejected/
+    /// 上轮已落账的 published）= `Err` 诚实体面失败，不回 Ok 假成功
+    /// （唯一生产调用方 publish::finish_published 拿 Err 上抛，重试链由
+    /// preflight 的 already-published / rejected 短路收敛，不重复建条目）。
     #[cfg(feature = "sqlite")]
     pub fn mark_delivery_published_with_payload(
         &self,
@@ -467,11 +471,11 @@ impl TaskDb {
             let tx = conn
                 .unchecked_transaction()
                 .map_err(|e| format!("tasks.db mark delivery published begin failed: {e}"))?;
-            let payload_str: String = tx
+            let (payload_str, status): (String, String) = tx
                 .query_row(
-                    "SELECT payload FROM deliveries WHERE idempotency_key = ?1",
+                    "SELECT payload, status FROM deliveries WHERE idempotency_key = ?1",
                     params![idempotency_key],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
                 .map_err(|e| format!("tasks.db read delivery failed: {e}"))?
@@ -483,14 +487,26 @@ impl TaskDb {
                     obj.insert(k.clone(), v.clone());
                 }
             }
-            tx.execute(
-                "UPDATE deliveries SET payload = ?2, status = 'published', confirmed_at = \
-                 COALESCE(confirmed_at, ?3) \
-                 WHERE idempotency_key = ?1 \
-                 AND status IN ('recorded', 'delivered', 'confirmed')",
-                params![idempotency_key, payload.to_string(), now_rfc3339()],
-            )
-            .map_err(|e| format!("tasks.db mark delivery published failed: {e}"))?;
+            let n = tx
+                .execute(
+                    "UPDATE deliveries SET payload = ?2, status = 'published', confirmed_at = \
+                     COALESCE(confirmed_at, ?3) \
+                     WHERE idempotency_key = ?1 \
+                     AND status IN ('recorded', 'delivered', 'confirmed')",
+                    params![idempotency_key, payload.to_string(), now_rfc3339()],
+                )
+                .map_err(|e| format!("tasks.db mark delivery published failed: {e}"))?;
+            // UPDATE 零命中 = 读取时已在不可发布终态（IMMEDIATE 写锁下
+            // 读与写之间无并发插入，不存在竞态误判）。提前 Err：tx Drop
+            // 自动回滚（仅读无写，无损）。
+            if n == 0 {
+                return Err(match status.as_str() {
+                    "published" => format!(
+                        "delivery {idempotency_key} already published (replay: refetch via preflight)"
+                    ),
+                    other => format!("delivery {idempotency_key} not publishable (status={other})"),
+                });
+            }
             tx.commit()
                 .map_err(|e| format!("tasks.db mark delivery published commit failed: {e}"))?;
             Ok(payload)
