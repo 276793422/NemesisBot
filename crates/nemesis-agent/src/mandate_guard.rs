@@ -39,6 +39,16 @@ pub fn now_unix() -> u64 {
     chrono::Utc::now().timestamp().max(0) as u64
 }
 
+/// session 用量聚合 → mandate token 预算口径：**input+output 合计**（负值
+/// 钳 0、saturating 防 i64 相加溢出）。与 token_budget seed / durable loop
+/// 基线 / usage_budget_guard 家族同口径；接线器官（loop 侧）以此为单一
+/// 真相源。
+pub(crate) fn mandate_tokens_from_agg(agg: &nemesis_data::SessionUsageAgg) -> u64 {
+    agg.input_tokens
+        .max(0)
+        .saturating_add(agg.output_tokens.max(0)) as u64
+}
+
 /// 执行面守卫（B 端验签产物的运行期限定器）。授权面字段只读；计数器与
 /// 违规记录是运行时状态（AtomicU64 / Mutex）。
 #[derive(Debug)]
