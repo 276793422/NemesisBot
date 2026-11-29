@@ -31,7 +31,6 @@ colored = "2.2"
 
 # Error handling
 anyhow = { workspace = true }
-thiserror = { workspace = true }
 
 # Command line parsing
 clap = { workspace = true }

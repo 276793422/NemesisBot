@@ -11,7 +11,6 @@ edition.workspace = true
 security = ["dep:nemesis-security", "nemesis-security/security"]
 
 [dependencies]
-nemesis-types = { workspace = true }
 nemesis-prompts = { workspace = true }
 nemesis-providers = { workspace = true }
 nemesis-tools = { workspace = true }
