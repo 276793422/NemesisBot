@@ -1002,6 +1002,7 @@ mod loop_e2e {
             None,
             None,
             None,
+            None,
         )
         .await;
 
@@ -1839,6 +1840,35 @@ mod swarm_g4 {
             .join("logs")
             .join("cluster_logs")
             .join("node-master");
+        // 00.request.md 落盘等待（BUG-20261129-049 套件扩容暴露的竞态闸根
+        // 修）：observer 事件经 nemesis-observer Emit **逐事件 tokio::spawn**
+        // 派发，并行负载下 ConversationEnd（trace 关闭）的处理可能先于
+        // LLMRequest（写 00.request.md）——「active 清零」不蕴含文件已落盘。
+        // 必须按文件就绪等待，之后的即时断言才成立。
+        g4_wait_until(10_000, || {
+            std::fs::read_dir(&device_dir)
+                .ok()
+                .and_then(|rd| {
+                    rd.filter_map(|e| e.ok()).find(|e| {
+                        e.file_type().is_ok_and(|ft| ft.is_dir())
+                            && e.file_name()
+                                .to_string_lossy()
+                                .contains("discussion-issue-42-seq9")
+                    })
+                })
+                .and_then(|d| std::fs::read_dir(d.path()).ok())
+                .map(|files| {
+                    let names: Vec<String> = files
+                        .filter_map(|e| e.ok())
+                        .map(|e| e.file_name().to_string_lossy().to_string())
+                        .collect();
+                    // 请求与响应文件都就绪（同一逐事件 spawn 竞态面）。
+                    names.iter().any(|f| f.starts_with("00.request"))
+                        && names.iter().any(|f| f.ends_with("response.md"))
+                })
+                .unwrap_or(false)
+        })
+        .await;
         let session_dirs: Vec<_> = std::fs::read_dir(&device_dir)
             .expect("device dir must exist after the round")
             .filter_map(|e| e.ok())
@@ -2914,6 +2944,7 @@ mod wave_d {
 
     /// 反引号路径解析：存在文件收（base64 组包）、不存在/目录跳过、重复去重；
     /// RPC Err 诚实降级（debug 日志 + 内联源码兜底）。rpc=None 解析后跳过。
+    /// 解析结果强制过工作区围栏（BUG-20261129-049）：界外路径跳过。
     #[tokio::test]
     async fn deliver_files_parses_paths_and_degrades_on_rpc_error() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2929,19 +2960,29 @@ mod wave_d {
             dir = dir_b.display(),
         );
 
-        // rpc=None：解析后诚实跳过（无客户端臂）。
+        // rpc=None：解析后诚实跳过（无客户端臂；rpc 闸先于围栏闸）。
         let task = d_make_task("t-d-df-none");
-        deliver_files_back(None, &task, "test-node", &text, None).await;
+        deliver_files_back(None, &task, "test-node", &text, None, None).await;
 
-        // rpc 有（无 resolver → call 快速 Err）→ 组包 + Err 降级臂。
+        // rpc 有（无 resolver → call 快速 Err）→ 组包 + Err 降级臂
+        // （ws=tmp：反引号里全是 tmp 内绝对路径，围栏内放行）。
         let rpc = Arc::new(RpcClient::new());
         let task = d_make_task("t-d-df-err");
-        deliver_files_back(Some(rpc.as_ref()), &task, "test-node", &text, None).await;
+        deliver_files_back(
+            Some(rpc.as_ref()),
+            &task,
+            "test-node",
+            &text,
+            None,
+            Some(tmp.path()),
+        )
+        .await;
     }
 
     /// 相对路径按 path_base 解析（根修：档案管线交付清单是
-    /// 工作副本根相对形态，此前按进程 cwd 读=全部落空）；绝对路径原样；
-    /// base=None 时相对路径照旧按 cwd（旧行为兼容面）。
+    /// 工作副本根相对形态，此前按进程 cwd 读=全部落空）；无 path_base 回落
+    /// workspace root（BUG-20261129-049：cwd 相对读盘面移除，与文件工具
+    /// 相对路径解析同源）。
     #[tokio::test]
     async fn deliver_files_resolves_relative_paths_against_path_base() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2949,7 +2990,7 @@ mod wave_d {
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join("report.md"), b"body").unwrap();
 
-        // 相对路径 + base=tmp → 命中（组包进 files；rpc Err 降级不炸）。
+        // 相对路径 + base=tmp + ws=tmp → 命中（组包进 files；rpc Err 降级不炸）。
         let rpc = Arc::new(RpcClient::new());
         let task = d_make_task("t-d-df-rel");
         deliver_files_back(
@@ -2958,10 +2999,12 @@ mod wave_d {
             "test-node",
             "改动文件：\n- `records/report.md`\n",
             Some(tmp.path()),
+            Some(tmp.path()),
         )
         .await;
 
-        // 同一相对路径 + base=None（cwd 下不存在）→ 静默跳过（不 panic）。
+        // 同一相对路径 + base=None + ws=tmp → 回落 workspace root 命中
+        // 同一文件（不再按 cwd 读；组包后 rpc Err 降级，不 panic）。
         let task = d_make_task("t-d-df-rel-nobase");
         deliver_files_back(
             Some(rpc.as_ref()),
@@ -2969,6 +3012,7 @@ mod wave_d {
             "test-node",
             "改动文件：\n- `records/report.md`\n",
             None,
+            Some(tmp.path()),
         )
         .await;
     }
@@ -2983,6 +3027,7 @@ mod wave_d {
             &task,
             "test-node",
             "纯文本交付：没有可解析的路径片段",
+            None,
             None,
         )
         .await;
@@ -3917,4 +3962,73 @@ fn issue_number_rejects_non_board_or_malformed() {
         None
     );
     assert_eq!(super::issue_number_from_cluster_chat_id(""), None);
+}
+
+// -- resolve_delivery_path（BUG-20261129-049 交付文件工作区围栏）---------
+//
+// 交付回传是证据通道：模型 authored 路径（交付文本反引号清单）必须落
+// worker workspace root 内，不得成为文件工具围栏的旁路。
+
+#[test]
+fn test_resolve_delivery_path_relative_joins_path_base() {
+    let ws = tempfile::tempdir().unwrap();
+    let exec_dir = ws.path().join("cluster").join("exec").join("task-1");
+    std::fs::create_dir_all(&exec_dir).unwrap();
+    let resolved = super::resolve_delivery_path("out/report.txt", Some(&exec_dir), ws.path())
+        .expect("exec 副本内相对路径应在围栏内");
+    assert_eq!(resolved, exec_dir.join("out/report.txt"));
+}
+
+#[test]
+fn test_resolve_delivery_path_relative_without_path_base_falls_back_to_ws_root() {
+    let ws = tempfile::tempdir().unwrap();
+    let resolved = super::resolve_delivery_path("docs/notes.md", None, ws.path())
+        .expect("无 path_base 的相对路径应回落 workspace root（与文件工具同源）");
+    assert_eq!(resolved, ws.path().join("docs/notes.md"));
+}
+
+#[test]
+fn test_resolve_delivery_path_absolute_inside_workspace_allowed() {
+    let ws = tempfile::tempdir().unwrap();
+    let target = ws.path().join("data").join("artifact.bin");
+    let resolved = super::resolve_delivery_path(target.to_string_lossy().as_ref(), None, ws.path())
+        .expect("工作区内绝对路径应放行（worker 文件工具同权限）");
+    assert_eq!(resolved, target);
+}
+
+#[test]
+fn test_resolve_delivery_path_absolute_outside_workspace_denied() {
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("secret.txt");
+    let resolved = super::resolve_delivery_path(
+        target.to_string_lossy().as_ref(),
+        Some(&ws.path().join("cluster").join("exec").join("t")),
+        ws.path(),
+    );
+    assert!(resolved.is_none(), "工作区外绝对路径必须被围栏拒绝");
+}
+
+#[test]
+fn test_resolve_delivery_path_traversal_escape_denied() {
+    let ws = tempfile::tempdir().unwrap();
+    let exec_dir = ws.path().join("cluster").join("exec").join("task-1");
+    // 4 次 `..`：task-1 → exec → cluster → ws 根 → ws 外（TEMP 根）。
+    let resolved =
+        super::resolve_delivery_path("../../../../outside/secret.txt", Some(&exec_dir), ws.path());
+    assert!(
+        resolved.is_none(),
+        "越出 workspace root 的 `..` 穿越必须被围栏拒绝"
+    );
+}
+
+#[test]
+fn test_resolve_delivery_path_traversal_within_workspace_allowed() {
+    let ws = tempfile::tempdir().unwrap();
+    let exec_dir = ws.path().join("cluster").join("exec").join("task-1");
+    let resolved = super::resolve_delivery_path("../shared.txt", Some(&exec_dir), ws.path())
+        .expect("围栏内 `..` 穿越应放行（与 worker 文件工具同权限）");
+    // 放行返回 join 后原形态（`..` 保留在路径里，围栏裁决用 canonicalize
+    // 归一比对；后续 IO 按原形态读等价命中）。
+    assert_eq!(resolved, exec_dir.join("../shared.txt"));
 }
