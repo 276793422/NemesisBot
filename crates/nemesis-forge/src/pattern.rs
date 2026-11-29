@@ -75,14 +75,10 @@ pub struct ConversationPattern {
     pub success_rate: Option<f64>,
     /// Tool that failed (for error_recovery).
     pub error_tool: Option<String>,
-    /// Error code (for error_recovery).
-    pub error_code: Option<String>,
     /// Tool that recovered (for error_recovery).
     pub recovery_tool: Option<String>,
     /// Efficiency score (for efficiency_issue).
     pub efficiency_score: Option<f64>,
-    /// Common argument keys (for tool_chain, success_template).
-    pub common_arg_keys: Vec<String>,
     /// Human-readable description.
     pub description: String,
 }
@@ -115,10 +111,8 @@ impl ConversationPattern {
             avg_duration_ms: None,
             success_rate: None,
             error_tool: None,
-            error_code: None,
             recovery_tool: None,
             efficiency_score: None,
-            common_arg_keys: Vec::new(),
             description: String::new(),
         }
     }
@@ -185,7 +179,6 @@ pub fn extract_tool_chain_from_experiences(experiences: &[CollectedExperience]) 
 // ---------------------------------------------------------------------------
 
 /// Aggregation data for tool chain pattern detection.
-#[allow(dead_code)]
 struct ChainAgg {
     chain: String,
     count: u32,
@@ -194,18 +187,13 @@ struct ChainAgg {
     total_dur: i64,
     first_seen: String,
     last_seen: String,
-    #[allow(dead_code)]
-    arg_keys: HashMap<String, u32>,
 }
 
 /// Aggregation data for error recovery pattern detection.
-#[allow(dead_code)]
 struct RecoveryAgg {
     error_tool: String,
     recovery_tool: String,
     count: u32,
-    #[allow(dead_code)]
-    error_codes: HashMap<String, u32>,
     first_seen: String,
     last_seen: String,
 }
@@ -221,7 +209,6 @@ struct EffAgg {
 }
 
 /// Aggregation data for success template detection.
-#[allow(dead_code)]
 struct SuccAgg {
     chain: String,
     count: u32,
@@ -230,8 +217,6 @@ struct SuccAgg {
     total_dur: i64,
     first_seen: String,
     last_seen: String,
-    #[allow(dead_code)]
-    arg_keys: HashMap<String, u32>,
 }
 
 /// Detect tool chain patterns at the conversation level (mirrors Go's detectToolChainPatterns).
@@ -290,7 +275,6 @@ pub fn detect_conversation_tool_chains(
                     total_dur,
                     first_seen: timestamp.clone(),
                     last_seen: timestamp,
-                    arg_keys: HashMap::new(),
                 },
             );
         }
@@ -397,7 +381,6 @@ pub fn detect_conversation_error_recovery(
                             error_tool: prev.experience.tool_name.clone(),
                             recovery_tool: next.experience.tool_name.clone(),
                             count: 1,
-                            error_codes: HashMap::new(),
                             first_seen: timestamp.clone(),
                             last_seen: timestamp,
                         },
@@ -602,7 +585,6 @@ pub fn detect_conversation_success_templates(
                     total_dur,
                     first_seen: timestamp.clone(),
                     last_seen: timestamp,
-                    arg_keys: HashMap::new(),
                 },
             );
         }

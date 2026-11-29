@@ -522,9 +522,6 @@ fn build_pattern_evidence(
         if let (Some(et), Some(rt)) = (&cp.error_tool, &cp.recovery_tool) {
             sb.push_str(&format!("恢复链：{} 失败 → {} 恢复\n", et, rt));
         }
-        if let Some(code) = &cp.error_code {
-            sb.push_str(&format!("错误码：{}\n", code));
-        }
     }
     sb.push_str(&format!("出现次数：{}\n", cp.frequency));
     if let Some(sr) = cp.success_rate {

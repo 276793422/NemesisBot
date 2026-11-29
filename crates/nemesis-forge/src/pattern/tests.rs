@@ -445,7 +445,6 @@ fn test_conversation_pattern_default_values() {
     assert!(p.error_tool.is_none());
     assert!(p.recovery_tool.is_none());
     assert!(p.efficiency_score.is_none());
-    assert!(p.common_arg_keys.is_empty());
     assert!(p.description.is_empty());
 }
 
