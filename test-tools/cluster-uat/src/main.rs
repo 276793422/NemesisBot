@@ -27,6 +27,9 @@ use tokio_tungstenite::tungstenite::Message;
 
 mod win_freeze;
 
+#[cfg(test)]
+mod tests;
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -1968,6 +1971,24 @@ fn u_dispatch_count(db_path: &Path, issue_id: i64) -> usize {
         .ok()
         .and_then(|s| s.list_dispatches(issue_id).ok().map(|v| v.len()))
         .unwrap_or(0)
+}
+
+/// 零派发**负断言**的 fail-closed 版本（BUG-20261129-053）：board.db 打开 /
+/// 查询失败显式报错，绝不静默当「零派发」通过。[`u_dispatch_count`] 的
+/// unwrap_or(0) 在「!=0 应 fail」的负断言方向上读失败落 0 = 假绿；本函数
+/// 验证确为零才 Ok。正断言方向（==0 应 fail）读失败落 0 恰好触发 fail，
+/// 是安全方向，继续用 u_dispatch_count。
+fn u_require_no_dispatches(db_path: &Path, issue_id: i64) -> Result<(), String> {
+    let store = nemesis_board::BoardStore::open(db_path, "NB")
+        .map_err(|e| format!("board.db 打开失败: {e}"))?;
+    let dispatches = store
+        .list_dispatches(issue_id)
+        .map_err(|e| format!("派发记录查询失败: {e}"))?;
+    if dispatches.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} 条派发记录", dispatches.len()))
+    }
 }
 
 /// 单 issue 全部派发行的状态序列（T43/T46 账本断言：fail/done 等终态可读）。
@@ -11614,9 +11635,8 @@ async fn main() {
                 if !comments.contains("自动派发暂缓") {
                     return fail("U2", format!("首单缺 ⏸ 停车评论：{comments}"));
                 }
-                let dc = u_dispatch_count(&db_path, children[0]);
-                if dc != 0 {
-                    return fail("U2", format!("tier 闸下单不应有派发记录，实际 {dc} 条"));
+                if let Err(why) = u_require_no_dispatches(&db_path, children[0]) {
+                    return fail("U2", format!("tier 闸下单不应有派发记录：{why}"));
                 }
                 // 4. 恢复 tier=null → announce 边沿/30s sweep 重估 → 全链跑完。
                 if let Err(e) = ws_api_request(
@@ -11904,8 +11924,11 @@ async fn main() {
             if !comments.contains("自动派发暂缓") {
                 return fail("U8", format!("职能单缺 ⏸ 停车评论：{comments}"));
             }
-            if u_dispatch_count(&db_path, c1[0]) != 0 {
-                return fail("U8", "职能单不应有派发记录（派给老形态节点=硬条件 3 失守）");
+            if let Err(why) = u_require_no_dispatches(&db_path, c1[0]) {
+                return fail(
+                    "U8",
+                    format!("职能单不应有派发记录（派给老形态节点=硬条件 3 失守）：{why}"),
+                );
             }
             // 3. 普通子单（默认计划、无职能）：照常派发执行验收。
             let (_p2, c2, _c) =
