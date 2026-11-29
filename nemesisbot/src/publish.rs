@@ -62,8 +62,10 @@ const ST_FAILED: &str = "failed";
 
 /// 「请求确定未发出」错误标记（插件自持a）：plugin 路由层失败（插件
 /// 未装配/停用/词表对账不过）与 dispatch 层拒（`⛔` 前缀）同语义——都不
-/// 可能产生远端副作用，重试安全。guest 四态 failed/running/malformed =
-/// guest 已执行过（可能已发 HTTP），**不带**本标记 → 走对账保守分支。
+/// 可能产生远端副作用，重试安全。guest 自报四态 failed/running/skipped/
+/// malformed = guest 已执行过或语义违规（可能已发 HTTP；BUG-20261130-080：
+/// skipped 同族——guest 自报状态宿主不可验证零副作用），**不带**本标记 →
+/// 走对账保守分支。
 const NOT_SENT_MARKER: &str = "[not-sent]";
 
 /// plugin 子系统句柄类型别名（R8 复评整改）：wasm 形态 = 真注册表类型；
@@ -1125,10 +1127,30 @@ async fn invoke_plugin(
         .run_flow_step(slug, op, input)
         .await
         .map_err(|e| format!("{NOT_SENT_MARKER} plugin:{slug}:{op} 投递失败: {e}"))?;
-    match crate::flow_proto::plugin_step_outcome(&out_json) {
+    map_plugin_step_outcome(slug, op, crate::flow_proto::plugin_step_outcome(&out_json))
+}
+
+/// guest 自报出参四态 → 错误文本映射（纯函数，BUG-20261130-080 回归面）。
+/// 四态（failed/running/skipped/malformed）错误**一律不带**
+/// [`NOT_SENT_MARKER`]：guest 自报状态宿主不可验证零副作用（违约 guest
+/// 可先产生远端副作用再自报 skipped/failed），「确定未发出」断言只允许
+/// plugin **路由层**失败（run_flow_step 投递前失败，真未发出——带标记在
+/// invoke_plugin 的 map_err 臂）。skipped 曾误带标记 = 走「未发出」分支
+/// 跳过即时对账（已建成条目要等到重试才被 pr_pending 对账收敛，响应
+/// 文案误导）；修复后四态统一走「可能已送达」对账保守分支——合规 guest
+/// （真零副作用）对账扫尽 Absent 诚实失败，违约 guest（已建条目）对账
+/// Found 直接收敛落账不重复建。
+#[cfg(feature = "plugins-wasm")]
+fn map_plugin_step_outcome(
+    slug: &str,
+    op: &str,
+    outcome: crate::flow_proto::PluginOutcome,
+) -> Result<String, String> {
+    match outcome {
         crate::flow_proto::PluginOutcome::Done(payload) => Ok(payload.to_string()),
         crate::flow_proto::PluginOutcome::Skipped(_) => Err(format!(
-            "{NOT_SENT_MARKER} plugin:{slug}:{op} guest 自报 skipped——发布步无跳过语义（创建/对账必须实作）"
+            "plugin:{slug}:{op} guest 自报 skipped——发布步无跳过语义（创建/对账必须实作）；\
+             guest 自报状态不可断言零副作用，按「可能已送达」对账保守分支处理"
         )),
         crate::flow_proto::PluginOutcome::Running => Err(format!(
             "plugin:{slug}:{op} guest 处理中（running）——发布是单 tick 同步语义，op 应同步完成后返回"
