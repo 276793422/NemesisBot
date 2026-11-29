@@ -196,3 +196,25 @@ fn payload_machine_parse() {
     pe[0x40] = b'X';
     assert!(payload_machine(&pe).is_err());
 }
+
+/// BUG-20261129-035 回归锁：WOW64 查询必须 fail-closed——无效句柄诚实
+/// 拒绝（实测 NULL 句柄会被 IsWow64Process 宽容接受，故用表外非零值）。
+/// 旧实现失败默认 "x64"：x86 目标 + x64 payload 时 ArchMismatch 闸
+/// 被双 "x64" 误判放行 → 64 位 API 地址 + x64 stub 注进 32 位目标 → 崩
+/// （x64 machine 入参表意正是该危害场景：闸应挡而旧实现挡不住）。
+#[test]
+fn attach_with_handle_fails_closed_on_wow64_query_failure() {
+    let params = ZiweiAttachParams {
+        pid: 0,
+        dll_path: std::path::PathBuf::from(r"C:\nonexistent_payload.dll"),
+        token: "t".to_string(),
+        pipe_name: r"\\.\pipe\ZiWei_test".to_string(),
+    };
+    let bogus = 0x0DEAD_BEEFusize as *mut std::ffi::c_void;
+    let err = attach_with_handle(bogus, &params, 0x8664)
+        .expect_err("查询失败（无效句柄）必须 fail-closed 拒绝注入");
+    assert!(
+        matches!(err, ZiweiAttachError::Wow64Query(_)),
+        "诚实报查询失败: {err}"
+    );
+}

@@ -96,3 +96,22 @@ fn collect_env_pairs_survives_non_unicode_env() {
     );
     unsafe { std::env::remove_var(name) };
 }
+
+/// BUG-20261129-035 回归锁：WOW64 检查必须 fail-closed——查询失败（此处
+/// 用无效句柄制造；实测 NULL 句柄会被 IsWow64Process 宽容接受，故用表外
+/// 非零值）诚实拒绝，旧实现 `IsWow64Process(...) != 0 && wow64 != 0`
+/// 短路 fail-open：32 位宿主被 x64 shellcode 写 EP 必崩，与本 crate
+/// validate_dll_path 的 spawn 前 fail-fast 纪律同族。正向臂用 own-process
+/// 伪句柄：本机 x64 Windows 上查询成功且非 WOW64 → Ok。
+#[test]
+fn wow64_check_fails_closed_on_query_failure() {
+    let bogus = 0x0DEAD_BEEFusize as *mut std::ffi::c_void;
+    let err = check_target_arch(bogus).expect_err("查询失败（无效句柄）必须 fail-closed 拒绝注入");
+    assert!(
+        matches!(err, InjectError::Wow64Query(_)),
+        "诚实报查询失败: {err}"
+    );
+    // 正向臂：GetCurrentProcess 伪句柄查询本进程（x64 Windows → 非 WOW64）
+    let cur = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
+    check_target_arch(cur).expect("本机 x64 Windows 上 own-process 必须判 x64 通过");
+}
