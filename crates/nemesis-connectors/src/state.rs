@@ -122,6 +122,27 @@ pub fn tool_policy(state: &ToolPolicyState, tool: &str) -> ToolPolicy {
     }
 }
 
+// BUG-20261130-079：sidecar 写点是函数内自组装的 load→mutate→write RMW，
+// 此前零锁——gateway 进程内 WSAPI 请求经 `tokio::spawn(router.dispatch)`
+// 全并发派发（websocket_handler.rs），`connectors.tool_policy` 与
+// `connectors.set_enabled` 并发时后写者按陈旧快照整文件写回 = 前者的
+// 封禁/启停意志静默丢失（治理面工具复活，零报错）。家族先例
+// BUG-20261120-035（ledger）同根因同修法：文件是进程级单例真相源，锁
+// 必须进程级单例——per-connector/per-instance 锁罩不住跨调用交错。
+// 取锁纪律（与 ledger_write_lock 同款）：写臂首行取一次，guard 存活覆盖
+// 整段 RMW（从 load 到 remove/write 落盘）；Mutex 非重入，勿嵌套；
+// 读路径（load_tool_state）不入锁——rename 原子性保证读到完整旧值或
+// 完整新值。跨进程（CLI connector 独立进程）仍是既有边界（R2364 全仓
+// 统一定性），不在本锁射程。
+static SIDECAR_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// 取 sidecar 写串行锁。用法：写臂 RMW 体首行
+/// `let _serial = sidecar_write_lock();`，guard 存活到落盘为止。见上方
+/// 锁注释的取锁纪律（只在写臂取、勿嵌套）。
+pub fn sidecar_write_lock() -> parking_lot::MutexGuard<'static, ()> {
+    SIDECAR_WRITE_LOCK.lock()
+}
+
 /// 写单工具策略（`default` = 从两表移除；两表皆空时删除整个 sidecar 文件
 /// ——不留空壳）。原子写（tmp+rename，与注册表/预算同纪律）。坏 JSON 的
 /// 旧文件被整体覆盖（读路径已按空表降级，这里覆盖 = 修复）。
@@ -136,6 +157,9 @@ pub fn set_tool_policy(
         return Err("工具名不能为空".to_string());
     }
     let path = state_path(workspace, connector_id)?;
+    // BUG-20261130-079：锁罩 load→mutate→remove/write 全段（两个写臂共
+    // 用一把进程级单例锁，跨函数交错被串行化）。
+    let _serial = sidecar_write_lock();
     let mut state = load_tool_state(workspace, connector_id);
     state.blocked.retain(|t| t != tool);
     state.exempt.retain(|t| t != tool);
@@ -238,6 +262,9 @@ pub fn effective_enabled(state: &ToolPolicyState, manifest_enabled: bool) -> boo
 /// 文件或改清单，都是显式动作）。
 pub fn set_enabled(workspace: &Path, connector_id: &str, enabled: bool) -> Result<(), String> {
     let path = state_path(workspace, connector_id)?;
+    // BUG-20261130-079：与 set_tool_policy 共用进程级单例写锁（跨函数
+    // RMW 交错串行化——并发 tool_policy + set_enabled 不再互相覆盖）。
+    let _serial = sidecar_write_lock();
     let mut state = load_tool_state(workspace, connector_id);
     state.enabled = Some(enabled);
     if let Some(parent) = path.parent() {
