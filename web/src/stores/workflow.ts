@@ -89,24 +89,36 @@ export const useWorkflowStore = defineStore('workflow', () => {
   })
 
   // === Actions: list ===
+  // 在飞共享 Promise（BUG-20261129-056）：旧实现「listLoading 时直接
+  // return」让后到的强制刷新（WorkflowList 手动刷新按钮 refresh() /
+  // 密码设置后的锁图标刷新，均 force=true）被静默吞掉——用户点刷新
+  // 无任何效果。session.ts 2026-11-07 同形态疤痕已修成在飞共享
+  // （session.fetchList.spec.ts），本位是横向同族未同步点；对齐同款
+  // 语义：并发调用方 await 同一次拉取，谁都不少拿结果。
+  let listInflight: Promise<void> | null = null
+
   async function fetchList(force = false) {
-    if (listLoading.value) return
     // Cache for 5s unless forced — saves a round-trip on tab switches.
     if (!force && Date.now() - lastListFetch.value < 5000 && workflows.value.length > 0) {
       return
     }
+    if (listInflight) return listInflight
     listLoading.value = true
     listError.value = null
-    try {
-      const resp: NodeListResponse = await api.list()
-      workflows.value = resp.workflows ?? []
-      driverStatus.value = resp.trigger_driver_status ?? {}
-      lastListFetch.value = Date.now()
-    } catch (e) {
-      listError.value = typeof e === 'string' ? e : '加载工作流列表失败'
-    } finally {
-      listLoading.value = false
-    }
+    listInflight = (async () => {
+      try {
+        const resp: NodeListResponse = await api.list()
+        workflows.value = resp.workflows ?? []
+        driverStatus.value = resp.trigger_driver_status ?? {}
+        lastListFetch.value = Date.now()
+      } catch (e) {
+        listError.value = typeof e === 'string' ? e : '加载工作流列表失败'
+      } finally {
+        listLoading.value = false
+        listInflight = null
+      }
+    })()
+    return listInflight
   }
 
   function clearListCache() {
@@ -284,22 +296,31 @@ export const useWorkflowStore = defineStore('workflow', () => {
   // === Actions: agentGen（对话生成草稿面板） ===
 
   /** 拉取全部待应用草稿（进入 TAB / 会话切换 / tool_event 提醒时调用）。 */
+  // 在飞共享（BUG-20261129-056 横向同族）：旧「draftsLoading 时直接
+  // return」让后到的 force 调用（草稿面板手动刷新按钮 ⟳ / tool_event
+  // 提醒刷新）被静默吞掉，与 fetchList 同形。
+  let draftsInflight: Promise<void> | null = null
+
   async function fetchDrafts(force = false) {
-    if (draftsLoading.value) return
     if (!force && drafts.value.length === 0 && draftsError.value === null && draftsFetchedOnce) {
       return
     }
+    if (draftsInflight) return draftsInflight
     draftsLoading.value = true
     draftsError.value = null
-    try {
-      const resp = await api.draftList()
-      drafts.value = resp.drafts ?? []
-      draftsFetchedOnce = true
-    } catch (e) {
-      draftsError.value = typeof e === 'string' ? e : '加载草稿列表失败'
-    } finally {
-      draftsLoading.value = false
-    }
+    draftsInflight = (async () => {
+      try {
+        const resp = await api.draftList()
+        drafts.value = resp.drafts ?? []
+        draftsFetchedOnce = true
+      } catch (e) {
+        draftsError.value = typeof e === 'string' ? e : '加载草稿列表失败'
+      } finally {
+        draftsLoading.value = false
+        draftsInflight = null
+      }
+    })()
+    return draftsInflight
   }
   let draftsFetchedOnce = false
 

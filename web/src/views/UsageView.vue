@@ -375,31 +375,43 @@ useUsageChanged(() => {
   else if (activeTab.value === 'usage') loadData(true)
 })
 
+// 在飞共享（BUG-20261129-056 横向同族）：旧「pricingLoading 时直接
+// return」让后到的 force 调用（在线更新/保存/删除条目后的刷新）被静默
+// 吞掉，且 pricingLoaded 无时间衰减——被吞后 switchTab 重进也走缓存挡，
+// stale 价目表无自愈路径。
+let pricingInflight: Promise<void> | null = null
+
 async function loadPricing(force = false) {
-  if ((pricingLoaded.value && !force) || pricingLoading.value) return
+  if (pricingLoaded.value && !force) return
+  if (pricingInflight) return pricingInflight
   pricingLoading.value = true
   pricingError.value = ''
-  try {
-    const [status, pricingResp] = await Promise.all([
-      authedFetch('/api/status')
-        .then(r => (r.ok ? r.json() : {}))
-        .catch(() => ({}) as Record<string, unknown>),
-      authedFetch('/api/usage/pricing').then(async r => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`)
-        const j = await r.json()
-        if (j.error) throw new Error(j.error)
-        return j as { data: PricingRow[]; meta: PricingMeta | null }
-      }),
-    ])
-    pricingRows.value = [...pricingResp.data].sort((a, b) => a.modelId.localeCompare(b.modelId))
-    pricingMeta.value = pricingResp.meta
-    const m = (status as Record<string, unknown>)?.model_name
-    activeModel.value = typeof m === 'string' ? m : ''
-    pricingLoaded.value = true
-  } catch (err: any) {
-    pricingError.value = err?.message || String(err)
-  }
-  pricingLoading.value = false
+  pricingInflight = (async () => {
+    try {
+      const [status, pricingResp] = await Promise.all([
+        authedFetch('/api/status')
+          .then(r => (r.ok ? r.json() : {}))
+          .catch(() => ({}) as Record<string, unknown>),
+        authedFetch('/api/usage/pricing').then(async r => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`)
+          const j = await r.json()
+          if (j.error) throw new Error(j.error)
+          return j as { data: PricingRow[]; meta: PricingMeta | null }
+        }),
+      ])
+      pricingRows.value = [...pricingResp.data].sort((a, b) => a.modelId.localeCompare(b.modelId))
+      pricingMeta.value = pricingResp.meta
+      const m = (status as Record<string, unknown>)?.model_name
+      activeModel.value = typeof m === 'string' ? m : ''
+      pricingLoaded.value = true
+    } catch (err: any) {
+      pricingError.value = err?.message || String(err)
+    } finally {
+      pricingLoading.value = false
+      pricingInflight = null
+    }
+  })()
+  return pricingInflight
 }
 
 // —— 在线更新（LiteLLM 主源；失败保留旧表） ——
