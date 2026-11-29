@@ -77,6 +77,48 @@ fn corrupt_lines_skipped_on_load() {
     assert_eq!(j.lookup("c-3-2"), Some(good2.as_str()));
 }
 
+/// 坏行触发重写清出盘面（BUG-20261129-051 回归）：旧实现重写条件只检测
+/// 环形逐出（order < done_total），坏行每次 load 跳过但盘上永久滞留——
+/// 模块文档「含坏行时把完成账重写回保留集」的承诺未实现。修复 = bad_total
+/// 计数入条件。断言：未超限（2 好账 = 环容量内）时坏行也必须被重写清出，
+/// 好账与未决意图原样保留；重写一次后收敛（盘面全可解析，下次 open 不再
+/// 触发重写）。
+#[test]
+fn bad_lines_purged_by_load_rewrite() {
+    let ws = tempfile::tempdir().unwrap();
+    let good1 = v2_line("c-purge-1", "a");
+    let good2 = v2_line("c-purge-2", "b");
+    let bad = r#"{"v":2,"call_id":"c-purge-bad","ok":trunc"#;
+    let path = journal_path(ws.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "{good1}\n{bad}\n{good2}\n{}\n",
+            intent_line("c-purge-intent", "exec")
+        ),
+    )
+    .unwrap();
+    let j = Journal::with_agent_id(ws.path(), "agent-a");
+    // 内存面照常：好账回载、未决意图存活、坏行跳过。
+    assert_eq!(j.lookup("c-purge-1"), Some(good1.as_str()));
+    assert_eq!(j.lookup("c-purge-2"), Some(good2.as_str()));
+    assert_eq!(j.pending_intent("c-purge-intent"), Some("exec"));
+    drop(j);
+    // 盘面：坏行已被重写清出（旧实现文件原样滞留），好账意图全保留。
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains("c-purge-bad"), "坏行必须被清出盘面: {raw}");
+    assert!(raw.contains("c-purge-1"), "好账必须保留: {raw}");
+    assert!(raw.contains("c-purge-2"), "好账必须保留: {raw}");
+    assert!(raw.contains("c-purge-intent"), "未决意图必须保留: {raw}");
+    // 收敛：重写后的盘面全可解析，重开不再触发重写（幂等）。
+    let j2 = Journal::with_agent_id(ws.path(), "agent-a");
+    assert_eq!(j2.lookup("c-purge-1"), Some(good1.as_str()));
+    assert_eq!(j2.pending_intent("c-purge-intent"), Some("exec"));
+    let raw2 = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(raw2, raw, "第二次 open 不应再改写盘面");
+}
+
 #[test]
 fn idempotent_record_first_wins() {
     let ws = tempfile::tempdir().unwrap();

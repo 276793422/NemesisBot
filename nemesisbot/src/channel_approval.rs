@@ -169,6 +169,24 @@ impl ChannelApprovalManager {
         self: std::sync::Arc<Self>,
         mut rx: tokio::sync::broadcast::Receiver<nemesis_types::channel::InboundMessage>,
     ) {
+        // 锁内裁决分流（BUG-20261129-050）：pending 锁只保护表的读写一致性，
+        // 台账 IO / 裁决送达一律在锁外执行——同文件 respond_stale_im 文档
+        // （「锁外执行——台账写不阻塞其他回执」）、超时臂 Expired 记账与
+        // cancel_pending_all 同一设计不变量；web 管理器 respond 同构面
+        // （台账在锁外）。慢台账写（tasks.db 长事务/磁盘卡顿）不得冻结其他
+        // 审批卡的注册、超时出册与 estop 清理。并发正确性不受影响：裁决
+        // 竞速的唯一仲裁是台账条件更新（won 先到先得），从来不是 pending 锁。
+        enum Adjudication {
+            /// 同通道同对话命中：锁外记账（先到先得）+ 送达裁决。
+            Live {
+                request_id: String,
+                tx: mpsc::Sender<ApprovalVerdict>,
+            },
+            /// 锁内即可判的拒绝话术（不属于本对话）。
+            WrongChat(String),
+            /// map-miss → 重启补裁（锁外走台账）。
+            Stale(bool),
+        }
         loop {
             let msg = match rx.recv().await {
                 Ok(msg) => msg,
@@ -190,10 +208,7 @@ impl ChannelApprovalManager {
             let Some((verb, id)) = parse_reply(&msg.content) else {
                 continue;
             };
-            // (是否摘牌, 通知文案, 重启补裁动作)。Race=false：等待方已弃等，
-            // 摘牌归超时方。`stale_respond = Some(approved)` = 内存无此编号、
-            // 可能是重启前遗留——锁外走台账补裁（记账性质，见 respond_stale_im）。
-            let (resolved, notice, stale_respond) = {
+            let adjudication = {
                 let map = match self.pending.lock() {
                     Ok(m) => m,
                     Err(_) => continue,
@@ -206,69 +221,74 @@ impl ChannelApprovalManager {
                             msg.sender_id,
                             entry.sender_id
                         );
-                        // （三方复评）：**裁决状态转移以台账条件
-                        // 更新为准——先记账、后送裁决**（Web 管理器同序）。
-                        // won=false = 超时分支已抢先记账并通知，此处不再送
-                        // 裁决/回执（先到者的通知已摘牌）。记账先行的副作用：
-                        // 等待方异常退出时台账已持裁决——审计面可恢复，比
-                        // 「送了裁决但没记账」的分叉诚实。
-                        let won = self.journal_record_decision(
-                            &entry.request_id,
-                            verb == "approve",
-                            &format!("im:{}", msg.sender_id),
-                        );
-                        if !won {
-                            continue;
-                        }
-                        // #53 安全事件流（W3 批一）：IM 拒绝 = High 告警。
-                        // 会话维度用 channel/chat_id（IM 卡无 session_key）。
-                        if verb == "deny" {
-                            nemesis_security::alert::emit(
-                                nemesis_security::AlertKind::ApprovalDenied,
-                                nemesis_security::AlertLevel::High,
-                                &format!("{}/{}", msg.channel, msg.chat_id),
-                                "",
-                                format!("IM approval denied by user: {id}"),
-                            );
-                        }
-                        let verdict = match verb {
-                            "approve" => ApprovalVerdict::approved(),
-                            _ => ApprovalVerdict::denied(),
-                        };
-                        if entry.tx.send(verdict).is_ok() {
-                            let action = if verb == "approve" {
-                                "已批准"
-                            } else {
-                                "已拒绝"
-                            };
-                            (
-                                true,
-                                format!("🔐 审批 {id}：用户{action}，操作继续。"),
-                                None,
-                            )
-                        } else {
-                            // 等待方已超时弃等（recv_timeout 侧负责摘牌，
-                            // 这里竞态兜底）——不回执。
-                            continue;
+                        Adjudication::Live {
+                            request_id: entry.request_id.clone(),
+                            tx: entry.tx.clone(),
                         }
                     }
-                    Some(_) => (
-                        false,
-                        format!("⚠ 审批 {id} 不属于本对话，无法在此批复。"),
-                        None,
-                    ),
-                    None => (false, String::new(), Some(verb == "approve")),
+                    Some(_) => {
+                        Adjudication::WrongChat(format!("⚠ 审批 {id} 不属于本对话，无法在此批复。"))
+                    }
+                    None => Adjudication::Stale(verb == "approve"),
                 }
             };
-            if let Some(approved) = stale_respond {
-                let notice = self.respond_stale_im(id, &msg, approved);
-                self.bus.publish_outbound(OutboundMessage::new(
-                    &msg.channel,
-                    &msg.chat_id,
-                    &notice,
-                ));
-                continue;
-            }
+            // (是否摘牌, 通知文案)。Race=false：等待方已弃等，摘牌归超时方。
+            let (resolved, notice) = match adjudication {
+                Adjudication::Stale(approved) => {
+                    // 内存无此编号、可能是重启前遗留——锁外走台账补裁
+                    // （记账性质，见 respond_stale_im）。
+                    let notice = self.respond_stale_im(id, &msg, approved);
+                    self.bus.publish_outbound(OutboundMessage::new(
+                        &msg.channel,
+                        &msg.chat_id,
+                        &notice,
+                    ));
+                    continue;
+                }
+                Adjudication::WrongChat(notice) => (false, notice),
+                Adjudication::Live { request_id, tx } => {
+                    // （三方复评）：**裁决状态转移以台账条件
+                    // 更新为准——先记账、后送裁决**（Web 管理器同序）。
+                    // won=false = 超时分支已抢先记账并通知，此处不再送
+                    // 裁决/回执（先到者的通知已摘牌）。记账先行的副作用：
+                    // 等待方异常退出时台账已持裁决——审计面可恢复，比
+                    // 「送了裁决但没记账」的分叉诚实。
+                    let won = self.journal_record_decision(
+                        &request_id,
+                        verb == "approve",
+                        &format!("im:{}", msg.sender_id),
+                    );
+                    if !won {
+                        continue;
+                    }
+                    // #53 安全事件流（W3 批一）：IM 拒绝 = High 告警。
+                    // 会话维度用 channel/chat_id（IM 卡无 session_key）。
+                    if verb == "deny" {
+                        nemesis_security::alert::emit(
+                            nemesis_security::AlertKind::ApprovalDenied,
+                            nemesis_security::AlertLevel::High,
+                            &format!("{}/{}", msg.channel, msg.chat_id),
+                            "",
+                            format!("IM approval denied by user: {id}"),
+                        );
+                    }
+                    let verdict = match verb {
+                        "approve" => ApprovalVerdict::approved(),
+                        _ => ApprovalVerdict::denied(),
+                    };
+                    if tx.send(verdict).is_err() {
+                        // 等待方已超时弃等（recv_timeout 侧负责摘牌，
+                        // 这里竞态兜底）——不回执。
+                        continue;
+                    }
+                    let action = if verb == "approve" {
+                        "已批准"
+                    } else {
+                        "已拒绝"
+                    };
+                    (true, format!("🔐 审批 {id}：用户{action}，操作继续。"))
+                }
+            };
             if resolved && let Ok(mut map) = self.pending.lock() {
                 map.remove(id);
             }
