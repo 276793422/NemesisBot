@@ -245,6 +245,121 @@ fn tree_kill(pid: u32) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Ghost sweep（BUG-20261129-058：按路径限定，绝不映像名全杀）
+// ---------------------------------------------------------------------------
+
+/// 解析 sweep 枚举输出的 `pid|path` 行；path 可为空串（权限/竞态取不到）。
+fn parse_pid_path_line(line: &str) -> Option<(u32, String)> {
+    let line = line.trim();
+    let (pid, path) = line.split_once('|')?;
+    let pid = pid.trim().parse::<u32>().ok()?;
+    Some((pid, path.trim().to_string()))
+}
+
+/// 组件级大小写不敏感前缀匹配：`path` 是否位于 `root` 之下。
+/// 只比较 Normal 组件——天然免疫 `\\?\` 前缀/盘符形态差异；且组件整体
+/// 比较（非字符串前缀），`C:\AI\NemesisBot_Rust` 不会误匹配
+/// `C:\AI\NemesisBot_Rust_2`（相邻 checkout 共存是这台机器的现实形态）。
+fn path_under_root(path: &str, root: &Path) -> bool {
+    fn norm(p: &Path) -> Vec<String> {
+        p.components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().to_lowercase()),
+                _ => None,
+            })
+            .collect()
+    }
+    let root_parts = norm(root);
+    if root_parts.is_empty() {
+        return false;
+    }
+    let child_parts = norm(Path::new(path));
+    child_parts.len() >= root_parts.len()
+        && root_parts.iter().zip(&child_parts).all(|(r, c)| r == c)
+}
+
+/// 枚举系统中映像名为 `image` 的进程，返回 `(pid, ExecutablePath)`；
+/// ExecutablePath 取不到（权限/退出竞态）时为空串。
+#[cfg(windows)]
+fn enumerate_image_processes(image: &str) -> std::io::Result<Vec<(u32, String)>> {
+    use std::os::windows::process::CommandExt;
+    // `|` 在 Windows 文件名里非法、ProcessId 是纯数字——`pid|path` 行无歧义。
+    // UTF8 输出编码：checkout 路径可能含非 ASCII（用户目录等）。
+    let script = format!(
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
+         Get-CimInstance Win32_Process -Filter \"Name='{}'\" | \
+         ForEach-Object {{ \"$($_.ProcessId)|$($_.ExecutablePath)\" }}",
+        image
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()?;
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(parse_pid_path_line)
+        .collect())
+}
+
+/// 从枚举结果里筛出应清扫的目标：(杀名单, 外部路径跳过数, 未知路径跳过数)。
+/// 纯函数——活体探针测试用它复算杀名单一致性，不触发真杀。
+fn select_sweep_targets(procs: &[(u32, String)], root: &Path) -> (Vec<u32>, usize, usize) {
+    let mut targets = Vec::new();
+    let mut skipped_foreign = 0usize;
+    let mut skipped_unknown = 0usize;
+    for (pid, path) in procs {
+        if path.is_empty() {
+            skipped_unknown += 1;
+        } else if path_under_root(path, root) {
+            targets.push(*pid);
+        } else {
+            skipped_foreign += 1;
+        }
+    }
+    (targets, skipped_foreign, skipped_unknown)
+}
+
+/// 清扫本 checkout root 下的 nemesisbot.exe 残留（本套件自己上一轮留下的
+/// 幽灵——UDP discovery 双绑污染源）。只杀 ExecutablePath 位于 `root` 下的
+/// 进程；其他 checkout / 用户的同名进程绝不被触碰（纪律先例 R270/R3020：
+/// 禁止 //IM 映像名杀；本机现实形态：C:\AI\NemesisBot_Rust_2 另一 checkout
+/// 常驻活网关）。空 ExecutablePath（无法验证归属）不杀。
+/// 枚举失败 → fail-open 跳过清扫：宁留幽灵靠后续 precheck_ports 的 UDP
+/// netstat 清点拦停（响亮报错），不误杀共享机器上的活进程。
+#[cfg(windows)]
+fn sweep_leftover_gateways(root: &Path) -> Vec<u32> {
+    let procs = match enumerate_image_processes("nemesisbot.exe") {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!(
+                "  WARN: ghost sweep enumeration failed ({}); \
+                 skipping sweep — port pre-flight will catch interference",
+                e
+            );
+            return Vec::new();
+        }
+    };
+    let (targets, skipped_foreign, skipped_unknown) = select_sweep_targets(&procs, root);
+    for pid in &targets {
+        println!("  Swept leftover gateway PID {}", pid);
+        tree_kill(*pid);
+    }
+    if skipped_foreign > 0 {
+        println!(
+            "  Path guard spared {} nemesisbot.exe process(es) outside this checkout",
+            skipped_foreign
+        );
+    }
+    if skipped_unknown > 0 {
+        println!(
+            "  Path guard spared {} nemesisbot.exe process(es) with unknown path",
+            skipped_unknown
+        );
+    }
+    targets
+}
+
 /// Print the last `max_lines` lines of a gateway log to stdout (CI evidence:
 /// stdout/stderr 都重定向在这个文件里，健康检查失败时倾倒尾部，让 CI 日志
 /// 自带「为什么没起来」的直接证据，而不是无诊断价值的纯超时）。
@@ -2849,22 +2964,20 @@ async fn main() {
     // 节点 registry 里的对端条目反复改写（第四轮实证：Node-A 条目在
     // name=id/role=worker 与 name=Node-A 之间横跳），worker 侧
     // board.sync 的 coordinator 查找因此永远落空。cleanup_ports 按 PID
-    // 只杀端口占用者，覆盖不了这种 UDP 幽灵——套件开跑前按映像名整体
-    // 清一次。测试机=独占测试环境，整体杀安全。
+    // 只杀端口占用者，覆盖不了这种 UDP 幽灵——套件开跑前清一次。
+    //
+    // BUG-20261129-058（R3407）：清扫范围按可执行文件路径限定在本项目
+    // root 下（本套件自身 spawn 的就是 resolve_nemesisbot_bin 解析路径，
+    // 幽灵必然同路径）。旧形态 `taskkill /IM nemesisbot.exe /F` 全映像名
+    // 杀依赖「测试机=独占测试环境」假设，共享开发机上会误杀其他
+    // checkout / 用户的活网关（违反 R270/R3020 纪律先例：禁止映像名杀）。
+    // 枚举失败 fail-open 跳过——下方 precheck_ports 的 UDP netstat 清点
+    // 是第二道防线，真有幽灵干扰会响亮拦停而非静默假红。
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let ghost_sweep = std::process::Command::new("taskkill")
-            .args(["/IM", "nemesisbot.exe", "/F"])
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
-            .output();
-        match ghost_sweep {
-            Ok(out) if out.status.success() => {
-                println!("  Swept leftover nemesisbot.exe processes");
-            }
-            // 找不到进程（正常情况）taskkill 返回非零——静默即可。
-            Ok(_) => println!("  No leftover nemesisbot.exe processes"),
-            Err(e) => eprintln!("  WARN: ghost sweep taskkill failed: {}", e),
+        let swept = sweep_leftover_gateways(&root);
+        if swept.is_empty() {
+            println!("  No leftover nemesisbot.exe under this checkout");
         }
         // taskkill 是异步通知式的，给内核一点回收端口/句柄的时间，
         // 避免下面的端口探活撞上垂死进程的残留监听。

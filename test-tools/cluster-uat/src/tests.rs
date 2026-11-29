@@ -80,3 +80,219 @@ fn no_dispatches_errs_when_db_corrupt() {
     );
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
+
+// ===========================================================================
+// 幽灵清扫路径守卫（BUG-20261129-058，R3407）
+// ===========================================================================
+
+use crate::{parse_pid_path_line, path_under_root, select_sweep_targets};
+
+/// `pid|path` 行解析：正常行。
+#[test]
+fn sweep_parse_basic() {
+    let (pid, path) =
+        parse_pid_path_line("1234|C:\\AI\\NemesisBot_Rust\\target\\release\\nemesisbot.exe")
+            .expect("parse ok");
+    assert_eq!(pid, 1234);
+    assert_eq!(
+        path,
+        "C:\\AI\\NemesisBot_Rust\\target\\release\\nemesisbot.exe"
+    );
+}
+
+/// `pid|path` 行解析：ExecutablePath 取不到（空路径）保留为空串——
+/// 上层按「未知归属不杀」处理，绝不丢行。
+#[test]
+fn sweep_parse_empty_path_kept() {
+    let (pid, path) = parse_pid_path_line("5678|").expect("parse ok");
+    assert_eq!(pid, 5678);
+    assert_eq!(path, "");
+}
+
+/// `pid|path` 行解析：垃圾行（非数字 pid / 无分隔符 / 空行）→ None。
+#[test]
+fn sweep_parse_garbage_rejected() {
+    assert!(parse_pid_path_line("notapid|C:\\x").is_none());
+    assert!(parse_pid_path_line("no-separator-here").is_none());
+    assert!(parse_pid_path_line("").is_none());
+    assert!(parse_pid_path_line("   \r\n").is_none());
+}
+
+/// 组件级前缀匹配：本 checkout 命中（含深子路径）。
+#[test]
+fn sweep_path_under_root_hits() {
+    let root = std::path::Path::new("C:\\AI\\NemesisBot_Rust");
+    assert!(path_under_root(
+        "C:\\AI\\NemesisBot_Rust\\target\\release\\nemesisbot.exe",
+        root
+    ));
+    assert!(path_under_root(
+        "C:\\AI\\NemesisBot_Rust\\target\\debug\\nemesisbot.exe",
+        root
+    ));
+}
+
+/// 前缀串匹配陷阱（本案核心回归锁）：`NemesisBot_Rust` 不得字符串前缀
+/// 误匹配相邻 checkout `NemesisBot_Rust_2`——组件整体比较才挡得住。
+#[test]
+fn sweep_path_under_root_rejects_sibling_checkout() {
+    let root = std::path::Path::new("C:\\AI\\NemesisBot_Rust");
+    assert!(!path_under_root(
+        "C:\\AI\\NemesisBot_Rust_2\\target\\release\\nemesisbot.exe",
+        root
+    ));
+    assert!(!path_under_root(
+        "C:\\AI\\NemesisBot_Rust_2\\nemesisbot.exe",
+        root
+    ));
+}
+
+/// 大小写不敏感（Windows 路径语义）+ 完全相等命中 + 反向/短路径不命中。
+#[test]
+fn sweep_path_under_root_case_and_direction() {
+    let root = std::path::Path::new("C:\\AI\\NemesisBot_Rust");
+    assert!(path_under_root(
+        "c:\\ai\\nemesisbot_rust\\x\\nemesisbot.exe",
+        root
+    ));
+    assert!(path_under_root("C:\\AI\\NemesisBot_Rust", root));
+    // root 是 path 的前缀目录？方向反了——path 比 root 短 → 不命中
+    assert!(!path_under_root("C:\\AI", root));
+    // 空路径（未知归属）→ 不命中
+    assert!(!path_under_root("", root));
+}
+
+/// 筛选纯函数：混合枚举结果 → 杀名单只含 root 下进程，
+/// 外部/未知计数正确（共享机器三态全覆盖）。
+#[test]
+fn sweep_select_targets_three_states() {
+    let root = std::path::Path::new("C:\\AI\\NemesisBot_Rust");
+    let procs = vec![
+        (
+            11u32,
+            "C:\\AI\\NemesisBot_Rust\\target\\release\\nemesisbot.exe".to_string(),
+        ),
+        (
+            22u32,
+            "C:\\AI\\NemesisBot_Rust_2\\target\\release\\nemesisbot.exe".to_string(),
+        ),
+        (33u32, String::new()), // 未知归属（权限/竞态）
+        (
+            44u32,
+            "C:\\Users\\someone\\bots\\nemesisbot.exe".to_string(),
+        ),
+    ];
+    let (targets, skipped_foreign, skipped_unknown) = select_sweep_targets(&procs, root);
+    assert_eq!(targets, vec![11]);
+    assert_eq!(skipped_foreign, 2); // 22 相邻 checkout + 44 用户实例
+    assert_eq!(skipped_unknown, 1); // 33
+}
+
+/// 实机 e2e：root 下的诱饵进程被清扫、root 外的诱饵进程毫发无损。
+/// 诱饵 = ping.exe 复制品**改名 nemesisbot.exe**（sweep 按映像名枚举，
+/// 诱饵映像名必须对齐；内容是 ping，长跑、无副作用、任何 Windows 都有）。
+/// 走完整真实链路（PowerShell CIM 枚举 → 路径过滤 → taskkill /T /PID），
+/// 与「相邻 checkout 活网关被豁免」的生产场景完全同构。
+#[cfg(windows)]
+#[test]
+fn sweep_e2e_kills_owned_and_spares_foreign() {
+    use std::os::windows::process::CommandExt;
+    let tmp = std::env::temp_dir().join(format!("cluster-uat-sweep-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp); // 上轮残留清理
+    let owned_dir = tmp.join("owned");
+    let foreign_dir = tmp.join("foreign");
+    std::fs::create_dir_all(&owned_dir).expect("mkdir owned");
+    std::fs::create_dir_all(&foreign_dir).expect("mkdir foreign");
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let ping_src = std::path::Path::new(&system_root).join("System32\\ping.exe");
+    let owned_bin = owned_dir.join("nemesisbot.exe");
+    let foreign_bin = foreign_dir.join("nemesisbot.exe");
+    if std::fs::copy(&ping_src, &owned_bin).is_err()
+        || std::fs::copy(&ping_src, &foreign_bin).is_err()
+    {
+        eprintln!("SKIP: cannot stage ping.exe decoy copies (SystemRoot={system_root})");
+        let _ = std::fs::remove_dir_all(&tmp);
+        return;
+    }
+    let spawn_decoy = |bin: &std::path::Path| {
+        std::process::Command::new(bin)
+            .args(["-n", "120", "127.0.0.1"])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn decoy")
+    };
+    let mut owned = spawn_decoy(&owned_bin);
+    let mut foreign = spawn_decoy(&foreign_bin);
+    // 给 CIM 枚举一点看到新进程的时间
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+
+    let killed = crate::sweep_leftover_gateways(&owned_dir);
+
+    let owned_pid = owned.id();
+    assert!(
+        killed.contains(&owned_pid),
+        "root 下诱饵必须进杀名单（killed={killed:?}，owned_pid={owned_pid}）"
+    );
+    let foreign_pid = foreign.id();
+    assert!(
+        !killed.contains(&foreign_pid),
+        "root 外诱饵绝不能进杀名单（killed={killed:?}）"
+    );
+    // taskkill 异步生效窗口
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(
+        owned.try_wait().expect("wait owned").is_some(),
+        "root 下诱饵应已被杀退出"
+    );
+    assert!(
+        foreign.try_wait().expect("wait foreign").is_none(),
+        "root 外诱饵必须存活（误杀=路径守卫失效）"
+    );
+
+    // 收尾：杀 foreign 诱饵 + 清 temp
+    crate::tree_kill(foreign_pid);
+    let _ = foreign.kill();
+    let _ = foreign.wait();
+    let _ = owned.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 活体只读探针（不杀任何进程）：实机枚举 nemesisbot.exe → 筛选复算，
+/// 断言杀名单与纯函数筛选严格一致；机器上有相邻 checkout / 用户实例时
+/// 它们必须全数落在「被守卫豁免」侧。干净机器（零 nemesisbot 进程）→
+/// 空枚举也成立。
+#[cfg(windows)]
+#[test]
+fn sweep_live_enumeration_guard_consistency() {
+    let root = test_harness::resolve_project_root().expect("project root");
+    let procs = match crate::enumerate_image_processes("nemesisbot.exe") {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("SKIP: CIM enumeration failed: {e}");
+            return;
+        }
+    };
+    let (targets, skipped_foreign, skipped_unknown) = select_sweep_targets(&procs, &root);
+    // 手工复算同结果（三态计数守恒）
+    let expect_targets: Vec<u32> = procs
+        .iter()
+        .filter(|(_, p)| !p.is_empty() && path_under_root(p, &root))
+        .map(|(pid, _)| *pid)
+        .collect();
+    let expect_foreign = procs
+        .iter()
+        .filter(|(_, p)| !p.is_empty() && !path_under_root(p, &root))
+        .count();
+    let expect_unknown = procs.iter().filter(|(_, p)| p.is_empty()).count();
+    assert_eq!(targets, expect_targets, "杀名单必须=过滤输出");
+    assert_eq!(skipped_foreign, expect_foreign);
+    assert_eq!(skipped_unknown, expect_unknown);
+    // 观测面：外部进程在 shared 机器上是常态，逐个点名（证明守卫看见且豁免）
+    for (pid, path) in &procs {
+        if !path.is_empty() && !path_under_root(path, &root) {
+            eprintln!("  guard spared foreign: PID {pid} ({path})");
+        }
+    }
+}
