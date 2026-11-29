@@ -209,20 +209,21 @@ fn floor_char_boundary_ascii_and_multibyte() {
     assert_eq!(super::floor_char_boundary(&s, 198), 198);
 }
 
-/// BUG-20261106-012 回归锁辅助：现场编译一个「忽略一切参数、不读 stdin、
-/// 睡 60s」的微型 sleeper。现成 Windows 工具都不行——`--local` 恒前缀让
-/// ping/cmd/whoami 类要么 usage 快退要么直接退出，永远构造不出「stdin 写
-/// 阻塞在管道缓冲上」的目标场景；rustc 在跑 cargo test 的机器上恒存在，
-/// 5 行源码秒级编译，TempDir 随测试结束自清理。
+/// 编译一个「忽略一切参数、不读 stdin、睡 60s」的微型 sleeper（回归锁
+/// 共享辅助）。现成 Windows 工具都不行——`--local` 恒前缀让 ping/cmd/
+/// whoami 类要么 usage 快退要么直接退出，永远构造不出目标场景；rustc
+/// 在跑 cargo test 的机器上恒存在，5 行源码秒级编译，TempDir 随测试
+/// 结束自清理。`exe_name` 传唯一名（含测试 pid）：需要按进程名检索
+/// 进程表的测试（BUG-20261129-042）必须与并行测试互不撞名。
 #[cfg(windows)]
-fn compile_stdin_sleeper(dir: &Path) -> PathBuf {
+fn compile_sleeper(dir: &Path, exe_name: &str) -> PathBuf {
     let src = dir.join("sleeper.rs");
     std::fs::write(
         &src,
         "fn main() { std::thread::sleep(std::time::Duration::from_secs(60)); }",
     )
     .unwrap();
-    let out = dir.join("sleeper.exe");
+    let out = dir.join(exe_name);
     let st = std::process::Command::new("rustc")
         .args(["--edition", "2021", "-o"])
         .arg(&out)
@@ -235,6 +236,13 @@ fn compile_stdin_sleeper(dir: &Path) -> PathBuf {
         String::from_utf8_lossy(&st.stderr)
     );
     out
+}
+
+/// BUG-20261106-012 回归锁辅助（stdin 形态，固定名——该测试不做进程表
+/// 检索，固定名无撞车面）。
+#[cfg(windows)]
+fn compile_stdin_sleeper(dir: &Path) -> PathBuf {
+    compile_sleeper(dir, "sleeper.exe")
 }
 
 /// BUG-20261106-012 回归锁：stdin 写入必须在 timeout 保护圈内。
@@ -294,4 +302,46 @@ async fn http_get_json_non2xx_multibyte_body_reports_not_panics() {
     assert!(msg.contains("500"), "status in message: {msg}");
     // 截断预览保留到字节边界（66 个中文字符 + 'a' = 199B），而非 panic。
     assert!(msg.contains(&"中".repeat(66)), "preview prefix kept: {msg}");
+}
+
+/// BUG-20261129-042 回归锁：`run_cli_with_timeout` 超时臂必须收尸子进程
+/// （kill_on_drop 语义与同文件 stdin 版本 BUG-20261106-012 对齐——同族
+/// 纪律，`.output()` 链漏配）。sleeper 睡 60s、忽略参数 → 2s 超时诚实
+/// 返回 exit -2；随后唯一名 exe 必须从进程表消失。修复前 Child 被 drop
+/// 但 kill_on_drop=false → sleeper 泄漏睡满 60s（红证）；修复后 future
+/// drop → Child drop → kill_on_drop 立即收尸。
+#[cfg(windows)]
+#[tokio::test]
+async fn run_cli_with_timeout_kills_child_on_timeout() {
+    let ws = TestWorkspace::new().unwrap();
+    let fixture = tempfile::TempDir::new().unwrap();
+    let sleeper = compile_sleeper(
+        fixture.path(),
+        &format!("sleeper_kill_{}.exe", std::process::id()),
+    );
+    let name = sleeper.file_name().unwrap().to_string_lossy().into_owned();
+    let out = ws.run_cli_with_timeout(&sleeper, &[], 2).await;
+    assert_eq!(out.exit_code, -2, "timeout arm, stderr: {}", out.stderr);
+    // kill 是异步的，进程表项回收需要几百 ms——轮询宽限窗 5s。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut listing = String::from("(no tasklist probe ran)");
+    while std::time::Instant::now() < deadline {
+        let st = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("IMAGENAME eq {name}"), "/FO", "CSV", "/NH"])
+            .output()
+            .expect("tasklist must exist on Windows");
+        listing = String::from_utf8_lossy(&st.stdout).into_owned();
+        if !listing.contains(&name) {
+            return; // 收尸成功
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    // 兜底清理（红证轮防泄漏 sleeper 睡满 60s 干扰后续；修复后此行幂等无效）
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/IM", &name])
+        .output();
+    panic!(
+        "sleeper {name} still alive 5s after run_cli_with_timeout returned -2 — \
+         child leaked (kill_on_drop missing on the .output() chain); last listing: {listing}"
+    );
 }

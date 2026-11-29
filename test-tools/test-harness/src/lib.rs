@@ -617,6 +617,13 @@ impl TestWorkspace {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .envs(coverage_cli_env())
+                // BUG-20261129-042：超时臂的收尸语义与 stdin 版本
+                // （BUG-20261106-012）对齐——timeout 到点 drop future →
+                // Child drop → kill_on_drop 杀掉子进程。没有这一行，卡死
+                // 的 CLI（网络挂起/死锁）超时返回 -2 后进程泄漏：占住
+                // workspace 目录（TempDir 删不掉）、ghost socket 干扰后续
+                // 轮次、CI runner 上跑满剩余 job 时间。
+                .kill_on_drop(true)
                 .output(),
         )
         .await;
