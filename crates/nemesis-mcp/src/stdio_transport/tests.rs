@@ -423,6 +423,16 @@ for line in sys.stdin:
         "unexpected: {}",
         err.message
     );
+    // BUG-20261129-029 伴随收紧：EOF 断链臂的契约是「诚实失败 + 翻标志」
+    // ——断链形态（closed）下 is_connected() 必须已 false，client 死亡
+    // 恢复臂（!is_connected 闸）才可达。PyManager shim 环境的超时兜底
+    // 分支（管道未断）照旧不参与本断言。
+    if err.message.contains("connection closed") {
+        assert!(
+            !t.is_connected(),
+            "EOF 断链后 is_connected() 必须为 false（client 死亡恢复臂依赖）"
+        );
+    }
     t.close().await.unwrap();
 }
 

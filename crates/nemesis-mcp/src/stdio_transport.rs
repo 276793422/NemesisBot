@@ -495,15 +495,31 @@ impl Transport for StdioTransport {
                 }
                 // 带帽读（BUG-20261108-028）：超帽 = 畸形响应行，诚实报错
                 // ——单行 JSON-RPC 远低于此，超帽即服务器输出不可信。
-                let read = timeout(
+                let read = match timeout(
                     remaining,
                     read_line_capped(&mut *reader, MAX_RESPONSE_LINE_BYTES),
                 )
                 .await
-                .map_err(|_| TransportError::timeout())?
-                .map_err(|e| {
-                    TransportError::send_failed(format!("failed to read from stdout: {e}"))
-                })?;
+                {
+                    Err(_) => return Err(TransportError::timeout()),
+                    Ok(Err(e)) => {
+                        // BUG-20261129-029：读 IO 错误（非 EOF）= 管道已破/
+                        // 句柄失效——与下方 EOF 臂同一诚实断链纪律。旧行为
+                        // 只报错不翻标志：「stdout 报错而 stdin 仍可写」形态
+                        // （对端只关读端/句柄竞态窗口）下 is_connected() 谎报
+                        // true → client 死亡恢复臂（以 !is_connected 为闸，
+                        // BUG-20261129-012）结构性不可达 → 挂载 adapter 共享
+                        // client 永久变砖。此处持 stdout 读锁（不相交字段借
+                        // 用，不可重入 self 方法调 close——close 需 &mut self
+                        // 且要 kill 子进程），只写标志位；管道字段与子进程句
+                        // 柄由后续 close()/connect() 重置。
+                        self.connected = false;
+                        return Err(TransportError::send_failed(format!(
+                            "failed to read from stdout: {e}"
+                        )));
+                    }
+                    Ok(Ok(read)) => read,
+                };
 
                 let (raw, truncated) = match read {
                     Some(pair) => pair,

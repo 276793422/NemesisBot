@@ -332,3 +332,32 @@ fn buy_cash_deduction_overflow_rejected() {
     assert_eq!(l.cash, 1.8e307, "被拒订单不得动现金");
     assert!(l.orders.is_empty(), "拒单不得追加订单记录");
 }
+
+// BUG-20261129-030（BUG-20261128-044 同提交残缝）：new_qty 累计无闸——
+// 存量持仓 qty=1.7e308（合法有限 JSON）加 1e307 股 → pos_qty+qty = inf；
+// 而均价 (avg*qty+cost)/inf = 0.0、现金 r2(1e306-1e300) ≈ 1e308 皆有限，
+// 旧双值闸全放行 → inf 入仓，save 序列化 null 砖化账本（正是 044 宣称
+// 封死的破坏形态从第三条路到达：数量与现金/均价同为累计形态）。
+#[test]
+fn buy_qty_accumulation_overflow_rejected_ledger_intact() {
+    let ws = tmpws();
+    let path = ws.path().join("data/paper_broker.json");
+    std::fs::create_dir_all(path.parent().unwrap()).expect("mkdir");
+    std::fs::write(
+        &path,
+        r#"{"cash": 1e306, "positions": {"QV": {"symbol": "QV", "qty": 1.7e308, "avg_cost": 0.0}}, "orders": []}"#,
+    )
+    .expect("write");
+    let mut l = load_ledger(ws.path()).expect("手工账本可加载");
+    // cost = r2(1e307 × 1e-3) = 1e306 有限且 ≤ 现金；现金 r2(1e306-1e306)
+    // = 0 有限；均价 r2(1e306/inf) = 0 有限——唯独 new_qty = inf。
+    let err = l
+        .buy("QV", 1e307, 1e-3, TS)
+        .expect_err("数量累计溢出必须拒单");
+    assert!(err.contains("溢出"), "{err}");
+    let pos = &l.positions["QV"];
+    assert_eq!(pos.qty, 1.7e308, "被拒订单不得动持仓数量");
+    assert_eq!(l.cash, 1e306, "被拒订单不得动现金");
+    assert!(l.orders.is_empty(), "拒单不得追加订单记录");
+    save_ledger(ws.path(), &l).expect("拒单后账本照常可落盘");
+}
