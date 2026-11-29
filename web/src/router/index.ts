@@ -74,6 +74,9 @@ const routes: RouteRecordRaw[] = [
   // 非 cargo feature——路由恒在，页面内诚实展示开关态。
   { path: '/profile', name: 'profile', component: () => import('../views/ProfileView.vue') },
   { path: '/persona-shop', name: 'persona-shop', component: () => import('../views/PersonaShopView.vue') },
+  // 人格文档编辑器（identity.list/get/save）：2026-06-12 人格市场上线时被
+  // 误删路由（后端命令与视图持续维护但 UI 入口断链），2026-11-30 恢复。
+  { path: '/identity', name: 'identity', component: () => import('../views/IdentityView.vue') },
   // Configuration
   { path: '/settings', name: 'settings', component: () => import('../views/SettingsView.vue') },
   { path: '/tools', name: 'tools', component: () => import('../views/ToolsView.vue') },
