@@ -242,18 +242,42 @@ export const useWorkflowStore = defineStore('workflow', () => {
   }
 
   // === Actions: history ===
+  // 在飞共享 + 后到 filter 排队补发（BUG-20261129-062）：旧实现
+  // 「runsLoading 时直接 return」让后到调用被静默吞掉——fetchRuns 带
+  // filter（WorkflowHistory 筛选 / WorkflowList 点工作流查历史 /
+  // WorkflowView 切 tab），在飞窗口内的后到点击丢失 = 展示与点击目标
+  // 不符的错误数据。fetchList/fetchDrafts 056 已修在飞共享（无 filter
+  // 参数，共享无歧义）；本位多一步：后到 filter 记为排队意图（最新
+  // 胜出），在飞完成后若与在飞 filter 不同则补发一次——filter 意图
+  // 不再丢失，共享语义在带参 action 上无「后到者拿到错 filter 结果」
+  // 的歧义。
+  let runsInflight: Promise<void> | null = null
+  let runsQueuedFilter: string | null = null
+
   async function fetchRuns(filter: { workflow_name?: string; state?: string; limit?: number } = {}) {
-    if (runsLoading.value) return
+    if (runsInflight) {
+      runsQueuedFilter = JSON.stringify(filter)
+      return runsInflight
+    }
     runsLoading.value = true
     runsError.value = null
-    try {
-      const resp = await api.listExecutions(filter)
-      runs.value = resp.executions ?? []
-    } catch (e) {
-      runsError.value = typeof e === 'string' ? e : '加载执行历史失败'
-    } finally {
-      runsLoading.value = false
-    }
+    runsInflight = (async () => {
+      try {
+        const resp = await api.listExecutions(filter)
+        runs.value = resp.executions ?? []
+      } catch (e) {
+        runsError.value = typeof e === 'string' ? e : '加载执行历史失败'
+      } finally {
+        runsLoading.value = false
+        runsInflight = null
+        const queued = runsQueuedFilter
+        runsQueuedFilter = null
+        if (queued !== null && queued !== JSON.stringify(filter)) {
+          void fetchRuns(JSON.parse(queued))
+        }
+      }
+    })()
+    return runsInflight
   }
 
   async function fetchRunDetail(executionId: string) {
