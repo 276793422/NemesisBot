@@ -518,10 +518,12 @@ fn build_pattern_evidence(
     if let Some(chain) = &cp.tool_chain {
         sb.push_str(&format!("链序列：{}\n", chain));
     }
-    if cp.pattern_type == crate::pattern::ConversationPatternType::ErrorRecovery {
-        if let (Some(et), Some(rt)) = (&cp.error_tool, &cp.recovery_tool) {
-            sb.push_str(&format!("恢复链：{} 失败 → {} 恢复\n", et, rt));
-        }
+    // BUG-20261130-001：clippy collapsible_if（-D warnings 阻塞）——嵌套 if
+    // 折叠为 let-chain。
+    if cp.pattern_type == crate::pattern::ConversationPatternType::ErrorRecovery
+        && let (Some(et), Some(rt)) = (&cp.error_tool, &cp.recovery_tool)
+    {
+        sb.push_str(&format!("恢复链：{} 失败 → {} 恢复\n", et, rt));
     }
     sb.push_str(&format!("出现次数：{}\n", cp.frequency));
     if let Some(sr) = cp.success_rate {
