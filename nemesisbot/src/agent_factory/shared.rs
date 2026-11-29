@@ -138,7 +138,7 @@ impl nemesis_agent::r#loop::ProviderReloader for ModelProviderReloader {
         &self,
         model: &str,
         patch_alias: Option<&str>,
-    ) -> Result<Arc<dyn nemesis_agent::r#loop::LlmProvider>, String> {
+    ) -> Result<(Arc<dyn nemesis_agent::r#loop::LlmProvider>, String), String> {
         // 1. raw patch：条目 api_key → `vault:<alias>`（原子写，失败原文件
         // 不动；凭据值本体不进 config——只写引用）。
         if let Some(alias) = patch_alias {
@@ -195,10 +195,14 @@ impl nemesis_agent::r#loop::ProviderReloader for ModelProviderReloader {
         }
         let provider_arc: Arc<dyn nemesis_providers::router::LLMProvider> =
             wrap_fallback_chain(&cfg, model, &self.workspace, provider);
-        Ok(Arc::new(ProviderAdapter::new(
-            provider_arc,
-            resolution.model_name,
-        )))
+        // 规范模型名随 provider 一并返回（resolve 同源产出）——调用方消费
+        // 此名上行 wire，不得用入参别名（`cc/xxx` 形态原样上行会被对端
+        // 拒识，BUG-20261130-003）。
+        let model_name = resolution.model_name.clone();
+        Ok((
+            Arc::new(ProviderAdapter::new(provider_arc, model_name.clone())),
+            model_name,
+        ))
     }
 }
 
@@ -733,7 +737,12 @@ pub(super) fn inject_spawn_fn(
                                 m,
                                 None,
                             ) {
-                                Ok(provider) => (Some((provider, m.to_string())), String::new()),
+                                // 规范名（strip 前缀后的 wire 名）来自 resolve
+                                // 同源——pair 里不能放入参别名（带厂商前缀的
+                                // 别名原样上行会被对端拒识，BUG-20261130-003）。
+                                Ok((provider, canonical)) => {
+                                    (Some((provider, canonical)), String::new())
+                                }
                                 Err(e) => {
                                     let degrade = experts
                                         .as_ref()

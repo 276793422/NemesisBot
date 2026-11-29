@@ -188,7 +188,12 @@ pub(super) fn inject_project_spawn_fn(
                                 m,
                                 None,
                             ) {
-                                Ok(provider) => (Some((provider, m.to_string())), String::new()),
+                                // 规范名（strip 前缀后的 wire 名）来自 resolve
+                                // 同源——pair 里不能放入参别名（带厂商前缀的
+                                // 别名原样上行会被对端拒识，BUG-20261130-003）。
+                                Ok((provider, canonical)) => {
+                                    (Some((provider, canonical)), String::new())
+                                }
                                 Err(e) => {
                                     let degrade = experts
                                         .as_ref()
