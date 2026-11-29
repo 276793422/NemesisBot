@@ -790,9 +790,17 @@ impl VaultMigrateReport {
         !self.migrated.is_empty()
     }
 
-    /// 无迁移也无断引（完全幂等重跑）。
+    /// 无迁移也无断引也无残留清扫（完全幂等重跑）。
+    ///
+    /// 残留清扫臂（config 已指 `vault:` + creds 留同名明文 + vault 在场）
+    /// 会真实改写 credentials.yaml（删除明文别名）——那不是 no-op，
+    /// `creds_changed` 必须参与判定。BUG-20261130-081：此前漏计导致 CLI
+    /// 把「已清扫明文」误报成「没有需要迁移的 key」。
     pub fn is_noop(&self) -> bool {
-        self.migrated.is_empty() && self.yaml_broken.is_empty() && self.reused == 0
+        self.migrated.is_empty()
+            && self.yaml_broken.is_empty()
+            && self.reused == 0
+            && !self.creds_changed
     }
 }
 

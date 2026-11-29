@@ -165,6 +165,44 @@ fn migrate_is_idempotent_and_keeps_env_refs() {
     assert!(cfg_text.contains("env:MY_KEY"));
 }
 
+/// 残留清扫经 CLI 壳全链（BUG-20261130-081 回归锁）：config 已指 vault: +
+/// creds 留同名明文 + vault 在场 → 壳层真实回写 credentials.yaml（明文
+/// 离盘），且 report 不是 no-op。修复前 is_noop() 漏计 creds_changed，
+/// CLI 早退臂谎报「没有需要迁移的 key」——credentials.yaml 被改写却对
+/// 用户零交代。
+#[test]
+fn migrate_residue_cleanup_rewrites_creds_and_reports_non_noop() {
+    let _g = MIGRATE_LOCK.lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let config_path = seed_config(
+        home,
+        r#"{"model_name":"m1","model":"openai/m1","api_key":"vault:legacy"}"#,
+    );
+    let cred_path = home.join("config").join("credentials.yaml");
+    std::fs::create_dir_all(cred_path.parent().unwrap()).unwrap();
+    std::fs::write(&cred_path, "keys:\n  legacy: \"sk-legacy-real\"\n").unwrap();
+
+    let mut store = test_store(home);
+    store.set("legacy", "sk-legacy-real", "model", "").unwrap();
+
+    let report = super::migrate_model_keys(&config_path, &cred_path, &mut store).unwrap();
+
+    assert_eq!(report.already_vault, 1);
+    assert!(report.creds_changed, "残留明文清扫照常");
+    assert!(
+        !report.is_noop(),
+        "清扫改写 creds 文件 = 非 no-op（BUG-20261130-081）"
+    );
+    // 壳层持久化：credentials.yaml 的明文别名已物理移除。
+    let creds: nemesis_config::credentials::CredentialsFile =
+        nemesis_config::credentials::load_credentials_file(&cred_path).unwrap();
+    assert!(!creds.keys.contains_key("legacy"), "明文彻底离盘");
+    // config 不动（已是 vault: 引用）。
+    let cfg_text = std::fs::read_to_string(&config_path).unwrap();
+    assert!(cfg_text.contains("vault:legacy"));
+}
+
 /// 别名冲突：同名异值加后缀，绝不覆盖；同值复用。
 #[test]
 fn migrate_conflict_suffix_never_overwrites() {
