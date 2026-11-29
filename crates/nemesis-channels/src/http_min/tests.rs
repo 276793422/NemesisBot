@@ -100,6 +100,35 @@ async fn oversize_declared_content_length_fails_fast() {
     }
 }
 
+/// BUG-20261129-063 回归锁：usize::MAX 量级畸形 CL（远程可控输入）——
+/// 旧实现 `hdr_end + cl` 裸加法 debug panic / release 回绕提前返回截断
+/// 请求；checked_add 后与「声明总量超帽」同语义 Oversize 诚实拒绝。
+#[tokio::test]
+async fn overflow_content_length_is_oversize_not_panic() {
+    let (addr, handle) = spawn_server(short_cfg()).await;
+    let head =
+        b"POST /x HTTP/1.1\r\nHost: t\r\nContent-Length: 18446744073709551615\r\n\r\nx".to_vec();
+    let _client = connect_and_write(addr, &[&head], Duration::ZERO).await;
+    match handle.await.unwrap() {
+        Err(MinReadError::Oversize) => {}
+        other => panic!("畸形 CL 应 Oversize，实际 {other:?}"),
+    }
+}
+
+/// 同族形态：usize::MAX CL 的 header-only 请求（无 body 尾巴字节）——
+/// 与上一测试覆盖两种线上形态，均断言 Oversize 诚实拒绝不 panic。
+#[tokio::test]
+async fn content_length_usize_max_is_oversize() {
+    let (addr, handle) = spawn_server(short_cfg()).await;
+    let head =
+        b"POST /x HTTP/1.1\r\nHost: t\r\nContent-Length: 18446744073709551615\r\n\r\n".to_vec();
+    let _client = connect_and_write(addr, &[&head], Duration::ZERO).await;
+    match handle.await.unwrap() {
+        Err(MinReadError::Oversize) => {}
+        other => panic!("usize::MAX CL 应 Oversize，实际 {other:?}"),
+    }
+}
+
 /// 无 CL + 持续灌数据超帽 → 缓冲超帽 Oversize。
 #[tokio::test]
 async fn buffer_over_cap_without_cl() {
