@@ -210,8 +210,18 @@ impl ProcessManager {
 
         info!("[ProcessManager] Child {} created (PID: {})", child_id, pid);
 
-        // Perform handshake via pipes
-        let handshake_result = self.perform_handshake(&child_id)?;
+        // Perform handshake via pipes. Err（如子进程已先退出 → stdin 写入
+        // EPIPE）也必须回收：`?` 直通会残留 children 条目（active_count
+        // 泄漏，CI 高载下 test_spawn_child_multiple_invocations_unique_ids
+        // 假红根源）。send_ws_key/send_window_data 的 Err 由下方 if-let
+        // 清理；这里对齐同一契约。
+        let handshake_result = match self.perform_handshake(&child_id) {
+            Ok(r) => r,
+            Err(e) => {
+                self.cleanup_failed_child(&child_id);
+                return Err(e);
+            }
+        };
         if !handshake_result.success {
             self.cleanup_failed_child(&child_id);
             return Err("handshake failed".to_string());

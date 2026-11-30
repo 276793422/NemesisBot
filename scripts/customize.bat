@@ -110,6 +110,15 @@ if errorlevel 1 (
     if exist "web\.env" del /q "web\.env"
 ) else (
     "%CFG%" export --frontend-env > "web\.env"
+    REM BUG-20261130-101：export 非零 = fatal（091 契约「scripts treat nonzero
+    REM as fatal」；bash 版由 set -e 天然落实，bat 版此前静默——失败时重定向
+    REM 已把 web\.env 截成空文件 = 前端按默认包含全量视图，与裁剪二进制漂移
+    REM （091 要防的 diverging frontend env 精确形态）。TOCTOU 防御臂：正常
+    REM 流程上方 --features 闸已先拦同一矛盾配置，本臂兜窗口内改配置/IO 错误。
+    if errorlevel 1 (
+        echo [customize] ERROR: frontend env export failed - aborting to avoid feature-gate drift.
+        exit /b 1
+    )
 )
 if not exist "web\package.json" exit /b 0
 echo [customize] building Vue frontend...

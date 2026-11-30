@@ -90,6 +90,17 @@ ignore = [
   # docs/INFO/2026-08-31_dependency-rules.md（2026-11-18）
   { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained per upstream announcement (chronotope/chrono#1768); no fix, all versions affected; core time infra used workspace-wide, migration (jiff) is a standalone refactor" },
   { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained per upstream announcement (chronotope/chrono#1768); no fix, all versions affected; transitive via nemesis-cron, migration is a standalone refactor" },
+  # curve25519-dalek 4.1.3 AVX-512 后端标量乘法算术错误（RUSTSEC-2026-0620，
+  # 修复在 ≥5.1.0 跨 major）。钉死链：ed25519-dalek 2.2.0 → curve25519-dalek
+  # 4.x（semver 无升级路径；ed25519-dalek 3.x 才用 curve25519 ^5，跨 major
+  # 迁移波及 cluster/connectors/security/skills/web/nemesisbot 六 crate，
+  # 属独立重构任务，非 SC 闸可修）。暴露面：受影响路径仅 AVX-512 后端——
+  # 4.x 需 nightly cfg unstable_avx512 显式启用，本项目 stable 构建、默认
+  # backend=auto（serial/avx2），编译期从未选择 AVX-512，运行时 CPU 特性
+  # 不触发。移除条件：ed25519-dalek 2.x 出 curve25519 5.x 兼容版或完成
+  # 3.x 迁移后 cargo update -p curve25519-dalek。台账：
+  # docs/INFO/2026-08-31_dependency-rules.md（2026-11-30）
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend scalar mult bug; fix >=5.1.0 cross-major; pinned 4.1.3 via ed25519-dalek 2.2 (3.x migration spans 6 crates); AVX-512 backend needs nightly cfg never enabled, stable default backend is serial/avx2" },
 ]
 
 [licenses]

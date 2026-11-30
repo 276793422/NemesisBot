@@ -92,6 +92,11 @@ impl AgentLoop {
         // learned floor 叠加：同模型已知需要更大输出时，本次请求直接从
         // floor 起步（config 值更大则尊重 config）。floor 来自上一轮撞顶
         // 学习；config mtime 变化已清空，用户显式配置不会被陈旧学习覆盖。
+        // caller 原始 cap 先落绑定（floor 叠加前）——收口处事实值判定用。
+        let caller_cap = options
+            .as_ref()
+            .and_then(|o| o.max_tokens)
+            .map(|t| t as u64);
         let learned = self.escalated_floor_for_model(model);
         let options = options.map(|mut o| {
             if learned > 0 && o.max_tokens.is_none_or(|t| (t as u64) < learned) {
@@ -166,7 +171,13 @@ impl AgentLoop {
             self.note_escalated_floor(model, next.unwrap_or(0));
         };
         let mut resp = resp;
-        if attempt > 0 {
+        // BUG-20261130-099 事实值语义：实际请求 cap ≠ caller 传入 cap
+        // （learned floor 预防性叠加 attempt==0，或翻倍阶梯 attempt>0）任一
+        // 发生即写 last-attempt cap。旧条件 `attempt > 0` 漏掉 floor 生效
+        // 未翻倍路径——escalated_to=None → 下游 token_cap 判定回落 stale
+        // config cap，完整响应 usage ≥ stale cap 被误判截断、合法
+        // tool_calls 静默丢弃（§6.2 注释声称防的恰是该场景）。
+        if current != caller_cap {
             // last attempt 的 max_tokens——token_cap 判定与触顶文案的事实值。
             resp.escalated_to = current;
         }

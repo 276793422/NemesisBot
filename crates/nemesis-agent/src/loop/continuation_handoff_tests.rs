@@ -1267,3 +1267,106 @@ async fn spawned_continuation_holds_in_flight_gauge_until_done() {
     al.stop();
     let _ = pump.await;
 }
+
+/// BUG-20261130-100：快照护栏（发现 G）保住的真实结果必须传导到活体装配。
+/// 快照槽位已带真实结果（「回调已到、续行未完」窗口内崩溃 → 步骤 4 merge
+/// 写回成功 → 重启恢复轮询回灌 "remote task not found"，tasks.rs 恢复链
+/// 的实际回灌形态）时，续行 LLM 请求里的任务结果必须是快照幸存的真实
+/// 结果——此前 apply 无条件种入回灌内容（not-found 覆盖 store 已落库的
+/// 真实结果），模型按「任务未找到」收口，快照里保住的真实结果无人消费
+/// （发现 G 修复只在快照表征防住，活体表征缺口）。
+#[tokio::test]
+async fn snapshot_survived_real_result_not_overridden_by_notfound_redelivery() {
+    let _logs = crate::test_support::capture_logs();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(16);
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut agent_loop = AgentLoop::new_bus(
+        Box::new(HandoffProvider::new(
+            vec![hs_resp("final reply based on survived result")],
+            calls.clone(),
+        )),
+        hs_config(),
+        out_tx,
+        ConcurrentMode::Reject,
+        8,
+        0,
+    );
+    let mgr = std::sync::Arc::new(crate::loop_continuation::ContinuationManager::new());
+    // 快照槽位带真实结果（崩溃前步骤 4 merge 写回后的盘上形态）。
+    crate::chat_log::append_chat_log("hsess", "user", "run the remote task");
+    mgr.save_continuation(
+        "hssurv",
+        vec![
+            LlmMessage {
+                role: "user".to_string(),
+                content: "run the remote task".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                images: Vec::new(),
+            },
+            LlmMessage {
+                role: "assistant".to_string(),
+                content: String::new(),
+                tool_calls: Some(vec![ToolCallInfo {
+                    id: "tc_hssurv".to_string(),
+                    name: "cluster_rpc".to_string(),
+                    arguments: "{}".to_string(),
+                }]),
+                tool_call_id: None,
+                reasoning_content: None,
+                images: Vec::new(),
+            },
+            LlmMessage {
+                role: "tool".to_string(),
+                content: "审查完成：3 个问题（真实结果）".to_string(),
+                tool_calls: None,
+                tool_call_id: Some("tc_hssurv".to_string()),
+                reasoning_content: None,
+                images: Vec::new(),
+            },
+        ],
+        "tc_hssurv",
+        "web",
+        "chatHS",
+        "hsess",
+        "",
+    )
+    .await;
+    agent_loop.set_continuation_manager(mgr);
+
+    // 回灌 not-found（A 崩溃恢复轮询 query_task_result 落在 B 端存档清理
+    // 之后的实际回灌形态）。
+    let msg = hs_msg(
+        &format!(
+            "{}hssurv",
+            nemesis_types::constants::CLUSTER_CONTINUATION_PREFIX
+        ),
+        "remote task not found",
+        std::collections::HashMap::new(),
+    );
+    in_tx.send(msg).await.unwrap();
+    drop(in_tx);
+    agent_loop.run_bus_owned(in_rx).await;
+
+    // 续行 LLM 请求必须携带快照幸存的真实结果，不得携带 not-found 文本。
+    let guard = calls.lock().unwrap();
+    assert!(!guard.is_empty(), "续行必须发起 LLM 调用");
+    let msgs = &guard[0].messages;
+    let not_found_leaked = msgs
+        .iter()
+        .any(|m| m.content.contains("remote task not found"));
+    assert!(
+        !not_found_leaked,
+        "回灌的 not-found 不得进入续行上下文（快照幸存结果优先）: {:?}",
+        msgs.iter().map(|m| m.content.as_str()).collect::<Vec<_>>()
+    );
+    let survived_present = msgs
+        .iter()
+        .any(|m| m.content.contains("审查完成：3 个问题（真实结果）"));
+    assert!(survived_present, "快照幸存的真实结果必须进入续行上下文");
+    drop(guard);
+    let out = out_rx.recv().await.expect("continuation final published");
+    assert!(out.content.contains("final reply based on survived result"));
+}

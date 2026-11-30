@@ -419,8 +419,9 @@ impl IRCChannel {
             let mut cancel_rx = cancel_rx;
             // 433（昵称冲突）后服务器侧实际昵称会变化，私聊判别（target ==
             // 本 bot 昵称）与重试基准必须跟随——此前每次 433 都用原始昵称
-            // 追加 `_`，连续冲突永不收敛。
-            let mut current_nick = config.nick.clone();
+            // 追加 `_`，连续冲突永不收敛。初始值在每个连接的 Ok 分支里
+            // 赋（见下方 BUG-20261130-098 复位注释），此声明只为持有槽位。
+            let mut current_nick;
 
             loop {
                 if !*running.read() {
@@ -431,6 +432,13 @@ impl IRCChannel {
                 let stream_result = TcpStream::connect(&config.server).await;
                 match stream_result {
                     Ok(stream) => {
+                        // BUG-20261130-098 重连复位：注册（build_registration）
+                        // 恒用 config.nick，current_nick 必须随本连接复位到同源
+                        // 值再跟随 433——否则上会话冲突昵称残留（如 nb_），下
+                        // 会话以 nb 注册成功后私聊判别（target == current_nick）
+                        // 全 miss：私聊折叠进 target=nb（bot 自己）会话且回复
+                        // 打给自己，发送者永远收不到应答。
+                        current_nick = config.nick.clone();
                         let (reader, writer) = tokio::io::split(stream);
 
                         // 写半部装载进共享写槽（此前是
