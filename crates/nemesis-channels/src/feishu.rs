@@ -590,6 +590,48 @@ impl FeishuChannel {
         }
     }
 
+    /// Binary 帧事件提取 + 发布（BUG-20261201-121）。
+    ///
+    /// Text 帧解析失败已在 BUG-20261130-085 修复为诚实告警（该轮注释明言
+    /// 横向排查 grep 只扫 `.json()` 形态、未覆盖 ws 帧 from_str 位点——
+    /// 修复落在了 Text 分支，同函数 Binary 分支的两个 `if let Ok` 静默
+    /// 位点漏网：帧已送达、解析失败、零信号丢事件，与 Text 分支修复前
+    /// 同构）。现对齐 085 修复语义：解析失败 warn（帧丢失可见），传输层
+    /// 正常不触发重连。抽成关联函数以便单测锁行为。
+    fn parse_and_publish_binary_frame(
+        data: &[u8],
+        bus_sender: &broadcast::Sender<InboundMessage>,
+        allow_from: &[String],
+        dedup: &EventDedup,
+    ) {
+        if let Some(event_str) = extract_json_from_protobuf_frame(data) {
+            match serde_json::from_str::<serde_json::Value>(&event_str) {
+                Ok(event_json) => {
+                    Self::parse_and_publish_event(&event_json, bus_sender, allow_from, dedup);
+                }
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        "[FeishuChannel] ws binary frame extracted JSON parse failed, event lost"
+                    );
+                }
+            }
+        } else {
+            // Try parsing the whole binary as JSON (fallback)
+            match serde_json::from_slice::<serde_json::Value>(data) {
+                Ok(event_json) => {
+                    Self::parse_and_publish_event(&event_json, bus_sender, allow_from, dedup);
+                }
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        "[FeishuChannel] ws binary frame parse failed, event lost"
+                    );
+                }
+            }
+        }
+    }
+
     /// 循环尾退避等待：睡满 `backoff` 返回 true；等待期间取消被触发
     /// （oneshot 完成，含 sender 侧 drop）返回 false。
     /// 循环尾旧形态 `select! { sleep => {}, async {} => {} }`
@@ -759,26 +801,12 @@ impl FeishuChannel {
                                             // The protobuf frame structure places the payload
                                             // after the headers. We attempt to find JSON within
                                             // the binary data.
-                                            if let Some(event_str) = extract_json_from_protobuf_frame(&data) {
-                                                if let Ok(event_json) = serde_json::from_str::<serde_json::Value>(&event_str) {
-                                                    Self::parse_and_publish_event(
-                                                        &event_json,
-                                                        &bus_sender,
-                                                        &allow_from,
-                                                        &event_dedup,
-                                                    );
-                                                }
-                                            } else {
-                                                // Try parsing the whole binary as JSON (fallback)
-                                                if let Ok(event_json) = serde_json::from_slice::<serde_json::Value>(&data) {
-                                                    Self::parse_and_publish_event(
-                                                        &event_json,
-                                                        &bus_sender,
-                                                        &allow_from,
-                                                        &event_dedup,
-                                                    );
-                                                }
-                                            }
+                                            Self::parse_and_publish_binary_frame(
+                                                &data,
+                                                &bus_sender,
+                                                &allow_from,
+                                                &event_dedup,
+                                            );
                                         }
                                         Some(Ok(Message::Ping(payload))) => {
                                             // BUG-20261115-016：有界写，超时静默放弃本帧
