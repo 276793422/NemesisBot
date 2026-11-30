@@ -478,6 +478,7 @@ impl BaseChannel {
 /// 是平台侧机器形态（各通道闸前已按平台约定归一），不做 trim。
 /// 注意：`@` 剥离是 telegram/IRC/base.is_allowed 各自的平台语义，不在
 /// 此处统一（矩阵句柄/Bluesky handle 的 `@` 含义按平台各异）。
+#[allow(dead_code)] // 同房规：消费者（bluesky/dingtalk/discord 等 14 通道）默认 features 不编译
 pub(crate) fn allow_list_contains(allow_from: &[String], sender_id: &str) -> bool {
     allow_from.iter().any(|entry| entry.trim() == sender_id)
 }

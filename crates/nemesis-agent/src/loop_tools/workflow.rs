@@ -68,8 +68,11 @@ pub struct WorkflowTool {
 
 /// 在途计数 guard：drop 时回滚计数。run 的 future 被取消（tokio 选择性
 /// drop / 上层 abort）时 `fetch_sub` 仍会执行——计数不泄漏、闸不永久收紧。
+/// 与宿主结构体同门：workflow feature 关时构造点缺席，无门会报 dead_code。
+#[cfg(feature = "workflow")]
 struct InFlightGuard<'a>(&'a std::sync::atomic::AtomicU32);
 
+#[cfg(feature = "workflow")]
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);

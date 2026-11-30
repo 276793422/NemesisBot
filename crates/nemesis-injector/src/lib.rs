@@ -308,10 +308,9 @@ pub fn launch_and_inject_with_env(
         // WOW64 检查（仅 x64）——查询失败也诚实拒绝（fail-closed）：位数
         // 未知时继续注入 = 32 位宿主被 x64 shellcode 写 EP 必崩。与
         // validate_dll_path 的 spawn 前 fail-fast 同一纪律（BUG-20261129-035）。
-        check_target_arch(hp).map_err(|e| {
+        check_target_arch(hp).inspect_err(|_| {
             CloseHandle(ht);
             CloseHandle(hp);
-            e
         })?;
 
         let result = inject_ep_hijack(hp, dll_path);
