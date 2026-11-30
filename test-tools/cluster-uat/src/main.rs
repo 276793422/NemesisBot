@@ -16125,7 +16125,14 @@ async fn main() {
         if n != 0 {
             return fail("VM-SYNC-1", format!("gateway-2 退出后残留 {n} 个 qemu-system 进程"));
         }
-        let _ = std::fs::remove_dir_all(&proj_dir);
+        // BUG-20261130-089：收尾清扫失败被 `let _` 吞掉 = 残留目录打红下一轮
+        //（T-MRG-1 同族实录）——韧性重试，耗尽诚实说话。
+        if !nemesis_utils::fsutil::remove_dir_all_resilient(&proj_dir) {
+            eprintln!(
+                "[vm-sync-1] 收尾清扫 {} 失败，残留可能影响下一轮",
+                proj_dir.display()
+            );
+        }
         pass(
             "VM-SYNC-1",
             "项目会话文件交换两臂通过（重启物化→切档→gate push PUSH_ARM_V1→hook pull VM_PULL_V2 回传宿主→sync.status 基线+commit 在→零残留）",
