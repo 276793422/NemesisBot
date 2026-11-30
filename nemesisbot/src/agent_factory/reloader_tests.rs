@@ -84,7 +84,11 @@ fn reload_patch_writes_vault_ref_and_rebuilds() {
     let r = reloader_for(&home);
     let result = r.reload_provider("testai/mini-model", Some("model/testai/mini-model"));
     nemesis_config::clear_global_vault_resolver();
-    let provider = result.expect("patch + rebuild 应成功（离线构造安全条目）");
+    // 返回（provider, 规范名）对——规范名必须是 strip 前缀后的 wire 名，
+    // 不得是入参别名（BUG-20261130-003：`testai/mini-model` 原样上行
+    // wire 会被对端拒识）。
+    let (provider, canonical) = result.expect("patch + rebuild 应成功（离线构造安全条目）");
+    assert_eq!(canonical, "mini-model", "规范名应为 strip 前缀后的 wire 名");
     // 条目 api_key 已改写为 vault 引用（config 不落明文）。
     assert_eq!(read_entry_api_key(&home), "vault:model/testai/mini-model");
     // 重建产物可用（非空 Arc）。
@@ -96,8 +100,10 @@ fn reload_none_keeps_file_intact() {
     let home = unique_home("nopatch");
     write_config(&home, "sk-plain");
     let r = reloader_for(&home);
-    r.reload_provider("testai/mini-model", None)
+    let (_, canonical) = r
+        .reload_provider("testai/mini-model", None)
         .expect("None 路径纯重读装配应成功");
+    assert_eq!(canonical, "mini-model");
     // 文件未被触碰：api_key 仍是明文原值。
     assert_eq!(read_entry_api_key(&home), "sk-plain");
 }

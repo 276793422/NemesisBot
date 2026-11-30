@@ -1815,12 +1815,12 @@ fn project_expert_spawn_fixture(
         if key.starts_with("ghost") {
             return Err(format!("Unknown expert '{key}'. Hired experts: rust-guru."));
         }
-        Ok(nemesis_agent::loop_tools::ExpertDispatch {
-            slug: key.trim().to_lowercase(),
-            name: key.to_string(),
-            prompt: format!("EXPERT_PROMPT_OF_{key}"),
-            model: String::new(),
-        })
+        Ok(nemesis_agent::loop_tools::ExpertDispatch::fenced(
+            key.trim().to_lowercase(),
+            key.to_string(),
+            format!("EXPERT_PROMPT_OF_{key}"),
+            String::new(),
+        ))
     });
     let handle = nemesis_agent::loop_tools::ExpertsHandle {
         roster: std::sync::Arc::new(|| nemesis_agent::loop_tools::ExpertsRoster {

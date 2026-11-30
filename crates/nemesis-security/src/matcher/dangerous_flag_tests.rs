@@ -80,6 +80,34 @@ fn test_rm_without_force_not_hit() {
 }
 
 #[test]
+fn test_rm_mixed_flag_forms_hit() {
+    // BUG-20261130-096：混合形态必须命中——旧实现 split 只认（-r+-f）或
+    // （--recursive+--force）纯对、combo 排除长旗标，混合形态零命中可绕过
+    // 旗标闸（allow 粗规则罩不住破坏性 flag 升级的刹车穿洞）。
+    assert_eq!(scan("rm --recursive -f /tmp/x"), vec!["-rf"]);
+    assert_eq!(scan("rm -r --force /tmp/x"), vec!["-rf"]);
+    // 跨 token 短旗标簇同缺陷：-rd（递归簇）+ 独立 -f 必须命中。
+    assert_eq!(scan("rm -rd -f /tmp/x"), vec!["-rf"]);
+}
+
+#[test]
+fn test_rm_single_family_not_hit() {
+    // 防误报边界：递归/强制任一单独不拦（词表从紧语义不变）；长旗标不进
+    // 字符簇判定（--verbose 含 'r' 但非递归，不得误判）。
+    assert!(scan("rm --recursive /tmp/x").is_empty());
+    assert!(scan("rm --force /tmp/x").is_empty());
+    assert!(scan("rm -rd /tmp/x").is_empty());
+    assert!(scan("rm --verbose file.txt").is_empty());
+}
+
+#[test]
+fn test_git_checkout_force_short_form_hit() {
+    // BUG-20261130-096 横向：checkout 短形态 -f 同为破坏性（弃工作区改动），
+    // 与 push 臂 -f 同款覆盖；restore 无 -f 形态，误命中方向=多弹卡（fail-closed）。
+    assert_eq!(scan("git checkout -f main"), vec!["--force"]);
+}
+
+#[test]
 fn test_taskkill_force_hit() {
     // /F 经归一化小写命中；//F 是 git-bash 转义形态，同义命中。
     assert_eq!(scan("taskkill /F /PID 123"), vec!["/f"]);

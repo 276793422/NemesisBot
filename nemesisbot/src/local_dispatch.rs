@@ -373,7 +373,8 @@ impl ExecutionBackend for GatewayLocalExecutor {
                 .ok_or_else(|| format!("专家「{slug}」不可用：专家子系统未装配"))?;
             let policy = (handle.policy)();
             let d = (handle.resolve)(slug)?;
-            expert_system_prompt = Some(d.prompt);
+            // 构造级强制后 prompt 字段模块私有，crate 外读取走 getter。
+            expert_system_prompt = Some(d.prompt().to_string());
             let m = d.model.trim().to_string();
             if !m.is_empty() {
                 match nemesis_agent::r#loop::ProviderReloader::reload_provider(
@@ -381,11 +382,11 @@ impl ExecutionBackend for GatewayLocalExecutor {
                     &m,
                     None,
                 ) {
-                    Ok(provider) => {
-                        expert_model_swap = Some((
-                            provider,
-                            crate::agent_factory::shared::expert_swap_model_name(&m),
-                        ));
+                    // 规范名（strip 前缀后的 wire 名）来自 resolve 同源——
+                    // pair 里不能放入参别名（带厂商前缀的别名原样上行会被
+                    // 对端拒识，BUG-20261130-003）。
+                    Ok((provider, canonical)) => {
+                        expert_model_swap = Some((provider, canonical));
                     }
                     Err(e) => {
                         if policy.degrade {

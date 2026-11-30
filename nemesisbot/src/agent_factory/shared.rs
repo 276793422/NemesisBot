@@ -145,7 +145,7 @@ impl nemesis_agent::r#loop::ProviderReloader for ModelProviderReloader {
         &self,
         model: &str,
         patch_alias: Option<&str>,
-    ) -> Result<Arc<dyn nemesis_agent::r#loop::LlmProvider>, String> {
+    ) -> Result<(Arc<dyn nemesis_agent::r#loop::LlmProvider>, String), String> {
         // 1. raw patch：条目 api_key → `vault:<alias>`（原子写，失败原文件
         // 不动；凭据值本体不进 config——只写引用）。
         if let Some(alias) = patch_alias {
@@ -202,10 +202,14 @@ impl nemesis_agent::r#loop::ProviderReloader for ModelProviderReloader {
         }
         let provider_arc: Arc<dyn nemesis_providers::router::LLMProvider> =
             wrap_fallback_chain(&cfg, model, &self.workspace, provider);
-        Ok(Arc::new(ProviderAdapter::new(
-            provider_arc,
-            resolution.model_name,
-        )))
+        // 规范模型名随 provider 一并返回（resolve 同源产出）——调用方消费
+        // 此名上行 wire，不得用入参别名（`cc/xxx` 形态原样上行会被对端
+        // 拒识，BUG-20261130-003）。
+        let model_name = resolution.model_name.clone();
+        Ok((
+            Arc::new(ProviderAdapter::new(provider_arc, model_name.clone())),
+            model_name,
+        ))
     }
 }
 
@@ -707,6 +711,8 @@ pub(super) fn inject_spawn_fn(
                 // 自拟提示词 ad-hoc 派发——ExpertDispatch 同构消费
                 //（agent_id=expert:ad-hoc、role=None、提示词整体替换、
                 // model 空 = 主模型），与专家派发同一管线零新旁路。
+                // 2026-11-30 构造级强制：ad-hoc 同走 fenced()——主 agent
+                // 自拟的提示词同样被围栏罩住（同风险类，正向收紧）。
                 let expert_dispatch = if !expert.is_empty() {
                     match &experts {
                         Some(h) => Some((h.resolve)(&expert)?),
@@ -717,12 +723,12 @@ pub(super) fn inject_spawn_fn(
                         }
                     }
                 } else if !prompt.is_empty() {
-                    Some(nemesis_agent::loop_tools::ExpertDispatch {
-                        slug: "ad-hoc".to_string(),
-                        name: "ad-hoc".to_string(),
-                        prompt: prompt.clone(),
-                        model: String::new(),
-                    })
+                    Some(nemesis_agent::loop_tools::ExpertDispatch::fenced(
+                        "ad-hoc".to_string(),
+                        "ad-hoc".to_string(),
+                        prompt.clone(),
+                        String::new(),
+                    ))
                 } else {
                     None
                 };
@@ -740,10 +746,12 @@ pub(super) fn inject_spawn_fn(
                                 m,
                                 None,
                             ) {
-                                Ok(provider) => (
-                                    Some((provider, expert_swap_model_name(m))),
-                                    String::new(),
-                                ),
+                                // 规范名（strip 前缀后的 wire 名）来自 resolve
+                                // 同源——pair 里不能放入参别名（带厂商前缀的
+                                // 别名原样上行会被对端拒识，BUG-20261130-003）。
+                                Ok((provider, canonical)) => {
+                                    (Some((provider, canonical)), String::new())
+                                }
                                 Err(e) => {
                                     let degrade = experts
                                         .as_ref()
@@ -840,7 +848,7 @@ pub(super) fn inject_spawn_fn(
                                 // 默认子代理旧行为字节不变）。
                                 system_prompt: expert_dispatch
                                     .as_ref()
-                                    .map(|d| d.prompt.as_str()),
+                                    .map(|d| d.prompt()),
                                 // 专家模型覆盖（ready-made (provider, 模型名)；
                                 // None = 主模型字节不变）。
                                 model_swap: expert_model_swap.as_ref(),
@@ -970,7 +978,7 @@ pub(super) fn inject_spawn_fn(
                                         // 专家系统提示词 + 模型覆盖（与前台同源）。
                                         system_prompt: expert_dispatch
                                             .as_ref()
-                                            .map(|d| d.prompt.as_str()),
+                                            .map(|d| d.prompt()),
                                         model_swap: expert_model_swap.as_ref(),
                                         // 子代理可见性：会话键/注册表 id 同键；
                                         // 取消令牌直达执行链；完成状态自动收尾。
@@ -1084,23 +1092,6 @@ pub(super) fn inject_steer_fn(
             .ok_or_else(|| "agent loop is being rebuilt; retry shortly".to_string())?;
         loop_arc.steer_subagent(id, instruction)
     }));
-}
-
-/// 专家模型覆盖的配对名归一（单一真相源）：原始别名剥 vendor 前缀取裸名
-/// （尾段；无 '/' 即原值，幂等）。
-///
-/// 活 gateway 的 active_model 约定是剥前缀裸名——provider_resolver
-/// `resolve_from_model_config` 对含 '/' 的 model 切尾段；CLI
-/// `model add --default` 写的 `agents.defaults.llm` 也是裸名（见
-/// `nemesis_types::capability::find_model_entry` 文档）。provider 由
-/// reload_provider 按别名条目重建后，配对名必须同口径：直接配原始别名
-/// 会让 codex lane 的 `resolve_codex_model` 对带 '/' 的名字走
-/// 「non-openai model namespace」臂**静默回落 `CODEX_DEFAULT_MODEL`
-/// （gpt-5.2）**——真机实证（2026-11-30 四场景 T2）：专家子代理请求携带
-/// gpt-5.2 被上游 400，主链路（裸名）同端点同模型正常。
-pub(crate) fn expert_swap_model_name(alias: &str) -> String {
-    let a = alias.trim();
-    a.rsplit('/').next().unwrap_or(a).to_string()
 }
 
 /// 图像模型解析（generate_image 注册闸的单一裁决点）。

@@ -232,7 +232,9 @@ fn test_append_guard_excludes_reindex() {
         reindex_session_logs();
         tx.send(()).ok(); // reindex finished
     });
-    rx.recv_timeout(std::time::Duration::from_secs(5))
+    // 30s 预算只兜极端负载下的 spawn 调度延迟（消息到达即返回，正常路径
+    // 零成本）；「blocked」断言由互斥保证，与等待预算无关。
+    rx.recv_timeout(std::time::Duration::from_secs(30))
         .expect("reindex thread started");
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert!(
@@ -242,7 +244,7 @@ fn test_append_guard_excludes_reindex() {
     );
     drop(guard);
     h.join().expect("reindex thread joins");
-    rx.recv_timeout(std::time::Duration::from_secs(5))
+    rx.recv_timeout(std::time::Duration::from_secs(30))
         .expect("reindex completes after guard drop");
 
     // The locked variant indexed the row exactly once (and the racing
@@ -425,9 +427,18 @@ fn test_trash_invalidates_incremental_baseline() {
 // （半索引文件被恒跳过，尾部缺口持久到 mtime 再变）。
 // ---------------------------------------------------------------------------
 
-/// busy_timeout 通路：外部短写锁（300ms 后提交）期间的增量插行必须退避
-/// 等锁落行，而不是瞬间 BUSY 丢行。search 不经 reindex 直查——证明行
-/// 确实由增量路径在锁窗口内落库（旧行为查不到）。
+/// busy_timeout 通路：外部写锁期间落盘的增量插行必须退避等锁落行，而不
+/// 是瞬间 BUSY 丢行。search 不经 reindex 直查——证明行确实由增量路径在
+/// 锁窗口内落库（旧行为查不到）。
+///
+/// 确定性设计（2026-11-30 偶发根治）：提交线程改信道握手，放行点 =
+/// 「文件行可见」。write_chat_entry 的写入顺序是取 append_guard → 写
+/// 文件行 → 持同锁插索引（chat_log.rs 单一顺序），文件行可见严格先于
+/// 索引插入尝试；轮询文件只读不触碰索引互斥。行可见后再给 250ms 余量
+/// 确保插入语句已进入锁内尝试（写→插 µs 级；若 busy 通路已坏、插入瞬
+/// 间失败，这 250ms 不会让它复活——「旧行为必红」性质保持）。旧形态的
+/// 固定 300ms 提交依赖负载下主线程 50ms 内到达插入点——极端负载下插入
+/// 晚于提交 = 退避场景形同虚设（回归锁失效方向）；握手后顺序由测试强制。
 #[test]
 fn test_busy_timeout_lets_incremental_append_through_external_lock() {
     let _g = family_guard();
@@ -439,17 +450,47 @@ fn test_busy_timeout_lets_incremental_append_through_external_lock() {
     let ext = rusqlite::Connection::open(&db_path).expect("external conn opens");
     ext.execute_batch("BEGIN IMMEDIATE;")
         .expect("external write lock taken");
-    // 提交点 300ms << busy_timeout 5000ms：插行等锁后必然落行。
+    // 提交线程等信号：文件行可见 + 余量之前不放行。
+    let (commit_tx, commit_rx) = std::sync::mpsc::channel();
     let h = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        commit_rx.recv().expect("commit signal received");
         ext.execute_batch("COMMIT;").expect("external commit");
     });
-    std::thread::sleep(std::time::Duration::from_millis(50)); // 锁已布好
-    append_chat_log(&k, "assistant", "locked window marker xq9z");
+
+    // 后台 append：行落文件 → 尝试插索引（被外部锁退避阻塞或已落行）。
+    let k2 = k.clone();
+    let h2 = std::thread::spawn(move || {
+        append_chat_log(&k2, "assistant", "locked window marker xq9z");
+    });
+
+    // 放行点 = 文件行可见（严格先于索引插入尝试；30s 预算只兜调度极端
+    // 延迟，正常 <10ms）。
+    let stem = k.replace(':', "_");
+    let path = nemesis_path::default_path_manager()
+        .sessions_log_dir()
+        .join(format!("{stem}.jsonl"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let seen = std::fs::read_to_string(&path)
+            .map(|s| s.contains("xq9z"))
+            .unwrap_or(false);
+        if seen {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "append never wrote the jsonl line (thread lost?)"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // 余量：插入语句确实到达锁内；commit 之后 busy 退避中的重试必然落行
+    // （预算 5s >> 250ms，极端调度延迟下插入晚于提交也只会无竞争落行=绿）。
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    commit_tx.send(()).expect("commit signal sent");
     h.join().expect("commit thread joins");
+    h2.join().expect("append thread joins");
 
     // 不 reindex 直查：行必须已在增量路径落库。
-    let stem = k.replace(':', "_");
     let hits: Vec<_> = search("xq9z", 50)
         .into_iter()
         .filter(|hit| hit.session_key == stem)
@@ -463,26 +504,48 @@ fn test_busy_timeout_lets_incremental_append_through_external_lock() {
     delete_chat_log(&k);
 }
 
-/// 半索引不留死账：外部锁持有超过 busy_timeout 窗口（6s 提交 > 5s 退避）
-/// 时 reindex 的 DELETE 必然失败——本文件必须诚实让位（不索引、不登记
-/// mtime），锁释放后的下一轮 reindex 整文件重建成功并可检索。旧行为：
-/// 失败仍登记 mtime → 后续 reindex 恒按 fresh 跳过 → 尾部缺口持久。
+/// 半索引不留死账：外部锁持有超过 busy_timeout 窗口时 reindex 的 DELETE
+/// 必然失败——本文件必须诚实让位（不索引、不登记 mtime），锁释放后的
+/// 下一轮 reindex 整文件重建成功并可检索。旧行为：失败仍登记 mtime →
+/// 后续 reindex 恒按 fresh 跳过 → 尾部缺口持久。
+///
+/// 确定性设计（2026-11-30 偶发根治，两处）：
+/// ① 提交时机改信道握手——rows==0 断言通过之前外部锁绝不释放。SQLite
+///    默认 busy handler 的放弃判据是「计划睡眠累计预算」而非墙钟
+///    deadline：负载下每次 sleep 实际执行超出计划值，放弃点墙钟漂移
+///    （隔离实验 30 样本 5.58~6.34s 双峰，精确劈在锁释放点）——若锁恰
+///    在最后一次允许的重试睡醒后才释放，该次重试合法成功（DELETE Ok →
+///    rows=1）。固定提交时刻的旧形态在该机制下于负载机上 27% 假红
+///    （4/15 复现）；握手后提交时机由主线程在断言前提成立后才放行。
+/// ② 注册摘除（invalidate_session）替代「追加触发 mtime 变化」作为
+///    reindex 重读本文件的触发器：reindex 的增量判定读 read_dir +
+///    DirEntry::metadata 的枚举数据，CPU 饱和下 NTFS 元数据刷新可被
+///    系统工作线程饿到秒级以上（独立探针 40 样本实测：19 例追加+关
+///    句柄后 30s 内枚举 mtime 不更新）——追加后 mtime 滞后 =
+///    skipped_fresh 空转让 rows==0 假通过、rows2 同因归零假红（负载
+///    实测 2.10s 快败形态，原版与本用例共用该前提）。摘登记后 reindex
+///    恒走「从未索引」路径，DELETE-first/失败不登记/锁释放后重建的
+///    契约照常被锁死（旧行为死登记 → rows2 恒 0 仍必红），且断言前提
+///    与枚举元数据可见性完全解耦。
 #[test]
 fn test_reindex_under_external_lock_leaves_no_stale_registration() {
     let _g = family_guard();
     let k = fresh_session("stale");
     append_chat_log(&k, "user", "registered baseline marlinspike");
     reindex_session_logs();
-    // mtime 变化（新行落文件），触发下一轮 reindex 重读本文件。
     append_chat_log(&k, "assistant", "tail marker after mtime lemgrino");
+    // ② 摘登记：DELETE-first 路径必然执行，不再依赖追加后 mtime 的枚举
+    // 可见性（skipped_fresh 空转通道封死）。
+    nemesis_agent::history_search::invalidate_session(&k);
 
     let db_path = nemesis_agent::history_search::index_db_path();
     let ext = rusqlite::Connection::open(&db_path).expect("external conn opens");
     ext.execute_batch("BEGIN IMMEDIATE;")
         .expect("external write lock taken");
-    // 提交点（6s）晚于 busy_timeout 窗口（5s）：DELETE 等满退避后失败。
+    // 提交线程等信号：rows 已定（DELETE 已失败让位）之前不放行。
+    let (commit_tx, commit_rx) = std::sync::mpsc::channel();
     let h = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(6000));
+        commit_rx.recv().expect("commit signal received");
         ext.execute_batch("COMMIT;").expect("external commit");
     });
 
@@ -491,6 +554,7 @@ fn test_reindex_under_external_lock_leaves_no_stale_registration() {
     let rows = reindex_session_logs();
     assert_eq!(rows, 0, "locked file must not be counted as indexed");
 
+    commit_tx.send(()).expect("commit signal sent");
     h.join().expect("commit thread joins");
 
     // 锁释放后的下一轮 reindex：本文件已变化且未登记 → 整文件重建。

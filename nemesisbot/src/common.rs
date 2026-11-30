@@ -917,25 +917,12 @@ pub fn resolve_auth_token_or_random(raw: &str, field: &str) -> String {
 // SEC-001：本机 → 远程可达模式的凭据引导状态机（隐式，无新增持久字段）
 // ---------------------------------------------------------------------------
 
-/// onboard 新装写入的固定初始 web 令牌（`commands/onboard.rs` 同源引用）。
-/// 引导值集合 = { `""`（模板缺省，verify_token 对空期望放行所有人）, 本常量 }。
-pub const BOOTSTRAP_WEB_TOKEN: &str = "276793422";
-
-/// SEC-001 引导态凭据判定：web 控制面凭据仍是「引导值」时返回 true。
-///
-/// 隐式状态机的唯一判定点——判断基于 config 原始值：
-/// - 空 / [`BOOTSTRAP_WEB_TOKEN`] → bootstrap（true）
-/// - `vault:` / `env:` / `yaml:` 引用 → 已初始化的正式凭据（false）
-/// - 其余任何非空值 = 用户已显式设置（false）
-///
-/// 不变量：**引导态凭据只允许守护回环控制面**（消费方见
-/// [`ensure_control_plane_credential`]）。恢复旧配置 / 重复 onboard 后若
-/// 原始值真是引导值，它就该被视为 bootstrap——语义正确而非缺陷；
-/// 「设置新令牌并标记 initialized」由换掉引导值天然达成，无状态与值失步。
-pub fn is_bootstrap_web_credential(raw: &str) -> bool {
-    let v = raw.trim();
-    v.is_empty() || v == BOOTSTRAP_WEB_TOKEN
-}
+// BUG-20261130-093：`BOOTSTRAP_WEB_TOKEN` / `is_bootstrap_web_credential`
+// 下沉 nemesis-utils `bootstrap` 模块（WS 升级 drive-by 闸需要
+// nemesis-web / nemesis-channels 在不依赖主 crate 的前提下判同一引导集；
+// 依赖方向 web/channels → utils 合法、→ 主 crate 非法）。`pub use`
+// 保持本路径公共 API 与既有引用点零变化；语义文档随下沉迁至 utils。
+pub use nemesis_utils::bootstrap::{BOOTSTRAP_WEB_TOKEN, is_bootstrap_web_credential};
 
 /// SEC-001：绑定 host 是否只落回环。返回 `None` = 无法判定（主机名解析
 /// 失败或零结果）——调用方放行：绑不上的地址不构成暴露面，让既有 bind

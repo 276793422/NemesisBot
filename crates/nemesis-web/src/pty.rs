@@ -198,8 +198,15 @@ pub(crate) struct PtyQuery {
 pub(crate) async fn handle_pty_upgrade(
     ws: WebSocketUpgrade,
     Query(query): Query<PtyQuery>,
+    headers: axum::http::HeaderMap,
     State(state): State<Arc<AppState>>,
 ) -> axum::response::Response {
+    // drive-by 闸（BUG-20261130-093）：引导凭据态 Origin 校验——
+    // /ws/pty 直通 shell，是 drive-by 面上最重的一扇门（PTY 会话内
+    // 命令不经安全审批管线）。
+    if let Err(resp) = crate::ws_gate::driveby_gate(&state, &headers) {
+        return resp;
+    }
     // 运行闸：config.json terminal.enabled（默认 false）。端点关闭时
     // 404——不向未启用者暴露探测面。
     let Some(cfg) = read_terminal_config() else {

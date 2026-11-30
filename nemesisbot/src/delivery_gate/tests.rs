@@ -507,3 +507,61 @@ fn exec_capture_survives_worker_commit_with_frozen_baseline() {
         "自愈路径 repo_base_sha 同样锚定基线 commit"
     );
 }
+
+/// BUG-20261130-095 回归锁：wire 可控 task_id（`../` 穿越）不得让影子库
+/// 路径逃出 workspace。既有链路里 shadow_root = logs/exec_checkpoints/{id}.git
+/// 裸拼，cleanup（`remove_dir_all_resilient`）在后端回落与捕获失败臂都会
+/// 递归删除 shadow_root——穿越 id 会把 workspace 外的目标目录（此处以预置
+/// marker 的 `victim.git` 为证）整个删掉（task_id 以 `/` 结尾还能精确命中
+/// 真实仓库的 `.git`）。修复后 id 白名单消毒：shadow/patch 双汇点钉在
+/// `logs/` 内，外部目录零触碰。
+#[test]
+fn hostile_task_id_cannot_escape_workspace_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = dir.path().join("exec");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&exec).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(exec.join("lib.rs"), "fn a() {}\n").unwrap();
+    let base_sha = ensure_exec_repo(&exec).expect("基线就绪");
+
+    // workspace 外的受害者目录（模拟其它仓库的 .git / 任意 *.git 目录）。
+    let victim = dir.path().join("victim.git");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("marker.txt"), "keep").unwrap();
+
+    // 穿越 id：shadow_root = <ws>/logs/exec_checkpoints/../../../victim.git
+    // = <tmp>/victim.git（workspace 外——exec_checkpoints 之下上跳 3 层）。
+    let out = capture_task_delivery_exec(
+        &exec,
+        &ws,
+        "../../../victim",
+        "node-b",
+        Vec::new(),
+        Some(&base_sha),
+    );
+
+    // 核心断言：证据目录原封不动（marker 在场 = 未被影子库 init/cleanup
+    // 触碰——修复前 cleanup 会把它整个递归删除）。
+    assert!(
+        victim.join("marker.txt").is_file(),
+        "workspace 外 victim.git 不得被影子库 cleanup 递归删除（BUG-20261130-095）"
+    );
+    assert!(victim.is_dir(), "victim.git 目录本身必须在场");
+
+    // 消毒后 shadow/patch 都钉在 logs 内：消毒名 = `../../../` 共 9 个
+    // 非白名单字符各换一 `_` + victim。patch 留底落主 workspace（分支名
+    // 合法 → 捕获成功），穿越汇点消失。
+    let safe_id = format!("{}victim", "_".repeat(9));
+    let payload = out.expect("消毒后分支名合法，捕获成功");
+    let obj = payload.as_object().expect("delivery 是 JSON object");
+    assert_eq!(obj["task_id"], safe_id, "wire task_id 回显消毒后的 id");
+    let patch_on_disk = ws
+        .join("logs")
+        .join("deliveries")
+        .join(format!("{safe_id}.patch"));
+    assert!(
+        patch_on_disk.is_file(),
+        "patch 留底落消毒名（workspace 内），不落穿越路径"
+    );
+}

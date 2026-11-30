@@ -70,20 +70,13 @@ fn fm_manual() -> String {
     "manual".to_string()
 }
 
-/// 专家工作纪律围栏（dispatch 时系统前置注入，不落 EXPERT.md）：行为契约
-/// 是系统内容，与专家人格分离——专家页编辑/落盘的始终是纯人格内容，
-/// 围栏升级无需重雇，超市雇佣与手动创建的专家一视同仁被罩住。
-/// 交付纪律段（2026-11-30 修复 7）：四场景真机 4× UNSURE 同根——专家交付
-/// 只报「全绿」不带命令输出，评审侧「自报≠独立证据」恒判 UNSURE 转人工。
-/// 纪律进围栏 = board 本地派发（local_dispatch）与 spawn 委派两条专家腿
-/// 的唯一共同必经点，一处追加两腿同罩。
-const EXPERT_FENCE: &str = "\
-## 专家工作纪律（系统注入，非人格内容）
-- 你是被主 Agent 委派的独立专家子代理，专注完成委派的专业任务。
-- 只在委派范围内工作，不越界改动无关内容。
-- 完成后给出结论性汇报：做了什么、结果如何、遗留风险。
-- [交付纪律] 交付文本必须包含：①实际执行的验证命令原文；②完整关键输出（含退出码）；③改动文件清单。仅结论性描述不构成验收证据，评审将按纪律转人工。
-- 超出专业范围或信息不足时，如实说明，不猜测硬编。";
+// 专家工作纪律围栏（EXPERT_FENCE）2026-11-30 构造级强制批迁往 agent
+// crate（`nemesis_agent::loop_tools::spawn`）——注入焊死在
+// `ExpertDispatch::fenced` 唯一构造入口，本文件不再持有围栏文本。
+// dispatch 经 fenced() 组装；EXPERT.md 存储与专家页编辑仍是纯人格。
+// 交付纪律段（2026-11-30 修复 7：四场景真机 4× UNSURE 同根——专家交付
+// 只报「全绿」不带命令输出，评审侧「自报≠独立证据」恒判 UNSURE）随合并
+// 取并集写回 spawn 侧围栏（验收证据三件套条款），两腿仍一罩全罩。
 
 /// frontmatter（写侧，字段顺序 = 声明序，toml 序列化保序）。
 #[derive(serde::Serialize)]
@@ -173,8 +166,15 @@ impl ExpertsStore {
             if slug.starts_with('_') {
                 continue;
             }
-            if let Ok(full) = self.load(&slug) {
-                out.push(full);
+            match self.load(&slug) {
+                Ok(full) => out.push(full),
+                // 装载失败必须可观测（BUG-20261130-002 同批）：此前 `if let
+                // Ok` 静默吞错——坏 frontmatter 的专家从 roster 无声消失。
+                Err(e) => tracing::warn!(
+                    slug = %slug,
+                    error = %e,
+                    "[experts] expert load failed; skipped from roster (check EXPERT.md frontmatter)"
+                ),
             }
         }
         out.sort_by_key(|e| e.name.to_lowercase());
@@ -234,8 +234,10 @@ impl ExpertsStore {
 
     /// spawn 执行面解析（agent crate [`nemesis_agent::loop_tools::ExpertDispatch`]
     /// 契约）：lookup → 停用诚实拒绝 → 空提示词诚实拒绝 → 围栏前置 +
-    /// prompt + model。围栏在本出口统一注入（唯一运行时消费点，spawn
-    /// 预检与 agent_factory 同走此路）。
+    /// prompt + model。围栏经 [`ExpertDispatch::fenced`] 构造入口注入
+    /// （2026-11-30 构造级强制：prompt 字段私有，crate 外无法构造无围栏
+    /// 派发产物）；本函数仍围栏语义的运行时唯一消费点（spawn 预检与
+    /// agent_factory 同走此路）。
     pub fn dispatch(&self, key: &str) -> Result<nemesis_agent::loop_tools::ExpertDispatch, String> {
         let e = self.lookup(key)?;
         if !e.enabled {
@@ -251,12 +253,19 @@ impl ExpertsStore {
                 e.name
             ));
         }
-        Ok(nemesis_agent::loop_tools::ExpertDispatch {
-            slug: e.slug,
-            name: e.name,
-            prompt: format!("{EXPERT_FENCE}\n\n{}", e.prompt),
-            model: e.model,
-        })
+        Ok(nemesis_agent::loop_tools::ExpertDispatch::fenced(
+            e.slug, e.name, e.prompt, e.model,
+        ))
+    }
+
+    /// 裸调用编排正门（2026-11-30）：不走 spawn 通道的流程（如未来 board
+    /// planner/评审以专家提示词直调 provider）从这里取最终提示词——与
+    /// [`Self::dispatch`] 同源同围栏，禁止绕过 store 直读 EXPERT.md 拼词。
+    /// 当前生产消费方未接线（预留门），`allow(dead_code)` 到首个流程
+    /// （产品经理专家拆 PRD 等）接入时摘除。
+    #[allow(dead_code)]
+    pub fn dispatch_prompt(&self, key: &str) -> Result<String, String> {
+        self.dispatch(key).map(|d| d.prompt().to_string())
     }
 
     fn names_summary_of(&self, all: &[ExpertFull]) -> String {
@@ -653,12 +662,11 @@ pub(crate) fn split_frontmatter(content: &str) -> Result<(&str, String), String>
     let Some(idx) = after_open.find("\n---") else {
         return Err("frontmatter 缺少收围栏（\\n--- 行）".to_string());
     };
-    // CRLF 文件：收围栏查找吃掉末行 `\r\n` 的 `\n`，fm 尾残留孤立 `\r`
-    // （TOML 规范禁孤立 CR → parse Err → load 失败 → list() 静默跳过 =
-    // Windows 记事本手改 EXPERT.md 整只专家隐形；2026-11-30 复验真机实证）。
-    // 剥尾孤 CR 对齐本函数 doc 的 `\r\n` 容忍契约。
-    let fm_full = &after_open[..idx];
-    let fm = fm_full.strip_suffix('\r').unwrap_or(fm_full);
+    // CRLF 容忍（BUG-20261130-002 根修）：Windows 编辑器落 `\r\n` 围栏时，
+    // fm 段尾残留孤立 `\r`——toml 要求 CR 必须跟 LF，孤立 CR = 解析错，
+    // 此前经 list() 的静默吞错隐形（专家 roster 查无此人）。剥掉段尾全部
+    // 悬挂 `\r`；段内 CRLF 本身是合法 TOML 换行，不动。
+    let fm = after_open[..idx].trim_end_matches('\r');
     let after_close = &after_open[idx + 4..];
     // 正文两端 trim：前导剥分隔空行（write 落 `---\n\n{prompt}` 两换行，
     // 容错单换行手写形态）、尾端剥 write 补齐的换行——提示词 round-trip
