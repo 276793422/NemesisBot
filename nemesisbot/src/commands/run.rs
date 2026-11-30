@@ -425,64 +425,82 @@ pub async fn run(
     //     text+thinking = `[thinking]` 行 stderr）；执行完成后排干残余、再按
     //     序输出终结行——broadcast send 同步入缓冲 + 任务完成先行发生于
     //     排干，顺序有保证（实时行不会落在终结行之后）。
-    match v.format {
-        OutputFormat::Text => {
-            if v.thinking {
-                let rx = event_rx.expect("thinking 模式必有事件接收端");
+    //
+    //     match 包进 async block：块内 `?` 短路到块边界而非函数——任何错误
+    //     路径都要先过下面的 kill_all 收尾再返回（BUG-20261130-092）。
+    let result = async {
+        match v.format {
+            OutputFormat::Text => {
+                if v.thinking {
+                    let rx = event_rx.expect("thinking 模式必有事件接收端");
+                    let events = run_detached_streaming(
+                        Arc::clone(&agent_loop),
+                        &task_text,
+                        v.max_turns,
+                        rx,
+                        &|ev| {
+                            if let Some(line) = thinking_stderr_line(ev) {
+                                eprintln!("{}", line);
+                            }
+                        },
+                    )
+                    .await?;
+                    fold_and_finish(&events)
+                } else {
+                    let events = agent_loop
+                        .run_detached_events(
+                            &task_text,
+                            nemesis_agent::r#loop::DetachedOpts {
+                                depth: 0,
+                                max_turns: v.max_turns,
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                    fold_and_finish(&events)
+                }
+            }
+            OutputFormat::Json => {
+                let rx = event_rx.expect("json 模式必有事件接收端");
+                let thinking = v.thinking;
                 let events = run_detached_streaming(
                     Arc::clone(&agent_loop),
                     &task_text,
                     v.max_turns,
                     rx,
-                    &|ev| {
-                        if let Some(line) = thinking_stderr_line(ev) {
-                            eprintln!("{}", line);
+                    &move |ev| {
+                        if let Some(line) = serialize_live_event(ev, thinking) {
+                            println!("{}", line);
                         }
                     },
                 )
                 .await?;
-                fold_and_finish(&events)
-            } else {
-                let events = agent_loop
-                    .run_detached_events(
-                        &task_text,
-                        nemesis_agent::r#loop::DetachedOpts {
-                            depth: 0,
-                            max_turns: v.max_turns,
-                            ..Default::default()
-                        },
-                    )
-                    .await;
-                fold_and_finish(&events)
-            }
-        }
-        OutputFormat::Json => {
-            let rx = event_rx.expect("json 模式必有事件接收端");
-            let thinking = v.thinking;
-            let events = run_detached_streaming(
-                Arc::clone(&agent_loop),
-                &task_text,
-                v.max_turns,
-                rx,
-                &move |ev| {
-                    if let Some(line) = serialize_live_event(ev, thinking) {
-                        println!("{}", line);
-                    }
-                },
-            )
-            .await?;
-            for line in serialize_terminal_events(&events) {
-                println!("{}", line);
-            }
-            // 退出码语义与文本模式同源折叠除——但不再裸打印 final 文本
-            // （它已作为 {"type":"final"} 行输出，stdout 只承载 NDJSON）。
-            match fold_text(&events) {
-                (Some(_), _) => Ok(()),
-                (None, Some(e)) => Err(anyhow::anyhow!("agent error: {}", e)),
-                (None, None) => Err(anyhow::anyhow!("agent produced no output")),
+                for line in serialize_terminal_events(&events) {
+                    println!("{}", line);
+                }
+                // 退出码语义与文本模式同源折叠除——但不再裸打印 final 文本
+                // （它已作为 {"type":"final"} 行输出，stdout 只承载 NDJSON）。
+                match fold_text(&events) {
+                    (Some(_), _) => Ok(()),
+                    (None, Some(e)) => Err(anyhow::anyhow!("agent error: {}", e)),
+                    (None, None) => Err(anyhow::anyhow!("agent produced no output")),
+                }
             }
         }
     }
+    .await;
+
+    // BUG-20261130-092 收尾接线：main.rs 错误臂 process::exit(1) 跳过
+    // runtime shutdown_timeout → 在飞 background_start 子进程的
+    // kill_on_drop 兜底失效 → 孤儿进程（ghost-socket 族：持端口不退）。
+    // 返回前确定性收割全部在飞后台任务（空表零开销直通）；成功路径同样
+    // 收尾——一次性 run 本就不该带着在飞子进程退出。注记走 stderr：
+    // text 模式 stdout 只承载最终回复、json 模式 stdout 纯 NDJSON。
+    let reaped = shared.background_registry.kill_all().await;
+    if reaped > 0 {
+        eprintln!("[run] killed {} background job(s) before exit", reaped);
+    }
+    result
 }
 
 /// 共享的「边执行边消费实时事件」驱动器（json 与 text+thinking 两分支
