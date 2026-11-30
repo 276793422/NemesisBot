@@ -397,3 +397,143 @@ fn b038_is_duplicate_delegates_to_shared_table() {
     assert!(ch.is_duplicate(42), "静态 helper 登记后实例方法必须可见");
     assert!(!ch.is_duplicate(43));
 }
+
+// ---- BUG-20261130-083：/v2/send wire 对齐回归锁 ----
+
+/// 最小 HTTP 服务端（裸 TcpListener，axum 在本 crate 是 wecom feature 依赖
+/// 不进 signal 测试面）：循环 accept，每个连接读一个完整请求（headers +
+/// Content-Length body），回 200，把 (path, body) 经 mpsc 交还测试断言。
+async fn spawn_send_mock() -> (
+    std::net::SocketAddr,
+    tokio::sync::mpsc::Receiver<(String, String)>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                // 读 header 区到 \r\n\r\n
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                let header_end = loop {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "连接 EOF 早于 header 完整");
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = find_sub(&buf, b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                // 解析 Content-Length（大小写不敏感）
+                let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let cl: usize = headers
+                    .lines()
+                    .find(|l| {
+                        l.split(':')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .eq_ignore_ascii_case("content-length")
+                    })
+                    .and_then(|l| l.split(':').nth(1))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                // 读 body 满 CL
+                while buf.len() < header_end + cl {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "连接 EOF 早于 body 完整");
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let body = String::from_utf8_lossy(&buf[header_end..header_end + cl]).to_string();
+                let path = headers
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split(' ')
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                // 回 200（send_signal_message 只看状态码）
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = tx.send((path, body)).await;
+            });
+        }
+    });
+    (addr, rx)
+}
+
+fn find_sub(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// BUG-20261130-083 回归锁：send wire 必须命中 swagger `/v2/send` 真相源
+/// （与 BUG-20261125-025 receive 侧同一 `src/docs/swagger.json`）：
+/// ① 精确路径 `/v2/send`——旧形态 `{api}/v2/send/{phone}` 带尾段，该服务
+///    路由精确匹配（BUG-20261109-034 同一特性）→ 404，发送 100% 失败；
+/// ② payload = `{number: 发送账号, recipients: [chat_id], message}`——
+///    旧形态缺必填 recipients、接收方填进 number 槽（swagger 语义 =
+///    发送账号 "Account identifier"），且 `group` 字段在 schema 中根本
+///    不存在（群目标与号码统一进 recipients 数组表达）；
+/// ③ 群 ID / 手机号 / UUID 形态身份（隐藏号码账户 36 字符，旧 `len>20`
+///    启发式误判成群组）三种 chat_id 统一走 recipients——断言无 `group`
+///    键 = 启发式不得复活。
+#[tokio::test]
+async fn b083_send_wire_v2_send_root_path_and_swagger_payload() {
+    let (addr, mut rx) = spawn_send_mock().await;
+    let config = SignalConfig {
+        api_url: format!("http://{addr}"),
+        phone_number: "+10000000000".to_string(),
+        allow_from: Vec::new(),
+    };
+    let ch = SignalChannel::new(config, test_bus()).unwrap();
+
+    let cases = [
+        ("group.QXdlc29tZQ==", "群目标（groupId 形态）"),
+        ("+9876543210", "一对一手机号"),
+        (
+            "aaaabbbb-cccc-dddd-eeee-ffff00001111",
+            "UUID 形态身份（隐藏号码账户）",
+        ),
+    ];
+    for (chat_id, label) in &cases {
+        ch.send_signal_message(chat_id, "hello").await.unwrap();
+
+        let (path, body) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("5s 内必须收到 send 请求")
+            .expect("mock 服务端不得提前退出");
+
+        assert_eq!(
+            path, "/v2/send",
+            "send 路径必须精确 /v2/send（{label}）——带尾段/双斜杠 = 服务端 404"
+        );
+        let obj: serde_json::Value =
+            serde_json::from_str(&body).unwrap_or_else(|e| panic!("body 非合法 JSON: {e}: {body}"));
+        assert_eq!(
+            obj.get("number").and_then(|v| v.as_str()),
+            Some("+10000000000"),
+            "number 槽必须填本账号（swagger: Account identifier）（{label}）: {body}"
+        );
+        assert_eq!(
+            obj.get("recipients"),
+            Some(&serde_json::json!([chat_id])),
+            "recipients 必须是含唯一 chat_id 的数组（{label}）: {body}"
+        );
+        assert_eq!(
+            obj.get("message").and_then(|v| v.as_str()),
+            Some("hello"),
+            "message 字段形态（{label}）"
+        );
+        assert!(
+            obj.get("group").is_none(),
+            "schema 无 group 字段——旧 payload 字段开关不得复活（{label}）: {body}"
+        );
+    }
+}

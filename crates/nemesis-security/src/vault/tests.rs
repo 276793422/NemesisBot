@@ -671,6 +671,9 @@ fn migrate_vault_residue_cleanup_fires_when_vault_has_alias() {
     assert_eq!(report.yaml_aliases_removed, vec!["legacy".to_string()]);
     let creds = creds.as_ref().unwrap();
     assert!(!creds.keys.contains_key("legacy"), "明文彻底离盘");
+    // BUG-20261130-081 回归锁：清扫真实改写了 creds 文件，绝不是 no-op
+    // （修复前 is_noop() 漏计 creds_changed → CLI 误报「没有需要迁移的 key」）。
+    assert!(!report.is_noop(), "清扫改写 creds = 非 no-op");
     cleanup(&dir);
 }
 

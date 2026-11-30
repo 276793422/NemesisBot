@@ -25,6 +25,19 @@ impl ClamavScanResult {
     }
 }
 
+/// Strip the `\\?\` verbatim prefix `canonicalize()` prepends on Windows,
+/// converting the UNC form (`\\?\UNC\server\share`) back to `\\server\share`
+/// (BUG-20261130-078: stripping only `\\?\` yielded a malformed
+/// `UNC\server\share` path). Plain paths pass through unchanged.
+fn strip_verbatim_prefix(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    s.strip_prefix(r#"\\?\"#)
+        .map(str::to_string)
+        .unwrap_or_else(|| s.to_string())
+}
+
 /// TCP client for clamd.
 pub struct Client {
     address: String,
@@ -127,12 +140,14 @@ impl Client {
         // response, which `parse_scan_response` reads as CLEAN (infected=false)
         // — a silent false-negative. Force an absolute path. On Windows,
         // canonicalize() prepends the `\\?\` verbatim prefix that clamd rejects
-        // on the SCAN command line, so strip it.
+        // on the SCAN command line, so strip it — via `strip_verbatim_prefix`,
+        // which also converts the UNC form (`\\?\UNC\server\share`, what
+        // canonicalize emits for network paths) back to `\\server\share`
+        // (BUG-20261130-078: stripping only `\\?\` yielded a malformed
+        // `UNC\server\share` path that clamd can't resolve → not-found →
+        // parsed as CLEAN, the same silent false-negative).
         let abs = match std::fs::canonicalize(file_path) {
-            Ok(p) => {
-                let s = p.to_string_lossy().into_owned();
-                std::path::PathBuf::from(s.strip_prefix(r#"\\?\"#).unwrap_or(&s).to_string())
-            }
+            Ok(p) => std::path::PathBuf::from(strip_verbatim_prefix(&p.to_string_lossy())),
             Err(_) => file_path.to_path_buf(),
         };
         let path_str = abs.display().to_string();
