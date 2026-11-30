@@ -452,10 +452,12 @@ impl AgentManager {
     /// 表。已存在（按 project_id 匹配）做**漂移自愈**（BUG-20261124-003：
     /// exec_root/home_path 是创建时刻的绝对路径快照——项目目录搬迁或整包
     /// workspace 换址后存量记录指旧址，spec 装配 `validate_exec_root` 失败
-    /// =「项目当前不可用」假象）；无漂移跳过；新 exec_root 校验失败则
-    /// WARN 保留现值（不把能跑的镜像改坏）；不存在则创建（exec_root=项目
-    /// 目录）。项目移除后表记录保留（与 projects.json「注册不拥有」同语
-    /// 义；孤儿由 `owner_of` 链路自然降级）。
+    /// =「项目当前不可用」假象）；路径与 name 均无漂移才跳过（BUG-
+    /// 20261201-110：projects.rename 只改注册表 name 不动 path，改名比对
+    /// 独立于路径漂移）；新 exec_root 校验失败则 WARN 保留现值（不把能跑
+    /// 的镜像改坏）；不存在则创建（exec_root=项目目录）。项目移除后表记
+    /// 录保留（与 projects.json「注册不拥有」同语义；孤儿由 `owner_of`
+    /// 链路自然降级）。
     pub fn sync_project_agents(
         &self,
         entries: &[(String, String, PathBuf)],
@@ -487,17 +489,28 @@ impl AgentManager {
                 };
                 // agent_id 稳定 → home 派生路径只随 workspace 换址变化。
                 let new_home = home_path_str(&self.workspace, &record.agent_id);
-                if record.exec_root == new_exec && record.home_path == new_home {
+                // 项目改名联动独立于路径漂移（BUG-20261201-110）：
+                // projects.rename 只改注册表 name 不动 path——纯改名场景
+                // exec_root/home_path 均无漂移，旧形态「无漂移即 continue」
+                // 让镜像 name 永远停在 seed 时刻旧值（agents.list/bridge
+                // 投影幽灵名，与下方改名联动注释的声明自相矛盾）。
+                let drifted = record.exec_root != new_exec || record.home_path != new_home;
+                let renamed = record.name != *name;
+                if !drifted && !renamed {
                     continue;
                 }
                 let mut updated = record.clone();
-                updated.exec_root = new_exec;
-                updated.home_path = new_home;
+                if drifted {
+                    updated.exec_root = new_exec;
+                    updated.home_path = new_home;
+                }
                 // 项目改名联动：镜像 name 同步注册表现值（seed 时刻的快照
                 // 同样会陈旧）。
                 updated.name = name.clone();
                 self.store.upsert(&updated)?;
-                materialize_home(&self.workspace, &record.agent_id)?;
+                if drifted {
+                    materialize_home(&self.workspace, &record.agent_id)?;
+                }
                 refreshed += 1;
                 continue;
             }
@@ -522,7 +535,7 @@ impl AgentManager {
         }
         if refreshed > 0 {
             tracing::info!(
-                "[Agents] 项目镜像自愈刷新: {refreshed} 条（exec_root/home_path 对齐现部署）"
+                "[Agents] 项目镜像自愈刷新: {refreshed} 条（exec_root/home_path/name 对齐现部署）"
             );
         }
         Ok(created)
