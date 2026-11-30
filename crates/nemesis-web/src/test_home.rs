@@ -42,8 +42,21 @@ fn ensure_redirected() {
     }
     let dir = std::env::temp_dir().join(format!("nb-web-test-home-{}", std::process::id()));
     // 同 pid 残留（进程 id 复用）清掉重开，保证进程内起点干净。
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::create_dir_all(&dir);
+    // BUG-20261130-089：单发删除撞瞬时句柄（Defender/索引器）即失败，`let _`
+    // 吞错 = 陈旧夹具残留污染本轮——走韧性包装；create 失败同样诚实说话
+    //（重定向失败 = 写盘落真实 home，必须可见）。
+    if !nemesis_utils::fsutil::remove_dir_all_resilient(&dir) {
+        eprintln!(
+            "test_home: 同 pid 残留 {} 清除失败，陈旧夹具可能污染本轮",
+            dir.display()
+        );
+    }
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!(
+            "test_home: create_dir_all({}) 失败（{e}）；写盘将落真实 home",
+            dir.display()
+        );
+    }
     nemesis_path::default_path_manager().set_home_dir(dir.clone());
     let _ = TEST_HOME.set(dir);
 }

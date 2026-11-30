@@ -1497,6 +1497,149 @@ async fn test_get_skill_meta_convex_error_returns_err() {
     assert!(err.to_string().contains("convex error"));
 }
 
+// --- BUG-20261130-088：裸 slug 多发布者歧义形态（2026-11-30 活体抓包）---
+// clawhub API 对同名多发布者 slug 的合法回答 = ambiguous:true + 结构字段
+// 显式 null + ambiguousMatches 清单（头部技能 7/7 全中，github 8 个发布者）；
+// owner 限定形态回 value:null。旧实现直喂 ConvexSkillDetail（全裸非
+// Option）= `invalid type: null, expected struct ConvexOwner` 原始 serde
+// 错误。修复后：歧义 → 语义错误（列发布者清单），null → NotFound。
+
+#[tokio::test]
+async fn test_bug_20261130_088_ambiguous_slug_semantic_error() {
+    let server = MockServer::start().await;
+    let registry = ClawHubRegistry::with_urls(&server.uri(), &server.uri(), "");
+
+    // 活体形态（github 真实探针 2026-11-30：ambiguousMatches 8 个发布者）。
+    let value = serde_json::json!({
+        "ambiguous": true,
+        "ambiguousMatches": [
+            {"ownerHandle": "steipete", "slug": "github"},
+            {"ownerHandle": "baderfahoum17", "slug": "github"},
+            {"ownerHandle": "eohmig", "slug": "github"},
+            {"ownerHandle": "gasgangrene", "slug": "github"},
+            {"ownerHandle": "thcjp", "slug": "github"},
+            {"ownerHandle": "dennisrongo", "slug": "github"},
+            {"ownerHandle": "azizbrownint", "slug": "github"},
+            {"ownerHandle": "hillstreet-ph", "slug": "github"}
+        ],
+        "canonical": null,
+        "forkOf": null,
+        "latestVersion": null,
+        "moderationInfo": null,
+        "owner": null,
+        "pendingReview": false,
+        "requestedSlug": "github",
+        "resolvedSlug": null,
+        "skill": null
+    });
+
+    Mock::given(method("POST"))
+        .and(path("/api/query"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(convex_body("success", value)))
+        .mount(&server)
+        .await;
+
+    let err = registry.get_skill_meta("github").await.unwrap_err();
+    let msg = err.to_string();
+    // 语义错误：发布者数 + 清单在列；不再是原始 serde 形态错误。
+    assert!(msg.contains("8 publisher"), "msg: {msg}");
+    assert!(msg.contains("steipete"), "msg: {msg}");
+    assert!(msg.contains("ownerHandle"), "msg: {msg}");
+    assert!(!msg.contains("invalid type"), "msg: {msg}");
+}
+
+#[tokio::test]
+async fn test_bug_20261130_088_null_value_returns_not_found() {
+    let server = MockServer::start().await;
+    let registry = ClawHubRegistry::with_urls(&server.uri(), &server.uri(), "");
+
+    // owner 限定形态活体形态（pskoett/self-improving-agent 实测）：
+    // {"status":"success","value":null}。
+    Mock::given(method("POST"))
+        .and(path("/api/query"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(convex_body("success", serde_json::Value::Null)),
+        )
+        .mount(&server)
+        .await;
+
+    let err = registry
+        .get_skill_meta("self-improving-agent")
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("not found"), "msg: {msg}");
+    assert!(!msg.contains("invalid type"), "msg: {msg}");
+}
+
+#[tokio::test]
+async fn test_bug_20261130_088_download_install_ambiguous_fails_before_zip() {
+    let server = MockServer::start().await;
+    let registry = ClawHubRegistry::with_urls(&server.uri(), &server.uri(), "");
+
+    let value = serde_json::json!({
+        "ambiguous": true,
+        "ambiguousMatches": [{"ownerHandle": "steipete", "slug": "github"}],
+        "owner": null,
+        "skill": null,
+        "latestVersion": null,
+        "resolvedSlug": null
+    });
+
+    // 只挂 convex 查询 mock：歧义必须在详情解析步就被语义拦截——若回归
+    // （解析炸或吞错继续走），要么报 invalid type 要么试图打 ZIP 端点
+    //（wiremock 默认 404），两种形态都不含发布者清单。
+    Mock::given(method("POST"))
+        .and(path("/api/query"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(convex_body("success", value)))
+        .mount(&server)
+        .await;
+
+    let err = registry
+        .download_and_install("github", "latest", "/tmp/nb088_target")
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("1 publisher"), "msg: {msg}");
+    assert!(msg.contains("steipete"), "msg: {msg}");
+}
+
+#[tokio::test]
+async fn test_bug_20261130_088_get_skill_content_ambiguous_semantic_error() {
+    let server = MockServer::start().await;
+    let registry = ClawHubRegistry::with_urls(&server.uri(), &server.uri(), "");
+
+    let value = serde_json::json!({
+        "ambiguous": true,
+        "ambiguousMatches": [
+            {"ownerHandle": "pskoett", "slug": "self-improving-agent"},
+            {"ownerHandle": "jianghg01", "slug": "self-improving-agent"}
+        ],
+        "owner": null,
+        "skill": null,
+        "latestVersion": null,
+        "resolvedSlug": null
+    });
+
+    // Strategy 1（file API）不挂 mock = wiremock 默认 404 → 落穿 Strategy 2
+    //（convex getBySlug）→ 歧义形态必须语义拦截而非解析炸。
+    Mock::given(method("POST"))
+        .and(path("/api/query"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(convex_body("success", value)))
+        .mount(&server)
+        .await;
+
+    let err = registry
+        .get_skill_content("self-improving-agent")
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("2 publisher"), "msg: {msg}");
+    assert!(msg.contains("pskoett"), "msg: {msg}");
+    assert!(!msg.contains("invalid type"), "msg: {msg}");
+}
+
 // --- get_skill_content (ClawHub file API primary path) ---
 
 #[tokio::test]

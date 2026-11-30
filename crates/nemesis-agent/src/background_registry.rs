@@ -1232,6 +1232,57 @@ impl BackgroundProcessRegistry {
         );
         serde_json::json!({ "removed": victims.len(), "remaining": jobs.len() })
     }
+
+    /// 进程退出前的批量收尾（BUG-20261130-092）：给全部**在跑**任务置 kill
+    /// 旗标（各监督任务 ≤[`SUPERVISE_INTERVAL`] 内并发跑停止阶梯），随后
+    /// 有界等全部终态（总窗 [`KILL_WAIT`]——阶梯 3s + 强杀与 kill() 同一
+    /// 预算纪律）。返回确认收尸数（只计调用时刻还在跑的任务；已终态的不
+    /// 算）。超窗仍有顽固幸存者时如实返回已收数，幸存者的最终收尸仍归监督
+    /// 任务（它持有 Child；runtime 关停路径另有 kill_on_drop 兜底）。
+    ///
+    /// 服务对象：`run` headless 错误退出路径——main.rs 错误臂 process::exit
+    /// 会跳过 Drop 与 shutdown_timeout，kill_on_drop 兜底失效，只能靠这里
+    /// 在返回前先行收割（空表零开销直通）。
+    pub async fn kill_all(&self) -> usize {
+        let victims = {
+            let jobs = self.jobs.lock().await;
+            let mut victims = 0usize;
+            for job in jobs.values() {
+                // try_lock 失败（监督任务正在记终态）按在跑保守计——置旗
+                // 对已终态任务无害（监督任务已返回，无人再读它）。
+                if job.status.try_lock().map(|s| s.is_none()).unwrap_or(true) {
+                    job.kill_flag.store(true, Ordering::Relaxed);
+                    victims += 1;
+                }
+            }
+            victims
+        };
+        if victims == 0 {
+            return 0;
+        }
+        let deadline = tokio::time::Instant::now() + KILL_WAIT;
+        loop {
+            let running = {
+                let jobs = self.jobs.lock().await;
+                jobs.values()
+                    .filter(|j| j.status.try_lock().map(|s| s.is_none()).unwrap_or(true))
+                    .count()
+            };
+            if running == 0 {
+                return victims;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                debug!(
+                    reaped = victims - running,
+                    stubborn = running,
+                    "[BackgroundRegistry] kill_all deadline reached; \
+                     stubborn jobs left to the supervisor"
+                );
+                return victims - running;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
 }
 
 /// 监督任务：轮询 try_wait → 记录终态；见 kill 旗标跑一次停止阶梯

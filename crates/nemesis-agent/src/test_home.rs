@@ -43,7 +43,15 @@ pub(crate) fn ensure_redirected() {
     }
     let dir = std::env::temp_dir().join(format!("nb-agent-test-home-{}", std::process::id()));
     // 同 pid 残留（进程 id 复用）清掉重开，保证进程内起点干净。
-    let _ = std::fs::remove_dir_all(&dir);
+    // BUG-20261130-089：瞬时句柄（Defender/索引器）下单发删除会失败，`let _`
+    // 吞错 = 陈旧夹具会话残留污染本轮（「起点干净」承诺静默失效）——走韧性
+    // 包装，耗尽再诚实说话（测试进程常无 tracing 订阅，eprintln 直达）。
+    if !nemesis_utils::fsutil::remove_dir_all_resilient(&dir) {
+        eprintln!(
+            "test_home: 同 pid 残留 {} 清除失败，陈旧夹具可能污染本轮",
+            dir.display()
+        );
+    }
     if let Err(e) = std::fs::create_dir_all(&dir) {
         // 极端环境（tmp 不可写）：放弃重定向，保留真实 home——测试自证。
         eprintln!(
