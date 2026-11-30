@@ -106,22 +106,25 @@ fn is_zero(v: &u32) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// call_id 生成（gateway 侧；进程内唯一即可——journal 以「进程生命周期 +
-// 文件」为账本，跨 gateway 重启的 call_id 冲突不存在：wake 后 journal 里
-// 的历史条目按 call_id 精确匹配，新调用生成新 id）
+// call_id 生成（gateway 侧；journal 是**跨进程重启持久的文件账本**
+// （<workspace>/.runtime/journal.jsonl，崩溃重建窗口的 replay 锚），
+// 新调用撞上盘上历史 call_id = serve_line replay 命中把陈旧结果当新
+// 调用的应答回给模型——静默错账。唯一性三成分：seq 进程内单调 +
+// millis 跨重启区分度 + pid 进程实例熵（闭锁「时钟回拨 + 重启后
+// millis/seq 全同」窗口——BUG-20261126-116 同族同缓解，pid 复用且
+// 恰回原毫秒的残余熵 = pid 循环周期量级）。
 // ---------------------------------------------------------------------------
 
 static CALL_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// 生成新 call_id：`c-{millis}-{seq}`。seq 进程内单调，millis 提供跨重启
-/// 区分度（同毫秒内 seq 兜底唯一性）。
+/// 生成新 call_id：`c-{millis}-{seq}-p{pid}`。
 pub fn new_call_id() -> String {
     let seq = CALL_ID_SEQ.fetch_add(1, Ordering::Relaxed);
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    format!("c-{millis}-{seq}")
+    format!("c-{millis}-{seq}-p{}", std::process::id())
 }
 
 // ---------------------------------------------------------------------------
