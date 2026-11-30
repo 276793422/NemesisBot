@@ -217,6 +217,43 @@ fn check_problems(scan: &cargo_scan::ScanResult, manifest: &FeatureManifest) -> 
             "DEFAULT-DRIFT: nemesisbot/Cargo.toml `default` enables `{id}` but manifest `default` is not true (run `init`)"
         ));
     }
+
+    // Composite-feature mirror (BUG-20261130-091): whenever a cargo feature
+    // pulls other own features (composite entry), the manifest must declare
+    // the same set via `depends`. Rationale: cargo pull semantics silently
+    // override a user's explicit "off" — a .config with `eval` on but
+    // `sandbox`/`security` off builds a binary that contradicts the TUI
+    // selection, and the frontend env diverges the same way. Policy stated on
+    // the sandbox-mxc manifest entry ("cargo 复合 feature 蕴含 sandbox，
+    // export.validate 的 depends 与之同向") — this check makes it enforced
+    // for ALL composite entries, bidirectionally (missing declaration and
+    // stale declaration both reported).
+    for f in manifest
+        .features
+        .iter()
+        .filter(|f| !f.is_enum() && f.id != "build-profile")
+    {
+        let cargo_pulls = scan.composite_pulls(&f.id);
+        if cargo_pulls.is_empty() && f.depends.is_empty() {
+            continue;
+        }
+        for p in &cargo_pulls {
+            if !f.depends.iter().any(|d| d == p) {
+                problems.push(format!(
+                    "MIRROR-DRIFT: cargo feature `{}` pulls `{p}` but manifest `depends` does not declare it",
+                    f.id
+                ));
+            }
+        }
+        for d in &f.depends {
+            if !cargo_pulls.iter().any(|p| p == d) {
+                problems.push(format!(
+                    "MIRROR-DRIFT: manifest feature `{}` `depends` declares `{d}` but the cargo entry does not pull it",
+                    f.id
+                ));
+            }
+        }
+    }
     problems
 }
 
@@ -288,6 +325,28 @@ fn run_export(
         );
     }
     let cfg = BuildConfig::load(&cpath)?;
+    // Fail-closed validation gate (BUG-20261130-091): validate ran only in
+    // `check`/`list` before — an export from a contradictory .config (depends/
+    // conflicts/unknown id) silently produced a cargo invocation that did not
+    // match the selection (cargo composite pulls override explicit "off") and
+    // a diverging frontend env. Every export mode now refuses to emit anything
+    // for an invalid config; the customize scripts treat the nonzero exit as
+    // fatal before any build artifact is produced.
+    {
+        let manifest = FeatureManifest::load(&manifest_path(root))?;
+        let problems = export::validate(&cfg, &manifest);
+        if !problems.is_empty() {
+            for p in &problems {
+                eprintln!("{p}");
+            }
+            // bail (not process::exit): main's `Result` turns this into exit
+            // code 1 with the message on stderr — observably identical for the
+            // bridge scripts, and the gate stays testable in-process.
+            anyhow::bail!(
+                "export aborted: .config validation failed — fix via the TUI or inspect with `nemesis-config check`"
+            );
+        }
+    }
     if frontend_env {
         let manifest = FeatureManifest::load(&manifest_path(root))?;
         print!("{}", export::frontend_env(&cfg, &manifest));
@@ -373,6 +432,8 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod default_sync_tests;
+#[cfg(test)]
+mod mirror_sync_tests;
 #[cfg(test)]
 mod preset_tests;
 #[cfg(test)]

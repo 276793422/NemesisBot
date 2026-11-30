@@ -302,6 +302,7 @@ label = "语音设备 IO（采集/播放/AEC）"
 desc = "麦克风采集 + 扬声器播放 + 回声消除（实时对话/设备枚举）。纯转写/IoT 无音频硬件建议关"
 category = "subsystems"
 default = true
+depends = ["voice"]
 
 # NOTE: `cluster` 现已可裁剪（feature 穿透 nemesisbot → nemesis-web/cluster）。
 # 关闭后 nemesis-cluster 整包不参与编译；集群 Dashboard 的 WSAPI 命令与 `cluster_rpc`
@@ -372,6 +373,7 @@ label = "病毒扫描（ClamAV）"
 desc = "病毒扫描引擎（第 7 层，`nemesisbot scanner` + Scanner Dashboard + ClamAV 集成）。IoT/无文件扫描需求建议关；关后第 7 层诚实短路、其余 7 层安全照常"
 category = "subsystems"
 default = true
+depends = ["security"]
 
 # NOTE: `sandbox` 可裁剪（Sandboxie 集成 = Windows 内核驱动；IoT/Linux 不用）。
 # 关闭后 nemesis-sandbox 整包不编译，`nemesisbot sandbox` 命令、executor.sandbox=true（Layer 2）不可用。
@@ -414,6 +416,7 @@ label = "行为评估（eval 命令）"
 desc = "prompt/skill 沙盒内行为评估（`nemesisbot eval`，仅数据采集不下结论）。依赖 sandbox+security+EP 注入器+LLM 代理。IoT/Linux 建议关"
 category = "subsystems"
 default = true
+depends = ["sandbox", "security"]
 
 # NOTE: `board` 可裁剪（W2 P1 managed-agent 看板）。feature = 注入 +
 # nemesis-web/board 管理面双开——nemesis-board 是 web 的 optional 依赖，
@@ -474,6 +477,7 @@ label = "锁定版（签名验证强制）"
 desc = "编译期烧死 enforce：启动自验失败即拒启（exit 86），config 不可关（MDM 管控语义）。需先完成密钥仪式（scripts/init-signing.sh）让 certs/root_cert.der 入仓，否则构建出的锁定版无法启动。消费版保持关"
 category = "subsystems"
 default = false
+depends = ["verify"]
 
 # NOTE: `plugins-wasm` 可裁剪（WASM 组件插件框架，2026-09-29）。2026-10-21 起
 # wasmtime 运行时整体剥离进宿主壳 DLL plugins/plugin-wasm（独立构建，产物
@@ -491,6 +495,7 @@ label = "WASM 组件插件（沙盒化）"
 desc = "wasmtime 组件插件（plugin.<slug> 工具/观察者，fuel/内存/墙钟三重限制 + egress deny-by-default，`nemesisbot plugin` + Dashboard 插件页 WASM 分节）。IoT/低资源建议关；裁后整包不编译"
 category = "subsystems"
 default = true
+depends = ["security"]
 
 # NOTE: `selfupdate`（L9 版本自切换通道，`nemesisbot selfupdate
 # check/apply/status` CLI + gateway 九步 apply 编排）。implies security
@@ -501,6 +506,7 @@ label = "版本自切换（selfupdate）"
 desc = "版本自更新通道（`nemesisbot selfupdate` + gateway apply 编排，v4 验签 + zip 解包 + 审批 + 审计链）。IoT/受控环境建议关"
 category = "subsystems"
 default = true
+depends = ["security"]
 
 # NOTE: 九个「构建体积细粒度」feature（2026-10-17 重新评估，2026-11-18 增
 # taskstore-sqlite，全默认开 = 全量构建不变）：pricing-embed（内嵌价目表）/

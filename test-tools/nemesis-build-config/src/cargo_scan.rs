@@ -39,6 +39,28 @@ impl ScanResult {
     pub fn is_default(&self, name: &str) -> bool {
         self.default_enabled().iter().any(|d| d == name)
     }
+
+    /// Composite pulls of `name`: the values of its feature list that are
+    /// own features declared in the same table (excludes `dep:` links and
+    /// cross-crate paths like `nemesis-web/events`).
+    ///
+    /// Used by the manifest mirror check (`check` MIRROR-DRIFT, BUG-20261130-091):
+    /// whenever cargo silently pulls other features, the manifest must declare
+    /// the same set via `depends` so the TUI/validate can surface the conflict
+    /// instead of letting cargo override the user's explicit "off".
+    pub fn composite_pulls(&self, name: &str) -> Vec<String> {
+        self.features
+            .get(name)
+            .map(|vals| {
+                vals.iter()
+                    .filter(|v| {
+                        !v.starts_with("dep:") && !v.contains('/') && self.features.contains_key(*v)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 /// Parse a Cargo.toml's text and extract its `[features]`.
