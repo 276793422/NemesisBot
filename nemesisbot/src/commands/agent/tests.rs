@@ -2075,3 +2075,64 @@ mod r10 {
         );
     }
 }
+
+// ===========================================================================
+// r11（BUG-20261201-112 回归锁）：ensure_agents_defaults——set llm 与 set
+// concurrent-mode 两臂单一真相源。缺 agents/defaults 键补建；根/agents/
+// defaults 非对象诚实拒绝（旧 if-let 链静默跳过 → 原样写回 → 照印成功
+// 假成功，运行时缺段回落 steer/默认 llm——显式设置静默不生效）。
+// ===========================================================================
+
+#[test]
+fn r11_ensure_agents_defaults_inserts_missing_chain() {
+    let mut cfg = serde_json::json!({"model_list": []});
+
+    let defaults = ensure_agents_defaults(&mut cfg).unwrap();
+    defaults.insert(
+        "llm".to_string(),
+        serde_json::Value::String("m1".to_string()),
+    );
+
+    assert_eq!(
+        cfg["agents"]["defaults"]["llm"], "m1",
+        "缺 agents/defaults 键必须补建后可写"
+    );
+    assert!(cfg["model_list"].is_array(), "其余键不受影响");
+}
+
+#[test]
+fn r11_ensure_agents_defaults_preserves_existing_values() {
+    let mut cfg = serde_json::json!({
+        "agents": {"defaults": {"concurrent_request_mode": "steer", "queue_size": 4}}
+    });
+
+    let defaults = ensure_agents_defaults(&mut cfg).unwrap();
+    defaults.insert(
+        "concurrent_request_mode".to_string(),
+        serde_json::Value::String("reject".to_string()),
+    );
+
+    assert_eq!(
+        cfg["agents"]["defaults"]["concurrent_request_mode"],
+        "reject"
+    );
+    assert_eq!(cfg["agents"]["defaults"]["queue_size"], 4, "既有键必须保留");
+}
+
+#[test]
+fn r11_ensure_agents_defaults_rejects_non_object_shapes() {
+    // 根非对象
+    let mut cfg = serde_json::json!("not-an-object");
+    let err = ensure_agents_defaults(&mut cfg).unwrap_err();
+    assert!(err.contains("根不是 JSON 对象"), "got: {err}");
+
+    // agents 段非对象（旧形态静默跳过 → 假成功的直接病灶）
+    let mut cfg = serde_json::json!({"agents": "corrupted"});
+    let err = ensure_agents_defaults(&mut cfg).unwrap_err();
+    assert!(err.contains("agents 段不是 JSON 对象"), "got: {err}");
+
+    // defaults 段非对象
+    let mut cfg = serde_json::json!({"agents": {"defaults": [1]}});
+    let err = ensure_agents_defaults(&mut cfg).unwrap_err();
+    assert!(err.contains("defaults 段不是 JSON 对象"), "got: {err}");
+}

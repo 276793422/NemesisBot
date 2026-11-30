@@ -138,7 +138,30 @@ fn read_logging_config(cfg_path: &std::path::Path) -> Result<serde_json::Value> 
         // 非对象段落默认段（读侧收敛）：写回 write_logging_config 时自愈
         // 覆盖坏段（写侧 as_object_mut 臂对非对象主配置本就不写键）。
         Ok(match cfg.get("logging") {
-            Some(v) if v.is_object() => v.clone(),
+            Some(v) if v.is_object() => {
+                // BUG-20261201-112：对象段缺 general/llm 键时补默认段——
+                // 下游全部 mutation 臂是 `get_mut("general").and_then(
+                // as_object_mut())` 无 ensure 形态，缺键 = 静默跳过 → 原样
+                // 写回 → 照印成功（`log general disable` 假成功，而运行时
+                // 缺段按 parse_general_logging 默认 enabled——关日志永远
+                // 关不掉）。读侧漏斗单点补齐，写回即自愈落盘。
+                let mut v = v.clone();
+                if let Some(obj) = v.as_object_mut() {
+                    let defaults = default_logging_config();
+                    // 缺键补默认段；同族：段存在但非对象（"general":"x" /
+                    // [] / null）同样替换为默认段——mutation 臂的
+                    // as_object_mut() 对非对象段照旧静默跳过，漏斗若只补
+                    // 缺键会漏掉这形态。既有对象段原样保留（子键不补——
+                    // mutation 臂在段级操作，对象段必达）。
+                    for key in ["general", "llm"] {
+                        let slot = obj.entry(key).or_insert_with(|| defaults[key].clone());
+                        if !slot.is_object() {
+                            *slot = defaults[key].clone();
+                        }
+                    }
+                }
+                v
+            }
             _ => default_logging_config(),
         })
     } else {

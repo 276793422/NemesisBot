@@ -434,33 +434,20 @@ pub async fn run(
 
                 // Write the model to config
                 let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
-                if let Some(obj) = cfg.as_object_mut() {
-                    if !obj.contains_key("agents") {
-                        obj.insert("agents".to_string(), serde_json::json!({"defaults": {}}));
-                    }
-                    if let Some(agents) = obj.get_mut("agents").and_then(|v| v.as_object_mut()) {
-                        if !agents.contains_key("defaults") {
-                            agents.insert("defaults".to_string(), serde_json::json!({}));
-                        }
-                        if let Some(defaults) =
-                            agents.get_mut("defaults").and_then(|v| v.as_object_mut())
-                        {
-                            defaults.insert(
-                                "llm".to_string(),
-                                serde_json::Value::String(model.clone()),
-                            );
-                        }
-                    }
-                    // 统一原子写入（主 config.json）。
-                    nemesis_utils::write_file_atomic(
-                        &cfg_path.to_string_lossy(),
-                        serde_json::to_string_pretty(&cfg)
-                            .unwrap_or_default()
-                            .as_bytes(),
-                        0o600,
-                    )
-                    .map_err(anyhow::Error::msg)?;
-                }
+                // BUG-20261201-112：ensure 收敛到 ensure_agents_defaults
+                // 单一真相源（原内联 ensure 对 agents/defaults 非对象静默
+                // 跳过 → 写回未变配置 → 照印成功假成功）。
+                let defaults = ensure_agents_defaults(&mut cfg).map_err(anyhow::Error::msg)?;
+                defaults.insert("llm".to_string(), serde_json::Value::String(model.clone()));
+                // 统一原子写入（主 config.json）。
+                nemesis_utils::write_file_atomic(
+                    &cfg_path.to_string_lossy(),
+                    serde_json::to_string_pretty(&cfg)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                    0o600,
+                )
+                .map_err(anyhow::Error::msg)?;
                 println!("Default LLM set to: {}", model);
                 println!("Restart agent/gateway to apply changes.");
             }
@@ -477,23 +464,23 @@ pub async fn run(
                 if cfg_path.exists() {
                     let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
                     let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
-                    if let Some(obj) = cfg.as_object_mut()
-                        && let Some(agents) = obj.get_mut("agents").and_then(|v| v.as_object_mut())
-                        && let Some(defaults) =
-                            agents.get_mut("defaults").and_then(|v| v.as_object_mut())
-                    {
+                    // BUG-20261201-112 同族：缺 agents/defaults 键补建 +
+                    // 非对象诚实拒绝（旧形态无 ensure，缺键 = 静默跳过 →
+                    // 原样写回 → 照印「Concurrent mode set to: ...」假成功，
+                    // 运行时缺段回落 steer——用户显式设 reject/queue 静默
+                    // 不生效）。
+                    let defaults = ensure_agents_defaults(&mut cfg).map_err(anyhow::Error::msg)?;
+                    defaults.insert(
+                        "concurrent_request_mode".to_string(),
+                        serde_json::Value::String(mode.clone()),
+                    );
+                    // Inbox capacity applies to queue AND steer (both use
+                    // the per-session inbox; reject bounces, no inbox).
+                    if mode == "queue" || mode == "steer" {
                         defaults.insert(
-                            "concurrent_request_mode".to_string(),
-                            serde_json::Value::String(mode.clone()),
+                            "queue_size".to_string(),
+                            serde_json::json!(queue_size.unwrap_or(8)),
                         );
-                        // Inbox capacity applies to queue AND steer (both use
-                        // the per-session inbox; reject bounces, no inbox).
-                        if mode == "queue" || mode == "steer" {
-                            defaults.insert(
-                                "queue_size".to_string(),
-                                serde_json::json!(queue_size.unwrap_or(8)),
-                            );
-                        }
                     }
                     // 统一原子写入（主 config.json）。
                     nemesis_utils::write_file_atomic(
@@ -519,6 +506,40 @@ pub async fn run(
         },
     }
     Ok(())
+}
+
+/// config.json 的 agents.defaults 链 ensure（BUG-20261201-112：set llm 与
+/// set concurrent-mode 两臂单一真相源，抽函数供测试直测）——缺
+/// agents/defaults 键补建空对象；根/agents/defaults 非对象 = Err 诚实拒绝
+/// （typed gateway 侧同样拒绝该文件；静默跳过曾产出「写回未变配置 +
+/// 照印成功」的假成功）。
+fn ensure_agents_defaults(
+    cfg: &mut serde_json::Value,
+) -> Result<&mut serde_json::Map<String, serde_json::Value>, String> {
+    let Some(obj) = cfg.as_object_mut() else {
+        return Err(
+            "config 根不是 JSON 对象（gateway 同样拒绝该文件）；请修复或重建 config.json 后重试"
+                .to_string(),
+        );
+    };
+    if !obj.contains_key("agents") {
+        obj.insert("agents".to_string(), serde_json::json!({"defaults": {}}));
+    }
+    let Some(agents) = obj.get_mut("agents").and_then(|v| v.as_object_mut()) else {
+        return Err(
+            "config.agents 段不是 JSON 对象（gateway 同样拒绝该文件）；请修复后重试".to_string(),
+        );
+    };
+    if !agents.contains_key("defaults") {
+        agents.insert("defaults".to_string(), serde_json::json!({}));
+    }
+    let Some(defaults) = agents.get_mut("defaults").and_then(|v| v.as_object_mut()) else {
+        return Err(
+            "config.agents.defaults 段不是 JSON 对象（gateway 同样拒绝该文件）；请修复后重试"
+                .to_string(),
+        );
+    };
+    Ok(defaults)
 }
 
 #[cfg(test)]
