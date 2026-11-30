@@ -232,10 +232,20 @@ pub fn find_model_entry<'a>(
 /// `model_tier`：显式 `mini`/`normal`/`big` 采信，`auto`/字段缺席 = Big
 /// （2026-11-28 检测退役——`model_size_b`/`real_name` 保留为展示元数据，
 /// 不再参与解析）。Returns `Big` if the model can't be found.
+///
+/// 读取端容忍（BUG-20261201-125）：trim + 大小写折叠后再解析——手改
+/// config 的 `"Mini"` / `" MINI "` 是用户显式意图，不得在读取端当垃圾
+/// 静默丢档（同族先例：[`resolve_reasoning_effort`] 的 BUG-20261113-151、
+/// vision 钉死值宽容解析 `parse_vision_pin`、[`is_image_protocol`]——
+/// 写入侧恒 canonical（CLI/WSAPI fail-loud 拒非 canonical 输入），读取端
+/// 是手改 config 的唯一归一层）。归一后仍非法（`"foo"`）照旧落 Big
+/// （检测退役口径：值非法 = Big）；非字符串类型（数字/布尔）同走非法臂。
 pub fn resolve_active_tier(cfg: &serde_json::Value, active_alias: &str) -> ModelTier {
     find_model_entry(cfg, active_alias)
-        .and_then(|entry| entry.get("model_tier").cloned())
-        .and_then(|v| serde_json::from_value::<ModelTier>(v).ok())
+        .and_then(|entry| entry.get("model_tier"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .and_then(|s| serde_json::from_value::<ModelTier>(serde_json::Value::String(s)).ok())
         .unwrap_or_default()
         .resolve()
 }
