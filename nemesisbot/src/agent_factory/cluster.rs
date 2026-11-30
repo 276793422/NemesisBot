@@ -208,26 +208,12 @@ pub fn build_cluster_agent_loop(
         agent_loop.set_credential_auto_approve(state);
     }
 
-    // ASM-02（横扫存量加固）：memory 审批闸接集群 loop——此前闸
-    // 只在 gateway 后处理接给主 loop（commands/gateway.rs approval 装配段），
-    // 集群 loop 的 gate 保持 None = memory_tools 对 None 放行，远端任务可无
-    // 审批写/删本地记忆。approval_slot 由 gateway 装配期填（先建槽后填），
-    // cluster loop 构建于 services 启动期（first_start/start），时序在填槽
-    // 之后；槽空且 security 开启 = 时序异常，WARN 揪出来。
-    // （二轮复评）：desktop 从门里去掉（与 GatewayMemoryGate
-    // 本体的 memory+security 门对齐——desktop+memory+security 缺 desktop
-    // 组合此前、desktop 关时集群 loop 白丢审批闸）。
-    #[cfg(all(feature = "memory", feature = "security"))]
-    if let Some(adapter) = shared.approval_slot.read().clone() {
-        agent_loop.set_memory_approval_gate(Arc::new(
-            crate::commands::gateway::GatewayMemoryGate::new(adapter),
-        ));
-    } else if shared.security_plugin.is_some() {
-        tracing::warn!(
-            "[AgentFactory] cluster loop: security 开启但 approval_slot 为空——\
-             memory 审批闸缺席（gateway 装配时序异常？）"
-        );
-    }
+    // ASM-02：memory 审批闸接集群 loop——装配点已迁移到下方 memory
+    // executor stash 之后（BUG-20261130-104 根修：旧装配把挂载放在此处，
+    // 先于 executor stash = `set_memory_approval_gate` 内部
+    // `if let Some(exec)` 静默 no-op，闸恒缺席；且 approval_slot 构建期
+    // 急读，boot 期构建早于 init_services 填槽，急读必空。双缺陷见下方
+    // 新装配点注释）。
 
     // ASM-03（横扫存量加固）：价目表注入（context_window）——
     // 集群 loop 此前漏接 → 窗口恒 128k fallback，大窗口模型被提前误压缩。
@@ -568,6 +554,26 @@ pub fn build_cluster_agent_loop(
         if let Some(ref exec) = tool_config.memory_executor {
             agent_loop.set_memory_executor(exec.clone());
         }
+    }
+
+    // ASM-02（BUG-20261130-104 根修）：memory 审批闸接集群 loop——闸
+    // 必须挂在 memory executor stash **之后**（`set_memory_approval_gate`
+    // 闸存于 stash 的 executor 内部，stash 前调用 = 静默 no-op，旧装配
+    // 因此闸恒缺席——boot 与 dashboard 重建两路径都中）。形态对齐
+    // spec.rs 同病先例（`GatewayMemoryGate::from_slot` 槽版延迟解析）：
+    // boot 期 cluster loop 由 init_post_agent 内 first_start 构建
+    // （gateway.rs 先 init_post_agent 后 init_services），approval_slot
+    // 在 init_services 审批装配才填——构建期急读必空（bridges.rs 真机
+    // 实测注释：loop 构建 .499 早于 `Approval manager wired`.669 约
+    // 170ms）。槽版闸 approve 时点才读槽，调用时槽已填齐；槽真空（审批
+    // 装配缺席）= deny fail-closed（闸内 WARN 揪出），绝不静默放行。
+    // （二轮复评语义保留）：desktop 从门里去掉（与 GatewayMemoryGate
+    // 本体的 memory+security 门对齐）。
+    #[cfg(all(feature = "memory", feature = "security"))]
+    if shared.security_plugin.is_some() {
+        agent_loop.set_memory_approval_gate(Arc::new(
+            crate::commands::gateway::GatewayMemoryGate::from_slot(shared.approval_slot.clone()),
+        ));
     }
 
     // 6b. Attach a dedicated SessionStore so cluster peer_chat can persist and

@@ -182,6 +182,13 @@ impl AgentLoop {
         *self.memory.memory_executor.write() = Some(exec);
     }
 
+    /// 装配自检读取器（BUG-20261130-104）：stash 的 memory executor。
+    /// 装配测试断言「审批闸在场」的取数路径（闸存于 executor 内部）。
+    #[cfg(feature = "memory")]
+    pub fn memory_executor(&self) -> Option<Arc<nemesis_memory::memory_tools::MemoryToolExecutor>> {
+        self.memory.memory_executor.read().clone()
+    }
+
     /// .1 (sixth batch): wire the auto-inject channel — the memory manager
     /// (read-only retrieval) plus the `auto_inject`/`top_k` flags read from
     /// `config.enhanced_memory.json`. Passing `auto_inject=false` (the
@@ -210,13 +217,23 @@ impl AgentLoop {
 
     /// Attach an approval gate to the memory executor (if one was stashed). After
     /// this, agent `memory_store`/`memory_forget` calls require approval.
+    ///
+    /// executor 未 stash 时原为静默 no-op——BUG-20261130-104 的隐身根因
+    /// （集群 loop 装配把本调用放在 `set_memory_executor` 之前 350 行，闸
+    /// 恒缺席两周无人察觉）。现 WARN 揪出：调用本函数前必须先 stash
+    /// executor，缺席 = 装配顺序错误。
     #[cfg(feature = "memory")]
     pub fn set_memory_approval_gate(
         &self,
         gate: Arc<dyn nemesis_memory::memory_tools::MemoryApprovalGate>,
     ) {
-        if let Some(ref exec) = *self.memory.memory_executor.read() {
-            exec.set_approval_gate(gate);
+        let exec = self.memory.memory_executor.read().clone();
+        match exec {
+            Some(ref e) => e.set_approval_gate(gate),
+            None => tracing::warn!(
+                "[AgentLoop] set_memory_approval_gate ignored: memory executor not stashed \
+                 (call set_memory_executor first — assembly-order bug, gate silently absent)"
+            ),
         }
     }
 

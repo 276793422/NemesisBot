@@ -178,6 +178,14 @@ impl MemoryToolExecutor {
         *self.approval_gate.lock() = Some(gate);
     }
 
+    /// 装配自检读取器（BUG-20261130-104）：闸是否在场。装配测试用——
+    /// 集群 loop 审批闸装配曾经双缺陷静默缺席（挂载顺序先于 executor
+    /// stash + approval_slot 构建期急读空槽），无读取器则「闸在场」不可断言，
+    /// 回归无法钉住。
+    pub fn approval_gate(&self) -> Option<Arc<dyn MemoryApprovalGate>> {
+        self.approval_gate.lock().as_ref().map(Arc::clone)
+    }
+
     /// 会话资产区：注入分域解析器（装配侧一次性调用）。注入后 fork 产物
     /// 会话（meta 带血缘 + home 绑定）的 memory_* 四工具读写独立域。
     pub fn with_session_domain_resolver(self, resolver: SessionDomainResolver) -> Self {
