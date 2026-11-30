@@ -23,7 +23,7 @@
 //!   记录由 sweep 经墓碑收敛）。v1 曾接受「B 激活后 ACK 丢失 = A 回滚
 //!   active 与 B 同 uuid 双活，人工二选一」—— 残余面根修（2026-10-24
 //!   台账复核）随 冻结机制建成一并关闭该窗：commit call **模糊类**
-//!   失败（超时/取消/连接中断，请求可能已被 B 处理）标记
+//!   失败（超时/取消/连接中断/响应丢失，请求可能已被 B 处理）标记
 //!   [`COMMIT_ACK_LOST_MARK`] 走冻结轨（不回滚、不删意图日志，sweep
 //!   冻结转人工）；确定未发出（限流/序列化/客户端缺席）与对端明确拒绝
 //!   （resp.error）仍走回滚（B 端从未激活，回滚安全）。
@@ -76,18 +76,24 @@ const POST_ACK_ERR_MARK: &str = "commit 已确认（B 端已激活）";
 const COMMIT_ACK_LOST_MARK: &str = "commit 结果未知（B 端可能已激活）";
 
 /// commit call 错误分类：请求**可能已达对端**（响应等待阶段的失败——
-/// 超时/取消/连接中断/写后读 IO 错）= 模糊类 true；确定未发出（限流/
-/// 序列化/RPC 客户端缺席）或对端明确拒绝（resp.error 路径）= false。
+/// 超时/取消/连接中断/写后读 IO 错/响应丢失）= 模糊类 true；确定未发出
+/// （限流/序列化/RPC 客户端缺席）或对端明确拒绝（resp.error 路径）= false。
 /// 锚定 outbox 层拍平后的 `RpcClientError` thiserror Display 稳定串——
 /// 错误串经多层 format! 包裹，结构化 enum 会强改全部消费面签名（本模块
 /// 既有形态，POST_ACK_ERR_MARK 同款理由）。pre-commit 各步错误不含这些
 /// 锚（std io Display 无此前缀），不会被误分类。
+/// （BUG-20261201-108：`ResponseLost` 变体（BUG-20261109-004 引入）晚于
+/// 本分类器建成，初版锚表漏列——「请求帧已写出、响应丢失 = 对端很可能
+/// 已受理（且可能已处理完 commit）」恰是迁移 commit 最危险的模糊类，
+/// 漏列会被当「确定未达」回滚 active：B 端已激活时 = 同 uuid 双活，且
+/// 本臂回滚会删意图日志（冻结锚一并消失）= sweep 永久失明。）
 fn commit_call_may_have_landed(err: &str) -> bool {
-    const AMBIGUOUS_ANCHORS: [&str; 4] = [
+    const AMBIGUOUS_ANCHORS: [&str; 5] = [
         "Timeout waiting for response", // RpcClientError::Timeout
         "Context cancelled",            // RpcClientError::Cancelled
         "Connection error: ",           // RpcClientError::Connection（含响应等待中连接中断）
         "IO error: ",                   // RpcClientError::Io（请求已写出、读响应失败形态）
+        "Response lost after send", // RpcClientError::ResponseLost（请求已写出、响应未取得——对端很可能已受理）
     ];
     AMBIGUOUS_ANCHORS.iter().any(|a| err.contains(a))
 }
@@ -464,6 +470,15 @@ pub async fn migrate_agent(
             // （残留会让 sweep 误冻结）；模糊类（结果未知）已被上面两闸
             // 拦下走冻结轨，不进本臂。
             remove_journal(&mgr.workspace, agent_id);
+            // staging 残留随回滚一并清扫（BUG-20261201-109：本臂此前漏清
+            // ——回滚后 agent 是 ACTIVE，sweep 的 migrating 分支不再光顾，
+            // 整份 home 打包副本永久滞留 cluster/migrate_out/<id>；sweep
+            // 回滚分支的同款清扫是 2026-11-06 横扫补漏，活路径是漏掉的
+            // 姊妹位点）。
+            let _ = nemesis_utils::fsutil::remove_dir_all_retry(migrate_staging_root(
+                &mgr.workspace,
+                agent_id,
+            ));
             match mgr.store.transition_status(
                 agent_id,
                 agent_status::MIGRATING,
