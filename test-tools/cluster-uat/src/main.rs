@@ -1122,7 +1122,48 @@ async fn swarm_plan_and_confirm(
     marker: &str,
     ready_timeout_secs: u64,
 ) -> Result<(i64, Vec<i64>, Value), String> {
-    swarm_plan_and_confirm_n(ws, port, marker, ready_timeout_secs, 3).await
+    swarm_plan_and_confirm_n(ws, port, marker, ready_timeout_secs, 3, None).await
+}
+
+/// 同 [`swarm_plan_and_confirm_n`]，但父单挂在新建的集群档项目下。职能框架
+/// U 系列专用：planner 子单经 `project_id` 继承项目档（子单继承零拷贝——
+/// 单据档不沿父子链传），生效档 = 集群档 → confirm 波走 matcher 硬条件
+/// 选人（tier 闸/职能闸在派发前生效）。裸父单链路（[`swarm_plan_and_confirm`]）
+/// 的子单是默认本地档（"self" 本地腿），T21/T22 系断言节点无关仍走旧形态
+/// ——两条腿都保留覆盖。
+async fn swarm_plan_and_confirm_cluster(
+    ws: &mut WsStream,
+    port: u16,
+    marker: &str,
+    ready_timeout_secs: u64,
+    expected: usize,
+) -> Result<(i64, Vec<i64>, Value), String> {
+    // 项目名 letters-only（目录安全化 + UNIQUE 约束；marker 含 <> 不能直接
+    // 用作项目名）+ 进程内计数保证同名预检必过。
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let created = ws_api_request(
+        ws,
+        "board",
+        "project.create",
+        json!({
+            "name": format!("UPLAN-PROJ-{n}"),
+            "auto_start": false,
+            "execution": "cluster",
+        }),
+        15,
+    )
+    .await
+    .map_err(|e| format!("project.create failed: {e}"))?;
+    let pid = created
+        .pointer("/project/id")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if pid == 0 {
+        return Err(format!("project.create returned no id: {created}"));
+    }
+    swarm_plan_and_confirm_n(ws, port, marker, ready_timeout_secs, expected, Some(pid)).await
 }
 
 /// 同 [`swarm_plan_and_confirm`]，子任务数由调用方给定（职能框架 U 系列：
@@ -1133,22 +1174,21 @@ async fn swarm_plan_and_confirm_n(
     marker: &str,
     ready_timeout_secs: u64,
     expected: usize,
+    project_id: Option<i64>,
 ) -> Result<(i64, Vec<i64>, Value), String> {
     // 1. 建父单（letters-only marker —— 数字串会触发 DLP credit_card 误报，
-    //    见 T14 注释）。
-    let created = ws_api_request(
-        ws,
-        "board",
-        "issue.create",
-        json!({
-            "title": format!("{} 群体协作拆解 e2e", marker),
-            "description": "cluster-uat Swarm M1 planner 全链验证。",
-            "acceptance_criteria": "全部子任务完成。",
-        }),
-        15,
-    )
-    .await
-    .map_err(|e| format!("issue.create failed: {e}"))?;
+    //    见 T14 注释）。project_id 有值时父单挂项目（子单继承项目档）。
+    let mut payload = json!({
+        "title": format!("{} 群体协作拆解 e2e", marker),
+        "description": "cluster-uat Swarm M1 planner 全链验证。",
+        "acceptance_criteria": "全部子任务完成。",
+    });
+    if let Some(pid) = project_id {
+        payload["project_id"] = json!(pid);
+    }
+    let created = ws_api_request(ws, "board", "issue.create", payload, 15)
+        .await
+        .map_err(|e| format!("issue.create failed: {e}"))?;
     let parent_id = created
         .pointer("/issue/id")
         .and_then(|v| v.as_i64())
@@ -1250,6 +1290,9 @@ async fn xfer_dispatch_to_b(
         }
     }
     let mut issue_data = json!({ "title": title, "description": description });
+    // 双档拍板：派发目标是集群节点 Node-B，单据必须显式集群档（缺省默认
+    // 本地档 → 档位冲突 loud 拒绝）。
+    issue_data["execution"] = json!("cluster");
     if let Some(pid) = project_id {
         issue_data["project_id"] = json!(pid);
     }
@@ -1783,6 +1826,7 @@ async fn create_conflict_issue(
         json!({
             "title": title,
             "project_id": project_id,
+            "execution": "cluster",
             "description": format!("在工作副本内完成指定编辑：{markers}"),
             "acceptance_criteria": acceptance_criteria,
         }),
@@ -2778,8 +2822,13 @@ async fn vm_on_boilerplate(
 /// setup 都是步骤级有界操作，不占测试预算）。
 static SEGMENT_BUDGET_START: std::sync::OnceLock<tokio::time::Instant> = std::sync::OnceLock::new();
 
-/// 段级预算（秒）：CI 绿轮最长的 core 段测试墙钟 ~16min，1800s 覆盖 2x 慢机。
-const SEGMENT_BUDGET_SECS: u64 = 1800;
+/// 段级预算（秒）：执行档双档夹具适配后（2026-11-30），派发类测试不再
+/// 秒级 fail-fast（档位冲突拒绝），而是跑真实派发→执行→交付→评审全链
+/// ——参考机实测 T1..T-MRG-6 共 49 测试墙钟即 ~30min，后段（U 链 +
+/// T43-T49 + VM 系）单段绿轮墙钟 90-150min，10800s（3h）覆盖 2x 慢机。
+/// 上界仍有意义：每测试 600s 诚实 fail 帽下，预算=防「逐测试慢速劣化
+/// 叠加成无限完不了赛」的总闸，非精确定时。
+const SEGMENT_BUDGET_SECS: u64 = 10800;
 
 /// 单测试预算（秒）：绿轮最重单测试 ~5min（T-MRG-4 三网关重启+合并链），
 /// 600s 覆盖 2x 慢机；触线即诚实 fail。
@@ -4036,7 +4085,7 @@ async fn main() {
                 &mut ws,
                 "board",
                 "issue.create",
-                json!({
+                json!({ "execution": "cluster",
                     "title": format!("{} board dispatch e2e", marker),
                     "description": "Dispatched by cluster-uat T15 to worker Node-B.",
                     "acceptance_criteria": "Worker replies with a completion report.",
@@ -4222,6 +4271,32 @@ async fn main() {
             };
 
             let marker = "T16AUTOPILOTMARKER";
+            // 双档拍板：autopilot 建单经 project_id 继承项目档。目标 Node-B
+            // 是集群节点，规则必须挂集群档项目（缺省默认本地档 → 自动派发
+            // 档位前置闸 loud 拒绝 → 永不 in_progress）。
+            let proj = match ws_api_request(
+                &mut ws,
+                "board",
+                "project.create",
+                json!({
+                    "name": "uat-autopilot-t16-proj",
+                    "auto_start": false,
+                    "execution": "cluster",
+                }),
+                15,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => return fail("T16", format!("project.create failed: {}", e)),
+            };
+            let t16_pid = proj
+                .pointer("/project/id")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if t16_pid == 0 {
+                return fail("T16", format!("project.create returned no id: {}", proj));
+            }
             let created = match ws_api_request(
                 &mut ws,
                 "board",
@@ -4234,6 +4309,7 @@ async fn main() {
                     "cron": "* * * * *",
                     "title": format!("{} 定时站会 {{date}}", marker),
                     "description": "cluster-uat T16 每分钟规则",
+                    "project_id": t16_pid,
                     "target": "Node-B",
                 }),
                 15,
@@ -4386,7 +4462,7 @@ async fn main() {
                 &mut ws,
                 "board",
                 "issue.create",
-                json!({
+                json!({ "execution": "cluster",
                     "title": "T17CANCELMARKER cancel e2e",
                     "description": "Dispatched then cancelled by cluster-uat T17.",
                 }),
@@ -4616,7 +4692,7 @@ async fn main() {
                 &mut ws,
                 "board",
                 "issue.create",
-                json!({
+                json!({ "execution": "cluster",
                     "title": "T18OFFLINEMARKER offline sweep e2e",
                     "description": "Dispatched then worker killed by cluster-uat T18.",
                 }),
@@ -5719,7 +5795,7 @@ async fn main() {
                 &mut ws,
                 "board",
                 "issue.create",
-                json!({
+                json!({ "execution": "cluster",
                     "title": format!("{} 交付线程 e2e", marker),
                     "description": "cluster-uat T25：结构化汇报生成 delivery 首评。",
                     "acceptance_criteria": "汇报四段齐全。",
@@ -6189,7 +6265,7 @@ async fn main() {
                 &mut ws,
                 "board",
                 "issue.create",
-                json!({
+                json!({ "execution": "cluster",
                     "title": "T28FAILFUSE 验收保险丝 e2e",
                     "description": "cluster-uat T28①：FAIL→重派→预算耗尽转人工。",
                     "acceptance_criteria": "交付物必须包含 <REVIEW_FAIL> 验收锚点材料。",
@@ -6273,7 +6349,7 @@ async fn main() {
                 &mut ws,
                 "board",
                 "issue.create",
-                json!({
+                json!({ "execution": "cluster",
                     "title": "T28PASSMANUAL 验收通过待人工 e2e",
                     "description": "cluster-uat T28②：PASS→待人工确认，不自动 done。",
                     "acceptance_criteria": "汇报四段齐全即可。",
@@ -6337,7 +6413,7 @@ async fn main() {
                 &mut ws,
                 "board",
                 "issue.create",
-                json!({
+                json!({ "execution": "cluster",
                     "title": "T28UNSUREHUMAN 验收无法定案 e2e",
                     "description": "cluster-uat T28③：UNSURE→转人工。",
                     "acceptance_criteria": "按 <REVIEW_UNSURE> 锚点处理。",
@@ -6518,7 +6594,7 @@ async fn main() {
                 &mut ws,
                 "board",
                 "issue.create",
-                json!({
+                json!({ "execution": "cluster",
                     "title": "T29EXPDISTILL 集体记忆蒸馏 e2e",
                     "description": "cluster-uat T29①：验收蒸馏经验入库。",
                     "acceptance_criteria": "交付物必须包含 <REVIEW_EXP> 经验锚点材料。",
@@ -6712,7 +6788,7 @@ async fn main() {
                 &mut ws,
                 "board",
                 "issue.create",
-                json!({
+                json!({ "execution": "cluster",
                     "title": "T29DISPATCHINJECT 派发经验注入 e2e",
                     "description": "cluster-uat T29③：派发时按 t29auth 关键词注入团队经验。",
                     "acceptance_criteria": "回显包含经验段。",
@@ -7009,7 +7085,7 @@ async fn main() {
                 &mut ws,
                 "board",
                 "issue.create",
-                json!({
+                json!({ "execution": "cluster",
                     "title": "T30GATE 拓扑硬闸 e2e",
                     "description": "cluster-uat T30②：file: 锚点远端派发必须被 P1 硬闸拒绝。",
                     "acceptance_criteria": "交付说明文本。\n[CHECK] file:uat-t2/e2e-missing.md exists\n[CHECK] re:集群协作状态正常",
@@ -7069,7 +7145,7 @@ async fn main() {
                 &mut ws,
                 "board",
                 "issue.create",
-                json!({
+                json!({ "execution": "cluster",
                     "title": "T30ANCHORFAIL 锚点短路 e2e",
                     "description": "cluster-uat T30③：交付文本锚点必不命中，验收先锚点短路 FAIL。",
                     "acceptance_criteria": "交付说明文本。\n[CHECK] re:UAT30FAILNEEDLE",
@@ -7791,7 +7867,7 @@ async fn main() {
                 &mut ws,
                 "board",
                 "issue.create",
-                json!({
+                json!({ "execution": "cluster",
                     "title": "T33SELFCHECK 验收取证 e2e",
                     "description": "cluster-uat T33：验收证据不足 → 向执行节点取证 → 二段验收。",
                     "acceptance_criteria": "交付说明文本。\n<REVIEW_NEED_EVIDENCE>",
@@ -8023,7 +8099,7 @@ async fn main() {
                 &mut ws,
                 "board",
                 "issue.create",
-                json!({
+                json!({ "execution": "cluster",
                     "title": "T34SWITCH 换节点重派 e2e",
                     "description": "cluster-uat T34：连续同节点 FAIL → 换节点重派。",
                     "acceptance_criteria": "交付说明文本。\n<REVIEW_FAIL>",
@@ -8201,7 +8277,7 @@ async fn main() {
                 &mut ws,
                 "board",
                 "issue.create",
-                json!({
+                json!({ "execution": "cluster",
                     "title": "T35FUSE1 预算熔断 e2e",
                     "description": "cluster-uat T35①：墙钟预算超限停止自动重派。",
                     "acceptance_criteria": "交付说明文本。\n<REVIEW_FAIL>",
@@ -8282,7 +8358,7 @@ async fn main() {
                 &mut ws,
                 "board",
                 "issue.create",
-                json!({
+                json!({ "execution": "cluster",
                     "title": "T35FUSE2 无限模式预算降级 e2e",
                     "description": "cluster-uat T35②：预算超限 WARN 继续重派，无 🛑 评论。",
                     "acceptance_criteria": "交付说明文本。\n<REVIEW_FAIL>",
@@ -8757,7 +8833,7 @@ async fn main() {
                 &mut ws,
                 "board",
                 "issue.create",
-                json!({
+                json!({ "execution": "cluster",
                     "title": "T37USAGE 用量回传",
                     "description": "cluster-uat T37①：worker 回调携带 usage，master 记账可查。"
                 }),
@@ -8870,7 +8946,7 @@ async fn main() {
                 &mut ws,
                 "board",
                 "issue.create",
-                json!({
+                json!({ "execution": "cluster",
                     "title": "T37AUDIT 审计回滚",
                     "description": "cluster-uat T37②：PASS 自动收货 → 决策流可回滚。"
                 }),
@@ -9034,7 +9110,7 @@ async fn main() {
                 &mut ws,
                 "board",
                 "issue.create",
-                json!({
+                json!({ "execution": "cluster",
                     "title": "T37BUDGET token 预算闸",
                     "description": "cluster-uat T37③：FAIL 重派路径上 token 维超限 → 停转人工。",
                     "acceptance_criteria": "交付说明文本。\n<REVIEW_FAIL>"
@@ -9865,6 +9941,7 @@ async fn main() {
                     json!({
                         "title": title,
                         "project_id": project_id,
+                        "execution": "cluster",
                         "description": format!(
                             "在工作副本内完成指定编辑：<EDIT_ANCHOR>{anchor_old}|||{anchor_new}</EDIT_ANCHOR>"
                         ),
@@ -10749,6 +10826,7 @@ async fn main() {
                         "title": title,
                         "project_id": pid,
                         "parent_issue_id": parent_id,
+                        "execution": "cluster",
                         "description": format!("在工作副本内完成指定编辑：<EDIT_ANCHOR>#define MODE 0|||{new_mode}</EDIT_ANCHOR>"),
                         "acceptance_criteria": ac_plain,
                     })
@@ -11807,13 +11885,18 @@ async fn main() {
                 return fail("U2", format!("tier=mini 传播失败: {e}"));
             }
             // 2. <PLAN_PROF> 五链：confirm 波首单即撞 tier 闸 → 停车。
-            let (parent_id, children, _c) =
-                match swarm_plan_and_confirm_n(&mut ws, NODES[0].web_port, "<PLAN_PROF>", 60, 5)
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) => return fail("U2", format!("plan/confirm failed: {e}")),
-                };
+            let (parent_id, children, _c) = match swarm_plan_and_confirm_cluster(
+                &mut ws,
+                NODES[0].web_port,
+                "<PLAN_PROF>",
+                60,
+                5,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => return fail("U2", format!("plan/confirm failed: {e}")),
+            };
             // 3. 停车断言：首单留 backlog + ⏸ 评论 + 零派发记录（15s 等波落地）。
             tokio::time::sleep(Duration::from_secs(15)).await;
             let st = issue_status_of(&mut ws, children[0])
@@ -11878,7 +11961,7 @@ async fn main() {
                 return fail("U1", "WS connect to A failed");
             };
             let (parent_id, children, _c) =
-                match swarm_plan_and_confirm_n(&mut ws, NODES[0].web_port, "<PLAN_PROF>", 60, 5).await {
+                match swarm_plan_and_confirm_cluster(&mut ws, NODES[0].web_port, "<PLAN_PROF>", 60, 5).await {
                     Ok(v) => v,
                     Err(e) => return fail("U1", format!("plan/confirm failed: {e}")),
                 };
@@ -11958,7 +12041,7 @@ async fn main() {
             }
             // 3. 单子任务计划 → 匹配命中 → B 从本节点磁盘渲染 → 回显。
             let (_pid, children, _c) =
-                match swarm_plan_and_confirm_n(&mut ws, NODES[0].web_port, "<PLAN_PROF_USER>", 60, 1).await {
+                match swarm_plan_and_confirm_cluster(&mut ws, NODES[0].web_port, "<PLAN_PROF_USER>", 60, 1).await {
                     Ok(v) => v,
                     Err(e) => return fail("U7", format!("plan/confirm failed: {e}")),
                 };
@@ -12014,13 +12097,18 @@ async fn main() {
                 return fail("U3", format!("dispatch_fallback 开启失败: {e}"));
             }
             // 3. 五链：4 号单（test-whitebox）严格匹配失败 → ③丢职能兜底。
-            let (_pid, children, _c) =
-                match swarm_plan_and_confirm_n(&mut ws, NODES[0].web_port, "<PLAN_PROF>", 60, 5)
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) => return fail("U3", format!("plan/confirm failed: {e}")),
-                };
+            let (_pid, children, _c) = match swarm_plan_and_confirm_cluster(
+                &mut ws,
+                NODES[0].web_port,
+                "<PLAN_PROF>",
+                60,
+                5,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => return fail("U3", format!("plan/confirm failed: {e}")),
+            };
             let sub4 = children[3];
             match wait_issue_left_backlog(&mut ws, sub4, 300).await {
                 Ok(_) => {}
@@ -12131,7 +12219,7 @@ async fn main() {
             }
             let db_path = ws_a.home().join("workspace").join("board").join("board.db");
             // 2. 职能子单：无人宣告 → 诚实停车。
-            let (_p1, c1, _c) = match swarm_plan_and_confirm_n(
+            let (_p1, c1, _c) = match swarm_plan_and_confirm_cluster(
                 &mut ws,
                 NODES[0].web_port,
                 "<PLAN_PROF_USER>",
@@ -12162,11 +12250,18 @@ async fn main() {
                 );
             }
             // 3. 普通子单（默认计划、无职能）：照常派发执行验收。
-            let (_p2, c2, _c) =
-                match swarm_plan_and_confirm_n(&mut ws, NODES[0].web_port, "U8N", 60, 3).await {
-                    Ok(v) => v,
-                    Err(e) => return fail("U8", format!("普通单 plan/confirm failed: {e}")),
-                };
+            let (_p2, c2, _c) = match swarm_plan_and_confirm_cluster(
+                &mut ws,
+                NODES[0].web_port,
+                "U8N",
+                60,
+                3,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => return fail("U8", format!("普通单 plan/confirm failed: {e}")),
+            };
             for (i, cid) in c2.iter().enumerate() {
                 if let Err(e) =
                     wait_issue_done(&mut ws, *cid, &format!("U8-普通{}", i + 1), 600).await
@@ -12247,7 +12342,7 @@ async fn main() {
                 return fail("U4", format!("B 职能基线传播失败: {e}"));
             }
             // ① 回灌自愈：首轮 dev;cpp 非法 → 重试轮自愈 dev:cpp → 全链照常。
-            let (_p1, c1, _c) = match swarm_plan_and_confirm_n(
+            let (_p1, c1, _c) = match swarm_plan_and_confirm_cluster(
                 &mut ws,
                 NODES[0].web_port,
                 "<PLAN_PROF_BAD>",
@@ -12290,7 +12385,7 @@ async fn main() {
                 );
             }
             // ② 坚持非法：3 轮耗尽 → 末轮宽和（单子单降级 + 评论留痕 + 其余照常）。
-            let (p2, c2, _c) = match swarm_plan_and_confirm_n(
+            let (p2, c2, _c) = match swarm_plan_and_confirm_cluster(
                 &mut ws,
                 NODES[0].web_port,
                 "<PLAN_PROF_BAD_STUBBORN>",
@@ -12360,7 +12455,7 @@ async fn main() {
                     ),
                 );
             }
-            let (_pid, children, _c) = match swarm_plan_and_confirm_n(
+            let (_pid, children, _c) = match swarm_plan_and_confirm_cluster(
                 &mut ws,
                 NODES[0].web_port,
                 "<PLAN_PROF_UI_TEXT>",
@@ -12436,7 +12531,7 @@ async fn main() {
             }
             drop(wsb);
             let (_pid, children, _c) =
-                match swarm_plan_and_confirm_n(&mut ws, NODES[0].web_port, "<PLAN_PROF_UI_IMG>", 60, 1).await {
+                match swarm_plan_and_confirm_cluster(&mut ws, NODES[0].web_port, "<PLAN_PROF_UI_IMG>", 60, 1).await {
                     Ok(v) => v,
                     Err(e) => return fail("U5", format!("plan/confirm failed: {e}")),
                 };
@@ -12501,7 +12596,7 @@ async fn main() {
                     return fail("U9", "WS connect to A failed");
                 };
                 // 4 子任务：3 变体（product，无依赖）+ 定稿单（deps [0,1,2]）。
-                let (_pid, children, _c) = match swarm_plan_and_confirm_n(
+                let (_pid, children, _c) = match swarm_plan_and_confirm_cluster(
                     &mut ws,
                     NODES[0].web_port,
                     "<PLAN_VARIANT>",
@@ -12768,7 +12863,7 @@ async fn main() {
         // 2. 建单 + 派 Node-B → 等 running（B task.started 已回报 = 正在执行）。
         let created = match ws_api_request(
             &mut ws, "board", "issue.create",
-            json!({
+            json!({ "execution": "cluster",
                 "title": "T43KILLWORKERMARKER fault injection e2e",
                 "description": "Dispatched then worker killed mid-execution by cluster-uat T43.",
             }),
@@ -12935,7 +13030,7 @@ async fn main() {
         //    写回，4a 修复针对的形态）→ in_review；评审（A 300s 桩）在途。
         let created = match ws_api_request(
             &mut ws, "board", "issue.create",
-            json!({
+            json!({ "execution": "cluster",
                 "title": "T45REBUILDMARKER cluster rebuild e2e",
                 "description": "Rebuild scenario: killed while in_review with degraded-form writeback.",
             }),
@@ -13182,7 +13277,7 @@ async fn main() {
         // 2. 建单 + 派 Node-B → 等 running。
         let created = match ws_api_request(
             &mut ws, "board", "issue.create",
-            json!({
+            json!({ "execution": "cluster",
                 "title": "T46PARTITIONMARKER freeze partition e2e",
                 "description": "Worker frozen mid-execution (process suspend = network partition equivalent).",
             }),
@@ -13379,7 +13474,7 @@ async fn main() {
         //    boardAckText，B 执行后锚点 PASS 进语义评审）。
         let created = match ws_api_request(
             &mut ws, "board", "issue.create",
-            json!({
+            json!({ "execution": "cluster",
                 "title": "T47R3 occupier (no anchors)",
                 "description": "D0b rebalance regression e2e (T47).",
             }),
@@ -13404,7 +13499,7 @@ async fn main() {
         }
         let created = match ws_api_request(
             &mut ws, "board", "issue.create",
-            json!({
+            json!({ "execution": "cluster",
                 "title": "T47R4 file-anchor guard",
                 "description": "D0b rebalance regression e2e (T47).",
                 "acceptance_criteria": "[CHECK] file:rebalance_guard.txt exists",
@@ -13426,7 +13521,7 @@ async fn main() {
         }
         let created = match ws_api_request(
             &mut ws, "board", "issue.create",
-            json!({
+            json!({ "execution": "cluster",
                 "title": "T47R5 re-anchor movable",
                 "description": "D0b rebalance regression e2e (T47).",
                 "acceptance_criteria": "[CHECK] re:当前集群协作状态正常",
@@ -13630,7 +13725,7 @@ async fn main() {
             &mut ws,
             "board",
             "issue.create",
-            json!({
+            json!({ "execution": "cluster",
                 "title": "T48M5APPROVEARM M5 approval bridge e2e",
                 "description": format!(
                     "Delete the target file exactly once. Target: <SPAWN_PATH>{}</SPAWN_PATH>",
@@ -13862,7 +13957,7 @@ async fn main() {
             &mut ws,
             "board",
             "issue.create",
-            json!({
+            json!({ "execution": "cluster",
                 "title": "T48M5DENYARM M5 approval bridge deny arm",
                 "description": format!(
                     "Delete the target file exactly once. Target: <SPAWN_PATH>{}</SPAWN_PATH>",
@@ -16642,7 +16737,7 @@ async fn main() {
                     &mut ws,
                     "board",
                     "issue.create",
-                    json!({
+                    json!({ "execution": "cluster",
                         "title": "认领制测试单（T49）",
                         "description": "认领取件制全链验证：组员自主 browse+claim 接单后执行交付。",
                     }),
