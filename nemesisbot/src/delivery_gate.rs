@@ -248,6 +248,30 @@ pub(crate) fn ensure_exec_repo(exec_dir: &std::path::Path) -> Result<String, Str
     Ok(commit_oid.to_string())
 }
 
+/// wire 可控 task_id → 安全路径段（BUG-20261130-095）。task_id 来自 RPC
+/// payload（peer_chat wire），此前裸拼进影子库路径
+/// `logs/exec_checkpoints/{task_id}.git` 与 patch 留底
+/// `logs/deliveries/{task_id}.patch`——含 `..`/分隔符的 id 经 `Path::join`
+/// 原样保留组件，可把影子库 init/cleanup 带到 workspace 外
+/// （cleanup = `remove_dir_all_resilient`，task_id 以 `/` 结尾还能精确
+/// 命中真实仓库的 `.git`）。与 nemesis-cluster `fsutil::safe_task_file_name`
+/// 同款家族纪律：白名单消毒 + 变形 WARN。合法 id（uuid / 看板单号 /
+/// t-exec 形态）映射恒等，零行为变化；消毒后异形 id 的分支名
+/// `run-{safe}` 随之合法 → 捕获成功 → 证据照常保留（优于修复前的
+/// 「捕获失败证据缺席」）。
+#[cfg(feature = "checkpoint-git")]
+fn sanitize_delivery_task_id(task_id: &str) -> String {
+    let safe = nemesis_utils::sanitize::sanitize_path_segment(task_id);
+    if safe != task_id {
+        tracing::warn!(
+            task_id = %task_id,
+            safe = %safe,
+            "[DeliveryGate] task_id 含不安全字符，已消毒入分支/落盘"
+        );
+    }
+    safe
+}
+
 /// exec 副本路径的交付捕获（根修第二半）：改动在
 /// `cluster/exec/<task_id>/` 副本里，主 workspace 影子库（JSON 形态）捕获
 /// 恒缺席——本函数从副本就地 diff。
@@ -284,6 +308,7 @@ pub(crate) fn capture_task_delivery_exec(
     if task_id.is_empty() {
         return None;
     }
+    let task_id = sanitize_delivery_task_id(task_id);
     let branch = format!("run-{task_id}");
 
     // ① 基线 tree + repo_base_sha：定格基线 commit（透传参数 → 持久锚点 →
@@ -424,7 +449,7 @@ pub(crate) fn capture_task_delivery_exec(
     let payload = delivery_payload_with_persist(
         cap,
         workspace_root,
-        task_id,
+        &task_id,
         &branch,
         self_node_id,
         checks,
@@ -470,6 +495,7 @@ pub(crate) fn capture_task_delivery_with_store(
     if task_id.is_empty() {
         return None;
     }
+    let task_id = sanitize_delivery_task_id(task_id);
     let branch = format!("run-{task_id}");
     let cap = match store.capture_delivery_branch(base_tree, &branch) {
         Ok(cap) => cap,
@@ -486,7 +512,7 @@ pub(crate) fn capture_task_delivery_with_store(
     Some(delivery_payload_with_persist(
         cap,
         store.root(),
-        task_id,
+        &task_id,
         &branch,
         self_node_id,
         checks,
