@@ -105,11 +105,20 @@ struct CreateRecordResponse {
     cid: Option<String>,
 }
 
-/// Get record response.
+/// Get record response。
+///
+/// BUG-20261130-084：wire 真相源（AT Protocol 官方
+/// `com.atproto.repo.getRecord`）响应含 `uri`/`cid`/`value` 三键——
+/// `value` = 帖子完整 record（含 `reply` 引用）。此前结构体只收
+/// uri/cid、丢弃 `value`，post_reply 据此恒把「父帖」当「线程根」。
 #[derive(Debug, Deserialize)]
 struct GetRecordResponse {
     uri: String,
     cid: String,
+    /// 帖子完整 record（app.bsky.feed.post）；value.reply 在场 = 父帖
+    /// 本身是回复帖（深层线程），其 reply.root 才是权威线程根。
+    #[serde(default)]
+    value: Option<serde_json::Value>,
 }
 
 /// seen 去重表（有界 FIFO）。
@@ -231,8 +240,10 @@ impl BlueskyChannel {
         Ok((did, session.handle))
     }
 
-    /// Resolves a record's CID.
-    pub async fn resolve_record_cid(&self, at_uri: &str) -> Result<String> {
+    /// getRecord 单一真相源（BUG-20261130-084）：AT URI → 完整
+    /// GetRecordResponse（权威 uri/cid + 帖子 record value）。
+    /// resolve_record_cid 与 post_reply 共用此提取路径。
+    async fn get_record(&self, at_uri: &str) -> Result<GetRecordResponse> {
         let uri = at_uri.strip_prefix("at://").unwrap_or(at_uri);
         let parts: Vec<&str> = uri.splitn(3, '/').collect();
         if parts.len() < 3 {
@@ -258,17 +269,49 @@ impl BlueskyChannel {
             return Err(NemesisError::Channel(format!("getRecord error: {body}")));
         }
 
-        let result: GetRecordResponse = resp
-            .json()
+        resp.json()
             .await
-            .map_err(|e| NemesisError::Channel(format!("getRecord parse failed: {e}")))?;
+            .map_err(|e| NemesisError::Channel(format!("getRecord parse failed: {e}")))
+    }
 
-        Ok(result.cid)
+    /// Resolves a record's CID.
+    pub async fn resolve_record_cid(&self, at_uri: &str) -> Result<String> {
+        Ok(self.get_record(at_uri).await?.cid)
     }
 
     /// Posts a reply.
+    ///
+    /// BUG-20261130-084：reply 引用对齐 AT Protocol 官方 get_reply_refs
+    /// 参考实现（docs.bsky.app/docs/advanced-guides/posts）——「Since
+    /// threads of replies can get pretty long, reply posts need to
+    /// reference both the immediate parent post and the original root
+    /// post of the thread」。修复前恒 root = parent：
+    /// - 顶层帖回复恰好正确（父帖即根）；
+    /// - **深层线程回复 root 必错**——把直接父帖填进 root 槽，线程被
+    ///   拦腰截断成碎片树（客户端按 root 分组渲染）。
+    ///
+    /// 修复后：getRecord 父帖 → value.reply 在场（父帖是回复帖）→
+    /// 取 reply.root.uri 再 getRecord 一次拿权威 root uri+cid；缺席
+    /// （父帖是顶层帖）→ root = parent。getRecord 失败诚实传播 Err。
     pub async fn post_reply(&self, parent_uri: &str, content: &str) -> Result<String> {
-        let parent_cid = self.resolve_record_cid(parent_uri).await?;
+        let parent = self.get_record(parent_uri).await?;
+        let parent_ref = serde_json::json!({ "uri": parent.uri, "cid": parent.cid });
+
+        let root_ref = match parent
+            .value
+            .as_ref()
+            .and_then(|v| v["reply"]["root"]["uri"].as_str())
+        {
+            // 深层线程：父帖自身是回复帖——root_uri 再 getRecord 取权威
+            // root uri+cid（官方 get_reply_refs 同款二次解析）
+            Some(root_uri) => {
+                let root = self.get_record(root_uri).await?;
+                serde_json::json!({ "uri": root.uri, "cid": root.cid })
+            }
+            // 顶层帖：父帖即线程根
+            None => parent_ref.clone(),
+        };
+
         let did = self.did.read().clone();
         let token = self.access_token.read().clone();
 
@@ -279,8 +322,8 @@ impl BlueskyChannel {
             "text": content,
             "createdAt": now,
             "reply": {
-                "root": { "uri": parent_uri, "cid": parent_cid },
-                "parent": { "uri": parent_uri, "cid": parent_cid },
+                "root": root_ref,
+                "parent": parent_ref,
             }
         });
 

@@ -471,3 +471,267 @@ fn b026_overflow_does_not_republish_window_notifications() {
     );
     assert!(rx.try_recv().is_err(), "全程只允许 X 一条发布");
 }
+
+// ---- BUG-20261130-084：post_reply root 解析（官方 get_reply_refs 语义）回归锁 ----
+
+/// 最小 HTTP mock（裸 TcpListener，axum 在本 crate 是 wecom feature 依赖
+/// 不进 bluesky 测试面，形态与 signal b083 同源）：循环 accept，每个连接
+/// 读一个完整请求（headers + Content-Length body），按预置响应队列逐个
+/// 回 200，把 (path, body) 经 mpsc 交还测试断言。
+async fn spawn_wire_mock(
+    responses: Vec<String>,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::mpsc::Receiver<(String, String)>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let queue = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::VecDeque::from(
+        responses,
+    )));
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let tx = tx.clone();
+            let queue = queue.clone();
+            tokio::spawn(async move {
+                // 读 header 区到 \r\n\r\n
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                let header_end = loop {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "连接 EOF 早于 header 完整");
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = find_sub(&buf, b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                // 解析 Content-Length（大小写不敏感）
+                let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let cl: usize = headers
+                    .lines()
+                    .find(|l| {
+                        l.split(':')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .eq_ignore_ascii_case("content-length")
+                    })
+                    .and_then(|l| l.split(':').nth(1))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                // 读 body 满 CL
+                while buf.len() < header_end + cl {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "连接 EOF 早于 body 完整");
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let body = String::from_utf8_lossy(&buf[header_end..header_end + cl]).to_string();
+                let path = headers
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split(' ')
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                // 按队列顺序回 200（getRecord 场景响应与 createRecord 响应
+                // 由测试按调用序预置）
+                let resp_body = queue
+                    .lock()
+                    .await
+                    .pop_front()
+                    .unwrap_or_else(|| "{}".to_string());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = tx.send((path, body)).await;
+            });
+        }
+    });
+    (addr, rx)
+}
+
+fn find_sub(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn wire_channel(addr: std::net::SocketAddr) -> BlueskyChannel {
+    let config = BlueskyConfig {
+        server: format!("http://{addr}"),
+        handle: "test.bsky.social".into(),
+        password: "pw".into(),
+        did: None,
+        poll_interval: 10,
+        allow_from: Vec::new(),
+    };
+    let ch = BlueskyChannel::new(config, test_bus()).unwrap();
+    *ch.access_token.write() = "test-token".to_string();
+    *ch.did.write() = "did:plc:me".to_string();
+    ch
+}
+
+/// BUG-20261130-084 回归锁（深层线程）：AT Protocol 官方 get_reply_refs
+/// 参考实现（docs.bsky.app/docs/advanced-guides/posts）语义——父帖
+/// value.reply 在场（父帖本身是回复帖）时必须取 reply.root.uri 再
+/// getRecord 一次拿权威 root uri+cid，createRecord 的 reply.root 必须
+/// 指线程根而非直接父帖。修复前恒 root=parent：深层线程回复把直接父帖
+/// 填进 root 槽，线程被拦腰截断成碎片树（客户端按 root 分组渲染）。
+#[tokio::test]
+async fn b084_deep_thread_reply_resolves_thread_root() {
+    let parent_uri = "at://did:plc:parent/app.bsky.feed.post/parent1";
+    let root_uri = "at://did:plc:root/app.bsky.feed.post/root1";
+    let get_record_json = |uri: &str, cid: &str, reply: Option<serde_json::Value>| {
+        let mut value = serde_json::json!({ "$type": "app.bsky.feed.post", "text": "hi" });
+        if let Some(r) = reply {
+            value["reply"] = r;
+        }
+        serde_json::json!({ "uri": uri, "cid": cid, "value": value }).to_string()
+    };
+    let responses = vec![
+        // 第 1 次 getRecord：父帖（带 reply.root → 深层线程）
+        get_record_json(
+            parent_uri,
+            "cid-parent",
+            Some(serde_json::json!({
+                "root": { "uri": root_uri, "cid": "cid-root" },
+                "parent": { "uri": root_uri, "cid": "cid-root" },
+            })),
+        ),
+        // 第 2 次 getRecord：线程根本身（权威 uri/cid）
+        get_record_json(root_uri, "cid-root", None),
+        // createRecord 响应
+        serde_json::json!({ "uri": "at://did:plc:me/app.bsky.feed.post/new1", "cid": "cid-new" })
+            .to_string(),
+    ];
+    let (addr, mut rx) = spawn_wire_mock(responses).await;
+    let ch = wire_channel(addr);
+
+    ch.post_reply(parent_uri, "deep reply").await.unwrap();
+
+    // 请求序：getRecord(父帖) → getRecord(线程根) → createRecord
+    let mut reqs = Vec::new();
+    for _ in 0..3 {
+        let (path, body) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("5s 内必须收到请求")
+            .expect("mock 服务端不得提前退出");
+        reqs.push((path, body));
+    }
+    assert!(
+        reqs[0].0.starts_with("/xrpc/com.atproto.repo.getRecord?"),
+        "第 1 个请求必须是 getRecord（父帖）: {}",
+        reqs[0].0
+    );
+    assert!(
+        reqs[0].0.contains("repo=did:plc:parent") && reqs[0].0.contains("rkey=parent1"),
+        "getRecord 必须解析父帖 AT URI: {}",
+        reqs[0].0
+    );
+    assert!(
+        reqs[1].0.starts_with("/xrpc/com.atproto.repo.getRecord?"),
+        "第 2 个请求必须是 getRecord（reply.root.uri 二次解析）: {}",
+        reqs[1].0
+    );
+    assert!(
+        reqs[1].0.contains("rkey=root1"),
+        "第二次 getRecord 必须打向 reply.root.uri（rkey=root1）: {}",
+        reqs[1].0
+    );
+    assert_eq!(
+        reqs[2].0, "/xrpc/com.atproto.repo.createRecord",
+        "第 3 个请求必须是 createRecord"
+    );
+    let obj: serde_json::Value = serde_json::from_str(&reqs[2].1)
+        .unwrap_or_else(|e| panic!("body 非合法 JSON: {e}: {}", reqs[2].1));
+    // payload = CreateRecordRequest 信封，帖子 record 在 record 键下
+    let record = &obj["record"];
+    assert_eq!(
+        obj["repo"], "did:plc:me",
+        "createRecord repo 必须是本账号 DID"
+    );
+    assert_eq!(
+        record["reply"]["root"]["uri"], root_uri,
+        "reply.root.uri 必须是线程根（修复前 = 直接父帖 = 线程拦腰截断）: {}",
+        reqs[2].1
+    );
+    assert_eq!(
+        record["reply"]["root"]["cid"], "cid-root",
+        "reply.root.cid 必须来自权威 getRecord 响应: {}",
+        reqs[2].1
+    );
+    assert_eq!(
+        record["reply"]["parent"]["uri"], parent_uri,
+        "reply.parent.uri 必须是直接父帖: {}",
+        reqs[2].1
+    );
+    assert_eq!(
+        record["reply"]["parent"]["cid"], "cid-parent",
+        "reply.parent.cid 必须来自父帖 getRecord 响应: {}",
+        reqs[2].1
+    );
+}
+
+/// BUG-20261130-084 回归锁（顶层帖）：父帖 value 无 reply 键 = 父帖即
+/// 线程根——只一次 getRecord，reply.root == reply.parent == 父帖
+/// （官方 get_reply_refs「The parent record is a top-level post, so it
+/// is also the root」臂）。
+#[tokio::test]
+async fn b084_top_level_reply_root_equals_parent() {
+    let parent_uri = "at://did:plc:parent/app.bsky.feed.post/top1";
+    let responses = vec![
+        serde_json::json!({
+            "uri": parent_uri,
+            "cid": "cid-top",
+            "value": { "$type": "app.bsky.feed.post", "text": "top-level post" }
+        })
+        .to_string(),
+        serde_json::json!({ "uri": "at://did:plc:me/app.bsky.feed.post/new2", "cid": "cid-new" })
+            .to_string(),
+    ];
+    let (addr, mut rx) = spawn_wire_mock(responses).await;
+    let ch = wire_channel(addr);
+
+    ch.post_reply(parent_uri, "top reply").await.unwrap();
+
+    let mut reqs = Vec::new();
+    for _ in 0..2 {
+        let (path, body) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("5s 内必须收到请求")
+            .expect("mock 服务端不得提前退出");
+        reqs.push((path, body));
+    }
+    assert!(
+        reqs[0].0.starts_with("/xrpc/com.atproto.repo.getRecord?"),
+        "顶层帖只需一次 getRecord: {}",
+        reqs[0].0
+    );
+    assert_eq!(
+        reqs[1].0, "/xrpc/com.atproto.repo.createRecord",
+        "第 2 个请求必须是 createRecord"
+    );
+    let obj: serde_json::Value =
+        serde_json::from_str(&reqs[1].1).unwrap_or_else(|e| panic!("body 非合法 JSON: {e}"));
+    let record = &obj["record"];
+    assert_eq!(
+        record["reply"]["root"]["uri"], parent_uri,
+        "顶层帖 root = 父帖（parent 即 root）"
+    );
+    assert_eq!(
+        record["reply"]["parent"]["uri"], parent_uri,
+        "顶层帖 parent = 父帖"
+    );
+    assert_eq!(
+        record["reply"]["root"]["cid"], "cid-top",
+        "顶层帖 root cid 来自父帖 getRecord 响应"
+    );
+}
