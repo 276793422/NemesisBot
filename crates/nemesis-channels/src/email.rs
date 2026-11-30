@@ -456,14 +456,30 @@ impl EmailChannel {
         let (reader, mut writer) = tokio::io::split(stream);
         let mut reader = BufReader::new(reader);
 
-        // Read greeting（带帽读，BUG-20261108-028）
-        let buf = io_timeout(
+        // Read greeting（带帽读，BUG-20261108-028）。RFC 5321 §4.2 问候
+        // 允许多行（"220-" 续行 + "220 " 终行）：只读一行的旧实现把续行
+        // 残留在缓冲，后续每个 smtp_command 的读槽整体错位一拍——槽位
+        // 白名单 {220,235,250,334,354} 对错位响应照常放行（EHLO 槽读到
+        // 问候终行 220、AUTH 槽吞掉 EHLO 的 250 多行……），直到 DATA 响应
+        // 闸读到真实 354 假失败，而消息字节与终止符已写出、服务器照常
+        // 入队（邮件已投递 + 客户端报失败；上游重试即重复发信）。续行
+        // 消费循环与下方 smtp_command 的多行响应循环同形态。
+        let mut buf = io_timeout(
             "SMTP read greeting",
             std::time::Duration::from_secs(IO_TIMEOUT_SECS),
             smtp_read_line(&mut reader),
         )
         .await
         .map_err(|e| NemesisError::Channel(format!("SMTP read greeting failed: {e}")))?;
+        while buf.len() >= 4 && buf.as_bytes()[3] == b'-' {
+            buf = io_timeout(
+                "SMTP read greeting continuation",
+                std::time::Duration::from_secs(IO_TIMEOUT_SECS),
+                smtp_read_line(&mut reader),
+            )
+            .await
+            .map_err(|e| NemesisError::Channel(format!("SMTP read greeting failed: {e}")))?;
+        }
 
         if !buf.starts_with("220") {
             return Err(NemesisError::Channel(format!(

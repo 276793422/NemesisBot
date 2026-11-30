@@ -489,6 +489,97 @@ async fn test_smtp_send_black_hole_times_out() {
     );
 }
 
+#[tokio::test]
+async fn test_smtp_send_multiline_greeting_no_slot_desync() {
+    // RFC 5321 §4.2 合法多行问候（"220-" 续行 + "220 " 终行）：问候只读
+    // 一行的旧实现把续行残留缓冲，后续每个 smtp_command 读槽整体错位——
+    // 槽位白名单 {220,235,250,334,354} 对错位响应照常放行（EHLO 槽收到
+    // 问候续行 220、AUTH 槽收到 EHLO 250、MAIL 槽收到 235……），直到 DATA
+    // 响应闸（严格 starts_with 250）读到真实 354 假失败——而消息字节已
+    // 写出、服务器照常入队（客户端误报失败；上游重试 = 重复发信）。
+    // 修后：问候续行全部消费，槽位对齐，发送 Ok + 服务器收到 QUIT。
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (stream, _) = listener.accept().await.unwrap();
+        let (r, mut w) = tokio::io::split(stream);
+        let mut r = tokio::io::BufReader::new(r);
+        let mut transcript: Vec<String> = Vec::new();
+        // 多行问候（被测客户端必须消费完两行才能槽位对齐）
+        w.write_all(b"220-fake.example ESMTP service ready\r\n220 ready\r\n")
+            .await
+            .unwrap();
+        loop {
+            let mut line = String::new();
+            if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                break;
+            }
+            let cmd = line.trim_end().to_string();
+            transcript.push(cmd.clone());
+            if cmd.starts_with("EHLO") {
+                w.write_all(b"250-fake.example\r\n250 8BITMIME\r\n")
+                    .await
+                    .unwrap();
+            } else if cmd == "AUTH LOGIN" {
+                w.write_all(b"334 VXNlcm5hbWU6\r\n").await.unwrap();
+            } else if cmd == "dXNlckBleGFtcGxlLmNvbQ==" {
+                // base64("user@example.com")
+                w.write_all(b"334 UGFzc3dvcmQ6\r\n").await.unwrap();
+            } else if cmd == "cGFzcw==" {
+                // base64("pass")
+                w.write_all(b"235 2.7.0 Authentication successful\r\n")
+                    .await
+                    .unwrap();
+            } else if cmd.starts_with("MAIL FROM:") {
+                w.write_all(b"250 2.1.0 Originating ok\r\n").await.unwrap();
+            } else if cmd.starts_with("RCPT TO:") {
+                w.write_all(b"250 2.1.5 Recipient ok\r\n").await.unwrap();
+            } else if cmd == "DATA" {
+                w.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                    .await
+                    .unwrap();
+            } else if cmd == "." {
+                w.write_all(b"250 2.0.0 Queued as 12345\r\n").await.unwrap();
+            } else if cmd == "QUIT" {
+                w.write_all(b"221 2.0.0 Bye\r\n").await.unwrap();
+                break;
+            }
+        }
+        transcript
+    });
+
+    let config = EmailConfig {
+        imap_host: "imap.example.com".to_string(),
+        smtp_host: addr.ip().to_string(),
+        smtp_port: addr.port(),
+        imap_username: "user@example.com".to_string(),
+        imap_password: "pass".to_string(),
+        ..Default::default()
+    };
+    let ch = EmailChannel::new(config, test_sender()).unwrap();
+
+    ch.smtp_send("to@example.com", "subject", "body")
+        .await
+        .expect("multi-line greeting must not desync command/response slots");
+
+    let transcript = server.await.unwrap();
+    assert!(
+        transcript.iter().any(|c| c == "QUIT"),
+        "client must reach QUIT (slots aligned); transcript: {transcript:?}"
+    );
+    assert!(
+        transcript
+            .iter()
+            .any(|c| c == "MAIL FROM:<user@example.com>"),
+        "MAIL FROM must arrive after auth completed; transcript: {transcript:?}"
+    );
+    assert!(
+        transcript.iter().any(|c| c == "."),
+        "DATA terminator must be received; transcript: {transcript:?}"
+    );
+}
+
 // start() 把 sender_map 交给 IMAP 轮询任务的必须是共享
 // 克隆——裸 DashMap::clone() 是逐 shard 深拷贝，任务侧写入的回复线索
 // （chat_id -> 发件人/主题）落私有副本，send() 的读路径（self.sender_map
