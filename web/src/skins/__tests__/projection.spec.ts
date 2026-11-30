@@ -350,9 +350,26 @@ describe('setupSkinProjection 装配', () => {
     expect(paths).toContain('/goals') // 目标管理面（goals feature 默认开）
   })
 
+  it('navPrimary：未注册路由剔除（BUG-20261129-057：/coding 挂 LSP 门控，lsp 裁剪构建下主导航不再渲染死按钮）', async () => {
+    const { mod, router } = await setupProjection()
+    // 模拟裁剪形态：lsp=false 时 router/index.ts 条件 spread 不注册 /coding。
+    ;(router.resolve as any).mockImplementation((p: string) => ({
+      matched: p === '/coding' ? [] : [{}],
+    }))
+    // watchEffect 依赖 currentRoute——翻动触发 navPrimary 重算（过滤在重算时生效）。
+    router.currentRoute.value = { path: '/persona' } as any
+    await nextTick()
+    expect(mod.skinProjection.navPrimary.map(n => n.path)).toEqual(['/persona', '/skills', '/tasks'])
+    expect(mod.skinProjection.navPrimary.filter(n => n.active).map(n => n.path)).toEqual(['/persona'])
+  })
+
   it('会话分组：今天/昨天/7天内/更早 + relTime 四档 + 标题三级回退 + active 随路由', async () => {
     const today = startOfToday()
-    const tJust = Date.now() - 30000
+    // BUG-20261129-024：tJust 原为裸 Date.now()-30000——午夜后 30s 窗口内
+    // 该值落回前一日历日，被 groupSessions 的本地零点阈值（t >= startOfToday）
+    // 踢出「今天」组，组空即被 filter 剔除，四组变三组（CI 00:00:19Z 起跑实锤）。
+    // clamp 到同一枚 today 零点：任意墙钟时刻都保证落「今天」且 relTime 仍「刚刚」。
+    const tJust = Math.max(Date.now() - 30000, today)
     const tYesterday = today - 3600000
     const tWeek = today - 3 * DAY
     const tOld = today - 40 * DAY

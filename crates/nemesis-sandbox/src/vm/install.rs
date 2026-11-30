@@ -1078,7 +1078,7 @@ async fn install_qemu_packages_linux(entry: &QemuPlatformEntry) -> Result<QemuIn
         bail!(
             "包安装失败（{}）：{}",
             out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            nemesis_utils::child_decode::decode_child_output(&out.stderr).trim()
         );
     }
 
@@ -1148,7 +1148,7 @@ async fn install_qemu_packages_termux(entry: &QemuPlatformEntry) -> Result<QemuI
         bail!(
             "包安装失败（{}）：{}",
             out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            nemesis_utils::child_decode::decode_child_output(&out.stderr).trim()
         );
     }
     // 装后裁决：prefix/bin 实跑探针。
@@ -1216,7 +1216,9 @@ async fn install_qemu_packages_pacman(entry: &QemuPlatformEntry) -> Result<QemuI
         .await
         .map_err(|e| anyhow::anyhow!("msys2_shell.cmd 执行失败: {e}"))?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stderr = nemesis_utils::child_decode::decode_child_output(&out.stderr)
+            .trim()
+            .to_string();
         // keyring/签名首次初始化报错是 MSYS2 新装常态，给指引不替跑。
         let keyring_hint = if stderr.contains("keyring") || stderr.contains("signature") {
             "；若为 keyring/签名错误：在 MSYS2 shell 执行 `pacman -Sy msys2-keyring archlinux-keyring` 后重试"

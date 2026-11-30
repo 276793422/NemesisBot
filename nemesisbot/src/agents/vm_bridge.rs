@@ -1947,7 +1947,7 @@ async fn promote_staging(workspace: &Path, staging: &Path, log_path: &Path) -> R
                 return Err(format!(
                     "overlay {} rebase 失败（{}）",
                     ov.display(),
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    nemesis_utils::child_decode::decode_child_output(&out.stderr).trim()
                 ));
             }
             log_line(log_path, &format!("rebase 完成: {}", ov.display()));
@@ -2004,7 +2004,7 @@ async fn promote_staging(workspace: &Path, staging: &Path, log_path: &Path) -> R
             return Err(format!(
                 "overlay {} 指针重定向失败（{}）——{}",
                 ov.display(),
-                String::from_utf8_lossy(&out.stderr).trim(),
+                nemesis_utils::child_decode::decode_child_output(&out.stderr).trim(),
                 promote_step4_failure_message(ov, &canonical, restore_err.as_deref())
             ));
         }

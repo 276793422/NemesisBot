@@ -102,7 +102,13 @@ pub async fn read_request_bounded_with(
         {
             match content_length(&buf[..hdr_end]) {
                 Some(cl) => {
-                    let total = hdr_end + cl;
+                    // BUG-20261129-063：CL 是远程可控输入，usize::MAX 量级的
+                    // 畸形值让裸加法溢出——debug build panic（webhook 处理
+                    // 任务崩溃）、release 回绕成 hdr_end-1 使 buf.len() >=
+                    // total 提前返回 header-only 截断请求。checked_add None
+                    // = 声明量大到不可表达，与「声明总量超帽」同语义 Oversize
+                    // 诚实拒绝。
+                    let total = hdr_end.checked_add(cl).ok_or(MinReadError::Oversize)?;
                     if total > cfg.max_bytes {
                         return Err(MinReadError::Oversize);
                     }

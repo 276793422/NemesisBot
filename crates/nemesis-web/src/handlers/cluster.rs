@@ -243,6 +243,15 @@ impl ModuleHandler for ClusterHandler {
                 self.identity_save_file(&data, ctx)
             }
             "persona_generate" => {
+                // BUG-20261128-016：persona 生成 = 双次 LLM 调用（带工具环），
+                // 急停期间冻结（EST-04 tasks.submit 同款纪律——gateway 内烧
+                // token 的 lane 都要 estop 闸）。
+                if ctx.state.estop.as_ref().is_some_and(|e| e.is_engaged()) {
+                    return Err(
+                        "⛔ 急停（estop）生效中，persona 生成已冻结：`estop --release` 释放后恢复"
+                            .to_string(),
+                    );
+                }
                 let data = data.ok_or("missing data")?;
                 self.persona_generate(&data, ctx).await
             }
@@ -3182,7 +3191,7 @@ fn check_platform_firewall(udp_port: u16, tcp_port: u16) -> serde_json::Value {
         .args(["advfirewall", "show", "currentprofile", "state"])
         .output()
         .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .map(|o| nemesis_utils::child_decode::decode_child_output(&o.stdout).to_string())
         .map(|s| s.contains("ON"))
         .unwrap_or(false);
 
@@ -3253,7 +3262,7 @@ fn check_platform_firewall(udp_port: u16, tcp_port: u16) -> serde_json::Value {
     if let Some(output) = ufw_output
         && output.status.success()
     {
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout = nemesis_utils::child_decode::decode_child_output(&output.stdout);
         if stdout.contains("inactive") {
             return serde_json::json!({
                 "name": "firewall_status",
@@ -3288,7 +3297,7 @@ fn check_platform_firewall(udp_port: u16, tcp_port: u16) -> serde_json::Value {
     if let Some(output) = ipt_output
         && output.status.success()
     {
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout = nemesis_utils::child_decode::decode_child_output(&output.stdout);
         let policy_accept = stdout.contains("Chain INPUT (policy ACCEPT)");
         let udp_ok = stdout.contains(&format!("dpt:{}", udp_port));
         let tcp_ok = stdout.contains(&format!("dpt:{}", tcp_port));
@@ -3329,7 +3338,7 @@ fn check_platform_firewall(_udp_port: u16, _tcp_port: u16) -> serde_json::Value 
 
     match output {
         Some(o) if o.status.success() => {
-            let stdout = String::from_utf8_lossy(&o.stdout);
+            let stdout = nemesis_utils::child_decode::decode_child_output(&o.stdout);
             if stdout.contains("Enabled") {
                 serde_json::json!({
                     "name": "firewall_status",

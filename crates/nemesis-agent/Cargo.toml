@@ -61,7 +61,6 @@ serde_json = { workspace = true }
 # nemesis-workflow 落盘序列化同源，draft/定义字节一致）。
 serde_yaml = { workspace = true }
 tracing = { workspace = true }
-thiserror = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 dashmap = { workspace = true }
@@ -76,7 +75,6 @@ nemesis-state = { workspace = true }
 nemesis-data = { workspace = true }
 nemesis-path = { workspace = true }
 # T9（多模态 goal 2026-09-03）：URL 图片拉取走共享连接池（超时/UA/连接复用）。
-nemesis-http-pool = { workspace = true }
 parking_lot = { workspace = true }
 # I1（devtool-upgrade 阶段 3）：workspace fs watcher（跨平台递归 watch）。
 notify = "8"

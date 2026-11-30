@@ -184,15 +184,29 @@ fn run_cert(action: CertAction) -> Result<()> {
 }
 
 /// 安装目录归一（相对路径 → 绝对路径；不存在诚实报错——集成指向空目录
-/// 是死指针，比报错更糟）。canonicalize 产出的 `\\?\` 扩展前缀剥除——
-/// 注册表/Run/快捷方式消费的是 Explorer 可读的常规形态。
+/// 是死指针，比报错更糟）。canonicalize 产出的 verbatim 前缀经
+/// [`strip_verbatim_prefix`] 归一——注册表/Run/快捷方式消费的是 Explorer
+/// 可读的常规形态。
 fn normalize_dir(dir: PathBuf) -> Result<PathBuf> {
     let abs = std::fs::canonicalize(&dir)
         .with_context(|| format!("安装目录不可用: {}", dir.display()))?;
-    let s = abs.to_string_lossy();
-    Ok(PathBuf::from(
-        s.strip_prefix(r"\\?\")
-            .map(str::to_string)
-            .unwrap_or(s.into()),
-    ))
+    Ok(PathBuf::from(strip_verbatim_prefix(&abs.to_string_lossy())))
 }
+
+/// 剥除 canonicalize 产出的 verbatim 前缀（BUG-20261130-078 两臂：
+/// `\\?\UNC\server\share\X` → `\\server\share\X` **转换**——旧实现只剥
+/// `\\?\`，UNC 安装目录产出 `UNC\server\share\X` 破碎路径静默流入 ARP
+/// UninstallString/Run 值/快捷方式目标且报告注册成功；`\\?\C:\X` →
+/// `C:\X` 剥除；普通路径透传。同族先例：nemesis-agent checkpoint.rs /
+/// nemesis-path paths.rs / nemesis-sandbox backend/sid.rs）。
+fn strip_verbatim_prefix(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    s.strip_prefix(r"\\?\")
+        .map(str::to_string)
+        .unwrap_or_else(|| s.to_string())
+}
+
+#[cfg(test)]
+mod tests;

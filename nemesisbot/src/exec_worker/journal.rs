@@ -166,6 +166,12 @@ impl Journal {
             }
         };
         let mut done_total = 0usize;
+        // 坏行计数（BUG-20261129-051）：重写触发条件除逐出
+        // （order < done_total）外还包括坏行——admit 拒准入的三态（解析
+        // 失败/空 call_id/重复 call_id，含崩溃截断半行）全部不可用或冗余，
+        // 清除零信息损失；不计数则坏行永久滞留盘上（每次 load 跳过、无
+        // 任何路径清除），与模块文档「含坏行时重写保留集」的承诺不符。
+        let mut bad_total = 0usize;
         for line in content.lines() {
             let line = line.trim();
             if line.is_empty() {
@@ -180,9 +186,11 @@ impl Journal {
             }
             if self.admit(line) {
                 done_total += 1;
+            } else {
+                bad_total += 1;
             }
         }
-        if self.order.len() < done_total {
+        if self.order.len() < done_total || bad_total > 0 {
             // 完成账发生逐出/坏行剔除 → 重写保留集（未决意图行保活在前——
             // 它们不占环形容量、不由裁剪管理，丢掉 = 未决面误报「无账」）。
             let mut body = String::new();

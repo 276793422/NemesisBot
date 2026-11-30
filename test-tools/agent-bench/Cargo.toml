@@ -22,13 +22,13 @@ sha2 = { workspace = true }
 rcgen = "0.14"
 # mail_roundtrip TLS relay sink：rustls 特性集与 nemesis-mail-protocol /
 # plugin-mail 同源（ring provider + tls12），版本统一 0.23/0.26。
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # tls_server_config（bench sink TLS 装配，与产品面同一构造）
 nemesis-mail-protocol = { path = "../../crates/nemesis-mail-protocol" }
 # event_wakeup chat_log 定位（v3 会话记录面：sanitize_path_segment + typed
 # home 解析——与生产 resolve_session_record_root 的 session 维同构读侧）。
 nemesis-path = { workspace = true }
+# 韧性 fs 清理（BUG-20261130-089：场景前置清残留走 fsutil 重试）
 nemesis-utils = { workspace = true }
 tempfile = "3"
 # 安全套件（W2 批②）：/sink 网络汇 HTTP 客户端 + Merkle 审计链闭环（#4，

@@ -363,17 +363,8 @@ pub fn build_agent_loop(
         // BUG-20261106-042：证伪 hook 带 security 句柄——模型 authored 的
         // falsification_cmd 执行前过规则层安全管线（与主循环 exec 同源闸面）。
         // security feature 关闭 = 旧行为（无检查可装，诚实降级）。
-        #[cfg(feature = "security")]
-        agent_loop.add_lifecycle_hook(Arc::new(
-            nemesis_agent::discipline::DisciplineFalsificationHook::new_with_security(
-                discipline_state.clone(),
-                shared.security_plugin.clone(),
-            ),
-        ));
-        #[cfg(not(feature = "security"))]
-        agent_loop.add_lifecycle_hook(Arc::new(
-            nemesis_agent::discipline::DisciplineFalsificationHook::new(discipline_state.clone()),
-        ));
+        // （2026-11-29 收口为单一真相源 attach_discipline_falsification_hook。）
+        super::attach_discipline_falsification_hook(&agent_loop, &discipline_state, shared);
         agent_loop.set_discipline(discipline_state);
     }
     // 对话生成（2026-09-22）：工作流引擎引用——workflow_edit 命名会话渲染

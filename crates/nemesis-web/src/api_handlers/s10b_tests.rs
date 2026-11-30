@@ -164,6 +164,185 @@ fn is_daily_nemesisbot_log_strict_match() {
     assert!(!is_daily_nemesisbot_log("app.2026-08-25")); // wrong prefix
 }
 
+// ---- BUG-20261129-038 回归锁：general 日志文件名写读口径分裂 ----
+// 写侧（nemesisbot/src/common.rs parse_general_logging + init_logger_from_config）
+// 尊崇 config /logging/general/file：目录 = 解析路径 parent、文件名前缀 =
+// file_stem（相对路径锚 {home}/workspace/），任意 stem 都写成
+// {stem}.{YYYY-MM-DD}——common.rs 注释明确记录「Dashboard matches via
+// regex ^{stem}\.\d{4}-\d{2}-\d{2}$」契约。读侧此前硬编码
+// {workspace}/logs/gateway/ + nemesisbot. 前缀：`nemesisbot log general file
+// mybot.log` + 重启后 Dashboard 历史加载静默空（文件照常在写，仅观测缺口）。
+
+#[test]
+fn resolve_general_log_with_home_uses_config_stem_and_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let ws = home.join("workspace");
+    std::fs::create_dir_all(ws.join("logs/custom")).unwrap();
+    std::fs::create_dir_all(ws.join("logs/gateway")).unwrap();
+    std::fs::write(
+        home.join("config.json"),
+        r#"{"logging":{"general":{"enabled":true,"file":"logs/custom/mybot.log"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(ws.join("logs/custom/mybot.2026-11-29"), "{\"m\":1}\n").unwrap();
+    std::fs::write(ws.join("logs/gateway/nemesisbot.2026-11-29"), "{\"m\":0}\n").unwrap();
+
+    // home 上下文在 → 读侧必须镜像写侧：选 mybot.*，不落 legacy gateway
+    let got = resolve_log_file_path_with_home(
+        Some(home.to_str().unwrap()),
+        ws.to_str().unwrap(),
+        "general",
+    )
+    .expect("custom file selected");
+    assert!(got.contains("mybot.2026-11-29"), "got {got}");
+    assert!(
+        !got.contains("gateway"),
+        "must not fall back to legacy dir, got {got}"
+    );
+
+    // 2 参 legacy 入口（home=None 语义）不受 config 影响
+    let legacy = resolve_log_file_path(ws.to_str().unwrap(), "general").expect("legacy entry");
+    assert!(legacy.contains("gateway"), "got {legacy}");
+}
+
+#[test]
+fn resolve_general_log_home_missing_or_bad_config_falls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let ws = home.join("workspace");
+    std::fs::create_dir_all(ws.join("logs/gateway")).unwrap();
+    std::fs::write(ws.join("logs/gateway/nemesisbot.2026-11-29"), "{\"m\":1}\n").unwrap();
+
+    // home=None → legacy
+    let got = resolve_log_file_path_with_home(None, ws.to_str().unwrap(), "general");
+    assert!(got.unwrap().contains("gateway"), "home=None must be legacy");
+
+    // config.json 缺失 → legacy 回落
+    let got = resolve_log_file_path_with_home(
+        Some(home.to_str().unwrap()),
+        ws.to_str().unwrap(),
+        "general",
+    );
+    assert!(
+        got.unwrap().contains("gateway"),
+        "missing config must be legacy"
+    );
+
+    // config.json 损坏 → legacy 回落
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.json"), "{not json").unwrap();
+    let got = resolve_log_file_path_with_home(
+        Some(home.to_str().unwrap()),
+        ws.to_str().unwrap(),
+        "general",
+    );
+    assert!(
+        got.unwrap().contains("gateway"),
+        "corrupt config must be legacy"
+    );
+
+    // file 键空串 → legacy 回落（与写侧 parse_general_logging 的 !fp.is_empty() 同臂）
+    std::fs::write(
+        home.join("config.json"),
+        r#"{"logging":{"general":{"file":""}}}"#,
+    )
+    .unwrap();
+    let got = resolve_log_file_path_with_home(
+        Some(home.to_str().unwrap()),
+        ws.to_str().unwrap(),
+        "general",
+    );
+    assert!(
+        got.unwrap().contains("gateway"),
+        "empty file key must be legacy"
+    );
+}
+
+#[test]
+fn resolve_general_log_absolute_config_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let ws = home.join("workspace");
+    // 绝对路径落在 home 外（写侧同臂：绝对路径原样采用）
+    let custom = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&custom).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    let abs = custom.join("abscfg.log");
+    let abs_json = abs.to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        home.join("config.json"),
+        format!(r#"{{"logging":{{"general":{{"file":"{abs_json}"}}}}}}"#),
+    )
+    .unwrap();
+    std::fs::write(custom.join("abscfg.2026-11-29"), "{\"m\":1}\n").unwrap();
+
+    let got = resolve_log_file_path_with_home(
+        Some(home.to_str().unwrap()),
+        ws.to_str().unwrap(),
+        "general",
+    )
+    .expect("abs config file selected");
+    assert!(got.contains("abscfg.2026-11-29"), "got {got}");
+}
+
+#[test]
+fn is_daily_log_with_prefix_cross_prefix() {
+    assert!(is_daily_log_with_prefix("mybot.2026-11-29", "mybot"));
+    assert!(!is_daily_log_with_prefix("nemesisbot.2026-11-29", "mybot")); // wrong prefix
+    assert!(!is_daily_log_with_prefix("mybot.log", "mybot")); // legacy unrotated
+    assert!(!is_daily_log_with_prefix("mybot.2026-11-2", "mybot")); // not 10 chars
+    assert!(is_daily_log_with_prefix(
+        "nemesisbot.2026-11-29",
+        "nemesisbot"
+    ));
+}
+
+#[tokio::test]
+async fn api_logs_general_history_honors_configured_file() {
+    // 端到端（handle_api_logs）：state.home 上下文 + config 指向自定义 stem 时，
+    // 历史加载必须选中配置文件而非 legacy gateway 目录。
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path(); // make_state: workspace == home == dir
+    std::fs::create_dir_all(home.join("workspace/logs/custom")).unwrap();
+    std::fs::create_dir_all(home.join("logs/gateway")).unwrap();
+    std::fs::write(
+        home.join("config.json"),
+        r#"{"logging":{"general":{"enabled":true,"file":"logs/custom/mybot.log"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("workspace/logs/custom/mybot.2026-11-29"),
+        "{\"message\":\"MYBOT_LINE\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("logs/gateway/nemesisbot.2026-11-29"),
+        "{\"message\":\"GATEWAY_LINE\"}\n",
+    )
+    .unwrap();
+
+    let state = make_state(Some(home));
+    let Json(v) = handle_api_logs(
+        State(state),
+        Query(LogsQuery {
+            source: Some("general".to_string()),
+            n: Some(200),
+        }),
+    )
+    .await
+    .expect("ok");
+    let entries = v["entries"].as_array().expect("entries array");
+    assert!(
+        entries.iter().any(|e| e["message"] == "MYBOT_LINE"),
+        "custom-config file must feed history, got {v}"
+    );
+    assert!(
+        entries.iter().all(|e| e["message"] != "GATEWAY_LINE"),
+        "legacy gateway file must not be selected under custom config, got {v}"
+    );
+}
+
 #[test]
 fn read_log_entries_tail_big_file_and_missing() {
     let dir = tempfile::tempdir().unwrap();
@@ -429,4 +608,43 @@ async fn fork_with_title_writes_session_meta_sidecar() {
 
     nemesis_agent::chat_log::delete_chat_log(&key);
     nemesis_agent::chat_log::delete_chat_log(new_key);
+}
+
+#[tokio::test]
+async fn api_logs_seq_emitted_as_string_preserving_u64_precision() {
+    // BUG-20261129-039 红证：log-event seq = (boot_unix_ms << 20) + counter
+    // ≈ 1.9e18（19 位），远超 JS Number.MAX_SAFE_INTEGER（2^53 ≈ 9.0e15）——
+    // double 在该量级 ulp=256，相邻 seq（逐 1 递增）经浏览器 JSON.parse
+    // 碰撞为同一个 number，前端 seq 去重（seq <= maxSeqSeen → drop）把
+    // ~255/256 的 live 日志当「重复」静默丢弃。/api/logs 的 seq 必须
+    // 以字符串形态过线（精确十进制数字串），跨语言边界零精度丢失。
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path(); // make_state: workspace == home == dir
+    std::fs::create_dir_all(home.join("logs/gateway")).unwrap();
+    const BIG_SEQ: u64 = 1_883_500_000_000_000_037; // boot_ms<<20 量级（19 位，> 2^53）
+    let body = format!(
+        "{{\"seq\":{BIG_SEQ},\"level\":\"INFO\",\"source\":\"general\",\"component\":\"c\",\"message\":\"BIG_SEQ_LINE\"}}\n{{\"seq\":42,\"level\":\"INFO\",\"source\":\"general\",\"component\":\"c\",\"message\":\"SMALL_SEQ_LINE\"}}\n",
+    );
+    std::fs::write(home.join("logs/gateway/nemesisbot.2026-11-29"), body).unwrap();
+
+    let state = make_state(Some(home));
+    let Json(v) = handle_api_logs(
+        State(state),
+        Query(LogsQuery {
+            source: Some("general".to_string()),
+            n: Some(200),
+        }),
+    )
+    .await
+    .expect("ok");
+    let entries = v["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 2, "got {v}");
+    let big = &entries[0]["seq"];
+    assert!(
+        big.is_string(),
+        "seq > 2^53 must be wired as string (number form collapses adjacent seqs in JS), got {big}"
+    );
+    assert_eq!(big.as_str().unwrap(), "1883500000000000037");
+    // 统一契约：小 seq 同样字符串化（消费方单一比较域，不做双形态）
+    assert_eq!(entries[1]["seq"].as_str().unwrap(), "42");
 }

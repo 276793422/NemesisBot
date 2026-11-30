@@ -507,3 +507,29 @@ async fn learned_floor_above_u32_max_clamps_not_wraps() {
     // 修复前：floor 回绕 Some(0)；修复后：钳位 Some(u32::MAX)。
     assert_eq!(max_tokens_seq(&calls), vec![Some(u32::MAX)]);
 }
+
+#[tokio::test]
+async fn learned_floor_effective_writes_escalated_to_even_without_retry() {
+    // BUG-20261130-099：floor 预防性生效（attempt==0，未翻倍）路径此前不写
+    // escalated_to——下游 handle_length_continuation 的 token_cap 判定回落
+    // stale config cap（§6.2 注释声称「floor 生效时 escalated_to 优先」防的
+    // 恰是该场景，但写入条件 attempt>0 使防护对它恒失效），完整响应
+    // usage ≥ stale cap 被误判截断、合法 tool_calls 静默丢弃、大回答轮轮
+    // 命中 5 轮后假报「输出反复超过上限被截断」。事实值语义：实际请求 cap
+    // ≠ caller 传入 cap（floor 叠加或翻倍任一发生）即写 last-attempt cap。
+    let (loop_, calls, _script) = scripted_pair(vec![burned_response()]);
+    call_escalating(&loop_, "test-model", opts(8192))
+        .await
+        .expect("first call should succeed");
+    // 第二次调用：floor 32768 起步直接正常完成（无翻倍，attempt==0）。
+    let resp = call_escalating(&loop_, "test-model", opts(8192))
+        .await
+        .expect("second call should succeed");
+    // 修复前：escalated_to=None（attempt==0 不写）→ 消费端 token_cap=8192；
+    // 修复后：事实值 Some(32_768)，usage<32768 的完整响应不再误判。
+    assert_eq!(resp.escalated_to, Some(32_768));
+    assert_eq!(
+        max_tokens_seq(&calls),
+        vec![Some(8192), Some(32_768), Some(32_768)]
+    );
+}

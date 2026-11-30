@@ -701,3 +701,58 @@ fn bug87_reserved_device_session_keys_are_prefixed() {
         store.data_dir.join("console.jsonl")
     );
 }
+
+// ============================================================
+// BUG-20261130-070 F2：io_lock 写互斥（删除复活 / 追加丢失）
+// ============================================================
+
+#[tokio::test]
+async fn concurrent_append_and_delete_both_effects_survive() {
+    // 回归锁：append 与 delete_by_id 并发交错时，delete 的旧快照重写会
+    // 把刚落盘的新 episode 抹掉（追加丢失，且 append 无重试）。io_lock
+    // 串行化后两种交错顺序收敛到同一终态：X 在、Y 不在。
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(FileEpisodicStore::new(dir.path()));
+    let y = Episode::new("s".to_string(), "user".to_string(), "victim".to_string());
+    store.append(y.clone()).await.unwrap();
+
+    let (s1, s2) = (store.clone(), store.clone());
+    let (append_res, del_res) = tokio::join!(
+        s1.append(Episode::new(
+            "s".to_string(),
+            "user".to_string(),
+            "survivor".to_string()
+        )),
+        s2.delete_by_id(y.id.as_str())
+    );
+    append_res.unwrap();
+    assert!(del_res.unwrap(), "既有条目必须被删除");
+
+    let eps = store.get_session("s").await.unwrap();
+    assert_eq!(eps.len(), 1, "并发 append 不得被旧快照重写抹掉");
+    assert_eq!(eps[0].content, "survivor");
+}
+
+#[tokio::test]
+async fn concurrent_delete_two_ids_no_resurrection() {
+    // 回归锁：两个并发 delete_by_id 各自持旧快照重写会互相复活对方刚删
+    // 的条目——旧实现下两个调用都返回 Ok(true)（用户被告知已删除）而
+    // 数据复活。io_lock 下终态确定：两条全消失。
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(FileEpisodicStore::new(dir.path()));
+    let a = Episode::new("s".to_string(), "user".to_string(), "a".to_string());
+    let b = Episode::new("s".to_string(), "user".to_string(), "b".to_string());
+    store.append(a.clone()).await.unwrap();
+    store.append(b.clone()).await.unwrap();
+
+    let (s1, s2) = (store.clone(), store.clone());
+    let (ra, rb) = tokio::join!(
+        s1.delete_by_id(a.id.as_str()),
+        s2.delete_by_id(b.id.as_str())
+    );
+    assert!(ra.unwrap());
+    assert!(rb.unwrap());
+
+    let eps = store.get_session("s").await.unwrap();
+    assert!(eps.is_empty(), "并发删除后不得有复活条目");
+}

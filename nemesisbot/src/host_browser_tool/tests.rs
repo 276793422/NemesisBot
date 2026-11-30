@@ -22,9 +22,10 @@ fn tool_for_screenshot(workspace: PathBuf) -> HostBrowserTool {
 }
 
 #[test]
-fn schema_declares_twelve_actions_and_required_action() {
-    // 通道：schema 面是模型唯一可见合同——十二动作枚举缺一即模型盲区
-    // （2026-11-18 计划：九动作 + DOM 只读三动作 inspect/snapshot/get_dom）。
+fn schema_declares_sixteen_actions_and_required_action() {
+    // 通道：schema 面是模型唯一可见合同——十六动作枚举缺一即模型盲区
+    // （2026-11-18 计划：九动作 + DOM 只读三动作 inspect/snapshot/get_dom；
+    // 2026-11-28 会话级四动作批：spawn/tabs/close_tab/close_browser）。
     let t = tool_for_screenshot(std::env::temp_dir());
     let schema = t.parameters();
     let actions = schema
@@ -48,7 +49,11 @@ fn schema_declares_twelve_actions_and_required_action() {
             "inspect",
             "snapshot",
             "get_dom",
-            "run_script"
+            "run_script",
+            "spawn",
+            "tabs",
+            "close_tab",
+            "close_browser"
         ]
     );
     // DOM 三动作的参数在 schema 面可发现（frame/钳制参数缺一 = 模型盲区）。
@@ -57,6 +62,10 @@ fn schema_declares_twelve_actions_and_required_action() {
         .and_then(|p| p.as_object())
         .expect("properties missing");
     for k in ["frame", "max_depth", "max_nodes", "max_chars"] {
+        assert!(props.contains_key(k), "schema 缺 {k} 参数");
+    }
+    // 会话级四动作的参数在 schema 面可发现（2026-11-28 批）。
+    for k in ["target", "kind", "executable"] {
         assert!(props.contains_key(k), "schema 缺 {k} 参数");
     }
     let frame_desc = props
@@ -70,6 +79,28 @@ fn schema_declares_twelve_actions_and_required_action() {
             "frame 描述应含「{needle}」（清单发现机制/子串匹配语义）: {frame_desc}"
         );
     }
+    // BUG-20261128-040 回归锁：session_id 描述是模型唯一可见的缺省挑选策略
+    // 合同，必须与 manager 钉死语义（manager/tests.rs::
+    // pick_default_session_for_prefers_own_then_neutral_then_others）一致：
+    // ① own 优先；② human/无主回落**无注记**（旧文案承诺的注记不存在）；
+    // ③ 第三档他会话实例接管才是唯一带注记臂（旧文案整档漏写）。
+    let sid_desc = props
+        .get("session_id")
+        .and_then(|v| v.get("description"))
+        .and_then(|d| d.as_str())
+        .unwrap_or("");
+    assert!(
+        sid_desc.contains("a session your chat spawned"),
+        "session_id 描述须写明自有会话优先: {sid_desc}"
+    );
+    assert!(
+        !sid_desc.contains("unowned/human ones with an honest note"),
+        "human/无主回落无注记（manager 钉死语义），描述不得承诺注记: {sid_desc}"
+    );
+    assert!(
+        sid_desc.contains("another chat") && sid_desc.contains("note"),
+        "第三档他会话接管是唯一带注记臂，描述必须写明: {sid_desc}"
+    );
     let required = schema
         .get("required")
         .and_then(|r| r.as_array())
@@ -159,14 +190,87 @@ fn operation_override_run_script_forces_approval_with_script_text() {
 
 #[test]
 fn operation_override_malformed_args_is_none() {
-    // 畸形 args 不投影（dispatch 回落静态表/fail-closed 旧行为）。
+    // BUG-20261128-047 改约：畸形 args 此前不投影（None → 静态表无
+    // host_browser 条目 → 未知名 fail-closed CRITICAL 误档）——现兜底恒
+    // 投影 NetworkRequest（宁过勿漏）。None 语义只剩内部形态：正常面投影
+    // 主体 try_operation_override 对畸形面返回 None、由 trait 方法兜底；
+    // 外部观测面恒 Some（回归锁见 override_malformed_args_fall_back_
+    // to_network_request）。本测试改钉兜底后的统一契约。
     let t = tool_for_screenshot(std::env::temp_dir());
-    assert!(t.operation_override("not json").is_none());
-    assert!(t.operation_override("{}").is_none());
-    assert!(
-        t.operation_override(r#"{"action":"unknown_action"}"#)
-            .is_none()
-    );
+    for args in ["not json", "{}", r#"{"action":"unknown_action"}"#] {
+        let ov = t
+            .operation_override(args)
+            .unwrap_or_else(|| panic!("畸形 args 兜底缺失: {args}"));
+        assert_eq!(ov.op_type, "network_request", "args={args}");
+    }
+}
+
+// --- 会话级四动作（2026-11-28 批）：override 早臂 + 编排拒绝 + 注记合并 ---
+
+#[test]
+fn operation_override_session_level_actions_project_slugs() {
+    // §2.4 陷阱锁：四动作必须在 WebAction 反序列化**之前**早臂投影（serde
+    // 不认它们 = 漏早臂则 fail-closed CRITICAL / 「参数不合法」假错）。
+    // spawn = network_request（开浏览器进程 + profile 网络面）；其余三个
+    // 会话簿记 = internal（免审批卡）。
+    let t = tool_for_screenshot(std::env::temp_dir());
+    let cases = [
+        (json!({"action": "spawn"}), "network_request"),
+        (
+            json!({"action": "spawn", "kind": "edge"}),
+            "network_request",
+        ),
+        (json!({"action": "tabs"}), "internal"),
+        (
+            json!({"action": "close_tab", "target": "/text"}),
+            "internal",
+        ),
+        (json!({"action": "close_browser"}), "internal"),
+    ];
+    for (args, expect) in cases {
+        let ov = t
+            .operation_override(&args.to_string())
+            .unwrap_or_else(|| panic!("override missing for {args}"));
+        assert_eq!(ov.op_type, expect, "slug mismatch for {args}");
+        assert!(
+            ov.force_approval.is_none(),
+            "会话级动作不强制审批卡: {args}"
+        );
+    }
+}
+
+#[test]
+fn validate_script_plan_rejects_session_level_actions() {
+    // 会话簿记不是页面动作：进 run_script 编排 = 可读文案拒绝 +「未执行任何
+    // 步骤」（模型可直接改发独立调用，无需核实页面状态）。
+    for a in ["spawn", "tabs", "close_tab", "close_browser"] {
+        let args = json!({ "steps": [ {"action": a} ] });
+        let err = HostBrowserTool::validate_script_plan(&args).unwrap_err();
+        assert!(err.contains("会话级动作不进 run_script 编排"), "{a}: {err}");
+        assert!(err.contains("脚本未执行任何步骤"), "{a}: {err}");
+    }
+    // 合法编排照常过校验（拒绝臂没有误伤基础动作）。
+    let ok = json!({
+        "steps": [
+            {"action": "navigate", "url": "https://example.com"},
+            {"action": "extract_text", "selector": "body"}
+        ]
+    });
+    assert!(HostBrowserTool::validate_script_plan(&ok).is_ok());
+}
+
+#[test]
+fn attach_note_merges_into_object_and_prefixes_text() {
+    // 注记是提示面：JSON 对象结果并 note 键（不改写本体字段）；非对象结果
+    // 前缀文本行；None = 原样透传。
+    assert_eq!(attach_note(r#"{"a":1}"#.to_string(), None), r#"{"a":1}"#);
+    let merged = attach_note(r#"{"a":1,"b":2}"#.to_string(), Some("接管注记".into()));
+    let v: serde_json::Value = serde_json::from_str(&merged).unwrap();
+    assert_eq!(v["a"], json!(1));
+    assert_eq!(v["b"], json!(2));
+    assert_eq!(v["note"], json!("接管注记"));
+    let prefixed = attach_note("纯文本回执".to_string(), Some("注记".into()));
+    assert_eq!(prefixed, "【注记】\n纯文本回执");
 }
 
 #[test]
@@ -406,10 +510,23 @@ async fn run_script_live_orchestrates_type_click_extract() {
         None,
     ));
     let t = tool_for_screenshot(home.clone());
-    let session = manager
-        .spawn(Some("edge"), None)
-        .await
-        .expect("spawn Edge failed");
+    // BUG-20261128-004：SKIP 守卫只验「Edge 存在」，CI 容器形态 Edge 在但
+    // SUID sandbox 配置不合法（msedge-sandbox 须 root:4755）→ spawn 即
+    // FATAL 自杀。与「无 Edge 诚实 SKIP」同纪律扩一位：sandbox 不可用 =
+    // 环境不能跑活体，诚实跳过；非 sandbox 死因仍硬红（不许遮真实回归）。
+    let session = match manager.spawn(Some("edge"), None, None).await {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("sandbox") {
+                eprintln!(
+                    "SKIP：Edge 在但 sandbox 不可用（容器/CI 形态），活体编排诚实跳过：{msg}"
+                );
+                return;
+            }
+            panic!("spawn Edge failed: {msg}");
+        }
+    };
 
     // data: URL 页面（单引号避转义地狱）：type 进输入框 → click 触发
     // onclick 回显 → extract 读回显；details（open 态）+ 密码预填框 +
@@ -434,7 +551,7 @@ async fn run_script_live_orchestrates_type_click_extract() {
     // （validate → pick_alive → run_script）在此镜像。
     let plan = HostBrowserTool::validate_script_plan(&args).expect("plan validation failed");
     let out = t
-        .run_script(&session, plan)
+        .run_script(&session, plan, None)
         .await
         .expect("run_script failed");
     let summary: serde_json::Value = serde_json::from_str(&out).expect("receipts not json");
@@ -485,6 +602,84 @@ async fn run_script_live_orchestrates_type_click_extract() {
         "get_dom 编排回执不应携带 html: {out}"
     );
 
-    let _ = manager.close_session(&session.id).await;
+    let _ = manager.close_session(&session.id, None).await;
     let _ = std::fs::remove_dir_all(&home);
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261128-047 回归锁：operation_override 畸形面兜底
+// ---------------------------------------------------------------------------
+
+#[test]
+fn override_malformed_args_fall_back_to_network_request() {
+    // 畸形面（args 非 JSON / action 缺失 / action 非字符串 / 未知 action）
+    // 此前返回 None → 静态表无 host_browser 条目（BUG-20261125-050 批横向
+    // 补齐漏网）→ 未知名 fail-closed CRITICAL 误档（每调用 WARN + guardian
+    // 误档烧 token）。修复后畸形面恒兜底投影 NetworkRequest（宁过勿漏，
+    // 8 层管线全跑，execute 侧诚实报错）。
+    let t = tool_for_screenshot(std::env::temp_dir());
+
+    // ① args 非 JSON
+    let ov = t.operation_override("not json at all {");
+    let ov = ov.expect("非 JSON args 必须有兜底投影");
+    assert_eq!(ov.op_type, "network_request");
+    assert!(ov.force_approval.is_none(), "兜底臂不带强审批卡");
+
+    // ② JSON 合法但 action 缺失
+    let ov = t
+        .operation_override(r#"{"url":"https://example.com"}"#)
+        .expect("action 缺失必须有兜底投影");
+    assert_eq!(ov.op_type, "network_request");
+
+    // ③ action 是未知名（schema 十六动作之外——模型幻觉产物）
+    let ov = t
+        .operation_override(r#"{"action":"teleport","url":"x"}"#)
+        .expect("未知 action 必须有兜底投影");
+    assert_eq!(ov.op_type, "network_request");
+
+    // ④ action 存在但非字符串（类型错位同样落畸形面）
+    let ov = t
+        .operation_override(r#"{"action":42}"#)
+        .expect("action 非字符串必须有兜底投影");
+    assert_eq!(ov.op_type, "network_request");
+}
+
+#[test]
+fn override_normal_actions_unaffected_by_fallback() {
+    // 正常面不得被兜底劫持：WebAction 逐动作 slug / 会话级四动作早臂 /
+    // run_script 强审批臂全维持原分档（click=network_upload、
+    // extract_text=internal，均非兜底值 network_request——兜底若误劫持
+    // 这两臂即红）。
+    let t = tool_for_screenshot(std::env::temp_dir());
+
+    let ov = t
+        .operation_override(r##"{"action":"click","selector":"#btn"}"##)
+        .expect("click 投影缺失");
+    assert_eq!(ov.op_type, "network_upload");
+    assert!(ov.force_approval.is_none());
+
+    let ov = t
+        .operation_override(r#"{"action":"extract_text"}"#)
+        .expect("extract_text 投影缺失");
+    assert_eq!(ov.op_type, "internal");
+
+    // 会话级四动作早臂（spawn=network_request / tabs=internal）。
+    let ov = t
+        .operation_override(r#"{"action":"spawn"}"#)
+        .expect("spawn 投影缺失");
+    assert_eq!(ov.op_type, "network_request");
+    let ov = t
+        .operation_override(r#"{"action":"tabs"}"#)
+        .expect("tabs 投影缺失");
+    assert_eq!(ov.op_type, "internal");
+
+    // run_script 强审批臂不受兜底影响（process_exec + force_approval 卡）。
+    let ov = t
+        .operation_override(
+            r#"{"action":"run_script","steps":[{"action":"navigate","url":"https://example.com"}]}"#,
+        )
+        .expect("run_script 投影缺失");
+    assert_eq!(ov.op_type, "process_exec");
+    let fa = ov.force_approval.expect("run_script 必须带强审批卡");
+    assert!(fa.contains("浏览器脚本执行"), "强审批卡文案丢失: {fa}");
 }

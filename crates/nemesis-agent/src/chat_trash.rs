@@ -584,14 +584,24 @@ pub fn trash_chat_log_in(
     let name = entry_dir_name(session_key, now_ms);
     let entry = create_entry_dir(loc, &name)?;
 
+    // BUG-20261127-031：移动顺序 = 次要件（boundary/meta/todo）在前、jsonl
+    //（对话主体）最后。不可逆线是「jsonl 离开 session_logs」——此后
+    // sessions.list 扫不到该会话，move_file_retry 的 Err 上浮就成了调用方
+    // 无重试路径的误报（会话看似报错实际已收走）。次要件任一失败时 jsonl
+    // 未动 → 会话仍可见 → 重试收敛（错误诚实、状态可重试）；jsonl 移动
+    // 成功之后只剩 trash.json 清单写入（失败有孤儿条目兜底臂：
+    // derive_from_entry_name 反推列出 + restore 接受无清单条目）。残余边界：
+    // 次要件成功 + jsonl 失败重试 → entry 内留次要件副本 + src 留 jsonl，
+    // 重试成功后最终一致；restore 对两态均可用（冲突检测按目标位逐一核实）。
     let mut bytes = 0u64;
     for (from, to) in [
-        (&src_jsonl, entry.join("chat.jsonl")),
         (&src_boundary, entry.join("boundary.jsonl")),
         (&src_meta, entry.join("meta.json")),
         // todo 副本（2026-11-05 四件套化）：move_file_retry 对缺席源自动
         // Ok 跳过——旧会话没有 todo 文件时本成员无副作用。
         (&src_todo, entry.join("todo.json")),
+        // jsonl 最后（BUG-20261127-031）：不可逆线放最后，见上方顺序注释。
+        (&src_jsonl, entry.join("chat.jsonl")),
     ] {
         if from.exists() {
             bytes += std::fs::metadata(from).map(|m| m.len()).unwrap_or(0);
@@ -863,6 +873,12 @@ pub fn trash_list_in(loc: &TrashLocations) -> Vec<serde_json::Value> {
         return out; // 根目录不存在 = 空回收站
     };
     for e in entries.flatten() {
+        // BUG-20261127-038：链接条目跳过（BUG-20261127-033 同款守卫纪律）
+        // ——junction 条目会按目标形态进清单（读侧穿链接披露外部目录内容），
+        // 「不确定的东西不动」。file_type 非跟随；读取失败按不可信跳过。
+        if e.file_type().map(|ft| ft.is_symlink()).unwrap_or(true) {
+            continue;
+        }
         let path = e.path();
         if !path.is_dir() {
             continue;
@@ -1469,12 +1485,29 @@ pub fn trash_purge_all() -> Result<usize, String> {
 /// read_dir 不含路径分隔符，valid_entry_name 校验天然通过）。
 pub fn trash_purge_all_in(loc: &TrashLocations) -> Result<usize, String> {
     let root = loc.trash_root();
+    // BUG-20261127-038：根位链接守卫——回收站根本身是 junction 时，枚举会
+    // 穿透链接列出外部真实子目录并逐一 remove_dir_all（数据破坏面，
+    // BUG-20261127-033 同威胁模型在回收站清空臂的漏网；触发面 = WSAPI
+    // trash_purge_all「清空回收站」）。链接根 = 诚实 no-op（Ok(0)，与根
+    // 目录缺席同形态）；symlink_metadata 非跟随，读取失败按不可信跳过。
+    if std::fs::symlink_metadata(root)
+        .map(|m| m.is_symlink())
+        .unwrap_or(true)
+    {
+        return Ok(0);
+    }
     let Ok(entries) = std::fs::read_dir(root) else {
         return Ok(0); // 根目录不存在 = 无事可清
     };
     let mut purged = 0usize;
     let mut failures = Vec::new();
     for e in entries.flatten() {
+        // BUG-20261127-038：链接条目整条跳过（不确定的东西不动）——
+        // remove_dir_all 对 junction 虽只删链接本体（外部完好），但属
+        // 033 修复纪律里「未知形态不动」之外的行为，对齐为跳过。
+        if e.file_type().map(|ft| ft.is_symlink()).unwrap_or(true) {
+            continue;
+        }
         let path = e.path();
         if !path.is_dir() {
             continue;

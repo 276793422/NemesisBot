@@ -1197,7 +1197,7 @@ async fn spawn_closure_foreground_refuse_and_stop_fires() {
     let (_loop_arc, slot) = spawn_fixture(&doc);
     let spawn = slot.get().expect("closure injected");
     let err = spawn(
-        "agent-1", "do task", "", "", "", "readonly", 1, false, "", "", "", "",
+        "agent-1", "do task", "", "", "", "readonly", 1, false, "", "", "", "", "",
     )
     .await
     .expect_err("exit 2 must refuse spawn");
@@ -1217,7 +1217,7 @@ async fn spawn_closure_foreground_refuse_and_stop_fires() {
     let spawn = slot.get().expect("closure injected");
     let _keep_alive = loop_arc; // Weak 升级需要 loop 活着
     let result = spawn(
-        "agent-1", "do task", "", "", "", "readonly", 1, false, "", "", "", "",
+        "agent-1", "do task", "", "", "", "readonly", 1, false, "", "", "", "", "",
     )
     .await;
     assert!(result.is_err(), "stub provider never chats: {result:?}");
@@ -1245,7 +1245,7 @@ async fn spawn_closure_background_fires_start_then_stop() {
     let spawn = slot.get().expect("closure injected");
     let _keep_alive = loop_arc;
     let marker = spawn(
-        "agent-1", "bg task", "", "", "", "readonly", 1, true, "", "", "", "",
+        "agent-1", "bg task", "", "", "", "readonly", 1, true, "", "", "", "", "",
     )
     .await
     .expect("background spawn returns marker");
@@ -1295,7 +1295,7 @@ async fn project_spawn_closure_refuses_on_start_exit_2() {
     );
     let spawn = slot.get().expect("closure injected");
     let err = spawn(
-        "agent-1", "do task", "", "", "", "readonly", 1, false, "", "", "", "",
+        "agent-1", "do task", "", "", "", "readonly", 1, false, "", "", "", "", "",
     )
     .await
     .expect_err("project spawn must refuse on exit 2");
@@ -1620,11 +1620,22 @@ async fn project_factory_happy_path_wires_discipline_small_model_and_boundary() 
     std::fs::create_dir_all(&project_dir).unwrap();
 
     let (event_tx, _rx) = tokio::sync::broadcast::channel::<nemesis_types::agent::AgentEvent>(16);
-    let shared = Arc::new(SharedResources {
+    let mut shared = SharedResources {
         home: home.clone(),
         agent_event_tx: Some(event_tx),
         ..base_shared(&home)
-    });
+    };
+    // 生产形态 security_plugin 在场：项目 loop 纪律证伪臂经单一真相源
+    // attach_discipline_falsification_hook 拿到 security 句柄
+    // （BUG-20261107-001：此前项目 loop 裸 new() 横扫漏网——模型 authored
+    // falsification_cmd 绕过规则层安全管线）。
+    #[cfg(feature = "security")]
+    {
+        shared.security_plugin = Some(Arc::new(nemesis_security::pipeline::SecurityPlugin::new(
+            nemesis_security::pipeline::SecurityPluginConfig::default(),
+        )));
+    }
+    let shared = Arc::new(shared);
 
     let session_store = Arc::new(nemesis_agent::session::SessionStore::new_in_memory());
     let built = build_project_agent_loop(&shared, &project_entry(&project_dir), session_store)
@@ -1644,6 +1655,36 @@ async fn project_factory_happy_path_wires_discipline_small_model_and_boundary() 
         built.session_store().is_some(),
         "session store must be attached"
     );
+}
+
+/// 纪律证伪 hook 装配单一真相源（BUG-20261107-001 项目 loop 横扫补齐收口）：
+/// security_plugin 在场 / 缺席两臂都能挂上且不破坏 loop。行为级阻断语义
+/// （deny→SECURITY BLOCKED / 裸 new 不拦）由 nemesis-agent discipline
+/// 测试钉死；本层守「装配收敛」——主/集群/项目三工厂旋钮矩阵测试全部经
+/// attach_discipline_falsification_hook 走本 helper，新 loop 装配纪律臂
+/// 再散写内联双臂（漂移温床）即偏离单一真相源。
+#[tokio::test]
+async fn discipline_falsification_hook_helper_attaches_with_and_without_security() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().to_path_buf();
+    let state = nemesis_agent::discipline::DisciplineState::new(true, home.clone(), true);
+
+    // 臂 1：security_plugin 在场（gateway 生产形态）。
+    #[cfg(feature = "security")]
+    {
+        let shared = Arc::new(SharedResources {
+            security_plugin: Some(Arc::new(nemesis_security::pipeline::SecurityPlugin::new(
+                nemesis_security::pipeline::SecurityPluginConfig::default(),
+            ))),
+            ..base_shared(&home)
+        });
+        let loop_a = fresh_unwired_loop();
+        super::attach_discipline_falsification_hook(&loop_a, &state, &shared);
+    }
+
+    // 臂 2：security_plugin 缺席（security.enabled=false / 测试 Default）。
+    let loop_b = fresh_unwired_loop();
+    super::attach_discipline_falsification_hook(&loop_b, &state, &base_shared(&home));
 }
 
 /// 项目目录消失 → 诚实 bail（manager 侧 warn + skip 的上游信号）。
@@ -1774,12 +1815,12 @@ fn project_expert_spawn_fixture(
         if key.starts_with("ghost") {
             return Err(format!("Unknown expert '{key}'. Hired experts: rust-guru."));
         }
-        Ok(nemesis_agent::loop_tools::ExpertDispatch {
-            slug: key.trim().to_lowercase(),
-            name: key.to_string(),
-            prompt: format!("EXPERT_PROMPT_OF_{key}"),
-            model: String::new(),
-        })
+        Ok(nemesis_agent::loop_tools::ExpertDispatch::fenced(
+            key.trim().to_lowercase(),
+            key.to_string(),
+            format!("EXPERT_PROMPT_OF_{key}"),
+            String::new(),
+        ))
     });
     let handle = nemesis_agent::loop_tools::ExpertsHandle {
         roster: std::sync::Arc::new(|| nemesis_agent::loop_tools::ExpertsRoster {
@@ -1822,12 +1863,13 @@ async fn project_spawn_closure_rejects_unknown_profile_and_background() {
         "",
         "",
         "",
+        "",
     )
     .await
     .expect_err("unknown profile must be refused");
     assert!(err.contains("Unknown tools profile"), "err={err}");
     let marker = spawn(
-        "p-agent", "task", "", "", "", "readonly", 1, true, "", "", "", "",
+        "p-agent", "task", "", "", "", "readonly", 1, true, "", "", "", "", "",
     )
     .await
     .expect("background spawn returns marker in project mode (D7)");
@@ -1852,7 +1894,7 @@ async fn project_spawn_closure_foreground_runs_and_fires_stop() {
     let _keep_alive = loop_arc;
     let spawn = slot.get().expect("closure injected");
     let result = spawn(
-        "p-agent", "task", "", "", "", "readonly", 1, false, "", "", "", "",
+        "p-agent", "task", "", "", "", "readonly", 1, false, "", "", "", "", "",
     )
     .await;
     assert!(result.is_err(), "stub provider never chats: {result:?}");
@@ -1890,6 +1932,7 @@ async fn project_spawn_expert_dispatch_passes_gate_and_rewrites_agent_id() {
         "",
         "",
         "rust-guru",
+        "",
         "",
     )
     .await
@@ -1930,6 +1973,7 @@ async fn project_spawn_prompt_adhoc_passes_gate() {
         "",
         "",
         "你是资深数据工程师",
+        "",
     )
     .await
     .expect_err("stub provider never chats");
@@ -1959,6 +2003,7 @@ async fn project_spawn_expert_without_handle_honest_error() {
         "",
         "rust-guru",
         "",
+        "",
     )
     .await
     .expect_err("None handle must honestly refuse");
@@ -1987,6 +2032,7 @@ async fn project_spawn_expert_resolve_error_propagates() {
         "",
         "",
         "ghost-expert",
+        "",
         "",
     )
     .await
@@ -2028,7 +2074,7 @@ async fn background_spawn_publishes_error_continuation_to_bus() {
     let _keep_alive = loop_arc.clone();
     let spawn = slot.get().expect("closure injected");
     let marker = spawn(
-        "b-agent", "bg task", "", "", "", "readonly", 1, true, "", "", "", "",
+        "b-agent", "bg task", "", "", "", "readonly", 1, true, "", "", "", "", "",
     )
     .await
     .expect("background spawn returns marker");
@@ -2066,7 +2112,7 @@ async fn background_spawn_publishes_cancelled_when_loop_dropped() {
     let mut rx = bus.subscribe_inbound();
     let spawn = slot.get().expect("closure injected");
     let marker = spawn(
-        "c-agent", "bg task", "", "", "", "readonly", 1, true, "", "", "", "",
+        "c-agent", "bg task", "", "", "", "readonly", 1, true, "", "", "", "", "",
     )
     .await
     .expect("background spawn returns marker");

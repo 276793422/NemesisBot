@@ -151,7 +151,9 @@ impl nemesis_agent::r#loop::Tool for LoopWakeupTool {
             st.next_wake_ms = next;
             st.cron = cron_set;
             if let Some(p) = plan {
-                st.plan = p.to_string();
+                // 超长封顶（BUG-20261128-012）：agent 面不拒绝（journal 保持
+                // 流动，拒绝烧轮次），存储侧截断。
+                st.plan = nemesis_loop::cap_text(p);
             }
             if let Some(n) = note {
                 st.push_progress(ts, n.to_string());
@@ -208,6 +210,13 @@ impl nemesis_agent::r#loop::Tool for LoopStatusTool {
     async fn execute(&self, _args: &str, context: &RequestContext) -> Result<String, String> {
         let st = find_bound_loop(&self.loops_dir, &context.session_key)?
             .ok_or_else(|| "本会话未绑定任何 loop".to_string())?;
+        // spent 墙钟现算（BUG-20261129-032：旧 spent.wall_clock_secs 零写入
+        // 点恒 0，agent 会拿假账做自配速决策；换算单一真相源在 nemesis-loop）。
+        let spent = serde_json::json!({
+            "turns": st.spent.turns,
+            "tokens": st.spent.tokens,
+            "wall_clock_secs": nemesis_loop::wall_clock_elapsed_secs(st.started_at_ms, now_ms()),
+        });
         serde_json::to_string(&serde_json::json!({
             "id": st.id,
             "status": st.status.as_str(),
@@ -216,7 +225,7 @@ impl nemesis_agent::r#loop::Tool for LoopStatusTool {
             "next_wake": st.next_wake_ms.map(nemesis_loop::format_wake_time),
             "cron": st.cron,
             "budget": st.budget,
-            "spent": st.spent,
+            "spent": spent,
             "progress_tail": st.progress_tail(5).iter().map(|e| e.text.clone()).collect::<Vec<_>>(),
             "finish_summary": st.finish_summary,
         }))
@@ -289,7 +298,8 @@ impl nemesis_agent::r#loop::Tool for LoopFinishTool {
                 return Ok(false);
             }
             st.status = LoopStatus::Done;
-            st.finish_summary = Some(summary.to_string());
+            // 超长封顶（BUG-20261128-012）：summary 同 plan 语义。
+            st.finish_summary = Some(nemesis_loop::cap_text(summary));
             st.next_wake_ms = None;
             st.cron = None;
             st.push_progress(ts, format!("[finish] {summary}"));

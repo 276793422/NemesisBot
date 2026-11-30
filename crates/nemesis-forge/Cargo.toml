@@ -12,7 +12,6 @@ nemesis-path = { workspace = true }
 nemesis-config = { workspace = true }
 nemesis-types = { workspace = true }
 nemesis-prompts = { workspace = true }
-nemesis-plugin = { workspace = true }
 nemesis-utils = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
@@ -20,10 +19,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 tracing = { workspace = true }
-thiserror = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
-dashmap = { workspace = true }
 parking_lot = { workspace = true }
 regex = { workspace = true }
 sha2 = { workspace = true }

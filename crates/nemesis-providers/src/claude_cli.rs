@@ -351,8 +351,10 @@ impl LLMProvider for ClaudeCliProvider {
 
         self.decide_output(
             output.status.success(),
-            &String::from_utf8_lossy(&output.stdout),
-            &String::from_utf8_lossy(&output.stderr),
+            // 解码走单一真相源（BUG-20261129-018，与 cli_delegation 同契约）：
+            // CLI 经 .cmd 包装时 cmd 层码页文本就地恢复。
+            &nemesis_utils::child_decode::decode_child_output(&output.stdout),
+            &nemesis_utils::child_decode::decode_child_output(&output.stderr),
             &output.status.to_string(),
             tools,
             model,

@@ -9,12 +9,32 @@
 //!   3. plugin_onnx.dll: cd plugins/plugin-onnx && cargo build --release
 //!   4. Test model: bash test-tools/plugin-onnx-test/scripts/setup-test.sh
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
 use test_harness::*;
 
 use memory_test::*;
+
+/// Drop guard that restores the moved-aside plugin DLL on every exit path,
+/// including the assert-panic unwind (BUG-20261129-055): the old tail
+/// `if had_dll { rename back }` was skipped entirely when an assertion
+/// panicked, leaving plugin_onnx.dll permanently at `.bak` and silently
+/// degrading every later test run that needs the DLL. Drop runs on both
+/// normal return and unwind.
+struct DllRestore {
+    dll_path: PathBuf,
+    dll_bak: PathBuf,
+}
+
+impl Drop for DllRestore {
+    fn drop(&mut self) {
+        if self.dll_bak.exists() {
+            let _ = std::fs::rename(&self.dll_bak, &self.dll_path);
+        }
+    }
+}
 
 // ST (end-to-end) test — requires external artifacts not present in a clean checkout.
 // Needs ALL of:
@@ -159,9 +179,19 @@ async fn st_bot_persistence_across_restart() -> Result<()> {
 
         let mut stream = ws_connect(WS_PORT, AUTH_TOKEN).await?;
 
-        // Search for stored data
+        // Search for stored data — strong assertion (BUG-20261129-054):
+        // the old `!resp.is_empty()` passes for ANY reply, so this test
+        // verified nothing about persistence. The stored text is
+        // "记住：持久化测试数据"; the recall reply must mention it.
+        // Failure preview goes through chars() (BUG-20261113-132 横向同族：
+        // byte-slicing CJK text panics on the diagnostic path and swallows
+        // the real assertion failure).
         let resp = ws_send_and_recv(&mut stream, "关于 持久化 你知道什么", 30).await?;
-        assert!(!resp.is_empty());
+        assert!(
+            resp.contains("持久化"),
+            "Restarted bot should recall stored memory '记住：持久化测试数据', got: {}",
+            resp.chars().take(200).collect::<String>()
+        );
 
         println!("[ST] Persistence across restart — PASS");
     }
@@ -186,6 +216,17 @@ async fn st_bot_degradation_missing_plugin() -> Result<()> {
     let dll_path = plugins_dir.join("plugin_onnx.dll");
     let dll_bak = plugins_dir.join("plugin_onnx.dll.bak");
     let had_dll = dll_path.exists();
+    // Armed BEFORE the move-aside rename so even a failed rename (early
+    // return via `?`) is covered by the Drop guard; the dll_bak.exists()
+    // check inside Drop makes a no-op restore safe (BUG-20261129-055).
+    let _restore = if had_dll {
+        Some(DllRestore {
+            dll_path: dll_path.clone(),
+            dll_bak: dll_bak.clone(),
+        })
+    } else {
+        None
+    };
     if had_dll {
         std::fs::rename(&dll_path, &dll_bak)?;
     }
@@ -232,11 +273,8 @@ async fn st_bot_degradation_missing_plugin() -> Result<()> {
     }
     .await;
 
-    // Restore plugin DLL
-    if had_dll && dll_bak.exists() {
-        let _ = std::fs::rename(&dll_bak, &dll_path);
-    }
-
+    // DLL restore is handled by the _restore guard's Drop (runs on the
+    // early-return from `result?` too — BUG-20261129-055).
     result?;
     Ok(())
 }

@@ -3,8 +3,8 @@
 //! 回执提取）保证「回执 id == 载荷头 id」，二次调用值不同 = 回执造假。
 
 use nemesis_mail_protocol::{
-    build_smtp_message, extract_message_id, generate_message_id, parse_email_body,
-    prepare_smtp_payload,
+    build_smtp_message, extract_email_address, extract_message_id, generate_message_id,
+    parse_email_body, parse_email_headers, prepare_smtp_payload,
 };
 
 #[test]
@@ -126,7 +126,7 @@ fn test_parse_email_body_keeps_paren_line_in_content() {
         "text".to_string(),
         ")".to_string(),
     ];
-    let body = parse_email_body(&responses);
+    let body = parse_email_body(&responses, "");
     assert_eq!(body, ")\ntext");
 }
 
@@ -134,7 +134,7 @@ fn test_parse_email_body_keeps_paren_line_in_content() {
 fn test_parse_email_body_no_trailing_paren_envelope() {
     // 无信封 ")"（服务器省略形态）：末行是正文则不剥
     let responses = vec!["* 1 FETCH (BODY[TEXT] {3}".to_string(), "abc".to_string()];
-    let body = parse_email_body(&responses);
+    let body = parse_email_body(&responses, "");
     assert_eq!(body, "abc");
 }
 
@@ -178,4 +178,85 @@ fn test_prepare_smtp_payload_normal_eol_normalization_unchanged() {
     // 既有归一契约：裸 LF/CR → CRLF
     let out = prepare_smtp_payload("a\nb\rc\r\n.d");
     assert_eq!(out, "a\r\nb\r\nc\r\n..d");
+}
+
+// ---- BUG-20261129-036 回归锁：RFC 5322 §3.4 CFWS 注释形态地址提取 ----
+// 裸地址形态合法允许 CFWS 注释（"addr (Name)" 是 sendmail 弹回/部分 MUA
+// 的实发形态）——注释残留即污染 chat_id（allow-list 误拦）与 RCPT TO
+// envelope（501 → 回信投递失败）。
+
+#[test]
+fn test_extract_email_address_strips_trailing_comment() {
+    assert_eq!(
+        extract_email_address("john@example.com (John Doe)"),
+        "john@example.com"
+    );
+}
+
+#[test]
+fn test_extract_email_address_strips_leading_comment() {
+    assert_eq!(
+        extract_email_address("(Mail Delivery Subsystem) postmaster@example.com"),
+        "postmaster@example.com"
+    );
+}
+
+#[test]
+fn test_extract_email_address_strips_nested_comment() {
+    assert_eq!(
+        extract_email_address("user@example.com (outer (inner) again)"),
+        "user@example.com"
+    );
+}
+
+#[test]
+fn test_extract_email_address_quoted_local_part_with_parens_untouched() {
+    // 引号 local part 内的括号不是注释——不剥
+    assert_eq!(
+        extract_email_address(r#""a(b)"@example.com"#),
+        r#""a(b)"@example.com"#
+    );
+}
+
+#[test]
+fn test_generate_message_id_comment_form_domain_clean() {
+    // 消息 id 域名同源受益：注释尾巴不得进 Message-ID 域段
+    let mid = generate_message_id("user@example.com (John)");
+    assert!(mid.ends_with("@example.com>"), "got: {mid}");
+}
+
+// ---- BUG-20261129-037 回归锁：RFC 5322 §2.2.3 折叠头 unfolding ----
+// 头值跨行（续行 WSP 起头）时旧行解析把值截断为首行：折叠 From → 提取
+// 无 '@' → 空串 → 发布闸丢弃且 \Seen 已标（永久丢信）；折叠 Subject 截断。
+
+#[test]
+fn test_parse_email_headers_unfolds_folded_from() {
+    let responses = vec![
+        "* 1 FETCH (BODY[HEADER] {78}".to_string(),
+        "From: John Doe".to_string(),
+        " <john@example.com>".to_string(),
+        "Subject: hi".to_string(),
+        "Message-ID: <m3@example.com>".to_string(),
+        ")".to_string(),
+    ];
+    let (from, subject, message_id, _) = parse_email_headers(&responses);
+    assert_eq!(from, "John Doe <john@example.com>", "got: {from:?}");
+    assert_eq!(subject, "hi");
+    assert_eq!(message_id, "m3@example.com");
+    // 端到端：提取地址干净（发布/回信路径可用）
+    assert_eq!(extract_email_address(&from), "john@example.com");
+}
+
+#[test]
+fn test_parse_email_headers_unfolds_folded_subject() {
+    // tab 起头续行（RFC 5322 折行允许 SP/TW WSP）合并回 Subject 值
+    let responses = vec![
+        "* 1 FETCH (BODY[HEADER] {90}".to_string(),
+        "From: a@x.com".to_string(),
+        "Subject: meeting".to_string(),
+        "\ttomorrow at noon".to_string(),
+        ")".to_string(),
+    ];
+    let (_, subject, _, _) = parse_email_headers(&responses);
+    assert_eq!(subject, "meeting tomorrow at noon", "got: {subject:?}");
 }

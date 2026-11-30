@@ -1166,6 +1166,12 @@ async fn run_command(cli: Cli) -> Result<()> {
 
     match command {
         Commands::Onboard { default, args } => {
+            // BUG-20261129-045（BUG-20261125-046 同族）：唯一漏装 default
+            // logger 的命令臂——onboard.rs prompt-eval 扫描段（Step 10c）的
+            // skipped info 与 Seed 模式外的失败原因全在无 subscriber 时不可逆
+            // 静默丢失；Skipped(reason) 分支只有 tracing 无 println，CLI 用户
+            // 看不到 prompt-eval 为何没跑。
+            common::ensure_default_logger();
             // Support both `onboard default` (Go-compatible) and `onboard --default`
             let use_default = default || args.iter().any(|a| a == "default");
             let home = common::resolve_home(cli.local);

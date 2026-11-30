@@ -266,6 +266,16 @@ pub async fn run(action: VaultAction, local: bool) -> Result<()> {
             for (want, used) in &report.conflicts {
                 println!("警告：别名「{want}」已存在且值不同，改用「{used}」（原值未覆盖）");
             }
+            // 残留清扫单独上报（BUG-20261130-081）：config 已指 vault: 但
+            // creds 留同名明文的现场，清扫臂会真实改写 credentials.yaml——
+            // 迁移清单为空时这条是唯一交代「文件被动过」的输出。
+            if report.migrated.is_empty() && !report.yaml_aliases_removed.is_empty() {
+                println!(
+                    "残留清扫 {} 个：已从 credentials.yaml 移除上次迁移残留的明文别名（{}）",
+                    report.yaml_aliases_removed.len(),
+                    report.yaml_aliases_removed.join(", ")
+                );
+            }
             if !report.yaml_broken.is_empty() {
                 for (name, alias) in &report.yaml_broken {
                     println!(

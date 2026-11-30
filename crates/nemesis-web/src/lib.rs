@@ -61,11 +61,14 @@ pub mod skins;
 pub mod sse_chat;
 // 语音 realtime 热态 + TTS 接力注册（无条件编译；真实现挂 voice feature）。
 pub mod voice_relay;
+// WS 升级 drive-by 闸（BUG-20261130-093）：引导凭据态 Origin 校验，
+// 三条升级面共用。
 pub mod websocket_handler;
 #[cfg(feature = "workflow")]
 pub mod workflow_chat;
 #[cfg(feature = "workflow")]
 pub mod workflow_chat_reply_observer;
+pub mod ws_gate;
 pub mod ws_router;
 
 pub use conv_router::ConvRouter;

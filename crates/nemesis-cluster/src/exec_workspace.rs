@@ -632,7 +632,7 @@ fn kill_matching_cmdline(needle: &str, self_pid: u32) -> Result<Vec<u32>, String
     if !out.status.success() {
         return Err(format!(
             "powershell 查询失败: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            nemesis_utils::child_decode::decode_child_output(&out.stderr).trim()
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout)

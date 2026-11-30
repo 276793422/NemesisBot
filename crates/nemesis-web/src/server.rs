@@ -3170,6 +3170,33 @@ pub(crate) async fn auth_middleware(
     if is_workflow_chat_upgrade || auth_exempt_path(req.uri().path()) {
         return next.run(req).await;
     }
+    // BUG-20261130-094：HTTP 控制面 drive-by 闸（与 WS 三升级面 + websocket
+    // 通道同源谓词 `bootstrap_driveby_allowed`，R3473 只闸了 WS 升级面）。
+    // REST 面同样受「引导凭据 × 浏览器 drive-by」：CORS 预检放行依赖
+    // config.cors.json（`allow_localhost` 缺省 true = 任意本机端口 origin
+    // 可过预检），鉴权 token 可走 `?token=` 查询参数（免自定义头 = 免
+    // 预检）——引导态 token 是已知常量/空，预检与鉴权双闸皆虚设。此处
+    // 服务端同源校验不依赖浏览器 CORS 语义；正式凭据态闸关（token 即
+    // 访问控制，反代/远程拓扑零影响）。
+    if !nemesis_utils::ws_origin::bootstrap_driveby_allowed(
+        &state.auth_token,
+        req.headers()
+            .get(axum::http::header::ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        req.headers()
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok()),
+    ) {
+        tracing::warn!(
+            path = %req.uri().path(),
+            "[WebServer] drive-by request rejected: bootstrap credential + cross-origin origin header (remedy: set a real auth token)"
+        );
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "cross-origin request rejected (bootstrap credential)" })),
+        )
+            .into_response();
+    }
     let token = extract_request_token(&req).unwrap_or_default();
     // LLM 代理调用方 key 回落臂（docs/PLAN/2026-11-03_LLM代理调用方key管理.md）：
     // 代理 key 匹配在主 token 校验**之前**——master token 为空 = allow-all 的
@@ -3214,6 +3241,11 @@ mod extra_tests;
 // F1（2026-09-22 审计修复）：统一鉴权中间件测试（无 workflow 依赖）。
 #[cfg(test)]
 mod auth_tests;
+
+// BUG-20261130-094：HTTP 控制面 drive-by 闸回归（引导态 Origin 校验，
+// 谓词与 WS 面/通道面同源；WebServerConfig 装配零 workflow 依赖）。
+#[cfg(test)]
+mod driveby_http_tests;
 
 // R4 覆盖率（2026-08-27）：workflow/chat/ 路径前缀静态壳 + bind-failed 错误路径。
 #[cfg(test)]

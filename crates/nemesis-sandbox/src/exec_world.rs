@@ -304,8 +304,9 @@ pub async fn guarded_direct_spawn(
     match tokio::time::timeout(timeout, fut).await {
         Ok(Ok(output)) => Ok(ExecOutcome {
             exit_code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            // 解码走单一真相源（BUG-20261129-018 补接线，exec 家族同契约）。
+            stdout: nemesis_utils::child_decode::decode_child_output(&output.stdout),
+            stderr: nemesis_utils::child_decode::decode_child_output(&output.stderr),
             timed_out: false,
         }),
         Ok(Err(e)) => Err(format!("wait {:?}: {}", job.program, e)),

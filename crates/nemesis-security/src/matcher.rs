@@ -347,23 +347,26 @@ pub fn scan_dangerous_flags(segs: &[String]) -> Vec<&'static str> {
                 {
                     // clean 词表内含 f 的组合全破坏性（f/-fd/-dfx…）
                     hits.push("-f");
-                } else if (has_sub("checkout") || has_sub("restore")) && has("--force") {
+                } else if (has_sub("checkout") || has_sub("restore"))
+                    && (has("--force") || has("-f"))
+                {
                     hits.push("--force");
                 }
             }
             "rm" => {
-                // 组合串（rf/-fr/-rdf…含 r 且含 f）+ 分写（r -f /
-                // --recursive --force——字符级组合打不中分写，单独认；
-                // 段已小写化，-R 不可能出现在归一化产物里）。
-                let combo = rest.iter().any(|t| {
-                    t.len() > 1
-                        && t.starts_with('-')
-                        && !t.starts_with("--")
-                        && t.contains('r')
-                        && t.contains('f')
-                });
-                let split = (has("-r") && has("-f")) || (has("--recursive") && has("--force"));
-                if combo || split {
+                // 递归族 × 强制族任一交叉即命中（BUG-20261130-096）：组合串
+                // （rf/-fr/-rdf…含 r 且含 f）照旧；分写不再要求「纯对」——
+                // 长递归+短强制 / 短递归+长强制 / 跨 token 旗标簇（-rd -f）
+                // 同样命中。长旗标只精确认（--verbose 含 'r' 不误判递归）；
+                // 段已小写化，-R 不可能出现在归一化产物里。
+                let cluster = |ch: char| {
+                    rest.iter().any(|t| {
+                        t.len() > 2 && t.starts_with('-') && !t.starts_with("--") && t.contains(ch)
+                    })
+                };
+                let recursive = has("-r") || has("--recursive") || cluster('r');
+                let force = has("-f") || has("--force") || cluster('f');
+                if recursive && force {
                     hits.push("-rf");
                 }
             }

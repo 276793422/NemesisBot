@@ -138,7 +138,7 @@ impl nemesis_agent::r#loop::ProviderReloader for ModelProviderReloader {
         &self,
         model: &str,
         patch_alias: Option<&str>,
-    ) -> Result<Arc<dyn nemesis_agent::r#loop::LlmProvider>, String> {
+    ) -> Result<(Arc<dyn nemesis_agent::r#loop::LlmProvider>, String), String> {
         // 1. raw patch：条目 api_key → `vault:<alias>`（原子写，失败原文件
         // 不动；凭据值本体不进 config——只写引用）。
         if let Some(alias) = patch_alias {
@@ -195,10 +195,14 @@ impl nemesis_agent::r#loop::ProviderReloader for ModelProviderReloader {
         }
         let provider_arc: Arc<dyn nemesis_providers::router::LLMProvider> =
             wrap_fallback_chain(&cfg, model, &self.workspace, provider);
-        Ok(Arc::new(ProviderAdapter::new(
-            provider_arc,
-            resolution.model_name,
-        )))
+        // 规范模型名随 provider 一并返回（resolve 同源产出）——调用方消费
+        // 此名上行 wire，不得用入参别名（`cc/xxx` 形态原样上行会被对端
+        // 拒识，BUG-20261130-003）。
+        let model_name = resolution.model_name.clone();
+        Ok((
+            Arc::new(ProviderAdapter::new(provider_arc, model_name.clone())),
+            model_name,
+        ))
     }
 }
 
@@ -641,7 +645,8 @@ pub(super) fn inject_spawn_fn(
               role: &str,
               parent_session_key: &str,
               expert: &str,
-              prompt: &str| {
+              prompt: &str,
+              parent_root: &str| {
             let weak = weak.clone();
             let bus = bus.clone();
             // SpawnFn 的 Future 是 'static——&str 参数先拷贝成 owned。
@@ -653,6 +658,9 @@ pub(super) fn inject_spawn_fn(
             // 父会话房间）+ 父会话键（注册表台账 + 后台回灌路由信号）。
             let chat_id = chat_id.to_string();
             let parent_session_key = parent_session_key.to_string();
+            // 所有权血统（2026-11-28 堵洞①）：父根会话键透传给子代理
+            // RequestContext（套娃继承；子代理开的浏览器父会话同权关闭）。
+            let parent_root = parent_root.to_string();
             // 专家点名（"" = 默认子代理，旧路径字节不变）；克隆进 async 块。
             let expert = expert.trim().to_string();
             // 自拟提示词（"" = 非降级流；非空 = ad-hoc 派发，见上注）。
@@ -696,6 +704,8 @@ pub(super) fn inject_spawn_fn(
                 // 自拟提示词 ad-hoc 派发——ExpertDispatch 同构消费
                 //（agent_id=expert:ad-hoc、role=None、提示词整体替换、
                 // model 空 = 主模型），与专家派发同一管线零新旁路。
+                // 2026-11-30 构造级强制：ad-hoc 同走 fenced()——主 agent
+                // 自拟的提示词同样被围栏罩住（同风险类，正向收紧）。
                 let expert_dispatch = if !expert.is_empty() {
                     match &experts {
                         Some(h) => Some((h.resolve)(&expert)?),
@@ -706,12 +716,12 @@ pub(super) fn inject_spawn_fn(
                         }
                     }
                 } else if !prompt.is_empty() {
-                    Some(nemesis_agent::loop_tools::ExpertDispatch {
-                        slug: "ad-hoc".to_string(),
-                        name: "ad-hoc".to_string(),
-                        prompt: prompt.clone(),
-                        model: String::new(),
-                    })
+                    Some(nemesis_agent::loop_tools::ExpertDispatch::fenced(
+                        "ad-hoc".to_string(),
+                        "ad-hoc".to_string(),
+                        prompt.clone(),
+                        String::new(),
+                    ))
                 } else {
                     None
                 };
@@ -729,7 +739,12 @@ pub(super) fn inject_spawn_fn(
                                 m,
                                 None,
                             ) {
-                                Ok(provider) => (Some((provider, m.to_string())), String::new()),
+                                // 规范名（strip 前缀后的 wire 名）来自 resolve
+                                // 同源——pair 里不能放入参别名（带厂商前缀的
+                                // 别名原样上行会被对端拒识，BUG-20261130-003）。
+                                Ok((provider, canonical)) => {
+                                    (Some((provider, canonical)), String::new())
+                                }
                                 Err(e) => {
                                     let degrade = experts
                                         .as_ref()
@@ -826,7 +841,7 @@ pub(super) fn inject_spawn_fn(
                                 // 默认子代理旧行为字节不变）。
                                 system_prompt: expert_dispatch
                                     .as_ref()
-                                    .map(|d| d.prompt.as_str()),
+                                    .map(|d| d.prompt()),
                                 // 专家模型覆盖（ready-made (provider, 模型名)；
                                 // None = 主模型字节不变）。
                                 model_swap: expert_model_swap.as_ref(),
@@ -839,6 +854,8 @@ pub(super) fn inject_spawn_fn(
                                 log_session_key: Some(parent_session_key.clone()),
                                 cancel_token: Some(cancel_token.clone()),
                                 registry_id: Some(registry_id.clone()),
+                                // 所有权血统（堵洞①）：子代理 root 盖父 root。
+                                root_session_key: Some(parent_root.as_str()),
                                 ..Default::default()
                             },
                         )
@@ -958,7 +975,7 @@ pub(super) fn inject_spawn_fn(
                                         // 专家系统提示词 + 模型覆盖（与前台同源）。
                                         system_prompt: expert_dispatch
                                             .as_ref()
-                                            .map(|d| d.prompt.as_str()),
+                                            .map(|d| d.prompt()),
                                         model_swap: expert_model_swap.as_ref(),
                                         // 子代理可见性：会话键/注册表 id 同键；
                                         // 取消令牌直达执行链；完成状态自动收尾。
@@ -968,6 +985,8 @@ pub(super) fn inject_spawn_fn(
                                         log_session_key: Some(bg_parent_session_key.clone()),
                                         cancel_token: Some(bg_cancel_token.clone()),
                                         registry_id: Some(bg_registry_id.clone()),
+                                        // 所有权血统（堵洞①）：后台子代理同盖父 root。
+                                        root_session_key: Some(parent_root.as_str()),
                                         ..Default::default()
                                     },
                                 )
@@ -1700,7 +1719,10 @@ pub(super) fn build_inject_domain_resolver(
 /// rpc_cache / spill 三条 TTL 循环进程内永久停摆。naive 墙钟差天然免疫：
 /// 跳变夜墙钟差比真实时长短 1h，睡完恰好落在跳变后第一个有效时刻
 /// （01:00）；回拨夜会早醒一次（幂等清理，无害）。
-pub(super) fn secs_until_next_local_midnight<Tz: chrono::TimeZone>(
+///
+/// `pub(crate)`：`cluster_service::spawn_results_midnight_sweeper`
+/// （rpc_cache/results 运行期午夜清扫，BUG-20261129-025）同源消费。
+pub(crate) fn secs_until_next_local_midnight<Tz: chrono::TimeZone>(
     now: chrono::DateTime<Tz>,
 ) -> u64 {
     let tomorrow_midnight = now
@@ -1841,13 +1863,39 @@ pub(super) fn spawn_rpc_cache_cleanup(mgr: Arc<nemesis_agent::ContinuationManage
     });
 }
 
+/// 每日午夜 spill retention 现读（BUG-20261128-019：删除面 fail-closed）。
+///
+/// config **读失败**（并发改写窗口 / 坏 JSON / 权限抖动）= `None` 跳过
+/// 今夜，下夜重读——与 `logs_sweeper::read_logs_ttl`（BUG-20261127-034
+/// 同一裁决）语义分层一致：读失败意味着用户策略**存在但此刻不可读**，
+/// 按「猜的策略」（默认 7 天）删除会把用户显式设置的长保留
+/// （如 `spill_retention_days: 3650`）降维成一晚清空——fail-open 方向；
+/// 跳一夜只是延迟 24h，代价不对称。缺文件走 `load_config` 的 Ok 默认
+/// Config 分支（用户无覆盖 = 默认语义，非读失败）。`Some(0)` = 用户关。
+///
+/// 返回：`None` = 本夜跳过；`Some(0)` = 永不清扫；`Some(n)` = 保留 n 天。
+pub(super) fn read_spill_retention(config_path: &std::path::Path) -> Option<u64> {
+    match nemesis_config::load_config(config_path) {
+        Ok(c) => Some(c.agents.defaults.spill_retention_days.max(0) as u64),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "[AgentFactory] spill retention config read failed — skip tonight's sweep (retry tomorrow)"
+            );
+            None
+        }
+    }
+}
+
 /// daily-midnight spill retention sweep (mirrors `spawn_daily_cleanup`).
 ///
 /// Retention days are re-read from config.json on EVERY run, so a dashboard
 /// edit of `agents.spill_retention_days` applies at the next midnight without
-/// a restart; `0` skips that night's sweep. Once-guard: `build_agent_loop`
-/// runs again on agent rebuilds (persona activate etc.) — only the first
-/// spawn survives for the process lifetime (one home per process).
+/// a restart; `0` skips that night's sweep; a config **read failure** skips
+/// that night too (BUG-20261128-019 fail-closed — see [`read_spill_retention`]).
+/// Once-guard: `build_agent_loop` runs again on agent rebuilds (persona
+/// activate etc.) — only the first spawn survives for the process lifetime
+/// (one home per process).
 pub(super) fn spawn_daily_spill_cleanup(
     spill_root: std::path::PathBuf,
     config_path: std::path::PathBuf,
@@ -1872,11 +1920,11 @@ pub(super) fn spawn_daily_spill_cleanup(
                 break;
             }
 
-            // Live-read retention (default 7 on unreadable config; negative -> 0 -> skip).
-            let retention = nemesis_config::load_config(&config_path)
-                .map(|c| c.agents.defaults.spill_retention_days)
-                .unwrap_or(7)
-                .max(0) as u64;
+            // 每晚现读（热生效语义）；读失败 = 跳过今夜（BUG-20261128-019
+            // fail-closed，见 `read_spill_retention` 文档），0 = 用户关。
+            let Some(retention) = read_spill_retention(&config_path) else {
+                continue;
+            };
             if retention == 0 {
                 continue;
             }

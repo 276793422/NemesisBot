@@ -73,7 +73,6 @@ dependencies = [
  "nemesis-utils",
  "rcgen",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -683,10 +682,8 @@ checksum = "5d20789868f4b01b2f2caec9f5c4e0213b41e3e5702a50157d699ae31ced2fcb"
 name = "bus-benchmarks"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "nemesis-bus",
  "nemesis-types",
- "serde_json",
  "tokio",
 ]
 
@@ -956,20 +953,16 @@ dependencies = [
  "anyhow",
  "clap",
  "rand 0.8.6",
- "serde",
  "serde_json",
- "tokio",
 ]
 
 [[package]]
 name = "cluster-test"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "chrono",
  "nemesis-cluster",
  "nemesis-types",
- "serde",
  "serde_json",
  "tokio",
 ]
@@ -986,8 +979,8 @@ dependencies = [
  "nemesis-cluster",
  "nemesis-data",
  "nemesis-path",
+ "nemesis-utils",
  "reqwest",
- "serde",
  "serde_json",
  "sha2 0.10.9",
  "test-harness",
@@ -3091,9 +3084,7 @@ dependencies = [
  "chrono",
  "futures",
  "reqwest",
- "serde",
  "serde_json",
- "tempfile",
  "test-harness",
  "tokio",
  "tokio-tungstenite 0.26.2",
@@ -3637,15 +3628,10 @@ name = "memory-test"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "chrono",
- "futures",
  "reqwest",
- "serde",
  "serde_json",
- "tempfile",
  "test-harness",
  "tokio",
- "tokio-tungstenite 0.26.2",
 ]
 
 [[package]]
@@ -3896,7 +3882,6 @@ dependencies = [
  "nemesis-exec-protocol",
  "nemesis-forge",
  "nemesis-goals",
- "nemesis-http-pool",
  "nemesis-lsp",
  "nemesis-mcp",
  "nemesis-memory",
@@ -3924,7 +3909,6 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
@@ -3946,11 +3930,9 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
- "uuid",
  "wiremock",
 ]
 
@@ -4004,7 +3986,6 @@ dependencies = [
  "crossterm",
  "ratatui",
  "serde",
- "serde_json",
  "tempfile",
  "toml 0.8.2",
 ]
@@ -4016,7 +3997,6 @@ dependencies = [
  "async-trait",
  "nemesis-types",
  "parking_lot",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -4052,13 +4032,11 @@ dependencies = [
  "sha1",
  "sha2 0.10.9",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.26.2",
  "tracing",
  "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
@@ -4117,7 +4095,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "toml 0.8.2",
  "tracing",
 ]
 
@@ -4137,7 +4114,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "thiserror 2.0.21",
  "toml 0.8.2",
  "tracing",
 ]
@@ -4159,7 +4135,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -4183,9 +4158,7 @@ dependencies = [
  "futures-util",
  "image",
  "libloading 0.8.9",
- "nemesis-config",
  "nemesis-plugin",
- "nemesis-types",
  "nemesis-utils",
  "parking_lot",
  "serde",
@@ -4263,12 +4236,10 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
- "dashmap",
  "filetime",
  "mockall",
  "nemesis-config",
  "nemesis-path",
- "nemesis-plugin",
  "nemesis-prompts",
  "nemesis-types",
  "nemesis-utils",
@@ -4279,7 +4250,6 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -4305,7 +4275,6 @@ dependencies = [
  "futures",
  "nemesis-exec-protocol",
  "nemesis-utils",
- "serde",
  "serde_json",
  "sha2 0.10.9",
  "tar",
@@ -4322,7 +4291,6 @@ dependencies = [
  "chrono",
  "libc",
  "parking_lot",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -4339,7 +4307,6 @@ dependencies = [
  "nemesis-path",
  "nemesis-types",
  "parking_lot",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -4353,9 +4320,7 @@ name = "nemesis-http-pool"
 version = "0.1.0"
 dependencies = [
  "futures",
- "parking_lot",
  "reqwest",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -4429,7 +4394,6 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "nemesis-config",
- "nemesis-types",
  "nemesis-utils",
  "reqwest",
  "serde",
@@ -4472,15 +4436,11 @@ dependencies = [
 name = "nemesis-migrate"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "chrono",
  "nemesis-types",
  "nemesis-utils",
  "serde",
  "serde_json",
  "tempfile",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -4489,7 +4449,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
- "nemesis-types",
  "serde_json",
  "tokio",
  "tracing",
@@ -4505,14 +4464,12 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tracing",
 ]
 
 [[package]]
 name = "nemesis-plugin"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "nemesis-http-pool",
  "parking_lot",
  "serde",
@@ -4535,7 +4492,6 @@ dependencies = [
 name = "nemesis-plugins-wasm"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "base64 0.22.1",
  "futures",
  "hex",
@@ -4591,10 +4547,7 @@ dependencies = [
 name = "nemesis-routing"
 version = "0.1.0"
 dependencies = [
- "regex",
- "serde",
  "tempfile",
- "tracing",
 ]
 
 [[package]]
@@ -4612,7 +4565,6 @@ dependencies = [
  "nemesis-exec-protocol",
  "nemesis-guest",
  "nemesis-path",
- "nemesis-types",
  "nemesis-utils",
  "reqwest",
  "serde",
@@ -4669,9 +4621,6 @@ dependencies = [
 name = "nemesis-services"
 version = "0.1.0"
 dependencies = [
- "async-trait",
- "chrono",
- "dashmap",
  "futures",
  "nemesis-types",
  "nemesis-utils",
@@ -4682,7 +4631,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -4698,17 +4646,14 @@ dependencies = [
  "nemesis-types",
  "nemesis-utils",
  "parking_lot",
- "rand 0.8.6",
  "regex",
  "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
- "uuid",
  "wiremock",
  "zip",
 ]
@@ -4725,7 +4670,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tokio",
  "tracing",
  "tracing-subscriber",
 ]
@@ -4779,12 +4723,10 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "url",
- "uuid",
 ]
 
 [[package]]
@@ -4830,7 +4772,6 @@ name = "nemesis-verify"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
  "cms",
  "der 0.7.10",
  "ecdsa",
@@ -4962,7 +4903,6 @@ dependencies = [
  "nemesis-security",
  "nemesis-taskstore",
  "nemesis-tools",
- "nemesis-types",
  "nemesis-utils",
  "parking_lot",
  "rand 0.8.6",
@@ -5026,7 +4966,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -6687,7 +6626,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tokio",
 ]
 
@@ -7701,7 +7639,6 @@ dependencies = [
  "chrono",
  "futures",
  "reqwest",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -8524,7 +8461,6 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "nemesis-agent",
- "serde_json",
  "tokio",
 ]
 
@@ -8905,7 +8841,6 @@ dependencies = [
  "futures-util",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.26.2",
  "toml 0.8.2",
@@ -9795,7 +9730,6 @@ dependencies = [
  "anyhow",
  "clap",
  "futures-util",
- "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite 0.26.2",
@@ -9808,7 +9742,6 @@ dependencies = [
  "anyhow",
  "clap",
  "futures-util",
- "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite 0.26.2",

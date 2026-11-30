@@ -299,6 +299,15 @@ fn w4c_request(method: &str, id: i64) -> TransportRequest {
     }
 }
 
+fn w4c_notification(method: &str) -> TransportRequest {
+    TransportRequest {
+        jsonrpc: "2.0".to_string(),
+        id: None, // notifications carry no id
+        method: method.to_string(),
+        params: None,
+    }
+}
+
 #[tokio::test]
 async fn test_w4c_http_send_json_response_round_trip() {
     let server = MockServer::start().await;
@@ -319,8 +328,11 @@ async fn test_w4c_http_send_json_response_round_trip() {
     t.close().await.unwrap();
 }
 
+// 空体成功同 202 臂纪律：通知（无 id）可容忍（部分 server 对通知回 200
+// 空体而非 202）；带 id 请求 200 却不带 JSON-RPC 响应 = 规范违例，响亮
+// 报错不静默合成。
 #[tokio::test]
-async fn test_w4c_http_send_empty_body_returns_synthetic_result() {
+async fn test_http_empty_body_notification_synthesizes_success() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/mcp"))
@@ -330,9 +342,39 @@ async fn test_w4c_http_send_empty_body_returns_synthetic_result() {
 
     let mut t = HttpTransport::new(format!("{}/mcp", server.uri())).expect("client build");
     t.connect().await.unwrap();
-    let resp = t.send(&w4c_request("anything", 3), 5000).await.unwrap();
+    let resp = t
+        .send(&w4c_notification("notifications/initialized"), 5000)
+        .await
+        .unwrap();
     assert!(resp.result.is_some());
     assert!(resp.error.is_none());
+    t.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_http_empty_body_id_bearing_request_is_protocol_violation() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(""))
+        .mount(&server)
+        .await;
+
+    let mut t = HttpTransport::new(format!("{}/mcp", server.uri())).expect("client build");
+    t.connect().await.unwrap();
+    let err = t
+        .send(&w4c_request("tools/call", 3), 5000)
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("protocol violation"),
+        "带 id 请求空体 200 必须报规范违例: {err}"
+    );
+    assert!(
+        err.message.contains("empty response body"),
+        "错误须带空体定性: {err}"
+    );
+    assert!(err.message.contains("tools/call"), "错误须带方法名: {err}");
     t.close().await.unwrap();
 }
 
@@ -411,8 +453,11 @@ async fn test_w4c_http_send_sse_stream_without_data_is_error() {
     t.close().await.unwrap();
 }
 
+// 202 只对通知（无 id）合成成功；带 id 请求收到 202 = 规范违例（202
+// 保留给通知，永不会有响应）——合成空成功会静默吞调用（tools/call →
+// 空 CallToolResult 且 is_error=false 直喂模型），必须响亮报错。
 #[tokio::test]
-async fn test_w4c_http_send_202_returns_synthetic_result() {
+async fn test_http_202_notification_synthesizes_success() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/mcp"))
@@ -423,11 +468,35 @@ async fn test_w4c_http_send_202_returns_synthetic_result() {
     let mut t = HttpTransport::new(format!("{}/mcp", server.uri())).expect("client build");
     t.connect().await.unwrap();
     let resp = t
-        .send(&w4c_request("notifications/initialized", 5), 5000)
+        .send(&w4c_notification("notifications/initialized"), 5000)
         .await
         .unwrap();
     assert!(resp.result.is_some());
     assert!(resp.error.is_none());
+    t.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_http_202_id_bearing_request_is_protocol_violation() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(&server)
+        .await;
+
+    let mut t = HttpTransport::new(format!("{}/mcp", server.uri())).expect("client build");
+    t.connect().await.unwrap();
+    let err = t
+        .send(&w4c_request("tools/call", 5), 5000)
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("protocol violation"),
+        "带 id 请求收到 202 必须报规范违例: {err}"
+    );
+    assert!(err.message.contains("202"), "错误须带状态定性: {err}");
+    assert!(err.message.contains("tools/call"), "错误须带方法名: {err}");
     t.close().await.unwrap();
 }
 

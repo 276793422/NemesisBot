@@ -11,8 +11,8 @@ import { appBase } from '../lib/appBase'
  * 缩小后重试，后端同样拒绝）。
  */
 
-/** 与后端 upload.rs 白名单一致的前置清单。 */
-export const IMAGE_EXT_WHITELIST = ['png', 'jpg', 'jpeg', 'webp', 'gif']
+/** 与后端 upload.rs 白名单一致的前置清单（仅本文件消费，2026-11-30 撤导出）。 */
+const IMAGE_EXT_WHITELIST = ['png', 'jpg', 'jpeg', 'webp', 'gif']
 
 /** 与后端 MAX_IMAGE_BYTES 一致的上限（25MB）。 */
 export const IMAGE_MAX_BYTES = 25 * 1024 * 1024

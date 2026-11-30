@@ -109,12 +109,21 @@ command -v qemu-img >/dev/null 2>&1 \
     || fail "qemu-img 缺席（Debian/Ubuntu: apt install qemu-utils）"
 [ "$(id -u)" = 0 ] || fail "烧录 seed 需要 root（losetup/mount）——WSL 用 wsl -u root 运行，Linux 用 sudo"
 
-# 下载工具：curl 或 wget（二选一在场即可）
+# 下载工具：curl 或 wget（二选一在场即可）。时间界必须有：无界下载在链路
+# 停滞（TCP 建立后对端停止发数据）时永挂——上层 run_image_build 的 join 无界
+# 且 IMAGE_JOB 单飞闸无取消命令，脚本挂死 = 闸永久持有（重启 gateway 才解）。
+# probe_url 同理带 -m 15/-T 15（坏 URL 不进长下载）；fetch 的预算放宽到
+# 分钟级——base 镜像数百 MB 慢链路也要够。
+FETCH_CONNECT_TIMEOUT=15
+FETCH_MAX_TIME=1800
 fetch() { # fetch <url> <out-file>
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 3 -o "$2" "$1"
+        curl -fsSL --retry 3 --connect-timeout "$FETCH_CONNECT_TIMEOUT" \
+            --max-time "$FETCH_MAX_TIME" -o "$2" "$1"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -O "$2" "$1"
+        # wget 无总时长旗标：-T 30 = 连接/读超时，硬停滞 30s 内中止（每
+        # 次尝试有界；默认 --tries 20 兜底重试后仍失败则整体退出）。
+        wget -q -T 30 -O "$2" "$1"
     else
         fail "curl / wget 都不可用，无法下载"
     fi

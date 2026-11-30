@@ -396,7 +396,94 @@ async fn test_privmsg_query_chat_id_takes_sender_nick() {
     ch.stop().await.unwrap();
 }
 
-/// BUG-20261108-028 横向同族回归锁：恶意/故障 IRC 服务器吐一行 >16KB
+/// 跨重连的 current_nick 复位回归锁：连接任务里 current_nick 只在 433 时
+/// 递增、从不在重连时复位，而注册恒用 config.nick（build_registration）。
+/// 场景：会话 1 撞 433 → bot 以 nb_ 运行；对端断开重连，原昵称已释放，
+/// 会话 2 以 nb 注册成功（无 433）——current_nick 残留 nb_，私聊判别
+/// （target == current_nick）全 miss：所有私聊折叠进一个 irc:nb 会话，
+/// 回复 PRIVMSG 打给 bot 自己，发送者永远收不到应答。本测试起两连接假
+/// 服务器：会话 1 驱动 433→nb_→001 后断开；会话 2 以 nb 注册并下发对
+/// nb 的私聊；断言 chat_id 取发送者昵称（修复前红：chat_id=nb）。
+#[tokio::test]
+async fn test_pm_target_follows_nick_reset_on_reconnect() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // 会话 1：NICK nb → 433 → NICK nb_ → 001 → 断开（驱动重连环）。
+        {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = stream.into_split();
+            let mut rd = BufReader::new(rd);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if rd.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let t = line.trim_end();
+                if t.starts_with("NICK ") {
+                    let nick = t.trim_start_matches("NICK ").to_string();
+                    if nick == "nb" {
+                        let _ = wr
+                            .write_all(b":srv 433 * nb :Nickname is already in use\r\n")
+                            .await;
+                    } else {
+                        // nb_：注册完成，主动断开驱动客户端重连。
+                        let _ = wr.write_all(b":srv 001 nb_ :Welcome\r\n").await;
+                        break;
+                    }
+                }
+                // USER/JOIN 等不响应。
+            }
+            drop(rd);
+            drop(wr);
+        }
+        // 会话 2：nb 已释放 → 以原名注册成功（无 433）→ 下发对 nb 的私聊。
+        {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = stream.into_split();
+            let mut rd = BufReader::new(rd);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if rd.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let t = line.trim_end();
+                if t.starts_with("NICK ") {
+                    let _ = wr.write_all(b":srv 001 nb :Welcome\r\n").await;
+                    let _ = wr
+                        .write_all(b":pmuser!u@h PRIVMSG nb :hello there\r\n")
+                        .await;
+                }
+                // USER/JOIN 不响应。
+            }
+        }
+    });
+
+    let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+    let ch = IRCChannel::new(irc_config_for(addr, Vec::new()), tx).unwrap();
+    ch.start().await.unwrap();
+
+    let inbound = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+        .await
+        .expect("session-2 PM must be published within 10s")
+        .unwrap();
+    assert_eq!(inbound.sender_id, "pmuser");
+    assert_eq!(
+        inbound.chat_id, "pmuser",
+        "会话 2 以 nb 注册成功后私聊判别必须命中（current_nick 须随重连复位到注册昵称）；\
+         残留 nb_ 会把 chat_id 判成 target=nb（bot 自己）: chat_id={}",
+        inbound.chat_id
+    );
+    assert_eq!(inbound.session_key, "irc:pmuser");
+    assert_eq!(inbound.content, "hello there");
+
+    ch.stop().await.unwrap();
+    server.await.unwrap();
+}
 /// 毒丸，读循环必须带帽丢弃跳过（游标对齐下一行行首、连接保活），后续
 /// PRIVMSG 照常发布——修复前裸 read_line 把毒丸无界积累进内存（OOM 面）。
 #[tokio::test]

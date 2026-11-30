@@ -5,8 +5,6 @@ license.workspace = true
 edition.workspace = true
 
 [dependencies]
-nemesis-types = { workspace = true }
-nemesis-config = { workspace = true }
 nemesis-plugin = { workspace = true }
 nemesis-utils = { workspace = true }
 tokio = { workspace = true }

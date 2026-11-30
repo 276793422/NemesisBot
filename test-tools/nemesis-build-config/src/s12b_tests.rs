@@ -193,10 +193,18 @@ mod dispatch_arms {
     #[test]
     fn export_arm_matches_run_export() {
         let dir = tempfile::tempdir().unwrap();
+        // BUG-20261130-091 fail-closed gate: export now loads the manifest and
+        // validates the config, so the fixture must provide a manifest and the
+        // selection must name manifest ids (channels-web is in the scaffold).
+        write(
+            dir.path(),
+            "scripts/customize/features.toml",
+            &scaffold(&scan(), None).to_string().unwrap(),
+        );
         write(
             dir.path(),
             "scripts/customize/.config",
-            "[features]\nmemory = true\n\n[enums]\nbuild-profile = \"iotsmall\"\n",
+            "[features]\nchannels-web = true\n\n[enums]\nbuild-profile = \"iotsmall\"\n",
         );
         dispatch(
             Some(Cmd::Export {
@@ -208,6 +216,45 @@ mod dispatch_arms {
             dir.path(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn export_arm_refuses_contradictory_config() {
+        // BUG-20261130-091 gate wiring lock: a .config violating manifest
+        // `depends` must make export fail (scripts treat nonzero as fatal
+        // before building). Without this, deleting the gate in run_export
+        // would be invisible to the suite. `gate` requires `channels-web`;
+        // the selection turns the dependent on and its dependency off.
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_text = format!(
+            "{}\n[[feature]]\nid = \"gate\"\ndepends = [\"channels-web\"]\n",
+            scaffold(&scan(), None).to_string().unwrap()
+        );
+        write(
+            dir.path(),
+            "scripts/customize/features.toml",
+            &manifest_text,
+        );
+        write(
+            dir.path(),
+            "scripts/customize/.config",
+            "[features]\nchannels-web = false\ngate = true\n\n[enums]\nbuild-profile = \"iotsmall\"\n",
+        );
+        let err = dispatch(
+            Some(Cmd::Export {
+                features: true,
+                profile: false,
+                cmd: false,
+                frontend_env: false,
+            }),
+            dir.path(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("validation failed"),
+            "contradictory .config must abort export: {err}"
+        );
     }
 
     #[test]

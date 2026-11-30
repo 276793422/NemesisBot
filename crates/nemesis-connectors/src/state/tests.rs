@@ -215,6 +215,75 @@ fn bom_prefixed_sidecar_still_applies_policy() {
     );
 }
 
+// BUG-20261130-079 sidecar 进程级写锁回归（ledger BUG-20261120-035 同款
+// 两件套：锁单例契约 + 并发写不丢意志）。
+
+/// 取锁 helper：guard 以具名局部变量收在本函数尾释放。勿改成
+/// `let p: *const () = &*sidecar_write_lock();` 的 let 初始化式——
+/// 临时 lifetime extension 会让 guard 活到测试体结束，同线程第二条取锁
+/// 语句即死锁（parking_lot 非重入；ledger 侧首轮实录教训，同款照抄）。
+fn sidecar_lock_addr() -> usize {
+    let guard = sidecar_write_lock();
+    let p: *const () = &*guard;
+    p as usize
+}
+
+#[test]
+fn sidecar_write_lock_is_single_process_global() {
+    // 两次独立获取的数据地址必须相同（静态 Mutex 内联存储，地址恒定）
+    // ——钉死「锁是进程级单例、不随调用方实例化」契约（BUG-035 同款）。
+    assert_eq!(
+        sidecar_lock_addr(),
+        sidecar_lock_addr(),
+        "锁必须进程级单例（per-instance 锁罩不住跨调用交错）"
+    );
+}
+
+#[test]
+fn concurrent_sidecar_writers_lose_no_policy() {
+    let ws = tmpws();
+    let ws_path_a = ws.path().to_path_buf();
+    let ws_path_b = ws_path_a.clone();
+
+    // 双线程并发写同一 sidecar：线程 A 反复封禁两把工具（set_tool_policy
+    // 的 load→mutate→write RMW），线程 B 反复翻启停位（set_enabled 的
+    // 同形 RMW）。修复前：两写臂零锁，后写者按陈旧快照整文件写回 =
+    // 对方的封禁/启停意志随机静默丢失；修复后：进程级单例锁串行化两
+    // 写臂，两族意志必须全部幸存且无重复记录。
+    let h1 = std::thread::spawn(move || {
+        for _ in 0..25 {
+            set_tool_policy(&ws_path_a, "conn-c", "mcp_s__ta", ToolPolicy::Blocked)
+                .expect("block ta");
+            set_tool_policy(&ws_path_a, "conn-c", "mcp_s__tb", ToolPolicy::Blocked)
+                .expect("block tb");
+        }
+    });
+    let h2 = std::thread::spawn(move || {
+        for i in 0..50 {
+            set_enabled(&ws_path_b, "conn-c", i % 2 == 0).expect("toggle enabled");
+        }
+    });
+    h1.join().expect("thread1");
+    h2.join().expect("thread2");
+
+    let state = load_tool_state(ws.path(), "conn-c");
+    assert_eq!(
+        tool_policy(&state, "mcp_s__ta"),
+        ToolPolicy::Blocked,
+        "ta 封禁必须幸存（修复前会被并发 set_enabled 的陈旧快照整文件覆盖）"
+    );
+    assert_eq!(
+        tool_policy(&state, "mcp_s__tb"),
+        ToolPolicy::Blocked,
+        "tb 同上"
+    );
+    assert!(
+        state.enabled.is_some(),
+        "启停位必须幸存（Some = 用户意志在册）"
+    );
+    assert_eq!(state.blocked.len(), 2, "封禁表恰好两条（无丢失无重复）");
+}
+
 // BUG-20261125-008 回归锁：`[]` 文档曾从 serde visit_seq 零元素臂溜过 =
 // 静默 Default（停用位/例外表清空，与坏 JSON 降级同向但**零诊断**——文件
 // 明明在场却完全不可见地丢失意志）。修复 = ensure_object 前置，违形进既

@@ -562,7 +562,7 @@ async fn try_download_and_extract(
     };
 
     if !status.status.success() {
-        let stderr = String::from_utf8_lossy(&status.stderr);
+        let stderr = nemesis_utils::child_decode::decode_child_output(&status.stderr);
         let _ = nemesis_utils::fsutil::remove_file_retry(&archive_path);
         let _ = nemesis_utils::fsutil::remove_file_retry(&part_path);
         bail!("tar extraction failed: {}", stderr.trim());
@@ -710,7 +710,7 @@ async fn try_download_aec(
         }
     };
     if !status.status.success() {
-        let stderr = String::from_utf8_lossy(&status.stderr);
+        let stderr = nemesis_utils::child_decode::decode_child_output(&status.stderr);
         let _ = nemesis_utils::fsutil::remove_file_retry(&archive_path);
         bail!("[aec] extraction failed: {}", stderr.trim());
     }

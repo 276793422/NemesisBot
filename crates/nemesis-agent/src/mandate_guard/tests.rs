@@ -144,3 +144,47 @@ fn now_unix_monotone_sane() {
     // 之后的合理量级（不接受 0 / 负数归零形态）
     assert!(now_unix() > 1_700_000_000);
 }
+
+/// 造用量聚合（BUG-20261130-074 回归夹具）。
+fn agg(input: i64, output: i64) -> nemesis_data::SessionUsageAgg {
+    nemesis_data::SessionUsageAgg {
+        requests: 1,
+        input_tokens: input,
+        output_tokens: output,
+        total_cost_usd: 0.0,
+    }
+}
+
+#[test]
+fn tokens_from_agg_sums_input_and_output() {
+    // 家族口径：input+output 合计（漏 output = mandate 预算 fail-open 的
+    // 旧形态，本测试钉死）。
+    assert_eq!(mandate_tokens_from_agg(&agg(300, 200)), 500);
+    assert_eq!(
+        mandate_tokens_from_agg(&agg(0, 700)),
+        700,
+        "纯 output 也计入"
+    );
+}
+
+#[test]
+fn tokens_from_agg_clamps_negative_columns() {
+    assert_eq!(mandate_tokens_from_agg(&agg(-5, 100)), 100, "负 input 钳 0");
+    assert_eq!(
+        mandate_tokens_from_agg(&agg(100, -5)),
+        100,
+        "负 output 钳 0"
+    );
+    assert_eq!(
+        mandate_tokens_from_agg(&agg(-5, -5)),
+        0,
+        "双负 = 诚实下界 0"
+    );
+}
+
+#[test]
+fn tokens_from_agg_saturates_on_i64_overflow() {
+    // 聚合源是 i64 列：饱和在 i64::MAX（不 panic 不环绕），与列域一致。
+    let got = mandate_tokens_from_agg(&agg(i64::MAX, i64::MAX));
+    assert_eq!(got, i64::MAX as u64);
+}

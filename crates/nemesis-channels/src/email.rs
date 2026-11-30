@@ -410,15 +410,17 @@ impl EmailChannel {
     /// Returns (from, subject, message_id).
     ///
     /// 实现已下沉协议层（`nemesis-mail-protocol` 单一真相源）——薄委托。
-    pub fn parse_email_headers(responses: &[String]) -> (String, String, String) {
+    pub fn parse_email_headers(responses: &[String]) -> (String, String, String, String) {
         nemesis_mail_protocol::parse_email_headers(responses)
     }
 
     /// Parses email body from IMAP FETCH BODY[TEXT] response lines.
     ///
     /// 实现已下沉协议层（`nemesis-mail-protocol` 单一真相源）——薄委托。
-    pub fn parse_email_body(responses: &[String]) -> String {
-        nemesis_mail_protocol::parse_email_body(responses)
+    /// `cte` = 头 Content-Transfer-Encoding 值：`base64` → 载荷剥空白解码
+    /// 为 UTF-8（BUG-20261127-043 收件对称臂）；其他/缺头 → 原样。
+    pub fn parse_email_body(responses: &[String], cte: &str) -> String {
+        nemesis_mail_protocol::parse_email_body(responses, cte)
     }
 
     // -----------------------------------------------------------------------
@@ -454,14 +456,30 @@ impl EmailChannel {
         let (reader, mut writer) = tokio::io::split(stream);
         let mut reader = BufReader::new(reader);
 
-        // Read greeting（带帽读，BUG-20261108-028）
-        let buf = io_timeout(
+        // Read greeting（带帽读，BUG-20261108-028）。RFC 5321 §4.2 问候
+        // 允许多行（"220-" 续行 + "220 " 终行）：只读一行的旧实现把续行
+        // 残留在缓冲，后续每个 smtp_command 的读槽整体错位一拍——槽位
+        // 白名单 {220,235,250,334,354} 对错位响应照常放行（EHLO 槽读到
+        // 问候终行 220、AUTH 槽吞掉 EHLO 的 250 多行……），直到 DATA 响应
+        // 闸读到真实 354 假失败，而消息字节与终止符已写出、服务器照常
+        // 入队（邮件已投递 + 客户端报失败；上游重试即重复发信）。续行
+        // 消费循环与下方 smtp_command 的多行响应循环同形态。
+        let mut buf = io_timeout(
             "SMTP read greeting",
             std::time::Duration::from_secs(IO_TIMEOUT_SECS),
             smtp_read_line(&mut reader),
         )
         .await
         .map_err(|e| NemesisError::Channel(format!("SMTP read greeting failed: {e}")))?;
+        while buf.len() >= 4 && buf.as_bytes()[3] == b'-' {
+            buf = io_timeout(
+                "SMTP read greeting continuation",
+                std::time::Duration::from_secs(IO_TIMEOUT_SECS),
+                smtp_read_line(&mut reader),
+            )
+            .await
+            .map_err(|e| NemesisError::Channel(format!("SMTP read greeting failed: {e}")))?;
+        }
 
         if !buf.starts_with("220") {
             return Err(NemesisError::Channel(format!(
@@ -730,7 +748,7 @@ impl EmailChannel {
                                             .send_command_multi(&fetch_cmd)
                                             .await
                                         {
-                                            let (from, subject, message_id) =
+                                            let (from, subject, message_id, cte) =
                                                 parse_email_headers_static(&headers);
 
                                             // Check seen（BUG-20261120-023：只查不插——
@@ -755,7 +773,7 @@ impl EmailChannel {
                                                 .send_command_multi(&body_cmd)
                                                 .await
                                             {
-                                                Ok(r) => parse_email_body_static(&r),
+                                                Ok(r) => parse_email_body_static(&r, &cte),
                                                 Err(e) => {
                                                     warn!(error = %e, uid = %uid,
                                                         "[EmailChannel] failed to fetch email body");
@@ -1299,12 +1317,12 @@ fn parse_search_results_static(responses: &[String]) -> Vec<String> {
     EmailChannel::parse_search_results(responses)
 }
 
-fn parse_email_headers_static(responses: &[String]) -> (String, String, String) {
+fn parse_email_headers_static(responses: &[String]) -> (String, String, String, String) {
     EmailChannel::parse_email_headers(responses)
 }
 
-fn parse_email_body_static(responses: &[String]) -> String {
-    EmailChannel::parse_email_body(responses)
+fn parse_email_body_static(responses: &[String], cte: &str) -> String {
+    EmailChannel::parse_email_body(responses, cte)
 }
 
 fn extract_email_address_static(from: &str) -> String {
@@ -1317,9 +1335,11 @@ fn build_reply_subject_static(subject: &str) -> String {
 
 /// UID FETCH envelope 命令（BUG-20261117-078 回归锚：UID 命令族免疫
 /// 并发 EXPUNGE 下的 MSN 重编号；助手化以便单测钉死前缀）。
+/// CONTENT-TRANSFER-ENCODING（BUG-20261127-043）：收件对称臂——体解码
+/// 需要知道 CTE，头 Fetch 不取该字段则收端无从得知正文编码形态。
 fn uid_fetch_envelope_cmd(uid: &str) -> String {
     format!(
-        "UID FETCH {} (ENVELOPE BODY[HEADER.FIELDS (SUBJECT FROM MESSAGE-ID)])",
+        "UID FETCH {} (ENVELOPE BODY[HEADER.FIELDS (SUBJECT FROM MESSAGE-ID CONTENT-TRANSFER-ENCODING)])",
         uid
     )
 }

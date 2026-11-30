@@ -79,10 +79,10 @@ pub async fn qemu_version_ok(qemu: &Path) -> Result<String, String> {
         return Err(format!(
             "QEMU --version 退出码非 0（{}）：{}",
             out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            nemesis_utils::child_decode::decode_child_output(&out.stderr).trim()
         ));
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = nemesis_utils::child_decode::decode_child_output(&out.stdout);
     Ok(stdout.lines().next().unwrap_or("").to_string())
 }
 

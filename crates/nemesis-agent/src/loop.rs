@@ -1052,15 +1052,18 @@ pub struct AgentLoop {
 /// （BUG-20261123-012），唯一消费方 = 专家/项目 spawn 闭包的 provider
 /// 预热（`reload_provider`）；`credential_request_fields` 随卡撤除删去。
 pub trait ProviderReloader: Send + Sync {
-    /// 重建 provider。`patch_alias` Some = 先把该条目 api_key 原子改写为
-    /// `vault:<alias>`（raw JSON patch，不经 typed round-trip——typed save
-    /// 抹 untyped per-model 键的先例）再重读装配；None = 直接重读装配。
-    /// 失败 = Err（诚实报错）。
+    /// 重建 provider 并返回（provider, 规范模型名）对。`patch_alias` Some =
+    /// 先把该条目 api_key 原子改写为 `vault:<alias>`（raw JSON patch，不经
+    /// typed round-trip——typed save 抹 untyped per-model 键的先例）再重读
+    /// 装配；None = 直接重读装配。失败 = Err（诚实报错）。规范模型名 =
+    /// resolve 剥离 provider 前缀后的 wire 名（与主装配 `resolution.model_name`
+    /// 同源）——调用方直接消费返回的名字，不得把入参别名原样当模型名上行
+    /// wire（带厂商前缀的别名会被对端拒识，BUG-20261130-003 实录）。
     fn reload_provider(
         &self,
         model: &str,
         patch_alias: Option<&str>,
-    ) -> Result<Arc<dyn LlmProvider>, String>;
+    ) -> Result<(Arc<dyn LlmProvider>, String), String>;
 }
 
 impl AgentLoop {

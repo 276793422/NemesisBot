@@ -731,13 +731,26 @@ impl FeishuChannel {
                                     match msg {
                                         Some(Ok(Message::Text(text))) => {
                                             // Handle text-based event messages
-                                            if let Ok(event_json) = serde_json::from_str::<serde_json::Value>(&text) {
-                                                Self::parse_and_publish_event(
-                                                    &event_json,
-                                                    &bus_sender,
-                                                    &allow_from,
-                                                    &event_dedup,
-                                                );
+                                            match serde_json::from_str::<serde_json::Value>(&text) {
+                                                Ok(event_json) => {
+                                                    Self::parse_and_publish_event(
+                                                        &event_json,
+                                                        &bus_sender,
+                                                        &allow_from,
+                                                        &event_dedup,
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    // 解析失败诚实告警（BUG-20261130-085）：ws 文本帧
+                                                    // 已送达、JSON 解析失败零信号静默丢事件——
+                                                    // BUG-20261125-033 静默吞家族残留位点（该轮
+                                                    // 横向排查 grep 只扫 .json() 形态，未覆盖 ws
+                                                    // 帧 from_str 位点）。传输层正常，不触发重连。
+                                                    warn!(
+                                                        error = %e,
+                                                        "[FeishuChannel] ws text frame parse failed, event lost"
+                                                    );
+                                                }
                                             }
                                         }
                                         Some(Ok(Message::Binary(data))) => {

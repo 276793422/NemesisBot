@@ -67,7 +67,7 @@ pub enum ModelAction {
     /// Show default model
     Default,
     /// Set the capability tier for a model (auto/mini/normal/big).
-    /// Overrides auto-detection — "user knows best".
+    /// mini/normal/big 采信；auto = 默认 big 档（2026-11-28 检测退役）。
     SetTier {
         /// Model name (alias or vendor/model)
         name: String,
@@ -75,14 +75,14 @@ pub enum ModelAction {
         tier: String,
     },
     /// Set the parameter size for a model (e.g. 30B, 70B, 120B).
-    /// Refines auto tier detection when the alias is opaque.
+    /// Display metadata only (2026-11-28 tier detection retired; downgrade via set-tier).
     SetSize {
         name: String,
         /// Size with optional B suffix, e.g. "30B", "9b", "120"
         size: String,
     },
     /// Set the real model name (for opaque aliases like "astron-code-latest").
-    /// Refines auto tier detection.
+    /// Display metadata only (2026-11-28 tier detection retired).
     SetRealName {
         name: String,
         /// Real model name, e.g. "Qwen3-30B-A3B"
@@ -422,9 +422,10 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
                 );
             }
 
-            // a (small-model-tool-robustness): tag with an auto-detect
-            // tier. Resolved at runtime from the model name (and any real_name /
-            // model_size_b the user adds later). Override with `model set-tier`.
+            // a (small-model-tool-robustness): tag with the default tier.
+            // 2026-11-28 检测退役：auto 在运行时统一直落 big（名字/
+            // real_name/model_size_b 不再参与解析）；小模型显式降档走
+            // `model set-tier`。
             // F-I：只对**新增**条目写 auto——重复 add 由下方合并保留旧 tier。
             if !already_exists {
                 entry["model_tier"] = serde_json::Value::String("auto".to_string());
@@ -521,23 +522,12 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
             }
 
             println!("Model added: {}", model);
-            // a: print the auto-detected capability tier (advisory).
-            {
-                let hint = nemesis_types::capability::TierHint {
-                    full_model: Some(model.clone()),
-                    real_name: None,
-                    size_b: None,
-                };
-                let resolved = nemesis_types::capability::detect_tier(&hint);
-                if resolved == nemesis_types::capability::ModelTier::Big {
-                    println!(
-                        "  → 能力档位：big（全量工具）。若此模型实际是小模型（如 30B 左右），建议：nemesisbot model set-tier {} mini",
-                        model_name_alias
-                    );
-                } else {
-                    println!("  → 能力档位：{}（自动检测）", resolved);
-                }
-            }
+            // 档位提示（2026-11-28 检测退役）：auto/缺席统一直落 big，
+            // 不再按名字猜测——小模型显式降档。
+            println!(
+                "  → 能力档位：big（默认档，全量工具）。小模型请显式降档：nemesisbot model set-tier {} mini|normal",
+                model_name_alias
+            );
             if default {
                 println!("Set as default model.");
             } else {
@@ -843,7 +833,7 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
                 || model_list.iter().any(|m| {
                     let full_model = m.get("model").and_then(|v| v.as_str()).unwrap_or("");
                     let alias = m.get("model_name").and_then(|v| v.as_str()).unwrap_or("");
-                    (full_model == name || full_model.ends_with(&format!("/{}", name)))
+                    entry_ref_matches(full_model, alias, &name)
                         && (full_model == default_model || alias == default_model)
                 });
 
@@ -876,7 +866,8 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
             {
                 arr.retain(|m| {
                     let model = m.get("model").and_then(|v| v.as_str()).unwrap_or("");
-                    if model == name || model.ends_with(&format!("/{}", name)) {
+                    let alias = m.get("model_name").and_then(|v| v.as_str()).unwrap_or("");
+                    if entry_ref_matches(model, alias, &name) {
                         found = true;
                         false
                     } else {
@@ -999,15 +990,13 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
                     anyhow::anyhow!("Invalid size '{}'. Examples: 30B, 9b, 70, 120B", size)
                 })?;
             // BUG-20261114-055：0 非法（与 Dashboard 同字段写入面
-            // models.rs attribute 编辑器 "must be > 0" 同规则）——写 0 会被
-            // auto 检测钉死 Mini（0..=39 桶，13 工具）。清除尺寸语义走
-            // 显式 `model set-tier`，不借 0。
+            // models.rs attribute 编辑器 "must be > 0" 同规则）。清除档位
+            // 语义走显式 `model set-tier`，不借 0。
             if size_b == 0 {
                 anyhow::bail!("Invalid size '0': model_size_b must be > 0.");
             }
             let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
             let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
-            let resolved = nemesis_types::capability::tier_from_size_b(size_b);
             let updated = update_model_entry(&mut cfg, &name, |e| {
                 e["model_size_b"] = serde_json::Value::Number(size_b.into());
             });
@@ -1015,8 +1004,8 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
                 // 统一原子写入。
                 write_config_atomic(&cfg_path, &cfg)?;
                 println!(
-                    "✓ {} → model_size_b={} (auto 检测将解析为 tier={})",
-                    name, size_b, resolved
+                    "✓ {} → model_size_b={}（展示元数据；2026-11-28 检测退役后档位解析不再使用参数量，降档用 model set-tier）",
+                    name, size_b
                 );
             } else {
                 anyhow::bail!("Model not found: {}", name);
@@ -1034,19 +1023,12 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
             let updated = update_model_entry(&mut cfg, &name, |e| {
                 e["real_name"] = serde_json::Value::String(real_name.clone());
             });
-            // Show what the auto-detection resolves to now.
-            let hint = nemesis_types::capability::TierHint {
-                full_model: None,
-                real_name: Some(real_name.clone()),
-                size_b: None,
-            };
-            let resolved = nemesis_types::capability::detect_tier(&hint);
             if updated {
                 // 统一原子写入。
                 write_config_atomic(&cfg_path, &cfg)?;
                 println!(
-                    "✓ {} → real_name=\"{}\" (auto 检测将解析为 tier={})",
-                    name, real_name, resolved
+                    "✓ {} → real_name=\"{}\"（展示元数据；2026-11-28 检测退役后档位解析不再使用名字检测，降档用 model set-tier）",
+                    name, real_name
                 );
             } else {
                 anyhow::bail!("Model not found: {}", name);
@@ -1554,6 +1536,19 @@ fn write_config_atomic(cfg_path: &Path, cfg: &serde_json::Value) -> anyhow::Resu
         .map_err(anyhow::Error::msg)
 }
 
+/// 条目引用匹配谓词（model CLI 单一真相源）：`update_model_entry`
+///（set-tier/set-effort/set-size/set-real-name/set-stream/set-compact-context）
+/// 与 `Remove` 的 retain 共用。层序：精确 model（模型串）→ 精确 model_name
+///（显示别名）→ 尾段软匹配（`vendor/<name>` 形态；name 含 `/` 时退化为
+/// model 后缀命中）。与 WSAPI models.* 的 entry_index_by_ref / resolver
+/// 匹配层序同语义（首条优先由调用方迭代序保证）。
+/// 2026-11-27 模型串回退匹配批：Remove 此前缺别名层——`model remove <别名>`
+///（`model list` 展示的主身份）恒报 Model not found，与 WSAPI models.* 只认
+/// 别名的缺陷同族镜像。
+fn entry_ref_matches(full: &str, alias: &str, name: &str) -> bool {
+    full == name || alias == name || full.ends_with(&format!("/{name}"))
+}
+
 fn update_model_entry<F>(cfg: &mut serde_json::Value, name: &str, f: F) -> bool
 where
     F: FnOnce(&mut serde_json::Value),
@@ -1573,7 +1568,7 @@ where
         }
         let full = m.get("model").and_then(|v| v.as_str()).unwrap_or("");
         let alias = m.get("model_name").and_then(|v| v.as_str()).unwrap_or("");
-        if full == name || alias == name || full.ends_with(&format!("/{}", name)) {
+        if entry_ref_matches(full, alias, name) {
             f(m);
             return true;
         }

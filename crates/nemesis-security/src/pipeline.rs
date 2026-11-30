@@ -1220,7 +1220,17 @@ impl SecurityPlugin {
                 // 路径 token 与脚本本体都拦不住；BUG-20261029-171/20261102-310
                 // 同族漂移在扫描面第三次复发）。old_text 类比：无「待删除键」
                 // 在此不适用——script 是唯一待执行载荷。
-                for content_key in &["content", "data", "body", "html", "new_text", "script"] {
+                // BUG-20261127-044：command 在列——exec 族（shell.rs/
+                // async_shell.rs schema required 键都是 command）与 cron/
+                // background_start 的待执行载荷是顶层 command 键，缺键 = 命令
+                // 本体完全绕过病毒扫描（run_script 的 script 拦得住、exec 的
+                // command 拦不住）；零路径 token 的内联载荷形态连
+                // extract_paths 路径臂都不进。cron 臂先例：scan_tool_invocation
+                // 的 cron 分支本来就内容扫 command。pre-exec 启发式扫描
+                // （本文件上方）只强制审批不拦，不构成替代。
+                for content_key in &[
+                    "content", "data", "body", "html", "new_text", "script", "command",
+                ] {
                     if let Some(content) = args.get(*content_key).and_then(|v| v.as_str())
                         && !content.is_empty()
                     {
@@ -1485,9 +1495,19 @@ impl SecurityPlugin {
     /// 补上该盲区（详见 `shell_bleed` 模块头）。`args_json` = 工具调用完整
     /// 参数（取 `command` 与基目录字段：`cwd`，exec_async 用
     /// `working_dir`，后者作缺位回退）；无 command = `None`。
+    ///
+    /// `default_base` = 执行端缺省工作目录（BUG-20261127-040）：exec 族
+    /// 工具 execute 端 args 无 `cwd`/`working_dir` 时锚 **workspace root**
+    /// （`ExecTool`/`ExecAsyncTool`/`BackgroundStartTool` 三处
+    /// `.unwrap_or(&self.workspace)` 同源），调用方（tool_dispatch）必须传
+    /// 同一落点——旧实现缺位回退**进程 CWD**，gateway CWD ≠ 工作区 →
+    /// 相对路径脚本 metadata 在 CWD 下找不到 → skipped「不可访问」→ 内容
+    /// 零扫描，而脚本实际在 workspace 下执行（扫描面与执行面不同源的
+    /// 系统性漏扫）。不再内置 CWD 回退。
     pub fn pre_exec_script_scan(
         &self,
         args_json: &str,
+        default_base: &std::path::Path,
     ) -> Option<crate::shell_bleed::ScriptScanOutcome> {
         let args: serde_json::Value = serde_json::from_str(args_json).ok()?;
         let command = args.get("command")?.as_str()?;
@@ -1496,9 +1516,7 @@ impl SecurityPlugin {
             .or_else(|| args.get("working_dir"))
             .and_then(|c| c.as_str())
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
-            });
+            .unwrap_or_else(|| default_base.to_path_buf());
         Some(crate::shell_bleed::scan_scripts_for_exec(
             command,
             &base,

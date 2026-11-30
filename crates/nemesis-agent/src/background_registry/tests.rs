@@ -574,6 +574,50 @@ fn process_alive(pid: u32) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// kill_all：进程退出前批量收尾（BUG-20261130-092）
+// ---------------------------------------------------------------------------
+
+/// 空注册表：0 收割、不空等。
+#[tokio::test]
+async fn kill_all_empty_registry_returns_zero() {
+    let reg = BackgroundProcessRegistry::new();
+    assert_eq!(reg.kill_all().await, 0);
+}
+
+/// 两个在跑 + 一个已完成：kill_all 只收割在跑两个（诚实计数），pid 死透。
+#[tokio::test]
+async fn kill_all_reaps_running_jobs_honest_count() {
+    let _serial = TEST_LOCK.lock().await;
+    let reg = Arc::new(BackgroundProcessRegistry::new());
+    let s1 = reg.start(long_cmd(), "/", false).await.unwrap();
+    let s2 = reg.start(long_cmd(), "/", false).await.unwrap();
+    let done = reg
+        .start("echo kill_all_baseline_b4", "/", false)
+        .await
+        .unwrap();
+    wait_done(&reg, done["job_id"].as_u64().unwrap(), 15).await;
+
+    let reaped = reg.kill_all().await;
+    assert_eq!(reaped, 2, "exactly the 2 running jobs should be reaped");
+
+    // 终态已记 → 子进程已退；Child handle 随监督任务返回 drop 后
+    // pid 从进程表消失（同 drop 测试的收尸余量）。
+    sleep(Duration::from_millis(300)).await;
+    let p1 = s1["pid"].as_u64().unwrap() as u32;
+    let p2 = s2["pid"].as_u64().unwrap() as u32;
+    assert!(
+        !process_alive(p1),
+        "pid {} should be dead after kill_all",
+        p1
+    );
+    assert!(
+        !process_alive(p2),
+        "pid {} should be dead after kill_all",
+        p2
+    );
+}
+
+// ---------------------------------------------------------------------------
 // 停止阶梯：优雅停 → 宽限窗 → 强杀升级
 // ---------------------------------------------------------------------------
 

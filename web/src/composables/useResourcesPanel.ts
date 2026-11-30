@@ -19,8 +19,9 @@ export const RESOURCES_PANEL_CTL: InjectionKey<ResourcesPanelCtl> = Symbol('reso
 
 /** 资源窗并排形态下限 = ChatPanel 上限 944（含滚动条余量）+ 面板最小 340。 */
 export const RESOURCES_OPEN_AT = 1284
-/** 滞后带下缘（低于 OPEN_AT 一截——拖动穿越阈值时不在临界点反复翻转）。 */
-export const RESOURCES_CLOSE_AT = 1180
+/** 滞后带下缘（低于 OPEN_AT 一截——拖动穿越阈值时不在临界点反复翻转；
+ * 仅本文件 resolveResourcesWide 消费，2026-11-30 撤导出）。 */
+const RESOURCES_CLOSE_AT = 1180
 
 /**
  * 资源窗宽/窄判定（滞后带纯函数）。

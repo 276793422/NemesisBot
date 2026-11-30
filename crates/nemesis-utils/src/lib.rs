@@ -4,6 +4,10 @@
 //! message splitting, HTTP retry, skill parsing, zip handling.
 
 pub mod env_sanitize;
+// SEC-001 引导态凭据判定（BUG-20261130-093 自 nemesisbot/src/common.rs
+// 下沉）：引导值集合 = {空, 已知常量}——原 crate 被 web/channels 依赖方向
+// 挡住，WS 升级 drive-by 闸需要跨 crate 判同一引导集，单源下沉。
+pub mod bootstrap;
 // env 布尔旗标宽容解析（BUG-20261122-027）：项目宽容布尔惯例单一真相源
 // （true/t/1/yes/on | false/f/0/no/off，大小写不敏感）——config env 覆盖层、
 // v4 验签 strict 旗标、desktop child headless 旗标同源消费；程序内部协议
@@ -90,6 +94,11 @@ pub mod workpool;
 #[cfg(feature = "sqlite-preflight")]
 pub mod sqlite_preflight;
 pub mod string_utils;
+// WS 升级 Origin 闸（BUG-20261130-093 CSWSH/drive-by 防护）：浏览器对
+// WS 握手不执行 CORS，引导凭据态下 Origin 校验是唯一浏览器侧访问控制。
+// bootstrap_driveby_allowed = 引导态判定 × origin/host 同源判定的策略
+// 单一真相源（nemesis-web 三升级面 + nemesis-channels websocket 四处共用）。
+pub mod ws_origin;
 // RFC 3339 时间戳跨偏移安全比较（BUG-20261123-016）：字典序只在同写者
 // 同偏移同精度下成立——本地 `+08:00` 形态写入 × 外部 `Z` 形态输入混用时
 // 时间窗过滤/最新值选取静默错序。forge monitor D1/D3 先例语义晋升共享：

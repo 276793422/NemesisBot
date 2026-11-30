@@ -16,7 +16,7 @@ use anyhow::Result;
 use nemesis_sysint::content::{PATH_MARKER_BEGIN, PATH_MARKER_END};
 use nemesis_sysint::linux::{
     append_path_snippet_at, cert_remove_file_at, cert_write_file_at, install_symlink,
-    write_desktop_entry_at, write_unit_at,
+    local_bin_path, write_desktop_entry_at, write_unit_at,
 };
 use nemesis_sysint::{RegisterRequest, unregister};
 
@@ -47,6 +47,28 @@ impl Drop for EnvGuard {
     fn drop(&mut self) {
         for (n, v) in &self.saved {
             unsafe { std::env::set_var(n, v) };
+        }
+    }
+}
+
+/// PATH 净室守卫（存旧值，Drop 恢复）——把进程 PATH 与宿主环境解耦，
+/// 供验证与运行时 PATH 无关的文件层契约使用。
+struct PathGuard(Option<String>);
+
+impl PathGuard {
+    fn set_to(value: &str) -> Self {
+        let saved = std::env::var("PATH").ok();
+        // 与 EnvGuard 同款：edition 2024 set_var unsafe，ENV_LOCK 串行兜底。
+        unsafe { std::env::set_var("PATH", value) };
+        Self(saved)
+    }
+}
+
+impl Drop for PathGuard {
+    fn drop(&mut self) {
+        match &self.0 {
+            Some(v) => unsafe { std::env::set_var("PATH", v) },
+            None => unsafe { std::env::remove_var("PATH") },
         }
     }
 }
@@ -113,9 +135,17 @@ fn desktop_entry_and_unit_files_written() -> Result<()> {
 
 #[test]
 fn path_snippet_append_is_idempotent() -> Result<()> {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir()?;
     let profile = tmp.path().join(".profile");
     std::fs::write(&profile, "# user's own shell config\nexport EDITOR=vim\n")?;
+
+    // BUG-20261129-027：019 契约「进程 PATH 已含 ~/.local/bin = 不追加」
+    // 在 GitHub 托管 runner 上恒命中（镜像预装该目录进 PATH），首次追加
+    // 恒 false——zoo 盒无此环境故本地绿 CI 红。文件层幂等契约与进程
+    // 环境无关，净室化 PATH 隔离宿主差异；运行时跳过分支由
+    // path_snippet_skip_when_path_env_has_dir 单独钉住。
+    let _path = PathGuard::set_to("/usr/bin:/bin");
 
     // 首次追加 = true；哨兵块 + 保留用户原有内容。
     assert!(append_path_snippet_at(&profile)?, "首次应追加");
@@ -130,6 +160,34 @@ fn path_snippet_append_is_idempotent() -> Result<()> {
         body2.matches(".local/bin").count(),
         body.matches(".local/bin").count(),
         "重复注册不得叠加 PATH 块"
+    );
+    Ok(())
+}
+
+/// 019 运行时契约钉（BUG-20261129-027 红现场固化）：profile 无哨兵、
+/// 进程 PATH 已精确含 ~/.local/bin 目录 → 跳过追加（Ok(false)）且不落
+/// 哨兵块。GitHub 托管 runner 镜像即此环境——把「意外假红」转正为
+/// 显式预期。
+#[test]
+fn path_snippet_skip_when_path_env_has_dir() -> Result<()> {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir()?;
+    let profile = tmp.path().join(".profile");
+    std::fs::write(&profile, "export EDITOR=vim\n")?;
+
+    let bin = local_bin_path()?; // $HOME/.local/bin/nemesisbot
+    let dir = std::path::Path::new(&bin)
+        .parent()
+        .expect("local_bin_path 必有父目录")
+        .to_string_lossy()
+        .to_string();
+    let _path = PathGuard::set_to(&dir);
+
+    assert!(!append_path_snippet_at(&profile)?, "PATH 已含目录应跳过");
+    let body = std::fs::read_to_string(&profile)?;
+    assert!(
+        !body.contains("NemesisBot integration PATH"),
+        "跳过时不得落哨兵块: {body}"
     );
     Ok(())
 }

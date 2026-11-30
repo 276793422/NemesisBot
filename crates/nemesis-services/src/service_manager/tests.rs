@@ -457,6 +457,88 @@ fn test_active_service_count_after_basic_and_shutdown() {
     assert_eq!(mgr.active_service_count(), 0);
 }
 
+// --- BUG-20261129-022 回归锁：bot 条目旗标化 add/done 配对 ---
+
+/// 构造带合法 config 的 ServiceManager（bot 可真实 start/stop 的夹具）。
+fn manager_with_valid_bot_config() -> (tempfile::TempDir, ServiceManager) {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let config_content = serde_json::json!({
+        "models": [
+            { "model": "test/1.0", "api_key": "test-key", "base_url": "", "is_default": true }
+        ]
+    });
+    std::fs::write(
+        &config_path,
+        serde_json::to_string(&config_content).unwrap(),
+    )
+    .unwrap();
+
+    let mgr = ServiceManager::with_config(BotServiceConfig {
+        config_path,
+        workspace: dir.path().to_path_buf(),
+        ..BotServiceConfig::default()
+    });
+    (dir, mgr)
+}
+
+#[test]
+fn test_shutdown_releases_bot_wait_group_entry() {
+    // BUG-20261129-022：shutdown() 直调 bot_service.stop() 绕过 stop_bot()，
+    // start_bot 加入的 wait_group 条目旧代码永不归还 → count 恒 >0 →
+    // wait_for_services() 永远超时（违反其文档承诺）。旗标化后必须归零。
+    let (_dir, mgr) = manager_with_valid_bot_config();
+    mgr.start_basic_services().unwrap();
+    mgr.start_bot().unwrap();
+    assert_eq!(mgr.active_service_count(), 2);
+
+    mgr.shutdown();
+    assert_eq!(
+        mgr.active_service_count(),
+        0,
+        "shutdown 必须归还 bot 条目 + basic 条目，count 归零"
+    );
+}
+
+#[tokio::test]
+async fn test_shutdown_after_start_bot_wait_for_services_returns_true() {
+    // 文档承诺「waiting until all background services have finished」——
+    // 修复后 shutdown → count 0 → wait_for_services 必须快速返回 true
+    //（旧代码此处恒超时假失败）。
+    let (_dir, mgr) = manager_with_valid_bot_config();
+    mgr.start_basic_services().unwrap();
+    mgr.start_bot().unwrap();
+    mgr.shutdown();
+
+    let ok = mgr
+        .wait_for_services(std::time::Duration::from_secs(2))
+        .await;
+    assert!(
+        ok,
+        "shutdown 后 wait_for_services 必须立即返回 true（count 已归零）"
+    );
+}
+
+#[test]
+fn test_stop_bot_without_start_bot_keeps_wait_group() {
+    // 直接经 get_bot_service() 启动（绕过 start_bot，wait_group 无 bot
+    // 条目）→ stop_bot 成功但不得吃掉 basic 条目（旧代码无条件 done()）。
+    let (_dir, mgr) = manager_with_valid_bot_config();
+    mgr.start_basic_services().unwrap();
+    mgr.get_bot_service().start().unwrap();
+    assert_eq!(mgr.active_service_count(), 1);
+
+    mgr.stop_bot().unwrap();
+    assert_eq!(
+        mgr.active_service_count(),
+        1,
+        "无 bot 条目时 stop_bot 不得误吃 basic 条目"
+    );
+
+    mgr.shutdown();
+    assert_eq!(mgr.active_service_count(), 0);
+}
+
 // --- Multiple shutdown subscribers ---
 
 #[test]

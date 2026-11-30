@@ -106,8 +106,20 @@ fn parse_budget_partial(data: &serde_json::Value) -> Result<Option<PartialBudget
         .map_err(|e| format!("budget schema invalid: {e}"))
 }
 
+/// spent 视图（BUG-20261129-032）：墙钟已耗**现算**（旧
+/// `spent.wall_clock_secs` 字段零写入点恒 0 谎报，已删；换算单一真相源
+/// `nemesis_loop::wall_clock_elapsed_secs`），JSON 形态保持三键（turns /
+/// tokens / wall_clock_secs）前端零改动。
+fn spent_view(st: &LoopState, now_ms: i64) -> serde_json::Value {
+    serde_json::json!({
+        "turns": st.spent.turns,
+        "tokens": st.spent.tokens,
+        "wall_clock_secs": nemesis_loop::wall_clock_elapsed_secs(st.started_at_ms, now_ms),
+    })
+}
+
 /// 摘要视图（list 行）。
-fn summary_view(st: &LoopState) -> serde_json::Value {
+fn summary_view(st: &LoopState, now_ms: i64) -> serde_json::Value {
     serde_json::json!({
         "id": st.id,
         "goal": st.goal,
@@ -116,7 +128,7 @@ fn summary_view(st: &LoopState) -> serde_json::Value {
         "next_wake": st.next_wake_ms.map(nemesis_loop::format_wake_time),
         "cron": st.cron,
         "budget": st.budget,
-        "spent": st.spent,
+        "spent": spent_view(st, now_ms),
         "progress_count": st.progress_log.len(),
         "finish_summary": st.finish_summary,
     })
@@ -144,8 +156,9 @@ impl ModuleHandler for LoopsHandler {
         match cmd {
             "list" => {
                 let all = list_loops(&dir);
+                let now = now_ms();
                 Ok(Some(serde_json::json!({
-                    "loops": all.iter().map(summary_view).collect::<Vec<_>>(),
+                    "loops": all.iter().map(|st| summary_view(st, now)).collect::<Vec<_>>(),
                     "total": all.len(),
                 })))
             }
@@ -169,7 +182,7 @@ impl ModuleHandler for LoopsHandler {
                     "next_wake": st.next_wake_ms.map(nemesis_loop::format_wake_time),
                     "cron": st.cron,
                     "budget": st.budget,
-                    "spent": st.spent,
+                    "spent": spent_view(&st, now_ms()),
                     "started_at": nemesis_loop::format_wake_time(st.started_at_ms),
                     "finish_summary": st.finish_summary,
                 })))
@@ -182,6 +195,14 @@ impl ModuleHandler for LoopsHandler {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or("missing goal")?;
+                // 超长 loud 拒绝（BUG-20261128-012）：人写的内容不静默截断
+                // （截断=篡改意志）；状态面容量由 nemesis-loop 文本闸兜底。
+                if goal.chars().count() > nemesis_loop::MAX_TEXT_CHARS {
+                    return Err(format!(
+                        "goal 超长（>{} 字符），请精简后再创建",
+                        nemesis_loop::MAX_TEXT_CHARS
+                    ));
+                }
                 let session_key = resolve_session_key(&data)?;
                 // 在场校验：不绑死会话（sessions.create 产 meta sidecar，
                 // 未发言会话也算在场——session_occupied 双形态判定）。
@@ -258,6 +279,15 @@ impl ModuleHandler for LoopsHandler {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(String::from);
+                // 超长 loud 拒绝（BUG-20261128-012）：同 create，锁外预检段。
+                if let Some(g) = &new_goal
+                    && g.chars().count() > nemesis_loop::MAX_TEXT_CHARS
+                {
+                    return Err(format!(
+                        "goal 超长（>{} 字符），请精简后再更新",
+                        nemesis_loop::MAX_TEXT_CHARS
+                    ));
+                }
                 let new_budget = parse_budget_partial(&data)?;
                 let ts = now_ms();
                 let st = update_loop(&dir, id, |st| {

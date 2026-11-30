@@ -1393,3 +1393,45 @@ fn not_sent_marker_prefix_is_dispatch_rejected_sibling() {
         &marked
     ));
 }
+
+#[cfg(feature = "plugins-wasm")]
+#[test]
+fn plugin_step_outcome_errors_never_carry_not_sent_marker() {
+    // BUG-20261130-080 语义锁：guest 自报出参四态（failed/running/skipped/
+    // malformed）的错误**一律不带** NOT_SENT_MARKER——「确定未发出」断言只
+    // 允许 plugin 路由层投递前失败（invoke_plugin 的 map_err 臂）。skipped
+    // 曾误带标记 → 归「未发出」分支跳过即时对账（已建成条目延迟到重试才被
+    // pr_pending 对账收敛）；修复后四态统一走「可能已送达」对账保守分支。
+    let cases = vec![
+        (
+            "skipped",
+            crate::flow_proto::PluginOutcome::Skipped(json!({})),
+        ),
+        ("running", crate::flow_proto::PluginOutcome::Running),
+        (
+            "failed",
+            crate::flow_proto::PluginOutcome::Failed("boom".to_string()),
+        ),
+        (
+            "malformed",
+            crate::flow_proto::PluginOutcome::Malformed("bad".to_string()),
+        ),
+    ];
+    for (name, outcome) in cases {
+        let err = map_plugin_step_outcome("demo", "create_pr", outcome).unwrap_err();
+        assert!(
+            !err.starts_with(NOT_SENT_MARKER),
+            "guest 自报 {name} 错误不得带「未发出」标记（不可断言零副作用）: {err}"
+        );
+    }
+    // 对照组：Done 正常直出；路由层投递失败（真未发出）才允许带标记。
+    let ok = map_plugin_step_outcome(
+        "demo",
+        "create_pr",
+        crate::flow_proto::PluginOutcome::Done(json!({"id": 1})),
+    )
+    .unwrap();
+    assert_eq!(ok, r#"{"id":1}"#);
+    let routed = format!("{NOT_SENT_MARKER} plugin:demo:create_pr 投递失败: e");
+    assert!(routed.starts_with(NOT_SENT_MARKER));
+}

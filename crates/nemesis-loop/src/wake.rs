@@ -4,7 +4,7 @@
 //! （Wake / Park / None）。宿主（gateway 驱动器）消费返回值执行注入与
 //! 落盘——本模块零 IO，全可单测。
 
-use crate::state::{LoopState, LoopStatus};
+use crate::state::{cap_text, wall_clock_elapsed_secs, LoopState, LoopStatus};
 
 /// 唤醒消息标记（注入内容前缀——脚本模型/测试按此识别唤醒轮）。
 pub const WAKE_MARKER: &str = "[循环:";
@@ -17,11 +17,10 @@ pub fn budget_exhausted(st: &LoopState, now_ms: i64) -> Option<&'static str> {
     if b.max_turns_total > 0 && st.spent.turns >= b.max_turns_total {
         return Some("max_turns_total");
     }
-    if b.wall_clock_budget_secs > 0 {
-        let elapsed = ((now_ms - st.started_at_ms).max(0) / 1000) as u64;
-        if elapsed >= b.wall_clock_budget_secs {
-            return Some("wall_clock_budget_secs");
-        }
+    if b.wall_clock_budget_secs > 0
+        && wall_clock_elapsed_secs(st.started_at_ms, now_ms) >= b.wall_clock_budget_secs
+    {
+        return Some("wall_clock_budget_secs");
     }
     if b.max_tokens > 0 && st.spent.tokens >= b.max_tokens {
         return Some("max_tokens");
@@ -142,15 +141,23 @@ pub fn sweep_loop(st: &mut LoopState, now_ms: i64, estop: bool) -> Option<SweepO
 }
 
 /// 组装唤醒注入消息（计划钦定文案骨架：目标 + 进度尾部 + 自主决策提示）。
+///
+/// 消费侧封顶（BUG-20261128-012 存量兜底）：入口闸落地前已落盘的超长
+/// goal/进度条目，注入会话（LLM 上下文）前同样封顶——消费点防线不依赖
+/// 写入点纪律。
 fn wake_message(st: &LoopState, _now_ms: i64) -> String {
-    let mut msg = format!("{WAKE_MARKER}{}] 继续你的目标：{}\n\n", st.id, st.goal);
+    let mut msg = format!(
+        "{WAKE_MARKER}{}] 继续你的目标：{}\n\n",
+        st.id,
+        cap_text(&st.goal)
+    );
     let tail = st.progress_tail(PROGRESS_TAKE);
     if tail.is_empty() {
         msg.push_str("（尚无进度记录）\n\n");
     } else {
         msg.push_str("进度尾部：\n");
         for e in tail {
-            msg.push_str(&format!("- {}\n", e.text));
+            msg.push_str(&format!("- {}\n", cap_text(&e.text)));
         }
         msg.push('\n');
     }

@@ -470,6 +470,10 @@ pub(crate) async fn init_services(
     if let Err(e) = channel_manager.start_all().await {
         warn!("[Gateway] ChannelManager start_all note: {} (non-fatal)", e);
     }
+    // Step 24 停机臂取数槽（BUG-20261128-033）：把通道管理器句柄移交
+    // run_runtime 的 teardown——同步有界等待通道收尾（svc_mgr.shutdown()
+    // 链路的 adapter stop 是 fire-and-forget，不能作为唯一停机通路）。
+    super::runtime::register_teardown_channel_manager(channel_manager.clone());
 
     // Step 15: Print agent startup info
     print_agent_startup_info(&home, initial_tool_count);
@@ -487,7 +491,12 @@ pub(crate) async fn init_services(
         let event_hub = web_server.event_hub().clone();
         nemesis_logger::set_global_log_callback(move |ev: nemesis_logger::SseLogEvent| {
             let data = serde_json::json!({
-                "seq": ev.seq,
+                // BUG-20261129-039: seq ≈ boot_ms<<20（1.9e18）远超 JS
+                // Number.MAX_SAFE_INTEGER（2^53）——数字形态经浏览器
+                // JSON.parse 碰撞（该量级 double ulp=256），EventStream 的
+                // seq 去重会把 ~255/256 的 live 事件当「重复」静默丢弃。
+                // 以精确十进制字符串过线。
+                "seq": ev.seq.to_string(),
                 "level": ev.level,
                 "timestamp": ev.timestamp,
                 "component": ev.component,

@@ -534,64 +534,78 @@ impl QQChannel {
                                     match msg {
                                         Some(Ok(Message::Text(text))) => {
                                             // Parse QQ dispatch event
-                                            if let Ok(event) = serde_json::from_str::<QqDispatchEvent>(&text) {
-                                                let event_type = event.t.as_deref().unwrap_or("");
+                                            match serde_json::from_str::<QqDispatchEvent>(&text) {
+                                                Ok(event) => {
+                                                    let event_type = event.t.as_deref().unwrap_or("");
 
-                                                match event_type {
-                                                    "READY" => {
-                                                        info!("[QQChannel] bot READY event received");
-                                                    }
-                                                    "RESUMED" => {
-                                                        info!("[QQChannel] bot RESUMED event received");
-                                                    }
-                                                    "HEARTBEAT_ACK" => {
-                                                        debug!("[QQChannel] bot heartbeat ACK");
-                                                    }
-                                                    "C2C_MESSAGE_CREATE" => {
-                                                        if let Some(data) = &event.d {
-                                                            // 去重接线（BUG-20261125-032）：
-                                                            // RESUMED 重放同一 msg_id 在此拦截
-                                                            let msg_id = data
-                                                                .get("id")
-                                                                .and_then(|v| v.as_str())
-                                                                .unwrap_or("");
-                                                            if Self::should_dispatch(
-                                                                &processed_ids,
-                                                                msg_id,
-                                                            ) {
-                                                                Self::handle_c2c_message(
-                                                                    data,
-                                                                    &bus_sender,
-                                                                    &allow_from,
-                                                                );
-                                                            } else {
-                                                                debug!(msg_id = %msg_id, "[QQChannel] duplicate C2C message dropped");
+                                                    match event_type {
+                                                        "READY" => {
+                                                            info!("[QQChannel] bot READY event received");
+                                                        }
+                                                        "RESUMED" => {
+                                                            info!("[QQChannel] bot RESUMED event received");
+                                                        }
+                                                        "HEARTBEAT_ACK" => {
+                                                            debug!("[QQChannel] bot heartbeat ACK");
+                                                        }
+                                                        "C2C_MESSAGE_CREATE" => {
+                                                            if let Some(data) = &event.d {
+                                                                // 去重接线（BUG-20261125-032）：
+                                                                // RESUMED 重放同一 msg_id 在此拦截
+                                                                let msg_id = data
+                                                                    .get("id")
+                                                                    .and_then(|v| v.as_str())
+                                                                    .unwrap_or("");
+                                                                if Self::should_dispatch(
+                                                                    &processed_ids,
+                                                                    msg_id,
+                                                                ) {
+                                                                    Self::handle_c2c_message(
+                                                                        data,
+                                                                        &bus_sender,
+                                                                        &allow_from,
+                                                                    );
+                                                                } else {
+                                                                    debug!(msg_id = %msg_id, "[QQChannel] duplicate C2C message dropped");
+                                                                }
                                                             }
                                                         }
-                                                    }
-                                                    "GROUP_AT_MESSAGE_CREATE" => {
-                                                        if let Some(data) = &event.d {
-                                                            let msg_id = data
-                                                                .get("id")
-                                                                .and_then(|v| v.as_str())
-                                                                .unwrap_or("");
-                                                            if Self::should_dispatch(
-                                                                &processed_ids,
-                                                                msg_id,
-                                                            ) {
-                                                                Self::handle_group_message(
-                                                                    data,
-                                                                    &bus_sender,
-                                                                    &allow_from,
-                                                                );
-                                                            } else {
-                                                                debug!(msg_id = %msg_id, "[QQChannel] duplicate group message dropped");
+                                                        "GROUP_AT_MESSAGE_CREATE" => {
+                                                            if let Some(data) = &event.d {
+                                                                let msg_id = data
+                                                                    .get("id")
+                                                                    .and_then(|v| v.as_str())
+                                                                    .unwrap_or("");
+                                                                if Self::should_dispatch(
+                                                                    &processed_ids,
+                                                                    msg_id,
+                                                                ) {
+                                                                    Self::handle_group_message(
+                                                                        data,
+                                                                        &bus_sender,
+                                                                        &allow_from,
+                                                                    );
+                                                                } else {
+                                                                    debug!(msg_id = %msg_id, "[QQChannel] duplicate group message dropped");
+                                                                }
                                                             }
                                                         }
+                                                        _ => {
+                                                            debug!(event_type = %event_type, "[QQChannel] bot unhandled event");
+                                                        }
                                                     }
-                                                    _ => {
-                                                        debug!(event_type = %event_type, "[QQChannel] bot unhandled event");
-                                                    }
+                                                }
+                                                Err(e) => {
+                                                    // 解析失败诚实告警（BUG-20261130-085）：ws 帧已
+                                                    // 送达、JSON 解析失败零信号静默丢事件——
+                                                    // BUG-20261125-033 静默吞家族残留位点（该轮
+                                                    // 横向排查 grep 只扫 .json() 形态，未覆盖 ws
+                                                    // 帧 from_str 位点）。传输层正常，不计入
+                                                    // 重连/退避逻辑。
+                                                    warn!(
+                                                        error = %e,
+                                                        "[QQChannel] dispatch frame parse failed, event lost"
+                                                    );
                                                 }
                                             }
                                         }

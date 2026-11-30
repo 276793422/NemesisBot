@@ -387,11 +387,17 @@ impl McpClient {
 
     /// Send a JSON-RPC request via the transport and return the response.
     ///
-    /// 会话过期恢复（Streamable HTTP）：server 侧会话已终止（重启/TTL 过期，
-    /// transport 报 session_expired）→ 重置传输 + 重新 initialize 建新会话 +
-    /// 原请求重试一次。恢复逻辑只在本层——握手内部走
-    /// [`Self::send_request_raw`]（无恢复臂），结构上不可能递归；恢复失败 →
-    /// 诚实返回原始会话过期错误（warn 留痕），绝不静默吞。
+    /// 传输级恢复（两臂，同构语义）：
+    /// - 会话过期恢复（Streamable HTTP）：server 侧会话已终止（重启/TTL
+    ///   过期，transport 报 session_expired）→ 重置传输 + 重新 initialize
+    ///   建新会话 + 原请求重试一次。
+    /// - 传输死亡恢复（stdio 族，BUG-20261129-012）：连接已死但 client
+    ///   还活着（transport 自报 `!is_connected`——EOF/写失败/脏帧/写超时
+    ///   四种断链形态）→ 同款恢复链。
+    ///
+    /// 恢复逻辑只在本层——握手内部走 [`Self::send_request_raw`]（无恢复
+    /// 臂），结构上不可能递归；恢复失败 → 诚实返回根因链错误（warn 留痕），
+    /// 绝不静默吞。
     async fn send_request(
         &mut self,
         method: &str,
@@ -435,6 +441,41 @@ impl McpClient {
                 };
                 self.send_request_raw(retry).await
             }
+            // BUG-20261129-012：传输死亡恢复（stdio 族）。子进程崩溃
+            // （stdout EOF）、stdin 写失败（管道破裂）、脏帧断链
+            // （BUG-20261107-012）、写超时断链（BUG-20261105-037）都会让
+            // transport 自报 `!is_connected`——与 session_expired（HTTP 404）
+            // 同类：「连接死了但 client 还活着」。旧实现恢复臂只认
+            // session_expired 形态（恢复纪律挂在单一到达路径上，其余死亡
+            // 形态漏网）：挂载 adapter 共享同一 client，stdio server 崩溃后
+            // 全部工具永久报 "transport is not connected" 直到 gateway 重启。
+            // 恢复纪律以「连接已死」的语义为准，不以「哪种传输报的死」为准。
+            // 恢复 = 重连（stdio：重 spawn 子进程）+ 重握手 + 原请求换新 id
+            // 重试一次；握手走 send_request_raw（无恢复臂），结构上不可能
+            // 递归。失败 → 诚实上抛根因链（warn 留痕），绝不静默吞。
+            Err(ClientError::Transport(e)) if !self.transport.is_connected() => {
+                tracing::warn!(
+                    method = %method,
+                    error = %e,
+                    "[McpClient] transport dead; reconnecting and re-initializing"
+                );
+                if let Err(re) = self.reinitialize().await {
+                    tracing::warn!("[McpClient] transport recovery failed: {re}");
+                    return Err(ClientError::Transport(TransportError::new(
+                        e.code,
+                        format!("{e}; transport recovery also failed: {re}"),
+                    )));
+                }
+                // 重试一次（恢复成功后原请求照常重发）。
+                let id2 = self.alloc_id();
+                let retry = TransportRequest {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: Some(serde_json::Value::Number(id2.into())),
+                    method: method.to_string(),
+                    params,
+                };
+                self.send_request_raw(retry).await
+            }
             Err(e) => Err(e),
         }
     }
@@ -452,13 +493,35 @@ impl McpClient {
         Ok(transport::from_transport_response(&transport_resp))
     }
 
-    /// 会话恢复：重置传输（HttpTransport close 清会话 id + 解析头现查重取），
-    /// 重新 initialize 握手（含 initialized 通知）。仅由 send_request 的
-    /// session_expired 恢复臂调用。
+    /// 会话恢复：重置传输（HttpTransport close 清会话 id + 解析头现查重取；
+    /// StdioTransport close 杀子进程 + 清管道字段，已自报断链时幂等），
+    /// 重新 initialize 握手（含 initialized 通知）。由 send_request 的
+    /// session_expired / 传输死亡两恢复臂调用（BUG-20261129-012）。
     async fn reinitialize(&mut self) -> ClientResult<()> {
         self.transport.close().await?;
         self.initialized = false;
         self.do_initialize().await?;
+        Ok(())
+    }
+
+    /// 确保客户端处于已初始化状态；未初始化时重握手一次（BUG-20261128-027）。
+    ///
+    /// 此前各操作方法直接 `return Err(NotInitialized)`，而唯一的恢复臂住在
+    /// send_request 的 session_expired 分支内——`reinitialize()` 先翻 false
+    /// 再握手，一旦握手失败（服务器持续不可达 / 外层 adapter 超时把
+    /// do_initialize future 中途 drop），后续所有调用永久误报
+    /// "client is not initialized" 直到进程重启：误导性错误掩盖真实根因
+    /// （恢复臂的失败原因已被下一次调用丢弃），HTTP 传输可达（挂载 adapter
+    /// 全生命周期持同一 client，不会重发现重装）。
+    ///
+    /// 闸自愈化：任何 leaving `initialized=false` 的路径收敛为「下次调用
+    /// 重握手一次，失败诚实上抛根因」。与 `do_initialize` 的
+    /// already-initialized 拒绝臂兼容——本助手只在 false 时调用。
+    async fn ensure_initialized(&mut self) -> ClientResult<()> {
+        if !self.initialized {
+            tracing::debug!("[McpClient] not initialized; re-running handshake before operation");
+            self.do_initialize().await?;
+        }
         Ok(())
     }
 
@@ -575,9 +638,7 @@ impl Client for McpClient {
     }
 
     async fn list_tools(&mut self) -> ClientResult<Vec<McpTool>> {
-        if !self.initialized {
-            return Err(ClientError::NotInitialized);
-        }
+        self.ensure_initialized().await?;
         self.list_page("tools/list", "tools").await
     }
 
@@ -586,9 +647,7 @@ impl Client for McpClient {
         name: &str,
         arguments: serde_json::Value,
     ) -> ClientResult<ToolCallResult> {
-        if !self.initialized {
-            return Err(ClientError::NotInitialized);
-        }
+        self.ensure_initialized().await?;
 
         let params = serde_json::json!({
             "name": name,
@@ -614,16 +673,12 @@ impl Client for McpClient {
     }
 
     async fn list_resources(&mut self) -> ClientResult<Vec<Resource>> {
-        if !self.initialized {
-            return Err(ClientError::NotInitialized);
-        }
+        self.ensure_initialized().await?;
         self.list_page("resources/list", "resources").await
     }
 
     async fn read_resource(&mut self, uri: &str) -> ClientResult<ResourceContent> {
-        if !self.initialized {
-            return Err(ClientError::NotInitialized);
-        }
+        self.ensure_initialized().await?;
 
         let params = serde_json::json!({ "uri": uri });
 
@@ -642,6 +697,20 @@ impl Client for McpClient {
             Some(v) => v,
             None => return Ok(ResourceContent::default()),
         };
+        // BUG-20261128-029：多 content 时让丢弃可观测——ResourceContent 是
+        // 单条目形态，异构 contents 无法合并进单条目；此前恒取 contents[0]
+        // 静默丢余下条目，调用方会把「部分内容」当「全部内容」。
+        if result
+            .get("contents")
+            .and_then(|c| c.as_array())
+            .is_some_and(|a| a.len() > 1)
+        {
+            tracing::warn!(
+                uri = %uri,
+                "[McpClient] resources/read returned multiple content entries; \
+                 only the first is returned (ResourceContent holds a single entry)"
+            );
+        }
         let entry = result
             .get("contents")
             .and_then(|c| c.get(0))
@@ -658,9 +727,7 @@ impl Client for McpClient {
     }
 
     async fn list_prompts(&mut self) -> ClientResult<Vec<Prompt>> {
-        if !self.initialized {
-            return Err(ClientError::NotInitialized);
-        }
+        self.ensure_initialized().await?;
         self.list_page("prompts/list", "prompts").await
     }
 
@@ -669,9 +736,7 @@ impl Client for McpClient {
         name: &str,
         arguments: serde_json::Value,
     ) -> ClientResult<PromptResult> {
-        if !self.initialized {
-            return Err(ClientError::NotInitialized);
-        }
+        self.ensure_initialized().await?;
 
         let params = serde_json::json!({
             "name": name,

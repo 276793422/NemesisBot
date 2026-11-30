@@ -150,3 +150,90 @@ fn honest_failure_and_credential_contract_text_is_pinned() {
     assert!(rules.contains("整值引用"), "{rules}");
     assert!(rules.contains("没有 .output 这个字段"), "{rules}");
 }
+
+/// BUG-20261129-006 防漂移：loop 节点的 mode 词表必须与执行器真实词表
+/// （counter/foreach，loop_sub.rs 精确匹配 "foreach"）一致——旧表曾承诺
+/// `counter/list` 且缺 items/item_var，生成器照表写 `mode:"list"` +
+/// items 会静默按 counter 空转（items 不解析、{{item}} 不绑定），零报错。
+/// 词表面与执行器演化的唯一契约就是这张表（render_for_prompt 进
+/// workflow create 工具提示词），漂移即生成质量缺陷。
+#[test]
+fn loop_capability_mode_vocabulary_matches_executor() {
+    let caps = capabilities();
+    let loop_cap = caps
+        .node_types
+        .iter()
+        .find(|n| n.node_type == "loop")
+        .expect("loop capability");
+
+    assert!(
+        loop_cap.config_notes.contains("counter/foreach"),
+        "mode 词表必须是 counter/foreach（执行器真实词表），got: {:?}",
+        loop_cap.config_notes
+    );
+    assert!(
+        !loop_cap.config_notes.contains("counter/list"),
+        "旧词表 counter/list 是与执行器漂移的假契约，不得回流，got: {:?}",
+        loop_cap.config_notes
+    );
+    for key in ["items", "item_var"] {
+        assert!(
+            loop_cap.optional_config.iter().any(|k| k == key),
+            "optional_config 必须列出 {key}（foreach 形态的必需/可选键），got: {:?}",
+            loop_cap.optional_config
+        );
+        assert!(
+            loop_cap.config_notes.contains(key),
+            "config_notes 必须说明 {key} 的语义，got: {:?}",
+            loop_cap.config_notes
+        );
+    }
+}
+
+/// R3298 C2 防漂移：复合节点的输出引用契约必须进能力表——生产执行器
+/// 的真实输出键形态与输入面暗示不同（parallel 输入面要求子节点 id、
+/// 输出面按 branch_N 下标合并，loop 的 per-child 输出不进最终输出）。
+/// 无承诺时作者/生成器照 id 习惯写 {{par.child_id.field}} 运行期解析
+/// 不到、字面量原样进下游（缺陷 15 同族静默形态）。这些文案是生成器
+/// 的第一道防线，删除/改写必须同步本测试。
+#[test]
+fn parallel_and_loop_output_contract_is_pinned() {
+    let caps = capabilities();
+
+    let par = caps
+        .node_types
+        .iter()
+        .find(|n| n.node_type == "parallel")
+        .expect("parallel capability");
+    assert!(
+        par.config_notes.contains("branch_"),
+        "parallel config_notes 必须承诺 branch_N 输出键形态（生产执行器真实形态），got: {:?}",
+        par.config_notes
+    );
+    assert!(
+        par.config_notes
+            .contains("子节点 id 不参与输出键与错误消息")
+            && par.config_notes.contains("branch_N 下标归因"),
+        "parallel config_notes 必须破除 id 引用误导（输入面要 id、输出面用下标），\
+         且不得谎称 id 参与错误消息——执行器错误消息按 branch_N 下标归因，\
+         id 全程零消费（BUG-20261129-015），got: {:?}",
+        par.config_notes
+    );
+    assert!(
+        par.config_notes.contains("{{本节点id.branch_N.")
+            && par.config_notes.contains("branch_0.text"),
+        "parallel config_notes 必须给出具体下游引用形态（模板 + 示例），got: {:?}",
+        par.config_notes
+    );
+
+    let loop_cap = caps
+        .node_types
+        .iter()
+        .find(|n| n.node_type == "loop")
+        .expect("loop capability");
+    assert!(
+        loop_cap.config_notes.contains("last_output"),
+        "loop config_notes 必须承诺 last_output 下游引用（per-child 输出不单独暴露），got: {:?}",
+        loop_cap.config_notes
+    );
+}

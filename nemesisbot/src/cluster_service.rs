@@ -183,6 +183,11 @@ impl ClusterServiceAdapter {
         // 返回值 (清扫数, 回载数) 由 helper 内部日志承载，此处无需消费。
         let _ = sweep_and_reload_stale_results(self.cluster.result_store());
 
+        // （BUG-20261129-025）：运行期每日午夜 TTL 清扫——启动清扫是
+        // results/ 唯一清扫点的缺口收口（长跑实例未消费结果文件运行期
+        // 只增不减，直到下次重启）。
+        spawn_results_midnight_sweeper(Arc::clone(&self.cluster));
+
         // （A 侧重启恢复链路）：把磁盘上未删除的续行快照重新登记进
         // TaskManager（Pending + peer_id），让恢复轮询（poll_stale_pending_tasks）
         // 能向 B 查询结果并回灌 bus → AgentLoop 拦截 cluster_continuation 完成
@@ -406,6 +411,83 @@ fn sweep_and_reload_stale_results(
         );
     }
     (swept, loaded)
+}
+
+/// rpc_cache/results 运行期每日午夜 TTL 清扫（BUG-20261129-025）。
+///
+/// [`sweep_and_reload_stale_results`]（first_start 启动清扫）此前是
+/// `rpc_cache/results/` 的唯一清扫点——长跑实例上未消费的结果文件
+/// （confirm 送达失败 / 任务无人认领 / 崩溃恢复回载后未 confirm）在运行期
+/// 只增不减，直到下次重启才被启动清扫收敛，与同仓库其他磁盘积攒面全有
+/// 周期清扫的惯例脱节（continuation 快照每日本地午夜
+/// `spawn_rpc_cache_cleanup` / workflow 每日 / logs 6h / transfer 30s）。
+///
+/// 形态对齐同族先例：进程级 once-guard（防 first_start 重入叠加 immortal
+/// 循环）+ 每日本地午夜一拍（naive 墙钟差，令时跳变免疫）+
+/// `terminal_loop_tick` 终态令牌等待点（BUG-20261114-019 家族纪律，terminal
+/// 停机链取消令牌即退出）+ TTL 同源 [`nemesis_cluster::task_result_store::
+/// RESULT_TTL`]。只清扫不回载（启动路径已负责磁盘→内存回载；午夜回载会把
+/// 容量逐出的旧结果复活进内存，无消费价值）。TTL 判据是文件内 JSON 的
+/// `stored_at`（RFC3339），解析失败 fail-open 保留（时钟偏移/格式变更不会
+/// 误删新鲜数据）。
+fn spawn_results_midnight_sweeper(cluster: Arc<Cluster>) {
+    static RESULTS_SWEEPER_SPAWNED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if RESULTS_SWEEPER_SPAWNED.load(Ordering::SeqCst) {
+        return;
+    }
+    // 无 tokio 运行时（first_start 的同步测试路径）：启动清扫已跑，周期
+    // 清扫诚实跳过 + debug 留痕，不置闸——后续运行时内调用仍可 spawn。
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        tracing::debug!(
+            "[ClusterAdapter] rpc_cache results midnight sweeper skipped: no tokio runtime"
+        );
+        return;
+    };
+    RESULTS_SWEEPER_SPAWNED.store(true, Ordering::SeqCst);
+    rt.spawn(async move {
+        loop {
+            let sleep_secs =
+                crate::agent_factory::secs_until_next_local_midnight(chrono::Local::now());
+            let token = crate::commands::gateway::shutdown::terminal_cancel_token();
+            if !crate::commands::gateway::shutdown::terminal_loop_tick(
+                token,
+                tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)),
+            )
+            .await
+            {
+                tracing::info!(
+                    "[ClusterAdapter] rpc_cache results midnight sweeper exited (terminal shutdown)"
+                );
+                break;
+            }
+            let swept = sweep_stale_results_tick(cluster.result_store());
+            if swept > 0 {
+                tracing::debug!(
+                    "[ClusterAdapter] rpc_cache results midnight cleanup swept {} stale files",
+                    swept
+                );
+            }
+        }
+    });
+}
+
+/// 午夜清扫的单拍动作（提为自由函数以便行为测试，BUG-20261129-025）：
+/// `sweep_older_than(RESULT_TTL)`——TTL 同源单一真相源；**只 sweep 不
+/// reload**（启动路径已负责磁盘→内存回载；午夜回载会把容量逐出的旧结果
+/// 复活进内存，无消费价值）。返回清扫数。
+fn sweep_stale_results_tick(
+    result_store: &nemesis_cluster::task_result_store::TaskResultStore,
+) -> usize {
+    let swept = result_store.sweep_older_than(nemesis_cluster::task_result_store::RESULT_TTL);
+    if swept > 0 {
+        tracing::info!(
+            count = swept,
+            "[ClusterAdapter] Swept {} stale rpc_cache result files (midnight tick)",
+            swept
+        );
+    }
+    swept
 }
 
 // ---------------------------------------------------------------------------

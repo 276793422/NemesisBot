@@ -76,6 +76,27 @@ fn overlay_as_backing_allowed() {
     );
 }
 
+/// BUG-20261130-078：verbatim 剥除两臂——UNC 形态转回 `\\server\share`
+/// 常规形态（旧实现只剥 `\\?\`，产出 `UNC\server\share` 破碎路径）；
+/// 盘符形态剥前缀；普通路径透传。Windows 形态测试——verbatim 前缀只在
+/// Windows canonicalize 产出（非 Windows 编译期消失，fn 本体透传）。
+#[cfg(windows)]
+#[test]
+fn strip_verbatim_unc_and_drive_arms() {
+    assert_eq!(
+        strip_verbatim(PathBuf::from(r"\\?\UNC\server\share\imgs\base.qcow2")),
+        PathBuf::from(r"\\server\share\imgs\base.qcow2")
+    );
+    assert_eq!(
+        strip_verbatim(PathBuf::from(r"\\?\C:\vm\base.qcow2")),
+        PathBuf::from(r"C:\vm\base.qcow2")
+    );
+    assert_eq!(
+        strip_verbatim(PathBuf::from(r"C:\vm\base.qcow2")),
+        PathBuf::from(r"C:\vm\base.qcow2")
+    );
+}
+
 /// qemu-img 实跑回归：环境在场才跑（trivial 探针先核实可用），缺席 SKIP。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_qemu_img_roundtrip_when_available() {

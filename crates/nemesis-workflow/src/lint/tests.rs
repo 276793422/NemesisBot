@@ -421,3 +421,208 @@ fn no_warnings_for_clean_workflow() {
     );
     assert!(lint(&w).is_empty(), "{:?}", lint(&w));
 }
+
+// BUG-20261129-006：loop mode 词表 lint（执行器只认 counter/foreach，
+// 旧能力表曾承诺 counter/list——非法值静默按 counter 空转，validate
+// 不校验 mode）。三条：非法值预警 / foreach 缺 items 预警 / 合法值零噪声。
+
+#[test]
+fn l_loop_mode_invalid_value_warns() {
+    let w = wf(
+        vec![node(
+            "n1",
+            "loop",
+            serde_json::json!({"mode": "list", "items": "{{up.list}}", "nodes": []}),
+        )],
+        vec![TriggerConfig {
+            trigger_type: "cron".into(),
+            config: HashMap::new(),
+        }],
+    );
+    let warnings = lint(&w);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("n1")
+            && warnings[0].contains("list")
+            && warnings[0].contains("foreach"),
+        "warning 必须点名节点与非法值并给出合法词表: {}",
+        warnings[0]
+    );
+}
+
+#[test]
+fn l_loop_mode_foreach_missing_items_warns() {
+    let w = wf(
+        vec![node(
+            "n1",
+            "loop",
+            serde_json::json!({"mode": "foreach", "nodes": []}),
+        )],
+        vec![TriggerConfig {
+            trigger_type: "cron".into(),
+            config: HashMap::new(),
+        }],
+    );
+    let warnings = lint(&w);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("n1") && warnings[0].contains("items"),
+        "foreach 缺 items 必须预警静默 0 轮空转: {}",
+        warnings[0]
+    );
+}
+
+#[test]
+fn l_loop_mode_valid_values_no_warning() {
+    // counter 缺省 / counter 显式 / foreach 带 items——三种合法形态都
+    // 不产生 mode 相关 warning。
+    for config in [
+        serde_json::json!({"nodes": []}),
+        serde_json::json!({"mode": "counter", "nodes": []}),
+        serde_json::json!({"mode": "foreach", "items": [1, 2], "nodes": []}),
+    ] {
+        let w = wf(
+            vec![node("n1", "loop", config.clone())],
+            vec![TriggerConfig {
+                trigger_type: "cron".into(),
+                config: HashMap::new(),
+            }],
+        );
+        assert!(lint(&w).is_empty(), "config={config}: {:?}", lint(&w));
+    }
+}
+
+// BUG-20261129-007（F4）：NodeDef.timeout 契约是 Go 形态，parse_duration 是
+// 真子集（复数/复合/毫秒/天全拒），timeout_duration() 对解析失败静默落
+// None = 节点无限超时零预警。草稿期点名让作者当轮自纠。
+
+#[test]
+fn l_timeout_unparsable_forms_warn() {
+    for t in ["1.5s", "2m30s", "500ms", "30d", "abc"] {
+        let mut n = node("n1", "http", serde_json::json!({"url": "https://x"}));
+        n.timeout = Some(t.into());
+        let w = wf(
+            vec![n],
+            vec![TriggerConfig {
+                trigger_type: "cron".into(),
+                config: HashMap::new(),
+            }],
+        );
+        let warnings = lint(&w);
+        assert_eq!(warnings.len(), 1, "timeout={t:?}: {warnings:?}");
+        assert!(
+            warnings[0].contains("n1") && warnings[0].contains(t) && warnings[0].contains("不限时"),
+            "warning 必须点名节点、原文值并说明静默不限时后果: {}",
+            warnings[0]
+        );
+    }
+}
+
+#[test]
+fn l_timeout_parsable_and_zero_stay_silent() {
+    // 可解析形态（"30s"/"90"）与零时长（"0"/"0s"——成功解析 + 刻意不限
+    // 语义，types 消费缝 doc 钉定）都不预警；timeout 缺席同样不预警。
+    // 反向锚：修复不得把合法/零时长形态误伤。
+    for t in [
+        None,
+        Some("30s".to_string()),
+        Some("90".to_string()),
+        Some("0".to_string()),
+        Some("0s".to_string()),
+    ] {
+        let mut n = node("n1", "http", serde_json::json!({"url": "https://x"}));
+        n.timeout = t.clone();
+        let w = wf(
+            vec![n],
+            vec![TriggerConfig {
+                trigger_type: "cron".into(),
+                config: HashMap::new(),
+            }],
+        );
+        assert!(lint(&w).is_empty(), "timeout={t:?}: {:?}", lint(&w));
+    }
+}
+
+// BUG-20261129-008（F5）：复合节点（loop/parallel）内联子节点的
+// retry_count/timeout/depends_on/is_terminal 是死配置——解析器接受、
+// validate 不拒，但全部内联执行路径不兑现。草稿期点名让作者当轮自纠。
+
+#[test]
+fn l_composite_child_dead_fields_warn() {
+    let loop_node = node(
+        "lp",
+        "loop",
+        serde_json::json!({
+            "mode": "counter",
+            "nodes": [
+                {"id": "c1", "node_type": "delay", "config": {"seconds": 0},
+                 "retry_count": 3, "timeout": "30s"},
+                {"id": "c2", "node_type": "delay", "config": {"seconds": 0}}
+            ]
+        }),
+    );
+    let par_node = node(
+        "pp",
+        "parallel",
+        serde_json::json!({
+            "branches": [
+                {"id": "b1", "node_type": "delay", "config": {"seconds": 0},
+                 "depends_on": ["x"], "is_terminal": true}
+            ]
+        }),
+    );
+    let w = wf(
+        vec![loop_node, par_node],
+        vec![TriggerConfig {
+            trigger_type: "cron".into(),
+            config: HashMap::new(),
+        }],
+    );
+    let warnings = lint(&w);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    let loop_warn = warnings.iter().find(|x| x.contains("lp")).unwrap();
+    assert!(
+        loop_warn.contains("c1")
+            && loop_warn.contains("retry_count")
+            && loop_warn.contains("timeout"),
+        "loop 预警必须点名子节点与死字段: {loop_warn}"
+    );
+    let par_warn = warnings.iter().find(|x| x.contains("pp")).unwrap();
+    assert!(
+        par_warn.contains("b1")
+            && par_warn.contains("depends_on")
+            && par_warn.contains("is_terminal"),
+        "parallel 预警必须点名分支与死字段: {par_warn}"
+    );
+}
+
+#[test]
+fn l_composite_child_clean_and_toplevel_fields_no_warning() {
+    // 干净子节点（只有 id/node_type/config）零预警；顶层复合节点自身带
+    // retry_count/timeout 是 scheduler 生效的合法配置，不得误伤（反向锚）。
+    let mut lp = node(
+        "lp",
+        "loop",
+        serde_json::json!({
+            "mode": "counter",
+            "nodes": [{"id": "c1", "node_type": "delay", "config": {"seconds": 0}}]
+        }),
+    );
+    lp.retry_count = 2;
+    lp.timeout = Some("30s".into());
+    let par_node = node(
+        "pp",
+        "parallel",
+        serde_json::json!({
+            "nodes": [{"id": "b1", "node_type": "delay", "config": {"seconds": 0}}]
+        }),
+    );
+    let w = wf(
+        vec![lp, par_node],
+        vec![TriggerConfig {
+            trigger_type: "cron".into(),
+            config: HashMap::new(),
+        }],
+    );
+    assert!(lint(&w).is_empty(), "{:?}", lint(&w));
+}

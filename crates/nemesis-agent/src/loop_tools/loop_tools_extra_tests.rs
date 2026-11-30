@@ -49,7 +49,9 @@ fn test_cli_detail_channel_arm() {
     let s = cli_detail("channel").unwrap();
     assert!(s.contains("channel"));
     assert!(s.contains("enable"));
-    assert!(s.contains("websocket"));
+    // 真实 clap 子命令名是 `web-socket`（BUG-20261128-023 漂移修复：旧目录
+    // 写 `websocket`，worker 按目录拼命令会假阴性）。
+    assert!(s.contains("web-socket"));
     assert!(s.contains("external"));
 }
 
@@ -1623,6 +1625,7 @@ async fn test_cron_create_continue_session_uses_ext() {
         chat_id: "chat9".to_string(),
         user: "u".to_string(),
         session_key: "agent:convo-42".to_string(),
+        root_session_key: "agent:convo-42".to_string(),
         correlation_id: None,
         async_callback: None,
         tool_path_base: None,
@@ -1685,6 +1688,7 @@ async fn test_cron_create_continue_session_max_rounds() {
         chat_id: "chat9".to_string(),
         user: "u".to_string(),
         session_key: "agent:convo-b".to_string(),
+        root_session_key: "agent:convo-b".to_string(),
         correlation_id: None,
         async_callback: None,
         tool_path_base: None,

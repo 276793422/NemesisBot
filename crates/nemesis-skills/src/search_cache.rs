@@ -23,12 +23,6 @@ struct CacheEntry {
     trigrams: Vec<u32>,
     /// When this entry was created.
     created_at: Instant,
-    /// When this entry was last accessed.
-    #[allow(dead_code)]
-    last_access_at: Instant,
-    /// How many times this entry has been accessed.
-    #[allow(dead_code)]
-    access_count: usize,
 }
 
 /// Cache statistics.
@@ -113,7 +107,10 @@ impl SearchCache {
 
         if let Some((expired, results)) = exact_match {
             if expired {
-                inner.cache.remove(query);
+                // 过期删除必须同步清 lru_list——只删 cache 会留幽灵键在队头，
+                // 后续 evict_lru 弹到它时 cache.remove 返回 None = 白淘汰一次，
+                // 真实条目永不被逐出、缓存越过 max_size 无界增长（2026-11-30 修）。
+                inner.remove_entry(query);
                 // Fall through to try similarity match with remaining entries.
             } else {
                 // Exact match found and not expired.
@@ -168,8 +165,6 @@ impl SearchCache {
             results,
             trigrams,
             created_at: now,
-            last_access_at: now,
-            access_count: 1,
         };
 
         if inner.cache.contains_key(query) {
@@ -238,10 +233,21 @@ impl SearchCacheInner {
         self.lru_list.push(key.to_string());
     }
 
+    /// cache + lru_list 双结构同步删除（单一出口，防幽灵键）。
+    fn remove_entry(&mut self, key: &str) {
+        self.cache.remove(key);
+        self.lru_list.retain(|k| k != key);
+    }
+
     fn evict_lru(&mut self) {
-        if !self.lru_list.is_empty() {
+        // 弹头直到命中真实条目——幽灵键（历史：过期路径只删 cache 的时代
+        // 滞留物）跳过不占淘汰名额；防御性兜底，正常路径 remove_entry
+        // 已保证 lru_list 与 cache 同步。
+        while !self.lru_list.is_empty() {
             let lru_key = self.lru_list.remove(0);
-            self.cache.remove(&lru_key);
+            if self.cache.remove(&lru_key).is_some() {
+                return;
+            }
         }
     }
 }
@@ -363,23 +369,6 @@ pub fn jaccard_similarity(a: &[u32], b: &[u32]) -> f64 {
     }
 
     (2.0 * intersection as f64) / total as f64
-}
-
-/// Convert a string to lowercase (ASCII-only, efficient).
-///
-/// Mirrors Go `toLower` from `search_cache.go`. More efficient than
-/// `String::to_lowercase` for ASCII-only matching since it avoids
-/// Unicode case-folding overhead.
-pub fn to_lower(s: &str) -> String {
-    s.bytes()
-        .map(|c| {
-            if c.is_ascii_uppercase() {
-                c.to_ascii_lowercase() as char
-            } else {
-                c as char
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]

@@ -72,6 +72,10 @@ pub enum ZiweiAttachError {
         target: &'static str,
         payload: &'static str,
     },
+    #[error(
+        "IsWow64Process 查询失败: {0}——目标位数未知，拒绝注入（fail-closed：错位 stub/64 位 API 地址写进 32 位目标 = 0xC0000005）"
+    )]
+    Wow64Query(u32),
     #[error("payload DLL PE 头解析失败（{0}）")]
     PayloadPe(String),
     #[error("VirtualAllocEx 失败: {0}")]
@@ -121,6 +125,7 @@ pub struct ZiweiAttachParams {
 }
 
 /// 注入结果。
+#[derive(Debug)]
 pub struct ZiweiAttachOutcome {
     /// 实际注入架构（"x64"/"x86"）。
     pub arch: &'static str,
@@ -269,14 +274,18 @@ fn attach_with_handle(
     params: &ZiweiAttachParams,
     dll_machine: u16,
 ) -> Result<ZiweiAttachOutcome, ZiweiAttachError> {
-    // 目标架构：wow64 = x86，否则 x64。
+    // 目标架构：wow64 = x86，否则 x64。查询失败诚实拒绝（fail-closed）——
+    // 旧实现默认 "x64"：x86 目标 + x64 payload 时 ArchMismatch 闸被双
+    // "x64" 误判放行 → 64 位 API 地址 + x64 stub 注进 32 位目标 → 崩
+    // （BUG-20261129-035，与 validate_dll_path/EP 劫持检查的 fail-fast
+    // 纪律同族）。
     let mut wow64: i32 = 0;
-    let target_arch: &'static str = if unsafe { IsWow64Process(hp, &mut wow64) } != 0 && wow64 != 0
-    {
-        "x86"
-    } else {
-        "x64"
-    };
+    if unsafe { IsWow64Process(hp, &mut wow64) } == 0 {
+        return Err(ZiweiAttachError::Wow64Query(
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32,
+        ));
+    }
+    let target_arch: &'static str = if wow64 != 0 { "x86" } else { "x64" };
     let payload_arch: &'static str = match dll_machine {
         0x8664 => "x64",
         0x014C => "x86",

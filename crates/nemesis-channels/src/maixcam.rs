@@ -367,27 +367,42 @@ impl MaixCamChannel {
                                                     debug!(peer = %peer_str, data = %trimmed, "[MaixCamChannel] data");
                                                     // Parse JSON message and publish to the bus
                                                     // (修复前解析结果直接丢弃)
-                                                    if let Ok(msg) = serde_json::from_str::<MaixCamMessage>(trimmed) {
-                                                        let msg_type = msg.msg_type.as_deref().unwrap_or("");
-                                                        debug!(msg_type = %msg_type, "[MaixCamChannel] event");
-                                                        match MaixCamChannel::classify_message(&msg) {
-                                                            MaixCamEvent::PersonDetected { content, metadata, sender_id, chat_id } => {
-                                                                let inbound = InboundMessage::user_ingress("maixcam".to_string(), sender_id, chat_id, content)
-                                                                .with_session_key("maixcam:default".to_string())
-                                                                .with_metadata_map(metadata);
-                                                                if let Err(e) = bus_sender.send(inbound) {
-                                                                    warn!(error = %e, "[MaixCamChannel] failed to publish inbound message");
+                                                    match serde_json::from_str::<MaixCamMessage>(trimmed) {
+                                                        Ok(msg) => {
+                                                            let msg_type = msg.msg_type.as_deref().unwrap_or("");
+                                                            debug!(msg_type = %msg_type, "[MaixCamChannel] event");
+                                                            match MaixCamChannel::classify_message(&msg) {
+                                                                MaixCamEvent::PersonDetected { content, metadata, sender_id, chat_id } => {
+                                                                    let inbound = InboundMessage::user_ingress("maixcam".to_string(), sender_id, chat_id, content)
+                                                                    .with_session_key("maixcam:default".to_string())
+                                                                    .with_metadata_map(metadata);
+                                                                    if let Err(e) = bus_sender.send(inbound) {
+                                                                        warn!(error = %e, "[MaixCamChannel] failed to publish inbound message");
+                                                                    }
+                                                                }
+                                                                MaixCamEvent::Heartbeat => {
+                                                                    debug!(peer = %peer_str, "[MaixCamChannel] heartbeat");
+                                                                }
+                                                                MaixCamEvent::StatusUpdate(data) => {
+                                                                    info!(peer = %peer_str, status = %data, "[MaixCamChannel] status update");
+                                                                }
+                                                                MaixCamEvent::Unknown(t) => {
+                                                                    debug!(msg_type = %t, "[MaixCamChannel] unknown message type");
                                                                 }
                                                             }
-                                                            MaixCamEvent::Heartbeat => {
-                                                                debug!(peer = %peer_str, "[MaixCamChannel] heartbeat");
-                                                            }
-                                                            MaixCamEvent::StatusUpdate(data) => {
-                                                                info!(peer = %peer_str, status = %data, "[MaixCamChannel] status update");
-                                                            }
-                                                            MaixCamEvent::Unknown(t) => {
-                                                                debug!(msg_type = %t, "[MaixCamChannel] unknown message type");
-                                                            }
+                                                        }
+                                                        Err(e) => {
+                                                            // 解析失败诚实告警（BUG-20261130-085）：行已送达
+                                                            //（带帽读成功）但 JSON 解析失败零信号静默丢事
+                                                            // 件——BUG-20261125-033 静默吞家族残留位点（该
+                                                            // 轮横向排查 grep 只扫 .json() 形态，未覆盖 TCP
+                                                            // 行 from_str 位点）。同文件超长行臂已有 warn，
+                                                            // 此臂对齐；连接保活不中断。
+                                                            warn!(
+                                                                error = %e,
+                                                                peer = %peer_str,
+                                                                "[MaixCamChannel] device message parse failed, event lost"
+                                                            );
                                                         }
                                                     }
                                                 }

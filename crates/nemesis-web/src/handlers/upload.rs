@@ -231,6 +231,16 @@ pub fn sweep_uploads_older_than(uploads_dir: &std::path::Path, max_age: Duration
     let cutoff = std::time::SystemTime::now()
         .checked_sub(max_age)
         .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    // BUG-20261127-037：根位链接守卫——uploads_dir 本身是 junction/symlink
+    // 时 read_dir 会穿透链接枚举外部真实文件并按 TTL 删除（BUG-20261127-033
+    // 同威胁模型在会话 home 树枚举臂的漏网）。链接根 = 整目录跳过（读取
+    // 失败按不可信处理，行为与目录缺席一致返回 0）。
+    if std::fs::symlink_metadata(uploads_dir)
+        .map(|m| m.is_symlink())
+        .unwrap_or(true)
+    {
+        return 0;
+    }
     let mut removed = 0usize;
     let Ok(entries) = std::fs::read_dir(uploads_dir) else {
         return 0;
@@ -315,8 +325,15 @@ pub fn spawn_uploads_sweeper(
                 // `agents/agent/{id}/home/uploads`（2026-11-30 实体 home
                 // 收口）+ 老扁平位 `agents/{id}/home/uploads` 照扫。段名与
                 // 叶子一律取 nemesis-path 词表（形状知识单点）。
+                // BUG-20261127-037：链接条目整树跳过（BUG-20261127-033 同款
+                // 守卫纪律，「不确定的东西不动」）——agents/<x> 本身是
+                // junction，或中间层/`home` 是 junction 时，派生路径
+                // …/home/uploads 会穿透链接枚举外部真实文件并按 TTL 删除
+                // （数据破坏面）。file_type/symlink_metadata 均非跟随；
+                // 读取失败按不可信处理（跳过，不降级为清扫）。
                 let mut names: Vec<String> = entries
                     .flatten()
+                    .filter(|e| !e.file_type().map(|ft| ft.is_symlink()).unwrap_or(true))
                     .filter_map(|e| e.file_name().into_string().ok())
                     .collect();
                 names.sort();
@@ -331,18 +348,25 @@ pub fn spawn_uploads_sweeper(
                         };
                         let mut id_names: Vec<String> = ids
                             .flatten()
+                            .filter(|e| !e.file_type().map(|ft| ft.is_symlink()).unwrap_or(true))
                             .filter_map(|e| e.file_name().into_string().ok())
                             .collect();
                         id_names.sort();
-                        homes.extend(id_names.iter().map(|id| {
-                            nemesis_path::resolve_uploads_dir_in_home(
-                                &first.join(id).join(nemesis_path::HOME_SEGMENT),
-                            )
+                        homes.extend(id_names.iter().filter_map(|id| {
+                            let home = first.join(id).join(nemesis_path::HOME_SEGMENT);
+                            let linked = std::fs::symlink_metadata(&home)
+                                .map(|m| m.is_symlink())
+                                .unwrap_or(true);
+                            (!linked).then(|| nemesis_path::resolve_uploads_dir_in_home(&home))
                         }));
                     } else {
-                        homes.push(nemesis_path::resolve_uploads_dir_in_home(
-                            &first.join(nemesis_path::HOME_SEGMENT),
-                        ));
+                        let home = first.join(nemesis_path::HOME_SEGMENT);
+                        let linked = std::fs::symlink_metadata(&home)
+                            .map(|m| m.is_symlink())
+                            .unwrap_or(true);
+                        if !linked {
+                            homes.push(nemesis_path::resolve_uploads_dir_in_home(&home));
+                        }
                     }
                 }
                 homes.sort();

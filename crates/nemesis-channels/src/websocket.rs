@@ -30,6 +30,18 @@ const WS_UPGRADE_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_se
 /// 超时让 break/close 语义可达。家族值对齐 IRC WRITE_TIMEOUT_SECS。
 const WS_WRITE_TIMEOUT_SECS: u64 = 30;
 
+/// drive-by Origin 闸判定（BUG-20261130-093；策略单一真相源
+/// `nemesis_utils::ws_origin::bootstrap_driveby_allowed`，与 nemesis-web
+/// 三条升级面同源）：浏览器对 WS 握手不执行 CORS，引导凭据态（空/已知
+/// 常量 token——本通道 onboard 默认形态即空 token）下校验 Origin×Host
+/// 同源，恶意网页无法凭空值握手进本通道。非浏览器客户端（SDK/CLI 工具）
+/// 不带 Origin 头 → 恒放行；正式凭据态闸关（token 即访问控制）。
+fn driveby_origin_allowed(auth_token: &str, req: &Request) -> bool {
+    let origin = req.headers().get("origin").and_then(|v| v.to_str().ok());
+    let host = req.headers().get("host").and_then(|v| v.to_str().ok());
+    nemesis_utils::ws_origin::bootstrap_driveby_allowed(auth_token, origin, host)
+}
+
 // ---------------------------------------------------------------------------
 // Protocol types
 // ---------------------------------------------------------------------------
@@ -304,6 +316,8 @@ impl Channel for WebSocketChannel {
                         // 同款处理；残余退化窗口≤10s/静默连接）。
                         let ws_stream = if config.auth_token.is_empty() {
                             let ws_path = config.path.clone();
+                            // 空串克隆零成本；避免 move 闭包整吃 config。
+                            let boot_token = config.auth_token.clone();
                             tokio::time::timeout(
                                 WS_UPGRADE_TIMEOUT,
                                 tokio_tungstenite::accept_hdr_async(stream, move |req: &Request, response: Response| {
@@ -313,6 +327,16 @@ impl Channel for WebSocketChannel {
                                         return Err(http::Response::builder()
                                             .status(404)
                                             .body(Some("Not Found".to_string()))
+                                            .unwrap());
+                                    }
+                                    // drive-by 闸（BUG-20261130-093）：引导态（空 token）下
+                                    // Origin×Host 同源校验——空 token 本通道无 token 闸，
+                                    // 本闸是浏览器 drive-by 的唯一防线。
+                                    if !driveby_origin_allowed(&boot_token, req) {
+                                        warn!("[WebSocketChannel] drive-by handshake rejected: bootstrap credential + cross-origin browser upgrade");
+                                        return Err(http::Response::builder()
+                                            .status(403)
+                                            .body(Some("Forbidden".to_string()))
                                             .unwrap());
                                     }
                                     Ok(response)
@@ -349,15 +373,23 @@ impl Channel for WebSocketChannel {
                                             break;
                                         }
                                     }
-                                    if valid {
-                                        Ok(response)
-                                    } else {
+                                    if !valid {
                                         warn!("[WebSocketChannel] auth failed: invalid or missing token");
-                                        Err(http::Response::builder()
+                                        return Err(http::Response::builder()
                                             .status(401)
                                             .body(Some("Unauthorized".to_string()))
-                                            .unwrap())
+                                            .unwrap());
                                     }
+                                    // drive-by 闸（BUG-20261130-093）：引导态（值恰为已知
+                                    // 常量）下 Origin×Host 同源校验；正式凭据态恒放行。
+                                    if !driveby_origin_allowed(&token, req) {
+                                        warn!("[WebSocketChannel] drive-by handshake rejected: bootstrap credential + cross-origin browser upgrade");
+                                        return Err(http::Response::builder()
+                                            .status(403)
+                                            .body(Some("Forbidden".to_string()))
+                                            .unwrap());
+                                    }
+                                    Ok(response)
                                 }),
                             )
                             .await

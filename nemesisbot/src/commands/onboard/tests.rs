@@ -549,3 +549,23 @@ fn w5_template_merges_into_existing_config_without_clobber() {
         "用户 model_list 不被模板重写"
     );
 }
+
+// ============================================================
+// BUG-20261130-073：web_interface_line 单一真相源 + seed 闸
+// ============================================================
+
+#[test]
+fn web_interface_line_uses_bootstrap_constant_and_gates_on_seed() {
+    // 回归锁：access key 必须来自单一真相源常量（防止改回硬编码字面量
+    // ——引导值轮换即漂移撒谎）；既有 config 被保留时不展示引导值。
+    let seeded = super::web_interface_line(true);
+    assert!(
+        seeded.contains(crate::common::BOOTSTRAP_WEB_TOKEN),
+        "access key 必须来自单一真相源常量：{seeded}"
+    );
+    let kept = super::web_interface_line(false);
+    assert!(
+        !kept.contains(crate::common::BOOTSTRAP_WEB_TOKEN),
+        "沿用既有 config 时不得冒充引导凭据：{kept}"
+    );
+}

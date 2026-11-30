@@ -106,7 +106,8 @@ pub(super) fn inject_project_spawn_fn(
               role: &str,
               parent_session_key: &str,
               expert: &str,
-              prompt: &str| {
+              prompt: &str,
+              parent_root: &str| {
             let weak = weak.clone();
             let bus = bus.clone();
             // SpawnFn 的 Future 是 'static——&str 参数先拷贝成 owned。
@@ -125,6 +126,8 @@ pub(super) fn inject_project_spawn_fn(
             // 子代理可见性：连接级 chat_id + 父会话键（同主 spawn）。
             let chat_id = chat_id.to_string();
             let parent_session_key = parent_session_key.to_string();
+            // 所有权血统（2026-11-28 堵洞①）：项目子代理同盖父根键。
+            let parent_root = parent_root.to_string();
             // 宿主形态标识 per-call 本地化（外层 Fn 闭包捕获变量不可 move）。
             let loop_origin = loop_origin.clone();
             // 显式角色覆盖（语义与主 spawn 同源）。
@@ -163,12 +166,14 @@ pub(super) fn inject_project_spawn_fn(
                         }
                     }
                 } else if !prompt.is_empty() {
-                    Some(nemesis_agent::loop_tools::ExpertDispatch {
-                        slug: "ad-hoc".to_string(),
-                        name: "ad-hoc".to_string(),
-                        prompt: prompt.clone(),
-                        model: String::new(),
-                    })
+                    // 2026-11-30 构造级强制：ad-hoc 同走 fenced()（与主
+                    // spawn 同批收紧——自拟提示词子代理同被围栏罩住）。
+                    Some(nemesis_agent::loop_tools::ExpertDispatch::fenced(
+                        "ad-hoc".to_string(),
+                        "ad-hoc".to_string(),
+                        prompt.clone(),
+                        String::new(),
+                    ))
                 } else {
                     None
                 };
@@ -185,7 +190,12 @@ pub(super) fn inject_project_spawn_fn(
                                 m,
                                 None,
                             ) {
-                                Ok(provider) => (Some((provider, m.to_string())), String::new()),
+                                // 规范名（strip 前缀后的 wire 名）来自 resolve
+                                // 同源——pair 里不能放入参别名（带厂商前缀的
+                                // 别名原样上行会被对端拒识，BUG-20261130-003）。
+                                Ok((provider, canonical)) => {
+                                    (Some((provider, canonical)), String::new())
+                                }
                                 Err(e) => {
                                     let degrade = experts
                                         .as_ref()
@@ -287,7 +297,7 @@ pub(super) fn inject_project_spawn_fn(
                                 // 默认子代理旧行为字节不变）。
                                 system_prompt: expert_dispatch
                                     .as_ref()
-                                    .map(|d| d.prompt.as_str()),
+                                    .map(|d| d.prompt()),
                                 // 专家模型覆盖（ready-made (provider, 模型名)；
                                 // None = 主模型字节不变）。
                                 model_swap: expert_model_swap.as_ref(),
@@ -299,6 +309,10 @@ pub(super) fn inject_project_spawn_fn(
                                 log_session_key: Some(parent_session_key.clone()),
                                 cancel_token: Some(cancel_token.clone()),
                                 registry_id: Some(registry_id.clone()),
+                                // 所有权血统（2026-11-28 堵洞①）：项目会话
+                                // 子代理继承父 root——子代理开的浏览器，父
+                                // 会话同权关闭。
+                                root_session_key: Some(parent_root.as_str()),
                                 ..Default::default()
                             },
                         )
@@ -420,7 +434,7 @@ pub(super) fn inject_project_spawn_fn(
                                         // 专家系统提示词 + 模型覆盖（与前台同源）。
                                         system_prompt: expert_dispatch
                                             .as_ref()
-                                            .map(|d| d.prompt.as_str()),
+                                            .map(|d| d.prompt()),
                                         model_swap: expert_model_swap.as_ref(),
                                         // 子代理可见性：会话键/注册表 id 同键；
                                         // 取消令牌直达执行链；完成状态自动收尾。
@@ -430,6 +444,8 @@ pub(super) fn inject_project_spawn_fn(
                                         log_session_key: Some(bg_parent_session_key.clone()),
                                         cancel_token: Some(bg_cancel_token.clone()),
                                         registry_id: Some(bg_registry_id.clone()),
+                                        // 所有权血统（堵洞①，后台臂同前台）。
+                                        root_session_key: Some(parent_root.as_str()),
                                         ..Default::default()
                                     },
                                 )

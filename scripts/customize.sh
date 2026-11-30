@@ -26,6 +26,16 @@ if [ ! -x "$CFG" ]; then
 fi
 
 do_build() {
+    # Fail-closed gate (BUG-20261130-091): a contradictory .config (depends/
+    # conflicts violations) must abort before any artifact is generated —
+    # the old flow ignored export failures (empty FEATS → wrong-shape binary,
+    # cargo composite pulls overriding explicit "off", diverging web/.env).
+    if "$CFG" --root "$ROOT" has-config 2>/dev/null; then
+        if ! "$CFG" --root "$ROOT" export --features >/dev/null; then
+            echo "[customize] ERROR: .config validation failed (see problems above) — fix via TUI or 'nemesis-config check'" >&2
+            exit 1
+        fi
+    fi
     # Generate web/.env (frontend feature gates) from .config; clear if no
     # config (no config = full default build => default-include all views).
     if "$CFG" --root "$ROOT" has-config 2>/dev/null; then

@@ -80,12 +80,21 @@ pub fn path_snippet() -> String {
 }
 
 /// 是否需要追加 PATH 注记（已含哨兵 = 已写过；PATH 环境已精确含
-/// `local_bin` = 不需要；形近路径不算）。
+/// `local_bin` 所在**目录** = 不需要；形近路径不算）。
+///
+/// `local_bin` 传**完整二进制路径**（`~/.local/bin/nemesisbot` 形态，即
+/// linux::local_bin_path 的产物）——PATH 条目是目录，本函数自取父目录比对
+/// （BUG-20261129-019：此前调用点误传文件路径，与 PATH 目录条目比对恒假，
+/// 「PATH 已含则跳过」分支成死代码，哨兵被清后重复追加）。
 pub fn needs_path_append(path_env: &str, profile_content: &str, local_bin: &str) -> bool {
     if profile_content.contains(PATH_MARKER_BEGIN) {
         return false;
     }
-    !path_env.split(':').any(|p| p == local_bin)
+    let bin_dir = std::path::Path::new(local_bin)
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| local_bin.to_string());
+    !path_env.split(':').any(|p| p == bin_dir)
 }
 
 /// XDG 桌面入口内容（Exec 路径 shell 引号包裹，dashboard 参数在引号外）。

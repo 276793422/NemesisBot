@@ -498,6 +498,93 @@ fn delivery_publish_semantics() {
     assert!(!db.mark_delivery_published("ghost").expect("ghost"));
 }
 
+/// 单事务版 published+payload：UPDATE 零命中（rejected/published 终态）
+/// 必须 Err 诚实失败，不得 Ok(合并 payload) 假成功——BUG-20261129-034：
+/// 原实现 n 丢检，preflight 后到达的拒绝被静默吞掉（调用方
+/// finish_published 以为发布成功收口，实态 rejected + payload 无引用，
+/// 远端 PR 孤儿无账面留痕）。
+#[test]
+fn delivery_published_with_payload_errs_on_non_publishable_status() {
+    let (_dir, path) = temp_db("deliveries_publish_with_payload");
+    let db = TaskDb::open(&path).expect("open");
+    let patch = serde_json::json!({"external_ref": 7, "external_url": "http://x/7"});
+
+    // recorded → 成功：状态翻 published + patch 落 payload + 返回合并全文。
+    assert!(
+        db.record_delivery(
+            "branch",
+            Some("run-p"),
+            "run-p:branch",
+            &serde_json::json!({}),
+            false
+        )
+        .expect("record")
+    );
+    let merged = db
+        .mark_delivery_published_with_payload("run-p:branch", &patch)
+        .expect("publish-with-payload");
+    assert_eq!(merged["external_ref"], 7);
+    let rec = db
+        .delivery_by_key("run-p:branch")
+        .expect("read")
+        .expect("present");
+    assert_eq!(rec.status, "published");
+    assert_eq!(rec.payload["external_ref"], 7, "patch 单事务落库");
+
+    // published → Err（幂等重放指引）：状态与 payload 保持原样不动。
+    let err = db
+        .mark_delivery_published_with_payload("run-p:branch", &serde_json::json!({"x": 1}))
+        .expect_err("published replay must err");
+    assert!(err.contains("already published"), "err: {err}");
+    let rec = db
+        .delivery_by_key("run-p:branch")
+        .expect("read")
+        .expect("present");
+    assert_eq!(rec.status, "published");
+    assert!(
+        rec.payload.get("x").is_none(),
+        "重放 patch 不得污染已发布 payload"
+    );
+
+    // rejected → Err：拒绝语义拦住发布落账，状态/payload 原样。
+    assert!(
+        db.record_delivery(
+            "branch",
+            Some("run-q"),
+            "run-q:branch",
+            &serde_json::json!({}),
+            false
+        )
+        .expect("record")
+    );
+    assert!(
+        db.reject_delivery("run-q:branch", "人工否决")
+            .expect("reject")
+    );
+    let err = db
+        .mark_delivery_published_with_payload("run-q:branch", &patch)
+        .expect_err("rejected must err");
+    assert!(
+        err.contains("not publishable") && err.contains("rejected"),
+        "err: {err}"
+    );
+    let rec = db
+        .delivery_by_key("run-q:branch")
+        .expect("read")
+        .expect("present");
+    assert_eq!(rec.status, "rejected");
+    assert!(
+        rec.payload.get("external_ref").is_none(),
+        "拒绝后 payload 不得被发布留痕污染"
+    );
+
+    // 幽灵键 = Err（既有语义保留）。
+    assert!(
+        db.mark_delivery_published_with_payload("ghost", &patch)
+            .is_err()
+    );
+}
+
 /// payload 浅合并——patch 顶层键逐一覆盖、既有键
 /// 保留；返回合并后全文；幂等键不存在 = Err（注记必须落在真实交付上）。
 #[test]

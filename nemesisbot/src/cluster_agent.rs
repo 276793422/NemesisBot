@@ -431,6 +431,7 @@ async fn execute_new_task(
             None,
             None,
             None,
+            None,
         )
         .await;
         task_list.complete_task(&task.task_id);
@@ -541,6 +542,7 @@ async fn execute_new_task(
             "error",
             "",
             "cancelled",
+            None,
             None,
             None,
             None,
@@ -683,6 +685,7 @@ async fn execute_new_task(
         usage,
         delivery,
         context.tool_path_base.as_deref(),
+        agent_loop.workspace_root().as_deref(),
     )
     .await;
     task_list.complete_task(&task.task_id);
@@ -833,6 +836,7 @@ async fn resume_task(
             None,
             None,
             None,
+            None,
         )
         .await;
         task_list.complete_task(&task.task_id);
@@ -968,6 +972,7 @@ async fn resume_task(
         usage,
         delivery,
         context.tool_path_base.as_deref(),
+        agent_loop.workspace_root().as_deref(),
     )
     .await;
     task_list.complete_task(&task.task_id);
@@ -1509,6 +1514,7 @@ async fn send_task_callback(
     usage: Option<serde_json::Value>,
     delivery: Option<serde_json::Value>,
     path_base: Option<&std::path::Path>,
+    workspace_root: Option<&std::path::Path>,
 ) {
     // P2A：终结失败分类随 error 回调上行（success =
     // None，字段不落），A 端验收重派决策据此避免同 worker 同模型盲重派。
@@ -1541,26 +1547,82 @@ async fn send_task_callback(
 
     // G（goal）：成功交付 → 解析交付文本中的文件路径回传 master
     // （失败/取消不回传；解析/读取失败诚实降级——交付评论内联源码兜底）。
-    // 相对路径按 path_base（= dispatch 层 tool_path_base 同源）解析，
-    // 绝对路径原样。
+    // 相对路径按 path_base（= dispatch 层 tool_path_base 同源）解析（无
+    // path_base 回落 workspace root，与文件工具相对路径解析同源）；解析
+    // 结果强制过工作区围栏（BUG-20261129-049）。
     if status == "success" {
-        deliver_files_back(rpc_client, task, self_node_id, response, path_base).await;
+        deliver_files_back(
+            rpc_client,
+            task,
+            self_node_id,
+            response,
+            path_base,
+            workspace_root,
+        )
+        .await;
     }
 }
 
+/// 交付文件路径解析 + 工作区围栏（BUG-20261129-049，回归锁锚点）。
+///
+/// 相对路径 → path_base 拼接（与 dispatch 层 tool_path_base 同源）；无
+/// path_base 回落 workspace root（与 worker 文件工具相对路径解析同源）；
+/// 绝对路径原样。解析结果必须落在 worker workspace root 内——与文件
+/// 工具围栏同源谓词 [`nemesis_agent::loop_tools::validate_workspace_path`]
+/// （canonicalize 双侧比对，防 symlink escape / Windows 8.3 短名）。
+/// 交付回传是证据通道而非用户定向读，围栏无条件强制（restrict=true，
+/// 镜像集群 worker 装配 ASM-04 强制 restrict=true）——模型 authored 路径
+/// 不得成为 worker 文件工具围栏的旁路（同信任形态：BUG-20261107-001
+/// 模型 authored 内容 → 无闸敏感本地操作）。返回 None = 界外/无法解析，
+/// 诚实跳过（交付评论内联源码兜底）。
+fn resolve_delivery_path(
+    authored: &str,
+    path_base: Option<&std::path::Path>,
+    workspace_root: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let p = std::path::Path::new(authored);
+    let resolved = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        match path_base {
+            Some(base) => base.join(p),
+            None => workspace_root.join(p),
+        }
+    };
+    let boundary = nemesis_agent::loop_tools::WorkspaceBoundary {
+        root: workspace_root.to_path_buf(),
+        restrict: true,
+        extra_roots: Vec::new(),
+        editor_gate: None,
+        goals_guard: None,
+        protect_log_tree: false,
+    };
+    nemesis_agent::loop_tools::validate_workspace_path(
+        &resolved.to_string_lossy(),
+        &boundary,
+        nemesis_agent::loop_tools::FenceOpFamily::Read,
+    )
+    .ok()
+}
+
 /// G（goal）交付文件回传：解析交付文本反引号里的路径（五段式「改动
-/// 文件路径」清单），逐个（≤20 个、单文件 ≤8MB、需存在）base64 后经
-/// nb_bus ns="task" op="delivery.files" 推给 master 落资产。fire-and-forget：
-/// 失败只 debug（master 侧溯源线索=交付评论里的内联源码与路径）。
-/// 相对路径按 path_base 解析（与 dispatch 层 tool_path_base 同源——
-/// [`cluster_task_path_base`]；绝对路径原样），否则档案管线里 worker 按
-/// 工作副本根写的相对路径全部落空（metadata 失败被静默 continue）。
+/// 文件路径」清单），逐个（≤20 个、单文件 ≤8MB、需存在、**需落 worker
+/// workspace root 内**）base64 后经 nb_bus ns="task" op="delivery.files"
+/// 推给 master 落资产。fire-and-forget：失败只 debug（master 侧溯源线索
+/// =交付评论里的内联源码与路径）。相对路径按 path_base 解析（与 dispatch
+/// 层 tool_path_base 同源——[`cluster_task_path_base`]），无 path_base 回落
+/// workspace root（与文件工具相对路径解析同源）；解析结果强制过工作区
+/// 围栏（[`resolve_delivery_path`]，BUG-20261129-049）——否则档案管线里
+/// worker 按工作副本根写的相对路径全部落空，且模型 authored 路径会绕过
+/// worker 文件工具围栏读任意盘上文件。workspace_root 缺席 = 围栏无法
+/// 裁决，整个回传通道诚实跳过。
 async fn deliver_files_back(
     rpc_client: Option<&RpcClient>,
     task: &nemesis_cluster::cluster_task::ClusterTask,
     self_node_id: &str,
     delivery_text: &str,
     path_base: Option<&std::path::Path>,
+    workspace_root: Option<&std::path::Path>,
 ) {
     use base64::Engine as _;
     const MAX_FILES: usize = 20;
@@ -1587,13 +1649,23 @@ async fn deliver_files_back(
     let Some(rpc) = rpc_client else {
         return;
     };
+    // 工作区围栏前置（BUG-20261129-049）：workspace root 缺席 = 围栏无法
+    // 裁决，整个回传通道诚实跳过（可观测，不静默读盘）。
+    let Some(ws_root) = workspace_root else {
+        tracing::debug!(task_id = %task.task_id,
+            "[ClusterAgent] workspace root unavailable; delivery files channel skipped (fence requires it)");
+        return;
+    };
 
     let mut files = Vec::new();
     for p in &paths {
-        // 相对路径 → path_base 拼接（与 dispatch 层工具同一基准）；绝对路径原样。
-        let resolved = match path_base {
-            Some(base) if !std::path::Path::new(p).is_absolute() => base.join(p),
-            _ => std::path::PathBuf::from(p),
+        // 相对路径 → path_base 拼接（无 path_base 回落 workspace root）；
+        // 绝对路径原样；解析结果强制过工作区围栏——界外 = 跳过（诚实
+        // 降级，交付评论内联源码兜底）。
+        let Some(resolved) = resolve_delivery_path(p, path_base, ws_root) else {
+            tracing::debug!(task_id = %task.task_id, path = %p,
+                "[ClusterAgent] delivery path outside workspace fence; skipped");
+            continue;
         };
         let Ok(meta) = std::fs::metadata(&resolved) else {
             continue;
@@ -1824,6 +1896,7 @@ async fn handle_task_error(
         "error",
         "",
         error_msg,
+        None,
         None,
         None,
         None,

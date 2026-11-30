@@ -7187,7 +7187,16 @@ fn test_build_agent_main_session_key_various() {
         build_agent_main_session_key("worker-1"),
         "agent:worker-1:main"
     );
-    assert_eq!(build_agent_main_session_key(""), "agent::main");
+    // BUG-20261128-035：委托 nemesis-routing 权威实现——空串回落默认
+    // agent id "main"（旧本地副本裸拼接产 "agent::main" 畸形键段，与
+    // 路由侧键域脱钩）。
+    assert_eq!(build_agent_main_session_key(""), "agent:main:main");
+    // 非规范 id 走 normalize + lowercase（与路由侧同形）
+    assert_eq!(build_agent_main_session_key("Main"), "agent:main:main");
+    assert_eq!(
+        build_agent_main_session_key("Worker 1"),
+        "agent:worker-1:main"
+    );
 }
 
 #[test]
@@ -10123,7 +10132,9 @@ async fn test_b30_mcp_named_tool_result_backfill_is_bounded() {
     assert!(
         model_face.contains("结果过长已截断：mcp_echo"),
         "marker 必须带真实工具名 mcp_echo：{}",
-        &model_face[..n.min(200)]
+        // 字节索引安全版（BUG-20261127-042）：旧 `&model_face[..n.min(200)]`
+        // 把 chars 计数当字节索引用——含中文时切点落在多字节字符中间 panic。
+        &model_face[..nemesis_types::utils::floor_char_boundary(&model_face, 200)]
     );
 }
 

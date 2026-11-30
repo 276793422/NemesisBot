@@ -63,7 +63,7 @@ jobs:
         shell: bash
         run: bash "$GITHUB_WORKSPACE/.github/scripts/dump-env.sh"
 
-      - name: Install Rust toolchain (rust-toolchain.toml 钉 stable)
+      - name: Install Rust toolchain (rust-toolchain.toml 钉链)
         uses: dtolnay/rust-toolchain@stable
 
       # cache-on-failure（2026-09-29 提速 P2）：红轮也保存编译缓存——否则连续修红
@@ -120,6 +120,12 @@ jobs:
       - name: Inline-tests discipline gate
         run: bash scripts/check-inline-tests.sh
 
+      # 注释坐标文书闸（2026-11-28 用户裁决：四闸收缩为 coord 单指标——
+      # bug/narr/truth 与现行 BUG 溯源注记纪律矛盾摘除；防阶段/批次坐标
+      # 文书注释复发，规则与校准见 scripts/check-comment-style.sh 头注）
+      - name: Comment coord-style gate
+        run: bash scripts/check-comment-style.sh
+
       # 路径消毒纪律闸（SAN-05：路径成分派生禁裸 replace(':')，走
       # nemesis_utils::sanitize::sanitize_path_segment 单一真相源）
       - name: Sanitize-discipline gate
@@ -161,8 +167,19 @@ jobs:
   coverage:
     name: Line coverage floor (cargo-llvm-cov)
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    # 75→90（BUG-20261127-032）：清盘+JOBS:3 把墙死从 51 推到 64min 仍未完赛，
+    # 加上增量关闭后的构建减速，预算留足（实测完赛线未知，盖过即可）。
+    timeout-minutes: 90
     env:
+      # BUG-20261127-031：插桩构建内存峰值高，-j4 rustc 并行承诺峰值同 ET
+      # Linux 腿墙杀面（031 实录：清盘后仍 54:01 零日志冻结死）。对齐 ET
+      # Linux / UAT 的 JOBS:3 资源姿势，削一个 rustc 的并行峰值（约 2-4GB）。
+      CARGO_BUILD_JOBS: 3
+      # BUG-20261127-032：插桩构建的 incremental 目录数 GB 级纯增量盘耗
+      # （032 实录：清盘+JOBS:3 后墙死从 54 推到 64min，仍零日志 BlobNotFound
+      # ——coverage 死点单调后移 51→53→54→64 但 0/4 完赛）。关增量削掉
+      # 这块盘耗（同 ET Linux/UAT 惯例）。
+      CARGO_INCREMENTAL: 0
       # 扩展计划 T7a/D6（docs/INFO/2026-11-16_公开基准.md §5）：行覆盖硬地板，
       # 防倒退不追高。基线口径：全 workspace lib（nemesis-config 除外——
       # llvm-cov 独立 target-dir 环境特定失败；test-harness / nemesis-build-config
@@ -180,10 +197,37 @@ jobs:
         shell: bash
         run: bash "$GITHUB_WORKSPACE/.github/scripts/dump-env.sh"
 
+      # 资源墙缓解（BUG-20261127-030，同 extended-tests.yml 同名步）：本 job
+      # 两次死亡 51:01/53:00、日志 BlobNotFound（runner 冻结族）——全 workspace
+      # 插桩构建产物远大于普通构建，逼近磁盘墙后 agent 写不出日志缓冲即被判
+      # 死。清盘回收预装大件（Android SDK ~12G 大头 + dotnet/JVM/ghcup/swift/
+      # docker 镜像池），不动构建语义。清盘后 df 留取证基线。
+      - name: Free runner disk (resource wall mitigation)
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/share/boost /usr/lib/jvm /opt/hostedtoolcache/CodeQL 2>/dev/null || true
+          sudo rm -rf /usr/local/.ghcup /opt/ghcup /usr/share/swift /opt/pipx ~/.cache/pip /opt/az-modulecache 2>/dev/null || true
+          sudo docker image prune -a -f 2>/dev/null || sudo rm -rf /var/lib/docker 2>/dev/null || true
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+          echo "=== disk after cleanup ==="
+          df -h /
+
       - name: Install Rust toolchain + llvm-tools (coverage 采集前置)
         uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
+
+      # dtolnay 的 components 同样只装到它选定的 stable 链——rust-toolchain.toml
+      # 钉链（1.95.0，目录 override）上只有 clippy+rustfmt，没有 llvm-tools。
+      # 本 job 实测绿是 ubuntu 镜像系统 LLVM 回落在兜底（cargo-llvm-cov 组件
+      # 缺位时回落系统 llvm-cov/llvm-profdata）——版本兼容靠镜像运气，镜像
+      # LLVM 漂移与 rustc coverage mapping 格式失配即翻脸。裸 rustup
+      # component add 落钉链 = llvm-tools 与钉链 rustc 的 mapping 格式严格
+      # 自洽（BUG-20261128-038 同族位点二；同 rust-test 的 wasm32-wasip2
+      # 修复模式）。cargo-llvm-cov 优先用 rustup 组件，系统 LLVM 退居兜底。
+      - name: Install llvm-tools on pinned toolchain
+        shell: bash
+        run: rustup component add llvm-tools-preview
 
       # cache-on-failure（2026-09-29 提速 P2，同 rust-check job 注释）
       - name: Cache cargo build
@@ -258,10 +302,14 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v5
 
-      - name: Install Rust toolchain (rust-toolchain.toml 钉 stable)
+      # dtolnay 步不装 wasm32-wasip2：本 job 只构建 exe（最终链接产物），
+      # 不跑 wasm fixture（那是 rust-test job 的测试面）。且 dtolnay 的
+      # targets 装到它选定的 stable 链而 cargo 用 rust-toolchain.toml 钉链，
+      # 装了也不在 cargo 用的链上 = 纯无效死重（BUG-20261128-038 顺带摘除；
+      # 若未来本 job 需要该 target，照 extended-tests.yml 的裸 rustup
+      # target add 模式补在钉链上）。
+      - name: Install Rust toolchain (rust-toolchain.toml 钉链)
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-wasip2
 
       # 与 rust-test 同 shared-key（win-x64-r10）：bin job 建成即存（失败轮也存，
       # cache-on-failure），后续 run 大概率缓存命中走快路径
@@ -433,13 +481,61 @@ jobs:
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\.github\scripts\dump-env.ps1"
 
-      - name: Install Rust toolchain (rust-toolchain.toml 钉 stable)
+      # 资源墙缓解（BUG-20261127-030 引入、031 修正）：重桶切片死亡时刻
+      # 50-55min、日志 BlobNotFound（冻结族），与 ET Linux 全量腿同签名同窗
+      # ——预装大件（Android SDK/AVD 镜像、Docker 镜像池、mongodb/mysql/
+      # Amazon SDK/CodeQL/Chocolatey 缓存）吃掉可用盘，测试产物逼近墙后
+      # agent 写不出日志缓冲即被判死。清盘只动预装大件，不动 MSVC/
+      # hostedtoolcache 运行时（node/go/python 由 setup-* 随取）。
+      # 031 修正（030 实录全 10 切片早夭根因）：病 VM 上 docker CLI 会挂
+      # ~8min 后 exit 1，且 GH powershell 默认 ErrorActionPreference=stop
+      # 使之一步致命——改为停 docker 服务后删数据根（不经 CLI，无挂起面），
+      # $ErrorActionPreference 放开 + 逐项 try/catch + exit 0 收尾：本步是
+      # 尽力而为的资源回收，任何失败都不许红。
+      - name: Free runner disk (resource wall mitigation)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          try { Stop-Service docker -Force -ErrorAction SilentlyContinue } catch {}
+          $targets = @(
+            "C:\Program Files (x86)\Android",
+            "C:\Users\runneradmin\.android",
+            "C:\ProgramData\Docker",
+            "C:\ProgramData\Chocolatey\lib",
+            "C:\mysql",
+            "C:\mongodb",
+            "C:\Program Files\Amazon",
+            "C:\Program Files (x86)\Amazon SDKs",
+            "C:\hostedtoolcache\windows\CodeQL"
+          )
+          foreach ($t in $targets) {
+            try {
+              if (Test-Path $t) { Remove-Item -Recurse -Force $t -ErrorAction SilentlyContinue }
+            } catch {}
+          }
+          echo "=== disk after cleanup ==="
+          Get-PSDrive C | Select-Object @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
+          exit 0
+
+      - name: Install Rust toolchain (rust-toolchain.toml 钉链)
         uses: dtolnay/rust-toolchain@stable
         # wasm32-wasip2：nemesis-plugins-wasm 的对抗/e2e/sdk 测试在运行时真
         # 构建示例 wasm 组件做 fixture——无此 target = fixture 构建失败 =
         # 诚实 SKIP = 16 个安全测试在 CI 空转（2026-09-30 插件体系复查）。
         with:
           targets: wasm32-wasip2
+
+      # dtolnay action 的 targets 只装到它选定的默认链（最新 stable）；仓库
+      # rust-toolchain.toml 钉 1.95.0 后 cargo 实际用钉链——钉链上缺
+      # wasm32-wasip2 = wasm fixture 构建 E0463 = 诚实 SKIP = plugins-wasm
+      # 安全测试（对抗 6 + e2e_guest 8 + sdk_dogfood 2 + wit_drift 1）在
+      # Windows 全量 job 空转（BUG-20261128-038；2026-11-15 ET E0463 实录
+      # 同族，彼时只修了 extended-tests.yml 漏了本 job）。裸 rustup target
+      # add 落在 cwd 的 toolchain override（=钉链），不硬编码版本号（钉
+      # 升级无需改此处）。镜像 extended-tests.yml 同名步。
+      - name: Install wasm32-wasip2 on pinned toolchain
+        shell: bash
+        run: rustup target add wasm32-wasip2
 
       # cache-on-failure（2026-09-29 提速 P2，同 rust-check job 注释）
       # workspaces 收编三个示例插件（嵌套独立 workspace）：fixture 构建产物
@@ -472,11 +568,45 @@ jobs:
         shell: powershell
         run: Set-MpPreference -ExclusionPath "${{ github.workspace }}\target"
 
-      # nextest prebuilt 直装（秒级，2026-09-29 提速 P3）
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
+      # BUG-20261128-024：taiki-e/install-action 在 Windows 上靠 bash 解包，
+      # 坏 VM 波（partner-runner-images#169 家族，2026-11-28 全天 8+ 波）bash
+      # 启动即死=分片团灭单点——同舰队 ET UAT 腿与 windows-bin 不用
+      # install-action 全活，实证 bash 面是唯一死因。换 powershell 直拉
+      # prebuilt（同 repo 同 release 同资产），绕开 bash 依赖；
+      # api 带 GITHUB_TOKEN 防共享出口限流，下载/查询各带三次重试。
+      - name: Install cargo-nextest (bash-free prebuilt)
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $dest = "$env:USERPROFILE\.cargo\bin"
+          New-Item -ItemType Directory -Force $dest | Out-Null
+          $tmp = Join-Path $env:RUNNER_TEMP 'nextest.zip'
+          $hdr = @{ Authorization = "Bearer $env:GH_TOKEN"; 'User-Agent' = 'nemesisbot-ci' }
+          $rels = $null
+          for ($i = 0; $i -lt 3 -and -not $rels; $i++) {
+            try {
+              $rels = @(Invoke-RestMethod -Headers $hdr -Uri 'https://api.github.com/repos/nextest-rs/nextest/releases?per_page=20' |
+                Where-Object { $_.tag_name -like 'cargo-nextest-*' })
+            } catch { Start-Sleep -Seconds (5 * ($i + 1)) }
+          }
+          $rel = if ($rels -and $rels.Count -gt 0) { $rels[0] } else { $null }
+          if (-not $rel) { throw 'no cargo-nextest release found after retries' }
+          # 资产名带版本号（如 cargo-nextest-0.9.152-x86_64-pc-windows-msvc.zip），
+          # 精确名不成立，用通配
+          $asset = $rel.assets | Where-Object { $_.name -like 'cargo-nextest-*-x86_64-pc-windows-msvc.zip' } | Select-Object -First 1
+          if (-not $asset) { throw "x86_64-pc-windows-msvc zip asset not found in $($rel.tag_name)" }
+          for ($i = 0; $i -lt 3; $i++) {
+            # 无鉴权下载：browser_download_url 302 到 S3 预签 URL，带
+            # Authorization 头有被 S3 拒收风险；资产公开无需 token
+            try { Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmp; break }
+            catch { if ($i -eq 2) { throw }; Start-Sleep -Seconds (5 * ($i + 1)) }
+          }
+          Expand-Archive -Path $tmp -DestinationPath (Join-Path $env:RUNNER_TEMP 'nextest-x') -Force
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'nextest-x\cargo-nextest.exe') $dest -Force
+          & (Join-Path $dest 'cargo-nextest.exe') --version
 
       - name: Setup Node.js (Vue 前端构建)
         uses: actions/setup-node@v5
@@ -679,7 +809,7 @@ jobs:
         shell: bash
         run: bash "$GITHUB_WORKSPACE/.github/scripts/dump-env.sh"
 
-      - name: Install Rust toolchain (rust-toolchain.toml 钉 stable)
+      - name: Install Rust toolchain (rust-toolchain.toml 钉链)
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo build

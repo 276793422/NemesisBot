@@ -1919,14 +1919,26 @@ async fn live_store_drives_search_store_forget_vector_paths() {
         mgr.delete_by_id(&id).await.unwrap(),
         "delete_by_id must report the entry found"
     );
-    // General-store deletion goes through forget().
+    // BUG-20261130-071 起 delete_by_id 是全删（episodic + vector + keyword
+    // 副本一并）——同 id 再 forget 报 false（无残留可删）是新契约。
     let forgot = mgr.forget(&id).await.unwrap();
-    assert!(forgot, "forget must report the entry deleted");
+    assert!(!forgot, "full deletion leaves nothing for forget to remove");
+
+    // forget() 通路仍需独立验证：第二条目直接走 forget。
+    let id2 = mgr
+        .store_entry(Entry::new(
+            MemoryType::LongTerm,
+            "second needle for forget path".to_string(),
+        ))
+        .await
+        .expect("store second entry");
+    let forgot2 = mgr.forget(&id2).await.unwrap();
+    assert!(forgot2, "forget must report the entry deleted");
 
     let remaining = mgr.list(None, 50, 0).await.unwrap();
     assert!(
-        remaining.iter().all(|e| e.id != id),
-        "entry {id} survived delete_by_id + forget"
+        remaining.iter().all(|e| e.id != id && e.id != id2),
+        "entries {id}/{id2} survived delete_by_id + forget"
     );
 }
 
@@ -2323,4 +2335,33 @@ async fn delete_paths_run_outside_vector_store_guard() {
 fn r2590_memory_manager_is_send_and_static() {
     fn assert_send_static<T: Send + 'static>() {}
     assert_send_static::<crate::manager::MemoryManager>();
+}
+
+// ============================================================
+// BUG-20261130-071：delete_by_id 必须连带删通用 store（keyword 侧）副本
+// ============================================================
+
+#[tokio::test]
+async fn delete_by_id_also_removes_keyword_store_copy() {
+    // 回归锁：以 Episodic 类型存入通用 store 的条目，memory_tools 分诊按
+    // typ 走 episodic 专删通路（manager.delete_by_id）——旧实现只删
+    // episodic 文件 + vector 镜像，keyword 副本幸存：get（keyword 优先）
+    // 与 search 的 keyword fallback 仍能召回，工具却报「已删除」。
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::new(dir.path());
+    let mgr = MemoryManager::new(&config);
+
+    let entry = Entry::new(
+        MemoryType::Episodic,
+        "episodic-typed general entry".to_string(),
+    );
+    let id = mgr.store_entry(entry).await.unwrap();
+    assert!(mgr.get(&id).await.unwrap().is_some(), "删除前必须可见");
+
+    let removed = mgr.delete_by_id(&id).await.unwrap();
+    assert!(removed, "通用 store 副本命中必须计入删除结果");
+    assert!(
+        mgr.get(&id).await.unwrap().is_none(),
+        "keyword store 副本必须随 delete_by_id 一并清除"
+    );
 }
