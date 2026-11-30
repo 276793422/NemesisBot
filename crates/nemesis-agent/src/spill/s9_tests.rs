@@ -5,6 +5,9 @@
 //! - 168-170：dir_empty 但 remove_dir 失败（空目录带 readonly 属性；
 //!   同上探针门控）。
 //! - 185-187/194：root 下散落文件的过期删除失败 warn。
+//! - BUG-20261201-128：cleanup_expired 韧性删除——过期文件被外部独占
+//!   句柄（AV/索引器形态）持有时清扫仍须删掉（Windows 形态，share_mode(0)
+//!   + 延迟释放 + 重试窗内成功）。
 //! - 90：spill_tool_result 的 `path.parent() None` 分支——join 出的路径
 //!   恒有 parent，结构性不可达（见报告豁免组）。
 //! - 102-103：write_all 中途失败 → 盘满/IO 错误级，机器依赖。
@@ -193,5 +196,53 @@ fn cleanup_expired_disabled_and_missing_root() {
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!(cleanup_expired(&root, 0), 0);
     assert_eq!(cleanup_expired(&root, 7), 0, "missing root → 0");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// BUG-20261201-128 红证锁：过期 spill 文件被外部进程瞬时独占句柄持有
+/// （AV/索引器形态——share_mode(0) 无任何共享位）时，清扫仍须删掉它。
+/// 修复前裸 remove 单发必败（deleted=0、文件残留、目录不摘）；韧性包装
+/// 退避重试窗（~4.4s）内句柄释放后成功。Windows 形态独有（独占句柄拒绝
+/// 删除是 Windows 语义；POSIX unlink 不受打开句柄约束）。
+#[cfg(windows)]
+#[test]
+fn cleanup_expired_survives_transient_handle_hold() {
+    let root = temp_root("handle_hold");
+    let _ = std::fs::remove_dir_all(&root);
+    let sess = root.join("s9hold");
+    std::fs::create_dir_all(&sess).unwrap();
+    let held = sess.join("held.txt");
+    std::fs::write(&held, "expired while held").unwrap();
+    age_file(&held, OLD);
+    // 对照：同目录一个无句柄过期文件照常删（钩住回归「全删不了」形态）。
+    let free = sess.join("free.txt");
+    std::fs::write(&free, "expired free").unwrap();
+    age_file(&free, OLD);
+
+    // 独占句柄持有者：~400ms 后释放（落在 fsutil 退避重试窗内）。
+    let held_path = held.clone();
+    let holder = std::thread::spawn(move || {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&held_path)
+            .expect("open exclusive handle");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        drop(f);
+    });
+    // 先等句柄确实建立，再起清扫——避免 sweep 先跑完、句柄未成立的红证
+    // 失效形态（那样新旧实现都绿，锁不住回归）。
+    std::thread::sleep(std::time::Duration::from_millis(150));
+
+    let deleted = cleanup_expired(&root, 1);
+    holder.join().unwrap();
+    assert_eq!(
+        deleted, 2,
+        "held file deleted via retry + free file directly"
+    );
+    assert!(!held.exists(), "held expired file must be gone after sweep");
+    assert!(!free.exists());
+    assert!(!sess.exists(), "emptied session dir removed on sweep");
     let _ = std::fs::remove_dir_all(&root);
 }

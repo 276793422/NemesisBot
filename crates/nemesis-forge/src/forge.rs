@@ -786,7 +786,14 @@ impl Forge {
         }
 
         if let Some(ref reflector) = self.reflector {
-            let removed = reflector.cleanup_reports(max_age as u64);
+            // BUG-20261201-128：清扫臂换装 spawn_blocking——reflector 内部
+            // 删除换 fsutil 韧性重试后，退避 sleep 不得占用 async worker
+            // （BUG-20261106-024 同款纪律）；join 失败按 0 删除诚实回落。
+            let reflector = reflector.clone();
+            let removed =
+                tokio::task::spawn_blocking(move || reflector.cleanup_reports(max_age as u64))
+                    .await
+                    .unwrap_or(0);
             if removed > 0 {
                 tracing::info!(removed, "[Forge] cleaned up old reports");
             }
