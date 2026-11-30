@@ -836,6 +836,19 @@ impl AgentLoop {
             &cont.tool_call_id,
             tool_result_content.clone(),
         );
+        // BUG-20261130-100：快照护栏保住的真实结果必须传导到活体装配——
+        // merge 后槽位内容 ≠ 回灌内容 = 快照已带真实结果且本次回灌（崩溃
+        // 恢复轮询的 "remote task not found" / 迟到重发）被拒，续行按快照
+        // 幸存结果进行；否则（占位被替换/槽位追加）恒等于回灌内容，行为
+        // 不变。此前活体装配无条件种入回灌内容：store 已落库的真实结果被
+        // not-found 冲掉，模型按「任务未找到」收口，快照里保住的真实结果
+        // 无人消费（发现 G 只在快照表征防住，活体表征缺口）。判定在 save
+        // 写回（按值消费 merged）之前完成。
+        let effective_result = crate::loop_continuation::effective_continuation_result(
+            &merged,
+            &cont.tool_call_id,
+            &tool_result_content,
+        );
         mgr.save_continuation_with_images(
             task_id,
             merged,
@@ -906,7 +919,7 @@ impl AgentLoop {
             &mut live_history,
             &cont.tool_call_id,
             task_id,
-            &tool_result_content,
+            &effective_result,
             &fallback_images,
         );
         instance.set_history(live_history);

@@ -1402,6 +1402,27 @@ pub(crate) fn merge_real_tool_result(
     messages
 }
 
+/// 续行回灌内容的最终裁决（BUG-20261130-100）：[`merge_real_tool_result`]
+/// （快照护栏）之后读回该 tool 槽位的内容。护栏生效（快照已带真实结果、
+/// 本次回灌被拒——崩溃恢复轮询的 "remote task not found" / 迟到重发）时
+/// 返回快照幸存结果，活体装配必须按它续行而不是按回灌内容；护栏未生效
+/// （占位被替换 / 槽位由追加产生）时返回值恒等于回灌内容，行为不变。
+/// 快照侧「仅占位才替换」的语义由此传导到活体侧，两侧统一 first-real-wins
+/// （任务结果不可变：完成即终值，重派 = 新 task_id，同 id 不同真实结果
+/// 形态不存在）。槽位缺失理论不可达（merge 恒替换或追加），兜底回回灌
+/// 内容。全部纯函数（无 IO），四态单测见 effective_result_tests。
+pub(crate) fn effective_continuation_result(
+    merged: &[LlmMessage],
+    tool_call_id: &str,
+    callback_content: &str,
+) -> String {
+    merged
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(tool_call_id))
+        .map(|m| m.content.clone())
+        .unwrap_or_else(|| callback_content.to_string())
+}
+
 /// 续行回主路（2026-11-12）B1#2：真实任务结果种入**活体历史**
 /// （`ConversationTurn` 形态，与快照 LlmMessage 表征的
 /// [`merge_real_tool_result`] 并列——双表征更新，§4.2）。
@@ -2272,3 +2293,9 @@ mod truncation_tests;
 // task_failed Error 文本）+ 图片引用补挂 + 幂等覆盖。
 #[cfg(test)]
 mod apply_result_tests;
+
+// BUG-20261130-100：effective_continuation_result 四态
+// （占位被替换 / 真实幸存胜 not-found / 幂等重发 / 追加兜底）+
+// 多槽位精确取位，均走 merge→effective 组合链。
+#[cfg(test)]
+mod effective_result_tests;
