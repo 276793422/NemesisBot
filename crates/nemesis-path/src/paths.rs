@@ -515,7 +515,7 @@ pub fn workspace_dir(home_dir: &Path) -> PathBuf {
 /// 惯例）；用户点名路径 / 历史引用不受清扫影响（引用即路径，文件被清扫后
 /// 水合降级为 `[图片已失效]` 占位）。
 pub fn resolve_uploads_dir_in_workspace(workspace: &Path) -> PathBuf {
-    workspace.join("uploads")
+    workspace.join(UPLOADS_SEGMENT)
 }
 
 // --- cluster 区（peers.toml 读写方：nemesis-cluster / nemesis-web / CLI） ---
@@ -567,47 +567,189 @@ pub fn resolve_tasks_db_path_in_workspace(workspace: &Path) -> PathBuf {
 
 // --- Agent 持久实体区（agents 记录在 tasks.db；home/记忆命名空间在此） ---
 
-/// `<workspace>/agents` —— Agent 实体根目录（每 agent 一个 `<id>/` 子目录，
-/// home 物化在 `<id>/home/`）。`agent_id` 必须是受控生成的 uuid（创建点
-/// 校验），禁止把用户输入直接拼进本路径。
+/// workspace 内 **agents 树根段**名（`<workspace>/agents` 顶层的固定目录
+/// 名——会话资产树 / 实体段 / 扁平存量位共用的根）。形状词表单一真相源
+/// 成员：树内枚举器与任何需要该目录名的代码引用本常量或
+/// [`fn@resolve_agents_root_in_workspace`]，禁止手拼字面量（源码门禁测试
+/// 钉住，见 `tests/path_shape_gate.rs`）。
+pub const AGENTS_ROOT_SEGMENT: &str = "agents";
+
+/// `agents/` 树的**实体段**名（taskstore AgentRecord 的固定词段；与会话
+/// 类型段 / hex id 同层不撞名）。形状词表单一真相源：树内枚举器（walk /
+/// sweep / audit / 全景清单）必须引用本常量或 [`fn@resolve_agent_entities_root_in_workspace`]，
+/// 禁止手拼字面量（源码门禁测试钉住，见 `tests/path_shape_gate.rs`）。
+pub const ENTITY_SEGMENT: &str = "agent";
+
+/// `agents/` 树的**home 段**名（实体 home / 会话 home 共用的末段词）。
+/// 同上纪律：nemesis-path 之外禁止手拼字面量，一律引用本常量。
+pub const HOME_SEGMENT: &str = "home";
+
+/// home 内**uploads 叶子**名（会话/实体 home 的媒体暂存区）。
+pub const UPLOADS_SEGMENT: &str = "uploads";
+
+/// `<workspace>/agents` —— Agent 持久实体区根目录。树内三类段并存：
+/// - 类型段（chat/project/im/…八值，会话资产树，见
+///   [`resolve_typed_agent_home_in_workspace`]）；
+/// - [`ENTITY_SEGMENT`] 实体段（taskstore AgentRecord 的 home，见
+///   [`resolve_agent_home_in_workspace`]——`agent` 是固定词段，与会话
+///   类型段 / hex id 同层不撞名）；
+/// - 扁平存量位 `<id>/`（拍板 4 永久保留的旧会话位置，只读不改）。
+///
+/// `agent_id` 必须是受控生成的 uuid（创建点校验），禁止把用户输入直接
+/// 拼进本路径。
 pub fn resolve_agents_root_in_workspace(workspace: &Path) -> PathBuf {
-    workspace.join("agents")
+    workspace.join(AGENTS_ROOT_SEGMENT)
 }
 
-/// `<workspace>/agents/<id>/home` —— Agent home（记忆/浏览器 profile/
+/// `<workspace>/agents/agent` —— 实体段根（枚举器入口：全景清单 / 审计 /
+/// 清扫器遍历实体 id 列表用）。点函数消费者走
+/// [`fn@resolve_agent_home_in_workspace`]；只有**枚举器**需要本函数。
+pub fn resolve_agent_entities_root_in_workspace(workspace: &Path) -> PathBuf {
+    resolve_agents_root_in_workspace(workspace).join(ENTITY_SEGMENT)
+}
+
+/// `<home>/uploads` —— 会话/实体 home 内媒体暂存区（uploads sweeper 与
+/// 上传落盘点共用；叶子名 [`UPLOADS_SEGMENT`] 单一真相源）。
+pub fn resolve_uploads_dir_in_home(home: &Path) -> PathBuf {
+    home.join(UPLOADS_SEGMENT)
+}
+
+/// `<workspace>/agents/agent/<id>/home` —— Agent 持久实体（taskstore
+/// AgentRecord：kind=selfbuilt/project）的 home（记忆/浏览器 profile/
 /// 凭据引用锚点；自建 agent 的 exec_root 亦指此处；项目 agent 的
 /// exec_root=项目目录、home 元数据仍在此）。
 ///
-/// `agent_id` **路径层消毒**（第十一轮横扫 2026-11-27）：生产形态 uuid
-/// simple hex 恒等；外部输入解析出的 id（WSAPI session_key 的 id 段等）
-/// 经 [`nemesis_utils::sanitize::sanitize_agent_id`] 白名单替换——`..` /
+/// 2026-11-30 收口（实体 home 归类 + 惰性物化）：实体 home 从旧扁平位
+/// `agents/<id>/home` 收进 `agent/` 类型词段（此前与会话存量扁平位
+/// 同层——`agents/` 根下裸 hex 目录「看不出是什么实体」的归类债，生产
+/// 验收异常 #1）。存量迁移 boot 自愈（nemesisbot `agents::
+/// migrate_entity_homes`）。`agent_id` **路径层消毒**（第十一轮横扫
+/// 2026-11-27）：生产形态 uuid simple 恒等；外部输入解析出的 id
+/// （WSAPI session_key 的 id 段等）经
+/// [`nemesis_utils::sanitize::sanitize_agent_id`] 白名单替换——`..` /
 /// 路径分隔符 / 控制字符不再进 join（曾只靠本族注释的「禁止用户输入
 /// 直拼」约定，knowledge handler 实证违反可把配置写出 workspace）。
-/// confine 语义：恶意形态落 `<workspace>/agents/<消毒名>/`（inert 目录，
-/// 无越界）。派生函数（browser-profile / config / knowledge config）全经
-/// 本函数，单一修复点。
+/// confine 语义：恶意形态落 `<workspace>/agents/agent/<消毒名>/`
+/// （inert 目录，无越界）。派生函数（browser-profile / config /
+/// knowledge config）全经本函数，单一修复点。
 pub fn resolve_agent_home_in_workspace(workspace: &Path, agent_id: &str) -> PathBuf {
     resolve_agents_root_in_workspace(workspace)
+        .join(ENTITY_SEGMENT)
         .join(nemesis_utils::sanitize::sanitize_agent_id(agent_id))
-        .join("home")
+        .join(HOME_SEGMENT)
 }
 
-/// `<workspace>/agents/<id>/home/browser-profile` —— Agent 浏览器身份目录
+/// v3 全体会话目录（2026-11-28 计划）：`agents/{类型}/{id}/home`（类型段
+/// 在场）或 `agents/{id}/home`（类型段 None = 存量扁平位，拍板 4 永久
+/// 保留）。类型段值域 = `nemesis_path::session_kind::TYPE_SEGMENTS` 八值
+/// （chat/project/im/cluster/board/workflow/acp/heartbeat——固定小写词，
+/// 与自建 agent 的 hex id 同层不撞名）。`agent_id` 消毒同
+/// [`resolve_agent_home_in_workspace`]（单一真相源，白名单替换）。
+///
+/// 注意：`None` 臂（扁平位）是**会话**存量语义（2026-11-30 实体 home
+/// 收口后实体不再落扁平位——实体走 [`resolve_agent_home_in_workspace`]
+/// 的 `agent/` 段；扁平位只剩会话资产树）。会话侧「无类型段」消费方
+/// 必须显式传 `None` 走本函数，不得借实体函数表达扁平语义。
+pub fn resolve_typed_agent_home_in_workspace(
+    workspace: &Path,
+    type_segment: Option<&str>,
+    agent_id: &str,
+) -> PathBuf {
+    let id = nemesis_utils::sanitize::sanitize_agent_id(agent_id);
+    match type_segment {
+        Some(t) if !t.is_empty() => resolve_agents_root_in_workspace(workspace)
+            .join(t)
+            .join(id)
+            .join(HOME_SEGMENT),
+        _ => resolve_agents_root_in_workspace(workspace)
+            .join(id)
+            .join(HOME_SEGMENT),
+    }
+}
+
+/// 树内会话 chat_log 固定文件名（`agents/{类型}/{id}/home/` 之下不用
+/// sanitize 键名，一律固定名——树目录本身已按会话隔离；全局平面位（存量）
+/// 继续用 sanitize 键名，两套命名永不混用）。单一真相源：nemesis-agent
+/// `chat_log::home_files::CHAT_LOG` 等派生常量（`.pending`/`.iqueue`/
+/// `.notices` 后缀族）均由本常量合成。
+pub const TYPED_HOME_CHAT_LOG: &str = "chat_log.jsonl";
+
+/// 受控 home id 形态校验：32 位小写 hex（受控生成的 uuid simple 形态）。
+/// 真相源自 nemesis-agent `session_home` 上移（v3 批次 6）：路径段形态
+/// 校验属本 crate 职责，锚驱动树枚举（
+/// [`anchored_tree_chat_logs_in_workspace`]）与 agent 侧分派/对账消费
+/// 同源；`session_home::is_controlled_home_id` 现为委托薄包装。
+pub fn is_controlled_home_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// v3 批次 6 独立直读者共享枚举：锚驱动的树内会话 chat_log 目标清单
+/// `(jsonl 路径, 消毒键 stem)`。枚举源 = 平面 meta 侧车（锚恒平面位——
+/// 锚必须落在不知道树的位置才可发现，v3 鸡生蛋锚点纪律）：`{safe}.meta.json`
+/// 的文件名 stem 即消毒键；`home_agent_id`（[`is_controlled_home_id`]）+
+/// `home_type`（[`crate::session_kind::is_valid_type_segment`]）齐全且树内
+/// chat_log 已物化才产出——解析失败/锚缺席/未物化 = 该会话记录面仍在
+/// 平面位，平面扫描已覆盖，跳过。纯磁盘只读，不触进程单例；检索索引
+/// （nemesis-agent history_search）/画像采集/forge 学习证据（nemesis-forge）
+/// 三消费方同源。结果按路径升序（read_dir 顺序是平台实现细节）。
+pub fn anchored_tree_chat_logs_in_workspace(workspace: &Path) -> Vec<(PathBuf, String)> {
+    let dir = resolve_session_logs_dir_in_workspace(workspace);
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ent in rd.flatten() {
+        let Ok(name) = ent.file_name().into_string() else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".meta.json") else {
+            continue;
+        };
+        let Ok(data) = std::fs::read_to_string(ent.path()) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&data) else {
+            continue;
+        };
+        let Some(id) = v
+            .get("home_agent_id")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty() && is_controlled_home_id(s))
+        else {
+            continue;
+        };
+        let Some(t) = v
+            .get("home_type")
+            .and_then(|x| x.as_str())
+            .filter(|t| crate::session_kind::is_valid_type_segment(t))
+        else {
+            continue;
+        };
+        let jsonl =
+            resolve_typed_agent_home_in_workspace(workspace, Some(t), id).join(TYPED_HOME_CHAT_LOG);
+        if jsonl.is_file() {
+            out.push((jsonl, stem.to_string()));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// `<workspace>/agents/agent/<id>/home/browser-profile` —— Agent 浏览器身份目录
 /// （常驻执行体 spawn 时经 `NEMESISBOT_BROWSER_PROFILE` 注入，
 /// MCP browser 工具消费为 Chromium `--user-data-dir`——登录态/cookie 跨
 /// 任务与跨执行体重建保持，宿主与 agent 间、agent 相互间身份隔离）。
 pub fn resolve_agent_browser_profile_in_workspace(workspace: &Path, agent_id: &str) -> PathBuf {
     resolve_agent_home_in_workspace(workspace, agent_id).join("browser-profile")
 }
-
-/// `<workspace>/agents/<id>/home/config` —— Agent 专题配置目录
+/// `<workspace>/agents/agent/<id>/home/config` —— Agent 专题配置目录
 /// （home/config/ 子目录：与 workspace 级 config/ 专题文件模式同构的
 /// per-agent 新规范；知识库重定向等 per-agent 专题配置落此处）。
 pub fn resolve_agent_config_dir_in_workspace(workspace: &Path, agent_id: &str) -> PathBuf {
     resolve_agent_home_in_workspace(workspace, agent_id).join("config")
 }
 
-/// `<workspace>/agents/<id>/home/config/config.knowledge.json` —— Agent
+/// `<workspace>/agents/agent/<id>/home/config/config.knowledge.json` —— Agent
 /// 知识库重定向配置（天工系统 v1；与 main 侧
 /// [`resolve_workspace_knowledge_config_path_in_workspace`] 同 schema）。
 pub fn resolve_agent_knowledge_config_path_in_workspace(
@@ -1138,6 +1280,11 @@ pub const WORKSPACE_IGNORED_DIRS: &[&str] = &[
     "config",
     "tools",
     "security_chain",
+    // v3 全体会话目录树（`agents/{类型}/{uuid}/home/`，2026-11-28 计划
+    // 批次 1）：记录面进树后 fs_watcher 会把每个会话首写当外部修改注入
+    // 上下文、@补全会把树内固定名（chat_log.jsonl/todo.json 等）当项目
+    // 文件列出——整树属主，与 logs 同款忽略。
+    "agents",
 ];
 
 /// 文件扩展名忽略（如 `*.jsonl` 会话流水、sqlite 主/侧车文件）。

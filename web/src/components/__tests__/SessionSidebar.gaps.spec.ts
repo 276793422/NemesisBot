@@ -127,7 +127,7 @@ beforeEach(() => {
   clearMock.mockReset().mockResolvedValue({})
   exportMock.mockReset().mockResolvedValue({ messages: [] })
   turnsMock.mockReset().mockResolvedValue({ turns: [], total_messages: 0, total_turns: 0 })
-  removeProjectMock.mockReset().mockResolvedValue({ removed: P1 })
+  removeProjectMock.mockReset().mockResolvedValue({ removed: P1, deleted_sessions: 0, failed_sessions: [] })
   renameProjectMock.mockReset().mockResolvedValue({ project: { ...P1, name: '改名' } })
   openProjectDirMock.mockReset().mockResolvedValue({ opened: 'C:/x' })
   snoozeMock.mockReset().mockResolvedValue({})
@@ -883,7 +883,7 @@ describe('SessionSidebar 会话置顶与项目置顶', () => {
     expect(w.find('.group-header .pin-flag').exists()).toBe(true)
     await clickGroupMenu(w, 'p1', '移除项目')
     await flushPromises()
-    expect(removeProjectMock).toHaveBeenCalledWith('p1')
+    expect(removeProjectMock).toHaveBeenCalledWith('p1', false)
     expect(localStorage.getItem('nb_pinned_projects')).toBe('[]') // unpinProjectIfRemoved
     expect(w.findAll('.group-header .group-name').map((n: any) => n.text().trim())).toEqual(['已移除'])
     expect(w.find('.session-item[data-session-id="x1"]').exists()).toBe(true)

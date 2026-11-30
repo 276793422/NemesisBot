@@ -249,3 +249,73 @@ async fn l19_normal_batch_unchanged_source_order() {
         assert!(!pc.validation_failed);
     }
 }
+
+// ---------- （审计链源序闸 2026-11-28）管线闸 plumbing 钉子 ----------
+
+/// 闸 FIFO 出票序 = join_all 首次 poll 序（=模型源序）：三个 future 按源序
+/// 构造 join_all，各自 acquire→记账→持闸→放行，入闸记账序必须 [0,1,2]。
+/// 这是 dispatch impl 安全段（审计落账）恢复源序所依赖的机制（tokio
+/// Semaphore 公平队列 + join_all 顺序首 poll）。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // _POOL_SER 序列化闸有意跨 await 持有
+async fn l19_batch_gate_fifo_entry_order_matches_source_order() {
+    let _ser = L19_POOL_SER.lock();
+    let agent_loop = AgentLoop::new(Box::new(MockLlmProvider), test_config());
+    let gate = agent_loop.register_batch_pipeline_gate("batch-l19-fifo");
+    // 注册可查取。
+    assert!(agent_loop.batch_pipeline_gate("batch-l19-fifo").is_some());
+
+    let entry: parking_lot::Mutex<Vec<usize>> = parking_lot::Mutex::new(Vec::new());
+    let futs = (0..3usize).map(|i| {
+        let gate = gate.clone();
+        let entry = &entry;
+        async move {
+            let _permit = gate.acquire_owned().await.expect("gate closed");
+            entry.lock().push(i);
+            // 持闸窗口：模拟安全段耗时（无并发争用下的管线工作）。
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            // permit drop = 放行。
+        }
+    });
+    let _ = futures::future::join_all(futs).await;
+
+    assert_eq!(
+        *entry.lock(),
+        vec![0, 1, 2],
+        "入闸序必须 = join_all 源序（审计链源序机制依赖）"
+    );
+
+    agent_loop.remove_batch_pipeline_gate("batch-l19-fifo");
+    assert!(agent_loop.batch_pipeline_gate("batch-l19-fifo").is_none());
+}
+
+/// 批生命周期配对：真实 3 调批跑完 precompute 后闸表必须空（注册→批尾
+/// 摘除成对；estop 中断臂同一收口点，此处钉正常臂）。安全插件缺席
+/// （AgentLoop::new 裸装配）时闸不被消费——本钉只管表项清理，消费序由
+/// l19_batch_gate_fifo_entry_order_matches_source_order + e2e v_batch v3 钉。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // _POOL_SER 序列化闸有意跨 await 持有
+async fn l19_batch_gate_registered_and_removed_per_batch() {
+    let _ser = L19_POOL_SER.lock();
+    let _logs = capture_logs();
+    let mut agent_loop = AgentLoop::new(Box::new(MockLlmProvider), test_config());
+    agent_loop.register_tool(
+        "l19echo".to_string(),
+        Box::new(CountingEchoTool {
+            executions: std::sync::Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+
+    let calls: Vec<_> = (0..3)
+        .map(|i| echo_call(&format!("g{i}"), &format!(r#"{{"i":{i}}}"#)))
+        .collect();
+    let out = agent_loop
+        .precompute_parallel_batch(&calls, &l19_ctx(), 0, false, None, None, Vec::new())
+        .await;
+    assert_eq!(out.len(), 3);
+
+    assert!(
+        agent_loop.batch_pipeline_gates.lock().is_empty(),
+        "批尾闸表必须清空（register/remove 配对），泄漏会随批数无界增长"
+    );
+}

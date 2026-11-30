@@ -608,11 +608,14 @@ pub fn build_agent_loop(
         // script 注册表车道共用本 channel。
         Some(&knowledge_handle),
     )?;
-    // 主 loop 常驻路由——解析闭包按 kind=main 现查 agents 表
-    // （main 记录 exec_root=workspace，与 per-call 通道同一 cwd 锚语义）。
+    // 主 loop 常驻路由——main 无实体（2026-11-29 退役：agents 表不再有
+    // main 记录、无实体目录），身份静态合成：agent_id="main"、
+    // exec_root=workspace（与旧 seed 记录同值，cwd 锚语义不变）。记录
+    // 缺席 = 档位路由恒 process 档（VM 档车辆 = 项目/selfbuilt 会话）。
+    let main_exec_root = workspace_dir.clone();
     let persistent_route = persistent_route_for(
         shared,
-        persistent_resolve_by(|rec| rec.kind == nemesis_taskstore::agents::kind::MAIN),
+        std::sync::Arc::new(move || Some(("main".to_string(), main_exec_root.clone()))),
     );
     register_tools_and_mcp(
         &mut agent_loop,
@@ -658,6 +661,14 @@ pub fn build_agent_loop(
                 mgr.set_recall_gate(gate);
             }
         }
+        // v3 批次 4（①）：注入通道会话域解析器——fork / 新建项目（
+        // home_type=project）/ 新建 cluster worker（home_type=cluster）会话
+        // 注入各自私有池；其余（含新建 chat / 存量绑定）= None 回落固定臂
+        // shared.memory_manager（全局池，普通会话行为零变化）。与 memory
+        // 工具四件套同源（同一解析真相源 + 同一域构造单点，见
+        // build_inject_domain_resolver——recall gate/内容闸/域形态构造随域
+        // 自动生效）。
+        agent_loop.set_memory_inject_domain_resolver(Some(build_inject_domain_resolver(shared)));
     }
     #[cfg(not(feature = "memory"))]
     {

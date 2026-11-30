@@ -217,7 +217,8 @@ fn test_scan_multiple_questions_each_a_candidate() {
 #[test]
 fn test_scan_workspace_logs_sorted_and_filtered() {
     let dir = tempfile::tempdir().unwrap();
-    let logs = dir.path().join("session_logs");
+    let ws = dir.path();
+    let logs = ws.join("logs").join("session_logs");
     std::fs::create_dir_all(&logs).unwrap();
     // 写两个会话（乱序创建时间——目录序不可依赖，扫描必须显式排序稳定）
     let rows_a = [
@@ -234,20 +235,79 @@ fn test_scan_workspace_logs_sorted_and_filtered() {
     std::fs::write(logs.join("web_1.meta.json"), "{}").unwrap();
     std::fs::write(logs.join("boundary_20261124"), "").unwrap();
     std::fs::create_dir_all(logs.join("nested_dir")).unwrap();
-    let drafts = scan_workspace_logs(&logs);
+    let drafts = scan_workspace_logs(ws);
     assert_eq!(drafts.len(), 2, "meta/boundary/子目录全过滤");
     // 显式排序：web_1 在前
     assert_eq!(drafts[0].session_key, "web_1");
     assert_eq!(drafts[0].goal, "A 会话目标");
     assert_eq!(drafts[1].session_key, "web_2");
-    // 目录缺席 = 空（合法初态）
+    // workspace 缺席 = 空（合法初态）
     assert!(scan_workspace_logs(&dir.path().join("missing")).is_empty());
+}
+
+#[test]
+fn test_scan_workspace_logs_includes_tree_chat_logs() {
+    // v3 批次 6 双根聚合（D20 回归锁）：锚 meta + 树内 chat_log 的会话与
+    // 平面会话同权取证；同 stem 平面残留剔除；树内场景戳走虚拟平面路径。
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    let logs = ws.join("logs").join("session_logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let mk_rows = |goal: &str| -> Vec<u8> {
+        log_bytes(&[
+            user_row(goal),
+            assistant_row("done", vec![question_tool_record(ASK_ARGS, ANSWERED)]),
+        ])
+    };
+    // 平面会话
+    std::fs::write(logs.join("flat_1.jsonl"), mk_rows("平面目标")).unwrap();
+    // 树会话：锚 meta（受控 id + 合法类型段）+ 树内 chat_log；锚 meta 带
+    // project_id → 树内条目场景戳必须命中（虚拟平面路径构造）
+    let tree_id = "d".repeat(32);
+    std::fs::write(
+        logs.join("web_tree.meta.json"),
+        format!(
+            r#"{{"key":"agent:main:session:web_tree","home_agent_id":"{tree_id}","home_type":"chat","project_id":"prj-tree"}}"#
+        ),
+    )
+    .unwrap();
+    let tree_home = ws.join("agents").join("chat").join(&tree_id).join("home");
+    std::fs::create_dir_all(&tree_home).unwrap();
+    std::fs::write(tree_home.join("chat_log.jsonl"), mk_rows("树内目标")).unwrap();
+
+    let drafts = scan_workspace_logs(ws);
+    assert_eq!(drafts.len(), 2, "平面 + 树内各一");
+    let tree_draft = drafts
+        .iter()
+        .find(|d| d.session_key == "web_tree")
+        .expect("树会话必须取证");
+    assert_eq!(tree_draft.goal, "树内目标");
+    assert_eq!(
+        tree_draft.scope.as_deref(),
+        Some("prj-tree"),
+        "树内场景戳走虚拟平面路径"
+    );
+
+    // 同 stem 双残留：平面旧文件（定形前残留）不再重复取证
+    std::fs::write(logs.join("web_tree.jsonl"), mk_rows("平面残留目标")).unwrap();
+    let drafts = scan_workspace_logs(ws);
+    assert_eq!(drafts.len(), 2, "同 stem 平面残留剔除");
+    assert_eq!(
+        drafts
+            .iter()
+            .find(|d| d.session_key == "web_tree")
+            .unwrap()
+            .goal,
+        "树内目标",
+        "树内是读面真相"
+    );
 }
 
 #[test]
 fn test_scan_stamps_scope_from_sidecar_project_id() {
     let dir = tempfile::tempdir().unwrap();
-    let logs = dir.path().join("session_logs");
+    let ws = dir.path();
+    let logs = ws.join("logs").join("session_logs");
     std::fs::create_dir_all(&logs).unwrap();
     let mk_rows = |goal: &str| -> Vec<u8> {
         log_bytes(&[
@@ -280,7 +340,7 @@ fn test_scan_stamps_scope_from_sidecar_project_id() {
     )
     .unwrap();
 
-    let drafts = scan_workspace_logs(&logs);
+    let drafts = scan_workspace_logs(ws);
     assert_eq!(drafts.len(), 5);
     let scope_of = |k: &str| {
         drafts

@@ -27,10 +27,9 @@
 //! short-circuit) remain unit-tested in `src/history_search/tests.rs`.
 
 use nemesis_agent::chat_log::{
-    append_chat_log, clear_chat_log, delete_chat_log, truncate_chat_log_rows,
+    append_chat_log, clear_chat_log, delete_chat_log, read_chat_log, truncate_chat_log_rows,
 };
 use nemesis_agent::history_search::{append_guard, reindex_session_logs, search};
-use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -275,15 +274,16 @@ fn test_truncate_invalidates_incremental_baseline() {
     append_chat_log(&k, "assistant", "second line slorvex also doomed");
     reindex_session_logs();
 
-    // Keep only the first row (rewind-style truncation).
-    let path = nemesis_path::default_path_manager()
-        .sessions_log_dir()
-        .join(format!("{stem}.jsonl"));
-    let first = {
-        let f = std::fs::File::open(&path).unwrap();
-        std::io::BufReader::new(f).lines().next().unwrap().unwrap()
-    };
-    let kept: Vec<serde_json::Value> = vec![serde_json::from_str(&first).unwrap()];
+    // Keep only the first row (rewind-style truncation). v3 记录面接线后
+    // assigned 键的 chat_log 落树内（agents/{类型}/{id}/home/chat_log.jsonl），
+    // 平面路径手拼会 NotFound——改走 read_chat_log 分派读（按内容标记取行，
+    // 不依赖窗口序）。
+    let (rows, _total, _more, _oldest) = read_chat_log(&k, usize::MAX, None);
+    let kept: Vec<serde_json::Value> = rows
+        .into_iter()
+        .filter(|r| r.to_string().contains("ancient line doomed qvex"))
+        .collect();
+    assert_eq!(kept.len(), 1, "按内容标记恰好取到首行: {kept:?}");
     let written = truncate_chat_log_rows(&k, &kept);
     assert_eq!(written, 1);
 

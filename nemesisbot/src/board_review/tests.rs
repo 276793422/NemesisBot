@@ -5148,6 +5148,7 @@ async fn sweep_second_stage_evidence_is_injected_into_prompt() {
         allow_selfcheck: false,
         evidence: Some("测试日志：assertion passed ×3".to_string()),
         retry: 0,
+        exec_session_key: None,
     };
     let reviewed = review_issue(&deps, issue.id, ctx)
         .await
@@ -5531,6 +5532,7 @@ async fn sweep_run_review_llm_call_failure_fails_immediately() {
         None,
         None,
         &[],
+        None,
     )
     .await
     .expect_err("调用失败必须报错");
@@ -5565,6 +5567,7 @@ async fn sweep_run_review_llm_exhausts_three_parse_rounds() {
         None,
         None,
         &[],
+        None,
     )
     .await
     .expect_err("3 轮解析全败必须报错");
@@ -5599,6 +5602,7 @@ async fn sweep_run_review_llm_retries_then_succeeds_and_readonly_mode() {
         None,
         None,
         &[],
+        None,
     )
     .await
     .expect("重试后必须成功");
@@ -5630,6 +5634,7 @@ async fn sweep_run_review_panel_single_delegates_and_multi_aggregates() {
         None,
         None,
         &[],
+        None,
     )
     .await
     .expect("单路必须成功");
@@ -5659,6 +5664,7 @@ async fn sweep_run_review_panel_single_delegates_and_multi_aggregates() {
         None,
         None,
         &[],
+        None,
     )
     .await
     .expect("多数票聚合必须成功");
@@ -5684,6 +5690,7 @@ async fn sweep_run_review_panel_single_delegates_and_multi_aggregates() {
         None,
         None,
         &[],
+        None,
     )
     .await
     .expect_err("全路解析失败必须报错");
@@ -5714,6 +5721,7 @@ async fn sweep_run_review_panel_overload_rejects_whole_batch_without_llm() {
         None,
         None,
         &[],
+        None,
     )
     .await
     .expect_err("字节超限必须全批拒绝");
@@ -7769,6 +7777,7 @@ async fn n2_review_failure_budget_exhausted_escalates() {
         allow_selfcheck: true,
         evidence: None,
         retry: 1,
+        exec_session_key: None,
     };
     let reviewed = review_issue(&deps, issue.id, ctx).await.expect("闭环");
     assert!(reviewed);

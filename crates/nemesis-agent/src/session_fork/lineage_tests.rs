@@ -171,11 +171,17 @@ fn independent_fork_skips_parent_meta_but_keeps_content_and_audit() {
     let new_key = info.new_key.clone();
 
     // 血缘未写：independent 形态下唯一建档点（write_session_parent）被
-    // 跳过，无 title/项目绑定时 meta 文件根本不落盘——生来无血缘的诚实
-    // 形态（sessions.list 从 jsonl 扫描派生，meta 缺席合法）。
+    // 跳过——meta 不带血缘字段（parent/forked_at_turn）。v3 定形后 jsonl
+    // 首写会给新会话建锚 meta（home_agent_id/home_type，记录面树内收敛
+    // 的正常产物），但「生来无血缘」的诚实形态不变（sessions.list 谱系
+    // 视图无父分支）。
+    let indep_meta = read_session_meta_full(&new_key);
     assert!(
-        read_session_meta_full(&new_key).is_none(),
-        "independent 且无 title/绑定 → 不落 meta 文件"
+        indep_meta
+            .as_ref()
+            .map(|m| m.parent.is_none() && m.forked_at_turn.is_none())
+            .unwrap_or(true),
+        "independent 且无 title/绑定 → meta 不带血缘字段"
     );
 
     // 内容拷贝照常（VERBATIM 前缀，2 轮 × 2 行 = 4 行）。

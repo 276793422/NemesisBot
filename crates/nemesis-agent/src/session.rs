@@ -387,33 +387,44 @@ impl SessionStore {
         // 会让随后的 save 用重建内容覆盖损坏文件、销毁证据), then the same
         // rebuild/empty fallback as before.
         if let Some(dir) = &self.storage_dir {
-            let path = dir.join(format!("{}.json", sanitize_filename(key)));
-            match std::fs::read_to_string(&path) {
-                // NotFound 是新会话常态（文件在 store 构造后才出现才是 Z1
-                // 的主场景），静默。
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                // BUG-20261115-021：读失败（权限/锁等）静默落穿重建臂 =
-                // 故障不可见。warn 留信号，行为不变。
-                Err(e) => tracing::warn!(
-                    "[session-store] sidecar {} 读取失败（走自愈重建）: {e}",
-                    path.display()
-                ),
-                Ok(data) => match serde_json::from_str::<StoredSession>(&data) {
-                    Ok(session) => {
-                        self.sessions
-                            .write()
-                            .unwrap()
-                            .insert(key.to_string(), session.clone());
-                        return session;
+            // v3 批次 1：双读候选（home/session.json → 平面旧位）。NotFound
+            // 落下一候选；读失败/解析失败 warn 后 break——损坏文件 warn 后
+            // 落穿重建臂是 BUG-20261115-021 的证据保全语义，不回退加载平面
+            // 旧残留（更旧数据不如 chat_log 自愈重建新鲜）。
+            for path in store_json_candidates(dir, key) {
+                match std::fs::read_to_string(&path) {
+                    // NotFound 是新会话常态（文件在 store 构造后才出现才是 Z1
+                    // 的主场景），静默。
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    // BUG-20261115-021：读失败（权限/锁等）静默落穿重建臂 =
+                    // 故障不可见。warn 留信号，行为不变。
+                    Err(e) => {
+                        tracing::warn!(
+                            "[session-store] sidecar {} 读取失败（走自愈重建）: {e}",
+                            path.display()
+                        );
+                        break;
                     }
-                    // BUG-20261115-021：解析失败静默落穿重建臂——随后 save
-                    // 会用重建内容覆盖原文件、销毁损坏证据（BUG-20261028-95
-                    // 同族的上游检测点补漏）。warn 后落穿，行为不变。
-                    Err(e) => tracing::warn!(
-                        "[session-store] sidecar {} 解析失败（走自愈重建）: {e}",
-                        path.display()
-                    ),
-                },
+                    Ok(data) => match serde_json::from_str::<StoredSession>(&data) {
+                        Ok(session) => {
+                            self.sessions
+                                .write()
+                                .unwrap()
+                                .insert(key.to_string(), session.clone());
+                            return session;
+                        }
+                        // BUG-20261115-021：解析失败静默落穿重建臂——随后 save
+                        // 会用重建内容覆盖原文件、销毁损坏证据（BUG-20261028-95
+                        // 同族的上游检测点补漏）。warn 后落穿，行为不变。
+                        Err(e) => {
+                            tracing::warn!(
+                                "[session-store] sidecar {} 解析失败（走自愈重建）: {e}",
+                                path.display()
+                            );
+                            break;
+                        }
+                    },
+                }
             }
         }
 
@@ -823,7 +834,9 @@ impl SessionStore {
             return Err("invalid session key for filename".into());
         }
 
-        let session_path = storage_dir.join(format!("{}.json", filename));
+        // v3 批次 1：写位分派一次定根——typed 会话落 home/session.json
+        //（定形内联兜底），其余落平面位（字节不变）。
+        let session_path = store_json_write_path(&storage_dir, key);
 
         // 落盘委托 REL-002 权威 helper（唯一 tmp + fsync + 失败清理；BUG-51
         // 同族迁移）。旧手搓版无 fsync：rename 落盘后进程崩溃可能留下空/半截
@@ -882,11 +895,35 @@ impl SessionStore {
             }
         }
 
+        // v3 批次 1：树内第二遍（八根 × home/session.json）。**平面先、树内
+        // 后**：同 key 双份（定形前旧快照残留 + 树内新真相）时树内条目覆盖
+        // 平面条目，最新数据赢。
+        walk_tree_session_files(storage_dir, |path| {
+            let Ok(data) = std::fs::read_to_string(path) else {
+                return;
+            };
+            match serde_json::from_str::<StoredSession>(&data) {
+                Ok(session) => {
+                    self.sessions
+                        .write()
+                        .unwrap()
+                        .insert(session.key.clone(), session);
+                    loaded += 1;
+                }
+                // BUG-20261115-021 同款容忍语义（见平面臂）。
+                Err(e) => {
+                    warn!(
+                        "[session-store] sidecar {} 解析失败，跳过（等 get_or_create 自愈重建）: {e}",
+                        path.display()
+                    );
+                }
+            }
+        });
+
         if loaded > 0 {
             info!("[SessionStore] Loaded {} sessions from disk", loaded);
         }
     }
-
     /// Get the number of stored sessions.
     pub fn len(&self) -> usize {
         self.sessions.read().unwrap().len()
@@ -908,9 +945,8 @@ impl SessionStore {
     /// running gateway) still refuses to collide with it.
     pub fn file_exists(&self, key: &str) -> bool {
         match &self.storage_dir {
-            Some(dir) => dir
-                .join(format!("{}.json", sanitize_filename(key)))
-                .exists(),
+            // v3 批次 1：双读候选任一在场（Z1 fork 冲突检查双根感知）。
+            Some(dir) => store_json_candidates(dir, key).iter().any(|p| p.exists()),
             None => false,
         }
     }
@@ -942,19 +978,21 @@ impl SessionStore {
     pub fn detach_session(&self, key: &str) -> bool {
         let existed = self.sessions.write().unwrap().remove(key).is_some();
 
-        // sessions/{sanitize}.json (LLM context store)
+        // sessions/{sanitize}.json (LLM context store)；v3 批次 1：双根候选
+        // 全删（typed 树内 + 平面残留），零定形。
         if let Some(dir) = &self.storage_dir {
-            let path = dir.join(format!("{}.json", sanitize_filename(key)));
-            // BUG-20261124-036：删除走 fsutil 韧性包装（重试退避，NotFound=Ok）。
-            // 裸单发 remove 在 Windows 瞬时句柄（AV/索引器）下失败 = warn 后
-            // 无重试面——内存条目已先摘、重启 store 重载残留 json，已
-            // detach 的上下文复活（同 clear_session 处自定性「最坏方向分叉」）。
-            if let Err(e) = nemesis_utils::fsutil::remove_file_retry(&path) {
-                warn!(
-                    file = %path.display(),
-                    error = %e,
-                    "[SessionStore] detach_session: failed to remove json"
-                );
+            for path in store_json_candidates(dir, key) {
+                // BUG-20261124-036：删除走 fsutil 韧性包装（重试退避，NotFound=Ok）。
+                // 裸单发 remove 在 Windows 瞬时句柄（AV/索引器）下失败 = warn 后
+                // 无重试面——内存条目已先摘、重启 store 重载残留 json，已
+                // detach 的上下文复活（同 clear_session 处自定性「最坏方向分叉」）。
+                if let Err(e) = nemesis_utils::fsutil::remove_file_retry(&path) {
+                    warn!(
+                        file = %path.display(),
+                        error = %e,
+                        "[SessionStore] detach_session: failed to remove json"
+                    );
+                }
             }
         }
         existed
@@ -978,16 +1016,18 @@ impl SessionStore {
         // Drop the in-memory entry (next get_or_create rebuilds an empty one).
         self.sessions.write().unwrap().remove(key);
         if let Some(dir) = &self.storage_dir {
-            let path = dir.join(format!("{}.json", sanitize_filename(key)));
-            // BUG-20261124-036：同 detach_session——fsutil 韧性包装消掉瞬时
-            // 句柄失败窗口。裸单发失败 = 盘上 json 残留 + 重启复活已清空
-            // 上下文（上方 FIX 注释自定性的「最坏方向分叉」残留窗口）。
-            if let Err(e) = nemesis_utils::fsutil::remove_file_retry(&path) {
-                warn!(
-                    file = %path.display(),
-                    error = %e,
-                    "[SessionStore] clear_session: failed to remove json"
-                );
+            // v3 批次 1：双根候选全删（零定形）。
+            for path in store_json_candidates(dir, key) {
+                // BUG-20261124-036：同 detach_session——fsutil 韧性包装消掉瞬时
+                // 句柄失败窗口。裸单发失败 = 盘上 json 残留 + 重启复活已清空
+                // 上下文（上方 FIX 注释自定性的「最坏方向分叉」残留窗口）。
+                if let Err(e) = nemesis_utils::fsutil::remove_file_retry(&path) {
+                    warn!(
+                        file = %path.display(),
+                        error = %e,
+                        "[SessionStore] clear_session: failed to remove json"
+                    );
+                }
             }
         }
     }
@@ -1107,51 +1147,54 @@ impl SessionStore {
         let mut deleted = 0usize;
         let mut keys_to_drop: Vec<String> = Vec::new();
 
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+        // 平面位扫描（旧形态，行为不变）。
+        let flat_files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect();
+        for (path, key) in scan_expired_files(flat_files, now, max_age_days) {
+            // Delete from disk.
+            if let Err(e) = std::fs::remove_file(&path) {
+                warn!(
+                    file = %path.display(),
+                    error = %e,
+                    "[SessionStore] cleanup: failed to delete file"
+                );
                 continue;
             }
-
-            // Read the file content to extract `updated` timestamp.
-            let data = match std::fs::read_to_string(&path) {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
-
-            let parsed: serde_json::Value = match serde_json::from_str(&data) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-
-            let updated_str = match parsed.get("updated").and_then(|v| v.as_str()) {
-                Some(s) => s,
-                None => continue,
-            };
-
-            let updated = match chrono::DateTime::parse_from_rfc3339(updated_str) {
-                Ok(dt) => dt.with_timezone(&Local),
-                Err(_) => continue,
-            };
-
-            let age_days = now.signed_duration_since(updated).num_days();
-            if age_days > max_age_days as i64 {
-                // Delete from disk.
-                if let Err(e) = std::fs::remove_file(&path) {
-                    warn!(
-                        file = %path.display(),
-                        error = %e,
-                        "[SessionStore] cleanup: failed to delete file"
-                    );
-                    continue;
-                }
-
-                // Record the session key (from parsed JSON) for in-memory removal.
-                if let Some(key) = parsed.get("key").and_then(|v| v.as_str()) {
-                    keys_to_drop.push(key.to_string());
-                }
-                deleted += 1;
+            if let Some(key) = key {
+                keys_to_drop.push(key);
             }
+            deleted += 1;
+        }
+
+        // v3 批次 1：树内扫描（八根 × home/session.json）。树内文件删除后
+        // 同 key 平面残留一并摘除——残留旧快照若留下，get_or_create 双读会
+        // 回落加载它（比 chat_log 自愈重建更旧的上下文复活）。
+        let mut tree_files = Vec::new();
+        walk_tree_session_files(&storage_dir, |p| tree_files.push(p.to_path_buf()));
+        for (path, key) in scan_expired_files(tree_files, now, max_age_days) {
+            if let Err(e) = std::fs::remove_file(&path) {
+                warn!(
+                    file = %path.display(),
+                    error = %e,
+                    "[SessionStore] cleanup: failed to delete file"
+                );
+                continue;
+            }
+            if let Some(key) = key {
+                let flat = flat_store_json_path(&storage_dir, &key);
+                if let Err(e) = nemesis_utils::fsutil::remove_file_retry(&flat) {
+                    warn!(
+                        file = %flat.display(),
+                        error = %e,
+                        "[SessionStore] cleanup: failed to remove flat residue"
+                    );
+                }
+                keys_to_drop.push(key);
+            }
+            deleted += 1;
         }
 
         // Drop in-memory cache entries.
@@ -1182,6 +1225,159 @@ impl SessionStore {
 /// 由白名单公共函数兜住）。
 fn sanitize_filename(key: &str) -> String {
     nemesis_utils::sanitize::sanitize_path_segment(key)
+}
+
+// ---------------------------------------------------------------------------
+// v3 会话资源收敛（批次 1）：store sidecar 双根寻址
+// ---------------------------------------------------------------------------
+
+/// 平面位 store sidecar 公式（旧形态，字节不变）。
+fn flat_store_json_path(storage_dir: &Path, key: &str) -> PathBuf {
+    storage_dir.join(format!("{}.json", sanitize_filename(key)))
+}
+
+/// v3 批次 1：从 store storage_dir 反推所属 workspace 根（树臂寻址边界）。
+/// 生产两形态：`<ws>/sessions`（主 / CLI / web fallback，剥一层）与
+/// `<ws>/sessions/cluster`（B 端 peer_chat store，剥两层）。store 是
+/// per-root 物件，树内寻址必须与自身根同界；其余形态（测试 tempdir /
+/// 自定义根）推导未必命中真实 workspace——树臂对账不过 = 诚实退化平面
+/// 行为，**绝不回退 singleton 解析**（测试进程 singleton 树是全进程共享
+/// 污染源，D21）。
+///
+/// 界内判据是 **workspace 等值**（`storage_derived_workspace(dir) ==
+/// chat_log::resolver_workspace()`），不是 `home.starts_with(ws)` 前缀——
+/// 生产两者恒等值（store 与 singleton 同 home 派生）；而「store = tempdir
+/// 直挂系统 temp」的测试形态下，共享 singleton 树
+/// （`<temp>/nb-agent-test-home-<pid>/workspace/...`）恰好落在前缀界内，
+/// 前缀对账形同虚设（s9 bus_flow 通用路由键串台的二次根因）。
+fn storage_derived_workspace(storage_dir: &Path) -> Option<PathBuf> {
+    if storage_dir.file_name().and_then(|n| n.to_str()) == Some("cluster") {
+        storage_dir
+            .parent()
+            .and_then(|s| s.parent())
+            .map(|p| p.to_path_buf())
+    } else {
+        storage_dir.parent().map(|p| p.to_path_buf())
+    }
+}
+
+/// 树臂界内对账（读侧 candidates 与写侧 write_path 共用的单一判据）：
+/// storage 推导根 == 记录面解析器 workspace 才算「本 store 的树」。
+fn tree_arm_in_bounds(storage_dir: &Path) -> bool {
+    storage_derived_workspace(storage_dir)
+        .is_some_and(|ws| ws == crate::chat_log::resolver_workspace())
+}
+
+/// v3 批次 1：store sidecar **读候选**（lenient 双读，拍板 4；零定形）。
+/// typed 锚齐全 **且** 树臂界内对账通过（workspace 等值，见
+/// tree_arm_in_bounds）→ `[home/session.json, 平面旧位]`（树内优先，平面
+/// 臂兜定形前旧快照残留）；其余 → `[平面位]`。读侧绝不触发定形。界内
+/// 对账在生产恒真（store 与 singleton 同 workspace 派生）；测试进程
+/// singleton 共享树 ≠ store tempdir workspace → 恒平面臂，get_or_create
+/// 不再吸收他测定形的 `home/session.json` 外来状态（s9 bus_flow 通用
+/// 路由键串台根因）。
+fn store_json_candidates(storage_dir: &Path, key: &str) -> Vec<PathBuf> {
+    let flat = flat_store_json_path(storage_dir, key);
+    if key.is_empty() {
+        return vec![flat];
+    }
+    match crate::chat_log::resolve_session_record_root(key) {
+        crate::chat_log::RecordRoot::SessionHome(home) if tree_arm_in_bounds(storage_dir) => {
+            vec![home.join(crate::chat_log::home_files::SESSION_JSON), flat]
+        }
+        _ => vec![flat],
+    }
+}
+
+/// v3 批次 1：store sidecar **写位分派**（save 单一入口）。锚齐全（已定
+/// 形）**且树臂界内对账通过**（workspace 等值，见 tree_arm_in_bounds）的
+/// 会话落 `<home>/session.json`；其余落平面位。**写侧不定形**——
+/// SessionStore 是派生缓存面，定形归记录真相面（jsonl append/admission
+/// 首触）；save 用与读侧 candidates 同一解析 + 同一界内对账（零副作用），
+/// 读写两面对称。生产时序保障：admission 首行 append 先定形，本 save 时
+/// 锚已在且界内 → 树内；sessions.create 的初始化 save（无 jsonl、分配点
+/// 不写类型段）→ 平面位（与 v3 前字节同位），首消息定形后下一 save 起
+/// 进树——平面初始化快照残留由读侧树内优先遮蔽 + cleanup 双删兜底。
+/// 不定形还有一层理由：save 会把任意键（含测试 tempdir store 的键）定形
+/// 进 singleton 工作区树，污染全局 meta 与树内枚举面；界内对账让测试
+/// 进程恒平面臂（save 只落自身 tempdir），跨用例零共享。
+fn store_json_write_path(storage_dir: &Path, key: &str) -> PathBuf {
+    if key.is_empty() {
+        return flat_store_json_path(storage_dir, key);
+    }
+    match crate::chat_log::resolve_session_record_root(key) {
+        crate::chat_log::RecordRoot::SessionHome(home) if tree_arm_in_bounds(storage_dir) => {
+            home.join(crate::chat_log::home_files::SESSION_JSON)
+        }
+        _ => flat_store_json_path(storage_dir, key),
+    }
+}
+
+/// v3 批次 1：树内 store sidecar 枚举（agents 根 × 八类型段 ×
+/// `{id}/home/session.json`，只报在场文件）。**根从 storage_dir 推导**
+/// （storage_derived_workspace：`<ws>/sessions` 剥一层 / `<ws>/sessions/cluster`
+/// 剥两层 = ws）而非 singleton——store 是 per-root 物件，树枚举必须与
+/// 自身根同界；非生产两形态的根（测试 tempdir / 自定义根）推导出的
+/// `agents/` 不存在 = 零命中，诚实退化平面行为（测试不再吸 singleton
+/// 树内数据造成跨用例污染）。调用方负责加载/清扫语义；顺序无关消费
+/// （HashMap 覆盖 / 按龄判定，不依赖枚举序——read_dir 顺序是平台实现
+/// 细节，遍历序不影响正确性）。
+fn walk_tree_session_files(storage_dir: &Path, mut f: impl FnMut(&Path)) {
+    let Some(ws) = storage_derived_workspace(storage_dir) else {
+        return;
+    };
+    let agents_root = nemesis_path::resolve_agents_root_in_workspace(&ws);
+    for seg in nemesis_path::session_kind::TYPE_SEGMENTS {
+        let Ok(ids) = std::fs::read_dir(agents_root.join(seg)) else {
+            continue;
+        };
+        for id in ids.flatten() {
+            let p = id
+                .path()
+                .join(nemesis_path::HOME_SEGMENT)
+                .join(crate::chat_log::home_files::SESSION_JSON);
+            if p.is_file() {
+                f(&p);
+            }
+        }
+    }
+}
+
+/// v3 批次 1：过期 sidecar 扫描（parse → 判龄），返回待删
+/// `(path, key: Option<String>)`。删除动作归调用方——树内文件删除需追加
+/// 同 key 平面残留双删。容忍语义与 load_from_disk 一致：损坏/缺 `updated`
+/// 的文件跳过不动。
+fn scan_expired_files(
+    paths: Vec<PathBuf>,
+    now: chrono::DateTime<Local>,
+    max_age_days: u64,
+) -> Vec<(PathBuf, Option<String>)> {
+    let mut expired = Vec::new();
+    for path in paths {
+        let Ok(data) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&data) else {
+            continue;
+        };
+        let Some(updated_str) = parsed.get("updated").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(updated) = chrono::DateTime::parse_from_rfc3339(updated_str) else {
+            continue;
+        };
+        let age_days = now
+            .signed_duration_since(updated.with_timezone(&Local))
+            .num_days();
+        if age_days > max_age_days as i64 {
+            let key = parsed
+                .get("key")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            expired.push((path, key));
+        }
+    }
+    expired
 }
 
 // ---------------------------------------------------------------------------

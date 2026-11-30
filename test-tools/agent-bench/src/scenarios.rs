@@ -1930,12 +1930,34 @@ async fn http_post_localhost(port: u16, path: &str, body: &str) -> Result<u16> {
         .ok_or_else(|| anyhow!("webhook 响应行解析失败: {head:?}"))
 }
 
-/// 事件场景的 chat_log jsonl 路径。
+/// 事件场景的 chat_log jsonl 路径（**v3 记录面读位解析**，与生产
+/// `resolve_session_record_root` 的 session 维同构——2026-11-28 event_wakeup
+/// 四连败根修：bench 会话键 `agent:main:session:*` 归 Chat 族 = 分配档
+/// typed，LLM 信封/回复行落 `agents/{类型}/{id}/home/chat_log.jsonl`，
+/// 旧平面位硬编码轮询必 miss。锚真相源 = 恒平面位的 sidecar meta
+/// `{safe_key}.meta.json` 的 `home_agent_id`+`home_type`；任一缺席 =
+/// 平面位回落（lenient 双读语义，存量/不分配档照旧））。
 fn event_chat_log(ws: &TestWorkspace, session_id: &str) -> std::path::PathBuf {
-    ws.workspace()
-        .join("logs")
-        .join("session_logs")
-        .join(format!("agent_main_session_{session_id}.jsonl"))
+    let session_key = format!("agent:main:session:{session_id}");
+    let safe = nemesis_utils::sanitize::sanitize_path_segment(&session_key);
+    let logs_dir = ws.workspace().join("logs").join("session_logs");
+    let flat = logs_dir.join(format!("{safe}.jsonl"));
+    let meta_text = std::fs::read_to_string(logs_dir.join(format!("{safe}.meta.json")));
+    if let Ok(text) = meta_text
+        && let Ok(v) = serde_json::from_str::<Value>(&text)
+    {
+        let id = v["home_agent_id"].as_str().filter(|s| !s.is_empty());
+        let t = v["home_type"].as_str().filter(|s| !s.is_empty());
+        if let (Some(id), Some(t)) = (id, t) {
+            return nemesis_path::resolve_typed_agent_home_in_workspace(
+                &ws.workspace(),
+                Some(t),
+                id,
+            )
+            .join(nemesis_path::TYPED_HOME_CHAT_LOG);
+        }
+    }
+    flat
 }
 
 /// 轮询 chat_log 等 assistant 回复行含 marker（事件注入的回复走服务端
@@ -1997,11 +2019,7 @@ async fn assert_session_quiet(
 
 /// 读 chat_log 内容面：找最新一条 `[事件:{rule_id}]` 用户行，返回其内容。
 fn last_event_row(ws: &TestWorkspace, session_id: &str, rule_id: &str) -> Result<String> {
-    let log_path = ws
-        .workspace()
-        .join("logs")
-        .join("session_logs")
-        .join(format!("agent_main_session_{session_id}.jsonl"));
+    let log_path = event_chat_log(ws, session_id);
     let log = std::fs::read_to_string(&log_path)
         .map_err(|e| anyhow!("chat_log 读取失败 {}: {e}", log_path.display()))?;
     let anchor = format!("[事件:{rule_id}]");

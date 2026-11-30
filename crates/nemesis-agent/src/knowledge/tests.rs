@@ -778,7 +778,13 @@ fn seed_global_ws(dir: &Path, workspace_cfg: Option<&str>, agents: &[(&str, &str
         std::fs::write(cfg_dir.join("config.knowledge.json"), json).unwrap();
     }
     for (id, json) in agents {
-        let agent_cfg = dir.join("agents").join(id).join("home").join("config");
+        // 实体段布局（2026-11-30 收口）：agents/agent/<id>/home/config。
+        let agent_cfg = dir
+            .join("agents")
+            .join("agent")
+            .join(id)
+            .join("home")
+            .join("config");
         std::fs::create_dir_all(&agent_cfg).unwrap();
         if !json.is_empty() {
             std::fs::write(agent_cfg.join("config.knowledge.json"), json).unwrap();

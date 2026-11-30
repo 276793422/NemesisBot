@@ -389,18 +389,14 @@ fn session_key() -> String {
 
 fn chat_log_path() -> std::path::PathBuf {
     crate::test_home::ensure_redirected(); // 直调单例前显式重定向（幂等；见 test_home doc）
-    let safe = nemesis_utils::sanitize::sanitize_path_segment(&session_key());
-    nemesis_path::default_path_manager()
-        .sessions_log_dir()
-        .join(format!("{safe}.jsonl"))
+    // v3 双根感知（D21）：落盘侧定形分派真相源取路——append 后定形已完成，
+    // log_path 幂等复取（typed 会话树内 / 存量会话平面旧位）。
+    crate::chat_log::log_path(&session_key())
 }
 
 fn boundary_log_path() -> std::path::PathBuf {
     crate::test_home::ensure_redirected(); // 同上（cleanup_golden_files 删除语义）
-    let safe = nemesis_utils::sanitize::sanitize_path_segment(&session_key());
-    nemesis_path::default_path_manager()
-        .boundary_events_dir()
-        .join(format!("{safe}.jsonl"))
+    crate::chat_log::boundary_path(&session_key())
 }
 
 fn cleanup_golden_files() {

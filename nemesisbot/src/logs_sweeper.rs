@@ -150,6 +150,11 @@ pub struct LogsTtl {
     /// **不在 logs/ 根下**——写端 forge.rs trace_dir 落 forge 域，清扫端
     /// 按写端形态进族，ziwei 跨根先例）。
     pub forge_learn: u64,
+    /// 会话 home 树 TTL（v3 批次 5 / C18：锚会话生命周期键；树新鲜保命、
+    /// 树死亡整树进回收站。cluster worker 会话走 `session_tree_cluster`）。
+    pub session_tree: u64,
+    /// cluster worker 会话树 TTL（C18 族级分流，短闸）。
+    pub session_tree_cluster: u64,
 }
 
 impl Default for LogsTtl {
@@ -175,6 +180,8 @@ impl Default for LogsTtl {
             ziwei: 30,
             exec_checkpoints: 1,
             forge_learn: 30,
+            session_tree: 30,
+            session_tree_cluster: 7,
         }
     }
 }
@@ -201,6 +208,8 @@ impl LogsTtl {
                 ziwei: c.ziwei,
                 exec_checkpoints: c.exec_checkpoints,
                 forge_learn: c.forge_learn,
+                session_tree: c.session_tree,
+                session_tree_cluster: c.session_tree_cluster,
             },
             None => Self::default(),
         }
@@ -225,6 +234,8 @@ impl LogsTtl {
             && self.ziwei == 0
             && self.exec_checkpoints == 0
             && self.forge_learn == 0
+            && self.session_tree == 0
+            && self.session_tree_cluster == 0
     }
 }
 
@@ -352,7 +363,9 @@ fn ledger_tail_is_append(bytes: &[u8]) -> bool {
 /// 子树内种）= 无限递归栈溢出，gateway 崩溃级（stack overflow 不可捕获）；
 /// 外指链接 = 越界统计。BUG-20261110-059 统一守卫形态（checkpoint/gc.rs
 /// dir_size 先例）——该轮 24 位点枚举漏网的第 25 处。
-fn dir_size(dir: &Path) -> u64 {
+/// pub(crate)（v3 批次 5）：session homes-audit 对账 CLI 复用同一实现
+/// （链接不跟随守卫单一真相源，不各处复抄递归）。
+pub(crate) fn dir_size(dir: &Path) -> u64 {
     let mut total = 0u64;
     if let Ok(entries) = std::fs::read_dir(dir) {
         for e in entries.filter_map(|e| e.ok()) {
@@ -373,6 +386,121 @@ fn dir_size(dir: &Path) -> u64 {
     total
 }
 
+/// v3 批次 5 / 7B（C18）：锚会话树臂——SessionLogs 族内锚 meta 命中的
+/// 会话生命周期改由树 TTL 裁决，平面 meta 自身的龄只当**第一道闸**（见
+/// [`sweep_family`] 分派点注记）。裁决链：
+/// 1. stem 正推会话键 → `anchor_of` 读 meta 路由锚；缺席/不受控 =
+///    `Ok(None)`（调用方落平面路径，原行为——无锚会话族 TTL 平面删）；
+/// 2. 锚命中 → `home_type` == cluster 类型段选 `cluster_ttl`（worker 会话
+///    是任务态数据，短闸快清），否则 `tree_ttl`；TTL = 0 = 树臂族关，
+///    `Ok(Some((false, 0)))` 跳过（锚会话的平面件归树臂管，不走平面删）；
+/// 3. 树新鲜（[`tree_freshness`] 在 TTL 内）= 整会话保命——**哪怕平面
+///    meta 很老**（防「活跃长命会话被旧 meta 杀」：append 只更新
+///    chat_log.jsonl 自身 mtime，flat meta 未必刷新）；树缺席 = 回落平面
+///    件自身龄（已在第一道闸过期 → 落平面路径照删，人工删树的会话恢复
+///    平面生命周期）；
+/// 4. 树死亡 = 尺寸先算（进站后问不到）→ [`trash_chat_log_in`] 整树 +
+///    锚 meta + 平面 jsonl 残留一并进回收站（可恢复），不走平面删除。
+///
+/// 返回：`Ok(None)` = 无锚落平面路径；`Ok(Some((false, _)))` = 本会话
+/// 不杀；`Ok(Some((true, bytes)))` = 已整树进站（bytes = 树 + 平面件，
+/// 回收站内尺寸归 trash 族自报，此处只报 logs/ 侧释放量）；`Err` =
+/// 进站失败（残留交下拍重试）。
+fn session_tree_arm(
+    loc: &nemesis_agent::chat_trash::TrashLocations,
+    stem: &str,
+    tree_ttl: u64,
+    cluster_ttl: u64,
+    now: SystemTime,
+) -> Result<Option<(bool, u64)>, String> {
+    let key = stem_to_session_key(stem);
+    let Some((home_id, home_type)) = loc.anchor_of(&key) else {
+        return Ok(None);
+    };
+    let ttl = if home_type.as_deref()
+        == nemesis_path::session_kind::SessionKind::Cluster.type_segment()
+    {
+        cluster_ttl
+    } else {
+        tree_ttl
+    };
+    if ttl == 0 {
+        return Ok(Some((false, 0)));
+    }
+    let tree = loc.home_tree_path(home_type.as_deref(), &home_id);
+    let fresh = tree_freshness(&tree);
+    if let Some(f) = fresh
+        && !is_expired(f, ttl, now)
+    {
+        return Ok(Some((false, 0)));
+    }
+    // 树死亡（或缺席）：尺寸先算。树在 = 树递归尺寸 + 两平面件；树缺席
+    // = 两平面件（进站臂对缺席树仍会收平面件——锚 meta 在场即树形态条目）。
+    let mut size = fresh.map(|_| dir_size(&tree)).unwrap_or(0);
+    for p in [loc.log_path(&key), loc.meta_path(&key)] {
+        if let Ok(m) = std::fs::metadata(&p) {
+            size = size.saturating_add(m.len());
+        }
+    }
+    match nemesis_agent::chat_trash::trash_chat_log_in(loc, &key, "ttl") {
+        Ok(Some(_)) => Ok(Some((true, size))),
+        Ok(None) => Ok(Some((false, 0))), // 四件全无 = 无可进站，无事发生
+        Err(e) => Err(e),
+    }
+}
+
+/// 锚会话树新鲜度（v3 批次 5 / 7B）：树目录 mtime 与**顶层条目** mtime
+/// 的最大值。只看一层的原因：append 更新的是 chat_log.jsonl 自身 mtime
+/// （顶层条目覆盖），新轮次更新的是 `llm/` 目录 mtime（顶层条目覆盖）；
+/// 再深的嵌套写（往既有资产文件内写）不刷任何顶层条目 = 会话按休眠计，
+/// TTL 照走（对话活动必刷顶层，资产静改不续命是刻意口径）。树目录自身
+/// mtime 也入最大值（首个条目落盘的瞬间即算活跃起点）。树缺席 = None
+/// （调用方回落平面件自身龄）。非跟随元数据（DirEntry::metadata ≈
+/// symlink_metadata），链接条目不透读——与 [`dir_size`] 同一守卫口径。
+fn tree_freshness(tree: &Path) -> Option<SystemTime> {
+    let mut newest = std::fs::metadata(tree).ok()?.modified().ok()?;
+    if let Ok(entries) = std::fs::read_dir(tree) {
+        for e in entries.filter_map(|e| e.ok()) {
+            if let Ok(m) = e.metadata()
+                && let Ok(mt) = m.modified()
+            {
+                newest = newest.max(mt);
+            }
+        }
+    }
+    Some(newest)
+}
+
+/// stem → 会话键正推。sanitize_path_segment 幂等（`sanitize(stem)==stem`）
+/// ⇒ stem 即键的稳定正推——寻址面（meta_path / todo / 回收站条目名）
+/// 全部由键正推 sanitize 命中同文件，本值只喂 `anchor_of` 读 meta。web
+/// 形态键经前缀无损反推（`agent_main_session_<sid>` →
+/// `agent:main:session:<sid>`——`:` 被折成 `_` 后字符级反推不可行，前缀
+/// 还原是唯一无损通道；净化前缀由 [`nemesis_utils::sanitize_path_segment`]
+/// 对 [`nemesis_agent::cc_hooks::WEB_SESSION_KEY_PREFIX`] 现算，不手抄字
+/// 面量）；其余键原样 stem（display 略损可接受）。
+fn stem_to_session_key(stem: &str) -> String {
+    let sanitized_prefix =
+        nemesis_utils::sanitize_path_segment(nemesis_agent::cc_hooks::WEB_SESSION_KEY_PREFIX);
+    match stem.strip_prefix(&sanitized_prefix) {
+        Some(sid) => format!("{}{}", nemesis_agent::cc_hooks::WEB_SESSION_KEY_PREFIX, sid),
+        None => stem.to_string(),
+    }
+}
+
+/// SessionLogs 族条目 stem 剥取：认领 `{key}.jsonl` / `{key}.meta.json`
+/// 两种会话形态（其余文件——意外混入的杂件——返回 None 走原路径）。
+fn session_stem_of(path: &Path) -> Option<String> {
+    let name = path.file_name().and_then(|n| n.to_str())?;
+    name.strip_suffix(".meta.json")
+        .map(str::to_string)
+        .or_else(|| {
+            name.strip_suffix(".jsonl")
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+}
+
 /// 单族单拍：列目录 → 按名字排序（read_dir 顺序是平台实现细节，显式排）
 /// → 逐条验龄 → 过限即删（fsutil 韧性包装）→ 超限量即止。
 ///
@@ -384,6 +512,11 @@ fn dir_size(dir: &Path) -> u64 {
 /// 不得以孤儿滞留到各自 TTL。capture 目录不在此列——capture 目录名用
 /// capture_sink 私有 sanitize 命名，从 stem 反推不可靠，由 capture 族自身
 /// TTL 收敛（写端同构拼装，路径真相源 = logs 根 + 固定段）。
+///
+/// `tree_ttl` = `(session_tree, session_tree_cluster)`（v3 批次 5 / C18）：
+/// 仅 [`Family::SessionLogs`] 消费——条目过平面 mtime 第一道闸（族 TTL）
+/// 后，锚 meta 命中的会话改由树 TTL 终裁（树新鲜保命 / 树死亡整树进回收
+/// 站，见 [`session_tree_arm`]）。其他族传任意值（分派点被族判定闸住）。
 struct SessionLogCascade {
     ledger_dir: PathBuf,
     sessions_dir: PathBuf,
@@ -396,6 +529,7 @@ fn sweep_family(
     now: SystemTime,
     trash_loc: Option<&nemesis_agent::chat_trash::TrashLocations>,
     session_cascade: Option<&SessionLogCascade>,
+    tree_ttl: (u64, u64),
 ) -> SweepStats {
     let mut stats = SweepStats::default();
     if ttl_days == 0 {
@@ -419,6 +553,36 @@ fn sweep_family(
         };
         if !is_expired(mtime, ttl_days, now) {
             continue;
+        }
+        // 锚会话树臂分派（v3 批次 5 / 7B，仅 SessionLogs 族 + 回收站在
+        // 场）：平面 mtime 过第一道闸（族 TTL）后，锚 meta 命中的会话改由
+        // 树 TTL 终裁——树新鲜 = 保命跳过（`continue`，本条不删）；树死亡
+        // = 整树进回收站并计数跳过（平面删除路径不执行——整树条目已含
+        // 平面件，再走平面删会与条目内容脱钩）。Err = 进站失败计数留痕，
+        // 残留交下拍重试；Ok(None) = 无锚，落平面路径（原行为）。
+        if family == Family::SessionLogs
+            && let Some(loc) = trash_loc
+            && let Some(stem) = session_stem_of(&path)
+        {
+            match session_tree_arm(loc, &stem, tree_ttl.0, tree_ttl.1, now) {
+                Ok(Some((deleted, size))) => {
+                    if deleted {
+                        stats.deleted += 1;
+                        stats.bytes_freed += size;
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    stats.failed += 1;
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %e,
+                        "[LogsSweeper] session_logs 锚会话整树进站失败（残留交下拍重试）"
+                    );
+                    continue;
+                }
+                Ok(None) => {} // 无锚：落平面路径
+            }
         }
         if family.entries_are_dirs() {
             // 会话目录：整目录删。尺寸先算（删完就问不到了）。
@@ -732,7 +896,7 @@ fn sweep_ziwei(ws: &Path, ttl_days: u64, now: SystemTime) -> SweepStats {
         ws.join("reports").join("ziwei-verify"),
         ws.join("reports").join("ziwei-recover"),
     ] {
-        let part = sweep_family(&root, ttl_days, Family::Ziwei, now, None, None);
+        let part = sweep_family(&root, ttl_days, Family::Ziwei, now, None, None, (0, 0));
         stats.deleted += part.deleted;
         stats.failed += part.failed;
         stats.bytes_freed += part.bytes_freed;
@@ -778,6 +942,7 @@ fn sweep_workspace_logs(ws: &Path, ttl: &LogsTtl, now: SystemTime) -> Vec<(Famil
         nemesis_path::resolve_sessions_dir_in_workspace(ws),
         event_ledger_dir.clone(),
         capture_dir.clone(),
+        ws.to_path_buf(),
     );
     // SessionLogs 正文随葬面（2026-11-19 删除残留修复）：FTS 索引由
     // invalidate_session_stem 摘（DB 内部寻址），ledger / store json 两面
@@ -812,9 +977,20 @@ fn sweep_workspace_logs(ws: &Path, ttl: &LogsTtl, now: SystemTime) -> Vec<(Famil
         let stats = if family == Family::ClusterLogs || family == Family::Capture {
             sweep_two_level(&dir, days, now, family)
         } else {
-            let loc = (family == Family::Trash).then_some(&trash_loc);
+            // trash_loc 两族消费：Trash（条目删除走 purge 单点）+
+            // SessionLogs（锚会话树臂分派，见 session_tree_arm）。
+            let loc =
+                (family == Family::Trash || family == Family::SessionLogs).then_some(&trash_loc);
             let cascade = (family == Family::SessionLogs).then_some(&session_cascade);
-            sweep_family(&dir, days, family, now, loc, cascade)
+            sweep_family(
+                &dir,
+                days,
+                family,
+                now,
+                loc,
+                cascade,
+                (ttl.session_tree, ttl.session_tree_cluster),
+            )
         };
         (family, stats)
     })

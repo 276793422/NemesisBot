@@ -35,10 +35,7 @@ use std::path::Path;
 pub(crate) fn open_dir(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        explorer_focus(
-            path.as_os_str().to_string_lossy().into_owned(),
-            vec![leaf_candidate(path)],
-        )
+        explorer_focus(explorer_dir_arg(path), vec![leaf_candidate(path)])
     }
     #[cfg(target_os = "macos")]
     {
@@ -68,7 +65,7 @@ pub(crate) fn reveal_file(path: &Path) -> Result<(), String> {
         if let Some(n) = path.parent().and_then(|p| p.file_name()) {
             leaves.push(n.to_string_lossy().to_string());
         }
-        explorer_focus(format!("/select,{}", path.display()), leaves)
+        explorer_focus(explorer_reveal_arg(path), leaves)
     }
     #[cfg(target_os = "macos")]
     {
@@ -104,7 +101,7 @@ pub(crate) fn open_file_default(path: &Path) -> Result<(), String> {
         spawn_detached(
             || {
                 std::process::Command::new("explorer")
-                    .arg(path)
+                    .arg(explorer_dir_arg(path))
                     .creation_flags(CREATE_NO_WINDOW)
                     .spawn()
             },
@@ -134,6 +131,39 @@ fn leaf_candidate(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default()
+}
+
+/// explorer 参数分隔符归一：`/` → `\`（Windows）。
+///
+/// 根因（2026-11-29 用户实录）：`NEMESISBOT_HOME` 传正斜杠值时
+/// `PathBuf::join` 只在末尾追加 `\`，产出 `C:/a/b\.nemesisbot` 混合
+/// 分隔符——Rust fs API 全兼容（数据落位/读写零影响），但 **explorer
+/// 命令行解析不吃混合形态**，静默回落开「文档」/「主文件夹」而非目标
+/// 目录。与 fs.rs `unify_separators`（2026-11-14，reveal `/select` 同族
+/// 根修）同口径；shell_open 是系统文件管理器动作单一归宿，在出口处
+/// 收口一次覆盖全部消费方（open_home_dir / open_dir / reveal / skills /
+/// sandbox / projects / board）。正斜杠在 Windows 文件名里非法，替换无
+/// 误伤；非 Windows 原样（`open`/`xdg-open` 天然吃 `/`）。
+#[cfg(target_os = "windows")]
+fn native_slashes(s: &str) -> String {
+    s.replace('/', "\\")
+}
+
+/// explorer 目录参数（开窗显示该目录）：归一后形态。
+/// `open_dir` 与 `open_file_default`（文件路径走默认关联程序）共用。
+#[cfg(target_os = "windows")]
+fn explorer_dir_arg(path: &Path) -> String {
+    native_slashes(&path.as_os_str().to_string_lossy())
+}
+
+/// explorer 定位参数（`/select,` 开父目录并选中）：**前缀在归一之后拼**，
+/// 避免路径段的 `/` 替换误伤 `/select,` 开关本身。
+#[cfg(target_os = "windows")]
+fn explorer_reveal_arg(path: &Path) -> String {
+    format!(
+        "/select,{}",
+        native_slashes(&path.as_os_str().to_string_lossy())
+    )
 }
 
 /// Windows 臂唯一机制（open/reveal 共用）：spawn `explorer` + 前台看门

@@ -235,6 +235,8 @@ fn flat_family_sweep_deletes_expired_keeps_fresh() {
             ziwei: 30,
             exec_checkpoints: 1,
             forge_learn: 30,
+            session_tree: 30,
+            session_tree_cluster: 7,
         },
         old_now(),
     );
@@ -1027,6 +1029,8 @@ impl LogsTtl {
             ziwei: 0,
             exec_checkpoints: 0,
             forge_learn: 0,
+            session_tree: 0,
+            session_tree_cluster: 0,
         }
     }
 }
@@ -1064,6 +1068,271 @@ fn read_logs_ttl_defaults_on_missing_and_broken_config() {
     let broken = dir.path().join("broken.json");
     std::fs::write(&broken, "{ not json").unwrap();
     assert_eq!(read_logs_ttl(&broken), LogsTtl::default());
+}
+
+// —— 锚会话树臂（v3 批次 5 / 7B，C18） ——
+// 夹具形态与生产同源：平面件在 logs/session_logs/{safe}.jsonl(+.meta.json)，
+// 树在 {ws}/agents/{type}/{id}/home/；锚 meta 带 home_agent_id（32 位 hex
+// 受控形态）+ home_type。sweep_workspace_logs 构造的 TrashLocations（
+// with_dirs 注入面）anchor 闭包与 meta_path 读同一份 meta——树臂在此
+// 全链生效。
+
+/// 32 位受控形态 home id（同字符重复 = 可读区分夹具）。
+fn hex_id(c: char) -> String {
+    std::iter::repeat_n(c, 32).collect()
+}
+
+/// 锚 meta 夹具（SessionMeta 最小形态：home_agent_id + 可选 home_type）。
+fn put_anchor_meta(sl: &std::path::Path, stem: &str, home_id: &str, home_type: Option<&str>) {
+    let mut raw = format!(r#"{{"home_agent_id":"{home_id}""#);
+    if let Some(t) = home_type {
+        raw.push_str(&format!(r#","home_type":"{t}""#));
+    }
+    raw.push('}');
+    std::fs::write(sl.join(format!("{stem}.meta.json")), raw).unwrap();
+}
+
+/// 锚会话夹具：平面 jsonl + 锚 meta + home 树（树内 chat_log.jsonl +
+/// ledger.jsonl——软删随树进站的语义锁件）。
+fn put_anchor_session(
+    ws: &std::path::Path,
+    stem: &str,
+    id: &str,
+    home_type: Option<&str>,
+) -> std::path::PathBuf {
+    let sl = ws.join("logs").join("session_logs");
+    std::fs::create_dir_all(&sl).unwrap();
+    std::fs::write(sl.join(format!("{stem}.jsonl")), "flat body").unwrap();
+    put_anchor_meta(&sl, stem, id, home_type);
+    let tree = nemesis_path::resolve_typed_agent_home_in_workspace(ws, home_type, id);
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(
+        tree.join("chat_log.jsonl"),
+        "{\"role\":\"user\",\"content\":\"x\"}\n",
+    )
+    .unwrap();
+    std::fs::write(tree.join("ledger.jsonl"), "{\"op\":\"append\"}").unwrap();
+    tree
+}
+
+#[test]
+fn tree_arm_fresh_tree_keeps_anchor_session_alive() {
+    let ws = tempfile::tempdir().unwrap();
+    let stem = "agent_main_session_alpha";
+    let tree = put_anchor_session(ws.path(), stem, &hex_id('1'), Some("chat"));
+
+    // 时钟拨 8 天 + session_logs=7：平面件过第一道闸（8d >= 7d），树
+    //（mtime=现下）在 session_tree(30d) 内新鲜（8d < 30d）→ 整会话保命
+    // ——树 TTL 独立于平面族（活跃长命会话不被平面短闸误杀）。
+    let ttl = LogsTtl {
+        session_logs: 7,
+        ..LogsTtl::default()
+    };
+    let stats = sweep_workspace_logs(
+        ws.path(),
+        &ttl,
+        SystemTime::now() + Duration::from_secs(8 * 86400),
+    );
+    let session = stats
+        .iter()
+        .find(|(f, _)| f.name() == "session_logs")
+        .unwrap()
+        .1;
+    assert_eq!(session.deleted, 0, "树新鲜 = 整会话保命: {stats:?}");
+    assert_eq!(
+        names(&ws.path().join("logs").join("session_logs")),
+        vec![
+            "agent_main_session_alpha.jsonl",
+            "agent_main_session_alpha.meta.json"
+        ],
+        "平面件原样保留（内容口径）"
+    );
+    assert!(tree.join("chat_log.jsonl").is_file(), "树原样保留");
+    assert!(
+        names(&ws.path().join("logs").join("trash").join("sessions")).is_empty(),
+        "回收站零进站"
+    );
+}
+
+#[test]
+fn tree_arm_dead_tree_moves_whole_session_to_trash() {
+    let ws = tempfile::tempdir().unwrap();
+    let stem = "agent_main_session_alpha";
+    let id = hex_id('2');
+    let tree = put_anchor_session(ws.path(), stem, &id, Some("chat"));
+
+    // 时钟拨老 40 天：树也判死（40d >= session_tree 30d）→ 整树 + 锚 meta
+    // + 平面 jsonl 残留一并进回收站（可恢复），不走平面删除。
+    let stats = sweep_workspace_logs(ws.path(), &LogsTtl::default(), old_now());
+    let session = stats
+        .iter()
+        .find(|(f, _)| f.name() == "session_logs")
+        .unwrap()
+        .1;
+    assert_eq!(
+        session.deleted, 1,
+        "一次进站计 1 件（树 + 平面件一并随条目走）: {stats:?}"
+    );
+    assert_eq!(session.failed, 0);
+    assert!(
+        session.bytes_freed > 0,
+        "释放字节按树 + 平面件累计: {stats:?}"
+    );
+    assert_eq!(
+        names(&ws.path().join("logs").join("session_logs")),
+        Vec::<String>::new(),
+        "平面件已随条目走（内容口径）"
+    );
+    assert!(!tree.exists(), "树已搬离原位");
+
+    // 条目布局锁：{ms}_{safe}/ 内 home/（整树）+ chat.jsonl（平面残留）
+    // + meta.json + trash.json。软删翻转语义：树内 ledger 随树进站（不跑
+    // 平面 ledger 级联）。
+    let tr = ws.path().join("logs").join("trash").join("sessions");
+    let entries = names(&tr);
+    assert_eq!(entries.len(), 1, "恰好一条整树条目: {entries:?}");
+    let entry = tr.join(&entries[0]);
+    assert_eq!(
+        names(&entry),
+        vec!["chat.jsonl", "home", "meta.json", "trash.json"],
+        "整树条目布局: {:?}",
+        names(&entry)
+    );
+    assert_eq!(
+        names(&entry.join("home")),
+        vec!["chat_log.jsonl", "ledger.jsonl"],
+        "树内 ledger 随树进站（软删随树语义）"
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(entry.join("trash.json")).unwrap()).unwrap();
+    assert_eq!(manifest["source"], "ttl", "进站来源 = TTL 清扫");
+    assert_eq!(manifest["tree"], true);
+    assert_eq!(manifest["home_id"], id);
+    assert_eq!(manifest["home_type"], "chat");
+}
+
+#[test]
+fn tree_arm_zero_ttl_gates_keep_both_families_alive() {
+    let ws = tempfile::tempdir().unwrap();
+    let chat_tree = put_anchor_session(
+        ws.path(),
+        "agent_main_session_chat",
+        &hex_id('3'),
+        Some("chat"),
+    );
+    let cluster_tree = put_anchor_session(
+        ws.path(),
+        "agent_main_session_clu",
+        &hex_id('4'),
+        Some("cluster"),
+    );
+
+    // 双键全 0 = 树臂族关：锚会话平面件归树臂管（不走平面删），两族树
+    // TTL 到期也不杀——锚会话「永不自动清」语义。
+    let ttl = LogsTtl {
+        session_tree: 0,
+        session_tree_cluster: 0,
+        ..LogsTtl::default()
+    };
+    let stats = sweep_workspace_logs(ws.path(), &ttl, old_now());
+    let session = stats
+        .iter()
+        .find(|(f, _)| f.name() == "session_logs")
+        .unwrap()
+        .1;
+    assert_eq!(session.deleted, 0, "树臂族关 = 零杀: {stats:?}");
+    assert!(chat_tree.join("chat_log.jsonl").is_file());
+    assert!(cluster_tree.join("chat_log.jsonl").is_file());
+    assert_eq!(
+        names(&ws.path().join("logs").join("session_logs")).len(),
+        4,
+        "两会话平面四件全在"
+    );
+}
+
+#[test]
+fn tree_arm_cluster_short_gate_trashes_earlier_than_chat() {
+    let ws = tempfile::tempdir().unwrap();
+    let chat_tree = put_anchor_session(
+        ws.path(),
+        "agent_main_session_chat",
+        &hex_id('5'),
+        Some("chat"),
+    );
+    let cluster_tree = put_anchor_session(
+        ws.path(),
+        "agent_main_session_clu",
+        &hex_id('6'),
+        Some("cluster"),
+    );
+
+    // 时钟拨 8 天 + session_logs=7：两平面件都过第一道闸（8d >= 7d）→
+    // 树臂终裁：chat 树新鲜（8d < session_tree 30d）保命；cluster 树判死
+    //（8d >= session_tree_cluster 7d 短闸）→ worker 会话任务态数据快清。
+    let ttl = LogsTtl {
+        session_logs: 7,
+        ..LogsTtl::default()
+    };
+    let stats = sweep_workspace_logs(
+        ws.path(),
+        &ttl,
+        SystemTime::now() + Duration::from_secs(8 * 86400),
+    );
+    let session = stats
+        .iter()
+        .find(|(f, _)| f.name() == "session_logs")
+        .unwrap()
+        .1;
+    assert_eq!(session.deleted, 1, "只 cluster 会话进站: {stats:?}");
+    assert!(
+        chat_tree.join("chat_log.jsonl").is_file(),
+        "chat 树保命（8d < 30d）"
+    );
+    assert!(!cluster_tree.exists(), "cluster 树已进站（8d >= 7d 短闸）");
+    let sl = ws.path().join("logs").join("session_logs");
+    assert_eq!(
+        names(&sl),
+        vec![
+            "agent_main_session_chat.jsonl",
+            "agent_main_session_chat.meta.json"
+        ],
+        "chat 平面件保留、cluster 平面件随条目走"
+    );
+    assert_eq!(
+        names(&ws.path().join("logs").join("trash").join("sessions")).len(),
+        1
+    );
+}
+
+#[test]
+fn tree_arm_uncontrolled_anchor_id_falls_back_to_flat_path() {
+    let ws = tempfile::tempdir().unwrap();
+    let sl = ws.path().join("logs").join("session_logs");
+    // 锚 id 不受控（非 32 位 hex）= 锚缺席 → 平面路径（原行为：配对同删
+    // + 随葬级联），树臂不接管。存量污染 meta 的诚实降级面。
+    std::fs::create_dir_all(&sl).unwrap();
+    std::fs::write(sl.join("legacy.jsonl"), "body").unwrap();
+    std::fs::write(
+        sl.join("legacy.meta.json"),
+        r#"{"home_agent_id":"not-hex","home_type":"chat"}"#,
+    )
+    .unwrap();
+
+    let stats = sweep_workspace_logs(ws.path(), &LogsTtl::default(), old_now());
+    let session = stats
+        .iter()
+        .find(|(f, _)| f.name() == "session_logs")
+        .unwrap()
+        .1;
+    assert_eq!(
+        session.deleted, 2,
+        "无锚会话走平面路径：正文 + 配对 sidecar: {stats:?}"
+    );
+    assert_eq!(names(&sl), Vec::<String>::new(), "目录清空（内容口径）");
+    assert!(
+        names(&ws.path().join("logs").join("trash").join("sessions")).is_empty(),
+        "无锚会话不进回收站"
+    );
 }
 
 // —— forge_learn：学习对话留痕（第十七族，2026-11-24 自学习批次补） ——

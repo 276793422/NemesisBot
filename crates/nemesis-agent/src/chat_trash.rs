@@ -18,6 +18,27 @@
 //!   mtime 整目录 TTL 清扫（目录入站后不再变化，mtime ≈ 删除时刻）、不进
 //!   `sessions.list`（只扫 session_logs jsonl）。
 //!
+//! # 整树回收站（v3 批次 5，2026-11-28）
+//!
+//! v3 会话资产收敛后，会话的内容面已不止 session_logs 三件套——typed 会话
+//! 的记录集（chat_log/boundary/ledger/todo/wip/session.json）+ 资产
+//! （plans/uploads/images）+ 报文（llm/）+ 诊断（capture/）全在 home 树
+//! `agents/{type}/{id}/home/`。软删按两形态分派：
+//!
+//! - **整树形态**（锚 meta 带路由锚，[`crate::session_home::resolve_home_anchor`]
+//!   同源判定）：`entry/home/` 整目录 rename（树 = 会话一切盘上资产的唯一
+//!   载体）+ `entry/meta.json` 锚 meta。C17 原子序 = 清单先写 → 整树搬 →
+//!   meta 最后搬（锚是会话存在性开关，最后摘除最小化半可见窗口）；任一步
+//!   失败整体回滚（树搬回 + 条目清除）。**软删语义翻转（显式声明）**：
+//!   ledger/capture 随树进站、恢复随树回带（平面形态 = ledger 摘除不回带 +
+//!   capture 直接删——整树的「恢复 = 回到删除前」承诺覆盖全树）。
+//! - **平面形态**（无锚）：四件套 rename 进条目（原行为不变）。
+//!
+//! 恢复（C17 对偶）：meta 最先还位 → 平面 jsonl 残留回位 → 树回位（C16
+//! 三元组按清单重算）→ 完整性验证 → 删条目。冲突检测 C10 扩展 = meta ∥
+//! 读侧谓词 ∥ 重算树位。孤儿（清单缺失）整树条目：列表诚实反推，恢复
+//! 拒绝（树落点不可重算），purge 照常。
+//!
 //! 冲突语义：恢复目标三件套（jsonl 或 meta）已存在 = 结构化
 //! conflict 返回（调用方转提示）；web 键允许带 `new_sid` 改名恢复（新 sid 经
 //! [`SessionStore::sanitize_session_id`] 消毒后重验），复合键改名不支持。
@@ -76,6 +97,22 @@ pub struct TrashManifest {
     /// false 兼容——旧条目无 todo 副本，恢复/清除按 absent 处理）。
     #[serde(default)]
     pub todo: bool,
+    /// v3 批次 5（7A 整树回收站）：条目形态标记。`true` = 整树形态——
+    /// `entry/home/` 装 home 资产树整目录 + `entry/meta.json` 装锚 meta
+    /// （记录面 + 报文 llm/ + ledger + capture 随树同进同出，恢复**回带**——
+    /// 软删语义翻转：平面形态 ledger 摘除不回带 / capture 直接删，整树形态
+    /// 二者随树进站随树复活）；`false`/缺省 = 平面四件套形态（旧条目兼容）。
+    #[serde(default)]
+    pub tree: bool,
+    /// C16 三元组之二：home id（32-hex 受控 id）。恢复经分派函数重算原位
+    /// `agents/{home_type}/{home_id}/home`（类型段缺席 = 存量扁平位
+    /// `agents/{home_id}/home`，拍板 4 原地公式）。平面形态缺席。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_id: Option<String>,
+    /// C16 三元组之三：类型段（`session_kind::TYPE_SEGMENTS` 八值之一）。
+    /// 平面形态 / 存量扁平绑定缺席。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_type: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -85,24 +122,66 @@ pub struct TrashManifest {
 /// 回收站寻址注入面：chat_log 三件套 + todo 文件寻址 + 回收站根。
 ///
 /// 生产走 [`TrashLocations::production`]（与 chat_log 同源寻址，路径真相源
-/// 不搬出 chat_log；todo 走 [`nemesis_path::session_todo_file_in_workspace`]
-/// 单一真相源）；测试走 [`TrashLocations::with_dirs`] 注入 tempdir。
+/// 不搬出 chat_log；todo 走 [`crate::chat_log::session_todo_candidates`]
+/// v3 双根候选取现有位——typed 会话搬 home/todo.json，平面回落；缺席回落
+/// 平面公式路径供幂等跳过）。测试走 [`TrashLocations::with_dirs`] 注入
+/// tempdir（平面四件套 + 整树形态：workspace 注入根下摆
+/// `agents/{type}/{id}/home`，锚读取与 meta_path 同源）。
 #[derive(Clone)]
 pub struct TrashLocations {
     trash_root: PathBuf,
     #[allow(clippy::type_complexity)]
     log_path: Arc<dyn Fn(&str) -> PathBuf + Send + Sync>,
+    /// v3 读侧谓词（零副作用，不触发定形）：chat_log jsonl 是否在场。
+    /// 生产 = [`chat_log::chat_log_exists`] 双根候选；注入 = 注入目录平面
+    /// 位。读位（冲突/重生/分裂判定）一律走它——[`Self::log_path`] 自
+    /// 批次 1 起带定形副作用（写位专用），读位误用会给 fresh 目标键造
+    /// 锚 meta → spurious conflict / purge 假重生。
+    #[allow(clippy::type_complexity)]
+    log_exists: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     #[allow(clippy::type_complexity)]
     meta_path: Arc<dyn Fn(&str) -> PathBuf + Send + Sync>,
     #[allow(clippy::type_complexity)]
     boundary_path: Arc<dyn Fn(&str) -> PathBuf + Send + Sync>,
+    /// 同 [`Self::log_exists`]：boundary 侧车在场谓词（零副作用）。
+    #[allow(clippy::type_complexity)]
+    boundary_exists: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     #[allow(clippy::type_complexity)]
     todo_path: Arc<dyn Fn(&str) -> PathBuf + Send + Sync>,
-    /// 会话审计账本寻址（2026-11-19 删除残留修复，软删级联摘除用）。
+    /// 会话审计账本摘除目标（2026-11-19 删除残留修复，软删级联用）。
+    /// v3 批次 1（2026-11-28）：必须是**读侧候选**（零副作用）——级联
+    /// 执行时点在四件套移走之后，锚 meta 已进回收站，写位寻址
+    /// （`event_ledger::ledger_path`，定形内联）在此会给已删会话重绑
+    /// 新 id + 物化第二 home + 重造锚 meta（假 occupied → 恢复假冲突 /
+    /// purge 假重生 / 孤儿树残留）。与 delete_chat_log 的候选删除同纪
+    /// 律（NotFound 在重试原语内部归一为成功）。
     #[allow(clippy::type_complexity)]
-    ledger_path: Arc<dyn Fn(&str) -> PathBuf + Send + Sync>,
+    ledger_remove_targets: Arc<dyn Fn(&str) -> Vec<PathBuf> + Send + Sync>,
+    /// 恢复目标根物化（meta-first 恢复配套，2026-11-28）：锚先还位后
+    /// dest 寻址走快路径不再建目录——树内 home 目录缺席（外力清理）时
+    /// rename 无落点。生产 = 定形 + 树内 home create_dir_all；注入 =
+    /// no-op（平面位父目录常在）。
+    #[allow(clippy::type_complexity)]
+    materialize_root: Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>,
+    /// 工作区根（v3 批次 5 整树形态寻址）：home 资产树原位 =
+    /// [`nemesis_path::resolve_typed_agent_home_in_workspace`] 按 C16
+    /// 三元组重算（删除读锚定源位、恢复按清单重算落点共用）。生产 =
+    /// 进程单例 workspace；注入 = 合成根（测试在
+    /// `{workspace}/agents/{type}/{id}/home` 摆树）。
+    workspace: PathBuf,
+    /// 会话 home 路由锚读取（v3 批次 5 整树形态**删除模式判定**）：
+    /// `Some((home_id, home_type))` = 锚 meta 带受控路由锚 → 整树形态；
+    /// None = 平面形态。生产 =
+    /// [`crate::session_home::resolve_home_anchor`]（读单例 meta + 双校验
+    /// 同源）；注入 = 读注入 meta 目录的同形闭包（`with_dirs` 的
+    /// meta_path 与锚读取必须同源——生产两读同为一份 meta，注入分裂会让
+    /// 测试面语义漂移）。恢复侧模式判定走清单（`TrashManifest::tree`），
+    /// 不消费本闭包。
+    #[allow(clippy::type_complexity)]
+    anchor_of: Arc<dyn Fn(&str) -> Option<(String, Option<String>)> + Send + Sync>,
     /// 诊断捕获根目录（`logs/capture`，2026-11-19 删除残留修复，软删级联
-    /// 跟随删用；目录缺席 = capture 关闭态，删除幂等 no-op）。
+    /// 跟随删用；目录缺席 = capture 关闭态，删除幂等 no-op）。整树形态
+    /// 不消费（capture 随树同进同出，语义翻转见 [`TrashManifest::tree`]）。
     capture_root: PathBuf,
 }
 
@@ -114,23 +193,49 @@ impl TrashLocations {
         Self {
             trash_root: trash_root(),
             log_path: Arc::new(chat_log::log_path),
+            log_exists: Arc::new(chat_log::chat_log_exists),
             meta_path: Arc::new(chat_log::meta_path),
             boundary_path: Arc::new(chat_log::boundary_path),
+            boundary_exists: Arc::new(chat_log::boundary_exists),
             todo_path: Arc::new({
                 let workspace = workspace.clone();
-                move |k: &str| nemesis_path::session_todo_file_in_workspace(&workspace, k)
+                move |k: &str| {
+                    // v3 批次 1：双根候选取**现有**文件位（软删搬移语义——
+                    // 搬走的是盘上实际在场那份）；全部缺席回落平面公式路径
+                    //（幂等跳过契约不变）。
+                    crate::chat_log::session_todo_candidates(&workspace, k)
+                        .into_iter()
+                        .find(|p| p.is_file())
+                        .unwrap_or_else(|| {
+                            nemesis_path::session_todo_file_in_workspace(&workspace, k)
+                        })
+                }
             }),
-            ledger_path: Arc::new(crate::event_ledger::ledger_path),
+            ledger_remove_targets: Arc::new(crate::event_ledger::ledger_read_candidates),
+            materialize_root: Arc::new(|k: &str| {
+                if let crate::chat_log::RecordRoot::SessionHome(home) =
+                    crate::chat_log::ensure_record_shaping(k)
+                {
+                    std::fs::create_dir_all(&home).map_err(|e| {
+                        format!("session home 目录创建失败（{}）: {e}", home.display())
+                    })?;
+                }
+                Ok(())
+            }),
+            workspace: workspace.clone(),
+            anchor_of: Arc::new(crate::session_home::resolve_home_anchor),
             capture_root: workspace.join("logs").join("capture"),
         }
     }
 
     /// 测试注入：回收站根 + session_logs 目录 + boundary 目录 + sessions 目录
-    /// （todo 文件挂后者）+ ledger 目录 + capture 根。文件名格式与 chat_log /
-    /// nemesis-path / event_ledger / capture_sink 真相源同源（`{safe}.jsonl` /
-    /// `{safe}.meta.json` / `todo_{safe}.json` / `{safe}.jsonl` /
-    /// `{capture_safe}`，jsonl 族 `safe = sanitize_path_segment`、capture 目
-    /// 录名 = capture_sink 私有 sanitize；chat_log.rs::log_path 注释即契约）。
+    /// （todo 文件挂后者）+ ledger 目录 + capture 根 + workspace 根（整树
+    /// 形态寻址——测试在 `{workspace}/agents/{type}/{id}/home` 摆树）。
+    /// 文件名格式与 chat_log / nemesis-path / event_ledger / capture_sink
+    /// 真相源同源（`{safe}.jsonl` / `{safe}.meta.json` / `todo_{safe}.json`
+    /// / `{safe}.jsonl` / `{capture_safe}`，jsonl 族
+    /// `safe = sanitize_path_segment`、capture 目录名 = capture_sink 私有
+    /// sanitize；chat_log.rs::log_path 注释即契约）。
     pub fn with_dirs(
         trash_root: PathBuf,
         session_logs_dir: PathBuf,
@@ -138,8 +243,12 @@ impl TrashLocations {
         sessions_dir: PathBuf,
         ledger_dir: PathBuf,
         capture_root: PathBuf,
+        workspace: PathBuf,
     ) -> Self {
         let logs_dir = session_logs_dir.clone();
+        let logs_dir_exists = session_logs_dir.clone();
+        let boundary_dir_exists = boundary_dir.clone();
+        let meta_dir_anchor = session_logs_dir.clone();
         Self {
             trash_root,
             log_path: Arc::new(move |k: &str| {
@@ -147,6 +256,14 @@ impl TrashLocations {
                     "{}.jsonl",
                     nemesis_utils::sanitize::sanitize_path_segment(k)
                 ))
+            }),
+            log_exists: Arc::new(move |k: &str| {
+                logs_dir_exists
+                    .join(format!(
+                        "{}.jsonl",
+                        nemesis_utils::sanitize::sanitize_path_segment(k)
+                    ))
+                    .is_file()
             }),
             meta_path: Arc::new(move |k: &str| {
                 session_logs_dir.join(format!(
@@ -160,18 +277,50 @@ impl TrashLocations {
                     nemesis_utils::sanitize::sanitize_path_segment(k)
                 ))
             }),
+            boundary_exists: Arc::new(move |k: &str| {
+                boundary_dir_exists
+                    .join(format!(
+                        "{}.jsonl",
+                        nemesis_utils::sanitize::sanitize_path_segment(k)
+                    ))
+                    .is_file()
+            }),
             todo_path: Arc::new(move |k: &str| {
                 sessions_dir.join(format!(
                     "todo_{}.json",
                     nemesis_utils::sanitize::sanitize_path_segment(k)
                 ))
             }),
-            ledger_path: Arc::new(move |k: &str| {
-                ledger_dir.join(format!(
+            ledger_remove_targets: Arc::new(move |k: &str| {
+                vec![ledger_dir.join(format!(
                     "{}.jsonl",
                     nemesis_utils::sanitize::sanitize_path_segment(k)
-                ))
+                ))]
             }),
+            materialize_root: Arc::new(|_: &str| Ok(())),
+            // 锚读取注入面（与 meta_path 同源一份 meta——生产
+            // resolve_home_anchor 同构：读 meta → id 过受控形态校验 →
+            // type 过白名单）。
+            anchor_of: Arc::new(move |k: &str| {
+                let p = meta_dir_anchor.join(format!(
+                    "{}.meta.json",
+                    nemesis_utils::sanitize::sanitize_path_segment(k)
+                ));
+                let Ok(raw) = std::fs::read_to_string(&p) else {
+                    return None;
+                };
+                let Ok(meta) = serde_json::from_str::<SessionMeta>(&raw) else {
+                    return None;
+                };
+                let id = meta.home_agent_id.filter(|id| {
+                    !id.is_empty() && crate::session_home::is_controlled_home_id(id)
+                })?;
+                let t = meta
+                    .home_type
+                    .filter(|t| nemesis_path::session_kind::is_valid_type_segment(t));
+                Some((id, t))
+            }),
+            workspace,
             capture_root,
         }
     }
@@ -184,6 +333,12 @@ impl TrashLocations {
         (self.log_path)(session_key)
     }
 
+    /// v3 读侧在场谓词（零副作用，不触发定形）——冲突/重生/分裂判定读位
+    /// 专用，见字段文档。
+    pub fn log_exists(&self, session_key: &str) -> bool {
+        (self.log_exists)(session_key)
+    }
+
     pub fn meta_path(&self, session_key: &str) -> PathBuf {
         (self.meta_path)(session_key)
     }
@@ -192,19 +347,43 @@ impl TrashLocations {
         (self.boundary_path)(session_key)
     }
 
+    /// 同 [`Self::log_exists`]：boundary 侧车零副作用在场谓词。
+    pub fn boundary_exists(&self, session_key: &str) -> bool {
+        (self.boundary_exists)(session_key)
+    }
+
     pub fn todo_path(&self, session_key: &str) -> PathBuf {
         (self.todo_path)(session_key)
     }
 
-    /// 会话审计账本路径（软删级联摘除面；2026-11-19 删除残留修复）。
-    pub fn ledger_path(&self, session_key: &str) -> PathBuf {
-        (self.ledger_path)(session_key)
+    /// 会话审计账本摘除目标（读侧候选，零副作用；见字段文档）。
+    pub fn ledger_remove_targets(&self, session_key: &str) -> Vec<PathBuf> {
+        (self.ledger_remove_targets)(session_key)
+    }
+
+    /// 恢复目标根物化（见字段文档；meta-first 后 dest 快路径寻址的前提）。
+    pub fn materialize_root(&self, session_key: &str) -> Result<(), String> {
+        (self.materialize_root)(session_key)
     }
 
     /// 诊断捕获根目录（软删级联跟随删面；寻址走
     /// `capture_sink::capture_dir_at` 同源 sanitize）。
     pub fn capture_root(&self) -> &Path {
         &self.capture_root
+    }
+
+    /// home 资产树原位（v3 批次 5 整树形态；C16 三元组重算单一真相源）。
+    /// `home_type` 带 = `agents/{type}/{id}/home`；None = 存量扁平位
+    /// `agents/{id}/home`（拍板 4 原地公式）。删除（读锚定源位）与恢复
+    /// （清单重算落点）共用——路径只由 (workspace, type, id) 决定，无
+    /// 定形副作用。
+    pub fn home_tree_path(&self, home_type: Option<&str>, home_id: &str) -> PathBuf {
+        nemesis_path::resolve_typed_agent_home_in_workspace(&self.workspace, home_type, home_id)
+    }
+
+    /// 会话 home 路由锚读取（v3 批次 5 删除模式判定；见字段文档）。
+    pub fn anchor_of(&self, session_key: &str) -> Option<(String, Option<String>)> {
+        (self.anchor_of)(session_key)
     }
 }
 
@@ -287,6 +466,55 @@ fn move_file_retry(from: &Path, to: &Path) -> Result<(), String> {
     ))
 }
 
+/// 目录版 rename 短重试（v3 批次 5 整树搬移原语；语义同
+/// [`move_file_retry`]——同卷目录 rename 是元数据操作，两平台都覆盖已
+/// 存在目标（Windows = MoveFileExW + REPLACE_EXISTING，要求目标目录为空，
+/// 本模块调用点目标恒不存在故等价）；瞬时句柄重试后诚实 Err）。
+fn move_dir_retry(from: &Path, to: &Path) -> Result<(), String> {
+    if !from.is_dir() {
+        return Ok(()); // 缺席 = 跳过（锚 meta-only 条目无树）
+    }
+    let mut last = None;
+    for _ in 0..5 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = Some(e);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    Err(format!(
+        "rename 目录 {} -> {} 重试耗尽: {}",
+        from.display(),
+        to.display(),
+        last.map(|e| e.to_string()).unwrap_or_default()
+    ))
+}
+
+/// 整树字节合计（清单 bytes 用；walk 失败的条目按 0 计，不阻塞删除——
+/// bytes 是展示性字段）。
+fn dir_size_recursive(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            total += dir_size_recursive(&p);
+        } else if let Ok(m) = e.metadata() {
+            total += m.len();
+        }
+    }
+    total
+}
+
+/// home 树内聊天记录路径（清单 message_count 用；缺席 = 0 条）。
+fn tree_chat_log_path(tree: &Path) -> PathBuf {
+    tree.join(crate::chat_log::home_files::CHAT_LOG)
+}
+
 /// chat.jsonl 非空行数（read_chat_log 同语义：空行跳过）。
 fn count_nonempty_lines(path: &Path) -> u64 {
     match std::fs::File::open(path) {
@@ -303,13 +531,24 @@ fn count_nonempty_lines(path: &Path) -> u64 {
 // 写侧：移入回收站
 // ---------------------------------------------------------------------------
 
-/// 把会话 chat_log 三件套 + todo 文件移入回收站，返回条目目录名。
+/// 把会话记录移入回收站，返回条目目录名。
 ///
-/// 四件全部缺席（从未物化的空会话）= 没有可恢复的东西 → 不建目录，返回
-/// `Ok(None)`（删除即完成，handler 报 `trashed: false`）。清单 title 从
-/// entry 内 meta 读、message_count 从 chat.jsonl 数、bytes 为四件套合计、
-/// `todo` 标记 todo 副本在场。目录 mtime ≈ 删除时刻（此后内容不变），
-/// sweeper 第六族按它 TTL 清扫。
+/// v3 批次 5（7A 整树回收站）双形态：
+/// - **整树形态**（锚 meta 带 home 路由锚，[`crate::session_home::resolve_home_anchor`]
+///   同源判定）：记录面 + home 资产树 + 报文 llm/ + ledger + capture 整树
+///   进**同一个**条目（`entry/home/` 整目录 rename + `entry/meta.json` 锚
+///   meta + `entry/chat.jsonl` 平面 jsonl 残留——定形前旧半段，读侧 first-hit
+///   树内优先遮蔽或树内记录缺席时的可见记录），连带删除后不留 home 目录。
+///   ledger/capture **随树进站随树复活**（软删语义翻转：平面形态 ledger 摘
+///   除不回带 / capture 直接删——整树形态显式翻转，恢复即回带）。C17 原子
+///   序 = 清单先写 → 整树搬 → meta 最后搬（meta 是会话存在性开关，最后摘
+///   除最小化半可见窗口），任一步失败**整体回滚**（树/平面 jsonl 搬回原位 +
+///   条目清除）后诚实 Err。
+/// - **平面形态**（无锚 / 锚缺类型段前的纯平面会话）：四件套 rename 进
+///   条目（原行为不变；ledger 摘除 + capture 跟随删，恢复不回带）。
+///
+/// 全部缺席（从未物化的空会话）= 没有可恢复的东西 → 不建目录，返回
+/// `Ok(None)`（删除即完成，handler 报 `trashed: false`）。
 pub fn trash_chat_log(session_key: &str, source: &str) -> Result<Option<String>, String> {
     trash_chat_log_in(&TrashLocations::production(), session_key, source)
 }
@@ -320,6 +559,14 @@ pub fn trash_chat_log_in(
     session_key: &str,
     source: &str,
 ) -> Result<Option<String>, String> {
+    // 模式判定：live 锚 meta 的 home 路由锚（id + 类型段）齐全 = 整树形态
+    // （typed 新建 + 存量扁平绑定都在内——后者的树在扁平位，拍板 4 原地
+    // 公式重算）。锚缺席/不受控 = 平面形态（原行为）。
+    let anchor = loc.anchor_of(session_key);
+    if let Some((home_id, home_type)) = anchor {
+        return trash_chat_log_tree_in(loc, session_key, source, &home_id, home_type);
+    }
+
     let src_jsonl = loc.log_path(session_key);
     let src_meta = loc.meta_path(session_key);
     let src_boundary = loc.boundary_path(session_key);
@@ -335,26 +582,7 @@ pub fn trash_chat_log_in(
         .unwrap_or_default()
         .as_millis() as u64;
     let name = entry_dir_name(session_key, now_ms);
-    // 同毫秒双删撞名防覆盖：ms 前缀在快机上不够区分（两次连续删除可落同一
-    // 毫秒），create_dir 原子占位 + `-2`/`-3` 换槽位。绝不复用已有目录——
-    // 复用会让第二次 move 覆掉第一删的 chat.jsonl（真丢件）。恢复链以
-    // trash.json 清单为权威，条目名后缀只影响孤儿反推的展示，无损。
-    std::fs::create_dir_all(loc.trash_root()).map_err(|e| format!("创建回收站根目录失败: {e}"))?;
-    let entry = {
-        let mut n = 1u32;
-        loop {
-            let candidate = if n == 1 {
-                loc.trash_root().join(&name)
-            } else {
-                loc.trash_root().join(format!("{name}-{n}"))
-            };
-            match std::fs::create_dir(&candidate) {
-                Ok(()) => break candidate,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
-                Err(e) => return Err(format!("创建回收站目录失败: {e}")),
-            }
-        }
-    };
+    let entry = create_entry_dir(loc, &name)?;
 
     let mut bytes = 0u64;
     for (from, to) in [
@@ -386,17 +614,11 @@ pub fn trash_chat_log_in(
         bytes,
         source: source.to_string(),
         todo: has_todo,
+        tree: false,
+        home_id: None,
+        home_type: None,
     };
-    let raw =
-        serde_json::to_string_pretty(&manifest).map_err(|e| format!("清单序列化失败: {e}"))?;
-    // 原子写（write_file_atomic）：trash.json 是回收站条目的可见性清单，
-    // 半截 = 条目从列表静默消失（材料还在 entry 里但读不出清单）。
-    nemesis_utils::file::write_file_atomic(
-        &entry.join("trash.json").to_string_lossy(),
-        raw.as_bytes(),
-        0o644,
-    )
-    .map_err(|e| format!("清单写入失败: {e}"))?;
+    write_manifest(&entry, &manifest)?;
 
     // FTS 懒索引：jsonl 已离开 session_logs，摘除索引登记——同键复用（复合
     // 通道键同节点同 chat 重开真实可达）的增量插入不得以旧 DB 行为基线推
@@ -410,19 +632,28 @@ pub fn trash_chat_log_in(
     // 前任审计事件。恢复（trash_restore）不回带 ledger——回收站承诺恢复的
     // 是对话本体（chat/boundary/meta/todo 四件套），审计账本以删除时刻为
     // 终点不随恢复复活（删除期间无新事件，账本空档如实反映）。
-    let lpath = (loc.ledger_path)(session_key);
-    if let Err(e) = nemesis_utils::fsutil::remove_file_retry(&lpath) {
-        tracing::warn!(
-            "[chat_trash] Failed to delete ledger {}: {}",
-            lpath.display(),
-            e
-        );
+    // v3 批次 1（2026-11-28）：摘除寻址走读侧候选（零副作用不触发定
+    // 形）——执行时点在四件套移走之后，锚 meta 已进回收站，旧实现的写位
+    // ledger_path（定形内联）在此会给已删会话重绑新 id + 物化第二 home +
+    // 重造锚 meta（假 occupied：恢复假冲突 / purge 假重生 / 孤儿树残留
+    // 的病根；与 delete_chat_log 候选删除同纪律）。
+    // v3 批次 5 边界注记：本摘除面只属于平面形态——整树形态的 ledger 在
+    // 树内随树进站随树恢复（语义翻转见 [`TrashManifest::tree`]）。
+    for lpath in (loc.ledger_remove_targets)(session_key) {
+        if let Err(e) = nemesis_utils::fsutil::remove_file_retry(&lpath) {
+            tracing::warn!(
+                "[chat_trash] Failed to delete ledger {}: {}",
+                lpath.display(),
+                e
+            );
+        }
     }
 
     // 诊断捕获（capture）跟随删（2026-11-19 删除残留修复）：capture 目录
     // 是会话内容的副本（工具入参/回执全文），隐私清理语义下软删必须同步
     // 清；不进回收站（诊断证据非对话本体，恢复承诺只覆盖四件套）。失败
-    // 降级交 capture 族 TTL 清扫兜底。
+    // 降级交 capture 族 TTL 清扫兜底。整树形态不消费（树内 capture 随树
+    // 同进同出，语义翻转）。
     crate::capture_sink::remove_capture_at(&loc.capture_root, session_key);
 
     // 返回实际占位条目名：同毫秒双删时第二删落在 `name-2` 槽位，返回循环前
@@ -434,6 +665,184 @@ pub fn trash_chat_log_in(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or(name),
     ))
+}
+
+/// 整树形态移入（C17 原子序：清单先写 → 整树搬 → meta 最后搬，失败整体
+/// 回滚）。语义见 [`trash_chat_log_in`] 文档。
+fn trash_chat_log_tree_in(
+    loc: &TrashLocations,
+    session_key: &str,
+    source: &str,
+    home_id: &str,
+    home_type: Option<String>,
+) -> Result<Option<String>, String> {
+    let tree_src = loc.home_tree_path(home_type.as_deref(), home_id);
+    let tree_present = tree_src.is_dir();
+    let meta_src = loc.meta_path(session_key);
+    let meta_present = meta_src.is_file();
+    if !tree_present && !meta_present {
+        return Ok(None);
+    }
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let name = entry_dir_name(session_key, now_ms);
+    let entry = create_entry_dir(loc, &name)?;
+
+    // 移动前抓取清单字段（C17 清单先写——所有展示性字段先算好）。
+    let title = std::fs::read_to_string(&meta_src)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<SessionMeta>(&raw).ok())
+        .and_then(|m| m.title);
+    // 记录面计数：树内 chat_log 优先，缺席回落平面 jsonl（定形前旧半段，
+    // 读侧 first-hit 同序——见 record_read_candidates）。
+    let flat_jsonl = loc.log_path(session_key);
+    let flat_present = flat_jsonl.is_file();
+    let message_count = if tree_present && tree_chat_log_path(&tree_src).is_file() {
+        count_nonempty_lines(&tree_chat_log_path(&tree_src))
+    } else if flat_present {
+        count_nonempty_lines(&flat_jsonl)
+    } else {
+        0
+    };
+    let mut bytes = if tree_present {
+        dir_size_recursive(&tree_src)
+    } else {
+        0
+    } + if meta_present {
+        std::fs::metadata(&meta_src).map(|m| m.len()).unwrap_or(0)
+    } else {
+        0
+    };
+    if flat_present {
+        bytes += std::fs::metadata(&flat_jsonl).map(|m| m.len()).unwrap_or(0);
+    }
+
+    let manifest = TrashManifest {
+        original_session_key: session_key.to_string(),
+        display_id: display_id_of(session_key),
+        title,
+        deleted_at_ms: now_ms,
+        message_count,
+        bytes,
+        source: source.to_string(),
+        // 整树形态 todo 恒在树内（home_files::TODO），不再有平面 todo 副本
+        // ——标记位语义留给平面形态，整树恒 false（恢复侧不消费）。
+        todo: false,
+        tree: true,
+        home_id: Some(home_id.to_string()),
+        home_type: home_type.clone(),
+    };
+    // ① 清单先写（C17）：条目可见性锚点先落——任一后续步骤失败，条目
+    // 仍可被列表诚实呈现（清单描述的移动要么没开始要么已回滚）。
+    write_manifest(&entry, &manifest)?;
+
+    // ② 整树搬（rename 元数据操作；树缺席 = meta-only 条目跳过）。
+    let tree_in_entry = entry.join(ENTRY_TREE_SEGMENT);
+    if tree_present && let Err(e) = move_dir_retry(&tree_src, &tree_in_entry) {
+        // 树没挪动（rename 失败），条目只含清单——清掉即可回滚。
+        let _ = nemesis_utils::fsutil::remove_dir_all_retry(&entry);
+        return Err(e);
+    }
+    // 树搬走后摘空壳父目录（agents/{type}/{id}/ 与 agents/{type}/——best
+    // effort 非空即败 rmdir：残留其他会话/并发写入时诚实留下，竞态护栏）。
+    // 恒只摘两层（{id}、{type}），`agents/` 共享根不碰（扁平存量 home 同住
+    // 此根；真空了由下次物化按需重建）。
+    if tree_present {
+        let mut shell = tree_src.parent().map(Path::to_path_buf);
+        for _ in 0..2 {
+            let Some(dir) = shell.take() else { break };
+            if dir.file_name().is_none() {
+                break;
+            }
+            let _ = std::fs::remove_dir(&dir); // 非空即败 = 护栏
+            shell = dir.parent().map(Path::to_path_buf);
+        }
+    }
+
+    // ②-b 平面 jsonl 残留（定形前旧半段——树内优先已遮蔽或树内记录缺席
+    // 时它是读侧可见记录）：随条目走，tree arm = 会话全部记录位的完整快
+    // 照。与树同批、meta 之前；失败回滚（树搬回 + 条目清除）。
+    let jsonl_in_entry = entry.join("chat.jsonl");
+    if flat_present && let Err(e) = move_file_retry(&flat_jsonl, &jsonl_in_entry) {
+        if tree_present {
+            let _ = std::fs::create_dir_all(tree_src.parent().unwrap());
+            let _ = move_dir_retry(&tree_in_entry, &tree_src);
+        }
+        let _ = nemesis_utils::fsutil::remove_dir_all_retry(&entry);
+        return Err(e);
+    }
+
+    // ③ meta 最后搬（C17）：锚 meta 是会话存在性开关，最后摘除最小化
+    // 「会话半可见」窗口。失败 = 整体回滚：树/平面 jsonl 搬回原位（若已
+    // 挪动）+ 条目清除（清单随之消失），会话回到删除前状态。
+    if meta_present && let Err(e) = move_file_retry(&meta_src, &entry.join("meta.json")) {
+        if tree_present {
+            // 回滚树（entry/home → 原位；父目录可能已被摘壳，先重建落点）。
+            let _ = std::fs::create_dir_all(tree_src.parent().unwrap());
+            if let Err(rb) = move_dir_retry(&tree_in_entry, &tree_src) {
+                tracing::error!(
+                    "[chat_trash] 回滚失败（树滞留条目 {}，恢复可重试）: {}",
+                    entry.display(),
+                    rb
+                );
+            }
+        }
+        if flat_present {
+            let _ = move_file_retry(&jsonl_in_entry, &flat_jsonl);
+        }
+        let _ = nemesis_utils::fsutil::remove_dir_all_retry(&entry);
+        return Err(e);
+    }
+
+    // FTS 懒索引摘除（与平面形态同族；jsonl 已随树离开读侧候选位）。
+    #[cfg(feature = "history-search")]
+    crate::history_search::invalidate_session(session_key);
+
+    // 整树形态显式翻转面（不做什么也是语义）：ledger / capture 都在树内
+    // 随树进站、恢复随树回带（平面形态 = ledger 摘除不回带 / capture 直接
+    // 删）。报文 llm/ 同树生死（新②：树内资产不单独设 TTL）。
+
+    Ok(Some(
+        entry
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or(name),
+    ))
+}
+
+/// 条目目录原子占位（同毫秒双删防覆盖）：create_dir 占位 + `-2`/`-3` 换
+/// 槽位。绝不复用已有目录——复用会让第二次 move 覆掉第一删的材料（真丢
+/// 件）。返回实际占位路径。
+fn create_entry_dir(loc: &TrashLocations, name: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(loc.trash_root()).map_err(|e| format!("创建回收站根目录失败: {e}"))?;
+    let mut n = 1u32;
+    loop {
+        let candidate = if n == 1 {
+            loc.trash_root().join(name)
+        } else {
+            loc.trash_root().join(format!("{name}-{n}"))
+        };
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(format!("创建回收站目录失败: {e}")),
+        }
+    }
+}
+
+/// 清单原子写（write_file_atomic）：trash.json 是回收站条目的可见性清单，
+/// 半截 = 条目从列表静默消失（材料还在 entry 里但读不出清单）。
+fn write_manifest(entry: &Path, manifest: &TrashManifest) -> Result<(), String> {
+    let raw = serde_json::to_string_pretty(manifest).map_err(|e| format!("清单序列化失败: {e}"))?;
+    nemesis_utils::file::write_file_atomic(
+        &entry.join("trash.json").to_string_lossy(),
+        raw.as_bytes(),
+        0o644,
+    )
+    .map_err(|e| format!("清单写入失败: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -474,16 +883,30 @@ pub fn trash_list_in(loc: &TrashLocations) -> Vec<serde_json::Value> {
         let (message_count, bytes) = match &manifest {
             Some(m) => (m.message_count, m.bytes),
             None => {
-                let p = path.join("chat.jsonl");
-                let b: u64 = ["chat.jsonl", "boundary.jsonl", "meta.json", "todo.json"]
-                    .iter()
-                    .map(|f| {
-                        std::fs::metadata(path.join(f))
-                            .map(|m| m.len())
-                            .unwrap_or(0)
-                    })
-                    .sum();
-                (count_nonempty_lines(&p), b)
+                // 孤儿条目（清单缺失）反推：平面四件套；整树残骸（`home/`
+                // 在场 = 清单丢失的整树条目）按树内 chat_log 数行 + 整树
+                // 递归合计字节（meta 单文件另计）。
+                let home = path.join(ENTRY_TREE_SEGMENT);
+                if home.is_dir() {
+                    (
+                        count_nonempty_lines(&tree_chat_log_path(&home)),
+                        dir_size_recursive(&home)
+                            + std::fs::metadata(path.join("meta.json"))
+                                .map(|m| m.len())
+                                .unwrap_or(0),
+                    )
+                } else {
+                    let p = path.join("chat.jsonl");
+                    let b: u64 = ["chat.jsonl", "boundary.jsonl", "meta.json", "todo.json"]
+                        .iter()
+                        .map(|f| {
+                            std::fs::metadata(path.join(f))
+                                .map(|m| m.len())
+                                .unwrap_or(0)
+                        })
+                        .sum();
+                    (count_nonempty_lines(&p), b)
+                }
             }
         };
         let title = match &manifest {
@@ -523,6 +946,12 @@ pub fn trash_list_in(loc: &TrashLocations) -> Vec<serde_json::Value> {
 // ---------------------------------------------------------------------------
 // 恢复 / 清除
 // ---------------------------------------------------------------------------
+
+/// 回收站条目内整树子目录名。条目**自有格式**（`trash.json` 清单 +
+/// `home/` 整树 + 平面四件套），不是 workspace 树形状——与 nemesis-path
+/// 词表无关，格式知识本地承载；搬入（[`trash_tree_in`]）与恢复
+/// （[`trash_restore_in`] / 孤儿反推 / 树判别）两端同源。
+const ENTRY_TREE_SEGMENT: &str = "home";
 
 /// 恢复事务标记文件名（复评）：条目目录内、首次 rename 前写入、
 /// 成功随整目录删除消失；语义见 [`trash_restore_in`]。
@@ -569,6 +998,23 @@ pub fn trash_restore_in(
     let manifest = std::fs::read_to_string(entry_dir.join("trash.json"))
         .ok()
         .and_then(|raw| serde_json::from_str::<TrashManifest>(&raw).ok());
+    // v3 批次 5 整树形态分派：清单 `tree:true` 或条目含 `home/` 子目录
+    // （清单丢失的整树条目——按平面协议恢复会假成功只还 meta、树滞留
+    // 条目成孤儿）。整树恢复需要清单重算树落点（C16 三元组），孤儿整树
+    // 条目诚实拒绝（可 purge 清除）。
+    let is_tree_entry = manifest
+        .as_ref()
+        .map(|m| m.tree)
+        .unwrap_or_else(|| entry_dir.join(ENTRY_TREE_SEGMENT).is_dir());
+    if is_tree_entry {
+        let Some(m) = manifest else {
+            return Err(format!(
+                "回收站条目 {entry} 缺少 trash.json 清单——整树条目的树落点不可重算，\
+                 不支持恢复（可 purge 清除）"
+            ));
+        };
+        return trash_restore_tree_in(loc, entry, entry_dir.clone(), m, new_sid);
+    }
     let original_key = match &manifest {
         Some(m) => m.original_session_key.clone(),
         None => match derive_from_entry_name(entry) {
@@ -619,13 +1065,12 @@ pub fn trash_restore_in(
     let resuming = match &marker {
         Some(m) if m.target_key == target_key => true,
         Some(m) => {
-            let split = [
-                loc.log_path(&m.target_key),
-                loc.boundary_path(&m.target_key),
-                loc.meta_path(&m.target_key),
-            ]
-            .iter()
-            .any(|p| p.exists());
+            // 读位零副作用（log/boundary 走在场谓词——log_path/boundary_path
+            // 写侧带定形副作用，读位误用会给目标键造锚，见字段文档）；
+            // meta 纯平面公式无副作用。
+            let split = loc.log_exists(&m.target_key)
+                || loc.boundary_exists(&m.target_key)
+                || loc.meta_path(&m.target_key).exists();
             if split {
                 return Err(format!(
                     "条目 {entry} 的恢复曾在目标 {} 中途失败（材料已分裂到该键），\
@@ -641,9 +1086,12 @@ pub fn trash_restore_in(
     // 冲突检测：目标 jsonl 或 meta 已存在 = 该会话已物化（meta 单独存在 =
     // 建了但没消息的会话，同样拦截）。boundary 是审计 sidecar，clear 截断
     // 保留文件，不参与冲突判定（恢复覆盖之）。续作路径跳过——目标上的占用
-    // 是本事务自己的半成品。
+    // 是本事务自己的半成品。判据语义与 [`crate::chat_log::session_occupied`]
+    // 对齐（jsonl ∥ meta）；jsonl 在场走零副作用谓词 [`Self::log_exists`]
+    // （log_path 读位误用会定形目标键 → 锚 meta 落盘 → 下半句恒真 =
+    // spurious conflict，生产 sessions_trash 回归三连红病根）。
     let conflict =
-        !resuming && (loc.log_path(&target_key).exists() || loc.meta_path(&target_key).exists());
+        !resuming && (loc.log_exists(&target_key) || loc.meta_path(&target_key).exists());
     if conflict {
         let display_sid = display_id_of(&target_key);
         let ms = manifest
@@ -701,9 +1149,22 @@ pub fn trash_restore_in(
         .map_err(|e| format!("恢复标记写入失败: {e}"))?;
     }
 
-    // 移回材料（boundary/meta/todo 缺席 = 跳过；续作时已移走的同样按缺席
-    // 跳过）。todo 副本只在条目内存在时追加（2026-11-05 四件套化；旧条目
-    // 无此文件不追加，expected 完成性验证对「两侧都缺席」成员本就不参与）。
+    // 移回材料。meta（v3 锚）必须**最先**移回（2026-11-28 定形内联病
+    // 根第二层）：log_path/boundary_path 写侧带定形副作用——锚还在条目
+    // 里时寻址会先给目标键新绑 id + 物化新 home，随后 meta 移回把新锚
+    // 覆写成旧绑定（旧 home id），jsonl 却已落新 home → 键 ↔ 资产区
+    // 解绑（恢复后 read/存在性判定全部落空，内容凭空丢失）。先还锚再
+    // 寻址：dest 全部经快路径解析回锚指向的原 home，恢复 = 回到删除前
+    // 状态。（boundary/todo 缺席 = 跳过；续作时已移走的同样按缺席跳过。
+    // todo 副本只在条目内存在时追加（2026-11-05 四件套化；旧条目无此文
+    // 件不追加，expected 完成性验证对「两侧都缺席」成员本就不参与）。）
+    let meta_src = entry_dir.join("meta.json");
+    let meta_dst = loc.meta_path(&target_key);
+    move_file_retry(&meta_src, &meta_dst)?;
+    // 锚就位后物化目标根（快路径零写入；legacy 无绑定锚在此按缺席定形
+    // 新绑定，upsert 保 title/project 字段），树内 home 显式落目录——
+    // rename 才有落点。
+    loc.materialize_root(&target_key)?;
     let mut restore_pairs: Vec<(&str, PathBuf, PathBuf)> = vec![
         (
             "chat.jsonl",
@@ -715,11 +1176,7 @@ pub fn trash_restore_in(
             entry_dir.join("boundary.jsonl"),
             loc.boundary_path(&target_key),
         ),
-        (
-            "meta.json",
-            entry_dir.join("meta.json"),
-            loc.meta_path(&target_key),
-        ),
+        ("meta.json", meta_src, meta_dst),
     ];
     let todo_src = entry_dir.join("todo.json");
     if todo_src.exists() {
@@ -773,6 +1230,189 @@ pub fn trash_restore_in(
     }))
 }
 
+/// 整树条目恢复（v3 批次 5；[`trash_restore_in`] 的树形态臂）。
+///
+/// 协议（C17 对偶，meta-first 纪律）：① 冲突检测 **C10 扩展**——目标键
+/// meta 在场 ∥ 读侧谓词在场 ∥ **重算树位在场**（同名树 = home 资产已被
+/// 占用，与目标键无关照拦）；续作跳过（目标占用是本事务半成品）。树位
+/// 按 C16 三元组（workspace + home_type + home_id）重算，零定形副作用。
+/// ② meta 最先还位（锚是会话存在性开关 + 树路由真相源）。③ 树回位：
+/// 父目录先建（删除时摘过壳）→ `entry/home` → 树位 rename；树缺席
+/// （meta-only 条目 / 续作已回位）按缺席跳过。④ 完整性验证（期望集纪
+/// 律）：meta + 树（条目内有才算期望）逐一核实在位，缺位诚实 Err（条目
+/// + 标记保留可重试）。⑤ 删条目（标记随之消失）。
+///
+/// **改名恢复树位不变**：树按 home_id 寻址，与目标键无关——meta 文件名
+/// 随新键、meta 内容锚不变，树回原位即完成「改名恢复」。改道（换目标）
+/// 的分裂数据面：meta 在旧目标键 = 已分裂拒绝；树位与目标键无关不构成
+/// 分裂信号（任何目标共用同一落点）。
+fn trash_restore_tree_in(
+    loc: &TrashLocations,
+    entry: &str,
+    entry_dir: PathBuf,
+    manifest: TrashManifest,
+    new_sid: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let original_key = manifest.original_session_key.clone();
+    let home_id = manifest
+        .home_id
+        .clone()
+        .ok_or_else(|| format!("条目 {entry} 清单损坏（tree:true 缺 home_id）——树落点不可重算"))?;
+    let home_type = manifest.home_type.clone();
+
+    // 改名恢复（web 键限定）——约束与平面形态同源。
+    let (target_key, renamed) = match new_sid {
+        None => (original_key.clone(), false),
+        Some(sid) => {
+            if !original_key.starts_with(WEB_SESSION_KEY_PREFIX) {
+                return Err("复合通道键不支持改名恢复（键语义非裸 session id）".to_string());
+            }
+            let sanitized = SessionStore::sanitize_session_id(sid);
+            if sanitized.is_empty() {
+                return Err("新 session id 为空".to_string());
+            }
+            (format!("{WEB_SESSION_KEY_PREFIX}{sanitized}"), true)
+        }
+    };
+
+    // 树落点（C16 三元组重算；路径只由 (workspace, type, id) 决定）。
+    let tree_dst = loc.home_tree_path(home_type.as_deref(), &home_id);
+
+    // 恢复事务标记（协议与平面形态同源：续作三态——同目标续作 / 改道
+    // 分裂拒绝 / 无标记全新）。
+    let marker_path = entry_dir.join(RESTORE_MARKER_FILE);
+    let marker: Option<RestoreMarker> = std::fs::read_to_string(&marker_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+    let resuming = match &marker {
+        Some(m) if m.target_key == target_key => true,
+        Some(m) => {
+            let split = loc.meta_path(&m.target_key).exists() || loc.log_exists(&m.target_key);
+            if split {
+                return Err(format!(
+                    "条目 {entry} 的恢复曾在目标 {} 中途失败（材料已分裂到该键），\
+                     换键恢复会造出会话分裂——请用与上次相同的目标重试完成",
+                    m.target_key
+                ));
+            }
+            false
+        }
+        None => false,
+    };
+
+    // C10 冲突扩展：meta 在场 ∥ 读侧谓词在场 ∥ 重算树位在场。
+    let conflict = !resuming
+        && (loc.meta_path(&target_key).exists()
+            || loc.log_exists(&target_key)
+            || tree_dst.is_dir());
+    if conflict {
+        let display_sid = display_id_of(&target_key);
+        let ms = manifest.deleted_at_ms;
+        return Ok(json!({
+            "conflict": true,
+            "entry": entry,
+            "original_session_key": original_key,
+            "target_session_key": target_key,
+            "suggested_sid": format!("{}-restored-{ms}", display_sid),
+            "renamed": renamed,
+        }));
+    }
+
+    // title 投影（移走 meta 前抓取；续作回落目标键的——同为本事务移入）。
+    let meta = std::fs::read_to_string(entry_dir.join("meta.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<SessionMeta>(&raw).ok())
+        .or_else(|| {
+            std::fs::read_to_string(loc.meta_path(&target_key))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<SessionMeta>(&raw).ok())
+        });
+    let (project_id, project_path, title) = match &meta {
+        Some(m) => (
+            m.project_id.clone(),
+            m.project_path.clone(),
+            m.title.clone(),
+        ),
+        None => (None, None, manifest.title.clone()),
+    };
+
+    // 写事务标记（先于任何 rename；原子写与平面形态同面）。
+    if !resuming {
+        let raw = serde_json::to_string(&RestoreMarker {
+            target_key: target_key.clone(),
+        })
+        .map_err(|e| format!("恢复标记序列化失败: {e}"))?;
+        nemesis_utils::file::write_file_atomic(
+            &marker_path.to_string_lossy(),
+            raw.as_bytes(),
+            0o644,
+        )
+        .map_err(|e| format!("恢复标记写入失败: {e}"))?;
+    }
+
+    // ② meta 最先还位。
+    let meta_src = entry_dir.join("meta.json");
+    let meta_dst = loc.meta_path(&target_key);
+    move_file_retry(&meta_src, &meta_dst)?;
+
+    // ②-b 平面 jsonl 残留回位（删除时随条目走的定形前旧半段）：树缺
+    // chat_log.jsonl 时它是读侧可见记录（first-hit 回落平面位）必须回；
+    // 树已有 chat_log.jsonl 时回位仅是惰性残留（树内优先遮蔽，族 TTL 照
+    // 常收敛）。失败回滚 meta（锚回条目）。旧形态条目（本扩展前）无此文
+    // 件按缺席跳过。
+    let jsonl_src = entry_dir.join("chat.jsonl");
+    let jsonl_dst = loc.log_path(&target_key);
+    let jsonl_expected = jsonl_src.is_file();
+    if jsonl_expected && let Err(e) = move_file_retry(&jsonl_src, &jsonl_dst) {
+        let _ = move_file_retry(&meta_dst, &meta_src);
+        return Err(e);
+    }
+
+    // ③ 树回位。失败回滚 meta（锚回条目 = 会话存在性恢复，无半可见窗口；
+    // 回滚失败留现场诚实 Err，续作可重试）。
+    let tree_src = entry_dir.join(ENTRY_TREE_SEGMENT);
+    let tree_expected = tree_src.is_dir();
+    if tree_expected {
+        let parent_result = tree_dst.parent().map(std::path::Path::to_path_buf);
+        if let Some(parent) = parent_result
+            && let Err(e) = std::fs::create_dir_all(&parent)
+        {
+            let _ = move_file_retry(&meta_dst, &meta_src);
+            return Err(format!("树落点父目录创建失败（{}）: {e}", parent.display()));
+        }
+        if let Err(e) = move_dir_retry(&tree_src, &tree_dst) {
+            let _ = move_file_retry(&meta_dst, &meta_src);
+            return Err(e);
+        }
+    }
+
+    // ④ 完整性验证（期望集纪律）。
+    if !meta_dst.is_file() {
+        return Err("恢复完成性校验失败: meta.json 未落到目标位置（条目保留，可重试）".to_string());
+    }
+    if jsonl_expected && !jsonl_dst.is_file() {
+        return Err(
+            "恢复完成性校验失败: chat.jsonl 未落到目标位置（条目保留，可重试）".to_string(),
+        );
+    }
+    if tree_expected && !tree_dst.is_dir() {
+        return Err("恢复完成性校验失败: home 树未落到目标位置（条目保留，可重试）".to_string());
+    }
+
+    // ⑤ 删条目（标记随之消失，此后同键再删是全新事务）。
+    nemesis_utils::fsutil::remove_dir_all_retry(&entry_dir)
+        .map_err(|e| format!("清理回收站条目失败: {e}"))?;
+
+    Ok(json!({
+        "restored": target_key,
+        "display_id": display_id_of(&target_key),
+        "renamed": renamed,
+        "project_id": project_id,
+        "project_path": project_path,
+        "title": title,
+    }))
+}
+
 /// 彻底删除单个条目（整目录物理删除，不可恢复）。
 ///
 /// 2026-11-05 四件套化：删除条目前顺带清原键的 live todo——回收站语义 =
@@ -804,8 +1444,9 @@ pub fn trash_purge_in(loc: &TrashLocations, entry: &str) -> Result<(), String> {
         .and_then(|raw| serde_json::from_str::<TrashManifest>(&raw).ok());
     if let Some(m) = &manifest {
         let original_key = &m.original_session_key;
-        let reincarnated =
-            loc.log_path(original_key).exists() || loc.meta_path(original_key).exists();
+        // 读位零副作用谓词（log_path 定形副作用病根同族：误用会给自己
+        // 造锚 meta → 假「重生」→ 跳过 live todo 清扫还留垃圾锚）。
+        let reincarnated = loc.log_exists(original_key) || loc.meta_path(original_key).exists();
         if !reincarnated {
             let live_todo = loc.todo_path(original_key);
             if live_todo.exists() {

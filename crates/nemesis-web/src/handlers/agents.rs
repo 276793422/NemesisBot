@@ -7,8 +7,10 @@
 //! 装进槽。handler 全部经 bridge 走；未装配（headless / 独立 web 测试）
 //! 时诚实报错。
 //!
-//! main / project 形态不由本面创建：main 是启动 seed（身份投影），project
-//! 镜像随 projects.* 走（注册表是路径真相源）。本面只创建/管理 selfbuilt。
+//! main / project 形态不由本面创建：project 镜像随 projects.* 走（注册表
+//! 是路径真相源），本面只创建/管理 selfbuilt。main 无实体（2026-11-29
+//! 退役——本体对话引擎不是 agent，boot 迁移清理存量记录；历史库迁移
+//! 前可能见到 kind=main 残行，`agents.remove` 可删）。
 
 use crate::ws_router::{ModuleHandler, RequestContext};
 use nemesis_types::channel::InboundMessage;
@@ -21,7 +23,7 @@ use std::sync::Arc;
 pub struct AgentInfo {
     pub agent_id: String,
     pub name: String,
-    /// `main` / `project` / `selfbuilt`。
+    /// `project` / `selfbuilt`（`main` 为历史形态——退役迁移清行）。
     pub kind: String,
     /// `provisioning` / `active` / `failed`。
     pub status: String,
@@ -49,7 +51,7 @@ pub struct AgentInfo {
 /// 生命周期面走异步——sleep/wake 涉及子进程停起（tokio IO）。
 #[async_trait::async_trait]
 pub trait AgentsBridge: Send + Sync {
-    /// 列出全部记录（main/project/selfbuilt 三类组并存可）。
+    /// 列出全部记录（project/selfbuilt；`main` 残行见退役迁移说明）。
     fn list(&self) -> Vec<AgentInfo>;
     /// 单条查询。
     fn get(&self, agent_id: &str) -> Result<AgentInfo, String>;
@@ -67,7 +69,8 @@ pub trait AgentsBridge: Send + Sync {
     /// 运行时后端切档（第 4 步， ⑦「上层无感」写入口）：落库后下一
     /// 次工具调用现读生效，无需重启 loop 或迁移会话。
     fn update_backend(&self, agent_id: &str, runtime_backend: &str) -> Result<AgentInfo, String>;
-    /// 删除记录（main 不可删；物理 home 保留——解除实体注册不做文件清除）。
+    /// 删除记录（物理 home 保留——解除实体注册不做文件清除；历史
+    /// kind=main 残行同样可删）。
     /// 异步：删除联动常驻执行体停机（evict 等在途调用收尾）。
     async fn remove(&self, agent_id: &str) -> Result<(), String>;
 

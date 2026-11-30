@@ -1196,6 +1196,9 @@ async fn review_issue(
             review_lens,
             lens_reference.as_deref(),
             &prior_gaps,
+            // v3 批次 3（B7）：评审报文随被验收执行会话落其 home/llm/
+            // （本机派发链传入；其余 None → `_no_session` 安全网）。
+            ctx.exec_session_key.as_deref(),
         )
         .await
         {

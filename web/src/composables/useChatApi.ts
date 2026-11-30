@@ -337,8 +337,18 @@ export function useChatApi() {
       request('projects', 'create', { name, path }),
 
     /** 仅解除分组——不删除会话与项目目录内的任何文件（后端 note 原文）。 */
-    removeProject: (project_id: string): Promise<{ removed: ProjectInfo; note: string }> =>
-      request('projects', 'remove', { project_id }),
+    /** 移除项目。默认仅解除分组；显式 delete_sessions=true（新④ / v3
+     *  批次 5）= 名下全部会话逐个级联软删进回收站（可恢复），删除账
+     *  随响应回传（failed_sessions 非空 = 有会话留在盘上待人工复查）。 */
+    removeProject: (
+      project_id: string,
+      delete_sessions = false,
+    ): Promise<{
+      removed: ProjectInfo
+      note: string
+      deleted_sessions: number
+      failed_sessions: Array<{ session_key: string; error: string }>
+    }> => request('projects', 'remove', { project_id, delete_sessions }),
 
     renameProject: (project_id: string, name: string): Promise<{ project: ProjectInfo }> =>
       request('projects', 'rename', { project_id, name }),

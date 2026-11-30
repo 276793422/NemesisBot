@@ -117,9 +117,20 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// 账本文件路径（与 chat_log 同键同消毒规则，落到 sessions_log_dir 的
-/// 兄弟目录 `event_ledger/`）。
+/// 账本文件路径（v3 批次 1 写侧分派 + 定形内联：typed 会话 →
+/// `home/ledger.jsonl` 树内固定名；存量/不分配档 → 全局平面旧位
+/// `logs/event_ledger/{safe}.jsonl`——与 chat_log 同键同消毒规则）。
 pub fn ledger_path(session_key: &str) -> PathBuf {
+    match crate::chat_log::ensure_record_shaping(session_key) {
+        crate::chat_log::RecordRoot::SessionHome(home) => {
+            home.join(crate::chat_log::home_files::LEDGER)
+        }
+        crate::chat_log::RecordRoot::GlobalFlat => flat_ledger_path(session_key),
+    }
+}
+
+/// 全局平面旧位公式（[`ledger_path`] 的 GlobalFlat 臂；候选构造用）。
+pub fn flat_ledger_path(session_key: &str) -> PathBuf {
     let safe_key = nemesis_utils::sanitize::sanitize_path_segment(session_key);
     nemesis_path::default_path_manager()
         .sessions_log_dir()
@@ -130,6 +141,16 @@ pub fn ledger_path(session_key: &str) -> PathBuf {
             nemesis_path::default_path_manager().sessions_log_dir()
         })
         .join(format!("{}.jsonl", safe_key))
+}
+
+/// 账本 lenient 双读候选（拍板 4；读侧零副作用不触发定形——验证/删除
+/// 级联不得给 fresh 会话造树）：typed 锚齐全 = `[home 树内, 全局平面]`。
+pub fn ledger_read_candidates(session_key: &str) -> Vec<PathBuf> {
+    crate::chat_log::record_read_candidates(
+        session_key,
+        crate::chat_log::home_files::LEDGER,
+        &flat_ledger_path(session_key),
+    )
 }
 
 /// 记账入口（chat_log 三个写路径调用）。best-effort：失败只 warn。

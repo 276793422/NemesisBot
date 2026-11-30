@@ -65,6 +65,29 @@ fn cleanup_sidecars(key: &str) {
     let safe = key.replace(':', "_");
     let _ = std::fs::remove_file(dir.join(format!("{}.replay.jsonl", safe)));
     let _ = std::fs::remove_file(dir.join(format!("{}.jsonl", safe)));
+    // v3 双根感知（D21）：树内残留零定形清摘——读候选推导（不触发定形）；
+    // typed 形态下首候选是树内台账，连带摘 objects 兄弟目录（平面全局
+    // objects 是共享库，只在树内形态才清）。
+    let ledger_cands = replay_ledger_read_candidates(key);
+    for p in &ledger_cands {
+        let _ = std::fs::remove_file(p);
+    }
+    for p in crate::chat_log::record_read_candidates(
+        key,
+        crate::chat_log::home_files::BOUNDARY,
+        &dir.join(format!("{}.jsonl", safe)),
+    ) {
+        let _ = std::fs::remove_file(p);
+    }
+    if let Some(home_ledger) = ledger_cands.first()
+        && home_ledger.file_name().and_then(|n| n.to_str())
+            == Some(crate::chat_log::home_files::REPLAY)
+    {
+        // v3（双重 parent 回归同修）：objects_dir_for 入参是台账路径
+        // （内部自派生兄弟目录）——喂 parent 会算到 grandparent 下。
+        let objects = objects_dir_for(home_ledger);
+        let _ = std::fs::remove_dir_all(objects);
+    }
 }
 
 fn temp_store(key: &str) -> (SessionStore, std::path::PathBuf) {
@@ -716,11 +739,10 @@ async fn test_full_turn_replay_byte_exact() {
         .and_then(|c| c.as_str())
         .expect("system head in recorded request");
     assert_eq!(sp, sha256_hex(sys_content), "hash = face actually sent");
-    let sp_obj = nemesis_path::default_path_manager()
-        .boundary_events_dir()
-        .join("objects")
-        .join("system_prompt")
-        .join(format!("{}.txt", sp));
+    // v3 双根感知（D21）：对象库目录随台账分派派生（typed →
+    // home/boundary_objects；平面 → logs/boundary/objects），单一真相源同源。
+    let objects = objects_dir_for(&replay_ledger_path(&key));
+    let sp_obj = objects.join("system_prompt").join(format!("{}.txt", sp));
     assert_eq!(
         std::fs::read_to_string(&sp_obj).unwrap(),
         sys_content,
@@ -731,11 +753,7 @@ async fn test_full_turn_replay_byte_exact() {
         .tools_sha256
         .as_deref()
         .expect("tools hash recorded");
-    let th_obj = nemesis_path::default_path_manager()
-        .boundary_events_dir()
-        .join("objects")
-        .join("tool_defs")
-        .join(format!("{}.json", th));
+    let th_obj = objects.join("tool_defs").join(format!("{}.json", th));
     let th_bytes = std::fs::read_to_string(&th_obj).unwrap();
     assert_eq!(sha256_hex(&th_bytes), th, "tool defs object hash matches");
     assert!(
@@ -932,10 +950,9 @@ async fn test_x1_pruned_tool_result_replay_byte_exact() {
 #[test]
 fn append_projection_record_open_failure_warns() {
     let key = unique_key("t8_open_fail");
-    let dir = nemesis_path::default_path_manager().boundary_events_dir();
-    let safe = key.replace(':', "_");
-    let _ = std::fs::create_dir_all(&dir);
-    let ledger = dir.join(format!("{}.replay.jsonl", safe));
+    // v3 双根感知（D21）：账本路径真相源取路——目录占位必须挡住真实写触点
+    // （typed 会话树内固定名）才构成 open 失败臂。
+    let ledger = replay_ledger_path(&key);
     let _ = std::fs::remove_file(&ledger);
     std::fs::create_dir_all(&ledger).unwrap();
 
@@ -1394,7 +1411,9 @@ fn l24_store_object_idempotent_and_hex_named() {
         "txt",
     );
 
-    let dir = boundary.join("objects").join("system_prompt");
+    // v3 契约（D21）：store_object 直接收派生后的 objects 目录（不再内部
+    // 拼 "objects" 段）——入参即库根，文件在 <objects_dir>/<kind>/<hash>。
+    let dir = boundary.join("system_prompt");
     let mut entries: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -1448,17 +1467,16 @@ fn l24_store_object_concurrent_same_content_no_corruption() {
         h.join().expect("writer thread");
     }
 
-    let obj = boundary
-        .join("objects")
-        .join("system_prompt")
-        .join(format!("{hash}.txt"));
+    // v3 契约（D21）：store_object 入参即 objects 库根（不内拼 "objects"
+    // 段）——文件落 <root>/system_prompt/<hash>.txt。
+    let obj = boundary.join("system_prompt").join(format!("{hash}.txt"));
     assert_eq!(
         std::fs::read_to_string(&obj).unwrap(),
         content,
         "object bytes intact after concurrent same-content stores"
     );
 
-    let dir = boundary.join("objects").join("system_prompt");
+    let dir = boundary.join("system_prompt");
     let orphans: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
         .flatten()

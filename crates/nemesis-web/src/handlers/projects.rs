@@ -67,6 +67,13 @@ pub trait ProjectsBridge: Send + Sync {
     fn remove_dir(&self, project_id: &str, dir: &str) -> Result<ProjectInfo, String>;
     /// 会话归属查询（session_key → project_id；None = 对话组）。
     fn owner_of(&self, session_key: &str) -> Option<String>;
+    /// 项目名下全部会话键（新④ / v3 批次 5：`projects.remove` 显式
+    /// `delete_sessions` 的枚举面）。真相源 = sidecar meta 的 `project_id`
+    /// 烧入字段（重启后仍成立；内存索引只是缓存投影）。默认空实现 =
+    /// bridge 侧测试假件零改动（假件下显式删除面诚实无会话可删）。
+    fn sessions_of(&self, _project_id: &str) -> Vec<String> {
+        Vec::new()
+    }
     /// 项目 loop 句柄（未运行 / 目录消失 = None——调用方诚实报错）。
     fn loop_for_session(&self, project_id: &str) -> Option<Arc<AgentLoop>>;
     /// 项目目录（fs.tree / chat.todo_get 的根切换用；None = 未注册）。
@@ -234,7 +241,7 @@ impl ModuleHandler for ProjectsHandler {
         &self,
         cmd: &str,
         data: Option<serde_json::Value>,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
     ) -> Result<Option<serde_json::Value>, String> {
         let bridge = require_bridge()?;
         match cmd {
@@ -255,11 +262,84 @@ impl ModuleHandler for ProjectsHandler {
             "remove" => {
                 let data = data.ok_or("missing data")?;
                 let project_id = crate::handlers::get_str(&data, "project_id")?;
+                // 新④（v3 批次 5）：显式 `delete_sessions` = 移除项目前把
+                // 名下全部会话按 sessions.delete 同款级联软删（整树进回收
+                // 站，7A 删除/恢复链路）。默认 false = L6++ 原语义原样
+                // （只解除分组，不删任何文件）。**先删后会摘注册表**：
+                // 项目 loop 还在时 resolve_session_loop 可解析，每个删除
+                // 走归属 loop 的 history gate（在飞回合排队/拒绝后才动
+                // 文件，与单删臂同闸）；摘除后 loop 停止，gate 无从谈起。
+                // 逐会话失败不阻塞移除本体——失败会话留在盘上落灰组（可
+                // 人工复查），失败清单进响应。
+                let delete_sessions = data
+                    .get("delete_sessions")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let mut deleted_sessions = 0usize;
+                let mut failed_sessions: Vec<serde_json::Value> = Vec::new();
+                if delete_sessions {
+                    for session_key in bridge.sessions_of(&project_id) {
+                        let session_id = session_key
+                            .strip_prefix(nemesis_agent::cc_hooks::WEB_SESSION_KEY_PREFIX)
+                            .unwrap_or(&session_key)
+                            .to_string();
+                        let gate_key = session_key.clone();
+                        let outcome = match crate::handlers::projects::resolve_session_loop(
+                            ctx,
+                            &session_key,
+                        ) {
+                            Ok(al) => {
+                                al.under_history_gate(&gate_key, "删除", || {
+                                    crate::handlers::sessions::delete_session_body(
+                                        ctx,
+                                        &session_id,
+                                        &gate_key,
+                                        false,
+                                        "project",
+                                    )
+                                })
+                                .await
+                            }
+                            Err(_) => {
+                                crate::handlers::sessions::delete_session_body(
+                                    ctx,
+                                    &session_id,
+                                    &session_key,
+                                    false,
+                                    "project",
+                                )
+                                .await
+                            }
+                        };
+                        match outcome {
+                            Ok(_) => deleted_sessions += 1,
+                            Err(e) => failed_sessions.push(serde_json::json!({
+                                "session_key": session_key,
+                                "error": e,
+                            })),
+                        }
+                    }
+                }
                 let info = bridge.remove(&project_id)?;
-                // 文案与设计档 对齐：移除只解除分组，不删任何文件。
+                // 文案与设计档 对齐：默认移除只解除分组，不删任何文件；
+                // 显式 delete_sessions 时如实报删除账（回收站可恢复）。
+                let note = if delete_sessions {
+                    if failed_sessions.is_empty() {
+                        format!("已解除分组；名下 {deleted_sessions} 个会话已移入回收站（可恢复）")
+                    } else {
+                        format!(
+                            "已解除分组；{deleted_sessions} 个会话移入回收站，{} 个删除失败（留在盘上，人工复查）",
+                            failed_sessions.len()
+                        )
+                    }
+                } else {
+                    "仅解除分组，未删除会话与项目目录内的任何文件".to_string()
+                };
                 Ok(Some(serde_json::json!({
                     "removed": info,
-                    "note": "仅解除分组，未删除会话与项目目录内的任何文件",
+                    "note": note,
+                    "deleted_sessions": deleted_sessions,
+                    "failed_sessions": failed_sessions,
                 })))
             }
             "rename" => {

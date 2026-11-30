@@ -787,12 +787,14 @@ pub(crate) async fn init_post_agent(
         ),
     }
 
-    // ---：Agent 持久实体 seed（tasks.db agents 表）---
-    // main 身份投影（幂等）+ 项目 agent 镜像 + 半创建 sweep 收敛。三类
-    // 失败都 warn 降级不炸 gateway（agents 记录是增强面，不是启动硬依赖；
-    // tasks.db 打不开 = agents.* WSAPI 诚实报错）。装进进程槽供 WSAPI 与
-    // 集群节点宣告读取。与 审批台账各持独立连接（多连接 WAL 是既定
-    // 形态，TaskDb::open 自带并发首开纪律）。
+    // ---：Agent 持久实体引导（tasks.db agents 表）---
+    // 实体 home 收口迁移（幂等——旧扁平位整树搬 agents/agent/ 新位）
+    // + main 实体退役迁移（幂等——main 不是 agent，boot 清理存量 seed
+    // 记录与空目录）+ 项目 agent 镜像（惰性物化，不再预建 home）+ 半创建
+    // sweep 收敛。四类失败都 warn 降级不炸 gateway（agents 记录是增强面，
+    // 不是启动硬依赖；tasks.db 打不开 = agents.* WSAPI 诚实报错）。装进
+    // 进程槽供 WSAPI 与集群节点宣告读取。与 审批台账各持独立连接（多连接
+    // WAL 是既定形态，TaskDb::open 自带并发首开纪律）。
     {
         match nemesis_taskstore::TaskDb::open(&nemesis_path::resolve_tasks_db_path_in_workspace(
             &shared_resources.workspace_dir(),
@@ -807,8 +809,13 @@ pub(crate) async fn init_post_agent(
                     shared_resources.workspace_dir(),
                     db,
                 ));
-                if let Err(e) = mgr.ensure_main_agent() {
-                    warn!("[Gateway] main agent seed 失败（对话组身份投影缺位）: {e}");
+                if let Err(e) = mgr.migrate_entity_homes() {
+                    warn!(
+                        "[Gateway] 实体 home 收口迁移失败（存量记录保留原位，下次 boot 重试）: {e}"
+                    );
+                }
+                if let Err(e) = mgr.retire_main_entities() {
+                    warn!("[Gateway] main 实体退役迁移失败（存量记录保留，下次 boot 重试）: {e}");
                 }
                 let entries: Vec<(String, String, std::path::PathBuf)> =
                     crate::projects::registry::list_projects(projects_manager.registry_path())
@@ -849,9 +856,15 @@ pub(crate) async fn init_post_agent(
                 // agent_build（早于本块），此刻恒在场）。
                 // 注册表存在性检查闭包同点注入——看护循环对已删 agent
                 // 诚实停手（崩溃槽不重拉），删除联动常驻进程生命周期。
+                // 本体伪 id "main" 特判恒在册：main 无实体记录（退役
+                // 迁移），但主对话常驻槽身份静态合法——不特判会被判死
+                // 不重拉。
                 if let Some(rt) = shared_resources.agent_runtime.as_ref() {
                     let reg_mgr = std::sync::Arc::clone(&mgr);
                     rt.set_registration_check(std::sync::Arc::new(move |agent_id| {
+                        if agent_id == "main" {
+                            return true;
+                        }
                         reg_mgr.get(agent_id).map(|r| r.is_some()).unwrap_or(false)
                     }));
                     mgr.set_runtime(std::sync::Arc::clone(rt));

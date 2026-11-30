@@ -256,15 +256,41 @@ mod r7_success_paths {
         .await
         .expect("fork full flow ok");
 
-        // jsonl 复制到了新 key（6 行 verbatim）。
-        let copied = singleton_test_home()
-            .join("workspace/logs/session_logs/agent_main_session_r7fork1__child.jsonl");
-        let text = std::fs::read_to_string(&copied).expect("forked jsonl exists");
-        assert_eq!(text.lines().count(), 6, "verbatim copy of all 6 rows");
-        // store json 落盘。
-        let store =
-            singleton_test_home().join("workspace/sessions/agent_main_session_r7fork1__child.json");
-        assert!(store.exists(), "new session store json must be saved");
+        // jsonl 复制到了新 key（6 行 verbatim）。v3 批次 1 起 forked 新会话
+        // 进 typed home 树（写侧定形 + fork 整树复制）——记录面读走 lenient
+        // 双读（树内优先，平面旧位回落），不再钉死平面路径。
+        let (_, total, _, _) = nemesis_agent::chat_log::read_chat_log(
+            "agent:main:session:r7fork1__child",
+            usize::MAX,
+            None,
+        );
+        assert_eq!(total, 6, "verbatim copy of all 6 rows");
+        // store json 落盘。v3 批次 1 起 typed 新会话的 store sidecar 进树内
+        // （`agents/{type}/{id}/home/session.json`，store_json_write_path
+        // 树臂）——home_id 由 fork 分配，测试不预知，扫 agents 树按 key
+        // 匹配（平面旧位 sidecar 兜底臂不在此断言面）。
+        let mut saved = false;
+        let mut stack = vec![singleton_test_home().join("workspace").join("agents")];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.file_name().and_then(|n| n.to_str()) == Some("session.json")
+                    && let Ok(txt) = std::fs::read_to_string(&p)
+                    && txt.contains("agent:main:session:r7fork1__child")
+                {
+                    saved = true;
+                }
+            }
+        }
+        assert!(
+            saved,
+            "new session store json must be saved (tree sidecar session.json)"
+        );
     }
 
     /// run(Fork --at 1)：只保留第 1 轮（2 行）。
@@ -290,14 +316,12 @@ mod r7_success_paths {
         )
         .await
         .expect("fork at=1 ok");
-        let copied = singleton_test_home()
-            .join("workspace/logs/session_logs/agent_main_session_r7fork2__at1.jsonl");
-        let text = std::fs::read_to_string(&copied).unwrap();
-        assert_eq!(
-            text.lines().count(),
-            2,
-            "turn-1 prefix = user+assistant rows"
+        let (_, total, _, _) = nemesis_agent::chat_log::read_chat_log(
+            "agent:main:session:r7fork2__at1",
+            usize::MAX,
+            None,
         );
+        assert_eq!(total, 2, "turn-1 prefix = user+assistant rows");
     }
 
     /// run(Fork) 源不存在：明确报错（jsonl 为空 → fork_session Err → run Err）。
@@ -442,11 +466,13 @@ mod r7_success_paths {
         .await
         .expect("fork with ≥3 dropped turns must succeed (summary is best-effort)");
 
-        let copied = singleton_test_home()
-            .join("workspace/logs/session_logs/agent_main_session_r7fork5__child.jsonl");
+        let (_, total, _, _) = nemesis_agent::chat_log::read_chat_log(
+            "agent:main:session:r7fork5__child",
+            usize::MAX,
+            None,
+        );
         assert_eq!(
-            std::fs::read_to_string(&copied).unwrap().lines().count(),
-            4,
+            total, 4,
             "kept prefix = turns 1..2 (user+assistant × 2, verbatim)"
         );
     }

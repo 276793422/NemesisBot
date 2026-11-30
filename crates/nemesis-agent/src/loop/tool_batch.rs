@@ -883,8 +883,14 @@ impl AgentLoop {
         // (sixth batch): precompute execution for an ALL-parallel-safe
         // batch (≥2 calls, every tool read-only OR explicitly opted in —
         // spawn). The for-loop then replays the serial guards on the
-        // precomputed results in source order — the audit chain stays
-        // ordered = model source order (roadmap risk 3). cluster_rpc/exec
+        // precomputed results in source order — the transcript stays
+        // ordered = model source order. **Audit-chain order** is a separate
+        // mechanism: the pipelines run in spawn_blocking inside the
+        // parallel futures, so source order there is enforced by the
+        // per-batch FIFO gate (register_batch_pipeline_gate / dispatch
+        // impl `batch_gate_slot`), NOT by this replay (roadmap risk 3;
+        // 2026-11-28 correction — the old comment wrongly credited
+        // join_all). cluster_rpc/exec
         // /writers are never parallel-safe → this stays None for those
         // batches → the loop below runs byte-identical to pre-.
         // `None` also when a cancel/estop is already engaged at batch

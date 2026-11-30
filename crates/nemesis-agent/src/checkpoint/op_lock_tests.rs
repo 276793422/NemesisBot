@@ -48,7 +48,7 @@ const FINISH_LIMIT: Duration = Duration::from_secs(10);
 #[test]
 fn begin_blocks_while_op_lock_held() {
     let (_dir, store) = git_store();
-    let guard = store.git.as_ref().unwrap().op_lock.lock();
+    let guard = store.git_backend().unwrap().op_lock.lock();
 
     let (tx, rx) = std::sync::mpsc::channel();
     {
@@ -88,7 +88,7 @@ fn restore_code_blocks_while_op_lock_held() {
     store.begin_for_session(1, "t1", None);
     assert!(store.current_tree_hex().is_some(), "前置 begin 未拿到 tree");
 
-    let guard = store.git.as_ref().unwrap().op_lock.lock();
+    let guard = store.git_backend().unwrap().op_lock.lock();
     let (tx, rx) = std::sync::mpsc::channel();
     {
         let store = store.clone();
@@ -120,7 +120,7 @@ fn current_tree_hex_blocks_while_op_lock_held() {
     let (_dir, store) = git_store();
     store.begin_for_session(1, "t1", None);
 
-    let guard = store.git.as_ref().unwrap().op_lock.lock();
+    let guard = store.git_backend().unwrap().op_lock.lock();
     let (tx, rx) = std::sync::mpsc::channel();
     {
         let store = store.clone();
@@ -148,7 +148,7 @@ fn conflict_scan_git_diff_blocks_while_op_lock_held() {
     std::fs::write(store.root().join("a.txt"), "v1").unwrap();
     store.begin_for_session(1, "t1", Some("s1"));
 
-    let guard = store.git.as_ref().unwrap().op_lock.lock();
+    let guard = store.git_backend().unwrap().op_lock.lock();
     let (tx, rx) = std::sync::mpsc::channel();
     {
         let store = store.clone();
@@ -194,7 +194,7 @@ fn gc_rebuild_holds_op_lock_full_duration() {
         Arc::new(Vec::<String>::new),
     );
 
-    let guard = store.git.as_ref().unwrap().op_lock.lock();
+    let guard = store.git_backend().unwrap().op_lock.lock();
     let tmp_dir = store.root().join("logs").join("checkpoints.git.gc-tmp");
     let (tx, rx) = std::sync::mpsc::channel();
     {

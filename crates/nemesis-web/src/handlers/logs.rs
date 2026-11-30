@@ -326,6 +326,12 @@ fn request_log_dir(workspace: &str) -> PathBuf {
     PathBuf::from(workspace).join("logs/request_logs")
 }
 
+/// v3 批次 3（B6）安全网一级目录名（写侧 request_logger observer 路由
+/// 单点落位：不可解析归属的报文进 `request_logs/_no_session/{ts}_{rand}
+/// [_tag]/`）。读侧（`requests`/`request_detail`）用同一常量拼路径，id
+/// 以 `_no_session/{name}` 前缀编码 round-trip。
+const NO_SESSION_DIR: &str = "_no_session";
+
 fn cluster_log_dir(workspace: &str) -> PathBuf {
     // 路径唯一真相源 = nemesis-path（写方 observer 与本读方共用拼接点）。
     nemesis_path::resolve_cluster_logs_dir_in_workspace(Path::new(workspace))
@@ -337,6 +343,76 @@ fn security_log_dir(workspace: &str) -> PathBuf {
 
 fn session_log_dir(workspace: &str) -> PathBuf {
     nemesis_path::resolve_session_logs_dir_in_workspace(Path::new(workspace))
+}
+
+/// 树内会话 home 固定文件名（真相源 `nemesis-agent::chat_log::home_files`；
+/// nemesis-web 不依赖 agent crate 内部模块，字面量与对齐测试钉住）。
+const CHAT_LOG_FILE: &str = "chat_log.jsonl";
+const REPLAY_FILE: &str = "replay.jsonl";
+
+/// v3（批次 1 (h)）双根读面解析：会话记录文件（chat_log / replay 台账）
+/// 的存在感知路径。树内优先（树内是读面真相 first_existing 同口径；存量
+/// 双残留时平面是旧残留）；meta 锚（`session_log_dir/{stem}.meta.json`，
+/// 锚恒平面位）带 home_agent_id + home_type 才可解析树内臂；锚缺失 /
+/// 字段非法 / 树内文件未物化 → 平面旧位（存量会话字节不变语义）。
+/// id 段经 `sanitize_agent_id` 白名单（`resolve_typed_agent_home_in_workspace`
+/// 内联），路径逃逸零暴露面；session 入参过 `sanitize_session_key`
+/// 白名单消毒（SAN-05）。
+fn resolve_session_record_file(
+    workspace: &str,
+    session: &str,
+    tree_file: &str,
+    flat_dir: &Path,
+    flat_name: String,
+) -> PathBuf {
+    let stem = sanitize_session_key(session);
+    let meta = session_log_dir(workspace).join(format!("{stem}.meta.json"));
+    if let Ok(data) = std::fs::read_to_string(&meta)
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&data)
+    {
+        let id = v
+            .get("home_agent_id")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty());
+        let t = v
+            .get("home_type")
+            .and_then(|x| x.as_str())
+            .filter(|t| nemesis_path::session_kind::is_valid_type_segment(t));
+        if let (Some(id), Some(t)) = (id, t) {
+            let tree = nemesis_path::resolve_typed_agent_home_in_workspace(
+                Path::new(workspace),
+                Some(t),
+                id,
+            )
+            .join(tree_file);
+            if tree.is_file() {
+                return tree;
+            }
+        }
+    }
+    flat_dir.join(flat_name)
+}
+
+/// v3 批次 3（B6）读侧：会话报文轮目录根 = meta 锚解析的树内 `home/llm`；
+/// 平面遗留（无锚）返回 None——其报文落 `request_logs/_no_session/`
+/// 安全网，由调用方在 request_logs 侧扫描。
+fn resolve_session_llm_dir(workspace: &str, session: &str) -> Option<PathBuf> {
+    let stem = sanitize_session_key(session);
+    let meta = session_log_dir(workspace).join(format!("{stem}.meta.json"));
+    let data = std::fs::read_to_string(&meta).ok()?;
+    let v = serde_json::from_str::<serde_json::Value>(&data).ok()?;
+    let id = v
+        .get("home_agent_id")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())?;
+    let t = v
+        .get("home_type")
+        .and_then(|x| x.as_str())
+        .filter(|t| nemesis_path::session_kind::is_valid_type_segment(t))?;
+    let dir =
+        nemesis_path::resolve_typed_agent_home_in_workspace(Path::new(workspace), Some(t), id)
+            .join("llm");
+    dir.is_dir().then_some(dir)
 }
 
 /// G2: replay-ledger sidecar dir (`<workspace>/logs/boundary`)，与
@@ -374,10 +450,171 @@ fn read_jsonl_lines(path: &Path) -> Vec<serde_json::Value> {
     out
 }
 
-/// Scan session_logs/*.jsonl on disk → one summary entry per file (messages are
-/// loaded on demand by `session_detail`). This is the file-based source that does
-/// NOT depend on the memory manager, so the dashboard's "对话历史" tab works even
-/// when enhanced memory is disabled (ONNX unavailable). Each file's lines are
+/// v3 树内会话 chat_log 目标（批次 1 (h)）：`(树内 jsonl 路径, 平面消毒
+/// stem)`。枚举源 = 平面 meta 侧车（锚恒平面位——锚必须落在不知道树的
+/// 位置才可发现，v3 鸡生蛋锚点纪律）：`{safe}.meta.json` 锚字段
+/// （home_agent_id + home_type）齐全且合法才产出目标；树内 jsonl 未物化
+/// （meta 只有锚、无记录）跳过。id 段经 `sanitize_agent_id` 白名单（
+/// `resolve_typed_agent_home_in_workspace` 内联），路径逃逸零暴露面。
+/// 树内文件名固定 `chat_log.jsonl`（[`CHAT_LOG_FILE`]，真相源
+/// `nemesis-agent::chat_log::home_files::CHAT_LOG`）。
+fn tree_chat_log_targets(workspace: &str, dir: &Path) -> Vec<(PathBuf, String)> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let ws = Path::new(workspace);
+    let mut out = Vec::new();
+    for ent in rd.flatten() {
+        let name = match ent.file_name().into_string() {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        let Some(stem) = name.strip_suffix(".meta.json") else {
+            continue;
+        };
+        let Ok(data) = std::fs::read_to_string(ent.path()) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&data) else {
+            continue;
+        };
+        let Some(id) = v
+            .get("home_agent_id")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(t) = v
+            .get("home_type")
+            .and_then(|x| x.as_str())
+            .filter(|t| nemesis_path::session_kind::is_valid_type_segment(t))
+        else {
+            continue;
+        };
+        let jsonl = nemesis_path::resolve_typed_agent_home_in_workspace(ws, Some(t), id)
+            .join(CHAT_LOG_FILE);
+        if jsonl.is_file() {
+            out.push((jsonl, stem.to_string()));
+        }
+    }
+    out
+}
+
+/// 单会话列表条目构建（scan_session_logs 平面/树内两臂共用，批次 1 (h)
+/// 提取）。`jsonl` = 内容真相文件（读行）；`meta_jsonl` = meta 侧车推导
+/// 基准（六个 read_meta_* 助手以 with_extension 派生 `{stem}.meta.json`
+/// ——meta 恒平面位，树内臂传「虚拟平面 jsonl 路径」即命中）。None =
+/// 零行文件（不进列表，平面/树内同口径）。
+fn build_session_entry(
+    dir: &Path,
+    jsonl: &Path,
+    meta_jsonl: &Path,
+    id: &str,
+) -> Option<serde_json::Value> {
+    let lines = read_jsonl_lines(jsonl);
+    if lines.is_empty() {
+        return None;
+    }
+    let first = &lines[0];
+    let last = lines.last().unwrap();
+    let channel = id.split(['_', ':']).next().unwrap_or(id).to_string();
+    let first_message = first["content"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .take(100)
+        .collect::<String>();
+    // User-editable title from sidecar meta ({stem}.meta.json); falls back
+    // to firstMessage when absent.
+    let title = read_meta_title(meta_jsonl).unwrap_or_else(|| first_message.clone());
+    // Real agent session_key. chat_log stores `:` as `_` in the filename,
+    // and sanitize_session_id keeps `_`, so a naive global replace would
+    // corrupt sids that legitimately contain underscores. Web conversations
+    // use the fixed prefix `agent_main_session_` → reconstruct only that
+    // prefix; fall back to naive restore for non-web sessions.
+    let session_key = if let Some(rest) = id.strip_prefix("agent_main_session_") {
+        format!("{}{}", WEB_SESSION_KEY_PREFIX, rest)
+    } else {
+        id.replace('_', ":")
+    };
+    let mut entry = serde_json::json!({
+        "id": id,
+        "session_key": session_key,
+        "channel": channel,
+        "startTime": first["timestamp"].as_str().unwrap_or(""),
+        "lastTime": last["timestamp"].as_str().unwrap_or(""),
+        "messageCount": lines.len(),
+        "model": "",
+        "title": title,
+        "firstMessage": first_message,
+        "triggerCluster": false,
+        "messages": [],
+    });
+    // E4 (2026-09-05): fork 血缘回填（sidecar meta 的 parent/forked_at_turn，
+    // fork_session 成功路径写入）。父会话标题就地解析一次（父已删/无 meta
+    // 时缺省——前端回退显示 parent key）。meta 恒平面位：父标题一律经平面
+    // 侧车读（树内父会话同式命中）。
+    let (parent, forked_at) = read_meta_lineage(meta_jsonl);
+    if let Some(p) = parent {
+        entry["parent"] = serde_json::Value::String(p.clone());
+        let parent_meta_jsonl = dir.join(format!("{}.jsonl", sanitize_session_key(&p)));
+        if let Some(pt) = read_meta_title(&parent_meta_jsonl) {
+            entry["parentTitle"] = serde_json::Value::String(pt);
+        }
+    }
+    if let Some(t) = forked_at {
+        entry["forkedAtTurn"] = serde_json::Value::from(t);
+    }
+    // L6++（2026-09-08）：项目归属回填（sidecar meta 的 project_id/
+    // project_path，sessions.create / fork 继承写入）。前端以
+    // projects.list 联结显示名（注册表在 nemesisbot，后端不解析名字）。
+    // 无绑定的条目不加字段（对话组会话零增量）。
+    let (project_id, project_path) = read_meta_project(meta_jsonl);
+    if let Some(pid) = project_id {
+        entry["projectId"] = serde_json::Value::String(pid);
+    }
+    if let Some(pp) = project_path {
+        entry["projectPath"] = serde_json::Value::String(pp);
+    }
+    // P2（2026-09-11）：未送达 assistant 回复数（sidecar meta）。0 不加
+    // 字段（对话组会话零增量）——前端以此渲染未读徽标。
+    let undelivered = read_meta_undelivered(meta_jsonl);
+    if undelivered > 0 {
+        entry["undelivered"] = serde_json::Value::from(undelivered);
+    }
+    // WS9/P17：谱系扩展字段（sidecar meta 一次读全取）。分叉缘由
+    // （fork 端点 reason 入参）、最近一次回退记录、分支摘要预览（~160
+    // chars 截断——列表行不扛全文，注入全文在 agent 侧 meta 真相源）。
+    // 无字段不加 = 老会话/无谱系事实零增量。
+    let (fork_reason, last_rewind, branch_summary) = read_meta_lineage_ext(meta_jsonl);
+    if let Some(r) = fork_reason {
+        entry["forkReason"] = serde_json::Value::String(r);
+    }
+    if let Some(lr) = last_rewind {
+        entry["lastRewind"] = lr;
+    }
+    if let Some(bs) = branch_summary {
+        let preview: String = bs.chars().take(160).collect();
+        entry["branchSummaryPreview"] = serde_json::Value::String(preview);
+    }
+    // B11（2026-10-18 snooze）：暂停到点（sidecar meta）。无字段不加 =
+    // 未暂停会话零增量——前端据此灰显 + ⏰ 到期徽标；note 跟随投影
+    // （tooltip 展示）。
+    if let Some((snoozed_until, snooze_note)) = read_meta_snooze(meta_jsonl) {
+        entry["snoozedUntil"] = serde_json::Value::String(snoozed_until);
+        if let Some(note) = snooze_note {
+            entry["snoozeNote"] = serde_json::Value::String(note);
+        }
+    }
+    Some(entry)
+}
+
+/// Scan session_logs/*.jsonl + v3 树内 chat_log（批次 1 (h) 双根聚合）on
+/// disk → one summary entry per file (messages are loaded on demand by
+/// `session_detail`). This is the file-based source that does NOT depend on
+/// the memory manager, so the dashboard's "对话历史" tab works even when
+/// enhanced memory is disabled (ONNX unavailable). Each file's lines are
 /// `{role, content, timestamp}` written by `chat_log::append_chat_log`.
 pub fn scan_session_logs(workspace: &str) -> Vec<serde_json::Value> {
     // NOTE: also reused by `handlers::sessions` (Dashboard multi-session list).
@@ -386,6 +623,11 @@ pub fn scan_session_logs(workspace: &str) -> Vec<serde_json::Value> {
         Ok(e) => e,
         Err(_) => return Vec::new(),
     };
+    // v3 双根聚合：树内目标先取（同 stem 双残留时平面条目让位——树内是
+    // 读面真相 first_existing 树内优先，列表面同口径）。
+    let tree = tree_chat_log_targets(workspace, &dir);
+    let tree_stems: std::collections::HashSet<&str> =
+        tree.iter().map(|(_, s)| s.as_str()).collect();
     let mut sessions = Vec::new();
     for ent in entries.flatten() {
         let path = ent.path();
@@ -396,101 +638,20 @@ pub fn scan_session_logs(workspace: &str) -> Vec<serde_json::Value> {
             Some(s) => s.to_string(),
             None => continue,
         };
-        let lines = read_jsonl_lines(&path);
-        if lines.is_empty() {
+        if tree_stems.contains(id.as_str()) {
             continue;
         }
-        let first = &lines[0];
-        let last = lines.last().unwrap();
-        let channel = id.split(['_', ':']).next().unwrap_or(&id).to_string();
-        let first_message = first["content"]
-            .as_str()
-            .unwrap_or("")
-            .chars()
-            .take(100)
-            .collect::<String>();
-        // User-editable title from sidecar meta ({stem}.meta.json); falls back
-        // to firstMessage when absent.
-        let title = read_meta_title(&path).unwrap_or_else(|| first_message.clone());
-        // Real agent session_key. chat_log stores `:` as `_` in the filename,
-        // and sanitize_session_id keeps `_`, so a naive global replace would
-        // corrupt sids that legitimately contain underscores. Web conversations
-        // use the fixed prefix `agent_main_session_` → reconstruct only that
-        // prefix; fall back to naive restore for non-web sessions.
-        let session_key = if let Some(rest) = id.strip_prefix("agent_main_session_") {
-            format!("{}{}", WEB_SESSION_KEY_PREFIX, rest)
-        } else {
-            id.replace('_', ":")
-        };
-        let mut entry = serde_json::json!({
-            "id": id,
-            "session_key": session_key,
-            "channel": channel,
-            "startTime": first["timestamp"].as_str().unwrap_or(""),
-            "lastTime": last["timestamp"].as_str().unwrap_or(""),
-            "messageCount": lines.len(),
-            "model": "",
-            "title": title,
-            "firstMessage": first_message,
-            "triggerCluster": false,
-            "messages": [],
-        });
-        // E4 (2026-09-05): fork 血缘回填（sidecar meta 的 parent/forked_at_turn，
-        // fork_session 成功路径写入）。父会话标题就地解析一次（父已删/无 meta
-        // 时缺省——前端回退显示 parent key）。缺血缘的条目不加字段。
-        let (parent, forked_at) = read_meta_lineage(&path);
-        if let Some(p) = parent {
-            entry["parent"] = serde_json::Value::String(p.clone());
-            let parent_jsonl = dir.join(format!("{}.jsonl", sanitize_session_key(&p)));
-            if let Some(pt) = read_meta_title(&parent_jsonl) {
-                entry["parentTitle"] = serde_json::Value::String(pt);
-            }
+        if let Some(e) = build_session_entry(&dir, &path, &path, &id) {
+            sessions.push(e);
         }
-        if let Some(t) = forked_at {
-            entry["forkedAtTurn"] = serde_json::Value::from(t);
+    }
+    // 树内臂：meta 六读助手传「虚拟平面 jsonl 路径」（`{stem}.jsonl` 的
+    // with_extension 派生 = meta 恒平面位）。
+    for (jsonl, stem) in &tree {
+        let meta_jsonl = dir.join(format!("{stem}.jsonl"));
+        if let Some(e) = build_session_entry(&dir, jsonl, &meta_jsonl, stem) {
+            sessions.push(e);
         }
-        // L6++（2026-09-08）：项目归属回填（sidecar meta 的 project_id/
-        // project_path，sessions.create / fork 继承写入）。前端以
-        // projects.list 联结显示名（注册表在 nemesisbot，后端不解析名字）。
-        // 无绑定的条目不加字段（对话组会话零增量）。
-        let (project_id, project_path) = read_meta_project(&path);
-        if let Some(pid) = project_id {
-            entry["projectId"] = serde_json::Value::String(pid);
-        }
-        if let Some(pp) = project_path {
-            entry["projectPath"] = serde_json::Value::String(pp);
-        }
-        // P2（2026-09-11）：未送达 assistant 回复数（sidecar meta）。0 不加
-        // 字段（对话组会话零增量）——前端以此渲染未读徽标。
-        let undelivered = read_meta_undelivered(&path);
-        if undelivered > 0 {
-            entry["undelivered"] = serde_json::Value::from(undelivered);
-        }
-        // WS9/P17：谱系扩展字段（sidecar meta 一次读全取）。分叉缘由
-        // （fork 端点 reason 入参）、最近一次回退记录、分支摘要预览（~160
-        // chars 截断——列表行不扛全文，注入全文在 agent 侧 meta 真相源）。
-        // 无字段不加 = 老会话/无谱系事实零增量。
-        let (fork_reason, last_rewind, branch_summary) = read_meta_lineage_ext(&path);
-        if let Some(r) = fork_reason {
-            entry["forkReason"] = serde_json::Value::String(r);
-        }
-        if let Some(lr) = last_rewind {
-            entry["lastRewind"] = lr;
-        }
-        if let Some(bs) = branch_summary {
-            let preview: String = bs.chars().take(160).collect();
-            entry["branchSummaryPreview"] = serde_json::Value::String(preview);
-        }
-        // B11（2026-10-18 snooze）：暂停到点（sidecar meta）。无字段不加 =
-        // 未暂停会话零增量——前端据此灰显 + ⏰ 到期徽标；note 跟随投影
-        // （tooltip 展示）。
-        if let Some((snoozed_until, snooze_note)) = read_meta_snooze(&path) {
-            entry["snoozedUntil"] = serde_json::Value::String(snoozed_until);
-            if let Some(note) = snooze_note {
-                entry["snoozeNote"] = serde_json::Value::String(note);
-            }
-        }
-        sessions.push(entry);
     }
     // WS9/P17：祖先链补全（一次后处理遍历）。把带 `parent` 的条目升格成
     // 完整 lineage 组合视图：{parent_session_id, fork_point_seq, reason,
@@ -1179,25 +1340,50 @@ impl LogsHandler {
             })));
         }
 
-        let subs = list_subdirs_sorted_desc(&dir);
-        let mut entries: Vec<serde_json::Value> = Vec::new();
-        for sub in &subs {
+        // (ts, id, dir, is_aux) 统一收集后按 ts 段「最近优先」排序分页。
+        // v3 批次 3（B6）读侧跟进：安全网报文住在 `_no_session/` 二级
+        // （写侧 observer 路由单点），此前只扫一级 = B6 落位的报文对
+        // Logs 页「LLM 调用」失明。二级条目 id 以固定前缀 `_no_session/`
+        // 编码回传（detail 端对称拆分；前端拿到的 id 不透明）。
+        let mut all: Vec<(String, String, PathBuf, bool)> = Vec::new();
+        for sub in list_subdirs_sorted_desc(&dir) {
             let name = match sub.file_name().and_then(|n| n.to_str()) {
-                Some(n) => n,
+                Some(n) => n.to_string(),
                 None => continue,
-            };
-            let Some((ts, _suffix)) = parse_request_dir_name(name) else {
-                continue;
             };
             // `{秒.微秒}_{rand}_aux` 尾缀 = 压缩杂务目录，前端据 isAux
             // 打「杂务」徽标；旧 aux_ 前缀目录 parse 不通过保持不可见。
+            let Some((ts, _suffix)) = parse_request_dir_name(&name) else {
+                continue;
+            };
             let is_aux = name.ends_with("_aux");
-            let entry = build_request_entry(sub, name, &ts, is_aux);
-            entries.push(entry);
+            all.push((ts, name.clone(), sub, is_aux));
         }
+        let no_session = dir.join(NO_SESSION_DIR);
+        if no_session.is_dir() {
+            for sub in list_subdirs_sorted_desc(&no_session) {
+                let name = match sub.file_name().and_then(|n| n.to_str()) {
+                    Some(n) => n.to_string(),
+                    None => continue,
+                };
+                let Some((ts, _suffix)) = parse_request_dir_name(&name) else {
+                    continue;
+                };
+                let is_aux = name.ends_with("_aux");
+                all.push((ts, format!("{NO_SESSION_DIR}/{name}"), sub, is_aux));
+            }
+        }
+        // ts 字符串同形时间戳字典序 = 时间序；id 升序破平（v3 前「目录名
+        // 降序」对本表 ts 前缀形态语义等价，合并二级后显式化）。
+        all.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-        let total = entries.len();
-        let page: Vec<_> = entries.into_iter().skip(offset).take(limit).collect();
+        let total = all.len();
+        let page: Vec<_> = all
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(ts, id, path, is_aux)| build_request_entry(&path, &id, &ts, is_aux))
+            .collect();
         Ok(Some(serde_json::json!({
             "entries": page,
             "total": total,
@@ -1214,15 +1400,23 @@ impl LogsHandler {
         // SAN-05：id 进路径前过白名单消毒（合法 `{ts}_{rand}` 目录名全字符
         // 在白名单内逐字节不变；`..`/分隔符/绝对路径塌成扁平段后诚实
         // not found——裸 join 可被穿越读到 request_logs 之外，BUG-HUNT R7）。
-        let dir = request_log_dir(workspace).join(sanitize_session_key(id));
+        // v3 B6 读侧对称：`_no_session/{name}` 前缀编码的安全网条目在此
+        // 拆分——前缀是常量段不进消毒（消毒会把 `/` 塌成 `_` 破路径），
+        // name 段照旧单段消毒后 join 固定二级目录。
+        let root = request_log_dir(workspace);
+        let (base, name) = match id.strip_prefix(&format!("{NO_SESSION_DIR}/")) {
+            Some(rest) => (root.join(NO_SESSION_DIR), rest),
+            None => (root, id),
+        };
+        let dir = base.join(sanitize_session_key(name));
         if !dir.exists() {
             return Err(format!("request '{}' not found", id));
         }
 
-        let name = id.to_string();
+        let name = name.to_string();
         let (ts, _suffix) = parse_request_dir_name(&name).unwrap_or((String::new(), String::new()));
         let is_aux = name.ends_with("_aux");
-        let mut entry = build_request_entry(&dir, &name, &ts, is_aux);
+        let mut entry = build_request_entry(&dir, id, &ts, is_aux);
 
         let iterations = parse_request_iterations(&dir);
         entry
@@ -1779,8 +1973,15 @@ impl LogsHandler {
         // sanitize_path_segment(key) 的产物，见 chat_log::log_path，对合法
         // 输入逐字节不变）——裸 join 可被 `..`/绝对路径顶替读工作区外
         // jsonl（同 fs.rs tree_in 的 F7 闸，BUG-HUNT R7）。
-        let path =
-            session_log_dir(workspace).join(format!("{}.jsonl", sanitize_session_key(session)));
+        // v3 双根（批次 1 (h)）：树内会话经 meta 锚解析（树内优先），
+        // 存量/legacy 落平面旧位。
+        let path = resolve_session_record_file(
+            workspace,
+            session,
+            CHAT_LOG_FILE,
+            &session_log_dir(workspace),
+            format!("{}.jsonl", sanitize_session_key(session)),
+        );
         // BUG-20261102-302：整会话 jsonl 全量解析（逐行 JSON parse）在 wire
         // 路径直跑 tokio worker，spawn_blocking 移出（sessions.export 同款
         // 纪律）。
@@ -1867,7 +2068,15 @@ impl LogsHandler {
         workspace: &str,
         session: &str,
     ) -> Result<Option<serde_json::Value>, String> {
-        let ledger = boundary_dir(workspace).join(ledger_file_name(session));
+        // v3 双根（批次 1 (h)）：台账写侧已分派（typed → home/replay.jsonl），
+        // 读侧同式解析（树内优先，存量平面旧位）。
+        let ledger = resolve_session_record_file(
+            workspace,
+            session,
+            REPLAY_FILE,
+            &boundary_dir(workspace),
+            ledger_file_name(session),
+        );
         let records = nemesis_agent::replay::load_projection_records_from(&ledger);
         if records.is_empty() {
             return Ok(Some(serde_json::json!({
@@ -1949,7 +2158,14 @@ impl LogsHandler {
         request_id: Option<&str>,
         trace_id: Option<&str>,
     ) -> Result<Option<serde_json::Value>, String> {
-        let ledger = boundary_dir(workspace).join(ledger_file_name(session));
+        // v3 双根（批次 1 (h)）：同 injection_summary 的台账读面解析。
+        let ledger = resolve_session_record_file(
+            workspace,
+            session,
+            REPLAY_FILE,
+            &boundary_dir(workspace),
+            ledger_file_name(session),
+        );
         let records = nemesis_agent::replay::load_projection_records_from(&ledger);
         let rec = match records
             .iter()
@@ -1969,6 +2185,13 @@ impl LogsHandler {
         };
 
         // Locate the recorded request envelope.
+        // v3 批次 3（B6）读侧跟进（与 logs.requests 同根的失明修复）：树内
+        // 会话的报文住在会话 `llm/`（meta 锚解析），安全网落
+        // `request_logs/_no_session/` 二级。自动匹配按 会话 llm/ →
+        // request_logs 一级 → _no_session 二级 顺序扫描（v3 前单臂只扫
+        // 一级 = 定形入树会话的重放定位失明）。显式 request_id 照旧
+        // （parse 闸 + 裸名 join 一级——参数语义 = request_logs 家族目录 id，
+        // 带路径段的 id 被 parse 闸诚实拒绝）。
         let resolved_dir = match request_id {
             Some(id) => {
                 if parse_request_dir_name(id).is_none() {
@@ -1984,12 +2207,38 @@ impl LogsHandler {
                 Some(request_log_dir(workspace).join(id))
             }
             None => {
-                let base = request_log_dir(workspace);
-                let mut found = None;
-                for dir in list_subdirs_sorted_desc(&base).into_iter().take(200) {
-                    if envelope_matches_round(&dir, round, &rec.roles, rec.messages_count) {
-                        found = Some(dir);
-                        break;
+                let roles = &rec.roles;
+                let count = rec.messages_count;
+                let mut found: Option<PathBuf> = None;
+                // ① 会话 llm/（树内定形会话的主位；无锚/目录缺席 = 跳过）
+                if let Some(llm) = resolve_session_llm_dir(workspace, session) {
+                    for dir in list_subdirs_sorted_desc(&llm).into_iter().take(200) {
+                        if envelope_matches_round(&dir, round, roles, count) {
+                            found = Some(dir);
+                            break;
+                        }
+                    }
+                }
+                // ② request_logs 一级（存量平面会话报文 + 历史目录）
+                if found.is_none() {
+                    for dir in list_subdirs_sorted_desc(&request_log_dir(workspace))
+                        .into_iter()
+                        .take(200)
+                    {
+                        if envelope_matches_round(&dir, round, roles, count) {
+                            found = Some(dir);
+                            break;
+                        }
+                    }
+                }
+                // ③ _no_session 二级（B6 安全网：不可解析归属的报文）
+                if found.is_none() {
+                    let ns = request_log_dir(workspace).join(NO_SESSION_DIR);
+                    for dir in list_subdirs_sorted_desc(&ns).into_iter().take(200) {
+                        if envelope_matches_round(&dir, round, roles, count) {
+                            found = Some(dir);
+                            break;
+                        }
                     }
                 }
                 found
@@ -2001,7 +2250,7 @@ impl LogsHandler {
                 "verdict": "no_recording",
                 "session": session,
                 "round": round,
-                "note": "在 request_logs 中找不到匹配该轮次的原始请求目录（可显式传 request_id）",
+                "note": "在会话 llm/ 与 request_logs（含 _no_session 安全网）中都找不到匹配该轮次的原始请求目录（可显式传 request_id）",
             })));
         };
         let Some(recorded) = read_round_envelope(&dir, round) else {

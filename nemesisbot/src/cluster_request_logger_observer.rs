@@ -1,18 +1,30 @@
 //! Cluster request logger observer.
 //!
 //! Logs full LLM request/response details for cluster agent (B-side of
-//! peer_chat) under `workspace/logs/cluster_logs/{device_id}/{ts_ms}_{task_id}/`.
+//! peer_chat) — **双臂路由**（v3 批次 3 B6/B9 + 2026-11-28 cluster-uat
+//! 根修）：
+//!
+//! - **任务臂**（worker 腿 execute_new_task/resume_task，`set_task_context`
+//!   在场）：per-task 落 `workspace/logs/cluster_logs/{device_id}/
+//!   {ts_ms}_{task_id}/`——这是看板档案回传的**功能数据源**（outbox 入队/
+//!   启动清扫补入队/D5 兜底拉取都按 `nemesis_path` 固定的 `logs/cluster_logs`
+//!   扫，且 task 粒度只有这里有——worker 会话键 `cluster_rpc:{source}/{chat}`
+//!   跨任务共享，会话 home/llm/ 无法按 task_id 反查），不是调试日志。
+//!   前车之鉴：本目录布局曾被 B9 当调试报文停写，cluster-uat T32/
+//!   T-XFER-1~6 六连败实证档案管线全链死（outbox「cluster_logs 无该任务
+//!   执行记录」→ 变更集不落地 → merge_and_maybe_review 永等 → 子单卡
+//!   in_progress）。
+//! - **会话臂**（Swarm 讨论轮等无 task 上下文的会话形态）：真实会话键 →
+//!   会话 `home/llm/`（`get_or_create_session_home` 写位分配；解析失败落
+//!   `{log_dir}/_no_session/` 安全网——生产配置 log_dir=logs/cluster_logs，
+//!   尾缀规则与主 observer 同源）。
 //!
 //! Architecture:
 //! - Reuses `RequestLogger` from `nemesis-agent` for all file writing logic
 //!   (zero duplication of format/json/index logic).
 //! - Reuses `convert_event` from `nemesis-agent::request_logger_observer`
 //!   for event translation.
-//! - Owns only the path strategy (device_id + task_id naming).
-//!
-//! Task context (task_id + device_id) is set by `cluster_agent_loop` before
-//! each task execution and cleared after. The observer reads the current
-//! context when handling `ConversationStart` to construct the session path.
+//! - Owns only the routing decision（任务臂设备目录命名 / 会话臂会话键解析）.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -23,17 +35,18 @@ use tracing::warn;
 
 use nemesis_agent::request_logger::{
     FinalResponseInfo, LLMRequestInfo, LLMResponseInfo, LocalOperationInfo, LoggingConfig,
-    OperationInfo, RequestLogger,
+    OperationInfo, RequestLogger, UserRequestInfo, resolve_log_path,
 };
 use nemesis_agent::request_logger_observer::{
     ConversationEndData, ConversationEvent, ConversationStartData, EventData, EventType,
-    LLMRequestEventData, LLMResponseEventData, ToolCallEventData, convert_event,
+    LLMRequestEventData, LLMResponseEventData, ToolCallEventData, convert_event, in_session_tag,
+    no_session_tag,
 };
 
 /// Fallback device_id directory name when source node is unknown.
 const UNKNOWN_DEVICE_DIR: &str = "_unknown";
 
-/// Current task context for path construction.
+/// Current task context for task-arm path construction.
 #[derive(Debug, Clone)]
 struct TaskContext {
     task_id: String,
@@ -47,12 +60,15 @@ struct ConversationState {
     last_request_time: Option<chrono::DateTime<Local>>,
 }
 
-/// Observer that logs cluster agent LLM activity under per-device/per-task
-/// directories.
+/// Observer that routes cluster agent LLM activity: task arm → per-task
+/// `logs/cluster_logs/{device}/{ts}_{task}/`; session arm → session
+/// `home/llm/`.
 pub struct ClusterRequestLoggerObserver {
     config: LoggingConfig,
     workspace: PathBuf,
-    /// Current task context — set by cluster_agent_loop before each task.
+    /// 任务臂路径上下文——worker 腿在 emit_conversation_start 前设置、
+    /// 紧随其后清除（上下文只在 handle_conversation_start 消费一次，
+    /// 紧括号保证任何退出臂都无泄漏；讨论轮不设置 = 走会话臂）。
     current_task: Mutex<Option<TaskContext>>,
     /// trace_id → conversation state.
     active: Mutex<HashMap<String, ConversationState>>,
@@ -60,10 +76,6 @@ pub struct ClusterRequestLoggerObserver {
 
 impl ClusterRequestLoggerObserver {
     /// Create a new observer.
-    ///
-    /// The observer is inert until `set_task_context` is called: any
-    /// `ConversationStart` event received without an active task context
-    /// is logged under `_unknown/`.
     pub fn new(config: LoggingConfig, workspace: &Path) -> Self {
         Self {
             config,
@@ -73,20 +85,21 @@ impl ClusterRequestLoggerObserver {
         }
     }
 
-    /// Set the current task context.
+    /// Set the current task context（任务臂开关）。
     ///
-    /// Called by `cluster_agent_loop` immediately before invoking the agent
-    /// loop for a task. The observer reads `task_id` and `device_id` when
-    /// handling the next `ConversationStart` event to construct the log path.
+    /// 由 cluster_agent.rs 在 emit_conversation_start **之前**调用；start
+    /// 同步消费上下文构造任务目录，调用方须**紧随其后** clear（见
+    /// [`Self::clear_task_context`]）——任何退出臂（cancel/async/error）
+    /// 都在 start 之后，紧括号天然无泄漏。
     pub fn set_task_context(&self, task_id: String, device_id: String) {
         let mut ctx = self.current_task.lock().unwrap_or_else(|e| e.into_inner());
         *ctx = Some(TaskContext { task_id, device_id });
     }
 
-    /// Clear the current task context.
+    /// Clear the current task context（回到会话臂）。
     ///
-    /// Called after task execution completes (success or failure). Prevents
-    /// the next task from inheriting stale context.
+    /// 不清 = 后续无上下文事件（讨论轮）继承上一次任务的设备目录——
+    /// 讨论报文混进任务档案是数据污染，调用方契约：start 后立即 clear。
     pub fn clear_task_context(&self) {
         let mut ctx = self.current_task.lock().unwrap_or_else(|e| e.into_inner());
         *ctx = None;
@@ -100,9 +113,13 @@ impl ClusterRequestLoggerObserver {
     /// run_with_trace call. Cluster agent calls run_with_trace directly, so it
     /// must emit start/end itself — otherwise the observer's `active` map never
     /// gets the trace_id registered and every subsequent event is dropped.
+    ///
+    /// `session_key` is the real worker session key（v3 批次 3：合成事件不再拼
+    /// `channel:chat_id`——真实键驱动 B6 路由，报文落会话 `home/llm/`）.
     pub fn emit_conversation_start(
         &self,
         trace_id: &str,
+        session_key: &str,
         channel: &str,
         chat_id: &str,
         sender_id: &str,
@@ -113,7 +130,7 @@ impl ClusterRequestLoggerObserver {
             trace_id: trace_id.to_string(),
             timestamp: chrono::Local::now(),
             data: EventData::ConversationStart(ConversationStartData {
-                session_key: format!("{}:{}", channel, chat_id),
+                session_key: session_key.to_string(),
                 channel: channel.to_string(),
                 chat_id: chat_id.to_string(),
                 sender_id: sender_id.to_string(),
@@ -131,6 +148,7 @@ impl ClusterRequestLoggerObserver {
     pub fn emit_conversation_end(
         &self,
         trace_id: &str,
+        session_key: &str,
         channel: &str,
         chat_id: &str,
         total_rounds: usize,
@@ -142,7 +160,7 @@ impl ClusterRequestLoggerObserver {
             trace_id: trace_id.to_string(),
             timestamp: chrono::Local::now(),
             data: EventData::ConversationEnd(ConversationEndData {
-                session_key: format!("{}:{}", channel, chat_id),
+                session_key: session_key.to_string(),
                 channel: channel.to_string(),
                 chat_id: chat_id.to_string(),
                 total_rounds,
@@ -160,40 +178,6 @@ impl ClusterRequestLoggerObserver {
         self.active.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// Construct the session directory path from the current task context.
-    ///
-    /// Returns `(base_dir, session_name)` where:
-    /// - `base_dir` = `workspace/logs/cluster_logs/{device_id or "_unknown"}`
-    /// - `session_name` = `"{ts_ms}_{sanitized_task_id}"` (or random fallback
-    ///   when no task context is set, used by `_unknown` path)
-    fn build_session_paths(&self) -> (PathBuf, Option<String>) {
-        let ctx = self
-            .current_task
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-
-        let device_id = ctx
-            .as_ref()
-            .map(|c| c.device_id.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| UNKNOWN_DEVICE_DIR.to_string());
-
-        // 委托 nemesis-path 唯一拼接点（web Logs 页 cluster 源同源读取）。
-        let base_dir = nemesis_path::resolve_cluster_logs_dir_in_workspace(&self.workspace)
-            .join(RequestLogger::sanitize_filename(&device_id));
-
-        let session_name = ctx.map(|c| {
-            let ts = Local::now().format("%Y-%m-%d_%H-%M-%S-%3f").to_string();
-            // %3f gives 6-digit nanoseconds; trim to milliseconds (3 digits).
-            // Actually %3f is already 3-digit milliseconds in chrono.
-            let task_part = RequestLogger::sanitize_filename(&c.task_id);
-            format!("{}_{}", ts, task_part)
-        });
-
-        (base_dir, session_name)
-    }
-
     /// Handle conversation start: create logger, build session dir, log user request.
     fn handle_conversation_start(
         &self,
@@ -201,8 +185,61 @@ impl ClusterRequestLoggerObserver {
         timestamp: chrono::DateTime<Local>,
         data: &ConversationStartData,
     ) {
-        let (base_dir, session_name) = self.build_session_paths();
-        let logger = RequestLogger::new_with_paths(self.config.clone(), base_dir, session_name);
+        // enabled 闸先行——禁用态不碰任何写位（零磁盘副作用，与主 observer
+        // 闸序同源）。
+        if !self.config.enabled {
+            return;
+        }
+        // 双臂路由（模块文档是语义真相源）：任务臂上下文在场 → per-task
+        // cluster_logs（档案功能数据源，2026-11-28 cluster-uat 根修恢复）；
+        // 否则会话臂（Swarm 讨论轮等会话形态 → home/llm/ 或 _no_session
+        // 安全网，B6 语义不变）。
+        let logger = {
+            let ctx = self
+                .current_task
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(c) = ctx {
+                let device_id = if c.device_id.is_empty() {
+                    UNKNOWN_DEVICE_DIR.to_string()
+                } else {
+                    c.device_id.clone()
+                };
+                // 委托 nemesis-path 唯一拼接点（web Logs 页 cluster 源同
+                // 源读取；outbox 入队按同根扫）。
+                let base_dir = nemesis_path::resolve_cluster_logs_dir_in_workspace(&self.workspace)
+                    .join(RequestLogger::sanitize_filename(&device_id));
+                let ts = Local::now().format("%Y-%m-%d_%H-%M-%S-%3f").to_string();
+                let task_part = RequestLogger::sanitize_filename(&c.task_id);
+                RequestLogger::new_with_paths(
+                    self.config.clone(),
+                    base_dir,
+                    Some(format!("{}_{}", ts, task_part)),
+                )
+            } else {
+                // 会话臂：worker 腿不经过这里（走任务臂）；讨论轮首轮 emit
+                // 时会话尚未定形——此处是写位分配点（get_or_create；真实
+                // 会话键无幻影风险）。
+                let (base_dir, tag) = match nemesis_agent::session_home::get_or_create_session_home(
+                    &data.session_key,
+                ) {
+                    Some(home) => (
+                        home.join("llm"),
+                        in_session_tag(&data.sender_id).map(str::to_string),
+                    ),
+                    None => (
+                        resolve_log_path(&self.config.log_dir, &self.workspace).join("_no_session"),
+                        no_session_tag(&data.session_key, &data.sender_id),
+                    ),
+                };
+                RequestLogger::new_with_base_and_suffix(
+                    self.config.clone(),
+                    base_dir,
+                    tag.as_deref(),
+                )
+            }
+        };
         if !logger.is_enabled() {
             return;
         }
@@ -213,7 +250,7 @@ impl ClusterRequestLoggerObserver {
             );
             return;
         }
-        logger.log_user_request(&nemesis_agent::request_logger::UserRequestInfo {
+        logger.log_user_request(&UserRequestInfo {
             timestamp,
             channel: data.channel.clone(),
             sender_id: data.sender_id.clone(),

@@ -351,24 +351,35 @@ async fn build_messages_with_memory_annotation_merges_sections() {
 async fn emit_observer_events_wraps_llm_call_both_ways() {
     // None manager：直接透传调用结果。（工厂闭包形态：空输出重试机制引入后
     // emit 助手收 Fn 闭包而非 future；升档重试引入后闭包带 max_tokens 入参。）
-    let out = emit_observer_events_around_llm(None, "s9label", "m", &[], |_max| async {
-        Ok(resp("raw ok"))
-    })
-    .await;
+    let out =
+        emit_observer_events_around_llm(None, "s9label", "test-session", "m", &[], |_max| async {
+            Ok(resp("raw ok"))
+        })
+        .await;
     assert!(matches!(out, Some(Ok(r)) if r.content == "raw ok"));
 
     // Some(manager)：发 ConversationStart/End + LlmRequest/Response 事件。
     let mgr = std::sync::Arc::new(nemesis_observer::Manager::new());
-    let out = emit_observer_events_around_llm(Some(&mgr), "s9label2", "m", &[], |_max| async {
-        Ok(resp("observed ok"))
-    })
+    let out = emit_observer_events_around_llm(
+        Some(&mgr),
+        "s9label2",
+        "test-session",
+        "m",
+        &[],
+        |_max| async { Ok(resp("observed ok")) },
+    )
     .await;
     assert!(matches!(out, Some(Ok(r)) if r.content == "observed ok"));
 
     // Err 路径同样透传（重试一次后仍失败 → 原样上抛；非空输出形态不升档）。
-    let out = emit_observer_events_around_llm(Some(&mgr), "s9label3", "m", &[], |_max| async {
-        Err::<LlmResponse, _>("llm exploded".to_string())
-    })
+    let out = emit_observer_events_around_llm(
+        Some(&mgr),
+        "s9label3",
+        "test-session",
+        "m",
+        &[],
+        |_max| async { Err::<LlmResponse, _>("llm exploded".to_string()) },
+    )
     .await;
     assert!(matches!(out, Some(Err(e)) if e.contains("exploded")));
 }
@@ -413,19 +424,27 @@ async fn emit_observer_events_records_request_messages_and_honest_failures() {
     );
 
     // Ok 路径透传（内容非空是 attempt() 归一的硬保证，此处直接成功）。
-    let out =
-        emit_observer_events_around_llm(Some(&mgr), "s9record-ok", "m", &messages, |_max| async {
-            Ok(resp("summary text"))
-        })
-        .await;
+    let out = emit_observer_events_around_llm(
+        Some(&mgr),
+        "s9record-ok",
+        "test-session",
+        "m",
+        &messages,
+        |_max| async { Ok(resp("summary text")) },
+    )
+    .await;
     assert!(matches!(out, Some(Ok(r)) if r.content == "summary text"));
 
     // 失败路径透传。
-    let out =
-        emit_observer_events_around_llm(Some(&mgr), "s9record-err", "m", &messages, |_max| async {
-            Err::<LlmResponse, _>("upstream boom".to_string())
-        })
-        .await;
+    let out = emit_observer_events_around_llm(
+        Some(&mgr),
+        "s9record-err",
+        "test-session",
+        "m",
+        &messages,
+        |_max| async { Err::<LlmResponse, _>("upstream boom".to_string()) },
+    )
+    .await;
     assert!(matches!(out, Some(Err(e)) if e.contains("upstream boom")));
 
     // Manager::emit 对每个 observer tokio::spawn 异步投递（fire-and-forget）
@@ -494,22 +513,29 @@ async fn emit_observer_events_records_request_messages_and_honest_failures() {
 async fn emit_observer_events_escalates_budget_after_double_empty() {
     let budgets = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
     let seen = budgets.clone();
-    let out = emit_observer_events_around_llm(None, "s9escalate", "m", &[], move |max_tokens| {
-        let seen = seen.clone();
-        async move {
-            seen.lock().unwrap().push(max_tokens);
-            if max_tokens <= AUX_SUMMARY_MAX_TOKENS {
-                // 默认预算两连：thinking 烧穿形态（正文空）。
-                Ok(LlmResponse {
-                    content: String::new(),
-                    reasoning_content: Some("thinking...".to_string()),
-                    ..resp("")
-                })
-            } else {
-                Ok(resp("escalated summary"))
+    let out = emit_observer_events_around_llm(
+        None,
+        "s9escalate",
+        "test-session",
+        "m",
+        &[],
+        move |max_tokens| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(max_tokens);
+                if max_tokens <= AUX_SUMMARY_MAX_TOKENS {
+                    // 默认预算两连：thinking 烧穿形态（正文空）。
+                    Ok(LlmResponse {
+                        content: String::new(),
+                        reasoning_content: Some("thinking...".to_string()),
+                        ..resp("")
+                    })
+                } else {
+                    Ok(resp("escalated summary"))
+                }
             }
-        }
-    })
+        },
+    )
     .await;
     assert!(
         matches!(&out, Some(Ok(r)) if r.content == "escalated summary"),
@@ -724,7 +750,7 @@ async fn prefetch_memory_context_early_returns() {
     // auto=false（默认）→ None。
     assert!(
         agent_loop
-            .prefetch_memory_context(&instance)
+            .prefetch_memory_context(&instance, "test:chat1")
             .await
             .is_none()
     );
@@ -733,7 +759,7 @@ async fn prefetch_memory_context_early_returns() {
     agent_loop.set_memory_inject(None, true, 3);
     assert!(
         agent_loop
-            .prefetch_memory_context(&instance)
+            .prefetch_memory_context(&instance, "test:chat1")
             .await
             .is_none()
     );
@@ -1583,7 +1609,15 @@ async fn summarize_bare_concat_owned_error_arm() {
         new_segment_turns: 0,
         ledger: &[],
     };
-    let out = summarize_bare_concat_owned(&[&t1, &t2], &update, &ErrProvider, "m", None).await;
+    let out = summarize_bare_concat_owned(
+        &[&t1, &t2],
+        &update,
+        &ErrProvider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await;
     assert!(out.is_none(), "failed summary must yield None");
 }
 

@@ -21,6 +21,7 @@ mod mail_ws_tests;
 mod projects_ws_tests;
 mod scanner_tests;
 mod security_tests;
+mod session_files;
 mod subsystem_tests;
 mod tool_tests;
 mod ui_batch_series;

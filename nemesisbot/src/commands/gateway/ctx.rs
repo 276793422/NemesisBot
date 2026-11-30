@@ -1156,7 +1156,10 @@ impl GatewayCtx {
                         // pause（enabled=false，不删 job 可手动恢复）并放行 Err，
                         // 不发布 InboundMessage（否则消息会经 SessionStore:
                         // get_or_create 的空会话兜底静默重建会话——「僵尸复活」）。
-                        // 存在性 = 磁盘双臂任一（见 cron_parent_session_exists）。
+                        // 存在性 = 磁盘三臂任一（平面 store json / 平面 chat
+                        // jsonl / 锚 meta——树会话记录面在 typed 树内，平面
+                        // 双臂 miss，唯锚 meta 恒平面位；见
+                        // cron_parent_session_exists）。
                         if !session_key.is_empty()
                             && !cron_parent_session_exists(&home_for_cron, &session_key)
                         {
@@ -1759,14 +1762,21 @@ async fn ziwei_llm_suggest(prompt: String) -> Result<String, String> {
 /// （加固）：cron 父会话只读存在性
 /// 检查（纯磁盘，不物化会话）。任一臂在场即存在：
 /// - 臂1 `workspace/sessions/{safe}.json`——LLM 上下文存储（turn 边界落盘）；
-/// - 臂2 `workspace/session_logs/{safe}.jsonl`——用户可见 chat 历史（消息级
-///   追加），与 `chat_log` 写入方同源的 `resolve_session_logs_dir_in_workspace`。
+/// - 臂2 `workspace/session_logs/{safe}.jsonl`——存量平面 chat 历史（消息级
+///   追加），与 `chat_log` 写入方同源的 `resolve_session_logs_dir_in_workspace`；
+/// - 臂3 `workspace/session_logs/{safe}.meta.json`——锚 meta（v3 批次 6 双根
+///   聚合，D20）：树会话的记录面全在 typed 树内（平面双臂双 miss），唯锚
+///   meta 恒平面位（C16）。meta 在场 = 会话未被删除——软删把 meta 搬进
+///   回收站条目（整树臂最后摘锚，平面臂四件套同搬），硬删 `delete_chat_log`
+///   连 meta 一并删除（双根级联）；`clear` 刻意留 meta（会话仍活，只是
+///   上下文清空——cron 照常触发，空上下文续跑由会话语义兜住）。meta 单独
+///   在场（create 后未言）同样算存在：本闸只防「已删会话被 cron 触发后经
+///   get_or_create 空会话兜底静默复活」。树内成员定位依赖锚（id/类型段都
+///   在 meta），meta 缺席即无法定位树——三臂即完备覆盖，无需枚举树。
 ///
 /// 与 `SessionStore::get_or_create` 自愈链的磁盘臂同序；内存臂刻意不查——
 /// 本处没有 store 句柄，且陈旧实例的内存映射会把已删会话误判为存在（假
-/// 阳性恰好复活僵尸）。`delete_session` 双文件同删 → 双臂全 miss = 已删；
-/// `clear_session` 清空后同样判停（上下文已清空，续跑无意义）。文件名消毒
-/// 与两处写入方同源（`sanitize_path_segment`）。
+/// 阳性恰好复活僵尸）。文件名消毒与写入方同源（`sanitize_path_segment`）。
 pub(crate) fn cron_parent_session_exists(home: &std::path::Path, session_key: &str) -> bool {
     let safe = nemesis_utils::sanitize::sanitize_path_segment(session_key);
     if crate::common::sessions_dir(home)
@@ -1775,9 +1785,11 @@ pub(crate) fn cron_parent_session_exists(home: &std::path::Path, session_key: &s
     {
         return true;
     }
-    nemesis_path::resolve_session_logs_dir_in_workspace(&home.join("workspace"))
-        .join(format!("{safe}.jsonl"))
-        .exists()
+    let logs_dir = nemesis_path::resolve_session_logs_dir_in_workspace(&home.join("workspace"));
+    if logs_dir.join(format!("{safe}.jsonl")).exists() {
+        return true;
+    }
+    logs_dir.join(format!("{safe}.meta.json")).exists()
 }
 
 /// cron 触发消息的 chat_id 决策（单一真相源，供 on_job handler 与回归锁

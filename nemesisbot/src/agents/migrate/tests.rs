@@ -937,3 +937,83 @@ fn commit_call_may_have_landed_anchors() {
     assert!(!commit_call_may_have_landed("push 注入失败（pre-commit）"));
     assert!(!commit_call_may_have_landed(""));
 }
+
+// ---------------------------------------------------------------------------
+// 源端实体资产清除（2026-11-30：copy_into 注释承诺兑现）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sweep_tombstone_branch_removes_source_home_and_memory() {
+    // 迁移成功终局（墓碑在场）→ 源端 home/memory **物理清除**（非空也
+    // 删——数据已随迁 B 端，源端是副本不是原件；与 agents.remove 的空壳
+    // 回收分档）。外壳 agents/<id> 空壳一并摘。
+    let dir = tempfile::tempdir().unwrap();
+    let (ws, store) = setup_ws(dir.path());
+    let id = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+    std::fs::create_dir_all(ws.join("agents")).unwrap();
+    let mut rec = selfbuilt_record(id, "node-a");
+    rec.status = agent_status::MIGRATING.to_string();
+    store.upsert(&rec).unwrap();
+    std::fs::write(
+        tombstone_path(&ws, id),
+        serde_json::json!({"agent_id": id, "target_node": "node-b", "migrated_at": "t"})
+            .to_string(),
+    )
+    .unwrap();
+    // 源端资产带真实内容（非空——迁移语义非空也删）。
+    let home = nemesis_path::resolve_agent_home_in_workspace(&ws, id);
+    std::fs::create_dir_all(home.join("sub")).unwrap();
+    std::fs::write(home.join("notes.md"), b"migrated out").unwrap();
+    std::fs::write(home.join("sub").join("data.txt"), b"payload").unwrap();
+    let memory = nemesis_path::resolve_agent_memory_dir_in_workspace(&ws, id);
+    std::fs::create_dir_all(&memory).unwrap();
+    std::fs::write(memory.join("fact.md"), b"remember").unwrap();
+    let shell = home.parent().unwrap().to_path_buf();
+
+    let mut report = crate::agents::SweepReport {
+        activated: vec![],
+        failed: vec![],
+        migrated_removed: vec![],
+        reactivated: vec![],
+        frozen_migrating: vec![],
+    };
+    sweep_migrating(&store, &ws, &mut report).unwrap();
+
+    assert_eq!(report.migrated_removed, vec![id.to_string()]);
+    assert!(store.get(id).unwrap().is_none(), "记录已删");
+    assert!(!home.exists(), "源端 home 物理清除（非空也删）");
+    assert!(!shell.exists(), "外壳 agents/<id> 摘除");
+    assert!(!memory.exists(), "源端 memory 物理清除");
+}
+
+#[test]
+fn sweep_reactivate_branch_keeps_source_entities() {
+    // 回滚分支（commit 未达）源端资产**绝不动**——agent 还在本节点照常
+    // 服务（remove_source_entities 只在成功终局分支调用）。
+    let dir = tempfile::tempdir().unwrap();
+    let (ws, store) = setup_ws(dir.path());
+    let id = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+    let mut rec = selfbuilt_record(id, "node-a");
+    rec.status = agent_status::MIGRATING.to_string();
+    store.upsert(&rec).unwrap();
+    let home = nemesis_path::resolve_agent_home_in_workspace(&ws, id);
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("notes.md"), b"still here").unwrap();
+    let memory = nemesis_path::resolve_agent_memory_dir_in_workspace(&ws, id);
+    std::fs::create_dir_all(&memory).unwrap();
+
+    let mut report = crate::agents::SweepReport {
+        activated: vec![],
+        failed: vec![],
+        migrated_removed: vec![],
+        reactivated: vec![],
+        frozen_migrating: vec![],
+    };
+    sweep_migrating(&store, &ws, &mut report).unwrap();
+
+    assert_eq!(report.reactivated, vec![id.to_string()]);
+    assert_eq!(store.get(id).unwrap().unwrap().status, agent_status::ACTIVE);
+    assert!(home.is_dir(), "回滚分支 home 原样保留");
+    assert!(home.join("notes.md").is_file(), "回滚分支资产逐字节保留");
+    assert!(memory.is_dir(), "回滚分支 memory 原样保留");
+}

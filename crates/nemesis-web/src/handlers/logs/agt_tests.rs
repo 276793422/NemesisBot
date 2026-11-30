@@ -343,6 +343,85 @@ async fn agt_replay_explicit_request_id_without_round_envelope() {
     assert!(note.contains("没有此轮次"), "note: {note}");
 }
 
+// v3 批次 3（B6）读侧跟进回归锁：树内会话的报文住在会话 `llm/`（meta 锚
+// 解析），replay_verify 自动匹配必须先扫 llm/ 命中——此前单臂只扫
+// request_logs 一级，定形入树会话的重放定位失明（no_recording）。
+#[tokio::test]
+async fn agt_replay_auto_match_finds_tree_session_llm_round() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = agt_ctx(&dir);
+    let ws = dir.path();
+    let h = LogsHandler;
+
+    agt_seed_store(ws);
+    agt_write_ledger(ws, &[agt_projection_record(1, RAW_KEY)]);
+
+    // 树内 home：meta 锚 + home/llm/{ts}_{rand}/ 报文（round 1 正确 envelope）
+    let home_id = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
+    let sdir = session_log_dir(ws.to_str().unwrap());
+    std::fs::create_dir_all(&sdir).unwrap();
+    std::fs::write(
+        sdir.join(format!("{STEM}.meta.json")),
+        serde_json::json!({
+            "key": RAW_KEY,
+            "home_agent_id": home_id,
+            "home_type": "chat",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let llm_round = ws
+        .join("agents")
+        .join("chat")
+        .join(home_id)
+        .join("home")
+        .join("llm")
+        .join("2026-08-28_07-00-00_l1");
+    std::fs::create_dir_all(&llm_round).unwrap();
+    // 记录面 = LlmMessage 完整序列化形态（g2 make_request_dir 同款：
+    // serde_json::to_value 含 null 字段——store 重建面同为 to_value，
+    // 两侧字节一致才判 byte_exact；plain {role, content} 会在
+    // tool_calls 上 Some(Null) vs 缺字段 失配）。
+    let envelope = serde_json::json!({
+        "timestamp": "2026-08-28T07:00:00+08:00",
+        "round": 1,
+        "body": {
+            "model": "test-model",
+            "messages": agt_msgs()
+                .iter()
+                .map(|m| serde_json::to_value(m).unwrap())
+                .collect::<Vec<_>>(),
+            "tools": [],
+            "messages_count": agt_msgs().len(),
+            "tools_count": 0,
+        },
+    });
+    std::fs::write(
+        llm_round.join("01.AI.Request.raw.json"),
+        envelope.to_string(),
+    )
+    .unwrap();
+
+    // request_logs 留一个不匹配 decoy（messages 数不同）——证明命中来自 llm/ 臂
+    let decoy_msgs = &agt_msgs()[..1];
+    agt_request_dir(ws, "2026-08-28_07-00-01_d9", 1, decoy_msgs);
+
+    let out = h
+        .replay_verify(
+            replay_store_from_ctx(&ctx).unwrap(),
+            ws.to_str().unwrap(),
+            STEM,
+            1,
+            None,
+            Some("trace-1"),
+        )
+        .unwrap()
+        .unwrap();
+    // 不再 no_recording：自动匹配从会话 llm/ 命中（byte_exact 主链路）
+    assert_eq!(out["verdict"], "byte_exact", "{out}");
+    assert_eq!(out["request_id"], "2026-08-28_07-00-00_l1", "{out}");
+}
+
 #[cfg(feature = "memory")]
 #[tokio::test]
 async fn agt_session_list_bm25_query_on_empty_workspace() {

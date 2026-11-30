@@ -11,7 +11,8 @@
 //!      合成续轮消息回原会话 → testai-wal-1.0 见「⟳ 系统续轮」标记 →
 //!      WAL_RESUMED:OK；
 //!   ⑥ 断言恢复闭合：wal.jsonl 出现 interrupted 行；续轮最终回复落盘
-//!      session_logs/agent_main_session_walcrash.jsonl（assistant 行）。
+//!      会话 chat_log（v3 记录面 lenient 双读：typed 树内 chat_log.jsonl
+//!      → 平面 logs/session_logs/{safe}.jsonl，assistant 行）。
 //!      持久化是断言通道而非 WS 投递——恢复发生在新连接建立前，WS 帧没
 //!      有订阅者，但 chat_log 落盘与出站投递无关（turn.rs 在 agent loop
 //!      内追加，先于/独立于通道分发）。
@@ -27,7 +28,7 @@
 
 use anyhow::{Context, Result, bail};
 use futures::SinkExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use test_harness::{
     ManagedProcess, TestWorkspace, cleanup_ports, resolve_ai_server_bin, resolve_nemesisbot_bin,
@@ -65,25 +66,6 @@ async fn wait_wal_line(
             );
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-}
-
-/// 轮询文件直到内容包含 `needle`（恢复链的最终落盘断言通道）。
-async fn wait_file_contains(p: &Path, needle: &str, timeout_secs: u64) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    loop {
-        if let Ok(body) = std::fs::read_to_string(p)
-            && body.contains(needle)
-        {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            bail!(
-                "timeout ({timeout_secs}s) waiting for {needle:?} in {}",
-                p.display()
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
 
@@ -162,24 +144,66 @@ async fn wal_crash_injection_interrupt_and_resume_e2e() -> Result<()> {
         .join("logs")
         .join("turn_wal")
         .join("wal.jsonl");
-    let session_jsonl = ws
-        .workspace()
-        .join("logs")
-        .join("session_logs")
-        .join("agent_main_session_walcrash.jsonl");
 
-    let result = run_crash_flow(&mut gw, &bin, &root, &cfg, &wal_path, &session_jsonl).await;
+    let result = run_crash_flow(&mut gw, &bin, &root, &ws.workspace(), &cfg, &wal_path).await;
     let _ = ai.kill().await;
     result
+}
+
+/// v3 会话记录面 lenient 双读候选（与生产 record_read_candidates 同构读侧，
+/// v_batch/agent-bench 同款）：meta 锚在场的分配档会话 → typed 树内
+/// `chat_log.jsonl` 排前；否则/回落 → 全局平面 `logs/session_logs/{safe}.jsonl`。
+/// 调用时机必须在首轮 chat.send 定形落盘之后（meta 锚才在场）。
+fn session_jsonl_candidates(workspace: &Path) -> Vec<PathBuf> {
+    let session_key = "agent:main:session:walcrash";
+    let safe = nemesis_utils::sanitize::sanitize_path_segment(session_key);
+    let logs_dir = workspace.join("logs").join("session_logs");
+    let mut out = vec![];
+    if let Ok(text) = std::fs::read_to_string(logs_dir.join(format!("{safe}.meta.json")))
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        let id = v["home_agent_id"].as_str().filter(|s| !s.is_empty());
+        let t = v["home_type"].as_str().filter(|s| !s.is_empty());
+        if let (Some(id), Some(t)) = (id, t) {
+            out.push(
+                nemesis_path::resolve_typed_agent_home_in_workspace(workspace, Some(t), id)
+                    .join("chat_log.jsonl"),
+            );
+        }
+    }
+    out.push(logs_dir.join(format!("{safe}.jsonl")));
+    out
+}
+
+/// 多候选版轮询：任一候选包含 needle 即返（v3 记录面双读——恢复链写哪侧
+/// 由会话分配档决定，测试不预设）。
+async fn wait_file_contains_any(paths: &[PathBuf], needle: &str, timeout_secs: u64) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        for p in paths {
+            if let Ok(body) = std::fs::read_to_string(p)
+                && body.contains(needle)
+            {
+                return Ok(());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "timeout ({timeout_secs}s) waiting for {needle:?} in any of {:?}",
+                paths
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
 }
 
 async fn run_crash_flow(
     gw: &mut ManagedProcess,
     bin: &Path,
     root: &Path,
+    workspace: &Path,
     cfg: &serde_json::Value,
     wal_path: &Path,
-    session_jsonl: &Path,
 ) -> Result<()> {
     // —— ① 首轮：发起长工具调用（连接保持到崩溃注入之后）——
     let token = cfg["channels"]["web"]["auth_token"]
@@ -268,10 +292,19 @@ async fn run_crash_flow(
 
     // —— ⑥ 续轮闭合：恢复消息回原会话 → LLM → WAL_RESUMED:OK 落盘 ——
     // 持久化是断言通道（见文件头）：assistant 行落 chat_log 与 WS 投递无关。
-    wait_file_contains(session_jsonl, "WAL_RESUMED:OK", 90)
+    // v3 记录面：meta 锚已在首轮定形（崩溃前），此时解析双候选（typed 树内
+    // chat_log.jsonl → 平面 logs/session_logs/{safe}.jsonl）。⚠ 根必须是
+    // harness 真实工作区（--local 形态 = {root}/.nemesisbot/workspace，
+    // TestWorkspace::workspace()），不是 root.join("workspace")——错误根让
+    // meta 锚读空 → 候选表只剩平面位 → 90s 空等（2026-11-28 实录）。
+    let session_jsonl = session_jsonl_candidates(workspace);
+    wait_file_contains_any(&session_jsonl, "WAL_RESUMED:OK", 90)
         .await
         .context("resumed turn reply never persisted to session chat_log")?;
-    let sess = std::fs::read_to_string(session_jsonl)?;
+    let sess = session_jsonl
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
+        .context("no session chat_log candidate readable")?;
     anyhow::ensure!(
         sess.lines()
             .any(|l| l.contains("\"assistant\"") && l.contains("WAL_RESUMED:OK")),

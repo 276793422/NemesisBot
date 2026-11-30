@@ -392,11 +392,17 @@ pub async fn test_projects_session_chat_roundtrip(ws: &TestWorkspace) -> Vec<Tes
 
     // 回复落同一 sid：jsonl 里要有 marker（user 行落盘在项目会话键下）。
     let safe = sanitize_ws_sid(&sid);
-    let jsonl = ws
-        .workspace()
-        .join("logs")
-        .join("session_logs")
-        .join(format!("agent_main_session_{safe}.jsonl"));
+    let key = format!("agent:main:session:{sid}");
+    // v3 批次 6：双根解析（typed 树锚驱动优先，存量回落平面旧位）。
+    let jsonl = crate::session_files::resolve_dual_root(
+        &ws.workspace(),
+        &key,
+        "chat_log.jsonl",
+        ws.workspace()
+            .join("logs")
+            .join("session_logs")
+            .join(format!("agent_main_session_{safe}.jsonl")),
+    );
     match std::fs::read_to_string(&jsonl) {
         Ok(body) if body.contains(&marker) => {
             results.push(pass(
@@ -419,7 +425,9 @@ pub async fn test_projects_session_chat_roundtrip(ws: &TestWorkspace) -> Vec<Tes
     }
 
     // 绑定幸存：meta sidecar 的 project_id 仍在。
-    let meta = jsonl.with_extension("meta.json");
+    // 锚 meta 恒平面位（C16）——不能从解析后的 jsonl 路径派生（树内
+    // 形态 with_extension 会指到不存在的 home/chat_log.meta.json）。
+    let meta = crate::session_files::anchor_meta_path(&ws.workspace(), &key);
     let meta_ok = std::fs::read_to_string(&meta)
         .ok()
         .and_then(|d| serde_json::from_str::<Value>(&d).ok())

@@ -1262,7 +1262,7 @@ impl AgentLoop {
                 let uploads_base = self.session_homes_root();
                 let uploads_dir =
                     crate::session_home::resolve_session_home(&uploads_base, &context.session_key)
-                        .map(|h| h.join("uploads"))
+                        .map(|h| nemesis_path::resolve_uploads_dir_in_home(&h))
                         .unwrap_or_else(|| {
                             nemesis_path::resolve_uploads_dir_in_workspace(&uploads_base)
                         });
@@ -1456,7 +1456,9 @@ impl AgentLoop {
         // re-prefetching per LLM round keeps the section in sync with
         // what the model is about to see. Off (default) ⇒ None ⇒ the
         // build is byte-identical to pre-P3.1.
-        let memory_hits: Option<Vec<String>> = self.prefetch_memory_context(instance).await;
+        let memory_hits: Option<Vec<String>> = self
+            .prefetch_memory_context(instance, &context.session_key)
+            .await;
 
         // Build the message list from instance history (AFTER the steer
         // claim so injected turns are already included).
@@ -1679,8 +1681,8 @@ impl AgentLoop {
             let system_prompt_sha256 = messages
                 .first()
                 .filter(|m| m.role == "system")
-                .map(|m| crate::replay::snapshot_system_prompt(&m.content));
-            let tools_sha256 = crate::replay::snapshot_tool_defs(&tool_defs);
+                .map(|m| crate::replay::snapshot_system_prompt(&context.session_key, &m.content));
+            let tools_sha256 = crate::replay::snapshot_tool_defs(&context.session_key, &tool_defs);
             crate::replay::append_projection_record(&crate::replay::RequestProjectionRecord {
                 trace_id: trace_id.to_string(),
                 session_key: context.session_key.clone(),

@@ -5,20 +5,36 @@
 
 use super::*;
 
+/// 每测试唯一会话键（v3 双根感知，D21）：裸键在测试构建下定形进**进程级
+/// 共享** singleton 树——通用键（"s1" 等）若被同进程其他测试定形，register
+/// 的纯读分派会命中树内 home/wip.jsonl，tempdir 平面断言落空。legacy 键
+/// （不分配档）永不带锚 → 写读恒平面，与各测试 tempdir root 自洽。
+fn unique_key(tag: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("agent:{tag}{nanos}:session:legacy")
+}
+
 #[test]
 fn test_register_append_fold_lifecycle() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let j = WipJournal::default();
-    let sk = "sess-a";
+    let sk = unique_key("lc");
+    let flat_name = format!(
+        "{}.jsonl",
+        nemesis_utils::sanitize::sanitize_path_segment(&sk)
+    );
 
-    j.register(root, sk);
+    j.register(root, &sk);
     assert_eq!(j.live_count(), 1);
-    let path = root.join("logs").join("wip").join("sess-a.jsonl");
+    let path = root.join("logs").join("wip").join(flat_name);
     assert!(path.parent().unwrap().exists());
 
     j.append(
-        sk,
+        &sk,
         WipEvent::ToolStart {
             ts: WipEvent::now_ms(),
             call_id: "c1".into(),
@@ -27,7 +43,7 @@ fn test_register_append_fold_lifecycle() {
         },
     );
     j.append(
-        sk,
+        &sk,
         WipEvent::ToolEnd {
             ts: WipEvent::now_ms(),
             call_id: "c1".into(),
@@ -37,7 +53,7 @@ fn test_register_append_fold_lifecycle() {
         },
     );
     j.append(
-        sk,
+        &sk,
         WipEvent::Text {
             ts: WipEvent::now_ms(),
             text: "正在查看目录".into(),
@@ -48,11 +64,11 @@ fn test_register_append_fold_lifecycle() {
     assert_eq!(raw.lines().count(), 3, "三个事件 = 三行 JSONL");
 
     // 折叠：文件删、注册表清。
-    assert!(j.fold(sk));
+    assert!(j.fold(&sk));
     assert_eq!(j.live_count(), 0);
     assert!(!path.exists());
     // 幂等：二次 fold 无操作。
-    assert!(!j.fold(sk));
+    assert!(!j.fold(&sk));
 }
 
 #[test]
@@ -81,9 +97,12 @@ fn test_consume_stages_pending_and_register_truncates() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let j = WipJournal::default();
-    j.register(root, "s1");
+    // 唯一 legacy 键（D21）：通用裸键会被同进程其他测试定形进共享
+    // singleton 树，register 分派进树 → tempdir 平面断言落空。
+    let sk = unique_key("consume");
+    j.register(root, &sk);
     j.append(
-        "s1",
+        &sk,
         WipEvent::ToolStart {
             ts: 1_700_000_000_000,
             call_id: "c1".into(),
@@ -93,33 +112,43 @@ fn test_consume_stages_pending_and_register_truncates() {
     );
 
     // 消费只暂存不删盘（崩溃韧性：连续硬杀现场不回退）。
-    assert!(j.consume_previous(root, "s1"));
+    assert!(j.consume_previous(root, &sk));
     assert!(
-        root.join("logs").join("wip").join("s1.jsonl").exists(),
+        root.join("logs")
+            .join("wip")
+            .join(format!(
+                "{}.jsonl",
+                nemesis_utils::sanitize::sanitize_path_segment(&sk)
+            ))
+            .exists(),
         "消费不删文件——截断收口在 register"
     );
-    let rendered = j.pending_for("s1").expect("pending 已挂表");
+    let rendered = j.pending_for(&sk).expect("pending 已挂表");
     assert!(rendered.contains("web_fetch"), "渲染含工具名原文");
     assert!(rendered.contains("https://example.com"), "渲染含参数原文");
     // peek 语义：同一 turn 多轮构建拿到同一文本（字节稳定）。
-    assert_eq!(j.pending_for("s1").as_deref(), Some(rendered.as_str()));
+    assert_eq!(j.pending_for(&sk).as_deref(), Some(rendered.as_str()));
 
     // register 截断：旧现场删除，本轮从空文件写自己的事件。
-    j.register(root, "s1");
+    j.register(root, &sk);
     j.append(
-        "s1",
+        &sk,
         WipEvent::Text {
             ts: 1_700_000_000_100,
             text: "本轮自己的事件".into(),
         },
     );
-    let raw = std::fs::read_to_string(root.join("logs").join("wip").join("s1.jsonl")).unwrap();
+    let raw = std::fs::read_to_string(root.join("logs").join("wip").join(format!(
+        "{}.jsonl",
+        nemesis_utils::sanitize::sanitize_path_segment(&sk)
+    )))
+    .unwrap();
     assert_eq!(raw.lines().count(), 1, "register 截断后从空文件起写");
     assert!(raw.contains("本轮自己的事件"));
     assert!(!raw.contains("web_fetch"), "旧现场不混入本轮文件");
     // fold 清 pending + 删文件。
-    assert!(j.fold("s1"));
-    assert!(j.pending_for("s1").is_none());
+    assert!(j.fold(&sk));
+    assert!(j.pending_for(&sk).is_none());
 }
 
 #[test]

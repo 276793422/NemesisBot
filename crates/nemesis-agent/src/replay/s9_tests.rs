@@ -6,7 +6,6 @@
 
 use super::*;
 use crate::test_support::capture_logs;
-use nemesis_path::default_path_manager;
 
 /// append_projection_record：ledger 文件位置是目录 → open 失败 → warn +
 /// return，不 panic、不影响调用方（165）。
@@ -16,10 +15,9 @@ fn append_projection_record_blocked_by_directory_warns() {
     // 直调单例前显式重定向（幂等；账本写入走生产 replay，不经惰性 ensure）。
     crate::test_home::ensure_redirected();
     let key = format!("test:s9:replay:{}", std::process::id());
-    let safe_key = key.replace(':', "_");
-    let ledger = default_path_manager()
-        .boundary_events_dir()
-        .join(format!("{}.replay.jsonl", safe_key));
+    // v3 双根感知（D21）：账本路径真相源取路——目录占位必须挡住真实写触点
+    // （typed 会话树内固定名）才构成 open 失败臂。
+    let ledger = replay_ledger_path(&key);
     let _ = std::fs::remove_file(&ledger);
     let _ = std::fs::remove_dir_all(&ledger);
     std::fs::create_dir_all(&ledger).unwrap(); // 目录挡住 open

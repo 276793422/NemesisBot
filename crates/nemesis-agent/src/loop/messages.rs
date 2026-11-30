@@ -215,10 +215,18 @@ impl AgentLoop {
     /// pairwise cosine > 0.92 — goal §三 semantics). `None` whenever the
     /// feature is off (default), the manager/vector store is absent, or no
     /// hit clears the bar — `None` keeps build_messages byte-identical.
+    ///
+    /// v3 批次 4（①）：`session_key` 驱动域感知选域——解析器在场 = 按会话
+    /// 解析（`Some(m)`=私有域 manager；`None`=回落固定臂，主 loop=主域、
+    /// 项目 loop=项目域）；解析器缺省 = 固定臂（装配未升级前的行为零
+    /// 变化）。与 memory 工具四件套同源（同一解析真相源
+    /// `session_home::resolve_session_memory_domain` + 同一域构造单点
+    /// `memory_manager_for_data_dir`——recall gate/内容闸随域自动生效）。
     #[cfg_attr(not(feature = "memory"), allow(unused_variables))]
     pub(crate) async fn prefetch_memory_context(
         &self,
         instance: &AgentInstance,
+        session_key: &str,
     ) -> Option<Vec<String>> {
         #[cfg(feature = "memory")]
         {
@@ -236,7 +244,11 @@ impl AgentLoop {
             if query.trim().is_empty() {
                 return None;
             }
-            let mgr = self.memory.memory_inject_manager.read().clone()?;
+            let fixed = self.memory.memory_inject_manager.read().clone();
+            let mgr = match self.memory.memory_inject_domain_resolver.read().clone() {
+                Some(resolver) => resolver(session_key).or(fixed),
+                None => fixed,
+            }?;
             // AUTO_INJECT_MIN_SCORE (0.35) gates INSIDE search_auto_inject —
             // the plain search() runs the store's 0.7 bar (memory_search
             // tuning), which silently emptied loosely-related injection hits

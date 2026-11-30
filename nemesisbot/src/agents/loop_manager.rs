@@ -80,7 +80,8 @@ impl AgentLoopManager {
     /// - 记录不存在：`agent 不存在`
     /// - kind != selfbuilt：main/project 各有正门（main 会话走对话组
     ///   `chat.send`；项目会话走 projects API + 项目注册路由）——本 manager
-    ///   不重复承载
+    ///   不重复承载。main 行为历史形态（实体退役迁移清行），此臂仅防
+    ///   迁移前残行漏网
     /// - status != active：provisioning/failed 记录不可会话
     fn resolve_or_build(
         &self,

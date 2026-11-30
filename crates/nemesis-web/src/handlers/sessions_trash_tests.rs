@@ -341,6 +341,14 @@ async fn trash_purge_and_purge_all_through_handler() {
         .unwrap()
         .unwrap();
     assert_eq!(out["purged"], serde_json::json!(e1));
+    // 回归锁（v3 定形副作用病根，2026-11-28）：purge 的「重生」判定是读位
+    // ——必须零副作用。旧实现走 log_path（写位，带定形副作用），会给已
+    // 死的 pg1 造锚 meta + 树内空 home（假「重生」跳过 live todo 清扫，
+    // 还留垃圾残留）。
+    assert!(
+        !nemesis_agent::chat_log::session_occupied(&key_of("pg1")),
+        "purge 不得给已删会话定形造锚（读位零副作用契约）"
+    );
 
     // 清空剩余（pg3 的条目）；pg2 仍存活在 session_logs。
     let out = run(&ctx, "trash_purge_all", None).await.unwrap().unwrap();

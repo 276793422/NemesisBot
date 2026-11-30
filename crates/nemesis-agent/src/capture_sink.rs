@@ -354,15 +354,58 @@ fn sanitize(s: &str) -> String {
         .collect()
 }
 
-/// 会话 capture 目录的单一真相源（flush 落盘与删除级联共用同款 sanitize）。
+/// 会话 capture 目录单一真相源（flush 落盘写侧入口，v3 批次 1 分派形态）。
 ///
-/// 删除链路（`chat_log::delete_chat_log` 硬删 / `chat_trash::trash_chat_log`
-/// 软删）必须经本函数寻址——capture 目录名用的是本模块私有 sanitize（保
-/// 留点号、无 80 截断），与 `sanitize_path_segment`（jsonl/ledger/store
-/// 文件名）在非 ASCII/超长键下**不同**，按 stem 反推 capture 目录名会错删
-/// /漏删。
+/// v3 会话资源收敛：typed 会话（锚齐全）→ `<home>/capture/`；存量/未定形
+/// 会话 → 平面位 `{workspace}/logs/capture/{sanitize(session_key)}/`。
+///
+/// **辅助面零定形**（批次 1 修正）：capture 是证据面不是真相主面，写触点
+/// 用 [`crate::chat_log::resolve_session_record_root`] 纯读解析（与删除
+/// 候选同一函数，读写对称），锚在场跟树、不在场平面，**绝不主动定形**——
+/// 定形归 jsonl 主面（admission 首触），capture 在活会话上总是晚于 admission
+/// 发生，树内落点是常态；对未定形会话（测试 tempdir workspace / 纯 store
+/// 流）平面位是诚实落点，同时避免把任意键定形进 singleton 工作区。
+///
+/// **删除级联不得用本函数**——删除不得改变会话形态纪律（本函数已零定形，
+/// 双保险注记保留），删除链路走 [`capture_delete_candidates`]。
+///
+/// capture 目录名平面臂用的是本模块私有 sanitize（保留点号、无 80 截断），
+/// 与 `sanitize_path_segment`（jsonl/ledger/store 文件名）在非 ASCII/超长
+/// 键下**不同**，按 stem 反推 capture 目录名会错删/漏删。
 pub fn capture_session_dir(workspace: &std::path::Path, session_key: &str) -> std::path::PathBuf {
+    if session_key.is_empty() {
+        return flat_capture_dir(workspace, session_key);
+    }
+    match crate::chat_log::resolve_session_record_root(session_key) {
+        crate::chat_log::RecordRoot::SessionHome(home) => {
+            home.join(crate::chat_log::home_files::CAPTURE)
+        }
+        crate::chat_log::RecordRoot::GlobalFlat => flat_capture_dir(workspace, session_key),
+    }
+}
+
+/// 平面位 capture 目录公式（旧形态，保持字节不变）。
+fn flat_capture_dir(workspace: &std::path::Path, session_key: &str) -> std::path::PathBuf {
     capture_dir_at(&workspace.join("logs").join("capture"), session_key)
+}
+
+/// v3 批次 1：capture 删除候选（零定形双根，拍板 4 读侧纪律同款）。
+/// typed 锚齐全 → `[home/capture, 平面位]`（存量 capture 残留平面位也要
+/// 摘干净）；其余 → `[平面位]`。**不触发定形**——删除不得给 fresh 会话造树。
+pub fn capture_delete_candidates(
+    workspace: &std::path::Path,
+    session_key: &str,
+) -> Vec<std::path::PathBuf> {
+    let flat = flat_capture_dir(workspace, session_key);
+    if session_key.is_empty() {
+        return vec![flat];
+    }
+    match crate::chat_log::resolve_session_record_root(session_key) {
+        crate::chat_log::RecordRoot::SessionHome(home) => {
+            vec![home.join(crate::chat_log::home_files::CAPTURE), flat]
+        }
+        crate::chat_log::RecordRoot::GlobalFlat => vec![flat],
+    }
 }
 
 /// [`capture_session_dir`] 的 capture 根直输形态（`logs/capture` 目录本身）：
@@ -390,12 +433,23 @@ fn remove_capture_dir(dir: &std::path::Path) -> bool {
 
 /// 会话删除级联：摘除该会话的 capture 目录（含全部证据条目）。
 ///
+/// v3 批次 1：双根候选全删（零定形）——typed 会话摘 `home/capture/` +
+/// 平面位残留；存量会话只摘平面位。任一候选删除失败即 false（调用方
+/// warn 留痕）。**不触发定形**（删除不得给 fresh 会话造树）。
+///
 /// capture 是会话内容的**副本**（工具入参/回执全文），隐私清理语义下删除
 /// 会话必须同步清——软删同样删（诊断证据不承诺恢复：回收站恢复只覆盖
-/// chat/boundary/meta/todo 四件套，见 trash_chat_log 注释）。best-effort
-/// 韧性删除（Windows 瞬时句柄重试）；目录缺席 = 幂等成功。
+/// chat/boundary/meta/todo 四件套，见 trash_chat_log 注释；typed 会话的
+/// `home/capture/` 树归批次 5 整树回收站统筹）。best-effort 韧性删除
+/// （Windows 瞬时句柄重试）；目录缺席 = 幂等成功。
 pub fn remove_session_capture(workspace: &std::path::Path, session_key: &str) -> bool {
-    remove_capture_dir(&capture_session_dir(workspace, session_key))
+    let mut ok = true;
+    for dir in capture_delete_candidates(workspace, session_key) {
+        if !remove_capture_dir(&dir) {
+            ok = false;
+        }
+    }
+    ok
 }
 
 /// [`remove_session_capture`] 的 capture 根直输形态（trash 注入链路用）。

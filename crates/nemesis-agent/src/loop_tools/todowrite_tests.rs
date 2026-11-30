@@ -40,9 +40,16 @@ fn tool_with(ws: &std::path::Path) -> TodoWriteTool {
 }
 
 fn todo_path(ws: &std::path::Path, session_key: &str) -> std::path::PathBuf {
-    // 与工具实现同款安全化（F-：':' / '/' / '\\' 一律 → '_'）。
-    let safe = session_key.replace([':', '/', '\\'], "_");
-    nemesis_path::resolve_sessions_dir_in_workspace(ws).join(format!("todo_{safe}.json"))
+    // v3 双根感知（D21）：写位真相源取路（execute 后定形已完成，幂等复取；
+    // 分配档键落 singleton 树 home/todo.json，不分配档落 ws 平面旧位公式）。
+    crate::chat_log::session_todo_write_path(ws, session_key)
+}
+
+/// 读侧零定形存在性（lenient 双根候选任一在场）——拒绝臂/预置臂用。
+fn todo_exists(ws: &std::path::Path, session_key: &str) -> bool {
+    crate::chat_log::session_todo_candidates(ws, session_key)
+        .iter()
+        .any(|p| p.exists())
 }
 
 #[tokio::test]
@@ -107,8 +114,8 @@ async fn invalid_status_rejected() {
         .await
         .expect_err("non-enum status must be rejected");
     assert!(err.contains("invalid todowrite args"), "{err}");
-    // 拒绝时不落盘。
-    assert!(!todo_path(&ws, "agent:web:session:bad").exists());
+    // 拒绝时不落盘（零定形读——拒绝臂绝不触发定形）。
+    assert!(!todo_exists(&ws, "agent:web:session:bad"));
 }
 
 #[tokio::test]
@@ -165,29 +172,36 @@ async fn no_event_tx_still_persists() {
         .execute(&sample_todos_json(), &ctx("agent:cli:session:nt"))
         .await;
     assert!(result.is_ok());
-    assert!(todo_path(&ws, "agent:cli:session:nt").exists());
+    assert!(todo_exists(&ws, "agent:cli:session:nt"));
 }
 
+/// 平面位消毒公式（v3 双根感知改造）：分配档键落树后，平面公式只服务
+/// 不分配档（legacy / subagent / workflow-node / eval）。用 legacy 键验
+/// 同款消毒语义（':' → '_'、单层平铺文件）。
 #[tokio::test]
 async fn session_key_colons_sanitized_in_filename() {
     let ws = unique_workspace("sanitize");
     let tool = tool_with(&ws);
-    tool.execute(&sample_todos_json(), &ctx("agent:web:session:a:b:c"))
+    tool.execute(&sample_todos_json(), &ctx("agent:main:session:legacy"))
         .await
         .unwrap();
-    let path = todo_path(&ws, "agent:web:session:a:b:c");
-    assert!(path.exists(), "colons replaced, single flat file: {path:?}");
+    let path = todo_path(&ws, "agent:main:session:legacy");
+    assert!(
+        path.is_file(),
+        "legacy 键走平面位，colons replaced, single flat file: {path:?}"
+    );
     let name = path.file_name().unwrap().to_string_lossy();
     assert_eq!(
-        name, "todo_agent_web_session_a_b_c.json",
+        name, "todo_agent_main_session_legacy.json",
         "sanitized name keeps todo_ prefix + .json suffix"
     );
 }
 
-/// F-（真机实证）：B 端 peer_chat 复合 session_key
-/// `cluster_rpc:{node}/{chat}` 含 '/'（peer_chat_handler 设计），只中和
-/// ':' 会把文件名拆出中间目录 → write os error 3。修复后复合键必须
-/// 落盘为单层平铺文件。
+/// F-（真机实证，v3 形态）：B 端 peer_chat 复合 session_key
+/// `cluster_rpc:{node}/{chat}` 含 '/'——分配档（Cluster 族）落 v3 树
+/// `agents/cluster/{uuid}/home/todo.json`（uuid 寻址，键形不再参与文件名
+/// 构造，'/' 拆目录事故结构性消失）；平面公式臂的 '/' 中和语义由
+/// 不分配档 workflow-node 键（含 '/'）继续钉住。
 #[tokio::test]
 async fn composite_peer_chat_key_writes_flat_file() {
     let ws = unique_workspace("composite");
@@ -197,23 +211,38 @@ async fn composite_peer_chat_key_writes_flat_file() {
         .await
         .expect("composite key must not break todowrite");
 
+    // 分配档：树内固定名单文件（uuid 路径，无键形派生目录）。
     let path = todo_path(&ws, key);
-    assert!(
-        path.is_file(),
-        "flat file, no intermediate directories: {path:?}"
-    );
-    let name = path.file_name().unwrap().to_string_lossy();
+    assert!(path.is_file(), "tree home todo.json: {path:?}");
     assert_eq!(
-        name, "todo_cluster_rpc_node-laptop-abc_23b603a6.json",
+        path.file_name().unwrap().to_string_lossy(),
+        "todo.json",
+        "tree form uses the fixed home filename"
+    );
+
+    // 平面公式臂（不分配档 workflow-node 键含 '/'）：中和为单层平铺。
+    let flat_key = "workflow:node-abc/sess1";
+    tool.execute(&sample_todos_json(), &ctx(flat_key))
+        .await
+        .expect("flat-arm slash key must not break todowrite");
+    let flat = todo_path(&ws, flat_key);
+    assert!(flat.is_file(), "flat file: {flat:?}");
+    assert_eq!(
+        flat.file_name().unwrap().to_string_lossy(),
+        "todo_workflow_node-abc_sess1.json",
         "':' and '/' both neutralized to '_'"
     );
     // 无中间目录残骸（修复前会把 node 段拆成目录）。
     let sessions_dir = nemesis_path::resolve_sessions_dir_in_workspace(&ws);
-    let stray_dirs = std::fs::read_dir(&sessions_dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().is_dir())
-        .count();
+    let stray_dirs = if sessions_dir.exists() {
+        std::fs::read_dir(&sessions_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .count()
+    } else {
+        0
+    };
     assert_eq!(stray_dirs, 0, "no nested dirs leaked into sessions/");
 }
 

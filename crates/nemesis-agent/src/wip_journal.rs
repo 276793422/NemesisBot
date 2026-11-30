@@ -6,8 +6,12 @@
 //!
 //! 机制（不抽象、不总结、不做语义加工）：在工具 dispatch 单一卡点把**已发生
 //! 的事实**（调了什么工具、参数预览、成败、耗时）与中间叙述文本逐行 append 到
-//! `<workspace>/logs/wip/<sanitize(session_key)>.jsonl`，跟 WAL/bash history
-//! 同构：记录者不需要理解含义，回放者（模型）自己读原文。
+//! wip 侧车文件，跟 WAL/bash history 同构：记录者不需要理解含义，回放者
+//! （模型）自己读原文。落点（v3 会话资源收敛批次 1）：typed 会话（锚齐全）
+//! = `<workspace>/agents/{类型}/{id}/home/wip.jsonl`（写侧 register 分派一次
+//! 定根），存量/未定形会话 = 旧平面位
+//! `<workspace>/logs/wip/<sanitize(session_key)>.jsonl`；读侧 consume 双读
+//! lenient 两查。
 //!
 //! 生命周期（写入/暂存/截断/折叠四步，删除只有 register 截断与 fold 两个点）：
 //! - **写入**：turn 进行中逐事件 append（`register` 后，`append` 按 live 表
@@ -30,7 +34,8 @@
 //!
 //! 诚实边界：硬杀进程窗口内最后 1-2 条事件可能丢——记录语义是「最后已知现场」，
 //! 不是事务日志；`logs/wip/` 不设 TTL 清扫族（文件生命周期由折叠管理，
-//! 遗弃残留为 KB 级）。
+//! 遗弃残留为 KB 级；typed 会话的 wip.jsonl 随 home 树走，TTL 归批次 5
+//! 族级清扫统筹）。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -138,10 +143,11 @@ pub struct WipJournal(Arc<Inner>);
 
 #[derive(Default)]
 struct Inner {
-    /// 注册表：session_key → live 写入器。注册点 = 主 loop
-    /// `run_agent_loop_internal` turn 起点（detached 子代理走
-    /// `run_detached_events` 自有路径从不注册、集群 worker 是 cluster_agent
-    /// 自有 loop——v1 范围由构造保证，无需前缀字符串门控）。
+    /// 注册表：session_key → live 写入器。注册点 = `AgentLoop
+    /// run_agent_loop_internal` turn 起点（主 loop 与项目 loop 同链——L6++
+    /// 项目会话走同一函数自然覆盖；detached 子代理走 `run_detached_events`
+    /// 自有路径从不注册、集群 worker 是 cluster_agent 自有 loop——范围由
+    /// 构造保证，无需前缀字符串门控）。
     live: Mutex<HashMap<String, LiveFile>>,
     /// 待注入表：session_key → 中断现场文本。`consume_previous` 装入，
     /// `build_messages` 每轮按 session_key peek（clone 不移除——同 turn
@@ -162,6 +168,22 @@ fn wip_path(root: &Path, session_key: &str) -> PathBuf {
     ))
 }
 
+/// v3 批次 1：wip lenient 双读候选（拍板 4）。typed 锚齐全 →
+/// `[home/wip.jsonl, root/logs/wip/{safe}.jsonl]`（平面臂保留调用方 root
+/// ——存量会话以传入 root 为准，与既有行为字节一致）；其余 =
+/// `[平面位]`。读侧零副作用（不触发定形）。
+fn wip_read_candidates(root: &Path, session_key: &str) -> Vec<PathBuf> {
+    match crate::chat_log::resolve_session_record_root(session_key) {
+        crate::chat_log::RecordRoot::SessionHome(home) => {
+            vec![
+                home.join(crate::chat_log::home_files::WIP),
+                wip_path(root, session_key),
+            ]
+        }
+        crate::chat_log::RecordRoot::GlobalFlat => vec![wip_path(root, session_key)],
+    }
+}
+
 impl WipJournal {
     /// turn 起点：消费上一轮遗留现场（读盘→渲染→挂 pending 注入表）。
     /// **不删文件**（删除收口在 [`Self::register`] 截断与 [`Self::fold`]）。
@@ -172,11 +194,15 @@ impl WipJournal {
         if session_key.is_empty() {
             return false;
         }
-        let path = wip_path(root, session_key);
+        // v3 lenient 双读（拍板 4）：typed 会话先读 home/wip.jsonl，回落
+        // 平面旧位；存量/fresh 未定形 = 只读平面位。读侧零副作用。
         // 撕裂尾安全读（BUG-20261123-015）：wip 是 append 无 fsync 的
         // jsonl，坏尾行（多字节截半）不得毒化整文件——上一轮恢复材料
         // 前缀保全，坏行走下方 parse 失败跳过分支。
-        let Ok(raw) = nemesis_utils::file::read_lossy_to_string(&path) else {
+        let raw = wip_read_candidates(root, session_key)
+            .iter()
+            .find_map(|p| nemesis_utils::file::read_lossy_to_string(p).ok());
+        let Some(raw) = raw else {
             // 无盘上现场：清 stale pending（硬杀残留内存态）。
             self.0.pending.lock().remove(session_key);
             return false;
@@ -207,7 +233,20 @@ impl WipJournal {
         if session_key.is_empty() {
             return;
         }
-        let path = wip_path(root, session_key);
+        // v3 分派一次定根（拍板 4）：typed 会话落 home/wip.jsonl，fresh
+        // 未定形臂走平面位。**辅助面零定形**（批次 1 修正，与 capture/
+        // SessionStore 同族纪律）：wip 是 consume-once 侧车不是真相主面，
+        // 用 resolve_session_record_root 纯读解析——register 在 admission
+        // 首行 append 之后，活会话定形已发生，树内落点是常态；纯 store 流
+        // （测试 tempdir / 尚无 jsonl 的键）落平面位，绝不把任意键定形进
+        // singleton 工作区。LiveFile 存分派后路径，append/fold 经注册条目
+        // 自动跟随，无需再查。
+        let path = match crate::chat_log::resolve_session_record_root(session_key) {
+            crate::chat_log::RecordRoot::SessionHome(home) => {
+                home.join(crate::chat_log::home_files::WIP)
+            }
+            crate::chat_log::RecordRoot::GlobalFlat => wip_path(root, session_key),
+        };
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }

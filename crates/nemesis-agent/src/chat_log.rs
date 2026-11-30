@@ -570,15 +570,19 @@ pub fn read_chat_log(
     limit: usize,
     before_index: Option<usize>,
 ) -> (Vec<Value>, usize, bool, usize) {
-    let path = log_path(session_key);
+    // lenient 双读（拍板 4；读侧零副作用不触发定形）：typed 会话先查树内
+    // 固定名，miss 回落全局平面旧位。
+    let Some(path) = first_existing_file(&record_read_candidates(
+        session_key,
+        home_files::CHAT_LOG,
+        &flat_log_path(session_key),
+    )) else {
+        return (Vec::new(), 0, false, 0);
+    };
     // is_file 而非 exists：Linux 上 File::open 对目录成功（O_RDONLY 合法），
     // 而下面 BufReader::lines() 的 count/filter_map 在 read Err（目录 fd 每次
     // read 都 EISDIR，Lines 迭代器不熔断）上会无限自旋。目录占位按缺失处理
     // （Windows 上 open 目录本就失败走同臂）。（2026-09-01 Linux 首跑暴露）
-    if !path.is_file() {
-        return (Vec::new(), 0, false, 0);
-    }
-
     let file = match File::open(&path) {
         Ok(f) => f,
         Err(_) => return (Vec::new(), 0, false, 0),
@@ -659,10 +663,14 @@ pub async fn read_chat_log_async(
 /// reads through here. Round-5 fix: these live in the sidecar file
 /// (`logs/boundary/<safe_key>.jsonl`), not the message jsonl.
 pub fn read_boundary_events(session_key: &str) -> Vec<Value> {
-    let path = boundary_path(session_key);
-    if !path.exists() {
+    // lenient 双读（拍板 4；读侧零副作用）：树内固定名 → 全局平面旧位。
+    let Some(path) = first_existing_file(&record_read_candidates(
+        session_key,
+        home_files::BOUNDARY,
+        &flat_boundary_path(session_key),
+    )) else {
         return Vec::new();
-    }
+    };
     let file = match File::open(&path) {
         Ok(f) => f,
         Err(_) => return Vec::new(),
@@ -677,24 +685,44 @@ pub fn read_boundary_events(session_key: &str) -> Vec<Value> {
 /// Resolve the JSONL file path for a session key.
 /// `pub(crate)`：[`crate::chat_trash`] 的回收站 move/restore 按同键寻址
 /// 同一三件套（路径真相源仍是本模块）。
+///
+/// v3 批次 1：**写侧分派 + 定形内联**——首次落盘前把会话钉进 v3 树
+/// （[`ensure_record_shaping`]；定形内联在 log_path 是计划认可的选项 b，
+/// 先于首行落盘，同会话历史永不分裂）；typed 会话 →
+/// `agents/{类型}/{id}/home/chat_log.jsonl`（树内固定名），存量/不分配档
+/// → 全局平面旧位（`{safe}.jsonl`，字节零迁移）。
 pub(crate) fn log_path(session_key: &str) -> PathBuf {
-    // SAN-01/SAN-05：白名单消毒（单一真相源
-    // `nemesis_utils::sanitize::sanitize_path_segment`）。旧 `replace(':')`
-    // 对 B 端复合键 `{node}/{chat}` 会拆出嵌套目录（F-U4-4 同根因）；对
-    // 无 `/` 的键新旧映射一致，存量平面文件零迁移（嵌套目录由
-    // [`migrate_nested_session_logs`] 启动平化）。
-    let safe_key = nemesis_utils::sanitize::sanitize_path_segment(session_key);
-    singleton()
-        .sessions_log_dir()
-        .join(format!("{}.jsonl", safe_key))
+    match ensure_record_shaping(session_key) {
+        RecordRoot::SessionHome(home) => home.join(home_files::CHAT_LOG),
+        RecordRoot::GlobalFlat => flat_log_path(session_key),
+    }
 }
 
 /// Does this session have a chat_log jsonl on disk? (2026-08-25 fork 第三轮)
 /// `session_fork::unique_key` consults this so a fork never APPENDS onto a
 /// previous fork's surviving jsonl after its store json aged out of the
 /// 7-day TTL (append would duplicate the whole prefix).
+/// 读侧谓词（零副作用，不触发定形）：lenient 双读（拍板 4）。
 pub fn chat_log_exists(session_key: &str) -> bool {
-    log_path(session_key).exists()
+    first_existing_file(&record_read_candidates(
+        session_key,
+        home_files::CHAT_LOG,
+        &flat_log_path(session_key),
+    ))
+    .is_some()
+}
+
+/// Does this session have a boundary sidecar on disk? 读侧谓词（零副作用，
+/// 不触发定形，同 [`chat_log_exists`]）：回收站软删/恢复冲突判定、purge
+/// 重生判定等**读位**消费——写侧 [`boundary_path`] 自批次 1 起带定形副
+/// 作用，读位误用会给 fresh 会话造锚（spurious conflict 病根）。
+pub(crate) fn boundary_exists(session_key: &str) -> bool {
+    first_existing_file(&record_read_candidates(
+        session_key,
+        home_files::BOUNDARY,
+        &flat_boundary_path(session_key),
+    ))
+    .is_some()
 }
 
 /// Does this session key have any materialized presence on disk — jsonl OR
@@ -710,6 +738,491 @@ pub fn chat_log_exists(session_key: &str) -> bool {
 /// （BUG-20261106-038）
 pub fn session_occupied(session_key: &str) -> bool {
     chat_log_exists(session_key) || meta_path(session_key).exists()
+}
+
+// --- v3 记录面根分派（2026-11-28 计划批次 0：分派骨架，零行为变化） ---
+
+/// 记录面根（两维分派结果，P2 单点）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordRoot {
+    /// 全局平面旧位置（存量会话 / 不分配档 / home 锚缺席——lenient 回落）。
+    GlobalFlat,
+    /// v3 会话目录 `<workspace>/agents/{类型}/{id}/home/`。
+    SessionHome(PathBuf),
+}
+
+impl RecordRoot {
+    /// 根目录：GlobalFlat = `logs/session_logs/`（现有平面位）；SessionHome
+    /// = 会话 home（树内布局由消费方决定，批次 1 接线）。
+    pub fn dir(&self) -> PathBuf {
+        match self {
+            RecordRoot::GlobalFlat => singleton().sessions_log_dir(),
+            RecordRoot::SessionHome(p) => p.clone(),
+        }
+    }
+
+    /// lenient 双读候选（拍板 4 永久机制）：home 在场时 `[home, 全局平面]`
+    /// （读侧按序取首个存在者，两查永不省略）；GlobalFlat = `[全局平面]`。
+    pub fn read_candidates(&self) -> Vec<PathBuf> {
+        match self {
+            RecordRoot::GlobalFlat => vec![self.dir()],
+            RecordRoot::SessionHome(p) => vec![p.clone(), singleton().sessions_log_dir()],
+        }
+    }
+}
+
+/// meta mtime 失效缓存（D23，对齐 config reload 先例）：`(mtime, len)` 双键
+/// 命中即复用；写路径落盘后 mtime/len 变化天然失效。容量满清全表（分派
+/// 热路径滚动窗口语义，无需 LRU）。
+const META_CACHE_CAP: usize = 4096;
+
+struct CachedSessionMeta {
+    mtime: std::time::SystemTime,
+    len: u64,
+    meta: Option<SessionMeta>,
+}
+
+fn meta_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, CachedSessionMeta>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, CachedSessionMeta>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 带缓存的 meta 读（分派热路径专用；语义 = [`read_session_meta_full`]）。
+fn read_session_meta_full_cached(session_key: &str) -> Option<SessionMeta> {
+    let path = meta_path(session_key);
+    let Ok(st) = std::fs::metadata(&path) else {
+        // 文件缺席：摘陈旧条目（文件刚被删的窗口）。
+        meta_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&path);
+        return None;
+    };
+    let mtime = match st.modified() {
+        Ok(m) => m,
+        // mtime 不可得（平台边缘）：直读不缓存。
+        Err(_) => return read_session_meta_full(session_key),
+    };
+    let len = st.len();
+    {
+        let map = meta_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(c) = map.get(&path)
+            && c.mtime == mtime
+            && c.len == len
+        {
+            return c.meta.clone();
+        }
+    }
+    let meta = read_session_meta_full(session_key);
+    let mut map = meta_cache().lock().unwrap_or_else(|p| p.into_inner());
+    if map.len() >= META_CACHE_CAP {
+        map.clear();
+    }
+    map.insert(
+        path,
+        CachedSessionMeta {
+            mtime,
+            len,
+            meta: meta.clone(),
+        },
+    );
+    meta
+}
+
+/// 解析器 workspace 身份（供 store 面树臂界内对账）：resolve_session_record_root
+/// 派 home 的 workspace 根。生产恒 = `<ws>`；测试进程 = 共享 singleton 树
+/// （`<temp>/nb-agent-test-home-<pid>/workspace`）——store 面拿它与自身
+/// storage 推导根做**等值**比较，等值才启用树臂（见 session.rs
+/// storage_derived_workspace 注释：前缀 starts_with 对账在「store=tempdir
+/// 直挂系统 temp」形态下会把共享 singleton 树误判界内，s9 串台根因）。
+pub(crate) fn resolver_workspace() -> PathBuf {
+    singleton().workspace()
+}
+
+/// 记录面根分派（两维 = kind 维 × session 维；后续接族只加注册表规则）。
+///
+/// - **kind 维**：`nemesis_path::session_kind::session_kind` 前缀分类
+///   （A5 归族表单一真相源）；不分配档（legacy / subagent / workflow-node /
+///   eval 岛）恒 GlobalFlat；
+/// - **session 维**：meta 路由锚（`home_agent_id` + `home_type`）——meta 是
+///   真相源；`home_type` 缺席 = 存量绑定（扁平 `agents/{id}/home`，拍板 4
+///   存量原地，记录面维持全局平面旧位置）；
+/// - 任一锚缺席/非法 → GlobalFlat（lenient 回落）。
+///
+/// 批次 0 = 骨架：`home_type` 无写入方（写侧接线在批次 1/2），现网全键
+/// 恒 GlobalFlat——**零行为变化**（本批验收线）。
+pub fn resolve_session_record_root(session_key: &str) -> RecordRoot {
+    let spec = nemesis_path::session_kind::session_kind(session_key);
+    if !spec.assigned() {
+        return RecordRoot::GlobalFlat;
+    }
+    let Some(meta) = read_session_meta_full_cached(session_key) else {
+        return RecordRoot::GlobalFlat;
+    };
+    let Some(id) = meta
+        .home_agent_id
+        .as_deref()
+        .filter(|id| !id.is_empty() && crate::session_home::is_controlled_home_id(id))
+    else {
+        return RecordRoot::GlobalFlat;
+    };
+    let Some(t) = meta
+        .home_type
+        .as_deref()
+        .filter(|t| nemesis_path::session_kind::is_valid_type_segment(t))
+    else {
+        return RecordRoot::GlobalFlat;
+    };
+    RecordRoot::SessionHome(nemesis_path::resolve_typed_agent_home_in_workspace(
+        &singleton().workspace(),
+        Some(t),
+        id,
+    ))
+}
+
+// --- v3 记录面接线（2026-11-28 计划批次 1：树内固定名 + 定形 + 双读） ---
+
+/// v3 树内固定文件名模板（评估文档「会话目录内模板（终版，全族同款）」
+/// 单一真相源）。树内**不**用 sanitize 键名——home 目录本身已按会话隔离
+/// （`agents/{类型}/{uuid}/home/`），树内一律固定名；全局平面位（存量）
+/// 继续用 sanitize 键名，两套命名永不混用。
+pub(crate) mod home_files {
+    /// 聊天记录正文。单一真相源 = nemesis-path（v3 批次 6：锚驱动树枚举
+    /// 跨 crate 消费同一常量，编译期同值有保证）。
+    pub const CHAT_LOG: &str = nemesis_path::TYPED_HOME_CHAT_LOG;
+    /// 暂停期排队 sidecar（`.pending` 追加式；树内同款后缀语义）。
+    pub const PENDING: &str = "chat_log.jsonl.pending";
+    /// busy 指令队列 sidecar（A3 镜像式）。
+    pub const IQUEUE: &str = "chat_log.jsonl.iqueue";
+    /// 通告 stash sidecar（A3 镜像式）。
+    pub const NOTICES: &str = "chat_log.jsonl.notices";
+    /// 边界事件 sidecar。
+    pub const BOUNDARY: &str = "boundary.jsonl";
+    /// 大对象库目录（无去重，各自存——P2=A）。
+    pub const BOUNDARY_OBJECTS: &str = "boundary_objects";
+    /// 失败重放账本。
+    pub const REPLAY: &str = "replay.jsonl";
+    /// 事件账本（hash 链）。
+    pub const LEDGER: &str = "ledger.jsonl";
+    /// WIP 侧车。
+    pub const WIP: &str = "wip.jsonl";
+    /// 信号捕获目录。
+    pub const CAPTURE: &str = "capture";
+    /// 上下文恢复（运行态，SessionStore）。
+    pub const SESSION_JSON: &str = "session.json";
+    /// 计划模式产物目录（每会话一份——P4=B）。
+    pub const PLANS: &str = "plans";
+    /// 任务清单（一会话一份）。
+    pub const TODO: &str = "todo.json";
+    /// LLM 请求快照目录（批次 3 接线，本批仅定名）。
+    pub const LLM: &str = "llm";
+
+    /// fork 资产复制的排除集：home 树内的「会话自有记录」条目名（v3 批次 1，
+    /// [`crate::session_home::fork_copy_session_home`] 消费）。fork 合并复制
+    /// 只携带资产（uploads/images/plans/memory 等），记录集留在源会话——
+    /// 整树复制会把源的全量 chat_log.jsonl 带进新 home，遮蔽 fork 切断行
+    /// （读侧树内优先，first_existing_file 命中复制副本），切断点静默丢失；
+    /// 同理 session.json 遮蔽新 store、ledger/boundary 伪造审计链起点。
+    /// memory/ 刻意不在排除集——分叉会话记忆域「随 fork 整树复制」（2026-11-12
+    /// 拍板：只在分叉时分叉，域目录数据随树带走）。
+    pub(crate) const RECORD_ENTRY_NAMES: &[&str] = &[
+        CHAT_LOG,
+        PENDING,
+        IQUEUE,
+        NOTICES,
+        BOUNDARY,
+        BOUNDARY_OBJECTS,
+        REPLAY,
+        LEDGER,
+        WIP,
+        CAPTURE,
+        SESSION_JSON,
+        TODO,
+        LLM,
+    ];
+
+    /// 条目名是否属于 fork 排除集（OsStr 直比，目录项遍历用）。
+    pub(crate) fn is_record_entry_name(name: &std::ffi::OsStr) -> bool {
+        let s = name.to_string_lossy();
+        RECORD_ENTRY_NAMES.contains(&s.as_ref())
+    }
+}
+
+// --- 全局平面旧位置（存量公式；拍板 4 原地永迁） ---
+
+/// 全局平面聊天记录路径（存量公式，与 [`log_path`] 的 GlobalFlat 臂同源）。
+fn flat_log_path(session_key: &str) -> PathBuf {
+    let safe_key = nemesis_utils::sanitize::sanitize_path_segment(session_key);
+    singleton()
+        .sessions_log_dir()
+        .join(format!("{}.jsonl", safe_key))
+}
+
+/// 全局平面 pending sidecar。
+fn flat_pending_path(session_key: &str) -> PathBuf {
+    let safe_key = nemesis_utils::sanitize::sanitize_path_segment(session_key);
+    singleton()
+        .sessions_log_dir()
+        .join(format!("{}.pending", safe_key))
+}
+
+/// 全局平面 busy 指令队列 sidecar。
+fn flat_iqueue_path(session_key: &str) -> PathBuf {
+    let safe_key = nemesis_utils::sanitize::sanitize_path_segment(session_key);
+    singleton()
+        .sessions_log_dir()
+        .join(format!("{}.iqueue", safe_key))
+}
+
+/// 全局平面通告 stash sidecar。
+fn flat_notices_path(session_key: &str) -> PathBuf {
+    let safe_key = nemesis_utils::sanitize::sanitize_path_segment(session_key);
+    singleton()
+        .sessions_log_dir()
+        .join(format!("{}.notices", safe_key))
+}
+
+/// 全局平面边界事件 sidecar。
+fn flat_boundary_path(session_key: &str) -> PathBuf {
+    let safe_key = nemesis_utils::sanitize::sanitize_path_segment(session_key);
+    singleton()
+        .boundary_events_dir()
+        .join(format!("{}.jsonl", safe_key))
+}
+
+/// lenient 双读候选（拍板 4 永久机制；**只读路径用，不触发定形**——
+/// 谓词/扫描面不得有分配副作用，写路径的定形在 [`ensure_record_shaping`]）。
+/// typed 锚齐全 = `[home 树内固定名, 全局平面旧位]`；其余 =
+/// `[全局平面旧位]`。读侧按序取首个存在者，两查永不省略。
+pub(crate) fn record_read_candidates(
+    session_key: &str,
+    home_name: &str,
+    flat_path: &Path,
+) -> Vec<PathBuf> {
+    match resolve_session_record_root(session_key) {
+        RecordRoot::SessionHome(home) => vec![home.join(home_name), flat_path.to_path_buf()],
+        RecordRoot::GlobalFlat => vec![flat_path.to_path_buf()],
+    }
+}
+
+/// 双读候选取首个存在文件。
+fn first_existing_file(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find(|p| p.is_file()).cloned()
+}
+
+/// 存量判据（定形纪律真相源）：任一**全局平面记录资产**在场 = 存量会话，
+/// 原地留全局、永不写类型段（写了 = 违反拍板 4 存量原地；meta 的
+/// `home_type` 缺席同时是新①「存量标记」的判据来源——两判据同源成立）。
+/// **meta 单独在场不算存量**（sessions.create 只写锚不写记录，不能误判）。
+/// boundary 的 objects/ 是内容寻址附属（必有 boundary jsonl 在场）不单查；
+/// capture 是 turn 内产物（必有 jsonl）不单查。
+fn flat_record_presence_exists(session_key: &str) -> bool {
+    let safe_key = nemesis_utils::sanitize::sanitize_path_segment(session_key);
+    let logs_dir = singleton().sessions_log_dir();
+    for name in [
+        format!("{safe_key}.jsonl"),
+        format!("{safe_key}.pending"),
+        format!("{safe_key}.iqueue"),
+        format!("{safe_key}.notices"),
+    ] {
+        if logs_dir.join(&name).is_file() {
+            return true;
+        }
+    }
+    let boundary_dir = singleton().boundary_events_dir();
+    if boundary_dir.join(format!("{safe_key}.jsonl")).is_file()
+        || boundary_dir
+            .join(format!("{safe_key}.replay.jsonl"))
+            .is_file()
+    {
+        return true;
+    }
+    // event_ledger 全局平面位：logs/event_ledger/{safe}.jsonl（与
+    // event_ledger::ledger_path 同公式）。
+    if let Some(logs_root) = logs_dir.parent() {
+        if logs_root
+            .join("event_ledger")
+            .join(format!("{safe_key}.jsonl"))
+            .is_file()
+        {
+            return true;
+        }
+        // wip 全局平面位：logs/wip/{safe}.jsonl（wip_journal 同公式）。
+        if logs_root
+            .join("wip")
+            .join(format!("{safe_key}.jsonl"))
+            .is_file()
+        {
+            return true;
+        }
+    }
+    // todo 全局平面位：sessions/todo_{safe}.json（nemesis-path 单点同公式）。
+    nemesis_path::session_todo_file_in_workspace(&singleton().workspace(), session_key).is_file()
+}
+
+/// 首次定形慢路径的进程级串行闸（[`ensure_record_shaping`] 双检锁的锁体；
+/// 快路径零锁，仅「锚未建 + 分配档 + 无存量资产」的窗口内短暂持有）。
+static SHAPING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 定形（批次 1 核心写路径）：记录面首次物化时把会话钉进 v3 树。幂等、
+/// 决策不可变（拍板 4 + 定形纪律）：
+/// 1. 快路径：typed 锚（home_agent_id + home_type）齐全 → 直返，零副作用；
+/// 2. 不分配档（legacy/subagent/workflow-node/eval 岛）→ GlobalFlat 永不进树；
+/// 3. 任一全局平面记录资产在场 → 存量，原地留全局、**永不写类型段**；
+/// 4. 新会话：按 kind 维（+ project 提升）定类型段 → 绑 home id → 写
+///    `home_type` → 类型感知物化 home 目录 → 顺手摘除分配链早前可能留下的
+///    空扁平壳（remove_dir 只删空目录，存量资产永不误伤）。
+///
+/// 任一步失败 = lenient 回落 GlobalFlat（warn 留痕，会话继续在平面位工作
+/// ——不得绑架消息路径）。
+///
+/// 调用面 = 全部**写侧**路径函数（[`log_path`] / pending / iqueue / notices
+/// / boundary）——定形内联在 log_path（计划认可的选项 b），先于首行落盘，
+/// 同会话历史永不分裂。读侧走 [`record_read_candidates`]（零副作用）。
+pub(crate) fn ensure_record_shaping(session_key: &str) -> RecordRoot {
+    // 快路径零锁：typed 锚齐全直返（活会话常态，零争用）。
+    if let RecordRoot::SessionHome(home) = resolve_session_record_root(session_key) {
+        return RecordRoot::SessionHome(home);
+    }
+    let spec = nemesis_path::session_kind::session_kind(session_key);
+    if !spec.assigned() {
+        return RecordRoot::GlobalFlat;
+    }
+    if flat_record_presence_exists(session_key) {
+        return RecordRoot::GlobalFlat;
+    }
+    // 首次定形慢路径进程级串行（r100 并发撕裂实证）：无锁并发首写各自
+    // assign 会产出不同 uuid（后写锚覆盖前写），行按线程分流到两棵树——
+    // 同一会话的历史从此分裂。锁内**重查**快路径：锁外败北的线程拿到
+    // 赢家锚跟随，不再自铸。定形每会话一次，锁无热路径争用。
+    let _shaping_gate = SHAPING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let RecordRoot::SessionHome(home) = resolve_session_record_root(session_key) {
+        return RecordRoot::SessionHome(home);
+    }
+    if flat_record_presence_exists(session_key) {
+        return RecordRoot::GlobalFlat;
+    }
+    // placement 需要 meta.project_id（chat → project 提升）；meta 缺席时
+    // 提升 ANSI 无从谈起（项目会话的 meta 由 sessions.create 先行写入），
+    // 纯 kind 维类型段照常成立（IM/cluster 等不依赖 meta）。
+    let project_id = read_session_meta_full_cached(session_key).and_then(|m| m.project_id);
+    let Some(t) =
+        nemesis_path::session_kind::placement_type_segment(session_key, project_id.as_deref())
+    else {
+        return RecordRoot::GlobalFlat;
+    };
+    let ws = singleton().workspace();
+    // 绑 id（幂等；不物化目录）→ 写类型段 → 类型感知物化。三步分离的
+    // 原因见 [`session_home::assign_session_home_id`] 注记（避免先落空
+    // 扁平目录再落树内目录）。
+    let id = match crate::session_home::assign_session_home_id(&ws, session_key) {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!("[chat_log] 定形失败（id 绑定）：{session_key}: {e}");
+            return RecordRoot::GlobalFlat;
+        }
+    };
+    write_session_home_type(session_key, t);
+    if let Err(e) = crate::session_home::assign_session_home(&ws, session_key) {
+        tracing::warn!("[chat_log] 定形失败（目录物化）：{session_key}: {e}");
+        return RecordRoot::GlobalFlat;
+    }
+    // 分配链早前（sessions.create / admission 惰性分配在定形之前跑）可能
+    // 已物化过空扁平目录；typed 会话的记录面在树内，空壳摘除（remove_dir
+    // 只删空目录——若壳内有任何内容则证明不是空壳，静默跳过不误伤）。
+    // 扁平位显式 typed(None)（2026-11-30 实体 home 收口：实体函数已改指
+    // agents/agent/ 段——这里要摘的是**会话**空壳，绝不能误删实体段）。
+    let flat_home = nemesis_path::resolve_typed_agent_home_in_workspace(&ws, None, &id);
+    if flat_home != nemesis_path::resolve_typed_agent_home_in_workspace(&ws, Some(t), &id) {
+        let _ = std::fs::remove_dir(&flat_home);
+        if let Some(shell) = flat_home.parent() {
+            let _ = std::fs::remove_dir(shell);
+        }
+    }
+    RecordRoot::SessionHome(nemesis_path::resolve_typed_agent_home_in_workspace(
+        &ws,
+        Some(t),
+        &id,
+    ))
+}
+
+/// 写入 meta 类型段（定形专用；upsert RMW 同 [`write_session_home_agent`]）。
+/// 空串 = 摘除（fork 存量继承臂「源无类型段」用）。
+pub fn write_session_home_type(session_key: &str, home_type: &str) {
+    let t = home_type.trim();
+    upsert_meta(session_key, |m| {
+        m.home_type = if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        };
+    });
+}
+
+/// 绑定锚一次写入（id + 类型段；fork 复制链用——两字段一个 RMW 原子落，
+/// 避免「id 已写、类型未写」窗口里 jsonl 行被误派到 GlobalFlat）。
+pub fn write_session_home_anchor(session_key: &str, home_agent_id: &str, home_type: Option<&str>) {
+    upsert_meta(session_key, |m| {
+        m.home_agent_id = Some(home_agent_id.to_string());
+        m.home_type = home_type
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| t.to_string());
+    });
+}
+
+/// 遍历八类型根下的全部会话 home（读侧聚合扫描基座；`agents/{类型}/{id}/home/`）。
+/// read_dir 顺序是平台实现细节——消费方各自排序去重（与平面扫描器同纪律）。
+pub(crate) fn walk_session_homes(mut f: impl FnMut(&std::path::Path)) {
+    let agents_root = nemesis_path::resolve_agents_root_in_workspace(&singleton().workspace());
+    for seg in nemesis_path::session_kind::TYPE_SEGMENTS {
+        let type_root = agents_root.join(seg);
+        let Ok(entries) = fs::read_dir(&type_root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let home = entry.path().join(nemesis_path::HOME_SEGMENT);
+            if home.is_dir() {
+                f(&home);
+            }
+        }
+    }
+}
+
+// —— 会话 todo 文件 v3 双根寻址（批次 1；nemesis-path 平面公式之上的
+//    分派层——nemesis-path 不依赖本 crate，树内分派只能住这里）——
+
+/// v3 批次 1：会话 todo 文件**写位分派**（todowrite 单一入口）。typed 会话
+/// → `<home>/todo.json`（定形内联兜底，幂等）；存量/未定形 → 平面位
+/// `sessions/todo_{safe}.json`（nemesis-path 公式，字节不变）。
+pub fn session_todo_write_path(workspace: &std::path::Path, session_key: &str) -> PathBuf {
+    if session_key.is_empty() {
+        return nemesis_path::session_todo_file_in_workspace(workspace, session_key);
+    }
+    match ensure_record_shaping(session_key) {
+        RecordRoot::SessionHome(home) => home.join(home_files::TODO),
+        RecordRoot::GlobalFlat => {
+            nemesis_path::session_todo_file_in_workspace(workspace, session_key)
+        }
+    }
+}
+
+/// v3 批次 1：会话 todo 文件**读/删候选**（lenient 双根，拍板 4；零定形）。
+/// typed 锚齐全 → `[home/todo.json, 平面旧位]`；其余 → `[平面位]`。读侧
+/// `first_existing` 语义、删除级联全遍历语义共用一份候选（todo 单文件，
+/// 无族内派生位）。
+pub fn session_todo_candidates(workspace: &std::path::Path, session_key: &str) -> Vec<PathBuf> {
+    let flat = nemesis_path::session_todo_file_in_workspace(workspace, session_key);
+    if session_key.is_empty() {
+        return vec![flat];
+    }
+    match resolve_session_record_root(session_key) {
+        RecordRoot::SessionHome(home) => vec![home.join(home_files::TODO), flat],
+        RecordRoot::GlobalFlat => vec![flat],
+    }
 }
 
 /// Write pre-read chat_log rows under `new_key`, VERBATIM (2026-08-25 fork
@@ -1361,14 +1874,34 @@ pub fn delete_chat_log(session_key: &str) {
     // Windows 瞬时句柄（Defender/索引器）打败时 jsonl 残留，`sessions.list`
     // 扫 jsonl 会把「已删除」的会话复活。走 fsutil 韧性重试（NotFound 在
     // 重试原语内部已归一为成功），耗尽才 warn 留痕。
-    let path = log_path(session_key);
-    let _jsonl_removed = match nemesis_utils::fsutil::remove_file_retry(&path) {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::warn!("[chat_log] Failed to delete {}: {}", path.display(), e);
-            false
-        }
+    // 删除级联寻址走 lenient 候选（**零副作用不触发定形**——删除不得给
+    // fresh 会话物化树：log_path 的定形内联只属于写路径）。双根全清。
+    //
+    // v3 修复（2026-11-28 goal 族4/5 实测抓出，硬删树内残留三态）：
+    // 锚 meta（home_agent_id/home_type）是树内寻址的**真相源**——必须在
+    // 任何删除动作之前解析。此前 ledger/capture 臂排在 meta 删除之后，重读
+    // 锚已失效 → resolve 回落 GlobalFlat → 树内 ledger.jsonl / capture/ 漏删；
+    // 且 replay.jsonl / llm/ / boundary_objects/ 树内条目完全无删除臂。
+    // 软删链（trash）是整树进站（回收站 tree 形态），硬删对称语义 = 整树
+    // 回收——预解析的 typed 根（`agents/{type}/{id}`）在 meta 删除后整树
+    // 韧性删除，与软删链「树消失」的终态对齐。
+    let typed_root = match resolve_session_record_root(session_key) {
+        RecordRoot::SessionHome(home) => Some(home),
+        RecordRoot::GlobalFlat => None,
     };
+    let mut _jsonl_removed = false;
+    for path in record_read_candidates(
+        session_key,
+        home_files::CHAT_LOG,
+        &flat_log_path(session_key),
+    ) {
+        match nemesis_utils::fsutil::remove_file_retry(&path) {
+            Ok(()) => _jsonl_removed = true,
+            Err(e) => {
+                tracing::warn!("[chat_log] Failed to delete {}: {}", path.display(), e);
+            }
+        }
+    }
     // FTS 懒索引：jsonl 真删后摘除索引登记——同键重建会话的增量插入若仍
     // 按旧 DB 行推 seq，会插出与文件行号错位的幻影行。
     // 下划线前缀：唯一消费点在 history-search cfg 块内，feature 关掉的
@@ -1378,33 +1911,58 @@ pub fn delete_chat_log(session_key: &str) {
     if _jsonl_removed {
         crate::history_search::invalidate_session(session_key);
     }
-    let bpath = boundary_path(session_key);
-    if let Err(e) = nemesis_utils::fsutil::remove_file_retry(&bpath) {
-        tracing::warn!("[chat_log] Failed to delete {}: {}", bpath.display(), e);
-    }
-    let mpath = meta_path(session_key);
-    if let Err(e) = nemesis_utils::fsutil::remove_file_retry(&mpath) {
-        tracing::warn!("[chat_log] Failed to delete {}: {}", mpath.display(), e);
+    for bpath in record_read_candidates(
+        session_key,
+        home_files::BOUNDARY,
+        &flat_boundary_path(session_key),
+    ) {
+        if let Err(e) = nemesis_utils::fsutil::remove_file_retry(&bpath) {
+            tracing::warn!("[chat_log] Failed to delete {}: {}", bpath.display(), e);
+        }
     }
     // 审计账本（event_ledger）随会话落盘面级联删除——同键重建的会话（fork
     // 失败回退后键复用是已知形态：`{orig}__fork_{n}` 按现存 fork 数编号）
     // 不得继承前任的审计事件；普通会话删除同样受益（否则 ledger 孤儿滞留
-    // 到 30 天 TTL 才被清扫）。
-    let lpath = crate::event_ledger::ledger_path(session_key);
-    if let Err(e) = nemesis_utils::fsutil::remove_file_retry(&lpath) {
-        tracing::warn!(
-            "[chat_log] Failed to delete ledger {}: {}",
-            lpath.display(),
-            e
-        );
+    // 到 30 天 TTL 才被清扫）。双根候选删除（零定形副作用）。
+    // 时序：必须在 meta 删除之前（候选解析读锚）。
+    for lpath in crate::event_ledger::ledger_read_candidates(session_key) {
+        if let Err(e) = nemesis_utils::fsutil::remove_file_retry(&lpath) {
+            tracing::warn!(
+                "[chat_log] Failed to delete ledger {}: {}",
+                lpath.display(),
+                e
+            );
+        }
     }
     // 诊断捕获（capture）跟随删（2026-11-19 删除残留修复）：capture 目录
     // 是会话内容的副本（工具入参/回执全文），隐私清理语义下硬删必须同步
     // 清；失败降级交 capture 族 TTL 清扫兜底。
+    // 时序：必须在 meta 删除之前（capture_delete_candidates 读锚）。
     crate::capture_sink::remove_session_capture(
         &nemesis_path::default_path_manager().workspace(),
         session_key,
     );
+    let mpath = meta_path(session_key);
+    if let Err(e) = nemesis_utils::fsutil::remove_file_retry(&mpath) {
+        tracing::warn!("[chat_log] Failed to delete {}: {}", mpath.display(), e);
+    }
+    // 树内整树回收（v3 硬删对称软删整树进站）：typed 根
+    // `agents/{type}/{id}` 在锚解析成功时整目录韧性删除——覆盖 replay.jsonl /
+    // llm/ 报文面 / boundary_objects/ 大对象库 / wip.jsonl / session.json /
+    // todo.json 等树内记录面全集（软删链同域：tree 形态整树进站后终态 =
+    // id 目录消失）。锚缺席（存量平面会话）= 无树内位，跳过。
+    // home_id 已过 is_controlled_home_id（32-hex）+ home_type 白名单双校验
+    // （resolve_session_record_root 内），整删范围受控。
+    if let Some(home) = typed_root
+        && let Some(id_dir) = home.parent()
+        && let Err(e) = nemesis_utils::fsutil::remove_dir_all_retry(id_dir)
+    {
+        tracing::warn!(
+            "[chat_log] Failed to remove session tree {}: {}",
+            id_dir.display(),
+            e
+        );
+    }
     // L22（2026-11-03 snooze 排队）：第四件套——暂停期 pending 队列随会话
     // 删除级联清理（会话没了，重放无主；滞留会被 orphan sweep 无限重试）。
     delete_session_pending(session_key);
@@ -1953,11 +2511,24 @@ pub const SESSION_PENDING_CAP: usize = 64;
 /// 命名）。内容是 jsonl 行（每行一条序列化 `InboundMessage`），但**刻意
 /// 不用 `.jsonl` 后缀**——boundary sidecar 的先例：session_logs 目录按
 /// `*.jsonl` 扫描为会话，`.jsonl` 后缀会造出幻影会话条目。
+/// pending sidecar 路径（写侧分派 + 定形内联，同 [`log_path`]：typed →
+/// `home/chat_log.jsonl.pending`；存量/不分配档 → 全局平面 `{safe}.pending`）。
 pub(crate) fn pending_path(session_key: &str) -> PathBuf {
-    let safe_key = nemesis_utils::sanitize::sanitize_path_segment(session_key);
-    singleton()
-        .sessions_log_dir()
-        .join(format!("{}.pending", safe_key))
+    match ensure_record_shaping(session_key) {
+        RecordRoot::SessionHome(home) => home.join(home_files::PENDING),
+        RecordRoot::GlobalFlat => flat_pending_path(session_key),
+    }
+}
+
+/// pending 双读候选（读侧零副作用）：树内 `chat_log.jsonl.pending` →
+/// 全局平面 `{safe}.pending`。`.taking` 临时名由调用方按候选各派生
+/// （with_extension 语义逐候选一致）。
+fn pending_read_candidates(session_key: &str) -> Vec<PathBuf> {
+    record_read_candidates(
+        session_key,
+        home_files::PENDING,
+        &flat_pending_path(session_key),
+    )
 }
 
 /// 暂停期入站消息排队：整行 serde 序列化追加到 pending sidecar。返回排队
@@ -2005,44 +2576,53 @@ pub fn append_session_pending(
 /// 名单（BUG-20261112-119）——web 侧 drain_orphan_pending 每 10s 依它
 /// 补投，否则标记已摘的会话再无 take 机会（残留永久滞留）。
 pub fn take_session_pending(session_key: &str) -> Vec<nemesis_types::channel::InboundMessage> {
-    let path = pending_path(session_key);
-    let tmp = path.with_extension("taking");
-    let src = if tmp.exists() {
-        tmp.clone()
-    } else {
-        if !path.exists() {
-            return Vec::new();
-        }
-        if fs::rename(&path, &tmp).is_err() {
-            return Vec::new(); // 并发方已取走
-        }
-        tmp.clone()
-    };
-    let mut rows = Vec::new();
-    // 撕裂尾安全读（BUG-20261123-015）：pending take 同防线，坏尾行
-    // 走下方「行损坏跳过」分支。
-    match nemesis_utils::file::read_lossy_to_string(&src) {
-        Ok(data) => {
-            for l in data.lines() {
-                match serde_json::from_str::<nemesis_types::channel::InboundMessage>(l) {
-                    Ok(m) => rows.push(m),
-                    Err(e) => {
-                        tracing::warn!("[chat_log] pending 行损坏跳过 {}: {e}", src.display())
+    // lenient 双读 take（拍板 4）：按候选序逐根尝试收走（pending 文件只
+    // 会存在于其中一根——写入侧经分派单点落盘），`.taking` 残留同理逐根
+    // 优先收（BUG-20261112-119 纪律保持）。
+    for path in pending_read_candidates(session_key) {
+        let tmp = path.with_extension("taking");
+        let src = if tmp.exists() {
+            tmp.clone()
+        } else {
+            if !path.exists() {
+                continue;
+            }
+            if fs::rename(&path, &tmp).is_err() {
+                continue; // 并发方已取走
+            }
+            tmp.clone()
+        };
+        let mut rows = Vec::new();
+        // 撕裂尾安全读（BUG-20261123-015）：pending take 同防线，坏尾行
+        // 走下方「行损坏跳过」分支。
+        match nemesis_utils::file::read_lossy_to_string(&src) {
+            Ok(data) => {
+                for l in data.lines() {
+                    match serde_json::from_str::<nemesis_types::channel::InboundMessage>(l) {
+                        Ok(m) => rows.push(m),
+                        Err(e) => {
+                            tracing::warn!("[chat_log] pending 行损坏跳过 {}: {e}", src.display())
+                        }
                     }
                 }
             }
+            Err(e) => tracing::warn!("[chat_log] pending 读取失败 {}: {e}", src.display()),
         }
-        Err(e) => tracing::warn!("[chat_log] pending 读取失败 {}: {e}", src.display()),
+        if let Err(e) = fs::remove_file(&src) {
+            tracing::warn!("[chat_log] pending 删除失败 {}: {e}", src.display());
+        }
+        return rows;
     }
-    if let Err(e) = fs::remove_file(&src) {
-        tracing::warn!("[chat_log] pending 删除失败 {}: {e}", src.display());
-    }
-    rows
+    Vec::new()
 }
 
 /// 当前 pending 条数（列表投影/测试用）。读不到文件 = 0。
 pub fn session_pending_count(session_key: &str) -> usize {
-    let path = pending_path(session_key);
+    // lenient 双读：取首个存在候选（写入侧分派单点保证 pending 只在
+    // 一根在场——存量判定闸保证 typed 会话不可能另有平面残留）。
+    let Some(path) = first_existing_file(&pending_read_candidates(session_key)) else {
+        return 0;
+    };
     // 撕裂尾安全读（BUG-20261123-015）：坏尾行不毒化计数；且计数口径 =
     // 可投递消息数（与 take_session_pending 同 parse 闸）——撕裂残行
     // parse 失败不计入，徽标显示与 CAP 闸不虚报。
@@ -2066,7 +2646,20 @@ pub fn session_pending_count(session_key: &str) -> usize {
 /// 则滞留兜底（web drain_orphan_pending，每 10s）对这种残留失明——唤醒
 /// 流程（snooze 标记已摘）与兜底扫描都没有下一个 take，注释假设的
 /// 「下一次 take 优先收走它」永远不会发生，暂停期排队消息静默永久滞留。
+///
+/// v3 批次 1 读侧聚合：全局平面位 + 八类型根 home 树内固定名双源并扫
+/// （树内 `.taking` 形态 = `with_extension` 变体 `chat_log.jsonl.taking`，
+/// 与平面位 `{safe}.taking` 命名机制不同——写侧机制决定）。
 pub fn pending_sessions() -> Vec<String> {
+    let mut out = pending_sessions_flat();
+    out.extend(pending_sessions_in_homes());
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 全局平面位 pending 扫描（原 [`pending_sessions`] 主体）。
+fn pending_sessions_flat() -> Vec<String> {
     let dir = singleton().sessions_log_dir();
     let Ok(entries) = fs::read_dir(&dir) else {
         return Vec::new();
@@ -2086,36 +2679,81 @@ pub fn pending_sessions() -> Vec<String> {
         {
             continue;
         }
-        // 撕裂尾安全读（BUG-20261123-015）：只取首行也整读——坏尾行
-        // 不让首行 session_key 还原陪葬。
-        let Ok(data) = nemesis_utils::file::read_lossy_to_string(&path) else {
-            continue;
-        };
-        let Some(first) = data.lines().next() else {
-            continue; // 空文件
-        };
-        match serde_json::from_str::<nemesis_types::channel::InboundMessage>(first) {
-            Ok(m) => out.push(m.session_key),
-            Err(e) => tracing::warn!("[chat_log] pending 首行损坏 {}: {e}", path.display()),
+        if let Some(k) = sidecar_first_line_session_key(&path) {
+            out.push(k);
         }
     }
-    out.sort();
-    out.dedup();
+    out
+}
+
+/// home 树内 pending 扫描（批次 1 读侧聚合）。
+fn pending_sessions_in_homes() -> Vec<String> {
+    let names = [
+        home_files::PENDING.to_string(),
+        // take_session_pending 的 `.taking` 临时名（with_extension 变体）。
+        "chat_log.jsonl.taking".to_string(),
+    ];
+    sidecar_sessions_in_homes(&names)
+}
+
+/// 侧车首行会话键还原（撕裂尾安全读 BUG-20261123-015：只取首行也整读
+/// ——坏尾行不让首行 session_key 还原陪葬；行格式统一带 `session_key`
+/// 字段——InboundMessage 自带 / PersistedNotice 包络，按 Value 抠键）。
+fn sidecar_first_line_session_key(path: &std::path::Path) -> Option<String> {
+    let Ok(data) = nemesis_utils::file::read_lossy_to_string(path) else {
+        return None;
+    };
+    let Some(first) = data.lines().find(|l| !l.trim().is_empty()) else {
+        return None; // 空文件
+    };
+    match serde_json::from_str::<serde_json::Value>(first) {
+        Ok(v) => v
+            .get("session_key")
+            .and_then(|s| s.as_str())
+            .filter(|k| !k.is_empty())
+            .map(|k| k.to_string()),
+        Err(e) => {
+            tracing::warn!("[chat_log] 侧车首行损坏 {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// home 树内侧车扫描内核（批次 1 读侧聚合）：遍历八类型根全部 home，
+/// 文件名精确命中 `names` 的侧车文件逐一还原首行会话键。
+fn sidecar_sessions_in_homes(names: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    walk_session_homes(|home| {
+        let Ok(entries) = fs::read_dir(home) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match path.file_name().and_then(|s| s.to_str()) {
+                Some(name) if names.iter().any(|n| name == n) => {}
+                _ => continue,
+            }
+            if let Some(k) = sidecar_first_line_session_key(&path) {
+                out.push(k);
+            }
+        }
+    });
     out
 }
 
 /// 删除 pending sidecar（含 `.taking` 临时名残留）。会话删除级联清理；
-/// 无文件时 no-op。
+/// 无文件时 no-op。双根全删（删除级联必须彻底：typed 与平面位都不留）。
 pub(crate) fn delete_session_pending(session_key: &str) {
-    let path = pending_path(session_key);
-    if let Err(e) = nemesis_utils::fsutil::remove_file_retry(&path) {
-        tracing::warn!("[chat_log] Failed to delete {}: {}", path.display(), e);
-    }
-    let tmp = path.with_extension("taking");
-    if tmp.exists()
-        && let Err(e) = nemesis_utils::fsutil::remove_file_retry(&tmp)
-    {
-        tracing::warn!("[chat_log] Failed to delete {}: {}", tmp.display(), e);
+    for path in pending_read_candidates(session_key) {
+        if let Err(e) = nemesis_utils::fsutil::remove_file_retry(&path) {
+            tracing::warn!("[chat_log] Failed to delete {}: {}", path.display(), e);
+        }
+        let tmp = path.with_extension("taking");
+        if tmp.exists()
+            && let Err(e) = nemesis_utils::fsutil::remove_file_retry(&tmp)
+        {
+            tracing::warn!("[chat_log] Failed to delete {}: {}", tmp.display(), e);
+        }
     }
 }
 
@@ -2133,20 +2771,21 @@ pub(crate) fn delete_session_pending(session_key: &str) {
 //     [`take_session_pending`] 的 `.taking` 崩溃残留臂同型。
 // ---------------------------------------------------------------------------
 
-/// busy 指令队列侧车路径（`{safe_key}.iqueue`）。
+/// busy 指令队列侧车路径（写侧分派 + 定形内联：typed →
+/// `home/chat_log.jsonl.iqueue`；存量/不分配档 → 全局平面 `{safe}.iqueue`）。
 pub(crate) fn instruction_queue_path(session_key: &str) -> PathBuf {
-    let safe_key = nemesis_utils::sanitize::sanitize_path_segment(session_key);
-    singleton()
-        .sessions_log_dir()
-        .join(format!("{}.iqueue", safe_key))
+    match ensure_record_shaping(session_key) {
+        RecordRoot::SessionHome(home) => home.join(home_files::IQUEUE),
+        RecordRoot::GlobalFlat => flat_iqueue_path(session_key),
+    }
 }
 
-/// 通告 stash 侧车路径（`{safe_key}.notices`）。
+/// 通告 stash 侧车路径（写侧分派 + 定形内联，同上）。
 pub(crate) fn notices_stash_path(session_key: &str) -> PathBuf {
-    let safe_key = nemesis_utils::sanitize::sanitize_path_segment(session_key);
-    singleton()
-        .sessions_log_dir()
-        .join(format!("{}.notices", safe_key))
+    match ensure_record_shaping(session_key) {
+        RecordRoot::SessionHome(home) => home.join(home_files::NOTICES),
+        RecordRoot::GlobalFlat => flat_notices_path(session_key),
+    }
 }
 
 /// 镜像写通用内核：内容写 `{path}.mirror.tmp` 后 rename 覆盖目标（同目录
@@ -2322,22 +2961,36 @@ pub fn restore_notice_stash(session_key: &str, entries: &[crate::inbox::Persiste
 /// rename 后删除前终止的窗口，与 [`pending_sessions`] 同纪律）。输出按
 /// 键排序去重。删除级联（会话删除）不认领：会话已删的残留由 sweeper
 /// 的「会话已删 = 作废」臂收敛（与 drain_orphan_pending 同型）。
+/// v3 批次 1：双源并扫（全局平面 + home 树内固定名）。
 pub fn instruction_queue_sessions() -> Vec<String> {
-    sidecar_sessions(&["iqueue", "taking"], "iqueue")
+    let mut out = sidecar_sessions(&["iqueue", "taking"], "iqueue");
+    out.extend(sidecar_sessions_in_homes(&[
+        home_files::IQUEUE.to_string(),
+        format!("{}.taking", home_files::IQUEUE),
+    ]));
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// 列出全部有通告 stash 侧车残留的会话键（含崩溃残留，同上）。
 pub fn notice_stash_sessions() -> Vec<String> {
-    sidecar_sessions(&["notices", "taking"], "notices")
+    let mut out = sidecar_sessions(&["notices", "taking"], "notices");
+    out.extend(sidecar_sessions_in_homes(&[
+        home_files::NOTICES.to_string(),
+        format!("{}.taking", home_files::NOTICES),
+    ]));
+    out.sort();
+    out.dedup();
+    out
 }
 
-/// 侧车会话键扫描内核：sessions_log_dir 里枚举指定扩展名 + `.taking`
-/// 残留（文件名形如 `{stem}.{sidecar}.taking` 或 `{stem}.taking`——后者
-/// 无法区分归属（pending/iqueue/notices 三族共用 `.taking` 后缀），按
-/// `own` 扩展名的 stem 端序优先识别：只认 `{stem}.{own}.taking` 形态，
-/// 裸 `.taking` 归 pending 扫描器所有）。首行解析还原真实会话键：指令
-/// 队列行 = InboundMessage 自带 session_key；通告 stash 行 =
-/// PersistedNotice.session_key。
+/// 侧车会话键扫描内核（全局平面位）：sessions_log_dir 里枚举指定扩展名 +
+/// `.taking` 残留（文件名形如 `{stem}.{sidecar}.taking` 或 `{stem}.taking`
+/// ——后者无法区分归属（pending/iqueue/notices 三族共用 `.taking` 后缀），
+/// 按 `own` 扩展名的 stem 端序优先识别：只认 `{stem}.{own}.taking` 形态，
+/// 裸 `.taking` 归 pending 扫描器所有）。首行解析还原真实会话键（树内
+/// 双源扫描见 [`sidecar_sessions_in_homes`]）。
 fn sidecar_sessions(exts: &[&str], own: &str) -> Vec<String> {
     let dir = singleton().sessions_log_dir();
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -2357,27 +3010,8 @@ fn sidecar_sessions(exts: &[&str], own: &str) -> Vec<String> {
         if !matched {
             continue;
         }
-        // 撕裂尾安全读（BUG-20261123-015）：A3 族扫描器首非空行同防线。
-        let Ok(data) = nemesis_utils::file::read_lossy_to_string(&path) else {
-            continue;
-        };
-        let Some(first) = data.lines().find(|l| !l.trim().is_empty()) else {
-            continue; // 空文件
-        };
-        // 两族行格式都带 session_key 字段（InboundMessage 自带 /
-        // PersistedNotice 包络），统一按 serde_json Value 抠键——避免为
-        // 扫描器引入两套完整反序列化。
-        match serde_json::from_str::<serde_json::Value>(first) {
-            Ok(v) => {
-                if let Some(k) = v
-                    .get("session_key")
-                    .and_then(|s| s.as_str())
-                    .filter(|k| !k.is_empty())
-                {
-                    out.push(k.to_string());
-                }
-            }
-            Err(e) => tracing::warn!("[chat_log] 侧车首行损坏 {}: {e}", path.display()),
+        if let Some(k) = sidecar_first_line_session_key(&path) {
+            out.push(k);
         }
     }
     out.sort();
@@ -2624,6 +3258,16 @@ pub struct SessionMeta {
     /// 系（单一解析点）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_agent_id: Option<String>,
+    /// v3 全体会话目录类型段（2026-11-28 计划批次 0）：会话 home 的类型段
+    /// （`agents/{类型}/{id}/home`，值域 =
+    /// `nemesis_path::session_kind::TYPE_SEGMENTS` 八值）。定形纪律：只在
+    /// 记录面首次物化时随分配写入（写侧接线在批次 1/2）——惰性分配对已有
+    /// 平面 jsonl 的存量会话只补资产 home、**不写本字段**（写了 = 违反拍板
+    /// 4 存量原地；同时是自决新①「存量标记」的判据来源）。None = 存量
+    /// 绑定（扁平位）或未绑定——记录面维持全局平面旧位置。读侧白名单
+    /// 过滤（`nemesis_path::session_kind::is_valid_type_segment`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_type: Option<String>,
 }
 
 /// L14（2026-11-01）：会话执行统计（session sidecar meta 的 `stats` 字段）。
@@ -2742,7 +3386,7 @@ mod continuation_gate_tests;
 // I3 (U9): boundary events (round-5 fix: sidecar file)
 // ---------------------------------------------------------------------------
 
-/// Resolve the boundary-events SIDECAR path (`logs/boundary/<safe_key>.jsonl`).
+/// Resolve the boundary-events SIDECAR path.
 ///
 /// Round-5 review fix: boundary events used to be interleaved into the
 /// message jsonl — which skewed `read_chat_log` pagination counts (total
@@ -2754,11 +3398,15 @@ mod continuation_gate_tests;
 /// A separate file fixes all of them at the storage layer. Deliberately NOT
 /// inside `session_logs/`: that dir is scanned for `*.jsonl` as sessions —
 /// a sidecar there would appear as a phantom session.
+///
+/// v3 批次 1：写侧分派 + 定形内联（同 [`log_path`]）。typed 会话 →
+/// `home/boundary.jsonl`（树内固定名）；存量/不分配档 → 全局平面旧位
+/// `logs/boundary/{safe}.jsonl`。
 pub(crate) fn boundary_path(session_key: &str) -> PathBuf {
-    let safe_key = nemesis_utils::sanitize::sanitize_path_segment(session_key);
-    singleton()
-        .boundary_events_dir()
-        .join(format!("{}.jsonl", safe_key))
+    match ensure_record_shaping(session_key) {
+        RecordRoot::SessionHome(home) => home.join(home_files::BOUNDARY),
+        RecordRoot::GlobalFlat => flat_boundary_path(session_key),
+    }
 }
 
 /// Append a turn/step boundary event to the session's boundary sidecar.

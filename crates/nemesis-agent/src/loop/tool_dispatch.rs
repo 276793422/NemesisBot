@@ -326,6 +326,35 @@ impl AgentLoop {
         }
     }
 
+    /// （审计链源序闸）三件套：批内注册 / dispatch 侧查取 / 批尾摘除。
+    /// 语义与生命周期见 `batch_pipeline_gates` 字段文档 +
+    /// `precompute_parallel_batch`（注册/摘除点）与 dispatch impl
+    /// `batch_gate_slot`（消费点）。
+    pub(crate) fn register_batch_pipeline_gate(
+        &self,
+        batch_id: &str,
+    ) -> std::sync::Arc<tokio::sync::Semaphore> {
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        self.batch_pipeline_gates
+            .lock()
+            .insert(batch_id.to_string(), gate.clone());
+        gate
+    }
+
+    /// 查取仅在 dispatch impl 安全段消费（cfg security）——非安全构建
+    /// 缺席（register/remove 供 precompute 无条件生命周期配对，恒在）。
+    #[cfg(feature = "security")]
+    pub(crate) fn batch_pipeline_gate(
+        &self,
+        batch_id: &str,
+    ) -> Option<std::sync::Arc<tokio::sync::Semaphore>> {
+        self.batch_pipeline_gates.lock().get(batch_id).cloned()
+    }
+
+    pub(crate) fn remove_batch_pipeline_gate(&self, batch_id: &str) {
+        self.batch_pipeline_gates.lock().remove(batch_id);
+    }
+
     /// Execute a single tool call at the top-level depth (0).
     ///
     /// thin wrapper: external callers (hooks/cc_hooks/loop tests, any
@@ -1096,6 +1125,33 @@ impl AgentLoop {
         let mut approval_ref: Option<String> = None;
         #[cfg(not(feature = "security"))]
         let approval_ref: Option<String> = None;
+        // （审计链源序闸，roadmap risk 3 回归修复 2026-11-28）：并行批内各
+        // 调用的安全管线经 spawn_blocking 并发执行（2026-11-05 审批 ask 防
+        // worker 饥饿改造引入），管线尾部的审计链落账顺序 = 阻塞线程调度序
+        // ≠ 模型源序——「审计链事件顺序 = 模型源序」硬约束被静默破坏（e2e
+        // v_batch v3 抓出，注释承诺与实现不符）。修复 = 每批一把 1-permit
+        // FIFO 闸（tokio Semaphore 公平出票，join_all 建 futures 按源序首次
+        // poll → 排队序 = 源序），本调用在安全段（limits/管线/guardian/
+        // pre-hooks/凭据闸——全部审计落账位）持闸通过，链式闭包捕获
+        // permit、在真实执行（慢速并发段）前显式放行——审计恢复源序，并发
+        // 墙钟不受影响。ask 仍在 spawn_blocking（不占 worker）、estop
+        // select 中断面不变（外层 biased select 中断 join 时 permit 随
+        // future drop）。UX 代价（诚实记录）：批内审批卡改为渐次出现
+        // （respond_batch 只裁已建卡成员）——ask 型并行批（spawn 族，罕见）
+        // 从「一张合并卡一次裁决」退化为逐卡裁决；只读批（常态）零感知。
+        // 早退放行矩阵：安全段内任一 early-return（deny/guardian/hooks 阻断）
+        // slot 本地绑定随 return drop；闭包体内早退（凭据拒绝等）permit 留
+        // 槽至 dispatch 收尾闭包 Arc drop（毫秒级尾随，非死锁）。串行路径
+        // （batch_id=None）/ 非安全构建：slot 恒空闸，字节不变。
+        #[cfg(feature = "security")]
+        let batch_gate_slot: std::sync::Arc<
+            std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+        > = match batch_id.and_then(|b| self.batch_pipeline_gate(b)) {
+            Some(gate) => {
+                std::sync::Arc::new(std::sync::Mutex::new(gate.acquire_owned().await.ok()))
+            }
+            None => std::sync::Arc::new(std::sync::Mutex::new(None)),
+        };
         #[cfg(feature = "security")]
         {
             if let Some(ref security) = self.security.security_plugin {
@@ -1619,6 +1675,10 @@ impl AgentLoop {
                 // 构建不捕获（悬空 clone = unused warning，nightly 全量红）。
                 #[cfg(feature = "security")]
                 let batch_id = batch_id.clone();
+                // （审计链源序闸）闸 permit 槽随闭包下行：安全段已持闸，
+                // 真实执行前在闭包体内显式放行（见下方 take 点）。
+                #[cfg(feature = "security")]
+                let batch_gate_slot = batch_gate_slot.clone();
                 Box::pin(async move {
                     let tool_opt = tools.get(&call.name).cloned();
                     let tool_was_registered = tool_opt.is_some();
@@ -2128,6 +2188,15 @@ impl AgentLoop {
                                 c.secrets = std::sync::Arc::new(session_secrets.clone());
                                 std::sync::Arc::new(c)
                             };
+                            // （审计链源序闸）放行：审计落账位（管线尾层 +
+                            // 凭据闸）已全部走完，从这里起是慢速执行并发段
+                            // ——take 掉 permit 让批内兄弟调用的安全段进闸
+                            //（并发墙钟不受影响）。take 后本槽恒 None（闭包
+                            // 理论多调形态下重复放行为幂等 no-op）。
+                            #[cfg(feature = "security")]
+                            if let Ok(mut slot) = batch_gate_slot.lock() {
+                                drop(slot.take());
+                            }
                             // 工具 panic 隔离。
                             // 工具在 agent loop task 内联执行，release
                             // panic=unwind 下任一工具 panic 会沿 unwind 炸掉整
@@ -2702,7 +2771,8 @@ impl AgentLoop {
     pub(crate) fn plan_products_dir_for(&self, session_key: &str) -> Option<std::path::PathBuf> {
         let root = self.session_homes_root();
         if let Some(home) = crate::session_home::resolve_session_home(&root, session_key) {
-            return Some(home.join("plans"));
+            // home_files::PLANS = "plans"（v3 树内固定名模板单一真相源）。
+            return Some(home.join(crate::chat_log::home_files::PLANS));
         }
         self.plan_products_dir()
     }

@@ -255,6 +255,11 @@ mod sessions_l22_tests;
 #[cfg(test)]
 mod sessions_list_order_tests;
 
+// v3 批次 3（B8）：sessions.llm_logs 报文直读——轮清单/轮详情/封顶
+// 截断/穿越拒绝/未绑定键空清单。
+#[cfg(test)]
+mod sessions_llm_logs_tests;
+
 // projects WSAPI 全命令臂（含未装配诚实报错）+
 // resolve_session_loop 两分支 + 项目根切换。
 #[cfg(test)]

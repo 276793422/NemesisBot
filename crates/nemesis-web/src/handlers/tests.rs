@@ -1426,6 +1426,80 @@ async fn test_logs_request_detail_not_found() {
     assert!(result.unwrap_err().contains("not found"));
 }
 
+// v3 批次 3（B6）读侧跟进回归锁：安全网报文住在 `_no_session/` 二级
+// （写侧 observer 路由单点落位），requests 列表必须把它并入全局流
+// （id 以 `_no_session/{name}` 前缀编码），此前只扫一级 = 安全网报文
+// 对 Logs 页失明。
+#[tokio::test]
+async fn test_logs_requests_includes_no_session_safety_net() {
+    let handler = logs::LogsHandler;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    let log_dir = ws.join("logs/request_logs");
+    let no_session = log_dir.join("_no_session");
+    std::fs::create_dir_all(&no_session).unwrap();
+
+    // 一级 1 条（旧平面根）+ 安全网二级 2 条（含 _aux 杂务形态）。
+    write_request_log_dir(&log_dir, "2026-01-01_09-00-00_flat", "glm-4.7", "flat");
+    write_request_log_dir(
+        &no_session,
+        "2026-01-01_11-00-00_9ab",
+        "glm-4.6",
+        "ns newest",
+    );
+    write_request_log_dir(&no_session, "2026-01-01_10-00-00_3cd_aux", "glm-4.7", "aux");
+
+    let ctx = make_ctx(&dir);
+    let result = handler
+        .handle_cmd("requests", None, &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["total"], 3);
+    let page = result["entries"].as_array().unwrap();
+    assert_eq!(page.len(), 3);
+    // 统一「最近优先」：安全网最新条目居首，id 带固定前缀编码。
+    assert_eq!(page[0]["id"], "_no_session/2026-01-01_11-00-00_9ab");
+    assert_eq!(page[1]["id"], "_no_session/2026-01-01_10-00-00_3cd_aux");
+    assert_eq!(page[1]["isAux"], true);
+    assert_eq!(page[2]["id"], "2026-01-01_09-00-00_flat");
+    assert_eq!(page[2]["isAux"], false);
+    // 列表条目内容正常聚合（firstMessage 来自安全网目录文件）。
+    assert_eq!(page[0]["firstMessage"], "ns newest");
+}
+
+#[tokio::test]
+async fn test_logs_request_detail_no_session_roundtrip() {
+    let handler = logs::LogsHandler;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    let log_dir = ws.join("logs/request_logs");
+    let no_session = log_dir.join("_no_session");
+    std::fs::create_dir_all(&no_session).unwrap();
+
+    let name = "2026-01-01_12-00-00_def";
+    write_request_log_dir(&no_session, name, "glm-4.6", "safety net turn");
+
+    let ctx = make_ctx(&dir);
+    // 列表回传的前缀 id 原样 round-trip。
+    let data = serde_json::json!({ "id": format!("_no_session/{name}") });
+    let result = handler
+        .handle_cmd("request_detail", Some(data), &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["id"], format!("_no_session/{name}"));
+    assert_eq!(result["model"], "glm-4.6");
+    let iters = result["iterations"].as_array().unwrap();
+    assert_eq!(iters.len(), 1);
+
+    // 前缀下带穿越段的 id 诚实 not found（name 段消毒塌段）。
+    let data = serde_json::json!({ "id": "_no_session/../../escape" });
+    let result = handler.handle_cmd("request_detail", Some(data), &ctx).await;
+    assert!(result.is_err());
+    assert!(result.unwrap_err().contains("not found"));
+}
+
 // Agent handler tests
 
 #[tokio::test]

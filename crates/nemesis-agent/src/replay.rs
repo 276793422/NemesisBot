@@ -162,15 +162,58 @@ pub struct RequestProjectionRecord {
     pub tools_sha256: Option<String>,
 }
 
-/// Resolve the replay-ledger sidecar path. Lives in the boundary-events dir
-/// (`logs/boundary/`) with a `.replay.jsonl` suffix so it never collides with
-/// the flat `<key>.jsonl` boundary-event file (which carries no bodies).
+/// Resolve the replay-ledger sidecar path. Flat form lives in the
+/// boundary-events dir (`logs/boundary/`) with a `.replay.jsonl` suffix so it
+/// never collides with the flat `<key>.jsonl` boundary-event file (which
+/// carries no bodies).
+///
+/// v3 批次 1：写侧分派 + 定形内联（同 [`crate::chat_log::log_path`]）。
+/// typed 会话 → `home/replay.jsonl`（树内固定名，模板定名）；存量/不分配
+/// 档 → 全局平面旧位 `{safe}.replay.jsonl`。
 fn replay_ledger_path(session_key: &str) -> PathBuf {
-    // SAN-01/SAN-05：与 chat_log 落盘同源的白名单消毒。
+    // SAN-01/SAN-05：与 chat_log 落盘同源的白名单消毒（平面臂）。
+    match crate::chat_log::ensure_record_shaping(session_key) {
+        crate::chat_log::RecordRoot::SessionHome(home) => {
+            home.join(crate::chat_log::home_files::REPLAY)
+        }
+        crate::chat_log::RecordRoot::GlobalFlat => flat_replay_ledger_path(session_key),
+    }
+}
+
+/// 全局平面旧位公式（[`replay_ledger_path`] 的 GlobalFlat 臂）。
+fn flat_replay_ledger_path(session_key: &str) -> PathBuf {
     let safe_key = nemesis_utils::sanitize::sanitize_path_segment(session_key);
     default_path_manager()
         .boundary_events_dir()
         .join(format!("{}.replay.jsonl", safe_key))
+}
+
+/// replay 台账 lenient 双读候选（拍板 4；读侧零副作用不触发定形）：
+/// typed 锚齐全 = `[home/replay.jsonl, 平面 {safe}.replay.jsonl]`。
+fn replay_ledger_read_candidates(session_key: &str) -> Vec<PathBuf> {
+    crate::chat_log::record_read_candidates(
+        session_key,
+        crate::chat_log::home_files::REPLAY,
+        &flat_replay_ledger_path(session_key),
+    )
+}
+
+/// objects 快照库目录派生（单一真相源）：typed 台账（树内固定名
+/// `replay.jsonl`）→ 兄弟目录 `boundary_objects`（模板定名）；全局平面
+/// 台账 → 兄弟目录 `objects`（既有布局，字节零迁移）。写侧与读侧共用本
+/// 派生，永不漂移。
+fn objects_dir_for(ledger: &std::path::Path) -> std::path::PathBuf {
+    let name = if ledger.file_name().and_then(|n| n.to_str())
+        == Some(crate::chat_log::home_files::REPLAY)
+    {
+        crate::chat_log::home_files::BOUNDARY_OBJECTS
+    } else {
+        "objects"
+    };
+    ledger
+        .parent()
+        .map(|p| p.join(name))
+        .unwrap_or_else(|| ledger.to_path_buf())
 }
 
 // ---------------------------------------------------------------------------
@@ -186,15 +229,17 @@ fn sha256_hex(content: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Store one snapshot object under `<boundary_dir>/objects/<kind>/<hash>.<ext>`
+/// Store one snapshot object under `<objects_dir>/<kind>/<hash>.<ext>`
 /// (content-addressed, idempotent: present → skip; absent → tmp + rename so a
 /// concurrent same-content writer races harmlessly). Best-effort: failures
 /// warn and never touch the request path — the hash is recorded in the ledger
 /// either way (it is the fact of what was sent; a missing object degrades
 /// honestly in rebuild). `hash` must be the digest of `content` — the caller
-/// computes it, this function trusts it only for naming.
-fn store_object(boundary_dir: &std::path::Path, kind: &str, content: &str, hash: &str, ext: &str) {
-    let dir = boundary_dir.join("objects").join(kind);
+/// computes it, this function trusts it only for naming. `objects_dir` 由
+/// [`objects_dir_for`] 派生（typed → home/boundary_objects；平面 → logs/
+/// boundary/objects）。
+fn store_object(objects_dir: &std::path::Path, kind: &str, content: &str, hash: &str, ext: &str) {
+    let dir = objects_dir.join(kind);
     let path = dir.join(format!("{}.{}", hash, ext));
     if path.exists() {
         return;
@@ -222,11 +267,12 @@ fn store_object(boundary_dir: &std::path::Path, kind: &str, content: &str, hash:
 
 /// snapshot the system prompt actually sent this round into the
 /// content-addressed store; returns its sha256 hex (recorded in the ledger
-/// regardless of whether the object landed).
-pub fn snapshot_system_prompt(content: &str) -> String {
+/// regardless of whether the object landed). v3 批次 1：对象库随会话分派
+/// （typed → home/boundary_objects；写侧经台账路径定形内联）。
+pub fn snapshot_system_prompt(session_key: &str, content: &str) -> String {
     let hash = sha256_hex(content);
     store_object(
-        &default_path_manager().boundary_events_dir(),
+        &objects_dir_for(&replay_ledger_path(session_key)),
         "system_prompt",
         content,
         &hash,
@@ -239,11 +285,14 @@ pub fn snapshot_system_prompt(content: &str) -> String {
 /// `serde_json::to_string` of the tier-filtered, name-sorted array —
 /// deterministic derivation, same def set ⇒ same hash). Serialization
 /// failure → None (defensive; the request itself is unaffected).
-pub fn snapshot_tool_defs(defs: &[crate::types::ToolDefinition]) -> Option<String> {
+pub fn snapshot_tool_defs(
+    session_key: &str,
+    defs: &[crate::types::ToolDefinition],
+) -> Option<String> {
     let json = serde_json::to_string(defs).ok()?;
     let hash = sha256_hex(&json);
     store_object(
-        &default_path_manager().boundary_events_dir(),
+        &objects_dir_for(&replay_ledger_path(session_key)),
         "tool_defs",
         &json,
         &hash,
@@ -252,14 +301,14 @@ pub fn snapshot_tool_defs(defs: &[crate::types::ToolDefinition]) -> Option<Strin
     Some(hash)
 }
 
-/// Load one snapshot object by hash. The store tree is derived from the
-/// EXPLICIT ledger path's parent (the boundary dir) so the dashboard
-/// workspace form stays self-consistent. Rejects non-canonical hashes
-/// (hex-only, 64 chars) — the name comes from the ledger file, which is
-/// data, and this closes the path-traversal door before the integrity
-/// check ever runs.
+/// Load one snapshot object by hash from the EXPLICIT objects dir (derived
+/// by the caller via the same rule as [`objects_dir_for`] — for
+/// session-key flows prefer the session-key rebuild wrappers). Rejects
+/// non-canonical hashes (hex-only, 64 chars) — the name comes from the
+/// ledger file, which is data, and this closes the path-traversal door
+/// before the integrity check ever runs.
 pub(crate) fn load_object_by_hash(
-    ledger_parent: &std::path::Path,
+    objects_dir: &std::path::Path,
     kind: &str,
     hash: &str,
     ext: &str,
@@ -267,10 +316,7 @@ pub(crate) fn load_object_by_hash(
     if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let path = ledger_parent
-        .join("objects")
-        .join(kind)
-        .join(format!("{}.{}", hash, ext));
+    let path = objects_dir.join(kind).join(format!("{}.{}", hash, ext));
     fs::read_to_string(path).ok()
 }
 
@@ -299,9 +345,15 @@ pub fn append_projection_record(rec: &RequestProjectionRecord) {
 }
 
 /// Load all projection records for a session, oldest first. Missing file →
-/// empty vec (caller treats as `NoLedger`).
+/// empty vec (caller treats as `NoLedger`). v3 批次 1：lenient 双读（树内
+/// 固定名 → 全局平面旧位；两查取首个存在者）。
 pub fn load_projection_records(session_key: &str) -> Vec<RequestProjectionRecord> {
-    load_projection_records_from(&replay_ledger_path(session_key))
+    for path in replay_ledger_read_candidates(session_key) {
+        if path.is_file() {
+            return load_projection_records_from(&path);
+        }
+    }
+    Vec::new()
 }
 
 /// Core loader for an EXPLICIT ledger path. `load_projection_records` is the
@@ -362,7 +414,13 @@ pub fn rebuild_request_messages(
     session_key: &str,
     round: usize,
 ) -> Result<RebuildOutcome, String> {
-    rebuild_request_messages_in(store, &replay_ledger_path(session_key), round, None)
+    // lenient 双读：取首个存在台账候选（写侧分派单点保证只在一根在场）。
+    for path in replay_ledger_read_candidates(session_key) {
+        if path.is_file() {
+            return rebuild_request_messages_in(store, &path, round, None);
+        }
+    }
+    rebuild_request_messages_in(store, &flat_replay_ledger_path(session_key), round, None)
 }
 
 /// Core rebuild for an EXPLICIT ledger path (dashboard logs handler; see
@@ -486,9 +544,13 @@ pub fn rebuild_request_messages_in(
     // only when the object is present AND its integrity checks out (sha256
     // matches the ledger hash); otherwise keep the store-derived view —
     // honest degrade, never fabricate.
-    if let Some(boundary_dir) = ledger_path.parent()
-        && let Some(hash) = rec.system_prompt_sha256.as_deref()
-        && let Some(snapshot) = load_object_by_hash(boundary_dir, "system_prompt", hash, "txt")
+    // v3 修复（批次 1 回归锁 l24_rebuild 实证）：objects_dir_for 的入参是
+    // **台账路径**（内部自派生 parent + 兄弟名）——此前喂 parent 造出双重
+    // parent（logs/objects ≠ logs/boundary/objects），快照永不命中、恒走
+    // store 视图降级。
+    let objects_dir = objects_dir_for(ledger_path);
+    if let Some(hash) = rec.system_prompt_sha256.as_deref()
+        && let Some(snapshot) = load_object_by_hash(&objects_dir, "system_prompt", hash, "txt")
     {
         if sha256_hex(&snapshot) == hash {
             if view.first().is_some_and(|m| m.role == "system") {
@@ -669,14 +731,15 @@ pub fn verify_session_round(
     round: usize,
     recorded: &[serde_json::Value],
 ) -> Result<ReplayCheck, ReplayDiff> {
-    verify_session_round_in(
-        store,
-        &replay_ledger_path(session_key),
-        session_key,
-        round,
-        None,
-        recorded,
-    )
+    // lenient 双读：取首个存在台账候选（同 [`rebuild_request_messages`]）。
+    let mut ledger = flat_replay_ledger_path(session_key);
+    for path in replay_ledger_read_candidates(session_key) {
+        if path.is_file() {
+            ledger = path;
+            break;
+        }
+    }
+    verify_session_round_in(store, &ledger, session_key, round, None, recorded)
 }
 
 /// Core verify for an EXPLICIT ledger path (dashboard logs handler).

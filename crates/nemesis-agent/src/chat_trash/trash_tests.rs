@@ -206,13 +206,15 @@ impl TempTrash {
         let sessions = root.join("sessions"); // todo 文件挂这里（真相源同构）
         let ledger = root.join("event_ledger"); // 软删级联摘除面（真相源同构）
         let capture = root.join("capture"); // capture 根（跟随删面，真相源同构）
+        let workspace = root.clone(); // 整树形态寻址根（树摆 {root}/agents/{type}/{id}/home）
         std::fs::create_dir_all(&logs).unwrap();
         std::fs::create_dir_all(&boundary).unwrap();
         std::fs::create_dir_all(&trash).unwrap();
         std::fs::create_dir_all(&sessions).unwrap();
         std::fs::create_dir_all(&ledger).unwrap();
         std::fs::create_dir_all(&capture).unwrap();
-        let loc = TrashLocations::with_dirs(trash, logs, boundary, sessions, ledger, capture);
+        let loc =
+            TrashLocations::with_dirs(trash, logs, boundary, sessions, ledger, capture, workspace);
         Self { root, loc }
     }
 
@@ -348,7 +350,7 @@ fn trash_moves_three_files_and_writes_manifest() {
 
 /// 写一条 ledger 行（event_ledger 追加形态；软删级联摘除面）。
 fn put_ledger(t: &TempTrash, key: &str) {
-    let p = t.loc.ledger_path(key);
+    let p = t.loc.ledger_remove_targets(key).swap_remove(0);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(&p, serde_json::json!({"op": "append"}).to_string()).unwrap();
 }
@@ -375,7 +377,13 @@ fn trash_cascades_ledger_and_capture_removal() {
         .expect("移入须成功")
         .expect("三件套在场即有条目");
 
-    assert!(!t.loc.ledger_path(&key).exists(), "ledger 随软删摘除");
+    assert!(
+        t.loc
+            .ledger_remove_targets(&key)
+            .iter()
+            .all(|p| !p.exists()),
+        "ledger 随软删摘除"
+    );
     let cap = crate::capture_sink::capture_dir_at(t.loc.capture_root(), &key);
     assert!(!cap.exists(), "capture 目录跟随删（隐私面）");
     // 回收站条目内不含 ledger/capture（恢复承诺只覆盖 chat/boundary/meta/todo）。
@@ -949,4 +957,410 @@ fn restore_resume_keeps_inflight_boundary_half_moved() {
         "半成品 boundary 必须原样保留（不得被清场误删）: {boundary}"
     );
     assert!(!t.entry_dir(&entry).exists(), "条目清掉");
+}
+
+// ---------------------------------------------------------------------------
+// v3 批次 5：整树回收站（7A）
+// ---------------------------------------------------------------------------
+
+/// 受控形态 home id（32 位小写 hex，`is_controlled_home_id` 校验锚）。
+fn home_id_hex(tag: &str) -> String {
+    let raw = format!("{}{}", run_hex(), tag);
+    let mut out = String::new();
+    for b in raw.bytes() {
+        out.push_str(&format!("{b:02x}"));
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    out.truncate(32);
+    out
+}
+
+/// 写锚 meta（home_agent_id + 可选类型段）——整树形态会话的存在性锚。
+fn put_tree_meta(t: &TempTrash, key: &str, title: &str, home_id: &str, home_type: Option<&str>) {
+    let mut m = serde_json::json!({ "title": title, "home_agent_id": home_id });
+    if let Some(ty) = home_type {
+        m["home_type"] = serde_json::json!(ty);
+    }
+    let p = t.loc.meta_path(key);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, m.to_string()).unwrap();
+}
+
+/// 造整树形态会话：锚 meta + 树 `{workspace}/agents/[{type}/]{id}/home/`，
+/// 内含五类内容（chat_log.jsonl 消息 ×2 / ledger.jsonl / plans 资产 /
+/// llm 报文轮目录 / capture 诊断目录）。返回 (key, home_id)。
+fn make_tree_session(
+    t: &TempTrash,
+    tag: &str,
+    title: &str,
+    home_type: Option<&str>,
+) -> (String, String) {
+    let key = web_key(tag);
+    let hid = home_id_hex(tag);
+    put_tree_meta(t, &key, title, &hid, home_type);
+    let tree = t.loc.home_tree_path(home_type, &hid);
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(
+        tree_chat_log_path(&tree),
+        "{\"role\":\"user\",\"content\":\"t1\"}\n{\"role\":\"assistant\",\"content\":\"t2\"}\n",
+    )
+    .unwrap();
+    std::fs::write(tree.join("ledger.jsonl"), "{\"event\":\"e1\"}\n").unwrap();
+    std::fs::create_dir_all(tree.join("plans")).unwrap();
+    std::fs::write(tree.join("plans").join("p.md"), "# plan asset\n").unwrap();
+    std::fs::create_dir_all(tree.join("llm").join("20261128_1")).unwrap();
+    std::fs::write(
+        tree.join("llm").join("20261128_1").join("00.request.md"),
+        "req\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(tree.join("capture").join("cap1")).unwrap();
+    std::fs::write(tree.join("capture").join("cap1").join("tool.json"), "{}\n").unwrap();
+    (key, hid)
+}
+
+/// 递归收集相对路径 + 字节大小清单（排序后比较——树一致性断言面）。
+fn tree_listing(root: &std::path::Path) -> Vec<(String, u64)> {
+    fn walk(dir: &std::path::Path, rel: &std::path::Path, out: &mut Vec<(String, u64)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut es: Vec<_> = entries.flatten().collect();
+        es.sort_by_key(|e| e.file_name());
+        for e in es {
+            let p = e.path();
+            let r = rel.join(e.file_name());
+            if p.is_dir() {
+                walk(&p, &r, out);
+            } else {
+                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                out.push((r.to_string_lossy().into_owned(), size));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, std::path::Path::new(""), &mut out);
+    out
+}
+
+/// 行为锁（7A 删除面）：整树形态删除 = 树 + 锚 meta 进**同一个**条目
+/// （`entry/home/` + `entry/meta.json`），原位清空（含 `{id}`/`{type}` 空
+/// 壳父目录）；清单带 tree:true + C16 三元组 + 树内计数的 message_count；
+/// 平面级联面（ledger 摘除 / capture 跟随删）**不消费**——树内 ledger/
+/// capture 随树进站（软删语义翻转：恢复回带）。
+#[test]
+fn tree_trash_whole_tree_into_entry() {
+    let t = TempTrash::new("tree-del");
+    let (key, hid) = make_tree_session(&t, "treedel", "整树删除", Some("project"));
+    let tree_src = t.loc.home_tree_path(Some("project"), &hid);
+    let before = tree_listing(&tree_src);
+    // 平面级联面摆料：若误走平面臂，这两处会被级联清掉。
+    let flat_ledger = t
+        .loc
+        .ledger_remove_targets(&key)
+        .into_iter()
+        .next()
+        .unwrap();
+    std::fs::create_dir_all(flat_ledger.parent().unwrap()).unwrap();
+    std::fs::write(&flat_ledger, "{\"event\":\"flat\"}\n").unwrap();
+    let flat_capture = t.loc.capture_root().join(format!("cap_{}", hid));
+    std::fs::create_dir_all(&flat_capture).unwrap();
+    std::fs::write(flat_capture.join("x.json"), "{}\n").unwrap();
+
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+
+    // 原位清空（树 + 锚 meta + 空壳父目录两层）。
+    assert!(!tree_src.exists(), "树已离开原位");
+    assert!(!tree_src.parent().unwrap().exists(), "{hid} 壳摘除");
+    assert!(
+        !t.loc
+            .home_tree_path(Some("project"), &hid)
+            .parent()
+            .unwrap()
+            .exists(),
+        "类型段壳摘除"
+    );
+    assert!(!t.loc.meta_path(&key).exists(), "锚 meta 已进条目");
+
+    // 条目布局：home/ 整树 + meta.json + trash.json。
+    let entry_dir = t.entry_dir(&entry);
+    let in_entry = tree_listing(&entry_dir.join("home"));
+    assert_eq!(in_entry, before, "整树逐条目进站（相对路径 + 字节一致）");
+    assert!(entry_dir.join("meta.json").is_file(), "锚 meta 进条目");
+    assert!(
+        !entry_dir.join("chat.jsonl").exists(),
+        "平面四件套形态不得出现（记录面在树内）"
+    );
+
+    // 清单：tree:true + 三元组 + 计数（chat 2 行）。
+    let mf: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(entry_dir.join("trash.json")).unwrap())
+            .unwrap();
+    assert_eq!(mf["tree"], serde_json::json!(true));
+    assert_eq!(mf["home_id"], serde_json::json!(hid));
+    assert_eq!(mf["home_type"], serde_json::json!("project"));
+    assert_eq!(mf["message_count"], serde_json::json!(2));
+    assert!(mf["bytes"].as_u64().unwrap() > 0, "整树字节合计");
+
+    // 平面级联不消费：ledger/capture 原样（语义翻转面）。
+    assert!(flat_ledger.is_file(), "树形态不走平面 ledger 摘除");
+    assert!(
+        flat_capture.join("x.json").is_file(),
+        "树形态不走平面 capture 删"
+    );
+}
+
+/// 行为锁（7A 恢复面 roundtrip）：整树删除 → 恢复，树逐条目（路径 + 字节
+/// + 关键文件内容逐字节）回原位、锚 meta 回原键、条目清掉、软删翻转兑现
+///   （ledger/capture 随树回带）。
+#[test]
+fn tree_restore_roundtrip_byte_exact() {
+    let t = TempTrash::new("tree-rt");
+    let (key, hid) = make_tree_session(&t, "treert", "整树往返", Some("project"));
+    let tree_src = t.loc.home_tree_path(Some("project"), &hid);
+    let before = tree_listing(&tree_src);
+    let chat_before = std::fs::read(tree_chat_log_path(&tree_src)).unwrap();
+    let ledger_before = std::fs::read(tree_src.join("ledger.jsonl")).unwrap();
+
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    let out = trash_restore_in(&t.loc, &entry, None).expect("整树恢复成功");
+    assert_eq!(out["restored"], serde_json::json!(key));
+
+    // 树回原位：清单逐条目一致 + 记录/审计内容逐字节一致。
+    assert_eq!(tree_listing(&tree_src), before, "树逐条目回位");
+    assert_eq!(
+        std::fs::read(tree_chat_log_path(&tree_src)).unwrap(),
+        chat_before,
+        "chat_log.jsonl 逐字节"
+    );
+    assert_eq!(
+        std::fs::read(tree_src.join("ledger.jsonl")).unwrap(),
+        ledger_before,
+        "ledger 随树回带（软删翻转兑现）"
+    );
+    assert!(
+        tree_src
+            .join("capture")
+            .join("cap1")
+            .join("tool.json")
+            .is_file()
+    );
+    // 锚 meta 回原键 + title 投影。
+    let meta_raw = std::fs::read_to_string(t.loc.meta_path(&key)).unwrap();
+    assert!(meta_raw.contains(&hid), "锚回原键");
+    assert_eq!(out["title"], serde_json::json!("整树往返"));
+    assert!(!t.entry_dir(&entry).exists(), "条目清掉");
+}
+
+/// 行为锁（7A 改名恢复）：树按 home_id 寻址、与目标键无关——改名恢复后
+/// meta 落新键（锚内容不变）、树回**原位**（不随键搬家）。
+#[test]
+fn tree_restore_renamed_keeps_tree_in_place() {
+    let t = TempTrash::new("tree-rn");
+    let (key, hid) = make_tree_session(&t, "treern", "改名树", Some("project"));
+    let tree_src = t.loc.home_tree_path(Some("project"), &hid);
+    let before = tree_listing(&tree_src);
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+
+    let new_sid = format!("renamed-{}", home_id_hex("rn"));
+    let new_key = format!("{WEB_SESSION_KEY_PREFIX}{new_sid}");
+    let out = trash_restore_in(&t.loc, &entry, Some(&new_sid)).expect("改名恢复");
+    assert_eq!(out["restored"], serde_json::json!(new_key));
+    assert_eq!(out["renamed"], serde_json::json!(true));
+    // 树回原位（home_id 未变），meta 落新键且锚不变。
+    assert_eq!(tree_listing(&tree_src), before, "树回原位");
+    let meta_raw = std::fs::read_to_string(t.loc.meta_path(&new_key)).unwrap();
+    assert!(meta_raw.contains(&hid), "新 meta 锚不变");
+    assert!(!t.loc.meta_path(&key).exists(), "旧键空");
+}
+
+/// 行为锁（7A C10 冲突扩展）：目标键 meta 在场（会话重建）∥ 重算树位被
+/// 占——两臂都结构化 conflict（不 Err 不吞件）；清障后恢复成功。
+#[test]
+fn tree_restore_conflict_when_tree_occupied() {
+    let t = TempTrash::new("tree-cf");
+    let (key, hid) = make_tree_session(&t, "treecf", "树冲突", Some("project"));
+    let tree_src = t.loc.home_tree_path(Some("project"), &hid);
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+
+    // 冲突面 A：目标键 meta 在场（同键会话已重建）。
+    put_meta(&t, &key, "reborn");
+    let out = trash_restore_in(&t.loc, &entry, None).unwrap();
+    assert_eq!(out["conflict"], serde_json::json!(true), "meta 在场拦截");
+    std::fs::remove_file(t.loc.meta_path(&key)).unwrap();
+
+    // 冲突面 B：重算树位被外部占用（home_id 被占——同名树照拦）。
+    std::fs::create_dir_all(&tree_src).unwrap();
+    let out2 = trash_restore_in(&t.loc, &entry, None).unwrap();
+    assert_eq!(out2["conflict"], serde_json::json!(true), "树位在场拦截");
+    std::fs::remove_dir(&tree_src).unwrap();
+
+    // 清障后恢复成功（C10 不误伤）。
+    let out3 = trash_restore_in(&t.loc, &entry, None).expect("清障后恢复");
+    assert_eq!(out3["restored"], serde_json::json!(key));
+    assert!(tree_src.is_dir());
+}
+
+/// 行为锁（7A 续作）：树已回位 + meta 留条目 + 事务标记 = 半成品形态，
+/// 续作跳过冲突检查补完 meta，条目清掉——树形 marker 协议与平面同语义。
+#[test]
+fn tree_restore_resume_completes_half_moved() {
+    let t = TempTrash::new("tree-rz");
+    let (key, hid) = make_tree_session(&t, "treerz", "树续作", Some("project"));
+    let tree_src = t.loc.home_tree_path(Some("project"), &hid);
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    // 手工构造半成品：树已回位，meta 留条目 + 事务标记。
+    std::fs::create_dir_all(tree_src.parent().unwrap()).unwrap();
+    std::fs::rename(t.entry_dir(&entry).join("home"), &tree_src).unwrap();
+    std::fs::write(
+        t.entry_dir(&entry).join(RESTORE_MARKER_FILE),
+        serde_json::json!({ "target_key": key }).to_string(),
+    )
+    .unwrap();
+
+    let out = trash_restore_in(&t.loc, &entry, None).expect("续作须完成");
+    assert_eq!(out["restored"], serde_json::json!(key));
+    assert!(t.loc.meta_path(&key).is_file(), "meta 补齐");
+    assert!(tree_chat_log_path(&tree_src).is_file(), "树原样保留");
+    assert!(!t.entry_dir(&entry).exists(), "条目清掉");
+}
+
+/// 行为锁（7A meta-only 条目）：锚 meta 在、树缺席（未物化/外力清理）=
+/// 删除只收 meta（清单 tree:true + 0 条），恢复 meta 回键成功不炸树臂。
+#[test]
+fn tree_trash_meta_only_entry_roundtrip() {
+    let t = TempTrash::new("tree-mo");
+    let key = web_key("treemo");
+    let hid = home_id_hex("treemo");
+    put_tree_meta(&t, &key, "只有锚", &hid, Some("chat"));
+
+    let entry = trash_chat_log_in(&t.loc, &key, "single")
+        .unwrap()
+        .expect("meta 在场 = 有可恢复物");
+    let entry_dir = t.entry_dir(&entry);
+    assert!(!entry_dir.join("home").exists(), "无树不造假");
+    let mf: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(entry_dir.join("trash.json")).unwrap())
+            .unwrap();
+    assert_eq!(mf["tree"], serde_json::json!(true));
+    assert_eq!(mf["message_count"], serde_json::json!(0));
+
+    let out = trash_restore_in(&t.loc, &entry, None).expect("meta-only 恢复");
+    assert_eq!(out["restored"], serde_json::json!(key));
+    assert!(t.loc.meta_path(&key).is_file(), "meta 回键");
+    assert!(!t.entry_dir(&entry).exists());
+}
+
+/// 行为锁（7A 空会话）：树与锚 meta 全缺席 = Ok(None)（无物可收）。
+#[test]
+fn tree_trash_empty_session_returns_none() {
+    let t = TempTrash::new("tree-none");
+    let key = web_key("treenone");
+    let got = trash_chat_log_in(&t.loc, &key, "single").unwrap();
+    assert!(got.is_none(), "从未物化的会话无可收");
+}
+
+/// 行为锁（7A 孤儿整树条目）：清单丢失的整树条目——列表诚实反推（计数
+/// 按树内 chat_log），恢复拒绝（树落点不可重算），purge 照常整条清。
+#[test]
+fn orphan_tree_entry_listed_restore_refused_purge_ok() {
+    let t = TempTrash::new("tree-orph");
+    let (key, hid) = make_tree_session(&t, "treeorph", "孤儿树", Some("project"));
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    // 抹清单 → 孤儿。
+    std::fs::remove_file(t.entry_dir(&entry).join("trash.json")).unwrap();
+
+    let listed = trash_list_in(&t.loc);
+    let hit = listed
+        .iter()
+        .find(|e| e["entry"] == serde_json::json!(entry))
+        .expect("孤儿树条目诚实列出");
+    assert_eq!(hit["orphan"], serde_json::json!(true));
+    assert_eq!(hit["message_count"], serde_json::json!(2), "树内计数反推");
+
+    let err = trash_restore_in(&t.loc, &entry, None)
+        .expect_err("孤儿整树条目恢复必须拒绝（树落点不可重算）");
+    assert!(err.contains("清单"), "拒绝理由点名清单缺失: {err}");
+    assert!(
+        t.entry_dir(&entry).join("home").is_dir(),
+        "拒绝后条目原样（可 purge）"
+    );
+
+    trash_purge_in(&t.loc, &entry).expect("孤儿树 purge 照常");
+    assert!(!t.entry_dir(&entry).exists(), "整条清掉（含树）");
+    let _ = hid;
+}
+
+/// 行为锁（7A 存量扁平绑定）：锚只有 id 无类型段（home_type 缺席）= 树在
+/// 扁平位 `agents/{id}/home`（拍板 4 原地公式），删除/恢复走整树臂、树回
+/// 扁平原位——统一「整树」承诺覆盖存量绑定。
+#[test]
+fn tree_legacy_flat_binding_roundtrip() {
+    let t = TempTrash::new("tree-flat");
+    let (key, hid) = make_tree_session(&t, "treeflat", "存量扁平", None);
+    let tree_src = t.loc.home_tree_path(None, &hid);
+    assert!(
+        tree_src.starts_with(t.root.join("agents").join(&hid)),
+        "存量树在扁平位: {tree_src:?}"
+    );
+    let before = tree_listing(&tree_src);
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    assert!(!tree_src.exists(), "扁平位树进站");
+
+    let mf: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(t.entry_dir(&entry).join("trash.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mf["tree"], serde_json::json!(true));
+    assert_eq!(mf["home_type"], serde_json::Value::Null, "类型段缺席如实记");
+
+    trash_restore_in(&t.loc, &entry, None).expect("存量扁平恢复");
+    assert_eq!(tree_listing(&tree_src), before, "树回扁平原位");
+    assert!(t.loc.meta_path(&key).is_file(), "锚 meta 回键");
+}
+
+/// 行为锁（7A 平面 jsonl 残留）：分型会话定形前的旧半段（锚 meta + 树 +
+/// 平面 jsonl 三者并存）——删除把三面收进**一个**条目（树 + meta +
+/// chat.jsonl），恢复三面各回各位：树回 home 位、meta 回键、jsonl 回平面
+/// 位（树内 chat_log 在场时回位 jsonl 只是惰性残留、读侧遮蔽；缺席时它是
+/// 读侧可见记录必须回）。计数 = 树内优先。
+#[test]
+fn tree_trash_captures_flat_jsonl_residue_and_restores() {
+    let t = TempTrash::new("tree-mix");
+    let (key, hid) = make_tree_session(&t, "treemix", "新旧半段", Some("project"));
+    // 平面旧半段（定形前写入）。
+    put_msg(&t, &key, "user", "old half");
+    put_msg(&t, &key, "assistant", "old reply");
+    let tree_src = t.loc.home_tree_path(Some("project"), &hid);
+
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    let entry_dir = t.entry_dir(&entry);
+    assert!(!t.loc.log_path(&key).exists(), "平面 jsonl 随条目走");
+    assert!(entry_dir.join("chat.jsonl").is_file(), "平面 jsonl 进条目");
+    // 计数树内优先（树 2 行，非平面 2 行——相同时不可辨，故树内造 3 行）。
+    std::fs::write(
+        entry_dir
+            .join("home")
+            .join("chat_log.jsonl"),
+        "{\"role\":\"user\",\"content\":\"t1\"}\n{\"role\":\"assistant\",\"content\":\"t2\"}\n{\"role\":\"user\",\"content\":\"t3\"}\n",
+    )
+    .unwrap();
+    let mf: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(entry_dir.join("trash.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        mf["message_count"],
+        serde_json::json!(2),
+        "清单在删除时刻冻结"
+    );
+
+    trash_restore_in(&t.loc, &entry, None).expect("三面恢复");
+    assert!(t.loc.log_path(&key).is_file(), "平面 jsonl 回平面位");
+    assert!(tree_chat_log_path(&tree_src).is_file(), "树回位");
+    assert!(t.loc.meta_path(&key).is_file(), "meta 回键");
+    let restored = read_msgs(&t, &key).len();
+    assert_eq!(restored, 2, "平面旧半段完整回位（读侧回落可见）");
+    assert!(!t.entry_dir(&entry).exists());
 }

@@ -199,7 +199,10 @@ impl GatewayLocalExecutor {
         if let Some(review_issue_id) = outcome.issue_for_review
             && let Some(store) = self.board_store.as_ref()
         {
-            crate::board_review::spawn_board_review(
+            // v3 批次 3（B7）：本机派发的执行会话在本机真实存在——评审
+            // 报文随其落会话 home/llm/（远端派发走 spawn_board_review，
+            // None → `_no_session` 安全网）。
+            crate::board_review::spawn_board_review_with_exec_key(
                 crate::board_review::BoardReviewDeps {
                     store: store.clone(),
                     workspace: self.workspace.clone(),
@@ -214,6 +217,7 @@ impl GatewayLocalExecutor {
                     security_slot: self.security_slot.clone(),
                 },
                 review_issue_id,
+                Some(format!("board_dispatch:{task_id}")),
             );
         }
         if outcome.settled

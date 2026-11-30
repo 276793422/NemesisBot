@@ -5,6 +5,8 @@ import InjectionPanel from './InjectionPanel.vue'
 import SessionChangesPanel from './SessionChangesPanel.vue'
 // L14：会话执行统计面板（sessions.stats，flush 后读盘）
 import ExecStatsPanel from './ExecStatsPanel.vue'
+// v3 批次 3（B8）：LLM 报文子页（sessions.llm_logs 会话 home llm/ 直读）
+import LlmRoundsPanel from './LlmRoundsPanel.vue'
 
 const props = defineProps<{
   sessions: SessionEntry[]
@@ -188,6 +190,9 @@ watch(
 
         <!-- L14：会话执行统计（折叠面板，sessions.stats 读盘视图） -->
         <ExecStatsPanel :session="selected.id" />
+
+        <!-- v3 批次 3（B8）：LLM 报文子页（折叠面板，sessions.llm_logs 直读） -->
+        <LlmRoundsPanel :session="selected.id" />
 
         <!-- M3：会话变更面板（file_changes 聚合 + 点击拉 checkpoint 基线
              vs 现盘 diff；无变更记录不渲染） -->

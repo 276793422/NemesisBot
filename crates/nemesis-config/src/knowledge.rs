@@ -66,7 +66,10 @@ pub const MAX_KNOWLEDGE_PAIRS: usize = 32;
 /// 两根含控制字符 loud 拒绝（第十轮横扫 2026-11-27——ini 写穿透行是行格式，
 /// 根含 LF/CR 即 Sandboxie 指令注入槽，见 nemesis-sandbox ini
 /// `write_through_directives` 的 sink 侧过滤；此处是 Dashboard/WSAPI 保存
-/// 面的源头 loud 拒绝，手改文件由 sink 兜底）。
+/// 面的源头 loud 拒绝，手改文件由 sink 兜底）；两根含前导/尾随空白 loud
+/// 拒绝（全平台）+ Windows 尾点 loud 拒绝（第十二轮横扫 2026-11-27——
+/// 词法前缀比对按字面走而 FS 剥尾字符，带修饰的配置 = redirect 永不命中
+/// 的静默失效）。
 pub fn validate_knowledge_config(cfg: &KnowledgeConfig) -> Result<(), String> {
     if cfg.pairs.len() > MAX_KNOWLEDGE_PAIRS {
         return Err(format!(
@@ -83,6 +86,26 @@ pub fn validate_knowledge_config(cfg: &KnowledgeConfig) -> Result<(), String> {
             if v.chars().any(char::is_control) {
                 return Err(format!(
                     "{label}：{field}含控制字符（路径不可含换行/制表符等控制字符）"
+                ));
+            }
+            // 尾随/前导空白（第十二轮横扫 2026-11-27）：redirect 前缀比对
+            // 按字面组件走，而 Windows FS 命中路径时剥尾空白——带空白修饰
+            // 的配置形态与真实路径从此无法同时成立（fence 靠 canonicalize
+            // 容忍、redirect 永不命中 = 功能静默失效）。loud 拒绝优于静默
+            // 失效（与控制字符拒绝同族；Unix 尾随空格虽合法，但本配置来自
+            // Dashboard 文本框，杂散空白 = 手误）。
+            if v != v.trim() {
+                return Err(format!(
+                    "{label}：{field}含前导/尾随空白（路径按字面参与前缀比对，不接受空白修饰）"
+                ));
+            }
+            // 尾点（仅 Windows）：Win32 路径归一剥尾点——`D:\kb.` 在文件
+            // 系统语义上就是 `D:\kb`，词法前缀比对永不命中（同上：fence
+            // 容忍、redirect 静默失效）。Unix 尾点是合法路径字符，不拒。
+            #[cfg(windows)]
+            if v.ends_with('.') {
+                return Err(format!(
+                    "{label}：{field}以点结尾（Windows 路径会剥尾点，配置按字面比对将永不命中）"
                 ));
             }
         }

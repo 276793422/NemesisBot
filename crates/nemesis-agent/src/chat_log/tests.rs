@@ -2,9 +2,27 @@ use super::*;
 
 #[test]
 fn test_safe_key_conversion() {
-    let path = log_path("agent:main:main");
-    assert!(path.to_string_lossy().contains("agent_main_main"));
-    assert!(path.to_string_lossy().ends_with(".jsonl"));
+    // v3 双根感知（D21）：平面 sanitize 公式只服务不分配档——legacy 键
+    // （`agent:{x}:session:legacy`）逐段 ':' → '_' 落平面 .jsonl；分配档键
+    // 落 v3 树（键形不参与文件名，home 内固定名 chat_log.jsonl）。
+    let flat = log_path("agent:main:session:legacy");
+    assert!(flat.to_string_lossy().contains("agent_main_session_legacy"));
+    assert!(flat.to_string_lossy().ends_with(".jsonl"));
+    let tree = log_path("agent:main:main");
+    assert_eq!(
+        tree.file_name().unwrap().to_string_lossy(),
+        "chat_log.jsonl",
+        "tree form uses the fixed home filename: {tree:?}"
+    );
+    assert_eq!(
+        tree.parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy(),
+        "home",
+        "tree form lands inside a session home: {tree:?}"
+    );
 }
 
 #[test]
@@ -106,8 +124,11 @@ fn test_delete_chat_log_removes_meta_but_clear_keeps_it() {
 // trash_restore's conflict check).
 #[test]
 fn test_session_occupied_meta_only_counts_boundary_does_not() {
+    // 平面臂（不分配档 legacy 键）：boundary sidecar 单独在场 = audit-only
+    // 不占锚，meta-only 残留占锚（BUG-20261106-038 原契约——该契约只在
+    // 不分配档平面世界成立，分配档见下方 v3 臂）。
     let key = format!(
-        "test:occupied:{}",
+        "agent:occ{}:session:legacy",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -130,6 +151,25 @@ fn test_session_occupied_meta_only_counts_boundary_does_not() {
     assert!(session_occupied(&key));
 
     delete_chat_log(&key);
+
+    // v3 分配档臂（D21 语义注记）：分配档键的 boundary 写触点 = 定形 =
+    // 锚 meta 物化 → occupied=true 是诚实形态（键已进树、home 在场）。
+    let key2 = format!(
+        "test:occupied:{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    delete_chat_log(&key2);
+    assert!(!session_occupied(&key2));
+    append_boundary_event(&key2, "turn_end", "audit row");
+    assert!(boundary_path(&key2).exists());
+    assert!(
+        session_occupied(&key2),
+        "v3: boundary write shapes the assigned key (anchor meta materialized)"
+    );
+    delete_chat_log(&key2);
 }
 
 // --- W3a: error arms, cron/model markers, fork helpers, boundary sidecar ---
@@ -439,6 +479,11 @@ fn test_delete_chat_log_with_dir_squatters_does_not_panic() {
     let lp = log_path(&key);
     let bp = boundary_path(&key);
     let mp = meta_path(&key);
+    // 定形副作用（D21）：lp/bp 是写侧分派——分配档键在上面两次取路已把
+    // 锚 meta **文件**写在 mp 平面位（锚必须落在不知道树的位置才可发现）。
+    // 摆目录占位前先摘锚文件，否则 create_dir_all 撞已存在文件
+    // （os error 183）。破坏注入必须落在真实写触点才构成失败臂。
+    let _ = std::fs::remove_file(&mp);
     for p in [&lp, &bp, &mp] {
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent).unwrap();
@@ -766,8 +811,8 @@ fn test_clear_session_project_semantics() {
     crate::chat_log::write_session_meta(&key, "clear me");
     assert!(!crate::chat_log::clear_session_project(&key));
     assert!(
-        log_path(&key).with_extension("meta.json").exists(),
-        "no-op 不得删除或清空 meta 文件"
+        meta_path(&key).exists(),
+        "no-op 不得删除或清空 meta 文件（meta 恒平面位，D21）"
     );
 
     // 有归属 = true，双字段摘除，title 保留。
@@ -794,8 +839,8 @@ fn test_session_meta_legacy_without_project_loads() {
             .unwrap()
             .as_nanos()
     );
-    // 直接落一份旧形态 meta 文件（只有 title）。
-    let path = log_path(&key).with_extension("meta.json");
+    // 直接落一份旧形态 meta 文件（只有 title；meta 恒平面位，D21）。
+    let path = meta_path(&key);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, r#"{"title":"旧会话"}"#).unwrap();
 
@@ -837,8 +882,8 @@ fn test_undelivered_mark_and_clear_roundtrip() {
     // 二次 clear = false（幂等，零计数不空写）。
     assert!(!crate::chat_log::clear_undelivered_replies(&key));
 
-    // 旧形态 meta（只有 title）：读为 0，clear 幂等 false。
-    let path = log_path(&key).with_extension("meta.json");
+    // 旧形态 meta（只有 title；meta 恒平面位，D21）：读为 0，clear 幂等 false。
+    let path = meta_path(&key);
     std::fs::write(&path, r#"{"title":"旧形态"}"#).unwrap();
     let m = crate::chat_log::read_session_meta_full(&key).unwrap();
     assert_eq!(m.undelivered, 0, "旧形态 meta 必须按 0 兼容读取");
@@ -1260,4 +1305,294 @@ fn test_delete_chat_log_cascades_capture_dir() {
     // 幂等：目录已缺席再删一次不炸不建。
     crate::chat_log::delete_chat_log(&key);
     assert!(!cap.exists());
+}
+
+// --- v3 记录面根分派（2026-11-28 计划批次 0 回归锁） ---
+
+fn dispatch_unique_key(tag: &str) -> String {
+    format!(
+        "test:dispatch:{tag}:{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )
+}
+
+/// 直接落一份 meta sidecar（绕过 upsert 助手，精确控制字段）。
+fn write_dispatch_meta(key: &str, home_agent_id: Option<&str>, home_type: Option<&str>) {
+    let meta = SessionMeta {
+        home_agent_id: home_agent_id.map(String::from),
+        home_type: home_type.map(String::from),
+        ..Default::default()
+    };
+    let path = meta_path(key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+}
+
+/// 零行为变化面（批次 0 验收线）：meta 缺席时全族恒 GlobalFlat——包括
+/// 分配档（home_type 无写入方是本批事实）。十族逐键钉死。
+#[test]
+fn test_record_root_zero_behavior_without_meta() {
+    for key in [
+        "agent:main:session:0f3a9c2e8b7d4e1aa2c4d5e6f7081923",
+        "cluster_rpc:Node-B/main",
+        "board_dispatch:NB-42",
+        "wf_chat:myflow",
+        "acp:sess-1",
+        "heartbeat",
+        "8613912345678",
+        "telegram:12345",
+        "agent:main:telegram:direct:alice",
+        "flow:tpl/instance",
+    ] {
+        assert_eq!(
+            resolve_session_record_root(key),
+            RecordRoot::GlobalFlat,
+            "{key}"
+        );
+    }
+}
+
+/// 会话维锚齐全 → SessionHome（类型段来自 meta.home_type；路径公式
+/// `agents/{类型}/{id}/home`）。lenient 双读候选 = [home, 全局平面]。
+#[test]
+fn test_record_root_session_home_when_anchored() {
+    let key = dispatch_unique_key("home");
+    write_dispatch_meta(&key, Some("0f3a9c2e8b7d4e1aa2c4d5e6f7081923"), Some("chat"));
+    let root = resolve_session_record_root(&key);
+    let expected = singleton()
+        .workspace()
+        .join("agents")
+        .join("chat")
+        .join("0f3a9c2e8b7d4e1aa2c4d5e6f7081923")
+        .join("home");
+    assert_eq!(root, RecordRoot::SessionHome(expected.clone()));
+    assert_eq!(root.dir(), expected);
+    // lenient 双读：home 在场 → [home, 全局平面] 两查
+    let cands = root.read_candidates();
+    assert_eq!(cands.len(), 2);
+    assert_eq!(cands[0], expected);
+    assert_eq!(cands[1], singleton().sessions_log_dir());
+
+    // 机器族同构：cluster 类型段
+    let ck = dispatch_unique_key("cluster");
+    write_dispatch_meta(
+        &ck,
+        Some("1b2a9c2e8b7d4e1aa2c4d5e6f7081999"),
+        Some("cluster"),
+    );
+    let croot = resolve_session_record_root(&ck);
+    assert_eq!(
+        croot,
+        RecordRoot::SessionHome(
+            singleton()
+                .workspace()
+                .join("agents")
+                .join("cluster")
+                .join("1b2a9c2e8b7d4e1aa2c4d5e6f7081999")
+                .join("home")
+        )
+    );
+}
+
+/// 存量绑定语义（拍板 4）：home_agent_id 在场但 home_type 缺席 = 存量
+/// 扁平绑定（agents/{id}/home 资产位）——记录面维持全局平面旧位置。
+#[test]
+fn test_record_root_existing_binding_without_type_stays_flat() {
+    let key = dispatch_unique_key("legacy-binding");
+    write_dispatch_meta(&key, Some("0f3a9c2e8b7d4e1aa2c4d5e6f7081923"), None);
+    assert_eq!(resolve_session_record_root(&key), RecordRoot::GlobalFlat);
+}
+
+/// 不分配档恒胜（回归锁 #1 legacy 臂）：legacy/subagent/eval 键即使锚
+/// 齐全也永不进树。
+#[test]
+fn test_record_root_unassigned_kind_never_home() {
+    for key in [
+        "agent:main:session:legacy",
+        "agent:some-agent:session:legacy",
+        "subagent:0f3a9c2e",
+        "agent:main:subagent:0f3a9c2e",
+        "workflow:agent1",
+        "eval:1732768000",
+    ] {
+        write_dispatch_meta(key, Some("0f3a9c2e8b7d4e1aa2c4d5e6f7081923"), Some("chat"));
+        assert_eq!(
+            resolve_session_record_root(key),
+            RecordRoot::GlobalFlat,
+            "{key}"
+        );
+    }
+}
+
+/// 锚非法形态诚实回落：home_type 越值域 / home_agent_id 非受控 uuid
+/// → GlobalFlat（不猜不炸）。
+#[test]
+fn test_record_root_invalid_anchors_stay_flat() {
+    let k1 = dispatch_unique_key("bad-type");
+    write_dispatch_meta(&k1, Some("0f3a9c2e8b7d4e1aa2c4d5e6f7081923"), Some("bogus"));
+    assert_eq!(resolve_session_record_root(&k1), RecordRoot::GlobalFlat);
+
+    let k2 = dispatch_unique_key("evil-type");
+    write_dispatch_meta(&k2, Some("0f3a9c2e8b7d4e1aa2c4d5e6f7081923"), Some(".."));
+    assert_eq!(resolve_session_record_root(&k2), RecordRoot::GlobalFlat);
+
+    let k3 = dispatch_unique_key("bad-id");
+    write_dispatch_meta(&k3, Some("not-a-controlled-uuid"), Some("chat"));
+    assert_eq!(resolve_session_record_root(&k3), RecordRoot::GlobalFlat);
+}
+
+/// GlobalFlat 双读候选单元素（全局平面，两查只在 home 在场时发生）。
+#[test]
+fn test_record_root_global_flat_candidates_single() {
+    let root = RecordRoot::GlobalFlat;
+    let cands = root.read_candidates();
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0], singleton().sessions_log_dir());
+    assert_eq!(root.dir(), singleton().sessions_log_dir());
+}
+
+/// D23 缓存失效：meta 重写（mtime/len 变化）与删除后分派读到新真相，
+/// 不吃陈旧缓存（内容长度刻意不同，规避 Windows mtime 粒度同刻碰撞）。
+#[test]
+fn test_meta_cache_invalidation_on_rewrite_and_delete() {
+    let key = dispatch_unique_key("cache");
+    let id_a = "0f3a9c2e8b7d4e1aa2c4d5e6f7081923";
+    let id_b = "1b2a9c2e8b7d4e1aa2c4d5e6f7081999";
+    write_dispatch_meta(&key, Some(id_a), Some("chat"));
+    let home_a = singleton()
+        .workspace()
+        .join("agents")
+        .join("chat")
+        .join(id_a)
+        .join("home");
+    assert_eq!(
+        resolve_session_record_root(&key),
+        RecordRoot::SessionHome(home_a.clone())
+    );
+
+    // 重写（不同 id + 不同类型段 → 内容长度不同，len 必变）
+    write_dispatch_meta(&key, Some(id_b), Some("cluster"));
+    let home_b = singleton()
+        .workspace()
+        .join("agents")
+        .join("cluster")
+        .join(id_b)
+        .join("home");
+    assert_eq!(
+        resolve_session_record_root(&key),
+        RecordRoot::SessionHome(home_b),
+        "重写后缓存失效，读到新锚"
+    );
+
+    // 删除 meta → 回落 GlobalFlat（缓存摘除分支）
+    std::fs::remove_file(meta_path(&key)).unwrap();
+    assert_eq!(resolve_session_record_root(&key), RecordRoot::GlobalFlat);
+}
+
+/// home_type serde 形态：有值写盘（round-trip 保真）；缺值 skip
+/// （存量文件形态零漂移——批次 0 字节不变承诺）。
+#[test]
+fn test_home_type_serde_roundtrip_and_skip() {
+    let k1 = dispatch_unique_key("serde-present");
+    write_dispatch_meta(
+        &k1,
+        Some("0f3a9c2e8b7d4e1aa2c4d5e6f7081923"),
+        Some("project"),
+    );
+    let raw = std::fs::read_to_string(meta_path(&k1)).unwrap();
+    assert!(raw.contains("\"home_type\":\"project\""), "{raw}");
+    let back = read_session_meta_full(&k1).unwrap();
+    assert_eq!(back.home_type.as_deref(), Some("project"));
+
+    let k2 = dispatch_unique_key("serde-absent");
+    write_dispatch_meta(&k2, None, None);
+    let raw2 = std::fs::read_to_string(meta_path(&k2)).unwrap();
+    assert!(!raw2.contains("home_type"), "{raw2}");
+    let back2 = read_session_meta_full(&k2).unwrap();
+    assert_eq!(back2.home_type, None);
+
+    // 旧形态 meta（无 home_type 键）反序列化 → None（#[serde(default)] 兼容）
+    let k3 = dispatch_unique_key("serde-oldshape");
+    std::fs::create_dir_all(meta_path(&k3).parent().unwrap()).unwrap();
+    std::fs::write(meta_path(&k3), r#"{"title":"old"}"#).unwrap();
+    let back3 = read_session_meta_full(&k3).unwrap();
+    assert_eq!(back3.home_type, None);
+    assert_eq!(back3.home_agent_id, None);
+}
+
+// --- v3 硬删整树回收回归锁（2026-11-28 goal 族4/5 实测抓出） ---
+
+/// 硬删对称语义回归锁：树内会话（锚 meta + 记录面全集在树）→
+/// delete_chat_log → `agents/{type}/{id}` 整树消失 + 平面 meta 消失。
+/// 此前缺陷：ledger/capture 臂排在 meta 删除之后（锚已失效 → 树内漏删），
+/// 且 replay.jsonl / llm/ / boundary_objects/ 无删除臂——树内孤儿残留。
+#[test]
+fn test_delete_chat_log_removes_typed_tree_symmetric_to_trash() {
+    let key = dispatch_unique_key("hard-del-tree");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let id = format!("{:032x}", nanos);
+    write_dispatch_meta(&key, Some(&id), Some("chat"));
+    let id_dir = singleton()
+        .workspace()
+        .join("agents")
+        .join("chat")
+        .join(&id);
+    let home = id_dir.join("home");
+    // 造树内记录面全集（残留面三态：ledger 时序漏删 + replay/llm/boundary_objects 无臂）
+    std::fs::create_dir_all(home.join("llm").join("run1")).unwrap();
+    std::fs::create_dir_all(home.join("boundary_objects").join("system_prompt")).unwrap();
+    for (name, body) in [
+        ("chat_log.jsonl", "{\"role\":\"user\"}"),
+        ("ledger.jsonl", "{\"seq\":1}"),
+        ("replay.jsonl", "{\"t\":\"wal\"}"),
+        ("boundary.jsonl", "{}"),
+        ("session.json", "{\"key\":\"k\"}"),
+        ("todo.json", "[]"),
+    ] {
+        std::fs::write(home.join(name), body).unwrap();
+    }
+    std::fs::write(home.join("llm/run1/00.request.md"), "req").unwrap();
+    std::fs::write(home.join("boundary_objects/system_prompt/h.txt"), "sys").unwrap();
+
+    crate::chat_log::delete_chat_log(&key);
+
+    assert!(
+        !id_dir.exists(),
+        "硬删后 agents/chat/{id} 整树必须消失（对称软删整树进站终态）"
+    );
+    assert!(!meta_path(&key).exists(), "平面 meta sidecar 随删");
+    // 幂等：再删一次不炸不建。
+    crate::chat_log::delete_chat_log(&key);
+    assert!(!id_dir.exists());
+}
+
+/// 平面会话（无锚 meta）硬删行为回归：平面四件套消失、零树内副作用。
+#[test]
+fn test_delete_chat_log_flat_session_unchanged() {
+    let key = dispatch_unique_key("hard-del-flat");
+    let flat_jsonl = flat_log_path(&key);
+    std::fs::create_dir_all(flat_jsonl.parent().unwrap()).unwrap();
+    std::fs::write(&flat_jsonl, "{\"role\":\"user\"}").unwrap();
+    let mpath = meta_path(&key);
+    std::fs::write(&mpath, r#"{"title":"flat"}"#).unwrap();
+
+    crate::chat_log::delete_chat_log(&key);
+
+    assert!(!flat_jsonl.exists(), "平面 jsonl 随删");
+    assert!(!mpath.exists(), "平面 meta 随删");
+    assert!(
+        !singleton().workspace().join("agents").exists()
+            || std::fs::read_dir(singleton().workspace().join("agents"))
+                .map(|mut it| it
+                    .all(|e| e.as_ref().unwrap().file_name().to_string_lossy()
+                        != key.replace(':', "_")))
+                .unwrap_or(true),
+        "无锚会话不得物化树内位"
+    );
 }

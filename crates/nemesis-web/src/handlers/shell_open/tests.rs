@@ -95,3 +95,52 @@ fn pick_focus_first_ever_window() {
     let ls = leaves(&["notes"]);
     assert_eq!(pick_focus_target(&[], &now, &ls, false), Some(42));
 }
+
+// ===== explorer 参数分隔符归一（2026-11-29 根修回归锁）=====================
+//
+// 根因实录：NEMESISBOT_HOME 传正斜杠值 → PathBuf::join 只在末尾追加 `\`
+// → `C:/a/b\.nemesisbot` 混合形态 → explorer 命令行解析失败，静默回落开
+// 「文档」/「主文件夹」而非目标目录（system.open_home_dir 用户实录；
+// Rust fs API 全兼容所以数据面无恙，仅 GUI 弹窗出口炸）。
+
+use super::{explorer_dir_arg, explorer_reveal_arg};
+use std::path::PathBuf;
+
+/// 混合分隔符（env 正斜杠 + join 反斜杠产物）归一成纯反斜杠。
+#[test]
+fn dir_arg_normalizes_mixed_separators() {
+    let p = PathBuf::from(r"C:/AI/NemesisBot_Rust_2/tmp-goal-v4\.nemesisbot");
+    assert_eq!(
+        explorer_dir_arg(&p),
+        r"C:\AI\NemesisBot_Rust_2\tmp-goal-v4\.nemesisbot"
+    );
+}
+
+/// 纯正斜杠形态（projects.open_dir 注册表常见录入形态）同样归一。
+#[test]
+fn dir_arg_normalizes_forward_only() {
+    let p = PathBuf::from("C:/work/my project");
+    assert_eq!(explorer_dir_arg(&p), r"C:\work\my project");
+}
+
+/// 纯反斜杠（用户平时 ~ 展开 / --local cwd 形态）恒等不动。
+#[test]
+fn dir_arg_keeps_native_form() {
+    let p = PathBuf::from(r"C:\Users\u\.nemesisbot");
+    assert_eq!(explorer_dir_arg(&p), r"C:\Users\u\.nemesisbot");
+}
+
+/// reveal 参数：路径段归一，`/select,` 开关前缀原样保留（拼装在归一
+/// 之后——若先归一会把开关误伤成 `\select,`）。
+#[test]
+fn reveal_arg_keeps_select_prefix_and_normalizes_path() {
+    let p = PathBuf::from("C:/ws/reports/a.md");
+    assert_eq!(explorer_reveal_arg(&p), r"/select,C:\ws\reports\a.md");
+}
+
+/// reveal 参数：已是纯反斜杠时恒等（开关 + 路径均不动）。
+#[test]
+fn reveal_arg_keeps_native_path_untouched() {
+    let p = PathBuf::from(r"C:\ws\a.md");
+    assert_eq!(explorer_reveal_arg(&p), r"/select,C:\ws\a.md");
+}

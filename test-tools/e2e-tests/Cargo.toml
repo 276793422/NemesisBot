@@ -41,6 +41,10 @@ futures = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 base64 = { workspace = true }
+# v3 会话记录面读侧（sanitize_path_segment + typed home 解析）——与生产
+# resolve_session_record_root 的 session 维同构（agent-bench 同款）。
+nemesis-path = { workspace = true }
+nemesis-utils = { workspace = true }
 
 [lints]
 workspace = true

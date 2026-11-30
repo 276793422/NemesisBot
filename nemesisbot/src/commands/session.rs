@@ -53,6 +53,19 @@ pub enum SessionAction {
         #[arg(long)]
         reason: Option<String>,
     },
+    /// 孤儿 home 树对账（v3 批次 5 / 新③；手动两段式，非启动自动清扫）。
+    ///
+    /// 列出 `agents/{类型}/{id}/home` 八根之下没有任何 live meta 指向的
+    /// 孤儿树；锚漂移 / 形态异常条目只列不删（人工裁决）。`--delete`
+    /// 必须搭配 `--yes`（先列单看清再显式确认，无交互提示）。
+    HomesAudit {
+        /// 删除全部「可删除孤儿」（必须与 --yes 同用）。
+        #[arg(long)]
+        delete: bool,
+        /// 删除确认（--delete 缺它 = loud 拒绝）。
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 pub async fn run(action: SessionAction, local: bool) -> Result<()> {
@@ -78,6 +91,9 @@ pub async fn run(action: SessionAction, local: bool) -> Result<()> {
     match action {
         SessionAction::List => list_sessions(&home),
         SessionAction::Show { session_key } => show_turns(&session_key),
+        SessionAction::HomesAudit { delete, yes } => {
+            crate::commands::session_homes_audit::run_audit(&home, delete, yes)
+        }
         SessionAction::Fork {
             session_key,
             at,

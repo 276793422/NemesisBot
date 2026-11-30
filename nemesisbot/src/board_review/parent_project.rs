@@ -383,6 +383,8 @@ pub(super) async fn review_parent_issue(
             lens_reference.as_deref(),
             // 父单收口不走跨轮缺口清账（见 prompt 构建处注释）。
             &[],
+            // B7：父单评审无执行会话归属 → `_no_session` 安全网。
+            None,
         )
         .await
         {
@@ -1135,6 +1137,8 @@ pub(super) async fn review_project_completion(
             lens_reference.as_deref(),
             // 项目收口不走跨轮缺口清账（同父单口径）。
             &[],
+            // B7：项目评审无执行会话归属 → `_no_session` 安全网。
+            None,
         )
         .await
         {

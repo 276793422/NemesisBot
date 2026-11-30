@@ -820,7 +820,7 @@ async fn publish_rejects_missing_source_directory_source_and_bad_ref() {
     assert!(err.contains("asset ref may only contain"), "got: {err}");
 }
 
-/// workspace 内绝对路径受理（resolve_workspace_path 的 is_absolute 臂，
+/// workspace 内绝对路径受理（resolve_publish_source 的 is_absolute 臂，
 /// canonicalize 后仍在界内）；gateway 落盘的 asset_node_id 文件随 bundle
 /// 透传（read_asset_node_id 成功读臂，值被 trim）。
 #[tokio::test]
@@ -1153,4 +1153,95 @@ fn sweep_stale_parts_missing_dir_is_zero() {
     let (_dir, ws) = temp_workspace();
     let tool = BoardAssetTool::new(ws);
     assert_eq!(tool.sweep_stale_parts(std::time::Duration::ZERO), 0);
+}
+
+// ---------------------------------------------------------------------------
+// 会话资产区（2026-11-30 U5 根修）：publish 相对路径优先锚调用方会话 home
+// ---------------------------------------------------------------------------
+
+// Windows-form helper（singleton_test_home）在 Linux nightly 编译期消失，
+// 测试同形态标记。
+#[cfg(windows)]
+// 持 GLOBAL_STATE_LOCK 跨 await 是刻意的测试串行化（同 image_gen_tool
+// tests.rs 纪律：全局态用例与 mock server await 窗口互斥）。
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn publish_relative_path_prefers_session_home() {
+    let _g = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let home = crate::tests::singleton_test_home();
+    let ws = home.parent().unwrap().join("ws_pubhome");
+    std::fs::create_dir_all(&ws).expect("mkdir workspace");
+
+    // 绑定唯一会话键（meta 落沙箱 home 的 session_logs；home 持久目录）。
+    let session_key = format!(
+        "agent:main:session:pubhome-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    nemesis_agent::session_home::assign_session_home(&ws, &session_key).expect("assign");
+    let session_home =
+        nemesis_agent::session_home::resolve_session_home(&ws, &session_key).expect("bound");
+
+    // 产物只落会话 home（generate_image 2026-11-12 后的实际形态）；
+    // workspace 根放同名**异内容**文件，钉死「home 优先、不静默漂到根」。
+    let content = b"home-png-bytes";
+    let rel = std::path::Path::new("images")
+        .join("board_uat")
+        .join("ui.png");
+    std::fs::create_dir_all(session_home.join("images").join("board_uat")).expect("mkdir home");
+    std::fs::write(session_home.join(&rel), content).expect("write home product");
+    std::fs::create_dir_all(ws.join("images").join("board_uat")).expect("mkdir ws");
+    std::fs::write(ws.join(&rel), b"workspace-decoy").expect("write decoy");
+
+    let url_path = nemesis_path::resolve_asset_node_url_path_in_workspace(&ws);
+    std::fs::create_dir_all(url_path.parent().unwrap()).expect("mkdir config");
+    std::fs::write(&url_path, "http://192.168.1.10:49100/\n").expect("write url");
+
+    let tool = BoardAssetTool::new(ws.clone()).with_homes_root(ws.clone());
+    let args = serde_json::json!({
+        "action": "publish",
+        "path": rel.to_string_lossy(),
+    })
+    .to_string();
+    let ctx = RequestContext::new("web", "chat-1", "user", &session_key);
+    let out = tool.execute(&args, &ctx).await.expect("publish ok");
+    let bundle_line = out
+        .lines()
+        .find(|l| l.trim_start().starts_with('{'))
+        .expect("bundle json line in output");
+    let bundle: serde_json::Value = serde_json::from_str(bundle_line.trim()).expect("bundle json");
+    assert_eq!(
+        bundle["sha256"],
+        nemesis_board::sha256_bytes(content),
+        "publish 必须取会话 home 副本，不是 workspace 根诱饵"
+    );
+}
+
+#[tokio::test]
+async fn publish_with_homes_root_falls_back_to_workspace_for_unbound_session() {
+    // homes_root 已注入但会话未绑定 → 相对路径回落 workspace 根（存量
+    // 行为零变化；resolve_session_home 对未绑定键返回 None）。
+    let (_guard, ws) = temp_workspace();
+    let source = ws.join("report.md");
+    let content = b"# ws root copy";
+    std::fs::write(&source, content).expect("write source");
+    let url_path = nemesis_path::resolve_asset_node_url_path_in_workspace(&ws);
+    std::fs::create_dir_all(url_path.parent().unwrap()).expect("mkdir config");
+    std::fs::write(&url_path, "http://192.168.1.10:49100/\n").expect("write url");
+
+    let tool = BoardAssetTool::new(ws.clone()).with_homes_root(ws.clone());
+    let args = serde_json::json!({ "action": "publish", "path": "report.md" }).to_string();
+    let out = tool.execute(&args, &ctx()).await.expect("publish ok");
+    let bundle_line = out
+        .lines()
+        .find(|l| l.trim_start().starts_with('{'))
+        .expect("bundle json line in output");
+    let bundle: serde_json::Value = serde_json::from_str(bundle_line.trim()).expect("bundle json");
+    assert_eq!(bundle["sha256"], nemesis_board::sha256_bytes(content));
+    let copied = ws.join("board").join("assets").join("report.md");
+    assert_eq!(std::fs::read(&copied).expect("read copy"), content);
 }

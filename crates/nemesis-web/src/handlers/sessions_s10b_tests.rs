@@ -292,13 +292,21 @@ async fn delete_default_soft_moves_jsonl_to_trash_both_ctx_shapes() {
         total, 0,
         "软删把 jsonl 移入回收站（handler 侧，loopless 也生效）"
     );
-    // 移动而非删除：原文躺在回收站条目里（tempdir home 之下）。
+    // 移动而非删除：记录面躺在回收站条目里（tempdir home 之下）。7A
+    // 整树形态（v3 批次 5）：批次 1 写侧定形让新会话带锚（chat 类型段
+    // home），trash 走整树臂——树整体进 entry/home/，树内 chat_log.jsonl
+    // 即记录面；平面位 entry/chat.jsonl 只在定形前旧半段残留时才有。
     let moved = nemesis_path::resolve_trash_sessions_dir_in_workspace(
         &nemesis_path::default_path_manager().workspace(),
     )
     .join(&entry)
-    .join("chat.jsonl");
-    assert!(moved.exists(), "jsonl 应已移入回收站: {}", moved.display());
+    .join("home")
+    .join("chat_log.jsonl");
+    assert!(
+        moved.exists(),
+        "jsonl 应已移入回收站（整树 entry/home/）: {}",
+        moved.display()
+    );
     nemesis_agent::chat_trash::trash_purge(&entry).unwrap();
 
     // Live store ctx（生产形态）：detach + trash 移动，回执同形。

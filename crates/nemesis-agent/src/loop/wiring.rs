@@ -208,6 +208,23 @@ impl AgentLoop {
         *self.memory.memory_inject_cfg.write() = (auto_inject, top_k);
     }
 
+    /// v3 批次 4（①）：装配注入通道的会话域解析器（与 memory 工具的
+    /// `with_session_domain_resolver` 同源同语义——单一真相源
+    /// `session_home::resolve_session_memory_domain`，装配侧闭包注入）。
+    /// `Some(dir)` = 会话私有域 manager；`None` = 回落固定臂
+    /// （`set_memory_inject` 的 manager——主 loop=主域、项目 loop=项目
+    /// 域/自建域）。不装（缺省）= 全部会话走固定臂（行为零变化）。
+    /// 解析器在装配闭包侧自缓存（loop 槽纯路由，per-round 调用零重建）。
+    #[cfg(feature = "memory")]
+    pub fn set_memory_inject_domain_resolver(
+        &self,
+        resolver: Option<
+            Arc<dyn Fn(&str) -> Option<Arc<nemesis_memory::manager::MemoryManager>> + Send + Sync>,
+        >,
+    ) {
+        *self.memory.memory_inject_domain_resolver.write() = resolver;
+    }
+
     /// Attach an approval gate to the memory executor (if one was stashed). After
     /// this, agent `memory_store`/`memory_forget` calls require approval.
     #[cfg(feature = "memory")]

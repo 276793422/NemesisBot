@@ -10,6 +10,13 @@
 //! 远非瓶颈；不缓存换「fork 写 meta 后立即生效」的零失效成本。消费方 =
 //! uploads 预取（admission/run_loop）、generate_image、plans 放行目录、
 //! memory 选域、hydrate 回退查找——全部经本模块，禁止各自读 meta。
+//!
+//! D22 MAX_PATH 样本（v3 批次 6）：树内最深尾段 =
+//! `agents/heartbeat/{32hex}/home/llm/{26字符时间戳}_{3hex}_subagent/{N}.AI.Response.raw.json`
+//! 共 122 字符（heartbeat=最长类型段，llm 轮目录含 subagent tag=最深产物）；
+//! 典型 workspace 根全路径 ~163~173 字符，至 Windows 默认 MAX_PATH 260
+//! 余量 ~90。workspace 根路径 < ~120 字符即安全（Rust std 不自动加 `\\?\`
+//! 长路径前缀，exe 未启 longPathAware——保持 workspace 简短是唯一指引）。
 
 use std::path::{Path, PathBuf};
 
@@ -25,8 +32,13 @@ use crate::chat_log;
 /// 解析点落地为代码强制：形态不符 = None（lenient 降级，资产落全局旧
 /// 位置）——与「未绑定」同路径，零新增失败面；后续 `assign_session_home`
 /// 幂等分支走同一校验，污染值会被下次分配自然覆盖自愈。
-fn is_controlled_home_id(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+/// pub（2026-11-28 v3 批次 0 → 批次 5）：chat_log 记录面根分派与 bot 侧
+/// 孤儿 home 对账 CLI（session homes-audit）同源消费（单一校验真相源，
+/// 不再各处复抄正则）。真相源上移（v3 批次 6）：形态校验落 nemesis-path
+/// （路径段职责；锚驱动树枚举同源消费），本函数为委托薄包装（调用面
+/// 不变）。
+pub fn is_controlled_home_id(id: &str) -> bool {
+    nemesis_path::is_controlled_home_id(id)
 }
 
 /// 会话绑定的资产区 agent id（None = 未绑定/会话不存在/meta 损坏/形态
@@ -37,13 +49,47 @@ pub fn resolve_home_agent_id(session_key: &str) -> Option<String> {
         .filter(|id| !id.is_empty() && is_controlled_home_id(id))
 }
 
-/// 会话资产区 home 绝对路径（`<workspace>/agents/<id>/home`）。未绑定 =
-/// None，调用方回落全局旧位置。
+/// 会话 home 路由锚全量（v3 批次 1 类型感知）：`(id, 类型段)`。类型段
+/// None = 存量绑定（拍板 4：扁平 `agents/{id}/home` 永久保留）。
+/// 白名单校验与 [`chat_log::resolve_session_record_root`] 同源。
+/// pub(crate)（v3 批次 5）：chat_trash 整树回收站的删除/恢复模式判定
+/// 与原位重算同源消费（C16 三元组真相源，不再复抄锚读取）。
+pub(crate) fn resolve_home_anchor(session_key: &str) -> Option<(String, Option<String>)> {
+    let meta = chat_log::read_session_meta_full(session_key)?;
+    let id = meta
+        .home_agent_id
+        .filter(|id| !id.is_empty() && is_controlled_home_id(id))?;
+    let t = meta
+        .home_type
+        .filter(|t| nemesis_path::session_kind::is_valid_type_segment(t));
+    Some((id, t))
+}
+
+/// 会话资产区 home 绝对路径。类型感知（批次 1）：meta 带 `home_type`
+/// （v3 定形会话）→ `agents/{类型}/{id}/home`；只带 id（存量绑定）→
+/// 扁平 `agents/{id}/home`（拍板 4 原地）。未绑定 = None，调用方回落
+/// 全局旧位置。全部资产消费方（uploads/images/plans/memory 域）经本单点
+/// 自动跟随类型感知。
 pub fn resolve_session_home(workspace: &Path, session_key: &str) -> Option<PathBuf> {
-    let id = resolve_home_agent_id(session_key)?;
-    Some(nemesis_path::resolve_agent_home_in_workspace(
-        workspace, &id,
+    let (id, t) = resolve_home_anchor(session_key)?;
+    Some(nemesis_path::resolve_typed_agent_home_in_workspace(
+        workspace,
+        t.as_deref(),
+        &id,
     ))
+}
+
+/// v3 批次 3（B6/B8，2026-11-28）：报文面根解析——**读侧零副作用**。
+///
+/// 会话 `llm/` 轮目录的归属解析：键可解析（有 home——typed 定形会话或
+/// 存量绑定的扁平资产区）→ `Some(home/llm)`；未绑定 / 不分配档（subagent /
+/// workflow 节点 / legacy）/ 锚非法 → `None`（调用方落 `logs/request_logs/
+/// _no_session/` 安全网）。刻意走读侧（[`resolve_session_home`]）而非
+/// `get_or_create_session_home`：观察者与前端直读面都不许为归因键凭空
+/// 铸 home（board-review 归因到本机不存在的远端执行会话键时，写侧定形
+/// 会造幻影树）。写位分配归集群 observer 的 B 端装配点（真实会话）。
+pub fn resolve_llm_log_dir(workspace: &Path, session_key: &str) -> Option<PathBuf> {
+    resolve_session_home(workspace, session_key).map(|home| home.join("llm"))
 }
 
 /// 存量项目会话资产树惰性迁移（2026-11-16 污染修复配套）。
@@ -66,7 +112,15 @@ pub fn migrate_stale_project_session_home(workspace: &Path, session_key: &str) {
     let Some(id) = resolve_home_agent_id(session_key) else {
         return;
     };
-    let main_home = nemesis_path::resolve_agent_home_in_workspace(workspace, &id);
+    // 类型感知（批次 1）：主侧树位置随 meta.home_type（typed 会话主侧 =
+    // v3 树内目录；存量绑定 = 扁平位）。项目侧旧树恒扁平公式（污染只
+    // 发生在修复前的扁平形态）。
+    // 扁平位显式走 typed(None)（2026-11-30 实体 home 收口：实体函数已
+    // 改指 agents/agent/ 段，不再表达扁平语义——本函数两臂都是**会话**
+    // 存量位，不能跟着实体收口漂移）。
+    let main_home = resolve_session_home(workspace, session_key).unwrap_or_else(|| {
+        nemesis_path::resolve_typed_agent_home_in_workspace(workspace, None, &id)
+    });
     if main_home.is_dir() {
         return; // 已在正确位置（或已迁移过）
     }
@@ -77,7 +131,10 @@ pub fn migrate_stale_project_session_home(workspace: &Path, session_key: &str) {
     else {
         return;
     };
-    let legacy_home = nemesis_path::resolve_agent_home_in_workspace(Path::new(&project_path), &id);
+    // 项目侧旧树恒扁平公式（污染只发生在修复前的扁平形态；typed(None)
+    // 显式表达，2026-11-30 实体收口后实体函数不再指扁平位）。
+    let legacy_home =
+        nemesis_path::resolve_typed_agent_home_in_workspace(Path::new(&project_path), None, &id);
     if !legacy_home.is_dir() {
         return; // 项目侧无旧树（未受污染的会话 / project_path 已失效）
     }
@@ -130,6 +187,14 @@ pub fn migrate_stale_project_session_home(workspace: &Path, session_key: &str) {
 /// logs_sweeper 孤儿清扫）全按主 workspace 寻址——删项目会话留孤儿文件在
 /// 用户项目目录。修复后写侧改锚主 workspace，本函数把设备上已长出的旧
 /// 文件搬回。
+///
+/// v3 批次 1 注记：本函数保持**平面公式寻址，不做定形感知分派**——它由
+/// `assign_session_home_id` 在定形链内调用（此刻类型段未写，若经
+/// `session_todo_write_path` 定形寻址会递归回 `ensure_record_shaping` 无限
+/// 循环）。搬移目标恒为主侧平面位：typed 会话定形后 todowrite 全量提交落
+/// `home/todo.json`（双读树内优先），平面位搬入的旧内容在下次全量提交后
+/// 自然失活——todo 是模型态易失数据，可见性窗口损失可接受，不为此引入
+/// 递归风险。
 ///
 /// 搬移策略：同卷 rename 优先；失败（跨卷 / 句柄占用 / 并发）复核主侧
 /// 目标仍缺席后 copy + 删源（单文件，无需递归）。**主侧已在 = 主侧胜**：
@@ -212,19 +277,45 @@ fn remove_project_sessions_shell(legacy_todo: &Path) {
 /// 无血缘 = None（维持现状：对话组 → 主域、项目组 → 项目 agent 域，行为
 /// 零变化）。装配侧经 `MemoryToolExecutor::with_session_domain_resolver`
 /// 注入，运行时按 session_key 懒构造。
+///
+/// v3 批次 4（新① 存量双轨 + ④ worker 归置）扩面：私有池家族从
+/// 「fork 血缘」扩为三支——
+/// - **fork 血缘**（不变）；
+/// - **新建项目会话**（meta `home_type == "project"`）：会话私有池，与
+///   存量项目会话（`home_type` 缺席 → None → 调用方回落项目 agent 镜像
+///   域）双轨并存——存量维持镜像池行为零变化，新建落会话树内；
+/// - **新建 cluster worker 会话**（meta `home_type == "cluster"`）：B 端
+///   worker 的 memory 工具落会话私有池（④，随 v3 会话 home，与项目同
+///   规则）——worker 侧 store 不再泄进本地用户全局池。
+///
+/// 对话族/IM 等其余类型段（含新建 chat 会话）恒 None → 全局池（验收
+/// 线：普通会话全局池）。判据单一真相源 = meta（`home_type` 由批次 1/2
+/// 分配点写齐；缺席 = 存量，双轨分流锚）。
 pub fn resolve_session_memory_domain(workspace: &Path, session_key: &str) -> Option<PathBuf> {
     let meta = chat_log::read_session_meta_full(session_key)?;
-    meta.parent.as_ref().filter(|p| !p.trim().is_empty())?;
+    let fork_lineage = meta.parent.as_ref().is_some_and(|p| !p.trim().is_empty());
+    let seg = meta.home_type.as_deref().unwrap_or("");
+    let private_pool_family = fork_lineage
+        || seg == nemesis_path::session_kind::PROJECT_TYPE_SEGMENT
+        || seg
+            == nemesis_path::session_kind::SessionKind::Cluster
+                .type_segment()
+                .unwrap_or_default();
+    if !private_pool_family {
+        return None;
+    }
     let home = resolve_session_home(workspace, session_key)?;
     Some(home.join("memory").join("memory_vector"))
 }
 
-/// 为新会话分配资产区 id（uuid simple）+ 物化空 home 目录 + 落 meta。
-/// 幂等：已有绑定 = 原样返回不覆盖（fork 已写 / 并发分配窗口的赢家优先）。
-/// 返回生效的 id。失败（meta 写不进 / 目录建不了）= Err，调用方决定整体
-/// 失败或 lenient（create 主流程建议 lenient——资产区是增量能力，不得
-/// 绑架会话创建）。
-pub fn assign_session_home(workspace: &Path, session_key: &str) -> Result<String, String> {
+/// 为新会话分配资产区 id（uuid simple）+ 落 meta（**不物化目录**——
+/// 物化由 [`assign_session_home`] 按 meta.home_type 类型感知执行；v3
+/// 定形时序（批次 1）需要「先绑 id → 写类型段 → 再物化」三步分离，否则
+/// 定形会先落一个空扁平目录再落树内目录，残留空壳）。幂等：已有绑定 =
+/// 原样返回不覆盖（fork 已写 / 并发分配窗口的赢家优先），幂等分支顺带
+/// 惰性迁移（2026-11-16/17：存量项目树与 todo 搬回主 workspace）。失败
+/// （meta 写不进）= Err。
+pub fn assign_session_home_id(workspace: &Path, session_key: &str) -> Result<String, String> {
     if let Some(existing) = resolve_home_agent_id(session_key) {
         // 幂等分支顺带惰性迁移（2026-11-16）：绑定在但主侧树缺席时，
         // 存量项目树搬回主 workspace——消息路径（admission/binding）与
@@ -246,24 +337,68 @@ pub fn assign_session_home(workspace: &Path, session_key: &str) -> Result<String
             ));
         }
     }
-    // 目录物化（幂等 create_dir_all）：分配即物化——fork ghost 分支、
-    // 消费方落盘、验收面都无需再特判「绑定在目录不在」。
-    let home = nemesis_path::resolve_agent_home_in_workspace(workspace, &id);
+    Ok(id)
+}
+
+/// 为新会话分配资产区 id + 类型感知物化 home 目录。幂等（绑定已在了
+/// 就地物化）。目录位置随 meta.home_type：typed 会话 → v3 树内
+/// `agents/{类型}/{id}/home`；存量绑定 → 扁平位（拍板 4）。返回生效的
+/// id。失败（meta 写不进 / 目录建不了）= Err，调用方决定整体失败或
+/// lenient（create 主流程建议 lenient——资产区是增量能力，不得绑架会话
+/// 创建）。
+pub fn assign_session_home(workspace: &Path, session_key: &str) -> Result<String, String> {
+    let id = assign_session_home_id(workspace, session_key)?;
+    // 物化（幂等 create_dir_all）：分配即物化——fork ghost 分支、消费方
+    // 落盘、验收面都无需再特判「绑定在目录不在」。位置类型感知。
+    let home = resolve_session_home(workspace, session_key)
+        .ok_or_else(|| format!("session home 锚回读失败: {session_key}"))?;
     std::fs::create_dir_all(&home)
         .map_err(|e| format!("session home 目录创建失败（{home:?}）: {e}"))?;
     Ok(id)
 }
 
-/// 复制源会话资产区整树到新会话（fork copy-on-fork）。返回新绑定 id。
+/// v3 批次 2（A1 统一收口，2026-11-28）：全族分配统一入口——幂等
+/// get-or-create。实现与 [`crate::chat_log::ensure_record_shaping`] 同源
+/// （快路径直返 / 不分配档永不进树 / 存量平面原地保护 / SHAPING_LOCK 锁
+/// 内重查 / 绑 id → 写类型段 → 类型感知物化 → 空扁平壳摘除）：分配档
+/// 会话返回物化后的 `Some(home)`；存量平面（拍板 4 原地承诺）与不分配档
+/// （legacy / subagent / workflow 节点 / eval 岛）返回 `None`（资产走全局
+/// 旧位置，零行为变化）。
 ///
-/// 契约（2026-11-12 计划）：**先复制树，成功后才写新会话 meta**——复制
-/// 失败时新会话 meta 尚未写绑定、半残树已在函数内部 best-effort 清扫，
-/// 调用方按 fork 整体失败回退即可（无半绑定会话、无孤儿资产树；仅血缘
-/// meta 可能残留为孤儿——无 jsonl，sessions.list 不可见）。
+/// 与 [`assign_session_home`]（只绑 id、按 meta 现状物化——类型段缺席时
+/// 物化扁平位）的差异：**类型段在分配点写齐**——新会话首次装配
+/// （sessions.create / bindings / admission 惰性补分配）即定型进树，不再
+/// 依赖首次 append 的内联定形兜底；早于首条记录落盘的资产（uploads 预取
+/// 等）从此直接落树内 home，消除「扁平壳先接客 → 壳非空摘不掉 → 资产/
+/// 记录跨根分裂」的窗口。内部失败已 lenient（定形 warn 留痕后回
+/// GlobalFlat）——None 语义统一为「本次不进树，调用方走全局旧位置」。
+pub fn get_or_create_session_home(session_key: &str) -> Option<PathBuf> {
+    match chat_log::ensure_record_shaping(session_key) {
+        crate::chat_log::RecordRoot::SessionHome(home) => Some(home),
+        crate::chat_log::RecordRoot::GlobalFlat => None,
+    }
+}
+
+/// 复制源会话资产区到新会话 home（fork copy-on-fork）。返回新会话 home id。
 ///
-/// 源未绑定 = lenient no-op（返回 None，新会话同样不绑定，行为对齐源）。
-/// 源绑定在但目录缺席 = 新会话绑定全新空 home（继承绑定关系不继承资产）。
-/// 目标已存在（极端并发 uuid 撞车）= 诚实 Err。
+/// 契约（v3 批次 1 重构）：**新会话的 home 锚与树由 jsonl 首写定形建立**
+/// （[`crate::session_fork::fork_session_opts`] 锚继承前置——typed 源的
+/// 锚/类型段与项目绑定在 create 前已预写进 meta），本函数只负责**资产
+/// 携带**：把源 home 的资产条目合并复制进新 home，记录集（chat_log.jsonl /
+/// sidecar 家 / boundary / ledger / session.json / todo / wip / capture /
+/// llm——[`crate::chat_log::home_files::RECORD_ENTRY_NAMES`]）一律排除。
+/// 整树复制 + 锚改写的旧形态在 v3 布局下是双因事故：源的全量 chat_log.jsonl
+/// 被复制进新 home 后，读侧树内优先命中复制副本，fork 切断行（定形树里
+/// 的那份）被静默遮蔽，分支拿到的是未切断的源全量历史。
+///
+/// 源未绑定 = lenient no-op（返回 `Ok(None)`，新会话行为对齐源）。
+/// 新会话锚缺席（边角：非分配档 fork / 直接调用本函数而未经 fork 主链）
+/// = 诚实建立全新空 home（继承源类型段不继承资产——对齐旧「目录缺席」臂）。
+/// 源目录缺席（绑定在树没了）= 无资产可带，fork 照常成立。
+/// 复制失败 = Err（调用方按 fork 整体失败回退；本函数 best-effort 清扫
+/// 整个新 home 树——此刻会话尚未向用户交付，树内只有定形 jsonl 与半份
+/// 资产，endpoint 回退链 delete_session 摘 meta/store/jsonl，树由本函数
+/// 清扫，不留孤儿）。
 pub fn fork_copy_session_home(
     workspace: &Path,
     source_key: &str,
@@ -277,36 +412,68 @@ pub fn fork_copy_session_home(
     let Some(src_home) = resolve_session_home(workspace, source_key) else {
         return Ok(None);
     };
-    if !src_home.is_dir() {
-        // 绑定在但目录缺席（人工删除/迁移残留）= 无资产可复制，新会话
-        // 绑定全新空 home（继承绑定关系但不继承资产——诚实语义）。
-        let new_id = assign_session_home(workspace, new_key)?;
-        return Ok(Some(new_id));
-    }
-    let new_id = uuid::Uuid::new_v4().simple().to_string();
-    let dst_home = nemesis_path::resolve_agent_home_in_workspace(workspace, &new_id);
-    if dst_home.exists() {
-        return Err(format!(
-            "fork home 目标目录已存在（uuid 撞车）: {dst_home:?}"
-        ));
-    }
-    if let Err(e) = copy_dir_recursive(&src_home, &dst_home) {
-        // 半残树清扫：复制失败 = 调用方按 fork 失败整体回退，dst 不留孤儿。
-        cleanup_fork_dst(&dst_home);
-        return Err(e);
-    }
-    chat_log::write_session_home_agent(new_key, &new_id);
-    match resolve_home_agent_id(new_key) {
-        Some(v) if v == new_id => Ok(Some(new_id)),
-        _ => {
-            // 绑定写失败/回读不符 = 新 home 无指向（不可信）→ 整树清扫，
-            // 对齐复制失败臂的「无孤儿资产树」契约。
-            cleanup_fork_dst(&dst_home);
-            Err(format!(
-                "fork home 绑定写入失败（meta 回读不符）: {new_key}"
-            ))
+    // 新会话锚以 jsonl 首写定形的裁决为准——不另铸 uuid、不改锚（改锚 =
+    // 定形树成孤儿 + 切断 jsonl 被源全量副本遮蔽，见函数文档）。
+    let Some(new_home) = resolve_session_home(workspace, new_key) else {
+        // 新会话未定形（边角）：诚实建立全新空 home（继承源类型段）。
+        let src_meta = chat_log::read_session_meta_full(source_key);
+        let src_type = src_meta.as_ref().and_then(|m| {
+            m.home_type
+                .as_deref()
+                .filter(|t| nemesis_path::session_kind::is_valid_type_segment(t))
+        });
+        let id = assign_session_home_id(workspace, new_key)?;
+        if let Some(t) = src_type {
+            chat_log::write_session_home_type(new_key, t);
+        }
+        let dst = nemesis_path::resolve_typed_agent_home_in_workspace(workspace, src_type, &id);
+        std::fs::create_dir_all(&dst)
+            .map_err(|e| format!("session home 目录创建失败（{dst:?}）: {e}"))?;
+        return Ok(Some(id));
+    };
+    let Some(new_id) = resolve_home_agent_id(new_key) else {
+        // resolve_session_home 命中而 id 读不到 = 锚状态自相矛盾（meta 在
+        // 两次读之间被摘除），按复制失败处理（回退链会摘掉半残会话）。
+        cleanup_fork_dst(&new_home);
+        return Err(format!("fork home：新会话锚回读失败: {new_key}"));
+    };
+    // 资产合并复制：逐条目排除记录集（symlink 跳过——防树逃逸）。
+    let entries = match std::fs::read_dir(&src_home) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // 源绑定在但目录缺席（人工删除/迁移残留）= 无资产可带，
+            // 新 home（定形已建）照常成立。
+            return Ok(Some(new_id));
+        }
+        Err(e) => return Err(format!("home 复制：读源目录 {src_home:?} 失败: {e}")),
+    };
+    let mut names: Vec<std::ffi::OsString> = entries
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("home 复制：枚举源目录 {src_home:?} 失败: {e}"))?
+        .into_iter()
+        .map(|e| e.file_name())
+        .collect();
+    // 有序消费 read_dir（跨平台顺序是实现细节，排序让错误现场可复现）。
+    names.sort();
+    for name in names {
+        if chat_log::home_files::is_record_entry_name(&name) {
+            continue;
+        }
+        let from = src_home.join(&name);
+        // symlink_metadata 对断链 symlink 也返回 Ok——file_type 判别即可；
+        // 读不到元数据的条目按不可信跳过。
+        if std::fs::symlink_metadata(&from)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        if let Err(e) = copy_dir_recursive(&from, &new_home.join(&name)) {
+            cleanup_fork_dst(&new_home);
+            return Err(e);
         }
     }
+    Ok(Some(new_id))
 }
 
 /// fork 失败臂清扫：home 树韧性删除 + `agents/<id>/` 空壳父目录摘除。

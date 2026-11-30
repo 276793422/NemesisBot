@@ -422,7 +422,71 @@ fn diag_home(home: &Path) -> String {
         }
         Err(_) => out.push_str("[rpc_cache] <absent>\n"),
     }
+
+    // v3 typed 树形态（B6 起分配档会话的 LLM 信封落
+    // agents/{类型}/{id}/home/llm/，不在 logs 下——超时现场必须能看到树，
+    // 否则「logs 里没有」会被误读成「管线没跑」）。
+    let agents_root = ws.join("agents");
+    match std::fs::read_dir(&agents_root) {
+        Ok(entries) => {
+            let mut segs: Vec<(String, Vec<String>)> = entries
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| {
+                    let mut ids: Vec<String> = std::fs::read_dir(e.path())
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|x| x.file_name().to_string_lossy().into_owned())
+                        .collect();
+                    ids.sort();
+                    (e.file_name().to_string_lossy().into_owned(), ids)
+                })
+                .collect();
+            segs.sort();
+            for (seg, ids) in segs {
+                out.push_str(&format!("[agents/{seg}] {ids:?}\n"));
+            }
+        }
+        Err(_) => out.push_str("[agents/] <absent>\n"),
+    }
     out
+}
+
+/// workspace 全树 needle 证据：列出包含任一 marker 的文件（走查条数/命中数
+/// 双封顶防大树拖垮 panic 现场）。与 [`tree_contains`] 同判据，只是带产出。
+fn ws_needle_evidence(home: &Path, needles: &[&str]) -> String {
+    let ws = home.join("workspace");
+    let mut hits: Vec<String> = Vec::new();
+    let mut visited = 0usize;
+    let mut stack = vec![ws];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > 20_000 {
+                return format!("[ws-needle] walk capped at {visited} entries; hits={hits:?}");
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.is_file()
+                && std::fs::read_to_string(&path)
+                    .map(|text| needles.iter().any(|n| text.contains(n)))
+                    .unwrap_or(false)
+            {
+                hits.push(path.display().to_string());
+                if hits.len() >= 8 {
+                    return format!("[ws-needle] hits(cap8)={hits:?}");
+                }
+            }
+        }
+    }
+    format!("[ws-needle] needles={needles:?} hits={hits:?} walked={visited}")
 }
 
 /// 递归扫描目录下任意文本文件是否包含 needle（二进制/不可读文件跳过）。
@@ -539,12 +603,22 @@ async fn r9_live_cron_on_job_both_branches_fire_and_mark_store() {
     .await;
 
     // --- 分支 A 断言：入站真的到达了 agent 总线扇出（LLM 信封里有消息 + 回复）---
-    let logs = home.join("workspace").join("logs").join("request_logs");
+    // v3 批次 3 B6：分配档会话（cron driver 走 admission 分配）的 LLM 信封落
+    // 会话 typed home 的 home/llm/，workspace/logs/request_logs 只剩解析失败
+    // 的安全网——轮询面收窄为 logs 子树是 B6 前契约。放宽到 workspace 全树：
+    // marker 唯一，在场 = 管线真跑过，与写位解耦。（批次 5 全量「绿」对本
+    // 断言是假绿：live 编排 spawn 的 target/release exe 当时是 v3 前旧货，
+    // resolve_nemesisbot_bin release 优先只看存在性；信封写回旧位 → 断言
+    // 从未对 v3 树验证过。2026-11-28 重编 release 后首跑即四连超时暴露。）
     // 180s：envelope 落盘等待在 workspace 满载（IO 竞态）下 60s 偶发不足，
     // 隔离复跑 5.67s 绿证明纯余量问题，按纪律加负载余量不降断言强度。
-    wait_until(180, "cron branch A LLM envelope persisted", || {
-        tree_contains(&logs, &msg_a) && tree_contains(&logs, &reply)
-    })
+    let ws_root = home.join("workspace");
+    wait_until_diag(
+        180,
+        "cron branch A LLM envelope persisted",
+        || tree_contains(&ws_root, &msg_a) && tree_contains(&ws_root, &reply),
+        || ws_needle_evidence(&home, &[&msg_a, &reply]),
+    )
     .await;
     assert!(
         mock.hits() >= 1,
@@ -736,23 +810,27 @@ async fn r9_live_dual_node_peer_chat_full_chain_with_cluster_rpc_tool() {
     // 预算 300s：正常全链 ~10s；150s 曾在本机 24 核全量并行矩阵
     // （多 live gateway 测试同跑）下被资源争抢吃光致 flaky（单独串行
     // 复跑 13.84s 全链 PASS，非链路回归）。预算只影响失败路径等待上限。
-    let logs_a = home_a.join("workspace").join("logs");
-    let logs_b = home_b.join("workspace").join("logs");
+    // 轮询面 = workspace 全树（v3 B6 契约）：marker 出现过即管线真跑过，
+    // 不与具体写位耦合——此前靠 admission 路由日志行含原文的顺路落点，
+    // 信封真身在 typed home 的 llm/ 时收窄轮询会假红。
+    let ws_a = home_a.join("workspace");
+    let ws_b = home_b.join("workspace");
     wait_until_diag(
         300,
         "round-trip marker back on A",
-        || tree_contains(&logs_a, &b_reply),
+        || tree_contains(&ws_a, &b_reply),
         || {
             format!(
-                "home_a={}\nhome_b={}",
+                "home_a={}\nhome_b={}\n{}",
                 diag_home(&home_a),
-                diag_home(&home_b)
+                diag_home(&home_b),
+                ws_needle_evidence(&home_a, &[&b_reply])
             )
         },
     )
     .await;
     wait_until(30, "B side processed the peer message", || {
-        tree_contains(&logs_b, &peer_msg)
+        tree_contains(&ws_b, &peer_msg)
     })
     .await;
     // hits 断言必须走 wait_until（CI 实测假红）：round-trip
@@ -947,10 +1025,11 @@ async fn r9_live_workflow_message_trigger_cascades_to_event_trigger() {
     // 广播扇出补证：同一条入站也被 agent 消费（echo 信封落盘）。用 wait_until
     // 而非硬断言——并行多网关负载下 agent LLM 轮可能滞后于 workflow 执行落盘
     // （workflow 两个 wait_until 消耗完 ≠ agent 轮完成；echo 本身就是异步事件）。
-    let logs = home.join("workspace").join("logs");
+    // 轮询面 = workspace 全树（v3 B6：分配档会话信封在 typed home 的 llm/）。
+    let ws_root = home.join("workspace");
     let echo_tag = format!("R9-WF-AGENT-ECHO {tag}");
     wait_until(60, "agent echo envelope (bus fan-out)", || {
-        tree_contains(&logs, &echo_tag)
+        tree_contains(&ws_root, &echo_tag)
     })
     .await;
 
@@ -1059,18 +1138,26 @@ async fn r9_live_heartbeat_two_ticks_passthrough_then_heartbeat_ok_match() {
     let web_port = wait_for_web_port(&home).await;
 
     // 第 1 拍证据：原始 passthrough 文本进了响应信封。
-    let logs = home.join("workspace").join("logs");
-    wait_until(90, "tick1 raw passthrough envelope", || {
-        tree_contains(&logs, &raw_reply)
-    })
+    // 轮询面 = workspace 全树（v3 B6：heartbeat 键定形 Heartbeat 类型段 →
+    // 信封在 agents/heartbeat/{id}/home/llm/，不在 workspace/logs 下）。
+    let ws_root = home.join("workspace");
+    wait_until_diag(
+        90,
+        "tick1 raw passthrough envelope",
+        || tree_contains(&ws_root, &raw_reply),
+        || ws_needle_evidence(&home, &[&raw_reply]),
+    )
     .await;
     // 信封落盘与第 2 拍 LLM 请求之间存在竞态窗口（tick2 可能已发），只断下界。
     assert!(mock.hits() >= 1, "at least one tick served so far");
 
     // 第 2 拍证据：HEARTBEAT_OK（连同前后空白出现在 wire 上，trim 命中归一臂）。
     // 5 分钟钳制下限节奏（BUG-64 收编后契约）：第二拍 ≈+301s，窗口给足余量。
-    wait_until(360, "tick2 HEARTBEAT_OK envelope", || {
-        mock.hits() >= 2 && tree_contains(&logs, "HEARTBEAT_OK")
+    // 540s：301s 结构地板只给 360s 留 59s 余量，共享机全量并行负载下
+    // （他人进程 + 4794 并行测试）tokio interval 漂移超窗——隔离复跑绿
+    // 证明纯余量问题，按 cron 同款纪律加负载余量不降断言强度。
+    wait_until(540, "tick2 HEARTBEAT_OK envelope", || {
+        mock.hits() >= 2 && tree_contains(&ws_root, "HEARTBEAT_OK")
     })
     .await;
     assert_eq!(
@@ -1179,15 +1266,23 @@ async fn r9_live_approval_ask_rule_denies_via_web_approval_timeout() {
     tokio::time::sleep(Duration::from_secs(5)).await;
 
     // 发生（deny 工具结果回灌后的续轮）。
-    let logs = home.join("workspace").join("logs");
+    // 轮询面 = workspace 全树（v3 B6：分配档会话信封在 typed home 的 llm/）。
+    let ws_root = home.join("workspace");
     // 420s：deny 来自 approval_timeout_secs=300 的审批超时（结构定值，
     // 见函数头注释的根因记录），在其后秒级完成；420s 留足 boot +
     // 终轮余量。
     wait_until_diag(
         420,
         "second round final text after deny",
-        || mock.hits() >= 2 && tree_contains(&logs, &final_text),
-        || format!("mock.hits={}\n{}", mock.hits(), diag_home(&home)),
+        || mock.hits() >= 2 && tree_contains(&ws_root, &final_text),
+        || {
+            format!(
+                "mock.hits={}\n{}\n{}",
+                mock.hits(),
+                diag_home(&home),
+                ws_needle_evidence(&home, &[&final_text])
+            )
+        },
     )
     .await;
 
@@ -1199,7 +1294,7 @@ async fn r9_live_approval_ask_rule_denies_via_web_approval_timeout() {
     );
 
     // 诊断性软输出（不作硬断言）：安全审计痕迹的确切格式随配置变化。
-    let audit_dir = logs.join("security");
+    let audit_dir = home.join("workspace").join("logs").join("security");
     if audit_dir.exists() {
         println!(
             "[r9-live] security audit dir contents: {:?}",
@@ -1615,10 +1710,22 @@ async fn r10_live_dual_node_callback_roundtrip_and_forged_error_route() {
     .await;
 
     // 回调把工具结果灌回 → A 续行轮消费脚本第 2 格产出终文本信封（回调链铁证）。
-    let logs_a = home_a.join("workspace").join("logs");
-    wait_until(150, "resumed final text after B-side degradation", || {
-        mock_a.hits() >= 2 && tree_contains(&logs_a, &a_final)
-    })
+    // 轮询面 = workspace 全树（v3 B6：A 侧续行主会话是分配档，终文本信封在
+    // typed home 的 llm/，不在 workspace/logs 下——收窄轮询对本断言假红）。
+    let ws_a = home_a.join("workspace");
+    wait_until_diag(
+        150,
+        "resumed final text after B-side degradation",
+        || mock_a.hits() >= 2 && tree_contains(&ws_a, &a_final),
+        || {
+            format!(
+                "mock_a.hits={}\n{}\n{}",
+                mock_a.hits(),
+                diag_home(&home_a),
+                ws_needle_evidence(&home_a, &[&a_final])
+            )
+        },
+    )
     .await;
     wait_until(20, "driver cron job marked ok", || {
         read_cron_store(&home_a)
@@ -1810,20 +1917,26 @@ async fn r10_live_discovery_lag_unknown_peer_registers_via_rpc_meta() {
     let web_port_a = wait_for_web_port(&home_a).await;
 
     // B 侧处理过消息（LLM 信封含原文）。
-    let logs_b = home_b.join("workspace").join("logs");
+    // 轮询面 = workspace 全树（v3 B6：B 端 worker 报文经双臂路由落
+    // per-task cluster_logs 或会话 typed home 的 llm/，都可能不在 logs 的
+    // 顺路落点上——全树在场判定与写位解耦）。
+    let ws_b = home_b.join("workspace");
     wait_until(150, "B processed cold peer message", || {
-        tree_contains(&logs_b, &peer_msg)
+        tree_contains(&ws_b, &peer_msg)
     })
     .await;
 
     // A 侧续行轮产出自己的终文本 = B 的回调真的沿「刚注册的 127.0.0.1:<真实
     // rpc 口>」回来了（若注册分支没跑、落到 unwrap_or(21949) 回退地址，回调必
     // 迷失，A 永远到不了终文本）——判别力不变。
-    let logs_a = home_a.join("workspace").join("logs");
-    wait_until(
+    // 轮询面 = workspace 全树（v3 B6：A 侧续行主会话分配档，终文本信封在
+    // typed home 的 llm/）。
+    let ws_a = home_a.join("workspace");
+    wait_until_diag(
         150,
         "final text after callback along freshly-registered route",
-        || tree_contains(&logs_a, "R10-LAG-FINAL-DONE"),
+        || tree_contains(&ws_a, "R10-LAG-FINAL-DONE"),
+        || ws_needle_evidence(&home_a, &["R10-LAG-FINAL-DONE"]),
     )
     .await;
     wait_until(20, "lag driver cron job marked ok", || {

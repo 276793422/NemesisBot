@@ -196,22 +196,13 @@ pub fn build_agent_loop_from_spec(
     }
     let project_dir = spec.exec_root.clone();
 
-    // （项目 home 收编）：项目 agent home 物化（memory/plans/
-    // checkpoints 子目录 ensure）。None = 非项目形态（主/记录）零变化。
-    // 物化失败与「执行根目录不存在」同姿态——诚实报错（manager 侧 warn +
-    // skip 不炸 gateway）：home 数据面写不进去的 loop 装了也是哑的。
-    let agent_home = match spec.agent_home.clone() {
-        Some(home) => {
-            for sub in ["memory", "plans", "checkpoints"] {
-                let dir = home.join(sub);
-                std::fs::create_dir_all(&dir).map_err(|e| {
-                    anyhow::anyhow!("agent home 子目录物化失败: {} ({})", dir.display(), e)
-                })?;
-            }
-            Some(home)
-        }
-        None => None,
-    };
+    // （项目 home 收编 → 惰性物化 2026-11-30）：home 目录**不再预建**——
+    // 三件资产柜（plans/checkpoints/memory）各自由首次真实资产写入落盘：
+    // write/edit 落盘前 create_dir_all(parent)、checkpoint persist/init_shadow
+    // mkpath、memory 域写时建目录（懒建安全性逐路径核实）。None = 非项目
+    // 形态（主/记录）零变化。项目「注册 ≠ 有目录」：projects.create 只
+    // 登记记录（tasks.db agents 表），目录等第一次资产写入才出现。
+    let agent_home = spec.agent_home.clone();
 
     // 1. config.json + 模型解析：与主 loop 同源（同一 config.json 唯一依据）。
     //    模型热切（修订）：spawn 后不再"重启才生效"——
@@ -696,20 +687,24 @@ pub fn build_agent_loop_from_spec(
     // （项目 home 收编）：项目 home 在场 = 记忆数据落
     // `<home>/memory/memory_vector`（项目记忆与会话记忆隔离），
     // 与主会话/自建域互不可见；config 仍用主 ws（既有语义）。
+    // v3 批次 4（①②）：固定臂 manager 提为具名绑定——既喂工具 executor
+    // 主域臂，也喂注入通道固定臂（下方注入装配）。
+    #[cfg(feature = "memory")]
+    let spec_memory_fixed = if let Some(ref home) = agent_home {
+        memory_manager_for_data_dir(shared, &home.join("memory").join("memory_vector"))
+    } else {
+        memory_manager_for_namespace(shared, &spec.memory_namespace)
+    };
     tool_config.memory_executor = {
         #[cfg(feature = "memory")]
         {
-            let mgr = if let Some(ref home) = agent_home {
-                memory_manager_for_data_dir(shared, &home.join("memory").join("memory_vector"))
-            } else {
-                memory_manager_for_namespace(shared, &spec.memory_namespace)
-            };
-            // 会话资产区（2026-11-12，拍板「只在分叉时分叉」）：项目 loop
-            // 同注 fork 独立域解析器——homes_root = 主 workspace（2026-11-16
+            // 会话资产区（2026-11-12，拍板「只在分叉时分叉」；v3 批次 4 扩面
+            // 后解析臂= fork / 新建项目 / 新建 cluster worker 私有池）：项目
+            // loop 同注独立域解析器——homes_root = 主 workspace（2026-11-16
             // 污染修复：项目会话 home 树统一锚主 workspace，不再落项目
-            // 目录——项目目录是用户真实工作树）；非 fork 会话回落上面选出的
-            // mgr（主镜像域 / 项目 agent 域，行为零变化）。
-            mgr.map(|mgr| {
+            // 目录——项目目录是用户真实工作树）；解析 None 会话回落固定臂
+            // spec_memory_fixed（主镜像域 / 项目 agent 域，存量行为零变化）。
+            spec_memory_fixed.clone().map(|mgr| {
                 let homes_root = shared.workspace_dir().to_path_buf();
                 let shared_for_domains = shared.clone();
                 let exec = nemesis_memory::memory_tools::MemoryToolExecutor::new(mgr)
@@ -728,6 +723,26 @@ pub fn build_agent_loop_from_spec(
             None
         }
     };
+    // v3 批次 4（①②）：spec 形态 loop 注入装配（解除下方显式不装配清单中
+    // 的 memory_inject 项）——固定臂 = spec_memory_fixed（项目镜像域/自建
+    // 域）；解析器与主 loop 同源（build_inject_domain_resolver：fork/新建
+    // 项目/新建 cluster worker 私有池）；emb.auto_inject/top_k 读同一
+    // config.enhanced_memory.json（同源门控）。recall gate 随域挂由域构造
+    // 单点 memory_manager_for_data_dir 覆盖（固定臂与解析臂两层都过）。
+    // 注入是只读检索不落盘——项目/自建 loop 开注入不产生跨域写入面。
+    #[cfg(feature = "memory")]
+    {
+        let config_dir = shared.workspace_dir().join("config");
+        let (auto, top_k) = {
+            let emb = nemesis_memory::vector::embedding_config::load_embedding_config(&config_dir);
+            (emb.auto_inject, emb.auto_inject_top_k)
+        };
+        agent_loop.set_memory_inject(spec_memory_fixed.clone(), auto, top_k);
+        agent_loop.set_memory_inject_domain_resolver(Some(build_inject_domain_resolver(shared)));
+        if auto {
+            info!("[AgentFactory] spec loop memory auto-inject enabled (top_k={top_k})");
+        }
+    }
 
     // executor 分离通道锚项目目录（项目会话的 exec/MOVE 工具经子进程在项目
     // cwd 执行；enabled/sandbox 开关与主 loop 同源 config）。：常驻
@@ -822,9 +837,10 @@ pub fn build_agent_loop_from_spec(
             Some(home) => home.join("checkpoints"),
             None => project_checkpoint_dir(&shared.workspace_dir(), &spec.checkpoint_key),
         };
-        if let Some(parent) = cp_dir.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        // 懒落盘（2026-11-30）：不预建父目录——git 后端在首次 checkpoint
+        // 访问时 init_shadow（mkpath 建 repo.git 全路径）；JSON 回落在首次
+        // persist 时 create_dir_all。构造期零写副作用（「项目有会话之后
+        // 才有资产」纪律）。
         let store = Arc::new(nemesis_agent::checkpoint::CheckpointStore::new_with_shadow(
             Some(cp_dir.clone()),
             project_dir.clone(),
@@ -851,10 +867,12 @@ pub fn build_agent_loop_from_spec(
     ));
 
     // 显式不装配（与主 loop 的差异面）：cluster_rpc 工具（无跨节点 RPC 面，
-    // 续行只剩本 loop 的后台子代理形态，见上）/ memory_inject（增强内存是
-    // 主 workspace 资产）/ forge provider 更新（forge 不挂）/ workspace
-    // state manager（见上）/ spawn_daily_* 清扫任务（共享存储的清扫主
-    // loop 侧唯一持有）。
+    // 续行只剩本 loop 的后台子代理形态，见上）/ forge provider 更新（forge
+    // 不挂）/ workspace state manager（见上）/ spawn_daily_* 清扫任务（共享
+    // 存储的清扫主 loop 侧唯一持有）。（v3 批次 4：memory_inject 已解除
+    // 不装配——见上方注入装配段，域感知 + 同源门控；fork/新建项目/新建
+    // cluster worker 落各自私有池，存量会话回落本 loop 固定臂，注入只读
+    // 检索不产生跨域写入面。）
 
     info!(
         model = %model_name,

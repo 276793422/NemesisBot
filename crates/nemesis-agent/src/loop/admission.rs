@@ -356,17 +356,6 @@ impl AgentLoop {
         );
         let start_time = std::time::Instant::now();
 
-        // Emit conversation_start observer event.
-        self.emit_observer_sync(crate::loop_executor::ObserverEvent::ConversationStart {
-            trace_id: trace_id.clone(),
-            session_key: "heartbeat".to_string(),
-            channel: channel.to_string(),
-            chat_id: chat_id.to_string(),
-            sender_id: "heartbeat".to_string(),
-            content: content.to_string(),
-        })
-        .await;
-
         // Heartbeat uses a fresh temporary instance, no history.
         let config = AgentConfig {
             model: self.active_model.read().clone(),
@@ -379,6 +368,28 @@ impl AgentLoop {
         };
         let instance = AgentInstance::new(config);
         let context = RequestContext::new(channel, chat_id, "heartbeat", "heartbeat");
+
+        // A3 完整模板（v3 批次 2，2026-11-28，自决表知情项）：心跳轮次开始
+        // 落聊天记录——user 行先于本轮执行落盘（键 "heartbeat" 走
+        // append_chat_log 内联定形，自动进 `agents/heartbeat/{id}/home/`）。
+        // 无界增长由族级 TTL（C18，30d）整树回收兜底；边界记录豁免维持
+        // （run_loop 按 context.user=="heartbeat" 跳过 boundary，不受本改动
+        // 影响）。
+        crate::chat_log::append_chat_log("heartbeat", "user", content);
+
+        // Emit conversation_start observer event（v3 批次 3 B6：置于 A3
+        // append **之后**——观察者路由按事件 session_key 读侧解析 home，
+        // 首轮心跳此刻尚未定形，emit 在前会把首拍报文错落 `_no_session`
+        // 安全网；定形先行后首拍即路由进 `agents/heartbeat/{id}/home/llm/`）。
+        self.emit_observer_sync(crate::loop_executor::ObserverEvent::ConversationStart {
+            trace_id: trace_id.clone(),
+            session_key: "heartbeat".to_string(),
+            channel: channel.to_string(),
+            chat_id: chat_id.to_string(),
+            sender_id: "heartbeat".to_string(),
+            content: content.to_string(),
+        })
+        .await;
 
         let token = tokio_util::sync::CancellationToken::new();
         let events = self
@@ -427,6 +438,10 @@ impl AgentLoop {
 
         for event in events.iter().rev() {
             if let AgentEvent::Done(msg) = event {
+                // A3：Done 轮补 assistant 行（记录 = 心跳本轮的真实回复）。
+                // Error 终态不落行——对齐主路（finalize_turn_shared 仅成功
+                // 面调用，错误走 Error 事件出站），不造假成功记录。
+                crate::chat_log::append_chat_log("heartbeat", "assistant", msg);
                 return Ok(msg.clone());
             }
         }
@@ -1671,15 +1686,16 @@ impl AgentLoop {
         // 附加注记一并合并进轮次文本。
         // 会话资产区根（2026-11-16 污染修复）：session_homes_root 统一裁决
         // （项目 loop = 主 workspace，不再落项目目录）。会话资产区（2026-11-12）：
-        // 不经 sessions.create 到达的会话在此惰性补分配（幂等——已绑定零写入）；
+        // 不经 sessions.create 到达的会话在此惰性补分配。v3 批次 2（A1
+        // 统一收口）：升级为全族定形入口（幂等——typed 锚齐全快路径零写入；
+        // 主路径本点前首个 append 的内联定形已定型，此为兜底一致面）。None =
+        // 存量平面（lenient）/ 不分配档 / 定形失败（内部 warn 留痕）：
         // 绑定会话的 URL 预取产物落自家 home/uploads，未绑定（存量 lenient /
         // 分配失败）落全局 workspace/uploads——行为零变化。
         let uploads_base = self.session_homes_root();
-        if let Err(e) = crate::session_home::assign_session_home(&uploads_base, &session_key) {
-            tracing::warn!("[admission] lazy home assign failed for {session_key}: {e}");
-        }
+        let _ = crate::session_home::get_or_create_session_home(&session_key);
         let uploads_dir = crate::session_home::resolve_session_home(&uploads_base, &session_key)
-            .map(|h| h.join("uploads"))
+            .map(|h| nemesis_path::resolve_uploads_dir_in_home(&h))
             .unwrap_or_else(|| nemesis_path::resolve_uploads_dir_in_workspace(&uploads_base));
         let (media_for_attach, url_notes) = crate::image_attach::fetch_url_media(
             &msg.media,

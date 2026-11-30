@@ -594,14 +594,30 @@ fn raw_config() -> LoggingConfig {
     }
 }
 
-/// Collect all filenames inside the (single) session directory under `log_dir`.
-fn collect_session_files(log_dir: &Path) -> Vec<String> {
-    let session: std::path::PathBuf = std::fs::read_dir(log_dir)
+/// 解析夹具轮目录（v3 批次 3 B6 后夹具键未绑定 → 落 `_no_session`
+/// 安全网；兼容直接会话目录旧形态）。
+fn resolve_round_dir(log_dir: &Path) -> std::path::PathBuf {
+    let first = std::fs::read_dir(log_dir)
         .unwrap()
         .filter_map(|e| e.ok())
         .find(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
         .map(|e| e.path())
         .expect("session dir exists");
+    if first.file_name().is_some_and(|n| n == "_no_session") {
+        std::fs::read_dir(&first)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+            .map(|e| e.path())
+            .expect("session dir under _no_session")
+    } else {
+        first
+    }
+}
+
+/// Collect all filenames inside the (single) session directory under `log_dir`.
+fn collect_session_files(log_dir: &Path) -> Vec<String> {
+    let session = resolve_round_dir(log_dir);
     std::fs::read_dir(&session)
         .unwrap()
         .filter_map(|e| e.ok())
@@ -769,12 +785,7 @@ fn raw_mode_failure_fallback_writes_error_envelope() {
     observer.on_event(&make_end_event("trace-rawfail", 1));
 
     let log_dir = tmp.path().join("logs").join("llm");
-    let session = std::fs::read_dir(&log_dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .find(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
-        .map(|e| e.path())
-        .expect("session dir exists");
+    let session = resolve_round_dir(&log_dir);
     let raw = std::fs::read_dir(&session)
         .unwrap()
         .filter_map(|e| e.ok())
@@ -829,12 +840,7 @@ fn llm_response_skips_tool_calls_without_name() {
     observer.on_event(&make_end_event("trace-noname", 1));
 
     let log_dir = tmp.path().join("logs").join("llm");
-    let session = std::fs::read_dir(&log_dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .find(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
-        .map(|e| e.path())
-        .expect("session dir exists");
+    let session = resolve_round_dir(&log_dir);
     let resp = std::fs::read_dir(&session)
         .unwrap()
         .filter_map(|e| e.ok())
@@ -852,6 +858,8 @@ fn llm_response_skips_tool_calls_without_name() {
 /// 的 observer 事件落 `{秒.微秒}_{rand}_aux` 尾缀会话目录（此前照常落
 /// `{timestamp}_{rand}` 对话目录——空消息空回复看着像「bot 在跟谁说话」）；
 /// 普通用户对话照旧默认命名（带微秒、不带 _aux 尾缀）不受影响。
+/// v3 批次 3（B6）后夹具键未绑定 → 落 `_no_session` 安全网，断言随之
+/// 深一层（安全网目录内找会话目录）。
 #[test]
 fn summarizer_events_land_in_aux_tagged_dir() {
     let tmp = TempDir::new().unwrap();
@@ -863,8 +871,8 @@ fn summarizer_events_land_in_aux_tagged_dir() {
     }
     observer.on_event(&ev);
 
-    let log_dir = tmp.path().join("logs").join("llm");
-    let entries: Vec<String> = std::fs::read_dir(&log_dir)
+    let net = tmp.path().join("logs").join("llm").join("_no_session");
+    let entries: Vec<String> = std::fs::read_dir(&net)
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().to_string())
@@ -879,8 +887,8 @@ fn summarizer_events_land_in_aux_tagged_dir() {
     let tmp2 = TempDir::new().unwrap();
     let observer2 = RequestLoggerObserver::new(test_config(), tmp2.path());
     observer2.on_event(&make_start_event("user-trace", "hello"));
-    let log_dir2 = tmp2.path().join("logs").join("llm");
-    let entries2: Vec<String> = std::fs::read_dir(&log_dir2)
+    let net2 = tmp2.path().join("logs").join("llm").join("_no_session");
+    let entries2: Vec<String> = std::fs::read_dir(&net2)
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().to_string())
@@ -894,5 +902,157 @@ fn summarizer_events_land_in_aux_tagged_dir() {
     assert!(
         ts_part.contains('.'),
         "常规目录时间戳段应带微秒: {entries2:?}"
+    );
+}
+
+// ===========================================================================
+// v3 批次 3（B6）：报文路由三臂测试——可解析键 → 会话 home/llm/；
+// 未绑定/不分配键 → `_no_session` 安全网（尾缀 = 会话键消毒段）；
+// in-session 杂务尾缀（_aux/_subagent）。test_home 重定向保护内的
+// Some 臂真实落盘断言（nemesisbot 侧测试无此机制，只测 None 臂）。
+// ===========================================================================
+
+fn unique_llm_key(prefix: &str) -> String {
+    format!("test:reqlog:{prefix}:{}", uuid::Uuid::new_v4().simple())
+}
+
+/// 带自定义会话键/发送者的 start 事件夹具。
+fn make_start_event_with(
+    trace: &str,
+    session_key: &str,
+    sender_id: &str,
+    content: &str,
+) -> ConversationEvent {
+    ConversationEvent {
+        event_type: EventType::ConversationStart,
+        trace_id: trace.to_string(),
+        timestamp: Local::now(),
+        data: EventData::ConversationStart(ConversationStartData {
+            session_key: session_key.to_string(),
+            channel: "web".to_string(),
+            chat_id: "chat1".to_string(),
+            sender_id: sender_id.to_string(),
+            content: content.to_string(),
+        }),
+    }
+}
+
+fn dir_names(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect()
+}
+
+#[test]
+fn resolvable_key_routes_llm_logs_into_session_home() {
+    crate::test_home::ensure_redirected();
+    let key = unique_llm_key("routed");
+    // 写位分配点铸 home（与 B 端集群 observer 同语义）；workspace 从
+    // home 四层 parent 推导（home = ws/agents/{type}/{id}/home）。
+    let home = crate::session_home::get_or_create_session_home(&key).expect("新分配档键必须进树");
+    let workspace = home
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .expect("home 层级 = ws/agents/{type}/{id}/home")
+        .to_path_buf();
+
+    let observer = RequestLoggerObserver::new(test_config(), &workspace);
+    observer.on_event(&make_start_event_with(
+        "route-trace",
+        &key,
+        "user1",
+        "归属会话的报文",
+    ));
+
+    // 报文落会话 home/llm/（读侧解析，零铸 home 副作用）。
+    let llm_dir = home.join("llm");
+    assert!(llm_dir.exists(), "home/llm/ 应存在: {}", llm_dir.display());
+    let rounds = dir_names(&llm_dir);
+    assert_eq!(rounds.len(), 1, "恰一轮目录: {rounds:?}");
+    assert!(
+        !rounds[0].ends_with("_aux") && !rounds[0].ends_with("_subagent"),
+        "普通轮目录默认时间戳命名: {rounds:?}"
+    );
+}
+
+#[test]
+fn summarizer_sender_routes_aux_round_into_session_home() {
+    crate::test_home::ensure_redirected();
+    let key = unique_llm_key("aux");
+    let home = crate::session_home::get_or_create_session_home(&key).expect("新分配档键必须进树");
+    let workspace = home
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .expect("home 层级")
+        .to_path_buf();
+
+    let observer = RequestLoggerObserver::new(test_config(), &workspace);
+    observer.on_event(&make_start_event_with("aux-trace", &key, "summarizer", ""));
+
+    let rounds = dir_names(&home.join("llm"));
+    assert_eq!(rounds.len(), 1, "恰一轮目录: {rounds:?}");
+    assert!(
+        rounds[0].ends_with("_aux"),
+        "压缩杂务轮目录应带 _aux 尾缀: {rounds:?}"
+    );
+}
+
+#[test]
+fn subagent_sender_routes_subagent_round_into_session_home() {
+    crate::test_home::ensure_redirected();
+    let key = unique_llm_key("sub");
+    let home = crate::session_home::get_or_create_session_home(&key).expect("新分配档键必须进树");
+    let workspace = home
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .expect("home 层级")
+        .to_path_buf();
+
+    let observer = RequestLoggerObserver::new(test_config(), &workspace);
+    observer.on_event(&make_start_event_with(
+        "sub-trace",
+        &key,
+        "subagent",
+        "子代理报文",
+    ));
+
+    let rounds = dir_names(&home.join("llm"));
+    assert_eq!(rounds.len(), 1, "恰一轮目录: {rounds:?}");
+    assert!(
+        rounds[0].ends_with("_subagent"),
+        "子代理轮目录应带 _subagent 尾缀: {rounds:?}"
+    );
+}
+
+#[test]
+fn unassigned_kind_key_routes_to_no_session_safety_net() {
+    // 不分配档（workflow: 前缀）→ resolve_llm_log_dir 恒 None → 安全网，
+    // 尾缀 = 会话键消毒段（来源一眼可辨）。零 IO 侧副作用断言：
+    // 观察路径不许为归因键铸 home（workspace 下无 agents/ 树）。
+    let tmp = TempDir::new().unwrap();
+    let key = format!("workflow:node-{}", uuid::Uuid::new_v4().simple());
+    let observer = RequestLoggerObserver::new(test_config(), tmp.path());
+    observer.on_event(&make_start_event_with("net-trace", &key, "user1", "hello"));
+
+    let net = tmp.path().join("logs").join("llm").join("_no_session");
+    assert!(net.exists(), "安全网目录应存在");
+    let sanitized = nemesis_utils::sanitize::sanitize_path_segment(&key);
+    let rounds = dir_names(&net);
+    assert_eq!(rounds.len(), 1, "恰一轮目录: {rounds:?}");
+    assert!(
+        rounds[0].ends_with(&format!("_{sanitized}")),
+        "安全网轮目录尾缀应为会话键消毒段: {rounds:?} (want _{sanitized})"
+    );
+    assert!(
+        !tmp.path().join("agents").exists(),
+        "读侧解析零副作用：观察路径不得铸 home"
     );
 }

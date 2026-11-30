@@ -7,18 +7,30 @@
 //! - **两阶段创建**（复合操作纪律）：记录先落 `provisioning` → home
 //!   物化（`create_dir_all` 幂等可重跑）→ 条件转移到 `active`。任何一步
 //!   中断都不产生假 active 记录。
+//! - **惰性物化（2026-11-30）**：home 目录只在**显式意志点**落盘
+//!   （自建 agent 创建 / sweep 半创建收敛）；项目镜像注册不再预建——
+//!   「项目有会话之后才有资产」，三件资产柜（plans/checkpoints/memory）
+//!   各自由首次真实资产写入落盘。
+//! - **实体 home 收口迁移**（boot-time 幂等）：旧扁平位
+//!   `agents/<id>/home` → 新实体段 `agents/agent/<id>/home`（整树
+//!   rename + 记录字段重写）。见 [`AgentManager::migrate_entity_homes`]。
 //! - **启动 sweep**：卡在 `provisioning` 的半创建记录在 gateway 启动时
 //!   收敛——重物化成功→`active`；物化失败→`failed`（终态，WARN 留痕，
 //!   人工可删可重建）。
-//! - **main 幂等 seed**：对话组默认 agent 在启动时按 kind=main 查找，
-//!   缺失才创建（身份投影跨重启稳定，绝不每次 boot 生成新 id）。
+//! - **main 实体退役**（boot-time 幂等迁移）：main 不是 agent（本体
+//!   对话引擎，对话数据全在会话树），agents 表不再承载 main 记录、
+//!   不再物化其 home/记忆目录——存量 kind=main 记录删行 + 空目录回收
+//!   （非空 WARN 保留，数据安全优先）。见 [`AgentManager::retire_main_entities`]。
+//! - **实体目录生命周期（统一口径）**：记录没了、空目录不留——退役/
+//!   remove/镜像删除走空壳回收（[`reclaim_entity_dirs_if_empty`]，
+//!   非空 WARN 保留）；迁移出成功走物理清除（数据已随迁 B 端，非空
+//!   也删，见 `migrate::remove_source_entities`）。
 //! - **项目 agent 镜像**：projects.json 是路径权威（语义不变），
 //!   agents 表按项目镜像运行时实体（boot 时同步；`kind=project` 的
 //!   exec_root=项目目录）。
 //!
-//! 命名空间规则（三类组不串台）：main/project 共享 workspace 记忆
-//! （namespace 留空——与现有行为零变化），selfbuilt 独占
-//! `agents/<id>` 命名空间。
+//! 命名空间规则：project 与 selfbuilt 共享 workspace 记忆（namespace
+//! 留空），selfbuilt 独占 `agents/<id>` 命名空间。
 
 #[cfg(test)]
 mod tests;
@@ -64,14 +76,17 @@ mod vm_bridge_drain_tests;
 
 use std::path::{Path, PathBuf};
 
-use nemesis_path::{resolve_agent_home_in_workspace, resolve_agent_memory_dir_in_workspace};
+use nemesis_path::{
+    resolve_agent_home_in_workspace, resolve_agent_memory_dir_in_workspace,
+    resolve_typed_agent_home_in_workspace,
+};
 use nemesis_taskstore::agents::{kind as agent_kind, status as agent_status};
 use nemesis_taskstore::{AgentRecord, SqliteAgentsStore, TaskDb};
 
 /// 自建 agent 创建入参。exec_root 由本模块派生（= 自己 home，PLAN 钉死
 /// 语义「隔离根=exec_root、跨 agent home 互不可见」）；kind 固定
-/// selfbuilt（project 镜像走 [`AgentManager::sync_project_agents`]，main
-/// 走 [`AgentManager::ensure_main_agent`]）。
+/// selfbuilt（project 镜像走 [`AgentManager::sync_project_agents`]）。
+/// main 无实体（退役迁移，见 [`AgentManager::retire_main_entities`]）。
 #[derive(Debug, Clone)]
 pub struct CreateAgentParams {
     pub name: String,
@@ -423,29 +438,137 @@ impl AgentManager {
         Ok(rec)
     }
 
-    /// main agent 幂等 seed（boot-time）。已存在（任意状态）直接返回；
-    /// 缺失才创建。main 记录是对话组的持久身份投影：exec_root=workspace、
-    /// memory_namespace 留空（主记忆即 workspace 记忆，行为零变化）。
-    pub fn ensure_main_agent(&self) -> Result<AgentRecord, String> {
-        if let Some(existing) = self.find_by_kind(agent_kind::MAIN)? {
-            return Ok(existing);
+    /// main 实体退役迁移（boot-time 幂等）。main 不是 agent——它是本体
+    /// 对话引擎的内部实现，不做任何本地数据操作（对话/记忆/工具产物全在
+    /// 会话树与全局位），agents 表不再承载 main 记录、不再物化其实体
+    /// 目录。历史 seed 版本留下的存量按此收敛：
+    /// - 删行（`agents` 表 kind=main 记录全部移除）；
+    /// - 目录回收三层：`agents/agent/<id>/home`（home 本体）→
+    ///   `agents/agent/<id>`（外壳——内层清空后只剩空壳，**一并摘除，
+    ///   main 在 agents/ 下不留任何目录**；外壳仅在内层已清/从未存在时
+    ///   尝试，非空外壳 = 有未预期内容）→ `memory/agents/<id>`。
+    ///   `remove_dir` 只吃**空**目录：main 从不往里写东西，正常形态为空、
+    ///   直接消失；非空失败 = 有真实数据（如 per-agent 知识库配置被写过），
+    ///   WARN 保留现场（数据安全优先，不明删；行已删、目录残留无消费方，
+    ///   无害）。
+    ///
+    /// 幂等：无 kind=main 行时零操作。返回退役条数。
+    pub fn retire_main_entities(&self) -> Result<usize, String> {
+        let legacy: Vec<AgentRecord> = self
+            .store
+            .list_all()?
+            .into_iter()
+            .filter(|r| r.kind == agent_kind::MAIN)
+            .collect();
+        let mut retired = 0usize;
+        for record in legacy {
+            let agent_id = record.agent_id.clone();
+            self.store.remove(&agent_id)?;
+            reclaim_entity_dirs_if_empty(&self.workspace, &agent_id, "main 实体退役");
+            retired += 1;
         }
-        let agent_id = uuid::Uuid::new_v4().simple().to_string();
-        let mut record = AgentRecord::new_provisioning(&agent_id, "main", agent_kind::MAIN);
-        record.exec_root = self.workspace.to_string_lossy().to_string();
-        record.home_path = home_path_str(&self.workspace, &agent_id);
-        // main 记忆 = workspace 记忆（留空 = 不分域）。
-        record.memory_namespace = String::new();
-        self.store.upsert(&record)?;
-        materialize_home(&self.workspace, &agent_id)?;
-        self.store.transition_status(
-            &agent_id,
-            agent_status::PROVISIONING,
-            agent_status::ACTIVE,
-        )?;
-        self.store
-            .get(&agent_id)?
-            .ok_or_else(|| format!("agent {agent_id} 刚创建即读失（存储不一致）"))
+        if retired > 0 {
+            tracing::info!(
+                "[Agents] main 实体退役：清理 {retired} 条历史记录（main 不是 agent，agents 表不再承载本体）"
+            );
+        }
+        Ok(retired)
+    }
+
+    /// 实体 home 收口迁移（boot-time 幂等，2026-11-30）：旧扁平位
+    /// `agents/<id>/home` → 新实体段 `agents/agent/<id>/home`。背景：实体
+    /// home 曾与「会话存量扁平位」（拍板 4 永久保留）同层——`agents/` 根
+    /// 下裸 hex 目录看不出是什么实体（生产验收异常 #1 的归类债）。收口后
+    /// 实体走 `agent/` 固定词段，扁平位只剩会话资产树语义。
+    ///
+    /// 迁移语义：
+    /// - **整树 rename**（外壳 `agents/<id>` → `agents/agent/<id>`，同卷
+    ///   原子、含 home 全部资产——存量资产不丢）；旧外壳搬空即消失，
+    ///   无残留壳。
+    /// - **字段重写**：`home_path` 钉新公式；`exec_root` 仅当恰为旧 home
+    ///   字符串时随迁（selfbuilt 的「执行根=自己 home」语义；project 镜像
+    ///   的 exec_root=项目目录，不触碰）。
+    /// - **幂等判据**：`record.home_path` 已是新公式 → 跳过（本迁移后
+    ///   新建的记录天然落新公式，恒零操作）。
+    /// - 新旧位**同时在场** = 未预期的双活形态 → WARN 跳过留人工裁决
+    ///   （数据安全优先，不猜哪份是真相）；rename 失败（句柄占用/跨卷）
+    ///   → WARN 旧树保留原位，下次 boot 重试。
+    /// - 旧位**无目录**的记录（纯登记，从未物化）→ 只重写字段（目录
+    ///   等首次资产写入，惰性纪律）。
+    ///
+    /// boot 时序：先于 [`Self::retire_main_entities`]（main 存量目录先搬
+    /// 新位、退役回收才吃得着）与 [`Self::sync_project_agents`]（漂移判据
+    /// 依赖新公式）。返回迁移条数。
+    pub fn migrate_entity_homes(&self) -> Result<usize, String> {
+        let records = self.store.list_all()?;
+        let mut migrated = 0usize;
+        for record in records {
+            let agent_id = record.agent_id.clone();
+            let new_home = resolve_agent_home_in_workspace(&self.workspace, &agent_id);
+            let new_home_str = new_home.to_string_lossy().to_string();
+            if record.home_path == new_home_str {
+                continue; // 已收口（幂等判据）。
+            }
+            // 旧位 = 存量扁平公式（会话侧同款；实体旧 home 与它重合是
+            // 历史形态，收口后分叉）。
+            let old_home = resolve_typed_agent_home_in_workspace(&self.workspace, None, &agent_id);
+            if old_home.is_dir() {
+                let (Some(old_shell), Some(new_shell)) = (old_home.parent(), new_home.parent())
+                else {
+                    continue;
+                };
+                if new_home.exists() {
+                    tracing::warn!(
+                        "[Agents] 实体 {agent_id} 新旧 home 同时在场（{} / {}），迁移跳过留人工裁决",
+                        old_home.display(),
+                        new_home.display()
+                    );
+                    continue;
+                }
+                // rename 不建父目录：实体段 agents/agent/ 必须先在场（老
+                // workspace 从未建过新实体 = 段缺席，rename 恒 NotFound →
+                // 每次 boot 空转 WARN）。目标外壳若是历史半创建空壳（无
+                // home），摘空壳再搬；非空 = 未预期内容，WARN 留人工。
+                if new_shell.exists()
+                    && let Err(e) = std::fs::remove_dir(new_shell)
+                {
+                    tracing::warn!(
+                        "[Agents] 实体 {agent_id} 目标外壳非空（{}），迁移跳过留人工裁决: {e}",
+                        new_shell.display()
+                    );
+                    continue;
+                }
+                let segment = new_shell
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(|| self.workspace.to_path_buf());
+                if let Err(e) = std::fs::create_dir_all(&segment)
+                    .and_then(|()| std::fs::rename(old_shell, new_shell))
+                {
+                    tracing::warn!(
+                        "[Agents] 实体 {agent_id} home 迁移失败（旧树保留原位，下次 boot 重试）: \
+                         {} → {}: {e}",
+                        old_home.display(),
+                        new_home.display()
+                    );
+                    continue;
+                }
+            }
+            let mut updated = record.clone();
+            updated.home_path = new_home_str.clone();
+            let old_home_str = old_home.to_string_lossy().to_string();
+            if updated.exec_root == old_home_str {
+                updated.exec_root = new_home_str;
+            }
+            self.store.upsert(&updated)?;
+            migrated += 1;
+        }
+        if migrated > 0 {
+            tracing::info!(
+                "[Agents] 实体 home 收口迁移: {migrated} 条（agents/<id> → agents/agent/<id>）"
+            );
+        }
+        Ok(migrated)
     }
 
     /// 项目 agent 镜像同步（boot-time 幂等）：projects.json 条目 → agents
@@ -456,6 +579,13 @@ impl AgentManager {
     /// WARN 保留现值（不把能跑的镜像改坏）；不存在则创建（exec_root=项目
     /// 目录）。项目移除后表记录保留（与 projects.json「注册不拥有」同语
     /// 义；孤儿由 `owner_of` 链路自然降级）。
+    ///
+    /// 惰性物化（2026-11-30）：镜像创建/刷新**不再物化 home 目录**——
+    /// 「项目有会话之后才有资产」纪律（注册是身份登记，不是资产配给）；
+    /// 三件资产柜（plans/checkpoints/memory）各自由首次真实资产写入落盘
+    /// （spec.rs 懒建安全性逐路径核实）。跳过/失败路径与迁移时序：boot
+    /// 先跑 [`Self::migrate_entity_homes`]（旧位树搬家）再进本同步，漂移
+    /// 判据 `home_path == new_home` 在迁移后自然成立、不产生二次刷新。
     pub fn sync_project_agents(
         &self,
         entries: &[(String, String, PathBuf)],
@@ -497,7 +627,6 @@ impl AgentManager {
                 // 同样会陈旧）。
                 updated.name = name.clone();
                 self.store.upsert(&updated)?;
-                materialize_home(&self.workspace, &record.agent_id)?;
                 refreshed += 1;
                 continue;
             }
@@ -511,8 +640,10 @@ impl AgentManager {
             record.project_id = Some(project_id.clone());
             // project 共享 workspace 记忆（与 create_agent 的 kind 规则一致）。
             record.memory_namespace = String::new();
+            // 惰性物化：只登记记录，不建 home 目录（目录等首次资产写入；
+            // provisioning → active 转移不依赖目录在场——sweep 语义不变，
+            // 物化失败分支对懒建形态恒不触发）。
             self.store.upsert(&record)?;
-            materialize_home(&self.workspace, &agent_id)?;
             self.store.transition_status(
                 &agent_id,
                 agent_status::PROVISIONING,
@@ -532,8 +663,9 @@ impl AgentManager {
     /// kind=project 记录，返回摘除条数。镜像记录是注册表条目的投影——
     /// 条目摘除后投影若留着，agents.list 会出现指向已删项目的幽灵记录，
     /// 盘上 home 也成了无人认领的孤儿（home 收编后镜像带 home_path，
-    /// 孤儿有物理目录）。home 目录按 [`Self::remove`] 同语义**保留在盘**
-    /// （解除注册 ≠ 删文件）。boot 期刻意**不做**全量对账：registry 是
+    /// 孤儿有物理目录）。home 目录按 [`Self::remove`] 同语义空壳回收
+    /// （空目录摘除、非空保守保留 WARN 留痕，[`reclaim_entity_dirs_if_empty`]）。
+    /// boot 期刻意**不做**全量对账：registry 是
     /// lenient 读（损坏=空列表），以空集对账会误删全部镜像（脚枪不造；
     /// remove 时点清理已足够，历史孤儿无害）。
     pub fn remove_project_mirror(&self, project_id: &str) -> Result<usize, String> {
@@ -543,6 +675,7 @@ impl AgentManager {
                 && record.project_id.as_deref() == Some(project_id)
             {
                 self.store.remove(&record.agent_id)?;
+                reclaim_entity_dirs_if_empty(&self.workspace, &record.agent_id, "项目镜像删除");
                 removed += 1;
             }
         }
@@ -596,8 +729,12 @@ impl AgentManager {
         Ok(report)
     }
 
-    /// 删除记录。main 是对话组身份投影不可删（项目/自建可删；物理 home
-    /// 目录保留——删除是解除实体注册，不做文件清除，与 projects 同语义）。
+    /// 删除记录（项目/自建/历史遗留记录可删）。删除 = 解除实体注册 +
+    /// 空壳回收：记录移除后 home/memory 空目录一并摘除
+    /// （[`reclaim_entity_dirs_if_empty`]，`remove_dir` 只吃空目录）；
+    /// 非空（有真实数据）保守保留 WARN 留痕——与 main 退役同一 helper
+    /// 同一口径（2026-11-30 起；此前「解除注册 ≠ 删文件」会留下无人认领
+    /// 的空壳目录）。
     /// （三方复评）：删除联动常驻执行体停机（尽力而为——监督
     /// 器未装配时跳过）+ 看护循环经 registration_check 不再为已删 agent 重
     /// 拉；evict 拿槽锁等在途调用收尾，删除不与 execute 并发脱管。：同批
@@ -631,11 +768,6 @@ impl AgentManager {
     /// 显式**不采用**「先删库后停机」换序——那会重新产生已删身份的脱管
     /// 运行实例（此前拆分的原始动机）。
     pub async fn remove(&self, agent_id: &str) -> Result<(), String> {
-        if let Some(record) = self.store.get(agent_id)?
-            && record.kind == agent_kind::MAIN
-        {
-            return Err("main agent 是对话组身份投影，不可删除".to_string());
-        }
         if let Some(vm) = self.vm_backend() {
             vm.evict_agent_prepare(agent_id).await.map_err(|e| {
                 format!("VM 后端逐出准备失败，删除中止（记录未动，重试即干净）: {e}")
@@ -653,6 +785,10 @@ impl AgentManager {
                 if let Some(vm) = self.vm_backend() {
                     vm.evict_agent_commit(agent_id);
                 }
+                // 空壳回收（实体目录生命周期统一口径，2026-11-30）：记录
+                // 已删、空目录不留；非空保守保留 WARN 留痕——与 main 退役
+                // 同一 helper（此前「解除注册 ≠ 删文件」留下无人认领空壳）。
+                reclaim_entity_dirs_if_empty(&self.workspace, agent_id, "agent 删除");
             }
             Err(_) => {
                 // 删除失败：解除 VM 临时拒绝态（永久墓碑不落——身份保持
@@ -666,10 +802,6 @@ impl AgentManager {
             rt.evict_end(agent_id);
         }
         result.map(|_| ())
-    }
-
-    pub fn find_by_kind(&self, kind: &str) -> Result<Option<AgentRecord>, String> {
-        Ok(self.store.list_all()?.into_iter().find(|r| r.kind == kind))
     }
 
     pub fn list(&self) -> Result<Vec<AgentRecord>, String> {
@@ -694,6 +826,12 @@ fn home_path_str(workspace: &Path, agent_id: &str) -> String {
 
 /// home 物化（幂等）：home 目录 + 记忆命名空间目录。`create_dir_all`
 /// 天然幂等——重跑零副作用，这是 sweep 续建的安全性基础。
+///
+/// 惰性物化纪律（2026-11-30）：调用面收窄到**两处显式意志点**——
+/// [`AgentManager::create_agent`]（自建 agent：显式创建=用户意志，且
+/// exec_root=home 必须在场才可建 loop）与 [`AgentManager::sweep`]
+/// （PROVISIONING 半创建收敛）。项目镜像（sync_project_agents）不再
+/// 预建——「项目有会话之后才有资产」。
 fn materialize_home(workspace: &Path, agent_id: &str) -> Result<(), String> {
     let home = resolve_agent_home_in_workspace(workspace, agent_id);
     std::fs::create_dir_all(&home)
@@ -702,6 +840,45 @@ fn materialize_home(workspace: &Path, agent_id: &str) -> Result<(), String> {
     std::fs::create_dir_all(&memory)
         .map_err(|e| format!("agent 记忆目录物化失败 ({}): {e}", memory.display()))?;
     Ok(())
+}
+
+/// 实体目录空壳回收（记录移除后的统一口径，单点 helper）：home →
+/// 外壳 `agents/agent/<id>` → 实体段 `agents/agent` → memory 四层，
+/// `remove_dir` 只吃**空**目录——非空（有真实数据，如 per-agent 知识库
+/// 配置被写过）WARN 保留现场（数据安全优先，不明删；记录已删、目录
+/// 残留无消费方，无害）。实体段层摘除 = 最后一个实体退场后
+/// `agents/agent/` 不留空段目录（无害，纯整洁）。
+/// `why` 进 WARN 前缀（区分退役/删除/镜像清理来源）。
+/// 消费方：main 实体退役（[`AgentManager::retire_main_entities`]）、
+/// [`AgentManager::remove`]（删除联动空壳回收）、
+/// [`AgentManager::remove_project_mirror`]。迁移出的源端清除不走此处
+/// （数据已随迁 B 端，非空也删——见 `migrate::remove_source_entities`）。
+fn reclaim_entity_dirs_if_empty(workspace: &Path, agent_id: &str, why: &str) {
+    let home = resolve_agent_home_in_workspace(workspace, agent_id);
+    let try_rm = |label: &str, dir: &Path| match std::fs::remove_dir(dir) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            tracing::warn!(
+                "[Agents] {why}：{label} 目录未清（非空或占用，保留现场）: {} : {e}",
+                dir.display()
+            );
+            false
+        }
+    };
+    if try_rm("home", &home)
+        && let Some(shell) = home.parent()
+        && try_rm("agent-root", shell)
+    {
+        // 实体段 agents/agent/：仅当空（无任何实体残留）才摘除。
+        if let Some(seg) = shell.parent() {
+            try_rm("entity-segment", seg);
+        }
+    }
+    try_rm(
+        "memory",
+        &resolve_agent_memory_dir_in_workspace(workspace, agent_id),
+    );
 }
 
 /// exec_root 校验：绝对路径 + 已存在（执行根不预创建——目录缺失意味着

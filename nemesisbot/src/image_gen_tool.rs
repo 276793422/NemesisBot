@@ -197,8 +197,9 @@ impl nemesis_agent::r#loop::Tool for GenerateImageTool {
     fn description(&self) -> String {
         "Generate an image from a text prompt via the configured image model \
          (OpenAI-compatible images/generations endpoint). Saves the PNG under \
-         the workspace images/ directory and returns its path and size — use \
-         that path for later reference (do not expect image bytes back)."
+         your session's images/ directory (session-scoped asset home, not the \
+         workspace root) and returns its path and size — use that path for \
+         later reference (do not expect image bytes back)."
             .to_string()
     }
 
@@ -216,7 +217,7 @@ impl nemesis_agent::r#loop::Tool for GenerateImageTool {
                 },
                 "output": {
                     "type": "string",
-                    "description": "Relative filename under the workspace images/ directory, e.g. \"mockups/login.png\" (optional; auto name if omitted). Absolute paths and '..' are rejected."
+                    "description": "Relative filename under your session's images/ directory, e.g. \"mockups/login.png\" (optional; auto name if omitted). Absolute paths and '..' are rejected."
                 }
             },
             "required": ["prompt"]

@@ -2633,13 +2633,24 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for TraceCapture {
 #[test]
 fn rebuild_persist_failure_warns_not_silent() {
     let dir = tempfile::tempdir().unwrap();
-    // 只含 sanitize 安全字符 → blocker 文件名确定。
-    let key = "rebuildwarn-key1";
+    // v3 双根感知（D21）：sabotage 必须落在真实写触点——store save 的写位
+    // 分派（store_json_write_path）对**已定形**（分配档）键落 singleton 树
+    // `home/session.json`，tempdir 平面占位形同虚设（save 成功进树 → 无
+    // warn → 假红）。改用不分配档 legacy 键（写位恒平面 `dir/{safe}.json`），
+    // 占位目录才能真正卡住 rename。
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let key = format!("agent:rw{nanos}:session:legacy");
     // rebuild 数据源：chat_log 有行（store json 缺失 + 内存缺失）。
-    crate::chat_log::append_chat_log(key, "user", "rebuild source row");
+    crate::chat_log::append_chat_log(&key, "user", "rebuild source row");
 
     // 盘上 json 位置换成目录：读取失败走 rebuild；写入 rename 必败。
-    let blocker = dir.path().join("rebuildwarn-key1.json");
+    let blocker = dir.path().join(format!(
+        "{}.json",
+        nemesis_utils::sanitize::sanitize_path_segment(&key)
+    ));
     std::fs::create_dir_all(&blocker).unwrap();
 
     let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2651,7 +2662,7 @@ fn rebuild_persist_failure_warns_not_silent() {
     let _guard = tracing::subscriber::set_default(subscriber);
 
     let store = SessionStore::new_with_storage(dir.path());
-    let session = store.get_or_create(key);
+    let session = store.get_or_create(&key);
     assert!(
         !session.messages.is_empty(),
         "前置：rebuild 必须命中（否则测试造数失败）"
@@ -2663,6 +2674,6 @@ fn rebuild_persist_failure_warns_not_silent() {
         "rebuild 落盘失败必须有可见信号（warn），实际日志: {logs}"
     );
 
-    crate::chat_log::delete_chat_log(key);
+    crate::chat_log::delete_chat_log(&key);
     let _ = std::fs::remove_dir_all(&blocker);
 }

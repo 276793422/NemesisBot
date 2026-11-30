@@ -495,6 +495,33 @@ fn test_with_config_dir_enabled_no_plugin_writes_disabled() {
 }
 
 // ============================================================
+// v3 批次 4（③）：域形态构造禁写全局配置
+// ============================================================
+
+#[test]
+fn test_with_config_dir_for_domain_no_plugin_leaves_config_untouched() {
+    // 域 manager（会话私有池/项目域/worker 域）共享 workspace/config 目录：
+    // init 失败（本环境无 plugin_onnx = 插件缺席臂）只降级本实例
+    // （vector_enabled=false），绝不把 enabled:false 写回共享配置——否则
+    // 任一域 init 失败 = 全局增强记忆开关被翻转（分离制破防）。
+    let data_dir = tempfile::tempdir().unwrap();
+    let config_dir = tempfile::tempdir().unwrap();
+    let path = config_dir.path().join("config.enhanced_memory.json");
+    std::fs::write(&path, r#"{"enabled": true, "active": "medium"}"#).unwrap();
+    let mgr = MemoryManager::with_config_dir_for_domain(data_dir.path(), config_dir.path());
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        content.contains("\"enabled\": true"),
+        "域 init 失败不得写共享配置: {}",
+        content
+    );
+    assert!(
+        !mgr.is_vector_enabled(),
+        "域 init 失败必须诚实降级本实例（vector_enabled=false）"
+    );
+}
+
+// ============================================================
 // detect_plugin_path
 // ============================================================
 

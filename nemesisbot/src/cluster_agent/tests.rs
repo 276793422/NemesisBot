@@ -1401,10 +1401,11 @@ mod wave_b {
         rig.stop().await;
     }
 
-    /// resume 全流程 observer 臂（271-278 / 284-294）：
+    /// resume 全流程 observer 臂：
     /// 先异步挂起（WaitingRemote + save_async_state），回调注入后 resume
-    /// 完成 → observer 的 set_task_context / emit_conversation_start/end /
-    /// clear_task_context 全部在 resume 路径各走一遍。
+    /// 完成 → observer 的 emit_conversation_start/end 全部在 resume 路径
+    /// 各走一遍（合成事件携带真实会话键；worker 腿任务臂 set/clear 紧括号
+    /// 在场——本测试 LoggingConfig 默认 enabled=false，路由结果零磁盘副作用）。
     #[tokio::test]
     async fn wb_resume_path_emits_observer_start_end_arms() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1776,14 +1777,38 @@ mod swarm_g4 {
         run_one_round("我的结论：先看日志。").await;
     }
 
-    /// Swarm：讨论轮必须落 cluster_logs 4 件套。讨论没有 cluster task，
-    /// handle_discussion 需合成 task 上下文 + start/end——缺 start 则观察者
-    /// active 表永不注册 trace，LLM 调用全部不可回放。本测试锁：轮次收尾后
-    /// active 表清零（start/end 配对闭合），且磁盘出现
-    /// cluster_logs/{from_node}/…_discussion-issue-42-seq…/ 会话目录与文件。
+    /// Swarm：讨论轮报文落会话 `home/llm/`（v3 批次 3 B6/B9：真实会话键
+    /// `board:discussion:{thread_key}` 驱动路由，停写 `logs/cluster_logs/`
+    /// 设备目录布局）。讨论没有 cluster task，handle_discussion 需合成
+    /// task 上下文 + start/end——缺 start 则观察者 active 表永不注册
+    /// trace，LLM 调用全部不可回放。本测试锁：
+    /// ① 轮次收尾后 active 表清零（start/end 配对闭合）；
+    /// ② 报文写位 = 写侧真相源 [`nemesis_agent::session_home::get_or_create_session_home`]
+    ///    解析的会话 `home/llm/` 下会话目录（00.request.md + response 文件
+    ///    在场；目录名为时间戳形态，trace 不进目录名——dashboard 解析器
+    ///    直接兼容）；
+    /// ③ B9 停写：旧 `logs/cluster_logs/{from_node}/` 设备目录不得再长出。
+    ///
+    /// 单例沙箱纪律（Windows 形态门控）：观察者写位分配点走 chat_log
+    /// 单例——nemesisbot 测试进程里该单例**直通真实 `~/.nemesisbot`**，
+    /// 真实工作区的遗留平面资产（boundary jsonl 等）会触发存量原地保护
+    /// → GlobalFlat → None 臂 → 旧断言假红（2026-11-28 实录）；更糟的是
+    /// 沙箱缺位时本测试会把 board 讨论会话铸进真实工作区。故按
+    /// projects_factory_tests 同款约定：GLOBAL_STATE_LOCK scoped 块内
+    /// `singleton_test_home()` 永久重定向单例到共享沙箱（沙箱内本键无
+    /// 遗留资产 → 确定性走 Some 臂主路径）。
+    #[cfg(windows)]
     #[tokio::test]
-    async fn g13_discussion_round_writes_cluster_logs_session() {
+    async fn g13_discussion_round_writes_session_home_llm() {
         use nemesis_agent::request_logger::{DetailLevel, LoggingConfig as RawLoggingConfig};
+
+        // 单例重定向先行（锁不跨 await：scoped 块内完成重定向即放锁）。
+        {
+            let _g = crate::GLOBAL_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _sandbox = crate::tests::singleton_test_home();
+        }
 
         let tmp = tempfile::tempdir().unwrap();
         let obs = Arc::new(Obs {
@@ -1833,37 +1858,54 @@ mod swarm_g4 {
         // start/end 配对闭合：轮次收尾后 trace 必须已从 active 表移除。
         g4_wait_until(10_000, || observer.active_count() == 0).await;
 
-        // 磁盘：cluster_logs/{from_node}/ 下一份 discussion 会话目录，内含文件。
-        let device_dir = tmp
-            .path()
-            .join("logs")
-            .join("cluster_logs")
-            .join("node-master");
-        let session_dirs: Vec<_> = std::fs::read_dir(&device_dir)
-            .expect("device dir must exist after the round")
+        // 磁盘（②）：报文写位 = 会话 `home/llm/`（与观察者路由同真相源
+        // 解析——board 族 assigned 键在沙箱内确定性定形）。
+        let home =
+            nemesis_agent::session_home::get_or_create_session_home("board:discussion:issue:42")
+                .expect("board 会话键必须定形出会话 home（Some 臂主路径）");
+        let llm_dir = home.join("llm");
+        let session_dirs: Vec<_> = std::fs::read_dir(&llm_dir)
+            .expect("home/llm dir must exist after the round")
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
             .collect();
-        assert_eq!(session_dirs.len(), 1, "恰好一个讨论会话目录");
-        let dir_name = session_dirs[0].file_name().to_string_lossy().to_string();
         assert!(
-            dir_name.contains("discussion-issue-42-seq9"),
-            "task_id 必须带线程与 seq（可检索），实际: {dir_name}"
+            !session_dirs.is_empty(),
+            "讨论轮必须在 home/llm/ 下留会话目录: {:?}",
+            llm_dir
         );
-        let files: Vec<_> = std::fs::read_dir(session_dirs[0].path())
+        let with_request: Vec<_> = session_dirs
+            .iter()
+            .filter(|d| {
+                std::fs::read_dir(d.path())
+                    .map(|rd| {
+                        rd.filter_map(|e| e.ok())
+                            .any(|e| e.file_name().to_string_lossy().starts_with("00.request"))
+                    })
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(
+            with_request.len(),
+            1,
+            "恰好一个讨论会话目录带 00.request（沙箱内本键唯本测试使用）"
+        );
+        let files: Vec<_> = std::fs::read_dir(with_request[0].path())
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
-        assert!(
-            files.iter().any(|f| f.starts_with("00.request")),
-            "00.request.md 必须落盘，实际文件: {files:?}"
-        );
         // mock provider 不带 raw 请求/响应体（raw_request_body=None），故只断言
         // 明文件；raw JSON 信封由 raw_mode_writes_raw_envelope_and_response 单测覆盖。
         assert!(
             files.iter().any(|f| f.ends_with("response.md")),
             "响应文件必须落盘，实际文件: {files:?}"
+        );
+
+        // 磁盘（③ B9 停写）：旧设备目录布局不得再出现。
+        assert!(
+            !tmp.path().join("logs").join("cluster_logs").exists(),
+            "B9 停写：讨论轮不得再落 logs/cluster_logs/ 设备目录布局"
         );
 
         let _ = shutdown_tx.send(());

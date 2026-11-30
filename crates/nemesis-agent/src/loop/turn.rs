@@ -126,6 +126,15 @@ pub struct DetachedOpts<'a> {
     /// 注册表（Cancelled > Done > Failed 裁决 + 轮数/摘要摘录）；None =
     /// 零动作（/ headless 等无注册表路径行为不变）。
     pub registry_id: Option<String>,
+    /// v3 批次 3（B7，2026-11-28）：**报文归因键**——合成
+    /// ConversationStart 事件的 `session_key` 字段改用本值（观察者按它
+    /// 把本回合 LLM 报文路由进归属会话的 `llm/` 目录）。None = 维持
+    /// 派生键（`subagent:…`，不分配档 → 报文落 `_no_session` 安全网，
+    /// 行为不变）。只影响报文归因；会话语义（chat_log / SessionStore
+    /// 均不落盘）与 `session_key_override` 无关——普通子代理传父会话
+    /// 键（报文随父会话，`_subagent` 尾缀标记），board-review 传被验收
+    /// 执行会话键（P5=A 归因），传不出的链路（远端派发等）留 None。
+    pub log_session_key: Option<String>,
 }
 
 impl AgentLoop {
@@ -924,7 +933,13 @@ impl AgentLoop {
         // LLM 调用不可回放。与 cluster_agent worker 任务同一处置。
         self.emit_observer_sync(crate::loop_executor::ObserverEvent::ConversationStart {
             trace_id: trace_id.clone(),
-            session_key: session_key.clone(),
+            // B7（v3 批次 3）：报文归因键——观察者按此把 LLM 报文路由进
+            // 归属会话 `llm/`（普通子代理=父会话；None=派生键落安全网）。
+            // 全仓无人消费合成事件的 session_key 字段，替换安全。
+            session_key: opts
+                .log_session_key
+                .clone()
+                .unwrap_or_else(|| session_key.clone()),
             channel: "subagent".to_string(),
             chat_id: session_key.clone(),
             sender_id: "subagent".to_string(),

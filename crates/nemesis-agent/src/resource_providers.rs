@@ -130,10 +130,11 @@ impl GlobalResourceProvider for SubagentsProvider {
     }
 }
 
-/// 会话待办（`todos` / 待办）。路径走 [`nemesis_path::
-/// session_todo_file_in_workspace`] 单一真相源（与 TodoWriteTool 写路径、
-/// todo 收尾 hook、回收站寻址同源）；文件缺失 / 损坏 = 空清单（与 web
-/// `read_session_todos` 同一口径，损坏 warn 留痕）。
+/// 会话待办（`todos` / 待办）。路径走 [`crate::chat_log::
+/// session_todo_candidates`] v3 双根候选单一真相源（typed → home/todo.json
+/// 优先、平面回落；与 TodoWriteTool 写路径、todo 收尾 hook、回收站寻址
+/// 同源）；文件缺失 / 损坏 = 空清单（与 web `read_session_todos` 同一口径，
+/// 损坏 warn 留痕）。
 pub struct TodosProvider;
 
 impl GlobalResourceProvider for TodosProvider {
@@ -142,22 +143,23 @@ impl GlobalResourceProvider for TodosProvider {
     }
 
     fn collect(&self, ctx: &ResourceCtx) -> CategoryView {
-        let path =
-            nemesis_path::session_todo_file_in_workspace(ctx.workspace_root, ctx.session_key);
-        let todos: Vec<nemesis_types::agent::TodoItem> = match std::fs::read_to_string(&path) {
-            Ok(body) => match serde_json::from_str(&body) {
-                Ok(t) => t,
-                Err(e) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %e,
-                        "[resources] corrupt todo file; treating as empty"
-                    );
-                    Vec::new()
-                }
-            },
-            Err(_) => Vec::new(),
-        };
+        let path = crate::chat_log::session_todo_candidates(ctx.workspace_root, ctx.session_key)
+            .into_iter()
+            .find(|p| p.is_file());
+        let todos: Vec<nemesis_types::agent::TodoItem> =
+            match path.and_then(|p| std::fs::read_to_string(&p).ok()) {
+                Some(body) => match serde_json::from_str(&body) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "[resources] corrupt todo file; treating as empty"
+                        );
+                        Vec::new()
+                    }
+                },
+                None => Vec::new(),
+            };
         if todos.is_empty() {
             return CategoryView::empty();
         }

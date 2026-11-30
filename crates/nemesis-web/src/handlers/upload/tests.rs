@@ -542,8 +542,10 @@ async fn project_session_upload_and_media_ref_use_main_workspace() {
 
     let main_home = nemesis_agent::session_home::resolve_session_home(&workspace, &session_key)
         .expect("session bound in main workspace");
+    // 会话扁平位用 typed(None) 表达（实体函数已收口 agents/agent/<id>——
+    // 会话语义不得借实体函数）。
     assert_eq!(
-        nemesis_path::resolve_agent_home_in_workspace(&workspace, &bound_id),
+        nemesis_path::resolve_typed_agent_home_in_workspace(&workspace, None, &bound_id),
         main_home,
         "绑定解析锚主 workspace"
     );
@@ -576,11 +578,18 @@ async fn project_session_upload_and_media_ref_use_main_workspace() {
         "agent:main:session:projhome-fork-{}",
         uuid::Uuid::new_v4().simple()
     );
+    // v3 批次 1：fork_copy 以新会话自身锚为准（jsonl 首写定形已建）——
+    // 预锚新会话（模拟 fork_session_opts 锚继承前置 + 定形）。
+    let new_anchor = uuid::Uuid::new_v4().simple().to_string();
+    nemesis_agent::chat_log::write_session_home_anchor(&new_key, &new_anchor, None);
+    nemesis_agent::session_home::assign_session_home(&workspace, &new_key)
+        .expect("materialize fork new home");
     let forked =
         nemesis_agent::session_home::fork_copy_session_home(&workspace, &session_key, &new_key)
             .expect("fork copy should succeed")
             .expect("fork copies home");
-    let new_home = nemesis_path::resolve_agent_home_in_workspace(&workspace, &forked);
+    assert_eq!(forked, new_anchor, "复用新会话既有锚");
+    let new_home = nemesis_path::resolve_typed_agent_home_in_workspace(&workspace, None, &forked);
     let copied = new_home.join("uploads").join(&id);
     assert!(copied.is_file(), "fork 复制必须带走上传资产: {copied:?}");
     assert!(
@@ -642,6 +651,79 @@ async fn uploads_sweeper_cancel_during_park_exits_after_startup_sweep() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert!(!expired.exists(), "启动清扫应删除过期文件");
+    token.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+        .await
+        .expect("park 期间取消必须抢占退出（裸 park 形态 park 满 6h 超时红）")
+        .expect("sweeper 任务不得 panic（JoinError）");
+}
+
+/// v3 批次 6：启动清扫覆盖枚举臂——typed 两层 home
+/// （`agents/{类型}/{id}/home/uploads`，写侧 resolve_session_home 定形
+/// 落点）+ 实体段两层（`agents/agent/{id}/home/uploads`，2026-11-30
+/// 实体 home 收口）+ 老扁平位（`agents/{id}/home/uploads`，存量）。
+/// 枚举漏接 = 对应形态 uploads 永不清扫（无界增长）。未到期全局新文件
+/// 作存活对照。
+#[tokio::test]
+async fn uploads_sweeper_startup_sweep_covers_typed_flat_and_entity_homes() {
+    let _lock = uploads_state_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let _guard = RedirectHomeGuard::to(dir.path());
+    let workspace = nemesis_path::default_path_manager().workspace();
+    let old_mtime = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
+    let agents = nemesis_path::resolve_agents_root_in_workspace(&workspace);
+    let typed = agents
+        .join("chat")
+        .join(uuid::Uuid::new_v4().simple().to_string())
+        .join("home")
+        .join("uploads")
+        .join("typed.png");
+    let entity = agents
+        .join("agent")
+        .join(uuid::Uuid::new_v4().simple().to_string())
+        .join("home")
+        .join("uploads")
+        .join("entity.png");
+    let flat = agents
+        .join(uuid::Uuid::new_v4().simple().to_string())
+        .join("home")
+        .join("uploads")
+        .join("flat.png");
+    for f in [&typed, &entity, &flat] {
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, b"x").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(f)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+    }
+    let fresh_global = nemesis_path::resolve_uploads_dir_in_workspace(&workspace).join("fresh.png");
+    std::fs::create_dir_all(fresh_global.parent().unwrap()).unwrap();
+    std::fs::write(&fresh_global, b"x").unwrap();
+
+    let token = tokio_util::sync::CancellationToken::new();
+    let handle = spawn_uploads_sweeper(token.clone());
+    // 启动首轮清扫：三臂过期文件都应被删。
+    for _ in 0..50 {
+        if !typed.exists() && !entity.exists() && !flat.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        !typed.exists(),
+        "启动清扫应删除 typed home 过期文件: {:?}",
+        typed
+    );
+    assert!(
+        !entity.exists(),
+        "启动清扫应删除实体段 home 过期文件: {:?}",
+        entity
+    );
+    assert!(!flat.exists(), "启动清扫应删除老扁平位过期文件: {:?}", flat);
+    assert!(fresh_global.exists(), "未到期全局文件必须存活");
     token.cancel();
     tokio::time::timeout(std::time::Duration::from_secs(2), handle)
         .await

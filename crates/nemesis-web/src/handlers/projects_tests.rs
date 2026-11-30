@@ -138,6 +138,8 @@ struct MockState {
     last_add_dir: Option<(String, String)>,
     /// 最近一次 remove_dir 入参（同上）。
     last_remove_dir: Option<(String, String)>,
+    /// 新④：项目名下会话键枚举面（handler delete_sessions 臂消费）。
+    sessions: HashMap<String, Vec<String>>,
 }
 
 impl MockBridge {
@@ -158,6 +160,7 @@ impl MockBridge {
                 last_trust: None,
                 last_add_dir: None,
                 last_remove_dir: None,
+                sessions: HashMap::new(),
             }),
             project_loop: std::sync::OnceLock::new(),
         }
@@ -308,6 +311,15 @@ impl ProjectsBridge for MockBridge {
 
     fn forget_session(&self, session_key: &str) {
         self.inner.lock().bound.remove(session_key);
+    }
+
+    fn sessions_of(&self, project_id: &str) -> Vec<String> {
+        self.inner
+            .lock()
+            .sessions
+            .get(project_id)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -869,6 +881,123 @@ async fn sessions_rewind_unbound_session_keeps_main_loop() {
     assert!(
         err.contains("没有可回退"),
         "unbound session rewind must go through the main loop, got: {err}"
+    );
+    drop(g);
+}
+
+// 新④ / v3 批次 5：projects.remove 显式 delete_sessions
+
+/// 重定向单例 home 到 tempdir（chat_log 真落盘 → trash 真进站，与
+/// board/l23_tests 同款隔离；持 test_home 锁防并行测试串台）。
+struct HomeIsolate {
+    old: std::path::PathBuf,
+    _lock: parking_lot::ReentrantMutexGuard<'static, ()>,
+}
+
+impl Drop for HomeIsolate {
+    fn drop(&mut self) {
+        nemesis_path::default_path_manager().set_home_dir(self.old.clone());
+    }
+}
+
+fn isolate_home(home: &std::path::Path) -> HomeIsolate {
+    let lock = crate::test_home::lock_home();
+    let old = nemesis_path::default_path_manager().home_dir();
+    nemesis_path::default_path_manager().set_home_dir(home.to_path_buf());
+    HomeIsolate { old, _lock: lock }
+}
+
+/// 显式 `delete_sessions` 全链：枚举面（bridge.sessions_of）→ 逐会话
+/// sessions.delete 同款级联（trash 软删整树进站）→ 聚合账目进响应；
+/// 默认路径对照钉「只解除分组、文件不动」。
+#[tokio::test]
+async fn projects_remove_delete_sessions_cascades_and_default_keeps_files() {
+    let (g, mock) = BridgeGuard::with_mock();
+    let home = tempfile::tempdir().unwrap();
+    let _iso = isolate_home(home.path());
+
+    // 两个项目会话真落盘。
+    let sids = ["g4del1", "g4del2"];
+    for sid in sids {
+        let key = format!("agent:main:session:{sid}");
+        nemesis_agent::chat_log::append_chat_log(&key, "user", "将被项目移除级联删除");
+    }
+    {
+        let mut s = mock.inner.lock();
+        s.sessions.insert(
+            SENTINEL_PID.to_string(),
+            sids.iter()
+                .map(|sid| format!("agent:main:session:{sid}"))
+                .collect(),
+        );
+    }
+
+    let ctx = make_ctx(None);
+    let h = ProjectsHandler;
+    let out = h
+        .handle_cmd(
+            "remove",
+            Some(serde_json::json!({"project_id": SENTINEL_PID, "delete_sessions": true})),
+            &ctx,
+        )
+        .await
+        .expect("remove with delete_sessions succeeds")
+        .expect("payload");
+    assert_eq!(out["deleted_sessions"], 2, "两个会话都进回收站账");
+    assert!(
+        out["failed_sessions"].as_array().unwrap().is_empty(),
+        "无失败臂: {out}"
+    );
+    assert!(
+        out["note"].as_str().unwrap().contains("移入回收站"),
+        "note 如实报删除账: {}",
+        out["note"]
+    );
+    assert_eq!(out["removed"]["id"], SENTINEL_PID, "项目本体已摘除");
+
+    // 盘上验证：jsonl 已走（存活判据归零）+ 回收站两条目在案。
+    for sid in sids {
+        let key = format!("agent:main:session:{sid}");
+        let (_, total, _, _) = nemesis_agent::chat_log::read_chat_log(&key, 1, None);
+        assert_eq!(total, 0, "{sid} 的 chat_log 已移入回收站");
+    }
+    let trash = home
+        .path()
+        .join("workspace")
+        .join("logs")
+        .join("trash")
+        .join("sessions");
+    let entries = std::fs::read_dir(&trash)
+        .expect("trash dir exists")
+        .filter_map(|e| e.ok())
+        .count();
+    assert_eq!(
+        entries,
+        2,
+        "回收站两条目（source=project 徽标）: {:?}",
+        std::fs::read_dir(&trash)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect::<Vec<_>>()
+    );
+
+    // 默认路径对照：重建项目，无 delete_sessions → note 不变语义 + 零删除。
+    let created = mock.create("对照项目", "C:/mock/proj/dir").unwrap();
+    let out = h
+        .handle_cmd(
+            "remove",
+            Some(serde_json::json!({"project_id": created.id})),
+            &ctx,
+        )
+        .await
+        .expect("default remove succeeds")
+        .expect("payload");
+    assert_eq!(out["deleted_sessions"], 0, "默认路径零删除");
+    assert!(
+        out["note"].as_str().unwrap().contains("未删除"),
+        "默认 note 语义不变: {}",
+        out["note"]
     );
     drop(g);
 }

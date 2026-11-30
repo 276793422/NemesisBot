@@ -112,9 +112,9 @@ pub async fn handle_upload_image(
     };
 
     // 落盘：uploads/web_{millis}.{ext}。写后关 fd 即落盘（纪律 4）。
-    // 会话资产区（2026-11-12）：可选 `?session_id=` —— 绑定会话落
-    // `<workspace>/agents/<id>/home/uploads/`（fork 随分支带走）；缺省落
-    // 全局 workspace/uploads（存量行为零变化）。
+    // 会话资产区（2026-11-12）：可选 `?session_id=` —— 绑定会话落会话
+    // home 的 uploads/（v3 typed 树 `agents/{类型}/{id}/home/uploads/`，
+    // fork 随分支带走）；缺省落全局 workspace/uploads（存量行为零变化）。
     // 2026-11-16 污染修复：根恒主 workspace。项目会话的资产区不再锚
     // 项目目录（`agents/` 树落用户真实工作树是污染），上传落点与
     // 分配/消费五处同源——session_homes_root 单点裁决在 agent 侧，
@@ -131,7 +131,7 @@ pub async fn handle_upload_image(
                 nemesis_agent::session::SessionStore::sanitize_session_id(sid)
             );
             nemesis_agent::session_home::resolve_session_home(&workspace, &session_key)
-                .map(|h| h.join("uploads"))
+                .map(|h| nemesis_path::resolve_uploads_dir_in_home(&h))
         })
         .unwrap_or_else(|| nemesis_path::resolve_uploads_dir_in_workspace(&workspace));
     if let Err(e) = std::fs::create_dir_all(&uploads_dir) {
@@ -206,7 +206,7 @@ pub fn resolve_media_ref(item: &serde_json::Value, session_key: Option<&str>) ->
         if let Some(key) = session_key {
             let root = nemesis_path::default_path_manager().workspace();
             if let Some(home) = nemesis_agent::session_home::resolve_session_home(&root, key) {
-                let dest = home.join("uploads").join(id);
+                let dest = nemesis_path::resolve_uploads_dir_in_home(&home).join(id);
                 if dest.is_file() {
                     return Some(dest.to_string_lossy().into_owned());
                 }
@@ -260,12 +260,14 @@ pub fn sweep_uploads_older_than(uploads_dir: &std::path::Path, max_age: Duration
 }
 
 /// Gateway 启动 + 周期清扫入口：先扫一次，再每 6 小时扫一次（7 天 TTL 下
-/// 频率远超需要，只是兜底进程常驻场景）。会话资产区（2026-11-12）：
-/// 全局 workspace/uploads 之外，逐一扫各会话 home/uploads
-/// （`agents/<id>/home/uploads`，绑定会话的落点；主 workspace 与各注册
-/// 项目目录两棵树都扫——项目会话的资产区根 = 项目目录）——同一 TTL 语义。
-/// 目录列表每轮重枚举（运行期新建的会话 home 也要进清扫；每 6h 一次的
-/// 枚举成本可忽略）。
+/// 频率远超需要，只是兜底进程常驻场景）。会话资产区（2026-11-12）：全局
+/// workspace/uploads 之外，逐一扫各会话 home/uploads——同一 TTL 语义。
+/// 枚举两臂（v3 批次 6）：类型段两层 `agents/{类型}/{id}/home/uploads`
+/// （写侧 resolve_session_home 定形落点）+ 老扁平位
+/// `agents/{id}/home/uploads` 照扫（存量）。资产区根恒主 workspace
+/// （2026-11-16 污染修复，与分配/消费五处同源）；各注册项目目录树仅存量
+/// 兜底照扫（2026-11-12~16 窗口的旧家）。目录列表每轮重枚举（运行期新建
+/// 的会话 home 也要进清扫；每 6h 一次的枚举成本可忽略）。
 ///
 /// `shutdown` = gateway 终态令牌（runtime.rs 传
 /// `shutdown::terminal_cancel_token().clone()`）。BUG-20261119-208：本循环
@@ -290,8 +292,8 @@ pub fn spawn_uploads_sweeper(
             }
             let mut dirs: Vec<PathBuf> =
                 vec![nemesis_path::resolve_uploads_dir_in_workspace(&workspace)];
-            // 主 workspace 的会话 home 树 + 各注册项目目录的会话 home 树
-            // （项目会话的资产区根 = 项目目录，2026-11-12 根一致性拍板）。
+            // 主 workspace 的会话 home 树 + 各注册项目目录树（资产区根恒
+            // 主 workspace，2026-11-16 污染修复；项目目录仅存量兜底照扫）。
             // 项目未装配/注册表损坏 = 静默跳过（清扫是兜底维护，不报警）。
             let mut roots: Vec<PathBuf> = vec![workspace.clone()];
             if let Some(bridge) = crate::handlers::projects::projects_bridge() {
@@ -304,16 +306,47 @@ pub fn spawn_uploads_sweeper(
             }
             for root in &roots {
                 let agents_root = nemesis_path::resolve_agents_root_in_workspace(root);
-                if let Ok(entries) = std::fs::read_dir(&agents_root) {
-                    // 有序消费 read_dir（遍历序是平台实现细节；清扫结果与顺序
-                    // 无关，排序让行为可复现）。
-                    let mut homes: Vec<PathBuf> = entries
-                        .flatten()
-                        .map(|e| e.path().join("home").join("uploads"))
-                        .collect();
-                    homes.sort();
-                    dirs.extend(homes);
+                let Ok(entries) = std::fs::read_dir(&agents_root) else {
+                    continue;
+                };
+                // 有序消费 read_dir（遍历序是平台实现细节；清扫结果与顺序
+                // 无关，排序让行为可复现）。枚举三臂：类型段两层
+                // `agents/{类型}/{id}/home/uploads` + 实体段两层
+                // `agents/agent/{id}/home/uploads`（2026-11-30 实体 home
+                // 收口）+ 老扁平位 `agents/{id}/home/uploads` 照扫。段名与
+                // 叶子一律取 nemesis-path 词表（形状知识单点）。
+                let mut names: Vec<String> = entries
+                    .flatten()
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .collect();
+                names.sort();
+                let mut homes: Vec<PathBuf> = Vec::new();
+                for name in &names {
+                    let first = agents_root.join(name);
+                    if nemesis_path::session_kind::is_valid_type_segment(name)
+                        || name == nemesis_path::ENTITY_SEGMENT
+                    {
+                        let Ok(ids) = std::fs::read_dir(&first) else {
+                            continue;
+                        };
+                        let mut id_names: Vec<String> = ids
+                            .flatten()
+                            .filter_map(|e| e.file_name().into_string().ok())
+                            .collect();
+                        id_names.sort();
+                        homes.extend(id_names.iter().map(|id| {
+                            nemesis_path::resolve_uploads_dir_in_home(
+                                &first.join(id).join(nemesis_path::HOME_SEGMENT),
+                            )
+                        }));
+                    } else {
+                        homes.push(nemesis_path::resolve_uploads_dir_in_home(
+                            &first.join(nemesis_path::HOME_SEGMENT),
+                        ));
+                    }
                 }
+                homes.sort();
+                dirs.extend(homes);
             }
             for dir in &dirs {
                 sweep_uploads_older_than(dir, UPLOADS_TTL);

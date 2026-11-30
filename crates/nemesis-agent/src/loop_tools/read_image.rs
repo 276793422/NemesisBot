@@ -81,7 +81,10 @@ Use read_file for text files.",
             crate::image_path_detector::CandidateStatus::TooLarge { size } => {
                 // 超限：降采样闸兜底（image-process 在场且 uploads 目录可得
                 // 才产出；feature 关/无 uploads 根 = 诚实报错，不静默吞）。
-                let uploads_dir = self.boundary.as_ref().map(|b| b.root.join("uploads"));
+                let uploads_dir = self
+                    .boundary
+                    .as_ref()
+                    .map(|b| nemesis_path::resolve_uploads_dir_in_workspace(&b.root));
                 match crate::image_downscale::downscale_gate(&path, uploads_dir.as_deref())? {
                     crate::image_downscale::GateVerdict::Replaced {
                         path: product,

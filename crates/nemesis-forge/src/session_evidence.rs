@@ -381,30 +381,64 @@ pub fn scan_chat_log(session_key: &str, scope: Option<&str>, bytes: &[u8]) -> Ve
     drafts
 }
 
-/// 扫描 session_logs 目录下全部 `*.jsonl`（显式排序——目录序是平台实现
-/// 细节；meta sidecar `.meta.json` 与 boundary 无后缀文件天然被过滤）。
-/// 每个会话文件从同名 `.meta.json` 旁车读 `project_id` 盖场景戳（缺席/
-/// 损坏/键缺失 = 对话洞察，None——诚实缺省不猜测）。
-pub fn scan_workspace_logs(logs_dir: &Path) -> Vec<CandidateDraft> {
-    let Ok(entries) = std::fs::read_dir(logs_dir) else {
+/// 扫描 workspace 的 session_logs（平面 `*.jsonl` + v3 树内 chat_log 双根
+/// 聚合，批次 6；显式排序——目录序是平台实现细节；meta sidecar
+/// `.meta.json` 与 boundary 无后缀文件天然被过滤）。每个会话文件从恒平面
+/// 锚位读同名 `.meta.json` 旁车 `project_id` 盖场景戳（缺席/损坏/键缺失 =
+/// 对话洞察，None——诚实缺省不猜测）；同 stem 双残留时平面条目剔除
+/// （树内是读面真相）。
+pub fn scan_workspace_logs(workspace: &Path) -> Vec<CandidateDraft> {
+    let logs_dir = nemesis_path::resolve_session_logs_dir_in_workspace(workspace);
+    let Ok(entries) = std::fs::read_dir(&logs_dir) else {
         return Vec::new();
     };
-    let mut paths: Vec<PathBuf> = entries
+    // v3 批次 6 双根聚合（D20）：树内会话 chat_log（锚驱动枚举 =
+    // nemesis-path 单一真相源，画像采集同源）与平面文件同权入扫描——同
+    // stem 双残留（定形后平面旧文件仍在）时平面条目剔除（树内是读面
+    // 真相）。
+    let tree = nemesis_path::anchored_tree_chat_logs_in_workspace(workspace);
+    let tree_stems: std::collections::HashSet<&str> =
+        tree.iter().map(|(_, s)| s.as_str()).collect();
+    // (实际读取路径, 锚 stem, sidecar 探测路径) 三元组：树内条目的 stem
+    // 来自锚文件名（树内文件名恒 chat_log.jsonl，file_stem 现取会错成
+    // "chat_log"）；sidecar 探测走「虚拟平面路径」（真实树内路径的
+    // with_extension 会落 `home/chat_log.meta.json`（不存在）→ 误归对话
+    // 组；锚 meta 恒平面位 C16，虚拟平面路径让同一构造命中它）。
+    let mut targets: Vec<(PathBuf, String, PathBuf)> = entries
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .filter(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| !tree_stems.contains(s))
+                .unwrap_or(true)
+        })
+        .map(|p| {
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let probe = p.clone();
+            (p, stem, probe)
+        })
         .collect();
-    paths.sort(); // NTFS/ext4 目录序不可依赖，显式排序
+    for (p, stem) in &tree {
+        targets.push((
+            p.clone(),
+            stem.clone(),
+            logs_dir.join(format!("{stem}.jsonl")),
+        ));
+    }
+    targets.sort_by(|a, b| a.0.cmp(&b.0)); // NTFS/ext4 目录序不可依赖，显式排序
     let mut out = Vec::new();
-    for p in paths {
-        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
+    for (p, stem, meta_probe) in targets {
         let Ok(bytes) = std::fs::read(&p) else {
             continue;
         };
-        let scope = sidecar_scope(&p);
-        out.extend(scan_chat_log(stem, scope.as_deref(), &bytes));
+        let scope = sidecar_scope(&meta_probe);
+        out.extend(scan_chat_log(&stem, scope.as_deref(), &bytes));
     }
     out
 }

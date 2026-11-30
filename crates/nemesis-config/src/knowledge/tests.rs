@@ -215,3 +215,38 @@ fn test_validate_caps_pair_count() {
     assert!(validate_knowledge_config(&mk(MAX_KNOWLEDGE_PAIRS)).is_ok());
     assert!(validate_knowledge_config(&mk(MAX_KNOWLEDGE_PAIRS + 1)).is_err());
 }
+
+/// 第十二轮横扫（2026-11-27）：Windows 路径形态类——前导/尾随空白与
+/// Windows 尾点。词法前缀比对（redirect/pair 重叠）按字面组件走，而
+/// Windows FS 命中路径时剥尾空白/尾点：带修饰的配置 = fence 容忍
+/// （canonicalize 归一）但 redirect 永不命中 = 功能静默失效 → 保存面
+/// loud 拒绝优于静默失效。
+#[test]
+fn test_validate_rejects_padded_and_trailing_dot_roots() {
+    let mk = |code: &str, info: &str| KnowledgeConfig {
+        enabled: true,
+        pairs: vec![KnowledgePair {
+            code_root: code.into(),
+            info_root: info.into(),
+            tiangong_load: TIANGONG_LOAD_POINTER.into(),
+        }],
+    };
+    // 尾随空白（全平台）：code / info 双侧。
+    assert!(validate_knowledge_config(&mk("C:/code ", "C:/info")).is_err());
+    assert!(validate_knowledge_config(&mk("C:/code", "C:/info ")).is_err());
+    // 前导空白同类。
+    assert!(validate_knowledge_config(&mk(" C:/code", "C:/info")).is_err());
+    // 干净形态照常通过。
+    assert!(validate_knowledge_config(&mk("C:/code", "C:/info")).is_ok());
+    // 尾点：仅 Windows 拒绝（Win32 路径归一剥尾点 → 字面比对永不命中）；
+    // Unix 尾点是合法路径字符，必须放行。
+    #[cfg(windows)]
+    {
+        assert!(validate_knowledge_config(&mk("C:/code.", "C:/info")).is_err());
+        assert!(validate_knowledge_config(&mk("C:/code", "C:/info.")).is_err());
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(validate_knowledge_config(&mk("C:/code.", "C:/info")).is_ok());
+    }
+}

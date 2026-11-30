@@ -411,28 +411,31 @@ impl ModuleHandler for ChatHandler {
 
 /// H1（2026-09-05）：读会话 todo 清单（`chat.todo_get` 支撑）。
 ///
-/// 路径走 nemesis-path 单一真相源 `session_todo_file_in_workspace`
-/// （2026-11-05：与 TodoWriteTool 写路径、todo 收尾 hook、回收站寻址
-/// 同源）。文件缺失 = 空清单（会话没有 todo 是常态，不是错误）；损坏
-/// JSON = 空清单 + warn（渲染型接口不把坏文件炸给前端，但日志留痕）。
+/// 路径走 nemesis-agent chat_log v3 双根候选单一真相源
+/// `session_todo_candidates`（批次 1：typed 会话 home/todo.json 优先、
+/// 平面回落；与 TodoWriteTool 写路径、todo 收尾 hook、回收站寻址同源）。
+/// 文件缺失 = 空清单（会话没有 todo 是常态，不是错误）；损坏 JSON =
+/// 空清单 + warn（渲染型接口不把坏文件炸给前端，但日志留痕）。
 pub(crate) fn read_session_todos(
     workspace: &str,
     session_id: &str,
 ) -> Vec<nemesis_types::agent::TodoItem> {
     let s = nemesis_agent::session::SessionStore::sanitize_session_id(session_id);
-    let path = nemesis_path::session_todo_file_in_workspace(
+    let path = nemesis_agent::chat_log::session_todo_candidates(
         std::path::Path::new(workspace),
         &format!("{}{}", WEB_SESSION_KEY_PREFIX, s),
-    );
-    match std::fs::read_to_string(&path) {
-        Ok(body) => match serde_json::from_str(&body) {
+    )
+    .into_iter()
+    .find(|p| p.is_file());
+    match path.and_then(|p| std::fs::read_to_string(&p).ok()) {
+        Some(body) => match serde_json::from_str(&body) {
             Ok(todos) => todos,
             Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "corrupt todo file; returning empty");
+                tracing::warn!(error = %e, "corrupt todo file; returning empty");
                 Vec::new()
             }
         },
-        Err(_) => Vec::new(),
+        None => Vec::new(),
     }
 }
 
