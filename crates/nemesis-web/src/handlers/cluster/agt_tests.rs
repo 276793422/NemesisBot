@@ -16,8 +16,12 @@
 //!
 //! 结构性豁免（见报告）：spawn_elevated / add_platform_firewall_rules（UAC +
 //! 系统防火墙写操作）、nodes_ping 5s 超时臂（黑洞地址时序依赖）、
-//! check_platform_firewall 判定臂（宿主防火墙状态决定）、broadcast/loopback
-//! 错误臂（环境故障注入）、nodes.refresh tags 臂（真实 RPC 回包）。
+//! check_platform_firewall 的外部命令执行路径（netsh/ufw 宿主相关）——
+//! 判定逻辑本身已抽纯函数（BUG-20261201-127），由 tests.rs
+//! b127_fw_state_parser_language_fail_safe /
+//! b127_ufw_ports_allowed_precise_match_no_anywhere_fallback 覆盖；
+//! broadcast/loopback 错误臂（环境故障注入）、nodes.refresh tags 臂（真实
+//! RPC 回包）。
 
 use super::*;
 use crate::api_handlers::AppState;
@@ -535,4 +539,41 @@ async fn agt_persona_generate_frozen_under_estop() {
         .await
         .unwrap_err();
     assert!(err.contains("急停"), "err: {err}");
+}
+
+// BUG-20261201-126：config_set_master_enabled 的 cluster 子段存在但非对象
+// （手改坏形状，JSON 解析合法绕过损坏拒绝闸）此前走 if-let 静默跳过 →
+// updated:true 假成功、前端开关立即变而 config 未变、重启回跳零线索。
+// 修复后 loud 拒绝（闭包 Err = update_raw_config 不落盘）。
+// 注意 require_home 读 ctx.home 而 agt_make_ctx 置 None——测试显式覆盖。
+#[test]
+fn agt_master_enabled_refuses_non_object_cluster_section() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(&cfg_path, r#"{"cluster": "oops"}"#).unwrap();
+
+    let mut ctx = agt_make_ctx(&dir, None, None, None);
+    ctx.home = Some(dir.path().to_string_lossy().to_string());
+    let h = ClusterHandler::new();
+
+    let err = h
+        .config_set_master_enabled(&ctx, &serde_json::json!({ "enabled": true }))
+        .expect_err("cluster 段标量必须 loud 拒");
+    assert!(err.contains("cluster 段不是对象"), "err: {err}");
+    // 写拒绝：文件逐字节不动。
+    assert_eq!(
+        std::fs::read_to_string(&cfg_path).unwrap(),
+        r#"{"cluster": "oops"}"#
+    );
+
+    // 对照臂：合法对象形状照常写入生效。
+    std::fs::write(&cfg_path, r#"{"cluster": {"enabled": false}}"#).unwrap();
+    let out = h
+        .config_set_master_enabled(&ctx, &serde_json::json!({ "enabled": true }))
+        .unwrap()
+        .unwrap();
+    assert_eq!(out["updated"], serde_json::json!(true));
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(v["cluster"]["enabled"], serde_json::json!(true));
 }

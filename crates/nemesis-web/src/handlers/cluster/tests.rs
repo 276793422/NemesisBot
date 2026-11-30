@@ -304,6 +304,106 @@ fn test_roaming_enabled_write_preserves_relay_siblings() {
     assert_eq!(v["token"], serde_json::json!("cluster-tok"));
 }
 
+// BUG-20261201-126：config 写臂存量形状非对象（手改坏形状，JSON 解析合法
+// 绕过损坏拒绝闸）此前静默假成功——闸没写进去、原样写回 + Ok、零线索。
+// 修复后 loud 拒绝（写拒绝、文件不动）。 ---
+
+#[test]
+fn b126_roaming_write_refuses_non_object_shapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_str().unwrap();
+    let cfg_path = cluster_config_path(ws);
+    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+
+    // 臂1：顶层标量（解析合法、形状不对）。
+    std::fs::write(&cfg_path, r#""hello""#).unwrap();
+    let err = update_cluster_config_roaming(ws, true).expect_err("顶层标量必须 loud 拒");
+    assert!(err.contains("顶层不是对象"), "{err}");
+    // 写拒绝：文件逐字节不动。
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), r#""hello""#);
+
+    // 臂2：roaming 段非对象（or_insert_with 不替换已存在值——旧代码同样
+    // 静默跳过 insert 假成功）。
+    std::fs::write(&cfg_path, r#"{"enabled": true, "roaming": "oops"}"#).unwrap();
+    let err = update_cluster_config_roaming(ws, true).expect_err("roaming 段标量必须 loud 拒");
+    assert!(err.contains("roaming 段不是对象"), "{err}");
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(v["roaming"], serde_json::json!("oops"), "文件未动");
+    assert_eq!(v["enabled"], serde_json::json!(true), "文件未动");
+}
+
+#[test]
+fn b126_enabled_write_refuses_non_object_top_level() {
+    // runtime_start/runtime_stop 的 enabled 持久化臂：顶层标量此前静默
+    // 跳过 insert → 原样写回 + Ok（best-effort 调用方零 warn），重启后
+    // 集群不自启/自启且零线索。修复后 loud Err + 文件不动。
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_str().unwrap();
+    let cfg_path = cluster_config_path(ws);
+    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    std::fs::write(&cfg_path, r#""hello""#).unwrap();
+
+    let err =
+        ClusterHandler::update_cluster_config_enabled(ws, true).expect_err("顶层标量必须 loud 拒");
+    assert!(err.contains("顶层不是对象"), "{err}");
+    // 写拒绝：文件逐字节不动。
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), r#""hello""#);
+
+    // 正常对象路径行为不变（合法形状照常写入）。
+    std::fs::write(&cfg_path, r#"{"enabled": false, "token": "tok-1"}"#).unwrap();
+    ClusterHandler::update_cluster_config_enabled(ws, true).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(v["enabled"], serde_json::json!(true));
+    assert_eq!(v["token"], serde_json::json!("tok-1"), "兄弟键保留");
+}
+
+// BUG-20261201-127：防火墙诊断文本判定假 pass 族（Windows contains("ON")
+// 语言依赖 + netsh 失败落「未启用」；Linux ufw Anywhere 宽松兜底）。修复 =
+// 纯函数三态/精确匹配，fail-safe 向「已启用/继续查规则」。 ---
+
+#[test]
+fn b127_fw_state_parser_language_fail_safe() {
+    use FwState::*;
+    // en：肯定/否定词。
+    assert_eq!(parse_fw_state_output(Some("State ON")), Enabled);
+    assert_eq!(parse_fw_state_output(Some("State OFF")), Disabled);
+    // zh-CN（GBK 解码后）：「启用」不含 "ON"——旧逻辑恒假 pass 的根因形态；
+    // 「禁用」命中否定词表。
+    assert_eq!(parse_fw_state_output(Some("状态: 启用")), Enabled);
+    assert_eq!(parse_fw_state_output(Some("状态: 禁用")), Disabled);
+    // zh-TW。
+    assert_eq!(parse_fw_state_output(Some("狀態: 停用")), Disabled);
+    // 命令失败（None）/ 空输出 → Unknown（不再落「未启用」假 pass）。
+    assert_eq!(parse_fw_state_output(None), Unknown);
+    assert_eq!(parse_fw_state_output(Some("   \n")), Unknown);
+    // 未知语言非空输出 → Enabled（fail-safe：继续查规则，最坏多提示，
+    // 绝不假 pass「未启用」）。
+    assert_eq!(parse_fw_state_output(Some("État: activé")), Enabled);
+}
+
+#[test]
+fn b127_ufw_ports_allowed_precise_match_no_anywhere_fallback() {
+    // 真实 ufw status 形态：仅一条 22/tcp 全放行规则（Anywhere 目标列）。
+    // 旧逻辑 `|| contains("Anywhere")` 让 11949/udp + 21949/tcp 双真假 pass。
+    let stdout = "To                         Action      From\n\
+                  --                         ------      ----\n\
+                  22/tcp                     ALLOW       Anywhere\n\
+                  22/tcp                     ALLOW       Anywhere (v6)\n";
+    let (udp_ok, tcp_ok) = parse_ufw_ports_allowed(stdout, 11949, 21949);
+    assert!(!udp_ok, "无关端口的 Anywhere 规则不得让 udp 假放行");
+    assert!(!tcp_ok, "22/tcp ≠ 21949/tcp，不得假放行");
+
+    // 精确命中形态（含 v6 行）照常放行。
+    let stdout = "11949/udp                 ALLOW       Anywhere\n\
+                  11949/udp                 ALLOW       Anywhere (v6)\n\
+                  21949/tcp                 ALLOW       Anywhere\n";
+    let (udp_ok, tcp_ok) = parse_ufw_ports_allowed(stdout, 11949, 21949);
+    assert!(udp_ok);
+    assert!(tcp_ok);
+}
+
 // （三期）：roaming.trust.* 互信 allowlist 管理面（表面契约） ---
 
 /// 测试身份：真实 ed25519 派生（管理面入参走 node_id_from_hex on-curve

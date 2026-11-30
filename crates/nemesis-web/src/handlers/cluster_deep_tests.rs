@@ -1359,22 +1359,24 @@ async fn config_set_master_enabled_non_object_cluster_and_missing_file() {
         .unwrap_err();
     assert_eq!(err, "config.json not found");
 
-    // cluster 是非对象（数字）→ enabled 插不进去但整体 Ok
+    // cluster 是非对象（数字）→ BUG-20261201-126 修复后 loud 拒绝
+    //（写拒绝、文件未动）。旧语义锁的是假成功（updated:true 而写入被
+    // 静默跳过、前端开关变而 config 未变、重启回跳零线索）——正是立案
+    // 缺陷，随修复翻转。
     std::fs::write(dir.path().join("config.json"), r#"{"cluster": 5}"#).unwrap();
-    let result = handler
+    let err = handler
         .handle_cmd(
             "config.set_master_enabled",
             Some(serde_json::json!({"enabled": true})),
             &ctx,
         )
         .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(result["updated"], true);
+        .unwrap_err();
+    assert!(err.contains("cluster 段不是对象"), "{err}");
     let written: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(dir.path().join("config.json")).unwrap())
             .unwrap();
-    assert_eq!(written["cluster"], 5); // 原样保留，未强插 enabled
+    assert_eq!(written["cluster"], 5); // 写拒绝：文件原样未动
 }
 
 // firewall.check（AddrInUse 视为 pass）
