@@ -28,8 +28,13 @@ pub static DEFAULT_DENY_PATTERNS: std::sync::LazyLock<HashMap<OperationType, Vec
         m.insert(
             OperationType::ProcessExec,
             vec![
-                r"\brm\s+-[rf]{1,2}\b",
-                r"\bdel\s+/[fq]\b",
+                // BUG-20261201-122 同族修复：rm 补长选项分支、del 改旗标
+                // 任意位置（旧形态 `rm --recursive` / `del /s /f /q` 整体
+                // 绕过）。语义保持「Equivalent to Go's DefaultDenyPatterns」
+                // 的结构对齐——不扩旗标集（/s 收紧是 nemesis-tools 词表的
+                // 表内决策）。
+                r"\brm\s+(-[rf]{1,2}\b|--(recursive|force)\b)",
+                r"\bdel\s+.*?/[fq]\b",
                 r"\b(format|mkfs|diskpart)\b",
                 r"\bdd\s+if=",
                 r"\b(shutdown|reboot|poweroff)\b",
@@ -2193,8 +2198,9 @@ fn is_safe_command_internal(command: &str) -> (bool, String) {
     static DANGEROUS: OnceLock<Vec<regex::Regex>> = OnceLock::new();
     let patterns = DANGEROUS.get_or_init(|| {
         let raw = [
-            r"(?i)\brm\s+-[rf]{1,2}\b",
-            r"(?i)\bdel\s+/[fq]\b",
+            // BUG-20261201-122 同族修复（与 DEFAULT_DENY_PATTERNS 同构）。
+            r"(?i)\brm\s+(-[rf]{1,2}\b|--(recursive|force)\b)",
+            r"(?i)\bdel\s+.*?/[fq]\b",
             r"(?i)\b(format|mkfs)\b",
             r"(?i)\bdd\s+if=",
             r"(?i)\b(shutdown|reboot|poweroff)\b",
