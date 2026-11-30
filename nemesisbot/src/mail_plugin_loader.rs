@@ -194,20 +194,38 @@ static HOST_VTABLE: HostMailVTable = HostMailVTable {
 // 配置（总闸读取 + init JSON 构造单点）
 // ---------------------------------------------------------------------------
 
-/// 总闸：`config.mail.json` 的 `enabled` 键（缺文件/坏 JSON/缺键 = false
-/// ——显式开启形态，静默关闭是默认态不是错误）。
+/// 总闸：`config.mail.json` 的 `enabled` 键（缺文件/缺键 = false——显式
+/// 开启形态，静默关闭是默认态不是错误；**文件在场但解析失败 = WARN 留痕
+/// 后同样按 false**，行为不变但不再零诊断——装配点对总闸 false 无日志，
+/// 读侧漏斗是唯一诊断窗口）。
 pub fn mail_enabled(home: &Path) -> bool {
     read_mail_config_raw(home)
         .and_then(|v| v.get("enabled").and_then(|b| b.as_bool()))
         .unwrap_or(false)
 }
 
-/// 读 config.mail.json 原始 JSON（BOM 容忍；缺文件 = 空 `{}`）。
+/// 读 config.mail.json 原始 JSON（BOM 容忍；缺文件 = 空 `{}`）。文件在
+/// 场但解析失败 ≠ 未配置——那是用户可修复的错误状态（手改引入尾逗号/
+/// 掉引号是最高频形态），静默当「未配置」会让「写了 enabled:true 却始终
+/// 关闭」无任何线索，CLI/页面提示还会让用户去重写本来就对的键。故解析
+/// 失败必须 WARN 留痕（含路径 + serde 错误）；缺文件/读失败维持静默
+/// （默认态不是错误）。行为面不变：两种形态都返回 `None`。
 fn read_mail_config_raw(home: &Path) -> Option<serde_json::Value> {
     let path = crate::common::mail_config_path(home);
-    let raw = std::fs::read_to_string(&path).ok()?;
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return None;
+    };
     let raw = raw.trim_start_matches('\u{feff}');
-    serde_json::from_str(raw).ok()
+    match serde_json::from_str(raw) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!(
+                "[Mail] config.mail.json 在场但解析失败（按未配置处理，邮件面关闭）：{}：{e}",
+                path.display()
+            );
+            None
+        }
+    }
 }
 
 /// notify 通知段解析（[`crate::mail_notify::install`] 安装单点）：
