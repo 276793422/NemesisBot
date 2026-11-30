@@ -1,5 +1,23 @@
 use super::*;
 
+/// BUG-20261130-078：verbatim 剥除两臂——UNC 形态转回 `\\server\share`
+/// 常规形态（旧实现只剥 `\\?\`，产出 `UNC\server\share` 破碎路径送 clamd
+/// → not-found → parse 读成 CLEAN 静默假阴性）；盘符形态剥前缀；普通
+/// 路径（Windows 常规/Linux）透传。纯字符串函数，全平台可跑。
+#[test]
+fn test_strip_verbatim_prefix_unc_and_drive() {
+    assert_eq!(
+        strip_verbatim_prefix(r"\\?\UNC\server\share\eicar.bin"),
+        r"\\server\share\eicar.bin"
+    );
+    assert_eq!(
+        strip_verbatim_prefix(r"\\?\C:\Windows\Temp\suspect.exe"),
+        r"C:\Windows\Temp\suspect.exe"
+    );
+    assert_eq!(strip_verbatim_prefix(r"C:\plain\path"), r"C:\plain\path");
+    assert_eq!(strip_verbatim_prefix("/tmp/linux/path"), "/tmp/linux/path");
+}
+
 #[test]
 fn test_parse_clean_response() {
     let result = parse_scan_response("/tmp/test.txt: OK");

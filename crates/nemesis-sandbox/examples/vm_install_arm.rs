@@ -24,8 +24,13 @@ fn main() {
     let clean = std::env::args().any(|a| a == "--clean");
     let base = PathBuf::from("target/vm-arm");
     if clean {
-        let _ = std::fs::remove_dir_all(&base);
-        println!("[arm] 已清 {base:?}（全新环境模拟）");
+        // BUG-20261130-089：韧性删除 + 按结果诚实打印（此前未验证即报「已清」，
+        // 残留 runtime 会被静默复用）。
+        if nemesis_utils::fsutil::remove_dir_all_resilient(&base) {
+            println!("[arm] 已清 {base:?}（全新环境模拟）");
+        } else {
+            eprintln!("[arm] 清除 {base:?} 失败（残留 runtime 将被安装覆盖）");
+        }
     }
     let runtime = base.join("runtime");
     // workspace config 指向 target/vm-arm/config（clean 连配置模板一起重放

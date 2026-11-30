@@ -257,6 +257,18 @@ pub fn validate(rules: Vec<EventRule>) -> LoadedRules {
                     out.warnings.push(format!("{tag}: watch.path 为空，剔除"));
                     continue;
                 }
+                // glob 空白校验：`Some("")`/纯空白 pattern 对任何非空
+                // file_name 恒不匹配（wildcard_match 空模式只匹配空文本，
+                // 文件名永非空）——规则装载成功、零告警、永不命中 = 静默
+                // 死规则。与本文件「坏规则剔除 + warning」纪律同族
+                // （path/session_key/prompt 空都拦），加载期 loud 剔除。
+                // None（无 glob = 全收）与内嵌空白（文件名可含空格）不拦。
+                if r.watch.glob.as_deref().map(str::trim) == Some("") {
+                    out.warnings.push(format!(
+                        "{tag}: watch.glob 为空白（空 pattern 对任何文件名都不匹配，规则会静默死亡），剔除"
+                    ));
+                    continue;
+                }
                 match r.watch.content_pattern.as_deref().map(regex::Regex::new) {
                     Some(Err(e)) => {
                         out.warnings.push(format!(

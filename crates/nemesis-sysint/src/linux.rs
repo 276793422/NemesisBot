@@ -278,6 +278,8 @@ pub fn append_path_snippet_at(profile: &Path) -> Result<bool> {
         }
     };
     let local_bin = local_bin_path()?;
+    // needs_path_append 契约（BUG-20261129-019）：传完整二进制路径，函数
+    // 自取父目录与 PATH 条目（目录）比对。
     if !content::needs_path_append(
         &std::env::var("PATH").unwrap_or_default(),
         &existing,
@@ -313,14 +315,14 @@ pub fn activate_systemd_unit() -> Vec<String> {
                 Ok(o) if o.status.success() => {}
                 Ok(o) => warnings.push(format!(
                     "systemctl enable 失败（unit 已写入未激活）: {}",
-                    String::from_utf8_lossy(&o.stderr).trim()
+                    nemesis_utils::child_decode::decode_child_output(&o.stderr).trim()
                 )),
                 Err(e) => warnings.push(format!("systemctl enable 执行失败: {e}")),
             }
         }
         Ok(o) => warnings.push(format!(
             "systemctl --user daemon-reload 失败（自启未激活）: {}",
-            String::from_utf8_lossy(&o.stderr).trim()
+            nemesis_utils::child_decode::decode_child_output(&o.stderr).trim()
         )),
         Err(_) => warnings
             .push("systemctl 缺席（无 systemd 或 PATH 缺失），自启 unit 已写入但未激活".into()),
@@ -407,7 +409,7 @@ fn run_update_ca_certificates() -> Result<()> {
     if !out.status.success() {
         bail!(
             "update-ca-certificates 失败（需要 root/sudo）: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            nemesis_utils::child_decode::decode_child_output(&out.stderr).trim()
         );
     }
     Ok(())

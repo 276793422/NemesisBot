@@ -185,7 +185,10 @@ pub fn find_cli_on_path(name: &str) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let s = String::from_utf8_lossy(&out.stdout);
+    // 解码走单一真相源（BUG-20261129-018 补接线）：where/which 输出是
+    // spawn 路径消费——CJK 码页机器上中文安装目录经 OEM 解码恢复，lossy
+    // 会把路径打成 U+FFFD 致 spawn 失败误报「未安装」。
+    let s = nemesis_utils::child_decode::decode_child_output(&out.stdout);
     let lines: Vec<&str> = s
         .lines()
         .map(|l| l.trim())

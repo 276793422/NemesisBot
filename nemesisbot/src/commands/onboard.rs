@@ -488,7 +488,12 @@ pub fn onboard_default(home: &Path, local: bool, mode: OnboardMode) -> anyhow::R
     match mode {
         OnboardMode::Cli => {
             println!("  Available interfaces:");
-            println!("    Web: http://127.0.0.1:49000 (access key: 276793422)");
+            // BUG-20261130-073：access key 从单一真相源常量插值（原为
+            // 字面量硬编码，与 seed 块的 BOOTSTRAP_WEB_TOKEN 双源漂移——
+            // 引导值轮换后这里会对用户撒谎）。既有 config 被保留时用户
+            // 实际 token/host/port 未知，不冒充引导值：只有本轮确实执行
+            // 了 seed 块（write_main_config=true）才展示引导凭据。
+            println!("{}", web_interface_line(write_main_config));
             println!("    WebSocket: ws://127.0.0.1:49001/ws");
             println!();
             println!("  Next steps:");
@@ -525,6 +530,21 @@ pub fn onboard_default(home: &Path, local: bool, mode: OnboardMode) -> anyhow::R
     }
 
     Ok(())
+}
+
+/// Cli 摘要的 Web 接入行（BUG-20261130-073：提取成纯函数可测）——
+/// access key 用单一真相源常量 [`crate::common::BOOTSTRAP_WEB_TOKEN`]
+/// 插值；`credentials_seeded=false`（既有 config 被保留）时用户实际
+/// token/host/port 未知，不冒充引导值。
+fn web_interface_line(credentials_seeded: bool) -> String {
+    if credentials_seeded {
+        format!(
+            "    Web: http://127.0.0.1:49000 (access key: {})",
+            crate::common::BOOTSTRAP_WEB_TOKEN
+        )
+    } else {
+        "    Web: 沿用既有 config.json（channels.web 段）".to_string()
+    }
 }
 
 /// 配置文件写盘（按模式分叉）：Cli = 总是写（覆盖，原行为）；Seed =

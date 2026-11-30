@@ -513,7 +513,13 @@ impl Channel for OneBotChannel {
 
                     let event: serde_json::Value = match serde_json::from_str(&text) {
                         Ok(e) => e,
-                        Err(_) => continue,
+                        // BUG-20261129-046（BUG-20261125-031 同族，mattermost WS
+                        // 帧同款）：非 JSON 文本帧诚实告警而非静默丢弃；WS 推送
+                        // 帧驱动无轮询，无洪水风险。
+                        Err(e) => {
+                            warn!("[OneBotChannel] frame parse failed: {e}");
+                            continue;
+                        }
                     };
 
                     // Handle meta_event (lifecycle)

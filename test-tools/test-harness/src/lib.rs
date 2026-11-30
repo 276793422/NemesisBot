@@ -73,7 +73,8 @@ pub struct PortOccupant {
 /// 解析 `netstat -ano`，返回目标端口在 TCP+UDP 上的全部占用行。
 ///
 /// UDP 双绑在 Windows 上是**劫持**不是共享（T41 实证：SO_REUSEADDR 下 datagram
-/// 只投一个 socket）——任何占用行都算数，不区分 LISTEN/ESTABLISHED。
+/// 只投一个 socket）——除 TIME_WAIT 外任何占用行都算数，不区分
+/// LISTEN/ESTABLISHED（TIME_WAIT 剔除理由见 [`parse_netstat_occupants`]）。
 /// 中文系统的 netstat 输出是 GBK：表头乱码不影响解析（按空白切列，
 /// 协议/地址/PID 列均为 ASCII/数字）。
 pub fn scan_port_occupants(ports: &[u16]) -> Vec<PortOccupant> {
@@ -84,6 +85,20 @@ pub fn scan_port_occupants(ports: &[u16]) -> Vec<PortOccupant> {
         return Vec::new();
     };
     let text = String::from_utf8_lossy(&output.stdout);
+    parse_netstat_occupants(&text, ports)
+}
+
+/// 纯解析（单测直测）：`netstat -ano` 文本 → 目标端口占用条目。
+///
+/// **TIME_WAIT 行剔除**（R3408 33 段补跑实录，BUG-20261129-060）：TIME_WAIT
+/// 是主动关闭方的内核级垂死连接残迹（Windows 60~240s 自愈），PID 0
+/// （System Idle Process）无进程持有、taskkill 无从下手、也不阻新
+/// listener bind（占的是旧连接四元组，不是端口的 LISTEN 能力）。段间
+/// 串行复跑实录：T40 退出 → T41 立即 precheck 撞 `:48449 TIME_WAIT`
+/// exit 1 拦停，90s 后 U-Prep 同端口自然通过——纯时序假红。它不是可
+/// 协调的占用者，解析期直接剔除（CLOSE_WAIT 仍保留：本地进程未关，
+/// socket 有活体持有者，是真占用）。
+pub(crate) fn parse_netstat_occupants(text: &str, ports: &[u16]) -> Vec<PortOccupant> {
     let mut found = Vec::new();
     for line in text.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
@@ -109,6 +124,9 @@ pub fn scan_port_occupants(ports: &[u16]) -> Vec<PortOccupant> {
         } else {
             "-".to_string()
         };
+        if state.eq_ignore_ascii_case("TIME_WAIT") {
+            continue;
+        }
         found.push(PortOccupant {
             port,
             proto: proto.to_string(),
@@ -617,6 +635,13 @@ impl TestWorkspace {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .envs(coverage_cli_env())
+                // BUG-20261129-042：超时臂的收尸语义与 stdin 版本
+                // （BUG-20261106-012）对齐——timeout 到点 drop future →
+                // Child drop → kill_on_drop 杀掉子进程。没有这一行，卡死
+                // 的 CLI（网络挂起/死锁）超时返回 -2 后进程泄漏：占住
+                // workspace 目录（TempDir 删不掉）、ghost socket 干扰后续
+                // 轮次、CI runner 上跑满剩余 job 时间。
+                .kill_on_drop(true)
                 .output(),
         )
         .await;

@@ -31,6 +31,17 @@ pub const TOOL_NAME: &str = "board_asset";
 /// 都是），超大树形物应走压缩包或外部存储，不进看板资产面。
 pub const MAX_PUBLISH_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// fetch 单文件上限 = publish 帽（BUG-20261130-082）：资产登记表的合法
+/// 全体以 publish（≤`MAX_PUBLISH_BYTES`）与派发侧交付文本（≤64KB 内联
+/// 闸，超限落资产的报告也远小于 1GiB）为界——超过 publish 帽的「资产」
+/// 不可能合法存在，fetch 到它只能是恶意/失控远端。capped 下载是**全内存
+/// 缓冲**（Content-Length 预检 + 流式硬帽都吃这个参数），传 `u64::MAX`
+/// 等于双闸全关（pool 文档「不限（旧语义）」= 第 6 轮审计修掉的无界内存
+/// 形态）——恶意 bundle 可把任意大响应灌进 RAM 直到 OOM 杀死 gateway。
+/// 诚实报错好过无声吞下；评审取图路径（board_review_assets）另有更小的
+/// `MAX_IMAGE_BYTES`。
+pub const MAX_FETCH_BYTES: u64 = MAX_PUBLISH_BYTES;
+
 /// RPC 兜底单块请求大小（服务端 asset.chunk 还有 1MiB 钳制，此处更小
 /// ——块小 → 单次 RPC 失败重试代价小，16MB 帧上限下富余极大）。
 pub const RPC_CHUNK_BYTES: u64 = 256 * 1024;
@@ -391,7 +402,8 @@ impl BoardAssetTool {
 
         let dest = self.assets_dir().join(format!("{asset_ref}.part"));
         let pool = nemesis_http_pool::pool::shared_pool();
-        // HTTP 腿有界下载（Content-Length 预检 + 流式硬上限）——
+        // HTTP 腿有界下载（Content-Length 预检 + 流式硬上限，帽由调用方传：
+        // agent 路径 = MAX_FETCH_BYTES / 评审取图 = MAX_IMAGE_BYTES）——
         // 曾 resp.bytes() 无界缓冲，恶意/失控远端可把任意大响应灌进内存。
         // RPC 兜底腿自带 MAX_RPC_FETCH_BYTES 闸，两腿都有界。
         // 走 strict（不跟随重定向）——reqwest 默认策略自动跟随 ≤10 跳
@@ -792,9 +804,11 @@ impl nemesis_agent::r#loop::Tool for BoardAssetTool {
                     expires_at,
                     &sha256,
                     node_id.as_deref(),
-                    // agent 工具路径不设限（构建产物体积无先验界）；评审取图
-                    // 路径（board_review_assets）另传 MAX_IMAGE_BYTES。
-                    u64::MAX,
+                    // agent 工具路径帽 = MAX_FETCH_BYTES（= publish 帽）：
+                    // 登记表合法资产全体 ≤ publish 帽，超帽「资产」只能是
+                    // 恶意/失控远端——诚实报错好过无界内存（见常量文档）；
+                    // 评审取图路径（board_review_assets）另传 MAX_IMAGE_BYTES。
+                    MAX_FETCH_BYTES,
                 )
                 .await
             }

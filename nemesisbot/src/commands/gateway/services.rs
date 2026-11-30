@@ -491,7 +491,12 @@ pub(crate) async fn init_services(
         let event_hub = web_server.event_hub().clone();
         nemesis_logger::set_global_log_callback(move |ev: nemesis_logger::SseLogEvent| {
             let data = serde_json::json!({
-                "seq": ev.seq,
+                // BUG-20261129-039: seq ≈ boot_ms<<20（1.9e18）远超 JS
+                // Number.MAX_SAFE_INTEGER（2^53）——数字形态经浏览器
+                // JSON.parse 碰撞（该量级 double ulp=256），EventStream 的
+                // seq 去重会把 ~255/256 的 live 事件当「重复」静默丢弃。
+                // 以精确十进制字符串过线。
+                "seq": ev.seq.to_string(),
                 "level": ev.level,
                 "timestamp": ev.timestamp,
                 "component": ev.component,

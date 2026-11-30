@@ -27,6 +27,9 @@ use tokio_tungstenite::tungstenite::Message;
 
 mod win_freeze;
 
+#[cfg(test)]
+mod tests;
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -240,6 +243,128 @@ fn tree_kill(pid: u32) {
     {
         let _ = pid;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Ghost sweep（BUG-20261129-058：按路径限定，绝不映像名全杀）
+// ---------------------------------------------------------------------------
+
+// BUG-20261129-059：本段纯函数只被下方 #[cfg(windows)] 的枚举/清扫链使用，
+// 工具本体仅 Windows 形态（taskkill/CIM）——非 Windows 上是死代码，CI
+// `-D warnings` 下 Linux clippy 必炸。门随调用链：纯函数与测试同 cfg(windows)。
+
+/// 解析 sweep 枚举输出的 `pid|path` 行；path 可为空串（权限/竞态取不到）。
+#[cfg(windows)]
+fn parse_pid_path_line(line: &str) -> Option<(u32, String)> {
+    let line = line.trim();
+    let (pid, path) = line.split_once('|')?;
+    let pid = pid.trim().parse::<u32>().ok()?;
+    Some((pid, path.trim().to_string()))
+}
+
+/// 组件级大小写不敏感前缀匹配：`path` 是否位于 `root` 之下。
+/// 只比较 Normal 组件——天然免疫 `\\?\` 前缀/盘符形态差异；且组件整体
+/// 比较（非字符串前缀），`C:\AI\NemesisBot_Rust` 不会误匹配
+/// `C:\AI\NemesisBot_Rust_2`（相邻 checkout 共存是这台机器的现实形态）。
+#[cfg(windows)]
+fn path_under_root(path: &str, root: &Path) -> bool {
+    fn norm(p: &Path) -> Vec<String> {
+        p.components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().to_lowercase()),
+                _ => None,
+            })
+            .collect()
+    }
+    let root_parts = norm(root);
+    if root_parts.is_empty() {
+        return false;
+    }
+    let child_parts = norm(Path::new(path));
+    child_parts.len() >= root_parts.len()
+        && root_parts.iter().zip(&child_parts).all(|(r, c)| r == c)
+}
+
+/// 枚举系统中映像名为 `image` 的进程，返回 `(pid, ExecutablePath)`；
+/// ExecutablePath 取不到（权限/退出竞态）时为空串。
+#[cfg(windows)]
+fn enumerate_image_processes(image: &str) -> std::io::Result<Vec<(u32, String)>> {
+    use std::os::windows::process::CommandExt;
+    // `|` 在 Windows 文件名里非法、ProcessId 是纯数字——`pid|path` 行无歧义。
+    // UTF8 输出编码：checkout 路径可能含非 ASCII（用户目录等）。
+    let script = format!(
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
+         Get-CimInstance Win32_Process -Filter \"Name='{}'\" | \
+         ForEach-Object {{ \"$($_.ProcessId)|$($_.ExecutablePath)\" }}",
+        image
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()?;
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(parse_pid_path_line)
+        .collect())
+}
+
+/// 从枚举结果里筛出应清扫的目标：(杀名单, 外部路径跳过数, 未知路径跳过数)。
+/// 纯函数——活体探针测试用它复算杀名单一致性，不触发真杀。
+#[cfg(windows)]
+fn select_sweep_targets(procs: &[(u32, String)], root: &Path) -> (Vec<u32>, usize, usize) {
+    let mut targets = Vec::new();
+    let mut skipped_foreign = 0usize;
+    let mut skipped_unknown = 0usize;
+    for (pid, path) in procs {
+        if path.is_empty() {
+            skipped_unknown += 1;
+        } else if path_under_root(path, root) {
+            targets.push(*pid);
+        } else {
+            skipped_foreign += 1;
+        }
+    }
+    (targets, skipped_foreign, skipped_unknown)
+}
+
+/// 清扫本 checkout root 下的 nemesisbot.exe 残留（本套件自己上一轮留下的
+/// 幽灵——UDP discovery 双绑污染源）。只杀 ExecutablePath 位于 `root` 下的
+/// 进程；其他 checkout / 用户的同名进程绝不被触碰（纪律先例 R270/R3020：
+/// 禁止 //IM 映像名杀；本机现实形态：C:\AI\NemesisBot_Rust_2 另一 checkout
+/// 常驻活网关）。空 ExecutablePath（无法验证归属）不杀。
+/// 枚举失败 → fail-open 跳过清扫：宁留幽灵靠后续 precheck_ports 的 UDP
+/// netstat 清点拦停（响亮报错），不误杀共享机器上的活进程。
+#[cfg(windows)]
+fn sweep_leftover_gateways(root: &Path) -> Vec<u32> {
+    let procs = match enumerate_image_processes("nemesisbot.exe") {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!(
+                "  WARN: ghost sweep enumeration failed ({}); \
+                 skipping sweep — port pre-flight will catch interference",
+                e
+            );
+            return Vec::new();
+        }
+    };
+    let (targets, skipped_foreign, skipped_unknown) = select_sweep_targets(&procs, root);
+    for pid in &targets {
+        println!("  Swept leftover gateway PID {}", pid);
+        tree_kill(*pid);
+    }
+    if skipped_foreign > 0 {
+        println!(
+            "  Path guard spared {} nemesisbot.exe process(es) outside this checkout",
+            skipped_foreign
+        );
+    }
+    if skipped_unknown > 0 {
+        println!(
+            "  Path guard spared {} nemesisbot.exe process(es) with unknown path",
+            skipped_unknown
+        );
+    }
+    targets
 }
 
 /// Print the last `max_lines` lines of a gateway log to stdout (CI evidence:
@@ -1970,6 +2095,24 @@ fn u_dispatch_count(db_path: &Path, issue_id: i64) -> usize {
         .unwrap_or(0)
 }
 
+/// 零派发**负断言**的 fail-closed 版本（BUG-20261129-053）：board.db 打开 /
+/// 查询失败显式报错，绝不静默当「零派发」通过。[`u_dispatch_count`] 的
+/// unwrap_or(0) 在「!=0 应 fail」的负断言方向上读失败落 0 = 假绿；本函数
+/// 验证确为零才 Ok。正断言方向（==0 应 fail）读失败落 0 恰好触发 fail，
+/// 是安全方向，继续用 u_dispatch_count。
+fn u_require_no_dispatches(db_path: &Path, issue_id: i64) -> Result<(), String> {
+    let store = nemesis_board::BoardStore::open(db_path, "NB")
+        .map_err(|e| format!("board.db 打开失败: {e}"))?;
+    let dispatches = store
+        .list_dispatches(issue_id)
+        .map_err(|e| format!("派发记录查询失败: {e}"))?;
+    if dispatches.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} 条派发记录", dispatches.len()))
+    }
+}
+
 /// 单 issue 全部派发行的状态序列（T43/T46 账本断言：fail/done 等终态可读）。
 fn u_dispatch_states(db_path: &Path, issue_id: i64) -> Vec<String> {
     nemesis_board::BoardStore::open(db_path, "NB")
@@ -2768,6 +2911,135 @@ static TEST_SELECT: std::sync::OnceLock<(Option<String>, Vec<String>)> = std::sy
 // Main
 // ---------------------------------------------------------------------------
 
+// ===========================================================================
+// U 链前置自动补齐（R3408 33 段逐测试补跑 8 连假红实录，BUG-20261129-059）
+// ===========================================================================
+
+/// U 链成员注册名（与下方 run_test 注册共用同一 const，名单漂移=编译红；
+/// 次序 = 链内执行序）。index 0 = U-Prep（链头：四节点组合桩模型切换 +
+/// board 开关基线 + B 六职能宣告全在它体内）。U 系列是设计内状态链
+/// （「场景次序按 B 端职能/模型状态变更最小化排布」：U2 钉 tier 再恢复、
+/// U7 追加 myfamily:myspec 此后常驻、U6 依赖「B 无图像模型」默认态、
+/// U9 依赖「U5 之后环境」）——成员单独运行没有这些前置，且
+/// TestWorkspace 每次调用都是全新临时工作区（tempfile TempDir，Drop 即
+/// 删，跨调用零残留），前置不可能从磁盘继承。
+const U_CHAIN_MEMBERS: [&str; 10] = [
+    "U-Prep: 四节点切组合桩 + 六职能宣告基线",
+    "U2: tier 闸（mini 档职能子单诚实停车）+ 恢复后 sweep 重派全链",
+    "U1: 全流水线（<PLAN_PROF> 五职能链逐单派发 + 契约回显 + 全链收口）",
+    "U7: 用户自定义职能 myfamily:myspec（磁盘档案渲染 + 契约回显）",
+    "U3: 松弛阶梯 fallback（摘除 test-whitebox → ③丢职能兜底派发 + 评论留痕）",
+    "U8: 老形态 worker 兼容（C 无职能宣告：职能子单停车 + 普通子单照常）",
+    "U4: 非法枚举 dev;cpp（回灌自愈 + 坚持非法末轮宽和降级留痕）",
+    "U6: 图像降级（B 无图像模型：generate_image 未注册 + UI 子单文本线 done）",
+    "U5: 图像全链（generate_image 落盘 → 资产取回 → vision 评审 done + 字节同源）",
+    "U9: D2 集群需求评审全链（多变体 → @all 邀请 → 跨节点应答 → 读取裁决 → 定稿锚点 done）",
+];
+
+/// U 链前置是否需要自动补齐（纯函数，单测钉死）。谓词与 run_test 完全
+/// 同构（名字含 filter 串且不含任一 exclude 串）：选择命中任一 U 链成员、
+/// 且链头 U-Prep 不在选择集（它会自己跑前置，重复跑纯属浪费 4 分钟）。
+/// 无 filter（全量跑）恒 false——全量跑链头自然先行。
+fn u_chain_prep_needed(filt: &Option<String>, excludes: &[String]) -> bool {
+    let selected = |name: &str| {
+        filt.as_ref().is_some_and(|f| name.contains(f.as_str()))
+            && !excludes.iter().any(|e| name.contains(e.as_str()))
+    };
+    U_CHAIN_MEMBERS.iter().any(|m| selected(m)) && !selected(U_CHAIN_MEMBERS[0])
+}
+
+/// U 链前置体（U-Prep 测试本体与 --filter 自动补齐 hook 共用同一实现）：
+/// 四节点切 testai-board-1.0 组合桩 + 重启 → board 开关基线复位 → B 宣告
+/// 六职能 + tier 清空 → A 端可见性确认。
+async fn u_prepare_chain_env(
+    gateway_bin: &Path,
+    nodes: [(
+        &'static str,
+        &'static str,
+        &TestWorkspace,
+        &mut GatewayProcess,
+        &NodeConfig,
+    ); 4],
+) -> Result<(), String> {
+    // A/B/C/D 全部显式切 testai-board-1.0（planner/review/master 组合桩）。
+    // C/D 不能留在 T-MRG-6 残留的 board-edit 桩上（回显任务全文、无职能
+    // 回显机）：U3 的 ③松弛兜底对空标签 worker 三平局，name 字典序
+    // tie-break（7a31… < b11d… < d7c4…）必选 C/D——无回显机则职能锚点
+    // 恒假红（run2 定性）。
+    for (side, gw_name, ws_side, gw, node) in nodes {
+        let out = ws_side
+            .run_cli(
+                gateway_bin,
+                &[
+                    "model",
+                    "add",
+                    "--model",
+                    "test/testai-board-1.0",
+                    "--base",
+                    &format!("http://127.0.0.1:{}/v1", ai_server_port()),
+                    "--key",
+                    "test-key",
+                    "--default",
+                ],
+            )
+            .await;
+        if !out.success() {
+            return Err(format!("{side} board model add failed: {}", out.stderr));
+        }
+        // T 系同款重启纪律：start_gateway_and_wait 只 spawn 不杀
+        // （"kill is the caller's job"）——不先杀旧进程则旧节点仍持端口，
+        // 新进程绑定失败，健康/RPC 探测打到旧进程假绿，随后旧句柄被覆盖
+        // 触发 Drop::start_kill → 节点全灭（首轮实跑教训：全 U 系列一律
+        // WS connect to A failed）。
+        gw.kill().await;
+        match start_gateway_and_wait(gw_name, gateway_bin, ws_side.path(), node).await {
+            Ok(g) => *gw = g,
+            Err(e) => return Err(format!("{side} restart failed: {e}")),
+        }
+    }
+    let Ok(mut ws) = ws_connect_gateway(NODES[0].web_port).await else {
+        return Err("WS connect to A failed".into());
+    };
+    // board 开关基线（T-MRG 系可能改过 budget/conflict，显式复位）。
+    if let Err(e) = u_set_board_config(
+        &mut ws,
+        &[
+            ("conflict_auto_resolve", json!(false)),
+            ("auto_accept", json!(true)),
+            ("auto_close_parent", json!(true)),
+            ("plan.auto_confirm", json!(false)),
+            ("unlimited_mode", json!(false)),
+            ("dispatch_fallback", json!(false)),
+            ("budget.max_total_redispatch", json!(0)),
+        ],
+    )
+    .await
+    {
+        return Err(format!("config.set failed: {e}"));
+    }
+    // B 宣告六职能 + tier 清空（fail-open 基线）。update_identity 热改写 +
+    // peers.toml 持久化（后续 B 重启保真）。
+    let Ok(mut wsb) = ws_connect_gateway(NODES[1].web_port).await else {
+        return Err("WS connect to B failed".into());
+    };
+    if let Err(e) = ws_api_request(
+        &mut wsb,
+        "cluster",
+        "node.update_identity",
+        json!({ "professions": U_B_PROFESSIONS, "tier": null }),
+        10,
+    )
+    .await
+    {
+        return Err(format!("B update_identity failed: {e}"));
+    }
+    // A 端可见性：announce 传播到位（后续场景的匹配数据源）。
+    wait_node_identity(&mut ws, "Node-B", &U_B_PROFESSIONS, None, true, 60, false)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 #[tokio::main]
 async fn main() {
     let args = parse_args();
@@ -2828,22 +3100,20 @@ async fn main() {
     // 节点 registry 里的对端条目反复改写（第四轮实证：Node-A 条目在
     // name=id/role=worker 与 name=Node-A 之间横跳），worker 侧
     // board.sync 的 coordinator 查找因此永远落空。cleanup_ports 按 PID
-    // 只杀端口占用者，覆盖不了这种 UDP 幽灵——套件开跑前按映像名整体
-    // 清一次。测试机=独占测试环境，整体杀安全。
+    // 只杀端口占用者，覆盖不了这种 UDP 幽灵——套件开跑前清一次。
+    //
+    // BUG-20261129-058（R3407）：清扫范围按可执行文件路径限定在本项目
+    // root 下（本套件自身 spawn 的就是 resolve_nemesisbot_bin 解析路径，
+    // 幽灵必然同路径）。旧形态 `taskkill /IM nemesisbot.exe /F` 全映像名
+    // 杀依赖「测试机=独占测试环境」假设，共享开发机上会误杀其他
+    // checkout / 用户的活网关（违反 R270/R3020 纪律先例：禁止映像名杀）。
+    // 枚举失败 fail-open 跳过——下方 precheck_ports 的 UDP netstat 清点
+    // 是第二道防线，真有幽灵干扰会响亮拦停而非静默假红。
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let ghost_sweep = std::process::Command::new("taskkill")
-            .args(["/IM", "nemesisbot.exe", "/F"])
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
-            .output();
-        match ghost_sweep {
-            Ok(out) if out.status.success() => {
-                println!("  Swept leftover nemesisbot.exe processes");
-            }
-            // 找不到进程（正常情况）taskkill 返回非零——静默即可。
-            Ok(_) => println!("  No leftover nemesisbot.exe processes"),
-            Err(e) => eprintln!("  WARN: ghost sweep taskkill failed: {}", e),
+        let swept = sweep_leftover_gateways(&root);
+        if swept.is_empty() {
+            println!("  No leftover nemesisbot.exe under this checkout");
         }
         // taskkill 是异步通知式的，给内核一点回收端口/句柄的时间，
         // 避免下面的端口探活撞上垂死进程的残留监听。
@@ -11450,218 +11720,160 @@ async fn main() {
     // ==================================================================
 
     // ---- U-Prep：模型/开关/职能宣告基线（不依赖 T30 残留态）----
+    // 本体在 u_prepare_chain_env（与下方 --filter 自动补齐 hook 共用同一实现）。
     all_results.push(
-        run_test(
-            "U-Prep: 四节点切组合桩 + 六职能宣告基线",
-            || async {
-                // A/B/C/D 全部显式切 testai-board-1.0（planner/review/master 组合
-                // 桩）。C/D 不能留在 T-MRG-6 残留的 board-edit 桩上（回显任务全
-                // 文、无职能回显机）：U3 的 ③松弛兜底对空标签 worker 三平局，
-                // name 字典序 tie-break（7a31… < b11d… < d7c4…）必选 C/D——
-                // 无回显机则职能锚点恒假红（run2 定性）。
-                for (side, gw_name, ws_side, gw, node) in [
+        run_test(U_CHAIN_MEMBERS[0], || async {
+            match u_prepare_chain_env(
+                &gateway_bin,
+                [
                     ("A", "Gateway-A", &ws_a, &mut gw_a, &NODES[0]),
                     ("B", "Gateway-B", &ws_b, &mut gw_b, &NODES[1]),
                     ("C", "Gateway-C", &ws_c, &mut gw_c, &NODES[2]),
                     ("D", "Gateway-D", &ws_d, &mut gw_d, &NODES[3]),
-                ] {
-                    let out = ws_side
-                        .run_cli(
-                            &gateway_bin,
-                            &[
-                                "model",
-                                "add",
-                                "--model",
-                                "test/testai-board-1.0",
-                                "--base",
-                                &format!("http://127.0.0.1:{}/v1", ai_server_port()),
-                                "--key",
-                                "test-key",
-                                "--default",
-                            ],
-                        )
-                        .await;
-                    if !out.success() {
-                        return fail(
-                            "U-Prep",
-                            format!("{side} board model add failed: {}", out.stderr),
-                        );
-                    }
-                    // T 系同款重启纪律：start_gateway_and_wait 只 spawn 不杀
-                    // （"kill is the caller's job"）——不先杀旧进程则旧节点仍持
-                    // 端口，新进程绑定失败，健康/RPC 探测打到旧进程假绿，随后
-                    // 旧句柄被覆盖触发 Drop::start_kill → 节点全灭（首轮实跑
-                    // 教训：全 U 系列一律 WS connect to A failed）。
-                    gw.kill().await;
-                    match start_gateway_and_wait(gw_name, &gateway_bin, ws_side.path(), node).await
-                    {
-                        Ok(g) => *gw = g,
-                        Err(e) => return fail("U-Prep", format!("{side} restart failed: {e}")),
-                    }
-                }
-                let Ok(mut ws) = ws_connect_gateway(NODES[0].web_port).await else {
-                    return fail("U-Prep", "WS connect to A failed");
-                };
-                // board 开关基线（T-MRG 系可能改过 budget/conflict，显式复位）。
-                if let Err(e) = u_set_board_config(
-                    &mut ws,
-                    &[
-                        ("conflict_auto_resolve", json!(false)),
-                        ("auto_accept", json!(true)),
-                        ("auto_close_parent", json!(true)),
-                        ("plan.auto_confirm", json!(false)),
-                        ("unlimited_mode", json!(false)),
-                        ("dispatch_fallback", json!(false)),
-                        ("budget.max_total_redispatch", json!(0)),
-                    ],
-                )
-                .await
-                {
-                    return fail("U-Prep", format!("config.set failed: {e}"));
-                }
-                // B 宣告六职能 + tier 清空（fail-open 基线）。update_identity
-                // 热改写 + peers.toml 持久化（后续 B 重启保真）。
-                let Ok(mut wsb) = ws_connect_gateway(NODES[1].web_port).await else {
-                    return fail("U-Prep", "WS connect to B failed");
-                };
-                if let Err(e) = ws_api_request(
-                    &mut wsb,
-                    "cluster",
-                    "node.update_identity",
-                    json!({ "professions": U_B_PROFESSIONS, "tier": null }),
-                    10,
-                )
-                .await
-                {
-                    return fail("U-Prep", format!("B update_identity failed: {e}"));
-                }
-                // A 端可见性：announce 传播到位（后续场景的匹配数据源）。
-                match wait_node_identity(&mut ws, "Node-B", &U_B_PROFESSIONS, None, true, 60, false)
-                    .await
-                {
-                    Ok(_) => pass("U-Prep", "B 六职能宣告 + tier=null 已在 A 端可见"),
-                    Err(e) => fail("U-Prep", format!("{e}")),
-                }
-            },
-        )
+                ],
+            )
+            .await
+            {
+                Ok(()) => pass("U-Prep", "B 六职能宣告 + tier=null 已在 A 端可见"),
+                Err(e) => fail("U-Prep", e),
+            }
+        })
         .await,
     );
 
+    // U 链前置自动补齐 hook（BUG-20261129-059）：--filter 单跑链内非链头
+    // 成员时（补跑/切段形态，如 --filter U5），链头不在选择集 → 基线不在
+    // 场 →「身份未传播 / plan_ready 60s 超时」环境假红（R3408 8 段实录）。
+    // 此处与 run_test 同谓词判定后内联补齐前置（幂等）；前置失败 = 环境
+    // 无基线，后续 U 测试全会假红 → fail-fast exit 1（与 Phase 装配失败
+    // 同语义，比八个误导性 FAIL 诚实）。
+    {
+        let (filt, excludes) = TEST_SELECT.get().cloned().unwrap_or((None, Vec::new()));
+        if u_chain_prep_needed(&filt, &excludes) {
+            println!(
+                "\n  [U-PREP-HOOK] --filter 命中 U 链成员且链头不在选择集——先补齐 U 链前置（组合桩模型/board 开关/职能基线）..."
+            );
+            if let Err(e) = u_prepare_chain_env(
+                &gateway_bin,
+                [
+                    ("A", "Gateway-A", &ws_a, &mut gw_a, &NODES[0]),
+                    ("B", "Gateway-B", &ws_b, &mut gw_b, &NODES[1]),
+                    ("C", "Gateway-C", &ws_c, &mut gw_c, &NODES[2]),
+                    ("D", "Gateway-D", &ws_d, &mut gw_d, &NODES[3]),
+                ],
+            )
+            .await
+            {
+                eprintln!("ERROR: U 链前置失败: {e}");
+                std::process::exit(1);
+            }
+            println!("  [U-PREP-HOOK] U 链前置完成");
+        }
+    }
+
     // ---- U2：tier 闸 + 恢复重派（硬条件 4 不参与松弛；tier 未知 fail-open）----
     all_results.push(
-        run_test(
-            "U2: tier 闸（mini 档职能子单诚实停车）+ 恢复后 sweep 重派全链",
-            || async {
-                let Ok(mut ws) = ws_connect_gateway(NODES[0].web_port).await else {
-                    return fail("U2", "WS connect to A failed");
-                };
-                let Ok(mut wsb) = ws_connect_gateway(NODES[1].web_port).await else {
-                    return fail("U2", "WS connect to B failed");
-                };
-                let db_path = ws_a.home().join("workspace").join("board").join("board.db");
-                // 1. B 钉 tier=mini（内置六职能 min_tier 全部 ≥normal → 全被闸）。
-                if let Err(e) = ws_api_request(
-                    &mut wsb,
-                    "cluster",
-                    "node.update_identity",
-                    json!({ "tier": "mini" }),
-                    10,
-                )
-                .await
-                {
-                    return fail("U2", format!("B set tier=mini failed: {e}"));
-                }
-                if let Err(e) = wait_node_identity(
-                    &mut ws,
-                    "Node-B",
-                    &U_B_PROFESSIONS,
-                    Some("mini"),
-                    true,
-                    60,
-                    false,
-                )
-                .await
-                {
-                    return fail("U2", format!("tier=mini 传播失败: {e}"));
-                }
-                // 2. <PLAN_PROF> 五链：confirm 波首单即撞 tier 闸 → 停车。
-                let (parent_id, children, _c) = match swarm_plan_and_confirm_n(
-                    &mut ws,
-                    NODES[0].web_port,
-                    "<PLAN_PROF>",
-                    60,
-                    5,
-                )
-                .await
+        run_test(U_CHAIN_MEMBERS[1], || async {
+            let Ok(mut ws) = ws_connect_gateway(NODES[0].web_port).await else {
+                return fail("U2", "WS connect to A failed");
+            };
+            let Ok(mut wsb) = ws_connect_gateway(NODES[1].web_port).await else {
+                return fail("U2", "WS connect to B failed");
+            };
+            let db_path = ws_a.home().join("workspace").join("board").join("board.db");
+            // 1. B 钉 tier=mini（内置六职能 min_tier 全部 ≥normal → 全被闸）。
+            if let Err(e) = ws_api_request(
+                &mut wsb,
+                "cluster",
+                "node.update_identity",
+                json!({ "tier": "mini" }),
+                10,
+            )
+            .await
+            {
+                return fail("U2", format!("B set tier=mini failed: {e}"));
+            }
+            if let Err(e) = wait_node_identity(
+                &mut ws,
+                "Node-B",
+                &U_B_PROFESSIONS,
+                Some("mini"),
+                true,
+                60,
+                false,
+            )
+            .await
+            {
+                return fail("U2", format!("tier=mini 传播失败: {e}"));
+            }
+            // 2. <PLAN_PROF> 五链：confirm 波首单即撞 tier 闸 → 停车。
+            let (parent_id, children, _c) =
+                match swarm_plan_and_confirm_n(&mut ws, NODES[0].web_port, "<PLAN_PROF>", 60, 5)
+                    .await
                 {
                     Ok(v) => v,
                     Err(e) => return fail("U2", format!("plan/confirm failed: {e}")),
                 };
-                // 3. 停车断言：首单留 backlog + ⏸ 评论 + 零派发记录（15s 等波落地）。
-                tokio::time::sleep(Duration::from_secs(15)).await;
-                let st = issue_status_of(&mut ws, children[0])
-                    .await
-                    .unwrap_or_default();
-                if st != "backlog" {
-                    return fail(
-                        "U2",
-                        format!(
-                            "tier=mini 下首单应留 backlog，实际 '{st}'（派错节点=硬条件 4 失守）"
-                        ),
-                    );
-                }
-                let comments = u_comments_text(&mut ws, children[0]).await;
-                if !comments.contains("自动派发暂缓") {
-                    return fail("U2", format!("首单缺 ⏸ 停车评论：{comments}"));
-                }
-                let dc = u_dispatch_count(&db_path, children[0]);
-                if dc != 0 {
-                    return fail("U2", format!("tier 闸下单不应有派发记录，实际 {dc} 条"));
-                }
-                // 4. 恢复 tier=null → announce 边沿/30s sweep 重估 → 全链跑完。
-                if let Err(e) = ws_api_request(
-                    &mut wsb,
-                    "cluster",
-                    "node.update_identity",
-                    json!({ "tier": null }),
-                    10,
-                )
+            // 3. 停车断言：首单留 backlog + ⏸ 评论 + 零派发记录（15s 等波落地）。
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            let st = issue_status_of(&mut ws, children[0])
                 .await
-                {
-                    return fail("U2", format!("B restore tier failed: {e}"));
-                }
-                if let Err(e) =
-                    wait_node_identity(&mut ws, "Node-B", &U_B_PROFESSIONS, None, true, 60, false)
-                        .await
-                {
-                    return fail("U2", format!("tier 恢复传播失败: {e}"));
-                }
-                for (i, cid) in children.iter().enumerate() {
-                    if let Err(e) =
-                        wait_issue_done(&mut ws, *cid, &format!("U2-子{}", i + 1), 600).await
-                    {
-                        return fail("U2", format!("恢复后子单 {i} 未完成: {e}"));
-                    }
-                }
-                if let Err(e) = wait_issue_done(&mut ws, parent_id, "U2-父", 120).await {
-                    return fail("U2", format!("恢复后父单未收口: {e}"));
-                }
-                let dc = u_dispatch_count(&db_path, children[0]);
-                if dc == 0 {
-                    return fail("U2", "恢复后首单应有派发记录（sweep 重派未发生）");
-                }
-                pass(
+                .unwrap_or_default();
+            if st != "backlog" {
+                return fail(
                     "U2",
-                    "tier=mini 五链全停车（零派发+⏸评论）→ 恢复后 sweep 重派全链 done + 父单收口",
-                )
-            },
-        )
+                    format!("tier=mini 下首单应留 backlog，实际 '{st}'（派错节点=硬条件 4 失守）"),
+                );
+            }
+            let comments = u_comments_text(&mut ws, children[0]).await;
+            if !comments.contains("自动派发暂缓") {
+                return fail("U2", format!("首单缺 ⏸ 停车评论：{comments}"));
+            }
+            if let Err(why) = u_require_no_dispatches(&db_path, children[0]) {
+                return fail("U2", format!("tier 闸下单不应有派发记录：{why}"));
+            }
+            // 4. 恢复 tier=null → announce 边沿/30s sweep 重估 → 全链跑完。
+            if let Err(e) = ws_api_request(
+                &mut wsb,
+                "cluster",
+                "node.update_identity",
+                json!({ "tier": null }),
+                10,
+            )
+            .await
+            {
+                return fail("U2", format!("B restore tier failed: {e}"));
+            }
+            if let Err(e) =
+                wait_node_identity(&mut ws, "Node-B", &U_B_PROFESSIONS, None, true, 60, false).await
+            {
+                return fail("U2", format!("tier 恢复传播失败: {e}"));
+            }
+            for (i, cid) in children.iter().enumerate() {
+                if let Err(e) =
+                    wait_issue_done(&mut ws, *cid, &format!("U2-子{}", i + 1), 600).await
+                {
+                    return fail("U2", format!("恢复后子单 {i} 未完成: {e}"));
+                }
+            }
+            if let Err(e) = wait_issue_done(&mut ws, parent_id, "U2-父", 120).await {
+                return fail("U2", format!("恢复后父单未收口: {e}"));
+            }
+            let dc = u_dispatch_count(&db_path, children[0]);
+            if dc == 0 {
+                return fail("U2", "恢复后首单应有派发记录（sweep 重派未发生）");
+            }
+            pass(
+                "U2",
+                "tier=mini 五链全停车（零派发+⏸评论）→ 恢复后 sweep 重派全链 done + 父单收口",
+            )
+        })
         .await,
     );
 
     // ---- U1：全流水线（六职能宣告 → planner 五链 → 逐单派发执行验收收口）----
     all_results.push(
-        run_test("U1: 全流水线（<PLAN_PROF> 五职能链逐单派发 + 契约回显 + 全链收口）", || async {
+        run_test(U_CHAIN_MEMBERS[2], || async {
             let Ok(mut ws) = ws_connect_gateway(NODES[0].web_port).await else {
                 return fail("U1", "WS connect to A failed");
             };
@@ -11700,7 +11912,7 @@ async fn main() {
 
     // ---- U7：用户自定义职能（B 磁盘档案 → announce → 匹配 → 本节点渲染）----
     all_results.push(
-        run_test("U7: 用户自定义职能 myfamily:myspec（磁盘档案渲染 + 契约回显）", || async {
+        run_test(U_CHAIN_MEMBERS[3], || async {
             let Ok(mut ws) = ws_connect_gateway(NODES[0].web_port).await else {
                 return fail("U7", "WS connect to A failed");
             };
@@ -11764,7 +11976,7 @@ async fn main() {
 
     // ---- U3：松弛阶梯强制 fallback（评论留痕松弛维度；无人硬条件失守）----
     all_results.push(
-        run_test("U3: 松弛阶梯 fallback（摘除 test-whitebox → ③丢职能兜底派发 + 评论留痕）", || async {
+        run_test(U_CHAIN_MEMBERS[4], || async {
             let Ok(mut ws) = ws_connect_gateway(NODES[0].web_port).await else {
                 return fail("U3", "WS connect to A failed");
             };
@@ -11791,31 +12003,44 @@ async fn main() {
             // 摘除等待必须 Exact：Contains 对「移除」是 no-op（旧清单天然
             // 包含新清单，瞬时假绿——strip announce 未落地就发车，sub4 仍
             // 严格命中 B，兜底路径根本没被走到，run3 实证）。
-            if let Err(e) = wait_node_identity(&mut ws, "Node-B", &reduced, None, true, 60, true).await {
+            if let Err(e) =
+                wait_node_identity(&mut ws, "Node-B", &reduced, None, true, 60, true).await
+            {
                 return fail("U3", format!("摘除传播失败: {e}"));
             }
             // 2. 开兜底。
-            if let Err(e) = u_set_board_config(&mut ws, &[("dispatch_fallback", json!(true))]).await {
+            if let Err(e) = u_set_board_config(&mut ws, &[("dispatch_fallback", json!(true))]).await
+            {
                 return fail("U3", format!("dispatch_fallback 开启失败: {e}"));
             }
             // 3. 五链：4 号单（test-whitebox）严格匹配失败 → ③丢职能兜底。
             let (_pid, children, _c) =
-                match swarm_plan_and_confirm_n(&mut ws, NODES[0].web_port, "<PLAN_PROF>", 60, 5).await {
+                match swarm_plan_and_confirm_n(&mut ws, NODES[0].web_port, "<PLAN_PROF>", 60, 5)
+                    .await
+                {
                     Ok(v) => v,
                     Err(e) => return fail("U3", format!("plan/confirm failed: {e}")),
                 };
             let sub4 = children[3];
             match wait_issue_left_backlog(&mut ws, sub4, 300).await {
                 Ok(_) => {}
-                Err(e) => return fail("U3", format!("test-whitebox 子单未派发（兜底未生效）: {e}")),
+                Err(e) => {
+                    return fail("U3", format!("test-whitebox 子单未派发（兜底未生效）: {e}"));
+                }
             }
             let comments = u_comments_text(&mut ws, sub4).await;
-            if !comments.contains("兜底策略派给") || !comments.contains("松弛职能兜底") {
-                return fail("U3", format!("兜底评论缺松弛维度留痕：{}", trunc(&comments, 500)));
+            if !comments.contains("兜底策略派给") || !comments.contains("松弛职能兜底")
+            {
+                return fail(
+                    "U3",
+                    format!("兜底评论缺松弛维度留痕：{}", trunc(&comments, 500)),
+                );
             }
             // 4. 恢复（先摘兜底开关再补职能——sub5 在 sub4 之后派发，必须
             //    严格匹配，不能吃兜底）。
-            if let Err(e) = u_set_board_config(&mut ws, &[("dispatch_fallback", json!(false))]).await {
+            if let Err(e) =
+                u_set_board_config(&mut ws, &[("dispatch_fallback", json!(false))]).await
+            {
                 return fail("U3", format!("dispatch_fallback 关闭失败: {e}"));
             }
             let Ok(mut wsb2) = ws_connect_gateway(NODES[1].web_port).await else {
@@ -11832,14 +12057,23 @@ async fn main() {
             {
                 return fail("U3", format!("B 恢复职能失败: {e}"));
             }
-            if let Err(e) =
-                wait_node_identity(&mut ws, "Node-B", &U_B_PROFESSIONS_POST_U7, None, true, 60, true)
-                    .await
+            if let Err(e) = wait_node_identity(
+                &mut ws,
+                "Node-B",
+                &U_B_PROFESSIONS_POST_U7,
+                None,
+                true,
+                60,
+                true,
+            )
+            .await
             {
                 return fail("U3", format!("职能恢复传播失败: {e}"));
             }
             for (i, cid) in children.iter().enumerate() {
-                if let Err(e) = wait_issue_done(&mut ws, *cid, &format!("U3-子{}", i + 1), 600).await {
+                if let Err(e) =
+                    wait_issue_done(&mut ws, *cid, &format!("U3-子{}", i + 1), 600).await
+                {
                     return fail("U3", format!("子单 {i} 未完成: {e}"));
                 }
             }
@@ -11848,14 +12082,17 @@ async fn main() {
             if u_dispatch_count(&db_path, sub4) == 0 {
                 return fail("U3", "兜底派发应有派发记录");
             }
-            pass("U3", "test-whitebox 无主 → ③松弛职能兜底派发（评论留痕松弛维度 + 派发落账）→ 全链 done")
+            pass(
+                "U3",
+                "test-whitebox 无主 → ③松弛职能兜底派发（评论留痕松弛维度 + 派发落账）→ 全链 done",
+            )
         })
         .await,
     );
 
     // ---- U8：老形态 worker 兼容（C 无 professions 字段：职能单停车、普通单照常）----
     all_results.push(
-        run_test("U8: 老形态 worker 兼容（C 无职能宣告：职能子单停车 + 普通子单照常）", || async {
+        run_test(U_CHAIN_MEMBERS[5], || async {
             let Ok(mut ws) = ws_connect_gateway(NODES[0].web_port).await else {
                 return fail("U8", "WS connect to A failed");
             };
@@ -11864,7 +12101,9 @@ async fn main() {
             // 给 C 老形态节点，「停车」断言必假红；② B 职能停在摘除态
             // （myfamily:myspec 一并被摘）：本场景末段「B 重启后宣告保真」
             // 断言要求 myfamily:myspec 在场。显式复位（U3 成功时全 no-op）。
-            if let Err(e) = u_set_board_config(&mut ws, &[("dispatch_fallback", json!(false))]).await {
+            if let Err(e) =
+                u_set_board_config(&mut ws, &[("dispatch_fallback", json!(false))]).await
+            {
                 return fail("U8", format!("dispatch_fallback 复位失败: {e}"));
             }
             let Ok(mut wsb0) = ws_connect_gateway(NODES[1].web_port).await else {
@@ -11885,27 +12124,42 @@ async fn main() {
             // 1. B 下线 → C（老形态）成为唯一在线 worker。G2 主动健康探针
             //    按 failure_threshold 连败判死，给足 120s 窗口。
             gw_b.kill().await;
-            if let Err(e) = wait_node_identity(&mut ws, "Node-B", &[], None, false, 120, false).await {
+            if let Err(e) =
+                wait_node_identity(&mut ws, "Node-B", &[], None, false, 120, false).await
+            {
                 return fail("U8", format!("B 未在下线窗口内判死: {e}"));
             }
             let db_path = ws_a.home().join("workspace").join("board").join("board.db");
             // 2. 职能子单：无人宣告 → 诚实停车。
-            let (_p1, c1, _c) =
-                match swarm_plan_and_confirm_n(&mut ws, NODES[0].web_port, "<PLAN_PROF_USER>", 60, 1).await {
-                    Ok(v) => v,
-                    Err(e) => return fail("U8", format!("职能单 plan/confirm failed: {e}")),
-                };
+            let (_p1, c1, _c) = match swarm_plan_and_confirm_n(
+                &mut ws,
+                NODES[0].web_port,
+                "<PLAN_PROF_USER>",
+                60,
+                1,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => return fail("U8", format!("职能单 plan/confirm failed: {e}")),
+            };
             tokio::time::sleep(Duration::from_secs(15)).await;
             let st = issue_status_of(&mut ws, c1[0]).await.unwrap_or_default();
             if st != "backlog" {
-                return fail("U8", format!("老形态 worker 下职能单应留 backlog，实际 '{st}'"));
+                return fail(
+                    "U8",
+                    format!("老形态 worker 下职能单应留 backlog，实际 '{st}'"),
+                );
             }
             let comments = u_comments_text(&mut ws, c1[0]).await;
             if !comments.contains("自动派发暂缓") {
                 return fail("U8", format!("职能单缺 ⏸ 停车评论：{comments}"));
             }
-            if u_dispatch_count(&db_path, c1[0]) != 0 {
-                return fail("U8", "职能单不应有派发记录（派给老形态节点=硬条件 3 失守）");
+            if let Err(why) = u_require_no_dispatches(&db_path, c1[0]) {
+                return fail(
+                    "U8",
+                    format!("职能单不应有派发记录（派给老形态节点=硬条件 3 失守）：{why}"),
+                );
             }
             // 3. 普通子单（默认计划、无职能）：照常派发执行验收。
             let (_p2, c2, _c) =
@@ -11914,7 +12168,9 @@ async fn main() {
                     Err(e) => return fail("U8", format!("普通单 plan/confirm failed: {e}")),
                 };
             for (i, cid) in c2.iter().enumerate() {
-                if let Err(e) = wait_issue_done(&mut ws, *cid, &format!("U8-普通{}", i + 1), 600).await {
+                if let Err(e) =
+                    wait_issue_done(&mut ws, *cid, &format!("U8-普通{}", i + 1), 600).await
+                {
                     return fail("U8", format!("普通子单 {i} 未完成: {e}"));
                 }
                 if u_dispatch_count(&db_path, *cid) == 0 {
@@ -11926,213 +12182,218 @@ async fn main() {
                 Ok(g) => g,
                 Err(e) => return fail("U8", format!("B restart failed: {e}")),
             };
-            if let Err(e) = wait_node_identity(&mut ws, "Node-B", &["myfamily:myspec"], None, true, 90, false).await {
+            if let Err(e) = wait_node_identity(
+                &mut ws,
+                "Node-B",
+                &["myfamily:myspec"],
+                None,
+                true,
+                90,
+                false,
+            )
+            .await
+            {
                 return fail("U8", format!("B 重启后职能宣告未恢复: {e}"));
             }
-            pass("U8", "C 老形态：职能单诚实停车（零派发+⏸）、普通单三连派发执行 done；B 重启后宣告保真")
+            pass(
+                "U8",
+                "C 老形态：职能单诚实停车（零派发+⏸）、普通单三连派发执行 done；B 重启后宣告保真",
+            )
         })
         .await,
     );
 
     // ---- U4：非法枚举（<PLAN_PROF_BAD> 回灌自愈 / <PLAN_PROF_BAD_STUBBORN> 末轮宽和）----
     all_results.push(
-        run_test(
-            "U4: 非法枚举 dev;cpp（回灌自愈 + 坚持非法末轮宽和降级留痕）",
-            || async {
-                let Ok(mut ws) = ws_connect_gateway(NODES[0].web_port).await else {
-                    return fail("U4", "WS connect to A failed");
-                };
-                // 幂等自愈（U3 早退毒化防线，成功时全 no-op）：
-                // ① fallback 复位——残留 true 会把 dev:cpp 子单兜底派给
-                //    无契约节点，回显断言假红（run2 实证）；
-                // ② B 职能基线补齐——U3 摘除 test-whitebox 后早退则 B 缺
-                //    职能，恢复完整宣告再发车。
-                if let Err(e) =
-                    u_set_board_config(&mut ws, &[("dispatch_fallback", json!(false))]).await
-                {
-                    return fail("U4", format!("dispatch_fallback 复位失败: {e}"));
-                }
-                let Ok(mut wsb) = ws_connect_gateway(NODES[1].web_port).await else {
-                    return fail("U4", "WS connect to B failed");
-                };
-                if let Err(e) = ws_api_request(
-                    &mut wsb,
-                    "cluster",
-                    "node.update_identity",
-                    json!({ "professions": U_B_PROFESSIONS_POST_U7 }),
-                    10,
-                )
+        run_test(U_CHAIN_MEMBERS[6], || async {
+            let Ok(mut ws) = ws_connect_gateway(NODES[0].web_port).await else {
+                return fail("U4", "WS connect to A failed");
+            };
+            // 幂等自愈（U3 早退毒化防线，成功时全 no-op）：
+            // ① fallback 复位——残留 true 会把 dev:cpp 子单兜底派给
+            //    无契约节点，回显断言假红（run2 实证）；
+            // ② B 职能基线补齐——U3 摘除 test-whitebox 后早退则 B 缺
+            //    职能，恢复完整宣告再发车。
+            if let Err(e) =
+                u_set_board_config(&mut ws, &[("dispatch_fallback", json!(false))]).await
+            {
+                return fail("U4", format!("dispatch_fallback 复位失败: {e}"));
+            }
+            let Ok(mut wsb) = ws_connect_gateway(NODES[1].web_port).await else {
+                return fail("U4", "WS connect to B failed");
+            };
+            if let Err(e) = ws_api_request(
+                &mut wsb,
+                "cluster",
+                "node.update_identity",
+                json!({ "professions": U_B_PROFESSIONS_POST_U7 }),
+                10,
+            )
+            .await
+            {
+                return fail("U4", format!("B 职能基线恢复失败: {e}"));
+            }
+            if let Err(e) = wait_node_identity(
+                &mut ws,
+                "Node-B",
+                &U_B_PROFESSIONS_POST_U7,
+                None,
+                true,
+                60,
+                true,
+            )
+            .await
+            {
+                return fail("U4", format!("B 职能基线传播失败: {e}"));
+            }
+            // ① 回灌自愈：首轮 dev;cpp 非法 → 重试轮自愈 dev:cpp → 全链照常。
+            let (_p1, c1, _c) = match swarm_plan_and_confirm_n(
+                &mut ws,
+                NODES[0].web_port,
+                "<PLAN_PROF_BAD>",
+                90,
+                3,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => return fail("U4", format!("① plan/confirm failed: {e}")),
+            };
+            let got = ws_api_request(&mut ws, "board", "issue.get", json!({ "id": c1[1] }), 10)
                 .await
-                {
-                    return fail("U4", format!("B 职能基线恢复失败: {e}"));
-                }
-                if let Err(e) = wait_node_identity(
-                    &mut ws,
-                    "Node-B",
-                    &U_B_PROFESSIONS_POST_U7,
-                    None,
-                    true,
-                    60,
-                    true,
-                )
-                .await
-                {
-                    return fail("U4", format!("B 职能基线传播失败: {e}"));
-                }
-                // ① 回灌自愈：首轮 dev;cpp 非法 → 重试轮自愈 dev:cpp → 全链照常。
-                let (_p1, c1, _c) = match swarm_plan_and_confirm_n(
-                    &mut ws,
-                    NODES[0].web_port,
-                    "<PLAN_PROF_BAD>",
-                    90,
-                    3,
-                )
-                .await
-                {
-                    Ok(v) => v,
-                    Err(e) => return fail("U4", format!("① plan/confirm failed: {e}")),
-                };
-                let got = ws_api_request(&mut ws, "board", "issue.get", json!({ "id": c1[1] }), 10)
-                    .await
-                    .unwrap_or(Value::Null);
-                let prof = got
-                    .pointer("/issue/required_profession")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if prof != "dev:cpp" {
-                    return fail(
-                        "U4",
-                        format!("① 自愈后子任务2 required_profession='{prof}'，want 'dev:cpp'"),
-                    );
-                }
-                for (i, cid) in c1.iter().enumerate() {
-                    if let Err(e) =
-                        wait_issue_done(&mut ws, *cid, &format!("U4①-子{}", i + 1), 600).await
-                    {
-                        return fail("U4", format!("① 子单 {i} 未完成: {e}"));
-                    }
-                }
-                let comments1 = u_comments_text(&mut ws, c1[1]).await;
-                if !comments1.contains("职能=dev:cpp") {
-                    return fail(
-                        "U4",
-                        format!(
-                            "① 子任务2 交付缺 dev:cpp 契约回显：{}",
-                            trunc(&comments1, 400)
-                        ),
-                    );
-                }
-                // ② 坚持非法：3 轮耗尽 → 末轮宽和（单子单降级 + 评论留痕 + 其余照常）。
-                let (p2, c2, _c) = match swarm_plan_and_confirm_n(
-                    &mut ws,
-                    NODES[0].web_port,
-                    "<PLAN_PROF_BAD_STUBBORN>",
-                    90,
-                    3,
-                )
-                .await
-                {
-                    Ok(v) => v,
-                    Err(e) => return fail("U4", format!("② plan/confirm failed: {e}")),
-                };
-                let got = ws_api_request(&mut ws, "board", "issue.get", json!({ "id": c2[1] }), 10)
-                    .await
-                    .unwrap_or(Value::Null);
-                let prof2 = got
-                    .pointer("/issue/required_profession")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if !prof2.is_empty() {
-                    return fail(
-                        "U4",
-                        format!(
-                            "② 宽和后子任务2 required_profession='{prof2}'，应为空（降级无职能）"
-                        ),
-                    );
-                }
-                let comments2 = u_comments_text(&mut ws, c2[1]).await;
-                if !comments2.contains("非法，已降级无职能") {
-                    return fail(
-                        "U4",
-                        format!("② 子任务2 缺降级留痕评论：{}", trunc(&comments2, 400)),
-                    );
-                }
-                for (i, cid) in c2.iter().enumerate() {
-                    if let Err(e) =
-                        wait_issue_done(&mut ws, *cid, &format!("U4②-子{}", i + 1), 600).await
-                    {
-                        return fail(
-                            "U4",
-                            format!("② 子单 {i} 未完成（其余子单应照常派发）: {e}"),
-                        );
-                    }
-                }
-                if let Err(e) = wait_issue_done(&mut ws, p2, "U4②-父", 120).await {
-                    return fail("U4", format!("② 父单未收口: {e}"));
-                }
-                pass(
+                .unwrap_or(Value::Null);
+            let prof = got
+                .pointer("/issue/required_profession")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if prof != "dev:cpp" {
+                return fail(
                     "U4",
-                    "① 回灌自愈 dev:cpp（契约回显在交付）② 末轮宽和降级留痕 + 其余子单照常全 done",
-                )
-            },
-        )
+                    format!("① 自愈后子任务2 required_profession='{prof}'，want 'dev:cpp'"),
+                );
+            }
+            for (i, cid) in c1.iter().enumerate() {
+                if let Err(e) =
+                    wait_issue_done(&mut ws, *cid, &format!("U4①-子{}", i + 1), 600).await
+                {
+                    return fail("U4", format!("① 子单 {i} 未完成: {e}"));
+                }
+            }
+            let comments1 = u_comments_text(&mut ws, c1[1]).await;
+            if !comments1.contains("职能=dev:cpp") {
+                return fail(
+                    "U4",
+                    format!(
+                        "① 子任务2 交付缺 dev:cpp 契约回显：{}",
+                        trunc(&comments1, 400)
+                    ),
+                );
+            }
+            // ② 坚持非法：3 轮耗尽 → 末轮宽和（单子单降级 + 评论留痕 + 其余照常）。
+            let (p2, c2, _c) = match swarm_plan_and_confirm_n(
+                &mut ws,
+                NODES[0].web_port,
+                "<PLAN_PROF_BAD_STUBBORN>",
+                90,
+                3,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => return fail("U4", format!("② plan/confirm failed: {e}")),
+            };
+            let got = ws_api_request(&mut ws, "board", "issue.get", json!({ "id": c2[1] }), 10)
+                .await
+                .unwrap_or(Value::Null);
+            let prof2 = got
+                .pointer("/issue/required_profession")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !prof2.is_empty() {
+                return fail(
+                    "U4",
+                    format!("② 宽和后子任务2 required_profession='{prof2}'，应为空（降级无职能）"),
+                );
+            }
+            let comments2 = u_comments_text(&mut ws, c2[1]).await;
+            if !comments2.contains("非法，已降级无职能") {
+                return fail(
+                    "U4",
+                    format!("② 子任务2 缺降级留痕评论：{}", trunc(&comments2, 400)),
+                );
+            }
+            for (i, cid) in c2.iter().enumerate() {
+                if let Err(e) =
+                    wait_issue_done(&mut ws, *cid, &format!("U4②-子{}", i + 1), 600).await
+                {
+                    return fail(
+                        "U4",
+                        format!("② 子单 {i} 未完成（其余子单应照常派发）: {e}"),
+                    );
+                }
+            }
+            if let Err(e) = wait_issue_done(&mut ws, p2, "U4②-父", 120).await {
+                return fail("U4", format!("② 父单未收口: {e}"));
+            }
+            pass(
+                "U4",
+                "① 回灌自愈 dev:cpp（契约回显在交付）② 末轮宽和降级留痕 + 其余子单照常全 done",
+            )
+        })
         .await,
     );
 
     // ---- U6：图像降级默认态（无图像模型 → generate_image 不注册 → 文本线完整验收）----
     all_results.push(
-        run_test(
-            "U6: 图像降级（B 无图像模型：generate_image 未注册 + UI 子单文本线 done）",
-            || async {
-                let Ok(mut ws) = ws_connect_gateway(NODES[0].web_port).await else {
-                    return fail("U6", "WS connect to A failed");
-                };
-                // 注册闸默认态：B 启动日志必有「未注册」行（agent_factory 装配期）。
-                let log = std::fs::read_to_string(&gw_b.log_path).unwrap_or_default();
-                if !log.contains("generate_image 未注册") {
-                    return fail(
-                        "U6",
-                        format!(
-                            "B 日志缺 generate_image 未注册 行：{}",
-                            gw_b.log_path.display()
-                        ),
-                    );
-                }
-                let (_pid, children, _c) = match swarm_plan_and_confirm_n(
-                    &mut ws,
-                    NODES[0].web_port,
-                    "<PLAN_PROF_UI_TEXT>",
-                    60,
-                    1,
-                )
-                .await
-                {
-                    Ok(v) => v,
-                    Err(e) => return fail("U6", format!("plan/confirm failed: {e}")),
-                };
-                if let Err(e) = wait_issue_done(&mut ws, children[0], "U6-子", 300).await {
-                    return fail("U6", format!("UI 文本线子单未完成: {e}"));
-                }
-                let comments = u_comments_text(&mut ws, children[0]).await;
-                if !comments.contains("UI图已交付") {
-                    return fail(
-                        "U6",
-                        format!("交付缺 UI图已交付：{}", trunc(&comments, 400)),
-                    );
-                }
-                pass(
+        run_test(U_CHAIN_MEMBERS[7], || async {
+            let Ok(mut ws) = ws_connect_gateway(NODES[0].web_port).await else {
+                return fail("U6", "WS connect to A failed");
+            };
+            // 注册闸默认态：B 启动日志必有「未注册」行（agent_factory 装配期）。
+            let log = std::fs::read_to_string(&gw_b.log_path).unwrap_or_default();
+            if !log.contains("generate_image 未注册") {
+                return fail(
                     "U6",
-                    "默认态（无图像模型）：generate_image 未注册 + UI 子单文本线完整验收 done",
-                )
-            },
-        )
+                    format!(
+                        "B 日志缺 generate_image 未注册 行：{}",
+                        gw_b.log_path.display()
+                    ),
+                );
+            }
+            let (_pid, children, _c) = match swarm_plan_and_confirm_n(
+                &mut ws,
+                NODES[0].web_port,
+                "<PLAN_PROF_UI_TEXT>",
+                60,
+                1,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => return fail("U6", format!("plan/confirm failed: {e}")),
+            };
+            if let Err(e) = wait_issue_done(&mut ws, children[0], "U6-子", 300).await {
+                return fail("U6", format!("UI 文本线子单未完成: {e}"));
+            }
+            let comments = u_comments_text(&mut ws, children[0]).await;
+            if !comments.contains("UI图已交付") {
+                return fail(
+                    "U6",
+                    format!("交付缺 UI图已交付：{}", trunc(&comments, 400)),
+                );
+            }
+            pass(
+                "U6",
+                "默认态（无图像模型）：generate_image 未注册 + UI 子单文本线完整验收 done",
+            )
+        })
         .await,
     );
 
     // ---- U5：图像全链（B 配图像模型 → generate_image → board_asset publish →
     //          A 端资产取回 → vision 评审 → done；sha256 同源字节断言）----
     all_results.push(
-        run_test("U5: 图像全链（generate_image 落盘 → 资产取回 → vision 评审 done + 字节同源）", || async {
+        run_test(U_CHAIN_MEMBERS[8], || async {
             let Ok(mut ws) = ws_connect_gateway(NODES[0].web_port).await else {
                 return fail("U5", "WS connect to A failed");
             };
@@ -12225,7 +12486,7 @@ async fn main() {
     // moderator 裁决都落库）→ 按应答出裁决记录（引用线程原文）→ AC re:
     // 锚点（需求评审记录/定稿）验收 done。
     all_results.push(
-        run_test("U9: D2 集群需求评审全链（多变体 → @all 邀请 → 跨节点应答 → 读取裁决 → 定稿锚点 done）", || async {
+        run_test(U_CHAIN_MEMBERS[9], || async {
             // --filter U 过滤跑下 T21 的 600s 派发超时重配不执行，A 保留
             // Phase 4 的 15s 测试速配——D2 对话机的合法 sleep+轮询链
             // （sleep 3×2 + 多轮 LLM 往返 ≈ 10~20s）会被派发超时掐死
@@ -15610,10 +15871,16 @@ async fn main() {
         }
         // 长名化（8.3 短名教训同源）：TEMP 常见 LOCALA~1 短名形态——
         // canonicalize 消解短名组件 + 剥 verbatim 前缀，注册表存常规长名。
+        // UNC TEMP（重定向 profile）先转回 \\server\share 常规形态再剥
+        // （BUG-20261130-078：只剥 \\?\ 产出 UNC\server\share 破碎路径）。
         let proj_dir = {
             let canon = std::fs::canonicalize(&proj_dir).unwrap_or(proj_dir.clone());
             let s = canon.to_string_lossy().to_string();
-            std::path::PathBuf::from(s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s))
+            let s = match s.strip_prefix(r"\\?\UNC\") {
+                Some(rest) => format!(r"\\{rest}"),
+                None => s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s),
+            };
+            std::path::PathBuf::from(s)
         };
         let hello = proj_dir.join("hello.txt");
         if let Err(e) = std::fs::write(&hello, "PUSH_ARM_V1\n") {
@@ -15858,7 +16125,14 @@ async fn main() {
         if n != 0 {
             return fail("VM-SYNC-1", format!("gateway-2 退出后残留 {n} 个 qemu-system 进程"));
         }
-        let _ = std::fs::remove_dir_all(&proj_dir);
+        // BUG-20261130-089：收尾清扫失败被 `let _` 吞掉 = 残留目录打红下一轮
+        //（T-MRG-1 同族实录）——韧性重试，耗尽诚实说话。
+        if !nemesis_utils::fsutil::remove_dir_all_resilient(&proj_dir) {
+            eprintln!(
+                "[vm-sync-1] 收尾清扫 {} 失败，残留可能影响下一轮",
+                proj_dir.display()
+            );
+        }
         pass(
             "VM-SYNC-1",
             "项目会话文件交换两臂通过（重启物化→切档→gate push PUSH_ARM_V1→hook pull VM_PULL_V2 回传宿主→sync.status 基线+commit 在→零残留）",

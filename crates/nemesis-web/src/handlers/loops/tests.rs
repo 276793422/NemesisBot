@@ -407,6 +407,48 @@ async fn remove_deletes_state_file() {
 }
 
 #[tokio::test]
+async fn list_get_report_live_wall_clock_spent() {
+    // BUG-20261129-032 回归锁：spent 墙钟已耗现算（旧 spent.wall_clock_secs
+    // 零写入点恒 0——管理面拿假账做 resume 决策会再撞墙）。JSON 三键形态
+    // 保持（turns / tokens / wall_clock_secs），前端零改动。
+    let home = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(home.path());
+    let _g = isolate(home.path(), SESSION_KEY);
+    create_loop(&ctx).await.unwrap();
+    // 把 started_at 拨到 125s 前（直接改状态文件，与驱动器视角同形）。
+    let loops_dir = home.path().join("workspace").join("loops");
+    let mut st = nemesis_loop::load_loop(&loops_dir, "L1").unwrap().unwrap();
+    st.started_at_ms -= 125_000;
+    nemesis_loop::save_loop(&loops_dir, &st).unwrap();
+
+    let got = LoopsHandler
+        .handle_cmd("get", Some(serde_json::json!({ "id": "L1" })), &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    let wc = got["spent"]["wall_clock_secs"].as_u64().unwrap();
+    assert!(
+        (125..=132).contains(&wc),
+        "get 应现算 ≈125s（慢机容差 +7s），got {wc}"
+    );
+    assert_eq!(got["spent"]["turns"].as_u64(), Some(0));
+    assert_eq!(got["spent"]["tokens"].as_u64(), Some(0));
+
+    let list = LoopsHandler
+        .handle_cmd("list", None, &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    let wc2 = list["loops"][0]["spent"]["wall_clock_secs"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        (125..=132).contains(&wc2),
+        "list 应现算 ≈125s（慢机容差 +7s），got {wc2}"
+    );
+}
+
+#[tokio::test]
 async fn unknown_command_honest_error() {
     let home = tempfile::tempdir().unwrap();
     let ctx = make_ctx(home.path());

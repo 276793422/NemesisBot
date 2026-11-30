@@ -126,8 +126,7 @@ impl ClawHubRegistry {
             .call_convex("skills:getBySlug", &[("slug", slug as &str)])
             .await?;
 
-        let detail: ConvexSkillDetail =
-            serde_json::from_value(value).map_err(NemesisError::Serialization)?;
+        let detail = parse_skill_detail(value, slug)?;
 
         if detail.skill.slug.is_empty() && detail.resolved_slug.is_empty() {
             return Err(NemesisError::NotFound(format!(
@@ -182,8 +181,7 @@ impl ClawHubRegistry {
             .call_convex("skills:getBySlug", &[("slug", slug)])
             .await?;
 
-        let detail: ConvexSkillDetail =
-            serde_json::from_value(value).map_err(NemesisError::Serialization)?;
+        let detail = parse_skill_detail(value, slug)?;
 
         if detail.owner.handle.is_empty() {
             return Err(NemesisError::NotFound(format!(
@@ -297,8 +295,7 @@ impl ClawHubRegistry {
         let value = self
             .call_convex("skills:getBySlug", &[("slug", slug)])
             .await?;
-        let detail: ConvexSkillDetail =
-            serde_json::from_value(value).map_err(NemesisError::Serialization)?;
+        let detail = parse_skill_detail(value, slug)?;
 
         if detail.owner.handle.is_empty() {
             return Err(NemesisError::NotFound(format!(
@@ -962,6 +959,62 @@ struct ConvexSkill {
 #[derive(Debug, Deserialize)]
 struct ConvexLatestVersion {
     version: String,
+}
+
+/// 解析 `skills:getBySlug` 的 `value` 成 [`ConvexSkillDetail`]（三消费点
+/// 单一收口：get_skill_meta / download_and_install / get_skill_content）。
+///
+/// BUG-20261130-088（2026-11-30 活体实证）：裸 slug 被多个发布者占用时，
+/// clawhub API 的**合法回答是歧义形态**——`ambiguous: true` + 四个结构字段
+/// （owner/skill/latestVersion/resolvedSlug）显式 null + `ambiguousMatches`
+/// 清单（实测 clawhub 头部技能 7/7 全中：pdf/github/ontology/gog/
+/// skill-vetter/self-improving/self-improving-agent，其中 `github` 有 8 个
+/// 发布者）；owner 限定形态则回 `value: null`。旧实现把两种形态直接喂进
+/// 全裸非 Option 的 [`ConvexSkillDetail`]，用户看到的是
+/// `invalid type: null, expected struct ConvexOwner` 的原始 serde 错误——
+/// API 的合法语义回答被当成畸形数据炸掉。这里在解析前拦截：歧义形态 →
+/// 语义错误（列出发布者清单；clawhub API 契约要求 `ownerHandle` 消歧，
+/// 当前安装/详情链路只有裸 slug 概念——错误信息如实告知，不猜测代选）；
+/// `value: null` → NotFound；仅正常形态进结构体解析。
+fn parse_skill_detail(value: serde_json::Value, slug: &str) -> Result<ConvexSkillDetail> {
+    if value.is_null() {
+        return Err(NemesisError::NotFound(format!(
+            "skill '{}' not found on clawhub",
+            slug
+        )));
+    }
+    let ambiguous = value
+        .get("ambiguous")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if ambiguous {
+        let owners: Vec<String> = value
+            .get("ambiguousMatches")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|m| {
+                        m.get("ownerHandle")
+                            .and_then(|h| h.as_str())
+                            .map(String::from)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let owner_list = if owners.is_empty() {
+            "publisher list unavailable".to_string()
+        } else {
+            owners.join(", ")
+        };
+        return Err(NemesisError::Other(format!(
+            "slug '{}' is claimed by {} publisher(s) on clawhub ({}); \
+             the API requires an ownerHandle to disambiguate",
+            slug,
+            owners.len(),
+            owner_list
+        )));
+    }
+    serde_json::from_value(value).map_err(NemesisError::Serialization)
 }
 
 /// Minimal URL encoding (avoids extra dependency).

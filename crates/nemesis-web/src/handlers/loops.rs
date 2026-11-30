@@ -106,8 +106,20 @@ fn parse_budget_partial(data: &serde_json::Value) -> Result<Option<PartialBudget
         .map_err(|e| format!("budget schema invalid: {e}"))
 }
 
+/// spent 视图（BUG-20261129-032）：墙钟已耗**现算**（旧
+/// `spent.wall_clock_secs` 字段零写入点恒 0 谎报，已删；换算单一真相源
+/// `nemesis_loop::wall_clock_elapsed_secs`），JSON 形态保持三键（turns /
+/// tokens / wall_clock_secs）前端零改动。
+fn spent_view(st: &LoopState, now_ms: i64) -> serde_json::Value {
+    serde_json::json!({
+        "turns": st.spent.turns,
+        "tokens": st.spent.tokens,
+        "wall_clock_secs": nemesis_loop::wall_clock_elapsed_secs(st.started_at_ms, now_ms),
+    })
+}
+
 /// 摘要视图（list 行）。
-fn summary_view(st: &LoopState) -> serde_json::Value {
+fn summary_view(st: &LoopState, now_ms: i64) -> serde_json::Value {
     serde_json::json!({
         "id": st.id,
         "goal": st.goal,
@@ -116,7 +128,7 @@ fn summary_view(st: &LoopState) -> serde_json::Value {
         "next_wake": st.next_wake_ms.map(nemesis_loop::format_wake_time),
         "cron": st.cron,
         "budget": st.budget,
-        "spent": st.spent,
+        "spent": spent_view(st, now_ms),
         "progress_count": st.progress_log.len(),
         "finish_summary": st.finish_summary,
     })
@@ -144,8 +156,9 @@ impl ModuleHandler for LoopsHandler {
         match cmd {
             "list" => {
                 let all = list_loops(&dir);
+                let now = now_ms();
                 Ok(Some(serde_json::json!({
-                    "loops": all.iter().map(summary_view).collect::<Vec<_>>(),
+                    "loops": all.iter().map(|st| summary_view(st, now)).collect::<Vec<_>>(),
                     "total": all.len(),
                 })))
             }
@@ -169,7 +182,7 @@ impl ModuleHandler for LoopsHandler {
                     "next_wake": st.next_wake_ms.map(nemesis_loop::format_wake_time),
                     "cron": st.cron,
                     "budget": st.budget,
-                    "spent": st.spent,
+                    "spent": spent_view(&st, now_ms()),
                     "started_at": nemesis_loop::format_wake_time(st.started_at_ms),
                     "finish_summary": st.finish_summary,
                 })))

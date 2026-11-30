@@ -614,11 +614,15 @@ impl MemoryManager {
             created_at: entry.created_at.to_rfc3339(),
             updated_at: entry.updated_at.to_rfc3339(),
         };
-        if let Err(e) = vs.store_entry(&ve) {
-            tracing::debug!("[Memory] Failed to store entry in vector store: {}", e);
-        }
-        if let Err(e) = vs.persist_entry_sync(&ve) {
-            tracing::debug!("[Memory] Failed to persist entry to disk: {}", e);
+        // BUG-20261130-070：store+persist 必须经组合方法在同一 docs.write()
+        // 临界区完成——两步分离形态与 delete/patch 的持锁全量重写交错时
+        // 「重写快照已含 X → append X 落在重写之后」会落同 id 双行，
+        // 加载不去重、永久自持（详见 VectorStore::store_entry_persisted 注释）。
+        if let Err(e) = vs.store_entry_persisted(&ve) {
+            tracing::debug!(
+                "[Memory] Failed to store+persist entry in vector store: {}",
+                e
+            );
         }
     }
 
@@ -1374,6 +1378,17 @@ impl MemoryManager {
         if let Some(vs) = self.vector_store_cloned()
             && vs.delete_entry(id)
         {
+            found = true;
+        }
+        // BUG-20261130-071：通用 store（keyword 侧）同 id 副本一并删——
+        // 此前只删 episodic 文件 + vector 镜像。以 Episodic 类型存入通用
+        // store 的条目在 memory_tools 分诊处按 typ 走 episodic 专删通路
+        //（get() 命中只说明向量 fallback 可见，不代表本体在 episodic 文件），
+        // keyword 副本幸存：get（keyword 优先）与 search 的 keyword
+        // fallback 仍能召回，工具却报「已删除」。id 未命中时 Ok(false)
+        // 无副作用；命中即走 MemoryStore::delete 的 forget 语义（archive
+        // sidecar 由实现自管）。
+        if self.store.delete(id).await? {
             found = true;
         }
         Ok(found)

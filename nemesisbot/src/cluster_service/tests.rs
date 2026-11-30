@@ -603,6 +603,67 @@ fn sweep_and_reload_sweeps_stale_keeps_and_loads_fresh() {
 }
 
 // =========================================================================
+// BUG-20261129-025：rpc_cache/results 运行期午夜清扫单拍动作
+// （sweep_stale_results_tick）。循环机制（本地午夜 / terminal 终态令牌
+// 等待点 / once-guard）与 spawn_rpc_cache_cleanup 同族先例一致（纯函数
+// 调度由 midnight_tests.rs 覆盖）；本测试钉住单拍动作的两个契约：
+// ① TTL 同源 RESULT_TTL（7 天界：8 天前陈旧必清、6 天前必留）；
+// ② 只 sweep 不 reload（盘上保留文件不得复活进内存）。
+// =========================================================================
+
+#[test]
+fn sweep_stale_results_tick_sweeps_expired_within_ttl_and_never_reloads() {
+    let dir = std::env::temp_dir().join(format!(
+        "nemesis-r24-tick-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = nemesis_cluster::task_result_store::TaskResultStore::with_disk_persistence(8, &dir);
+
+    // 陈旧臂：8 天前 stored_at（> 7 天 TTL）→ 必清（直写盘绕过 now 时间戳）。
+    let stale = serde_json::json!({
+        "task_id": "tick-stale",
+        "action": "peer_chat",
+        "result": {"answer": "old"},
+        "success": true,
+        "stored_at": (chrono::Local::now() - chrono::Duration::days(8)).to_rfc3339(),
+    });
+    std::fs::write(dir.join("tick-stale.json"), stale.to_string()).unwrap();
+    // 边界臂：6 天前 stored_at（< 7 天 TTL）→ 必留。
+    let recent = serde_json::json!({
+        "task_id": "tick-recent",
+        "action": "peer_chat",
+        "result": {"answer": "aged"},
+        "success": true,
+        "stored_at": (chrono::Local::now() - chrono::Duration::days(6)).to_rfc3339(),
+    });
+    std::fs::write(dir.join("tick-recent.json"), recent.to_string()).unwrap();
+    // 新鲜臂：经 store 写（内存+盘）。
+    store.store_success(
+        "tick-fresh",
+        "peer_chat",
+        serde_json::json!({"answer": "new"}),
+    );
+
+    let swept = super::sweep_stale_results_tick(&store);
+
+    assert_eq!(swept, 1, "只有超 TTL 的陈旧文件被清扫");
+    assert!(!dir.join("tick-stale.json").exists(), "陈旧文件已删");
+    assert!(dir.join("tick-recent.json").exists(), "TTL 界内文件保留");
+    assert!(dir.join("tick-fresh.json").exists(), "新鲜文件保留");
+    // 契约②：tick 后内存不含 tick-recent——若单拍动作被误加
+    // load_from_disk，盘上保留文件会复活进内存，此处变红。
+    assert!(
+        store.get("tick-recent").is_none(),
+        "午夜拍只 sweep 不 reload"
+    );
+    assert!(store.get("tick-stale").is_none(), "陈旧结果不复活");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// =========================================================================
 // master 重启后从看板在途派发行重建 TaskManager Pending
 // =========================================================================
 

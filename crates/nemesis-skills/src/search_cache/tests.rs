@@ -253,14 +253,6 @@ fn test_jaccard_similarity_different_sizes() {
 }
 
 #[test]
-fn test_to_lower() {
-    assert_eq!(to_lower("Hello World"), "hello world");
-    assert_eq!(to_lower("ABC"), "abc");
-    assert_eq!(to_lower("already lower"), "already lower");
-    assert_eq!(to_lower(""), "");
-}
-
-#[test]
 fn test_cache_update_lru() {
     let config = SearchCacheConfig {
         max_size: 2,
@@ -340,19 +332,6 @@ fn test_cache_short_query_no_similarity() {
 // ============================================================
 // Additional search_cache tests for missing coverage
 // ============================================================
-
-#[test]
-fn test_to_lower_ascii() {
-    assert_eq!(to_lower("HELLO WORLD"), "hello world");
-    assert_eq!(to_lower("Already Lower"), "already lower");
-    assert_eq!(to_lower(""), "");
-    assert_eq!(to_lower("123ABC"), "123abc");
-}
-
-#[test]
-fn test_to_lower_unicode() {
-    assert_eq!(to_lower("NEMESIS"), "nemesis");
-}
 
 #[test]
 fn test_build_trigrams_normal_word() {
@@ -582,6 +561,99 @@ fn test_jaccard_similarity_empty_inputs() {
     // Exactly one empty -> 0.0 (no overlap possible).
     assert_eq!(jaccard_similarity(&[1, 2], &[]), 0.0);
     assert_eq!(jaccard_similarity(&[], &[3, 4]), 0.0);
+}
+
+// ============================================================
+// 回归锁（BUG-20261130-067）：TTL 过期精确命中路径曾只删 cache 不删
+// lru_list——幽灵键滞留队头，evict_lru 弹到它时 cache.remove 返回
+// None = 白淘汰，缓存越过 max_size 无界增长。修复后：过期路径
+// remove_entry 双结构同步删 + evict_lru 幽灵头跳过兜底。
+// ============================================================
+
+#[test]
+fn test_cache_size_cap_survives_ttl_expiry_ghosts() {
+    let cache = SearchCache::new(SearchCacheConfig {
+        max_size: 2,
+        ttl: Duration::from_millis(1),
+    });
+    cache.put("a", make_search_result("r", 1));
+    cache.put("b", make_search_result("r", 1));
+    std::thread::sleep(Duration::from_millis(10));
+
+    // 精确命中但已过期 → 条目删除（含 lru_list 同步）→ 整体 miss。
+    assert!(cache.get("a", 10).is_none(), "expired entry must miss");
+
+    // 重灌两条新键：b 未过期仍在，c 顺位插入，d 触发淘汰——
+    // 修复前：a 的幽灵键占 lru 队头，d 的淘汰弹到幽灵白干，size 超至 3。
+    cache.put("c", make_search_result("r", 1));
+    cache.put("d", make_search_result("r", 1));
+
+    let stats = cache.stats();
+    assert!(
+        stats.size <= 2,
+        "cache must never exceed max_size; got {} (ghost-key eviction leak)",
+        stats.size
+    );
+    assert!(cache.get("d", 10).is_some(), "newest entry must survive");
+    assert!(
+        cache.get("c", 10).is_some(),
+        "c was inserted after expiry, must survive"
+    );
+    assert!(
+        cache.get("b", 10).is_none(),
+        "b (LRU head at evict time) must be evicted"
+    );
+}
+
+#[test]
+fn test_evict_lru_skips_ghost_heads() {
+    let cache = SearchCache::new(SearchCacheConfig {
+        max_size: 10,
+        ttl: Duration::from_secs(300),
+    });
+    cache.put("real-a", make_search_result("r", 1));
+    cache.put("real-b", make_search_result("r", 1));
+
+    // 人工制造幽灵头（防御性兜底路径的直测——正常路径已不可能产生）。
+    {
+        let mut inner = cache.inner.write();
+        inner.lru_list.insert(0, "ghost".to_string());
+    }
+
+    cache.evict_lru();
+
+    // 修复后：幽灵头被跳过（不占名额也不 no-op），真实 LRU 头 real-a
+    // 照常被逐出——淘汰动作真实发生而非被幽灵吃掉。（用 size 断言而非
+    // get——"real-a"/"real-b" trigram 相似，精确 miss 会被相似匹配救回。）
+    assert_eq!(
+        cache.stats().size,
+        1,
+        "eviction must skip the ghost head and still evict exactly one real entry"
+    );
+    assert!(cache.get("real-b", 10).is_some());
+}
+
+#[test]
+fn test_expired_entry_removal_keeps_lru_consistent() {
+    let cache = SearchCache::new(SearchCacheConfig {
+        max_size: 3,
+        ttl: Duration::from_millis(1),
+    });
+    cache.put("x", make_search_result("r", 1));
+    std::thread::sleep(Duration::from_millis(10));
+
+    // 过期精确命中 → 双结构同步删 → 再 put 同键不产生 lru 重复条目。
+    assert!(cache.get("x", 10).is_none());
+    cache.put("x", make_search_result("r", 1));
+    cache.put("y", make_search_result("r", 1));
+    cache.put("z", make_search_result("r", 1));
+    cache.put("w", make_search_result("r", 1)); // evicts x (LRU)
+
+    assert!(cache.get("x", 10).is_none(), "x must be evicted normally");
+    assert!(cache.get("y", 10).is_some());
+    assert!(cache.get("z", 10).is_some());
+    assert!(cache.get("w", 10).is_some());
+    assert!(cache.stats().size <= 3);
 }
 
 // Structural (dead-defensive; do NOT exempt):

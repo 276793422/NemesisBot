@@ -1633,7 +1633,7 @@ impl ModelsHandler {
         .map_err(|_| "model catalog-update timed out (90s)".to_string())?
         .map_err(|e| format!("spawn model catalog-update: {e}"))?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = nemesis_utils::child_decode::decode_child_output(&output.stderr);
             return Err(format!(
                 "model catalog-update failed (status {}): {}",
                 output.status,

@@ -711,7 +711,7 @@ async fn select_files_git(root: &Path) -> Result<Vec<FileSync>, String> {
         } else {
             Err(format!(
                 "git ls-files 失败: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
+                nemesis_utils::child_decode::decode_child_output(&o.stderr).trim()
             ))
         }
     })?;
@@ -1166,7 +1166,7 @@ async fn detect_host_changes(
             Ok(Ok(o)) => {
                 tracing::warn!(
                     "[vm_sync] git status 失败，回落 mtime 快检: {}",
-                    String::from_utf8_lossy(&o.stderr).trim()
+                    nemesis_utils::child_decode::decode_child_output(&o.stderr).trim()
                 );
             }
             Ok(Err(e)) => tracing::warn!("[vm_sync] git status 调用失败，回落 mtime 快检: {e}"),

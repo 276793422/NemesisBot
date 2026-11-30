@@ -9,7 +9,6 @@ edition.workspace = true
 nemesis-path = { workspace = true }
 # 心跳排除通道集合与 nemesis-types 的内部通道语义对照（刻意不同，见 service.rs 注释）。
 nemesis-types = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { version = "0.7", features = ["rt"] }

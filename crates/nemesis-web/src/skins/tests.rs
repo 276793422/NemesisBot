@@ -564,9 +564,10 @@ fn tempdir() -> tempfile::TempDir {
 
 // ===== 渠道安装 + 吊销第五态 + CSS url() 消毒=====
 
-/// 锚 env 串行锁：`NEMESIS_ROOT_ANCHOR` 是进程全局，hooks 测试（本文件）
-/// 与 handlers 测试（`handlers/skins/tests.rs`）经
-/// `crate::skins:tests::ANCHOR_ENV_LOCK` 共用同一把——锚在场的断言窗口
+/// 锚 env 串行锁：`NEMESIS_ROOT_ANCHOR` 是进程全局，hooks 测试（本文件）、
+/// handlers 测试（`handlers/skins/tests.rs`）与 selfupdate 测试
+/// （`selfupdate/tests.rs` 的 RuntimeAnchorGuard，BUG-20261129-017 起）经
+/// `crate::skins::tests::ANCHOR_ENV_LOCK` 共用同一把——锚在场的断言窗口
 /// 内禁止其它测试并发读锚（resolve_anchors 在 install/scan 内部读 env）。
 pub(crate) static ANCHOR_ENV_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
@@ -577,8 +578,9 @@ pub(crate) struct AnchorEnvGuard(Option<String>);
 impl AnchorEnvGuard {
     fn set(v: Option<String>) -> Self {
         let old = std::env::var("NEMESIS_ROOT_ANCHOR").ok();
-        // SAFETY：调用方持 ANCHOR_ENV_LOCK；本 crate 测试进程无其它 env 写者
-        //（标准库对此 API 的单线程约定按测试纪律满足）。
+        // SAFETY：调用方持 ANCHOR_ENV_LOCK——本 crate 全部锚 env 写者
+        //（本文件、handlers/skins、selfupdate RuntimeAnchorGuard）均经该锁
+        // 串行化（BUG-20261129-017 起 selfupdate 写者已接线），写窗口独占。
         unsafe {
             match &v {
                 Some(hex) => std::env::set_var("NEMESIS_ROOT_ANCHOR", hex),

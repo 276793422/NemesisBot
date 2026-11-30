@@ -90,6 +90,67 @@ def test_turn_missing_binary_raises_before_start(tmp_path):
     assert bot._proc is None  # nothing started, nothing to clean up
 
 
+def test_send_timeout_is_turn_wide_not_per_frame(tmp_path, monkeypatch):
+    """BUG-20261129-041: send() 的 timeout 必须是「等到助手回复」的整轮上限。
+
+    gateway 会向 /ws 连接推 tool_event / chat_dirty 等 push 帧（M1a 事件
+    基建向全部活房间扇出）。逐帧重置计时（旧实现 asyncio.wait_for 每
+    recv 一次都给满 timeout）会让长任务（每帧间隔 < timeout、总时长
+    > timeout）永远等不到超时，违背 send/turn docstring 三处
+    "blocks until the assistant receive frame or the timeout" 的契约。
+
+    红证形态：fake ws 持续每 50ms 吐一个 push 帧、永不吐 assistant
+    receive，timeout=0.5s。修复前内层循环逐帧重置 → 卡死直到外层 3s
+    护栏以 asyncio.TimeoutError 爆掉（≠ NemesisBotError → 测试失败）；
+    修复后整轮 deadline 到点抛 NemesisBotError → 被捕获。
+    """
+    import asyncio
+    import types
+
+    class _FakeWs:
+        async def send(self, raw):
+            pass
+
+        async def recv(self):
+            await asyncio.sleep(0.05)
+            return json.dumps({"type": "push", "cmd": "tool_event", "data": {}})
+
+        async def close(self):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    def _fake_connect(uri, open_timeout=None, **kw):
+        return _FakeWs()
+
+    import nemesisbot.client as client_mod
+
+    monkeypatch.setattr(
+        client_mod, "websockets", types.SimpleNamespace(connect=_fake_connect)
+    )
+
+    bot = NemesisBot(workspace=str(tmp_path))
+    outer = asyncio.TimeoutError  # 修复前的失败形态（护栏爆掉 ≠ 预期异常）
+
+    async def _run():
+        # 外层护栏：旧实现会卡死在内层循环，3s 后爆 asyncio.TimeoutError；
+        # 新实现内层 0.5s 整轮 deadline 先抛 NemesisBotError。
+        return await asyncio.wait_for(bot._send_async("hello", 0.5), timeout=3.0)
+
+    try:
+        with pytest.raises(NemesisBotError):
+            asyncio.run(_run())
+    except outer as e:  # noqa: F841 — 旧实现形态：内层永不超时
+        pytest.fail(
+            "BUG-20261129-041: send() timeout 被逐帧重置，3s 护栏超时爆掉"
+            "（asyncio.TimeoutError ≠ NemesisBotError）——长任务永不超时"
+        )
+
+
 @pytest.mark.skipif(not _binary_available(), reason="requires nemesisbot binary")
 def test_end_to_end_send(tmp_path):
     """Real run: spawn gateway in a temp workspace, one turn, stop.

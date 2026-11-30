@@ -12,13 +12,11 @@ path = "src/main.rs"
 test-harness = { path = "../test-harness" }
 tokio = { workspace = true }
 reqwest = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 tokio-tungstenite = { workspace = true }
 futures = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
-tempfile = "3"
 
 [lints]
 workspace = true

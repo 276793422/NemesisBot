@@ -2033,7 +2033,9 @@ async fn event_wakeup_one_round(ws: &TestWorkspace) -> Result<(u64, String)> {
         // 0) 清残留 + 建监听根（先清后建：此时无规则在监听，清理不产生事件；
         //    notify 对缺席目录 watch 失败是已知边界，必须先建目录再写规则）。
         let watch_root = ws.workspace().join("tmp").join("event_watch");
-        let _ = std::fs::remove_dir_all(&watch_root);
+        // BUG-20261130-089：清残留失败被 `let _` 吞掉 = 旧监听根内容污染本轮
+        // 测量——韧性重试，耗尽让场景失败（失败优于脏测量）。
+        nemesis_utils::fsutil::remove_dir_all_retry(&watch_root)?;
         std::fs::create_dir_all(&watch_root)?;
         let rules_path = ws.workspace().join("config").join("events.json");
 

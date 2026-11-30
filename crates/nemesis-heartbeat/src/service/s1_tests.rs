@@ -432,7 +432,7 @@ fn test_s1_is_heartbeat_file_empty_static_both_paths() {
 #[test]
 fn test_s1_parse_last_channel_static_arms() {
     fn as_str(input: &str) -> (String, String) {
-        parse_last_channel_static(input)
+        parse_last_channel_static(None, input)
     }
     let cases = [
         ("", ("", "")),
@@ -464,11 +464,12 @@ fn test_s1_send_response_static_all_reject_arms_then_success() {
     }));
 
     // No bus configured.
-    send_response_static(&None, &good_state, "x");
+    send_response_static(None, &None, &good_state, "x");
     // No state manager configured.
-    send_response_static(&bus, &None, "x");
+    send_response_static(None, &bus, &None, "x");
     // Empty last channel recorded.
     send_response_static(
+        None,
         &bus,
         &Some(Arc::new(S1State {
             last_channel: String::new(),
@@ -477,6 +478,7 @@ fn test_s1_send_response_static_all_reject_arms_then_success() {
     );
     // Last channel recorded but unparseable (no colon → empty platform).
     send_response_static(
+        None,
         &bus,
         &Some(Arc::new(S1State {
             last_channel: "malformed-no-colon".to_string(),
@@ -490,11 +492,198 @@ fn test_s1_send_response_static_all_reject_arms_then_success() {
     );
 
     // Happy path still publishes.
-    send_response_static(&bus, &good_state, "hello");
+    send_response_static(None, &bus, &good_state, "hello");
     let sent_lock = sent.lock();
     assert_eq!(sent_lock.len(), 1);
     assert_eq!(
         &sent_lock[0],
         &("telegram".to_string(), "1".to_string(), "hello".to_string())
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261129-033 回归锁：生产 tick 路径写 heartbeat.log
+// ---------------------------------------------------------------------------
+
+fn s1_read_hb_log(dir: &tempfile::TempDir) -> String {
+    std::fs::read_to_string(dir.path().join("logs").join("heartbeat.log")).unwrap()
+}
+
+/// 静默成功拍（生产 gateway handler 的常态形态）→ 生命周期三行落文件。
+#[test]
+fn test_s1_tick_writes_lifecycle_lines_to_heartbeat_log() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("HEARTBEAT.md"), "- Task\n").unwrap();
+
+    let handler: Option<SharedHeartbeatHandler> = Some(Arc::new(|_p, _c, _ch| {
+        Some(HeartbeatResult {
+            is_error: false,
+            is_async: false,
+            silent: true,
+            for_user: String::new(),
+            for_llm: "HEARTBEAT_OK".to_string(),
+        })
+    }));
+    let (skip_file, last_beat, beat_count) = s1_args();
+    let state: Option<Arc<dyn StateManager>> = Some(Arc::new(S1State {
+        last_channel: "web:u1".to_string(),
+    }));
+
+    tracing::subscriber::with_default(s1_subscriber(), || {
+        execute_heartbeat_tick(
+            &handler,
+            &s1_ws(&dir),
+            &None,
+            &state,
+            &skip_file,
+            &last_beat,
+            &beat_count,
+            &None,
+        );
+    });
+
+    assert_eq!(beat_count.load(Ordering::SeqCst), 1);
+    let log = s1_read_hb_log(&dir);
+    assert!(
+        log.contains("Resolved channel: web, chatID: u1"),
+        "resolved-channel 行应落文件: {log}"
+    );
+    assert!(
+        log.contains("Heartbeat OK - silent"),
+        "静默行应落文件: {log}"
+    );
+    assert!(
+        !log.contains("Heartbeat completed"),
+        "静默早退不应有 completed 行: {log}"
+    );
+}
+
+/// 错误拍（is_error）→ ERROR 级落文件（运营者可在 heartbeat.log 直接看到）。
+#[test]
+fn test_s1_tick_error_arm_lands_in_heartbeat_log() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("HEARTBEAT.md"), "- Task\n").unwrap();
+
+    let handler: Option<SharedHeartbeatHandler> = Some(Arc::new(|_p, _c, _ch| {
+        Some(HeartbeatResult {
+            is_error: true,
+            is_async: false,
+            silent: false,
+            for_user: String::new(),
+            for_llm: "boom".to_string(),
+        })
+    }));
+    let (skip_file, last_beat, beat_count) = s1_args();
+
+    tracing::subscriber::with_default(s1_subscriber(), || {
+        execute_heartbeat_tick(
+            &handler,
+            &s1_ws(&dir),
+            &None,
+            &None,
+            &skip_file,
+            &last_beat,
+            &beat_count,
+            &None,
+        );
+    });
+
+    let log = s1_read_hb_log(&dir);
+    assert!(
+        log.contains("[ERROR] Heartbeat error: boom"),
+        "错误行应带 ERROR 级落文件: {log}"
+    );
+}
+
+/// 非静默 for_user 拍 → send 面与 completed 行落文件（sent 事件对齐
+/// 方法版 twin 的文件事件集）。
+#[test]
+fn test_s1_tick_send_path_logs_result_sent_line() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("HEARTBEAT.md"), "- Task\n").unwrap();
+
+    let handler: Option<SharedHeartbeatHandler> = Some(Arc::new(|_p, _c, _ch| {
+        Some(HeartbeatResult {
+            is_error: false,
+            is_async: false,
+            silent: false,
+            for_user: "需要关注的事项".to_string(),
+            for_llm: "需要关注的事项".to_string(),
+        })
+    }));
+    let (skip_file, last_beat, beat_count) = s1_args();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let bus: Option<Arc<dyn MessageBus>> = Some(Arc::new(S1Bus { sent: sent.clone() }));
+    let state: Option<Arc<dyn StateManager>> = Some(Arc::new(S1State {
+        last_channel: "web:u1".to_string(),
+    }));
+
+    tracing::subscriber::with_default(s1_subscriber(), || {
+        execute_heartbeat_tick(
+            &handler,
+            &s1_ws(&dir),
+            &bus,
+            &state,
+            &skip_file,
+            &last_beat,
+            &beat_count,
+            &None,
+        );
+    });
+
+    assert_eq!(sent.lock().len(), 1, "非静默结果应投递");
+    let log = s1_read_hb_log(&dir);
+    assert!(
+        log.contains("Heartbeat result sent to web"),
+        "sent 行应落文件: {log}"
+    );
+    assert!(
+        log.contains("Heartbeat completed: 需要关注的事项"),
+        "completed 行应落文件: {log}"
+    );
+}
+
+/// sweeper/config 契约「删后写方自重建」：文件被清扫后下一拍自重建
+/// （log_to_file 逐写开合 + 目录兜底 create_dir_all）。
+#[test]
+fn test_s1_heartbeat_log_recreated_after_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("HEARTBEAT.md"), "- Task\n").unwrap();
+
+    let handler: Option<SharedHeartbeatHandler> = Some(Arc::new(|_p, _c, _ch| {
+        Some(HeartbeatResult {
+            is_error: false,
+            is_async: false,
+            silent: true,
+            for_user: String::new(),
+            for_llm: "HEARTBEAT_OK".to_string(),
+        })
+    }));
+    let (skip_file, last_beat, beat_count) = s1_args();
+
+    let tick = || {
+        tracing::subscriber::with_default(s1_subscriber(), || {
+            execute_heartbeat_tick(
+                &handler,
+                &s1_ws(&dir),
+                &None,
+                &None,
+                &skip_file,
+                &last_beat,
+                &beat_count,
+                &None,
+            );
+        })
+    };
+    tick();
+    let log_path = dir.path().join("logs").join("heartbeat.log");
+    assert!(log_path.exists(), "首拍应创建文件");
+    std::fs::remove_file(&log_path).unwrap();
+
+    tick();
+    assert!(log_path.exists(), "删后下一拍应自重建（logs_ttl 契约）");
+    assert!(
+        s1_read_hb_log(&dir).contains("Heartbeat OK - silent"),
+        "重建文件应含新拍内容"
     );
 }

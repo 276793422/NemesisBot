@@ -1620,11 +1620,22 @@ async fn project_factory_happy_path_wires_discipline_small_model_and_boundary() 
     std::fs::create_dir_all(&project_dir).unwrap();
 
     let (event_tx, _rx) = tokio::sync::broadcast::channel::<nemesis_types::agent::AgentEvent>(16);
-    let shared = Arc::new(SharedResources {
+    let mut shared = SharedResources {
         home: home.clone(),
         agent_event_tx: Some(event_tx),
         ..base_shared(&home)
-    });
+    };
+    // 生产形态 security_plugin 在场：项目 loop 纪律证伪臂经单一真相源
+    // attach_discipline_falsification_hook 拿到 security 句柄
+    // （BUG-20261107-001：此前项目 loop 裸 new() 横扫漏网——模型 authored
+    // falsification_cmd 绕过规则层安全管线）。
+    #[cfg(feature = "security")]
+    {
+        shared.security_plugin = Some(Arc::new(nemesis_security::pipeline::SecurityPlugin::new(
+            nemesis_security::pipeline::SecurityPluginConfig::default(),
+        )));
+    }
+    let shared = Arc::new(shared);
 
     let session_store = Arc::new(nemesis_agent::session::SessionStore::new_in_memory());
     let built = build_project_agent_loop(&shared, &project_entry(&project_dir), session_store)
@@ -1644,6 +1655,36 @@ async fn project_factory_happy_path_wires_discipline_small_model_and_boundary() 
         built.session_store().is_some(),
         "session store must be attached"
     );
+}
+
+/// 纪律证伪 hook 装配单一真相源（BUG-20261107-001 项目 loop 横扫补齐收口）：
+/// security_plugin 在场 / 缺席两臂都能挂上且不破坏 loop。行为级阻断语义
+/// （deny→SECURITY BLOCKED / 裸 new 不拦）由 nemesis-agent discipline
+/// 测试钉死；本层守「装配收敛」——主/集群/项目三工厂旋钮矩阵测试全部经
+/// attach_discipline_falsification_hook 走本 helper，新 loop 装配纪律臂
+/// 再散写内联双臂（漂移温床）即偏离单一真相源。
+#[tokio::test]
+async fn discipline_falsification_hook_helper_attaches_with_and_without_security() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().to_path_buf();
+    let state = nemesis_agent::discipline::DisciplineState::new(true, home.clone(), true);
+
+    // 臂 1：security_plugin 在场（gateway 生产形态）。
+    #[cfg(feature = "security")]
+    {
+        let shared = Arc::new(SharedResources {
+            security_plugin: Some(Arc::new(nemesis_security::pipeline::SecurityPlugin::new(
+                nemesis_security::pipeline::SecurityPluginConfig::default(),
+            ))),
+            ..base_shared(&home)
+        });
+        let loop_a = fresh_unwired_loop();
+        super::attach_discipline_falsification_hook(&loop_a, &state, &shared);
+    }
+
+    // 臂 2：security_plugin 缺席（security.enabled=false / 测试 Default）。
+    let loop_b = fresh_unwired_loop();
+    super::attach_discipline_falsification_hook(&loop_b, &state, &base_shared(&home));
 }
 
 /// 项目目录消失 → 诚实 bail（manager 侧 warn + skip 的上游信号）。

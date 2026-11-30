@@ -1,7 +1,9 @@
 //! Parallel initialization utilities.
 //!
 //! Mirrors the Go `parallel.go` errgroup-style parallel initialization
-//! using tokio task spawning with cancellation support.
+//! using tokio task spawning. **无取消机制**：init 一旦启动就跑到完成，
+//! 本模块等全部任务收尾后统一裁决（显式 Err 优先，panic 降级为 Failed
+//! 上抛——BUG-20261129-021）。
 
 use std::future::Future;
 use std::sync::Arc;
@@ -21,8 +23,11 @@ pub enum InitError {
 
 /// Run multiple initialization functions in parallel.
 ///
-/// Returns the first error encountered by any init function. If the
-/// context is cancelled, all in-flight init functions receive cancellation.
+/// Returns the first error encountered by any init function; explicit `Err`
+/// takes precedence over a panic from another init. A panicking init is
+/// reported as `InitError::Failed`（BUG-20261129-021：此前 JoinError 被
+/// `let _ = handle.await` 吞掉 → Ok(()) 假成功）。无取消机制：init 一旦
+/// 启动就跑到完成，本函数等全部收尾后统一裁决。
 ///
 /// This mirrors the Go `parallelInit` using `errgroup.WithContext`.
 pub async fn parallel_init<F, Fut>(inits: Vec<F>) -> Result<(), InitError>
@@ -53,23 +58,50 @@ where
     // Drop the sender so rx resolves when all tasks complete
     drop(tx);
 
-    // Wait for all tasks to finish
+    // Wait for all tasks to finish, collecting JoinErrors instead of
+    // swallowing them（BUG-20261129-021：panic 的 init 不发错误通道，
+    // 旧行为 = Ok(()) 假成功）。
+    let mut join_failure: Option<String> = None;
     for handle in handles {
-        let _ = handle.await;
+        if let Err(join_err) = handle.await {
+            join_failure.get_or_insert(join_failure_message(join_err));
+        }
     }
 
-    // Check for errors
+    // Check for errors: 显式 Err 优先于 panic 降级
     if let Ok(error) = rx.try_recv() {
         return Err(InitError::Failed(error));
+    }
+    if let Some(detail) = join_failure {
+        return Err(InitError::Failed(detail));
     }
 
     Ok(())
 }
 
+/// JoinError → 可读失败描述（panic payload 降级为字符串保留原文可定位；
+/// 非 panic 类 JoinError 即运行期关闭，原样 Display）。
+fn join_failure_message(join_err: tokio::task::JoinError) -> String {
+    if join_err.is_panic() {
+        let payload = join_err.into_panic();
+        let detail = if let Some(s) = payload.downcast_ref::<&'static str>() {
+            (*s).to_string()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_string()
+        };
+        format!("init task panicked: {}", detail)
+    } else {
+        format!("init task aborted: {}", join_err)
+    }
+}
+
 /// Run multiple synchronous initialization functions in parallel.
 ///
 /// Each function is spawned on a blocking thread. Returns the first error
-/// encountered by any init function.
+/// encountered by any init function; a panicking init is reported as
+/// `InitError::Failed`（BUG-20261129-021 同族修复，见 `parallel_init`）。
 pub async fn parallel_init_blocking<F>(inits: Vec<F>) -> Result<(), InitError>
 where
     F: FnOnce() -> Result<(), String> + Send + 'static,
@@ -94,12 +126,19 @@ where
 
     drop(tx);
 
+    // 同 parallel_init：JoinError 收集上抛（BUG-20261129-021）
+    let mut join_failure: Option<String> = None;
     for handle in handles {
-        let _ = handle.await;
+        if let Err(join_err) = handle.await {
+            join_failure.get_or_insert(join_failure_message(join_err));
+        }
     }
 
     if let Ok(error) = rx.try_recv() {
         return Err(InitError::Failed(error));
+    }
+    if let Some(detail) = join_failure {
+        return Err(InitError::Failed(detail));
     }
 
     Ok(())

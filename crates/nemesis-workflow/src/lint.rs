@@ -22,9 +22,12 @@ pub fn lint(wf: &Workflow) -> Vec<String> {
                 &mut warnings,
             ),
             "http" => lint_http(node, &mut warnings),
+            "loop" => lint_loop_mode(node, &mut warnings),
             _ => {}
         }
         lint_output_placeholder(node, &mut warnings);
+        lint_node_timeout(node, &mut warnings);
+        lint_composite_child_fields(node, &mut warnings);
     }
     if wf.triggers.is_empty() {
         warnings.push(
@@ -118,6 +121,122 @@ fn lint_http(node: &crate::types::NodeDef, warnings: &mut Vec<String>) {
             }
         }
     }
+}
+
+/// loop 节点 mode 词表检查（BUG-20261129-006 同族运行期面）：执行器只认
+/// `counter`（缺省）/`foreach`（loop_sub.rs 精确匹配），validate 不校验
+/// mode 值——非法值（如旧能力表承诺过的 "list"）静默按 counter 空转：
+/// items 不解析、{{item}} 不绑定、跑满 max_iterations，零报错。另查
+/// foreach 缺 items（resolve 得空列表 → 每次 0 轮「正常完成」的静默空转）。
+fn lint_loop_mode(node: &crate::types::NodeDef, warnings: &mut Vec<String>) {
+    let mode = node
+        .config
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("counter");
+    if mode != "counter" && mode != "foreach" {
+        warnings.push(format!(
+            "节点 {}（loop）mode=\"{mode}\" 不被识别——只认 counter（缺省，固定次数跑 \
+             max_iterations）/ foreach（迭代 items 列表）；当前值会按 counter 空转，\
+             配置的 items 不会生效。请改为 counter 或 foreach 并重存",
+            node.id
+        ));
+    }
+    if mode == "foreach" && !node.config.contains_key("items") {
+        warnings.push(format!(
+            "节点 {}（loop）mode=\"foreach\" 但缺少 items——列表解析为空，每次运行 \
+             0 轮即「正常完成」的静默空转。items 填节点引用（如 {{{{上游节点id.字段}}}}）\
+             或字面量数组",
+            node.id
+        ));
+    }
+}
+
+/// 节点 `timeout` 字段解析失败预警（BUG-20261129-007，F4 消费缝面）：
+/// parse_duration 是 Go 全量形态的**真子集**（复数 "1.5s"/复合 "2m30s"/
+/// 毫秒 "500ms"/天 "30d" 均不接受，子集语义被 types 测试钉死），而
+/// `NodeDef::timeout_duration()` 对解析失败静默落 None——节点**无限超时**
+/// 运行，零报错。手写 YAML / Go 共享定义文件 / 生成器幻觉都可能带进
+/// 不可解析形态，草稿期点名让作者当轮自纠。零时长（"0"/"0s"）是成功
+/// 解析 + 刻意不限语义（types.rs 消费缝 doc），不预警。
+fn lint_node_timeout(node: &crate::types::NodeDef, warnings: &mut Vec<String>) {
+    if let Some(t) = node.timeout.as_deref()
+        && crate::types::parse_duration(t).is_none()
+    {
+        warnings.push(format!(
+            "节点 {}（{}）timeout=\"{t}\" 无法解析——超时会被静默忽略，节点不限时运行。\
+             接受的形态：纯数字秒（\"90\"）或 \"30s\"/\"5m\"/\"1h\"；不支持小数 \
+             （\"1.5s\"）、复合（\"2m30s\"）、毫秒（\"500ms\"）与天/周单位（\"30d\"）\
+             ——亚秒/高精度需求用节点自身的时间配置（delay 的 seconds 支持小数）",
+            node.id, node.node_type
+        ));
+    }
+}
+
+/// 复合节点（loop/parallel）内联子节点的死字段预警（BUG-20261129-008，
+/// F5 死配置面）：解析器把 retry_count/timeout/depends_on/is_terminal 装
+/// 进子 NodeDef（形态被接受、validate 不拒），但全部内联执行路径
+/// （loop_sub 顺序迭代 / parallel JoinSet 并发 / 两个 stub）都直接
+/// execute 子节点——无重试循环、无超时包裹、无视 depends_on、不读
+/// is_terminal。作者写 retry_count=3 期待重试 → 静默零重试首败即终。
+/// 重试/超时的有效位置是复合节点自身（scheduler 只包顶层节点）。
+/// 容器语义对齐执行器：parallel 是 nodes 优先 branches 兜底，loop 只认
+/// nodes。
+fn lint_composite_child_fields(node: &crate::types::NodeDef, warnings: &mut Vec<String>) {
+    const DEAD_FIELDS: [&str; 4] = ["retry_count", "timeout", "depends_on", "is_terminal"];
+    if !matches!(node.node_type.as_str(), "loop" | "parallel") {
+        return;
+    }
+    let children = if node.node_type == "loop" {
+        node.config.get("nodes").and_then(|v| v.as_array())
+    } else {
+        node.config
+            .get("nodes")
+            .and_then(|v| v.as_array())
+            .or_else(|| node.config.get("branches").and_then(|v| v.as_array()))
+    };
+    let Some(children) = children else {
+        return;
+    };
+    let mut offenders: Vec<String> = Vec::new();
+    let mut fields_hit: Vec<&str> = Vec::new();
+    for child in children {
+        let Some(obj) = child.as_object() else {
+            continue;
+        };
+        let hit: Vec<&str> = DEAD_FIELDS
+            .iter()
+            .copied()
+            .filter(|f| obj.contains_key(*f))
+            .collect();
+        if hit.is_empty() {
+            continue;
+        }
+        offenders.push(
+            obj.get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("(无id)")
+                .to_string(),
+        );
+        for f in hit {
+            if !fields_hit.contains(&f) {
+                fields_hit.push(f);
+            }
+        }
+    }
+    if offenders.is_empty() {
+        return;
+    }
+    warnings.push(format!(
+        "节点 {}（{}）内联子节点 {} 设置了在内联执行中不生效的字段（{}）——\
+         子节点在复合体内直接执行：没有重试循环与超时包裹，depends_on 不影响\
+         执行顺序（loop 按数组顺序、parallel 并发），is_terminal 不产生输出合并。\
+         需要重试/超时请配置在复合节点自身（外层调度器对该层生效）",
+        node.id,
+        node.node_type,
+        offenders.join("、"),
+        fields_hit.join("/")
+    ));
 }
 
 /// `{{节点id.output}}` 占位符——`output` 不是任何节点的输出字段名，

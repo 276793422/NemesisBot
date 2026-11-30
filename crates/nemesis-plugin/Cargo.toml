@@ -9,7 +9,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-anyhow = { workspace = true }
 parking_lot = { workspace = true }
 nemesis-http-pool = { workspace = true }
 

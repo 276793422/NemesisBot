@@ -25,7 +25,7 @@ export const sessionEffort = ref('') // '' = 默认（无 override，跟随模�
 // effort 探针标记（probe 二期）：models.list 取默认模型的
 // effort_marks/effort_notes（后端 effort_wire_target 方言映射，前端零
 // 重建），思考强度下拉渲染 ✓/✗/?。拉取失败 = 空标记（诚实不标）。
-export const EFFORT_TIERS_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+const EFFORT_TIERS_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 export const effortMarks = ref<string[]>([])
 export const effortNotes = ref<string[]>([])
 
@@ -104,7 +104,6 @@ export function useComposerTools() {
 
   return {
     sessionEffort,
-    EFFORT_TIERS_ORDER,
     effortMarks,
     effortNotes,
     showShare,

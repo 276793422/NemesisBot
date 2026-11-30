@@ -1742,7 +1742,7 @@ fn firewall_add_rules(udp_port: u16, tcp_port: u16) -> Result<()> {
     if !udp_result.status.success() {
         anyhow::bail!(
             "UDP rule failed: {}",
-            String::from_utf8_lossy(&udp_result.stderr)
+            nemesis_utils::child_decode::decode_child_output(&udp_result.stderr)
         );
     }
     println!("  UDP rule added: NemesisBot Discovery (port {})", udp_port);
@@ -1764,7 +1764,7 @@ fn firewall_add_rules(udp_port: u16, tcp_port: u16) -> Result<()> {
     if !tcp_result.status.success() {
         anyhow::bail!(
             "TCP rule failed: {}",
-            String::from_utf8_lossy(&tcp_result.stderr)
+            nemesis_utils::child_decode::decode_child_output(&tcp_result.stderr)
         );
     }
     println!("  TCP rule added: NemesisBot RPC (port {})", tcp_port);
@@ -1822,7 +1822,7 @@ fn firewall_add_rules(udp_port: u16, tcp_port: u16) -> Result<()> {
         } else {
             anyhow::bail!(
                 "UFW UDP failed: {}",
-                String::from_utf8_lossy(&udp_result.stderr)
+                nemesis_utils::child_decode::decode_child_output(&udp_result.stderr)
             );
         }
         let tcp_result = std::process::Command::new("ufw")
@@ -1833,7 +1833,7 @@ fn firewall_add_rules(udp_port: u16, tcp_port: u16) -> Result<()> {
         } else {
             anyhow::bail!(
                 "UFW TCP failed: {}",
-                String::from_utf8_lossy(&tcp_result.stderr)
+                nemesis_utils::child_decode::decode_child_output(&tcp_result.stderr)
             );
         }
     } else {
@@ -1852,7 +1852,7 @@ fn firewall_add_rules(udp_port: u16, tcp_port: u16) -> Result<()> {
         if !udp_result.status.success() {
             anyhow::bail!(
                 "iptables UDP failed: {}",
-                String::from_utf8_lossy(&udp_result.stderr)
+                nemesis_utils::child_decode::decode_child_output(&udp_result.stderr)
             );
         }
         println!("  iptables UDP rule added: port {}", udp_port);
@@ -1872,7 +1872,7 @@ fn firewall_add_rules(udp_port: u16, tcp_port: u16) -> Result<()> {
         if !tcp_result.status.success() {
             anyhow::bail!(
                 "iptables TCP failed: {}",
-                String::from_utf8_lossy(&tcp_result.stderr)
+                nemesis_utils::child_decode::decode_child_output(&tcp_result.stderr)
             );
         }
         println!("  iptables TCP rule added: port {}", tcp_port);
@@ -1900,7 +1900,7 @@ fn firewall_remove_rules(udp_port: u16, tcp_port: u16) -> Result<()> {
             // 却报成功）。非零含幂等场景（规则本不存在），stderr 带现场。
             println!(
                 "  UFW UDP rule not removed (rule may not exist, or root required): {}",
-                String::from_utf8_lossy(&udp_result.stderr).trim()
+                nemesis_utils::child_decode::decode_child_output(&udp_result.stderr).trim()
             );
         }
         let tcp_result = std::process::Command::new("ufw")
@@ -1911,7 +1911,7 @@ fn firewall_remove_rules(udp_port: u16, tcp_port: u16) -> Result<()> {
         } else {
             println!(
                 "  UFW TCP rule not removed (rule may not exist, or root required): {}",
-                String::from_utf8_lossy(&tcp_result.stderr).trim()
+                nemesis_utils::child_decode::decode_child_output(&tcp_result.stderr).trim()
             );
         }
     } else {
@@ -1932,7 +1932,7 @@ fn firewall_remove_rules(udp_port: u16, tcp_port: u16) -> Result<()> {
         } else {
             println!(
                 "  iptables UDP rule not removed (rule may not exist, or root required): {}",
-                String::from_utf8_lossy(&udp_result.stderr).trim()
+                nemesis_utils::child_decode::decode_child_output(&udp_result.stderr).trim()
             );
         }
         let tcp_result = std::process::Command::new("iptables")
@@ -1952,7 +1952,7 @@ fn firewall_remove_rules(udp_port: u16, tcp_port: u16) -> Result<()> {
         } else {
             println!(
                 "  iptables TCP rule not removed (rule may not exist, or root required): {}",
-                String::from_utf8_lossy(&tcp_result.stderr).trim()
+                nemesis_utils::child_decode::decode_child_output(&tcp_result.stderr).trim()
             );
         }
     }

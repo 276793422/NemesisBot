@@ -556,10 +556,15 @@ impl BotService {
     /// 4. Start services
     pub fn start(&self) -> nemesis_types::error::Result<()> {
         // 同款 check-then-act 占坑原子化（BUG-20261123-008 家族横扫）：检查
-        // 与 Starting 占坑同一 write 锁区间，并发双 start 赛跑第二个诚实拒绝。
+        // 与 Starting 占坑同一 write 锁区间，并发第二个生命周期操作诚实拒绝。
+        // BUG-20261129-020：拒绝条件统一走 can_start() 谓词（单一真相源，
+        // NotStarted|Error 可启动）——旧内联 is_running()||Starting 漏拒
+        // Stopping（停机在途）：stop_all 持 services 写锁清空注册表期间
+        // 穿透进来的 start，start_services 读到全 None 注册表「空启动」→
+        // Ok + Running 假运行。
         {
             let mut inner = self.inner.write();
-            if inner.state.is_running() || inner.state == BotState::Starting {
+            if !inner.state.can_start() {
                 return Err(nemesis_types::error::NemesisError::Other(format!(
                     "bot is already {}",
                     inner.state
@@ -629,6 +634,17 @@ impl BotService {
 
         {
             let mut inner = self.inner.write();
+            // BUG-20261129-020 收尾对角边：can_stop 含 Starting（设计允许
+            // 停机打断卡死的启动），start_services 期间并发 stop() 已占坑
+            // Stopping 时此处不得覆盖为 Running——占坑权归停机流程，start
+            // 诚实失败（刚启动的服务由在途 stop_all 统一收走）。
+            if inner.state != BotState::Starting {
+                let observed = inner.state;
+                return Err(nemesis_types::error::NemesisError::Other(format!(
+                    "start aborted: state became {} during startup (concurrent stop in flight)",
+                    observed
+                )));
+            }
             inner.state = BotState::Running;
             // 降级启动时保留校验失败记录（get_error 可观测）；正常启动为 None。
             inner.last_error = validation_error;

@@ -8,6 +8,12 @@
 //! - `parse_last_channel()` - parses last active channel
 //! - `is_heartbeat_file_empty()` - checks if template is comments-only
 //! - File-based logging to `logs/heartbeat.log`
+//!
+//! BUG-20261129-033 起生产 tick 路径（`execute_heartbeat_tick` 静态族）
+//! 与方法版 twin 同事件集**双写**（tracing + heartbeat.log 文件）——
+//! 此前文件写方只挂在生产零调用的方法版上，tick 全程只走 tracing，
+//! `logs_ttl.heartbeat` 保留策略 / Logs Dashboard 使用统计两个消费面
+//! 按「写方在」假设建面而文件自 crate 诞生零写入（观测恒空）。
 
 use chrono::Local;
 use parking_lot::Mutex;
@@ -673,24 +679,8 @@ Add your heartbeat tasks below this line:
 
     /// Write a log message to the heartbeat log file.
     fn log(&self, level: &str, msg: &str) {
-        let workspace = match self.config.workspace {
-            Some(ref w) => w,
-            None => return,
-        };
-
-        let log_file = nemesis_path::logs_dir_in_workspace(std::path::Path::new(workspace))
-            .join("heartbeat.log");
-
-        if let Ok(f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_file)
-        {
-            use std::io::Write;
-            let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-            let mut writer = std::io::BufWriter::new(f);
-            let _ = writeln!(writer, "[{}] [{}] {}", timestamp, level, msg);
-        }
+        // 单一写路径：委托给静态族同款自由函数（BUG-20261129-033）。
+        log_to_file(self.config.workspace.as_deref(), level, msg);
     }
 }
 
@@ -698,6 +688,38 @@ Add your heartbeat tasks below this line:
 // Free function: execute a single heartbeat tick from the spawned task.
 // Mirrors Go's `HeartbeatService.executeHeartbeat()` exactly.
 // ---------------------------------------------------------------------------
+
+/// Append one line to `<workspace>/logs/heartbeat.log`.
+///
+/// 写路径单一真相源（方法版 `log()` 委托至此，BUG-20261129-033）：
+/// 逐写开合 `create(true)+append(true)`——logs_sweeper 删文件/用户删
+/// 目录后下一拍自重建（写前 `create_dir_all` 兜目录），与
+/// config `logs_ttl.heartbeat` 字段文档「删后写方自重建」的契约一致。
+/// workspace 缺席 = 不写（与方法版原行为同）。写失败静默（best-effort
+/// 观测面，不影响心跳主流程）。
+fn log_to_file(workspace: Option<&str>, level: &str, msg: &str) {
+    let workspace = match workspace {
+        Some(w) => w,
+        None => return,
+    };
+
+    let log_file =
+        nemesis_path::logs_dir_in_workspace(std::path::Path::new(workspace)).join("heartbeat.log");
+    if let Some(parent) = log_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    if let Ok(f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_file)
+    {
+        use std::io::Write;
+        let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let mut writer = std::io::BufWriter::new(f);
+        let _ = writeln!(writer, "[{}] [{}] {}", timestamp, level, msg);
+    }
+}
 
 /// Execute a single heartbeat tick inside the spawned task.
 ///
@@ -747,7 +769,7 @@ fn execute_heartbeat_tick(
         match state {
             Some(s) => {
                 let last = s.get_last_channel();
-                parse_last_channel_static(&last)
+                parse_last_channel_static(workspace.as_deref(), &last)
             }
             None => (String::new(), String::new()),
         }
@@ -757,6 +779,14 @@ fn execute_heartbeat_tick(
         "[Heartbeat] Resolved channel: {}, chatID: {}",
         channel,
         chat_id
+    );
+    // BUG-20261129-033：tick 路径与方法版 twin（execute_heartbeat）同事件
+    // 集文件双写——以下各臂的 log_to_file 均对齐方法版对应 log_info/
+    // log_error 站点。
+    log_to_file(
+        workspace.as_deref(),
+        "INFO",
+        &format!("Resolved channel: {}, chatID: {}", channel, chat_id),
     );
 
     // Update beat tracking.
@@ -783,11 +813,21 @@ fn execute_heartbeat_tick(
         Ok(Some(r)) => r,
         Ok(None) => {
             tracing::error!("[Heartbeat] Heartbeat handler not configured");
+            log_to_file(
+                workspace.as_deref(),
+                "ERROR",
+                "Heartbeat handler not configured",
+            );
             return;
         }
         Err(_) => {
             tracing::error!(
                 "[Heartbeat] Heartbeat handler panicked; skipping this tick (loop continues)"
+            );
+            log_to_file(
+                workspace.as_deref(),
+                "ERROR",
+                "Heartbeat handler panicked; skipping this tick (loop continues)",
             );
             return;
         }
@@ -798,12 +838,22 @@ fn execute_heartbeat_tick(
         Some(r) => r,
         None => {
             tracing::debug!("[Heartbeat] Heartbeat handler returned nil result");
+            log_to_file(
+                workspace.as_deref(),
+                "INFO",
+                "Heartbeat handler returned nil result",
+            );
             return;
         }
     };
 
     if result.is_error {
         tracing::error!("[Heartbeat] Heartbeat error: {}", result.for_llm);
+        log_to_file(
+            workspace.as_deref(),
+            "ERROR",
+            &format!("Heartbeat error: {}", result.for_llm),
+        );
         return;
     }
 
@@ -812,11 +862,17 @@ fn execute_heartbeat_tick(
             message = result.for_llm.as_str(),
             "[Heartbeat] Async heartbeat task started"
         );
+        log_to_file(
+            workspace.as_deref(),
+            "INFO",
+            &format!("Async task started: {}", result.for_llm),
+        );
         return;
     }
 
     if result.silent {
         tracing::debug!("[Heartbeat] Heartbeat OK - silent");
+        log_to_file(workspace.as_deref(), "INFO", "Heartbeat OK - silent");
         return;
     }
 
@@ -831,7 +887,12 @@ fn execute_heartbeat_tick(
         return;
     }
 
-    send_response_static(message_bus, state_manager, response);
+    send_response_static(workspace.as_deref(), message_bus, state_manager, response);
+    log_to_file(
+        workspace.as_deref(),
+        "INFO",
+        &format!("Heartbeat completed: {}", result.for_llm),
+    );
 }
 
 /// Build the heartbeat prompt from HEARTBEAT.md (standalone version for spawned task).
@@ -928,19 +989,38 @@ Add your heartbeat tasks below this line:
 
     if let Err(e) = std::fs::write(&heartbeat_path, default_content) {
         tracing::warn!("[Heartbeat] Failed to create default HEARTBEAT.md: {}", e);
+        log_to_file(
+            Some(workspace),
+            "ERROR",
+            &format!("Failed to create default HEARTBEAT.md: {}", e),
+        );
     } else {
         tracing::info!("[Heartbeat] Created default HEARTBEAT.md template");
+        log_to_file(
+            Some(workspace),
+            "INFO",
+            "Created default HEARTBEAT.md template",
+        );
     }
 }
 
 /// Parse last channel string into (platform, user_id) — static version.
-fn parse_last_channel_static(last_channel: &str) -> (String, String) {
+///
+/// `workspace` 供文件日志（方法版 twin `parse_last_channel` 的
+/// Invalid/Skip 两条文件事件对齐，BUG-20261129-033）。
+fn parse_last_channel_static(workspace: Option<&str>, last_channel: &str) -> (String, String) {
     if last_channel.is_empty() {
         return (String::new(), String::new());
     }
 
     let parts: Vec<&str> = last_channel.splitn(2, ':').collect();
     if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        tracing::error!("[Heartbeat] Invalid last channel format: {}", last_channel);
+        log_to_file(
+            workspace,
+            "ERROR",
+            &format!("Invalid last channel format: {}", last_channel),
+        );
         return (String::new(), String::new());
     }
 
@@ -949,6 +1029,12 @@ fn parse_last_channel_static(last_channel: &str) -> (String, String) {
 
     // Skip internal channels.
     if HEARTBEAT_RESULT_EXCLUDED_CHANNELS.contains(&platform.as_str()) {
+        tracing::info!("[Heartbeat] Skipping internal channel: {}", platform);
+        log_to_file(
+            workspace,
+            "INFO",
+            &format!("Skipping internal channel: {}", platform),
+        );
         return (String::new(), String::new());
     }
 
@@ -956,7 +1042,11 @@ fn parse_last_channel_static(last_channel: &str) -> (String, String) {
 }
 
 /// Send heartbeat response via message bus — static version.
+///
+/// `workspace` 供文件日志（方法版 twin `send_response` 的四条文件事件
+/// 对齐，BUG-20261129-033）。
 fn send_response_static(
+    workspace: Option<&str>,
     message_bus: &Option<Arc<dyn MessageBus>>,
     state_manager: &Option<Arc<dyn StateManager>>,
     response: &str,
@@ -965,6 +1055,11 @@ fn send_response_static(
         Some(b) => b,
         None => {
             tracing::debug!("[Heartbeat] No message bus configured, heartbeat result not sent");
+            log_to_file(
+                workspace,
+                "INFO",
+                "No message bus configured, heartbeat result not sent",
+            );
             return;
         }
     };
@@ -973,22 +1068,37 @@ fn send_response_static(
         Some(s) => s.get_last_channel(),
         None => {
             tracing::debug!("[Heartbeat] No state manager configured, heartbeat result not sent");
+            log_to_file(
+                workspace,
+                "INFO",
+                "No state manager configured, heartbeat result not sent",
+            );
             return;
         }
     };
 
     if last_channel.is_empty() {
         tracing::debug!("[Heartbeat] No last channel recorded, heartbeat result not sent");
+        log_to_file(
+            workspace,
+            "INFO",
+            "No last channel recorded, heartbeat result not sent",
+        );
         return;
     }
 
-    let (platform, user_id) = parse_last_channel_static(&last_channel);
+    let (platform, user_id) = parse_last_channel_static(workspace, &last_channel);
     if platform.is_empty() || user_id.is_empty() {
         return;
     }
 
     bus.publish_outbound(platform.clone(), user_id, response.to_string());
     tracing::info!("[Heartbeat] Heartbeat result sent to {}", platform);
+    log_to_file(
+        workspace,
+        "INFO",
+        &format!("Heartbeat result sent to {}", platform),
+    );
 }
 
 #[cfg(test)]

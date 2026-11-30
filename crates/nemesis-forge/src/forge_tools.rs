@@ -1295,13 +1295,23 @@ impl ForgeToolExecutor {
                     .await
                     .unwrap_or_else(|_| artifact.content.clone());
 
+                // F- 安全闸（BUG-20261129-047，家族同类扫漏网补齐）：build
+                // 臂同样是 Draft→Active 晋升面——盘上内容可被手工编辑
+                //（create 写盘闸只护当时的写入内容，事后编辑不经过工具面），
+                // 此前 stage1 只查非空，危险内容（curl|bash/硬编码密钥）
+                // 可经 build 晋升 Active，随后被 update 臂按 Active 自动
+                // 重注册进 config.mcp.json。晋升前过 security_errors（与
+                // evaluate Stage 1 同源），危险内容不晋升 + 输出诚实报因。
+                let sec_errors =
+                    crate::validator::StaticValidator::new().security_errors(&file_content);
+
                 // Run validation pipeline
                 let test_runner = crate::test_runner::TestRunner::new();
                 let mut eval_artifact = artifact.clone();
                 eval_artifact.content = file_content.clone();
                 let result = test_runner.run_tests(&eval_artifact);
 
-                let stage1_passed = !file_content.is_empty();
+                let stage1_passed = !file_content.is_empty() && sec_errors.is_empty();
                 let stage2_passed = result.stage.passed;
 
                 use nemesis_types::forge::ArtifactStatus;
@@ -1324,6 +1334,10 @@ impl ForgeToolExecutor {
                     "- Static validation: {}\n",
                     if stage1_passed { "passed" } else { "failed" }
                 ));
+                // 诚实报因：stage1 失败时区分是空内容还是安全闸拦截。
+                if !sec_errors.is_empty() {
+                    output.push_str(&format!("  - Security scan: {}\n", sec_errors.join("; ")));
+                }
                 output.push_str(&format!(
                     "- Functional validation: {} ({}/{} tests)\n",
                     if stage2_passed { "passed" } else { "failed" },

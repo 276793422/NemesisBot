@@ -173,14 +173,6 @@ fn test_skill_info_validate_description_too_long() {
 }
 
 #[test]
-fn test_to_lower() {
-    assert_eq!(to_lower("Hello WORLD"), "hello world");
-    assert_eq!(to_lower("already-lower"), "already-lower");
-    assert_eq!(to_lower("123_ABC"), "123_abc");
-    assert_eq!(to_lower(""), "");
-}
-
-#[test]
 fn test_contains_ci_unicode() {
     assert!(contains_ci("HELLO", "hello"));
     assert!(contains_ci("hElLo WoRlD", "HELLO WORLD"));
@@ -838,12 +830,6 @@ fn test_validate_skill_identifier_with_double_dot() {
 fn test_contains_ci_unicode_extended() {
     assert!(contains_ci("UBUNTU", "ubuntu"));
     assert!(!contains_ci("hello", "HELLO_WORLD"));
-}
-
-#[test]
-fn test_to_lower_mixed_ascii_unicode() {
-    let result = to_lower("Hello123");
-    assert_eq!(result, "hello123");
 }
 
 // --- 补测：BrowseSort 序列化映射 ---

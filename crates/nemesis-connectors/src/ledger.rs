@@ -172,13 +172,15 @@ impl BrokerLedger {
             return Err(format!("模拟资金不足：需 {cost:.2}，可用 {:.2}", self.cash));
         }
         // 二阶 r2 溢出闸（BUG-20261128-044）：一阶闸只保订单金额（cost 的
-        // r2 输出）有限；现金/均价的**累计形态** r2(现值±金额) 与
-        // r2(总成本/数量) 的 ×100 放大可对合法有限输入二次溢出（如现金
-        // 1.8e307 的存量文件扣 1 元 → (1.8e307×100)=inf）。inf 入账 =
-        // 双重破坏：资金闸 `cash < cost` 永假（BUG-20261121-030 注释点名的
-        // 毒态从第二条路到达）+ serde_json 把非有限 f64 序列化为 null =
-        // 账本文件砖化（下次 load 诚实报损坏）。先算后写：任一累计值非
-        // 有限 → 拒单不动账。
+        // r2 输出）有限；现金/均价/数量的**累计形态** r2(现值±金额)、
+        // r2(总成本/数量) 与 pos_qty+qty 的 ×100 放大/浮点上界可对合法有限
+        // 输入二次溢出（如现金 1.8e307 的存量文件扣 1 元 → (1.8e307×100)=inf；
+        // BUG-20261129-030：存量 qty=1.7e308 加 1e307 股 → pos_qty+qty=inf，
+        // 均价 (…)/inf=0 反而有限过旧闸）。inf 入账 = 双重破坏：资金闸
+        // `cash < cost` 永假（BUG-20261121-030 注释点名的毒态从第二条路
+        // 到达）+ serde_json 把非有限 f64 序列化为 null = 账本文件砖化
+        // （下次 load 诚实报损坏）。先算后写：任一累计值非有限 → 拒单
+        // 不动账。
         let new_cash = r2(self.cash - cost);
         let (pos_qty, pos_avg) = match self.positions.get(symbol) {
             Some(p) => (p.qty, p.avg_cost),
@@ -186,9 +188,9 @@ impl BrokerLedger {
         };
         let new_qty = pos_qty + qty;
         let new_avg = r2((pos_avg * pos_qty + cost) / new_qty);
-        if !new_cash.is_finite() || !new_avg.is_finite() {
+        if !new_cash.is_finite() || !new_avg.is_finite() || !new_qty.is_finite() {
             return Err(format!(
-                "累计值溢出（现金 → {new_cash:e}，均价 → {new_avg:e}），已拒单不动账"
+                "累计值溢出（现金 → {new_cash:e}，均价 → {new_avg:e}，数量 → {new_qty:e}），已拒单不动账"
             ));
         }
         self.cash = new_cash;

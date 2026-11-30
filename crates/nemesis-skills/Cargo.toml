@@ -22,15 +22,12 @@ async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
-thiserror = { workspace = true }
 chrono = { workspace = true }
-uuid = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
 parking_lot = { workspace = true }
 sha2 = { workspace = true }
 ed25519-dalek = { workspace = true }
-rand = { workspace = true }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]

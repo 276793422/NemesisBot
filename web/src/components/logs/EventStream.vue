@@ -27,10 +27,14 @@ const eventCount = ref(0)
 // - `historyLoaded`：从 /api/logs?source=general 加载完成？
 // - `pendingDuringLoad`：历史加载期间到达的 SSE 事件先缓冲，加载完按 seq 去重 flush
 // - `maxSeqSeen`：见过的最大 seq（前端去重依据）。后端每个事件都带 seq，
-//   跨进程唯一（boot_ms<<20 | counter），所以单一变量即可正确去重。
+//   跨进程唯一（boot_ms<<20 | counter）。seq 以**字符串**形态过线（u64 ≈ 1.9e18
+//   远超 Number.MAX_SAFE_INTEGER=2^53：number 会在 JSON.parse 时把相邻 seq
+//   碰撞为同一值，去重把 ~255/256 的 live 事件当「重复」静默丢弃——
+//   BUG-20261129-039；后端 /api/logs 与 SSE 桥均以十进制数字串输出），
+//   比较走 cmpSeq（位数优先字典序，零精度损失）。
 const historyLoaded = ref(false)
-const pendingDuringLoad: Array<{ data: any; seq: number }> = []
-const maxSeqSeen = ref(0)
+const pendingDuringLoad: Array<{ data: any; seq: string }> = []
+const maxSeqSeen = ref('0')
 
 // 三个弹窗的显示状态
 const showSourceDialog = ref(false)
@@ -127,6 +131,25 @@ function normalizeSource(src: unknown): LogSource {
   return 'general'
 }
 
+// seq 归一：线格式 = 十进制数字串（无前导零）。number 形态（旧线格式/模拟
+// 数据）容忍为 String(v)——大 number 在 JSON.parse 时已丢精度，容忍臂只是
+// 尽力而为；缺失/垃圾形态回 null。缺 seq 的 live 事件按旧语义记 '0'
+// （稳态恒被去重闸丢弃）。
+function normalizeSeq(v: unknown): string | null {
+  if (typeof v === 'number' && Number.isInteger(v) && v >= 0) return String(v)
+  // 字符串分支归一前导零（"007"→"7"、"000"→"0"）：cmpSeq 的「位数多者大」
+  // 只对无前导零数字串成立，入口不归一会让前导零输入打破比较器前提
+  // （"0077" 被误判大于 "78"）并让同值异形（"007" vs "7"）漏过去重。
+  if (typeof v === 'string' && /^\d+$/.test(v)) return v.replace(/^0+(?=\d)/, '')
+  return null
+}
+
+// 两个无前导零十进制数字串的精确数值比较：位数多者大；等长时字典序即数值
+// 序。seq 域（19 位量级）远超 number 精确域，绝不借道 number 比较。
+function cmpSeq(a: string, b: string): number {
+  return (a.length - b.length) || (a < b ? -1 : a > b ? 1 : 0)
+}
+
 function appendLogEntry(data: any) {
   const level = sseLevelToLogLevel(String(data.level ?? ''))
   if (!level) return
@@ -173,7 +196,7 @@ function onSSEResync() {
   if (paused.value) return // 用户显式冻结视图：不趁 resync 重灌（诚实边界：解冻前的洞保留）
   if (!historyLoaded.value) return // 首载/重载在飞：在飞的 loadHistory + flush 本就按 seq 自愈
   pendingDuringLoad.length = 0
-  maxSeqSeen.value = 0
+  maxSeqSeen.value = '0'
   entries.value = []
   historyLoaded.value = false
   loadHistory()
@@ -184,7 +207,7 @@ function onLogEvent(data: any) {
   if (paused.value) return
   if (!data || typeof data !== 'object') return
 
-  const seq = typeof data.seq === 'number' ? data.seq : 0
+  const seq = normalizeSeq(data.seq) ?? '0'
 
   // 历史加载期间：缓冲 SSE 事件，等历史加载完统一 flush 去重
   if (!historyLoaded.value) {
@@ -193,7 +216,7 @@ function onLogEvent(data: any) {
   }
 
   // 正常路径：用 seq 去重，丢弃旧事件（避免历史→SSE 边界重复）
-  if (seq <= maxSeqSeen.value) return
+  if (cmpSeq(seq, maxSeqSeen.value) <= 0) return
   maxSeqSeen.value = seq
   appendLogEntry(data)
   requestAnimationFrame(() => scrollToBottom())
@@ -211,8 +234,9 @@ async function loadHistory() {
       // 历史 API 返回顺序是文件中的写入顺序（旧→新），直接 append 即可保持时序
       for (const ev of events) {
         appendLogEntry(ev)
-        if (typeof ev.seq === 'number' && ev.seq > maxSeqSeen.value) {
-          maxSeqSeen.value = ev.seq
+        const s = normalizeSeq(ev.seq)
+        if (s !== null && cmpSeq(s, maxSeqSeen.value) > 0) {
+          maxSeqSeen.value = s
         }
       }
     }
@@ -222,7 +246,7 @@ async function loadHistory() {
     // Flush 缓冲的 SSE 事件：只保留 seq 大于历史最大值的事件
     // （race window 内到达的 SSE 事件，多数已在历史里）
     for (const p of pendingDuringLoad) {
-      if (p.seq > maxSeqSeen.value) {
+      if (cmpSeq(p.seq, maxSeqSeen.value) > 0) {
         maxSeqSeen.value = p.seq
         appendLogEntry(p.data)
       }

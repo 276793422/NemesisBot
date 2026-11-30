@@ -468,7 +468,7 @@ pub fn spawn_contained(
                 }
             }
         }
-        String::from_utf8_lossy(&tail).into_owned()
+        nemesis_utils::child_decode::decode_child_output(&tail)
     });
 
     // stdout 首行 = 协议响应行（读到 EOF = 无响应退出/超时被杀）。

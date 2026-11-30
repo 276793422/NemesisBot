@@ -225,7 +225,6 @@ socket2 = { version = "0.5", features = ["all"] }
 
 # Testing
 mockall = "0.13"
-tokio-test = "0.4"
 which = "6"
 url = "2.5"
 
@@ -286,7 +285,6 @@ nemesis-voice = { path = "crates/nemesis-voice" }
 nemesis-board = { path = "crates/nemesis-board" }
 nemesis-connectors = { path = "crates/nemesis-connectors" }
 nemesis-plugins-wasm = { path = "crates/nemesis-plugins-wasm" }
-nemesis-plugin-sdk = { path = "crates/nemesis-plugin-sdk" }
 # P5（桌面级 VM 底座）：executor wire 协议薄 crate（零 nemesis 依赖）——
 # nemesis-agent re-export + nemesis-guest 同源消费，单一真相源。
 nemesis-exec-protocol = { path = "crates/nemesis-exec-protocol" }

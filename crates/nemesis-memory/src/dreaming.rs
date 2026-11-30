@@ -169,7 +169,14 @@ pub fn score_entry(signals: &DreamSignals, weights: &DreamingWeights) -> f64 {
         (weights.source, signal_source(signals.source_reliability)),
     ];
     let total_w: f64 = parts.iter().map(|(w, _)| *w).sum();
-    if total_w <= 0.0 {
+    // 非有限权重防御（BUG-20261130-072）：配置侧（nemesisbot weights_from_config）
+    // 已过滤非有限值，这里是单一 choke point 兜底——权重和 inf 时 `w*s`
+    // 溢出 / `inf/inf` = NaN 污染分数，NaN 进 select_candidates 的
+    // `partial_cmp().unwrap_or(Equal)` 比较器违反全序（同文件
+    // source_reliability_of 注释声明的失败链），driftsort 会以
+    // "does not correctly implement a total order" panic 打断 sweep。
+    // 退化权重诚实返回 0 分（条目排序沉底，sweep 照常完成，不 panic）。
+    if !total_w.is_finite() || total_w <= 0.0 {
         return 0.0;
     }
     parts.iter().map(|(w, s)| w * s).sum::<f64>() / total_w

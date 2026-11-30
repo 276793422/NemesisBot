@@ -357,6 +357,41 @@ impl Default for SharedResources {
 }
 
 // ---------------------------------------------------------------------------
+// 纪律证伪 hook 装配单一真相源
+// ---------------------------------------------------------------------------
+
+/// 纪律证伪（falsification）lifecycle hook 装配——**主 loop / 集群 loop /
+/// 项目 loop 三处共用的单一真相源**。
+///
+/// BUG-20261107-001：模型 authored 的 `falsification_cmd` 是任意命令文本，
+/// 执行前必须过规则层安全管线（命令守卫/注入/凭据/DLP/ABAC/SSRF；审批/
+/// guardian 弹窗类刻意不含——无人值守 hook 场景既定设计）。security
+/// feature 关闭 = 无检查可装，诚实降级为旧行为。
+///
+/// 曾因三处各写一份 `#[cfg]` 双臂导致项目 loop 漏网（横扫补齐后收口为
+/// 单点）：新 loop 装配纪律证伪臂一律走本函数，禁止再散写内联双臂。
+pub(crate) fn attach_discipline_falsification_hook(
+    agent_loop: &nemesis_agent::r#loop::AgentLoop,
+    state: &std::sync::Arc<nemesis_agent::discipline::DisciplineState>,
+    shared: &SharedResources,
+) {
+    #[cfg(feature = "security")]
+    agent_loop.add_lifecycle_hook(std::sync::Arc::new(
+        nemesis_agent::discipline::DisciplineFalsificationHook::new_with_security(
+            state.clone(),
+            shared.security_plugin.clone(),
+        ),
+    ));
+    #[cfg(not(feature = "security"))]
+    {
+        let _ = shared;
+        agent_loop.add_lifecycle_hook(std::sync::Arc::new(
+            nemesis_agent::discipline::DisciplineFalsificationHook::new(state.clone()),
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // build_agent_loop — factory function
 // ---------------------------------------------------------------------------
 

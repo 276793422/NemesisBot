@@ -641,3 +641,32 @@ async fn tfidf_list_orders_by_created_at_desc() {
         .collect();
     assert_eq!(ids, vec!["ord-3", "ord-2", "ord-1"]);
 }
+
+// ============================================================
+// BUG-20261130-070 F3：flush 串行锁（旧快照后完成覆盖新条目）
+// ============================================================
+
+#[tokio::test]
+async fn concurrent_store_calls_both_persisted() {
+    // 回归锁：快照与落盘分离时 A(insert e1)→快照[e1]、B(insert e2)→
+    // 快照[e1,e2]、B 落盘、A 落盘会把 e2 从磁盘抹掉——store(e2) 已返回
+    // 成功 id，重启即丢。flush_lock 下快照顺序 = 落盘顺序，最后落盘者
+    // 快照必然包含全部已确认写入。
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.jsonl");
+    let store = std::sync::Arc::new(TfIdfLocalStore::new(&path).await.unwrap());
+    let e1 = make_entry(MemoryType::LongTerm, "alpha doc");
+    let e2 = make_entry(MemoryType::LongTerm, "beta doc");
+    let (s1, s2) = (store.clone(), store.clone());
+    let (r1, r2) = tokio::join!(s1.store(e1), s2.store(e2));
+    let id1 = r1.unwrap();
+    let id2 = r2.unwrap();
+
+    // 重开实例从盘回载：两条都必须在。
+    let reloaded = TfIdfLocalStore::new(&path).await.unwrap();
+    assert!(reloaded.get(&id1).await.unwrap().is_some(), "e1 必须落盘");
+    assert!(
+        reloaded.get(&id2).await.unwrap().is_some(),
+        "e2 不得被陈旧 flush 覆盖抹掉（store 已返回成功 id，重启即丢 = 数据丢失）"
+    );
+}

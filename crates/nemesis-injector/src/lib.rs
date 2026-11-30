@@ -20,8 +20,8 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, VirtualAllocEx,
-    VirtualProtectEx,
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS,
+    VirtualAllocEx, VirtualFreeEx, VirtualProtectEx,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessA, IsWow64Process, PROCESS_INFORMATION, ResumeThread, STARTUPINFOA,
@@ -44,6 +44,10 @@ pub enum InjectError {
     ReadPe,
     #[error("目标进程是 WOW64(x86)，本注入器仅支持 x64")]
     Wow64,
+    #[error(
+        "IsWow64Process 查询失败: {0}——目标位数未知，拒绝注入（fail-closed：x64 shellcode 写进 32 位宿主的 EP = 执行野机器码必崩）"
+    )]
+    Wow64Query(u32),
     #[error("解析 kernel32 API 失败")]
     ResolveApi,
     #[error("VirtualAllocEx 失败: {0}")]
@@ -301,13 +305,14 @@ pub fn launch_and_inject_with_env(
         let hp = pi.hProcess;
         let ht = pi.hThread;
 
-        // WOW64 检查（仅 x64）
-        let mut wow64: i32 = 0;
-        if IsWow64Process(hp, &mut wow64) != 0 && wow64 != 0 {
+        // WOW64 检查（仅 x64）——查询失败也诚实拒绝（fail-closed）：位数
+        // 未知时继续注入 = 32 位宿主被 x64 shellcode 写 EP 必崩。与
+        // validate_dll_path 的 spawn 前 fail-fast 同一纪律（BUG-20261129-035）。
+        check_target_arch(hp).map_err(|e| {
             CloseHandle(ht);
             CloseHandle(hp);
-            return Err(InjectError::Wow64);
-        }
+            e
+        })?;
 
         let result = inject_ep_hijack(hp, dll_path);
 
@@ -325,6 +330,24 @@ pub fn launch_and_inject_with_env(
             }
         }
     }
+}
+
+/// 目标位数检查（launch 预检单一入口，独立成函数供回归锁直测）。
+///
+/// - 查询失败 → `Wow64Query`（fail-closed，位数未知不注入）；
+/// - WOW64(x86) → `Wow64`（本注入器仅支持 x64）；
+/// - x64 → Ok。
+fn check_target_arch(hp: HANDLE) -> Result<(), InjectError> {
+    let mut wow64: i32 = 0;
+    if unsafe { IsWow64Process(hp, &mut wow64) } == 0 {
+        return Err(InjectError::Wow64Query(
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32,
+        ));
+    }
+    if wow64 != 0 {
+        return Err(InjectError::Wow64);
+    }
+    Ok(())
 }
 
 fn inject_ep_hijack(hp: HANDLE, dll_path: &str) -> Result<(), InjectError> {
@@ -347,60 +370,78 @@ fn inject_ep_hijack(hp: HANDLE, dll_path: &str) -> Result<(), InjectError> {
         let base_addr = base as u64;
         tracing::info!("remote block = 0x{:X}", base_addr);
 
-        let k32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
-        if k32.is_null() {
-            return Err(InjectError::ResolveApi);
-        }
-        let load_lib_addr = GetProcAddress(k32, c"LoadLibraryA".as_ptr().cast())
-            .ok_or(InjectError::ResolveApi)? as usize as u64;
-        let gpa_addr = GetProcAddress(k32, c"GetProcAddress".as_ptr().cast())
-            .ok_or(InjectError::ResolveApi)? as usize as u64;
+        // 远程页已落定：此后任何失败路径统一回收（对照同 crate
+        // ziwei_attach::attach_with_handle 的全路径 VirtualFreeEx 纪律——
+        // 旧实现注入失败时 0x1000 RWX 孤儿页留在宿主进程直到退出，
+        // 而宿主 Resume 后还要正常运行。BUG-20261129-035）。
+        let install = || -> Result<(), InjectError> {
+            let k32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+            if k32.is_null() {
+                return Err(InjectError::ResolveApi);
+            }
+            let load_lib_addr = GetProcAddress(k32, c"LoadLibraryA".as_ptr().cast())
+                .ok_or(InjectError::ResolveApi)? as usize as u64;
+            let gpa_addr = GetProcAddress(k32, c"GetProcAddress".as_ptr().cast())
+                .ok_or(InjectError::ResolveApi)? as usize as u64;
 
-        let sc = build_shellcode_image(dll_path, base_addr, load_lib_addr, gpa_addr)?;
+            let sc = build_shellcode_image(dll_path, base_addr, load_lib_addr, gpa_addr)?;
 
-        let mut done: usize = 0;
-        if WriteProcessMemory(hp, base, sc.as_ptr().cast(), 0x1000, &mut done) == 0 {
-            return Err(InjectError::WriteShell(
-                std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32,
-            ));
-        }
+            let mut done: usize = 0;
+            if WriteProcessMemory(hp, base, sc.as_ptr().cast(), 0x1000, &mut done) == 0 {
+                return Err(InjectError::WriteShell(
+                    std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32,
+                ));
+            }
 
-        // EP 首 12 字节改成 mov rax,base; jmp rax
-        let mut old_prot: PAGE_PROTECTION_FLAGS = 0;
-        if VirtualProtectEx(
-            hp,
-            oep as *const _,
-            16,
-            PAGE_EXECUTE_READWRITE,
-            &mut old_prot,
-        ) == 0
-        {
-            return Err(InjectError::ProtectEp(
-                std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32,
-            ));
+            // EP 首 12 字节改成 mov rax,base; jmp rax
+            let mut old_prot: PAGE_PROTECTION_FLAGS = 0;
+            if VirtualProtectEx(
+                hp,
+                oep as *const _,
+                16,
+                PAGE_EXECUTE_READWRITE,
+                &mut old_prot,
+            ) == 0
+            {
+                return Err(InjectError::ProtectEp(
+                    std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32,
+                ));
+            }
+            let mut jmp = [0u8; 12];
+            jmp[0] = 0x48;
+            jmp[1] = 0xB8;
+            jmp[2..10].copy_from_slice(&base_addr.to_le_bytes());
+            jmp[10] = 0xFF;
+            jmp[11] = 0xE0;
+            if WriteProcessMemory(
+                hp,
+                oep as *const _,
+                jmp.as_mut_ptr() as *mut _,
+                12,
+                &mut done,
+            ) == 0
+            {
+                // EP 页此时已是 RWX：宿主 Resume 后还要正常运行，尽力
+                // 恢复原保护再报错（恢复自身失败不掩盖主错误——EP 权限
+                // 残留 RWX 是 EDR/AV 特征面）。BUG-20261129-035。
+                let mut tmp: PAGE_PROTECTION_FLAGS = 0;
+                let _ = VirtualProtectEx(hp, oep as *const _, 16, old_prot, &mut tmp);
+                return Err(InjectError::WriteEp(
+                    std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32,
+                ));
+            }
+            Ok(())
+        };
+        let result = install();
+        if result.is_err() {
+            VirtualFreeEx(hp, base, 0, MEM_RELEASE);
+        } else {
+            // FlushInstructionCache 非必需（WriteProcessMemory 已同步缓存），省略。
+            tracing::info!(
+                "EP hijack installed: LoadLibrary -> GetProcAddress(\"Run\") -> call Run"
+            );
         }
-        let mut jmp = [0u8; 12];
-        jmp[0] = 0x48;
-        jmp[1] = 0xB8;
-        jmp[2..10].copy_from_slice(&base_addr.to_le_bytes());
-        jmp[10] = 0xFF;
-        jmp[11] = 0xE0;
-        if WriteProcessMemory(
-            hp,
-            oep as *const _,
-            jmp.as_mut_ptr() as *mut _,
-            12,
-            &mut done,
-        ) == 0
-        {
-            return Err(InjectError::WriteEp(
-                std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32,
-            ));
-        }
-        // FlushInstructionCache 非必需（WriteProcessMemory 已同步缓存），省略。
-
-        tracing::info!("EP hijack installed: LoadLibrary -> GetProcAddress(\"Run\") -> call Run");
-        Ok(())
+        result
     }
 }
 

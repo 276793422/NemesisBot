@@ -27,6 +27,14 @@ use crate::types::{Entry, MemoryType, ScoredEntry, SearchResult};
 pub struct TfIdfLocalStore {
     path: PathBuf,
     entries: RwLock<HashMap<String, Entry>>,
+    /// flush 串行锁（BUG-20261130-070 F3）：快照与落盘必须在同一串行区。
+    /// 旧形态「读锁内快照 → 放锁 → 落盘」下两个并发写者交错
+    ///（A insert e1 → A 快照[e1]、B insert e2 → B 快照[e1,e2]、B 落盘、
+    /// A 落盘）会把 e2 从磁盘抹掉——store(e2) 已返回成功 id，重启即丢。
+    /// tokio Mutex（守卫跨 await）：parking_lot 守卫跨 await 不 Send，
+    /// 文件头原注释的 Send 约束依然成立，只是锁换成 tokio 形态、快照
+    /// 挪进锁内，落盘顺序 = 快照顺序，最后落盘者快照必然最全。
+    flush_lock: tokio::sync::Mutex<()>,
 }
 
 impl TfIdfLocalStore {
@@ -37,7 +45,11 @@ impl TfIdfLocalStore {
         let path = path.as_ref().to_path_buf();
         let entries = RwLock::new(HashMap::new());
 
-        let store = Self { path, entries };
+        let store = Self {
+            path,
+            entries,
+            flush_lock: tokio::sync::Mutex::new(()),
+        };
         store.load().await?;
         Ok(store)
     }
@@ -60,6 +72,13 @@ impl TfIdfLocalStore {
             }
             if let Ok(entry) = serde_json::from_str::<Entry>(line) {
                 guard.insert(entry.id.clone(), entry);
+            } else {
+                // 半损坏行/旧 schema 行：静默跳过会让下一次 flush 重写
+                // 把它从盘上永久抹掉且无任何线索——至少留下 warn。
+                tracing::warn!(
+                    path = %self.path.display(),
+                    "[LocalStore] malformed line skipped at load (dropped on next flush rewrite)"
+                );
             }
         }
 
@@ -71,7 +90,10 @@ impl TfIdfLocalStore {
     /// The in-memory lock is released before performing async I/O so that
     /// the resulting future is `Send`.
     async fn flush(&self) -> Result<(), String> {
-        // Snapshot entries under the read lock, then release it.
+        // flush 串行锁（flush_lock 文档注释）：快照挪进锁内，与落盘构成
+        // 临界区——并发写者的落盘顺序即快照顺序，最后落盘者快照必然
+        // 包含此前所有已确认写入。
+        let _flush = self.flush_lock.lock().await;
         let snapshot: Vec<u8> = {
             let guard = self.entries.read();
             let mut buf = Vec::with_capacity(guard.len() * 256);

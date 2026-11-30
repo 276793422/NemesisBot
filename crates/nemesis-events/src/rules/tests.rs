@@ -410,6 +410,27 @@ fn cron_kind_is_cut_with_honest_reason() {
 // ── 事件源扩展 P3：fs content_pattern ────────────────────────────────
 
 #[test]
+fn fs_blank_glob_is_rejected_as_silent_death_rule() {
+    // BUG-20261130-076：`Some("")`/纯空白 glob 对任何非空 file_name 恒
+    // 不匹配（wildcard_match 空模式只匹配空文本）——此前装载成功零告警
+    // 永不命中 = 静默死规则。加载期 loud 剔除。
+    for blank in ["", "   ", "\t"] {
+        let out = validate(vec![fs_rule("blank", "C:/logs", Some(blank))]);
+        assert!(out.rules.is_empty(), "空白 glob {:?} 必须剔除", blank);
+        assert!(
+            out.warnings.iter().any(|w| w.contains("watch.glob")),
+            "warning 须点名 glob 字段，got: {:?}",
+            out.warnings
+        );
+    }
+    // None（无 glob = 全收）与内嵌空白（文件名可含空格）照常放行。
+    let none_glob = validate(vec![fs_rule("none", "C:/logs", None)]);
+    assert_eq!(none_glob.rules.len(), 1);
+    let spaced = validate(vec![fs_rule("spaced", "C:/logs", Some("my file*.log"))]);
+    assert_eq!(spaced.rules.len(), 1);
+}
+
+#[test]
 fn fs_content_pattern_compiled_at_load_and_non_fs_rejected() {
     // 合法正则放行
     let mut good = fs_rule("good", "C:/logs", None);

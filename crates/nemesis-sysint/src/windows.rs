@@ -269,7 +269,7 @@ pub fn make_lnk(lnk: &Path, target_exe: &Path, arguments: &str, workdir: &Path) 
         bail!(
             "创建快捷方式失败（{}）: {}",
             lnk.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
+            nemesis_utils::child_decode::decode_child_output(&out.stderr).trim()
         );
     }
     if !lnk.exists() {

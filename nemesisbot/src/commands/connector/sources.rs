@@ -189,7 +189,7 @@ fn run_git(args: &[&str], cwd: Option<&Path>) -> Result<()> {
         .output()
         .map_err(|e| anyhow::anyhow!("git 启动失败: {e}"))?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stderr = nemesis_utils::child_decode::decode_child_output(&out.stderr);
         let tail: String = stderr.lines().rev().take(4).collect::<Vec<_>>().join("; ");
         anyhow::bail!("git {} 失败: {}", args.first().unwrap_or(&""), tail);
     }

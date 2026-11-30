@@ -116,8 +116,42 @@ mod engage_strict {
 
     #[test]
     fn no_home_defaults_fail_open() {
-        // home=None（测试/裸构造）→ strict 读不到 → false → fail-open
+        // home=None（测试/裸构造）→ 无 config 面 → lenient 默认（字节不变）
         assert!(matches!(engage("/ws", None, false), Ok(Outcome::Continue)));
+    }
+
+    #[test]
+    fn unreadable_config_refuses_conservatively() {
+        // BUG-20261129-026：config.json 存在但损坏 = strict 意图不可证实
+        // → 保守拒绝（fail-closed）。修复前回落 false → 降级无盒继续
+        //（034/019 裁纪律点名的 fail-open 方向）。
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(home.path().join("config.json"), "{ not json").expect("seed corrupt");
+        let err = engage("/ws", Some(home.path()), false)
+            .expect_err("unverifiable strict intent must refuse");
+        assert!(err.to_string().contains("strict mode"), "err: {err}");
+        assert!(
+            err.to_string().contains("intent cannot be verified"),
+            "err: {err}"
+        );
+        assert!(
+            err.to_string().contains("refusing to run unsandboxed"),
+            "err: {err}"
+        );
+    }
+
+    #[test]
+    fn missing_config_refuses_conservatively() {
+        // BUG-20261129-026：home 存在但 config.json 缺失 = 意图不可证实
+        //（生产链上 executor 必由已读 config 的 gateway spawn，缺席=异常）
+        // → 保守拒绝。
+        let home = tempfile::tempdir().expect("tempdir");
+        let err = engage("/ws", Some(home.path()), false)
+            .expect_err("missing config must refuse (intent unverifiable)");
+        assert!(
+            err.to_string().contains("refusing to run unsandboxed"),
+            "err: {err}"
+        );
     }
 
     #[test]

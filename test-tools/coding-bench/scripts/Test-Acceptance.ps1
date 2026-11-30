@@ -141,7 +141,11 @@ foreach ($f in (Arr $cfg.expect_files)) {
     $ok = Test-Path $fp
     if ($ok) {
         $content = Get-Content -Raw -Encoding UTF8 $fp
-        foreach ($needle in @($f.contains)) { if ($content -notlike "*$needle*") { $ok = $false } }
+        # Arr() like every other config-array consumption point (header note): a
+        # missing "contains" key yields @($null) under PS5.1, and "*$null*" is the
+        # pattern "**" which matches anything — the content check would silently
+        # degrade to an existence check (fail-open).
+        foreach ($needle in (Arr $f.contains)) { if ($content -notlike "*$needle*") { $ok = $false } }
     }
     if (-not $ok) { $filesOk = $false }
     $fileResults += [PSCustomObject]@{ path=$f.path; ok=$ok }

@@ -237,6 +237,20 @@ impl Transport for StdioTransport {
             return Ok(());
         }
 
+        // BUG-20261129-016：残留旧子进程回收。EOF 断链臂（send 读锁段借用
+        // 约束，见该臂注释）只翻 connected 标志、不杀子进程——半死形态
+        // （server 关 stdout 但进程未退）下旧句柄滞留 child 字段；下方
+        // 覆盖式 `self.child = Some(child)` 会把旧句柄静默 drop（tokio
+        // Child 默认 kill_on_drop=false = 孤儿进程泄漏，半死 server 系统
+        // 性存在时每请求泄漏一个）。spawn 前显式 kill+wait 回收残留
+        // （正常崩溃形态杀已死进程幂等无害），兜住所有「标志已翻、句柄
+        // 残留」的路径，connect 的「建新连接」语义 = 不带走旧进程。
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        self.child = None;
+
         // profile 解析——显式覆盖（agent loop 装配注入）优先，回落进程
         // env 标记（执行体子进程上下文）；opt-in 闸不满足时恒 None（普通
         // MCP 零变化）。
@@ -415,6 +429,11 @@ impl Transport for StdioTransport {
             Ok(Ok(())) => self.write_interrupted = false,
             Ok(Err(e)) => {
                 self.write_interrupted = false;
+                // BUG-20261129-012：stdin 写失败 = 管道已破（子进程死亡/
+                // 读端关闭）——传输已死，诚实断链。旧行为只报错不翻标志，
+                // is_connected() 永远谎报 true。与写超时臂同形态走 close()
+                // （翻标志 + 杀可能存活的对端 + 清管道字段）。
+                let _ = self.close().await;
                 return Err(TransportError::send_failed(format!(
                     "failed to write to stdin: {e}"
                 )));
@@ -476,19 +495,44 @@ impl Transport for StdioTransport {
                 }
                 // 带帽读（BUG-20261108-028）：超帽 = 畸形响应行，诚实报错
                 // ——单行 JSON-RPC 远低于此，超帽即服务器输出不可信。
-                let read = timeout(
+                let read = match timeout(
                     remaining,
                     read_line_capped(&mut *reader, MAX_RESPONSE_LINE_BYTES),
                 )
                 .await
-                .map_err(|_| TransportError::timeout())?
-                .map_err(|e| {
-                    TransportError::send_failed(format!("failed to read from stdout: {e}"))
-                })?;
+                {
+                    Err(_) => return Err(TransportError::timeout()),
+                    Ok(Err(e)) => {
+                        // BUG-20261129-029：读 IO 错误（非 EOF）= 管道已破/
+                        // 句柄失效——与下方 EOF 臂同一诚实断链纪律。旧行为
+                        // 只报错不翻标志：「stdout 报错而 stdin 仍可写」形态
+                        // （对端只关读端/句柄竞态窗口）下 is_connected() 谎报
+                        // true → client 死亡恢复臂（以 !is_connected 为闸，
+                        // BUG-20261129-012）结构性不可达 → 挂载 adapter 共享
+                        // client 永久变砖。此处持 stdout 读锁（不相交字段借
+                        // 用，不可重入 self 方法调 close——close 需 &mut self
+                        // 且要 kill 子进程），只写标志位；管道字段与子进程句
+                        // 柄由后续 close()/connect() 重置。
+                        self.connected = false;
+                        return Err(TransportError::send_failed(format!(
+                            "failed to read from stdout: {e}"
+                        )));
+                    }
+                    Ok(Ok(read)) => read,
+                };
 
                 let (raw, truncated) = match read {
                     Some(pair) => pair,
                     None => {
+                        // BUG-20261129-012：EOF = 子进程已死（stdout 关闭）
+                        // ——传输已死，诚实翻标志。此处持 stdout 读锁（不
+                        // 相交字段借用，不可重入 self 方法调 close——close
+                        // 需 &mut self 且要 kill 子进程），只写标志位；管道
+                        // 字段与子进程句柄由后续 close()/connect() 重置。
+                        // 旧行为只报错不翻标志：is_connected() 谎报 true，
+                        // client 层死亡恢复臂（以 !is_connected 为闸）结构性
+                        // 不可达 → 挂载 adapter 共享 client 永久变砖。
+                        self.connected = false;
                         return Err(TransportError::send_failed(
                             "connection closed (EOF from MCP server)",
                         ));

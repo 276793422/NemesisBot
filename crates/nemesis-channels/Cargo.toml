@@ -48,9 +48,7 @@ async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
-thiserror = { workspace = true }
 chrono = { workspace = true }
-uuid = { workspace = true }
 dashmap = { workspace = true }
 parking_lot = { workspace = true }
 # 邮件协议层单一真相源（email 通道消费；协议函数搬移自本 crate email.rs，B1 下沉）。

@@ -181,6 +181,132 @@ fn test_stopping_state_rejects_second_stop() {
 }
 
 #[test]
+fn test_start_when_stopping_blocked() {
+    // BUG-20261129-020 回归锁：start() 占坑检查统一走 can_start() 谓词
+    // （旧内联 is_running()||Starting 漏拒 Stopping）。停机在途（Stopping
+    // 占坑，stop_all 正持 services 写锁清空注册表）时穿透的 start 会在
+    // 注册表清空后以全 None 注册表「空启动」→ Ok + Running 假运行。
+    // 确定性等价：手动置 Stopping（真实 stop() 占坑后的同一状态），断言
+    // start() 拒绝且占坑态不被破坏——范式同 test_stopping_state_rejects_second_stop。
+    let svc = BotService::new(make_config());
+    {
+        let mut inner = svc.inner.write();
+        inner.state = BotState::Stopping;
+    }
+    let result = svc.start();
+    assert!(result.is_err(), "Stopping 占坑态必须拒绝 start");
+    if let Err(e) = result {
+        let msg = format!("{}", e);
+        assert!(
+            msg.contains("stopping"),
+            "拒绝信息必须如实反映占坑态，得到: {msg}"
+        );
+    }
+    assert_eq!(svc.get_state(), BotState::Stopping);
+}
+
+#[test]
+fn test_start_aborted_when_stop_interrupts_startup() {
+    // BUG-20261129-020 收尾对角边回归锁：can_stop 含 Starting（设计允许
+    // 停机打断启动），start_services 期间并发 stop() 占坑 Stopping 后，
+    // start 收尾不得把状态覆盖成 Running——必须诚实 Err，占坑权归停机流程。
+    //
+    // 确定性编排（三线程，无 sleep 竞态赌注）：
+    //   T_start: start() 在 gated heartbeat 的 start() 内阻塞（持 services 读锁）
+    //   T_stop : 见 entered → stop()（占坑 Stopping 后阻塞在 stop_all 等 services 写锁）
+    //   主线程 : 轮询到 Stopping 占坑成立 → 放行 T_start → start 收尾 CAS 见 Stopping → Err
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = make_config_with_file(dir.path());
+    let svc = Arc::new(BotService::new(config));
+
+    struct GatedHeartbeat {
+        entered: AtomicBool,
+        release: Mutex<bool>,
+        cv: Condvar,
+    }
+    impl LifecycleService for GatedHeartbeat {
+        fn start(&self) -> Result<(), String> {
+            self.entered.store(true, Ordering::SeqCst);
+            let mut gate = self.release.lock().unwrap();
+            while !*gate {
+                gate = self.cv.wait(gate).unwrap();
+            }
+            Ok(())
+        }
+        fn stop(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    impl HeartbeatService for GatedHeartbeat {}
+
+    let hb = Arc::new(GatedHeartbeat {
+        entered: AtomicBool::new(false),
+        release: Mutex::new(false),
+        cv: Condvar::new(),
+    });
+    svc.inject_heartbeat(hb.clone());
+
+    // T_start：启动线程（在 gated heartbeat.start() 内阻塞）。
+    let svc_start = svc.clone();
+    let t_start = std::thread::spawn(move || svc_start.start());
+
+    // 等 T_start 进入 gated start（Starting 占坑已成立）。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !hb.entered.load(Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "T_start 未在期限内进入 gated heartbeat.start()"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    // T_stop：并发停机（can_stop(Starting)=true → 占坑 Stopping → stop_all
+    // 阻塞等 T_start 手里的 services 读锁）。
+    let svc_stop = svc.clone();
+    let t_stop = std::thread::spawn(move || svc_stop.stop());
+
+    // 等 Stopping 占坑成立（T_stop 已原子占坑、阻塞在 stop_all）。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while svc.get_state() != BotState::Stopping {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "T_stop 未在期限内占坑 Stopping（当前: {}）",
+            svc.get_state()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    // 放行 T_start：start_services 走完、释放读锁 → 收尾 CAS 见 Stopping。
+    *hb.release.lock().unwrap() = true;
+    hb.cv.notify_all();
+
+    let start_result = t_start.join().expect("T_start 不应 panic");
+    assert!(
+        start_result.is_err(),
+        "停机在途打断启动时 start() 必须诚实 Err，得到 Ok"
+    );
+    if let Err(e) = start_result {
+        let msg = format!("{}", e);
+        assert!(
+            msg.contains("aborted"),
+            "拒绝信息必须点明启动被并发停机中止，得到: {msg}"
+        );
+    }
+
+    // T_stop 收尾：stop_all 拿到写锁 → 停服务 → NotStarted。
+    let stop_result = t_stop.join().expect("T_stop 不应 panic");
+    assert!(stop_result.is_ok(), "并发 stop 应正常完成: {stop_result:?}");
+    assert_eq!(
+        svc.get_state(),
+        BotState::NotStarted,
+        "停机流程收尾状态必须不被 start 覆盖"
+    );
+}
+
+#[test]
 fn test_restart_when_not_running_starts() {
     let svc = BotService::new(make_config());
     // Restart on a stopped bot will try to start and fail due to missing config

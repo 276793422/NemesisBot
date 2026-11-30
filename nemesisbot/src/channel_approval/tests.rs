@@ -1089,6 +1089,215 @@ mod journal {
             ack.content
         );
     }
+
+    /// 只闸**首次** IM 回执记账的一次性闸（decided_by 以 `im:` 开头且 armed
+    /// 未耗尽才 park；timeout 记账与后续 im 记账直通）。底层真 SQLite。
+    struct ReplyGateJournal {
+        inner: std::sync::Arc<dyn nemesis_types::approval_journal::ApprovalJournal>,
+        gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        in_gate: std::sync::atomic::AtomicUsize,
+        armed: std::sync::atomic::AtomicBool,
+    }
+
+    impl ReplyGateJournal {
+        fn new(
+            inner: std::sync::Arc<dyn nemesis_types::approval_journal::ApprovalJournal>,
+        ) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                inner,
+                gate: std::sync::Arc::new((
+                    std::sync::Mutex::new(false),
+                    std::sync::Condvar::new(),
+                )),
+                in_gate: std::sync::atomic::AtomicUsize::new(0),
+                armed: std::sync::atomic::AtomicBool::new(true),
+            })
+        }
+
+        fn open_gate(&self) {
+            let (m, cv) = &*self.gate;
+            let mut open = m.lock().unwrap();
+            *open = true;
+            cv.notify_all();
+        }
+
+        fn wait_in_gate(&self) {
+            for _ in 0..500 {
+                if self.in_gate.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("im decision never entered the gate");
+        }
+
+        fn park(&self) {
+            let (m, cv) = &*self.gate;
+            let mut open = m.lock().unwrap();
+            self.in_gate
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            self.in_gate
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl nemesis_types::approval_journal::ApprovalJournal for ReplyGateJournal {
+        fn record_pending(
+            &self,
+            entry: &nemesis_types::approval_journal::ApprovalJournalEntry,
+        ) -> Result<(), String> {
+            self.inner.record_pending(entry)
+        }
+        fn record_decision(
+            &self,
+            id: &str,
+            decision: nemesis_types::approval_journal::ApprovalDecision,
+            note: Option<&str>,
+            decided_by: &str,
+        ) -> Result<bool, String> {
+            if decided_by.starts_with("im:")
+                && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.park();
+            }
+            self.inner.record_decision(id, decision, note, decided_by)
+        }
+        fn entry(
+            &self,
+            id: &str,
+        ) -> Result<nemesis_types::approval_journal::ApprovalJournalEntry, String> {
+            self.inner.entry(id)
+        }
+        fn pending_entries(&self) -> Vec<nemesis_types::approval_journal::ApprovalJournalEntry> {
+            self.inner.pending_entries()
+        }
+        fn find_pending(
+            &self,
+            id_or_short: &str,
+        ) -> Option<nemesis_types::approval_journal::ApprovalJournalEntry> {
+            self.inner.find_pending(id_or_short)
+        }
+    }
+
+    /// BUG-20261129-050 回归：watcher live 路径旧实现**持 pending 锁跨台账
+    /// IO**——首个回执的 `journal_record_decision` 卡进慢闸时锁不释放，新
+    /// IM ask 的注册（pending.lock）被冻结，卡片无法出站（活性缺陷：慢
+    /// tasks.db 写冻结全部审批卡注册/出册/超时出册/estop 清理；违反同文件
+    /// respond_stale_im 文档「锁外执行」不变量）。修复 = 锁内只做快照分流，
+    /// 台账 IO 在锁外。断言：回执 #1 卡闸期间，ask #2 的卡片必须在闸未开时
+    /// 到达（旧实现此断言失败——ask #2 阻塞在 pending.lock 上）；开闸后
+    /// 两笔裁决照常落账送达。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_im_decision_record_does_not_freeze_pending_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let sqlite = journal_at(&dir.path().join("tasks.db"));
+        let gated = ReplyGateJournal::new(sqlite.clone());
+
+        let bus = Arc::new(MessageBus::new());
+        let mgr = Arc::new(ChannelApprovalManager::new(bus.clone()));
+        mgr.set_journal(gated.clone());
+        mgr.spawn_watcher();
+        let mut out_rx = bus.subscribe_outbound();
+
+        // ask #1（120s 超时；独立线程）。
+        let (vtx1, vrx1) = std::sync::mpsc::channel();
+        let m1 = mgr.clone();
+        let ctx = CTX_IM();
+        std::thread::spawn(move || {
+            let r = m1.request_approval_sync_ctx(
+                "req-gate-uuid-0001",
+                "file_write",
+                "/tmp/x",
+                "HIGH",
+                "gate",
+                120,
+                &ctx,
+            );
+            let _ = vtx1.send(r);
+        });
+        let card1 = next_outbound(&mut out_rx).await;
+        let id1 = card1
+            .content
+            .lines()
+            .find_map(|l| l.strip_prefix("编号: ").map(str::trim))
+            .expect("card1 carries 编号 line")
+            .to_string();
+
+        // 回执 #1 → watcher 锁外记账，卡进一次性闸（此刻 pending 锁必须已释放）。
+        bus.publish_inbound(inbound("telegram", "chat-9", &format!("/approve {id1}")));
+        gated.wait_in_gate();
+
+        // ask #2：注册（pending.lock）不得被卡在闸里的记账冻结。修复前此
+        // publish 永不到来（ask #2 阻塞在锁上），15s 有界断言失败。
+        let (vtx2, vrx2) = std::sync::mpsc::channel();
+        let m2 = mgr.clone();
+        std::thread::spawn(move || {
+            let r = m2.request_approval_sync_ctx(
+                "req-gate-uuid-0002",
+                "process_exec",
+                "/tmp/y",
+                "HIGH",
+                "gate2",
+                120,
+                &CTX_IM(),
+            );
+            let _ = vtx2.send(r);
+        });
+        let card2 = tokio::time::timeout(Duration::from_secs(15), next_outbound(&mut out_rx))
+            .await
+            .expect("闸未开时第二张审批卡必须已送达（旧实现被 pending 锁冻结）");
+        let id2 = card2
+            .content
+            .lines()
+            .find_map(|l| l.strip_prefix("编号: ").map(str::trim))
+            .expect("card2 carries 编号 line")
+            .to_string();
+        assert_ne!(id1, id2, "短号冲突必须逐级加长，两卡编号不得相同");
+
+        // 开闸 → 回执 #1 记账完成 → 裁决送达 ask #1 + ack 出站。
+        gated.open_gate();
+        let ack1 = next_outbound(&mut out_rx).await;
+        assert!(
+            ack1.content.contains("已批准") && ack1.content.contains("操作继续"),
+            "ack1: {}",
+            ack1.content
+        );
+
+        // 回执 #2（闸已耗尽，直通）→ ask #2 照常裁决。
+        bus.publish_inbound(inbound("telegram", "chat-9", &format!("/approve {id2}")));
+        let ack2 = next_outbound(&mut out_rx).await;
+        assert!(
+            ack2.content.contains("已批准") && ack2.content.contains("操作继续"),
+            "ack2: {}",
+            ack2.content
+        );
+
+        // 两笔裁决真实生效 + 台账双 APPROVED（im:user-1）。
+        assert!(
+            vrx1.recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+                .approved
+        );
+        assert!(
+            vrx2.recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+                .approved
+        );
+        for rid in ["req-gate-uuid-0001", "req-gate-uuid-0002"] {
+            let e = sqlite.entry(rid).unwrap();
+            assert_eq!(
+                e.status,
+                nemesis_types::approval_journal::status::APPROVED,
+                "{rid}"
+            );
+            assert_eq!(e.decided_by.as_deref(), Some("im:user-1"), "{rid}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -55,6 +55,19 @@ echo [customize] opening TUI - toggle with Space, press q to save and exit
 if errorlevel 1 ( echo [customize] configurator exited with error & exit /b 1 )
 
 :do_build
+REM Fail-closed gate (BUG-20261130-091): a contradictory .config (depends/
+REM conflicts violations) must abort before any artifact is generated - the
+REM old flow ignored export failures (empty FEATS - wrong-shape binary,
+REM cargo composite pulls overriding explicit "off", diverging web\.env).
+REM has-config exit code 1 = no .config = normal full-default path.
+"%CFG%" --root "%ROOT%" has-config
+if not errorlevel 1 (
+    "%CFG%" --root "%ROOT%" export --features >nul
+    if errorlevel 1 (
+        echo [customize] ERROR: .config validation failed - fix via TUI or 'nemesis-config check'
+        exit /b 1
+    )
+)
 call :build_frontend
 if errorlevel 1 exit /b 1
 

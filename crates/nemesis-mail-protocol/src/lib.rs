@@ -17,6 +17,7 @@
 /// Extracts an email address from a From header.
 /// Examples: "John Doe <john@example.com>" -> "john@example.com"
 ///           "john@example.com" -> "john@example.com"
+///           "john@example.com (John Doe)" -> "john@example.com"
 pub fn extract_email_address(from: &str) -> &str {
     let from = from.trim();
 
@@ -29,7 +30,62 @@ pub fn extract_email_address(from: &str) -> &str {
     }
 
     // No angle brackets, check if it looks like an email
-    if from.contains('@') { from } else { "" }
+    if from.contains('@') {
+        // RFC 5322 §3.4 CFWS 注释剥除（BUG-20261129-036）：裸地址形态合法
+        // 允许 CFWS 注释（"addr (Name)" / "(Name) addr"，可嵌套；sendmail
+        // 弹回/部分 MUA 的实发形态）——注释残留即污染 chat_id（allow-list
+        // 误拦）与 RCPT TO envelope（值含空格+括号 → 501 → 回信投递失败），
+        // 同族后果见 BUG-20261112-111②。只剥头/尾注释组；中间注释
+        // （"addr (a) x"）需完整 CFWS 解析器且实务不存在，保持原样。
+        let mut s = from;
+        while let Some(stripped) = strip_edge_comment(s) {
+            s = stripped;
+        }
+        s
+    } else {
+        ""
+    }
+}
+
+/// 剥除头/尾一层 CFWS 注释组（嵌套按深度配对），无头/尾注释或括号不配对
+/// 返回 None。切点均为 ASCII 括号字节 → 字节边界安全。
+fn strip_edge_comment(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    if b.first() == Some(&b'(') {
+        // 前沿注释：正向深度配对找闭合
+        let mut depth = 0usize;
+        for (i, &c) in b.iter().enumerate() {
+            match c {
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(s[i + 1..].trim_start());
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    } else if b.last() == Some(&b')') {
+        // 尾沿注释：反向深度配对找最外层开括号
+        let mut depth = 0usize;
+        for i in (0..b.len()).rev() {
+            match b[i] {
+                b')' => depth += 1,
+                b'(' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(s[..i].trim_end());
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    } else {
+        None
+    }
 }
 
 /// Generates a RFC 5322 Message-ID（`<millis.nanos@from域>`）。
@@ -128,7 +184,15 @@ pub fn parse_email_headers(responses: &[String]) -> (String, String, String, Str
     let mut in_literal = false;
     let mut header_data = String::new();
 
-    for line in responses {
+    // RFC 5322 §2.2.3 unfolding（BUG-20261129-037）：头值续行（WSP 起头）
+    // 合并回上一行——不做 unfolding 时折叠 From 的值截断为首行显示名（无
+    // '@' → extract_email_address 空 → 消费方发布闸丢弃且 STORE \Seen 已
+    // 先行 = 静默永久丢信），折叠 Subject 截断。首行头字段名恒顶格起头
+    //（首字段无「上一行」可续），literal 标记行/信封 ")" 不以 WSP 起头，
+    // 合并语义对响应骨架无副作用。
+    let unfolded = unfold_header_lines(responses);
+
+    for line in &unfolded {
         // Detect literal string marker {N}
         if line.contains('{')
             && line.contains('}')
@@ -170,6 +234,24 @@ pub fn parse_email_headers(responses: &[String]) -> (String, String, String, Str
 
     let subject = decode_rfc2047(&subject);
     (from, subject, message_id, cte)
+}
+
+/// RFC 5322 §2.2.3 unfolding：CRLF 后紧跟的 WSP 起头行并入上一行（WSP
+/// 归一为单空格——与 [`decode_rfc2047`] 相邻 encoded-word 折行空白丢弃
+/// 语义衔接，解码端自行二次消费）。首条输入行 / 非 WSP 起头行原样入列。
+fn unfold_header_lines(responses: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(responses.len());
+    for line in responses {
+        if (line.starts_with(' ') || line.starts_with('\t'))
+            && let Some(prev) = out.last_mut()
+        {
+            prev.push(' ');
+            prev.push_str(line.trim());
+            continue;
+        }
+        out.push(line.clone());
+    }
+    out
 }
 
 /// Parses email body from IMAP FETCH BODY[TEXT] response lines.

@@ -3,8 +3,8 @@
 use super::{
     GET_DOM_CHARS_DEFAULT, GET_DOM_CHARS_MAX, SNAP_DEPTH_DEFAULT, SNAP_DEPTH_MAX,
     SNAP_NODES_DEFAULT, SNAP_NODES_MAX, eval_result_value, find_frame_id, flatten_frame_tree,
-    frame_url_list, is_stale_frame_error, js_click, js_exists, js_extract, js_focus, js_get_dom,
-    js_inspect, js_snapshot, js_type, key_spec, truncate_head_tail,
+    frame_url_list, is_same_doc_navigation, is_stale_frame_error, js_click, js_exists, js_extract,
+    js_focus, js_get_dom, js_inspect, js_snapshot, js_type, key_spec, truncate_head_tail,
 };
 
 // --- JS 片段形态（selector 经 js_str 引号安全嵌入是注入面）---
@@ -647,4 +647,52 @@ fn frame_url_list_annotations_dedup_and_empty() {
         &serde_json::json!({"targetInfos": []}),
     );
     assert_eq!(empty, "（无）");
+}
+
+#[test]
+fn same_doc_navigation_fragment_only_vs_reload() {
+    // BUG-20261130-077：same_doc 判定 = 仅 fragment 差异（fragment 滚动，
+    // 同文档无新文档）。完全同 URL（含 fragment 相同 / 双无）是刷新 =
+    // 新文档导航（HTML 规范，timeOrigin 更新），必须走身份闸——旧实现只
+    // 比去 fragment 的 base，刷新被误判同文档，wait_document_ready 首轮
+    // 撞旧文档 complete 假命中（F14 要防的形态在刷新动作上复活）。
+    // 刷新形态：base 同 + fragment 相同（含双无）→ 同文档判定必须 false。
+    assert!(!is_same_doc_navigation(
+        "https://a.com/page",
+        "https://a.com/page"
+    ));
+    assert!(!is_same_doc_navigation(
+        "https://a.com/page#top",
+        "https://a.com/page#top"
+    ));
+    // fragment 滚动形态：base 同 + fragment 差异 → true（F14 原意场景）。
+    assert!(is_same_doc_navigation(
+        "https://a.com/page#top",
+        "https://a.com/page#section-2"
+    ));
+    assert!(is_same_doc_navigation(
+        "https://a.com/page",
+        "https://a.com/page#anchor"
+    ));
+    // 移除 fragment（目标无 fragment）仍是 fragment 导航（WHATWG HTML
+    // navigate-to-a-fragment 明确含 navigations that remove the fragment，
+    // 同文档不 reload、只滚顶+剥 fragment）→ true。
+    assert!(is_same_doc_navigation(
+        "https://a.com/page#top",
+        "https://a.com/page"
+    ));
+    // 跨页导航恒 false。
+    assert!(!is_same_doc_navigation(
+        "https://a.com/one",
+        "https://a.com/two"
+    ));
+    assert!(!is_same_doc_navigation(
+        "https://a.com/page",
+        "https://b.com/page"
+    ));
+    // query 差异 = base 不同 = 新文档导航。
+    assert!(!is_same_doc_navigation(
+        "https://a.com/page?x=1",
+        "https://a.com/page?x=2"
+    ));
 }

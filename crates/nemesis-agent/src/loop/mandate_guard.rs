@@ -34,7 +34,8 @@ impl AgentLoop {
     }
 
     /// session 用量合计（input+output；data_store 缺席/查询失败 = 0——
-    /// 诚实下界：预算闸宁可晚炸不误炸）。
+    /// 诚实下界：预算闸宁可晚炸不误炸）。口径单一真相源 =
+    /// [`crate::mandate_guard::mandate_tokens_from_agg`]。
     fn mandate_tokens_used(&self, session_key: &str) -> u64 {
         let Some(ds) = self.data_store.as_deref() else {
             return 0;
@@ -42,7 +43,7 @@ impl AgentLoop {
         let Ok(agg) = ds.aggregate_session_usage(session_key) else {
             return 0;
         };
-        agg.input_tokens.max(0) as u64
+        crate::mandate_guard::mandate_tokens_from_agg(&agg)
     }
 
     /// 轮顶检器官（run_loop `check_session_budget` 块之后，每轮开头）。

@@ -3191,7 +3191,7 @@ fn check_platform_firewall(udp_port: u16, tcp_port: u16) -> serde_json::Value {
         .args(["advfirewall", "show", "currentprofile", "state"])
         .output()
         .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .map(|o| nemesis_utils::child_decode::decode_child_output(&o.stdout).to_string())
         .map(|s| s.contains("ON"))
         .unwrap_or(false);
 
@@ -3262,7 +3262,7 @@ fn check_platform_firewall(udp_port: u16, tcp_port: u16) -> serde_json::Value {
     if let Some(output) = ufw_output
         && output.status.success()
     {
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout = nemesis_utils::child_decode::decode_child_output(&output.stdout);
         if stdout.contains("inactive") {
             return serde_json::json!({
                 "name": "firewall_status",
@@ -3297,7 +3297,7 @@ fn check_platform_firewall(udp_port: u16, tcp_port: u16) -> serde_json::Value {
     if let Some(output) = ipt_output
         && output.status.success()
     {
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout = nemesis_utils::child_decode::decode_child_output(&output.stdout);
         let policy_accept = stdout.contains("Chain INPUT (policy ACCEPT)");
         let udp_ok = stdout.contains(&format!("dpt:{}", udp_port));
         let tcp_ok = stdout.contains(&format!("dpt:{}", tcp_port));
@@ -3338,7 +3338,7 @@ fn check_platform_firewall(_udp_port: u16, _tcp_port: u16) -> serde_json::Value 
 
     match output {
         Some(o) if o.status.success() => {
-            let stdout = String::from_utf8_lossy(&o.stdout);
+            let stdout = nemesis_utils::child_decode::decode_child_output(&o.stdout);
             if stdout.contains("Enabled") {
                 serde_json::json!({
                     "name": "firewall_status",

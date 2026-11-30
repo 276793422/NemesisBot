@@ -221,8 +221,11 @@ impl GitTool {
                 let out = c.output().map_err(|e| format!("failed to run git: {e}"))?;
                 Ok(GitOutput {
                     success: out.status.success(),
-                    stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-                    stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+                    // 解码走单一真相源（BUG-20261129-018 补接线）：与受限
+                    // read_back 分支同契约——GBK 内容仓库的 diff/log 在 CJK
+                    // 码页机器上两分支行为一致。
+                    stdout: nemesis_utils::child_decode::decode_child_output(&out.stdout),
+                    stderr: nemesis_utils::child_decode::decode_child_output(&out.stderr),
                 })
             }
         }

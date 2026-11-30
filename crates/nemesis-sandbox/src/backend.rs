@@ -467,23 +467,31 @@ pub fn read_executor_allow_network(home: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// 读 `<home>/config.json` 的 `executor.strict`（严格模式开关；缺失/
-/// 损坏默认 false = fail-open 现状，与 [`read_executor_allow_network`] 同款
-/// 语义）。executor 子进程（`exec_worker` 的 `engage`）用它决定「无后端 /
-/// 自装失败」时是降级 warn 继续还是拒绝执行（fail-closed）。
-pub fn read_executor_strict(home: &Path) -> bool {
+/// 读 `<home>/config.json` 的 `executor.strict`（严格模式开关）。
+/// 返回 `Some(v)` = 现读成功、意图明确（键缺席 = `Some(false)` 默认档）；
+/// 返回 `None` = **意图不可证实**（config 读失败——瞬时锁/权限等 IO 错，
+/// 或内容解析失败/strict 键类型非法）。executor 子进程（`exec_worker`
+/// 的 `engage`）用它决定「无后端 / 自装失败」时是降级 warn 继续还是拒绝
+/// 执行（fail-closed）——`None` 时调用方必须按保守拒绝处理，**不得**回落
+/// `false` 继续降级（BUG-20261129-026：读失败回落默认值继续降级 =
+/// 034/019 裁纪律点名的 fail-open 方向，`executor.strict` 是降级面，
+/// 不可逆代价不对称）。与 [`read_executor_allow_network`] 同形不同向：
+/// 后者读失败落 `false` = 拒网 = 安全方向，不得互相类比。
+pub fn read_executor_strict(home: &Path) -> Option<bool> {
     let raw = match nemesis_utils::fsutil::read_config_string(home.join("config.json")) {
         Ok(s) => s,
-        Err(_) => return false,
+        Err(_) => return None,
     };
     let val: serde_json::Value = match serde_json::from_str(&raw) {
         Ok(v) => v,
-        Err(_) => return false,
+        Err(_) => return None,
     };
-    val.get("executor")
-        .and_then(|e| e.get("strict"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
+    // 键缺席 = 默认档 Some(false)；键存在但类型非法 = None（意图不可证实，
+    // 不猜）。
+    match val.get("executor").and_then(|e| e.get("strict")) {
+        Some(v) => v.as_bool(),
+        None => Some(false),
+    }
 }
 
 // ---------------------------------------------------------------------------

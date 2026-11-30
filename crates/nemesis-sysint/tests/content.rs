@@ -102,11 +102,14 @@ fn path_snippet_has_sentinels_for_idempotency() {
 
 #[test]
 fn needs_path_append_matrix() {
-    let bin = "/home/u/.local/bin";
+    // 契约（BUG-20261129-019）：传完整二进制路径，函数自取父目录比对——
+    // 生产调用点传的是 linux::local_bin_path() 的文件路径产物，PATH 条目
+    // 是目录；旧形态（直接传目录）比对恒假致跳过分支成死代码。
+    let bin = "/home/u/.local/bin/nemesisbot";
     // 已有哨兵 = 永不重复写。
     let with_marker = format!("foo\n{}\nbar", PATH_MARKER_BEGIN);
     assert!(!needs_path_append("", &with_marker, bin));
-    // PATH 已精确含 .local/bin = 不需要。
+    // PATH 已精确含 bin 所在目录 = 不需要（生产形态回归锁）。
     assert!(!needs_path_append("/usr/bin:/home/u/.local/bin", "", bin));
     // 缺席 = 需要。
     assert!(needs_path_append("/usr/bin:/bin", "", bin));

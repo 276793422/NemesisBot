@@ -129,8 +129,10 @@ echo "Starting TestAIServer..."
 
 cd test-tools/autotest
 
-# 停止可能存在的旧进程
-taskkill //F //IM testaiserver.exe 2>/dev/null || true
+# 停止可能存在的旧进程（BUG-20261129-058 横向同族）：按可执行路径限定
+# 在本 checkout（cwd）下，不映像名全杀——共享开发机上其他 checkout 可能
+# 常驻同名活进程。
+powershell -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process -Filter \"Name='testaiserver.exe'\" | Where-Object { \$_.ExecutablePath -like \"\$((Get-Location).Path)*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" 2>/dev/null || true
 sleep 1
 
 # 启动 TestAIServer

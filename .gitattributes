@@ -24,3 +24,10 @@
 nemesisbot/workspace/** text eol=lf
 # .bat 按上方既定策略保持 CRLF（Windows 原生解释器），覆盖上面的整树规则。
 nemesisbot/workspace/**/*.bat text eol=crlf
+
+# git apply 的 patch 文件（2026-11-29）：git apply 对行尾敏感——autocrlf=true
+# 的 checkout 把 LF blob smudge 成 CRLF 落盘后，prep-mothers.ps1 的
+# `git apply --whitespace=nowarn` 会因 patch 侧 CRLF vs 目标树 LF 失效
+# （"patch does not apply"）。钉 checkout=LF 让任何机器任何 autocrlf 下
+# patch 文件保持可应用形态。coding-bench 母夹具物化链消费这些文件。
+*.patch text eol=lf

@@ -429,12 +429,10 @@ fn enable_workspace_cache(root: &std::path::Path) -> Result<wasmtime::Cache, Str
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let cfg_path = root.join("wasmtime-cache.toml");
     // wasmtime 48 CacheConfig `deny_unknown_fields`：目录键名 `directory`、
-    // 无 `enabled` 开关；路径剥 `\\?\` verbatim 前缀并换正斜杠。
-    let dir_str = dir.to_string_lossy();
-    let dir_str = dir_str
-        .strip_prefix(r"\\?\")
-        .unwrap_or(dir_str.as_ref())
-        .replace('\\', "/");
+    // 无 `enabled` 开关；路径经 strip_verbatim_prefix 归一（两臂）并换正
+    // 斜杠（BUG-20261130-078：只剥 `\\?\` 时 UNC workspace 的 canonicalize
+    // 产出会变 `UNC\server/...` 破碎相对路径）。
+    let dir_str = strip_verbatim_prefix(&dir.to_string_lossy()).replace('\\', "/");
     let body = format!("[cache]\ndirectory = '{dir_str}'\n");
     std::fs::write(&cfg_path, body).map_err(|e| e.to_string())?;
     wasmtime::Cache::from_file(Some(&cfg_path)).map_err(|e| format!("load cache config: {e}"))
@@ -483,3 +481,18 @@ pub(crate) fn string_to_cstr(s: &str) -> *mut c_char {
             .into_raw(),
     }
 }
+
+/// 剥除 verbatim 前缀（BUG-20261130-078 两臂，对齐宿主 nemesis-plugins-wasm
+/// engine.rs 同名助手：`\\?\UNC\server\share` → `\\server\share` 转换，
+/// `\\?\C:\X` → `C:\X` 剥除，普通路径透传）。
+fn strip_verbatim_prefix(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    s.strip_prefix(r"\\?\")
+        .map(str::to_string)
+        .unwrap_or_else(|| s.to_string())
+}
+
+#[cfg(test)]
+mod tests;

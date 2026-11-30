@@ -79,6 +79,12 @@ impl WaitGroup {
 struct ServiceManagerState {
     /// Whether basic services have been started.
     basic_services_started: bool,
+    /// Whether `start_bot()` has added a wait-group entry still outstanding.
+    /// BUG-20261129-022：bot 条目此前无旗标跟踪——`shutdown()` 直调
+    /// `bot_service.stop()` 绕过 `stop_bot()`，条目永不归还，
+    /// `wait_for_services()` 永远超时；`stop_bot()` 无条件 `done()` 则会在
+    /// 无 bot 条目时误吃 basic 条目。旗标化后 add/done 严格配对。
+    bot_tracked: bool,
     /// WaitGroup tracking running services.
     wait_group: WaitGroup,
 }
@@ -139,6 +145,7 @@ impl ServiceManager {
             shutdown_tx,
             state: Arc::new(Mutex::new(ServiceManagerState {
                 basic_services_started: false,
+                bot_tracked: false,
                 wait_group: WaitGroup::new(),
             })),
             bot_service: BotService::with_default_config(),
@@ -153,6 +160,7 @@ impl ServiceManager {
             shutdown_tx,
             state: Arc::new(Mutex::new(ServiceManagerState {
                 basic_services_started: false,
+                bot_tracked: false,
                 wait_group: WaitGroup::new(),
             })),
             bot_service: BotService::new(config),
@@ -210,6 +218,7 @@ impl ServiceManager {
         {
             let mut state = self.state.lock();
             state.wait_group.add();
+            state.bot_tracked = true;
         }
 
         info!("[BotService] Bot service started");
@@ -225,10 +234,14 @@ impl ServiceManager {
             return Err(format!("{}", e));
         }
 
-        // Decrement wait group
+        // Decrement wait group — 旗标守卫配对归还（BUG-20261129-022：
+        // 旧代码无条件 done()，无 bot 条目时会误吃 basic 条目）
         {
             let mut state = self.state.lock();
-            state.wait_group.done();
+            if state.bot_tracked {
+                state.wait_group.done();
+                state.bot_tracked = false;
+            }
         }
 
         info!("[BotService] Bot service stopped");
@@ -352,9 +365,16 @@ impl ServiceManager {
             error!("[BotService] Error stopping bot during shutdown: {}", e);
         }
 
-        // Decrement wait group for basic services
+        // Decrement wait group: bot entry（start_bot 加入，经旗标配对
+        // 归还——BUG-20261129-022：旧代码直调 bot_service.stop() 绕过
+        // stop_bot()，bot 条目永不归还 → wait_for_services 永远超时）
+        // then basic services.
         {
             let mut state = self.state.lock();
+            if state.bot_tracked {
+                state.wait_group.done();
+                state.bot_tracked = false;
+            }
             if state.basic_services_started {
                 state.wait_group.done();
                 state.basic_services_started = false;
