@@ -23,6 +23,56 @@ pub enum IssueStatus {
     Cancelled,
 }
 
+/// 执行团队档（看板执行团队双档，v29 列）：`local`（本地档）/ `cluster`
+/// （集群档）。**只有两档**——本地档 = 任务只可交本地 agent 体系执行
+/// （任务级独立 loop 执行者类，与集群成员身份概念解耦）；集群档 = 任务可
+/// 按集群角色分配给集群节点（含本机以集群身份在场时）。`project.execution`
+/// 默认 local；`issue.execution` NULL = 未表态 → 继承项目档（动态解析，
+/// 项目改档对未显式表态的子单即时生效）。分发面的档位前置闸消费
+/// [`ExecutionTier::resolve`] 的解析结果。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionTier {
+    #[default]
+    Local,
+    Cluster,
+}
+
+impl ExecutionTier {
+    /// 默认档 = 本地（2026-11-29 用户拍板：默认档选本地，不存在第三档）。
+    pub const DEFAULT: ExecutionTier = ExecutionTier::Local;
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ExecutionTier::Local => "local",
+            ExecutionTier::Cluster => "cluster",
+        }
+    }
+
+    /// 从库里的字符串解析（未知名回退 `None`，由调用方决定宽容/报错——
+    /// 读路径宽容落默认，写路径 loud 拒绝）。
+    #[allow(clippy::should_implement_trait)] // lenient parser with fallback; deliberately NOT std::str:FromStr (no Err semantics)
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim() {
+            "local" => Some(ExecutionTier::Local),
+            "cluster" => Some(ExecutionTier::Cluster),
+            _ => None,
+        }
+    }
+
+    /// 单据**生效档位**解析（单一真相源）：单据显式表态 > 项目档 > 默认
+    /// 本地。继承是动态的——单据未显式表态时实时跟随项目档。
+    pub fn resolve(issue: Option<ExecutionTier>, project: ExecutionTier) -> ExecutionTier {
+        issue.unwrap_or(project)
+    }
+}
+
+impl std::fmt::Display for ExecutionTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 impl IssueStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -297,6 +347,13 @@ pub struct Issue {
     /// （confirm_plan 落库前归一清零）。
     #[serde(default)]
     pub milestone: bool,
+    /// 执行团队档覆盖（v29 列；看板执行团队双档）：None = 未表态，继承
+    /// 项目档（[`Project::execution`]）动态解析——项目改档对未显式表态的
+    /// 子单即时生效；Some = 单据显式覆盖。planner 拆解的子单不落显式值
+    /// （INSERT 缺列 = NULL = 继承），继承零拷贝。改档窗口闸（backlog/todo）
+    /// 与写入收口在 [`crate::store::BoardStore::set_issue_execution`]。
+    #[serde(default)]
+    pub execution: Option<ExecutionTier>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -485,6 +542,14 @@ pub struct Project {
     /// ProjectPatch 刻意不含（无人值守是任务声明，不是随手 patch 面）。
     #[serde(default)]
     pub unattended: Option<bool>,
+    /// 项目执行团队档（v29 列；看板执行团队双档）：`local`（本地档，默认）/
+    /// `cluster`（集群档）。辖下未显式表态的子单动态继承此档；写入收口在
+    /// [`crate::store::BoardStore::set_project_execution`]。读取宽容：库里
+    /// 未知值按默认本地档处理。存量库经 ALTER DEFAULT 'local' 全部落本地档
+    /// ——「默认本地」是 2026-11-29 拍板语义（存量集群部署行为翻转已在
+    /// 计划 §六 声明）。
+    #[serde(default)]
+    pub execution: ExecutionTier,
     pub created_at: i64,
 }
 

@@ -161,6 +161,13 @@ fn 预检失败_执行器不可用零副作用干净拒() {
             ..Default::default()
         })
         .expect("create issue");
+    let issue = store
+        .set_issue_execution(
+            issue.id,
+            Some(nemesis_board::models::ExecutionTier::Cluster),
+            &actor(),
+        )
+        .expect("钉集群档（预检拒单 集群路径夹具）");
     let b = VariantBackend::scripted(true, false, false);
 
     let err = dispatch_issue_core(&store, Some(b), issue.id, "node-b36", &actor(), None)
@@ -199,6 +206,13 @@ fn 受理一段失败_begin错误零副作用干净拒() {
             ..Default::default()
         })
         .expect("create issue");
+    let issue = store
+        .set_issue_execution(
+            issue.id,
+            Some(nemesis_board::models::ExecutionTier::Cluster),
+            &actor(),
+        )
+        .expect("钉集群档（begin 拒单 集群路径夹具）");
     let b = VariantBackend::scripted(false, true, false);
 
     let err = dispatch_issue_core(&store, Some(b), issue.id, "node-b36", &actor(), None)
@@ -233,6 +247,13 @@ fn 发车失败_漏斗二臂全链收账() {
             ..Default::default()
         })
         .expect("create issue");
+    let issue = store
+        .set_issue_execution(
+            issue.id,
+            Some(nemesis_board::models::ExecutionTier::Cluster),
+            &actor(),
+        )
+        .expect("钉集群档（发车失败单 集群路径夹具）");
     let b = VariantBackend::scripted(false, false, true);
 
     let err = dispatch_issue_core(&store, Some(b), issue.id, "node-b36", &actor(), None)
@@ -289,6 +310,13 @@ fn 占用闸双层防线_次派零远端副作用() {
             ..Default::default()
         })
         .expect("create issue");
+    let issue = store
+        .set_issue_execution(
+            issue.id,
+            Some(nemesis_board::models::ExecutionTier::Cluster),
+            &actor(),
+        )
+        .expect("钉集群档（竞态单 集群路径夹具）");
 
     // 活跃 claim 在场（胜者已占用，尚未转状态的并发时间窗形态）。
     let generation = store
@@ -357,6 +385,13 @@ fn 乱序回报_代际闸真流可恢复() {
             ..Default::default()
         })
         .expect("create issue");
+    let issue = store
+        .set_issue_execution(
+            issue.id,
+            Some(nemesis_board::models::ExecutionTier::Cluster),
+            &actor(),
+        )
+        .expect("钉集群档（乱序单 集群路径夹具）");
     let b = VariantBackend::new();
 
     // 第一派：task b36-t1，代际 0，状态 in_progress。

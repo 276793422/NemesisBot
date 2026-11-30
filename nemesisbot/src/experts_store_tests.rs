@@ -106,6 +106,39 @@ fn dispatch_returns_prompt_and_model() {
 }
 
 #[test]
+fn dispatch_prompt_carries_delivery_discipline() {
+    // 修复 7（2026-11-30）：专家交付只报「全绿」不带命令输出 → 评审侧
+    // 「自报≠独立证据」恒判 UNSURE 转人工。交付纪律段进 EXPERT_FENCE，
+    // 经 resolve 注入——board 本地专家派发与 spawn 委派两条专家腿共同
+    // 必经点，一处断言两腿同罩；纪律段只注入不落盘（EXPERT.md 纯人格）。
+    let (tmp, s) = store();
+    s.create(&up("Auditor", "你审计代码。")).unwrap();
+    let d = s.dispatch("auditor").unwrap();
+    for marker in [
+        "[交付纪律]",
+        "①实际执行的验证命令原文",
+        "②完整关键输出（含退出码）",
+        "③改动文件清单",
+        "评审将按纪律转人工",
+    ] {
+        assert!(
+            d.prompt.contains(marker),
+            "交付纪律缺「{marker}」: {}",
+            d.prompt
+        );
+    }
+    // 落盘的 EXPERT.md 是纯人格——纪律段只 dispatch 注入，不进存储
+    // （「非专家腿不含」的结构保证：围栏唯一注入点 = resolve，self 腿
+    // 不走 resolve，prompt 即任务原文）。
+    let raw = std::fs::read_to_string(tmp.path().join("experts").join("Auditor").join("EXPERT.md"))
+        .unwrap();
+    assert!(
+        !raw.contains("[交付纪律]"),
+        "纪律段不得落盘 EXPERT.md: {raw}"
+    );
+}
+
+#[test]
 fn dispatch_rejects_disabled_and_empty_prompt() {
     let (_t, s) = store();
     s.create(&up("Gate", "p")).unwrap();
@@ -309,9 +342,14 @@ fn split_frontmatter_normal_and_crlf() {
     assert!(fm.contains("name = \"A\""));
     assert_eq!(body, "Body line.");
 
-    let (_, body2) =
+    let (fm2, body2) =
         super::experts_store::split_frontmatter("---\r\nname = \"A\"\r\n---\r\n\r\nCRLF body.\r\n")
             .unwrap();
+    assert!(fm2.contains("name = \"A\""));
+    assert!(
+        !fm2.contains('\r'),
+        "CRLF 文件 fm 尾不得残留孤立 \\r（TOML 拒孤立 CR）"
+    );
     assert!(body2.contains("CRLF body."));
 
     // write 落盘形态（双换行分隔）round-trip 逐字节稳定。
@@ -325,6 +363,36 @@ fn split_frontmatter_normal_and_crlf() {
     let (fm3, _) =
         super::experts_store::split_frontmatter("\u{feff}---\nname = \"B\"\n---\nx\n").unwrap();
     assert!(fm3.contains("name = \"B\""), "BOM 应被容忍");
+}
+
+// ---------------------------------------------------------------------------
+// load 级 CRLF 整合钉：产品写 LF → 用户 Windows 记事本手改 → 全文件 CRLF。
+// split 的收围栏查找吃掉末行 `\r\n` 的 `\n`，fm 尾残留孤立 `\r`（TOML 禁
+// 孤立 CR）→ toml parse Err → load Err → list() 静默跳过 = 整只专家隐形
+// （2026-11-30 复验真机实证；split 层旧用例只断 body，fm 断点漏检）。
+// 钉在 load/list 面：CRLF 落盘后 roster 与字段解析仍完整可见。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn crlf_hand_edited_file_stays_in_roster() {
+    let (tmp, s) = store();
+    s.create(&up("crlf-hand", "You hand-write docs.")).unwrap();
+    let slug = s
+        .list()
+        .into_iter()
+        .find(|e| e.name == "crlf-hand")
+        .expect("create 后 roster 应可见")
+        .slug;
+    // 手写 CRLF 形态整体覆写（\r\n 全文件，含 frontmatter 与正文）。
+    let path = tmp.path().join("experts").join(&slug).join("EXPERT.md");
+    let crlf = "---\r\nname = \"crlf-hand\"\r\nsummary = \"hand edited\"\r\ntags = [\"doc\"]\r\nmodel = \"\"\r\nenabled = true\r\nsource = \"manual\"\r\nhired_from = \"\"\r\n---\r\n\r\nYou hand-write docs. (edited)\r\n";
+    std::fs::write(&path, crlf).unwrap();
+    // load 级：roster 可见 + 字段完整解析（修前此处 list() 静默空）。
+    let roster = s.list();
+    assert_eq!(roster.len(), 1, "CRLF 手改文件不得从 roster 隐形");
+    let e = s.lookup("crlf-hand").expect("CRLF 文件 lookup 应成功");
+    assert_eq!(e.summary, "hand edited");
+    assert!(e.prompt.starts_with("You hand-write docs. (edited)"));
 }
 
 // ---------------------------------------------------------------------------

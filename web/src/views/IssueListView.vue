@@ -143,6 +143,9 @@ const createForm = ref({
   // 原型两触点只在体验型挂卡）+ 无人值守三态（'' = 继承项目/全局不传）。
   quality: '' as '' | 'experience',
   unattended: '' as '' | 'true' | 'false',
+  // 执行团队档（看板执行团队双档）：'' = 跟随项目档（单据不表态 =
+  // 后端 NULL 继承；项目也默认本地）；显式 local/cluster 覆盖项目档。
+  execution: '' as '' | 'local' | 'cluster',
 })
 
 // --- 数据加载 ---
@@ -265,6 +268,7 @@ function openCreate() {
     acceptance: '',
     quality: '',
     unattended: '',
+    execution: '',
   }
   showCreate.value = true
 }
@@ -294,6 +298,9 @@ async function submitCreate() {
     // quality/unattended——存量前端零感）。
     if (createForm.value.quality) payload.quality = createForm.value.quality
     if (createForm.value.unattended !== '') payload.unattended = createForm.value.unattended === 'true'
+    // 执行团队档：'' = 不传（单据不表态 → 继承项目档，项目也默认本地）；
+    // 显式 local/cluster = 单据级覆盖。
+    if (createForm.value.execution) payload.execution = createForm.value.execution
     if (createForm.value.assigneeType) {
       payload.assignee_type = createForm.value.assigneeType
       payload.assignee_id =
@@ -586,6 +593,17 @@ onMounted(refresh)
               <option value="">无</option>
               <option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</option>
             </select>
+          </div>
+          <!-- 执行团队档（看板执行团队双档）：'' = 跟随项目档（默认本地）；
+               显式选择 = 单据级覆盖（解析优先级 显式 > 项目档 > 默认本地）。 -->
+          <div class="form-group">
+            <label class="form-label">执行团队</label>
+            <select class="form-select" v-model="createForm.execution" style="max-width: 200px;" data-test="execution-select">
+              <option value="">跟随项目（默认本地）</option>
+              <option value="local">本地执行</option>
+              <option value="cluster">集群执行</option>
+            </select>
+            <p class="form-hint">本地执行 = 本机任务级独立 agent 执行（不占集群节点）；集群执行 = 按集群节点匹配派发。归属项目且不表态时继承项目档。</p>
           </div>
           <div class="form-group">
             <label class="form-label">验收标准（可选）</label>

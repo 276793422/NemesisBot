@@ -153,6 +153,13 @@ fn 漏斗二臂_发车失败收账_状态回退与评论() {
             ..Default::default()
         })
         .expect("create issue");
+    let issue = store
+        .set_issue_execution(
+            issue.id,
+            Some(nemesis_board::models::ExecutionTier::Cluster),
+            &actor(),
+        )
+        .expect("钉集群档（集群路径夹具；默认档=本地）");
 
     // 真实发车链（过五闸 + 派发行 + 状态转 in_progress）。
     crate::dispatch::dispatch_issue_core(

@@ -178,6 +178,7 @@ fn user_prompt_carries_intent_and_three_stages() {
         quality: String::new(),
         unattended: None,
         milestone: false,
+        execution: None,
         created_at: 0,
         updated_at: 0,
     };
@@ -744,6 +745,7 @@ fn user_prompt_absent_side_truncation_and_criteria() {
         quality: String::new(),
         unattended: None,
         milestone: false,
+        execution: None,
         created_at: 0,
         updated_at: 0,
     };

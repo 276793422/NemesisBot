@@ -123,6 +123,10 @@ const NU_EXHAUSTED = {
 
 const NODE_W1 = { id: 'w1', name: 'Node1', role: 'worker', online: true }
 
+// 双档夹具钉（看板执行团队双档）：集群档显式表态 + 生效投影（接收者列表
+// 随生效档切换——集群档才列 worker 节点，重拉详情须保持钉否则列表翻本地）。
+const TIER_PIN = { execution: 'cluster', effective_execution: 'cluster', execution_source: '单据显式档' }
+
 const CHILDREN = [
   { id: 11, number: 'NB-11', title: '子单A', status: 'done', priority: 1, project_id: null, parent_issue_id: 1 },
   { id: 12, number: 'NB-12', title: '子单B', status: 'blocked', priority: 2, project_id: null, parent_issue_id: 1 },
@@ -578,7 +582,8 @@ describe('IssueDetailModal 操作层', () => {
   })
 
   it('assign：worker 手输 id（trim）/ manager_self→local / 清空；失败 toast', async () => {
-    const w = await mountModal(1)
+    // 集群档钉（双档门：manager_self/worker 形态只在集群档指派区渲染）
+    const w = await mountModal(1, TIER_PIN)
     const typeSelect = () => w.findAll('select.form-select').find((s: any) => s.text().includes('worker 节点'))!
     // worker 手输分支（workerNodes 空）
     await typeSelect().setValue('worker')
@@ -607,7 +612,7 @@ describe('IssueDetailModal 操作层', () => {
     w.unmount()
 
     // 清空
-    const w2 = await mountModal(1, { assignee: 'worker', assignee_id: 'w1' })
+    const w2 = await mountModal(1, { assignee: 'worker', assignee_id: 'w1', ...TIER_PIN })
     expect(w2.text()).toContain('worker: Alice')
     await w2.findAll('button').find((b: any) => b.text() === '清空')!.trigger('click')
     await flushPromises()
@@ -618,7 +623,7 @@ describe('IssueDetailModal 操作层', () => {
   })
 
   it('assign：workerNodes 非空时用下拉选 worker（worker-id select 分支）', async () => {
-    const w = await mountModal(1, {}, {
+    const w = await mountModal(1, TIER_PIN, {
       nodes: [{ id: 'w1', name: 'Node1', role: 'worker', online: true }],
     })
     const typeSelect = () => w.findAll('select.form-select').find((s: any) => s.text().includes('worker 节点'))!
@@ -633,8 +638,38 @@ describe('IssueDetailModal 操作层', () => {
     w.unmount()
   })
 
-  it('dispatchIssue：目标 select 渲染 worker 过滤（role!=worker 不进）；成功/失败/空目标守卫', async () => {
-    const w = await mountModal(1, {}, {
+  it('assign：本地档单下拉（通用子agent/专家；manager_self 与集群节点不渲染）wire=worker+词表值', async () => {
+    // 双档纪律：本地档指派区只有本地接收者，绝不出现 manager/worker 集群形态。
+    requestMock.mockImplementation((_m: string, cmd: string) =>
+      _m === 'experts' && cmd === 'list'
+        ? Promise.resolve({ experts: [{ slug: 'cpp', name: 'C++ 专家', enabled: true }] })
+        : defaultImpl(cmd),
+    )
+    const w = mount(IssueDetailModal, { props: { issueId: 1 } })
+    await flushPromises()
+    const sel = () => w.find('[data-test="assign-local-select"]')
+    expect(sel().exists()).toBe(true)
+    expect(sel().text()).toContain('通用子agent')
+    expect(sel().text()).toContain('专家：C++ 专家')
+    expect(w.text()).not.toContain('manager（本机）') // 集群指派形态整块不渲染
+    expect(w.findAll('select').some((s: any) => s.text().includes('worker 节点'))).toBe(false)
+    // self → wire assignee_type=worker + assignee_id=self
+    await sel().setValue('self')
+    await w.findAll('button').find((b: any) => b.text() === '指派')!.trigger('click')
+    await flushPromises()
+    expect(requestMock).toHaveBeenCalledWith('board', 'issue.assign', { id: 1, assignee_type: 'worker', assignee_id: 'self' })
+    // expert: 前缀直落词表值
+    await sel().setValue('expert:cpp')
+    await w.findAll('button').find((b: any) => b.text() === '指派')!.trigger('click')
+    await flushPromises()
+    expect(requestMock).toHaveBeenCalledWith('board', 'issue.assign', { id: 1, assignee_type: 'worker', assignee_id: 'expert:cpp' })
+    w.unmount()
+  })
+
+  it('dispatchIssue：集群档目标 select 渲染 worker 过滤（role!=worker 不进）；成功/失败/空目标守卫', async () => {
+    // 双档语义（看板执行团队双档）：接收者列表随生效档切换——集群档才列
+    // worker 节点，故夹具钉集群档（单据显式档）。
+    const w = await mountModal(1, TIER_PIN, {
       nodes: [
         { id: 'w1', name: 'Node1', role: 'worker', online: true },
         { id: 'c1', name: 'Coord', role: 'coordinator', online: true },
@@ -649,7 +684,7 @@ describe('IssueDetailModal 操作层', () => {
     expect(callsFor('issue.dispatch').length).toBe(dispatched)
 
     requestMock.mockImplementation((_m: string, cmd: string) =>
-      cmd === 'issue.dispatch' ? Promise.resolve({ task_id: 'abcdefgh12345678' }) : defaultImpl(cmd, {}, {
+      cmd === 'issue.dispatch' ? Promise.resolve({ task_id: 'abcdefgh12345678' }) : defaultImpl(cmd, TIER_PIN, {
         nodes: [{ id: 'w1', name: 'Node1', role: 'worker', online: true }],
       }),
     )
@@ -661,7 +696,7 @@ describe('IssueDetailModal 操作层', () => {
     expect((sel().element as HTMLSelectElement).value).toBe('') // 派发后复位
 
     requestMock.mockImplementation((_m: string, cmd: string) =>
-      cmd === 'issue.dispatch' ? Promise.reject(new Error('net')) : defaultImpl(cmd, {}, {
+      cmd === 'issue.dispatch' ? Promise.reject(new Error('net')) : defaultImpl(cmd, TIER_PIN, {
         nodes: [{ id: 'w1', name: 'Node1', role: 'worker', online: true }],
       }),
     )
@@ -670,6 +705,71 @@ describe('IssueDetailModal 操作层', () => {
     await flushPromises()
     expect(useToast().toasts.some((t) => t.message.includes('派发失败'))).toBe(true)
     w.unmount()
+  })
+
+  it('dispatchIssue：本地档接收者列表（self + 已启用专家；停用专家/集群节点不进）+ expert: 前缀派发', async () => {
+    // 默认档 = 本地（夹具无 execution 投影）→ 列表切本地接收者。
+    // （sel 用 data-test 精确锚派发 select——指派区本地单下拉同样含
+    //   「通用子agent」文案，文本匹配会撞到 DOM 序更靠前的指派 select）
+    requestMock.mockImplementation((_m: string, cmd: string) =>
+      _m === 'experts' && cmd === 'list'
+        ? Promise.resolve({
+            experts: [
+              { slug: 'cpp', name: 'C++ 专家', enabled: true },
+              { slug: 'old', name: '停用专家', enabled: false },
+            ],
+          })
+        : defaultImpl(cmd, {}, {
+            nodes: [{ id: 'w1', name: 'Node1', role: 'worker', online: true }],
+          }),
+    )
+    const w = mount(IssueDetailModal, { props: { issueId: 1 } })
+    await flushPromises()
+    const sel = () => w.find('[data-test="dispatch-target-select"]')
+    expect(sel().exists()).toBe(true)
+    expect(sel().text()).toContain('通用子agent')
+    expect(sel().text()).toContain('专家：C++ 专家') // 已启用专家在列
+    expect(sel().text()).not.toContain('停用专家') // 停用专家不在列（派发面诚实拒绝，源头消灭）
+    expect(sel().text()).not.toContain('Node1') // 集群节点不进本地档列表
+    // expert: 前缀接收者派发（本地档任务级独立 loop 执行器入口）
+    requestMock.mockImplementation((_m: string, cmd: string) =>
+      cmd === 'issue.dispatch' ? Promise.resolve({ task_id: 'abcdefgh12345678' }) : defaultImpl(cmd),
+    )
+    await sel().setValue('expert:cpp')
+    await w.findAll('button').find((b: any) => b.text() === '派发 →')!.trigger('click')
+    await flushPromises()
+    expect(requestMock).toHaveBeenCalledWith('board', 'issue.dispatch', { id: 1, target: 'expert:cpp' })
+    w.unmount()
+  })
+
+  it('执行团队档：改档状态窗口守卫（在途只读）+ 编辑三态 + 应用落库回读', async () => {
+    // 在途（in_progress）：徽标照常展示，编辑框不渲染（executionEditable 闸）
+    const w1 = await mountModal(1, { status: 'in_progress', execution: 'cluster', effective_execution: 'cluster', execution_source: '单据显式档' })
+    expect(w1.find('[data-test="execution-badge"]').exists()).toBe(true)
+    expect(w1.find('[data-test="execution-badge"]').text()).toContain('集群执行')
+    expect(w1.find('[data-test="execution-edit-select"]').exists()).toBe(false)
+    expect(w1.text()).toContain('待办类状态（backlog/todo）才可改档')
+    w1.unmount()
+    // 待办（todo）：编辑框三态；未 dirty 时应用禁用（防误触空写）
+    const w2 = await mountModal(1, {})
+    const edit = () => w2.find('[data-test="execution-edit-select"]')
+    const applyBtn = () => w2.findAll('button').find((b: any) => b.text() === '应用')!
+    expect(edit().exists()).toBe(true)
+    expect(applyBtn().attributes('disabled')).toBeDefined()
+    await edit().setValue('cluster')
+    expect(applyBtn().attributes('disabled')).toBeUndefined()
+    // 落库：显式档写入 + 响应回读徽标切换
+    requestMock.mockImplementation((_m: string, cmd: string) =>
+      cmd === 'issue.set_execution'
+        ? Promise.resolve({ issue: makeIssue({ execution: 'cluster', effective_execution: 'cluster', execution_source: '单据显式档' }) })
+        : defaultImpl(cmd),
+    )
+    await applyBtn().trigger('click')
+    await flushPromises()
+    expect(requestMock).toHaveBeenCalledWith('board', 'issue.set_execution', { id: 1, execution: 'cluster' })
+    expect(useToast().toasts.some((t) => t.message.includes('执行团队已更新'))).toBe(true)
+    expect(w2.find('[data-test="execution-badge"]').text()).toContain('集群执行')
+    w2.unmount()
   })
 
   it('撤回在途派发（B14）：active_dispatch 行显示按钮；成功/失败', async () => {
@@ -938,7 +1038,8 @@ describe('IssueDetailModal 决策面板（needs_user）', () => {
   })
 
   it('redispatch 档：主操作=重新派发；无目标 warn；成功 toast；失败 toast', async () => {
-    useDecisionImpl({ ...NU_RETRY, suggested_action: 'redispatch' })
+    // 集群档钉（双档门：重派目标列表随生效档切换，集群节点名只在集群档在列）
+    useDecisionImpl({ ...NU_RETRY, suggested_action: 'redispatch' }, TIER_PIN)
     const w = mount(IssueDetailModal, { props: { issueId: 1 } })
     await flushPromises()
     expect(w.find('[data-test="decision-act-redispatch-main"]').exists()).toBe(true)
@@ -948,7 +1049,7 @@ describe('IssueDetailModal 决策面板（needs_user）', () => {
     expect(useToast().toasts.some((t) => t.type === 'warn' && t.message.includes('请先在下方选择重派节点'))).toBe(true)
     expect(callsFor('issue.dispatch').length).toBe(0)
 
-    useDecisionImpl({ ...NU_RETRY, suggested_action: 'redispatch' }, {}, {
+    useDecisionImpl({ ...NU_RETRY, suggested_action: 'redispatch' }, TIER_PIN, {
       'issue.dispatch': Promise.resolve({ task_id: 'task11112233' }),
     })
     await w.find('[data-test="decision-target"]').setValue('w1')
@@ -957,7 +1058,7 @@ describe('IssueDetailModal 决策面板（needs_user）', () => {
     expect(requestMock).toHaveBeenCalledWith('board', 'issue.dispatch', { id: 1, target: 'w1' })
     expect(useToast().toasts.some((t) => t.type === 'success' && t.message.includes('已重派（task task1111'))).toBe(true)
 
-    useDecisionImpl({ ...NU_RETRY, suggested_action: 'redispatch' }, {}, {
+    useDecisionImpl({ ...NU_RETRY, suggested_action: 'redispatch' }, TIER_PIN, {
       'issue.dispatch': () => Promise.reject(new Error('net')),
     })
     await w.find('[data-test="decision-target"]').setValue('w1')
@@ -981,8 +1082,9 @@ describe('IssueDetailModal 决策面板（needs_user）', () => {
   })
 
   it('重派目标单一数据源：online_nodes 在线组优先（tier 标注）；空/非 worker → 回退注册表', async () => {
+    // 集群档钉（双档门：本用例验的是集群候选源三臂——本地档候选是本地接收者）
     // 在线组（空 name 与 coordinator 被过滤）
-    const w1 = await mountModal(1, {}, {
+    const w1 = await mountModal(1, TIER_PIN, {
       decision: decision({
         needs_user: NU_RETRY,
         online_nodes: [
@@ -998,12 +1100,31 @@ describe('IssueDetailModal 决策面板（needs_user）', () => {
     w1.unmount()
 
     // 在线组被过滤清空 → 回退注册表（离线标注）
-    const w2 = await mountModal(1, {}, {
+    const w2 = await mountModal(1, TIER_PIN, {
       decision: decision({ needs_user: NU_RETRY, online_nodes: [{ name: '', role: 'worker' }, { name: 'Coord', role: 'coordinator' }] }),
       nodes: [{ id: 'w0', name: 'RegNode', role: 'worker', online: false }],
     })
     expect(w2.find('[data-test="decision-target"]').text()).toContain('RegNode（离线）')
     w2.unmount()
+  })
+
+  it('重派目标双档门：本地档候选=通用子agent/专家，集群节点名绝不出现', async () => {
+    // 默认档 = 本地 → 决策面板重派/打回下拉切本地接收者（集群在线投影不进列）。
+    const w = await mountModal(1, {}, {
+      decision: decision({
+        needs_user: NU_RETRY,
+        suggested_action: 'redispatch',
+        online_nodes: [{ name: 'NodeOn', role: 'worker', tier: 'T2' }],
+      }),
+      nodes: [{ id: 'w0', name: 'RegNode', role: 'worker', online: true }],
+    })
+    const sel = w.find('[data-test="decision-target"]')
+    expect(sel.exists()).toBe(true)
+    expect(sel.text()).toContain('通用子agent')
+    expect(sel.text()).not.toContain('NodeOn')
+    expect(sel.text()).not.toContain('RegNode')
+    expect((sel.element as HTMLSelectElement).options[0].text).toContain('选择本地接收者')
+    w.unmount()
   })
 
   it('issue.decision 拉取失败：面板诚实降级（无决策块）；空响应同样', async () => {
@@ -1072,8 +1193,10 @@ describe('IssueDetailModal 更多上下文', () => {
 // 父单/项目特化中间档：补验收标准（含 AI 起草）与打回子单
 // ---------------------------------------------------------------------------
 describe('IssueDetailModal 父单特化中间档', () => {
+  // 默认钉集群档（双档门：打回/重派目标列表随生效档切换——本组用例全走
+  // 集群节点名目标；显式传 issueOver.execution 可覆盖）。
   function useParentImpl(overrides: Record<string, any> = {}, issueOver: Record<string, unknown> = {}, decisionOver: Record<string, unknown> = {}) {
-    useDecisionImpl(NU_PARENT, issueOver, overrides, decisionOver)
+    useDecisionImpl(NU_PARENT, { ...TIER_PIN, ...issueOver }, overrides, decisionOver)
   }
 
   it('parentish：加载子单清单 + 完成度 + 子卡入口按钮（复评按钮禁用于非 in_review）', async () => {
@@ -1636,5 +1759,26 @@ describe('IssueDetailModal 杂项兜底分支', () => {
     const w3 = await mountModal(1, { assignee: 'worker', assignee_id: 'node-xyz' })
     expect(w3.text()).toContain('worker: node-xyz')
     w3.unmount()
+
+    // 本地接收者形态（双档）：self 特显 / expert: 命中专家名 / 未知 slug 回退原值
+    const mountWithExperts = async (issueOver: Record<string, unknown>) => {
+      requestMock.mockImplementation((_m: string, cmd: string) =>
+        _m === 'experts' && cmd === 'list'
+          ? Promise.resolve({ experts: [{ slug: 'cpp', name: 'C++ 专家', enabled: true }] })
+          : defaultImpl(cmd, issueOver),
+      )
+      const w = mount(IssueDetailModal, { props: { issueId: 1 } })
+      await flushPromises()
+      return w
+    }
+    const w4 = await mountWithExperts({ assignee: 'worker', assignee_id: 'self' })
+    expect(w4.text()).toContain('指派：通用子agent')
+    w4.unmount()
+    const w5 = await mountWithExperts({ assignee: 'worker', assignee_id: 'expert:cpp' })
+    expect(w5.text()).toContain('指派：专家：C++ 专家')
+    w5.unmount()
+    const w6 = await mountWithExperts({ assignee: 'worker', assignee_id: 'expert:ghost' })
+    expect(w6.text()).toContain('指派：expert:ghost')
+    w6.unmount()
   })
 })

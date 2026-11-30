@@ -26,6 +26,9 @@ impl RedispatchTargetChoice {
 }
 
 /// 换节点重派目标选择（决策逻辑集中此处；单测钉死决策表）：
+/// - **本地档短路（双档 B2）**：生效档=本地 → 决策表不进——尾派发是
+///   本地接收者词（self / expert:*）则原地 Same，否则 Same("self")；
+///   重派不越界（本地档绝不换到集群节点）。
 /// - 无历史派发 → Err（调用方诚实报错，同旧行为）。
 /// - 尾部连续同 worker 派发 <2 → 维持该 worker（同 worker，会话
 ///   上下文天然延续）。
@@ -44,6 +47,22 @@ pub(crate) fn pick_redispatch_target(
         Some(w) => w,
         None => return Err("无历史派发记录，无法确定重派目标".to_string()),
     };
+    // 双档：本地档单重派**不越界**——决策表短路，跳过集群匹配器阶梯
+    //（本地档候选集 = 本地接收者词：尾派发是本地词则原地维持，否则回
+    // 落 "self" 通用子代理；expert:* 是显式定向，历史尾跑过专家也只在
+    // 本地词形态时维持，绝不跨到集群节点）。集群档不进此臂，走既有
+    // 决策表不变。
+    let is_local_tier = deps
+        .store
+        .effective_execution(issue)
+        .map(|(t, _)| t == nemesis_board::models::ExecutionTier::Local)
+        .unwrap_or(false);
+    if is_local_tier {
+        if nemesis_workflow_core::dispatch::parse_local_receiver(&last).is_some() {
+            return Ok(RedispatchTargetChoice::Same(last));
+        }
+        return Ok(RedispatchTargetChoice::Same("self".to_string()));
+    }
     let consecutive = dispatches
         .iter()
         .rev()

@@ -80,8 +80,8 @@ pub(super) async fn issue_dispatch(
     Ok(Some(out))
 }
 
-/// 派发经验注入的检索（.5）：本体在 core dispatch（③-c-1；web 编排体
-/// ③-c-2 随迁 core 后，web 侧不再有调用点——直接用 core 路径）。
+// 派发经验注入的检索（.5）：本体在 core dispatch（③-c-1；web 编排体
+// ③-c-2 随迁 core 后，web 侧不再有调用点——直接用 core 路径）。
 
 // /：基线下发（看板项目档案 goal 合并批）
 //

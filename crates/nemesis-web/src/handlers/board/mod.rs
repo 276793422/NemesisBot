@@ -21,7 +21,8 @@ use nemesis_board::BoardStore;
 use nemesis_board::PARK_NOTICE_MARK;
 use nemesis_board::assignment::{Actor, AssignmentType};
 use nemesis_board::models::{
-    CommentType, IssueFilter, IssuePatch, IssueStatus, NewComment, NewIssue, ProjectPatch,
+    CommentType, ExecutionTier, IssueFilter, IssuePatch, IssueStatus, NewComment, NewIssue,
+    ProjectPatch,
 };
 // sync/cascade 系函数使用（batch-3 SAN-06/08）。B1.5 起 sync_parent_status/
 // sync_one_parent 解除 cfg（零 cfg 纪律：回灌接缝消费），导入随行解闸。
@@ -78,6 +79,24 @@ fn parse_status(data: &serde_json::Value) -> Result<IssueStatus, String> {
     IssueStatus::from_str(&s).ok_or_else(|| format!("未知 status: {s}"))
 }
 
+/// 解析可选 execution 字段（看板执行团队双档；issue/project 两族命令共用）：
+/// 缺键/显式 null = `None`（「未表态/清除覆盖，继承项目档」语义）；字符串值
+/// 走 [`ExecutionTier::from_str`] 词表校验，未知值 loud 拒绝（不静默纠偏，
+/// 对齐 parse_status/parse_assignee 口径）；非字符串非 null 类型同样拒绝。
+fn parse_execution_opt(data: &serde_json::Value) -> Result<Option<ExecutionTier>, String> {
+    match data.get("execution") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or("execution 需要 \"local\"|\"cluster\" 字符串（或 null = 继承项目档）")?;
+            ExecutionTier::from_str(s)
+                .map(Some)
+                .ok_or_else(|| format!("未知 execution 档位: {s}（合法值：local/cluster）"))
+        }
+    }
+}
+
 /// 附件文件名消毒：取路径最后一段（防目录穿越），拒空/`.`/`..`/控制字符/
 /// 超长。只保留基本名，原始名存 attachment.filename 供展示。
 fn sanitize_filename(name: &str) -> Result<String, String> {
@@ -108,6 +127,7 @@ impl ModuleHandler for BoardHandler {
             "issue.timeline",
             "issue.create",
             "issue.update",
+            "issue.set_execution",
             "issue.assign",
             "issue.status",
             "issue.move",
@@ -139,6 +159,7 @@ impl ModuleHandler for BoardHandler {
             "project.resume",
             "project.create",
             "project.update",
+            "project.set_execution",
             "project.open_dir",
             "attachment.add",
             "attachment.get",
@@ -260,6 +281,12 @@ impl ModuleHandler for BoardHandler {
                         obj.insert(
                             "stage".to_string(),
                             serde_json::json!(issue_stage(&store, issue)?),
+                        );
+                        // 执行团队生效档投影（看板执行团队双档）：列表行不走
+                        // issue_to_view 全量序列化——与详情/派发结果共用同一
+                        // 注入面（漏接 = 看板徽标在 UI 全灭，真机 UAT 实证）。
+                        nemesis_workflow_core::dispatch::inject_execution_projection(
+                            obj, &store, issue,
                         );
                         // 强信号：停车等裁决（✋ 待你决策徽标数据源）。
                         if let Some(nu) = needs_user_projection(&handoffs, issue) {
@@ -448,7 +475,15 @@ impl ModuleHandler for BoardHandler {
             }
             "issue.create" => {
                 let data = data.ok_or("missing data")?;
-                let issue = store.create_issue(build_new_issue(&data, actor.clone())?)?;
+                // 执行团队档（看板执行团队双档）：可选入参建单即声明——
+                // 缺键/显式 null = 未表态继承项目档（子单继承零拷贝）。
+                // 非法值在建单前拒绝（零副作用）；合法值走收口单点 setter
+                // （新建单恒 backlog/todo，窗口闸必过）。
+                let execution = parse_execution_opt(&data)?;
+                let mut issue = store.create_issue(build_new_issue(&data, actor.clone())?)?;
+                if let Some(tier) = execution {
+                    issue = store.set_issue_execution(issue.id, Some(tier), &actor)?;
+                }
                 let mut out =
                     serde_json::json!({ "created": true, "issue": issue_to_view(&store, &issue)? });
                 // 件①：建单警示——验收标准含 `[CHECK] re:` 锚点时提醒
@@ -495,6 +530,21 @@ impl ModuleHandler for BoardHandler {
                 let issue = store.update_issue(id, &patch, &actor)?;
                 Ok(Some(
                     serde_json::json!({ "updated": true, "issue": issue_to_view(&store, &issue)? }),
+                ))
+            }
+            // 执行团队改档（看板执行团队双档）：`execution` 缺键/显式 null =
+            // 清除显式覆盖回继承项目档；窗口闸（仅 backlog/todo 可改，在途
+            // 必拦）在 store 收口单点执行——此处不做重复判定。
+            "issue.set_execution" => {
+                let data = data.ok_or("missing data")?;
+                let id = data
+                    .get("id")
+                    .and_then(|v| v.as_i64())
+                    .ok_or("missing field: id")?;
+                let tier = parse_execution_opt(&data)?;
+                let issue = store.set_issue_execution(id, tier, &actor)?;
+                Ok(Some(
+                    serde_json::json!({ "changed": true, "issue": issue_to_view(&store, &issue)? }),
                 ))
             }
             "issue.assign" => {
@@ -1049,6 +1099,10 @@ impl ModuleHandler for BoardHandler {
                 // + `ensure_scaffold`（绑定不可变，此后无修改入口）。
                 let workspace = require_workspace(ctx)?;
                 let name = get_str(&data, "name")?;
+                // 执行团队档（看板执行团队双档）：可选入参；非法值在建项目
+                // 前拒绝（零副作用——脚手架/库行都不产生）；缺键/显式 null =
+                // 默认本地档（列 DEFAULT 落地，无需 setter 补写）。
+                let execution = parse_execution_opt(&data)?;
                 // 同名预检（用户实测）：项目名有 UNIQUE 约束，
                 // 重名此前透传裸 `UNIQUE constraint failed: project.name`
                 // 用户看不懂也无处查。中文提示 + 现状指引；UNIQUE 约束
@@ -1091,6 +1145,12 @@ impl ModuleHandler for BoardHandler {
                 )?;
                 // manifest 回填真实 project_id（脚手架先建，id 后生成）。
                 nemesis_board::sync_project_manifest(&store, project.id);
+                // 执行团队档非默认（集群档）时补写——走收口单点 setter。
+                let project = if let Some(tier) = execution {
+                    store.set_project_execution(project.id, tier)?
+                } else {
+                    project
+                };
                 let mut out = serde_json::json!({
                     "created": true,
                     "project": project,
@@ -1174,6 +1234,23 @@ impl ModuleHandler for BoardHandler {
                 }
                 Ok(Some(
                     serde_json::json!({ "updated": true, "project": project }),
+                ))
+            }
+            // 执行团队改档（看板执行团队双档）：项目档必填（local|cluster，
+            // 无「清除」语义——项目档是继承链终点，不是可置 NULL 的覆盖）。
+            // 辖下未显式表态子单动态继承即时生效；无窗口闸（项目档不是单据
+            // 状态，在途子单已发派发不受影响）。
+            "project.set_execution" => {
+                let data = data.ok_or("missing data")?;
+                let id = data
+                    .get("id")
+                    .and_then(|v| v.as_i64())
+                    .ok_or("missing field: id")?;
+                let tier = parse_execution_opt(&data)?
+                    .ok_or("missing/invalid field: execution（需要 \"local\"|\"cluster\"）")?;
+                let project = store.set_project_execution(id, tier)?;
+                Ok(Some(
+                    serde_json::json!({ "changed": true, "project": project }),
                 ))
             }
             // 看板项目档案：打开档案目录。只放行 board 项目注册表
@@ -1438,10 +1515,18 @@ impl ModuleHandler for BoardHandler {
                         .into_iter()
                         .filter(|i| i.parent_issue_id.is_none())
                         .collect();
-                    if tops.is_empty() {
-                        return Err(format!("项目 {} 无顶层父单，无法复评", project.name));
+                    // 修复2：资格判定只看实单（伞单/容器单不挡复评，与
+                    // project_completion_eligible 同口径）；留痕评论循环
+                    // 仍覆盖全部顶层（伞单是项目入口）。
+                    let real_tops: Vec<&nemesis_board::Issue> =
+                        tops.iter().filter(|i| !is_umbrella_issue(i)).collect();
+                    if real_tops.is_empty() {
+                        return Err(format!(
+                            "项目 {} 无顶层实单（仅伞单/容器单），无法复评",
+                            project.name
+                        ));
                     }
-                    if let Some(p) = tops.iter().find(|p| p.status != IssueStatus::Done) {
+                    if let Some(p) = real_tops.iter().find(|p| p.status != IssueStatus::Done) {
                         return Err(format!(
                             "项目 {} 存在非 done 顶层父单（{}={}），先收口父单再复评项目",
                             project.name,

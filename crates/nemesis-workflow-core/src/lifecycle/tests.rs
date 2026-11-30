@@ -58,6 +58,13 @@ fn parent_with_planner_child(
             ..Default::default()
         })
         .expect("create parent");
+    let parent = store
+        .set_issue_execution(
+            parent.id,
+            Some(nemesis_board::models::ExecutionTier::Cluster),
+            &actor(),
+        )
+        .expect("钉集群档（父单）");
     let child = store
         .create_issue(NewIssue {
             title: format!("{tag}子单"),
@@ -70,6 +77,13 @@ fn parent_with_planner_child(
             ..Default::default()
         })
         .expect("create child");
+    let child = store
+        .set_issue_execution(
+            child.id,
+            Some(nemesis_board::models::ExecutionTier::Cluster),
+            &actor(),
+        )
+        .expect("钉集群档（子单）");
     (parent, child)
 }
 
@@ -301,6 +315,71 @@ fn 触发源矩阵_停车去重候选到波派发父单联动() {
         IssueStatus::InProgress,
         "父单应从 Blocked 联动恢复 in_progress"
     );
+}
+
+#[test]
+fn 停车评论_后端闸补救指引() {
+    // 修复6：required_backend 非空（= vm 类闸值；process 已在 parse/confirm
+    // 归一为空串）时 ⏸ 停车评论附补救指引（node.update_identity 热宣告 +
+    // announce 周期自动重试）；无闸单不带指引段。
+    let store = open_store("lifecycle-backend-hint");
+    let parent = store
+        .create_issue(NewIssue {
+            title: "指引父单".to_string(),
+            ..Default::default()
+        })
+        .expect("create parent");
+    let parent = store
+        .set_issue_execution(
+            parent.id,
+            Some(nemesis_board::models::ExecutionTier::Cluster),
+            &actor(),
+        )
+        .expect("钉集群档（父单）");
+    let child = store
+        .create_issue(NewIssue {
+            title: "指引子单".to_string(),
+            parent_issue_id: Some(parent.id),
+            origin: Some(nemesis_board::TaskOrigin {
+                origin_type: "planner".into(),
+                origin_id: "b35".into(),
+                origin_meta: Default::default(),
+            }),
+            required_backend: Some("vm".into()),
+            ..Default::default()
+        })
+        .expect("create child");
+    let child = store
+        .set_issue_execution(
+            child.id,
+            Some(nemesis_board::models::ExecutionTier::Cluster),
+            &actor(),
+        )
+        .expect("钉集群档（子单）");
+
+    // 零候选停车 → ⏸ 评论附后端闸补救指引。
+    let r =
+        sweep_parked_dispatches_core(None, &store, &[], &noop_backend_of, false, &actor(), true);
+    assert_eq!(r, (1, 0, 0), "零候选应停车：{r:?}");
+    let comments = store.list_comments(child.id).expect("comments");
+    assert_eq!(comments.len(), 1, "应落一条 ⏸ 停车评论");
+    let c = &comments[0].content;
+    assert!(c.contains("若为后端闸"), "应附补救指引段：{c}");
+    assert!(c.contains("node.update_identity"), "应点名热宣告入口：{c}");
+    assert!(
+        c.contains("\"runtime_backend\":\"vm\""),
+        "指引宣告值=需求值：{c}"
+    );
+    assert!(c.contains("自动重试"), "应写明自动重试：{c}");
+
+    // 对照：无闸单（required_backend 空）的停车评论不含指引段。
+    let store2 = open_store("lifecycle-no-hint");
+    let (_p, child2) = parent_with_planner_child(&store2, "无指引");
+    let r =
+        sweep_parked_dispatches_core(None, &store2, &[], &noop_backend_of, false, &actor(), true);
+    assert_eq!(r, (1, 0, 0), "零候选应停车：{r:?}");
+    let c2 = &store2.list_comments(child2.id).expect("comments")[0].content;
+    assert!(!c2.contains("若为后端闸"), "无闸单不得带后端闸指引：{c2}");
 }
 
 // ---------------------------------------------------------------------------

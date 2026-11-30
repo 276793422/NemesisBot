@@ -62,6 +62,28 @@ fn parse_mixed_lines_split_anchors_and_semantic() {
 }
 
 #[test]
+fn inline_check_marker_is_rejected_not_silently_swallowed() {
+    // 混源 UAT 实证（G6）：散文行内嵌 [CHECK] 此前静默吞成语义项——机械
+    // 核验闸无声失效，假 PASS 放行。升 rejected（告警评论通道）+ 仍回落
+    // 语义项（不惩罚，只诚实）。
+    let ac = "Delivery file exists. [CHECK] re:TOOL_DRIVE_DONE";
+    let (anchors, semantic, rejected) = parse_anchors(ac);
+    assert!(anchors.is_empty(), "行内嵌标记不得产出锚点: {anchors:?}");
+    assert_eq!(semantic.len(), 1, "仍回落语义项: {semantic:?}");
+    assert_eq!(rejected.len(), 1, "行内嵌标记必须进告警记录: {rejected:?}");
+    assert!(
+        rejected[0].reason.contains("未在行首"),
+        "{}",
+        rejected[0].reason
+    );
+    // 行首锚点不受影响（负例）：合法行零告警。
+    let ac_ok = "Delivery file exists.\n[CHECK] re:TOOL_DRIVE_DONE";
+    let (anchors_ok, _, rejected_ok) = parse_anchors(ac_ok);
+    assert_eq!(anchors_ok.len(), 1);
+    assert!(rejected_ok.is_empty(), "合法锚点不得误报: {rejected_ok:?}");
+}
+
+#[test]
 fn parse_unparseable_check_lines_fall_back_to_semantic() {
     // 坏行不拒绝：空谓词 / 未知谓词 / 空正则 / 非法正则 / 裸 [CHECK]。
     let ac = "\

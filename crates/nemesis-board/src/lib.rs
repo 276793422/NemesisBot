@@ -90,11 +90,11 @@ pub use git_repo::{
 pub use matcher::{MatchInput, PeerCandidate, RelaxDepth, pick_relaxed, rank_peers};
 pub use models::{
     ActivityLog, Attachment, Autopilot, AutopilotPatch, BoardAsset, Channel, ChannelMember,
-    ChannelMessage, Comment, CommentType, Issue, IssueFilter, IssuePatch, IssueStatus, NewAsset,
-    NewAutopilot, NewChannel, NewChannelMessage, NewComment, NewIssue, NewNotification,
-    NewTouchpoint, Notification, PlaytestPendingRow, Project, ProjectPatch, SelfcheckPendingRow,
-    TaskOrigin, Touchpoint, TouchpointKind, TouchpointStatus, channel_message_type,
-    notification_kind,
+    ChannelMessage, Comment, CommentType, ExecutionTier, Issue, IssueFilter, IssuePatch,
+    IssueStatus, NewAsset, NewAutopilot, NewChannel, NewChannelMessage, NewComment, NewIssue,
+    NewNotification, NewTouchpoint, Notification, PlaytestPendingRow, Project, ProjectPatch,
+    SelfcheckPendingRow, TaskOrigin, Touchpoint, TouchpointKind, TouchpointStatus,
+    channel_message_type, notification_kind,
 };
 pub use node_perf::{
     MIN_WORKER_SAMPLES, WORKER_SAMPLE_CAP, WorkerDurationSample, normalize_category,

@@ -97,6 +97,7 @@ fn test_issue_serde_roundtrip() {
         quality: "experience".into(),
         unattended: Some(false),
         milestone: true,
+        execution: Some(ExecutionTier::Cluster),
         created_at: 1_756_000_000,
         updated_at: 1_756_500_000,
     };
@@ -106,6 +107,9 @@ fn test_issue_serde_roundtrip() {
     assert_eq!(back.status, IssueStatus::InProgress);
     assert_eq!(back.origin.as_ref().unwrap().origin_type, "autopilot");
     assert!(back.milestone);
+    // 执行团队档序列化保真（v29）：snake_case + round-trip。
+    assert_eq!(back.execution, Some(ExecutionTier::Cluster));
+    assert!(json.contains("\"execution\":\"cluster\""));
 }
 
 // is_experience_quality：trim + 大小写不敏感（读取宽容 = quality 字段
@@ -141,6 +145,7 @@ fn is_experience_quality_trim_and_case_insensitive() {
             quality: quality.to_string(),
             unattended: None,
             milestone: false,
+            execution: None,
             created_at: 0,
             updated_at: 0,
         }
@@ -152,6 +157,72 @@ fn is_experience_quality_trim_and_case_insensitive() {
     assert!(!mk("").is_experience_quality(), "空串 = 标准档");
     assert!(!mk("standard").is_experience_quality());
     assert!(!mk("experiences").is_experience_quality());
+}
+
+// ---------------------------------------------------------------------------
+// ExecutionTier（看板执行团队双档，v29）：词表 / 解析 / 生效档位单一真相源。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_execution_tier_serde_snake_case() {
+    assert_eq!(
+        serde_json::to_string(&ExecutionTier::Local).unwrap(),
+        "\"local\""
+    );
+    assert_eq!(
+        serde_json::to_string(&ExecutionTier::Cluster).unwrap(),
+        "\"cluster\""
+    );
+    let de: ExecutionTier = serde_json::from_str("\"cluster\"").unwrap();
+    assert_eq!(de, ExecutionTier::Cluster);
+}
+
+#[test]
+fn test_execution_tier_str_roundtrip() {
+    for t in [ExecutionTier::Local, ExecutionTier::Cluster] {
+        assert_eq!(ExecutionTier::from_str(t.as_str()), Some(t));
+        // 前后空白宽容（trim）；大小写**不折叠**（词表精确匹配，同
+        // IssueStatus::from_str 口径——大写按未知值落 None）。
+        assert_eq!(
+            ExecutionTier::from_str(&format!(" {} ", t.as_str())),
+            Some(t)
+        );
+        assert_eq!(
+            ExecutionTier::from_str(&t.as_str().to_uppercase()),
+            None,
+            "大小写不折叠：大写按未知值处理"
+        );
+    }
+    // 未知值 = None（读路径宽容落默认的依据；写路径 loud 拒绝的依据）。
+    assert_eq!(ExecutionTier::from_str(""), None);
+    assert_eq!(ExecutionTier::from_str("hybrid"), None);
+    assert_eq!(ExecutionTier::from_str("manager_self"), None);
+    assert_eq!(ExecutionTier::from_str("本地"), None);
+}
+
+#[test]
+fn test_execution_tier_default_and_resolve() {
+    // 默认 = 本地档（拍板：不存在第三档；Project.execution #[serde(default)] 的依据）。
+    assert_eq!(ExecutionTier::default(), ExecutionTier::Local);
+    assert_eq!(ExecutionTier::DEFAULT, ExecutionTier::Local);
+    // 生效档位解析（单一真相源）：单据显式 > 项目档。
+    assert_eq!(
+        ExecutionTier::resolve(Some(ExecutionTier::Local), ExecutionTier::Cluster),
+        ExecutionTier::Local
+    );
+    assert_eq!(
+        ExecutionTier::resolve(Some(ExecutionTier::Cluster), ExecutionTier::Local),
+        ExecutionTier::Cluster
+    );
+    // 未表态 = 跟随项目档（动态继承）。
+    assert_eq!(
+        ExecutionTier::resolve(None, ExecutionTier::Cluster),
+        ExecutionTier::Cluster
+    );
+    assert_eq!(
+        ExecutionTier::resolve(None, ExecutionTier::Local),
+        ExecutionTier::Local
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -307,6 +307,20 @@ pub fn parse_anchors(
                 }
             }
         } else if !trimmed.is_empty() {
+            // 行内嵌 [CHECK] 升 rejected（混源 UAT 实证）：解析器只认行首
+            // 标记，散文行内嵌 `[CHECK] re:…` 此前被静默吞成语义项——机械
+            // 核验闸无声失效，语义评审放行假 PASS（真机：AC 手编把锚点并
+            // 进散文行 → 锚点零解析 → 文件未落盘的单子照常 done）。与
+            // join_project_review_ac 的【label】行首根修同族：行首是解析
+            // 契约，含标记但未行首的行升 rejected 走既有告警评论通道
+            // （诚实可见），不再无声。散文里提到 [CHECK] 字样的行也会
+            // 告警——宁可多一句提醒，不可静默关门。
+            if trimmed.contains(ANCHOR_PREFIX) {
+                rejected.push(RejectedAnchor {
+                    raw: trimmed.to_string(),
+                    reason: "[CHECK] 标记未在行首（行内嵌不构成锚点），机械核验未生效——把该条挪为独立行（[CHECK] 顶格）即可启用".to_string(),
+                });
+            }
             semantic.push(line.to_string());
         }
     }

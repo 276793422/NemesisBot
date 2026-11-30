@@ -780,3 +780,63 @@ pub(super) fn try_parent_remediation(
         dispatched,
     }))
 }
+
+/// 本地交付落定（双档混源基线接续，G4 根修）：本地档单 AutoAccept 时，
+/// 交付改动仍以脏工作树形态留在项目目录（本地捕获 = 就地 diff + patch
+/// 留底，无 commit——用户项目目录零副作用语义）。同项目下一个集群单派发
+/// 时基线导出 = HEAD 树（push_dispatch_baseline → export_head_tree），
+/// 脏改动缺席 = worker 基于陈旧基线开工 → 交付时同文件编辑触发可避免的
+/// 三方冲突。此处把工作集落一笔 commit（语义与集群合并前 pre-merge
+/// commit_worktree 同源：「工作集落定」），此后基线导出自然包含本地工作。
+/// 集群单 AutoAccept 时工作树已被合并同步（干净）→ 同一钩子天然 no-op，
+/// 无需分档判断。非 git 项目目录 = 静默返回（交付捕获本就缺席，与
+/// pin_local_baseline 同裁决，不重复出卡）。best-effort：失败 warn + 评论
+/// 注记，不阻塞验收——最坏退化为旧行为（基线陈旧），兜底网是集群合并前的
+/// pre-merge commit_worktree。
+pub(crate) fn settle_local_delivery_worktree(
+    deps: &BoardReviewDeps,
+    issue: &nemesis_board::models::Issue,
+    task_id: Option<&str>,
+) {
+    let Some(project_id) = issue.project_id else {
+        return;
+    };
+    let Ok(project) = deps.store.get_project(project_id) else {
+        return;
+    };
+    let Some(dir) = project.directory.as_ref() else {
+        return; // 存量项目无目录：不参与档案管线，同无需落定
+    };
+    let root = std::path::PathBuf::from(dir);
+    if !root.join(".git").is_dir() {
+        return;
+    }
+    let task = task_id.unwrap_or("-");
+    match nemesis_board::git_repo::commit_worktree(
+        &root,
+        &format!("本地交付落定（{} / task {task}）", issue.number),
+    ) {
+        Ok(Some(commit)) => {
+            info!(
+                "[BoardReview] issue {} 本地交付工作集已落定（{}：{commit}）",
+                issue.number,
+                root.display()
+            );
+        }
+        Ok(None) => {} // 工作树干净（集群单合并后形态）= no-op
+        Err(e) => {
+            warn!(
+                "[BoardReview] issue {} 本地交付工作集落定失败：{e}（不阻塞验收；后续集群单合并前 pre-merge 落定为兜底网）",
+                issue.number
+            );
+            let _ = post_review_comment(
+                deps.store.as_ref(),
+                issue.id,
+                deps.identity.node_id(),
+                &format!(
+                    "⚠ 本地交付工作集落定失败（{e}）：项目目录改动未进项目仓库历史，同项目后续集群单的基线将不含本次改动（合并前工作集落定兜底，同文件编辑可能冲突），建议人工 git 提交后继续。"
+                ),
+            );
+        }
+    }
+}

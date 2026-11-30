@@ -15,12 +15,12 @@ use crate::assignment::{Actor, AssignmentType};
 use crate::db;
 use crate::models::{
     ActivityLog, Attachment, Autopilot, AutopilotPatch, BoardAsset, Channel, ChannelMember,
-    ChannelMessage, Comment, CommentType, DispatchRecord, Issue, IssueFilter, IssuePatch,
-    IssueStatus, LedgerEntry, NewAsset, NewAutopilot, NewChannel, NewChannelMessage, NewComment,
-    NewIssue, NewNotification, NewTeamMemory, NewTouchpoint, Notification, PlaytestPendingRow,
-    PostedMessage, Project, ProjectPatch, SelfcheckPendingRow, Subscriber, TeamMemoryEntry,
-    Touchpoint, TouchpointStatus, channel_message_type, dispatch_state, notification_kind,
-    thread_kind,
+    ChannelMessage, Comment, CommentType, DispatchRecord, ExecutionTier, Issue, IssueFilter,
+    IssuePatch, IssueStatus, LedgerEntry, NewAsset, NewAutopilot, NewChannel, NewChannelMessage,
+    NewComment, NewIssue, NewNotification, NewTeamMemory, NewTouchpoint, Notification,
+    PlaytestPendingRow, PostedMessage, Project, ProjectPatch, SelfcheckPendingRow, Subscriber,
+    TeamMemoryEntry, Touchpoint, TouchpointStatus, channel_message_type, dispatch_state,
+    notification_kind, thread_kind,
 };
 
 /// Thread-safe SQLite board store.
@@ -710,6 +710,63 @@ impl BoardStore {
                 now,
             )?;
         }
+        tx.commit().map_err(|e| e.to_string())?;
+        drop(conn); // 释放锁再 get_issue（防持锁重入死锁）
+        self.get_issue(id)
+    }
+
+    /// 改单据执行团队档（看板执行团队双档；写入收口单点——WSAPI/CLI 全走
+    /// 这里，`IssuePatch` 刻意不含该字段）。`None` = 清除显式覆盖回「继承
+    /// 项目档」。
+    ///
+    /// **改档窗口闸**（2026-11-29 拍板 #2）：只有 backlog / todo（待办类）
+    /// 可改——in_progress / in_review 拒绝（在途必拦：档位变更会改变补派/
+    /// 重派语义，不许执行中途换队）；done / cancelled 终态不可改，reopen
+    /// 回 backlog 自然解锁；blocked 同拒（从严，放开需专项裁定）。
+    /// 幂等：档位无变化不写库不动 updated_at。
+    pub fn set_issue_execution(
+        &self,
+        id: i64,
+        tier: Option<ExecutionTier>,
+        actor: &Actor,
+    ) -> Result<Issue, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let old: Issue = tx
+            .query_row(
+                "SELECT * FROM issue WHERE id = ?1",
+                params![id],
+                row_to_issue,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("issue {id} not found"))?;
+        if !matches!(old.status, IssueStatus::Backlog | IssueStatus::Todo) {
+            return Err(format!(
+                "执行团队只能在待办类状态（backlog/todo）修改，当前 {}：在途必拦，终态请先 reopen",
+                old.status
+            ));
+        }
+        if old.execution == tier {
+            return Ok(old);
+        }
+        let now = Self::now();
+        tx.execute(
+            "UPDATE issue SET execution = ?1, updated_at = ?2 WHERE id = ?3",
+            params![tier.map(|t| t.as_str()), now, id],
+        )
+        .map_err(|e| e.to_string())?;
+        // 活动留痕带旧→新值（审计可见性；None 显示为 inherit=继承项目档）。
+        let old_s = old.execution.map(|t| t.as_str()).unwrap_or("inherit");
+        let new_s = tier.map(|t| t.as_str()).unwrap_or("inherit");
+        insert_activity(
+            &tx,
+            id,
+            actor,
+            "execution_changed",
+            Some(&format!("{old_s} → {new_s}")),
+            now,
+        )?;
         tx.commit().map_err(|e| e.to_string())?;
         drop(conn); // 释放锁再 get_issue（防持锁重入死锁）
         self.get_issue(id)
@@ -2273,6 +2330,43 @@ impl BoardStore {
         .map_err(|e| format!("set_project_unattended: {e}"))?;
         drop(conn);
         self.get_project(id)
+    }
+
+    /// 改项目执行团队档（看板执行团队双档；写入收口单点——`ProjectPatch`
+    /// 刻意不含，对齐 [`BoardStore::set_project_unattended`] 先例）。
+    /// 无窗口闸：项目档不是单据状态，在途子单的已发派发不受影响，改档只
+    /// 决定此后派发/补派/重派路径上**未显式表态子单**的生效档位（动态
+    /// 继承即时生效）。
+    pub fn set_project_execution(&self, id: i64, tier: ExecutionTier) -> Result<Project, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE project SET execution = ?1 WHERE id = ?2",
+            params![tier.as_str(), id],
+        )
+        .map_err(|e| format!("set_project_execution: {e}"))?;
+        drop(conn);
+        self.get_project(id)
+    }
+
+    /// 生效执行档**单一解析点**（看板执行团队双档；2026-11-29 拍板 #1）：
+    /// 单据显式档 > 项目档 > 默认本地（`ExecutionTier::resolve` 同序）。
+    /// 返回 (生效档, 来源注记)——来源供档位冲突报错文案指路（显式档去单据
+    /// 改、项目档去项目改、默认档无动作面）。项目行缺席（project_id 在但
+    /// 行被删）= Err 上抛（数据不一致诚实报，不静默落默认档）。
+    pub fn effective_execution(
+        &self,
+        issue: &Issue,
+    ) -> Result<(ExecutionTier, &'static str), String> {
+        if let Some(t) = issue.execution {
+            return Ok((t, "单据显式档"));
+        }
+        match issue.project_id {
+            Some(pid) => {
+                let project = self.get_project(pid)?;
+                Ok((project.execution, "项目档"))
+            }
+            None => Ok((ExecutionTier::DEFAULT, "默认档（无项目归属）")),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -5054,6 +5148,11 @@ fn row_to_issue(row: &rusqlite::Row<'_>) -> rusqlite::Result<Issue> {
             .to_string(),
         unattended: row.get::<_, Option<i64>>("unattended")?.map(|v| v != 0),
         milestone: row.get::<_, i64>("milestone")? != 0,
+        // 执行团队档覆盖（v29 列）：NULL/未知值宽容为 None = 未表态（继承
+        // 项目档）；合法值只有 local/cluster（写路径已 loud 校验）。
+        execution: row
+            .get::<_, Option<String>>("execution")?
+            .and_then(|s| ExecutionTier::from_str(&s)),
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -5155,6 +5254,12 @@ fn row_to_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
             Default::default()
         }),
         unattended: row.get::<_, Option<i64>>("unattended")?.map(|v| v != 0),
+        // 执行团队档（v29 列）：NULL/''/未知值宽容落默认本地档（读不炸，
+        // 写路径 loud 校验保证库里只会有合法值；脏数据是手工改库信号）。
+        execution: row
+            .get::<_, Option<String>>("execution")?
+            .and_then(|s| ExecutionTier::from_str(&s))
+            .unwrap_or(ExecutionTier::Local),
         created_at: row.get("created_at")?,
     })
 }

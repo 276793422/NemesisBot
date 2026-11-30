@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 use std::path::Path;
 
-const SCHEMA_VERSION: i32 = 28;
+const SCHEMA_VERSION: i32 = 29;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS board_meta (
@@ -513,6 +513,17 @@ ALTER TABLE project ADD COLUMN unattended INTEGER;
 const SCHEMA_V27: &str = r#"
 ALTER TABLE issue ADD COLUMN milestone INTEGER NOT NULL DEFAULT 0;
 "#;
+
+/// v29（看板执行团队双档）：执行团队档列——`project.execution`（项目档，
+/// NOT NULL DEFAULT 'local'，存量项目 ALTER 落默认本地档）+ `issue.execution`
+/// （单据覆盖，NULL = 未表态 → 动态继承项目档）。只有 local/cluster 两档，
+/// 默认本地是拍板语义（存量集群部署行为翻转已在计划 §六 声明）；planner
+/// 拆解/autopilot/依赖波建的子单不落显式值 = 继承零拷贝。读取宽容（未知值
+/// 按默认），写路径 loud 校验（models::ExecutionTier::from_str）。
+const SCHEMA_V29: &str = r#"
+ALTER TABLE project ADD COLUMN execution TEXT NOT NULL DEFAULT 'local';
+ALTER TABLE issue ADD COLUMN execution TEXT;
+"#;
 /// migrate_step + 成功日志 `[BoardStore] {note}`，门面按序跳过已应用步）。
 const fn mig(
     version: i32,
@@ -650,6 +661,11 @@ static BOARD_MIGRATIONS: &[nemesis_utils::sqlite_preflight::Migration] = &[
         28,
         SCHEMA_V28,
         "Database migrated to v28 (human touchpoints P3b: playtest_pending 机器行为闸路由层)",
+    ),
+    mig(
+        29,
+        SCHEMA_V29,
+        "Database migrated to v29 (execution team tier: project.execution + issue.execution)",
     ),
 ];
 

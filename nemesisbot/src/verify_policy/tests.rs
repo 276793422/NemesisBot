@@ -261,7 +261,15 @@ fn verify_current_exe_unsigned_test_binary_is_no_signature() {
 /// ① warn（锚存在 → 真跑自验，未签名测试 exe → 非 Valid，不 exit）；
 /// ② off（跳过验签；快照保持首响——set 失败静默是设计语义）。
 /// 无锚构建形态：warn 降级 off（outcome=None），两形态都不得 exit。
-#[cfg(all(windows, feature = "verify"))] // Windows-form CLI test (Linux nightly: excluded, sweep)
+/// 锁定形态（verify-enforce-lock）排除：resolve_mode 恒 locked+enforce，
+/// 无锚未签名测试 exe 下任何进程内调用 = exit(86) 炸掉单进程套件
+/// （CI nextest 每 test 独立进程踩不到；本测断言的 warn/off 语义在锁定
+/// 形态也不存在）——锁定形态拒启行为由 w5 子进程测试覆盖。
+#[cfg(all(
+    windows, // Windows-form CLI test (Linux nightly: excluded, sweep)
+    feature = "verify",
+    not(feature = "verify-enforce-lock")
+))]
 #[test]
 fn self_check_snapshots_first_call_and_never_exits() {
     with_isolated_home(|home| {

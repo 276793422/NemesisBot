@@ -73,11 +73,16 @@ fn fm_manual() -> String {
 /// 专家工作纪律围栏（dispatch 时系统前置注入，不落 EXPERT.md）：行为契约
 /// 是系统内容，与专家人格分离——专家页编辑/落盘的始终是纯人格内容，
 /// 围栏升级无需重雇，超市雇佣与手动创建的专家一视同仁被罩住。
+/// 交付纪律段（2026-11-30 修复 7）：四场景真机 4× UNSURE 同根——专家交付
+/// 只报「全绿」不带命令输出，评审侧「自报≠独立证据」恒判 UNSURE 转人工。
+/// 纪律进围栏 = board 本地派发（local_dispatch）与 spawn 委派两条专家腿
+/// 的唯一共同必经点，一处追加两腿同罩。
 const EXPERT_FENCE: &str = "\
 ## 专家工作纪律（系统注入，非人格内容）
 - 你是被主 Agent 委派的独立专家子代理，专注完成委派的专业任务。
 - 只在委派范围内工作，不越界改动无关内容。
 - 完成后给出结论性汇报：做了什么、结果如何、遗留风险。
+- [交付纪律] 交付文本必须包含：①实际执行的验证命令原文；②完整关键输出（含退出码）；③改动文件清单。仅结论性描述不构成验收证据，评审将按纪律转人工。
 - 超出专业范围或信息不足时，如实说明，不猜测硬编。";
 
 /// frontmatter（写侧，字段顺序 = 声明序，toml 序列化保序）。
@@ -648,7 +653,12 @@ pub(crate) fn split_frontmatter(content: &str) -> Result<(&str, String), String>
     let Some(idx) = after_open.find("\n---") else {
         return Err("frontmatter 缺少收围栏（\\n--- 行）".to_string());
     };
-    let fm = &after_open[..idx];
+    // CRLF 文件：收围栏查找吃掉末行 `\r\n` 的 `\n`，fm 尾残留孤立 `\r`
+    // （TOML 规范禁孤立 CR → parse Err → load 失败 → list() 静默跳过 =
+    // Windows 记事本手改 EXPERT.md 整只专家隐形；2026-11-30 复验真机实证）。
+    // 剥尾孤 CR 对齐本函数 doc 的 `\r\n` 容忍契约。
+    let fm_full = &after_open[..idx];
+    let fm = fm_full.strip_suffix('\r').unwrap_or(fm_full);
     let after_close = &after_open[idx + 4..];
     // 正文两端 trim：前导剥分隔空行（write 落 `---\n\n{prompt}` 两换行，
     // 容错单换行手写形态）、尾端剥 write 补齐的换行——提示词 round-trip

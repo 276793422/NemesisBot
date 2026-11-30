@@ -126,6 +126,49 @@ fn commit_worktree_detects_changes_and_skips_noop() {
     assert!(commit_worktree(&root, "ignored only").unwrap().is_none());
 }
 
+#[test]
+fn commit_worktree_keeps_junk_out_and_delivered_docs_in() {
+    // 修复4/5 契约面（跟踪树 = 工作集 + artifacts + 交付文档）：
+    // 运行垃圾（解释器缓存/包管理目录）不入树；docs/ 交付文档入树；
+    // 投影件（plan.md / review/ / summary.md）仍精确排除。
+    let root = seeded_repo("junk-docs");
+    write(&root, "__pycache__/mod.cpython-312.pyc", "\x00binary");
+    write(&root, "pkg/__pycache__/x.pyc", "x");
+    write(&root, ".pytest_cache/v/cache/lastfailed", "{}");
+    write(
+        &root,
+        "node_modules/left-pad/index.js",
+        "module.exports=1;\n",
+    );
+    write(&root, "docs/api.md", "# 交付文档\n");
+    write(&root, "docs/plan.md", "# 投影（拆解里程碑）\n");
+    write(&root, "docs/review/NB-1.md", "# 投影（评审决策）\n");
+    write(&root, "docs/summary.md", "# 投影（收口总结）\n");
+    commit_worktree(&root, "交付：文档 + 垃圾混场")
+        .unwrap()
+        .expect("交付文档必须触发 commit");
+    let repo = Repository::open(&root).unwrap();
+    let tree = head_commit(&repo).unwrap().tree().unwrap();
+    assert!(
+        tree.get_path(Path::new("docs/api.md")).is_ok(),
+        "docs/ 交付文档必须入树（修复5 收窄排除）"
+    );
+    for excluded in [
+        "__pycache__/mod.cpython-312.pyc",
+        "pkg/__pycache__/x.pyc",
+        ".pytest_cache/v/cache/lastfailed",
+        "node_modules/left-pad/index.js",
+        "docs/plan.md",
+        "docs/review/NB-1.md",
+        "docs/summary.md",
+    ] {
+        assert!(
+            tree.get_path(Path::new(excluded)).is_err(),
+            "{excluded} 必须被排除（垃圾段/投影件）"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // HEAD 树导出
 // ---------------------------------------------------------------------------

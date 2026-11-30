@@ -3,7 +3,8 @@
 use super::*;
 use crate::assignment::{Actor, AssignmentType};
 use crate::models::{
-    CommentType, IssueFilter, IssuePatch, IssueStatus, NewComment, NewIssue, priority,
+    CommentType, ExecutionTier, IssueFilter, IssuePatch, IssueStatus, NewComment, NewIssue,
+    priority,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1063,8 +1064,8 @@ fn test_dispatch_generation_v22_legacy_db_upgrades_existing_rows_to_zero() {
     {
         // 手工降级：去列 + 回拨 user_version（模拟 v22 存量库——降级必须
         // 完备，schema 要真还原成 v22 形态：后续迁移追加的列/表（v25 mode、
-        // v26 触点系、v27 milestone、v28 playtest）一并摘除，否则「库体
-        // 新 schema + 版本号 22」混合态重开时 ALTER...ADD COLUMN 撞
+        // v26 触点系、v27 milestone、v28 playtest、v29 执行团队档）一并摘除，
+        // 否则「库体新 schema + 版本号 22」混合态重开时 ALTER...ADD COLUMN 撞
         // duplicate column。后续每加一列/表这里同步补）。
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute_batch(
@@ -1073,7 +1074,9 @@ fn test_dispatch_generation_v22_legacy_db_upgrades_existing_rows_to_zero() {
              ALTER TABLE issue DROP COLUMN quality;
              ALTER TABLE issue DROP COLUMN unattended;
              ALTER TABLE issue DROP COLUMN milestone;
+             ALTER TABLE issue DROP COLUMN execution;
              ALTER TABLE project DROP COLUMN unattended;
+             ALTER TABLE project DROP COLUMN execution;
              DROP TABLE IF EXISTS board_touchpoints;
              DROP TABLE IF EXISTS playtest_pending;
              PRAGMA user_version = 22;",
@@ -5795,5 +5798,167 @@ fn search_team_memory_folding_domain_aligned_with_sql_lower() {
         1,
         "全角大写查询必须命中（折叠域与 SQL lower() 对齐）"
     );
+    cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 执行团队双档（v29 列）：建单/建项目默认 + setter 收口 + 窗口闸 + 幂等
+// + 继承解析 + 活动留痕 + 落库重开保真。
+// ---------------------------------------------------------------------------
+
+/// v29 默认形态：新单 execution=None（未表态继承）、新项目=Local（列
+/// DEFAULT）；创建入口零改动（INSERT 缺列）——签名/结构体零迁移语义。
+#[test]
+fn execution_defaults_local_and_inherit() {
+    let (store, dir) = temp_store("exec-default");
+    let p = store
+        .create_project("默认档项目", "", None, "", "", None, None)
+        .unwrap();
+    assert_eq!(p.execution, ExecutionTier::Local, "新项目默认本地档");
+    let i = store.create_issue(new_issue("未表态单")).unwrap();
+    assert_eq!(i.execution, None, "新单未表态（继承项目档）");
+    // 项目档改动不影响未落显式值的既有单据行（继承是读时解析）。
+    let i2 = store.get_issue(i.id).unwrap();
+    assert_eq!(i2.execution, None);
+    cleanup(&dir);
+}
+
+/// setter 双臂：issue 显式覆盖 / 清除回继承；project 改档即时生效；
+/// 幂等重入不写库（updated_at 不动）；落库重开保真。
+#[test]
+fn execution_setters_roundtrip_and_idempotent() {
+    let (store, dir) = temp_store("exec-setters");
+    let p = store
+        .create_project("档位项目", "", None, "", "", None, None)
+        .unwrap();
+    let i = store.create_issue(new_issue("待改档单")).unwrap();
+    assert_eq!(
+        i.status,
+        IssueStatus::Backlog,
+        "新建单默认 backlog（窗口闸内）"
+    );
+
+    // issue 显式覆盖：Todo 可改（窗口闸内）。
+    let set = store
+        .set_issue_execution(i.id, Some(ExecutionTier::Cluster), &admin())
+        .unwrap();
+    assert_eq!(set.execution, Some(ExecutionTier::Cluster));
+    // 幂等：同值重入返回原行，updated_at 不动。
+    let again = store
+        .set_issue_execution(i.id, Some(ExecutionTier::Cluster), &admin())
+        .unwrap();
+    assert_eq!(again.updated_at, set.updated_at, "幂等重入不写库");
+    // 清除回继承：None = 未表态。
+    let cleared = store.set_issue_execution(i.id, None, &admin()).unwrap();
+    assert_eq!(cleared.execution, None);
+
+    // project 改档：Local → Cluster 即时生效。
+    let pc = store
+        .set_project_execution(p.id, ExecutionTier::Cluster)
+        .unwrap();
+    assert_eq!(pc.execution, ExecutionTier::Cluster);
+    let pc_again = store
+        .set_project_execution(p.id, ExecutionTier::Cluster)
+        .unwrap();
+    assert_eq!(pc_again.execution, ExecutionTier::Cluster);
+
+    // 落库重开保真（列形态跨连接可读）。
+    let db_path = dir.join("board.db");
+    drop(store);
+    let store2 = BoardStore::open(&db_path, "NB").unwrap();
+    let i3 = store2.get_issue(i.id).unwrap();
+    assert_eq!(i3.execution, None, "清除态落库保真");
+    let p3 = store2.get_project(p.id).unwrap();
+    assert_eq!(p3.execution, ExecutionTier::Cluster, "项目档落库保真");
+    cleanup(&dir);
+}
+
+/// 改档窗口闸（拍板 #2）：backlog/todo 可改；in_progress/in_review/blocked
+/// 在途必拦；done/cancelled 终态不可改（reopen 回 backlog 解锁）。
+#[test]
+fn execution_window_gate_blocks_inflight_and_terminal() {
+    let (store, dir) = temp_store("exec-gate");
+    // backlog 与 todo 两态放行。
+    let backlog = store.create_issue(new_issue("backlog 单")).unwrap();
+    assert_eq!(backlog.status, IssueStatus::Backlog);
+    store
+        .set_issue_execution(backlog.id, Some(ExecutionTier::Local), &admin())
+        .unwrap();
+    let todo = store
+        .create_issue(NewIssue {
+            title: "todo 单".into(),
+            ..new_issue("todo 单")
+        })
+        .unwrap();
+    store
+        .transition_issue(todo.id, IssueStatus::Todo, &admin())
+        .unwrap();
+    store
+        .set_issue_execution(todo.id, Some(ExecutionTier::Cluster), &admin())
+        .unwrap();
+
+    // 在途：in_progress 拒绝。
+    let inflight = store.create_issue(new_issue("在途单")).unwrap();
+    store
+        .transition_issue(inflight.id, IssueStatus::InProgress, &admin())
+        .unwrap();
+    let e = store
+        .set_issue_execution(inflight.id, Some(ExecutionTier::Cluster), &admin())
+        .unwrap_err();
+    assert!(e.contains("backlog/todo"), "拒绝文案应指明合法窗口: {e}");
+    // 终态：done 拒绝。
+    let done = store.create_issue(new_issue("完成单")).unwrap();
+    store
+        .transition_issue(done.id, IssueStatus::Done, &admin())
+        .unwrap();
+    assert!(store.set_issue_execution(done.id, None, &admin()).is_err());
+    // cancelled 拒绝；reopen 回 backlog 解锁。
+    let cxl = store.create_issue(new_issue("取消单")).unwrap();
+    store
+        .transition_issue(cxl.id, IssueStatus::Cancelled, &admin())
+        .unwrap();
+    assert!(
+        store
+            .set_issue_execution(cxl.id, Some(ExecutionTier::Cluster), &admin())
+            .is_err()
+    );
+    let reopened = store.reopen_issue(cxl.id, &admin()).unwrap();
+    assert_eq!(reopened.status, IssueStatus::Backlog);
+    store
+        .set_issue_execution(cxl.id, Some(ExecutionTier::Cluster), &admin())
+        .unwrap();
+    // blocked 同拒（从严）。
+    let blocked = store.create_issue(new_issue("阻塞单")).unwrap();
+    store
+        .transition_issue(blocked.id, IssueStatus::Blocked, &admin())
+        .unwrap();
+    assert!(
+        store
+            .set_issue_execution(blocked.id, Some(ExecutionTier::Cluster), &admin())
+            .is_err()
+    );
+    // 不存在的单。
+    assert!(store.set_issue_execution(99999, None, &admin()).is_err());
+    cleanup(&dir);
+}
+
+/// 活动留痕：execution_changed 带「旧 → 新」值（审计可见性；inherit =
+/// 未表态）；普通状态转移不产生该 activity。
+#[test]
+fn execution_change_leaves_activity_trail() {
+    let (store, dir) = temp_store("exec-activity");
+    let i = store.create_issue(new_issue("留痕单")).unwrap();
+    store
+        .set_issue_execution(i.id, Some(ExecutionTier::Cluster), &admin())
+        .unwrap();
+    store.set_issue_execution(i.id, None, &admin()).unwrap();
+    let acts = store.list_activity(i.id).unwrap();
+    let exec_acts: Vec<_> = acts
+        .iter()
+        .filter(|a| a.action == "execution_changed")
+        .collect();
+    assert_eq!(exec_acts.len(), 2, "两次改档两条留痕");
+    assert_eq!(exec_acts[0].details.as_deref(), Some("inherit → cluster"));
+    assert_eq!(exec_acts[1].details.as_deref(), Some("cluster → inherit"));
     cleanup(&dir);
 }

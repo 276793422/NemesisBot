@@ -758,6 +758,9 @@ pub(super) async fn review_project_completion(
     }
 
     // 触发前置防御性复核（触发到评审排队之间人工可能又动了单子）。
+    // 修复2：伞单（origin_type=project 容器单）不挡资格（与
+    // project_completion_eligible 同口径）；parents 全集照常进评审输入
+    // 与结论落盘（伞单也是 auto_decide/缺口评论的合法载体）。
     let parents: Vec<nemesis_board::Issue> = store
         .list_issues(&nemesis_board::models::IssueFilter {
             project_id: Some(project_id),
@@ -766,13 +769,19 @@ pub(super) async fn review_project_completion(
         .into_iter()
         .filter(|i| i.parent_issue_id.is_none())
         .collect();
-    if parents.is_empty() {
+    let real_parents: Vec<&nemesis_board::Issue> = parents
+        .iter()
+        .filter(|i| !nemesis_web::handlers::board::is_umbrella_issue(i))
+        .collect();
+    if real_parents.is_empty() {
         // 触发到复核之间项目被清空是异常态——静默跳过
         // 会让「收口验收没跑」无人可见，升 WARN 带原因。
-        warn!("[BoardReview] 项目 {project_id} 无顶层父单（触发后被清空/竞态），跳过收口验收");
+        warn!(
+            "[BoardReview] 项目 {project_id} 无顶层实单（仅伞单/触发后被清空/竞态），跳过收口验收"
+        );
         return Ok(false);
     }
-    if parents.iter().any(|p| p.status != IssueStatus::Done) {
+    if real_parents.iter().any(|p| p.status != IssueStatus::Done) {
         warn!(
             "[BoardReview] 项目 {project_id} 存在非 done 顶层父单（竞态），跳过收口验收（等待父单终态后由收口链重触发）"
         );
@@ -1318,6 +1327,51 @@ pub(super) fn apply_project_review_outcome(
                 );
             }
             if closed {
+                // 修复2（四场景真机发现#5）：伞单自动完成——项目 completed
+                // 后容器单无需人工收口（T3 实证：伞单常驻 backlog 是收口
+                // 资格挡板的根源侧；PASS 收口时把它送终态，看板不再挂
+                // 「永不 done」的壳单）。backlog→done 状态机合法转移；
+                // system actor 会自动带「跳过评审直达完成」审计评论
+                //（绕过验收链可回查——伞单本就无验收语义，诚实留痕无害），
+                // 容器单语义另落显式评论。
+                for umbrella in parents.iter().filter(|p| {
+                    nemesis_web::handlers::board::is_umbrella_issue(p)
+                        && p.status != IssueStatus::Done
+                }) {
+                    match store.transition_issue(
+                        umbrella.id,
+                        IssueStatus::Done,
+                        &Actor::system("board"),
+                    ) {
+                        Ok(_) => {
+                            info!(
+                                "[BoardReview] 项目 {}「{}」伞单 {}（{}）自动完成（容器单收尾）",
+                                project.id, project.name, umbrella.number, umbrella.id
+                            );
+                            if let Err(ce) = store.add_comment(nemesis_board::models::NewComment {
+                                issue_id: umbrella.id,
+                                author: Actor::system("board"),
+                                content: "项目收口，伞单自动完成（容器单，勿作工作单用）"
+                                    .to_string(),
+                                parent_id: None,
+                                ctype: nemesis_board::models::CommentType::System,
+                            }) {
+                                warn!(
+                                    "[BoardReview] 伞单 {} 容器单语义评论落库失败（转移已生效）：{ce}",
+                                    umbrella.id
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            // 转移失败不回滚项目 completed（评审结论已落账），
+                            // warn 让人工可见（手工收口伞单即可）。
+                            warn!(
+                                "[BoardReview] 项目 {} 伞单 {} 自动完成失败（请人工收口）：{e}",
+                                project.id, umbrella.number
+                            );
+                        }
+                    }
+                }
                 // 收口总结：completed 落定后异步生成档案 summary.md
                 //（失败诚实留痕，不影响已落定的收口状态）。
                 crate::board_review::spawn_project_summary(deps.clone(), project.id);
@@ -1733,17 +1787,23 @@ pub(crate) fn replay_stuck_reviews(deps: &BoardReviewDeps, skip: &[(ParkedKind, 
             }) else {
                 continue;
             };
+            // 修复2：重放资格只看实单（伞单常驻 backlog 不挡重放；与
+            // project_completion_eligible 同口径——全壳单无实单 = 不重放，
+            // 刚建成未拆解的项目不被误扫）；concluded 查表仍用全部顶层
+            //（伞单也是审计结论载体）。
+            let real_tops: Vec<&nemesis_board::Issue> = parents
+                .iter()
+                .filter(|i| {
+                    i.parent_issue_id.is_none()
+                        && !nemesis_web::handlers::board::is_umbrella_issue(i)
+                })
+                .collect();
             let tops: Vec<i64> = parents
                 .iter()
                 .filter(|i| i.parent_issue_id.is_none())
                 .map(|i| i.id)
                 .collect();
-            if tops.is_empty()
-                || parents
-                    .iter()
-                    .filter(|i| i.parent_issue_id.is_none())
-                    .any(|p| p.status != IssueStatus::Done)
-            {
+            if real_tops.is_empty() || real_tops.iter().any(|p| p.status != IssueStatus::Done) {
                 continue;
             }
             if project_review_already_concluded(store, &tops, project.id) {

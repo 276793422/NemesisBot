@@ -6207,7 +6207,12 @@ fn prime_verify_start_snapshot() {
     let tmp = tempfile::TempDir::new().expect("verify home tmpdir");
     let _env = crate::tests::EnvHomeGuard::point_at(&tmp.path().join(".nemesisbot"));
     if crate::verify_policy::start_check().is_none() {
-        // 无 security 配置 → warn/off 两分支都不 exit（enforce 才拒启）。
+        // 锁定形态（verify-enforce-lock）跳过预置：resolve_mode 恒
+        // locked+enforce，无锚未签名测试 exe 下进程内自验 = exit(86) 炸掉
+        // 单进程套件——快照缺席（start_check()=None），锁定形态拒启行为
+        // 由 w5 子进程测试覆盖；run_runtime 审计链断言随 None 形态降级。
+        // 非锁定形态：无 security 配置 → warn/off 两分支都不 exit（enforce 才拒启）。
+        #[cfg(not(feature = "verify-enforce-lock"))]
         crate::verify_policy::self_check_and_enforce(false);
     }
 }
@@ -6348,13 +6353,18 @@ async fn run_runtime_pipeline(
         !state_path.exists(),
         "gateway state file must be removed during teardown"
     );
-    assert!(
-        chain_path.exists()
-            && std::fs::metadata(&chain_path)
-                .map(|m| m.len() > 0)
-                .unwrap_or(false),
-        "audit chain must hold the startup_self_verify event"
-    );
+    // 审计链断言随快照形态降级：start_check()=None（锁定形态跳过快照预置）
+    // 时 startup_self_verify 事件本就不会写（runtime 侧门 start_check()=Some），
+    // 链非空断言只在快照在场形态生效。
+    if crate::verify_policy::start_check().is_some() {
+        assert!(
+            chain_path.exists()
+                && std::fs::metadata(&chain_path)
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false),
+            "audit chain must hold the startup_self_verify event"
+        );
+    }
     // 全局停机旗标卫生：本测试触发过 shutdown，复位避免污染并行测试。
     SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
     drop(listener);
@@ -6418,8 +6428,12 @@ async fn run_runtime_guardian_critical_falls_back_to_main_model() {
         "LOW 工具不进 LLM 审"
     );
     // 审计链文件仍持久（装配期 append 之后的停机路径不删链）。
-    let chain_path = _f.ctx.home.join("audit_chain.jsonl");
-    assert!(chain_path.exists(), "audit chain file persisted");
+    // 锁定形态（start_check()=None，快照预置跳过）无 startup_self_verify
+    // 事件可写、链文件惰性不落盘——持久断言只在快照在场形态生效。
+    if crate::verify_policy::start_check().is_some() {
+        let chain_path = _f.ctx.home.join("audit_chain.jsonl");
+        assert!(chain_path.exists(), "audit chain file persisted");
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -8548,4 +8562,42 @@ fn test_mqtt_qos_checked_rejects_wrap_residue() {
     assert_eq!(super::web_init::mqtt_qos_checked(0), Some(0));
     assert_eq!(super::web_init::mqtt_qos_checked(1), Some(1));
     assert_eq!(super::web_init::mqtt_qos_checked(2), Some(2));
+}
+
+// -------------------------------------------------------------------------
+// board_orchestration_authority（修复1）：board 钩子家族权威三分支——
+// standalone（cluster.enabled=false）放行 / enabled+权威角色放行 /
+// enabled+role=worker 拒（fleet worker 本地 board.db 仅 dashboard 视图）。
+// 第三分支是安全闸：误放行 = 真集群 worker 双写权威 board.db，改动必须过
+// 本测试（四场景真机发现#3：此前 enabled=false 的单机网关因缺省 role=worker
+// 被误拒，全钩子家族不装配——升级停车无重入、项目自动收口与 dossier 不可用）。
+// -------------------------------------------------------------------------
+
+#[cfg(all(feature = "board", feature = "cluster"))]
+#[test]
+fn test_board_orchestration_authority_three_branches() {
+    // standalone：无 fleet，本机即权威——任何角色（含缺省 worker）放行
+    assert!(super::post_agent::board_orchestration_authority(
+        false, "worker"
+    ));
+    assert!(super::post_agent::board_orchestration_authority(
+        false,
+        "coordinator"
+    ));
+    assert!(super::post_agent::board_orchestration_authority(false, ""));
+    // enabled=true + 权威角色放行
+    for role in ["coordinator", "master", "manager"] {
+        assert!(
+            super::post_agent::board_orchestration_authority(true, role),
+            "role={role} 应为权威"
+        );
+    }
+    // enabled=true + role=worker（及其他非权威角色）拒绝——安全分支
+    assert!(!super::post_agent::board_orchestration_authority(
+        true, "worker"
+    ));
+    assert!(!super::post_agent::board_orchestration_authority(true, ""));
+    assert!(!super::post_agent::board_orchestration_authority(
+        true, "peer"
+    ));
 }

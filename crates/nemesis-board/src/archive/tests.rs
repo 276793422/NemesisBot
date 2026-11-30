@@ -248,14 +248,73 @@ fn ensure_scaffold_first_run_creates_all_and_idempotent() {
     // project.json 未重建（保留首次内容）。
     assert_eq!(read_manifest(&root).unwrap().project_id, 7);
 
-    // .gitignore 内容含四个投影排除项 + 自排除（自排除 = publish
-    // 内容等值臂的前提——pre-merge 落定不得把它带进跟踪树）。
+    // .gitignore 内容断言：投影件精确排除（修复5：不再整目录吞 docs/——
+    // 其余 docs/ 交付文档属工作集）+ 垃圾段（修复4）+ 自排除（自排除 =
+    // publish 内容等值臂的前提——pre-merge 落定不得把它带进跟踪树）。
     assert!(GITIGNORE_CONTENT.contains("/project.json"));
     assert!(GITIGNORE_CONTENT.contains("/timeline.jsonl"));
-    assert!(GITIGNORE_CONTENT.contains("/docs/"));
+    assert!(
+        !GITIGNORE_CONTENT.contains("\n/docs/\n"),
+        "修复5：不得保留 /docs/ 整目录排除行"
+    );
+    assert!(GITIGNORE_CONTENT.contains("/docs/plan.md"));
+    assert!(GITIGNORE_CONTENT.contains("/docs/review/"));
+    assert!(GITIGNORE_CONTENT.contains("/docs/summary.md"));
     assert!(GITIGNORE_CONTENT.contains("/records/"));
+    assert!(GITIGNORE_CONTENT.contains("__pycache__/"));
+    assert!(GITIGNORE_CONTENT.contains("*.pyc"));
+    assert!(GITIGNORE_CONTENT.contains(".pytest_cache/"));
+    assert!(GITIGNORE_CONTENT.contains("node_modules/"));
     assert!(GITIGNORE_CONTENT.contains(".gitignore"));
+    // V1 基准必须还是旧形态（迁移比对基准不得漂移）。
+    assert!(GITIGNORE_CONTENT_V1.contains("\n/docs/\n"));
+    assert!(!GITIGNORE_CONTENT_V1.contains("__pycache__"));
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ensure_scaffold_upgrades_stale_machine_gitignore_in_place() {
+    // 修复4/5 精确迁移臂：与旧版逐字节相等 = 机器产物（无用户意志）→
+    // 原地升级新内容（.gitignore 自身不入库，历史不改写）。
+    let root = temp_root("gitignore-migrate");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".gitignore"), GITIGNORE_CONTENT_V1).unwrap();
+    assert!(ensure_scaffold(&root, 1, "p", "active").unwrap());
+    assert_eq!(
+        std::fs::read_to_string(root.join(".gitignore")).unwrap(),
+        GITIGNORE_CONTENT,
+        "旧机器内容必须原地升级为新内容"
+    );
+    // 升级后再跑一次幂等（不再触发迁移臂写入）。
+    assert!(!ensure_scaffold(&root, 2, "p2", "active").unwrap());
+    assert_eq!(
+        std::fs::read_to_string(root.join(".gitignore")).unwrap(),
+        GITIGNORE_CONTENT
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ensure_scaffold_never_touches_user_gitignore() {
+    // 用户改过（不等于任何机器版本）→ 原样保留 + 一次性日志提示。
+    let root = temp_root("gitignore-user");
+    std::fs::create_dir_all(&root).unwrap();
+    let user_rules = "# my own rules\nbuild/\n";
+    std::fs::write(root.join(".gitignore"), user_rules).unwrap();
+    ensure_scaffold(&root, 1, "p", "active").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join(".gitignore")).unwrap(),
+        user_rules,
+        "用户内容必须原样保留"
+    );
+    // 当前机器版本（含升级后 = 新版）也绝不被「提示臂」重写。
+    std::fs::write(root.join(".gitignore"), GITIGNORE_CONTENT).unwrap();
+    ensure_scaffold(&root, 1, "p", "active").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join(".gitignore")).unwrap(),
+        GITIGNORE_CONTENT
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 

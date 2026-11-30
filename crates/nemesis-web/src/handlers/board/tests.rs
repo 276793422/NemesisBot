@@ -3725,6 +3725,63 @@ async fn test_project_completion_eligible_matrix() {
         .unwrap();
     assert!(!project_completion_eligible(&store, pid));
 
+    // 修复2：伞单（origin_type=project，project.create 自动启动建出的
+    // 容器单）不挡资格——伞单 backlog + 实单全 done → true。
+    let umb = store
+        .create_project("伞单项目", "", None, "", "", None, None)
+        .unwrap()
+        .id;
+    let creator2 = nemesis_board::Actor::agent("node-a");
+    store
+        .create_issue(nemesis_board::NewIssue {
+            title: "伞单项目".to_string(),
+            creator: creator2.clone(),
+            project_id: Some(umb),
+            origin: Some(nemesis_board::models::TaskOrigin {
+                origin_type: "project".to_string(),
+                origin_id: umb.to_string(),
+                origin_meta: Default::default(),
+            }),
+            ..nemesis_board::NewIssue::default()
+        })
+        .unwrap();
+    let real_top = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "实单".to_string(),
+            creator: creator2.clone(),
+            project_id: Some(umb),
+            ..nemesis_board::NewIssue::default()
+        })
+        .unwrap();
+    store
+        .transition_issue(
+            real_top.id,
+            nemesis_board::models::IssueStatus::Done,
+            &creator2,
+        )
+        .unwrap();
+    assert!(project_completion_eligible(&store, umb));
+
+    // 全壳单（仅伞单、无实单）→ false（资格判定非空实单集）。
+    let shell_only = store
+        .create_project("纯壳项目", "", None, "", "", None, None)
+        .unwrap()
+        .id;
+    store
+        .create_issue(nemesis_board::NewIssue {
+            title: "纯壳项目".to_string(),
+            creator: creator2,
+            project_id: Some(shell_only),
+            origin: Some(nemesis_board::models::TaskOrigin {
+                origin_type: "project".to_string(),
+                origin_id: shell_only.to_string(),
+                origin_meta: Default::default(),
+            }),
+            ..nemesis_board::NewIssue::default()
+        })
+        .unwrap();
+    assert!(!project_completion_eligible(&store, shell_only));
+
     // completed 项目 → false（已收口不重触发）。
     store
         .update_project(
@@ -5703,6 +5760,7 @@ fn bare_issue(role: Option<&str>, tags: &[&str]) -> nemesis_board::Issue {
         quality: String::new(),
         unattended: None,
         milestone: false,
+        execution: None,
         created_at: 0,
         updated_at: 0,
     }
@@ -9045,6 +9103,54 @@ async fn w5_confirm_plan_empty_title_err_and_dispatch_wave() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 修复6 confirm 级防御归一：绕过 parse_plan 直构 PlannedSubIssue（旧快照
+/// 重放/手工 confirm 路径）带 required_backend="Process" → 落库归一为 None
+/// （process 与空串同义，全节点默认执行形态不是闸值）。
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn w5_confirm_plan_normalizes_process_backend_to_none() {
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let dir = unique_dir("w5-confirm-norm");
+    let ctx = make_ctx_with_board(&dir);
+    let store = store_of(&ctx);
+    let actor = Actor::admin("w5n");
+    let parent = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "归一父单".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let cluster = offline_cluster(&dir, "w5n-coord");
+    w5_inject_rpc(&cluster);
+    w5_online_peer(&cluster, "node-py", &["python"], &[]);
+    let mut raw = sub("归一子单", vec![]);
+    raw.required_backend = "  Process  ".into();
+    let out = super::confirm_plan(
+        &store,
+        &super::dispatch::matcher_candidates(&store, &cluster),
+        &|t: &str| super::dispatch::resolve_remote_backend(t, Some(&cluster), &store),
+        &parent,
+        vec![raw],
+        &actor,
+        &[],
+    )
+    .unwrap();
+    let _ = &out;
+    let child = store
+        .list_issues(&Default::default())
+        .unwrap()
+        .into_iter()
+        .find(|i| i.title == "归一子单")
+        .expect("子单必须已落库");
+    assert!(
+        child.required_backend.is_none(),
+        "process 必须在 confirm 归一为 None：{:?}",
+        child.required_backend
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 闸臂集：在途派发重复派发暂缓（1847-1849）；兄弟有在途 → 父单不转
 /// 受阻（2043-2049）；无子单 sync 幂等（2538-2540）；级联取消根缺失早退
 /// （2736-2739）。
@@ -12273,4 +12379,199 @@ fn wsapi_priority_out_of_range_rejected_all_entries() {
     assert_eq!(patch.priority, None);
     let f = build_filter(&serde_json::json!({})).unwrap();
     assert_eq!(f.priority, None);
+}
+
+// ---------------------------------------------------------------------------
+// 执行团队双档（v29）：WSAPI 表面契约——issue.create 可选入参 / 双 set
+// 命令 / 非法值前置拒绝 / 窗口闸错误透传 / commands() 注册。
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn wsapi_execution_create_param_and_set_commands() {
+    let dir = unique_dir("exec-wsapi");
+    let ctx = make_ctx_with_board(&dir);
+
+    // project.create 带 execution=cluster → 项目落集群档。
+    let out = dispatch(
+        &ctx,
+        "project.create",
+        serde_json::json!({ "name": "集群档项目", "execution": "cluster" }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["project"]["execution"], "cluster");
+
+    // issue.create 不带 execution = 未表态（null 投影）。
+    let out = dispatch(
+        &ctx,
+        "issue.create",
+        serde_json::json!({ "title": "未表态单" }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let issue_id = out["issue"]["id"].as_i64().unwrap();
+    assert!(
+        out["issue"]["execution"].is_null(),
+        "未表态投影为 null: {}",
+        out["issue"]["execution"]
+    );
+
+    // issue.create 显式 execution=local。
+    let out = dispatch(
+        &ctx,
+        "issue.create",
+        serde_json::json!({ "title": "显式本地单", "execution": "local" }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["issue"]["execution"], "local");
+
+    // issue.set_execution 改档（todo 窗口内）。
+    let out = dispatch(
+        &ctx,
+        "issue.set_execution",
+        serde_json::json!({ "id": issue_id, "execution": "cluster" }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["issue"]["execution"], "cluster");
+
+    // 清除回继承（execution=null）。
+    let out = dispatch(
+        &ctx,
+        "issue.set_execution",
+        serde_json::json!({ "id": issue_id, "execution": serde_json::Value::Null }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(out["issue"]["execution"].is_null());
+
+    // project.set_execution 改档。
+    let projects = dispatch(&ctx, "project.list", serde_json::json!({}))
+        .await
+        .unwrap()
+        .unwrap();
+    let pid = projects["projects"][0]["id"].as_i64().unwrap();
+    let out = dispatch(
+        &ctx,
+        "project.set_execution",
+        serde_json::json!({ "id": pid, "execution": "local" }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["project"]["execution"], "local");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn wsapi_execution_rejects_unknown_value_before_side_effects() {
+    let dir = unique_dir("exec-reject");
+    let ctx = make_ctx_with_board(&dir);
+
+    // issue.create 非法值：拒绝 + 不留半成品（issue.list 只有 0 条）。
+    let err = dispatch(
+        &ctx,
+        "issue.create",
+        serde_json::json!({ "title": "t", "execution": "hybrid" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("local/cluster"), "{err}");
+    let out = dispatch(&ctx, "issue.list", serde_json::json!({}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out["issues"].as_array().unwrap().len(), 0, "零副作用");
+
+    // project.create 非法值：脚手架/库行都不产生。
+    let err = dispatch(
+        &ctx,
+        "project.create",
+        serde_json::json!({ "name": "坏档项目", "execution": 42 }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("local") || err.contains("cluster"), "{err}");
+    let out = dispatch(&ctx, "project.list", serde_json::json!({}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        out["projects"].as_array().map(|a| a.len()).unwrap_or(0),
+        0,
+        "项目零残留"
+    );
+
+    // issue.set_execution 非法值 + 不存在单。
+    let err = dispatch(
+        &ctx,
+        "issue.set_execution",
+        serde_json::json!({ "id": 999, "execution": "manager_self" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("local/cluster"), "{err}");
+
+    // project.set_execution 缺 execution（必填，无清除语义）。
+    let err = dispatch(
+        &ctx,
+        "project.set_execution",
+        serde_json::json!({ "id": 1 }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("execution"), "{err}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn wsapi_execution_window_gate_error_passthrough() {
+    let dir = unique_dir("exec-window");
+    let ctx = make_ctx_with_board(&dir);
+
+    let out = dispatch(
+        &ctx,
+        "issue.create",
+        serde_json::json!({ "title": "在途单" }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let id = out["issue"]["id"].as_i64().unwrap();
+    dispatch(
+        &ctx,
+        "issue.status",
+        serde_json::json!({ "id": id, "status": "in_progress" }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // 在途改档：store 窗口闸错误原样透传给前端（在途必拦）。
+    let err = dispatch(
+        &ctx,
+        "issue.set_execution",
+        serde_json::json!({ "id": id, "execution": "cluster" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("backlog/todo"), "{err}");
+    assert!(err.contains("在途") || err.contains("reopen"), "{err}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn wsapi_execution_commands_registered() {
+    let cmds = BoardHandler.commands();
+    assert!(cmds.contains(&"issue.set_execution"));
+    assert!(cmds.contains(&"project.set_execution"));
 }

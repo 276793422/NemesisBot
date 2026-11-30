@@ -37,12 +37,19 @@ fn test_store(name: &str) -> Arc<BoardStore> {
 }
 
 fn new_issue(store: &BoardStore, title: &str) -> nemesis_board::Issue {
-    store
+    let i = store
         .create_issue(NewIssue {
             title: title.into(),
             ..Default::default()
         })
-        .expect("create issue")
+        .expect("create issue");
+    store
+        .set_issue_execution(
+            i.id,
+            Some(nemesis_board::models::ExecutionTier::Cluster),
+            &actor(),
+        )
+        .expect("钉集群档（集群路径夹具；默认档=本地）")
 }
 
 /// 远端臂假执行体（backend/tests.rs 同形子集）：声明 node-a，受理两段
@@ -319,6 +326,13 @@ fn 项目首派联动_active推进_in_progress_重复联动no_op() {
             ..Default::default()
         })
         .expect("create issue");
+    let issue = store
+        .set_issue_execution(
+            issue.id,
+            Some(nemesis_board::models::ExecutionTier::Cluster),
+            &actor(),
+        )
+        .expect("钉集群档（显式覆盖项目档=本地默认）");
 
     dispatch_issue_core(
         &store,
@@ -394,6 +408,13 @@ fn 父单受阻联动_全未启动转blocked_有在途或已动让位() {
             parent_issue_id: Some(parent2.id),
             ..Default::default()
         })
+        .unwrap();
+    store
+        .set_issue_execution(
+            c3.id,
+            Some(nemesis_board::models::ExecutionTier::Cluster),
+            &actor,
+        )
         .unwrap();
     let _c4 = store
         .create_issue(NewIssue {

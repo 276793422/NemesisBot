@@ -1,30 +1,33 @@
-//! target="self" 单机本地执行器（网关装配面）。
+//! 本地档接收者单机执行器（网关装配面；看板执行团队双档 B2）。
 //!
-//! 看板派发 `target="self"` = 本机 AgentLoop 直驱（一等公民，不走集群 RPC
-//! 回环）：执行器把 dispatch prompt 以 InboundMessage 上总线（channel="web"
-//! 既有 proven 路径；`session_key = board_dispatch:{task_id}`），**先订阅
-//! 后发布**按 `meta.session_key` 捕获最终回复，写回看板——镜像集群回调
-//! Route 0 全链（write_back → spawn_board_review → R-9 重估波）。estop
-//! 触发/超时/总线关闭 = 诚实 FAILED 写回，不静默吞。
+//! 本地档接收者（`self` 通用子代理 / `expert:<slug>` 雇用专家）= 本机
+//! AgentLoop **任务级独立 loop 直驱**（`run_detached`：临时 instance 跑完
+//! 即弃，不走总线、不写 session store / chat_log，但复用 `run_with_trace`
+//! 全链路——安全 8 层 / guardian / tier / spill / turn_guard 全部同源生效）。
+//! 执行结果直接从 `Done`/`Error` 提取写回看板——镜像集群回调 Route 0 全链
+//! （write_back → spawn_board_review → R-9 重估波）。estop 触发/超时 = 诚实
+//! FAILED 写回，不静默吞。
 //!
-//! 项目解析（执行根裁决）：issue.project_id → board 项目 directory →
-//! registry canonical 匹配 → `bind_session`（执行根 = 项目目录）；
-//! 无匹配 = 主 loop 回落 + WARN（执行根 = 主 workspace）——回落是诚实
-//! 降级，不猜不静默换臂。
+//! 执行根裁决（submit 同步面）：issue.project_id → board 项目 directory →
+//! registry canonical 匹配 → **项目 loop**（执行根 = 项目目录）+ 钉交付
+//! 基线；无匹配 = 主持人 loop 回落 + WARN（执行根 = 主 workspace）——回落
+//! 是诚实降级，不猜不静默换臂；有项目归属但项目 loop 不可用 = **诚实 Err**
+//! （执行根错位会在错误的工作区跑项目任务，拒绝发车让漏斗②收账）。
 //!
-//! 交付捕获（根修）：绑定成功臂发车前钉项目目录 HEAD 为
-//! 交付基线，completed 收口时从项目目录就地 diff（复用 exec 捕获内核）+
-//! 落账 deliveries 表 `{task_id}:branch`（集群回调链同款 record + 审计
-//! shim）——publish 步的查账键此前对 `local-` 任务恒空（唯一落账方是集群
-//! 回调，本地链路完全没有捕获管线），publish 恒诚实 failed。任何捕获
-//! 失败 = WARN 不阻断写回主链路（交付证据缺席可观测）。
+//! 会话键（usage 记账锚）：`board_dispatch/{task_id}` **斜杠形态**——后缀
+//! 匹配 `aggregate_session_usage_by_task` 的 `LIKE '%/{task_id}'` 锚（集群
+//! 先例 `cluster_rpc:{worker}/{task_id}` 同形），token 回传预算维对本地档
+//! 同样生效。
+//!
+//! 交付捕获（根修）：绑定成功臂发车前钉项目目录 HEAD 为交付基线，
+//! completed 收口时从项目目录就地 diff（复用 exec 捕获内核）+ 落账
+//! deliveries 表 `{task_id}:branch`（集群回调链同款 record + 审计 shim）。
+//! 任何捕获失败 = WARN 不阻断写回主链路（交付证据缺席可观测）。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-
-use nemesis_bus::MessageBus;
-use nemesis_types::channel::{InboundMessage, OutboundMessage};
 
 // B2.4 编排穿透收敛：执行面 trait/注册表契约住 core backend 模块——
 // 直连 import（不再经 handlers::board:: 再导出路径）。
@@ -32,6 +35,9 @@ use nemesis_workflow_core::backend::{
     BackendAdmission, BackendCandidate, DispatchRequest, ExecutionBackend,
     register_execution_backend,
 };
+use nemesis_workflow_core::dispatch::{LocalReceiver, parse_local_receiver};
+
+use crate::agent_factory::shared::ModelProviderReloader;
 
 /// 本地派发超时缺省（与 board.dispatch_timeout_secs 配置缺省一致）。
 const DEFAULT_TIMEOUT_SECS: u64 = 3600;
@@ -39,11 +45,17 @@ const DEFAULT_TIMEOUT_SECS: u64 = 3600;
 /// max(24h, …) 有界化同纪律；本地单任务 2h 足够宽）。
 const HARD_CAP_SECS: u64 = 2 * 60 * 60;
 
-/// 网关侧本地执行器：捕获总线 / 项目 loop 管理器 / 看板 store / 评审
-/// 依赖集。全字段 Arc 化可 Clone——submit 同步面快照一份带进 spawn。
+/// 本地档派发会话键（单一构造点）：斜杠形态锚定 usage 记账
+/// `LIKE '%/{task_id}'`（见模块头）。pub(crate) 供回归锁钉形态。
+pub(crate) fn local_session_key(task_id: &str) -> String {
+    format!("board_dispatch/{task_id}")
+}
+
+/// 网关侧本地执行器：项目 loop 管理器 / 看板 store / 评审依赖集 /
+/// 专家资源层 / provider 重建器。全字段 Arc 化可 Clone——submit 同步面
+/// 快照一份带进 spawn。
 #[derive(Clone)]
 pub(crate) struct GatewayLocalExecutor {
-    bus: Arc<MessageBus>,
     projects_manager: Arc<crate::projects::manager::ProjectLoopManager>,
     board_store: Option<Arc<nemesis_board::BoardStore>>,
     workspace: PathBuf,
@@ -65,6 +77,17 @@ pub(crate) struct GatewayLocalExecutor {
     #[cfg(feature = "security")]
     security_slot:
         Option<Arc<std::sync::OnceLock<Option<Arc<nemesis_security::pipeline::SecurityPlugin>>>>>,
+    /// 专家资源层（双档 B2）：`expert:<slug>` 接收者的名册/预检/策略面
+    ///（与 SpawnTool 同一 store 句柄，fresh-read 策略）。None = 专家臂
+    /// begin/submit 诚实报「专家子系统未装配」。
+    experts: Option<nemesis_agent::loop_tools::ExpertsHandle>,
+    /// 专家 model 覆盖的 provider 重建器（factory 同源；装配层注入）。
+    reloader: Arc<ModelProviderReloader>,
+    /// 在途任务取消令牌（B2：本地执行体按任务叫停面——cancel(task_id)
+    /// 令牌直达 `run_detached` 执行链；任务收口自清，重派/rebalance
+    /// 遍历注册表时本 backend 按令牌在场诚实回 true/false）。
+    cancel_tokens:
+        Arc<parking_lot::Mutex<HashMap<String, Arc<tokio_util::sync::CancellationToken>>>>,
 }
 
 /// 交付基线（submit 发车前钉住，带进等待任务）：基线 commit 是 diff
@@ -79,7 +102,6 @@ struct DeliveryBaseline {
 impl GatewayLocalExecutor {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        bus: Arc<MessageBus>,
         projects_manager: Arc<crate::projects::manager::ProjectLoopManager>,
         board_store: Option<Arc<nemesis_board::BoardStore>>,
         workspace: PathBuf,
@@ -92,12 +114,13 @@ impl GatewayLocalExecutor {
         selfcheck: crate::board_review::SelfcheckRegistry,
         playtest: crate::board_review::PlaytestRegistry,
         task_db: Option<Arc<nemesis_taskstore::TaskDb>>,
+        experts: Option<nemesis_agent::loop_tools::ExpertsHandle>,
+        reloader: Arc<ModelProviderReloader>,
         #[cfg(feature = "security")] security_slot: Option<
             Arc<std::sync::OnceLock<Option<Arc<nemesis_security::pipeline::SecurityPlugin>>>>,
         >,
     ) -> Self {
         Self {
-            bus,
             projects_manager,
             board_store,
             workspace,
@@ -110,6 +133,9 @@ impl GatewayLocalExecutor {
             selfcheck,
             playtest,
             task_db,
+            experts,
+            reloader,
+            cancel_tokens: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             #[cfg(feature = "security")]
             security_slot,
         }
@@ -258,70 +284,6 @@ impl GatewayLocalExecutor {
             });
         }
     }
-
-    /// 等最终回复 → 写回终态。submit 返回后本任务独立运行；写回有终态
-    /// 幂等守卫（write_back 内部），重复触发无害。
-    async fn wait_and_write_back(
-        self,
-        task_id: String,
-        session_key: String,
-        baseline: Option<DeliveryBaseline>,
-        generation: Option<i64>,
-        mut rx: tokio::sync::broadcast::Receiver<OutboundMessage>,
-        mut estop_rx: tokio::sync::watch::Receiver<bool>,
-    ) {
-        let timeout_secs = local_dispatch_timeout_secs();
-        let deadline = if timeout_secs == 0 {
-            Duration::from_secs(HARD_CAP_SECS)
-        } else {
-            Duration::from_secs(timeout_secs)
-        };
-
-        let reply = tokio::select! {
-            r = capture_reply(&mut rx, &self.bus, &session_key) => r,
-            _ = wait_estop(&mut estop_rx) => {
-                // estop 触发：诚实 FAILED 写回（不静默吞）——estop_parked
-                // 停车机制自然接管后续复评恢复。
-                self.finish(
-                    &task_id,
-                    "error",
-                    "本地执行中止：estop 急停触发",
-                    "estop",
-                    generation,
-                );
-                return;
-            }
-            _ = tokio::time::sleep(deadline) => {
-                let shown = if timeout_secs == 0 { HARD_CAP_SECS } else { timeout_secs };
-                self.finish(
-                    &task_id,
-                    "error",
-                    &format!("本地执行超时（{shown}s）无最终回复"),
-                    "timeout",
-                    generation,
-                );
-                return;
-            }
-        };
-
-        match reply {
-            Some(content) => {
-                // 捕获落账先行于写回（写回触发评审，账本先 settled）。
-                // 镜像集群纪律：只在成功收口捕获，任何失败 WARN 不阻断写回。
-                self.capture_delivery(&task_id, baseline.as_ref());
-                self.finish(&task_id, "completed", &content, "", generation);
-            }
-            // 总线关闭 = 网关正在停机：诚实报错（重启路径无本执行器内存
-            // 态，看板单留 FAILED 由人工/复评接管）。
-            None => self.finish(
-                &task_id,
-                "error",
-                "出站总线已关闭（网关停机），任务无最终回复",
-                "error",
-                generation,
-            ),
-        }
-    }
 }
 
 impl ExecutionBackend for GatewayLocalExecutor {
@@ -329,10 +291,9 @@ impl ExecutionBackend for GatewayLocalExecutor {
         "local"
     }
 
-    /// 候选池投影："self" 伪节点（本机 AgentLoop 直驱）。Phase 1 该投影
-    /// 尚无消费方（选择器 B2.2 落地前自动派发池仍 = 集群在线节点，行为
-    /// 零变化）；落选择器时本机自动承接需 config 显式开门（混源池是
-    /// 结构性红利，不静默改变现网派发面）。
+    /// 候选池投影："self" 伪节点（本机直驱；本地档自动派发池 = `["self"]`
+    /// 常量，core 选择器按此候选承接 auto 派发）。`expert:<slug>` 是**显式
+    /// 定向**接收者，不进自动池——专家是稀缺定向资源，不自动选。
     fn declares(&self) -> Vec<BackendCandidate> {
         vec![BackendCandidate {
             id: "self".into(),
@@ -346,8 +307,11 @@ impl ExecutionBackend for GatewayLocalExecutor {
         }]
     }
 
+    /// 受理面：本地接收者词（`self` / `expert:<slug>`，core
+    /// `parse_local_receiver` 单一解析源）。集群节点名 = false（注册表
+    /// 探针序 cluster 在前自然命中集群 backend）。
     fn can_run(&self, req: &DispatchRequest) -> Result<bool, String> {
-        Ok(req.target.eq_ignore_ascii_case("self"))
+        Ok(parse_local_receiver(&req.target).is_some())
     }
 
     fn max_inflight(&self, _node_id: &str) -> Option<u32> {
@@ -358,83 +322,261 @@ impl ExecutionBackend for GatewayLocalExecutor {
         true
     }
 
-    fn begin(&self, _req: &DispatchRequest) -> Result<String, String> {
+    /// 受理预检（admission seam：begin Err = 未受理，零记账——派发单不建、
+    /// 漏斗②收账/停车，不静默换人）。专家接收者在此做**雇用三查**：
+    /// 子系统在场 / 专家模式开（agents.experts.enabled fresh-read）/ 专家
+    /// 可解析且 enabled（`resolve` 内含 disabled/空提示词拒绝）。通用
+    /// 接收者（self）无前置条件。
+    fn begin(&self, req: &DispatchRequest) -> Result<String, String> {
+        if let Some(LocalReceiver::Expert(slug)) = parse_local_receiver(&req.target) {
+            let Some(h) = self.experts.as_ref() else {
+                return Err(format!(
+                    "专家「{slug}」不可用：专家子系统未装配（接收者「{}」派发拒绝）",
+                    req.target
+                ));
+            };
+            if !(h.policy)().enabled {
+                return Err(format!(
+                    "专家「{slug}」不可用：专家模式未开启（agents.experts.enabled）"
+                ));
+            }
+            // 可解析性 + enabled + 非空提示词（resolve 内含三拒）。
+            (h.resolve)(&slug)?;
+        }
         Ok(format!("local-{}", uuid::Uuid::new_v4()))
     }
 
     fn submit(&self, task_id: &str, req: DispatchRequest) -> Result<BackendAdmission, String> {
         // 穿越异步边界前持有（spawn 的等待任务要 'static task_id）。
         let task_id = task_id.to_string();
-        let session_key = format!("board_dispatch:{task_id}");
+        let session_key = local_session_key(&task_id);
+        let recv = parse_local_receiver(&req.target).ok_or_else(|| {
+            format!(
+                "本地执行器不识别接收者「{}」（预期 self / expert:<slug>）",
+                req.target
+            )
+        })?;
 
-        // 项目解析（执行根裁决）。绑定失败/无匹配都回落主 loop——执行
-        // 照常，只留 WARN 注明执行根实际位置。绑定成功臂钉交付基线
-        // （执行根 = 项目目录，改动落项目目录，捕获才有意义；回落臂无
-        // 基线 = 无交付捕获，publish 诚实报无可发布物）。
-        let mut baseline: Option<DeliveryBaseline> = None;
-        match self.resolve_project_session(req.issue_id) {
-            Ok(Some((pid, name, dir))) => {
-                match self.projects_manager.bind_session(&session_key, &pid) {
-                    Ok(_) => {
-                        tracing::info!(
-                            "[LocalDispatch] task {task_id} → 项目 loop（{pid} / {name}），执行根 = 项目目录"
-                        );
-                        baseline = pin_local_baseline(&dir, &task_id);
+        // 专家配型（begin 已预检三查——submit 侧重取一次拿提示词与 model
+        // 覆盖；两段之间注册表变化 = 诚实 Err 收场）。model 覆盖走
+        // factory 同源 reload_provider；解析失败分流与 spawn 同款：
+        // degrade 开 = 回落主模型照跑专家提示词 + 尾注记（提示词是价值
+        // 本体，引擎坏不停车）；策略关 = 诚实 Err（派发语义不变形）。
+        let mut expert_system_prompt: Option<String> = None;
+        let mut expert_model_swap: Option<(Arc<dyn nemesis_agent::r#loop::LlmProvider>, String)> =
+            None;
+        let mut prompt = req.prompt.clone();
+        if let LocalReceiver::Expert(slug) = &recv {
+            let handle = self
+                .experts
+                .as_ref()
+                .ok_or_else(|| format!("专家「{slug}」不可用：专家子系统未装配"))?;
+            let policy = (handle.policy)();
+            let d = (handle.resolve)(slug)?;
+            expert_system_prompt = Some(d.prompt);
+            let m = d.model.trim().to_string();
+            if !m.is_empty() {
+                match nemesis_agent::r#loop::ProviderReloader::reload_provider(
+                    self.reloader.as_ref(),
+                    &m,
+                    None,
+                ) {
+                    Ok(provider) => {
+                        expert_model_swap = Some((
+                            provider,
+                            crate::agent_factory::shared::expert_swap_model_name(&m),
+                        ));
                     }
-                    Err(e) => tracing::warn!(
-                        "[LocalDispatch] task {task_id} 项目绑定失败（{pid}）：{e} —— 回落主 loop"
-                    ),
+                    Err(e) => {
+                        if policy.degrade {
+                            tracing::warn!(
+                                expert = %slug,
+                                model = %m,
+                                error = %e,
+                                "[LocalDispatch] expert model alias failed to resolve; degrading to the main model (agents.experts.degrade=true)"
+                            );
+                            prompt.push_str(&format!(
+                                "\n\n[Note: the expert's model '{m}' failed to load ({e}); this sub-agent ran with the default model instead.]"
+                            ));
+                        } else {
+                            return Err(e);
+                        }
+                    }
                 }
-            }
-            Ok(None) => tracing::warn!(
-                "[LocalDispatch] task {task_id} 无对应 L6++ 项目（issue 无项目 / 项目目录未注册）——回落主 loop"
-            ),
-            Err(e) => {
-                tracing::warn!("[LocalDispatch] task {task_id} 项目解析失败：{e} —— 回落主 loop")
             }
         }
 
-        // 先订阅后发布：出站订阅先于入站消息建立，最终回复帧（meta
-        // .session_key = session_key，loop/bus.rs 最终回复盖章）不丢首帧。
-        let rx = self.bus.subscribe_outbound();
+        // 执行根裁决（B2：任务级独立 loop，不再上总线）。有项目归属 =
+        // 项目 loop（执行根 = 项目目录）+ 钉交付基线；项目 loop 不可用 =
+        // **诚实 Err**（执行根错位会在主 workspace 跑项目任务，拒绝发车
+        // 让漏斗②收账，不静默换臂）。无项目归属 = 主持人 loop 回落 +
+        // WARN（执行根 = 主 workspace）；主持人 loop 缺席 = 诚实 Err。
+        let (loop_arc, baseline) = match self.resolve_project_session(req.issue_id) {
+            Ok(Some((pid, name, dir))) => {
+                let l = self.projects_manager.project_loop(&pid).ok_or_else(|| {
+                    format!(
+                        "项目「{name}」执行引擎不可用（项目 loop 未装配/目录失效），本地派发拒绝"
+                    )
+                })?;
+                let baseline = pin_local_baseline(&dir, &task_id);
+                tracing::info!(
+                    "[LocalDispatch] task {task_id} → 项目 loop（{pid} / {name}），执行根 = 项目目录"
+                );
+                (l, baseline)
+            }
+            Ok(None) => {
+                tracing::warn!(
+                    "[LocalDispatch] task {task_id} 无对应 L6++ 项目（issue 无项目 / 项目目录未注册）——回落主持人 loop（执行根 = 主 workspace）"
+                );
+                let l = self.moderator_loop.read().clone().ok_or_else(|| {
+                    "本机执行面不可用：主持人 loop 未装配，本地派发拒绝".to_string()
+                })?;
+                (l, None)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "[LocalDispatch] task {task_id} 项目解析失败：{e}——回落主持人 loop（执行根 = 主 workspace）"
+                );
+                let l = self.moderator_loop.read().clone().ok_or_else(|| {
+                    "本机执行面不可用：主持人 loop 未装配，本地派发拒绝".to_string()
+                })?;
+                (l, None)
+            }
+        };
 
-        // 指令注入（Instruction(BoardDispatch)，msg_class 单轨 2026-11-21）：
-        // 看板本地派发任务轮 = 开真轮的系统指令（busy 静默排队零回执、
-        // Reject 不弹回——派发无人值守，回执/弹回都是给不存在接收方的
-        // 幻影噪音）；构造器烤死 class + instruction_kind 章（旧 `board`
-        // sender 形态退役，task_id 单点走 chat_id）。
-        self.bus.publish_inbound(InboundMessage::instruction(
-            nemesis_types::channel::InstructionKind::BoardDispatch,
-            "web",
-            &task_id,
-            &session_key,
-            req.prompt.clone(),
-        ));
-        tracing::info!(
-            "[LocalDispatch] task {task_id}（issue {}）已入总线（session {session_key}），等待最终回复",
-            req.issue_number
-        );
+        // 在途取消令牌（cancel(task_id) 直达执行链；任务收口自清）。
+        let cancel_token = Arc::new(tokio_util::sync::CancellationToken::new());
+        self.cancel_tokens
+            .lock()
+            .insert(task_id.clone(), cancel_token.clone());
 
-        // 异步等待 + 写回 + 评审触发。submit 立即返回——派发链语义是
-        // 「发车成功」，执行结果经写回链落看板（镜像 RPC ACK 后异步回报）。
+        // 任务级独立 loop（run_detached）：临时 instance 跑完即弃（不走
+        // 总线、不写 session store / chat_log），run_with_trace 全链路同源
+        //（安全 8 层 / guardian / tier / spill / turn_guard）。超时现读
+        //（改配置即时生效，与评审配置同纪律）。submit 立即返回——派发链
+        // 语义是「发车成功」，执行结果经写回链落看板（镜像 RPC ACK 后
+        // 异步回报）。
         let estop_rx = self.estop.subscribe();
         let me = self.clone();
+        let issue_number = req.issue_number;
+        let generation = req.generation;
+        let timeout_secs = local_dispatch_timeout_secs();
+        let deadline = if timeout_secs == 0 {
+            Duration::from_secs(HARD_CAP_SECS)
+        } else {
+            Duration::from_secs(timeout_secs)
+        };
+        tracing::info!(
+            "[LocalDispatch] task {task_id}（issue {issue_number}）已发车（独立 loop 直驱，session {session_key}）"
+        );
         tokio::spawn(async move {
-            me.wait_and_write_back(task_id, session_key, baseline, req.generation, rx, estop_rx)
-                .await
+            let mut estop_rx = estop_rx;
+            // 三臂竞速：执行链 / estop / 超时。run_detached 的 estop 冻结
+            // 也会以 Err 收场——分类面 engaged 优先（Failed 臂归 estop 类）。
+            enum LocalOutcome {
+                Done(String),
+                Failed(String),
+                Estop,
+                Timeout,
+            }
+            let outcome = tokio::select! {
+                r = loop_arc.run_detached(
+                    &prompt,
+                    nemesis_agent::r#loop::DetachedOpts {
+                        label: Some("board_dispatch"),
+                        session_key_override: Some(session_key),
+                        cancel_token: Some(cancel_token.clone()),
+                        system_prompt: expert_system_prompt.as_deref(),
+                        model_swap: expert_model_swap.as_ref(),
+                        ..Default::default()
+                    },
+                ) => match r {
+                    Ok(content) => LocalOutcome::Done(content),
+                    Err(e) => LocalOutcome::Failed(e),
+                },
+                _ = wait_estop(&mut estop_rx) => LocalOutcome::Estop,
+                _ = tokio::time::sleep(deadline) => LocalOutcome::Timeout,
+            };
+            // 叫停收场（rebalance/管理面 cancel 后本任务诚实退出，不写回
+            // ——调用方接管记账，写回会与重派竞态）。
+            me.cancel_tokens.lock().remove(&task_id);
+            if cancel_token.is_cancelled() {
+                tracing::info!("[LocalDispatch] task {task_id} 已被叫停，不写回（调用方接管）");
+                return;
+            }
+            match outcome {
+                LocalOutcome::Done(content) => {
+                    // 捕获落账先行于写回（写回触发评审，账本先 settled）。
+                    // 镜像集群纪律：只在成功收口捕获，任何失败 WARN 不阻断写回。
+                    me.capture_delivery(&task_id, baseline.as_ref());
+                    me.finish(&task_id, "completed", &content, "", generation);
+                }
+                LocalOutcome::Failed(_) if me.estop.is_engaged() => {
+                    // estop 冻结让执行链以 Err 收场：归 estop 类（estop_parked
+                    // 停车机制自然接管后续复评恢复）。
+                    me.finish(
+                        &task_id,
+                        "error",
+                        "本地执行中止：estop 急停触发",
+                        "estop",
+                        generation,
+                    );
+                }
+                LocalOutcome::Failed(e) => {
+                    me.finish(
+                        &task_id,
+                        "error",
+                        &format!("本地执行失败：{e}"),
+                        "error",
+                        generation,
+                    );
+                }
+                LocalOutcome::Estop => {
+                    me.finish(
+                        &task_id,
+                        "error",
+                        "本地执行中止：estop 急停触发",
+                        "estop",
+                        generation,
+                    );
+                }
+                LocalOutcome::Timeout => {
+                    let shown = if timeout_secs == 0 {
+                        HARD_CAP_SECS
+                    } else {
+                        timeout_secs
+                    };
+                    me.finish(
+                        &task_id,
+                        "error",
+                        &format!("本地执行超时（{shown}s）无最终回复"),
+                        "timeout",
+                        generation,
+                    );
+                }
+            }
         });
         Ok(BackendAdmission {
-            canonical_worker: "self".into(),
+            canonical_worker: req.target.trim().to_string(),
             baseline_commit: None,
         })
     }
 
-    /// 本地执行体无按任务叫停面（总线消息不可撤回；等待任务靠 estop
-    /// 全局冻结臂 + 超时兜底收场）——诚实回 false，调用方按「未叫停」
-    /// 处理（rebalance/estop 遍历注册表时本 backend 天然跳过）。reason
-    /// 参数为 trait 统一签名面（本地臂无远端可留痕）。
-    fn cancel(&self, _task_id: &str, _reason: &str) -> Result<bool, String> {
-        Ok(false)
+    /// 本地执行体按任务叫停面（B2）：在途令牌直达 `run_detached` 执行链
+    ///（estop 臂之外的第二收场路径）。令牌在场 = 已发信号（true）；缺席 =
+    /// 任务已收口/未在本机（false，调用方按「未叫停」处理）。reason 参数
+    /// 为 trait 统一签名面（本地臂无远端可留痕）。收场后令牌自清（spawn
+    /// 任务 end-of-life 移除），重复 cancel 诚实回 false。
+    fn cancel(&self, task_id: &str, _reason: &str) -> Result<bool, String> {
+        let token = self.cancel_tokens.lock().get(task_id).cloned();
+        match token {
+            Some(t) => {
+                t.cancel();
+                tracing::info!("[LocalDispatch] task {task_id} 已发叫停信号（执行链取消）");
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     fn status(&self) -> Result<(), String> {
@@ -448,39 +590,8 @@ pub(crate) fn register_gateway_local_executor(executor: Arc<GatewayLocalExecutor
     register_execution_backend(executor as Arc<dyn ExecutionBackend>);
 }
 
-/// 按 session_key 捕获最终回复（首条匹配且非回执即返回）。receipt=true
-/// 的出站是系统回执（busy 排队 ⏳ / slash 确认 / 压缩·限流进度等，生产者
-/// 打标统一定义）—— queue-ack 被当终局回复 → 57ms 空交付
-/// completed，真回复随后无人认领成孤儿。跳过回执继续等真回复。Lagged
-/// 继续等（丢帧只影响中间流量——最终回复是最后一条，等下一条匹配即可）
-/// 并记入 bus 出站 lagged 指标（7 个订阅点统一记账纪律）；Closed = 网关
-/// 停机。
-async fn capture_reply(
-    rx: &mut tokio::sync::broadcast::Receiver<OutboundMessage>,
-    bus: &MessageBus,
-    session_key: &str,
-) -> Option<String> {
-    loop {
-        match rx.recv().await {
-            Ok(msg) => {
-                if msg.meta.receipt {
-                    continue;
-                }
-                if msg.meta.session_key.as_deref() == Some(session_key) {
-                    return Some(msg.content);
-                }
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                bus.record_outbound_lagged(n);
-                tracing::warn!("[LocalDispatch] 出站流 lagged（丢 {n} 帧），继续等待");
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-        }
-    }
-}
-
 /// estop 触发等待：只在 true 态返回（release 边沿不误报）；发送端丢弃
-/// （网关停机）挂起等待——外层 capture/sleep 分支兜底。
+/// （网关停机）挂起等待——外层执行/超时分支兜底。
 async fn wait_estop(estop_rx: &mut tokio::sync::watch::Receiver<bool>) {
     loop {
         if estop_rx.changed().await.is_err() {

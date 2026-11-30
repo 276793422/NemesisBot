@@ -125,6 +125,13 @@ pub(crate) struct ModelProviderReloader {
 }
 
 impl ModelProviderReloader {
+    /// crate 根装配入口（看板本地档执行器 `expert:<slug>` model 覆盖用
+    /// ——字段 pub(super) 不可直构，构造统一走本入口，语义与 spawn 闭包
+    /// 同源：raw config resolve/create/fallback 链）。
+    pub(crate) fn for_home(home: PathBuf, workspace: PathBuf) -> Self {
+        Self { home, workspace }
+    }
+
     /// 读 raw config.json（读/解析失败 = Err，诚实上抛）。
     fn read_raw(&self) -> Result<serde_json::Value, String> {
         let s = nemesis_utils::fsutil::read_config_string(self.home.join("config.json"))
@@ -733,7 +740,10 @@ pub(super) fn inject_spawn_fn(
                                 m,
                                 None,
                             ) {
-                                Ok(provider) => (Some((provider, m.to_string())), String::new()),
+                                Ok(provider) => (
+                                    Some((provider, expert_swap_model_name(m))),
+                                    String::new(),
+                                ),
                                 Err(e) => {
                                     let degrade = experts
                                         .as_ref()
@@ -1074,6 +1084,23 @@ pub(super) fn inject_steer_fn(
             .ok_or_else(|| "agent loop is being rebuilt; retry shortly".to_string())?;
         loop_arc.steer_subagent(id, instruction)
     }));
+}
+
+/// 专家模型覆盖的配对名归一（单一真相源）：原始别名剥 vendor 前缀取裸名
+/// （尾段；无 '/' 即原值，幂等）。
+///
+/// 活 gateway 的 active_model 约定是剥前缀裸名——provider_resolver
+/// `resolve_from_model_config` 对含 '/' 的 model 切尾段；CLI
+/// `model add --default` 写的 `agents.defaults.llm` 也是裸名（见
+/// `nemesis_types::capability::find_model_entry` 文档）。provider 由
+/// reload_provider 按别名条目重建后，配对名必须同口径：直接配原始别名
+/// 会让 codex lane 的 `resolve_codex_model` 对带 '/' 的名字走
+/// 「non-openai model namespace」臂**静默回落 `CODEX_DEFAULT_MODEL`
+/// （gpt-5.2）**——真机实证（2026-11-30 四场景 T2）：专家子代理请求携带
+/// gpt-5.2 被上游 400，主链路（裸名）同端点同模型正常。
+pub(crate) fn expert_swap_model_name(alias: &str) -> String {
+    let a = alias.trim();
+    a.rsplit('/').next().unwrap_or(a).to_string()
 }
 
 /// 图像模型解析（generate_image 注册闸的单一裁决点）。

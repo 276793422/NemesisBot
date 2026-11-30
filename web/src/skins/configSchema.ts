@@ -142,6 +142,21 @@ const FIELDS: Record<string, Omit<SchemaField, 'key' | 'default'>> = {
   'connectors.max_ops_per_hour': { label: '每小时操作上限（0=不限）', type: 'number', range: { min: 0, max: 10_000, step: 1 } },
   'connectors.finance.max_order_qty': { label: '单笔下单数量上限（0=拒绝所有）', type: 'number', range: { min: 0, max: 1_000_000, step: 1 } },
   'connectors.finance.max_orders_per_day': { label: '每日下单笔数上限（0=拒绝所有）', type: 'number', range: { min: 0, max: 10_000, step: 1 } },
+  // ---- board（看板编排，2026-11-30 骨架入模板；运行面在「看板」页，这里登记进
+  // skins 设置 schema 是防漂移 + 设置页可见）----
+  'board.auto_review': { label: '子单 done 自动评审', type: 'boolean' },
+  'board.auto_accept': { label: '评审 PASS 自动验收', type: 'boolean' },
+  'board.auto_close_parent': { label: '全子单 done 自动收父单', type: 'boolean' },
+  'board.max_redispatch': { label: 'FAIL 重派次数上限', type: 'number', range: { min: 0, max: 20, step: 1 } },
+  'board.review.max_turns': { label: '评审取证轮数（0=不限）', type: 'number', range: { min: 0, max: 10, step: 1 } },
+  'board.review.selfcheck': { label: '两段式自检（取证→复核）', type: 'boolean' },
+  'board.review.auto_close_project': { label: '项目自动收口（缺省 opt-in）', type: 'boolean' },
+  'board.review.checkers': { label: '多检查员路数（平票转人工）', type: 'number', range: { min: 1, max: 5, step: 1 } },
+  'board.review.tier': { label: '评审档位', type: 'enum', options: ['thorough', 'fast'] },
+  'board.budget.max_subissues_per_parent': { label: '每父单子单数上限', type: 'number', range: { min: 1, max: 200, step: 1 } },
+  'board.budget.max_total_redispatch': { label: '全局重派总上限（0=关）', type: 'number', range: { min: 0, max: 500, step: 1 } },
+  'board.budget.wall_clock_budget_secs': { label: '墙钟预算（秒，0=关）', type: 'number', range: { min: 0, max: 2_592_000, step: 60 } },
+  'board.budget.max_tokens_per_parent': { label: '每父单 token 预算（0=关）', type: 'number', range: { min: 0, max: 100_000_000, step: 10_000 } },
 }
 
 /** 通道显示名（`channels.<id>.*` 分组标题用）。 */
@@ -194,7 +209,7 @@ const PAGE_TITLES: Record<string, string> = {
   agents: 'Agent 默认', executor: '执行体隔离', terminal: '内嵌终端', gateway: '网关',
   tools: '工具', heartbeat: '心跳', devices: '设备', logging: '日志', security: '安全',
   skills: '技能', forge: 'Forge', cluster: '集群', memory: '记忆', mcp: 'MCP',
-  channels: '通道', connectors: '行动连接器', workflow: '工作流',
+  channels: '通道', connectors: '行动连接器', workflow: '工作流', board: '看板',
 }
 
 /** 编译期默认值按路径查找（drift 测试同时保证此查找不落空）。 */

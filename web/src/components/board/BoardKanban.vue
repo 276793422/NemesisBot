@@ -6,6 +6,8 @@ import { useToast } from '../../composables/useToast'
 import { useBoardChanged } from '../../composables/useBoardChanged'
 import IssueDetailModal from './IssueDetailModal.vue'
 import {
+  EXECUTION_BADGE,
+  EXECUTION_LABEL,
   PRIORITY_BADGE,
   PRIORITY_LABEL,
   STATUS_BADGE,
@@ -253,6 +255,16 @@ useBoardChanged(() => load(true))
               <span class="badge" :class="PRIORITY_BADGE[issue.priority] || 'badge-neutral'">
                 P{{ issue.priority }} {{ PRIORITY_LABEL[issue.priority] || '' }}
               </span>
+              <!-- 执行团队档徽标（看板执行团队双档）：生效档（显式 > 项目档 >
+                   默认本地，后端 issue_to_view 投影）——集群档蓝标醒目，本地
+                   档灰标静默（默认态不抢视线）；旧后端无投影不渲染。 -->
+              <span
+                v-if="issue.effective_execution"
+                class="badge"
+                :class="EXECUTION_BADGE[issue.effective_execution]"
+                :title="`执行团队：${EXECUTION_LABEL[issue.effective_execution]}${issue.execution_source ? '（' + issue.execution_source + '）' : ''}`"
+                data-test="execution-badge"
+              >{{ issue.effective_execution === 'cluster' ? '☁ ' + EXECUTION_LABEL.cluster : EXECUTION_LABEL.local }}</span>
             </div>
             <div class="kanban-card-title">
               {{ issue.title }}

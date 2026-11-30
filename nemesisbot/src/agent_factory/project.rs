@@ -188,7 +188,10 @@ pub(super) fn inject_project_spawn_fn(
                                 m,
                                 None,
                             ) {
-                                Ok(provider) => (Some((provider, m.to_string())), String::new()),
+                                Ok(provider) => (
+                                    Some((provider, shared::expert_swap_model_name(m))),
+                                    String::new(),
+                                ),
                                 Err(e) => {
                                     let degrade = experts
                                         .as_ref()

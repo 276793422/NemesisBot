@@ -577,7 +577,14 @@ pub fn confirm_plan_core(
         };
         // required_backend 已在 parse_plan 归一（严格臂校验写回/宽和臂非法
         // 置空），此处只做空白防波；不参与职能降级（backend 闸与职能正交）。
-        let backend = sub.required_backend.trim();
+        // 修复6 confirm 级防御归一："process" 与空串同义——全节点皆可进程
+        // 执行，process 闸无信息量（提示词规则 10 同步「不要填 process」；
+        // parse 两臂已归一，此处兜住绕过 parse 的直填路径：旧快照重放/
+        // 手工 confirm/replan）。前提：未来出现不可跑进程的节点类型时回看。
+        let mut backend = sub.required_backend.trim();
+        if backend.eq_ignore_ascii_case("process") {
+            backend = "";
+        }
         // 里程碑单标记归一（触点体系 P3）：只有父单是体验型（experience
         // 档）才落库 planner 的 milestone 标记——父单非体验档时该标记
         // 无消费方，清零（防上游误标把普通单挂进原型闸）。档位判定走

@@ -6,10 +6,13 @@ import { useBoardChanged } from '../../composables/useBoardChanged'
 import { useBoardActors } from '../../composables/useBoardActors'
 import { on, off } from '../../composables/useSSE'
 import {
+  EXECUTION_BADGE,
+  EXECUTION_LABEL,
   PRIORITY_BADGE,
   PRIORITY_LABEL,
   STATUS_BADGE,
   TRANSITIONS,
+  executionEditable,
   fmtTime,
   statusLabel,
   statusTitle,
@@ -62,6 +65,12 @@ interface Issue {
   origin: { origin_type: string; origin_id: string } | null
   created_at: number
   updated_at: number
+  /** 执行团队档（看板执行团队双档）：null = 未表态（继承项目档/默认本地）。 */
+  execution?: 'local' | 'cluster' | null
+  /** 生效档投影（issue_to_view 附带）：显式 > 项目档 > 默认本地 的裁决
+   *  结果 + 来源注记（显式档/项目档/默认档）——徽标与接收者列表数据源。 */
+  effective_execution?: 'local' | 'cluster'
+  execution_source?: string
   /** 依赖上游投影（2026-10-15 需求①）：issue.get 附带。旧后端无此键。 */
   depends_on?: Array<{ id: number; number: string; status: string }>
   /** 在途派发投影（B14）：issue.get 附带，撤回派发按钮的显示依据；无在途不插键。 */
@@ -219,6 +228,106 @@ const canDispatch = computed(
     ['backlog', 'todo', 'in_progress', 'in_review'].includes(detail.value.status),
 )
 
+// --- 执行团队档（看板执行团队双档）---
+// 生效档显示用后端投影 effective_execution（显式 > 项目档 > 默认本地，
+// 单点裁决）；编辑框锚原始 execution（'' = 撤销表态回继承）。改档状态
+// 窗口：只有 backlog/todo 可改（executionEditable）；在途/终态只读展示。
+interface ExpertEntry {
+  slug: string
+  name: string
+  enabled: boolean
+}
+const localExperts = ref<ExpertEntry[]>([])
+const tierEditing = ref<'' | 'local' | 'cluster'>('')
+const tierDirty = ref(false)
+
+const effectiveExecution = computed<'local' | 'cluster'>(
+  () => (detail.value?.effective_execution as 'local' | 'cluster' | undefined) ?? 'local',
+)
+const executionSourceNote = computed(() => detail.value?.execution_source || '默认档')
+
+async function loadLocalExperts() {
+  try {
+    const r = await request('experts', 'list', {})
+    localExperts.value = (r?.experts || []) as ExpertEntry[]
+  } catch {
+    localExperts.value = [] // 专家子系统未装配（CLI/headless 形态）→ 只列通用
+  }
+}
+
+function resetTierEditing() {
+  tierEditing.value = detail.value?.execution ?? ''
+  tierDirty.value = false
+}
+
+async function applyExecution() {
+  if (!detail.value || busy.value) return
+  busy.value = true
+  try {
+    const r = await request('board', 'issue.set_execution', {
+      id: detail.value.id,
+      // '' = 显式 null：撤销单据表态，回落项目档继承（后端 set_issue_execution
+      // 的「缺键/显式 null = 继承」语义同形）。
+      execution: tierEditing.value === '' ? null : tierEditing.value,
+    })
+    detail.value = r?.issue || detail.value
+    tierDirty.value = false
+    toast.success(
+      `执行团队已更新：${EXECUTION_LABEL[effectiveExecution.value]}（${executionSourceNote.value}）`,
+    )
+    emit('changed')
+  } catch (e: any) {
+    toast.error('改档失败: ' + e)
+    resetTierEditing() // 回读库内真态（在途/终态等拒绝不残留编辑值）
+  } finally {
+    busy.value = false
+  }
+}
+
+// 本地档接收者（通用子agent + 已雇佣且启用的专家）——派发/指派/重派三处
+// 下拉共用单一数据源（双档纪律：本地档绝不出现集群节点名与 manager/worker
+// 形态；集群档不出现本地接收者。档位错配后端双拒兜底，前端源头不给错误
+// 选项——弹窗混列两种节点正是本次修复的缺陷）。
+const localReceiverOptions = computed<{ value: string; label: string }[]>(() => {
+  const opts = [{ value: 'self', label: '通用子agent（模型自选角色）' }]
+  for (const e of localExperts.value) {
+    if (e.enabled) opts.push({ value: `expert:${e.slug}`, label: `专家：${e.name}` })
+  }
+  return opts
+})
+
+// 派发接收者单一数据源（随生效档切换）：
+// - 集群档 → 集群 worker 节点（现行形态）；
+// - 本地档 → 通用子agent（self，执行 loop 模型自选角色）+ 已雇佣且启用的
+//   专家（expert:<slug>；停用专家不在列——派发面会诚实拒绝，源头消灭）。
+const dispatchTargetOptions = computed<{ value: string; label: string }[]>(() => {
+  if (effectiveExecution.value === 'local') return localReceiverOptions.value
+  return workerNodes.value.map((n: any) => ({
+    value: n.id,
+    label: `${n.name} (${n.id})${n.online ? '' : ' · 离线'}`,
+  }))
+})
+
+// 指派候选模式（随生效档切换）：本地档 = 本地接收者单下拉
+// （assignee_type=worker + assignee_id=词表值，dispatch 端
+// parse_local_receiver 认）；集群档 = manager（本机）/worker 节点（现行形态）。
+const localAssignMode = computed(() => effectiveExecution.value === 'local')
+
+// 档位切换后旧选中不在新列表 → 清空防幽灵值（集群节点 id 残留进本地档
+// 派发会被档位冲突拒绝）。
+watch(dispatchTargetOptions, (opts) => {
+  if (dispatchTarget.value && !opts.some((o) => o.value === dispatchTarget.value)) {
+    dispatchTarget.value = ''
+  }
+})
+
+// 档位切换后指派侧同样清旧：集群形态选中（manager_self/节点 id）不残留进
+// 本地档（提交即档位冲突拒绝），本地接收者值不残留进集群档。
+watch(localAssignMode, () => {
+  detailAssignType.value = ''
+  detailAssignId.value = ''
+})
+
 function fmtSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
@@ -227,11 +336,20 @@ function fmtSize(bytes: number): string {
 
 function assigneeLabel(issue: Issue): string {
   if (!issue.assignee) return '未指派'
+  // 本地接收者形态优先（本地档指派 wire = assignee 'worker' + id=词表值；
+  // 未知 slug 回退原始值不猜名）。
+  const aid = issue.assignee_id ?? ''
+  if (aid === 'self') return '通用子agent'
+  if (aid.startsWith('expert:')) {
+    const slug = aid.slice('expert:'.length)
+    const e = localExperts.value.find((x) => x.slug === slug)
+    return e ? `专家：${e.name}` : aid
+  }
   // 指派目标可读名（H1 单一解析层；未知 id 回退原始 id）。
   if (issue.assignee === 'manager_self') return 'manager（本机）'
   // assignee_id 可空（Issue 接口 string | null）：actorName 入参与回退值都
   // 归一为 string（vue-tsc TS2345；id 为 null 时回退空串，不再渲染 "null"）。
-  return `worker: ${actorName(issue.assignee_id ?? '') ?? issue.assignee_id ?? ''}`
+  return `worker: ${actorName(aid) ?? aid}`
 }
 
 function allowedTargets(status: string): string[] {
@@ -292,11 +410,13 @@ async function loadDetail(silent = false) {
     if (props.issueId !== id) return
     detail.value = r?.issue || null
     if (!silent) {
-      // 仅显式加载重置指派下拉/派发目标；后台静默换新不动用户正在编辑的表单态。
+      // 仅显式加载重置指派下拉/派发目标/改档编辑框；后台静默换新不动
+      // 用户正在编辑的表单态。
       detailAssignType.value = ''
       detailAssignId.value = ''
       dispatchTarget.value =
         detail.value?.assignee === 'worker' ? detail.value?.assignee_id || '' : ''
+      resetTierEditing()
     }
   } catch (e: any) {
     if (props.issueId !== id) return
@@ -345,7 +465,7 @@ interface DecisionInfo {
 const decision = ref<DecisionInfo | null>(null)
 const decisionNote = ref('') // 可选附言：非空时先落评论留痕再执行动作
 const decisionMore = ref(false) // 「更多上下文」折叠
-const decisionTarget = ref('') // 重派目标（online_nodes / workerNodes 融合）
+const decisionTarget = ref('') // 重派目标（本地档=本地接收者；集群档=online_nodes / workerNodes）
 // 父单/项目特化中间档（2026-10-15 用户反馈：复评死循环没有出路）：
 // decisionExtra 切换子卡（补验收标准 / 打回子单），三态互斥。
 const decisionExtra = ref<'' | 'ac' | 'sendback'>('')
@@ -821,12 +941,15 @@ const planReadyInfo = computed(() => decision.value?.plan_ready ?? null)
 const decisionOnlineNodes = computed(
   () => (decision.value?.online_nodes || []).filter((n) => !!n.name),
 )
-// 重派目标单一数据源（2026-10-17 去重根修）：后端权威投影 online_nodes
+// 重派/打回目标单一数据源（2026-10-17 去重根修 + 2026-11-29 双档门）：
+// 本地档 → 本地接收者（通用子agent/专家，终身档内恒定——后端重派词表外
+// 回落 self 同语义，绝不落集群节点）；集群档 → 后端权威投影 online_nodes
 // （在线非本机，按 name 寻址）非空时只渲染它；集群离线/投影缺失时才回退
 // workerNodes（注册表全部 worker，按 id 寻址，dispatch 端 name/id 均收）。
 // 此前两组无条件拼接，同一在线节点渲染两次（案例：2 worker 显示 4 项）；
 // role 过滤只留 worker（coordinator 等非执行角色不在重派目标域）。
 const redispatchTargetOptions = computed(() => {
+  if (effectiveExecution.value === 'local') return localReceiverOptions.value
   const online = decisionOnlineNodes.value.filter((n) => !n.role || n.role === 'worker')
   if (online.length > 0) {
     return online.map((n) => ({
@@ -838,6 +961,13 @@ const redispatchTargetOptions = computed(() => {
     value: n.id,
     label: `${n.name}（${n.online ? '在线' : '离线'}）`,
   }))
+})
+
+// 档位切换后重派选中清旧（集群节点名残留进本地档提交即档位冲突拒绝）。
+watch(redispatchTargetOptions, (opts) => {
+  if (decisionTarget.value && !opts.some((o) => o.value === decisionTarget.value)) {
+    decisionTarget.value = ''
+  }
 })
 
 // --- AI 拆解（Swarm M1）：两段式 —— 一段 issue.plan（异步 planner，
@@ -1026,6 +1156,7 @@ watch(
       loadDecision()
       loadAttachments()
       loadWorkerNodes()
+      loadLocalExperts() // 本地档接收者下拉数据源（失败诚实降级只列通用）
       recoverPlan() // BUG-①：打开即查未确认计划（ready 恢复确认入口 / running 转 planning）
     } else {
       // 关闭（父组件置空 issueId）→ 清 detail 让根 v-if="detail" 收起弹层。
@@ -1071,9 +1202,17 @@ async function assign(clear: boolean) {
   try {
     const payload: any = { id: detail.value.id }
     if (!clear) {
-      payload.assignee_type = detailAssignType.value
-      payload.assignee_id =
-        detailAssignType.value === 'manager_self' ? 'local' : detailAssignId.value.trim()
+      if (localAssignMode.value) {
+        // 本地档：单下拉选中值即接收者词表值（self / expert:<slug>），
+        // wire 语义 assignee_type=worker + assignee_id=词表值（dispatch 端
+        // parse_local_receiver 认；manager_self 在本地档不出现——双档纪律）。
+        payload.assignee_type = 'worker'
+        payload.assignee_id = detailAssignId.value.trim()
+      } else {
+        payload.assignee_type = detailAssignType.value
+        payload.assignee_id =
+          detailAssignType.value === 'manager_self' ? 'local' : detailAssignId.value.trim()
+      }
     }
     await request('board', 'issue.assign', payload)
     toast.success(clear ? '已清空指派' : '已指派')
@@ -1362,7 +1501,7 @@ async function downloadAttachment(a: AttachmentRow) {
             <div v-if="decisionActions.some(a => a.needsTarget)" class="decision-target-row">
               <span class="muted">重派到：</span>
               <select v-model="decisionTarget" class="form-select" style="max-width: 280px;" data-test="decision-target">
-                <option value="">选择节点…</option>
+                <option value="">{{ localAssignMode ? '选择本地接收者…' : '选择节点…' }}</option>
                 <option v-for="n in redispatchTargetOptions" :key="'rt-' + n.value" :value="n.value">{{ n.label }}</option>
               </select>
             </div>
@@ -1412,7 +1551,7 @@ async function downloadAttachment(a: AttachmentRow) {
                 data-test="sendback-feedback"
               ></textarea>
               <select v-model="decisionTarget" class="form-select" style="max-width: 280px;" data-test="sendback-target">
-                <option value="">打回到节点…</option>
+                <option value="">{{ localAssignMode ? '打回到本地接收者…' : '打回到节点…' }}</option>
                 <!-- 与重派目标同一单一数据源（此前两组节点源无条件拼接：同一
                      在线节点渲染两次、无 role 过滤——redispatch 去重根修的漏改面） -->
                 <option v-for="n in redispatchTargetOptions" :key="'sb-' + n.value" :value="n.value">{{ n.label }}</option>
@@ -1525,37 +1664,88 @@ async function downloadAttachment(a: AttachmentRow) {
           </div>
         </div>
 
-        <!-- 指派 -->
+        <!-- 执行团队档（看板执行团队双档）：生效档徽标 + 待办类可改档
+             （决议 #2 状态窗口：backlog/todo 可改，在途/终态只读）。
+             '' = 撤销显式表态回继承（项目档/默认本地）。 -->
         <div class="form-group">
-          <label class="form-label">指派</label>
+          <label class="form-label">执行团队</label>
           <div class="assign-row">
-            <select v-model="detailAssignType" class="form-select" style="max-width: 180px;">
-              <option value="">选择…</option>
-              <option value="manager_self">manager（本机）</option>
-              <option value="worker">worker 节点</option>
-            </select>
-            <select
-              v-if="detailAssignType === 'worker' && workerNodes.length"
-              class="form-select"
-              v-model="detailAssignId"
-              style="max-width: 260px;"
-            >
-              <option value="">选择 worker…</option>
-              <option v-for="n in workerNodes" :key="n.id" :value="n.id">{{ `${n.name} (${n.id})${n.online ? '' : ' · 离线'}` }}</option>
-            </select>
-            <input
-              v-else-if="detailAssignType === 'worker'"
-              class="form-input"
-              v-model="detailAssignId"
-              placeholder="节点 id"
-              style="max-width: 200px;"
-            />
-            <button class="btn btn-sm" :disabled="busy || !detailAssignType" @click="assign(false)">指派</button>
-            <button class="btn btn-sm btn-ghost" :disabled="busy || !detail.assignee" @click="assign(true)">清空</button>
+            <span
+              class="badge"
+              :class="EXECUTION_BADGE[effectiveExecution]"
+              :title="`生效档：${EXECUTION_LABEL[effectiveExecution]}（来源：${executionSourceNote}）`"
+              data-test="execution-badge"
+            >{{ EXECUTION_LABEL[effectiveExecution] }}</span>
+            <template v-if="executionEditable(detail.status)">
+              <select
+                class="form-select"
+                v-model="tierEditing"
+                style="max-width: 220px;"
+                :disabled="busy"
+                data-test="execution-edit-select"
+                @change="tierDirty = true"
+              >
+                <option value="">跟随项目档（默认本地）</option>
+                <option value="local">本地执行</option>
+                <option value="cluster">集群执行</option>
+              </select>
+              <button
+                class="btn btn-sm"
+                :disabled="busy || !tierDirty"
+                title="落库改档（'' = 撤销显式表态，回落项目档继承）"
+                data-test="execution-apply"
+                @click="applyExecution"
+              >应用</button>
+            </template>
+            <span v-else class="muted">待办类状态（backlog/todo）才可改档；在途/终态锁定</span>
           </div>
         </div>
 
-        <!-- 派发执行（W2 P2 派发链路） -->
+        <!-- 指派（随生效档切换双形态）：本地档 = 本地接收者单下拉
+             （通用子agent/专家，词表值直落 assignee_id）；集群档 =
+             manager（本机）/worker 节点。本地档绝不出现集群节点与
+             manager/worker 形态（双档纪律，弹窗源头不给错误选项）。 -->
+        <div class="form-group">
+          <label class="form-label">指派</label>
+          <div class="assign-row">
+            <template v-if="localAssignMode">
+              <select v-model="detailAssignId" class="form-select" data-test="assign-local-select" style="max-width: 280px;">
+                <option value="">选择本地接收者…</option>
+                <option v-for="o in localReceiverOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+              </select>
+              <button class="btn btn-sm" :disabled="busy || !detailAssignId" @click="assign(false)">指派</button>
+              <button class="btn btn-sm btn-ghost" :disabled="busy || !detail.assignee" @click="assign(true)">清空</button>
+            </template>
+            <template v-else>
+              <select v-model="detailAssignType" class="form-select" style="max-width: 180px;">
+                <option value="">选择…</option>
+                <option value="manager_self">manager（本机）</option>
+                <option value="worker">worker 节点</option>
+              </select>
+              <select
+                v-if="detailAssignType === 'worker' && workerNodes.length"
+                class="form-select"
+                v-model="detailAssignId"
+                style="max-width: 260px;"
+              >
+                <option value="">选择 worker…</option>
+                <option v-for="n in workerNodes" :key="n.id" :value="n.id">{{ `${n.name} (${n.id})${n.online ? '' : ' · 离线'}` }}</option>
+              </select>
+              <input
+                v-else-if="detailAssignType === 'worker'"
+                class="form-input"
+                v-model="detailAssignId"
+                placeholder="节点 id"
+                style="max-width: 200px;"
+              />
+              <button class="btn btn-sm" :disabled="busy || !detailAssignType" @click="assign(false)">指派</button>
+              <button class="btn btn-sm btn-ghost" :disabled="busy || !detail.assignee" @click="assign(true)">清空</button>
+            </template>
+          </div>
+        </div>
+
+        <!-- 派发执行（W2 P2 派发链路；接收者列表随生效档切换——本地档 =
+             通用子agent/已雇佣专家，集群档 = worker 节点） -->
         <div class="form-group" v-if="canDispatch">
           <label class="form-label">派发执行</label>
           <div class="assign-row">
@@ -1563,14 +1753,15 @@ async function downloadAttachment(a: AttachmentRow) {
               class="form-select"
               v-model="dispatchTarget"
               style="max-width: 260px;"
+              data-test="dispatch-target-select"
             >
-              <option value="">选择 worker…</option>
-              <option v-for="n in workerNodes" :key="n.id" :value="n.id">{{ `${n.name} (${n.id})${n.online ? '' : ' · 离线'}` }}</option>
+              <option value="">选择接收者…</option>
+              <option v-for="o in dispatchTargetOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
             </select>
             <button
               class="btn btn-sm btn-primary"
               :disabled="busy || !dispatchTarget"
-              title="把 issue 作为任务派给 worker 执行，结果自动写回评论"
+              title="把 issue 作为任务派给接收者执行，结果自动写回评论"
               @click="dispatchIssue"
             >派发 →</button>
             <button
@@ -1580,7 +1771,8 @@ async function downloadAttachment(a: AttachmentRow) {
               :title="`撤回在途派发（worker=${detail.active_dispatch.worker_id}）：只撤派发，单据保留可直接重派；worker 迟到回报会被写回幂等丢弃`"
               @click="cancelDispatchIssue"
             >⏹ 撤回派发</button>
-            <span class="muted">派发后 issue 转进行中；worker 回报 → 自动写结果评论并转评审中</span>
+            <span v-if="effectiveExecution === 'local'" class="muted">本地档：任务由本机任务级独立 agent 执行（与集群成员身份无关）；派发到集群节点会被档位冲突拒绝</span>
+            <span v-else class="muted">派发后 issue 转进行中；worker 回报 → 自动写结果评论并转评审中</span>
           </div>
         </div>
 

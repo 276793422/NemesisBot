@@ -396,11 +396,13 @@ pub async fn sweep_missing_archives(
         else {
             continue; // 无终态派发（在途/未派 = 档案本来就还没有）
         };
-        // 本地派发（target="self"）没有远端 worker：无档案可拉、对 "self"
-        // 发 transfer_pull 只会 peer unresolvable 刷屏（Err 臂「下轮重试」
-        // 无去重 = 每 sweep 周期永续 WARN）。执行记录在 master 本机会话
-        // 日志里，档案簿记不适用 worker 回推语义。
-        if latest.worker_id == "self" {
+        // 本地派发（接收者词 self / expert:<slug>，词表判定
+        // [`nemesis_workflow_core::dispatch::parse_local_receiver`]——双档
+        // B2 后本地账本 worker_id 落的是原始接收者词，字面 == "self" 判不中
+        // expert:*，漏网单会对着不存在的节点永续 transfer_pull 刷屏）没有
+        // 远端 worker：无档案可拉。执行记录在 master 本机，档案簿记不适用
+        // worker 回推语义。
+        if nemesis_workflow_core::dispatch::parse_local_receiver(&latest.worker_id).is_some() {
             continue;
         }
         let task_id = &latest.task_id;

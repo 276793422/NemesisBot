@@ -37,6 +37,11 @@ mod fallback_chain_tests;
 #[cfg(test)]
 mod reloader_tests;
 
+// BUG-20261130-004：专家模型覆盖配对名归一测试（无 feature
+// 门——纯字符串逻辑默认构建必跑；模块名含 expert_swap 对齐过滤词）。
+#[cfg(test)]
+mod expert_swap_model_name_tests;
+
 // 项目 loop 工厂测试（非 cluster 门控——与 tests.rs 的
 // #![cfg(feature = "cluster")] 顶部门不同，本模块默认构建必跑；模块名含
 // "projects" 对齐 goal 门命令 `cargo test -p nemesisbot projects` 的过滤词）。
@@ -527,7 +532,9 @@ pub(crate) fn apply_default_chat_mode(
 mod cluster;
 mod main;
 mod project;
-mod shared;
+// pub(crate)：crate 根 local_dispatch（看板本地档执行器）取
+// ModelProviderReloader 构造入口——不是只在本模块内用的私有件。
+pub(crate) mod shared;
 mod spec;
 
 #[cfg(feature = "cluster")]

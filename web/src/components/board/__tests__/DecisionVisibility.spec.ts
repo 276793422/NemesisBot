@@ -67,6 +67,11 @@ const NU = {
   stopped_at: '2026-10-15T07:38:00Z',
 }
 
+// 双档夹具钉（看板执行团队双档）：集群档显式表态 + 生效投影——重派/打回
+// 目标下拉随生效档切换，集群节点名只在集群档在列（本文件决策面板用例
+// 走集群节点目标域）。
+const TIER_PIN = { execution: 'cluster', effective_execution: 'cluster', execution_source: '单据显式档' }
+
 const PLAN_READY = { plan_id: 'plan-dv-1', subs_count: 3, created_age_secs: 30 }
 
 beforeEach(() => {
@@ -287,7 +292,7 @@ describe('IssueDetailModal 决策面板（F2）', () => {
       attention: false,
       handoff: null,
       online_nodes: [{ name: 'node-b', role: 'worker', professions: ['dev'], tier: 'big' }],
-    })
+    }, TIER_PIN)
     await flushPromises()
     await w.find('[data-test="decision-act-redispatch-main"]').trigger('click')
     await flushPromises()
@@ -309,7 +314,7 @@ describe('IssueDetailModal 决策面板（F2）', () => {
     // （nodes.list）此前无条件拼接，同一在线节点渲染两次。两组同装
     // 才钉得住旧 bug——nodes.list 返回同两台 worker（旧代码出 4 项）。
     requestMock.mockImplementation((_m: string, cmd: string, data: any) => {
-      if (cmd === 'issue.get') return Promise.resolve({ issue: issue({ status: 'in_review', comments: [], activity: [] }) })
+      if (cmd === 'issue.get') return Promise.resolve({ issue: issue({ status: 'in_review', comments: [], activity: [], ...TIER_PIN }) })
       if (cmd === 'issue.decision')
         return Promise.resolve({
           needs_user: { ...NU, suggested_action: 'redispatch' },
@@ -345,7 +350,7 @@ describe('IssueDetailModal 决策面板（F2）', () => {
 
   it('重派下拉回退：在线组为空才用注册表 worker（coordinator 不进目标域）', async () => {
     requestMock.mockImplementation((_m: string, cmd: string, data: any) => {
-      if (cmd === 'issue.get') return Promise.resolve({ issue: issue({ status: 'in_review', comments: [], activity: [] }) })
+      if (cmd === 'issue.get') return Promise.resolve({ issue: issue({ status: 'in_review', comments: [], activity: [], ...TIER_PIN }) })
       if (cmd === 'issue.decision')
         return Promise.resolve({
           needs_user: { ...NU, suggested_action: 'redispatch' },
@@ -503,7 +508,7 @@ describe('IssueDetailModal 决策面板（F2）', () => {
   it('打回部分失败（create 成功 + dispatch 失败）→ warn 指明返工单号，不谎报「打回失败」', async () => {
     const child = issue({ id: 58, number: 'NB-58', title: '导出缺列', status: 'done', parent_issue_id: 1, project_id: 7, priority: 2 })
     requestMock.mockImplementation((_m: string, cmd: string, data: any) => {
-      if (cmd === 'issue.get') return Promise.resolve({ issue: issue({ status: 'in_review', comments: [], activity: [] }) })
+      if (cmd === 'issue.get') return Promise.resolve({ issue: issue({ status: 'in_review', comments: [], activity: [], ...TIER_PIN }) })
       if (cmd === 'issue.decision')
         return Promise.resolve({
           issue: 'NB-1', issue_id: 1, status: 'in_review',
@@ -554,8 +559,10 @@ describe('IssueDetailModal 父单中间档（2026-10-15 用户反馈：复评死
   }
 
   function mountParentish(issueOver: Record<string, unknown> = {}, children: any[] = []) {
+    // 默认钉集群档（双档门：打回/重派目标下拉随生效档切换——本 describe
+    // 全走集群节点名目标；显式传 issueOver 可覆盖）。
     requestMock.mockImplementation((_m: string, cmd: string, data: any) => {
-      if (cmd === 'issue.get') return Promise.resolve({ issue: issue({ status: 'in_review', comments: [], activity: [], ...issueOver }) })
+      if (cmd === 'issue.get') return Promise.resolve({ issue: issue({ status: 'in_review', comments: [], activity: [], ...TIER_PIN, ...issueOver }) })
       if (cmd === 'issue.decision')
         return Promise.resolve({
           issue: 'NB-1', issue_id: 1, status: 'in_review',
@@ -608,7 +615,7 @@ describe('IssueDetailModal 父单中间档（2026-10-15 用户反馈：复评死
   it('打回已完成子单 → 返工单承接：issue.create（挂父单）→ issue.dispatch 新单', async () => {
     const child = issue({ id: 55, number: 'NB-55', title: '渲染循环卡顿', status: 'done', parent_issue_id: 1, project_id: 7, priority: 2 })
     requestMock.mockImplementation((_m: string, cmd: string) => {
-      if (cmd === 'issue.get') return Promise.resolve({ issue: issue({ status: 'in_review', comments: [], activity: [] }) })
+      if (cmd === 'issue.get') return Promise.resolve({ issue: issue({ status: 'in_review', comments: [], activity: [], ...TIER_PIN }) })
       if (cmd === 'issue.decision')
         return Promise.resolve({
           issue: 'NB-1', issue_id: 1, status: 'in_review',
@@ -672,7 +679,7 @@ describe('IssueDetailModal 父单中间档（2026-10-15 用户反馈：复评死
   it('返工单 project_id 回落父单：子单无项目时不从项目视图消失', async () => {
     const child = issue({ id: 57, number: 'NB-57', title: '路径查询超时', status: 'done', parent_issue_id: 1, project_id: null, priority: 1 })
     requestMock.mockImplementation((_m: string, cmd: string) => {
-      if (cmd === 'issue.get') return Promise.resolve({ issue: issue({ status: 'in_review', comments: [], activity: [], project_id: 7 }) })
+      if (cmd === 'issue.get') return Promise.resolve({ issue: issue({ status: 'in_review', comments: [], activity: [], project_id: 7, ...TIER_PIN }) })
       if (cmd === 'issue.decision')
         return Promise.resolve({
           issue: 'NB-1', issue_id: 1, status: 'in_review',

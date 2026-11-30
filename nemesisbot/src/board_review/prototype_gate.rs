@@ -852,14 +852,13 @@ async fn gate_fail_arm(
         info!("[BoardReview] issue {issue_id} 机器闸 FAIL 复核期间已有在途派发接管，重派让位");
         return;
     }
-    let dispatch_result = if target.eq_ignore_ascii_case("self") {
-        nemesis_workflow_core::dispatch::dispatch_issue_local(
-            &store,
-            issue_id,
-            &reviewer,
-            Some(&gap),
-        )
-    } else {
+    // 发车统一走 core 入口（双档 B2 收编）：本地接收者词（self /
+    // expert:<slug>）由 core 入口档位闸委托本地执行面（与 FAIL 重派
+    // / WSAPI issue.dispatch 同源）；集群节点名走集群 core；档位冲突
+    // 由入口闸 loud 拒绝 → 下 Err 臂停车挂卡。不再拆 self 分臂
+    //（core 入口臂存在前 self 走 core 会以「未知节点」⛔ 停车的历史
+    // 问题已由入口臂根治）。
+    let dispatch_result = {
         // B2.4 编排穿透收敛：执行面解析装配侧现求值 + 核心 pub API。
         let backend = nemesis_web::handlers::board::resolve_remote_backend(
             &target,

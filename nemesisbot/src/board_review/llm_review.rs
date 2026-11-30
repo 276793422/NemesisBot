@@ -5,11 +5,13 @@
 use super::*;
 
 /// 模式选择（纯函数；单测钉死）：仅当配置轮数 >1（或 **0=不限**）才开
-/// 执行型取证。最近派发 worker 是本机节点 → `ReadOnly`（全只读白名单）；
-/// 远端 worker → `EvidenceOnly`（档案围栏工具单件——工件虽在远端执行，
-/// 交付档案已合并到本机，可取证）；无派发历史（人工转入 in_review 的手工
-/// 单）保持 `NoTools` 历史形态（零派发=零档案合并记录，工具无输入）。
-/// `max_turns=1` 恒为 `NoTools`（与历史行为字节等价）。
+/// 执行型取证。最近派发 worker 是本机节点**或本地档接收者词**
+/// （`self` / `expert:<slug>`，双档 B2 后本地账本 worker_id = 接收者词；
+/// 工件就在本机项目目录工作树，只读白名单可就地取证）→ `ReadOnly`
+/// （全只读白名单）；远端 worker → `EvidenceOnly`（档案围栏工具单件——
+/// 工件虽在远端执行，交付档案已合并到本机，可取证）；无派发历史（人工
+/// 转入 in_review 的手工单）保持 `NoTools` 历史形态（零派发=零档案合并
+/// 记录，工具无输入）。`max_turns=1` 恒为 `NoTools`（与历史行为字节等价）。
 ///
 /// `cfg_max_turns=0` = 不限取证轮数（对齐 max_tool_iterations /
 /// llm_timeout_secs 的 0=不限惯例； web-FPS 评审预算耗尽事故
@@ -27,8 +29,13 @@ pub(crate) fn pick_review_tool_mode(
         return ReviewToolMode::NoTools;
     }
     let max_turns = if unlimited { u32::MAX } else { cfg_max_turns };
+    // 注意 `.map(f).is_some()` 陷阱：f 返回 Option，map 会得到双层
+    // Option（Some(None)），外层 is_some 恒真 ≡ last_worker.is_some()。
+    // 必须先解内层（is_some_and 闭包内判）才是「是本地接收者词」。
+    let local_word = last_worker
+        .is_some_and(|w| nemesis_workflow_core::dispatch::parse_local_receiver(w).is_some());
     match last_worker {
-        Some(w) if w == local_node => ReviewToolMode::ReadOnly { max_turns },
+        Some(w) if w == local_node || local_word => ReviewToolMode::ReadOnly { max_turns },
         Some(_) => ReviewToolMode::EvidenceOnly { max_turns },
         None => ReviewToolMode::NoTools,
     }

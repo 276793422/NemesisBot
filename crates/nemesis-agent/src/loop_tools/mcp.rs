@@ -885,10 +885,11 @@ LLM 日志:
 用法: `nemesisbot issue <子命令>`
 
 子命令:
-  create <标题> [--priority N]    建单（NB-N 自动编号）
+  create <标题> [--priority N] [--execution local|cluster]    建单（NB-N 自动编号；--execution 声明执行团队档，缺省继承项目档）
   list / get <编号>               列出 / 查看单据
   assign <编号> --assignee <a>    指派（typed `type:id` 形态；--clear 解除）
   status <编号> <状态>            状态机转移（backlog/todo/in_progress/in_review/done/cancelled）
+  execution <编号> <local|cluster|inherit>  执行团队改档（仅待办类状态可改；inherit=清除显式档回继承项目档）
   reopen <编号>                   取消单重开回 backlog
   comment <编号> <内容>           评论
   projects                        列出项目

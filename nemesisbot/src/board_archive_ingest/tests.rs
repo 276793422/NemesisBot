@@ -1392,6 +1392,30 @@ async fn sweep_sweep_missing_archives_leg2_transport_matrix() {
         0,
         "本地派发无档案可拉，禁止对 self 发 RPC"
     );
+
+    // (f) 本地派发专家接收者（worker_id="expert:cpp"）→ 同样不拉（G1 根修：
+    // 本地账本 worker_id = 原始接收者词，字面 == "self" 判不中 expert:*，
+    // 漏网单会对着不存在的节点永续 transfer_pull 刷屏；词表判定一次覆盖）。
+    let f = fixture("d5-expert");
+    f.store
+        .insert_dispatch(
+            "local-t-d5x",
+            f.issue_id,
+            "expert:cpp",
+            &Actor::agent("node-a"),
+        )
+        .unwrap();
+    f.store
+        .finish_dispatch("local-t-d5x", dispatch_state::DONE)
+        .unwrap();
+    let fake = FakeTransport::new(vec![]);
+    let seen = tokio::sync::Mutex::<std::collections::HashSet<String>>::default();
+    sweep_missing_archives(&f.store, &f.deps.workspace, &fake, &seen).await;
+    assert_eq!(
+        fake.call_count(),
+        0,
+        "本地专家派发无档案可拉，禁止对 expert:* 发 RPC"
+    );
 }
 
 /// replay_pending_merges 守卫臂：estop / 未冻结 / 冻结但无目录。

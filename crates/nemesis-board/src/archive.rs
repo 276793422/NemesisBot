@@ -197,7 +197,7 @@ pub struct ProjectManifest {
 }
 
 /// `.gitignore` 内容：投影文件不进版本库；跟踪树 = 工作集 + artifacts/
-/// （依赖任务产物流转通道）。 落盘、 git 化时生效。
+/// （依赖任务产物流转通道）+ docs/ 交付文档。 落盘、 git 化时生效。
 ///
 /// **自排除**（`.gitignore` 行）：ingest 合并前的 pre-merge 落定（commit_worktree
 /// 的 `add_all`）尊重 ignore 规则——不排除自身则.gitignore 会被第一次 pre-merge
@@ -206,6 +206,27 @@ pub struct ProjectManifest {
 /// 工作集。注：ignore 规则对已跟踪文件无效（存量仓库需 `git rm --cached
 /// .gitignore` 一次性迁出）。
 pub const GITIGNORE_CONTENT: &str = concat!(
+    "# nemesis-board 项目档案：投影文件可从 board.db 重建，不进版本库（goal B6）\n",
+    "# git 跟踪树 = 工作集（代码 + artifacts/ 交付物 + docs/ 交付文档）\n",
+    "/project.json\n",
+    "/timeline.jsonl\n",
+    "# 投影件精确排除（不整目录吞 docs/——其余 docs/ 交付文档属工作集）\n",
+    "/docs/plan.md\n",
+    "/docs/review/\n",
+    "/docs/summary.md\n",
+    "/records/\n",
+    "# 依赖任务运行垃圾：解释器缓存/包管理目录不进交付树\n",
+    "__pycache__/\n",
+    "*.pyc\n",
+    ".pytest_cache/\n",
+    "node_modules/\n",
+    ".gitignore\n",
+);
+
+/// 旧版 `.gitignore` 内容（垃圾段/收窄前的机器形态）。仅作**精确迁移**
+/// 比对基准：盘上内容与它逐字节相等 = 机器产物（无用户意志）→ ensure_scaffold
+/// 原地升级到当前 [`GITIGNORE_CONTENT`]；不等于任何机器版本 = 用户改过 → 不动。
+pub(crate) const GITIGNORE_CONTENT_V1: &str = concat!(
     "# nemesis-board 项目档案：投影文件可从 board.db 重建，不进版本库（goal B6）\n",
     "# git 跟踪树 = 工作集（代码 + artifacts/ 交付物）\n",
     "/project.json\n",
@@ -247,6 +268,34 @@ pub fn ensure_scaffold(
     if !gitignore.exists() {
         std::fs::write(&gitignore, GITIGNORE_CONTENT)
             .map_err(|e| format!("创建 .gitignore 失败: {e}"))?;
+    } else {
+        // 精确迁移臂（修复4/5）：与旧版逐字节相等 = 机器产物（无用户
+        // 意志）→ 原地升级新内容（.gitignore 自身不入库，历史不改写）；
+        // 用户改过 → 原样保留 + 一次性提示（用户自行取舍——若要让垃圾
+        // 段/收窄生效需手工合并，或 `git rm --cached <已入库垃圾>` 一次性
+        // 清理存量）。
+        let stale = std::fs::read(&gitignore)
+            .map(|b| b == GITIGNORE_CONTENT_V1.as_bytes())
+            .unwrap_or(false);
+        if stale {
+            std::fs::write(&gitignore, GITIGNORE_CONTENT)
+                .map_err(|e| format!("升级 .gitignore 失败: {e}"))?;
+        } else {
+            let current = std::fs::read(&gitignore)
+                .map(|b| b == GITIGNORE_CONTENT.as_bytes())
+                .unwrap_or(false);
+            if !current {
+                static HINT_SHOWN: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                if HINT_SHOWN.set(()).is_ok() {
+                    tracing::warn!(
+                        "[BoardArchive] 项目 {} 的 .gitignore 与内置模板不一致（用户定制，保留不动）；\
+                         内置新增的垃圾段（__pycache__ 等）与 docs/ 收窄排除不会生效，\
+                         如需生效请手工合并；已入库垃圾可 `git rm --cached` 一次性迁出",
+                        name
+                    );
+                }
+            }
+        }
     }
     Ok(fresh)
 }

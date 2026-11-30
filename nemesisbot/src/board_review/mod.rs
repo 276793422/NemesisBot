@@ -1354,11 +1354,18 @@ async fn review_issue(
     {
         if deps.selfcheck.has_inflight(issue_id) {
             warn!("[BoardReview] issue {issue_id} 已有在途自检取证，跳过重复挂起，按现有结论处置");
-        } else if dispatches.last().map(|d| d.worker_id.as_str()) == Some(deps.identity.node_id()) {
-            // 本机 worker：工件就在本机，取证走 执行型评审轮（或人工），
-            // 不绕 peer_chat 自发自收。
+        } else if dispatches.last().is_some_and(|d| {
+            d.worker_id.as_str() == deps.identity.node_id()
+                || nemesis_workflow_core::dispatch::parse_local_receiver(&d.worker_id).is_some()
+        }) {
+            // 本机 worker / 本地档派发（接收者词 self / expert:<slug>，双档
+            // B2 后本地账本 worker_id = 接收者词而非节点 id）：工件就在本机
+            // （本地执行根 = 项目目录工作树），取证走 执行型评审轮（或人工），
+            // 不绕 peer_chat 自发自收——本地词若落下方集群取证臂，
+            // dispatch_selfcheck 对着接收者词发 submit_peer_chat 必败
+            // （⛔ 取证派发失败 → 转人工），全自动流转在本地档断裂。
             info!(
-                "[BoardReview] issue {issue_id} worker 为本机节点，取证需求交给执行型验收/人工，不另发自检"
+                "[BoardReview] issue {issue_id} worker 为本机节点/本地派发，取证需求交给执行型验收/人工，不另发自检"
             );
         } else {
             // estop 检查点（发车前）：急停中不发自检，停车等释放。
@@ -1646,41 +1653,60 @@ async fn review_issue(
             issue.acceptance_criteria.as_deref().unwrap_or(""),
         ]);
         if !plan.is_empty() {
-            let checks = delivery_checks_for(deps, &dispatches);
-            let statuses = nemesis_board::reconcile_check_plan(&plan, &checks);
-            let unmet: Vec<&nemesis_board::CheckPlanStatus> = statuses
-                .iter()
-                .filter(|s| !s.ran || s.ok == Some(false))
-                .collect();
-            if !unmet.is_empty() {
-                let gap = format!(
-                    "必检计划未满足：计划内 {} 项必检项未跑或失败（SKIP≠PASS）——交付不完整。未满足项：{}",
-                    unmet.len(),
-                    unmet
-                        .iter()
-                        .map(|s| format!(
-                            "`{}`（{}）",
-                            s.check,
-                            if s.ran { "执行失败" } else { "未执行" }
-                        ))
-                        .collect::<Vec<_>>()
-                        .join("、")
+            // 本地档诚实跳过（双档混源 G5）：本地交付 checks 捕获接线缺席
+            // （capture 恒传空 Vec——「本地无 checks 捕获接线，诚实缺席」），
+            // 对账恒「未执行」= 本地单 PASS 恒降级 FAIL → 本地重派循环到
+            // 熔断。必检闸对本档证据结构不成立，跳过 + 评论注记留痕
+            // （checks 捕获接线 = 远期项；集群档证据结构成立，闸照常）。
+            if dispatches.last().is_some_and(|d| {
+                nemesis_workflow_core::dispatch::parse_local_receiver(&d.worker_id).is_some()
+            }) {
+                warn!(
+                    "[BoardReview] issue {issue_id} 本地档交付无 checks 捕获接线，必检计划闸诚实跳过（require_check_plan 对本地档不生效）"
                 );
-                output.verdict = nemesis_board::ReviewVerdict::Fail;
-                output.gap = gap.clone();
-                output
-                    .reasons
-                    .push("必检计划未满足（评审门强制，SKIP≠PASS）".to_string());
                 let _ = post_review_comment(
                     store,
                     issue_id,
                     deps.identity.node_id(),
-                    &format!(
-                        "🔍 必检计划闸：评审结论 PASS 但计划内必检项未全部执行通过，按交付不完整降级 FAIL 处置（重派/转人工走既有 FAIL 流程）。\n\n{}",
-                        nemesis_board::render_check_plan_reconciliation(&statuses)
-                    ),
+                    "ℹ 必检计划闸跳过：本单为本地档交付，本地执行面暂无检查证据捕获接线（delivery.checks 恒空）——按「未执行恒 FAIL」对账会误杀本地交付，必检闸诚实跳过。人工请按任务文本中的反引号命令自行核验。",
                 );
-                warn!("[BoardReview] issue {issue_id} 必检计划未满足：PASS 降级 FAIL（{gap}）");
+            } else {
+                let checks = delivery_checks_for(deps, &dispatches);
+                let statuses = nemesis_board::reconcile_check_plan(&plan, &checks);
+                let unmet: Vec<&nemesis_board::CheckPlanStatus> = statuses
+                    .iter()
+                    .filter(|s| !s.ran || s.ok == Some(false))
+                    .collect();
+                if !unmet.is_empty() {
+                    let gap = format!(
+                        "必检计划未满足：计划内 {} 项必检项未跑或失败（SKIP≠PASS）——交付不完整。未满足项：{}",
+                        unmet.len(),
+                        unmet
+                            .iter()
+                            .map(|s| format!(
+                                "`{}`（{}）",
+                                s.check,
+                                if s.ran { "执行失败" } else { "未执行" }
+                            ))
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    );
+                    output.verdict = nemesis_board::ReviewVerdict::Fail;
+                    output.gap = gap.clone();
+                    output
+                        .reasons
+                        .push("必检计划未满足（评审门强制，SKIP≠PASS）".to_string());
+                    let _ = post_review_comment(
+                        store,
+                        issue_id,
+                        deps.identity.node_id(),
+                        &format!(
+                            "🔍 必检计划闸：评审结论 PASS 但计划内必检项未全部执行通过，按交付不完整降级 FAIL 处置（重派/转人工走既有 FAIL 流程）。\n\n{}",
+                            nemesis_board::render_check_plan_reconciliation(&statuses)
+                        ),
+                    );
+                    warn!("[BoardReview] issue {issue_id} 必检计划未满足：PASS 降级 FAIL（{gap}）");
+                }
             }
         }
     }
@@ -1921,6 +1947,16 @@ async fn review_issue(
                     "round": round,
                     "reasons": render_reasons(&output.reasons),
                 }),
+            );
+            // 本地交付工作集落定（双档混源基线接续，G4）：本地档单收货后
+            // 改动还以脏工作树形态留在项目目录，同项目下一个集群单的基线
+            // 导出（HEAD 树）将不含本次改动——收货即落一笔 commit，基线
+            // 接续成立。集群单此处工作树已被合并同步，天然 no-op。
+            // best-effort：失败 warn + 评论注记，不阻塞验收。
+            settle_local_delivery_worktree(
+                deps,
+                &issue,
+                dispatches.last().map(|d| d.task_id.as_str()),
             );
         }
         ReviewAction::SuggestManual => {
@@ -2542,19 +2578,15 @@ async fn review_issue(
                 info!("[BoardReview] issue {issue_id} FAIL 复核期间已有在途派发接管，重派让位");
                 return Ok(true);
             }
-            // 发车分臂：target="self" 走单机本地执行面（一等公民，与集群
-            // 是否启用无关——"self" 不是集群概念，canonical_peer_id("self")
-            // 必然无解，走 core 会以「未知节点：self」⛔ 停车，本地单重派
-            // 全断。语义与 WSAPI issue.dispatch / flow 自动
-            // 派发的 self 分臂同源；其余目标照旧走集群 core。
-            let dispatch_result = if target.eq_ignore_ascii_case("self") {
-                nemesis_workflow_core::dispatch::dispatch_issue_local(
-                    store,
-                    issue_id,
-                    &reviewer,
-                    Some(&gap),
-                )
-            } else {
+            // 发车统一走 core 入口（双档 B2 收编）：本地接收者词
+            // （self / expert:<slug>）由 core 入口档位闸委托本地执行面
+            // （语义与 WSAPI issue.dispatch / flow 自动派发同源）；集群
+            // 节点名走集群 core。档位冲突（本地档派集群节点 / 集群档派
+            // 本地词）由入口闸 loud 拒绝 → Err 臂停车留痕。本地执行器
+            // 未装配同样在 core 内诚实报错——此处不再拆 self 分臂
+            //（core 入口臂存在前 self 走 core 会以「未知节点」⛔ 停车
+            // 的历史问题已由入口臂根治）。
+            let dispatch_result = {
                 // B2.4 编排穿透收敛：执行面解析装配侧现求值 + 核心 pub API。
                 let backend = nemesis_web::handlers::board::resolve_remote_backend(
                     &target,

@@ -556,6 +556,22 @@ fn 兜底目标_三档_钉住_拓扑闸_能力后端不松弛() {
     );
 }
 
+/// 修复6 回归钉：required_backend=None/空（未设闸）时**不查** backend 宣告
+/// ——未宣告 runtime_backend 的节点不因闸缺席而排除（None = 闸不存在，
+/// fail-closed 只对在闸需求生效）。归一后 process 单永不带闸（parse/confirm
+/// 已归一空串），本钉保障「未设闸 = 宣告无关」这一步不再回退。
+#[test]
+fn 无后端需求不查backend宣告() {
+    let store = open_store("no-backend-need");
+    let plain = plain_issue(&store, "无需求单");
+    // cand() 助手自带 runtime_backend=None——未宣告节点对无需求单必须 ✓。
+    let detail = match_failure_detail(&plain, &[cand("w", "W", "worker", &[])]);
+    assert!(
+        detail.contains('✓') && !detail.contains("缺:"),
+        "无后端需求时未宣告 backend 不得成为缺口：{detail}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 匹配失败明细：逐硬条件镜像（与 rank_peers 判定面同构）
 // ---------------------------------------------------------------------------

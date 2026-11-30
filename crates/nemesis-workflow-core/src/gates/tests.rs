@@ -291,6 +291,13 @@ fn 闸四_在途占用_重复派发拒() {
             ..Default::default()
         })
         .expect("create issue");
+    let issue = store
+        .set_issue_execution(
+            issue.id,
+            Some(nemesis_board::models::ExecutionTier::Cluster),
+            &actor(),
+        )
+        .expect("钉集群档（集群路径夹具；默认档=本地）");
 
     // 首派发车（过全闸 + 发车链），产生 dispatched 在途记录。
     crate::dispatch::dispatch_issue_core(

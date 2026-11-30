@@ -60,6 +60,10 @@ pub(super) fn issue_needs_attention(store: &BoardStore, issue: &nemesis_board::I
 /// 状态 active/in_progress、非空、全部顶层父单 done。cancelled 子单的
 /// 范围缺口闸在评审侧（review_project_completion）复核，此处不做子孙
 /// 遍历（触发面保持便宜；误触发由评审侧诚实跳过兜底）。
+/// 修复2（四场景真机发现#5）：伞单（origin_type=project，project.create
+/// 自动启动的容器单）不挡资格——它无工作语义、常驻 backlog，混入顶层
+/// 集合会把自动收口永久挡死；排除后仍须非空且全 done（全壳单无实单
+/// = 不 eligible，项目启动瞬间不误触发）。
 /// B1.5 零 cfg 纪律解除 cfg 门（store-only 体，核心编排层不随 cluster 裁剪）。
 pub fn project_completion_eligible(store: &Arc<BoardStore>, project_id: i64) -> bool {
     let Ok(project) = store.get_project(project_id) else {
@@ -77,8 +81,20 @@ pub fn project_completion_eligible(store: &Arc<BoardStore>, project_id: i64) -> 
     let parents: Vec<_> = top
         .into_iter()
         .filter(|i| i.parent_issue_id.is_none())
+        .filter(|i| !is_umbrella_issue(i))
         .collect();
     !parents.is_empty() && parents.iter().all(|p| p.status == IssueStatus::Done)
+}
+
+/// 伞单判定（容器单；修复2 单一真相源）：origin_type=project 的顶层
+/// 单据 = project.create 自动启动建出的项目壳单，无工作语义（工作在其
+/// 子单/孙单上），不参与收口资格判定（评审侧防御复核、retrigger 前置
+/// 闸、启动重放同款消费）。
+pub fn is_umbrella_issue(issue: &nemesis_board::Issue) -> bool {
+    issue
+        .origin
+        .as_ref()
+        .is_some_and(|o| o.origin_type == "project")
 }
 
 /// 项目收口触发面：顶层父单落 done 时调用（on_issue_settled 与
@@ -420,8 +436,8 @@ pub async fn project_resume(
     Ok(out)
 }
 
-/// 非 cluster 桩已于 ④-g 整体退役（拍板：编排无条件在，只差 backend——
-/// 调用方传空候选池 + 恒 None backend = 无匹配候选诚实停车）。
+// 非 cluster 桩已于 ④-g 整体退役（拍板：编排无条件在，只差 backend——
+// 调用方传空候选池 + 恒 None backend = 无匹配候选诚实停车）。
 
 // B1.5 钩子槽收编：resume 回放钩子（RESUME_REPLAY_HOOK 族）与合并停车
 // 重试钩子（RETRY_MERGE_HOOK 族）物理迁入 writeback.rs（语义零变更）；
@@ -1528,8 +1544,8 @@ pub(super) fn spawn_project_auto_start(
     Ok(issue)
 }
 
-/// 非 cluster 编译变体已于 ④-g 整体退役（拍板：编排无条件在，只差
-/// backend——统一 `fire_autopilot` 经 `backend_of` 接缝覆盖两形态）。
+// 非 cluster 编译变体已于 ④-g 整体退役（拍板：编排无条件在，只差
+// backend——统一 `fire_autopilot` 经 `backend_of` 接缝覆盖两形态）。
 
 /// autopilot 的 cron job 即时登记/跟随更新。cron 服务未注入
 /// （单测/极简构建）时跳过——gateway 启动同步会以 store 为准补注册。

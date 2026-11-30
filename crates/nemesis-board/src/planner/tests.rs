@@ -718,7 +718,9 @@ fn planner_prompt_declares_required_capabilities_contract() {
 // -----------------------------------------------------------------------
 
 /// 严格臂：值域外（docker/podman/空格形态等）→ PlanParseError 回灌（模型
-/// 下轮自纠）；大小写不敏感是设计语义——"VM"/" Process" 归一为合法值。
+/// 下轮自纠）；大小写不敏感是设计语义——"VM" 归一为合法值；修复6 归一
+/// 兜底——"process" 与空串同义（全节点皆可进程执行，process 闸无信息量），
+/// 归一为空串放行、不拒绝（老输出/手填容错）。
 #[test]
 fn backend_invalid_value_rejected_and_normalized_in_strict_parse() {
     // 值域外 → 回灌。
@@ -728,11 +730,11 @@ fn backend_invalid_value_rejected_and_normalized_in_strict_parse() {
     // 大小写 + 前后空白归一（就地写回归一值）。
     let plan = parse_plan(r#"[{"title":"子甲","required_backend":"VM"}]"#).unwrap();
     assert_eq!(plan[0].required_backend, "vm");
+    // 修复6：process → 空串（归一不拒绝；与「无后端需求」同义）。
     let plan = parse_plan(r#"[{"title":"子甲","required_backend":"  Process  "}]"#).unwrap();
-    assert_eq!(plan[0].required_backend, "process");
-    // 合法值原样通过。
+    assert_eq!(plan[0].required_backend, "", "process 必须归一为空串");
     let plan = parse_plan(r#"[{"title":"子甲","required_backend":"process"}]"#).unwrap();
-    assert_eq!(plan[0].required_backend, "process");
+    assert_eq!(plan[0].required_backend, "", "process 必须归一为空串");
 }
 
 /// 缺字段 / 空串 / 空白 = 无后端需求（serde default 零迁移；闸不过）。
@@ -753,12 +755,14 @@ fn lenient_final_round_clears_invalid_backend_without_downgrade_entry() {
     let raw = r#"[
         {"title":"子甲","required_backend":"lxc"},
         {"title":"子乙","required_backend":"VM"},
-        {"title":"子丙"}
+        {"title":"子丙","required_backend":"process"},
+        {"title":"子丁"}
     ]"#;
     let lp = parse_plan_lenient(raw).unwrap();
     assert_eq!(lp.plan[0].required_backend, "", "非法后端置空");
     assert_eq!(lp.plan[1].required_backend, "vm", "合法项归一保留");
-    assert_eq!(lp.plan[2].required_backend, "");
+    assert_eq!(lp.plan[2].required_backend, "", "修复6：process 归一为空串");
+    assert_eq!(lp.plan[3].required_backend, "");
     assert!(lp.downgraded.is_empty(), "backend 不进职能降级台账");
     // 宽和臂对整体非 JSON 的失败面与严格版一致。
     assert!(parse_plan_lenient("not json").is_err());

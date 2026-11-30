@@ -10,6 +10,7 @@
 /// 汇报格式五段以 nemesis-board::report 为准（交付线程首评 / 验收
 /// agent 同源解析；此处只引用）。
 use nemesis_board::REPORT_FORMAT_SECTION;
+use nemesis_board::models::ExecutionTier;
 use nemesis_board::{Actor, AssignmentType, IssueStatus, PARK_NOTICE_MARK};
 
 use crate::backend::{DispatchRequest, ExecutionBackend};
@@ -23,6 +24,32 @@ use crate::selector::{
     pick_target_by_matcher, rank_dispatch_candidates,
 };
 use std::sync::Arc;
+
+/// 本地档接收者词表（看板执行团队双档 B2）：`self` = 通用子代理（LLM
+/// 自选角色 spawn 面执行）；`expert:<slug>` = 专家子代理（persona 商店
+/// 在册专家，slug 定向）。`None` = 非本地接收者形态（集群节点名/id）——
+/// 档位冲突检测的判定基元。`self` 大小写不敏感（词法层与集群节点名同款
+/// 纪律）；`expert:` 前缀大小写敏感、slug trim 后非空。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalReceiver {
+    /// 通用子代理（本地档缺省接收者；自动派发池 = `["self"]` 常量）。
+    General,
+    /// 专家子代理（显式定向，不进自动池——专家是稀缺定向资源，不自动选）。
+    Expert(String),
+}
+
+/// 解析接收者词 → 本地接收者形态。集群臂（`dispatch_issue_core` 档位闸）
+/// 与本地执行器（`can_run` 问询）共用同一词表，不漂移。
+pub fn parse_local_receiver(word: &str) -> Option<LocalReceiver> {
+    let w = word.trim();
+    if w.eq_ignore_ascii_case("self") {
+        return Some(LocalReceiver::General);
+    }
+    w.strip_prefix("expert:")
+        .map(|slug| slug.trim())
+        .filter(|slug| !slug.is_empty())
+        .map(|slug| LocalReceiver::Expert(slug.to_string()))
+}
 
 /// issue → worker 任务提示词（`issue.dispatch` 的 peer_chat content）。
 /// worker 端按普通任务 prompt 走自己的 agent（工具/安全层照常生效），
@@ -201,6 +228,31 @@ file: 锚点在派发端 workspace 解析实核，远端任务的交付文件不
     ))
 }
 
+/// 执行团队生效档投影注入（双档共享面）：`effective_execution` +
+/// `execution_source` 两键写入给定 JSON object。`issue_to_view`（详情/
+/// 派发结果）与 web 侧 `issue.list` 行构造共用——列表行不走
+/// `issue_to_view` 全量序列化（轻行手插投影），漏接会让看板徽标在
+/// 生产 UI 全灭（真机 UAT 实证）。解析真相源 =
+/// `BoardStore::effective_execution` 单点；解析失败（项目行缺席等
+/// 防御性）降级本地档投影，不炸视图。
+pub fn inject_execution_projection(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    store: &nemesis_board::store::BoardStore,
+    issue: &nemesis_board::Issue,
+) {
+    let (eff_tier, eff_source) = store
+        .effective_execution(issue)
+        .unwrap_or((nemesis_board::models::ExecutionTier::Local, "默认档"));
+    obj.insert(
+        "effective_execution".to_string(),
+        serde_json::json!(eff_tier.as_str()),
+    );
+    obj.insert(
+        "execution_source".to_string(),
+        serde_json::json!(eff_source),
+    );
+}
+
 /// issue → 看板视图 JSON（列表/详情/派发结果三处共用投影）。本体自
 /// web views.rs 下沉（③-c-1）；web 侧保薄转发稳定 `views::` 路径。
 pub fn issue_to_view(
@@ -241,6 +293,10 @@ pub fn issue_to_view(
             serde_json::to_value(subscribers).unwrap_or_default(),
         );
         obj.insert("depends_on".to_string(), serde_json::json!(depends_on));
+        // 执行团队生效档投影（看板执行团队双档）：显式 > 项目档 > 默认本地
+        // 的裁决结果 + 归属来源（前端徽标/接收者列表随档切换的数据源——
+        // 原始 `execution` 是可空表态位，UI 无从裁决项目档继承）。
+        inject_execution_projection(obj, store, issue);
         // 在途派发投影：撤回派发按钮的显示依据（有在途才显示）；
         // None 不插键（前端 undefined falsy）。只投影撤回需要的最小面。
         if let Some(d) = store.get_active_dispatch(issue.id)? {
@@ -353,9 +409,9 @@ pub fn mark_parent_blocked_if_stalled(
 
 /// 派发闸 → 登记 task + 派发绑定 → 推进 in_progress → fire-and-forget 发
 /// peer_chat RPC。`issue.dispatch`（WSAPI）与 gateway 的 autopilot 定时
-/// 触发共用。`target="self"` 在入口即委托本地执行面（五闸单一真相源 =
-/// [`dispatch_gates`]，本地臂同源）
-/// [`dispatch_issue_local`]（BUG 单点下沉，全部调用方生效）。
+/// 触发共用。本地接收者词表（`target` = self / expert:<slug>）在入口档位
+/// 闸即委托本地执行面 [`dispatch_issue_local`]（档位冲突 loud 拒绝；集群
+/// 档内 self/expert:* 同拒，BUG 单点下沉形态保留，全部调用方生效）。
 /// `backend` 是**已解析**的执行面（三源：注册表归属 → 临时集群适配器
 /// 兜底 → None；解析留在装配侧 [`crate::backend`] 消费方——核心对来源
 /// 零感知，抽象无漏判据之一）。`None` = 零集群调用面（FakeBackend 全流程
@@ -370,16 +426,40 @@ pub fn dispatch_issue_core(
     actor: &Actor,
     review_feedback: Option<&str>,
 ) -> Result<serde_json::Value, String> {
-    // target="self" 单机本地执行面（一等公民，BUG 单点下沉）：
-    // "self" 不是集群概念（canonical_peer_id 必然查无此节点），恒委托
-    // [`dispatch_issue_local`]（五闸由本地臂过同一份 [`dispatch_gates`]）。
-    // 分臂放在入口最前 = WSAPI 手动派发 / conflict
-    // resume 重派 / 送达失败 sweep 重试 / auto_dispatch（本地单
-    // assignee_id="self"）/ autopilot / plan 依赖波 / board_bus 认领等
-    // 全部调用方一处语义生效，不再逐调用方补分臂。集群未装配（None）
-    // 也照常本地执行。
-    if target.eq_ignore_ascii_case("self") {
-        return dispatch_issue_local(store, issue_id, actor, review_feedback);
+    // 档位前置闸（看板执行团队双档 B2）：生效档 = 单据显式 > 项目档 >
+    // 默认本地（[`nemesis_board::BoardStore::effective_execution`] 单一
+    // 解析点）。本地接收者词表（self / expert:<slug>，[`parse_local_receiver`]）
+    // 只允许在本地档派发；集群档收到本地词 = 档位冲突 loud 拒绝（提示改档
+    // 或改接收者，不猜不改派）；本地档收到集群节点名同理。分臂放在入口
+    // 最前 = WSAPI 手动派发 / conflict resume 重派 / 送达失败 sweep 重试 /
+    // flow / autopilot / board_bus 认领等全部调用方一处语义生效，不再逐
+    // 调用方补分臂。分闸先于五闸（[`dispatch_gates`]）——档位是路由决策，
+    // 冲突单连闸都不必进。
+    let issue_pre = store.get_issue(issue_id)?;
+    let (effective_tier, tier_source) = store.effective_execution(&issue_pre)?;
+    let local_word = match parse_local_receiver(target) {
+        Some(recv) => {
+            if effective_tier == ExecutionTier::Cluster {
+                return Err(format!(
+                    "档位冲突：单据生效档位为集群档（{tier_source}），接收者「{target}」是本地档形态（self = 通用子代理；expert:<slug> = 专家子代理）——本机参与竞争请用集群节点名或混源开关，或先把单据/项目改回本地档"
+                ));
+            }
+            Some(match recv {
+                LocalReceiver::General => "self".to_string(),
+                LocalReceiver::Expert(slug) => format!("expert:{slug}"),
+            })
+        }
+        None => {
+            if effective_tier == ExecutionTier::Local {
+                return Err(format!(
+                    "档位冲突：单据生效档位为本地档（{tier_source}），接收者「{target}」不是本地接收者（self = 通用子代理；expert:<slug> = 专家子代理）——请改接收者，或把单据/项目改到集群档"
+                ));
+            }
+            None
+        }
+    };
+    if let Some(word) = local_word {
+        return dispatch_issue_local(store, issue_id, &word, actor, review_feedback);
     }
 
     // B1.4 五闸合一：远端臂五闸（estop/冲突冻结/状态/查重/计划）单一
@@ -607,34 +687,39 @@ pub fn dispatch_issue_core(
     }))
 }
 
-/// target="self" 单机本地派发：B1.4 五闸合一——闸门（estop/冲突冻结/
-/// 状态/查重/计划）单一真相源 = [`dispatch_gates`]（与集群臂同源，本
-/// 函数不再镜像五闸）；本函数承载账务链（经验注入 → attempt →
-/// prompt → 账本开账 → claim("self") → 派发里程碑 → in_progress → 指派
-/// 回填），只把「集群 RPC 发车」换成「本地执行器上总线」。submit 失败 =
-/// 任务从未开始，走 同款回滚（finish FAILED + 账本收口 + 状态/指派
-/// 回退 + ⛔ SEND_FAILURE_MARK 评论，sweep 按 MARK 前缀识别重试候选）。
-/// 本地面无 push_dispatch_baseline（对端收件箱协议）/无 canonical_peer_id
-/// （目标恒字面 "self"）/无 remote file 锚点闸（执行根在本机，file: 锚
-/// 可达）——三处省略是本地形态的结构性差异，不是闸门缺口。
+/// target=本地接收者 单机本地派发（看板执行团队双档 B2）：`receiver` =
+/// 本地接收者词（`self` = 通用子代理 / `expert:<slug>` = 专家子代理，
+/// 词表与归一化见 [`parse_local_receiver`]；调用方是 [`dispatch_issue_core`]
+/// 入口档位闸——本函数不再重复校验词表/档位）。五闸合一——闸门（estop/
+/// 冲突冻结/状态/查重/计划）单一真相源 = [`dispatch_gates`]（与集群臂同
+/// 源）；本函数承载账务链（经验注入 → attempt → prompt → 账本开账 →
+/// claim(receiver) → 派发里程碑 → in_progress → 指派回填），只把「集群
+/// RPC 发车」换成「本地执行器」。submit 失败 = 任务从未开始，走 同款
+/// 回滚（finish FAILED + 账本收口 + 状态/指派回退 + ⛔ SEND_FAILURE_MARK
+/// 评论，sweep 按 MARK 前缀识别重试候选）。本地面无 push_dispatch_baseline
+/// （对端收件箱协议）/无 canonical_peer_id（目标 = 接收者词）/无 remote
+/// file 锚点闸（执行根在本机，file: 锚可达）——三处省略是本地形态的
+/// 结构性差异，不是闸门缺口。
 pub fn dispatch_issue_local(
     store: &Arc<nemesis_board::store::BoardStore>,
     issue_id: i64,
+    receiver: &str,
     actor: &Actor,
     review_feedback: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     // B1.2：本地执行面 = 注册表中的 "local" backend（装配缺席 = 诚实
     // 拒绝，与旧 OnceLock 未装配同语义）。执行器预检保持在最前（B1.4 ⑥
     // fail-fast 统一位次）。
-    let backend = crate::backend::execution_backend_by_id("local")
-        .ok_or("本地执行器未装配（网关未安装本地派发面），target=\"self\" 不可用")?;
+    let backend = crate::backend::execution_backend_by_id("local").ok_or_else(|| {
+        format!("本地执行器未装配（网关未安装本地派发面），接收者「{receiver}」不可用")
+    })?;
 
     // B1.4 五闸合一：五闸（estop/冲突冻结/状态/查重/计划）单一真相源 =
-    // [`dispatch_gates`]，与集群臂同源（镜像两份自此合一；flow 显式
-    // "self" 派发直入本函数，同过这份闸）。
+    // [`dispatch_gates`]，与集群臂同源（镜像两份自此合一；flow 显式本地
+    // 接收者派发直入本函数，同过这份闸）。
     let issue = dispatch_gates(store, issue_id)?;
 
-    let target = "self";
+    let target = receiver;
     // .5：经验注入段在 prompt 组装前检索（镜像 core）。
     let (experience_section, experience_ids) = render_issue_experience_section(store, &issue);
     // 重派轮次 = 历史派发行数 + 1（镜像 core）。
@@ -684,7 +769,7 @@ pub fn dispatch_issue_local(
         tracing::warn!("[Board] team_memory use_count 更新失败（不影响派发）：{e}");
     }
 
-    // 2. 原子占用闸（BUG-2 镜像 core；claim 目标 = "self"）。
+    // 2. 原子占用闸（BUG-2 镜像 core；claim 目标 = 接收者词）。
     //    远端签名升级：bool → Option<i64>（代际号）；None = 已被占用
     //    → 竞态取消；Some(generation) 随执行器请求下行、写回时原样
     //    回声（写回闸拒绝旧代迟到回调——本地形态同一语义）。
@@ -767,7 +852,7 @@ pub fn dispatch_issue_local(
     // 派发成功 = 单据回到执行轨道（镜像 core）。
     archive_handoff_best_effort(&issue.number);
     tracing::info!(
-        "[Board] 本地派发落定：issue #{} → self（task {task_id}）",
+        "[Board] 本地派发落定：issue #{} → {target}（task {task_id}）",
         issue.number
     );
     Ok(serde_json::json!({
@@ -803,15 +888,21 @@ pub fn dispatch_issue_for_flow_core(
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(|t| t.to_string());
-    // target="self" 单机本地执行面（一等公民，无回退语义）：恒走本地执行
-    // 器直驱本机 AgentLoop，与集群是否在无关（不走 RPC 回环；集群
-    // RPC-loopback-to-self 仍以显式节点名/id 达成）。分支置于候选池解析
-    // 之前——"self" 不是集群概念。字面量大小写不敏感（词法层与集群同款）。
-    if pinned.as_deref().map(|t| t.eq_ignore_ascii_case("self")) == Some(true) {
-        return match dispatch_issue_local(store, issue.id, actor, None) {
+    // 本地接收者形态钉住（self / expert:<slug>，词表判定
+    // [`parse_local_receiver`]）：走 [`dispatch_issue_core`] 入口（档位闸
+    // + 本地执行面单点）——本地档照常执行（self 不是集群概念，集群
+    // RPC-loopback-to-self 仍以显式节点名/id 达成）；集群档钉本地词 =
+    // 档位冲突 Err → 下方 ⛔ 评论臂留痕（语义与手动派发同源）。分支置于
+    // 候选池解析之前。
+    let pinned_local = pinned
+        .as_deref()
+        .filter(|t| parse_local_receiver(t).is_some())
+        .map(str::to_string);
+    if let Some(word) = pinned_local {
+        return match dispatch_issue_core(store, backend_of(&word), issue.id, &word, actor, None) {
             Ok(_) => {
                 tracing::info!(
-                    "[Board] flow auto-dispatch: issue #{} → self（本地执行）",
+                    "[Board] flow auto-dispatch: issue #{} → {word}（本地执行）",
                     issue.number
                 );
                 true
@@ -968,34 +1059,64 @@ pub fn dispatch_subissue_auto_core(
         }
     }
 
-    // 目标解析：显式 worker 指派 > 匹配器 > 兜底开关。
-    let target = match (&issue.assignee, &issue.assignee_id) {
-        (Some(AssignmentType::Worker), Some(wid)) => wid.clone(),
-        _ => match pick_target_by_matcher(store, candidates, &issue) {
-            Some(t) => t,
-            None => {
-                // （goal）：匹配失败明细——要求 vs 每个候选差什么
-                // （与 rank_peers 同语义：role 精确、tags 交集非空）。
-                // 候选取装配侧投影单一入口（BUG-20261115-001：
-                // 明细与决策面同源，含授予标签合并）。
-                let detail = match_failure_detail(&issue, candidates); // 兜底开关（集群完备性）：无人匹配但任务必须
-                // 做下去——按配置兜底派给候选节点（派发前 ⚠ 评论留痕；
-                // 与 ⏸ 停车评论是不同语义，不受 去重约束）。
-                if let Some((fb_target, reason)) =
-                    pick_fallback_target(board_cfg, store, candidates, &issue)
-                {
-                    // E（goal）：标签授予——把 relaxed 掉的缺失标签
-                    // 授予目标节点（board_meta 台账；同类后续任务正常匹配，
-                    // 降级路径越走越少）。
-                    let granted_new = store
-                        .grant_tags_to_node(&fb_target, &issue.required_tags)
-                        .unwrap_or_default();
-                    let grant_note = if granted_new.is_empty() {
-                        String::new()
-                    } else {
-                        format!("；已授予标签 [{}]", granted_new.join(","))
-                    };
-                    if let Err(ce) = store.add_comment(nemesis_board::NewComment {
+    // 档位预检（看板执行团队双档 B2）：生效档 = 显式 > 项目档 > 默认本地
+    // （[`nemesis_board::BoardStore::effective_execution`] 单一解析点）。
+    // 显式指派与档位交叉冲突 loud 拒绝（本地档指派集群节点 / 集群档指派
+    // 本地词）——与 [`dispatch_issue_core`] 入口闸同语义，此处前置拦在
+    // 自动波：Err 由触发器纪律处置（发车波冒泡 ⛔ / sweep 留池退避），不
+    // 悄悄换道。
+    let (effective_tier, tier_source) = store.effective_execution(&issue)?;
+    if let (Some(AssignmentType::Worker), Some(wid)) = (&issue.assignee, &issue.assignee_id) {
+        let is_local_form = parse_local_receiver(wid).is_some();
+        if effective_tier == ExecutionTier::Local && !is_local_form {
+            return Err(format!(
+                "档位冲突：单据生效档位为本地档（{tier_source}），显式指派「{wid}」不是本地接收者（self = 通用子代理；expert:<slug> = 专家子代理）——请改指派或把单据/项目改到集群档"
+            ));
+        }
+        if effective_tier == ExecutionTier::Cluster && is_local_form {
+            return Err(format!(
+                "档位冲突：单据生效档位为集群档（{tier_source}），显式指派「{wid}」是本地档形态（self/expert:*）——请改指派为集群节点或把单据/项目改回本地档"
+            ));
+        }
+    }
+
+    // 目标解析：本地档 = 显式指派（本地词，预检已保证形态）> "self"
+    // （通用子代理；自动池 = ["self"] 常量——匹配器/兜底阶梯是集群档
+    // 专属，专家不进自动池，定向靠显式 expert:<slug> 指派）；集群档 =
+    // 显式 worker 指派 > 匹配器 > 兜底开关（阶梯原样）。
+    let target = if effective_tier == ExecutionTier::Local {
+        match (&issue.assignee, &issue.assignee_id) {
+            (Some(AssignmentType::Worker), Some(wid)) => wid.clone(),
+            _ => "self".to_string(),
+        }
+    } else {
+        match (&issue.assignee, &issue.assignee_id) {
+            (Some(AssignmentType::Worker), Some(wid)) => wid.clone(),
+            _ => match pick_target_by_matcher(store, candidates, &issue) {
+                Some(t) => t,
+                None => {
+                    // （goal）：匹配失败明细——要求 vs 每个候选差什么
+                    // （与 rank_peers 同语义：role 精确、tags 交集非空）。
+                    // 候选取装配侧投影单一入口（BUG-20261115-001：
+                    // 明细与决策面同源，含授予标签合并）。
+                    let detail = match_failure_detail(&issue, candidates); // 兜底开关（集群完备性）：无人匹配但任务必须
+                    // 做下去——按配置兜底派给候选节点（派发前 ⚠ 评论留痕；
+                    // 与 ⏸ 停车评论是不同语义，不受 去重约束）。
+                    if let Some((fb_target, reason)) =
+                        pick_fallback_target(board_cfg, store, candidates, &issue)
+                    {
+                        // E（goal）：标签授予——把 relaxed 掉的缺失标签
+                        // 授予目标节点（board_meta 台账；同类后续任务正常匹配，
+                        // 降级路径越走越少）。
+                        let granted_new = store
+                            .grant_tags_to_node(&fb_target, &issue.required_tags)
+                            .unwrap_or_default();
+                        let grant_note = if granted_new.is_empty() {
+                            String::new()
+                        } else {
+                            format!("；已授予标签 [{}]", granted_new.join(","))
+                        };
+                        if let Err(ce) = store.add_comment(nemesis_board::NewComment {
                         issue_id: issue.id,
                         author: nemesis_board::Actor::system("board"),
                         content: format!(
@@ -1006,57 +1127,75 @@ pub fn dispatch_subissue_auto_core(
                     }) {
                         tracing::warn!("[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）", issue.id);
                     }
-                    fb_target
-                } else {
-                    // 诚实留痕：不悄悄留 backlog。sweep 静默路径（!notify_park）
-                    // 不落评论不动父单。：评论附匹配明细（差什么一眼可）。
-                    if notify_park {
-                        // 去重：最后一条 system 评论已是暂缓说明 → 不重复落。
-                        let already_noted = store
-                            .last_system_comment(issue.id)
-                            .ok()
-                            .flatten()
-                            .map(|c| c.contains(PARK_NOTICE_MARK))
-                            .unwrap_or(false);
-                        if !already_noted {
-                            store.add_comment(nemesis_board::NewComment {
+                        fb_target
+                    } else {
+                        // 诚实留痕：不悄悄留 backlog。sweep 静默路径（!notify_park）
+                        // 不落评论不动父单。：评论附匹配明细（差什么一眼可）。
+                        if notify_park {
+                            // 去重：最后一条 system 评论已是暂缓说明 → 不重复落。
+                            let already_noted = store
+                                .last_system_comment(issue.id)
+                                .ok()
+                                .flatten()
+                                .map(|c| c.contains(PARK_NOTICE_MARK))
+                                .unwrap_or(false);
+                            if !already_noted {
+                                // 修复6：停车评论补救指引——required_backend
+                                // 非空（= 后端闸在单上；process 已在 parse/
+                                // confirm 归一为空串，这里非空即 vm 类闸值）
+                                // 时附后端闸补救路径：worker 热宣告同值
+                                // backend 后 announce 周期内自动重试派发。
+                                let backend_need = issue
+                                    .required_backend
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let backend_hint = backend_need
+                                    .map(|need| {
+                                        format!(
+                                            "若为后端闸（需求 {need}）：worker 侧 `node.update_identity {{\"runtime_backend\":\"{need}\"}}` 热宣告后 30s 内自动重试派发。"
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                store.add_comment(nemesis_board::NewComment {
                                 issue_id: issue.id,
                                 author: nemesis_board::Actor::system("board"),
                                 content: format!(
-                                    "⏸ {PARK_NOTICE_MARK}：当前在线节点无可匹配（角色/标签）节点；节点上线或要求调整后系统会自动重试，也可手动指派节点后派发。匹配明细：{detail}"
+                                    "⏸ {PARK_NOTICE_MARK}：当前在线节点无可匹配（角色/标签）节点；节点上线或要求调整后系统会自动重试，也可手动指派节点后派发。{backend_hint}匹配明细：{detail}"
                                 ),
                                 parent_id: None,
                                 ctype: nemesis_board::CommentType::System,
                             })?;
-                            // U-A：首次停车落现场档案（去重闸同款——只
-                            // 首次写，sweep 重扫不覆写）。
-                            write_side_handoff(
-                                store,
-                                &issue,
-                                "no_match",
-                                "retry",
-                                format!(
-                                    "无在线节点满足角色/标签要求：上线合格节点后停车场 sweep 自动重派，或手动指派节点后派发。匹配明细：{detail}"
-                                ),
-                                "issue.dispatch（number=NB-x，可带 target 手动指派）；或等 sweep 自动重试",
-                                serde_json::json!({
-                                    "required_role": issue.required_role,
-                                    "required_tags": issue.required_tags,
-                                    "required_profession": issue.required_profession,
-                                }),
-                                vec![serde_json::json!({
-                                    "action": "match",
-                                    "result": detail,
-                                })],
-                            );
+                                // U-A：首次停车落现场档案（去重闸同款——只
+                                // 首次写，sweep 重扫不覆写）。
+                                write_side_handoff(
+                                    store,
+                                    &issue,
+                                    "no_match",
+                                    "retry",
+                                    format!(
+                                        "无在线节点满足角色/标签要求：上线合格节点后停车场 sweep 自动重派，或手动指派节点后派发。匹配明细：{detail}"
+                                    ),
+                                    "issue.dispatch（number=NB-x，可带 target 手动指派）；或等 sweep 自动重试",
+                                    serde_json::json!({
+                                        "required_role": issue.required_role,
+                                        "required_tags": issue.required_tags,
+                                        "required_profession": issue.required_profession,
+                                    }),
+                                    vec![serde_json::json!({
+                                        "action": "match",
+                                        "result": detail,
+                                    })],
+                                );
+                            }
+                            // 可见性：整条链都在等节点 → 父单转 blocked 显形。
+                            mark_parent_blocked_if_stalled(store, &issue, actor);
                         }
-                        // 可见性：整条链都在等节点 → 父单转 blocked 显形。
-                        mark_parent_blocked_if_stalled(store, &issue, actor);
+                        return Ok(None);
                     }
-                    return Ok(None);
                 }
-            }
-        },
+            },
+        }
     };
 
     // 身份口径统一：target 归一化为节点 id（与账本 worker_id / worker 上报
@@ -1483,13 +1622,32 @@ pub fn pick_send_failure_redispatch_target(
     candidates: &[nemesis_board::PeerCandidate],
     issue_id: i64,
 ) -> Option<String> {
+    // 档位分臂（看板执行团队双档 B2，重派不越界）：本地档单的送达失败
+    // 重试目标恒在本档内——末次派发 worker_id 是本地接收者词（self /
+    // expert:<slug>）原样延续；词表外的历史残留（混档历史/改档前旧行）
+    // 回落 "self"。本地接收者不在集群候选池（词表正交），集群阶梯恒不
+    // 适用；本地执行器缺席时派发核心诚实报「本地执行器未装配」，留池
+    // 退避纪律照常。
+    let issue = store.get_issue(issue_id).ok()?;
+    let is_local_tier = store
+        .effective_execution(&issue)
+        .map(|(t, _)| t == ExecutionTier::Local)
+        .unwrap_or(false);
+    if is_local_tier {
+        if let Ok(dispatches) = store.list_dispatches(issue_id)
+            && let Some(last) = dispatches.last()
+            && parse_local_receiver(&last.worker_id).is_some()
+        {
+            return Some(last.worker_id.clone());
+        }
+        return Some("self".to_string());
+    }
     if let Ok(dispatches) = store.list_dispatches(issue_id)
         && let Some(last) = dispatches.last()
         && candidates.iter().any(|c| c.id == last.worker_id)
     {
         return Some(last.worker_id.clone());
     }
-    let issue = store.get_issue(issue_id).ok()?;
     rank_dispatch_candidates(store, candidates, &issue)
         .into_iter()
         .next()
@@ -1497,3 +1655,6 @@ pub fn pick_send_failure_redispatch_target(
 
 #[cfg(test)]
 mod variants_tests;
+
+#[cfg(test)]
+mod tier_tests;
