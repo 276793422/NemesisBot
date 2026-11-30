@@ -2786,6 +2786,18 @@ fn stringify_message_content(content: Option<&serde_json::Value>) -> String {
 }
 
 /// Parse `## Operation N: Tool Execution` blocks from a Local.md.
+///
+/// BUG-20261201-124：围栏感知解析。写入端（`request_logger::log_local_operations`）
+/// 对 Arguments/Result/Error 内容自适应反引号围栏化（BUG-20261126-122 横扫
+/// 7 处写点），本读端是那次横扫漏收编的消费方——旧实现只跳过围栏边界行
+/// （```` ``` ```` 前缀 continue），围栏内内容行照常进结构指令解析：工具
+/// 输出含 `### Error` 行 → 成功结果伪造成 `{"status","error"}` 形态；含
+/// `## Operation` 行 → 幻影操作；含 `**Name**:`/`**Status**:` 行 → 字段
+/// 污染；含 `---` 行 → 提前 flush 截断尾段。现跟踪围栏开闭，语义镜像
+/// `local_md_has_error_section`（122 读端修复范本）：开栏 = ≥3 反引号行
+/// 且 info 串不含反引号（阈值 3 兼容历史定长围栏；写盘端自适应围栏恒
+/// ≥4，同样命中）；闭栏 = ≥开栏长度的纯反引号行（首尾空白可容忍）。
+/// 围栏内内容行只归档进当前活跃节正文，绝不当结构指令。
 fn parse_local_tool_results(content: &str) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
     let mut current_name = String::new();
@@ -2799,6 +2811,8 @@ fn parse_local_tool_results(content: &str) -> Vec<serde_json::Value> {
     let mut in_result = false;
     let mut in_error = false;
     let mut in_duration = false;
+    // BUG-20261201-124：当前开放围栏的反引号长度（None = 不在围栏内）。
+    let mut fence_open: Option<usize> = None;
 
     let flush = |out: &mut Vec<serde_json::Value>,
                  name: &mut String,
@@ -2847,6 +2861,53 @@ fn parse_local_tool_results(content: &str) -> Vec<serde_json::Value> {
 
     for line in content.lines() {
         let trimmed = line.trim();
+        // BUG-20261201-124：围栏开闭检测（语义镜像 local_md_has_error_section，
+        // 判定规则与 read_md_section/CommonMark 一致，仅开栏阈值放宽到 3
+        // 覆盖历史定长围栏）。闭栏 = ≥开栏长度 + 纯反引号行；开栏 = ≥3
+        // 反引号且 info 串不含反引号；两者都不满足的反引号行（如 4 反引号
+        // 围栏内的 ``` 行）是内容。run 是 ASCII 反引号计数 = 字节索引，
+        // `&trimmed[run..]` 切片安全。位置必须在 `## Operation` 头检查**之前**
+        // （循环体最顶部）——围栏内内容行不得命中任何结构分支，含最顶部的
+        // op 头。
+        let run = trimmed.chars().take_while(|&c| c == '`').count();
+        if run >= 3 {
+            let rest = &trimmed[run..];
+            if let Some(open) = fence_open {
+                if run >= open && rest.chars().all(char::is_whitespace) {
+                    fence_open = None; // 闭栏（≥开栏长度 + 纯反引号行）
+                    continue;
+                }
+            } else if !rest.contains('`') {
+                fence_open = Some(run); // 开栏（info 串可有，反引号不可有）
+                continue;
+            }
+        }
+        if fence_open.is_some() {
+            // 围栏内内容行：只归档进当前活跃节正文，绝不当结构指令/字段
+            // 头/分隔符（写入端对 Arguments/Result/Error 自适应围栏化，
+            // 正文里的 `### Error` / `---` / `**Name**:` 行是工具输出原文）。
+            // Duration 值行消费保留（写入端 Duration 节无围栏，此臂只为
+            // 手写日志的畸形围栏保留旧宽容行为）。
+            if in_duration {
+                in_duration = false;
+                let s = trimmed.trim_end_matches('s');
+                if let Ok(f) = s.parse::<f64>() {
+                    current_duration_ms = (f * 1000.0) as u64;
+                }
+                continue;
+            }
+            if in_args {
+                current_args.push_str(line);
+                current_args.push('\n');
+            } else if in_result {
+                current_result.push_str(line);
+                current_result.push('\n');
+            } else if in_error {
+                current_error.push_str(line);
+                current_error.push('\n');
+            }
+            continue;
+        }
         if trimmed.starts_with("## Operation ") {
             // flush previous
             if in_op {
@@ -2925,10 +2986,9 @@ fn parse_local_tool_results(content: &str) -> Vec<serde_json::Value> {
             in_duration = false;
             continue;
         }
-        // Strip code fences
-        if trimmed.starts_with("```") {
-            continue;
-        }
+        // （旧「Strip code fences」裸前缀跳过已被上方围栏跟踪收编——此处
+        // 能到达的 ``` 形态行只能是围栏内容（如 4 反引号围栏内的 ```python），
+        // 由 fence_open 分支归档，不得再剥。）
         // BUG-20261106-023：Duration 值行（两行形态的下一行）。无论解析
         // 成败都消费该行并清旗——坏值行不得落进正文累积。
         if in_duration {
