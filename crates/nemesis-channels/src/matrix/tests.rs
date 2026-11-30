@@ -427,3 +427,183 @@ async fn b021_initial_sync_failure_retries_without_full_sync_fallback() {
         );
     }
 }
+
+// ---- BUG-20261201-123 回归锁 ----
+
+/// 构造快路径（serde_json::Value 形态）的 /sync 单事件。
+fn b123_json_event(
+    event_id: Option<&str>,
+    sender: Option<&str>,
+    event_type: &str,
+    msgtype: &str,
+) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".into(), event_type.into());
+    obj.insert(
+        "content".into(),
+        serde_json::json!({"msgtype": msgtype, "body": "hello"}),
+    );
+    if let Some(s) = sender {
+        obj.insert("sender".into(), s.into());
+    }
+    if let Some(id) = event_id {
+        obj.insert("event_id".into(), id.into());
+    }
+    serde_json::Value::Object(obj)
+}
+
+/// BUG-20261201-123 快路径闸序锁：publish_sync_event_json 的全部闸
+/// （event_type → sender 缺失/空【本 BUG 新增】→ bot 自身 → allow_from →
+/// msgtype → 空 body → event_id 去重【本 BUG 新增，重放丢弃 + 键缺失保守
+/// 放行】）。单 dedup 实例内顺序断言，try_recv 计数精确到每闸。
+#[test]
+fn b123_fast_path_publish_sync_event_json_gates_and_dedup() {
+    let dedup = crate::base::EventDedup::new();
+    let (tx, mut rx) = broadcast::channel::<InboundMessage>(16);
+    let allow_from: Vec<String> = Vec::new(); // 开放语义（空 allow_from）
+    let room = "!r:m.org";
+    let bot = "@bot:matrix.org";
+
+    // ① 正常消息（带 event_id）→ 发布一次；重放同 event_id → 去重丢弃。
+    let e1 = b123_json_event(Some("$a1"), Some("@u:m.org"), "m.room.message", "m.text");
+    MatrixChannel::publish_sync_event_json(&e1, room, bot, &allow_from, &dedup, &tx);
+    let msg = rx.try_recv().expect("首个合法事件必须发布");
+    assert_eq!(msg.sender_id, "@u:m.org");
+    assert_eq!(msg.content, "hello");
+    MatrixChannel::publish_sync_event_json(&e1, room, bot, &allow_from, &dedup, &tx);
+    assert!(
+        rx.try_recv().is_err(),
+        "同 event_id 重放必须被去重丢弃（BUG-20261201-123）"
+    );
+
+    // ② sender 字段缺失 → 不发布（BUG-123 新闸：慢路径 None→continue 对齐）。
+    let e2 = b123_json_event(Some("$a2"), None, "m.room.message", "m.text");
+    MatrixChannel::publish_sync_event_json(&e2, room, bot, &allow_from, &dedup, &tx);
+    // ③ sender 空串 → 不发布（开放 allow_from 下不再放行）。
+    let e3 = b123_json_event(Some("$a3"), Some(""), "m.room.message", "m.text");
+    MatrixChannel::publish_sync_event_json(&e3, room, bot, &allow_from, &dedup, &tx);
+    assert!(
+        rx.try_recv().is_err(),
+        "sender 缺失/空的事件不得发布（BUG-20261201-123 快慢路径对齐）"
+    );
+
+    // ④ 非 m.room.message → 不发布。
+    let e4 = b123_json_event(Some("$a4"), Some("@u:m.org"), "m.room.member", "m.text");
+    MatrixChannel::publish_sync_event_json(&e4, room, bot, &allow_from, &dedup, &tx);
+    // ⑤ msgtype 非 m.text → 不发布（BUG-20261121-055 同口径）。
+    let e5 = b123_json_event(Some("$a5"), Some("@u:m.org"), "m.room.message", "m.image");
+    MatrixChannel::publish_sync_event_json(&e5, room, bot, &allow_from, &dedup, &tx);
+    // ⑥ bot 自身消息 → 不发布。
+    let e6 = b123_json_event(Some("$a6"), Some(bot), "m.room.message", "m.text");
+    MatrixChannel::publish_sync_event_json(&e6, room, bot, &allow_from, &dedup, &tx);
+    assert!(
+        rx.try_recv().is_err(),
+        "非消息事件 / 非 m.text / bot 自身事件不得发布"
+    );
+
+    // ⑦ event_id 缺失 → 保守放行（宁重复不丢），且同形态重发两次都发布。
+    let e7 = b123_json_event(None, Some("@u:m.org"), "m.room.message", "m.text");
+    MatrixChannel::publish_sync_event_json(&e7, room, bot, &allow_from, &dedup, &tx);
+    assert!(rx.try_recv().is_ok(), "event_id 缺失必须保守放行");
+    MatrixChannel::publish_sync_event_json(&e7, room, bot, &allow_from, &dedup, &tx);
+    assert!(
+        rx.try_recv().is_ok(),
+        "event_id 缺失时重发也不丢弃（键缺失宁重复不丢语义）"
+    );
+    assert!(rx.try_recv().is_err(), "观测完毕不应有残留消息");
+}
+
+/// BUG-20261201-123 慢路径去重锁：process_sync_events 同 event_id 处理两次
+/// 只产出一次（homeserver at-least-once 重推 / next_batch 缺失轮重拉同窗口
+/// 的进程内投影）；event_id 全缺 → 保守放行全产出；channel 级 dedup 实例
+/// 跨快慢路径共享（慢路径消费过的 id，快路径同 id 也丢）。
+#[test]
+fn b123_slow_path_dedup_and_missing_id_conservative_pass() {
+    let config = MatrixConfig {
+        homeserver: "https://matrix.org".to_string(),
+        user_id: "@bot:matrix.org".to_string(),
+        access_token: "token".to_string(),
+        room_id: None,
+        allow_from: Vec::new(),
+    };
+    let ch = MatrixChannel::new(config, test_bus()).unwrap();
+
+    let mk_event = |id: Option<&str>| MatrixEvent {
+        event_type: "m.room.message".to_string(),
+        content: Some(MatrixContent {
+            msgtype: Some("m.text".to_string()),
+            body: Some("Hello".to_string()),
+        }),
+        sender: Some("@user:matrix.org".to_string()),
+        event_id: id.map(|s| s.to_string()),
+        origin_server_ts: Some(1),
+    };
+    let mk_sync = |events: Vec<MatrixEvent>| MatrixSyncResponse {
+        next_batch: "b1".to_string(),
+        rooms: Some(MatrixRooms {
+            join: Some({
+                let mut map = std::collections::HashMap::new();
+                map.insert(
+                    "!room:matrix.org".to_string(),
+                    MatrixJoinedRoom {
+                        timeline: Some(MatrixTimeline { events }),
+                    },
+                );
+                map
+            }),
+        }),
+    };
+
+    // ① 同 event_id 处理两次：第一次产出，第二次去重丢弃。
+    let sync_dup = mk_sync(vec![mk_event(Some("$dup1"))]);
+    let first = ch.process_sync_events(&sync_dup, "@bot:matrix.org");
+    assert_eq!(first.len(), 1, "首次处理必须产出");
+    let second = ch.process_sync_events(&sync_dup, "@bot:matrix.org");
+    assert!(
+        second.is_empty(),
+        "同 event_id 第二次处理必须被去重丢弃（BUG-20261201-123）"
+    );
+
+    // ② 跨路径共享：慢路径消费过的 id，快路径同 id 也丢（channel 级
+    // 单实例 EventDedup）。
+    let (tx, mut rx) = broadcast::channel::<InboundMessage>(16);
+    let allow_from: Vec<String> = Vec::new();
+    let fast = b123_json_event(
+        Some("$dup1"),
+        Some("@user:matrix.org"),
+        "m.room.message",
+        "m.text",
+    );
+    MatrixChannel::publish_sync_event_json(
+        &fast,
+        "!room:matrix.org",
+        "@bot:matrix.org",
+        &allow_from,
+        &ch.event_dedup,
+        &tx,
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "慢路径已消费的 event_id 必须经共享 dedup 在快路径同样丢弃"
+    );
+
+    // ③ event_id 全缺 → 保守放行（两条都产出，宁重复不丢）。
+    let ch2 = MatrixChannel::new(
+        MatrixConfig {
+            homeserver: "https://matrix.org".to_string(),
+            user_id: "@bot:matrix.org".to_string(),
+            access_token: "token".to_string(),
+            room_id: None,
+            allow_from: Vec::new(),
+        },
+        test_bus(),
+    )
+    .unwrap();
+    let sync_missing = mk_sync(vec![mk_event(None), mk_event(None)]);
+    let got = ch2.process_sync_events(&sync_missing, "@bot:matrix.org");
+    assert_eq!(
+        got.len(),
+        2,
+        "event_id 缺失的事件必须保守放行（宁重复不丢）"
+    );
+}
