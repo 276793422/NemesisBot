@@ -181,21 +181,28 @@ pub async fn test_cli_skills_search(ws: &TestWorkspace, bin: &Path) -> Vec<TestR
     let mut results = Vec::new();
     print_suite_header(suite);
 
-    // skills search 网络逃生舱判定（与下方 limit_flag 臂同源原则）：CLI 非零
-    // 退出 + stdout 全空 + stderr 无 clap 参数错 = clawhub registry 网络不可达
-    // （环境限制），而非被测 search 面的行为回归。2026-11-05 ET 41949420959
-    // mrg-b2 案例：runner 对 clawhub 瞬断（本机同刻 200 正常），CLI 非零退出
-    // 且 stdout 全空，search_started/results 两臂无逃生舱误红——补齐同款
-    // 环境失败放行，不冤枉 CLI 本身。
+    // skills search 网络预算与逃生舱判定（BUG-20261130-086）：search 走真实
+    // 网络（模板 5 源：3 GitHub + clawhub + modelscope，各源自带 HTTP 超时
+    // 30s）。离线/瞬断时产品侧诚实行为是等全部源失败后打「Search failed:
+    // all registries failed」退出 0——实测最快失败形态（逐源连接即拒）也需
+    // ~22s，黑洞形态有界 ≤90s（每源 30s 超时 × 并发 2 分批）。故本套件
+    // search 调用一律用 120s 预算，不取 run_cli 默认 15s：15s 短于最短诚实
+    // 失败路径，进程被 harness 杀（stderr「Command timed out」）→ stdout 停
+    // 在头部行，「Search failed」来不及打印，四臂全不命中假红。逃生舱只兜
+    // 超预算被杀与残留旧形态（非零退出 + stdout 全空——该形态自 INIT 起头部
+    // 行先行打印后已不可能出现，保留仅防御），clap 参数错仍不放行。
     let search_offline = |o: &CliOutput| {
-        !o.success()
-            && o.stdout.trim().is_empty()
-            && !o.stderr_contains("unexpected argument")
-            && !o.stderr_contains("unrecognized")
+        o.stderr_contains("Command timed out")
+            || (!o.success()
+                && o.stdout.trim().is_empty()
+                && !o.stderr_contains("unexpected argument")
+                && !o.stderr_contains("unrecognized"))
     };
 
     // Search with registries configured (clawhub is always present)
-    let output = ws.run_cli(bin, &["skills", "search", "pdf"]).await;
+    let output = ws
+        .run_cli_with_timeout(bin, &["skills", "search", "pdf"], 120)
+        .await;
     if output.stdout_contains("Searching") && output.stdout_contains("pdf") {
         results.push(pass(
             &format!("{}/search_started", suite),
@@ -241,12 +248,13 @@ pub async fn test_cli_skills_search(ws: &TestWorkspace, bin: &Path) -> Vec<TestR
         ));
     }
 
-    // Search with --limit（确定性断言：flag 被 CLI 接受 = 过。搜索走
-    // clawhub 网络 registry——无网环境下 CLI 非零退出且 stdout 空，但那
-    // 是环境失败不是参数失败；参数错（clap）会打「unexpected argument」
-    // 到 stderr。以 stderr 区分两种失败，网络失败不冤枉 flag 本身）
+    // Search with --limit（确定性断言：flag 被 CLI 接受 = 过。搜索走真实
+    // 网络 registry——离线环境下诚实等全部源失败再退出（≥22s，见上方
+    // BUG-20261130-086 注记），同样用 120s 预算；参数错（clap）会打
+    // 「unexpected argument」到 stderr。以 stderr 区分两种失败，网络失败
+    // 不冤枉 flag 本身）
     let limited = ws
-        .run_cli(bin, &["skills", "search", "test", "--limit", "5"])
+        .run_cli_with_timeout(bin, &["skills", "search", "test", "--limit", "5"], 120)
         .await;
     let arg_rejected = limited.stderr_contains("unexpected argument")
         || limited.stderr_contains("unrecognized")
