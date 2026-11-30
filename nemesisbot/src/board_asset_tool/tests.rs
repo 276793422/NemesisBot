@@ -20,6 +20,16 @@ fn temp_workspace() -> (tempfile::TempDir, PathBuf) {
 /// 裸 TCP HTTP 服务器：无限循环 accept，读请求头后回 200 + 固定 body，
 /// 收到的请求行记进共享 Vec（测试断言 URL 拼装用）。
 async fn spawn_asset_server(body: &'static [u8]) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+    spawn_asset_server_declared_len(body, body.len() as u64).await
+}
+
+/// 变体夹具：声明超大 Content-Length 但只发小 body——pool 的
+/// Content-Length 预检按头部在传输前拒绝（零传输成本），用于端到端
+/// 锁 fetch 帽（BUG-20261130-082）。
+async fn spawn_asset_server_declared_len(
+    body: &'static [u8],
+    declared_len: u64,
+) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -55,8 +65,7 @@ async fn spawn_asset_server(body: &'static [u8]) -> (String, std::sync::Arc<Mute
                 }
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
+                     Content-Length: {declared_len}\r\nConnection: close\r\n\r\n"
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
                 let _ = sock.write_all(body).await;
@@ -377,6 +386,60 @@ async fn fetch_sha_mismatch_discards_file() {
     let assets = ws.join("board").join("assets");
     assert!(!assets.join("spec.md").exists(), "final file must not land");
     assert!(!assets.join("spec.md.part").exists(), "part file cleaned");
+}
+
+// ---------------------------------------------------------------------------
+// fetch 帽回归锁（BUG-20261130-082）
+// ---------------------------------------------------------------------------
+
+// 编译期锁（比运行期 assert 更硬——帽回退 u64::MAX 或解除与 publish 帽的
+// 对齐直接编不过）：资产登记表合法全体以 publish（≤MAX_PUBLISH_BYTES）与
+// 派发侧交付文本（≤64KB 内联闸）为界，超帽「资产」不可能合法存在（论证见
+// MAX_FETCH_BYTES 常量文档）；且必须有限——u64::MAX = pool Content-Length
+// 预检 + 流式硬帽双闸全关（全内存缓冲无界，恶意 bundle 可 OOM 杀 gateway）。
+const _: () = {
+    assert!(MAX_FETCH_BYTES == MAX_PUBLISH_BYTES);
+    assert!(MAX_FETCH_BYTES < u64::MAX);
+};
+
+#[tokio::test]
+async fn fetch_agent_path_caps_oversized_declared_asset() {
+    // 端到端锁：agent 工具 fetch 路径（execute → do_fetch）必须传
+    // MAX_FETCH_BYTES 而非 u64::MAX。声明 Content-Length = 帽+1 的提供方
+    // 触发 pool 预检在传输前拒绝，错误信息携带实传帽值；若调用点回退
+    // u64::MAX，预检放行走流式读 → 断链错误形态，两条断言都会失败。
+    let body: &'static [u8] = b"tiny";
+    let (base, _requests) = spawn_asset_server_declared_len(body, MAX_FETCH_BYTES + 1).await;
+    let (_guard, ws) = temp_workspace();
+    let tool = BoardAssetTool::new(ws.clone());
+
+    let args = serde_json::json!({
+        "action": "fetch",
+        "node_url": base,
+        "asset_ref": "huge.bin",
+        "asset_token": "cafebabe",
+        "expires_at": chrono::Utc::now().timestamp() + 600,
+        "sha256": nemesis_board::sha256_bytes(body),
+    })
+    .to_string();
+    let err = tool
+        .execute(&args, &ctx())
+        .await
+        .expect_err("oversized declared asset must be refused");
+    assert!(
+        err.contains("download too large"),
+        "precheck must fire before transfer, got: {err}"
+    );
+    assert!(
+        err.contains(&format!("> cap {MAX_FETCH_BYTES}")),
+        "cap value must equal MAX_FETCH_BYTES (= publish cap), got: {err}"
+    );
+    let assets = ws.join("board").join("assets");
+    assert!(
+        !assets.join("huge.bin").exists(),
+        "final file must not land"
+    );
+    assert!(!assets.join("huge.bin.part").exists(), "part file cleaned");
 }
 
 // ---------------------------------------------------------------------------
