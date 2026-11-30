@@ -146,8 +146,8 @@ impl SignalChannel {
                 // 时 receive_url/send 的 `format!("{}/v1/...")` 产生
                 // `//v1/receive/` 双斜杠——signal-cli-rest-api 服务路由精确
                 // 匹配 404，收发全挂（BUG-20261109-034，与 discord/telegram/
-                // qq 的 BUG-20261109-012 同族）。构造期写回 = 3 个拼接消费点
-                // （receive_url + send 两分支）的单一归一漏斗。
+                // qq 的 BUG-20261109-012 同族）。构造期写回 = 拼接消费点
+                // （receive_url + send）的单一归一漏斗。
                 api_url: config.api_url.trim_end_matches('/').to_string(),
                 ..config
             },
@@ -206,20 +206,31 @@ impl SignalChannel {
     }
 
     /// Sends a message to a number or group.
-    pub async fn send_signal_message(&self, to: &str, content: &str, is_group: bool) -> Result<()> {
-        // URL 单一形态：is_group 只切换 payload 的 group/number 字段，
-        // 端点相同（原 if/else 两分支字节相同，clippy identical-blocks）。
-        let url = format!(
-            "{}/v2/send/{}",
-            self.config.api_url, self.config.phone_number
-        );
+    ///
+    /// BUG-20261130-083：wire 对齐 signal-cli-rest-api swagger `/v2/send`
+    /// （与 BUG-20261125-025 的 receive 侧同一真相源
+    /// `src/docs/swagger.json`）。修复前三重失配 = 发送 100% 失败：
+    /// ① URL 带尾段 `{api}/v2/send/{phone}`——swagger 路由是 body-only 的
+    ///   `/v2/send`（无路径参数），该服务路由精确匹配（BUG-20261109-034
+    ///   已实证双斜杠都 404）→ 404；
+    /// ② payload 必填 `{number*(发送账号), recipients*(目标数组),
+    ///   message*}`——旧 payload 缺 recipients 必填字段，且把接收方填进
+    ///   `number`（语义 = 发送账号标识，swagger: "Account identifier"）；
+    /// ③ `group` 字段在 schema 中不存在——群目标与号码目标统一放
+    ///   `recipients` 数组表达，不存在独立字段开关。
+    /// 修复后：群/一对一/UUID 形态身份（隐藏号码账户，36 字符）统一走
+    /// recipients，旧 `chat_id.len() > 20` 群判定启发式整体删除（服务端
+    /// wire 层面不再需要区分）。
+    pub async fn send_signal_message(&self, to: &str, content: &str) -> Result<()> {
+        let url = format!("{}/v2/send", self.config.api_url);
 
         let resp = self
             .http
             .post(&url)
             .json(&serde_json::json!({
+                "number": self.config.phone_number,
+                "recipients": [to],
                 "message": content,
-                if is_group { "group" } else { "number" }: to,
             }))
             .send()
             .await
@@ -384,9 +395,10 @@ impl Channel for SignalChannel {
 
         self.base.record_sent();
 
-        let is_group = msg.chat_id.len() > 20; // heuristic: group IDs are longer
-        self.send_signal_message(&msg.chat_id, &msg.content, is_group)
-            .await
+        // BUG-20261130-083：群/一对一目标统一进 recipients（服务端 wire 单一
+        // 形态），旧 `chat_id.len() > 20` 群判定启发式删除——UUID 形态身份
+        // （隐藏号码账户，36 字符）会被它误判成群组。
+        self.send_signal_message(&msg.chat_id, &msg.content).await
     }
 }
 
