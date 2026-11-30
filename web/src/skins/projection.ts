@@ -152,6 +152,9 @@ const ITEM_FEATURE: Record<string, string> = {
   memory: 'MEMORY',
   workflows: 'WORKFLOW',
   forge: 'FORGE',
+  // 用户习惯画像页（forge B 线）：与 navModel.ITEM_FEATURE 同源（profile.*
+  // 后端随 forge feature 注册，自进化组整组同门）。
+  profile: 'FORGE',
   cluster: 'CLUSTER',
   // scanner 挂独立 scanner feature（2026-09-28 从 security 拆出；与
   // navModel.ITEM_FEATURE 同源——此表曾陈旧地写 security: 'SECURITY' /
