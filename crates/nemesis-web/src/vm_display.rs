@@ -224,8 +224,14 @@ pub(crate) struct VmDisplayQuery {
 pub(crate) async fn handle_vm_display_upgrade(
     ws: WebSocketUpgrade,
     Query(query): Query<VmDisplayQuery>,
+    headers: axum::http::HeaderMap,
     State(state): State<Arc<AppState>>,
 ) -> axum::response::Response {
+    // drive-by 闸（BUG-20261130-093）：引导凭据态 Origin 校验（三升级面
+    // 同源共用 ws_gate；rw 档可操作 VM 显示 = drive-by 面上需同闸）。
+    if let Err(resp) = crate::ws_gate::driveby_gate(&state, &headers) {
+        return resp;
+    }
     // 运行闸：config.json executor.vm.display（默认 none）。
     if read_display_config().is_none() {
         return (axum::http::StatusCode::NOT_FOUND, "vm display disabled").into_response();

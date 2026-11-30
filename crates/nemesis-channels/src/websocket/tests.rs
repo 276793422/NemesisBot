@@ -2045,3 +2045,75 @@ async fn test_start_idempotent_double_start_skips_duplicate_bind() {
     ch.stop().await.unwrap();
     assert!(!ch.is_running());
 }
+
+// ---------------------------------------------------------------------------
+// drive-by Origin 闸（BUG-20261130-093）：策略真相源
+// `nemesis_utils::ws_origin::bootstrap_driveby_allowed` 的单测在 utils；
+// 此处钉通道侧接线形态（Request 构造 → 判定 → 与空 token 臂语义一致）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_driveby_empty_token_cross_origin_rejected() {
+    let req = Request::builder()
+        .uri("ws://127.0.0.1:49001/ws")
+        .header("host", "127.0.0.1:49001")
+        .header("origin", "http://evil.example")
+        .body(())
+        .unwrap();
+    let allowed = nemesis_utils::ws_origin::bootstrap_driveby_allowed(
+        "",
+        req.headers().get("origin").and_then(|v| v.to_str().ok()),
+        req.headers().get("host").and_then(|v| v.to_str().ok()),
+    );
+    assert!(!allowed, "empty token + evil origin must be rejected");
+}
+
+#[test]
+fn test_driveby_empty_token_absent_origin_allowed() {
+    let req = Request::builder()
+        .uri("ws://127.0.0.1:49001/ws")
+        .header("host", "127.0.0.1:49001")
+        .body(())
+        .unwrap();
+    let allowed = nemesis_utils::ws_origin::bootstrap_driveby_allowed(
+        "",
+        req.headers().get("origin").and_then(|v| v.to_str().ok()),
+        req.headers().get("host").and_then(|v| v.to_str().ok()),
+    );
+    assert!(allowed, "absent origin (non-browser client) must pass");
+}
+
+#[test]
+fn test_driveby_empty_token_same_origin_allowed() {
+    let req = Request::builder()
+        .uri("ws://127.0.0.1:49001/ws")
+        .header("host", "127.0.0.1:49001")
+        .header("origin", "http://localhost:49001")
+        .body(())
+        .unwrap();
+    let allowed = nemesis_utils::ws_origin::bootstrap_driveby_allowed(
+        "",
+        req.headers().get("origin").and_then(|v| v.to_str().ok()),
+        req.headers().get("host").and_then(|v| v.to_str().ok()),
+    );
+    assert!(allowed, "loopback alias origin must pass");
+}
+
+#[test]
+fn test_driveby_real_token_gate_off() {
+    let req = Request::builder()
+        .uri("ws://127.0.0.1:49001/ws")
+        .header("host", "127.0.0.1:49001")
+        .header("origin", "http://evil.example")
+        .body(())
+        .unwrap();
+    let allowed = nemesis_utils::ws_origin::bootstrap_driveby_allowed(
+        "real-secret",
+        req.headers().get("origin").and_then(|v| v.to_str().ok()),
+        req.headers().get("host").and_then(|v| v.to_str().ok()),
+    );
+    assert!(
+        allowed,
+        "real credential state: token gate is the access control"
+    );
+}

@@ -459,8 +459,16 @@ const WS_MAX_FRAME_SIZE: usize = 1024 * 1024;
 pub async fn handle_websocket_upgrade(
     mut ws: WebSocketUpgrade,
     Query(query): Query<WsQuery>,
+    headers: axum::http::HeaderMap,
     State(state): State<Arc<crate::api_handlers::AppState>>,
 ) -> axum::response::Response {
+    // drive-by 闸（BUG-20261130-093）：浏览器对 WS 握手不执行 CORS，
+    // 引导凭据态（空/已知常量 token）下校验 Origin×Host 同源——
+    // 恶意网页无法再凭已知常量/空值握手进控制面。正式凭据态闸关
+    // （token 即访问控制，代理/桥拓扑零影响）。
+    if let Err(resp) = crate::ws_gate::driveby_gate(&state, &headers) {
+        return resp;
+    }
     let auth_method = if let Some(ref index) = query.workflow_chat {
         // Standalone workflow-chat path. Password verification rules:
         //   - If a password is configured for this workflow → pwd must match.
@@ -1257,6 +1265,12 @@ mod extra_tests;
 // on ephemeral ports.
 #[cfg(all(test, feature = "workflow"))]
 mod s10b_tests;
+
+// BUG-20261130-093 drive-by 闸回归：引导凭据态 Origin 校验语义
+// （跨源拒/同源与回环别名放/无 Origin 放/正式凭据态闸关）——
+// 真实 axum 服务器 + tokio-tungstenite 客户端，Origin 走自定义握手头。
+#[cfg(all(test, feature = "workflow"))]
+mod driveby_tests;
 
 // AGT 覆盖率批次：run_send_writer 的 lo 关闭收尾臂 + hi 批量
 // 捎带臂（假 sink 直驱私有 fn）、chat.send 无效 media 注记（content 非空
