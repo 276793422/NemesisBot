@@ -1536,3 +1536,71 @@ async fn test_fetch_full_skill_rejects_dir_count_over_limit() {
         "目录条目超限必须在任何子目录清单请求前拒绝并说明原因，实际错误：{msg}"
     );
 }
+
+// ============================================================
+// BUG-20261130-087：ModelScope 活 API 显式 null 容忍
+// ============================================================
+// 2026-11-30 活体抓包实证：无标签技能 `Tags: null`（"pdf" 查询 50 项里
+// 10 项命中）、未知键 L2/NEXA 为 null、Organization 嵌套对象内
+// GmtCreated/GmtModified/Roles/SocialLinks/SubscribeVo 成批 null。serde
+// 的 `default` 只兜「字段缺失」不兜「显式 null」——修复前这类响应让
+// 整个源搜索报废（`invalid type: null, expected a sequence`，WARN 降级）。
+// 修复 = 全部 `#[serde(default)]` 字段挂 `null_as_default` helper。
+
+/// 活体响应裁剪形态：Tags 为 null 的技能 + 未知键 null + Organization 嵌套
+/// null + L1 真实对象形态（`Business` 为 struct 外未知键，验证忽略路径）。
+const LIVE_SHAPE_SKILL_NULL_TAGS: &str = r#"{
+  "Name":"pdf","DisplayName":"PDF Tool","Description":"中文描述","DescriptionEn":"english",
+  "Path":"PantherAng/pdf","Source":"github","SourceUrl":"https://github.com/o/r/tree/main/skills/pdf",
+  "SourceDeveloper":"alice","DownloadCount":100,"Visits":1,"SourceStar":2,"SourceForks":0,
+  "Tags":null,
+  "L1":{"Business":"skills","CatalogID":"developer","ChineseName":"开发者"},
+  "L2":null,"NEXA":null,
+  "Organization":{"GmtCreated":null,"GmtModified":null,"Roles":null,"SocialLinks":null,"SubscribeVo":null}
+}"#;
+
+#[test]
+fn test_bug_20261130_087_tags_null_parses_as_empty() {
+    let body = format!(
+        r#"{{"Code":200,"Data":{{"SkillList":[{LIVE_SHAPE_SKILL_NULL_TAGS}],"TotalCount":1}},"Message":"ok","Success":true}}"#
+    );
+    let api: ApiResponse =
+        serde_json::from_str(&body).expect("活体形态（Tags: null + 嵌套未知 null）必须可解析");
+    assert_eq!(api.data.skill_list.len(), 1);
+    assert!(
+        api.data.skill_list[0].tags.is_empty(),
+        "Tags: null 必须落空 Vec 而非反序列化失败"
+    );
+    assert_eq!(api.data.skill_list[0].name, "pdf");
+    assert_eq!(api.data.skill_list[0].download_count, 100);
+}
+
+#[test]
+fn test_bug_20261130_087_skill_list_and_total_count_null_default() {
+    // Data 层级 null（搜索无结果/软错误形态）：SkillList/TotalCount 显式 null。
+    let json =
+        r#"{"Code":200,"Data":{"SkillList":null,"TotalCount":null},"Message":"ok","Success":true}"#;
+    let api: ApiResponse =
+        serde_json::from_str(json).expect("SkillList/TotalCount: null 必须落缺省而非失败");
+    assert!(api.data.skill_list.is_empty());
+    assert_eq!(api.data.total_count, 0);
+}
+
+#[tokio::test]
+async fn test_bug_20261130_087_search_live_shape_null_tags_end_to_end() {
+    let server = MockServer::start().await;
+    let normal = r#"{"Name":"weather","DisplayName":"Weather","Description":"w","DescriptionEn":"","SourceUrl":"https://github.com/o/w","SourceDeveloper":"bob","DownloadCount":5}"#;
+    let body = format!(
+        r#"{{"Code":200,"Data":{{"SkillList":[{LIVE_SHAPE_SKILL_NULL_TAGS},{normal}],"TotalCount":2}},"Message":"ok","Success":true}}"#
+    );
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+    let reg = make_registry_pointing_at(&server).await;
+    let results = reg.search("pdf", 50).await.expect("活体形态搜索必须成功");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].slug, "pdf");
+    assert_eq!(results[1].slug, "weather");
+    assert_eq!(results[0].downloads, 100);
+}

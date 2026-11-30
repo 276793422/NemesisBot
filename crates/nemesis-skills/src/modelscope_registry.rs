@@ -44,6 +44,21 @@ struct SearchRequest {
     with_top_collection: bool,
 }
 
+/// ModelScope API 对空值返回显式 `null`（BUG-20261130-087 实测：无标签技能
+/// `Tags: null`——50 项结果里 10 项命中，Organization 系列字段成批 null），
+/// 而 serde 的 `default` 只兜「字段缺失」、不兜「显式 null」——`Vec` 字段
+/// 吃到 null 直接反序列化失败（`invalid type: null, expected a sequence`），
+/// 整个源搜索报废降级。此 helper 让「显式 null」与「字段缺失」同归
+/// `T::default()`；配合 `#[serde(default, deserialize_with = "null_as_default")]`（缺失臂）使用。
+fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + Default,
+{
+    let opt: Option<T> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ApiResponse {
@@ -57,55 +72,55 @@ struct ApiResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ApiData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     skill_list: Vec<ModelScopeSkill>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     total_count: i64,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ModelScopeSkill {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     display_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     description: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     description_en: String,
     /// Namespace segment used to build the per-skill detail URL
     /// (`{content_base_url}/{path}/{name}`). Maps to the catalog `Path` field.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     path: String,
     /// Catalog `Source` field: `"github"` | `"ModelScope"` | `"clawhub"`.
     /// Used to decide whether the GitHub fallback applies.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     source: String,
     /// Catalog `SourceUrl` — original repo URL; a github `tree` URL for
     /// `Source:github` skills. Used by the GitHub fallback.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     source_url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     source_developer: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     download_count: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     #[allow(dead_code)]
     visits: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     #[allow(dead_code)]
     source_star: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     #[allow(dead_code)]
     source_forks: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     #[allow(dead_code)]
     tags: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     #[allow(dead_code)]
     license: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     #[allow(dead_code)]
     l1: Option<ModelScopeCategory>,
 }
@@ -113,13 +128,13 @@ struct ModelScopeSkill {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ModelScopeCategory {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     #[allow(dead_code)]
     catalog_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     #[allow(dead_code)]
     chinese_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     #[allow(dead_code)]
     name: String,
 }
@@ -130,7 +145,7 @@ struct ModelScopeCategory {
 struct SkillDetailResponse {
     code: i64,
     data: SkillDetailData,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     message: String,
 }
 
@@ -138,7 +153,7 @@ struct SkillDetailResponse {
 #[serde(rename_all = "PascalCase")]
 struct SkillDetailData {
     /// Full SKILL.md text (catalog `ReadMeContent` field).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     read_me_content: String,
 }
 
@@ -148,24 +163,24 @@ struct SkillDetailData {
 struct RepoFilesResponse {
     code: i64,
     data: RepoFilesData,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     message: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct RepoFilesData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     files: Vec<RepoFileEntry>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct RepoFileEntry {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     path: String,
     /// `"tree"` (directory) or `"blob"` (file).
-    #[serde(default, rename = "Type")]
+    #[serde(default, deserialize_with = "null_as_default", rename = "Type")]
     entry_type: String,
 }
 
@@ -175,14 +190,14 @@ struct RepoFileEntry {
 struct RepoRawResponse {
     code: i64,
     data: RepoRawData,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     message: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct RepoRawData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     content: String,
 }
 
