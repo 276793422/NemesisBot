@@ -166,12 +166,14 @@ pub(super) fn inject_project_spawn_fn(
                         }
                     }
                 } else if !prompt.is_empty() {
-                    Some(nemesis_agent::loop_tools::ExpertDispatch {
-                        slug: "ad-hoc".to_string(),
-                        name: "ad-hoc".to_string(),
-                        prompt: prompt.clone(),
-                        model: String::new(),
-                    })
+                    // 2026-11-30 构造级强制：ad-hoc 同走 fenced()（与主
+                    // spawn 同批收紧——自拟提示词子代理同被围栏罩住）。
+                    Some(nemesis_agent::loop_tools::ExpertDispatch::fenced(
+                        "ad-hoc".to_string(),
+                        "ad-hoc".to_string(),
+                        prompt.clone(),
+                        String::new(),
+                    ))
                 } else {
                     None
                 };
@@ -295,7 +297,7 @@ pub(super) fn inject_project_spawn_fn(
                                 // 默认子代理旧行为字节不变）。
                                 system_prompt: expert_dispatch
                                     .as_ref()
-                                    .map(|d| d.prompt.as_str()),
+                                    .map(|d| d.prompt()),
                                 // 专家模型覆盖（ready-made (provider, 模型名)；
                                 // None = 主模型字节不变）。
                                 model_swap: expert_model_swap.as_ref(),
@@ -429,7 +431,7 @@ pub(super) fn inject_project_spawn_fn(
                                         // 专家系统提示词 + 模型覆盖（与前台同源）。
                                         system_prompt: expert_dispatch
                                             .as_ref()
-                                            .map(|d| d.prompt.as_str()),
+                                            .map(|d| d.prompt()),
                                         model_swap: expert_model_swap.as_ref(),
                                         // 子代理可见性：会话键/注册表 id 同键；
                                         // 取消令牌直达执行链；完成状态自动收尾。

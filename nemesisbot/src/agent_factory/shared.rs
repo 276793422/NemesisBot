@@ -704,6 +704,8 @@ pub(super) fn inject_spawn_fn(
                 // 自拟提示词 ad-hoc 派发——ExpertDispatch 同构消费
                 //（agent_id=expert:ad-hoc、role=None、提示词整体替换、
                 // model 空 = 主模型），与专家派发同一管线零新旁路。
+                // 2026-11-30 构造级强制：ad-hoc 同走 fenced()——主 agent
+                // 自拟的提示词同样被围栏罩住（同风险类，正向收紧）。
                 let expert_dispatch = if !expert.is_empty() {
                     match &experts {
                         Some(h) => Some((h.resolve)(&expert)?),
@@ -714,12 +716,12 @@ pub(super) fn inject_spawn_fn(
                         }
                     }
                 } else if !prompt.is_empty() {
-                    Some(nemesis_agent::loop_tools::ExpertDispatch {
-                        slug: "ad-hoc".to_string(),
-                        name: "ad-hoc".to_string(),
-                        prompt: prompt.clone(),
-                        model: String::new(),
-                    })
+                    Some(nemesis_agent::loop_tools::ExpertDispatch::fenced(
+                        "ad-hoc".to_string(),
+                        "ad-hoc".to_string(),
+                        prompt.clone(),
+                        String::new(),
+                    ))
                 } else {
                     None
                 };
@@ -839,7 +841,7 @@ pub(super) fn inject_spawn_fn(
                                 // 默认子代理旧行为字节不变）。
                                 system_prompt: expert_dispatch
                                     .as_ref()
-                                    .map(|d| d.prompt.as_str()),
+                                    .map(|d| d.prompt()),
                                 // 专家模型覆盖（ready-made (provider, 模型名)；
                                 // None = 主模型字节不变）。
                                 model_swap: expert_model_swap.as_ref(),
@@ -969,7 +971,7 @@ pub(super) fn inject_spawn_fn(
                                         // 专家系统提示词 + 模型覆盖（与前台同源）。
                                         system_prompt: expert_dispatch
                                             .as_ref()
-                                            .map(|d| d.prompt.as_str()),
+                                            .map(|d| d.prompt()),
                                         model_swap: expert_model_swap.as_ref(),
                                         // 子代理可见性：会话键/注册表 id 同键；
                                         // 取消令牌直达执行链；完成状态自动收尾。
