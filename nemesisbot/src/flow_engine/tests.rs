@@ -1674,6 +1674,41 @@ fn template_stamp_covers_switch_file() {
     assert_ne!(gone.1, bumped.1, "载荷目录条目数必须入戳");
 }
 
+/// BUG-20261201-116 回归锁：载荷文件内容修改（开关文件不动、文件数不变）
+/// 必须改变缓存戳。旧实现 dir_stamp 走秒精度、开关文件并入毫秒精度，同一
+/// max 里 epoch 毫秒数值恒大于 epoch 秒（比例 1000）→ 开关文件在场时载荷
+/// mtime 分量恒被淹没 → plugin upgrade 同文件数覆盖 manifest 后 stamp 恒
+/// 不变，模板缓存永不重扫（热更新承诺失效，重启才恢复）。修复 = dir_stamp
+/// 同毫秒精度，两源 max 才是「最新修改」语义。
+#[test]
+fn template_stamp_payload_mtime_change_bumps_stamp() {
+    let ws = temp_ws("stamp-mtime");
+    let plugins = ws.join("plugins_wasm");
+    let cfg = ws.join("config");
+    std::fs::create_dir_all(&plugins).unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+    let switch = cfg.join("config.plugin.wasm.json");
+    std::fs::write(&switch, r#"{ "plugins": { "s": { "enabled": true } } }"#).unwrap();
+    // 载荷文件先写（文件数此后不变）；开关文件晚于它刷新（旧实现此形态下
+    // 戳被开关毫秒值钉死——正是 plugin upgrade 的时间序常态）。
+    let payload = plugins.join("plugin.toml");
+    std::fs::write(&payload, "v1").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let before = template_stamp(&plugins, &cfg);
+    // 载荷内容修改（mtime 前进为最新修改源；开关文件、文件数均不动）。
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::write(&payload, "v2").unwrap();
+    let after = template_stamp(&plugins, &cfg);
+    assert_ne!(
+        before, after,
+        "载荷内容修改必须改变缓存戳（旧实现秒精度被开关毫秒值淹没，戳不变 = 模板缓存不刷新）"
+    );
+    assert!(
+        after.0 > before.0,
+        "mtime 分量必须前进（载荷是最新修改源，毫秒同单位 max 语义）"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 实例配置 token 装载期渲染（参数化批：{{config.*}} → schema
 // 缺省值打底 + 开关文件运行值覆盖；条目级 token 不动）
