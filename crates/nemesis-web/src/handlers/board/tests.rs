@@ -805,6 +805,12 @@ async fn test_issue_dispatch_validation_without_cluster() {
     .unwrap()
     .unwrap();
     let id = out["issue"]["id"].as_i64().unwrap();
+    // 双档拍板：集群节点名接收者只允许集群档单据——本测试验证的是
+    // 校验阶梯与集群缺失收尾，夹具显式改档（否则档位前置闸先出
+    // 「档位冲突」，测试意图失真）。
+    store_of(&ctx)
+        .set_issue_execution(id, Some(ExecutionTier::Cluster), &Actor::admin("t"))
+        .unwrap();
     let err = dispatch(&ctx, "issue.dispatch", serde_json::json!({ "id": id }))
         .await
         .expect_err("no target must error");
@@ -843,6 +849,9 @@ async fn test_issue_dispatch_validation_without_cluster() {
     .unwrap()
     .unwrap();
     let id2 = out["issue"]["id"].as_i64().unwrap();
+    store_of(&ctx)
+        .set_issue_execution(id2, Some(ExecutionTier::Cluster), &Actor::admin("t"))
+        .unwrap();
     dispatch(
         &ctx,
         "issue.status",
@@ -886,6 +895,11 @@ async fn test_estop_blocks_dispatch_family_entries() {
     .unwrap()
     .unwrap();
     let id = out["issue"]["id"].as_i64().unwrap();
+    // 双档拍板：释放后验证「护栏放行 → 集群缺失收尾」，接收者 node-b
+    // 需集群档单据（否则档位前置闸先出「档位冲突」）。
+    store_of(&ctx)
+        .set_issue_execution(id, Some(ExecutionTier::Cluster), &Actor::admin("t"))
+        .unwrap();
 
     // 挂急停（ctx.state.estop 置为 ENGAGED 态——AppState: Clone 字段换新）。
     let estop = Arc::new(nemesis_agent::estop::EstopState::new());
@@ -1118,6 +1132,11 @@ async fn test_issue_dispatch_self_targets_local_executor() {
     .unwrap()
     .unwrap();
     let id2 = out["issue"]["id"].as_i64().unwrap();
+    // 双档拍板：负对照要验证「集群节点名不吞进 self 本地臂」——单据须
+    // 集群档（本地档下 node-b 会先撞档位前置闸，到不了集群臂）。
+    store_of(&ctx)
+        .set_issue_execution(id2, Some(ExecutionTier::Cluster), &Actor::admin("t"))
+        .unwrap();
     let err = dispatch(
         &ctx,
         "issue.dispatch",
@@ -1187,12 +1206,17 @@ async fn test_dispatch_issue_core_self_delegates_to_local_executor() {
         "delegated dispatch must advance in_progress"
     );
 
-    // 负对照：非 self 目标照旧落集群臂（None → 「集群未运行」），执行器零调用。
+    // 负对照：非 self 目标照旧落集群臂（None → 「集群未运行」），执行器
+    // 零调用。单据显式集群档——本地档下 node-b 先撞档位前置闸，到不了
+    // 集群臂（双档拍板语义）。
     let issue2 = store
         .create_issue(nemesis_board::NewIssue {
             title: "core 集群目标单".into(),
             ..Default::default()
         })
+        .unwrap();
+    store
+        .set_issue_execution(issue2.id, Some(ExecutionTier::Cluster), &Actor::admin("t"))
         .unwrap();
     let err =
         super::dispatch_issue_core(&store, None, issue2.id, "node-b", &Actor::admin("t"), None)
@@ -2269,30 +2293,33 @@ async fn issue_plan_confirm_creates_children_with_deps_origin_and_honest_degrade
     for cid in &created {
         assert_eq!(store.get_issue(*cid).unwrap().status, IssueStatus::Backlog);
     }
-    // 无集群（候选池空）→ 首张（无依赖、走到目标解析）走停车路径：⏸
-    // 暂缓评论 + 进响应 deferred 数组；后两张依赖未满足（首张没派出去）
-    // → 走依赖闸暂缓，同样进 deferred（标准流程，不刷评论——补派触发器
-    // 会在依赖 done 后重试）。集群缺席 = 候选池空自然停车，不再 Err
-    // （③-c-2 派发核心化口径）。
+    // 双档拍板：无项目归属 = 默认本地档。首张（无依赖）自动波收 self →
+    // 注册表无 "local" 槽 = 诚实 Err（⛔ 评论，不进 deferred）；后两张
+    // 依赖未满足 → 走依赖闸暂缓进 deferred（标准流程，不刷评论——补派
+    // 触发器会在依赖 done 后重试）。集群缺席 = 候选池空自然停车，不再
+    // Err（③-c-2 派发核心化口径）。
     let deferred: Vec<i64> = out["deferred"]
         .as_array()
         .unwrap()
         .iter()
         .map(|v| v.as_i64().unwrap())
         .collect();
-    assert_eq!(deferred, vec![ia, ib, ic]);
+    assert_eq!(deferred, vec![ib, ic]);
     let comments_a = store.list_comments(ia).unwrap();
     assert!(
-        comments_a
-            .iter()
-            .any(|c| c.content.contains(nemesis_board::PARK_NOTICE_MARK)),
-        "first child should carry ⏸ park notice"
+        comments_a.iter().any(
+            |c| c.content.contains("⛔ 自动派发失败") && c.content.contains("本地执行器未装配")
+        ),
+        "first child (local tier, no local face) carries ⛔ honest-failure notice"
     );
     assert!(store.list_comments(ib).unwrap().is_empty());
-    // 无派发且全部子单未开工 → 父单转 blocked 显形（停车场父单受阻联动）。
+    // 双档拍板：首张自动波是 Err 失败（⛔ 评论留痕、不进停车场），后两张
+    // 依赖闸暂缓（deferred）——无任何停车臂触发 → 父单保持 Backlog。
+    // （blocked 显形联动只在 sweep 停车臂：Err 失败的子单留在 Backlog 可
+    // 经补派/手动重试，不是终态受阻，父单不该显形 blocked。）
     assert_eq!(
         store.get_issue(parent_id).unwrap().status,
-        IssueStatus::Blocked
+        IssueStatus::Backlog
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2346,9 +2373,14 @@ async fn dispatch_subissue_auto_gates_dependency_status_and_active_dispatch() {
     // 依赖 done 后放行 → 无集群（候选池空）走到目标解析停车路径：⏸
     // 暂缓评论落盘（证明已越过依赖闸——依赖未满足时在闸上早退
     // Ok(None)，不落评论）。集群缺席 = 候选池空自然停车，不再 Err
-    // （③-c-2 派发核心化口径）。
+    // （③-c-2 派发核心化口径）。双档拍板：本单钉集群档——默认本地档
+    // 自动波收 self 走本地面（注册表无 "local" 槽 = 诚实 Err），与本
+    // 测试要验的「集群候选池空停车」是两条路。
     store
         .transition_issue(a.id, IssueStatus::Done, &actor)
+        .unwrap();
+    store
+        .set_issue_execution(b.id, Some(ExecutionTier::Cluster), &actor)
         .unwrap();
     assert_eq!(
         super::dispatch_subissue_auto(&store, None, b.id, &actor, true).unwrap(),
@@ -2583,6 +2615,12 @@ async fn on_issue_settled_syncs_parent_and_attempts_redispatch() {
         })
         .unwrap();
     store.set_issue_dependencies(b.id, &[a.id]).unwrap();
+    // 双档拍板：B 钉集群档——默认本地档的补派波收 self 走本地面
+    // （注册表无 "local" 槽 = ⛔ 诚实失败），与本测试要验的「无集群
+    // 补派尝试 = ⏸ 停车」是两条路。
+    store
+        .set_issue_execution(b.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
 
     // A 落定 done：父单联动（B 未 done → 不收口）+ B 补派尝试（依赖闸
     // 已放行，无集群 = 候选池空 → 停车路径落 ⏸ 暂缓评论留痕，B 保持
@@ -4065,6 +4103,12 @@ async fn park_notice_dedup_parent_blocked_and_silent_sweep() {
         })
         .unwrap();
     let a = planner_child(&store, parent.id, "子A(planner)", vec![]);
+    // 双档拍板：钉集群档——默认本地档自动波收 self 走本地面（注册表无
+    // "local" 槽 = ⛔ 诚实失败），与本测试要验的「集群候选池空 = ⏸ 停车
+    // + 去重 + sweep」是两条路。
+    store
+        .set_issue_execution(a.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
     // 手工单：无 origin 也无暂缓标记 → 不进 sweep 候选。
     let b = store
         .create_issue(nemesis_board::NewIssue {
@@ -4139,6 +4183,11 @@ async fn sweep_redispatches_when_matching_tags_peer_appears() {
         })
         .unwrap();
     let a = planner_child(&store, parent.id, "子A", vec!["python".to_string()]);
+    // 双档拍板：钉集群档（本地档自动波收 self 走本地面 = ⛔ 失败路径，
+    // 非本测试要验的「停车→tags 上线→sweep 复活」集群链）。
+    store
+        .set_issue_execution(a.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
 
     // 初始停车（空注册表）。
     super::dispatch_subissue_auto(&store, Some(&cluster), a.id, &actor, true).unwrap();
@@ -4206,6 +4255,11 @@ async fn periodic_sweep_notify_parks_with_notice_then_revives() {
         })
         .unwrap();
     let a = planner_child(&store, parent.id, "子A", vec!["rust".to_string()]);
+    // 双档拍板：钉集群档（本地档自动波收 self 走本地面 = ⛔ 失败路径，
+    // 非本测试要验的「ticker 停车→上线→sweep 复活」集群链）。
+    store
+        .set_issue_execution(a.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
 
     // ticker 首拍：无匹配节点 → 停车留痕（notify=true）。
     let (cands, dispatched, failed) =
@@ -4468,6 +4522,11 @@ async fn cancel_parent_cascades_children_via_parent_edge() {
     let c3 = planner_child(&store, parent, "子丙", vec![]);
 
     // 前置：子乙有在途派发（在线 peer 派出——对应真实 UAT 的 worker 执行中）。
+    // 双档拍板：子乙钉集群档（默认本地档自动波收 self 走本地面，与本
+    // 测试要验的「集群派出后在途派发连带终结」是两条路）。
+    store
+        .set_issue_execution(c2.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
     let cluster = offline_cluster(&dir, "coord-pc1");
     cluster.set_rpc_client(Arc::new(nemesis_cluster::rpc::client::RpcClient::new()));
     cluster.merge_real_node_info(&nemesis_cluster::cluster::RealNodeInfo {
@@ -4751,6 +4810,11 @@ async fn fallback_off_parks_as_before() {
     let cluster = offline_cluster(&dir, "coord-fb0");
     let parent = no_parent(&store);
     let a = planner_child(&store, parent, "子A", vec!["python".to_string()]);
+    // 双档拍板：钉集群档（本地档自动波收 self 走本地面 = ⛔ 失败路径，
+    // 非本测试要验的兜底阶梯）。
+    store
+        .set_issue_execution(a.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
 
     let out = super::dispatch_subissue_auto_with_config(
         Some(&fallback_cfg(DispatchFallbackMode::Off, None)),
@@ -4789,6 +4853,11 @@ async fn fallback_on_but_no_peers_still_parks() {
     let cluster = offline_cluster(&dir, "coord-fb1");
     let parent = no_parent(&store);
     let a = planner_child(&store, parent, "子A", vec!["python".to_string()]);
+    // 双档拍板：钉集群档（本地档自动波收 self 走本地面 = ⛔ 失败路径，
+    // 非本测试要验的兜底阶梯）。
+    store
+        .set_issue_execution(a.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
 
     let out = super::dispatch_subissue_auto_with_config(
         Some(&fallback_cfg(DispatchFallbackMode::Full, None)),
@@ -4820,7 +4889,8 @@ async fn fallback_role_depth_keeps_role_discipline() {
     let actor = Actor::admin("test-session");
     let cluster = offline_cluster(&dir, "coord-fb-rd");
     let parent = no_parent(&store);
-    // coordinator 单：只有④（角色放开）能救。
+    // coordinator 单：只有④（角色放开）能救。双档拍板：钉集群档
+    // （本地档自动波收 self 走本地面 = ⛔ 失败路径，非兜底阶梯）。
     let c = store
         .create_issue(nemesis_board::NewIssue {
             title: "协调子单".into(),
@@ -4833,6 +4903,9 @@ async fn fallback_role_depth_keeps_role_discipline() {
             }),
             ..Default::default()
         })
+        .unwrap();
+    store
+        .set_issue_execution(c.id, Some(ExecutionTier::Cluster), &actor)
         .unwrap();
 
     // 上线一个 worker 节点（无任何标签/职能——只有④可达）。
@@ -4904,6 +4977,11 @@ async fn fallback_dispatches_to_relaxed_online_peer() {
         })
         .unwrap();
     let a = planner_child(&store, parent.id, "子A", vec!["python".to_string()]);
+    // 双档拍板：钉集群档（本地档自动波收 self 走本地面 = ⛔ 失败路径，
+    // 非本测试要验的松弛兜底链）。
+    store
+        .set_issue_execution(a.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
 
     // 上线节点不带 python（tags=["rust"]）——严格匹配必空。
     cluster.set_rpc_client(Arc::new(nemesis_cluster::rpc::client::RpcClient::new()));
@@ -4990,9 +5068,13 @@ async fn fallback_pinned_target_name_match_and_offline_honesty() {
         security_level: None,
     });
 
-    // 钉住 name（大小写不敏感）→ 派给该节点。
+    // 钉住 name（大小写不敏感）→ 派给该节点。双档拍板：a/b 钉集群档
+    // （本地档自动波收 self 走本地面 = ⛔ 失败路径，非钉住目标链）。
     let parent = no_parent(&store);
     let a = planner_child(&store, parent, "子A", vec!["python".to_string()]);
+    store
+        .set_issue_execution(a.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
     let out = super::dispatch_subissue_auto_with_config(
         Some(&fallback_cfg(DispatchFallbackMode::Full, Some("alex"))),
         &store,
@@ -5013,6 +5095,9 @@ async fn fallback_pinned_target_name_match_and_offline_honesty() {
 
     // 钉住的节点不在线（另一节点在线也不换人）→ 停车。
     let b = planner_child(&store, parent, "子B", vec!["python".to_string()]);
+    store
+        .set_issue_execution(b.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
     let out = super::dispatch_subissue_auto_with_config(
         Some(&fallback_cfg(DispatchFallbackMode::Full, Some("Ghost"))),
         &store,
@@ -5076,6 +5161,11 @@ async fn fallback_role_relaxed_ordering() {
             ..Default::default()
         })
         .unwrap();
+    // 双档拍板：钉集群档（本地档自动波收 self 走本地面 = ⛔ 失败路径，
+    // 非角色松弛次序链）。
+    store
+        .set_issue_execution(a.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
     let out = super::dispatch_subissue_auto_with_config(
         Some(&fallback_cfg(DispatchFallbackMode::Full, None)),
         &store,
@@ -5108,9 +5198,13 @@ async fn fallback_sweep_revives_parked_issue() {
     let actor = Actor::admin("test-session");
     let cluster = offline_cluster(&dir, "coord-fb5");
 
-    // 开关关时先停车。
+    // 开关关时先停车。双档拍板：钉集群档（本地档自动波收 self 走本地
+    // 面 = ⛔ 失败路径，非「停车→兜底 sweep 复活」链）。
     let parent = no_parent(&store);
     let a = planner_child(&store, parent, "子A", vec!["python".to_string()]);
+    store
+        .set_issue_execution(a.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
     super::dispatch_subissue_auto_with_config(
         Some(&fallback_cfg(DispatchFallbackMode::Off, None)),
         &store,
@@ -5570,7 +5664,9 @@ async fn inflight_gate_hits_canonical_worker_id_for_named_assignee() {
         .insert_dispatch("tk-full", occupied.id, "node-alex-1", &actor)
         .unwrap();
 
-    // 待派单：人工指派给 peer 名（非节点 id）。
+    // 待派单：人工指派给 peer 名（非节点 id）。双档拍板：钉集群档——
+    // 本地档 + 非本地词显式指派在档位预检就被 loud 拒（档位冲突），
+    // 负载闸归一化链路属集群档。
     let issue = store
         .create_issue(nemesis_board::NewIssue {
             title: "名字指派单".into(),
@@ -5578,6 +5674,9 @@ async fn inflight_gate_hits_canonical_worker_id_for_named_assignee() {
             assignee_id: Some("Alex".into()),
             ..Default::default()
         })
+        .unwrap();
+    store
+        .set_issue_execution(issue.id, Some(ExecutionTier::Cluster), &actor)
         .unwrap();
 
     let cfg = nemesis_config::BoardFlagConfig {
@@ -5654,6 +5753,14 @@ async fn mutex_deferred_single_dispatches_after_conflict_settles() {
     };
     let sub_a = mk_child("子A：写共享文件");
     let sub_b = mk_child("子B：同路径后写");
+    // 双档拍板：两张都钉集群档（默认本地档自动波收 self 走本地面 =
+    // ⛔ 失败路径，非「R-9 互斥延后→释放波承接」集群链）。
+    store
+        .set_issue_execution(sub_a.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
+    store
+        .set_issue_execution(sub_b.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
 
     // 离线 Cluster 注入空 RPC client + 单个 worker 上线。
     cluster.set_rpc_client(Arc::new(nemesis_cluster::rpc::client::RpcClient::new()));
@@ -6034,7 +6141,12 @@ impl crate::handlers::board::ExecutionBackend for MixedPoolProbeBackend {
 #[tokio::test]
 async fn matcher_candidates_mixed_pool_flag_gate() {
     // 注册表是进程级共享全局——全程持锁串行（BACKEND_REGISTRY_TEST_LOCK 纪律）。
+    // 开场清场：任何前序测试中途死亡泄漏的注册（假执行体节点名等）都会
+    // 污染本测试的池内容断言（回归实录 2026-11-30：fake_flow 旧版中途
+    // panic 漏清场，fake-node 三个假节点泄进本测试的「开闸」池）。清场
+    // 是防御性兜底——泄漏源头已由 fake_flow 的 RegistryCleanGuard 根修。
     let _serial = BACKEND_REGISTRY_TEST_LOCK.lock().await;
+    clear_execution_backends();
     let dir = unique_dir("mixed-pool");
     let store = Arc::new(BoardStore::open(&dir.join("board.db"), "NB").unwrap());
     let cluster = offline_cluster(&dir, "node-master");
@@ -6123,13 +6235,9 @@ async fn matcher_candidates_mixed_pool_flag_gate() {
         "首宣告者胜出：保留集群投影真名"
     );
 
-    // 清场：probe 改声明空集（注册表残留声明唯一化——防 owner_backend_of_node
-    // 劫持其他测试的节点查找；upsert 幂等，进程级注册表自愈惯例）。
-    crate::handlers::board::register_execution_backend(Arc::new(MixedPoolProbeBackend {
-        nodes: vec![],
-        fail_status: false,
-    })
-        as Arc<dyn crate::handlers::board::ExecutionBackend>);
+    // 清场：注册表整体清空（probe 与借槽的 local 注册一并退场——锁仍在
+    // 持，并行测试解锁后见干净注册表；后续测试按需自愈重注册）。
+    clear_execution_backends();
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -6151,6 +6259,11 @@ async fn test_dispatch_issue_core_rejects_frozen_project() {
         .create_project("冻结闸项目", "", None, "", "", None, None)
         .unwrap()
         .id;
+    // 双档拍板：项目钉集群档——默认本地档 + 非本地词显式指派在档位
+    // 预检就被 loud 拒（档位冲突），盖住本测试要钉的冻结/集群缺失语义。
+    store
+        .set_project_execution(pid, ExecutionTier::Cluster)
+        .unwrap();
     let mut ni = nemesis_board::NewIssue {
         title: "冻结中的单".into(),
         ..Default::default()
@@ -6202,6 +6315,11 @@ async fn test_dispatch_issue_core_rejects_issue_with_pending_plan() {
             title: "挂着计划的单".into(),
             ..Default::default()
         })
+        .unwrap();
+    // 双档拍板：钉集群档——默认本地档 + 非本地词显式指派在档位预检就被
+    // loud 拒（档位冲突），盖住「过期计划不拦 → 走集群缺失报错」臂。
+    store
+        .set_issue_execution(issue.id, Some(ExecutionTier::Cluster), &Actor::admin("t"))
         .unwrap();
 
     // ready 计划在缓存 → 拦截且错误带 plan id + 确认指引（先于集群
@@ -6287,6 +6405,11 @@ async fn test_dispatch_rejects_unknown_target_upfront() {
             title: "幽灵目标单".into(),
             ..Default::default()
         })
+        .unwrap();
+    // 双档拍板：钉集群档——默认本地档 + 非本地词显式指派在档位预检就被
+    // loud 拒（档位冲突），盖住本测试要钉的「未知节点归一化拒绝」臂。
+    store
+        .set_issue_execution(issue.id, Some(ExecutionTier::Cluster), &Actor::admin("t"))
         .unwrap();
     let err = super::dispatch_issue_core(
         &store,
@@ -6387,6 +6510,11 @@ async fn test_dispatch_backfills_assignee() {
             ..Default::default()
         })
         .unwrap();
+    // 双档拍板：钉集群档——默认本地档 + 非本地词显式指派在档位预检就被
+    // loud 拒（档位冲突），回填点位归集群档派发管线。
+    store
+        .set_issue_execution(issue.id, Some(ExecutionTier::Cluster), &Actor::admin("t"))
+        .unwrap();
     super::dispatch_issue_core(
         &store,
         Some(&cluster),
@@ -6415,6 +6543,9 @@ async fn test_dispatch_backfills_assignee() {
             title: "改指的单".into(),
             ..Default::default()
         })
+        .unwrap();
+    store
+        .set_issue_execution(issue2.id, Some(ExecutionTier::Cluster), &Actor::admin("t"))
         .unwrap();
     store
         .assign_issue(
@@ -8215,12 +8346,17 @@ async fn agt_dispatch_gates_matrix() {
     );
     let actor = Actor::admin("agt");
 
-    // 状态闸：终态不可派发
+    // 状态闸：终态不可派发（双档拍板：各臂钉集群档——默认本地档 +
+    // 非本地词显式指派/目标在档位预检就被 loud 拒，盖住本矩阵要逐闸
+    // 验证的状态/重复/冻结/拓扑语义）
     let done_issue = store
         .create_issue(nemesis_board::NewIssue {
             title: "已完成".into(),
             ..Default::default()
         })
+        .unwrap();
+    store
+        .set_issue_execution(done_issue.id, Some(ExecutionTier::Cluster), &actor)
         .unwrap();
     store
         .transition_issue(done_issue.id, IssueStatus::Done, &actor)
@@ -8240,6 +8376,9 @@ async fn agt_dispatch_gates_matrix() {
             title: "在途单".into(),
             ..Default::default()
         })
+        .unwrap();
+    store
+        .set_issue_execution(busy.id, Some(ExecutionTier::Cluster), &actor)
         .unwrap();
     store
         .try_claim_dispatch("agt-task-busy", busy.id, "node-b", &actor)
@@ -8315,6 +8454,9 @@ async fn agt_dispatch_gates_matrix() {
         })
         .unwrap();
     store
+        .set_issue_execution(resolved.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
+    store
         .assign_issue(
             resolved.id,
             Some(AssignmentType::Worker),
@@ -8345,9 +8487,12 @@ async fn agt_dispatch_gates_matrix() {
     .unwrap_err();
     assert!(err2.contains("已有进行中的派发"), "{err2}");
 
-    // 冲突冻结闸
+    // 冲突冻结闸（双档拍板：项目钉集群档，同矩阵口径）
     let proj = store
         .create_project("冻结项目", "", None, "", "", None, None)
+        .unwrap();
+    store
+        .set_project_execution(proj.id, ExecutionTier::Cluster)
         .unwrap();
     let frozen = store
         .create_issue(nemesis_board::NewIssue {
@@ -8375,6 +8520,9 @@ async fn agt_dispatch_gates_matrix() {
             ..Default::default()
         })
         .unwrap();
+    store
+        .set_issue_execution(anchored.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
     let err = dispatch(
         &ctx,
         "issue.dispatch",
@@ -8392,6 +8540,11 @@ async fn agt_dispatch_gates_matrix() {
     // warn，派发照走（注入 client 后同步成功）。两臂都是诚实路径。
     let ghost_project = store
         .create_project("矩阵幽灵项目", "", None, "", "", None, None)
+        .unwrap();
+    // 双档拍板：项目钉集群档（删行前置——幽灵行语义不受档位影响，但
+    // 删行后 set 不可达）。
+    store
+        .set_project_execution(ghost_project.id, ExecutionTier::Cluster)
         .unwrap();
     let ghost_proj = store
         .create_issue(nemesis_board::NewIssue {
@@ -8829,6 +8982,11 @@ async fn agt_push_dispatch_baseline_paths() {
     }
 
     // ① pusher 未安装（OnceLock 先装先赢——本测试必须在安装前覆盖此臂）
+    // 双档拍板：项目钉集群档——⑩⑪ 走 dispatch_issue_core 显式非本地词
+    // 目标，默认本地档会在档位预检被 loud 拒。
+    store
+        .set_project_execution(proj.id, ExecutionTier::Cluster)
+        .unwrap();
     let out =
         super::push_dispatch_baseline(&store, with_proj.project_id, "agt-baseline-0", "node-b");
     assert_eq!(out.unwrap(), None, "未安装 pusher = 直通");
@@ -9319,6 +9477,11 @@ async fn w5_auto_dispatch_without_id_false_then_ok_true() {
             ..Default::default()
         })
         .unwrap();
+    // 双档拍板：钉集群档——默认本地档 + 非本地词显式指派在档位预检被
+    // loud 拒，本测试要验的是在线 peer 自动派发正路径。
+    store
+        .set_issue_execution(issue.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
     assert!(super::auto_dispatch_with_config(
         Some(&cfg),
         &store,
@@ -9442,6 +9605,11 @@ async fn w5_issue_dispatch_success_via_handler() {
             ..Default::default()
         })
         .unwrap();
+    // 双档拍板：钉集群档——默认本地档 + 非本地词显式目标在档位预检被
+    // loud 拒，本测试要验的是显式 target 派发正路径 + 失败回退链。
+    store
+        .set_issue_execution(issue.id, Some(ExecutionTier::Cluster), &Actor::admin("w5"))
+        .unwrap();
     let out = dispatch(
         &ctx,
         "issue.dispatch",
@@ -9562,6 +9730,11 @@ async fn w5_rebalance_moves_queued_from_overloaded_worker() {
     };
     let x = mk("重平衡甲");
     let y = mk("重平衡乙");
+    // 双档拍板：甲钉集群档——重平衡重派走 dispatch_issue_core（显式非
+    // 本地词目标），默认本地档会在档位预检被 loud 拒。
+    store
+        .set_issue_execution(x.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
     store
         .insert_dispatch("w5-rb-x", x.id, "node-src", &actor)
         .unwrap();
@@ -9613,6 +9786,11 @@ async fn w5_sweep_counts_failed_candidate_dispatch() {
         })
         .unwrap();
     let a = planner_child(&store, parent.id, "子A", vec!["python".to_string()]);
+    // 双档拍板：钉集群档——本地档 sweep 重试收 self 走本地面（缺 RPC
+    // client 的失败语义属集群臂），本测试要验 failed 计数。
+    store
+        .set_issue_execution(a.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
 
     // 先停车（无节点）→ 候选集有它。
     super::dispatch_subissue_auto(&store, Some(&cluster), a.id, &actor, true).unwrap();
@@ -10263,6 +10441,12 @@ async fn w5_rebalance_skips_file_anchor_queued_but_moves_plain() {
         Some("[CHECK] file:deliverables/plan.md exists"),
     );
     let plain = mk("普通乙", None);
+    // 双档拍板：乙钉集群档——重平衡重派走 dispatch_issue_core（显式非
+    // 本地词目标），默认本地档会在档位预检被 loud 拒。甲被 file: 锚点
+    // 过滤原地保留（不进重派管线），无需钉档。
+    store
+        .set_issue_execution(plain.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
     store
         .insert_dispatch("w5-rbf-x", file_anchored.id, "node-src", &actor)
         .unwrap();
@@ -11096,6 +11280,11 @@ async fn ua_no_match_park_writes_handoff_archive() {
         })
         .unwrap();
     let a = planner_child(&store, parent.id, "UA 子A", vec!["no-such-tag".to_string()]);
+    // 双档拍板：钉集群档——本地档自动波收 self 走本地面（⛔ 诚实失败，
+    // 不落停车档案），no_match 档案链属集群臂。
+    store
+        .set_issue_execution(a.id, Some(ExecutionTier::Cluster), &actor)
+        .unwrap();
 
     // 无匹配停车（⏸ 评论照常）+ 档案落盘。
     assert_eq!(
@@ -11369,11 +11558,16 @@ async fn pick_send_failure_target_prefers_last_worker_then_best_online() {
 
     // 无派发记录的单：在线候选存在时会走 rank 榜首臂；None 臂在下方
     // 空注册表 cluster 上断言（全员离线 = 调用方留池的语义面）。
+    // 双档拍板：三张夹具单钉集群档——本地档的送达失败重派目标恒在
+    // 本档内（"self" 兜底，不进集群阶梯），rank 榜首/None 语义属集群档。
     let bare = store
         .create_issue(nemesis_board::NewIssue {
             title: "无派发".into(),
             ..Default::default()
         })
+        .unwrap();
+    store
+        .set_issue_execution(bare.id, Some(ExecutionTier::Cluster), &actor)
         .unwrap();
 
     // 末次 worker 在线 → 原地重试。
@@ -11382,6 +11576,9 @@ async fn pick_send_failure_target_prefers_last_worker_then_best_online() {
             title: "末次在线".into(),
             ..Default::default()
         })
+        .unwrap();
+    store
+        .set_issue_execution(online.id, Some(ExecutionTier::Cluster), &actor)
         .unwrap();
     store
         .insert_dispatch("task-t1", online.id, "node-py", &actor)
@@ -11403,6 +11600,9 @@ async fn pick_send_failure_target_prefers_last_worker_then_best_online() {
             title: "末次消失".into(),
             ..Default::default()
         })
+        .unwrap();
+    store
+        .set_issue_execution(gone.id, Some(ExecutionTier::Cluster), &actor)
         .unwrap();
     store
         .insert_dispatch("task-t2", gone.id, "node-vanished", &actor)

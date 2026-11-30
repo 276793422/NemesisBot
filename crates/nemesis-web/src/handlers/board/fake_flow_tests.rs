@@ -9,11 +9,23 @@
 //! cancel/canonical_target/can_run/status/能力问询）——本测试以 cluster=None
 //! 全程驱动，证明编排核心不再硬持集群。
 //!
+//! 双档拍板（2026-11-29）后的形态：显式 target 分两路——本地接收者词
+//! （self / expert:*）走本地执行面（注册表 id="local" 槽），集群节点名走
+//! 集群臂（backend=None → 集群未运行）。本测试全程本地档（无项目归属
+//! 默认档），假执行体以 id="local" 注册扮演**本地面**，派发用接收者
+//! `self`；三个脚本实例（正常 / begin 失败 / submit 失败）按测试阶段
+//! 原位替换（upsert-by-id 网关重装配语义的测试镜像）。拆解波先于本地面
+//! 注册执行：本地档自动波缺省收 `self` → 注册表无 "local" 槽 = 诚实
+//! 失败（本地执行器未装配）→ 子单留 Backlog——「无集群也能拆解」的
+//! 活证形态不变，失败原因文案随双档语义更新。
+//!
 //! 纪律（与 tests.rs 派发夹具同源）：
 //! - 全程持 `BACKEND_REGISTRY_TEST_LOCK` + `PLAN_TEST_LOCK`（注册表与
 //!   PLAN_CACHE/RUNNING_PLANS 是进程全局，清场注册必须互斥）；
-//! - `FlowFakeBackend::can_run` 只认自己声明的节点（并行安全：本测试在
-//!   场窗口内，其他测试的 target 探测绝不命中假体）；
+//! - `RegistryCleanGuard` 兜底：测试 panic unwind 时 Drop 仍执行清场，
+//!   假执行体注册不外溢并行测试（mixed pool 测试曾被中途死亡泄漏的
+//!   假节点污染——本守卫是该级联的根修）；
+//! - 本地面 `can_run`/`declares` 保留节点声明（并行安全属性不变）；
 //! - 不安装 ledger、不触碰评审/收口 hook（OnceLock first-wins 进程全局，
 //!   本测试只断言 store 级效果——hook 捕获面归 B3.4）。
 
@@ -28,11 +40,27 @@ use super::{
     confirm_plan, dispatch_issue_core, register_execution_backend, write_back_board_dispatch,
 };
 
+/// 本地面注册槽 id（拍板语义：本地执行面 = 注册表 "local" backend，
+/// [`nemesis_workflow_core::dispatch::dispatch_issue_local`] 单点查找）。
+const LOCAL_FACE_ID: &str = "local";
+
+/// 注册表清场守卫：正常结束与 panic unwind 都执行清场（Drop 语义），
+/// 假执行体注册零外溢——mixed pool 测试曾被本文件中途死亡泄漏的
+/// fake-node 污染（回归实录 2026-11-30），守卫是该级联的根修。
+struct RegistryCleanGuard;
+impl Drop for RegistryCleanGuard {
+    fn drop(&mut self) {
+        clear_execution_backends();
+    }
+}
+
 /// 内存假执行体：声明固定节点池 + 调用面录像（begun/submitted/cancelled）。
-/// begin 按序铸造 `{id}-t{N}`；受理即视为执行完成（回灌由测试驱动
-/// [`write_back_board_dispatch`]，等价 worker 写回路径）。
+/// begin 按序铸造 `{mint}-t{N}`（mint = 实例私有前缀，跨阶段替换不撞号
+/// ——issue_dispatch 表按 task_id 记账，同号即撞）。注册表 id 恒
+/// "local"（本地面槽位），多实例按测试阶段 upsert 原位替换。
 struct FlowFakeBackend {
-    id: &'static str,
+    /// task 铸造前缀（实例私有；注册表 id 恒 [`LOCAL_FACE_ID]）。
+    mint: &'static str,
     nodes: Vec<&'static str>,
     fail_begin: bool,
     fail_submit: bool,
@@ -49,13 +77,13 @@ struct FakeState {
 
 impl FlowFakeBackend {
     fn new(
-        id: &'static str,
+        mint: &'static str,
         nodes: Vec<&'static str>,
         fail_begin: bool,
         fail_submit: bool,
     ) -> Self {
         Self {
-            id,
+            mint,
             nodes,
             fail_begin,
             fail_submit,
@@ -66,7 +94,7 @@ impl FlowFakeBackend {
 
 impl ExecutionBackend for FlowFakeBackend {
     fn id(&self) -> &str {
-        self.id
+        LOCAL_FACE_ID
     }
 
     fn declares(&self) -> Vec<BackendCandidate> {
@@ -107,7 +135,7 @@ impl ExecutionBackend for FlowFakeBackend {
             return Err("begin 失败（假执行体脚本）".into());
         }
         st.begin_seq += 1;
-        let id = format!("{}-t{}", self.id, st.begin_seq);
+        let id = format!("{}-t{}", self.mint, st.begin_seq);
         st.begun.push(id.clone());
         Ok(id)
     }
@@ -154,34 +182,36 @@ async fn fake_backend_drives_full_flow_dispatch_writeback_review_settle() {
     let _serial = PLAN_TEST_LOCK.lock().await;
     clear_plan_globals();
     clear_execution_backends();
+    // panic unwind 也清场：假执行体注册不外溢并行测试（见守卫 doc）。
+    let _registry_guard = RegistryCleanGuard;
 
+    // 三个脚本实例此刻只构造不注册——拆解波须在「无本地面」窗口内跑
+    // （本地档自动波收 self → 无 "local" 槽 = 诚实失败留 Backlog）。
     let ok = Arc::new(FlowFakeBackend::new(
-        "fake",
+        "local-flow-ok",
         vec!["fake-node"],
         false,
         false,
     ));
     let bad_begin = Arc::new(FlowFakeBackend::new(
-        "fake-begin-fail",
+        "local-flow-beginfail",
         vec!["fake-begin-fail-node"],
         true,
         false,
     ));
     let bad_submit = Arc::new(FlowFakeBackend::new(
-        "fake-submit-fail",
+        "local-flow-submitfail",
         vec!["fake-submit-fail-node"],
         false,
         true,
     ));
-    register_execution_backend(ok.clone() as Arc<dyn ExecutionBackend>);
-    register_execution_backend(bad_begin.clone() as Arc<dyn ExecutionBackend>);
-    register_execution_backend(bad_submit.clone() as Arc<dyn ExecutionBackend>);
 
     let (store, dir) = make_store("flow");
     let actor = Actor::agent("fake-reviewer");
 
-    // ── 拆解：confirm_plan（cluster=None：自动派发波诚实失败 → ⛔ 评论
-    //    留痕、子单留 Backlog——无集群也能拆解是混源形态的合法面）。
+    // ── 拆解：confirm_plan（cluster=None 且无本地面：自动派发波诚实
+    //    失败 → ⛔ 评论留痕、子单留 Backlog——无集群也能拆解是混源
+    //    形态的合法面）。
     let parent = store
         .create_issue(NewIssue {
             title: "混源全流程自证父单".into(),
@@ -213,7 +243,7 @@ async fn fake_backend_drives_full_flow_dispatch_writeback_review_settle() {
     assert_eq!(
         out["dispatched"].as_u64(),
         Some(0),
-        "候选池空 拆解波不派发（诚实失败留痕）"
+        "无本地面 拆解波不派发（诚实失败留痕）"
     );
     let ids: Vec<i64> = out["created"]
         .as_array()
@@ -226,15 +256,17 @@ async fn fake_backend_drives_full_flow_dispatch_writeback_review_settle() {
         assert_eq!(store.get_issue(sid).unwrap().status, IssueStatus::Backlog);
     }
 
-    // 派发单步：显式 target 走注册表假执行体（cluster=None 全程）。
+    // 派发单步：接收者 self 走本地面假执行体（cluster=None 全程）。
     // 断言：受理两段成功 → 行 dispatched + 代际号 + InProgress + 指派回填。
+    // 本地面槽位在此刻起挂 ok 实例（upsert 原位替换的测试镜像）。
+    register_execution_backend(ok.clone() as Arc<dyn ExecutionBackend>);
     let dispatch_one = |sid: i64| -> (String, i64) {
-        let out = dispatch_issue_core(&store, None, sid, "fake-node", &actor, None)
-            .expect("假执行体派发成功");
+        let out =
+            dispatch_issue_core(&store, None, sid, "self", &actor, None).expect("假本地面派发成功");
         let task_id = out["task_id"].as_str().unwrap().to_string();
         let issue = store.get_issue(sid).unwrap();
         assert_eq!(issue.status, IssueStatus::InProgress);
-        assert_eq!(issue.assignee_id.as_deref(), Some("fake-node"));
+        assert_eq!(issue.assignee_id.as_deref(), Some("self"));
         let row = store.get_dispatch(&task_id).unwrap().expect("派发行");
         assert_eq!(row.state, nemesis_board::models::dispatch_state::DISPATCHED);
         (task_id, row.generation)
@@ -393,6 +425,8 @@ async fn fake_backend_drives_full_flow_dispatch_writeback_review_settle() {
     );
 
     // ── 负例①：begin Err = 未受理（无派发行、状态不动、无簿记可收）。
+    //    本地面槽位换挂 begin 失败实例（upsert 原位替换）。
+    register_execution_backend(bad_begin.clone() as Arc<dyn ExecutionBackend>);
     let bad1 = store
         .create_issue(NewIssue {
             title: "begin 失败负例单".into(),
@@ -400,7 +434,7 @@ async fn fake_backend_drives_full_flow_dispatch_writeback_review_settle() {
             ..Default::default()
         })
         .unwrap();
-    let e = dispatch_issue_core(&store, None, bad1.id, "fake-begin-fail-node", &actor, None)
+    let e = dispatch_issue_core(&store, None, bad1.id, "self", &actor, None)
         .expect_err("begin Err 诚实上抛");
     assert!(e.contains("begin 失败"), "{e}");
     assert!(store.list_dispatches(bad1.id).unwrap().is_empty());
@@ -411,6 +445,8 @@ async fn fake_backend_drives_full_flow_dispatch_writeback_review_settle() {
 
     // ── 负例②：submit Err = 漏斗②收账（行 failed + 回退 Backlog +
     //    ⛔ SEND_FAILURE_MARK 评论；submit 臂不取消远端——任务从未开始）。
+    //    本地面槽位换挂 submit 失败实例。
+    register_execution_backend(bad_submit.clone() as Arc<dyn ExecutionBackend>);
     let bad2 = store
         .create_issue(NewIssue {
             title: "submit 失败负例单".into(),
@@ -418,7 +454,7 @@ async fn fake_backend_drives_full_flow_dispatch_writeback_review_settle() {
             ..Default::default()
         })
         .unwrap();
-    let e2 = dispatch_issue_core(&store, None, bad2.id, "fake-submit-fail-node", &actor, None)
+    let e2 = dispatch_issue_core(&store, None, bad2.id, "self", &actor, None)
         .expect_err("submit Err → 发车失败文案");
     assert!(e2.contains("发车失败"), "{e2}");
     let rows = store.list_dispatches(bad2.id).unwrap();
@@ -441,8 +477,8 @@ async fn fake_backend_drives_full_flow_dispatch_writeback_review_settle() {
         "submit Err 臂不取消远端任务（从未开始，无 task 可叫停）"
     );
 
-    // 清场：注册表恢复空态（锁仍在持，并行测试解锁后见干净注册表）。
-    clear_execution_backends();
+    // 清场由 RegistryCleanGuard Drop 承担（锁仍在持，并行测试解锁后
+    // 见干净注册表）。
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
