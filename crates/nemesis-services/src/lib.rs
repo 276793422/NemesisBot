@@ -19,6 +19,9 @@ pub mod parallel;
 pub mod service_manager;
 pub mod state;
 
+#[cfg(test)]
+mod test_util;
+
 pub use bot_service::{
     AgentLoopService,
     BotService,

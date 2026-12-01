@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::test_util::test_tempdir;
+
 // ---------------------------------------------------------------------------
 // CI 宿主 VM 瞬态弹性夹具（家族档案 botservice-tempdir-instant-death-family）
 // ---------------------------------------------------------------------------
@@ -7,8 +9,10 @@ use super::*;
 // fs::write 撞 Os code 3 NotFound），或写成功后 load_config 的 exists()
 // 微秒级假阴（变体 B："config file not found"）。跨 VM/跨 head 亚秒复红、
 // 本地全 workspace 33k 测试全并行（nextest 独立进程形态）零复现 = 环境
-// 专属瞬态，非产品缺陷。夹具层弹性吸收：NotFound → 重建母目录 + 退避
-// 重试；重试耗尽照常 panic（保留真红面，不吞失败）。
+// 专属瞬态，非产品缺陷。BUG-20261201-167 起一线防线 = tempdir 基座锚离
+// %TEMP%（见 crate::test_util，清扫者够不到 target/ 树）；本文件弹性
+// 助手（NotFound → 重建母目录 + 退避重试，重试耗尽照常 panic 不吞失败）
+// 降为二线保险。
 
 thread_local! {
     /// 最近夹具写入的 config 内容（path → bytes）——变体 B 的 start 重试
@@ -218,7 +222,7 @@ fn test_start_aborted_when_stop_interrupts_startup() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = Arc::new(BotService::new(config));
 
@@ -323,7 +327,7 @@ fn test_get_components_when_stopped() {
 
 #[test]
 fn test_save_config_writes_to_disk() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
 
     // Write initial config
@@ -371,7 +375,7 @@ fn test_save_config_writes_to_disk() {
 
 #[test]
 fn test_save_config_rejects_invalid_json() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     write_config_resilient(&config_path, "{}");
 
@@ -388,7 +392,7 @@ fn test_save_config_rejects_invalid_json() {
 
 #[test]
 fn test_save_config_rejects_no_models() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     write_config_resilient(&config_path, "{}");
 
@@ -404,7 +408,7 @@ fn test_save_config_rejects_no_models() {
 
 #[test]
 fn test_save_config_rejects_no_api_key() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     write_config_resilient(&config_path, "{}");
 
@@ -425,7 +429,7 @@ fn test_save_config_rejects_no_api_key() {
 
 #[test]
 fn test_validate_config_checks_models() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     // Config with no models — 校验失败降级启动：
     // start() Ok + state=Running + last_error 保留失败记录 + can_stop（shutdown
     // 路径能完整停机，此前 Error 态跳过 bot stop）。
@@ -447,7 +451,7 @@ fn test_validate_config_checks_models() {
 
 #[test]
 fn test_validate_config_checks_api_keys() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     write_config_resilient(
         &config_path,
@@ -472,7 +476,7 @@ fn test_validate_config_checks_api_keys() {
 
 #[test]
 fn test_full_start_stop_cycle() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -500,7 +504,7 @@ fn test_full_start_stop_cycle() {
 
 #[test]
 fn test_restart_cycle() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -516,7 +520,7 @@ fn test_restart_cycle() {
 
 #[test]
 fn test_double_start_fails() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -581,7 +585,7 @@ fn test_config_path() {
 
 #[test]
 fn test_save_config_atomic_write() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
 
     // Write initial config
@@ -613,7 +617,7 @@ fn test_save_config_atomic_write() {
 
 #[test]
 fn test_save_config_creates_parent_dirs() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("subdir").join("config.json");
 
     let svc = BotService::new(BotServiceConfig {
@@ -651,7 +655,7 @@ fn test_component_labels() {
 
 #[test]
 fn test_get_components_reflects_enabled() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -665,7 +669,7 @@ fn test_get_components_reflects_enabled() {
 
 #[test]
 fn test_workspace_returns_resolved_path() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -1122,7 +1126,7 @@ fn test_agent_loop_default_process_heartbeat() {
 
 #[test]
 fn test_create_heartbeat_handler_skips_bootstrap() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
 
     // Create BOOTSTRAP.md in workspace
@@ -1138,7 +1142,7 @@ fn test_create_heartbeat_handler_skips_bootstrap() {
 
 #[test]
 fn test_create_heartbeat_handler_no_agent() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
 
     let svc = BotService::new(config);
@@ -1151,7 +1155,7 @@ fn test_create_heartbeat_handler_no_agent() {
 
 #[tokio::test]
 async fn test_create_heartbeat_handler_with_agent() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
 
     let svc = BotService::new(config);
@@ -1180,7 +1184,7 @@ async fn test_create_heartbeat_handler_with_agent() {
 
 #[tokio::test]
 async fn test_create_heartbeat_handler_agent_error() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
 
     let svc = BotService::new(config);
@@ -1217,7 +1221,7 @@ fn test_cancel_receiver_none_before_start() {
 
 #[test]
 fn test_cancel_receiver_some_after_start() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -1278,7 +1282,7 @@ fn test_register_multiple_log_hooks() {
 
 #[test]
 fn test_save_config_and_restart_not_running() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
 
     let svc = BotService::new(BotServiceConfig {
@@ -1300,7 +1304,7 @@ fn test_save_config_and_restart_not_running() {
 
 #[test]
 fn test_load_config_workspace_from_config_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     let workspace_dir = dir.path().join("my_workspace");
     std::fs::create_dir_all(&workspace_dir).unwrap();
@@ -1328,7 +1332,7 @@ fn test_load_config_workspace_from_config_file() {
 
 #[test]
 fn test_load_config_workspace_from_config_field() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
 
     // Config file has no workspace field
@@ -1354,7 +1358,7 @@ fn test_load_config_workspace_from_config_field() {
 
 #[test]
 fn test_load_config_workspace_default_to_parent() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let subdir = dir.path().join("nested");
     std::fs::create_dir_all(&subdir).unwrap();
     let config_path = subdir.join("config.json");
@@ -1421,7 +1425,7 @@ fn make_config_with_flags(
 
 #[test]
 fn test_init_components_forge_enabled() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_flags(dir.path(), true, false, false, false, false, true);
     let svc = BotService::new(config);
     start_resilient(&svc);
@@ -1432,7 +1436,7 @@ fn test_init_components_forge_enabled() {
 
 #[test]
 fn test_init_components_cluster_enabled() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_flags(dir.path(), false, false, false, true, false, true);
     let svc = BotService::new(config);
     start_resilient(&svc);
@@ -1443,7 +1447,7 @@ fn test_init_components_cluster_enabled() {
 
 #[test]
 fn test_init_components_memory_enabled() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_flags(dir.path(), false, true, false, false, false, true);
     let svc = BotService::new(config);
     start_resilient(&svc);
@@ -1454,7 +1458,7 @@ fn test_init_components_memory_enabled() {
 
 #[test]
 fn test_init_components_workflow_enabled() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_flags(dir.path(), false, false, true, false, false, true);
     let svc = BotService::new(config);
     start_resilient(&svc);
@@ -1465,7 +1469,7 @@ fn test_init_components_workflow_enabled() {
 
 #[test]
 fn test_init_components_devices_enabled() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_flags(dir.path(), false, false, false, false, true, true);
     let svc = BotService::new(config);
     start_resilient(&svc);
@@ -1476,7 +1480,7 @@ fn test_init_components_devices_enabled() {
 
 #[test]
 fn test_init_components_heartbeat_disabled() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_flags(dir.path(), false, false, false, false, false, false);
     let svc = BotService::new(config);
     start_resilient(&svc);
@@ -1487,7 +1491,7 @@ fn test_init_components_heartbeat_disabled() {
 
 #[test]
 fn test_init_components_all_disabled_optional() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     // Security enabled = false in both config and BotServiceConfig
     let config_path = dir.path().join("config.json");
     let config_content = serde_json::json!({
@@ -1528,7 +1532,7 @@ fn test_init_components_all_disabled_optional() {
 
 #[test]
 fn test_start_services_with_channel_manager() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -1556,7 +1560,7 @@ fn test_start_services_with_channel_manager() {
 
 #[test]
 fn test_start_services_heartbeat_start_failure() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -1579,7 +1583,7 @@ fn test_start_services_heartbeat_start_failure() {
 
 #[test]
 fn test_start_services_devices_start_failure() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -1602,7 +1606,7 @@ fn test_start_services_devices_start_failure() {
 
 #[test]
 fn test_start_services_channel_start_failure() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -1629,7 +1633,7 @@ fn test_start_services_channel_start_failure() {
 
 #[test]
 fn test_start_services_cron_non_fatal_failure() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -1653,7 +1657,7 @@ fn test_start_services_cron_non_fatal_failure() {
 
 #[test]
 fn test_start_services_forge_start_failure() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     // Enable forge in config
     let config = make_config_with_flags(dir.path(), true, false, false, false, false, true);
     let svc = BotService::new(config);
@@ -1683,7 +1687,7 @@ fn test_start_services_forge_start_failure() {
 
 #[tokio::test]
 async fn test_stop_all_with_injected_services() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -1736,7 +1740,7 @@ async fn test_stop_all_with_injected_services() {
 
 #[tokio::test]
 async fn test_stop_all_with_service_stop_errors() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -1783,7 +1787,7 @@ fn test_with_default_config() {
 
 #[test]
 fn test_double_stop_fails() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -1798,7 +1802,7 @@ fn test_double_stop_fails() {
 
 #[test]
 fn test_start_after_stop() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -1817,7 +1821,7 @@ fn test_start_after_stop() {
 #[test]
 fn test_start_when_already_starting_blocked() {
     // This tests the "already starting" guard
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -1831,7 +1835,7 @@ fn test_start_when_already_starting_blocked() {
 
 #[test]
 fn test_load_config_invalid_json() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     write_config_resilient(&config_path, "not valid json{{{");
 
@@ -1849,7 +1853,7 @@ fn test_load_config_invalid_json() {
 
 #[test]
 fn test_config_file_with_logging() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     let content = serde_json::json!({
         "models": [
@@ -1885,7 +1889,7 @@ fn test_config_file_with_logging() {
 
 #[test]
 fn test_config_file_empty_json() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     write_config_resilient(&config_path, "{}");
 
@@ -1909,7 +1913,7 @@ fn test_config_file_empty_json() {
 
 #[tokio::test]
 async fn test_start_services_health_server_start() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -1936,7 +1940,7 @@ async fn test_start_services_health_server_start() {
 
 #[tokio::test]
 async fn test_start_services_health_stop_error() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -1961,7 +1965,7 @@ async fn test_start_services_health_stop_error() {
 
 #[test]
 fn test_stop_all_forge_stop_error() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_flags(dir.path(), true, false, false, false, false, true);
     let svc = BotService::new(config);
 
@@ -1989,7 +1993,7 @@ fn test_stop_all_forge_stop_error() {
 
 #[test]
 fn test_stop_all_with_memory_service() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_flags(dir.path(), false, true, false, false, false, true);
     let svc = BotService::new(config);
 
@@ -2015,7 +2019,7 @@ fn test_stop_all_with_memory_service() {
 
 #[tokio::test]
 async fn test_save_config_and_restart_while_running() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     let config_content = serde_json::json!({
         "models": [
@@ -2064,7 +2068,7 @@ async fn test_save_config_and_restart_while_running() {
 
 #[tokio::test]
 async fn test_save_config_restart_no_callback() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     let config_content = serde_json::json!({
         "models": [
@@ -2101,7 +2105,7 @@ async fn test_save_config_restart_no_callback() {
 
 #[tokio::test]
 async fn test_start_services_agent_in_background() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -2130,7 +2134,7 @@ async fn test_start_services_agent_in_background() {
 
 #[test]
 fn test_stop_all_heartbeat_stop_error() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -2154,7 +2158,7 @@ fn test_stop_all_heartbeat_stop_error() {
 
 #[test]
 fn test_stop_all_cron_stop_error() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -2178,7 +2182,7 @@ fn test_stop_all_cron_stop_error() {
 
 #[test]
 fn test_stop_all_devices_stop_error() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -2202,7 +2206,7 @@ fn test_stop_all_devices_stop_error() {
 
 #[test]
 fn test_load_config_unreadable_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     // Create a directory instead of a file to cause read error
     std::fs::create_dir_all(&config_path).unwrap();
@@ -2220,7 +2224,7 @@ fn test_load_config_unreadable_file() {
 
 #[test]
 fn test_save_config_rejects_array() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     write_config_resilient(&config_path, "{}");
 
@@ -2236,7 +2240,7 @@ fn test_save_config_rejects_array() {
 
 #[test]
 fn test_save_config_rejects_null() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     write_config_resilient(&config_path, "{}");
 
@@ -2252,7 +2256,7 @@ fn test_save_config_rejects_null() {
 
 #[test]
 fn test_save_config_rejects_number() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     write_config_resilient(&config_path, "{}");
 
@@ -2270,7 +2274,7 @@ fn test_save_config_rejects_number() {
 
 #[test]
 fn test_save_config_rejects_bad_structure() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     write_config_resilient(&config_path, "{}");
 
@@ -2309,7 +2313,7 @@ fn test_start_after_error_state() {
 
 #[test]
 fn test_validate_config_not_loaded() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     // Write an empty file so load_config passes but config_loaded is set
     write_config_resilient(&config_path, "{}");
@@ -2407,7 +2411,7 @@ fn test_config_file_serde_defaults_subfields() {
     // 覆盖 358（default_heartbeat_interval）、370（default_host）、
     // 374（default_port）、456（default_cron_timeout_minutes）、
     // 466（default_true）：键存在但子字段缺失 → 字段级 default 生效。
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     write_config_resilient(
         &config_path,
@@ -2437,7 +2441,7 @@ fn test_config_file_serde_defaults_subfields() {
 fn test_config_file_serde_default_cron_struct() {
     // 覆盖 460（default_cron_timeout）：tools 存在但 cron 缺失 →
     // 结构体级 default 函数生效。
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     write_config_resilient(
         &config_path,
@@ -2469,7 +2473,7 @@ fn test_init_components_all_labels_with_subscriber() {
     // 全开关：Bus/Agent/Channels/Cron/Health/Skills/Observer 无条件 +
     // Heartbeat/Devices（file）+ Security/Workflow/Forge/Cluster/Memory
     // （flags）→ init_components 的所有 info! label() 参数全部求值。
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_flags(dir.path(), true, true, true, true, true, true);
     let svc = BotService::new(config);
     start_resilient(&svc);
@@ -2540,7 +2544,7 @@ fn test_save_config_rename_failure_cleanup() {
     // 覆盖 1052-1054：config_path 是已存在的目录 → temp 文件
     // （cfgdir.json.tmp）写成功，但 rename(文件 → 已存在目录) 失败 →
     // 清理 temp 文件并返回 Io 错误。
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("cfgdir");
     std::fs::create_dir_all(&config_path).unwrap();
 
@@ -2566,7 +2570,7 @@ fn test_save_config_rename_failure_cleanup() {
 async fn test_save_config_restart_callback_error() {
     // 覆盖 1075：save_config(restart=true) 在 100ms 延迟后的后台任务里
     // 调用 restart 回调，回调返回 Err → error! 分支。
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
     start_resilient(&svc);
@@ -2610,7 +2614,7 @@ fn test_validate_config_direct_call_not_loaded() {
 async fn test_start_with_failing_health_service() {
     // 覆盖 1422：注入 start() 失败的 health 服务 → 后台 spawn 任务里
     // error!("[BotService] Health server error:...")。失败不阻断启动。
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
@@ -2634,7 +2638,7 @@ async fn test_start_with_failing_health_service() {
 async fn test_start_with_failing_agent_service() {
     // 覆盖 1437：注入 start() 失败的 agent loop → 后台 spawn 任务里
     // error!("[BotService] Agent loop error:...")。失败不阻断启动。
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config = make_config_with_file(dir.path());
     let svc = BotService::new(config);
 
