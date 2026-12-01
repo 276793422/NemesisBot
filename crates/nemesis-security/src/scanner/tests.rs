@@ -3238,6 +3238,21 @@ fn test_scanner_config_from_raw_consumes_max_file_size() {
     assert_eq!(cfg.timeout, std::time::Duration::from_secs(60));
 }
 
+/// BUG-20261201-132 家族行为面钉死（enabled 闸错型可见性）：enabled 键
+/// 在场但非布尔 ≠ 缺席——保持缺省开关状态，不得静默翻转（否则「写了
+/// enabled:false 想关引擎却照跑且无线索」）。WARN 形态由实现内 tracing
+/// 承载（BUG-20261201-130 同款纪律）。
+#[test]
+fn test_scanner_config_enabled_wrong_type_keeps_default() {
+    let cfg = scanner_config_from_raw(&serde_json::json!({"enabled": "false"}));
+    assert!(cfg.enabled, "错型 enabled 保持缺省 true，行为面零变化");
+    let cfg = scanner_config_from_raw(&serde_json::json!({"enabled": 0}));
+    assert!(cfg.enabled, "数字 0 不是 JSON false，保持缺省 true");
+    // 对照：显式布尔照读（既有语义）。
+    let cfg = scanner_config_from_raw(&serde_json::json!({"enabled": false}));
+    assert!(!cfg.enabled, "显式布尔 false 照读");
+}
+
 #[tokio::test]
 async fn test_apply_config_rules_gates_scan_file() {
     let mut chain = ScanChain::with_defaults();

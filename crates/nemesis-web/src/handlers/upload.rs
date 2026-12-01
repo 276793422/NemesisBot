@@ -255,7 +255,11 @@ pub fn sweep_uploads_older_than(uploads_dir: &std::path::Path, max_age: Duration
             .and_then(|m| m.modified())
             .map(|m| m < cutoff)
             .unwrap_or(false);
-        if expired && std::fs::remove_file(&path).is_ok() {
+        // BUG-20261201-128 横扫同族：裸 remove「单发必胜」假设在 Windows
+        // AV/索引器瞬时句柄下不成立（uploads 是刚写刚读的图片，正是高发
+        // 形态）——fsutil 清理类变体退避重试吸收，耗尽内部 warn 留痕；
+        // 残留交 6h 周期下一拍，静默跳过计数语义不变（is_ok → bool）。
+        if expired && nemesis_utils::fsutil::remove_file_resilient(&path) {
             removed += 1;
         }
     }
@@ -372,8 +376,14 @@ pub fn spawn_uploads_sweeper(
                 homes.sort();
                 dirs.extend(homes);
             }
+            // BUG-20261201-128：清扫臂换装 spawn_blocking——删除臂换韧性
+            // 重试后，退避 sleep（最坏 ~4.4s/文件）不得占用 async worker
+            // （BUG-20261106-024 同款纪律）；顺序逐目录 await，行为不变。
             for dir in &dirs {
-                sweep_uploads_older_than(dir, UPLOADS_TTL);
+                let d = dir.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || sweep_uploads_older_than(&d, UPLOADS_TTL))
+                        .await;
             }
             let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
             interval.tick().await; // 首 tick 立即返回，跳过（启动已扫过）

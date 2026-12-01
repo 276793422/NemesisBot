@@ -523,3 +523,56 @@ async fn b056_send_body_over_cap_aborts_mid_read() {
     );
     assert!(err.contains("feishu send error"), "前缀契约保持: {err}");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261201-121 回归锁：Binary 帧解析失败诚实告警（BUG-20261130-085
+// 漏网位点——085 修复落在 Text 分支，同函数 Binary 分支的两个 `if let Ok`
+// 静默吞位点漏扫：帧已送达、解析失败、零信号丢事件）。行为面锁定：
+// 合法事件帧照常发布、垃圾帧诚实跳过（warn 臂）不炸不静默假成功。
+
+#[test]
+fn b121_binary_whole_json_event_published() {
+    let (tx, mut rx) = broadcast::channel(256);
+    let dedup = EventDedup::new();
+
+    // 整体即合法 JSON 事件（fallback from_slice 路径）。
+    let data = br#"{"header":{"event_id":"evt_bin1"},"event":{"message":{"chat_id":"oc_1","message_type":"text","content":"{\"text\":\"via binary\"}"},"sender":{"sender_id":{"user_id":"u1"}}}}"#;
+    FeishuChannel::parse_and_publish_binary_frame(data, &tx, &[], &dedup);
+    let inbound = rx.try_recv().expect("合法 binary JSON 事件必须发布");
+    assert_eq!(inbound.content, "via binary");
+}
+
+#[test]
+fn b121_binary_embedded_json_extracted_and_published() {
+    let (tx, mut rx) = broadcast::channel(256);
+    let dedup = EventDedup::new();
+
+    // protobuf 前缀垃圾字节 + 内嵌 JSON（extract_json_from_protobuf 提取路径）。
+    let mut data = vec![0u8, 0x0a, 0xff, 0x10];
+    data.extend_from_slice(
+        br#"{"header":{"event_id":"evt_bin2"},"event":{"message":{"chat_id":"oc_2","message_type":"text","content":"{\"text\":\"embedded\"}"},"sender":{"sender_id":{"user_id":"u2"}}}}"#,
+    );
+    FeishuChannel::parse_and_publish_binary_frame(&data, &tx, &[], &dedup);
+    let inbound = rx
+        .try_recv()
+        .expect("内嵌 JSON 的 binary 帧必须经提取路径发布");
+    assert_eq!(inbound.content, "embedded");
+}
+
+#[test]
+fn b121_binary_garbage_frame_skipped_not_silent_success() {
+    let (tx, mut rx) = broadcast::channel(256);
+    let dedup = EventDedup::new();
+
+    // 纯垃圾（无内嵌 JSON、整体非 JSON）：两路解析都失败 → 不发布。
+    // 修复前此处静默穿过（零信号）；现走 warn 臂（event lost 可见）。
+    let garbage: [u8; 16] = [
+        0xde, 0xad, 0xbe, 0xef, 0x00, 0x01, 0x02, 0x03, 0x9e, 0x37, 0x79, 0xb9, 0x7f, 0x4a, 0x7c,
+        0x15,
+    ];
+    FeishuChannel::parse_and_publish_binary_frame(&garbage, &tx, &[], &dedup);
+    assert!(
+        rx.try_recv().is_err(),
+        "垃圾帧不得发布（但必须走 warn 臂留痕，不可静默假成功）"
+    );
+}

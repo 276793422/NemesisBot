@@ -386,6 +386,20 @@ fn audit_bootstrap(sink: &AuditSink, decision: &str, target: &str, reason: &str,
     );
 }
 
+/// 安装决策定案记账：配额 +1 落盘 + installed 直记审计。漏斗成功即成立，
+/// 装载成败不改写——成功装载臂与装载失败臂同账（BUG-20261201-120）。
+/// pub(crate) 仅为测试可达（plugin_bootstrap_tests 锁记账通道）。
+pub(crate) fn record_install_decision(
+    workspace: &Path,
+    audit: &AuditSink,
+    slug: &str,
+    message: &str,
+    source: &str,
+) {
+    bump_quota(workspace);
+    audit_bootstrap(audit, "installed", slug, message, source);
+}
+
 // ---------------------------------------------------------------------------
 // SelfBootstrapApprover（auto_approve 资格裁决审批面）
 // ---------------------------------------------------------------------------
@@ -616,6 +630,22 @@ impl PluginProposeTool {
         allowed: &[String],
         slug: &str,
     ) -> Result<(PathBuf, String), String> {
+        // slug 形态闸（BUG-20261201-119）：LLM args 里的 slug 此前只 trim
+        // 不校验，直接 join 进源路径——`..` 相对穿越、路径分隔符、绝对
+        // 路径（Windows `join` 对绝对路径是整体替换语义）都能把**声明源
+        // 目录之外**的任意目录送进装配漏斗。allowed_sources 白名单管的是
+        // 「哪个源可用」，源目录本身是策略边界，穿越把它整个击穿：装载
+        // 漏斗 load_one 只核对「目录名 == manifest.slug」（命名形态），不
+        // 核对目录位置；auto_approve 资格判据也不含「来源在声明源内」。
+        // 收紧依据：任何**可成功安装**的目录名必然是 valid_slug 形态
+        //（load_one 钉 dir_name == manifest.slug，manifest 校验又钉
+        // slug 本身），故本闸不破坏任何可成功路径，只把穿越转成诚实拒绝。
+        if !nemesis_plugins_wasm::manifest::valid_slug(slug) {
+            return Err(format!(
+                "无效插件 slug {slug:?}（仅允许小写字母/数字/连字符，1-64 字符，\
+                 不以 - 开头结尾）——请用 plugin_search 检索真实 slug。"
+            ));
+        }
         let mut found: Option<(PathBuf, String)> = None;
         let mut scanned = Vec::new();
         let mut skipped_kinds = 0usize;
@@ -838,19 +868,45 @@ impl nemesis_agent::r#loop::Tool for PluginProposeTool {
 
         // 热装 + 双面同步（ToolSync 落当前 AgentLoop = 同一会话立即可用；
         // PolicyFace 同步策略组件）。enable 臂单一真相源 = WSAPI 同款。
-        let loaded =
-            nemesis_web::handlers::plugins_wasm::enable_with_face_sync(&self.installer, &slug)
-                .await?;
-
-        // 配额记账（成功安装才计数；auto_approve 路径在审批面只复查不计数）。
-        bump_quota(&self.workspace);
-
-        // 真实 auto 与否：审批面裁决槽回传（None = auto_approve 关闭的
-        // 直通人工卡路径——恒 false）。
+        // 装载失败臂（BUG-20261201-120）：漏斗成功 = 安装决策已经完成——
+        // 载荷落盘、lockfile 在册、注册表在场（本会话已生效）。此后的启用
+        // 装载失败**不改写安装事实**：照常补 installed 审计 + 配额记账，再
+        // 诚实回报装载错误。否则一次瞬态 Io 故障（启用开关落盘失败等）就
+        // 击穿「无直记 = 台账缺失」红线，且配额保险丝漏计一次真实安装。
+        //（estop 中断臂同款先例：载荷已落盘的事实照常入账，诚实报差异。）
         let auto_approved = (*decision_slot.lock()).unwrap_or(false);
-        audit_bootstrap(
+        let loaded = match nemesis_web::handlers::plugins_wasm::enable_with_face_sync(
+            &self.installer,
+            &slug,
+        )
+        .await
+        {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                record_install_decision(
+                    &self.workspace,
+                    &self.audit,
+                    &slug,
+                    &format!(
+                        "version={} 装载失败：{e} auto_approved={auto_approved} 论证：{}",
+                        outcome.version, reason
+                    ),
+                    &source_name,
+                );
+                return Err(format!(
+                    "插件 {slug} 已安装（漏斗成功、lockfile 在册；审计已记、配额已计）\
+                     但启用装载失败：{e}。可在 Dashboard 插件页重试启用，\
+                     或提示用户人工处理。"
+                ));
+            }
+        };
+
+        // 配额记账 + installed 直记审计（成功装载臂；auto_approve 路径在
+        // 审批面只复查不计数）。真实 auto 与否：审批面裁决槽回传（None =
+        // auto_approve 关闭的直通人工卡路径——恒 false）。
+        record_install_decision(
+            &self.workspace,
             &self.audit,
-            "installed",
             &slug,
             &format!(
                 "version={} loaded={auto_loaded} auto_approved={auto_approved} 论证：{}",

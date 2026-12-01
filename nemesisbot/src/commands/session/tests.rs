@@ -575,3 +575,62 @@ async fn branch_summary_cli_full_gate_chain_runs_inside_runtime_context() {
 //   禁 spawn 进程、禁触碰真实 stdin。空参数分支（回车=全量）、纯数字、
 //   非法输入三条 readline 后逻辑都是同一豁免机制的门内死区。
 // ===========================================================================
+
+// ===========================================================================
+// r11（BUG-20261201-113 回归锁）：sort_session_rows——`session list` 排序
+// 单一真相源。updated 格式化到分钟精度，平局常态（批量 fork/导入会话）；
+// 无 tie-break 时稳定排序落 read_dir 平台序（NTFS 字典序 vs ext4 哈希序），
+// 输出漂移违反 BUG-20261114-050「user-visible listings must be
+// deterministic」成文约定。平局必须按 key 升序。
+// ===========================================================================
+
+/// 行元组构造捷径：(key, turns, rows, updated, tag)。
+fn r11_row(key: &str, updated: &str) -> (String, usize, usize, String, String) {
+    (key.to_string(), 1, 2, updated.to_string(), String::new())
+}
+
+#[test]
+fn r11_sort_session_rows_primary_order_updated_desc() {
+    let mut rows = vec![
+        r11_row("b", "2026-12-01 10:00"),
+        r11_row("a", "2026-12-01 11:00"),
+        r11_row("c", "2026-12-01 09:00"),
+    ];
+    sort_session_rows(&mut rows);
+    let keys: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(keys, vec!["a", "b", "c"], "updated 新的在前（倒序主序）");
+}
+
+#[test]
+fn r11_sort_session_rows_tie_breaks_by_key_ascending() {
+    let mut rows = vec![
+        r11_row("zeta", "2026-12-01 10:00"),
+        r11_row("alpha", "2026-12-01 10:00"),
+        r11_row("mid", "2026-12-01 10:00"),
+    ];
+    sort_session_rows(&mut rows);
+    let keys: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec!["alpha", "mid", "zeta"],
+        "同 updated 平局必须按 key 升序（跨平台确定性）"
+    );
+}
+
+#[test]
+fn r11_sort_session_rows_mixed_order_and_ties() {
+    let mut rows = vec![
+        r11_row("b.newest", "2026-12-01 12:00"),
+        r11_row("d.tie", "2026-12-01 10:00"),
+        r11_row("a.old", "2026-12-01 09:00"),
+        r11_row("b.tie", "2026-12-01 10:00"),
+        r11_row("c.tie", "2026-12-01 10:00"),
+    ];
+    sort_session_rows(&mut rows);
+    let keys: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec!["b.newest", "b.tie", "c.tie", "d.tie", "a.old"],
+        "主序 updated 倒序 + 平局 key 升序混合形态"
+    );
+}

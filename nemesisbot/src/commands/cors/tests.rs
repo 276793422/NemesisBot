@@ -1462,3 +1462,141 @@ mod r10_validate {
         });
     }
 }
+
+// ===========================================================================
+// r11（BUG-20261201-112 回归锁）：ensure_origin_array——Add 臂单一真相源。
+// 旧形态 `if let Some(arr) = get_mut(key).and_then(as_array_mut())` 在键
+// 缺失/非数组时静默跳过 → 原样写回 → 照印「Added」假成功
+// （allowed_origins 缺键时 gateway typed 侧 #[serde(default)] 空数组正常
+// 启动，用户加的 origin 永不生效）。
+// ===========================================================================
+
+#[test]
+fn r11_ensure_origin_array_creates_missing_key() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("cors.json");
+    let mut cfg = serde_json::json!({"development_mode": false});
+
+    let arr = ensure_origin_array(&mut cfg, "allowed_origins", &path).unwrap();
+    arr.push(serde_json::Value::String("https://new.test".to_string()));
+
+    assert_eq!(
+        cfg["allowed_origins"],
+        serde_json::json!(["https://new.test"]),
+        "缺键必须创建空数组且 push 可达"
+    );
+    assert_eq!(cfg["development_mode"], false, "其余键不受影响");
+}
+
+#[test]
+fn r11_ensure_origin_array_replaces_non_array_slot() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("cors.json");
+    let mut cfg = serde_json::json!({"allowed_origins": "corrupted"});
+
+    let arr = ensure_origin_array(&mut cfg, "allowed_origins", &path).unwrap();
+    arr.push(serde_json::Value::String("https://fix.test".to_string()));
+
+    assert_eq!(
+        cfg["allowed_origins"],
+        serde_json::json!(["https://fix.test"]),
+        "非数组槽必须替换为空数组后可 push（写坏值的配置自愈）"
+    );
+}
+
+#[test]
+fn r11_ensure_origin_array_preserves_existing_array() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("cors.json");
+    let mut cfg = serde_json::json!({"allowed_origins": ["https://a.test"]});
+
+    {
+        let arr = ensure_origin_array(&mut cfg, "allowed_origins", &path).unwrap();
+        assert_eq!(arr.len(), 1, "已有数组必须原样保留");
+        arr.push(serde_json::Value::String("https://b.test".to_string()));
+    }
+    assert_eq!(
+        cfg["allowed_origins"],
+        serde_json::json!(["https://a.test", "https://b.test"])
+    );
+}
+
+#[test]
+fn r11_ensure_origin_array_rejects_non_object_root() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("cors.json");
+    let mut cfg = serde_json::json!([1, 2, 3]);
+
+    let err = ensure_origin_array(&mut cfg, "allowed_origins", &path)
+        .expect_err("根非对象必须诚实拒绝（gateway typed 侧同样拒绝该文件）");
+    assert!(
+        err.to_string().contains("不是 JSON 对象"),
+        "错误文案必须说明根非对象：{err}"
+    );
+}
+
+// 横扫三臂回归锁（Enable/Disable/Remove 根非对象 loud bail）——走 run()
+// 全链路（env home + GLOBAL_STATE_LOCK，同 r10_validate 形态）。
+mod r11_sweep_loud_bail {
+    use super::super::{CorsAction, CorsDevModeAction, run};
+
+    fn with_env_home(f: impl FnOnce(&std::path::Path)) {
+        let _guard = crate::GLOBAL_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        unsafe {
+            std::env::set_var("NEMESISBOT_HOME", tmp.path());
+        }
+        let home = tmp.path().join(".nemesisbot");
+        f(home.as_path());
+        unsafe {
+            std::env::remove_var("NEMESISBOT_HOME");
+        }
+    }
+
+    fn write_bad_cors(home: &std::path::Path) {
+        let p = home.join("config").join("cors.json");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, r#""corrupted-root""#).unwrap();
+    }
+
+    #[test]
+    fn r11_devmode_enable_disable_remove_bail_on_non_object_root() {
+        with_env_home(|home| {
+            write_bad_cors(home);
+
+            let enable = run(
+                CorsAction::DevMode {
+                    action: CorsDevModeAction::Enable,
+                },
+                false,
+            );
+            assert!(
+                enable.is_err(),
+                "根非对象 Enable 必须 loud 拒绝（旧形态照印 ENABLED 假成功）"
+            );
+
+            let disable = run(
+                CorsAction::DevMode {
+                    action: CorsDevModeAction::Disable,
+                },
+                false,
+            );
+            assert!(disable.is_err(), "根非对象 Disable 必须 loud 拒绝");
+
+            let remove = run(
+                CorsAction::Remove {
+                    origin: "https://x.test".to_string(),
+                    cdn: false,
+                },
+                false,
+            );
+            assert!(remove.is_err(), "根非对象 Remove 必须 loud 拒绝");
+
+            // 拒绝路径不得改写用户坏配置（原样保留，修复责任在用户）。
+            let data = std::fs::read_to_string(home.join("config").join("cors.json")).unwrap();
+            assert_eq!(data, r#""corrupted-root""#, "拒绝路径必须原样保留配置");
+        });
+    }
+}

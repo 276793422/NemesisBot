@@ -15,8 +15,10 @@ import { useToast } from './useToast'
  *   联动收口 ext=true ⇒ full=true，前端不自行推断。
  *
  * seed 失败静默（WS 未就绪可能只是暂时；开关保持安全缺省双关）；
- * 仅在收到明确「未装配」错误（security 未启用实例）时置
- * editorAvailable=false，按钮诚实禁用。
+ * 仅在收到明确「未装配」错误（security 未启用实例）或「unknown module」
+ * 错误（security 裁剪构建：handler 未注册，ws_router 永久缺席）时置
+ * editorAvailable=false，按钮诚实禁用。两者都是永久性缺席，不进重试臂——
+ * 重试臂只收 WS 未就绪这类瞬态失败。
  */
 
 export const fullAccess = ref(false)
@@ -32,6 +34,14 @@ function applyFromPayload(data: any) {
   if (!data) return
   if (typeof data.full_access === 'boolean') fullAccess.value = data.full_access
   if (typeof data.external_write === 'boolean') externalWrite.value = data.external_write
+}
+
+/** 永久性缺席判定：handler 层「未装配」（security 启用但槽空）或模块层
+ * 「unknown module」（security 裁剪构建，ws_router 未注册）——两者都不进
+ * 瞬态重试臂。 */
+function isPermanentlyUnavailable(err: unknown): boolean {
+  const msg = String(err ?? '')
+  return msg.includes('未装配') || msg.includes('unknown module')
 }
 
 export function useEditorMode() {
@@ -51,7 +61,7 @@ export function useEditorMode() {
       const res = await request('editor', 'get', {}, 5000)
       applyFromPayload(res)
     } catch (err: any) {
-      if (String(err ?? '').includes('未装配')) {
+      if (isPermanentlyUnavailable(err)) {
         editorAvailable.value = false
         return
       }
@@ -74,9 +84,8 @@ export function useEditorMode() {
       })
       applyFromPayload(res)
     } catch (err: any) {
-      const msg = String(err ?? '')
-      if (msg.includes('未装配')) editorAvailable.value = false
-      toast.error(`切换放行开关失败: ${msg}`)
+      if (isPermanentlyUnavailable(err)) editorAvailable.value = false
+      toast.error(`切换放行开关失败: ${String(err ?? '')}`)
     }
   }
 

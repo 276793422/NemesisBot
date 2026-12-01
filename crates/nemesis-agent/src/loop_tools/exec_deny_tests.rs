@@ -479,3 +479,66 @@ async fn hot_read_path_calls_deny_audit_hook() {
     assert_eq!(*rule_name.lock().unwrap(), "extra:0");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// BUG-20261201-122 回归锁：deny 词表旗标序/长选项绕过形态。词表 =
+/// 生产 exec 单一真相源（loop_tools/exec.rs 默认装载 DEFAULT_EXEC_DENY_ENTRIES），
+/// 绕过 = 防线击穿。旧模式四族缺口：
+/// - `\bdel\s+/[fq]\b` 要求旗标紧跟 del：`del /s /f /q`（首旗标 /s 即
+///   绕过）/ `del *.* /s /q`（通配先行）/ `del x.txt /f`（后置旗标）全漏；
+/// - `\brmdir\s+/s\b` 同族：`rmdir /q /s` 漏；
+/// - `\brm\s+-[rf]{1,2}\b` 只认短选项：`rm --recursive --force` 漏；
+/// - 三条 chained_rm 同族：`; rm --recursive` 漏。
+#[test]
+fn b122_deny_flag_sequence_and_long_option_bypass_forms() {
+    let t = ExecTool::new("/tmp/ws", true);
+
+    // del / rmdir：旗标任意位置形态（旧模式全部漏检）。
+    for cmd in [
+        "del /s /f /q C:\\Windows\\Temp",
+        "del /s /q C:\\x",
+        "del *.* /s /q",
+        "del somefile.txt /f",
+        "del /f old.log",
+        "del /q draft.txt",
+        "rmdir /q /s C:\\x",
+        "rmdir C:\\x /s /q",
+    ] {
+        assert!(t.deny_hit(cmd).is_some(), "危险旗标形态必须命中: {cmd}");
+    }
+
+    // rm：长选项形态（旧模式只认短选项）。
+    for cmd in [
+        "rm --recursive --force /",
+        "rm --recursive /tmp/ws",
+        "rm --force important.txt",
+        "rm -rf /tmp/ws",
+    ] {
+        assert!(t.deny_hit(cmd).is_some(), "危险旗标形态必须命中: {cmd}");
+    }
+
+    // 链式夹带长选项（chained_rm 三条同族缺口）。
+    for cmd in [
+        "echo ok; rm --recursive /tmp/ws",
+        "echo ok && rm --force x",
+        "echo ok || rm --recursive /",
+    ] {
+        assert!(t.deny_hit(cmd).is_some(), "链式夹带长选项必须命中: {cmd}");
+    }
+
+    // 误伤对照：无危险旗标的普通操作保持放行（既有行为不收紧）。
+    assert!(t.deny_hit("del foo.txt").is_none(), "无旗标 del 不得误伤");
+    assert!(t.deny_hit("rm file.txt").is_none(), "无旗标 rm 不得误伤");
+    assert!(
+        t.deny_hit("rmdir empty_dir").is_none(),
+        "无 /s 的 rmdir（仅删空目录）不得误伤"
+    );
+    assert!(
+        t.deny_hit("npm rm left-pad").is_none(),
+        "npm rm 无旗标不得误伤"
+    );
+    assert!(
+        t.deny_hit("git rm --cached build.log").is_none(),
+        "git rm --cached（暂存区移除）不得误伤"
+    );
+    assert!(t.deny_hit("ls -la /tmp").is_none());
+}

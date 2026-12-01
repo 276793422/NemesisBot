@@ -105,7 +105,7 @@ fn collect_env_pairs_survives_non_unicode_env() {
 /// 伪句柄：本机 x64 Windows 上查询成功且非 WOW64 → Ok。
 #[test]
 fn wow64_check_fails_closed_on_query_failure() {
-    let bogus = 0x0DEAD_BEEFusize as *mut std::ffi::c_void;
+    let bogus = 0x0000_DEAD_BEEF_usize as *mut std::ffi::c_void;
     let err = check_target_arch(bogus).expect_err("查询失败（无效句柄）必须 fail-closed 拒绝注入");
     assert!(
         matches!(err, InjectError::Wow64Query(_)),
@@ -114,4 +114,136 @@ fn wow64_check_fails_closed_on_query_failure() {
     // 正向臂：GetCurrentProcess 伪句柄查询本进程（x64 Windows → 非 WOW64）
     let cur = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
     check_target_arch(cur).expect("本机 x64 Windows 上 own-process 必须判 x64 通过");
+}
+
+/// BUG-20261201-114 回归锁：abandon_suspended_process 必须**真 Resume**——
+/// 真集成形态：CREATE_SUSPENDED 挂起 32 位 whoami.exe（SysWOW64，x64
+/// Windows 在场；进程跑完即自退），abandon 后独立验证句柄必须能等到
+/// WAIT_OBJECT_0 + 退出码 0。旧形态（arch 失败臂只 CloseHandle 不
+/// Resume）：挂起进程永不退出 → 等待超时 = 僵尸泄漏。
+#[test]
+fn abandon_suspended_process_resumes_target() {
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+    };
+    const WAIT_OBJECT_0: u32 = 0;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // SYNCHRONIZE (0x0010_0000) 在 windows-sys 属 Win32_Storage_FileSystem
+    // feature——为不扩依赖面用字面量（OpenProcess 的 access mask 同源语义）。
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+
+    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let whoami = std::path::Path::new(&sys)
+        .join("SysWOW64")
+        .join("whoami.exe");
+    if !whoami.is_file() {
+        eprintln!("SKIP: {} 不在场（非 x64 Windows）", whoami.display());
+        return;
+    }
+
+    unsafe {
+        // 挂起启动（对齐 launch_and_inject_with_env 的最小形态）
+        let mut cmd: Vec<u8> = Vec::new();
+        cmd.push(b'"');
+        cmd.extend_from_slice(whoami.to_str().unwrap().as_bytes());
+        cmd.push(b'"');
+        cmd.push(0);
+        let mut si: STARTUPINFOA = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOA>() as u32;
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        assert_ne!(
+            CreateProcessA(
+                std::ptr::null(),
+                cmd.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                std::ptr::null(),
+                std::ptr::null(),
+                &si,
+                &mut pi,
+            ),
+            0,
+            "挂起启动 whoami 失败: {}",
+            std::io::Error::last_os_error()
+        );
+
+        // abandon 关闭双句柄前先按 pid 开独立验证句柄（进程对象引用保持，
+        // 排除「句柄全关 + 进程已退 → OpenProcess 失败」竞态）
+        let h_verify = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+            0,
+            pi.dwProcessId,
+        );
+        assert!(!h_verify.is_null(), "OpenProcess 验证句柄失败");
+
+        abandon_suspended_process(pi.hThread, pi.hProcess);
+
+        // 修复语义断言：Resume 发生 → whoami 跑完退出；旧形态（不 Resume）
+        // 此处 WAIT_TIMEOUT 红。
+        let wait = WaitForSingleObject(h_verify, 10_000);
+        assert_eq!(
+            wait, WAIT_OBJECT_0,
+            "挂起目标必须在 abandon 后被 Resume 运行至退出（只 CloseHandle = 永久挂起泄漏）"
+        );
+        let mut code: u32 = 0;
+        assert_ne!(GetExitCodeProcess(h_verify, &mut code), 0);
+        assert_eq!(code, 0, "whoami 正常跑完退出码 0，实际: {code}");
+        CloseHandle(h_verify);
+    }
+}
+
+/// BUG-20261201-115 回归锁：restore_ep_protection 必须真恢复原保护——
+/// own-process 形态：VirtualAlloc RW 页 → 提成 RWX（模拟 EP 劫持写入态，
+/// 记录 old_prot）→ 调恢复函数 → VirtualQuery 断言页保护已回到
+/// PAGE_READWRITE。旧实现只在 WriteEp 失败路径恢复，成功路径同一特征面
+/// 永久残留。
+#[test]
+fn restore_ep_protection_restores_previous_protection() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE,
+        PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualQuery,
+    };
+    unsafe {
+        let page = VirtualAlloc(
+            std::ptr::null(),
+            0x1000,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        );
+        assert!(!page.is_null(), "VirtualAlloc 失败");
+        let cur = windows_sys::Win32::System::Threading::GetCurrentProcess();
+
+        // 模拟 EP 劫持前提成 RWX，记录 old_prot
+        let mut old_prot: u32 = 0;
+        assert_ne!(
+            VirtualProtectEx(cur, page, 16, PAGE_EXECUTE_READWRITE, &mut old_prot),
+            0,
+            "提成 RWX 失败"
+        );
+        assert_eq!(old_prot, PAGE_READWRITE, "old_prot 必须记下原 RW 保护");
+
+        assert!(
+            restore_ep_protection(cur, page as u64, old_prot),
+            "恢复函数必须成功"
+        );
+
+        let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        assert_ne!(
+            VirtualQuery(
+                page,
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>()
+            ),
+            0,
+            "VirtualQuery 失败"
+        );
+        assert_eq!(
+            mbi.Protect, PAGE_READWRITE,
+            "页保护必须恢复为原 RWX 前的 PAGE_READWRITE（RWX 残留 = EDR/AV 特征面）"
+        );
+
+        VirtualFree(page, 0, MEM_RELEASE);
+    }
 }

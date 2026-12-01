@@ -1057,6 +1057,7 @@ async fn test_s11b_run_add_no_config_bails() {
             protocol: None,
             role: None,
             stream: None,
+            vision: None,
             default: false,
         },
         false,
@@ -1085,6 +1086,7 @@ async fn test_s11b_run_add_invalid_format_bails() {
             protocol: None,
             role: None,
             stream: None,
+            vision: None,
             default: false,
         },
         false,
@@ -1120,6 +1122,7 @@ async fn test_s11b_run_add_basic_writes_entry() {
             protocol: None,
             role: None,
             stream: None,
+            vision: None,
             default: false,
         },
         false,
@@ -1156,6 +1159,7 @@ async fn test_s11b_run_add_full_fields() {
             protocol: None,
             role: None,
             stream: None,
+            vision: None,
             default: false,
         },
         false,
@@ -1195,6 +1199,7 @@ async fn test_s11b_run_add_default_flag_sets_llm() {
             protocol: None,
             role: None,
             stream: None,
+            vision: None,
             default: true,
         },
         false,
@@ -1234,6 +1239,7 @@ async fn test_s11b_run_add_auto_default_skipped_when_default_exists() {
             protocol: None,
             role: None,
             stream: None,
+            vision: None,
             default: false,
         },
         false,
@@ -1264,6 +1270,7 @@ async fn test_s11b_run_add_duplicate_replaces() {
                 protocol: None,
                 role: None,
                 stream: None,
+                vision: None,
                 default: false,
             },
             false,
@@ -1302,6 +1309,7 @@ async fn test_fi_readd_preserves_tier_vision_and_probe_assets() {
             protocol: None,
             role: None,
             stream: None,
+            vision: None,
             default: false,
         },
         false,
@@ -1329,6 +1337,7 @@ async fn test_fi_readd_preserves_tier_vision_and_probe_assets() {
             protocol: None,
             role: None,
             stream: None,
+            vision: None,
             default: false,
         },
         false,
@@ -1364,6 +1373,7 @@ async fn test_fi_new_add_still_tags_auto_tier() {
             protocol: None,
             role: None,
             stream: None,
+            vision: None,
             default: false,
         },
         false,
@@ -1398,6 +1408,7 @@ async fn test_fi_readd_legacy_entry_without_tier_stays_absent() {
             protocol: None,
             role: None,
             stream: None,
+            vision: None,
             default: false,
         },
         false,
@@ -1442,6 +1453,7 @@ async fn test_s11b_run_add_catalog_hit_fills_context_window() {
             protocol: None,
             role: None,
             stream: None,
+            vision: None,
             default: false,
         },
         false,
@@ -2305,6 +2317,7 @@ mod wave_b {
                 protocol: None,
                 role: None,
                 stream: None,
+                vision: None,
                 default: false,
             },
             false,
@@ -3336,6 +3349,7 @@ mod wave_a {
                 protocol: Some("claude".into()), // 别名 → anthropic
                 role: None,
                 stream: None,
+                vision: None,
                 default: false,
             },
             false,
@@ -3370,6 +3384,7 @@ mod wave_a {
                 protocol: Some("bogus".into()),
                 role: None,
                 stream: None,
+                vision: None,
                 default: false,
             },
             false,
@@ -3520,6 +3535,7 @@ mod w5b2 {
                 protocol: None,
                 role: None,
                 stream: None,
+                vision: None,
                 default: true,
             },
             false,
@@ -3545,6 +3561,7 @@ mod w5b2 {
                 protocol: None,
                 role: None,
                 stream: None,
+                vision: None,
                 default: false,
             },
             false,
@@ -3833,6 +3850,7 @@ async fn test_ws5_provider_add_autofills_preset() {
             protocol: None,
             role: None,
             stream: None,
+            vision: None,
             default: false,
         },
         false,
@@ -3886,6 +3904,7 @@ async fn test_ws5_provider_add_alias_and_case_insensitive() {
             protocol: None,
             role: None,
             stream: None,
+            vision: None,
             default: false,
         },
         false,
@@ -3923,6 +3942,7 @@ async fn test_ws5_provider_add_explicit_flags_win() {
             protocol: Some("anthropic".into()),
             role: None,
             stream: None,
+            vision: None,
             default: false,
         },
         false,
@@ -3965,6 +3985,7 @@ async fn test_ws5_provider_add_unknown_family_bails_with_families() {
             protocol: None,
             role: None,
             stream: None,
+            vision: None,
             default: false,
         },
         false,
@@ -3999,6 +4020,7 @@ async fn test_ws5_provider_add_requires_model_or_provider() {
             protocol: None,
             role: None,
             stream: None,
+            vision: None,
             default: false,
         },
         false,
@@ -4035,6 +4057,7 @@ async fn test_ws5_provider_add_empty_default_model_bails() {
             protocol: None,
             role: None,
             stream: None,
+            vision: None,
             default: false,
         },
         false,
@@ -4070,6 +4093,7 @@ mod n6_role {
             protocol: None,
             role,
             stream: None,
+            vision: None,
             default,
         }
     }
@@ -4266,6 +4290,7 @@ mod n6_role {
             protocol: Some("images-openai".into()),
             role: None,
             stream: None,
+            vision: None,
             default: false,
         };
         let err = super::super::run(action, false).await.unwrap_err();
@@ -4339,6 +4364,7 @@ mod n6_role {
             protocol: Some("images-openai".into()),
             role: None,
             stream: None,
+            vision: None,
             default: false,
         };
         super::super::run(action, false)
@@ -4407,6 +4433,7 @@ mod cov_m4 {
                 protocol: None,
                 role: None,
                 stream: Some("banana".into()),
+                vision: None,
                 default: false,
             },
             false,
@@ -4433,6 +4460,7 @@ mod cov_m4 {
                 protocol: Some("images-openai".into()),
                 role: None,
                 stream: None,
+                vision: None,
                 default: false,
             },
             false,
@@ -4463,6 +4491,7 @@ mod cov_m4 {
                 protocol: None,
                 role: Some("utility".into()),
                 stream: None,
+                vision: None,
                 default: false,
             },
             false,
@@ -4493,6 +4522,7 @@ mod cov_m4 {
                 protocol: None,
                 role: None,
                 stream: None,
+                vision: None,
                 default: false,
             },
             false,
@@ -4526,6 +4556,7 @@ mod cov_m4 {
                 protocol: None,
                 role: None,
                 stream: None,
+                vision: None,
                 default: true,
             },
             false,
@@ -4769,4 +4800,171 @@ fn entry_ref_matches_three_layers_and_non_hits() {
     assert!(!entry_ref_matches(full, alias, "nope"));
     assert!(!entry_ref_matches(full, alias, "a"));
     assert!(!entry_ref_matches(full, alias, "y/x"));
+}
+
+#[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+#[tokio::test]
+async fn test_s11b_run_setvision_matrix() {
+    let _guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let th = s11b_temp_home_env();
+    s11b_write_cfg(
+        &th.home,
+        serde_json::json!({"model_list": [{"model": "x/m1", "model_name": "m1"}]}),
+    );
+    // yes → 归一落盘 "yes"。
+    super::run(
+        super::ModelAction::SetVision {
+            name: "m1".into(),
+            vision: "yes".into(),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(s11b_read_cfg(&th.home)["model_list"][0]["vision"], "yes");
+    // 别名 true/false → yes/no（与 normalize_vision_pin_write 同源）。
+    super::run(
+        super::ModelAction::SetVision {
+            name: "m1".into(),
+            vision: "FALSE".into(),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(s11b_read_cfg(&th.home)["model_list"][0]["vision"], "no");
+    // auto → 清除移键（与 update_field Null 哨兵口径一致，不写 null）。
+    super::run(
+        super::ModelAction::SetVision {
+            name: "m1".into(),
+            vision: "auto".into(),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        s11b_read_cfg(&th.home)["model_list"][0]
+            .get("vision")
+            .is_none(),
+        "auto 清除必须移键而非写 null"
+    );
+    // 未知值 loud 拒绝，盘上保持无键。
+    let err = super::run(
+        super::ModelAction::SetVision {
+            name: "m1".into(),
+            vision: "sometimes".into(),
+        },
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("Invalid vision value"));
+    assert!(
+        s11b_read_cfg(&th.home)["model_list"][0]
+            .get("vision")
+            .is_none()
+    );
+    // 模型不存在诚实报错。
+    let err = super::run(
+        super::ModelAction::SetVision {
+            name: "nope".into(),
+            vision: "yes".into(),
+        },
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("Model not found"));
+}
+
+#[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+#[tokio::test]
+async fn test_s11b_add_vision_flag_persists() {
+    let _guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let th = s11b_temp_home_env();
+    s11b_write_cfg(
+        &th.home,
+        serde_json::json!({"model_list": [], "agents": {"defaults": {"llm": ""}}}),
+    );
+    // --vision no 直接落盘。
+    super::run(
+        super::ModelAction::Add {
+            model: Some("test/testai-1.1".into()),
+            provider: None,
+            key: Some("k".into()),
+            base: Some("http://127.0.0.1:1".into()),
+            proxy: None,
+            auth: None,
+            protocol: None,
+            role: None,
+            stream: None,
+            vision: Some("no".into()),
+            default: false,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        s11b_read_cfg(&th.home)["model_list"][0]["vision"],
+        "no",
+        "--vision no 必须落盘"
+    );
+    // 不带 --vision 的条目不写键（走解析链）。
+    super::run(
+        super::ModelAction::Add {
+            model: Some("test/testai-1.2".into()),
+            provider: None,
+            key: Some("k".into()),
+            base: Some("http://127.0.0.1:1".into()),
+            proxy: None,
+            auth: None,
+            protocol: None,
+            role: None,
+            stream: None,
+            vision: None,
+            default: false,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let second = &s11b_read_cfg(&th.home)["model_list"][1];
+    assert!(
+        second.get("vision").is_none(),
+        "缺省 --vision 不得写键（走探针/名字/默认放行解析链）"
+    );
+    // 非法值 loud 报错退出。
+    let err = super::run(
+        super::ModelAction::Add {
+            model: Some("test/testai-5.0".into()),
+            provider: None,
+            key: Some("k".into()),
+            base: Some("http://127.0.0.1:1".into()),
+            proxy: None,
+            auth: None,
+            protocol: None,
+            role: None,
+            stream: None,
+            vision: Some("sometimes".into()),
+            default: false,
+        },
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("Invalid --vision value"));
+    assert_eq!(
+        s11b_read_cfg(&th.home)["model_list"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "非法值拒绝后不得新增条目"
+    );
 }

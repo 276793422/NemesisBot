@@ -143,6 +143,36 @@ fn mcpservers_array_shape_accepted() {
     assert_eq!(cfg.servers[0].name, "a");
 }
 
+/// BUG-20261201-131 回归锁（enabled 闸错型行为面）：键在场但非布尔 ≠
+/// 缺席——两静默臂各落**本臂缺省**（mcpServers 臂 = 生态语义 true；无
+/// servers 臂 = false），行为面零变化；WARN 形态由实现内 tracing 承载
+/// （BUG-20261201-130 同款纪律）。标准形状臂不受影响（typed serde 错型
+/// loud Err，既有语义）。
+#[test]
+fn enabled_wrong_type_falls_to_arm_default() {
+    // mcpServers 臂：错型 enabled → 仍落缺省 true（配置存在即启用）。
+    let cfg: McpConfig =
+        serde_json::from_str(r#"{"enabled":"false","mcpServers":{"a":{"command":"x"}}}"#)
+            .expect("宽容解析必须成功");
+    assert!(cfg.enabled, "错型按缺省 true（行为面零变化）");
+    let cfg: McpConfig =
+        serde_json::from_str(r#"{"enabled":0,"mcpServers":[{"name":"a","command":"x"}]}"#)
+            .expect("宽容解析必须成功");
+    assert!(cfg.enabled, "数字 0 不是 JSON false，按缺省 true");
+
+    // 无 servers 臂：错型 enabled → 仍落缺省 false。
+    let cfg: McpConfig = serde_json::from_str(r#"{"enabled":"true"}"#).expect("宽容解析必须成功");
+    assert!(!cfg.enabled, "错型按缺省 false（行为面零变化）");
+
+    // 对照：正确类型显式声明照读（两臂既有语义）。
+    let cfg: McpConfig =
+        serde_json::from_str(r#"{"enabled":false,"mcpServers":{"a":{"command":"x"}}}"#)
+            .expect("宽容解析必须成功");
+    assert!(!cfg.enabled);
+    let cfg: McpConfig = serde_json::from_str(r#"{"enabled":true}"#).expect("宽容解析必须成功");
+    assert!(cfg.enabled);
+}
+
 #[test]
 fn mcpservers_scalar_entry_is_loud_err_not_panic() {
     // BUG-20261117-055：map 形态的标量条目旧形态 `entry["name"] = ...`

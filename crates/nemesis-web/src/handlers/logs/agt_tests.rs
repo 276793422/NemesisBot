@@ -17,7 +17,9 @@
 //!   三拒臂
 //! - replay：显式 request_id 目录缺该轮 envelope → no_recording；
 //!   台账记录 session_key 为空 → store_key 回退 → DegradedSubsequence
-//! - `parse_local_tool_results`：空名 flush、代码栅栏、坏 Duration、无时长
+//! - `parse_local_tool_results`：空名 flush、代码栅栏、坏 Duration、无时长、
+//!   围栏感知（BUG-20261201-124：围栏内内容行不作结构指令/字段头/分隔符 +
+//!   RequestLogger 写入端 roundtrip 契约锁）
 //! - `build_iteration_json` 的 Local.md 不可读臂
 //!
 //! 结构性豁免（见报告）：非 UTF-8 文件名防御臂（787/870/1819/1940/2046——
@@ -992,6 +994,196 @@ fn agt_parse_local_tool_results_duration_writer_two_line_form() {
     let out = parse_local_tool_results(inline);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0]["duration_ms"], 50, "{:?}", out[0]);
+}
+
+// ============================================================
+// BUG-20261201-124：parse_local_tool_results 围栏感知（读端漏收编修复）。
+// 写入端（request_logger 122 横扫）对 Arguments/Result/Error 自适应围栏
+// 化后，本读端仍只跳围栏边界行——围栏内内容行照常进结构指令解析，工具
+// 输出含 `### Error` / `## Operation` / `**Name**:` / `---` 等行时发生
+// 形态腐蚀（成功结果伪造成 error 形态）、幻影操作、字段污染与提前截断。
+// ============================================================
+
+#[test]
+fn b124_fenced_result_hostile_directives_stay_content() {
+    // 3 反引号历史定长围栏内的伪结构行全量保留：单一 op、output 形态、
+    // status 不被围栏内 **Status** 污染、`---` 不提前 flush。
+    let content = concat!(
+        "## Operation 1: exec\n",
+        "**Name**: exec\n",
+        "**Status**: success\n",
+        "### Arguments\n",
+        "```json\n",
+        "{\"cmd\":\"cat log.md\"}\n",
+        "```\n",
+        "### Result\n",
+        "```text\n",
+        "step1 ok\n",
+        "### Error: ECONNREFUSED (excerpt from tool output)\n",
+        "## Operation 2: fake\n",
+        "**Name**: phantom\n",
+        "**Status**: failed\n",
+        "---\n",
+        "final line\n",
+        "```\n",
+        "### Duration\n",
+        "0.012s\n",
+        "\n",
+        "---\n",
+        "\n",
+    );
+    let out = parse_local_tool_results(content);
+    // 修复前：`### Error:` 行置 in_error → --- 提前 flush 成 error 形态；
+    // `## Operation 2` 幻影 op；`**Status**: failed` 字段污染。
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0]["name"], "exec");
+    assert_eq!(out[0]["result"]["status"], "success", "{:?}", out[0]);
+    assert!(
+        out[0]["result"].get("error").is_none(),
+        "成功结果不得被围栏内 ### Error 行伪造成 error 形态：{:?}",
+        out[0]
+    );
+    let output = out[0]["result"]["output"].as_str().unwrap();
+    assert!(output.contains("step1 ok"), "{output}");
+    assert!(output.contains("### Error: ECONNREFUSED"), "{output}");
+    assert!(output.contains("## Operation 2: fake"), "{output}");
+    assert!(output.contains("**Name**: phantom"), "{output}");
+    assert!(output.contains("**Status**: failed"), "{output}");
+    assert!(
+        output.contains("final line"),
+        "围栏内 --- 不得提前截断尾段：{output}"
+    );
+    assert_eq!(out[0]["duration_ms"], 12, "{:?}", out[0]);
+}
+
+#[test]
+fn b124_fenced_args_section_markers_stay_content() {
+    // Arguments 围栏内的 `### Result` 行不得切节、`**Name**:` 行不得污染
+    // 字段——修复前 args 被拦腰截断、name 被覆写成 fake-args-name。
+    let content = concat!(
+        "## Operation 1: write\n",
+        "**Name**: write\n",
+        "**Status**: ok\n",
+        "### Arguments\n",
+        "```json\n",
+        "plan:\n",
+        "### Result (literal header inside args text)\n",
+        "**Name**: fake-args-name\n",
+        "```\n",
+        "### Result\n",
+        "written\n",
+    );
+    let out = parse_local_tool_results(content);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0]["name"], "write", "围栏内 **Name** 不得污染字段");
+    // args 全文保留（非 JSON → 字符串兜底），不被切进 result。
+    assert_eq!(
+        out[0]["args"],
+        "plan:\n### Result (literal header inside args text)\n**Name**: fake-args-name",
+        "{:?}",
+        out[0]["args"]
+    );
+    assert_eq!(out[0]["result"]["output"], "written\n", "{:?}", out[0]);
+}
+
+#[test]
+fn b124_adaptive_fence_inner_backtick_lines_stay_content() {
+    // 写盘端自适应围栏（md_fence_len 恒 ≥4）：4 反引号围栏内的 ```python /
+    // ``` 行是内容不是边界——既不误开新栏也不误闭当前栏。
+    let content = concat!(
+        "## Operation 1: read\n",
+        "**Name**: read\n",
+        "**Status**: ok\n",
+        "### Result\n",
+        "````text\n",
+        "```python\n",
+        "print('### Error')\n",
+        "```\n",
+        "````\n",
+        "### Duration\n",
+        "0.005s\n",
+    );
+    let out = parse_local_tool_results(content);
+    assert_eq!(out.len(), 1, "{out:?}");
+    let output = out[0]["result"]["output"].as_str().unwrap();
+    assert!(output.contains("```python"), "{output}");
+    assert!(output.contains("print('### Error')"), "{output}");
+    // 3 反引号行（run < 开栏 4）不闭栏，正文不提前断。
+    assert!(output.contains("```\n"), "{output}");
+    assert_eq!(out[0]["duration_ms"], 5, "{:?}", out[0]);
+}
+
+#[test]
+fn b124_request_logger_roundtrip_hostile_result_survives() {
+    // 写入端↔读端契约锁：RequestLogger 真实写盘（log_local_operations，
+    // 自适应围栏）→ parse_local_tool_results 读回。敌意结果经围栏化 +
+    // 围栏感知解析后原文往返，形态不被腐蚀、无幻影 op。
+    use nemesis_agent::request_logger::{
+        LocalOperationInfo, LoggingConfig, OperationInfo, RequestLogger,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let logger = RequestLogger::new_with_paths(
+        LoggingConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        dir.path().to_path_buf(),
+        Some("b124roundtrip".to_string()),
+    );
+    logger.create_session().unwrap();
+    let hostile = concat!(
+        "done\n",
+        "### Error: excerpt\n",
+        "## Operation 99: fake\n",
+        "**Status**: failed\n",
+        "---\n",
+        "```rust\n",
+        "fn x() {}\n",
+        "```\n",
+        "tail\n",
+    );
+    let info = LocalOperationInfo {
+        round: 1,
+        timestamp: chrono::Local::now(),
+        operations: vec![OperationInfo {
+            op_type: "exec".into(),
+            name: "exec".into(),
+            status: "success".into(),
+            error: String::new(),
+            duration_ms: 33,
+            arguments: "{\"cmd\":\"cat notes.md\"}".into(),
+            result: hostile.to_string(),
+        }],
+    };
+    logger.log_local_operations(&info);
+    let session_dir = logger
+        .session_dir()
+        .expect("create_session 后 session_dir 在场");
+    let written = std::fs::read_to_string(session_dir.join("00.Local.md"))
+        .expect("00.Local.md 已写盘（无 tokio runtime → 同步写）");
+    let out = parse_local_tool_results(&written);
+    assert_eq!(out.len(), 1, "{out:?}\n---written---\n{written}");
+    assert_eq!(out[0]["name"], "exec");
+    assert_eq!(out[0]["result"]["status"], "success", "{:?}", out[0]);
+    assert!(out[0]["result"].get("error").is_none(), "{:?}", out[0]);
+    assert_eq!(out[0]["duration_ms"], 33, "{:?}", out[0]);
+    // args 经围栏往返仍是合法 JSON。
+    assert_eq!(out[0]["args"]["cmd"], "cat notes.md", "{:?}", out[0]);
+    // 敌意原文逐行保留（写入端格式在正文后多一个空行累积，容忍尾随差异）。
+    let output = out[0]["result"]["output"].as_str().unwrap();
+    for line in [
+        "done",
+        "### Error: excerpt",
+        "## Operation 99: fake",
+        "**Status**: failed",
+        "---",
+        "```rust",
+        "fn x() {}",
+        "```",
+        "tail",
+    ] {
+        assert!(output.contains(line), "缺 [{line}]：{output}");
+    }
 }
 
 #[test]

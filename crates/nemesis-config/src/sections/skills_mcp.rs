@@ -163,7 +163,21 @@ fn mcp_config_from_value(v: serde_json::Value) -> std::result::Result<McpConfig,
     if let Some(ms) = obj.get("mcpServers") {
         let servers = parse_mcp_servers_value(ms)?;
         // 外部生态配置文件的语义是「配置存在即启用」；顶层 enabled 显式声明则优先。
-        let enabled = obj.get("enabled").and_then(|b| b.as_bool()).unwrap_or(true);
+        // BUG-20261201-131：键在场但非布尔（"false" 手滑引号 / 0/1 数字）≠ 缺席
+        // ——缺席落缺省 true 是生态语义，错型静默落 true 是 fail-open（用户
+        // 明确想关却照起且无线索）。WARN 可见，行为面零变化（仍落缺省 true）。
+        let enabled = match obj.get("enabled") {
+            None => true,
+            Some(b) => match b.as_bool() {
+                Some(v) => v,
+                None => {
+                    warn!(
+                        "[MCP] config.mcp.json enabled 键非布尔（{b}），按缺省（启用）处理：显式开关未生效，请改为 JSON 布尔 true/false"
+                    );
+                    true
+                }
+            },
+        };
         return Ok(McpConfig {
             enabled,
             servers,
@@ -172,10 +186,20 @@ fn mcp_config_from_value(v: serde_json::Value) -> std::result::Result<McpConfig,
     }
 
     // 无 servers/mcpServers：仅开关等顶层字段（容忍空/残缺配置）。
-    let enabled = obj
-        .get("enabled")
-        .and_then(|b| b.as_bool())
-        .unwrap_or(false);
+    // BUG-20261201-131 同族：enabled 键在场但非布尔 ≠ 缺席——WARN 可见，
+    // 行为面零变化（仍落缺省 false，fail-closed 方向不变）。
+    let enabled = match obj.get("enabled") {
+        None => false,
+        Some(b) => match b.as_bool() {
+            Some(v) => v,
+            None => {
+                warn!(
+                    "[MCP] config.mcp.json enabled 键非布尔（{b}），按缺省（关闭）处理：显式开关未生效，请改为 JSON 布尔 true/false"
+                );
+                false
+            }
+        },
+    };
     Ok(McpConfig {
         enabled,
         servers: Vec::new(),

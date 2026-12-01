@@ -193,13 +193,15 @@ pub fn parse_email_headers(responses: &[String]) -> (String, String, String, Str
     let unfolded = unfold_header_lines(responses);
 
     for line in &unfolded {
-        // Detect literal string marker {N}
-        if line.contains('{')
-            && line.contains('}')
-            && let Some(start) = line.find('{')
-            && let Some(end) = line.find('}')
-            && end > start
-        {
+        // 骨架行锚定：行尾 `{N}`（N 全数字）= IMAP literal 声明（协议唯一
+        // 合法形态，[`trailing_literal_size`] 单一真相源）。此前宽松
+        // `contains('{')&&contains('}')` 会把头值含花括号对的行（RFC 5321
+        // local-part 合法含 `{}`、Subject 常见 `{id}` 形态）误判为骨架行：
+        // 该行被跳过丢弃 + in_literal 永久置位——From 行丢失即 chat_id 提取
+        // 失败 → 消费方发布闸丢弃且 STORE \Seen 已先行 = 静默永久丢信
+        //（unfold 注释自述同族后果）；Subject/Message-ID 丢失 = 标题空 /
+        // 去重键失效每轮重处理。收紧后非行尾数字的花括号行正常进头解析。
+        if trailing_literal_size(line).is_some() {
             in_literal = true;
             continue;
         }
@@ -252,6 +254,28 @@ fn unfold_header_lines(responses: &[String]) -> Vec<String> {
         out.push(line.clone());
     }
     out
+}
+
+/// 行尾 literal 尺寸标记解析：IMAP literal 形态恒为行尾 `{N}`（N 全数字，
+/// RFC 3501 literal 语法），N 声明紧随 CRLF 之后的字节数。仅接受 ≤10 位
+/// 纯数字（usize 解析安全）；其余形态（`{}` 空体、超长数字、行中 `{`、
+/// 非行尾）= None 非 literal。
+///
+/// 单一真相源：消费方 email.rs 的 `send_command` / `read_lines_with_literals`
+/// （literal 字节精确消费，BUG-20261113-126——毒丸行 `{tag} OK ...` 误判
+/// 完成行 = 响应提前截断 + literal 残字连锁失步）与本 crate
+/// [`parse_email_headers`] 的骨架行锚定同源消费——协议逻辑禁止在消费方
+/// 内复制（crate 级 doc 约定）。
+pub fn trailing_literal_size(line: &str) -> Option<usize> {
+    if !line.ends_with('}') {
+        return None;
+    }
+    let open = line.rfind('{')?;
+    let digits = &line[open + 1..line.len() - 1];
+    if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// Parses email body from IMAP FETCH BODY[TEXT] response lines.

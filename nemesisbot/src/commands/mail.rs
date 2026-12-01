@@ -67,7 +67,7 @@ fn ensure_loaded(local: bool) -> Result<()> {
     let home = common::resolve_home(local);
     if !mail_plugin_loader::mail_enabled(&home) {
         return Err(anyhow!(
-            "邮件总闸未开启：config.mail.json 写 \"enabled\": true 后重试"
+            "邮件总闸未开启：config.mail.json 设 \"enabled\": true 后重试（若已设仍提示，查文件 JSON 语法——解析失败按未配置处理，日志有 WARN 留痕）"
         ));
     }
     let config_dir = nemesis_path::workspace_config_dir(&common::workspace_path(&home));

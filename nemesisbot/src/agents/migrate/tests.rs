@@ -538,6 +538,10 @@ async fn migrate_pre_commit_failure_rolls_back_active() {
         !tombstone_exists(&source_ws, AGENT_ID),
         "pre-commit 路径无墓碑"
     );
+    assert!(
+        !migrate_staging_root(&source_ws, AGENT_ID).exists(),
+        "回滚臂应清 staging 打包残留（BUG-20261201-109）"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -835,6 +839,97 @@ async fn migrate_commit_ack_lost_freezes_instead_of_rollback() {
     );
 }
 
+/// 模糊类第二锚 e2e（BUG-20261201-108 回归锁）：`ResponseLost`（请求帧已
+/// 写出、响应丢失——BUG-20261109-004 变体，晚于本分类器建成，初版锚表
+/// 漏列）此前被当「确定未达」走回滚臂：B 端已激活时 = 同 uuid 双活，且
+/// 回滚臂删意图日志（冻结锚一并消失）= sweep 永久失明。修复后与 Timeout
+/// 同轨：COMMIT_ACK_LOST_MARK 冻结 + 意图日志在场 + sweep 冻结转人工。
+#[tokio::test]
+async fn migrate_commit_response_lost_freezes_instead_of_rollback() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let target_dir = tempfile::tempdir().unwrap();
+    let (source_ws, source_store) = setup_ws(source_dir.path());
+    let (target_ws, _target_store) = setup_ws(target_dir.path());
+    let source_db = TaskDb::open(&nemesis_path::resolve_tasks_db_path_in_workspace(
+        &source_ws,
+    ))
+    .unwrap();
+    let mgr = super::super::AgentManager::from_db(source_ws.clone(), source_db);
+    let mut record = selfbuilt_record(AGENT_ID, "node-a");
+    record.credential_refs = serde_json::json!([]);
+    source_store.upsert(&record).unwrap();
+    std::fs::create_dir_all(nemesis_path::resolve_agent_home_in_workspace(
+        &source_ws, AGENT_ID,
+    ))
+    .unwrap();
+    std::fs::create_dir_all(nemesis_path::resolve_agent_memory_dir_in_workspace(
+        &source_ws, AGENT_ID,
+    ))
+    .unwrap();
+    mgr.set_migrate_transport(std::sync::Arc::new(LocalTransport {
+        target: MigrateCommitDeps {
+            workspace: target_ws,
+            self_node_id: "node-b".into(),
+        },
+        fail_push: false,
+        fail_call: Some(
+            "[Transfer] RPC agent_migrate_commit → node-b 失败: Response lost after send (request may have been delivered): recv failed"
+                .into(),
+        ),
+    }));
+
+    let error = super::migrate_agent(&mgr, AGENT_ID, "node-b")
+        .await
+        .unwrap_err();
+
+    // 冻结轨语义：标记 + 根因保留 + 显式不回滚声明。
+    assert!(
+        error.starts_with(super::COMMIT_ACK_LOST_MARK),
+        "ResponseLost 必须归模糊类走冻结轨: {error}"
+    );
+    assert!(
+        error.contains("Response lost after send"),
+        "根因错误保留在链上: {error}"
+    );
+    assert!(error.contains("保持 migrating"), "{error}");
+    // A 端保持 migrating + 日志在场（sweep 冻结锚）；绝不回滚。
+    assert_eq!(
+        source_store.get(AGENT_ID).unwrap().unwrap().status,
+        agent_status::MIGRATING,
+        "响应丢失 = B 可能已激活，回滚 active = 同 uuid 双活"
+    );
+    assert!(
+        journal_exists(&source_ws, AGENT_ID),
+        "意图日志必须保留（sweep 冻结锚）——修复前此臂删日志 + 回滚"
+    );
+
+    // sweep 冻结转人工：绝不进 reactivated。
+    let report = mgr.sweep().unwrap();
+    assert!(
+        report.frozen_migrating.contains(&AGENT_ID.to_string()),
+        "响应丢失后 sweep 必须冻结转人工: {:?}",
+        report
+    );
+    assert!(
+        !report.reactivated.contains(&AGENT_ID.to_string()),
+        "此场景自动回滚 = 同 uuid 双活: {:?}",
+        report
+    );
+
+    // 人工裁决（确认 B 未收到）→ 删日志 → sweep 回滚 active 复原。
+    std::fs::remove_file(journal_path(&source_ws, AGENT_ID)).unwrap();
+    let report = mgr.sweep().unwrap();
+    assert!(
+        report.reactivated.contains(&AGENT_ID.to_string()),
+        "人工确认未收到后回滚 active: {:?}",
+        report
+    );
+    assert_eq!(
+        source_store.get(AGENT_ID).unwrap().unwrap().status,
+        agent_status::ACTIVE
+    );
+}
+
 /// 明确拒绝类（对端错误锚串，B 端从未激活）→ 照旧回滚 active + 意图日志
 /// 清除——防冻结轨扩大化把可安全回滚的失败也卡在 migrating。
 #[tokio::test]
@@ -892,9 +987,13 @@ async fn migrate_commit_definite_reject_still_rolls_back() {
         "回滚臂清意图日志（残留会让 sweep 误冻结）"
     );
     assert!(!tombstone_exists(&source_ws, AGENT_ID));
+    assert!(
+        !migrate_staging_root(&source_ws, AGENT_ID).exists(),
+        "回滚臂应清 staging 打包残留（BUG-20261201-109）"
+    );
 }
 
-/// 分类器锚串表：四模糊串（含 outbox 拍平后的真形态包裹）true；确定未发出
+/// 分类器锚串表：五模糊串（含 outbox 拍平后的真形态包裹）true；确定未发出
 /// （限流/序列化/客户端缺席）、对端明确拒绝、pre-commit 错误形态 false。
 #[test]
 fn commit_call_may_have_landed_anchors() {
@@ -912,6 +1011,12 @@ fn commit_call_may_have_landed_anchors() {
     ));
     assert!(commit_call_may_have_landed(
         "[Transfer] RPC agent_migrate_commit → node-b 失败: IO error: broken pipe"
+    ));
+    // BUG-20261201-108 回归锁：ResponseLost（BUG-20261109-004 变体，晚于
+    // 本分类器建成）——「请求帧已写出、响应丢失 = 对端很可能已受理」必须
+    // 归模糊类，漏列会被当「确定未达」回滚 = 同 uuid 双活。
+    assert!(commit_call_may_have_landed(
+        "[Transfer] RPC agent_migrate_commit → node-b 失败: Response lost after send (request may have been delivered): recv failed"
     ));
 
     // 确定未发出（请求未离开本节点）。

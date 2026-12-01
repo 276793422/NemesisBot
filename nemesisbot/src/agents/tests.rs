@@ -987,3 +987,42 @@ fn migrate_entity_homes_absorbs_stale_empty_target_shell() {
     let old_home = nemesis_path::resolve_typed_agent_home_in_workspace(&ws, None, agent_id);
     assert!(!old_home.exists(), "旧位搬空");
 }
+
+#[test]
+fn project_mirror_sync_refreshes_renamed_project_without_path_drift() {
+    // 改名联动（BUG-20261201-110）：projects.rename 只改注册表 name 不动
+    // path——纯改名场景 exec_root/home_path 均无漂移，旧形态「无漂移即
+    // continue」让镜像 name 永远停在 seed 时刻旧值（agents.list 投影幽灵
+    // 名）。改名比对必须独立于路径漂移。
+    // 惰性物化纪律：刷新臂不物化 home 目录——本测试只断言记录字段。
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = setup(dir.path());
+    let ws = dir.path().join("workspace");
+    let proj = dir.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let entries_seed = vec![("p1".to_string(), "旧项目名".to_string(), proj.clone())];
+    let created = mgr.sync_project_agents(&entries_seed).unwrap();
+    assert_eq!(created.len(), 1);
+    let agent_id = created[0].clone();
+
+    // 纯改名（path 不变）→ 走刷新臂：name 对齐注册表现值，路径字段不动，
+    // 不新建记录。
+    let entries_renamed = vec![("p1".to_string(), "新项目名".to_string(), proj.clone())];
+    let created2 = mgr.sync_project_agents(&entries_renamed).unwrap();
+    assert!(created2.is_empty(), "在场镜像走刷新臂，不得新建");
+    let after = mgr.get(&agent_id).unwrap().unwrap();
+    assert_eq!(after.name, "新项目名", "镜像 name 必须跟随注册表改名");
+    assert_eq!(after.exec_root, proj.to_string_lossy().to_string());
+    assert_eq!(
+        after.home_path,
+        resolve_agent_home_in_workspace(&ws, &agent_id)
+            .to_string_lossy()
+            .to_string()
+    );
+
+    // 幂等：改名后的二次同步零动作（name 已对齐）。
+    mgr.sync_project_agents(&entries_renamed).unwrap();
+    let after_same = mgr.get(&agent_id).unwrap().unwrap();
+    assert_eq!(after_same.name, "新项目名");
+    assert_eq!(after_same.exec_root, after.exec_root);
+}

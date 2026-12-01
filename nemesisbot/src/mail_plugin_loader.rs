@@ -194,20 +194,61 @@ static HOST_VTABLE: HostMailVTable = HostMailVTable {
 // 配置（总闸读取 + init JSON 构造单点）
 // ---------------------------------------------------------------------------
 
-/// 总闸：`config.mail.json` 的 `enabled` 键（缺文件/坏 JSON/缺键 = false
-/// ——显式开启形态，静默关闭是默认态不是错误）。
+/// 总闸：`config.mail.json` 的 `enabled` 键（缺文件/缺键 = false——显式
+/// 开启形态，静默关闭是默认态不是错误；**文件在场但解析失败 = WARN 留痕
+/// 后同样按 false**，行为不变但不再零诊断——装配点对总闸 false 无日志，
+/// 读侧漏斗是唯一诊断窗口）。形状闸（BUG-20261201-130）：合法 JSON 但
+/// 根非对象 / enabled 键非布尔 = 用户写错形状，与解析失败同属「写了却
+/// 始终关闭无线索」类——同样 WARN 留痕后按 false（行为面不变，显式
+/// 开启形态下静默翻真才是错误方向）。
 pub fn mail_enabled(home: &Path) -> bool {
-    read_mail_config_raw(home)
-        .and_then(|v| v.get("enabled").and_then(|b| b.as_bool()))
-        .unwrap_or(false)
+    let Some(v) = read_mail_config_raw(home) else {
+        return false;
+    };
+    let Some(obj) = v.as_object() else {
+        tracing::warn!(
+            "[Mail] config.mail.json 在场但根不是对象（按未配置处理，邮件面关闭）：{}",
+            crate::common::mail_config_path(home).display()
+        );
+        return false;
+    };
+    match obj.get("enabled") {
+        None => false,
+        Some(b) => match b.as_bool() {
+            Some(enabled) => enabled,
+            None => {
+                tracing::warn!(
+                    "[Mail] config.mail.json enabled 键非布尔（{b}），按关闭处理：{}",
+                    crate::common::mail_config_path(home).display()
+                );
+                false
+            }
+        },
+    }
 }
 
-/// 读 config.mail.json 原始 JSON（BOM 容忍；缺文件 = 空 `{}`）。
+/// 读 config.mail.json 原始 JSON（BOM 容忍；缺文件 = 空 `{}`）。文件在
+/// 场但解析失败 ≠ 未配置——那是用户可修复的错误状态（手改引入尾逗号/
+/// 掉引号是最高频形态），静默当「未配置」会让「写了 enabled:true 却始终
+/// 关闭」无任何线索，CLI/页面提示还会让用户去重写本来就对的键。故解析
+/// 失败必须 WARN 留痕（含路径 + serde 错误）；缺文件/读失败维持静默
+/// （默认态不是错误）。行为面不变：两种形态都返回 `None`。
 fn read_mail_config_raw(home: &Path) -> Option<serde_json::Value> {
     let path = crate::common::mail_config_path(home);
-    let raw = std::fs::read_to_string(&path).ok()?;
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return None;
+    };
     let raw = raw.trim_start_matches('\u{feff}');
-    serde_json::from_str(raw).ok()
+    match serde_json::from_str(raw) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!(
+                "[Mail] config.mail.json 在场但解析失败（按未配置处理，邮件面关闭）：{}：{e}",
+                path.display()
+            );
+            None
+        }
+    }
 }
 
 /// notify 通知段解析（[`crate::mail_notify::install`] 安装单点）：
@@ -464,22 +505,21 @@ pub async fn mail_server_status() -> Result<serde_json::Value, String> {
 // 停机（gateway 进程终态链）
 // ---------------------------------------------------------------------------
 
-/// 调 `mail_shutdown`（若插件在位）。幂等；插件缺席 = no-op。**不 unload
-/// 库**（unload 活线程是 UB——新句柄同库 OS 引用计数，roaming 同款）。
+/// 调 `mail_shutdown`（若插件已装载）。幂等；**未装载 = no-op**（缺席/
+/// 总闸关/名册关/装载被拒——HANDLE 空说明本进程从未 init，shutdown 无
+/// 事可做）。**不 unload 库**（unload 活线程是 UB）。
+///
+/// 执行判据是「已装载」（HANDLE 在）而非「文件在场」（BUG-20261201-129）：
+/// 装载链任一步失败 = 诚实拒绝，DLL 不得执行；旧实现按文件在场在停机
+/// 链上重新 `Library::new`——Windows 上 LoadLibrary 即执行 DllMain，等于
+/// 对被签名闸拒绝（或从未放行）的 DLL 开执行面，绕开装载闸。已装载
+/// 场景直接调 HANDLE 内符号（同库同函数指针，进程生命周期恒有效），
+/// 不再二次 dlopen。
 pub fn shutdown_plugin_mail() {
-    let Some(path) = PluginLibSpec::MAIL.find_path() else {
+    let Some(handle) = plugin_handle() else {
         return;
     };
-    unsafe {
-        let Ok(lib) = libloading::Library::new(&path) else {
-            return;
-        };
-        // 新句柄与 init 时句柄同指一个库（OS 引用计数）——shutdown 幂等
-        // 语义由此安全。
-        if let Ok(shutdown) = lib.get::<mail::MailShutdownFn>(MAIL_SHUTDOWN_SYMBOL.as_bytes()) {
-            shutdown();
-        }
-    }
+    (handle.shutdown)();
 }
 
 #[cfg(test)]

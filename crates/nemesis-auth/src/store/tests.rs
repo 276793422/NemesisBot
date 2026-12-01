@@ -633,3 +633,103 @@ fn test_corrupted_store_load_warns_loudly() {
         "警告必须说明按空存储继续（覆盖风险），实际日志：{log}"
     );
 }
+
+// ===== 回归锁：BUG-20261201-135 写前盘上真相重同步 =====
+
+/// 外部进程落盘辅助：绕过 AuthStore 直接写 auth.json（模拟另一终端
+/// 在本进程 OAuth 交互窗口内的 paste-token 登录）。
+fn externally_write_store(path: &str, entries: &[(&str, AuthCredential)]) {
+    let mut m = std::collections::HashMap::new();
+    for (k, v) in entries {
+        m.insert(k.to_string(), v.clone());
+    }
+    std::fs::write(path, serde_json::to_string_pretty(&m).unwrap()).unwrap();
+}
+
+fn cred_with_token(token: &str) -> AuthCredential {
+    AuthCredential {
+        access_token: token.to_string(),
+        refresh_token: None,
+        expires_at: None,
+        provider: "test".to_string(),
+        auth_method: "token".to_string(),
+        account_id: None,
+    }
+}
+
+/// save 前窗口内外部落盘的凭据不得被本进程陈旧快照的 persist 抹掉
+/// （`auth login` browser/device 流窗口分钟级；另一终端 paste-token
+/// 登录落盘 → 本进程 save 覆盖 = 凭据无声丢失）。
+#[test]
+fn save_preserves_credential_saved_externally_during_login_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json").to_string_lossy().to_string();
+    // 本进程构造期快照：空（OAuth 流开始前盘上还没有凭据）。
+    let store = AuthStore::new(&path);
+    // 窗口内：另一终端落盘 anthropic 凭据。
+    externally_write_store(&path, &[("anthropic", cred_with_token("at_ext"))]);
+    // 窗口结束：本进程 save openai。
+    store.save("openai", cred_with_token("at_self")).unwrap();
+    // 重启视角（fresh load）：两个凭据都在。
+    let fresh = AuthStore::new(&path);
+    assert_eq!(
+        fresh.get("anthropic").map(|c| c.access_token.clone()),
+        Some("at_ext".to_string()),
+        "窗口内另一终端落盘的凭据不得被覆盖抹掉"
+    );
+    assert_eq!(
+        fresh.get("openai").map(|c| c.access_token.clone()),
+        Some("at_self".to_string()),
+    );
+}
+
+/// remove 同面：窗口内外部落盘的其余凭据不得被 remove 的 persist 抹掉。
+#[test]
+fn remove_honors_externally_added_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json").to_string_lossy().to_string();
+    let store = AuthStore::new(&path);
+    store.save("openai", cred_with_token("at_self")).unwrap();
+    // 窗口内：另一终端落盘 anthropic。
+    externally_write_store(
+        &path,
+        &[
+            ("openai", cred_with_token("at_self")),
+            ("anthropic", cred_with_token("at_ext")),
+        ],
+    );
+    store.remove("openai").unwrap();
+    let fresh = AuthStore::new(&path);
+    assert!(fresh.get("openai").is_none(), "openai 必须已移除");
+    assert_eq!(
+        fresh.get("anthropic").map(|c| c.access_token.clone()),
+        Some("at_ext".to_string()),
+        "remove 的 persist 不得抹掉窗口内外部落盘的凭据"
+    );
+}
+
+/// 重同步是**整体替换**而非合并：外部已 remove 的条目不得被本进程
+/// 陈旧内存复活（登出僵尸的文件形态，BUG-20261123-029 同族）。
+#[test]
+fn save_resync_replaces_not_merges_no_zombie_resurrection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json").to_string_lossy().to_string();
+    let store = AuthStore::new(&path);
+    store.save("openai", cred_with_token("at_old")).unwrap();
+    store
+        .save("anthropic", cred_with_token("at_anthropic"))
+        .unwrap();
+    // 窗口内：另一终端登出 anthropic（盘上只剩 openai）。
+    externally_write_store(&path, &[("openai", cred_with_token("at_old"))]);
+    // 窗口结束：本进程刷新 openai token。
+    store.save("openai", cred_with_token("at_new")).unwrap();
+    let fresh = AuthStore::new(&path);
+    assert_eq!(
+        fresh.get("openai").map(|c| c.access_token.clone()),
+        Some("at_new".to_string()),
+    );
+    assert!(
+        fresh.get("anthropic").is_none(),
+        "外部已登出的 anthropic 不得被本进程陈旧内存复活"
+    );
+}

@@ -1914,7 +1914,7 @@ pub(crate) async fn init_post_agent(
             }
             if !crate::mail_plugin_loader::mail_enabled(&probe_home) {
                 return Some(
-                    "mail 插件未装载：总闸未开（邮箱页 ⚙ 配置勾选启用，或 config.mail.json 设 enabled=true）"
+                    "mail 插件未装载：总闸未开（邮箱页 ⚙ 配置勾选启用，或 config.mail.json 设 enabled=true；若已设仍提示，查文件 JSON 语法——解析失败按未配置处理，日志有 WARN 留痕）"
                         .to_string(),
                 );
             }

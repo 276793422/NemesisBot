@@ -1185,3 +1185,86 @@ mod r10_subprocess {
         assert_eq!(cfg["logging"]["llm"]["detail_level"], "truncated");
     }
 }
+
+// ===========================================================================
+// r11（BUG-20261201-112 回归锁）：read_logging_config 读侧漏斗 backfill——
+// logging 对象段缺 general/llm 键时补默认段。下游全部 mutation 臂是
+// `get_mut("general").and_then(as_object_mut())` 无 ensure 形态，缺键 =
+// 静默跳过 → 原样写回 → 照印成功假成功；而运行时缺段按
+// parse_general_logging 回落默认 enabled=true——`log general disable`
+// 关不掉日志。已有值必须保留（漏斗只补缺，不覆盖）。
+// ===========================================================================
+
+#[test]
+fn r11_read_logging_config_backfills_missing_general_and_llm_keys() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.json");
+    // logging 对象段只有自定义键，general/llm 全缺。
+    std::fs::write(&cfg, r#"{"logging":{"custom":"kept"}}"#).unwrap();
+
+    let logging = read_logging_config(&cfg).unwrap();
+
+    assert_eq!(
+        logging["general"]["enabled"], true,
+        "缺 general 键必须补默认段（enabled=true）"
+    );
+    assert_eq!(logging["general"]["level"], "INFO");
+    assert_eq!(logging["llm"]["enabled"], false, "缺 llm 键必须补默认段");
+    assert_eq!(logging["llm"]["log_dir"], "logs/request_logs");
+    assert_eq!(logging["custom"], "kept", "段内已有自定义键必须保留");
+}
+
+#[test]
+fn r11_read_logging_config_preserves_existing_values_over_defaults() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.json");
+    std::fs::write(
+        &cfg,
+        r#"{"logging":{"general":{"enabled":false,"level":"DEBUG"},"llm":{"enabled":true}}}"#,
+    )
+    .unwrap();
+
+    let logging = read_logging_config(&cfg).unwrap();
+
+    assert_eq!(
+        logging["general"]["enabled"], false,
+        "已有 general.enabled 不得被默认覆盖"
+    );
+    assert_eq!(logging["general"]["level"], "DEBUG");
+    assert_eq!(logging["llm"]["enabled"], true);
+    // 契约边界：漏斗只补/换**段**（general/llm 键级），既有对象段的缺失
+    // 子键不补——mutation 臂在段级操作，对象段必达，子键缺失不构成假成功。
+    assert_eq!(logging["general"]["console"], serde_json::Value::Null);
+    assert_eq!(logging["llm"]["detail_level"], serde_json::Value::Null);
+}
+
+#[test]
+fn r11_read_logging_config_replaces_non_object_sub_section_with_defaults() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.json");
+    // 同族病灶：logging 段是对象但 general 段是字符串——mutation 臂的
+    // as_object_mut() 静默跳过，`log general disable` 照样假成功。
+    std::fs::write(&cfg, r#"{"logging":{"general":"corrupted"}}"#).unwrap();
+
+    let logging = read_logging_config(&cfg).unwrap();
+
+    assert_eq!(
+        logging["general"]["enabled"], true,
+        "非对象 general 段必须替换为默认段"
+    );
+    assert_eq!(logging["general"]["level"], "INFO");
+}
+
+#[test]
+fn r11_read_logging_config_missing_logging_section_returns_full_defaults() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.json");
+    std::fs::write(&cfg, r#"{"agents":{"defaults":{}}}"#).unwrap();
+
+    let logging = read_logging_config(&cfg).unwrap();
+    assert_eq!(
+        logging,
+        default_logging_config(),
+        "缺 logging 段回落全默认段（原行为不变）"
+    );
+}

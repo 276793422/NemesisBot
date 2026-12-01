@@ -247,6 +247,12 @@ async fn error_frame_carries_retained_partial_after_forwarded_deltas() {
     let chunk_pos = body.find("event: chunk").expect("chunk event must exist");
     let err_pos = body.find("event: error").unwrap();
     assert!(chunk_pos < err_pos, "error 帧追加在 chunk 之后: {body}");
+    // BUG-20261201-133：错误后仍发 done 终态（estop 臂同款契约——流必须
+    // 以 [DONE] 收口，不挂客户端等终态/触发 OpenAI 惯例断流重试）。
+    let done_pos = body
+        .find("event: done")
+        .unwrap_or_else(|| panic!("error 后必须有 done 终态事件: {body}"));
+    assert!(err_pos < done_pos, "done 收口在 error 之后: {body}");
 }
 
 #[tokio::test]
@@ -271,6 +277,11 @@ async fn error_frame_without_accumulated_deltas_keeps_legacy_shape() {
     assert!(
         !body.contains("retained_partial"),
         "无累积不得出现 retained_partial 字段: {body}"
+    );
+    // BUG-20261201-133：首消息即 Err 也必须 done 收口（流终态契约）。
+    assert!(
+        body.contains("event: done"),
+        "error 后必须 done 收口: {body}"
     );
 }
 

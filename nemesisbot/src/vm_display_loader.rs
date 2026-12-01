@@ -57,6 +57,13 @@ static SUPERVISOR: std::sync::OnceLock<Arc<crate::agents::vm_runtime::VmSupervis
     std::sync::OnceLock::new();
 static WORKSPACE_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
+/// 装载成功旗标（BUG-20261201-129）：shutdown/free 的执行判据。vm_display
+/// 无持久句柄槽（endpoint 经 nemesis_web::vm_display 承载），用旗标表达
+/// 「本进程 init 成功过」——旗标假时 free 无事可做，不得按文件在场对
+/// 被（或从未过）签名闸的 DLL 重新 dlopen（Windows 上 LoadLibrary 即执行
+/// DllMain，等于在 estop/停机链开绕闸执行面）。
+static LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 // ---------------------------------------------------------------------------
 // vtable 函数实现（extern "C"，读模块级静态）
 // ---------------------------------------------------------------------------
@@ -231,18 +238,29 @@ pub fn load_plugin_vm(
             listen_port: info.listen_port,
             plugin_abi_version: info.plugin_abi_version,
         }) {
-            Ok(()) => LoadOutcome::Loaded {
-                listen_port: info.listen_port,
-            },
+            Ok(()) => {
+                LOADED.store(true, std::sync::atomic::Ordering::Relaxed);
+                LoadOutcome::Loaded {
+                    listen_port: info.listen_port,
+                }
+            }
             Err(e) => LoadOutcome::Rejected(e),
         }
     }
 }
 
-/// estop / 停机路径：调 `plugin_vm_display_free`（若插件在位）。幂等；
-/// 插件缺席 = no-op。**只断显示通道，不 unload 库**（unload 活线程是 UB）。
+/// estop / 停机路径：调 `plugin_vm_display_free`（若插件已装载）。幂等；
+/// **未装载 = no-op**。**只断显示通道，不 unload 库**（unload 活线程是 UB）。
+///
+/// 执行判据 = [`LOADED`] 装载旗标而非文件在场（BUG-20261201-129 同族
+/// 根修）：文件在场判定会对被（或从未过）签名闸的 DLL 重新 dlopen——
+/// Windows 上 LoadLibrary 即执行 DllMain，等于在 estop/停机链开绕闸
+/// 执行面。旗标真时库必已在本进程装载过，此处 LoadLibrary 同模块只增
+/// 引用计数、不重跑 DllMain，安全。
 pub fn shutdown_plugin_vm() {
-    // 查找 + dlopen 再调 free 与 init 同款路径；插件缺席静默跳过。
+    if !LOADED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let Some(path) = find_plugin_path() else {
         return;
     };
