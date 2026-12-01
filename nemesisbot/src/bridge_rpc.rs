@@ -1,6 +1,6 @@
 //! 桥帧 RPC 通道（goal 二期）。
 //!
-//! 职责：把 `cluster_rpc` 桥帧变成 [`nemesis_cluster::rpc:client::RpcClient`]
+//! 职责：把 `cluster_rpc` 桥帧变成 [`nemesis_cluster::rpc::client::RpcClient`]
 //! 的可用传输路径——hub 与设备两侧对称，共用 [`BridgeRpcChannel`] pending 表
 //! （请求 id → oneshot 唤醒）：
 //!

@@ -783,7 +783,7 @@ fn pin_local_baseline(project_dir: &std::path::Path, task_id: &str) -> Option<De
 /// 本地交付捕获 + 落账（capture → record 两步合一，`pub(crate)` 供回归锁
 /// 直测）。基线透传锚定（submit 发车前钉住的 HEAD——agent 合法 commit
 /// 移动 HEAD 后 HEAD 当基线会失真，delivery_gate 同族）→ exec 捕获
-/// 内核 [`crate::delivery_gate:capture_task_delivery_exec`]（就地 diff +
+/// 内核 [`crate::delivery_gate::capture_task_delivery_exec`]（就地 diff +
 /// patch 留底 + wire 组装单一权威定义；本地无 checks 捕获接线，诚实缺席）
 /// → 落账走集群回调链同款 record（deliveries 表 `{task_id}:branch` =
 /// publish 查账键）+ 审计 shim 同源。true = 已入账（含 capture 后落库；

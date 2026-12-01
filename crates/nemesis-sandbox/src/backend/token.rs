@@ -693,7 +693,7 @@ pub(super) fn create_inherit_pipe_triple(
     Ok([next()?, next()?, next()?])
 }
 
-/// raw 句柄包成 owned `std::fs:File`（Drop 自动 CloseHandle；读写同用）。
+/// raw 句柄包成 owned `std::fs::File`（Drop 自动 CloseHandle；读写同用）。
 fn to_file(h: HANDLE) -> std::fs::File {
     use std::os::windows::io::FromRawHandle;
     // SAFETY：h 是 CreatePipe 返回的有效裸句柄，所有权在此移交 File——每个

@@ -7,7 +7,7 @@
 //! 职责分界：
 //! - 本模块 = **纯 schema + 纯断言求值**（不执行、不 IO）；
 //! - [`SkillTestRunner`] trait = 执行抽象（跑 turns、写 fixtures、收集
-//!   transcript），由集成层（nemesisbot）实现注入——与 [`crate::reflector_llm:LLMCaller`]
+//!   transcript），由集成层（nemesisbot）实现注入——与 [`crate::reflector_llm::LLMCaller`]
 //!   同款依赖倒置，forge 不反依赖执行环境。
 //!
 //! 格式约束（定稿数值，见 自进化升级计划 §四）：

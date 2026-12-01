@@ -102,7 +102,7 @@ pub fn exec_dir_for(workspace: &Path, task_id: &str) -> PathBuf {
 // 1. 接收：解包基线 + prompt 工作目录段
 // ---------------------------------------------------------------------------
 
-/// 接收钩子（[`crate::rpc:peer_chat_handler::PeerChatHandler`] work-queue
+/// 接收钩子（[`crate::rpc::peer_chat_handler::PeerChatHandler`] work-queue
 /// 路径在收到任务时调用）。payload 带 `_baseline_commit` = 档案管线任务：
 /// 解包基线工作副本并返回 prompt 工作目录段（追加进任务 content）；否则
 /// `None`（既有非档案行为，零改动）。

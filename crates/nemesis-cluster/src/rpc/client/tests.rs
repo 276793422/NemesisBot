@@ -54,7 +54,7 @@ fn test_extract_ip_from_addr_bare() {
 
 /// iroh 钉址形态（`iroh:<hex>@<ip:port>`）的直连 socket 参与
 /// 同网段仲裁；纯 node_id 形态（无 `@`）不产生 IP（发现层供址，仲裁
-/// 跳过）；与 `roaming::bridge:IROH_ADDR_PREFIX` 字面量一致性由此
+/// 跳过）；与 `roaming::bridge::IROH_ADDR_PREFIX` 字面量一致性由此
 /// 测试与 bridge 侧语法测试双面钉住。
 #[test]
 fn test_extract_ip_roaming_pinned() {

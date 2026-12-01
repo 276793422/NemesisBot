@@ -17,7 +17,7 @@
 //! start 帧重置前端缓冲）。cache warmer / compact / probe / forge 等**不经过**
 //! call_llm_with_recovery 的调用路径不产生流事件（观测面聚焦主 turn）。
 //!
-//! 已知边界：上游超时路径（`chat_call_bounded` 内部 `tokio::time:timeout`
+//! 已知边界：上游超时路径（`chat_call_bounded` 内部 `tokio::time::timeout`
 //! drop chat future）没有同步钩子通知 sink——该次流的 error 帧缺席，靠重试
 //! 新流的 start 帧重置前端缓冲、终答回复覆盖收口；cancel/estop 两臂在
 //! recovery.rs 显式补 error 帧（sink 引用另持一份）。观测 lane 语义，最终
@@ -255,7 +255,7 @@ impl ProviderStreamSink {
     }
 
     fn emit_with_elapsed(&self, seq: u64, phase: &str, text: &str, elapsed_ms: Option<u64>) {
-        // 注意： 事件枚举是 `nemesis_types::agent:AgentEvent`（agent_event_tx
+        // 注意： 事件枚举是 `nemesis_types::agent::AgentEvent`（agent_event_tx
         // 同型）；prelude 的 `AgentEvent` 是本 crate legacy types.rs 的旧枚举。
         let _ = self
             .tx

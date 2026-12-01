@@ -479,12 +479,12 @@ fn nested_signature_children(cms: &[u8]) -> Result<Vec<Vec<u8>>> {
 
 /// 已签名文件策略入口（三态）——未签名首签 / 自方旧签名替换 / 他方签名
 /// 嵌套共存。`our_cms` 须以**当前 `pe_bytes` 的 Authenticode digest** 构造
-/// （[`crate::pe:authenticode_digest`]；表/嵌套操作不动内容区 → 三态
+/// （[`crate::pe::authenticode_digest`]；表/嵌套操作不动内容区 → 三态
 /// 之下 digest 恒定）。`root_anchor_fp` = 我方根证书 SHA-256 指纹（定位自方）。
 ///
-/// 判定（读证书表 [`crate::pe:read_certificate_entries`]）：
-/// - 无条目 → 未签名 → [`crate::pe:append_certificate_table`] 首签；
-/// - 全部条目皆自方（证书集含根锚）→ 剥表重签（[`crate::pe:replace_certificate_table`]，
+/// 判定（读证书表 [`crate::pe::read_certificate_entries`]）：
+/// - 无条目 → 未签名 → [`crate::pe::append_certificate_table`] 首签；
+/// - 全部条目皆自方（证书集含根锚）→ 剥表重签（[`crate::pe::replace_certificate_table`]，
 ///   旧自方签名整体消失）；
 /// - 存在他方条目（且无自方条目）→ 主条目（首条目，Windows primary）挂我方
 ///   嵌套（[`append_nested_signature`]）+ 表重写——他方签名字节不变，我方签名
@@ -563,7 +563,7 @@ pub struct ParsedSignature {
     pub signer_issuer_der: Vec<u8>,
     /// 验签消息 = signedAttrs 的 SET OF（0x31）DER（RFC 5652 口径， 实测）。
     pub signature_message: Vec<u8>,
-    /// SignerInfo.signature（DER ECDSA 包装， 解为 `ecdsa::der:Signature` 后验签）。
+    /// SignerInfo.signature（DER ECDSA 包装， 解为 `ecdsa::der::Signature` 后验签）。
     pub signature: Vec<u8>,
     /// messageDigest 属性值（解析期已核对 == SHA256(eContent 内容体)，自洽）。
     pub message_digest: [u8; 32],
@@ -900,12 +900,12 @@ pub fn attach_v4(bytes: &[u8], cms_der: &[u8], format_tag: u8, content_len: usiz
 ///
 /// 保护域由 codec 裁决：ELF = `[0, L)`（compute_l；overlay 不入保护域），
 /// Raw = 全文件（compute_l = None）。format_tag 按魔数
-/// 探测（[`crate::codec:detect_format`]），不接受调用方指定；PE 魔数输入
+/// 探测（[`crate::codec::detect_format`]），不接受调用方指定；PE 魔数输入
 /// 诚实拒绝——PE 载体走 Certificate Table 路径，footer 形态
 /// 不产双重载体。
 ///
-/// CMS 的 content_digest 由调用方按同一保护域预计算（[`crate::pe:authenticode_digest`]
-/// 对应 PE；此处对应 [`crate::codec:ExecutableCodec::content_hash`]），
+/// CMS 的 content_digest 由调用方按同一保护域预计算（[`crate::pe::authenticode_digest`]
+/// 对应 PE；此处对应 [`crate::codec::ExecutableCodec::content_hash`]），
 /// 本函数只管载体布局与 footer 记账。
 pub fn sign_carrier_v4(bytes: &[u8], cms_der: &[u8]) -> Result<Vec<u8>> {
     let tag = detect_format(bytes);

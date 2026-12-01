@@ -366,7 +366,7 @@ mod linux_live {
         let output = run_with_timeout(
             Command::new(&exe)
                 // 子串过滤（不带 --exact：libtest 的 --exact 要求完整路径
-                // `backend::tests:linux_live::landlock_child_apply`，短名会
+                // `backend::tests::linux_live::landlock_child_apply`，短名会
                 // 滤成 0 个测试）。该子串在本二进制内唯一。
                 .args(["landlock_child_apply", "--nocapture", "--test-threads=1"])
                 .env("NEMESIS_TEST_LL_INSIDE", &inside)

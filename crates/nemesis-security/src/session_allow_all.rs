@@ -13,7 +13,7 @@
 //! `{safe_key}.meta.json` 的 `allow_all` 字段（写路径在 nemesis-agent
 //! `chat_log`，WSAPI handler 双写），本态是运行期投影，gateway 启动 hydrate。
 //!
-//! 消费方与注入模式复刻 [`crate::approval_auto:ApprovalAutoApproveState`]：
+//! 消费方与注入模式复刻 [`crate::approval_auto::ApprovalAutoApproveState`]：
 //! 同一实例 Arc 双注入——auditor（`set_session_allow_all`，RequireApproval 臂
 //! 读）+ web security handler（WSAPI 读写）——统一定义。
 
@@ -28,7 +28,7 @@ pub struct AllowAllEntry {
     /// 开启时刻（RFC3339 本地时区，前端「自 HH:MM 放行中」展示）。
     since: String,
     /// 本放行期已自动批准条数（关闭后保留供回看，重开清零——「本次」语义
-    /// 与 [`crate::approval_auto:ApprovalAutoApproveState`] 的 count 对齐）。
+    /// 与 [`crate::approval_auto::ApprovalAutoApproveState`] 的 count 对齐）。
     count: AtomicU64,
 }
 

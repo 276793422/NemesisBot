@@ -623,7 +623,7 @@ pub fn download_model_files(
 /// - 已存在文件只在**非空**时跳过——零字节是中断下载的残骸，重下；
 /// - 响应体为空 → 诚实报错，不落 0 字节终文件；
 /// - 落盘走 write_file_atomic——写一半（进程被杀/磁盘满）不会以终文件名
-///   残留半截文件。旧 `std::fs:write` 直写终路径是「一次中断 → 半截
+///   残留半截文件。旧 `std::fs::write` 直写终路径是「一次中断 → 半截
 ///   model.onnx → 重装永远跳过 → 插件 init 失败 → with_config_dir 写
 ///   enabled:false 永久自禁增强记忆」失败链的源头。
 fn download_file(url: &str, dest: &Path) -> Result<(), String> {

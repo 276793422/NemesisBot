@@ -85,7 +85,7 @@ pub struct ValidationInput {
     pub args_json: String,
 }
 
-/// 校验裁决。宿主映射到 [`crate::args_validator:Outcome`]：
+/// 校验裁决。宿主映射到 [`crate::args_validator::Outcome`]：
 /// `Valid`/`Fixed` 直通；`Reject` 按 schema violation 类（class `"B"`）回灌
 /// 模型并计入 validation_failures（遥测类暂复用 `"B"`，专用类随 WASM
 /// 合同批引入）。

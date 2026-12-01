@@ -472,7 +472,7 @@ fn alternating_nudge(tool: &str, count: u32) -> String {
 /// - `Command timed out...` — `ExecTool` timeout-kill, also `Ok(_)`. Same
 ///   logic as the non-zero-exit case: a hung-command loop (interactive prompt
 ///   wait, long test suite) must count as repeated failures. This matches
-///   [`crate::loop_tools:exec_output_passed`] (the exec-shape truth source):
+///   [`crate::loop_tools::exec_output_passed`] (the exec-shape truth source):
 ///   all three exec failure forms (`Exit code:` / `Command timed out` / `Err`)
 ///   are recognized, keeping the guard / WAL / observer / Forge classifications
 ///   on the same scale.

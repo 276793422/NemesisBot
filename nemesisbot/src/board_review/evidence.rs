@@ -139,7 +139,7 @@ pub(super) fn store_experience(
 }
 
 /// 全自动流转：父单收口汇总验收（fire-and-forget）。由 gateway
-/// 注册到 `nemesis_web::handlers:board::set_parent_review_hook` 的闭包在
+/// 注册到 `nemesis_web::handlers::board::set_parent_review_hook` 的闭包在
 /// sync_parent_status 子单全 done 路径触发；闭包内已读 `auto_close_parent`
 /// 旗标，此处只做装配兜底与验收执行。
 pub(crate) fn spawn_parent_review(deps: BoardReviewDeps, parent_id: i64) {

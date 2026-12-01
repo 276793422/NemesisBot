@@ -1,12 +1,12 @@
 //! 集群专业职能框架：`generate_image` 工具——images-openai lane 的唯一
 //! agent 消费点。
 //!
-//! 职责：把 [`nemesis_providers::images:generate_image`] 的 b64 结果落盘到
+//! 职责：把 [`nemesis_providers::images::generate_image`] 的 b64 结果落盘到
 //! 工作区 `images/` 目录，返回**路径 + 元数据**（不回传字节——LLM 上下文
 //! 塞不进图像字节； 验收侧经资产通道按路径取用）。
 //!
 //! 安全形态：
-//! - 端点固定（装配期 [`super::agent_factory:resolve_image_model`] 解析自
+//! - 端点固定（装配期 [`super::agent_factory::resolve_image_model`] 解析自
 //!   config，不接受 URL 入参）——SSRF 面为零；
 //! - 输出路径只接受相对文件名/相对子路径，`..` / 绝对路径 / 盘符 / 冒号
 //!   一律拒绝——写入被构造性钉死在 output_dir 内（不依赖运行期围栏）；

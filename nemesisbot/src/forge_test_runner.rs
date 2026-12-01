@@ -1,6 +1,6 @@
 //! Forge A 线行为回归执行器（自进化升级，2026-10-14）。
 //!
-//! 实现 [`nemesis_forge::skill_tests:SkillTestRunner`]：对一条用例在隔离
+//! 实现 [`nemesis_forge::skill_tests::SkillTestRunner`]：对一条用例在隔离
 //! 临时 workspace 中构建真实 AgentLoop（与 headless `run` 同一装配链：
 //! 安全插件 / tier / spill / turn_guard 全同源），按序执行用例的 turns
 //! 脚本，采集 transcript（工具调用 / final 文本 / 错误 / 文件效果 / 预算）。

@@ -126,7 +126,7 @@ pub(crate) struct GatewayCtx {
     pub terminal_cancel_override: Option<tokio_util::sync::CancellationToken>,
     // QUIC 中继（quic-relay）自 QUIC 插件化 起无 ctx 字段：
     // 运行面在 plugin_roaming C-ABI 插件，句柄住 loader 静态槽
-    //（[`crate::roaming_plugin_loader:plugin_handle`]，进程级单例）——
+    //（[`crate::roaming_plugin_loader::plugin_handle`]，进程级单例）——
     // init_cluster 闸拉起、post_agent 注入 web 面、runtime teardown 停机。
     pub data_store: Option<Arc<nemesis_data::DataStore>>,
     /// Step 8 出站桥的 agent 端 mpsc 发送半（PB-4 装入 SharedResources）。

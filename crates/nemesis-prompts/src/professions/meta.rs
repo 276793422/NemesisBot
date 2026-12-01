@@ -1,7 +1,7 @@
 //! 职能目录：slug 语法、内置目录、min_tier 元数据（集群专业职能框架）。
 //!
 //! 本模块是纯函数与静态文本（crate 零依赖纪律）：slug 校验、内置目录
-//! 查询、tier 常量。tier 口径与 [`crate::subagents:role_tier`] 同源同值
+//! 查询、tier 常量。tier 口径与 [`crate::subagents::role_tier`] 同源同值
 //! （mini/normal/big 字符串），消费方负责与 ModelTier 的映射。
 //!
 //! slug 语法：`family[:spec]`，段字符集 `[a-z0-9_-]+`，如 `product`、
@@ -37,7 +37,7 @@ pub struct ProfessionMeta {
 /// 内置职能目录（6 职能 + dev:cpp 样板）。
 ///
 /// 统一定义：planner 提示词的值域清单以字面文本写入
-/// `crate::board:PLANNER_SYSTEM_PROMPT`（const 不能插值），由
+/// `crate::board::PLANNER_SYSTEM_PROMPT`（const 不能插值），由
 /// nemesis-board 的 sync 测试逐 slug 钉住与本目录一致。
 pub const CATALOG: &[ProfessionMeta] = &[
     ProfessionMeta {

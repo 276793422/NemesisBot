@@ -1,7 +1,7 @@
 //! d（2026-10-17）— 评审结论 → 交付账本闭环（持久 Agent 实体 -d）。
 //!
 //! PLAN 「全自动链推广」的账本半边：board 链每条评审决策经
-//! [`crate::board_review:record_auto_decide`] 单一漏斗同步落 deliveries
+//! [`crate::board_review::record_auto_decide`] 单一漏斗同步落 deliveries
 //! 表 `review` 行（证据链一处可查：`deliveries.list` / `deliveries.by_run`）；
 //! 子单决策同时驱动分支交付闭环——
 //! - `auto_accept` → confirm：交付被接受；

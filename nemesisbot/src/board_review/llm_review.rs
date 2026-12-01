@@ -206,7 +206,7 @@ pub(super) const PANEL_MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 /// （`profession_lens`，按 issue.required_profession 选）；多路 = 异构
 /// 三镜按 index 轮换（`checker_lens_for_index`，不再 N 个同质评委，「第
 /// N 号检查员」编号去相关保留）——预取的禁令节引用只注入 constraint 镜
-/// （[`nemesis_prompts::board:CONSTRAINT_LENS_ID`]）。
+/// （[`nemesis_prompts::board::CONSTRAINT_LENS_ID`]）。
 ///
 /// 手法3：双上限背压——pending 上限 =
 /// [`MAX_REVIEW_CHECKERS`]（clamp 后全批可提交）、retained input 字节上限 =

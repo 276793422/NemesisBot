@@ -34,7 +34,7 @@
 //! `export_tool!` 展开 = 以工程 `wit/` 为合同生成绑定 → `export!($ty)`；
 //! 生成类型短名可在工程内 `use exports::nemesis::plugin::tool:*`。
 //! 观察者插件同理用 [`export_observer!`]（实现
-//! `exports::nemesis::plugin::observer:Guest::observe`）。
+//! `exports::nemesis::plugin::observer::Guest::observe`）。
 //!
 //! # 诚实边界（v0 合同）
 //!
@@ -50,7 +50,7 @@
 /// 工具插件一键导出（crate 根调用；工程须有 `wit/plugin.wit` 合同副本）。
 ///
 /// 展开顺序：生成 `plugin-tool` world 绑定（`exports::nemesis::plugin::tool`
-/// 与 `nemesis::plugin:host` 导入模块），随后 `export!($ty)` 收尾。
+/// 与 `nemesis::plugin::host` 导入模块），随后 `export!($ty)` 收尾。
 /// 片段用 `ident`：宏链逐层转发，`ty` 片段无法再次匹配内层 `ident`。
 /// `runtime_path` 钉到本 crate：生成代码的运行时钩子解析到 SDK 再导出，
 /// 插件工程**无需直接依赖 wit-bindgen**。
@@ -85,8 +85,8 @@ macro_rules! export_observer {
 /// 循环策略插件一键导出（crate 根调用；工程须有
 /// `wit/plugin.wit` 合同副本）。
 ///
-/// 展开顺序：生成 `plugin-loop-policy` world 绑定（`exports::nemesis:
-/// plugin::loop_policy` 与 `nemesis::plugin:host` 导入模块）→
+/// 展开顺序：生成 `plugin-loop-policy` world 绑定（`exports::nemesis::
+/// plugin::loop_policy` 与 `nemesis::plugin::host` 导入模块）→
 /// `export!($ty)`。`runtime_path` 语义同 [`export_tool!`]。
 #[macro_export]
 macro_rules! export_loop_policy {
@@ -104,9 +104,9 @@ macro_rules! export_loop_policy {
 /// `wit/plugin.wit` 合同副本）。
 ///
 /// 展开顺序：生成 `plugin-panel` world 绑定（`exports::nemesis::plugin::ui`
-/// 与 `nemesis::plugin:host` 导入模块）→ `export!($ty)`。
+/// 与 `nemesis::plugin::host` 导入模块）→ `export!($ty)`。
 /// `runtime_path` 语义同 [`export_tool!`]。面板 guest 实现
-/// `exports::nemesis::plugin::ui:Guest::handle_ui_command(input: String)
+/// `exports::nemesis::plugin::ui::Guest::handle_ui_command(input: String)
 /// -> Result<String, host::HostError>`：入参投影
 /// `{"command":...,"args":{...},"context":{"slug":...}}`，出参为回复 JSON
 /// 串（约定对象；业务失败 `{"error":"..."}` 形态，不 trap）。
@@ -126,7 +126,7 @@ macro_rules! export_ui {
 /// `wit/plugin.wit` 合同副本）。
 ///
 /// 展开顺序：生成 `plugin-flow-step` world 绑定
-/// （`exports::nemesis::plugin::flow_step` 与 `nemesis::plugin:host` 导入
+/// （`exports::nemesis::plugin::flow_step` 与 `nemesis::plugin::host` 导入
 /// 模块）→ `export!($ty)`。`runtime_path` 语义同 [`export_tool!`]。
 /// flow-step guest 实现两个出口：
 /// - `get_step_metadata() -> Result<StepMetadata, host::HostError>`：
@@ -155,11 +155,11 @@ macro_rules! export_step {
 ///
 /// 展开顺序：生成 `plugin-panel-flow-step` world 绑定（`exports::nemesis:
 /// plugin::ui` 与 `exports::nemesis::plugin::flow_step` 及
-/// `nemesis::plugin:host` 导入模块）→ `export!($ty)`。`runtime_path`
+/// `nemesis::plugin::host` 导入模块）→ `export!($ty)`。`runtime_path`
 /// 语义同 [`export_tool!`]。组合 guest 必须同时实现两个 Guest trait：
-/// `exports::nemesis::plugin::ui:Guest::handle_ui_command`（Panel 帧，
+/// `exports::nemesis::plugin::ui::Guest::handle_ui_command`（Panel 帧，
 /// 有 secret-set / config-set 写面）与
-/// `exports::nemesis::plugin::flow_step:Guest`（`get_step_metadata` /
+/// `exports::nemesis::plugin::flow_step::Guest`（`get_step_metadata` /
 /// `run_step`，FlowStep 帧——构造期即无写面，写通道只在 ui 帧授予）。
 #[macro_export]
 macro_rules! export_panel_step {
@@ -219,7 +219,7 @@ pub use event::{ObserverEvent, parse_event};
 
 /// 工具插件需要实现的 Guest trait 路径（生成于插件 crate）。
 ///
-/// `exports::nemesis::plugin::tool:Guest`（`get_metadata` / `execute`）。
+/// `exports::nemesis::plugin::tool::Guest`（`get_metadata` / `execute`）。
 /// 记录类型同模块：`ToolMetadata` / `ToolInput`（含 `ToolContext`）/
 /// `ToolOutput`；宿主错误 `crate::host::HostError`。
 pub mod guide {

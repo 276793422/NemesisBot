@@ -54,7 +54,7 @@ pub mod vm_runtime;
 #[cfg(feature = "cluster")]
 pub mod migrate;
 
-/// 第 4 步：`vm.*` WSAPI 桥（web 侧 [`nemesis_web::handlers:vm::VmBridge`]
+/// 第 4 步：`vm.*` WSAPI 桥（web 侧 [`nemesis_web::handlers::vm::VmBridge`]
 /// trait 的 [`VmSupervisor`](vm_runtime::VmSupervisor) 实现——投影与转发，
 /// gateway 装配期装槽）。 起 pub(crate)：CLI `vm build-image` 前台臂
 /// 复用其输入裁决与任务槽判定（同源复用，不另写一份预检）。

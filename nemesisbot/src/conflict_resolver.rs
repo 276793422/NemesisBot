@@ -5,7 +5,7 @@
 //! 1. **AI 强制硬解**（复用评审 LLM 通道 detached 调用 + tier 闸拒 mini）：
 //!    输入=冲突三阶段内容（我方/对方/基线）+ 子单任务意图；输出只允许改
 //!    冲突文件（范围钉死，越界拒绝）——「以当前仓库内容为主，不乱搞」；
-//!    无置信回落；产出经 [`nemesis_board::git_repo:commit_resolution`]
+//!    无置信回落；产出经 [`nemesis_board::git_repo::commit_resolution`]
 //!    合入 + commit（message 带 `conflict_auto_resolve` 标记+解题理由）。
 //! 2. **机械失败路径**（产出无法应用/重试 `RESOLVE_MAX_ATTEMPTS` 轮仍败，
 //!    N=3 含错误反馈重试——非置信问题，是不造假的诚实失败）→ 立刻放弃

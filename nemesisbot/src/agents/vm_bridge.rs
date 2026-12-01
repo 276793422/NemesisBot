@@ -5,7 +5,7 @@
 //! 职责边界：本模块只做**投影与转发**——typed config 解析/校验/持久化、
 //! 加速器探针包装、镜像构建后台任务（脚本 spawn + 日志落盘 + 存量
 //! overlay 安全 rebase）、生命周期命令错误分类翻译。QEMU 管线细节全在
-//! [`crate::agents:vm_runtime`] 与 nemesis-sandbox，不在这里重复。
+//! [`crate::agents::vm_runtime`] 与 nemesis-sandbox，不在这里重复。
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

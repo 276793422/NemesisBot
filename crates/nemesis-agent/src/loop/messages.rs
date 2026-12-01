@@ -519,7 +519,7 @@ impl AgentLoop {
     }
 
     /// (②) companion: [`build_messages_with_memory`] plus a
-    /// [`crate::replay:BuildAnnotation`] recording everything a later
+    /// [`crate::replay::BuildAnnotation`] recording everything a later
     /// byte-exact replay needs that is NOT derivable from the final session
     /// file — the digest injection's final-vec position, the folded history
     /// length, and the summary-cache state AS OF this build (the session

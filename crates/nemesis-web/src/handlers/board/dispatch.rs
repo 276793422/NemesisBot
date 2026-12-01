@@ -332,7 +332,7 @@ pub fn sweep_parked_dispatches_with_config(
 /// 「已派未开跑」（dispatched 且未 running）的排队单，按空闲 slot 挪给本
 /// 节点——只从超载者（活跃 = 在途+排队 > cap，排队单存在即满载证据）偷
 /// 队首；running 单不可迁移。新 worker 需满足该单角色/标签要求（同匹配器
-/// 语义）。**file: 锚点单不偷**（[`nemesis_board::anchor:has_file_anchor`]，
+/// 语义）。**file: 锚点单不偷**（[`nemesis_board::anchor::has_file_anchor`]，
 /// 拓扑约束：转派远端必被派发拓扑闸拒绝——真机 / 实证取消后无法
 /// 重派）。转派失败补偿：原排队派发已被取消，系统评论诚实留痕（issue 保
 /// 留可重派状态，人工/autopilot 一发即活），不无声死透。竞态诚实边界：

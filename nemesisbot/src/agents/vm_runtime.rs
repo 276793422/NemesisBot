@@ -438,7 +438,7 @@ pub(crate) fn pid_matches_qemu_identity(pid: u32, qemu_bin: &Path) -> bool {
 }
 
 /// Windows 路径等价：大小写不敏感的字面比较为快路径；失配时 canonicalize
-/// 兜底展开再比。为什么需要兜底：gateway 经 `std::env:temp_dir()` 拿到的
+/// 兜底展开再比。为什么需要兜底：gateway 经 `std::env::temp_dir()` 拿到的
 /// spawn 路径可能含 8.3 短名（如 `LOCALA~1`），而 `QueryFullProcessImageNameW`
 /// 返回的是 kernel 展开后的长名（如 `localadmin`）——字面比较必失配，会把
 /// 真孤儿误判成「pid 复用」而拒绝清理。canonicalize 失败（路径已消失等）仍
@@ -766,7 +766,7 @@ pub(crate) struct VmSlot {
 
 /// VM 持久实体监督器：每 agent 至多一台常驻 VM，睡眠/唤醒/停机/孤儿清理/
 /// 磁盘预算统一纪律面。gateway post_agent 装配并注入 web 侧
-/// [`nemesis_web::handlers:vm::VmBridge`] 槽（晚注入——与 runtime 同款）。
+/// [`nemesis_web::handlers::vm::VmBridge`] 槽（晚注入——与 runtime 同款）。
 pub struct VmSupervisor {
     workspace: PathBuf,
     config_path: PathBuf,

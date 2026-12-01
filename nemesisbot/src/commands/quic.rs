@@ -376,7 +376,7 @@ async fn show_status(home: &Path) -> Result<(), String> {
 }
 
 /// 服务端证书/对外 URL 段：完整证书状态 + 对外 URL。路径/URL 计算是纯函数
-///（[`nemesis_cluster::roaming:relay_info`]），不触插件——状态面零副作用、
+///（[`nemesis_cluster::roaming::relay_info`]），不触插件——状态面零副作用、
 /// 不装载插件。
 #[cfg(feature = "cluster")]
 fn relay_server_status_lines(

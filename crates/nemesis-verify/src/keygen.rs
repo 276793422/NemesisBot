@@ -15,7 +15,7 @@
 //! 与链终止条件的同一口径。
 //!
 //! # 低层积木
-//! [`issue_x509`]（配 [`crate::cert:TbsInput`]）是公开的低层签发积木：测试用它
+//! [`issue_x509`]（配 [`crate::cert::TbsInput`]）是公开的低层签发积木：测试用它
 //! 组合断链 / 过期 / EKU 错 / 签名坏 / 根不匹配等失败形态证书。
 
 use crate::cert::{self, Certificate, TbsInput};

@@ -8,14 +8,14 @@
 //! 与本模块正交的 spawn 会话内流程角色边界见集群专业职能框架计划文档。
 //!
 //! - [`meta`]：slug 语法（`family[:spec]`，精确匹配无继承）、内置目录、
-//!   min_tier 元数据（tier 口径同 [`crate::subagents:role_tier`]）；
+//!   min_tier 元数据（tier 口径同 [`crate::subagents::role_tier`]）；
 //! - [`render`]：任务职能后缀渲染（诚实注记三臂，无 I/O——用户档案由
 //!   消费方从磁盘加载后传入）；
 //! - [`fence`]：职能工具围栏——契约文本内 `nemesis-tool-fence` 块
 //!   的解析/剥除（fail-open：无块不围）；
 //! - [`CLUSTER_WORKER_CONTRACT`]：B 端稳定前缀的行为契约段；
 //! - [`planner_method`]：planner 系统提示词的方法论段（经
-//!   [`crate::board:planner_system_prompt`] 拼装）。
+//!   [`crate::board::planner_system_prompt`] 拼装）。
 
 pub mod fence;
 pub mod meta;

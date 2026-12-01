@@ -74,7 +74,7 @@ pub fn check_skill_security(
 
 /// 对技能目录做装前安全检查（目录形态入口）。
 ///
-/// lint 面扩展到整个技能目录的可执行面（[`crate::lint:SURFACE_FILE_EXTENSIONS`]：
+/// lint 面扩展到整个技能目录的可执行面（[`crate::lint::SURFACE_FILE_EXTENSIONS`]：
 /// SKILL.md + 全部.md + 脚本/解释型语言形态）——恶意载荷藏在辅助脚本里
 /// 无法再绕过检查；quality 评分仍只吃 SKILL.md 内容（元数据载体）。阻断
 /// 规则与 [`check_skill_security`] 同源（`apply_block_rules`）。

@@ -149,7 +149,7 @@ fn identity_check_matches_image_path() {
 }
 
 /// paths_equiv canonicalize 兜底（8.3 短名误判「pid 复用」的回归锁）：
-/// gateway 经 `std::env:temp_dir()` 拿到 `LOCALA~1` 短名 spawn 路径，而
+/// gateway 经 `std::env::temp_dir()` 拿到 `LOCALA~1` 短名 spawn 路径，而
 /// `QueryFullProcessImageNameW` 返回 kernel 展开长名——字面比较必失配，
 /// 会把真孤儿误判成 pid 复用而拒绝清理（VM-ON-2）。用 canonicalize
 /// 的 verbatim `\\?\` 形态作「字面失配但同指一文件」的确定性代理。

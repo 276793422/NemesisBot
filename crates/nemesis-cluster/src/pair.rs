@@ -315,7 +315,7 @@ fn parse_host_port_strict(address: &str) -> Result<(String, u16), PairError> {
 /// 与 `RpcClient::try_connect_and_send` 同一 wire 协议（WireMessage JSON +
 /// 4 字节长度前缀 + token 派生 AES-256-GCM），但不依赖 registry/resolver
 /// ——pair 运行在集群未启动的 CLI 进程里。调用方负责总超时（外层
-/// `tokio::time:timeout`），防半开连接挂死。
+/// `tokio::time::timeout`），防半开连接挂死。
 async fn probe_get_info(addr: &str, token: Option<&str>) -> Result<serde_json::Value, String> {
     let stream = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(addr))
         .await

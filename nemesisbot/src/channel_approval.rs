@@ -1,7 +1,7 @@
 //! (b)（devtool-upgrade）：IM 通道审批卡管理器。
 //!
-//! 实现 `nemesis_security::auditor:ApprovalManager`：auditor 命中
-//! `require_approval` 时按来源上下文（[`nemesis_security::auditor:ApprovalContext`]，
+//! 实现 `nemesis_security::auditor::ApprovalManager`：auditor 命中
+//! `require_approval` 时按来源上下文（[`nemesis_security::auditor::ApprovalContext`]，
 //! pipeline 从 `ToolInvocation.metadata` 提取——loop 构造 invocation 时填入）
 //! 把审批卡以**普通文本消息**发回发起操作的 IM 对话（telegram/feishu/discord/
 //! ... 全通道通用；TG inline keyboard / 飞书互动卡片等 per-channel 富形态是
@@ -686,7 +686,7 @@ impl ApprovalManager for ChannelApprovalManager {
     }
 }
 
-/// 回执语法解析（统一定义 = `nemesis_web::remote_approval:parse_approval_reply`
+/// 回执语法解析（统一定义 = `nemesis_web::remote_approval::parse_approval_reply`
 /// —— 起看板评论回源共用同一格式；此处只做 verb 形态适配）。返回 (verb, id)。
 fn parse_reply(content: &str) -> Option<(&'static str, &str)> {
     #[cfg(feature = "cluster")]

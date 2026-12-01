@@ -1295,7 +1295,7 @@ impl CronService {
     ///
     /// 同步语义：返回 = handler 已执行完、状态已写盘。供测试与需要
     /// 「完成后才继续」的调用方使用；web「立即运行」走
-    /// [`Self:execute_job_detached`]（同步形态会把
+    /// [`Self::execute_job_detached`]（同步形态会把
     /// 分钟级 agent turn 内联在 tokio worker + svc 外层锁内）。
     pub fn execute_job(&self, job_id: &str) -> Result<(), String> {
         if *self.load_poisoned.lock() {
@@ -1331,7 +1331,7 @@ impl CronService {
 
     /// Execute a job immediately, fire-and-forget。
     ///
-    /// web「立即运行」（tasks.cron.run）此前同步内联 [`Self:execute_job`]
+    /// web「立即运行」（tasks.cron.run）此前同步内联 [`Self::execute_job`]
     /// ——handler 是分钟级 agent turn，期间：① tokio worker 被同步代码占住
     /// （handle_cmd 是 async 上下文，同步直跑阻塞 reactor，logs.rs 的
     /// spawn_blocking 纪律同款漏网）；② 调用方 `svc.lock()` 外层锁全程被
@@ -1350,7 +1350,7 @@ impl CronService {
     /// 诱导定罪后经既有拍板推翻）。勿据本注做锁语义改动——Box→Arc 锁内
     /// clone 并发化会推翻串行拍板，回归锁
     /// `test_bug_20261114_048_on_job_handler_bodies_never_overlap` 会红。
-    /// 执行错误与 [`Self:execute_job`] 同径记账（last_status/账本/日志），
+    /// 执行错误与 [`Self::execute_job`] 同径记账（last_status/账本/日志），
     /// 不经返回值上抛（调用方只消费「已接受」）。
     pub fn execute_job_detached(&self, job_id: &str) -> Result<(), String> {
         if *self.load_poisoned.lock() {
@@ -1705,8 +1705,8 @@ pub fn compute_next_run(schedule: &CronSchedule, now_ms: i64) -> Option<i64> {
     }
 }
 
-/// 手动执行主体（[`CronService:execute_job`] 与
-/// [`CronService:execute_job_detached`] 共用统一定义）：账本开账 →
+/// 手动执行主体（[`CronService::execute_job`] 与
+/// [`CronService::execute_job_detached`] 共用统一定义）：账本开账 →
 /// handler（on_job 锁内 + panic 隔离）→ 账本收口 → 状态写回落盘。
 /// 参数全值化/Arc 化——detached 形态在独立线程调用，不借 `&CronService`。
 ///

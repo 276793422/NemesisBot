@@ -85,7 +85,7 @@ impl RealLLMNodeExecutor {
 
     /// Internal constructor that shares the engine's usage slot so LLM calls
     /// are recorded whenever the gateway populates the slot via
-    /// [`crate::engine:WorkflowEngine::set_usage_store`].
+    /// [`crate::engine::WorkflowEngine::set_usage_store`].
     pub(crate) fn with_usage_store(
         provider: Arc<dyn LLMProvider>,
         usage_store: UsageStoreSlot,

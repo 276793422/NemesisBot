@@ -369,7 +369,7 @@ pub struct RpcClient {
     /// 装配晚于构造（gateway 组装顺序：RpcClient 先建、桥出口后建）。
     bridge_transport: RwLock<Option<Arc<dyn BridgeSend>>>,
     /// iroh 漫游拨号出口（QUIC 插件化：
-    /// 抽象 trait——生产 [`crate::roaming:plugin_bridge::BridgeDialer`] 经桥
+    /// 抽象 trait——生产 [`crate::roaming::plugin_bridge::BridgeDialer`] 经桥
     /// 打真插件，测试注入 LocalDialer 直连本地 TCP）。宿主在装配漫游身份后
     /// 注入；`None` = 拨到 `iroh:` 地址诚实报错（不黑洞）。
     roaming_dialer: RwLock<Option<Arc<dyn crate::roaming::plugin_bridge::RoamingDialer>>>,
@@ -948,7 +948,7 @@ impl RpcClient {
     /// Connect to a single address, send the request, receive the response.
     ///
     /// The synchronous TCP I/O (frame send/recv) is offloaded to a blocking
-    /// thread via `tokio::task:spawn_blocking` so that it does not stall
+    /// thread via `tokio::task::spawn_blocking` so that it does not stall
     /// the tokio runtime (matching Go's goroutine-per-call model).
     async fn try_connect_and_send(
         &self,
@@ -1238,7 +1238,7 @@ fn extract_ip_from_addr(addr: &str) -> Option<IpAddr> {
     // 地址参与同网段仲裁（跨网候选不误抢局域网直连优先级）；纯 node_id
     // 形态无 IP 可比 → None（落 fallback 序）。字面量前缀判断无需
     // feature：地址池只在 feature 编译且身份校验合法时才会出现 iroh
-    // 形态（与 `roaming::bridge:IROH_ADDR_PREFIX` 同源，一致性由
+    // 形态（与 `roaming::bridge::IROH_ADDR_PREFIX` 同源，一致性由
     // tests::test_extract_ip_roaming_pinned 断言钉住）。
     if let Some(rest) = addr.strip_prefix("iroh:") {
         let socket = rest.split_once('@')?.1;

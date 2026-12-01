@@ -508,9 +508,9 @@ pub async fn run(
 /// 实时消费（每事件交 `emit` 决定映射与去向），执行完成后排干残余、返回
 /// 全量事件集（终结行/折叠由调用方输出）。
 ///
-/// 类型注记：broadcast 通道承载 `nemesis_types::agent:AgentEvent`（实时
+/// 类型注记：broadcast 通道承载 `nemesis_types::agent::AgentEvent`（实时
 /// 遥测枚举：ToolStarted/ToolFinished/RoundText/…），`run_detached_events`
-/// 返回 `nemesis_agent::types:AgentEvent`（loop 内部枚举：Message/…/
+/// 返回 `nemesis_agent::types::AgentEvent`（loop 内部枚举：Message/…/
 /// Done/Error）——两个同名不同形的类型，别混。
 async fn run_detached_streaming(
     agent_loop: Arc<nemesis_agent::r#loop::AgentLoop>,

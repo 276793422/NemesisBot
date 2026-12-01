@@ -996,7 +996,7 @@ impl AgentLoop {
     ///   调用方（[`Self::diagnostics_feedback`]）回写会话登记——0 错误的
     ///   干净文档也登记（后续别的文件写入触发聚合时它才有据可查）。
     ///
-    /// 文档同步用 [`nemesis_lsp::LspManager:touch_file`]（读盘下发）而非
+    /// 文档同步用 [`nemesis_lsp::LspManager::touch_file`]（读盘下发）而非
     /// `notify_change`：edit_file 的最终内容无法从 args 重建，以磁盘
     /// 为准；write_file 读盘等价（execute 返回即写完）。同步策略：
     /// **先全量 touch、再单轮 drain**（等首个编辑文件）——`drain_pushes`
@@ -1176,7 +1176,7 @@ impl AgentLoop {
     /// `approve`/`deny` 是 IM 审批卡回执（gate `parse_approval_reply` 短路，
     /// 遮蔽 = 丢静态确认 + 误起 agent 轮）；`discipline` 是纪律切换
     /// （gate 独立臂）。清单本体收敛到
-    /// `nemesis_types::constants:BUILTIN_SLASH_COMMANDS`
+    /// `nemesis_types::constants::BUILTIN_SLASH_COMMANDS`
     /// （dashboard `commands.list` 的 `builtins` 下发同源），这里只做转发。
     /// BUG-20261118-093：**新增 gate 短路臂必须同步补清单**。
     pub(crate) const BUILTIN_SLASH_COMMANDS: &'static [&'static str] =
@@ -1288,7 +1288,7 @@ impl AgentLoop {
     /// fresh each call (like `current_display_model`). Fallback chain
     /// per-model `max_output_tokens` >
     /// `agents.defaults.max_tokens` > caller-side `unwrap_or(DEFAULT_MAX_TOKENS)`
-    /// (64K, see `nemesis_types::capability:DEFAULT_MAX_TOKENS`). Lets each
+    /// (64K, see `nemesis_types::capability::DEFAULT_MAX_TOKENS`). Lets each
     /// model declare its real output ceiling so large files write in one shot
     /// instead of truncating at a blanket cap.
     /// 带 detached 覆盖参数（BUG `board.plan.model`

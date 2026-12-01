@@ -337,7 +337,7 @@ pub struct Issue {
     #[serde(default)]
     pub required_backend: Option<String>,
     /// 交付证据契约：AC 含 file: 类锚点 → 建单时
-    /// 自动置位（统一定义在 [`crate::store:BoardStore::create_issue`]，
+    /// 自动置位（统一定义在 [`crate::store::BoardStore::create_issue`]，
     /// 按 `has_file_anchor` 谓词）；置位后验收 PASS 必须有交付记录背书
     /// （delivered/confirmed），缺失 = 评审门降级 FAIL「缺交付证据」。
     /// 只读字段（无 patch 面）：由 AC 内容决定，不是人工意志位。
@@ -522,7 +522,7 @@ pub struct Project {
     pub description: String,
     /// 状态词表：`active / in_progress / completed / archived`（状态机，
     /// 合法转移见 [`crate::project_state`]）。落库为自由字符串——前端兼容
-    /// 旧值；写入校验收口在 [`crate::store:BoardStore::update_project`]。
+    /// 旧值；写入校验收口在 [`crate::store::BoardStore::update_project`]。
     pub status: String,
     pub priority: i32,
     pub lead: Option<crate::assignment::Actor>,
@@ -724,7 +724,7 @@ pub struct Touchpoint {
     pub updated_at: i64,
 }
 
-/// 建触点的输入（[`crate::store:BoardStore::create_touchpoint`]）。
+/// 建触点的输入（[`crate::store::BoardStore::create_touchpoint`]）。
 #[derive(Debug, Clone)]
 pub struct NewTouchpoint {
     pub issue_id: i64,
@@ -760,7 +760,7 @@ pub mod notification_kind {
     /// 可见，订阅者不推——避免 worker 回报写回时对创建者双份轰炸）。
     pub const STATUS_CHANGED: &str = "status_changed";
     /// 派发失败（超时 sweep / worker 离线兜底；收件人 = 创建者 ∪ 指派
-    /// 对象 ∪ 订阅者，由 sweep 调用方显式 [`crate::BoardStore:notify`]，
+    /// 对象 ∪ 订阅者，由 sweep 调用方显式 [`crate::BoardStore::notify`]，
     /// 不走 store 内部钩子）。
     pub const DISPATCH_FAILED: &str = "dispatch_failed";
     /// 重规划建议被策略闸拒绝（autonomous 模式下建议动作
@@ -795,7 +795,7 @@ pub struct Notification {
     pub created_at: i64,
 }
 
-/// 发通知的输入（[`crate::BoardStore:notify`]）。
+/// 发通知的输入（[`crate::BoardStore::notify`]）。
 #[derive(Debug, Clone)]
 pub struct NewNotification {
     pub recipient: crate::assignment::Actor,
@@ -978,14 +978,14 @@ pub struct Autopilot {
     /// 后回存映射——启动同步据此判「规则有没有挂上 cron」。
     #[serde(default)]
     pub cron_job_id: Option<String>,
-    /// 上次触发时间（Unix 秒；触发落账走 [`crate::BoardStore:mark_autopilot_run`]）。
+    /// 上次触发时间（Unix 秒；触发落账走 [`crate::BoardStore::mark_autopilot_run`]）。
     #[serde(default)]
     pub last_run_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
-/// 建 autopilot 的输入（[`crate::BoardStore:create_autopilot`]）。
+/// 建 autopilot 的输入（[`crate::BoardStore::create_autopilot`]）。
 #[derive(Debug, Clone)]
 pub struct NewAutopilot {
     pub name: String,
@@ -1084,7 +1084,7 @@ pub struct Channel {
     pub created_at: i64,
 }
 
-/// 建频道的输入（[`crate::BoardStore:create_channel`]）。
+/// 建频道的输入（[`crate::BoardStore::create_channel`]）。
 #[derive(Debug, Clone)]
 pub struct NewChannel {
     pub name: String,
@@ -1114,7 +1114,7 @@ pub struct ChannelMessage {
     pub created_at: i64,
 }
 
-/// 发频道消息的输入（[`crate::BoardStore:append_channel_message`]）。
+/// 发频道消息的输入（[`crate::BoardStore::append_channel_message`]）。
 #[derive(Debug, Clone)]
 pub struct NewChannelMessage {
     pub channel_id: i64,
@@ -1141,7 +1141,7 @@ pub struct BoardAsset {
     pub created_at: i64,
 }
 
-/// 登记资产的输入（[`crate::BoardStore:register_asset`]；实体文件由调用方
+/// 登记资产的输入（[`crate::BoardStore::register_asset`]；实体文件由调用方
 /// 先落盘，store 只记索引）。
 #[derive(Debug, Clone)]
 pub struct NewAsset {

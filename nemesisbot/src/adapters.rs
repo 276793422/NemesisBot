@@ -906,7 +906,7 @@ impl WebServerOps for WebServerOpsAdapter {
 // DeviceService adapter（Layer C）
 // ---------------------------------------------------------------------------
 
-/// Adapter wrapping `nemesis_devices::service:DeviceService` to implement the
+/// Adapter wrapping `nemesis_devices::service::DeviceService` to implement the
 /// `nemesis_services::DeviceService` trait.
 ///
 /// 长寿命持有链：init_services 构造 + 接线 → `BotService.inject_devices`

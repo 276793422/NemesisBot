@@ -402,7 +402,7 @@ fn chain_token_usage(deps: &BoardReviewDeps, issue: &nemesis_board::Issue) -> Op
 }
 
 /// 维度 4 的纯聚合：`root` 及全部子单的派发行 → worker 回传用量
-/// （input+output）之和。按 `/{task_id}` 后缀聚合（[`nemesis_data::DataStore:aggregate_session_usage_by_task`]）：
+/// （input+output）之和。按 `/{task_id}` 后缀聚合（[`nemesis_data::DataStore::aggregate_session_usage_by_task`]）：
 /// 账本键 worker 段 = 传输层运行时节点 id，派发行 worker_id = 派发时 peer 名，
 /// 两者不同源，精确键必失配（run 4 真机实证）——task_id 是唯一稳定锚。
 /// 单测直接喂临时 DataStore 钉死矩阵。

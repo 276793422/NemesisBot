@@ -1676,7 +1676,7 @@ impl BoardStore {
     /// 历史记录（`audit_rollback:` / `done_rollback:` 标记行），JOIN 单据
     /// 补编号/标题；audit_rollback 进一步回查原 `auto_decide` 决策详情。
     /// 产出是**历史事实数据**——调用方渲染进评审提示词时必须带数据非指令
-    /// 护栏（`nemesis_prompts::board:render_precedents_block`）。
+    /// 护栏（`nemesis_prompts::board::render_precedents_block`）。
     pub fn list_rollback_precedents(
         &self,
         limit: u32,
@@ -1912,7 +1912,7 @@ impl BoardStore {
 
     /// `directory`（v12 列，看板项目档案 goal）：项目档案目录绝对路径，
     /// None = 不绑定（存量形态）。**绑定不可变**——解析/安全化/重叠拒绝在
-    /// `crate::archive:resolve_project_directory`（调用方先把目录落到磁盘
+    /// `crate::archive::resolve_project_directory`（调用方先把目录落到磁盘
     /// 再传入），store 只存字符串真相；此后无任何写入口（ProjectPatch 不含
     /// 本字段，改名不改目录）。
     /// 创建项目（项目类型在此一次性写入——**创建后不可变**，本类型无
@@ -2709,9 +2709,9 @@ impl BoardStore {
     /// （`node_perf` 估计器数据源）。只取 `completed_at` 已落且晚于
     /// `dispatched_at` 的行（时长为正才有预测意义；0/负 = 数据异常，
     /// 排除而非污染中位数）。类别键 = issue 的 `required_profession`
-    /// （trim+小写；空 → `"_"`，与 [`crate::node_perf:normalize_category`]
+    /// （trim+小写；空 → `"_"`，与 [`crate::node_perf::normalize_category`]
     /// 同口径）。按 rowid 降序 = 最新优先，`limit` 由调用方给
-    /// （建议 [`crate::node_perf:WORKER_SAMPLE_CAP`] × 候选节点数）。
+    /// （建议 [`crate::node_perf::WORKER_SAMPLE_CAP`] × 候选节点数）。
     pub fn recent_completed_dispatch_durations(
         &self,
         limit: i64,

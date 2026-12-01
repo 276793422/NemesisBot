@@ -3,10 +3,10 @@
 //! agent 的 `question` 工具（nemesis-agent loop_tools）发起结构化提问时
 //! 阻塞在这里：广播 `AgentEvent::QuestionAsked`（web pump 转 SSE
 //! `question-asked`，前端 QuestionCard 渲染选项卡/表单卡），并实现
-//! [`nemesis_types::agent:QuestionResponder`]（WSAPI → broker 方向：
+//! [`nemesis_types::agent::QuestionResponder`]（WSAPI → broker 方向：
 //! `question.respond` / `question.pending` 把用户作答送回等待中的 `ask`）。
 //!
-//! 与 [`crate::web_approval:WebApprovalManager`] 同构（pending map +
+//! 与 [`crate::web_approval::WebApprovalManager`] 同构（pending map +
 //! mpsc oneshot + broadcast 事件）：等待侧是 sync trait 方法内阻塞——tokio
 //! 上下文（工具经 spawn_blocking 进来的阻塞线程）直接 `recv_timeout`，
 //! 不新建 runtime。超时不是错误：广播 `QuestionResolved{timeout}` 并返回

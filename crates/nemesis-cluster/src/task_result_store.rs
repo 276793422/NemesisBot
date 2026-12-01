@@ -17,7 +17,7 @@ use tokio::fs;
 use tracing;
 
 /// SAN-02：task_id 可能来自远端对端（A 端可传任意串）——落盘路径成分前
-/// 白名单消毒。实现已上收 `crate::fsutil:safe_task_file_name`（//
+/// 白名单消毒。实现已上收 `crate::fsutil::safe_task_file_name`（//
 /// 同族修复，cluster_task / continuation_store / transfer /
 /// forge handler 全部同源复用，本 store 不再私有一份）。
 use crate::fsutil::safe_task_file_name;

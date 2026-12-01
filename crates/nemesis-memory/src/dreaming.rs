@@ -2,7 +2,7 @@
 //!
 //! 三段职责：
 //! ① **召回记账**：检索命中时 touch 条目（`recall_count`/`last_recall`），
-//!    标记式幂等（实现见 [`crate::manager:MemoryManager::record_recall`]）。
+//!    标记式幂等（实现见 [`crate::manager::MemoryManager::record_recall`]）。
 //! ② **sweep 候选**：对全量条目做 6 信号加权打分（召回次数 / 时间衰减 /
 //!    条目冲突 / 冗余度 / 年龄 / 来源可靠性），取 topK 候选。
 //! ③ **LLM 决策 + 宿主产出**：候选交 LLM 只做**决策**（merge/promote/expire/

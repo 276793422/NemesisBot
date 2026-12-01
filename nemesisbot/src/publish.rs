@@ -13,7 +13,7 @@
 //!    payload.repo_base_sha（版本绑定的发布侧消费——基线漂移拒绝发布，绝不
 //!    把 patch 糊到漂移基线上）；内联 patch 在场且未截断。
 //! 2. **git 半边**：副本仓内 HEAD 建分支 `nemesis/task-<task_id>` + 应用
-//!    patch + commit（[`nemesis_board::git_repo:apply_patch_new_branch`]，
+//!    patch + commit（[`nemesis_board::git_repo::apply_patch_new_branch`]，
 //!    libgit2 原生零外部 git）→ `push_branch` 推 origin（vault PAT，同
 //!    clone 凭据语义；push 有 TCP 确认，失败重推幂等——同内容快进）。
 //! 3. **发布条目创建**：protocol.create_op + create_args（模板声明，运行期
@@ -457,7 +457,7 @@ const PREFLIGHT_NO_PATCH: &str =
 /// - 分支在场且指向树等值交付树（payload `tree` 锚）→ `Ok(Some(commit))`
 ///   直接复用上次产物（免 git 层探针）；
 /// - 分支在场、交付树锚缺席 = `Ok(None)` → 落入
-///   [`nemesis_board::git_repo:apply_patch_new_branch`] 的内容级复用探针
+///   [`nemesis_board::git_repo::apply_patch_new_branch`] 的内容级复用探针
 ///   （父基线一致 + patch-over-HEAD tree 等值， 复评 移植）——
 ///   载荷无 `tree` 锚也能安全续作，等值校验由 git 层完成；
 /// - 分支在场且树不等值（有锚可比）→ Err 诚实拒绝不猜（分支被其他内容

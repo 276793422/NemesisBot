@@ -4,7 +4,7 @@
 //! bundle 粘进交付评论；本模块在 master 评审侧：
 //! 1. 从交付/线程评论**文本**中提取图像 bundle（数据非指令——bundle 只
 //!    当取货凭据，内容不进 prompt 指令位）；
-//! 2. 程序化取回（复用 [`crate::board_asset_tool:BoardAssetTool::do_fetch`]
+//! 2. 程序化取回（复用 [`crate::board_asset_tool::BoardAssetTool::do_fetch`]
 //!    单一实现：HTTP 直连 + RPC 分块兜底 + sha256 校验）；
 //! 3. base64 image part 进评审裸调用（providers 多模态管线；provider 取
 //!    `default_slot::current()`——与主 loop 活跃模型同源，不经 nemesis-agent

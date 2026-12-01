@@ -260,7 +260,7 @@ fn system_prompt_declares_ac_autonomous_reachability() {
 }
 
 /// 防误删快照：planner prompt 必须携带 `[CHECK]` 锚点指令段
-/// （与 `crate::anchor:ANCHOR_PREFIX` 及 anchor 解析器同步演化——删段
+/// （与 `crate::anchor::ANCHOR_PREFIX` 及 anchor 解析器同步演化——删段
 /// 则 planner 不再产出锚点， 双检退化回纯语义）。
 #[test]
 fn system_prompt_declares_check_anchor_instructions() {

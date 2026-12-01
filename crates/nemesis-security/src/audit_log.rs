@@ -263,7 +263,7 @@ fn sanitize_reason(reason: &str) -> String {
 }
 
 /// Sanitize a string for CSV output（统一定义：原地委托
-/// `nemesis_utils::sanitize:sanitize_csv`，语义含 `\r` 触发）。
+/// `nemesis_utils::sanitize::sanitize_csv`，语义含 `\r` 触发）。
 pub fn sanitize_csv(s: &str) -> String {
     nemesis_utils::sanitize::sanitize_csv(s)
 }

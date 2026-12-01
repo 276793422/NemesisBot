@@ -51,7 +51,7 @@ pub(super) fn build_route_resolver(cfg: &nemesis_config::Config) -> nemesis_rout
 /// 透传，无需 typed 字段）。本函数只做 config → [`FallbackLevel`] 解析；
 /// 装配语义（自引用跳过/单级构造失败 warn 跳过/FallbackProvider 包装或
 /// 原样返回主 provider）单点在
-/// `nemesis_providers::fallback_provider:assemble_fallback_chain`——运行
+/// `nemesis_providers::fallback_provider::assemble_fallback_chain`——运行
 /// 期热切路径（nemesis-web models handler）同源消费，两条路径不漂移。
 /// `fallback_to` 缺失/全不可用 → 原样返回主 provider（行为与现状字节一致）。
 pub(super) fn wrap_fallback_chain(

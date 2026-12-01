@@ -318,7 +318,7 @@ async fn test_append_experiences_raw_format() {
 
 #[tokio::test]
 async fn test_append_immediately_visible_to_read_all() {
-    // 回归测试（Linux CI flake 根因）：tokio `fs::File:write_all`
+    // 回归测试（Linux CI flake 根因）：tokio `fs::File::write_all`
     // 只把字节提交给后台阻塞任务，`append` 返回时数据可能尚未写入文件
     // （观测特征：文件存在但 len=0 且 created==modified）。缺 `flush` 时本
     // 测试在暖进程里数轮内必红；flush 在位则确定性通过。

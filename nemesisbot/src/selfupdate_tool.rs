@@ -13,7 +13,7 @@
 //! - check 声明 `NetworkRequest`、apply 声明 `SystemInstall`（诚实分类——
 //!   装/切二进制 + 受控重启网关；不声明会走未知名 fail-closed，行为等价但
 //!   每调一次 warn 一次，显式声明去噪 + 分类明示，codemode 同款理由）；
-//! - apply 经 manager 槽（`handlers::selfupdate:manager()`，gateway 装配点
+//! - apply 经 manager 槽（`handlers::selfupdate::manager()`，gateway 装配点
 //!   注入）——None = 未装配诚实报错；estop/journal/验签全在编排内
 //!   重跑，工具层不复制判据；
 //! - 主 loop 独占：项目 loop不该重启整个 gateway 杀掉兄弟项目；

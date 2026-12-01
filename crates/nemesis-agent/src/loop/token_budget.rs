@@ -52,7 +52,7 @@ impl AgentLoop {
 
     /// 每轮记账（observer.rs `record_round_usage` 末尾调用；预算关闭时
     /// 调用方已短路，此处零 config 读）。seed 防双计语义见
-    /// [`crate::token_budget:SessionTokenBudgetLedger`]。
+    /// [`crate::token_budget::SessionTokenBudgetLedger`]。
     pub(crate) fn record_session_tokens(&self, session_key: &str, delta: u64) {
         self.token_budget
             .record(self.data_store.as_deref(), session_key, delta);
@@ -68,7 +68,7 @@ impl AgentLoop {
     /// 骨架顶检器官（run_loop `prepare_round` 块之后，每轮开头）。
     ///
     /// - hard（≥100%）：`Some(AgentEvent::Error(...))`——文案以
-    ///   [`crate::token_budget:SESSION_TOKEN_BUDGET_MARKER`] 开头，worker
+    ///   [`crate::token_budget::SESSION_TOKEN_BUDGET_MARKER`] 开头，worker
     ///   `classify_terminal_failure` 识别为 `fail_class=token_budget`，
     ///   master board_review 转人工不重派。提示同时入 instance 历史
     ///   （下一会话上下文可见停机原因，-B 同款形态）。

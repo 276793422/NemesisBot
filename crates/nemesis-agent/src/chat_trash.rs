@@ -57,7 +57,7 @@
 //! 由 chat_log 同源闭包决定）；测试一律 [`TrashLocations::with_dirs`] 注入
 //! tempdir——进程单例 home 不可 per-test 重定向（OnceLock 固化，cov 系同款
 //! 约束），而真实 home 是在用数据目录，测试写它 = 污染。惯例
-//! `nemesis-plugins-wasm::PluginManager:new_with_dirs`。
+//! `nemesis-plugins-wasm::PluginManager::new_with_dirs`。
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};

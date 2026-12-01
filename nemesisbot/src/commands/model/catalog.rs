@@ -230,7 +230,7 @@ pub fn lookup<'a>(catalog: &'a Catalog, model_key: &str) -> Option<&'a CatalogEn
 }
 
 /// Fetch the catalog over HTTP. MUST be called via
-/// `tokio::task:spawn_blocking` from async contexts (the reqwest blocking
+/// `tokio::task::spawn_blocking` from async contexts (the reqwest blocking
 /// client builds a nested runtime that panics on drop inside async —
 /// observed live). Tries the primary URL, falls back to the
 /// jsDelivr mirror. 30s budget each.

@@ -2,7 +2,7 @@
 //!
 //! 薄壳：校验配置存在（headless 不隐式 onboard，与 `run`/`acp` 同纪律）+
 //! credentials/vault 注入（与 gateway 同点）后整体委派
-//! [`crate::mcp_serve:run_server`]（stdio ndjson JSON-RPC，协议与装配见
+//! [`crate::mcp_serve::run_server`]（stdio ndjson JSON-RPC，协议与装配见
 //! 该模块头文档）。
 
 use std::path::Path;

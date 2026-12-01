@@ -6,12 +6,12 @@
 //!
 //! - **集群任务真相源**：`SqliteTaskStore` 以 nemesis-types 的
 //!   `Task`/`TaskStatus` 为载体落 runs 表，语义与
-//!   `nemesis-cluster::task_manager:InMemoryTaskStore` 逐条对齐
+//!   `nemesis-cluster::task_manager::InMemoryTaskStore` 逐条对齐
 //!   （错误文案、completed_at 盖章规则、条件更新先到先得）；
 //!   `TaskStore` trait 的适配 impl 住在 trait 所有方 nemesis-cluster
 //!   （orphan rule），本 crate 只暴露固有方法。
 //! - **审批台账**：`SqliteApprovalJournal` 实现
-//!   `nemesis_types::approval_journal:ApprovalJournal`——pending 落库
+//!   `nemesis_types::approval_journal::ApprovalJournal`——pending 落库
 //!   幂等、裁决条件更新幂等（重启后未裁决审批可补裁且只生效一次）。
 //! - **交付账本**：deliveries 表（幂等键 UNIQUE； 泛化——拒绝
 //!   语义 `reject_delivery`（rejected 终态带原因留痕）+ run 维/近期查询

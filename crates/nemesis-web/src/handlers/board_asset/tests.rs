@@ -276,3 +276,49 @@ async fn token_signed_for_other_ref_rejected() {
     let (status, _, _) = request(&fx.state, "two.txt", &query).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+/// 回归锁：并发闸 permit 必须活到流式结束。此前 permit 绑在 handler 栈帧，
+/// 而 axum body 是惰性流（handler 返回后才 poll）→ permit 早于流式释放，
+/// 「失控拉取循环排队自然限速」的宣称未兑现。修 = OwnedSemaphorePermit 经
+/// permit_guarded_stream 绑进流生命周期。断言：流活着 permit 被占住，流尽
+/// permit 释放，字节照常 round-trip。
+#[tokio::test]
+async fn concurrency_permit_held_for_stream_lifetime() {
+    use futures::StreamExt as _;
+    let dir = std::env::temp_dir().join(format!(
+        "nemesis-web-asset-perm-{}-{}",
+        std::process::id(),
+        ASSET_TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("blob.bin");
+    std::fs::write(&path, b"0123456789").expect("write");
+    let file = tokio::fs::File::open(&path).await.expect("open");
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = sem.clone().acquire_owned().await.expect("permit");
+    // unfold 内含 async block（非 Unpin）——栈上 pin 后再迭代。
+    let mut stream = std::pin::pin!(permit_guarded_stream(
+        tokio_util::io::ReaderStream::new(file),
+        permit
+    ));
+
+    assert_eq!(
+        sem.available_permits(),
+        0,
+        "permit must be held while the stream is alive"
+    );
+    let mut got = Vec::new();
+    while let Some(chunk) = stream.as_mut().next().await {
+        got.extend_from_slice(&chunk.expect("chunk"));
+    }
+    assert_eq!(
+        got, b"0123456789",
+        "bytes must round-trip through the guarded stream"
+    );
+    assert_eq!(
+        sem.available_permits(),
+        1,
+        "permit must be released when the stream ends"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -385,7 +385,7 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
 /// 无 `nemesis-utils` 形态（usage-store 关，IoT 裁剪）的同语义原子写：
 /// 同目录 pid+序数+纳秒临时名 create_new → 写+flush+sync → rename 覆盖
 /// → 失败清理临时文件——镜像权威 helper
-/// （`nemesis_utils::file:write_file_atomic`）的语义，仅在 utils 缺席的
+/// （`nemesis_utils::file::write_file_atomic`）的语义，仅在 utils 缺席的
 /// 构建参与编译。
 #[cfg(not(feature = "usage-store"))]
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {

@@ -133,7 +133,7 @@ pub unsafe extern "C" fn nv_verify_target(path: *const c_char, out: *mut NvOutco
     0
 }
 
-/// 验证调用方进程的 exe（`std::env:current_exe()`）。
+/// 验证调用方进程的 exe（`std::env::current_exe()`）。
 ///
 /// # Safety
 /// - `out` 必须指向可写的 `NvOutcome` 内存，或为 null（返回 -1，不解引用）。

@@ -179,7 +179,7 @@ impl DataStore {
     /// 专用，不会与常规请求 trace_id 碰撞。
     ///
     /// usage-store 关：no-op stub（返回 `false` = 未落账，与
-    /// [`Self:insert_request_log`] 的空账本语义一致）。
+    /// [`Self::insert_request_log`] 的空账本语义一致）。
     #[cfg(not(feature = "usage-store"))]
     pub fn insert_request_log_dedup(&self, _log: &RequestLog) -> Result<bool, String> {
         Ok(false)

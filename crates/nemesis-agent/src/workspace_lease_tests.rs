@@ -2,7 +2,7 @@
 //!
 //! 覆盖：同工作区双持有者争用（宽限超时诚实拒绝，文案含持有者名）、
 //! 释放后可再获取 + sidecar 生命周期、probe 输出形态（含陈旧记录注记）、
-//! **真·跨进程死进程释放**（重调自身测试二进制：子进程 `std::process:exit`
+//! **真·跨进程死进程释放**（重调自身测试二进制：子进程 `std::process::exit`
 //! 跳过 Drop，锁只由 OS 在进程死亡时释放——正是 的核心承诺）、
 //! register_shared_tools 包装接线（占锁时写类工具被拒；开关关 = 裸工具
 //! 直跑）。
@@ -135,7 +135,7 @@ async fn probe_reports_hold_state_and_stale_sidecar() {
 }
 
 /// 子进程辅助（父测试用当前测试二进制重调 + `--exact` 过滤到本用例）：
-/// 获取租约 → 写就绪文件 → `std::process:exit(0)`。exit 不跑 Drop——
+/// 获取租约 → 写就绪文件 → `std::process::exit(0)`。exit 不跑 Drop——
 /// 锁只能由 OS 在进程死亡时释放（本用例作为常规测试跑时环境变量缺席，
 /// 直接空转通过）。
 #[tokio::test]
@@ -151,7 +151,7 @@ async fn ws9_lease_child_holder() {
 }
 
 /// 核心：死进程的文件锁由 OS 自动释放——子进程持锁后
-/// `std::process:exit(0)`（跳过 Drop），父进程观察到锁已释放、sidecar
+/// `std::process::exit(0)`（跳过 Drop），父进程观察到锁已释放、sidecar
 /// 残留（probe 诚实标注「陈旧」）、随后可立即获取。
 #[tokio::test]
 async fn lease_dead_process_releases_os_lock() {

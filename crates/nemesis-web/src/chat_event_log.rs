@@ -1,6 +1,6 @@
 //! （devtool-upgrade）— per-session WS chat 帧环形缓冲。
 //!
-//! 与 [`crate::events:EventHub`]（SSE 全局事件流）平行：WS chat 推送帧
+//! 与 [`crate::events::EventHub`]（SSE 全局事件流）平行：WS chat 推送帧
 //!（`message.chat.receive`）按 session 记录并盖**会话内单调 seq**，
 //! `chat.sync {session_id, after_seq}` 断线补拉（useWebSocket 重连点调用）。
 //!

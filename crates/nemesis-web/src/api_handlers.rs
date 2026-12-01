@@ -999,7 +999,7 @@ fn sanitize_value(value: &mut serde_json::Value) {
 ///
 /// 实现已下沉 nemesis-utils 单一真相源（nemesis-channels
 /// websocket 升级闸需跨 crate 消费同一恒时比较； XOR 折叠形态不变）。
-/// 此处 re-export 保持 `crate::api_handlers:verify_token` 路径兼容。
+/// 此处 re-export 保持 `crate::api_handlers::verify_token` 路径兼容。
 pub use nemesis_utils::verify::verify_token;
 
 /// Write a JSON response body from a serializable value.

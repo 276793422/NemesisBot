@@ -10,7 +10,7 @@ use super::llm::{failed_node_result, resolve_runtime_string};
 /// Placeholder executor for `tool` nodes on engines without a tool bridge.
 ///
 /// The real executor is [`RealToolNodeExecutor`] — it dispatches to a shared
-/// [`nemesis_tools::registry:ToolRegistry`] and is wired by
+/// [`nemesis_tools::registry::ToolRegistry`] and is wired by
 /// `WorkflowEngine::new_integrated*` (gateway side). Engines built with
 /// `WorkflowEngine::new()` (CLI bare engine) have no registry, so this
 /// placeholder answers instead.

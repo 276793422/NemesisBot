@@ -1,13 +1,13 @@
 //! 自建 agent 常驻 LLM loop 生命周期管理器（2026-10-18 三方复评）。
 //!
 //! 职责：按 agents 表记录（kind=selfbuilt）惰性构建并常驻 [`AgentLoop`]——
-//! 与项目 loop（`crate::projects:manager::ProjectLoopManager`）完全同构的
-//! 装配链（统一工厂 [`crate::agent_factory:build_agent_loop_from_spec`]，
+//! 与项目 loop（`crate::projects::manager::ProjectLoopManager`）完全同构的
+//! 装配链（统一工厂 [`crate::agent_factory::build_agent_loop_from_spec`]，
 //! 安全 8 层/estop/围栏/discipline 全生效——agent 会话不是安全旁路），差异
-//! 收敛在 [`crate::agent_factory:AgentLoopSpec::from_record`] 的记录映射。
+//! 收敛在 [`crate::agent_factory::AgentLoopSpec::from_record`] 的记录映射。
 //!
 //! 消息面：**不走 bus 订阅**（v1 WSAPI-only——`agents.send` 经
-//! [`nemesis_web::handlers:agents::AgentsBridge:send_to_agent`] 直接注入
+//! [`nemesis_web::handlers::agents::AgentsBridge::send_to_agent`] 直接注入
 //! 本 manager 的 per-loop mpsc，镜像项目调度 `route_one` 的转发目标形态）。
 //! loop 出站走 `shared.agent_outbound_tx` → bus → web 通道 → 发起方 WS 连接
 //! （chat_id 寻址），与主/项目会话的回包链同源。
@@ -41,7 +41,7 @@ struct AgentLoopHandle {
 }
 
 /// 自建 agent 常驻 loop 的生命周期管理（gateway 装配期创建一个实例，挂在
-/// [`crate::agents:AgentManager`] 的槽上；teardown `stop_all`）。
+/// [`crate::agents::AgentManager`] 的槽上；teardown `stop_all`）。
 pub struct AgentLoopManager {
     shared: Arc<SharedResources>,
     store: SqliteAgentsStore,

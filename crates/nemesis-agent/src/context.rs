@@ -354,7 +354,7 @@ impl PromptProfile {
 ///
 /// 归属说明（动态注入迁移）：画像段 + 档位段原挂
 /// `ContextBuilder`（build 时冻结、仅 classic 路径），现由
-/// `loop::messages:build_messages_inner` 的 merged snapshot 每轮重渲染
+/// `loop::messages::build_messages_inner` 的 merged snapshot 每轮重渲染
 /// ——tier 热切（`check_config_reload`）与画像 sweep 学习即时生效，且
 /// classic/pro 双体系统一覆盖。段文本经此处自由函数字节保留迁移。
 pub fn prompt_profile_section(profile: PromptProfile) -> String {

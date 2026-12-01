@@ -49,7 +49,7 @@ impl std::fmt::Display for ReadyError {
 /// - `aliveness`：存活断言，`Some(why)` = 子进程已死，立即
 ///   [`ReadyError::ChildDied`]（`why` 是退出码/信号现场字符串）。
 ///
-/// 时序基线用 `tokio::time:Instant`（测试 `start_paused` 虚拟时钟下可确定性跑）。
+/// 时序基线用 `tokio::time::Instant`（测试 `start_paused` 虚拟时钟下可确定性跑）。
 pub async fn wait_for_ready<T, P, PF, A, AF>(
     poll_interval: Duration,
     deadline: Duration,
