@@ -351,6 +351,13 @@ async fn handler_no_provider_emits_error_event() {
     .await;
     assert!(body.contains("event: error"), "{body}");
     assert!(body.contains("No streaming provider configured"), "{body}");
+    // BUG-20261201-133：provider 缺失臂同样 done 收口（estop 臂同款流终态
+    // 契约——此前裸 return 无 done，EOF-无-[DONE] 会被 OpenAI 惯例客户端
+    // 当断流重试）。
+    assert!(
+        body.contains("event: done"),
+        "error 后必须 done 收口: {body}"
+    );
 }
 
 #[tokio::test]
@@ -423,8 +430,13 @@ async fn handler_provider_http_error_emits_error_event() {
 
     assert!(body.contains("event: error"), "{body}");
     assert!(body.contains("\"error\""), "{body}");
-    // 错误后必须终止，不能再吐 chunk/done。
+    // 错误后必须终止，不能再吐 chunk（done 收口保留——BUG-20261201-133
+    // 流终态契约：error + done 双事件收尾，与 estop 臂同款）。
     assert!(!body.contains("event: chunk"), "{body}");
+    assert!(
+        body.contains("event: done"),
+        "error 后必须 done 收口: {body}"
+    );
 }
 
 #[tokio::test]

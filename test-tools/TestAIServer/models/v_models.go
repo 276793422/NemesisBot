@@ -298,13 +298,19 @@ func (m *TestAI93) Delay() time.Duration { return 0 }
 // single web_fetch tool call to {base}/slow?secs=8 — an 8s tool round that
 // keeps the session busy so the e2e harness can send a follow-up mid-turn.
 // What the model reports afterwards reveals WHERE the follow-up landed:
-//   - last message role=tool (turn 1 finishing, no steer injected)
-//       → "B5_TURN1_DONE"
-//   - last message role=user containing "STEER_INJECT" (the steer message
-//     was injected as the newest user message right before this LLM call —
-//     the tool boundary) → "B5_STEER_WITNESSED"
-//   - last message role=user containing "QUEUE_TURN2" (a whole NEW turn
-//     started with the queued message) → "B5_QUEUED_TURN2_OK"
+//   - nearest non-system message from the tail is role=tool (turn 1
+//     finishing, no steer injected) → "B5_TURN1_DONE"
+//   - nearest non-system message is role=user containing "STEER_INJECT"
+//     (the steer message was injected as the newest user message right
+//     before this LLM call — the tool boundary) → "B5_STEER_WITNESSED"
+//   - nearest non-system message is role=user containing "QUEUE_TURN2"
+//     (a whole NEW turn started with the queued message) → "B5_QUEUED_TURN2_OK"
+//
+// Tail-skipping transient system messages (steer-phase contract, grace
+// nudge, time snapshot): production appends a per-round system contract
+// AFTER the injected steer user message (插话专轮语义包 2026-11-21), so a
+// strict last-message role check can no longer see the steer turn — the
+// probe walks back over trailing system messages before judging.
 //
 // The authoritative assertions live in the Rust e2e (WS receipts + request
 // log); this marker stream only drives the conversation.
@@ -315,6 +321,9 @@ func NewTestAI92() *TestAI92 { return &TestAI92{} }
 func (m *TestAI92) Name() string { return "testai-9.2" }
 
 func (m *TestAI92) Process(messages []Message) string {
+	for len(messages) > 0 && messages[len(messages)-1].Role == "system" {
+		messages = messages[:len(messages)-1]
+	}
 	if len(messages) == 0 {
 		return ""
 	}

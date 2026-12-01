@@ -160,6 +160,19 @@ pub struct MergedInsights {
 
 /// The reflector analyzes a batch of collected experiences and produces
 /// reflection reports.
+// Clone（BUG-20261201-128）：forge 清理周期把清扫臂挪进 spawn_blocking，
+// 需要 owned 值过 'static 闭包。手写 impl——parking_lot::RwLock 不实现
+// Clone，锁内 Option<Arc> 读锁 clone 后装新锁（加性，无行为变化）。
+impl Clone for Reflector {
+    fn clone(&self) -> Self {
+        Self {
+            cluster_enabled: self.cluster_enabled,
+            reflections_dir: self.reflections_dir.clone(),
+            llm_caller: parking_lot::RwLock::new(self.llm_caller.read().clone()),
+        }
+    }
+}
+
 pub struct Reflector {
     /// Whether cluster sharing is enabled (Stage 4).
     cluster_enabled: bool,
@@ -1024,7 +1037,11 @@ impl Reflector {
                     && let Ok(modified) = metadata.modified()
                 {
                     let modified_time: chrono::DateTime<chrono::Local> = modified.into();
-                    if modified_time < cutoff && std::fs::remove_file(&path).is_ok() {
+                    // BUG-20261201-128 横扫同族：裸 remove 换 fsutil 清理类
+                    // 变体（瞬时句柄退避重试吸收，耗尽内部 warn）；静默跳过
+                    // 语义不变（is_ok → bool），残留交下一轮清理周期。
+                    if modified_time < cutoff && nemesis_utils::fsutil::remove_file_resilient(&path)
+                    {
                         deleted += 1;
                         tracing::debug!(
                             path = %path.display(),
@@ -1112,8 +1129,11 @@ impl Reflector {
                     && let Ok(modified) = metadata.modified()
                 {
                     let modified_time: chrono::DateTime<chrono::Local> = modified.into();
+                    // BUG-20261201-128 横扫同族：retry 变体吸收瞬时句柄，
+                    // 真实失败（readonly 等）重试耗尽后才进 errors 上抛——
+                    // 健康系统不再因 AV 瞬时持有报假错。
                     if modified_time < cutoff
-                        && let Err(e) = std::fs::remove_file(&path)
+                        && let Err(e) = nemesis_utils::fsutil::remove_file_retry(&path)
                     {
                         errors.push(format!("failed to delete {}: {}", path.display(), e));
                     }

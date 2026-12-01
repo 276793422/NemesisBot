@@ -2421,7 +2421,8 @@ async fn vm_drive_tool(
 
 /// 会话路由版 vm_drive_tool：`session_id` 在场时 chat.send 带 `data.session_id`
 ///（后端派生 session_key 经 resolve_session_loop 路由到项目 loop——L6++ 单一
-/// 裁决点），None = 主 loop（VM-ON-1/2 的旧行为）。
+/// 裁决点），None = 主 loop（进程档宿主链路——VM-OFF-1 off-state 面用；
+/// VM 车辆 2026-11-29 改项目会话，VM 档驱动一律走 Some）。
 async fn vm_drive_tool_in_session(
     stream: &mut WsStream,
     session_id: Option<&str>,
@@ -2638,14 +2639,171 @@ fn spawn_mini_auth_server(port: u16) -> std::sync::Arc<std::sync::atomic::Atomic
 }
 
 /// VM 档 UAT 样板上下文（VM-EVICT/VM-BROWSER/VM-SYNC 三测试共用）：onboard →
-/// 资产暂存 → 端口 → executor.vm → 双模型 → gateway 拉起 → 探针三闸 → MAIN
-/// 发现 + 切 vm 档。失败分支就地 kill gateway，`Err` 通道携带终局
-/// TestResult（fail 或诚实 SKIP）——调用方 `match { Ok(c) => c, Err(r) => return r }`。
+/// 资产暂存 → 端口 → executor.vm → 双模型 → gateway 拉起 → 探针三闸 →
+/// 项目车辆（agent 记录发现 + 切 vm 档 + 项目会话）。失败分支就地 kill
+/// gateway，`Err` 通道携带终局 TestResult（fail 或诚实 SKIP）——调用方
+/// `match { Ok(c) => c, Err(r) => return r }`。
 struct VmOnCtx {
     ws: TestWorkspace,
     gw: GatewayProcess,
     stream: WsStream,
     agent_id: String,
+    /// 项目会话 id（vm_drive_tool_in_session 车道——VM 车辆 2026-11-29
+    /// 改项目会话：main 实体退役，主对话无 agents 记录无 VM 档）。
+    session_id: String,
+}
+
+/// VM 试验车辆（main 实体退役后的唯一车辆 = 项目会话）：宿主项目目录
+/// → projects.create（loop 立即起 + agents 记录**运行期即时物化**——
+/// spawn_project 同步走 per-entry sync_project_agents，无需重启）→
+/// project 记录发现（断言默认 process 档）→ 切 vm 档 → sessions.create。
+/// 返回（agent_id, session_id）。
+async fn vm_project_vehicle(
+    test_name: &'static str,
+    stream: &mut WsStream,
+    gw: &mut GatewayProcess,
+) -> std::result::Result<(String, String), TestResult> {
+    // ① 宿主项目目录（TEMP + nanos 防撞；canonicalize 消解 8.3 短名组件
+    //    + 剥 verbatim 前缀——VM-SYNC-1 同款，注册表存常规长名）。
+    let proj_dir = std::env::temp_dir().join(format!(
+        "nb-uat-vm-vehicle-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    if let Err(e) = std::fs::create_dir_all(&proj_dir) {
+        let _ = gw.kill().await;
+        return Err(fail(test_name, format!("项目目录创建失败: {e}")));
+    }
+    let proj_dir = {
+        let canon = std::fs::canonicalize(&proj_dir).unwrap_or(proj_dir.clone());
+        let s = canon.to_string_lossy().to_string();
+        std::path::PathBuf::from(s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s))
+    };
+    // ② projects.create。
+    let created = match ws_api_request(
+        stream,
+        "projects",
+        "create",
+        json!({ "name": "vm-vehicle", "path": proj_dir.to_string_lossy() }),
+        15,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = gw.kill().await;
+            return Err(fail(test_name, format!("projects.create 失败: {e}")));
+        }
+    };
+    let project_id = created
+        .pointer("/project/id")
+        .and_then(|i| i.as_str())
+        .unwrap_or("")
+        .to_string();
+    if project_id.is_empty() {
+        let _ = gw.kill().await;
+        return Err(fail(
+            test_name,
+            format!("projects.create 无 project.id: {created}"),
+        ));
+    }
+    // ③ 项目 agent 记录发现（默认档 process）+ 切 vm 档。
+    let agents = match ws_api_request(stream, "agents", "list", json!({}), 10).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = gw.kill().await;
+            return Err(fail(test_name, format!("agents.list 失败: {e}")));
+        }
+    };
+    let rec = agents
+        .pointer("/agents")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|a| {
+                    a.get("kind").and_then(|k| k.as_str()) == Some("project")
+                        && a.get("project_id").and_then(|p| p.as_str()) == Some(project_id.as_str())
+                })
+                .cloned()
+        });
+    let rec = match rec {
+        Some(a) => a,
+        None => {
+            let _ = gw.kill().await;
+            return Err(fail(
+                test_name,
+                format!(
+                    "agents.list 无 project 记录（projects.create 未即时物化镜像？）: {agents}"
+                ),
+            ));
+        }
+    };
+    if rec.get("runtime_backend").and_then(|b| b.as_str()) != Some("process") {
+        let _ = gw.kill().await;
+        return Err(fail(
+            test_name,
+            format!("项目 agent 默认档 ≠ process: {rec}"),
+        ));
+    }
+    let agent_id = rec
+        .get("agent_id")
+        .and_then(|i| i.as_str())
+        .unwrap_or("")
+        .to_string();
+    let upd = match ws_api_request(
+        stream,
+        "agents",
+        "update",
+        json!({ "agent_id": agent_id, "runtime_backend": "vm" }),
+        10,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = gw.kill().await;
+            return Err(fail(test_name, format!("agents.update→vm 失败: {e}")));
+        }
+    };
+    if upd
+        .pointer("/agent/runtime_backend")
+        .and_then(|b| b.as_str())
+        != Some("vm")
+    {
+        let _ = gw.kill().await;
+        return Err(fail(test_name, format!("切档未回读 vm: {upd}")));
+    }
+    // ④ 项目会话（vm_drive_tool_in_session 车道）。
+    let sess = match ws_api_request(
+        stream,
+        "sessions",
+        "create",
+        json!({ "project_id": project_id }),
+        10,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = gw.kill().await;
+            return Err(fail(test_name, format!("sessions.create 失败: {e}")));
+        }
+    };
+    let session_id = sess
+        .get("session_id")
+        .and_then(|i| i.as_str())
+        .unwrap_or("")
+        .to_string();
+    if session_id.is_empty() {
+        let _ = gw.kill().await;
+        return Err(fail(
+            test_name,
+            format!("sessions.create 无 session_id: {sess}"),
+        ));
+    }
+    Ok((agent_id, session_id))
 }
 
 async fn vm_on_boilerplate(
@@ -2755,66 +2913,18 @@ async fn vm_on_boilerplate(
             format!("executor.vm.enabled=true 未被回读: {ov}"),
         ));
     }
-    // MAIN 实体发现（agent_id = uuid，按 kind 查）+ 切 vm 档（偏好变更，
-    // 不启机——首次 VM exec 才吃冷启）。
-    let agents = match ws_api_request(&mut stream, "agents", "list", json!({}), 10).await {
+    // VM 试验车辆 = 项目会话（main 实体退役 2026-11-29：主对话无 agents
+    // 记录、无 VM 档；项目 agent 是 VM 档设计车辆，exec_root=项目目录）。
+    let (agent_id, session_id) = match vm_project_vehicle(test_name, &mut stream, &mut gw).await {
         Ok(v) => v,
-        Err(e) => {
-            let _ = gw.kill().await;
-            return Err(fail(test_name, format!("agents.list 失败: {e}")));
-        }
+        Err(r) => return Err(r),
     };
-    let main_agent = agents
-        .pointer("/agents")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| {
-            arr.iter()
-                .find(|a| a.get("kind").and_then(|k| k.as_str()) == Some("main"))
-                .cloned()
-        });
-    let main_agent = match main_agent {
-        Some(a) => a,
-        None => {
-            let _ = gw.kill().await;
-            return Err(fail(
-                test_name,
-                format!("agents.list 无 main 实体: {agents}"),
-            ));
-        }
-    };
-    let agent_id = main_agent
-        .get("agent_id")
-        .and_then(|i| i.as_str())
-        .unwrap_or("")
-        .to_string();
-    let upd = match ws_api_request(
-        &mut stream,
-        "agents",
-        "update",
-        json!({ "agent_id": agent_id, "runtime_backend": "vm" }),
-        10,
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = gw.kill().await;
-            return Err(fail(test_name, format!("agents.update→vm 失败: {e}")));
-        }
-    };
-    if upd
-        .pointer("/agent/runtime_backend")
-        .and_then(|b| b.as_str())
-        != Some("vm")
-    {
-        let _ = gw.kill().await;
-        return Err(fail(test_name, format!("切档未回读 vm: {upd}")));
-    }
     Ok(VmOnCtx {
         ws,
         gw,
         stream,
         agent_id,
+        session_id,
     })
 }
 
@@ -12539,12 +12649,48 @@ async fn main() {
                 return fail("U5", format!("UI 图像子单未完成: {e}"));
             }
             // 3. 字节同源：B 工作区产物 vs A 端取回资产。
-            let b_png = ws_b
+            // B 端产物按会话资产区契约取（2026-11-12 起 generate_image 落
+            // worker 会话 home：agents/cluster/<id>/home/images/...，publish
+            // 相对路径同锚会话 home 优先）。手写 read_dir glob（本 crate 无
+            // glob 依赖）：恰一匹配，多/零匹配都诚实报错并列出现场。
+            let b_home_cluster = ws_b
                 .home()
                 .join("workspace")
-                .join("images")
-                .join("board_uat")
-                .join("ui.png");
+                .join("agents")
+                .join("cluster");
+            let mut b_hits: Vec<std::path::PathBuf> = Vec::new();
+            let mut b_scan = 0usize;
+            if let Ok(rd) = std::fs::read_dir(&b_home_cluster) {
+                for ent in rd.flatten() {
+                    b_scan += 1;
+                    let cand = ent
+                        .path()
+                        .join("home")
+                        .join("images")
+                        .join("board_uat")
+                        .join("ui.png");
+                    if cand.is_file() {
+                        b_hits.push(cand);
+                    }
+                }
+            }
+            if b_hits.len() != 1 {
+                return fail(
+                    "U5",
+                    format!(
+                        "B 产物应恰在 1 个 worker 会话 home 下 \
+                         (agents/cluster/*/home/images/board_uat/ui.png)，\
+                         实际命中 {} 个 / 扫描 {} 个会话目录 / 现场 {:?}",
+                        b_hits.len(),
+                        b_scan,
+                        b_hits
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                    ),
+                );
+            }
+            let b_png = b_hits.remove(0);
             let a_png = ws_a
                 .home()
                 .join("workspace")
@@ -14876,7 +15022,8 @@ async fn main() {
     // ---- VM-ON-1：VM 档全链（探针护栏，环境不满足诚实 SKIP）----
     // 资产 junction 暂存 → executor 配置预写（承载层 + VM 总开关双开）→
     // overview 探针三闸（无 vm feature / 无 hypervisor → SKIP；enabled
-    // 未回读 true → FAIL）→ MAIN 切 vm 档 → 8.5 驱动 exec `uname -s`（首
+    // 未回读 true → FAIL）→ 项目车辆切 vm 档（main 实体退役后 VM 车辆 =
+    // 项目会话）→ 8.5 驱动 exec `uname -s`（首
     // 调用吃掉冷启 + guest 就绪等待墙钟）→ 实例 running 断言 → 睡眠线护栏
     //（WHPX 无睡眠线 = 跳过 sleep/wake 腿，step-3 已定谳）→ 二次 exec（唤
     // 醒线或保活线）→ 切回 process 档 exec → 清扫后零 QEMU。
@@ -14968,61 +15115,18 @@ async fn main() {
             let _ = on_gw.kill().await;
             return fail("VM-ON-1", format!("executor.vm.enabled=true 未被回读: {ov}"));
         }
-        // ③ MAIN 实体发现（agent_id = uuid，按 kind 查）+ 切 vm 档。
-        let agents = match ws_api_request(&mut stream, "agents", "list", json!({}), 10).await {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = on_gw.kill().await;
-                return fail("VM-ON-1", format!("agents.list 失败: {e}"));
-            }
-        };
-        let main_agent = agents
-            .pointer("/agents")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|a| a.get("kind").and_then(|k| k.as_str()) == Some("main"))
-                    .cloned()
-            });
-        let main_agent = match main_agent {
-            Some(a) => a,
-            None => {
-                let _ = on_gw.kill().await;
-                return fail("VM-ON-1", format!("agents.list 无 main 实体: {agents}"));
-            }
-        };
-        let agent_id = main_agent
-            .get("agent_id")
-            .and_then(|i| i.as_str())
-            .unwrap_or("")
-            .to_string();
-        if main_agent.get("runtime_backend").and_then(|b| b.as_str()) != Some("process") {
-            let _ = on_gw.kill().await;
-            return fail("VM-ON-1", format!("MAIN 默认档 ≠ process: {main_agent}"));
-        }
-        let upd = match ws_api_request(
-            &mut stream,
-            "agents",
-            "update",
-            json!({ "agent_id": agent_id, "runtime_backend": "vm" }),
-            10,
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = on_gw.kill().await;
-                return fail("VM-ON-1", format!("agents.update→vm 失败: {e}"));
-            }
-        };
-        if upd.pointer("/agent/runtime_backend").and_then(|b| b.as_str()) != Some("vm") {
-            let _ = on_gw.kill().await;
-            return fail("VM-ON-1", format!("切档未回读 vm: {upd}"));
-        }
+        // ③ VM 车辆 = 项目会话（main 实体退役；运行期 projects.create
+        //    即时物化记录，无需重启）+ 切 vm 档（默认档 process 断言在内）。
+        let (agent_id, session_id) =
+            match vm_project_vehicle("VM-ON-1", &mut stream, &mut on_gw).await {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
         // ④ 首次 VM exec：吃掉冷启 + guest 就绪等待墙钟（预算内 = 成功，
         //    result 断言 Linux；超时 = fail 带现场）。
-        let (finished, _) = match vm_drive_tool(
+        let (finished, _) = match vm_drive_tool_in_session(
             &mut stream,
+            Some(&session_id),
             "exec",
             json!({"command": "uname -s"}),
             660,
@@ -15115,8 +15219,9 @@ async fn main() {
         }
         // ⑦ 二次 exec：唤醒线（快照 RAM 保留）或保活线（实例未停）都应
         //    直接出 Linux，不再吃冷启墙钟。
-        let (finished2, _) = match vm_drive_tool(
+        let (finished2, _) = match vm_drive_tool_in_session(
             &mut stream,
+            Some(&session_id),
             "exec",
             json!({"command": "uname -s"}),
             420,
@@ -15146,8 +15251,9 @@ async fn main() {
             let _ = on_gw.kill().await;
             return fail("VM-ON-1", format!("agents.update→process 失败: {e}"));
         }
-        let (finished3, _) = match vm_drive_tool(
+        let (finished3, _) = match vm_drive_tool_in_session(
             &mut stream,
+            Some(&session_id),
             "exec",
             json!({"command": "echo PROC_BACK_OK"}),
             180,
@@ -15308,46 +15414,16 @@ async fn main() {
             let _ = p_gw.kill().await;
             return fail("VM-ON-2", format!("executor.vm.enabled=true 未被回读: {ov}"));
         }
-        // MAIN 实体发现 + 切 vm 档。
-        let agents = match ws_api_request(&mut stream, "agents", "list", json!({}), 10).await {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = p_gw.kill().await;
-                return fail("VM-ON-2", format!("agents.list 失败: {e}"));
-            }
-        };
-        let main_agent = agents
-            .pointer("/agents")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|a| a.get("kind").and_then(|k| k.as_str()) == Some("main"))
-                    .cloned()
-            });
-        let Some(main_agent) = main_agent else {
-            let _ = p_gw.kill().await;
-            return fail("VM-ON-2", format!("agents.list 无 main 实体: {agents}"));
-        };
-        let agent_id = main_agent
-            .get("agent_id")
-            .and_then(|i| i.as_str())
-            .unwrap_or("")
-            .to_string();
-        if let Err(e) = ws_api_request(
-            &mut stream,
-            "agents",
-            "update",
-            json!({ "agent_id": agent_id, "runtime_backend": "vm" }),
-            10,
-        )
-        .await
-        {
-            let _ = p_gw.kill().await;
-            return fail("VM-ON-2", format!("agents.update→vm 失败: {e}"));
-        }
+        // VM 车辆 = 项目会话（main 实体退役；运行期即时物化，无需重启）。
+        let (agent_id, session_id) =
+            match vm_project_vehicle("VM-ON-2", &mut stream, &mut p_gw).await {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
         // ① marker 落 VM 内非共享子树（/var/tmp 磁盘持久），当场回读。
-        let (finished, _) = match vm_drive_tool(
+        let (finished, _) = match vm_drive_tool_in_session(
             &mut stream,
+            Some(&session_id),
             "exec",
             json!({"command": "echo PERSIST_OK > /var/tmp/vm-persist.txt && cat /var/tmp/vm-persist.txt"}),
             660,
@@ -15434,8 +15510,8 @@ async fn main() {
             let _ = p_gw2.kill().await;
             return fail("VM-ON-2", format!("启动 sweep 未清孤儿（残留 {n} 个 qemu-system）"));
         }
-        // ⑤ 持久重挂（G3 门 2）：gateway-2 同 workspace，MAIN 档仍是 vm
-        //    （taskstore 持久）→ exec cat 直达冷重启链路：registry 冷记录
+        // ⑤ 持久重挂（G3 门 2）：gateway-2 同 workspace，项目 agent 档仍是
+        //    vm（taskstore 持久）→ exec cat 直达冷重启链路：registry 冷记录
         //    → ensure_running 冷启重挂同 overlay → guest 重新就绪 → 文件在。
         let mut stream2 = match ws_connect_retry(P2_WEB_B).await {
             Ok(s) => s,
@@ -15444,8 +15520,9 @@ async fn main() {
                 return fail("VM-ON-2", format!("gateway-2 WS 连接失败: {e}"));
             }
         };
-        let (finished2, _) = match vm_drive_tool(
+        let (finished2, _) = match vm_drive_tool_in_session(
             &mut stream2,
+            Some(&session_id),
             "exec",
             json!({"command": "cat /var/tmp/vm-persist.txt"}),
             420,
@@ -15506,22 +15583,23 @@ async fn main() {
 
     // ---- VM-EVICT-1：VM 实例逐出真机端（P5-R3；探针护栏同前）----
     // 逐出面 = `vm.instance.kill`（QEMU 退出 + overlay/registry 保留，下次
-    // 冷启同盘）。**不走 agents.remove**——本测试的 agent 是 main（对话组
-    // 身份投影，remove 面硬拒「不可删除」），身份投影契约本身也是断言项：
-    // kill 后 agents.list 仍必须有 main 记录。remove→evict→记录删除链由
-    // agents/tests.rs 单测钉住（可移除 agent 面）；本测试补真 QEMU 端：
-    // exec 冷启（实例在场）→ instance.kill → 轮询 qemu→0 → 盘上产物保留
-    // 断言（registry instance.json + overlay——停机≠删盘）。
+    // 冷启同盘）。kill ≠ 删记录契约本身也是断言项：kill 后 agents.list
+    // 仍必须有本 agent 记录（车辆=项目 agent——main 实体退役 2026-11-29，
+    // 可移除 agent 面的 remove→evict→记录删除链由 agents/tests.rs 单测
+    // 钉住）；本测试补真 QEMU 端：exec 冷启（实例在场）→ instance.kill →
+    // 轮询 qemu→0 → 盘上产物保留断言（registry instance.json + overlay
+    // ——停机≠删盘）。
     all_results.push(
-    run_test("VM-EVICT-1: 逐出真机端（VM exec 起实例→vm.instance.kill→QEMU 收敛→盘上产物保留→main 身份投影保留）", || async {
+    run_test("VM-EVICT-1: 逐出真机端（VM exec 起实例→vm.instance.kill→QEMU 收敛→盘上产物保留→agent 记录保留）", || async {
         let ctx = match vm_on_boilerplate("VM-EVICT-1", &gateway_bin, 37314, 18802).await {
             Ok(c) => c,
             Err(r) => return r,
         };
-        let VmOnCtx { ws, mut gw, mut stream, agent_id } = ctx;
+        let VmOnCtx { ws, mut gw, mut stream, agent_id, session_id } = ctx;
         // ① 首驱 exec：吃掉冷启，实例 running。
-        let (finished, _) = match vm_drive_tool(
+        let (finished, _) = match vm_drive_tool_in_session(
             &mut stream,
+            Some(&session_id),
             "exec",
             json!({"command": "echo EVICT_READY && uname -s"}),
             660,
@@ -15582,8 +15660,8 @@ async fn main() {
                 ),
             );
         }
-        // ⑤ 身份投影契约：main agent 是对话组身份投影，kill 只停实例不删
-        //    记录——agents.list 仍必须有 main 记录。
+        // ⑤ kill ≠ 删记录契约：instance.kill 只停实例不动实体——agents.list
+        //    仍必须有本 agent 记录（项目车辆）。
         let agents = match ws_api_request(&mut stream, "agents", "list", json!({}), 10).await {
             Ok(v) => v,
             Err(e) => {
@@ -15602,7 +15680,7 @@ async fn main() {
             let _ = gw.kill().await;
             return fail(
                 "VM-EVICT-1",
-                format!("instance.kill 后 main 记录消失（身份投影契约破坏）: {agents}"),
+                format!("instance.kill 后 agent 记录消失（kill≠删记录契约破坏）: {agents}"),
             );
         }
         gw.kill().await;
@@ -15614,7 +15692,7 @@ async fn main() {
         }
         pass(
             "VM-EVICT-1",
-            "逐出真机端通过（VM exec 起实例 → vm.instance.kill → QEMU 收敛到零 → registry+overlay 保留 → main 身份投影保留 → 零残留）",
+            "逐出真机端通过（VM exec 起实例 → vm.instance.kill → QEMU 收敛到零 → registry+overlay 保留 → agent 记录保留 → 零残留）",
         )
     })
     .await,
@@ -15637,10 +15715,11 @@ async fn main() {
         let mini_shutdown = spawn_mini_auth_server(MINI_PORT);
         let result = async {
             let ctx = vm_on_boilerplate("VM-BROWSER-1", &gateway_bin, 37315, 18803).await?;
-            let VmOnCtx { ws, mut gw, mut stream, agent_id } = ctx;
+            let VmOnCtx { ws, mut gw, mut stream, agent_id, session_id } = ctx;
             // ① chromium 探测（首驱 exec 顺带吃掉冷启）。
-            let (probe, _) = match vm_drive_tool(
+            let (probe, _) = match vm_drive_tool_in_session(
                 &mut stream,
+                Some(&session_id),
                 "exec",
                 json!({"command": "command -v chromium"}),
                 660,
@@ -15667,8 +15746,9 @@ async fn main() {
             }
             let base_url = format!("http://10.0.2.2:{MINI_PORT}");
             // ② navigate /login → extract LOGIN_OK。
-            let (fin, _) = match vm_drive_tool(
+            let (fin, _) = match vm_drive_tool_in_session(
                 &mut stream,
+                Some(&session_id),
                 "browser",
                 json!({"action": "navigate", "url": format!("{base_url}/login")}),
                 180,
@@ -15679,8 +15759,9 @@ async fn main() {
                 Err(e) => {
                     // 失败现场自带（e2e 失败信息必须自带现场）：agent-spawned
                     // chromium 的 stderr 尾行 + 9222 监听/CDP 探测 + 进程数。
-                    let diag = match vm_drive_tool(
+                    let diag = match vm_drive_tool_in_session(
                         &mut stream,
+                        Some(&session_id),
                         "exec",
                         json!({"command": "tail -8 /tmp/nemesis-chromium.log 2>/dev/null; ss -tln 2>/dev/null | grep 9222 || echo NO9222; curl -s -m 2 -o /dev/null -w 'CDP_HTTP:%{http_code}\\n' http://127.0.0.1:9222/json/version; echo chromium_procs=$(ps aux | grep -v grep | grep -c chromium)"}),
                         90,
@@ -15706,8 +15787,9 @@ async fn main() {
                 gw.kill().await;
                 return Err(fail("VM-BROWSER-1", format!("navigate /login 断言失败: {e}")));
             }
-            let (fin, _) = match vm_drive_tool(
+            let (fin, _) = match vm_drive_tool_in_session(
                 &mut stream,
+                Some(&session_id),
                 "browser",
                 json!({"action": "extract_text"}),
                 120,
@@ -15725,8 +15807,9 @@ async fn main() {
                 return Err(fail("VM-BROWSER-1", format!("LOGIN_OK 断言失败: {e}")));
             }
             // ③ navigate /whoami → extract USER=alice（cookie 往返）。
-            let (fin, _) = match vm_drive_tool(
+            let (fin, _) = match vm_drive_tool_in_session(
                 &mut stream,
+                Some(&session_id),
                 "browser",
                 json!({"action": "navigate", "url": format!("{base_url}/whoami")}),
                 120,
@@ -15739,8 +15822,9 @@ async fn main() {
                     return Err(fail("VM-BROWSER-1", format!("browser navigate /whoami 失败: {e}")));
                 }
             };
-            let (fin2, _) = match vm_drive_tool(
+            let (fin2, _) = match vm_drive_tool_in_session(
                 &mut stream,
+                Some(&session_id),
                 "browser",
                 json!({"action": "extract_text"}),
                 120,
@@ -15761,8 +15845,9 @@ async fn main() {
                 ));
             }
             // ④ screenshot 落 uploads（guest 侧盘点佐证）。
-            let (fin, _) = match vm_drive_tool(
+            let (fin, _) = match vm_drive_tool_in_session(
                 &mut stream,
+                Some(&session_id),
                 "browser",
                 json!({"action": "screenshot", "path": "uploads/uat-browser.png"}),
                 120,
@@ -15775,8 +15860,9 @@ async fn main() {
                     return Err(fail("VM-BROWSER-1", format!("browser screenshot 失败: {e}")));
                 }
             };
-            let (fin_ls, _) = match vm_drive_tool(
+            let (fin_ls, _) = match vm_drive_tool_in_session(
                 &mut stream,
+                Some(&session_id),
                 "exec",
                 json!({"command": "test -s /workspace/uploads/uat-browser.png && echo SHOT_OK"}),
                 120,
@@ -15849,9 +15935,11 @@ async fn main() {
                 }
             };
             // ⑦ 冷启重挂同 overlay → chromium 重读 .browser-profile →
-            //    whoami 仍 USER=alice（磁盘持久真证明）。
-            let (fin, _) = match vm_drive_tool(
+            //    whoami 仍 USER=alice（磁盘持久真证明）。会话跨 gateway
+            //    重启（session store 落盘），chat.send 仍路由项目 loop。
+            let (fin, _) = match vm_drive_tool_in_session(
                 &mut stream2,
+                Some(&session_id),
                 "browser",
                 json!({"action": "navigate", "url": format!("{base_url}/whoami")}),
                 420,
@@ -15864,8 +15952,9 @@ async fn main() {
                     return Err(fail("VM-BROWSER-1", format!("冷启后 navigate /whoami 失败: {e}")));
                 }
             };
-            let (fin2, _) = match vm_drive_tool(
+            let (fin2, _) = match vm_drive_tool_in_session(
                 &mut stream2,
+                Some(&session_id),
                 "browser",
                 json!({"action": "extract_text"}),
                 120,
@@ -16240,7 +16329,8 @@ async fn main() {
     // selfbuilt（两阶段创建返回即 active）→ 种 home/memory 文件 →
     // agents.migrate 到 Node-B：真 transfer 分块通道 + 真 commit RPC +
     // 真 vault 双端（空凭据直通）全链路。断言：A 记录消失、墓碑与
-    // staging 清扫、D9 源端 home 物理保留；B 记录 active + name/tier
+    // staging 清扫、源端 home/memory 物理清除（2026-11-30 统一口径：
+    // 迁移成功终局源端副本不留）；B 记录 active + name/tier
     // 保留 + exec_root 重派生到 B 工作区（home_node 字段不进 web 投影，
     // exec_root 与 B 工作区派生路径字符串全等作等价证明）+ home/memory
     // 逐字节落位 + landing 清空。
@@ -16264,9 +16354,14 @@ async fn main() {
             if agent_id.is_empty() {
                 return fail("T-MIG-1", format!("agents.create 无 agent_id: {created}"));
             }
-            // 种迁移载荷（逐字节核验基准）：<ws>/agents/<id>/home + <ws>/memory/agents/<id>。
+            // 种迁移载荷（逐字节核验基准）：实体 home 走 typed 收口位
+            // <ws>/agents/agent/<id>/home（2026-11-30 实体收口，旧扁平位
+            // 只剩会话存量语义——手拼扁平路径种载荷=打包位无内容，transfer
+            // 空目录过不了分块，B 端 commit「迁移载荷未到场」确定性红，
+            // BUG-20261201-147）；memory 命名空间未收口仍走
+            // <ws>/memory/agents/<id>。路径一律 nemesis-path 真相源函数。
             let a_ws = ws_a.home().join("workspace");
-            let a_home = a_ws.join("agents").join(&agent_id).join("home");
+            let a_home = nemesis_path::resolve_agent_home_in_workspace(&a_ws, &agent_id);
             std::fs::create_dir_all(a_home.join("sub")).ok();
             if let Err(e) = std::fs::write(a_home.join("notes.md"), "TMIG1-HOME-MARKER\n") {
                 return fail("T-MIG-1", format!("种 home 文件失败: {e}"));
@@ -16300,7 +16395,11 @@ async fn main() {
                 );
             }
 
-            // A 端：记录已删 + 墓碑/staging 清扫 + D9 源端 home 物理保留。
+            // A 端：记录已删 + 墓碑/staging 清扫 + 源端 home/memory 物理清除
+            // （2026-11-30 实体目录生命周期统一口径：迁移成功终局源端副本
+            // 不留——copy_into 注释承诺的语义；copy-not-rename 的真保护面
+            // = 回滚分支源端资产原样保留，由 nemesisbot 单测
+            // sweep_reactivate_branch_keeps_source_entities 钉死）。
             match ws_api_request(&mut wsa, "agents", "get", json!({ "agent_id": agent_id }), 10).await {
                 Err(e) => {
                     if !e.to_string().contains("不存在") {
@@ -16315,8 +16414,22 @@ async fn main() {
             if a_ws.join("cluster").join("migrate_out").join(&agent_id).exists() {
                 return fail("T-MIG-1", "A 端迁移 staging 未清扫");
             }
-            if !a_home.join("notes.md").is_file() {
-                return fail("T-MIG-1", "A 端源 home 被搬走（D9 copy-not-rename 语义破坏）");
+            if a_home.join("notes.md").is_file() || a_home.exists() {
+                return fail(
+                    "T-MIG-1",
+                    format!(
+                        "A 端源 home 未清除（迁移成功终局应物理清除，B 端已落位）: {}",
+                        a_home.display()
+                    ),
+                );
+            }
+            if a_ws
+                .join("memory")
+                .join("agents")
+                .join(&agent_id)
+                .exists()
+            {
+                return fail("T-MIG-1", "A 端源 memory 未清除（迁移成功终局应物理清除）");
             }
 
             // B 端：记录 active + 路径重派生 + 文件逐字节落位。
@@ -16342,12 +16455,12 @@ async fn main() {
             if info.get("name").and_then(|v| v.as_str()) != Some("T-MIG1 迁移工") {
                 return fail("T-MIG-1", format!("B 端记录 name 丢失: {info}"));
             }
-            let b_home = ws_b
-                .home()
-                .join("workspace")
-                .join("agents")
-                .join(&agent_id)
-                .join("home");
+            // B 端落位 = rewrite_record_for_target 的真相源派生位（同
+            // typed 收口位；exec_root 断言同锚）。
+            let b_home = nemesis_path::resolve_agent_home_in_workspace(
+                &ws_b.home().join("workspace"),
+                &agent_id,
+            );
             if info.get("exec_root").and_then(|v| v.as_str()) != Some(b_home.to_string_lossy().as_ref())
             {
                 return fail("T-MIG-1", format!("B 端 exec_root 未重派生到 B 工作区: {info}"));
@@ -16387,48 +16500,34 @@ async fn main() {
             }
             pass(
                 "T-MIG-1",
-                "跨节点迁移正流通过：A 记录删+墓碑/staging 清扫+源端 home 保留；B active+exec_root 重派生+home/memory 逐字节落位+landing 清",
+                "跨节点迁移正流通过：A 记录删+墓碑/staging 清扫+源端 home/memory 物理清除；B active+exec_root 重派生+home/memory 逐字节落位+landing 清",
             )
         })
         .await,
     );
 
     // T-MIG-2: 迁移拒绝面（全在 A 端，零副作用——各臂后记录不动且状态恒
-    // active）。①main 不可迁（D1）；②VM 档不可迁（D3）；③未知目标节点
-    // fail-closed（is_peer_online 闸——未知与真离线共用同一拒绝路径，真离
-    // 线 kill 场景不单列，诚实边界注记）；④迁移到本节点拒绝。
+    // active）。①不存在 agent 诚实报错（main 实体退役 2026-11-29，无
+    // main 记录可迁；D1「仅 selfbuilt 可迁」规则由②钉住）；②VM 档不可迁
+    // （D3）；③未知目标节点 fail-closed（is_peer_online 闸——未知与真离
+    // 线共用同一拒绝路径，真离线 kill 场景不单列，诚实边界注记）；④迁移
+    // 到本节点拒绝。
     all_results.push(
-        run_test("T-MIG-2: 迁移拒绝面（main/VM 档/未知目标/本节点 四臂零副作用）", || async {
+        run_test("T-MIG-2: 迁移拒绝面（不存在 agent/VM 档/未知目标/本节点 四臂零副作用）", || async {
             let mut wsa = match ws_connect_gateway(NODES[0].web_port).await {
                 Ok(s) => s,
                 Err(e) => return fail("T-MIG-2", format!("WS connect to A failed: {e}")),
             };
 
-            // 臂①：main agent 不可迁移。
-            let list = match ws_api_request(&mut wsa, "agents", "list", json!({}), 10).await {
-                Ok(v) => v,
-                Err(e) => return fail("T-MIG-2", format!("agents.list failed: {e}")),
-            };
-            let main_id = list["agents"]
-                .as_array()
-                .and_then(|a| {
-                    a.iter()
-                        .find(|x| x.get("kind").and_then(|v| v.as_str()) == Some("main"))
-                })
-                .and_then(|x| x.get("agent_id").and_then(|v| v.as_str()))
-                .unwrap_or("")
-                .to_string();
-            if main_id.is_empty() {
-                return fail("T-MIG-2", format!("agents.list 无 main 形态: {list}"));
-            }
+            // 臂①：不存在 agent 诚实报错（不建半途实体）。
             let err = match ws_api_request(&mut wsa, "agents", "migrate",
-                json!({ "agent_id": main_id, "target_node": "Node-B" }), 15).await
+                json!({ "agent_id": "no-such-agent-0000", "target_node": "Node-B" }), 15).await
             {
                 Err(e) => e,
-                Ok(v) => return fail("T-MIG-2", format!("main 迁移应拒绝: {v}")),
+                Ok(v) => return fail("T-MIG-2", format!("不存在 agent 迁移应拒绝: {v}")),
             };
-            if !err.to_string().contains("不可迁移") {
-                return fail("T-MIG-2", format!("main 拒绝文案异常: {err}"));
+            if !err.to_string().contains("不存在") {
+                return fail("T-MIG-2", format!("不存在 agent 拒绝文案异常: {err}"));
             }
 
             // 臂②：VM 档自建 agent 不可迁移（D3），断言后 remove 清理。
@@ -16516,7 +16615,7 @@ async fn main() {
             }
             pass(
                 "T-MIG-2",
-                "迁移拒绝面通过：main/VM 档/未知目标（fail-closed）/本节点 四臂全拒且记录零副作用",
+                "迁移拒绝面通过：不存在 agent/VM 档/未知目标（fail-closed）/本节点 四臂全拒且记录零副作用",
             )
         })
         .await,

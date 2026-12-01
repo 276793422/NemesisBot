@@ -648,6 +648,17 @@ impl ModelsHandler {
             if !stream.is_empty() {
                 entry["stream"] = serde_json::Value::String(stream);
             }
+            // vision 钉死键（BUG-20261201-139 入口补齐）：data.vision 在场时
+            // 归一条件写入——Some("yes"/"no") 落盘规范形、Ok(None)（缺省/
+            // auto/空串/null）不写键 = 走解析链（探针/名字/默认放行）；非法
+            // 值 loud 拒绝（与 stream 同形）。归一走统一定义
+            // normalize_vision_pin_write（与 update_field / CLI set-vision 同源）。
+            let vision = nemesis_types::capability::normalize_vision_pin_write(
+                data.get("vision").unwrap_or(&serde_json::Value::Null),
+            )?;
+            if let Some(pin) = vision {
+                entry["vision"] = serde_json::Value::String(pin);
+            }
 
             // parity: auto-fill context_window / max_output_tokens from the
             // models.dev catalog cache on an exact-key hit (silent no-op without
@@ -1392,6 +1403,21 @@ impl ModelsHandler {
                     serde_json::Value::String(normalized)
                 }
             }
+            "vision" => {
+                // vision 钉死键写入（BUG-20261201-139 入口补齐）：此前读取/
+                // 投影链完整但全仓零结构化写入口（add 白名单静默丢、此处
+                // loud 拒、CLI 无 flag），唯一途径 = 手编 config.json。归一走
+                // 统一定义 normalize_vision_pin_write（与 CLI set-vision /
+                // 读取侧 parse_vision_pin 同源）；"auto"/空串/null = 清除
+                // （Null 哨兵移键）；非法值 loud 拒绝。vision 是每轮 config
+                // mtime 重读族（tier 同族），构造期不消费——不进下方热切臂，
+                // 无需 set_default/restart 即生效。
+                let normalized_pin = nemesis_types::capability::normalize_vision_pin_write(value)?;
+                match normalized_pin {
+                    Some(pin) => serde_json::Value::String(pin),
+                    None => serde_json::Value::Null,
+                }
+            }
             "proxy" => {
                 // 代理设置页：空串 = 清除（直连）；非空做前缀校验——白名单
                 // 单一真相源 = nemesis_config::proxy_file::PROXY_PREFIXES
@@ -1430,7 +1456,7 @@ impl ModelsHandler {
             }
             _ => {
                 return Err(format!(
-                    "unknown field '{field}'. Supported: model_tier | reasoning_effort | model_size_b | real_name | context_window | compact_context_tokens | protocol | proxy | stream | api_base"
+                    "unknown field '{field}'. Supported: model_tier | reasoning_effort | model_size_b | real_name | context_window | compact_context_tokens | protocol | proxy | stream | api_base | vision"
                 ));
             }
         };

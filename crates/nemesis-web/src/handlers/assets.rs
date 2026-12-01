@@ -189,16 +189,8 @@ pub fn build_inventory(
         .filter(|r| r.get("running").and_then(|v| v.as_bool()).unwrap_or(false))
         .count();
 
-    // 会话数（session_logs jsonl 文件数——目录缺席 = 0，诚实缺省）。
-    let sessions_count =
-        std::fs::read_dir(PathBuf::from(workspace).join("logs").join("session_logs"))
-            .map(|entries| {
-                entries
-                    .filter_map(|e| e.ok())
-                    .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
-                    .count()
-            })
-            .unwrap_or(0);
+    // 会话数（v3 双根聚合，段函数单点 [`count_sessions`]）。
+    let sessions_count = count_sessions(workspace);
 
     // memory 统计（feature 门控；复用 memory handler 的 stats 投影）。
     // config_dir 与 memory.rs WSAPI 主路径同源（nemesis_path::
@@ -256,6 +248,33 @@ pub fn build_inventory(
         "memory": memory,
         "wsapi": wsapi,
     })
+}
+
+/// 会话数段函数（v3 双根聚合单一实现）：平面 jsonl + 树内 chat_log。
+/// 同 stem 双残留（定形后平面旧文件仍在）时树内是读面真相——平面条目
+/// 剔除，与 history_search / forge 画像采集同口径（`anchored_tree_chat_
+/// logs_in_workspace` 锚驱动枚举只认 meta 齐全 + chat_log 已物化的会话；
+/// 其余平面文件 = 存量/legacy 记录面，照常计入）。目录缺席 = 0，诚实缺省。
+fn count_sessions(workspace: &str) -> usize {
+    let ws_root = PathBuf::from(workspace);
+    let tree_logs = nemesis_path::anchored_tree_chat_logs_in_workspace(&ws_root);
+    let tree_stems: std::collections::HashSet<&str> =
+        tree_logs.iter().map(|(_, s)| s.as_str()).collect();
+    let flat_sessions = std::fs::read_dir(ws_root.join("logs").join("session_logs"))
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    let p = e.path();
+                    p.extension().is_some_and(|x| x == "jsonl")
+                        && p.file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_none_or(|stem| !tree_stems.contains(stem))
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    flat_sessions + tree_logs.len()
 }
 
 /// skills 段：目录扫描 ∪ lockfile 记账合并。read_dir 结果显式排序

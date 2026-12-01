@@ -1170,6 +1170,32 @@ impl nemesis_web::handlers::projects::ProjectsBridge for ProjectLoopManager {
         })
     }
 
+    /// 新④（v3 批次 5）：项目名下全部会话键——`projects.remove` 显式
+    /// `delete_sessions` 的枚举面。直接全扫 sidecar meta 的 `project_id`
+    /// 烧入字段（真相源；不依赖内存索引——索引在 stop/摘除后即失真，
+    /// 而本枚举发生在摘除前，真相源口径让两序都稳）。损坏/半写文件静默
+    /// 跳过（lenient，同 [`Self::reload_owner_index`]）。排序去重：
+    /// read_dir 顺序是平台实现细节，删除顺序确定性让失败现场可复现。
+    fn sessions_of(&self, project_id: &str) -> Vec<String> {
+        let dir = nemesis_path::resolve_session_logs_dir_in_workspace(&self.main_workspace);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new(); // 目录不存在 = 零会话
+        };
+        let mut keys: Vec<String> = entries
+            .flatten()
+            .filter_map(|ent| {
+                let name = ent.file_name().to_str()?.to_string();
+                let stem = name.strip_suffix(".meta.json")?.to_string();
+                let data = std::fs::read_to_string(ent.path()).ok()?;
+                let v = serde_json::from_str::<serde_json::Value>(&data).ok()?;
+                (v.get("project_id")?.as_str()? == project_id).then(|| session_key_from_stem(&stem))
+            })
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
     fn rename(
         &self,
         project_id: &str,

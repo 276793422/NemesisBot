@@ -3,7 +3,7 @@
 //! 最后动作失败 = 失败形态（registry_url 插件自带兜底链）；最后动作成功 =
 //! 宿主快照（members_sink 同拍写入，成功语义未变）。
 
-use super::{RegistrySyncStatus, effective_rendezvous_state};
+use super::{RegistrySyncStatus, effective_rendezvous_state, expand_plugin_error};
 use crate::roaming::rendezvous::RendezvousClientState;
 
 fn host_state(ok: bool, sync_ms: u64, members: usize, err: &str) -> RendezvousClientState {
@@ -329,4 +329,77 @@ fn net_observation_wire_key_is_qad_v4() {
         "udp_v4 键不是契约键——不得被读成 qad_v4（静默 false，防线在两侧序列化测试）"
     );
     assert_eq!(n2.observed_v4, None);
+}
+
+// ---------------------------------------------------------------------------
+// expand_plugin_error 键名契约钉死（BUG-20261201-141 回归锁）：插件真相源
+// `err_json` 发射 `err_code`/`err_msg`，桥展开必须读同一对键（此前读
+// `code`/`error` 键名错位——真实插件错误全部退化成「无错误详情」）。
+// 文案精确镜像 loader `call_roaming`（改文案两边同步）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn expand_reads_plugin_err_code_err_msg_keys() {
+    // 真实插件形态（err_json 唯一发射形态）。
+    let v = serde_json::json!({
+        "ok": false,
+        "err_code": "identity_mismatch",
+        "err_msg": "iroh_id 不在信任簿",
+    });
+    assert_eq!(
+        expand_plugin_error("roaming_dial", &v),
+        Some("roaming_dial: [identity_mismatch] iroh_id 不在信任簿".to_string())
+    );
+    // loader 同款：ok:false 但 `code`/`error` 键（旧错位形态）不得被读取。
+    let wrong = serde_json::json!({"ok": false, "code": "x", "error": "y"});
+    assert_eq!(
+        expand_plugin_error("roaming_dial", &wrong),
+        Some("roaming_dial: [unknown] ".to_string()),
+        "code/error 键不是契约键——不得被读成 err_code/err_msg（镜像 loader 缺省 unknown/空串）"
+    );
+}
+
+#[test]
+fn expand_defaults_mirror_loader() {
+    // 缺 err_code → "unknown"；缺 err_msg → 空串（loader unwrap_or 同款）。
+    let no_code = serde_json::json!({"ok": false, "err_msg": "boom"});
+    assert_eq!(
+        expand_plugin_error("roaming_endpoint_start", &no_code),
+        Some("roaming_endpoint_start: [unknown] boom".to_string())
+    );
+    let no_msg = serde_json::json!({"ok": false, "err_code": "token_missing"});
+    assert_eq!(
+        expand_plugin_error("roaming_endpoint_start", &no_msg),
+        Some("roaming_endpoint_start: [token_missing] ".to_string())
+    );
+    let bare = serde_json::json!({"ok": false});
+    assert_eq!(
+        expand_plugin_error("roaming_status", &bare),
+        Some("roaming_status: [unknown] ".to_string())
+    );
+}
+
+#[test]
+fn expand_none_for_success_and_non_object() {
+    // ok:true / 无 ok 键 / 非对象值 → None（走正常响应解析，不误判失败）。
+    assert_eq!(
+        expand_plugin_error(
+            "roaming_status",
+            &serde_json::json!({"ok": true, "running": true})
+        ),
+        None
+    );
+    assert_eq!(
+        expand_plugin_error("roaming_status", &serde_json::json!({"running": true})),
+        None
+    );
+    assert_eq!(
+        expand_plugin_error("roaming_status", &serde_json::json!("plain text")),
+        None
+    );
+    // ok 键非布尔（如字符串 "false"）≠ 失败——loader as_bool 同语义。
+    assert_eq!(
+        expand_plugin_error("roaming_status", &serde_json::json!({"ok": "false"})),
+        None
+    );
 }

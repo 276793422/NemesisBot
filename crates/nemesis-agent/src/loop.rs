@@ -281,6 +281,23 @@ pub(crate) struct MemoryState {
     /// by the factory (`set_memory_inject`). Tuple so both values travel
     /// together on the one setter. Default (false, 3) = feature off.
     pub(crate) memory_inject_cfg: parking_lot::RwLock<(bool, usize)>,
+    /// v3 批次 4（①）：注入通道的会话域解析器——`session_key → 生效
+    /// manager`（Some=该会话私有域/项目域；None=回落固定臂
+    /// `memory_inject_manager`）。与 memory 工具的
+    /// `with_session_domain_resolver` 同源同语义（解析单一真相源 =
+    /// `session_home::resolve_session_memory_domain`，装配侧闭包注入）。
+    /// None（缺省）= 全部会话走固定臂（装配未升级前的行为零变化）。
+    /// prefetch 侧不缓存（域 manager 缓存在装配闭包/executor
+    /// domain_cache 侧做，loop 槽保持纯路由）。
+    #[cfg(feature = "memory")]
+    pub(crate) memory_inject_domain_resolver: parking_lot::RwLock<
+        Option<
+            Arc<dyn Fn(&str) -> Option<Arc<nemesis_memory::manager::MemoryManager>> + Send + Sync>,
+        >,
+    >,
+    #[cfg(not(feature = "memory"))]
+    #[allow(dead_code)] // placeholder when memory feature is off
+    pub(crate) memory_inject_domain_resolver: parking_lot::RwLock<Option<()>>,
     /// per-tool description embedding cache (tool name →
     /// (description bytes, vector)) for semantic doc folding. Entries
     /// re-embed only when a tool's description text changes, so after the
@@ -733,6 +750,15 @@ pub struct AgentLoop {
     final_judge_policy: parking_lot::RwLock<std::sync::Arc<dyn policy::FinalJudgePolicy>>,
     validation_policy: parking_lot::RwLock<std::sync::Arc<dyn policy::ValidationPolicy>>,
     title_callback: parking_lot::RwLock<Option<std::sync::Arc<dyn policy::TitleCallback>>>,
+    /// （审计链源序闸，roadmap risk 3 回归修复 2026-11-28）：并行批
+    /// batch_id → 1-permit FIFO 闸。批内各调用的安全段（limits/管线
+    /// /guardian/凭据闸——审计链落账所在）经此闸按模型源序串行通过，
+    /// 审计链事件顺序恢复 = 模型源序；真实执行（慢速并发段）在闸外。
+    /// 注册/摘除在 [`precompute_parallel_batch`]，消费在 dispatch
+    /// impl（`batch_gate_slot`）。非并行批（batch_id=None）不触表。
+    batch_pipeline_gates: parking_lot::Mutex<
+        std::collections::HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>,
+    >,
     /// typed checks 块捕获槽表：会话键 → 记录
     /// 槽。集群 worker 任务 run 前后 begin/take（`checks_capture` 模块文档
     /// 以此为语义依据）；并发任务按 session_key 精确归属互不串账。空表 =
@@ -1126,6 +1152,7 @@ impl AgentLoop {
                 #[cfg(not(feature = "memory"))]
                 memory_inject_manager: parking_lot::RwLock::new(None),
                 memory_inject_cfg: parking_lot::RwLock::new((false, 3)),
+                memory_inject_domain_resolver: parking_lot::RwLock::new(None),
                 #[cfg_attr(not(feature = "memory"), allow(dead_code))]
                 tool_vec_cache: parking_lot::RwLock::new(std::collections::HashMap::new()),
             },
@@ -1151,6 +1178,7 @@ impl AgentLoop {
             )),
             title_callback: parking_lot::RwLock::new(None),
             checks_capture: parking_lot::RwLock::new(HashMap::new()),
+            batch_pipeline_gates: parking_lot::Mutex::new(std::collections::HashMap::new()),
             tier_override: parking_lot::RwLock::new(None),
             prompt_system: parking_lot::RwLock::new(crate::prompt::PromptSystem::Classic),
             pricing_store: parking_lot::RwLock::new(None),

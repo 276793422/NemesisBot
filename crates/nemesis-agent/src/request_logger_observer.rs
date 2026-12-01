@@ -14,7 +14,7 @@ use tracing::warn;
 
 use crate::request_logger::{
     FinalResponseInfo, LLMRequestInfo, LLMResponseInfo, LocalOperationInfo, LoggingConfig,
-    OperationInfo, RequestLogger, UserRequestInfo,
+    OperationInfo, RequestLogger, UserRequestInfo, resolve_log_path,
 };
 
 /// Conversation event types emitted during the agent loop.
@@ -125,6 +125,29 @@ struct ConversationState {
     last_request_time: Option<chrono::DateTime<Local>>,
 }
 
+/// v3 批次 3（B6）：会话内轮目录尾缀规则——压缩杂务 `_aux`、归因子代理
+/// `_subagent`；其余 `None`（默认时间戳方案，目录名与常规轮同形，
+/// dashboard 解析器直接兼容）。pub：集群 observer（B 端 worker）复用同一规则。
+pub fn in_session_tag(sender_id: &str) -> Option<&'static str> {
+    match sender_id {
+        "summarizer" => Some("aux"),
+        "subagent" => Some("subagent"),
+        _ => None,
+    }
+}
+
+/// v3 批次 3（B6）：`_no_session` 安全网目录尾缀——压缩杂务仍标 `_aux`；
+/// 其余按会话键消毒段命名（workflow 节点 / legacy / 未绑定键各归其位，
+/// 来源一眼可辨）。`sanitize_path_segment` 出口恒非空（空输入映射 `_`），
+/// 消毒段天然可直接作目录段。pub：集群 observer（B 端 worker）复用同一规则。
+pub fn no_session_tag(session_key: &str, sender_id: &str) -> Option<String> {
+    if sender_id == "summarizer" {
+        Some("aux".to_string())
+    } else {
+        Some(nemesis_utils::sanitize::sanitize_path_segment(session_key))
+    }
+}
+
 /// Observer adapter that creates a new RequestLogger per conversation
 /// and dispatches events to it.
 pub struct RequestLoggerObserver {
@@ -185,18 +208,26 @@ impl RequestLoggerObserver {
         timestamp: chrono::DateTime<Local>,
         data: &ConversationStartData,
     ) {
-        // 压缩/摘要杂务调用（sender_id="summarizer"，compact.rs
-        // emit_observer_events_around_llm 发出的 observer 事件）此前照常落成
-        // `{timestamp}_{rand}` 对话目录——消息与回复皆空、时长秒级，看着像
-        // 「bot 在跟谁说话」（BUG-3 4 个空 summarizer 目录
-        // 混进对话档案）。识别该身份改落 `{秒.微秒}_{rand}_aux` 尾缀目录
-        // （杂务隔离一眼可辨，时间戳段与常规目录同形可进 dashboard 时间线；
-        // 内容照常记录不丢证据）。
-        let logger = if data.sender_id == "summarizer" {
-            RequestLogger::new_with_session_suffix(self.config.clone(), &self.workspace, "aux")
-        } else {
-            RequestLogger::new(self.config.clone(), &self.workspace)
+        // v3 批次 3（B6，2026-11-28）：报文路由单点——按事件 session_key
+        // 解析会话目录。键可解析（有 home）→ `<home>/llm/` 轮目录（目录
+        // 命名沿用现有格式：默认 `{秒.微秒}_{rand}`，杂务 `_aux` / 归因
+        // 子代理 `_subagent` 尾缀）；不可解析（未绑定 / 不分配档 / legacy）
+        // → `logs/request_logs/_no_session/{秒.微秒}_{rand}_{tag}/` 安全网
+        // （tag = 会话键消毒段，来源一眼可辨）。解析走读侧
+        // （`resolve_llm_log_dir`）零副作用——观察路径不许为归因键铸 home。
+        if !self.config.enabled {
+            return;
+        }
+        let resolved = crate::session_home::resolve_llm_log_dir(&self.workspace, &data.session_key);
+        let (base_dir, tag) = match resolved {
+            Some(llm_dir) => (llm_dir, in_session_tag(&data.sender_id).map(str::to_string)),
+            None => (
+                resolve_log_path(&self.config.log_dir, &self.workspace).join("_no_session"),
+                no_session_tag(&data.session_key, &data.sender_id),
+            ),
         };
+        let logger =
+            RequestLogger::new_with_base_and_suffix(self.config.clone(), base_dir, tag.as_deref());
         if !logger.is_enabled() {
             return;
         }

@@ -1,5 +1,5 @@
-//! AgentManager 行为用例：两阶段创建 / main 幂等 seed / sweep 收敛 /
-//! 项目镜像 / 删除守卫。全部走 tempdir 真文件 + 内存可开的 tasks.db。
+//! AgentManager 行为用例：两阶段创建 / main 实体退役迁移 / sweep 收敛 /
+//! 项目镜像 / 删除。全部走 tempdir 真文件 + 内存可开的 tasks.db。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -367,24 +367,74 @@ async fn remove_evicts_resident_executor_and_deletes_record() {
 }
 
 #[tokio::test]
-async fn main_agent_seed_is_idempotent_across_manager_instances() {
+async fn retire_main_entities_cleans_legacy_rows_and_empty_dirs() {
     let dir = tempfile::tempdir().unwrap();
     let ws = dir.path().join("workspace");
     std::fs::create_dir_all(&ws).unwrap();
-    // 两个 manager 实例（模拟两次 boot）共享同一 db。
     let db = TaskDb::open(&nemesis_path::resolve_tasks_db_path_in_workspace(&ws)).unwrap();
-    let m1 = AgentManager::from_db(ws.clone(), Arc::clone(&db));
-    let m2 = AgentManager::from_db(ws.clone(), Arc::clone(&db));
-    let first = m1.ensure_main_agent().unwrap();
-    let second = m2.ensure_main_agent().unwrap();
-    assert_eq!(first.agent_id, second.agent_id, "main 身份必须跨 boot 稳定");
-    assert_eq!(first.kind, agent_kind::MAIN);
-    // main 记忆 = workspace 记忆（namespace 留空，行为零变化）。
-    assert_eq!(first.memory_namespace, "");
-    assert_eq!(first.exec_root, ws.to_string_lossy().to_string());
-    // main 不可删。
-    assert!(m2.remove(&first.agent_id).await.is_err());
-    assert!(m2.get(&first.agent_id).unwrap().is_some());
+    let mgr = AgentManager::from_db(ws.clone(), db);
+    // 独立连接直写 store 种历史形态 main 记录（旧 seed 版本产物形态），
+    // 空目录按旧 seed 语义物化。
+    let seed_db = TaskDb::open(&nemesis_path::resolve_tasks_db_path_in_workspace(&ws)).unwrap();
+    let raw = nemesis_taskstore::SqliteAgentsStore::from_db(seed_db);
+    let agent_id = uuid::Uuid::new_v4().simple().to_string();
+    let mut record =
+        nemesis_taskstore::AgentRecord::new_provisioning(&agent_id, "main", agent_kind::MAIN);
+    record.exec_root = ws.to_string_lossy().to_string();
+    record.home_path = super::home_path_str(&ws, &agent_id);
+    raw.upsert(&record).unwrap();
+    raw.transition_status(&agent_id, agent_status::PROVISIONING, agent_status::ACTIVE)
+        .unwrap();
+    super::materialize_home(&ws, &agent_id).unwrap();
+    let home = resolve_agent_home_in_workspace(&ws, &agent_id);
+    let shell = home.parent().unwrap().to_path_buf();
+    let memory = nemesis_path::resolve_agent_memory_dir_in_workspace(&ws, &agent_id);
+    assert!(
+        home.is_dir() && shell.is_dir() && memory.is_dir(),
+        "前置：空目录已物化"
+    );
+
+    // 退役：行删 + 空目录回收（home 内层 + agents/<id> 外壳 + memory）。
+    assert_eq!(mgr.retire_main_entities().unwrap(), 1);
+    assert!(mgr.get(&agent_id).unwrap().is_none(), "main 行必须已删");
+    assert!(!home.exists(), "空 home 必须回收");
+    assert!(!shell.exists(), "agents/<id> 外壳必须一并回收");
+    assert!(!memory.exists(), "空 memory 目录必须回收");
+
+    // 幂等：无存量时二次退役 = 0 条零操作。
+    assert_eq!(mgr.retire_main_entities().unwrap(), 0);
+
+    // 非空目录 = 有真实数据：行删、目录 WARN 保留（数据安全优先）。
+    let agent2 = uuid::Uuid::new_v4().simple().to_string();
+    let mut record2 =
+        nemesis_taskstore::AgentRecord::new_provisioning(&agent2, "main", agent_kind::MAIN);
+    record2.exec_root = ws.to_string_lossy().to_string();
+    record2.home_path = super::home_path_str(&ws, &agent2);
+    raw.upsert(&record2).unwrap();
+    super::materialize_home(&ws, &agent2).unwrap();
+    let home2 = resolve_agent_home_in_workspace(&ws, &agent2);
+    let shell2 = home2.parent().unwrap().to_path_buf();
+    std::fs::write(home2.join("user-data.txt"), "真实数据").unwrap();
+    assert_eq!(mgr.retire_main_entities().unwrap(), 1);
+    assert!(mgr.get(&agent2).unwrap().is_none(), "行必须删");
+    assert!(
+        home2.join("user-data.txt").is_file(),
+        "非空目录必须保留现场"
+    );
+    assert!(
+        shell2.is_dir(),
+        "home 非空时外壳连带保留（remove_dir 只吃空目录）"
+    );
+
+    // 历史 main 行可经 agents.remove 手动删（守卫随实体退役移除）。
+    let agent3 = uuid::Uuid::new_v4().simple().to_string();
+    let mut record3 =
+        nemesis_taskstore::AgentRecord::new_provisioning(&agent3, "main", agent_kind::MAIN);
+    record3.exec_root = ws.to_string_lossy().to_string();
+    record3.home_path = super::home_path_str(&ws, &agent3);
+    raw.upsert(&record3).unwrap();
+    mgr.remove(&agent3).await.unwrap();
+    assert!(mgr.get(&agent3).unwrap().is_none());
 }
 
 #[test]
@@ -422,10 +472,11 @@ fn sweep_marks_failed_when_home_unmaterializable() {
     let dir = tempfile::tempdir().unwrap();
     let mgr = setup(dir.path());
     let ws = dir.path().join("workspace");
-    // 制造「物化必败」：home 父位被一个同名文件占住（create_dir_all 必败）。
+    // 制造「物化必败」：home 外壳位 agents/agent/<id> 被同名文件占住
+    // （create_dir_all 必败；2026-11-30 实体段收口后的必败位）。
     let agent_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    std::fs::create_dir_all(ws.join("agents")).unwrap();
-    std::fs::write(ws.join("agents").join(agent_id), "not a dir").unwrap();
+    std::fs::create_dir_all(ws.join("agents").join("agent")).unwrap();
+    std::fs::write(ws.join("agents").join("agent").join(agent_id), "not a dir").unwrap();
     let db = TaskDb::open(&nemesis_path::resolve_tasks_db_path_in_workspace(&ws)).unwrap();
     let raw = nemesis_taskstore::SqliteAgentsStore::from_db(db);
     let mut rec =
@@ -466,19 +517,19 @@ fn project_mirror_sync_is_idempotent() {
 #[test]
 fn remove_project_mirror_targets_only_matching_project() {
     // projects.remove 联动契约：按 project_id 定向摘镜像（其余 kind 与
-    // 其他项目记录不动）；幂等（二次摘=0 条）；main/selfbuilt 不误伤。
+    // 其他项目记录不动）；幂等（二次摘=0 条）；selfbuilt 不误伤。
     let dir = tempfile::tempdir().unwrap();
     let mgr = setup(dir.path());
     let proj1 = dir.path().join("proj1");
     let proj2 = dir.path().join("proj2");
     std::fs::create_dir_all(&proj1).unwrap();
     std::fs::create_dir_all(&proj2).unwrap();
-    mgr.ensure_main_agent().unwrap();
     mgr.sync_project_agents(&[("p1".into(), "甲".into(), proj1)])
         .unwrap();
     mgr.sync_project_agents(&[("p2".into(), "乙".into(), proj2)])
         .unwrap();
     let own = mgr.create_agent(selfbuilt_params("self")).unwrap();
+    let own2 = mgr.create_agent(selfbuilt_params("self2")).unwrap();
 
     let removed = mgr.remove_project_mirror("p1").unwrap();
     assert_eq!(removed, 1, "恰好摘 p1 一条镜像");
@@ -493,11 +544,8 @@ fn remove_project_mirror_targets_only_matching_project() {
         "p2 镜像必须保留"
     );
     assert!(
-        left.iter().any(|r| r.kind == agent_kind::MAIN),
-        "main 不误伤"
-    );
-    assert!(
-        left.iter().any(|r| r.agent_id == own.agent_id),
+        left.iter().any(|r| r.agent_id == own.agent_id)
+            && left.iter().any(|r| r.agent_id == own2.agent_id),
         "selfbuilt 不误伤"
     );
 
@@ -510,28 +558,28 @@ fn remove_project_mirror_targets_only_matching_project() {
 }
 
 #[test]
-fn three_kinds_coexist_without_cross_talk() {
+fn project_and_selfbuilt_coexist_without_cross_talk() {
     let dir = tempfile::tempdir().unwrap();
     let mgr = setup(dir.path());
     let proj = dir.path().join("proj");
     std::fs::create_dir_all(&proj).unwrap();
-    let main = mgr.ensure_main_agent().unwrap();
     let proj_recs = mgr
         .sync_project_agents(&[("p1".into(), "prj".into(), proj)])
         .unwrap();
     let own = mgr.create_agent(selfbuilt_params("self")).unwrap();
     let all = mgr.list().unwrap();
-    assert_eq!(all.len(), 3, "三类组并存");
+    assert_eq!(all.len(), 2, "两类组并存");
     // 身份互异、kind 各就各位、命名空间互不串。
-    assert_ne!(main.agent_id, own.agent_id);
-    assert_eq!(main.kind, agent_kind::MAIN);
     assert_eq!(proj_recs.len(), 1);
+    let proj_rec = mgr.get(&proj_recs[0]).unwrap().unwrap();
+    assert_eq!(proj_rec.kind, agent_kind::PROJECT);
+    assert_ne!(proj_rec.agent_id, own.agent_id);
     assert_eq!(own.kind, agent_kind::SELFBUILT);
     let ns: Vec<&str> = all.iter().map(|r| r.memory_namespace.as_str()).collect();
     assert_eq!(
         ns.iter().filter(|n| n.is_empty()).count(),
-        2,
-        "main+project 共享域"
+        1,
+        "project 共享域"
     );
     assert!(
         ns.iter().any(|n| n.starts_with("agents/")),
@@ -718,4 +766,263 @@ fn project_mirror_sync_refreshes_drifted_paths() {
         after2.exec_root, after.exec_root,
         "目录不可用时的刷新必须跳过（保留现值）"
     );
+}
+
+// ---------------------------------------------------------------------------
+// remove 空壳回收（2026-11-30 实体目录生命周期统一口径）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn remove_reclaims_empty_shell_dirs() {
+    // 记录删除后 home / 外壳 agents/<id> / memory 空目录一并摘除——
+    // 不留无人认领空壳（与 main 退役 retire_main_entities 同一 helper）。
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = setup(dir.path());
+    let rec = mgr.create_agent(selfbuilt_params("reclaim")).unwrap();
+    let ws = dir.path().join("workspace");
+    let home = resolve_agent_home_in_workspace(&ws, &rec.agent_id);
+    let shell = home.parent().unwrap().to_path_buf();
+    let memory = nemesis_path::resolve_agent_memory_dir_in_workspace(&ws, &rec.agent_id);
+    assert!(home.is_dir() && memory.is_dir(), "创建即物化（前置）");
+
+    mgr.remove(&rec.agent_id).await.unwrap();
+    assert!(mgr.get(&rec.agent_id).unwrap().is_none(), "记录已删");
+    assert!(!home.exists(), "home 空目录摘除");
+    assert!(!shell.exists(), "agents/<id> 外壳一并摘除");
+    assert!(!memory.exists(), "memory 空目录摘除");
+}
+
+#[tokio::test]
+async fn remove_keeps_non_empty_home_with_warn() {
+    // 非空保守保留：home/memory 里有真实数据（如 per-agent 知识库配置）
+    // → WARN 保留现场，绝不因 remove 明删用户数据；记录本身照删。
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = setup(dir.path());
+    let rec = mgr.create_agent(selfbuilt_params("keeper")).unwrap();
+    let ws = dir.path().join("workspace");
+    let home = resolve_agent_home_in_workspace(&ws, &rec.agent_id);
+    let memory = nemesis_path::resolve_agent_memory_dir_in_workspace(&ws, &rec.agent_id);
+    std::fs::write(home.join("kb_config.json"), b"{}").expect("write kb");
+    std::fs::write(memory.join("fact.md"), b"remember").expect("write memory");
+
+    mgr.remove(&rec.agent_id).await.unwrap();
+    assert!(mgr.get(&rec.agent_id).unwrap().is_none(), "记录已删");
+    assert!(home.is_dir(), "非空 home 保留现场");
+    assert_eq!(
+        std::fs::read(home.join("kb_config.json")).unwrap(),
+        b"{}",
+        "保留数据逐字节不变"
+    );
+    assert!(memory.is_dir(), "非空 memory 保留现场");
+}
+
+// ---------------------------------------------------------------------------
+// 实体 home 收口迁移（2026-11-30 boot 自愈；`migrate_entity_homes`）
+// ---------------------------------------------------------------------------
+
+/// 手工种一条旧形态记录（home_path/exec_root 指旧扁平公式）+ 可选旧位
+/// 资产树（`config/config.knowledge.json` 占位资产）。
+fn seed_legacy_entity(
+    ws: &Path,
+    agent_id: &str,
+    kind: &'static str,
+    with_old_tree: bool,
+    exec_root: Option<&Path>,
+) {
+    let old_home = nemesis_path::resolve_typed_agent_home_in_workspace(ws, None, agent_id);
+    if with_old_tree {
+        std::fs::create_dir_all(old_home.join("config")).unwrap();
+        std::fs::write(old_home.join("config").join("config.knowledge.json"), b"{}").unwrap();
+    }
+    let db = TaskDb::open(&nemesis_path::resolve_tasks_db_path_in_workspace(ws)).unwrap();
+    let raw = nemesis_taskstore::SqliteAgentsStore::from_db(db);
+    let mut rec = nemesis_taskstore::AgentRecord::new_provisioning(agent_id, "legacy", kind);
+    rec.home_path = old_home.to_string_lossy().to_string();
+    rec.exec_root = exec_root.unwrap_or(&old_home).to_string_lossy().to_string();
+    raw.upsert(&rec).unwrap();
+}
+
+#[test]
+fn migrate_entity_homes_moves_legacy_tree_and_rewrites_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = setup(dir.path());
+    let ws = dir.path().join("workspace");
+    let agent_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    seed_legacy_entity(&ws, agent_id, agent_kind::SELFBUILT, true, None);
+
+    assert_eq!(mgr.migrate_entity_homes().unwrap(), 1, "迁移一条");
+
+    // 新位树在场（资产随迁）+ 旧扁平壳消失。
+    let new_home = resolve_agent_home_in_workspace(&ws, agent_id);
+    assert!(
+        new_home.is_dir(),
+        "新实体位 home 在场: {}",
+        new_home.display()
+    );
+    assert_eq!(
+        std::fs::read(new_home.join("config").join("config.knowledge.json")).unwrap(),
+        b"{}",
+        "存量资产逐字节随迁"
+    );
+    let old_home = nemesis_path::resolve_typed_agent_home_in_workspace(&ws, None, agent_id);
+    assert!(!old_home.exists(), "旧扁平位已搬空");
+
+    // 记录字段重写：home_path 钉新公式 + selfbuilt「执行根=自己 home」随迁。
+    let after = mgr.get(agent_id).unwrap().unwrap();
+    assert_eq!(PathBuf::from(&after.home_path), new_home, "home_path 收口");
+    assert_eq!(PathBuf::from(&after.exec_root), new_home, "exec_root 随迁");
+
+    // 幂等：二次迁移零操作。
+    assert_eq!(mgr.migrate_entity_homes().unwrap(), 0, "幂等判据生效");
+}
+
+#[test]
+fn migrate_entity_homes_creates_entity_segment_for_aged_workspaces() {
+    // 老 workspace（从未建过新实体）没有 agents/agent/ 段——rename 不建
+    // 父目录，迁移必须自建段后再搬（缺失 = 每次 boot 空转 WARN 的回归锁）。
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = setup(dir.path());
+    let ws = dir.path().join("workspace");
+    let agent_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    assert!(
+        !ws.join("agents").join("agent").exists(),
+        "前置：实体段缺席"
+    );
+    seed_legacy_entity(&ws, agent_id, agent_kind::SELFBUILT, true, None);
+
+    assert_eq!(mgr.migrate_entity_homes().unwrap(), 1);
+    assert!(
+        resolve_agent_home_in_workspace(&ws, agent_id).is_dir(),
+        "段自建 + 树搬迁成功"
+    );
+}
+
+#[test]
+fn migrate_entity_homes_lazy_record_rewrites_fields_without_creating_dirs() {
+    // 纯登记（从未物化，旧位无目录）→ 只重写字段；目录等首次资产写入
+    // （惰性纪律：迁移不预建）。
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = setup(dir.path());
+    let ws = dir.path().join("workspace");
+    let agent_id = "cccccccccccccccccccccccccccccccc";
+    seed_legacy_entity(&ws, agent_id, agent_kind::SELFBUILT, false, None);
+
+    assert_eq!(mgr.migrate_entity_homes().unwrap(), 1);
+    let after = mgr.get(agent_id).unwrap().unwrap();
+    let new_home = resolve_agent_home_in_workspace(&ws, agent_id);
+    assert_eq!(PathBuf::from(&after.home_path), new_home, "字段收口");
+    assert!(!new_home.exists(), "惰性纪律：迁移不得预建 home 目录");
+    assert!(
+        !nemesis_path::resolve_typed_agent_home_in_workspace(&ws, None, agent_id).exists(),
+        "旧位本来就不在场，迁移后也不得凭空出现"
+    );
+}
+
+#[test]
+fn migrate_entity_homes_skips_dual_presence_for_manual_review() {
+    // 新旧同时在场 = 未预期双活 → 跳过不猜（记录保持原样，两份现场都留）。
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = setup(dir.path());
+    let ws = dir.path().join("workspace");
+    let agent_id = "dddddddddddddddddddddddddddddddd";
+    seed_legacy_entity(&ws, agent_id, agent_kind::SELFBUILT, true, None);
+    let new_home = resolve_agent_home_in_workspace(&ws, agent_id);
+    std::fs::create_dir_all(&new_home).unwrap();
+
+    let before = mgr.get(agent_id).unwrap().unwrap();
+    assert_eq!(mgr.migrate_entity_homes().unwrap(), 0, "双活跳过");
+    let after = mgr.get(agent_id).unwrap().unwrap();
+    assert_eq!(after.home_path, before.home_path, "记录保持原样待人工");
+    assert!(
+        nemesis_path::resolve_typed_agent_home_in_workspace(&ws, None, agent_id).is_dir()
+            && new_home.is_dir(),
+        "两份现场都保留"
+    );
+}
+
+#[test]
+fn migrate_entity_homes_keeps_project_exec_root() {
+    // 项目镜像：exec_root=项目目录 ≠ 旧 home → 只迁 home_path，不触碰
+    // exec_root（项目会话执行根语义）。
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = setup(dir.path());
+    let ws = dir.path().join("workspace");
+    let proj = dir.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let agent_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    seed_legacy_entity(&ws, agent_id, agent_kind::PROJECT, false, Some(&proj));
+
+    assert_eq!(mgr.migrate_entity_homes().unwrap(), 1);
+    let after = mgr.get(agent_id).unwrap().unwrap();
+    let new_home = resolve_agent_home_in_workspace(&ws, agent_id);
+    assert_eq!(PathBuf::from(&after.home_path), new_home, "home_path 收口");
+    assert_eq!(
+        PathBuf::from(&after.exec_root),
+        proj,
+        "项目镜像 exec_root 不触碰"
+    );
+}
+
+#[test]
+fn migrate_entity_homes_absorbs_stale_empty_target_shell() {
+    // 目标外壳历史半创建空壳（agents/agent/<id> 在场但无 home）→ 摘空壳
+    // 再搬；非空外壳由 remove_dir 失败自然走 WARN 跳过（不测 WARN 面，
+    // 只钉空壳吸收）。
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = setup(dir.path());
+    let ws = dir.path().join("workspace");
+    let agent_id = "ffffffffffffffffffffffffffffffff";
+    seed_legacy_entity(&ws, agent_id, agent_kind::SELFBUILT, true, None);
+    let new_shell = resolve_agent_home_in_workspace(&ws, agent_id)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    std::fs::create_dir_all(&new_shell).unwrap();
+
+    assert_eq!(mgr.migrate_entity_homes().unwrap(), 1);
+    assert!(
+        resolve_agent_home_in_workspace(&ws, agent_id).is_dir(),
+        "空壳吸收后树落位"
+    );
+    let old_home = nemesis_path::resolve_typed_agent_home_in_workspace(&ws, None, agent_id);
+    assert!(!old_home.exists(), "旧位搬空");
+}
+
+#[test]
+fn project_mirror_sync_refreshes_renamed_project_without_path_drift() {
+    // 改名联动（BUG-20261201-110）：projects.rename 只改注册表 name 不动
+    // path——纯改名场景 exec_root/home_path 均无漂移，旧形态「无漂移即
+    // continue」让镜像 name 永远停在 seed 时刻旧值（agents.list 投影幽灵
+    // 名）。改名比对必须独立于路径漂移。
+    // 惰性物化纪律：刷新臂不物化 home 目录——本测试只断言记录字段。
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = setup(dir.path());
+    let ws = dir.path().join("workspace");
+    let proj = dir.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let entries_seed = vec![("p1".to_string(), "旧项目名".to_string(), proj.clone())];
+    let created = mgr.sync_project_agents(&entries_seed).unwrap();
+    assert_eq!(created.len(), 1);
+    let agent_id = created[0].clone();
+
+    // 纯改名（path 不变）→ 走刷新臂：name 对齐注册表现值，路径字段不动，
+    // 不新建记录。
+    let entries_renamed = vec![("p1".to_string(), "新项目名".to_string(), proj.clone())];
+    let created2 = mgr.sync_project_agents(&entries_renamed).unwrap();
+    assert!(created2.is_empty(), "在场镜像走刷新臂，不得新建");
+    let after = mgr.get(&agent_id).unwrap().unwrap();
+    assert_eq!(after.name, "新项目名", "镜像 name 必须跟随注册表改名");
+    assert_eq!(after.exec_root, proj.to_string_lossy().to_string());
+    assert_eq!(
+        after.home_path,
+        resolve_agent_home_in_workspace(&ws, &agent_id)
+            .to_string_lossy()
+            .to_string()
+    );
+
+    // 幂等：改名后的二次同步零动作（name 已对齐）。
+    mgr.sync_project_agents(&entries_renamed).unwrap();
+    let after_same = mgr.get(&agent_id).unwrap().unwrap();
+    assert_eq!(after_same.name, "新项目名");
+    assert_eq!(after_same.exec_root, after.exec_root);
 }

@@ -272,6 +272,16 @@ async fn plans_dir_exception_scoping() {
     );
     al.set_workspace_root(dir.path().to_path_buf());
 
+    // 会话键每测试唯一 legacy（D21：通用裸键在进程级共享 singleton 里可能
+    // 已被同进程其他测试定形——带锚键 plan_products_dir_for 命中树内
+    // home/plans，workspace/plans 例外臂不再放行 = 假红；legacy 键不分配
+    // 永不带锚 → 走确定性 fallback workspace/plans，正是本测钉的例外臂）。
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let key = format!("agent:exc{nanos}:session:legacy");
+
     // 相对路径命中 plans/ 前缀 → 放行（唯一例外）。
     let tc_plans = ToolCallInfo {
         id: "c1".to_string(),
@@ -279,7 +289,7 @@ async fn plans_dir_exception_scoping() {
         arguments: r#"{"path": "plans/todo.md"}"#.to_string(),
     };
     let out = al
-        .handle_tool_call(&tc_plans, &RequestContext::new("web", "c", "u", "s"))
+        .handle_tool_call(&tc_plans, &RequestContext::new("web", "c", "u", &key))
         .await;
     assert_eq!(out, "echo_ok", "plans/ 内 write_file 必须放行，实际: {out}");
 
@@ -291,7 +301,7 @@ async fn plans_dir_exception_scoping() {
         arguments: format!(r#"{{"path": {}}}"#, serde_json::to_string(&abs).unwrap()),
     };
     let out = al
-        .handle_tool_call(&tc_abs, &RequestContext::new("web", "c", "u", "s"))
+        .handle_tool_call(&tc_abs, &RequestContext::new("web", "c", "u", &key))
         .await;
     assert_eq!(out, "echo_ok", "绝对路径 plans/ 内必须放行，实际: {out}");
 
@@ -302,7 +312,7 @@ async fn plans_dir_exception_scoping() {
         arguments: r#"{"path": "src/main.rs"}"#.to_string(),
     };
     let out = al
-        .handle_tool_call(&tc_outside, &RequestContext::new("web", "c", "u", "s"))
+        .handle_tool_call(&tc_outside, &RequestContext::new("web", "c", "u", &key))
         .await;
     assert!(out.contains("Plan mode"), "plans/ 外必须拒，实际: {out}");
 
@@ -313,7 +323,7 @@ async fn plans_dir_exception_scoping() {
         arguments: r#"{"path": "plans/../secret.txt"}"#.to_string(),
     };
     let out = al
-        .handle_tool_call(&tc_escape, &RequestContext::new("web", "c", "u", "s"))
+        .handle_tool_call(&tc_escape, &RequestContext::new("web", "c", "u", &key))
         .await;
     assert!(out.contains("Plan mode"), "plans/ 逃逸必须拒，实际: {out}");
 
@@ -462,14 +472,26 @@ async fn plan_rejection_message_names_actual_products_dir() {
         name: "exec".to_string(),
         arguments: r#"{"command": "ls"}"#.to_string(),
     };
+    let key = unique_legacy_key("rej");
     let out = al
-        .handle_tool_call(&tc, &RequestContext::new("web", "c", "u", "s"))
+        .handle_tool_call(&tc, &RequestContext::new("web", "c", "u", &key))
         .await;
     let expected = home.path().join("plans").to_string_lossy().to_string();
     assert!(
         out.contains("Plan mode") && out.contains(&expected),
         "拒绝文案必须带实际放行目录绝对路径，实际: {out}"
     );
+}
+
+// legacy 键支撑（D21）：override 臂要求 plan_products_dir_for 走 fallback
+// （resolve_session_home None）——legacy 不分配档永不带锚，唯一化防同进程
+// 其他测试的 singleton 残留干扰。
+fn unique_legacy_key(tag: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("agent:{tag}{nanos}:session:legacy")
 }
 
 // ---------------------------------------------------------------------------

@@ -156,38 +156,40 @@ async fn call_bridge<T: DeserializeOwned>(
         Ok(r) => r,
         Err(e) => Err(format!("{what}: spawn_blocking join 失败: {e}")),
     };
-    // ok:false 展开（镜像 loader call_roaming）：`{what}: [{code}] {msg}`；
-    // 缺 code/非对象形态 = 通用 `{what}: {msg}`（裸错误串同款）。
+    // ok:false 展开（镜像 loader call_roaming，键名契约见 expand_plugin_error）。
     let raw = match res {
         Ok(r) => r,
         Err(e) => return BridgeOutcome::Failed(e),
     };
-    #[derive(Deserialize)]
-    struct ErrShape {
-        #[serde(default)]
-        code: Option<String>,
-        #[serde(default)]
-        error: Option<String>,
-    }
     match serde_json::from_str::<serde_json::Value>(&raw) {
-        Ok(v) if v.get("ok") == Some(&serde_json::Value::Bool(false)) => {
-            let err: ErrShape = serde_json::from_value(v).unwrap_or(ErrShape {
-                code: None,
-                error: None,
-            });
-            match (err.code, err.error) {
-                (Some(code), Some(msg)) => BridgeOutcome::Failed(format!("{what}: [{code}] {msg}")),
-                (_, Some(msg)) => BridgeOutcome::Failed(format!("{what}: {msg}")),
-                (Some(code), None) => BridgeOutcome::Failed(format!("{what}: [{code}]")),
-                (None, None) => BridgeOutcome::Failed(format!("{what}: ok=false（无错误详情）")),
-            }
-        }
-        Ok(_) => match serde_json::from_str::<T>(&raw) {
-            Ok(v) => BridgeOutcome::Ok(v),
-            Err(e) => BridgeOutcome::Failed(format!("{what}: 响应 JSON 解析失败: {e}")),
+        Ok(v) => match expand_plugin_error(what, &v) {
+            Some(msg) => BridgeOutcome::Failed(msg),
+            None => match serde_json::from_str::<T>(&raw) {
+                Ok(v) => BridgeOutcome::Ok(v),
+                Err(e) => BridgeOutcome::Failed(format!("{what}: 响应 JSON 解析失败: {e}")),
+            },
         },
         Err(e) => BridgeOutcome::Failed(format!("{what}: 响应非 JSON: {e}")),
     }
+}
+
+/// 插件错误响应展开（纯函数，call_bridge 与回归测试共用——键名契约锚点）。
+/// 插件真相源 `err_json`（plugins/plugin-roaming lib.rs）发射
+/// `err_code`/`err_msg`，loader `call_roaming` 同读该键——桥必须镜像同一
+/// 键名（BUG-20261201-141：此前读 `code`/`error`，键名错位使全部桥面插件
+/// 错误退化成「无错误详情」，拨号失败/端点启动失败不可诊断）。文案精确
+/// 镜像 loader：code 缺省 "unknown"、msg 缺省 ""，恒 `{what}: [{code}] {msg}`。
+/// 非 `ok:false` → `None`（调用方走正常响应解析）。
+pub(crate) fn expand_plugin_error(what: &str, v: &serde_json::Value) -> Option<String> {
+    if v.get("ok").and_then(|b| b.as_bool()) != Some(false) {
+        return None;
+    }
+    let code = v
+        .get("err_code")
+        .and_then(|c| c.as_str())
+        .unwrap_or("unknown");
+    let msg = v.get("err_msg").and_then(|m| m.as_str()).unwrap_or("");
+    Some(format!("{what}: [{code}] {msg}"))
 }
 
 // ---------------------------------------------------------------------------

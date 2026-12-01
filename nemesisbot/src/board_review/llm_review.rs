@@ -101,6 +101,10 @@ pub(super) async fn run_review_llm(
     lens_reference: Option<&str>,
     // 缺口清账机械闸：上一轮落下的编号清单（空 = 首评，只查虚构编号）。
     prior_gaps: &[nemesis_board::LedgerItem],
+    // v3 批次 3（B7）：报文归因键——评审 LLM 调用的报文随被验收的执行
+    // 会话落其 home/llm/（detached 合成事件 sender=subagent → `_subagent`
+    // 轮目录）；None = 派生键落 `_no_session` 安全网。
+    log_session_key: Option<&str>,
 ) -> Result<nemesis_board::ReviewOutput, String> {
     // 评审分层（gap ②）：Thorough = 历史 REVIEW_SYSTEM_PROMPT 字节一致；
     // Fast = 精简档（保留注入防线与三态 JSON 契约，关取证/经验）。
@@ -116,6 +120,7 @@ pub(super) async fn run_review_llm(
                 no_tools: true,
                 max_turns: 1,
                 label: Some("board-review"),
+                log_session_key: log_session_key.map(str::to_string),
                 ..Default::default()
             },
             ReviewToolMode::ReadOnly { max_turns } => nemesis_agent::r#loop::DetachedOpts {
@@ -124,6 +129,7 @@ pub(super) async fn run_review_llm(
                 allowed_tools: Some(READONLY_REVIEW_TOOLS),
                 max_turns,
                 label: Some("board-review"),
+                log_session_key: log_session_key.map(str::to_string),
                 ..Default::default()
             },
             // evidence-on-demand：远端 worker 评审的取证面 =
@@ -135,6 +141,7 @@ pub(super) async fn run_review_llm(
                 allowed_tools: Some(EVIDENCE_ONLY_TOOLS),
                 max_turns,
                 label: Some("board-review"),
+                log_session_key: log_session_key.map(str::to_string),
                 ..Default::default()
             },
         };
@@ -215,6 +222,8 @@ pub(super) async fn run_review_panel(
     lens_reference: Option<&str>,
     // 缺口清账机械闸的清单来源（透传给每路检查员；空 = 首评）。
     prior_gaps: &[nemesis_board::LedgerItem],
+    // v3 批次 3（B7）：报文归因键（透传给每路 run_review_llm）。
+    log_session_key: Option<&str>,
 ) -> Result<nemesis_board::ReviewOutput, String> {
     let checkers = checkers.clamp(1, MAX_REVIEW_CHECKERS) as usize;
     if checkers == 1 {
@@ -227,6 +236,7 @@ pub(super) async fn run_review_panel(
             profession_lens,
             lens_reference,
             prior_gaps,
+            log_session_key,
         )
         .await;
     }
@@ -252,6 +262,7 @@ pub(super) async fn run_review_panel(
         );
         let input_bytes = prompt.len();
         let agent_loop = Arc::clone(agent_loop);
+        let log_key_owned = log_session_key.map(str::to_string);
         let submitted = pool.try_submit(input_bytes, async move {
             let mut prompt = prompt;
             run_review_llm(
@@ -262,6 +273,7 @@ pub(super) async fn run_review_panel(
                 Some(lens),
                 reference.as_deref(),
                 &prior,
+                log_key_owned.as_deref(),
             )
             .await
         });

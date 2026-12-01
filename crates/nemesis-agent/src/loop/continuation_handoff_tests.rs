@@ -1351,22 +1351,25 @@ async fn snapshot_survived_real_result_not_overridden_by_notfound_redelivery() {
     agent_loop.run_bus_owned(in_rx).await;
 
     // 续行 LLM 请求必须携带快照幸存的真实结果，不得携带 not-found 文本。
-    let guard = calls.lock().unwrap();
-    assert!(!guard.is_empty(), "续行必须发起 LLM 调用");
-    let msgs = &guard[0].messages;
-    let not_found_leaked = msgs
-        .iter()
-        .any(|m| m.content.contains("remote task not found"));
-    assert!(
-        !not_found_leaked,
-        "回灌的 not-found 不得进入续行上下文（快照幸存结果优先）: {:?}",
-        msgs.iter().map(|m| m.content.as_str()).collect::<Vec<_>>()
-    );
-    let survived_present = msgs
-        .iter()
-        .any(|m| m.content.contains("审查完成：3 个问题（真实结果）"));
-    assert!(survived_present, "快照幸存的真实结果必须进入续行上下文");
-    drop(guard);
+    // 块作用域收 guard（clippy await_holding_lock 对显式 drop(guard) +
+    // 后置 await 的形态有已知误报，作用域收口让锁生命周期对分析器无歧义）。
+    {
+        let guard = calls.lock().unwrap();
+        assert!(!guard.is_empty(), "续行必须发起 LLM 调用");
+        let msgs = &guard[0].messages;
+        let not_found_leaked = msgs
+            .iter()
+            .any(|m| m.content.contains("remote task not found"));
+        assert!(
+            !not_found_leaked,
+            "回灌的 not-found 不得进入续行上下文（快照幸存结果优先）: {:?}",
+            msgs.iter().map(|m| m.content.as_str()).collect::<Vec<_>>()
+        );
+        let survived_present = msgs
+            .iter()
+            .any(|m| m.content.contains("审查完成：3 个问题（真实结果）"));
+        assert!(survived_present, "快照幸存的真实结果必须进入续行上下文");
+    }
     let out = out_rx.recv().await.expect("continuation final published");
     assert!(out.content.contains("final reply based on survived result"));
 }

@@ -82,11 +82,15 @@ fn new_call_id_shape_and_uniqueness() {
     let b = new_call_id();
     assert!(a.starts_with("c-"), "{a}");
     assert_ne!(a, b, "进程内必须单调唯一");
-    // 解析回三段（c-millis-seq）。
+    // 解析回四段（c-millis-seq-p<pid>）；pid 段 = 进程实例熵
+    // （BUG-20261201-107：journal 是跨重启文件账本，「时钟回拨 + 重启后
+    // millis/seq 全同」会把新调用撞上历史账 replay 返陈旧结果——pid 段
+    // 闭锁该窗口，与 connectors receipt_id 同族同缓解）。
     let parts: Vec<&str> = a.split('-').collect();
-    assert_eq!(parts.len(), 3);
+    assert_eq!(parts.len(), 4);
     assert!(parts[1].parse::<u128>().is_ok());
     assert!(parts[2].parse::<u64>().is_ok());
+    assert_eq!(parts[3], format!("p{}", std::process::id()));
 }
 
 /// v2 请求行构造：带尾部换行、字段齐全（guest 测试 / VM 通道同源消费）。

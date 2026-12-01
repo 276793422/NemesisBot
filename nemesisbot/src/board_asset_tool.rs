@@ -69,6 +69,13 @@ pub struct BoardAssetTool {
     /// （旧装配形态 / 测试）；装配点 agent_factory 注入 cluster agent 的
     /// Arc<Cluster>。
     cluster: Option<Arc<Cluster>>,
+    /// 会话资产区树根（恒主 workspace；装配点 cluster agent_factory 注入）。
+    /// publish 相对路径优先锚调用方会话 home（generate_image 的产物位——
+    /// 2026-11-12 会话资产区改造后绑定会话产物落
+    /// `<homes_root>/agents/<类型树>/<id>/home`，worker 发布自己刚生成的
+    /// 图像用相对路径即可命中），home 内无此文件回落 workspace 根（存量
+    /// 行为不变）。None = 不做会话锚（旧装配形态 / 测试，纯 workspace 锚）。
+    homes_root: Option<PathBuf>,
 }
 
 impl BoardAssetTool {
@@ -76,12 +83,20 @@ impl BoardAssetTool {
         Self {
             workspace,
             cluster: None,
+            homes_root: None,
         }
     }
 
     /// 注入集群句柄（HTTP 直连连接级失败时的 RPC 兜底）。
     pub fn with_cluster(mut self, cluster: Arc<Cluster>) -> Self {
         self.cluster = Some(cluster);
+        self
+    }
+
+    /// 注入会话资产区树根（相对路径的会话 home 优先锚）。装配点恒传主
+    /// workspace——与 generate_image 的 homes_root 同源。
+    pub fn with_homes_root(mut self, root: PathBuf) -> Self {
+        self.homes_root = Some(root);
         self
     }
 
@@ -630,8 +645,13 @@ impl BoardAssetTool {
     /// 自己守边界，不依赖外层分类）→ 拷贝进 assets → 登记索引 → 签发
     /// 引用束。origin_issue 留空（发布时未必知道归属；dispatch 侧登记
     /// 才带 issue 绑定）。
-    async fn do_publish(&self, path: &str, ref_name: Option<&str>) -> Result<String, String> {
-        let source = self.resolve_workspace_path(path)?;
+    async fn do_publish(
+        &self,
+        path: &str,
+        ref_name: Option<&str>,
+        session_key: &str,
+    ) -> Result<String, String> {
+        let source = self.resolve_publish_source(path, session_key)?;
         let meta =
             std::fs::metadata(&source).map_err(|e| format!("source {}: {e}", source.display()))?;
         if !meta.is_file() {
@@ -704,15 +724,29 @@ impl BoardAssetTool {
         ))
     }
 
-    /// publish 源路径的 workspace 边界解析：相对路径锚在 workspace；
-    /// 绝对路径 canonicalize 后必须在 workspace 内（8.3 短名/大小写安全
-    /// 比较，见 nemesis-path::canonicalize_for_compare）。
-    fn resolve_workspace_path(&self, raw: &str) -> Result<PathBuf, String> {
+    /// publish 源路径解析：绝对路径 canonicalize 后必须在 workspace 内
+    /// （8.3 短名/大小写安全比较，见 nemesis-path::canonicalize_for_compare）。
+    /// 相对路径**绑定会话优先锚会话 home**（generate_image 的产物位——
+    /// 2026-11-12 会话资产区改造后产物落
+    /// `<homes_root>/agents/<类型树>/<id>/home/images`，worker 发布自己
+    /// 刚生成的图像用相对路径即可命中），home 内无此文件回落 workspace
+    /// 根（存量行为不变——旧产物 / 模板文件照常可发布）。两臂都过
+    /// workspace 边界闸（会话 home 本就在 workspace 内，canonicalize
+    /// 比较对 `..`/符号链接越界同闸）。
+    fn resolve_publish_source(&self, raw: &str, session_key: &str) -> Result<PathBuf, String> {
         let p = Path::new(raw);
         let candidate = if p.is_absolute() {
             p.to_path_buf()
         } else {
-            self.workspace.join(p)
+            self.homes_root
+                .as_ref()
+                .filter(|_| !session_key.is_empty())
+                .and_then(|root| {
+                    nemesis_agent::session_home::resolve_session_home(root, session_key)
+                })
+                .map(|home| home.join(p))
+                .filter(|in_home| in_home.exists())
+                .unwrap_or_else(|| self.workspace.join(p))
         };
         let ws = nemesis_path::paths::canonicalize_for_compare(&self.workspace);
         let resolved = nemesis_path::paths::canonicalize_for_compare(&candidate);
@@ -776,7 +810,7 @@ impl nemesis_agent::r#loop::Tool for BoardAssetTool {
                 },
                 "path": {
                     "type": "string",
-                    "description": "publish: file path inside the workspace (relative or absolute)."
+                    "description": "publish: file path (relative or absolute). Relative paths resolve against your session's asset home first (where generate_image saves), then the workspace root."
                 },
                 "ref_name": {
                     "type": "string",
@@ -787,7 +821,7 @@ impl nemesis_agent::r#loop::Tool for BoardAssetTool {
         })
     }
 
-    async fn execute(&self, args: &str, _context: &RequestContext) -> Result<String, String> {
+    async fn execute(&self, args: &str, context: &RequestContext) -> Result<String, String> {
         match parse_asset_args(args)? {
             AssetArgs::Fetch {
                 node_url,
@@ -813,7 +847,8 @@ impl nemesis_agent::r#loop::Tool for BoardAssetTool {
                 .await
             }
             AssetArgs::Publish { path, ref_name } => {
-                self.do_publish(&path, ref_name.as_deref()).await
+                self.do_publish(&path, ref_name.as_deref(), &context.session_key)
+                    .await
             }
         }
     }

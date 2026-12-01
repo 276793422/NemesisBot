@@ -2941,12 +2941,26 @@ fn test_board_wake_state_path_layout() {
 
 #[test]
 fn test_agent_paths_layout() {
-    // agent 实体区布局统一定义。home 钉死 <workspace>/agents/<id>/home/，
-    // 记忆命名空间 <workspace>/memory/agents/<id>/；布局不得再漂移。
+    // agent 实体区布局统一定义。实体 home 钉死
+    // <workspace>/agents/agent/<id>/home/（2026-11-30 收口：实体走 agent/
+    // 类型词段，不再落扁平位与会话存量位同层），记忆命名空间
+    // <workspace>/memory/agents/<id>/；布局不得再漂移。
     let ws = std::path::PathBuf::from("/tmp/home_x/workspace");
     assert_eq!(resolve_agents_root_in_workspace(&ws), ws.join("agents"));
     assert_eq!(
         resolve_agent_home_in_workspace(&ws, "a1b2c3d4"),
+        ws.join("agents")
+            .join("agent")
+            .join("a1b2c3d4")
+            .join("home")
+    );
+    // 扁平位（typed None）与实体位必须分叉——会话存量位不被实体收口裹挟。
+    assert_ne!(
+        resolve_typed_agent_home_in_workspace(&ws, None, "a1b2c3d4"),
+        resolve_agent_home_in_workspace(&ws, "a1b2c3d4")
+    );
+    assert_eq!(
+        resolve_typed_agent_home_in_workspace(&ws, None, "a1b2c3d4"),
         ws.join("agents").join("a1b2c3d4").join("home")
     );
     assert_eq!(
@@ -2958,6 +2972,7 @@ fn test_agent_paths_layout() {
     assert_eq!(
         browser,
         ws.join("agents")
+            .join("agent")
             .join("a1b2c3d4")
             .join("home")
             .join("browser-profile")
@@ -3089,9 +3104,9 @@ fn test_minimal_config_workspace_path_bare_tilde_expands() {
 }
 
 /// agent_id 路径层消毒（第十一轮横扫 2026-11-27）：外部输入解析形态
-/// （`..`/分隔符/冒号）confine 在 `<workspace>/agents/<消毒名>/` 单段内
-/// 不越 workspace；生产 uuid 形态恒等（消毒 no-op）。memory 物理目录是
-/// 不经 home 的独立 join 点，同批加固同测。
+/// （`..`/分隔符/冒号）confine 在 `<workspace>/agents/agent/<消毒名>/`
+/// 单段内不越 workspace；生产 uuid 形态恒等（消毒 no-op）。memory 物理
+/// 目录是不经 home 的独立 join 点，同批加固同测。
 #[test]
 fn test_resolve_agent_paths_sanitize_traversal_ids() {
     let dir = tempfile::tempdir().unwrap();
@@ -3100,7 +3115,7 @@ fn test_resolve_agent_paths_sanitize_traversal_ids() {
     for hostile in [r"..\..\evil", "../../evil", "a/b", "a:b"] {
         let p = resolve_agent_home_in_workspace(ws, hostile);
         assert!(
-            p.starts_with(ws.join("agents")),
+            p.starts_with(ws.join("agents").join("agent")),
             "home confine 失败（{hostile}）: {}",
             p.display()
         );
@@ -3121,5 +3136,177 @@ fn test_resolve_agent_paths_sanitize_traversal_ids() {
 
     // 生产 uuid 形态恒等（消毒 no-op）。
     let p = resolve_agent_home_in_workspace(ws, "0af9c1e2d3b4");
-    assert_eq!(p, ws.join("agents").join("0af9c1e2d3b4").join("home"));
+    assert_eq!(
+        p,
+        ws.join("agents")
+            .join("agent")
+            .join("0af9c1e2d3b4")
+            .join("home")
+    );
+}
+
+/// 第十二轮横扫（2026-11-27）：符号链接逃逸类中段链接双臂钉子。
+///
+/// 臂一（活链接中段）：`ws/link/x.txt` 其中 `link` → 界外**存在**目录。
+/// 整路径 canonicalize 经祖先解析穿透链接 → 归一结果落界外 → 围栏拒绝
+/// 形态（与末段活链接同语义，防「中段链接」被词法尾巴分支误放）。
+///
+/// 臂二（悬空中段）：`link` → 不存在目标。整路径 canonicalize 失败、
+/// lstat（穿透中段）也失败 → 最长存在祖先落 `ws`（链接名留在词法尾巴）
+/// → 归一结果**界内**。放行是安全不变量：断链目录链接下无法创建任何
+/// 文件（实际 IO ENOENT 诚实失败，不可能借道在界外落盘）——本锁同时
+/// 实写验证 IO 失败且悬空目标位置零产物。若未来改动令臂二放行却 IO
+/// 成功落盘界外，本锁红。
+#[test]
+fn r12_canonicalize_middle_symlink_live_outside_dangling_inside_io_honest_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let outside_dir = dir.path().join("outside_dir");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let root = canonicalize_for_compare(&ws);
+
+    // 臂一：活链接中段 → 界外。
+    let live_link = ws.join("live_mid");
+    #[cfg(unix)]
+    let ok1 = std::os::unix::fs::symlink(&outside_dir, &live_link).is_ok();
+    #[cfg(windows)]
+    let ok1 = std::os::windows::fs::symlink_dir(&outside_dir, &live_link).is_ok();
+    if ok1 {
+        let resolved = canonicalize_for_compare(&live_link.join("x.txt"));
+        assert!(
+            !resolved.starts_with(&root),
+            "活链接中段必须经解析判界外: {resolved:?}"
+        );
+    } else {
+        eprintln!("SKIP(臂一): symlink creation unavailable（无符号链接特权）");
+    }
+
+    // 臂二：悬空中段 → 界内归一 + IO 诚实失败。
+    let dangling_target = dir.path().join("never_created_dir");
+    let dangling_link = ws.join("dangling_mid");
+    #[cfg(unix)]
+    let ok2 = std::os::unix::fs::symlink(&dangling_target, &dangling_link).is_ok();
+    #[cfg(windows)]
+    let ok2 = std::os::windows::fs::symlink_dir(&dangling_target, &dangling_link).is_ok();
+    if !ok2 {
+        eprintln!("SKIP(臂二): symlink creation unavailable（无符号链接特权）");
+        return;
+    }
+    let probe = dangling_link.join("file.txt");
+    let resolved = canonicalize_for_compare(&probe);
+    assert!(
+        resolved.starts_with(&root),
+        "悬空中段归一落界内（放行安全的前提形态）: {resolved:?}"
+    );
+    // 放行安全的实证：实际 IO 跟随断链 = ENOENT，界外零产物。
+    assert!(
+        std::fs::write(&probe, b"x").is_err(),
+        "断链目录链接下创建必须失败（诚实失败而非界外落盘）"
+    );
+    assert!(
+        std::fs::symlink_metadata(&dangling_target).is_err(),
+        "悬空目标位置不得有任何产物"
+    );
+}
+
+/// 第十二轮横扫（2026-11-27）：verbatim 前缀剥离钉子。Windows
+/// canonicalize 恒返回 `\?\C:\...` 形态——不剥则与词法路径的前缀比较
+/// 恒 false（附加放行根全部失明）。drive 形态确定性可测；UNC 臂
+/// （`\?\UNC\` → `\`）无法在测试进程构造真实共享，诚实边界：靠代码
+/// 审读 + 同一 strip 函数覆盖。
+#[test]
+fn r12_canonicalize_strips_verbatim_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let resolved = canonicalize_for_compare(dir.path());
+    assert!(resolved.is_absolute(), "剥离后仍须绝对路径: {resolved:?}");
+    #[cfg(windows)]
+    {
+        let s = resolved.to_string_lossy();
+        assert!(
+            !s.starts_with(r"\?\"),
+            "Windows canonicalize 的 verbatim 前缀必须剥离（否则前缀比较恒 false）: {s}"
+        );
+        assert!(
+            !s.starts_with(r"\?\UNC\"),
+            "UNC verbatim 形态同样不得漏剥: {s}"
+        );
+    }
+}
+
+/// v3 批次 6：锚驱动树内 chat_log 枚举（独立直读者共享单一真相源）。
+/// 产出条件 = 锚 meta 齐全（受控 32hex id + 合法类型段）+ 树内文件已
+/// 物化；stem = 锚文件名（消毒键）；结果按路径升序。
+#[test]
+fn anchored_tree_chat_logs_enumerates_anchored_materialized_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    let logs = ws.join("logs").join("session_logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let id_a = "a".repeat(32);
+    let id_b = "b".repeat(32);
+
+    // ① 合法锚 + 已物化树 → 产出
+    std::fs::write(
+        logs.join("agent_main_session_ok.meta.json"),
+        format!(r#"{{"home_agent_id":"{id_a}","home_type":"chat"}}"#),
+    )
+    .unwrap();
+    let home_a = ws.join("agents").join("chat").join(&id_a).join("home");
+    std::fs::create_dir_all(&home_a).unwrap();
+    std::fs::write(home_a.join("chat_log.jsonl"), "{}\n").unwrap();
+
+    // ② 锚在、树未物化（create 后未言）→ 跳过
+    std::fs::write(
+        logs.join("agent_main_session_unborn.meta.json"),
+        format!(r#"{{"home_agent_id":"{id_b}","home_type":"chat"}}"#),
+    )
+    .unwrap();
+
+    // ③ id 不受控（非 32hex）→ 跳过
+    std::fs::write(
+        logs.join("agent_main_session_badid.meta.json"),
+        r#"{"home_agent_id":"../evil","home_type":"chat"}"#,
+    )
+    .unwrap();
+
+    // ④ 类型段非法 → 跳过
+    std::fs::write(
+        logs.join("agent_main_session_badtype.meta.json"),
+        format!(r#"{{"home_agent_id":"{id_b}","home_type":"not-a-segment"}}"#),
+    )
+    .unwrap();
+
+    // ⑤ 普通标题 meta（无锚字段）→ 跳过
+    std::fs::write(
+        logs.join("agent_main_session_title.meta.json"),
+        r#"{"title":"只是一份标题"}"#,
+    )
+    .unwrap();
+
+    // ⑥ 损坏 JSON → 跳过
+    std::fs::write(logs.join("broken.meta.json"), "{not json").unwrap();
+
+    // 平面 jsonl 干扰文件（枚举只认 .meta.json）
+    std::fs::write(logs.join("agent_main_session_flat.jsonl"), "{}\n").unwrap();
+
+    let out = anchored_tree_chat_logs_in_workspace(ws);
+    assert_eq!(out.len(), 1, "只有①产出");
+    let (path, stem) = &out[0];
+    assert_eq!(stem, "agent_main_session_ok");
+    assert_eq!(path, &home_a.join(TYPED_HOME_CHAT_LOG), "树内固定文件名");
+}
+
+/// 受控 id 形态校验（真相源自 session_home 上移）：32 位小写 hex。
+#[test]
+fn is_controlled_home_id_accepts_uuid_simple_only() {
+    assert!(is_controlled_home_id(&"0".repeat(32)));
+    assert!(is_controlled_home_id("abcdef1234567890abcdef1234567890"));
+    assert!(
+        !is_controlled_home_id("ABCDEF1234567890ABCDEF1234567890"),
+        "大写拒绝"
+    );
+    assert!(!is_controlled_home_id(&"g".repeat(32)), "非 hex 拒绝");
+    assert!(!is_controlled_home_id(&"a".repeat(31)), "长度不足拒绝");
+    assert!(!is_controlled_home_id("../evil"), "路径注入拒绝");
 }

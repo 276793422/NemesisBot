@@ -97,6 +97,11 @@ pub struct MatrixChannel {
     http: reqwest::Client,
     running: Arc<parking_lot::RwLock<bool>>,
     since_token: Arc<parking_lot::RwLock<Option<String>>>,
+    /// BUG-20261201-123：event_id 有界去重（base::EventDedup 家族件——
+    /// feishu/dingtalk/slack 三通道已接，本通道漏接）。/sync 语义下重复
+    /// 投递真实可达：next_batch 缺失轮（since 不推进）下轮重拉同窗口、
+    /// homeserver at-least-once 重推。键缺失保守放行宁重复不丢。
+    event_dedup: Arc<crate::base::EventDedup>,
     bus_sender: broadcast::Sender<InboundMessage>,
 }
 
@@ -129,6 +134,7 @@ impl MatrixChannel {
                 .map_err(|e| NemesisError::Channel(format!("HTTP client creation failed: {e}")))?,
             running: Arc::new(parking_lot::RwLock::new(false)),
             since_token: Arc::new(parking_lot::RwLock::new(None)),
+            event_dedup: Arc::new(crate::base::EventDedup::new()),
             bus_sender,
         })
     }
@@ -293,6 +299,77 @@ impl MatrixChannel {
         allow_from.is_empty() || crate::base::allow_list_contains(allow_from, sender)
     }
 
+    /// 快路径单事件解析 + 发布（BUG-20261201-123 抽取以便单测）。start()
+    /// spawn 的 sync loop 此前内联整套过滤（与 process_sync_events 慢路径
+    /// 是两套平行解析——BUG-20261121-055 msgtype 漂移即出自这个结构），
+    /// 行为面无法无服务器单测；现抽成关联函数锁行为。闸序与慢路径同口径：
+    /// event_type → sender 缺失/空 → bot 自身 → sender_allowed → msgtype →
+    /// 空 body → event_id 去重（发布前最后闸，被前置闸拦截的事件不占
+    /// 去重 FIFO 容量）。
+    fn publish_sync_event_json(
+        event: &serde_json::Value,
+        room_id: &str,
+        bot_user_id: &str,
+        allow_from: &[String],
+        dedup: &crate::base::EventDedup,
+        bus: &broadcast::Sender<InboundMessage>,
+    ) {
+        let event_type = event["type"].as_str().unwrap_or("");
+        if event_type != "m.room.message" {
+            return;
+        }
+
+        // BUG-20261201-123：sender 缺失/空闸——慢路径（typed 结构）此前
+        // 一直 continue，快路径 `unwrap_or("")` 后仅靠 sender_allowed 兜
+        // （allow_from 开放配置下空 sender 放行进 InboundMessage）——两路
+        // 径解析漂移，对齐慢路径。
+        let sender = event["sender"].as_str().unwrap_or("");
+        if sender.is_empty() {
+            debug!("[MatrixChannel] sync event missing sender, skipped");
+            return;
+        }
+
+        if sender == bot_user_id {
+            return;
+        }
+
+        if !Self::sender_allowed(allow_from, sender) {
+            return;
+        }
+
+        let msg_type = event["content"]["msgtype"].as_str().unwrap_or("");
+        if msg_type != "m.text" {
+            return;
+        }
+
+        let content = event["content"]["body"].as_str().unwrap_or("");
+        if content.is_empty() {
+            return;
+        }
+
+        // BUG-20261201-123：event_id 去重（base::EventDedup 家族件收编）。
+        // 键缺失保守放行宁重复不丢（feishu 同语义）。
+        if let Some(event_id) = event["event_id"].as_str()
+            && !event_id.is_empty()
+            && !dedup.check_and_record(event_id)
+        {
+            debug!("[MatrixChannel] duplicate event dropped: {event_id}");
+            return;
+        }
+
+        let inbound = InboundMessage::user_ingress(
+            "matrix".to_string(),
+            sender.to_string(),
+            room_id.to_string(),
+            content.to_string(),
+        )
+        .with_session_key(room_id.to_string());
+
+        if let Err(e) = bus.send(inbound) {
+            warn!("[MatrixChannel] failed to publish inbound message to bus: {e}");
+        }
+    }
+
     /// Processes events from a sync response.
     pub fn process_sync_events(
         &self,
@@ -341,6 +418,18 @@ impl MatrixChannel {
                             continue;
                         }
 
+                        // BUG-20261201-123：event_id 去重收编（base::EventDedup
+                        // 家族件——feishu/dingtalk/slack 同源，快路径同步收编）。
+                        // 发布前最后闸（前置闸拦截的事件不占 FIFO 容量）；键
+                        // 缺失保守放行宁重复不丢。
+                        if let Some(ref event_id) = event.event_id
+                            && !event_id.is_empty()
+                            && !self.event_dedup.check_and_record(event_id)
+                        {
+                            debug!("[MatrixChannel] duplicate event dropped: {event_id}");
+                            continue;
+                        }
+
                         messages.push((sender.clone(), room_id.clone(), content.to_string()));
                     }
                 }
@@ -385,6 +474,7 @@ impl Channel for MatrixChannel {
         let allow_from = self.config.allow_from.clone();
         let running = self.running.clone();
         let since_token = self.since_token.clone();
+        let event_dedup = self.event_dedup.clone();
 
         // BUG-20261125-021：冷启动拿 since token 的职责移入 spawn 的 sync
         // loop（loop 内带 backoff 重试直到拿到 token 或通道停止）。此处不再
@@ -524,56 +614,20 @@ impl Channel for MatrixChannel {
                 }
 
                 // Process room events
+                // BUG-20261201-123：内联五闸收编为关联函数（可无服务器单测）。
+                // 快路径行为面见 publish_sync_event_json 顶部注释。
                 if let Some(rooms) = body["rooms"]["join"].as_object() {
                     for (room_id, room_data) in rooms {
                         if let Some(events) = room_data["timeline"]["events"].as_array() {
                             for event in events {
-                                let event_type = event["type"].as_str().unwrap_or("");
-                                if event_type != "m.room.message" {
-                                    continue;
-                                }
-
-                                let sender = event["sender"].as_str().unwrap_or("");
-                                if sender == bot_user_id {
-                                    continue;
-                                }
-
-                                // allow_from access control — single source of truth
-                                // is `MatrixChannel::sender_allowed` (shared with
-                                // process_sync_events).
-                                if !Self::sender_allowed(&allow_from, sender) {
-                                    continue;
-                                }
-
-                                // BUG-20261121-055：msgtype 闸对齐 process_sync_events
-                                // （331 行）——两套解析此前只有 event_type/sender_allowed
-                                // 收编了单点，msgtype 检查漏收编：m.image/m.file/m.video
-                                // 的 body 是文件名、m.notice 是其他 bot 的系统通知（回
-                                // 环风险）、m.emote 是动作文本，全部当聊天文本喂 agent。
-                                // 只放行 m.text 与慢路径同口径。
-                                let msg_type = event["content"]["msgtype"].as_str().unwrap_or("");
-                                if msg_type != "m.text" {
-                                    continue;
-                                }
-
-                                let content = event["content"]["body"].as_str().unwrap_or("");
-                                if content.is_empty() {
-                                    continue;
-                                }
-
-                                let inbound = InboundMessage::user_ingress(
-                                    "matrix".to_string(),
-                                    sender.to_string(),
-                                    room_id.clone(),
-                                    content.to_string(),
-                                )
-                                .with_session_key(room_id.clone());
-
-                                if let Err(e) = bus.send(inbound) {
-                                    warn!(
-                                        "[MatrixChannel] failed to publish inbound message to bus: {e}"
-                                    );
-                                }
+                                Self::publish_sync_event_json(
+                                    event,
+                                    room_id,
+                                    &bot_user_id,
+                                    &allow_from,
+                                    &event_dedup,
+                                    &bus,
+                                );
                             }
                         }
                     }

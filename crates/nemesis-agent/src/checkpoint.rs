@@ -349,8 +349,8 @@ struct GitlinkEntry {
 }
 
 /// checkpoint-git 关：git2（libgit2 ~1.5MB）不编译。空形态**刻意保留**
-/// `git: Option<GitBackend>` 字段形与全部 `self.git` 读点的编译面；
-/// `try_git_backend` 恒 None → JSON 快照回落自然接管，行为与
+/// `git: OnceLock<Option<GitBackend>>` 槽形与全部 `git_backend()` 读点的
+/// 编译面；`try_git_backend` 恒 None → JSON 快照回落自然接管，行为与
 /// 「无.git」完全一致（逐 turn JSON 文件、rewind/undo 照常）。
 #[cfg(not(feature = "checkpoint-git"))]
 struct GitBackend {}
@@ -360,7 +360,15 @@ struct GitBackend {}
 pub struct CheckpointStore {
     dir: Option<PathBuf>,
     root: PathBuf,
-    git: Option<GitBackend>,
+    /// 影子库位置（懒探测输入；构造期只存路径零 fs 副作用）。
+    shadow: PathBuf,
+    /// git 后端**懒探测槽**（2026-11-30 项目 home 惰性物化）：构造期不再
+    /// 探测 `.git`/init 影子库——首次经 [`Self::git_backend`] 访问才执行
+    /// （OnceLock 全局恰一次；`None` = 已探测且无后端，JSON 回落不重试）。
+    /// 动机：项目 loop 装配发生在 boot/projects.create——构造期探测会把
+    /// `checkpoints/repo.git` 在零会话时提前落盘（「项目有会话之后才有
+    /// 资产」纪律；项目目录带 .git 时 init_shadow 是真实写副作用）。
+    git: std::sync::OnceLock<Option<GitBackend>>,
     inner: Mutex<Inner>,
     /// gc 钩子（config 开关 + undo/redo 栈下界查询闭包）。None = 未装
     /// 配（gc 全路径零触碰）；`cfg.enabled=false` 同样零触碰。默认关。
@@ -455,8 +463,10 @@ impl CheckpointStore {
     /// persistence (in-memory only for the session).
     ///
     /// Backend selection：`{root}/.git` 存在且为**目录** → git 影子库；
-    /// 其余（无.git /.git 文件 / 初始化失败）→ JSON 回落。模式在构造期
-    /// 固定，运行中新建.git 不热切换（诚实边界，见模块文档）。
+    /// 其余（无.git /.git 文件 / 初始化失败）→ JSON 回落。探测**懒执行**
+    /// （首次经 [`Self::git_backend`] 访问时一次性固定，构造期零 fs 副作用
+    /// ——2026-11-30 项目 home 惰性物化）；固定后运行中新建.git 不热切换
+    /// （诚实边界，见模块文档）。
     pub fn new(dir: Option<PathBuf>, root: PathBuf) -> Self {
         // 默认影子库位置：logs 家族（主 loop 布局，`{root}/logs/checkpoints.git`）。
         let shadow = nemesis_path::logs_dir_in_workspace(&root).join("checkpoints.git");
@@ -473,11 +483,13 @@ impl CheckpointStore {
     }
 
     fn build(dir: Option<PathBuf>, root: PathBuf, shadow: PathBuf) -> Self {
-        let git = Self::try_git_backend(&root, &shadow);
+        // 懒探测纪律：构造期不触碰 root/.git、不 init 影子库——首次 git
+        // 访问（git_backend()）才固定后端。load() 只读（目录缺席 = 空载）。
         let store = Self {
             dir,
             root,
-            git,
+            shadow,
+            git: std::sync::OnceLock::new(),
             inner: Mutex::new(Inner {
                 done: Vec::new(),
                 cur: HashMap::new(),
@@ -490,9 +502,24 @@ impl CheckpointStore {
         store
     }
 
-    /// 诊断口：本 store 实际启用的后端。
+    /// git 后端懒解析（全部读点的单一访问点）。首次访问执行 `.git` 探测 +
+    /// 影子库 init/open + 自愈 + alternates（[`Self::try_git_backend`]，
+    /// OnceLock 保证全局恰一次）；探测失败 = JSON 回落并缓存（不重试）。
+    ///
+    /// 锁纪律注记：本函数自身不取 op_lock/inner——并发首访由 OnceLock
+    /// 串行（赢家执行 fs 副作用，输家等结果），不与 op_lock 产生嵌套；
+    /// 惰性 init 与首个影子库操作天然互斥（其他线程的影子操作也要先过
+    /// 本闸拿句柄）。
+    fn git_backend(&self) -> Option<&GitBackend> {
+        self.git
+            .get_or_init(|| Self::try_git_backend(&self.root, &self.shadow))
+            .as_ref()
+    }
+
+    /// 诊断口：本 store 实际启用的后端（触发懒探测——诊断查询固定后端，
+    /// 与「实际启用」语义一致）。
     pub fn backend(&self) -> CheckpointBackend {
-        if self.git.is_some() {
+        if self.git_backend().is_some() {
             CheckpointBackend::Git
         } else {
             CheckpointBackend::Json
@@ -1143,7 +1170,7 @@ impl CheckpointStore {
     ///   用唯一名，重放场景覆盖同 id 的旧捕获是安全语义）。
     /// - JSON 形态（工作区无真实 `.git`）诚实 Err——可审分支只有在有
     ///   真实.git 可合入时才有行动意义，不为无.git 工作区造 standalone
-    ///   影子（构造期后端选型契约不变）。
+    ///   影子（首次访问后端选型契约不变）。
     #[cfg(feature = "checkpoint-git")]
     pub fn capture_delivery_branch(
         &self,
@@ -1152,8 +1179,7 @@ impl CheckpointStore {
     ) -> Result<DeliveryBranchCapture, String> {
         Self::validate_branch_name(branch)?;
         let gb = self
-            .git
-            .as_ref()
+            .git_backend()
             .ok_or_else(|| "影子库不可用（JSON 形态），无法捕获交付分支".to_string())?;
         let _op = gb.op_lock.lock();
         let mut repo = gb.open()?;
@@ -1236,8 +1262,7 @@ impl CheckpointStore {
     ) -> Result<(String, bool), String> {
         Self::validate_branch_name(branch)?;
         let gb = self
-            .git
-            .as_ref()
+            .git_backend()
             .ok_or_else(|| "影子库不可用（JSON 形态），无法读取交付分支".to_string())?;
         let _op = gb.op_lock.lock();
         let repo = gb.open()?;
@@ -1261,8 +1286,7 @@ impl CheckpointStore {
     #[cfg(feature = "checkpoint-git")]
     pub fn delivery_branch_refs(&self) -> Result<Vec<String>, String> {
         let gb = self
-            .git
-            .as_ref()
+            .git_backend()
             .ok_or_else(|| "影子库不可用（JSON 形态），无交付分支".to_string())?;
         let _op = gb.op_lock.lock();
         let repo = gb.open()?;
@@ -1352,7 +1376,7 @@ impl CheckpointStore {
         // 直接撞影子库 index.lock，败者 turn tree=None → rewind 落到更早
         // tree 过度回退。
         #[cfg(feature = "checkpoint-git")]
-        let tree_hex = match self.git.as_ref() {
+        let tree_hex = match self.git_backend() {
             Some(gb) => {
                 let _op = gb.op_lock.lock();
                 match gb
@@ -1433,7 +1457,7 @@ impl CheckpointStore {
         if change.path.is_empty() {
             return;
         }
-        let in_git_mode = self.git.is_some();
+        let in_git_mode = self.git_backend().is_some();
         // Read current content (resolved against root) BEFORE taking the lock.
         let content = if in_git_mode && self.path_inside_root(&change.path) {
             None // tree 覆盖，不双份存
@@ -1796,7 +1820,7 @@ impl CheckpointStore {
         };
         #[cfg(feature = "checkpoint-git")]
         if has_post
-            && let Some(gb) = self.git.as_ref()
+            && let Some(gb) = self.git_backend()
             && let (Some(target_hex), Some(reference_hex)) =
                 (scan_target_hex, self.latest_tree_hex())
         {
@@ -2090,7 +2114,7 @@ impl CheckpointStore {
                 // 是 git 时代**（c.tree.is_some()——跨模式安全：.git 消失后以
                 // JSON 形态加载 git 时代的索引，绝不能按 JSON 语义误删）。
                 // 纯 JSON 时代记录（tree=None）维持原语义：None = 不存在须删除。
-                let git_mode = self.git.is_some();
+                let git_mode = self.git_backend().is_some();
                 let mut hybrid: Vec<(String, Option<String>)> = Vec::new();
                 // 快照捕获失败集（BUG-20261117-058）：content=None 且声明
                 // 是 Modify/Delete = 基线读取失败（非 UTF-8 / 文件被锁 /
@@ -2149,7 +2173,7 @@ impl CheckpointStore {
 
         // ----：repo 锁内做 tree diff + checkout，随即放锁 ----
         #[cfg(feature = "checkpoint-git")]
-        let mut result = match self.git.as_ref() {
+        let mut result = match self.git_backend() {
             Some(gb) => {
                 // （BUG-20261119-205）：持 op_lock——git_restore 内部
                 // write_current_tree + checkout_tree 与并发会话 begin 的
@@ -2351,7 +2375,7 @@ impl CheckpointStore {
     /// 不一致。JSON 形态返回 None（redo 文件步诚实跳过，语义不变）。
     #[cfg(feature = "checkpoint-git")]
     pub fn current_tree_hex(&self) -> Option<String> {
-        let gb = self.git.as_ref()?;
+        let gb = self.git_backend()?;
         // （BUG-20261119-205）：持 op_lock——与 begin/restore 的 index 写入
         // 互斥（redo 采集实时树与并发 turn begin 同窗并发是常态序列）。
         let _op = gb.op_lock.lock();
@@ -2425,7 +2449,7 @@ impl CheckpointStore {
     /// 不参与（redo 诚实边界）。
     #[cfg(feature = "checkpoint-git")]
     pub fn restore_to_tree(&self, tree_hex: &str) -> Result<RestoreReport, String> {
-        let Some(gb) = self.git.as_ref() else {
+        let Some(gb) = self.git_backend() else {
             return Err("影子库不可用（JSON 形态），无法按 tree 恢复文件".to_string());
         };
         let _op = gb.op_lock.lock();
@@ -2452,7 +2476,7 @@ impl CheckpointStore {
     /// 与既有 best-effort 守卫同语义（redo 本就带 file_restore 不完整注记）。
     #[cfg(feature = "checkpoint-git")]
     pub fn conflict_scan_since_tree(&self, base_tree_hex: &str) -> Option<Vec<String>> {
-        let gb = self.git.as_ref()?;
+        let gb = self.git_backend()?;
         let _op = gb.op_lock.lock();
         let mut repo = gb.open().ok()?;
         // git2 借用纪律（同 git_restore）：先做可变操作（index 写入），
@@ -2602,7 +2626,7 @@ impl CheckpointStore {
         tree_hex: &str,
         path: &str,
     ) -> Result<Option<String>, String> {
-        let Some(gb) = self.git.as_ref() else {
+        let Some(gb) = self.git_backend() else {
             return Err("影子库不可用（JSON 形态），无法按 tree 读文件".to_string());
         };
         let _op = gb.op_lock.lock();

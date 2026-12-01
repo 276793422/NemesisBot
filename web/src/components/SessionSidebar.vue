@@ -235,14 +235,26 @@ async function commitRename() {
   }
 }
 
-/** F10：移除项目——确认文案钉死「仅解除分组，不删除会话与项目目录内的
- *  任何文件」；确认后组头消失，其会话落「已移除」灰组。 */
-async function removeProject(key: string, name: string) {
+/** F10：移除项目——两个危险位（新④ / v3 批次 5）。默认「移除项目」仅
+ *  解除分组，确认文案钉死「仅解除分组，不删除会话与项目目录内的任何文
+ *  件」；「移除并删除会话」把名下会话逐个级联软删进回收站（可恢复），
+ *  确认文案如实写明删除语义；部分失败 toast 留盘清单（落灰组可复查）。 */
+async function removeProject(key: string, name: string, deleteSessions = false) {
   closeMenus()
-  if (!confirm(`移除项目「${name}」？仅解除分组，不删除会话与项目目录内的任何文件。`)) return
+  const msg = deleteSessions
+    ? `移除项目「${name}」并删除其全部会话？会话将移入回收站（可恢复）；项目目录内的其他文件不受影响。`
+    : `移除项目「${name}」？仅解除分组，不删除会话与项目目录内的任何文件。`
+  if (!confirm(msg)) return
   try {
-    await sessionStore.removeProject(key)
+    const r = await sessionStore.removeProject(key, deleteSessions)
     unpinProjectIfRemoved(key)
+    if (deleteSessions) {
+      if (r.failedCount > 0) {
+        toast.error(`移除完成，但 ${r.failedCount} 个会话删除失败（留在盘上，已落「已移除」灰组）`)
+      } else {
+        toast.success('已解除分组；名下会话已移入回收站（可恢复）')
+      }
+    }
   } catch (e: any) {
     toast.error(typeof e === 'string' ? e : e?.message || '移除失败')
   }
@@ -894,6 +906,7 @@ function relTime(ts: string): string {
             <button class="menu-item" @click="startRename(grp.key, grp.header.name)">✏ 重命名</button>
             <button class="menu-item" @click="toggleProjectPin(grp.key)">{{ isProjectPinned(grp.key) ? '取消置顶' : '置顶项目' }}</button>
             <button class="menu-item danger" @click="removeProject(grp.key, grp.header.name)">移除项目</button>
+            <button class="menu-item danger" @click="removeProject(grp.key, grp.header.name, true)">移除并删除会话</button>
           </div>
         </div>
 

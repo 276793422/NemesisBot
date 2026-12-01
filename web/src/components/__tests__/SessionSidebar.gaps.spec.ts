@@ -127,7 +127,7 @@ beforeEach(() => {
   clearMock.mockReset().mockResolvedValue({})
   exportMock.mockReset().mockResolvedValue({ messages: [] })
   turnsMock.mockReset().mockResolvedValue({ turns: [], total_messages: 0, total_turns: 0 })
-  removeProjectMock.mockReset().mockResolvedValue({ removed: P1 })
+  removeProjectMock.mockReset().mockResolvedValue({ removed: P1, deleted_sessions: 0, failed_sessions: [] })
   renameProjectMock.mockReset().mockResolvedValue({ project: { ...P1, name: '改名' } })
   openProjectDirMock.mockReset().mockResolvedValue({ opened: 'C:/x' })
   snoozeMock.mockReset().mockResolvedValue({})
@@ -570,16 +570,19 @@ describe('SessionSidebar 暂停（B11）与徽标', () => {
     expect(await run('90 分钟')).toBe('5400')
     expect(await run('2 小时')).toBe('7200')
     expect(await run('3 天')).toBe('259200')
-    // RFC3339 透传（实现拒过去时刻——硬编码日期是定时炸弹，跑在硬编码
-    // 时刻之后必红；改运行期未来时刻，透传 = toISOString 归一）。
-    const future = new Date(Date.now() + 60 * 60 * 1000)
-    future.setMilliseconds(0)
-    const iso = await run(future.toISOString())
-    expect(iso).toBe(future.toISOString())
+    // 未来时刻动态生成（实现拒过去时刻——硬编码日期是定时炸弹，动态生成
+    // 永久免疫）；输入剥毫秒，保留「无毫秒 Z → .000Z 规格化」断言面。
+    const isoInput = new Date(Date.now() + 3_600_000)
+        .toISOString()
+        .replace(/\.\d{3}Z$/, 'Z')
+    const iso = await run(isoInput)
+    expect(iso).toBe(new Date(isoInput).toISOString())
     // offset 形态（+00:00 而非 Z）同样接受并归一。
-    const offsetForm = future.toISOString().replace('Z', '+00:00')
+    const offsetForm = new Date(Date.now() + 7_200_000)
+        .toISOString()
+        .replace('Z', '+00:00')
     const rough = await run(offsetForm)
-    expect(rough).toBe(future.toISOString())
+    expect(rough).toBe(new Date(offsetForm).toISOString())
     w.unmount()
   })
 
@@ -891,7 +894,7 @@ describe('SessionSidebar 会话置顶与项目置顶', () => {
     expect(w.find('.group-header .pin-flag').exists()).toBe(true)
     await clickGroupMenu(w, 'p1', '移除项目')
     await flushPromises()
-    expect(removeProjectMock).toHaveBeenCalledWith('p1')
+    expect(removeProjectMock).toHaveBeenCalledWith('p1', false)
     expect(localStorage.getItem('nb_pinned_projects')).toBe('[]') // unpinProjectIfRemoved
     expect(w.findAll('.group-header .group-name').map((n: any) => n.text().trim())).toEqual(['已移除'])
     expect(w.find('.session-item[data-session-id="x1"]').exists()).toBe(true)

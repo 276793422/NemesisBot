@@ -257,6 +257,43 @@ pub fn fork_session_opts(
 
     let new_key = unique_key(store, source_key, requested_new_key);
 
+    // v3 批次 1：fork 锚继承前置。create_chat_log_exclusive → log_path 的
+    // 定形内联是 new_key 的首个写触点，彼时 meta 无锚无绑定 → 定形按
+    // placement（缺省 chat）分配 uuid 定段——项目 fork 的 project_id 此刻
+    // 还没继承（原绑定继承在 create 之后），会被定形成 chat 段；而后续
+    // fork_copy_session_home（资产携带面）以新会话自身锚为准不再改锚——
+    // 落错段的树将永远是落错段的。修法 = 在 jsonl 首写前把继承真相预写
+    // 进 meta，让定形首触即见完整裁决（与 live admission「先写 meta 后
+    // 落盘」同一不变量）：
+    // - 源 typed 锚：新会话锚一次 RMW 预写（独立 uuid + 源类型段）——
+    //   定形快路径直落 agents/{源类型}/{uuid}/home（C14 分支随源类型段）；
+    // - 源存量绑定（有 id 无类型段）：不预写锚——v3 收敛目标下新会话按
+    //   placement 定形（chat/项目提升），自身自洽无分裂（源存量绑定会话
+    //   的记录面在平面位由存量判据保护，分支是新纪元会话进树）；
+    // - 项目绑定继承统一提前（typed 源也写——锚在场时 placement 不被
+    //   询问，写了无害且 meta 早完整；下方 step-2 继承块保持不动，同值
+    //   upsert 幂等 + store 镜像照旧）。
+    // 已知窄窗（接受）：unique_key 的 check-then-use 竞态败北臂
+    // （AlreadyExists）不回收预写锚字段——并发同名 fork 双方都预写时后写
+    // 覆盖先写，最坏 = 胜者锚指向败者 uuid（读侧 miss → store json
+    // self-heal 重建兜底，降级不丢历史）；窗口要求两个并发 fork 收敛到
+    // 同一派生键，概率远低于危害等级，不值得为它加选择性字段回收。
+    let src_meta = chat_log::read_session_meta_full(source_key);
+    let src_type = src_meta.as_ref().and_then(|m| {
+        m.home_type
+            .as_deref()
+            .filter(|t| nemesis_path::session_kind::is_valid_type_segment(t))
+    });
+    if let Some(t) = src_type {
+        let new_uuid = uuid::Uuid::new_v4().simple().to_string();
+        chat_log::write_session_home_anchor(&new_key, &new_uuid, Some(t));
+    }
+    if let Some(meta) = src_meta.as_ref()
+        && let (Some(pid), Some(ppath)) = (meta.project_id.clone(), meta.project_path.clone())
+    {
+        chat_log::write_session_project(&new_key, &pid, &ppath);
+    }
+
     // 1) jsonl side: verbatim copy of the picked prefix. MUST happen before
     // the store side: `get_or_create` below would otherwise consult its
     // self-heal layer against a not-yet-existing file (harmless either way,

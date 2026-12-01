@@ -855,6 +855,10 @@ pub(super) fn inject_spawn_fn(
                                 // 子代理可见性：会话键/注册表 id 同键；取消
                                 // 令牌直达执行链（注册表 cancel 面）。
                                 session_key_override: Some(registry_id.clone()),
+                                // v3 批次 3（B7）：报文归因随父会话——合成
+                                // ConversationStart 用父键路由，LLM 报文落
+                                // 父会话 home/llm/ 的 `_subagent` 轮目录。
+                                log_session_key: Some(parent_session_key.clone()),
                                 cancel_token: Some(cancel_token.clone()),
                                 registry_id: Some(registry_id.clone()),
                                 // 所有权血统（堵洞①）：子代理 root 盖父 root。
@@ -983,6 +987,9 @@ pub(super) fn inject_spawn_fn(
                                         // 子代理可见性：会话键/注册表 id 同键；
                                         // 取消令牌直达执行链；完成状态自动收尾。
                                         session_key_override: Some(bg_registry_id.clone()),
+                                        // v3 批次 3（B7）：后台子代理报文归因同
+                                        // 前台——随父会话（`_subagent` 轮目录）。
+                                        log_session_key: Some(bg_parent_session_key.clone()),
                                         cancel_token: Some(bg_cancel_token.clone()),
                                         registry_id: Some(bg_registry_id.clone()),
                                         // 所有权血统（堵洞①）：后台子代理同盖父 root。
@@ -1179,12 +1186,13 @@ pub(crate) fn resolve_image_model(
 }
 
 /// 常驻路由的 agent 身份解析闭包（统一定义 = tasks.db agents 表
-/// 经进程槽 manager 现读——loop 建成早于实体 seed（首次 boot 时序：
-/// build_agent_loop 先于 agents 桥 seed），静态绑定必空，只能调用时解析）。
-/// 谓词选中记录 → `(agent_id, exec_root)`（exec_root 来自记录——main=
-/// workspace / project=项目目录 / selfbuilt=home，supervisor spawn 时写进
-/// 子进程 env）；manager 未装 / 记录缺席 / 读库失败 = `None`（工具调用时
-/// 诚实回落 per-call 路径）。
+/// 经进程槽 manager 现读——loop 建成早于实体引导（首次 boot 时序：
+/// build_agent_loop 先于 agents 桥），静态绑定必空，只能调用时解析）。
+/// 谓词选中记录 → `(agent_id, exec_root)`（exec_root 来自记录——
+/// project=项目目录 / selfbuilt=home，supervisor spawn 时写进子进程
+/// env）；manager 未装 / 记录缺席 / 读库失败 = `None`（工具调用时
+/// 诚实回落 per-call 路径）。main 不走本闭包（无实体，静态合成，
+/// 见 agent_factory/main.rs）。
 pub(super) fn persistent_resolve_by(
     pred: impl Fn(&nemesis_taskstore::AgentRecord) -> bool + Send + Sync + 'static,
 ) -> std::sync::Arc<dyn Fn() -> Option<(String, std::path::PathBuf)> + Send + Sync> {
@@ -1633,21 +1641,82 @@ pub(super) fn memory_manager_for_namespace(
 /// 姊妹函数——namespace 的唯一历史用途就是拼 data_dir，项目形态 data_dir
 /// 落 agent home，不经 workspace 拼路径）。总开关关 = None（全域一致关闭，
 /// 项目域不旁路）；目录由调用方（build 侧物化）保证在场。
+///
+/// v3 批次 4 三闸（域 manager 装配单点，全部域形态消费方同源生效——
+/// fork 域 / 项目固定臂 / 自建 namespace 域 / worker 域 / 注入解析臂）：
+/// - **⑤ 前置闸**：主 manager 缺席或主域向量未启用（插件缺席/被释放）=
+///   域构造诚实拒绝（None → 调用方回落固定臂/主域）——不构造一个注定
+///   init 失败的域实例（绕开 plugin PERMANENTLY_FREED 边缘约束，也杜绝
+///   ③ 的插件缺席写全局配置路径在本函数触发）；
+/// - **③ 域形态构造**：`with_config_dir_for_domain`——init 失败只降级本
+///   域（fail-closed），绝不写共享 config.enhanced_memory.json 翻转全局
+///   开关、绝不回落主池（回落 = 会话记忆泄进全局池，违反分离制）；
+/// - **② recall gate 随域挂**：每域 manager 构造时同源装配质量闸（与
+///   主 manager 装配点同构造；gate 是 manager 实例字段，注入/工具两路
+///   都过同一闸）。
 #[cfg(feature = "memory")]
 pub(super) fn memory_manager_for_data_dir(
     shared: &SharedResources,
     data_dir: &std::path::Path,
 ) -> Option<Arc<nemesis_memory::manager::MemoryManager>> {
-    shared.memory_manager.as_ref()?;
-    let mgr = Arc::new(nemesis_memory::manager::MemoryManager::with_config_dir(
-        data_dir,
-        &shared.workspace_dir().join("config"),
-    ));
+    let main_mgr = shared.memory_manager.as_ref()?;
+    if !main_mgr.is_vector_enabled() {
+        return None;
+    }
+    let mgr = Arc::new(
+        nemesis_memory::manager::MemoryManager::with_config_dir_for_domain(
+            data_dir,
+            &shared.workspace_dir().join("config"),
+        ),
+    );
     // #47 记忆投毒隔离：命名空间/项目域与主 workspace 同源双信号内容闸
     //（项目域不旁路）。
     #[cfg(feature = "security")]
     crate::memory_content_gate::install_content_gate(&mgr, &shared.workspace_dir());
+    // ② recall gate 随域挂（config 快照即取即放，guard 不跨 await）。
+    let cfg_snapshot = shared.config_store.handle().read().clone();
+    if let Some(gate) = crate::recall_gate::build_recall_gate(&cfg_snapshot) {
+        mgr.set_recall_gate(gate);
+    }
     Some(mgr)
+}
+
+/// v3 批次 4（①）：注入通道会话域解析器装配单一入口（主 loop 与
+/// spec/项目 loop 同源）。三合一：解析真相源
+/// [`nemesis_agent::session_home::resolve_session_memory_domain`]、
+/// 域构造单点 [`memory_manager_for_data_dir`]、闭包局部缓存。返回
+/// `session_key → Option<Arc<MemoryManager>>`：`Some` = fork / 新建项目
+/// （home_type=project）/ 新建 cluster worker（home_type=cluster）会话的
+/// 私有池 manager；`None` = 回落调用方的固定臂（主 loop=主域全局池、
+/// spec loop=项目镜像域/自建域，普通会话行为零变化）。缓存只收 `Some`
+/// （`None` 每轮重解析——前置闸早退是廉价路径，会话 home 惰性绑定后能
+/// 及时跟上）；缓存随闭包生灭（loop 重建 = 重新读配置语义保持）。
+#[cfg(feature = "memory")]
+pub(super) fn build_inject_domain_resolver(
+    shared: &Arc<SharedResources>,
+) -> Arc<dyn Fn(&str) -> Option<Arc<nemesis_memory::manager::MemoryManager>> + Send + Sync> {
+    let homes_root = shared.workspace_dir().to_path_buf();
+    let shared_for_domains = shared.clone();
+    let cache: Arc<
+        parking_lot::Mutex<
+            std::collections::HashMap<String, Option<Arc<nemesis_memory::manager::MemoryManager>>>,
+        >,
+    > = Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()));
+    Arc::new(move |session_key: &str| {
+        let dir =
+            nemesis_agent::session_home::resolve_session_memory_domain(&homes_root, session_key)?;
+        {
+            let guard = cache.lock();
+            if let Some(m) = guard.get(session_key) {
+                return m.clone();
+            }
+        }
+        let built = memory_manager_for_data_dir(&shared_for_domains, &dir);
+        if built.is_some() {
+            cache.lock().insert(session_key.to_string(), built.clone());
+        }
+        built
+    })
 }
 /// 距下一个本地午夜的秒数（naive 墙钟差，不做时区查找）。
 ///

@@ -260,3 +260,64 @@ fn test_parse_email_headers_unfolds_folded_subject() {
     let (_, subject, _, _) = parse_email_headers(&responses);
     assert_eq!(subject, "meeting tomorrow at noon", "got: {subject:?}");
 }
+
+// ==================== 骨架行锚定精确性（literal 误判修复） ====================
+
+#[test]
+fn test_parse_email_headers_braced_header_lines_not_literal() {
+    // 头值含花括号对（RFC 5321 local-part 合法含 `{}`、Subject 常见 `{id}`
+    // 形态）不得误判为 IMAP literal 骨架行——宽松 contains('{') 判定会把
+    // 该行跳过丢弃 + in_literal 永久置位：From 丢失 = chat_id 提取失败 →
+    // 发布闸丢弃且 STORE \Seen 已先行 = 静默永久丢信。
+    let responses = vec![
+        "* 1 FETCH (UID 1 BODY[HEADER] {96}".to_string(),
+        "From: admin{1}@example.com".to_string(),
+        "Subject: [issue {42}] done".to_string(),
+        "Message-ID: <m7@example.com>".to_string(),
+        ")".to_string(),
+    ];
+    let (from, subject, message_id, _) = parse_email_headers(&responses);
+    assert_eq!(from, "admin{1}@example.com", "got: {from:?}");
+    assert_eq!(subject, "[issue {42}] done", "got: {subject:?}");
+    assert_eq!(message_id, "m7@example.com");
+    // 端到端：提取地址干净（发布/回信路径可用）
+    assert_eq!(extract_email_address(&from), "admin{1}@example.com");
+}
+
+#[test]
+fn test_parse_email_headers_trailing_literal_still_anchored() {
+    // 修复不得破坏骨架行锚定：行尾 {N} 纯数字仍置 in_literal，后续头行
+    // 进 header_data 可提取（KeepExisting 路径语义保真）。
+    let responses = vec![
+        "* 1 FETCH (UID 1 BODY[HEADER] {52}".to_string(),
+        "From: alice@example.com".to_string(),
+        "Subject: {just} plain".to_string(),
+        ")".to_string(),
+    ];
+    let (from, subject, _, _) = parse_email_headers(&responses);
+    assert_eq!(from, "alice@example.com", "got: {from:?}");
+    assert_eq!(subject, "{just} plain", "got: {subject:?}");
+}
+
+#[test]
+fn test_trailing_literal_size_shapes() {
+    use nemesis_mail_protocol::trailing_literal_size;
+    assert_eq!(
+        trailing_literal_size("* 1 FETCH (BODY[TEXT] {10}"),
+        Some(10)
+    );
+    assert_eq!(trailing_literal_size("x {0}"), Some(0));
+    assert_eq!(trailing_literal_size("* 1 FETCH (BODY[] {}"), None);
+    assert_eq!(
+        trailing_literal_size("* 1 FETCH (BODY[] {99999999999}"),
+        None,
+        "11 位超 usize 解析安全上限"
+    );
+    assert_eq!(trailing_literal_size("* 1 FETCH (BODY[] {12a}"), None);
+    assert_eq!(trailing_literal_size("{10} tail"), None);
+    assert_eq!(trailing_literal_size("plain line"), None);
+    // 修复面：行中花括号对 / 非数字花括号组 = 非 literal（头行不丢）
+    assert_eq!(trailing_literal_size("Subject: [issue {42}] done"), None);
+    assert_eq!(trailing_literal_size("From: admin{1}@example.com"), None);
+    assert_eq!(trailing_literal_size("Subject: {urgent} server down"), None);
+}

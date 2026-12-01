@@ -549,8 +549,17 @@ fn test_fork_writes_parent_lineage_meta() {
     assert_eq!(after.parent.as_deref(), Some(src.as_str()));
     assert_eq!(after.forked_at_turn, Some(2));
 
-    // 源会话不带血缘 meta（血缘只属于新分支）。
-    assert!(crate::chat_log::read_session_meta_full(&src).is_none());
+    // 源会话不带血缘 meta（血缘只属于新分支）。v3 定形后 seed 的 append
+    // 会给源建锚 meta（home_agent_id/home_type，记录面树内收敛），血缘
+    // 字段缺席而非 meta 文件缺席才是本契约的 v3 形态。
+    let src_meta = crate::chat_log::read_session_meta_full(&src);
+    assert!(
+        src_meta
+            .as_ref()
+            .map(|m| m.parent.is_none())
+            .unwrap_or(true),
+        "源会话不带血缘（parent 字段缺席）"
+    );
 
     delete_chat_log(&info.new_key);
     delete_chat_log(&src);
@@ -586,13 +595,19 @@ fn test_fork_inherits_project_binding() {
         )
     );
     let reopened = SessionStore::new_with_storage(dir.path());
+    // v3 双根感知（D21）：fork 预写锚（源 typed 锚继承）→ save 的写位分派
+    // 把 store json 落 singleton 树 `home/session.json`，不在本 store 的
+    // tempdir 平面根下——重开 store 的枚举面（load_from_disk）只见自己根内
+    // 文件，必须走 Z1 get_or_create 磁盘回填（读候选树内优先，与生产读路径
+    // 同源）才能命中树内快照。
+    reopened.get_or_create(&info.new_key);
     assert_eq!(
         reopened.get_project(&info.new_key),
         (
             Some("p-deadbeef".to_string()),
             Some("/tmp/proj_x".to_string())
         ),
-        "绑定随 save 落盘"
+        "绑定随 save 落盘（Z1 磁盘回填双读候选命中树内快照）"
     );
 
     // 无绑定源：fork 后仍无绑定（meta 只带 血缘，project 双字段缺席）。
@@ -896,4 +911,67 @@ fn test_fork_anchor_relocation_consumes_chat_log_truth_source() {
         crate::chat_log::resolve_anchor_index(&rows, 1, Some("   ")).unwrap(),
         1
     );
+}
+
+/// v3 批次 1 回归锁：typed 源的 fork 分支随源类型段（锚继承前置）——
+/// create_chat_log_exclusive 的定形内联是 new_key 的首个写触点，锚继承
+/// 前置让它首触即见完整锚。旧形态（锚在 create 之后由 fork_copy 改写）
+/// 分支被定形成 chat 段：项目 fork 落错类型段，且 fork_copy 整树复制 +
+/// 改锚双因让切断 jsonl 成孤儿（读侧拿到源全量副本，切断点静默丢失）。
+#[test]
+fn test_fork_typed_source_anchor_inherited_before_shape() {
+    let src = unique_src();
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new_with_storage(store_dir.path());
+    // 源 = typed 会话：锚先写（定形快路径），jsonl 随后落在
+    // agents/project/{src_id}/home。
+    let src_id = uuid::Uuid::new_v4().simple().to_string();
+    crate::chat_log::write_session_home_anchor(&src, &src_id, Some("project"));
+    seed_clean_log(&src);
+    let ws = nemesis_path::default_path_manager().workspace();
+    let src_tree =
+        nemesis_path::resolve_typed_agent_home_in_workspace(&ws, Some("project"), &src_id);
+    assert!(
+        src_tree.join("chat_log.jsonl").is_file(),
+        "前置：源 jsonl 落 project 类型段树: {:?}",
+        src_tree.join("chat_log.jsonl")
+    );
+
+    let info = fork_session(&store, &src, None, Some(2)).expect("fork ok");
+    let new_key = &info.new_key;
+    // 分支锚：类型段随源（project），uuid 独立（一次 RMW 预写）。
+    let meta = crate::chat_log::read_session_meta_full(new_key).expect("new key meta");
+    assert_eq!(
+        meta.home_type.as_deref(),
+        Some("project"),
+        "分支随源类型段（锚继承前置）"
+    );
+    let new_id = meta
+        .home_agent_id
+        .as_deref()
+        .expect("分支锚已预写（jsonl 首写前）")
+        .to_string();
+    assert_ne!(new_id, src_id, "分支 uuid 独立于源");
+    // jsonl 落 typed 树（定形首触即见完整锚的正面证据）。
+    let new_tree =
+        nemesis_path::resolve_typed_agent_home_in_workspace(&ws, Some("project"), &new_id);
+    assert!(
+        new_tree.join("chat_log.jsonl").is_file(),
+        "分支 jsonl 落 project 类型段树: {:?}",
+        new_tree.join("chat_log.jsonl")
+    );
+    // 分支内容 = 切断前缀（fork 语义本身不受锚继承前置影响）。
+    let (rows, _, _, _) = read_chat_log(new_key, usize::MAX, None);
+    assert_eq!(rows.len(), 4, "at_turn=2 保留前两轮 4 行");
+
+    // 清理（typed 树 + 平面兜底 + meta；父壳 best-effort）。
+    let _ = std::fs::remove_dir_all(&new_tree);
+    let _ = std::fs::remove_dir_all(&src_tree);
+    for tree in [&new_tree, &src_tree] {
+        if let Some(shell) = tree.parent() {
+            let _ = std::fs::remove_dir(shell);
+        }
+    }
+    delete_chat_log(new_key);
+    delete_chat_log(&src);
 }

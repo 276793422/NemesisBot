@@ -1328,6 +1328,104 @@ async fn run_detached_emits_observer_lifecycle_for_request_logging() {
     );
 }
 
+/// B7（v3 批次 3）回归锁：合成 ConversationStart 的 session_key 必须是
+/// 归因键（`log_session_key` = 父会话键），不是 `subagent:` 派生键——
+/// RequestLoggerObserver 按该键把 LLM 报文路由进归属会话 home/llm/
+/// （`_subagent` 尾缀标记杂务轮）；None 臂回落派生键（安全网兜底）。
+#[tokio::test]
+async fn detached_synthetic_start_attributed_to_log_session_key() {
+    use nemesis_observer::{ConversationEvent, EventData, EventType, Manager, Observer};
+    use std::sync::Mutex as StdMutex;
+
+    struct KeyCaptureObserver {
+        start_keys: StdMutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl Observer for KeyCaptureObserver {
+        fn name(&self) -> &str {
+            "key-capture"
+        }
+        async fn on_event(&self, event: ConversationEvent) {
+            if event.event_type == EventType::ConversationStart
+                && let EventData::ConversationStart(d) = event.data
+            {
+                self.start_keys.lock().unwrap().push(d.session_key);
+            }
+        }
+    }
+
+    let provider = DetachedMockProvider::ok(vec![LlmResponse {
+        finish_reason: None,
+        escalated_to: None,
+        content: "sub-agent final answer".to_string(),
+        tool_calls: Vec::new(),
+        finished: true,
+        reasoning_content: None,
+        usage: None,
+        raw_request_body: None,
+        raw_response_body: None,
+    }]);
+    let mut agent_loop = AgentLoop::new(Box::new(provider), test_config());
+    let capture = Arc::new(KeyCaptureObserver {
+        start_keys: StdMutex::new(Vec::new()),
+    });
+    let mgr = Arc::new(Manager::new());
+    mgr.register(capture.clone()).await;
+    agent_loop.set_observer_manager(mgr.clone());
+
+    // Some 臂：合成事件携带父会话归因键。
+    let out = agent_loop
+        .run_detached(
+            "任务",
+            DetachedOpts {
+                log_session_key: Some("agent:main:session:parent-b7".to_string()),
+                ..DetachedOpts::default()
+            },
+        )
+        .await
+        .expect("Done 事件应提取为 Ok");
+    assert_eq!(out, "sub-agent final answer");
+
+    let keys = capture.start_keys.lock().unwrap().clone();
+    assert_eq!(keys.len(), 1, "恰一个 ConversationStart: {keys:?}");
+    assert_eq!(
+        keys[0], "agent:main:session:parent-b7",
+        "合成事件必须携带归因键（父会话），报文才能路由进归属会话 home/llm/"
+    );
+    assert!(
+        !keys[0].starts_with("subagent:"),
+        "归因键不得是 subagent: 派生键"
+    );
+
+    // 对照 None 臂：回落派生键（subagent:{{uuid}}），落 `_no_session` 安全网。
+    // 夹具 provider 单响应队列——对照臂换新 loop（观察者经理复用同一捕获面）。
+    let provider2 = DetachedMockProvider::ok(vec![LlmResponse {
+        finish_reason: None,
+        escalated_to: None,
+        content: "sub-agent final answer".to_string(),
+        tool_calls: Vec::new(),
+        finished: true,
+        reasoning_content: None,
+        usage: None,
+        raw_request_body: None,
+        raw_response_body: None,
+    }]);
+    let mut agent_loop2 = AgentLoop::new(Box::new(provider2), test_config());
+    agent_loop2.set_observer_manager(mgr);
+    let out2 = agent_loop2
+        .run_detached("任务2", DetachedOpts::default())
+        .await
+        .expect("Done 事件应提取为 Ok");
+    assert_eq!(out2, "sub-agent final answer");
+    let keys2 = capture.start_keys.lock().unwrap().clone();
+    assert_eq!(keys2.len(), 2, "None 臂再发一个 start: {keys2:?}");
+    assert!(
+        keys2[1].starts_with("subagent:"),
+        "None 臂回落 detached_session_key 派生键: {:?}",
+        keys2[1]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // ⑥ 子代理飞行中驾驶（项3 steer）：入队 → 子代理轮边界 claim 注入。
 // 校验链单一裁决点 = AgentLoop::steer_subagent（WSAPI subagents.steer 与

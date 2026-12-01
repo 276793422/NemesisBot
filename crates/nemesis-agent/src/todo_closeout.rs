@@ -55,10 +55,13 @@ impl TodoCloseoutHook {
         Self { workspace }
     }
 
-    /// 落盘路径走 nemesis-path 单一真相源（2026-11-05：与 TodoWriteTool
-    /// 写路径、todo_get 读路径、回收站寻址同源）。
-    fn todo_path_for(&self, session_key: &str) -> PathBuf {
-        nemesis_path::session_todo_file_in_workspace(&self.workspace, session_key)
+    /// 落盘路径走 chat_log v3 双根候选单一真相源（批次 1：typed 会话
+    /// home/todo.json 优先、平面回落；与 TodoWriteTool 写路径、todo_get
+    /// 读路径、回收站寻址同源）。
+    fn todo_path_for(&self, session_key: &str) -> Option<PathBuf> {
+        crate::chat_log::session_todo_candidates(&self.workspace, session_key)
+            .into_iter()
+            .find(|p| p.is_file())
     }
 }
 
@@ -103,9 +106,12 @@ impl LifecycleHook for TodoCloseoutHook {
     async fn on_turn_end(&self, end: &HookTurnEnd) -> TurnEndDecision {
         // 读清单：缺失 = 会话没用过 todowrite（没有可收尾的东西）；损坏 =
         // fail-open（提醒兜底不该把会话卡死）。两种情况都放行停轮。
-        let raw = match std::fs::read_to_string(self.todo_path_for(&end.session_key)) {
-            Ok(raw) => raw,
-            Err(_) => return TurnEndDecision::Stop,
+        let raw = match self
+            .todo_path_for(&end.session_key)
+            .and_then(|p| std::fs::read_to_string(p).ok())
+        {
+            Some(raw) => raw,
+            None => return TurnEndDecision::Stop,
         };
         let todos: Vec<nemesis_types::agent::TodoItem> = match serde_json::from_str(&raw) {
             Ok(todos) => todos,

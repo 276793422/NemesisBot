@@ -1088,6 +1088,61 @@ async fn asm08_cluster_loop_critical_wiring_matrix() {
     }
 }
 
+/// BUG-20261130-104 回归：集群 loop memory 审批闸必须在场。
+///
+/// boot 时序模拟：构建期 `approval_slot` 刻意留空（真实 boot 中填槽在
+/// init_services 审批装配，晚于 init_post_agent 内 first_start 的 cluster
+/// loop 构建）。旧装配双缺陷：①挂载调用先于 memory executor stash（
+/// `set_memory_approval_gate` 内部 `if let Some(exec)` 静默 no-op——boot
+/// 与 dashboard 重建两路径都中）；②approval_slot 构建期急读必空。修复 =
+/// executor stash 之后挂 `GatewayMemoryGate::from_slot`（延迟解析）。
+#[tokio::test]
+#[cfg(all(feature = "memory", feature = "security"))]
+async fn asm02_cluster_loop_memory_approval_gate_survives_empty_slot_boot_order() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().to_path_buf();
+    write_mini_model_config(&home);
+
+    let plugin = crate::security_setup::build_security_plugin(&home, true)
+        .await
+        .expect("security plugin must build offline");
+    let mem_cfg = nemesis_memory::manager::Config::new(home.join("workspace").join("memory"));
+    let memory_manager = Arc::new(nemesis_memory::manager::MemoryManager::new(&mem_cfg));
+
+    let (outbound_tx, _rx) = tokio::sync::mpsc::channel(16);
+    let shared = Arc::new(SharedResources {
+        home: home.clone(),
+        agent_outbound_tx: outbound_tx,
+        cron_service: Arc::new(std::sync::Mutex::new(
+            nemesis_cron::service::CronService::new(""),
+        )),
+        mcp_config_path: home.join("nonexistent-mcp.json"),
+        security_plugin: Some(plugin),
+        memory_manager: Some(memory_manager),
+        // approval_slot 留空 = boot 时序（from_slot 延迟解析：装配不读槽）。
+        ..Default::default()
+    });
+    let cluster = Arc::new(nemesis_cluster::cluster::Cluster::new(ClusterConfig {
+        node_id: "asm02-gate-node".to_string(),
+        bind_address: "127.0.0.1:0".to_string(),
+        peers: Vec::new(),
+        node_name: String::new(),
+    }));
+    let (agent_loop, _config, _observer) =
+        build_cluster_agent_loop(&shared, cluster).expect("cluster factory must succeed");
+
+    // 闸必须在场：executor 已 stash 且审批闸挂上（旧装配此处 None——
+    // 挂载先于 stash 的静默 no-op）。
+    let exec = agent_loop
+        .memory_executor()
+        .expect("cluster loop must stash memory executor when memory_manager is present");
+    assert!(
+        exec.approval_gate().is_some(),
+        "集群 loop memory 审批闸必须在场（BUG-20261130-104：旧装配挂载先于 \
+         executor stash 静默 no-op + approval_slot 槽空急读，闸恒缺席）"
+    );
+}
+
 #[tokio::test]
 async fn asm08_assert_helper_bails_and_names_missing_keys_on_fresh_loop() {
     let loop_ = fresh_unwired_loop();
@@ -2177,9 +2232,13 @@ impl nemesis_security::auditor::ApprovalManager for SlotStubMgr {
     }
 }
 
-/// 集群工厂 provider 构造失败 warn 臂 + approval_slot 在场接线臂：
-/// model 条目 protocol 未知 → create Err → or_null 降级 warn；approval_slot
-/// 预填 → set_memory_approval_gate 接线走 Some 臂。
+/// 集群工厂 provider 构造失败 warn 臂 + memory 审批闸装配（BUG-20261130-104）：
+/// model 条目 protocol 未知 → create Err → or_null 降级 warn；security+memory
+/// 在场 → executor stash 之后挂 `GatewayMemoryGate::from_slot`。approval_slot
+/// 预填 =「先建槽后填」生产形态（from_slot 延迟解析，预填/留空不影响装配）；
+/// 本测断言闸在场，与 asm02（槽空 boot 时序形态）互补——旧装配双缺陷（挂载
+/// 先于 executor stash 静默 no-op + 构建期槽急读）在此形态下闸同样恒缺席，
+/// 彼时本测只验「不 panic」测不出来。
 #[cfg(all(feature = "desktop", feature = "memory", feature = "security"))]
 #[tokio::test]
 async fn cluster_factory_provider_create_warn_and_approval_gate_wired() {
@@ -2197,8 +2256,18 @@ async fn cluster_factory_provider_create_warn_and_approval_gate_wired() {
     });
     std::fs::write(home.join("config.json"), cfg.to_string()).unwrap();
 
-    let shared = Arc::new(base_shared(&home));
-    // approval_slot 预填（先建槽后填的生产形态）。
+    let mut shared_res = base_shared(&home);
+    let plugin = crate::security_setup::build_security_plugin(&home, true)
+        .await
+        .expect("security plugin must build offline");
+    let mem_cfg = nemesis_memory::manager::Config::new(home.join("workspace").join("memory"));
+    shared_res.memory_manager = Some(Arc::new(nemesis_memory::manager::MemoryManager::new(
+        &mem_cfg,
+    )));
+    shared_res.security_plugin = Some(plugin);
+    let shared = Arc::new(shared_res);
+    // approval_slot 预填（先建槽后填的生产形态；装配不读槽——闸 approve
+    // 时点才经 from_slot 解析）。
     let mgr: Arc<dyn nemesis_security::auditor::ApprovalManager> = Arc::new(SlotStubMgr);
     *shared.approval_slot.write() = Some(mgr);
 
@@ -2210,6 +2279,15 @@ async fn cluster_factory_provider_create_warn_and_approval_gate_wired() {
     }));
     let (_loop, _config, _observer) =
         build_cluster_agent_loop(&shared, cluster).expect("bogus protocol → NullProvider 降级装配");
+
+    // 闸必须在场（BUG-20261130-104）：executor 已 stash 且审批闸挂上。
+    let exec = _loop
+        .memory_executor()
+        .expect("cluster loop must stash memory executor when memory_manager is present");
+    assert!(
+        exec.approval_gate().is_some(),
+        "集群 loop memory 审批闸必须在场（BUG-20261130-104，approval_slot 预填形态）"
+    );
 }
 
 /// （机制加固）锚点根单一真相源契约：同一部署形态下

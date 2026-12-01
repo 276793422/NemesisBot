@@ -412,14 +412,23 @@ fn update_cluster_config_roaming(workspace: &str, enabled: bool) -> Result<(), S
     } else {
         serde_json::json!({})
     };
-    if let Some(obj) = cfg.as_object_mut() {
-        let roaming = obj
-            .entry("roaming".to_string())
-            .or_insert_with(|| serde_json::json!({}));
-        if let Some(ro) = roaming.as_object_mut() {
-            ro.insert("enabled".to_string(), serde_json::json!(enabled));
-        }
-    }
+    // BUG-20261201-126：顶层/段非对象（手改坏形状，JSON 解析合法所以绕过
+    // 上方「损坏拒绝」闸）此前静默跳过 insert 后无条件原样写回并返回 Ok
+    // ——写操作假成功：roaming.enable 报 enabled:true + requires_restart，
+    // 用户重启后闸还是旧值，漫游静默失联且零线索（正是抹段事故注释要防的
+    // 失效形态）。对象性 loud 拒（写拒绝、文件不动），镜像 BUG-20261123-038
+    // 的「先验对象性 loud Err」范本；roaming 段非对象（`"roaming": "x"`）
+    // 同臂——or_insert_with 只补缺失，不替换已存在的非对象值，同样会假成功。
+    let obj = cfg.as_object_mut().ok_or_else(|| {
+        "config.cluster.json 顶层不是对象（写拒绝，文件未动）：请修复手改坏形状后再操作".to_string()
+    })?;
+    let roaming = obj
+        .entry("roaming".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    let ro = roaming.as_object_mut().ok_or_else(|| {
+        "config.cluster.json 的 roaming 段不是对象（写拒绝，文件未动）".to_string()
+    })?;
+    ro.insert("enabled".to_string(), serde_json::json!(enabled));
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -635,10 +644,11 @@ fn roaming_trust_payload(workspace: &Path) -> Result<serde_json::Value, String> 
 }
 
 /// 管理面共享变更臂：hex 校验归一（64 hex + on-curve loud 拒——管理面
-/// 入簿条目影响插件 accept 闸，垃圾条目 = 无声死区）→ load-or-new → op →
-/// 原子落盘（TrustBook::save）→ 返回变更后快照。首次写入即建文件 = regime
-/// 激活唯一路径（与 CLI trust-add/revoke 同源宿主 TrustBook 直操作，零插件
-/// 依赖——CLI 进程/网关进程都可管）。
+/// 入簿条目影响插件 accept 闸，垃圾条目 = 无声死区）→ admin_trust_* 锁内
+/// 变更（TOFU_PIN_LOCK——绕锁直改可被锁内 TOFU 钉存的陈旧快照整簿覆盖丢
+/// 吊销，与 mandate 管理面走 mandate_* 锁内包装同纪律）→ 返回变更后快照。
+/// 首次写入即建文件 = regime 激活唯一路径（与 CLI trust-add/revoke 同源
+/// 锁内包装，零插件依赖——CLI 进程/网关进程都可管）。
 fn roaming_trust_mutate_impl(
     workspace: &str,
     node_id: &str,
@@ -650,16 +660,17 @@ fn roaming_trust_mutate_impl(
         .map_err(|e| format!("node_id 非法: {e}"))?;
     let hex: String = arr.iter().map(|b| format!("{b:02x}")).collect();
     let wspath = Path::new(workspace);
-    let mut book = match TrustBook::load(wspath)? {
-        Some(b) => b,
-        None => TrustBook::from_data(Default::default()),
-    };
     match op {
-        TrustOp::Add => book.trust(&hex),
-        TrustOp::Revoke => book.revoke(&hex),
-        TrustOp::Unrevoke => book.unrevoke(&hex),
+        TrustOp::Add => {
+            nemesis_cluster::roaming::trust::admin_trust_add(wspath, &hex)?;
+        }
+        TrustOp::Revoke => {
+            nemesis_cluster::roaming::trust::admin_trust_revoke(wspath, &hex)?;
+        }
+        TrustOp::Unrevoke => {
+            nemesis_cluster::roaming::trust::admin_trust_unrevoke(wspath, &hex)?;
+        }
     }
-    book.save(wspath)?;
     let trust = roaming_trust_payload(wspath)?;
     let changed_key = match op {
         TrustOp::Add => "added",
@@ -2395,13 +2406,21 @@ impl ClusterHandler {
             // IndexMut panic（"cannot access key in JSON scalar/array"）。
             // 先验对象性 loud Err（connectors set_master 同款形态）。
             let cfg_obj = main_cfg.as_object_mut().ok_or("config.json 顶层不是对象")?;
-            // Ensure cluster object exists
-            if cfg_obj.get("cluster").is_none() {
-                cfg_obj.insert("cluster".to_string(), serde_json::json!({}));
+            // Ensure cluster object exists；段存在但非对象（手改坏形状，
+            // BUG-20261201-126 同族——038 只修了顶层标量 panic 臂，子段非
+            // 对象走的是下方 if-let 静默跳过 → updated:true 假成功、开关
+            // 前端立即变而 config 未变、重启回跳）→ loud 拒绝（闭包 Err =
+            // update_raw_config 不落盘）。
+            match cfg_obj.get_mut("cluster") {
+                Some(v) if !v.is_object() => {
+                    return Err("config.json 的 cluster 段不是对象（写拒绝，文件未动）".to_string());
+                }
+                Some(_) => {}
+                None => {
+                    cfg_obj.insert("cluster".to_string(), serde_json::json!({}));
+                }
             }
-            if let Some(cluster_obj) = main_cfg.get_mut("cluster")
-                && let Some(obj) = cluster_obj.as_object_mut()
-            {
+            if let Some(obj) = cfg_obj.get_mut("cluster").and_then(|v| v.as_object_mut()) {
                 obj.insert("enabled".to_string(), serde_json::json!(enabled));
             }
             Ok(())
@@ -2430,9 +2449,16 @@ impl ClusterHandler {
         } else {
             serde_json::json!({})
         };
-        if let Some(obj) = cfg.as_object_mut() {
-            obj.insert("enabled".to_string(), serde_json::json!(enabled));
-        }
+        // BUG-20261201-126 同族：顶层非对象（手改坏形状，解析合法绕过上方
+        // 损坏拒绝闸）此前静默跳过 insert 后原样写回 + Ok——runtime_start/
+        // runtime_stop 的 enabled 持久化假成功（best-effort 臂只在 Err 时
+        // warn，Ok 零留痕），重启后集群不自启/自启且零线索。loud 拒（写
+        // 拒绝、文件不动），best-effort 调用方会把 warn 留痕。
+        let obj = cfg.as_object_mut().ok_or_else(|| {
+            "config.cluster.json 顶层不是对象（写拒绝，文件未动）：请修复手改坏形状后再操作"
+                .to_string()
+        })?;
+        obj.insert("enabled".to_string(), serde_json::json!(enabled));
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -2878,6 +2904,71 @@ fn format_ago(d: std::time::Duration) -> String {
     }
 }
 
+// BUG-20261201-127：防火墙诊断文本判定抽纯函数。唯一生产消费点在
+// cfg(windows) 的 check_platform_firewall Windows 臂内——非 Windows 平台
+// 该臂被 cfg 掉，零调用方即 dead_code（BUG-20261201-137：CI Linux clippy
+// exit 101）。解析逻辑纯文本、测试全平台可测，故不 cfg(windows) 门函数
+// 本体（会杀掉 Linux 上的单测），而是镜像 parse_ufw_ports_allowed 的
+// 精确豁免模式：非 Windows lib 构建允许 dead_code，测试消费不计入。
+
+/// Windows 防火墙状态三态（[`parse_fw_state_output`] 输出）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+enum FwState {
+    Enabled,
+    Disabled,
+    Unknown,
+}
+
+/// 解析 `netsh advfirewall show currentprofile state` 输出为防火墙状态。
+///
+/// 修复前缺陷（BUG-20261201-127）：`contains("ON")` 肯定词表——zh-CN
+/// netsh 输出「状态 启用」不含 "ON"，恒判 false → 提前返回「防火墙未启用，
+/// 不阻止流量」假 pass（本仓库主力环境就是中文 Windows：诊断页全绿而实际
+/// 防火墙开着、规则缺失，集群互见失败且诊断说无问题）；netsh 命令本身失败
+/// （被删/被 AV 拦）也 `unwrap_or(false)` 落同一假 pass。
+///
+/// 新语义（fail-safe 向「已启用」）：
+/// - 输出缺席（命令失败）/ 空白 → [`FwState::Unknown`]；
+/// - 含否定词（en `OFF` / zh-CN `禁用` / zh-TW `停用`）→ [`FwState::Disabled`]；
+/// - 其余非空输出 → [`FwState::Enabled`]。
+///
+/// 漏语言词表时落 Enabled = 继续检查规则存在性，最坏多提示一次「规则缺失」
+/// （假 fail 方向，安全侧）；绝不会像旧逻辑那样把未知语言/命令失败误报成
+/// 「未启用」假 pass。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_fw_state_output(output: Option<&str>) -> FwState {
+    let Some(s) = output else {
+        return FwState::Unknown;
+    };
+    let s = s.trim();
+    if s.is_empty() {
+        return FwState::Unknown;
+    }
+    const NEGATIVE: [&str; 3] = ["OFF", "禁用", "停用"];
+    if NEGATIVE.iter().any(|w| s.contains(w)) {
+        FwState::Disabled
+    } else {
+        FwState::Enabled
+    }
+}
+
+/// 解析 `ufw status` 输出为 (udp 放行, tcp 放行)。
+///
+/// 修复前缺陷（BUG-20261201-127 横扫）：`|| stdout.contains("Anywhere")`
+/// 兜底——任意一条全放行规则（如 `allow 22/tcp` 的规则行含 Anywhere 目标列）
+/// 会让无关端口的 udp/tcp 双真假 pass（「已放行」而实际防火墙拦着）。移除
+/// 兜底后只按 `<port>/<proto>` 精确匹配；范围规则（`8000:9000/udp`）不命中
+/// = 假 fail 方向（多提示一次手动加规则），安全侧可接受。
+// 消费点在 Linux ufw 臂（cfg(target_os = "linux")）；其余平台编译时只有
+// 测试消费——精确豁免而非裸 allow（Linux 下真实消费，不许死代码别名）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_ufw_ports_allowed(stdout: &str, udp_port: u16, tcp_port: u16) -> (bool, bool) {
+    let udp_ok = stdout.contains(&format!("{udp_port}/udp"));
+    let tcp_ok = stdout.contains(&format!("{tcp_port}/tcp"));
+    (udp_ok, tcp_ok)
+}
+
 // Firewall diagnostics
 
 impl ClusterHandler {
@@ -3186,14 +3277,14 @@ fn netsh_cmd() -> std::process::Command {
 
 #[cfg(target_os = "windows")]
 fn check_platform_firewall(udp_port: u16, tcp_port: u16) -> serde_json::Value {
-    // Check if Windows Firewall is enabled
-    let fw_enabled = netsh_cmd()
+    // BUG-20261201-127：状态判定走 parse_fw_state_output（语言词表
+    // fail-safe + 命令失败 Unknown），不再 contains("ON") 假 pass。
+    let fw_raw = netsh_cmd()
         .args(["advfirewall", "show", "currentprofile", "state"])
         .output()
         .ok()
-        .map(|o| nemesis_utils::child_decode::decode_child_output(&o.stdout).to_string())
-        .map(|s| s.contains("ON"))
-        .unwrap_or(false);
+        .map(|o| nemesis_utils::child_decode::decode_child_output(&o.stdout).to_string());
+    let fw_state = parse_fw_state_output(fw_raw.as_deref());
 
     // Check if rules already exist
     let udp_rule_exists = netsh_cmd()
@@ -3222,13 +3313,15 @@ fn check_platform_firewall(udp_port: u16, tcp_port: u16) -> serde_json::Value {
         .map(|o| o.status.success())
         .unwrap_or(false);
 
-    if !fw_enabled {
+    if fw_state == FwState::Disabled {
         return serde_json::json!({
             "name": "firewall_status",
             "pass": true,
             "detail": "Windows 防火墙未启用，不阻止流量"
         });
     }
+    // Enabled / Unknown 都继续查规则：Unknown（netsh 失败或未知语言）按
+    // 「已启用」处理——最坏多提示一次规则缺失（安全侧），绝不假 pass。
 
     if udp_rule_exists && tcp_rule_exists {
         serde_json::json!({
@@ -3270,9 +3363,10 @@ fn check_platform_firewall(udp_port: u16, tcp_port: u16) -> serde_json::Value {
                 "detail": "UFW 防火墙未启用，不阻止流量"
             });
         }
-        // UFW is active — check if ports are allowed
-        let udp_ok = stdout.contains(&format!("{}/udp", udp_port)) || stdout.contains("Anywhere");
-        let tcp_ok = stdout.contains(&format!("{}/tcp", tcp_port)) || stdout.contains("Anywhere");
+        // UFW is active — check if ports are allowed.
+        // BUG-20261201-127 横扫：`Anywhere` 兜底移除（任意一条全放行规则
+        // 会让无关端口双真假 pass），判定收进纯函数全平台可测。
+        let (udp_ok, tcp_ok) = parse_ufw_ports_allowed(&stdout, udp_port, tcp_port);
         if udp_ok && tcp_ok {
             return serde_json::json!({
                 "name": "firewall_status",

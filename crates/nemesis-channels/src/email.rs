@@ -1291,26 +1291,16 @@ fn tagged_line_status(line: &str, tag: &str) -> Option<bool> {
     Some(rest.split(' ').next().is_some_and(|s| s == "OK"))
 }
 
-/// 行尾 literal 尺寸标记解析（BUG-20261113-126）：IMAP literal 形态恒为
-/// 行尾 `{N}`（N 全数字，RFC 3501 literal 语法），N 声明紧随 CRLF 之后
-/// 的字节数。仅接受 ≤10 位纯数字（usize 解析安全）；其余形态（含 `{}`
-/// 空体、超长数字、行中 `{`）= None 非 literal。此前完全不核算 literal
-/// 字节数——literal 内容按行流经同一 read_line 与协议行无差别参与
-/// tagged 完成行判定：攻击者邮件头/正文里一行恰为 `{tag} OK ...`
-///（tag 序列 NB001-999 可预测）即被误判为本命令完成行——响应收集提前
-/// 截断 + 后续 literal 残字被当协议行连锁失步（FETCH 头/正文错乱、
-/// STORE 永不执行、该邮件每轮询周期重处理——单封恶意邮件可持续打毒
-/// 轮询连接）。
+/// 行尾 literal 尺寸标记解析——单一真相源 [`nemesis_mail_protocol::
+/// trailing_literal_size`] 委托（协议逻辑禁止在消费方内复制）。历史根因
+///（BUG-20261113-126）：此前完全不核算 literal 字节数——literal 内容按行
+/// 流经同一 read_line 与协议行无差别参与 tagged 完成行判定：攻击者邮件
+/// 头/正文里一行恰为 `{tag} OK ...`（tag 序列 NB001-999 可预测）即被
+/// 误判为本命令完成行——响应收集提前截断 + 后续 literal 残字被当协议行
+/// 连锁失步（FETCH 头/正文错乱、STORE 永不执行、该邮件每轮询周期重
+/// 处理——单封恶意邮件可持续打毒轮询连接）。精确形态语义见真相源 doc。
 fn trailing_literal_size(line: &str) -> Option<usize> {
-    if !line.ends_with('}') {
-        return None;
-    }
-    let open = line.rfind('{')?;
-    let digits = &line[open + 1..line.len() - 1];
-    if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok()
+    nemesis_mail_protocol::trailing_literal_size(line)
 }
 
 fn parse_search_results_static(responses: &[String]) -> Vec<String> {

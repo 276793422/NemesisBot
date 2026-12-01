@@ -556,8 +556,8 @@ async fn record_spec_builds_loop_and_checkpoints_keyed_by_agent_id() {
     let main_loop = build_agent_loop(&shared).expect("main loop builds");
     let session_store = main_loop.session_store().cloned().unwrap();
 
-    // 自建记录：exec_root 带.git（Git 影子后端在 store 构造期急切初始化
-    // repo.git——键挂载的直接证据；JSON 后端惰性落盘无急切观察面）。
+    // 自建记录：exec_root 带.git（backend() 懒探测固定 Git 后端——键挂载
+    // 的直接证据移到下方首访后断言；JSON 后端惰性落盘无观察面差异）。
     let exec_root = home.join("agents").join("rec01").join("home");
     std::fs::create_dir_all(exec_root.join(".git")).unwrap();
     let mut record = nemesis_taskstore::AgentRecord::new_provisioning(
@@ -575,13 +575,14 @@ async fn record_spec_builds_loop_and_checkpoints_keyed_by_agent_id() {
     let built = super::build_agent_loop_from_spec(&shared, &spec, session_store)
         .expect("record loop builds");
     assert!(built.tool_count() > 0);
-    // checkpoint 影子库键=agent_id：影子库在 store 构造期即初始化于主
-    // workspace 的 project_checkpoints/<agent_id>/（同项目形态急切语义）。
+    // checkpoint 影子库键=agent_id：后端**懒探测**（2026-11-30）——装配后
+    // 影子库不得预建；backend() 首访触发探测 + init 影子库于主 workspace
+    // 的 project_checkpoints/<agent_id>/（键挂载的直接证据）。
     let cp_dir = project_checkpoint_dir(&shared.workspace_dir(), &record.agent_id);
     let shadow = cp_dir.join("repo.git");
     assert!(
-        shadow.is_dir(),
-        "checkpoint 影子库应按 agent_id 建键: {}",
+        !shadow.exists(),
+        "装配后影子库不得急切预建（懒探测形态）: {}",
         shadow.display()
     );
     assert_eq!(
@@ -590,6 +591,11 @@ async fn record_spec_builds_loop_and_checkpoints_keyed_by_agent_id() {
             .expect("checkpoint store wired")
             .backend(),
         CheckpointBackend::Git
+    );
+    assert!(
+        shadow.is_dir(),
+        "checkpoint 影子库应按 agent_id 建键: {}",
+        shadow.display()
     );
 }
 
@@ -870,18 +876,19 @@ async fn assert_governance_wired(agent_loop: &Arc<nemesis_agent::r#loop::AgentLo
 }
 
 // ---------------------------------------------------------------------------
-// /（项目 home 收编）：agent home 物化 + 数据面落位
+// /（项目 home 收编 → 惰性物化 2026-11-30）：装配零落盘 + 数据面路由
 // ---------------------------------------------------------------------------
 
-/// spec.agent_home 在场：三子目录物化 + plan 产物根钉 home/plans +
-/// checkpoint 影子库随迁 home/checkpoints（git 形态影子库构造期急切
-/// 初始化，断言随 checkpoint-git feature 进出）。绕开全局 agents 管理
-/// 器直接覆写 spec 字段——from_project 查询走进程级 MANAGER_SLOT，测试
-/// 进程内 install 会与「未装配诚实报错」类测试互踩（槽无卸载 API）；
-/// 查询臂本身是 8 行 find_map，由 gateway boot seed 时序保证（先 sync
-/// 后建 loop）+ 编译期覆盖。
+/// spec.agent_home 在场：**惰性物化**——loop 装配零落盘（三件资产柜
+/// plans/checkpoints/memory 各自由首次真实资产写入落盘：「项目有会话
+/// 之后才有资产」）；plan 产物根钉 home/plans + checkpoint 影子库随迁
+/// home/checkpoints（后端懒探测：首次访问才 init 影子库）。绕开全局
+/// agents 管理器直接覆写 spec 字段——from_project 查询走进程级
+/// MANAGER_SLOT，测试进程内 install 会与「未装配诚实报错」类测试互踩
+/// （槽无卸载 API）；查询臂本身是 8 行 find_map，由 gateway boot seed
+/// 时序保证（先 sync 后建 loop）+ 编译期覆盖。
 #[tokio::test]
-async fn agent_home_spec_materializes_and_routes_data_to_home() {
+async fn agent_home_spec_lazy_materialization_and_data_routing() {
     let home = unique_home("b2home");
     write_mini_model_config(&home);
     let project_dir = home.join("proj");
@@ -903,23 +910,24 @@ async fn agent_home_spec_materializes_and_routes_data_to_home() {
     )
     .expect("project loop builds with agent home");
 
-    // 三子目录物化。
-    for sub in ["memory", "plans", "checkpoints"] {
-        assert!(
-            agent_home.join(sub).is_dir(),
-            "agent home 子目录必须物化: {}",
-            agent_home.join(sub).display()
-        );
-    }
+    // 惰性断言：装配完成 = home 树零落盘（注册是身份登记不是资产配给）。
+    assert!(
+        !agent_home.exists(),
+        "loop 装配不得预建 agent home: {}",
+        agent_home.display()
+    );
     // plan 产物根钉 home/plans（项目目录 plans/ 不再是产物根——
-    // ⑥：计划产物绝不能落团队可见的项目目录）。
+    // ⑥：计划产物绝不能落团队可见的项目目录）。路由在装配期成立，
+    // 目录本身等首次 plan 写入。
     assert_eq!(
         loop_arc.plan_products_dir().as_deref(),
         Some(agent_home.join("plans").as_path()),
         "plan 产物根必须落 agent home/plans"
     );
 
-    // checkpoint 影子库随迁 agent home/checkpoints。
+    // checkpoint 影子库随迁 agent home/checkpoints（懒探测：backend()
+    // 首访即触发 .git 探测 + init 影子库——这是本测试里 home 树第一次
+    // 落盘的点）。
     #[cfg(feature = "checkpoint-git")]
     {
         let store = loop_arc.checkpoint_store().expect("checkpoint store wired");
@@ -946,6 +954,11 @@ async fn agent_home_spec_materializes_and_routes_data_to_home() {
         assert!(
             !project_checkpoint_dir(&shared.workspace_dir(), "p_b2home001").exists(),
             "主 workspace 旧 project_checkpoints 位置必须零污染"
+        );
+        // plans/memory 柜未被 checkpoint 探测连带物化（各自独立懒落盘）。
+        assert!(
+            !agent_home.join("plans").exists() && !agent_home.join("memory").exists(),
+            "plans/memory 柜等首次真实资产写入，不得连带预建"
         );
     }
 
@@ -1028,7 +1041,27 @@ fn memory_data_dir_gate_disabled_is_none_enabled_is_some() {
     // 纯相对 `workspace/config`——load_embedding_config 的缺省臂 create-if-
     // missing 当场写盘，CWD=包根（cargo test 语义）= 源码树模板目录被运行时
     // 产物污染。空 home 不会先炸（PathBuf 空 join 不 panic），污染完全静默。
+    // v3 批次 4（⑤ 前置闸）：主域向量必须在场才允许建域——单测无插件环境，
+    // set_vector_enabled(true) 模拟「主 manager 向量在场」态（闸只读这个
+    // 运行时旗标；缺席=闸拒 None）。
+    let main_mgr = Arc::new(nemesis_memory::manager::MemoryManager::new(
+        &nemesis_memory::manager::Config::new(home.join("memory").join("memory_vector")),
+    ));
+    main_mgr.set_vector_enabled(true);
     let shared_on = Arc::new(SharedResources {
+        home: home.to_path_buf(),
+        memory_manager: Some(main_mgr),
+        ..Default::default()
+    });
+    assert!(
+        super::memory_manager_for_data_dir(&shared_on, &home.join("memory").join("memory_vector"))
+            .is_some(),
+        "增强内存总开关开+向量在场 → 项目域 manager 必须在位"
+    );
+    // 前置闸另一臂：主 manager 在位但向量未启用（插件缺席/被释放）→ 域
+    // 构造诚实拒绝（None → 调用方回落固定臂，绝不构造注定 init 失败的
+    // 域实例——绕开 plugin PERMANENTLY_FREED 边缘约束）。
+    let shared_vec_off = Arc::new(SharedResources {
         home: home.to_path_buf(),
         memory_manager: Some(Arc::new(nemesis_memory::manager::MemoryManager::new(
             &nemesis_memory::manager::Config::new(home.join("memory").join("memory_vector")),
@@ -1036,17 +1069,33 @@ fn memory_data_dir_gate_disabled_is_none_enabled_is_some() {
         ..Default::default()
     });
     assert!(
-        super::memory_manager_for_data_dir(&shared_on, &home.join("memory").join("memory_vector"))
-            .is_some(),
-        "增强内存总开关开 → 项目域 manager 必须在位"
+        super::memory_manager_for_data_dir(
+            &shared_vec_off,
+            &home.join("memory").join("memory_vector")
+        )
+        .is_none(),
+        "主域向量不在场 → 域构造必须诚实拒绝（None）"
     );
     let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home);
 }
 
-/// 项目 loop todo + bot 产物锚定主 workspace（2026-11-17 污染修复回归锁）：
-/// todo 是 bot 域会话态数据——todowrite 真链路必须落主 workspace
-/// `sessions/`，用户项目工作树不得长出 bot 的 `sessions/`（删侧回收站/
-/// 删除链/sweeper 全按主 ws 寻址，写侧锚项目目录 = 孤儿 + 污染）。
+/// 项目 loop todo + bot 产物锚定主 workspace（2026-11-17 污染修复回归锁，
+/// v3 批次 1④ 语义更新）：todo 是 bot 域会话态数据——todowrite 真链路
+/// 必须落 chat_log 单例 workspace（生产 = 主 workspace；新会话定形 →
+/// 树内 `<home>/todo.json`，存量/未定形 → 平面 `sessions/`，两臂都在主
+/// ws 内），用户项目工作树不得长出 bot 的 `sessions/`（删侧回收站/删除
+/// 链/sweeper 全按主 ws 寻址，写侧锚项目目录 = 孤儿 + 污染）。断言与写
+/// 侧同真相源（chat_log v3 分派层 session_todo_write_path）——本测试键
+/// 为全新 chat 会话（零平面资产）→ 走定形树内臂。
+///
+/// Windows 形态（进程单例重定向）：nemesisbot 测试进程里 nemesis-agent 是
+/// 依赖（cfg(test)=false），chat_log singleton 直通真实 `~/.nemesisbot`——
+/// 不重定向就会把假会话定形进真实工作区（污染实录：v3 断言改法首版把
+/// `agents/chat/{uuid}/home/` + 定形 meta 泄漏进 ~/.nemesisbot，已清理）。
+/// 按 history/session 同款约定：GLOBAL_STATE_LOCK 串行 + singleton_test_
+/// home() 永久重定向到共享测试沙箱（生产语义中单例 workspace = 主
+/// workspace，测试进程 = 共享沙箱投影）。
+#[cfg(windows)] // Windows-form test (进程单例重定向 helper；Linux nightly excluded)
 #[tokio::test]
 async fn project_loop_todowrite_anchors_main_workspace_sessions() {
     let home = unique_home("todo-anchor");
@@ -1054,6 +1103,14 @@ async fn project_loop_todowrite_anchors_main_workspace_sessions() {
     let project_dir = home.join("proj");
     std::fs::create_dir_all(&project_dir).unwrap();
     let shared = shared_for(&home);
+
+    // 单例重定向（共享沙箱）：持进程全局锁完成首访重定向，锁不跨 await。
+    {
+        let _g = crate::GLOBAL_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _sandbox = crate::tests::singleton_test_home();
+    }
 
     let main_loop = build_agent_loop(&shared).expect("main loop builds");
     let session_store = main_loop.session_store().cloned().unwrap();
@@ -1077,13 +1134,20 @@ async fn project_loop_todowrite_anchors_main_workspace_sessions() {
     let ctx = nemesis_agent::RequestContext::new("web", "web:t1", "user", session_key);
     tool.execute(&args, &ctx).await.expect("todowrite executes");
 
-    // 与写侧同真相源寻址（nemesis-path 单点）；根 = workspace_dir()
-    //（SharedResources 的「<home>/workspace」canonical 布局推导点）。
-    let main_todo =
-        nemesis_path::session_todo_file_in_workspace(&shared.workspace_dir(), session_key);
+    // 与写侧同真相源寻址（chat_log v3 分派层：新会话定形 → 树内 home，
+    // 锚定 chat_log 单例 workspace；存量 → 平面公式 nemesis-path 单点）。
+    // 根取自单例本身（生产中单例 workspace = 主 workspace 的测试投影），
+    // 两臂产物都必须锚定主 workspace、绝不逸出到项目目录。
+    let main_ws = nemesis_path::default_path_manager().workspace();
+    let main_todo = nemesis_agent::chat_log::session_todo_write_path(&main_ws, session_key);
     assert!(
         main_todo.is_file(),
-        "todo 必须落主 workspace sessions/: {:?}",
+        "todo 必须按写侧真相源落主 workspace: {:?}",
+        main_todo
+    );
+    assert!(
+        main_todo.starts_with(&main_ws),
+        "todo 路径必须锚定主 workspace（不得逸出到项目目录）: {:?}",
         main_todo
     );
     assert!(

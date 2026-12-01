@@ -3060,7 +3060,10 @@ fn eval_when(rendered: &str) -> Result<bool, String> {
 // 模板扫描 + fetch 解析（自由函数，单测钉死）
 // ---------------------------------------------------------------------------
 
-/// 目录戳：条目数 + 最大 mtime 秒。
+/// 目录戳：条目数 + 最大 mtime **毫秒**。必须与 template_stamp 的开关文件
+/// 侧同单位（毫秒）——异精度 max 会把低精度侧恒淹没（epoch 毫秒数值恒大于
+/// epoch 秒，比例 1000，直到公元 5 万年），秒侧修改信号全部丢失
+///（BUG-20261201-116）。
 fn dir_stamp(dir: &Path) -> (u64, usize) {
     let mut max_mtime: u64 = 0;
     let mut count: usize = 0;
@@ -3069,19 +3072,21 @@ fn dir_stamp(dir: &Path) -> (u64, usize) {
             count += 1;
             if let Ok(meta) = e.metadata()
                 && let Ok(mtime) = meta.modified()
-                && let Ok(secs) = mtime.duration_since(std::time::UNIX_EPOCH)
+                && let Ok(ms) = mtime.duration_since(std::time::UNIX_EPOCH)
             {
-                max_mtime = max_mtime.max(secs.as_secs());
+                max_mtime = max_mtime.max(ms.as_millis() as u64);
             }
         }
     }
     (max_mtime, count)
 }
 
-/// 模板缓存戳：载荷目录戳 ∪ 开关文件 mtime。开关文件用毫秒精度并入——
-/// enable/disable 是毫秒级连续操作，秒精度下同秒两次翻转戳不变（漏检）。
-/// 毫秒值与 dir_stamp 的秒值同向可比（epoch 毫秒恒大于 epoch 秒），max
-/// 语义不受混合精度影响。开关文件缺席 = 0，删除也触发重扫。
+/// 模板缓存戳：载荷目录戳 ∪ 开关文件 mtime。两源同毫秒精度取 max——「最新
+/// 修改」语义只在同单位下成立：旧实现 dir_stamp 走秒精度，开关文件在场时
+/// 毫秒值恒大于秒值，载荷内容修改（同文件数，如 plugin upgrade 覆盖
+/// manifest）后 stamp 恒不变 → 模板缓存永不重扫（BUG-20261201-116）。
+/// enable/disable 是毫秒级连续操作，毫秒精度保证同秒两次翻转戳仍前进
+///（漏检防线）；开关文件缺席 = 不并入，载荷毫秒戳独占，删除也触发重扫。
 fn template_stamp(plugins_dir: &Path, config_dir: &Path) -> (u64, usize) {
     let (mut mtime, count) = dir_stamp(plugins_dir);
     if let Ok(meta) = std::fs::metadata(nemesis_config::plugin_wasm::plugin_wasm_config_path(

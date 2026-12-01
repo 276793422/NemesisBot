@@ -256,15 +256,41 @@ mod r7_success_paths {
         .await
         .expect("fork full flow ok");
 
-        // jsonl 复制到了新 key（6 行 verbatim）。
-        let copied = singleton_test_home()
-            .join("workspace/logs/session_logs/agent_main_session_r7fork1__child.jsonl");
-        let text = std::fs::read_to_string(&copied).expect("forked jsonl exists");
-        assert_eq!(text.lines().count(), 6, "verbatim copy of all 6 rows");
-        // store json 落盘。
-        let store =
-            singleton_test_home().join("workspace/sessions/agent_main_session_r7fork1__child.json");
-        assert!(store.exists(), "new session store json must be saved");
+        // jsonl 复制到了新 key（6 行 verbatim）。v3 批次 1 起 forked 新会话
+        // 进 typed home 树（写侧定形 + fork 整树复制）——记录面读走 lenient
+        // 双读（树内优先，平面旧位回落），不再钉死平面路径。
+        let (_, total, _, _) = nemesis_agent::chat_log::read_chat_log(
+            "agent:main:session:r7fork1__child",
+            usize::MAX,
+            None,
+        );
+        assert_eq!(total, 6, "verbatim copy of all 6 rows");
+        // store json 落盘。v3 批次 1 起 typed 新会话的 store sidecar 进树内
+        // （`agents/{type}/{id}/home/session.json`，store_json_write_path
+        // 树臂）——home_id 由 fork 分配，测试不预知，扫 agents 树按 key
+        // 匹配（平面旧位 sidecar 兜底臂不在此断言面）。
+        let mut saved = false;
+        let mut stack = vec![singleton_test_home().join("workspace").join("agents")];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.file_name().and_then(|n| n.to_str()) == Some("session.json")
+                    && let Ok(txt) = std::fs::read_to_string(&p)
+                    && txt.contains("agent:main:session:r7fork1__child")
+                {
+                    saved = true;
+                }
+            }
+        }
+        assert!(
+            saved,
+            "new session store json must be saved (tree sidecar session.json)"
+        );
     }
 
     /// run(Fork --at 1)：只保留第 1 轮（2 行）。
@@ -290,14 +316,12 @@ mod r7_success_paths {
         )
         .await
         .expect("fork at=1 ok");
-        let copied = singleton_test_home()
-            .join("workspace/logs/session_logs/agent_main_session_r7fork2__at1.jsonl");
-        let text = std::fs::read_to_string(&copied).unwrap();
-        assert_eq!(
-            text.lines().count(),
-            2,
-            "turn-1 prefix = user+assistant rows"
+        let (_, total, _, _) = nemesis_agent::chat_log::read_chat_log(
+            "agent:main:session:r7fork2__at1",
+            usize::MAX,
+            None,
         );
+        assert_eq!(total, 2, "turn-1 prefix = user+assistant rows");
     }
 
     /// run(Fork) 源不存在：明确报错（jsonl 为空 → fork_session Err → run Err）。
@@ -442,11 +466,13 @@ mod r7_success_paths {
         .await
         .expect("fork with ≥3 dropped turns must succeed (summary is best-effort)");
 
-        let copied = singleton_test_home()
-            .join("workspace/logs/session_logs/agent_main_session_r7fork5__child.jsonl");
+        let (_, total, _, _) = nemesis_agent::chat_log::read_chat_log(
+            "agent:main:session:r7fork5__child",
+            usize::MAX,
+            None,
+        );
         assert_eq!(
-            std::fs::read_to_string(&copied).unwrap().lines().count(),
-            4,
+            total, 4,
             "kept prefix = turns 1..2 (user+assistant × 2, verbatim)"
         );
     }
@@ -549,3 +575,62 @@ async fn branch_summary_cli_full_gate_chain_runs_inside_runtime_context() {
 //   禁 spawn 进程、禁触碰真实 stdin。空参数分支（回车=全量）、纯数字、
 //   非法输入三条 readline 后逻辑都是同一豁免机制的门内死区。
 // ===========================================================================
+
+// ===========================================================================
+// r11（BUG-20261201-113 回归锁）：sort_session_rows——`session list` 排序
+// 单一真相源。updated 格式化到分钟精度，平局常态（批量 fork/导入会话）；
+// 无 tie-break 时稳定排序落 read_dir 平台序（NTFS 字典序 vs ext4 哈希序），
+// 输出漂移违反 BUG-20261114-050「user-visible listings must be
+// deterministic」成文约定。平局必须按 key 升序。
+// ===========================================================================
+
+/// 行元组构造捷径：(key, turns, rows, updated, tag)。
+fn r11_row(key: &str, updated: &str) -> (String, usize, usize, String, String) {
+    (key.to_string(), 1, 2, updated.to_string(), String::new())
+}
+
+#[test]
+fn r11_sort_session_rows_primary_order_updated_desc() {
+    let mut rows = vec![
+        r11_row("b", "2026-12-01 10:00"),
+        r11_row("a", "2026-12-01 11:00"),
+        r11_row("c", "2026-12-01 09:00"),
+    ];
+    sort_session_rows(&mut rows);
+    let keys: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(keys, vec!["a", "b", "c"], "updated 新的在前（倒序主序）");
+}
+
+#[test]
+fn r11_sort_session_rows_tie_breaks_by_key_ascending() {
+    let mut rows = vec![
+        r11_row("zeta", "2026-12-01 10:00"),
+        r11_row("alpha", "2026-12-01 10:00"),
+        r11_row("mid", "2026-12-01 10:00"),
+    ];
+    sort_session_rows(&mut rows);
+    let keys: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec!["alpha", "mid", "zeta"],
+        "同 updated 平局必须按 key 升序（跨平台确定性）"
+    );
+}
+
+#[test]
+fn r11_sort_session_rows_mixed_order_and_ties() {
+    let mut rows = vec![
+        r11_row("b.newest", "2026-12-01 12:00"),
+        r11_row("d.tie", "2026-12-01 10:00"),
+        r11_row("a.old", "2026-12-01 09:00"),
+        r11_row("b.tie", "2026-12-01 10:00"),
+        r11_row("c.tie", "2026-12-01 10:00"),
+    ];
+    sort_session_rows(&mut rows);
+    let keys: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec!["b.newest", "b.tie", "c.tie", "d.tie", "a.old"],
+        "主序 updated 倒序 + 平局 key 升序混合形态"
+    );
+}

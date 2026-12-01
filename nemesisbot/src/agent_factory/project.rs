@@ -304,6 +304,9 @@ pub(super) fn inject_project_spawn_fn(
                                 // 子代理可见性：会话键/注册表 id 同键；取消
                                 // 令牌直达执行链（注册表 cancel 面）。
                                 session_key_override: Some(registry_id.clone()),
+                                // v3 批次 3（B7）：报文归因随父会话（项目 loop
+                                // 的子代理与主 loop 同规——`_subagent` 轮目录）。
+                                log_session_key: Some(parent_session_key.clone()),
                                 cancel_token: Some(cancel_token.clone()),
                                 registry_id: Some(registry_id.clone()),
                                 // 所有权血统（2026-11-28 堵洞①）：项目会话
@@ -436,6 +439,9 @@ pub(super) fn inject_project_spawn_fn(
                                         // 子代理可见性：会话键/注册表 id 同键；
                                         // 取消令牌直达执行链；完成状态自动收尾。
                                         session_key_override: Some(bg_registry_id.clone()),
+                                        // v3 批次 3（B7）：后台子代理报文归因随
+                                        // 父会话（同主 spawn）。
+                                        log_session_key: Some(bg_parent_session_key.clone()),
                                         cancel_token: Some(bg_cancel_token.clone()),
                                         registry_id: Some(bg_registry_id.clone()),
                                         // 所有权血统（堵洞①，后台臂同前台）。

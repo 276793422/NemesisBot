@@ -210,7 +210,7 @@ fn attach_with_handle_fails_closed_on_wow64_query_failure() {
         token: "t".to_string(),
         pipe_name: r"\\.\pipe\ZiWei_test".to_string(),
     };
-    let bogus = 0x0DEAD_BEEFusize as *mut std::ffi::c_void;
+    let bogus = 0x0000_DEAD_BEEF_usize as *mut std::ffi::c_void;
     let err = attach_with_handle(bogus, &params, 0x8664)
         .expect_err("查询失败（无效句柄）必须 fail-closed 拒绝注入");
     assert!(

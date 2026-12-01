@@ -464,14 +464,22 @@ async fn execute_new_task(
     // 时 token.cancel() 打断 LLM 循环；run 结束必须注销（防 DashMap 泄漏）。
     task_list.register_cancel_token(&task.task_id, token.clone());
     if let Some(obs) = cluster_observer {
+        // 任务臂紧括号（2026-11-28 cluster-uat 根修）：上下文只在
+        // emit_conversation_start 内被同步消费一次构造 per-task 目录
+        // （档案功能数据源，outbox 按 `logs/cluster_logs/{device}/…_{task}`
+        // 入队），start 后立即 clear——任何退出臂（cancel/async/error）
+        // 都在 start 之后，紧括号天然无泄漏；讨论轮不设上下文 = 走会话臂。
+        // 合成事件携带真实 worker 会话键（会话臂路由语义仍由它驱动）。
         obs.set_task_context(task.task_id.clone(), task.source.node_id.clone());
         obs.emit_conversation_start(
             &trace_id,
+            &task.source.session_key,
             "cluster",
             &task.task_id,
             &task.source.node_id,
             &task.content,
         );
+        obs.clear_task_context();
     }
     // 二期：执行前快照 session 用量（成功回调时取差值 = 本任务消耗）。
     let usage_before = snapshot_session_usage(agent_loop, &task.source.session_key);
@@ -508,13 +516,13 @@ async fn execute_new_task(
         let rounds = count_llm_rounds(&events);
         obs.emit_conversation_end(
             &trace_id,
+            &task.source.session_key,
             "cluster",
             &task.task_id,
             rounds,
             &final_msg,
             false,
         );
-        obs.clear_task_context();
     }
 
     // 取消检查：cancel_task 在执行窗口命中 → 中断后不走正常完成/
@@ -759,14 +767,18 @@ async fn resume_task(
     let token = tokio_util::sync::CancellationToken::new();
     task_list.register_cancel_token(&task.task_id, token.clone());
     if let Some(obs) = cluster_observer {
+        // 任务臂紧括号（同 execute_new_task，2026-11-28 cluster-uat 根修）：
+        // 续行腿报文落同一任务目录（`…_{task_id}` 命名按多轮容忍匹配）。
         obs.set_task_context(task.task_id.clone(), task.source.node_id.clone());
         obs.emit_conversation_start(
             &trace_id,
+            &task.source.session_key,
             "cluster",
             &task.task_id,
             &task.source.node_id,
             "(resume)",
         );
+        obs.clear_task_context();
     }
     // 二期：续行前快照（差值 = 本续行轮消耗）。旧注释「原任务用量已在
     // execute_new_task 成功回调时报过」是假的——async 挂起路径没有成功回调，
@@ -797,13 +809,13 @@ async fn resume_task(
         let rounds = count_llm_rounds(&events);
         obs.emit_conversation_end(
             &trace_id,
+            &task.source.session_key,
             "cluster",
             &task.task_id,
             rounds,
             &final_msg,
             false,
         );
-        obs.clear_task_context();
     }
 
     // 取消检查：续行被中断 → error 回调回收，不走 async/完成路径。
@@ -1938,20 +1950,22 @@ async fn handle_discussion(
     let trace_id = format!("board-disc-{}-{}", event.thread_id, event.seq);
     let context = RequestContext::new("board", &session_key, &event.from_node, &session_key);
     let token = tokio_util::sync::CancellationToken::new();
-    // Swarm：讨论轮同样落 cluster_logs 4 件套。讨论没有 cluster task，
-    // 观察者需要合成 task 上下文才能构造路径（目录按唤醒来源节点归组，
-    // task_id 带线程与 seq 可检索）；并补 start/end——run_with_trace 只发
+    // Swarm：讨论轮同样落报文（v3 批次 3 B6：真实会话键
+    // `board:discussion:{thread_key}` 驱动会话臂路由，报文落会话 home/llm/；
+    // 讨论轮是会话形态——每轮上下文由 wake 包随带但会话键稳定，可安全
+    // 铸 home）；并补 start/end——run_with_trace 只发
     // LlmRequest/LlmResponse，缺 start 则全部事件被静默丢弃（与 worker
-    // 任务同一处置）。
+    // 任务同一处置）。会话臂成立的前提 = 无任务臂上下文残留——worker 腿
+    // 的 set/clear 紧括号保证（见 execute_new_task 注释）。
     if let Some(obs) = cluster_observer {
-        obs.set_task_context(
-            format!(
-                "discussion-{}-{}-seq{}",
-                event.thread_kind, event.thread_id, event.seq
-            ),
-            event.from_node.clone(),
+        obs.emit_conversation_start(
+            &trace_id,
+            &session_key,
+            "board",
+            &thread_key,
+            &event.from_node,
+            &prompt,
         );
-        obs.emit_conversation_start(&trace_id, "board", &thread_key, &event.from_node, &prompt);
     }
     let events = agent_loop
         .run_with_trace(
@@ -1971,8 +1985,15 @@ async fn handle_discussion(
     let reply = extract_final_message(&events);
     if let Some(obs) = cluster_observer {
         let rounds = count_llm_rounds(&events);
-        obs.emit_conversation_end(&trace_id, "board", &thread_key, rounds, &reply, false);
-        obs.clear_task_context();
+        obs.emit_conversation_end(
+            &trace_id,
+            &session_key,
+            "board",
+            &thread_key,
+            rounds,
+            &reply,
+            false,
+        );
     }
 
     if token.is_cancelled() {

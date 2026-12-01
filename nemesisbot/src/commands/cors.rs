@@ -172,21 +172,27 @@ pub fn run(action: CorsAction, local: bool) -> Result<()> {
                 "allowed_origins"
             };
 
-            if let Some(arr) = cfg.get_mut(key).and_then(|v| v.as_array_mut()) {
-                if arr.iter().any(|v| v.as_str() == Some(&origin)) {
-                    println!(
-                        "Origin '{}' already exists in {}.",
-                        origin,
-                        if cdn {
-                            "CDN domains"
-                        } else {
-                            "allowed origins"
-                        }
-                    );
-                    return Ok(());
-                }
-                arr.push(serde_json::Value::String(origin.clone()));
+            // BUG-20261201-112 同族：旧形态 `if let Some(arr) = get_mut(key)
+            // .and_then(as_array_mut())` 在键缺失/非数组时静默跳过 → 原样
+            // 写回 → 照印「Added」假成功（allowed_origins 缺键时 gateway
+            // typed 侧 #[serde(default)] 空数组正常启动，用户加的 origin
+            // 永远不生效）。ensure 数组（缺失创建、非数组替换——替换同时
+            // 修复写坏值的配置）后必达 push。
+            let arr = ensure_origin_array(&mut cfg, key, &cors_path)?;
+
+            if arr.iter().any(|v| v.as_str() == Some(&origin)) {
+                println!(
+                    "Origin '{}' already exists in {}.",
+                    origin,
+                    if cdn {
+                        "CDN domains"
+                    } else {
+                        "allowed origins"
+                    }
+                );
+                return Ok(());
             }
+            arr.push(serde_json::Value::String(origin.clone()));
 
             save_cors(&cors_path, &cfg)?;
             println!(
@@ -223,7 +229,15 @@ pub fn run(action: CorsAction, local: bool) -> Result<()> {
             };
 
             let mut found = false;
-            if let Some(arr) = cfg.get_mut(key).and_then(|v| v.as_array_mut()) {
+            // BUG-20261201-112 同族横扫：根非对象 loud bail（键缺失/非数组
+            // 仍走 not found——那是合法形态，origin 确实不在）。
+            let Some(obj) = cfg.as_object_mut() else {
+                anyhow::bail!(
+                    "CORS 配置根不是 JSON 对象（{}）；gateway 同样拒绝该文件，请修复或删除后重试",
+                    cors_path.display()
+                );
+            };
+            if let Some(arr) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
                 let before = arr.len();
                 arr.retain(|v| v.as_str() != Some(&origin));
                 found = arr.len() < before;
@@ -257,12 +271,18 @@ pub fn run(action: CorsAction, local: bool) -> Result<()> {
         CorsAction::DevMode { action } => match action {
             CorsDevModeAction::Enable => {
                 let mut cfg = load_or_create_cors(&cors_path)?;
-                if let Some(obj) = cfg.as_object_mut() {
-                    obj.insert(
-                        "development_mode".to_string(),
-                        serde_json::Value::Bool(true),
+                // BUG-20261201-112 同族横扫：旧 if-let 在根非对象时静默跳过
+                // → 原样写回 → 照印「ENABLED」假成功。
+                let Some(obj) = cfg.as_object_mut() else {
+                    anyhow::bail!(
+                        "CORS 配置根不是 JSON 对象（{}）；gateway 同样拒绝该文件，请修复或删除后重试",
+                        cors_path.display()
                     );
-                }
+                };
+                obj.insert(
+                    "development_mode".to_string(),
+                    serde_json::Value::Bool(true),
+                );
                 save_cors(&cors_path, &cfg)?;
                 println!("Development mode ENABLED.");
                 println!("WARNING: Development mode allows all localhost origins.");
@@ -275,12 +295,17 @@ pub fn run(action: CorsAction, local: bool) -> Result<()> {
                 }
                 let mut cfg: serde_json::Value =
                     serde_json::from_str(&nemesis_utils::fsutil::read_config_string(&cors_path)?)?;
-                if let Some(obj) = cfg.as_object_mut() {
-                    obj.insert(
-                        "development_mode".to_string(),
-                        serde_json::Value::Bool(false),
+                // BUG-20261201-112 同族横扫：同 Enable 臂（根非对象 loud）。
+                let Some(obj) = cfg.as_object_mut() else {
+                    anyhow::bail!(
+                        "CORS 配置根不是 JSON 对象（{}）；gateway 同样拒绝该文件，请修复或删除后重试",
+                        cors_path.display()
                     );
-                }
+                };
+                obj.insert(
+                    "development_mode".to_string(),
+                    serde_json::Value::Bool(false),
+                );
                 save_cors(&cors_path, &cfg)?;
                 println!("Development mode DISABLED. Using strict whitelist.");
             }
@@ -384,6 +409,31 @@ pub fn run(action: CorsAction, local: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// CORS 配置 origin 数组槽 ensure（BUG-20261201-112：Add 臂单一真相源，
+/// 抽函数供测试直测）——键缺失创建空数组、非数组替换为空数组（替换同时
+/// 修复写坏值的配置）；根非对象 = Err 诚实拒绝（gateway typed 侧同样
+/// 拒绝该文件；旧 if-let 形态静默跳过 → 照印「Added」假成功，用户加的
+/// origin 永不生效）。
+fn ensure_origin_array<'a>(
+    cfg: &'a mut serde_json::Value,
+    key: &str,
+    cors_path: &std::path::Path,
+) -> anyhow::Result<&'a mut Vec<serde_json::Value>> {
+    let Some(obj) = cfg.as_object_mut() else {
+        anyhow::bail!(
+            "CORS 配置根不是 JSON 对象（{}）；gateway 同样拒绝该文件，请修复或删除后重试",
+            cors_path.display()
+        );
+    };
+    let slot = obj
+        .entry(key.to_string())
+        .or_insert_with(|| serde_json::Value::Array(vec![]));
+    if !slot.is_array() {
+        *slot = serde_json::Value::Array(vec![]);
+    }
+    Ok(slot.as_array_mut().expect("上方刚确保为数组"))
 }
 
 #[cfg(test)]

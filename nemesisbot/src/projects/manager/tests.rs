@@ -11,6 +11,7 @@ use super::{ProjectLoopManager, honest_error_outbound, route_decision, session_k
 use crate::agent_factory::SharedResources;
 use crate::projects::registry;
 use nemesis_types::channel::InboundMessage;
+use nemesis_web::handlers::projects::ProjectsBridge as _;
 
 // ---------------------------------------------------------------------------
 // 夹具
@@ -151,6 +152,57 @@ fn session_key_from_stem_mirrors_web_scanner() {
     // 非 web 会话 naive 还原。
     assert_eq!(session_key_from_stem("telegram_12345"), "telegram:12345");
     assert_eq!(session_key_from_stem("cron_foo_bar"), "cron:foo:bar");
+}
+
+// ---------------------------------------------------------------------------
+// sessions_of（新④ / v3 批次 5：显式 delete_sessions 的枚举面）
+// ---------------------------------------------------------------------------
+
+/// 写一份 sidecar meta（裸 fs——枚举面读的就是盘上现状）。
+fn put_meta(home: &std::path::Path, stem: &str, body: &str) {
+    let dir = home.join("workspace").join("logs").join("session_logs");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{stem}.meta.json")), body).unwrap();
+}
+
+#[tokio::test]
+async fn sessions_of_enumerates_meta_truth_source_leniently() {
+    let home = unique_home("sessions_of");
+    let mgr = manager_for(&home);
+
+    // 命中：web 形态 + 非 web 形态，同属 p_x。
+    put_meta(
+        &home,
+        "agent_main_session_a1",
+        r#"{"project_id":"p_x","project_path":"/tmp/x"}"#,
+    );
+    put_meta(&home, "telegram_12345", r#"{"project_id":"p_x"}"#);
+    // 排除臂：归属别的项目 / 无 project_id / 损坏 JSON（lenient 跳过）。
+    put_meta(&home, "agent_main_session_b1", r#"{"project_id":"p_y"}"#);
+    put_meta(&home, "agent_main_session_c1", r#"{"title":"no binding"}"#);
+    put_meta(&home, "corrupt_meta", "{not json");
+    // jsonl 无 meta：不构成绑定（真相源在 meta），不产生键。
+    let dir = home.join("workspace").join("logs").join("session_logs");
+    std::fs::write(dir.join("agent_main_session_d1.jsonl"), "{}\n").unwrap();
+
+    let keys = mgr.sessions_of("p_x");
+    assert_eq!(
+        keys,
+        vec![
+            "agent:main:session:a1".to_string(),
+            "telegram:12345".to_string(),
+        ],
+        "真相源枚举：命中 p_x 的两份 meta，键经 stem 正推；损坏/无绑定/他属全排除"
+    );
+    // 空项目 / 目录缺席 = 空表（诚实静默）。
+    assert!(mgr.sessions_of("p_missing").is_empty());
+}
+
+#[tokio::test]
+async fn sessions_of_without_session_logs_dir_is_empty() {
+    let home = unique_home("sessions_of_nodir");
+    let mgr = manager_for(&home);
+    assert!(mgr.sessions_of("p_any").is_empty());
 }
 
 // ---------------------------------------------------------------------------

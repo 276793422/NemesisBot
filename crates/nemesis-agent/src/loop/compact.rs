@@ -1064,6 +1064,7 @@ impl AgentLoop {
                         self.current_summarizer_prefix_reuse(),
                         provider.as_ref(),
                         &model,
+                        session_key,
                         observer_mgr,
                     )
                     .await
@@ -1501,6 +1502,7 @@ impl AgentLoop {
             self.current_summarizer_prefix_reuse(),
             provider.as_ref(),
             &model,
+            session_key,
             observer_mgr,
         )
         .await;
@@ -2431,6 +2433,7 @@ pub(crate) async fn summarize_bare_concat_owned(
     update: &SummaryUpdate<'_>,
     provider: &dyn LlmProvider,
     model: &str,
+    session_key: &str,
     observer_manager: Option<Arc<nemesis_observer::Manager>>,
 ) -> Option<String> {
     let mut content = String::new();
@@ -2453,6 +2456,7 @@ pub(crate) async fn summarize_bare_concat_owned(
     let response = emit_observer_events_around_llm(
         observer_manager.as_ref(),
         "summarize-bare-concat",
+        session_key,
         model,
         &llm_messages,
         |max_tokens| {
@@ -2504,6 +2508,7 @@ pub(crate) async fn summarize_multipart_owned(
     update: &SummaryUpdate<'_>,
     provider: &dyn LlmProvider,
     model: &str,
+    session_key: &str,
     observer_manager: Option<Arc<nemesis_observer::Manager>>,
 ) -> Option<String> {
     let mid = messages.len() / 2;
@@ -2530,6 +2535,7 @@ pub(crate) async fn summarize_multipart_owned(
         &part1_update,
         provider,
         model,
+        session_key,
         observer_manager.clone(),
     )
     .await;
@@ -2539,6 +2545,7 @@ pub(crate) async fn summarize_multipart_owned(
         &part2_update,
         provider,
         model,
+        session_key,
         observer_manager.clone(),
     )
     .await;
@@ -2570,6 +2577,7 @@ pub(crate) async fn summarize_multipart_owned(
     let response = emit_observer_events_around_llm(
         observer_manager.as_ref(),
         "summarize-multipart-merge",
+        session_key,
         model,
         &llm_messages,
         |max_tokens| {
@@ -2623,6 +2631,7 @@ pub(crate) async fn summarize_batch_owned(
     update: &SummaryUpdate<'_>,
     provider: &dyn LlmProvider,
     model: &str,
+    session_key: &str,
     observer_manager: Option<Arc<nemesis_observer::Manager>>,
 ) -> Option<String> {
     let mut messages: Vec<LlmMessage> = Vec::with_capacity(batch.len() + 2);
@@ -2657,6 +2666,7 @@ pub(crate) async fn summarize_batch_owned(
     let response = emit_observer_events_around_llm(
         observer_manager.as_ref(),
         "summarize-batch",
+        session_key,
         model,
         &messages,
         |max_tokens| {
@@ -2710,6 +2720,7 @@ pub(crate) async fn summarize_batch_owned(
 pub(crate) async fn emit_observer_events_around_llm<F, Fut>(
     observer_manager: Option<&Arc<nemesis_observer::Manager>>,
     label: &str,
+    session_key: &str,
     model: &str,
     messages: &[LlmMessage],
     make_call: F,
@@ -2764,7 +2775,9 @@ where
         }
         let start_event = ObserverEvent::ConversationStart {
             trace_id: trace_id.clone(),
-            session_key: label.to_string(),
+            // B7（v3 批次 3）：真实会话键穿线——aux 轮报文落被压缩会话的
+            // `llm/{...}_aux/`（此前恒 label，观察者解析不了非会话键形态）。
+            session_key: session_key.to_string(),
             channel: String::new(),
             chat_id: String::new(),
             sender_id: "summarizer".to_string(),
@@ -2969,6 +2982,7 @@ pub(crate) async fn summarize_prefix_owned(
     prefix_reuse: bool,
     provider: &dyn LlmProvider,
     model: &str,
+    session_key: &str,
     observer_manager: Option<Arc<nemesis_observer::Manager>>,
 ) -> Option<String> {
     // 文件操作台账——对传入的完整前缀聚合（调用方传的是
@@ -3003,8 +3017,15 @@ pub(crate) async fn summarize_prefix_owned(
 
     let final_summary = if !prefix_reuse {
         // old shape — single bare user message, no structure.
-        summarize_bare_concat_owned(&valid_messages, &update, provider, model, observer_manager)
-            .await
+        summarize_bare_concat_owned(
+            &valid_messages,
+            &update,
+            provider,
+            model,
+            session_key,
+            observer_manager,
+        )
+        .await
     } else {
         // the system prompt anchoring the prefix. `messages` is
         // history[..new_c]; history[0] is the system turn — include it verbatim
@@ -3022,6 +3043,7 @@ pub(crate) async fn summarize_prefix_owned(
                 &update,
                 provider,
                 model,
+                session_key,
                 observer_manager,
             )
             .await
@@ -3032,6 +3054,7 @@ pub(crate) async fn summarize_prefix_owned(
                 &update,
                 provider,
                 model,
+                session_key,
                 observer_manager,
             )
             .await

@@ -423,25 +423,20 @@ pub async fn roaming_status() -> Result<serde_json::Value, String> {
 // 停机（gateway 进程终态链）
 // ---------------------------------------------------------------------------
 
-/// 调 `roaming_shutdown`（若插件在位）。幂等；插件缺席 = no-op。
-/// **不 unload 库**（unload 活线程是 UB——新句柄同库 OS 引用计数，
-/// vm-display 同款）。
+/// 调 `roaming_shutdown`（若插件已装载）。幂等；**未装载 = no-op**（缺席/
+/// 总闸关/名册关/装载被拒——HANDLE 空说明本进程从未 init，shutdown 无
+/// 事可做）。**不 unload 库**（unload 活线程是 UB——vm-display 同款）。
+///
+/// 执行判据是「已装载」（HANDLE 在）而非「文件在场」（BUG-20261201-129
+/// 同族根修）：文件在场判定会在停机链对被签名闸拒绝（或从未放行）的
+/// DLL 重新 `Library::new`——Windows 上 LoadLibrary 即执行 DllMain，等于
+/// 绕开装载闸开执行面。已装载场景直接调 HANDLE 内符号（同库同函数
+/// 指针，进程生命周期恒有效），不再二次 dlopen。
 pub fn shutdown_plugin_roaming() {
-    let Some(path) = PluginLibSpec::ROAMING.find_path() else {
+    let Some(handle) = plugin_handle() else {
         return;
     };
-    unsafe {
-        let Ok(lib) = libloading::Library::new(&path) else {
-            return;
-        };
-        // 新句柄与 init 时句柄同指一个库（OS 引用计数）——shutdown 幂等
-        // 语义由此安全。
-        if let Ok(shutdown) =
-            lib.get::<roaming::RoamingShutdownFn>(ROAMING_SHUTDOWN_SYMBOL.as_bytes())
-        {
-            shutdown();
-        }
-    }
+    (handle.shutdown)();
 }
 
 #[cfg(test)]

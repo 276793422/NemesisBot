@@ -1,6 +1,7 @@
 //! （2026-09-05）：`chat.set_mode` / `chat.get_mode`（plan/build 双模式）
 //! WSAPI 测试——参数校验（缺 mode / 未知值 Err）、翻转生效、ModeChanged
-//! 事件发布（带 `web:{session_id}` 路由键）。
+//! 事件发布（带连接级路由键 `ctx.chat_id`，BUG-20261201-134：会话级
+//! `web:{sid}` 不在 pump 房间表=WS push 静默丢弃）。
 
 use super::chat::ChatHandler;
 use crate::api_handlers::AppState;
@@ -194,8 +195,10 @@ async fn set_mode_flips_and_publishes_routed_event() {
     let ev = rx.try_recv().expect("set_mode 必须发布 ModeChanged");
     match &ev {
         nemesis_types::agent::AgentEvent::ModeChanged { chat_id, mode, .. } => {
-            // 路由键 = web:{session_id}（agent 事件 pump 按此前缀投递到会话）。
-            assert_eq!(chat_id, "web:s1");
+            // 路由键 = 连接级房间 id（ctx.chat_id，pump 房间表键域——
+            // spawn/compact notice 同款；会话级 `web:{sid}` 不在房间表，
+            // WS push 服务端静默丢弃。BUG-20261201-134 回归锁）。
+            assert_eq!(chat_id, "c");
             assert_eq!(mode, "plan");
         }
         other => panic!("必须是 ModeChanged，实际 {other:?}"),

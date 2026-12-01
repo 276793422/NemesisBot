@@ -94,6 +94,15 @@ describe('useSessionAllowAll', () => {
     expect(sessionAllowAvailable.value).toBe(false)
   })
 
+  it('unknown module（security 裁剪构建，handler 未注册）同样降级 available=false', async () => {
+    // ws_router 对未注册模块的报错形态（永久缺席）——与「未装配」同判，
+    // 否则三处消费 UI 的开关保持 enabled 死按钮（BUG-20261201-106 ④）。
+    wsapiRequest.mockRejectedValue('unknown module: security')
+    const { refreshSessionAllow } = useSessionAllowAll()
+    await refreshSessionAllow('s1')
+    expect(sessionAllowAvailable.value).toBe(false)
+  })
+
   it('分桶按会话隔离：切会话互不串扰', async () => {
     wsapiRequest.mockImplementation((_m: string, _c: string, data: any) =>
       Promise.resolve({ injected: true, session_id: data.session_id, enabled: data.enabled, since: null, count: 0 })

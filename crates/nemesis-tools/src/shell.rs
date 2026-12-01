@@ -115,22 +115,34 @@ pub const DEFAULT_EXEC_DENY_ENTRIES: &[DenyEntry] = &[
         name: "rm_recursive_force",
         category: "destructive",
         severity: "high",
-        reason: "递归或强制删除文件（rm -r/-f）",
-        pattern: r"\brm\s+-[rf]{1,2}\b",
+        reason: "递归或强制删除文件（rm -r/-f/--recursive/--force）",
+        // BUG-20261201-122：补长选项分支——旧 `\brm\s+-[rf]{1,2}\b` 只认
+        // 短选项，`rm --recursive --force /` 整体漏检。
+        pattern: r"\brm\s+(-[rf]{1,2}\b|--(recursive|force)\b)",
     },
     DenyEntry {
         name: "del_force_quiet",
         category: "destructive",
         severity: "high",
-        reason: "Windows 强制或静默删除（del /f /q）",
-        pattern: r"\bdel\s+/[fq]\b",
+        reason: "Windows 强制、静默或递归删除（del /f /q /s，旗标任意位置）",
+        // BUG-20261201-122：旗标任意位置——旧 `\bdel\s+/[fq]\b` 要求旗标
+        // 紧跟 del，`del /s /f /q`（首旗标 /s）/ `del *.* /s /q`（通配
+        // 先行）/ `del x.txt /f`（后置旗标）全部漏检；/s（递归删除）与
+        // rmdir /s 同级危险，一并纳入。非贪婪桥接保证 flag 令牌内命中
+        // （`/file` 的 /f 后无词边界不误伤）；Rust regex 线性时间无回溯
+        // 爆炸。del 非 POSIX 命令，路径形假阳性（如 del /q/x）在 deny
+        // 表方向上宁可错拦。
+        pattern: r"\bdel\s+.*?/[fqs]\b",
     },
     DenyEntry {
         name: "rmdir_tree",
         category: "destructive",
         severity: "high",
-        reason: "Windows 递归删除目录树（rmdir /s）",
-        pattern: r"\brmdir\s+/s\b",
+        reason: "Windows 递归删除目录树（rmdir /s，旗标任意位置）",
+        // BUG-20261201-122 同族：旧 `\brmdir\s+/s\b` 对 `rmdir /q /s`
+        // （/q 打头）漏检。`/s` 后跟其他词字符（如 /somedir）无词边界
+        // 不误伤；无 /s 的 rmdir 只删空目录，保持放行。
+        pattern: r"\brmdir\s+.*?/s\b",
     },
     DenyEntry {
         name: "disk_format",
@@ -206,26 +218,28 @@ pub const DEFAULT_EXEC_DENY_ENTRIES: &[DenyEntry] = &[
         pattern: r"\|\s*bash\b",
     },
     // -- Chained rm ----------------------------------------------------------
+    // BUG-20261201-122 同族：旧 `-[rf]` 只认短选项，`; rm --recursive` /
+    // `&& rm --force` 等长选项链式形态整体漏检，三条一并补分支。
     DenyEntry {
         name: "chained_rm_semi",
         category: "destructive",
         severity: "high",
-        reason: "链式命令中夹带递归/强制删除（; rm -r）",
-        pattern: r";\s*rm\s+-[rf]",
+        reason: "链式命令中夹带递归/强制删除（; rm -r/--recursive）",
+        pattern: r";\s*rm\s+(-[rf]|--(recursive|force))",
     },
     DenyEntry {
         name: "chained_rm_and",
         category: "destructive",
         severity: "high",
-        reason: "链式命令中夹带递归/强制删除（&& rm -r）",
-        pattern: r"&&\s*rm\s+-[rf]",
+        reason: "链式命令中夹带递归/强制删除（&& rm -r/--recursive）",
+        pattern: r"&&\s*rm\s+(-[rf]|--(recursive|force))",
     },
     DenyEntry {
         name: "chained_rm_or",
         category: "destructive",
         severity: "high",
-        reason: "链式命令中夹带递归/强制删除（|| rm -r）",
-        pattern: r"\|\|\s*rm\s+-[rf]",
+        reason: "链式命令中夹带递归/强制删除（|| rm -r/--recursive）",
+        pattern: r"\|\|\s*rm\s+(-[rf]|--(recursive|force))",
     },
     // -- Redirection exploits -------------------------------------------------
     DenyEntry {

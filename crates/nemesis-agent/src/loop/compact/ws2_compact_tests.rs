@@ -398,9 +398,19 @@ async fn p6_iterative_update_carries_existing_summary() {
     ];
     let refs: Vec<&crate::types::ConversationTurn> = turns.iter().collect();
 
-    let out = summarize_prefix_owned(&refs, "OLD SUMMARY", 2, 32_000, true, &provider, "m", None)
-        .await
-        .expect("schema 回复必须被采信");
+    let out = summarize_prefix_owned(
+        &refs,
+        "OLD SUMMARY",
+        2,
+        32_000,
+        true,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await
+    .expect("schema 回复必须被采信");
     assert!(out.contains("## Next Steps"));
 
     let captured = provider.captured.lock().unwrap();
@@ -427,9 +437,19 @@ async fn p6_schema_failure_falls_back_to_free_text() {
     let turns = [turn("user", "q"), turn("assistant", "a")];
     let refs: Vec<&crate::types::ConversationTurn> = turns.iter().collect();
 
-    let out = summarize_prefix_owned(&refs, "", 0, 32_000, true, &provider, "m", None)
-        .await
-        .expect("回退不是 None");
+    let out = summarize_prefix_owned(
+        &refs,
+        "",
+        0,
+        32_000,
+        true,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await
+    .expect("回退不是 None");
     assert_eq!(out, "plain free-form summary");
 
     // 收尾函数直测：无台账无省略 → 原样。
@@ -538,9 +558,19 @@ async fn p7_summary_contains_ledger_section() {
     ];
     let refs: Vec<&crate::types::ConversationTurn> = msgs.iter().collect();
 
-    let out = summarize_prefix_owned(&refs, "", 0, 32_000, true, &provider, "m", None)
-        .await
-        .expect("summary produced");
+    let out = summarize_prefix_owned(
+        &refs,
+        "",
+        0,
+        32_000,
+        true,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await
+    .expect("summary produced");
     assert!(out.contains(FILE_LEDGER_HEADING), "宿主追加台账节：{out}");
     assert!(out.contains("- [write] /a.rs"));
 
@@ -560,9 +590,19 @@ async fn p7_ledger_accumulates_across_iterations() {
     // 第一次压缩：只覆盖旧段。
     let first = [turn("system", "SYS"), old_op.clone(), turn("user", "u1")];
     let frefs: Vec<&crate::types::ConversationTurn> = first.iter().collect();
-    let out1 = summarize_prefix_owned(&frefs, "", 0, 32_000, true, &provider, "m", None)
-        .await
-        .unwrap();
+    let out1 = summarize_prefix_owned(
+        &frefs,
+        "",
+        0,
+        32_000,
+        true,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await
+    .unwrap();
     assert!(out1.contains("/old.rs"));
     assert!(!out1.contains("/new.rs"));
 
@@ -575,9 +615,19 @@ async fn p7_ledger_accumulates_across_iterations() {
         turn("user", "u2"),
     ];
     let srefs: Vec<&crate::types::ConversationTurn> = second.iter().collect();
-    let out2 = summarize_prefix_owned(&srefs, "OLD SUMMARY", 2, 32_000, true, &provider, "m", None)
-        .await
-        .unwrap();
+    let out2 = summarize_prefix_owned(
+        &srefs,
+        "OLD SUMMARY",
+        2,
+        32_000,
+        true,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await
+    .unwrap();
     assert!(
         out2.contains("/old.rs") && out2.contains("/new.rs"),
         "台账随迭代单调累积（旧段操作不丢）：{out2}"

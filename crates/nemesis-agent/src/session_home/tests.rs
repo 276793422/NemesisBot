@@ -8,6 +8,13 @@ use std::path::PathBuf;
 
 use super::*;
 
+/// 存量扁平会话位（typed(None) 显式表达）。2026-11-30 实体 home 收口后
+/// `resolve_agent_home_in_workspace` 已改指 `agents/agent/` 实体段——会话
+/// 夹具（存量扁平绑定）一律经本 helper，不跟随实体收口漂移。
+fn flat_session_home(ws: &std::path::Path, id: &str) -> PathBuf {
+    nemesis_path::resolve_typed_agent_home_in_workspace(ws, None, id)
+}
+
 fn unique_key(prefix: &str) -> String {
     format!("test:sesshome:{}:{}", prefix, uuid::Uuid::new_v4().simple())
 }
@@ -47,9 +54,11 @@ fn test_resolve_unbound_is_none() {
     assert!(resolve_home_agent_id(&never).is_none());
     assert!(resolve_session_home(&workspace, &never).is_none());
 
-    // 有 meta 但没绑定（存量会话形态）：照旧 None（lenient 契约）。
+    // 有 meta 但没绑定锚（存量会话形态，如只写过项目绑定）：照旧 None
+    // （lenient 契约）。v3 定形后 append_chat_log 会建锚 meta（记录面
+    // 树内收敛的第一步），「meta 无锚」形态改用项目绑定写 meta 构造。
     let legacy = unique_key("legacy");
-    crate::chat_log::append_chat_log(&legacy, "user", "hi");
+    crate::chat_log::write_session_project(&legacy, "proj-legacy", "/tmp/proj-legacy");
     assert!(resolve_home_agent_id(&legacy).is_none());
     assert!(resolve_session_home(&workspace, &legacy).is_none());
 }
@@ -69,15 +78,15 @@ fn test_fork_copy_source_unbound_is_lenient_noop() {
 }
 
 #[test]
-fn test_fork_copy_copies_tree() {
+fn test_fork_copy_copies_tree_and_preserves_cut() {
     let source = unique_key("fork-src-bound");
     let new_key = unique_key("fork-new-bound");
     let ws = tempfile::tempdir().unwrap();
     let workspace = ws.path().to_path_buf();
 
-    // 源绑定 + 资产树（嵌套目录 + 内容 + unicode 文件名）。
+    // 源绑定 + 资产树（嵌套目录 + 内容 + unicode 文件名）+ 全量记录面。
     let src_id = assign_session_home(&workspace, &source).expect("assign source");
-    let src_home = nemesis_path::resolve_agent_home_in_workspace(&workspace, &src_id);
+    let src_home = flat_session_home(&workspace, &src_id);
     std::fs::create_dir_all(src_home.join("uploads").join("nested")).unwrap();
     std::fs::create_dir_all(src_home.join("images")).unwrap();
     std::fs::write(src_home.join("uploads").join("a.txt"), "hello uploads").unwrap();
@@ -87,34 +96,64 @@ fn test_fork_copy_copies_tree() {
     )
     .unwrap();
     std::fs::write(src_home.join("images").join("图片.png"), "png-bytes").unwrap();
+    // 源全量 jsonl + store 快照——旧整树复制形态会把它们带进新 home：
+    // jsonl 遮蔽 fork 切断行（读侧树内优先命中复制副本，分支拿到未切断的
+    // 源全量历史）、session.json 遮蔽新 store——v3 批次 1 实测回归，本
+    // 测试即其回归锁。
+    std::fs::write(
+        src_home.join("chat_log.jsonl"),
+        "{\"role\":\"user\",\"content\":\"t1\"}\n\
+         {\"role\":\"assistant\",\"content\":\"a1\"}\n\
+         {\"role\":\"user\",\"content\":\"t2\"}\n",
+    )
+    .unwrap();
+    std::fs::write(src_home.join("session.json"), "{\"source\":true}").unwrap();
 
-    let new_id = fork_copy_session_home(&workspace, &source, &new_key)
+    // 新会话预锚（模拟 fork_session_opts 锚继承前置 + jsonl 首写定形）：
+    // 独立 uuid + 切断 jsonl（1 行）已落新 home。
+    let new_id = uuid::Uuid::new_v4().simple().to_string();
+    crate::chat_log::write_session_home_anchor(&new_key, &new_id, None);
+    assign_session_home(&workspace, &new_key).expect("materialize new home");
+    let new_home = flat_session_home(&workspace, &new_id);
+    let cut_row = "{\"role\":\"user\",\"content\":\"t1-cut\"}\n";
+    std::fs::write(new_home.join("chat_log.jsonl"), cut_row).unwrap();
+
+    let returned = fork_copy_session_home(&workspace, &source, &new_key)
         .expect("copy should succeed")
         .expect("source bound → new bound");
 
-    // 新绑定 ≠ 源绑定（独立 uuid）。
+    // 复用新会话既有锚（不另铸 uuid、不改锚——改锚 = 切断树成孤儿）。
+    assert_eq!(returned, new_id);
     assert_ne!(new_id, src_id);
 
-    let dst_home = nemesis_path::resolve_agent_home_in_workspace(&workspace, &new_id);
+    // 资产合并复制。
     assert_eq!(
-        std::fs::read_to_string(dst_home.join("uploads").join("a.txt")).unwrap(),
+        std::fs::read_to_string(new_home.join("uploads").join("a.txt")).unwrap(),
         "hello uploads"
     );
     assert_eq!(
-        std::fs::read_to_string(dst_home.join("uploads").join("nested").join("b.md")).unwrap(),
+        std::fs::read_to_string(new_home.join("uploads").join("nested").join("b.md")).unwrap(),
         "# 深层"
     );
     assert_eq!(
-        std::fs::read_to_string(dst_home.join("images").join("图片.png")).unwrap(),
+        std::fs::read_to_string(new_home.join("images").join("图片.png")).unwrap(),
         "png-bytes"
     );
-    // 新会话解析面按新 id 走。
+    // 记录集排除：切断 jsonl 不被源全量副本遮蔽（fork 切断保真）。
+    assert_eq!(
+        std::fs::read_to_string(new_home.join("chat_log.jsonl")).unwrap(),
+        cut_row
+    );
+    // session.json 同样不随 fork 带走（防源 store 遮蔽新 store）。
+    assert!(!new_home.join("session.json").exists());
+    // 新会话解析面按新锚走。
     assert_eq!(
         resolve_session_home(&workspace, &new_key),
-        Some(PathBuf::from(&dst_home))
+        Some(PathBuf::from(&new_home))
     );
     // 源树原样保留（fork 不动源）。
     assert!(src_home.join("uploads").join("a.txt").is_file());
+    assert!(src_home.join("chat_log.jsonl").is_file());
 }
 
 #[test]
@@ -127,7 +166,7 @@ fn test_fork_copy_source_bound_dir_absent_creates_fresh_home() {
     // 绑定在但目录缺席（人工删除/迁移残留）：新会话绑定全新空 home。
     let src_id = assign_session_home(&workspace, &source).expect("assign source");
     // 模拟「目录缺席」：删掉物化目录（绑定仍在 meta）。
-    let src_home = nemesis_path::resolve_agent_home_in_workspace(&workspace, &src_id);
+    let src_home = flat_session_home(&workspace, &src_id);
     std::fs::remove_dir_all(&src_home).unwrap();
     assert!(!src_home.is_dir());
 
@@ -135,7 +174,7 @@ fn test_fork_copy_source_bound_dir_absent_creates_fresh_home() {
         .expect("ghost branch should succeed")
         .expect("new session bound");
 
-    let dst_home = nemesis_path::resolve_agent_home_in_workspace(&workspace, &new_id);
+    let dst_home = flat_session_home(&workspace, &new_id);
     assert!(dst_home.is_dir(), "全新空 home 已物化");
     assert_ne!(new_id, src_id);
 }
@@ -232,11 +271,76 @@ fn test_memory_domain_unbound_or_lineage_only_is_none() {
     let never = unique_key("mem-never");
     assert!(resolve_session_memory_domain(&workspace, &never).is_none());
 
-    // 只有血缘：fork 了但源未绑定 → 新会话不绑定（lenient no-op）。
+    // 只有血缘：meta 带 parent 但无 home 绑定锚 → None（分域双条件：
+    // parent + 绑定同时成立）。v3 定形后 append_chat_log 会建锚，「纯
+    // 血缘无绑定」形态直接写 parent meta 构造，不落 jsonl。
     let lineage_only = unique_key("mem-lineage-only");
-    crate::chat_log::append_chat_log(&lineage_only, "user", "hi");
     crate::chat_log::write_session_parent(&lineage_only, "test:parent-key", 0);
     assert!(resolve_session_memory_domain(&workspace, &lineage_only).is_none());
+}
+
+// --- v3 批次 4（新① 存量双轨 + ④ worker 归置）：私有池家族扩面 ---
+// fork 血缘之外，`home_type` 在 {project, cluster} 集合的绑定会话同样落
+// 会话私有池；其余类型段（含 chat）与缺席（存量扁平绑定）恒 None。
+
+#[test]
+fn test_memory_domain_new_project_session_is_home_vector() {
+    // 新建项目会话（home_type=project，批次 1/2 分配点写齐）→ 会话私有
+    // 池。存量双轨的另一臂（存量项目会话 home_type 缺席 = None → 调用方
+    // 回落项目 agent 镜像域）由 mem-plain（绑定无类型段 = None）钉住。
+    let key = unique_key("mem-proj");
+    let ws = tempfile::tempdir().unwrap();
+    let workspace = ws.path().to_path_buf();
+
+    assign_session_home(&workspace, &key).expect("assign");
+    crate::chat_log::write_session_home_type(
+        &key,
+        nemesis_path::session_kind::PROJECT_TYPE_SEGMENT,
+    );
+
+    let home = resolve_session_home(&workspace, &key).expect("bound");
+    assert_eq!(
+        resolve_session_memory_domain(&workspace, &key),
+        Some(home.join("memory").join("memory_vector")),
+        "新建项目会话记忆域 = 会话私有池 <home>/memory/memory_vector"
+    );
+}
+
+#[test]
+fn test_memory_domain_new_cluster_worker_session_is_home_vector() {
+    // 新建 cluster worker 会话（home_type=cluster，B 端复合键
+    // cluster_rpc:{node}/{chat} 经批次 2 写侧定形写齐）→ 会话私有池
+    // （④：worker store/forget 不再泄进本地用户全局池）。
+    let key = unique_key("mem-worker");
+    let ws = tempfile::tempdir().unwrap();
+    let workspace = ws.path().to_path_buf();
+
+    assign_session_home(&workspace, &key).expect("assign");
+    crate::chat_log::write_session_home_type(&key, "cluster");
+
+    let home = resolve_session_home(&workspace, &key).expect("bound");
+    assert_eq!(
+        resolve_session_memory_domain(&workspace, &key),
+        Some(home.join("memory").join("memory_vector")),
+        "新建 worker 会话记忆域 = 会话私有池 <home>/memory/memory_vector"
+    );
+}
+
+#[test]
+fn test_memory_domain_typed_chat_session_stays_global() {
+    // 新建普通会话（home_type=chat 在位）恒 None → 全局池。类型段在位
+    // ≠ 私有池——私有池家族是显式集合 {fork 血缘, project, cluster}，
+    // 验收线「普通会话全局池」不被扩面误伤。
+    let key = unique_key("mem-chat-typed");
+    let ws = tempfile::tempdir().unwrap();
+    let workspace = ws.path().to_path_buf();
+
+    assign_session_home(&workspace, &key).expect("assign");
+    crate::chat_log::write_session_home_type(&key, "chat");
+    assert!(
+        resolve_session_memory_domain(&workspace, &key).is_none(),
+        "新建 chat 会话必须维持全局池（None）"
+    );
 }
 
 // --- 2026-11-16 污染修复：存量项目资产树惰性迁移 ---
@@ -253,19 +357,16 @@ fn test_migrate_stale_project_home_moves_tree_back() {
     // （bug 版分配点的产物）。
     let id = assign_session_home(&workspace, &key).expect("assign");
     crate::chat_log::write_session_project(&key, "proj-1", &project_dir.to_string_lossy());
-    let legacy_home = nemesis_path::resolve_agent_home_in_workspace(&project_dir, &id);
+    let legacy_home = flat_session_home(&project_dir, &id);
     // 把树手工搬到项目目录（模拟存量）。
     std::fs::create_dir_all(legacy_home.join("uploads")).unwrap();
     std::fs::write(legacy_home.join("uploads").join("a.png"), "png").unwrap();
-    std::fs::remove_dir_all(nemesis_path::resolve_agent_home_in_workspace(
-        &workspace, &id,
-    ))
-    .unwrap();
+    std::fs::remove_dir_all(flat_session_home(&workspace, &id)).unwrap();
 
     migrate_stale_project_session_home(&workspace, &key);
 
     // 树已回主 workspace，内容完整。
-    let main_home = nemesis_path::resolve_agent_home_in_workspace(&workspace, &id);
+    let main_home = flat_session_home(&workspace, &id);
     assert_eq!(
         std::fs::read_to_string(main_home.join("uploads").join("a.png")).unwrap(),
         "png"
@@ -297,18 +398,15 @@ fn test_migrate_preserves_user_files_in_project_agents_dir() {
 
     let id = assign_session_home(&workspace, &key).expect("assign");
     crate::chat_log::write_session_project(&key, "proj-1", &project_dir.to_string_lossy());
-    let legacy_home = nemesis_path::resolve_agent_home_in_workspace(&project_dir, &id);
+    let legacy_home = flat_session_home(&project_dir, &id);
     std::fs::create_dir_all(&legacy_home).unwrap();
     std::fs::write(legacy_home.join("x.txt"), "x").unwrap();
-    std::fs::remove_dir_all(nemesis_path::resolve_agent_home_in_workspace(
-        &workspace, &id,
-    ))
-    .unwrap();
+    std::fs::remove_dir_all(flat_session_home(&workspace, &id)).unwrap();
 
     migrate_stale_project_session_home(&workspace, &key);
 
     // 树搬回；项目侧 agents/ 保留（README.md 是用户文件，非空壳）。
-    let main_home = nemesis_path::resolve_agent_home_in_workspace(&workspace, &id);
+    let main_home = flat_session_home(&workspace, &id);
     assert!(main_home.join("x.txt").is_file());
     assert_eq!(
         std::fs::read_to_string(project_dir.join("agents").join("README.md")).unwrap(),
@@ -339,7 +437,7 @@ fn test_migrate_noop_when_unbound_or_no_project_or_no_legacy_tree() {
     migrate_stale_project_session_home(&workspace, &clean);
     // 主树原样在（没有被误删/误搬）。
     assert!(
-        nemesis_path::resolve_agent_home_in_workspace(
+        flat_session_home(
             &workspace,
             resolve_home_agent_id(&clean).as_deref().unwrap()
         )
@@ -359,17 +457,14 @@ fn test_assign_triggers_migration_in_idempotent_branch() {
 
     let id = assign_session_home(&workspace, &key).expect("assign");
     crate::chat_log::write_session_project(&key, "proj-1", &project_dir.to_string_lossy());
-    let legacy_home = nemesis_path::resolve_agent_home_in_workspace(&project_dir, &id);
+    let legacy_home = flat_session_home(&project_dir, &id);
     std::fs::create_dir_all(legacy_home.join("images")).unwrap();
     std::fs::write(legacy_home.join("images").join("img.png"), "png").unwrap();
-    std::fs::remove_dir_all(nemesis_path::resolve_agent_home_in_workspace(
-        &workspace, &id,
-    ))
-    .unwrap();
+    std::fs::remove_dir_all(flat_session_home(&workspace, &id)).unwrap();
 
     let id2 = assign_session_home(&workspace, &key).expect("re-assign triggers migrate");
     assert_eq!(id, id2);
-    let main_home = nemesis_path::resolve_agent_home_in_workspace(&workspace, &id);
+    let main_home = flat_session_home(&workspace, &id);
     assert!(main_home.join("images").join("img.png").is_file());
     assert!(!legacy_home.exists());
 }
@@ -386,24 +481,27 @@ fn test_fork_migrates_stale_source_before_copy() {
 
     let src_id = assign_session_home(&workspace, &source).expect("assign source");
     crate::chat_log::write_session_project(&source, "proj-1", &project_dir.to_string_lossy());
-    let legacy_home = nemesis_path::resolve_agent_home_in_workspace(&project_dir, &src_id);
+    let legacy_home = flat_session_home(&project_dir, &src_id);
     std::fs::create_dir_all(legacy_home.join("uploads")).unwrap();
     std::fs::write(legacy_home.join("uploads").join("asset.bin"), "asset").unwrap();
-    std::fs::remove_dir_all(nemesis_path::resolve_agent_home_in_workspace(
-        &workspace, &src_id,
-    ))
-    .unwrap();
+    std::fs::remove_dir_all(flat_session_home(&workspace, &src_id)).unwrap();
+
+    // 新会话预锚（fork 主链定形模拟）——fork_copy 按新会话自身锚落资产。
+    let new_anchor = uuid::Uuid::new_v4().simple().to_string();
+    crate::chat_log::write_session_home_anchor(&new_key, &new_anchor, None);
+    assign_session_home(&workspace, &new_key).expect("materialize new home");
 
     let new_id = fork_copy_session_home(&workspace, &source, &new_key)
         .expect("fork should succeed")
         .expect("source assets carried after migration");
-    let dst_home = nemesis_path::resolve_agent_home_in_workspace(&workspace, &new_id);
+    assert_eq!(new_id, new_anchor, "复用新会话既有锚");
+    let dst_home = flat_session_home(&workspace, &new_id);
     assert_eq!(
         std::fs::read_to_string(dst_home.join("uploads").join("asset.bin")).unwrap(),
         "asset"
     );
     // 源树也已迁回主 workspace（fork 附带完成迁移）。
-    let src_home = nemesis_path::resolve_agent_home_in_workspace(&workspace, &src_id);
+    let src_home = flat_session_home(&workspace, &src_id);
     assert!(src_home.join("uploads").join("asset.bin").is_file());
     assert!(!legacy_home.exists());
 }
@@ -494,4 +592,86 @@ fn test_migrate_todo_noop_without_project_meta_or_legacy() {
     migrate_stale_project_session_todo(&workspace, &clean);
     assert_eq!(std::fs::read_to_string(&main_todo).unwrap(), "[]");
     assert!(!project_dir.join("sessions").exists());
+}
+
+// —— v3 批次 2（A1 统一收口：get_or_create_session_home）——
+
+/// 新会话臂：分配档键 get-or-create = Some(树内 home) + meta 类型段写齐
+/// + 目录物化；幂等二调同路径（typed 锚齐全快路径零副作用）。
+#[test]
+fn test_get_or_create_shapes_fresh_session_into_tree() {
+    let key = unique_key("goc-fresh");
+    let home = get_or_create_session_home(&key).expect("分配档新会话必须进树");
+    let id = resolve_home_agent_id(&key).expect("锚已绑");
+    let rel = std::path::PathBuf::from("agents")
+        .join("chat")
+        .join(&id)
+        .join("home");
+    assert!(
+        home.ends_with(&rel),
+        "树内 home 形态（test: 未知前缀 → chat 分类）: {}",
+        home.display()
+    );
+    assert_eq!(
+        crate::chat_log::read_session_meta_full(&key)
+            .unwrap()
+            .home_type
+            .as_deref(),
+        Some("chat"),
+        "类型段在分配点写齐（不等首次 append 兜底）"
+    );
+    assert!(home.is_dir(), "get-or-create 即物化");
+    assert_eq!(
+        get_or_create_session_home(&key),
+        Some(home),
+        "幂等二调同路径"
+    );
+}
+
+/// 存量平面臂：平面 jsonl 已在场的会话 get-or-create = None——拍板 4
+/// 原地承诺（不写类型段、不搬树、不动存量文件）。
+#[test]
+fn test_get_or_create_existing_flat_session_stays_flat() {
+    let key = unique_key("goc-flat");
+    // 先强制单例重定向（test_home 闭环）——注意不能拿写侧路径函数
+    // （log_path 带内联定形）当探针：它会把键当场定形，污染存量夹具。
+    crate::test_home::ensure_redirected();
+    let safe = nemesis_utils::sanitize::sanitize_path_segment(&key);
+    let flat = nemesis_path::default_path_manager()
+        .sessions_log_dir()
+        .join(format!("{safe}.jsonl"));
+    std::fs::create_dir_all(flat.parent().unwrap()).unwrap();
+    std::fs::write(&flat, "{\"role\":\"user\",\"content\":\"存量行\"}\n").unwrap();
+    // 历史分配形态：锚 id 在、类型段缺席。
+    crate::chat_log::write_session_home_agent(&key, "0f3a9c2e8b7d4e1aa2c4d5e6f7081923");
+
+    assert_eq!(get_or_create_session_home(&key), None, "存量平面不进树");
+    assert_eq!(
+        crate::chat_log::read_session_meta_full(&key)
+            .unwrap()
+            .home_type,
+        None,
+        "存量绝不写类型段（拍板 4 + 新①存量标记判据）"
+    );
+    assert!(flat.is_file(), "存量文件原地不动");
+    let _ = std::fs::remove_file(&flat);
+}
+
+/// 不分配档臂：legacy / subagent / workflow 节点 / eval 岛键恒 None——
+/// 永不进树、永不落锚（键形唯一化，防同进程其他用例的共享键 meta 干扰）。
+#[test]
+fn test_get_or_create_unassigned_kinds_return_none() {
+    let u = uuid::Uuid::new_v4().simple().to_string();
+    // legacy 键：尾段 `session:legacy` 精确匹配（x 段唯一化防碰撞）。
+    let legacy = format!("agent:{u}:session:legacy");
+    assert_eq!(get_or_create_session_home(&legacy), None, "{legacy}");
+    for key in [
+        format!("subagent:{u}"),
+        format!("agent:main:subagent:{u}"),
+        format!("workflow:wf-{u}"),
+        format!("eval:{u}"),
+    ] {
+        assert_eq!(get_or_create_session_home(&key), None, "{key}");
+        assert!(resolve_home_agent_id(&key).is_none(), "{key} 不落锚");
+    }
 }

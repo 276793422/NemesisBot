@@ -374,6 +374,7 @@ pub fn cli_detail(command: &str) -> Result<String, String> {
   set-size <name> <量>      设参数量（如 30B，辅助 auto 检测）
   set-real-name <name> <名> 设真实模型名（opaque 别名辅助检测）
   set-stream <name> <auto|yes|no>  per-model 流式开关
+  set-vision <name> <auto|yes|no>  per-model 图像输入钉死（auto/空清除回解析链：探针>名字关键词>默认放行）
   set-compact-context <name> <N>   per-model 绝对压缩点（token）
   set-effort <name> <档位>  设推理努力档位（off 清除）
   probe <name>              能力探针（8 题实测写回 tier + vision_probe）
@@ -819,7 +820,8 @@ LLM 日志:
 子命令:
   list               列出本 home 的会话（key / turns / messages / updated）
   show <key>         显示某会话的轮次边界表（选 fork --at 用）
-  fork <key> --at <N>  在轮次边界分叉出新会话 key"#
+  fork <key> --at <N>  在轮次边界分叉出新会话 key
+  homes-audit        孤儿 home 树对账（--delete --yes 删除可删除孤儿；锚漂移只列不删）"#
             .to_string()),
 
         "credentials" => Ok(r#"## credentials — 模型 API key 迁移 credentials.yaml

@@ -264,6 +264,10 @@ const suActionTitle = computed(() => {
 // 红=warn 态 Tampered（二进制被篡改，最危险）；黄=warn 其余失败 + off +
 // 无锚降级。injected:false（测试/降级装配）不显示。
 const sigLoaded = ref(false)
+// 永久缺席短路（security 裁剪构建：security.signature_verify_status 随
+// handler 未注册，ws_router 恒报 unknown module）——置位后停轮询，不把
+// 永久缺席当 WS 未就绪无限重试。
+const sigVerifyDead = ref(false)
 const sigMode = ref('')
 const sigLocked = ref(false)
 const sigResult = ref<string | null>(null)
@@ -291,7 +295,7 @@ const sigTitle = computed(() => {
 })
 
 async function refreshSigVerify() {
-  if (sigLoaded.value) return
+  if (sigLoaded.value || sigVerifyDead.value) return
   try {
     const resp: any = await request('security', 'signature_verify_status', {}, 5000)
     if (!resp || !resp.injected) return // 测试/降级装配：不显示，下个轮询周期再试无害
@@ -301,8 +305,13 @@ async function refreshSigVerify() {
     sigKeyFp.value = resp.key_fp ?? null
     sigDetail.value = resp.detail ?? ''
     sigLoaded.value = true
-  } catch {
-    // WS 未就绪——保持未加载，下个轮询周期再试。
+  } catch (e) {
+    if (String(e ?? '').includes('unknown module')) {
+      // security 裁剪构建：模块永久缺席，停轮询（徽标本就不该出现在该形态）。
+      sigVerifyDead.value = true
+      return
+    }
+    // WS 未就绪（瞬态）——保持未加载，下个轮询周期再试。
   }
 }
 

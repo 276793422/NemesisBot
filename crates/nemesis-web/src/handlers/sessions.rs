@@ -51,6 +51,7 @@ impl ModuleHandler for SessionsHandler {
             "trash_purge",
             "trash_purge_all",
             "stats",
+            "llm_logs",
         ]
     }
 
@@ -385,14 +386,12 @@ impl ModuleHandler for SessionsHandler {
                 }
                 // 会话资产区分配（2026-11-12）：新建即绑 `agents/<id>/home`。
                 // 根恒主 workspace（2026-11-16 污染修复：项目会话不再锚项目
-                // 目录）。失败 = lenient（WARN，会话照常返回；资产区是
-                // 增量能力，不得绑架 create 主流程——存量/失败会话走全局旧位置）。
-                if let Err(e) = nemesis_agent::session_home::assign_session_home(
-                    std::path::Path::new(workspace),
-                    &session_key,
-                ) {
-                    tracing::warn!("[sessions] home assign failed for {session_key}: {e}");
-                }
+                // 目录）。v3 批次 2（A1 统一收口）：升级为全族定形入口——
+                // id + 类型段 + 树内物化一次完成（新会话首次装配即定型，
+                // 首条消息前的资产直接落树内 home）。None = 存量平面 / 定形
+                // 失败（内部 warn 留痕）：资产区是增量能力，lenient 不绑架
+                // create 主流程——会话照常返回，走全局旧位置。
+                let _ = nemesis_agent::session_home::get_or_create_session_home(&session_key);
                 Ok(Some(
                     serde_json::json!({ "session_id": session_id, "title": title }),
                 ))
@@ -871,12 +870,16 @@ impl ModuleHandler for SessionsHandler {
                     WEB_SESSION_KEY_PREFIX,
                     nemesis_agent::session::SessionStore::sanitize_session_id(&session_id)
                 );
-                let path = nemesis_agent::event_ledger::ledger_path(&session_key);
-                if !path.exists() {
+                // lenient 双读（v3 记录面迁移拍板 4；读侧零副作用）：树内
+                // 固定名优先，miss 回落全局平面旧位。
+                let path = nemesis_agent::event_ledger::ledger_read_candidates(&session_key)
+                    .into_iter()
+                    .find(|p| p.is_file());
+                let Some(path) = path else {
                     return Err(format!(
                         "会话 {session_id} 无事件账本（会话从未写入或账本文件缺失）"
                     ));
-                }
+                };
                 let stats = nemesis_agent::event_ledger::ledger_verify(&path)?;
                 Ok(Some(serde_json::json!({
                     "session_id": session_id,
@@ -1071,7 +1074,129 @@ impl ModuleHandler for SessionsHandler {
                     "stats": s,
                 })))
             }
+            // v3 批次 3（B8）：会话报文子页（llm/ 直读快路径）。
+            // `{session_id, dir?}`——无 dir 列轮清单，带 dir 回传该轮文件
+            // 内容。读盘纪律同 sessions.list（同步阻塞 IO 移出 tokio worker）。
+            "llm_logs" => {
+                let workspace = require_workspace(ctx)?.to_string();
+                let session_id = data
+                    .as_ref()
+                    .and_then(|d| d.get("session_id"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing session_id".to_string())?;
+                // 双形态兼容（stats 同款）：LogsView 会话浏览器传文件 stem，
+                // 侧栏传裸 sid——统一剥前缀后走 sanitize。
+                let bare = session_id
+                    .strip_prefix("agent_main_session_")
+                    .unwrap_or(session_id);
+                let sid = nemesis_agent::session::SessionStore::sanitize_session_id(bare);
+                let session_key = format!("{}{}", WEB_SESSION_KEY_PREFIX, sid);
+                let round = data
+                    .as_ref()
+                    .and_then(|d| d.get("dir"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                tokio::task::spawn_blocking(move || {
+                    SessionsHandler::llm_logs_view(&workspace, &session_key, round.as_deref())
+                })
+                .await
+                .map_err(|e| format!("sessions.llm_logs task join failed: {e}"))?
+            }
             _ => Err(format!("unknown sessions cmd: {}", cmd)),
+        }
+    }
+}
+
+/// 单文件回传封顶（B8）：raw envelope（save_raw=true）载荷可达 MB 级，
+/// 详情页只需要可读性预览，不做字节级全量回传。
+const LLM_LOG_FILE_CAP: u64 = 2 * 1024 * 1024;
+
+impl SessionsHandler {
+    /// v3 批次 3（B8）：会话报文直读（会话 home `llm/` 的 LLM 请求日志）。
+    ///
+    /// - `round=None`：列轮目录（名称降序），轻量清单（名称 + 文件名 +
+    ///   杂务尾缀标记 `_aux`/`_subagent`）。
+    /// - `round=Some(轮目录名)`：回传该轮全部文本文件内容（单文件封顶
+    ///   [`LLM_LOG_FILE_CAP`]，超限回空内容 + `truncated:true`）。
+    ///
+    /// 安全面：session_key 服务端派生（不接受裸路径）；round 目录名过
+    /// 白名单消毒（SAN-05 家族同款——`..`/分隔符塌成扁平段后诚实
+    /// not found）；llm 根 = `resolve_llm_log_dir` 读侧解析（零写副作用，
+    /// 不为查询铸 home）。键不可解析（未绑定/不分配档）= 诚实空清单
+    /// （安全网 `_no_session` 面归 logs.requests 全局时间流，不在此重复）。
+    /// pub(crate) 供测试直调（replay_pending_for 同先例）。
+    pub(crate) fn llm_logs_view(
+        workspace: &str,
+        session_key: &str,
+        round: Option<&str>,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let Some(llm_dir) = nemesis_agent::session_home::resolve_llm_log_dir(
+            std::path::Path::new(workspace),
+            session_key,
+        ) else {
+            return Ok(Some(serde_json::json!({ "rounds": [] })));
+        };
+        match round {
+            None => {
+                let rounds: Vec<serde_json::Value> =
+                    crate::handlers::logs::list_subdirs_sorted_desc(&llm_dir)
+                        .into_iter()
+                        .filter_map(|p| {
+                            let name = p.file_name()?.to_str()?.to_string();
+                            let files: Vec<String> = std::fs::read_dir(&p)
+                                .ok()?
+                                .filter_map(|e| e.ok())
+                                .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+                                .map(|e| e.file_name().to_string_lossy().to_string())
+                                .collect();
+                            Some(serde_json::json!({
+                                "name": name,
+                                "is_aux": name.ends_with("_aux"),
+                                "is_subagent": name.ends_with("_subagent"),
+                                "files": files,
+                            }))
+                        })
+                        .collect();
+                Ok(Some(serde_json::json!({ "rounds": rounds })))
+            }
+            Some(r) => {
+                // SAN-05 家族契约：轮目录名进路径前过白名单消毒（轮名
+                // `{ts}_{rand}[_aux]` 全字符在白名单内逐字节不变）。
+                let dir = llm_dir.join(nemesis_utils::sanitize::sanitize_path_segment(r));
+                if !dir.is_dir() {
+                    return Err(format!("报文轮不存在: {r}"));
+                }
+                let mut files: Vec<serde_json::Value> = std::fs::read_dir(&dir)
+                    .map_err(|e| format!("报文轮读取失败: {e}"))?
+                    .flatten()
+                    .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+                    .filter_map(|e| {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        let meta = e.metadata().ok()?;
+                        if meta.len() > LLM_LOG_FILE_CAP {
+                            Some(serde_json::json!({
+                                "name": name,
+                                "content": "",
+                                "truncated": true,
+                            }))
+                        } else {
+                            let content = std::fs::read_to_string(e.path()).ok()?;
+                            Some(serde_json::json!({
+                                "name": name,
+                                "content": content,
+                                "truncated": false,
+                            }))
+                        }
+                    })
+                    .collect();
+                files.sort_by(|a, b| {
+                    a["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .cmp(b["name"].as_str().unwrap_or_default())
+                });
+                Ok(Some(serde_json::json!({ "round": r, "files": files })))
+            }
         }
     }
 }
@@ -1085,7 +1210,8 @@ impl ModuleHandler for SessionsHandler {
 
 /// BUG①（2026-11-05）：删除/清空链路的 live todo 清扫（回收站四件套之外
 /// 的直删路径：hard 删除、clear 清空）。文件缺席 = no-op；路径走
-/// nemesis-path 单一真相源（与 TodoWriteTool 写路径、回收站寻址同源）。
+/// nemesis-agent chat_log v3 双根候选单一真相源（批次 1：typed 树内 +
+/// 平面残留全遍历删除，零定形；与 TodoWriteTool 写路径、回收站寻址同源）。
 /// remove_file_retry 带 Windows 瞬时句柄重试，spawn_blocking 包裹防阻塞
 /// tokio worker（trash_chat_log 同款纪律）。
 /// BUG-20261127-029：函数保留 Err 契约（删不干净诚实报出，不静默），
@@ -1095,15 +1221,20 @@ impl ModuleHandler for SessionsHandler {
 /// （list 扫 jsonl）永无重试路径；孤儿 todo 文件由 TodoWriteTool 同路径
 /// 覆写自愈，属装饰性残留。
 async fn remove_live_todo(workspace: &str, session_key: &str) -> Result<(), String> {
-    let todo =
-        nemesis_path::session_todo_file_in_workspace(std::path::Path::new(workspace), session_key);
-    if !todo.exists() {
-        return Ok(());
+    let candidates = nemesis_agent::chat_log::session_todo_candidates(
+        std::path::Path::new(workspace),
+        session_key,
+    );
+    for todo in candidates {
+        if !todo.exists() {
+            continue;
+        }
+        tokio::task::spawn_blocking(move || nemesis_utils::fsutil::remove_file_retry(&todo))
+            .await
+            .map_err(|e| format!("todo remove task join failed: {e}"))?
+            .map_err(|e| format!("删除 todo 文件失败: {e}"))?;
     }
-    tokio::task::spawn_blocking(move || nemesis_utils::fsutil::remove_file_retry(&todo))
-        .await
-        .map_err(|e| format!("todo remove task join failed: {e}"))?
-        .map_err(|e| format!("删除 todo 文件失败: {e}"))
+    Ok(())
 }
 
 /// sessions.delete 操作体：store 删除（内存 + sessions/*.json + jsonl）→
@@ -1116,7 +1247,9 @@ async fn remove_live_todo(workspace: &str, session_key: &str) -> Result<(), Stri
 /// sessions.list —— 表现为「没删掉」，重试即成；反序则 self-heal 会把
 /// 已进回收站的会话复活成空 jsonl（删除丢失，方向错误）。
 /// `hard=true` = 旧语义原样（store 删除含 jsonl + meta，不可恢复）。
-async fn delete_session_body(
+/// pub(crate)（新④ / v3 批次 5）：`projects.remove` 显式 `delete_sessions`
+/// 逐会话复用同一级联（同闸同链，不再复制第二份删除逻辑）。
+pub(crate) async fn delete_session_body(
     ctx: &RequestContext,
     session_id: &str,
     session_key: &str,

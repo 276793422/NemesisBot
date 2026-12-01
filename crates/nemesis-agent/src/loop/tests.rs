@@ -1227,10 +1227,8 @@ async fn cron_budget_exhaustion_writes_boundary_marker() {
 
     // Sidecar: exactly one budget_exhausted turn_end (no turn_start — the
     // cron exemption suppresses those).
-    let safe_key = "agent:u12-budget-bnd".replace(':', "_");
-    let sidecar = nemesis_path::paths::default_path_manager()
-        .boundary_events_dir()
-        .join(format!("{}.jsonl", safe_key));
+    // v3 双根感知（D21）：boundary sidecar 路径真相源取路（写侧分派同源）。
+    let sidecar = crate::chat_log::boundary_path("agent:u12-budget-bnd");
     let content = std::fs::read_to_string(&sidecar).unwrap_or_default();
     let turn_ends: Vec<&str> = content
         .lines()
@@ -2407,6 +2405,51 @@ fn test_process_heartbeat() {
     assert_eq!(result, Ok("Heartbeat OK".to_string()));
 }
 
+/// A3 完整模板（v3 批次 2，2026-11-28）回归锁：心跳轮次开始落聊天记录
+/// ——user 行先于本轮执行落盘、Done 后补 assistant 行；键 "heartbeat"
+/// 裸键经内联定形落 Heartbeat 类型段（`agents/heartbeat/{id}/home/`）。
+/// 行断言用唯一 marker（心跳键全局单会话，同进程其他心跳用例并发追加
+/// 同一 jsonl——只断言自家行在场，不断言行序与总行数）。
+#[test]
+fn test_process_heartbeat_writes_chat_log_rows() {
+    let marker = format!("hb-a3-{}", uuid::Uuid::new_v4().simple());
+    let reply = format!("A3 done {}", &marker[6..]);
+    let provider = MockLlmProvider::new(vec![LlmResponse {
+        finish_reason: None,
+        escalated_to: None,
+        content: reply.clone(),
+        tool_calls: Vec::new(),
+        finished: true,
+        reasoning_content: None,
+        usage: None,
+        raw_request_body: None,
+        raw_response_body: None,
+    }]);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let agent_loop = AgentLoop::new(Box::new(provider), test_config());
+
+    let result = rt.block_on(async { agent_loop.process_heartbeat(&marker, "web", "chat1").await });
+
+    assert_eq!(result, Ok(reply.clone()));
+
+    // 记录面：user 行 + assistant 行都在（读侧 lenient 双读，键已定形树内）。
+    let (msgs, _, _, _) = crate::chat_log::read_chat_log("heartbeat", 500, None);
+    assert!(
+        msgs.iter()
+            .any(|m| m["role"] == serde_json::json!("user") && m["content"] == marker),
+        "心跳 user 行必须落盘"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m["role"] == serde_json::json!("assistant") && m["content"] == reply),
+        "心跳 assistant 行（Done 轮真实回复）必须落盘"
+    );
+    // 类型段：Heartbeat 进树（完整模板分类锁）。
+    let meta = crate::chat_log::read_session_meta_full("heartbeat").expect("锚 meta 已定形");
+    assert_eq!(meta.home_type.as_deref(), Some("heartbeat"));
+}
+
 // --- Additional tests for coverage ---
 
 #[test]
@@ -3056,7 +3099,18 @@ async fn test_summarize_multipart_part_failure_returns_none() {
     let history = g1_history(6);
     let prefix_refs: Vec<&crate::types::ConversationTurn> = history.iter().collect();
 
-    let out = summarize_prefix_owned(&prefix_refs, "", 0, 32_000, true, &provider, "m", None).await;
+    let out = summarize_prefix_owned(
+        &prefix_refs,
+        "",
+        0,
+        32_000,
+        true,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await;
 
     assert!(out.is_none(), "part failure must yield None, got {out:?}");
     assert_eq!(
@@ -3079,7 +3133,18 @@ async fn test_summarize_multipart_both_parts_fail_returns_none() {
     let history = g1_history(6);
     let prefix_refs: Vec<&crate::types::ConversationTurn> = history.iter().collect();
 
-    let out = summarize_prefix_owned(&prefix_refs, "", 0, 32_000, true, &provider, "m", None).await;
+    let out = summarize_prefix_owned(
+        &prefix_refs,
+        "",
+        0,
+        32_000,
+        true,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await;
 
     assert!(out.is_none());
     assert_eq!(
@@ -3101,7 +3166,18 @@ async fn test_summarize_multipart_merge_failure_falls_back_to_concat() {
     let history = g1_history(6);
     let prefix_refs: Vec<&crate::types::ConversationTurn> = history.iter().collect();
 
-    let out = summarize_prefix_owned(&prefix_refs, "", 0, 32_000, true, &provider, "m", None).await;
+    let out = summarize_prefix_owned(
+        &prefix_refs,
+        "",
+        0,
+        32_000,
+        true,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await;
 
     let summary = out.expect("both parts valid → concat fallback, not None");
     assert!(
@@ -3122,7 +3198,18 @@ async fn test_summarize_batch_failure_returns_none() {
     ];
     let refs: Vec<&crate::types::ConversationTurn> = turns.iter().collect();
 
-    let out = summarize_prefix_owned(&refs, "", 0, 32_000, true, &provider, "m", None).await;
+    let out = summarize_prefix_owned(
+        &refs,
+        "",
+        0,
+        32_000,
+        true,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await;
     assert!(out.is_none());
 }
 
@@ -3139,7 +3226,18 @@ async fn test_summarize_empty_output_retries_then_succeeds() {
     let history = g1_history(3); // 6 messages → bare-concat path
     let prefix_refs: Vec<&crate::types::ConversationTurn> = history.iter().collect();
 
-    let out = summarize_prefix_owned(&prefix_refs, "", 0, 32_000, true, &provider, "m", None).await;
+    let out = summarize_prefix_owned(
+        &prefix_refs,
+        "",
+        0,
+        32_000,
+        true,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await;
 
     assert_eq!(
         out.as_deref(),
@@ -3162,7 +3260,18 @@ async fn test_summarize_both_empty_outputs_return_none() {
     let history = g1_history(3);
     let prefix_refs: Vec<&crate::types::ConversationTurn> = history.iter().collect();
 
-    let out = summarize_prefix_owned(&prefix_refs, "", 0, 32_000, true, &provider, "m", None).await;
+    let out = summarize_prefix_owned(
+        &prefix_refs,
+        "",
+        0,
+        32_000,
+        true,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await;
 
     assert!(out.is_none(), "both attempts empty → honest None");
     assert_eq!(provider.call_count(), 3);
@@ -3175,7 +3284,18 @@ async fn test_summarize_bare_concat_failure_returns_none() {
     let turns = [summary_turn("user", "q"), summary_turn("assistant", "a")];
     let refs: Vec<&crate::types::ConversationTurn> = turns.iter().collect();
 
-    let out = summarize_prefix_owned(&refs, "", 0, 32_000, false, &provider, "m", None).await;
+    let out = summarize_prefix_owned(
+        &refs,
+        "",
+        0,
+        32_000,
+        false,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await;
     assert!(out.is_none());
 }
 
@@ -5757,6 +5877,7 @@ async fn test_summarize_prefix_owned_returns_summary() {
         true,
         &provider,
         "test-model",
+        "test-session",
         None,
     )
     .await;
@@ -5785,8 +5906,18 @@ async fn test_summarize_prefix_reuse_true_keeps_g1_shape() {
         summary_turn("user", "question two"),
     ];
     let refs: Vec<&crate::types::ConversationTurn> = turns.iter().collect();
-    let out =
-        summarize_prefix_owned(&refs, "", 0, 32000, true, &provider, "test-model", None).await;
+    let out = summarize_prefix_owned(
+        &refs,
+        "",
+        0,
+        32000,
+        true,
+        &provider,
+        "test-model",
+        "test-session",
+        None,
+    )
+    .await;
     assert!(out.is_some());
 
     let seen = provider.captured.lock().unwrap();
@@ -5830,6 +5961,7 @@ async fn test_summarize_prefix_reuse_false_uses_bare_shape() {
         false,
         &provider,
         "test-model",
+        "test-session",
         None,
     )
     .await;
@@ -7152,13 +7284,8 @@ fn unique_test_session_key(name: &str) -> String {
 
 /// Remove the chat log file for a given session key.
 fn cleanup_session_log(session_key: &str) {
-    let safe_key = session_key.replace(':', "_");
-    let path = nemesis_path::default_path_manager()
-        .sessions_log_dir()
-        .join(format!("{}.jsonl", safe_key));
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    }
+    // v3 双根感知（D21）：jsonl（树/平面双根）+ meta 一并摘除，残留不跨用例。
+    crate::chat_log::delete_chat_log(session_key);
 }
 
 /// Pre-populate chat log with N user+assistant pairs under the given session key.
@@ -7179,13 +7306,8 @@ fn populate_session_log(session_key: &str, count: usize) {
 async fn test_history_returns_all_messages() {
     let _lock = CHAT_LOG_INTEGRATION_LOCK.lock().unwrap();
     let key = "agent:main:session:legacy";
-    let safe_key = key.replace(':', "_");
-    let path = nemesis_path::default_path_manager()
-        .sessions_log_dir()
-        .join(format!("{}.jsonl", safe_key));
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    }
+    // v3 双根感知（D21）：预清走删除真相源（jsonl 双根 + meta）。
+    crate::chat_log::delete_chat_log(key);
     for i in 0..3 {
         crate::chat_log::append_chat_log(key, "user", &format!("User msg {}", i));
         crate::chat_log::append_chat_log(key, "assistant", &format!("Reply {}", i));
@@ -7274,13 +7396,8 @@ fn test_history_read_all() {
 async fn test_history_e2e_via_bus_arc() {
     let _lock = CHAT_LOG_INTEGRATION_LOCK.lock().unwrap();
     let key = "agent:main:session:legacy";
-    let safe_key = key.replace(':', "_");
-    let path = nemesis_path::default_path_manager()
-        .sessions_log_dir()
-        .join(format!("{}.jsonl", safe_key));
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    }
+    // v3 双根感知（D21）：预清走删除真相源（jsonl 双根 + meta）。
+    crate::chat_log::delete_chat_log(key);
     populate_session_log(key, 2); // 4 messages
 
     let (outbound_tx, mut outbound_rx) =
@@ -7325,9 +7442,7 @@ async fn test_history_e2e_via_bus_arc() {
     al.stop();
     drop(inbound_tx);
     let _ = handle.await;
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    }
+    crate::chat_log::delete_chat_log(key);
 }
 
 // =========================================================================
@@ -8852,6 +8967,7 @@ async fn test_summarize_request_reuses_conversation_prefix() {
         true,
         &provider,
         "m",
+        "test-session",
         None,
     )
     .await;
@@ -8902,7 +9018,18 @@ async fn test_summarize_multipart_batch_is_prefix_subset() {
     let history = g1_history(6);
     let prefix_refs: Vec<&crate::types::ConversationTurn> = history.iter().collect();
 
-    let out = summarize_prefix_owned(&prefix_refs, "", 0, 32_000, true, &provider, "m", None).await;
+    let out = summarize_prefix_owned(
+        &prefix_refs,
+        "",
+        0,
+        32_000,
+        true,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await;
 
     assert!(out.is_some());
     let requests = provider.captured.lock().unwrap();
@@ -9430,10 +9557,8 @@ async fn steer_injection_persists_note_and_emits_badge_frame() {
 
     // ② jsonl：system 注记行在 steer user 行之后、assistant 终局行之前。
     crate::test_home::ensure_redirected();
-    let safe_key = nemesis_utils::sanitize::sanitize_path_segment(&key);
-    let path = nemesis_path::default_path_manager()
-        .sessions_log_dir()
-        .join(format!("{safe_key}.jsonl"));
+    // v3 双根感知（D21）：定形分派真相源取路（append 后幂等复取）。
+    let path = crate::chat_log::log_path(&key);
     let rows: Vec<serde_json::Value> = std::fs::read_to_string(&path)
         .expect("session jsonl must exist")
         .lines()
@@ -11038,10 +11163,8 @@ async fn one_turn_appends_exactly_user_and_assistant_rows() {
     assert_eq!(response, "hd reply");
 
     // jsonl 行数 = 恰好 2（user + assistant）。
-    let safe_key = nemesis_utils::sanitize::sanitize_path_segment(&key);
-    let path = nemesis_path::default_path_manager()
-        .sessions_log_dir()
-        .join(format!("{}.jsonl", safe_key));
+    // v3 双根感知（D21）：定形分派真相源取路（append 后幂等复取）。
+    let path = crate::chat_log::log_path(&key);
     let content = std::fs::read_to_string(&path).unwrap();
     let rows: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
     assert_eq!(

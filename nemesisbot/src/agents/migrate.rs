@@ -3,9 +3,10 @@
 //!
 //! 语义总纲（决策记录 2026-10-21）：
 //!
-//! - **仅 selfbuilt 可迁**：main 是对话组身份投影（不可迁移不可删），
-//!   project 绑定项目目录（exec_root=项目路径，跨节点无意义）；只有
-//!   selfbuilt 的 home/memory/凭据是自包含实体。
+//! - **仅 selfbuilt 可迁**：main 无实体（退役迁移，历史残行同样不迁
+//!   ——本体对话不属于任何节点），project 绑定项目目录（exec_root=项目
+//!   路径，跨节点无意义）；只有 selfbuilt 的 home/memory/凭据是自包含
+//!   实体。
 //! - **在途任务诚实拒绝**：`loop_manager` 渠道有排队消息 = 拒绝迁移
 //!   （等消息消费完）；loop 已停（`lm.remove` abort 在途 turn）后的
 //!   「未完成回复」是可接受的既有语义（与 agent 删除同源）。
@@ -23,7 +24,7 @@
 //!   记录由 sweep 经墓碑收敛）。v1 曾接受「B 激活后 ACK 丢失 = A 回滚
 //!   active 与 B 同 uuid 双活，人工二选一」—— 残余面根修（2026-10-24
 //!   台账复核）随 冻结机制建成一并关闭该窗：commit call **模糊类**
-//!   失败（超时/取消/连接中断，请求可能已被 B 处理）标记
+//!   失败（超时/取消/连接中断/响应丢失，请求可能已被 B 处理）标记
 //!   [`COMMIT_ACK_LOST_MARK`] 走冻结轨（不回滚、不删意图日志，sweep
 //!   冻结转人工）；确定未发出（限流/序列化/客户端缺席）与对端明确拒绝
 //!   （resp.error）仍走回滚（B 端从未激活，回滚安全）。
@@ -56,6 +57,12 @@ const COMMIT_RPC_TIMEOUT: Duration = Duration::from_secs(300);
 /// 迁移 staging 载荷格式版本（migration.json `format` 字段）。
 const MIGRATION_FORMAT: u32 = 1;
 
+/// 迁移包内 home 目录名。载荷自有格式（`home/** + memory/** +
+/// migration.json`），不是 workspace 树形状——与 nemesis-path 词表无关，
+/// 格式知识本地承载（pack 与 landing 解包两端同源，见
+/// [`migrate_agent_local`] ⑦ 与 [`handle_migrate_commit`] ③）。
+const BUNDLE_HOME_SEGMENT: &str = "home";
+
 /// post-ACK 错误标记（根修）：⑩ commit ACK 已达（B 端已
 /// 激活）之后的本地收敛失败，错误串以本前缀起头——外层回滚臂据此
 /// **跳过回滚**（B 活 + A 回滚 active = 同 uuid 双活，且 ACTIVE 状态让
@@ -76,18 +83,24 @@ const POST_ACK_ERR_MARK: &str = "commit 已确认（B 端已激活）";
 const COMMIT_ACK_LOST_MARK: &str = "commit 结果未知（B 端可能已激活）";
 
 /// commit call 错误分类：请求**可能已达对端**（响应等待阶段的失败——
-/// 超时/取消/连接中断/写后读 IO 错）= 模糊类 true；确定未发出（限流/
-/// 序列化/RPC 客户端缺席）或对端明确拒绝（resp.error 路径）= false。
+/// 超时/取消/连接中断/写后读 IO 错/响应丢失）= 模糊类 true；确定未发出
+/// （限流/序列化/RPC 客户端缺席）或对端明确拒绝（resp.error 路径）= false。
 /// 锚定 outbox 层拍平后的 `RpcClientError` thiserror Display 稳定串——
 /// 错误串经多层 format! 包裹，结构化 enum 会强改全部消费面签名（本模块
 /// 既有形态，POST_ACK_ERR_MARK 同款理由）。pre-commit 各步错误不含这些
 /// 锚（std io Display 无此前缀），不会被误分类。
+/// （BUG-20261201-108：`ResponseLost` 变体（BUG-20261109-004 引入）晚于
+/// 本分类器建成，初版锚表漏列——「请求帧已写出、响应丢失 = 对端很可能
+/// 已受理（且可能已处理完 commit）」恰是迁移 commit 最危险的模糊类，
+/// 漏列会被当「确定未达」回滚 active：B 端已激活时 = 同 uuid 双活，且
+/// 本臂回滚会删意图日志（冻结锚一并消失）= sweep 永久失明。）
 fn commit_call_may_have_landed(err: &str) -> bool {
-    const AMBIGUOUS_ANCHORS: [&str; 4] = [
+    const AMBIGUOUS_ANCHORS: [&str; 5] = [
         "Timeout waiting for response", // RpcClientError::Timeout
         "Context cancelled",            // RpcClientError::Cancelled
         "Connection error: ",           // RpcClientError::Connection（含响应等待中连接中断）
         "IO error: ",                   // RpcClientError::Io（请求已写出、读响应失败形态）
+        "Response lost after send", // RpcClientError::ResponseLost（请求已写出、响应未取得——对端很可能已受理）
     ];
     AMBIGUOUS_ANCHORS.iter().any(|a| err.contains(a))
 }
@@ -285,8 +298,7 @@ pub struct MigrationTombstone {
 }
 
 pub fn tombstone_path(workspace: &Path, agent_id: &str) -> PathBuf {
-    workspace
-        .join("agents")
+    nemesis_path::resolve_agents_root_in_workspace(workspace)
         .join(format!("{agent_id}.migrated.json"))
 }
 
@@ -325,8 +337,7 @@ pub struct MigrationIntentJournal {
 }
 
 pub fn journal_path(workspace: &Path, agent_id: &str) -> PathBuf {
-    workspace
-        .join("agents")
+    nemesis_path::resolve_agents_root_in_workspace(workspace)
         .join(format!("{agent_id}.migrating.json"))
 }
 
@@ -464,6 +475,15 @@ pub async fn migrate_agent(
             // （残留会让 sweep 误冻结）；模糊类（结果未知）已被上面两闸
             // 拦下走冻结轨，不进本臂。
             remove_journal(&mgr.workspace, agent_id);
+            // staging 残留随回滚一并清扫（BUG-20261201-109：本臂此前漏清
+            // ——回滚后 agent 是 ACTIVE，sweep 的 migrating 分支不再光顾，
+            // 整份 home 打包副本永久滞留 cluster/migrate_out/<id>；sweep
+            // 回滚分支的同款清扫是 2026-11-06 横扫补漏，活路径是漏掉的
+            // 姊妹位点）。
+            let _ = nemesis_utils::fsutil::remove_dir_all_retry(migrate_staging_root(
+                &mgr.workspace,
+                agent_id,
+            ));
             match mgr.store.transition_status(
                 agent_id,
                 agent_status::MIGRATING,
@@ -523,7 +543,7 @@ async fn migrate_inner(
         .map_err(|e| format!("staging 目录创建失败 ({}): {e}", staging.display()))?;
     let home_src = nemesis_path::resolve_agent_home_in_workspace(&workspace, agent_id);
     let memory_src = nemesis_path::resolve_agent_memory_dir_in_workspace(&workspace, agent_id);
-    copy_into(&home_src, &staging.join("home"))?;
+    copy_into(&home_src, &staging.join(BUNDLE_HOME_SEGMENT))?;
     copy_into(&memory_src, &staging.join("memory"))?;
     let migration_meta = serde_json::json!({
         "format": MIGRATION_FORMAT,
@@ -660,8 +680,8 @@ async fn migrate_inner(
     }))
 }
 
-/// ⑪ 本地收敛：墓碑 → store.remove → staging 清理（尽力而为）。
-/// 崩溃窗口收敛语义见模块头 + `status::MIGRATING` 注。
+/// ⑪ 本地收敛：墓碑 → store.remove → staging 清理 → 源端资产清除
+/// （尽力而为）。崩溃窗口收敛语义见模块头 + `status::MIGRATING` 注。
 ///
 /// 墓碑是 post-ACK 崩溃窗口的收敛锚（migrating+墓碑 = sweep 删记录），
 /// 写失败必须重试争取（Windows 瞬时句柄/索引器是常态失败源）——三试全
@@ -701,15 +721,44 @@ fn migrate_agent_local_finalize(
     // staging 残留清理（尽力而为——失败只留磁盘占用，不影响语义）。
     let _ =
         nemesis_utils::fsutil::remove_dir_all_retry(migrate_staging_root(&mgr.workspace, agent_id));
+    // 源端实体资产清除：home+memory 已随迁移归属 B 端，物理删除
+    // （copy_into 注释承诺的实现面，2026-11-30 补齐）。
+    remove_source_entities(&mgr.workspace, agent_id);
     remove_tombstone(&mgr.workspace, agent_id);
     // 意图日志使命完成（记录已删 = 收敛终局；孤儿日志 sweep 不看会留残骸）。
     remove_journal(&mgr.workspace, agent_id);
     Ok(())
 }
 
+/// 源端实体资产清除（迁移出成功收敛后调用）：home + memory 物理删除。
+/// 成功迁移后资产已随迁 B 端（copy_into 全量拷贝 + commit ACK），源端
+/// 副本不再属于本节点——记录没了目录不留。与 main 退役 / agents.remove
+/// 的空壳回收（`remove_dir` 只吃空目录、非空保守保留）不同档：迁移
+/// 语义更强，**非空也删**——数据已在 B 端逐字节落位，源端是副本不是
+/// 原件。尽力而为：`remove_dir_all_resilient`（瞬时句柄重试，彻底失败
+/// 内部 WARN 留路径）——失败只留磁盘占用，不影响迁移终局语义（记录
+/// 已删、B 端已激活）；home 摘除后外壳 `agents/<id>` 空则一并摘。
+fn remove_source_entities(workspace: &Path, agent_id: &str) {
+    let home = nemesis_path::resolve_agent_home_in_workspace(workspace, agent_id);
+    nemesis_utils::fsutil::remove_dir_all_resilient(&home);
+    if let Some(shell) = home.parent()
+        // 外壳只剩空壳时摘除（非空 = 有未预期内容，WARN 保留）。
+        && let Err(e) = std::fs::remove_dir(shell)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            "[Agents] 迁移源端 agent 外壳目录未清（非空或占用，保留现场）: {} : {e}",
+            shell.display()
+        );
+    }
+    let memory = nemesis_path::resolve_agent_memory_dir_in_workspace(workspace, agent_id);
+    nemesis_utils::fsutil::remove_dir_all_resilient(&memory);
+}
+
 /// sweep 收敛扩展（`agents.rs::sweep` 的 migrating 分支，cfg cluster 调用）。
 /// （复核）三分支：
-/// - migrating + 墓碑在场 = commit ACK 已达 → 删记录 + 删墓碑/日志 + 清 staging；
+/// - migrating + 墓碑在场 = commit ACK 已达 → 删记录 + 删墓碑/日志 +
+///   清 staging + 源端 home/memory 物理清除（[`remove_source_entities`]）；
 /// - migrating + 意图日志在场、无墓碑 = commit **已发出**（B 端可能已激活）
 ///   → **冻结**：保持 migrating + loud WARN 转人工（自动回滚 active 会造
 ///   同 uuid 双活且 ACTIVE 让 sweep 永久失明——旧形态缺陷）。人工裁决：
@@ -735,6 +784,8 @@ pub fn sweep_migrating(
             let _ = nemesis_utils::fsutil::remove_dir_all_retry(migrate_staging_root(
                 workspace, &agent_id,
             ));
+            // 墓碑 = 迁移成功终局，源端资产同 finalize 口径物理清除。
+            remove_source_entities(workspace, &agent_id);
             report.migrated_removed.push(agent_id);
         } else if journal_exists(workspace, &agent_id) {
             tracing::warn!(
@@ -815,7 +866,7 @@ pub fn handle_migrate_commit(
     // ③ landing 在场检查（transfer 通道先于 commit 到达；未到场 = 拒绝，
     // A 端回滚，B 端 inbox 由 transfer 自身的重试/清理机制兜底）。
     let landing = landing_files_dir(&deps.workspace, agent_id);
-    let src_home = landing.join("home");
+    let src_home = landing.join(BUNDLE_HOME_SEGMENT);
     if !src_home.is_dir() {
         return Err(format!(
             "迁移载荷未到场（{}）——transfer 尚未完成或已被清理",
@@ -965,7 +1016,8 @@ fn b64_decode(data: &str) -> Result<Vec<u8>, String> {
 /// A 端 staging 打包拷贝：**只拷贝、绝不 rename**——源是 agent 真 home/
 /// memory，rename 会把原件搬进 staging（迁移失败回滚后 agent 失去 home）。
 /// 成功路径的源清理由 commit 成功后的 finalize 一次性完成（记录+staging
-/// +home 都不再属于本节点——home 物理清除走 remove 联动语义，见下）。
+/// +home+memory 都不再属于本节点——物理清除见
+/// [`remove_source_entities`]；迁移失败回滚分支不动源端，agent 还在用）。
 fn copy_into(src: &Path, dst: &Path) -> Result<(), String> {
     if !src.exists() {
         return Ok(());

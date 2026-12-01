@@ -1652,13 +1652,8 @@ fn unique_cont_test_session_key(label: &str) -> String {
 
 /// Remove the session log file produced by `append_chat_log` for this key.
 fn cleanup_cont_session_log(session_key: &str) {
-    let safe_key = session_key.replace(':', "_");
-    let path = nemesis_path::default_path_manager()
-        .sessions_log_dir()
-        .join(format!("{}.jsonl", safe_key));
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    }
+    // v3 双根感知（D21）：jsonl（树/平面双根）+ meta 一并摘除。
+    crate::chat_log::delete_chat_log(session_key);
 }
 
 #[tokio::test]
@@ -1717,10 +1712,8 @@ async fn test_handle_cluster_continuation_writes_session_log() {
     // Drain the outbound so the runtime doesn't see a dropped sender.
     let _ = outbound_rx.try_recv();
 
-    let safe_key = session_key.replace(':', "_");
-    let log_path = nemesis_path::default_path_manager()
-        .sessions_log_dir()
-        .join(format!("{}.jsonl", safe_key));
+    // v3 双根感知（D21）：定形分派真相源取路（append 后幂等复取）。
+    let log_path = crate::chat_log::log_path(&session_key);
     assert!(
         log_path.exists(),
         "session log file should exist at {:?}",
@@ -2027,10 +2020,8 @@ async fn test_disk_recovery_preserves_session_key_for_handle() {
     let _ = outbound_rx.try_recv();
 
     // Verify the recovered session_key reached the chat_log file.
-    let safe_key = session_key.replace(':', "_");
-    let log_path = nemesis_path::default_path_manager()
-        .sessions_log_dir()
-        .join(format!("{}.jsonl", safe_key));
+    // v3 双根感知（D21）：定形分派真相源取路（append 后幂等复取）。
+    let log_path = crate::chat_log::log_path(&session_key);
     assert!(
         log_path.exists(),
         "session_log should be written after disk-recovery path at {:?}",

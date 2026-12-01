@@ -184,6 +184,10 @@ pub fn save_tool_output(
 /// deleted. Failures on individual files/dirs WARN but never abort the sweep
 /// — cleanup is housekeeping, not a correctness path. `retention_days == 0`
 /// is the caller's "disabled" flag (returns 0 without touching the tree).
+///
+/// 删除走 fsutil 韧性包装（BUG-20261201-128）：Windows AV/索引器瞬时句柄
+/// 单发必败是常态，退避重试吸收；持续失败（readonly 等）重试耗尽后 WARN
+/// 留痕，残留交下一拍清扫。
 pub fn cleanup_expired(spill_root: &Path, retention_days: u64) -> usize {
     if retention_days == 0 {
         return 0;
@@ -222,23 +226,25 @@ pub fn cleanup_expired(spill_root: &Path, retention_days: u64) -> usize {
                         .map(|mt| mt < cutoff)
                         .unwrap_or(false);
                     if expired {
-                        match std::fs::remove_file(&fp) {
-                            Ok(()) => deleted += 1,
-                            Err(e) => {
-                                tracing::warn!(
-                                    "[Spill] retention cleanup failed to delete '{}': {}",
-                                    fp.display(),
-                                    e
-                                );
-                                dir_empty = false; // file survived — dir not empty
-                            }
+                        // BUG-20261201-128：裸 remove 对 Windows AV/索引器
+                        // 瞬时句柄单发必败（同文件写败清理臂 96/170 行已用
+                        // 韧性包装，清扫臂漏收编）——fsutil 清理类变体退避
+                        // 重试吸收瞬态（NotFound 视成功），耗尽内部 warn
+                        // 留痕；残留交下一拍清扫，housekeeping 语义不变。
+                        if nemesis_utils::fsutil::remove_file_resilient(&fp) {
+                            deleted += 1;
+                        } else {
+                            dir_empty = false; // file survived — dir not empty
                         }
                     } else {
                         dir_empty = false; // fresh file kept
                     }
                 }
             }
-            if dir_empty && let Err(e) = std::fs::remove_dir(&path) {
+            // BUG-20261201-128 同款：rmdir 语义（非空即败竞态护栏）重试
+            // 变体——瞬时句柄吸收；非空/持续失败仍 Err，由本侧 warn 留痕
+            // （remove_dir_retry 是 caller-report 变体，耗尽无终态 warn）。
+            if dir_empty && let Err(e) = nemesis_utils::fsutil::remove_dir_retry(&path) {
                 tracing::warn!(
                     "[Spill] retention cleanup failed to remove dir '{}': {}",
                     path.display(),
@@ -253,16 +259,8 @@ pub fn cleanup_expired(spill_root: &Path, retention_days: u64) -> usize {
                 .and_then(|m| m.modified())
                 .map(|mt| mt < cutoff)
                 .unwrap_or(false);
-            if expired {
-                if let Err(e) = std::fs::remove_file(&path) {
-                    tracing::warn!(
-                        "[Spill] retention cleanup failed to delete '{}': {}",
-                        path.display(),
-                        e
-                    );
-                } else {
-                    deleted += 1;
-                }
+            if expired && nemesis_utils::fsutil::remove_file_resilient(&path) {
+                deleted += 1;
             }
         }
     }

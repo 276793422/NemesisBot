@@ -61,7 +61,13 @@ export function useSessionAllowAll() {
       const res = await request('security', 'session_allow_status', { session_id: sessionId })
       applyPayload(sessionId, res)
     } catch (err: any) {
-      if (String(err ?? '').includes('未装配')) sessionAllowAvailable.value = false
+      const msg = String(err ?? '')
+      // 「未装配」（security 启用但槽空）与「unknown module」（security 裁剪
+      // 构建，handler 未注册）都是永久性缺席 → 开关诚实禁用（三处消费 UI
+      // ChatPanel/SettingsView/SessionResourcesPanel 同步 disabled）。
+      if (msg.includes('未装配') || msg.includes('unknown module')) {
+        sessionAllowAvailable.value = false
+      }
       // 其余失败静默——开关保持旧态（安全缺省 = 不放行）。
     }
   }
@@ -83,7 +89,9 @@ export function useSessionAllowAll() {
       }
     } catch (err: any) {
       const msg = String(err ?? '')
-      if (msg.includes('未装配')) sessionAllowAvailable.value = false
+      if (msg.includes('未装配') || msg.includes('unknown module')) {
+        sessionAllowAvailable.value = false
+      }
       toast.error(`切换会话放行失败: ${msg}`)
     }
   }

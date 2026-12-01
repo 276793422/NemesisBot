@@ -142,7 +142,7 @@ fn base_executor_env(
 /// - main（exec_root == workspace）→ workspace 级配置
 ///   `config/config.knowledge.json`（与主 loop 臂同点）；
 /// - selfbuilt（exec_root == agent home）→ agent 级配置
-///   `agents/<id>/home/config/config.knowledge.json`（与 selfbuilt 臂同点）；
+///   `agents/agent/<id>/home/config/config.knowledge.json`（与 selfbuilt 臂同点）；
 /// - project（exec_root = 项目目录，两者皆非）→ `None`——v1 项目会话
 ///   不装知识库（项目 loop 句柄 None 同语义），随行双根为空集。
 ///

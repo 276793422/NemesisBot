@@ -143,9 +143,10 @@ fn normalize_root_separators(p: PathBuf) -> PathBuf {
 }
 
 /// 全局盒知识库写穿透**全景清单**（第八轮横扫 2026-11-27）：home 域内
-/// 全部知识库实体的围栏双根并集——workspace 级配置 + `<workspace>/agents/`
-/// 逐 agent 的 `home/config/config.knowledge.json`，各过
-/// [`KnowledgeHandle::fence_roots`]（缺席 / disabled / 坏 JSON = 空集零
+/// 全部知识库实体的围栏双根并集——workspace 级配置 + `<workspace>/agents/agent/`
+/// 逐实体的 `home/config/config.knowledge.json`（2026-11-30 实体 home 收口：
+/// 实体段唯一枚举点；会话类型段与扁平存量位不产知识库配置，不在射程），
+/// 各过 [`KnowledgeHandle::fence_roots`]（缺席 / disabled / 坏 JSON = 空集零
 /// 贡献）后合并排序去重。
 ///
 /// 为什么存在（组合缺陷修复）：全局 Sandboxie 盒（NemesisBox）ini 是
@@ -169,8 +170,8 @@ pub fn global_write_through_roots(workspace: &Path) -> Vec<PathBuf> {
         nemesis_path::resolve_workspace_knowledge_config_path_in_workspace(workspace),
     )
     .fence_roots();
-    let agents_root = nemesis_path::resolve_agents_root_in_workspace(workspace);
-    let Ok(rd) = std::fs::read_dir(&agents_root) else {
+    let entity_root = nemesis_path::resolve_agent_entities_root_in_workspace(workspace);
+    let Ok(rd) = std::fs::read_dir(&entity_root) else {
         return roots;
     };
     let mut agent_dirs: Vec<PathBuf> = rd

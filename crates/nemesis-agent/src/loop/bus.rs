@@ -168,6 +168,7 @@ impl AgentLoop {
             outbound_tx: Some(outbound_tx),
             registry: Some(registry),
             session_stats: parking_lot::RwLock::new(None),
+            batch_pipeline_gates: parking_lot::Mutex::new(std::collections::HashMap::new()),
             work_recorder: crate::work_timeline::WorkRecorder::default(),
             wip_journal: crate::wip_journal::WipJournal::default(),
             effort_overrides: parking_lot::RwLock::new(HashMap::new()),
@@ -259,6 +260,7 @@ impl AgentLoop {
                 #[cfg(not(feature = "memory"))]
                 memory_inject_manager: parking_lot::RwLock::new(None),
                 memory_inject_cfg: parking_lot::RwLock::new((false, 3)),
+                memory_inject_domain_resolver: parking_lot::RwLock::new(None),
                 #[cfg_attr(not(feature = "memory"), allow(dead_code))]
                 tool_vec_cache: parking_lot::RwLock::new(std::collections::HashMap::new()),
             },

@@ -42,6 +42,7 @@ vi.mock('../../composables/useChatApi', () => ({
 
 import SessionSidebar from '../SessionSidebar.vue'
 import { reloadSessionGroupingFromStorage } from '../../utils/sessionGrouping'
+import { useToast } from '../../composables/useToast'
 
 beforeEach(() => {
   setActivePinia(createPinia())
@@ -250,7 +251,7 @@ describe('SessionSidebar 双分组 (L6++ G5)', () => {
   })
 
   it('移除项目：确认文案钉死「仅解除分组，不删除…」；拒绝则不调 API；确认后落孤儿组', async () => {
-    removeProjectMock.mockResolvedValue({ removed: P1, note: '仅解除分组，未删除会话与项目目录内的任何文件' })
+    removeProjectMock.mockResolvedValue({ removed: P1, note: '仅解除分组，未删除会话与项目目录内的任何文件', deleted_sessions: 0, failed_sessions: [] })
 
     // 拒绝路径：confirm=false → 不调 API（独立挂载——成功移除后组变孤儿组
     // 无 ⋯ 菜单，两路径不能共用一次挂载）。
@@ -275,11 +276,57 @@ describe('SessionSidebar 双分组 (L6++ G5)', () => {
     expect(confirmSpy).toHaveBeenCalledTimes(1)
     const asked = String(confirmSpy.mock.calls[0][0])
     expect(asked).toContain('仅解除分组，不删除会话与项目目录内的任何文件')
-    expect(removeProjectMock).toHaveBeenCalledWith('p1')
+    expect(removeProjectMock).toHaveBeenCalledWith('p1', false)
     await flushPromises()
     // 组头消失，其会话落「已移除」灰组（projectId 残留，纯前端派生）。
     expect(groupNames(w)).toEqual(['已移除'])
     expect(titles(w)).toEqual(['P1 会话'])
+    vi.unstubAllGlobals()
+    w.unmount()
+  })
+
+  it('移除并删除会话（新④）：确认文案钉死「移入回收站」；projects.remove 带 delete_sessions:true；成功/部分失败 toast', async () => {
+    // 成功臂：文案钉死回收站语义 + API 透传 (p1, true) + success toast。
+    const confirmSpy = vi.fn((_message?: string) => true)
+    vi.stubGlobal('confirm', confirmSpy)
+    removeProjectMock.mockResolvedValue({
+      removed: P1,
+      note: '已解除分组；名下 2 个会话已移入回收站（可恢复）',
+      deleted_sessions: 2,
+      failed_sessions: [],
+    })
+    let w = await mountWith([{ id: 'x', firstMessage: 'P1 会话', projectId: 'p1' }], [P1])
+    useToast().toasts.splice(0)
+    let header = w.findAll('.group-header')[0]
+    await header.find('.group-more').trigger('click')
+    await clickMenuItem(w, '.group-menu', '移除并删除会话')
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    const asked = String(confirmSpy.mock.calls[0][0])
+    expect(asked).toContain('移入回收站')
+    expect(asked).toContain('项目目录内的其他文件不受影响')
+    expect(removeProjectMock).toHaveBeenCalledWith('p1', true)
+    await flushPromises()
+    expect(useToast().toasts.some((t: any) => t.type === 'success' && t.message.includes('回收站'))).toBe(true)
+    expect(groupNames(w)).toEqual(['已移除'])
+    vi.unstubAllGlobals()
+    w.unmount()
+
+    // 部分失败臂：error toast 报留盘数（失败会话落灰组可复查）。
+    vi.stubGlobal('confirm', () => true)
+    removeProjectMock.mockResolvedValue({
+      removed: P1,
+      note: '已解除分组；1 个会话移入回收站，1 个删除失败（留在盘上，人工复查）',
+      deleted_sessions: 1,
+      failed_sessions: [{ session_key: 'agent:main:session:x', error: 'busy' }],
+    })
+    w = await mountWith([{ id: 'x', firstMessage: 'P1 会话', projectId: 'p1' }], [P1])
+    useToast().toasts.splice(0)
+    header = w.findAll('.group-header')[0]
+    await header.find('.group-more').trigger('click')
+    await clickMenuItem(w, '.group-menu', '移除并删除会话')
+    await flushPromises()
+    const errToast = useToast().toasts.find((t: any) => t.type === 'error')
+    expect(errToast?.message).toContain('1 个会话删除失败')
     vi.unstubAllGlobals()
     w.unmount()
   })
@@ -389,7 +436,7 @@ describe('SessionSidebar 排序 / 项目置顶 / Show more (A/B/C)', () => {
   })
 
   it('B 移除置顶项目 → pin 顺带清理（localStorage 不残留死 id）', async () => {
-    removeProjectMock.mockResolvedValue({ removed: P1 })
+    removeProjectMock.mockResolvedValue({ removed: P1, deleted_sessions: 0, failed_sessions: [] })
     vi.stubGlobal('confirm', () => true)
     localStorage.setItem('nb_pinned_projects', JSON.stringify(['p1']))
     const w = await mountWith([S('x1', 'P1 会话', { projectId: 'p1' })], [P1])
@@ -398,7 +445,7 @@ describe('SessionSidebar 排序 / 项目置顶 / Show more (A/B/C)', () => {
     await header.find('.group-more').trigger('click')
     await clickMenuItem(w, '.group-menu', '移除项目')
     await flushPromises()
-    expect(removeProjectMock).toHaveBeenCalledWith('p1')
+    expect(removeProjectMock).toHaveBeenCalledWith('p1', false)
     expect(localStorage.getItem('nb_pinned_projects')).toBe('[]')
     expect(groupNames(w)).toEqual(['已移除'])
     vi.unstubAllGlobals()

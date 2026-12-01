@@ -19,7 +19,7 @@
 //!   events 是反思负样本回灌面（「不要再提同类结论」），signals 是行为
 //!   观测面（挖掘器读），语义不同不混流。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// 会话日志行投影（时间升序批次的最小单元）。
 #[derive(Debug, Clone, PartialEq)]
@@ -116,6 +116,11 @@ pub fn collect_dialogue_after(
 ///   Ok(空) 处理，不留每 tick warn 噪声（四路评审 B-Minor1 根修）；
 /// - `read_dir` 结果显式排序（NTFS/ext4 目录序是平台实现细节，结果顺序
 ///   必须与时间排序解耦确定）。
+/// - v3 批次 6 双根聚合（D20）：树内会话 chat_log（`agents/{类型}/{id}/
+///   home/chat_log.jsonl`，锚驱动枚举 = nemesis-path 单一真相源）与平面
+///   文件同权入采集——同 stem 双残留（定形后平面旧文件仍在）时平面条目
+///   剔除（树内是读面真相，first_existing 树内优先同口径）；树内条目的
+///   sidecar 分流走「虚拟平面路径」（锚 meta 恒平面位，C16）。
 pub fn collect_dialogue_after_scope(
     workspace: &Path,
     window_start_ms: i64,
@@ -129,98 +134,123 @@ pub fn collect_dialogue_after_scope(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
         Err(e) => return Err(format!("read session_logs: {e}")),
     };
-    let mut paths: Vec<_> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
-    paths.sort();
-    for p in paths {
-        if p.extension().map(|e| e != "jsonl").unwrap_or(true) {
-            continue;
-        }
+    let tree = nemesis_path::anchored_tree_chat_logs_in_workspace(workspace);
+    let tree_stems: std::collections::HashSet<&str> =
+        tree.iter().map(|(_, s)| s.as_str()).collect();
+    // (实际读取路径, sidecar 探测路径, 消毒键 stem) 三元组：树内条目的
+    // sidecar 探测走「虚拟平面路径」（`{logs}/{stem}.jsonl` 的
+    // with_extension 一步构造命中恒平面锚 meta）。
+    let mut targets: Vec<(PathBuf, PathBuf, String)> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().map(|e| e == "jsonl").unwrap_or(false))
+        .map(|p| {
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            (p.clone(), p, stem)
+        })
+        .filter(|(_, _, stem)| !tree_stems.contains(stem.as_str()))
+        .collect();
+    for (p, stem) in &tree {
+        targets.push((p.clone(), dir.join(format!("{stem}.jsonl")), stem.clone()));
+    }
+    // 确定性处理序：read_dir/枚举序是平台实现细节，统一按实际路径排序。
+    targets.sort_by(|a, b| a.0.cmp(&b.0));
+    for (p, meta_probe, session) in &targets {
         // scope 分流（D5）：本项目 scope 才读，异 scope 整文件跳过。
-        if sidecar_is_project(&p) != (scope == super::store::ProfileScope::Project) {
+        if sidecar_is_project(meta_probe) != (scope == super::store::ProfileScope::Project) {
             continue;
         }
-        // mtime 预过滤（复查 2026-11-25 批 F2）：mtime < 窗起点 ⇒ 窗内行
-        // 不可能在文件里（行先写、mtime 后盖），整文件免读。collect_terminal_
-        // sessions 同款；stat 失败 = 无新鲜度证明，保守跳过。
-        let mtime_fresh = std::fs::metadata(&p)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .map(|mtime| mtime >= window_start_ms);
-        if mtime_fresh != Some(true) {
-            continue;
-        }
-        let session = p
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
-        let Ok(content) = std::fs::read_to_string(&p) else {
-            continue;
-        };
-        for line in content.lines() {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            let role = v.get("role").and_then(|r| r.as_str()).unwrap_or("");
-            if role != "user" && role != "assistant" {
-                continue;
-            }
-            // 系统注入行（role=user 但带 system_notice 标记）不是真人消息。
-            if v.get("system_notice").is_some() {
-                continue;
-            }
-            // 行时间戳 = `timestamp`（RFC3339 字符串）。
-            let ts = v
-                .get("timestamp")
-                .and_then(|t| t.as_str())
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
-            let Some(ts) = ts else { continue };
-            let ts_ms = ts.timestamp_millis();
-            if ts_ms < window_start_ms {
-                continue;
-            }
-            let Some(c) = v.get("content").and_then(|c| c.as_str()) else {
-                continue;
-            };
-            // assistant 行 work 时间线工具名投影（user 行恒空）。
-            let work_tools = if role == "assistant" {
-                extract_work_tools(&v)
-            } else {
-                Vec::new()
-            };
-            // 批 C 投影（assistant 行专属；user 行恒空缺省值）。
-            let (file_kinds, work_notes) = if role == "assistant" {
-                (extract_file_kinds(&v), extract_work_notes(&v))
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            out.push(DialogueRow {
-                ts_ms,
-                role: role.to_string(),
-                content: c.to_string(),
-                session: session.clone(),
-                work_tools,
-                file_kinds,
-                work_notes,
-                channel: v
-                    .get("channel")
-                    .and_then(|c| c.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                model: v
-                    .get("model")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-            });
-        }
+        collect_rows_from_file(p, session, window_start_ms, &mut out);
     }
     // 时间升序（同毫秒保持文件/行序——sort_by_key 稳定）：反思采样与
     // 统计通道的输入从此与文件名字典序解耦。
     out.sort_by_key(|r| r.ts_ms);
     Ok(out)
+}
+
+/// 单文件行采集（mtime 预过滤 + 结构化行投影），平面/树内两臂共用。
+fn collect_rows_from_file(
+    p: &Path,
+    session: &str,
+    window_start_ms: i64,
+    out: &mut Vec<DialogueRow>,
+) {
+    // mtime 预过滤（复查 2026-11-25 批 F2）：mtime < 窗起点 ⇒ 窗内行
+    // 不可能在文件里（行先写、mtime 后盖），整文件免读。collect_terminal_
+    // sessions 同款；stat 失败 = 无新鲜度证明，保守跳过。
+    let mtime_fresh = std::fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .map(|mtime| mtime >= window_start_ms);
+    if mtime_fresh != Some(true) {
+        return;
+    }
+    let Ok(content) = std::fs::read_to_string(p) else {
+        return;
+    };
+    for line in content.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let role = v.get("role").and_then(|r| r.as_str()).unwrap_or("");
+        if role != "user" && role != "assistant" {
+            continue;
+        }
+        // 系统注入行（role=user 但带 system_notice 标记）不是真人消息。
+        if v.get("system_notice").is_some() {
+            continue;
+        }
+        // 行时间戳 = `timestamp`（RFC3339 字符串）。
+        let ts = v
+            .get("timestamp")
+            .and_then(|t| t.as_str())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+        let Some(ts) = ts else { continue };
+        let ts_ms = ts.timestamp_millis();
+        if ts_ms < window_start_ms {
+            continue;
+        }
+        let Some(c) = v.get("content").and_then(|c| c.as_str()) else {
+            continue;
+        };
+        // assistant 行 work 时间线工具名投影（user 行恒空）。
+        let work_tools = if role == "assistant" {
+            extract_work_tools(&v)
+        } else {
+            Vec::new()
+        };
+        // 批 C 投影（assistant 行专属；user 行恒空缺省值）。
+        let (file_kinds, work_notes) = if role == "assistant" {
+            (extract_file_kinds(&v), extract_work_notes(&v))
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        out.push(DialogueRow {
+            ts_ms,
+            role: role.to_string(),
+            content: c.to_string(),
+            session: session.to_string(),
+            work_tools,
+            file_kinds,
+            work_notes,
+            channel: v
+                .get("channel")
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .to_string(),
+            model: v
+                .get("model")
+                .and_then(|m| m.as_str())
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
 }
 
 /// 会话 sidecar 项目判定（D5）：同名 `.meta.json` 的 `project_id` 非空 =

@@ -898,10 +898,15 @@ pub async fn test_ui_p3_fork_http(ws: &TestWorkspace) -> Vec<TestResult> {
         .and_then(|k| k.as_str())
         .unwrap_or("")
         .to_string();
-    let fork_path = ws
-        .workspace()
-        .join("sessions")
-        .join(format!("{}.json", sanitize_key(&new_key)));
+    // v3 批次 6：双根解析（typed 树锚驱动优先，存量回落平面旧位）。
+    let fork_path = crate::session_files::resolve_dual_root(
+        &ws.workspace(),
+        &new_key,
+        "session.json",
+        ws.workspace()
+            .join("sessions")
+            .join(format!("{}.json", sanitize_key(&new_key))),
+    );
     let fork_json: Value = std::fs::read_to_string(&fork_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -944,10 +949,14 @@ pub async fn test_ui_p3_fork_http(ws: &TestWorkspace) -> Vec<TestResult> {
         .and_then(|k| k.as_str())
         .unwrap_or("")
         .to_string();
-    let full_path = ws
-        .workspace()
-        .join("sessions")
-        .join(format!("{}.json", sanitize_key(&new_key)));
+    let full_path = crate::session_files::resolve_dual_root(
+        &ws.workspace(),
+        &new_key,
+        "session.json",
+        ws.workspace()
+            .join("sessions")
+            .join(format!("{}.json", sanitize_key(&new_key))),
+    );
     let full_json: Value = std::fs::read_to_string(&full_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())

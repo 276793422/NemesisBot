@@ -53,6 +53,19 @@ pub enum SessionAction {
         #[arg(long)]
         reason: Option<String>,
     },
+    /// 孤儿 home 树对账（v3 批次 5 / 新③；手动两段式，非启动自动清扫）。
+    ///
+    /// 列出 `agents/{类型}/{id}/home` 八根之下没有任何 live meta 指向的
+    /// 孤儿树；锚漂移 / 形态异常条目只列不删（人工裁决）。`--delete`
+    /// 必须搭配 `--yes`（先列单看清再显式确认，无交互提示）。
+    HomesAudit {
+        /// 删除全部「可删除孤儿」（必须与 --yes 同用）。
+        #[arg(long)]
+        delete: bool,
+        /// 删除确认（--delete 缺它 = loud 拒绝）。
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 pub async fn run(action: SessionAction, local: bool) -> Result<()> {
@@ -78,6 +91,9 @@ pub async fn run(action: SessionAction, local: bool) -> Result<()> {
     match action {
         SessionAction::List => list_sessions(&home),
         SessionAction::Show { session_key } => show_turns(&session_key),
+        SessionAction::HomesAudit { delete, yes } => {
+            crate::commands::session_homes_audit::run_audit(&home, delete, yes)
+        }
         SessionAction::Fork {
             session_key,
             at,
@@ -128,6 +144,16 @@ pub async fn run(action: SessionAction, local: bool) -> Result<()> {
     }
 }
 
+/// `session list` 排序单一真相源：updated 倒序；**同 updated 平局按 key
+/// 升序 tie-break**（BUG-20261201-113：updated 格式化到分钟精度，平局
+/// 常态（批量 fork/导入会话），无 tie-break 时稳定排序落 read_dir 平台序
+/// ——NTFS 字典序 vs ext4 哈希序，跨平台/目录变动后输出漂移，违反
+/// BUG-20261114-050「user-visible listings must be deterministic」成文
+/// 约定）。抽函数供测试直测排序契约。
+fn sort_session_rows(rows: &mut [(String, usize, usize, String, String)]) {
+    rows.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+}
+
 /// `session list`：读 sessions 目录（元数据：key / updated / 摘要标签），
 /// 轮数与行数按各会话的 chat_log jsonl 统计（jsonl 是
 /// 轮次语义的权威定义——store 被压缩/TTL 删过之后其条数不代表可分支内
@@ -168,7 +194,7 @@ fn list_sessions(home: &Path) -> Result<()> {
         println!("（{} 下没有会话文件）", dir.display());
         return Ok(());
     }
-    rows.sort_by(|a, b| b.3.cmp(&a.3));
+    sort_session_rows(&mut rows);
     println!(
         "{:<44} {:>6} {:>9}  {:<16} ",
         "SESSION KEY", "TURNS", "ROWS", "UPDATED"

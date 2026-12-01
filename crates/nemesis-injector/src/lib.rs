@@ -308,10 +308,14 @@ pub fn launch_and_inject_with_env(
         // WOW64 检查（仅 x64）——查询失败也诚实拒绝（fail-closed）：位数
         // 未知时继续注入 = 32 位宿主被 x64 shellcode 写 EP 必崩。与
         // validate_dll_path 的 spawn 前 fail-fast 同一纪律（BUG-20261129-035）。
-        check_target_arch(hp).inspect_err(|_| {
-            CloseHandle(ht);
-            CloseHandle(hp);
-        })?;
+        // 失败臂必须 Resume 宿主再收句柄（abandon_suspended_process）——
+        // 旧实现只 CloseHandle：进程仍 CREATE_SUSPENDED，句柄一关再无人
+        // 持有能唤醒它的引用，永久挂起 = 僵尸进程泄漏，绕过了下方注入
+        // 失败臂「至少不留挂起进程」的同一纪律。BUG-20261201-114。
+        if let Err(e) = check_target_arch(hp) {
+            abandon_suspended_process(ht, hp);
+            return Err(e);
+        }
 
         let result = inject_ep_hijack(hp, dll_path);
 
@@ -347,6 +351,37 @@ fn check_target_arch(hp: HANDLE) -> Result<(), InjectError> {
         return Err(InjectError::Wow64);
     }
     Ok(())
+}
+
+/// 放弃一个仍挂起的注入目标：Resume 主线程后关闭双句柄。
+///
+/// 调用点 = launch 流程在 CreateProcess 成功后、注入开始前的预检失败臂
+///（arch 预检）。此刻宿主还 CREATE_SUSPENDED，且 EP/远程页都尚未动过——
+/// Resume 后宿主就是原样运行自己的 main，跑完自然退出。若只 CloseHandle
+/// 不 Resume，句柄一关再无人持有能唤醒它的引用，进程永久挂起 = 僵尸
+/// 泄漏（BUG-20261201-114）。Resume 尽力语义：失败仅 warn（句柄仍要关，
+/// 不掩盖主错误），与下方注入失败臂的「至少不留挂起进程」纪律同源。
+fn abandon_suspended_process(ht: HANDLE, hp: HANDLE) {
+    unsafe {
+        if ResumeThread(ht) == u32::MAX {
+            tracing::warn!("abandon: ResumeThread 失败，进程可能仍挂起");
+        }
+        CloseHandle(ht);
+        CloseHandle(hp);
+    }
+}
+
+/// 恢复 EP 页原保护（单一真相源，成功/失败两路共用；独立成函数供
+/// 回归锁 own-process 直测）。
+///
+/// EP 的 12 字节劫持跳转写完后，宿主原入口代码不再被执行（主线程到 EP
+/// 即跳进 shellcode）——页保护残留 PAGE_EXECUTE_READWRITE 没有任何功能
+/// 价值，却是最典型的 EDR/AV 扫描特征面（失败路径注释同源结论）。尽力
+/// 语义：恢复失败返回 false 由调用方记 warn，不掩盖主结果。
+/// BUG-20261201-115。
+fn restore_ep_protection(hp: HANDLE, oep: u64, old_prot: PAGE_PROTECTION_FLAGS) -> bool {
+    let mut tmp: PAGE_PROTECTION_FLAGS = 0;
+    unsafe { VirtualProtectEx(hp, oep as *const _, 16, old_prot, &mut tmp) != 0 }
 }
 
 fn inject_ep_hijack(hp: HANDLE, dll_path: &str) -> Result<(), InjectError> {
@@ -423,11 +458,20 @@ fn inject_ep_hijack(hp: HANDLE, dll_path: &str) -> Result<(), InjectError> {
                 // EP 页此时已是 RWX：宿主 Resume 后还要正常运行，尽力
                 // 恢复原保护再报错（恢复自身失败不掩盖主错误——EP 权限
                 // 残留 RWX 是 EDR/AV 特征面）。BUG-20261129-035。
-                let mut tmp: PAGE_PROTECTION_FLAGS = 0;
-                let _ = VirtualProtectEx(hp, oep as *const _, 16, old_prot, &mut tmp);
+                if !restore_ep_protection(hp, oep, old_prot) {
+                    tracing::warn!("EP 原保护恢复失败（WriteEp 失败路径），页残留 RWX");
+                }
                 return Err(InjectError::WriteEp(
                     std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32,
                 ));
+            }
+            // 成功路径同样恢复：宿主主线程到 EP 只执行 12 字节劫持跳转
+            // （此刻尚未 Resume，写入已同步完成），原入口代码不再被
+            // 执行——RWX 残留同样没有功能价值、只有特征面。旧实现只在
+            // 失败路径恢复 = 同一特征面在成功路径永久残留。尽力语义：
+            // 恢复失败仅 warn，不掩盖注入成功。BUG-20261201-115。
+            if !restore_ep_protection(hp, oep, old_prot) {
+                tracing::warn!("EP 原保护恢复失败（注入成功路径），页残留 RWX");
             }
             Ok(())
         };

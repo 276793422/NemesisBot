@@ -131,6 +131,21 @@ describe('useEditorMode', () => {
     expect(editorAvailable.value).toBe(false)
   })
 
+  it('unknown module(security 裁剪构建,handler 未注册) → editorAvailable=false,不进瞬态重试臂', async () => {
+    // ws_router 对未注册模块的报错形态（永久缺席）：重试只收 WS 未就绪
+    // 这类瞬态失败——把永久缺席当瞬态重试会烧 3 次退避后留下 enabled 死开关。
+    wsapiRequest.mockRejectedValue('unknown module: editor')
+    const { initEditorMode, setEditorAccess } = useEditorMode()
+    initEditorMode()
+    await vi.waitFor(() => {
+      expect(editorAvailable.value).toBe(false)
+    })
+    expect(wsapiRequest).toHaveBeenCalledTimes(1) // 不重试
+    await setEditorAccess(true, false)
+    expect(editorAvailable.value).toBe(false) // set 同样诚实禁用
+    expect(toasts.some(t => t.type === 'error' && t.msg.includes('unknown module'))).toBe(true)
+  })
+
   it('seed 暂时失败 → 退避重试后收敛(静默无 toast)', async () => {
     vi.useFakeTimers()
     try {

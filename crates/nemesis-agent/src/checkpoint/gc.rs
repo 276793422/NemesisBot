@@ -214,7 +214,7 @@ impl CheckpointStore {
         extra_fn: &Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     ) -> CheckpointGcReport {
         let mut report = CheckpointGcReport::default();
-        report.backend = if self.git.is_some() {
+        report.backend = if self.git_backend().is_some() {
             "git".to_string()
         } else {
             "json".to_string()
@@ -270,7 +270,7 @@ impl CheckpointStore {
 
         // 段二：git 形态先重建对象集（失败 = 整轮放弃，索引/镜像零破坏）。
         #[cfg(feature = "checkpoint-git")]
-        if self.git.is_some() {
+        if self.git_backend().is_some() {
             let keep_trees: Vec<String> = decision.kept_trees.iter().cloned().collect();
             match self.gc_rebuild_objects(&keep_trees, &mut report) {
                 Ok(()) => {}
@@ -358,8 +358,7 @@ impl CheckpointStore {
         report: &mut CheckpointGcReport,
     ) -> Result<(), String> {
         let gb = self
-            .git
-            .as_ref()
+            .git_backend()
             .ok_or_else(|| "影子库未启用".to_string())?;
         // （BUG-20261119-205）：重建**全程**持 op_lock（走查/拷贝/自检/换名
         // /清账决策）——旧形态只在换名窗口持锁，walk→rename 窗口内并发

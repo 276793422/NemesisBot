@@ -149,6 +149,14 @@ pub fn ingest_landed(store: &BoardStore, task_id: &str, inbox_dir: &Path) -> Opt
     }
     let src_files = inbox_dir.join("files");
     if let Err(e) = copy_dir_recursive(&src_files, &target) {
+        // 半成品安置目录回收（BUG-20261201-117）：copy_dir_recursive 内部
+        // mkdir 先行，中途失败（AV 句柄/磁盘满/源不可读）会留下部分文件；
+        // sweep 每轮重灌都以**新时间戳**目录重试，不清 = 每周期一个残缺
+        // execution/<ts>/ 无界累积，且最终成功后旧残目录以假执行记录形态
+        // 永久留在档案树。源数据仍在收件箱（orphan 语义不变，重试从零
+        // 重建），回收是纯防污染。韧性删除可秒级阻塞 → offload 出 worker
+        //（BUG-20261122-022 同款）。
+        offload_worker_blocking(|| nemesis_utils::fsutil::remove_dir_all_resilient(&target));
         orphan_note(store, &issue, task_id, &format!("档案复制失败: {e}"));
         return None;
     }
@@ -1025,8 +1033,10 @@ pub fn retry_merge_for_issue(
 /// [`install_resume_replay_hook`] 注入的回调调到这里——依赖方向 nemesis-web
 /// ← nemesisbot，钩子是唯一通路）。
 ///
-/// 钦定顺序：清 `conflict_frozen` → 工作树未提交改动自动 commit
-///（message=`manual conflict resolution`，审计留痕）→ 串行补合并
+/// 钦定顺序：工作树未提交改动自动 commit（message=`manual conflict
+/// resolution`，审计留痕；**先 commit 后解冻**——commit 失败保持冻结可
+/// 重试，先解冻会把 pending_merges 搁浅在「未冻结」早退分支之后，
+/// BUG-20261201-118）→ 清 `conflict_frozen` → 串行补合并
 /// `pending_merges`（按完成顺序 pop）→ 返回摘要（调用方据此决定是否
 /// 继续恢复派发）。补合并再冲突 → **重新冻结** + 冲突单走漏斗停车
 ///（resume 是人工在场流程，再冲突回到人工，不进 auto 硬解）+ 剩余队列
@@ -1051,11 +1061,14 @@ pub fn replay_pending_merges(
     };
     let root = PathBuf::from(root);
 
-    // 1) 清冻结（先清再做后续动作——补合并再冲突会重新置位）。
-    store.set_project_conflict_frozen(project_id, false)?;
-
-    // 2) 人工解落定 commit（工作树无改动 = no-op 不产空 commit；有改动 =
+    // 1) 人工解落定 commit（工作树无改动 = no-op 不产空 commit；有改动 =
     //    用户的 manual resolution 入库，审计留痕在 timeline + 本摘要）。
+    //    **先 commit 后解冻**（BUG-20261201-118）：commit 依赖 git/磁盘健康
+    //    （index.lock / AV 句柄 / 磁盘满），失败若发生在解冻之后 = 「已解
+    //    冻 + 队列未回放」搁浅态——下次 resume 走「未冻结」早退分支报
+    //    「无需补合并」，pending_merges 永久搁浅（worker 交付不合入且人工
+    //    被误导）。先 commit 后清冻结：失败 = 冻结原样保留，重试 resume
+    //    完整重走；解冻后唯一回退（补合并再冲突重新置位）语义不变。
     let manual_commit = match nemesis_board::git_repo::ensure_repo(&root) {
         Ok(_) => nemesis_board::git_repo::commit_worktree(
             &root,
@@ -1076,6 +1089,9 @@ pub fn replay_pending_merges(
                 .unwrap_or("(工作树无改动，未产 commit)")
         ),
     );
+
+    // 2) 清冻结（commit 落定后；补合并再冲突会重新置位）。
+    store.set_project_conflict_frozen(project_id, false)?;
 
     // 3) 串行补合并（每条独立 try；一条损坏不连坐其余）。
     let mut merged = 0usize;

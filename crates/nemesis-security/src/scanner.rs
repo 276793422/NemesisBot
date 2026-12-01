@@ -1446,8 +1446,18 @@ fn scanner_config_from_raw(config: &serde_json::Value) -> crate::clamav::scanner
     if let Some(addr) = config.get("address").and_then(|v| v.as_str()) {
         scanner_config.address = addr.to_string();
     }
-    if let Some(enabled) = config.get("enabled").and_then(|v| v.as_bool()) {
-        scanner_config.enabled = enabled;
+    // enabled 闸（BUG-20261201-132 家族义务）：键在场但非布尔 ≠ 缺席——
+    // WARN 可见，否则「写了 enabled:false 想关引擎却照跑且无线索」。行为
+    // 面零变化：仍保持缺省值。
+    match config.get("enabled") {
+        None => {}
+        Some(v) => match v.as_bool() {
+            Some(enabled) => scanner_config.enabled = enabled,
+            None => warn!(
+                "[Scanner] 引擎配置 enabled 键非布尔（{v}），保持缺省（{}）：显式开关未生效，请改为 JSON 布尔 true/false",
+                scanner_config.enabled
+            ),
+        },
     }
     // BUG-20261121-062：0 视作缺省——`Duration::from_secs(0)` 会让
     // ClamAV INSTREAM 的 `tokio::time::timeout` 立即触发，安全第 7 层

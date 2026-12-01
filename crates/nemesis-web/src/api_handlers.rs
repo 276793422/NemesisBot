@@ -1703,12 +1703,14 @@ pub async fn handle_api_chat_session_fork(
     // fork 本体 = 整会话全量读 + 行拷贝落盘（全 jsonl
     // 体量 IO），同步直跑 tokio worker——spawn_blocking 移出（precheck 同
     // 款纪律；「一次性管理操作非热路径」不改变占住 worker 的机制）。
-    // 会话资产区 copy-on-fork（2026-11-12）同块执行：源绑定 → 整树复制 →
-    // 新绑定（fork_copy_session_home 内部先复制后写绑定）。复制失败 =
-    // fork 整体回退（新会话产物三件套删除），诚实报错——分叉点前的资产
-    // 依赖必须随分支带走，半绑定会话（资产仍在源 home）会让历史图片引用
-    // 在新分支静默失效。workspace 未装配 = 降级跳过 + WARN（装配异常下
-    // fork 主流程优先；生产装配 workspace 恒在）。
+    // 会话资产区 copy-on-fork（2026-11-12）同块执行：fork_session_opts 的
+    // 锚继承前置已把新会话锚/类型段/项目绑定预写进 meta（定形首触即见
+    // 完整裁决），fork_copy_session_home 只做资产合并复制（记录集排除——
+    // 源全量 jsonl 不进新 home，切断行不被遮蔽；v3 批次 1 重构）。复制失
+    // 败 = fork 整体回退（新会话产物三件套删除），诚实报错——分叉点前的
+    // 资产依赖必须随分支带走，半绑定会话（资产仍在源 home）会让历史图片
+    // 引用在新分支静默失效。workspace 未装配 = 降级跳过 + WARN（装配异常
+    // 下 fork 主流程优先；生产装配 workspace 恒在）。
     let ws_opt = state.workspace.clone();
     let info = tokio::task::spawn_blocking(move || {
         // 行号直传形态（BUG-2 修复，2026-11-23）：锚定位（B2，零命中

@@ -61,10 +61,13 @@ export const useSessionStore = defineStore('session', () => {
     return resp.project
   }
 
-  /** 仅解除分组（后端不删任何文件）；其会话由侧栏派生为「已移除」灰组。 */
-  async function removeProject(projectId: string): Promise<void> {
-    await api.removeProject(projectId)
+  /** 移除项目。默认仅解除分组（后端不删任何文件）；其会话由侧栏派生为
+   *  「已移除」灰组。显式 deleteSessions=true（新④）= 名下会话逐个级联
+   *  软删进回收站（可恢复）；返回删除失败数（非 0 = 有会话留盘待复查）。 */
+  async function removeProject(projectId: string, deleteSessions = false): Promise<{ failedCount: number }> {
+    const resp = await api.removeProject(projectId, deleteSessions)
     projects.value = projects.value.filter(p => p.id !== projectId)
+    return { failedCount: resp.failed_sessions.length }
   }
 
   async function renameProject(projectId: string, name: string): Promise<void> {

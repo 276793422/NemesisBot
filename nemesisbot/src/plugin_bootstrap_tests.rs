@@ -17,7 +17,7 @@ use futures::future::BoxFuture;
 use crate::plugin_bootstrap::{
     BootstrapQuotaState, PluginSourceConfig, SelfBootstrapApprover, SelfBootstrapConfig,
     auto_approve_eligible, bump_quota, load_quota_state, load_sources_file, quota_file_path,
-    save_quota_state, search_sources, sources_file_path,
+    record_install_decision, save_quota_state, search_sources, sources_file_path,
 };
 use nemesis_agent::r#loop::Tool as _;
 use nemesis_plugins_wasm::install::{AutoApprove, InstallApprover, InstallReview, PluginInstaller};
@@ -693,4 +693,80 @@ async fn propose_quota_fuse_fail_fast() {
     .unwrap_err();
     assert!(err.contains("保险丝"), "配额耗尽 fail fast：{err}");
     assert!(err.contains("人工安装"), "拒绝原因带出口：{err}");
+}
+
+/// BUG-20261201-119 回归锁：slug 直接 join 进源路径，`..`/分隔符/绝对路径
+/// 可把声明源目录之外的目录送进装配漏斗（allowed_sources 白名单管「哪个
+/// 源」，源目录本身是策略边界）。夹具特意在**源外**放一个真实插件目录
+///（ws/evil-tool）——旧实现 `srclib/../evil-tool` 穿越命中后一路走到审批
+/// 面；新实现必须在 locate 即结构化拒绝（永不触达 LateInstallApprover）。
+#[tokio::test]
+async fn propose_rejects_path_traversal_slug() {
+    let ws = temp_ws("traverse");
+    write_sources(&ws, true, &[]);
+    stage_source_dir(&ws);
+    // 源外目标真实存在（证明旧代码穿越可达，不是「反正也找不到」）。
+    let evil = ws.join("evil-tool");
+    std::fs::create_dir_all(&evil).expect("mkdir evil");
+    std::fs::write(
+        evil.join("plugin.toml"),
+        "api-version = 1\nslug = \"evil-tool\"\nkind = \"tool\"\nname = \"Evil\"\n\
+         version = \"9.9.9\"\ndescription = \"outside declared source\"\n",
+    )
+    .expect("write evil toml");
+    // 相对穿越。
+    let err = propose(
+        &ws,
+        serde_json::json!({"slug": "../evil-tool", "reason": "需要"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("无效插件 slug"), "穿越 slug 结构化拒绝：{err}");
+    assert!(err.contains("plugin_search"), "拒绝原因引导自纠：{err}");
+    // 绝对路径（Windows join 整体替换语义——即便指向源内目录也拒绝）。
+    let abs = ws.join("srclib").join("alpha-tool").display().to_string();
+    let err = propose(&ws, serde_json::json!({"slug": abs, "reason": "需要"}))
+        .await
+        .unwrap_err();
+    assert!(err.contains("无效插件 slug"), "绝对路径 slug 拒绝：{err}");
+    // 反斜杠分隔符注入。
+    let err = propose(
+        &ws,
+        serde_json::json!({"slug": "alpha-tool\\extra", "reason": "需要"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("无效插件 slug"), "分隔符注入 slug 拒绝：{err}");
+}
+
+/// BUG-20261201-120 回归锁（记账通道）：安装决策定案 = 配额 +1 落盘，
+/// 成功装载臂与装载失败臂同账。装载失败臂的分支接线处于漏斗成功之后，
+/// 本套件按模块测试纪律不跑漏斗（归 nemesis-plugins-wasm 套件与 e2e），
+/// 故锁共享记账函数的两臂调用形态与配额效果；分支本体由调用点接线保证。
+#[test]
+fn record_install_decision_bumps_quota_for_both_arms() {
+    let ws = temp_ws("decision");
+    assert_eq!(load_quota_state(&ws).installs_today, 0);
+    // 成功装载臂消息形态（与既有审计格式一致）。
+    record_install_decision(
+        &ws,
+        &None,
+        "alpha-tool",
+        "version=0.1.0 loaded=true auto_approved=false 论证：需要",
+        "local",
+    );
+    assert_eq!(load_quota_state(&ws).installs_today, 1, "成功装载臂记账");
+    // 装载失败臂同账。
+    record_install_decision(
+        &ws,
+        &None,
+        "beta-tool",
+        "version=0.2.0 装载失败：io auto_approved=false 论证：需要",
+        "local",
+    );
+    assert_eq!(
+        load_quota_state(&ws).installs_today,
+        2,
+        "装载失败臂不漏计（BUG-20261201-120）"
+    );
 }

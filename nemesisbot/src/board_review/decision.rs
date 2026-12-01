@@ -602,14 +602,26 @@ pub(super) struct ReviewCtx {
     pub(super) allow_selfcheck: bool,
     pub(super) evidence: Option<String>,
     pub(super) retry: u32,
+    /// v3 批次 3（B7）：被验收执行会话的会话键——评审 LLM 调用的报文
+    /// 随该会话落其 home/llm/。本机派发 = `board_dispatch:{task_id}`（会话
+    /// 在本机真实存在）；远端派发/重评/二段 = None（派生键落 `_no_session`
+    /// 安全网——执行会话在 worker 侧，master 侧无本地绑定，读侧解析恒
+    /// None，诚实兜底）。
+    pub(super) exec_session_key: Option<String>,
 }
 
 impl ReviewCtx {
+    // 测试专用首段评审构造器：唯一消费方是 cfg(test) 的 tests.rs（10 处）。
+    // 生产代码零调用 → 非 test 构建下 dead_code 堵闸（BUG-20261201-144，
+    // CI Linux clippy exit 101）。cfg(test) 门掉：release 产物不携带死代码，
+    // test 构建下有消费方不触发 lint。
+    #[cfg(test)]
     pub(super) fn first_stage() -> Self {
         Self {
             allow_selfcheck: true,
             evidence: None,
             retry: 0,
+            exec_session_key: None,
         }
     }
 }
@@ -658,10 +670,28 @@ pub(crate) fn spawn_watched<F>(
 }
 
 pub(crate) fn spawn_board_review(deps: BoardReviewDeps, issue_id: i64) {
+    spawn_board_review_with_exec_key(deps, issue_id, None);
+}
+
+/// 带执行会话归因的评审触发（v3 批次 3 B7）：本机派发写回路径用——
+/// 评审 LLM 报文随本机真实存在的 `board_dispatch:{task_id}` 执行会话落
+/// 其 home/llm/。其余触发点（远端回调/重触发/归档回放）执行会话不在
+/// 本机，走 [`spawn_board_review`]（None → `_no_session` 安全网）。
+pub(crate) fn spawn_board_review_with_exec_key(
+    deps: BoardReviewDeps,
+    issue_id: i64,
+    exec_session_key: Option<String>,
+) {
     let store = deps.store.clone();
     let node_id = deps.identity.node_id().to_string();
     spawn_watched(store, node_id, Some(issue_id), "评审", async move {
-        match review_issue(&deps, issue_id, ReviewCtx::first_stage()).await {
+        let ctx = ReviewCtx {
+            allow_selfcheck: true,
+            evidence: None,
+            retry: 0,
+            exec_session_key,
+        };
+        match review_issue(&deps, issue_id, ctx).await {
             Ok(outcome) if outcome => {}
             Ok(_) => {} // 跳过类结果已在 review_issue 内记日志
             Err(e) => warn!("[BoardReview] issue {issue_id} 评审失败：{e}（人工兜底）"),
@@ -685,6 +715,7 @@ pub(super) fn spawn_review_retry(deps: BoardReviewDeps, issue_id: i64, attempt: 
             allow_selfcheck: true,
             evidence: None,
             retry: attempt,
+            exec_session_key: None,
         };
         match review_issue(&deps, issue_id, ctx).await {
             Ok(_) => {} // 跳过/闭环结果已在 review_issue 内记日志

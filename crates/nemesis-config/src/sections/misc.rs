@@ -443,6 +443,16 @@ pub struct LogsTtlConfig {
     /// outcome.json 整目录删；**不在 logs/ 根下**——写端 forge.rs 的
     /// trace_dir 落 forge 域，清扫端按写端形态进族）。默认 30。
     pub forge_learn: u64,
+    /// 会话 home 树 TTL（v3 批次 5 / C18：锚 meta 命中的会话生命周期归
+    /// 本键管——树新鲜（树目录 + 顶层条目 mtime 最大值在 TTL 内）= 整会
+    /// 话保命；树死亡 = 整树 + 锚 meta + 平面 jsonl 残留一并进回收站（可
+    /// 恢复），不走平面删除。cluster worker 会话除外（见
+    /// `session_tree_cluster`）。默认 30；0 = 锚会话永不自动清。
+    pub session_tree: u64,
+    /// cluster worker 会话树 TTL（C18 族级分流：worker 会话是任务态数据，
+    /// 生命周期短于对话族，短闸快清；进站路径同 `session_tree`）。默认
+    /// 7；0 = 该族永不自动清。
+    pub session_tree_cluster: u64,
 }
 
 impl Default for LogsTtlConfig {
@@ -465,6 +475,8 @@ impl Default for LogsTtlConfig {
             ziwei: 30,
             exec_checkpoints: 1,
             forge_learn: 30,
+            session_tree: 30,
+            session_tree_cluster: 7,
         }
     }
 }

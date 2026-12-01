@@ -161,33 +161,157 @@ async fn ws_chat_until(
     ws_wait_reply_containing(stream, expect, timeout_secs).await
 }
 
-/// 收集 `<home>/workspace/logs/request_logs/` 下全部 request .md（按文件名排序），
-/// 返回 (文件名, 内容) 列表。detail_level=Full 时这些文件含发给模型的完整
-/// messages —— 断言「模型实际看到什么」的直接实证。
-fn collect_request_mds(home: &Path) -> Vec<(String, String)> {
-    let mut out = vec![];
-    let base = home.join("workspace").join("logs").join("request_logs");
-    let Ok(sessions) = std::fs::read_dir(&base) else {
-        return out;
+/// 信封根遍历（2026-11-28 v_batch 九连败根修——v3 批次 3 B6 写位迁移后
+/// 收集器必须双根扫描）：分配档会话的信封落会话 typed home 的 `llm/` 轮
+/// 目录（`agents/{类型}/{id}/home/llm/{轮目录}/`），存量/不分配档仍在
+/// `logs/request_logs` 平面树（含 `_no_session/{轮目录}/` 安全网形态）。
+/// 形态判定在**第二层**条目上做（typed = 类型段/{id}/home/llm；平面 =
+/// 会话目录/{md 或轮目录}）：二层条目带 `home/llm` 子目录 → typed 链；
+/// 二层是文件 → 平面直挂；二层是目录但无 `home/llm` → 平面轮目录一层。
+fn walk_request_md_root(root: &Path, name_suffix: &str, out: &mut Vec<(PathBuf, String)>) {
+    let Ok(top) = std::fs::read_dir(root) else {
+        return;
     };
-    for sess in sessions.flatten() {
-        let p = sess.path();
-        if !p.is_dir() {
+    for a in top.flatten() {
+        let a_path = a.path();
+        if !a_path.is_dir() {
             continue;
         }
-        if let Ok(files) = std::fs::read_dir(&p) {
-            for f in files.flatten() {
-                let fp = f.path();
-                if fp.extension().and_then(|e| e.to_str()) == Some("md")
-                    && let Ok(c) = std::fs::read_to_string(&fp)
-                {
-                    out.push((f.file_name().to_string_lossy().to_string(), c));
+        let Ok(mid) = std::fs::read_dir(&a_path) else {
+            continue;
+        };
+        for b in mid.flatten() {
+            let b_path = b.path();
+            let llm = b_path.join("home").join("llm");
+            if llm.is_dir() {
+                // typed：b = {id} 段 → home/llm 直下轮目录（或兼容直挂 md）。
+                if let Ok(turns) = std::fs::read_dir(&llm) {
+                    for turn in turns.flatten() {
+                        let t = turn.path();
+                        if t.is_dir() {
+                            if let Ok(files) = std::fs::read_dir(&t) {
+                                for f in files.flatten() {
+                                    push_md(&f.path(), name_suffix, out);
+                                }
+                            }
+                        } else {
+                            push_md(&t, name_suffix, out);
+                        }
+                    }
+                }
+            } else if b_path.is_file() {
+                // 平面：a = 会话目录，b = md 直挂（旧布局）。
+                push_md(&b_path, name_suffix, out);
+            } else if b_path.is_dir() {
+                // 平面轮目录一层：`_no_session/{轮目录}/{md}` 安全网形态。
+                if let Ok(files) = std::fs::read_dir(&b_path) {
+                    for f in files.flatten() {
+                        push_md(&f.path(), name_suffix, out);
+                    }
                 }
             }
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+}
+
+fn push_md(path: &Path, name_suffix: &str, out: &mut Vec<(PathBuf, String)>) {
+    let name_ok = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(name_suffix));
+    if name_ok
+        && path.extension().and_then(|e| e.to_str()) == Some("md")
+        && let Ok(c) = std::fs::read_to_string(path)
+    {
+        out.push((path.to_path_buf(), c));
+    }
+}
+
+/// 收集 `<home>/workspace/logs/request_logs/`（平面根）+ `agents/`（typed
+/// 根）下全部 request .md，返回 (文件名, 内容) 列表按文件名排序。detail_
+/// level=Full 时这些文件含发给模型的完整 messages —— 断言「模型实际看到
+/// 什么」的直接实证。
+fn collect_request_mds(home: &Path) -> Vec<(String, String)> {
+    let mut out: Vec<(PathBuf, String)> = vec![];
+    walk_request_md_root(
+        &home.join("workspace").join("logs").join("request_logs"),
+        ".md",
+        &mut out,
+    );
+    walk_request_md_root(&home.join("workspace").join("agents"), ".md", &mut out);
+    let mut named: Vec<(String, String)> = out
+        .into_iter()
+        .map(|(p, c)| {
+            (
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string(),
+                c,
+            )
+        })
+        .collect();
+    named.sort_by(|a, b| a.0.cmp(&b.0));
+    named
+}
+
+/// v3 meta 锚读取：分配档会话返回 typed home 目录（`agents/{类型}/{id}/home`），
+/// 无锚/解析失败返回 None（读侧零副作用，不触发定形）。
+fn typed_home_from_meta(home: &Path, session_key: &str) -> Option<PathBuf> {
+    let safe = nemesis_utils::sanitize::sanitize_path_segment(session_key);
+    let logs_dir = home.join("workspace").join("logs").join("session_logs");
+    let text = std::fs::read_to_string(logs_dir.join(format!("{safe}.meta.json"))).ok()?;
+    let v = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    let id = v["home_agent_id"].as_str().filter(|s| !s.is_empty())?;
+    let t = v["home_type"].as_str().filter(|s| !s.is_empty())?;
+    let ws_root = home.join("workspace");
+    Some(nemesis_path::resolve_typed_agent_home_in_workspace(
+        &ws_root,
+        Some(t),
+        id,
+    ))
+}
+
+/// v3 会话记录面 lenient 双读定位（与生产 record_read_candidates 同构读侧，
+/// agent-bench event_chat_log 同款）：meta 锚在场的分配档会话 → typed 树内
+/// 固定名（`agents/{类型}/{id}/home/{entry}`）排前；否则/回落 → 全局平面
+/// 旧位（`logs/{flat_dir}/{safe}.jsonl`）。读侧零副作用（不触发定形）。
+fn record_read_candidate_paths(
+    home: &Path,
+    session_key: &str,
+    entry: &str,
+    flat_dir: &str,
+) -> Vec<PathBuf> {
+    let safe = nemesis_utils::sanitize::sanitize_path_segment(session_key);
+    let mut out = vec![];
+    if let Some(typed_home) = typed_home_from_meta(home, session_key) {
+        out.push(typed_home.join(entry));
+    }
+    out.push(
+        home.join("workspace")
+            .join("logs")
+            .join(flat_dir)
+            .join(format!("{safe}.jsonl")),
+    );
     out
+}
+
+/// 双读取回记录面文件内容（树内优先命中即返；双侧皆缺 = NotFound）。
+fn read_record_face(
+    home: &Path,
+    session_key: &str,
+    entry: &str,
+    flat_dir: &str,
+) -> std::io::Result<String> {
+    for p in record_read_candidate_paths(home, session_key, entry, flat_dir) {
+        if p.is_file() {
+            return std::fs::read_to_string(&p);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("record face {entry} not found (typed + flat) for {session_key}"),
+    ))
 }
 
 /// 模型可见的 request log 文件（发给 LLM 的 messages 实证）。
@@ -305,11 +429,15 @@ where
     );
 
     // 改写端口：web / websocket / gateway(health) 全部避开生产实例。
+    // detail_level 显式 full：v1/v3/v5 断言「模型实际看到什么」的 messages
+    // 证据（prune 截断标记等），onboard 出厂默认 2026-11-23 起改 truncated
+    // （正文砍到 200 字符）——测试前提显式化，不动生产行为。
     let cfg_path = ws.config_path();
     let mut cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path)?)?;
     cfg["channels"]["web"]["port"] = serde_json::json!(web_port);
     cfg["channels"]["websocket"]["port"] = serde_json::json!(ws_channel_port);
     cfg["gateway"]["port"] = serde_json::json!(health_port);
+    cfg["logging"]["llm"]["detail_level"] = serde_json::json!("full");
     std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg)?)?;
 
     // 启动前钩子（V2 在这里 enable enhanced memory + 落模型文件）。
@@ -517,30 +645,22 @@ const MEM_STORED: &str = "My favorite project codename is FALCON-77.";
 const MEM_RELATED_QUERY: &str = "What is my favorite project codename? <MEM_CHECK>";
 const MEM_UNRELATED_QUERY: &str = "What is the capital of France? <MEM_CHECK>";
 
-/// 列出 `<home>/workspace/logs/request_logs/` 下全部 `NN.AI.Request.md` 的
-/// (绝对路径, 内容)——「模型实际看到什么」的直接实证。按绝对路径 key，
-/// round 间 before/after 差分用（文件名跨会话目录可能重名）。
+/// 列出平面根 + typed 根（见 [`walk_request_md_root`]）下全部
+/// `NN.AI.Request.md` 的 (绝对路径, 内容)——「模型实际看到什么」的直接
+/// 实证。按绝对路径 key，round 间 before/after 差分用（文件名跨会话目录
+/// 可能重名）。
 fn collect_ai_request_files(home: &Path) -> Vec<(PathBuf, String)> {
-    let mut out = vec![];
-    let base = home.join("workspace").join("logs").join("request_logs");
-    let Ok(sessions) = std::fs::read_dir(&base) else {
-        return out;
-    };
-    for sess in sessions.flatten() {
-        if !sess.path().is_dir() {
-            continue;
-        }
-        if let Ok(files) = std::fs::read_dir(sess.path()) {
-            for f in files.flatten() {
-                let name = f.file_name().to_string_lossy().to_string();
-                if name.ends_with(".AI.Request.md")
-                    && let Ok(c) = std::fs::read_to_string(f.path())
-                {
-                    out.push((f.path(), c));
-                }
-            }
-        }
-    }
+    let mut out: Vec<(PathBuf, String)> = vec![];
+    walk_request_md_root(
+        &home.join("workspace").join("logs").join("request_logs"),
+        ".AI.Request.md",
+        &mut out,
+    );
+    walk_request_md_root(
+        &home.join("workspace").join("agents"),
+        ".AI.Request.md",
+        &mut out,
+    );
     out.sort();
     out
 }
@@ -842,6 +962,14 @@ fn security_audit_slow_order(home: &Path) -> Vec<u32> {
     for f in names {
         if let Ok(c) = std::fs::read_to_string(&f) {
             for line in c.lines() {
+                // 只取最终裁决行（policy=pipeline 的 "passed all security
+                // layers"）：DLP non-blocking 中间层现在也对同一请求各发
+                // 一条审计事件（reason="DLP (non-blocking): ..."），混入会
+                // 让源序被中间层事件打乱（[3,6,2,2,6,3] 相邻去重成
+                // [3,6,2,6,3] 假红）。断言意图 = 最终裁决按模型源序。
+                if !line.contains("passed all security layers") {
+                    continue;
+                }
                 if let Some(i) = line.find("/slow?secs=") {
                     let rest = &line[i + "/slow?secs=".len()..];
                     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -930,9 +1058,11 @@ async fn run_v3(
         );
     }
 
-    // ③ 安全审计顺序 = 模型源序：join_all 保序 + 串行 guard 回放按源序
-    //    （loop.rs precompute_readonly_batch 注释的硬约束），落盘的审计
-    //    事件序列应为 6 → 3 → 2（到达顺序实证——若这里翻车即为真 bug）。
+    // ③ 安全审计顺序 = 模型源序（roadmap 风险 3 硬约束，e2e 唯一执法点）。
+    //    机制 = 每批 1-permit FIFO 闸（dispatch impl batch_gate_slot：安全
+    //    段持闸按源序通过、真实执行前放行）——管线经 spawn_blocking 并发，
+    //    join_all/回放环管不了落账序（2026-11-28 修复前实测乱序 [2,6,3]）。
+    //    若这里翻车即为真 bug。
     let order = security_audit_slow_order(&ws.home());
     assert_eq!(
         order,
@@ -1263,7 +1393,9 @@ async fn run_v5b(
     );
 
     // —— ③ 工具边界注入 → 模型在工具结果后的 LLM 调用里看到插话 ——
-    let reply = ws_wait_reply_containing(&mut stream, "B5_", 60).await?;
+    // 精确等待 B5_STEER_WITNESSED（宽 B5_ 前缀会先匹配到 turn-1 的首聊
+    // 回执「send <B5_BUSY>… to trigger…」说明书文本——同前缀不同帧）。
+    let reply = ws_wait_reply_containing(&mut stream, "B5_STEER_WITNESSED", 60).await?;
     assert!(
         reply.contains("B5_STEER_WITNESSED"),
         "steer must be injected at the tool boundary and witnessed by the model, got: {reply}"
@@ -1446,14 +1578,23 @@ async fn run_z1(ws: &TestWorkspace, cfg: &serde_json::Value) -> Result<()> {
     );
 
     // —— ⑥ 盘上三层产物：store 文件 / chat_log 前缀 / boundary 事件 ——
-    // SessionStore 文件（sanitize：`:`→`_`）。
-    let fork_store = ws
-        .home()
-        .join("workspace")
-        .join("sessions")
-        .join("agent_main_session_z1src__fork.json");
-    let store_data: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&fork_store)?)?;
+    // SessionStore 文件（v3 批次 1 起双位：分配档 → typed 树内 session.json；
+    // 存量/不分配档 → 平面 `sessions/{safe}.json`——与生产 store_json_write_
+    // path 同构的 lenient 双读）。
+    let fork_flat_store = ws.home().join("workspace").join("sessions").join(format!(
+        "{}.json",
+        nemesis_utils::sanitize::sanitize_path_segment("agent:main:session:z1src__fork")
+    ));
+    let mut store_candidates: Vec<PathBuf> =
+        typed_home_from_meta(&ws.home(), "agent:main:session:z1src__fork")
+            .map(|h| vec![h.join("session.json")])
+            .unwrap_or_default();
+    store_candidates.push(fork_flat_store);
+    let store_raw = store_candidates
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
+        .context("fork store json must exist (typed session.json or flat sessions/*.json)")?;
+    let store_data: serde_json::Value = serde_json::from_str(&store_raw)?;
     let msgs = store_data["messages"]
         .as_array()
         .context("fork store: messages array")?;
@@ -1472,30 +1613,25 @@ async fn run_z1(ws: &TestWorkspace, cfg: &serde_json::Value) -> Result<()> {
         "fork store must stop at the fork point: no turn-3+ source content, no post-fork source turns — got len {}",
         msgs.len()
     );
-    // chat_log 前缀（Dashboard 会话浏览器可见）。
-    let fork_log = std::fs::read_to_string(
-        ws.home()
-            .join("workspace")
-            .join("logs")
-            .join("session_logs")
-            .join("agent_main_session_z1src__fork.jsonl"),
+    // chat_log 前缀（Dashboard 会话浏览器可见）。v3 记录面 lenient 双读：
+    // 分配档会话落 typed 树（agents/{类型}/{id}/home/chat_log.jsonl）。
+    let fork_log = read_record_face(
+        &ws.home(),
+        "agent:main:session:z1src__fork",
+        "chat_log.jsonl",
+        "session_logs",
     )
     .context("fork chat_log jsonl must exist (Dashboard session browser reads it)")?;
     assert!(fork_log.contains("Z1_T1_ALPHA") && fork_log.contains("Z1_T2_BETA"));
     assert!(!fork_log.contains("Z1_T3_GAMMA"));
-    // boundary 事件双侧落盘（U9 sidecar）。
+    // boundary 事件双侧落盘（U9 sidecar）。同款双读（typed 树内 boundary.jsonl
+    // → 平面 logs/boundary/{safe}.jsonl）。
     for (key, ev) in [
-        ("agent_main_session_z1src", "session_fork_out"),
-        ("agent_main_session_z1src__fork", "session_fork_in"),
+        ("agent:main:session:z1src", "session_fork_out"),
+        ("agent:main:session:z1src__fork", "session_fork_in"),
     ] {
-        let sidecar = std::fs::read_to_string(
-            ws.home()
-                .join("workspace")
-                .join("logs")
-                .join("boundary")
-                .join(format!("{key}.jsonl")),
-        )
-        .with_context(|| format!("boundary sidecar for {key} must exist"))?;
+        let sidecar = read_record_face(&ws.home(), key, "boundary.jsonl", "boundary")
+            .with_context(|| format!("boundary sidecar for {key} must exist"))?;
         assert!(sidecar.contains(ev), "sidecar for {key} must contain {ev}");
     }
 

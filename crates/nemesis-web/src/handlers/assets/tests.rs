@@ -4,7 +4,7 @@
 //! integration-test / docs_generation 命令注册表覆盖），此处测可纯化的
 //! 段函数与投影。
 
-use super::{bom_view, build_skills_section, write_snapshot};
+use super::{bom_view, build_skills_section, count_sessions, write_snapshot};
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -19,6 +19,63 @@ fn temp_workspace(tag: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&base).expect("create temp workspace");
     base
+}
+
+/// 在 `ws` 里造一个 v3 树内会话（meta 锚 + 树内 chat_log 物化）。
+/// `flat_jsonl`：同时落平面 jsonl（双残留形态——定形后平面旧文件仍在）。
+fn plant_tree_session(ws: &std::path::Path, stem: &str, with_flat_jsonl: bool) {
+    let logs = ws.join("logs").join("session_logs");
+    std::fs::create_dir_all(&logs).expect("create logs dir");
+    let id = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"; // is_controlled_home_id：32 hex
+    std::fs::write(
+        logs.join(format!("{stem}.meta.json")),
+        json!({ "session_key": stem, "home_agent_id": id, "home_type": "chat" }).to_string(),
+    )
+    .expect("write meta");
+    let home = nemesis_path::resolve_typed_agent_home_in_workspace(ws, Some("chat"), id);
+    std::fs::create_dir_all(&home).expect("create typed home");
+    std::fs::write(home.join(nemesis_path::TYPED_HOME_CHAT_LOG), "").expect("write chat_log");
+    if with_flat_jsonl {
+        std::fs::write(logs.join(format!("{stem}.jsonl")), "").expect("write flat jsonl");
+    }
+}
+
+// v3 双根聚合回归（会话数段函数）：纯平面计入 + 双残留剔重（树内是读面
+// 真相，同 stem 平面条目剔除）+ 纯树内计入 + 锚残缺 meta 的平面会话照常
+// 计入（解析失败 = 该会话记录面仍在平面位，平面扫描已覆盖）。修复前本段
+// 只数平面 jsonl——树内 typed 会话不计入，纯 v3 工作区会话数恒 0。
+#[test]
+fn sessions_count_aggregates_flat_and_tree_roots() {
+    let ws = temp_workspace("sessions-v3");
+    let logs = ws.join("logs").join("session_logs");
+    std::fs::create_dir_all(&logs).expect("create logs dir");
+
+    // ① 纯平面（无 meta 锚 = 存量/legacy）。
+    std::fs::write(logs.join("agent_main_session_flat-only.jsonl"), "").expect("write");
+    // ② 双残留：平面 jsonl + 锚齐全 + 树内物化 → 只算 1 次。
+    plant_tree_session(&ws, "agent_main_session_dual", true);
+    // ③ 纯树内：锚 + 树内物化，无平面 jsonl。
+    plant_tree_session(&ws, "agent_main_session_tree-only", false);
+    // ④ 锚残缺（meta 无 home_agent_id）：记录面仍在平面位 → 照常计入。
+    std::fs::write(
+        logs.join("agent_main_session_noanchor.meta.json"),
+        json!({ "session_key": "agent_main_session_noanchor" }).to_string(),
+    )
+    .expect("write meta");
+    std::fs::write(logs.join("agent_main_session_noanchor.jsonl"), "").expect("write");
+
+    let n = count_sessions(ws.to_str().unwrap());
+    assert_eq!(
+        n, 4,
+        "平面① + 双残留②(1次) + 树内③ + 锚残缺④ = 4（修复前 = 2：树内三会话全漏）"
+    );
+}
+
+// 空工作区 = 0（诚实缺省，目录缺席不报错）。
+#[test]
+fn sessions_count_empty_workspace_is_zero() {
+    let ws = temp_workspace("sessions-empty");
+    assert_eq!(count_sessions(ws.to_str().unwrap()), 0);
 }
 
 #[test]

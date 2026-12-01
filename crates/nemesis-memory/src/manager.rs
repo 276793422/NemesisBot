@@ -178,7 +178,27 @@ impl MemoryManager {
     /// - Config `enabled: true` + plugin missing/fails → writes `enabled: false` to disk, basic memory
     ///
     /// Never panics or returns an error.
+    ///
+    /// v3 批次 4（③）：这是**主域形态**——init 失败两臂会把
+    /// `enabled:false` 写回 `config_dir`（共享 workspace/config），让下次
+    /// 启动跳过重试。域 manager（会话私有池/项目域/worker 域）共享同一
+    /// config_dir，任一域 init 失败都会把全局增强记忆开关翻转——域构造
+    /// 必须走 [`Self::with_config_dir_for_domain`]。
     pub fn with_config_dir(data_dir: &Path, config_dir: &Path) -> Self {
+        Self::build_with_config_dir(data_dir, config_dir, true)
+    }
+
+    /// 域形态构造（v3 批次 4 ③）：与 [`Self::with_config_dir`] 同一装配
+    /// 流程，但 init 失败两臂（插件缺席 / 向量库初始化失败）**只降级本
+    /// 实例**（vector_enabled=false，基础记忆照常），**绝不写回共享
+    /// config.enhanced_memory.json**——该域会话记忆功能诚实不可用，全局
+    /// 开关与主域不受牵连（分离制的 fail-closed 边界：禁回落主池是调用
+    /// 方语义，本构造只保证不写全局配置）。
+    pub fn with_config_dir_for_domain(data_dir: &Path, config_dir: &Path) -> Self {
+        Self::build_with_config_dir(data_dir, config_dir, false)
+    }
+
+    fn build_with_config_dir(data_dir: &Path, config_dir: &Path, persist_disable: bool) -> Self {
         let mut cfg = Config::new(data_dir);
         cfg.vector.config_dir = Some(config_dir.to_string_lossy().to_string());
 
@@ -206,7 +226,9 @@ impl MemoryManager {
                      Disabling enhanced memory.",
                     filename
                 );
-                Self::disable_enhanced_memory_config(config_dir, &emb_config);
+                if persist_disable {
+                    Self::disable_enhanced_memory_config(config_dir, &emb_config);
+                }
                 return mgr;
             }
         };
@@ -233,7 +255,9 @@ impl MemoryManager {
                     error = %e,
                     "[Memory] Vector store init failed, disabling enhanced memory"
                 );
-                Self::disable_enhanced_memory_config(config_dir, &emb_config);
+                if persist_disable {
+                    Self::disable_enhanced_memory_config(config_dir, &emb_config);
+                }
             }
         }
 

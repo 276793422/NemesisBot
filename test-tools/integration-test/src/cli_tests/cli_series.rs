@@ -341,10 +341,15 @@ pub async fn test_cli_session_fork(ws: &TestWorkspace, bin: &Path) -> Vec<TestRe
             ),
         ));
     }
-    let fork_path = ws
-        .workspace()
-        .join("sessions")
-        .join("agent_main_session_it1f.json");
+    // v3 批次 6：双根解析（typed 树锚驱动优先，存量回落平面旧位）。
+    let fork_path = crate::session_files::resolve_dual_root(
+        &ws.workspace(),
+        "agent:main:session:it1f",
+        "session.json",
+        ws.workspace()
+            .join("sessions")
+            .join("agent_main_session_it1f.json"),
+    );
     match std::fs::read_to_string(&fork_path).map(|d| serde_json::from_str::<Value>(&d)) {
         Ok(Ok(s)) => {
             let n = s
@@ -390,11 +395,15 @@ pub async fn test_cli_session_fork(ws: &TestWorkspace, bin: &Path) -> Vec<TestRe
     // store is a rebuildable cache and never defines fork content. --at 1
     // keeps [u1, a1]: expect 2 rows with the JSONL timestamps (10:00:00 /
     // 10:00:05), NOT the store's divergent 12:xx ones.
-    let fork_log = ws
-        .workspace()
-        .join("logs")
-        .join("session_logs")
-        .join("agent_main_session_it1f.jsonl");
+    let fork_log = crate::session_files::resolve_dual_root(
+        &ws.workspace(),
+        "agent:main:session:it1f",
+        "chat_log.jsonl",
+        ws.workspace()
+            .join("logs")
+            .join("session_logs")
+            .join("agent_main_session_it1f.jsonl"),
+    );
     if let Ok(fdata) = std::fs::read_to_string(&fork_log) {
         let rows: Vec<Value> = fdata
             .lines()

@@ -29,7 +29,10 @@ use super::*;
 ///   - channel manager：出站不走过路通道，经集群回调回 master
 ///   - commands_path（自定义 slash）：主 gateway 入口专属
 ///   - memory_inject（.1 自动注入）：远端 peer 任务上下文不得混入本地
-///     用户私人记忆（与主 loop hooks 豁免同策略，见 注释）
+///     用户私人记忆（与主 loop hooks 豁免同策略，见 注释）。v3 批次 4
+///     （④）后 memory **工具**（store/forget 交互面）经共享 builder 的
+///     域解析器落 worker 会话私有池（home_type=cluster），注入仍维持
+///     不装配（隐私理由不变——注入是推送面，工具是拉取面）。
 ///   - spawn 槽：v1 边界，sub-agent 只在主 gateway loop 开放
 ///   - rpc_cache TTL 清扫 / session 清扫：主 loop 侧唯一持有，不重复起
 /// - Has its own observer_manager with ClusterRequestLoggerObserver
@@ -208,26 +211,12 @@ pub fn build_cluster_agent_loop(
         agent_loop.set_credential_auto_approve(state);
     }
 
-    // ASM-02（横扫存量加固）：memory 审批闸接集群 loop——此前闸
-    // 只在 gateway 后处理接给主 loop（commands/gateway.rs approval 装配段），
-    // 集群 loop 的 gate 保持 None = memory_tools 对 None 放行，远端任务可无
-    // 审批写/删本地记忆。approval_slot 由 gateway 装配期填（先建槽后填），
-    // cluster loop 构建于 services 启动期（first_start/start），时序在填槽
-    // 之后；槽空且 security 开启 = 时序异常，WARN 揪出来。
-    // （二轮复评）：desktop 从门里去掉（与 GatewayMemoryGate
-    // 本体的 memory+security 门对齐——desktop+memory+security 缺 desktop
-    // 组合此前、desktop 关时集群 loop 白丢审批闸）。
-    #[cfg(all(feature = "memory", feature = "security"))]
-    if let Some(adapter) = shared.approval_slot.read().clone() {
-        agent_loop.set_memory_approval_gate(Arc::new(
-            crate::commands::gateway::GatewayMemoryGate::new(adapter),
-        ));
-    } else if shared.security_plugin.is_some() {
-        tracing::warn!(
-            "[AgentFactory] cluster loop: security 开启但 approval_slot 为空——\
-             memory 审批闸缺席（gateway 装配时序异常？）"
-        );
-    }
+    // ASM-02：memory 审批闸接集群 loop——装配点已迁移到下方 memory
+    // executor stash 之后（BUG-20261130-104 根修：旧装配把挂载放在此处，
+    // 先于 executor stash = `set_memory_approval_gate` 内部
+    // `if let Some(exec)` 静默 no-op，闸恒缺席；且 approval_slot 构建期
+    // 急读，boot 期构建早于 init_services 填槽，急读必空。双缺陷见下方
+    // 新装配点注释）。
 
     // ASM-03（横扫存量加固）：价目表注入（context_window）——
     // 集群 loop 此前漏接 → 窗口恒 128k fallback，大窗口模型被提前误压缩。
@@ -416,11 +405,7 @@ pub fn build_cluster_agent_loop(
     // 5c. Create dedicated observer_manager + ClusterRequestLoggerObserver.
     //
     // Independent from main agent's observer_manager — completely isolates
-    // event dispatch. Observer writes LLM details to
-    // `cluster_logs/{device_id}/{ts_ms}_{task_id}/` per task.
-    //
-    // Task context (task_id + device_id) is set/cleared by cluster_agent_loop
-    // around each task execution.
+    // event dispatch.
     //
     // 执行档案根修（T-XFER-1~6 全败实证）：cluster 请求日志是
     // 看板档案回传的**功能数据源**（outbox 入队/启动清扫补入队/兜底拉取都按
@@ -428,8 +413,18 @@ pub fn build_cluster_agent_loop(
     // `logging.llm.enabled`/`llm.log_dir`（主 agent request_logs 的开关与
     // 目录）完全解耦：UAT harness 改端口时整段替换 logging 曾把它静默抹掉
     // （enabled），模板 log_dir 又指向 request_logs——两个方向都会让档案
-    // 管线全链死且无任何告警。cluster agent 路径常开（同 session_log 先例；
-    // 每 cluster 任务一个目录）+ 目录钉死 canonical 值。
+    // 管线全链死且无任何告警。cluster agent 路径常开（同 session_log 先例）
+    // + 目录钉死 canonical 值。
+    //
+    // 双臂路由（v3 批次 3 B6 + 2026-11-28 cluster-uat 根修）：worker 腿
+    // （execute_new_task/resume_task）任务臂 per-task 落
+    // `logs/cluster_logs/{device_id}/{ts_ms}_{task_id}/`——task 粒度只有
+    // 这里有（worker 会话键 `cluster_rpc:{source}/{chat}` 跨任务共享，
+    // 会话 home/llm/ 无法按 task_id 反查；B9 曾把本臂当调试报文停写，
+    // cluster-uat T32/T-XFER 六连败实证档案管线全链死，已恢复）；
+    // Swarm 讨论轮走会话臂（真实会话键 → 会话 home llm/，`log_dir` 只
+    // 服务会话臂不可解析键的 `_no_session` 安全网）；transfer 传输暂存
+    // （.staging 分块）与存量报文原地语义不变。
     let cluster_observer: Option<
         Arc<crate::cluster_request_logger_observer::ClusterRequestLoggerObserver>,
     > = {
@@ -543,7 +538,12 @@ pub fn build_cluster_agent_loop(
             crate::board_asset_tool::TOOL_NAME.to_string(),
             Box::new(
                 crate::board_asset_tool::BoardAssetTool::new(shared.workspace_dir())
-                    .with_cluster(cluster.clone()),
+                    .with_cluster(cluster.clone())
+                    // 会话资产区树根（主 workspace）：publish 相对路径优先
+                    // 锚调用方会话 home——generate_image 产物自 2026-11-12
+                    // 会话资产区改造后落会话 home，worker 发布刚生成的图像
+                    // 必须能命中（U5 断裂根修：publish 与 generate 同锚）。
+                    .with_homes_root(shared.workspace_dir()),
             ),
         );
         info!(
@@ -563,11 +563,39 @@ pub fn build_cluster_agent_loop(
     // Stash the memory executor so the gateway can attach an approval gate
     // post-construction (agent memory_store/forget require interactive
     // approval, never bypassed by YOLO/auto).
+    //
+    // v3 批次 4（④）worker 记忆归置：executor 来自共享 builder
+    // （build_shared_tool_config），其域解析器已扩面——新建 worker 会话
+    // （home_type=cluster）的 store/forget 落会话私有池
+    // `<home>/memory/memory_vector`（与项目同规则），不再泄进本地用户
+    // 全局池；未绑定/存量会话回落主域（行为零变化）。域构造单点
+    // memory_manager_for_data_dir 的前置闸/域形态构造/recall gate 对
+    // worker 域同源生效。注入维持不装配（见上）。
     #[cfg(feature = "memory")]
     {
         if let Some(ref exec) = tool_config.memory_executor {
             agent_loop.set_memory_executor(exec.clone());
         }
+    }
+
+    // ASM-02（BUG-20261130-104 根修）：memory 审批闸接集群 loop——闸
+    // 必须挂在 memory executor stash **之后**（`set_memory_approval_gate`
+    // 闸存于 stash 的 executor 内部，stash 前调用 = 静默 no-op，旧装配
+    // 因此闸恒缺席——boot 与 dashboard 重建两路径都中）。形态对齐
+    // spec.rs 同病先例（`GatewayMemoryGate::from_slot` 槽版延迟解析）：
+    // boot 期 cluster loop 由 init_post_agent 内 first_start 构建
+    // （gateway.rs 先 init_post_agent 后 init_services），approval_slot
+    // 在 init_services 审批装配才填——构建期急读必空（bridges.rs 真机
+    // 实测注释：loop 构建 .499 早于 `Approval manager wired`.669 约
+    // 170ms）。槽版闸 approve 时点才读槽，调用时槽已填齐；槽真空（审批
+    // 装配缺席）= deny fail-closed（闸内 WARN 揪出），绝不静默放行。
+    // （二轮复评语义保留）：desktop 从门里去掉（与 GatewayMemoryGate
+    // 本体的 memory+security 门对齐）。
+    #[cfg(all(feature = "memory", feature = "security"))]
+    if shared.security_plugin.is_some() {
+        agent_loop.set_memory_approval_gate(Arc::new(
+            crate::commands::gateway::GatewayMemoryGate::from_slot(shared.approval_slot.clone()),
+        ));
     }
 
     // 6b. Attach a dedicated SessionStore so cluster peer_chat can persist and

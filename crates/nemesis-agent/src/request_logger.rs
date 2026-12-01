@@ -326,7 +326,55 @@ impl RequestLogger {
         }
     }
 
-    /// Create a logger whose session directory carries a fixed tag suffix
+    /// v3 批次 3（B6，2026-11-28）：报文面路由构造——**显式 base_dir +
+    /// 可选轮目录尾缀**。base_dir 由调用方（observer 路由单点）按事件
+    /// session_key 解析：会话 `llm/`（有 home）或 `logs/request_logs/
+    /// _no_session/` 安全网（不可解析）——不再经 `resolve_log_path` 从
+    /// config 推导（那是 `new` / `new_with_session_suffix` 的旧根语义）。
+    ///
+    /// - `tag = None`：轮目录走默认时间戳方案（`{秒.微秒}_{rand}`），
+    ///   与 `new` 生成的目录名同形（dashboard 解析器直接兼容）。
+    /// - `tag = Some(t)`：`{秒.微秒}_{rand}_{t}` 尾缀形态（同
+    ///   `new_with_session_suffix`）——`aux`（压缩杂务）/`subagent`（归因
+    ///   进父会话的子代理轮）等标记保留在目录名。
+    pub fn new_with_base_and_suffix(
+        config: LoggingConfig,
+        base_dir: PathBuf,
+        tag: Option<&str>,
+    ) -> Self {
+        if !config.enabled {
+            return Self {
+                config,
+                base_dir: PathBuf::new(),
+                session_name_override: None,
+                session_dir: Mutex::new(None),
+                file_index: AtomicI32::new(0),
+                enabled: false,
+                write_stats: std::sync::Arc::new(WriteStats::default()),
+                start_time: Local::now(),
+            };
+        }
+        let session_name_override = tag.map(|t| {
+            format!(
+                "{}_{:03x}_{}",
+                Local::now().format("%Y-%m-%d_%H-%M-%S%.6f"),
+                rand_u16(),
+                t
+            )
+        });
+        Self {
+            config,
+            base_dir,
+            session_name_override,
+            session_dir: Mutex::new(None),
+            file_index: AtomicI32::new(0),
+            enabled: true,
+            write_stats: std::sync::Arc::new(WriteStats::default()),
+            start_time: Local::now(),
+        }
+    }
+
+    /// Create a new logger whose session directory carries a fixed tag suffix
     /// （压缩杂务隔离， BUG-3：sender_id="summarizer" 的事件不再伪装成
     /// 普通对话）。base_dir 派生同 [`Self::new`]（resolve_log_path）；
     /// 目录名 = `{秒.微秒}_{rand}_{tag}`——与常规目录同形（时间戳段可被
@@ -990,7 +1038,11 @@ impl RequestLogger {
 ///
 /// - If log_dir is absolute, use it as-is.
 /// - If log_dir is relative, join it with workspace.
-fn resolve_log_path(log_dir: &str, workspace: &Path) -> PathBuf {
+///
+/// pub（v3 批次 3 B6）：观察者路由单点把不可解析键落
+/// `logs/request_logs/_no_session/` 安全网时需要同款根解析
+/// （主 observer 在本 crate 内、集群 observer 在 nemesisbot）。
+pub fn resolve_log_path(log_dir: &str, workspace: &Path) -> PathBuf {
     let path = Path::new(log_dir);
     if path.is_absolute() {
         path.to_path_buf()

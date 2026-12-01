@@ -70,9 +70,11 @@ const routes: RouteRecordRaw[] = [
   // not as a Vue Router route. The dashboard SPA never renders this path;
   // WorkflowList opens it via window.open to a fresh tab.
   ...(import.meta.env.VITE_FEATURE_FORGE !== 'false' ? [{ path: '/forge', name: 'forge', component: () => import('../views/ForgeView.vue') }] : []),
-  // B 线用户习惯画像（2026-10-14）：运行期 config 闸（user_profile.enabled），
-  // 非 cargo feature——路由恒在，页面内诚实展示开关态。
-  { path: '/profile', name: 'profile', component: () => import('../views/ProfileView.vue') },
+  // B 线用户习惯画像（2026-10-14）：运行期 config 闸（user_profile.enabled）
+  // + forge 编译期门——profile.* 后端 handler 随 forge feature 注册
+  // （handlers/mod.rs cfg），裁剪构建关 forge = 模块缺席，整页空态无意义，
+  // 随 ForgeView 一起 tree-shake（同组同门，navModel「自进化」组同源）。
+  ...(import.meta.env.VITE_FEATURE_FORGE !== 'false' ? [{ path: '/profile', name: 'profile', component: () => import('../views/ProfileView.vue') }] : []),
   { path: '/persona-shop', name: 'persona-shop', component: () => import('../views/PersonaShopView.vue') },
   // 人格文档编辑器（identity.list/get/save）：2026-06-12 人格市场上线时被
   // 误删路由（后端命令与视图持续维护但 UI 入口断链），2026-11-30 恢复。

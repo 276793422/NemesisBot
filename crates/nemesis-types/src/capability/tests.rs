@@ -294,6 +294,49 @@ fn resolve_active_tier_model_size_b_never_pulls_tier_off_big() {
     );
 }
 
+/// BUG-20261201-125 回归锁：`model_tier` 读取端容忍——手改 config 的
+/// 非 canonical 形态（大写 / 首尾空白 / 大写+空白混合）是用户显式意图，
+/// 不得静默丢档落 Big（同族先例 BUG-20261113-151 effort 读取端容忍；
+/// 写入侧 CLI/WSAPI 恒 canonical fail-loud，读取端是手改 config 唯一
+/// 归一层）。真非法值（归一后仍不识别）与非字符串类型照旧落 Big。
+#[test]
+fn resolve_active_tier_b125_read_side_tolerates_non_canonical_tier() {
+    let cfg = serde_json::json!({
+        "model_list": [
+            {"model": "m/upper", "model_name": "upper", "model_tier": "Mini"},
+            {"model": "m/padded", "model_name": "padded", "model_tier": "  MINI  "},
+            {"model": "m/mixed", "model_name": "mixed", "model_tier": "Normal"},
+            {"model": "m/garbage", "model_name": "garbage", "model_tier": "foo"},
+            {"model": "m/nonstr", "model_name": "nonstr", "model_tier": 42}
+        ]
+    });
+    assert_eq!(
+        resolve_active_tier(&cfg, "upper"),
+        ModelTier::Mini,
+        "大写 \"Mini\" 是显式意图，不得静默落 Big"
+    );
+    assert_eq!(
+        resolve_active_tier(&cfg, "padded"),
+        ModelTier::Mini,
+        "首尾空白 + 大写混合形态同样采信"
+    );
+    assert_eq!(
+        resolve_active_tier(&cfg, "mixed"),
+        ModelTier::Normal,
+        "大写 \"Normal\" 采信"
+    );
+    assert_eq!(
+        resolve_active_tier(&cfg, "garbage"),
+        ModelTier::Big,
+        "归一后仍非法（\"foo\"）照旧落 Big（检测退役口径不变）"
+    );
+    assert_eq!(
+        resolve_active_tier(&cfg, "nonstr"),
+        ModelTier::Big,
+        "非字符串类型同走非法臂落 Big"
+    );
+}
+
 #[test]
 fn resolve_max_output_tokens_from_config() {
     let cfg = serde_json::json!({
@@ -1351,4 +1394,68 @@ fn model_role_normalize_and_conversation_predicate() {
     assert!(!is_conversation_role("utility"));
     assert!(!is_conversation_role("classifier"));
     assert!(!is_conversation_role("nonsense"));
+}
+
+// （BUG-20261201-139）：写入侧归一 normalize_vision_pin_write——与读取侧
+// parse_vision_pin 同源值集；auto/空串/null = 清除；垃圾值 loud 拒绝。
+#[test]
+fn normalize_vision_pin_write_value_set() {
+    // 钉死值（规范形落盘）。
+    assert_eq!(
+        normalize_vision_pin_write(&serde_json::json!("yes")),
+        Ok(Some("yes".to_string()))
+    );
+    assert_eq!(
+        normalize_vision_pin_write(&serde_json::json!("NO")),
+        Ok(Some("no".to_string()))
+    );
+    assert_eq!(
+        normalize_vision_pin_write(&serde_json::json!(" true ")),
+        Ok(Some("yes".to_string()))
+    );
+    assert_eq!(
+        normalize_vision_pin_write(&serde_json::json!(false)),
+        Ok(Some("no".to_string()))
+    );
+    // 清除语义。
+    assert_eq!(
+        normalize_vision_pin_write(&serde_json::json!("auto")),
+        Ok(None)
+    );
+    assert_eq!(normalize_vision_pin_write(&serde_json::json!("")), Ok(None));
+    assert_eq!(
+        normalize_vision_pin_write(&serde_json::json!(null)),
+        Ok(None)
+    );
+    // 垃圾值 loud 拒绝（写入面显式意图，不静默纠偏）。
+    assert!(normalize_vision_pin_write(&serde_json::json!("maybe")).is_err());
+    assert!(normalize_vision_pin_write(&serde_json::json!(42)).is_err());
+    assert!(normalize_vision_pin_write(&serde_json::json!([true])).is_err());
+}
+
+// （BUG-20261201-139）：写入-读取闭环——归一落盘值必被 resolve_active_vision
+// 以 User 钉死采信（同一 truth 源两向一致）。
+#[test]
+fn normalize_vision_pin_write_roundtrip_through_resolver() {
+    for (raw, pin, supported) in [
+        (serde_json::json!("yes"), "yes", true),
+        (serde_json::json!("NO"), "no", false),
+        (serde_json::json!("true"), "yes", true),
+        (serde_json::json!(false), "no", false),
+    ] {
+        let normalized = normalize_vision_pin_write(&serde_json::json!(raw))
+            .unwrap_or_else(|e| panic!("raw {raw} should normalize: {e}"));
+        assert_eq!(normalized, Some(pin.to_string()));
+        let cfg = serde_json::json!({
+            "model_list": [{"model_name": "m", "model": "x/m", "vision": pin}]
+        });
+        assert_eq!(
+            resolve_active_vision(&cfg, "m"),
+            VisionResolution {
+                supported,
+                source: VisionSource::User
+            },
+            "落盘值 {pin} 应被读取链 User 采信"
+        );
+    }
 }

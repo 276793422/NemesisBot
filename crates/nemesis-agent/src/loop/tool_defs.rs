@@ -84,9 +84,18 @@ impl AgentLoop {
     /// for read-only tools (their `set_invocation_depth` is the trait's
     /// default no-op) and exactly what spawn needs for `max_depth`
     /// enforcement. Returns results in SOURCE ORDER (`join_all`
-    /// preserves iteration order) so the serial guard-replay keeps the
-    /// audit chain ordered = model source order (roadmap risk 3 hard
-    /// constraint). cluster_rpc/exec/writers are never here (not
+    /// preserves iteration order) so the serial guard-replay feeds the
+    /// transcript in model source order. **Audit-chain source order is NOT
+    /// provided by join_all** (2026-11-28 correction): each future's
+    /// security pipeline runs in `spawn_blocking`, so bare append order
+    /// would be blocking-thread scheduling order — the roadmap risk-3 hard
+    /// constraint (audit chain order = model source order) is restored by
+    /// the per-batch 1-permit FIFO gate
+    /// ([`Self::register_batch_pipeline_gate`]): every future's security
+    /// section (limits/pipeline/guardian/credential-gate — all audit
+    /// append sites) holds the gate in source order inside dispatch impl
+    /// (`batch_gate_slot`) and releases it before the slow concurrent
+    /// execution phase. cluster_rpc/exec/writers are never here (not
     /// parallel-safe) → the `__ASYNC__` continuation and executor paths are
     /// structurally excluded; spawn's own `__BG_SPAWN__` marker parks the
     /// replay loop at that call (inline `park_bg_spawn` await — the batch
@@ -197,6 +206,10 @@ impl AgentLoop {
         // （N 项 + 全部允许/全部拒绝，一次裁决全批）。批号每批新生成，
         // 串行路径不生成、字节不变。
         let batch_id = format!("batch-{}", uuid::Uuid::new_v4());
+        // （审计链源序闸）批内注册 1-permit FIFO 闸：dispatch impl 安全段
+        // 持闸按源序通过（审计落账恢复源序），真实执行前放行。批尾（select
+        // 收口）摘除表项——join 完成或 estop 中断 drop futures 后都无人在查。
+        let _gate_registered = self.register_batch_pipeline_gate(&batch_id);
         // 逐 future 完成旗标 + 批起点墙钟（中断面
         // ToolFinished 的 duration 取批起点——池排队导致的起点偏差可接受，
         // 中断行本就是近似时刻）。
@@ -303,7 +316,7 @@ impl AgentLoop {
         let mut estop_rx = self.security.subscribe();
         let joined = futures::future::join_all(futs);
         tokio::pin!(joined);
-        tokio::select! {
+        let outcome = tokio::select! {
             biased;
             _ = Self::wait_estop_engaged(estop_rx.as_mut()) => {
                 warn!(
@@ -346,7 +359,11 @@ impl AgentLoop {
                 rows
             }
             results = joined => results,
-        }
+        };
+        // （审计链源序闸）批尾摘除：两臂（estop 中断 / 正常 join 收口）都
+        // 到这里——futures 已全部完成或 drop，无人再查表。
+        self.remove_batch_pipeline_gate(&batch_id);
+        outcome
     }
 
     /// prompt-pack pro：工具描述分档取值单点。Pro 体系查

@@ -179,7 +179,7 @@ fn prefetch_memory_disabled_by_default_returns_none() {
     assert_eq!(
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(al.prefetch_memory_context(&inst)),
+            .block_on(al.prefetch_memory_context(&inst, "test:chat1")),
         None
     );
 }
@@ -198,7 +198,7 @@ fn prefetch_memory_without_user_message_returns_none() {
     assert_eq!(
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(al.prefetch_memory_context(&inst)),
+            .block_on(al.prefetch_memory_context(&inst, "test:chat1")),
         None
     );
 }
@@ -213,7 +213,7 @@ fn prefetch_memory_blank_user_message_returns_none() {
     assert_eq!(
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(al.prefetch_memory_context(&inst)),
+            .block_on(al.prefetch_memory_context(&inst, "test:chat1")),
         None
     );
 }
@@ -228,7 +228,7 @@ fn prefetch_memory_without_manager_returns_none() {
     assert_eq!(
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(al.prefetch_memory_context(&inst)),
+            .block_on(al.prefetch_memory_context(&inst, "test:chat1")),
         None
     );
 }
@@ -250,8 +250,57 @@ fn prefetch_memory_with_manager_but_empty_hits_returns_none() {
     assert_eq!(
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(al.prefetch_memory_context(&inst)),
+            .block_on(al.prefetch_memory_context(&inst, "test:chat1")),
         None
+    );
+}
+
+// ---------------------------------------------------------------------------
+// v3 批次 4（①）：注入域解析 plumbing（resolver 槽先于固定臂消费）
+// ---------------------------------------------------------------------------
+
+/// 解析器在场 = 按会话解析：session_key 必须进解析器（None 结果回落固定
+/// 臂语义在本测试两臂都缺席 → 注入 None，不 panic）；auto=false 门槛先于
+/// 解析器（关闸零解析调用）。manager 身份区分是 vector-only 语义（无嵌入
+/// 环境不可观测）——身份路由的 e2e 覆盖在 agent-bench memory 场景（主
+/// loop 经固定臂回落链注入照常 = 路由不旁路）。
+#[cfg(feature = "memory")]
+#[test]
+fn prefetch_memory_domain_resolver_consulted_with_session_key() {
+    let al = cov_loop();
+    enable_auto_inject(&al, 3);
+    let calls: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let calls_c = calls.clone();
+    al.set_memory_inject_domain_resolver(Some(Arc::new(move |sk: &str| {
+        calls_c.lock().unwrap().push(sk.to_string());
+        None // 解析 None = 回落固定臂（本测试固定臂缺席 → 注入 None）
+    })));
+    let consult_count = || calls.lock().unwrap().len();
+    let inst = AgentInstance::new(cov_config());
+    inst.add_user_message("用户喜欢 Rust 吗");
+    assert_eq!(
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(al.prefetch_memory_context(&inst, "test:proj-session")),
+        None,
+        "解析 None + 固定臂缺席 = 注入 None（回落链闭合）"
+    );
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        ["test:proj-session".to_string()],
+        "解析器必须先于固定臂收到会话键（固定臂缺席不得提前短路）"
+    );
+
+    // auto=false 门槛先于解析器：关闸后零解析调用。
+    *al.memory.memory_inject_cfg.write() = (false, 3);
+    let _ = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(al.prefetch_memory_context(&inst, "test:second"));
+    assert_eq!(
+        consult_count(),
+        1,
+        "auto=false 时不得触达解析器（门槛链次序保持）"
     );
 }
 

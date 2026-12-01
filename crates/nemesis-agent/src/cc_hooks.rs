@@ -1293,44 +1293,59 @@ impl CcHookBridge {
     /// 日志口径：缺失 = 静默（绝大多数部署的常态，不打扰）；可解析（含零
     /// 条目，info 文案带 `0 script(s)`）= info 一条；解析失败 = warn + 空快照
     /// 待命（fail-open 不拖死 gateway；坏文已记 [`Self::seen_raw`]，同版只
-    /// warn 一次，用户改好后下次分发自动激活）。
+    /// warn 一次，用户改好后下次分发自动激活）；读失败（非缺失，权限/占用）
+    /// = warn + 空快照待命（BUG-20261201-140 家族义务：文件在场但读不进来
+    /// ≠ 缺席，用户可修复错误状态必须留线索——此前与缺失合并静默）。
     ///
     /// 代价注记：桥恒在 = 每次工具/生命周期分发多一次 hooks.json 小文件读
     /// （内容比对热更闸）；与「有钩子部署」同价，换即刻生效语义。
     pub fn load_from_dir(config_dir: &Path, project_dir: PathBuf) -> Arc<Self> {
         let path = config_dir.join(HOOKS_FILE);
-        let Some(text) = nemesis_utils::fsutil::read_config_string(&path).ok() else {
-            // 缺失：空快照待命（seen_raw=None；文件首次落盘即被内容比对捡到）。
-            return Arc::new(Self::armed(project_dir, path, None));
-        };
-        let events = match parse_cc_hooks(&text) {
-            Ok(events) => {
-                tracing::info!(
-                    "[cc-hooks] loaded {} script(s) from {} — {:?}",
-                    events.total_scripts(),
-                    path.display(),
-                    events.script_counts()
-                );
-                events
+        match nemesis_utils::fsutil::read_config_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // 缺失：空快照待命（seen_raw=None；文件首次落盘即被内容比对捡到）。
+                Arc::new(Self::armed(project_dir, path, None))
             }
-            Err(_) => {
+            Err(e) => {
                 tracing::warn!(
-                    "[cc-hooks] failed to parse {} — hooks DISABLED until the file parses (fail-open)",
+                    "[cc-hooks] failed to read {} — hooks DISABLED until the file is readable (fail-open): {e}",
                     path.display()
                 );
-                // 解析失败：空快照待命，seen_raw 记坏文（同版只 warn 一次；
-                // 用户改好后内容再变，下次分发自动激活）。
-                return Arc::new(Self::armed(project_dir, path, Some(text)));
+                // 读失败：空快照待命（seen_raw=None——下次分发内容比对重读，
+                // 恢复可读即自动激活）。
+                Arc::new(Self::armed(project_dir, path, None))
             }
-        };
-        Arc::new(Self {
-            events: RwLock::new(events),
-            hooks_path: Some(path),
-            seen_raw: Mutex::new(Some(text)),
-            project_dir,
-            seen_sessions: Mutex::new(HashSet::new()),
-            stop_blocks: Mutex::new(HashMap::new()),
-        })
+            Ok(text) => {
+                let events = match parse_cc_hooks(&text) {
+                    Ok(events) => {
+                        tracing::info!(
+                            "[cc-hooks] loaded {} script(s) from {} — {:?}",
+                            events.total_scripts(),
+                            path.display(),
+                            events.script_counts()
+                        );
+                        events
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            "[cc-hooks] failed to parse {} — hooks DISABLED until the file parses (fail-open)",
+                            path.display()
+                        );
+                        // 解析失败：空快照待命，seen_raw 记坏文（同版只 warn 一次；
+                        // 用户改好后内容再变，下次分发自动激活）。
+                        return Arc::new(Self::armed(project_dir, path, Some(text)));
+                    }
+                };
+                Arc::new(Self {
+                    events: RwLock::new(events),
+                    hooks_path: Some(path),
+                    seen_raw: Mutex::new(Some(text)),
+                    project_dir,
+                    seen_sessions: Mutex::new(HashSet::new()),
+                    stop_blocks: Mutex::new(HashMap::new()),
+                })
+            }
+        }
     }
 
     /// 冷启动/坏文件待命桥：空快照 + hooks_path 记账——热更入口

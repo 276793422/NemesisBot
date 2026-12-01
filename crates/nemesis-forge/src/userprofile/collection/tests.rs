@@ -930,6 +930,82 @@ fn collect_dialogue_after_wrapper_is_dialogue_scope() {
     assert_eq!(wrapper[0].content, "对话行");
 }
 
+/// v3 批次 6 双根聚合（D20 回归锁）：树内会话 chat_log（锚 meta + typed
+/// 树）与平面文件同权入采集；同 stem 平面残留剔除（树内是读面真相）；
+/// 树内条目的 scope 分流走虚拟平面路径（锚 meta 恒平面位）。
+#[test]
+fn collect_includes_tree_session_chat_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    // 平面会话（对话组）
+    seed_rows(
+        ws,
+        "plain.jsonl",
+        &[user_row("2026-10-25T10:00:00Z", "对话平面")],
+    );
+    // 树会话：锚 meta（受控 id + 合法类型段，无 project_id = 对话组）
+    let tree_id = "c".repeat(32);
+    seed_meta(
+        ws,
+        "web_tree",
+        &format!(
+            r#"{{"key":"agent:main:session:web_tree","home_agent_id":"{tree_id}","home_type":"chat"}}"#
+        ),
+    );
+    let tree_home = ws.join("agents").join("chat").join(&tree_id).join("home");
+    std::fs::create_dir_all(&tree_home).unwrap();
+    std::fs::write(
+        tree_home.join("chat_log.jsonl"),
+        format!("{}\n", user_row("2026-10-25T10:01:00Z", "对话树内")),
+    )
+    .unwrap();
+
+    let out = collect_dialogue_after(ws, 0).unwrap();
+    let contents: Vec<&str> = out.iter().map(|r| r.content.as_str()).collect();
+    assert_eq!(
+        contents,
+        vec!["对话平面", "对话树内"],
+        "平面 + 树内同权，时间升序"
+    );
+    assert_eq!(out[1].session, "web_tree", "树内条目 stem = 锚文件名");
+
+    // scope 分流（虚拟平面路径）：树会话 meta 带 project_id → 项目 scope
+    // 收、对话 scope 不收。
+    let dir2 = tempfile::tempdir().unwrap();
+    let ws2 = dir2.path();
+    let tree_id2 = "e".repeat(32);
+    seed_meta(
+        ws2,
+        "proj_tree",
+        &format!(r#"{{"home_agent_id":"{tree_id2}","home_type":"chat","project_id":"1"}}"#),
+    );
+    let tree_home2 = ws2.join("agents").join("chat").join(&tree_id2).join("home");
+    std::fs::create_dir_all(&tree_home2).unwrap();
+    std::fs::write(
+        tree_home2.join("chat_log.jsonl"),
+        format!("{}\n", user_row("2026-10-25T11:00:00Z", "项目树内")),
+    )
+    .unwrap();
+    let proj =
+        collect_dialogue_after_scope(ws2, 0, super::super::store::ProfileScope::Project).unwrap();
+    assert_eq!(proj.len(), 1, "树内项目会话进项目流");
+    assert_eq!(proj[0].session, "proj_tree");
+    assert_eq!(proj[0].content, "项目树内");
+    let dialogue =
+        collect_dialogue_after_scope(ws2, 0, super::super::store::ProfileScope::Dialogue).unwrap();
+    assert!(dialogue.is_empty(), "树内项目会话不进对话流");
+
+    // 同 stem 双残留：平面旧文件（定形前残留）被树内条目剔除，不重复采集。
+    seed_rows(
+        ws,
+        "web_tree.jsonl",
+        &[user_row("2026-10-25T09:00:00Z", "对话残留")],
+    );
+    let out = collect_dialogue_after(ws, 0).unwrap();
+    let contents: Vec<&str> = out.iter().map(|r| r.content.as_str()).collect();
+    assert_eq!(contents, vec!["对话平面", "对话树内"], "平面残留剔除");
+}
+
 /// sidecar 路径构造不变量（回归锁 2026-11-25，穷举键形态）：读端一步
 /// `with_extension("meta.json")` 必须与写端 `format!("{safe}.meta.json")`
 /// （chat_log::meta_path）对**所有 sanitize 合法 safe key** 逐字节相等。

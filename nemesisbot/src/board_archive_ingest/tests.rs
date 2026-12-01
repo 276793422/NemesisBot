@@ -1732,6 +1732,44 @@ fn sweep_ingest_copy_failure_orphans_and_keeps_inbox() {
     assert!(inbox.exists(), "无处安置的档案留在收件箱");
 }
 
+/// BUG-20261201-117 回归锁：档案复制失败必须回收半成品安置目录——
+/// copy_dir_recursive 内部 mkdir 先行，失败时 execution/<ts>/ 已创建
+///（可能含部分文件）；sweep 每轮重灌以**新时间戳**目录重试，不清 = 每周期
+/// 一个残缺目录无界累积，最终成功后旧残目录以假执行记录形态永久留在档案
+/// 树（retry_merge_for_issue 扫描时还会逐个报「manifest.json 不可读」刷屏）。
+/// 源数据仍在收件箱（orphan 语义不变，重试从零重建）。旧实现此处残留
+/// 空目录，`read_dir(execution)` 计数 ≥1 必红。
+#[test]
+fn sweep_ingest_copy_failure_removes_partial_target() {
+    let f = fixture("copy-fail-cleanup");
+    let tid = "t-copy-fail-cl";
+    f.store
+        .insert_dispatch(tid, f.issue_id, "node-b", &Actor::agent("node-a"))
+        .unwrap();
+    let inbox = f.deps.workspace.join("inbox").join(tid);
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("manifest.json"), b"{}").unwrap();
+    std::fs::write(inbox.join("landed.json"), b"{}").unwrap();
+    // 刻意不建 files/ —— copy_dir_recursive 建好目标目录后读不到源目录即
+    // 失败（最短确定失败注入，与 orphan 语义测试同款）。
+
+    assert!(ingest_landed(&f.store, tid, &inbox).is_none());
+
+    let issue = f.store.get_issue(f.issue_id).unwrap();
+    let exec = f
+        .project_root
+        .join("records")
+        .join(&issue.number)
+        .join("execution");
+    let left = std::fs::read_dir(&exec).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(
+        left, 0,
+        "复制失败不得残留半成品安置目录（execution/ 下现余 {} 项）",
+        left
+    );
+    assert!(inbox.exists(), "源档案仍留收件箱（orphan 语义不变）");
+}
+
 /// 腿 2：master 收件箱还滞留着该任务的档案 =「在路上」，腿 1 已处理，
 /// 不对 worker 空拉。
 #[tokio::test]
@@ -2126,6 +2164,51 @@ mod w5r2 {
         std::fs::write(&git, b"junk").unwrap();
         let err = replay_pending_merges(&f.deps, pid).unwrap_err();
         assert!(err.contains("人工解 commit 失败"), "{err}");
+    }
+
+    /// BUG-20261201-118 回归锁：resume 人工解 commit 失败必须**保持冻结**
+    /// ——旧顺序「先清冻结再 commit」在 commit 失败时留下「已解冻 + 队列
+    /// 未回放」搁浅态：下次 resume 走「未冻结」早退分支报「无需补合并」，
+    /// pending_merges 永久搁浅（worker 交付不合入且人工被误导）。修复后
+    /// commit 先行，失败 = 冻结原样保留，重试 resume 完整重走。旧实现
+    /// （先解冻）此处 conflict_frozen=false 必红。
+    #[test]
+    fn w5_resume_manual_commit_fail_keeps_frozen() {
+        let f = fixture("w5b-resume-frozen");
+        let pid = f.store.get_issue(f.issue_id).unwrap().project_id.unwrap();
+        f.store.set_project_conflict_frozen(pid, true).unwrap();
+        let dir = f.deps.workspace.join("placed-w5b-rf");
+        std::fs::create_dir_all(&dir).unwrap();
+        f.store
+            .append_pending_merge(
+                pid,
+                nemesis_board::models::PendingMerge {
+                    task_id: "t-w5b-rf".into(),
+                    issue_id: f.issue_id,
+                    placement_dir: dir.display().to_string(),
+                    reason: "conflict_freeze".into(),
+                    parked_at_ms: 0,
+                },
+            )
+            .unwrap();
+        // .git 目录换成普通文件 → ensure_repo/commit 链路必炸
+        //（w5_resume_manual_commit_fail_reports_err 同款注入）。
+        let git = f.project_root.join(".git");
+        std::fs::remove_dir_all(&git).unwrap();
+        std::fs::write(&git, b"junk").unwrap();
+
+        assert!(replay_pending_merges(&f.deps, pid).is_err());
+
+        let project = f.store.get_project(pid).unwrap();
+        assert!(
+            project.conflict_frozen,
+            "commit 失败必须保持冻结（旧实现先解冻 = 队列搁浅态）"
+        );
+        assert_eq!(
+            project.pending_merges.len(),
+            1,
+            "冻结保持时队列必须原样保留（未 pop）"
+        );
     }
 }
 

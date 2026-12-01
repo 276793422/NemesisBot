@@ -46,6 +46,10 @@ pub enum ModelAction {
         /// Omit = auto（codex lane 流式、anthropic/openai 兼容 lane 非流式）。
         #[arg(long)]
         stream: Option<String>,
+        /// Per-model vision pin: yes | no（别名 true/false）。钉死图像输入
+        /// 能力；Omit = 走解析链（探针 > 名字关键词 > 默认放行）。
+        #[arg(long)]
+        vision: Option<String>,
         /// Set as default model
         #[arg(long, default_value_t = false)]
         default: bool,
@@ -96,6 +100,14 @@ pub enum ModelAction {
         name: String,
         /// One of: auto | yes | no（别名 true/false）
         stream: String,
+    },
+    /// per-model vision 钉死键（BUG-20261201-139 入口补齐）：yes/no（别名
+    /// true/false）钉死图像输入能力；auto 或空串清除回解析链（探针 > 名字
+    /// 关键词 > 默认放行）。每轮 config mtime 重读——下一轮即生效，无需重启。
+    SetVision {
+        name: String,
+        /// One of: auto | yes | no（别名 true/false）
+        vision: String,
     },
     /// per-model 绝对压缩点（compact_context_tokens）：设 N =
     /// 上下文到 N token 即压缩（不乘比例，解决「1M 模型但 200K 压一次」）；
@@ -216,6 +228,7 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
             protocol,
             role,
             stream,
+            vision,
             default,
         } => {
             if !cfg_path.exists() {
@@ -335,6 +348,19 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
                         )
                     })?;
                 entry["stream"] = serde_json::Value::String(normalized);
+            }
+            // vision 钉死键（BUG-20261201-139 入口补齐）：归一走单一真相源
+            // normalize_vision_pin_write（与 web update_field / CLI set-vision /
+            // 读取侧 parse_vision_pin 同源），非法值 loud 报错；不传 flag 不写键
+            // = 走解析链（探针 > 名字 > 默认放行）。每轮 config 重读，下一轮生效。
+            if let Some(v) = &vision {
+                let pin =
+                    nemesis_types::capability::normalize_vision_pin_write(&serde_json::json!(v))
+                        .map_err(|e| anyhow::anyhow!("Invalid --vision value '{}'. {}", v, e))?;
+                if let Some(p) = pin {
+                    entry["vision"] = serde_json::Value::String(p);
+                }
+                // Ok(None)（auto/空串显式传入）与缺省同形：不写键走解析链。
             }
             // 集群专业职能框架：图像协议条目唯一消费点 = generate_image 工具
             // （经 tools.image_gen / 唯一 images-openai 条目解析），不能坐上
@@ -1072,6 +1098,46 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
                 };
                 println!(
                     "✓ {} → stream={} (构造期消费：默认模型需重新设默认或重启生效)",
+                    name, shown
+                );
+            } else {
+                anyhow::bail!("Model not found: {}", name);
+            }
+        }
+        ModelAction::SetVision { name, vision } => {
+            if name.trim().is_empty() {
+                anyhow::bail!("模型名不能为空");
+            }
+            if !cfg_path.exists() {
+                anyhow::bail!("Configuration not found.");
+            }
+            // 归一走统一定义 normalize_vision_pin_write（与 model add --vision /
+            // web update_field / 读取侧 parse_vision_pin 同源值集）：auto/空串
+            // 清除（移键落盘——与 update_field Null 哨兵口径一致），yes/no
+            // （别名 true/false）归一规范形写盘，未知值 loud 拒绝——flag 是
+            // 用户当次意志，不静默纠偏。每轮 config mtime 重读，下一轮生效。
+            let pin =
+                nemesis_types::capability::normalize_vision_pin_write(&serde_json::json!(vision))
+                    .map_err(|e| anyhow::anyhow!("Invalid vision value '{}'. {}", vision, e))?;
+            let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
+            let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
+            let updated = update_model_entry(&mut cfg, &name, |e| {
+                match pin.clone() {
+                    Some(p) => e["vision"] = serde_json::Value::String(p),
+                    None => {
+                        // 清除 = 移键（写 Null 会留 `"key": null` 字节垃圾）。
+                        if let Some(obj) = e.as_object_mut() {
+                            obj.remove("vision");
+                        }
+                    }
+                }
+            });
+            if updated {
+                // 统一原子写入。
+                write_config_atomic(&cfg_path, &cfg)?;
+                let shown = pin.unwrap_or_else(|| "auto(清除)".to_string());
+                println!(
+                    "✓ {} → vision={} (每轮 config 重读，下一轮生效)",
                     name, shown
                 );
             } else {

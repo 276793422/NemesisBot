@@ -573,11 +573,11 @@ impl Forge {
         // ① 证据扫描：session_logs 确定性形状匹配 → 候选台账 ingest
         // （失败只 warn——包继续用既有候选，扫描是增量不是关键路径）。
         // 路径单一真相源 nemesis-path（2026-11-24 修复：此前指 logs/ 顶层
-        // ——会话日志在 logs/session_logs/ 子目录，生产扫描恒空）。
+        // ——会话日志在 logs/session_logs/ 子目录，生产扫描恒空）；v3 批次 6
+        // 双根聚合（D20）：入参改传 workspace，扫描器内部平面 + 树内
+        // （锚驱动枚举）同权取证。
         let store = crate::session_evidence::CandidateStore::from_forge_dir(&self.forge_dir);
-        let drafts = crate::session_evidence::scan_workspace_logs(
-            &nemesis_path::resolve_session_logs_dir_in_workspace(&self.workspace),
-        );
+        let drafts = crate::session_evidence::scan_workspace_logs(&self.workspace);
         match store.ingest(drafts) {
             Ok(n) if n > 0 => {
                 tracing::info!(
@@ -786,7 +786,14 @@ impl Forge {
         }
 
         if let Some(ref reflector) = self.reflector {
-            let removed = reflector.cleanup_reports(max_age as u64);
+            // BUG-20261201-128：清扫臂换装 spawn_blocking——reflector 内部
+            // 删除换 fsutil 韧性重试后，退避 sleep 不得占用 async worker
+            // （BUG-20261106-024 同款纪律）；join 失败按 0 删除诚实回落。
+            let reflector = reflector.clone();
+            let removed =
+                tokio::task::spawn_blocking(move || reflector.cleanup_reports(max_age as u64))
+                    .await
+                    .unwrap_or(0);
             if removed > 0 {
                 tracing::info!(removed, "[Forge] cleaned up old reports");
             }

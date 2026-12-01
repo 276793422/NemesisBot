@@ -867,3 +867,58 @@ async fn write_file_into_log_tree_denied_end_to_end() {
     assert!(!target.exists(), "审计面文件不得被创建");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// 第十二轮横扫（2026-11-27）：悬空中段目录链接——守卫放行是安全不变量
+/// （归一落界内），放行的安全前提 = 实际 IO 跟随断链必然 ENOENT 诚实
+/// 失败，不可能借道在界外落盘。守卫通过 + 实写失败 + 界外零产物三断言
+/// 同钉。活链接中段臂：解析穿透 → 界外拒绝（extra_root_symlink_escape_
+/// denied 的中段变体）。
+#[cfg(unix)]
+#[test]
+fn boundary_dangling_middle_symlink_guard_passes_io_honest_fails() {
+    use std::os::unix::fs::symlink;
+    let root = temp_dir("mid_dang");
+    let outside = temp_dir("mid_dang_out");
+    let dangling_target = outside.join("never_created");
+    let link = root.join("dangling_mid");
+    symlink(&dangling_target, &link).unwrap();
+    let probe = link.join("file.txt");
+    // 守卫放行（归一 = 界内 + 词法尾巴）。
+    assert!(
+        validate_workspace_path(
+            &ps(&probe),
+            &boundary(&root, true),
+            FenceOpFamily::WriteDelete
+        )
+        .is_ok()
+    );
+    // 放行的安全前提：实写跟随断链失败，界外零产物。
+    assert!(
+        std::fs::write(&probe, b"x").is_err(),
+        "断链下创建必须 ENOENT"
+    );
+    assert!(!dangling_target.exists(), "界外零产物");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[cfg(unix)]
+#[test]
+fn boundary_live_middle_symlink_resolves_outside_denied() {
+    use std::os::unix::fs::symlink;
+    let root = temp_dir("mid_live");
+    let outside = temp_dir("mid_live_out");
+    std::fs::create_dir_all(&outside).unwrap();
+    let link = root.join("live_mid");
+    symlink(&outside, &link).unwrap();
+    let probe = link.join("x.txt");
+    let err = validate_workspace_path(
+        &ps(&probe),
+        &boundary(&root, true),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap_err();
+    assert!(err.contains("access denied"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&outside);
+}

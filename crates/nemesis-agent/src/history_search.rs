@@ -426,74 +426,40 @@ impl AppendGuard {
     }
 }
 
-/// Full/lazy (re)index of `session_logs/*.jsonl`. mtime-incremental: files
-/// whose mtime matches the recorded value are skipped. Returns the number of
-/// rows indexed this call (0 = everything fresh).
+/// Full/lazy (re)index of `session_logs/*.jsonl` + v3 树内 chat_log（批次 1
+/// (g) 双根聚合）。mtime-incremental: files whose mtime matches the recorded
+/// value are skipped. Returns the number of rows indexed this call (0 =
+/// everything fresh).
 pub fn reindex_session_logs() -> usize {
     let dir = default_path_manager().sessions_log_dir();
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return 0;
-    };
     let mut rows = 0usize;
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for ent in rd.flatten() {
-        let path = ent.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            continue;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            // Skip our own index db / meta files by extension filter above.
+            seen.insert(stem.to_string());
+            let (did_index, skipped_fresh) = index_one_jsonl(&path, stem);
+            if !skipped_fresh && did_index {
+                rows += 1;
+            }
         }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        // Skip our own index db / meta files by extension filter above.
-        let Ok(meta) = ent.metadata() else {
-            continue;
-        };
-        let Ok(mtime) = meta.modified() else {
-            continue;
-        };
-        seen.insert(stem.to_string());
-        let mut did_index = false;
-        let mut skipped_fresh = false;
-        with_conn(|conn, indexed| {
-            if indexed.get(stem) == Some(&mtime) {
-                skipped_fresh = true;
-                return;
-            }
-            // Re-indexing a changed file: clear its rows first.
-            // BUG-20261115-029 横向加固：清旧行失败 = 库写锁被外部持有
-            // （另一进程并开同库且锁未被 busy_timeout 窗口消化）。此时
-            // 继续 INSERT 会在未清空的旧行上叠加重复行（DELETE-first
-            // 契约破坏）——诚实让位：本文件本轮不索引、不登记 mtime，
-            // 消费方下一次查询的 reindex 在锁释放后整文件重建。
-            if conn
-                .execute(
-                    "DELETE FROM history_fts WHERE session_key = ?1",
-                    rusqlite::params![stem],
-                )
-                .is_err()
-            {
-                return;
-            }
-            if let Ok(file) = std::fs::File::open(&path) {
-                for (seq, line) in std::io::BufReader::new(file)
-                    .lines()
-                    .map_while(Result::ok)
-                    .enumerate()
-                {
-                    // BUG-20261115-029 横向加固：插行失败（BUSY 残余/
-                    // 磁盘满等瞬态）不登记 mtime——登记会让后续 reindex
-                    // 恒跳过本文件，半索引尾部缺口持久到 mtime 再变；
-                    // 不登记则下轮 DELETE-first 整文件重建自愈（幂等）。
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
-                        && insert_row(conn, stem, seq, &v).is_err()
-                    {
-                        return;
-                    }
-                }
-            }
-            indexed.insert(stem.to_string(), mtime);
-            did_index = true;
-        });
+    }
+
+    // v3 双根聚合（批次 1 (g)）：树内会话 chat_log（`agents/{类型}/{id}/
+    // home/chat_log.jsonl`）与平面文件同权入索引——树内文件名固定，stem
+    // 从 meta 侧车文件名取（DB session_key 列同源消毒键）。树内后扫：同
+    // stem 双残留（定形后平面旧文件仍在）时 DELETE-first 让树内行覆盖平面
+    // 旧行——树内是读面真相（first_existing 树内优先），索引面同口径。
+    for (path, stem) in tree_chat_log_targets() {
+        seen.insert(stem.clone());
+        let (did_index, skipped_fresh) = index_one_jsonl(&path, &stem);
         if !skipped_fresh && did_index {
             rows += 1;
         }
@@ -528,6 +494,71 @@ pub fn reindex_session_logs() -> usize {
         indexed.retain(|k, _| seen.contains(k));
     });
     rows
+}
+
+/// 单文件 mtime 增量索引内核（平面/树内共用，批次 1 (g) 提取）。
+/// 返回 (did_index, skipped_fresh)——语义与原 reindex 循环体逐行一致。
+fn index_one_jsonl(path: &std::path::Path, stem: &str) -> (bool, bool) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (false, false);
+    };
+    let Ok(mtime) = meta.modified() else {
+        return (false, false);
+    };
+    let mut did_index = false;
+    let mut skipped_fresh = false;
+    with_conn(|conn, indexed| {
+        if indexed.get(stem) == Some(&mtime) {
+            skipped_fresh = true;
+            return;
+        }
+        // Re-indexing a changed file: clear its rows first.
+        // BUG-20261115-029 横向加固：清旧行失败 = 库写锁被外部持有
+        // （另一进程并开同库且锁未被 busy_timeout 窗口消化）。此时
+        // 继续 INSERT 会在未清空的旧行上叠加重复行（DELETE-first
+        // 契约破坏）——诚实让位：本文件本轮不索引、不登记 mtime，
+        // 消费方下一次查询的 reindex 在锁释放后整文件重建。
+        if conn
+            .execute(
+                "DELETE FROM history_fts WHERE session_key = ?1",
+                rusqlite::params![stem],
+            )
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(file) = std::fs::File::open(path) {
+            for (seq, line) in std::io::BufReader::new(file)
+                .lines()
+                .map_while(Result::ok)
+                .enumerate()
+            {
+                // BUG-20261115-029 横向加固：插行失败（BUSY 残余/
+                // 磁盘满等瞬态）不登记 mtime——登记会让后续 reindex
+                // 恒跳过本文件，半索引尾部缺口持久到 mtime 再变；
+                // 不登记则下轮 DELETE-first 整文件重建自愈（幂等）。
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
+                    && insert_row(conn, stem, seq, &v).is_err()
+                {
+                    return;
+                }
+            }
+        }
+        indexed.insert(stem.to_string(), mtime);
+        did_index = true;
+    });
+    (did_index, skipped_fresh)
+}
+
+/// v3 树内会话 chat_log 目标清单（批次 1 (g)）：`(jsonl 路径, 索引 stem)`。
+/// 枚举逻辑真相源上移（v3 批次 6）＝
+/// [`nemesis_path::anchored_tree_chat_logs_in_workspace`]（画像采集/forge
+/// 学习证据同源消费）；本函数只是进程单例 home 的薄包装（检索索引读侧
+/// 走全局 home，无 workspace 参数）。stem 语义不变：`{safe}.meta.json`
+/// 文件名 = [`stem_of`] 同源消毒键（DB session_key 列同值）。
+fn tree_chat_log_targets() -> Vec<(PathBuf, String)> {
+    let pm = default_path_manager();
+    nemesis_path::anchored_tree_chat_logs_in_workspace(&pm.workspace())
 }
 
 fn insert_row(
@@ -771,8 +802,8 @@ fn search_fts(query: &str, limit: usize) -> Option<Vec<HistoryHit>> {
     .flatten()
 }
 
-/// Degraded path: scan `session_logs/*.jsonl` directly (no index). Same
-/// answers, slower — the DB failing must not break the tool.
+/// Degraded path: scan `session_logs/*.jsonl` + v3 树内 chat_log directly
+/// (no index). Same answers, slower — the DB failing must not break the tool.
 fn search_linear(query: &str, limit: usize) -> Vec<HistoryHit> {
     let dir = default_path_manager().sessions_log_dir();
     let mut hits = Vec::new();
@@ -783,17 +814,34 @@ fn search_linear(query: &str, limit: usize) -> Vec<HistoryHit> {
     if ql.is_empty() {
         return hits;
     }
-    // 确定性迭代序：limit 截断让返回的命中子集依赖遍历序，
-    // 而 read_dir 顺序是平台实现细节（NTFS 字典序 vs ext4 哈希序）。先按
-    // mtime 降序 + 文件名升序 tiebreak 排序（最新会话优先），同一数据
-    // 跨平台同一结果。
-    let files = jsonl_files_latest_first(rd);
-    for path in &files {
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
+    // 确定性迭代序：limit 截断让返回的命中子集依赖遍历序，而 read_dir 顺
+    // 序是平台实现细节（NTFS 字典序 vs ext4 哈希序）。统一为
+    // (mtime, path, stem) 后按 mtime 降序 + stem 升序 tiebreak 排序（最新
+    // 会话优先），同一数据跨平台同一结果。
+    // v3 双根聚合（批次 1 (g)）：树内目标并入清单；同 stem 双残留（定形后
+    // 平面旧文件仍在）时平面条目剔除——树内是读面真相（first_existing 树内
+    // 优先），检索面同口径。
+    let tree = tree_chat_log_targets();
+    let tree_stems: std::collections::HashSet<&str> =
+        tree.iter().map(|(_, s)| s.as_str()).collect();
+    let mut entries: Vec<(std::time::SystemTime, PathBuf, String)> = jsonl_files_latest_first(rd)
+        .into_iter()
+        .filter_map(|p| {
+            let stem = p.file_stem()?.to_str()?.to_string();
+            if tree_stems.contains(stem.as_str()) {
+                return None;
+            }
+            let mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+            Some((mtime, p, stem))
+        })
+        .collect();
+    for (p, s) in &tree {
+        if let Ok(mtime) = std::fs::metadata(p).and_then(|m| m.modified()) {
+            entries.push((mtime, p.clone(), s.clone()));
+        }
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+    for (_, path, stem) in &entries {
         let Ok(file) = std::fs::File::open(path) else {
             continue;
         };

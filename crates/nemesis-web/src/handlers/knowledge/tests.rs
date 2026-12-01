@@ -111,10 +111,12 @@ fn resolve_scope_agent_arm() {
     let ctx = make_ctx(dir.path());
     let (scope, path) = resolve_scope(&ctx, Some("agents:alpha:session:s1")).unwrap();
     assert_eq!(scope, "agent");
+    // 实体段布局（2026-11-30 收口）：agents/agent/<id>/home/config。
     assert_eq!(
         path,
         dir.path()
             .join("agents")
+            .join("agent")
             .join("alpha")
             .join("home")
             .join("config")
