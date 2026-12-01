@@ -207,6 +207,53 @@ fn test_revoke_key_by_public_key_not_found() {
     assert!(store.revoke_key_by_public_key("nonexistent").is_err());
 }
 
+/// BUG-20261202-016 回归锁：hex64 公钥信任库查找/入库的大小写归一。
+/// 验签侧（`from_str_radix`）大小写不敏感而查库侧原样精确匹配的不对称，
+/// 让：①大写形态 trust 的密钥永远匹配不上小写形态的 sig 公钥（Verified
+/// 徽标永不命中）；②库内小写吊销条目可被 sig 内 public_key 大写改写绕过
+/// （Revoked→拒收 变 Community→收录，改写不动签名、验签照过）；
+/// ③trust-revoke 按大写形态查钥假阴性。canonical 归一后三面同堵。
+#[test]
+fn test_trust_store_hex64_case_insensitive_lookup() {
+    let pair = generate_key_pair().expect("keygen");
+    let lower = pair.public_key; // keygen 输出小写 hex64
+    let upper = lower.to_ascii_uppercase();
+    assert_ne!(lower, upper);
+
+    // ① 小写入库（keygen/trust 常态）+ 大写查找/吊销/get_key 全命中。
+    let ts = TrustStore::in_memory();
+    ts.add_key(&lower, "author", TrustLevel::Verified);
+    assert!(ts.is_trusted(&upper).1, "大写形态查找必须命中小写条目");
+    assert_eq!(ts.trust_level(&upper), TrustLevel::Verified);
+    assert!(
+        ts.get_key(&upper).is_some(),
+        "get_key 同族归一（吊销解析面）"
+    );
+    assert!(
+        ts.revoke_key_by_public_key(&upper).is_ok(),
+        "大写形态吊销必须命中小写条目"
+    );
+    assert_eq!(ts.trust_level(&lower), TrustLevel::Revoked);
+
+    // ② 大写入库（手工输入 trust）+ 小写查找命中；入库即 canonical 形态。
+    let ts = TrustStore::in_memory();
+    ts.add_key(&upper, "author", TrustLevel::Verified);
+    assert!(ts.is_trusted(&lower).1, "大写入库必须被小写形态命中");
+    assert_eq!(
+        ts.get_key(&lower).expect("命中").public_key,
+        lower,
+        "hex64 入库即 canonical 小写形态（trust-list/fingerprint 一致性）"
+    );
+
+    // ③ 非 hex64 键（skills base64 生态 / 测试杂形）不归一——原样精确
+    // 匹配保持不变（base64 大小写敏感，折叠会错并不同钥）。
+    let ts = TrustStore::in_memory();
+    ts.add_key("AbCdEf", "legacy", TrustLevel::Verified);
+    assert!(ts.is_trusted("AbCdEf").1);
+    assert!(!ts.is_trusted("abcdef").1, "非 hex64 键不得大小写折叠");
+    assert!(!ts.is_trusted(" AbCdEf ").1, "非 hex64 键不得 trim 归一");
+}
+
 #[test]
 fn test_get_key_by_name() {
     let store = TrustStore::in_memory();

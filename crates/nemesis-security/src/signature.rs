@@ -65,7 +65,8 @@ impl std::fmt::Display for TrustLevel {
 /// A trusted public key entry persisted in the trust store.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrustedKey {
-    /// Base64-encoded Ed25519 public key.
+    /// 公钥字符串（skills 生态 base64；connector/plugin 生态 hex64；hex64
+    /// 键入库即 canonical 小写形态——见 [`canonical_key`]，BUG-20261202-016）。
     pub public_key: String,
     /// Signer name / identifier.
     pub name: String,
@@ -86,6 +87,50 @@ pub struct TrustedKey {
 struct TrustStoreFile {
     version: i32,
     keys: Vec<TrustedKey>,
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261202-016：hex64 公钥 canonical 形态（信任库查找/入库归一）
+// ---------------------------------------------------------------------------
+
+/// hex64 公钥归一（trim + 小写）——信任库的规范键形态。
+///
+/// hex64 密钥的正形**大小写等价**：验签侧 `hex_decode_32`（`from_str_radix`）
+/// 大小写不敏感，同一把钥的 `AB..` 与 `ab..` 密码学同钥。信任库若按原样
+/// 字符串精确匹配，两形态互不相识：大写形态 trust 的密钥永远匹配不上小写
+/// 形态的 sig 公钥（Verified 徽标永不命中）；库内小写吊销条目可被 sig 里
+/// public_key 大写改写绕过（Revoked→拒收 变 Community→收录，改写不动签名
+/// 字节、验签照过）；trust-revoke 按大写形态查钥假阴性。非 hex64 键
+/// （skills base64 生态 / 测试杂形）原样保留——base64 本身大小写敏感，
+/// 不存在 hex 形态的等价改写，折叠反而会错并不同钥。
+fn canonical_key(public_key: &str) -> String {
+    let t = public_key.trim();
+    if t.len() == 64 && t.is_ascii() && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        t.to_ascii_lowercase()
+    } else {
+        public_key.to_string()
+    }
+}
+
+/// 按 canonical 形态查条目：先精确命中（canonical 键入库后的主路径），
+/// miss 后按归一形态兜底比对——存量库里的非规范条目免迁移即命中。
+fn get_by_key_locked(keys: &HashMap<String, TrustedKey>, public_key: &str) -> Option<TrustedKey> {
+    let want = canonical_key(public_key);
+    keys.get(&want)
+        .or_else(|| keys.values().find(|k| canonical_key(&k.public_key) == want))
+        .cloned()
+}
+
+/// 按 canonical 形态解析出库内**原样键**（写面用：remove/revoke 按库内
+/// 存储键操作；解析次序与 [`get_by_key_locked`] 一致，精确命中优先）。
+fn resolve_key_locked(keys: &HashMap<String, TrustedKey>, public_key: &str) -> Option<String> {
+    let want = canonical_key(public_key);
+    if keys.contains_key(&want) {
+        return Some(want);
+    }
+    keys.values()
+        .find(|k| canonical_key(&k.public_key) == want)
+        .map(|k| k.public_key.clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -141,15 +186,18 @@ impl TrustStore {
         // 再改，否则基线陈旧（其他进程已 remove）时全量 save 把已删条目
         // 复活回盘。
         self.refresh();
-        let fingerprint = compute_fingerprint(public_key);
+        // BUG-20261202-016：hex64 密钥入库即归一（canonical 形态），后续
+        // 查找面按同一规范比对——大小写两形态不再各立条目/互相看不见。
+        let public_key = canonical_key(public_key);
+        let fingerprint = compute_fingerprint(&public_key);
         let entry = TrustedKey {
-            public_key: public_key.to_string(),
+            public_key: public_key.clone(),
             name: name.to_string(),
             level,
             added_at: chrono::Local::now().to_rfc3339(),
             fingerprint,
         };
-        self.keys.write().insert(public_key.to_string(), entry);
+        self.keys.write().insert(public_key.clone(), entry);
         // 信任库持久化失败不能静默吞掉：内存态信任与盘上真相分叉，重启后
         // 该公钥退回不受信（签名验签面判定翻转）——loud 留痕。
         if let Err(e) = self.save() {
@@ -194,7 +242,12 @@ impl TrustStore {
         // 同 add_key：先 refresh 同步盘上真相再改（BUG-20261114-033）。
         self.refresh();
         let mut keys = self.keys.write();
-        let removed = keys.remove(public_key).is_some();
+        // BUG-20261202-016：按 canonical 形态解析（hex64 大小写/trim 归一
+        // + 存量非规范条目兜底），再按库内原样键移除。
+        let removed = match resolve_key_locked(&keys, public_key) {
+            Some(stored) => keys.remove(&stored).is_some(),
+            None => false,
+        };
         drop(keys);
         // 信任库持久化失败不能静默吞掉（重启后移除项复现）——loud 留痕。
         if removed && let Err(e) = self.save() {
@@ -211,9 +264,10 @@ impl TrustStore {
     /// Returns `(trust_level, true)` if trusted, or `(TrustLevel::Unknown, false)` otherwise.
     pub fn is_trusted(&self, public_key: &str) -> (TrustLevel, bool) {
         self.refresh();
-        self.keys
-            .read()
-            .get(public_key)
+        // BUG-20261202-016：canonical 形态查找——验签侧大小写不敏感
+        // （from_str_radix），查库侧必须同规范，否则大写改写可绕吊销、
+        // 大写形态入库的信任条目永不命中。
+        get_by_key_locked(&self.keys.read(), public_key)
             .map(|k| {
                 if k.level == TrustLevel::Revoked {
                     (TrustLevel::Revoked, false)
@@ -227,9 +281,8 @@ impl TrustStore {
     /// Get trust level for a key.
     pub fn trust_level(&self, public_key: &str) -> TrustLevel {
         self.refresh();
-        self.keys
-            .read()
-            .get(public_key)
+        // BUG-20261202-016：同 is_trusted 的 canonical 查找。
+        get_by_key_locked(&self.keys.read(), public_key)
             .map(|k| k.level)
             .unwrap_or(TrustLevel::Unknown)
     }
@@ -276,17 +329,25 @@ impl TrustStore {
         // 同 add_key：先 refresh 同步盘上真相再改（BUG-20261114-033）。
         self.refresh();
         let mut keys = self.keys.write();
-        if let Some(entry) = keys.get_mut(public_key) {
+        // BUG-20261202-016：canonical 解析后按库内原样键吊销（同
+        // remove_key_by_public_key）。
+        let mut revoked = false;
+        if let Some(stored) = resolve_key_locked(&keys, public_key)
+            && let Some(entry) = keys.get_mut(&stored)
+        {
             entry.level = TrustLevel::Revoked;
-            drop(keys);
-            // 同 revoke_key：吊销持久化失败 loud 留痕（重启后吊销失效=
-            // 已撤密钥复信），对齐 add/remove 的文档化不变量。
-            if let Err(e) = self.save() {
-                tracing::error!(
-                    error = %e,
-                    "[TrustStore] 信任库持久化失败：{public_key} 的吊销未落盘（重启后吊销失效）"
-                );
-            }
+            revoked = true;
+        }
+        drop(keys);
+        // 同 revoke_key：吊销持久化失败 loud 留痕（重启后吊销失效=
+        // 已撤密钥复信），对齐 add/remove 的文档化不变量。
+        if revoked && let Err(e) = self.save() {
+            tracing::error!(
+                error = %e,
+                "[TrustStore] 信任库持久化失败：{public_key} 的吊销未落盘（重启后吊销失效）"
+            );
+        }
+        if revoked {
             return Ok(());
         }
         Err("key not found".to_string())
@@ -294,7 +355,9 @@ impl TrustStore {
 
     /// Get a key by its base64-encoded public key string.
     pub fn get_key(&self, public_key: &str) -> Option<TrustedKey> {
-        self.keys.read().get(public_key).cloned()
+        // BUG-20261202-016：canonical 形态查找（trust-revoke --key 解析面
+        // 经此查库，大写形态不得假阴性）。
+        get_by_key_locked(&self.keys.read(), public_key)
     }
 
     /// Get all keys matching a signer name, sorted deterministically by

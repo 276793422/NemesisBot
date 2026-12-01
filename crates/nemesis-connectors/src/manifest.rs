@@ -575,6 +575,19 @@ fn validate(raw: ConnectorManifestRaw) -> Result<ValidatedConnector, String> {
                     meta.id, op.id
                 )
             })?;
+            // 前导 `/` 闸（BUG-20261202-017）：消费方 URL 构造是
+            // `format!("{base}{path}")` 纯拼接（connector_tools run_http，
+            // base 侧 trim_end_matches('/') 保单斜杠接缝）——非 `/` 开头的
+            // path 装得进清单但每次调用把尾段粘连进 base 末段（`…/v1` +
+            // `orders/…` = `…/v1orders/…`），运行期 404 报错离根因远（清
+            // 单写错 vs 端点不存在无法分辨）。「装得进去 ≠ 校验得住」同
+            // 族口径（BUG-20261118-158 占位符白名单同闸先例）。
+            if !h.path.starts_with('/') {
+                return Err(format!(
+                    "connector `{}` op `{}`: http path 必须以前导 `/` 开头（与 base 拼接的接缝约定，如 `/orders/{{id}}`），实际 `{}`",
+                    meta.id, op.id, h.path
+                ));
+            }
             // 声明白名单（BUG-20261118-158）：与 script 绑定同闸——占位符
             // 必须被 args_schema.properties 声明。此前只有 script 接了这道
             // 闸（模块头自述「http path / script command 占位符语法 + 白名
