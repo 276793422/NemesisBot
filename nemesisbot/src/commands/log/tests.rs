@@ -249,7 +249,10 @@ fn test_cmd_general_level_invalid() {
     let tmp = TempDir::new().unwrap();
     let cfg = make_config(&tmp);
 
-    cmd_general_level(&cfg, "INVALID").unwrap();
+    // BUG-20261201-155：非法级别必须诚实失败（Err = CLI 退码 1，与
+    // cmd_llm_type/cmd_llm_config 同族口径），不得 print+Ok(()) 退码 0。
+    let err = cmd_general_level(&cfg, "INVALID").unwrap_err();
+    assert!(err.to_string().contains("Invalid level"), "{err}");
 
     // Level should remain unchanged
     let data: serde_json::Value =
@@ -763,7 +766,9 @@ mod run_arm {
             .expect("general level ok");
             assert_eq!(read_cfg(&home)["logging"]["general"]["level"], "DEBUG");
 
-            run(
+            // BUG-20261201-155：非法 level → Err（CLI 退码 1，诚实失败，
+            // 不再 print+Ok 假成功），且不写盘（level 保持前一步 DEBUG）。
+            let err = run(
                 LogAction::General {
                     action: GeneralAction::Level {
                         level: "NOPE".into(),
@@ -771,7 +776,9 @@ mod run_arm {
                 },
                 false,
             )
-            .expect("非法 level → 打印错误 + Ok（不写盘）");
+            .expect_err("非法 level → Err（退码 1）");
+            assert!(err.to_string().contains("Invalid level"), "{err}");
+            assert_eq!(read_cfg(&home)["logging"]["general"]["level"], "DEBUG");
 
             run(
                 LogAction::General {
@@ -838,13 +845,17 @@ mod run_arm {
             .expect("顶层 SetLevel → general level");
             assert_eq!(read_cfg(&home)["logging"]["general"]["level"], "WARN");
 
-            run(
+            // BUG-20261201-155：顶层 SetLevel 非法 → Err（CLI 退码 1，
+            // 诚实失败不再 Ok-noop），且不写盘（level 保持 WARN）。
+            let err = run(
                 LogAction::SetLevel {
                     level: "BAD".into(),
                 },
                 false,
             )
-            .expect("顶层 SetLevel 非法 → Ok-noop");
+            .expect_err("顶层 SetLevel 非法 → Err（退码 1）");
+            assert!(err.to_string().contains("Invalid level"), "{err}");
+            assert_eq!(read_cfg(&home)["logging"]["general"]["level"], "WARN");
         });
     }
 

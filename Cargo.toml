@@ -191,6 +191,10 @@ tar = "0.4"
 # tar 之外唯一 gzip 消费点（版本随 workspace 集中管理）。
 flate2 = "1"
 
+# Home-dir 定位（全 workspace 统一单一真相源；消费点全部是 dirs::home_dir()，
+# 5→6 该 API 无变化——历史上 5/6 major 分裂共存拉了两套 dirs-sys 进二进制）
+dirs = "6"
+
 # Crypto
 # oid feature：cms builder 要求 Digest 的 AssociatedOid（S0-6 坑位 5b）
 sha2 = { version = "0.10", features = ["oid"] }

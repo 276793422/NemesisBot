@@ -10,13 +10,16 @@ import { uuidv4 } from '../lib/uuid'
 
 // Lazy reference to sendRaw — set by useWebSocket during initialization
 // to avoid circular dependency.
-let _sendRaw: ((msg: object) => void) | null = null
+// BUG-20261201-156：返回 boolean——true = 已即时发出（OPEN socket），
+// false = 断线窗口已入队（重连 flush 后送达）。pending 据此打 queued 标记，
+// 断线清账时幸免（自动路径）。
+let _sendRaw: ((msg: object) => boolean) | null = null
 
 /**
  * Called by useWebSocket to provide the sendRaw function.
  * Breaks the circular dependency: useWSAPI doesn't import useWebSocket.
  */
-export function initWSAPI(sendRaw: (msg: object) => void) {
+export function initWSAPI(sendRaw: (msg: object) => boolean) {
   _sendRaw = sendRaw
 }
 
@@ -43,15 +46,16 @@ export function useWSAPI() {
           }, effectiveTimeout)
         : null
 
-      registerPendingRequest(reqId, resolve, reject, timer)
-
-      _sendRaw({
+      // 先发后登记（JS 单线程，同步序列内 onmessage 不会插队）：sent=false
+      // = 消息已入队（断线窗口）→ pending 打 queued 标记，断线清账幸免。
+      const sent = _sendRaw({
         type: 'request',
         module,
         cmd,
         reqId,
         data: data ?? {},
       })
+      registerPendingRequest(reqId, resolve, reject, timer, !sent)
     })
   }
 

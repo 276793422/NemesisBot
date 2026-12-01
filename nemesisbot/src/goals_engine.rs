@@ -445,6 +445,22 @@ impl GoalsEngine {
         match verdict {
             nemesis_goals::EvalVerdict::Done => {
                 self.record_eval(entry, "done", None, model_label, started, raw);
+                // estop 途中急停：在不可逆落账之前拦截——丢弃本轮 DONE 且
+                // 不动注册表（goal 保持 Active）。done 是终态（转移表无出
+                // 边，重启=新建），estop 窗口内一次 DONE 判定落账 = 永久关
+                // 闭 goal，违背模块头「estop 冻结期 goal 状态不动」；评估
+                // LLM 链路（chore_completion_ex）无 estop 闸，窗口（秒~分
+                // 钟级，含 3 次重试）内用户可触发急停。Continue 臂已有同款
+                // 检查（丢预算可由 release 后下一轮补评挽回），终态落账不
+                // 可挽回，两臂必须对称。评估留痕（record_eval）照常——审
+                // 计面记录「评过、结论 done、被急停丢弃」，release 后下一
+                // turn 评估闸重跑可再次判 done。
+                if self.estop.is_engaged() {
+                    tracing::info!(
+                        "[Goals] estop engaged during eval window, drop DONE without state write"
+                    );
+                    return;
+                }
                 // 状态机闸（BUG-20261118-154）：评估 LLM 窗口（秒~分钟级，
                 // 含 3 次重试）内人可能已 disable——paused→done 是转移表
                 // 禁止的非法态。闭包在注册表锁内重读 fresh 态，仅 Active

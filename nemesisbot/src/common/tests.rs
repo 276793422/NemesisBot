@@ -1485,6 +1485,40 @@ fn parse_general_logging_fatal_maps_to_error() {
 }
 
 #[test]
+fn parse_general_logging_file_tilde_expands_home() {
+    // BUG-20261201-154：`log general file ~/x`（Windows cmd/PowerShell 无
+    // shell 波浪号展开）写侧原样存 `~`，读侧此前不识 `~` 形态，按相对
+    // 路径落 `<home>/workspace/~/x` 字面波浪号目录。现在 `~` 家目录展开
+    // （nemesis_config::expand_tilde，与 llm 段 resolve_log_path 同族同修）。
+    if dirs::home_dir().is_none() {
+        return; // 无 home 环境：展开退化为字面量，断言无意义
+    }
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.json");
+    let data = serde_json::json!({
+        "logging": {"general": {"file": "~/nb-tilde-log/x.log"}}
+    });
+    fs::write(&cfg, data.to_string()).unwrap();
+    let s = parse_general_logging(&cfg);
+    let expected = nemesis_config::expand_tilde("~/nb-tilde-log/x.log");
+    assert_eq!(s.file.as_deref(), Some(expected.to_string_lossy().as_ref()));
+}
+
+#[test]
+fn parse_general_logging_file_relative_anchors_workspace() {
+    // 邻接契约锁：相对路径仍锚定 <home>/workspace（tilde 改动不得漂移此分支）。
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.json");
+    let data = serde_json::json!({
+        "logging": {"general": {"file": "logs/bot.log"}}
+    });
+    fs::write(&cfg, data.to_string()).unwrap();
+    let s = parse_general_logging(&cfg);
+    let expected = tmp.path().join("workspace").join("logs/bot.log");
+    assert_eq!(s.file.as_deref(), Some(expected.to_string_lossy().as_ref()));
+}
+
+#[test]
 fn resolve_general_level_cli_value_domain_aligned() {
     // 值域对齐锁：log.rs cmd_general_level 的 valid 表逐值过
     // resolve_general_level，任何值都不得落入 INFO 兜底臂（INFO 自身除外）

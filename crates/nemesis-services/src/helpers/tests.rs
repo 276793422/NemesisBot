@@ -1,15 +1,17 @@
 use super::*;
 use std::fs;
 
+use crate::test_util::test_tempdir;
+
 #[test]
 fn test_should_skip_heartbeat_no_bootstrap() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     assert!(!should_skip_heartbeat_for_bootstrap(dir.path()));
 }
 
 #[test]
 fn test_should_skip_heartbeat_with_bootstrap() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let bootstrap_path = dir.path().join("BOOTSTRAP.md");
     fs::write(&bootstrap_path, "# Bootstrap").unwrap();
     assert!(should_skip_heartbeat_for_bootstrap(dir.path()));
@@ -37,20 +39,20 @@ fn test_get_config_path_ends_with_config_json() {
 
 #[test]
 fn test_should_skip_heartbeat_empty_dir() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     assert!(!should_skip_heartbeat_for_bootstrap(dir.path()));
 }
 
 #[test]
 fn test_should_skip_heartbeat_with_other_files() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     fs::write(dir.path().join("README.md"), "# Readme").unwrap();
     assert!(!should_skip_heartbeat_for_bootstrap(dir.path()));
 }
 
 #[test]
 fn test_should_skip_heartbeat_case_sensitive() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     fs::write(dir.path().join("bootstrap.md"), "# lowercase").unwrap();
     // Should not match lowercase on case-sensitive systems
     // (On Windows, filesystem is case-insensitive, so this might match)
@@ -83,14 +85,14 @@ fn test_home_dir_path_is_valid() {
 
 #[test]
 fn test_should_skip_heartbeat_file_content_doesnt_matter() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     fs::write(dir.path().join("BOOTSTRAP.md"), "").unwrap();
     assert!(should_skip_heartbeat_for_bootstrap(dir.path()));
 }
 
 #[test]
 fn test_should_skip_heartbeat_nested_dir() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let nested = dir.path().join("subdir");
     fs::create_dir_all(&nested).unwrap();
     assert!(!should_skip_heartbeat_for_bootstrap(&nested));
@@ -99,7 +101,7 @@ fn test_should_skip_heartbeat_nested_dir() {
 #[test]
 fn test_get_config_path_with_local_dir() {
     // Create a temporary local.nemesisbot dir
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let local_nem = dir.path().join(".nemesisbot");
     fs::create_dir_all(&local_nem).unwrap();
 
@@ -133,7 +135,7 @@ fn test_get_config_path_no_local_dir() {
 
 #[test]
 fn test_should_skip_heartbeat_path_with_spaces() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let nested = dir.path().join("path with spaces");
     fs::create_dir_all(&nested).unwrap();
     assert!(!should_skip_heartbeat_for_bootstrap(&nested));
@@ -216,10 +218,10 @@ fn test_get_config_path_no_home_fallback_child() {
         // crate 前缀，而 module_path! 含 crate 名（nemesis_services:…），
         // --exact 永不匹配（migrate 同款真跑抓到，横扫一并修）。
         let filter = "test_get_config_path_no_home_fallback_child";
-        let outcome_dir = tempfile::tempdir().unwrap();
+        let outcome_dir = test_tempdir();
         let outcome_path = outcome_dir.path().join("outcome.txt");
         // 子进程 CWD 设为空临时目录（无.nemesisbot）+ 清 HOME/USERPROFILE
-        let child_cwd = tempfile::tempdir().unwrap();
+        let child_cwd = test_tempdir();
 
         let status = std::process::Command::new(&exe)
             .arg(filter)

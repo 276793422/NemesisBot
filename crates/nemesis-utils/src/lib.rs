@@ -56,6 +56,9 @@ pub mod header_guard;
 pub mod json_shape;
 pub mod line_cap;
 pub mod llm_error_class;
+// 用户配置 pattern 的 regex 编译缓存（BUG-20261201-165）：ABAC 三入口与
+// cc_hooks hook matcher 两个热路径消费方的单一真相源。
+pub mod regex_cache;
 // http 门控：media 模块核心是 reqwest 下载——未启用 `http`
 // feature 的消费方（nemesis-guest musl 交叉构建）不编译本模块。
 #[cfg(feature = "http")]

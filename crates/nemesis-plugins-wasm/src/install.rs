@@ -571,8 +571,12 @@ impl PluginInstaller {
             );
             return None;
         }
-        if std::fs::create_dir_all(&dir)
-            .and_then(|()| std::fs::write(&target, body))
+        if std::fs::create_dir_all(&dir).is_err()
+            || nemesis_utils::file::write_file_atomic(
+                &target.to_string_lossy(),
+                body.as_bytes(),
+                0o644,
+            )
             .is_err()
         {
             tracing::warn!(

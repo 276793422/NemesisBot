@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::test_util::test_tempdir;
+
 #[test]
 fn test_new_manager() {
     let mgr = ServiceManager::new();
@@ -254,7 +256,7 @@ fn test_restart_bot_fails_when_config_unloadable() {
     // 且原实现会把用户真实配置在测试进程里真的拉起（违反测试不碰默认 home
     // 纪律）。修复：with_config 注入不存在路径，钉住真实契约「config 不可
     // 加载 → restart 诚实失败」，对宿主机环境零依赖。
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let mgr = ServiceManager::with_config(BotServiceConfig {
         config_path: dir.path().join("config.json"), // 刻意不创建——恒不存在
         workspace: dir.path().to_path_buf(),
@@ -391,7 +393,7 @@ fn test_save_bot_config_invalid_json() {
 
 #[test]
 fn test_save_bot_config_valid_json_no_models() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, "{}").unwrap();
 
@@ -407,7 +409,7 @@ fn test_save_bot_config_valid_json_no_models() {
 
 #[test]
 fn test_save_bot_config_valid() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, "{}").unwrap();
 
@@ -461,7 +463,7 @@ fn test_active_service_count_after_basic_and_shutdown() {
 
 /// 构造带合法 config 的 ServiceManager（bot 可真实 start/stop 的夹具）。
 fn manager_with_valid_bot_config() -> (tempfile::TempDir, ServiceManager) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     let config_content = serde_json::json!({
         "models": [
@@ -584,7 +586,7 @@ fn test_trigger_shutdown_multiple_times_with_subscribers() {
 
 #[test]
 fn test_is_bot_running_after_start_stop() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     let config_content = serde_json::json!({
         "models": [
@@ -618,7 +620,7 @@ fn test_is_bot_running_after_start_stop() {
 
 #[test]
 fn test_full_lifecycle_basic_start_shutdown() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     let config_content = serde_json::json!({
         "models": [
@@ -660,7 +662,7 @@ fn test_full_lifecycle_basic_start_shutdown() {
 fn test_start_bot_failure_invalid_config() {
     // 覆盖 204-207：basic services 已启动但 bot_service.start() 失败
     //（config 文件不存在）→ error! + 返回 Err。
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let mgr = ServiceManager::with_config(BotServiceConfig {
         config_path: dir.path().join("nonexistent_config.json"),
         workspace: dir.path().to_path_buf(),
@@ -679,7 +681,7 @@ fn test_start_bot_failure_invalid_config() {
 fn test_restart_bot_success_full_lifecycle() {
     // 覆盖 246-248：restart_bot 在运行中的 bot 上成功（stop + 500ms +
     // start → Ok）。无注入服务，不需要异步上下文。
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("config.json");
     let config_content = serde_json::json!({
         "models": [

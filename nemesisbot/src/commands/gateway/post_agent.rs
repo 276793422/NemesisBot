@@ -1281,15 +1281,23 @@ pub(crate) async fn init_post_agent(
                 // 账本查询面同款依赖反转；缺 board/security/connectors 任一
                 // feature = 发布面不装配，WSAPI delivery.publish 诚实报
                 // 「桥未装配」）。三 feature 同闸（board+security+connectors）。
+                // BUG-20261202-001：cfg 闸只保证编译期 feature，board_store 是
+                // 运行期 Option——board.db 打开失败（损坏/锁死/权限）时 ctx 降级
+                // 为 None（"board.* disabled"）继续 boot，此处 expect 会把降级态
+                // 打成 panic 拒启。缺席 = 跳过装配 + warn，同「桥未装配」语义。
                 #[cfg(all(feature = "board", feature = "security", feature = "connectors"))]
-                crate::publish::install(
-                    std::sync::Arc::clone(&deliveries_db),
-                    board_store
-                        .clone()
-                        .expect("board feature 已启用，board_store 必在"),
-                    std::sync::Arc::clone(&agent_loop),
-                    home.join("workspace"),
-                );
+                if let Some(publish_board_store) = board_store.clone() {
+                    crate::publish::install(
+                        std::sync::Arc::clone(&deliveries_db),
+                        publish_board_store,
+                        std::sync::Arc::clone(&agent_loop),
+                        home.join("workspace"),
+                    );
+                } else {
+                    warn!(
+                        "[Gateway] 交付发布桥不装配：board_store 不可用（board.db 打开失败已降级）——delivery.publish 将诚实报「桥未装配」"
+                    );
+                }
                 // 节点宣告带 agent 清单：provider 闭包每次现读实体
                 // 注册表（UDP announce / TCP 探针回退 / get_info 三路同源），
                 // 运行期建删 agent 无需回写或重启。cluster 关 = 不装（roster
@@ -1703,28 +1711,35 @@ pub(crate) async fn init_post_agent(
         &shared_resources.workspace_dir(),
     )) {
         Ok(db) => {
-            let flow_engine = std::sync::Arc::new(crate::flow_engine::FlowEngine::new(
-                // BUG-20261108-012 横向收尾：传动态槽（agent 重启后 flow
-                // 节点 dispatch 跟随最新 loop）。
-                ctx.board_moderator_loop.clone(),
-                board_store
-                    .clone()
-                    .expect("board feature 已启用，board_store 必在"),
-                db,
-                home.join("workspace"),
-                home.clone(),
-                shared_resources.estop.clone(),
-                shared_resources.plugin_manager.clone(),
-                #[cfg(feature = "cluster")]
-                cluster_arc_ref.clone(),
-                #[cfg(not(feature = "cluster"))]
-                (),
-            ));
-            flow_engine.spawn_tick_loop();
-            nemesis_web::handlers::plugins_wasm::install_flow_engine_bridge(std::sync::Arc::new(
-                crate::flow_engine::FlowBridge::new(flow_engine),
-            ));
-            info!("[Gateway] Flow engine spawned + flow:// bridge installed");
+            // BUG-20261202-001：board_store 运行期可能 None（board.db 打开失败
+            // 降级），expect 会把降级态打成 panic 拒启——缺席 = 引擎不装 + warn，
+            // 与下方 tasks.db Err 臂同款「面板 flow:// 绑定诚实报未装配」语义。
+            if let Some(flow_board_store) = board_store.clone() {
+                let flow_engine = std::sync::Arc::new(crate::flow_engine::FlowEngine::new(
+                    // BUG-20261108-012 横向收尾：传动态槽（agent 重启后 flow
+                    // 节点 dispatch 跟随最新 loop）。
+                    ctx.board_moderator_loop.clone(),
+                    flow_board_store,
+                    db,
+                    home.join("workspace"),
+                    home.clone(),
+                    shared_resources.estop.clone(),
+                    shared_resources.plugin_manager.clone(),
+                    #[cfg(feature = "cluster")]
+                    cluster_arc_ref.clone(),
+                    #[cfg(not(feature = "cluster"))]
+                    (),
+                ));
+                flow_engine.spawn_tick_loop();
+                nemesis_web::handlers::plugins_wasm::install_flow_engine_bridge(
+                    std::sync::Arc::new(crate::flow_engine::FlowBridge::new(flow_engine)),
+                );
+                info!("[Gateway] Flow engine spawned + flow:// bridge installed");
+            } else {
+                warn!(
+                    "[Gateway] flow 引擎未装配：board_store 不可用（board.db 打开失败已降级）——面板 flow:// 绑定将诚实报「流程引擎未装配」"
+                );
+            }
         }
         Err(e) => {
             warn!("[Gateway] flow 引擎未装配（tasks.db 打开失败）: {e}");

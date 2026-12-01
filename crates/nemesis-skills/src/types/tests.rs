@@ -864,3 +864,33 @@ fn test_browse_sort_as_str_from_str_roundtrip() {
         assert_eq!(BrowseSort::from_str(s).as_str(), s);
     }
 }
+
+// BUG-20261201-166：列表可见性形态单一真相源（与 loader 扫描闸同源）。
+// 安装/创建面必须拒绝「装上但永不可见」的僵尸形态（下划线/点/CJK/空格
+// /连字符位置非法），放行 kebab 合法形态；上界 64 保持 is_valid_name 语义。
+#[test]
+fn test_validate_skill_name_shape() {
+    // 合法 kebab 形态放行
+    assert!(validate_skill_name_shape("my-skill").is_ok());
+    assert!(validate_skill_name_shape("skill123").is_ok());
+    assert!(validate_skill_name_shape("a").is_ok());
+    assert!(validate_skill_name_shape("multi-part-name-2").is_ok());
+    // 僵尸形态拒绝（宽松 identifier 闸会放行、扫描闸会拒收的组合）
+    assert!(validate_skill_name_shape("my_skill").is_err(), "下划线");
+    assert!(validate_skill_name_shape("我的技能").is_err(), "CJK");
+    assert!(validate_skill_name_shape("my.skill").is_err(), "点");
+    assert!(validate_skill_name_shape("has spaces").is_err(), "空格");
+    assert!(validate_skill_name_shape("-lead").is_err(), "前导连字符");
+    assert!(validate_skill_name_shape("trail-").is_err(), "尾连字符");
+    assert!(validate_skill_name_shape("dou--ble").is_err(), "双连字符");
+    assert!(validate_skill_name_shape("").is_err(), "空名");
+    // 长度上界 64（与原 is_valid_name 一致）
+    assert!(
+        validate_skill_name_shape(&"a".repeat(64)).is_ok(),
+        "64 上界放行"
+    );
+    assert!(
+        validate_skill_name_shape(&"a".repeat(65)).is_err(),
+        "65 超界拒绝"
+    );
+}

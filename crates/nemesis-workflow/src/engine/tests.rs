@@ -421,6 +421,12 @@ async fn test_resume_waiting_execution() {
         .await
         .unwrap();
     assert_eq!(execution.state, ExecutionState::Waiting);
+    // BUG-20261201-153：Waiting 非终态，ended_at 必须空（按 ended_at 非空
+    // 判完结的观察方不得把人工审批挂起当已完结）。
+    assert!(
+        execution.ended_at.is_none(),
+        "start_execution Waiting 臂不得盖 ended_at（Waiting 不是结束）"
+    );
 
     let id = execution.id.clone();
     let mut review = HashMap::new();
@@ -7657,5 +7663,171 @@ async fn test_bug_20261129_009_attribution_helper_branches() {
             .user_cancel_precedes_watchdog("no_such_id", Local::now().timestamp_millis())
             .await,
         "map 无记录 → 按看门狗改判"
+    );
+}
+
+/// BUG-20261201-151（回归锁）：墙钟看门狗必须走 cancel_execution 级联——
+/// 旧实现直发 token.cancel()，绕过级联取消与孤儿补收口：父执行含
+/// sub_workflow 节点、子执行在飞时预算到点，父 scheduler 的 select 臂丢
+/// executor future，子执行的 run future 从此无人收口（Running 永滞、账本
+/// 不收、终态事件不发、非终态 checkpoint 下次重启复活 Running）。修复后
+/// 看门狗经 cancel_execution 逐层连带取消：子执行必须落 Cancelled 且残余
+/// token 被孤儿兜底回收。
+#[tokio::test]
+async fn test_bug_20261201_151_watchdog_cancels_subworkflow_child() {
+    let engine = WorkflowEngine::new_arc();
+    engine.set_wall_clock_budget_secs(1);
+
+    // 子工作流：慢节点挂死在飞。
+    let mut slow = make_node("slow", "delay", vec![]);
+    slow.config
+        .insert("seconds".to_string(), serde_json::json!(10_000u64));
+    engine
+        .register_workflow(make_workflow("w151_child_wf", vec![slow]))
+        .unwrap();
+
+    // 父工作流：sub_workflow 节点引用子工作流。
+    let mut sub = make_node("call_child", "sub_workflow", vec![]);
+    sub.config = HashMap::from([
+        ("workflow".to_string(), serde_json::json!("w151_child_wf")),
+        ("input".to_string(), serde_json::json!({})),
+    ]);
+    engine
+        .register_workflow(make_workflow("w151_parent_wf", vec![sub]))
+        .unwrap();
+
+    let engine_bg = engine.clone();
+    tokio::spawn(async move {
+        let _ = engine_bg.run("w151_parent_wf", HashMap::new(), None).await;
+    });
+
+    // 等子执行出现并 Running（sub_workflow 节点起子 run，远快于 1s 预算）。
+    let mut child_id = None;
+    for _ in 0..150 {
+        let execs = engine.list_executions(Some("w151_child_wf")).await;
+        if let Some(c) = execs.first()
+            && c.state == ExecutionState::Running
+        {
+            child_id = Some(c.id.clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let child_id = child_id.expect("子执行必须在看门狗到点前进入 Running");
+
+    // 等父执行落终态（看门狗 ~1s；归属裁决 → Failed + 原因注记）。
+    let mut parent_state = None;
+    for _ in 0..300 {
+        let execs = engine.list_executions(Some("w151_parent_wf")).await;
+        if let Some(p) = execs.first() {
+            match p.state {
+                ExecutionState::Failed | ExecutionState::Cancelled | ExecutionState::Completed => {
+                    parent_state = Some(p.state);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        parent_state,
+        Some(ExecutionState::Failed),
+        "看门狗归属语义不变：父执行落 Failed"
+    );
+
+    // 核心：子执行不得永滞 Running——级联取消已翻 Cancelled。
+    let child = engine
+        .get_execution(&child_id)
+        .await
+        .expect("子执行记录必须在场");
+    assert_eq!(
+        child.state,
+        ExecutionState::Cancelled,
+        "子执行必须被看门狗级联取消，不得孤儿 Running（BUG-20261201-151）"
+    );
+
+    // 孤儿兜底（2s）回收残余 token：级联 cancel_execution 的 had_inflight
+    // 臂为「真」run future 留 token，而子 run future 已随父 JoinSet 丢弃，
+    // 只有孤儿任务会摘它——摘除即证明补收口链路走到。
+    tokio::time::sleep(std::time::Duration::from_millis(2600)).await;
+    assert!(
+        engine.cancel_tokens.get(&child_id).is_none(),
+        "子执行残余 token 必须被孤儿兜底回收"
+    );
+}
+
+/// BUG-20261201-152（回归锁）：restore 复活的 Running 执行撞 run_async 早退臂
+/// 必须同时翻盘上非终态 checkpoint 为终态——否则下次重启 Failed 执行复活成
+/// Running 僵尸（restore 只跳过 terminal||all_completed）。
+#[tokio::test]
+async fn test_bug_20261201_152_early_fail_flips_restored_checkpoint() {
+    let store: Arc<dyn CheckpointStore> = Arc::new(InMemoryCheckpointStore::new());
+    let wf = make_workflow("w152_wf", vec![make_node("n1", "transform", vec![])]);
+
+    // 引擎 A：造一个 Running 执行 + 非终态 checkpoint（模拟 mid-level
+    // crash 后未及收口的盘面）。
+    let engine_a = WorkflowEngine::new_arc();
+    engine_a.set_checkpoint_store(store.clone());
+    engine_a.register_workflow(wf.clone()).unwrap();
+    let exec = engine_a
+        .create_execution("w152_wf", HashMap::new(), None)
+        .await
+        .unwrap();
+    let ctx = WorkflowContext::new(HashMap::new());
+    engine_a
+        .save_checkpoint(&exec.id, "w152_wf", &ctx, None, None, false)
+        .await
+        .unwrap();
+    assert!(
+        !store.latest(&exec.id).await.unwrap().unwrap().terminal,
+        "前置：盘上 checkpoint 非终态"
+    );
+
+    // 引擎 B（新进程模拟）：restore 后该执行以 Running 入图；随后 close +
+    // run_async 撞 closed 早退臂。
+    let engine_b = WorkflowEngine::new_arc();
+    engine_b.set_checkpoint_store(store.clone());
+    engine_b.register_workflow(wf.clone()).unwrap();
+    let restored = engine_b.restore_incomplete_executions().await.unwrap();
+    assert_eq!(
+        restored, 1,
+        "非终态 checkpoint 必须被 restore 复活为 Running"
+    );
+    let id = exec.id.clone();
+    assert_eq!(
+        engine_b.get_execution(&id).await.unwrap().state,
+        ExecutionState::Running
+    );
+
+    engine_b.close().await;
+    let err = engine_b
+        .run_async(&id)
+        .await
+        .expect_err("closed 引擎的 run_async 必须报错");
+    assert!(
+        format!("{err}").contains("closed"),
+        "早退臂 = closed: {err}"
+    );
+    assert_eq!(
+        engine_b.get_execution(&id).await.unwrap().state,
+        ExecutionState::Failed,
+        "早退臂必须收口 Failed"
+    );
+
+    // 核心断言：盘上 checkpoint 已翻终态。
+    assert!(
+        store.latest(&id).await.unwrap().unwrap().terminal,
+        "早退收口必须翻盘上非终态 checkpoint 为终态（BUG-20261201-152）"
+    );
+
+    // 终验：第三个引擎对同一 store restore——不得复活 Running 僵尸。
+    let engine_c = WorkflowEngine::new_arc();
+    engine_c.set_checkpoint_store(store.clone());
+    engine_c.register_workflow(wf).unwrap();
+    let restored_c = engine_c.restore_incomplete_executions().await.unwrap();
+    assert_eq!(
+        restored_c, 0,
+        "Failed 执行的终态 checkpoint 不得被 restore 复活"
     );
 }

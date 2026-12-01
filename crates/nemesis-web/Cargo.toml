@@ -96,7 +96,7 @@ futures = { workspace = true }
 async-stream = { workspace = true }
 dashmap = { workspace = true }
 http = "1"
-url = "2"
+url = { workspace = true }
 # 皮肤包（.nbskin = 单文件 ZIP）运行时解析（skins.rs）；与 build/dev 侧
 # 同一 crate 同一 feature 集（deflate-only）。`skins` feature 门控——关掉
 # 后 zip + nemesis-verify 整体退出依赖图（verify 是本功能的实现依赖，

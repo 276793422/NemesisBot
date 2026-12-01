@@ -559,36 +559,56 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
         );
     }
 
-    // Memory tools.
+    // Memory tools（BUG-20261201-158）：条件注册（能力缺席=工具缺席）。
+    // 此前无条件注册：enhanced memory 关（默认配置）时 memory_executor=None，
+    // LLM 工具面恒见 4 个死工具（调用恒 Err "Memory store is not
+    // available"，白耗一轮 LLM 调用）。本注册表的家族纪律是条件注册
+    // （spawn「无面=缺席」/question「headless 永不见」/todowrite「None=不
+    // 注册」/hardware「注册了也只会调用失败」——见上方各注释）；spec.rs
+    // 装配注释明写「总开关关=全域一致关闭」；mcp_serve 侧 memory_search
+    // 同款 if-let 条件暴露；workspace/cluster/SOUL.md 模板明写「memory_store
+    // 不可用时跳过此步骤」= 模板预期缺席形态。prompts 侧 tool 文档表是
+    // 按名查表（description_for），不注册即查不到，零漂移。
     #[cfg(feature = "memory")]
-    {
+    if let Some(ref mem_exec) = config.memory_executor {
+        let mem_exec = Arc::clone(mem_exec);
         tools.insert(
             "memory_search".to_string(),
-            Box::new(MemorySearchTool::new(config.memory_executor.clone())),
+            Box::new(MemorySearchTool::new(Some(Arc::clone(&mem_exec)))),
         );
         tools.insert(
             "memory_store".to_string(),
-            Box::new(MemoryStoreTool::new(config.memory_executor.clone())),
+            Box::new(MemoryStoreTool::new(Some(Arc::clone(&mem_exec)))),
         );
         tools.insert(
             "memory_forget".to_string(),
-            Box::new(MemoryForgetTool::new(config.memory_executor.clone())),
+            Box::new(MemoryForgetTool::new(Some(Arc::clone(&mem_exec)))),
         );
         tools.insert(
             "memory_list".to_string(),
-            Box::new(MemoryListTool::new(config.memory_executor.clone())),
+            Box::new(MemoryListTool::new(Some(mem_exec))),
         );
     }
 
-    // Skills tools: use real loader when available, otherwise use stub.
-    tools.insert(
-        "skills_list".to_string(),
-        Box::new(SkillsListTool::new(config.skills_loader.clone())),
-    );
-    tools.insert(
-        "skills_info".to_string(),
-        Box::new(SkillsInfoTool::new(config.skills_loader.clone())),
-    );
+    // Skills tools（BUG-20261201-158 横向同族修）：条件注册（能力缺席=
+    // 工具缺席）。此前无条件注册 + None stub（"skills loader not
+    // configured"）——headless run（run.rs 不装配 skills_loader）与项目
+    // loop（spec.rs:678 明写「剥离：skills/forge 不挂项目 loop」，但死桩
+    // 仍在场=剥离意图未兑现）的 LLM 工具面恒见 2 个调用恒错的死工具。
+    // gateway/集群 worker 恒有 loader（agent_build.rs 装配）= 行为不变。
+    // 同族 find_skills/install_skill（skills_registry 闸）与 skill_manage
+    // （workspace 闸）本就条件注册。
+    if let Some(ref loader) = config.skills_loader {
+        let loader = Arc::clone(loader);
+        tools.insert(
+            "skills_list".to_string(),
+            Box::new(SkillsListTool::new(Some(Arc::clone(&loader)))),
+        );
+        tools.insert(
+            "skills_info".to_string(),
+            Box::new(SkillsInfoTool::new(Some(loader))),
+        );
+    }
 
     // Find and install skills from remote registries.
     if let Some(ref registry) = config.skills_registry {
