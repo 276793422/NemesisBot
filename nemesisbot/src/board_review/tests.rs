@@ -12891,7 +12891,11 @@ fn review_root_project_blank_directory_fails_closed() {
 // 看板项目会话化：传键前物化兜底（计划 §五.6）。meta 侧车走 singleton
 // 测试 home 沙箱（OnceLock 进程级重定向），pid 取时间戳纳秒防同进程并行
 // 用例撞键。
-
+//
+// Windows-form helper（singleton_test_home，crate::tests 侧 #[cfg(windows)]）
+// 在 Linux nightly 编译期消失——两用例同形态标记（BUG-20261202-013：
+// 漏门致 Linux ET 全 shard E0425 exit 101，board_asset_tool 同模式先例）。
+#[cfg(windows)]
 #[test]
 fn board_project_log_key_materializes_and_is_stable() {
     let _home = crate::tests::singleton_test_home();
@@ -12921,6 +12925,7 @@ fn board_project_log_key_materializes_and_is_stable() {
     );
 }
 
+#[cfg(windows)] // 同上：Windows-form helper 沙箱形态，Linux nightly 编译期缺席
 #[test]
 fn board_project_log_key_none_returns_none() {
     let _home = crate::tests::singleton_test_home();
