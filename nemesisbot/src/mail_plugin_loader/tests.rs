@@ -2,10 +2,18 @@
 //! ——在场断言条件化，缺席路径恒可测；roaming 同款纪律）。
 
 use std::ffi::CString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::*;
 use nemesis_config::plugins_native::NativePluginId;
+
+/// fixture 共锁：[`shutdown_before_load_never_dlopens_present_file`] 的
+/// 「文件可删除 = 未 dlopen」证明要求调 shutdown 时该文件在本进程从未被
+/// dlopen——[`load_absent_is_absent_not_error`] 在文件在场时会走装载链
+/// dlopen+leak（Box::leak 先于符号检查，Rejected 臂无法卸载），与证明
+/// 互斥。共锁后两种先后序都干净：先跑者见不到 fixture（未放置/已摘除），
+/// 后跑者拿到未装载的干净证明。
+static FIXTURE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 #[test]
 fn host_vtable_version_matches_contract() {
@@ -35,6 +43,7 @@ fn write_cstr_truncation_and_bounds() {
 
 #[test]
 fn load_absent_is_absent_not_error() {
+    let _serial = FIXTURE_LOCK.lock();
     // 插件文件在 exe 旁缺席（常态）→ Absent；在场则本测退化为幂等探测
     // （重复 load → Loaded），两种环境都绿。名册开关缺省 = 启用（临时空
     // config_dir），闸放行走装载链。
@@ -50,6 +59,37 @@ fn load_absent_is_absent_not_error() {
             panic!("缺省名册开关必须 = 启用（空 config_dir 无开关文件）")
         }
     }
+}
+
+#[test]
+#[cfg(windows)]
+fn shutdown_before_load_never_dlopens_present_file() {
+    // BUG-20261201-129 回归锁：未装载（HANDLE 空）时 shutdown 不得对在场
+    // DLL dlopen——Windows 上已加载模块的文件删不掉，remove 成功 = 未
+    // dlopen 的直接证明（旧实现按文件在场重新 Library::new，文件被锁
+    // remove 失败红）。fixture 用系统 DLL 拷贝（无需真实 plugin_mail）：
+    // find_path 只看文件名在场，装载链在符号检查即拒，HANDLE 恒空。
+    let _serial = FIXTURE_LOCK.lock();
+    assert!(
+        plugin_handle().is_none(),
+        "前置：本测试进程从未成功装载 plugin-mail（HANDLE 必须为空）"
+    );
+    let path = std::env::current_exe()
+        .expect("current_exe")
+        .parent()
+        .expect("exe parent")
+        .join("plugins")
+        .join(PluginLibSpec::MAIL.filename());
+    std::fs::create_dir_all(path.parent().unwrap()).expect("建 plugins 目录");
+    std::fs::copy(r"C:\Windows\System32\version.dll", &path)
+        .expect("fixture 拷贝（version.dll 全 Windows 在场）");
+    shutdown_plugin_mail();
+    let removed = std::fs::remove_file(&path).is_ok();
+    assert!(
+        removed,
+        "shutdown 未装载时不得 dlopen 在场 DLL（文件可删除 = 未加载；\
+         若本断言红且 load_absent 曾先跑过 fixture，检查 FIXTURE_LOCK 共锁）"
+    );
 }
 
 #[test]
@@ -98,6 +138,26 @@ fn mail_enabled_gate_defaults_false() {
     assert!(mail_enabled(h.path()));
     // 坏 JSON = false（诚实降级，不炸装配点）。
     let (h, _) = temp_home_with_config("not json at all");
+    assert!(!mail_enabled(h.path()));
+}
+
+#[test]
+fn mail_enabled_gate_wrong_shape_stays_false() {
+    // BUG-20261201-130：合法 JSON 但形状/类型错 = 「写了却始终关闭无线索」
+    // 类（enabled:"true" 手滑多引号是 parse 失败同源高频形态）。行为面仍
+    // false（显式开启形态下静默翻真是错误方向），读侧 WARN 留痕（唯一
+    // 诊断窗口）——此处锁行为面，WARN 形态由实现内 tracing 承载。
+    // 根非对象（数组）。
+    let (h, _) = temp_home_with_config("[]");
+    assert!(!mail_enabled(h.path()));
+    // 根非对象（字符串）。
+    let (h, _) = temp_home_with_config(r#""enabled""#);
+    assert!(!mail_enabled(h.path()));
+    // enabled 非布尔（字符串 "true"）。
+    let (h, _) = temp_home_with_config(r#"{"enabled":"true"}"#);
+    assert!(!mail_enabled(h.path()));
+    // enabled 非布尔（数字 1）。
+    let (h, _) = temp_home_with_config(r#"{"enabled":1}"#);
     assert!(!mail_enabled(h.path()));
 }
 

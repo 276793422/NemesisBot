@@ -51,3 +51,33 @@ fn write_cstr_semantics() {
 fn shutdown_absent_is_noop() {
     shutdown_plugin_vm();
 }
+
+/// BUG-20261201-129 同族回归锁（mail_loader 锚定测试同款）：LOADED 假
+/// （测试进程从未 load 成功——load_plugin_vm 需要真插件 + VmSupervisor，
+/// 测试恒不触发，旗标恒假）时 shutdown 不得对在场 DLL dlopen——Windows
+/// 上已加载模块的文件删不掉，remove 成功 = 未 dlopen 直接证明。fixture
+/// 用系统 DLL 拷贝（find_path 只看文件名在场；本模块其余测试不触
+/// find_path，无需共锁）。
+#[test]
+#[cfg(windows)]
+fn shutdown_before_load_never_dlopens_present_file() {
+    assert!(
+        !super::LOADED.load(std::sync::atomic::Ordering::Relaxed),
+        "前置：本测试进程从未成功装载 plugin-vm（LOADED 必须为假）"
+    );
+    let path = std::env::current_exe()
+        .expect("current_exe")
+        .parent()
+        .expect("exe parent")
+        .join("plugins")
+        .join("plugin_vm.dll");
+    std::fs::create_dir_all(path.parent().unwrap()).expect("建 plugins 目录");
+    std::fs::copy(r"C:\Windows\System32\version.dll", &path)
+        .expect("fixture 拷贝（version.dll 全 Windows 在场）");
+    shutdown_plugin_vm();
+    let removed = std::fs::remove_file(&path).is_ok();
+    assert!(
+        removed,
+        "shutdown 未装载时不得 dlopen 在场 DLL（文件可删除 = 未加载）"
+    );
+}

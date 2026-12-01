@@ -3,6 +3,13 @@
 
 use super::*;
 
+/// fixture 共锁（mail_loader 同款纪律）：[`shutdown_before_load_never_dlopens_present_file`]
+/// 的「文件可删除 = 未 dlopen」证明要求调 shutdown 时该文件在本进程从未
+/// 被 dlopen——[`load_absent_is_absent_not_error`] 在文件在场时会走装载链
+/// dlopen+leak（Box::leak 先于符号检查，Rejected 臂无法卸载），与证明
+/// 互斥。共锁后两种先后序都干净。
+static FIXTURE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 #[test]
 fn host_vtable_version_matches_contract() {
     // 双向闸锚点：宿主 vtable 首字段必须与契约版本常量一致——构造错位
@@ -31,6 +38,7 @@ fn write_cstr_truncation_and_bounds() {
 
 #[test]
 fn load_absent_is_absent_not_error() {
+    let _serial = FIXTURE_LOCK.lock();
     // 插件文件在 exe 旁缺席（常态）→ Absent；在场则本测退化为幂等探测
     // （重复 load → Loaded），两种环境都绿。开关缺省 = 启用（临时空
     // config_dir），闸放行走装载链。
@@ -46,6 +54,35 @@ fn load_absent_is_absent_not_error() {
             panic!("缺省开关必须 = 启用（空 config_dir 无开关文件）")
         }
     }
+}
+
+#[test]
+#[cfg(windows)]
+fn shutdown_before_load_never_dlopens_present_file() {
+    // BUG-20261201-129 同族回归锁（mail_loader 锚定测试同款）：未装载
+    // （HANDLE 空）时 shutdown 不得对在场 DLL dlopen——remove 成功 =
+    // 未 dlopen 直接证明。fixture 用系统 DLL 拷贝，装载链在符号检查即拒，
+    // HANDLE 恒空。
+    let _serial = FIXTURE_LOCK.lock();
+    assert!(
+        plugin_handle().is_none(),
+        "前置：本测试进程从未成功装载 plugin-roaming（HANDLE 必须为空）"
+    );
+    let path = std::env::current_exe()
+        .expect("current_exe")
+        .parent()
+        .expect("exe parent")
+        .join("plugins")
+        .join(PluginLibSpec::ROAMING.filename());
+    std::fs::create_dir_all(path.parent().unwrap()).expect("建 plugins 目录");
+    std::fs::copy(r"C:\Windows\System32\version.dll", &path)
+        .expect("fixture 拷贝（version.dll 全 Windows 在场）");
+    shutdown_plugin_roaming();
+    let removed = std::fs::remove_file(&path).is_ok();
+    assert!(
+        removed,
+        "shutdown 未装载时不得 dlopen 在场 DLL（文件可删除 = 未加载）"
+    );
 }
 
 #[test]
