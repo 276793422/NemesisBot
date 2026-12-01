@@ -635,13 +635,25 @@ impl FlowStore {
 
     // -- 回写状态（C-2 轮询游标，磁盘=真相） --------------------------------
 
-    /// 回写游标路径：`<flows-root>/_transitions/<模板>/<origin_id 段安全化>.json`。
+    /// 回写游标路径：
+    /// `<flows-root>/_transitions/<模板>/<origin_id 段安全化>-<origin_id FNV 摘要>.json`。
+    ///
     /// `_transitions` 前缀下划线（模板 id 词表 `[a-z0-9-]` 恒不撞）；origin_id
-    /// 过 sanitize_path_segment（含 `/`/`#` 的外部键文件名安全化）。
+    /// 过 sanitize_path_segment（含 `/`/`#` 的外部键文件名安全化）。段安全化是
+    /// **多对一**映射（非白名单字符 → `_`），不同 origin_id 可落同一裸段名
+    /// （如 `a/b` 与 `a_b` 同落 `a_b`）——游标 body 只带 `{status, ts_ms}` 不带
+    /// origin_id，裸段名形态下游标互撞互遮蔽（Noop 误判静默丢回帖 / Compose
+    /// 带错 from）。故文件名恒拼 `-<FNV 摘要 8 位 hex>` 后缀消歧（同文件
+    /// materialize_instances 对 external_keys 碰撞的同款手法）；origin_id 恰为
+    /// `_watermark` 时裸段名还会撞水位文件，后缀同样根除。BUG-20261202-012。
+    ///
+    /// 迁移语义：旧裸段名游标一次性失联（新路径读不到）→ load None → 走
+    /// Adopt 重新收编——Adopt 从不回帖，零重复副作用，首批轮询自愈。
     fn transition_state_path(&self, template: &str, origin_id: &str) -> PathBuf {
         self.root.join("_transitions").join(template).join(format!(
-            "{}.json",
-            nemesis_utils::sanitize::sanitize_path_segment(origin_id)
+            "{}-{:08x}.json",
+            nemesis_utils::sanitize::sanitize_path_segment(origin_id),
+            fnv1a64_short(origin_id.as_bytes())
         ))
     }
 
@@ -667,9 +679,9 @@ impl FlowStore {
     }
 
     /// R4 复评整改：回写水位路径 `<flows-root>/_transitions/<模板>/_watermark.json`
-    /// （`_` 前缀不撞模板 id 词表 `[a-z0-9-]`，也不撞 origin_id 段安全化
-    /// 产物）。水位 = 最后一个成功收口单的 `updated_at`（轮询下界，只进
-    /// 不退）。
+    /// （`_` 前缀不撞模板 id 词表 `[a-z0-9-]`；游标名恒带 `-<FNV 摘要>` 后缀
+    /// （BUG-20261202-012），与本文件名不可能重合）。水位 = 最后一个成功收口
+    /// 单的 `updated_at`（轮询下界，只进不退）。
     fn writeback_watermark_path(&self, template: &str) -> PathBuf {
         self.root
             .join("_transitions")
@@ -1347,6 +1359,24 @@ fn parse_entries_resilient(text: &str) -> (Vec<Value>, bool) {
     (salvage_json_objects(text), false)
 }
 
+/// 单页取数响应解析（截断打捞策略单点，可测缝隙）：完整解析 =
+/// （条目，salvaged=false）；解析失败但对象状态机捞出完整条目 =
+/// （打捞条目，salvaged=true）——**调用方必须 warn**（静默打捞 = 部分数据
+/// 无声摄入，BUG-20261202-011 根因面）；既非 JSON 也无完整对象 = Err
+/// （garbage 不打捞——完整响应解析失败是模板/端点契约问题，得响）。
+fn parse_single_page_entries(text: &str, template_id: &str) -> Result<(Vec<Value>, bool), String> {
+    let (entries, parse_ok) = parse_entries_resilient(text);
+    if parse_ok {
+        return Ok((entries, false));
+    }
+    if entries.is_empty() {
+        return Err(format!(
+            "模板 {template_id} 取数响应既非 JSON 数组/包裹形态也无完整对象可打捞"
+        ));
+    }
+    Ok((entries, true))
+}
+
 /// 外部正文 `[CHECK]` 行提取为 AC（通用原语：容忍缩进与 `- ` 列表前缀；
 /// 行内非行首出现不认；无命中 = None 走 ac_gen）。
 fn extract_check_criteria(body: &str) -> Option<String> {
@@ -1820,16 +1850,20 @@ impl FlowEngine {
             _ => json!({}),
         };
         if page_size == 0 {
-            // 单页（旧形态）：整页解析失败 = Err（garbage 不打捞——完整响应
-            // 解析失败是模板/端点契约问题，得响）；只救截断形态没意义因为单
-            // 页不存在截断位置。
+            // 单页（旧形态）：截断打捞策略单点 parse_single_page_entries。
+            // garbage（既非 JSON 也无完整对象）= Err——完整响应解析失败是
+            // 模板/端点契约问题，得响；截断形态（对象状态机捞出完整对象）=
+            // 放行但必须 WARN——BUG-20261202-011：此前打捞静默，部分数据无
+            // 声摄入零观察面，与分页臂「打捞 + warn + 停取」口径不一致。
             let text = self.invoke_connector(&connector, &op, &base_args).await?;
-            let (entries, parse_ok) = parse_entries_resilient(&text);
-            if !parse_ok && entries.is_empty() {
-                return Err(format!(
-                    "模板 {} 取数响应既非 JSON 数组/包裹形态也无完整对象可打捞",
-                    def.template.id
-                ));
+            let (entries, salvaged) = parse_single_page_entries(&text, &def.template.id)?;
+            if salvaged {
+                tracing::warn!(
+                    "[FlowEngine] {}/{} 单页响应解析失败，对象状态机打捞 {} 条（疑似截断）",
+                    def.slug,
+                    def.template.id,
+                    entries.len()
+                );
             }
             let created = materialize_instances(&self.flows, def, &entries)?;
             return Ok(json!({
