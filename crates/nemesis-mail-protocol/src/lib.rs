@@ -295,7 +295,7 @@ pub fn parse_email_body(responses: &[String], cte: &str) -> String {
 
     let mut body_parts = Vec::new();
     for line in responses {
-        if line.starts_with("* ") && line.contains("FETCH") {
+        if is_fetch_skeleton_line(line) {
             continue;
         }
         body_parts.push(line.clone());
@@ -323,6 +323,30 @@ pub fn parse_email_body(responses: &[String], cte: &str) -> String {
         };
     }
     raw
+}
+
+/// RFC 3501 untagged FETCH 响应骨架行识别：`* <纯数字 seq> FETCH`（SP 单
+/// 分隔，msg-SeqNo 纯数字，RFC 3501 §7.4.2 语法）。此前词面
+/// `starts_with("* ") && contains("FETCH")` 过宽（BUG-20261202-018）——
+/// 正文行（literal 内容区，7bit/8bit/QP 原样形态）以 `* ` 开头且含 FETCH
+/// 子串（星号 bullet 列表 / 技术文档正文）被当骨架行静默吞掉，正文缺行
+/// 无痕迹（BUG-20261129-037 注释自述同族后果）。收紧到语法锚定后，正文
+/// 行仅在与协议行字节级同形（`* <纯数字> FETCH`）时才不可区分——行级
+/// 形态判别的固有边界，实务为零；宁可误保不误吞（双空格等非语法形态
+/// 骨架进正文是可见垃圾行，静默丢正文是无痕损失）。
+fn is_fetch_skeleton_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("* ") else {
+        return false;
+    };
+    let mut parts = rest.splitn(2, ' ');
+    let seq = parts.next().unwrap_or("");
+    if seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match parts.next() {
+        Some(after_seq) => after_seq == "FETCH" || after_seq.starts_with("FETCH "),
+        None => false,
+    }
 }
 
 /// SMTP envelope 命令值安全化（R737 协议注入面）：CR/LF 直接剥除——

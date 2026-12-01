@@ -138,6 +138,38 @@ fn test_parse_email_body_no_trailing_paren_envelope() {
     assert_eq!(body, "abc");
 }
 
+// ---- BUG-20261202-018 回归锁：正文行 `* …FETCH…` 不被当骨架行吞 ----
+
+#[test]
+fn test_parse_email_body_keeps_star_fetch_lookalike_content_lines() {
+    // 正文（literal 内容区）以 `* ` 开头且含 FETCH 词（星号 bullet /
+    // 技术文档）：非 RFC 3501 untagged FETCH 语法（`* <纯数字> FETCH`）
+    // → 保留。旧词面 contains("FETCH") 会静默吞掉这三行。
+    let responses = vec![
+        "* 1 FETCH (BODY[TEXT] {42}".to_string(),
+        "* FETCH API 状态轮询".to_string(),
+        "* 5 points for FETCH style".to_string(),
+        "* 星号普通行".to_string(),
+    ];
+    let body = parse_email_body(&responses, "");
+    assert_eq!(
+        body,
+        "* FETCH API 状态轮询\n* 5 points for FETCH style\n* 星号普通行"
+    );
+}
+
+#[test]
+fn test_parse_email_body_still_strips_real_fetch_skeleton() {
+    // 真骨架行（`* <纯数字> FETCH …`）照剥——语法锚定收紧不破既有契约
+    let responses = vec![
+        "* 1 FETCH (UID 5 BODY[TEXT] {3}".to_string(),
+        "abc".to_string(),
+        ")".to_string(),
+    ];
+    let body = parse_email_body(&responses, "");
+    assert_eq!(body, "abc");
+}
+
 // ---- BUG-20261123-034 回归锁：DATA 载荷点填充覆盖首行行首点 ----
 
 #[test]
