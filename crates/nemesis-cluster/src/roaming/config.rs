@@ -97,11 +97,33 @@ pub struct RoamingOverlayConfig {
 /// 解析 config.cluster.json 顶层 `roaming` 段（纯函数，零副作用）。
 ///
 /// 任何解析失败（缺文件 / 坏 JSON / 缺段 / 字段类型不符）落默认。
+/// 诊断面（BUG-20261201-132 家族义务）：缺文件 = 未配置默认态（静默合理）；
+/// 文件在场但读失败 / 坏 JSON = 用户可修复错误状态 ≠ 缺席——WARN 可见，
+/// 否则「写了开关却全按默认跑且无线索」。行为面零变化（仍落默认）。
 pub fn resolved_roaming(config_path: &Path) -> RoamingOverlayConfig {
-    let raw = nemesis_utils::fsutil::read_config_string(config_path).ok();
+    let raw = match nemesis_utils::fsutil::read_config_string(config_path) {
+        Ok(s) => Some(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            tracing::warn!(
+                "[Roaming] 配置文件读取失败，按未配置（默认）处理：{}: {e}",
+                config_path.display()
+            );
+            None
+        }
+    };
     let cfg = raw
         .as_deref()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+        .and_then(|s| match serde_json::from_str::<serde_json::Value>(s) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                tracing::warn!(
+                    "[Roaming] 配置文件非合法 JSON，按未配置（默认）处理：{}: {e}",
+                    config_path.display()
+                );
+                None
+            }
+        });
     parse_roaming_value(cfg.as_ref())
 }
 
@@ -111,7 +133,7 @@ pub(crate) fn parse_roaming_value(cfg: Option<&serde_json::Value>) -> RoamingOve
     let Some(roaming) = cfg.and_then(|v| v.get("roaming")) else {
         return out;
     };
-    out.enabled = strict_bool(roaming.get("enabled"));
+    out.enabled = strict_bool(roaming.get("enabled"), "roaming.enabled");
     out
 }
 
@@ -120,7 +142,7 @@ pub(crate) fn parse_roaming_value(cfg: Option<&serde_json::Value>) -> RoamingOve
 /// 解析规则同源统一定义）。
 pub(crate) fn parse_relay_settings(relay: &serde_json::Value) -> RelaySettings {
     let mut out = RelaySettings::default();
-    out.enabled = strict_bool(relay.get("enabled"));
+    out.enabled = strict_bool(relay.get("enabled"), "relay.enabled");
     out.http_port = port_field(relay.get("http_port"), DEFAULT_RELAY_HTTP_PORT);
     out.quic_port = port_field(relay.get("quic_port"), DEFAULT_RELAY_QUIC_PORT);
     out.registry_port = port_field(relay.get("registry_port"), DEFAULT_REGISTRY_PORT);
@@ -137,8 +159,22 @@ pub(crate) fn parse_relay_settings(relay: &serde_json::Value) -> RelaySettings {
 }
 
 /// 严格 JSON bool（非 bool 类型 → false，照 `roaming_enabled_in_config` 语义）。
-fn strict_bool(v: Option<&serde_json::Value>) -> bool {
-    v.and_then(|v| v.as_bool()).unwrap_or(false)
+/// 行为面零变化；键在场但非布尔 ≠ 缺席默认态——WARN 可见（
+/// BUG-20261201-132 家族义务），否则「写了 enabled:"true" 漫游/中继没起
+/// 且无线索」。
+fn strict_bool(v: Option<&serde_json::Value>, field: &str) -> bool {
+    match v {
+        None => false,
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => {
+                tracing::warn!(
+                    "[Roaming] {field} 键非布尔（{v}），按关闭处理（严格 JSON bool 语义）：显式开关未生效，请改为 JSON 布尔 true/false"
+                );
+                false
+            }
+        },
+    }
 }
 
 /// 字符串字段（非字符串类型 → 空；首尾空白剥离）。

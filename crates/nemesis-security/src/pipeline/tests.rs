@@ -908,6 +908,32 @@ fn test_plugin_reload_config_with_file() {
     assert!(!plugin.is_enabled());
 }
 
+/// BUG-20261201-132 家族行为面钉死（enabled 键错型可见性）：reload 读到
+/// 在场但非布尔的 enabled ≠ 缺席——保持当前值不翻转（fail-safe 方向，
+/// 否则「写了 enabled:"false" 想关安全层却没关且无线索」）。WARN 形态由
+/// 实现内 tracing 承载（BUG-20261201-130 同款纪律）。
+#[test]
+fn test_plugin_reload_config_wrong_type_keeps_current() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("security_wrongtype.json");
+    let config_json = r#"{"enabled": "false"}"#;
+    std::fs::write(&config_path, config_json).unwrap();
+    let plugin = SecurityPlugin::init_with_path(
+        SecurityPluginConfig {
+            enabled: true,
+            default_action: "deny".to_string(),
+            ..Default::default()
+        },
+        config_path.to_str().unwrap(),
+    );
+    assert!(plugin.is_enabled());
+    assert!(plugin.reload_config().is_ok());
+    assert!(
+        plugin.is_enabled(),
+        "错型 enabled 保持当前值（true），不得静默翻转"
+    );
+}
+
 #[test]
 fn test_plugin_reload_config_with_layers() {
     let dir = tempfile::tempdir().unwrap();

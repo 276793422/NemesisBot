@@ -100,6 +100,29 @@ pub(crate) fn dlp_match_detail(matches: &[DlpMatch]) -> String {
     }
     detail
 }
+
+/// reload 路径 enabled 键读取助手（BUG-20261201-132 家族义务）：键缺席 =
+/// reload 增量语义（保持当前值，静默合理）；键在场但非布尔 = 用户可修复
+/// 错误状态 ≠ 缺席——WARN 可见，否则「写了 enabled:"false" 想关安全层却
+/// 没关且无线索」。行为面零变化（仍保持当前值，fail-safe 方向不变）。
+fn reload_bool_key(
+    parent: Option<&serde_json::Map<String, serde_json::Value>>,
+    path: &str,
+    current: bool,
+) -> bool {
+    match parent.and_then(|p| p.get("enabled")) {
+        None => current,
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => {
+                tracing::warn!(
+                    "[Security] config {path} 键非布尔（{v}），保持当前值（{current}）：显式开关未生效，请改为 JSON 布尔 true/false"
+                );
+                current
+            }
+        },
+    }
+}
 use std::sync::Arc;
 
 /// Security plugin configuration.
@@ -637,6 +660,11 @@ impl SecurityPlugin {
     /// into a new SecurityPluginConfig, then re-initializes all security layers
     /// (auditor rules, injection detector, command guard, credential scanner,
     /// DLP engine, SSRF guard, audit chain, audit logger).
+    ///
+    /// enabled 键诊断纪律（BUG-20261201-132 家族义务）：键缺席 = reload
+    /// 增量语义（保持当前值，静默合理）；键在场但非布尔 = 用户可修复错误
+    /// 状态 ≠ 缺席——WARN 可见，否则「写了 enabled:"false" 想关安全层却
+    /// 没关且无线索」。行为面零变化（仍保持当前值，fail-safe 方向不变）。
     pub fn reload_config(&self) -> Result<(), String> {
         let path = self.config_path.read().clone();
         match path {
@@ -656,42 +684,44 @@ impl SecurityPlugin {
                     .as_object()
                     .ok_or_else(|| "config root is not a JSON object".to_string())?;
 
-                // Extract security.enabled
-                let enabled = security_obj
-                    .get("enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(self.config.enabled);
+                // Extract security.enabled（错型 WARN 见 reload_bool_key）
+                let enabled =
+                    reload_bool_key(Some(security_obj), "security.enabled", self.config.enabled);
 
                 // Extract layers configuration
                 let layers = security_obj.get("layers").and_then(|v| v.as_object());
 
-                let injection_enabled = layers
-                    .and_then(|l| l.get("injection"))
-                    .and_then(|v| v.as_object())
-                    .and_then(|o| o.get("enabled"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(self.config.injection_enabled);
+                let injection_enabled = reload_bool_key(
+                    layers
+                        .and_then(|l| l.get("injection"))
+                        .and_then(|v| v.as_object()),
+                    "security.layers.injection.enabled",
+                    self.config.injection_enabled,
+                );
 
-                let command_guard_enabled = layers
-                    .and_then(|l| l.get("command_guard"))
-                    .and_then(|v| v.as_object())
-                    .and_then(|o| o.get("enabled"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(self.config.command_guard_enabled);
+                let command_guard_enabled = reload_bool_key(
+                    layers
+                        .and_then(|l| l.get("command_guard"))
+                        .and_then(|v| v.as_object()),
+                    "security.layers.command_guard.enabled",
+                    self.config.command_guard_enabled,
+                );
 
-                let credential_enabled = layers
-                    .and_then(|l| l.get("credential"))
-                    .and_then(|v| v.as_object())
-                    .and_then(|o| o.get("enabled"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(self.config.credential_enabled);
+                let credential_enabled = reload_bool_key(
+                    layers
+                        .and_then(|l| l.get("credential"))
+                        .and_then(|v| v.as_object()),
+                    "security.layers.credential.enabled",
+                    self.config.credential_enabled,
+                );
 
-                let dlp_enabled = layers
-                    .and_then(|l| l.get("dlp"))
-                    .and_then(|v| v.as_object())
-                    .and_then(|o| o.get("enabled"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(self.config.dlp_enabled);
+                let dlp_enabled = reload_bool_key(
+                    layers
+                        .and_then(|l| l.get("dlp"))
+                        .and_then(|v| v.as_object()),
+                    "security.layers.dlp.enabled",
+                    self.config.dlp_enabled,
+                );
 
                 // ── 死读取恢复区（用户指令：代码不得随便删，注释
                 // 保留待讨论）───────────────────────────────────────────
@@ -719,12 +749,13 @@ impl SecurityPlugin {
                 //     .unwrap_or(self.config.audit_chain_enabled);
                 // ── 死读取恢复区结束 ────────────────────────────────────
 
-                let ssrf_enabled = layers
-                    .and_then(|l| l.get("ssrf"))
-                    .and_then(|v| v.as_object())
-                    .and_then(|o| o.get("enabled"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(self.config.ssrf_enabled);
+                let ssrf_enabled = reload_bool_key(
+                    layers
+                        .and_then(|l| l.get("ssrf"))
+                        .and_then(|v| v.as_object()),
+                    "security.layers.ssrf.enabled",
+                    self.config.ssrf_enabled,
+                );
 
                 // Extract default_action
                 let default_action = security_obj
