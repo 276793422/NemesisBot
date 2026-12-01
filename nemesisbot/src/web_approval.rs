@@ -466,7 +466,19 @@ impl WebApprovalManager {
                 self.broadcast_resolved(request_id, if approved { "approved" } else { "denied" });
                 Ok(approved)
             }
-            Ok(false) => Err(format!("approval already decided: {request_id}")),
+            // 条件更新打空（0 行）≠ 一定是已裁决：从未存在的编号（respond
+            // 打错 id）同样影响 0 行。对后者报 already decided 是虚假断言
+            // （引导用户误信编号真实存在过，且与 journal 缺席臂的
+            // unknown approval request 语义分叉）——用 entry() 探测区分
+            // （BUG-20261201-149）。record_decision 走到 Ok(false) 说明
+            // UPDATE 本身执行成功（DB 无故障），紧接的 entry() 读取可靠。
+            Ok(false) => {
+                if j.entry(request_id).is_ok() {
+                    Err(format!("approval already decided: {request_id}"))
+                } else {
+                    Err(format!("unknown approval request: {request_id}"))
+                }
+            }
             Err(e) => Err(format!("approval journal respond failed: {e}")),
         }
     }
