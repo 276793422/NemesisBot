@@ -1369,6 +1369,53 @@ fn stale_legacy_entry_without_session_key_is_audit_only() {
     );
 }
 
+/// respond_stale 对条件更新打空（0 行）的两臂区分（BUG-20261201-149）：
+/// 从未存在的编号（respond 打错 id）必须报 unknown approval request——
+/// 旧代码对同一输入报 already decided 是虚假断言（引导用户误信编号
+/// 真实存在过，且与 journal 缺席臂的 unknown 语义分叉）。
+#[test]
+fn stale_respond_unknown_id_reports_unknown_not_already_decided() {
+    let dir = tempfile::tempdir().unwrap();
+    // journal 在但库空：respond 的 map-miss 兜底 respond_stale 走到
+    // record_decision Ok(false)（0 行）——entry() 探测后必须报 unknown。
+    let mgr = WebApprovalManager::new(None, None, None);
+    mgr.set_journal(journal_at(&dir.path().join("tasks.db")));
+
+    let err = mgr
+        .respond("never-existed-id", true, false, None)
+        .expect_err("未知编号必须报错");
+    assert!(
+        err.contains("unknown approval request"),
+        "从未存在的编号必须报 unknown（err = {err}）"
+    );
+    assert!(
+        !err.contains("already decided"),
+        "对从未存在的编号报 already decided = 虚假断言（err = {err}）"
+    );
+}
+
+/// respond_stale 对真实已裁决条目保持 already decided 语义（区分修复
+/// 的对照面：entry() 探测命中 → 不误报 unknown）。
+#[test]
+fn stale_respond_decided_id_still_reports_already_decided() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = restart_with_stale_card(
+        &dir.path().join("tasks.db"),
+        "req-real",
+        "agent:main:session:s-real",
+    );
+    // 第一次 respond = 补裁记账生效（Approved）；第二次 = 条件更新打空
+    // 但条目存在 → 必须报 already decided（真已裁决），不是 unknown。
+    assert!(mgr.respond("req-real", true, false, None).unwrap());
+    let err = mgr
+        .respond("req-real", true, false, None)
+        .expect_err("已裁决编号二次 respond 必须报错");
+    assert!(
+        err.contains("already decided"),
+        "真已裁决条目必须报 already decided（err = {err}）"
+    );
+}
+
 #[test]
 fn stale_undeliverable_session_degrades_and_stays_exactly_once() {
     let dir = tempfile::tempdir().unwrap();

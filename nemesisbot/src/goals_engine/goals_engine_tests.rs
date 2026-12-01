@@ -318,6 +318,52 @@ fn done_write_applies_when_still_active() {
 }
 
 // ============================================================
+// BUG-20261201-148 回归锁：estop 窗口内 DONE 不落不可逆终态
+// ============================================================
+
+/// done 是终态（转移表无出边，重启=新建）——estop 评估窗口内一次 DONE
+/// 判定落账 = 永久关闭 goal，违背模块头「estop 冻结期 goal 状态不动」；
+/// Continue 臂有同款 estop 闸而 Done 臂漏检（两臂不对称）。修复 =
+/// record_eval（审计留痕照常）之后、update_registry（不可逆落账）之前
+/// 拦截。突变验证：删掉 Done 臂 estop 检查本测必红（status Active≠Done）。
+#[test]
+fn done_transition_skipped_when_estop_engaged() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    let sk = "agent:main:session:s9";
+    let entry = nemesis_goals::GoalEntry::new(
+        "G1".to_string(),
+        sk.to_string(),
+        nemesis_goals::GoalCreatedBy::Human,
+        None,
+        None,
+        now_ms(),
+    );
+    nemesis_goals::update_registry(ws, |entries| {
+        entries.push(entry.clone());
+        Ok(())
+    })
+    .unwrap();
+    let engine = test_engine(ws);
+    engine.estop.trigger();
+    engine.apply_verdict(
+        &entry,
+        nemesis_goals::EvalVerdict::Done,
+        None,
+        "main",
+        std::time::Instant::now(),
+        "{\"verdict\":\"DONE\"}",
+    );
+    let entries = nemesis_goals::load_registry(ws).unwrap();
+    assert_eq!(
+        entries[0].status,
+        nemesis_goals::GoalStatus::Active,
+        "estop 窗口内 DONE 判定不得落终态——done 不可逆，release 后下一 turn 评估闸重跑可再次判 done"
+    );
+    assert_eq!(entries[0].rounds_used, 0);
+}
+
+// ============================================================
 // BUG-20261126-089 回归锁：estop 窗口内 CONTINUE 不扣轮数预算
 // ============================================================
 

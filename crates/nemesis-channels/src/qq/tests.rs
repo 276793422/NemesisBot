@@ -266,3 +266,144 @@ async fn b050_stop_clears_base_running_flag() {
     );
     assert!(!*ch.running.read());
 }
+
+// ---------------------------------------------------------------------------
+// 回归锁（BUG-20261201-157）：QQ 官方 WS 网关握手整链——此前连接后无
+// HELLO 等待、无 IDENTIFY/RESUME 鉴权、无 seq 跟踪，服务端零事件投递
+// （通道永久聋：无限 connect→服务端超时关闭→退避→重连死循环）。协议
+// 形态对齐官方 botgo SDK（opcode 表/intents 值/wire 字段逐字锁定）。
+
+#[test]
+fn b157_identify_payload_wire_shape() {
+    let p = build_identify_payload("QQBot tok123", INTENT_GROUP_MESSAGES);
+    assert_eq!(p["op"], OP_IDENTIFY, "IDENTIFY op=2");
+    assert_eq!(
+        p["d"]["token"], "QQBot tok123",
+        "token 形态 = QQBot <access_token>"
+    );
+    assert_eq!(p["d"]["intents"], INTENT_GROUP_MESSAGES);
+    assert_eq!(p["d"]["shard"], serde_json::json!([0, 1]));
+}
+
+#[test]
+fn b157_resume_payload_wire_shape() {
+    let p = build_resume_payload("QQBot tok123", "sess-1", 42);
+    assert_eq!(p["op"], OP_RESUME, "RESUME op=6");
+    assert_eq!(p["d"]["token"], "QQBot tok123");
+    assert_eq!(p["d"]["session_id"], "sess-1");
+    assert_eq!(p["d"]["seq"], 42);
+}
+
+#[test]
+fn b157_heartbeat_payload_carries_last_seq() {
+    // botgo：Data = session.LastSeq（首 dispatch 前为 0 非 null）
+    assert_eq!(build_heartbeat_payload(Some(7))["op"], OP_HEARTBEAT);
+    assert_eq!(build_heartbeat_payload(Some(7))["d"], 7);
+    assert_eq!(
+        build_heartbeat_payload(None)["d"],
+        0,
+        "无 seq 时 d=0 非 null"
+    );
+}
+
+#[test]
+fn b157_track_seq_monotonic() {
+    let mut seq: Option<i64> = None;
+    assert!(track_seq(&mut seq, Some(5)), "None→5 首帧接收");
+    assert_eq!(seq, Some(5));
+    assert!(
+        !track_seq(&mut seq, Some(3)),
+        "回退 seq 拒绝（乱序/重放帧不倒退）"
+    );
+    assert_eq!(seq, Some(5));
+    assert!(track_seq(&mut seq, Some(6)), "前进正常接收");
+    assert_eq!(seq, Some(6));
+    assert!(!track_seq(&mut seq, Some(0)), "s≤0 非法值忽略");
+    assert!(!track_seq(&mut seq, None), "无 s 帧（ack 等）不推进");
+    assert_eq!(seq, Some(6));
+}
+
+#[test]
+fn b157_parse_hello_interval() {
+    assert_eq!(
+        parse_hello_interval(Some(&serde_json::json!({"heartbeat_interval": 30000}))),
+        Some(30000)
+    );
+    assert_eq!(
+        parse_hello_interval(Some(&serde_json::json!({}))),
+        None,
+        "缺字段回退固定节奏"
+    );
+    assert_eq!(
+        parse_hello_interval(Some(&serde_json::json!({"heartbeat_interval": 0}))),
+        None,
+        "零值非法回退"
+    );
+    assert_eq!(
+        parse_hello_interval(Some(&serde_json::json!("garbage"))),
+        None,
+        "d 非对象诚实 None"
+    );
+    assert_eq!(parse_hello_interval(None), None);
+}
+
+#[test]
+fn b157_parse_invalid_session_resumable() {
+    assert!(
+        parse_invalid_session_resumable(Some(&serde_json::json!(true))),
+        "d=true 立即可 RESUME"
+    );
+    assert!(
+        !parse_invalid_session_resumable(Some(&serde_json::json!(false))),
+        "d=false 会话作废"
+    );
+    assert!(
+        parse_invalid_session_resumable(Some(&serde_json::json!("true"))),
+        "字符串宽容形态"
+    );
+    assert!(!parse_invalid_session_resumable(Some(&serde_json::json!(
+        "false"
+    ))));
+    assert!(!parse_invalid_session_resumable(None), "缺失从严=不可续");
+    assert!(
+        !parse_invalid_session_resumable(Some(&serde_json::json!("garbage"))),
+        "未知值从严=不可续"
+    );
+}
+
+#[test]
+fn b157_dispatch_event_parses_op_and_t() {
+    // HELLO 帧：op 层控制帧（无 t）
+    let hello: QqDispatchEvent =
+        serde_json::from_str(r#"{"op":10,"d":{"heartbeat_interval":30000}}"#).unwrap();
+    assert_eq!(hello.op, Some(OP_HELLO));
+    assert!(hello.t.is_none());
+    // dispatch 帧：带 t 带 s
+    let ev: QqDispatchEvent =
+        serde_json::from_str(r#"{"op":0,"s":12,"t":"C2C_MESSAGE_CREATE","d":{"id":"m1"}}"#)
+            .unwrap();
+    assert_eq!(ev.op, Some(OP_DISPATCH));
+    assert_eq!(ev.s, Some(12));
+    assert_eq!(ev.t.as_deref(), Some("C2C_MESSAGE_CREATE"));
+}
+
+#[test]
+fn b157_intent_group_messages_anchors_botgo_value() {
+    // botgo websocket_intent.go：IntentGroupMessages = 1 << 25
+    // （同时覆盖 GROUP_AT_MESSAGE_CREATE 与 C2C_MESSAGE_CREATE）
+    assert_eq!(INTENT_GROUP_MESSAGES, 1 << 25);
+    assert_eq!(INTENT_GROUP_MESSAGES, 33554432);
+}
+
+#[test]
+fn b157_opcode_table_anchors_botgo_values() {
+    // botgo websocket_opcode.go iota 序列逐值锚定
+    assert_eq!(OP_DISPATCH, 0);
+    assert_eq!(OP_HEARTBEAT, 1);
+    assert_eq!(OP_IDENTIFY, 2);
+    assert_eq!(OP_RESUME, 6);
+    assert_eq!(OP_RECONNECT, 7);
+    assert_eq!(OP_INVALID_SESSION, 9);
+    assert_eq!(OP_HELLO, 10);
+    assert_eq!(OP_HEARTBEAT_ACK, 11);
+}

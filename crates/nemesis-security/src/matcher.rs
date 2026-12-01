@@ -3,7 +3,6 @@
 //! Provides wildcard/glob matching for file paths, command patterns, and domain patterns.
 //! Matches the Go implementation in `module/security/matcher.go`.
 
-use regex::Regex;
 use unicode_normalization::UnicodeNormalization;
 
 /// Check if a target matches a pattern with wildcard support.
@@ -64,9 +63,9 @@ pub fn match_path_rule(pattern: &str, target: &str) -> bool {
 /// Convert a wildcard pattern to a regex and match against the target.
 fn do_match(pattern: &str, target: &str) -> bool {
     let regex_pattern = wildcard_to_regex(pattern);
-    match Regex::new(&regex_pattern) {
-        Ok(re) => re.is_match(target),
-        Err(_) => false,
+    match nemesis_utils::regex_cache::compiled(&regex_pattern) {
+        Some(re) => re.is_match(target),
+        None => false,
     }
 }
 
@@ -133,9 +132,9 @@ pub fn match_command_pattern(pattern: &str, command: &str) -> bool {
     let regex_body = quoted.replace(WILDCARD_PLACEHOLDER, ".*");
     let regex_pattern = format!("^{}$", regex_body);
 
-    match Regex::new(&regex_pattern) {
-        Ok(re) => re.is_match(command),
-        Err(_) => false,
+    match nemesis_utils::regex_cache::compiled(&regex_pattern) {
+        Some(re) => re.is_match(command),
+        None => false,
     }
 }
 
@@ -456,9 +455,9 @@ pub fn match_domain_pattern(pattern: &str, domain: &str) -> bool {
     let p = p.replace(DOT_PLACEHOLDER, "\\.");
 
     let regex_pattern = format!("^{}$", p);
-    match Regex::new(&regex_pattern) {
-        Ok(re) => re.is_match(&domain),
-        Err(_) => false,
+    match nemesis_utils::regex_cache::compiled(&regex_pattern) {
+        Some(re) => re.is_match(&domain),
+        None => false,
     }
 }
 
@@ -517,6 +516,8 @@ pub fn match_network_rule(pattern: &str, target: &str) -> bool {
     match_domain_pattern(pattern, target)
 }
 
+#[cfg(test)]
+mod cache_tests;
 #[cfg(test)]
 mod cov_tests;
 #[cfg(test)]

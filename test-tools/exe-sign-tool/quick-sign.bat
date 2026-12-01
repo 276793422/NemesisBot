@@ -10,10 +10,10 @@ setlocal enabledelayedexpansion
 
 if "%~1"=="" (
   echo Usage: quick-sign.bat ^<executable-path^>
-  echo   给指定可执行文件加签名，然后验证检测。
-  echo   首次运行自动生成密钥（keygen），之后复用 keys\ 目录。
+  echo   Signs the given executable, then verifies the signature.
+  echo   Keys are generated on first run and reused from keys\ afterwards.
   echo.
-  echo   例: quick-sign.bat C:\path\to\app.exe
+  echo   Example: quick-sign.bat C:\path\to\app.exe
   exit /b 1
 )
 
@@ -46,7 +46,7 @@ if errorlevel 1 ( echo SIGN FAILED & exit /b 1 )
 REM [3/3] 验证检测（--key-dir 自动找 pub+sym）
 echo [3/3] verify:
 cargo run -q -p exe-sign-tool -- verify "%TARGET%" --key-dir "%KEYS%"
-if errorlevel 1 ( echo VERIFY FAILED -^> 文件可能已被篡改或密钥不匹配 & exit /b 1 )
+if errorlevel 1 ( echo VERIFY FAILED -^> file may be tampered or keys mismatched & exit /b 1 )
 
 echo.
 echo DONE: %TARGET%  signed and verified OK.

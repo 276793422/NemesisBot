@@ -45,6 +45,9 @@ mod fs;
 mod interactive;
 mod mcp;
 mod memory_skills;
+// skill_manage create 面列表可见性形态闸（BUG-20261201-166）。
+#[cfg(test)]
+mod memory_skills_tests;
 mod messaging;
 mod misc;
 mod read_image;

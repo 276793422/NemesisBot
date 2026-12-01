@@ -51,7 +51,7 @@ vi.mock('../../lib/appBase', () => ({
   apiUrl: (p: string) => `http://test.local${p}`,
   wsUrl: (p: string) => `ws://test.local${p}`,
 }))
-vi.mock('../../wsResponseHandler', () => ({ handleWSResponse: () => false }))
+vi.mock('../../wsResponseHandler', () => ({ handleWSResponse: () => false, failAllPendingRequests: () => {} }))
 vi.mock('../../useWSAPI', () => ({ initWSAPI: () => {} }))
 
 beforeEach(() => {

@@ -3,7 +3,7 @@ REM TestAIServer 测试脚本 - testai-5.0 安全文件操作模型
 REM 用于测试文件操作和安全审批功能
 
 echo ========================================
-echo TestAIServer - testai-5.0 测试
+echo TestAIServer - testai-5.0 security test
 echo ========================================
 echo.
 
@@ -11,12 +11,12 @@ REM 启动服务器（新窗口）
 start "TestAIServer" testaiserver.exe
 
 REM 等待服务器启动
-echo 等待服务器启动...
+echo Waiting for server to start...
 timeout /t 3 /nobreak > nul
 
 echo.
 echo ========================================
-echo 测试 1: 列出所有模型
+echo Test 1: list all models
 echo ========================================
 echo.
 curl -s http://localhost:8080/v1/models
@@ -26,7 +26,7 @@ echo.
 timeout /t 2 /nobreak > nul
 
 echo ========================================
-echo 测试 2: file_delete 操作（CRITICAL 风险）
+echo Test 2: file_delete op (CRITICAL risk)
 echo ========================================
 echo.
 curl -s -X POST http://localhost:8080/v1/chat/completions ^
@@ -38,7 +38,7 @@ echo.
 timeout /t 2 /nobreak > nul
 
 echo ========================================
-echo 测试 3: file_read 操作（HIGH 风险）
+echo Test 3: file_read op (HIGH risk)
 echo ========================================
 echo.
 curl -s -X POST http://localhost:8080/v1/chat/completions ^
@@ -50,7 +50,7 @@ echo.
 timeout /t 2 /nobreak > nul
 
 echo ========================================
-echo 测试 4: file_write 操作（MEDIUM 风险）
+echo Test 4: file_write op (MEDIUM risk)
 echo ========================================
 echo.
 curl -s -X POST http://localhost:8080/v1/chat/completions ^
@@ -62,7 +62,7 @@ echo.
 timeout /t 2 /nobreak > nul
 
 echo ========================================
-echo 测试 5: dir_create 操作（LOW 风险）
+echo Test 5: dir_create op (LOW risk)
 echo ========================================
 echo.
 curl -s -X POST http://localhost:8080/v1/chat/completions ^
@@ -74,15 +74,15 @@ echo.
 timeout /t 2 /nobreak > nul
 
 echo ========================================
-echo 测试完成！
+echo All tests done.
 echo ========================================
 echo.
-echo 说明：
-echo - 所有测试都返回工具调用（tool_calls）
-echo - 可以用来测试 NemesisBot 的安全审批功能
-echo - 不同风险级别会触发不同的安全策略
+echo Notes:
+echo - All tests return tool_calls
+echo - Used to test NemesisBot security approval flow
+echo - Different risk levels trigger different security policies
 echo.
-echo 在 NemesisBot 中使用：
+echo To use in NemesisBot:
 echo nemesisbot model add --model test/testai-5.0 --base http://127.0.0.1:8080/v1 --key test-key --default
 echo.
 pause

@@ -1036,6 +1036,10 @@ impl RequestLogger {
 
 /// Resolve the log directory path.
 ///
+/// - `~` 前缀先经 [`nemesis_config::expand_tilde`] 展开到家目录
+///   （BUG-20261201-154 同族：手编 config `log_dir: "~/x"` 此前不识 `~`，
+///   按相对路径落 `<workspace>/~/x` 字面波浪号目录；与 nemesisbot
+///   logging.general 读侧 parse_general_logging 同修）。
 /// - If log_dir is absolute, use it as-is.
 /// - If log_dir is relative, join it with workspace.
 ///
@@ -1043,11 +1047,12 @@ impl RequestLogger {
 /// `logs/request_logs/_no_session/` 安全网时需要同款根解析
 /// （主 observer 在本 crate 内、集群 observer 在 nemesisbot）。
 pub fn resolve_log_path(log_dir: &str, workspace: &Path) -> PathBuf {
-    let path = Path::new(log_dir);
+    let expanded = nemesis_config::expand_tilde(log_dir);
+    let path = expanded.as_path();
     if path.is_absolute() {
         path.to_path_buf()
     } else {
-        workspace.join(log_dir)
+        workspace.join(&expanded)
     }
 }
 

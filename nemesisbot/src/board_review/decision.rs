@@ -545,6 +545,11 @@ pub(super) struct ReviewCtx {
 }
 
 impl ReviewCtx {
+    // 测试专用首段评审构造器：唯一消费方是 cfg(test) 的 tests.rs（10 处）。
+    // 生产代码零调用 → 非 test 构建下 dead_code 堵闸（BUG-20261201-144，
+    // CI Linux clippy exit 101）。cfg(test) 门掉：release 产物不携带死代码，
+    // test 构建下有消费方不触发 lint。
+    #[cfg(test)]
     pub(super) fn first_stage() -> Self {
         Self {
             allow_selfcheck: true,

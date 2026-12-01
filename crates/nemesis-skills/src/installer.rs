@@ -605,6 +605,12 @@ impl SkillInstaller {
                 slug, e
             ))
         })?;
+        // 列表可见性形态闸（BUG-20261201-166，与 registry 臂同源）：
+        // GitHub repo 名合法字符含点/下划线（`my_tool.v2`），直装落盘后
+        // 扫描闸拒绝 → 僵尸技能。在无任何网络语句之前诚实拒绝。
+        crate::types::validate_skill_name_shape(&slug).map_err(|e| {
+            NemesisError::Validation(format!("invalid skill slug '{}': {}", slug, e))
+        })?;
         let skill_dir = self.workspace.join("skills").join(&slug);
         if skill_dir.exists() {
             return Err(NemesisError::Validation(format!(
@@ -978,6 +984,14 @@ impl SkillInstaller {
                 "path traversal denied: invalid skill slug '{}': {}",
                 slug, e
             ))
+        })?;
+        // 列表可见性形态闸（BUG-20261201-166）：装上必须可见。
+        // identifier 是路径安全闸（允许下划线/点/CJK），扫描闸
+        // （list_skills）只认 kebab 形态——两闸分裂时 install 成功落盘
+        // 但技能永不入列（僵尸技能，Dashboard 裸目录列表照常显示）。
+        // 在 staging 清理之前拒绝，诚实报错而非静默装残。
+        crate::types::validate_skill_name_shape(slug).map_err(|e| {
+            NemesisError::Validation(format!("invalid skill slug '{}': {}", slug, e))
         })?;
 
         let manager = self.registry_manager.as_ref().ok_or_else(|| {

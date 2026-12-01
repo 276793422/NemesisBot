@@ -91,3 +91,76 @@ fn test_resolve_trust_entry_single_entry_variants() {
     assert!(resolve_trust_entry(&store, &Some("a".repeat(64)), &None).is_err());
     assert!(resolve_trust_entry(&store, &None, &None).is_err());
 }
+
+// BUG-20261201-163 延伸回归锁：plugin sign 写回面原子化（写回调用换
+// write_file_atomic 单一出口，与 plugin registry/lockfile 同纪律）。本用例
+// 钉 sign_manifest 纯函数输出不变量——它是写回载体的唯一来源：
+// ① 旧 [signature] 表剥离（防旧签名残留：换钥重签时旧签名若不剥，
+//    验签侧读到陈旧公钥/签名对 = 永远失配）；② 其余表保形保留
+//    （toml_edit format-preserving，用户手写注释/顺序不丢）；
+// ③ 签名表四键齐且 public-key 与签名钥一致。
+#[test]
+fn test_sign_manifest_strips_old_signature_and_preserves_tables() {
+    let kp = nemesis_security::signature::generate_key_pair().expect("keygen");
+    let raw = [
+        "[plugin]",
+        "slug = \"demo\"",
+        "version = \"1.0.0\"",
+        "",
+        "[signature]",
+        "algorithm = \"ed25519\"",
+        "public-key = \"deadbeef_old\"",
+        "signature = \"old-sig-bits\"",
+        "signed-at = \"2026-01-01T00:00:00Z\"",
+        "",
+        "[permissions]",
+        "x-secret = [\"api_key\"]",
+    ]
+    .join("\n");
+
+    let (signed, public_key) = sign_manifest(&raw, &kp.private_key).expect("sign");
+    assert_eq!(public_key, kp.public_key, "返回公钥须与签名钥一致");
+
+    let doc = signed
+        .parse::<toml_edit::DocumentMut>()
+        .expect("签名产物必须仍是可解析 TOML（原子写回的载体）");
+    // ① 旧签名剥离 + 新公钥落位。
+    let sig = doc.get("signature").expect("签名表必须在");
+    assert_eq!(
+        sig.get("public-key").and_then(|v| v.as_str()),
+        Some(kp.public_key.as_str()),
+        "旧 public-key 必须被剥离换新"
+    );
+    assert_ne!(
+        sig.get("signature").and_then(|v| v.as_str()),
+        Some("old-sig-bits"),
+        "旧签名字节不得残留"
+    );
+    for key in ["algorithm", "public-key", "signature", "signed-at"] {
+        assert!(sig.get(key).is_some(), "签名表缺键 {key}");
+    }
+    // ② 其余表保形。
+    assert_eq!(
+        doc.get("plugin")
+            .and_then(|t| t.get("slug"))
+            .and_then(|v| v.as_str()),
+        Some("demo"),
+        "plugin 表内容不得丢"
+    );
+    assert!(doc.get("permissions").is_some(), "permissions 表不得丢");
+    // 再签名幂等：对已签产物重签 = 旧签名剥净 + 新签名落位（换钥重签路径）。
+    let kp2 = nemesis_security::signature::generate_key_pair().expect("keygen2");
+    let (re_signed, re_pub) = sign_manifest(&signed, &kp2.private_key).expect("re-sign");
+    let re_doc = re_signed
+        .parse::<toml_edit::DocumentMut>()
+        .expect("重签产物必须可解析");
+    assert_eq!(
+        re_doc
+            .get("signature")
+            .and_then(|t| t.get("public-key"))
+            .and_then(|v| v.as_str()),
+        Some(kp2.public_key.as_str()),
+        "重签必须换到新钥（旧钥公钥不得残留）"
+    );
+    assert_eq!(re_pub, kp2.public_key);
+}

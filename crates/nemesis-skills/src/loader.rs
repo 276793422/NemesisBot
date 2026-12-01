@@ -10,16 +10,13 @@ use tracing::{debug, warn};
 use crate::lint::SkillLinter;
 use crate::types::SkillInfo;
 
-const MAX_NAME_LENGTH: usize = 64;
 const MAX_DESCRIPTION_LENGTH: usize = 1024;
 
 /// Validates a skill name: alphanumeric with hyphens.
 fn is_valid_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > MAX_NAME_LENGTH {
-        return false;
-    }
-    let re = Regex::new(r"^[a-zA-Z0-9]+(-[a-zA-Z0-9]+)*$").unwrap();
-    re.is_match(name)
+    // 形态规则单一真相源在 types::validate_skill_name_shape（安装面同源
+    // 消费，BUG-20261201-166：两闸分裂 = 装上但永不可见的僵尸技能）。
+    crate::types::validate_skill_name_shape(name).is_ok()
 }
 
 /// XML-escape special characters.

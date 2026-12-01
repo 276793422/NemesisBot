@@ -460,7 +460,10 @@ pub async fn run(local: bool, action: PluginAction) -> Result<()> {
             let raw = std::fs::read_to_string(&manifest)
                 .map_err(|e| anyhow::anyhow!("读 {}: {e}", manifest))?;
             let (signed, public_key) = sign_manifest(&raw, &key)?;
-            std::fs::write(&manifest, signed.as_bytes())?;
+            // 原子写（与 plugin registry/lockfile 同纪律）：清单是签名权威
+            // 载体，原地覆写写中段进程死亡 = 半截 TOML 永久占据清单路径。
+            nemesis_utils::write_file_atomic(&manifest, signed.as_bytes(), 0o644)
+                .map_err(anyhow::Error::msg)?;
             println!("已签名：{}", manifest);
             println!("  公钥(hex64) : {public_key}");
             println!(

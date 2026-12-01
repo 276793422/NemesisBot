@@ -34,7 +34,7 @@ tracing = { workspace = true }
 async-trait = { workspace = true }
 parking_lot = { workspace = true }
 uuid = { workspace = true }
-url = "2"
+url = { workspace = true }
 ipnet = "2"
 ed25519-dalek = { workspace = true }
 rand = { workspace = true }

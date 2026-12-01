@@ -683,14 +683,28 @@ fn hot_reload_new_pair_takes_effect_without_rebuild() {
         },
     )
     .unwrap();
-    let got = resolve_tool_path_with_redirect(
-        &b.to_string_lossy(),
-        None,
-        FenceOpFamily::WriteDelete,
-        Some(env.handle.as_ref()),
-    )
-    .unwrap();
-    assert_eq!(got, env.info_b.join("AGENTS.md"), "新 pair 应热生效");
+    // Windows 文件时间戳取自内核 timer tick（~15.6ms 粒度）：毫秒级相邻的
+    // 两次写盘可能落同一 tick（新旧 mtime 全等）→ mtime 缓存按契约返回旧
+    // 配置（本地 5/5 绿；CI 高载 Windows shard 2 实红一例，
+    // BUG-20261201-149；Linux 纳秒时钟永不复现）。契约面是「mtime 变了
+    // 必重读」——tick 推进后必然不等：轮询至重定向出现（10ms×200=2s，
+    // ≈100 tick 余量），不 sleeps-死等单发。
+    let expect = env.info_b.join("AGENTS.md");
+    let mut got = b.clone();
+    for _ in 0..200 {
+        got = resolve_tool_path_with_redirect(
+            &b.to_string_lossy(),
+            None,
+            FenceOpFamily::WriteDelete,
+            Some(env.handle.as_ref()),
+        )
+        .unwrap();
+        if got == expect {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(got, expect, "新 pair 应热生效");
 }
 
 // ---------------------------------------------------------------------------

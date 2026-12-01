@@ -374,6 +374,7 @@ pub fn cli_detail(command: &str) -> Result<String, String> {
   set-size <name> <量>      设参数量（如 30B，辅助 auto 检测）
   set-real-name <name> <名> 设真实模型名（opaque 别名辅助检测）
   set-stream <name> <auto|yes|no>  per-model 流式开关
+  set-vision <name> <auto|yes|no>  per-model 图像输入钉死（auto/空清除回解析链：探针>名字关键词>默认放行）
   set-compact-context <name> <N>   per-model 绝对压缩点（token）
   set-effort <name> <档位>  设推理努力档位（off 清除）
   probe <name>              能力探针（8 题实测写回 tier + vision_probe）

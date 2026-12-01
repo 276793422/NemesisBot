@@ -310,12 +310,14 @@ impl CcHookGroup {
             Some(alias) => vec![alias, raw_tool],
             None => vec![raw_tool],
         };
-        match regex::Regex::new(pattern) {
-            Ok(re) => candidates.iter().any(|c| re.is_match(c)),
-            Err(_) => {
+        match nemesis_utils::regex_cache::compiled(pattern) {
+            Some(re) => candidates.iter().any(|c| re.is_match(c)),
+            None => {
                 // 无效正则：加载期 parse_cc_hooks → warn_invalid_matchers 已
                 // 逐条 warn（BUG-20261117-054 前该承诺从未落地）；此处按
                 // 既定语义退化为字面量子串匹配，每次调用不再打日志。
+                // （compiled 对非法 pattern 不缓存 → 每次都走本分支；BUG-
+                // 20261201-165 起合法 pattern 走共享编译缓存，不再每调用重编译。）
                 candidates.iter().any(|c| c.contains(pattern.as_str()))
             }
         }

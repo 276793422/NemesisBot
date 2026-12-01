@@ -695,6 +695,80 @@ async fn approval_manager_maps_verdicts_and_fails_closed() {
     assert!(v2.note.is_some());
 }
 
+/// BUG-20261201-161 回归锁：ACP 审批桥必须**双写**——auditor 自身的
+/// approval_manager 槽是 ABAC ask 判词的唯一读取点（gateway runtime
+/// 同款），只写 shared.approval_slot 时 auditor 槽恒 None → ask 规则
+/// fail-closed 立拒（实机实录：delete:*→ask 全部 30ms 内 denied，
+/// `session/request_permission` 永不发出，编辑器审批面整体失效）。
+/// 本锁走真实链路：production 规则装载器灌入 delete:*→ask →
+/// `wire_approval_bridge` → `request_permission_tracked` 必须发出
+/// permission 请求帧（auditor 槽已接桥）→ 编辑器裁决 allow_once 回灌 →
+/// 放行 + 请求 id 回传。
+#[cfg(feature = "security")]
+#[tokio::test(flavor = "multi_thread")]
+async fn approval_bridge_wires_auditor_slot_and_routes_ask_end_to_end() {
+    use nemesis_security::auditor::OperationRequest;
+    use nemesis_security::types::{DangerLevel, OperationType};
+
+    // ① 生产同源：SecurityPlugin + 规则装载器灌入 delete:*→ask。
+    let plugin = Arc::new(nemesis_security::pipeline::SecurityPlugin::new(
+        nemesis_security::pipeline::SecurityPluginConfig::default(),
+    ));
+    let dir = tempfile::TempDir::new().unwrap();
+    let cfg_path = dir.path().join("config.security.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"default_action":"allow","file_rules":{"delete":[{"pattern":"*","action":"ask"}]}}"#,
+    )
+    .unwrap();
+    crate::security_setup::load_security_rules(&plugin, &cfg_path);
+
+    // ② 桥接线（修复单点）。
+    let mut shared = crate::agent_factory::SharedResources::default();
+    shared.security_plugin = Some(Arc::clone(&plugin));
+    let pending = Arc::new(PendingPermissions::new());
+    let (tx, mut rx) = mpsc::channel::<Value>(16);
+    let gate = Arc::new(PermissionGate::new(
+        "sess-t".to_string(),
+        tx,
+        Arc::clone(&pending),
+    ));
+    wire_approval_bridge(&shared, &gate, None);
+
+    // pin 1：auditor 槽必须已被接线（本 BUG 的直接缺陷面）。
+    assert!(
+        plugin.auditor().get_approval_manager().is_some(),
+        "wire_approval_bridge 必须同时写 auditor 的 approval_manager 槽"
+    );
+
+    // pin 2：ask 判词全链路——delete 命中 * → ask → 桥发 permission
+    // 请求帧 → 编辑器回 allow_once → 放行且请求 id 回传。
+    let req = OperationRequest {
+        id: "req-t".to_string(),
+        op_type: OperationType::FileDelete,
+        danger_level: DangerLevel::High,
+        source: "acp".to_string(),
+        target: "C:\\tmp\\probe.txt".to_string(),
+        ..Default::default()
+    };
+    let aud = plugin.auditor();
+    let handle = tokio::spawn(async move { aud.request_permission_tracked(&req, None) });
+    let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("5s 内必须收到 permission 请求帧（未接线时 auditor 立拒，此帧永不出现）")
+        .expect("outbound 通道开启");
+    assert_eq!(frame["method"], "session/request_permission");
+    let rpc_id = frame["id"].as_str().expect("string rpc id").to_string();
+    assert_eq!(frame["params"]["toolCall"]["toolCallId"], rpc_id.as_str());
+    assert!(pending.resolve(
+        &rpc_id,
+        Some(&json!({"outcome": {"outcome": "selected", "optionId": "allow_once"}}))
+    ));
+    let (allowed, reason, decided_req) = handle.await.unwrap();
+    assert!(allowed, "allow_once 裁决必须放行，reason={reason:?}");
+    assert_eq!(decided_req.as_deref(), Some("req-t"));
+}
+
 #[tokio::test]
 async fn gate_denies_when_outbound_closed() {
     let (tx, rx) = mpsc::channel::<Value>(16);

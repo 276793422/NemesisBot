@@ -816,12 +816,15 @@ async fn test_skills_tools_with_loader() {
 fn test_register_extended_tools() {
     let tools = register_extended_tools(None, None, None);
     assert!(tools.contains_key("web_fetch"));
-    assert!(tools.contains_key("memory_search"));
-    assert!(tools.contains_key("memory_store"));
-    assert!(tools.contains_key("memory_forget"));
-    assert!(tools.contains_key("memory_list"));
-    assert!(tools.contains_key("skills_list"));
-    assert!(tools.contains_key("skills_info"));
+    // BUG-20261201-158：memory_executor=None（基线形态）= memory 四工具
+    // 不注册（能力缺席=工具缺席），不再出现死工具假供给。
+    assert!(!tools.contains_key("memory_search"));
+    assert!(!tools.contains_key("memory_store"));
+    assert!(!tools.contains_key("memory_forget"));
+    assert!(!tools.contains_key("memory_list"));
+    // 同族（横向修）：skills_loader=None = skills_list/skills_info 不注册。
+    assert!(!tools.contains_key("skills_list"));
+    assert!(!tools.contains_key("skills_info"));
 }
 
 #[test]
@@ -1725,12 +1728,15 @@ fn test_register_shared_tools_default() {
     // Default config: no web search, no cluster, no spawn, no MCP
     assert!(tools.contains_key("message"));
     assert!(tools.contains_key("web_fetch"));
-    assert!(tools.contains_key("memory_search"));
-    assert!(tools.contains_key("memory_store"));
-    assert!(tools.contains_key("memory_forget"));
-    assert!(tools.contains_key("memory_list"));
-    assert!(tools.contains_key("skills_list"));
-    assert!(tools.contains_key("skills_info"));
+    // BUG-20261201-158：Default（memory_executor=None）= memory 四工具
+    // 不注册（与同表 spawn/web_search/cluster_rpc 的 None=缺席口径一致）；
+    // 同族 skills_loader=None = skills_list/skills_info 不注册。
+    assert!(!tools.contains_key("memory_search"));
+    assert!(!tools.contains_key("memory_store"));
+    assert!(!tools.contains_key("memory_forget"));
+    assert!(!tools.contains_key("memory_list"));
+    assert!(!tools.contains_key("skills_list"));
+    assert!(!tools.contains_key("skills_info"));
     assert!(!tools.contains_key("web_search"));
     assert!(!tools.contains_key("cluster_rpc"));
     assert!(!tools.contains_key("spawn"));
@@ -2178,12 +2184,36 @@ fn test_register_extended_tools_base_count() {
     let tools = register_extended_tools(None, None, None);
     assert!(tools.len() >= 6);
     assert!(tools.contains_key("web_fetch"));
+    // BUG-20261201-158：None executor = memory 四工具缺席（条件注册）；
+    // 同族 skills_loader=None = skills_list/skills_info 缺席。
+    assert!(!tools.contains_key("memory_search"));
+    assert!(!tools.contains_key("memory_store"));
+    assert!(!tools.contains_key("memory_forget"));
+    assert!(!tools.contains_key("memory_list"));
+    assert!(!tools.contains_key("skills_list"));
+    assert!(!tools.contains_key("skills_info"));
+}
+
+// BUG-20261201-158 回归锁（正臂）：memory_executor=Some 时四工具全部
+// 在场——条件注册只裁缺席臂，不裁在席臂。
+#[test]
+fn test_register_shared_tools_with_memory_executor() {
+    // 泄漏 tempdir（进程退出即回收）：executor 生命周期跨测试体。
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().to_path_buf();
+    std::mem::forget(tmp);
+    let cfg = nemesis_memory::manager::Config::new(&path);
+    let mgr = Arc::new(nemesis_memory::manager::MemoryManager::new(&cfg));
+    let exec = Arc::new(nemesis_memory::memory_tools::MemoryToolExecutor::new(mgr));
+    let config = SharedToolConfig {
+        memory_executor: Some(exec),
+        ..Default::default()
+    };
+    let tools = register_shared_tools(&config);
     assert!(tools.contains_key("memory_search"));
     assert!(tools.contains_key("memory_store"));
     assert!(tools.contains_key("memory_forget"));
     assert!(tools.contains_key("memory_list"));
-    assert!(tools.contains_key("skills_list"));
-    assert!(tools.contains_key("skills_info"));
 }
 
 #[test]

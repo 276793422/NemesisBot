@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::paths::resolve_typed_agent_home_in_workspace;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 fn seg_of(key: &str) -> Option<&'static str> {
     session_kind(key).type_segment()
@@ -261,19 +261,33 @@ fn type_segment_whitelist() {
 
 #[test]
 fn typed_home_resolution() {
-    let ws = Path::new("C:\\ws");
+    // 平台中立基座（BUG-20261201-145）："C:\ws" 在 Linux 是含反斜杠字面量
+    // 的相对组件，join 出混合分隔符 vs 纯反斜杠期望值必红（CI Linux shard
+    // exit 100）。期望值改用同一基座逐段 push 构造——断言的是段序不变量
+    // （类型段位置 / 扁平位 / agent 收口分叉），分隔符随平台语义。
+    let ws = Path::new(if cfg!(windows) { "C:\\ws" } else { "/ws" });
+    let seg_home = |ty: Option<&str>, id: &str| {
+        let mut p = ws.to_path_buf();
+        p.push("agents");
+        if let Some(t) = ty {
+            p.push(t);
+        }
+        p.push(id);
+        p.push("home");
+        p
+    };
     // 类型段在场 → agents/{类型}/{id}/home
     let home =
         resolve_typed_agent_home_in_workspace(ws, Some("chat"), "0f3a9c2e8b7d4e1aa2c4d5e6f7081923");
     assert_eq!(
         home,
-        PathBuf::from("C:\\ws\\agents\\chat\\0f3a9c2e8b7d4e1aa2c4d5e6f7081923\\home")
+        seg_home(Some("chat"), "0f3a9c2e8b7d4e1aa2c4d5e6f7081923")
     );
     let proj = resolve_typed_agent_home_in_workspace(ws, Some("project"), "abc");
-    assert_eq!(proj, PathBuf::from("C:\\ws\\agents\\project\\abc\\home"));
+    assert_eq!(proj, seg_home(Some("project"), "abc"));
     // 类型段缺席 → 存量扁平位（拍板 4：agents/{id}/home 永久保留）
     let flat = resolve_typed_agent_home_in_workspace(ws, None, "abc");
-    assert_eq!(flat, PathBuf::from("C:\\ws\\agents\\abc\\home"));
+    assert_eq!(flat, seg_home(None, "abc"));
     // 实体函数已收口进 agent/ 词段（2026-11-30）——与扁平位刻意分叉，
     // 不再同源（扁平位只剩会话存量语义）。
     assert_ne!(
@@ -282,7 +296,7 @@ fn typed_home_resolution() {
     );
     assert_eq!(
         crate::paths::resolve_agent_home_in_workspace(ws, "abc"),
-        PathBuf::from("C:\\ws\\agents\\agent\\abc\\home")
+        seg_home(Some("agent"), "abc")
     );
     // agent_id 消毒随行（sanitize_agent_id 白名单）
     let sanitized = resolve_typed_agent_home_in_workspace(ws, Some("im"), "..\\evil");
