@@ -2902,11 +2902,16 @@ fn format_ago(d: std::time::Duration) -> String {
     }
 }
 
-// BUG-20261201-127：防火墙诊断文本判定抽纯函数（无 cfg——消费方在
-// 各平台 check_platform_firewall，解析逻辑本身是纯文本、全平台可测）。
+// BUG-20261201-127：防火墙诊断文本判定抽纯函数。唯一生产消费点在
+// cfg(windows) 的 check_platform_firewall Windows 臂内——非 Windows 平台
+// 该臂被 cfg 掉，零调用方即 dead_code（BUG-20261201-137：CI Linux clippy
+// exit 101）。解析逻辑纯文本、测试全平台可测，故不 cfg(windows) 门函数
+// 本体（会杀掉 Linux 上的单测），而是镜像 parse_ufw_ports_allowed 的
+// 精确豁免模式：非 Windows lib 构建允许 dead_code，测试消费不计入。
 
 /// Windows 防火墙状态三态（[`parse_fw_state_output`] 输出）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 enum FwState {
     Enabled,
     Disabled,
@@ -2929,6 +2934,7 @@ enum FwState {
 /// 漏语言词表时落 Enabled = 继续检查规则存在性，最坏多提示一次「规则缺失」
 /// （假 fail 方向，安全侧）；绝不会像旧逻辑那样把未知语言/命令失败误报成
 /// 「未启用」假 pass。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn parse_fw_state_output(output: Option<&str>) -> FwState {
     let Some(s) = output else {
         return FwState::Unknown;
