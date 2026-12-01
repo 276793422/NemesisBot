@@ -477,3 +477,102 @@ fn mandate_pins_and_iroh_sections_coexist() {
         "iroh 段写入不冲掉 mandate 段"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261201-142 回归锁：iroh 管理面 admin_trust_*（TOFU_PIN_LOCK 锁内
+// load-or-new → op → save）。此前 CLI/WSAPI 直调 TrustBook 方法绕锁，锁内
+// TOFU/mandate 钉存可持陈旧快照整簿 save 抹掉并发写入的吊销（吊销丢失 =
+// 安全面回归；裁决层兜底只在条目存活时成立）。
+// ---------------------------------------------------------------------------
+
+use super::{admin_trust_add, admin_trust_revoke, admin_trust_unrevoke};
+
+/// 语义保持钉死：簿缺席 = 创建（regime 激活唯一路径）；revoke 移 trusted +
+/// revoked 留痕；unrevoke 清 revoked 不动 trusted（重新信任是显式动作）。
+#[test]
+fn admin_trust_ops_roundtrip_and_absent_book_creation() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path();
+    // 簿缺席：add 创建簿并激活 regime。
+    admin_trust_add(ws, &format!("iroh:{}", "aa".repeat(32))).expect("add");
+    assert!(
+        super::trust_book_path(ws).exists(),
+        "首次写入即建文件（管理面写簿激活）"
+    );
+    let book = TrustBook::load(ws).expect("load").expect("簿已在");
+    assert!(book.is_trusted(&"AA".repeat(32)), "前缀 + 大小写归一命中");
+
+    // revoke：trusted 移除生效 + revoked 留痕。
+    admin_trust_revoke(ws, &"aa".repeat(32)).expect("revoke");
+    let book = TrustBook::load(ws).expect("load").expect("some");
+    assert!(!book.is_trusted(&"aa".repeat(32)), "吊销立即生效");
+    assert_eq!(book.data().revoked.len(), 1, "revoked 留痕");
+
+    // unrevoke：清 revoked，trusted 不自动恢复。
+    admin_trust_unrevoke(ws, &"aa".repeat(32)).expect("unrevoke");
+    let book = TrustBook::load(ws).expect("load").expect("some");
+    assert!(book.data().revoked.is_empty());
+    assert!(
+        !book.is_trusted(&"aa".repeat(32)),
+        "重新信任是显式 trust-add 动作"
+    );
+}
+
+/// 丢失更新回归锁：并发 admin 变更（绕锁直改 = 整簿 last-writer-wins 丢
+/// 并发写入条目）——8 线程各 25 次对自己 key 的 add，全部条目必须存活。
+#[test]
+fn admin_trust_ops_concurrent_no_lost_update() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path().to_path_buf();
+    let key = |i: usize| format!("{:064x}", i);
+    let mut handles = Vec::new();
+    for t in 0..8usize {
+        let ws = ws.clone();
+        let k = key(t);
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..25 {
+                admin_trust_add(&ws, &k).expect("add");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("join");
+    }
+    let book = TrustBook::load(&ws).expect("load").expect("some");
+    for t in 0..8usize {
+        assert!(
+            book.is_trusted(&key(t)),
+            "并发 add 不得丢失条目（绕锁 last-writer-wins 会丢）: key{t}"
+        );
+    }
+    assert_eq!(book.data().trusted.len(), 8, "恰 8 条不重复");
+}
+
+/// 锁族互锁可观测行为：admin 吊销落盘后锁内写者 announce_gate 对该身份
+/// Veto（吊销对 announce 链即时生效）；unrevoke 后 TOFU 首见照常钉存采信。
+#[test]
+fn admin_revoke_interlocks_with_announce_gate() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path();
+    let target = "cc".repeat(32);
+    admin_trust_add(ws, &target).expect("add 激活");
+    assert_eq!(
+        super::announce_gate(ws, &target),
+        AnnounceVerdict::Adopt,
+        "trusted 采信"
+    );
+    admin_trust_revoke(ws, &target).expect("revoke");
+    assert_eq!(
+        super::announce_gate(ws, &target),
+        AnnounceVerdict::Veto("revoked"),
+        "admin 吊销对 announce 链即时生效"
+    );
+    admin_trust_unrevoke(ws, &target).expect("unrevoke");
+    assert_eq!(
+        super::announce_gate(ws, &target),
+        AnnounceVerdict::Adopt,
+        "unrevoke 后 unknown → TOFU 首见钉存采信"
+    );
+    let book = TrustBook::load(ws).expect("load").expect("some");
+    assert!(book.is_trusted(&target), "TOFU 重新钉存落盘");
+}

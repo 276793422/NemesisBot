@@ -644,10 +644,11 @@ fn roaming_trust_payload(workspace: &Path) -> Result<serde_json::Value, String> 
 }
 
 /// 管理面共享变更臂：hex 校验归一（64 hex + on-curve loud 拒——管理面
-/// 入簿条目影响插件 accept 闸，垃圾条目 = 无声死区）→ load-or-new → op →
-/// 原子落盘（TrustBook::save）→ 返回变更后快照。首次写入即建文件 = regime
-/// 激活唯一路径（与 CLI trust-add/revoke 同源宿主 TrustBook 直操作，零插件
-/// 依赖——CLI 进程/网关进程都可管）。
+/// 入簿条目影响插件 accept 闸，垃圾条目 = 无声死区）→ admin_trust_* 锁内
+/// 变更（TOFU_PIN_LOCK——绕锁直改可被锁内 TOFU 钉存的陈旧快照整簿覆盖丢
+/// 吊销，与 mandate 管理面走 mandate_* 锁内包装同纪律）→ 返回变更后快照。
+/// 首次写入即建文件 = regime 激活唯一路径（与 CLI trust-add/revoke 同源
+/// 锁内包装，零插件依赖——CLI 进程/网关进程都可管）。
 fn roaming_trust_mutate_impl(
     workspace: &str,
     node_id: &str,
@@ -659,16 +660,17 @@ fn roaming_trust_mutate_impl(
         .map_err(|e| format!("node_id 非法: {e}"))?;
     let hex: String = arr.iter().map(|b| format!("{b:02x}")).collect();
     let wspath = Path::new(workspace);
-    let mut book = match TrustBook::load(wspath)? {
-        Some(b) => b,
-        None => TrustBook::from_data(Default::default()),
-    };
     match op {
-        TrustOp::Add => book.trust(&hex),
-        TrustOp::Revoke => book.revoke(&hex),
-        TrustOp::Unrevoke => book.unrevoke(&hex),
+        TrustOp::Add => {
+            nemesis_cluster::roaming::trust::admin_trust_add(wspath, &hex)?;
+        }
+        TrustOp::Revoke => {
+            nemesis_cluster::roaming::trust::admin_trust_revoke(wspath, &hex)?;
+        }
+        TrustOp::Unrevoke => {
+            nemesis_cluster::roaming::trust::admin_trust_unrevoke(wspath, &hex)?;
+        }
     }
-    book.save(wspath)?;
     let trust = roaming_trust_payload(wspath)?;
     let changed_key = match op {
         TrustOp::Add => "added",
