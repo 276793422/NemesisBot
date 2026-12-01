@@ -470,6 +470,30 @@ impl nemesis_security::auditor::ApprovalManager for AcpApprovalManager {
     }
 }
 
+/// 审批桥装配单点（session 装配与回归测试共用）：创建
+/// [`AcpApprovalManager`] 并**双写**两处槽——auditor 自身的
+/// `approval_manager` 槽（ABAC ask 判词的唯一读取点，gateway
+/// runtime.rs:742 同款）+ `shared.approval_slot`（memory/skills 闸的
+/// 延迟解析槽）。缺 auditor 侧写入 = ask 规则 fail-closed 立拒，
+/// `session/request_permission` 永不发出（BUG-20261201-161）。
+#[cfg(feature = "security")]
+fn wire_approval_bridge(
+    shared: &crate::agent_factory::SharedResources,
+    gate: &Arc<PermissionGate>,
+    journal: Option<std::sync::Arc<dyn nemesis_types::approval_journal::ApprovalJournal>>,
+) {
+    let approval_mgr = Arc::new(AcpApprovalManager {
+        gate: Arc::clone(gate),
+        journal,
+    });
+    if let Some(plugin) = shared.security_plugin.as_ref() {
+        let mgr_for_auditor =
+            Arc::clone(&approval_mgr) as Arc<dyn nemesis_security::auditor::ApprovalManager>;
+        plugin.auditor().set_approval_manager(mgr_for_auditor);
+    }
+    *shared.approval_slot.write() = Some(approval_mgr);
+}
+
 // ---------------------------------------------------------------------------
 // 驱动 seams（协议层 ⇄ agent 装配层解耦）
 // ---------------------------------------------------------------------------
@@ -1243,10 +1267,7 @@ impl SessionFactory for RealSessionFactory {
                         }
                     }
                 };
-                *shared.approval_slot.write() = Some(Arc::new(AcpApprovalManager {
-                    gate: Arc::clone(&gate),
-                    journal,
-                }));
+                wire_approval_bridge(&shared, &gate, journal);
             }
             let _ = &gate; // no-security 编译下 gate 仍被 session 持有语义引用
             let instance = nemesis_agent::instance::AgentInstance::new(agent_loop.config().clone());
