@@ -5,7 +5,9 @@
 //! 并在工具分发前拒绝调用。
 //!
 //! 线程安全：`AtomicBool`（廉价检查）+ `tokio::sync:watch`（异步订阅者，
-//! 供未来 「中途打断 LLM 调用」的 select arm 使用）。
+//! 消费点 = LLM 调用 select estop arm：`loop/recovery.rs` 首呼与压缩重呼两处
+//! `subscribe()` 后在 `tokio::select!` 里 `wait_estop_engaged`——engaged 翻转
+//! 即 drop 在飞 `chat` future、reqwest 取消在途 HTTP（R3633 实机 delta 0.03s）。
 //!
 //! 设计要点：状态本体**不**挂在 `AgentLoop` 上（AgentLoop 每次 start/stop
 //! 都重建），而是挂在 `SharedResources`（跨重启存活）。`AgentLoop` 只持有一
@@ -77,7 +79,8 @@ impl EstopState {
         self.engaged.load(Ordering::Acquire)
     }
 
-    /// 订阅触发/释放的状态变化（供未来「中途打断 LLM 调用」钩子用）。
+    /// 订阅触发/释放的状态变化（LLM 中途打断 select arm 的消费入口，
+    /// 见 `loop/recovery.rs`——非未来项，已接线）。
     /// receiver 的当前值即最新状态。
     pub fn subscribe(&self) -> watch::Receiver<bool> {
         self.tx.subscribe()
