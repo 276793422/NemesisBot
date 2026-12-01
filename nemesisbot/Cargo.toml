@@ -343,7 +343,7 @@ toml = { workspace = true }
 toml_edit = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
-dirs = "5"
+dirs = { workspace = true }
 which = "6"
 reqwest = { workspace = true }
 base64 = { workspace = true }

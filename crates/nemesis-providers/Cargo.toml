@@ -20,7 +20,7 @@ parking_lot = { workspace = true }
 dashmap = { workspace = true }
 futures = { workspace = true }
 regex = { workspace = true }
-dirs = "6"
+dirs = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }
