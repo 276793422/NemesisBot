@@ -201,8 +201,12 @@ impl ModuleHandler for ChatHandler {
         }
         // F1（devtool-upgrade 阶段 4）：plan/build 模式切换。与 /plan /build
         // slash 走同一 `set_mode_with_event`（翻转 + ModeChanged 事件发布，
-        // 前端徽标实时刷新）；chat_id 用 `web:{session_id}`——与 agent 事件
-        // pump 的路由前缀约定一致（server.rs pump_agent_events）。
+        // 前端徽标实时刷新）；chat_id 用发起连接级房间 id（`ctx.chat_id` =
+        // `web:{连接id}`，即 SessionManager send_queue 的键——spawn/
+        // compact notice 同款；slash 路径传 msg.chat_id 同域。会话级
+        // `web:{sid}` 不在房间表（BUG-A 两域澄清 + 2026-11-04 spawn 注释
+        // 同结论），WS push 会被 pump 服务端静默丢弃（debug 级日志）——
+        // BUG-20261201-134 由会话 sid 改回连接级，徽标实时刷新恢复）。
         if cmd == "set_mode" {
             let mode_str = data
                 .as_ref()
@@ -212,7 +216,8 @@ impl ModuleHandler for ChatHandler {
             let mode = nemesis_agent::types::AgentMode::parse(mode_str).ok_or_else(|| {
                 format!("unknown mode: {mode_str:?} (expected \"plan\" | \"build\")")
             })?;
-            agent_loop.set_mode_with_event(mode, &session_key, &format!("web:{session_id}"));
+            let notice_chat_id = ctx.chat_id.clone();
+            agent_loop.set_mode_with_event(mode, &session_key, &notice_chat_id);
             return Ok(Some(serde_json::json!({
                 "session_id": session_id,
                 "session_key": session_key,

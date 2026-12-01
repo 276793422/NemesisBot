@@ -133,9 +133,14 @@ pub(crate) async fn handle_chat_stream(
             return;
         }
         let Some(provider) = provider else {
+            // BUG-20261201-133：error + done 双事件收尾（本文件流式契约——
+            // estop 臂同款、文件头「The stream ends with a [DONE] event」同
+            // 源）；此前裸 return 无 done，按 OpenAI 惯例把 EOF-无-[DONE]
+            // 视为断流的客户端会重试/挂等终态。
             yield Ok(SseEvent::default()
                 .event("error")
                 .data(r#"{"error":"No streaming provider configured"}"#));
+            yield Ok(SseEvent::default().event("done").data("[DONE]"));
             return;
         };
 
@@ -214,6 +219,11 @@ pub(crate) async fn handle_chat_stream(
                     yield Ok(SseEvent::default()
                         .event("error")
                         .data(error_json.to_string()));
+                    // BUG-20261201-133：error 后仍发 done 终态（estop 臂同款
+                    // 契约——错误帧之后流必须以 [DONE] 收口，客户端拿到
+                    // retained_partial 恢复半截文本后有序终结，不挂等终态、
+                    // 不按 OpenAI 惯例把 EOF-无-[DONE] 当断流重试烧 token）。
+                    yield Ok(SseEvent::default().event("done").data("[DONE]"));
                     return;
                 }
             }
