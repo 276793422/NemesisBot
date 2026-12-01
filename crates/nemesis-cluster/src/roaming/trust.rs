@@ -365,6 +365,49 @@ pub fn mandate_unrevoke(workspace: &Path, node_id: &str) -> Result<(), String> {
     book.save(workspace)
 }
 
+/// iroh 互信管理面显式变更（CLI/WSAPI 管理面单一写入口）。
+///
+/// **必须走本族而非直调 `TrustBook` 方法**：TOFU_PIN_LOCK 锁内
+/// load-or-new → op → save，与锁内写者（announce TOFU 钉存 / mandate 钉存
+/// 族）互斥——管理面若绕锁直改，锁内写者的整簿 save 可持陈旧快照把刚
+/// 写入的 revoked 条目无声抹掉（吊销丢失 = 安全面回归；裁决层「revoked
+/// 一票否决」兜底只在条目存活于盘时成立）。簿缺席 = 创建（管理面显式写簿
+/// = regime 激活唯一路径，同 mandate_pin_forced / trust-add 先例）。
+/// 跨进程竞态（CLI 进程 vs 网关进程）仍为最后写者胜——进程本地锁不可跨
+/// 进程，运营侧经 trust.list 复核（见 TOFU_PIN_LOCK 注释）。
+pub fn admin_trust_add(workspace: &Path, node_id_hex: &str) -> Result<(), String> {
+    let _serial = TOFU_PIN_LOCK.lock();
+    let mut book = match TrustBook::load(workspace)? {
+        Some(b) => b,
+        None => TrustBook::from_data(TrustBookData::default()),
+    };
+    book.trust(node_id_hex);
+    book.save(workspace)
+}
+
+/// 吊销（同 [`admin_trust_add`] 锁纪律；幂等；trusted 移除生效 + revoked 留痕）。
+pub fn admin_trust_revoke(workspace: &Path, node_id_hex: &str) -> Result<(), String> {
+    let _serial = TOFU_PIN_LOCK.lock();
+    let mut book = match TrustBook::load(workspace)? {
+        Some(b) => b,
+        None => TrustBook::from_data(TrustBookData::default()),
+    };
+    book.revoke(node_id_hex);
+    book.save(workspace)
+}
+
+/// 解除吊销（同 [`admin_trust_add`] 锁纪律；幂等；不动 trusted——重新信任
+/// 是显式 trust-add 动作）。
+pub fn admin_trust_unrevoke(workspace: &Path, node_id_hex: &str) -> Result<(), String> {
+    let _serial = TOFU_PIN_LOCK.lock();
+    let mut book = match TrustBook::load(workspace)? {
+        Some(b) => b,
+        None => TrustBook::from_data(TrustBookData::default()),
+    };
+    book.unrevoke(node_id_hex);
+    book.save(workspace)
+}
+
 // ---------------------------------------------------------------------------
 // announce 采信闸 + dial 吊销 veto。
 //
@@ -375,8 +418,14 @@ pub fn mandate_unrevoke(workspace: &Path, node_id: &str) -> Result<(), String> {
 // （否则首条 announce 激活 allowlist 会让未钉存节点的 accept 全拒）。
 // ---------------------------------------------------------------------------
 
-/// TOFU 钉存进程内串行锁（check-then-pin 原子性；跨进程竞态=整簿替换最后
-/// 写者胜，最坏 trusted 残留脏条目——裁决层 revoked 一票否决兜底无安全后果）。
+/// TOFU 钉存进程内串行锁（check-then-pin 原子性；**全部进程内写者必须经
+/// 锁**——TOFU 钉存 / mandate 钉存族 / 管理面 admin_trust_* 三函数；管理面
+/// 绕锁直改 = 锁内写者持陈旧快照整簿 save 可抹掉并发写入的 revoked 条目，
+/// 吊销丢失 = 安全面回归，裁决层「revoked 一票否决」兜底只在条目存活时
+/// 成立）。跨进程竞态（CLI 进程 vs 网关进程）= 整簿替换最后写者胜——进程
+/// 本地锁不可跨进程，窗口（对方 load→save 毫秒级）内可丢更新，最坏方向是
+/// 吊销被抹；运营侧对跨进程编辑经 trust.list 复核（插件 FFI trust 命令为
+/// 预留面，同属跨进程形态）。
 static TOFU_PIN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// announce 采信闸裁决。

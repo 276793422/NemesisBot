@@ -1475,9 +1475,10 @@ async fn run_roaming(action: RoamingAction, home: &Path) -> Result<()> {
         RoamingAction::TrustAdd { node_id } => {
             let hex = normalize_trust_hex(&node_id)?;
             let regime_was_off = !trust_book_path(&workspace).exists();
-            let mut book = load_trust_book_or_new(&workspace)?;
-            book.trust(&hex);
-            save_trust_book(&workspace, &book)?;
+            // 锁内管理面变更（TOFU_PIN_LOCK——绕锁直改可被锁内 TOFU 钉存的
+            // 陈旧快照整簿覆盖；与 WSAPI 管理面同源 admin_trust_* 包装）。
+            nemesis_cluster::roaming::trust::admin_trust_add(&workspace, &hex)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("Trusted iroh:{hex}");
             if regime_was_off {
                 // L16：写入即建文件 = regime 激活唯一路径——一次性语义说明。
@@ -1527,9 +1528,9 @@ async fn run_roaming(action: RoamingAction, home: &Path) -> Result<()> {
         }
         RoamingAction::Revoke { node_id } => {
             let hex = normalize_trust_hex(&node_id)?;
-            let mut book = load_trust_book_or_new(&workspace)?;
-            book.revoke(&hex);
-            save_trust_book(&workspace, &book)?;
+            // 锁内管理面变更（同 trust-add——admin_trust_* 单一写入口）。
+            nemesis_cluster::roaming::trust::admin_trust_revoke(&workspace, &hex)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("Revoked iroh:{hex}");
             println!(
                 "  三臂生效：其 announce 不再采信 / 新 iroh 连接被拒 / 本节点出站 iroh 拨号 veto。"
@@ -1542,9 +1543,9 @@ async fn run_roaming(action: RoamingAction, home: &Path) -> Result<()> {
         }
         RoamingAction::Unrevoke { node_id } => {
             let hex = normalize_trust_hex(&node_id)?;
-            let mut book = load_trust_book_or_new(&workspace)?;
-            book.unrevoke(&hex);
-            save_trust_book(&workspace, &book)?;
+            // 锁内管理面变更（同 trust-add——admin_trust_* 单一写入口）。
+            nemesis_cluster::roaming::trust::admin_trust_unrevoke(&workspace, &hex)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("Un-revoked iroh:{hex}（重新信任需显式 `cluster roaming trust-add <hex>`）");
             Ok(())
         }
@@ -1633,26 +1634,6 @@ fn normalize_trust_hex(input: &str) -> Result<String> {
     let arr = nemesis_cluster::roaming::node_id_from_hex(bare)
         .map_err(|e| anyhow::anyhow!("node_id 非法: {e}"))?;
     Ok(arr.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-/// 加载信任簿（簿缺席 = regime 未激活 → 空簿起底；读失败 loud 报错——
-/// 激活态下坏簿不允许静默改写覆盖）。
-fn load_trust_book_or_new(workspace: &Path) -> Result<nemesis_cluster::roaming::trust::TrustBook> {
-    match nemesis_cluster::roaming::trust::TrustBook::load(workspace) {
-        Ok(Some(b)) => Ok(b),
-        Ok(None) => Ok(nemesis_cluster::roaming::trust::TrustBook::from_data(
-            Default::default(),
-        )),
-        Err(e) => Err(anyhow::anyhow!("{e}")),
-    }
-}
-
-/// 信任簿落盘（原子写由 TrustBook::save 承担；错误转 anyhow）。
-fn save_trust_book(
-    workspace: &Path,
-    book: &nemesis_cluster::roaming::trust::TrustBook,
-) -> Result<()> {
-    book.save(workspace).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// 漫游 config 键写入（CLI 面）：`roaming.enabled` = bool。咽喉锁 + 原子写，
