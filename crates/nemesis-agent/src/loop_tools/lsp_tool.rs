@@ -534,7 +534,14 @@ async fn gate_and_write(
     let mut written = Vec::with_capacity(in_scope.len());
     let mut write_errors: Vec<String> = Vec::new();
     for (f, resolved) in &in_scope {
-        match std::fs::write(resolved, &f.new_text) {
+        // 原子写（与 fs.rs edit 族同纪律，BUG-20261116-010 同族延伸）：
+        // rename 重构同样是 agent 侧工作区内容替换，撕裂写 = 半截源文件
+        // （symlink 保链为 helper 内建语义，BUG-20261117-074）。
+        match nemesis_utils::write_file_atomic(
+            &resolved.to_string_lossy(),
+            f.new_text.as_bytes(),
+            0o644,
+        ) {
             Ok(()) => written.push(resolved.to_string_lossy().into_owned()),
             Err(e) => write_errors.push(format!("write {} failed: {e}", resolved.display())),
         }
@@ -579,7 +586,14 @@ async fn gate_and_write(
     let mut written = Vec::with_capacity(in_scope.len());
     let mut write_errors: Vec<String> = Vec::new();
     for (f, resolved) in &in_scope {
-        match std::fs::write(resolved, &f.new_text) {
+        // 原子写（与 fs.rs edit 族同纪律，BUG-20261116-010 同族延伸）：
+        // rename 重构同样是 agent 侧工作区内容替换，撕裂写 = 半截源文件
+        // （symlink 保链为 helper 内建语义，BUG-20261117-074）。
+        match nemesis_utils::write_file_atomic(
+            &resolved.to_string_lossy(),
+            f.new_text.as_bytes(),
+            0o644,
+        ) {
             Ok(()) => written.push(resolved.to_string_lossy().into_owned()),
             Err(e) => write_errors.push(format!("write {} failed: {e}", resolved.display())),
         }

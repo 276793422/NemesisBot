@@ -162,9 +162,37 @@ async fn gate_and_write_without_security_writes_all_files() {
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "fn a() {}");
     assert_eq!(std::fs::read_to_string(&b).unwrap(), "fn b() {}");
 
-    // 写盘中途失败（第二个文件目录不存在）→ Err 且**自带已落盘清单**
-    // （BUG-20261104-381：此前 `?` 直接返回丢现场——模型只看到失败，
-    // 不知道第一个文件已经落盘，半改名状态不可见会盲目重试整个 rename）。
+    // 原子写语义正向钉（BUG-20261201-164）：write_file_atomic 内建
+    // create_dir_all（helper 家族标准，config 落盘依赖此语义）——缺失
+    // 父目录的写入自建目录成功，不再按 fs::write 旧语义当错误路径。
+    // LSP rename 目标本是存在文件，此钉子防语义回退到旧错误路径。
+    let fresh = vec![AppliedFileEdit {
+        path: dir
+            .path()
+            .join("fresh-dir")
+            .join("x.rs")
+            .to_string_lossy()
+            .into_owned(),
+        new_text: "x".to_string(),
+        edit_count: 1,
+    }];
+    let (written_fresh, rejected_fresh) = gate_and_write(&fresh, None, None, &cov_ctx())
+        .await
+        .expect("missing parent dir is created by atomic write");
+    assert!(
+        rejected_fresh.is_empty(),
+        "拒绝清单必须为空: {rejected_fresh:?}"
+    );
+    assert_eq!(written_fresh.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("fresh-dir").join("x.rs")).unwrap(),
+        "x"
+    );
+
+    // 写盘中途失败（第二个文件的父路径被普通文件占据，mkdir 跨平台必败）
+    // → Err 且**自带已落盘清单**（BUG-20261104-381：此前 `?` 直接返回丢
+    // 现场——模型只看到失败，不知道第一个文件已经落盘，半改名状态不可见
+    // 会盲目重试整个 rename）。
     let ok_file = dir.path().join("good.rs");
     let bad = vec![
         AppliedFileEdit {
@@ -175,7 +203,8 @@ async fn gate_and_write_without_security_writes_all_files() {
         AppliedFileEdit {
             path: dir
                 .path()
-                .join("no-such-dir")
+                .join("good.rs")
+                .join("sub")
                 .join("x.rs")
                 .to_string_lossy()
                 .into_owned(),

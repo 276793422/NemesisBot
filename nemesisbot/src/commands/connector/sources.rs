@@ -460,12 +460,18 @@ pub fn install_connector(
     }
 
     // 落位：只拷 connector.toml + connector.toml.sig（签名跟清单走）。
+    // 清单走原子写（与 sources.json/projects registry 同纪律，BUG-20261117-046
+    // 同族延伸）：裸写撕裂的首份清单会被上方 target.exists() 冲突闸永久挡住
+    // 重装（「已存在不覆盖」），残留垃圾目录只能手动清。
     std::fs::create_dir_all(&target)?;
     let mut copied = Vec::new();
-    std::fs::write(
-        target.join(MANIFEST_FILE),
-        std::fs::read_to_string(hit.dir.join(MANIFEST_FILE))?,
-    )?;
+    let manifest_body = std::fs::read_to_string(hit.dir.join(MANIFEST_FILE))?;
+    nemesis_utils::write_file_atomic(
+        &target.join(MANIFEST_FILE).to_string_lossy(),
+        manifest_body.as_bytes(),
+        0o644,
+    )
+    .map_err(anyhow::Error::msg)?;
     copied.push(MANIFEST_FILE.to_string());
     if hit.dir.join(SIG_FILE).exists() {
         std::fs::copy(hit.dir.join(SIG_FILE), target.join(SIG_FILE))?;
