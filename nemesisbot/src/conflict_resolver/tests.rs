@@ -255,7 +255,16 @@ pub(crate) fn resolver_deps(name: &str) -> crate::board_review::BoardReviewDeps 
 /// 建一个绑定项目的 issue（fallback_freeze 冻结要有 project_id 才有落点）。
 fn issue_with_project(store: &nemesis_board::BoardStore, title: &str) -> nemesis_board::Issue {
     let project = store
-        .create_project("p", "d", None, "", "", None, None)
+        .create_project(
+            "p",
+            "d",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     store
         .create_issue(NewIssue {
@@ -896,6 +905,7 @@ pub(crate) fn issue_on_git_project(
             "",
             Some(root.to_str().unwrap()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
     let issue = deps
@@ -1067,7 +1077,16 @@ async fn run_resolver_project_root_missing_freezes_honestly() {
     // 项目无档案目录 → 硬解产出无处落盘 → 诚实冻结（不伪造成功）。
     let project = deps
         .store
-        .create_project("无档案项目", "d", None, "", "", None, None)
+        .create_project(
+            "无档案项目",
+            "d",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     let issue = deps
         .store
@@ -1127,6 +1146,7 @@ async fn run_resolver_commit_failure_redispatch_gate_freezes() {
             "",
             Some(root.to_str().unwrap()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
     let issue = deps

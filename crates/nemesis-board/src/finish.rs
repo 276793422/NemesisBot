@@ -24,8 +24,12 @@
 //!    即阻塞，防「单已落定、新代派发又起飞」的窗口期收口）；
 //! ④ 未决 unknown 清单为空或已裁决——`unknown: ` 标记行（c ③
 //!    `persist_unknowns` 落盘，system 评论）之后同单存在 admin 评论 =
-//!    该批已裁决；agent/system 评论不裁决，admin 评论在标记之前不算
-//!    （评论按 id 升序 = 插入序比较，created_at 秒级粒度同秒不可靠）；
+//!    该批已裁决（人工通道）；**或**其后存在转入 done 的 status_change
+//!    评论 = 机器销账（验收通过收货定案覆盖历史存疑，BUG 2026-12-01：
+//!    此前只认人工评论，机器核掉的账不销、全 done 子树收不了口）。
+//!    普通 agent/system 评论不裁决，裁决评论在标记之前不算（评论按 id
+//!    升序 = 插入序比较，created_at 秒级粒度同秒不可靠）；reopen 后落的
+//!    新批次在其后 done 之前仍阻塞（评论时序天然隔离新旧批次）；
 //! ⑤ cancelled 缺口闸——子树含 cancelled = 不满足（范围缺口要人裁决；
 //!    原 review_parent_issue 的 cancelled 检查并入谓词，语义不变）。
 //!
@@ -34,7 +38,7 @@
 //! 缺口评论显式列出清单（C- 去重：与最近一条同前缀系统评论逐字比较）。
 
 use crate::assignment::Actor;
-use crate::models::{CommentType, Issue, IssueStatus, NewComment};
+use crate::models::{Comment, CommentType, Issue, IssueStatus, NewComment};
 use crate::store::BoardStore;
 
 /// `unknown: ` 标记行前缀（`persist_unknowns` 落盘形态，bot 侧单一生产者）。
@@ -106,6 +110,56 @@ fn closure_gaps(store: &BoardStore, subtree: &[Issue]) -> Vec<String> {
     gaps
 }
 
+/// unknown 批次裁决判定（双通道，[`unadjudicated_unknown_batches`] 的
+/// 单条评论谓词）：
+/// - **人工通道**（既有）：admin 评论回应 = 裁决；
+/// - **机器销账通道**（BUG 2026-12-01 根修）：转入 done 的 status_change
+///   评论（机器落盘统一「X → Y」单行格式，`store::transition_issue_in_tx`
+///   单一写入点）= 验收通过收货定案——评审定案是单据状态的最新权威判
+///   断，历史存疑记录留档不再设闸。非 done 转移（reopen「done → backlog」
+///   等）不裁决：reopen 后落的新批次仍阻塞，时序天然隔离。
+fn is_batch_adjudication(cm: &Comment) -> bool {
+    if cm.author.kind == "admin" {
+        return true;
+    }
+    cm.ctype == CommentType::StatusChange
+        && cm
+            .content
+            .rsplit_once("→")
+            .map(|(_, to)| to.trim())
+            .is_some_and(|to| to == IssueStatus::Done.as_str())
+}
+
+/// 单单评论流内的未裁决 unknown 批次（④ 段与 [`pending_unknown_batches`]
+/// 共用的扫描内核，裁决语义单一真相源）：system 评论带 `unknown: ` 行 =
+/// 一批；其后（按评论序）出现 [`is_batch_adjudication`] 命中的评论 =
+/// 该批已裁决。返回 (批次 created_at, unknown 条目) 列表。
+fn unadjudicated_unknown_batches(comments: &[Comment]) -> Vec<(i64, Vec<String>)> {
+    let mut batches: Vec<(i64, Vec<String>)> = Vec::new();
+    for (idx, cm) in comments.iter().enumerate() {
+        if cm.author.kind != "system" {
+            continue;
+        }
+        let unknowns: Vec<String> = cm
+            .content
+            .lines()
+            .map(|l| l.trim())
+            .filter_map(|l| l.strip_prefix(UNKNOWN_LINE_PREFIX))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if unknowns.is_empty() {
+            continue;
+        }
+        let adjudicated = comments[idx + 1..].iter().any(is_batch_adjudication);
+        if !adjudicated {
+            batches.push((cm.created_at, unknowns));
+        }
+    }
+    batches
+}
+
 /// 父单收口前置谓词（**入口面**，环境干净三条件）：review_parent_issue
 /// 开闸前的 ③④⑤ 检查。①② 刻意不在入口——in-flight 子单在场时缺陷闸
 /// （停车泊车）/ 父单分流 / FAIL 返工承接链必须照常跑（零回归合同）；
@@ -133,44 +187,26 @@ pub fn evaluate_parent_entry_finish(store: &BoardStore, subtree: &[Issue]) -> Ve
     }
 
     // ④ 未决 unknown 清单：system 评论里的 `unknown: ` 行是待裁决批次，
-    //    同单其后出现 admin 评论 = 该批已裁决（人工评论回应即裁决，最小
-    //    形态）；agent/system 评论不裁决，admin 评论在标记之前不算。
+    //    同单其后出现 admin 评论（人工通道）或转入 done 的 status_change
+    //    评论（机器销账通道）= 该批已裁决；普通 agent/system 评论不裁决，
+    //    裁决评论在标记之前不算。
     let mut pending: Vec<String> = Vec::new();
     for c in subtree {
         let comments = match store.list_comments(c.id) {
             Ok(v) => v,
             Err(_) => continue, // 读失败不造 ④ 假缺口（保守面由调用方兜底）
         };
-        let mut issue_pending: Vec<String> = Vec::new();
-        for (idx, cm) in comments.iter().enumerate() {
-            if cm.author.kind != "system" {
-                continue;
-            }
-            let unknowns: Vec<&str> = cm
-                .content
-                .lines()
-                .map(|l| l.trim())
-                .filter_map(|l| l.strip_prefix(UNKNOWN_LINE_PREFIX))
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if unknowns.is_empty() {
-                continue;
-            }
-            let adjudicated = comments[idx + 1..]
-                .iter()
-                .any(|later| later.author.kind == "admin");
-            if !adjudicated {
-                issue_pending.push(unknowns.join("；"));
-            }
-        }
-        if !issue_pending.is_empty() {
-            pending.push(format!("{}：{}", c.number, issue_pending.join("；")));
+        let items: Vec<String> = unadjudicated_unknown_batches(&comments)
+            .into_iter()
+            .flat_map(|(_, batch)| batch)
+            .collect();
+        if !items.is_empty() {
+            pending.push(format!("{}：{}", c.number, items.join("；")));
         }
     }
     if !pending.is_empty() {
         gaps.push(format!(
-            "④ 存在未裁决 unknown 清单（admin 评论回应即裁决）：{}",
+            "④ 存在未裁决 unknown 清单（admin 评论回应或验收通过定案即裁决）：{}",
             pending.join(" | ")
         ));
     }
@@ -207,10 +243,12 @@ pub struct PendingUnknownBatch {
 }
 
 /// 扫描给定 issue 列表中的待裁决 unknown 批次（与
-/// [`evaluate_parent_entry_finish`] ④ 段同一裁决语义的**结构化投影**）：
-/// system 评论带 `unknown: ` 行 = 待裁决批；同单其后（按评论序）出现
-/// admin 评论 = 该批已裁决。返回非空批次列表；读评论失败的 issue 跳过
-/// （与谓词同款保守降级，不造假阳性）。
+/// [`evaluate_parent_entry_finish`] ④ 段同一裁决语义的**结构化投影**，
+/// 扫描内核共用 [`unadjudicated_unknown_batches`]）：system 评论带
+/// `unknown: ` 行 = 待裁决批；同单其后（按评论序）出现 admin 评论（人工
+/// 通道）或转入 done 的 status_change 评论（机器销账通道）= 该批已裁决。
+/// 返回非空批次列表；读评论失败的 issue 跳过（与谓词同款保守降级，不造
+/// 假阳性）。
 pub fn pending_unknown_batches(store: &BoardStore, issues: &[Issue]) -> Vec<PendingUnknownBatch> {
     let mut out: Vec<PendingUnknownBatch> = Vec::new();
     for c in issues {
@@ -220,31 +258,11 @@ pub fn pending_unknown_batches(store: &BoardStore, issues: &[Issue]) -> Vec<Pend
         };
         let mut items: Vec<String> = Vec::new();
         let mut oldest: Option<i64> = None;
-        for (idx, cm) in comments.iter().enumerate() {
-            if cm.author.kind != "system" {
-                continue;
-            }
-            let unknowns: Vec<&str> = cm
-                .content
-                .lines()
-                .map(|l| l.trim())
-                .filter_map(|l| l.strip_prefix(UNKNOWN_LINE_PREFIX))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            if unknowns.is_empty() {
-                continue;
-            }
-            let adjudicated = comments[idx + 1..]
-                .iter()
-                .any(|later| later.author.kind == "admin");
-            if adjudicated {
-                continue;
-            }
-            oldest = Some(oldest.map_or(cm.created_at, |prev| prev.min(cm.created_at)));
-            for u in unknowns {
-                if !items.iter().any(|x| x == u) {
-                    items.push(u.to_string());
+        for (created_at, batch) in unadjudicated_unknown_batches(&comments) {
+            oldest = Some(oldest.map_or(created_at, |prev| prev.min(created_at)));
+            for u in batch {
+                if !items.iter().any(|x| x == &u) {
+                    items.push(u);
                 }
             }
         }

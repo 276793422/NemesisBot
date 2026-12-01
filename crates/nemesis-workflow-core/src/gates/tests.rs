@@ -170,6 +170,7 @@ fn 闸二_冲突冻结_冻结拒_解冻放行() {
             "完成即收",
             None,
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .expect("create project");
     let issue = store

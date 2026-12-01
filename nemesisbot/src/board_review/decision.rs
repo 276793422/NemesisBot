@@ -139,6 +139,49 @@ pub(crate) fn pick_sweep_switch_target(
     picked
 }
 
+/// 接力确认后继目标选取（D5A）：在线 ranked 候选经指纹/耗时加权排序后，
+/// 取第一个**历史未用过**的节点——全新视角核验上游交付（评审连续无法
+/// 定案说明既有 worker 集合的产出已不可判，换人比原地重派更有信息量）。
+/// 与 [`pick_redispatch_target`] 的「连续 <2 次 → Same」决策表刻意不同：
+/// 那张表面向常规重派（偶发失败原地重试优先），接力面的成因是「无法定
+/// 案」，首选换人。本地档 → None（单机没有第二个 worker，relay_branch
+/// 落自继续阶梯）。None = 无可换后继。
+pub(crate) fn pick_relay_target(
+    deps: &BoardReviewDeps,
+    issue: &nemesis_board::Issue,
+    dispatches: &[nemesis_board::models::DispatchRecord],
+) -> Option<String> {
+    // 双档：本地档接力不越界（同 pick_redispatch_target 的本地短路纪律
+    // ——本地档候选集只有本地接收者词，没有「另一个 worker」可换）。
+    let is_local_tier = deps
+        .store
+        .effective_execution(issue)
+        .map(|(t, _)| t == nemesis_board::models::ExecutionTier::Local)
+        .unwrap_or(false);
+    if is_local_tier {
+        return None;
+    }
+    let historical: std::collections::HashSet<&str> =
+        dispatches.iter().map(|d| d.worker_id.as_str()).collect();
+    // B2.4 编排穿透收敛：候选投影（matcher 单一入口）+ 核心 rank pub API，
+    // 加权链与重派/监察环同源（rank → fingerprint → duration）。
+    let candidates = nemesis_web::handlers::board::matcher_candidates(&deps.store, &deps.cluster);
+    let ranked =
+        nemesis_workflow_core::selector::rank_dispatch_candidates(&deps.store, &candidates, issue);
+    let ranked = fingerprint_weighted_ranked(deps, issue, ranked);
+    let ranked = duration_weighted_ranked(&deps.store, issue, ranked);
+    let picked = ranked
+        .into_iter()
+        .find(|c| !historical.contains(c.as_str()));
+    if let Some(t) = &picked {
+        info!(
+            "[BoardReview] issue {} 接力后继候选：历史 worker 全排除后取 {t}",
+            issue.id
+        );
+    }
+    picked
+}
+
 /// 指纹稳定加权（`pick_redispatch_target` 的次级重排）：`board.
 /// fingerprint_weighting=true` 时按 (worker, 任务类型) 历史成功率把候选
 /// 分 prefer → neutral → avoid 三段（段内保匹配器序）。旗标 off / 配置

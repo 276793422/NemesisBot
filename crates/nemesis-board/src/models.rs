@@ -73,6 +73,22 @@ impl std::fmt::Display for ExecutionTier {
     }
 }
 
+/// 项目类型值域（单一真相源，v30 列）：手动编排流程的项目身份属性——
+/// 未来不同类型对应**手写**的不同编排流程（拆解/验收提示词等），框架不
+/// 预建通用分支机制。**创建后不可变**：只有 `create_project` 一个写入
+/// 入口，ProjectPatch / update_project / setter 刻意不含（编排语义创建
+/// 时裁决，中途换型 = 同项目两套流程混血）。写路径 loud 校验
+/// [`valid_project_type`]，读路径宽容（NULL/未知值落默认）。新增类型 =
+/// 此处扩清单 + 前端下拉同步 + 手写编排差异。
+pub const PROJECT_TYPE_PROJECT_DEV: &str = "project-dev";
+pub const PROJECT_TYPES: &[&str] = &[PROJECT_TYPE_PROJECT_DEV];
+
+/// 项目类型写路径校验：精确匹配值域清单（不做大小写折叠——slug 是身份
+/// 属性不是用户自由文本）。
+pub fn valid_project_type(s: &str) -> bool {
+    PROJECT_TYPES.contains(&s)
+}
+
 impl IssueStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -550,6 +566,11 @@ pub struct Project {
     /// 计划 §六 声明）。
     #[serde(default)]
     pub execution: ExecutionTier,
+    /// 项目类型（v30 列）：手动编排流程的项目身份属性，**创建后不可变**
+    /// （见 [`PROJECT_TYPES`] 常量注释）。读取宽容：NULL/未知值落默认
+    /// 「项目开发」。
+    #[serde(default)]
+    pub project_type: String,
     pub created_at: i64,
 }
 

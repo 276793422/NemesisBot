@@ -300,6 +300,71 @@ pub fn ensure_scaffold(
     Ok(fresh)
 }
 
+/// git 基线初始化（BUG 2026-12-01 #4）：项目登记时 `git init` + 基线提交
+/// ——交付捕获（本地派发 `pin_local_baseline` 钉 HEAD）与 diff 管线的
+/// 锚点。goal B6 的 `.gitignore` 设计本就假定 git 跟踪树；基线缺席时
+/// 捕获全程 WARN 缺席，worker 自建 git 成唯一版本控制（不受系统管理，
+/// calc_proj 事故放大器）。
+///
+/// - 目录已有 `.git`（用户自带仓库）= 尊重现状，no-op（false）；
+/// - 目录在 `forbidden` 根（主 workspace / home）内部 = 跳过 + WARN
+///   （嵌套仓库污染 checkpoint 影子库语义；自动分配目录
+///   `<workspace>/board-projects/` 天然在 workspace 内，属预期回落，
+///   交付捕获诚实缺席）；
+/// - 其余 = init + `add_all`（尊重 .gitignore——投影件/垃圾不入基线，
+///   `.gitignore` 自排除）+ 基线提交。用户选已有目录时现有文件进基线
+///   = 初始状态锚（goal：用户选已有目录作初始基线保留）。
+///
+/// 返回 true = 新建了仓库与基线。Err 只在 init/commit IO 失败时——
+/// 调用方 best-effort 消费（基线缺席不阻断建项目，WARN 可观测）。
+pub fn ensure_git_baseline(root: &Path, forbidden: &[PathBuf]) -> Result<bool, String> {
+    if root.join(".git").exists() {
+        return Ok(false);
+    }
+    let canonical_root = nemesis_path::canonicalize_for_compare(root);
+    for f in forbidden {
+        let cf = nemesis_path::canonicalize_for_compare(f);
+        if canonical_root == cf || canonical_root.starts_with(&cf) {
+            tracing::warn!(
+                "[BoardArchive] 项目目录 {} 在 {} 内部——跳过 git 基线初始化\
+                 （嵌套仓库污染 checkpoint 影子库语义；交付捕获将缺席）",
+                root.display(),
+                f.display()
+            );
+            return Ok(false);
+        }
+    }
+    let repo = git2::Repository::init(root)
+        .map_err(|e| format!("git init 失败 {}: {e}", root.display()))?;
+    let mut index = repo
+        .index()
+        .map_err(|e| format!("git index 打开失败: {e}"))?;
+    index
+        .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
+        .map_err(|e| format!("基线暂存失败: {e}"))?;
+    index
+        .write()
+        .map_err(|e| format!("git index 写盘失败: {e}"))?;
+    let tree_id = index
+        .write_tree()
+        .map_err(|e| format!("基线 tree 失败: {e}"))?;
+    let tree = repo
+        .find_tree(tree_id)
+        .map_err(|e| format!("基线 tree 读取失败: {e}"))?;
+    let sig = git2::Signature::now("nemesis-board", "board@localhost")
+        .map_err(|e| format!("基线签名构造失败: {e}"))?;
+    repo.commit(
+        Some("HEAD"),
+        &sig,
+        &sig,
+        "基线：项目登记时初始状态（系统初始化）",
+        &tree,
+        &[],
+    )
+    .map_err(|e| format!("基线提交失败: {e}"))?;
+    Ok(true)
+}
+
 /// 读 project.json（缺失/损坏 = None——投影可重建，不炸）。
 pub fn read_manifest(root: &Path) -> Option<ProjectManifest> {
     let raw = std::fs::read_to_string(root.join("project.json")).ok()?;

@@ -349,6 +349,7 @@ fn board_store_with_project(copy_root: &Path) -> Arc<BoardStore> {
             "ac",
             Some(copy_root.to_str().unwrap()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
     let issue = store

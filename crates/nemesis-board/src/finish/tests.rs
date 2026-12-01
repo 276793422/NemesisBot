@@ -331,6 +331,95 @@ fn entry_predicate_blocks_on_pending_unknown() {
     cleanup(&dir);
 }
 
+/// 机器销账通道（BUG 2026-12-01）：unknown 批次之后单据转入 done
+/// （status_change 评论「X → done」）= 该批自动裁决，④ 放行；
+/// admin 评论人工通道并行为真机同款双路径。
+#[test]
+fn done_transition_after_unknown_adjudicates_machine_side() {
+    let (store, dir) = temp_store("cond4-done-machine");
+    let child = make_child(&store, "评审落存疑后收货");
+    // 批次落盘在先（评审 persist_unknowns 形态），此时未裁决 → ④ 触发。
+    add_comment(
+        &store,
+        child.id,
+        Actor::system("board-review"),
+        &unknown_body(&["无法确认副作用清单完整"]),
+    );
+    let subtree = refresh(&store, &[child.id]);
+    let entry = evaluate_parent_entry_finish(&store, &subtree);
+    assert!(
+        entry.iter().any(|g| g.contains("④ ")),
+        "done 之前的 unknown 批次必须触发 ④: {entry:?}"
+    );
+    // 验收通过收货（agent 转移 done，机器落 status_change「in_progress →
+    // done」）→ 批次自动裁决，④ 放行；结构化投影同口径。
+    set_status(&store, child.id, IssueStatus::Done);
+    let subtree = refresh(&store, &[child.id]);
+    let entry = evaluate_parent_entry_finish(&store, &subtree);
+    assert!(
+        !entry.iter().any(|g| g.contains("④ ")),
+        "done 定案必须机器销账放行 ④: {entry:?}"
+    );
+    let batches = pending_unknown_batches(&store, &subtree);
+    assert!(
+        batches.is_empty(),
+        "done 定案后结构化投影不得再报待裁决批次: {batches:?}"
+    );
+    cleanup(&dir);
+}
+
+/// done 转移裁决只认「→ done」终段：中间态转移（in_progress → in_review
+/// 等非 done 定案）不得销账；reopen 场景（批1 → done → 批2）批1 已销、
+/// 批2 仍阻塞——时序天然隔离新旧批次。
+#[test]
+fn done_adjudication_requires_done_target_and_survives_reopen() {
+    let (store, dir) = temp_store("cond4-done-reopen");
+    let child = make_child(&store, "reopen 重审单");
+    // 批1 落盘 → 进入 in_review（非 done 转移不得销账）。
+    add_comment(
+        &store,
+        child.id,
+        Actor::system("board-review"),
+        &unknown_body(&["批1存疑甲"]),
+    );
+    set_status(&store, child.id, IssueStatus::InReview);
+    let subtree = refresh(&store, &[child.id]);
+    let entry = evaluate_parent_entry_finish(&store, &subtree);
+    assert!(
+        entry.iter().any(|g| g.contains("批1存疑甲")),
+        "非 done 转移不得销账: {entry:?}"
+    );
+    // 收货 done → 批1 销账；回滚重审后落批2 → 只有批2 阻塞。
+    set_status(&store, child.id, IssueStatus::Done);
+    store
+        .rollback_done_to_in_review(child.id, "复评：回滚重审")
+        .expect("rollback");
+    add_comment(
+        &store,
+        child.id,
+        Actor::system("board-review"),
+        &unknown_body(&["批2存疑乙"]),
+    );
+    let subtree = refresh(&store, &[child.id]);
+    let entry = evaluate_parent_entry_finish(&store, &subtree);
+    let c4 = entry
+        .iter()
+        .find(|g| g.contains("④ "))
+        .expect("reopen 后未裁决批2必须触发 ④");
+    assert!(c4.contains("批2存疑乙"), "{c4}");
+    assert!(
+        !c4.contains("批1存疑甲"),
+        "已被 done 定案销掉的批1不得再进缺口: {c4}"
+    );
+    let batches = pending_unknown_batches(&store, &subtree);
+    assert_eq!(batches.len(), 1, "只允许批2在册: {batches:?}");
+    assert!(
+        batches[0].items.iter().all(|x| x == "批2存疑乙"),
+        "结构化投影只含批2: {batches:?}"
+    );
+    cleanup(&dir);
+}
+
 #[test]
 fn entry_predicate_blocks_on_cancelled() {
     let (store, dir) = temp_store("entry-cancelled");

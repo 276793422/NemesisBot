@@ -3559,7 +3559,16 @@ async fn test_link_project_on_dispatch_transitions_and_guards() {
     let ctx = make_ctx_with_board(&dir);
     let store = ctx.state.board.as_ref().unwrap().store().clone();
     let pid = store
-        .create_project("联动项目", "", None, "", "", None, None)
+        .create_project(
+            "联动项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     // ① project_id=None → 不联动。
@@ -3599,7 +3608,16 @@ async fn test_confirm_plan_subs_inherit_parent_project_id() {
     let ctx = make_ctx_with_board(&dir);
     let store = ctx.state.board.as_ref().unwrap().store().clone();
     let pid = store
-        .create_project("继承项目", "", None, "", "", None, None)
+        .create_project(
+            "继承项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let parent = store
@@ -3685,7 +3703,16 @@ fn f3_project_with_parents(
 ) -> i64 {
     use nemesis_board::models::IssueStatus;
     let pid = store
-        .create_project(name, "", None, "", "", None, None)
+        .create_project(
+            name,
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let creator = nemesis_board::Actor::agent("node-a");
@@ -3722,7 +3749,16 @@ async fn test_project_completion_eligible_matrix() {
 
     // 空项目（无顶层父单）→ false。
     let empty = store
-        .create_project("空项目", "", None, "", "", None, None)
+        .create_project(
+            "空项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     assert!(!project_completion_eligible(&store, empty));
@@ -3737,7 +3773,16 @@ async fn test_project_completion_eligible_matrix() {
 
     // 子单 done 但父单未 done → false（只有顶层父单是触发面）。
     let pid = store
-        .create_project("子done项目", "", None, "", "", None, None)
+        .create_project(
+            "子done项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let creator = nemesis_board::Actor::agent("node-a");
@@ -3766,7 +3811,16 @@ async fn test_project_completion_eligible_matrix() {
     // 修复2：伞单（origin_type=project，project.create 自动启动建出的
     // 容器单）不挡资格——伞单 backlog + 实单全 done → true。
     let umb = store
-        .create_project("伞单项目", "", None, "", "", None, None)
+        .create_project(
+            "伞单项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let creator2 = nemesis_board::Actor::agent("node-a");
@@ -3800,9 +3854,110 @@ async fn test_project_completion_eligible_matrix() {
         .unwrap();
     assert!(project_completion_eligible(&store, umb));
 
+    // BUG 2026-12-01 扁平树兼容：伞单直挂实单（parent_issue_id=伞单）——
+    // 顶层实单为空，实单全集口径下资格照常成立；存在未 done 实单仍 false。
+    let flat = store
+        .create_project(
+            "扁平树项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap()
+        .id;
+    let creator3 = nemesis_board::Actor::agent("node-a");
+    let flat_umb = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "扁平树项目".to_string(),
+            creator: creator3.clone(),
+            project_id: Some(flat),
+            origin: Some(nemesis_board::models::TaskOrigin {
+                origin_type: "project".to_string(),
+                origin_id: flat.to_string(),
+                origin_meta: Default::default(),
+            }),
+            ..nemesis_board::NewIssue::default()
+        })
+        .unwrap();
+    assert!(
+        is_umbrella_issue(&flat_umb) && flat_umb.parent_issue_id.is_none(),
+        "夹具自检：伞单直挂形态（顶层、origin=project）"
+    );
+    let flat_a = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "扁平实单甲".to_string(),
+            creator: creator3.clone(),
+            project_id: Some(flat),
+            parent_issue_id: Some(flat_umb.id),
+            ..nemesis_board::NewIssue::default()
+        })
+        .unwrap();
+    let flat_b = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "扁平实单乙".to_string(),
+            creator: creator3.clone(),
+            project_id: Some(flat),
+            parent_issue_id: Some(flat_umb.id),
+            ..nemesis_board::NewIssue::default()
+        })
+        .unwrap();
+    let done_status = nemesis_board::models::IssueStatus::Done;
+    store
+        .transition_issue(flat_a.id, done_status, &creator3)
+        .unwrap();
+    store
+        .transition_issue(flat_b.id, done_status, &creator3)
+        .unwrap();
+    assert!(
+        project_completion_eligible(&store, flat),
+        "伞单直挂实单全 done = 扁平树资格成立（顶层实单为空不得卡死收口）"
+    );
+
+    // 扁平树混入一单未 done（done 是终态不可回退，新建保持初始态）→ false
+    // （实单全集口径，任意深度参与判定）。
+    let flat_c = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "扁平实单丙".to_string(),
+            creator: creator3.clone(),
+            project_id: Some(flat),
+            parent_issue_id: Some(flat_umb.id),
+            ..nemesis_board::NewIssue::default()
+        })
+        .unwrap();
+    assert!(!project_completion_eligible(&store, flat));
+
+    // BUG 2026-12-01 生产审计：cancelled 是终态不挡资格（settled 语义，
+    // 与父单收口闸 {done, cancelled} 同款）——范围缺口裁决在评审侧范围
+    // 缺口臂；严格全 done 会让评审侧臂不可达、项目静默卡死。扁平实单丙
+    // 走 cancelled 终态 → 资格恢复成立。
+    store
+        .transition_issue(
+            flat_c.id,
+            nemesis_board::models::IssueStatus::Cancelled,
+            &creator3,
+        )
+        .unwrap();
+    assert!(
+        project_completion_eligible(&store, flat),
+        "实单全集终态闭包（done+cancelled）= 资格成立，范围缺口留评审侧裁决"
+    );
+
     // 全壳单（仅伞单、无实单）→ false（资格判定非空实单集）。
     let shell_only = store
-        .create_project("纯壳项目", "", None, "", "", None, None)
+        .create_project(
+            "纯壳项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     store
@@ -3885,6 +4040,16 @@ async fn test_notify_project_review_guards_and_hook_fire() {
             ..nemesis_board::NewIssue::default()
         })
         .unwrap();
+    // 子单先转 done：新资格口径（实单全集任意深度）下未 done 子单会合法
+    // 挡住资格——①要验证的是「子单非触发面」而非「子单挡资格」（挡资格
+    // 由 eligible matrix 的扁平丙单负例钉）。
+    store
+        .transition_issue(
+            sub.id,
+            nemesis_board::models::IssueStatus::Done,
+            &nemesis_board::Actor::agent("node-a"),
+        )
+        .unwrap();
     notify_project_review_on_parent_done(&store, sub.id);
     assert!(fired.lock().unwrap().is_empty(), "子单不得触发项目收口");
 
@@ -3935,6 +4100,9 @@ async fn test_board_config_review_budget_keys_roundtrip() {
     assert_eq!(out["budget"]["max_tokens_per_parent"], 0);
     // 送达失败重试熔断默认开（5 次，自动循环默认带护栏）。
     assert_eq!(out["budget"]["max_send_retries"], 5);
+    // 接力确认默认关 + 自继续 2 轮（2026-12-01 relay-confirm D11）。
+    assert_eq!(out["relay"]["enabled"], false);
+    assert_eq!(out["relay"]["self_relay_max"], 2);
 
     // 九键 set → 盘上真实落盘回读。
     for (key, value) in [
@@ -3947,6 +4115,8 @@ async fn test_board_config_review_budget_keys_roundtrip() {
         ("review.checkers", serde_json::json!(3)),
         ("budget.max_tokens_per_parent", serde_json::json!(100000)),
         ("budget.max_send_retries", serde_json::json!(7)),
+        ("relay.enabled", serde_json::json!(true)),
+        ("relay.self_relay_max", serde_json::json!(4)),
     ] {
         let out = dispatch(
             &ctx,
@@ -3969,6 +4139,8 @@ async fn test_board_config_review_budget_keys_roundtrip() {
     assert_eq!(raw["board"]["review"]["checkers"], 3);
     assert_eq!(raw["board"]["budget"]["max_tokens_per_parent"], 100000);
     assert_eq!(raw["board"]["budget"]["max_send_retries"], 7);
+    assert_eq!(raw["board"]["relay"]["enabled"], true);
+    assert_eq!(raw["board"]["relay"]["self_relay_max"], 4);
     // typed 重序列化 round-trip：既有键不丢（键仍在）。
     assert_eq!(raw["board"]["unlimited_mode"], false);
 
@@ -5353,7 +5525,16 @@ fn test_project_progress_counts_stage_and_rows() {
     let store = BoardStore::open(&dir.join("board.db"), "NB").expect("open store");
     let actor = nemesis_board::Actor::admin("test-session");
     let project = store
-        .create_project("进度测试", "d", None, "", "", None, None)
+        .create_project(
+            "进度测试",
+            "d",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
 
     let new = |title: &str| nemesis_board::NewIssue {
@@ -5478,7 +5659,16 @@ fn test_project_progress_empty_and_stage_priority() {
     let store = BoardStore::open(&dir.join("board.db"), "NB").expect("open store");
     let actor = nemesis_board::Actor::admin("test-session");
     let project = store
-        .create_project("空项目", "", None, "", "", None, None)
+        .create_project(
+            "空项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
 
     // 空项目 → 未拆解
@@ -5981,7 +6171,16 @@ async fn project_resume_no_match_carries_b1_detail() {
     let cluster = offline_cluster(&dir, "node-master");
 
     let project = store
-        .create_project("恢复明细", "", None, "", "", None, None)
+        .create_project(
+            "恢复明细",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     let child = store
         .create_issue(nemesis_board::NewIssue {
@@ -6256,7 +6455,16 @@ async fn test_dispatch_issue_core_rejects_frozen_project() {
     let dir = unique_dir("dispatch-frozen-gate");
     let store = Arc::new(BoardStore::open(&dir.join("board.db"), "NB").unwrap());
     let pid = store
-        .create_project("冻结闸项目", "", None, "", "", None, None)
+        .create_project(
+            "冻结闸项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     // 双档拍板：项目钉集群档——默认本地档 + 非本地词显式指派在档位
@@ -6579,7 +6787,16 @@ fn test_project_progress_projects_archive_integrity_projection() {
 
     // 未绑定档案目录 → archive_integrity=null（诚实缺省，前端隐藏徽章）。
     let bare = store
-        .create_project("无档案项目", "", None, "", "", None, None)
+        .create_project(
+            "无档案项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     let out = super::project_progress(&store, bare.id).unwrap();
     assert!(
@@ -6605,6 +6822,7 @@ fn test_project_progress_projects_archive_integrity_projection() {
             "",
             Some(archive.to_str().unwrap()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
     let out = super::project_progress(&store, bound.id).unwrap();
@@ -7121,7 +7339,16 @@ fn agt_project_progress_stage_matrix_and_priority() {
     let ctx = make_ctx_with_board(&dir);
     let store = store_of(&ctx);
     let proj = store
-        .create_project("环节矩阵", "", None, "", "", None, None)
+        .create_project(
+            "环节矩阵",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     let mk = |title: &str| nemesis_board::NewIssue {
         title: title.to_string(),
@@ -7206,7 +7433,16 @@ fn agt_project_progress_stage_matrix_and_priority() {
     // 各 stage 优先级单独验证：只建对应环节的单 → stage 命中对应臂
     let stage_of_only = |tag: &str, want: &str| {
         let p2 = store
-            .create_project(&format!("只含{tag}"), "", None, "", "", None, None)
+            .create_project(
+                &format!("只含{tag}"),
+                "",
+                None,
+                "",
+                "",
+                None,
+                None,
+                nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+            )
             .unwrap();
         let i = store
             .create_issue(nemesis_board::NewIssue {
@@ -7269,7 +7505,16 @@ fn agt_project_progress_stage_matrix_and_priority() {
     stage_of_only("done", "已完成");
     // 空项目 → 未拆解；project_id 不存在 → get_project Err 臂（1070）也走通
     let empty = store
-        .create_project("空项目", "", None, "", "", None, None)
+        .create_project(
+            "空项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     assert_eq!(
         super::project_progress(&store, empty.id).unwrap()["stage"].as_str(),
@@ -7649,7 +7894,16 @@ async fn agt_project_retrigger_arm_gates_hook_and_trace() {
     let store = store_of(&ctx);
     let actor = Actor::admin("agt");
     let pid = store
-        .create_project("复评项目", "", None, "", "", None, None)
+        .create_project(
+            "复评项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let parent = store
@@ -7720,9 +7974,18 @@ async fn agt_project_retrigger_arm_gates_hook_and_trace() {
         comments.iter().map(|c| &c.content).collect::<Vec<_>>()
     );
 
-    // ④ 非 done 顶层父单 → 诚实拒绝（先收口父单再复评项目）。
+    // ④ 非终态顶层父单 → 诚实拒绝（先收口父单再复评项目）。
     let pid2 = store
-        .create_project("复评项目2", "", None, "", "", None, None)
+        .create_project(
+            "复评项目2",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let _parent2 = store
@@ -7739,7 +8002,33 @@ async fn agt_project_retrigger_arm_gates_hook_and_trace() {
     )
     .await
     .unwrap_err();
-    assert!(err.contains("非 done"), "{err}");
+    assert!(err.contains("未终态"), "{err}");
+    // BUG 2026-12-01 生产审计：cancelled 是终态不拒复评（settled 语义）——
+    // 范围缺口裁决在评审侧范围缺口臂，复评放行直达。
+    let parent2 = store
+        .list_issues(&nemesis_board::models::IssueFilter {
+            project_id: Some(pid2),
+            ..Default::default()
+        })
+        .unwrap()
+        .pop()
+        .unwrap();
+    store
+        .transition_issue(
+            parent2.id,
+            nemesis_board::models::IssueStatus::Cancelled,
+            &nemesis_board::Actor::agent("n"),
+        )
+        .unwrap();
+    let out = dispatch(
+        &ctx,
+        "review.retrigger",
+        serde_json::json!({ "project_id": pid2 }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["retriggered"], serde_json::json!(true));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -8489,7 +8778,16 @@ async fn agt_dispatch_gates_matrix() {
 
     // 冲突冻结闸（双档拍板：项目钉集群档，同矩阵口径）
     let proj = store
-        .create_project("冻结项目", "", None, "", "", None, None)
+        .create_project(
+            "冻结项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     store
         .set_project_execution(proj.id, ExecutionTier::Cluster)
@@ -8539,7 +8837,16 @@ async fn agt_dispatch_gates_matrix() {
     // 弃派（「派发中止」）；未装配先跑 = 联动 link_project_on_dispatch 只
     // warn，派发照走（注入 client 后同步成功）。两臂都是诚实路径。
     let ghost_project = store
-        .create_project("矩阵幽灵项目", "", None, "", "", None, None)
+        .create_project(
+            "矩阵幽灵项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     // 双档拍板：项目钉集群档（删行前置——幽灵行语义不受档位影响，但
     // 删行后 set 不可达）。
@@ -8579,7 +8886,16 @@ async fn agt_project_resume_frozen_replay_refreeze_and_candidate_filter() {
     let cluster = offline_cluster(&dir, "node-a");
     let actor = Actor::admin("agt");
     let proj = store
-        .create_project("恢复项目", "", None, "", "", None, None)
+        .create_project(
+            "恢复项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     let mk = |title: &str| nemesis_board::NewIssue {
         title: title.to_string(),
@@ -8956,6 +9272,7 @@ async fn agt_push_dispatch_baseline_paths() {
             "",
             Some(proj_dir.to_str().unwrap()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
     let mk = |title: &str, pid: Option<i64>| nemesis_board::NewIssue {
@@ -8970,7 +9287,16 @@ async fn agt_push_dispatch_baseline_paths() {
     // 数据形态（push_dispatch_baseline 的 get_project Err 防御臂只对存量
     // 幽灵行有意义）。
     let ghost_proj = store
-        .create_project("将被删的项目", "", None, "", "", None, None)
+        .create_project(
+            "将被删的项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     let ghost_issue = store
         .create_issue(mk("幽灵项目", Some(ghost_proj.id)))
@@ -9015,7 +9341,16 @@ async fn agt_push_dispatch_baseline_paths() {
 
     // ④ 项目无 directory → 直通
     let plain_proj = store
-        .create_project("无目录项目", "", None, "", "", None, None)
+        .create_project(
+            "无目录项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     let plain_issue = store
         .create_issue(mk("无目录", Some(plain_proj.id)))
@@ -9964,6 +10299,7 @@ async fn w5_handler_misc_arms() {
             "",
             Some(&dir.join("bp-w5").to_string_lossy()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
     let created = dispatch(
@@ -10208,6 +10544,7 @@ async fn w5_project_auto_start_seam_contract() {
             "",
             Some(&dir.join("bp-w5-start").to_string_lossy()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
 
@@ -12728,6 +13065,98 @@ async fn wsapi_execution_rejects_unknown_value_before_side_effects() {
     .await
     .unwrap_err();
     assert!(err.contains("execution"), "{err}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---------------------------------------------------------------------------
+// 项目类型（v30）：WSAPI 表面契约——显式值写入 / 缺省落默认 / 未知值建项
+// 目前零副作用拒绝 / project.update 不触碰该字段（创建后不可变）。
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn wsapi_project_type_explicit_default_and_immutable() {
+    let dir = unique_dir("ptype-wsapi");
+    let ctx = make_ctx_with_board(&dir);
+
+    // 显式 project_type=project-dev → 写入 + 回读保真。
+    let out = dispatch(
+        &ctx,
+        "project.create",
+        serde_json::json!({ "name": "显式类型项目", "project_type": "project-dev" }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["project"]["project_type"], "project-dev");
+
+    // 缺省（无键）→ 默认「项目开发」。
+    let out = dispatch(
+        &ctx,
+        "project.create",
+        serde_json::json!({ "name": "缺省类型项目" }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["project"]["project_type"], "project-dev");
+    let pid = out["project"]["id"].as_i64().unwrap();
+
+    // project.update（改名/改描述）不触碰项目类型——创建后不可变。
+    let out = dispatch(
+        &ctx,
+        "project.update",
+        serde_json::json!({ "id": pid, "name": "改名后项目" }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        out["project"]["project_type"], "project-dev",
+        "update 不触碰项目类型"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn wsapi_project_type_rejects_unknown_before_side_effects() {
+    let dir = unique_dir("ptype-reject");
+    let ctx = make_ctx_with_board(&dir);
+
+    let err = dispatch(
+        &ctx,
+        "project.create",
+        serde_json::json!({ "name": "坏类型项目", "project_type": "bug-fix" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("project-dev"), "{err}");
+    assert!(
+        err.contains("不可修改"),
+        "错误提示点名创建后不可修改：{err}"
+    );
+
+    // 零副作用：脚手架/库行都不产生。
+    let out = dispatch(&ctx, "project.list", serde_json::json!({}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        out["projects"].as_array().map(|a| a.len()).unwrap_or(0),
+        0,
+        "项目零残留"
+    );
+
+    // 非字符串非 null 类型同样拒绝。
+    let err = dispatch(
+        &ctx,
+        "project.create",
+        serde_json::json!({ "name": "数值类型项目", "project_type": 42 }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("字符串"), "{err}");
 
     std::fs::remove_dir_all(&dir).ok();
 }

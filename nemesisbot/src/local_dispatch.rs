@@ -8,11 +8,16 @@
 //! （write_back → spawn_board_review → R-9 重估波）。estop 触发/超时 = 诚实
 //! FAILED 写回，不静默吞。
 //!
-//! 执行根裁决（submit 同步面）：issue.project_id → board 项目 directory →
-//! registry canonical 匹配 → **项目 loop**（执行根 = 项目目录）+ 钉交付
-//! 基线；无匹配 = 主持人 loop 回落 + WARN（执行根 = 主 workspace）——回落
-//! 是诚实降级，不猜不静默换臂；有项目归属但项目 loop 不可用 = **诚实 Err**
-//! （执行根错位会在错误的工作区跑项目任务，拒绝发车让漏斗②收账）。
+//! 执行根裁决（submit 同步面，BUG 2026-12-01 根修）：issue.project_id →
+//! board 项目行 directory → **board 命名空间项目 loop**（执行根 = 项目目录）
+//! + 钉交付基线。绑定直接吃 board 项目行，**不要求 L6++ registry 注册**——
+//! board `project.create` 与 registry 是两套账，旧实现按 registry canonical
+//! 匹配恒失败，项目 loop happy path 成死代码，交付全部错落主 workspace。
+//! loop 懒装配（`ensure_project_loop`：在场即用 / 缺席即 spawn_project，
+//! 不进启动装配，重启后随下次派发自动重建）。无项目归属 = 主持人 loop 回
+//! 落 + WARN（执行根 = 主 workspace——无项目任务的正确根）；有项目归属但
+//! 目录缺失 / loop 装配失败 = **诚实 Err**（执行根错位会在错误的工作区跑
+//! 项目任务，拒绝发车让漏斗②收账，不静默换臂）。
 //!
 //! 会话键（usage 记账锚）：`board_dispatch/{task_id}` **斜杠形态**——后缀
 //! 匹配 `aggregate_session_usage_by_task` 的 `LIKE '%/{task_id}'` 锚（集群
@@ -49,6 +54,68 @@ const HARD_CAP_SECS: u64 = 2 * 60 * 60;
 /// `LIKE '%/{task_id}'`（见模块头）。pub(crate) 供回归锁钉形态。
 pub(crate) fn local_session_key(task_id: &str) -> String {
     format!("board_dispatch/{task_id}")
+}
+
+/// board 命名空间项目 loop id（BUG 2026-12-01）：绑定直接吃 board 项目
+/// 行（board `project.create` 与 L6++ registry 是两套账，旧 registry
+/// canonical 匹配恒失败）。`board-{pid}` 与 registry `p-{8hex}` 无结构
+/// 撞车。pub(crate) 供回归锁钉形态。
+pub(crate) fn board_loop_id(pid: i64) -> String {
+    format!("board-{pid}")
+}
+
+/// 执行根绑定三态裁决（纯函数，[`GatewayLocalExecutor::
+/// resolve_project_session`] 的可测核心）：
+/// - `None`（issue 无项目归属）→ `Ok(None)`，调用方回落主持人 loop；
+/// - 有归属 + 项目目录非空 → `Ok(Some((board_loop_id, name, canonical
+///   dir)))`，执行根 = 项目目录；
+/// - 有归属 + 目录缺失/空白 → `Err`（执行根错位保护：项目任务不在主
+///   workspace 跑，拒绝发车让漏斗②收账）。
+fn board_execution_root(
+    project: Option<(i64, String, Option<String>)>,
+) -> Result<Option<(String, String, PathBuf)>, String> {
+    match project {
+        None => Ok(None),
+        Some((pid, name, directory)) => {
+            let Some(directory) = directory
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+            else {
+                return Err(format!(
+                    "项目 {pid}（{name}）未登记执行目录——本地派发拒绝（执行根错位保护：项目任务不在主 workspace 跑）"
+                ));
+            };
+            // 与注册链同一 canonical 表示（剥 verbatim），交付捕获/围栏
+            // 双方一致。
+            let target =
+                nemesis_path::paths::canonicalize_for_compare(std::path::Path::new(directory));
+            Ok(Some((board_loop_id(pid), name, target)))
+        }
+    }
+}
+
+/// 工作目录契约块（BUG 2026-12-01 #2 根治臂）：本地派发项目臂的 prompt
+/// 前置契约——worker 唯一的目录指引来源。事故形态：prompt = 纯任务文本
+/// 零目录契约，worker 拿到「闭合父单差距」（差距清单引用主 workspace
+/// 相对路径）后自由裁量整树 robocopy 导入，bot 状态/机密混入交付树。
+/// 契约是行为引导（理论可违抗），机器兜底在
+/// [`crate::delivery_hygiene`]（捕获前变更面卫生闸）。纯函数供回归锁
+/// 钉内容。
+pub(crate) fn workdir_contract_block(project_dir: &std::path::Path) -> String {
+    format!(
+        "[工作目录契约（系统注入，必须遵守）]\n\
+         执行根 = {root}\n\
+         - 所有交付物（源码/文档/脚本/测试/产物）直接放在执行根顶层与常规项目结构中；\
+         禁止自建包装子目录（如 product/、output/、delivery/ 等重组性包装）把交付内容再包一层。\n\
+         - 禁止把宿主运行目录（NemesisBot 的 workspace / home）的任何内容复制、移动或导入进执行根——\
+         包括但不限于：identity.json、IDENTITY.md/SOUL.md/USER.md 等人格文件、MEMORY.md、\
+         config/、board/、agents/、personas/、backups/、cron/、forge/、goals/、state/、data/ 家族。\
+         这些是宿主运行状态与机密，混入交付树会被系统自动隔离移出并留审计。\n\
+         - 历史轮次的产物若在执行根缺失：在执行根就地重建所需部分，不要去宿主运行目录找回。\n\
+         [契约结束]\n\n",
+        root = project_dir.display()
+    )
 }
 
 /// 网关侧本地执行器：项目 loop 管理器 / 看板 store / 评审依赖集 /
@@ -141,10 +208,9 @@ impl GatewayLocalExecutor {
         }
     }
 
-    /// issue.project_id → board 项目 directory → registry canonical
-    /// 匹配。Ok(Some((id, name, dir))) = 可绑定（dir = 项目目录，交付
-    /// 捕获对象）；Ok(None) = 无对应项目（回落主 loop）；Err = 解析 IO
-    /// 失败（同样回落，但留 WARN 细节）。
+    /// issue.project_id → board 项目行 → [`board_execution_root`] 裁决。
+    /// Ok(None) = issue 无项目归属（回落主 loop）；Err = 有项目归属但项目
+    /// 行读失败（store IO 错误透传）——执行根不可解析，调用方拒绝发车。
     fn resolve_project_session(
         &self,
         issue_id: i64,
@@ -157,32 +223,19 @@ impl GatewayLocalExecutor {
             return Ok(None);
         };
         let project = store.get_project(pid)?;
-        let Some(directory) = project
-            .directory
-            .as_deref()
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-        else {
-            return Ok(None);
-        };
-        // 与注册链同一 canonical 表示（剥 verbatim），逐字节比较。
-        let target = nemesis_path::paths::canonicalize_for_compare(std::path::Path::new(directory));
-        let entry = crate::projects::registry::list_projects(self.projects_manager.registry_path())
-            .into_iter()
-            .find(|p| p.path == target);
-        Ok(entry.map(|e| (e.id, e.name, target)))
+        board_execution_root(Some((pid, project.name, project.directory)))
     }
 
     /// 交付捕获 + 落账（根修：镜像集群回调记账语义——本地的
     /// 「回调」对应物就是 completed 写回）。基线透传 → exec 捕获内核就地
     /// diff（patch 留底 + wire 组装与集群同一函数）→ deliveries 表
-    /// `{task_id}:branch`（publish 查账键）。无基线（绑定回落主 loop /
+    /// `{task_id}:branch`（publish 查账键）。无基线（无项目归属回落 /
     /// 非 git 目录）= 无捕获：执行根不在项目目录时从项目目录 diff 是
     /// 错位证据，publish 诚实报无可发布物。
     fn capture_delivery(&self, task_id: &str, baseline: Option<&DeliveryBaseline>) {
         let Some(b) = baseline else {
             tracing::warn!(
-                "[LocalDispatch] task {task_id} 无交付基线（项目解析失败/非 git 目录/绑定回落主 loop）——交付捕获缺席，publish 将诚实报无可发布物"
+                "[LocalDispatch] task {task_id} 无交付基线（issue 无项目归属回落 / 非 git 目录）——交付捕获缺席，publish 将诚实报无可发布物"
             );
             return;
         };
@@ -193,6 +246,52 @@ impl GatewayLocalExecutor {
             .as_ref()
             .and_then(|slot| slot.get())
             .and_then(|opt| opt.as_ref());
+        // 交付面卫生闸（BUG 2026-12-01 #3，机器兜底臂）：捕获前把基线
+        // 以来变更面中的 bot 运行状态件 quarantine-move 出交付树——捕获/
+        // 评审两侧看到的都是已清洁的树（派发侧契约块是行为引导臂；本闸
+        // 机器判定必拦）。隔离不删字节（logs/delivery_quarantine 可回溯）。
+        let quarantine_root = self
+            .workspace
+            .join("logs")
+            .join("delivery_quarantine")
+            .join(task_id);
+        let report = crate::delivery_hygiene::sweep_changed_bot_state(
+            &b.repo_dir,
+            &b.baseline_commit,
+            &quarantine_root,
+        );
+        if !report.is_empty() {
+            tracing::warn!(
+                "[LocalDispatch] task {task_id} 交付面卫生闸：隔离 {} 件 / 失败 {} 件（隔离区 {}）",
+                report.moved.len(),
+                report.failed.len(),
+                quarantine_root.display()
+            );
+            for m in &report.moved {
+                tracing::warn!("[LocalDispatch] task {task_id} 卫生闸隔离：{m}");
+            }
+            #[cfg(feature = "security")]
+            if let Some(plugin) = security_plugin {
+                let mut reason = format!(
+                    "quarantined {} / failed {}: {}",
+                    report.moved.len(),
+                    report.failed.len(),
+                    report.moved.join("; ")
+                );
+                if reason.len() > 500 {
+                    reason = reason.chars().take(500).collect();
+                }
+                plugin.append_direct_audit_event(
+                    "delivery_hygiene_quarantine",
+                    "local_dispatch",
+                    "system",
+                    "board",
+                    task_id,
+                    "allow",
+                    &reason,
+                );
+            }
+        }
         let recorded = capture_and_record_local_delivery(
             self.task_db.as_ref(),
             &b.repo_dir,
@@ -407,19 +506,32 @@ impl ExecutionBackend for GatewayLocalExecutor {
             }
         }
 
-        // 执行根裁决（B2：任务级独立 loop，不再上总线）。有项目归属 =
-        // 项目 loop（执行根 = 项目目录）+ 钉交付基线；项目 loop 不可用 =
-        // **诚实 Err**（执行根错位会在主 workspace 跑项目任务，拒绝发车
-        // 让漏斗②收账，不静默换臂）。无项目归属 = 主持人 loop 回落 +
-        // WARN（执行根 = 主 workspace）；主持人 loop 缺席 = 诚实 Err。
+        // 执行根裁决（B2：任务级独立 loop，不再上总线；BUG 2026-12-01
+        // 根修：绑定直接吃 board 项目行 + 懒装配）。有项目归属 = board
+        // 命名空间项目 loop（执行根 = 项目目录）+ 钉交付基线；目录缺失/
+        // loop 装配失败 = **诚实 Err**（执行根错位会在主 workspace 跑项目
+        // 任务，拒绝发车让漏斗②收账，不静默换臂）。无项目归属 = 主持人
+        // loop 回落 + WARN（执行根 = 主 workspace，无项目任务的正确根）；
+        // 主持人 loop 缺席 = 诚实 Err。
         let (loop_arc, baseline) = match self.resolve_project_session(req.issue_id) {
             Ok(Some((pid, name, dir))) => {
-                let l = self.projects_manager.project_loop(&pid).ok_or_else(|| {
-                    format!(
-                        "项目「{name}」执行引擎不可用（项目 loop 未装配/目录失效），本地派发拒绝"
-                    )
-                })?;
+                // 懒装配：board 命名空间 loop 不进启动装配（start_all 只
+                // 读 registry），按需 ensure——在场即用，缺席即 spawn_project
+                //（幂等；重启后随下次派发自动重建）。
+                let entry = crate::projects::registry::ProjectEntry::ad_hoc(
+                    pid.clone(),
+                    name.clone(),
+                    dir.clone(),
+                );
+                let l = self
+                    .projects_manager
+                    .ensure_project_loop(&entry)
+                    .map_err(|e| format!("项目「{name}」执行引擎装配失败（{e}），本地派发拒绝"))?;
                 let baseline = pin_local_baseline(&dir, &task_id);
+                // 工作目录契约（BUG 2026-12-01 #2）：项目臂 prompt 前置
+                // ——交付根/禁区/重建语义三件套（回落臂主 workspace 就是
+                // 正确根，无需契约）。
+                prompt = format!("{}{}", workdir_contract_block(&dir), prompt);
                 tracing::info!(
                     "[LocalDispatch] task {task_id} → 项目 loop（{pid} / {name}），执行根 = 项目目录"
                 );
@@ -427,7 +539,7 @@ impl ExecutionBackend for GatewayLocalExecutor {
             }
             Ok(None) => {
                 tracing::warn!(
-                    "[LocalDispatch] task {task_id} 无对应 L6++ 项目（issue 无项目 / 项目目录未注册）——回落主持人 loop（执行根 = 主 workspace）"
+                    "[LocalDispatch] task {task_id} issue 无项目归属——回落主持人 loop（执行根 = 主 workspace）"
                 );
                 let l = self.moderator_loop.read().clone().ok_or_else(|| {
                     "本机执行面不可用：主持人 loop 未装配，本地派发拒绝".to_string()
@@ -435,13 +547,7 @@ impl ExecutionBackend for GatewayLocalExecutor {
                 (l, None)
             }
             Err(e) => {
-                tracing::warn!(
-                    "[LocalDispatch] task {task_id} 项目解析失败：{e}——回落主持人 loop（执行根 = 主 workspace）"
-                );
-                let l = self.moderator_loop.read().clone().ok_or_else(|| {
-                    "本机执行面不可用：主持人 loop 未装配，本地派发拒绝".to_string()
-                })?;
-                (l, None)
+                return Err(format!("本地派发拒绝：{e}"));
             }
         };
 

@@ -56,13 +56,38 @@ pub(super) fn issue_needs_attention(store: &BoardStore, issue: &nemesis_board::I
 // 恒空，读投影零输出，与旧裁剪形态逐位等价）——本文件保留 plan 两段式
 // 拆解的确定性/效果面（消费经 glob 解析，无漂移）。
 
+/// 项目收口资格的实单全集（BUG 2026-12-01 扁平树兼容，单一真相源）：
+/// 项目全部非伞单单据（**不限深度**）。旧口径取「顶层实单」——隐含
+/// 「层级树 + 父单收口闸保证子树闭包」前提；伞单直挂实单的扁平树
+///（planner 把全部子单直挂伞单）顶层实单为空，四处资格闸同死
+///（eligible 恒 false / retrigger 报无顶层实单 / 评审防御复核 WARN 跳过 /
+/// 启动重放跳过）→ 项目收口永不发车。实单全集对健康层级树是等价超集
+///（父单收口闸保证顶层 done ⇒ 子树终态闭包，多出的实单必已 done），
+/// 对扁平树是唯一正确的资格面。
+pub fn project_real_issues(store: &Arc<BoardStore>, project_id: i64) -> Vec<nemesis_board::Issue> {
+    store
+        .list_issues(&nemesis_board::models::IssueFilter {
+            project_id: Some(project_id),
+            ..Default::default()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| !is_umbrella_issue(i))
+        .collect()
+}
+
 /// 项目收口触发的聚合前置检查（纯 store 查询；单测直测）：项目存在、
-/// 状态 active/in_progress、非空、全部顶层父单 done。cancelled 子单的
-/// 范围缺口闸在评审侧（review_project_completion）复核，此处不做子孙
-/// 遍历（触发面保持便宜；误触发由评审侧诚实跳过兜底）。
+/// 状态 active/in_progress、非空、**全部实单**（[`project_real_issues`]，
+/// 不限深度）**终态**（done 或 cancelled——工作面已收尾，无 outstanding）。
+/// cancelled 的范围缺口裁决在评审侧（review_project_completion 范围缺口
+/// 臂：停车 + 评论 + auto_decide 审计转人工），此处不做子孙遍历（触发面
+/// 保持便宜；cancelled 留给评审侧裁决）。BUG 2026-12-01 生产审计根修：
+/// 此前误用严格全 done——cancelled 是终态，严格口径让它永久挡资格，评审
+/// 侧范围缺口臂（含 done 父单之下隐藏缺口的唯一裁决通路）成为不可达死
+/// 代码，项目静默卡死（warn 级日志是唯一痕迹）。
 /// 修复2（四场景真机发现#5）：伞单（origin_type=project，project.create
 /// 自动启动的容器单）不挡资格——它无工作语义、常驻 backlog，混入顶层
-/// 集合会把自动收口永久挡死；排除后仍须非空且全 done（全壳单无实单
+/// 集合会把自动收口永久挡死；排除后仍须非空且全终态（全壳单无实单
 /// = 不 eligible，项目启动瞬间不误触发）。
 /// B1.5 零 cfg 纪律解除 cfg 门（store-only 体，核心编排层不随 cluster 裁剪）。
 pub fn project_completion_eligible(store: &Arc<BoardStore>, project_id: i64) -> bool {
@@ -72,18 +97,11 @@ pub fn project_completion_eligible(store: &Arc<BoardStore>, project_id: i64) -> 
     if !matches!(project.status.as_str(), "active" | "in_progress") {
         return false;
     }
-    let Ok(top) = store.list_issues(&nemesis_board::models::IssueFilter {
-        project_id: Some(project_id),
-        ..Default::default()
-    }) else {
-        return false;
-    };
-    let parents: Vec<_> = top
-        .into_iter()
-        .filter(|i| i.parent_issue_id.is_none())
-        .filter(|i| !is_umbrella_issue(i))
-        .collect();
-    !parents.is_empty() && parents.iter().all(|p| p.status == IssueStatus::Done)
+    let reals = project_real_issues(store, project_id);
+    !reals.is_empty()
+        && reals
+            .iter()
+            .all(|p| matches!(p.status, IssueStatus::Done | IssueStatus::Cancelled))
 }
 
 /// 伞单判定（容器单；修复2 单一真相源）：origin_type=project 的顶层

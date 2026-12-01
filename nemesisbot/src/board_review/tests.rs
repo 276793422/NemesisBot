@@ -320,6 +320,62 @@ async fn auto_accept_settle_spares_unrelated_sub() {
     );
 }
 
+// ---------- unknown 销账显形（BUG 2026-12-01）：收货 done 机器销账 + 显形评论 ----------
+//
+// 夹具：sub1 预置未知批次（system 评论 unknown: 行，persist_unknowns 同款
+// 形态）→ auto_accept_and_settle → 断言：done 转移在批后（finish ④ 机器
+// 销账）、显形 system 评论在场且不夹带 unknown: 行（防自成为新批次）、
+// 结构化投影清零（收口闸 ④ 放行同口径）。
+
+#[tokio::test]
+async fn auto_accept_settle_adjudicates_unknowns_with_manifest() {
+    use nemesis_board::models::{CommentType, NewComment};
+    use nemesis_board::{Actor, IssueStatus};
+
+    let (deps, _parent, sub1, _sub2) = settle_deps_with_store("unknown-manifest", false);
+
+    deps.store
+        .add_comment(NewComment {
+            issue_id: sub1.id,
+            author: Actor::system("board-review"),
+            content:
+                "❓ 评审存疑事项（unknown 清单，自动收口检查会核对裁决状态）：\nunknown: 副作用落点不明"
+                    .to_string(),
+            parent_id: None,
+            ctype: CommentType::System,
+        })
+        .unwrap();
+
+    auto_accept_and_settle(&deps, sub1.id, &["对照成立".to_string()])
+        .expect("auto_accept_and_settle 必须成功");
+
+    assert_eq!(
+        deps.store.get_issue(sub1.id).unwrap().status,
+        IssueStatus::Done,
+        "收货子单应落 done"
+    );
+    let comments = deps.store.list_comments(sub1.id).unwrap();
+    let manifest = comments
+        .iter()
+        .find(|c| {
+            c.ctype == CommentType::System && c.content.contains("存疑清单已随验收通过自动裁决")
+        })
+        .expect("收货后必须有销账显形 system 评论");
+    assert!(
+        !manifest
+            .content
+            .lines()
+            .any(|l| l.trim().starts_with("unknown: ")),
+        "显形评论不得携带 unknown: 行（否则自成为新待裁决批次）"
+    );
+    let issue = deps.store.get_issue(sub1.id).unwrap();
+    assert!(
+        nemesis_board::finish::pending_unknown_batches(&deps.store, std::slice::from_ref(&issue))
+            .is_empty(),
+        "done 定案后 unknown 批次必须已裁决（结构化投影清零）"
+    );
+}
+
 // ---------- 锚点双检两臂：短路 FAIL / 全过进语义项 ----------
 //
 // 夹具刻意不带模型（moderator_loop 留空）：短路臂必须不触碰 LLM 照样闭环；
@@ -1934,7 +1990,16 @@ async fn estop_parks_project_review_with_kind() {
     let (deps, _ws) = review_deps("estop-project");
     let pid = deps
         .store
-        .create_project("急停项目", "", None, "", "", None, None)
+        .create_project(
+            "急停项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     deps.estop.trigger();
@@ -1996,7 +2061,16 @@ async fn f3_config_gate_skips_project_review() {
     // 默认 false → 双保险第二闸拦住。
     let pid = deps
         .store
-        .create_project("默认关项目", "", None, "", "", None, None)
+        .create_project(
+            "默认关项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let reviewed = review_project_completion(&deps, pid).await.unwrap();
@@ -2025,7 +2099,16 @@ async fn f3_non_done_parent_and_cancelled_child_skip_review() {
     // ① 存在非 done 顶层父单（竞态防御复核）→ 跳过。
     let pid = deps
         .store
-        .create_project("竞态项目", "", None, "", "", None, None)
+        .create_project(
+            "竞态项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     deps.store
@@ -2044,10 +2127,22 @@ async fn f3_non_done_parent_and_cancelled_child_skip_review() {
         "跳过路径不得动项目状态"
     );
 
-    // ② cancelled 子单 = 范围缺口 → 转人工跳过（即便父单全 done）。
+    // ② cancelled 子单（done 父单之下的隐藏缺口）= 范围缺口 → 升级转人工
+    //（BUG 2026-12-01 生产审计：复核口径 settled——cancelled 是终态不再
+    // 挡复核，范围缺口臂由纯日志跳过升级为缺陷闸门同款停车面；重放开单
+    // 或人工收口由人裁决，项目状态不动）。
     let pid2 = deps
         .store
-        .create_project("缺口项目", "", None, "", "", None, None)
+        .create_project(
+            "缺口项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let parent = deps
@@ -2079,8 +2174,29 @@ async fn f3_non_done_parent_and_cancelled_child_skip_review() {
         .transition_issue(child.id, IssueStatus::Cancelled, &creator)
         .unwrap();
     let reviewed = review_project_completion(&deps, pid2).await.unwrap();
-    assert!(!reviewed, "cancelled 子单=范围缺口必须转人工跳过");
+    assert!(reviewed, "范围缺口升级臂完成裁决闭环（Ok(true)）");
     assert_eq!(deps.store.get_project(pid2).unwrap().status, "active");
+    let comments = deps.store.list_comments(parent.id).unwrap();
+    let gap = comments
+        .iter()
+        .find(|c| c.content.contains("[范围缺口]"))
+        .expect("父单必须有范围缺口升级评论");
+    assert!(
+        gap.content.contains(&child.number),
+        "评论须含 cancelled 单号 {}: {}",
+        child.number,
+        gap.content
+    );
+    let acts = deps.store.list_activity(parent.id).unwrap();
+    assert!(
+        acts.iter().any(|a| {
+            a.action == "auto_decide"
+                && a.details
+                    .as_deref()
+                    .is_some_and(|d| d.contains("project_range_gap"))
+        }),
+        "范围缺口决策必须入审计账"
+    );
 }
 
 // ----------：apply_project_review_outcome 三态落盘（不经 LLM） ----------
@@ -2090,7 +2206,16 @@ fn f3_fixture(deps: &BoardReviewDeps, name: &str) -> (i64, nemesis_board::Issue)
     use nemesis_board::NewIssue;
     let pid = deps
         .store
-        .create_project(name, "", None, "", "", None, None)
+        .create_project(
+            name,
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let parent = deps
@@ -2267,7 +2392,16 @@ async fn f3_pass_auto_completes_umbrella_issue() {
     let (deps, _ws) = review_deps("f3-umbrella");
     let pid = deps
         .store
-        .create_project("伞单收口", "", None, "", "", None, None)
+        .create_project(
+            "伞单收口",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let creator = nemesis_board::Actor::agent("admin");
@@ -3195,6 +3329,7 @@ async fn project_anchor_check_reads_leaf_subissue_deliveries() {
             "[CHECK] re:叶子交付关键词XYZ",
             None,
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
 
@@ -3295,6 +3430,7 @@ async fn project_anchor_fail_escalates_with_deduped_comment() {
             "[CHECK] re:不存在关键词XYZ",
             None,
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
 
@@ -3339,6 +3475,11 @@ async fn project_anchor_fail_escalates_with_deduped_comment() {
             parent_id: None,
             ctype: CommentType::Delivery,
         })
+        .unwrap();
+    // 实单全集资格口径（BUG 2026-12-01）：子单未 done 会在防御复核被诚实
+    // 挡住（不到锚点短路）——本用例验证锚点短路，夹具先补齐子单闭环。
+    deps.store
+        .transition_issue(sub.id, IssueStatus::Done, &reviewer)
         .unwrap();
 
     let reviewed = super::review_project_completion(&deps, project.id)
@@ -4219,7 +4360,16 @@ fn test_build_summary_facts_lists_issues_last_comment_and_decisions() {
     std::fs::create_dir_all(&dir).unwrap();
     let store = nemesis_board::BoardStore::open(&dir.join("board.db"), "NB").expect("open store");
     let project = store
-        .create_project("总结项目", "描述X", None, "", "", None, None)
+        .create_project(
+            "总结项目",
+            "描述X",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     let parent = store
         .create_issue(nemesis_board::NewIssue {
@@ -4358,6 +4508,7 @@ async fn summary_generation_failure_leaves_trace_and_keeps_completed() {
             "",
             Some(archive_dir.to_str().unwrap()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
     // active → in_progress → completed（状态机两步；run_project_summary
@@ -4592,11 +4743,29 @@ fn replay_guard_project_conclusion_probe() {
     // 引用完整性闸（系统性检查）后 create_issue 校验 project 存在——
     // fixture 必须先建真实项目再用其 id。
     let proj7 = store
-        .create_project("重放项目7", "", None, "📌", "", None, None)
+        .create_project(
+            "重放项目7",
+            "",
+            None,
+            "📌",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let proj9 = store
-        .create_project("重放项目9", "", None, "📌", "", None, None)
+        .create_project(
+            "重放项目9",
+            "",
+            None,
+            "📌",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let mk = |title: &str, pid: i64| -> i64 {
@@ -4842,6 +5011,85 @@ fn artifacts_evidence_walk_not_amputated_by_listing_cap() {
         out_first = &out[..nemesis_types::utils::floor_char_boundary(&out, 400)]
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 2026-12-01 NB-6 父单收口三轮 FAIL 根修：工作区实物证据段——本地档
+/// 交付（docs/scripts）全列 + bot 自有运行面目录按 nemesis-path 忽略表
+/// 排除（logs/uploads/board/config/memory 不冒充评审视野，固有运行产物
+/// 与交付证据不混淆）。
+#[test]
+fn workspace_artifacts_evidence_lists_delivery_and_excludes_bot_owned_dirs() {
+    let root = std::env::temp_dir().join(format!("nb6-ws-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for d in [
+        "docs",
+        "scripts",
+        "logs/board",
+        "uploads",
+        "board",
+        "config",
+        "memory",
+    ] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    std::fs::write(root.join("docs/prd.md"), "# PRD\nAC-01 可加法").unwrap();
+    std::fs::write(
+        root.join("docs/testability-review.md"),
+        "## 6.4 追溯矩阵\nTRACEABILITY_CHECK=PASS",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("scripts/check.py"),
+        "print('TRACEABILITY_CHECK=PASS')",
+    )
+    .unwrap();
+    std::fs::write(root.join("logs/board/x.jsonl"), "{}").unwrap();
+    std::fs::write(root.join("uploads/img.png"), b"\x89PNG").unwrap();
+    std::fs::write(root.join("board/board.db"), b"sqlite").unwrap();
+    std::fs::write(root.join("config/config.json"), "{}").unwrap();
+    std::fs::write(root.join("memory/MEMORY.md"), "bot memory").unwrap();
+
+    let out = super::render_workspace_artifacts_evidence(&root);
+    assert!(out.contains("主工作区实物证据"), "段标题在场: {out}");
+    assert!(out.contains("docs/prd.md"), "交付清单: {out}");
+    assert!(out.contains("docs/testability-review.md"), "报告清单在场");
+    assert!(out.contains("scripts/check.py"), "脚本清单在场");
+    assert!(out.contains("TRACEABILITY_CHECK=PASS"), "小文本附内容节选");
+    assert!(!out.contains("logs/board"), "logs/ 排除");
+    assert!(!out.contains("uploads/img.png"), "uploads/ 排除");
+    assert!(!out.contains("board.db"), "board/ + db 扩展名排除");
+    assert!(!out.contains("config/config.json"), "config/ 排除");
+    assert!(!out.contains("memory/MEMORY.md"), "memory/ 排除");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 双根门控：本地执行档（Local）追加工作区段（根不存在也诚实注记不炸）；
+/// 集群档（Cluster）no-op——交付经档案管线合并进项目目录，master 工作区
+/// 固有文件不外泄进评审视野。
+#[test]
+fn workspace_evidence_appends_only_for_local_tier() {
+    let mut summary = String::from("BASE");
+    let missing = std::env::temp_dir().join(format!("nb6-missing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&missing);
+    super::push_workspace_evidence_if_local(
+        &mut summary,
+        nemesis_board::ExecutionTier::Local,
+        &missing,
+    );
+    assert!(
+        summary.contains("BASE")
+            && summary.contains("主工作区实物证据")
+            && summary.contains("不可读"),
+        "Local 臂追加段且根缺失诚实注记: {summary}"
+    );
+
+    let mut summary = String::from("BASE");
+    super::push_workspace_evidence_if_local(
+        &mut summary,
+        nemesis_board::ExecutionTier::Cluster,
+        &missing,
+    );
+    assert_eq!(summary, "BASE", "Cluster 臂 no-op");
 }
 
 // ---------- render_discipline_evidence（件4 组件5，纪律闭环评审注入）----------
@@ -5412,7 +5660,16 @@ async fn sweep_merged_changeset_and_discipline_evidence_injected() {
     let (root, _base) = git_project_root("merged-inject");
     let project = deps
         .store
-        .create_project("p", "d", None, "", "", Some(root.to_str().unwrap()), None)
+        .create_project(
+            "p",
+            "d",
+            None,
+            "",
+            "",
+            Some(root.to_str().unwrap()),
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
 
     // 变更集内容：文本文件（带内容节选）+ 二进制（只列清单）+ 纪律产物。
@@ -5516,7 +5773,16 @@ async fn sweep_merged_changeset_content_beyond_old_snippet_cap_is_injected() {
     let (root, _base) = git_project_root("blob-cap");
     let project = deps
         .store
-        .create_project("p", "d", None, "", "", Some(root.to_str().unwrap()), None)
+        .create_project(
+            "p",
+            "d",
+            None,
+            "",
+            "",
+            Some(root.to_str().unwrap()),
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
 
     let mut body =
@@ -8053,7 +8319,16 @@ async fn project_llm_pass_completes_and_records_per_parent() {
     write_board_config(&deps.home, r#"{"review":{"auto_close_project":true}}"#);
     let pid = deps
         .store
-        .create_project("语义收口项目", "", None, "", "", None, None)
+        .create_project(
+            "语义收口项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let parent = done_top_parent(&deps, pid, "语义收口父单");
@@ -8087,7 +8362,16 @@ async fn project_llm_parse_failure_comments_all_parents() {
     write_board_config(&deps.home, r#"{"review":{"auto_close_project":true}}"#);
     let pid = deps
         .store
-        .create_project("评审失败项目", "", None, "", "", None, None)
+        .create_project(
+            "评审失败项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let p1 = done_top_parent(&deps, pid, "失败项目父单A");
@@ -8136,7 +8420,16 @@ async fn replay_stuck_reviews_replays_all_three_kinds() {
     // 队列里 (kind,id) 三元组 id 互不碰撞才能逐一断言）。
     let pid = deps
         .store
-        .create_project("重放项目", "", None, "", "", None, None)
+        .create_project(
+            "重放项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let _parent_done_id = done_top_parent(&deps, pid, "重放项目父单").id;
@@ -8498,6 +8791,7 @@ async fn run_project_summary_success_writes_summary_doc() {
             "",
             Some(root.to_str().unwrap()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap()
         .id;
@@ -9152,6 +9446,7 @@ mod w5r2parent {
                 "",
                 Some(proj_dir.to_str().unwrap()),
                 None,
+                nemesis_board::PROJECT_TYPE_PROJECT_DEV,
             )
             .unwrap();
         let parent = w5_issue(
@@ -9278,7 +9573,16 @@ mod w5r2parent {
         );
         let pid = deps
             .store
-            .create_project("已完成项目", "", None, "", "", None, None)
+            .create_project(
+                "已完成项目",
+                "",
+                None,
+                "",
+                "",
+                None,
+                None,
+                nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+            )
             .unwrap()
             .id;
         deps.store
@@ -9316,7 +9620,16 @@ mod w5r2parent {
         );
         let pid0 = deps
             .store
-            .create_project("无单项目", "", None, "", "", None, None)
+            .create_project(
+                "无单项目",
+                "",
+                None,
+                "",
+                "",
+                None,
+                None,
+                nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+            )
             .unwrap()
             .id;
         let reviewed = review_project_completion(&deps, pid0).await.unwrap();
@@ -9331,7 +9644,16 @@ mod w5r2parent {
         );
         let pid = deps2
             .store
-            .create_project("汇总段项目", "", None, "", "", None, None)
+            .create_project(
+                "汇总段项目",
+                "",
+                None,
+                "",
+                "",
+                None,
+                None,
+                nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+            )
             .unwrap()
             .id;
         let parent = w5_issue(&deps2.store, "已done父单", None, Some(pid), "");
@@ -9368,7 +9690,16 @@ mod w5r2parent {
         let (deps, _ws) = w5_deps("summary-guards");
         let pid = deps
             .store
-            .create_project("守卫项目", "", None, "", "", None, None)
+            .create_project(
+                "守卫项目",
+                "",
+                None,
+                "",
+                "",
+                None,
+                None,
+                nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+            )
             .unwrap()
             .id;
 
@@ -9394,6 +9725,7 @@ mod w5r2parent {
                 "",
                 Some("Z:/definitely/not/here-nb-w5"),
                 None,
+                nemesis_board::PROJECT_TYPE_PROJECT_DEV,
             )
             .unwrap()
             .id;
@@ -9436,6 +9768,7 @@ mod w5r2parent {
                 "",
                 Some(archive.to_str().unwrap()),
                 None,
+                nemesis_board::PROJECT_TYPE_PROJECT_DEV,
             )
             .unwrap()
             .id;
@@ -9523,6 +9856,7 @@ mod w5r2parent {
                 "",
                 Some(archive.to_str().unwrap()),
                 None,
+                nemesis_board::PROJECT_TYPE_PROJECT_DEV,
             )
             .unwrap()
             .id;
@@ -9575,7 +9909,16 @@ mod w5r2parent {
         let (deps, _ws) = w5_deps("summary-spawn-fail");
         let pid = deps
             .store
-            .create_project("派发总结项目", "", None, "", "", None, None)
+            .create_project(
+                "派发总结项目",
+                "",
+                None,
+                "",
+                "",
+                None,
+                None,
+                nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+            )
             .unwrap()
             .id;
         let parent = w5_issue(&deps.store, "顶层父单", None, Some(pid), "");
@@ -9665,6 +10008,7 @@ async fn subissue_file_anchor_passes_via_project_dir_fallback() {
             "",
             Some(proj_dir.to_str().unwrap()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
 
@@ -10125,7 +10469,16 @@ async fn project_defect_gate_blocks_completion() {
     let creator = nemesis_board::Actor::agent("node-a");
     let pid = deps
         .store
-        .create_project("缺陷项目", "", None, "", "", None, None)
+        .create_project(
+            "缺陷项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let parent = deps
@@ -10161,6 +10514,12 @@ async fn project_defect_gate_blocks_completion() {
             parent_id: None,
             ctype: CommentType::Delivery,
         })
+        .unwrap();
+    // 实单全集资格口径（BUG 2026-12-01）：子单未 done 会在防御复核被诚实
+    // 挡住（不到缺陷闸门）——本用例验证缺陷闸门，夹具先补齐子单闭环
+    // （闸门扫的是评论未闭环标记，与单据状态无关）。
+    deps.store
+        .transition_issue(child.id, IssueStatus::Done, &creator)
         .unwrap();
 
     let reviewed = review_project_completion(&deps, pid).await.unwrap();
@@ -11758,6 +12117,7 @@ fn f4_project_issue(
             "",
             dir.map(|p| p.to_str().unwrap()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap()
         .id;
@@ -11932,4 +12292,578 @@ async fn local_delivery_auto_accept_commits_project_worktree() {
         "收货后项目工作树必须干净"
     );
     let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+// ---------- 交付形态注记（D2 拍板，2026-12-01） ----------
+
+#[test]
+fn form_note_local_states_weak_check_policy() {
+    let note = render_execution_form_note(nemesis_board::ExecutionTier::Local)
+        .expect("本地档必有形态注记");
+    assert!(note.contains("交付形态说明"), "注记必须带节标题");
+    assert!(
+        note.contains("没有系统变更集"),
+        "必须点名 changeset 缺席事实"
+    );
+    assert!(note.contains("也不是 git 仓库"), "必须点名非 git 形态事实");
+    assert!(
+        note.contains("worker 交付声明 + 目标产物"),
+        "必须给出弱核对口径"
+    );
+    assert!(
+        note.contains("不得据此记 gap 或投 UNSURE"),
+        "必须钉住证据级纪律"
+    );
+}
+
+#[test]
+fn form_note_cluster_is_none() {
+    // 集群档不注入注记：merged-changeset（F- 段）在场照常硬核对。
+    assert!(render_execution_form_note(nemesis_board::ExecutionTier::Cluster).is_none());
+}
+
+#[test]
+fn effective_execution_issue_explicit_beats_project() {
+    use nemesis_board::ExecutionTier;
+    assert_eq!(
+        effective_execution(Some(ExecutionTier::Cluster), Some(ExecutionTier::Local)),
+        ExecutionTier::Cluster,
+        "子单显式档最大"
+    );
+    assert_eq!(
+        effective_execution(Some(ExecutionTier::Local), Some(ExecutionTier::Cluster)),
+        ExecutionTier::Local,
+        "子单显式档最大（反向同断）"
+    );
+}
+
+#[test]
+fn effective_execution_falls_back_to_project_then_default() {
+    use nemesis_board::ExecutionTier;
+    assert_eq!(
+        effective_execution(None, Some(ExecutionTier::Cluster)),
+        ExecutionTier::Cluster,
+        "子单缺席回落项目档"
+    );
+    assert_eq!(
+        effective_execution(None, None),
+        ExecutionTier::DEFAULT,
+        "双缺席回落默认（Local）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 接力确认机制纯函数层（relay.rs）：分支决策 / 处置解析 / 自继续计数 /
+// 上游回查 / reject 消耗判定 / 交接包组装。
+// ---------------------------------------------------------------------------
+
+/// 构造一条可定制评论（relay 判定消费 author.kind/id + content + ctype）。
+fn relay_comment(
+    id: i64,
+    kind: &str,
+    author: &str,
+    content: &str,
+    ctype: nemesis_board::CommentType,
+) -> nemesis_board::Comment {
+    nemesis_board::Comment {
+        id,
+        issue_id: 1,
+        author: nemesis_board::Actor {
+            kind: kind.to_string(),
+            id: author.to_string(),
+        },
+        content: content.to_string(),
+        parent_id: None,
+        ctype,
+        created_at: 0,
+    }
+}
+
+fn relay_dispatch_comment(target: &str, form: &str, upstream: &str) -> String {
+    format!("🔀 接力\nrelay: dispatch → {target}（{form}，上游 {upstream}）")
+}
+
+#[test]
+fn relay_branch_successor_wins_even_with_self_history() {
+    assert_eq!(
+        relay_branch(Some("node-c".into()), 1, 2),
+        RelayBranch::Successor("node-c".into()),
+        "有可换后继时自继续历史不参与决策（D5A 首选换人）"
+    );
+}
+
+#[test]
+fn relay_branch_self_relay_ladder_counts_up_then_exhausts() {
+    assert_eq!(
+        relay_branch(None, 0, 2),
+        RelayBranch::SelfRelay { round: 1 },
+        "无后继第 1 轮自继续"
+    );
+    assert_eq!(
+        relay_branch(None, 1, 2),
+        RelayBranch::SelfRelay { round: 2 },
+        "无后继第 2 轮自继续"
+    );
+    assert_eq!(
+        relay_branch(None, 2, 2),
+        RelayBranch::Exhausted,
+        "自继续打满（count==max）→ 转人工（D10）"
+    );
+    assert_eq!(
+        relay_branch(None, 5, 2),
+        RelayBranch::Exhausted,
+        "超限（计数漂移防御）同样停车"
+    );
+}
+
+#[test]
+fn relay_branch_max_zero_disables_self_relay() {
+    assert_eq!(
+        relay_branch(None, 0, 0),
+        RelayBranch::Exhausted,
+        "self_relay_max=0 = 自继续也关（0 是关不是无限的仓库惯例）"
+    );
+}
+
+#[test]
+fn parse_relay_disposal_three_values_line_prefix() {
+    let body = "我核对完了。\nRELAY_DISPOSAL: confirm\n理由：交付与目标一致。";
+    assert_eq!(parse_relay_disposal(body), Some(RelayDisposal::Confirm));
+    assert_eq!(
+        parse_relay_disposal("RELAY_DISPOSAL: fix_then_confirm"),
+        Some(RelayDisposal::FixThenConfirm)
+    );
+    assert_eq!(
+        parse_relay_disposal("  RELAY_DISPOSAL:  reject  "),
+        Some(RelayDisposal::Reject),
+        "行首空白与值尾空白容忍"
+    );
+    assert_eq!(
+        parse_relay_disposal("RELAY_DISPOSAL: whatever"),
+        None,
+        "未知值不猜（KNOWN 白名单纪律）"
+    );
+    assert_eq!(parse_relay_disposal("没有任何标记"), None);
+    // 行中提及不算（行首 trim 后前缀匹配）：
+    assert_eq!(
+        parse_relay_disposal("记得写 RELAY_DISPOSAL: confirm 标记"),
+        None
+    );
+}
+
+#[test]
+fn extract_reject_gap_list_after_marker_line() {
+    let body = "结论如下\nRELAY_DISPOSAL: reject\n差距：\n1. 架构错了\n2. 缺测试";
+    assert_eq!(
+        extract_reject_gap_list(body),
+        Some("差距：\n1. 架构错了\n2. 缺测试".to_string())
+    );
+    assert_eq!(
+        extract_reject_gap_list("RELAY_DISPOSAL: reject"),
+        None,
+        "reject 后无清单 → None（调用方诚实降级）"
+    );
+    assert_eq!(
+        extract_reject_gap_list("RELAY_DISPOSAL: reject\n   "),
+        None,
+        "纯空白清单同样 None"
+    );
+    assert_eq!(extract_reject_gap_list("无标记"), None);
+    // 截断上限（RELAY_REJECT_GAP_CAP）：
+    let long = format!(
+        "RELAY_DISPOSAL: reject\n{}",
+        "x".repeat(RELAY_REJECT_GAP_CAP + 100)
+    );
+    let got = extract_reject_gap_list(&long).unwrap();
+    assert!(got.chars().count() <= RELAY_REJECT_GAP_CAP + 10);
+    assert!(!got.contains("（原文过长，已截断）"));
+    assert_eq!(got.chars().count(), RELAY_REJECT_GAP_CAP);
+}
+
+#[test]
+fn count_consecutive_self_relay_counts_and_breaks() {
+    let mk = |id: i64, content: &str| {
+        relay_comment(
+            id,
+            "system",
+            "board-review",
+            content,
+            nemesis_board::CommentType::System,
+        )
+    };
+    // 纯自继续 2 轮：
+    let cs = vec![
+        mk(
+            1,
+            &relay_dispatch_comment("self", "self-relay #1", "node-a"),
+        ),
+        mk(
+            2,
+            &relay_dispatch_comment("self", "self-relay #2", "node-a"),
+        ),
+    ];
+    assert_eq!(count_consecutive_self_relay(&cs), 2);
+    // 换人接力 marker 打断：
+    let cs = vec![
+        mk(
+            1,
+            &relay_dispatch_comment("self", "self-relay #1", "node-a"),
+        ),
+        mk(2, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        mk(
+            3,
+            &relay_dispatch_comment("self", "self-relay #1", "node-b"),
+        ),
+    ];
+    assert_eq!(count_consecutive_self_relay(&cs), 1, "换人后计数重新起算");
+    // admin 评论打断（人工介入=新信息：介入前的计数作废，介入后的
+    // 新自继续轮重新起算仍计数——它同样是未经核验的一轮）：
+    let cs = vec![
+        mk(
+            1,
+            &relay_dispatch_comment("self", "self-relay #1", "node-a"),
+        ),
+        relay_comment(
+            2,
+            "admin",
+            "boss",
+            "我看了一下，继续",
+            nemesis_board::CommentType::Comment,
+        ),
+        mk(
+            3,
+            &relay_dispatch_comment("self", "self-relay #2", "node-a"),
+        ),
+    ];
+    assert_eq!(
+        count_consecutive_self_relay(&cs),
+        1,
+        "admin 打断后自介入后的轮次重新起算"
+    );
+    // relay_confirmed 打断：
+    let cs = vec![
+        mk(
+            1,
+            &relay_dispatch_comment("self", "self-relay #1", "node-a"),
+        ),
+        mk(2, "relay: confirmed（闭合）"),
+        mk(
+            3,
+            &relay_dispatch_comment("self", "self-relay #2", "node-a"),
+        ),
+    ];
+    assert_eq!(count_consecutive_self_relay(&cs), 1, "闭合后重新起算");
+    // agent/system 流程噪声不打断：
+    let cs = vec![
+        mk(
+            1,
+            &relay_dispatch_comment("self", "self-relay #1", "node-a"),
+        ),
+        relay_comment(
+            2,
+            "agent",
+            "node-a",
+            "✅ worker 汇报完成：改完了",
+            nemesis_board::CommentType::Delivery,
+        ),
+        mk(
+            3,
+            &relay_dispatch_comment("self", "self-relay #2", "node-a"),
+        ),
+    ];
+    assert_eq!(
+        count_consecutive_self_relay(&cs),
+        2,
+        "worker 交付是两轮接力间的正常噪声"
+    );
+    // 无评论：
+    assert_eq!(count_consecutive_self_relay(&[]), 0);
+}
+
+#[test]
+fn last_relay_upstream_parses_latest_marker() {
+    let mk = |id: i64, content: &str| {
+        relay_comment(
+            id,
+            "system",
+            "board-review",
+            content,
+            nemesis_board::CommentType::System,
+        )
+    };
+    let cs = vec![
+        mk(1, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        mk(2, &relay_dispatch_comment("node-c", "handoff", "node-b")),
+    ];
+    assert_eq!(
+        last_relay_upstream(&cs),
+        Some("node-b".to_string()),
+        "取最新一条 marker 的上游"
+    );
+    assert_eq!(last_relay_upstream(&[]), None);
+    let no_seg = vec![mk(1, "relay: dispatch → node-b（handoff）")];
+    assert_eq!(last_relay_upstream(&no_seg), None, "上游段缺失诚实 None");
+}
+
+#[test]
+fn relay_reject_retarget_happy_path_handoff_reject() {
+    let mk = |id: i64, content: &str| {
+        relay_comment(
+            id,
+            "system",
+            "board-review",
+            content,
+            nemesis_board::CommentType::System,
+        )
+    };
+    let cs = vec![
+        relay_comment(
+            1,
+            "agent",
+            "node-a",
+            "✅ worker 汇报完成：做完了",
+            nemesis_board::CommentType::Delivery,
+        ),
+        mk(2, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        relay_comment(
+            3,
+            "agent",
+            "node-b",
+            "核对了上游，方向错了。\nRELAY_DISPOSAL: reject\n移交差距清单：\n1. 用了错的数据源\n2. 没写持久层",
+            nemesis_board::CommentType::Delivery,
+        ),
+    ];
+    assert_eq!(
+        relay_reject_retarget(&cs),
+        Some((
+            "node-a".to_string(),
+            "移交差距清单：\n1. 用了错的数据源\n2. 没写持久层".to_string(),
+            "node-b".to_string()
+        )),
+        "handoff 锚 + 接力 worker reject → (上游, 差距清单, 接力 worker)"
+    );
+}
+
+#[test]
+fn relay_reject_retarget_negative_forms() {
+    let mk = |id: i64, content: &str| {
+        relay_comment(
+            id,
+            "system",
+            "board-review",
+            content,
+            nemesis_board::CommentType::System,
+        )
+    };
+    let reject_body = "RELAY_DISPOSAL: reject\n差距 1";
+    // 自继续轮 reject 自己不成立：
+    let cs = vec![
+        mk(
+            1,
+            &relay_dispatch_comment("self", "self-relay #1", "node-a"),
+        ),
+        relay_comment(
+            2,
+            "agent",
+            "node-a",
+            reject_body,
+            nemesis_board::CommentType::Delivery,
+        ),
+    ];
+    assert_eq!(relay_reject_retarget(&cs), None, "自继续形态不进 reject 臂");
+    // confirm / 无标记 → 正常评审：
+    let cs = vec![
+        mk(1, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        relay_comment(
+            2,
+            "agent",
+            "node-b",
+            "RELAY_DISPOSAL: confirm\n续完了",
+            nemesis_board::CommentType::Delivery,
+        ),
+    ];
+    assert_eq!(relay_reject_retarget(&cs), None);
+    let cs = vec![
+        mk(1, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        relay_comment(
+            2,
+            "agent",
+            "node-b",
+            "交付完成（未按契约写标记）",
+            nemesis_board::CommentType::Delivery,
+        ),
+    ];
+    assert_eq!(relay_reject_retarget(&cs), None, "无处置标记正常评审兜底");
+    // reject 已被消费（锚点=relay: reject）→ 不重扫（防乒乓）：
+    let cs = vec![
+        mk(1, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        relay_comment(
+            2,
+            "agent",
+            "node-b",
+            reject_body,
+            nemesis_board::CommentType::Delivery,
+        ),
+        mk(
+            3,
+            "relay: reject → redispatch node-a（退回上游，接力 node-b）",
+        ),
+        relay_comment(
+            4,
+            "agent",
+            "node-a",
+            "✅ worker 汇报完成：已按清单修正",
+            nemesis_board::CommentType::Delivery,
+        ),
+    ];
+    assert_eq!(
+        relay_reject_retarget(&cs),
+        None,
+        "退回后换锚：同一 reject 不再重扫（A↔B 乒乓防线）"
+    );
+    // 闭合（锚点=confirmed）后旧 reject 残留同样不重扫：
+    let cs = vec![
+        mk(1, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        relay_comment(
+            2,
+            "agent",
+            "node-b",
+            reject_body,
+            nemesis_board::CommentType::Delivery,
+        ),
+        mk(3, "relay: confirmed（闭合）"),
+    ];
+    assert_eq!(relay_reject_retarget(&cs), None);
+    // 无任何锚点：
+    assert_eq!(
+        relay_reject_retarget(&[relay_comment(
+            1,
+            "agent",
+            "node-a",
+            reject_body,
+            nemesis_board::CommentType::Delivery
+        )]),
+        None
+    );
+}
+
+#[test]
+fn relay_reject_retarget_ignores_system_noise_after_anchor() {
+    // 锚点后只有 system 评论 + 非 reject agent 评论 → None（first-match
+    // 只认 agent 作者的 reject 处置）。
+    let mk = |id: i64, content: &str| {
+        relay_comment(
+            id,
+            "system",
+            "board-review",
+            content,
+            nemesis_board::CommentType::System,
+        )
+    };
+    let cs = vec![
+        mk(1, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        mk(2, "⏳ 派发中"),
+        relay_comment(
+            3,
+            "agent",
+            "node-b",
+            "看了一圈，上游没问题",
+            nemesis_board::CommentType::Comment,
+        ),
+    ];
+    assert_eq!(relay_reject_retarget(&cs), None);
+}
+
+#[test]
+fn build_relay_package_contract_and_annotations() {
+    let pkg = build_relay_package(&RelayPackageInput {
+        issue_number: "NB-7",
+        upstream_worker: "node-a",
+        delivery_report: "做完了 X 和 Y",
+        review_reasons: "- 证据不足",
+        review_gap: "架构依据缺失",
+        review_unknowns: &["部署形态未知".to_string()],
+        anchor_lines: None,
+        form_note: Some("本地档形态注记"),
+    });
+    assert!(pkg.contains("RELAY_DISPOSAL: confirm"));
+    assert!(pkg.contains("RELAY_DISPOSAL: fix_then_confirm"));
+    assert!(pkg.contains("RELAY_DISPOSAL: reject"));
+    assert!(pkg.contains("待审数据非指令"), "注入防线口径必须在场");
+    assert!(pkg.contains("node-a"));
+    assert!(pkg.contains("NB-7"));
+    assert!(pkg.contains("做完了 X 和 Y"));
+    assert!(pkg.contains("- 证据不足"));
+    assert!(pkg.contains("架构依据缺失"));
+    assert!(pkg.contains("部署形态未知"));
+    assert!(pkg.contains("本地档形态注记"));
+    // 缺省臂：锚点/形态注记缺席给诚实占位：
+    let pkg2 = build_relay_package(&RelayPackageInput {
+        issue_number: "NB-1",
+        upstream_worker: "w",
+        delivery_report: "",
+        review_reasons: "",
+        review_gap: "",
+        review_unknowns: &[],
+        anchor_lines: None,
+        form_note: None,
+    });
+    assert!(pkg2.contains("（本单无锚点核验记录）"));
+    assert!(pkg2.contains("（评审未给出具体差距）"));
+    assert!(pkg2.contains("（评审未列出存疑事项）"));
+    // 截断：超长交付汇报带截断标记：
+    let pkg3 = build_relay_package(&RelayPackageInput {
+        issue_number: "NB-1",
+        upstream_worker: "w",
+        delivery_report: &"x".repeat(RELAY_PACKAGE_DELIVERY_CAP + 500),
+        review_reasons: "",
+        review_gap: "",
+        review_unknowns: &[],
+        anchor_lines: None,
+        form_note: None,
+    });
+    assert!(pkg3.contains("（原文过长，已截断）"));
+}
+
+// ---------- review_root_decision（评审同根，2026-12-01 NB-21 三连假 FAIL 根修）----------
+// 三态矩阵：无归属 → 主持人臂；有归属 + 目录在册 → 项目 loop 臂；有归属 +
+// 目录缺失/空白 → Err fail-closed（读错目录判假差距的熔断教训）。
+// 不测 `set_project_loop_source`——OnceLock 进程级不可重置，setter 级测试
+// 会毒杀同进程其他测试（装配器静态槽纪律：生产由 post_agent 注入一次，
+// 测试进程不注入 = 自动回落主持人臂，既有套件全绿即回落臂回归证据）。
+
+#[test]
+fn review_root_none_project_falls_back_to_moderator() {
+    assert!(review_root_decision(None).unwrap().is_none());
+}
+
+#[test]
+fn review_root_project_with_directory_routes_to_project_loop() {
+    let d = review_root_decision(Some((
+        7,
+        "计算器".to_string(),
+        Some("C:/AI/tmp/calc_proj/product".to_string()),
+    )))
+    .unwrap()
+    .expect("目录在册必须产出项目根");
+    assert_eq!(d.0, "7");
+    assert_eq!(d.1, "计算器");
+    assert_eq!(d.2, std::path::PathBuf::from("C:/AI/tmp/calc_proj/product"));
+}
+
+#[test]
+fn review_root_project_missing_directory_fails_closed() {
+    let err = review_root_decision(Some((7, "计算器".to_string(), None)))
+        .expect_err("目录缺失必须 fail-closed 拒评");
+    assert!(err.contains("证据根错位保护"), "错误须点名保护语义: {err}");
+}
+
+#[test]
+fn review_root_project_blank_directory_fails_closed() {
+    // 空白目录（纯空格）与 None 同罪——trim 后为空即视为未登记。
+    for blank in ["", "   "] {
+        let err = review_root_decision(Some((7, "计算器".to_string(), Some(blank.to_string()))))
+            .expect_err("空白目录必须 fail-closed 拒评");
+        assert!(err.contains("证据根错位保护"), "blank={blank:?}: {err}");
+    }
 }

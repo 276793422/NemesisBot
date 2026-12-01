@@ -606,6 +606,7 @@ fn test_mute_flips_project_and_defaults() {
             "",
             None,
             None, // unattended 未表态
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
     let issue = in_review_issue(&store, "静音单", Some(project.id));
@@ -1002,7 +1003,16 @@ fn test_resolve_unattended_precedence() {
 
     // 项目显式表态（有人值守）覆盖全局无人值守。
     let project = store
-        .create_project("att-proj", "考勤项目", None, "📦", "", None, Some(false))
+        .create_project(
+            "att-proj",
+            "考勤项目",
+            None,
+            "📦",
+            "",
+            None,
+            Some(false),
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     let in_project = in_review_issue(&store, "项目单", Some(project.id));
     assert!(
@@ -1048,7 +1058,16 @@ fn test_resolve_unattended_precedence() {
 fn test_list_touchpoints_filters_and_counts() {
     let (_dir, store) = open_store("tp-list");
     let project = store
-        .create_project("list-proj", "列表项目", None, "📦", "", None, None)
+        .create_project(
+            "list-proj",
+            "列表项目",
+            None,
+            "📦",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     // A：项目内 pending（未来窗，不 overdue）。
     let issue_a = in_review_issue(&store, "列表单A", Some(project.id));

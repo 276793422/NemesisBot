@@ -312,7 +312,16 @@ fn 项目首派联动_active推进_in_progress_重复联动no_op() {
     let store = test_store("project-linkage");
     let lead = actor();
     let project = store
-        .create_project("联动项目", "d", Some(&lead), "📦", "完成即收", None, None)
+        .create_project(
+            "联动项目",
+            "d",
+            Some(&lead),
+            "📦",
+            "完成即收",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .expect("create project");
     assert_eq!(
         nemesis_board::models::ProjectStatus::from_str(&project.status),

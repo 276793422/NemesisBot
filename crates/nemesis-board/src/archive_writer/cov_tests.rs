@@ -27,7 +27,16 @@ fn fixture(store: &BoardStore, name: &str) -> (i64, Issue, PathBuf) {
     let root = temp_root(name);
     crate::archive::ensure_scaffold(&root, 0, name, "active").expect("scaffold");
     let project = store
-        .create_project(name, "", None, "", "", Some(root.to_str().unwrap()), None)
+        .create_project(
+            name,
+            "",
+            None,
+            "",
+            "",
+            Some(root.to_str().unwrap()),
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     let issue = store
         .create_issue(NewIssue {
@@ -130,7 +139,16 @@ fn sync_manifest_early_returns_are_silent() {
 
     // 无目录项目。
     let no_dir = store
-        .create_project("无目录", "", None, "", "", None, None)
+        .create_project(
+            "无目录",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     sync_project_manifest(&store, no_dir.id);
 
@@ -146,6 +164,7 @@ fn sync_manifest_early_returns_are_silent() {
             "",
             Some(empty.to_str().unwrap()),
             None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
     sync_project_manifest(&store, with_empty.id);

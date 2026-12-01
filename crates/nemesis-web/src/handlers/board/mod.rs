@@ -97,6 +97,32 @@ fn parse_execution_opt(data: &serde_json::Value) -> Result<Option<ExecutionTier>
     }
 }
 
+/// 解析可选 project_type 字段（项目类型，值域单一真相源
+/// [`nemesis_board::PROJECT_TYPES`]）：缺键/显式 null = 默认「项目开发」
+/// （列 DEFAULT 落地，无需补写）；字符串值走 [`nemesis_board::valid_project_type`]
+/// 词表校验，未知值 loud 拒绝（建项目前零副作用——脚手架/库行都不产生，
+/// 对齐 parse_status 口径）；非字符串非 null 类型同样拒绝。**创建后不可变**
+/// ——后续无任何修改入口（update_project / ProjectPatch 不含该字段）。
+fn parse_project_type_opt(data: &serde_json::Value) -> Result<String, String> {
+    match data.get("project_type") {
+        None | Some(serde_json::Value::Null) => {
+            Ok(nemesis_board::PROJECT_TYPE_PROJECT_DEV.to_string())
+        }
+        Some(v) => {
+            let s = v.as_str().ok_or(
+                "project_type 需要字符串（缺省 = \"project-dev\" 项目开发；创建后不可修改）",
+            )?;
+            if nemesis_board::valid_project_type(s) {
+                Ok(s.to_string())
+            } else {
+                Err(format!(
+                    "未知项目类型: {s}（合法值：project-dev 项目开发；项目类型创建后不可修改）"
+                ))
+            }
+        }
+    }
+}
+
 /// 附件文件名消毒：取路径最后一段（防目录穿越），拒空/`.`/`..`/控制字符/
 /// 超长。只保留基本名，原始名存 attachment.filename 供展示。
 fn sanitize_filename(name: &str) -> Result<String, String> {
@@ -1103,6 +1129,10 @@ impl ModuleHandler for BoardHandler {
                 // 前拒绝（零副作用——脚手架/库行都不产生）；缺键/显式 null =
                 // 默认本地档（列 DEFAULT 落地，无需 setter 补写）。
                 let execution = parse_execution_opt(&data)?;
+                // 项目类型（下拉框，现仅「项目开发」）：同上零副作用解析；
+                // **创建后不可变**——解析非法值先拒绝，合法值随 create_project
+                // 一次性写入（此后无修改入口）。
+                let project_type = parse_project_type_opt(&data)?;
                 // 同名预检（用户实测）：项目名有 UNIQUE 约束，
                 // 重名此前透传裸 `UNIQUE constraint failed: project.name`
                 // 用户看不懂也无处查。中文提示 + 现状指引；UNIQUE 约束
@@ -1134,6 +1164,27 @@ impl ModuleHandler for BoardHandler {
                     // sync_project_manifest 回填真实 id。
                     0, &name, "active",
                 )?;
+                // git 基线（BUG 2026-12-01 #4）：登记即锚——交付捕获/diff
+                // 管线的基线从「WARN 缺席」变真锚点。嵌套守卫（目录在
+                // workspace/home 内部跳过 + WARN，自动分配目录属预期回落）
+                // 在 ensure_git_baseline 内部；best-effort——基线缺席不阻断
+                // 建项目（与捕获链 WARN 纪律同源）。
+                let forbidden_roots: Vec<std::path::PathBuf> =
+                    [Some(workspace.to_string()), ctx.home.clone()]
+                        .into_iter()
+                        .flatten()
+                        .map(std::path::PathBuf::from)
+                        .collect();
+                let git_baseline =
+                    match nemesis_board::ensure_git_baseline(&dir_path, &forbidden_roots) {
+                        Ok(created) => created,
+                        Err(e) => {
+                            tracing::warn!(
+                                "[Board] 项目「{name}」git 基线初始化失败（交付捕获将缺席）：{e}"
+                            );
+                            false
+                        }
+                    };
                 let project = store.create_project(
                     &name,
                     &get_opt_str(&data, "description").unwrap_or_default(),
@@ -1142,6 +1193,7 @@ impl ModuleHandler for BoardHandler {
                     acceptance_criteria.as_deref().unwrap_or(""),
                     Some(&dir_path.to_string_lossy()),
                     unattended,
+                    &project_type,
                 )?;
                 // manifest 回填真实 project_id（脚手架先建，id 后生成）。
                 nemesis_board::sync_project_manifest(&store, project.id);
@@ -1155,6 +1207,7 @@ impl ModuleHandler for BoardHandler {
                     "created": true,
                     "project": project,
                     "directory": dir_path.to_string_lossy(),
+                    "git_baseline": git_baseline,
                 });
                 // 件①：建项目警示——项目层永远没有交付文本（收口评审
                 // 的锚点核验对象是汇总摘要），AC 写 `[CHECK] re:` 锚点在
@@ -1516,19 +1569,29 @@ impl ModuleHandler for BoardHandler {
                         .filter(|i| i.parent_issue_id.is_none())
                         .collect();
                     // 修复2：资格判定只看实单（伞单/容器单不挡复评，与
-                    // project_completion_eligible 同口径）；留痕评论循环
-                    // 仍覆盖全部顶层（伞单是项目入口）。
-                    let real_tops: Vec<&nemesis_board::Issue> =
-                        tops.iter().filter(|i| !is_umbrella_issue(i)).collect();
-                    if real_tops.is_empty() {
+                    // project_completion_eligible 同口径）；BUG 2026-12-01
+                    // 扁平树兼容：实单全集不限深度（[`project_real_issues`]
+                    // 单一真相源）——伞单直挂实单的扁平树顶层实单为空，
+                    // 顶层 shortcut 会让复评永不可达；留痕评论循环仍覆盖
+                    // 全部顶层（伞单是项目入口）。
+                    // BUG 2026-12-01 生产审计根修：前置闸 = 实单全集
+                    // **终态**（done 或 cancelled，与
+                    // project_completion_eligible 同源 settled 语义）——
+                    // cancelled 是终态，严格全 done 会永久拒复评，范围
+                    // 缺口的裁决在评审侧范围缺口臂（停车+评论+审计）。
+                    let reals = project_real_issues(&store, project_id);
+                    if reals.is_empty() {
                         return Err(format!(
-                            "项目 {} 无顶层实单（仅伞单/容器单），无法复评",
+                            "项目 {} 无实单（仅伞单/容器单），无法复评",
                             project.name
                         ));
                     }
-                    if let Some(p) = real_tops.iter().find(|p| p.status != IssueStatus::Done) {
+                    if let Some(p) = reals
+                        .iter()
+                        .find(|p| !matches!(p.status, IssueStatus::Done | IssueStatus::Cancelled))
+                    {
                         return Err(format!(
-                            "项目 {} 存在非 done 顶层父单（{}={}），先收口父单再复评项目",
+                            "项目 {} 存在未终态实单（{}={}），先收口父单再复评项目",
                             project.name,
                             p.number,
                             p.status.as_str()
@@ -1859,6 +1922,17 @@ fn board_config_set(
                     .ok_or("review.exec_anchor_timeout_secs 需要非负整数")?;
             }
             "review.auto_close_project" => board.review.auto_close_project = need_bool(value)?,
+            // 接力确认总开关（默认关 = 升级零行为变化）：同因 UNSURE 达
+            // 闸后派后继节点接力确认上游交付，无后继走原 worker 自继续
+            // 阶梯（self_relay_max 上限），打满转人工。
+            "relay.enabled" => board.relay.enabled = need_bool(value)?,
+            // 无后继时原 worker 连续自继续轮数上限（0=自继续也关，达闸
+            // 直接转人工）。
+            "relay.self_relay_max" => {
+                board.relay.self_relay_max =
+                    u32::try_from(value.as_u64().ok_or("relay.self_relay_max 需要非负整数")?)
+                        .map_err(|_| "relay.self_relay_max 超出 u32 范围")?;
+            }
             // 必需检查契约（项 B「必需的必须跑」）：whole-map
             // 键——value = 整个 {匹配键: [必需锚点 id 列表]} 对象（匹配键可含
             // 点，per-rule 点后缀键不可行；UI 每次 load→edit→save 全 map）。
@@ -2091,6 +2165,7 @@ fn board_config_set(
                  review.exec_anchors_enabled / review.exec_anchor_timeout_secs / \
                  review.auto_close_project / review.checkers / review.required_checks / \
                  review.professions.<slug>.* / \
+                 relay.enabled / relay.self_relay_max / \
                  budget.max_subissues_per_parent / \
                  budget.max_total_redispatch / budget.max_send_retries / budget.wall_clock_budget_secs / \
                  budget.max_tokens_per_parent / discussion.*）"

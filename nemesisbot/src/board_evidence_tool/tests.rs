@@ -136,6 +136,7 @@ async fn execute_resolves_issue_to_project_archive() {
             "",
             Some(archive.to_str().unwrap()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
     let issue = store

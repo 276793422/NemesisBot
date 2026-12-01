@@ -57,8 +57,8 @@ pub use arbitrator::{
     resolve_wake_targets,
 };
 pub use archive::{
-    ProjectManifest, append_timeline, default_directory, ensure_scaffold, read_manifest,
-    resolve_project_directory, sanitize_project_name, write_manifest,
+    ProjectManifest, append_timeline, default_directory, ensure_git_baseline, ensure_scaffold,
+    read_manifest, resolve_project_directory, sanitize_project_name, write_manifest,
 };
 pub use archive_writer::{
     ACTIVITY_ARCHIVE_WRITE_FAILED, sync_project_manifest, write_delivery_milestone,
@@ -92,9 +92,9 @@ pub use models::{
     ActivityLog, Attachment, Autopilot, AutopilotPatch, BoardAsset, Channel, ChannelMember,
     ChannelMessage, Comment, CommentType, ExecutionTier, Issue, IssueFilter, IssuePatch,
     IssueStatus, NewAsset, NewAutopilot, NewChannel, NewChannelMessage, NewComment, NewIssue,
-    NewNotification, NewTouchpoint, Notification, PlaytestPendingRow, Project, ProjectPatch,
-    SelfcheckPendingRow, TaskOrigin, Touchpoint, TouchpointKind, TouchpointStatus,
-    channel_message_type, notification_kind,
+    NewNotification, NewTouchpoint, Notification, PROJECT_TYPE_PROJECT_DEV, PROJECT_TYPES,
+    PlaytestPendingRow, Project, ProjectPatch, SelfcheckPendingRow, TaskOrigin, Touchpoint,
+    TouchpointKind, TouchpointStatus, channel_message_type, notification_kind, valid_project_type,
 };
 pub use node_perf::{
     MIN_WORKER_SAMPLES, WORKER_SAMPLE_CAP, WorkerDurationSample, normalize_category,

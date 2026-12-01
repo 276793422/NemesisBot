@@ -27,7 +27,16 @@ fn fixture(store: &BoardStore, name: &str) -> (i64, Issue, PathBuf) {
     let root = temp_root(name);
     crate::archive::ensure_scaffold(&root, 0, name, "active").expect("scaffold");
     let project = store
-        .create_project(name, "", None, "", "", Some(root.to_str().unwrap()), None)
+        .create_project(
+            name,
+            "",
+            None,
+            "",
+            "",
+            Some(root.to_str().unwrap()),
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     let issue = store
         .create_issue(NewIssue {
@@ -132,7 +141,16 @@ fn dispatch_and_delivery_and_review_milestones_land_in_records() {
 fn milestones_silently_skip_legacy_projects_without_directory() {
     let store = temp_store("legacy");
     let project = store
-        .create_project("存量", "", None, "", "", None, None)
+        .create_project(
+            "存量",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     let issue = store
         .create_issue(NewIssue {

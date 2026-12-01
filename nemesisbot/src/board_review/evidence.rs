@@ -160,13 +160,75 @@ pub(crate) fn spawn_parent_review(deps: BoardReviewDeps, parent_id: i64) {
     );
 }
 
-/// 父单收口评审的项目目录产物证据段（F）。清单全列（相对路径 +
+/// 看板执行档案目录（transfer walk 不知道的看板专属管线产物）。
+fn is_board_pipeline_dir_name(name: &str) -> bool {
+    name == "records"
+}
+
+/// 父单/项目收口评审的项目目录产物证据段（F）。清单全列（相对路径 +
 /// 大小），小文本文件附内容节选；看板管线目录 `records/`、`.baseline.json`
 /// 基线戳与 transfer walk 同源的噪音排除集（SAN-09：venv/缓存等——两处
 /// 谓词漂移会让噪音挤占 200 条上限、把真实交付证据挤出评审 prompt）排除。
 /// symlink 不跟随（SAN-09：防外部树拉进评审 prompt）。内容条数 / 总条数
 /// 双上限防 prompt 爆炸，超出诚实注记。目录不可读时诚实注记（不炸评审）。
 pub(super) fn render_project_artifacts_evidence(dir: &std::path::Path) -> String {
+    let project_dir_excluded = |name: &str, child_rel: &str| {
+        is_board_pipeline_dir_name(name) || nemesis_cluster::transfer::is_noise_dir(child_rel)
+    };
+    render_artifacts_evidence_core(
+        dir,
+        "\n## 项目目录实物证据（评审输入 = 本机项目档案目录真实内容，与 worker 声明对照）\n",
+        &project_dir_excluded,
+    )
+}
+
+/// 主工作区实物证据段（2026-12-01 NB-6 父单收口三轮 FAIL 根修）：本地
+/// 执行档 worker 直接向主工作区落盘，项目档案目录物理上不含交付物——
+/// 只喂档案清单时评审员按「实物对照」纪律必然报「交付文件不存在」（实测
+/// NB-6 交付 docs/prd.md 等全在主工作区，档案目录只有 12 个脚手架/评审
+/// 记录文件，返工子单修不了评审根错位）。同族根错位在锚点侧已由双根
+/// 核验拍板修过（主根=工作区、fallback=项目目录），本函数是评审证据段
+/// 的同款跟进，根与锚点主根同源（resolve_anchor_root = deps.workspace）。
+/// bot 自有运行面目录（logs/uploads/memory/cluster/board/data/config/
+/// tools 等）与忽略扩展名（db/jsonl 等）按 nemesis-path 忽略表单一真相源
+/// 排除——工作区固有运行产物不冒充交付证据。
+pub(super) fn render_workspace_artifacts_evidence(root: &std::path::Path) -> String {
+    let workspace_dir_excluded = |name: &str, child_rel: &str| {
+        is_board_pipeline_dir_name(name)
+            || nemesis_cluster::transfer::is_noise_dir(child_rel)
+            || nemesis_path::is_workspace_ignored(std::path::Path::new(child_rel))
+            || nemesis_path::WORKSPACE_IGNORED_DIRS
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(name))
+    };
+    render_artifacts_evidence_core(
+        root,
+        "\n## 主工作区实物证据（本地执行档：worker 直接向工作区落盘交付，评审输入 = 本机工作区真实内容，与 worker 声明对照）\n",
+        &workspace_dir_excluded,
+    )
+}
+
+/// 本地执行档 → 向 summary 追加主工作区实物证据段（双根门控单一收口，
+/// 父单收口/项目收口两处调用点共用；集群档 no-op——交付经档案管线合并
+/// 进项目目录，档案段即唯一正确根，master 工作区固有文件不外泄进评审
+/// 视野）。
+pub(super) fn push_workspace_evidence_if_local(
+    summary: &mut String,
+    exec: nemesis_board::ExecutionTier,
+    workspace_root: &std::path::Path,
+) {
+    if let nemesis_board::ExecutionTier::Local = exec {
+        summary.push_str(&render_workspace_artifacts_evidence(workspace_root));
+    }
+}
+
+/// 实物证据段渲染核（清单全列 + mtime 倒序内容节选）。`dir_excluded` =
+/// 目录排除谓词（目录名 + 相对路径，walk 每层消费）。
+pub(super) fn render_artifacts_evidence_core(
+    dir: &std::path::Path,
+    section_title: &str,
+    dir_excluded: &dyn Fn(&str, &str) -> bool,
+) -> String {
     /// 内容节选的文件大小上限（字节）。 项目收口误升级
     /// 根修：旧值 8KB 把最终验收报告（白盒 12.9KB）整文件排除在节选外。
     const CONTENT_MAX_BYTES: u64 = 64 * 1024;
@@ -183,11 +245,6 @@ pub(super) fn render_project_artifacts_evidence(dir: &std::path::Path) -> String
     const CONTENT_SNIPPET_CHARS: usize = 14_000;
     /// 内容节选总字符预算（所有文件共享；防多文件挤爆评审 prompt）。
     const CONTENT_TOTAL_CHARS: usize = 60_000;
-
-    /// 看板执行档案目录（transfer walk 不知道的看板专属管线产物）。
-    fn is_board_pipeline_dir(name: &str) -> bool {
-        name == "records"
-    }
 
     fn is_texty(name: &str) -> bool {
         match name.rsplit_once('.') {
@@ -222,7 +279,12 @@ pub(super) fn render_project_artifacts_evidence(dir: &std::path::Path) -> String
     }
 
     let mut files: Vec<(String, u64)> = Vec::new();
-    fn walk(dir: &std::path::Path, rel: &str, out: &mut Vec<(String, u64)>) -> std::io::Result<()> {
+    fn walk(
+        dir: &std::path::Path,
+        rel: &str,
+        out: &mut Vec<(String, u64)>,
+        dir_excluded: &dyn Fn(&str, &str) -> bool,
+    ) -> std::io::Result<()> {
         let mut entries: Vec<_> = std::fs::read_dir(dir)?.filter_map(|e| e.ok()).collect();
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
@@ -243,10 +305,8 @@ pub(super) fn render_project_artifacts_evidence(dir: &std::path::Path) -> String
                 continue;
             }
             if meta.is_dir() {
-                if !is_board_pipeline_dir(&name)
-                    && !nemesis_cluster::transfer::is_noise_dir(&child_rel)
-                {
-                    walk(&path, &child_rel, out)?;
+                if !dir_excluded(&name, &child_rel) {
+                    walk(&path, &child_rel, out, dir_excluded)?;
                 }
             } else if name != ".baseline.json"
                 && !nemesis_cluster::transfer::is_noise_file(&child_rel)
@@ -266,10 +326,8 @@ pub(super) fn render_project_artifacts_evidence(dir: &std::path::Path) -> String
         Ok(())
     }
 
-    let mut out = String::from(
-        "\n## 项目目录实物证据（评审输入 = 本机项目档案目录真实内容，与 worker 声明对照）\n",
-    );
-    match walk(dir, "", &mut files) {
+    let mut out = String::from(section_title);
+    match walk(dir, "", &mut files, dir_excluded) {
         Ok(()) => {}
         Err(e) => {
             out.push_str(&format!("（项目目录不可读：{e}）\n"));

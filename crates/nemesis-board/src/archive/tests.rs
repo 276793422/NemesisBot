@@ -380,3 +380,123 @@ fn append_timeline_writes_structured_lines() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ---------------------------------------------------------------------------
+// ensure_git_baseline（BUG 2026-12-01 #4：登记即锚）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn git_baseline_inits_repo_and_commits_head() {
+    let root = temp_root("git-baseline-happy");
+    ensure_scaffold(&root, 1, "计算器", "active").unwrap();
+
+    let created = ensure_git_baseline(&root, &[]).unwrap();
+    assert!(created, "无 .git = 新建仓库与基线");
+
+    // HEAD 在场（本地派发 pin_local_baseline 的锚点条件——空仓无 HEAD
+    // 会诚实缺席，基线提交补的就是这一环）。
+    let repo = git2::Repository::open(&root).unwrap();
+    let head = repo.head().unwrap().peel_to_commit().unwrap();
+    let tree = head.tree().unwrap();
+    // 基线不含投影件（.gitignore 尊重）与 .gitignore 自身（自排除）。
+    assert!(
+        tree.get_path(std::path::Path::new("project.json")).is_err(),
+        "投影件 project.json 不入基线（.gitignore 尊重）"
+    );
+    assert!(
+        tree.get_path(std::path::Path::new(".gitignore")).is_err(),
+        ".gitignore 自排除，不入基线"
+    );
+    assert_eq!(
+        head.message().unwrap(),
+        "基线：项目登记时初始状态（系统初始化）"
+    );
+
+    // 幂等：已有仓库 no-op。
+    assert!(
+        !ensure_git_baseline(&root, &[]).unwrap(),
+        "已有 .git = 尊重现状"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn git_baseline_includes_existing_user_files() {
+    // 用户选已有目录 = 现有文件进基线（goal：初始基线保留）——worker
+    // 变更 diff 有真锚。
+    let root = temp_root("git-baseline-existing");
+    std::fs::create_dir_all(root.join("app")).unwrap();
+    std::fs::write(root.join("app/main.rs"), "fn main() {}\n").unwrap();
+    ensure_scaffold(&root, 2, "已有目录项目", "active").unwrap();
+
+    assert!(ensure_git_baseline(&root, &[]).unwrap());
+    let repo = git2::Repository::open(&root).unwrap();
+    let tree = repo
+        .head()
+        .unwrap()
+        .peel_to_commit()
+        .unwrap()
+        .tree()
+        .unwrap();
+    let blob_oid = tree
+        .get_path(std::path::Path::new("app/main.rs"))
+        .unwrap()
+        .id();
+    assert_eq!(
+        std::str::from_utf8(repo.find_blob(blob_oid).unwrap().content()).unwrap(),
+        "fn main() {}\n",
+        "用户现有文件进基线（初始状态锚）"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn git_baseline_skips_inside_forbidden_root() {
+    // 嵌套守卫：目录在 forbidden 根（主 workspace/home）内部 = 跳过 +
+    // 不建 .git（自动分配目录 <workspace>/board-projects/ 天然命中——
+    // 嵌套仓库污染 checkpoint 影子库语义，宁可捕获缺席不错误嵌套）。
+    let outer = temp_root("git-baseline-nested");
+    let inner = outer.join("board-projects").join("p1");
+    std::fs::create_dir_all(&inner).unwrap();
+
+    let created = ensure_git_baseline(&inner, std::slice::from_ref(&outer)).unwrap();
+    assert!(!created, "forbidden 根内部 = 跳过");
+    assert!(!inner.join(".git").exists(), "跳过 = 不产生嵌套仓库");
+
+    // 外部目录不受影响（守卫只挡内部）。
+    let external = temp_root("git-baseline-external");
+    assert!(ensure_git_baseline(&external, std::slice::from_ref(&outer)).unwrap());
+
+    let _ = std::fs::remove_dir_all(&outer);
+    let _ = std::fs::remove_dir_all(&external);
+}
+
+#[test]
+fn git_baseline_respects_user_repo() {
+    // 用户自带仓库 = 尊重现状 no-op（不 reinit 不动 HEAD）。
+    let root = temp_root("git-baseline-user-repo");
+    let repo = git2::Repository::init(&root).unwrap();
+    std::fs::write(root.join("x.txt"), "user\n").unwrap();
+    let mut index = repo.index().unwrap();
+    index
+        .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let sig = git2::Signature::now("u", "u@u").unwrap();
+    let head = repo
+        .commit(Some("HEAD"), &sig, &sig, "user init", &tree, &[])
+        .unwrap();
+
+    assert!(!ensure_git_baseline(&root, &[]).unwrap(), "已有仓库 no-op");
+    let repo = git2::Repository::open(&root).unwrap();
+    assert_eq!(
+        repo.head().unwrap().peel_to_commit().unwrap().id(),
+        head,
+        "用户 HEAD 不被触碰"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

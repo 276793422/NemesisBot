@@ -145,14 +145,25 @@ pub(super) async fn review_parent_issue(
     // 段序（项目收口三轮误升级根修同款，横向扫同类）：
     // 实物证据段在最前、子单交付摘要（worker 自述）垫后——worker_report
     // 有字节内联上限，超限截断从尾部吃起：截断时先牺牲转述保实物。
-    let mut summary = if let Some(pid) = parent.project_id
-        && let Ok(project) = store.get_project(pid)
-        && let Some(dir) = project.directory.as_deref()
-    {
+    let project_row = parent
+        .project_id
+        .and_then(|pid| store.get_project(pid).ok());
+    let mut summary = if let Some(dir) = project_row.as_ref().and_then(|p| p.directory.as_deref()) {
         render_project_artifacts_evidence(std::path::Path::new(dir))
     } else {
         String::new()
     };
+    // 本地执行档追加主工作区实物证据段（2026-12-01 NB-6 父单收口三轮
+    // FAIL 根修，锚点 D9 双根同族）：本地档 worker 直接向主工作区落盘，
+    // 项目档案目录物理上不含交付物——只喂档案清单时评审员按「实物对照」
+    // 纪律必然报「交付文件不存在」（实测交付全在主工作区，档案目录只有
+    // 脚手架/评审记录）。集群档 no-op：交付经档案管线合并进项目目录，
+    // 档案段即唯一正确根，master 工作区固有文件不外泄进评审视野。
+    push_workspace_evidence_if_local(
+        &mut summary,
+        super::effective_execution(parent.execution, project_row.as_ref().map(|p| p.execution)),
+        super::resolve_anchor_root(deps),
+    );
     summary.push_str(&format!(
         "## 子任务完成情况汇总（共 {} 个子任务）\n",
         children.len()
@@ -191,6 +202,17 @@ pub(super) async fn review_parent_issue(
         // 面；返工承接有自己的轮数预算）。
         &[],
     );
+    // 交付形态注记（D2，2026-12-01）：父单汇总覆盖的子单交付同为落盘
+    // 形态，档位解析与子单同源（单据显式 > 项目档 > 默认本地）。
+    if let Some(note) = super::render_execution_form_note(super::effective_execution(
+        parent.execution,
+        parent
+            .project_id
+            .and_then(|pid| store.get_project(pid).ok())
+            .map(|p| p.execution),
+    )) {
+        prompt.push_str(&note);
+    }
 
     // ---- 客观锚点双检（父单同款）：先便宜后昂贵 ----
     // 父单验收输入 = 子单交付汇总段；锚点全过 → 摘要拼进 prompt 仍审语义；
@@ -761,6 +783,9 @@ pub(super) async fn review_project_completion(
     // 修复2：伞单（origin_type=project 容器单）不挡资格（与
     // project_completion_eligible 同口径）；parents 全集照常进评审输入
     // 与结论落盘（伞单也是 auto_decide/缺口评论的合法载体）。
+    // BUG 2026-12-01 扁平树兼容：资格面 = 实单全集（不限深度，
+    // project_real_issues 单一真相源）——伞单直挂实单的扁平树顶层实单
+    // 为空，顶层 shortcut 会让收口验收永不可达。
     let parents: Vec<nemesis_board::Issue> = store
         .list_issues(&nemesis_board::models::IssueFilter {
             project_id: Some(project_id),
@@ -769,38 +794,107 @@ pub(super) async fn review_project_completion(
         .into_iter()
         .filter(|i| i.parent_issue_id.is_none())
         .collect();
-    let real_parents: Vec<&nemesis_board::Issue> = parents
-        .iter()
-        .filter(|i| !nemesis_web::handlers::board::is_umbrella_issue(i))
-        .collect();
-    if real_parents.is_empty() {
+    let real_issues = nemesis_web::handlers::board::project_real_issues(store, project_id);
+    if real_issues.is_empty() {
         // 触发到复核之间项目被清空是异常态——静默跳过
         // 会让「收口验收没跑」无人可见，升 WARN 带原因。
+        warn!("[BoardReview] 项目 {project_id} 无实单（仅伞单/触发后被清空/竞态），跳过收口验收");
+        return Ok(false);
+    }
+    // BUG 2026-12-01 生产审计根修：复核口径 = 实单全集**终态**（done 或
+    // cancelled），与触发面 project_completion_eligible 同源 settled 语义
+    // ——cancelled 是终态，严格全 done 会让它永久挡复核，下方范围缺口臂
+    //（隐藏缺口的唯一裁决通路）不可达。
+    if let Some(p) = real_issues
+        .iter()
+        .find(|p| !matches!(p.status, IssueStatus::Done | IssueStatus::Cancelled))
+    {
         warn!(
-            "[BoardReview] 项目 {project_id} 无顶层实单（仅伞单/触发后被清空/竞态），跳过收口验收"
+            "[BoardReview] 项目 {project_id} 存在未终态实单（{}={}，竞态），跳过收口验收（等待父单终态后由收口链重触发）",
+            p.number,
+            p.status.as_str()
         );
         return Ok(false);
     }
-    if real_parents.iter().any(|p| p.status != IssueStatus::Done) {
+    // 范围缺口裁决端（触发面 settled 语义的另一半 + SAN-08 子树闭包）：
+    // 项目内任何 cancelled（含 done 父单之下的隐藏缺口、顶层实单被取消的
+    // 扁平形态——逐父单 descendants 不含自身会漏这一态，故扫全集）→ 范围
+    // 缺口要人裁决，项目级验收补不了。BUG 2026-12-01 生产审计升级：旧实
+    // 现 warn+Ok(false) 纯日志跳过，无人值守模式看板零可见（转人工无落
+    // 点）；现对齐缺陷闸门同款停车面——缺口评论落全部顶层父单 + 停车档案
+    // + auto_decide 审计（审计同时供重放去重，不重复升级）。
+    let project_issues = store.list_issues(&nemesis_board::models::IssueFilter {
+        project_id: Some(project_id),
+        ..Default::default()
+    })?;
+    let cancelled: Vec<&nemesis_board::Issue> = project_issues
+        .iter()
+        .filter(|c| c.status == IssueStatus::Cancelled)
+        .collect();
+    if !cancelled.is_empty() {
         warn!(
-            "[BoardReview] 项目 {project_id} 存在非 done 顶层父单（竞态），跳过收口验收（等待父单终态后由收口链重触发）"
+            "[BoardReview] 项目 {project_id} 存在 {} 张 cancelled 单（范围缺口），不自动收口，转人工",
+            cancelled.len()
         );
-        return Ok(false);
-    }
-    // 范围缺口边界（与父单收口同款语义 + SAN-08 子树闭包）：任何子孙
-    // cancelled（含 done 父单之下的隐藏缺口）→ 范围缺口要人裁决，项目级
-    // 验收补不了。
-    for p in &parents {
-        let subtree = store.descendants(&[p.id], nemesis_board::store::DescendantEdges::Subtree);
-        if subtree.iter().any(|c| c.status == IssueStatus::Cancelled) {
-            // 范围缺口是「该项目交付不全」的强信号——升 WARN 保证
-            // 无人值守模式下可观测（转人工意图不变）。
-            warn!(
-                "[BoardReview] 项目 {project_id} 父单 {}（{}）子树存在 cancelled 单，不自动收口（范围缺口转人工）",
-                p.number, p.title
+        let listing = cancelled
+            .iter()
+            .map(|c| format!("- {}（{}）：{}", c.number, c.status.as_str(), c.title))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let reviewer = Actor::agent(deps.identity.node_id());
+        let body = format!(
+            "🚨 [范围缺口] 项目「{name}」交付树存在 {n} 张 cancelled 单（范围缺口需人裁决：重开补交付或接受裁剪后人工收口），项目自动收口转人工：\n\n{listing}",
+            name = project.name,
+            n = cancelled.len(),
+            listing = listing,
+        );
+        for p in &parents {
+            let human_mention = if p.creator.kind == "admin" {
+                format!("@{} ", p.creator.id)
+            } else {
+                String::new()
+            };
+            // U-A：范围缺口停车档案随父单落盘（评论载体 = resume 载体）。
+            let handoff_note = park_with_handoff(
+                deps,
+                &p.number,
+                p.id,
+                nemesis_board::handoff::HandoffSpec {
+                    stop_kind: "range_gap",
+                    suggested_action: "manual_check",
+                    hint: format!(
+                        "项目「{}」存在 {} 张 cancelled 单：重开（issue.reopen）补交付，或接受范围裁剪后人工将项目设为 completed",
+                        project.name,
+                        cancelled.len()
+                    ),
+                    resume_entry: "人工收口（范围裁决后项目设 completed / cancelled 单重开续做）"
+                        .into(),
+                    environment: serde_json::json!({
+                        "project_id": project.id,
+                        "cancelled": cancelled.iter().map(|c| c.number.clone()).collect::<Vec<_>>(),
+                    }),
+                    attempted: vec![],
+                },
             );
-            return Ok(false);
+            store.add_comment(NewComment {
+                issue_id: p.id,
+                author: reviewer.clone(),
+                content: format!("{human_mention}{body}{handoff_note}"),
+                parent_id: None,
+                ctype: CommentType::Comment,
+            })?;
+            record_auto_decide(
+                deps,
+                p.id,
+                "project_range_gap",
+                "escalate",
+                serde_json::json!({
+                    "project_id": project_id,
+                    "cancelled": cancelled.len()
+                }),
+            );
         }
+        return Ok(true);
     }
 
     // ---- 缺陷闸门（项目级）：全部顶层父单子树聚合扫描，在账缺陷非空
@@ -898,6 +992,14 @@ pub(super) async fn review_project_completion(
     } else {
         String::new()
     };
+    // 本地执行档追加主工作区实物证据段（父单收口 NB-6 三轮 FAIL 根修
+    // 同款——横向扫同类）：项目收口评审同样只看档案目录清单，本地档交付
+    // 落主工作区时评审员必然报「交付不存在」。集群档 no-op（同父单收口）。
+    push_workspace_evidence_if_local(
+        &mut summary,
+        project.execution,
+        super::resolve_anchor_root(deps),
+    );
     summary.push_str(&format!(
         "## 顶层任务完成情况汇总（共 {} 个）\n",
         parents.len()
@@ -980,6 +1082,10 @@ pub(super) async fn review_project_completion(
         // 项目收口不走跨轮缺口清账（同父单口径）。
         &[],
     );
+    // 交付形态注记（D2，2026-12-01）：项目执行团队档直读（v29 列）。
+    if let Some(note) = super::render_execution_form_note(project.execution) {
+        prompt.push_str(&note);
+    }
 
     // ---- 客观锚点双检（父单/子单同款）：workspace 根，先便宜后昂贵 ----
     let (anchors, _semantic_fallback, rejected_anchors) = nemesis_board::parse_anchors(&joined_ac);
@@ -1496,6 +1602,13 @@ pub(super) fn auto_accept_and_settle(
     reasons: &[String],
 ) -> Result<(), String> {
     let store = &deps.store;
+    // unknown 销账显形素材（BUG 2026-12-01）：必须在 done 转移**前**取
+    // ——转移落 status_change「in_review → done」即机器销账（finish ④
+    // 双通道裁决），之后 pending_unknown_batches 恒空、无从显形。
+    let pending_unknowns = {
+        let issue = store.get_issue(issue_id)?;
+        nemesis_board::finish::pending_unknown_batches(store, std::slice::from_ref(&issue))
+    };
     let reviewer = Actor::agent(deps.identity.node_id());
     store.add_comment(NewComment {
         issue_id,
@@ -1508,6 +1621,24 @@ pub(super) fn auto_accept_and_settle(
         ctype: CommentType::Comment,
     })?;
     store.transition_issue(issue_id, IssueStatus::Done, &reviewer)?;
+    // 销账显形：账本的每一笔机器销账都有迹可查（看账人不用猜结局）。
+    // best-effort——显形失败不回滚收货（对齐 skip-review 审计评论口径）。
+    if !pending_unknowns.is_empty() {
+        let total: usize = pending_unknowns.iter().map(|b| b.items.len()).sum();
+        if let Err(e) = store.add_comment(NewComment {
+            issue_id,
+            author: Actor::system("board-review"),
+            content: format!(
+                "✅ 存疑清单已随验收通过自动裁决（{} 批 {} 条）——验收收货定案覆盖此前存疑，FINISH 收口闸不再阻塞；如需人工复核请直接评论原 unknown 清单。",
+                pending_unknowns.len(),
+                total
+            ),
+            parent_id: None,
+            ctype: CommentType::System,
+        }) {
+            warn!("[BoardReview] issue {issue_id} unknown 销账显形评论写入失败：{e}");
+        }
+    }
     nemesis_web::handlers::board::on_issue_settled(store, Some(&deps.cluster), issue_id, &reviewer);
     info!("[BoardReview] issue {issue_id} PASS → done（auto_accept）+ settle 联动");
     Ok(())
@@ -1789,21 +1920,23 @@ pub(crate) fn replay_stuck_reviews(deps: &BoardReviewDeps, skip: &[(ParkedKind, 
             };
             // 修复2：重放资格只看实单（伞单常驻 backlog 不挡重放；与
             // project_completion_eligible 同口径——全壳单无实单 = 不重放，
-            // 刚建成未拆解的项目不被误扫）；concluded 查表仍用全部顶层
-            //（伞单也是审计结论载体）。
-            let real_tops: Vec<&nemesis_board::Issue> = parents
-                .iter()
-                .filter(|i| {
-                    i.parent_issue_id.is_none()
-                        && !nemesis_web::handlers::board::is_umbrella_issue(i)
-                })
-                .collect();
+            // 刚建成未拆解的项目不被误扫）；BUG 2026-12-01 扁平树兼容：
+            // 实单全集不限深度（project_real_issues 单一真相源）——伞单
+            // 直挂实单的扁平树顶层实单为空，顶层 shortcut 让重放永不可达；
+            // concluded 查表仍用全部顶层（伞单也是审计结论载体）。
             let tops: Vec<i64> = parents
                 .iter()
                 .filter(|i| i.parent_issue_id.is_none())
                 .map(|i| i.id)
                 .collect();
-            if real_tops.is_empty() || real_tops.iter().any(|p| p.status != IssueStatus::Done) {
+            let real_issues = nemesis_web::handlers::board::project_real_issues(store, project.id);
+            // 终态口径与触发面/复核同源（done 或 cancelled；cancelled 的
+            // 范围缺口由评审侧范围缺口臂裁决，重放不抢跑）。
+            if real_issues.is_empty()
+                || real_issues
+                    .iter()
+                    .any(|p| !matches!(p.status, IssueStatus::Done | IssueStatus::Cancelled))
+            {
                 continue;
             }
             if project_review_already_concluded(store, &tops, project.id) {

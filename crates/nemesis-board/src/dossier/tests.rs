@@ -120,6 +120,7 @@ fn test_project_export_records_inbox_usage() {
             "验收",
             Some(archive.to_str().unwrap()),
             None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
         )
         .expect("project");
     let a = store
@@ -221,6 +222,7 @@ fn test_missing_archive_dir_note_and_error_paths() {
             "",
             Some("Z:/definitely/not/exist"),
             None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
         )
         .expect("project");
     let _a = store
@@ -243,7 +245,16 @@ fn test_missing_archive_dir_note_and_error_paths() {
     // 编号不存在 → Err；空项目 → Err。
     assert!(export_issue_tree(&store, "NB-99999", &ws, &ws.join("out"), &NO_USAGE).is_err());
     let empty = store
-        .create_project("空项目", "", None, "x", "", None, None)
+        .create_project(
+            "空项目",
+            "",
+            None,
+            "x",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     assert!(export_project(&store, empty.id, &ws, &ws.join("out"), &NO_USAGE).is_err());
 
@@ -474,7 +485,16 @@ fn test_project_export_orders_issues_numerically() {
     let (store, dir) = temp_store("numorder");
     let ws = temp_dir("numws");
     let project = store
-        .create_project("数值序", "desc", None, "", "", None, None)
+        .create_project(
+            "数值序",
+            "desc",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .expect("project");
     for k in 1..=12 {
         store

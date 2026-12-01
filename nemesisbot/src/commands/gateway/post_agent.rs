@@ -910,6 +910,10 @@ pub(crate) async fn init_post_agent(
         let mgr_for_pred = projects_manager.clone();
         agent_adapter.set_skip_predicate(Arc::new(move |msg| mgr_for_pred.bridge_should_skip(msg)));
         projects_manager.start_routing();
+        // 评审同根（2026-12-01 NB-21 三连假 FAIL 根修）：项目归属单的评审
+        // 跑项目 loop（评审员工具根 = 项目目录）——装配器在此注入静态槽
+        //（一次性；plugins_wasm/mail_tool set_tool_sync_hook 同款先例）。
+        crate::board_review::set_project_loop_source(projects_manager.clone());
         // ProjectsBridge 接线——projects.* WSAPI 与
         // resolve_session_loop（chat/tools/approval/question/agent/fs 各
         // handler 的归属解析）经此 trait 触达 manager（trait 在

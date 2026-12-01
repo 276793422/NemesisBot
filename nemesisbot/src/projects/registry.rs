@@ -78,6 +78,24 @@ pub struct ProjectEntry {
     pub missing_since: Option<String>,
 }
 
+impl ProjectEntry {
+    /// 非注册表条目构造（board 本地派发懒装配面，BUG 2026-12-01）：不落
+    /// 盘、不进 projects.json，仅作 `spawn_project` 的 loop 描述。
+    /// `instructions_trusted = true`（board 项目目录由 project.create 的
+    /// 目录校验/脚手架链背书，与「注册即信任」同基线）。
+    pub fn ad_hoc(id: impl Into<String>, name: impl Into<String>, path: PathBuf) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            path,
+            created_at: chrono::Local::now().to_rfc3339(),
+            instructions_trusted: true,
+            extra_dirs: Vec::new(),
+            missing_since: None,
+        }
+    }
+}
+
 /// projects.json 根结构。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ProjectsFile {

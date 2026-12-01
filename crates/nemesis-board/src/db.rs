@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 use std::path::Path;
 
-const SCHEMA_VERSION: i32 = 29;
+const SCHEMA_VERSION: i32 = 30;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS board_meta (
@@ -524,6 +524,17 @@ const SCHEMA_V29: &str = r#"
 ALTER TABLE project ADD COLUMN execution TEXT NOT NULL DEFAULT 'local';
 ALTER TABLE issue ADD COLUMN execution TEXT;
 "#;
+
+/// v30（项目类型）：`project.project_type` 列（NOT NULL DEFAULT
+/// 'project-dev'，存量项目 ALTER 落默认「项目开发」）。项目身份属性，
+/// **创建后不可变**——只有 create_project 一个写入入口（ProjectPatch /
+/// update_project / setter 刻意不含）；值域单一真相源
+/// models::PROJECT_TYPES（写路径 loud 校验，读路径宽容未知值落默认）。
+/// 现阶段编排流程无分支（现有全流程即「项目开发」流程）；未来类型
+/// 手写编排差异。
+const SCHEMA_V30: &str = r#"
+ALTER TABLE project ADD COLUMN project_type TEXT NOT NULL DEFAULT 'project-dev';
+"#;
 /// migrate_step + 成功日志 `[BoardStore] {note}`，门面按序跳过已应用步）。
 const fn mig(
     version: i32,
@@ -666,6 +677,11 @@ static BOARD_MIGRATIONS: &[nemesis_utils::sqlite_preflight::Migration] = &[
         29,
         SCHEMA_V29,
         "Database migrated to v29 (execution team tier: project.execution + issue.execution)",
+    ),
+    mig(
+        30,
+        SCHEMA_V30,
+        "Database migrated to v30 (project type: project.project_type, immutable after create)",
     ),
 ];
 

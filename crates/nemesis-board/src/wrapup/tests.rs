@@ -30,7 +30,16 @@ fn admin() -> Actor {
 
 fn make_project(store: &BoardStore, name: &str) -> crate::models::Project {
     store
-        .create_project(name, "", None, "", "", None, None)
+        .create_project(
+            name,
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
 }
 

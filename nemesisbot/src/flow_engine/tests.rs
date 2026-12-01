@@ -3105,7 +3105,16 @@ async fn advance_template_when_gate_and_completed_faces() {
     // land 带已注册项目归属 → 完成；带未注册项目 → 诚实失败停车。
     // （ext_key 各自独立——同 origin 幂等去重会遮蔽项目查找分支。）
     fx.store
-        .create_project("adv-proj", "测试", None, "", "", None, None)
+        .create_project(
+            "adv-proj",
+            "测试",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     let mut w9 = inst_with_steps("tpl", &[("land", KIND_LAND, "", "")]);
     w9.instance = "W9".to_string();
@@ -3570,6 +3579,7 @@ async fn repo_sync_clones_local_repository() {
             "",
             Some(&dest.to_string_lossy()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
     let dest2 = fx.base.join("repo-dest2");
@@ -3582,11 +3592,21 @@ async fn repo_sync_clones_local_repository() {
             "",
             Some(&dest2.to_string_lossy()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
     // 无目录项目。
     fx.store
-        .create_project("fe-nodir", "无目录", None, "", "", None, None)
+        .create_project(
+            "fe-nodir",
+            "无目录",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
 
     // OK：克隆成功（匿名，默认分支 → "(default)"）。
@@ -3625,6 +3645,7 @@ async fn repo_sync_clones_local_repository() {
             "",
             Some(&dest3.to_string_lossy()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
     let mut cred_ok = inst_with_steps("tpl", &[("sync", KIND_REPO_SYNC, "", "")]);
@@ -3647,6 +3668,7 @@ async fn repo_sync_clones_local_repository() {
             "",
             Some(&dest4.to_string_lossy()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
     let mut cred_empty = inst_with_steps("tpl", &[("sync", KIND_REPO_SYNC, "", "")]);
@@ -3669,6 +3691,7 @@ async fn repo_sync_clones_local_repository() {
             "",
             Some(&dest5.to_string_lossy()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
     let mut br = inst_with_steps("tpl", &[("sync", KIND_REPO_SYNC, "", "")]);

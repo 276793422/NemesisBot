@@ -157,6 +157,8 @@ const FIELDS: Record<string, Omit<SchemaField, 'key' | 'default'>> = {
   'board.budget.max_total_redispatch': { label: '全局重派总上限（0=关）', type: 'number', range: { min: 0, max: 500, step: 1 } },
   'board.budget.wall_clock_budget_secs': { label: '墙钟预算（秒，0=关）', type: 'number', range: { min: 0, max: 2_592_000, step: 60 } },
   'board.budget.max_tokens_per_parent': { label: '每父单 token 预算（0=关）', type: 'number', range: { min: 0, max: 100_000_000, step: 10_000 } },
+  'board.relay.enabled': { label: '接力确认（评审无法定案换人核验）', type: 'boolean' },
+  'board.relay.self_relay_max': { label: '接力自继续轮数上限（0=关）', type: 'number', range: { min: 0, max: 10, step: 1 } },
 }
 
 /** 通道显示名（`channels.<id>.*` 分组标题用）。 */

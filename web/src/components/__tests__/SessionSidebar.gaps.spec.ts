@@ -570,8 +570,16 @@ describe('SessionSidebar 暂停（B11）与徽标', () => {
     expect(await run('90 分钟')).toBe('5400')
     expect(await run('2 小时')).toBe('7200')
     expect(await run('3 天')).toBe('259200')
-    const iso = await run('2026-12-01T00:00:00Z')
-    expect(iso).toBe('2026-12-01T00:00:00.000Z')
+    // RFC3339 透传（实现拒过去时刻——硬编码日期是定时炸弹，跑在硬编码
+    // 时刻之后必红；改运行期未来时刻，透传 = toISOString 归一）。
+    const future = new Date(Date.now() + 60 * 60 * 1000)
+    future.setMilliseconds(0)
+    const iso = await run(future.toISOString())
+    expect(iso).toBe(future.toISOString())
+    // offset 形态（+00:00 而非 Z）同样接受并归一。
+    const offsetForm = future.toISOString().replace('Z', '+00:00')
+    const rough = await run(offsetForm)
+    expect(rough).toBe(future.toISOString())
     w.unmount()
   })
 

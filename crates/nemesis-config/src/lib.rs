@@ -1249,6 +1249,11 @@ mod autonomy_tests;
 #[cfg(test)]
 mod vm_config_tests;
 
+// 接力确认（board.relay 段）：serde 缺省铁律（缺键=关）/ 显式开启
+// roundtrip / 与 FAIL 路径解耦断言测试。
+#[cfg(test)]
+mod relay_tests;
+
 // 原生插件开关（plugins_native）：目录身份 / 开关文件缺省与 RMW 语义 /
 // 损坏保守放行 / 即时生效标记。
 #[cfg(test)]

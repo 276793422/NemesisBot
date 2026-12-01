@@ -136,6 +136,10 @@ mod credential_broker;
 /// 仅 cluster 形态消费（execute_new_task/resume_task 成功收口）。
 #[cfg(feature = "cluster")]
 mod delivery_gate;
+/// 交付面卫生闸（BUG 2026-12-01 #3）：本地派发捕获前把基线以来变更面中
+/// 的 bot 运行状态特征件 quarantine-move 出交付树（机器兜底臂；消费点在
+/// local_dispatch::capture_delivery）。
+mod delivery_hygiene;
 /// A 端交付账本 web 面（deliveries bridge 实现）——
 /// 以 tasks.db deliveries 表为准，无 feature 依赖，裁剪形态下查空账本诚实
 /// 可用（写入面只在 cluster 回调/评审里产生）。

@@ -18,9 +18,9 @@ use crate::models::{
     ChannelMessage, Comment, CommentType, DispatchRecord, ExecutionTier, Issue, IssueFilter,
     IssuePatch, IssueStatus, LedgerEntry, NewAsset, NewAutopilot, NewChannel, NewChannelMessage,
     NewComment, NewIssue, NewNotification, NewTeamMemory, NewTouchpoint, Notification,
-    PlaytestPendingRow, PostedMessage, Project, ProjectPatch, SelfcheckPendingRow, Subscriber,
-    TeamMemoryEntry, Touchpoint, TouchpointStatus, channel_message_type, dispatch_state,
-    notification_kind, thread_kind,
+    PROJECT_TYPE_PROJECT_DEV, PlaytestPendingRow, PostedMessage, Project, ProjectPatch,
+    SelfcheckPendingRow, Subscriber, TeamMemoryEntry, Touchpoint, TouchpointStatus,
+    channel_message_type, dispatch_state, notification_kind, thread_kind, valid_project_type,
 };
 
 /// Thread-safe SQLite board store.
@@ -1903,6 +1903,9 @@ impl BoardStore {
     /// `crate::archive:resolve_project_directory`（调用方先把目录落到磁盘
     /// 再传入），store 只存字符串真相；此后无任何写入口（ProjectPatch 不含
     /// 本字段，改名不改目录）。
+    /// 创建项目（项目类型在此一次性写入——**创建后不可变**，本类型无
+    /// setter、ProjectPatch 不含该字段；`project_type` 必须是值域清单
+    /// [`crate::models::PROJECT_TYPES`] 成员，非法值 loud Err）。
     pub fn create_project(
         &self,
         name: &str,
@@ -1912,15 +1915,21 @@ impl BoardStore {
         acceptance_criteria: &str,
         directory: Option<&str>,
         unattended: Option<bool>,
+        project_type: &str,
     ) -> Result<Project, String> {
         if name.trim().is_empty() {
             return Err("project name must not be empty".to_string());
         }
+        if !valid_project_type(project_type) {
+            return Err(format!(
+                "unknown project type: {project_type} (valid: project-dev)"
+            ));
+        }
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = Self::now();
         conn.execute(
-            "INSERT INTO project (name, description, status, priority, lead_type, lead_id, icon, acceptance_criteria, directory, unattended, created_at)
-             VALUES (?1, ?2, 'active', 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO project (name, description, status, priority, lead_type, lead_id, icon, acceptance_criteria, directory, unattended, project_type, created_at)
+             VALUES (?1, ?2, 'active', 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 name,
                 description,
@@ -1930,6 +1939,7 @@ impl BoardStore {
                 acceptance_criteria,
                 directory,
                 unattended.map(|b| b as i64),
+                project_type,
                 now,
             ],
         )
@@ -5260,6 +5270,15 @@ fn row_to_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
             .get::<_, Option<String>>("execution")?
             .and_then(|s| ExecutionTier::from_str(&s))
             .unwrap_or(ExecutionTier::Local),
+        // 项目类型（v30 列）：NULL/未知值宽容落默认「项目开发」（写路径
+        // loud 校验；创建后不可变，库中该值只会来自 create_project）。
+        project_type: {
+            let s: Option<String> = row.get("project_type")?;
+            match s {
+                Some(s) if valid_project_type(&s) => s,
+                _ => PROJECT_TYPE_PROJECT_DEV.to_string(),
+            }
+        },
         created_at: row.get("created_at")?,
     })
 }

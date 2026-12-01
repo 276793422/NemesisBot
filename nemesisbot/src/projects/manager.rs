@@ -409,6 +409,23 @@ impl ProjectLoopManager {
         Ok(())
     }
 
+    /// 在场即用，缺席即装配（board 本地派发懒装配面，BUG 2026-12-01）。
+    /// 不查注册表——board 命名空间 loop（`board-{pid}`）按 `entry` 直接
+    /// 装配，重启后随下次派发自动重建。spawn 幂等（并发/重复调用安全）；
+    /// 装配后统一取表（双 spawn 窗口输者自清理，句柄可能来自赢家）。
+    /// 目录消失/构建失败 = Err 透传（调用方诚实拒发车）。
+    pub fn ensure_project_loop(
+        &self,
+        entry: &ProjectEntry,
+    ) -> Result<Arc<nemesis_agent::r#loop::AgentLoop>, String> {
+        if let Some(l) = self.project_loop(&entry.id) {
+            return Ok(l);
+        }
+        self.spawn_project(entry)?;
+        self.project_loop(&entry.id)
+            .ok_or_else(|| "项目 loop 装配完成后句柄缺席（并发摘除窗口）".to_string())
+    }
+
     /// 停止单个项目 loop（先摘表再停——路由摘除语义，/ 复用）。
     /// 返回是否确有对应实例被停止。
     pub fn stop_project(&self, project_id: &str) -> bool {

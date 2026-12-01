@@ -169,6 +169,98 @@ fn local_session_key_is_slash_anchored() {
     );
 }
 
+/// board 命名空间 loop id 形态回归锁（BUG 2026-12-01）：`board-{pid}` 与
+/// registry `p-{8hex}` 无结构撞车——绑定不再要求 L6++ registry 注册。
+#[test]
+fn board_loop_id_namespaced_form() {
+    let id = board_loop_id(7);
+    assert_eq!(id, "board-7");
+    assert!(
+        !id.starts_with("p-"),
+        "board 命名空间 id 不得与 registry `p-` 前缀混淆"
+    );
+}
+
+/// 工作目录契约块回归锁（BUG 2026-12-01 #2）：执行根点名 + 黑名单家族
+/// 点名 + 包装子目录禁令 + 重建语义——worker 唯一的目录指引来源（事故
+/// 形态 = 纯任务文本零契约，worker 自由裁量整树 robocopy 导入）。
+#[test]
+fn workdir_contract_names_root_and_blacklist() {
+    let block = workdir_contract_block(Path::new("C:/X/proj"));
+    assert!(block.contains("C:/X/proj"), "契约必须点名执行根: {block}");
+    assert!(block.contains("执行根"), "契约必须声明执行根语义");
+    // 包装子目录禁令（product/ 事故形态）。
+    assert!(block.contains("product/"), "契约必须点名包装子目录禁令");
+    // 宿主运行状态黑名单家族（点名到事故实物）。
+    for banned in [
+        "identity.json",
+        "IDENTITY.md",
+        "SOUL.md",
+        "MEMORY.md",
+        "config/",
+        "board/",
+        "agents/",
+        "personas/",
+        "backups/",
+        "cron/",
+        "forge/",
+        "goals/",
+    ] {
+        assert!(block.contains(banned), "契约必须点名黑名单家族 {banned}");
+    }
+    // 宿主禁区 + 重建语义（历史产物缺失就地重建，不回宿主目录找回）。
+    assert!(block.contains("禁止"), "契约必须是禁令形态");
+    assert!(block.contains("宿主"), "契约必须点名宿主运行目录禁区");
+    assert!(
+        block.contains("就地重建"),
+        "契约必须给出历史产物缺失的重建语义"
+    );
+    // 尾部双换行 = 任务文本可直接拼接（prompt = 契约块 + 任务文本）。
+    assert!(block.ends_with("\n\n"), "契约块必须以空行收尾便于拼接");
+}
+
+/// 执行根三态裁决回归锁（BUG 2026-12-01 根修）：
+/// ① 有归属 + 目录 → 绑定（执行根 = 项目目录，id = board-{pid}）；
+/// ② 有归属 + 目录缺失/空白 → Err（执行根错位保护，不再回落主 workspace）；
+/// ③ 无归属 → Ok(None)（主持人 loop 回落语义保留）。
+#[test]
+fn board_execution_root_tri_state() {
+    // ① 绑定臂：目录给相对形态，canonical 表示返回（Windows verbatim 剥离）。
+    let bound = board_execution_root(Some((
+        7,
+        "计算器".to_string(),
+        Some("C:\\AI\\tmp\\calc_proj".to_string()),
+    )))
+    .expect("有目录必须绑定");
+    let (id, name, dir) = bound.expect("Some = 绑定三元组");
+    assert_eq!(id, "board-7");
+    assert_eq!(name, "计算器");
+    assert!(
+        dir.is_absolute(),
+        "绑定目录必须 canonical 绝对路径: {dir:?}"
+    );
+
+    // ② 目录缺失（None / 空串 / 纯空白）→ Err，绝不回落。
+    for bad in [None, Some(String::new()), Some("   ".to_string())] {
+        let r = board_execution_root(Some((7, "无目录项目".to_string(), bad)));
+        let e = r.expect_err("目录缺失必须拒绝发车（执行根错位保护）");
+        assert!(
+            e.contains("未登记执行目录"),
+            "拒绝文案必须点名目录缺失: {e}"
+        );
+        assert!(
+            e.contains("执行根错位保护"),
+            "拒绝文案必须说明保护语义: {e}"
+        );
+    }
+
+    // ③ 无归属 → Ok(None)。
+    assert!(
+        board_execution_root(None).unwrap().is_none(),
+        "无项目归属必须回落主持人 loop（Ok(None)）"
+    );
+}
+
 // Fix 1 回归锁（占位回复误判）与 Lagged 记账锁已随总线捕获路径退役
 //（B2：本地档改任务级独立 loop 直驱，不再上总线捕获回复）——接收链
 // 语义由 `run_detached` 的 Done 提取替代，无需捕获面。

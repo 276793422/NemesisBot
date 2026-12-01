@@ -252,7 +252,16 @@ fn test_get_by_id_and_number_and_missing() {
 fn test_list_filters() {
     let (store, dir) = temp_store("filters");
     let proj = store
-        .create_project("P", "", None, "", "", None, None)
+        .create_project(
+            "P",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
 
     let mut assigned = new_issue("被指派的");
@@ -867,20 +876,47 @@ fn test_projects_crud() {
     let (store, dir) = temp_store("projects");
     assert!(store.list_projects().unwrap().is_empty());
     let p = store
-        .create_project("主项目", "描述", Some(&admin()), "🚀", "", None, None)
+        .create_project(
+            "主项目",
+            "描述",
+            Some(&admin()),
+            "🚀",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     assert_eq!(p.name, "主项目");
     assert_eq!(p.lead, Some(admin()));
     // 重名拒绝。
     assert!(
         store
-            .create_project("主项目", "", None, "", "", None, None)
+            .create_project(
+                "主项目",
+                "",
+                None,
+                "",
+                "",
+                None,
+                None,
+                crate::PROJECT_TYPE_PROJECT_DEV
+            )
             .is_err()
     );
     // 空名拒绝。
     assert!(
         store
-            .create_project("  ", "", None, "", "", None, None)
+            .create_project(
+                "  ",
+                "",
+                None,
+                "",
+                "",
+                None,
+                None,
+                crate::PROJECT_TYPE_PROJECT_DEV
+            )
             .is_err()
     );
     assert_eq!(store.get_project(p.id).unwrap().icon, "🚀");
@@ -1064,9 +1100,9 @@ fn test_dispatch_generation_v22_legacy_db_upgrades_existing_rows_to_zero() {
     {
         // 手工降级：去列 + 回拨 user_version（模拟 v22 存量库——降级必须
         // 完备，schema 要真还原成 v22 形态：后续迁移追加的列/表（v25 mode、
-        // v26 触点系、v27 milestone、v28 playtest、v29 执行团队档）一并摘除，
-        // 否则「库体新 schema + 版本号 22」混合态重开时 ALTER...ADD COLUMN 撞
-        // duplicate column。后续每加一列/表这里同步补）。
+        // v26 触点系、v27 milestone、v28 playtest、v29 执行团队档、v30 项目
+        // 类型）一并摘除，否则「库体新 schema + 版本号 22」混合态重开时
+        // ALTER...ADD COLUMN 撞 duplicate column。后续每加一列/表这里同步补）。
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "ALTER TABLE issue_dispatch DROP COLUMN generation;
@@ -1077,6 +1113,7 @@ fn test_dispatch_generation_v22_legacy_db_upgrades_existing_rows_to_zero() {
              ALTER TABLE issue DROP COLUMN execution;
              ALTER TABLE project DROP COLUMN unattended;
              ALTER TABLE project DROP COLUMN execution;
+             ALTER TABLE project DROP COLUMN project_type;
              DROP TABLE IF EXISTS board_touchpoints;
              DROP TABLE IF EXISTS playtest_pending;
              PRAGMA user_version = 22;",
@@ -1561,7 +1598,16 @@ fn test_notification_inbox_read_flow_and_admin_wildcard() {
 fn test_update_project_patch() {
     let (store, dir) = temp_store("project-patch");
     let p = store
-        .create_project("原项目", "说明", None, "🚀", "", None, None)
+        .create_project(
+            "原项目",
+            "说明",
+            None,
+            "🚀",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
 
     // 部分更新：status 归档 + 改 icon；其余字段不动。
@@ -1606,7 +1652,16 @@ fn test_update_project_patch() {
 
     // 改名撞 UNIQUE。
     store
-        .create_project("另一个", "", None, "", "", None, None)
+        .create_project(
+            "另一个",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     assert!(
         store
@@ -3423,7 +3478,16 @@ fn test_project_status_lenient_read_unknown_value() {
     // 不炸不拒读。
     let (store, dir) = temp_store("project-status-lenient");
     let pid = store
-        .create_project("老项目", "", None, "", "", None, None)
+        .create_project(
+            "老项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     // 直接 SQL 改成词表外的值（模拟存量的自由字符串时代遗留数据）。
@@ -3497,12 +3561,22 @@ fn test_project_acceptance_criteria_roundtrip() {
             "交付说明文本。\n<REVIEW_FAIL>",
             None,
             None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
     assert_eq!(p.acceptance_criteria, "交付说明文本。\n<REVIEW_FAIL>");
     // 缺省空串。
     let p2 = store
-        .create_project("无标准项目", "", None, "", "", None, None)
+        .create_project(
+            "无标准项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     assert_eq!(p2.acceptance_criteria, "");
     // patch 更新。
@@ -3775,7 +3849,16 @@ fn test_done_rollback_bypass_to_in_review() {
 fn test_issue_filter_exclusion_flags() {
     let (store, dir) = temp_store("filter-exclusion");
     let proj = store
-        .create_project("归档项目", "", None, "", "", None, None)
+        .create_project(
+            "归档项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     let mut in_proj = new_issue("项目子单");
     in_proj.project_id = Some(proj.id);
@@ -3936,7 +4019,16 @@ fn test_project_directory_bind_and_readback() {
     // 绑定写入 + 读回（create_project 唯一写入口）。目录字符串原样存
     // （store 不做平台化改写）。
     let p = store
-        .create_project("档案项目", "", None, "", "", Some("X:/archives/p1"), None)
+        .create_project(
+            "档案项目",
+            "",
+            None,
+            "",
+            "",
+            Some("X:/archives/p1"),
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     assert_eq!(p.directory.as_deref(), Some("X:/archives/p1"));
     let got = store.get_project(p.id).unwrap();
@@ -3951,7 +4043,16 @@ fn test_project_directory_bind_and_readback() {
     );
     // None = 存量形态。
     let legacy = store
-        .create_project("存量项目", "", None, "", "", None, None)
+        .create_project(
+            "存量项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     assert_eq!(legacy.directory, None);
     // 绑定不可变：update_project 改名不改目录，patch 无 directory 字段可写。
@@ -3982,7 +4083,16 @@ fn test_project_directory_bind_and_readback() {
 fn test_conflict_freeze_roundtrip_and_default_off() {
     let (store, dir) = temp_store("conflict-freeze");
     let p = store
-        .create_project("冻结项目", "", None, "", "", Some("X:/archives/fz"), None)
+        .create_project(
+            "冻结项目",
+            "",
+            None,
+            "",
+            "",
+            Some("X:/archives/fz"),
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     // 默认不冻结。
     assert!(!store.get_project(p.id).unwrap().conflict_frozen);
@@ -4001,7 +4111,16 @@ fn test_unfreeze_preserves_pending_merges() {
     // pop 消费；提前清空会让冻结期交付静默丢失。
     let (store, dir) = temp_store("unfreeze-keeps-queue");
     let p = store
-        .create_project("队列项目", "", None, "", "", Some("X:/archives/q"), None)
+        .create_project(
+            "队列项目",
+            "",
+            None,
+            "",
+            "",
+            Some("X:/archives/q"),
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     store
         .append_pending_merge(
@@ -4035,6 +4154,7 @@ fn test_pending_merge_append_pop_fifo() {
             "",
             Some("X:/archives/fifo"),
             None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
     // 空队列 pop → None。
@@ -4979,7 +5099,16 @@ fn create_issue_rejects_dangling_parent_and_project() {
 fn create_issue_accepts_valid_refs() {
     let (store, dir) = temp_store("ref-valid-create");
     let proj = store
-        .create_project("p", "", None, "📦", "", None, None)
+        .create_project(
+            "p",
+            "",
+            None,
+            "📦",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     let parent = store.create_issue(new_issue("父单")).unwrap();
     let child = store
@@ -5688,7 +5817,16 @@ fn touchpoint_timeout_default_via_transition_and_cancel() {
 fn project_unattended_setter_roundtrip() {
     let (store, dir) = temp_store("proj-unattended");
     let p = store
-        .create_project("触点项目", "", None, "", "", None, Some(true))
+        .create_project(
+            "触点项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            Some(true),
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     assert_eq!(p.unattended, Some(true));
     // 就地翻转 + 回 None（继承全局）。
@@ -5696,6 +5834,92 @@ fn project_unattended_setter_roundtrip() {
     assert_eq!(flipped.unattended, Some(false));
     let inherited = store.set_project_unattended(p.id, None).unwrap();
     assert_eq!(inherited.unattended, None);
+    cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 项目类型（v30 列）：创建一次性写入 + **创建后不可变**（patch 不含该字段）
+// + 写路径 loud 校验 + 读路径宽容（NULL/未知落默认）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn project_type_roundtrip_and_lenient_read() {
+    let (store, dir) = temp_store("proj-type-roundtrip");
+    let p = store
+        .create_project(
+            "类型项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap();
+    assert_eq!(p.project_type, "project-dev");
+    assert_eq!(store.get_project(p.id).unwrap().project_type, "project-dev");
+
+    // 读路径宽容：直改库行为未知值（列 NOT NULL，NULL 不可达——`None` 臂
+    // 是防御性保留）→ 回读落默认「项目开发」。
+    {
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE project SET project_type = 'time-travel' WHERE id = ?1",
+            [p.id],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        store.get_project(p.id).unwrap().project_type,
+        "project-dev",
+        "NULL/未知值宽容落默认"
+    );
+    cleanup(&dir);
+}
+
+#[test]
+fn project_type_unknown_value_loud_rejected() {
+    let (store, dir) = temp_store("proj-type-unknown");
+    let err = store
+        .create_project("坏类型项目", "", None, "", "", None, None, "bug-fix")
+        .unwrap_err();
+    assert!(err.contains("unknown project type"), "loud 校验：{err}");
+    // 零副作用：库里没有该行。
+    assert!(store.list_projects().unwrap().is_empty());
+    cleanup(&dir);
+}
+
+#[test]
+fn project_type_immutable_across_patch() {
+    let (store, dir) = temp_store("proj-type-immutable");
+    let p = store
+        .create_project(
+            "不可变项目",
+            "v1",
+            None,
+            "🚀",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap();
+    // patch 打满全部可改字段——project_type 不在其中（编译期契约：struct
+    // 无该字段），运行期断言值不变。
+    let patched = store
+        .update_project(
+            p.id,
+            &crate::ProjectPatch {
+                name: Some("改名项目".into()),
+                description: Some("v2".into()),
+                status: Some("archived".into()),
+                icon: Some("📦".into()),
+                acceptance_criteria: Some("验收".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(patched.project_type, "project-dev", "patch 不触碰项目类型");
     cleanup(&dir);
 }
 
@@ -5812,7 +6036,16 @@ fn search_team_memory_folding_domain_aligned_with_sql_lower() {
 fn execution_defaults_local_and_inherit() {
     let (store, dir) = temp_store("exec-default");
     let p = store
-        .create_project("默认档项目", "", None, "", "", None, None)
+        .create_project(
+            "默认档项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     assert_eq!(p.execution, ExecutionTier::Local, "新项目默认本地档");
     let i = store.create_issue(new_issue("未表态单")).unwrap();
@@ -5829,7 +6062,16 @@ fn execution_defaults_local_and_inherit() {
 fn execution_setters_roundtrip_and_idempotent() {
     let (store, dir) = temp_store("exec-setters");
     let p = store
-        .create_project("档位项目", "", None, "", "", None, None)
+        .create_project(
+            "档位项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     let i = store.create_issue(new_issue("待改档单")).unwrap();
     assert_eq!(

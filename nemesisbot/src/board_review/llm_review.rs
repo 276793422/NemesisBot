@@ -238,13 +238,13 @@ pub(super) async fn run_review_panel(
     let mut tasks = Vec::with_capacity(checkers);
     // 'static 闭包约束：清单按路克隆进任务（条目各 ≤512B，量级可忽略）。
     let prior_owned = prior_gaps.to_vec();
+    // 'static 闭包约束（同上）：参考文本借用参数 owned 化一次，按路克隆。
+    // 过滤语义（只进 constraint 镜）已收口到渲染层（render_lens_section，
+    // 2026-12-01）；此处直传，非 constraint 镜拿到也会被渲染层忽略。
+    let reference_owned: Option<String> = lens_reference.map(|s| s.to_string());
     for i in 0..checkers {
         let lens = nemesis_prompts::board::checker_lens_for_index(i);
-        let reference = if lens.id == nemesis_prompts::board::CONSTRAINT_LENS_ID {
-            lens_reference.map(str::to_string)
-        } else {
-            None
-        };
+        let reference = reference_owned.clone();
         let prior = prior_owned.clone();
         let prompt = format!(
             "{base_prompt}\n\n（你是第 {} 号检查员：请独立评审，不受其他检查员意见影响）",
