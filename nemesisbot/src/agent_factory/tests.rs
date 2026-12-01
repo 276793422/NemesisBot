@@ -1451,6 +1451,64 @@ async fn approval_observer_wraps_manager_that_appears_later() {
     );
 }
 
+/// 回归锁（2026-12-02 merge 重验实录）：判重必须按插件实例——先装配的
+/// 插件接线成功后，不得阻止**另一个插件实例**的观察任务接线。旧进程级
+/// WIRED 旗标下，全量套件里先装配者（ACP 会话测试路径）置位进程级旗标，
+/// 其余插件的观察任务 spawn 即早退 → 永不包装（顺序干扰，单跑必绿 /
+/// 全量必红）。两插件先后各走一遍接线，都须包装成功。
+#[cfg(feature = "security")]
+#[tokio::test]
+async fn approval_observer_wires_distinct_plugins_independently() {
+    use nemesis_security::auditor::{ApprovalManager, ApprovalVerdict};
+
+    struct StubManager;
+    impl ApprovalManager for StubManager {
+        fn is_running(&self) -> bool {
+            true
+        }
+        fn request_approval_sync(
+            &self,
+            _request_id: &str,
+            _operation: &str,
+            _target: &str,
+            _risk_level: &str,
+            _reason: &str,
+            _timeout_secs: u64,
+        ) -> Result<ApprovalVerdict, String> {
+            Ok(ApprovalVerdict::approved())
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir").keep();
+    let doc = serde_json::json!({ "hooks": {} }).to_string();
+    let bridge =
+        Arc::new(nemesis_agent::cc_hooks::CcHookBridge::from_json(&doc, tmp).expect("bridge"));
+    let stub: Arc<dyn ApprovalManager> = Arc::new(StubManager);
+
+    for i in 0..2 {
+        let plugin = Arc::new(nemesis_security::pipeline::SecurityPlugin::new(
+            nemesis_security::pipeline::SecurityPluginConfig::default(),
+        ));
+        super::spawn_approval_observer_once(Arc::clone(&bridge), Arc::clone(&plugin));
+        plugin.auditor().set_approval_manager(Arc::clone(&stub));
+
+        let mut wrapped = false;
+        for _ in 0..100 {
+            if let Some(mgr) = plugin.auditor().get_approval_manager()
+                && !std::sync::Arc::ptr_eq(&mgr, &stub)
+            {
+                wrapped = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            wrapped,
+            "plugin #{i}: observer never wrapped its (distinct) plugin's manager"
+        );
+    }
+}
+
 // ===========================================================================
 // Coverage 追加：装配旋钮臂——discipline 总开关 / small_model
 // 通道 / spill retention 启动清扫 / agent_event_tx 观察钩 / pricing store

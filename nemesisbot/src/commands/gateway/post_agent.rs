@@ -948,17 +948,24 @@ pub(crate) async fn init_post_agent(
             // 集群在线节点；begin/submit = 任务注册 + 基线前置推送 + wire
             // 发车，store 随装配注入（submit Err 臂漏斗②收账 / 档案管线
             // 归属查询）。注册表多槽 upsert，与 local backend 并存）。
-            let cluster_backend_board_store = ctx
-                .board_store
-                .clone()
-                .expect("board feature 已启用，board_store 必在");
-            nemesis_workflow_core::backend::register_execution_backend(std::sync::Arc::new(
-                nemesis_web::handlers::board::ClusterExecutionBackend::new_with_store(
-                    cluster_arc.clone(),
-                    cluster_backend_board_store,
-                ),
-            ));
-            info!("[Gateway] 集群执行面 backend 已装配（候选池=集群在线节点投影）");
+            // BUG-20261202-001：cfg 闸只保证编译期 feature，board_store 是
+            // 运行期 Option——board.db 打开失败（损坏/锁死/权限）时 ctx 降级
+            // 为 None（"board.* disabled"）继续 boot，此处 expect 会把降级态
+            // 打成 panic 拒启。缺席 = 跳过注册 + warn（集群执行面缺席可
+            // 观测），本臂其余装配（交付账本/本地派发执行器）照常。
+            if let Some(cluster_backend_board_store) = ctx.board_store.clone() {
+                nemesis_workflow_core::backend::register_execution_backend(std::sync::Arc::new(
+                    nemesis_web::handlers::board::ClusterExecutionBackend::new_with_store(
+                        cluster_arc.clone(),
+                        cluster_backend_board_store,
+                    ),
+                ));
+                info!("[Gateway] 集群执行面 backend 已装配（候选池=集群在线节点投影）");
+            } else {
+                tracing::warn!(
+                    "[Gateway] board_store 缺席（board.db 损坏降级运行），集群执行面 backend 未装配"
+                );
+            }
             // 交付账本连接（根修：本地执行器 completed 收口
             // 捕获落账 `{task_id}:branch`——publish 查账键）。独立连接（多
             // 连接 WAL 既定形态）；打不开 = 捕获缺席可观测，不炸装配。
