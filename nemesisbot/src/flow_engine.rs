@@ -1774,7 +1774,24 @@ impl FlowEngine {
                 def.template.id
             ));
         }
-        let page_size = arg("page_size").trim().parse::<usize>().unwrap_or(0);
+        // page_size 三态必须可区分：缺席/留空 = 单页旧形态（既有语义）；
+        // 显式声明非法值（"5O"/负数/溢出）= 诚实 Err——静默落 0 会把分页
+        // 取数翻转成单页（大数据集截断零注记），违反本函数「garbage 不打
+        // 捞」纪律；对齐同函数 max_pages 的防御解析形态。
+        let page_size = {
+            let raw = arg("page_size");
+            let t = raw.trim();
+            if t.is_empty() {
+                0
+            } else {
+                t.parse::<usize>().map_err(|_| {
+                    format!(
+                        "模板 {} fetch 步 page_size 声明非法: {raw:?}（缺席/留空 = 单页旧形态；分页请给非负整数）",
+                        def.template.id
+                    )
+                })?
+            }
+        };
         let limit_key = {
             let k = arg("limit_key");
             if k.trim().is_empty() {

@@ -141,6 +141,32 @@ async fn fetch_truncated_page_materializes_salvaged_entry() {
     assert_eq!(fx.flows.list_all("nov13-fetch")[0].ext_key, "complete");
 }
 
+/// BUG-20261202-006 回归锁：page_size 声明非法（垃圾/负数/溢出）必须诚实
+/// Err 且零 connector 调用——静默落 0 会把分页取数翻转成单页旧形态（数据
+/// 截断零注记）。缺席/留空/显式 "0" = 单页既有语义由
+/// fetch_template_connector_and_plugin_fetch_faces（缺席臂）锁定不在此重复。
+#[tokio::test]
+async fn fetch_template_rejects_garbage_page_size_declaration() {
+    for bad in ["5O", "-3", "99999999999999999999999"] {
+        let fx = make_engine("bad-page-size", true);
+        let calls = nov13_wire_pages(&fx, vec![json!([]).to_string()]);
+        let mut def = nov13_fetch_def();
+        def.template.steps[0]
+            .args
+            .insert("page_size".to_string(), bad.to_string());
+        let err = fx.engine.fetch_template(&def).await.unwrap_err();
+        assert!(
+            err.contains("page_size") && err.contains(bad),
+            "bad={bad}: {err}"
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            0,
+            "bad={bad}: declaration must be rejected before any connector call"
+        );
+    }
+}
+
 /// R6 复评整改回归锁（外评探针
 /// review_nov13_external_keys_collide_and_drop_second_instance 翻转）：
 /// 段安全化碰撞（`a/b` 与 `a_b` 同落实例名 `a_b`）不再静默吞第二条——
