@@ -1596,3 +1596,178 @@ async fn models_probe_effort_frozen_under_estop() {
         .unwrap_err();
     assert!(err.contains("急停"), "err: {err}");
 }
+
+/// （BUG-20261201-139 入口补齐）：update_field vision 臂——yes/no 宽容形态
+/// 归一落盘（User 钉死）；auto/空串/null = 清除移键（Null 哨兵，不写 null
+/// 字节垃圾）；非法值 loud 拒绝文件不动；未知字段报错清单含 vision
+/// （可发现性）。
+#[test]
+fn update_field_vision_pin_set_clear_reject() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path(), SEED);
+    let h = ModelsHandler::new();
+    let home = home_str(&dir);
+    let m1 = || read_config_raw(dir.path())["model_list"][0].clone();
+
+    // 大写 NO 归一为 no 落盘（读取链 User 钉死采信）。
+    h.update_field(
+        &home,
+        &serde_json::json!({ "name": "m1", "field": "vision", "value": "NO" }),
+        &make_ctx(&dir),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(m1()["vision"], "no");
+
+    // JSON 布尔 true 别名归一为 yes。
+    h.update_field(
+        &home,
+        &serde_json::json!({ "name": "m1", "field": "vision", "value": true }),
+        &make_ctx(&dir),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(m1()["vision"], "yes", "布尔 true 必须归一为 yes");
+
+    // auto = 清除 → 键被移除（Null 哨兵移键，不写 `"vision": null`）。
+    h.update_field(
+        &home,
+        &serde_json::json!({ "name": "m1", "field": "vision", "value": "auto" }),
+        &make_ctx(&dir),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(m1().get("vision").is_none(), "auto 清除必须移键");
+
+    // 空串与 JSON null 同样清除移键。
+    for clear in [serde_json::json!(""), serde_json::json!(null)] {
+        h.update_field(
+            &home,
+            &serde_json::json!({ "name": "m1", "field": "vision", "value": "yes" }),
+            &make_ctx(&dir),
+        )
+        .unwrap()
+        .unwrap();
+        h.update_field(
+            &home,
+            &serde_json::json!({ "name": "m1", "field": "vision", "value": clear }),
+            &make_ctx(&dir),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            m1().get("vision").is_none(),
+            "清除值 {clear} 必须移键而非写 null"
+        );
+    }
+
+    // 非法值 loud 拒（垃圾串 / 非字符串非布尔类型），文件不动。
+    for bad in [serde_json::json!("maybe"), serde_json::json!(42)] {
+        h.update_field(
+            &home,
+            &serde_json::json!({ "name": "m1", "field": "vision", "value": "yes" }),
+            &make_ctx(&dir),
+        )
+        .unwrap()
+        .unwrap();
+        let err = h
+            .update_field(
+                &home,
+                &serde_json::json!({ "name": "m1", "field": "vision", "value": bad }),
+                &make_ctx(&dir),
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("invalid vision"),
+            "非法值须 loud 拒，got: {err}"
+        );
+        assert_eq!(m1()["vision"], "yes", "非法值拒绝后文件必须保持原值");
+    }
+
+    // 未知字段报错清单含 vision（可发现性）。
+    let err = h
+        .update_field(
+            &home,
+            &serde_json::json!({ "name": "m1", "field": "no_such_field", "value": 1 }),
+            &make_ctx(&dir),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("vision"),
+        "未知字段错误须列出 vision，got: {err}"
+    );
+}
+
+/// （BUG-20261201-139 入口补齐）：models.add vision 键条件写入——true 别名
+/// 归一 yes 落盘 / 缺省不写键走解析链 / 非法值 loud 拒绝不落盘。
+#[tokio::test]
+async fn add_persists_vision_and_rejects_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path(), SEED);
+    let h = ModelsHandler::new();
+
+    // "no" 直接落盘（规范形）。
+    h.add(
+        &home_str(&dir),
+        &serde_json::json!({
+            "name": "v1", "model": "test/testai-1.1", "key": "k", "vision": "no",
+            "base_url": "http://127.0.0.1:1"
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let new = read_config_raw(dir.path())["model_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["model_name"] == "v1")
+        .unwrap()
+        .clone();
+    assert_eq!(new["vision"], "no");
+
+    // true 别名归一为 yes。
+    h.add(
+        &home_str(&dir),
+        &serde_json::json!({
+            "name": "v2", "model": "test/testai-1.1", "key": "k", "vision": true,
+            "base_url": "http://127.0.0.1:1"
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let new2 = read_config_raw(dir.path())["model_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["model_name"] == "v2")
+        .unwrap()
+        .clone();
+    assert_eq!(new2["vision"], "yes", "布尔 true 必须归一为 yes");
+
+    // 缺省不写 vision 键（走探针/名字/默认放行解析链）。
+    assert!(
+        read_config_raw(dir.path())["model_list"][0]
+            .get("vision")
+            .is_none(),
+        "兄弟条目不得被塞 vision 键"
+    );
+
+    // 非法值 loud 拒绝，不落盘。
+    let err = h
+        .add(
+            &home_str(&dir),
+            &serde_json::json!({ "name": "badv", "model": "x/y", "key": "k", "vision": "sometimes" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("invalid vision"), "got: {err}");
+    assert!(
+        read_config_raw(dir.path())["model_list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["model_name"] != "badv")
+    );
+}

@@ -1395,3 +1395,67 @@ fn model_role_normalize_and_conversation_predicate() {
     assert!(!is_conversation_role("classifier"));
     assert!(!is_conversation_role("nonsense"));
 }
+
+// （BUG-20261201-139）：写入侧归一 normalize_vision_pin_write——与读取侧
+// parse_vision_pin 同源值集；auto/空串/null = 清除；垃圾值 loud 拒绝。
+#[test]
+fn normalize_vision_pin_write_value_set() {
+    // 钉死值（规范形落盘）。
+    assert_eq!(
+        normalize_vision_pin_write(&serde_json::json!("yes")),
+        Ok(Some("yes".to_string()))
+    );
+    assert_eq!(
+        normalize_vision_pin_write(&serde_json::json!("NO")),
+        Ok(Some("no".to_string()))
+    );
+    assert_eq!(
+        normalize_vision_pin_write(&serde_json::json!(" true ")),
+        Ok(Some("yes".to_string()))
+    );
+    assert_eq!(
+        normalize_vision_pin_write(&serde_json::json!(false)),
+        Ok(Some("no".to_string()))
+    );
+    // 清除语义。
+    assert_eq!(
+        normalize_vision_pin_write(&serde_json::json!("auto")),
+        Ok(None)
+    );
+    assert_eq!(normalize_vision_pin_write(&serde_json::json!("")), Ok(None));
+    assert_eq!(
+        normalize_vision_pin_write(&serde_json::json!(null)),
+        Ok(None)
+    );
+    // 垃圾值 loud 拒绝（写入面显式意图，不静默纠偏）。
+    assert!(normalize_vision_pin_write(&serde_json::json!("maybe")).is_err());
+    assert!(normalize_vision_pin_write(&serde_json::json!(42)).is_err());
+    assert!(normalize_vision_pin_write(&serde_json::json!([true])).is_err());
+}
+
+// （BUG-20261201-139）：写入-读取闭环——归一落盘值必被 resolve_active_vision
+// 以 User 钉死采信（同一 truth 源两向一致）。
+#[test]
+fn normalize_vision_pin_write_roundtrip_through_resolver() {
+    for (raw, pin, supported) in [
+        (serde_json::json!("yes"), "yes", true),
+        (serde_json::json!("NO"), "no", false),
+        (serde_json::json!("true"), "yes", true),
+        (serde_json::json!(false), "no", false),
+    ] {
+        let normalized = normalize_vision_pin_write(&serde_json::json!(raw))
+            .unwrap_or_else(|e| panic!("raw {raw} should normalize: {e}"));
+        assert_eq!(normalized, Some(pin.to_string()));
+        let cfg = serde_json::json!({
+            "model_list": [{"model_name": "m", "model": "x/m", "vision": pin}]
+        });
+        assert_eq!(
+            resolve_active_vision(&cfg, "m"),
+            VisionResolution {
+                supported,
+                source: VisionSource::User
+            },
+            "落盘值 {pin} 应被读取链 User 采信"
+        );
+    }
+}

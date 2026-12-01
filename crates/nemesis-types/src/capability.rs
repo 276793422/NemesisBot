@@ -519,6 +519,34 @@ fn parse_vision_pin(v: &serde_json::Value) -> Option<bool> {
     }
 }
 
+/// （BUG-20261201-139 入口补齐）：`vision` 钉死值的**写入侧**归一——与
+/// 读取侧 [`parse_vision_pin`] 同源值集，供 WSAPI `models.update_field` /
+/// `models.add` / CLI `model set-vision|add --vision` 统一调用（单一真相源，
+/// 写入形态与读取解析永不分叉）。
+///
+/// 返回 `Ok(Some("yes"/"no"))` = 归一钉死值（落盘形态，小写规范形）；
+/// `Ok(None)` = 清除（`"auto"`/空串/JSON null——解析链「非钉死」语义）；
+/// `Err` = 其余值 loud 拒绝（写入面是显式意图，不静默纠偏——与读取面
+/// 「垃圾值落回下层解析」的宽容分工是刻意的）。
+pub fn normalize_vision_pin_write(v: &serde_json::Value) -> Result<Option<String>, String> {
+    match v {
+        serde_json::Value::Bool(b) => Ok(Some(if *b { "yes" } else { "no" }.to_string())),
+        serde_json::Value::String(s) => match s.trim().to_lowercase().as_str() {
+            "yes" | "true" => Ok(Some("yes".to_string())),
+            "no" | "false" => Ok(Some("no".to_string())),
+            "auto" | "" => Ok(None),
+            other => Err(format!(
+                "invalid vision value '{other}'. Supported: yes | no | true | false | auto(清除)"
+            )),
+        },
+        serde_json::Value::Null => Ok(None),
+        _ => Err(
+            "invalid vision value type. Supported: yes | no | true | false | auto(清除)"
+                .to_string(),
+        ),
+    }
+}
+
 /// 名字关键词视觉识别。**只判"支持"**（命中返回 true），认不出一律
 /// 返回 false（由调用方落到默认放行）——检测链永不产生"不支持"结论，避免
 /// 把用户的 VL 模型误判成纯文本（provider 4xx 才是兜底真相）。
