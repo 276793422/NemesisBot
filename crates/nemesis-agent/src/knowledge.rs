@@ -11,9 +11,15 @@
 //!    AGENTS.md/CLAUDE.md 旁路侧全文**（等 LLM 自己读）。
 //! 2. **路径重定向**（[`redirect_instruction_path`]）：文件工具
 //!    （read_file / write_file / edit_file 含 append / multiedit）入口
-//!    纯函数——路径以三件套文件名结尾 且 父目录 ∈ 某挂载 code_root 子树
-//!    且 **本地不存在** → 改写为 `info_root` 镜像路径。本地存在 = 本地
-//!    生效（overlay 天然成立，现状零变化）。
+//!    纯函数，按读/写形态分流两档语义（2026-12-02「以知识库为主」用户
+//!    拍板，取代 v1 overlay 本地优先）：
+//!    - **三件套**（AGENTS.md/CLAUDE.md/TIANGONG.md）：读写均以知识库为
+//!      主——读 = 镜像优先（镜像缺席回落本地，声明按「本地或镜像」打点
+//!      故必须兜底）；写 = 恒镜像（create-or-edit，本地副本遮蔽不碰，
+//!      知识库关闭/卸载后自然显现）。
+//!    - **普通文件**：读 = 本地优先（本地缺席 → 镜像，命中静默读出，
+//!      双 miss 诚实 File not found）；写 = 恒本地（不落镜像——防新
+//!      源码文件「消失」进镜像）。
 //!
 //! 开关 fail-closed：`enabled=false`（默认 / 配置缺席 / 坏 JSON）时声明
 //! 返回 None、重定向原样返回——系统行为与功能不存在时逐字节一致。
@@ -29,7 +35,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-/// 三件套：AGENTS.md / CLAUDE.md / TIANGONG.md 同规则（决策 2）。
+/// 三件套：AGENTS.md / CLAUDE.md / TIANGONG.md——「以知识库为主」语义档
+/// 的适用面（2026-12-02：三件套读写均镜像优先，普通文件读侧本地优先）。
 pub const INSTRUCTION_FILE_NAMES: [&str; 3] = ["AGENTS.md", "CLAUDE.md", "TIANGONG.md"];
 
 /// 天工引导文件名（声明文案与 full 模式的固定目标）。
@@ -199,31 +206,61 @@ pub fn global_write_through_roots(workspace: &Path) -> Vec<PathBuf> {
     roots
 }
 
+/// 重定向读/写形态（2026-12-02「以知识库为主」语义改造）——同一纯函数
+/// 按操作方向分流。工具侧由 `FenceOpFamily` 派生（Read 族→Read、
+/// WriteDelete 族→Write），四工具调用点零改动。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KnowledgeRedirectFlavor {
+    /// 读侧：三件套镜像优先（镜像缺席回落本地）；普通文件本地优先
+    /// （本地缺席 → 镜像，双 miss File not found）。
+    Read,
+    /// 写侧：三件套恒镜像（create-or-edit，本地副本遮蔽不碰）；普通
+    /// 文件恒本地（不落镜像）。写形态全程零 stat（纯词法改写）。
+    Write,
+}
+
 /// 工具侧便捷入口：重定向能力在场时走纯函数，缺席（headless / 测试 /
 /// 基线注册形态）原样返回——与旧「无重定向」行为逐字节一致。
-pub fn maybe_redirect_path(path: &Path, handle: Option<&KnowledgeHandle>) -> PathBuf {
+pub fn maybe_redirect_path(
+    path: &Path,
+    handle: Option<&KnowledgeHandle>,
+    flavor: KnowledgeRedirectFlavor,
+) -> PathBuf {
     match handle {
-        Some(h) => redirect_instruction_path(path, &h.get()),
+        Some(h) => redirect_instruction_path(path, &h.get(), flavor),
         None => path.to_path_buf(),
     }
 }
 
-/// 路径重定向纯函数（决策 13）。
+/// 路径重定向纯函数（2026-12-02「以知识库为主」取代 v1 决策 13 overlay）。
 ///
-/// 路径以三件套文件名结尾 且 父目录 ∈ 某挂载 code_root 子树 且
-/// **本地不存在** → 改写为 `info_root + 相对后缀`；否则原样返回。
-/// 本地存在即用本地（实时判断 = overlay 天然成立）；本地存在的判断
-/// 在子树匹配**之后**（非挂载目录三件套不花 stat）。
-pub fn redirect_instruction_path(path: &Path, cfg: &KnowledgeConfig) -> PathBuf {
+/// 父目录 ∈ 某挂载 code_root 子树时按文件名分两档（读/写形态分流，见
+/// [`KnowledgeRedirectFlavor`]）：
+/// - **三件套**：读 = 镜像存在 → 镜像；镜像缺席 → 回落本地（声明按
+///   「本地或镜像」打点，镜像没放主文件而项目里放了时，死板只查镜像会
+///   File not found，幻觉当场穿帮——兜底必须）。写 = 恒镜像（有则改、
+///   无则在镜像建；本地副本遮蔽不碰，知识库关闭后自然显现）。
+/// - **普通文件**：读 = 本地存在 → 本地（overlay：本地真实文件是权威）
+///   ；本地缺席 → 镜像（命中静默读出；双 miss 返回镜像路径 → 工具诚实
+///   File not found——「否则放弃」）。写 = 恒本地（新源码文件不落镜像）。
+///
+/// 子树外路径恒原样；`enabled=false` 恒等（fail-closed 与功能不存在
+/// 逐字节一致）。BUG-20261127-047 语义保留：parent 先词法归一再做子树
+/// 判定（组件级前缀匹配不折 `..`），归一后 parent 内不可能残留可折叠
+/// `..` → 镜像 rel 恒无 `..` → 镜像恒在 info_root 内；归一后落点出
+/// 子树的路径不命中 → 透传真实路径。
+pub fn redirect_instruction_path(
+    path: &Path,
+    cfg: &KnowledgeConfig,
+    flavor: KnowledgeRedirectFlavor,
+) -> PathBuf {
     if !cfg.enabled {
         return path.to_path_buf();
     }
     let Some(name) = path.file_name() else {
         return path.to_path_buf();
     };
-    if !is_instruction_file_name(&name.to_string_lossy()) {
-        return path.to_path_buf();
-    }
+    let name = name.to_string_lossy().to_string();
     let Some(parent) = path.parent() else {
         return path.to_path_buf();
     };
@@ -236,31 +273,52 @@ pub fn redirect_instruction_path(path: &Path, cfg: &KnowledgeConfig) -> PathBuf 
     // 残留可折叠 `..`（每个 `..` 要么折叠、要么落在最前不成前缀）→ 后缀
     // rel 恒无 `..` → 镜像恒在 info_root 内（info_root 本就是授权根——
     // fence_roots 放行面）；归一后落点出子树的路径不再命中 → 透传真实
-    // 路径（overlay 语义：子树外本来就不该重定向）。合法形态（`..` 折叠
-    // 后仍落子树内，如 `code/src/../AGENTS.md`）行为不变。
+    // 路径（子树外本来就不该重定向）。合法形态（`..` 折叠后仍落子树内，
+    // 如 `code/src/../AGENTS.md`）行为不变。
     let parent = normalize_lexical(parent.to_path_buf());
     for pair in &cfg.pairs {
         let code = Path::new(&pair.code_root);
         if !path_components_prefix_of(code, &parent) {
             continue;
         }
-        // overlay：本地存在 = 本地生效（现状零变化）。
-        if path.exists() {
-            return path.to_path_buf();
-        }
         let Some(rel) = path_strip_prefix_ci(code, &parent) else {
             continue;
         };
         // 镜像路径词法归一（第五轮横扫 2026-11-27 + BUG-20261127-047）：
         // LLM 入参可能带 `.`/`..` 组件——BUG-047 修复后 rel 恒无 `..`
-        // （parent 归一后才做子树判定，见循环上方），此处归一只剩剔除
-        // 残余 `.` 的作用，保留为防线冗余。归一的意义史：未归一时镜像
-        // 含 `..` 会被 checkpoint 的 safe_path 诚实拒绝（快照读 None），
-        // rewind 恢复把该声明当「不存在」走删除臂，误删已有镜像文件；
-        // 归一后声明路径即真实路径，快照/恢复/指纹全链对齐（OS 语义
-        // 等价——纯词法折叠，镜像路径不含 symlink 间接）。
-        let mirror = Path::new(&pair.info_root).join(rel).join(name);
-        return normalize_lexical(mirror);
+        // （parent 归一后才做子树判定），此处归一只剩剔除残余 `.` 的
+        // 作用，保留为防线冗余。归一的意义史：未归一时镜像含 `..` 会被
+        // checkpoint 的 safe_path 诚实拒绝（快照读 None），rewind 恢复
+        // 把该声明当「不存在」走删除臂，误删已有镜像文件；归一后声明
+        // 路径即真实路径，快照/恢复/指纹全链对齐（OS 语义等价——纯词法
+        // 折叠，镜像路径不含 symlink 间接）。
+        let mirror = Path::new(&pair.info_root).join(rel).join(&name);
+        let mirror = normalize_lexical(mirror);
+        if is_instruction_file_name(&name) {
+            // 三件套：以知识库为主（2026-12-02 用户拍板）。
+            return match flavor {
+                KnowledgeRedirectFlavor::Read => {
+                    if mirror.exists() {
+                        mirror
+                    } else {
+                        // 镜像缺席回落本地（声明「本地或镜像」打点的兜底）。
+                        path.to_path_buf()
+                    }
+                }
+                KnowledgeRedirectFlavor::Write => mirror,
+            };
+        }
+        // 普通文件：读本地优先（缺席走镜像），写恒本地。
+        return match flavor {
+            KnowledgeRedirectFlavor::Read => {
+                if path.exists() {
+                    path.to_path_buf()
+                } else {
+                    mirror
+                }
+            }
+            KnowledgeRedirectFlavor::Write => path.to_path_buf(),
+        };
     }
     path.to_path_buf()
 }
@@ -298,14 +356,12 @@ fn mirror_tiangong_present(layer: &Path, pair: &KnowledgePair) -> bool {
         .exists()
 }
 
-/// 层生效 TIANGONG 文件（overlay：本地优先 → 镜像 fallback，镜像按
-/// pairs 顺序第一个真有文件的 pair）。返回 (生效路径, 来源 pair 序号
-/// Option——本地来源 None)。
+/// 层生效 TIANGONG 文件（2026-12-02「以知识库为主」：**镜像优先 → 本地
+/// fallback**——双 TIANGONG 形态以知识库版为准（full 模式注入镜像版）；
+/// v1 的「本地优先」会把本地旧副本注进上下文，违背主从裁决。知识库关闭
+/// 后声明段整体缺席、本函数不被消费，本地文件自然接管）。返回 (生效路径,
+/// 来源 pair 序号 Option——本地来源 None)。
 fn effective_tiangong(layer: &Path, cfg: &KnowledgeConfig) -> Option<(PathBuf, Option<usize>)> {
-    let local = layer.join(TIANGONG_FILE_NAME);
-    if local.exists() {
-        return Some((local, None));
-    }
     for (i, pair) in cfg.pairs.iter().enumerate() {
         let code = Path::new(&pair.code_root);
         let Some(rel) = path_strip_prefix_ci(code, layer) else {
@@ -317,6 +373,10 @@ fn effective_tiangong(layer: &Path, cfg: &KnowledgeConfig) -> Option<(PathBuf, O
         if m.exists() {
             return Some((m, Some(i)));
         }
+    }
+    let local = layer.join(TIANGONG_FILE_NAME);
+    if local.exists() {
+        return Some((local, None));
     }
     None
 }

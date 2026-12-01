@@ -1,16 +1,18 @@
-//! 知识库重定向接线测试（天工系统 v1，2026-11-26）——多路径覆盖：
+//! 知识库重定向接线测试（天工系统，2026-12-02「以知识库为主」）——
+//! 多路径覆盖：
 //!
 //! - `resolve_tool_path_with_redirect` 纯函数：None 恒等（旁路回归锁）/
-//!   相对&绝对路径命中 / 本地优先 overlay / 幂等（镜像路径不二次改写）/
-//!   **多 pair 分发互不串台** / 深层嵌套同构 / 非三件套不动 /
-//!   围栏 extra_roots 放行与拒绝两臂；
+//!   相对&绝对路径命中 / 三件套写恒镜像（本地遮蔽）/ 幂等（镜像路径不
+//!   二次改写）/ **多 pair 分发互不串台** / 深层嵌套同构 / 普通文件写
+//!   恒本地 / 围栏 extra_roots 放行与拒绝两臂；
 //! - 四工具端到端（真实 IO）：write_file 落镜像且项目目录零新增 /
 //!   read_file 读镜像 / edit_file 改镜像 / **multiedit 单调用双 pair
 //!   多路径** / knowledge=None 工具行为与旧路径逐字节一致。
 //!
 //! 场景对齐真实装配：workspace root（boundary）≠ 项目目录（pair
 //! code_root）——LLM 发项目目录子树绝对路径 → 围栏前 redirect 镜像 →
-//! resolve 靠 extra_roots 放行（镜像根在 ws 外）。
+//! resolve 靠 extra_roots 放行（镜像根在 ws 外）。读/写形态由
+//! FenceOpFamily 派生（Read→读侧、WriteDelete→写侧）。
 
 use super::*;
 use crate::context::RequestContext;
@@ -30,7 +32,8 @@ fn pair(code_root: &Path, info_root: &Path) -> KnowledgePair {
 /// 多 pair 环境搭设：tmp/{ws, code_a, code_b, info_a, info_b}；config 落
 /// ws/config/config.knowledge.json；返回 handle + 各根。boundary 的
 /// extra_roots 模拟真实装配（全部 code+info 根排序去重放行——
-/// code_root 放行 2026-11-26：overlay 本地臂要求项目目录可读）。
+/// code_root 放行 2026-11-26：读侧回落本地臂/普通文件本地读要求项目
+/// 目录可读，2026-12-02 语义下仍必需）。
 struct KbEnv {
     _tmp: TempDir,
     ws: PathBuf,
@@ -218,7 +221,8 @@ fn redirect_is_idempotent() {
     assert_eq!(second, first, "镜像路径不得被二次改写");
 }
 
-/// 深层嵌套同构：code 子树内四级路径 → 镜像同级同构。
+/// 深层嵌套同构：code 子树内四级路径 → 镜像同级同构（写形态——纯词法
+/// 改写不赌盘上文件；读形态的存在性分支由三件套回落测试钉）。
 #[test]
 fn deep_nested_path_redirects_isomorphic() {
     let env = kb_env_multi();
@@ -231,7 +235,7 @@ fn deep_nested_path_redirects_isomorphic() {
     let got = resolve_tool_path_with_redirect(
         &deep.to_string_lossy(),
         None,
-        FenceOpFamily::Read,
+        FenceOpFamily::WriteDelete,
         Some(env.handle.as_ref()),
     )
     .unwrap();
@@ -245,11 +249,17 @@ fn deep_nested_path_redirects_isomorphic() {
     );
 }
 
-/// 非三件套文件永不重定向（write main.rs 落项目目录本地语义不受影响）。
+/// 普通文件写恒本地（2026-12-02 语义）：write main.rs 落项目目录本地，
+/// 镜像里同路径真实在场也不改写（新源码文件不落镜像「消失」防线）。
 #[test]
 fn non_instruction_file_never_redirected() {
     let env = kb_env_multi();
-    let src = env.code_a.join("src").join("main.rs");
+    let src_dir = env.code_a.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let src = src_dir.join("main.rs");
+    let mirror_dir = env.info_a.join("src");
+    std::fs::create_dir_all(&mirror_dir).unwrap();
+    std::fs::write(mirror_dir.join("main.rs"), "mirror stale").unwrap();
     let got = resolve_tool_path_with_redirect(
         &src.to_string_lossy(),
         None,
@@ -257,12 +267,81 @@ fn non_instruction_file_never_redirected() {
         Some(env.handle.as_ref()),
     )
     .unwrap();
-    assert_eq!(got, src);
+    assert_eq!(got, src, "普通文件写必须恒本地（镜像在场也不改写）");
 }
 
-/// 本地优先 overlay：项目目录里三件套真实在场 → 原样（零变化）。
+/// 普通文件读侧扩展（2026-12-02 核心）：本地缺席 + 镜像在场 → 改写为
+/// 镜像（静默读出）；本地在场 → 本地优先。
 #[test]
-fn local_existing_wins_over_mirror() {
+fn regular_file_read_local_missing_served_from_mirror() {
+    let env = kb_env_multi();
+    // 臂 1：本地缺席 + 镜像在场 → 镜像。
+    let mirror_dir = env.info_a.join("docs");
+    std::fs::create_dir_all(&mirror_dir).unwrap();
+    std::fs::write(mirror_dir.join("design.md"), "mirror doc").unwrap();
+    let target = env.code_a.join("docs").join("design.md");
+    let got = resolve_tool_path_with_redirect(
+        &target.to_string_lossy(),
+        None,
+        FenceOpFamily::Read,
+        Some(env.handle.as_ref()),
+    )
+    .unwrap();
+    assert_eq!(got, mirror_dir.join("design.md"), "本地缺席应读镜像");
+
+    // 臂 2：本地也在场 → 本地优先（普通文件本地真实文件是权威）。
+    let local_dir = env.code_a.join("docs");
+    std::fs::create_dir_all(&local_dir).unwrap();
+    std::fs::write(local_dir.join("design.md"), "local doc").unwrap();
+    let got = resolve_tool_path_with_redirect(
+        &target.to_string_lossy(),
+        None,
+        FenceOpFamily::Read,
+        Some(env.handle.as_ref()),
+    )
+    .unwrap();
+    assert_eq!(got, target, "本地在场普通文件读应落本地");
+}
+
+/// 三件套读「以知识库为主」（2026-12-02 核心翻转）：本地 + 镜像双在场
+/// → 镜像；镜像缺席 → 回落本地（声明兜底，不穿帮）。
+#[test]
+fn instruction_read_mirror_wins_and_falls_back() {
+    let env = kb_env_multi();
+    let dir = env.code_a.join("docs");
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = dir.join("AGENTS.md");
+    std::fs::write(&local, "local stale").unwrap();
+    let mirror_dir = env.info_a.join("docs");
+    std::fs::create_dir_all(&mirror_dir).unwrap();
+    let mirror = mirror_dir.join("AGENTS.md");
+
+    // 臂 1：镜像缺席 → 回落本地（v1 overlay 前提已翻转为「兜底」语义）。
+    let got = resolve_tool_path_with_redirect(
+        &local.to_string_lossy(),
+        None,
+        FenceOpFamily::Read,
+        Some(env.handle.as_ref()),
+    )
+    .unwrap();
+    assert_eq!(got, local, "镜像缺席读应回落本地");
+
+    // 臂 2：镜像在场 → 镜像（本地旧副本被遮蔽）。
+    std::fs::write(&mirror, "mirror canonical").unwrap();
+    let got = resolve_tool_path_with_redirect(
+        &local.to_string_lossy(),
+        None,
+        FenceOpFamily::Read,
+        Some(env.handle.as_ref()),
+    )
+    .unwrap();
+    assert_eq!(got, mirror, "双在场读必须走镜像（以知识库为主）");
+}
+
+/// 三件套写恒镜像（2026-12-02）：本地副本真实在场、镜像缺席 → 仍改写
+/// 镜像（create-in-mirror；本地遮蔽不碰，知识库关闭后自然显现）。
+#[test]
+fn instruction_write_always_mirrors_local_shadowed() {
     let env = kb_env_multi();
     let dir = env.code_a.join("docs");
     std::fs::create_dir_all(&dir).unwrap();
@@ -275,7 +354,11 @@ fn local_existing_wins_over_mirror() {
         Some(env.handle.as_ref()),
     )
     .unwrap();
-    assert_eq!(got, local);
+    assert_eq!(
+        got,
+        env.info_a.join("docs").join("AGENTS.md"),
+        "三件套写恒镜像（本地在场也改写镜像）"
+    );
     let _ = std::fs::remove_dir_all(&env._tmp);
 }
 
@@ -311,10 +394,10 @@ fn fence_allows_mirror_only_via_extra_roots() {
     assert!(err.contains("outside the workspace"), "{err}");
 }
 
-/// 围栏 × overlay 本地臂（真实链路 UAT 轮 4 回归锁，2026-11-26）：
-/// 本地三件套在场 → resolve 原样返回本地路径，围栏须放行（code_root
-/// 在 extra_roots）。初版装配只放行 info_root 时，此臂 access denied
-/// （overlay 承诺虚假）——断言新形态放行 + 旧形态拒绝，双向钉死。
+/// 围栏 × 三件套读回落本地臂（2026-12-02 语义下的形态）：镜像缺席 →
+/// 读回落本地路径，围栏须放行（code_root 在 extra_roots）——回落语义
+/// 下 code_root 放行仍是必需（初版装配只放行 info_root 时此臂 access
+/// denied——断言新形态放行 + 旧形态拒绝，双向钉死）。
 #[test]
 fn fence_allows_local_overlay_via_code_root() {
     let env = kb_env_multi();
@@ -357,7 +440,10 @@ fn fence_allows_local_overlay_via_code_root() {
 #[test]
 fn case_insensitive_dispatch_on_windows() {
     let env = kb_env_multi();
-    // 大写 code_a 路径的小写形态（盘符与目录名逐段小写）。
+    // 大写 code_a 路径的小写形态（盘符与目录名逐段小写）。读形态需要
+    // 镜像真实在场（镜像优先 + 缺席回落本地），先落镜像文件。
+    std::fs::create_dir_all(&env.info_a).unwrap();
+    std::fs::write(env.info_a.join("AGENTS.md"), "mirror").unwrap();
     let p = PathBuf::from(env.code_a.to_string_lossy().to_lowercase()).join("AGENTS.md");
     let got = resolve_tool_path_with_redirect(
         &p.to_string_lossy(),

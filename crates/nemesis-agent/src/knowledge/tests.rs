@@ -23,6 +23,9 @@ fn pair(code_root: &str, info_root: &str, mode: &str) -> KnowledgePair {
 }
 
 // ---------- redirect_instruction_path ----------
+// 2026-12-02「以知识库为主」语义：三件套读写均镜像为主（读：镜像缺席
+// 回落本地；写：恒镜像），普通文件读侧本地优先（缺席走镜像）、写恒本地。
+// R=Read / W=Write flavor。
 
 #[test]
 fn test_redirect_disabled_is_identity() {
@@ -31,66 +34,203 @@ fn test_redirect_disabled_is_identity() {
         pairs: vec![pair("C:/code", "C:/info", TIANGONG_LOAD_POINTER)],
     };
     let p = Path::new("C:/code/src/AGENTS.md");
-    assert_eq!(redirect_instruction_path(p, &cfg), p.to_path_buf());
+    assert_eq!(
+        redirect_instruction_path(p, &cfg, KnowledgeRedirectFlavor::Read),
+        p.to_path_buf()
+    );
+    assert_eq!(
+        redirect_instruction_path(p, &cfg, KnowledgeRedirectFlavor::Write),
+        p.to_path_buf()
+    );
 }
 
 #[test]
-fn test_redirect_hits_missing_local_three_files() {
+fn test_redirect_write_three_files_hit_mirror() {
     let cfg = KnowledgeConfig {
         enabled: true,
         pairs: vec![pair("C:/code", "C:/info", TIANGONG_LOAD_POINTER)],
     };
-    // 三件套全部命中改写（本地不存在）。
+    // 三件套写恒镜像（无盘上文件也改写——create-or-edit 纯词法）。
     for name in INSTRUCTION_FILE_NAMES {
         let p = PathBuf::from(format!("C:/code/src/{}", name));
         assert_eq!(
-            redirect_instruction_path(&p, &cfg),
+            redirect_instruction_path(&p, &cfg, KnowledgeRedirectFlavor::Write),
             PathBuf::from(format!("C:/info/src/{}", name)),
-            "三件套 {name} 应命中镜像"
+            "三件套 {name} 写应恒镜像"
         );
     }
-    // 非三件套文件名不动。
+    // 普通文件写恒本地（不落镜像——源码「消失」防线）。
     let other = Path::new("C:/code/src/main.rs");
-    assert_eq!(redirect_instruction_path(other, &cfg), other.to_path_buf());
+    assert_eq!(
+        redirect_instruction_path(other, &cfg, KnowledgeRedirectFlavor::Write),
+        other.to_path_buf()
+    );
     // code_root 之外的三件套不动。
     let outside = Path::new("C:/elsewhere/AGENTS.md");
     assert_eq!(
-        redirect_instruction_path(outside, &cfg),
+        redirect_instruction_path(outside, &cfg, KnowledgeRedirectFlavor::Write),
+        outside.to_path_buf()
+    );
+    assert_eq!(
+        redirect_instruction_path(outside, &cfg, KnowledgeRedirectFlavor::Read),
         outside.to_path_buf()
     );
 }
 
 #[test]
-fn test_redirect_local_exists_wins_overlay() {
-    let dir = tmp_dir("overlay_local");
-    // 本地文件在场。
+fn test_redirect_read_three_files_needs_real_mirror_else_local_fallback() {
+    // 读侧三件套镜像优先：镜像文件真实在场 → 镜像；镜像缺席 → 回落本地
+    // （声明按「本地或镜像」打点，兜底防幻觉穿帮）。双 miss 返回本地
+    // 路径 → 工具诚实 File not found。
+    let dir = tmp_dir("redirect_read_three");
     let code = dir.join("code");
+    let info = dir.join("info");
     std::fs::create_dir_all(code.join("src")).unwrap();
-    let local = code.join("src").join("AGENTS.md");
-    std::fs::write(&local, "local").unwrap();
-
+    std::fs::create_dir_all(info.join("src")).unwrap();
     let cfg = KnowledgeConfig {
         enabled: true,
         pairs: vec![pair(
             &code.to_string_lossy(),
-            "Z:/info_does_not_matter",
+            &info.to_string_lossy(),
             TIANGONG_LOAD_POINTER,
         )],
     };
-    assert_eq!(redirect_instruction_path(&local, &cfg), local);
+    let p = code.join("src").join("TIANGONG.md");
+    let mirror = info.join("src").join("TIANGONG.md");
+
+    // 双 miss（盘上无任何文件）→ 本地路径（File not found 落本地，不泄
+    // 镜像路径）。
+    assert_eq!(
+        redirect_instruction_path(&p, &cfg, KnowledgeRedirectFlavor::Read),
+        p,
+        "双 miss 应回落本地"
+    );
+
+    // 镜像在场 → 镜像（镜像优先，无视本地）。
+    std::fs::write(&mirror, "mirror version").unwrap();
+    assert_eq!(
+        redirect_instruction_path(&p, &cfg, KnowledgeRedirectFlavor::Read),
+        mirror,
+        "镜像在场读应命中镜像"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_redirect_instruction_read_mirror_wins_over_local() {
+    // 双 TIANGONG（本地 + 镜像都在场）读 → 镜像（「以知识库为主」核心
+    // 翻转：v1 overlay 本地优先会静默遮蔽知识库主文件）。
+    let dir = tmp_dir("redirect_both_win");
+    let code = dir.join("code");
+    let info = dir.join("info");
+    std::fs::create_dir_all(&code).unwrap();
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(code.join("AGENTS.md"), "local stale").unwrap();
+    std::fs::write(info.join("AGENTS.md"), "mirror canonical").unwrap();
+    let cfg = KnowledgeConfig {
+        enabled: true,
+        pairs: vec![pair(
+            &code.to_string_lossy(),
+            &info.to_string_lossy(),
+            TIANGONG_LOAD_POINTER,
+        )],
+    };
+    let p = code.join("AGENTS.md");
+    assert_eq!(
+        redirect_instruction_path(&p, &cfg, KnowledgeRedirectFlavor::Read),
+        info.join("AGENTS.md"),
+        "本地+镜像双在场，读必须走镜像（以知识库为主）"
+    );
+    // 写同样恒镜像。
+    assert_eq!(
+        redirect_instruction_path(&p, &cfg, KnowledgeRedirectFlavor::Write),
+        info.join("AGENTS.md")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_redirect_regular_file_read_local_first_then_mirror() {
+    // 普通文件读：本地在场 → 本地（本地真实文件是权威）；本地缺席 +
+    // 镜像在场 → 镜像（静默读出，本轮核心扩展）。
+    let dir = tmp_dir("redirect_regular_read");
+    let code = dir.join("code");
+    let info = dir.join("info");
+    std::fs::create_dir_all(code.join("docs")).unwrap();
+    std::fs::create_dir_all(info.join("docs")).unwrap();
+    let cfg = KnowledgeConfig {
+        enabled: true,
+        pairs: vec![pair(
+            &code.to_string_lossy(),
+            &info.to_string_lossy(),
+            TIANGONG_LOAD_POINTER,
+        )],
+    };
+    let p = code.join("docs").join("design.md");
+    let mirror = info.join("docs").join("design.md");
+
+    // 双 miss → 镜像路径（工具层诚实 File not found——「否则放弃」）。
+    assert_eq!(
+        redirect_instruction_path(&p, &cfg, KnowledgeRedirectFlavor::Read),
+        mirror,
+        "本地缺席应改写为镜像路径"
+    );
+
+    // 镜像在场 → 镜像。
+    std::fs::write(&mirror, "mirror doc").unwrap();
+    assert_eq!(
+        redirect_instruction_path(&p, &cfg, KnowledgeRedirectFlavor::Read),
+        mirror
+    );
+
+    // 本地也在场 → 本地优先（普通文件的本地真实文件是权威）。
+    std::fs::write(&p, "local doc").unwrap();
+    assert_eq!(
+        redirect_instruction_path(&p, &cfg, KnowledgeRedirectFlavor::Read),
+        p,
+        "本地在场普通文件读应落本地"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_redirect_regular_file_write_never_mirrors() {
+    // 普通文件写恒本地：镜像里同路径真实在场也不改写（写新源码文件不落
+    // 镜像——「消失」防线）。
+    let dir = tmp_dir("redirect_regular_write");
+    let code = dir.join("code");
+    let info = dir.join("info");
+    std::fs::create_dir_all(code.join("src")).unwrap();
+    std::fs::create_dir_all(info.join("src")).unwrap();
+    std::fs::write(info.join("src").join("main.rs"), "mirror stale").unwrap();
+    let cfg = KnowledgeConfig {
+        enabled: true,
+        pairs: vec![pair(
+            &code.to_string_lossy(),
+            &info.to_string_lossy(),
+            TIANGONG_LOAD_POINTER,
+        )],
+    };
+    let p = code.join("src").join("main.rs");
+    assert_eq!(
+        redirect_instruction_path(&p, &cfg, KnowledgeRedirectFlavor::Write),
+        p,
+        "普通文件写必须恒本地"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn test_redirect_code_root_exact_layer() {
-    // 父目录 == code_root（根层三件套）同样命中。
+    // 父目录 == code_root（根层三件套）同样命中（写形态——读形态的
+    // 存在性分支由 test_redirect_read_three_files_needs_real_mirror_else_local_fallback 钉）。
     let cfg = KnowledgeConfig {
         enabled: true,
         pairs: vec![pair("C:/code", "C:/info", TIANGONG_LOAD_POINTER)],
     };
     let p = Path::new("C:/code/TIANGONG.md");
     assert_eq!(
-        redirect_instruction_path(p, &cfg),
+        redirect_instruction_path(p, &cfg, KnowledgeRedirectFlavor::Write),
         PathBuf::from("C:/info/TIANGONG.md")
     );
 }
@@ -103,7 +243,14 @@ fn test_redirect_relative_path_identity() {
         pairs: vec![pair("C:/code", "C:/info", TIANGONG_LOAD_POINTER)],
     };
     let p = Path::new("src/AGENTS.md");
-    assert_eq!(redirect_instruction_path(p, &cfg), p.to_path_buf());
+    assert_eq!(
+        redirect_instruction_path(p, &cfg, KnowledgeRedirectFlavor::Write),
+        p.to_path_buf()
+    );
+    assert_eq!(
+        redirect_instruction_path(p, &cfg, KnowledgeRedirectFlavor::Read),
+        p.to_path_buf()
+    );
 }
 
 #[test]
@@ -114,7 +261,10 @@ fn test_redirect_half_component_no_false_prefix() {
         pairs: vec![pair("C:/a/b", "C:/info", TIANGONG_LOAD_POINTER)],
     };
     let p = Path::new("C:/a/bc/AGENTS.md");
-    assert_eq!(redirect_instruction_path(p, &cfg), p.to_path_buf());
+    assert_eq!(
+        redirect_instruction_path(p, &cfg, KnowledgeRedirectFlavor::Write),
+        p.to_path_buf()
+    );
 }
 
 #[test]
@@ -128,11 +278,14 @@ fn test_redirect_windows_case_insensitive_subtree() {
     let p = Path::new("C:/code/src/CLAUDE.md");
     if cfg!(windows) {
         assert_eq!(
-            redirect_instruction_path(p, &cfg),
+            redirect_instruction_path(p, &cfg, KnowledgeRedirectFlavor::Write),
             PathBuf::from("C:/info/src/CLAUDE.md")
         );
     } else {
-        assert_eq!(redirect_instruction_path(p, &cfg), p.to_path_buf());
+        assert_eq!(
+            redirect_instruction_path(p, &cfg, KnowledgeRedirectFlavor::Write),
+            p.to_path_buf()
+        );
     }
 }
 
@@ -149,13 +302,13 @@ fn test_redirect_dotdot_components_lexically_normalized() {
     };
     let p = Path::new("C:/code/src/../TIANGONG.md");
     assert_eq!(
-        redirect_instruction_path(p, &cfg),
+        redirect_instruction_path(p, &cfg, KnowledgeRedirectFlavor::Write),
         PathBuf::from("C:/info/TIANGONG.md"),
         "`..` 组件应折叠"
     );
     let p2 = Path::new("C:/code/./src/AGENTS.md");
     assert_eq!(
-        redirect_instruction_path(p2, &cfg),
+        redirect_instruction_path(p2, &cfg, KnowledgeRedirectFlavor::Write),
         PathBuf::from("C:/info/src/AGENTS.md"),
         "`.` 组件应剔除"
     );
@@ -163,10 +316,13 @@ fn test_redirect_dotdot_components_lexically_normalized() {
     // 不在挂载子树内）——修复后 parent 先归一再匹配，归一落点（Windows
     // `C:/..` / Linux `..`）均不含 code 组件 → 不命中 → 透传。原断言
     // 产出越出 info_root 的镜像（Windows `C:/../x/TIANGONG.md`），恰是
-    // 本 BUG 的逃逸形态；overlay 语义下子树外路径本就不该重定向，两平台
-    // 统一透传，不再有平台分叉断言。
+    // 本 BUG 的逃逸形态；子树外路径本就不该重定向，两平台统一透传，
+    // 不再有平台分叉断言。
     let p3 = Path::new("C:/code/../../x/TIANGONG.md");
-    assert_eq!(redirect_instruction_path(p3, &cfg), p3.to_path_buf());
+    assert_eq!(
+        redirect_instruction_path(p3, &cfg, KnowledgeRedirectFlavor::Write),
+        p3.to_path_buf()
+    );
 }
 
 #[test]
@@ -192,7 +348,11 @@ fn test_redirect_dotdot_net_escape_out_of_subtree_passthrough() {
     // 形态一：code_root 根下两级净 `..` ×3——真实落点 dir/AGENTS.md
     // （code 子树外）。修复前镜像归一后落 dir/AGENTS.md（越出 info_root）。
     let p = code.join("a/b/../../../AGENTS.md");
-    assert_eq!(redirect_instruction_path(&p, &cfg), p, "越子树形态应透传");
+    assert_eq!(
+        redirect_instruction_path(&p, &cfg, KnowledgeRedirectFlavor::Write),
+        p,
+        "越子树形态应透传"
+    );
 
     // 形态二（设计常态）：code_root 挂更深的「工作区」子树内——真实落点
     // dir/ws/AGENTS.md 在边界内（若挂围栏照常放行）、在 code 子树外。
@@ -207,16 +367,17 @@ fn test_redirect_dotdot_net_escape_out_of_subtree_passthrough() {
     };
     let p2 = dir.join("ws/proj/a/b/../../../AGENTS.md");
     assert_eq!(
-        redirect_instruction_path(&p2, &cfg2),
+        redirect_instruction_path(&p2, &cfg2, KnowledgeRedirectFlavor::Write),
         p2,
         "越子树形态应透传"
     );
 
     // 非回归（合法形态行为不变）：`..` 折叠后仍落子树内 → 照常重定向，
-    // 镜像不含 `..` 且恒在 info_root 内。
+    // 镜像不含 `..` 且恒在 info_root 内（写形态纯词法改写，不赌盘上
+    // 文件存在性）。
     let p3 = code.join("src/a/../AGENTS.md"); // 真实落点 code/src/AGENTS.md（子树内）
     assert_eq!(
-        redirect_instruction_path(&p3, &cfg),
+        redirect_instruction_path(&p3, &cfg, KnowledgeRedirectFlavor::Write),
         info.join("src/AGENTS.md")
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -225,7 +386,14 @@ fn test_redirect_dotdot_net_escape_out_of_subtree_passthrough() {
 #[test]
 fn test_maybe_redirect_none_handle_identity() {
     let p = Path::new("C:/code/AGENTS.md");
-    assert_eq!(maybe_redirect_path(p, None), p.to_path_buf());
+    assert_eq!(
+        maybe_redirect_path(p, None, KnowledgeRedirectFlavor::Write),
+        p.to_path_buf()
+    );
+    assert_eq!(
+        maybe_redirect_path(p, None, KnowledgeRedirectFlavor::Read),
+        p.to_path_buf()
+    );
 }
 
 // ---------- knowledge_decl_section ----------
@@ -244,7 +412,8 @@ fn test_decl_disabled_is_none() {
 
 #[test]
 fn test_decl_pointer_root_hit() {
-    // 本地（code_root 根层）TIANGONG 在场 → pointer 声明（overlay 本地臂）。
+    // 本地（code_root 根层）TIANGONG 在场 → pointer 声明（存在性扫描
+    // 的本地命中臂——存在性判定本地/镜像任一在场即打，无序）。
     let code = tmp_dir("decl_root");
     std::fs::write(code.join("TIANGONG.md"), "x").unwrap();
     let cfg = KnowledgeConfig {
@@ -645,6 +814,39 @@ fn test_decl_full_mirror_source_uses_pair_mode() {
 }
 
 #[test]
+fn test_decl_full_mode_prefers_mirror_when_both_exist() {
+    // 2026-12-02「以知识库为主」：双 TIANGONG（本地 + 镜像根层都在场）
+    // full 模式必须注入**镜像版**（v1 overlay 本地优先会把本地旧副本
+    // 注进上下文——知识库开了等于白开，主从裁决翻转）。
+    let dir = tmp_dir("decl_full_both");
+    let code = dir.join("code");
+    let info = dir.join("info");
+    std::fs::create_dir_all(&code).unwrap();
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(code.join("TIANGONG.md"), "# 本地旧版").unwrap();
+    std::fs::write(info.join("TIANGONG.md"), "# 镜像新版").unwrap();
+    let cfg = KnowledgeConfig {
+        enabled: true,
+        pairs: vec![pair(
+            &code.to_string_lossy(),
+            &info.to_string_lossy(),
+            TIANGONG_LOAD_FULL,
+        )],
+    };
+    let section = knowledge_decl_section(&cfg).unwrap();
+    assert!(section.contains("# 镜像新版"), "{section}");
+    assert!(
+        !section.contains("# 本地旧版"),
+        "本地旧版不得注入: {section}"
+    );
+    assert!(
+        section.contains(&info.join("TIANGONG.md").to_string_lossy().to_string()),
+        "生效文件应为镜像路径: {section}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_decl_multi_pair_same_name_layer_dedup() {
     // 多 pair 同名子目录层（各自镜像各有一份）→ 层合并判定：任意 pair
     // 命中即命中；括注一条（「根目录、src」），同名根层不重复出现。
@@ -926,6 +1128,32 @@ fn test_global_write_through_roots_dedup_across_levels() {
         roots,
         expected_roots(&["D:/shared/info", "D:/shared/proj"]),
         "两级共享同一 pair → 排序去重单次"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 项目镜像记录（2026-12-01 项目臂）：镜像 home 与 selfbuilt 实体同住
+/// `agents/agent/<uuid>/home`（agent_id=镜像 UUID）——全局盒写穿透扫描
+/// 一层实体目录时天然覆盖，无需特判。本测试钉死该布局契约：镜像 home
+/// 落 enabled 配对 → 双根进全局集（镜像写必须落真盘，困盒即静默丢失）。
+#[test]
+fn test_global_write_through_roots_project_mirror_contributes() {
+    let dir = tmp_dir("global_project_mirror");
+    // 镜像记录 UUID 形态 id（sync_project_agents 用 uuid simple）；扫描
+    // 按 id 无语义，形态不影响结果——用 uuid 形态字符串贴近真实布局。
+    seed_global_ws(
+        &dir,
+        None,
+        &[(
+            "3f9c2a1e8b7d4c6f9e0a1b2c3d4e5f60",
+            r#"{"enabled":true,"pairs":[{"code_root":"D:/pm/proj","info_root":"D:/pm/info","tiangong_load":"pointer"}]}"#,
+        )],
+    );
+    let roots = global_write_through_roots(&dir);
+    assert_eq!(
+        roots,
+        expected_roots(&["D:/pm/info", "D:/pm/proj"]),
+        "项目镜像 home 的 enabled 配对 → 双根进全局写穿透集（无特判天然覆盖）"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

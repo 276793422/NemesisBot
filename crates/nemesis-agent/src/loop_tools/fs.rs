@@ -23,11 +23,14 @@ pub(crate) fn resolve_tool_path(
     }
 }
 
-/// 知识库重定向（天工系统 v1）完整链：围栏前 redirect（绝对路径命中
-/// ——restrict=true 时围栏外的本地缺席三件套先改写成镜像路径才能进围
-/// 栏）→ resolve_tool_path（相对路径锚定边界根 + 围栏闸）→ 围栏后
-/// redirect（相对路径锚定后的二次命中）。redirect 纯函数幂等（改写
-/// 结果不在 code_root 子树内恒原样），两段调用无害。knowledge 缺席
+/// 知识库重定向（天工系统，2026-12-02「以知识库为主」）完整链：围栏前
+/// redirect（绝对路径命中——restrict=true 时围栏外的命中路径先改写成
+/// 解析后路径才能进围栏）→ resolve_tool_path（相对路径锚定边界根 +
+/// 围栏闸）→ 围栏后 redirect（相对路径锚定后的二次命中）。redirect
+/// 纯函数幂等（改写结果不在 code_root 子树内恒原样），两段调用无害。
+/// 读/写形态从 `family` 派生（Read 族→读侧语义、WriteDelete 族→写侧
+/// 语义——三件套读写均镜像为主、普通文件读侧本地优先写侧恒本地，见
+/// [`crate::knowledge::KnowledgeRedirectFlavor`]）。knowledge 缺席
 /// （基线/测试/exec_worker 形态）= 与旧 resolve_tool_path 行为逐字节
 /// 一致。
 pub(crate) fn resolve_tool_path_with_redirect(
@@ -36,9 +39,15 @@ pub(crate) fn resolve_tool_path_with_redirect(
     family: FenceOpFamily,
     knowledge: Option<&crate::knowledge::KnowledgeHandle>,
 ) -> Result<PathBuf, String> {
-    let pre = crate::knowledge::maybe_redirect_path(Path::new(path), knowledge);
+    let flavor = match family {
+        FenceOpFamily::Read => crate::knowledge::KnowledgeRedirectFlavor::Read,
+        FenceOpFamily::WriteDelete => crate::knowledge::KnowledgeRedirectFlavor::Write,
+    };
+    let pre = crate::knowledge::maybe_redirect_path(Path::new(path), knowledge, flavor);
     let resolved = resolve_tool_path(&pre.to_string_lossy(), boundary, family)?;
-    Ok(crate::knowledge::maybe_redirect_path(&resolved, knowledge))
+    Ok(crate::knowledge::maybe_redirect_path(
+        &resolved, knowledge, flavor,
+    ))
 }
 
 /// preview 侧路径解析（best-effort）：与 execute 同链（复用
