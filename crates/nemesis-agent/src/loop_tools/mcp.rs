@@ -928,7 +928,7 @@ LLM 日志:
 用法: `nemesisbot dossier export <NB-N 或 --project-id N> [--out DIR]`
 
 子命令:
-  export    导出单据树（全部后代记录）或整项目记录到 logs/dossiers/（README/timeline/audit jsonl/records/inbox-unplaced/usage.csv）"#
+  export    导出单据树（全部后代记录）或整项目记录到 logs/dossiers/（README/timeline/audit jsonl/records/inbox-unplaced/usage.csv；整项目导出另含 process/ 过程材料包：LLM 调用报文+INDEX 归属索引/会话统计/溢出存档/隔离区/board.db 快照）"#
             .to_string()),
 
         "plugin" => Ok(r#"## plugin — WASM 插件管理

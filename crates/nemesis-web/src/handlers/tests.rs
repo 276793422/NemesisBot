@@ -5745,6 +5745,9 @@ fn test_parse_cluster_dir_name_without_ms() {
 
 #[tokio::test]
 async fn test_sessions_delete_pauses_cron_jobs_bound_to_session() {
+    // trash 面经进程单例寻址（test_home 纪律）：锁内重定向保证删除链的
+    // trash 副作用落进程测试 home，不串进并行 isolate（幽灵条目污染）。
+    let _home = crate::test_home::lock_home();
     let handler = sessions::SessionsHandler;
     let dir = tempfile::tempdir().unwrap();
     let ctx = make_ctx(&dir);
@@ -5819,6 +5822,9 @@ async fn test_sessions_delete_pauses_cron_jobs_bound_to_session() {
 #[tokio::test]
 async fn test_sessions_delete_no_cron_service_still_deletes() {
     // AppState.cron is None in some embeddings — delete must not fall over.
+    // trash 面经进程单例寻址（test_home 纪律）：锁内重定向保证删除链的
+    // trash 副作用落进程测试 home，不串进并行 isolate（幽灵条目污染）。
+    let _home = crate::test_home::lock_home();
     let handler = sessions::SessionsHandler;
     let dir = tempfile::tempdir().unwrap();
     let mut ctx = make_ctx(&dir);

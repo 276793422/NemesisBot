@@ -234,5 +234,32 @@ pub fn placement_type_segment(
     Some(seg)
 }
 
+// —— 看板项目会话键（2026-12-01 看板项目会话化改造批次 1）——
+
+/// 看板项目会话键构造单一真相源：`board:project:{pid}`。
+///
+/// 一个看板项目定形一个会话（执行/评审/master 轮报文 + spill 归因收拢进
+/// 项目专属 home `agents/board/{uuid}/home/`），pid 是稳定 i64（项目行创建
+/// 后不可变）。分类器 `"board"` 前缀已映射 [`SessionKind::Board`]——本键
+/// 零改分类器直接进树（placement_type_segment → "board"）。本函数住
+/// nemesis-path 的原因：键构造与消费横跨 nemesisbot / nemesis-web 两层
+/// （web project.create 物化 + bot 报文归因），必须共同可见（nemesis-board
+/// 不依赖 nemesis-path 之外的约束也自然满足——board crate 不消费本键）。
+pub fn board_project_session_key(project_id: i64) -> String {
+    format!("board:project:{project_id}")
+}
+
+/// 反向解析 [`board_project_session_key`]：`board:project:{pid}` → pid。
+/// 非本族键 / pid 段非全数字返回 None。前缀匹配对大小写不敏感（与分类器
+/// 同口径——routing 建键即小写，防御手工构造的键形）。
+pub fn board_project_pid_from_key(session_key: &str) -> Option<i64> {
+    session_key
+        .trim()
+        .to_lowercase()
+        .strip_prefix("board:project:")?
+        .parse()
+        .ok()
+}
+
 #[cfg(test)]
 mod tests;

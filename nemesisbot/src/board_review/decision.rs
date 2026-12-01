@@ -669,6 +669,23 @@ pub(crate) fn spawn_watched<F>(
     });
 }
 
+/// 看板项目会话键 + 物化兜底（2026-12-01 批次 2 报文归因）：有项目归属
+/// 的轮次（执行轮/评审轮/master 轮/spill）传 `board:project:{pid}` 作
+/// log_session_key，报文收拢进项目会话 home/llm/。传键前幂等物化（计划
+/// §五.6）——project.create 物化漏接时自愈，防整链静默落 _no_session；
+/// 物化未成立 lenient warn 照传（读侧解析不铸 home，本轮落 _no_session
+/// 安全网，与建项目主流程同纪律）。None = 无项目归属（调用方维持现状）。
+pub(crate) fn board_project_log_key(project_id: Option<i64>) -> Option<String> {
+    let pid = project_id?;
+    let key = nemesis_path::session_kind::board_project_session_key(pid);
+    if nemesis_agent::session_home::get_or_create_session_home(&key).is_none() {
+        warn!(
+            "[BoardReview] 项目会话 home 物化兜底未成立（key={key}）：本轮报文暂落 _no_session 安全网"
+        );
+    }
+    Some(key)
+}
+
 pub(crate) fn spawn_board_review(deps: BoardReviewDeps, issue_id: i64) {
     spawn_board_review_with_exec_key(deps, issue_id, None);
 }

@@ -67,13 +67,15 @@ pub(crate) fn board_loop_id(pid: i64) -> String {
 /// 执行根绑定三态裁决（纯函数，[`GatewayLocalExecutor::
 /// resolve_project_session`] 的可测核心）：
 /// - `None`（issue 无项目归属）→ `Ok(None)`，调用方回落主持人 loop；
-/// - 有归属 + 项目目录非空 → `Ok(Some((board_loop_id, name, canonical
-///   dir)))`，执行根 = 项目目录；
+/// - 有归属 + 项目目录非空 → `Ok(Some((数字 pid, name, canonical dir)))`，
+///   执行根 = 项目目录；loop id 由调用方按需 [`board_loop_id`] 派生
+///   （数字 pid 是真相源——BUG 2026-12-01 归因缺失教训：返回 loop id
+///   会让消费方拿 `"board-2"` 去 parse i64 必败，报文归因断链）；
 /// - 有归属 + 目录缺失/空白 → `Err`（执行根错位保护：项目任务不在主
 ///   workspace 跑，拒绝发车让漏斗②收账）。
 fn board_execution_root(
     project: Option<(i64, String, Option<String>)>,
-) -> Result<Option<(String, String, PathBuf)>, String> {
+) -> Result<Option<(i64, String, PathBuf)>, String> {
     match project {
         None => Ok(None),
         Some((pid, name, directory)) => {
@@ -90,7 +92,7 @@ fn board_execution_root(
             // 双方一致。
             let target =
                 nemesis_path::paths::canonicalize_for_compare(std::path::Path::new(directory));
-            Ok(Some((board_loop_id(pid), name, target)))
+            Ok(Some((pid, name, target)))
         }
     }
 }
@@ -211,10 +213,11 @@ impl GatewayLocalExecutor {
     /// issue.project_id → board 项目行 → [`board_execution_root`] 裁决。
     /// Ok(None) = issue 无项目归属（回落主 loop）；Err = 有项目归属但项目
     /// 行读失败（store IO 错误透传）——执行根不可解析，调用方拒绝发车。
+    /// 首元素 = 数字 pid（真相源直通；loop id 调用方按需派生）。
     fn resolve_project_session(
         &self,
         issue_id: i64,
-    ) -> Result<Option<(String, String, PathBuf)>, String> {
+    ) -> Result<Option<(i64, String, PathBuf)>, String> {
         let Some(store) = self.board_store.as_ref() else {
             return Ok(None);
         };
@@ -353,7 +356,10 @@ impl GatewayLocalExecutor {
                     security_slot: self.security_slot.clone(),
                 },
                 review_issue_id,
-                Some(format!("board_dispatch:{task_id}")),
+                // 执行会话归因键（B7 回落臂）：与执行轮 session_key 同源
+                // （斜杠形态 local_session_key）；旧冒号形态与真实执行键
+                // 不一致，评审报文归因错位（批次 2 顺手修正）。
+                Some(local_session_key(task_id)),
             );
         }
         if outcome.settled
@@ -517,13 +523,15 @@ impl ExecutionBackend for GatewayLocalExecutor {
         // 任务，拒绝发车让漏斗②收账，不静默换臂）。无项目归属 = 主持人
         // loop 回落 + WARN（执行根 = 主 workspace，无项目任务的正确根）；
         // 主持人 loop 缺席 = 诚实 Err。
-        let (loop_arc, baseline) = match self.resolve_project_session(req.issue_id) {
+        let (loop_arc, baseline, project_log_key) = match self.resolve_project_session(req.issue_id)
+        {
             Ok(Some((pid, name, dir))) => {
                 // 懒装配：board 命名空间 loop 不进启动装配（start_all 只
                 // 读 registry），按需 ensure——在场即用，缺席即 spawn_project
-                //（幂等；重启后随下次派发自动重建）。
+                //（幂等；重启后随下次派发自动重建）。loop id 由数字 pid
+                // 单点派生（BUG 2026-12-01：真相源直通，消费方不再 parse）。
                 let entry = crate::projects::registry::ProjectEntry::ad_hoc(
-                    pid.clone(),
+                    board_loop_id(pid),
                     name.clone(),
                     dir.clone(),
                 );
@@ -537,9 +545,15 @@ impl ExecutionBackend for GatewayLocalExecutor {
                 // 正确根，无需契约）。
                 prompt = format!("{}{}", workdir_contract_block(&dir), prompt);
                 tracing::info!(
-                    "[LocalDispatch] task {task_id} → 项目 loop（{pid} / {name}），执行根 = 项目目录"
+                    "[LocalDispatch] task {task_id} → 项目 loop（{} / {name}），执行根 = 项目目录",
+                    board_loop_id(pid)
                 );
-                (l, baseline)
+                // 看板项目会话化（2026-12-01 批次 2）：执行轮报文归因项目
+                // 会话键（传键前物化兜底 §五.6——project.create 漏接自愈；
+                // 报文/spill 落项目 home）。数字 pid 直通（BUG 2026-12-01
+                // 归因缺失根修：parse 已物理消失，类型即锁）。
+                let log_key = crate::board_review::board_project_log_key(Some(pid));
+                (l, baseline, log_key)
             }
             Ok(None) => {
                 tracing::warn!(
@@ -548,7 +562,7 @@ impl ExecutionBackend for GatewayLocalExecutor {
                 let l = self.moderator_loop.read().clone().ok_or_else(|| {
                     "本机执行面不可用：主持人 loop 未装配，本地派发拒绝".to_string()
                 })?;
-                (l, None)
+                (l, None, None)
             }
             Err(e) => {
                 return Err(format!("本地派发拒绝：{e}"));
@@ -596,6 +610,10 @@ impl ExecutionBackend for GatewayLocalExecutor {
                     nemesis_agent::r#loop::DetachedOpts {
                         label: Some("board_dispatch"),
                         session_key_override: Some(session_key),
+                        // 看板项目会话化（2026-12-01 批次 2）：执行轮报文
+                        // 随项目会话 home；session_key_override 保斜杠执行
+                        // 键不变（usage 记账锚不迁移）。
+                        log_session_key: project_log_key,
                         cancel_token: Some(cancel_token.clone()),
                         system_prompt: expert_system_prompt.as_deref(),
                         model_swap: expert_model_swap.as_ref(),

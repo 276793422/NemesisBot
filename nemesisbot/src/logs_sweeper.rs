@@ -155,6 +155,9 @@ pub struct LogsTtl {
     pub session_tree: u64,
     /// cluster worker 会话树 TTL（C18 族级分流，短闸）。
     pub session_tree_cluster: u64,
+    /// 看板项目会话树 TTL（home_type=`board`；2026-12-01 看板项目会话化
+    /// 改造 D2：项目 home 是长期过程资产，默认 0 = 永不自动清）。
+    pub session_tree_board: u64,
 }
 
 impl Default for LogsTtl {
@@ -182,6 +185,7 @@ impl Default for LogsTtl {
             forge_learn: 30,
             session_tree: 30,
             session_tree_cluster: 7,
+            session_tree_board: 0,
         }
     }
 }
@@ -210,6 +214,7 @@ impl LogsTtl {
                 forge_learn: c.forge_learn,
                 session_tree: c.session_tree,
                 session_tree_cluster: c.session_tree_cluster,
+                session_tree_board: c.session_tree_board,
             },
             None => Self::default(),
         }
@@ -236,6 +241,7 @@ impl LogsTtl {
             && self.forge_learn == 0
             && self.session_tree == 0
             && self.session_tree_cluster == 0
+            && self.session_tree_board == 0
     }
 }
 
@@ -392,7 +398,8 @@ pub(crate) fn dir_size(dir: &Path) -> u64 {
 /// 1. stem 正推会话键 → `anchor_of` 读 meta 路由锚；缺席/不受控 =
 ///    `Ok(None)`（调用方落平面路径，原行为——无锚会话族 TTL 平面删）；
 /// 2. 锚命中 → `home_type` == cluster 类型段选 `cluster_ttl`（worker 会话
-///    是任务态数据，短闸快清），否则 `tree_ttl`；TTL = 0 = 树臂族关，
+///    是任务态数据，短闸快清）== board 类型段选 `board_ttl`（看板项目会话
+///    长期资产，默认 0 永不清），否则 `tree_ttl`；TTL = 0 = 树臂族关，
 ///    `Ok(Some((false, 0)))` 跳过（锚会话的平面件归树臂管，不走平面删）；
 /// 3. 树新鲜（[`tree_freshness`] 在 TTL 内）= 整会话保命——**哪怕平面
 ///    meta 很老**（防「活跃长命会话被旧 meta 杀」：append 只更新
@@ -411,6 +418,7 @@ fn session_tree_arm(
     stem: &str,
     tree_ttl: u64,
     cluster_ttl: u64,
+    board_ttl: u64,
     now: SystemTime,
 ) -> Result<Option<(bool, u64)>, String> {
     let key = stem_to_session_key(stem);
@@ -421,6 +429,12 @@ fn session_tree_arm(
         == nemesis_path::session_kind::SessionKind::Cluster.type_segment()
     {
         cluster_ttl
+    } else if home_type.as_deref() == nemesis_path::session_kind::SessionKind::Board.type_segment()
+    {
+        // 看板项目会话（2026-12-01 看板项目会话化改造 D2）：项目 home 是
+        // 长期过程资产（LLM 轮报文/spill/档案收拢点），生命周期由看板状态
+        // 机管不由日志 TTL 管——专用第三闸，默认 0 = 永不自动清。
+        board_ttl
     } else {
         tree_ttl
     };
@@ -513,9 +527,10 @@ fn session_stem_of(path: &Path) -> Option<String> {
 /// capture_sink 私有 sanitize 命名，从 stem 反推不可靠，由 capture 族自身
 /// TTL 收敛（写端同构拼装，路径真相源 = logs 根 + 固定段）。
 ///
-/// `tree_ttl` = `(session_tree, session_tree_cluster)`（v3 批次 5 / C18）：
-/// 仅 [`Family::SessionLogs`] 消费——条目过平面 mtime 第一道闸（族 TTL）
-/// 后，锚 meta 命中的会话改由树 TTL 终裁（树新鲜保命 / 树死亡整树进回收
+/// `tree_ttl` = `(session_tree, session_tree_cluster, session_tree_board)`
+/// （v3 批次 5 / C18 + 2026-12-01 看板项目会话化 D2）：仅
+/// [`Family::SessionLogs`] 消费——条目过平面 mtime 第一道闸（族 TTL）后，
+/// 锚 meta 命中的会话改由树 TTL 终裁（树新鲜保命 / 树死亡整树进回收
 /// 站，见 [`session_tree_arm`]）。其他族传任意值（分派点被族判定闸住）。
 struct SessionLogCascade {
     ledger_dir: PathBuf,
@@ -529,7 +544,7 @@ fn sweep_family(
     now: SystemTime,
     trash_loc: Option<&nemesis_agent::chat_trash::TrashLocations>,
     session_cascade: Option<&SessionLogCascade>,
-    tree_ttl: (u64, u64),
+    tree_ttl: (u64, u64, u64),
 ) -> SweepStats {
     let mut stats = SweepStats::default();
     if ttl_days == 0 {
@@ -576,7 +591,7 @@ fn sweep_family(
             && let Some(loc) = trash_loc
             && let Some(stem) = session_stem_of(&path)
         {
-            match session_tree_arm(loc, &stem, tree_ttl.0, tree_ttl.1, now) {
+            match session_tree_arm(loc, &stem, tree_ttl.0, tree_ttl.1, tree_ttl.2, now) {
                 Ok(Some((deleted, size))) => {
                     if deleted {
                         stats.deleted += 1;
@@ -931,7 +946,7 @@ fn sweep_ziwei(ws: &Path, ttl_days: u64, now: SystemTime) -> SweepStats {
         ws.join("reports").join("ziwei-verify"),
         ws.join("reports").join("ziwei-recover"),
     ] {
-        let part = sweep_family(&root, ttl_days, Family::Ziwei, now, None, None, (0, 0));
+        let part = sweep_family(&root, ttl_days, Family::Ziwei, now, None, None, (0, 0, 0));
         stats.deleted += part.deleted;
         stats.failed += part.failed;
         stats.bytes_freed += part.bytes_freed;
@@ -1024,7 +1039,11 @@ fn sweep_workspace_logs(ws: &Path, ttl: &LogsTtl, now: SystemTime) -> Vec<(Famil
                 now,
                 loc,
                 cascade,
-                (ttl.session_tree, ttl.session_tree_cluster),
+                (
+                    ttl.session_tree,
+                    ttl.session_tree_cluster,
+                    ttl.session_tree_board,
+                ),
             )
         };
         (family, stats)

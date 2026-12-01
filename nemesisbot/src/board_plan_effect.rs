@@ -104,6 +104,9 @@ pub async fn run_planner(
                     max_turns: 1,
                     label: Some("board-planner"),
                     model_swap,
+                    // 看板项目会话化（2026-12-01 批次 2）：拆解轮报文随
+                    // 项目会话 home（物化兜底后落 home/llm/；无归属维持现状）。
+                    log_session_key: crate::board_review::board_project_log_key(parent.project_id),
                     ..Default::default()
                 },
             )
@@ -215,10 +218,13 @@ fn build_parent_ac_from_plan_prompt(
 
 /// 起草的 detached LLM 调用（与 planner 同形态：无人格/零工具/单轮）。
 /// `model_swap` = 拆解链覆盖模型（board.plan.model）；None = 主模型。
+/// `log_session_key` = 报文归因键（看板项目会话化批次 2：拆解链内传项目
+/// 会话键；交互入口 None → `_no_session` 安全网）。
 pub async fn run_ac_draft(
     agent_loop: &Arc<AgentLoop>,
     user_prompt: &str,
     model_swap: Option<&(std::sync::Arc<dyn LlmProvider>, String)>,
+    log_session_key: Option<&str>,
 ) -> Result<String, String> {
     let raw = agent_loop
         .run_detached(
@@ -229,6 +235,7 @@ pub async fn run_ac_draft(
                 max_turns: 1,
                 label: Some("board-draft-ac"),
                 model_swap,
+                log_session_key: log_session_key.map(str::to_string),
                 ..Default::default()
             },
         )
@@ -271,6 +278,9 @@ async fn run_spec_distill(
                 max_turns: 1,
                 label: Some("board-spec-distill"),
                 model_swap: model_swap.as_ref(),
+                // 看板项目会话化（2026-12-01 批次 2）：蒸馏轮报文随项目
+                // 会话 home（物化兜底后落 home/llm/；无归属维持现状）。
+                log_session_key: crate::board_review::board_project_log_key(issue.project_id),
                 ..Default::default()
             },
         )
@@ -1003,7 +1013,15 @@ pub async fn execute_plan_chain(
         .is_empty()
     {
         let prompt = build_parent_ac_from_plan_prompt(&issue, &subs);
-        match run_ac_draft(&agent_loop, &prompt, plan_model_swap.as_ref()).await {
+        match run_ac_draft(
+            &agent_loop,
+            &prompt,
+            plan_model_swap.as_ref(),
+            // 看板项目会话化（批次 2）：AC 起草报文随项目会话 home。
+            crate::board_review::board_project_log_key(issue.project_id).as_deref(),
+        )
+        .await
+        {
             Ok(draft) => {
                 let patch = nemesis_board::IssuePatch {
                     acceptance_criteria: Some(draft.clone()),

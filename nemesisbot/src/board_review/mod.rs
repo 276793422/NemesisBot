@@ -185,17 +185,19 @@ fn project_loop_source() -> Option<Arc<crate::projects::manager::ProjectLoopMana
 /// 本地派发 `board_execution_root` 同纪律）：
 /// - `None`（issue 无项目归属）→ `Ok(None)`，评审回落主持人 loop（证据根
 ///   = 主 workspace，无项目任务的正确根）；
-/// - 有归属 + 项目目录在册 → `Ok(Some((pid, name, dir)))`，评审跑项目
-///   loop（评审员工具根 = 项目目录）；
+/// - 有归属 + 项目目录在册 → `Ok(Some((数字 pid, name, dir)))`，评审跑项目
+///   loop（评审员工具根 = 项目目录）；loop id 由消费方 [`crate::local_dispatch::
+///   board_loop_id`] 单点派生（与派发侧同键——裸 `pid.to_string()` 曾致
+///   评审查表 miss、同项目 spawn 第二个 loop，2026-12-01 UAT 双启动实证）；
 /// - 有归属 + 目录缺失/空白 → `Err`（fail-closed：评审读错目录会拿陈旧
 ///   残留判假差距——NB-21 三连假 FAIL 实证——拒评转人工兜底）。
 fn review_root_decision(
     project: Option<(i64, String, Option<String>)>,
-) -> Result<Option<(String, String, PathBuf)>, String> {
+) -> Result<Option<(i64, String, PathBuf)>, String> {
     match project {
         None => Ok(None),
         Some((pid, name, directory)) => match directory.filter(|d| !d.trim().is_empty()) {
-            Some(dir) => Ok(Some((pid.to_string(), name, PathBuf::from(dir)))),
+            Some(dir) => Ok(Some((pid, name, PathBuf::from(dir)))),
             None => Err(format!(
                 "项目「{name}」交付目录未登记/缺失，评审拒绝（证据根错位保护）"
             )),
@@ -1345,14 +1347,15 @@ async fn review_issue(
             Some((pid, name, dir)) => match project_loop_source() {
                 Some(pm) => {
                     let entry = crate::projects::registry::ProjectEntry::ad_hoc(
-                        pid.clone(),
+                        crate::local_dispatch::board_loop_id(*pid),
                         name.clone(),
                         dir.clone(),
                     );
                     match pm.ensure_project_loop(&entry) {
                         Ok(l) => {
                             info!(
-                                "[BoardReview] issue {issue_id} 评审跑项目 loop（{pid} / {name}），评审根 = 项目目录"
+                                "[BoardReview] issue {issue_id} 评审跑项目 loop（{} / {name}），评审根 = 项目目录",
+                                crate::local_dispatch::board_loop_id(*pid)
                             );
                             l
                         }
@@ -1423,9 +1426,15 @@ async fn review_issue(
             review_lens,
             lens_reference.as_deref(),
             &prior_gaps,
-            // v3 批次 3（B7）：评审报文随被验收执行会话落其 home/llm/
-            // （本机派发链传入；其余 None → `_no_session` 安全网）。
-            ctx.exec_session_key.as_deref(),
+            // 看板项目会话化（2026-12-01 批次 2）：评审报文按项目会话键
+            // 归因（计划 §五.2）——本机/远端派发臂、重试、selfcheck 二段、
+            // 重触发全触发器同经此处，一处推导全覆盖；有项目归属 →
+            // `board:project:{pid}`（物化兜底后报文落项目会话 home/llm/）。
+            // 无归属回落 B7 执行会话键（键无 home → `_no_session` 安全网，
+            // 行为不变）。
+            board_project_log_key(issue.project_id)
+                .as_deref()
+                .or(ctx.exec_session_key.as_deref()),
         )
         .await
         {

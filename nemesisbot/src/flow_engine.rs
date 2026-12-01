@@ -2305,13 +2305,24 @@ impl FlowEngine {
     async fn run_report(&self, inst: &FlowInstance, cur: &StepRun) -> Result<Value, String> {
         let issue = find_board_issue(&self.store, inst)?;
         let usage_of = self.usage_closure();
-        let out_root = self.workspace.join("logs").join("dossiers");
+        // 看板项目会话化（批次 4 归家）：项目会话 home 解析在 bot 层
+        // （§五A），默认落点 = home/dossiers/；home 缺席（存量项目）→
+        // 旧默认 logs/dossiers。
+        let proj_home = issue.project_id.and_then(|pid| {
+            let key = nemesis_path::session_kind::board_project_session_key(pid);
+            nemesis_agent::session_home::resolve_session_home(&self.workspace, &key)
+        });
+        let out_root = proj_home
+            .clone()
+            .map(|h| h.join("dossiers"))
+            .unwrap_or_else(|| self.workspace.join("logs").join("dossiers"));
         let outcome = nemesis_board::dossier::export_issue_tree(
             &self.store,
             &issue.number,
             &self.workspace,
             &out_root,
             &usage_of,
+            proj_home.as_deref(),
         )?;
         let report_path = outcome.root.display().to_string();
         // 可选回帖：args.connector 声明才做。路由双形态（自持样板

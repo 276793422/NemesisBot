@@ -895,6 +895,10 @@ impl AgentLoop {
             approval_ref: None,
             secrets: std::sync::Arc::new(Vec::new()),
             tool_images: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            // 报文归因键透传（看板项目会话化 2026-12-01 批次 2）：与下方
+            // 合成 ConversationStart 的归因键同源（观察者路由与 spill 解析
+            // 一致，报文与溢出同落归属会话）。None = 沿用 session_key。
+            log_session_key: opts.log_session_key.clone(),
         };
         let trace_id = format!("subagent-{}", uuid::Uuid::new_v4().simple());
         // Swarm：detached 路径补合成 ConversationStart/End。run_llm_loop

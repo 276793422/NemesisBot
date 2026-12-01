@@ -424,3 +424,58 @@ async fn l23_wsapi_autopilot_session_key_roundtrip() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 看板项目会话化（2026-12-01 批次 1）回归锁：project.create 即物化项目
+/// 会话 home——`board:project:{pid}` 键双锚落 meta（home_agent_id +
+/// home_type="board"）+ `agents/board/{uuid}/home/` 树内目录实存；幂等
+/// （二次 resolve 不换 uuid）。失败 lenient（warn 不阻断）的降级臂由
+/// handler 侧纪律保证，本锁钉成功路径形态。
+#[tokio::test]
+async fn l23_project_create_materializes_board_session_home() {
+    let dir = super::tests::unique_dir("l23-project-home");
+    let _home = isolate(&dir);
+    let ctx = super::tests::make_ctx_with_board(&dir);
+
+    let out = ws(
+        &ctx,
+        "board",
+        "project.create",
+        serde_json::json!({ "name": "会话化项目" }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let pid = out["project"]["id"].as_i64().expect("project id 在场");
+
+    let key = nemesis_path::session_kind::board_project_session_key(pid);
+    let agent_id = nemesis_agent::session_home::resolve_home_agent_id(&key)
+        .unwrap_or_else(|| panic!("项目键 {key} home_agent_id 应随物化写入"));
+    let meta = nemesis_agent::chat_log::read_session_meta_full(&key)
+        .unwrap_or_else(|| panic!("项目键 {key} meta 侧车应随物化写入"));
+    assert_eq!(
+        meta.home_type.as_deref(),
+        Some("board"),
+        "home_type 应为 board: {meta:?}"
+    );
+
+    let home_dir = dir
+        .join("workspace")
+        .join("agents")
+        .join("board")
+        .join(&agent_id)
+        .join("home");
+    assert!(
+        home_dir.is_dir(),
+        "项目会话 home 应已物化: {}",
+        home_dir.display()
+    );
+
+    // 幂等：物化后二次 resolve 稳定（不换 uuid、不复刻新 home）。
+    assert_eq!(
+        nemesis_agent::session_home::resolve_home_agent_id(&key).as_deref(),
+        Some(agent_id.as_str()),
+        "二次 resolve 不得换 uuid"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

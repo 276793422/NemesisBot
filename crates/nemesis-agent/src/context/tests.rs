@@ -47,6 +47,7 @@ fn format_rpc_message() {
         approval_ref: None,
         secrets: std::sync::Arc::new(Vec::new()),
         tool_images: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        log_session_key: None,
     };
     assert_eq!(rpc_no_cid.format_rpc_message("Hello"), "Hello");
 }

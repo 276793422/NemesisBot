@@ -144,6 +144,9 @@ async fn run_playtest_quests(
             no_tools: true,
             max_turns: 1,
             label: Some("board-playtest-quests"),
+            // 看板项目会话化（2026-12-01 批次 2）：出题轮报文随项目
+            // 会话 home（物化兜底后落 home/llm/；无归属维持现状）。
+            log_session_key: crate::board_review::board_project_log_key(issue.project_id),
             ..Default::default()
         };
         let raw = match agent_loop.run_detached(&prompt, opts).await {

@@ -44,6 +44,7 @@ fn ctx() -> RequestContext {
         approval_ref: None,
         secrets: std::sync::Arc::new(Vec::new()),
         tool_images: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        log_session_key: None,
     }
 }
 
@@ -60,6 +61,7 @@ fn empty_ctx() -> RequestContext {
         approval_ref: None,
         secrets: std::sync::Arc::new(Vec::new()),
         tool_images: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        log_session_key: None,
     }
 }
 

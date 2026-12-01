@@ -382,6 +382,7 @@ fn flat_family_sweep_deletes_expired_keeps_fresh() {
             forge_learn: 30,
             session_tree: 30,
             session_tree_cluster: 7,
+            session_tree_board: 0,
         },
         old_now(),
     );
@@ -1176,6 +1177,7 @@ impl LogsTtl {
             forge_learn: 0,
             session_tree: 0,
             session_tree_cluster: 0,
+            session_tree_board: 0,
         }
     }
 }
@@ -1528,4 +1530,67 @@ fn forge_learn_sweeps_trace_dirs_whole() {
         ws.path().join("forge").join("learn.lock").exists(),
         "锁文件不在族射程"
     );
+}
+
+// —— 看板项目会话树臂（2026-12-01 看板项目会话化改造 D2 第三分支）——
+
+#[test]
+fn tree_arm_board_project_default_exempt_forever() {
+    let ws = tempfile::tempdir().unwrap();
+    let stem = "board_project_5";
+    let board_tree = put_anchor_session(ws.path(), stem, &hex_id('7'), Some("board"));
+
+    // 时钟拨老 400 天 + 默认 TTL（session_tree_board=0）：平面件过第一道闸
+    // → 树臂终裁 board 锚 → 第三闸 ttl=0 = 族关 = 整会话保命。项目 home 是
+    // 长期过程资产——项目废弃归档后 home 永久保留，日志 TTL 无权杀。
+    let stats = sweep_workspace_logs(ws.path(), &LogsTtl::default(), old_now());
+    let session = stats
+        .iter()
+        .find(|(f, _)| f.name() == "session_logs")
+        .unwrap()
+        .1;
+    assert_eq!(session.deleted, 0, "board 树臂默认 0 = 永不清: {stats:?}");
+    assert!(board_tree.join("chat_log.jsonl").is_file(), "树原样保留");
+    assert_eq!(
+        names(&ws.path().join("logs").join("session_logs")).len(),
+        2,
+        "平面两件全在（锚会话不走平面删）"
+    );
+    assert!(
+        names(&ws.path().join("logs").join("trash").join("sessions")).is_empty(),
+        "回收站零进站"
+    );
+}
+
+#[test]
+fn tree_arm_board_opt_in_ttl_trashes_dead_tree() {
+    let ws = tempfile::tempdir().unwrap();
+    let stem = "board_project_9";
+    let board_tree = put_anchor_session(ws.path(), stem, &hex_id('8'), Some("board"));
+
+    // 显式 session_tree_board=7（用户主动收紧）：时钟拨 8 天，树判死 →
+    // 整树 + 锚 meta + 平面残留一并进回收站（进站路径与通用树臂同源）。
+    let ttl = LogsTtl {
+        session_tree_board: 7,
+        ..LogsTtl::default()
+    };
+    let stats = sweep_workspace_logs(ws.path(), &ttl, old_now());
+    let session = stats
+        .iter()
+        .find(|(f, _)| f.name() == "session_logs")
+        .unwrap()
+        .1;
+    assert_eq!(
+        session.deleted, 1,
+        "显式 TTL 下 board 树照常进站: {stats:?}"
+    );
+    assert!(!board_tree.exists(), "树已搬离原位");
+    let tr = ws.path().join("logs").join("trash").join("sessions");
+    let entries = names(&tr);
+    assert_eq!(entries.len(), 1, "恰好一条整树条目: {entries:?}");
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tr.join(&entries[0]).join("trash.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["home_type"], "board");
 }

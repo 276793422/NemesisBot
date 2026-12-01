@@ -504,13 +504,30 @@ impl AgentLoop {
         let tool_result_cap = self.current_tool_result_cap();
         let mut prune_applied = false;
         let gate_text: String = {
-            let spill_root = self.spill_root.read().clone();
-            let spilled = spill_root.as_ref().and_then(|root| {
+            // spill 归属解析（看板项目会话化 2026-12-01 批次 2）：解析键 =
+            // log_session_key 优先（detached 轮的项目会话键等），缺省回落
+            // session_key（公式与合成 ConversationStart 的归因键同源）。
+            // 解析到会话 home → spill 落 `home/spill/`（溢出资产随会话
+            // 收拢，拷走 home 即全量导出）；未命中（无归属键 / 键无 home /
+            // 解析缺席）→ loop 级平面位（现行行为不变）。call_id 文件名与
+            // 消毒子目录约定不变（只换根层级）。解析只在 spill 达阈值时
+            // 发生（≥65536 少见），热路径零开销。
+            let spilled = {
+                let attr_key = context
+                    .log_session_key
+                    .as_deref()
+                    .filter(|k| !k.is_empty())
+                    .unwrap_or(context.session_key.as_str());
+                let homes_root = self.session_homes_root();
+                let home_root = crate::session_home::resolve_session_home(&homes_root, attr_key)
+                    .map(|home| home.join("spill"));
+                let root = home_root.or_else(|| self.spill_root.read().clone());
+                root.and_then(|root| {
                         let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S%3f").to_string();
                         match crate::spill::spill_tool_result(
                             &result,
                             &tc.name,
-                            root,
+                            &root,
                             &context.session_key,
                             &stamp,
                             &tc.id,
@@ -526,7 +543,8 @@ impl AgentLoop {
                             }
                             crate::spill::SpillOutcome::BelowThreshold => None,
                         }
-                    });
+                    })
+            };
             match spilled {
                 Some(text) => {
                     info!(

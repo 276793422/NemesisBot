@@ -12855,9 +12855,17 @@ fn review_root_project_with_directory_routes_to_project_loop() {
     )))
     .unwrap()
     .expect("目录在册必须产出项目根");
-    assert_eq!(d.0, "7");
+    assert_eq!(d.0, 7, "首元素必须数字 pid 直通（真相源，非字符串形态）");
     assert_eq!(d.1, "计算器");
     assert_eq!(d.2, std::path::PathBuf::from("C:/AI/tmp/calc_proj/product"));
+    // 派生链钉死：评审与派发必须命中同一 loop 表键（裸 pid.to_string()
+    // 曾致评审查表 miss、同项目 spawn 第二个 loop——2026-12-01 UAT 双启动
+    // 实测 id=board-2 + id=2 并存）。
+    assert_eq!(
+        crate::local_dispatch::board_loop_id(d.0),
+        "board-7",
+        "评审 loop 装配必须走 board_loop_id 派生（与派发侧同键）"
+    );
 }
 
 #[test]
@@ -12875,4 +12883,47 @@ fn review_root_project_blank_directory_fails_closed() {
             .expect_err("空白目录必须 fail-closed 拒评");
         assert!(err.contains("证据根错位保护"), "blank={blank:?}: {err}");
     }
+}
+
+// ---------- board_project_log_key（2026-12-01 批次 2 报文归因回归锁）----------
+// 看板项目会话化：传键前物化兜底（计划 §五.6）。meta 侧车走 singleton
+// 测试 home 沙箱（OnceLock 进程级重定向），pid 取时间戳纳秒防同进程并行
+// 用例撞键。
+
+#[test]
+fn board_project_log_key_materializes_and_is_stable() {
+    let _home = crate::tests::singleton_test_home();
+    let pid = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos() as i64;
+
+    let key = super::board_project_log_key(Some(pid)).expect("有项目归属必须返回归因键");
+    assert_eq!(
+        key,
+        nemesis_path::session_kind::board_project_session_key(pid)
+    );
+    // 反向解析闭环：键形可回读 pid（消费侧解析口径一致）。
+    assert_eq!(
+        nemesis_path::session_kind::board_project_pid_from_key(&key),
+        Some(pid)
+    );
+    // 物化兜底成立：get_or_create 已铸 home（幂等二次解析返回同树）。
+    let home = nemesis_agent::session_home::get_or_create_session_home(&key)
+        .expect("物化兜底后 home 必须在场");
+    assert_eq!(home.file_name().and_then(|n| n.to_str()), Some("home"));
+    // 幂等稳定：重复推导返回同键（活动链多次触发不漂移）。
+    assert_eq!(
+        super::board_project_log_key(Some(pid)).as_deref(),
+        Some(key.as_str())
+    );
+}
+
+#[test]
+fn board_project_log_key_none_returns_none() {
+    let _home = crate::tests::singleton_test_home();
+    assert!(
+        super::board_project_log_key(None).is_none(),
+        "无项目归属= None（调用方维持现状）"
+    );
 }

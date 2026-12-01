@@ -651,8 +651,15 @@ pub(crate) async fn init_post_agent(
             nemesis_web::handlers::board::effect_seams::install_ac_draft_run(std::sync::Arc::new(
                 |agent_loop, user_prompt| {
                     Box::pin(async move {
-                        crate::board_plan_effect::run_ac_draft(&agent_loop, &user_prompt, None)
-                            .await
+                        // 交互入口（WSAPI 预览臂）无看板项目归属上下文——
+                        // 归因键 None → `_no_session` 安全网（计划钦定例外）。
+                        crate::board_plan_effect::run_ac_draft(
+                            &agent_loop,
+                            &user_prompt,
+                            None,
+                            None,
+                        )
+                        .await
                     })
                 },
             ));

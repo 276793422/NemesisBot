@@ -544,6 +544,7 @@ fn test_ctx() -> nemesis_agent::context::RequestContext {
         approval_ref: None,
         secrets: Arc::new(Vec::new()),
         tool_images: Arc::new(std::sync::Mutex::new(Vec::new())),
+        log_session_key: None,
     }
 }
 

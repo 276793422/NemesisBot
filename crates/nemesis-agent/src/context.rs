@@ -78,6 +78,15 @@ pub struct RequestContext {
     /// `#[serde(skip)]`：临时槽，跨进程无意义；Debug 只露长度。
     #[serde(skip)]
     pub tool_images: Arc<std::sync::Mutex<Vec<String>>>,
+    /// 报文归因键（看板项目会话化 2026-12-01 批次 2）：detached 轮（评审/
+    /// master 轮/拆解链）的 LLM 报文与工具输出溢出按「归属会话键」收拢
+    /// ——看板项目链传 `board:project:{pid}`（报文落项目会话 home/llm/、
+    /// spill 落 home/spill/），None = 沿用 session_key 现状。消费点两处：
+    /// run_detached 合成 ConversationStart（观察者路由，DetachedOpts 已
+    /// 有同名字段）与本侧 spill 解析（`log_session_key.unwrap_or(
+    /// session_key)`）。`#[serde(skip)]`：派发期装配参数，跨进程无意义。
+    #[serde(skip)]
+    pub log_session_key: Option<String>,
 }
 
 impl std::fmt::Debug for RequestContext {
@@ -100,6 +109,7 @@ impl std::fmt::Debug for RequestContext {
                 "tool_images",
                 &self.tool_images.lock().map(|v| v.len()).unwrap_or(0),
             )
+            .field("log_session_key", &self.log_session_key)
             .finish()
     }
 }
@@ -119,6 +129,7 @@ impl RequestContext {
             approval_ref: None,
             secrets: Arc::new(Vec::new()),
             tool_images: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            log_session_key: None,
         }
     }
 
@@ -142,6 +153,7 @@ impl RequestContext {
             approval_ref: None,
             secrets: Arc::new(Vec::new()),
             tool_images: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            log_session_key: None,
         }
     }
 
@@ -162,6 +174,7 @@ impl RequestContext {
             approval_ref: None,
             secrets: Arc::new(Vec::new()),
             tool_images: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            log_session_key: None,
         }
     }
 

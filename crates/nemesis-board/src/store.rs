@@ -137,6 +137,18 @@ impl BoardStore {
         self.asset_signing.get().cloned()
     }
 
+    /// 一致性快照到 `target`（dossier 过程材料包 `process/board.db` 用）。
+    /// VACUUM INTO 与每日备份（`crate::backup::vacuum_into`）共用同一快照
+    /// 公式——WAL 活库直接 copy 会撕裂；目标必须不存在（调用方场景是
+    /// 新建导出目录，天然满足，重复导出走新时间戳目录）。
+    pub fn snapshot_into(&self, target: &Path) -> Result<(), String> {
+        if target.exists() {
+            return Err(format!("快照目标已存在: {}", target.display()));
+        }
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        crate::backup::vacuum_into(&conn, target)
+    }
+
     fn now() -> i64 {
         chrono::Utc::now().timestamp()
     }

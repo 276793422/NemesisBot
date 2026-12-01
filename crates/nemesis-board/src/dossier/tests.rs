@@ -69,7 +69,7 @@ fn test_issue_tree_export_structure_and_notes() {
 
     let out_root = ws.join("logs").join("dossiers");
     let outcome =
-        export_issue_tree(&store, &parent.number, &ws, &out_root, &NO_USAGE).expect("export");
+        export_issue_tree(&store, &parent.number, &ws, &out_root, &NO_USAGE, None).expect("export");
 
     assert_eq!(
         outcome.issue_numbers,
@@ -173,7 +173,8 @@ fn test_project_export_records_inbox_usage() {
     };
 
     let out_root = ws.join("logs").join("dossiers");
-    let outcome = export_project(&store, project.id, &ws, &out_root, &usage_of).expect("export");
+    let outcome =
+        export_project(&store, project.id, &ws, &out_root, &usage_of, None).expect("export");
     assert_eq!(outcome.issue_numbers.len(), 2);
     assert!(outcome.notes.is_empty(), "notes: {:?}", outcome.notes);
 
@@ -232,7 +233,7 @@ fn test_missing_archive_dir_note_and_error_paths() {
         })
         .expect("a");
     let outcome =
-        export_project(&store, project.id, &ws, &ws.join("out"), &NO_USAGE).expect("export");
+        export_project(&store, project.id, &ws, &ws.join("out"), &NO_USAGE, None).expect("export");
     assert!(
         outcome
             .notes
@@ -243,7 +244,7 @@ fn test_missing_archive_dir_note_and_error_paths() {
     );
 
     // 编号不存在 → Err；空项目 → Err。
-    assert!(export_issue_tree(&store, "NB-99999", &ws, &ws.join("out"), &NO_USAGE).is_err());
+    assert!(export_issue_tree(&store, "NB-99999", &ws, &ws.join("out"), &NO_USAGE, None).is_err());
     let empty = store
         .create_project(
             "空项目",
@@ -256,7 +257,7 @@ fn test_missing_archive_dir_note_and_error_paths() {
             crate::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
-    assert!(export_project(&store, empty.id, &ws, &ws.join("out"), &NO_USAGE).is_err());
+    assert!(export_project(&store, empty.id, &ws, &ws.join("out"), &NO_USAGE, None).is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&ws);
@@ -279,7 +280,8 @@ fn test_tree_export_includes_grandchildren() {
             ..new_issue("G")
         })
         .unwrap();
-    let outcome = export_issue_tree(&store, &p.number, &ws, &ws.join("out"), &NO_USAGE).unwrap();
+    let outcome =
+        export_issue_tree(&store, &p.number, &ws, &ws.join("out"), &NO_USAGE, None).unwrap();
     assert_eq!(
         outcome.issue_numbers,
         vec![p.number.clone(), c.number.clone(), g.number.clone()]
@@ -319,7 +321,7 @@ fn test_timeline_md_shares_aggregation_source() {
         .unwrap();
 
     let outcome =
-        export_issue_tree(&store, &issue.number, &ws, &ws.join("out"), &NO_USAGE).unwrap();
+        export_issue_tree(&store, &issue.number, &ws, &ws.join("out"), &NO_USAGE, None).unwrap();
     let md = std::fs::read_to_string(outcome.root.join("timeline.md")).unwrap();
 
     let events = crate::timeline::collect_issue_timeline(&store, issue.id, Vec::new());
@@ -365,7 +367,7 @@ fn test_inbox_unplaced_hostile_task_id_sanitized() {
 
     let out_root = ws.join("logs").join("dossiers");
     let outcome =
-        export_issue_tree(&store, &issue.number, &ws, &out_root, &NO_USAGE).expect("export");
+        export_issue_tree(&store, &issue.number, &ws, &out_root, &NO_USAGE, None).expect("export");
 
     // 补收成功：消毒名目录拷进导出树 inbox-unplaced/。
     let unplaced = outcome.root.join("inbox-unplaced");
@@ -409,7 +411,7 @@ fn test_usage_csv_escapes_hostile_worker_id() {
         })
     };
     let outcome =
-        export_issue_tree(&store, &issue.number, &ws, &ws.join("out"), &usage_of).unwrap();
+        export_issue_tree(&store, &issue.number, &ws, &ws.join("out"), &usage_of, None).unwrap();
     let csv = std::fs::read_to_string(outcome.root.join("usage.csv")).unwrap();
     // 恰两行（表头 + 一行数据）：引号字段不得把行拆碎。
     assert_eq!(csv.lines().count(), 2, "csv: {csv}");
@@ -506,7 +508,8 @@ fn test_project_export_orders_issues_numerically() {
     }
 
     let out_root = ws.join("logs").join("dossiers");
-    let outcome = export_project(&store, project.id, &ws, &out_root, &NO_USAGE).expect("export");
+    let outcome =
+        export_project(&store, project.id, &ws, &out_root, &NO_USAGE, None).expect("export");
     assert_eq!(
         outcome.issue_numbers,
         (1..=12).map(|k| format!("NB-{k}")).collect::<Vec<_>>()
@@ -519,4 +522,580 @@ fn test_project_export_orders_issues_numerically() {
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 过程材料包整版（BUG 2026-12-01）：合成 request_logs 六目录四形态
+/// （派发斜杠 / 派发冒号 / master 评审 / web 跳过 / 无标签子代理跳过 /
+/// task 前缀子串防误收）+ session meta + spill + delivery_quarantine +
+/// board.db 快照，整项目导出（ProjectWide）全链断言。
+#[test]
+fn test_project_export_collects_process_materials() {
+    let (store, dir) = temp_store("proc");
+    let ws = temp_dir("procws");
+    let archive = temp_dir("procarch");
+    let project = store
+        .create_project(
+            "过程",
+            "",
+            None,
+            "",
+            "",
+            Some(archive.to_str().unwrap()),
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .expect("project");
+    let issue = store
+        .create_issue(NewIssue {
+            project_id: Some(project.id),
+            ..new_issue("过程单")
+        })
+        .unwrap();
+    store
+        .insert_dispatch("task-p1", issue.id, "node-w", &admin())
+        .unwrap();
+    // 执行档案落地（防「执行档案未落地」缺口注记，保持干净导出语义）。
+    let exec = archive
+        .join("records")
+        .join(&issue.number)
+        .join("execution")
+        .join("20260101_000000");
+    std::fs::create_dir_all(&exec).unwrap();
+    std::fs::write(exec.join("00.request.md"), b"worker raw").unwrap();
+
+    // 合成 request_logs：目录名模拟 {时间戳}_{后缀}，Chat ID 行固定头部。
+    let rl = ws.join("logs").join("request_logs");
+    let mk = |name: &str, chat: &str| {
+        let d = rl.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("00.request.md"),
+            format!("# Request\n\n**Chat ID**: {chat}\n\nbody"),
+        )
+        .unwrap();
+    };
+    mk("20260101_000001_a", "board_dispatch/task-p1"); // 斜杠形态
+    mk("20260101_000002_b", "board_dispatch:task-p1"); // 冒号形态（admission）
+    mk("20260101_000003_c", "subagent:board-review:u-1"); // master 轮次
+    mk("20260101_000004_d", "web:42"); // dashboard 对话 → 跳过
+    mk("20260101_000005_e", "subagent:no-label:u-2"); // 非 board 子代理 → 跳过
+    mk("20260101_000006_f", "board_dispatch/task-p10"); // 前缀子串 → 不误收
+
+    // session meta（消毒名 = 落盘侧同源）+ spill。
+    let sl = ws.join("logs").join("session_logs");
+    std::fs::create_dir_all(&sl).unwrap();
+    let safe_dispatch = nemesis_utils::sanitize::sanitize_path_segment("board_dispatch/task-p1");
+    std::fs::write(sl.join(format!("{safe_dispatch}.meta.json")), b"{}").unwrap();
+    let safe_master = nemesis_utils::sanitize::sanitize_path_segment("subagent:board-review:u-1");
+    std::fs::write(sl.join(format!("{safe_master}.meta.json")), b"{}").unwrap();
+    let spill = ws.join("logs").join("spill").join(&safe_dispatch);
+    std::fs::create_dir_all(&spill).unwrap();
+    std::fs::write(spill.join("1_x.txt"), b"run_checks output").unwrap();
+
+    // 隔离区（原名目录形态）。
+    let q = ws.join("logs").join("delivery_quarantine").join("task-p1");
+    std::fs::create_dir_all(&q).unwrap();
+    std::fs::write(q.join("polluted.md"), b"x").unwrap();
+
+    let out_root = ws.join("logs").join("dossiers");
+    let outcome = export_project(&store, project.id, &ws, &out_root, &NO_USAGE, None).unwrap();
+
+    let process = outcome.root.join("process");
+    // INDEX.tsv：表头 + 3 行收录（两形态派发 + master）。
+    let index = std::fs::read_to_string(process.join("llm_calls").join("INDEX.tsv")).unwrap();
+    let rows: Vec<&str> = index.lines().collect();
+    assert_eq!(rows.len(), 4, "表头+3 行收录: {index}");
+    assert!(
+        index.contains("board_dispatch/task-p1\t派发执行\tNB-"),
+        "{index}"
+    );
+    assert!(
+        index.contains("board_dispatch:task-p1\t派发执行\tNB-"),
+        "{index}"
+    );
+    assert!(
+        index.contains("subagent:board-review:u-1\t评审\t"),
+        "{index}"
+    );
+    assert!(!index.contains("task-p10"), "前缀子串不得误收: {index}");
+    assert!(!index.contains("web:42"), "{index}");
+    // 报文实体按原目录名拷贝；跳过目录不得出现。
+    assert!(
+        process
+            .join("llm_calls")
+            .join("20260101_000001_a")
+            .join("00.request.md")
+            .is_file()
+    );
+    assert!(
+        process
+            .join("llm_calls")
+            .join("20260101_000003_c")
+            .join("00.request.md")
+            .is_file()
+    );
+    assert!(!process.join("llm_calls").join("20260101_000004_d").exists());
+
+    // sessions：派发 + master 消毒名 meta 各一件。
+    assert!(
+        process
+            .join("sessions")
+            .join(format!("{safe_dispatch}.meta.json"))
+            .is_file()
+    );
+    assert!(
+        process
+            .join("sessions")
+            .join(format!("{safe_master}.meta.json"))
+            .is_file()
+    );
+    // spill / 隔离区。
+    assert!(
+        process
+            .join("spill")
+            .join(&safe_dispatch)
+            .join("1_x.txt")
+            .is_file()
+    );
+    assert!(
+        process
+            .join("delivery_quarantine")
+            .join("task-p1")
+            .join("polluted.md")
+            .is_file()
+    );
+
+    // board.db 快照：独立打开可回读（issue 计数 = 1）。
+    let snap = process.join("board.db");
+    assert!(snap.is_file());
+    let conn = rusqlite::Connection::open(&snap).unwrap();
+    let n: i64 = conn
+        .query_row("SELECT COUNT(*) FROM issue", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1, "快照必须是含数据的完整库");
+
+    // README 过程材料节 + 收录口径；干净导出缺口注记保持空。
+    let readme = std::fs::read_to_string(outcome.root.join("README.md")).unwrap();
+    assert!(
+        readme.contains("## 过程材料（process/）"),
+        "readme: {readme}"
+    );
+    assert!(readme.contains("收录口径"), "readme: {readme}");
+    assert!(readme.contains("收录 3 个调用目录"), "readme: {readme}");
+    assert!(readme.contains("dashboard 对话：1 个"), "readme: {readme}");
+    assert!(
+        outcome.notes.is_empty(),
+        "干净导出缺口注记必须为空: {:?}",
+        outcome.notes
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&archive);
+}
+
+/// 单树导出 = DispatchAnchored：master 轮次不收录（README 指路整项目
+/// 导出），派发调用照常收录。
+#[test]
+fn test_issue_tree_export_process_scope_dispatch_anchored() {
+    let (store, dir) = temp_store("procsingle");
+    let ws = temp_dir("procsinglews");
+    let issue = store.create_issue(new_issue("单树过程")).unwrap();
+    store
+        .insert_dispatch("task-s1", issue.id, "node-w", &admin())
+        .unwrap();
+
+    let rl = ws.join("logs").join("request_logs");
+    let mk = |name: &str, chat: &str| {
+        let d = rl.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("00.request.md"),
+            format!("# Request\n\n**Chat ID**: {chat}\n\nbody"),
+        )
+        .unwrap();
+    };
+    mk("20260101_000001_a", "board_dispatch/task-s1");
+    mk("20260101_000002_b", "subagent:board-planner:u-9");
+
+    let outcome =
+        export_issue_tree(&store, &issue.number, &ws, &ws.join("out"), &NO_USAGE, None).unwrap();
+    let index = std::fs::read_to_string(
+        outcome
+            .root
+            .join("process")
+            .join("llm_calls")
+            .join("INDEX.tsv"),
+    )
+    .unwrap();
+    assert!(index.contains("board_dispatch/task-s1"), "{index}");
+    assert!(
+        !index.contains("board-planner"),
+        "master 轮次不得收录: {index}"
+    );
+    let readme = std::fs::read_to_string(outcome.root.join("README.md")).unwrap();
+    assert!(
+        readme.contains("master 侧轮次不在本档案"),
+        "readme: {readme}"
+    );
+    assert!(
+        readme.contains("master 轮次（整项目导出收录）：1 个"),
+        "readme: {readme}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+// ---------- home 源（批次 4：dossier 归家 + process 锚换锚 + 单树归一）----------
+
+/// home 源整项目导出全链：llm 源 = home/llm/ 全量轮次（平面 request_logs
+/// 不收——防新旧锚混收）、master/评审轮次照收、web 短路跳过；spill 源 =
+/// home/spill/（平面不收）；sessions meta 恒平面位；manifest 四面
+/// （dossier_exports 记录 / reconciled_at 盖章 / worker_dispatch 引用 /
+/// project_directory 主引用）。
+#[test]
+fn test_home_sourced_project_export_unified_and_manifest() {
+    let (store, dir) = temp_store("homeproc");
+    let ws = temp_dir("homeprocws");
+    let archive = temp_dir("homeprocarch");
+    let home = temp_dir("homeprochome");
+    let project = store
+        .create_project(
+            "归家项目",
+            "",
+            None,
+            "",
+            "",
+            Some(archive.to_str().unwrap()),
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap();
+    let issue = store
+        .create_issue(NewIssue {
+            project_id: Some(project.id),
+            ..new_issue("归家单")
+        })
+        .unwrap();
+    store
+        .insert_dispatch("task-h1", issue.id, "node-w", &admin())
+        .unwrap();
+    // 执行档案落地（防「执行档案未落地」缺口注记，保持干净导出语义）。
+    let exec = archive
+        .join("records")
+        .join(&issue.number)
+        .join("execution")
+        .join("20260101_000000");
+    std::fs::create_dir_all(&exec).unwrap();
+    std::fs::write(exec.join("00.request.md"), b"worker raw").unwrap();
+
+    // home 初稿 manifest（项目元数据 + A 类声明；目录绑定供主引用对账）。
+    crate::home_manifest::init_home_manifest(
+        &home,
+        crate::home_manifest::HomeProjectMeta {
+            pid: project.id,
+            name: project.name.clone(),
+            project_type: project.project_type.clone(),
+            directory: Some(archive.to_string_lossy().to_string()),
+            created_at: project.created_at,
+            created_by_session: Some("ws-caller".into()),
+        },
+    )
+    .unwrap();
+
+    // home/llm/ 轮次（批次 2 物理收拢位）：派发 + master 评审 + web
+    // （防御性短路断言）；平面旧锚同 chat 轮次必须在场且不收。
+    let mk = |root: &std::path::Path, name: &str, chat: &str| {
+        let d = root.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("00.request.md"),
+            format!("# Request\n\n**Chat ID**: {chat}\n\nbody"),
+        )
+        .unwrap();
+    };
+    let hl = home.join("llm");
+    mk(&hl, "20260101_000001_a", "board_dispatch/task-h1");
+    mk(&hl, "20260101_000002_b", "subagent:board-review:u-1");
+    mk(&hl, "20260101_000003_c", "web:42");
+    mk(
+        &ws.join("logs").join("request_logs"),
+        "20260101_000009_z",
+        "board_dispatch/task-h1",
+    );
+
+    // sessions meta 恒平面位（v3 锚纪律）+ spill home 源 / 平面双份。
+    let sl = ws.join("logs").join("session_logs");
+    std::fs::create_dir_all(&sl).unwrap();
+    let safe_dispatch = nemesis_utils::sanitize::sanitize_path_segment("board_dispatch/task-h1");
+    let safe_master = nemesis_utils::sanitize::sanitize_path_segment("subagent:board-review:u-1");
+    std::fs::write(sl.join(format!("{safe_dispatch}.meta.json")), b"{}").unwrap();
+    std::fs::write(sl.join(format!("{safe_master}.meta.json")), b"{}").unwrap();
+    let spill = home.join("spill").join(&safe_dispatch);
+    std::fs::create_dir_all(&spill).unwrap();
+    std::fs::write(spill.join("1_x.txt"), b"home-spill").unwrap();
+    let flat_spill = ws.join("logs").join("spill").join(&safe_dispatch);
+    std::fs::create_dir_all(&flat_spill).unwrap();
+    std::fs::write(flat_spill.join("9_flat.txt"), b"flat-spill").unwrap();
+
+    // 归家默认落点（生产调用点同款 home/dossiers）。
+    let out_root = home.join("dossiers");
+    let outcome =
+        export_project(&store, project.id, &ws, &out_root, &NO_USAGE, Some(&home)).unwrap();
+    assert!(
+        outcome.root.starts_with(&out_root),
+        "导出必须落 home/dossiers/（归家默认落点）: {}",
+        outcome.root.display()
+    );
+    assert!(
+        outcome.notes.is_empty(),
+        "干净导出缺口注记必须为空: {:?}",
+        outcome.notes
+    );
+
+    let process = outcome.root.join("process");
+    // INDEX：派发 + master 收录；web 短路；平面旧锚轮次不收（防混收）。
+    let index = std::fs::read_to_string(process.join("llm_calls").join("INDEX.tsv")).unwrap();
+    let rows: Vec<&str> = index.lines().collect();
+    assert_eq!(rows.len(), 3, "表头+2 行收录（派发+master）: {index}");
+    assert!(
+        index.contains("board_dispatch/task-h1\t派发执行\tNB-"),
+        "{index}"
+    );
+    assert!(
+        index.contains("subagent:board-review:u-1\t评审\t"),
+        "{index}"
+    );
+    assert!(!index.contains("web:42"), "dashboard 对话必须短路: {index}");
+    assert!(
+        !process.join("llm_calls").join("20260101_000009_z").exists(),
+        "平面旧锚轮次不得混收（home 在场）"
+    );
+    // spill：home 源收录、平面不收。
+    assert!(
+        process
+            .join("spill")
+            .join(&safe_dispatch)
+            .join("1_x.txt")
+            .is_file()
+    );
+    assert!(
+        !process
+            .join("spill")
+            .join(&safe_dispatch)
+            .join("9_flat.txt")
+            .exists(),
+        "平面 spill 不得混收（home 在场）"
+    );
+    // sessions meta 恒平面位照常匹配。
+    assert!(
+        process
+            .join("sessions")
+            .join(format!("{safe_master}.meta.json"))
+            .is_file()
+    );
+
+    // README 归家口径 bullet。
+    let readme = std::fs::read_to_string(outcome.root.join("README.md")).unwrap();
+    assert!(readme.contains("单树/整项目同口径收录"), "readme: {readme}");
+
+    // manifest 四面：导出记录 / 对账盖章 / dispatch 引用 / 目录主引用。
+    let m = crate::home_manifest::read_home_manifest(&home)
+        .unwrap()
+        .expect("manifest 必须在场");
+    assert_eq!(m.dossier_exports.len(), 1, "同 root 去重单行");
+    assert_eq!(m.dossier_exports[0].scope, "whole_project");
+    assert!(m.dossier_exports[0].root.contains("dossiers"));
+    assert!(m.reconciled_at.is_some(), "对账必须盖章");
+    assert!(
+        m.references
+            .iter()
+            .any(|r| r.kind == "worker_dispatch" && r.key == "task-h1"),
+        "dispatch 实态引用必须入账: {:?}",
+        m.references
+    );
+    assert!(
+        m.references.iter().any(|r| r.kind == "project_directory"),
+        "目录主引用必须入账"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&archive);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// 单树归一（home 源）：DispatchAnchored 也收 master/评审轮次（物理归因
+/// 精确，旧口径「跳过并指路整项目」退役）；无项目单 → manifest 块整体
+/// 跳过（home Some 但 project_id None），无注记无写账。
+#[test]
+fn test_home_sourced_issue_tree_unified_master_included() {
+    let (store, dir) = temp_store("homesingle");
+    let ws = temp_dir("homesinglews");
+    let home = temp_dir("homesinglehome");
+    let issue = store.create_issue(new_issue("归家单树")).unwrap();
+    store
+        .insert_dispatch("task-h2", issue.id, "node-w", &admin())
+        .unwrap();
+    crate::home_manifest::init_home_manifest(
+        &home,
+        crate::home_manifest::HomeProjectMeta {
+            pid: 0,
+            name: "孤立home".into(),
+            project_type: crate::PROJECT_TYPE_PROJECT_DEV.into(),
+            directory: None,
+            created_at: 0,
+            created_by_session: None,
+        },
+    )
+    .unwrap();
+    let mk = |name: &str, chat: &str| {
+        let d = home.join("llm").join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("00.request.md"),
+            format!("# Request\n\n**Chat ID**: {chat}\n\nbody"),
+        )
+        .unwrap();
+    };
+    mk("20260101_000001_a", "board_dispatch/task-h2");
+    mk("20260101_000002_b", "subagent:board-planner:u-9");
+
+    let outcome = export_issue_tree(
+        &store,
+        &issue.number,
+        &ws,
+        &ws.join("out"),
+        &NO_USAGE,
+        Some(&home),
+    )
+    .unwrap();
+    let index = std::fs::read_to_string(
+        outcome
+            .root
+            .join("process")
+            .join("llm_calls")
+            .join("INDEX.tsv"),
+    )
+    .unwrap();
+    assert!(index.contains("board_dispatch/task-h2"), "{index}");
+    assert!(
+        index.contains("board-planner"),
+        "home 源单树必须收 master 轮（单树归一）: {index}"
+    );
+    let readme = std::fs::read_to_string(outcome.root.join("README.md")).unwrap();
+    assert!(readme.contains("单树/整项目同口径收录"), "readme: {readme}");
+    assert!(
+        !readme.contains("master 侧轮次不在本档案"),
+        "旧口径指路文案必须退役: {readme}"
+    );
+    assert!(
+        !outcome.notes.iter().any(|n| n.contains("manifest")),
+        "无项目单 → manifest 块整体跳过（不得报缺席）: {:?}",
+        outcome.notes
+    );
+    // manifest 未被写（无项目身份不记账）。
+    let m = crate::home_manifest::read_home_manifest(&home)
+        .unwrap()
+        .unwrap();
+    assert!(m.dossier_exports.is_empty());
+    assert!(m.reconciled_at.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// home 在场但 home/llm/ 缺席 → 零匹配 + 绝不回落平面旧锚（项目链轮次
+/// 尚未产生是合法初态，诚实注记非缺口）；manifest 照常记账（导出与
+/// process 收录互相独立）。
+#[test]
+fn test_home_sourced_llm_missing_zero_match_no_flat_fallback() {
+    let (store, dir) = temp_store("homemiss");
+    let ws = temp_dir("homemisws");
+    let home = temp_dir("homemisshome");
+    let project = store
+        .create_project(
+            "缺席项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap();
+    let issue = store
+        .create_issue(NewIssue {
+            project_id: Some(project.id),
+            ..new_issue("缺席单")
+        })
+        .unwrap();
+    store
+        .insert_dispatch("task-h3", issue.id, "node-w", &admin())
+        .unwrap();
+    crate::home_manifest::init_home_manifest(
+        &home,
+        crate::home_manifest::HomeProjectMeta {
+            pid: project.id,
+            name: project.name.clone(),
+            project_type: project.project_type.clone(),
+            directory: None,
+            created_at: project.created_at,
+            created_by_session: None,
+        },
+    )
+    .unwrap();
+    // 平面旧锚在场（诱惑回落）——home 在场时必须无视。
+    let flat = ws
+        .join("logs")
+        .join("request_logs")
+        .join("20260101_000001_a");
+    std::fs::create_dir_all(&flat).unwrap();
+    std::fs::write(
+        flat.join("00.request.md"),
+        "# Request\n\n**Chat ID**: board_dispatch/task-h3\n\nbody",
+    )
+    .unwrap();
+
+    let outcome = export_project(
+        &store,
+        project.id,
+        &ws,
+        &home.join("dossiers"),
+        &NO_USAGE,
+        Some(&home),
+    )
+    .unwrap();
+    // llm 源缺席 → llm_calls/ 不产出（无 INDEX.tsv——诚实缺席非空产物），
+    // 平面旧锚轮次自然也不得混收。
+    assert!(
+        !outcome.root.join("process").join("llm_calls").exists(),
+        "源缺席不产生 INDEX 产物（诚实缺席），平面轮次不得混收"
+    );
+    let readme = std::fs::read_to_string(outcome.root.join("README.md")).unwrap();
+    assert!(
+        readme.contains("源 home/llm/ 缺席"),
+        "诚实注记非缺口: {readme}"
+    );
+    assert!(
+        !outcome
+            .notes
+            .iter()
+            .any(|n| n.contains("llm_calls") || n.contains("过程材料")),
+        "零匹配是收录情况不是缺口注记: {:?}",
+        outcome.notes
+    );
+    // manifest 照常记账（导出记录与 process 收录独立）。
+    let m = crate::home_manifest::read_home_manifest(&home)
+        .unwrap()
+        .unwrap();
+    assert_eq!(m.dossier_exports.len(), 1);
+    assert!(m.reconciled_at.is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&home);
 }

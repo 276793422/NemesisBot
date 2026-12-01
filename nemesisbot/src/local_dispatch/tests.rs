@@ -220,7 +220,9 @@ fn workdir_contract_names_root_and_blacklist() {
 }
 
 /// 执行根三态裁决回归锁（BUG 2026-12-01 根修）：
-/// ① 有归属 + 目录 → 绑定（执行根 = 项目目录，id = board-{pid}）；
+/// ① 有归属 + 目录 → 绑定（执行根 = 项目目录，首元素 = 数字 pid 直通；
+///    loop id / log_key 均由 pid 单点派生——归因缺失根修：消费方不再
+///    parse loop id）；
 /// ② 有归属 + 目录缺失/空白 → Err（执行根错位保护，不再回落主 workspace）；
 /// ③ 无归属 → Ok(None)（主持人 loop 回落语义保留）。
 #[test]
@@ -232,12 +234,20 @@ fn board_execution_root_tri_state() {
         Some("C:\\AI\\tmp\\calc_proj".to_string()),
     )))
     .expect("有目录必须绑定");
-    let (id, name, dir) = bound.expect("Some = 绑定三元组");
-    assert_eq!(id, "board-7");
+    let (pid, name, dir) = bound.expect("Some = 绑定三元组");
+    assert_eq!(pid, 7, "首元素必须数字 pid 直通（真相源，非 loop id）");
     assert_eq!(name, "计算器");
     assert!(
         dir.is_absolute(),
         "绑定目录必须 canonical 绝对路径: {dir:?}"
+    );
+    // 派生链钉死：loop id 与项目会话键都从数字 pid 单点产出（BUG
+    // 2026-12-01 归因缺失的回归锁——曾因返回 "board-{pid}" 致 parse 必败、
+    // 执行轮报文落 _no_session）。
+    assert_eq!(board_loop_id(pid), "board-7");
+    assert_eq!(
+        crate::board_review::board_project_log_key(Some(pid)).as_deref(),
+        Some("board:project:7")
     );
 
     // ② 目录缺失（None / 空串 / 纯空白）→ Err，绝不回落。

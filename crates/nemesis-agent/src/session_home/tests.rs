@@ -675,3 +675,37 @@ fn test_get_or_create_unassigned_kinds_return_none() {
         assert!(resolve_home_agent_id(&key).is_none(), "{key} 不落锚");
     }
 }
+
+/// 看板项目键臂（2026-12-01 看板项目会话化改造批次 1）：`board:project:{pid}`
+/// get-or-create = 树内 `agents/board/{uuid}/home` + meta 类型段 `board`
+/// 写齐 + 目录物化 + 幂等。分类器 `"board"` 前缀既有映射——本测钉「键构造
+/// 单一真相源（nemesis-path）→ 分类器 → 物化」全链零分叉。
+#[test]
+fn test_get_or_create_board_project_key_shapes_into_board_tree() {
+    let key = nemesis_path::session_kind::board_project_session_key(42);
+    let home = get_or_create_session_home(&key).expect("board 项目键是分配档，必须进树");
+    let id = resolve_home_agent_id(&key).expect("锚已绑");
+    let rel = std::path::PathBuf::from("agents")
+        .join("board")
+        .join(&id)
+        .join("home");
+    assert!(
+        home.ends_with(&rel),
+        "树内 home 形态 = agents/board/{{uuid}}/home: {}",
+        home.display()
+    );
+    assert_eq!(
+        crate::chat_log::read_session_meta_full(&key)
+            .unwrap()
+            .home_type
+            .as_deref(),
+        Some("board"),
+        "meta 类型段 = board（TTL 第三闸与 dashboard 树臂的路由锚）"
+    );
+    assert!(home.is_dir(), "get-or-create 即物化");
+    assert_eq!(
+        get_or_create_session_home(&key),
+        Some(home),
+        "幂等二调同路径"
+    );
+}

@@ -1203,6 +1203,52 @@ impl ModuleHandler for BoardHandler {
                 } else {
                     project
                 };
+                // 看板项目会话化（2026-12-01 批次 1）：建项目即物化项目会话
+                // home（`agents/board/{uuid}/home/`，幂等 get-or-create）——
+                // home 从项目诞生就在，后续派发/评审/master 轮报文与 spill
+                // 按 `board:project:{pid}` 键归因收拢进树。失败 lenient warn
+                // 不阻断建项目主流程（资产区是增量能力，不得绑架创建；读侧
+                // 解析不铸 home，物化缺席时项目链报文落 _no_session 安全网，
+                // 同 git 基线 WARN 纪律）。
+                {
+                    let session_key =
+                        nemesis_path::session_kind::board_project_session_key(project.id);
+                    match nemesis_agent::session_home::get_or_create_session_home(&session_key) {
+                        Some(home) => {
+                            // 批次 3（manifest 双写）：初稿（项目元数据 +
+                            // A 类约定声明）+ dispatch 实态对账（此刻尚无
+                            // 派发，对账只落 project_directory 主引用；
+                            // 后续对账在 dossier 导出同点，批次 4）。
+                            // created_by_session = 发起创建的 dashboard
+                            // WS 会话（拍板 3：对话本体不收拢，只记来源）。
+                            // lenient 纪律同物化：失败 warn 不阻断。
+                            let pm = nemesis_board::HomeProjectMeta {
+                                pid: project.id,
+                                name: project.name.clone(),
+                                project_type: project.project_type.clone(),
+                                directory: project.directory.clone(),
+                                created_at: project.created_at,
+                                created_by_session: Some(ctx.session_id.clone()),
+                            };
+                            if let Err(e) = nemesis_board::init_home_manifest(&home, pm) {
+                                tracing::warn!(
+                                    "[Board] 项目「{name}」manifest 初稿写入失败（home={}）: {e}",
+                                    home.display()
+                                );
+                            }
+                            if let Err(e) = nemesis_board::reconcile_dispatch_references(
+                                &home, &store, project.id,
+                            ) {
+                                tracing::warn!("[Board] 项目「{name}」manifest 对账失败: {e}");
+                            }
+                        }
+                        None => {
+                            tracing::warn!(
+                                "[Board] 项目「{name}」会话 home 物化未成立（key={session_key}）：项目链报文将暂落 _no_session 安全网"
+                            );
+                        }
+                    }
+                }
                 let mut out = serde_json::json!({
                     "created": true,
                     "project": project,
@@ -1751,9 +1797,27 @@ impl ModuleHandler for BoardHandler {
                 let data = data.ok_or("missing data")?;
                 let store = require_board(ctx)?;
                 let workspace = require_workspace(ctx)?;
-                let out_root = std::path::Path::new(workspace)
-                    .join("logs")
-                    .join("dossiers");
+                let workspace_path = std::path::Path::new(workspace);
+                // 看板项目会话化（批次 4 归家）：项目会话 home 解析在
+                // web 层（§五A，resolve_session_home 读侧零副作用）。
+                // 默认落点 = home/dossiers/；home 缺席（存量项目）→
+                // 旧默认 logs/dossiers。
+                let proj_pid = if let Ok(number) = get_str(&data, "number") {
+                    store
+                        .get_issue_by_number(&number)
+                        .ok()
+                        .and_then(|i| i.project_id)
+                } else {
+                    data.get("project_id").and_then(|v| v.as_i64())
+                };
+                let proj_home = proj_pid.and_then(|pid| {
+                    let key = nemesis_path::session_kind::board_project_session_key(pid);
+                    nemesis_agent::session_home::resolve_session_home(workspace_path, &key)
+                });
+                let out_root = proj_home
+                    .clone()
+                    .map(|h| h.join("dossiers"))
+                    .unwrap_or_else(|| workspace_path.join("logs").join("dossiers"));
                 // 用量闭包：DataStore 在（gateway 常态）→ per-task 聚合；
                 // 不在 → 全部 None（usage.csv 缺行诚实，README 总量按有账计）。
                 let ds = ctx.state.data_store.clone();
@@ -1770,17 +1834,19 @@ impl ModuleHandler for BoardHandler {
                     nemesis_board::dossier::export_issue_tree(
                         &store,
                         &number,
-                        std::path::Path::new(workspace),
+                        workspace_path,
                         &out_root,
                         &usage_of,
+                        proj_home.as_deref(),
                     )?
                 } else if let Some(pid) = data.get("project_id").and_then(|v| v.as_i64()) {
                     nemesis_board::dossier::export_project(
                         &store,
                         pid,
-                        std::path::Path::new(workspace),
+                        workspace_path,
                         &out_root,
                         &usage_of,
+                        proj_home.as_deref(),
                     )?
                 } else {
                     return Err("dossier.export 需要 number（NB-N）或 project_id 之一".into());

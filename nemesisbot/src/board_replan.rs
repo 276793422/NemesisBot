@@ -290,6 +290,7 @@ fn build_replan_user_prompt(
 async fn run_replan_llm(
     agent_loop: &Arc<nemesis_agent::r#loop::AgentLoop>,
     prompt: &mut String,
+    log_session_key: Option<&str>,
 ) -> Result<nemesis_board::replan::ReplanOutput, String> {
     let system_prompt = nemesis_board::replan::replan_system_prompt();
     let mut last_err = String::new();
@@ -299,6 +300,9 @@ async fn run_replan_llm(
             no_tools: true,
             max_turns: 1,
             label: Some("board-replan"),
+            // 看板项目会话化（2026-12-01 批次 2）：重规划轮报文随项目
+            // 会话 home（物化兜底后落 home/llm/；无归属维持现状）。
+            log_session_key: log_session_key.map(str::to_string),
             ..Default::default()
         };
         let raw = match agent_loop.run_detached(prompt, opts).await {
@@ -423,7 +427,13 @@ pub(crate) async fn draft_replan_proposal(
 
     // ---- 起草 ----
     let mut prompt = build_replan_user_prompt(&root, &children, store, &trigger_note);
-    let output = run_replan_llm(&agent_loop, &mut prompt).await?;
+    // 看板项目会话化（批次 2）：重规划报文随项目会话 home。
+    let output = run_replan_llm(
+        &agent_loop,
+        &mut prompt,
+        crate::board_review::board_project_log_key(root.project_id).as_deref(),
+    )
+    .await?;
 
     // ---- 建议评论落盘（assisted/autonomous 共同面）----
     let proposal_comment = nemesis_board::replan::render_proposal_comment(

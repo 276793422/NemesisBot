@@ -405,8 +405,9 @@ pub(super) async fn review_parent_issue(
             lens_reference.as_deref(),
             // 父单收口不走跨轮缺口清账（见 prompt 构建处注释）。
             &[],
-            // B7：父单评审无执行会话归属 → `_no_session` 安全网。
-            None,
+            // 看板项目会话化（2026-12-01 批次 2）：父单收口评审报文随
+            // 项目会话 home（物化兜底后落 home/llm/）。
+            super::board_project_log_key(parent.project_id).as_deref(),
         )
         .await
         {
@@ -1252,8 +1253,9 @@ pub(super) async fn review_project_completion(
             lens_reference.as_deref(),
             // 项目收口不走跨轮缺口清账（同父单口径）。
             &[],
-            // B7：项目评审无执行会话归属 → `_no_session` 安全网。
-            None,
+            // 看板项目会话化（2026-12-01 批次 2）：项目收口评审报文随
+            // 项目会话 home（物化兜底后落 home/llm/）。
+            super::board_project_log_key(Some(project_id)).as_deref(),
         )
         .await
         {
@@ -2151,13 +2153,26 @@ fn export_project_dossier(
             }
         })
     };
-    let out_root = deps.workspace.join("logs").join("dossiers");
+    // 看板项目会话化（批次 4 归家）：项目会话 home 解析在 bot 层（§五A，
+    // 读侧零副作用），默认落点 = home/dossiers/；home 缺席（存量项目）→
+    // 旧默认 logs/dossiers + None（旧锚行为不变）。workspace 参数仍传
+    // resolve_anchor_root(deps)（双根 fallback 既有行为不动——manifest
+    // 记录/process 锚用 home，两者与档案管线 workspace 解耦）。
+    let proj_home = {
+        let key = nemesis_path::session_kind::board_project_session_key(project_id);
+        nemesis_agent::session_home::resolve_session_home(&deps.workspace, &key)
+    };
+    let out_root = proj_home
+        .clone()
+        .map(|h| h.join("dossiers"))
+        .unwrap_or_else(|| deps.workspace.join("logs").join("dossiers"));
     let outcome = nemesis_board::dossier::export_project(
         deps.store.as_ref(),
         project_id,
         resolve_anchor_root(deps),
         &out_root,
         &usage_of,
+        proj_home.as_deref(),
     )?;
     // d：自动导出凭证入交付账本（dossier 行，run_id=None 项目级）。
     crate::review_ledger::dossier_delivery(deps.cluster.task_db().as_ref(), project_id, &outcome);
@@ -2309,6 +2324,9 @@ pub(super) async fn run_project_summary(
                 no_tools: true,
                 max_turns: 1,
                 label: Some("project-summary"),
+                // 看板项目会话化（2026-12-01 批次 2）：汇总报文随项目
+                // 会话 home（物化兜底后落 home/llm/）。
+                log_session_key: super::board_project_log_key(Some(project.id)),
                 ..Default::default()
             },
         )

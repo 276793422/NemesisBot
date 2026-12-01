@@ -26,6 +26,7 @@ pub mod fingerprint;
 pub mod finish;
 pub mod git_repo;
 pub mod handoff;
+pub mod home_manifest;
 pub mod matcher;
 pub mod models;
 pub mod node_perf;
@@ -86,6 +87,13 @@ pub use git_repo::{
     ChangesetFile, ConflictFile, MergeInput, MergeOutcome, commit_blob_text, commit_changed_files,
     commit_resolution, commit_worktree, ensure_repo, export_head_tree, head_commit_hex,
     looks_binary, merge_changeset,
+};
+pub use home_manifest::{
+    DossierExportEntry as HomeDossierExportEntry, HomeManifest, HomeProjectMeta, MANIFEST_FILE,
+    MANIFEST_VERSION, OwnAssetEntry, README_FILE, ReferenceEntry as HomeReferenceEntry,
+    init_home_manifest, manifest_path as home_manifest_path, read_home_manifest,
+    readme_path as home_readme_path, reconcile_dispatch_references, record_dossier_export,
+    record_reference, render_readme,
 };
 pub use matcher::{MatchInput, PeerCandidate, RelaxDepth, pick_relaxed, rank_peers};
 pub use models::{
