@@ -64,11 +64,35 @@ pub struct QuicConfig {
 /// 解析 config.quic.json（纯函数，零副作用）。
 ///
 /// 任何解析失败（缺文件 / 坏 JSON / 缺段 / 字段类型不符）逐字段落默认。
+/// 诊断面（BUG-20261201-132 家族义务；此前双吞 `.ok()` 漏网——132 横向排查
+/// 只盖了 [`super::config::resolved_roaming`]）：缺文件 = 未配置默认态
+/// （静默合理）；文件在场但读失败 / 坏 JSON = 用户可修复错误状态 ≠ 缺席
+/// ——WARN 可见（relay_url 静默空 = 客户端静默落 n0 公共中继，必须留线索）。
+/// 行为面零变化（仍落默认）。
 pub fn resolved_quic(quic_config_path: &Path) -> QuicConfig {
-    let raw = nemesis_utils::fsutil::read_config_string(quic_config_path).ok();
+    let raw = match nemesis_utils::fsutil::read_config_string(quic_config_path) {
+        Ok(s) => Some(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            tracing::warn!(
+                "[Roaming] QUIC 配置文件读取失败，按未配置（默认）处理：{}: {e}",
+                quic_config_path.display()
+            );
+            None
+        }
+    };
     let cfg = raw
         .as_deref()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+        .and_then(|s| match serde_json::from_str::<serde_json::Value>(s) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                tracing::warn!(
+                    "[Roaming] QUIC 配置文件非合法 JSON，按未配置（默认）处理：{}: {e}",
+                    quic_config_path.display()
+                );
+                None
+            }
+        });
     parse_quic_value(cfg.as_ref())
 }
 
