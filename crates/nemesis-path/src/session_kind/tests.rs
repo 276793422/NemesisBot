@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::paths::resolve_typed_agent_home_in_workspace;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 fn seg_of(key: &str) -> Option<&'static str> {
     session_kind(key).type_segment()
