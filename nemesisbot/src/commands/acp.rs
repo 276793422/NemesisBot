@@ -1,7 +1,7 @@
 //! `nemesisbot acp` —— ACP server CLI 入口。
 //!
 //! 薄壳：校验配置存在（headless 不隐式 onboard，与 `run` 同纪律）后
-//! 整体委派 [`crate::acp::run_server`]（stdio JSON-RPC，协议与装配见
+//! 整体委派 [`crate::acp::run_server_with_io`]（stdio JSON-RPC，协议与装配见
 //! 该模块头文档）。session cwd 即编辑器项目目录 = workspace。
 
 use std::path::Path;

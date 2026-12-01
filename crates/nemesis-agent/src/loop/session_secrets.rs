@@ -57,7 +57,7 @@ pub fn session_scope_prefix(session_key: &str) -> String {
 
 /// 展开工具 args 中**声明凭据槽位内**字符串值里的 `{{vault:<alias>}}` 占位符。
 ///
-/// `slots` = 工具声明的凭据槽位键（[`crate::loop_tools::tools_trait::Tool::
+/// `slots` = 工具声明的凭据槽位键（[`crate::r#loop::tools_trait::Tool::
 /// credential_arg_keys`]）；槽位面与声明槽改写同形：顶层字符串槽 | 对象槽
 /// 叶子深度恒 1（[`super::credential_injection`] `walk_declared_slots` 契约）。
 ///

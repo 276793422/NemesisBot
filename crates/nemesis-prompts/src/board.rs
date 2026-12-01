@@ -5,7 +5,7 @@
 //! 解析；nemesisbot：评审通道装配/tier 闸/产出落盘）；本模块只存文本。
 //!
 //! 契约提醒：
-//! - planner 的 `[CHECK]`/`[TOUCH]` 锚点指令段与 nemesis-board `crate::anchor`
+//! - planner 的 `[CHECK]`/`[TOUCH]` 锚点指令段与 nemesis-board `anchor`
 //!   解析器同步演化（防误删快照见 planner/tests.rs）。
 //! - reviewer 的三态 verdict JSON 键是解析契约，不得单方面改动。
 
