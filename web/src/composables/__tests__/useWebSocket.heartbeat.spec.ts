@@ -59,7 +59,7 @@ class FakeWebSocket {
   }
 }
 
-vi.mock('../wsResponseHandler', () => ({ handleWSResponse: () => false }))
+vi.mock('../wsResponseHandler', () => ({ handleWSResponse: () => false, failAllPendingRequests: () => {} }))
 vi.mock('../useWSAPI', () => ({ initWSAPI: () => {} }))
 
 import {

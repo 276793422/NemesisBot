@@ -1,5 +1,5 @@
 import { ref, onUnmounted } from 'vue'
-import { handleWSResponse } from './wsResponseHandler'
+import { handleWSResponse, failAllPendingRequests } from './wsResponseHandler'
 import { initWSAPI } from './useWSAPI'
 import { wsUrl as buildBaseWsUrl, apiUrl } from '../lib/appBase'
 
@@ -78,6 +78,9 @@ function startHeartbeat() {
         ws = null
         stopHeartbeat()
         notifyStatus('disconnected')
+        // BUG-20261201-156：半开臂同为自动断线路径——已发出请求的响应随
+        // 半开连接丢失，清账（排队的幸免，flush 语义不变）。
+        failAllPendingRequests('connection lost: websocket disconnected', { sentOnly: true })
         try { dead.close() } catch {}
         reconnect()
         return
@@ -192,6 +195,11 @@ export function connect(
       ws = null
       stopHeartbeat()
       pendingPing = false
+      // BUG-20261201-156：断线清账（自动路径 sentOnly——排队的请求在重连
+      // flush 后仍可 resolve，不误杀）。manualClose 路径 disconnect() 已
+      // 全量清账，此处对空表 no-op；1008/4001（token 拒绝）不重连，已发
+      // 请求同样是死连接丢失，照常清账。
+      failAllPendingRequests('connection lost: websocket disconnected', { sentOnly: true })
 
       if (!manualClose) {
         notifyStatus('disconnected')
@@ -215,16 +223,20 @@ export function connect(
 
 /**
  * Send a raw WS message object. Handles queuing when disconnected.
+ * BUG-20261201-156：返回 true = 已即时发出（OPEN）；false = 已入队（断线
+ * 窗口，重连 flush 后送达）。调用方（useWSAPI）据此给 pending 打 queued
+ * 标记，断线清账时幸免。
  */
-export function sendRaw(msg: object) {
+export function sendRaw(msg: object): boolean {
   const payload = { ...msg, timestamp: new Date().toISOString() }
   const json = JSON.stringify(payload)
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(json)
-  } else {
-    messageQueue.push(json)
-    connect()
+    return true
   }
+  messageQueue.push(json)
+  connect()
+  return false
 }
 
 // Initialize useWSAPI with sendRaw (breaks circular dependency)
@@ -297,6 +309,11 @@ export function disconnect() {
   // 登录周期」的漏网面）；standalone 切索引时旧积压错位进新会话。自动重连
   // 路径不经 disconnect()，断线重连的 flush 语义不变。
   messageQueue.length = 0
+  // BUG-20261201-156：入站对称面——队列作废后，挂着的 pending 全部成孤儿
+  // （已发的响应随死连接丢失；未发的消息永不发出）。全量清账：timeoutMs=0
+  // 的请求（安装类长任务）Promise 永不 settle、组件 loading 永久挂起的
+  // 根因。全量而非 sentOnly：排队消息已随上方清队列作废，无 flush 可等。
+  failAllPendingRequests('connection lost: websocket disconnected')
   if (ws) {
     ws.close()
     ws = null
