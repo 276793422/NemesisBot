@@ -247,22 +247,26 @@ fn test_validate_rejects_padded_and_trailing_dot_roots() {
             tiangong_load: TIANGONG_LOAD_POINTER.into(),
         }],
     };
-    // 尾随空白（全平台）：code / info 双侧。
-    assert!(validate_knowledge_config(&mk("C:/code ", "C:/info")).is_err());
-    assert!(validate_knowledge_config(&mk("C:/code", "C:/info ")).is_err());
+    // 尾随空白（全平台）：code / info 双侧。夹具走 abs_root（平台中立
+    // 绝对路径，BUG-20261201-145）：硬编码 C:/ 形态在 Linux 是相对路径，
+    // 被校验器诚实拒绝，干净形态 is_ok 断言必红。
+    let clean_code = abs_root("code");
+    let clean_info = abs_root("info");
+    assert!(validate_knowledge_config(&mk(&format!("{clean_code} "), &clean_info)).is_err());
+    assert!(validate_knowledge_config(&mk(&clean_code, &format!("{clean_info} "))).is_err());
     // 前导空白同类。
-    assert!(validate_knowledge_config(&mk(" C:/code", "C:/info")).is_err());
+    assert!(validate_knowledge_config(&mk(&format!(" {clean_code}"), &clean_info)).is_err());
     // 干净形态照常通过。
-    assert!(validate_knowledge_config(&mk("C:/code", "C:/info")).is_ok());
+    assert!(validate_knowledge_config(&mk(&clean_code, &clean_info)).is_ok());
     // 尾点：仅 Windows 拒绝（Win32 路径归一剥尾点 → 字面比对永不命中）；
     // Unix 尾点是合法路径字符，必须放行。
     #[cfg(windows)]
     {
-        assert!(validate_knowledge_config(&mk("C:/code.", "C:/info")).is_err());
-        assert!(validate_knowledge_config(&mk("C:/code", "C:/info.")).is_err());
+        assert!(validate_knowledge_config(&mk(&format!("{clean_code}."), &clean_info)).is_err());
+        assert!(validate_knowledge_config(&mk(&clean_code, &format!("{clean_info}."))).is_err());
     }
     #[cfg(not(windows))]
     {
-        assert!(validate_knowledge_config(&mk("C:/code.", "C:/info")).is_ok());
+        assert!(validate_knowledge_config(&mk(&format!("{clean_code}."), &clean_info)).is_ok());
     }
 }
