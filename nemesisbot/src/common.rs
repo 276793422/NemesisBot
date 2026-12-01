@@ -493,10 +493,16 @@ pub(crate) fn parse_general_logging(config_path: &Path) -> GeneralLoggingSetting
     // File path — resolve relative paths against the workspace directory
     // (config_path's parent is the home dir; workspace is home/workspace).
     // This keeps logs in `.nemesisbot/workspace/logs/` regardless of CWD.
+    // （BUG-20261201-154）`~` 形态先经 nemesis_config::expand_tilde 展开：
+    // `log general file ~/x`（Windows cmd/PowerShell 无 shell 波浪号展开）
+    // 此前 `~` 不被识别，按相对路径落 `<home>/workspace/~/x` 字面波浪号
+    // 目录——CLI 写侧原样存 `~`、读侧只认绝对/相对两形态的契约缺口。与
+    // llm 段运行期解析（request_logger.rs resolve_log_path）同族同修。
     if let Some(fp) = logging.get("file").and_then(|v| v.as_str())
         && !fp.is_empty()
     {
-        let p = std::path::Path::new(fp);
+        let expanded = nemesis_config::expand_tilde(fp);
+        let p = expanded.as_path();
         let resolved = if p.is_absolute() {
             p.to_path_buf()
         } else {

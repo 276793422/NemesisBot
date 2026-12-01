@@ -493,6 +493,16 @@ fn resolve_log_path_relative() {
 }
 
 #[test]
+fn resolve_log_path_tilde_expands_home() {
+    // BUG-20261201-154 同族：手编 config `log_dir: "~/x"` 此前不识 `~`，
+    // 按相对路径落 `<workspace>/~/x` 字面波浪号目录。现在 `~` 家目录展开
+    // （nemesis_config::expand_tilde；期望值同源计算，不引入 dirs 直依赖）。
+    let expected = nemesis_config::expand_tilde("~").join("llm-logs");
+    let result = resolve_log_path("~/llm-logs", Path::new("/workspace"));
+    assert_eq!(result, expected);
+}
+
+#[test]
 fn log_llm_request_with_tool_calls() {
     let tmp = TempDir::new().unwrap();
     let logger = RequestLogger::new(test_config(), tmp.path());

@@ -549,8 +549,10 @@ fn cmd_general_level(cfg_path: &std::path::Path, level: &str) -> Result<()> {
     let valid_levels = ["DEBUG", "INFO", "WARN", "ERROR", "FATAL", "TRACE"];
     let upper = level.to_uppercase();
     if !valid_levels.contains(&upper.as_str()) {
-        println!("Invalid level: {}. Valid levels: {:?}", level, valid_levels);
-        return Ok(());
+        // （BUG-20261201-155）非法输入诚实失败退码 1——同文件 cmd_llm_type
+        // （bail）与 cmd_llm_config（exit(1)）两兄弟臂都是退码 1，本臂此前
+        // print+Ok(()) 退码 0：自动化按退码判成败时非法输入被当成功。
+        anyhow::bail!("Invalid level: {}. Valid levels: {:?}", level, valid_levels);
     }
     let mut logging = read_logging_config(cfg_path)?;
     if let Some(general) = logging.get_mut("general").and_then(|v| v.as_object_mut()) {
