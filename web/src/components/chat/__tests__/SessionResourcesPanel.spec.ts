@@ -118,7 +118,7 @@ function resourcesPayload(revision: number): any {
       context: { label: '上下文', order: 120, transient: false, status: 'unavailable', reason: '上下文快照不可用' },
       usage: { label: '用量', order: 130, transient: false, status: 'ok', total: 1, summary: { requests: 3, input_tokens: 100, output_tokens: 50, total_cost_usd: 0.02 } },
       session_allow: { label: '全部放行', order: 140, transient: false, status: 'ok', total: 1, summary: { enabled: true, since: null, auto_approved: 3 } },
-      identity: { label: '会话信息', order: 200, transient: false, status: 'ok', total: 1, summary: { title: '修 bug 会话', project_path: 'C:/proj/a' } },
+      identity: { label: '会话信息', order: 200, transient: false, status: 'ok', total: 1, summary: { title: '修 bug 会话', project_path: 'C:/proj/a', home: 'C:/ws/agents/chat/h1', home_exists: true } },
     },
   }
 }
@@ -161,12 +161,58 @@ afterEach(() => {
 })
 
 describe('渲染分区', () => {
-  it('identity 头部：标题 + 项目 + 工作目录（system.status）', async () => {
+  it('identity 头部：标题 + 项目 + 会话目录（identity.summary.home，非 system.status 全局 workspace）', async () => {
     const w = await mountPanel('s1')
     expect(w.find('.srp-title').text()).toBe('修 bug 会话')
     expect(w.text()).toContain('C:/proj/a')
-    expect(w.text()).toContain('C:/ws')
+    // 目录行 = 会话自身 home（identity summary.home）；system.status 的
+    // 全局 workspace 不再驱动该行（home 路径含 C:/ws 前缀，负向断言用
+    // 行作用域：旧行为下该行只会是 'C:/ws'，不含 agents 段）。
+    expect(w.text()).toContain('C:/ws/agents/chat/h1')
+    const homeRow = w.find('[data-test="srp-open-session-home"]')
+    expect(homeRow.exists()).toBe(true)
+    expect(homeRow.text()).toContain('agents/chat/h1')
+    // fetchWorkdir 仍在（知识库 code_root 下拉候选消费），但不再驱动头部行。
     expect(requestMock).toHaveBeenCalledWith('system', 'status')
+    w.unmount()
+  })
+
+  it('会话未绑定 home（旧版平面会话）→ 置灰自解释提示行', async () => {
+    const p = resourcesPayload(1)
+    delete p.categories.identity.summary.home
+    delete p.categories.identity.summary.home_exists
+    const w = await mountPanel('s1', p)
+    // 旧形态提示行：不可点（无目录可开）、带解释 title，替代静默隐藏。
+    const flatRow = w.find('[data-test="srp-session-home-flat"]')
+    expect(flatRow.exists()).toBe(true)
+    expect(flatRow.text()).toContain('旧形态会话')
+    expect(flatRow.attributes('title')).toContain('没有独立的会话目录')
+    expect(flatRow.classes()).toContain('srp-sub-dim')
+    // 可点目录行不存在；项目行不受影响。
+    expect(w.find('[data-test="srp-open-session-home"]').exists()).toBe(false)
+    expect(w.text()).toContain('C:/proj/a')
+    w.unmount()
+  })
+
+  it('identity Empty（meta 全缺）→ 目录行与提示行都不显示', async () => {
+    const p = resourcesPayload(1)
+    p.categories.identity = { label: '会话信息', order: 200, transient: false, status: 'empty', total: 0 }
+    const w = await mountPanel('s1', p)
+    expect(w.find('[data-test="srp-open-session-home"]').exists()).toBe(false)
+    expect(w.find('[data-test="srp-session-home-flat"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('home 尚未物化（home_exists=false）→ title 注记，不拦点击', async () => {
+    const p = resourcesPayload(1)
+    p.categories.identity.summary.home_exists = false
+    const w = await mountPanel('s1', p)
+    const title = w.find('[data-test="srp-open-session-home"]').attributes('title')
+    expect(title).toContain('尚未生成')
+    await w.find('[data-test="srp-open-session-home"]').trigger('click')
+    await flushPromises()
+    const call = requestMock.mock.calls.find((c: any[]) => c[0] === 'fs' && c[1] === 'open')
+    expect(call).toEqual(['fs', 'open', { path: 'C:/ws/agents/chat/h1' }])
     w.unmount()
   })
 
@@ -244,7 +290,7 @@ describe('渲染分区', () => {
       && !c.text().includes('前往'))
     const titles = cards.map(c => c.find('.srp-card-title').text())
     // ok 类目 order：durable_loops(80) < file_changes(100) < usage(130) < session_allow(140)
-    // 知识库静态卡（天工系统 v1）固定在卡流尾部。
+    // 知识库伪卡：本夹具无检查点卡 → 尾部兜底（有检查点时紧随其后，见下方位置锁定测试）。
     expect(titles).toEqual(['常驻目标', '文件变更', '用量', '全部放行', '知识库'])
     expect(w.text()).toContain('a.rs')
     expect(w.text()).toContain('$0.0200')
@@ -867,11 +913,11 @@ describe('头部路径行点击打开目录（2026-11-25）', () => {
     w.unmount()
   })
 
-  it('目录行点击 → fs.open {path: 工作区路径}', async () => {
+  it('目录行点击 → fs.open {path: 会话自身 home}', async () => {
     const w = await mountPanel('s1')
-    await w.find('[data-test="srp-open-workdir"]').trigger('click')
+    await w.find('[data-test="srp-open-session-home"]').trigger('click')
     await flushPromises()
-    expect(fsOpenCall()).toEqual(['fs', 'open', { path: 'C:/ws' }])
+    expect(fsOpenCall()).toEqual(['fs', 'open', { path: 'C:/ws/agents/chat/h1' }])
     w.unmount()
   })
 
@@ -882,7 +928,7 @@ describe('头部路径行点击打开目录（2026-11-25）', () => {
       if (mod === 'fs' && cmd === 'open') throw new Error('path 越出 workspace')
       return {}
     })
-    await w.find('[data-test="srp-open-workdir"]').trigger('click')
+    await w.find('[data-test="srp-open-session-home"]').trigger('click')
     await flushPromises()
     expect(toastMocks.error).toHaveBeenCalledWith('打开失败：path 越出 workspace')
     expect(toastMocks.success).not.toHaveBeenCalled()
@@ -1038,7 +1084,8 @@ describe('附加放行目录显示（2026-11-25：注册表 extra_dirs 投影）
 
 // ---------------------------------------------------------------------------
 // 知识库（天工系统 v1，2026-11-26）：knowledge.get/set 前端面。
-// - 卡片三分支：项目会话注记 / 正常态（开关徽标+设置入口）/ 后端缺席暂不可用；
+// - 卡片两分支：正常态（开关徽标+设置入口；项目会话 2026-12-01 项目臂同面，
+//   镜像记录缺位=后端诚实报错→暂不可用卡）/ 后端缺席暂不可用；
 // - 设置窗：关窗校验（开关开无有效配对 → 阻止退出）+ 保存走 knowledge.set
 //   + saved 后原位重拉。
 // ---------------------------------------------------------------------------
@@ -1153,13 +1200,32 @@ describe('知识库（天工系统 v1）', () => {
     w.unmount()
   })
 
-  it('项目会话（注册表解析命中）→ 注记不发请求', async () => {
+  it('项目会话（2026-12-01 项目臂）：与主会话同面，knowledge.get 照发 + 正常态卡片', async () => {
     const store = useSessionStore()
     store.sessions = [{ id: 's1', channel: 'web', startTime: 't', lastTime: 't', messageCount: 0, firstMessage: '', model: 'm', projectId: 'p1' }]
     store.projects = [{ id: 'p1', name: '演示项目', path: 'C:/proj/a', created_at: '', running: false }]
-    const w = await mountPanel('s1', resourcesPayload(1))
-    expect(w.text()).toContain('项目会话暂不支持知识库配置')
-    expect(requestMock.mock.calls.some((c: any[]) => c[0] === 'knowledge')).toBe(false)
+    const w = await mountPanel('s1', resourcesPayload(1), mockKnowledge(kbConfig(true, [
+      { code_root: 'C:/proj/a', info_root: 'C:/kb/a' },
+    ])))
+    expect(requestMock.mock.calls.some((c: any[]) => c[0] === 'knowledge' && c[1] === 'get')).toBe(true)
+    const card = w.find('[data-test="srp-knowledge-card"]')
+    expect(card.exists()).toBe(true)
+    expect(card.find('.srp-badge').text()).toBe('开 · 1 配对')
+    w.unmount()
+  })
+
+  it('位置契约（文档口径 v1 M4「检查点卡下方」）：检查点在场 → 知识库紧随其后', async () => {
+    const p = resourcesPayload(1)
+    p.categories.checkpoint = { label: '检查点', order: 110, transient: false, status: 'ok', total: 0, summary: {} }
+    const w = await mountPanel('s1', p, mockKnowledge(kbConfig(false)))
+    const cards = w.findAll('.srp-card').filter(c =>
+      !c.classes().includes('srp-tools')
+      && !c.classes().includes('srp-exec')
+      && !c.classes().includes('srp-pending')
+      && !c.text().includes('前往'))
+    const titles = cards.map(c => c.find('.srp-card-title').text())
+    // order：durable_loops(80) < file_changes(100) < 检查点(110) < 知识库(插队) < usage(130) < session_allow(140)
+    expect(titles).toEqual(['常驻目标', '文件变更', '检查点', '知识库', '用量', '全部放行'])
     w.unmount()
   })
 })

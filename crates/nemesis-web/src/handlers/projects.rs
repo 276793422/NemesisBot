@@ -100,6 +100,15 @@ pub trait ProjectsBridge: Send + Sync {
     /// （绝不把能用的 loop 换成 NullProvider）。default no-op——bridge 侧
     /// 测试假件零改动。
     fn reload_provider_all(&self) {}
+    /// 项目镜像 home 域知识库配置路径（知识库项目臂 2026-12-01，
+    /// `knowledge.get/set` 项目臂消费）。实现方查镜像记录（kind=project +
+    /// project_id 匹配）取 home_path → home 域构建器派生（与装配侧
+    /// `AgentLoopSpec::from_project` 同源同点）。None = 镜像记录缺位 /
+    /// home 缺席（调用方诚实报错，不静默落主槽——写错配置文件比报错
+    /// 更糟）。default None——bridge 侧测试假件零改动。
+    fn knowledge_config_path(&self, _project_id: &str) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 /// 进程级 bridge 槽。**设计偏差说明**（vs impl plan 原文「OnceLock」）：

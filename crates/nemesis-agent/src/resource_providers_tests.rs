@@ -339,6 +339,72 @@ fn identity_reads_meta_and_absent_is_empty() {
     assert_eq!(view.status, CategoryStatus::Empty);
 }
 
+// 会话 home 投影（2026-12-01）：资源窗头部「目录」行改会话作用域的数据源
+// ——此前前端取 system.status 的全局 workspace（不是会话作用域）。
+#[test]
+fn identity_summary_includes_session_home() {
+    let key = format!("agent:main:session:{}", unique_sid("ident-home"));
+    let ws = tempfile::tempdir().unwrap();
+    let workspace = ws.path().to_path_buf();
+    // 绑定 home（assign 即物化目录——session_home/tests.rs 同款夹具）。
+    let id = crate::session_home::assign_session_home(&workspace, &key).expect("assign");
+    crate::chat_log::write_session_meta(&key, "盘点测试会话");
+    let view = IdentityProvider.collect(&ctx_for(&workspace, &key, "ident-home"));
+    assert_eq!(view.status, CategoryStatus::Ok);
+    let home = view.summary["home"].as_str().expect("home 字段在场");
+    assert_eq!(
+        Path::new(home),
+        workspace.join("agents").join(&id).join("home"),
+        "home = 会话自身资产区（非全局 workspace 根）"
+    );
+    assert_eq!(
+        view.summary["home_exists"],
+        json!(true),
+        "assign 即物化 → 目录在盘"
+    );
+    // 既有投影不回归：home 加入不得挤掉标题。
+    assert_eq!(view.summary["title"], json!("盘点测试会话"));
+}
+
+#[test]
+fn identity_summary_home_null_for_meta_without_anchor() {
+    let key = format!("agent:main:session:{}", unique_sid("ident-noanchor"));
+    let ws = tempfile::tempdir().unwrap();
+    // meta 在（标题 + 项目绑定）但无 home 锚：status ok，home = null / false
+    //（前端渲染置灰自解释提示行「旧形态会话，无独立目录」，非静默隐藏）。
+    crate::chat_log::write_session_meta(&key, "无锚会话");
+    crate::chat_log::write_session_project(&key, "p-na", "/tmp/proj-na");
+    let view = IdentityProvider.collect(&ctx_for(ws.path(), &key, "ident-noanchor"));
+    assert_eq!(view.status, CategoryStatus::Ok);
+    assert!(view.summary["home"].is_null(), "未绑定 = home null");
+    assert_eq!(view.summary["home_exists"], json!(false));
+    assert_eq!(view.summary["project_id"], json!("p-na"));
+}
+
+// home 显示串分隔符归一（2026-12-01）：workspace 根来自正斜杠 env
+//（如 NEMESISBOT_HOME=C:/...）时 std join 拼出混合分隔符——序列化点走
+// normalize_lexical 统一到平台原生形态。判定特征只有 Windows 可观察
+//（Linux 正斜杠即原生，归一恒恒等），按仓库约定挂 #[cfg(windows)]。
+#[cfg(windows)]
+#[test]
+fn identity_summary_home_display_normalizes_separators() {
+    let key = format!("agent:main:session:{}", unique_sid("ident-sep"));
+    let ws = tempfile::tempdir().unwrap();
+    // 同一真实目录的正斜杠串形态（组件等价，is_dir/assign 均可解析）。
+    let root = std::path::PathBuf::from(ws.path().to_string_lossy().replace('\\', "/"));
+    assert!(
+        root.to_string_lossy().contains('/'),
+        "夹具前提：根串含正斜杠"
+    );
+    let id = crate::session_home::assign_session_home(&root, &key).expect("assign");
+    let view = IdentityProvider.collect(&ctx_for(&root, &key, "ident-sep"));
+    assert_eq!(view.status, CategoryStatus::Ok);
+    let home = view.summary["home"].as_str().expect("home 字段在场");
+    assert!(!home.contains('/'), "归一后不得残留正斜杠: {home}");
+    let expected = root.join("agents").join(&id).join("home");
+    assert_eq!(Path::new(home), expected, "归一只改分隔符不改语义");
+}
+
 // ---------------------------------------------------------------------------
 // HooksSession / HooksGlobal（钩子双口径）
 // ---------------------------------------------------------------------------

@@ -244,6 +244,13 @@ impl GlobalResourceProvider for IdentityProvider {
         let Some(m) = crate::chat_log::read_session_meta_full(ctx.session_key) else {
             return CategoryView::empty();
         };
+        // 会话自身 home（v3 typed 实体树，2026-12-01）：Dashboard 资源窗头部
+        // 「目录」行的数据源。此前前端取 system.status 的全局 workspace——
+        // 那不是会话作用域（所有会话恒显示主 workspace 根）。读侧零副作用
+        //（resolve 不物化目录）；未绑定 / legacy 会话 = null（前端渲染置灰
+        // 自解释提示行「旧形态会话，无独立目录」，非静默隐藏）。
+        // home_exists 供「尚未生成」诚实注记（惰性物化面：绑定 ≠ 目录在盘）。
+        let home = crate::session_home::resolve_session_home(ctx.workspace_root, ctx.session_key);
         CategoryView::ok(
             1,
             json!({
@@ -256,6 +263,15 @@ impl GlobalResourceProvider for IdentityProvider {
                 "fork_reason": m.fork_reason,
                 "undelivered": m.undelivered,
                 "has_branch_summary": m.branch_summary.is_some(),
+                // 显示串归一：workspace 根可能来自正斜杠 env（如
+                // NEMESISBOT_HOME=C:/...），std join 拼出混合分隔符——
+                // 词法重建统一到平台原生形态，只伤观感不伤语义。
+                "home": home
+                    .as_ref()
+                    .map(|p| {
+                        nemesis_path::normalize_lexical(p).to_string_lossy().into_owned()
+                    }),
+                "home_exists": home.as_ref().map(|p| p.is_dir()).unwrap_or(false),
             }),
         )
     }

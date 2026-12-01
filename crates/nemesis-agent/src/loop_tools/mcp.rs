@@ -370,6 +370,7 @@ pub fn cli_detail(command: &str) -> Result<String, String> {
             --force                跳过确认
   default   显示当前默认模型
   set-tier <name> <tier>    设能力档位（auto/mini/normal/big，覆盖自动检测）
+  set-vision <name> <auto|yes|no>  per-model vision 钉死键（auto 清除回解析链）
   set-size <name> <量>      设参数量（如 30B，辅助 auto 检测）
   set-real-name <name> <名> 设真实模型名（opaque 别名辅助检测）
   set-stream <name> <auto|yes|no>  per-model 流式开关

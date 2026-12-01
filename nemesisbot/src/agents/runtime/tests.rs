@@ -243,7 +243,8 @@ fn base_executor_env_knowledge_wiring() {
 
 /// 常驻执行体知识库形态判别（`knowledge_executor_env_parts` 三臂）：
 /// main（exec_root=workspace）→ workspace 级配置；selfbuilt（exec_root=
-/// agent home）→ agent 级配置；project（项目目录，两者皆非）→ None。
+/// agent home）→ agent 级配置；project（项目目录，2026-12-01 项目臂）→
+/// agent 级配置同款路径（镜像 home 域，agent_id=镜像 UUID）。
 #[test]
 fn knowledge_executor_env_parts_form_discrimination() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -269,14 +270,52 @@ fn knowledge_executor_env_parts_form_discrimination() {
         "selfbuilt 形态 → agent 级知识库配置"
     );
 
-    // project 臂：项目目录（既非 workspace 也非 agent home）→ None。
+    // project 臂（2026-12-01 项目臂）：exec_root=项目目录，agent_id=镜像
+    // UUID → 配置落镜像 home 域（与装配侧 spec.agent_home / WSAPI bridge
+    // 同源同点）。
+    let mirror_id = "kbmirroruuid01";
     let project_dir = tmp.path().join("my-project");
-    let (path, roots) = super::knowledge_executor_env_parts(&ws, &project_dir, agent_id);
-    assert!(
-        path.is_none(),
-        "project 形态 → None（v1 项目会话不装知识库）"
+    let (path, roots) = super::knowledge_executor_env_parts(&ws, &project_dir, mirror_id);
+    assert_eq!(
+        path.as_ref(),
+        Some(&nemesis_path::resolve_agent_knowledge_config_path_in_workspace(&ws, mirror_id)),
+        "project 形态 → 镜像 home 域 agent 级配置"
     );
-    assert!(roots.is_empty(), "None 形态 → 双根空集");
+    // 配置缺席 = 关闭态（fail-closed），双根空集。
+    assert!(roots.is_empty(), "配置缺席 → 围栏双根空集");
+
+    // 配置在场正例：镜像 home 落 enabled 配对 → 随行双根 = code_root +
+    // info_root（enabled=false 同路径仍零放行，fail-closed 同源）。
+    let kb_config_path =
+        nemesis_path::resolve_agent_knowledge_config_path_in_workspace(&ws, mirror_id);
+    let code_root = project_dir.join("src");
+    let info_root = kb_config_path
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("kb-info");
+    nemesis_config::knowledge::save_knowledge_config(
+        &kb_config_path,
+        &nemesis_config::knowledge::KnowledgeConfig {
+            enabled: true,
+            pairs: vec![nemesis_config::knowledge::KnowledgePair {
+                code_root: code_root.to_string_lossy().to_string(),
+                info_root: info_root.to_string_lossy().to_string(),
+                tiangong_load: nemesis_config::knowledge::TIANGONG_LOAD_POINTER.to_string(),
+            }],
+        },
+    )
+    .expect("save mirror knowledge config");
+    let (path, roots) = super::knowledge_executor_env_parts(&ws, &project_dir, mirror_id);
+    assert_eq!(
+        path.as_ref(),
+        Some(&kb_config_path),
+        "配置在场 → 同一 config 路径透传子进程"
+    );
+    let mut want = vec![code_root, info_root];
+    want.sort();
+    assert_eq!(roots, want, "enabled 配对 → 随行双根排序去重");
 }
 
 /// （PLAN Linux 项）：persistent stdio 臂的 标记开关取自 config

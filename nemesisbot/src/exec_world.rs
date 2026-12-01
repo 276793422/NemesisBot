@@ -199,7 +199,8 @@ impl ExecutorIsolationPolicy {
 /// `NEMESISBOT_EXECUTOR_KNOWLEDGE_CONFIG` 透传，子进程侧四文件工具的
 /// 项目视角路径重定向真实发生（此前只透传围栏根、重定向缺席：LLM 发
 /// 项目视角路径、围栏放行、工具按字面路径 File not found）。`None` =
-/// 项目 loop/集群 worker 臂（v1 不装知识库）= 双根空集 + env 缺席。
+/// 集群 worker 臂（v1 不装知识库）= 双根空集 + env 缺席；项目 loop
+/// 2026-12-01 项目臂起同 selfbuilt 传镜像 home 句柄，不再是 None 臂。
 #[cfg_attr(not(feature = "sandbox"), allow(unused_variables))]
 pub fn build_executor_channel_with_extra_roots(
     home: &Path,

@@ -765,13 +765,36 @@ impl AgentLoop {
             // None）。与现有注入链并列小段——现有链零改动。每 build 从盘
             // 重渲（KnowledgeHandle mtime 缓存），knowledge.set 写盘后下
             // 一轮即生效。
+            // 信任档三分（v1 备案②落地，知识库项目臂 D1 2026-12-01）：
+            // TIANGONG.md 是项目域外部内容——声明段与指令链/惰性发现
+            // 同款三分闸（isolated 整段跳过 / annotate 前置同款横幅 /
+            // trusted verbatim）。主对话与 selfbuilt 恒 Trusted = 行为
+            // 零变化；项目会话 per-project 信任档经 projects.trust 热更
+            // 新即时生效（同上方指令链——区块逐 build 重渲染，无残留）。
+            // 闸只裁上下文声明面：四工具路径重定向是程序行为不进上下文
+            // （配置的读写一致性机制，非内容注入），不受信任档影响。
             if let Some(section) = self
                 .knowledge_section_source
                 .read()
                 .as_ref()
                 .and_then(|source| source())
             {
-                sections.push(section);
+                let trust = *self.instruction_trust.read();
+                if trust != crate::workspace_instructions::InstructionTrust::Isolated {
+                    let section =
+                        if trust == crate::workspace_instructions::InstructionTrust::Annotate {
+                            format!(
+                                "{}
+
+{}",
+                                crate::workspace_instructions::UNTRUSTED_INSTRUCTIONS_BANNER,
+                                section
+                            )
+                        } else {
+                            section
+                        };
+                    sections.push(section);
+                }
             }
             // (devtool-upgrade): lazily discovered sub-directory
             // instructions — one-shot section drained from the instance

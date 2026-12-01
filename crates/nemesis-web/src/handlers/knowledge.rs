@@ -9,8 +9,11 @@
 //! 不需要 loop Arc——只定位 config 路径）：
 //! - 主 loop：`<workspace>/config/config.knowledge.json`
 //! - selfbuilt agent（session_key 形如 `agents:{id}:session:{sid}`）：
-//!   `<workspace>/agents/{id}/home/config/config.knowledge.json`（正规落点）
-//! - 项目会话：v1 不支持（诚实报错；BUG 在案）
+//!   `<workspace>/agents/agent/{id}/home/config/config.knowledge.json`
+//! - 项目会话（2026-12-01 项目臂接线）：项目镜像 home 域同款路径
+//!   （bridge 查镜像记录 home_path → home 域构建器；与装配侧 from_project
+//!   同源同点）。镜像记录缺位/home 缺席 = 诚实报错（不静默落主槽——
+//!   写错配置文件比报错更糟）。
 //!
 //! 写盘即热生效（`KnowledgeHandle` mtime 缓存——下一次工具调用 / 下一轮
 //! build_messages 自动重读，无需重启）。围栏放行根（boundary.extra_roots）
@@ -23,8 +26,8 @@ use std::path::PathBuf;
 /// 单一裁决：session_id 归属 + 对应 config 路径。三分与
 /// `resolve_session_loop` 同款顺序（agents 在先——纯字符串解析键空间不
 /// 相交；projects bridge 次之；主槽兜底）。返回 (scope 标签, config 路径)，
-/// scope ∈ {"main","agent"}——项目归属在函数内诚实报错，不产生 scope。
-/// workspace 缺失 = headless 早期/测试形态，诚实报错。
+/// scope ∈ {"main","agent","project"}——项目臂镜像记录缺位在函数内诚实
+/// 报错，不产生 scope。workspace 缺失 = headless 早期/测试形态，诚实报错。
 fn resolve_scope(
     ctx: &RequestContext,
     session_id: Option<&str>,
@@ -36,6 +39,21 @@ fn resolve_scope(
         .ok_or("workspace not available")?;
     let ws = std::path::Path::new(workspace);
 
+    // 会话键归一化（chat.rs / sessions.rs 同款变换）：线上契约 session_id =
+    // 裸 sid（sessions.list 投影剥前缀后回传的形态），而 owner_of /
+    // agent_owner_of 的语义键是完整 key 形态——裸 id 两级查找全 miss 会错落
+    // 主槽（2026-12-01 UAT 部署实测抓到）。裸 sid（不含 ':'）拼主域前缀
+    // `agent:main:session:{sanitize}`；已带 ':' 的入参（`agents:{id}:session:{sid}`
+    // 全形 / 手工传完整 key）原样透传——两类真实形态都可达正确臂。
+    let normalized = session_id.filter(|sid| !sid.contains(':')).map(|sid| {
+        format!(
+            "{}{}",
+            nemesis_agent::cc_hooks::WEB_SESSION_KEY_PREFIX,
+            nemesis_agent::session::SessionStore::sanitize_session_id(sid)
+        )
+    });
+    let session_id = session_id.map(|sid| normalized.as_deref().unwrap_or(sid));
+
     // 1. selfbuilt agent 臂（agents::agent_owner_of 纯字符串解析）。
     if let Some(sid) = session_id
         && let Some(agent_id) = crate::handlers::agents::agent_owner_of(sid)
@@ -44,13 +62,17 @@ fn resolve_scope(
         return Ok(("agent", path));
     }
 
-    // 2. 项目会话臂：归属命中 = v1 不支持（诚实报错，不静默落主槽——
-    //    写错配置文件比报错更糟）。
+    // 2. 项目会话臂（2026-12-01 项目臂接线）：归属命中 → 项目镜像 home
+    //    域配置（scope="project"）。镜像记录缺位 / home 缺席 = 诚实报错
+    //    （不静默落主槽——写错配置文件比报错更糟）。
     if let Some(sid) = session_id
         && let Some(bridge) = crate::handlers::projects::projects_bridge()
-        && bridge.owner_of(sid).is_some()
+        && let Some(project_id) = bridge.owner_of(sid)
     {
-        return Err("项目会话暂不支持知识库配置（v1 覆盖面 = 主对话与自建 agent）".to_string());
+        let path = bridge.knowledge_config_path(&project_id).ok_or_else(|| {
+            format!("项目会话镜像记录缺位，知识库配置不可定位（project_id={project_id}）")
+        })?;
+        return Ok(("project", path));
     }
 
     // 3. 主 loop 臂。
