@@ -38,8 +38,14 @@ impl AuthStore {
     /// remove 侧更糟 = **登出僵尸**（内存已清视为已登出，盘上 token 残留，
     /// 重启 load 复活已登出的凭据）。回滚选不可能失败的操作（纯内存
     /// 快照恢复），BUG-041 教训原文。
+    ///
+    /// BUG-20261201-135：写前盘上真相重同步（[`Self::resync_from_disk_locked`]）——
+    /// 内存快照可能因跨进程写入漂移（`auth login` 的 OAuth 交互窗口可达
+    /// 分钟级），窗口内另一终端落盘的凭据会被本进程陈旧快照的 persist
+    /// 无声覆盖。
     pub fn save(&self, provider: &str, cred: AuthCredential) -> Result<(), String> {
         let mut creds = self.creds.write().unwrap();
+        self.resync_from_disk_locked(&mut creds);
         let prev = creds.insert(provider.to_string(), cred);
         if let Err(e) = self.persist_guarded(&creds) {
             match prev {
@@ -61,8 +67,12 @@ impl AuthStore {
     }
 
     /// Remove a credential.（失败回滚同 [`Self::save`]，登出僵尸面。）
+    ///
+    /// BUG-20261201-135：写前盘上真相重同步同 [`Self::save`]——窗口内
+    /// 外部落盘的其余凭据不得被本进程陈旧快照的 persist 抹掉。
     pub fn remove(&self, provider: &str) -> Result<(), String> {
         let mut creds = self.creds.write().unwrap();
+        self.resync_from_disk_locked(&mut creds);
         let prev = creds.remove(provider);
         if let Err(e) = self.persist_guarded(&creds) {
             if let Some(old) = prev {
@@ -111,6 +121,49 @@ impl AuthStore {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// 盘上真相重同步（BUG-20261201-135；写路径 save/remove 在写锁内
+    /// 调用）：内存快照可能因**跨进程**写入漂移——`auth login` 的 OAuth
+    /// 交互窗口可达分钟级（browser 5 分钟 / device 15 分钟 deadline），
+    /// 期间另一终端登录（如 paste-token）落盘的凭据，会被本进程构造期
+    /// 快照的 persist 无声覆盖（凭据丢失，与 BUG-20261114-058 /
+    /// BUG-20261123-029 防的「内存与盘上真相分叉」同族，只是分叉源是
+    /// 外部进程而非本进程失败）。
+    ///
+    /// 磁盘可读 → 以盘上为准**整体替换**内存：本进程每个变更 op 都立即
+    /// persist，盘上内容 = 内存自身的最后状态，替换对本进程是 no-op；
+    /// 漂移只来自外部写入，替换即纠正。**替换而非合并**——合并会让外部
+    /// 已 remove 的条目被本进程陈旧内存复活（登出僵尸的文件形态，
+    /// BUG-20261123-029 同族）。文件不存在 → 视为空（与 [`Self::load`]
+    /// 语义一致：delete_all 后本进程的写不复活已清空凭据）。读/解析
+    /// 失败 → 保持现状 + warn（构造期 loud 行为同向：不能纠正就留痕，
+    /// 不放大失败面——损坏文件下的 save 覆盖语义维持 BUG-039 拍板不变）。
+    fn resync_from_disk_locked(&self, creds: &mut HashMap<String, AuthCredential>) {
+        let path = Path::new(&self.path);
+        if !path.exists() {
+            creds.clear();
+            return;
+        }
+        let data = match std::fs::read_to_string(path) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "[AuthStore] 写前盘上真相重同步读取失败，按内存快照继续"
+                );
+                return;
+            }
+        };
+        match serde_json::from_str(&data) {
+            Ok(fresh) => *creds = fresh,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "[AuthStore] 写前盘上真相重同步解析失败，按内存快照继续"
+                );
+            }
+        }
     }
 
     fn load(&self) -> Result<(), String> {
