@@ -569,9 +569,9 @@ pub fn dispatch_issue_core(
     //    inflight，后续派发全部静默 deferred）。Some(generation) = 占用
     //    成功，代际号随下行 payload 带给 worker、写回时
     //    原样回声（写回闸据此拒绝旧代迟到回调覆盖新一代派发）。
-    let dispatch_generation = match store.try_claim_dispatch(&task_id, issue.id, &target, actor)? {
-        Some(generation) => generation,
-        None => {
+    let dispatch_generation = match store.try_claim_dispatch(&task_id, issue.id, &target, actor) {
+        Ok(Some(generation)) => generation,
+        Ok(None) => {
             // 并发竞态取消远端 task（B1.6 接缝化：清理走 backend.cancel，
             // 不再穿透 trait 直达 cluster；bool = 是否真叫停在途任务，
             // 原样不消费）。
@@ -583,6 +583,19 @@ pub fn dispatch_issue_core(
                 Some("并发派发竞态：该 issue 已有进行中的派发"),
             );
             return Err("该 issue 已有进行中的派发（并发派发竞态，本次派发已取消）".to_string());
+        }
+        Err(e) => {
+            // claim Err（DB 错误）：task 已铸（begin）+ 账本已开账——与
+            // Ok(None) 竞态臂同等收口（cancel + settle），不留幽灵 task
+            // 与永久 open run（BUG-20261202-008；此前 `?` 直接上抛，
+            // 集群 task 在 TaskManager 挂死、账本 run 永不收口）。
+            let _ = backend.cancel(&task_id, "claim 登记失败（DB 错误），派发中止");
+            nemesis_taskstore::ledger::settle_run(
+                &nemesis_taskstore::ledger::board_dispatch_run_id(&task_id),
+                "cancelled",
+                Some(&format!("claim 登记失败：{e}")),
+            );
+            return Err(e);
         }
     };
 
@@ -680,10 +693,27 @@ pub fn dispatch_issue_core(
     // 派发成功 = 单据回到执行轨道（恢复动作之一）：归档停车档案
     // （重派场景的旧「待决策」徽标随之熄灭）。
     archive_handoff_best_effort(&issue.number);
+    // 派发已落定（submit Ok + 里程碑已写）——视图组装是显示层事实，失败
+    // 降级最小视图不回滚调用结果：`?` 上抛会让调用方误判派发失败（web
+    // 手动派发报错、sweep/评审链空转计数），实际任务已派出
+    //（BUG-20261202-009；与上方 assign_issue WARN 不阻断同原则）。
+    let issue_view = issue_to_view(store, &issue).unwrap_or_else(|e| {
+        tracing::warn!(
+            "[Board] issue #{} 派发成功但视图组装失败（降级最小视图）：{e}",
+            issue.number
+        );
+        serde_json::json!({
+            "id": issue.id,
+            "number": issue.number,
+            "status": issue.status.as_str(),
+            "title": issue.title,
+            "view_degraded": true,
+        })
+    });
     Ok(serde_json::json!({
         "dispatched": true,
         "task_id": task_id,
-        "issue": issue_to_view(store, &issue)?,
+        "issue": issue_view,
     }))
 }
 
@@ -773,15 +803,26 @@ pub fn dispatch_issue_local(
     //    远端签名升级：bool → Option<i64>（代际号）；None = 已被占用
     //    → 竞态取消；Some(generation) 随执行器请求下行、写回时原样
     //    回声（写回闸拒绝旧代迟到回调——本地形态同一语义）。
-    let dispatch_generation = match store.try_claim_dispatch(&task_id, issue.id, target, actor)? {
-        Some(generation) => generation,
-        None => {
+    let dispatch_generation = match store.try_claim_dispatch(&task_id, issue.id, target, actor) {
+        Ok(Some(generation)) => generation,
+        Ok(None) => {
             nemesis_taskstore::ledger::settle_run(
                 &nemesis_taskstore::ledger::board_dispatch_run_id(&task_id),
                 "cancelled",
                 Some("并发派发竞态：该 issue 已有进行中的派发"),
             );
             return Err("该 issue 已有进行中的派发（并发派发竞态，本次派发已取消）".to_string());
+        }
+        Err(e) => {
+            // claim Err（DB 错误）：账本已开账——收口 settle（本地 task
+            // 纯铸造、未提交无叫停对象，镜像 Ok(None) 竞态臂无 cancel；
+            // BUG-20261202-008）。
+            nemesis_taskstore::ledger::settle_run(
+                &nemesis_taskstore::ledger::board_dispatch_run_id(&task_id),
+                "cancelled",
+                Some(&format!("claim 登记失败：{e}")),
+            );
+            return Err(e);
         }
     };
 
@@ -855,10 +896,24 @@ pub fn dispatch_issue_local(
         "[Board] 本地派发落定：issue #{} → {target}（task {task_id}）",
         issue.number
     );
+    // 视图组装降级（镜像 core；BUG-20261202-009）。
+    let issue_view = issue_to_view(store, &issue).unwrap_or_else(|e| {
+        tracing::warn!(
+            "[Board] issue #{} 本地派发成功但视图组装失败（降级最小视图）：{e}",
+            issue.number
+        );
+        serde_json::json!({
+            "id": issue.id,
+            "number": issue.number,
+            "status": issue.status.as_str(),
+            "title": issue.title,
+            "view_degraded": true,
+        })
+    });
     Ok(serde_json::json!({
         "dispatched": true,
         "task_id": task_id,
-        "issue": issue_to_view(store, &issue)?,
+        "issue": issue_view,
     }))
 }
 
@@ -1450,15 +1505,27 @@ pub fn sweep_parked_dispatches_core(
                             // B1.4 ③：能力位走 backend 问询（本节点谓词已
                             // 收编进集群 backend 的 supports_file_anchor）。
                             let retry_backend = backend_of(&target);
+                            // 本地接收者词（self / expert:<slug>）= 执行根
+                            // 在本机，file: 锚点结构可达（dispatch_issue_local
+                            // 无远端 file 锚点闸）——不问 backend：本地词在
+                            // 集群 backend 的 can_run=「非 self 全承接」探针
+                            // 下可能被误认领（supports_file_anchor 恒 false，
+                            // 误⏸ 出池；BUG-20261202-010）；本地执行器缺席也
+                            // 不在此误判——让派发核心诚实报「本地执行器未
+                            // 装配」留池退避
+                            //（pick_send_failure_redispatch_target 契约）。
+                            let local_word = parse_local_receiver(&target).is_some();
                             if let Some(reason) = reject_remote_file_anchors(
                                 fresh.acceptance_criteria.as_deref(),
                                 &target,
-                                // backend 解析缺席（不可能：cluster 在场必有
-                                // 临时兜底）= 按不支持 fail-closed（⏸ 转人工）。
-                                retry_backend
-                                    .as_ref()
-                                    .map(|b| b.supports_file_anchor(&target))
-                                    .unwrap_or(false),
+                                // 远端词：backend 解析缺席（不可能：cluster
+                                // 在场必有临时兜底）= 按不支持 fail-closed
+                                //（⏸ 转人工）。
+                                local_word
+                                    || retry_backend
+                                        .as_ref()
+                                        .map(|b| b.supports_file_anchor(&target))
+                                        .unwrap_or(false),
                             ) {
                                 tracing::info!(
                                     "[Board] 送达失败重试 issue={id} 含 file: 锚点（远端重派拓扑不可行）→ ⏸ 暂停转人工"
@@ -1658,3 +1725,6 @@ mod variants_tests;
 
 #[cfg(test)]
 mod tier_tests;
+
+#[cfg(test)]
+mod claim_abort_tests;

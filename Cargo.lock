@@ -4910,6 +4910,7 @@ dependencies = [
  "nemesis-taskstore",
  "nemesis-utils",
  "parking_lot",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

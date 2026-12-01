@@ -206,3 +206,124 @@ fn 混源候选池合并_顺序稳定() {
     assert_eq!(ids, vec!["node-a", "self"]);
     clear_execution_backends();
 }
+
+/// can_run 脚本化假执行体：复刻生产两个执行面的问询形态——
+/// `claim_all_but_self` = 集群 backend 镜像（「非 self 全承接」，正是把
+/// 本地词误认领的探针形态）；`claim_local_words` = 本地执行器镜像
+/// （parse_local_receiver 承接 self / expert:*）。
+struct ScriptedBackend {
+    id: &'static str,
+    nodes: Vec<(&'static str, &'static str)>,
+    claim_all_but_self: bool,
+    claim_local_words: bool,
+}
+
+impl ExecutionBackend for ScriptedBackend {
+    fn id(&self) -> &str {
+        self.id
+    }
+
+    fn declares(&self) -> Vec<BackendCandidate> {
+        self.nodes
+            .iter()
+            .map(|(id, name)| BackendCandidate {
+                id: (*id).to_string(),
+                name: (*name).to_string(),
+                role: "worker".into(),
+                tags: vec![],
+                capabilities: vec![],
+                professions: vec![],
+                tier: Some("big".into()),
+                runtime_backend: None,
+            })
+            .collect()
+    }
+
+    fn can_run(&self, req: &DispatchRequest) -> Result<bool, String> {
+        if self.claim_all_but_self {
+            return Ok(!req.target.eq_ignore_ascii_case("self"));
+        }
+        if self.claim_local_words {
+            return Ok(crate::dispatch::parse_local_receiver(&req.target).is_some());
+        }
+        Ok(false)
+    }
+
+    fn max_inflight(&self, _node_id: &str) -> Option<u32> {
+        None
+    }
+
+    fn supports_file_anchor(&self, _node_id: &str) -> bool {
+        false
+    }
+
+    fn begin(&self, _req: &DispatchRequest) -> Result<String, String> {
+        Ok(format!("{}-t1", self.id))
+    }
+
+    fn submit(&self, _task_id: &str, req: DispatchRequest) -> Result<BackendAdmission, String> {
+        Ok(BackendAdmission {
+            canonical_worker: req.target,
+            baseline_commit: None,
+        })
+    }
+
+    fn cancel(&self, _task_id: &str, _reason: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    fn status(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn owning_backend_本地词单点路由_探针不误认领() {
+    let _serial = BACKEND_REGISTRY_TEST_LOCK.blocking_lock();
+    clear_execution_backends();
+    // 复刻生产装配序（post_agent.rs：集群 backend 先注册、本地执行器后注册
+    // ——旧形态下探针按注册序取首个承接者，集群胜出 = BUG-20261202-010 根因面）。
+    register_execution_backend(Arc::new(ScriptedBackend {
+        id: "cluster",
+        nodes: vec![("node-a", "A")],
+        claim_all_but_self: true,
+        claim_local_words: false,
+    }));
+    register_execution_backend(Arc::new(ScriptedBackend {
+        id: "local",
+        nodes: vec![("self", "本机")],
+        claim_all_but_self: false,
+        claim_local_words: true,
+    }));
+
+    let id_of = |t: &str| super::owning_backend_for_remote(t).map(|b| b.id().to_string());
+    // 本地词：单点路由本地 backend，不进探针（expert:* 是回归锚——旧形态
+    // 被集群 backend 误认领 → supports_file_anchor 恒 false → sweep 误⏸）。
+    assert_eq!(
+        id_of("expert:cpp").as_deref(),
+        Some("local"),
+        "expert:* 词必须单点路由本地 backend"
+    );
+    assert_eq!(id_of("self").as_deref(), Some("local"));
+    // 远端词路径不受影响：在册节点走归属查询；离线词走探针兜底（集群承接）。
+    assert_eq!(id_of("node-a").as_deref(), Some("cluster"));
+    assert_eq!(
+        id_of("node-ghost").as_deref(),
+        Some("cluster"),
+        "离线远端词仍走探针兜底"
+    );
+
+    // 本地 backend 缺席（降级装配）：本地词 = None 诚实缺席，绝不探针集群。
+    clear_execution_backends();
+    register_execution_backend(Arc::new(ScriptedBackend {
+        id: "cluster",
+        nodes: vec![("node-a", "A")],
+        claim_all_but_self: true,
+        claim_local_words: false,
+    }));
+    assert!(
+        super::owning_backend_for_remote("expert:cpp").is_none(),
+        "本地 backend 缺席时本地词必须 None（不得误探针集群）"
+    );
+    clear_execution_backends();
+}

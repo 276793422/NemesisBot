@@ -193,7 +193,15 @@ pub fn owner_backend_of_node(node_id: &str) -> Option<Arc<dyn ExecutionBackend>>
         .cloned()
 }
 
-/// 远端目标的执行 backend 解析（B1.4 ⑤ 混源统一裁决）：
+/// 目标的执行 backend 解析（B1.4 ⑤ 混源统一裁决）：
+/// 0. 本地接收者词（`self` / `expert:<slug>`，[`crate::dispatch::
+///    parse_local_receiver`]）不走注册表探测，单点解析本地 backend——
+///    集群 backend 的 can_run =「非 self 全承接」会把 `expert:*` 词误认领
+///    （探针按注册序取首个承接者，集群先注册即胜出），而集群执行面实际
+///    承接不了本地词（[`crate::dispatch::dispatch_issue_core`] 档位闸：
+///    本地词只路由本地执行面或档位冲突硬拒，任何形态都不经集群 wire）。
+///    本地 backend 缺席 = None（调用方诚实报「本地执行器未装配」；sweep
+///    拓扑预检按本地词结构可达短路，不依赖本解析）；
 /// 1. 注册表归属（[`owner_backend_of_node`]）优先——生产装配形态唯一
 ///    真相源；
 /// 2. 注册表全 miss → 探针兜底：逐 backend 以最小 [`DispatchRequest`]
@@ -207,6 +215,9 @@ pub fn owner_backend_of_node(node_id: &str) -> Option<Arc<dyn ExecutionBackend>>
 /// 代码路径。核心编排（dispatch_issue_core）只消费本函数返回的 trait
 /// 对象，对「注册表/探针」两个来源零感知——抽象无漏的判据之一。
 pub fn owning_backend_for_remote(target: &str) -> Option<Arc<dyn ExecutionBackend>> {
+    if crate::dispatch::parse_local_receiver(target).is_some() {
+        return execution_backend_by_id("local");
+    }
     if let Some(owner) = owner_backend_of_node(target) {
         return Some(owner);
     }
