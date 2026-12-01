@@ -1120,32 +1120,29 @@ fn block_worker_or_direct<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
-/// 韧性删除（Windows AV/索引器瞬时句柄是常态：80ms×10 退避重试）。
+/// 韧性删除（Windows AV/索引器瞬时句柄是常态：退避重试）。
 /// `Ok(false)` = 目录不存在（首装/已删，正常）；`Ok(true)` = 已删除；
 /// `Err` = 重试耗尽删除失败——调用方必须中止，不能与「不存在」混同
 ///（交付审查）。
+///
+/// 实现委托 `nemesis_utils::fsutil::remove_dir_all_retry` 单一真相源
+///（BUG-20261202-019 收敛内联复制；retry 版 NotFound=成功，比本内联版
+/// 多一层 exists 预检后的竞态窗口兜底——预检通过后被他人删掉不再空转
+/// 重试 10 次）。
 pub fn resilient_remove_dir_all(path: &Path) -> Result<bool, String> {
     if !path.exists() {
         return Ok(false);
     }
-    let mut last_err = None;
-    for attempt in 0..10u32 {
-        match std::fs::remove_dir_all(path) {
-            Ok(()) => return Ok(true),
-            Err(e) if attempt < 9 => {
-                last_err = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(80));
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    let msg = last_err.map(|e| e.to_string()).unwrap_or_default();
-    tracing::warn!(
-        path = %path.display(),
-        error = %msg,
-        "[WasmPlugin] 目录删除重试耗尽（Windows 句柄占用？）"
-    );
-    Err(msg)
+    nemesis_utils::fsutil::remove_dir_all_retry(path)
+        .map(|_| true)
+        .map_err(|e| {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "[WasmPlugin] 目录删除重试耗尽（Windows 句柄占用？）"
+            );
+            e.to_string()
+        })
 }
 
 /// wasm 载荷文件名必须为纯文件名（防 join 逃逸：`../`、绝对路径、`C:foo`

@@ -487,38 +487,3 @@ pub(crate) async fn fetch_release_asset(
         .ok_or_else(|| format!("近期 Release 均未找到 {asset_name}{NOT_FOUND_SUFFIX}"))?;
     fetch_bytes(url, max_bytes, proxy).await
 }
-
-/// 带退避重试的目录树删除（nemesis-cluster::fsutil 同款模式——Windows 上
-/// Defender 实时扫描/索引服务会短暂持有句柄，单发 `remove_dir_all` 在
-/// CI runner 上实证不成立；nemesis-web 不依赖 nemesis-cluster，本地同型
-/// 实现。尽力而为语义：返回是否成功，不向上传播错误）。消费方 = devkit
-/// 覆盖重下的旧目录清除 + selfupdate `updates/` 目录清理（闸随消费方）。
-#[cfg_attr(
-    not(any(feature = "plugins-wasm", feature = "selfupdate")),
-    allow(dead_code)
-)]
-pub(crate) fn remove_dir_all_resilient(dir: &std::path::Path) -> bool {
-    let mut last_err = None;
-    for attempt in 0..10u32 {
-        match std::fs::remove_dir_all(dir) {
-            Ok(()) => return true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
-            Err(e) => {
-                tracing::debug!(
-                    dir = %dir.display(),
-                    attempt,
-                    error = %e,
-                    "[ReleaseFetch] 目录树删除失败，退避重试"
-                );
-                last_err = Some(e);
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(80 * (attempt as u64 + 1)));
-    }
-    tracing::warn!(
-        dir = %dir.display(),
-        last_error = ?last_err,
-        "[ReleaseFetch] 目录树删除重试耗尽"
-    );
-    false
-}

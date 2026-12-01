@@ -716,21 +716,17 @@ fn log_line(path: &Path, line: &str) {
     }
 }
 
-/// 目录韧性删除（bot 侧本模块内联版：Windows AV/索引器瞬时句柄重试——
-/// fsutil 韧性包装在 nemesis-cluster 内部 pub(crate)，不跨 crate）。残留
-/// 只影响整洁度（下次构建覆盖同名文件），warn 不阻塞。
+/// 目录韧性删除（BUG-20261202-019 收敛：委托 nemesis-utils::fsutil 权威
+/// 版——原注释「fsutil 在 nemesis-cluster 内部 pub(crate) 不跨 crate」已
+/// 过时，fsutil 已提升 nemesis-utils pub mod 全仓共享，本 crate 早已依赖）。
+/// 残留只影响整洁度（下次构建覆盖同名文件），warn 不阻塞。
 fn remove_dir_resilient(dir: &Path) {
-    for _ in 0..3 {
-        match std::fs::remove_dir_all(dir) {
-            Ok(()) => return,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            Err(_) => std::thread::sleep(std::time::Duration::from_millis(300)),
-        }
+    if !nemesis_utils::fsutil::remove_dir_all_resilient(dir) {
+        tracing::warn!(
+            "[vm-bridge] staging 残留未清（不影响下次构建）: {}",
+            dir.display()
+        );
     }
-    tracing::warn!(
-        "[vm-bridge] staging 残留未清（不影响下次构建）: {}",
-        dir.display()
-    );
 }
 
 #[async_trait::async_trait]
