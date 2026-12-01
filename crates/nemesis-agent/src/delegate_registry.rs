@@ -15,7 +15,7 @@
 //! - 协议 adapter 是**纯函数面**（[`DelegateProtocolKind`]）：构造 spawn
 //!   参数、编码 stdin 帧、从 stdout NDJSON 行抽取 assistant 文本与
 //!   session_id——每个 CLI 一个实现，版本漂移只改一处；
-//! - estop 联动：manager 持 [`crate::estop:EstopState`] 的弱引用 watcher
+//! - estop 联动：manager 持 [`crate::estop::EstopState`] 的弱引用 watcher
 //!   （首个 delegate 启动时 lazy spawn；manager 随 loop 重建销毁后 watcher
 //!   自行退出，不泄漏）——急停触发 = 全部 delegate 关 stdin + 树杀，与 PTY
 //!   终端同语义；estop 已触发时 `delegate_start` 直接拒绝。

@@ -390,7 +390,7 @@ fn embedded_ref_headers(headers: &[String]) -> Vec<String> {
 
 /// `mcp test` 的 HTTP 形态判定。
 ///
-/// 与 [`nemesis_mcp::client:McpClient::from_server_config`] 的分派**同源**：
+/// 与 [`nemesis_mcp::client::McpClient::from_server_config`] 的分派**同源**：
 /// 同一别名集（`http` / `streamable_http` / `streamable-http`）、同大小写
 /// 敏感语义，外加旧手写条目兼容（无 transport_type、无 command、有 url）。
 /// 判定为 HTTP 才走直连测试分支；其余形态按 stdio 走 PATH 探测——与

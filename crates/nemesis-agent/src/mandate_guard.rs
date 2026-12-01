@@ -3,7 +3,7 @@
 //! `r#loop::mandate_guard`）。
 //!
 //! B 端 PeerChatHandler 前置闸（nemesis-cluster）验签通过后，把授权投影
-//! （[`nemesis_types::cluster:MandateEnforcement`]）随 `ClusterTask.mandate`
+//! （[`nemesis_types::cluster::MandateEnforcement`]）随 `ClusterTask.mandate`
 //! 投递；nemesisbot cluster_agent 装配本守卫进 AgentLoop（`set_mandate_guard`），
 //! run 结束摘除（`take_mandate_guard`），违规记录随回调 response 追加块
 //! 交回 master。干预面两处：

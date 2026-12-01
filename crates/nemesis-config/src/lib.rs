@@ -276,7 +276,7 @@ pub struct Config {
     pub checkpoint: Option<CheckpointConfig>,
     /// WASM 插件宿主开关段（`plugins.wasm.enabled`，缺省 true）。typed
     /// 字段化保证 save_config 往返不丢键（cache_warmer 同款预防，
-    /// ）：本键由 `crate::plugin_wasm:runtime_enabled`
+    /// ）：本键由 `crate::plugin_wasm::runtime_enabled`
     /// 经原始 JSON pointer 消费、全仓无写入点（手编 config.json 是唯一
     /// 设置途径）——不建模则任何 typed 保存（dashboard config/models/
     /// skills/profile 事务、save_live、ConfigStore::update 等）静默抹掉
@@ -309,7 +309,7 @@ pub struct Config {
 #[serde(default)]
 pub struct PluginsHostConfig {
     /// WASM 插件子系统运行期总闸（缺省 true = 未表态放行；显式 false =
-    /// 禁用。消费方 `crate::plugin_wasm:runtime_enabled` 原始 pointer
+    /// 禁用。消费方 `crate::plugin_wasm::runtime_enabled` 原始 pointer
     /// 现读，本字段只保证保存面不丢键）。
     #[serde(default = "default_plugins_wasm_enabled")]
     pub wasm: PluginsWasmHostConfig,
@@ -1175,7 +1175,7 @@ fn default_mcp_timeout() -> i64 {
 // ============================================================================
 
 // Single shared process-global-state lock for ALL tests in this crate that touch
-// `std::env:set_var` / `set_current_dir` / load config (which reads env). These
+// `std::env::set_var` / `set_current_dir` / load config (which reads env). These
 // mutate/read PROCESS-GLOBAL state, so under parallel test execution they race:
 // a writer in one test module pollutes the env a reader in another module sees.
 // Both `tests` and `extra_tests` `use super::GLOBAL_STATE_LOCK` so they share

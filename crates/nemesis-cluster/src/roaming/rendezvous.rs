@@ -19,7 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 注册表默认端口（真相源在 [`crate::roaming:config`]，与 relay 端口常量
+/// 注册表默认端口（真相源在 [`crate::roaming::config`]，与 relay 端口常量
 /// 同居一处；此处 re-export 供客户端/观测面按名取用）。
 pub use crate::roaming::config::DEFAULT_REGISTRY_PORT;
 

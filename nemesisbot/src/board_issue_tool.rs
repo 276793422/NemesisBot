@@ -8,7 +8,7 @@
 //! dashboard 视图非权威，建单落不到 master 权威库（与 board_discuss 相反：
 //! 发言经 RPC 上行即可，建单必须直写权威 store）。
 //!
-//! 复用：`create` 走 `nemesis_web::handlers:board::build_new_issue`
+//! 复用：`create` 走 `nemesis_web::handlers::board::build_new_issue`
 //! （WSAPI `issue.create` 同一解析/默认值）；`plan` 走同 crate 的
 //! `execute_plan_chain`（WSAPI issue.plan / autopilot auto_plan / 项目
 //! auto_start / 本工具四入口同一编排，含 auto_confirm 语义）。

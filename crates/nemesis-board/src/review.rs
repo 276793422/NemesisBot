@@ -52,7 +52,7 @@ impl ReviewVerdict {
 /// .5 集体记忆的经验槽位（蒸馏写闸的输入形状）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExperienceNote {
-    /// [`crate::models:team_memory_category`] 词表（提示词引导四类，
+    /// [`crate::models::team_memory_category`] 词表（提示词引导四类，
     /// 词表外值诚实原样存）。
     pub category: String,
     /// 检索键：模块/技术栈短标签。

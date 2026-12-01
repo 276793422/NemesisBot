@@ -204,7 +204,7 @@ impl nemesis_security::guardian::LlmJudge for GatewayLlmJudge {
 /// via ProcessManager and blocks until the user responds.
 ///
 /// **（devtool-upgrade）已停用**：审批交互同构替换为
-/// `crate::web_approval:WebApprovalManager`（Dashboard 审批卡，SSE +
+/// `crate::web_approval::WebApprovalManager`（Dashboard 审批卡，SSE +
 /// WSAPI approval.respond），全平台可用。恢复方法：gateway 装配块（"Wire up
 /// ApprovalManager" 注释处）把 web_mgr 换回
 /// `Arc::new(ApprovalPopupAdapter::new(process_manager.clone()))`；本结构体

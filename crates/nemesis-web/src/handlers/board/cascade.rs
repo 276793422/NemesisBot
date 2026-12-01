@@ -254,7 +254,7 @@ pub fn spawn_task_cancel(
 /// 单，依赖闸只认 done，死链显形）+ **父子边**（`list_children`：planner
 /// 拆解的依赖边是兄弟链、从不指向父单，只走依赖边则 cancel 父单恒零级联，
 /// 子单沦为僵尸 backlog 且补派触发器还会继续派它们空烧 token）。遍历统一
-/// 走 [`nemesis_board::store:BoardStore::descendants`]（依赖∪父子闭包，
+/// 走 [`nemesis_board::store::BoardStore::descendants`]（依赖∪父子闭包，
 /// visited 防环）——**穿过终态单继续下探**：旧手搓 BFS 在终态单上直接
 /// 跳过且不入队，done/cancelled 中间节点之下的死链从此不可见（依赖链
 /// 穿不过已完成的环节）。终态过滤在动作侧：只有非终态节点被取消。

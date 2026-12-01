@@ -693,7 +693,7 @@ pub(super) async fn review_parent_issue(
 }
 
 /// 项目收口汇总验收（fire-and-forget）：gateway 注册到
-/// `nemesis_web::handlers:board::set_project_review_hook`；触发前置
+/// `nemesis_web::handlers::board::set_project_review_hook`；触发前置
 /// （全部顶层父单 done + 项目非空 + 状态 active/in_progress）在 web 侧
 /// notify 做过，此处 estop/配置双保险 + 验收执行 + 三态处置。
 pub(crate) fn spawn_project_review(deps: BoardReviewDeps, project_id: i64) {

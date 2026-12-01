@@ -1,9 +1,9 @@
 //! （devtool-upgrade）：Dashboard 审批管理器。
 //!
-//! 实现 `nemesis_security::auditor:ApprovalManager`（auditor → manager 方向：
+//! 实现 `nemesis_security::auditor::ApprovalManager`（auditor → manager 方向：
 //! auditor 命中 `require_approval` 时同步调用 `request_approval_sync` 阻塞等
 //! 用户裁决），内部把请求广播为 `AgentEvent::ApprovalRequested`（web pump 转
-//! SSE `approval-requested`），并实现 `nemesis_types::agent:ApprovalResponder`
+//! SSE `approval-requested`），并实现 `nemesis_types::agent::ApprovalResponder`
 //! （WSAPI → manager 方向：`approval.respond` / `approval.pending` 把用户裁决
 //! 送回等待中的调用）。
 //!

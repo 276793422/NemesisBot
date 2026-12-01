@@ -264,7 +264,7 @@ pub fn load_or_create_secret(path: &std::path::Path) -> Result<Vec<u8>, String> 
 }
 
 /// dispatch 侧资产签发上下文：secret + 本节点对外 web 基址槽 + 集群
-/// node_id。gateway 装配时构造并 set 进 [`crate::store:BoardStore`]
+/// node_id。gateway 装配时构造并 set 进 [`crate::store::BoardStore`]
 /// （dispatch 链全部函数已持有 store——资产段渲染零参数蔓延）。
 #[derive(Clone)]
 pub struct AssetSignContext {

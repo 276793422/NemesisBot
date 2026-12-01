@@ -83,13 +83,13 @@ pub const PLANNER_SYSTEM_PROMPT: &str = r#"你是 NemesisBot 看板的任务拆�
 pub const PLANNER_SOFT_BUDGET_BYTES: usize = 40_000;
 
 /// planner 系统提示词完整渲染：基础契约 + 职能化拆解方法论段
-/// （[`crate::professions:PLANNER_METHOD`]， 流水线模式）。
+/// （[`crate::professions::PLANNER_METHOD`]， 流水线模式）。
 ///
 /// 返回 `&'static str`：消费方经 `DetachedOpts.system_prompt`（`Option<&a str>`
 /// 借用形态）注入，没有 owned 通道——用 `OnceLock` 首调拼装后进程内驻留
 /// （拼装结果恒定，驻留一次即可；不触碰 nemesis-agent 的字段形态）。
 /// 同步测试在 nemesis-board planner/tests.rs（值域清单与
-/// [`crate::professions:meta::CATALOG`] 逐 slug 钉住）。
+/// [`crate::professions::meta::CATALOG`] 逐 slug 钉住）。
 pub fn planner_system_prompt() -> &'static str {
     static PLANNER_PROMPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     PLANNER_PROMPT.get_or_init(|| {

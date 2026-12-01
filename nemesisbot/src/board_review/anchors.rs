@@ -95,7 +95,7 @@ pub(super) fn prefetch_ban_section(
 /// 评审工具模式：`NoTools` 与历史行为字节等价（max_turns=1 纯文本）；
 /// `ReadOnly` 允许只读白名单多轮取证（`u32::MAX` = 配置 0=不限的哨兵映射）；
 /// `EvidenceOnly`（evidence-on-demand）：远端 worker 评审的取证
-/// 面——只有档案围栏工具 [`crate::board_evidence_tool:TOOL_NAME`]。历史
+/// 面——只有档案围栏工具 [`crate::board_evidence_tool::TOOL_NAME`]。历史
 /// 约束「远端 worker 一律纯文本」的理由是张冠李戴（就地读文件只会读到
 /// master 工作区）；交付档案已由系统合并到 master 本机
 ///（`board-projects/<项目>/`），档案围栏工具按单号解析档案根，读到的就是

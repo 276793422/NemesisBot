@@ -124,7 +124,7 @@ fn check_valid_at(c: &Certificate, now: u64, what: &str) -> Result<()> {
 }
 
 /// 含私钥材料的 JSON 落盘（unix 0600；Windows 沿用用户目录 ACL 默认收敛）。
-/// `pub(crate)`：全量包 [`crate::keygen:KeyHierarchy::save`] 同源消费——
+/// `pub(crate)`：全量包 [`crate::keygen::KeyHierarchy::save`] 同源消费——
 /// 全量包敏感度最高（三级私钥俱全），裸 `fs::write` 会落 umask 默认权限
 /// （Linux 常态 0644 = 同机其他用户可读），。
 pub(crate) fn save_private_json(j: &KeyHierarchyJson, path: &str) -> Result<()> {

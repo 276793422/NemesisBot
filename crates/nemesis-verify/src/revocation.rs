@@ -299,7 +299,7 @@ pub struct RevocationMeta {
     /// sig_hash hex = SHA-256(SignerInfo.signature DER)。
     pub sig_hash: Option<String>,
     /// v4 内容摘要 hex（FileHash 维度；口径与签发/记账同源 =
-    /// [`crate::verify:v4_content_digest`]）。
+    /// [`crate::verify::v4_content_digest`]）。
     pub content_hash: Option<String>,
     /// 签名者证书 subject CN（Publisher 维度）。
     pub publisher: Option<String>,
@@ -326,7 +326,7 @@ fn primary_cms(bytes: &[u8]) -> Result<Vec<u8>> {
 ///
 /// 签名结构解析失败 → 各签名维 `None`（诚实缺维）；content_hash：PE =
 /// authenticode_digest（排除证书表）；有 footer = 载体内嵌摘要（签发时刻
-/// 口径，与记账一致）；都无 = [`crate::verify:v4_content_digest`]（未签
+/// 口径，与记账一致）；都无 = [`crate::verify::v4_content_digest`]（未签
 /// 文件的 best-effort 文件指纹）。
 pub fn revocation_meta(bytes: &[u8]) -> RevocationMeta {
     let mut meta = RevocationMeta::default();

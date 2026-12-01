@@ -32,7 +32,7 @@ pub struct AgentLoopSpec {
         Option<std::sync::Arc<dyn Fn() -> Option<(String, std::path::PathBuf)> + Send + Sync>>,
     /// （三方复评）：记录级能力档位契约（`auto|mini|
     /// normal|big`，空 = auto = config 驱动，主/项目形态恒空零影响）。
-    /// 非空时 build 侧解析成 [`nemesis_types::capability:ModelTier`] 后
+    /// 非空时 build 侧解析成 [`nemesis_types::capability::ModelTier`] 后
     /// `set_tier_override` 钉死——config 重解析/换模型不覆盖记录档位。
     pub tier: String,
     /// tool_policy 折算的隐藏清单（deny ∪ hidden 原样，通配语义同
@@ -950,7 +950,7 @@ pub fn build_agent_loop_from_spec(
 /// 件3 层2：审批 manager 观察接线——一次性延迟
 /// 任务。网关在运行期装配（`runtime` 步骤，loop 构建之后）才把真实审批
 /// manager 挂上 auditor 槽，构建时同步 get→wrap→set 必被覆写；改为后台
-/// 轮询：manager 出现即包 [`nemesis_agent::cc_hooks:ObservingApprovalManager`]
+/// 轮询：manager 出现即包 [`nemesis_agent::cc_hooks::ObservingApprovalManager`]
 /// 回写槽位。进程级旗标保证只包一次（loop 重建/agent 重启不重复包；
 /// wrapper 的 inner 是包装时的 manager，此后无人再换槽）。超时 = warn
 /// fail-open（审批照常工作，只是观察不到）。无 runtime（部分测试的同步

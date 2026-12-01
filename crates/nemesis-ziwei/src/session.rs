@@ -538,7 +538,7 @@ mod imp {
             self.resolve_functions_with(profile_id, profile).await
         }
 
-        /// [`Self:resolve_functions`] 的 profile 注入形态：
+        /// [`Self::resolve_functions`] 的 profile 注入形态：
         /// 向导期 profile 只在 `ziwei/drafts/<id>/`（已提交库 load 恒
         /// NotFound）——向导面（setup diff_window hook 臂）传 draft 进来，
         /// 运行时面（runtime attach 后）仍走已提交库包装。

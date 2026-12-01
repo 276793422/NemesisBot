@@ -4,7 +4,7 @@
 //! 均正确，评审因 AC 缺失连续 UNSURE 无限重派，纯烧 worker 轮次）。
 //!
 //! 确定性模板、零 LLM：创建路径（WSAPI/CLI/autopilot/planner 子单）全部
-//! 经 [`crate::store:BoardStore::create_issue`] 单点生效；planner 子单自带
+//! 经 [`crate::store::BoardStore::create_issue`] 单点生效；planner 子单自带
 //! AC 不触发。用户事后可在详情页编辑（issue.update 照常覆盖）。评审侧
 //! 对存量缺 AC 单据用同一函数兜底推导（[`crate::review`] prompt 渲染），
 //! 口径一致。

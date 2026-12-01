@@ -111,7 +111,7 @@ pub fn extract_failures(workspace: &Path) -> Result<Vec<FailureRecord>, String> 
 
 /// 失败记录 → 重放用例。重放语义：原任务重跑，执行零错误即过。
 ///
-/// name 的会话段走 [`nemesis_utils::sanitize:sanitize_path_segment`]
+/// name 的会话段走 [`nemesis_utils::sanitize::sanitize_path_segment`]
 /// 单一真相源（SAN-05）：超 80 字符自动带 FNV 短哈希后缀。本地旧实现
 /// `take(24) + 非字母数字转 _` 是裸截断身份——cluster 会话键
 /// `{node_id}/{chat}` 的节点 id 普遍 12+ 字符，前 24 字符全是公共前缀，

@@ -29,7 +29,7 @@
 //! `NostrConfig::private_key` 约定收**装配点已解析的** 64-hex 私钥：config.json
 //! 里该字段只写 `vault:` / `env:` / `yaml:` 引用（与 line.channel_access_token、
 //! web.auth_token 同一机制），gateway 装配点用
-//! `nemesisbot::common:resolve_secret_or_empty` 解析后传入。本模块对带未解析
+//! `nemesisbot::common::resolve_secret_or_empty` 解析后传入。本模块对带未解析
 //! 引用前缀的值**响亮拒绝**（绝不把引用字符串当密钥用）。nsec/npub bech32
 //! 解码 v1 不支持（挂账）。
 //!

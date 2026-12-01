@@ -75,7 +75,7 @@ pub struct WorkflowSummary {
 }
 
 /// Trigger summary within a workflow list response. `driven` and `reason`
-/// come from [`crate::driver_status:driver_status_for`] — the UI treats
+/// come from [`crate::driver_status::driver_status_for`] — the UI treats
 /// these as authoritative and renders whatever they say.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TriggerSummary {
@@ -1462,7 +1462,7 @@ impl WorkflowEngine {
 
     /// sub_workflow 跨 workflow 引用环检测（注册期闸）。
     ///
-    /// [`crate::nodes:SubWorkflowNodeExecutor`] 经
+    /// [`crate::nodes::SubWorkflowNodeExecutor`] 经
     /// `engine.run(name, input, Some(TriggerSource::SubWorkflow { .. }))`
     /// 触发子执行（BUG-20261121-024 起：触发源带父执行身份三元组随行）——
     /// 本变体的 `depth_from_trigger` = 0，[`MAX_RECURSION_DEPTH`] 闸只数
@@ -4230,7 +4230,7 @@ fn find_path_back_to_start(
 }
 
 /// 从事件 data / `TriggerSource::Event.data` 里读出触发链
-/// （[`crate::event_dispatcher:TRIGGER_CHAIN_KEY`] → JSON 字符串数组）。
+/// （[`crate::event_dispatcher::TRIGGER_CHAIN_KEY`] → JSON 字符串数组）。
 /// 缺键/形态不对一律按空链处理——链只由引擎发布点写入，读到脏形态放行
 /// （宁可少拦不误拦；手动 fire_event 本就没有链键）。
 fn trigger_chain_from_value(value: Option<&serde_json::Value>) -> Vec<String> {

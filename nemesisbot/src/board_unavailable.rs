@@ -1,6 +1,6 @@
 //! U-B（无人值守）：LLM 端点不可用**恢复探针**。
 //!
-//! 封存判定与中断档案在 web 侧（[`nemesis_web::handlers:board_unavailable`]，
+//! 封存判定与中断档案在 web 侧（[`nemesis_web::handlers::board_unavailable`]，
 //! master 拆解/评审/重派三闸同 crate）。本模块补全恢复闭环：
 //!
 //! - **探测**：封存期间周期性发最小真实 completion（TCP 通 ≠ LLM 活——
@@ -193,7 +193,7 @@ fn resume_interruptions(deps: &UnavailableProbeDeps, is_master: bool) {
     }
 }
 
-/// plan 档案续拆：经 web 侧 [`nemesis_web::handlers:board::respawn_plan_chain`]
+/// plan 档案续拆：经 web 侧 [`nemesis_web::handlers::board::respawn_plan_chain`]
 /// （RUNNING_PLANS 在途同单让位 + 恢复评论 + 新 plan_id 链）。agent 槽
 /// 未就绪/单子已查不到 = false（档案保留）。
 fn resume_plan_chain(deps: &UnavailableProbeDeps, issue_id: i64) -> bool {

@@ -1144,7 +1144,7 @@ impl Cluster {
 
     /// Convert an RPC address (`host:rpc_port`) to the UDP address
     /// (`host:udp_port`) for peers.toml write-back. 委托
-    /// [`crate::cluster_config:rpc_to_udp_address`]（统一定义，pair 配对
+    /// [`crate::cluster_config::rpc_to_udp_address`]（统一定义，pair 配对
     /// 写盘同源消费）。
     pub(super) fn rpc_to_udp_address(rpc_addr: &str) -> String {
         crate::cluster_config::rpc_to_udp_address(rpc_addr)
@@ -1215,7 +1215,7 @@ impl Cluster {
     /// the real entry inserted into the same in-memory doc, then persisted with
     /// **one** atomic write（TOCTOU 根修：两段写之间的「两头皆无」窗口是
     /// 并发读盘方假红的根因——见函数尾注）。条目形态走
-    /// [`crate::cluster_config:build_peer_entry_table`] 与追加路径同源。
+    /// [`crate::cluster_config::build_peer_entry_table`] 与追加路径同源。
     pub(super) fn upgrade_peer_in_peers_toml(
         &self,
         placeholder: &str,

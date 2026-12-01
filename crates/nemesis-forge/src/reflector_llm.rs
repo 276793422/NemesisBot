@@ -319,7 +319,7 @@ pub fn parse_dimension_score(val: &serde_json::Value) -> Option<u32> {
 
 // Provider bridge note:
 // The concrete ProviderBridge adapter is defined in `nemesisbot/src/commands/gateway.rs`
-// because it needs access to `nemesis_providers::router:LLMProvider` which is only
+// because it needs access to `nemesis_providers::router::LLMProvider` which is only
 // available at the binary crate level. The adapter wraps the provider and implements
 // this `LLMCaller` trait.
 //

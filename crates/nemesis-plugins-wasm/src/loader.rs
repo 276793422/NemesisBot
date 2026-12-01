@@ -234,7 +234,7 @@ unsafe fn bind_symbols(lib: libloading::Library) -> Result<HostDll, String> {
 }
 
 impl HostDll {
-    /// 引擎初始化（幂等；回调表 = [`crate::callbacks:callbacks_table`]）。
+    /// 引擎初始化（幂等；回调表 = [`crate::callbacks::callbacks_table`]）。
     pub(crate) fn engine_init(
         &self,
         cache_root: Option<&std::path::Path>,

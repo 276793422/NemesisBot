@@ -7,7 +7,7 @@ fn pipe_name_format() {
 }
 
 /// per-agent 常驻执行体管道名：`NemesisAgent_` 前缀与
-/// `nemesis_sandbox::ini:AGENT_BOX_PREFIX` 互钉（那边的 ini `OpenPipePath`
+/// `nemesis_sandbox::ini::AGENT_BOX_PREFIX` 互钉（那边的 ini `OpenPipePath`
 /// 允许清单 `\Device\NamedPipe\NemesisAgent_<id>_*` 必须持续匹配这里的
 /// Win32 名形态，否则盒内子进程永远连不上——nemesis-agent 不依赖
 /// nemesis-sandbox，前缀在两 crate 各自测试钉字面量）。

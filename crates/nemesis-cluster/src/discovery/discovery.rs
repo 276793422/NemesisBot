@@ -449,7 +449,7 @@ pub struct DiscoveryConfig {
     /// Shared secret for message authentication (empty = no auth).
     pub secret: String,
     /// announce 过期阈值（秒）。超过该时长的入站消息被丢弃（限频 WARN），
-    /// ≤0 = 关闭过期丢弃。默认 [`super::message:DEFAULT_EXPIRY_THRESHOLD_SECS`]。
+    /// ≤0 = 关闭过期丢弃。默认 [`super::message::DEFAULT_EXPIRY_THRESHOLD_SECS`]。
     pub announce_expiry_secs: i64,
     /// AES encryption key derived from the auth token, if any.
     enc_key: Option<[u8; 32]>,

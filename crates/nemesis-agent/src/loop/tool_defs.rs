@@ -112,7 +112,7 @@ impl AgentLoop {
         context: &RequestContext,
         depth: usize,
         // 压测①a：detached 工具闸随行（串行路径同款裁决，见
-        // [`super::tool_dispatch:environment_constraint_refusal_for`]）——
+        // [`super::tool_dispatch::environment_constraint_refusal_for`]）——
         // 并行安全批（list_dir 等只读工具）同样不得绕过 no_tools / allowed_tools。
         no_tools: bool,
         allowed_tools: Option<Vec<String>>,
@@ -238,7 +238,7 @@ impl AgentLoop {
                     let start = std::time::Instant::now();
                 // 环境约束预拒统一注册点（detached +
                 // fence 两约束一处声明，与串行路径
-                // [`super::tool_dispatch:environment_constraint_refusal`]
+                // [`super::tool_dispatch::environment_constraint_refusal`]
                 // 同源——文案不外散 inline，新增约束只改注册点一处）。
                 if let Some(refusal) = super::tool_dispatch::environment_constraint_refusal_for(
                     no_tools,
@@ -367,7 +367,7 @@ impl AgentLoop {
     }
 
     /// prompt-pack pro：工具描述分档取值单点。Pro 体系查
-    /// [`crate::prompt:tool_description`] 档位表（mini→lean、normal/big→
+    /// [`crate::prompt::tool_description`] 档位表（mini→lean、normal/big→
     /// full 优先否则 lean，未命中回落注册表原文）；Classic 体系恒回落
     /// 原文（字节不变）。`build_tool_defs`（含恢复环经
     /// `effective_tool_defs` 的重建）都走这里。
@@ -522,7 +522,7 @@ impl AgentLoop {
         let defs = self.build_tool_defs();
         // 环境约束供给面过滤统一注册点（detached 白名单
         // + 职能围栏一处声明，与派发预拒
-        // [`super::tool_dispatch:environment_constraint_refusal`] 同源双端
+        // [`super::tool_dispatch::environment_constraint_refusal`] 同源双端
         // 对齐——供给闸只管 defs 可见性，上游端点注入的调用由派发闸现场
         // 裁决）。`question` 豁免照旧在过滤函数内生效（围栏内任务向人求助
         // 的唯一通道）。loop 级 config `tools` 恒空 → 主 loop / 普通对话 /

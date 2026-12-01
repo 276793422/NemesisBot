@@ -38,7 +38,7 @@ fn signature_dormant_fallback() -> serde_json::Value {
 
 /// WASM 插件开发包（devkit）的 Release 附件名与落位子目录——CI
 ///（daily-release，仅 linux，平台无关源码包）打包链的固定产物。下载管线
-/// 与 skins 同源（[`crate::handlers:release_fetch`]，SSRF 逐跳闸 + 上限）。
+/// 与 skins 同源（[`crate::handlers::release_fetch`]，SSRF 逐跳闸 + 上限）。
 #[cfg(feature = "plugins-wasm")]
 const DEVKIT_ZIP_NAME: &str = "nightly-wasm-devkit.zip";
 

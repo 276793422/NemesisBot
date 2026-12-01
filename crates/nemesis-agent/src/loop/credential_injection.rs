@@ -1,7 +1,7 @@
 //! 凭据别名最后一刻注入（vault 计划 /，2026-09-22 计划）。
 //!
 //! 通用机制原则：本模块不认识任何业务名词（不知道"webhook"、"api_key"是
-//! 什么）——工具通过 [`crate::loop:Tool::credential_arg_keys`] **声明**自己
+//! 什么）——工具通过 [`crate::loop::Tool::credential_arg_keys`] **声明**自己
 //! 参数里承载凭据别名的槽位；机制只在 dispatch 瀑布最内层、`execute` 调用
 //! 前的一瞬，把槽位里的 `vault:<alias>` 改写成真值（copy 语义）。
 //!

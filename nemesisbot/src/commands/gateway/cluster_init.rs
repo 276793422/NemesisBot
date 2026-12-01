@@ -196,7 +196,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
     // （estop 句柄创建已上移到 cron 装配前——F-：cron 闭包与评审依赖集
     // / SharedResources 共享同一 Arc。）
     // `#[cfg]` 整段摘除（非 cfg_attr+dead_code）：类型位引用
-    // `crate::board_review:`，feature 关闭时必须整体出编译（
+    // `crate::board_review::`，feature 关闭时必须整体出编译（
     // CI feature-matrix 根修；消费点均挂同闸）。
     #[cfg(all(feature = "board", feature = "cluster"))]
     let board_estop_parked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(

@@ -28,7 +28,7 @@ fn memory_tool_def(name: &str) -> nemesis_memory::memory_tools::MemoryTool {
 
 /// Memory search tool for searching conversation memory.
 ///
-/// Delegates to `nemesis_memory::memory_tools:MemoryToolExecutor` for the
+/// Delegates to `nemesis_memory::memory_tools::MemoryToolExecutor` for the
 /// actual search. If no memory manager is configured, returns an error.
 #[cfg(feature = "memory")]
 pub struct MemorySearchTool {
@@ -76,7 +76,7 @@ impl Tool for MemorySearchTool {
 
 /// Memory store tool for storing information in long-term memory.
 ///
-/// Delegates to `nemesis_memory::memory_tools:MemoryToolExecutor`.
+/// Delegates to `nemesis_memory::memory_tools::MemoryToolExecutor`.
 #[cfg(feature = "memory")]
 pub struct MemoryStoreTool {
     executor: Option<Arc<nemesis_memory::memory_tools::MemoryToolExecutor>>,
@@ -123,7 +123,7 @@ impl Tool for MemoryStoreTool {
 
 /// Memory forget tool for removing information from long-term memory.
 ///
-/// Delegates to `nemesis_memory::memory_tools:MemoryToolExecutor`.
+/// Delegates to `nemesis_memory::memory_tools::MemoryToolExecutor`.
 #[cfg(feature = "memory")]
 pub struct MemoryForgetTool {
     executor: Option<Arc<nemesis_memory::memory_tools::MemoryToolExecutor>>,
@@ -170,7 +170,7 @@ impl Tool for MemoryForgetTool {
 
 /// Memory list tool for listing stored memories.
 ///
-/// Delegates to `nemesis_memory::memory_tools:MemoryToolExecutor`.
+/// Delegates to `nemesis_memory::memory_tools::MemoryToolExecutor`.
 #[cfg(feature = "memory")]
 pub struct MemoryListTool {
     executor: Option<Arc<nemesis_memory::memory_tools::MemoryToolExecutor>>,
@@ -411,7 +411,7 @@ impl Tool for FindSkillsTool {
 /// Mirrors Go's `InstallSkillTool`. Downloads and installs a skill from the
 /// specified registry to the local workspace skills directory.
 ///
-/// 执行面走 [`nemesis_skills::installer:SkillInstaller`]
+/// 执行面走 [`nemesis_skills::installer::SkillInstaller`]
 /// 全漏斗（staging → 验签 → 安全扫描 → 版本龄 → 审批门
 /// → 落位 + lockfile）。旧形态裸 `RegistryManager::install` 直落
 /// skills/，绕过全部供应链闸——web/CLI 同操作均走漏斗，工具面是唯一旁路

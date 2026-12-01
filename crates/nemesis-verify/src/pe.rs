@@ -364,7 +364,7 @@ pub struct WinCertEntry {
 ///
 /// **主签名 = 首条目**（Windows Authenticode 语义：主签名枚举只认首条目，
 /// 追加多签名的微软真实形态 = SPC_NESTED_SIGNATURE 嵌套属性而非多条目——
-/// signtool /as 对照实验实证，见 envelope[`crate::envelope:append_nested_signature`]；
+/// signtool /as 对照实验实证，见 envelope[`crate::envelope::append_nested_signature`]；
 /// 多条目只在畸形/非微软工具产物中出现，读取层照常遍历）。
 ///
 /// 步进语义与 Windows 加载器 / 参照提取辅助同口径：从 Security.VA 起，
@@ -421,7 +421,7 @@ pub fn read_certificate_entries(bytes: &[u8]) -> Result<Vec<WinCertEntry>, Codec
 ///
 /// 两个消费场景：
 /// - **自方重签**：表中只有自方签名时整体替换（旧签名消失）；含他方条目时
-///   不可用（会剥掉他方签名）——策略裁决在 [`crate::envelope:resign_pe_file`]；
+///   不可用（会剥掉他方签名）——策略裁决在 [`crate::envelope::resign_pe_file`]；
 /// - **嵌套签名后表重写**：他方 CMS 挂 SPC_NESTED_SIGNATURE 属性后 DER 变长，
 ///   以替换方式写回单条目表（他方签名在 CMS 内字节不变）。
 ///

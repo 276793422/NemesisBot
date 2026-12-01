@@ -96,7 +96,7 @@ fn component_is_short_name(comp: &str) -> bool {
 /// 但 worker LLM 偶尔按 master 工作区视角写文件——`board-projects/<项目名>/…`
 /// 整段落进工作副本，合并后双重嵌套 `<项目>/board-projects/<项目>/…`
 /// （三设备压测 / 实证；`docs/…` 等正确项目相对路径不受
-/// 影响）。仅当首两段精确等于 [`crate::archive:BOARD_PROJECTS_DIR`] +
+/// 影响）。仅当首两段精确等于 [`crate::archive::BOARD_PROJECTS_DIR`] +
 /// 档案目录名（root 的文件名）且后段非空时剥除，其余逐字节不动；别的项目
 /// 前缀（不等档案目录名）不剥——宁嵌套不误剥。
 fn normalize_repo_path(root: &Path, path: &str) -> String {

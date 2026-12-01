@@ -128,7 +128,7 @@ impl Cluster {
 /// A 端 stale-task 安全网超时 = max(24h, 2 × B 端 LLM 有效超时)。
 ///
 /// `llm_timeout_secs == 0`（B 端不设超时）按 peer_chat 协议默认
-/// [`crate::rpc:peer_chat_handler::DEFAULT_LLM_TIMEOUT`]（2h）计算。
+/// [`crate::rpc::peer_chat_handler::DEFAULT_LLM_TIMEOUT`]（2h）计算。
 /// 超时阶梯不变量：provider 单请求超时 < B 端 LLM 处理超时 < **本安全网**
 /// < 结果存储 TTL（7 天）—— 安全网触发时 B 端结果尚未被 TTL 清掉，
 /// A 端 poll 仍能捞回真实结果。

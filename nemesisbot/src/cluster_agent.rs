@@ -5,7 +5,7 @@
 //! after async callback). Detects __ASYNC__ results for multi-hop chain calls.
 //!
 //! Swarm （worker 被动响应）：第三 select 臂消费看板讨论唤醒事件
-//! （[`nemesis_types::cluster:DiscussionEvent`]）——任务间隙跑一轮轻量
+//! （[`nemesis_types::cluster::DiscussionEvent`]）——任务间隙跑一轮轻量
 //! agent，[SILENT] 判定沉默，非静默回帖 master。讨论是分钟级不是秒级，
 //! 忙碌时排队天然成立（诚实定位「任务间隙参与讨论」）。
 
@@ -1716,7 +1716,7 @@ async fn deliver_files_back(
 /// 处消费侧同步演化，tests 钉死契约）：
 /// - `validation_budget`：工具参数校验连续失败（loop.rs 校验预算耗尽停轮）
 /// - `escalation`：turn_guard 升级硬停（稳定前缀
-///   [`nemesis_agent::turn_guard:ESCALATION_MARKER`]）
+///   [`nemesis_agent::turn_guard::ESCALATION_MARKER`]）
 /// - `llm_timeout` / `llm_failure`：LLM 调用终结失败（transient 重试耗尽 /
 ///   非瞬态错误），超时形态单列（撞墙检测的跨端可观测面；尽力匹配——
 ///   provider 错误文案不受本侧控制）
@@ -1726,11 +1726,11 @@ async fn deliver_files_back(
 /// - `empty_result`：turn 正常结束但无交付文本
 /// - `token_budget`（集群无人值守硬化）：会话 token 预算耗尽——
 ///   loop 硬停与入口拒接两类文案同前缀
-///   [`nemesis_agent::token_budget:SESSION_TOKEN_BUDGET_MARKER`]；master
+///   [`nemesis_agent::token_budget::SESSION_TOKEN_BUDGET_MARKER`]；master
 ///   board_review 识别后转人工不重派
 /// - `mandate_violation`（b， 三期）：mandate 执行面守卫
 ///   终局（时限/token 预算/调用次数超限，稳定前缀
-///   [`nemesis_agent::mandate_guard:MANDATE_VIOLATION_MARKER`]）——授权
+///   [`nemesis_agent::mandate_guard::MANDATE_VIOLATION_MARKER`]）——授权
 ///   状态不变时重放大概率复现，board_review 按能力类失败处理；②b 起
 ///   worker 自报 `失败类别：权限不足` 亦归此类（授权面语义，换节点或转人工）
 /// - `environmental`（② fail_class 扩展，b）：执行环境缺失——
@@ -2019,7 +2019,7 @@ async fn handle_discussion(
     post_discussion_reply(rpc_client, self_node_id, reply_failure_note, event, trimmed).await;
 }
 
-/// 发送者身份标签：board 开 = [`crate::board_bus:actor_label`] 权威实现；
+/// 发送者身份标签：board 开 = [`crate::board_bus::actor_label`] 权威实现；
 /// 关 = 裸 id 降级（board_bus 模块随 all(board, cluster) 闸不编译，而讨论
 /// 子系统在 board 关时本就不装配——此臂只为 cluster-only 裁剪形态编译完整）。
 #[cfg(all(feature = "board", feature = "cluster"))]

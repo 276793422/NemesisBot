@@ -42,7 +42,7 @@ use crate::adapters;
 
 /// roster 条目 `state` 判定（纯函数，单测钉死）。常驻执行体存活
 /// → `running`；否则回记录生命周期态（active/provisioning/failed）。
-/// 词汇表契约见 `nemesis_cluster::types:AgentAnnouncement::state`。
+/// 词汇表契约见 `nemesis_cluster::types::AgentAnnouncement::state`。
 /// 唯一生产消费者在 cluster 装配块内；tests 直引，故 allow 不迁 cfg。
 #[cfg_attr(not(feature = "cluster"), allow(dead_code))]
 pub(crate) fn roster_state(
@@ -800,7 +800,7 @@ pub(crate) async fn init_post_agent(
             &shared_resources.workspace_dir(),
         )) {
             Ok(db) => {
-                // c：交付账本 bridge 用独立连接（db 本体随 mgr move；
+                // 交付账本 bridge 用独立连接（db 本体随 mgr move；
                 // 多连接 WAL 是既定形态）。：agent loop 管理器同款第三
                 // 连接（store 为权威依据句柄，不持 manager Arc——无引用环）。
                 let deliveries_db = std::sync::Arc::clone(&db);
@@ -1040,7 +1040,7 @@ pub(crate) async fn init_post_agent(
                 let bridge: std::sync::Arc<dyn nemesis_web::handlers::agents::AgentsBridge> =
                     mgr.clone();
                 nemesis_web::handlers::agents::install_agents_bridge(bridge);
-                // c：交付账本 WSAPI 同点接线（deliveries.*
+                // 交付账本 WSAPI 同点接线（deliveries.*
                 // 查询/裁决面；审计插件槽惰性取法同 cluster_init 回闭——
                 // 此刻槽还空着，回调执行时 get() 解析）。
                 #[cfg(feature = "security")]

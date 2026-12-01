@@ -7,7 +7,7 @@
 //!
 //! 校验序列（每步都先于下一步，任一失败即诚实拒绝）：
 //! 1. board 服务/资产配置就绪（503）
-//! 2. 引用名字符白名单（[`nemesis_board::asset_token:sanitize_asset_ref`]，
+//! 2. 引用名字符白名单（[`nemesis_board::asset_token::sanitize_asset_ref`]，
 //!    400——路径分隔符/`..`/隐藏名在字符集层就数学排除）
 //! 3. token + expires_at query 齐（400）
 //! 4. asset 表登记白名单（404——只认登记过的 ref，未登记一律不存在）
@@ -33,14 +33,32 @@ use nemesis_board::asset_token::{AssetTokenError, sanitize_asset_ref, verify_ass
 /// 全局并发闸：集群互拉就几个节点，4 并发足够；失控拉取循环在这里
 /// 排队节流（进程级单例——IP 维度限速需要 ConnectInfo，当前 serve
 /// 未启用，集群内网场景全局闸更诚实）。
-static ASSET_FETCH_PERMITS: OnceLock<Semaphore> = OnceLock::new();
+static ASSET_FETCH_PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
-fn fetch_permits() -> &'static Semaphore {
-    ASSET_FETCH_PERMITS.get_or_init(|| Semaphore::new(4))
+fn fetch_permits() -> &'static Arc<Semaphore> {
+    ASSET_FETCH_PERMITS.get_or_init(|| Arc::new(Semaphore::new(4)))
 }
 
 fn err_response(status: StatusCode, msg: &str) -> Response {
     (status, axum::Json(serde_json::json!({ "error": msg }))).into_response()
+}
+
+/// 把并发闸 permit 绑定到响应体流的整个生命周期：流活着 permit 在（每个
+/// chunk poll 都持有），流尽或客户端断连（body 被 drop）时 permit 随流释放
+/// ——闸口节流的才是流式段本身（最重的磁盘 IO + 网络段）。此前 permit 绑在
+/// handler 栈帧，而 axum body 是惰性流（handler 返回后才 poll）→ permit 在
+/// 流式开始前就释放，节流只兑现了元数据+开文件段。
+fn permit_guarded_stream(
+    stream: tokio_util::io::ReaderStream<tokio::fs::File>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> impl futures::Stream<Item = Result<axum::body::Bytes, std::io::Error>> {
+    use futures::StreamExt as _;
+    futures::stream::unfold((stream, Some(permit)), |(mut stream, permit)| async move {
+        match stream.next().await {
+            Some(item) => Some((item, (stream, permit))),
+            None => None,
+        }
+    })
 }
 
 /// GET /api/board/asset/{ref} —— 公开资产下载（token 即凭据）。
@@ -127,11 +145,21 @@ pub async fn handle_board_asset_download(
         );
     };
 
-    let _permit = fetch_permits().acquire().await;
+    // 并发闸（OwnedSemaphorePermit 经 permit_guarded_stream 绑进流生命周期
+    // ——失控拉取循环在流式段本身排队限速，而非只在 handler 元数据段）。
+    let permit = match fetch_permits().clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(e) => {
+            return err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("并发闸不可用：{e}"),
+            );
+        }
+    };
     let size = meta.len();
     let sha_header = asset.sha256.clone();
     let content_type = crate::server::content_type_for(&asset_ref);
-    let stream = tokio_util::io::ReaderStream::new(file);
+    let stream = permit_guarded_stream(tokio_util::io::ReaderStream::new(file), permit);
     let body = axum::body::Body::from_stream(stream);
     (
         StatusCode::OK,

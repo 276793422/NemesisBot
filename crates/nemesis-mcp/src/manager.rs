@@ -347,7 +347,7 @@ fn one_shot_budget(timeout_secs: u64) -> std::time::Duration {
 /// `timed out after Ns`；红证：31s 慢 server + --timeout 35 → 32s 失败
 /// 于内层）。 只修了 `from_server_config` 注册路径，
 /// one-shot 探测路径同族漏配（当时「裸 new() 无外层配对」的归类对本
-/// 函数不成立——它有 `tokio::time:timeout` 外层包裹）。
+/// 函数不成立——它有 `tokio::time::timeout` 外层包裹）。
 fn one_shot_request_timeout_ms(timeout_secs: u64) -> u64 {
     // BUG-20261117-070：裸 `+ 1_000` 在巨值 timeout_secs 下 debug panic /
     // release 回绕——saturating_add（同 client.rs::from_server_config）。

@@ -1268,7 +1268,7 @@ impl ClusterHandler {
     /// cluster.pair（发现②）：地址配对——系统代写 peers.toml。
     ///
     /// 与 CLI `nemesisbot cluster pair` 共用同一后端
-    /// [`nemesis_cluster::pair:pair_with_peer`]（四步：双形态探测 → 拉真实
+    /// [`nemesis_cluster::pair::pair_with_peer`]（四步：双形态探测 → 拉真实
     /// ID → 写盘（字面键）→ 写后回读断言）。成功后若集群运行中，顺手把
     /// 节点以 Online 注册进 registry（探测刚往返成功，在线状态是实测值），
     /// Dashboard 节点列表即时可见。

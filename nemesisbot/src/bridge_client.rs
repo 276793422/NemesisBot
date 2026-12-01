@@ -9,7 +9,7 @@
 //! **桥为旁路**：桥客户端任何失败（连不上/被拒/重连循环）都不影响本机
 //! dashboard 与 Bot 主功能——失败只打日志 + 退避重试。
 //!
-//! 帧类型与 conn 语义复用 `nemesis_web::relay:protocol`（与服务端同一
+//! 帧类型与 conn 语义复用 `nemesis_web::relay::protocol`（与服务端同一
 //! 套定义，两端天然对齐）：
 //! - 短 conn（HTTP）：服务端整段请求 `ConnData{fin:true}` 下发（fin 仅为
 //!   信息性提示，请求完整性由 content-length 界定——写半**不** shutdown，
@@ -469,7 +469,7 @@ enum SessionEnd {
 /// 桥客户端主循环：连接 → 握手 → session，失败退避重试，永续。
 /// 旁路纪律：本函数 panic/卡死都不允许波及主功能（全部路径有界等待）。
 ///
-/// 状态上报：状态迁移点写 [`nemesis_web::relay:report_client_status`]
+/// 状态上报：状态迁移点写 [`nemesis_web::relay::report_client_status`]
 /// 全局槽——通道页 `GET /api/relay/overview` 读取；手动重连经
 /// `reconnect_notify()` 的 Notify 踢醒（session 主 select 与循环尾退避
 /// 两处监听）。

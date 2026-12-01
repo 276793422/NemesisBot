@@ -125,7 +125,7 @@ impl FileEpisodicStore {
 
     /// Sanitise a session key so it can be used as a file name.
     ///
-    /// D-1（复核）：刻意**不迁** `nemesis_utils::sanitize:sanitize_path_segment`
+    /// D-1（复核）：刻意**不迁** `nemesis_utils::sanitize::sanitize_path_segment`
     /// （SAN-05 真相源）——白名单会把本 store 既有文件名里的空格/非 ASCII/`@`
     /// 等字符映射成 `_`，直接迁移 = 已落盘的 `.jsonl` 文件名对不上（记忆数据
     /// 「消失」，比规则分歧严重）。本 9 字符 blacklist 保留面更宽但已稳定运行；

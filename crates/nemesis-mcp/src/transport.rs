@@ -447,7 +447,7 @@ impl Default for SharedMockTransport {
 }
 
 /// `Transport` 实现（补装）：让共享 mock 能直接作为
-/// `Box<dyn Transport>` 塞进 [`crate::client:McpClient`]，同时保留 Clone
+/// `Box<dyn Transport>` 塞进 [`crate::client::McpClient`]，同时保留 Clone
 /// 侧把手在客户端外断言 recorded 状态（connect/close/send 委托内层锁）。
 #[async_trait]
 impl Transport for SharedMockTransport {

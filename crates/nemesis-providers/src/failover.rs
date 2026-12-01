@@ -404,7 +404,7 @@ pub fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<
 /// `send()`/流读错误一律 `.map_err(|_| Timeout)`——DNS 失败、连接拒绝、
 /// SYN 黑洞（Windows TCP 重传 ~21s）全部伪装成「超时」，误导排查方向
 /// （真超时=上游慢；连接失败=地址/网络错，处置与文案完全不同）。现在：
-/// - `reqwest::Error:is_timeout()`（客户端级真超时，含 connect_timeout）
+/// - `reqwest::Error::is_timeout()`（客户端级真超时，含 connect_timeout）
 ///   → `Timeout`（语义不变，瞬态可重试）；
 /// - 其余传输错误 → `Unknown`，message 以 **"connect error: "** 前缀 +
 ///   完整 source 链（DNS/连接/OS 根因原文）。该前缀是 agent loop transient
@@ -426,7 +426,7 @@ pub fn transport_error(provider: &str, model: &str, e: &reqwest::Error) -> Failo
     }
 }
 
-/// Walk `std::error:Error::source()` chain and join with ": "——reqwest 的
+/// Walk `std::error::Error::source()` chain and join with ": "——reqwest 的
 /// `Display` 只有顶层（"error sending request for url (...)"），真实根因
 /// （hyper/tcp/OS 文案）藏在 source 链里。
 fn error_chain(e: &dyn std::error::Error) -> String {

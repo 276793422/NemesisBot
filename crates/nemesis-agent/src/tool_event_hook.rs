@@ -2,7 +2,7 @@
 //!
 //! 实现 [`ToolHook`] 的 around 包装：进入链前发 [`AgentEvent::ToolStarted`]，
 //! `next()` 返回后发 [`AgentEvent::ToolFinished`]——纯观察者，不改写结果、
-//! 不拦截。事件经 `tokio::sync:broadcast` 通道交给 gateway 侧
+//! 不拦截。事件经 `tokio::sync::broadcast` 通道交给 gateway 侧
 //! `SharedResources.agent_event_tx`，`nemesis-web` 的 pump 订阅后路由到
 //! Dashboard WS push（`{type:"push", cmd:"tool_event"}`）+ EventHub（SSE）。
 //!

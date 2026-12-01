@@ -2,7 +2,7 @@
 //!
 //! `install` / `enable-accel` / `build-image` 是系统侧动作：`executor.vm.enabled`
 //! 关闭时诚实拒绝（与 WSAPI `vm.bootstrap.*` 同款闸——关闭态零激活铁律；
-//! 闸判定面单一权威 = [`crate::agents:vm_runtime::VmSupervisor:vm_settings`]）。
+//! 闸判定面单一权威 = [`crate::agents::vm_runtime::VmSupervisor::vm_settings`]）。
 //! `status` 只读探针无闸（查询不是安装动作）。安装链本体在 nemesis-sandbox
 //! `vm::install`（下载链 / 平台链），本模块只做装配与呈现。
 

@@ -175,8 +175,7 @@ impl AgentLoop {
         })
     }
 
-    /// 发布委派回执落会话事件（[`nemesis_types::agent:AgentEvent:
-    /// SubagentReplyLanded`]）。持久化**之后**调用（前端收到即 resync，
+    /// 发布委派回执落会话事件（[`nemesis_types::agent::AgentEvent::SubagentReplyLanded`]）。持久化**之后**调用（前端收到即 resync，
     /// 行必须已在盘上）；agent_event_tx 未装配（CLI / B 端 worker）为
     /// no-op。摘录 rune 安全截断 500 字符（toast 展示用，全文在 chat_log）。
     fn emit_subagent_reply_landed(

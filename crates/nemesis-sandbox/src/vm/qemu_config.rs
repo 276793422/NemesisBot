@@ -7,7 +7,7 @@
 //! arm64 环境下的 安卓 系统包，不就是 arm64 的linux 基座么，你先把东西补全」
 //! ——矩阵条目全格填真值，`produced` 判据 = **安装面是否成立**（有真实可用的
 //! 源），与 guest 系统面进度（镜像/machine_spec/GuestArch 点亮）解耦；
-//! `android-aarch64` 是刚需条目（`std::env:consts::OS` 在 Android target 返回
+//! `android-aarch64` 是刚需条目（`std::env::consts::OS` 在 Android target 返回
 //! `"android"` 而非 `"linux"`，故独立成键）。
 //!
 //! 解析链四层（全部诚实）：
@@ -110,7 +110,7 @@ pub struct QemuPlatformEntry {
 #[serde(deny_unknown_fields)]
 pub struct QemuPlatformMatrix {
     pub version: u32,
-    /// 键 = `{os}-{arch}`（`std::env:consts::OS`/`ARCH` 运行时值）。
+    /// 键 = `{os}-{arch}`（`std::env::consts::OS`/`ARCH` 运行时值）。
     pub platforms: BTreeMap<String, QemuPlatformEntry>,
 }
 
@@ -194,7 +194,7 @@ fn validate_entry(key: &str, e: &QemuPlatformEntry) -> Result<(), QemuConfigErro
 // 宿主键 / 内嵌矩阵 / 查询
 // ---------------------------------------------------------------------------
 
-/// 当前宿主的矩阵键：`{os}-{arch}`（运行时取 `std::env:consts`——Android
+/// 当前宿主的矩阵键：`{os}-{arch}`（运行时取 `std::env::consts`——Android
 /// target 返回 `"android"`，独立条目的依据）。
 pub fn host_key() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)

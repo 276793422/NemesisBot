@@ -412,7 +412,7 @@ impl UdpListener {
     /// Encrypt (if configured) and send a discovery message to a specific
     /// unicast target (`host:port`). Best-effort companion to `broadcast()`
     /// for peers unreachable by subnet broadcast（异端口拓扑定向单播，
-    /// 见 [`crate::discovery:ClusterCallbacks::peer_udp_endpoints`]）。
+    /// 见 [`crate::discovery::ClusterCallbacks::peer_udp_endpoints`]）。
     pub fn send_unicast(&self, target: &str, msg: &DiscoveryMessage) {
         let data = match msg.to_bytes() {
             Ok(d) => d,
@@ -530,7 +530,7 @@ fn compute_broadcast(ip: Ipv4Addr, mask: [u8; 4]) -> Ipv4Addr {
 /// Get all local IPv4 addresses by enumerating network interfaces.
 /// Returns addresses suitable for inclusion in announce messages.
 ///
-/// Delegates to `crate::network:get_all_local_ips()` which enumerates
+/// Delegates to `crate::network::get_all_local_ips()` which enumerates
 /// all network interfaces (matching Go's `GetAllLocalIPs()` behavior),
 /// filters virtual/loopback/link-local, and sorts by priority.
 pub fn get_all_local_ips() -> Vec<String> {

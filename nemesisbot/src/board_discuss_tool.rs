@@ -91,7 +91,7 @@ pub(crate) fn parse_discuss_args(args: &str) -> Result<DiscussAction, String> {
 
 impl BoardDiscussTool {
     /// 找在线 coordinator（≠本节点）。实现抽到 cluster_agent.rs 共享
-    /// （[`crate::cluster_agent:find_online_coordinator`]）——board_claim
+    /// （[`crate::cluster_agent::find_online_coordinator`]）——board_claim
     /// 工具同源，master 地址运行时现查（节点表鲜活，重选主 / 离线切换
     /// 不需要重启本工具）。
     fn find_coordinator(&self, self_node_id: &str) -> Result<String, String> {

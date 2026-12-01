@@ -1,5 +1,5 @@
 //! 错误分类器分派测试（扩展计划）：recovery.rs 错误入口消费
-//! `nemesis_utils::llm_error_class:classify_llm_error` 后的分派：
+//! `nemesis_utils::llm_error_class::classify_llm_error` 后的分派：
 //!
 //! - Auth/Billing → 零重试零压缩环（单次调用终局，文案带可行动提示 +
 //!   原始错误保真入 history/observer/capture）；

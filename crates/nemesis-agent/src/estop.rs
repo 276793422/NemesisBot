@@ -4,7 +4,7 @@
 //! `AgentLoop` 经 `set_estop` 绑到它。触发后，agent 循环在每轮顶部 break、
 //! 并在工具分发前拒绝调用。
 //!
-//! 线程安全：`AtomicBool`（廉价检查）+ `tokio::sync:watch`（异步订阅者，
+//! 线程安全：`AtomicBool`（廉价检查）+ `tokio::sync::watch`（异步订阅者，
 //! 消费点 = LLM 调用 select estop arm：`loop/recovery.rs` 首呼与压缩重呼两处
 //! `subscribe()` 后在 `tokio::select!` 里 `wait_estop_engaged`——engaged 翻转
 //! 即 drop 在飞 `chat` future、reqwest 取消在途 HTTP（R3633 实机 delta 0.03s）。

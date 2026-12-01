@@ -58,7 +58,7 @@ impl QuotaDenied {
         }
     }
 
-    /// 信封 error code（`nemesis_cluster::envelope:error_code` 词表子集，
+    /// 信封 error code（`nemesis_cluster::envelope::error_code` 词表子集，
     /// 字符串复制避免 board→cluster 依赖）。
     pub fn error_code(&self) -> &'static str {
         match self {

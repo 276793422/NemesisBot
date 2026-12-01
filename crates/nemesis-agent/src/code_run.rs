@@ -22,7 +22,7 @@
 //!   #2 同模型）。
 //!
 //! 执行模型：rquickjs 非 parallel 形态的 Runtime/Context 不是 Send，整个
-//! JS 生命周期封闭在 `tokio::task:spawn_blocking` 线程内；宿主函数同步
+//! JS 生命周期封闭在 `tokio::task::spawn_blocking` 线程内；宿主函数同步
 //! 返回 → `Handle::block_on` 桥进异步 dispatch（阻塞线程不占 runtime
 //! worker；要求 multi-thread runtime——current_thread 下 block_on 于
 //! blocking 线程无法驱动定时器/IO，会挂死）。
@@ -497,7 +497,7 @@ routinely exhaust it)"
 
     /// dispatch 结果 → 脚本侧 Ok/Err。拒绝两种形态都按异常透传：
     /// - 标准错误三前缀（`Error:` / `Tool error:` / `Exit code:`，见
-    ///   [`crate::turn_guard:tool_result_indicates_error`]）；
+    ///   [`crate::turn_guard::tool_result_indicates_error`]）；
     /// - `⛔` 硬拒家族（ESTOP / SECURITY BLOCKED / HOOK BLOCKED / GUARDIAN /
     ///   RATE LIMIT——dispatch 以「成功结果 + 指令文案」形态回传硬拒，见
     ///   handle_tool_call_at_depth 各闸返回值；对脚本它们是异常：可

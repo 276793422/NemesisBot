@@ -120,7 +120,7 @@ fn get_config_node_list(config: &HashMap<String, serde_json::Value>, key: &str) 
 ///
 /// The slot starts empty (so unit tests and embedded deployments work
 /// without a database) and is populated once via
-/// [`crate::engine:WorkflowEngine::set_usage_store`].
+/// [`crate::engine::WorkflowEngine::set_usage_store`].
 pub type UsageStoreSlot = Arc<parking_lot::RwLock<Option<Arc<nemesis_data::DataStore>>>>;
 
 /// Construct a fresh empty slot. Used by the engine and by tests that don't

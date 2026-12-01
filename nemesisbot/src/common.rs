@@ -396,7 +396,7 @@ fn install_panic_hook() {
 
 /// Initialize a default console logger for simple CLI commands.
 ///
-/// Uses `std::sync:OnceLock` to ensure the subscriber is only installed once.
+/// Uses `std::sync::OnceLock` to ensure the subscriber is only installed once.
 /// Commands like gateway/agent/daemon call `init_logger_from_config()` instead,
 /// which reads the logging section from config.json. This function is for all
 /// other commands (status, model, cron, etc.) that just need basic console output.

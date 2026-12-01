@@ -55,7 +55,7 @@ impl AgentLoop {
     /// 未装配 = escalation 审批化不可用（诚实回退现行为）。
     ///
     /// 件3 层1：loop 挂了 hooks 桥时在 asker 外套
-    /// [`crate::cc_hooks:ObservingQuestionAsker`]——提问发起前发
+    /// [`crate::cc_hooks::ObservingQuestionAsker`]——提问发起前发
     /// `Notification`（kind=question, layer=loop），委托原样透传。网关在
     /// loop 构建后才调 setter（runtime 装配期），此处包装即最终生效；无桥
     /// （集群/裸构建）原样直挂零开销。

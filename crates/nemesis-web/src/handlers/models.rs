@@ -366,7 +366,7 @@ fn apply_health_hints(rows: &mut [nemesis_data::ModelToolHealth], days: i64) {
 
 /// DISABLED: typed save is no longer called — every
 /// `model_list` mutation here goes through raw RMW
-/// ([`super::config:update_raw_config`]) because a typed round-trip DROPS
+/// ([`super::config::update_raw_config`]) because a typed round-trip DROPS
 /// the tier/size/real_name/context_window extras. Kept (not deleted) per the
 /// code-change discipline: safe to revive only for sections whose keys the
 /// typed `Config` fully models.

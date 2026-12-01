@@ -126,7 +126,7 @@ fn resolve_shutdown_port(cfg: &serde_json::Value) -> Result<u16, String> {
 /// 而不是 `reqwest::blocking`：本命令以同步签名被 main.rs 的 async
 /// `run_command` 直接调用（本批次不允许改 main.rs 把它 await 化），而
 /// `run_command` 运行在 multi-thread runtime 的 block_on 上下文里。
-/// `reqwest::blocking:Client` 在该上下文的问题分两层：
+/// `reqwest::blocking::Client` 在该上下文的问题分两层：
 ///   1. debug 构建：new() 内部 wait::enter() 的嵌套-runtime 守卫（reqwest
 ///      0.12.28 src/blocking/wait.rs，**带 `#[cfg(debug_assertions)]`**）会让
 ///      守卫 shell runtime 在 async 上下文内建+弃 → tokio panic「Cannot drop
