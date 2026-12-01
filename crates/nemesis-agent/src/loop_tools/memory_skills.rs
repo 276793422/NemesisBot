@@ -905,6 +905,15 @@ impl Tool for SkillManageTool {
         nemesis_skills::types::validate_skill_identifier(name)
             .map_err(|e| format!("invalid skill name '{}': {}", name, e))?;
 
+        // 列表可见性形态闸（BUG-20261201-166）：create 是新技能目录出生点，
+        // 名字必须与扫描闸（list_skills 的 kebab 形态）同源——否则装上即
+        // 僵尸（skills_list/skills_info 永不可见，Dashboard 裸目录列表却
+        // 显示）。patch/edit 等动作面向存量目录，不加闸（不改变既有行为）。
+        if action == "create" {
+            nemesis_skills::types::validate_skill_name_shape(name)
+                .map_err(|e| format!("invalid skill name '{}': {}", name, e))?;
+        }
+
         let skill_dir = self.skill_dir(name);
 
         // Approval gate for any write action (no-op unless manage_approval is on).

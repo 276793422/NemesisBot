@@ -2028,3 +2028,57 @@ async fn bug20261123_043_skills_index_small_body_still_parses() {
     assert_eq!(skills.len(), 1);
     assert_eq!(skills[0].name, "demo");
 }
+
+// BUG-20261201-166：形态闸必须先于 registry manager 检查——僵尸形态
+// （下划线等，identifier 闸放行、扫描闸拒收）在 staging/manager 之前
+// 诚实拒绝；kebab 形态通过形态闸落到既有的「manager 未配置」错误。
+#[tokio::test]
+async fn test_install_rejects_shape_incompatible_slug_before_registry() {
+    let dir = tempfile::tempdir().unwrap();
+    let installer = SkillInstaller::new(&dir.path().to_string_lossy());
+    let err = installer
+        .install("reg", "my_skill", "1.0")
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("my_skill") && !msg.contains("registry manager"),
+        "形态闸必须先于 manager 检查拦截下划线 slug: {msg}"
+    );
+    // CJK 同面（identifier 闸放行、形态闸拒绝）
+    let err = installer
+        .install("reg", "我的技能", "1.0")
+        .await
+        .unwrap_err();
+    assert!(
+        !err.to_string().contains("registry manager"),
+        "CJK slug 应被形态闸拦截: {err}"
+    );
+    // kebab 形态通过形态闸 → 落到 manager 缺失错误（证明放行臂在位）
+    let err = installer
+        .install("reg", "my-skill", "1.0")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("registry manager"),
+        "kebab slug 应通过形态闸: {err}"
+    );
+}
+
+// BUG-20261201-166 GitHub 臂：repo 名合法字符含点/下划线，直装落盘即
+// 僵尸。形态闸在 resolve_commit（网络语句）之前——离线可测：点形态
+// repo 在网络之前被拒；kebab repo 越过形态闸（走后续网络/解析错误）。
+#[tokio::test]
+async fn test_github_plan_rejects_shape_incompatible_repo_before_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let installer = SkillInstaller::new(&dir.path().to_string_lossy());
+    let err = installer
+        .plan_github_install("owner/my_tool.v2")
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("my_tool.v2") && !msg.contains("network") && !msg.contains("request"),
+        "GitHub 臂形态闸必须在网络之前拦截点/下划线 repo 名: {msg}"
+    );
+}

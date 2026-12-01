@@ -532,6 +532,35 @@ pub fn validate_skill_identifier(slug: &str) -> std::result::Result<(), String> 
     Ok(())
 }
 
+/// 技能名「列表可见性形态」单一真相源：ASCII 字母/数字 + 内嵌连字符，
+/// ≤64 字符。
+///
+/// BUG-20261201-166：loader 扫描闸（list_skills 侧 is_valid_name）与
+/// 安装/创建面闸（validate_skill_identifier——路径安全闸，允许下划线/
+/// 点/CJK）规则分裂：install 按宽松闸成功落盘 `skills/<slug>/`，扫描闸
+/// 却拒绝该名字 → 技能永久不可见（skills_list/skills_info/LLM 上下文
+/// 全缺席），Dashboard 裸目录列表照常显示 = 用户/agent 分脑的僵尸技能。
+/// 本闸是安装侧「装上必须可见」的形态契约，与扫描闸消费同一真相；
+/// 路径安全仍由 validate_skill_identifier 负责（两闸互补不互替）。
+pub fn validate_skill_name_shape(name: &str) -> std::result::Result<(), String> {
+    static SHAPE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^[a-zA-Z0-9]+(-[a-zA-Z0-9]+)*$").expect("常量正则必编译成功")
+    });
+    if name.is_empty() {
+        return Err("skill name cannot be empty".to_string());
+    }
+    if name.len() > 64 {
+        return Err("skill name too long (max 64 characters)".to_string());
+    }
+    if !SHAPE.is_match(name) {
+        return Err(format!(
+            "skill name '{name}' must be ASCII letters/digits with inner hyphens (e.g. 'my-skill'); \
+             other shapes would install but never appear in the skill list"
+        ));
+    }
+    Ok(())
+}
+
 /// 技能包内**系统元数据条目**判定（点开头跳过名单——单一真相源）。
 ///
 /// BUG-20261111-065：lint / signer / lockfile 三面旧用 blanket
