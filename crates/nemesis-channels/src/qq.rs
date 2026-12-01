@@ -27,6 +27,32 @@ const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
 /// break/return 语义可达，重连臂接管。家族值对齐 IRC WRITE_TIMEOUT_SECS。
 const WS_WRITE_TIMEOUT_SECS: u64 = 30;
 
+/// QQ 网关 op 码（wire 值按官方 botgo SDK dto/websocket_opcode.go iota 表）。
+/// BUG-20261201-157：op 层帧（HELLO/HEARTBEAT_ACK/RECONNECT/INVALID_SESSION）
+/// 无 `t` 字段，必须按 op 路由——此前解析结构没有 op，全部落 debug 臂。
+const OP_DISPATCH: i64 = 0;
+const OP_HEARTBEAT: i64 = 1;
+const OP_IDENTIFY: i64 = 2;
+const OP_RESUME: i64 = 6;
+const OP_RECONNECT: i64 = 7;
+const OP_INVALID_SESSION: i64 = 9;
+const OP_HELLO: i64 = 10;
+const OP_HEARTBEAT_ACK: i64 = 11;
+
+/// 订阅 intents：C2C_MESSAGE_CREATE 与 GROUP_AT_MESSAGE_CREATE 同属
+/// GROUP_MESSAGES intent（官方 botgo dto/websocket_intent.go：
+/// `IntentGroupMessages Intent = 1 << 25`）。本通道只消费这两类事件，
+/// 恒定订阅此值（其余事件即使送达也只落 unhandled debug 臂）。
+const INTENT_GROUP_MESSAGES: i64 = 1 << 25;
+
+/// HELLO 等待超时（秒）：协议要求连接后服务端立即下发 HELLO，等不到 =
+/// 握手异常，按断连走重连。对齐 ws_connect_bounded 的 15s 握手帽。
+const HELLO_TIMEOUT_SECS: u64 = 15;
+
+/// 心跳间隔回退值（秒）：HELLO 未携带合法 heartbeat_interval 时兜底
+/// （保底维持既有行为，不因服务端缺字段而停跳）。
+const HEARTBEAT_FALLBACK_SECS: u64 = 45;
+
 /// QQ channel configuration.
 /// SEC-002（BUG-20261111-068）：app_secret 脱敏。
 #[derive(Clone)]
@@ -71,11 +97,67 @@ struct WsGatewayResponse {
 }
 
 /// QQ WebSocket dispatch event.
+/// `op` = op 层帧类型（BUG-20261201-157：HELLO/HEARTBEAT_ACK 等无 `t`
+/// 的控制帧此前结构上无法路由）；`s` = dispatch 序号（心跳/RESUME 续传凭据）。
 #[derive(Debug, Deserialize)]
 struct QqDispatchEvent {
+    op: Option<i64>,
     t: Option<String>,
     s: Option<i64>,
     d: Option<serde_json::Value>,
+}
+
+/// IDENTIFY 鉴权帧（op 2）。token 带 `QQBot ` 类型前缀（官方 botgo
+/// `fmt.Sprintf("%s %s", tk.TokenType, tk.AccessToken)`，与本文件 REST
+/// Authorization 头同型）；shard 恒 [0, 1]（单 shard 接入）。
+fn build_identify_payload(token: &str, intents: i64) -> serde_json::Value {
+    serde_json::json!({
+        "op": OP_IDENTIFY,
+        "d": { "token": token, "intents": intents, "shard": [0, 1] }
+    })
+}
+
+/// RESUME 重连帧（op 6）：断线后携 session_id + 最后 seq 请求续传会话。
+fn build_resume_payload(token: &str, session_id: &str, seq: i64) -> serde_json::Value {
+    serde_json::json!({
+        "op": OP_RESUME,
+        "d": { "token": token, "session_id": session_id, "seq": seq }
+    })
+}
+
+/// 心跳帧（op 1）：d = 最后收到的 seq（官方 botgo：`Data = session.LastSeq`，
+/// 首个 dispatch 前为 0——不是 null）。
+fn build_heartbeat_payload(last_seq: Option<i64>) -> serde_json::Value {
+    serde_json::json!({ "op": OP_HEARTBEAT, "d": last_seq.unwrap_or(0) })
+}
+
+/// seq 单调推进：仅接受 s > 0 且大于当前值（序号是会话内严格递增计数器，
+/// 迟到/乱序帧不回退）。返回 true 表示有更新。
+fn track_seq(last_seq: &mut Option<i64>, s: Option<i64>) -> bool {
+    match s {
+        Some(s) if s > 0 && last_seq.map(|v| s > v).unwrap_or(true) => {
+            *last_seq = Some(s);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// HELLO 帧（op 10）d 段解析：heartbeat_interval 毫秒（官方 botgo
+/// WSHelloData）。缺失/非法/零值 → None（调用方回退 HEARTBEAT_FALLBACK_SECS）。
+fn parse_hello_interval(d: Option<&serde_json::Value>) -> Option<u64> {
+    d?.get("heartbeat_interval")?.as_u64().filter(|v| *v > 0)
+}
+
+/// op 9 INVALID_SESSION 的 d 解析：true = 会话仍有效可 RESUME；
+/// false = 会话作废必须重新 IDENTIFY。wire 主形态是 bool，宽容接受
+/// 字符串 "true"/"false"；缺失从严视为不可恢复。
+fn parse_invalid_session_resumable(d: Option<&serde_json::Value>) -> bool {
+    match d {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => s == "true",
+        _ => false,
+    }
 }
 
 /// QQ message data (C2C).
@@ -395,6 +477,13 @@ impl QQChannel {
         tokio::spawn(async move {
             let mut cancel_rx = cancel_rx;
             let mut backoff = INITIAL_BACKOFF;
+            // 网关会话凭据（跨重连持久；BUG-20261201-157）：session_id 由
+            // READY 捕获、last_seq 随每个 dispatch 推进——重连后二者双全
+            // 才走 RESUME 重放窗口，否则 IDENTIFY 新会话（discord.rs
+            // can_resume_session 同构判据）。仅 INVALID_SESSION(d=false)
+            // 清空。
+            let mut session_id: Option<String> = None;
+            let mut last_seq: Option<i64> = None;
 
             loop {
                 if !*running.read() {
@@ -520,139 +609,30 @@ impl QQChannel {
                         backoff = INITIAL_BACKOFF;
 
                         let (mut write, mut read) = ws_stream.split();
-                        let mut heartbeat_interval =
-                            tokio::time::interval(std::time::Duration::from_secs(45));
-                        // 默认 Burst 在挂起恢复后把错过的心跳
-                        // 逐个补发——对端被心跳洪泛。Delay 从当前时刻重排。
-                        heartbeat_interval
-                            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                        heartbeat_interval.tick().await; // skip first tick
 
-                        loop {
-                            tokio::select! {
-                                msg = read.next() => {
-                                    match msg {
-                                        Some(Ok(Message::Text(text))) => {
-                                            // Parse QQ dispatch event
-                                            match serde_json::from_str::<QqDispatchEvent>(&text) {
-                                                Ok(event) => {
-                                                    let event_type = event.t.as_deref().unwrap_or("");
-
-                                                    match event_type {
-                                                        "READY" => {
-                                                            info!("[QQChannel] bot READY event received");
-                                                        }
-                                                        "RESUMED" => {
-                                                            info!("[QQChannel] bot RESUMED event received");
-                                                        }
-                                                        "HEARTBEAT_ACK" => {
-                                                            debug!("[QQChannel] bot heartbeat ACK");
-                                                        }
-                                                        "C2C_MESSAGE_CREATE" => {
-                                                            if let Some(data) = &event.d {
-                                                                // 去重接线（BUG-20261125-032）：
-                                                                // RESUMED 重放同一 msg_id 在此拦截
-                                                                let msg_id = data
-                                                                    .get("id")
-                                                                    .and_then(|v| v.as_str())
-                                                                    .unwrap_or("");
-                                                                if Self::should_dispatch(
-                                                                    &processed_ids,
-                                                                    msg_id,
-                                                                ) {
-                                                                    Self::handle_c2c_message(
-                                                                        data,
-                                                                        &bus_sender,
-                                                                        &allow_from,
-                                                                    );
-                                                                } else {
-                                                                    debug!(msg_id = %msg_id, "[QQChannel] duplicate C2C message dropped");
-                                                                }
-                                                            }
-                                                        }
-                                                        "GROUP_AT_MESSAGE_CREATE" => {
-                                                            if let Some(data) = &event.d {
-                                                                let msg_id = data
-                                                                    .get("id")
-                                                                    .and_then(|v| v.as_str())
-                                                                    .unwrap_or("");
-                                                                if Self::should_dispatch(
-                                                                    &processed_ids,
-                                                                    msg_id,
-                                                                ) {
-                                                                    Self::handle_group_message(
-                                                                        data,
-                                                                        &bus_sender,
-                                                                        &allow_from,
-                                                                    );
-                                                                } else {
-                                                                    debug!(msg_id = %msg_id, "[QQChannel] duplicate group message dropped");
-                                                                }
-                                                            }
-                                                        }
-                                                        _ => {
-                                                            debug!(event_type = %event_type, "[QQChannel] bot unhandled event");
-                                                        }
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    // 解析失败诚实告警（BUG-20261130-085）：ws 帧已
-                                                    // 送达、JSON 解析失败零信号静默丢事件——
-                                                    // BUG-20261125-033 静默吞家族残留位点（该轮
-                                                    // 横向排查 grep 只扫 .json() 形态，未覆盖 ws
-                                                    // 帧 from_str 位点）。传输层正常，不计入
-                                                    // 重连/退避逻辑。
-                                                    warn!(
-                                                        error = %e,
-                                                        "[QQChannel] dispatch frame parse failed, event lost"
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        Some(Ok(Message::Ping(payload))) => {
-                                            // BUG-20261115-016：有界写，超时静默放弃本帧
-                                            let _ = tokio::time::timeout(
-                                                std::time::Duration::from_secs(WS_WRITE_TIMEOUT_SECS),
-                                                write.send(Message::Pong(payload)),
-                                            )
-                                            .await;
-                                        }
-                                        Some(Ok(Message::Close(frame))) => {
-                                            info!(frame = ?frame, "[QQChannel] bot WebSocket closed by server");
-                                            break;
-                                        }
-                                        Some(Ok(_)) => {}
-                                        Some(Err(e)) => {
-                                            warn!(error = %e, "[QQChannel] bot WebSocket stream error");
-                                            break;
-                                        }
-                                        None => {
-                                            info!("[QQChannel] bot WebSocket stream ended");
-                                            break;
-                                        }
-                                    }
-                                }
-                                _ = heartbeat_interval.tick() => {
-                                    // Send heartbeat
-                                    let heartbeat = serde_json::json!({
-                                        "op": 1,
-                                        "d": null
-                                    });
-                                    // BUG-20261115-016：有界写，超时与发送失败同走 break 重连
-                                    if tokio::time::timeout(
-                                        std::time::Duration::from_secs(WS_WRITE_TIMEOUT_SECS),
-                                        write.send(Message::Text(heartbeat.to_string().into())),
-                                    )
-                                    .await
-                                    .is_err()
-                                    {
-                                        warn!("[QQChannel] bot heartbeat send failed");
-                                        break;
-                                    }
+                        // ---- 网关握手（BUG-20261201-157）----
+                        // 协议顺序：连接 → 服务端下发 HELLO(op 10，带
+                        // heartbeat_interval) → 客户端 IDENTIFY(op 2) /
+                        // RESUME(op 6) → READY/RESUMED → 事件投递开始。
+                        // 此前缺整条握手链：连接后直接裸心跳，服务端从未
+                        // 收到鉴权帧，事件零投递（通道永久聋，无限
+                        // connect→服务端超时关闭→退避→重连死循环）。
+                        // 任一步失败 → break 'session 落到循环尾退避重连。
+                        // labeled block（非 loop）：一次迭代 = 一条连接的完整
+                        // 生命周期（Phase A/B/C + 消息循环），任何路径都
+                        // break/return，loop 形态会触发 clippy never_loop。
+                        'session: {
+                            // Phase A：等 HELLO（op 层帧，无 t）
+                            let first = tokio::select! {
+                                msg = read.next() => msg,
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(
+                                    HELLO_TIMEOUT_SECS,
+                                )) => {
+                                    warn!("[QQChannel] gateway HELLO not received in time, reconnecting");
+                                    break 'session;
                                 }
                                 _ = &mut cancel_rx => {
                                     info!("[QQChannel] bot receive loop shutting down");
-                                    // BUG-20261115-016：关停路径 close 也有界（挂死连接上 close 同样可永远 pending）
                                     let _ = tokio::time::timeout(
                                         std::time::Duration::from_secs(WS_WRITE_TIMEOUT_SECS),
                                         write.close(),
@@ -660,7 +640,272 @@ impl QQChannel {
                                     .await;
                                     return;
                                 }
+                            };
+                            let hello_frame = match first {
+                                Some(Ok(Message::Text(text))) => {
+                                    serde_json::from_str::<QqDispatchEvent>(&text).ok()
+                                }
+                                _ => None,
+                            };
+                            if hello_frame.as_ref().and_then(|f| f.op) != Some(OP_HELLO) {
+                                warn!(
+                                    "[QQChannel] first gateway frame is not HELLO(op 10), reconnecting"
+                                );
+                                break 'session;
                             }
+                            // 心跳节奏听 HELLO 的（毫秒），缺字段回退固定值
+                            let heartbeat_period =
+                                parse_hello_interval(hello_frame.as_ref().unwrap().d.as_ref())
+                                    .map(std::time::Duration::from_millis)
+                                    .unwrap_or(std::time::Duration::from_secs(
+                                        HEARTBEAT_FALLBACK_SECS,
+                                    ));
+
+                            // Phase B：鉴权——有存量会话（session_id+seq 双全）
+                            // 走 RESUME 重放窗口，否则 IDENTIFY 新会话
+                            let auth_payload = match (&session_id, last_seq) {
+                                (Some(sid), Some(seq)) => {
+                                    info!(session_id = %sid, "[QQChannel] resuming gateway session");
+                                    build_resume_payload(&format!("QQBot {token}"), sid, seq)
+                                }
+                                _ => build_identify_payload(
+                                    &format!("QQBot {token}"),
+                                    INTENT_GROUP_MESSAGES,
+                                ),
+                            };
+                            let auth_sent = tokio::time::timeout(
+                                std::time::Duration::from_secs(WS_WRITE_TIMEOUT_SECS),
+                                write.send(Message::Text(auth_payload.to_string().into())),
+                            )
+                            .await;
+                            if auth_sent.is_err() {
+                                warn!("[QQChannel] auth frame send failed, reconnecting");
+                                break 'session;
+                            }
+
+                            // Phase C：主循环。心跳从 IDENTIFY/RESUME 发出后按
+                            // HELLO 给出的节奏起跳（此前是连接即裸跳 45s）
+                            let mut heartbeat_interval = tokio::time::interval(heartbeat_period);
+                            // 默认 Burst 在挂起恢复后把错过的心跳
+                            // 逐个补发——对端被心跳洪泛。Delay 从当前时刻重排。
+                            heartbeat_interval
+                                .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                            heartbeat_interval.tick().await; // skip first tick
+
+                            loop {
+                                tokio::select! {
+                                    msg = read.next() => {
+                                        match msg {
+                                            Some(Ok(Message::Text(text))) => {
+                                                // Parse QQ dispatch event
+                                                match serde_json::from_str::<QqDispatchEvent>(&text)
+                                                {
+                                                    Ok(event) => {
+                                                        // seq 推进（botgo saveSeq 对全部
+                                                        // 帧生效）：心跳 d 与 RESUME 续传
+                                                        // 都依赖它
+                                                        track_seq(&mut last_seq, event.s);
+
+                                                        match event.op {
+                                                            // op 层控制帧（无 t，必须按
+                                                            // op 路由——此前落 _ debug 臂）
+                                                            Some(OP_HEARTBEAT_ACK) => {
+                                                                debug!("[QQChannel] bot heartbeat ACK");
+                                                            }
+                                                            Some(OP_RECONNECT) => {
+                                                                // 服务端要求重连：会话凭据保持，
+                                                                // 重连握手走 RESUME 重放窗口
+                                                                info!("[QQChannel] server requested reconnect");
+                                                                break;
+                                                            }
+                                                            Some(OP_INVALID_SESSION) => {
+                                                                if parse_invalid_session_resumable(
+                                                                    event.d.as_ref(),
+                                                                ) {
+                                                                    // 会话仍有效：当前连接上立即 RESUME
+                                                                    if let (Some(sid), Some(seq)) =
+                                                                        (&session_id, last_seq)
+                                                                    {
+                                                                        let resume = build_resume_payload(
+                                                                            &format!("QQBot {token}"),
+                                                                            sid,
+                                                                            seq,
+                                                                        );
+                                                                        let sent = tokio::time::timeout(
+                                                                            std::time::Duration::from_secs(
+                                                                                WS_WRITE_TIMEOUT_SECS,
+                                                                            ),
+                                                                            write.send(Message::Text(
+                                                                                resume.to_string().into(),
+                                                                            )),
+                                                                        )
+                                                                        .await;
+                                                                        if sent.is_err() {
+                                                                            warn!("[QQChannel] resume frame send failed");
+                                                                            break;
+                                                                        }
+                                                                    } else {
+                                                                        // 无凭据可续：断开重连走 IDENTIFY
+                                                                        break;
+                                                                    }
+                                                                } else {
+                                                                    // 会话作废：清凭据，重连后重新 IDENTIFY
+                                                                    info!("[QQChannel] gateway session invalidated, will re-identify");
+                                                                    session_id = None;
+                                                                    last_seq = None;
+                                                                    break;
+                                                                }
+                                                            }
+                                                            _ => {
+                                                                // dispatch / 事件帧路由
+                                                                let event_type =
+                                                                    event.t.as_deref().unwrap_or("");
+
+                                                                match event_type {
+                                                                    "READY" => {
+                                                                        // 捕获 session_id（RESUME 重连凭据，
+                                                                        // 官方 botgo WSReadyData.session_id）
+                                                                        match event
+                                                                            .d
+                                                                            .as_ref()
+                                                                            .and_then(|d| {
+                                                                                d.get("session_id")
+                                                                            })
+                                                                            .and_then(|v| v.as_str())
+                                                                        {
+                                                                            Some(sid) => {
+                                                                                info!(session_id = %sid, "[QQChannel] bot READY, session captured");
+                                                                                session_id =
+                                                                                    Some(sid.to_string());
+                                                                            }
+                                                                            None => {
+                                                                                info!("[QQChannel] bot READY event received (no session_id in payload)");
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    "RESUMED" => {
+                                                                        info!("[QQChannel] bot RESUMED event received");
+                                                                    }
+                                                                    "C2C_MESSAGE_CREATE" => {
+                                                                if let Some(data) = &event.d {
+                                                                    // 去重接线（BUG-20261125-032）：
+                                                                    // RESUMED 重放同一 msg_id 在此拦截
+                                                                    let msg_id = data
+                                                                        .get("id")
+                                                                        .and_then(|v| v.as_str())
+                                                                        .unwrap_or("");
+                                                                    if Self::should_dispatch(
+                                                                        &processed_ids,
+                                                                        msg_id,
+                                                                    ) {
+                                                                        Self::handle_c2c_message(
+                                                                            data,
+                                                                            &bus_sender,
+                                                                            &allow_from,
+                                                                        );
+                                                                    } else {
+                                                                        debug!(msg_id = %msg_id, "[QQChannel] duplicate C2C message dropped");
+                                                                    }
+                                                                }
+                                                            }
+                                                            "GROUP_AT_MESSAGE_CREATE" => {
+                                                                if let Some(data) = &event.d {
+                                                                    let msg_id = data
+                                                                        .get("id")
+                                                                        .and_then(|v| v.as_str())
+                                                                        .unwrap_or("");
+                                                                    if Self::should_dispatch(
+                                                                        &processed_ids,
+                                                                        msg_id,
+                                                                    ) {
+                                                                        Self::handle_group_message(
+                                                                            data,
+                                                                            &bus_sender,
+                                                                            &allow_from,
+                                                                        );
+                                                                    } else {
+                                                                        debug!(msg_id = %msg_id, "[QQChannel] duplicate group message dropped");
+                                                                    }
+                                                                }
+                                                            }
+                                                            _ => {
+                                                                debug!(event_type = %event_type, "[QQChannel] bot unhandled event");
+                                                            }
+                                                        }
+                                                    }
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        // 解析失败诚实告警（BUG-20261130-085）：ws 帧已
+                                                        // 送达、JSON 解析失败零信号静默丢事件——
+                                                        // BUG-20261125-033 静默吞家族残留位点（该轮
+                                                        // 横向排查 grep 只扫 .json() 形态，未覆盖 ws
+                                                        // 帧 from_str 位点）。传输层正常，不计入
+                                                        // 重连/退避逻辑。
+                                                        warn!(
+                                                            error = %e,
+                                                            "[QQChannel] dispatch frame parse failed, event lost"
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            Some(Ok(Message::Ping(payload))) => {
+                                                // BUG-20261115-016：有界写，超时静默放弃本帧
+                                                let _ = tokio::time::timeout(
+                                                    std::time::Duration::from_secs(WS_WRITE_TIMEOUT_SECS),
+                                                    write.send(Message::Pong(payload)),
+                                                )
+                                                .await;
+                                            }
+                                            Some(Ok(Message::Close(frame))) => {
+                                                info!(frame = ?frame, "[QQChannel] bot WebSocket closed by server");
+                                                break;
+                                            }
+                                            Some(Ok(_)) => {}
+                                            Some(Err(e)) => {
+                                                warn!(error = %e, "[QQChannel] bot WebSocket stream error");
+                                                break;
+                                            }
+                                            None => {
+                                                info!("[QQChannel] bot WebSocket stream ended");
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    _ = heartbeat_interval.tick() => {
+                                        // 心跳：d = 最后收到的 seq（官方 botgo：
+                                        // Data = session.LastSeq，非 null）
+                                        let heartbeat = build_heartbeat_payload(last_seq);
+                                        // BUG-20261115-016：有界写，超时与发送失败同走 break 重连
+                                        if tokio::time::timeout(
+                                            std::time::Duration::from_secs(WS_WRITE_TIMEOUT_SECS),
+                                            write.send(Message::Text(heartbeat.to_string().into())),
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            warn!("[QQChannel] bot heartbeat send failed");
+                                            break;
+                                        }
+                                    }
+                                    _ = &mut cancel_rx => {
+                                        info!("[QQChannel] bot receive loop shutting down");
+                                        // BUG-20261115-016：关停路径 close 也有界（挂死连接上 close 同样可永远 pending）
+                                        let _ = tokio::time::timeout(
+                                            std::time::Duration::from_secs(WS_WRITE_TIMEOUT_SECS),
+                                            write.close(),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                }
+                            }
+                            // 内层循环退出（断流/Close/服务端要求重连）→ 本连接
+                            // 结束，落到循环尾退避重连。break 必须在 loop 体后的
+                            // 退出路径上：体内置放（曾错置于此）会把「处理完一帧/
+                            // 一次心跳」误判成「连接结束」——receive loop 永远只
+                            // 跑一轮就重连（clippy never_loop 抓出的锤击网关回归）
+                            break 'session;
                         }
                     }
                     Err(e) => {
