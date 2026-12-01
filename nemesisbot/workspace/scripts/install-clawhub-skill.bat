@@ -19,37 +19,37 @@ if "%OUTPUT_NAME%"=="" set OUTPUT_NAME=%SKILL_NAME%
 REM NemesisBot skills 目录
 set SKILL_DIR=%USERPROFILE%\.nemesisbot\workspace\skills\%OUTPUT_NAME%
 
-echo 📦 Installing '%SKILL_NAME%' from '%AUTHOR%'...
+echo [1/3] Installing '%SKILL_NAME%' from '%AUTHOR%'...
 echo.
 
 REM 创建目录
-echo 📁 Creating directory: %SKILL_DIR%
+echo Creating directory: %SKILL_DIR%
 if not exist "%SKILL_DIR%" mkdir "%SKILL_DIR%"
 
 REM 下载 SKILL.md
 set SKILL_URL=https://raw.githubusercontent.com/openclaw/skills/main/skills/%AUTHOR%/%SKILL_NAME%/SKILL.md
-echo 📥 Downloading from: %SKILL_URL%
+echo Downloading from: %SKILL_URL%
 
 curl -f -o "%SKILL_DIR%\SKILL.md" "%SKILL_URL%"
 
 if %ERRORLEVEL% EQU 0 (
     echo.
-    echo ✅ Skill '%OUTPUT_NAME%' installed successfully!
+    echo [OK] Skill '%OUTPUT_NAME%' installed successfully!
     echo.
-    echo 验证安装:
+    echo Verify installation:
     echo   nemesisbot skills list
     echo   nemesisbot skills show %OUTPUT_NAME%
     echo.
-    echo 使用:
+    echo Usage:
     echo   nemesisbot agent
     echo.
 ) else (
     echo.
-    echo ❌ Failed to download skill
-    echo 请检查:
-    echo   1. 作者名称是否正确
-    echo   2. Skill 名称是否正确
-    echo   3. 网络连接是否正常
+    echo [FAIL] Failed to download skill
+    echo Check:
+    echo   1. Author name is correct
+    echo   2. Skill name is correct
+    echo   3. Network connection is OK
     echo.
     exit /b 1
 )
