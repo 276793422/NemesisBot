@@ -279,7 +279,10 @@ fn typed_home_resolution() {
     // 类型段在场 → agents/{类型}/{id}/home
     let home =
         resolve_typed_agent_home_in_workspace(ws, Some("chat"), "0f3a9c2e8b7d4e1aa2c4d5e6f7081923");
-    assert_eq!(home, seg_home(Some("chat"), "0f3a9c2e8b7d4e1aa2c4d5e6f7081923"));
+    assert_eq!(
+        home,
+        seg_home(Some("chat"), "0f3a9c2e8b7d4e1aa2c4d5e6f7081923")
+    );
     let proj = resolve_typed_agent_home_in_workspace(ws, Some("project"), "abc");
     assert_eq!(proj, seg_home(Some("project"), "abc"));
     // 类型段缺席 → 存量扁平位（拍板 4：agents/{id}/home 永久保留）
