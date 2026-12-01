@@ -695,3 +695,63 @@ async fn s5_binding_registry_lifecycle_survives_restart() {
     );
     assert_eq!(after["reused"], json!(true));
 }
+
+// ---------------------------------------------------------------------------
+// s6（BUG-20261202-001）—— board.db 损坏：boot 必须降级存活，不许 panic 拒启
+// ---------------------------------------------------------------------------
+
+/// 原始缺陷：交付发布桥（publish::install）与 flow 引擎（FlowEngine::new）
+/// 两处 `expect("board feature 已启用，board_store 必在")` 把「编译期 cfg
+/// feature 启用」错当「运行期 store 必在」——board.db 打开失败（损坏/锁死/
+/// 权限）时 ctx 已降级 None（"(board.* disabled)" WARN）继续启动，随后装配
+/// expect panic 主线程死 = 一个 dashboard 本地库损坏打死整个 gateway
+/// （真机实录 log/r3632/b6：WARN 降级 4 行之后 panic 拒启）。
+/// 修复后：store 缺席 = 跳过装配 + warn；boot 存活 + board.* WSAPI 诚实报
+/// "board service not available"。
+#[tokio::test]
+async fn s6_corrupt_board_db_boots_degraded_not_panic() {
+    let _gate = live_gate().await;
+    let mut gw = ScenarioGateway::start("scn_s6_gw", vec![], |_| {}).await;
+
+    // 首 boot 造出 board.db（ctx 对 board feature 无条件开库建文件），
+    // 优雅停机让 WAL/SHM 落定，损坏面才纯净。
+    graceful_shutdown_gateway(gw.web_port, &gw.token)
+        .await
+        .expect("graceful shutdown #1");
+    gw.proc
+        .wait_for_exit(Duration::from_secs(EXIT_TIMEOUT_SECS))
+        .await
+        .expect("gateway exited after shutdown #1");
+    let board_db = gw.home.join("workspace").join("board").join("board.db");
+    assert!(board_db.exists(), "first boot must create board.db");
+
+    // 单点损坏：主库覆写垃圾字节并删 -wal/-shm 伴生（WAL 在场时 SQLite 走
+    // 恢复路径从 WAL 复活旧库，损坏根本不成立——实机电池 B5 同款教训）。
+    std::fs::remove_file(board_db.with_extension("db-wal")).ok();
+    std::fs::remove_file(board_db.with_extension("db-shm")).ok();
+    std::fs::write(&board_db, vec![0x4au8; 2048]).expect("overwrite board.db with junk");
+
+    // 重启：必须降级装配存活（修复前在此 panic 拒启，进程死）。
+    gw.proc = ManagedProcess::spawn(
+        "scn_s6_gw_corrupt",
+        &gw.bin,
+        &["--local", "gateway"],
+        gw.ws.path(),
+    )
+    .expect("respawn gateway with corrupt board.db");
+    gw.web_port = wait_restarted_web_port(&gw.home, &gw.token).await;
+    assert!(
+        gw.proc.is_running().await,
+        "gateway must survive corrupt board.db (degraded boot, not panic)"
+    );
+
+    // board.* WSAPI 诚实降级：require_board 明确报错，非 panic 非挂死。
+    let mut conn = gw.connect().await;
+    let err = wsapi(&mut conn, "board", "issue.list", json!({}))
+        .await
+        .expect_err("board.* must degrade honestly with corrupt board.db");
+    assert!(
+        err.contains("board service not available"),
+        "expected honest degradation error, got: {err}"
+    );
+}
