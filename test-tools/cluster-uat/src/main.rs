@@ -16259,9 +16259,14 @@ async fn main() {
             if agent_id.is_empty() {
                 return fail("T-MIG-1", format!("agents.create 无 agent_id: {created}"));
             }
-            // 种迁移载荷（逐字节核验基准）：<ws>/agents/<id>/home + <ws>/memory/agents/<id>。
+            // 种迁移载荷（逐字节核验基准）：实体 home 走 typed 收口位
+            // <ws>/agents/agent/<id>/home（2026-11-30 实体收口，旧扁平位
+            // 只剩会话存量语义——手拼扁平路径种载荷=打包位无内容，transfer
+            // 空目录过不了分块，B 端 commit「迁移载荷未到场」确定性红，
+            // BUG-20261201-147）；memory 命名空间未收口仍走
+            // <ws>/memory/agents/<id>。路径一律 nemesis-path 真相源函数。
             let a_ws = ws_a.home().join("workspace");
-            let a_home = a_ws.join("agents").join(&agent_id).join("home");
+            let a_home = nemesis_path::resolve_agent_home_in_workspace(&a_ws, &agent_id);
             std::fs::create_dir_all(a_home.join("sub")).ok();
             if let Err(e) = std::fs::write(a_home.join("notes.md"), "TMIG1-HOME-MARKER\n") {
                 return fail("T-MIG-1", format!("种 home 文件失败: {e}"));
@@ -16355,12 +16360,12 @@ async fn main() {
             if info.get("name").and_then(|v| v.as_str()) != Some("T-MIG1 迁移工") {
                 return fail("T-MIG-1", format!("B 端记录 name 丢失: {info}"));
             }
-            let b_home = ws_b
-                .home()
-                .join("workspace")
-                .join("agents")
-                .join(&agent_id)
-                .join("home");
+            // B 端落位 = rewrite_record_for_target 的真相源派生位（同
+            // typed 收口位；exec_root 断言同锚）。
+            let b_home = nemesis_path::resolve_agent_home_in_workspace(
+                &ws_b.home().join("workspace"),
+                &agent_id,
+            );
             if info.get("exec_root").and_then(|v| v.as_str()) != Some(b_home.to_string_lossy().as_ref())
             {
                 return fail("T-MIG-1", format!("B 端 exec_root 未重派生到 B 工作区: {info}"));
