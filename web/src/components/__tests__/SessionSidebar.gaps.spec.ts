@@ -570,12 +570,14 @@ describe('SessionSidebar 暂停（B11）与徽标', () => {
     expect(await run('90 分钟')).toBe('5400')
     expect(await run('2 小时')).toBe('7200')
     expect(await run('3 天')).toBe('259200')
-    // 远期固定时刻：snooze 拒绝过去时刻（SessionSidebar.vue 未来守卫），
-    // 硬编码近期日期会在日期翻过后必然红（2026-12-01T00:00Z 在 UTC 午夜后
-    // 变过去时刻 → 守卫拦截 → snooze 零调用 → 断言 undefined，BUG-20261201-138）。
-    // 用远期日期保住「无毫秒 Z 后缀 → .000Z 规格化」断言且不再过期。
-    const iso = await run('2030-01-01T00:00:00Z')
-    expect(iso).toBe('2030-01-01T00:00:00.000Z')
+    // 未来时刻动态生成（BUG-20261201-138 二次补充：首修为 2030 远期定日，
+    // 定日只是推迟炸弹未拆除，动态生成永久免疫）；输入剥毫秒，保留
+    // 「无毫秒 Z → .000Z 规格化」断言面。
+    const isoInput = new Date(Date.now() + 3_600_000)
+        .toISOString()
+        .replace(/\.\d{3}Z$/, 'Z')
+    const iso = await run(isoInput)
+    expect(iso).toBe(new Date(isoInput).toISOString())
     w.unmount()
   })
 
