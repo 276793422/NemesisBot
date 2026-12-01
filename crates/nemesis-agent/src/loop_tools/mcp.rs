@@ -818,7 +818,8 @@ LLM 日志:
 子命令:
   list               列出本 home 的会话（key / turns / messages / updated）
   show <key>         显示某会话的轮次边界表（选 fork --at 用）
-  fork <key> --at <N>  在轮次边界分叉出新会话 key"#
+  fork <key> --at <N>  在轮次边界分叉出新会话 key
+  homes-audit        孤儿 home 树对账（--delete --yes 删除可删除孤儿；锚漂移只列不删）"#
             .to_string()),
 
         "credentials" => Ok(r#"## credentials — 模型 API key 迁移 credentials.yaml

@@ -464,11 +464,33 @@ fn test_busy_timeout_lets_incremental_append_through_external_lock() {
     });
 
     // 放行点 = 文件行可见（严格先于索引插入尝试；30s 预算只兜调度极端
-    // 延迟，正常 <10ms）。
+    // 延迟，正常 <10ms）。v3 记录面接线后 assigned 键的 chat_log 落树内
+    // （agents/{类型}/{id}/home/chat_log.jsonl），平面路径手拼恒等不到
+    // （a40f456b7 sweep 漏改本处；truncate 测试同因已改分派读）——按
+    // meta sidecar 锚解析真实记录位（sidecar 定形期先于首行落盘，恒在
+    // 场）；sidecar 缺席 = 未分配档回落平面。纯 fs 只读不触碰索引互斥：
+    // 放行点必须先于插入尝试可见，不能经任何取锁读法（write_chat_entry
+    // 持 fts_guard 跨「文件写 + 索引插行」）。
     let stem = k.replace(':', "_");
-    let path = nemesis_path::default_path_manager()
-        .sessions_log_dir()
-        .join(format!("{stem}.jsonl"));
+    let pm = nemesis_path::default_path_manager();
+    let logs_dir = pm.sessions_log_dir();
+    let flat = logs_dir.join(format!("{stem}.jsonl"));
+    let tree = std::fs::read_to_string(logs_dir.join(format!("{stem}.meta.json")))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|meta| {
+            let t = meta["home_type"].as_str()?;
+            let id = meta["home_agent_id"].as_str()?;
+            Some(
+                pm.workspace()
+                    .join("agents")
+                    .join(t)
+                    .join(id)
+                    .join("home")
+                    .join("chat_log.jsonl"),
+            )
+        });
+    let path = tree.unwrap_or(flat);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let seen = std::fs::read_to_string(&path)
