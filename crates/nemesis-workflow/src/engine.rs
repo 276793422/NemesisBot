@@ -2286,6 +2286,7 @@ impl WorkflowEngine {
                 let execution_id = execution.id.clone();
                 let fired_at_ms = Arc::new(std::sync::atomic::AtomicI64::new(0));
                 let stamp = fired_at_ms.clone();
+                let engine_weak = self.self_weak.get().cloned();
                 Some((
                     tokio::spawn(async move {
                         tokio::time::sleep(std::time::Duration::from_secs(budget)).await;
@@ -2299,7 +2300,22 @@ impl WorkflowEngine {
                             budget_secs = budget,
                             "wall clock budget exceeded — cancelling execution"
                         );
+                        // BUG-20261201-151：直发 token 保收口归属链原样工作
+                        // （fired_at_ms 戳 → user_cancel_precedes_watchdog
+                        // 时间戳裁决 → Failed + 墙钟注记；改走 cancel_
+                        // execution 会让它的 ended_at 与戳同毫秒击穿 `<=`
+                        // 平局归用户的裁决，且其早退竞态臂不再驱动 unwind）。
+                        // 级联另走 cancel_subworkflow_children 补齐：直发
+                        // token 会丢 executor future，sub_workflow 子执行的
+                        // run future 从此无人收口（Running 永滞/账本不收/
+                        // 事件不发/非终态 checkpoint 复活）——用户取消路径
+                        // （cancel_execution）已有的级联语义在此对齐。bare
+                        // 引擎（非 Arc）无 self_weak：诚实跳过级联（该形态
+                        // 本就无常驻兜底面，cron spawn 同款纪律）。
                         token.cancel();
+                        if let Some(engine) = engine_weak.and_then(|w| w.upgrade()) {
+                            engine.cancel_subworkflow_children(&execution_id).await;
+                        }
                     }),
                     fired_at_ms,
                     budget,
@@ -2789,7 +2805,11 @@ impl WorkflowEngine {
 
                 if node_state == ExecutionState::Waiting {
                     execution.state = ExecutionState::Waiting;
-                    execution.ended_at = Some(Local::now());
+                    // BUG-20261201-153：Waiting 非终态，ended_at 必须空——
+                    // 「Waiting 不是结束」戒律（run_async Completed 臂缺陷 10
+                    // 修复与 restore 臂同款）。旧实现盖 Some(now)，按
+                    // ended_at 非空判完结的观察方会把人工审批挂起当已完结。
+                    execution.ended_at = None;
                     let updated = execution.clone();
                     {
                         let mut execs = self.executions.write().await;
@@ -2926,10 +2946,15 @@ impl WorkflowEngine {
     /// - 账本：早退臂尚未过递归闸，begin_run 未调用，settle 落空 =
     ///   无害 no-op（cancel_execution token 缺席臂同款判别），照走保持
     ///   「先收账后发事件」不变式。
-    /// - 不落终态 checkpoint：早退臂之前不存在任何 checkpoint
-    ///   （save_checkpoint 只在跑起来之后发生），restore_incomplete_
-    ///   executions 按 id 找 checkpoint 找不到即跳过，无复活面；
-    ///   cancel 的 checkpoint 件是为翻既有非终态快照，此处无此物。
+    /// - 终态 checkpoint（BUG-20261201-152）：旧理由「早退臂之前不存在
+    ///   任何 checkpoint（save_checkpoint 只在跑起来之后发生）」只对新鲜
+    ///   run 成立——restore_incomplete_executions 复活的 Running 执行盘上
+    ///   本就带着非终态快照（restore 只跳过 terminal||all_completed），
+    ///   这类执行走 run_async 撞早退臂时 map 翻 Failed 而盘上快照不翻 =
+    ///   下次重启 Failed 执行复活成 Running 僵尸。cancel_execution 为同
+    ///   一原因写终态 checkpoint（先例），此处补齐：best-effort + loud
+    ///   warn，不遮蔽收口结果；此前无 checkpoint 的新鲜执行会多落一份
+    ///   终态快照（restore 按 terminal 跳过，无复活面）。
     /// - 只发观察者事件、不发布触发器事件：run 从未进调度器，
     ///   workflow.failed 触发器级联（事件触发型 workflow）对从未执行
     ///   的 run 无意义；closed 臂在停机窗口里发布触发器事件还会诱发
@@ -2950,6 +2975,36 @@ impl WorkflowEngine {
             execution.clone()
         };
         self.persist_execution(&updated).await;
+        // BUG-20261201-152：翻盘上非终态快照为终态（cancel_execution 同款
+        // 构造——variables/node_results 重建 wf_ctx，见「变量回写」注释）。
+        let wf_ctx = {
+            let ctx = WorkflowContext::new(updated.input.clone());
+            for (k, v) in &updated.variables {
+                ctx.set_var(k, v.clone());
+            }
+            for (nid, nr) in &updated.node_results {
+                ctx.set_node_result(nid, nr.clone());
+            }
+            ctx
+        };
+        if let Err(e) = self
+            .save_checkpoint(
+                execution_id,
+                &updated.workflow_name,
+                &wf_ctx,
+                None,
+                None,
+                true,
+            )
+            .await
+        {
+            warn!(
+                target: "nemesis_workflow::engine",
+                execution_id = %execution_id,
+                error = %e,
+                "failed to save terminal checkpoint on early-run failure (stale checkpoint may resurrect this execution on restart)"
+            );
+        }
         nemesis_taskstore::ledger::settle_run(
             &nemesis_taskstore::ledger::workflow_run_id(execution_id),
             "failed",
@@ -3102,59 +3157,36 @@ impl WorkflowEngine {
             );
             self.emit_terminal_event(&updated).await;
         } else {
-            // BUG-20261129-004 孤儿检测兜底：token 在场臂的判别前提是
-            // 「有活的 run_async/resume future 会在收口尾段摘 token +
-            // settle + emit」——但该 future 可能已死（sub_workflow 节点
-            // 内联 await `engine.run`，父执行取消时 scheduler 的 select
-            // 臂丢 executor future → 内层 run future 连带 drop → 子执行
-            // 无人收口：状态被本方法翻 Cancelled、token 永滞、settle/
-            // emit 被本臂跳过，workflow_chat 互斥守卫等不到 Cancelled
-            // 事件永久滞留）。延时复查：活收口尾段必摘 token
-            // （BUG-20261120-038 语义），超窗 token 仍在 = 孤儿 → 补
-            // settle + 终态事件 + 摘 token。摘除同时是「至多补一次」的
-            // 栅栏（活收口先到先摘，本任务看到缺席即退）。非 Arc 构造
-            // （CLI bare engine）upgrade 不到 → 诚实跳过（cron spawn
-            // 同款纪律：无常驻运行时则无此兜底面）。
-            if let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) {
-                let orphan_id = id.to_string();
-                tokio::spawn(async move {
-                    tokio::time::sleep(WORKFLOW_ORPHAN_CANCEL_CHECK_DELAY).await;
-                    if engine.cancel_tokens.remove(&orphan_id).is_some() {
-                        warn!(
-                            target: "nemesis_workflow::engine",
-                            execution_id = %orphan_id,
-                            "orphaned execution detected: run future was dropped without \
-                             settling (parent cancel dropped the executor future); \
-                             settling ledger + emitting Cancelled event retroactively"
-                        );
-                        let exec = engine.executions.read().await.get(&orphan_id).cloned();
-                        if let Some(exec) = exec {
-                            nemesis_taskstore::ledger::settle_run(
-                                &nemesis_taskstore::ledger::workflow_run_id(&orphan_id),
-                                "cancelled",
-                                None,
-                            );
-                            engine.emit_terminal_event(&exec).await;
-                        }
-                    }
-                });
-            }
+            // BUG-20261129-004 孤儿检测兜底（BUG-20261201-151 抽出为
+            // spawn_orphan_reap_check——看门狗/close 直发 token 的路径同样
+            // 需要它回收死 future 的残余 token）。
+            self.spawn_orphan_reap_check(id);
         }
 
-        // BUG-20261129-004 级联取消：父执行取消时，进行中/挂起的
-        // sub_workflow 子执行已注定孤儿——父 scheduler 收口路径会丢弃
-        // sub_workflow 节点的 executor future（select 臂），子执行的
-        // run future 从此无人收口（见上方孤儿检测兜底）。逐层连带取消
-        // 把每个子送回同一完整取消路径（Waiting 子走 token 缺席臂的
-        // settle+emit；Running 子的滞留 token 由孤儿检测兜底回收）。
-        // 工作队列迭代而非递归 await（sub_workflow 链无深度上限，深链
-        // 递归 future 会膨胀）；seen 防环（注册期环闸之外的双保险）。
-        // cancel_all_running 与本级联并存幂等：级联已取消的子再被逐个
-        // cancel 时状态检查拒绝，只是 estop 返回列表少记子 id（日志面，
-        // 无功能影响）。
-        let mut cascade_queue = vec![id.to_string()];
+        // BUG-20261129-004 级联取消（BUG-20261201-151 抽出为
+        // cancel_subworkflow_children——看门狗/close 直发 token 的路径同样
+        // 需要级联，见该方法注释）。
+        self.cancel_subworkflow_children(id).await;
+
+        Ok(updated)
+    }
+
+    /// BUG-20261201-151：级联取消 `parent_id` 的 sub_workflow 子执行（自
+    /// cancel_execution 抽出——看门狗/close 直发 token 的路径同样需要级
+    /// 联）。父执行取消时，进行中/挂起的 sub_workflow 子执行已注定孤儿
+    /// ——父 scheduler 收口路径会丢弃 sub_workflow 节点的 executor future
+    /// （select 臂），子执行的 run future 从此无人收口（见
+    /// spawn_orphan_reap_check）。逐层连带取消把每个子送回同一完整取消
+    /// 路径（Waiting 子走 token 缺席臂的 settle+emit；Running 子的滞留
+    /// token 由孤儿检测兜底回收）。工作队列迭代而非递归 await
+    /// （sub_workflow 链无深度上限，深链递归 future 会膨胀）；seen 防环
+    /// （注册期环闸之外的双保险）。cancel_all_running / 用户取消 / 看门
+    /// 狗 / close 与本级联并存幂等：级联已取消的子再被逐个 cancel 时状
+    /// 态检查拒绝，只是 estop 返回列表少记子 id（日志面，无功能影响）。
+    async fn cancel_subworkflow_children(&self, parent_id: &str) {
+        let mut cascade_queue = vec![parent_id.to_string()];
         let mut cascade_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        while let Some(parent_id) = cascade_queue.pop() {
+        while let Some(current_id) = cascade_queue.pop() {
             let children: Vec<String> = {
                 let execs = self.executions.read().await;
                 execs
@@ -3162,14 +3194,14 @@ impl WorkflowEngine {
                     .filter(|(_, e)| {
                         matches!(e.state, ExecutionState::Running | ExecutionState::Waiting)
                             && subworkflow_parent_of(&e.trigger_source).as_deref()
-                                == Some(parent_id.as_str())
+                                == Some(current_id.as_str())
                     })
                     .map(|(cid, _)| cid.clone())
                     .collect()
             };
             for child_id in children {
-                // Box::pin 断 async fn 递归（级联再经 cancel_execution 的
-                // 级联段回到此处；resume_subworkflow_node 同款先例）。
+                // Box::pin 断 async fn 递归（级联再经 cancel_execution 回到
+                // 此处；resume_subworkflow_node 同款先例）。
                 if cascade_seen.insert(child_id.clone())
                     && Box::pin(self.cancel_execution(&child_id)).await.is_ok()
                 {
@@ -3177,8 +3209,45 @@ impl WorkflowEngine {
                 }
             }
         }
+    }
 
-        Ok(updated)
+    /// BUG-20261201-151：孤儿复查兜底（自 cancel_execution 抽出——看门
+    /// 狗/close 直发 token 的路径同样需要它）。token 在场臂的判别前提是
+    /// 「有活的 run_async/resume future 会在收口尾段摘 token + settle +
+    /// emit」——但该 future 可能已死（sub_workflow 节点内联 await
+    /// `engine.run`，父执行取消时 scheduler 的 select 臂丢 executor
+    /// future → 内层 run future 连带 drop → 子执行无人收口：状态被翻
+    /// Cancelled、token 永滞、settle/emit 被跳过，workflow_chat 互斥守卫
+    /// 等不到 Cancelled 事件永久滞留）。延时复查：活收口尾段必摘 token
+    /// （BUG-20261120-038 语义），超窗 token 仍在 = 孤儿 → 补 settle +
+    /// 终态事件 + 摘 token。摘除同时是「至多补一次」的栅栏（活收口先到
+    /// 先摘，本任务看到缺席即退）。非 Arc 构造（CLI bare engine）upgrade
+    /// 不到 → 诚实跳过（cron spawn 同款纪律：无常驻运行时则无此兜底面）。
+    fn spawn_orphan_reap_check(&self, id: &str) {
+        if let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) {
+            let orphan_id = id.to_string();
+            tokio::spawn(async move {
+                tokio::time::sleep(WORKFLOW_ORPHAN_CANCEL_CHECK_DELAY).await;
+                if engine.cancel_tokens.remove(&orphan_id).is_some() {
+                    warn!(
+                        target: "nemesis_workflow::engine",
+                        execution_id = %orphan_id,
+                        "orphaned execution detected: run future was dropped without \
+                         settling (parent cancel dropped the executor future); \
+                         settling ledger + emitting Cancelled event retroactively"
+                    );
+                    let exec = engine.executions.read().await.get(&orphan_id).cloned();
+                    if let Some(exec) = exec {
+                        nemesis_taskstore::ledger::settle_run(
+                            &nemesis_taskstore::ledger::workflow_run_id(&orphan_id),
+                            "cancelled",
+                            None,
+                        );
+                        engine.emit_terminal_event(&exec).await;
+                    }
+                }
+            });
+        }
     }
 
     /// Cancel every Running/Waiting execution in one shot（estop 联动入口，
@@ -3478,6 +3547,7 @@ impl WorkflowEngine {
                 let execution_id = execution.id.clone();
                 let fired_at_ms = Arc::new(std::sync::atomic::AtomicI64::new(0));
                 let stamp = fired_at_ms.clone();
+                let engine_weak = self.self_weak.get().cloned();
                 Some((
                     tokio::spawn(async move {
                         tokio::time::sleep(std::time::Duration::from_secs(budget)).await;
@@ -3491,7 +3561,15 @@ impl WorkflowEngine {
                             budget_secs = budget,
                             "wall clock budget exceeded during resume — cancelling execution"
                         );
+                        // BUG-20261201-151：同 run 段看门狗——直发 token 保收
+                        // 口归属链原样（戳先于 fire 的序约束不变），级联另走
+                        // cancel_subworkflow_children 补齐（sub_workflow 子
+                        // 执行在 resume 段同样经父 scheduler select 臂丢
+                        // future）；bare 引擎诚实跳过级联。
                         token.cancel();
+                        if let Some(engine) = engine_weak.and_then(|w| w.upgrade()) {
+                            engine.cancel_subworkflow_children(&execution_id).await;
+                        }
                     }),
                     fired_at_ms,
                     budget,
@@ -3940,7 +4018,11 @@ impl WorkflowEngine {
     /// `start_execution` will return an error. **In-flight executions are
     /// cancelled**: every live cancellation token is fired (scheduler + node
     /// executors bail out; each execution settles as `Cancelled` through its
-    /// own run/resume 收口尾段), then the token table is cleared.
+    /// own run/resume 收口尾段), then each is checked for sub_workflow 子执
+    /// 行级联取消 + 孤儿复查。token 表不再整体清空——活 run 的收口尾段摘
+    /// 自己的 token，死 future 的残余 token 由孤儿任务 2s 后回收 + 补收口
+    /// （清表会拔掉孤儿检测的 token 栅栏：补收口任务靠 `cancel_tokens.
+    /// remove` 判孤儿且防重入）。
     /// `test_close_cancels_all_in_flight` 钉住该语义。
     /// （BUG-20261125-039：此前 doc 写「In-progress executions are not
     /// automatically cancelled (they will complete naturally)」——与代码及
@@ -3951,10 +4033,24 @@ impl WorkflowEngine {
         *closed = true;
 
         // Cancel all in-flight executions so scheduler + node executors exit.
-        for entry in self.cancel_tokens.iter() {
-            entry.cancel();
+        // BUG-20261201-151：直发 token（收口尾段路径原样）之外逐个补级联
+        // 取消与孤儿复查——直发 token 会丢 executor future，sub_workflow
+        // 子执行无人收口（见 cancel_subworkflow_children 注释）；孤儿复查
+        // 兼回收历史死 future 的滞留 token（旧 clear() 的卫生职责由它接
+        // 管）。先快照 (id, token) 再逐个处理：DashMap 迭代持分片锁，不能
+        // 跨 await。放 closed 写锁后再逐个取消——cancel 路径会发终态事件，
+        // 观察者（如 workflow_chat 守卫释放路径）可能读 is_closed。
+        let in_flight: Vec<(String, CancellationToken)> = self
+            .cancel_tokens
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect();
+        drop(closed);
+        for (id, token) in in_flight {
+            token.cancel();
+            self.cancel_subworkflow_children(&id).await;
+            self.spawn_orphan_reap_check(&id);
         }
-        self.cancel_tokens.clear();
     }
 
     /// Check whether the engine is closed.
