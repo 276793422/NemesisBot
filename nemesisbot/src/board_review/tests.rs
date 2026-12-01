@@ -7423,7 +7423,9 @@ async fn check_plan_covered_allows_auto_accept_and_coding_delivery_row() {
                     "patch_path": "logs/deliveries/t-checkplan-ok.patch",
                     "repo_base_sha": "a".repeat(40),
                     "checks": [
-                        // 归一子串覆盖：跑得比计划更细（lib）也算覆盖。
+                        // token 边界覆盖：跑得比计划更细（lib）也算覆盖
+                        //（BUG-20261202-013 后语义：token 序列包含仍覆盖，
+                        // 同 token 粘连的相邻名命令才被拒）。
                         {"tool": "exec", "cmd": "cargo test -p demo --lib", "ok": true, "summary": "5 passed"}
                     ],
                     "checks_binds": {
