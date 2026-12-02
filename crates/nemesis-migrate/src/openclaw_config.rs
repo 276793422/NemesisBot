@@ -135,6 +135,20 @@ pub fn convert_config(data: &HashMap<String, Value>) -> (Value, Vec<String>) {
         }
     }
 
+    // BUG-20261202-025：defaults.model 推断形态优先。agents.defaults.llm
+    // 推断自 defaults.model（上方同源 infer_provider_from_model），而下方
+    // providers→model_list 固定表是硬编码预设名；用户实际模型 ≠ 预设名时
+    // （如 defaults.model="glm-4.7" vs 固定表 "zhipu/glm-4.7-flash"），llm
+    // 引用在 model_name 精确 / model 精确 / CI / bare-suffix 四层查表全不
+    // 命中 → 首启静默换模型或落无 key inference fallback。provider 匹配时
+    // 条目与 llm 同源取值；缺省 / provider 不匹配维持固定表预设。
+    let defaults_model = data
+        .get("agents")
+        .and_then(|v| v.get("defaults"))
+        .and_then(|v| v.get("model"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
     // Process providers
     if let Some(providers) = data.get("providers").and_then(|v| v.as_object()) {
         for (name, val) in providers {
@@ -165,6 +179,16 @@ pub fn convert_config(data: &HashMap<String, Value>) -> (Value, Vec<String>) {
                 "gemini" => ("gemini/gemini-2.0-flash-exp", "gemini-2.0-flash"),
                 _ => continue,
             };
+            let (model_identifier, model_name) = if !defaults_model.is_empty()
+                && infer_provider_from_model(defaults_model) == name.as_str()
+            {
+                (
+                    format!("{}/{}", name, defaults_model),
+                    defaults_model.to_string(),
+                )
+            } else {
+                (model_identifier.to_string(), model_name.to_string())
+            };
 
             if !api_key.is_empty() || !api_base.is_empty() {
                 let mc = serde_json::json!({
@@ -175,9 +199,9 @@ pub fn convert_config(data: &HashMap<String, Value>) -> (Value, Vec<String>) {
                 });
 
                 if let Some(model_list) = config["model_list"].as_array_mut() {
-                    let exists = model_list
-                        .iter()
-                        .any(|m| m.get("model_name").and_then(|v| v.as_str()) == Some(model_name));
+                    let exists = model_list.iter().any(|m| {
+                        m.get("model_name").and_then(|v| v.as_str()) == Some(model_name.as_str())
+                    });
                     if !exists {
                         model_list.push(mc);
                     }

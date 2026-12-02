@@ -95,7 +95,9 @@ impl PluginsHandler {
         let files = tokio::task::spawn_blocking(move || -> Result<usize, String> {
             std::fs::write(&zip_path_sb, &bytes).map_err(|e| format!("写入失败：{e}"))?;
             // 覆盖重下 = 先清旧解包目录（Windows AV/索引器瞬时句柄 → 韧性重试）。
-            if devkit_dir_sb.exists() && !release_fetch::remove_dir_all_resilient(&devkit_dir_sb) {
+            if devkit_dir_sb.exists()
+                && !nemesis_utils::fsutil::remove_dir_all_resilient(&devkit_dir_sb)
+            {
                 return Err(format!(
                     "旧开发包目录清除失败（被占用？）：{}",
                     devkit_dir_sb.display()

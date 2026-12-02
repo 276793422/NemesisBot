@@ -210,9 +210,10 @@ const loadError = ref('')
 const workdir = ref('')
 const showProjectModal = ref(false)
 
-// ---- 知识库（天工系统 v1，2026-11-26）：knowledge.get/set 前端面 ----
+// ---- 知识库（天工系统 v1，2026-11-26；项目臂 2026-12-01）：knowledge.get/set 前端面 ----
 // 静态卡显示开关态 + 配对数；设置窗（KnowledgeSettingsModal）负责编辑。
-// 项目会话不支持（后端 knowledge.* 诚实报错，卡片直接注记不发请求）。
+// 项目会话与主会话同面（后端项目臂落镜像 home 域配置；镜像记录缺位 =
+// 后端诚实报错 → 暂不可用卡）。
 // get 失败静默（知识库是可选面——headless 早期/旧网关无此命令，卡片显示
 // 暂不可用即可，不弹错误噪音）。
 interface KnowledgeInfo {
@@ -226,13 +227,6 @@ const showKnowledgeModal = ref(false)
 
 async function fetchKnowledge(): Promise<void> {
   if (!props.sessionId) return
-  // 项目会话：v1 不支持（后端会诚实报错，但前端明知归属就别发请求制造
-  // 错误噪音——卡片直接注记）。归属判定经 resolvedProject（注册表单一
-  // 裁决点，装配早于本调用——sessionId watch 在 store 就绪后触发）。
-  if (knowledgeIsProjectSession.value) {
-    knowledgeSupported.value = false
-    return
-  }
   try {
     const data = await request('knowledge', 'get', { session_id: props.sessionId })
     knowledgeInfo.value = data as KnowledgeInfo
@@ -241,9 +235,6 @@ async function fetchKnowledge(): Promise<void> {
     knowledgeSupported.value = false
   }
 }
-
-/** 项目会话（v1 不支持知识库）：identity 归属项目 = 注册表解析命中。 */
-const knowledgeIsProjectSession = computed(() => resolvedProject.value != null)
 
 /** 知识库卡徽标文案。 */
 const knowledgeBadge = computed(() => {
@@ -464,8 +455,12 @@ async function wqDelete(row: WqRow): Promise<void> {
  *  session_allow 例外：empty（未开启=常态）也渲染——开关是「状态开关」
  *  不是资源清单，只在已开启态可见 = 用户没有从面板开启的入口（死锁）。 */
 const PENDING_IDS = new Set(['approvals_pending', 'questions_pending'])
-const cardCategories = computed(() =>
-  Object.entries(categories.value)
+/** 资源卡流（含知识库伪卡）。知识库不是后端类目——按文档口径（天工 v1
+ *  交付报告 M4「【检查点】卡片下方新增【知识库】卡片」）插队进卡流：
+ *  检查点卡（order 110）在场 → 紧随其后；缺席（fixture / 异常形态）→
+ *  卡流尾部兜底（v1 旧行为），卡片恒在场。 */
+const cardCategories = computed(() => {
+  const arr = Object.entries(categories.value)
     .filter(([id, c]) =>
       (c.status === 'ok' || id === 'session_allow')
       && id !== 'execution'
@@ -473,8 +468,16 @@ const cardCategories = computed(() =>
       && id !== 'waiting_queue'
       && !PENDING_IDS.has(id))
     .filter(([, c]) => !(c.transient && c.total === 0))
-    .sort((a, b) => a[1].order - b[1].order),
-)
+    .sort((a, b) => a[1].order - b[1].order)
+  const knowledge: [string, CategoryEntry] = [
+    'knowledge',
+    { label: '知识库', order: 115, transient: false, status: 'ok', total: 0 },
+  ]
+  const ci = arr.findIndex(([id]) => id === 'checkpoint')
+  if (ci >= 0) arr.splice(ci + 1, 0, knowledge)
+  else arr.push(knowledge)
+  return arr
+})
 
 /** CTA 空态卡：cron/hooks_global 空态 = 最需要入口的时刻，单独渲染跳转
  *  小卡（否则只有「+ 设置」过后的 ok 态才有入口，空态反而没路可走）。 */
@@ -512,6 +515,17 @@ const sessionTitle = computed(() =>
 const projectPath = computed(() =>
   typeof identitySummary.value.project_path === 'string' ? identitySummary.value.project_path : '',
 )
+/** 会话自身 home（v3 typed 实体树；identity summary.home，会话作用域）。
+ *  头部「目录」行数据源；未绑定 = ''（行隐藏）。 */
+const sessionHome = computed(() =>
+  typeof identitySummary.value.home === 'string' ? identitySummary.value.home : '',
+)
+/** home 目录是否已在盘（惰性物化面）：false = title 注记「尚未生成」。 */
+const sessionHomeExists = computed(() => identitySummary.value.home_exists === true)
+/** identity 卡在场且 ok（= meta 侧车存在）：目录行三态判别的分母——
+ *  ok + 无 home = 旧版平面会话（提示行）；identity Empty（meta 全缺，
+ *  全新/极简形态）= 三行目录信息都不显示。 */
+const identityOk = computed(() => categories.value['identity']?.status === 'ok')
 
 // ---- ＋项目分叉 / 附加放行目录显示（2026-11-25）----
 
@@ -666,7 +680,9 @@ async function fetchResources(): Promise<void> {
   }
 }
 
-/** 拉工作目录（挂载一次；失败静默——头部只少一行）。 */
+/** 拉工作目录（挂载/切会话各一次；失败静默）。2026-12-01 起头部「目录」
+ *  行改会话自身 home（identity summary），本值只剩知识库 code_root 下拉
+ *  候选（执行工作目录语义）一个消费点。 */
 async function fetchWorkdir(): Promise<void> {
   try {
     const data = await request('system', 'status')
@@ -926,13 +942,29 @@ function subagentElapsed(row: Record<string, unknown>): string {
         :title="`${d}（附加放行目录，点击在文件管理器中打开；重启网关后围栏生效）`"
         @click="openPathInExplorer(d)"
       >└ 附加：{{ truncPath(d, 28) }}</div>
+      <!-- 会话自身目录（2026-12-01）：v3 typed 实体树 home（identity
+           summary.home，会话作用域）。此前取 system.status 全局 workspace
+           ——不是会话作用域，所有会话恒显示主 workspace 根。
+           home 未绑定 = 旧版平面会话（v3 会话目录机制前的存量，或独立
+           聊天页/三方直发无锚落 legacy 键——legacy 为 v3 不分配档永不入
+           树），置灰自解释行替代静默隐藏（用户看到即知道为什么没有目录、
+           影响是什么）；home_exists=false（惰性物化：绑定 ≠ 目录在盘）=
+           title 诚实注记，不拦点击（fs.open 失败走 toast）。 -->
       <div
-        v-if="workdir"
+        v-if="sessionHome"
         class="srp-sub srp-sub-link"
-        data-test="srp-open-workdir"
-        :title="`${workdir}（点击在文件管理器中打开）`"
-        @click="openPathInExplorer(workdir)"
-      >目录：{{ truncPath(workdir, 36) }}</div>
+        data-test="srp-open-session-home"
+        :title="sessionHomeExists
+          ? `${sessionHome}（点击在文件管理器中打开）`
+          : `${sessionHome}（尚未生成，首次使用时自动创建；点击仍可尝试打开）`"
+        @click="openPathInExplorer(sessionHome)"
+      >目录：{{ truncPath(sessionHome, 36) }}</div>
+      <div
+        v-else-if="identityOk"
+        class="srp-sub srp-sub-dim"
+        data-test="srp-session-home-flat"
+        title="该会话为旧版平面形态：没有独立的会话目录。多见于早期版本创建的存量会话，或从独立聊天页/外部直发的消息（未绑定会话锚）。资产分散在全局位置，聊天、历史与工具功能均不受影响。"
+      >目录：—（旧形态会话，无独立目录）</div>
     </div>
 
     <!-- 会话工具分节（2026-11-19 拆分迁移）：分享/委派/思考强度三键从
@@ -1164,14 +1196,48 @@ function subagentElapsed(row: Record<string, unknown>): string {
         </ul>
       </div>
 
-      <!-- 资源卡流 -->
+      <!-- 资源卡流（含知识库伪卡：head/body 形态与通用卡不同——无折叠、
+           ⚙ 设置入口，整卡特化；两分支同旧独立卡逐字节平移） -->
       <div
         v-for="[id, c] in cardCategories"
         :key="id"
         class="srp-card"
-        :class="{ 'srp-collapsed': collapsedCards.has(id) }"
+        :class="{ 'srp-collapsed': collapsedCards.has(id), 'srp-knowledge': id === 'knowledge' }"
+        :data-test="id === 'knowledge' && knowledgeSupported && knowledgeInfo ? 'srp-knowledge-card' : undefined"
       >
-        <button class="srp-card-head clickable" type="button" @click="toggleCard(id)">
+        <!-- 知识库伪卡（文档口径 v1 M4「检查点卡下方」）：两分支平移自旧
+             独立卡——正常态开关+设置入口（项目会话同面）/ 命令缺席暂不可用。 -->
+        <template v-if="id === 'knowledge'">
+          <template v-if="knowledgeSupported && knowledgeInfo">
+            <div class="srp-card-head">
+              <span class="srp-card-title">知识库</span>
+              <span
+                class="srp-badge"
+                :class="{ active: knowledgeInfo.config?.enabled }"
+              >{{ knowledgeBadge }}</span>
+              <button
+                class="srp-knowledge-settings"
+                type="button"
+                title="配置引导文件重定向（AGENTS/CLAUDE/TIANGONG → 知识库镜像）"
+                @click="showKnowledgeModal = true"
+              >⚙ 设置</button>
+            </div>
+            <div class="srp-metrics">
+              <span>{{
+                knowledgeInfo.config?.enabled
+                  ? '引导文件重定向已启用（读/写/编辑四工具热生效）'
+                  : '重定向关闭（本地文件优先，功能不存在）'
+              }}</span>
+            </div>
+          </template>
+          <template v-else>
+            <div class="srp-card-head">
+              <span class="srp-card-title">知识库</span>
+              <span class="srp-badge">暂不可用</span>
+            </div>
+          </template>
+        </template>
+        <button v-else class="srp-card-head clickable" type="button" @click="toggleCard(id)">
           <span class="srp-card-title">{{ c.label }}</span>
           <span v-if="id === 'subagents'" class="srp-badge">运行中 {{ fmtNum((c.summary ?? {}).running) }} / 历史 {{ fmtNum((c.summary ?? {}).finished_total) }}</span>
           <span v-else class="srp-badge">{{ c.total }}</span>
@@ -1337,43 +1403,6 @@ function subagentElapsed(row: Record<string, unknown>): string {
 
       <!-- Unavailable ⚠ 行 -->
       <div v-for="[id, c] in unavailableCategories" :key="id" class="srp-unavail">⚠ {{ c.label }}：{{ c.reason ?? '不可用' }}</div>
-
-      <!-- 知识库卡（天工系统 v1，2026-11-26）：开关态 + 配对数 + 设置入口。
-           项目会话 v1 不支持（注记不发请求）；后端命令缺席 = 暂不可用。 -->
-      <div v-if="knowledgeIsProjectSession" class="srp-card srp-knowledge">
-        <div class="srp-card-head">
-          <span class="srp-card-title">知识库</span>
-        </div>
-        <div class="srp-metrics"><span>项目会话暂不支持知识库配置</span></div>
-      </div>
-      <div v-else-if="knowledgeSupported && knowledgeInfo" class="srp-card srp-knowledge" data-test="srp-knowledge-card">
-        <div class="srp-card-head">
-          <span class="srp-card-title">知识库</span>
-          <span
-            class="srp-badge"
-            :class="{ active: knowledgeInfo.config?.enabled }"
-          >{{ knowledgeBadge }}</span>
-          <button
-            class="srp-knowledge-settings"
-            type="button"
-            title="配置引导文件重定向（AGENTS/CLAUDE/TIANGONG → 知识库镜像）"
-            @click="showKnowledgeModal = true"
-          >⚙ 设置</button>
-        </div>
-        <div class="srp-metrics">
-          <span>{{
-            knowledgeInfo.config?.enabled
-              ? '引导文件重定向已启用（读/写/编辑四工具热生效）'
-              : '重定向关闭（本地文件优先，功能不存在）'
-          }}</span>
-        </div>
-      </div>
-      <div v-else class="srp-card srp-knowledge">
-        <div class="srp-card-head">
-          <span class="srp-card-title">知识库</span>
-          <span class="srp-badge">暂不可用</span>
-        </div>
-      </div>
     </template>
 
     <!-- 等待队列 hover 全文弹层（fixed 定位，挂根级逃出卡片/面板裁剪链；
@@ -1482,6 +1511,9 @@ function subagentElapsed(row: Record<string, unknown>): string {
   white-space: nowrap;
 }
 .srp-sub.err { color: var(--color-error, #e5484d); }
+/* 旧形态会话提示行（2026-12-01）：无 home 锚的平面会话自解释行——
+   比常规 muted 再弱一档（整体降透明），不可点（无目录可开）。 */
+.srp-sub-dim { opacity: 0.65; }
 /* 头部路径行可点形态（2026-11-25）：hover 显链接色 + 下划线（可点
    affordance）；title 提示补「点击打开」指引——显示文本维持截断形态。 */
 .srp-sub-link { cursor: pointer; }

@@ -429,7 +429,7 @@ pub fn load_pending(exe: &Path) -> Option<PendingUpdate> {
 pub(crate) fn clear_updates_dir(exe: &Path) {
     let dir = updates_dir(exe);
     if dir.exists() {
-        crate::handlers::release_fetch::remove_dir_all_resilient(&dir);
+        nemesis_utils::fsutil::remove_dir_all_resilient(&dir);
     }
 }
 
@@ -1512,10 +1512,10 @@ fn rollback_plugins_to(
     // 收尾：双 staging 目录韧性删除（内容已耗尽/清空；删除失败 = Windows
     // 瞬时句柄常态，留清扫不阻塞回滚结论）。
     if backup.exists() {
-        crate::handlers::release_fetch::remove_dir_all_resilient(&backup);
+        nemesis_utils::fsutil::remove_dir_all_resilient(&backup);
     }
     if new.exists() {
-        crate::handlers::release_fetch::remove_dir_all_resilient(&new);
+        nemesis_utils::fsutil::remove_dir_all_resilient(&new);
     }
     if restored == 0 && removed == 0 {
         // 无任何文件需要动作（舞步从未开始/已被上轮收口清光/全部条目已
@@ -1562,10 +1562,10 @@ fn rollback_plugins_legacy(
         }
     }
     if backup.exists() {
-        crate::handlers::release_fetch::remove_dir_all_resilient(backup);
+        nemesis_utils::fsutil::remove_dir_all_resilient(backup);
     }
     let leftover = if new.exists() {
-        crate::handlers::release_fetch::remove_dir_all_resilient(new);
+        nemesis_utils::fsutil::remove_dir_all_resilient(new);
         if new.exists() {
             format!("；new staging 删除失败残留 {}", new.display())
         } else {
@@ -1705,7 +1705,7 @@ fn sweep_stale_staging(exe: &Path) -> usize {
     let mut removed = 0;
     // 新布局：back/ 抽屉整删（存在才删；不存在 = 0）。
     let back = back_dir(exe);
-    if back.is_dir() && crate::handlers::release_fetch::remove_dir_all_resilient(&back) {
+    if back.is_dir() && nemesis_utils::fsutil::remove_dir_all_resilient(&back) {
         removed += 1;
     }
     let old_prefix = format!("{stem}.old-");
@@ -1736,9 +1736,7 @@ fn sweep_stale_staging(exe: &Path) -> usize {
                 || name.starts_with(plugins_new_prefix))
                 && name != "plugins.old-"
                 && name != "plugins.new-";
-            if is_plugins_staging
-                && crate::handlers::release_fetch::remove_dir_all_resilient(&entry.path())
-            {
+            if is_plugins_staging && nemesis_utils::fsutil::remove_dir_all_resilient(entry.path()) {
                 removed += 1;
             }
         }
@@ -2629,10 +2627,10 @@ impl SelfUpdateManager {
                 // 只认 `plugins.old-{pid}`/`plugins.new-{pid}` 前缀，裸
                 // `plugins` 真实插件目录永不被碰）。
                 if rm_backup.exists() {
-                    crate::handlers::release_fetch::remove_dir_all_resilient(&rm_backup);
+                    nemesis_utils::fsutil::remove_dir_all_resilient(&rm_backup);
                 }
                 if rm_newdir.exists() {
-                    crate::handlers::release_fetch::remove_dir_all_resilient(&rm_newdir);
+                    nemesis_utils::fsutil::remove_dir_all_resilient(&rm_newdir);
                 }
             })
             .await;

@@ -141,6 +141,130 @@ async fn fetch_truncated_page_materializes_salvaged_entry() {
     assert_eq!(fx.flows.list_all("nov13-fetch")[0].ext_key, "complete");
 }
 
+/// BUG-20261202-011 回归锁（纯函数策略三态）：完整解析（数组/包裹形态）=
+/// salvaged=false；截断页对象状态机打捞完整对象 = salvaged=true（调用方
+/// 据此 warn，静默打捞即本 BUG 根因面）；garbage（既非 JSON 也无完整对象）
+/// = Err 诚实响（不打捞）。
+#[test]
+fn parse_single_page_entries_policy() {
+    // 完整数组：正常解析，非打捞。
+    let (entries, salvaged) =
+        parse_single_page_entries(&json!([{ "key": "k1" }]).to_string(), "tpl").unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(!salvaged);
+    // 包裹形态：同上。
+    let (entries, salvaged) =
+        parse_single_page_entries(&json!({ "entries": [{ "key": "k1" }] }).to_string(), "tpl")
+            .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(!salvaged);
+    // 截断页：完整前缀对象打捞，salvaged=true。
+    let truncated = format!(
+        "[{},{{\"key\":\"large\",\"body\":\"{}",
+        json!({ "key": "complete" }),
+        "a".repeat(9000)
+    );
+    let (entries, salvaged) = parse_single_page_entries(&truncated, "tpl").unwrap();
+    assert!(salvaged, "truncated page must report salvaged=true");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["key"], "complete");
+    // garbage：不打捞，Err 带模板 id 与「无完整对象」定性。
+    let err = parse_single_page_entries("not json at all", "tpl").unwrap_err();
+    assert!(
+        err.contains("tpl") && err.contains("无完整对象"),
+        "err={err}"
+    );
+}
+
+/// BUG-20261202-011 回归锁（链路面）：单页形态（page_size 缺席 = 0）截断
+/// 响应仍打捞物化完整前缀对象（行为面与分页臂一致，部分数据不丢），链路
+/// 走通不出 Err。
+#[tokio::test]
+async fn fetch_single_page_truncated_still_materializes_salvage() {
+    let fx = make_engine("salvage-single", true);
+    let calls = nov13_wire_pages(
+        &fx,
+        vec![format!(
+            "[{},{{\"key\":\"large\",\"body\":\"{}",
+            json!({"key":"complete","labels":[{"name":"agent-ready"}]}),
+            "a".repeat(9000)
+        )],
+    );
+    let mut def = nov13_fetch_def();
+    def.template.steps[0].args.remove("page_size");
+    def.template.steps[0].args.remove("max_pages");
+    let out = fx.engine.fetch_template(&def).await.unwrap();
+    println!(
+        "NOV11 single salvage out={out}; invocations={}",
+        calls.lock().unwrap().len()
+    );
+    assert_eq!(out["created"], 1);
+    assert_eq!(out["entries"], 1);
+    assert_eq!(fx.flows.list_all("nov13-fetch")[0].ext_key, "complete");
+}
+
+/// BUG-20261202-012 回归锁：游标文件名恒带 FNV 摘要后缀——段安全化多对一
+/// 碰撞（`a/b` 与 `a_b` 同落裸段名 `a_b`）不再互撞互遮蔽；origin_id 恰为
+/// `_watermark` 不再撞水位文件；save/load 双 origin_id 各自隔离往返。
+#[test]
+fn transition_cursor_paths_disambiguate_segment_collisions() {
+    let ws = temp_ws("cursor-collision-r12");
+    let flows = FlowStore::new(&ws);
+    let p_ab = flows.transition_state_path("wb", "a/b");
+    let p_ab_ = flows.transition_state_path("wb", "a_b");
+    assert_ne!(
+        p_ab, p_ab_,
+        "段安全化碰撞的 origin_id 必须落不同游标文件（裸段名形态下互撞互遮蔽）"
+    );
+    // origin_id 恰为 `_watermark`：游标路径不撞水位文件。
+    let p_wm = flows.transition_state_path("wb", "_watermark");
+    assert_ne!(
+        p_wm,
+        flows.writeback_watermark_path("wb"),
+        "_watermark origin_id 游标不得遮蔽水位文件"
+    );
+    // 各自隔离往返：同模板双碰撞 origin_id 状态互不串读。
+    flows
+        .save_transition_state("wb", "a/b", "in_review")
+        .unwrap();
+    flows.save_transition_state("wb", "a_b", "done").unwrap();
+    assert_eq!(
+        flows.load_transition_state("wb", "a/b").as_deref(),
+        Some("in_review"),
+        "a/b 游标不得被 a_b 覆盖（旧裸段名形态下后者遮蔽前者）"
+    );
+    assert_eq!(
+        flows.load_transition_state("wb", "a_b").as_deref(),
+        Some("done")
+    );
+}
+
+/// BUG-20261202-006 回归锁：page_size 声明非法（垃圾/负数/溢出）必须诚实
+/// Err 且零 connector 调用——静默落 0 会把分页取数翻转成单页旧形态（数据
+/// 截断零注记）。缺席/留空/显式 "0" = 单页既有语义由
+/// fetch_template_connector_and_plugin_fetch_faces（缺席臂）锁定不在此重复。
+#[tokio::test]
+async fn fetch_template_rejects_garbage_page_size_declaration() {
+    for bad in ["5O", "-3", "99999999999999999999999"] {
+        let fx = make_engine("bad-page-size", true);
+        let calls = nov13_wire_pages(&fx, vec![json!([]).to_string()]);
+        let mut def = nov13_fetch_def();
+        def.template.steps[0]
+            .args
+            .insert("page_size".to_string(), bad.to_string());
+        let err = fx.engine.fetch_template(&def).await.unwrap_err();
+        assert!(
+            err.contains("page_size") && err.contains(bad),
+            "bad={bad}: {err}"
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            0,
+            "bad={bad}: declaration must be rejected before any connector call"
+        );
+    }
+}
+
 /// R6 复评整改回归锁（外评探针
 /// review_nov13_external_keys_collide_and_drop_second_instance 翻转）：
 /// 段安全化碰撞（`a/b` 与 `a_b` 同落实例名 `a_b`）不再静默吞第二条——

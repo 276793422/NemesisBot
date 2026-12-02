@@ -269,46 +269,51 @@ impl GatewayLocalExecutor {
         // 以来变更面中的 bot 运行状态件 quarantine-move 出交付树——捕获/
         // 评审两侧看到的都是已清洁的树（派发侧契约块是行为引导臂；本闸
         // 机器判定必拦）。隔离不删字节（logs/delivery_quarantine 可回溯）。
-        let quarantine_root = self
-            .workspace
-            .join("logs")
-            .join("delivery_quarantine")
-            .join(task_id);
-        let report = crate::delivery_hygiene::sweep_changed_bot_state(
-            &b.repo_dir,
-            &b.baseline_commit,
-            &quarantine_root,
-        );
-        if !report.is_empty() {
-            tracing::warn!(
-                "[LocalDispatch] task {task_id} 交付面卫生闸：隔离 {} 件 / 失败 {} 件（隔离区 {}）",
-                report.moved.len(),
-                report.failed.len(),
-                quarantine_root.display()
+        // 门随 crate::delivery_hygiene 模块门（checkpoint-git，
+        // BUG-20261202-019）：关 = 变更面扫描缺席，捕获主链路零变化。
+        #[cfg(feature = "checkpoint-git")]
+        {
+            let quarantine_root = self
+                .workspace
+                .join("logs")
+                .join("delivery_quarantine")
+                .join(task_id);
+            let report = crate::delivery_hygiene::sweep_changed_bot_state(
+                &b.repo_dir,
+                &b.baseline_commit,
+                &quarantine_root,
             );
-            for m in &report.moved {
-                tracing::warn!("[LocalDispatch] task {task_id} 卫生闸隔离：{m}");
-            }
-            #[cfg(feature = "security")]
-            if let Some(plugin) = security_plugin {
-                let mut reason = format!(
-                    "quarantined {} / failed {}: {}",
+            if !report.is_empty() {
+                tracing::warn!(
+                    "[LocalDispatch] task {task_id} 交付面卫生闸：隔离 {} 件 / 失败 {} 件（隔离区 {}）",
                     report.moved.len(),
                     report.failed.len(),
-                    report.moved.join("; ")
+                    quarantine_root.display()
                 );
-                if reason.len() > 500 {
-                    reason = reason.chars().take(500).collect();
+                for m in &report.moved {
+                    tracing::warn!("[LocalDispatch] task {task_id} 卫生闸隔离：{m}");
                 }
-                plugin.append_direct_audit_event(
-                    "delivery_hygiene_quarantine",
-                    "local_dispatch",
-                    "system",
-                    "board",
-                    task_id,
-                    "allow",
-                    &reason,
-                );
+                #[cfg(feature = "security")]
+                if let Some(plugin) = security_plugin {
+                    let mut reason = format!(
+                        "quarantined {} / failed {}: {}",
+                        report.moved.len(),
+                        report.failed.len(),
+                        report.moved.join("; ")
+                    );
+                    if reason.len() > 500 {
+                        reason = reason.chars().take(500).collect();
+                    }
+                    plugin.append_direct_audit_event(
+                        "delivery_hygiene_quarantine",
+                        "local_dispatch",
+                        "system",
+                        "board",
+                        task_id,
+                        "allow",
+                        &reason,
+                    );
+                }
             }
         }
         let recorded = capture_and_record_local_delivery(

@@ -2983,6 +2983,26 @@ fn test_agent_paths_layout() {
         browser,
         resolve_agent_home_in_workspace(&ws, "a1b2c3d4").join("browser-profile")
     );
+    // 知识库配置构建器等价契约（知识库项目臂 2026-12-01）：home 域构建
+    // 器（selfbuilt / 项目镜像 home 直读两臂）与 workspace+id 派生式同点
+    // ——配置落点单一真相源不分裂。
+    assert_eq!(
+        knowledge_config_path_in_agent_home(&resolve_agent_home_in_workspace(&ws, "a1b2c3d4")),
+        resolve_agent_knowledge_config_path_in_workspace(&ws, "a1b2c3d4"),
+        "home 域构建器 ≡ workspace+id 派生式"
+    );
+    assert_eq!(
+        knowledge_config_path_in_agent_home(&resolve_agent_home_in_workspace(&ws, "a1b2c3d4")),
+        resolve_agent_home_in_workspace(&ws, "a1b2c3d4")
+            .join("config")
+            .join("config.knowledge.json"),
+        "构建产物钉死 home/config/config.knowledge.json"
+    );
+    assert_eq!(
+        resolve_agent_config_dir_in_home(&resolve_agent_home_in_workspace(&ws, "a1b2c3d4")),
+        resolve_agent_config_dir_in_workspace(&ws, "a1b2c3d4"),
+        "config 目录构建器同款等价"
+    );
     // home 与记忆目录都必须在 workspace 内（restrict 纵深的第一道边界）。
     assert!(resolve_agent_home_in_workspace(&ws, "x").starts_with(&ws));
     assert!(resolve_agent_memory_dir_in_workspace(&ws, "x").starts_with(&ws));

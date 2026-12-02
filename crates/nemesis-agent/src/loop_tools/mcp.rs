@@ -371,6 +371,7 @@ pub fn cli_detail(command: &str) -> Result<String, String> {
             --force                跳过确认
   default   显示当前默认模型
   set-tier <name> <tier>    设能力档位（auto/mini/normal/big，覆盖自动检测）
+  set-vision <name> <auto|yes|no>  per-model vision 钉死键（auto 清除回解析链）
   set-size <name> <量>      设参数量（如 30B，辅助 auto 检测）
   set-real-name <name> <名> 设真实模型名（opaque 别名辅助检测）
   set-stream <name> <auto|yes|no>  per-model 流式开关
@@ -1137,6 +1138,19 @@ config `ziwei.enabled` 运行闸默认关。
 
 pub(super) fn format_discovery_result(result: &nemesis_mcp::manager::DiscoveryResult) -> String {
     let mut lines = Vec::new();
+
+    // BUG-20261202-024：查询失败面先行——空列表与「查询失败导致的空」必须
+    // 可区分，否则 agent 会把能力残缺的服务器误判为无能力服务器。
+    if !result.failed_lists.is_empty() {
+        lines.push(
+            "### Failed Queries (these lists errored — empty results below may be incomplete)\n"
+                .to_string(),
+        );
+        for (name, err) in &result.failed_lists {
+            lines.push(format!("- **{name}**: {err}"));
+        }
+        lines.push(String::new());
+    }
 
     // Server info
     if let Some(ref info) = result.server_info {

@@ -17,5 +17,10 @@ nemesis-taskstore = { workspace = true }
 nemesis-utils = { workspace = true }
 uuid = { workspace = true }
 
+[dev-dependencies]
+# 故障注入用：对 board.db 二连接（与 BoardStore 连接并存）建触发器
+# RAISE(ABORT) / DROP TABLE，制造 try_claim_dispatch Err / list_comments Err。
+rusqlite = { workspace = true }
+
 [lints]
 workspace = true

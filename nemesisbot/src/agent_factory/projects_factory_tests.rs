@@ -1156,3 +1156,97 @@ async fn project_loop_todowrite_anchors_main_workspace_sessions() {
     );
     let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home);
 }
+
+/// 知识库项目臂装配（知识库项目会话支持 2026-12-01）：spec.agent_home
+/// 在场 → 项目镜像 home 域 config.knowledge.json 接进项目 loop——声明
+/// 注入消费面（build_messages 出现「# 天工」段，TIANGONG 在 code_root=
+/// 项目目录根层在场）；镜像记录缺位降级（agent_home=None，from_project
+/// 查全局 manager 落空形态）= 功能不存在（零字节，与引入前一致）。
+/// 围栏双根 / 四工具重定向从同一句柄单源派生（knowledge_fence_tests +
+/// nemesis-agent knowledge tests 钉），此处不重复。
+#[tokio::test]
+async fn project_loop_knowledge_handle_wired_via_agent_home() {
+    let home = unique_home("kbproj");
+    write_mini_model_config(&home);
+    let project_dir = home.join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    // TIANGONG 在 code_root（项目目录）根层在场 → 声明段命中。
+    std::fs::write(project_dir.join("TIANGONG.md"), "# TIANGONG\nkb proj").unwrap();
+
+    let shared = shared_for(&home);
+    let main_loop = build_agent_loop(&shared).expect("main loop builds");
+
+    // 镜像 home 配置（enabled + 配对）。save 内 validate：绝对路径 +
+    // 无重叠（code_root=项目目录，info_root=同层兄弟目录）。
+    let mirror_home =
+        nemesis_path::resolve_agent_home_in_workspace(&shared.workspace_dir(), "kbmirror01");
+    let kb_path = nemesis_path::knowledge_config_path_in_agent_home(&mirror_home);
+    let code_root = project_dir.to_string_lossy().replace('\\', "/");
+    let info_root = format!("{}/kb-info", home.to_string_lossy().replace('\\', "/"));
+    nemesis_config::knowledge::save_knowledge_config(
+        &kb_path,
+        &nemesis_config::knowledge::KnowledgeConfig {
+            enabled: true,
+            pairs: vec![nemesis_config::knowledge::KnowledgePair {
+                code_root,
+                info_root,
+                tiangong_load: nemesis_config::knowledge::TIANGONG_LOAD_POINTER.to_string(),
+            }],
+        },
+    )
+    .expect("save mirror knowledge config");
+
+    let mut spec = super::AgentLoopSpec::from_project(&entry_for("p_kbproj001", &project_dir));
+    spec.agent_home = Some(mirror_home.clone());
+    let loop_arc = super::build_agent_loop_from_spec(
+        &shared,
+        &spec,
+        main_loop.session_store().cloned().unwrap(),
+    )
+    .expect("project loop builds with agent home");
+
+    // 声明注入消费面：build_messages 出现「# 天工」段（句柄接线直接
+    // 证据——该段只经 knowledge_section_source 闭包可达）。instance 带
+    // system prompt（merged 注入的前置保护条件——turns[0] 无 system
+    // prompt 时 merged 消息整体不注入，knowledge_decl_trust_tests 同款）。
+    let inst = nemesis_agent::AgentInstance::new(nemesis_agent::types::AgentConfig {
+        model: "m".to_string(),
+        system_prompt: Some("You are a test assistant.".to_string()),
+        system_prompt_split: None,
+        max_turns: 1,
+        tools: vec![],
+        ..Default::default()
+    });
+    inst.add_user_message("hi");
+    let msgs = loop_arc.build_messages(&inst);
+    let merged = msgs
+        .iter()
+        .find(|m| m.content.contains("system-reminder"))
+        .expect("merged context message")
+        .content
+        .clone();
+    assert!(
+        merged.contains("# 天工"),
+        "项目 loop 声明段必须注入: {merged}"
+    );
+
+    // 降级形态：agent_home 缺席（镜像记录缺位）= 声明段缺席零字节。
+    let spec = super::AgentLoopSpec::from_project(&entry_for("p_kbproj002", &project_dir));
+    assert!(
+        spec.agent_home.is_none(),
+        "测试环境无本测项目镜像记录，from_project 必然降级 None"
+    );
+    let loop_arc = super::build_agent_loop_from_spec(
+        &shared,
+        &spec,
+        main_loop.session_store().cloned().unwrap(),
+    )
+    .expect("degraded project loop builds");
+    let msgs = loop_arc.build_messages(&inst);
+    assert!(
+        !msgs.iter().any(|m| m.content.contains("# 天工")),
+        "镜像记录缺位降级 = 功能不存在"
+    );
+
+    let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home);
+}

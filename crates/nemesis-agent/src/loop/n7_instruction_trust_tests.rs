@@ -136,7 +136,7 @@ fn isolated_gates_lazy_discovery_but_drains() {
     al.set_instruction_trust(crate::workspace_instructions::InstructionTrust::Isolated);
     let inst = AgentInstance::new(n7_config());
     inst.add_user_message("read src/a.rs");
-    al.note_read_for_instructions(&inst, "src/a.rs");
+    al.note_read_for_instructions("", "src/a.rs");
 
     let msgs = al.build_messages(&inst);
     let merged = merged_of(&msgs);
@@ -146,7 +146,7 @@ fn isolated_gates_lazy_discovery_but_drains() {
     );
     assert!(!merged.contains("SRC RULES"));
     // 排空已发生（第二次 build 也无残留可渲染）。
-    assert!(inst.drain_pending_instructions().is_empty());
+    assert!(al.drain_pending_instructions(None).is_empty());
 }
 
 /// annotate：惰性发现段携带同款横幅。
@@ -157,7 +157,7 @@ fn annotate_banners_lazy_discovery_section() {
     al.set_instruction_trust(crate::workspace_instructions::InstructionTrust::Annotate);
     let inst = AgentInstance::new(n7_config());
     inst.add_user_message("read src/a.rs");
-    al.note_read_for_instructions(&inst, "src/a.rs");
+    al.note_read_for_instructions("", "src/a.rs");
 
     let msgs = al.build_messages(&inst);
     let merged = merged_of(&msgs);

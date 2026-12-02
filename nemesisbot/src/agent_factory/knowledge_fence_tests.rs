@@ -18,7 +18,9 @@
 //!    配置路径落进 `knowledge_config_path`（`env_pairs()` 分别写
 //!    `NEMESISBOT_EXECUTOR_EXTRA_ROOTS` / `NEMESISBOT_EXECUTOR_KNOWLEDGE_CONFIG`、
 //!    子进程侧解析，由 agent crate 自测覆盖，此处不重复）；
-//! 3. 项目 loop 形态（knowledge 句柄缺席）= 空集零透传（None 臂）。
+//! 3. None 句柄臂 = 空集零透传（未装配 / headless 测试形态；项目 loop
+//!    2026-12-01 项目臂起已接镜像 home 句柄，与 selfbuilt 同面，不再是
+//!    None 形态）。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,7 +48,8 @@ fn seed_knowledge_config(
 
 #[test]
 fn fence_roots_none_handle_yields_empty() {
-    // 项目 loop（build_project_agent_loop）knowledge=None → 空集零透传。
+    // None 句柄（未装配 / headless 测试形态）→ 空集零透传；项目 loop
+    // 2026-12-01 项目臂起已接镜像 home 句柄（projects_factory_tests 钉）。
     assert!(knowledge_fence_roots(None).is_empty());
 }
 

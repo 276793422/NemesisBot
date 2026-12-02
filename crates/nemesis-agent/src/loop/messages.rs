@@ -157,10 +157,12 @@ impl AgentLoop {
     /// Directories without instruction files stay UNCLAIMED so instructions
     /// added later (agent or user-authored) are still discovered on a later
     /// read. Relative paths resolve against the workspace root (read_file
-    /// accepts them); outside-root paths are silently ignored. Loop-level
-    /// state is not needed — the instance owns claims+buffer (per-session
-    /// dedup, drained at build).
-    pub(crate) fn note_read_for_instructions(&self, instance: &AgentInstance, path: &str) {
+    /// accepts them); outside-root paths are silently ignored. Dedup state
+    /// is loop-level keyed by `session_key`（BUG-20261202-022：此前挂
+    /// AgentInstance——实例每次消息 mint 新建，claims 跨轮即失，同目录
+    /// 后续每轮重读都整段重注入；现挂 loop 级会话桶，跨轮持久、跨会话互
+    /// 不串扰）。
+    pub(crate) fn note_read_for_instructions(&self, session_key: &str, path: &str) {
         use nemesis_path::paths::canonicalize_for_compare;
         let root = match self.workspace_root.read().clone() {
             Some(r) => r,
@@ -181,19 +183,51 @@ impl AgentLoop {
         if !parent_canon.starts_with(&root_canon) || parent_canon == root_canon {
             return;
         }
-        if instance.instruction_dir_claimed(&parent_canon) {
-            return;
-        }
-        let files = crate::workspace_instructions::load_dir_instruction_files(parent);
-        if files.is_empty() {
-            return;
-        }
-        instance.claim_instruction_dir(parent_canon);
-        instance.queue_pending_instructions(files);
+        // 认领检查与入桶在同一把锁内（含目录 fs 读）原子完成——检查-入桶
+        // 之间无窗口。load_dir_instruction_files 是一次目录内两个文件的
+        // stat+read，短临界区；纯同步函数，无 await 持锁风险。
+        let files = {
+            let mut claims = self.instruction_claims.lock();
+            if claims
+                .get(session_key)
+                .is_some_and(|s| s.contains(&parent_canon))
+            {
+                return;
+            }
+            let files = crate::workspace_instructions::load_dir_instruction_files(parent);
+            if files.is_empty() {
+                // 空目录不认领：指令后到（agent/用户新写）仍可在后续
+                // read 时被发现。
+                return;
+            }
+            claims
+                .entry(session_key.to_string())
+                .or_default()
+                .insert(parent_canon);
+            files
+        };
+        self.pending_instructions
+            .lock()
+            .entry(session_key.to_string())
+            .or_default()
+            .extend(files);
         info!(
             "[AgentLoop] I3 lazy instructions: sub-directory {} queued for next build",
             parent.display()
         );
+    }
+
+    /// 会话桶排空待注入指令（build_messages_inner 消费；`None` 兼容路径
+    /// 落 "" 键，与发现侧的 key 约定一致）。drain 后桶删除 ⇒ 合并消息
+    /// 字节回稳。
+    pub(crate) fn drain_pending_instructions(
+        &self,
+        session_key: Option<&str>,
+    ) -> Vec<(std::path::PathBuf, String)> {
+        self.pending_instructions
+            .lock()
+            .remove(session_key.unwrap_or(""))
+            .unwrap_or_default()
     }
 
     /// touch-driven digest invalidation. Called by the dispatch
@@ -765,13 +799,36 @@ impl AgentLoop {
             // None）。与现有注入链并列小段——现有链零改动。每 build 从盘
             // 重渲（KnowledgeHandle mtime 缓存），knowledge.set 写盘后下
             // 一轮即生效。
+            // 信任档三分（v1 备案②落地，知识库项目臂 D1 2026-12-01）：
+            // TIANGONG.md 是项目域外部内容——声明段与指令链/惰性发现
+            // 同款三分闸（isolated 整段跳过 / annotate 前置同款横幅 /
+            // trusted verbatim）。主对话与 selfbuilt 恒 Trusted = 行为
+            // 零变化；项目会话 per-project 信任档经 projects.trust 热更
+            // 新即时生效（同上方指令链——区块逐 build 重渲染，无残留）。
+            // 闸只裁上下文声明面：四工具路径重定向是程序行为不进上下文
+            // （配置的读写一致性机制，非内容注入），不受信任档影响。
             if let Some(section) = self
                 .knowledge_section_source
                 .read()
                 .as_ref()
                 .and_then(|source| source())
             {
-                sections.push(section);
+                let trust = *self.instruction_trust.read();
+                if trust != crate::workspace_instructions::InstructionTrust::Isolated {
+                    let section =
+                        if trust == crate::workspace_instructions::InstructionTrust::Annotate {
+                            format!(
+                                "{}
+
+{}",
+                                crate::workspace_instructions::UNTRUSTED_INSTRUCTIONS_BANNER,
+                                section
+                            )
+                        } else {
+                            section
+                        };
+                    sections.push(section);
+                }
             }
             // (devtool-upgrade): lazily discovered sub-directory
             // instructions — one-shot section drained from the instance
@@ -782,7 +839,8 @@ impl AgentLoop {
             // 惰性发现区块同样受信任档约束——isolated 只排空不渲染
             // （缓冲有界，内容不进上下文）；annotate 前置同款横幅。恒排空
             // （claims 是 session 级一次性），trust 决定的是渲染与否。
-            let pending_instructions = instance.drain_pending_instructions();
+            // （BUG-20261202-022：排空走 loop 级会话桶，不再挂 instance。）
+            let pending_instructions = self.drain_pending_instructions(session_key);
             if !pending_instructions.is_empty() {
                 let trust = *self.instruction_trust.read();
                 if trust != crate::workspace_instructions::InstructionTrust::Isolated {

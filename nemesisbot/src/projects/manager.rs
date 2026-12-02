@@ -1324,6 +1324,18 @@ impl nemesis_web::handlers::projects::ProjectsBridge for ProjectLoopManager {
     fn reload_provider_all(&self) {
         ProjectLoopManager::reload_providers(self);
     }
+
+    fn knowledge_config_path(&self, project_id: &str) -> Option<std::path::PathBuf> {
+        // 镜像记录同源查询（与 AgentLoopSpec::from_project 同款判据）：
+        // kind=project + project_id 匹配；home_path 空 = 降级形态 None。
+        let rec = crate::agents::manager()?.agent_by_project(project_id)?;
+        if rec.home_path.is_empty() {
+            return None;
+        }
+        Some(nemesis_path::knowledge_config_path_in_agent_home(
+            &std::path::PathBuf::from(&rec.home_path),
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------

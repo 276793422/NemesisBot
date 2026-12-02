@@ -2135,18 +2135,26 @@ mod w1_http_add {
             .expect(1)
             .mount(&server)
             .await;
-        for method_marker in ["tools/list", "resources/list", "prompts/list"] {
+        // list 响应契约对齐（BUG-20261202-026）：分页读取器（缺陷19 同族
+        // 补漏）要求合规空清单键在场 `{"tools": []}`——result:{} 是
+        // protocol violation，discovery 响亮失败，mock 不能再喂空对象。
+        for (method_marker, items_key) in [
+            ("tools/list", "tools"),
+            ("resources/list", "resources"),
+            ("prompts/list", "prompts"),
+        ] {
             wiremock::Mock::given(wiremock::matchers::method("POST"))
                 .and(wiremock::matchers::body_string_contains(method_marker))
                 .and(wiremock::matchers::header(
                     "authorization",
                     "Bearer disc-tok",
                 ))
-                .respond_with(
-                    wiremock::ResponseTemplate::new(200).set_body_json(
-                        serde_json::json!({"jsonrpc": "2.0", "id": 0, "result": {}}),
-                    ),
-                )
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "jsonrpc": "2.0", "id": 0,
+                        "result": { items_key: [] }
+                    }),
+                ))
                 .mount(&server)
                 .await;
         }
@@ -2576,4 +2584,30 @@ fn r1991_list_mixed_shape_renders_all_entries() {
     )
     .unwrap();
     cmd_list(&cfg_path).expect("混合形状 list 必须成功");
+}
+
+// BUG-20261202-024：one-shot discovery 全败裁决——全败 ≠ 真零能力。
+#[test]
+fn test_discovery_all_failed_verdict() {
+    let all = vec![
+        ("tools", "err-a".to_string()),
+        ("resources", "err-b".to_string()),
+        ("prompts", "err-c".to_string()),
+    ];
+    let verdict = discovery_all_failed(&all).expect("三类查询全败必须裁决为失败");
+    assert!(verdict.contains("tools"), "摘要必须逐条带失败明细");
+    assert!(
+        verdict.contains("err-b"),
+        "摘要必须带错误文本（根因可回查）"
+    );
+    assert!(
+        !verdict.contains("capability-less server）"),
+        "措辞必须否定零能力误读"
+    );
+
+    // 部分失败（2/3）→ None（调用方走 ⚠ 警告路径，退出码 0）。
+    assert!(discovery_all_failed(&all[..2]).is_none());
+    // 零失败 → None。
+    assert!(discovery_all_failed(&[]).is_none());
+    assert!(discovery_all_failed(&[("tools", "x".to_string())]).is_none());
 }

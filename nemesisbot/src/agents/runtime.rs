@@ -143,8 +143,10 @@ fn base_executor_env(
 ///   `config/config.knowledge.json`（与主 loop 臂同点）；
 /// - selfbuilt（exec_root == agent home）→ agent 级配置
 ///   `agents/agent/<id>/home/config/config.knowledge.json`（与 selfbuilt 臂同点）；
-/// - project（exec_root = 项目目录，两者皆非）→ `None`——v1 项目会话
-///   不装知识库（项目 loop 句柄 None 同语义），随行双根为空集。
+/// - project（exec_root = 项目目录，2026-12-01 项目臂）→ agent 级配置
+///   同款路径——agent_id 是镜像记录 UUID，home 即主 workspace 域镜像 home
+///   （与装配侧 `spec.agent_home` / WSAPI bridge `knowledge_config_path`
+///   同源同点）。
 ///
 /// 返回 `(config_path, fence_roots)`；config_path 指向的文件缺席 = 子进程
 /// handle 关闭态（fail-closed，与主进程同语义），不在此预判存在性。
@@ -158,7 +160,9 @@ fn knowledge_executor_env_parts(
     } else if exec_root == nemesis_path::resolve_agent_home_in_workspace(workspace, agent_id) {
         Some(nemesis_path::resolve_agent_knowledge_config_path_in_workspace(workspace, agent_id))
     } else {
-        None
+        // project 臂：exec_root=项目目录（记录 kind=project，agent_id=镜像
+        // UUID）。配置落镜像 home 域；缺席 = 关闭态，无害于任何形态。
+        Some(nemesis_path::resolve_agent_knowledge_config_path_in_workspace(workspace, agent_id))
     };
     let handle = config_path
         .as_ref()

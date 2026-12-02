@@ -54,10 +54,9 @@ fn permit_guarded_stream(
 ) -> impl futures::Stream<Item = Result<axum::body::Bytes, std::io::Error>> {
     use futures::StreamExt as _;
     futures::stream::unfold((stream, Some(permit)), |(mut stream, permit)| async move {
-        match stream.next().await {
-            Some(item) => Some((item, (stream, permit))),
-            None => None,
-        }
+        // Option::map 直写（clippy manual_map，BUG-20261202-015）：None 臂
+        // 同样走解构 drop（permit 随流终结释放），语义与 match 版一致。
+        stream.next().await.map(|item| (item, (stream, permit)))
     })
 }
 

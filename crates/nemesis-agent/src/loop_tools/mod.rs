@@ -243,9 +243,15 @@ mod cov_wave6_tests;
 #[cfg(test)]
 mod mcp_discover_timeout_tests;
 
-// 知识库重定向接线（天工系统 v1）——resolve_tool_path_with_redirect
-// 纯函数（None 恒等/多 pair 分发/幂等/深层嵌套/围栏两臂）+ 四工具
-// 端到端（write 落镜像零新增/read 读镜像/edit 改镜像/multiedit 双 pair
-// 单调用/knowledge=None 旁路零回归/热生效）。
+// BUG-20261202-024：discovery 失败面渲染回归（失败节先行 / 部分失败只列
+// 失败条目 / 零失败无失败节）。
+#[cfg(test)]
+mod mcp_discover_failure_tests;
+
+// 知识库重定向接线（天工系统，2026-12-02「以知识库为主」）——
+// resolve_tool_path_with_redirect 纯函数（None 恒等/多 pair 分发/幂等/
+// 深层嵌套/三件套读镜像优先写恒镜像/普通文件读本地优先写恒本地/围栏
+// 两臂）+ 四工具端到端（write 落镜像零新增/read 读镜像/edit 改镜像/
+// multiedit 双 pair 单调用/knowledge=None 旁路零回归/热生效）。
 #[cfg(test)]
 mod knowledge_redirect_tests;

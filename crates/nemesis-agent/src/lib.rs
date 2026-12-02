@@ -173,8 +173,9 @@ pub use estop::EstopState;
 pub use image_attach::LlmImage;
 pub use instance::AgentInstance;
 pub use knowledge::{
-    INSTRUCTION_FILE_NAMES, KnowledgeHandle, TIANGONG_FILE_NAME, is_instruction_file_name,
-    knowledge_decl_section, maybe_redirect_path, redirect_instruction_path,
+    INSTRUCTION_FILE_NAMES, KnowledgeHandle, KnowledgeRedirectFlavor, TIANGONG_FILE_NAME,
+    is_instruction_file_name, knowledge_decl_section, maybe_redirect_path,
+    redirect_instruction_path,
 };
 pub use loop_continuation::{
     ContinuationData, ContinuationManager, ContinuationSnapshot, ContinuationStore,

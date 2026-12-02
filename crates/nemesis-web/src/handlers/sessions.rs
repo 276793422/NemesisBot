@@ -157,8 +157,13 @@ impl ModuleHandler for SessionsHandler {
                         nemesis_agent::session_home::resolve_session_home(&root, &key)
                             .filter(|p| p.is_dir())
                     {
-                        row["home"] =
-                            serde_json::Value::String(home.to_string_lossy().into_owned());
+                        // 显示串归一（nemesis_path::normalize_lexical）：混合
+                        // 分隔符（正斜杠 env 根 + std join）统一到平台原生。
+                        row["home"] = serde_json::Value::String(
+                            nemesis_path::normalize_lexical(&home)
+                                .to_string_lossy()
+                                .into_owned(),
+                        );
                     }
                 }
                 // B（2026-09-23 多会话并行清账）：回带绑定表（仅存活绑定，

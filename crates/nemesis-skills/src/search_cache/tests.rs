@@ -572,13 +572,16 @@ fn test_jaccard_similarity_empty_inputs() {
 
 #[test]
 fn test_cache_size_cap_survives_ttl_expiry_ghosts() {
+    // 裕度（BUG-20261202-023）：ttl=1ms/sleep=10ms 时 put(d)→get(d) 间隙被
+    // CI 负载抢线程 >1ms 即 d 自身过期，"newest entry must survive" 假红
+    // （Windows shard2 实录）。100ms/500ms：过期侧 5x 裕度，新鲜侧 100ms。
     let cache = SearchCache::new(SearchCacheConfig {
         max_size: 2,
-        ttl: Duration::from_millis(1),
+        ttl: Duration::from_millis(100),
     });
     cache.put("a", make_search_result("r", 1));
     cache.put("b", make_search_result("r", 1));
-    std::thread::sleep(Duration::from_millis(10));
+    std::thread::sleep(Duration::from_millis(500));
 
     // 精确命中但已过期 → 条目删除（含 lru_list 同步）→ 整体 miss。
     assert!(cache.get("a", 10).is_none(), "expired entry must miss");
@@ -635,12 +638,14 @@ fn test_evict_lru_skips_ghost_heads() {
 
 #[test]
 fn test_expired_entry_removal_keeps_lru_consistent() {
+    // 裕度（BUG-20261202-023）：同 ghosts 锁——y/z/w 的 put→get 间隙被 CI
+    // 负载抢线程 >1ms 即自过期假红。100ms/500ms：过期侧 5x，新鲜侧 100ms。
     let cache = SearchCache::new(SearchCacheConfig {
         max_size: 3,
-        ttl: Duration::from_millis(1),
+        ttl: Duration::from_millis(100),
     });
     cache.put("x", make_search_result("r", 1));
-    std::thread::sleep(Duration::from_millis(10));
+    std::thread::sleep(Duration::from_millis(500));
 
     // 过期精确命中 → 双结构同步删 → 再 put 同键不产生 lru 重复条目。
     assert!(cache.get("x", 10).is_none());

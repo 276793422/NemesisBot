@@ -103,14 +103,6 @@ pub struct AgentInstance {
     /// （spawn 由此执行 `agents.subagent.max_depth` 深度限制）。原子量即可
     /// ——单写者（派生时一次 set）、分发路径只读。
     detached_depth: std::sync::atomic::AtomicUsize,
-    /// (devtool-upgrade)：本会话已认领的子目录（canonical 形态，
-    /// 含无指令文件而未入队的目录不在此列——只有确实注入过指令的目录才认
-    /// 领）。会话生命周期去重：同一子目录的指令至多注入一次。
-    instruction_claims: Mutex<Vec<PathBuf>>,
-    /// 已发现待注入的指令条目 (path, content)。build_messages 每轮
-    /// drain 一次性注入（external_changes 同通道形态），drain 后为空
-    /// ⇒ 合并消息字节回稳。
-    pending_instructions: Mutex<Vec<(PathBuf, String)>>,
 }
 
 impl AgentInstance {
@@ -138,8 +130,6 @@ impl AgentInstance {
             detached_no_tools: Mutex::new(false),
             detached_model: Mutex::new(None),
             detached_depth: std::sync::atomic::AtomicUsize::new(0),
-            instruction_claims: Mutex::new(Vec::new()),
-            pending_instructions: Mutex::new(Vec::new()),
         };
 
         // Inject system prompt if configured.
@@ -774,33 +764,6 @@ impl AgentInstance {
     // -----------------------------------------------------------------------
     // Lazy sub-directory instructions (, devtool-upgrade)
     // -----------------------------------------------------------------------
-
-    /// 认领一个子目录（canonical 形态）。只有确实发现并排队了指令文件的
-    /// 目录才认领——空目录不认领，指令后到（agent/用户新写）仍可在后续
-    /// read 时被发现。
-    pub fn claim_instruction_dir(&self, canon: PathBuf) {
-        self.instruction_claims.lock().unwrap().push(canon);
-    }
-
-    /// 查询子目录（canonical 形态）是否已认领。
-    pub fn instruction_dir_claimed(&self, canon: &std::path::Path) -> bool {
-        self.instruction_claims
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|p| p == canon)
-    }
-
-    /// 排队已发现的指令条目，等下一次 build_messages 一次性注入。
-    pub fn queue_pending_instructions(&self, entries: Vec<(PathBuf, String)>) {
-        self.pending_instructions.lock().unwrap().extend(entries);
-    }
-
-    /// 一次性 drain（build_messages 注入段用；空 buffer ⇒ 注入段缺席，
-    /// 合并消息字节回稳）。
-    pub fn drain_pending_instructions(&self) -> Vec<(PathBuf, String)> {
-        std::mem::take(&mut *self.pending_instructions.lock().unwrap())
-    }
 
     // -----------------------------------------------------------------------
     // FallbackCandidates field (mirrors Go's AgentInstance.Candidates)

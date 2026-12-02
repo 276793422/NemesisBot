@@ -227,13 +227,18 @@ fn workdir_contract_names_root_and_blacklist() {
 /// ③ 无归属 → Ok(None)（主持人 loop 回落语义保留）。
 #[test]
 fn board_execution_root_tri_state() {
-    // ① 绑定臂：目录给相对形态，canonical 表示返回（Windows verbatim 剥离）。
-    let bound = board_execution_root(Some((
-        7,
-        "计算器".to_string(),
-        Some("C:\\AI\\tmp\\calc_proj".to_string()),
-    )))
-    .expect("有目录必须绑定");
+    // ① 绑定臂：目录给绝对形态，canonical 表示返回（Windows verbatim 剥离）。
+    // 夹具平台中立（abs_root 运行时分支，BUG-20261202-019）：盘符路径在
+    // Linux 是相对形态，canonicalize_for_compare 找不到存在祖先 → 非绝对
+    // 断言炸。勿 #[cfg] 门——会归零 Linux 覆盖；/tmp 恒存在，走
+    // 「最近存在祖先 + 尾巴」臂得到绝对 canonical 位。
+    let proj_root = if cfg!(windows) {
+        "C:\\AI\\tmp\\calc_proj"
+    } else {
+        "/tmp/nemesisbot_calc_proj"
+    };
+    let bound = board_execution_root(Some((7, "计算器".to_string(), Some(proj_root.to_string()))))
+        .expect("有目录必须绑定");
     let (pid, name, dir) = bound.expect("Some = 绑定三元组");
     assert_eq!(pid, 7, "首元素必须数字 pid 直通（真相源，非 loop id）");
     assert_eq!(name, "计算器");

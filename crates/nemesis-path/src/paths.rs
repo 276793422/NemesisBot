@@ -742,21 +742,40 @@ pub fn anchored_tree_chat_logs_in_workspace(workspace: &Path) -> Vec<(PathBuf, S
 pub fn resolve_agent_browser_profile_in_workspace(workspace: &Path, agent_id: &str) -> PathBuf {
     resolve_agent_home_in_workspace(workspace, agent_id).join("browser-profile")
 }
+/// `<agent home>/config` —— Agent home 域专题配置目录构建器（home →
+/// config 子目录；与 workspace 级 config/ 专题文件模式同构的 per-agent
+/// 新规范）。workspace+agent_id 派生式
+/// （[`resolve_agent_config_dir_in_workspace`]）委托本函数（单一真相源
+/// 不分裂）；项目镜像 home（kind=PROJECT 记录的 home_path，知识库项目
+/// 臂 2026-12-01）不经 workspace 重新派生，直接消费 home 域构建器。
+pub fn resolve_agent_config_dir_in_home(home: &Path) -> PathBuf {
+    home.join("config")
+}
+
+/// `<agent home>/config/config.knowledge.json` —— Agent home 域知识库
+/// 重定向配置构建器（天工系统 v1；与 main 侧
+/// [`resolve_workspace_knowledge_config_path_in_workspace`] 同 schema）。
+/// selfbuilt（workspace+agent_id 派生）与项目镜像（记录 home_path 直读）
+/// 两臂同源委托本函数——「知识库配置 = home/config/config.knowledge.json」
+/// 单点表达。
+pub fn knowledge_config_path_in_agent_home(home: &Path) -> PathBuf {
+    resolve_agent_config_dir_in_home(home).join("config.knowledge.json")
+}
+
 /// `<workspace>/agents/agent/<id>/home/config` —— Agent 专题配置目录
-/// （home/config/ 子目录：与 workspace 级 config/ 专题文件模式同构的
-/// per-agent 新规范；知识库重定向等 per-agent 专题配置落此处）。
+/// （委托 [`resolve_agent_config_dir_in_home`]）。
 pub fn resolve_agent_config_dir_in_workspace(workspace: &Path, agent_id: &str) -> PathBuf {
-    resolve_agent_home_in_workspace(workspace, agent_id).join("config")
+    resolve_agent_config_dir_in_home(&resolve_agent_home_in_workspace(workspace, agent_id))
 }
 
 /// `<workspace>/agents/agent/<id>/home/config/config.knowledge.json` —— Agent
-/// 知识库重定向配置（天工系统 v1；与 main 侧
-/// [`resolve_workspace_knowledge_config_path_in_workspace`] 同 schema）。
+/// 知识库重定向配置（天工系统 v1；委托
+/// [`knowledge_config_path_in_agent_home`]，与项目镜像臂同源）。
 pub fn resolve_agent_knowledge_config_path_in_workspace(
     workspace: &Path,
     agent_id: &str,
 ) -> PathBuf {
-    resolve_agent_config_dir_in_workspace(workspace, agent_id).join("config.knowledge.json")
+    knowledge_config_path_in_agent_home(&resolve_agent_home_in_workspace(workspace, agent_id))
 }
 
 /// `<workspace>/memory/agents/<id>` —— Agent 记忆命名空间物理目录
@@ -1225,7 +1244,11 @@ fn strip_verbatim(p: PathBuf) -> PathBuf {
 
 /// 词法规范化（不碰文件系统）：消掉 `.`，解析掉能解析的 `..`；
 /// 根部的 `..` 保留（向上逃逸留在路径里，前缀判断自然不命中）。
-fn normalize_lexical(path: &Path) -> PathBuf {
+/// 组件重建的天然产物：分隔符统一为平台原生形态（Windows 下混合
+/// `C:/a\.b` 重建为纯 `\`；`..` 词法解析对含符号链接的路径可能与
+/// 文件系统真相不符——显示/比较场景用，语义敏感路径走
+/// [`canonicalize_for_compare`]）。
+pub fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {

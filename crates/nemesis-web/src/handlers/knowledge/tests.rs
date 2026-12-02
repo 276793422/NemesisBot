@@ -1,9 +1,10 @@
 //! `knowledge.get/set` handler 测试 — resolve_scope 三分路由 + 读写冒烟。
 //!
 //! 三分顺序（与 `resolve_session_loop` 同款判定，键空间不相交）：agents
-//! 纯字符串解析在先 → projects bridge 命中即诚实拒绝（v1 不支持）→ 主槽
-//! workspace config 兜底。bridge 是进程级共享槽——触碰它的用例持
-//! BRIDGE_TEST_LOCK 串行 + assert 前先摘桥（fs/tests.rs 同款纪律）。
+//! 纯字符串解析在先 → projects bridge 项目臂（镜像记录缺位诚实报错 /
+//! 在场落镜像 home 域配置，2026-12-01 项目臂）→ 主槽 workspace config
+//! 兜底。bridge 是进程级共享槽——触碰它的用例持 BRIDGE_TEST_LOCK 串行
+//! + assert 前先摘桥（fs/tests.rs 同款纪律）。
 
 use super::*;
 use crate::api_handlers::AppState;
@@ -134,6 +135,7 @@ fn resolve_scope_workspace_missing_rejected() {
 }
 
 /// 哨兵归属桥：只命中 `__kb_sentinel__` 会话键，其余全 None。
+/// `knowledge_config_path` 默认 None（镜像记录缺位形态）。
 struct OwnerBridge;
 
 impl ProjectsBridge for OwnerBridge {
@@ -173,21 +175,118 @@ impl ProjectsBridge for OwnerBridge {
     fn forget_session(&self, _s: &str) {}
 }
 
+/// 项目臂正向桥：归属命中 + 镜像 home 域配置路径在场（2026-12-01 项目臂）。
+struct ProjectKbBridge {
+    config_path: std::path::PathBuf,
+}
+
+impl ProjectsBridge for ProjectKbBridge {
+    fn list(&self) -> Vec<ProjectInfo> {
+        vec![]
+    }
+    fn create(&self, _name: &str, _path: &str) -> Result<ProjectInfo, String> {
+        Err("noop".to_string())
+    }
+    fn remove(&self, _id: &str) -> Result<ProjectInfo, String> {
+        Err("noop".to_string())
+    }
+    fn rename(&self, _id: &str, _n: &str) -> Result<ProjectInfo, String> {
+        Err("noop".to_string())
+    }
+    fn set_trust(&self, _id: &str, _t: bool) -> Result<ProjectInfo, String> {
+        Err("noop".to_string())
+    }
+    fn add_dir(&self, _id: &str, _d: &str) -> Result<ProjectInfo, String> {
+        Err("noop".to_string())
+    }
+    fn remove_dir(&self, _id: &str, _d: &str) -> Result<ProjectInfo, String> {
+        Err("noop".to_string())
+    }
+    fn owner_of(&self, s: &str) -> Option<String> {
+        (s == "agent:main:session:__kb_sentinel__").then(|| "p-kb".to_string())
+    }
+    fn loop_for_session(&self, _id: &str) -> Option<Arc<nemesis_agent::r#loop::AgentLoop>> {
+        None
+    }
+    fn project_path(&self, _id: &str) -> Option<std::path::PathBuf> {
+        None
+    }
+    fn bind_session(&self, _s: &str, _id: &str) -> Result<(), String> {
+        Err("noop".to_string())
+    }
+    fn forget_session(&self, _s: &str) {}
+    fn knowledge_config_path(&self, _project_id: &str) -> Option<std::path::PathBuf> {
+        Some(self.config_path.clone())
+    }
+}
+
+/// 项目臂（2026-12-01）：归属命中 + 镜像记录缺位 = 诚实报错（不静默
+/// 落主槽——写错配置文件比报错更糟）。
 #[test]
-fn resolve_scope_project_arm_rejects() {
+fn resolve_scope_project_arm_missing_mirror_record_errors() {
     let _serial = BRIDGE_TEST_LOCK.lock();
     let dir = tempfile::tempdir().unwrap();
     let ctx = make_ctx(dir.path());
     // 未注册 bridge：哨兵键也落主槽（三分第 2 臂不命中）。
     let (scope, _) = resolve_scope(&ctx, Some("agent:main:session:__kb_sentinel__")).unwrap();
     assert_eq!(scope, "main");
-    // 注册 bridge：哨兵键命中项目归属 → 诚实拒绝（不静默落主槽）。
+    // 注册 bridge：哨兵键命中项目归属；镜像记录缺位（默认 None 实现）
+    // → 诚实报错。
     set_projects_bridge_for_test(Some(Arc::new(OwnerBridge)));
     let result = resolve_scope(&ctx, Some("agent:main:session:__kb_sentinel__"));
     // assert 前先摘桥（进程级共享槽——即使 assert 失败也不污染兄弟测试）。
     set_projects_bridge_for_test(None);
     let err = result.unwrap_err();
-    assert!(err.contains("项目会话暂不支持"), "实际错误：{err}");
+    assert!(err.contains("镜像记录缺位"), "实际错误：{err}");
+}
+
+/// 项目臂正向（2026-12-01）：镜像记录在场 → scope="project" + 镜像 home
+/// 域配置路径原样回传（bridge 实现侧已与装配侧 from_project 同源派生，
+/// 本层只验路由与透传）。
+#[test]
+fn resolve_scope_project_arm_resolves_mirror_home_config() {
+    let _serial = BRIDGE_TEST_LOCK.lock();
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(dir.path());
+    let config_path = dir
+        .path()
+        .join("agents")
+        .join("project-home")
+        .join("config")
+        .join("config.knowledge.json");
+    set_projects_bridge_for_test(Some(Arc::new(ProjectKbBridge {
+        config_path: config_path.clone(),
+    })));
+    let result = resolve_scope(&ctx, Some("agent:main:session:__kb_sentinel__"));
+    set_projects_bridge_for_test(None);
+    let (scope, path) = result.unwrap();
+    assert_eq!(scope, "project");
+    assert_eq!(path, config_path);
+}
+
+/// 裸 sid 线上形态回归锁（2026-12-01 UAT 部署实测抓到）：前端
+/// session_id = sessions.list 投影剥前缀后的裸 sid，曾因未归一化两级查找
+/// 全 miss 错落主槽。裸 sid 归一化成主域完整 key 后必须同样命中项目臂。
+#[test]
+fn resolve_scope_bare_session_id_normalized_to_full_key() {
+    let _serial = BRIDGE_TEST_LOCK.lock();
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(dir.path());
+    let config_path = dir
+        .path()
+        .join("agents")
+        .join("project-home")
+        .join("config")
+        .join("config.knowledge.json");
+    set_projects_bridge_for_test(Some(Arc::new(ProjectKbBridge {
+        config_path: config_path.clone(),
+    })));
+    // 裸 sid（线上形态，不含 ':'）——归一化后命中项目归属。
+    let result = resolve_scope(&ctx, Some("__kb_sentinel__"));
+    set_projects_bridge_for_test(None);
+    let (scope, path) = result.unwrap();
+    assert_eq!(scope, "project", "裸 sid 必须归一化后命中项目臂");
+    assert_eq!(path, config_path);
 }
 
 // get / set 冒烟（走 handler 全链）

@@ -3792,6 +3792,7 @@ fn test_format_discovery_result_basic() {
             mime_type: None,
         }],
         prompts: vec![],
+        failed_lists: Vec::new(),
     };
 
     let output = format_discovery_result(&result);
@@ -3812,6 +3813,7 @@ fn test_format_discovery_result_empty() {
         tools: vec![],
         resources: vec![],
         prompts: vec![],
+        failed_lists: Vec::new(),
     };
     let output = format_discovery_result(&result);
     assert!(output.contains("unknown"));

@@ -689,7 +689,7 @@ impl AgentLoop {
     /// only when the path matches a chain file name.)
     pub(crate) fn touch_instruction_chain(
         &self,
-        instance: &AgentInstance,
+        session_key: &str,
         tc: &crate::types::ToolCallInfo,
         tool_succeeded: bool,
     ) {
@@ -741,7 +741,7 @@ impl AgentLoop {
                 // injected (root chain only, by default). Queued here,
                 // injected one-shot at the next build.
                 if tc.name == "read_file" {
-                    self.note_read_for_instructions(instance, &path_str);
+                    self.note_read_for_instructions(session_key, &path_str);
                 }
                 if let Some(ref root) = ws_root {
                     // Chain files are <dir>/AGENTS.md or CLAUDE.md
@@ -1227,7 +1227,7 @@ impl AgentLoop {
                 .await;
 
             // 器官 8d：// 指令链触碰。
-            self.touch_instruction_chain(instance, tc, tool_succeeded);
+            self.touch_instruction_chain(&context.session_key, tc, tool_succeeded);
 
             // 器官 8e（tool_batch.rs）：两终局判定（Some = 终局
             // 事件 → terminal_reason 照记 + return Stop（骨架 push +

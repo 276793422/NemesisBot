@@ -98,25 +98,40 @@ fn is_plausible_command(span: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '@' | '.' | '/' | ':' | '+' | '-'))
 }
 
-/// 命令归一（连续空白折叠为单空格）——匹配在归一形态上进行。
-fn normalize_cmd(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+/// token 序列覆盖判定：`want` 的 token 序列作为**连续子数组**出现在 `cmd`
+/// 的 token 序列中 = 覆盖（跑得更细 = 覆盖：`cargo test --lib` ⊇
+/// `cargo test`）。BUG-20261202-013：旧形态用字符串 `contains` 无 token
+/// 边界——`npm run test-ui`（另一个任务）假覆盖计划项 `npm run test`
+///（同 token 粘连），SKIP≠PASS 闸被相邻名命令精确绕过。token 边界排除
+/// 粘连形态，钦定的「细分覆盖」语义（token 序列包含）无损。
+fn tokens_cover(want_tokens: &[&str], cmd_tokens: &[&str]) -> bool {
+    if want_tokens.is_empty() || cmd_tokens.len() < want_tokens.len() {
+        return false;
+    }
+    cmd_tokens
+        .windows(want_tokens.len())
+        .any(|w| w == want_tokens)
 }
 
-/// 必检计划 × 执行证据对账（纯函数）：计划项按「归一子串」匹配 checks[]
-/// 的 cmd（计划 `cargo test` ⊂ 执行 `cargo test --lib` = 覆盖）；多条匹配
-/// 任一失败 = 该项失败（诚实 AND）。`checks` 条目缺 cmd / 缺 ok = 形态非
-/// 法条目，跳过不匹配（形态闸在评审门另有单点，这里只做覆盖判定）。
+/// 必检计划 × 执行证据对账（纯函数）：计划项按「归一 + token 边界覆盖」
+/// 匹配 checks[] 的 cmd（计划 `cargo test` ⊂ 执行 `cargo test --lib` =
+/// 覆盖，token 序列包含；`npm run test-ui` **不**覆盖 `npm run test`
+/// ——不同任务，BUG-20261202-013）；多条匹配任一失败 = 该项失败（诚实
+/// AND）。`checks` 条目缺 cmd / cmd 非字符串 = 形态非法条目，跳过不匹配；
+/// cmd 匹配但缺 `ok` = 按**失败**计（跑了但成败未记账——保守方向宁可误
+/// 报失败不误放行，与闸的 SKIP≠PASS 语义一致；形态闸在评审门另有单点，
+/// 这里只做覆盖判定）。
 pub fn reconcile_check_plan(plan: &[String], checks: &[serde_json::Value]) -> Vec<CheckPlanStatus> {
     plan.iter()
         .map(|want| {
-            let want_n = normalize_cmd(want);
+            let want_tokens: Vec<&str> = want.split_whitespace().collect();
             let mut ok: Option<bool> = None;
             for c in checks {
                 let Some(cmd) = c.get("cmd").and_then(|v| v.as_str()) else {
                     continue;
                 };
-                if normalize_cmd(cmd).contains(&want_n) {
+                let cmd_tokens: Vec<&str> = cmd.split_whitespace().collect();
+                if tokens_cover(&want_tokens, &cmd_tokens) {
                     let passed = c.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
                     ok = Some(match ok {
                         None => passed,

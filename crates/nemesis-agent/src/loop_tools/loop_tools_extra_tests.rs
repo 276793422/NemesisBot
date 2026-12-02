@@ -209,6 +209,7 @@ fn test_format_discovery_result_tool_without_description() {
         )],
         resources: vec![],
         prompts: vec![],
+        failed_lists: Vec::new(),
     };
     let out = format_discovery_result(&result);
     assert!(out.contains("no description"));
@@ -226,6 +227,7 @@ fn test_format_discovery_result_tool_no_properties() {
         )],
         resources: vec![],
         prompts: vec![],
+        failed_lists: Vec::new(),
     };
     let out = format_discovery_result(&result);
     assert!(out.contains("t1"));
@@ -250,6 +252,7 @@ fn test_format_discovery_result_tool_param_without_type() {
         )],
         resources: vec![],
         prompts: vec![],
+        failed_lists: Vec::new(),
     };
     let out = format_discovery_result(&result);
     assert!(out.contains("query* (any)"));
@@ -271,6 +274,7 @@ fn test_format_discovery_result_tool_optional_param() {
         )],
         resources: vec![],
         prompts: vec![],
+        failed_lists: Vec::new(),
     };
     let out = format_discovery_result(&result);
     // Optional (no asterisk): "limit (integer)"
@@ -289,6 +293,7 @@ fn test_format_discovery_result_resource_without_description() {
             mime_type: None,
         }],
         prompts: vec![],
+        failed_lists: Vec::new(),
     };
     let out = format_discovery_result(&result);
     // No description branch -> "- **r** (file:///r.txt)" without colon description
@@ -308,6 +313,7 @@ fn test_format_discovery_result_resource_with_description() {
             mime_type: None,
         }],
         prompts: vec![],
+        failed_lists: Vec::new(),
     };
     let out = format_discovery_result(&result);
     assert!(out.contains("- **x** (file:///x.txt): a file"));
@@ -335,6 +341,7 @@ fn test_format_discovery_result_prompt_with_arguments() {
                 },
             ],
         }],
+        failed_lists: Vec::new(),
     };
     let out = format_discovery_result(&result);
     assert!(out.contains("code_review"));
@@ -354,6 +361,7 @@ fn test_format_discovery_result_prompt_without_description() {
             description: None,
             arguments: vec![],
         }],
+        failed_lists: Vec::new(),
     };
     let out = format_discovery_result(&result);
     assert!(out.contains("- **p**: no description"));
@@ -394,6 +402,7 @@ fn test_format_discovery_result_full() {
                 required: Some(true),
             }],
         }],
+        failed_lists: Vec::new(),
     };
     let out = format_discovery_result(&result);
     assert!(out.contains("MCP Server: full v9.9"));
