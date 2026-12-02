@@ -14,8 +14,9 @@
 //! 结束复位（对前序 panic 残留鲁棒：每个需要特定 hook 形态的测试自设）。
 
 use super::sessions::{
-    SessionsHandler, drain_orphan_pending, inject_in_prefix_order, replay_pending_for,
-    set_snooze_replay_hook, wake_due_sessions,
+    SessionsHandler, drain_orphan_instruction_queues, drain_orphan_notice_stashes,
+    drain_orphan_pending, inject_in_prefix_order, replay_pending_for, set_persisted_hold_probe,
+    set_persisted_replay_hook, set_snooze_replay_hook, wake_due_sessions,
 };
 use crate::api_handlers::AppState;
 use crate::events::EventHub;
@@ -695,4 +696,118 @@ fn prefix_inject_fail_mid_returns_prefix() {
     });
     assert_eq!(d, 2, "delivered = 前缀长度（前 2 条成功）");
     assert_eq!(attempts, 3, "第 3 条失败即断，第 4 条不得尝试");
+}
+
+// ===========================================================================
+// BUG-20261202-032：A3 sweeper 活阴影守卫。持有区握有镜像对应活条目
+// （Instruction 排队行 / 通告 stash 非空）的会话，侧车是活写穿镜像
+// （内存态=盘上态）非孤儿——修复前 sweeper 无差别 take-first 注入，
+// busy 闸把注入的副本重持有 → 每 10s sweep 指数级复制（非 cron 指令每
+// 副本烧一轮真 LLM；通告重复文本挤占 stash 容量逐出异类通告）。守卫 =
+// hold-probe true → skip；false（孤儿）→ 照常 take-first hydrate。
+// ===========================================================================
+
+fn a3_instruction(key: &str) -> nemesis_types::channel::InboundMessage {
+    nemesis_types::channel::InboundMessage::instruction(
+        nemesis_types::channel::InstructionKind::BoardDispatch,
+        "web",
+        "c1",
+        key.to_string(),
+        "dispatch NB-42",
+    )
+}
+
+/// 记键注入 hook（返 delivered=msgs.len() → sweeper 不写回）。
+fn install_recording_replay_hook() -> Arc<parking_lot::Mutex<Vec<(String, usize)>>> {
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::<(String, usize)>::new()));
+    let captured = seen.clone();
+    set_persisted_replay_hook(Some(Arc::new(
+        move |key: &str, msgs: Vec<nemesis_types::channel::InboundMessage>| {
+            captured.lock().push((key.to_string(), msgs.len()));
+            msgs.len()
+        },
+    )));
+    seen
+}
+
+#[tokio::test]
+async fn a3_iqueue_sweeper_skips_live_shadow_hydrates_orphan() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("nb-home");
+    let _g = isolate(&home);
+    let key = seed_session(&home, "a3shadow");
+    // 活阴影形态：iqueue 侧车在盘（生产者 mirror_session_state 写穿的镜像）。
+    nemesis_agent::chat_log::restore_instruction_queue(&key, &[a3_instruction(&key)]);
+    assert_eq!(
+        nemesis_agent::chat_log::read_instruction_queue(&key).len(),
+        1,
+        "前置：侧车镜像在盘"
+    );
+
+    let injected = install_recording_replay_hook();
+    // 探针=true（持有区握有 Instruction 活条目）→ skip：不 take 不注入。
+    set_persisted_hold_probe(Some(Arc::new(|k: &str| k.contains("a3shadow"))));
+    drain_orphan_instruction_queues();
+    assert_eq!(
+        nemesis_agent::chat_log::read_instruction_queue(&key).len(),
+        1,
+        "活阴影侧车不得被 take（重注入=指数级复制）"
+    );
+    assert!(injected.lock().is_empty(), "活阴影不得被注入");
+
+    // 探针=false（孤儿：持有区空/loop 缺席）→ 照常 take-first hydrate。
+    set_persisted_hold_probe(Some(Arc::new(|_| false)));
+    drain_orphan_instruction_queues();
+    assert!(
+        nemesis_agent::chat_log::read_instruction_queue(&key).is_empty(),
+        "孤儿照常 take"
+    );
+    assert_eq!(
+        injected.lock().as_slice(),
+        [(key.clone(), 1usize)],
+        "孤儿走注入 hook 恰一次"
+    );
+
+    set_persisted_hold_probe(None);
+    set_persisted_replay_hook(None);
+}
+
+#[tokio::test]
+async fn a3_notice_sweeper_skips_live_shadow_hydrates_orphan() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("nb-home");
+    let _g = isolate(&home);
+    let key = seed_session(&home, "a3notice");
+    // 活阴影形态：notices 侧车在盘（stash_notice 写穿的镜像）。
+    let persisted = nemesis_agent::inbox::PersistedNotice {
+        session_key: key.clone(),
+        entry: nemesis_agent::inbox::NoticeEntry {
+            kind: nemesis_types::channel::NoticeKind::Events,
+            channel: "web".to_string(),
+            chat_id: "c1".to_string(),
+            content: "build done".to_string(),
+        },
+    };
+    nemesis_agent::chat_log::restore_notice_stash(&key, &[persisted]);
+    assert_eq!(nemesis_agent::chat_log::read_notice_stash(&key).len(), 1);
+
+    let injected = install_recording_replay_hook();
+    // 探针=true → skip。
+    set_persisted_hold_probe(Some(Arc::new(|k: &str| k.contains("a3notice"))));
+    drain_orphan_notice_stashes();
+    assert_eq!(
+        nemesis_agent::chat_log::read_notice_stash(&key).len(),
+        1,
+        "活阴影 stash 不得被 take"
+    );
+    assert!(injected.lock().is_empty(), "活阴影不得被注入");
+
+    // 探针=false → 照常 hydrate。
+    set_persisted_hold_probe(Some(Arc::new(|_| false)));
+    drain_orphan_notice_stashes();
+    assert!(nemesis_agent::chat_log::read_notice_stash(&key).is_empty());
+    assert_eq!(injected.lock().as_slice(), [(key.clone(), 1usize)]);
+
+    set_persisted_hold_probe(None);
+    set_persisted_replay_hook(None);
 }

@@ -1616,6 +1616,31 @@ pub(crate) async fn run_runtime(
             },
         )));
         info!("[Gateway] A3 persisted replay hook armed (iqueue + notices hydrate)");
+
+        // BUG-20261202-032：A3 活阴影探针——持有区握有镜像对应活条目
+        // （Instruction 排队行/通告 stash 非空）的会话，侧车是活写穿镜像
+        // 非孤儿，sweeper 必须跳过 take（否则 busy 闸重持有 → 每 10s
+        // sweep 指数级复制）。三臂 loop 解析与 replay hook 同源；loop
+        // 缺席 = false（孤儿臂照常 hydrate）。
+        let agent_adapter_for_probe = Arc::clone(&agent_adapter);
+        nemesis_web::handlers::sessions::set_persisted_hold_probe(Some(std::sync::Arc::new(
+            move |session_key: &str| -> bool {
+                let loop_arc: Option<Arc<nemesis_agent::r#loop::AgentLoop>> =
+                    if let Some(agent_id) =
+                        nemesis_web::handlers::agents::agent_owner_of(session_key)
+                    {
+                        nemesis_web::handlers::agents::agents_bridge()
+                            .and_then(|b| b.loop_for_agent(&agent_id).ok())
+                    } else if let Some(b) = nemesis_web::handlers::projects::projects_bridge()
+                        && let Some(pid) = b.owner_of(session_key)
+                    {
+                        b.loop_for_session(&pid)
+                    } else {
+                        agent_adapter_for_probe.current()
+                    };
+                loop_arc.is_some_and(|l| l.inbox_holds_persisted(session_key))
+            },
+        )));
     }
 
     // Ctrl+C / SIGINT 优雅停机臂（2026-08-31 web-dead 停机事故教训）：

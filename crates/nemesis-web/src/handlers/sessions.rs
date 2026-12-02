@@ -1681,6 +1681,43 @@ fn replay_persisted_for(
     }
 }
 
+/// A3 活阴影探针槽（BUG-20261202-032）：gateway 装配期安装，判定某会话
+/// 的持有区是否握有镜像对应的活条目（Inbox::holds_persisted——Instruction
+/// 类排队行或通告 stash 非空）。true = 侧车是活写穿镜像（内存态=盘上态），
+/// sweeper 必须跳过 take——活会话持有区被周期性盗取 → busy 闸重持有 →
+/// 每 10s sweep 指数级复制（非 cron 指令每副本烧一轮真 LLM；通告重复
+/// 文本挤占 stash 容量逐出异类通告）。与 [`drain_orphan_pending`] 的
+/// 「仍在暂停期 → continue」守卫同纪律（L22 族早有，A3 族补齐）。
+/// None（单测/未装配）= false = 照常 take（孤儿 hydrate 行为不变）。
+/// 竞态注记：探针-then-take 窗口内新到持有条目仍可能单份重复（探针判空
+/// 后恰有消息入持）——有界一次，与设计声明的崩溃窗口重复同类，至少一次
+/// 语义可容忍；不修复该窗口（无共享锁下的完备互斥需要 inbox 级协议，
+/// 复杂度不成比例）。
+pub type PersistedHoldProbe = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+static PERSISTED_HOLD_PROBE: std::sync::RwLock<Option<PersistedHoldProbe>> =
+    std::sync::RwLock::new(None);
+
+/// gateway 装配期安装 A3 活阴影探针（runtime.rs：三臂 loop 解析 +
+/// holds_persisted）。
+pub fn set_persisted_hold_probe(probe: Option<PersistedHoldProbe>) {
+    *PERSISTED_HOLD_PROBE
+        .write()
+        .expect("persisted hold probe lock") = probe;
+}
+
+/// 查探针：某会话持有区是否握有镜像对应活条目。无探针 = false（孤儿臂）。
+fn session_holds_persisted(session_key: &str) -> bool {
+    let probe = PERSISTED_HOLD_PROBE
+        .read()
+        .expect("persisted hold probe lock")
+        .clone();
+    match probe {
+        Some(p) => p(session_key),
+        None => false,
+    }
+}
+
 /// A3 前缀投递内核：按序逐条注入，**遇败即断**，返回前缀长度。sweeper
 /// 把 `msgs[delivered..]` 写回侧车（[`drain_orphan_instruction_queues`] /
 /// [`drain_orphan_notice_stashes`] 尾部切片）——delivered 必须是前缀长度，
@@ -1705,10 +1742,13 @@ pub fn inject_in_prefix_order(
 }
 
 /// A3 滞留补投内核（sweeper 每轮对一族侧车跑一遍）：会话已删 = take 后
-/// 作废（防复活已删会话——与 [`drain_orphan_pending`] 同臂）；活会话 =
-/// take-first 注入，失败余量写回侧车下轮重试。**至少一次语义**：注入后
-/// 崩溃的窗口内条目会重复投递（指令类重入闸有幂等面——cron 合闸/goals
-/// 评估重入；通告合并注入天然幂等），取「不丢」为优先不变量。
+/// 作废（防复活已删会话——与 [`drain_orphan_pending`] 同臂）；**活阴影会话
+/// = skip**（持有区握有 Instruction 活条目 = 侧车是活写穿镜像非孤儿，
+/// BUG-20261202-032——take 重注入会经 busy 闸重持有，每轮 sweep 指数级
+/// 复制）；其余（孤儿：崩溃残留/loop 缺席/持有区空）= take-first 注入，
+/// 失败余量写回侧车下轮重试。**至少一次语义**：注入后崩溃的窗口内条目
+/// 会重复投递（指令类重入闸有幂等面——cron 合闸/goals 评估重入），取
+/// 「不丢」为优先不变量。
 pub(crate) fn drain_orphan_instruction_queues() {
     for key in nemesis_agent::chat_log::instruction_queue_sessions() {
         if !nemesis_agent::chat_log::chat_log_exists(&key) {
@@ -1719,6 +1759,12 @@ pub(crate) fn drain_orphan_instruction_queues() {
                     discarded.len()
                 );
             }
+            continue;
+        }
+        // 活阴影守卫（BUG-20261202-032）：持有区握有 Instruction 活条目 =
+        // 侧车是活写穿镜像，take 重注入 = busy 闸重持有 → 每轮 sweep 指数
+        // 级复制。跳过（与 drain_orphan_pending 的 snooze-skip 同纪律）。
+        if session_holds_persisted(&key) {
             continue;
         }
         let msgs = nemesis_agent::chat_log::take_instruction_queue(&key);
@@ -1746,6 +1792,7 @@ pub(crate) fn drain_orphan_instruction_queues() {
 /// 通告 stash 滞留补投：行格式 PersistedNotice → 构造器重建 Notice 条目
 /// （kind 烤死 class）→ 同一 hook 注入；失败余量按原始行写回
 /// （InboundMessage 投影与 PersistedNotice 一一对应，尾部切片同序）。
+/// 活阴影守卫同指令队列臂（BUG-20261202-032）：stash 非空的活会话跳过。
 pub(crate) fn drain_orphan_notice_stashes() {
     for key in nemesis_agent::chat_log::notice_stash_sessions() {
         if !nemesis_agent::chat_log::chat_log_exists(&key) {
@@ -1756,6 +1803,12 @@ pub(crate) fn drain_orphan_notice_stashes() {
                     discarded.len()
                 );
             }
+            continue;
+        }
+        // 活阴影守卫（BUG-20261202-032）：同指令队列臂——stash 非空的
+        // 活会话，侧车是活镜像，take 重注入会重复膨胀 stash 并挤占容量
+        // 逐出异类通告。跳过。
+        if session_holds_persisted(&key) {
             continue;
         }
         let persisted = nemesis_agent::chat_log::take_notice_stash(&key);

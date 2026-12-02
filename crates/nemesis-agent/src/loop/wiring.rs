@@ -174,6 +174,13 @@ impl AgentLoop {
         }
     }
 
+    /// A3 活阴影探针（BUG-20261202-032）：gateway 装配 hold-probe hook
+    /// 用——sweeper 对「持有区握有镜像对应活条目」的会话跳过 take（侧车
+    /// 是活镜像非孤儿）。透传 [`crate::inbox::Inbox::holds_persisted`]。
+    pub fn inbox_holds_persisted(&self, session_key: &str) -> bool {
+        self.inbox.holds_persisted(session_key)
+    }
+
     /// Stash the memory tool executor so the gateway can later attach an approval
     /// gate via `set_memory_approval_gate`. Called by the factory after building
     /// the shared tool config.

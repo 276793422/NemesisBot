@@ -596,3 +596,72 @@ fn test_peek_truncation_is_char_boundary_safe() {
     assert!(c.starts_with(&"汉".repeat(8000)));
     assert!(c.contains("已截断，共 8500 字）"));
 }
+
+// ===========================================================================
+// BUG-20261202-032：holds_persisted 活阴影判定——持有区握有「镜像序列化
+// 集合」内的活条目（Instruction 类排队行 / 通告 stash 非空）= true，侧车
+// 是活写穿镜像非孤儿，A3 sweeper 必须跳过 take（否则 busy 闸重持有 →
+// 每 10s sweep 指数级复制）。User 类排队行不落盘（mirror_session_state
+// 序列化过滤），不得触发 true（否则孤儿 hydrate 被 user 队列误挡）。
+// ===========================================================================
+
+fn instruction_msg(content: &str) -> QueuedMessage {
+    QueuedMessage {
+        msg: nemesis_types::channel::InboundMessage::instruction(
+            nemesis_types::channel::InstructionKind::BoardDispatch,
+            "web",
+            "c1",
+            "web:c1",
+            content,
+        ),
+        timestamp: "2026-12-02T00:00:00Z".to_string(),
+        priority: MessagePriority::Normal,
+    }
+}
+
+#[test]
+fn holds_persisted_true_for_instruction_rows_and_notice_stash() {
+    // 空 → false（孤儿臂判定基准）。
+    let inbox = Inbox::new(8);
+    assert!(!inbox.holds_persisted("s"));
+    // User 类排队行 → false（user 行不进镜像，不构成活阴影）。
+    inbox.enqueue("s", msg("hello"));
+    assert!(!inbox.holds_persisted("s"));
+    // Instruction 排队行 → true（iqueue 镜像的序列化对象）。
+    inbox.enqueue("s", instruction_msg("board dispatch"));
+    assert!(inbox.holds_persisted("s"));
+    // next_step（steer 槽）中的 Instruction 行同样算持有。
+    let inbox2 = Inbox::new(8);
+    inbox2.enqueue_steer("s2", instruction_msg("steer instruction"));
+    assert!(inbox2.holds_persisted("s2"));
+}
+
+#[test]
+fn holds_persisted_true_for_notice_stash_and_clears_on_drain() {
+    let inbox = Inbox::new(8);
+    inbox.stash_notice(
+        "s",
+        NoticeEntry {
+            kind: nemesis_types::channel::NoticeKind::Events,
+            channel: "web".to_string(),
+            chat_id: "c1".to_string(),
+            content: "build done".to_string(),
+        },
+    );
+    assert!(inbox.holds_persisted("s"));
+    // drain 清空 stash → false（镜像随之删，孤儿臂恢复判定资格）。
+    let merged = inbox.drain_notices_merged("s");
+    assert!(merged.is_some());
+    assert!(!inbox.holds_persisted("s"));
+}
+
+#[test]
+fn holds_persisted_false_for_unknown_session_and_user_only_queue() {
+    let inbox = Inbox::new(8);
+    assert!(!inbox.holds_persisted("ghost"));
+    // 混合队列：user 行 + 已 claim 空 → false。纯 user 队列即使满也不误判。
+    let inbox2 = Inbox::new(4);
+    inbox2.enqueue("u", msg("m1"));
+    inbox2.enqueue("u", msg("m2"));
+    assert!(!inbox2.holds_persisted("u"));
+}

@@ -477,6 +477,30 @@ impl Inbox {
             .unwrap_or((0, 0))
     }
 
+    /// A3 活阴影判定（BUG-20261202-032）：本会话持有区是否握有持久化镜像
+    /// 对应的活条目——通告 stash 非空，或任一排队行是 Instruction 类（与
+    /// [`Self::mirror_session_state`] 的序列化集合完全同predicate：iqueue
+    /// 镜像只收 Instruction 行，User 类排队行不落盘）。true = 侧车是活
+    /// 镜像（内存态=盘上态），sweeper 不得 take 重注入——活会话持有区被
+    /// 周期性盗取 → busy 闸重持有 → 每 10s sweep 指数级复制（非 cron 指令
+    /// 每副本烧一轮真 LLM；通告重复文本挤占 stash 容量逐出异类通告）。
+    /// false = 侧车是孤儿（崩溃残留/loop 缺席），照常 take-first hydrate。
+    pub fn holds_persisted(&self, session_key: &str) -> bool {
+        let all = self.queues.lock();
+        let Some(q) = all.get(session_key) else {
+            return false;
+        };
+        if !q.notices.is_empty() {
+            return true;
+        }
+        q.next_turn.iter().chain(q.next_step.iter()).any(|m| {
+            matches!(
+                m.msg.msg_class,
+                nemesis_types::channel::MsgClass::Instruction(_)
+            )
+        })
+    }
+
     /// Shared capacity across both queues (dashboard `agent.inbox_status`).
     pub fn capacity(&self) -> usize {
         self.capacity
