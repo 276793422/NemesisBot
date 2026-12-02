@@ -280,6 +280,48 @@ fn test_discover_tools_timeout_nonexistent_command() {
 }
 
 // ---------------------------------------------------------------------------
+// BUG-20261202-045：自引用防护（discover_tools 单点 guard）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_self_ref_current_exe_is_detected() {
+    let exe = std::env::current_exe().unwrap();
+    assert!(
+        McpManager::is_self_referential_command(&exe.to_string_lossy()),
+        "command = 当前进程 exe → 自引用命中（canonicalize 消除形态差异）"
+    );
+}
+
+#[test]
+fn test_self_ref_nonexistent_and_empty_and_other_not_flagged() {
+    // 不存在路径：canonicalize 失败 → false（spawn 也会失败，无递归面）
+    assert!(!McpManager::is_self_referential_command(
+        "nonexistent_command_xyz"
+    ));
+    // 空串（HTTP 形态）→ false
+    assert!(!McpManager::is_self_referential_command(""));
+    // 其他真实程序 → false
+    assert!(!McpManager::is_self_referential_command("cmd.exe"));
+}
+
+#[test]
+fn test_discover_tools_rejects_self_referential_server() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let mgr = McpManager::new(make_config_path(&tmp));
+    // command = 本测试进程自身 exe → guard 在 spawn 前拒绝（秒级确定性）
+    let exe = std::env::current_exe().unwrap();
+    let server = ServerConfig::new("self", exe.to_string_lossy().to_string());
+    let result = rt.block_on(mgr.discover_tools(&server));
+    let err = match result {
+        Ok(_) => panic!("自引用条目必须被拒绝挂载"),
+        Err(e) => e,
+    };
+    assert!(err.contains("自引用"), "错误必须自解释: {err}");
+    assert!(err.contains("mcp test"), "错误必须指路显式驱动: {err}");
+}
+
+// ---------------------------------------------------------------------------
 // Full content-change → find_new_servers flow
 // ---------------------------------------------------------------------------
 

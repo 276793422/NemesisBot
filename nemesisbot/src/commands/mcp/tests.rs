@@ -783,6 +783,44 @@ fn test_s11b_sync_master_switch_flips_real_production_layout() {
     );
 }
 
+// BUG-20261202-044：mcp 段为非对象标量时 loud 拒绝（旧形态 = IndexMut panic
+// + 调用点在 server 落盘后的半成功态）；null 缺席走升格不拦。
+
+#[test]
+fn test_s11b_sync_master_switch_scalar_mcp_loud_reject() {
+    let tmp = TempDir::new().unwrap();
+    for scalar in [r#"false"#, r#"[]"#, r#""str""#, "3"] {
+        let main_cfg = tmp.path().join("config.json");
+        std::fs::write(&main_cfg, format!(r#"{{"mcp": {scalar}}}"#)).unwrap();
+        let err = sync_mcp_master_switch(&main_cfg, true).unwrap_err();
+        assert!(
+            err.to_string().contains("mcp 段必须是对象"),
+            "标量形态必须 loud 拒绝: {scalar} → {err}"
+        );
+        // 拒绝时文件不被改写（原标量原样保留）
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&main_cfg).unwrap()).unwrap();
+        assert_eq!(
+            v["mcp"],
+            serde_json::from_str::<serde_json::Value>(scalar).unwrap()
+        );
+    }
+}
+
+#[test]
+fn test_s11b_sync_master_switch_null_mcp_upgrades_ok() {
+    let tmp = TempDir::new().unwrap();
+    let main_cfg = tmp.path().join("config.json");
+    std::fs::write(&main_cfg, r#"{"mcp": null}"#).unwrap();
+    sync_mcp_master_switch(&main_cfg, true).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&main_cfg).unwrap()).unwrap();
+    assert_eq!(
+        v["mcp"]["enabled"], true,
+        "null 升格安全（serde_json IndexMut 语义），不拦"
+    );
+}
+
 // ------------------------- cmd_test / tools / resources / prompts ---------
 
 #[tokio::test]

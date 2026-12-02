@@ -456,6 +456,20 @@ fn sync_mcp_master_switch(config_json_path: &std::path::Path, enabled: bool) -> 
         return Ok(()); // already in desired state
     }
 
+    // BUG-20261202-044：mcp 段为非对象标量（如手编 "mcp": false）时下方
+    // IndexMut 会 panic——调用点在 config.mcp.json server 落盘之后（现改为
+    // 先 sync 后落盘），panic 曾造成半成功态（server 已写入、总开关未翻）。
+    // loud 拒绝（BUG-20261123-038 顶层非对象同款语义）；null 缺席走升格不拦。
+    if let Some(existing) = cfg.get("mcp")
+        && !existing.is_object()
+        && !existing.is_null()
+    {
+        anyhow::bail!(
+            "config.json 的 mcp 段必须是对象（当前为 {}）：请手工修正后再执行 mcp add",
+            existing
+        );
+    }
+
     cfg["mcp"]["enabled"] = serde_json::Value::Bool(enabled);
     // 统一原子写入（mcp 总开关在主配置）。
     nemesis_utils::write_file_atomic(
@@ -742,6 +756,12 @@ Remove it first: nemesisbot mcp remove {}",
         .push(server);
     cfg["enabled"] = serde_json::Value::Bool(true);
 
+    // BUG-20261202-044：主开关同步前置——sync 失败（如 config.json mcp 段
+    // 为非对象标量）时 server 条目零写入，杜绝「server 已落盘、总开关未翻」
+    // 的半成功态（重复 add 报 already exists、list 报 disabled 的矛盾态）。
+    // 先翻开关后写 server：写失败残留 true 开关 + 零 server 无害（挂载循环空转）。
+    sync_mcp_master_switch(config_json_path, true)?;
+
     // 统一原子写入（config.mcp.json）。
     nemesis_utils::write_file_atomic(
         &mcp_cfg_path.to_string_lossy(),
@@ -751,9 +771,6 @@ Remove it first: nemesisbot mcp remove {}",
         0o600,
     )
     .map_err(anyhow::Error::msg)?;
-
-    // Sync master switch in the real home-root config.json: mcp.enabled = true
-    sync_mcp_master_switch(config_json_path, true)?;
 
     println!("🔌 MCP server '{}' added.", req.name);
     println!("Configuration saved to: {}", mcp_cfg_path.display());

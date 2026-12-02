@@ -244,6 +244,23 @@ impl McpManager {
     // Discovery
     // -----------------------------------------------------------------------
 
+    /// BUG-20261202-045：自引用检测——command canonicalize 后与当前进程 exe
+    /// 相等 = 该 stdio 条目会 spawn 本程序自身。任一 canonicalize 失败（路径
+    /// 不存在等）→ false（spawn 也会失败，无递归面；诚实不拦）。HTTP 条目
+    /// command 为空串 → false。
+    pub fn is_self_referential_command(command: &str) -> bool {
+        if command.is_empty() {
+            return false;
+        }
+        let (Ok(cmd), Ok(cur)) = (
+            std::fs::canonicalize(command),
+            std::env::current_exe().and_then(std::fs::canonicalize),
+        ) else {
+            return false;
+        };
+        cmd == cur
+    }
+
     /// Connect to an MCP server, discover its tools, and return adapter Tool objects.
     ///
     /// Uses the config name (not the server's self-reported name) for tool prefixing.
@@ -251,6 +268,18 @@ impl McpManager {
         &self,
         server: &ServerConfig,
     ) -> Result<Vec<Box<dyn Tool>>, String> {
+        // BUG-20261202-045：自引用防护（单一消费点=discover_tools，自动装配
+        // 全路径覆盖：AgentLoop startup 臂 + 热重载臂）。stdio 条目 command
+        // 指向本程序自身（nemesisbot mcp-serve）时，被挂载的子进程装配期会
+        // 再次急切挂载同一条目 → 默认 home 解析形态下无限递归 spawn 全量
+        // 装配子进程（fork bomb；隔离环境实测 4s 繁殖 17 进程）。CLI
+        // `mcp test/tools/inspect` 显式连接不经此路径，不受影响。
+        if Self::is_self_referential_command(&server.command) {
+            return Err(format!(
+                "自引用 MCP server '{}'（command 指向本程序自身）拒绝自动挂载：会形成无限递归进程链（子进程装配期再次挂载同一条目）。如需验证请用 `mcp test {}` 显式驱动",
+                server.name, server.name
+            ));
+        }
         // 按 transport_type 分派：stdio（默认）| http（Streamable HTTP）。
         // HTTP 型 MCP 服务器（如 desktop-pet2 的 8808/mcp 端点）不再需要
         // stdio bridge 脚本——直接注册。
