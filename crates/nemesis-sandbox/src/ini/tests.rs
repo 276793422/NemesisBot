@@ -230,6 +230,30 @@ fn upsert_agent_box_section_end_to_end_idempotent() {
     assert!(text.contains("AllowNetworkAccess=y"), "翻转生效");
 }
 
+/// BUG-20261126-124 回归锁：upsert 走原子写（同目录 tmp + rename 替换）后，
+/// ini 目录不得残留 `.tmp-*` 中间产物（成功路径 tmp 名随 rename 消失，失败
+/// 路径 helper 自清理）；且两次 upsert 的两节内容俱在（原子替换不丢前写）。
+#[test]
+fn upsert_box_section_leaves_no_atomic_tmp_residue() {
+    let dir = tempfile::tempdir().unwrap();
+    let ini = dir.path().join("Sandboxie.ini");
+    upsert_box_section(&ini, "NemesisAgent_a", &[("Enabled".into(), "y".into())]).unwrap();
+    upsert_box_section(&ini, "NemesisAgent_b", &[("Enabled".into(), "y".into())]).unwrap();
+    let residue: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(nemesis_utils::file::ATOMIC_TMP_PREFIX))
+        .collect();
+    assert!(
+        residue.is_empty(),
+        "原子写不得残留 tmp 中间产物: {residue:?}"
+    );
+    let text = std::fs::read_to_string(&ini).unwrap();
+    assert!(text.contains("[NemesisAgent_a]"), "前写节保留: {text}");
+    assert!(text.contains("[NemesisAgent_b]"), "后写节在: {text}");
+}
+
 /// 与 `write_sandboxie_ini` 共存：整文件重写会抹掉 agent 盒段（已知语义，
 /// spawn 侧每次幂等 upsert 自愈）——本测试钉住两个行为：① 重写后 agent 节
 /// 确实消失（文档化该边界，不是遗漏）；② upsert 一次即恢复。

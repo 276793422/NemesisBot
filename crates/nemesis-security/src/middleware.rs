@@ -489,7 +489,11 @@ impl SecurityMiddleware {
     /// Equivalent to Go's `GetSecuritySummary()`.
     pub fn get_security_summary(&self) -> serde_json::Value {
         let stats = self.auditor.get_statistics();
-        let pending = self.auditor.get_pending_requests();
+        let mut pending = self.auditor.get_pending_requests();
+        // 确定性纪律：active_requests 是 HashMap，values() 迭代序是进程
+        // 随机态——pending 数组直出 dashboard 审批卡列表，无序迭代 = 卡片
+        // 顺序每次刷新洗牌。按请求 id 排序（BUG-20261125-078）。
+        pending.sort_by(|a, b| a.id.cmp(&b.id));
 
         let pending_summaries: Vec<serde_json::Value> = pending
             .iter()
