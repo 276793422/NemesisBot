@@ -236,7 +236,12 @@ pub fn rules() -> Vec<(&'static str, Rule)> {
         ),
         (
             "nemesis-services",
-            Rule::Only(&["nemesis-types", "nemesis-utils"]),
+            // 2026-12-02 off档批：Security 组件判定弃用 typed bool（serde
+            // 缺省 true 无法区分「缺席/显式」，off 档会假绿）改走
+            // nemesis-config 的 raw resolver 单点
+            // （resolve_security_enabled_raw，bot_service::init_components）
+            // ——服务层成为 config 消费者，与 browser/memory/skills 同形。
+            Rule::Only(&["nemesis-config", "nemesis-types", "nemesis-utils"]),
         ),
         (
             "nemesis-memory",
