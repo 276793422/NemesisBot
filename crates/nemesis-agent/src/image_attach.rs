@@ -400,14 +400,24 @@ pub async fn fetch_url_media(
         let resp = match client.get(url).send().await {
             Ok(r) => r,
             Err(e) => {
-                notes.push(format!("[图片未附加: URL 拉取失败 {} ({})]", url, e));
+                // BUG-20261202-046：注记 URL+reqwest 错误串过脱敏（预签名
+                // URL query 凭据不进模型上下文/审计）。
+                notes.push(format!(
+                    "[图片未附加: URL 拉取失败 {} ({})]",
+                    nemesis_utils::sanitize::sanitize_url_for_log(url),
+                    nemesis_utils::http_redact::reqwest_error_for_log(&e)
+                ));
                 continue;
             }
         };
         let mut resp = match resp.error_for_status() {
             Ok(r) => r,
             Err(e) => {
-                notes.push(format!("[图片未附加: URL 拉取失败 {} ({})]", url, e));
+                notes.push(format!(
+                    "[图片未附加: URL 拉取失败 {} ({})]",
+                    nemesis_utils::sanitize::sanitize_url_for_log(url),
+                    nemesis_utils::http_redact::reqwest_error_for_log(&e)
+                ));
                 continue;
             }
         };
@@ -423,7 +433,8 @@ pub async fn fetch_url_media(
                 .unwrap_or("?");
             notes.push(format!(
                 "[图片未附加: URL 重定向未跟随（防 SSRF 绕过）{} → {}]",
-                url, location
+                nemesis_utils::sanitize::sanitize_url_for_log(url),
+                location
             ));
             continue;
         }

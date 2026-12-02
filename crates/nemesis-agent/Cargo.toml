@@ -42,7 +42,7 @@ nemesis-types = { workspace = true }
 nemesis-exec-protocol = { workspace = true }
 nemesis-prompts = { workspace = true }
 nemesis-config = { workspace = true }
-nemesis-utils = { workspace = true }
+nemesis-utils = { workspace = true, features = ["http"] }
 nemesis-routing = { workspace = true }
 nemesis-skills = { workspace = true }
 nemesis-memory = { workspace = true, optional = true }

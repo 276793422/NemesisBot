@@ -474,7 +474,12 @@ impl SkillInstaller {
             .header("Accept", "application/vnd.github.v3+json")
             .send()
             .await
-            .map_err(|e| NemesisError::Other(format!("failed to resolve commit: {}", e)))?;
+            .map_err(|e| {
+                NemesisError::Other(format!(
+                    "failed to resolve commit: {}",
+                    nemesis_utils::http_redact::reqwest_error_for_log(&e)
+                ))
+            })?;
         if !response.status().is_success() {
             return Err(NemesisError::NotFound(format!(
                 "failed to resolve ref '{}' for '{}': HTTP {}",
@@ -1367,11 +1372,12 @@ impl SkillInstaller {
             .build()
             .map_err(|e| NemesisError::Other(format!("failed to create HTTP client: {}", e)))?;
 
-        let response = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| NemesisError::Other(format!("failed to fetch skills list: {}", e)))?;
+        let response = client.get(url).send().await.map_err(|e| {
+            NemesisError::Other(format!(
+                "failed to fetch skills list: {}",
+                nemesis_utils::http_redact::reqwest_error_for_log(&e)
+            ))
+        })?;
 
         if response.status() != reqwest::StatusCode::OK {
             return Err(NemesisError::Other(format!(

@@ -239,11 +239,12 @@ impl ConnectionPool {
         dest_path: &str,
         max_bytes: u64,
     ) -> Result<(), String> {
-        let resp = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| format!("download request: {}", e))?;
+        let resp = client.get(url).send().await.map_err(|e| {
+            format!(
+                "download request: {}",
+                nemesis_utils::http_redact::reqwest_error_for_log(&e)
+            )
+        })?;
 
         if !resp.status().is_success() {
             return Err(format!("HTTP {}", resp.status()));
@@ -261,7 +262,12 @@ impl ConnectionPool {
         let mut stream = resp.bytes_stream();
         use futures::StreamExt;
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| format!("read body: {}", e))?;
+            let chunk = chunk.map_err(|e| {
+                format!(
+                    "read body: {}",
+                    nemesis_utils::http_redact::reqwest_error_for_log(&e)
+                )
+            })?;
             if body.len() as u64 + chunk.len() as u64 > max_bytes {
                 return Err(format!(
                     "download too large: exceeded cap {max_bytes} while streaming"

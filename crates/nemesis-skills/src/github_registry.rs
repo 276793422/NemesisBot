@@ -440,7 +440,12 @@ impl GitHubRegistry {
             .header("Accept", "application/vnd.github.v3+json")
             .send()
             .await
-            .map_err(|e| NemesisError::Other(format!("failed to list skills: {}", e)))?;
+            .map_err(|e| {
+                NemesisError::Other(format!(
+                    "failed to list skills: {}",
+                    nemesis_utils::http_redact::reqwest_error_for_log(&e)
+                ))
+            })?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -514,7 +519,12 @@ impl GitHubRegistry {
             .header("Accept", "application/vnd.github.v3+json")
             .send()
             .await
-            .map_err(|e| NemesisError::Other(format!("failed to fetch tree: {}", e)))?;
+            .map_err(|e| {
+                NemesisError::Other(format!(
+                    "failed to fetch tree: {}",
+                    nemesis_utils::http_redact::reqwest_error_for_log(&e)
+                ))
+            })?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -752,12 +762,12 @@ impl GitHubRegistry {
     async fn do_get(&self, url: &str) -> Result<Vec<u8>> {
         debug!("GitHub GET: {}", url);
 
-        let response = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| NemesisError::Other(format!("request failed: {}", e)))?;
+        let response = self.client.get(url).send().await.map_err(|e| {
+            NemesisError::Other(format!(
+                "request failed: {}",
+                nemesis_utils::http_redact::reqwest_error_for_log(&e)
+            ))
+        })?;
 
         if !response.status().is_success() {
             let status = response.status();

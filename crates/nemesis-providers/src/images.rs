@@ -154,7 +154,11 @@ async fn post_for_text(
         .send()
         .await
         .map_err(|e| {
-            if e.is_timeout() {
+            // BUG-20261202-046：reqwest Display 内嵌完整 URL（api_base 可带
+            // query 凭据），错误进工具结果=模型上下文，过脱敏真相源。
+            let timed_out = e.is_timeout();
+            let e = nemesis_utils::http_redact::reqwest_error_for_log(&e);
+            if timed_out {
                 format!("图像生成超时（{timeout_secs}s）：{e}")
             } else {
                 format!("图像请求失败: {e}")
@@ -174,6 +178,8 @@ async fn post_for_text(
                 } else {
                     "连接中断"
                 };
+                // BUG-20261202-046：read 错误 Display 同样内嵌 URL，过脱敏。
+                let e = nemesis_utils::http_redact::reqwest_error_for_log(&e);
                 return Err(format!("图像响应 body 读取失败（{reason}）: {e}"));
             }
         }

@@ -362,10 +362,12 @@ async fn proxy_request_inner(
         out = out.body(body);
     }
 
-    let resp = out
-        .send()
-        .await
-        .map_err(|e| format!("request failed: {e}"))?;
+    let resp = out.send().await.map_err(|e| {
+        format!(
+            "request failed: {}",
+            nemesis_utils::http_redact::reqwest_error_for_log(&e)
+        )
+    })?;
     let status = resp.status().as_u16();
     let headers: Vec<(String, String)> = resp
         .headers()
@@ -388,7 +390,12 @@ async fn proxy_request_inner(
     let mut stream = resp.bytes_stream();
     use futures::StreamExt as _;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("body read: {e}"))?;
+        let chunk = chunk.map_err(|e| {
+            format!(
+                "body read: {}",
+                nemesis_utils::http_redact::reqwest_error_for_log(&e)
+            )
+        })?;
         if body.len() + chunk.len() > limits.egress_body_max_bytes {
             // 超限：丢弃已读 + 终止（诚实截断；status/headers 已回传）。
             body.clear();

@@ -306,12 +306,12 @@ impl ClawHubRegistry {
 
         let url = raw_skill_md_url(&detail.owner.handle, slug);
 
-        let resp = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| NemesisError::Other(format!("request failed: {}", e)))?;
+        let resp = self.client.get(&url).send().await.map_err(|e| {
+            NemesisError::Other(format!(
+                "request failed: {}",
+                nemesis_utils::http_redact::reqwest_error_for_log(&e)
+            ))
+        })?;
 
         if !resp.status().is_success() {
             return Err(NemesisError::Other(format!("HTTP {}", resp.status())));
@@ -354,12 +354,12 @@ impl ClawHubRegistry {
             url.push_str(&format!("&cursor={}", urlencoding::encode(cursor)));
         }
 
-        let resp = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| NemesisError::Other(format!("browse request failed: {}", e)))?;
+        let resp = self.client.get(&url).send().await.map_err(|e| {
+            NemesisError::Other(format!(
+                "browse request failed: {}",
+                nemesis_utils::http_redact::reqwest_error_for_log(&e)
+            ))
+        })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -433,7 +433,12 @@ impl ClawHubRegistry {
             .json(&req_body)
             .send()
             .await
-            .map_err(|e| NemesisError::Other(format!("convex request failed: {}", e)))?;
+            .map_err(|e| {
+                NemesisError::Other(format!(
+                    "convex request failed: {}",
+                    nemesis_utils::http_redact::reqwest_error_for_log(&e)
+                ))
+            })?;
 
         // BUG-20261114-046：convex 信封响应体 16MB 帽（call_convex 是
         // search/get_skill_content/install 元数据的共用摄取点）。
@@ -466,12 +471,12 @@ impl ClawHubRegistry {
             limit
         );
 
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| NemesisError::Other(format!("search request failed: {}", e)))?;
+        let response = self.client.get(&url).send().await.map_err(|e| {
+            NemesisError::Other(format!(
+                "search request failed: {}",
+                nemesis_utils::http_redact::reqwest_error_for_log(&e)
+            ))
+        })?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -566,12 +571,12 @@ impl ClawHubRegistry {
             urlencoding::encode(slug)
         );
 
-        let response = self
-            .client
-            .get(&download_url)
-            .send()
-            .await
-            .map_err(|e| NemesisError::Other(format!("ZIP download request failed: {}", e)))?;
+        let response = self.client.get(&download_url).send().await.map_err(|e| {
+            NemesisError::Other(format!(
+                "ZIP download request failed: {}",
+                nemesis_utils::http_redact::reqwest_error_for_log(&e)
+            ))
+        })?;
 
         if !response.status().is_success() {
             let status = response.status();

@@ -157,7 +157,12 @@ impl OAuthProviderConfig {
             .json(&serde_json::json!({ "client_id": self.client_id }))
             .send()
             .await
-            .map_err(|e| format!("requesting device code: {}", e))?;
+            .map_err(|e| {
+                format!(
+                    "requesting device code: {}",
+                    nemesis_utils::http_redact::reqwest_error_for_log(&e)
+                )
+            })?;
 
         if !resp.status().is_success() {
             let body = nemesis_utils::http_cap::read_error_body(resp).await;
@@ -261,7 +266,12 @@ impl OAuthProviderConfig {
             .form(&params)
             .send()
             .await
-            .map_err(|e| format!("refreshing token: {}", e))?;
+            .map_err(|e| {
+                format!(
+                    "refreshing token: {}",
+                    nemesis_utils::http_redact::reqwest_error_for_log(&e)
+                )
+            })?;
 
         if !resp.status().is_success() {
             let body = nemesis_utils::http_cap::read_error_body(resp).await;
@@ -447,7 +457,12 @@ impl OAuthProviderConfig {
             .form(&params)
             .send()
             .await
-            .map_err(|e| format!("exchanging code for tokens: {}", e))?;
+            .map_err(|e| {
+                format!(
+                    "exchanging code for tokens: {}",
+                    nemesis_utils::http_redact::reqwest_error_for_log(&e)
+                )
+            })?;
 
         if !resp.status().is_success() {
             let body = nemesis_utils::http_cap::read_error_body(resp).await;

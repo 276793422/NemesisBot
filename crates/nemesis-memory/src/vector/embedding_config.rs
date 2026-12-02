@@ -644,10 +644,13 @@ fn download_file_capped(url: &str, dest: &Path, max_bytes: u64) -> Result<(), St
         .timeout(DOWNLOAD_TOTAL_TIMEOUT)
         .build()
         .map_err(|e| format!("download client build failed for {}: {}", url, e))?;
-    let response = client
-        .get(url)
-        .send()
-        .map_err(|e| format!("download request failed for {}: {}", url, e))?;
+    let response = client.get(url).send().map_err(|e| {
+        format!(
+            "download request failed for {}: {}",
+            nemesis_utils::sanitize::sanitize_url_for_log(url),
+            nemesis_utils::http_redact::reqwest_error_for_log(&e)
+        )
+    })?;
 
     if !response.status().is_success() {
         return Err(format!(

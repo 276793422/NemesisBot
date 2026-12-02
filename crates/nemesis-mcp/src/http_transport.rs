@@ -389,8 +389,10 @@ async fn capped_error_body(mut response: reqwest::Response) -> String {
 /// 的既定分层）。
 ///
 /// 不消费 `http_cap::read_body_capped` 的原因：其错误串内嵌 reqwest 原始
-/// URL——本文件纪律是所有 reqwest 错误进消息前必须 `.without_url()`
-/// （Smithery 风格 `?key=` 查询串密钥不得进日志/模型上下文，自查 #1）。
+/// URL——本文件纪律是所有 reqwest 错误进消息前必须过
+/// `nemesis_utils::http_redact::reqwest_error_for_log` 真相源脱敏
+/// （BUG-20261202-037；Smithery 风格 `?key=` 查询串密钥不得进日志/模型
+/// 上下文，自查 #1）。
 async fn capped_response_body(mut response: reqwest::Response) -> Result<String, TransportError> {
     let mut bytes: Vec<u8> = Vec::new();
     loop {
