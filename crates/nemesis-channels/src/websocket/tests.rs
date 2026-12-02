@@ -767,7 +767,7 @@ async fn bug344_silent_tcp_connection_does_not_block_channel_accept_loop() {
     // 快进总是跳到最近的 timer，只有内部淘汰 timer 先到，验收才成立
     // （旧代码无内部 timer，30s 外层超时触发 = 红证）。
     let served = tokio::time::timeout(std::time::Duration::from_secs(30), async move {
-        let mut ws = connect_and_auth(port, None).await;
+        let ws = connect_and_auth(port, None).await;
         let (_, mut read) = ws.split();
         read.next().await
     })
@@ -804,7 +804,7 @@ async fn bug155_allow_from_peer_ip_admission_allows_matching_peer() {
     // 随机端口绑定后等监听就绪（lifecycle 测试同款）。
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let mut ws = connect_and_auth(port, None).await;
+    let ws = connect_and_auth(port, None).await;
     let (mut write, mut read) = ws.split();
 
     // 欢迎帧 = accept 层放行的直接证据（连接存活且升级完成）。
@@ -903,7 +903,7 @@ async fn test_websocket_send_with_active_client() {
     // Give the listener time to be ready
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let mut ws_stream = connect_and_auth(port, None).await;
+    let ws_stream = connect_and_auth(port, None).await;
     let (_write, mut read) = ws_stream.split();
 
     // Read welcome message
@@ -1286,7 +1286,7 @@ async fn test_websocket_client_sends_message_publishes_to_bus() {
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let mut ws_stream = connect_and_auth(port, None).await;
+    let ws_stream = connect_and_auth(port, None).await;
     let (mut write, mut read) = ws_stream.split();
 
     // Read welcome
@@ -1329,7 +1329,7 @@ async fn test_websocket_client_sends_ping_gets_pong() {
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let mut ws_stream = connect_and_auth(port, None).await;
+    let ws_stream = connect_and_auth(port, None).await;
     let (mut write, mut read) = ws_stream.split();
 
     // Skip welcome
@@ -1371,7 +1371,7 @@ async fn test_websocket_client_sends_invalid_json_gets_error() {
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let mut ws_stream = connect_and_auth(port, None).await;
+    let ws_stream = connect_and_auth(port, None).await;
     let (mut write, mut read) = ws_stream.split();
 
     // Skip welcome
@@ -1420,7 +1420,7 @@ async fn test_websocket_second_client_evicts_previous_bug036() {
 
     // First client connects and consumes its welcome (驱逐前缓冲内的最后
     // 一帧——此后该连接上任何帧都是异常)。
-    let mut ws1 = connect_and_auth(port, None).await;
+    let ws1 = connect_and_auth(port, None).await;
     let (mut w1, mut r1) = ws1.split();
     let mut got_a_welcome = false;
     for _ in 0..10 {
@@ -1502,7 +1502,7 @@ async fn test_websocket_disconnect_clears_active_connection() {
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let mut ws_stream = connect_and_auth(port, None).await;
+    let ws_stream = connect_and_auth(port, None).await;
     let (_write, mut read) = ws_stream.split();
 
     // Read welcome
@@ -1807,7 +1807,7 @@ async fn test_w4c_ws_binary_frame_ignored_text_still_works() {
     ch.start().await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let mut ws_stream = connect_and_auth(port, None).await;
+    let ws_stream = connect_and_auth(port, None).await;
     let (mut write, _read) = ws_stream.split();
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
