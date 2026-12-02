@@ -15,9 +15,11 @@
 //! 匹配恒失败，项目 loop happy path 成死代码，交付全部错落主 workspace。
 //! loop 懒装配（`ensure_project_loop`：在场即用 / 缺席即 spawn_project，
 //! 不进启动装配，重启后随下次派发自动重建）。无项目归属 = 主持人 loop 回
-//! 落 + WARN（执行根 = 主 workspace——无项目任务的正确根）；有项目归属但
-//! 目录缺失 / loop 装配失败 = **诚实 Err**（执行根错位会在错误的工作区跑
-//! 项目任务，拒绝发车让漏斗②收账，不静默换臂）。
+//! 落 + WARN（执行根 = 主 workspace——无项目任务的正确根）；board store
+//! 缺席（board.db 打开失败降级运行）/ 有项目归属但目录缺失 / loop 装配失
+//! 败 = **诚实 Err**（执行根不可裁决或错位都会在错误的工作区跑项目任务，
+//! 拒绝发车让漏斗②收账，不静默换臂——store 缺席折叠成「无项目归属回落」
+//! 会归因失真且错落主 workspace 执行根）。
 //!
 //! 会话键（usage 记账锚）：`board_dispatch/{task_id}` **斜杠形态**——后缀
 //! 匹配 `aggregate_session_usage_by_task` 的 `LIKE '%/{task_id}'` 锚（集群
@@ -95,6 +97,21 @@ fn board_execution_root(
             Ok(Some((pid, name, target)))
         }
     }
+}
+
+/// board store 缺席裁决（BUG-20261202-001 契约消费侧，纯函数）：store 缺
+/// 席 = board.db 打开失败降级运行（gateway boot 唯一 None 成因，ctx.rs
+/// open-fail 臂），执行根不可裁决 → Err 拒发车。**不得折叠成 `Ok(None)`**
+/// ——那会被 submit 回落臂当成「issue 无项目归属」送进主持人 loop：归因
+/// 失真（WARN 说无归属实为 store 不可用）+ 项目任务错落主 workspace 执行
+/// 根，违反「拒绝发车不静默换臂」纪律。
+fn board_store_or_err(
+    store: Option<&std::sync::Arc<nemesis_board::BoardStore>>,
+) -> Result<&std::sync::Arc<nemesis_board::BoardStore>, String> {
+    store.ok_or_else(|| {
+        "board store 缺席（board.db 打开失败，降级运行 board.* 已禁用）——执行根不可裁决，拒绝发车（不回落主持人 loop）"
+            .to_string()
+    })
 }
 
 /// 工作目录契约块（BUG 2026-12-01 #2 根治臂）：本地派发项目臂的 prompt
@@ -211,16 +228,15 @@ impl GatewayLocalExecutor {
     }
 
     /// issue.project_id → board 项目行 → [`board_execution_root`] 裁决。
-    /// Ok(None) = issue 无项目归属（回落主 loop）；Err = 有项目归属但项目
-    /// 行读失败（store IO 错误透传）——执行根不可解析，调用方拒绝发车。
+    /// Ok(None) = issue 无项目归属（回落主 loop）；Err = board store 缺席
+    /// （board.db 降级运行，[`board_store_or_err`]）/ 有项目归属但项目行读
+    /// 失败（store IO 错误透传）——执行根不可解析，调用方拒绝发车。
     /// 首元素 = 数字 pid（真相源直通；loop id 调用方按需派生）。
     fn resolve_project_session(
         &self,
         issue_id: i64,
     ) -> Result<Option<(i64, String, PathBuf)>, String> {
-        let Some(store) = self.board_store.as_ref() else {
-            return Ok(None);
-        };
+        let store = board_store_or_err(self.board_store.as_ref())?;
         let issue = store.get_issue(issue_id)?;
         let Some(pid) = issue.project_id else {
             return Ok(None);

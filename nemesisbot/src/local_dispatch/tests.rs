@@ -271,6 +271,35 @@ fn board_execution_root_tri_state() {
     );
 }
 
+/// board store 缺席裁决回归锁（BUG-20261202-001 契约消费侧）：降级运行
+/// （board.db 打开失败 → ctx.board_store=None）时 resolve 链必须拒绝发车，
+/// 绝不折叠成「无项目归属 → Ok(None) 回落主持人 loop」（归因失真 + 项目
+/// 任务错落主 workspace 执行根）。Some 臂 = 真 BoardStore（tempdir）透传。
+#[test]
+fn board_store_absent_refuses_dispatch_not_moderator_fallback() {
+    let err = match board_store_or_err(None) {
+        Err(e) => e,
+        Ok(_) => panic!("store 缺席必须拒绝发车，不得折叠 Ok(None) 回落主持人 loop"),
+    };
+    assert!(
+        err.contains("board store 缺席"),
+        "缺席归因必须可见（不得伪装成无项目归属）: {err}"
+    );
+    assert!(err.contains("降级运行"), "降级成因必须可见: {err}");
+    assert!(err.contains("拒绝发车"), "拒绝语义必须显式: {err}");
+
+    // 健康 store 透传：不得误拒（board.db 正常时裁决链照常可用）。
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(
+        nemesis_board::BoardStore::open(&dir.path().join("board.db"), "NB")
+            .expect("tempdir BoardStore 应可打开"),
+    );
+    assert!(
+        board_store_or_err(Some(&store)).is_ok(),
+        "健康 store 必须透传，不得误拒"
+    );
+}
+
 // Fix 1 回归锁（占位回复误判）与 Lagged 记账锁已随总线捕获路径退役
 //（B2：本地档改任务级独立 loop 直驱，不再上总线捕获回复）——接收链
 // 语义由 `run_detached` 的 Done 提取替代，无需捕获面。
