@@ -701,11 +701,32 @@ fn collect_process_materials(
             }
         }
         // INDEX.tsv 恒写（源目录在场即有索引产物；空表 = 导出时点无匹配）。
-        let mut tsv = String::from("dir\tchat_id\tstage\tissue\n");
-        for (dir, chat, stage, issue) in &index_rows {
-            tsv.push_str(&format!("{dir}\t{chat}\t{stage}\t{issue}\n"));
-        }
-        if let Err(e) = std::fs::write(llm_calls.join("INDEX.tsv"), &tsv) {
+        // 目录先行创建（BUG-20261202-028①）：零匹配时上方无任何拷贝，
+        // llm_calls/ 从未被 copy_dir_sorted 建出——裸 fs::write 父目录缺席
+        // 恒失败，README 宣称「INDEX.tsv 为归属索引」而盘上无产物 +
+        // notes 出现假缺口（与「零匹配是收录情况不是缺口」承诺矛盾）。
+        let tsv = {
+            let mut tsv = String::from("dir\tchat_id\tstage\tissue\n");
+            for (dir, chat, stage, issue) in &index_rows {
+                // 字段消毒（BUG-20261202-028②）：chat_id 是 **Chat ID** 行
+                // 的原样 value（外部通道轮次的 chat_id 部分外部可控；home
+                // 全收臂防批次 2 收拢缺口），tab/CR 直拼会错位移列——
+                // usage.csv 的 CSV 注入前科（BUG-20261024-06）在 TSV 写手
+                // 重犯。dir/stage/issue 现实面安全（OS 文件名/静态字面量/
+                // NB-N 白名单），统一走消毒是防御深度零成本。
+                tsv.push_str(&format!(
+                    "{}\t{}\t{}\t{}\n",
+                    nemesis_utils::sanitize::sanitize_tsv(dir),
+                    nemesis_utils::sanitize::sanitize_tsv(chat),
+                    nemesis_utils::sanitize::sanitize_tsv(stage),
+                    nemesis_utils::sanitize::sanitize_tsv(issue),
+                ));
+            }
+            tsv
+        };
+        let write_result = std::fs::create_dir_all(&llm_calls)
+            .and_then(|()| std::fs::write(llm_calls.join("INDEX.tsv"), &tsv));
+        if let Err(e) = write_result {
             notes.push(format!("过程材料：INDEX.tsv 写盘失败: {e}"));
         }
         bullets.push(format!(

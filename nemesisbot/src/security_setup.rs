@@ -229,6 +229,11 @@ pub(crate) async fn build_security_plugin(
         // 其余 layer 开关（injection/command_guard/credential/ssrf）：
         // 构造期是唯一生效路径（reload 只打日志不重建 layer）。
         apply_security_layer_switches(v, &mut security_config);
+        // pre-exec 扫描开关 + 敏感读扩展名单（BUG-20261202-027：抽公共
+        // 函数与校准同源——判定面构造期键，校准漏接会把名单命中报成
+        // allow（假 FN）/扫描器开关失真（假 FP））。
+        apply_preexec_scan_enabled(v, &mut security_config);
+        apply_sensitive_read_names(v, &mut security_config);
     }
     let audit_chain_enabled = sec_json
         .as_ref()
@@ -306,38 +311,14 @@ pub(crate) async fn build_security_plugin(
     // pre-exec 脚本内容扫描开关（默认开）。独立键 +
     // security.enabled 主闸兼容（主闸关 = 全管线短路）。构造期消费
     // （关 = 扫描器不装配）；命中走升级审批卡而非硬拦，见 preexec 模块。
-    if let Some(b) = sec_json
-        .as_ref()
-        .and_then(|v| v.get("preexec_scan_enabled"))
-        .and_then(|x| x.as_bool())
-    {
-        security_config.preexec_scan_enabled = b;
-        info!("[Security] preexec_scan_enabled: {}", b);
-    }
+    // （BUG-20261202-027：读取逻辑迁往 apply_preexec_scan_enabled，见上。）
     // 敏感读名单扩展项（2026-11-20 批 4）：顶层键 `sensitive_read_names`
     // （字符串数组）。与内置指令文件族（AGENT.md/CLAUDE.md 等，见
     // nemesis-security sensitive_read 模块）合并去重；命中 FileRead →
     // force_approval 强制人工审批（审批卡必到人）。构造期唯一生效
     // （热语义跟随 C5 立场：安全名单不热载，改名单重启 Agent 生效），
     // 与 ssrf_allowed_hosts 同款。缺键 = 仅内置名单。
-    if let Some(names) = sec_json
-        .as_ref()
-        .and_then(|v| v.get("sensitive_read_names"))
-        .and_then(|x| x.as_array())
-    {
-        let extra: Vec<String> = names
-            .iter()
-            .filter_map(|n| n.as_str())
-            .map(String::from)
-            .collect();
-        if !extra.is_empty() {
-            info!(
-                "[Security] sensitive_read_names: {} extra entries merged with builtin list",
-                extra.len()
-            );
-            security_config.sensitive_read_names = extra;
-        }
-    }
+    // （BUG-20261202-027：读取逻辑迁往 apply_sensitive_read_names，见上。）
     // （扩展计划）：子进程环境凭据清洗开关（默认开）。进程级静态，
     // 三处 spawn 点（agent loop exec/run_checks 闸 + nemesis-tools
     // shell/async_shell）统一查询；缺键 = 开（旧行为的唯偏离点是多剥
@@ -679,6 +660,56 @@ pub(crate) fn apply_security_layer_switches(
                 "[Security] layers.injection.extra.threshold must be within [0,1]; keeping default"
             );
         }
+    }
+}
+
+/// Apply the top-level `preexec_scan_enabled` switch（构造期判定面键，
+/// BUG-20261202-027 抽公共）：生产（[`build_security_plugin`]）与校准
+/// （`security_calibrate` 的只读生产同源装配）共用——校准漏接时，部署
+/// `preexec_scan_enabled=false` 的部署面会被校准按默认开重放（假 FP）。
+/// 缺键/非布尔 = 保持当前值（Default true）。
+#[cfg(feature = "security")]
+pub(crate) fn apply_preexec_scan_enabled(
+    sec_json: &serde_json::Value,
+    config: &mut nemesis_security::pipeline::SecurityPluginConfig,
+) {
+    if let Some(b) = sec_json
+        .get("preexec_scan_enabled")
+        .and_then(|x| x.as_bool())
+    {
+        config.preexec_scan_enabled = b;
+        info!("[Security] preexec_scan_enabled: {}", b);
+    }
+}
+
+/// Apply the top-level `sensitive_read_names` extension list（构造期判定面
+/// 键，BUG-20261202-027 抽公共）：生产与校准共用——校准漏接时，部署扩展
+/// 名单的 FileRead 命中（force_approval）会被校准按内置名单重放报 allow
+/// （**假 FN**，比假 FP 更糟：校准报告宣称部署面实为部署面子集）。
+/// 缺键/非数组 = 保持当前值；非字符串条目忽略；空数组不覆盖（与旧行为
+/// 一致：Default 空表 + Matcher 内置名单恒在）。
+#[cfg(feature = "security")]
+pub(crate) fn apply_sensitive_read_names(
+    sec_json: &serde_json::Value,
+    config: &mut nemesis_security::pipeline::SecurityPluginConfig,
+) {
+    let Some(names) = sec_json
+        .get("sensitive_read_names")
+        .and_then(|x| x.as_array())
+    else {
+        return;
+    };
+    let extra: Vec<String> = names
+        .iter()
+        .filter_map(|n| n.as_str())
+        .map(String::from)
+        .collect();
+    if !extra.is_empty() {
+        info!(
+            "[Security] sensitive_read_names: {} extra entries merged with builtin list",
+            extra.len()
+        );
+        config.sensitive_read_names = extra;
     }
 }
 

@@ -969,6 +969,91 @@ fn test_apply_security_layer_switches_injection_threshold_out_of_range_rejected(
 }
 
 // -------------------------------------------------------------------------
+// apply_preexec_scan_enabled / apply_sensitive_read_names tests
+// （BUG-20261202-027：构造期判定面键抽公共函数，生产与校准同源——
+// 校准漏接 = 部署扩展名单命中报 allow（假 FN）/扫描开关失真（假 FP））
+// -------------------------------------------------------------------------
+
+#[test]
+fn test_apply_preexec_scan_enabled_false_passthrough() {
+    let json = serde_json::json!({"preexec_scan_enabled": false});
+    let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
+    crate::security_setup::apply_preexec_scan_enabled(&json, &mut cfg);
+    assert!(
+        !cfg.preexec_scan_enabled,
+        "显式 false 必须透传（关 = 扫描器不装配）"
+    );
+}
+
+#[test]
+fn test_apply_preexec_scan_enabled_true_overrides_current() {
+    // 已被置假的当前值被显式 true 覆盖（对称透传）
+    let json = serde_json::json!({"preexec_scan_enabled": true});
+    let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
+    cfg.preexec_scan_enabled = false;
+    crate::security_setup::apply_preexec_scan_enabled(&json, &mut cfg);
+    assert!(cfg.preexec_scan_enabled);
+}
+
+#[test]
+fn test_apply_preexec_scan_enabled_absent_or_non_bool_keeps_default() {
+    // 缺键：保持 Default true（不能被误关）
+    let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
+    crate::security_setup::apply_preexec_scan_enabled(&serde_json::json!({}), &mut cfg);
+    assert!(cfg.preexec_scan_enabled);
+
+    // 非布尔（字符串 "false"）：诚实忽略，不纠偏
+    let json = serde_json::json!({"preexec_scan_enabled": "false"});
+    let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
+    crate::security_setup::apply_preexec_scan_enabled(&json, &mut cfg);
+    assert!(cfg.preexec_scan_enabled);
+}
+
+#[test]
+fn test_apply_sensitive_read_names_array_parsed() {
+    let json = serde_json::json!({"sensitive_read_names": ["deploy_key.md", "secrets.env"]});
+    let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
+    crate::security_setup::apply_sensitive_read_names(&json, &mut cfg);
+    assert_eq!(
+        cfg.sensitive_read_names,
+        vec!["deploy_key.md".to_string(), "secrets.env".to_string()]
+    );
+}
+
+#[test]
+fn test_apply_sensitive_read_names_absent_or_non_array_keeps_current() {
+    // 缺键：保持 Default 空（Matcher 内置名单恒在，扩展名单为空）
+    let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
+    crate::security_setup::apply_sensitive_read_names(&serde_json::json!({}), &mut cfg);
+    assert!(cfg.sensitive_read_names.is_empty());
+
+    // 非数组（字符串）：诚实忽略
+    let json = serde_json::json!({"sensitive_read_names": "deploy_key.md"});
+    let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
+    crate::security_setup::apply_sensitive_read_names(&json, &mut cfg);
+    assert!(cfg.sensitive_read_names.is_empty());
+}
+
+#[test]
+fn test_apply_sensitive_read_names_non_string_entries_filtered() {
+    // 非字符串条目忽略（不炸、不污染）
+    let json = serde_json::json!({"sensitive_read_names": ["wallet_seed.md", 1, true, null]});
+    let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
+    crate::security_setup::apply_sensitive_read_names(&json, &mut cfg);
+    assert_eq!(cfg.sensitive_read_names, vec!["wallet_seed.md".to_string()]);
+}
+
+#[test]
+fn test_apply_sensitive_read_names_empty_array_does_not_override() {
+    // 空数组不覆盖已有扩展名单（与旧行为一致：Default 空表不折腾）
+    let json = serde_json::json!({"sensitive_read_names": []});
+    let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
+    cfg.sensitive_read_names = vec!["deploy_key.md".to_string()];
+    crate::security_setup::apply_sensitive_read_names(&json, &mut cfg);
+    assert_eq!(cfg.sensitive_read_names, vec!["deploy_key.md".to_string()]);
+}
+
+// -------------------------------------------------------------------------
 // Approval popup data construction tests
 // -------------------------------------------------------------------------
 

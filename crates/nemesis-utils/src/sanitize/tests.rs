@@ -1,5 +1,6 @@
 use super::{
     escape_closing_tag, escape_like, redact_url_secrets, sanitize_csv, sanitize_path_segment,
+    sanitize_tsv,
 };
 
 #[test]
@@ -165,6 +166,47 @@ fn csv_special_chars_wrap_and_double_inner_quotes() {
     assert_eq!(sanitize_csv("line1\nline2"), "\"line1\nline2\"");
     // `\r` 也触发包裹（RFC 4180 须引号字符；比 audit_log 旧版多认）。
     assert_eq!(sanitize_csv("cr\rtail"), "\"cr\rtail\"");
+}
+
+// ----------：TSV 字段字面转义（INDEX.tsv 写手统一定义出口） ----------
+
+#[test]
+fn tsv_plain_field_passes_through_unescaped() {
+    // 无结构破坏字符且非公式前缀：逐字节直通（既有 chat_id 形态
+    // board_dispatch/{uuid}、subagent:board-review:{uuid} 不受影响）。
+    assert_eq!(
+        sanitize_tsv("board_dispatch/task-a1"),
+        "board_dispatch/task-a1"
+    );
+    assert_eq!(
+        sanitize_tsv("subagent:board-review:u-1"),
+        "subagent:board-review:u-1"
+    );
+    assert_eq!(sanitize_tsv(""), "");
+    assert_eq!(sanitize_tsv("节点 甲"), "节点 甲");
+}
+
+#[test]
+fn tsv_structure_chars_literal_escaped() {
+    // tab / CR / LF 三结构破坏字符逐一字面转义（列/行结构不破、信息保留）。
+    assert_eq!(sanitize_tsv("u1\tTABX"), "u1\\tTABX");
+    assert_eq!(sanitize_tsv("u2\rCRX"), "u2\\rCRX");
+    assert_eq!(sanitize_tsv("u3\nLFX"), "u3\\nLFX");
+    // 复合形态一次覆盖。
+    assert_eq!(sanitize_tsv("a\tb\rc\nd"), "a\\tb\\rc\\nd");
+}
+
+#[test]
+fn tsv_formula_prefix_guarded_like_csv() {
+    // Excel/WPS 打开 TSV 同样有公式前缀求值（OWASP CWE-1236）——守卫口径
+    // 与 sanitize_csv 一致（= + - @ 前置 ' ；\t 开头经转义臂后不再以
+    // \t 开头，无须重复守卫）。
+    assert_eq!(sanitize_tsv("=cmd|..."), "'=cmd|...");
+    assert_eq!(sanitize_tsv("+1"), "'+1");
+    assert_eq!(sanitize_tsv("-1"), "'-1");
+    assert_eq!(sanitize_tsv("@x"), "'@x");
+    // 复合：公式前缀且含 tab——守卫 + 转义叠加。
+    assert_eq!(sanitize_tsv("=a\tb"), "'=a\\tb");
 }
 
 // ----------：LIKE 通配符字面化（统一定义出口） ----------

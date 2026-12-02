@@ -1099,3 +1099,144 @@ fn test_home_sourced_llm_missing_zero_match_no_flat_fallback() {
     let _ = std::fs::remove_dir_all(&ws);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// BUG-20261202-028①：llm 源目录在场但零匹配（全部 Skip）时 INDEX.tsv
+// 必须照常落盘（恒写承诺）——修复前裸 fs::write 父目录缺席恒失败，
+// README 宣称「INDEX.tsv 为归属索引」而盘上无产物 + notes 假缺口。
+#[test]
+fn test_dossier_index_tsv_written_on_zero_matches() {
+    let (store, dir) = temp_store("idxzeromatch");
+    let ws = temp_dir("idxzerows");
+    let project = store
+        .create_project(
+            "零匹配项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap();
+    let _issue = store
+        .create_issue(NewIssue {
+            project_id: Some(project.id),
+            ..new_issue("零匹配单")
+        })
+        .unwrap();
+    // 源目录在场，但全部轮次都是 dashboard 对话（web: 短路 Skip）→ 零匹配。
+    let rl = ws.join("logs").join("request_logs");
+    for (name, chat) in [
+        ("20260101_000001_a", "web:41"),
+        ("20260101_000002_b", "web:42"),
+    ] {
+        let d = rl.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("00.request.md"),
+            format!("# Request\n\n**Chat ID**: {chat}\n\nbody"),
+        )
+        .unwrap();
+    }
+
+    let outcome =
+        export_project(&store, project.id, &ws, &ws.join("out"), &NO_USAGE, None).unwrap();
+
+    // INDEX.tsv 存在且只有表头（零匹配 = 空表非无产物）。
+    let index_path = outcome
+        .root
+        .join("process")
+        .join("llm_calls")
+        .join("INDEX.tsv");
+    let index =
+        std::fs::read_to_string(&index_path).expect("零匹配时 INDEX.tsv 必须照常落盘（恒写承诺）");
+    let rows: Vec<&str> = index.lines().collect();
+    assert_eq!(
+        rows,
+        vec!["dir\tchat_id\tstage\tissue"],
+        "空表=只有表头: {index}"
+    );
+    // 零匹配是收录情况不是缺口注记——notes 不得出现写盘失败。
+    assert!(
+        !outcome
+            .notes
+            .iter()
+            .any(|n| n.contains("INDEX.tsv") || n.contains("过程材料")),
+        "零匹配不得产生缺口注记: {:?}",
+        outcome.notes
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+// BUG-20261202-028②：INDEX.tsv 字段消毒——chat_id（报文头部原样 value，
+// 外部通道轮次部分外部可控）含 tab/CR 时必须字面转义，不得错位移列/断行
+// （usage.csv CSV 注入前科 BUG-20261024-06 的 TSV 同族）。
+#[test]
+fn test_dossier_index_tsv_field_sanitization() {
+    let (store, dir) = temp_store("idxsanitize");
+    let ws = temp_dir("idxsanws");
+    let project = store
+        .create_project(
+            "消毒项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap();
+    let _issue = store
+        .create_issue(NewIssue {
+            project_id: Some(project.id),
+            ..new_issue("消毒单")
+        })
+        .unwrap();
+    let rl = ws.join("logs").join("request_logs");
+    // master 前缀命中（ProjectWide 收录）+ 结构破坏字符：tab（错位移列）
+    // 与 CR 中部（lines() 只在 \n 处分割，行内裸 CR 原样保留）。
+    for (name, chat) in [
+        ("20260101_000001_a", "subagent:board-review:u1\tTABX"),
+        ("20260101_000002_b", "subagent:board-review:u2\rCRX"),
+    ] {
+        let d = rl.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("00.request.md"),
+            format!("# Request\n\n**Chat ID**: {chat}\n\nbody"),
+        )
+        .unwrap();
+    }
+
+    let outcome =
+        export_project(&store, project.id, &ws, &ws.join("out"), &NO_USAGE, None).unwrap();
+
+    let index = std::fs::read_to_string(
+        outcome
+            .root
+            .join("process")
+            .join("llm_calls")
+            .join("INDEX.tsv"),
+    )
+    .unwrap();
+    let rows: Vec<&str> = index.lines().collect();
+    // 行结构完好：表头 + 2 行收录（tab/CR 转义后不再破列/破行）。
+    assert_eq!(rows.len(), 3, "转义后行结构完好: {index:?}");
+    for row in &rows[1..] {
+        assert_eq!(
+            row.matches('\t').count(),
+            3,
+            "每行恰 3 个分隔 tab（4 列）: {row:?}"
+        );
+    }
+    // 字面转义形态在位（信息保留可人工回读）。
+    assert!(index.contains("subagent:board-review:u1\\tTABX"), "{index}");
+    assert!(index.contains("subagent:board-review:u2\\rCRX"), "{index}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ws);
+}
