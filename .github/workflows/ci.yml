@@ -470,8 +470,19 @@ jobs:
       # 的并行承诺峰值（约 2-4GB），编译 +3-5min 对 115min 预算可忽略；
       # 进程级归因（谁在吃、吃多少）看 build-with-watchdog.ps1 的
       # WARN/ABORT top-mem 快照。
+      # JOBS 收 2（2026-12-03 BUG-20261203-017）：10-22 收 3 的同一签名六周
+      # 后复发——三个 Windows 分片同 run 死在 nextest 编译段同一点（job 龄
+      # ~8min、零 FAIL 零 panic、stderr 尾全「Compiling」），WARN/ABORT
+      # top-mem 坐实：3 个 rustc 各持 4-5.2GB 私有 commit（合计 ~13.7GB）
+      # 把 19.3GB commit 上限压穿（ABORT 时 free_commit=1954/2032MB），
+      # 看门狗资源地板软着陆按设计开火。测试代码六周净增长把单 rustc 承诺
+      # 峰值从 10-22 期的 ~2-4GB 抬到 ~5GB，j=3 的并行峰值再次越线；分片
+      # 每轮随机死 2-4 片=编译期调度时序方差，非代码回归（全 shard 编译同一
+      # 测试目标集，死点一致）。收 2 再削一个 rustc（~5GB），编译 +5-10min
+      # 对 115min 预算仍可忽略。debuginfo 已是 line-tables-only（根
+      # Cargo.toml），无更多编译期杠杆。
       CARGO_INCREMENTAL: 0
-      CARGO_BUILD_JOBS: 3
+      CARGO_BUILD_JOBS: 2
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
