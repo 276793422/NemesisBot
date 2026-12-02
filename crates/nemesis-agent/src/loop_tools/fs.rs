@@ -1062,7 +1062,11 @@ impl EditFileTool {
 /// 文件多条编辑按序累积生效），任一失败则整批不落盘并回灌首个失败详情 +
 /// 逐条状态清单；全部成功才统一写盘（只写内容实际变化的文件），逐文件
 /// 回 unified diff。匹配语义与 `edit_file` 共用 [`apply_edit_to_content`]
-/// 统一定义。
+/// 统一定义。同文件判定分两段：exact 路径快路径命中后，变体拼写
+/// （`.\x`、`sub/../sub/x`、Windows 大小写等）按
+/// [`nemesis_path::paths::canonicalize_for_compare`] FS 级同一性键并桶——
+/// 否则两桶各自从盘上原文起步，写盘阶段后写覆盖先编辑（静默丢编辑，
+/// BUG-20261202-031）。
 ///
 /// 同款边界形态：`with_boundary` 生产 / `default()` 基线。
 #[derive(Default)]
@@ -1175,6 +1179,12 @@ impl Tool for MultiEditTool {
         // 同一文件的多条编辑按序累积（后者看到前者的结果）。
         struct MemFile {
             path: PathBuf,
+            /// 分组键 = canonicalize_for_compare（FS 级同一性单一真相源，
+            /// BUG-20261202-031）：同物理文件的多形态路径（`./x`、`sub/../x`
+            /// 词法变体、Windows 大小写变体、symlink 直达 vs 穿链）必须合并
+            /// 进同一内存缓冲——按原始 vpath 词法分组会让两桶各自从盘上原文
+            /// 起步，写盘阶段后写覆盖先编辑（静默丢编辑，两条目均假报 ok）。
+            key: PathBuf,
             original: String,
             current: String,
             edits_applied: usize,
@@ -1219,48 +1229,64 @@ impl Tool for MultiEditTool {
                             statuses.join("\n")
                         ));
                     }
-                    // 读侧内存闸（同 read_file，BUG-20261110-041）：编辑
-                    // 语义要求全量加载，超帽文件拒绝整批（原子性不变——
-                    // 与 File not found 同款 FAILED 状态 + abort）。
-                    let mlen = tokio::fs::metadata(&vpath).await.map(|m| m.len());
-                    if let Ok(len) = mlen
-                        && len > READ_FILE_MAX_BYTES
-                    {
-                        let m = format!(
-                            "File too large for multiedit: {} bytes (cap 20MB) — use exec with byte-level tools (sed/perl)",
-                            len
-                        );
-                        statuses.push(format!("  {}. {} — FAILED: {}", i + 1, e.path, m));
-                        return Err(format!(
-                            "multiedit aborted at {}: {}\n\nNo files were \
-                             modified. Edit status:\n{}",
-                            label,
-                            m,
-                            statuses.join("\n")
-                        ));
-                    }
-                    let content = match tokio::fs::read_to_string(&vpath).await {
-                        Ok(c) => c,
-                        Err(err) => {
-                            let m = format!("Failed to read {}: {}", vpath.display(), err);
-                            statuses.push(format!("  {}. {} — FAILED: {}", i + 1, e.path, m));
-                            return Err(format!(
-                                "multiedit aborted at {}: {}\n\nNo files were \
-                                 modified. Edit status:\n{}",
-                                label,
-                                m,
-                                statuses.join("\n")
-                            ));
+                    // 变体拼写并桶（BUG-20261202-031）：exact 拼写未命中但
+                    // FS 级同一（canonicalize_for_compare 键相同）→ 并入既有
+                    // 缓冲（不重读盘上原文——后者必须看到前者已应用的内存
+                    // 结果，重读会静默丢先前者编辑）。
+                    let key = nemesis_path::paths::canonicalize_for_compare(&vpath);
+                    match files.iter().position(|f| f.key == key) {
+                        Some(i) => i,
+                        None => {
+                            // 读侧内存闸（同 read_file，BUG-20261110-041）：编辑
+                            // 语义要求全量加载，超帽文件拒绝整批（原子性不变——
+                            // 与 File not found 同款 FAILED 状态 + abort）。
+                            let mlen = tokio::fs::metadata(&vpath).await.map(|m| m.len());
+                            if let Ok(len) = mlen
+                                && len > READ_FILE_MAX_BYTES
+                            {
+                                let m = format!(
+                                    "File too large for multiedit: {} bytes (cap 20MB) — use exec with byte-level tools (sed/perl)",
+                                    len
+                                );
+                                statuses.push(format!("  {}. {} — FAILED: {}", i + 1, e.path, m));
+                                return Err(format!(
+                                    "multiedit aborted at {}: {}\n\nNo files were \
+                                     modified. Edit status:\n{}",
+                                    label,
+                                    m,
+                                    statuses.join("\n")
+                                ));
+                            }
+                            let content = match tokio::fs::read_to_string(&vpath).await {
+                                Ok(c) => c,
+                                Err(err) => {
+                                    let m = format!("Failed to read {}: {}", vpath.display(), err);
+                                    statuses.push(format!(
+                                        "  {}. {} — FAILED: {}",
+                                        i + 1,
+                                        e.path,
+                                        m
+                                    ));
+                                    return Err(format!(
+                                        "multiedit aborted at {}: {}\n\nNo files were \
+                                         modified. Edit status:\n{}",
+                                        label,
+                                        m,
+                                        statuses.join("\n")
+                                    ));
+                                }
+                            };
+                            files.push(MemFile {
+                                path: vpath,
+                                key,
+                                original: content.clone(),
+                                current: content,
+                                edits_applied: 0,
+                                levels: Vec::new(),
+                            });
+                            files.len() - 1
                         }
-                    };
-                    files.push(MemFile {
-                        path: vpath,
-                        original: content.clone(),
-                        current: content,
-                        edits_applied: 0,
-                        levels: Vec::new(),
-                    });
-                    files.len() - 1
+                    }
                 }
             };
             // 匹配语义单一真相源（与 edit_file 同函数）；失败整批中止。

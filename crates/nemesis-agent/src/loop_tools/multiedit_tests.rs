@@ -1,7 +1,9 @@
 //! multiedit 批量编辑单元测试。
 //!
 //! 覆盖：args 解析（缺字段/空数组/坏 JSON）/ **原子性**（任一失败整批不
-//! 落盘 + 逐条状态回灌）/ 同文件多条编辑按序累积 / 级联命中标注 /
+//! 落盘 + 逐条状态回灌）/ 同文件多条编辑按序累积 / **同物理文件变体拼写
+//! 并桶**（BUG-20261202-031：`.\x`、`sub/../sub/x` 词法变体与 Windows
+//! 大小写变体并入同一内存缓冲，防后写覆盖先编辑）/ 级联命中标注 /
 //! replace_all 条目 / 缺文件中止 / 无差异诚实标注 / preview_all 多点预检
 //! （去重保序、坏 args 空、Modify kind）/ 边界形态（with_boundary 拦工作
 //! 区外路径整批中止）/ 基线注册接线。全用绝对路径（不碰进程 cwd——并行
@@ -334,4 +336,148 @@ fn tool_schema_shape() {
         serde_json::json!(["path", "old_text", "new_text"])
     );
     assert_eq!(params["required"], serde_json::json!(["edits"]));
+}
+
+// ===========================================================================
+// BUG-20261202-031：同物理文件多形态路径必须并桶进同一内存缓冲。
+// 修复前分组按 PathBuf 词法相等（`f.path == vpath`，Path eq 折叠中段
+// CurDir 但不折叠 ParentDir、大小写敏感）——`sub/../x` 词法变体 /
+// Windows 大小写变体各自成桶 → 各自从盘上原文起步 → 写盘阶段后写覆盖
+// 先编辑 = 静默丢编辑，两条目均假报 ok。修复 = MemFile 加
+// canonicalize_for_compare 分组键，变体拼写并入既有缓冲（不重读）。
+// 注意：`.\x` 中段 CurDir 变体被 Path eq 天然折叠，无需并桶即安全
+// （放这里会测不到修复，已实证）——变体必须选 ParentDir / 大小写形态。
+// ===========================================================================
+
+#[tokio::test]
+async fn variant_spellings_same_file_merge_into_one_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("f.txt"), "alpha beta\n").unwrap();
+    let tool = MultiEditTool::default();
+    // 第二条目用 ParentDir 词法变体 `src\..\f.txt` 指向同一物理文件
+    // （Path eq 不折叠 ParentDir 组件，exact 快路径必 miss；
+    // canonicalize_for_compare 键相等 → 必须并桶）。
+    let variant = format!(
+        "{}{}src{}..{}f.txt",
+        dir.path().to_string_lossy(),
+        std::path::MAIN_SEPARATOR,
+        std::path::MAIN_SEPARATOR,
+        std::path::MAIN_SEPARATOR
+    );
+    let out = tool
+        .execute(
+            &multiedit_args(serde_json::json!([
+                {"path": p(dir.path(), "f.txt"), "old_text": "alpha", "new_text": "ALPHA"},
+                {"path": variant, "old_text": "beta", "new_text": "BETA"}
+            ])),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+
+    // 无修复时第二条从盘上原文重读（看不到 ALPHA），写盘覆盖 → ALPHA 丢失。
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("f.txt")).unwrap(),
+        "ALPHA BETA\n"
+    );
+    assert!(out.contains("across 1 file(s)"), "out: {out}");
+}
+
+#[tokio::test]
+async fn parent_dir_variant_same_file_merges_cumulatively() {
+    // `src/../src/f.txt` 变体 + 累积语义：第二条必须看到第一条的内存结果
+    // （"1 two" 只有在并桶累积后才存在）。中间段 `src` 必须真实存在——
+    // 不存在的中间段会让 canonicalize_for_compare 的「最长存在祖先」臂把
+    // `..` 弹到真实目录段上，归一键漂移（那是函数已知边界，不是本 BUG 面）。
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src").join("f.txt"), "one two three\n").unwrap();
+    let variant = format!(
+        "{}{}src{}..{}src{}f.txt",
+        dir.path().to_string_lossy(),
+        std::path::MAIN_SEPARATOR,
+        std::path::MAIN_SEPARATOR,
+        std::path::MAIN_SEPARATOR,
+        std::path::MAIN_SEPARATOR
+    );
+    let tool = MultiEditTool::default();
+    let out = tool
+        .execute(
+            &multiedit_args(serde_json::json!([
+                {"path": p(&dir.path().join("src"), "f.txt"), "old_text": "one", "new_text": "1"},
+                {"path": variant, "old_text": "1 two", "new_text": "1+2"}
+            ])),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("src").join("f.txt")).unwrap(),
+        "1+2 three\n"
+    );
+    assert!(out.contains("2 edit(s) across 1 file(s)"), "out: {out}");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn case_variant_same_file_merges_on_windows() {
+    // Windows（NTFS 大小写不敏感）：`F2.TXT` 与 `f2.txt` 同物理文件 →
+    // canonicalize_for_compare 键相等 → 并桶。跨平台跑时才是两个文件。
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("f2.txt"), "alpha beta\n").unwrap();
+    let upper = format!(
+        "{}{}F2.TXT",
+        dir.path().to_string_lossy(),
+        std::path::MAIN_SEPARATOR
+    );
+    let tool = MultiEditTool::default();
+    let out = tool
+        .execute(
+            &multiedit_args(serde_json::json!([
+                {"path": p(dir.path(), "f2.txt"), "old_text": "alpha", "new_text": "ALPHA"},
+                {"path": upper, "old_text": "beta", "new_text": "BETA"}
+            ])),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("f2.txt")).unwrap(),
+        "ALPHA BETA\n"
+    );
+    assert!(out.contains("across 1 file(s)"), "out: {out}");
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn case_variant_on_case_sensitive_fs_is_two_files_or_honest_abort() {
+    // Linux（大小写敏感）：`F2.TXT` 是另一个文件——要么两个独立文件各自
+    // 编辑成功（先建两个），要么不存在时诚实 File not found 中止（原子性）。
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("f2.txt"), "alpha beta\n").unwrap();
+    let upper = format!(
+        "{}{}F2.TXT",
+        dir.path().to_string_lossy(),
+        std::path::MAIN_SEPARATOR
+    );
+    let tool = MultiEditTool::default();
+    let err = tool
+        .execute(
+            &multiedit_args(serde_json::json!([
+                {"path": p(dir.path(), "f2.txt"), "old_text": "alpha", "new_text": "ALPHA"},
+                {"path": upper, "old_text": "beta", "new_text": "BETA"}
+            ])),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+    // 大小写敏感 FS 上 F2.TXT 不存在 → 第二条目诚实失败；第一条目被原子性
+    // 回滚（内存态整批不落盘）。
+    assert!(err.contains("File not found"), "err: {err}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("f2.txt")).unwrap(),
+        "alpha beta\n",
+        "abort must leave the file untouched"
+    );
 }
