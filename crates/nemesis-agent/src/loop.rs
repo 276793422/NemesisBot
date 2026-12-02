@@ -646,6 +646,20 @@ pub struct AgentLoop {
     /// 最旧。
     rewind_undo_stacks:
         parking_lot::Mutex<HashMap<String, std::collections::VecDeque<RewindUndoEntry>>>,
+    /// （BUG-20261202-022）子目录指令懒发现的**会话级**去重：已认领的
+    /// canonical 目录集，按 session_key 分桶（None 兼容路径落 "" 键，与
+    /// skills_digest_state / open_files 先例同形）。此前挂 AgentInstance——
+    /// 而 `get_or_create_instance` 每次消息都 mint 新实例（历史从
+    /// SessionStore 重建，无实例缓存），claims 跨轮即失，「同一子目录的
+    /// 指令至多注入一次」的会话级契约失效（后续每轮重读同目录 = 整段重
+    /// 注入 + 合并消息字节反复漂移）。挂 loop 级后跨轮持久（进程生命周期
+    /// 内存态，与 rewind_undo_stacks 同款诚实边界），跨会话互不串扰。
+    instruction_claims:
+        parking_lot::Mutex<HashMap<String, std::collections::HashSet<std::path::PathBuf>>>,
+    /// （BUG-20261202-022）已发现待注入的指令条目 (path, content)，按
+    /// session_key 分桶。build_messages 每轮 drain 本会话桶一次性注入
+    /// （drain 后桶删除 ⇒ 合并消息字节回稳）。
+    pending_instructions: parking_lot::Mutex<HashMap<String, Vec<(std::path::PathBuf, String)>>>,
     /// 回退中、尚未压入 undo 栈的 tree 在途保护集（hex → 持有者
     /// 计数）。forward_tree 采集于 truncate 之前、压栈在 jsonl 提交
     /// 之后——这个窗口里它既不在索引（本会话 turn ≥ 锚的条目待截）也不在
@@ -1139,6 +1153,8 @@ impl AgentLoop {
             turn_file_changes: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             turn_deliverables: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             rewind_undo_stacks: parking_lot::Mutex::new(HashMap::new()),
+            instruction_claims: parking_lot::Mutex::new(HashMap::new()),
+            pending_instructions: parking_lot::Mutex::new(HashMap::new()),
             gc_inflight_trees: parking_lot::Mutex::new(std::collections::HashMap::new()),
             hooks: HooksState {
                 tool_hooks: parking_lot::RwLock::new(crate::hooks::ToolHookManager::new()),

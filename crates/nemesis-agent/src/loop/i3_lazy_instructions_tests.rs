@@ -8,7 +8,9 @@
 //    子目录读发现入队、相对路径按 workspace 根解析、工作区外忽略、
 //    同目录会话去重（claims）、空目录不认领（指令后到仍可发现）；
 // ④ 注入端到端——build_messages 携带一次性注入段；drain 后缺席
-//    （字节回稳）。
+//    （字节回稳）；
+// ⑤ BUG-20261202-022 回归——claims 是 loop 级会话桶：跨轮持久（新实例
+//    不丢去重）、跨会话隔离（A 的认领不压制 B 的首发现）。
 //
 // 自带迷你 Mock（兄弟模块私有类型不共享）。
 
@@ -175,34 +177,43 @@ fn renderer_empty_absent_and_framing() {
 fn discovery_root_reads_never_queue() {
     let ws = i3_workspace();
     let agent_loop = i3_loop(ws.path().to_path_buf());
-    let inst = i3_instance();
-    agent_loop.note_read_for_instructions(&inst, &ws.path().join("root.md").display().to_string());
-    assert!(inst.drain_pending_instructions().is_empty());
+    agent_loop
+        .note_read_for_instructions("sess-a", &ws.path().join("root.md").display().to_string());
+    assert!(
+        agent_loop
+            .drain_pending_instructions(Some("sess-a"))
+            .is_empty()
+    );
 }
 
 #[test]
 fn discovery_subdir_read_queues_once_with_dedup() {
     let ws = i3_workspace();
     let agent_loop = i3_loop(ws.path().to_path_buf());
-    let inst = i3_instance();
 
     // 第一次读 src/a.rs → 入队 1 条（src/AGENTS.md）。
-    agent_loop.note_read_for_instructions(&inst, &ws.path().join("src/a.rs").display().to_string());
-    let drained = inst.drain_pending_instructions();
+    agent_loop
+        .note_read_for_instructions("sess-a", &ws.path().join("src/a.rs").display().to_string());
+    let drained = agent_loop.drain_pending_instructions(Some("sess-a"));
     assert_eq!(drained.len(), 1);
     assert!(drained[0].0.file_name().unwrap() == "AGENTS.md");
     assert!(drained[0].1.contains("SRC RULES"));
 
     // 同目录第二次读（不同文件）→ 去重，不再入队。
-    agent_loop.note_read_for_instructions(&inst, &ws.path().join("src/b.rs").display().to_string());
-    assert!(inst.drain_pending_instructions().is_empty());
+    agent_loop
+        .note_read_for_instructions("sess-a", &ws.path().join("src/b.rs").display().to_string());
+    assert!(
+        agent_loop
+            .drain_pending_instructions(Some("sess-a"))
+            .is_empty()
+    );
 
     // 另一子目录（docs/，仅 CLAUDE.md）照常发现。
     agent_loop.note_read_for_instructions(
-        &inst,
+        "sess-a",
         &ws.path().join("docs/guide.md").display().to_string(),
     );
-    let drained = inst.drain_pending_instructions();
+    let drained = agent_loop.drain_pending_instructions(Some("sess-a"));
     assert_eq!(drained.len(), 1);
     assert!(drained[0].1.contains("DOCS RULES"));
 }
@@ -211,10 +222,9 @@ fn discovery_subdir_read_queues_once_with_dedup() {
 fn discovery_relative_path_resolves_against_root() {
     let ws = i3_workspace();
     let agent_loop = i3_loop(ws.path().to_path_buf());
-    let inst = i3_instance();
     // read_file 接受相对路径——按 workspace 根解析后照常发现。
-    agent_loop.note_read_for_instructions(&inst, "src/a.rs");
-    let drained = inst.drain_pending_instructions();
+    agent_loop.note_read_for_instructions("sess-a", "src/a.rs");
+    let drained = agent_loop.drain_pending_instructions(Some("sess-a"));
     assert_eq!(drained.len(), 1);
     assert!(drained[0].1.contains("SRC RULES"));
 }
@@ -228,30 +238,36 @@ fn discovery_outside_workspace_ignored() {
     std::fs::write(outside.path().join("sub/x.txt"), "x").unwrap();
 
     let agent_loop = i3_loop(ws.path().to_path_buf());
-    let inst = i3_instance();
     agent_loop.note_read_for_instructions(
-        &inst,
+        "sess-a",
         &outside.path().join("sub/x.txt").display().to_string(),
     );
-    assert!(inst.drain_pending_instructions().is_empty());
+    assert!(
+        agent_loop
+            .drain_pending_instructions(Some("sess-a"))
+            .is_empty()
+    );
 }
 
 #[test]
 fn discovery_empty_dir_unclaimed_late_instructions_found() {
     let ws = i3_workspace(); // empty/ 无指令文件
     let agent_loop = i3_loop(ws.path().to_path_buf());
-    let inst = i3_instance();
 
     // 读 empty/ 下文件 → 无指令，不入队也不认领。
     let empty_file = ws.path().join("empty/placeholder.txt");
     std::fs::write(&empty_file, "-").unwrap();
-    agent_loop.note_read_for_instructions(&inst, &empty_file.display().to_string());
-    assert!(inst.drain_pending_instructions().is_empty());
+    agent_loop.note_read_for_instructions("sess-a", &empty_file.display().to_string());
+    assert!(
+        agent_loop
+            .drain_pending_instructions(Some("sess-a"))
+            .is_empty()
+    );
 
     // 指令后到（用户新写 AGENTS.md）→ 再读同目录 → 发现。
     std::fs::write(ws.path().join("empty/AGENTS.md"), "LATE RULES").unwrap();
-    agent_loop.note_read_for_instructions(&inst, &empty_file.display().to_string());
-    let drained = inst.drain_pending_instructions();
+    agent_loop.note_read_for_instructions("sess-a", &empty_file.display().to_string());
+    let drained = agent_loop.drain_pending_instructions(Some("sess-a"));
     assert_eq!(drained.len(), 1);
     assert!(drained[0].1.contains("LATE RULES"));
 }
@@ -267,8 +283,9 @@ fn build_injects_once_then_byte_stable_absent() {
     let inst = i3_instance();
     inst.add_user_message("please read src/a.rs");
 
-    // 排队（模拟 dispatch 路径的发现）。
-    agent_loop.note_read_for_instructions(&inst, "src/a.rs");
+    // 排队（模拟 dispatch 路径的发现）。build_messages 走 None session_key
+    // → "" 桶，与发现侧 "" 键配对。
+    agent_loop.note_read_for_instructions("", "src/a.rs");
 
     // 第一次 build：合并消息携带一次性注入段。
     let msgs = agent_loop.build_messages(&inst);
@@ -292,4 +309,56 @@ fn build_injects_once_then_byte_stable_absent() {
         .expect("merged context message must still exist");
     assert!(!merged2.content.contains("(newly discovered)"));
     // 根链段照常（本夹具根目录无指令文件 → 该段缺席，但不影响注入段判定）。
+}
+
+// ---------------------------------------------------------------------------
+// ⑤ BUG-20261202-022 回归：claims 是 loop 级会话桶，不是实例级
+// ---------------------------------------------------------------------------
+
+/// 跨轮持久：真实轮次里 `get_or_create_instance` 每次消息 mint 新实例
+/// （修复前 claims 挂实例 → 每轮重读同目录都重注入）。修复后 claims 挂
+/// loop 会话桶——同一会话后续轮（新实例、同 session_key）重读同目录不
+/// 重注入。
+#[test]
+fn claims_persist_across_turns_same_session() {
+    let ws = i3_workspace();
+    let agent_loop = i3_loop(ws.path().to_path_buf());
+
+    // Turn 1：读 src/ → 发现入队并注入（drain）。
+    agent_loop
+        .note_read_for_instructions("sess-a", &ws.path().join("src/a.rs").display().to_string());
+    assert_eq!(
+        agent_loop.drain_pending_instructions(Some("sess-a")).len(),
+        1
+    );
+
+    // Turn 2：同 session_key 重读同目录 → 已认领 → 不重注入。
+    agent_loop
+        .note_read_for_instructions("sess-a", &ws.path().join("src/b.rs").display().to_string());
+    assert!(
+        agent_loop
+            .drain_pending_instructions(Some("sess-a"))
+            .is_empty()
+    );
+}
+
+/// 跨会话隔离：会话 B 从未见过该目录指令 → 首次读照常独立发现（会话 A
+/// 的认领不压制会话 B）。
+#[test]
+fn claims_are_session_scoped_other_session_discovers() {
+    let ws = i3_workspace();
+    let agent_loop = i3_loop(ws.path().to_path_buf());
+
+    agent_loop
+        .note_read_for_instructions("sess-a", &ws.path().join("src/a.rs").display().to_string());
+    assert_eq!(
+        agent_loop.drain_pending_instructions(Some("sess-a")).len(),
+        1
+    );
+
+    agent_loop
+        .note_read_for_instructions("sess-b", &ws.path().join("src/b.rs").display().to_string());
+    let drained = agent_loop.drain_pending_instructions(Some("sess-b"));
+    assert_eq!(drained.len(), 1, "会话 B 首读同目录必须独立发现");
+    assert!(drained[0].1.contains("SRC RULES"));
 }
