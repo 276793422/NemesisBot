@@ -3,6 +3,7 @@ import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
+import { uploadConfigZip, downloadConfigExport } from '../composables/useConfigBackup'
 
 // 安全总览页（十层页面化 2026-11-10；⑪⑫⑬ 编号 2026-11-14 拍板；
 // 2026-11-21 重指：⑬=危险闸，凭据隔离撤号列尾）：
@@ -315,13 +316,20 @@ async function applyLevel() {
 }
 
 // 卡 2：配置备份（config.export / config.import——只搬配置面不搬数据；
-// 导出含明文凭据，卡片文案与 toast 双警示；导入白名单覆盖 + 自动备份）。
+// 导出含明文凭据，卡片文案与 toast 双警示；导入白名单覆盖 + 自动备份。
+// 2026-12-03 后补传输面：导出包下载到本机 + 浏览器选 zip 上传导入——
+// 路径输入保留为服务器侧文件的备选通道）。
 const expRedact = ref(false)
 const expPersona = ref(true)
 const exporting = ref(false)
 const lastExport = ref('')
-const importPath = ref('')
+const lastExportName = ref('')
 const importing = ref(false)
+const importPath = ref('')
+const downloading = ref(false)
+
+const IMPORT_CONFIRM_MSG =
+  '导入将按白名单覆盖本机同名配置文件（主 config.json / workspace 配置 / peers.toml / 人格四件套）。\n\n覆盖前自动备份到 logs/config_imports/（可回滚）。确定继续吗？'
 
 async function doExport() {
   exporting.value = true
@@ -331,6 +339,7 @@ async function doExport() {
       include_persona: expPersona.value,
     })
     lastExport.value = d?.saved || ''
+    lastExportName.value = d?.file_name || ''
     toast.success(
       d?.redacted
         ? `已导出（脱敏 ${d?.redacted_count ?? 0} 项凭据）`
@@ -342,29 +351,59 @@ async function doExport() {
   exporting.value = false
 }
 
+async function doDownload() {
+  if (!lastExportName.value) return
+  downloading.value = true
+  try {
+    await downloadConfigExport(lastExportName.value)
+    toast.success('已开始下载（浏览器下载栏查看）')
+  } catch (e: any) {
+    toast.error('下载失败: ' + (e?.message || e))
+  }
+  downloading.value = false
+}
+
+/** 导入成功后的 toast + 页面刷新（路径导入与上传导入共用同一出口）。 */
+async function announceImportResult(d: any) {
+  const n = d?.imported?.length ?? 0
+  const s = d?.skipped?.length ?? 0
+  toast.success(
+    `导入完成：${n} 个文件${s ? `（跳过 ${s} 个白名单外条目）` : ''}。重启 Agent 后生效（导出包若未脱敏，凭据已随包恢复）`
+  )
+  if ((d?.redacted_markers_resolved ?? 0) > 0) {
+    toast.info(
+      `脱敏包：${d.redacted_markers_resolved} 个凭据占位已按本机存量还原 / 摘除（无存量的键不落盘）`
+    )
+  }
+  await Promise.all([loadLevel(), loadOverview(), loadConfig()])
+}
+
 async function doImport() {
   const p = importPath.value.trim()
   if (!p) return
-  if (
-    !confirm(
-      '导入将按白名单覆盖本机同名配置文件（主 config.json / workspace 配置 / peers.toml / 人格四件套）。\n\n覆盖前自动备份到 logs/config_imports/（可回滚）。确定继续吗？'
-    )
-  )
-    return
+  if (!confirm(IMPORT_CONFIRM_MSG)) return
   importing.value = true
   try {
     const d = await request('config', 'import', { path: p })
-    const n = d?.imported?.length ?? 0
-    const s = d?.skipped?.length ?? 0
-    toast.success(
-      `导入完成：${n} 个文件${s ? `（跳过 ${s} 个白名单外条目）` : ''}。重启 Agent 后生效（导出包若未脱敏，凭据已随包恢复）`
-    )
-    if ((d?.redacted_markers_resolved ?? 0) > 0) {
-      toast.info(
-        `脱敏包：${d.redacted_markers_resolved} 个凭据占位已按本机存量还原 / 摘除（无存量的键不落盘）`
-      )
-    }
-    await Promise.all([loadLevel(), loadOverview(), loadConfig()])
+    await announceImportResult(d)
+  } catch (e: any) {
+    toast.error('导入失败: ' + (e?.message || e))
+  }
+  importing.value = false
+}
+
+/** 浏览器选 zip → 上传 → import（返回的服务器路径直接喂 WSAPI）。 */
+async function onImportFile(e: Event) {
+  const input = e.target as HTMLInputElement
+  const f = input.files?.[0]
+  input.value = '' // 允许重选同一文件
+  if (!f) return
+  if (!confirm(IMPORT_CONFIRM_MSG)) return
+  importing.value = true
+  try {
+    const up = await uploadConfigZip(f)
+    const d = await request('config', 'import', { path: up.path })
+    await announceImportResult(d)
   } catch (e: any) {
     toast.error('导入失败: ' + (e?.message || e))
   }
@@ -475,17 +514,37 @@ onMounted(async () => {
               </div>
               <label class="chk"><input v-model="expRedact" type="checkbox" data-test="exp-redact" /> 脱敏导出（凭据替换占位，导入时按本机存量还原）</label>
               <label class="chk"><input v-model="expPersona" type="checkbox" /> 包含人格四件套</label>
-              <button class="btn btn-sm btn-primary" data-test="do-export" :disabled="exporting" @click="doExport">
-                {{ exporting ? '导出中…' : '导出配置包' }}
-              </button>
+              <div style="display: flex; gap: var(--space-2); margin-top: var(--space-2);">
+                <button class="btn btn-sm btn-primary" data-test="do-export" :disabled="exporting" @click="doExport">
+                  {{ exporting ? '导出中…' : '导出配置包' }}
+                </button>
+                <button
+                  class="btn btn-sm"
+                  data-test="do-download"
+                  :disabled="downloading || !lastExportName"
+                  title="把最近一次导出的配置包下载到本机"
+                  @click="doDownload"
+                >
+                  {{ downloading ? '下载中…' : '下载到本机' }}
+                </button>
+              </div>
               <div v-if="lastExport" class="hint mono" data-test="last-export">{{ lastExport }}</div>
               <div class="card-divider"></div>
-              <div class="import-row">
+              <input
+                type="file"
+                accept=".zip"
+                class="form-input import-file"
+                data-test="import-file"
+                :disabled="importing"
+                @change="onImportFile"
+              />
+              <div class="hint">选择本机 .zip 配置包上传导入（≤64MB）</div>
+              <div class="import-row" style="margin-top: var(--space-2);">
                 <input
                   v-model="importPath"
                   class="form-input"
                   data-test="import-path"
-                  placeholder="导出包路径，或 config_exports 下的文件名"
+                  placeholder="或填服务器上的包路径 / config_exports 下文件名"
                 />
                 <button class="btn btn-sm" data-test="do-import" :disabled="importing || !importPath.trim()" @click="doImport">
                   {{ importing ? '导入中…' : '导入' }}
@@ -704,6 +763,13 @@ onMounted(async () => {
 .import-row .form-input {
   flex: 1;
   min-width: 0;
+}
+/* 原生文件选择（浏览器选 zip 上传通道；native input 样式对齐表单控件）。 */
+.import-file {
+  display: block;
+  width: 100%;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
 }
 .hint {
   font-size: var(--text-xs);

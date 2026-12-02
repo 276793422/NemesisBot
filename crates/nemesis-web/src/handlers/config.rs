@@ -4,6 +4,15 @@ use crate::handlers::require_home;
 use crate::ws_router::{ModuleHandler, RequestContext};
 use std::path::PathBuf;
 
+// 配置备份传输面（HTTP，2026-12-03 off 档批后补）——两个端点随 security
+// feature 进出，与 export/import 同进退；axum 提取器仅在 gated 代码用到。
+#[cfg(feature = "security")]
+use axum::extract::{Query, State};
+#[cfg(feature = "security")]
+use axum::http::{HeaderMap, StatusCode};
+#[cfg(feature = "security")]
+use axum::response::{IntoResponse, Json};
+
 pub struct ConfigHandler {
     _priv: (),
 }
@@ -771,6 +780,240 @@ impl ConfigHandler {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 配置备份传输面（HTTP，2026-12-03 off 档批后补）：备份 zip 上传
+// （config.import 的浏览器通道）+ 导出包下载。WSAPI import 本就收绝对路径，
+// 两个端点只做「字节进出」——白名单 / 条目 cap / marker 还原等校验真相源
+// 仍在 WSAPI `config.import` 侧，上传面不重复解包验证（只做传输层门槛）。
+// ---------------------------------------------------------------------------
+
+/// 上传 zip 载荷上限 = 导入整包累计上限同一真相源（[`CONFIG_IMPORT_TOTAL_CAP`]，
+/// 超过它导入必拒，上传面先一步拒绝给明确文案）。
+#[cfg(feature = "security")]
+pub const CONFIG_ZIP_MAX_BYTES: usize = CONFIG_IMPORT_TOTAL_CAP;
+
+/// 路由层 body 硬上限：载荷上限 + 1 MiB 余量（超限 axum 直接 413，不把
+/// 字节读进内存；/api/upload/image 同款余量纪律）。
+#[cfg(feature = "security")]
+pub const CONFIG_ZIP_BODY_LIMIT_BYTES: usize = CONFIG_ZIP_MAX_BYTES + 1024 * 1024;
+
+/// HTTP 端点的 workspace 解析：AppState 注入优先（生产 = gateway 装配的
+/// `<home>/workspace`，恒 Some）；缺席回落 PathManager 单例（测试可经
+/// AppState 注入隔离目录，无需重定向全局单例）。
+#[cfg(feature = "security")]
+fn transfer_workspace(state: &crate::api_handlers::AppState) -> PathBuf {
+    state
+        .workspace
+        .clone()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| nemesis_path::default_path_manager().workspace())
+}
+
+/// `POST /api/upload/config-zip?name=<原始文件名>` — 配置备份 zip 上传
+/// （`config.import` 的浏览器通道，off 档批后补）。校验序（任一失败不落盘）：
+/// 1. `X-Auth-Token`（与 /api/upload/image 同约定，空 token 配置 = 鉴权可选）；
+/// 2. `?name=` 以 `.zip` 结尾（协议门——落盘名服务端生成，原文件名不保留）；
+/// 3. ≤ [`CONFIG_ZIP_MAX_BYTES`]（= 导入整包 cap，超它导入必拒）；
+/// 4. ZIP magic `PK\x03\x04`（防文本伪装；深校验——白名单/条目 cap/穿越
+///    拒绝——在 `config.import` 解包时做，上传面不做重复验证）。
+///
+/// 落 `<workspace>/uploads/`（temp 语义：未导入的孤儿包由既有 7 天 TTL
+/// 清扫兜底回收；导入即时消费不留存依赖）。返回 `{id, path, size}`——
+/// `path` 是绝对路径，直接喂 WSAPI `config.import {path}`。
+#[cfg(feature = "security")]
+pub async fn handle_config_zip_upload(
+    State(state): State<std::sync::Arc<crate::api_handlers::AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    // 1) Dashboard 鉴权。
+    let token = headers
+        .get("X-Auth-Token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !crate::api_handlers::verify_token(token, &state.auth_token) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthorized"})),
+        ));
+    }
+
+    // 2) 协议门：.zip 扩展名。
+    let name = params.get("name").cloned().unwrap_or_default();
+    if !name.to_ascii_lowercase().ends_with(".zip") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "unsupported_extension",
+                "message": format!("仅支持 .zip 配置包（收到 name={:?}）", name),
+            })),
+        ));
+    }
+
+    // 3) 大小上限（= 导入整包 cap，超它导入必拒）。
+    if body.len() > CONFIG_ZIP_MAX_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": "too_large",
+                "message": format!(
+                    "配置包超过 {} MiB 上限（{} 字节）",
+                    CONFIG_ZIP_MAX_BYTES / (1024 * 1024),
+                    body.len()
+                ),
+                "size": body.len(),
+            })),
+        ));
+    }
+
+    // 4) ZIP magic（防文本伪装；导出器产出的包恒以此开头）。
+    if !body.starts_with(b"PK\x03\x04") {
+        return Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(serde_json::json!({
+                "error": "not_a_zip",
+                "message": "文件内容不是 zip 包（magic byte 校验失败）",
+            })),
+        ));
+    }
+
+    // 落盘：uploads/cfg_{millis}_{seq:04x}.zip（写后关 fd 即落盘；同毫秒
+    // 并发上传用进程内原子序号防互覆——image upload 同款）。
+    let workspace = transfer_workspace(&state);
+    let uploads_dir = nemesis_path::resolve_uploads_dir_in_workspace(&workspace);
+    std::fs::create_dir_all(&uploads_dir).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "upload_dir_create_failed",
+                "message": format!("创建 uploads 目录失败: {}", e),
+            })),
+        )
+    })?;
+    static CONFIG_ZIP_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let seq = CONFIG_ZIP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = format!(
+        "cfg_{}_{:04x}.zip",
+        chrono::Utc::now().timestamp_millis(),
+        seq & 0xffff
+    );
+    let dest = uploads_dir.join(&id);
+    std::fs::write(&dest, &body).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "write_failed",
+                "message": format!("写入上传文件失败: {}", e),
+            })),
+        )
+    })?;
+
+    tracing::info!(
+        file = %dest.display(),
+        size = body.len(),
+        "[Config] config backup zip stored (pending import)"
+    );
+
+    Ok(Json(serde_json::json!({
+        "id": id,
+        "path": dest.to_string_lossy(),
+        "size": body.len(),
+    })))
+}
+
+/// `GET /api/config/export/download?name=<file_name>` — 导出包下载
+/// （`config.export` 落盘产物取回浏览器）。name 白名单：裸单段文件名 +
+/// `config_export_` 前缀 + `.zip` 后缀，且不含分隔符 / `..` / 盘符冒号——
+/// 解析恒在服务端管理的 `<workspace>/logs/config_exports/` 内，穿越面在
+/// 参数闸就死。响应头形态与 SDK zip 下载同款（attachment + no-store）。
+#[cfg(feature = "security")]
+pub async fn handle_config_export_download(
+    State(state): State<std::sync::Arc<crate::api_handlers::AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    let token = headers
+        .get("X-Auth-Token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !crate::api_handlers::verify_token(token, &state.auth_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+
+    let raw = params.get("name").map(|s| s.trim()).unwrap_or("");
+    let bad = raw.is_empty()
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.contains("..")
+        || raw.contains(':')
+        || !raw.starts_with("config_export_")
+        || !raw.ends_with(".zip");
+    if bad {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "bad_name",
+                "message": "仅支持 config_exports 目录下的 config_export_*.zip 文件名",
+            })),
+        )
+            .into_response();
+    }
+
+    let workspace = transfer_workspace(&state);
+    let path = workspace.join("logs").join("config_exports").join(raw);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({
+                    "error": "not_found",
+                    "message": format!("导出包不存在: {}", raw),
+                })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "read_failed",
+                    "message": format!("读取导出包失败: {}", e),
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    tracing::info!(
+        file = %path.display(),
+        size = bytes.len(),
+        "[Config] config backup zip downloaded"
+    );
+
+    (
+        StatusCode::OK,
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/zip".to_string(),
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{raw}\""),
+            ),
+            (axum::http::header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
 /// config.json typed 落盘原语（事务内写半边，BUG-20261116-021）：
 /// **要求调用方已持有写串行锁**——唯一调用方 [`update_config_with_store`]
 /// 在事务入口内取锁。`Some(store)` = `ConfigStore::update`（内存+盘一起
@@ -1179,3 +1422,9 @@ mod tests;
 // marker 语义 + traversal 拒绝 + 写前备份。
 #[cfg(all(test, feature = "security"))]
 mod export_import_tests;
+
+// 配置备份传输面（2026-12-03 off 档批后补）：HTTP zip 上传（config.import
+// 浏览器通道）+ 导出包下载——鉴权/扩展名/大小/magic 校验序 + 上传→导入闭环
+// + 下载 name 白名单与响应头形态。
+#[cfg(all(test, feature = "security"))]
+mod transfer_tests;
