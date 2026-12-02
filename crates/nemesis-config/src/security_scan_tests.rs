@@ -422,6 +422,20 @@ fn w2_explicit_key_wins_over_level_table() {
     assert_eq!(b.monthly_token_limit, 20_000_000, "未覆盖的维仍走档位表");
 }
 
+/// BUG-20261203-002：出厂模板不得 pin `executor.enabled`，确保键缺席走档位查表。
+#[test]
+fn w2_factory_template_must_not_pin_executor_enabled() {
+    let default_json = include_str!("../../../nemesisbot/config/config.default.json");
+    let v: serde_json::Value = serde_json::from_str(default_json).unwrap();
+    assert!(
+        v.get("executor").and_then(|e| e.get("enabled")).is_none(),
+        "config.default.json 不得含 executor.enabled 键（显式 false 击穿 strict 档缺省；键缺席才走档位查表）"
+    );
+    assert!(!resolve_executor_enabled(Some(&v)));
+    let strict = serde_json::json!({"security": {"level": "strict"}});
+    assert!(resolve_executor_enabled(Some(&strict)));
+}
+
 #[test]
 fn w2_security_level_from_flag_matrix() {
     assert_eq!(security_level_from_flag(None), SecurityLevel::Basic);
