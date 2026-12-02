@@ -382,3 +382,31 @@ async fn read_response_rejects_oversized_frame_as_protocol_error() {
         other => panic!("期望 Protocol 错误，得到 {other}"),
     }
 }
+
+/// 超限帧**末 chunk 恰含换行**形态：闸必须在换行收尾路径同样生效（BUG-
+/// 20261202-038 回归锁——修复前 newline-found 分支直接返回 Line，超限
+/// MAX+一个 fill_buf chunk 的帧穿透闸）。换行已随帧消费，流仍同步，但
+/// 契约「超限=Overflow、调用方收尾」不变。
+#[tokio::test]
+async fn read_line_bounded_rejects_oversized_line_with_trailing_newline() {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let mut frame = vec![b'a'; MAX_FRAME_BYTES + 100];
+    frame.push(b'\n');
+    tokio::spawn(async move {
+        let mut server = server;
+        for chunk in frame.chunks(1024 * 1024) {
+            if server.write_all(chunk).await.is_err() {
+                break; // 对端读完即撤（溢出判错），写侧断管是预期收尾
+            }
+        }
+        let _ = server.flush().await;
+    });
+    let mut reader = BufReader::new(client);
+    match read_line_bounded(&mut reader).await.unwrap() {
+        BoundedLine::Overflow => {}
+        BoundedLine::Line(s) => {
+            panic!("超限帧（{} 字节）不得被放行", s.len())
+        }
+        BoundedLine::Eof => panic!("期望 Overflow，得到 Eof"),
+    }
+}

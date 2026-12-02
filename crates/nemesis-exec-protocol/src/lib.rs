@@ -267,6 +267,13 @@ where
         buf.extend_from_slice(&available[..take]);
         reader.consume(take + usize::from(newline.is_some()));
         if newline.is_some() {
+            // BUG-20261202-038：换行收尾路径同样过闸——修复前仅循环顶检查，
+            // 末 chunk 恰含换行时超限 MAX+一个 chunk 的帧穿透为 Line。
+            // 此路径整行（含换行）已消费、流仍同步，但契约「超限=Overflow、
+            // 调用方收尾」不变。
+            if buf.len() > MAX_FRAME_BYTES {
+                return Ok(BoundedLine::Overflow);
+            }
             while buf.last() == Some(&b'\r') {
                 buf.pop();
             }
