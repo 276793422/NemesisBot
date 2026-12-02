@@ -243,6 +243,11 @@ mod cov_wave6_tests;
 #[cfg(test)]
 mod mcp_discover_timeout_tests;
 
+// BUG-20261202-024：discovery 失败面渲染回归（失败节先行 / 部分失败只列
+// 失败条目 / 零失败无失败节）。
+#[cfg(test)]
+mod mcp_discover_failure_tests;
+
 // 知识库重定向接线（天工系统 v1）——resolve_tool_path_with_redirect
 // 纯函数（None 恒等/多 pair 分发/幂等/深层嵌套/围栏两臂）+ 四工具
 // 端到端（write 落镜像零新增/read 读镜像/edit 改镜像/multiedit 双 pair

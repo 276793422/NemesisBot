@@ -1138,6 +1138,19 @@ config `ziwei.enabled` 运行闸默认关。
 pub(super) fn format_discovery_result(result: &nemesis_mcp::manager::DiscoveryResult) -> String {
     let mut lines = Vec::new();
 
+    // BUG-20261202-024：查询失败面先行——空列表与「查询失败导致的空」必须
+    // 可区分，否则 agent 会把能力残缺的服务器误判为无能力服务器。
+    if !result.failed_lists.is_empty() {
+        lines.push(
+            "### Failed Queries (these lists errored — empty results below may be incomplete)\n"
+                .to_string(),
+        );
+        for (name, err) in &result.failed_lists {
+            lines.push(format!("- **{name}**: {err}"));
+        }
+        lines.push(String::new());
+    }
+
     // Server info
     if let Some(ref info) = result.server_info {
         lines.push(format!("## MCP Server: {} v{}\n", info.name, info.version));

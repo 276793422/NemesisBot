@@ -366,6 +366,13 @@ pub struct DiscoveryResult {
     pub resources: Vec<Resource>,
     /// Prompts exposed by the server.
     pub prompts: Vec<crate::types::Prompt>,
+    /// Capability queries that failed after a successful handshake（list 名 +
+    /// 错误文本）。BUG-20261202-024：此前失败被静默塌缩进空列表——「握手
+    /// 成功但所有查询超时/报错」与「服务器真的零能力」在本结构体、CLI 退出
+    /// 码、agent 文本三层全部不可区分，agent 会把能力残缺的服务器误判为
+    /// 「无能力服务器」。空 Vec = 全部查询成功（真零能力服务器的列表为空
+    /// 且本字段也为空，两者就此可分）。
+    pub failed_lists: Vec<(&'static str, String)>,
 }
 
 /// One-shot discovery: connect to an MCP server, collect metadata, close.
@@ -412,19 +419,33 @@ pub async fn discover_server_metadata(
 
     let server_info = client.server_info().cloned();
 
-    // Collect metadata — each call is best-effort
-    let tools = client.list_tools().await.unwrap_or_else(|e| {
-        warn!("[McpManager] list_tools failed: {}", e);
-        Vec::new()
-    });
-    let resources = client.list_resources().await.unwrap_or_else(|e| {
-        warn!("[McpManager] list_resources failed: {}", e);
-        Vec::new()
-    });
-    let prompts = client.list_prompts().await.unwrap_or_else(|e| {
-        warn!("[McpManager] list_prompts failed: {}", e);
-        Vec::new()
-    });
+    // Collect metadata — each call is best-effort，但失败记录进 failed_lists
+    // 而非静默塌缩成空列表（BUG-20261202-024：全败发现要与真零能力可区分）。
+    let mut failed_lists: Vec<(&'static str, String)> = Vec::new();
+    let tools = match client.list_tools().await {
+        Ok(t) => t,
+        Err(e) => {
+            warn!("[McpManager] list_tools failed: {}", e);
+            failed_lists.push(("tools", e.to_string()));
+            Vec::new()
+        }
+    };
+    let resources = match client.list_resources().await {
+        Ok(r) => r,
+        Err(e) => {
+            warn!("[McpManager] list_resources failed: {}", e);
+            failed_lists.push(("resources", e.to_string()));
+            Vec::new()
+        }
+    };
+    let prompts = match client.list_prompts().await {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("[McpManager] list_prompts failed: {}", e);
+            failed_lists.push(("prompts", e.to_string()));
+            Vec::new()
+        }
+    };
 
     // Always close to kill the subprocess
     let _ = client.close().await;
@@ -434,6 +455,7 @@ pub async fn discover_server_metadata(
         tools,
         resources,
         prompts,
+        failed_lists,
     })
 }
 
@@ -493,18 +515,32 @@ pub async fn discover_server_metadata_http_with_headers(
 
     let server_info = client.server_info().cloned();
 
-    let tools = client.list_tools().await.unwrap_or_else(|e| {
-        warn!("[McpManager] HTTP list_tools failed: {}", e);
-        Vec::new()
-    });
-    let resources = client.list_resources().await.unwrap_or_else(|e| {
-        warn!("[McpManager] HTTP list_resources failed: {}", e);
-        Vec::new()
-    });
-    let prompts = client.list_prompts().await.unwrap_or_else(|e| {
-        warn!("[McpManager] HTTP list_prompts failed: {}", e);
-        Vec::new()
-    });
+    // 同 stdio 变体：失败记录进 failed_lists，不静默塌缩（BUG-20261202-024）。
+    let mut failed_lists: Vec<(&'static str, String)> = Vec::new();
+    let tools = match client.list_tools().await {
+        Ok(t) => t,
+        Err(e) => {
+            warn!("[McpManager] HTTP list_tools failed: {}", e);
+            failed_lists.push(("tools", e.to_string()));
+            Vec::new()
+        }
+    };
+    let resources = match client.list_resources().await {
+        Ok(r) => r,
+        Err(e) => {
+            warn!("[McpManager] HTTP list_resources failed: {}", e);
+            failed_lists.push(("resources", e.to_string()));
+            Vec::new()
+        }
+    };
+    let prompts = match client.list_prompts().await {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("[McpManager] HTTP list_prompts failed: {}", e);
+            failed_lists.push(("prompts", e.to_string()));
+            Vec::new()
+        }
+    };
 
     let _ = client.close().await;
 
@@ -513,6 +549,7 @@ pub async fn discover_server_metadata_http_with_headers(
         tools,
         resources,
         prompts,
+        failed_lists,
     })
 }
 
