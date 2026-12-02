@@ -4,7 +4,8 @@
 //! 真相源 `<workspace>/loops/{id}.json`（nemesis-loop store）。pause/resume
 //! 是**人**的操作（agent 工具面无暂停/恢复——防自锁）；resume 是停车场
 //! 预算调整后的解除入口（配合 update 语义：本 CLI 的 create 不改既有
-//! budget，调预算走 WSAPI `loops.update` 或直接编辑状态文件后 resume）。
+//! budget，调预算/改目标走本 CLI `loop update` 或 WSAPI `loops.update`
+//! ——BUG-20261202-042 补齐 CLI update 后不再依赖手编状态文件）。
 //!
 //! create 绑定校验：`--session` 必填（sanitize 成 session_key），
 //! `session_occupied`（jsonl ∥ meta）不占用 = 拒绝——不静默绑死会话。
@@ -69,6 +70,24 @@ pub enum LoopAction {
         /// loop ID
         id: String,
     },
+    /// 更新 loop 的目标/预算（BUG-20261202-042：预算按字段合并——缺席 =
+    /// 保留现值，显式 0 = 设为不限；语义与 WSAPI loops.update 同源）
+    Update {
+        /// loop ID
+        id: String,
+        /// 新目标文本（缺省 = 不动；空串/空白视同未提供）
+        #[arg(long)]
+        goal: Option<String>,
+        /// 唤醒次数预算（缺省 = 不动；0 = 设为不限）
+        #[arg(long)]
+        max_turns: Option<u64>,
+        /// 墙钟预算秒（缺省 = 不动；0 = 设为不限）
+        #[arg(long)]
+        wall_clock_secs: Option<u64>,
+        /// token 预算（缺省 = 不动；0 = 设为不限）
+        #[arg(long)]
+        max_tokens: Option<u64>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -105,6 +124,13 @@ pub async fn run(action: LoopAction, local: bool) -> Result<()> {
         LoopAction::Pause { id } => cmd_pause_resume(&dir, &id, true),
         LoopAction::Resume { id } => cmd_pause_resume(&dir, &id, false),
         LoopAction::Remove { id } => cmd_remove(&dir, &id),
+        LoopAction::Update {
+            id,
+            goal,
+            max_turns,
+            wall_clock_secs,
+            max_tokens,
+        } => cmd_update(&dir, &id, goal, max_turns, wall_clock_secs, max_tokens),
     }
 }
 
@@ -354,6 +380,67 @@ fn cmd_remove(dir: &Path, id: &str) -> Result<()> {
         bail!("loop {id} 不存在");
     }
     println!("Loop {id} removed");
+    Ok(())
+}
+
+// BUG-20261202-042：update 子命令补齐 headless 治理族（goal/预算；
+// 语义与 WSAPI loops.update 同源——goal 超长 loud 拒绝 + 预算按字段合并）。
+fn cmd_update(
+    dir: &Path,
+    id: &str,
+    goal: Option<String>,
+    max_turns: Option<u64>,
+    wall_clock_secs: Option<u64>,
+    max_tokens: Option<u64>,
+) -> Result<()> {
+    // goal：trim 后空 = 未提供（WSAPI update 同语义）。
+    let new_goal = goal
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    // 超长 loud 拒绝（WSAPI update 同源闸）。
+    if let Some(g) = &new_goal
+        && g.chars().count() > nemesis_loop::MAX_TEXT_CHARS
+    {
+        bail!(
+            "goal 超长（>{} 字符），请精简后再更新",
+            nemesis_loop::MAX_TEXT_CHARS
+        );
+    }
+    if new_goal.is_none()
+        && max_turns.is_none()
+        && wall_clock_secs.is_none()
+        && max_tokens.is_none()
+    {
+        bail!("无可更新字段（--goal / --max-turns / --wall-clock-secs / --max-tokens 至少给一个）");
+    }
+    // 锁内 RMW（与 pause/resume 同源，防驱动器/agent 工具交错丢更新）。
+    let ts = now_ms();
+    let st = nemesis_loop::update_loop(dir, id, |st| {
+        if let Some(g) = &new_goal {
+            st.goal = g.clone();
+        }
+        // 预算按字段合并：缺席 = 保留现值，显式 0 = 刻意设为不限。
+        if let Some(v) = max_turns {
+            st.budget.max_turns_total = v;
+        }
+        if let Some(v) = wall_clock_secs {
+            st.budget.wall_clock_budget_secs = v;
+        }
+        if let Some(v) = max_tokens {
+            st.budget.max_tokens = v;
+        }
+        st.updated_at_ms = ts;
+        Ok(true)
+    })
+    .map_err(anyhow::Error::msg)?;
+    println!("Loop {} updated", st.id);
+    println!("  目标:  {}", st.goal);
+    println!(
+        "  预算:  turns {} · wall_clock {}s · tokens {}",
+        st.budget.max_turns_total, st.budget.wall_clock_budget_secs, st.budget.max_tokens
+    );
     Ok(())
 }
 

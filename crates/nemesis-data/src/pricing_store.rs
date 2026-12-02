@@ -298,8 +298,9 @@ impl PricingStore {
 /// 入口另有同口径前置校验）与 WSAPI（`/api/usage/pricing/custom`，此前
 /// 只校验 model_id）两个写入口共用此门，绕过入口直调 upsert_custom 的
 /// 路径也被拦。负价无合法计费语义（成本是可观测性数据，不存在返佣
-/// 结算）；NaN/±inf 越过 serde_json 值域的手工构造同样拦（JSON 侧
-/// 1e400 溢出解析为 inf 也归此）。下载层/import **不经此门**（整表
+/// 结算）；NaN/±inf 手工构造同样拦（JSON 侧越界字面量被 serde_json 整表
+/// 拒绝不可达——BUG-20261202-043 勘误；本门护直调路径）。下载层/import
+/// **不经此门**（整表
 /// 降级对一条畸形价过度）——那侧由计价出口钳
 /// （`pricing::clamp_negative_prices`）纵深兜底。
 fn validate_custom_entry(entry: &ModelPricing) -> Result<(), String> {

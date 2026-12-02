@@ -329,7 +329,7 @@ pub fn cli_overview() -> String {
 | ziwei | 紫微系统（三方程序受控接管） | list, show, setup, attach, detach, invoke |
 | voice | 本地语音管线 | status, setup, tts, stt, chat, devices |
 | memory | 管理增强内存 | enable, disable, status |
-| loop | 自配速 durable loop（别名 loops） | create, list, show, pause, resume, remove |
+| loop | 自配速 durable loop（别名 loops） | create, list, show, pause, resume, update, remove |
 | persona | AI 人格管理 | list, search, install, activate, remove, current, restore |
 | plugin | WASM 插件管理 | install, upgrade, enable, disable, list, sign, trust |
 | estop | 急停开关（冻结全部 agent 活动） | --release, --status |
@@ -1051,6 +1051,8 @@ config `ziwei.enabled` 运行闸默认关。
   show <id>         单个 loop 详情（含 progress_log）
   pause <id>        暂停（人操作；驱动器停止投递）
   resume <id>       恢复（paused/parked → active）
+  update <id>       更新目标/预算（--goal/--max-turns/--wall-clock-secs/--max-tokens；
+                    缺席=保留现值，显式 0=设不限，语义与 WSAPI loops.update 同源）
   remove <id>       删除 loop 状态文件"#
             .to_string()),
 

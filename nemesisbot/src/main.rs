@@ -193,6 +193,9 @@ mod flow_proto;
 /// Forge A 线行为回归执行器（SkillTestRunner 实现 + C 线重放执行面，feature=forge）。
 #[cfg(feature = "forge")]
 mod forge_test_runner;
+/// 同工作区 gateway 单实例闸（BUG-20261126-123）：`.gateway.lock` 抢建 +
+/// 持有者 pid + 句柄存活到进程退出；防端口走查副作用下的静默双 gateway。
+mod gateway_lock;
 /// 目标系统 agent 工具面（feature=`goals`）：`goal` 单工具三 action
 /// （add/delete/disable）——防自锁（无 enable/done，完成只归评估闸），
 /// 人建目标 delete 恒拒、disable 受 `goals.allow_agent_disable` 开关。
@@ -736,7 +739,7 @@ enum Commands {
         #[command(subcommand)]
         action: commands::memory::MemoryAction,
     },
-    /// Manage durable self-paced loops (create/list/show/pause/resume/remove)
+    /// Manage durable self-paced loops (create/list/show/pause/resume/update/remove)
     #[cfg(feature = "loop")]
     // BUG-20261125-077 契约对齐：模块注释/README/交付计划/WSAPI（loop.*）四面
     // 全叫 `loop`，clap 变体名派生的 `loops` 是异常项（Rust 关键字规避的惯性

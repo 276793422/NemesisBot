@@ -379,12 +379,10 @@ fn negative_tier_price_clamps_while_none_inherits_base() {
 
 // ---------------------------------------------------------------------------
 // 非有限价防御钳（BUG-20261126-137）：`f64::max(0.0)` 挡得住负价与 NaN
-// （Rust max 是 NaN-aware），挡不住 **±inf 原样保留**。进价路径：下载表/
-// import 的溢出字面量（serde_json 解析 `1e400` → inf 不报错；parse 层
-// is_finite skip 只查 input/output，cache 两列缺席）→ 正 token × inf =
-// inf 成本落账 → SUM 变 inf → usage.budget 费用闸 `inf >= limit` 恒真
-// → reject 模式首个请求即误熔断停车。计费域无 inf 语义——非有限一律
-// 钳 0（免费模型语义，与负价同族）。
+// （Rust max 是 NaN-aware），挡不住 **±inf 原样保留**。实态（BUG-20261202-043
+// 勘误）：serde_json 对越界字面量（`1e400`）整表报 number out of range，
+// inf 经 JSON 路径不可达——本钳护直接构造路径与解析器行为变化。计费域
+// 无 inf 语义——非有限一律钳 0（免费模型语义，与负价同族）。
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -411,9 +409,10 @@ fn infinite_prices_clamped_to_zero() {
 
 #[test]
 fn infinite_cache_price_with_cache_read_tokens_clamps() {
-    // 实锤触发形态：仅 cache_read 价 inf + 带缓存读的请求（无缓存读时
-    // token 钳 0 侧 0.0 * inf = NaN，同样被本钳收口——落 SQLite 会转
-    // NULL 掩盖，但 NaN 账面已是错）。
+    // 直接构造形态（JSON 路径不可达，BUG-20261202-043 勘误）：仅
+    // cache_read 价 inf + 带缓存读的请求（无缓存读时 token 钳 0 侧
+    // 0.0 * inf = NaN，同样被本钳收口——落 SQLite 会转 NULL 掩盖，
+    // 但 NaN 账面已是错）。
     let mut p = base_entry();
     p.cache_read_cost_per_million = f64::INFINITY;
     let total = cost_from_pricing(&p, 100_000, 50_000, 0, 240_000);
