@@ -254,6 +254,13 @@ pub async fn run_calibrate(
     if let Some(ref v) = sec_json {
         crate::security_setup::apply_dlp_config(v, &mut plugin_config);
         crate::security_setup::apply_security_layer_switches(v, &mut plugin_config);
+        // BUG-20261202-027（构造期判定面键同源补齐）：pre-exec 扫描开关
+        // （生产关 = 扫描器不装配，校准漏接会按默认开重放 = 假 FP）+
+        // 敏感读扩展名单（生产命中 force_approval，校准漏接按内置名单
+        // 重放报 allow = 假 FN）。与下方 load_security_rules /
+        // protected_paths / auto_approve 同族「部署面」承诺。
+        crate::security_setup::apply_preexec_scan_enabled(v, &mut plugin_config);
+        crate::security_setup::apply_sensitive_read_names(v, &mut plugin_config);
     }
     let plugin = std::sync::Arc::new(SecurityPlugin::new(plugin_config));
     if sec_json.is_some() {
