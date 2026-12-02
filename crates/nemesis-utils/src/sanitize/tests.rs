@@ -1,6 +1,6 @@
 use super::{
     escape_closing_tag, escape_like, redact_url_secrets, sanitize_csv, sanitize_path_segment,
-    sanitize_tsv,
+    sanitize_tsv, sanitize_url_for_log,
 };
 
 #[test]
@@ -578,5 +578,52 @@ fn strip_outer_code_fence_strips_only_the_shell() {
     assert_eq!(
         strip_outer_code_fence("```bash\nrun x\n```\nTAIL"),
         "run x\n```\nTAIL"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// sanitize_url_for_log（BUG-20261202-037 真相源钉测；算法自 nemesis-mcp
+// http_transport 同名函数提升，断言形态与 mcp 侧既有 7 则一致）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sanitize_url_log_strips_query_key() {
+    // Smithery 风格 `?key=` 端点——query 任意内容收敛为 `?<redacted>`。
+    assert_eq!(
+        sanitize_url_for_log("https://gateway.smithery.ai/mcp?key=secret-key-123"),
+        "https://gateway.smithery.ai/mcp?<redacted>"
+    );
+}
+
+#[test]
+fn sanitize_url_log_plain_url_untouched() {
+    assert_eq!(
+        sanitize_url_for_log("http://127.0.0.1:8080/mcp"),
+        "http://127.0.0.1:8080/mcp"
+    );
+    assert_eq!(
+        sanitize_url_for_log("https://example.com/a/b/c"),
+        "https://example.com/a/b/c"
+    );
+}
+
+#[test]
+fn sanitize_url_log_masks_userinfo() {
+    assert_eq!(
+        sanitize_url_for_log("https://user:hunter2@example.com/mcp"),
+        "https://***@example.com/mcp"
+    );
+    assert_eq!(
+        sanitize_url_for_log("https://user:hunter2@example.com/mcp?key=k"),
+        "https://***@example.com/mcp?<redacted>"
+    );
+}
+
+#[test]
+fn sanitize_url_log_path_at_sign_is_not_userinfo() {
+    // '@' 出现在路径段（authority 之后含 '/'）不是 userinfo，不掩码。
+    assert_eq!(
+        sanitize_url_for_log("https://example.com/u@a/resource"),
+        "https://example.com/u@a/resource"
     );
 }

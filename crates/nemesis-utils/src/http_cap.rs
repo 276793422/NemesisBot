@@ -74,7 +74,12 @@ pub async fn read_body_capped_typed(
 pub async fn read_body_capped(response: reqwest::Response, cap: u64) -> Result<Vec<u8>, String> {
     match read_body_capped_typed(response, cap).await {
         Ok(v) => Ok(v),
-        Err(BodyReadError::Transport(e)) => Err(format!("failed to read response body: {e}")),
+        // BUG-20261202-037：reqwest 错误 Display 原样嵌请求 URL（query 凭据
+        // 随之泄露），出口统一过脱敏真相源。
+        Err(BodyReadError::Transport(e)) => Err(format!(
+            "failed to read response body: {}",
+            crate::http_redact::reqwest_error_for_log(&e)
+        )),
         Err(BodyReadError::ExceedsLimit { cap }) => Err(format!(
             "response exceeds limit (>{cap} bytes); aborted mid-read"
         )),
@@ -95,9 +100,28 @@ pub fn read_body_capped_blocking<R: std::io::Read>(
     let mut total: u64 = 0;
     let mut buf = [0u8; 8192];
     loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("failed to read response body: {e}"))?;
+        let n = reader.read(&mut buf).map_err(|e| {
+            // BUG-20261202-037：reqwest blocking 的 Read 错误 = io::Error
+            // 内包 reqwest::Error（into_io），Display 委托内层——同样嵌
+            // 请求 URL。downcast 内层走脱敏真相源；非 reqwest 包装的纯
+            // OS 错误不含 URL，原样输出。
+            let is_reqwest = e
+                .get_ref()
+                .map(|r| r.is::<reqwest::Error>())
+                .unwrap_or(false);
+            if is_reqwest {
+                let re = e
+                    .into_inner()
+                    .and_then(|b| b.downcast::<reqwest::Error>().ok())
+                    .expect("is::<reqwest::Error> 已确认，downcast 必成功");
+                format!(
+                    "failed to read response body: {}",
+                    crate::http_redact::reqwest_error_for_log(&re)
+                )
+            } else {
+                format!("failed to read response body: {e}")
+            }
+        })?;
         if n == 0 {
             break;
         }

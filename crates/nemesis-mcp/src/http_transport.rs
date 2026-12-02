@@ -205,13 +205,11 @@ impl Transport for HttpTransport {
         }
 
         let response = req.json(request).send().await.map_err(|e| {
+            // BUG-20261202-037：收敛 workspace 真相源（错误串内嵌 URL
+            // query 凭据脱敏；补的是实际请求 URL 的脱敏形态）。
             TransportError::send_failed(format!(
-                // reqwest Display embeds the full request URL (query
-                // included) — strip it and re-add a sanitized form so
-                // query-carried keys (`?key=`) can't reach logs/model.
-                "HTTP request failed ({}): {}",
-                sanitize_url_for_log(&self.url),
-                e.without_url()
+                "HTTP request failed: {}",
+                nemesis_utils::http_redact::reqwest_error_for_log(&e)
             ))
         })?;
 
@@ -332,27 +330,11 @@ impl Transport for HttpTransport {
 /// without this a failed send leaks the key into error strings that reach
 /// BOTH the logs AND the model (transport errors are returned to the LLM
 /// verbatim via mcp_discover). 自查 #1 根修.
+///
+/// 算法已提升 nemesis-utils 真相源（BUG-20261202-037：release_fetch
+/// 同族漏网按 006→025 先例收敛），本函数保留签名薄委托。
 pub(crate) fn sanitize_url_for_log(url: &str) -> String {
-    let (base, had_query) = match url.split_once('?') {
-        Some((b, _)) => (b, true),
-        None => (url, false),
-    };
-    let sanitized = match base.split_once("://") {
-        Some((scheme, rest)) => match rest.rsplit_once('@') {
-            // `scheme://user:pass@host/...` — the '@' belongs to the
-            // authority only when no '/' appears before it.
-            Some((userinfo, after)) if !userinfo.contains('/') => {
-                format!("{}://***@{}", scheme, after)
-            }
-            _ => base.to_string(),
-        },
-        None => base.to_string(),
-    };
-    if had_query {
-        format!("{}?<redacted>", sanitized)
-    } else {
-        sanitized
-    }
+    nemesis_utils::sanitize::sanitize_url_for_log(url)
 }
 
 // ---------------------------------------------------------------------------
@@ -413,7 +395,11 @@ async fn capped_response_body(mut response: reqwest::Response) -> Result<String,
     let mut bytes: Vec<u8> = Vec::new();
     loop {
         let chunk = response.chunk().await.map_err(|e| {
-            TransportError::send_failed(format!("Failed to read response: {}", e.without_url()))
+            // BUG-20261202-037：同上，真相源脱敏。
+            TransportError::send_failed(format!(
+                "Failed to read response: {}",
+                nemesis_utils::http_redact::reqwest_error_for_log(&e)
+            ))
         })?;
         let Some(chunk) = chunk else { break };
         if bytes.len() + chunk.len() > MAX_RESPONSE_BODY_BYTES {
@@ -474,7 +460,11 @@ async fn parse_sse_response(
         }
 
         let chunk = response.chunk().await.map_err(|e| {
-            TransportError::send_failed(format!("SSE read error: {}", e.without_url()))
+            // BUG-20261202-037：同上，真相源脱敏。
+            TransportError::send_failed(format!(
+                "SSE read error: {}",
+                nemesis_utils::http_redact::reqwest_error_for_log(&e)
+            ))
         })?;
 
         match chunk {

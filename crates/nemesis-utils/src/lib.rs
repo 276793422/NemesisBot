@@ -37,6 +37,11 @@ pub mod accept_retry;
 // 走 http 门控（reqwest 不进未启用方的依赖图）。
 #[cfg(feature = "http")]
 pub mod http_cap;
+// reqwest 错误串进消息前的 URL 脱敏（BUG-20261202-037）：错误 Display
+// 原样嵌请求 URL，query 串凭据（`?key=`）随之落日志/模型回显。http 门
+// 控同 http_cap/http_redirect（reqwest::Error 类型依赖）。
+#[cfg(feature = "http")]
+pub mod http_redact;
 pub mod http_retry;
 // 跨主机重定向终止策略（BUG-20261109-014）：带凭据外呼 client 的重定向
 // 策略单一真相源——reqwest 默认跨主机只剥标准四头，自定义凭据头

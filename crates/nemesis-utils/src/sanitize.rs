@@ -447,5 +447,38 @@ pub fn redact_url_secrets(msg: impl std::fmt::Display) -> String {
     out
 }
 
+/// 日志/模型安全的 URL 渲染：保留 `scheme://host[:port]/path`，userinfo
+/// 整段掩为 `***`，query 任意内容收敛为 `?<redacted>`。
+///
+/// **单一真相源**（BUG-20261202-037）：原版住在 nemesis-mcp
+/// `http_transport::sanitize_url_for_log`（MCP 端点常见 Smithery 风格
+/// `?key=` 查询串凭据；reqwest 错误 Display 原样嵌完整请求 URL，不脱敏
+/// 就会同时泄露进日志与模型上下文）。提升到 utils 的动因：release_fetch
+/// 下载管线的三处 reqwest 错误串同族漏网（WSAPI 入参 URL 可带 userinfo
+/// `user:pass@`，不在 [`redact_url_secrets`] 的 query 参数射程内）——
+/// 按 006→025 家族先例收敛真相源，mcp 侧改薄委托。
+pub fn sanitize_url_for_log(url: &str) -> String {
+    let (base, had_query) = match url.split_once('?') {
+        Some((b, _)) => (b, true),
+        None => (url, false),
+    };
+    let sanitized = match base.split_once("://") {
+        Some((scheme, rest)) => match rest.rsplit_once('@') {
+            // `scheme://user:pass@host/...` — the '@' belongs to the
+            // authority only when no '/' appears before it.
+            Some((userinfo, after)) if !userinfo.contains('/') => {
+                format!("{}://***@{}", scheme, after)
+            }
+            _ => base.to_string(),
+        },
+        None => base.to_string(),
+    };
+    if had_query {
+        format!("{}?<redacted>", sanitized)
+    } else {
+        sanitized
+    }
+}
+
 #[cfg(test)]
 mod tests;

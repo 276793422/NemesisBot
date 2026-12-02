@@ -115,6 +115,13 @@ fn pinned_fetch_client(
     builder.build().ok()
 }
 
+/// reqwest 错误串进消息前的 URL 脱敏（BUG-20261202-037）：实现已收敛
+/// workspace 真相源 `nemesis_utils::http_redact::reqwest_error_for_log`
+/// （本文件三处下载位点与 http_cap / web 搜索 / mcp transport 同源）。
+fn redacted_reqwest_error(e: reqwest::Error) -> String {
+    nemesis_utils::http_redact::reqwest_error_for_log(&e)
+}
+
 /// 共享下载骨架：https-only + 每跳独立过 SSRF 闸（拦 = 诚实失败）+ 手动
 /// 重定向循环（≤[`FETCH_MAX_HOPS`] 跳；重定向降级到非 https 拒绝）。
 /// 返回最终成功响应（body 未读）——`fetch_bytes` 整包读内存、
@@ -161,7 +168,8 @@ async fn fetch_response(
             .get(current.clone())
             .send()
             .await
-            .map_err(|e| format!("下载失败：{e}"))?;
+            // BUG-20261202-037：reqwest 错误串嵌 URL query 凭据，进消息前脱敏。
+            .map_err(|e| format!("下载失败：{}", redacted_reqwest_error(e)))?;
         let status = resp.status();
         if status.is_redirection() {
             let loc = resp
@@ -212,7 +220,8 @@ async fn read_capped(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8
     let mut out = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("下载中断：{e}"))?;
+        // BUG-20261202-037：同上，错误串嵌 URL 脱敏。
+        let chunk = chunk.map_err(|e| format!("下载中断：{}", redacted_reqwest_error(e)))?;
         if out.len() + chunk.len() > max_bytes {
             return Err(format!(
                 "包体超过 {}MB 上限，下载已中止",
@@ -268,7 +277,10 @@ pub(crate) async fn download_to_file(
                 ));
             }
             Ok(None) => break,
-            Ok(Some(chunk)) => chunk.map_err(|e| format!("下载中断：{e}"))?,
+            // BUG-20261202-037：同上，错误串嵌 URL 脱敏。
+            Ok(Some(chunk)) => {
+                chunk.map_err(|e| format!("下载中断：{}", redacted_reqwest_error(e)))?
+            }
         };
         if downloaded + chunk.len() as u64 > max_bytes as u64 {
             return Err(format!(
@@ -487,3 +499,6 @@ pub(crate) async fn fetch_release_asset(
         .ok_or_else(|| format!("近期 Release 均未找到 {asset_name}{NOT_FOUND_SUFFIX}"))?;
     fetch_bytes(url, max_bytes, proxy).await
 }
+
+#[cfg(test)]
+mod tests;

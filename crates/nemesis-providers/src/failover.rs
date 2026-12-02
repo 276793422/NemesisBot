@@ -420,23 +420,20 @@ pub fn transport_error(provider: &str, model: &str, e: &reqwest::Error) -> Failo
     // Unknown 变体只带 provider + message（Timeout 才带 model 槽位）——把
     // model 编进 message 保住可观测性与「空模型名回落 default_model」的
     // 可断言性（"connect error" 前缀保持在最前，词表/分类器锚定它）。
-    FailoverError::Unknown {
-        provider: provider.to_string(),
-        message: format!("connect error (model {}): {}", model, error_chain(e)),
-    }
-}
-
-/// Walk `std::error::Error::source()` chain and join with ": "——reqwest 的
-/// `Display` 只有顶层（"error sending request for url (...)"），真实根因
-/// （hyper/tcp/OS 文案）藏在 source 链里。
-fn error_chain(e: &dyn std::error::Error) -> String {
-    let mut parts = vec![e.to_string()];
-    let mut src = e.source();
+    // BUG-20261202-037：错误链第一环（reqwest Display）原样嵌请求 URL，
+    // api_base 带 query 凭据的条目会随 message 回灌 agent loop 与日志——
+    // 第一环换脱敏真相源，后续 source 环节（hyper/OS 根因）不含 URL 原样。
+    let mut parts = vec![nemesis_utils::http_redact::reqwest_error_for_log(e)];
+    // 全限定调用：文件顶部 `use thiserror::Error` 已占 `Error` 名。
+    let mut src = std::error::Error::source(e);
     while let Some(s) = src {
         parts.push(s.to_string());
-        src = s.source();
+        src = std::error::Error::source(s);
     }
-    parts.join(": ")
+    FailoverError::Unknown {
+        provider: provider.to_string(),
+        message: format!("connect error (model {}): {}", model, parts.join(": ")),
+    }
 }
 
 /// 上游自由文案 → `FailoverError`，与真相源（`llm_error_class`）同判。

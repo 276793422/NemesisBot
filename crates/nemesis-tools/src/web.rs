@@ -442,7 +442,13 @@ impl SearchProvider for DuckDuckGoSearchProvider {
             .get(&url)
             .send()
             .await
-            .map_err(|e| format!("request failed: {}", e))?;
+            // BUG-20261202-037：reqwest 错误串嵌 URL query 凭据，真相源脱敏。
+            .map_err(|e| {
+                format!(
+                    "request failed: {}",
+                    nemesis_utils::http_redact::reqwest_error_for_log(&e)
+                )
+            })?;
 
         let status = resp.status();
         let body = resp
@@ -528,7 +534,13 @@ impl SearchProvider for BraveSearchProvider {
             .header("X-Subscription-Token", &self.api_key)
             .send()
             .await
-            .map_err(|e| format!("request failed: {}", e))?;
+            // BUG-20261202-037：reqwest 错误串嵌 URL query 凭据，真相源脱敏。
+            .map_err(|e| {
+                format!(
+                    "request failed: {}",
+                    nemesis_utils::http_redact::reqwest_error_for_log(&e)
+                )
+            })?;
 
         // BUG-20261115-017：非 2xx 必须报错而非进解析。Brave 4xx/429 的 JSON
         // 错误体（如 {"error":[{"id":"RATE_LIMITED"}]}）没有 "web" 键——下方
@@ -649,7 +661,13 @@ impl SearchProvider for PerplexitySearchProvider {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| format!("request failed: {}", e))?;
+            // BUG-20261202-037：reqwest 错误串嵌 URL query 凭据，真相源脱敏。
+            .map_err(|e| {
+                format!(
+                    "request failed: {}",
+                    nemesis_utils::http_redact::reqwest_error_for_log(&e)
+                )
+            })?;
 
         let status = resp.status();
         let body = resp
