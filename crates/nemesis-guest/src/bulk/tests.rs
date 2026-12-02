@@ -306,3 +306,87 @@ async fn hash_tree_subtree_symlink_root_fails_closed() {
         "祖先 symlink 组件必须 fail-closed: {err2}"
     );
 }
+
+// ---- BUG-20261202-035 回归：清单路径祖先组件 symlink 闸（fail-closed）----
+// 033 只拦末端，祖先链接照穿 symlink_metadata（只放末端不解引用）：
+// pack_files/hash_tree 打包或指纹边界外内容（基线欺骗面）、bulk_delete
+// 删边界外文件。祖先链接 → 整条操作拒绝；末端缺席/链接语义不变。
+
+#[cfg(unix)]
+fn ancestor_symlink_fixture(ws: &std::path::Path) -> tempfile::TempDir {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(outside.path().join("real")).unwrap();
+    std::fs::write(outside.path().join("real").join("s.txt"), b"topsecret").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("real"), ws.join("link")).unwrap();
+    outside
+}
+
+#[cfg(unix)]
+#[test]
+fn pack_files_rejects_ancestor_symlink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = ancestor_symlink_fixture(tmp.path());
+    let out = tmp.path().join("out.tar");
+    let err = super::pack_files(tmp.path(), &["link/s.txt".to_string()], &out).unwrap_err();
+    assert!(err.contains("symlink"), "祖先链接必须 fail-closed: {err}");
+    assert!(
+        !out.exists() || std::fs::metadata(&out).unwrap().len() <= 1024 + 512,
+        "边界外内容不得进包（空 tar 仅收尾块）"
+    );
+    assert_eq!(
+        std::fs::read(outside.path().join("real").join("s.txt")).unwrap(),
+        b"topsecret",
+        "边界外文件不得被扰动"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bulk_read_rejects_ancestor_symlink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _ = ancestor_symlink_fixture(tmp.path());
+    let val = serde_json::json!({ "paths": ["link/s.txt"] });
+    let err = super::bulk_read(&val, tmp.path(), &super::new_transfer_map())
+        .await
+        .unwrap_err();
+    assert!(err.contains("symlink"), "祖先链接必须 fail-closed: {err}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hash_tree_pinned_rejects_ancestor_symlink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _ = ancestor_symlink_fixture(tmp.path());
+    let val = serde_json::json!({ "mode": "files", "paths": ["link/s.txt"] });
+    let err = super::hash_tree(&val, tmp.path()).await.unwrap_err();
+    assert!(err.contains("symlink"), "祖先链接必须 fail-closed: {err}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bulk_delete_rejects_ancestor_symlink_without_deleting_outside() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = ancestor_symlink_fixture(tmp.path());
+    let val = serde_json::json!({ "paths": ["link/s.txt"] });
+    let err = super::bulk_delete(&val, tmp.path()).await.unwrap_err();
+    assert!(err.contains("symlink"), "祖先链接必须 fail-closed: {err}");
+    assert!(
+        std::fs::symlink_metadata(outside.path().join("real").join("s.txt")).is_ok(),
+        "边界外文件不得被删"
+    );
+    assert!(
+        std::fs::symlink_metadata(tmp.path().join("link")).is_ok(),
+        "fail-closed 不做任何删除（链接保留）"
+    );
+}
+
+#[test]
+fn ancestor_gate_passes_plain_and_deep_paths() {
+    // 正常嵌套路径必须放行（闸不误伤常规清单）。
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("a").join("b")).unwrap();
+    super::ensure_no_symlink_ancestors(tmp.path(), std::path::Path::new("top.txt")).unwrap();
+    super::ensure_no_symlink_ancestors(tmp.path(), std::path::Path::new("a/b/f.txt")).unwrap();
+    // 祖先缺席：放行（下游 NotFound 走缺席分类）。
+    super::ensure_no_symlink_ancestors(tmp.path(), std::path::Path::new("x/y/f.txt")).unwrap();
+}

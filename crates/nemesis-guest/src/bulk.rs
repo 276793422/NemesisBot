@@ -344,6 +344,35 @@ fn ensure_no_symlink_components(workspace: &Path, rel: &Path) -> Result<(), Stri
     Ok(())
 }
 
+/// 读向清单路径祖先 symlink 闸（BUG-20261202-035，fail-closed）：rel 除
+/// 末端外的每个前缀组件必须不是 symlink——`symlink_metadata` 只对末端
+/// 不解引用，祖先链接照穿（pack_files 打包 / hash_tree 定点指纹读边界外
+/// 内容=基线欺骗面；bulk_delete 删边界外文件）。与写方向
+/// [`ensure_no_symlink_components`]（全组件含末端）互补：读向末端 symlink
+/// 由调用方语义处置（pack/hash 按缺席分类、bulk_delete 删链接本身），
+/// 不在此闸。祖先组件缺席 = 整条路径不可能以普通文件存在，直接放行
+/// （下游 stat 的 NotFound 走各自缺席分类）。
+fn ensure_no_symlink_ancestors(workspace: &Path, rel: &Path) -> Result<(), String> {
+    let comps: Vec<std::path::Component<'_>> = rel.components().collect();
+    let ancestors = comps.len().saturating_sub(1);
+    let mut cur = workspace.to_path_buf();
+    for comp in &comps[..ancestors] {
+        cur.push(comp.as_os_str());
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "路径祖先组件含 symlink，拒绝操作（fail-closed）: {} —— 请先清理 VM 工作区同名链接",
+                    cur.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("stat {} 失败: {e}", cur.display())),
+        }
+    }
+    Ok(())
+}
+
 /// 安全解包 tar：条目名过 [`safe_entry_rel`]，Regular 落盘（Unix 恢复权限
 /// 位），Directory 建目录，其余形态（symlink/hardlink/fifo 等）跳过计数。
 /// 落盘前逐条目过 [`ensure_no_symlink_components`]（祖先/末端 symlink 穿
@@ -488,6 +517,7 @@ fn read_chunk_plan(tar_len: u64) -> u64 {
     }
 }
 
+#[derive(Debug)]
 struct PackResult {
     bytes: u64,
     /// 实际打包进 tar 的相对路径（缺席文件不进包）。
@@ -504,6 +534,10 @@ fn pack_files(workspace: &Path, rels: &[String], out: &Path) -> Result<PackResul
     let mut present = Vec::new();
     for rel in sorted {
         let src = workspace.join(rel);
+        // BUG-20261202-035：祖先组件 symlink 闸（fail-closed）——祖先链接
+        // 照穿 symlink_metadata 打包边界外内容进 tar 回传宿主。末端 symlink
+        // 保持缺席分类（下方 is_file 臂，BUG-20261202-033）。
+        ensure_no_symlink_ancestors(workspace, Path::new(rel))?;
         // BUG-20261202-033：symlink_metadata 不解引用——workspace 内
         // symlink 指向边界外时不得跟随打包（读穿 guest 工作区边界 +
         // 宿主基线欺骗面）。与写方向 ensure_no_symlink_components /
@@ -727,6 +761,10 @@ pub async fn hash_tree(val: &serde_json::Value, workspace: &Path) -> Result<Stri
             let mut files: Vec<(String, String, u64)> = Vec::new();
             for rel in &paths {
                 let p = workspace.join(rel);
+                // BUG-20261202-035：祖先 symlink 照穿 symlink_metadata（只放
+                // 末端不解引用）读边界外文件上报指纹=基线欺骗面，fail-closed
+                // 与 subtree 臂同纪律。
+                ensure_no_symlink_ancestors(&workspace, Path::new(rel))?;
                 // BUG-20261202-033：symlink_metadata 不解引用——定点指纹
                 // 不跟随链接读目标（基线欺骗面：目标 hash 恰好=基线时宿主
                 // 误判「VM 侧无篡改」）。symlink 按缺席分类，与 walk_hash
@@ -816,6 +854,10 @@ pub async fn bulk_delete(val: &serde_json::Value, workspace: &Path) -> Result<St
         let mut missing = 0u64;
         for rel in &paths {
             let p = workspace.join(rel);
+            // BUG-20261202-035：祖先组件 symlink 闸——remove_file 会穿祖先
+            // 链接删边界外文件，fail-closed 拒绝。末端 symlink 保持删链接
+            // 本身语义。
+            ensure_no_symlink_ancestors(&workspace, Path::new(rel))?;
             match std::fs::remove_file(&p) {
                 Ok(()) => deleted += 1,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing += 1,
