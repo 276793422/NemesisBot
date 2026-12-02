@@ -575,17 +575,22 @@ fn acquire_eval_lock(sandbox_root: &Path) -> Result<EvalLock> {
 }
 
 /// pid 判活：OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) + GetExitCodeProcess。
-/// 仍在运行（含僵尸 STIll_ACTIVE）→ true。
+/// 仍在运行（含僵尸 STIll_ACTIVE）→ true。OpenProcess 失败分型：
+/// ERROR_ACCESS_DENIED（进程存在但权限不足，他账户）→ true（保守判活——
+/// BUG-20261126-123 横扫同族：一律判死会让并发 eval 误强抢他账户持锁）；
+/// 其余（pid 不存在等）→ false（陈锁强抢依赖此分支）。
 #[cfg(target_os = "windows")]
 fn pid_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE,
+    };
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
-            return false; // 打不开：不存在或权限不足（视为不在跑）
+            return GetLastError() == ERROR_ACCESS_DENIED;
         }
         let mut exit: u32 = 0;
         let ok = GetExitCodeProcess(h, &mut exit);
