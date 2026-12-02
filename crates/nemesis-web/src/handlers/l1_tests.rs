@@ -273,6 +273,11 @@ fn registry_anchor_commands_present() {
     }
     if cfg!(feature = "security") {
         assert!(cmds_of(&reg, "security").contains(&"config.get"));
+        // off 档批（2026-12-02）：档位选择器 + 配置备份两命令对。
+        assert!(cmds_of(&reg, "security").contains(&"level.get"));
+        assert!(cmds_of(&reg, "security").contains(&"level.set"));
+        assert!(cmds_of(&reg, "config").contains(&"export"));
+        assert!(cmds_of(&reg, "config").contains(&"import"));
         // Full Access 编辑器放行开关。
         assert!(cmds_of(&reg, "editor").contains(&"get"));
         assert!(cmds_of(&reg, "editor").contains(&"set"));

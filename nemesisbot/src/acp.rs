@@ -1188,9 +1188,8 @@ impl SessionFactory for RealSessionFactory {
             // vault：`vault:<alias>` 解析器同点注入。
             #[cfg(feature = "security")]
             crate::vault_runtime::install(&self.home);
-            let security_enabled = cfg.security.as_ref().map(|s| s.enabled).unwrap_or(true);
-            let security_plugin =
-                crate::security_setup::build_security_plugin(&self.home, security_enabled).await;
+            // 主闸裁决已内聚（off 档批）：内部读 raw config.json。
+            let security_plugin = crate::security_setup::build_security_plugin(&self.home).await;
 
             // 专家模式策略现读源（agents.experts fresh-read；ConfigStore
             // 会 move config_path，先 clone）。

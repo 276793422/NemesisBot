@@ -247,8 +247,6 @@ pub struct ModelEntry {
 /// orchestrator cares about.
 #[derive(Debug, Clone)]
 pub struct BotServiceConfig {
-    /// Whether security checks are enabled.
-    pub security_enabled: bool,
     /// Whether forge self-learning is enabled.
     pub forge_enabled: bool,
     /// Whether cluster mode is enabled.
@@ -284,7 +282,6 @@ pub struct BotServiceConfig {
 impl Default for BotServiceConfig {
     fn default() -> Self {
         Self {
-            security_enabled: true,
             forge_enabled: false,
             cluster_enabled: false,
             memory_enabled: false,
@@ -1292,8 +1289,14 @@ impl BotService {
         // These steps depend on the services created in.
         // The actual wiring happens at the application layer.
 
-        // Security (config-driven)
-        if self.config.security_enabled || config_file_data.security.enabled {
+        // Security (config-driven；off 档批 2026-12-02：raw resolver 单点
+        // ——level=off 恒关，组件状态诚实显示关；typed enabled 缺省 true
+        // 会假绿，弃用旧 `config 结构 || 文件重读` OR 形态)
+        let security_raw: Option<serde_json::Value> =
+            std::fs::read_to_string(&self.config.config_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok());
+        if nemesis_config::resolve_security_enabled_raw(security_raw.as_ref()) {
             enabled.enable(Component::Security);
             info!(
                 "[BotService] Component initialized: {}",

@@ -8065,7 +8065,7 @@ mod w5r2secsetup {
         // logs 换成普通文件 → 审计链目录 create_dir_all 必败。
         std::fs::write(ws.join("logs"), b"not a dir").unwrap();
 
-        let plugin = crate::security_setup::build_security_plugin(&home, true)
+        let plugin = crate::security_setup::build_security_plugin_with(&home, true)
             .await
             .expect("fault arms 不得阻断装配");
         let _ = plugin;
@@ -8113,7 +8113,7 @@ mod w5r2secsetup {
         )
         .unwrap();
 
-        let plugin = crate::security_setup::build_security_plugin(&home, true)
+        let plugin = crate::security_setup::build_security_plugin_with(&home, true)
             .await
             .expect("enabled=true → Some(plugin)");
         let _ = plugin;
@@ -8122,7 +8122,7 @@ mod w5r2secsetup {
 
         // scanner 配置缺席 → info 臂（同 home 删配置后再装配一次）。
         std::fs::remove_file(crate::common::scanner_config_path(&home)).unwrap();
-        let plugin2 = crate::security_setup::build_security_plugin(&home, true)
+        let plugin2 = crate::security_setup::build_security_plugin_with(&home, true)
             .await
             .expect("second pass ok");
         let _ = plugin2;

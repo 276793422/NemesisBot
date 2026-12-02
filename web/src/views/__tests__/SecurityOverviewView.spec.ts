@@ -14,6 +14,14 @@ vi.mock('../../composables/useWSAPI', () => ({
   useWSAPI: () => ({ request: (...args: any[]) => requestMock(...args) }),
 }))
 
+// 配置备份传输面（2026-12-03 后补）：fetch 面不做真网络，mock 掉。
+const uploadZipMock = vi.hoisted(() => vi.fn())
+const downloadZipMock = vi.hoisted(() => vi.fn())
+vi.mock('../../composables/useConfigBackup', () => ({
+  uploadConfigZip: (...args: any[]) => uploadZipMock(...args),
+  downloadConfigExport: (...args: any[]) => downloadZipMock(...args),
+}))
+
 import SecurityOverviewView from '../SecurityOverviewView.vue'
 
 function overviewResult() {
@@ -64,6 +72,8 @@ async function mountView() {
 
 beforeEach(() => {
   requestMock.mockReset()
+  uploadZipMock.mockReset()
+  downloadZipMock.mockReset()
   useToast().toasts.splice(0)
   requestMock.mockImplementation((_m: string, cmd: string, _data: any) => {
     if (cmd === 'overview') return Promise.resolve(overviewResult())
@@ -161,6 +171,90 @@ describe('SecurityOverviewView JSON 编辑器', () => {
     await flushPromises()
     expect(useToast().toasts.some(t => t.type === 'error')).toBe(true)
     expect(w.find('[data-test="json-editor"]').exists()).toBe(true)
+    w.unmount()
+  })
+})
+
+// 配置备份传输面（2026-12-03 后补）：导出→下载取件 + 浏览器选 zip 上传导入。
+describe('SecurityOverviewView 配置备份传输面', () => {
+  function exportResult() {
+    return {
+      saved: 'C:/ws/logs/config_exports/config_export_20261203_000000_000.zip',
+      file_name: 'config_export_20261203_000000_000.zip',
+      files: 5,
+      redacted: false,
+      redacted_count: 0,
+      level: 'basic',
+    }
+  }
+
+  it('下载按钮初始禁用；导出返回 file_name 后启用；点击调 downloadConfigExport(file_name)', async () => {
+    const w = await mountView()
+    const dl = w.find('[data-test="do-download"]')
+    expect(dl.exists()).toBe(true)
+    expect((dl.element as HTMLButtonElement).disabled).toBe(true)
+
+    requestMock.mockImplementation(async (_m: string, cmd: string) => {
+      if (cmd === 'export') return exportResult()
+      if (cmd === 'overview') return overviewResult()
+      if (cmd === 'config.get') return { default_action: 'deny' }
+      return {}
+    })
+    await w.find('[data-test="do-export"]').trigger('click')
+    await flushPromises()
+    expect((w.find('[data-test="do-download"]').element as HTMLButtonElement).disabled).toBe(false)
+    expect(w.find('[data-test="last-export"]').text()).toContain('config_export_20261203_000000_000.zip')
+
+    downloadZipMock.mockResolvedValue(undefined)
+    await w.find('[data-test="do-download"]').trigger('click')
+    await flushPromises()
+    expect(downloadZipMock).toHaveBeenCalledWith('config_export_20261203_000000_000.zip')
+    expect(useToast().toasts.some(t => t.type === 'success' && t.message.includes('下载'))).toBe(true)
+    w.unmount()
+  })
+
+  it('浏览器选 zip → confirm → uploadConfigZip → config.import 用返回的 path', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const w = await mountView()
+    const file = new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], 'my-export.zip', {
+      type: 'application/zip',
+    })
+    const input = w.find('[data-test="import-file"]').element as HTMLInputElement
+    Object.defineProperty(input, 'files', { value: [file], configurable: true })
+
+    uploadZipMock.mockResolvedValue({ id: 'cfg_1.zip', path: 'C:/srv/uploads/cfg_1.zip', size: 4 })
+    requestMock.mockImplementation(async (_m: string, cmd: string) => {
+      if (cmd === 'import') return { imported: ['config.json'], skipped: [], redacted_markers_resolved: 0 }
+      if (cmd === 'overview') return overviewResult()
+      if (cmd === 'config.get') return { default_action: 'deny' }
+      return {}
+    })
+
+    await w.find('[data-test="import-file"]').trigger('change')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalled()
+    expect(uploadZipMock).toHaveBeenCalledWith(file)
+    const importCalls = requestMock.mock.calls.filter(c => c[1] === 'import')
+    expect(importCalls.length).toBe(1)
+    expect(importCalls[0][2]).toEqual({ path: 'C:/srv/uploads/cfg_1.zip' })
+    expect(useToast().toasts.some(t => t.type === 'success' && t.message.includes('导入完成'))).toBe(true)
+    // 选择器复位（允许重选同一文件）
+    expect((w.find('[data-test="import-file"]').element as HTMLInputElement).value).toBe('')
+    confirmSpy.mockRestore()
+    w.unmount()
+  })
+
+  it('confirm 取消 → 不上传不导入', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const w = await mountView()
+    const file = new File([new Uint8Array([0x50, 0x4b])], 'x.zip', { type: 'application/zip' })
+    const input = w.find('[data-test="import-file"]').element as HTMLInputElement
+    Object.defineProperty(input, 'files', { value: [file], configurable: true })
+    await w.find('[data-test="import-file"]').trigger('change')
+    await flushPromises()
+    expect(uploadZipMock).not.toHaveBeenCalled()
+    expect(requestMock.mock.calls.filter(c => c[1] === 'import')).toHaveLength(0)
+    confirmSpy.mockRestore()
     w.unmount()
   })
 })

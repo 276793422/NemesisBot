@@ -84,12 +84,9 @@ pub fn run(local: bool) -> Result<()> {
                         }
                     }
 
-                    // Security
-                    let security_enabled = cfg
-                        .get("security")
-                        .and_then(|s| s.get("enabled"))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
+                    // Security（off 档批：raw resolver 单点——level=off 恒关，
+                    // 非 off 档显式键照读、缺席 true）
+                    let security_enabled = nemesis_config::resolve_security_enabled_raw(Some(&cfg));
                     println!();
                     println!(
                         "  Security: {}",

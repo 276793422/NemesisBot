@@ -511,7 +511,13 @@ pub fn build_agent_loop_from_spec(
     // guardian judge 也是 plugin 级装配，随本注入一并生效。
     #[cfg(feature = "security")]
     {
-        if let Some(ref plugin) = shared.security_plugin {
+        // off 档 loop 级裁决（2026-12-02 安全档位批）：与主/集群 loop 同源
+        // 单点（loop_security_enabled）——off 期间新建的项目 loop 同样不挂
+        // 管线；既有项目 loop 不随主 Agent 重启，维持到 gateway 进程重启
+        // （诚实边界，档位计划 §2.2.1）。
+        if super::loop_security_enabled(shared)
+            && let Some(ref plugin) = shared.security_plugin
+        {
             agent_loop.set_security_plugin(plugin.clone());
         }
         // 免打扰运行时态挂项目 loop（同主 loop——项目会话不是安全旁路，
@@ -621,12 +627,17 @@ pub fn build_agent_loop_from_spec(
     // 围栏接开关闸——与 auditor 同一 EditorAccessState 的 fence_gate，
     // Full Access 开 → 界外读族放行，双开 → 界外写删族放行（判定与审批
     // 层 evaluate 同源）；security 裁剪或未装配 = None 旧行为。
+    // off 档 loop 级裁决：闸随管线一起关（off 时 auditor 不在 picture）。
     #[cfg(feature = "security")]
-    let editor_gate = shared
-        .security_plugin
-        .as_ref()
-        .and_then(|p| p.auditor().editor_access())
-        .map(|e| e.fence_gate());
+    let editor_gate = if super::loop_security_enabled(shared) {
+        shared
+            .security_plugin
+            .as_ref()
+            .and_then(|p| p.auditor().editor_access())
+            .map(|e| e.fence_gate())
+    } else {
+        None
+    };
     #[cfg(not(feature = "security"))]
     let editor_gate = None::<std::sync::Arc<dyn Fn(&str, bool) -> bool + Send + Sync>>;
     tool_config.workspace_boundary = Some(Arc::new(nemesis_agent::loop_tools::WorkspaceBoundary {

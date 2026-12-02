@@ -796,7 +796,7 @@ impl Cluster {
                     // 自报运行时后端形态（None = 未宣告，
                     // 旧对端不读未知键，兼容）。
                     "runtime_backend": runtime_backend,
-                    // #2 三档基线：自报安全基线档位（None = 未宣告，
+                    // #2 档位基线：自报安全基线档位（None = 未宣告，
                     // 旧对端不读未知键，兼容）。
                     "security_level": security_level,
                     // 自报 agent 实体清单（announce 子对象同源携带）。

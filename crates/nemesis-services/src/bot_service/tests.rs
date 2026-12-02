@@ -848,7 +848,6 @@ fn test_inject_agent() {
 #[test]
 fn test_bot_service_config_default() {
     let config = BotServiceConfig::default();
-    assert!(config.security_enabled);
     assert!(!config.forge_enabled);
     assert!(!config.cluster_enabled);
     assert!(config.workspace.as_os_str().is_empty());
@@ -1513,7 +1512,6 @@ fn test_init_components_all_disabled_optional() {
     let svc = BotService::new(BotServiceConfig {
         config_path,
         workspace: dir.path().to_path_buf(),
-        security_enabled: false,
         ..BotServiceConfig::default()
     });
     start_resilient(&svc);

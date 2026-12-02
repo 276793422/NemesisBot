@@ -91,7 +91,7 @@ pub struct ExtendedNodeInfo {
     /// 后经回读种回注册表。本批只宣告不做 matcher 闸（上位）。
     #[serde(default)]
     pub runtime_backend: Option<String>,
-    /// 自报安全基线档位（#2 三档基线：basic/standard/strict；None =
+    /// 自报安全基线档位（#2 档位基线：basic/standard/strict/off；None =
     /// 未宣告）。静态身份同 runtime_backend——持久化到 state.toml，重启
     /// 后经回读种回注册表。本批只宣告（拓扑安全画像），不做消费闸。
     /// serde default 兼容旧 state.toml / 旧 announce。

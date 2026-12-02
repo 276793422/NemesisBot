@@ -115,9 +115,8 @@ pub async fn run(
             // vault：`vault:<alias>` 解析器同点注入。
             #[cfg(feature = "security")]
             crate::vault_runtime::install(&home);
-            let security_enabled = cfg.security.as_ref().map(|s| s.enabled).unwrap_or(true);
-            let security_plugin =
-                crate::security_setup::build_security_plugin(&home, security_enabled).await;
+            // 主闸裁决已内聚（off 档批）：内部读 raw config.json。
+            let security_plugin = crate::security_setup::build_security_plugin(&home).await;
             // RequestLoggerObserver（logging.llm.enabled）——与 gateway Step 9d
             // 同一 helper（ASM-05 收敛；原手写装配里的第三份逐字拷贝删除）。
             // manager 先建好经 SharedResources 传入（工厂原生路径，Arc 化前

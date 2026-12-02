@@ -1049,7 +1049,7 @@ async fn asm08_cluster_loop_critical_wiring_matrix() {
     // security_plugin = Some（gateway 生产形态，ASM-01）：security feature
     // 裁剪时字段退化为 Option<>，Some() 同样走 None 分支语义。
     #[cfg(feature = "security")]
-    let plugin = crate::security_setup::build_security_plugin(&home, true)
+    let plugin = crate::security_setup::build_security_plugin_with(&home, true)
         .await
         .expect("security plugin must build offline");
     #[cfg(not(feature = "security"))]
@@ -1103,7 +1103,7 @@ async fn asm02_cluster_loop_memory_approval_gate_survives_empty_slot_boot_order(
     let home = tmp.path().to_path_buf();
     write_mini_model_config(&home);
 
-    let plugin = crate::security_setup::build_security_plugin(&home, true)
+    let plugin = crate::security_setup::build_security_plugin_with(&home, true)
         .await
         .expect("security plugin must build offline");
     let mem_cfg = nemesis_memory::manager::Config::new(home.join("workspace").join("memory"));
@@ -1162,7 +1162,7 @@ async fn asm08_assert_helper_flags_shared_plugin_missing_on_loop() {
     // 一致性规则第三态：shared 有而 loop 没接 = 装配漏项（fail）。
     // （None/None 与 Some/Some 两个合法态分别由主/集群矩阵测试覆盖。）
     let tmp = tempfile::TempDir::new().unwrap();
-    let plugin = crate::security_setup::build_security_plugin(tmp.path(), true)
+    let plugin = crate::security_setup::build_security_plugin_with(tmp.path(), true)
         .await
         .expect("security plugin must build offline");
     let loop_ = fresh_unwired_loop();
@@ -2315,7 +2315,7 @@ async fn cluster_factory_provider_create_warn_and_approval_gate_wired() {
     std::fs::write(home.join("config.json"), cfg.to_string()).unwrap();
 
     let mut shared_res = base_shared(&home);
-    let plugin = crate::security_setup::build_security_plugin(&home, true)
+    let plugin = crate::security_setup::build_security_plugin_with(&home, true)
         .await
         .expect("security plugin must build offline");
     let mem_cfg = nemesis_memory::manager::Config::new(home.join("workspace").join("memory"));

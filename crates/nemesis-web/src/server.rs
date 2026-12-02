@@ -990,6 +990,24 @@ impl WebServer {
             // 未知/撤销/会话已删一律 404；见 crate::share 模块头。
             .route("/api/share/{token}", get(crate::share::handle_api_share));
 
+        // 配置备份传输面（2026-12-03 off 档批后补）：备份 zip 上传
+        // （config.import 浏览器通道，64MB 上限 + 1MB 余量）+ 导出包下载。
+        // security 关：路由整体退出编译（IoT 裁剪无 zip 面）。
+        #[cfg(feature = "security")]
+        let router = router
+            .route(
+                "/api/upload/config-zip",
+                axum::routing::post(crate::handlers::config::handle_config_zip_upload).layer(
+                    axum::extract::DefaultBodyLimit::max(
+                        crate::handlers::config::CONFIG_ZIP_BODY_LIMIT_BYTES,
+                    ),
+                ),
+            )
+            .route(
+                "/api/config/export/download",
+                axum::routing::get(crate::handlers::config::handle_config_export_download),
+            );
+
         // webhook 事件源（2026-11-16 事件源扩展 P1）：外部系统 POST 推送。
         // **token 即凭据**（/api/share/ 同款公开端点先例）——token 与
         // events.json webhook 规则精确匹配，404=无规则认领、503=泵未装配；

@@ -188,14 +188,39 @@ fn migrate_audit_chain_to_security_chain(workspace: &std::path::Path) {
     }
 }
 
+/// 读 `<home>/config.json` raw JSON（读失败/解析失败 = None——resolver
+/// 按「缺席」语义 fail-open，与读盘失败的既有现状一致）。off 档 loop 级
+/// 裁决与围栏档位联动的共享读盘入口（loop 构造期一次性成本，无热路径）。
+pub(crate) fn read_home_config_raw(home: &std::path::Path) -> Option<serde_json::Value> {
+    nemesis_utils::fsutil::read_config_string(home.join("config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+}
+
 /// Build the SecurityPlugin exactly as the gateway's Step 9b + 9c: layer
 /// switches + DLP config from `config.security.json`, ABAC rules, audit log
 /// file, scanner chain from `config.scanner.json`.
 ///
-/// `security_enabled=false`（或 `security` feature 编译掉）返回 `None`，
-/// 与 gateway 原禁用臂同语义。
+/// 主闸裁决单一真相源（off 档批 2026-12-02）：内部读 `<home>/config.json`
+/// raw 走 [`nemesis_config::resolve_security_enabled_raw`]——`security.level=off`
+/// 恒关（`enabled` 键不参与裁决：typed bool 无 skip_serializing_if，任何
+/// typed 整档落盘都会物化 true，off 若依赖「键缺席才生效」会被静默顶掉
+/// ——显式键优先纪律的唯一明文例外）；非 off 档显式键照读、缺席 true。
+/// 测试需要显式注入主闸时用 [`build_security_plugin_with`]。
 #[cfg(feature = "security")]
 pub(crate) async fn build_security_plugin(
+    home: &std::path::Path,
+) -> Option<Arc<nemesis_security::pipeline::SecurityPlugin>> {
+    let security_enabled =
+        nemesis_config::resolve_security_enabled_raw(read_home_config_raw(home).as_ref());
+    build_security_plugin_with(home, security_enabled).await
+}
+
+/// 显式主闸注入形态（测试用）：生产入口 [`build_security_plugin`] 内部
+/// 解析后落到这里；`security_enabled=false`（或 `security` feature 编译掉）
+/// 返回 `None`，与 gateway 原禁用臂同语义。
+#[cfg(feature = "security")]
+pub(crate) async fn build_security_plugin_with(
     home: &std::path::Path,
     security_enabled: bool,
 ) -> Option<Arc<nemesis_security::pipeline::SecurityPlugin>> {
@@ -351,7 +376,7 @@ pub(crate) async fn build_security_plugin(
     };
     if let Some(bad) = invalid_level {
         warn!(
-            "[Security] security.level='{bad}' 不是合法档位（basic/standard/strict），\
+            "[Security] security.level='{bad}' 不是合法档位（basic/standard/strict/off），\
              审计链按 basic 盖章。请修正 config.json（大小写不敏感）。"
         );
     }
@@ -550,7 +575,15 @@ pub(crate) async fn build_security_plugin(
 /// `security` feature 编译掉时的空桩：headless `run` 与 gateway 共用同一
 /// 调用点，返回 `None` = 无安全插件（与 feature 裁剪语义一致）。
 #[cfg(not(feature = "security"))]
-pub(crate) async fn build_security_plugin(
+pub(crate) async fn build_security_plugin(_home: &std::path::Path) -> Option<()> {
+    None
+}
+
+/// `security` feature 编译掉时的显式注入空桩（与 [`build_security_plugin_with`]
+/// 对称；生产路径不达，测试在非 security 组合下也不可达——签名对称保
+/// 调用点免 cfg 分叉）。
+#[cfg(not(feature = "security"))]
+pub(crate) async fn build_security_plugin_with(
     _home: &std::path::Path,
     _security_enabled: bool,
 ) -> Option<()> {

@@ -334,9 +334,8 @@ pub async fn run(
     nemesis_agent::r#loop::session_error_recorder::init(workspace_dir.clone(), se_enabled);
 
     // 3. SecurityPlugin——与 gateway 完全同一构造（提取的统一定义）。
-    let security_enabled = cfg.security.as_ref().map(|s| s.enabled).unwrap_or(true);
-    let security_plugin =
-        crate::security_setup::build_security_plugin(home, security_enabled).await;
+    // 主闸裁决已内聚（off 档批）：内部读 raw config.json。
+    let security_plugin = crate::security_setup::build_security_plugin(home).await;
 
     // 3.5 事件通道（broadcast——Some 时工厂给 AgentLoop 装 ToolEventHook）：
     //     json 模式消费 tool_start/tool_end 实时流；`--thinking` 消费

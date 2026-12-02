@@ -4603,6 +4603,7 @@ name = "nemesis-services"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "nemesis-config",
  "nemesis-types",
  "nemesis-utils",
  "parking_lot",
