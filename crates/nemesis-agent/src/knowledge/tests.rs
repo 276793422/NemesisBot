@@ -290,6 +290,72 @@ fn test_redirect_windows_case_insensitive_subtree() {
 }
 
 #[test]
+fn test_redirect_windows_case_variant_trio_name_normalized() {
+    // BUG-20261202-029：三件套**文件名** case 变体在 Windows（NTFS 大小写
+    // 不敏感 FS）与规范拼写是同一物理文件——必须与子树判定同平台语义归一
+    // 落三件套臂（镜像优先/写恒镜像），不得落普通文件臂读旧副本/写穿本地
+    // 遮蔽。其余平台保持精确（变体=真实不同的文件，普通文件臂）。
+    let dir = tmp_dir("redirect_case_variant");
+    let code = dir.join("code");
+    let info = dir.join("info");
+    std::fs::create_dir_all(&code).unwrap();
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(code.join("AGENTS.md"), "local stale").unwrap();
+    std::fs::write(info.join("AGENTS.md"), "mirror canonical").unwrap();
+    std::fs::write(code.join("README.md"), "readme local").unwrap();
+    let cfg = KnowledgeConfig {
+        enabled: true,
+        pairs: vec![pair(
+            &code.to_string_lossy(),
+            &info.to_string_lossy(),
+            TIANGONG_LOAD_POINTER,
+        )],
+    };
+    let variant = code.join("agents.md"); // 小写变体
+    if cfg!(windows) {
+        // 读：镜像优先（修复前落普通文件臂 → 本地在场读旧副本——本案危害）。
+        assert_eq!(
+            redirect_instruction_path(&variant, &cfg, KnowledgeRedirectFlavor::Read),
+            info.join("AGENTS.md"),
+            "case 变体读必须镜像优先（三件套臂，镜像 join 规范拼写）"
+        );
+        // 写：恒镜像（修复前落普通文件臂写本地——NTFS 上物理覆盖被遮蔽副本）。
+        assert_eq!(
+            redirect_instruction_path(&variant, &cfg, KnowledgeRedirectFlavor::Write),
+            info.join("AGENTS.md")
+        );
+        // 镜像缺席回落本地（三件套读兜底语义跨 case 变体不变）。
+        std::fs::remove_file(info.join("AGENTS.md")).unwrap();
+        assert_eq!(
+            redirect_instruction_path(&variant, &cfg, KnowledgeRedirectFlavor::Read),
+            variant,
+            "镜像缺席回落本地路径（按入参原样）"
+        );
+        // 非三件套 case 变体不受影响：普通文件臂本地优先（NTFS 同文件）、
+        // 写恒本地。
+        let readme_variant = code.join("readme.md");
+        assert_eq!(
+            redirect_instruction_path(&readme_variant, &cfg, KnowledgeRedirectFlavor::Read),
+            readme_variant,
+            "普通文件变体仍本地优先"
+        );
+        assert_eq!(
+            redirect_instruction_path(&readme_variant, &cfg, KnowledgeRedirectFlavor::Write),
+            readme_variant,
+            "普通文件写恒本地"
+        );
+    } else {
+        // 非 Windows：变体是真实不同的文件名——精确匹配不变，本地缺席走
+        // 镜像找同名小写文件（找不到=工具诚实 File not found）。
+        assert_eq!(
+            redirect_instruction_path(&variant, &cfg, KnowledgeRedirectFlavor::Read),
+            info.join("agents.md")
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_redirect_dotdot_components_lexically_normalized() {
     // 第五轮横扫 2026-11-27：LLM 入参带 `..`/`.` 组件（如
     // `proj/src/../TIANGONG.md`）→ 镜像路径词法折叠（不含 `..` 落地）。

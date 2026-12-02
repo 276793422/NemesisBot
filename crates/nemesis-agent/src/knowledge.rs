@@ -63,6 +63,25 @@ pub fn is_instruction_file_name(name: &str) -> bool {
     INSTRUCTION_FILE_NAMES.contains(&name)
 }
 
+/// 重定向内三件套**名**归一（BUG-20261202-029）：与子树判定
+/// （[`path_strip_prefix_ci`]）同一平台语义——Windows 大小写不敏感
+/// （NTFS 上 `agents.md` 与 `AGENTS.md` 是同一物理文件；case 变体落普通
+/// 文件臂会读旧副本/写穿本地遮蔽，绕过「以知识库为主」不变量），其余
+/// 平台精确（Linux 上两者是真实不同的文件，不得混淆）。返回
+/// Some(规范拼写) = 三件套（镜像 join 用规范名，checkpoint 指纹跨
+/// case 变体稳定）；None = 普通文件。公开的 [`is_instruction_file_name`]
+/// 保持精确语义（契约测试钉死），归一只服务重定向分档。
+fn instruction_file_canonical(name: &str) -> Option<&'static str> {
+    if cfg!(windows) {
+        INSTRUCTION_FILE_NAMES
+            .iter()
+            .find(|n| name.eq_ignore_ascii_case(n))
+            .copied()
+    } else {
+        INSTRUCTION_FILE_NAMES.iter().find(|n| name == **n).copied()
+    }
+}
+
 /// 知识库配置运行时句柄：配置路径 + mtime 缓存。
 ///
 /// 每次工具调用 / 每轮 build_messages 走 [`Self::get`]——mtime 没变直接
@@ -248,7 +267,9 @@ pub fn maybe_redirect_path(
 /// 逐字节一致）。BUG-20261127-047 语义保留：parent 先词法归一再做子树
 /// 判定（组件级前缀匹配不折 `..`），归一后 parent 内不可能残留可折叠
 /// `..` → 镜像 rel 恒无 `..` → 镜像恒在 info_root 内；归一后落点出
-/// 子树的路径不命中 → 透传真实路径。
+/// 子树的路径不命中 → 透传真实路径。BUG-20261202-029：三件套**文件名**
+/// 匹配与子树判定同一平台语义（Windows 大小写不敏感归一规范拼写，
+/// 其余平台精确）——NTFS 上 case 变体与规范拼写是同一物理文件。
 pub fn redirect_instruction_path(
     path: &Path,
     cfg: &KnowledgeConfig,
@@ -261,6 +282,9 @@ pub fn redirect_instruction_path(
         return path.to_path_buf();
     };
     let name = name.to_string_lossy().to_string();
+    // BUG-20261202-029：三件套名归一先于 pair 循环（Windows 与子树判定
+    // 同平台语义，见 [`instruction_file_canonical`]）。
+    let instruction_canonical = instruction_file_canonical(&name);
     let Some(parent) = path.parent() else {
         return path.to_path_buf();
     };
@@ -292,9 +316,11 @@ pub fn redirect_instruction_path(
         // 把该声明当「不存在」走删除臂，误删已有镜像文件；归一后声明
         // 路径即真实路径，快照/恢复/指纹全链对齐（OS 语义等价——纯词法
         // 折叠，镜像路径不含 symlink 间接）。
-        let mirror = Path::new(&pair.info_root).join(rel).join(&name);
+        let mirror = Path::new(&pair.info_root)
+            .join(rel)
+            .join(instruction_canonical.unwrap_or(name.as_str()));
         let mirror = normalize_lexical(mirror);
-        if is_instruction_file_name(&name) {
+        if instruction_canonical.is_some() {
             // 三件套：以知识库为主（2026-12-02 用户拍板）。
             return match flavor {
                 KnowledgeRedirectFlavor::Read => {
