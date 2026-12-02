@@ -132,7 +132,7 @@
     },
     {
       "ToolResult": {
-        "is_error": false,
+        "is_error": true,
         "result": "Tool error: boom",
         "tool_name": "calculator"
       }

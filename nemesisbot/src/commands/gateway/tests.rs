@@ -266,6 +266,8 @@ fn test_shutdown_flag_initially_false() {
     assert!(!is_shutdown_requested());
 }
 
+// BUG-20261202-041：被测函数 android 门控，测试须同门否则 android --all-targets E0425
+#[cfg(not(target_os = "android"))]
 #[test]
 fn test_trigger_global_shutdown() {
     SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
@@ -1325,6 +1327,8 @@ fn test_plugin_ui_library_exists_no_panic() {
     let _ = plugin_ui_library_exists();
 }
 
+// BUG-20261202-041：被测函数 android 门控，测试须同门
+#[cfg(not(target_os = "android"))]
 #[test]
 fn test_shutdown_flag_set_and_clear() {
     SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
@@ -1335,6 +1339,8 @@ fn test_shutdown_flag_set_and_clear() {
     assert!(!is_shutdown_requested());
 }
 
+// BUG-20261202-041：被测函数 android 门控，测试须同门
+#[cfg(not(target_os = "android"))]
 #[test]
 fn test_shutdown_flag_multiple_toggles() {
     for _ in 0..5 {

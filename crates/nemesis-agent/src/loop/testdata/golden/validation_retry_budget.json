@@ -146,7 +146,7 @@
     },
     {
       "ToolResult": {
-        "is_error": false,
+        "is_error": true,
         "result": "Tool error: Tool argument validation failed: missing required field 'path'. ",
         "tool_name": "strict_tool"
       }

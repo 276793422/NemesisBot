@@ -138,12 +138,18 @@ impl SkillTestRunner for BotSkillTestRunner {
         let mut tools: BTreeSet<String> = BTreeSet::new();
         let mut finals = Vec::new();
         let mut errors = Vec::new();
+        let mut tool_errors: BTreeSet<String> = BTreeSet::new();
         for ev in &events {
             match ev {
                 nemesis_agent::types::AgentEvent::ToolCall(calls) => {
                     for c in calls {
                         tools.insert(c.name.clone());
                     }
+                }
+                // BUG-20261202-040：工具级失败采集（is_error 旗标此前落
+                // `_` 弃置，C 线重放对工具失败类结构性恒绿）。
+                nemesis_agent::types::AgentEvent::ToolResult(r) if r.is_error => {
+                    tool_errors.insert(r.tool_name.clone());
                 }
                 nemesis_agent::types::AgentEvent::Done(final_text) => {
                     finals.push(final_text.clone());
@@ -183,6 +189,7 @@ impl SkillTestRunner for BotSkillTestRunner {
             tools_called: tools.into_iter().collect(),
             finals,
             errors,
+            tool_errors: tool_errors.into_iter().collect(),
             files,
         })
     }
@@ -332,12 +339,17 @@ async fn replay_once(home: &Path, case: &TestCase) -> Result<ExecutionTranscript
     let mut tools: BTreeSet<String> = BTreeSet::new();
     let mut finals = Vec::new();
     let mut errors = Vec::new();
+    let mut tool_errors: BTreeSet<String> = BTreeSet::new();
     for ev in &events {
         match ev {
             nemesis_agent::types::AgentEvent::ToolCall(calls) => {
                 for c in calls {
                     tools.insert(c.name.clone());
                 }
+            }
+            // BUG-20261202-040：同 run_case，工具级失败采集。
+            nemesis_agent::types::AgentEvent::ToolResult(r) if r.is_error => {
+                tool_errors.insert(r.tool_name.clone());
             }
             nemesis_agent::types::AgentEvent::Done(f) => finals.push(f.clone()),
             nemesis_agent::types::AgentEvent::Error(m) => errors.push(m.clone()),
@@ -370,6 +382,7 @@ async fn replay_once(home: &Path, case: &TestCase) -> Result<ExecutionTranscript
         tools_called: tools.into_iter().collect(),
         finals,
         errors,
+        tool_errors: tool_errors.into_iter().collect(),
         files,
     })
 }

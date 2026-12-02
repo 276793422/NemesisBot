@@ -12,7 +12,9 @@
 //! 本模块只承担纯文件面的提取/用例化/入库/确认/列举——CLI 与 WSAPI 同源。
 //!
 //! 重放语义：原任务重跑，执行零错误即过（`skill_tests::evaluate_case` 对
-//! transcript.errors 隐式判失败——无需显式断言）。
+//! transcript.errors 隐式判失败——无需显式断言）；提取时的失败工具由
+//! `replay_tool` 钉住，重放期间同工具再失败同判 FAIL（BUG-20261202-040：
+//! 工具失败类不走 AgentEvent::Error，此前零错误断言对其结构性无牙）。
 
 use std::path::{Path, PathBuf};
 
@@ -139,6 +141,9 @@ pub fn to_test_case(rec: &FailureRecord) -> TestCase {
             ..Default::default()
         },
         judge: None,
+        // BUG-20261202-040：钉住提取时的失败工具——重放期间同工具再失败
+        // 即判 FAIL（执行零错误隐式断言对工具失败类无牙的根修）。
+        replay_tool: Some(rec.tool.clone()),
     }
 }
 

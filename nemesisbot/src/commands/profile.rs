@@ -2,9 +2,10 @@
 //! `nemesis-forge::userprofile`）。
 //!
 //! `nemesisbot profile <action>`：list / enable / disable / veto / forget /
-//! pin。与 WSAPI `profile.*` 同源（nemesis-forge::userprofile::{store,
+//! pin / move。与 WSAPI `profile.*` 同源（nemesis-forge::userprofile::{store,
 //! surface}）——CLI 直读直写盘上真相；运行中 gateway 的 sweep 下轮 tick
-//! 感知。
+//! 感知。list/veto/forget/pin 支持 `--scope dialogue|project`（默认
+//! dialogue；BUG-20261202-039：move 把习惯搬进 project 后 CLI 必须可达）。
 
 use anyhow::Result;
 use clap::Subcommand;
@@ -16,7 +17,11 @@ use nemesis_forge::userprofile::{store, surface};
 #[derive(Debug, Subcommand)]
 pub enum ProfileAction {
     /// Show habit entries + switch state
-    List,
+    List {
+        /// Profile scope to show (dialogue|project)
+        #[arg(long, default_value = "dialogue", value_parser = ["dialogue", "project"])]
+        scope: String,
+    },
     /// Enable profiling (records the enabled_at anchor; forward-only)
     Enable,
     /// Disable profiling (existing entries kept, no further collection)
@@ -25,11 +30,17 @@ pub enum ProfileAction {
     Veto {
         /// Content substring to match
         content: String,
+        /// Profile scope to search (dialogue|project)
+        #[arg(long, default_value = "dialogue", value_parser = ["dialogue", "project"])]
+        scope: String,
     },
     /// Forget habits whose content contains the substring (removable)
     Forget {
         /// Content substring to match
         content: String,
+        /// Profile scope to search (dialogue|project)
+        #[arg(long, default_value = "dialogue", value_parser = ["dialogue", "project"])]
+        scope: String,
     },
     /// Pin / unpin habits whose content contains the substring
     Pin {
@@ -38,6 +49,9 @@ pub enum ProfileAction {
         /// Unpin instead of pin
         #[arg(long)]
         unpin: bool,
+        /// Profile scope to search (dialogue|project)
+        #[arg(long, default_value = "dialogue", value_parser = ["dialogue", "project"])]
+        scope: String,
     },
     /// Move a habit between dialogue/project profiles (batch 2, 2026-11-26)
     Move {
@@ -53,8 +67,11 @@ pub fn run(action: ProfileAction, local: bool) -> Result<()> {
     let home = common::resolve_home(local);
     let workspace = common::workspace_path(&home);
     match action {
-        ProfileAction::List => {
-            let profile = surface::list(&workspace, ProfileScope::Dialogue);
+        ProfileAction::List { scope } => {
+            // BUG-20261202-039：scope 参数化（move 可把习惯送进 project，CLI
+            // 硬编码 Dialogue 会对搬移后习惯全盲且谎报 no matching habit）。
+            let scope = parse_scope_wire(&scope).map_err(anyhow::Error::msg)?;
+            let profile = surface::list(&workspace, scope);
             let cfg = nemesis_config::load_config(&common::config_path(&home))
                 .ok()
                 .and_then(|cfg| cfg.user_profile);
@@ -104,9 +121,11 @@ pub fn run(action: ProfileAction, local: bool) -> Result<()> {
             set_config_enabled(&home, false)?;
             println!("✓ profile disabled (config user_profile.enabled=false)");
         }
-        ProfileAction::Veto { content } => {
+        ProfileAction::Veto { content, scope } => {
             // home = append_event 总闸（复查 2026-11-25 批 F3：学习关闭不落）。
-            let hit = surface::veto(&workspace, ProfileScope::Dialogue, home.to_str(), &content)
+            // BUG-20261202-039：scope 参数化，与 WSAPI scope_from 同语义。
+            let scope = parse_scope_wire(&scope).map_err(anyhow::Error::msg)?;
+            let hit = surface::veto(&workspace, scope, home.to_str(), &content)
                 .map_err(anyhow::Error::msg)?;
             println!(
                 "{}",
@@ -117,8 +136,9 @@ pub fn run(action: ProfileAction, local: bool) -> Result<()> {
                 }
             );
         }
-        ProfileAction::Forget { content } => {
-            let hit = surface::forget(&workspace, ProfileScope::Dialogue, home.to_str(), &content)
+        ProfileAction::Forget { content, scope } => {
+            let scope = parse_scope_wire(&scope).map_err(anyhow::Error::msg)?;
+            let hit = surface::forget(&workspace, scope, home.to_str(), &content)
                 .map_err(anyhow::Error::msg)?;
             println!(
                 "{}",
@@ -129,9 +149,14 @@ pub fn run(action: ProfileAction, local: bool) -> Result<()> {
                 }
             );
         }
-        ProfileAction::Pin { content, unpin } => {
-            let hit = surface::pin(&workspace, ProfileScope::Dialogue, &content, !unpin)
-                .map_err(anyhow::Error::msg)?;
+        ProfileAction::Pin {
+            content,
+            unpin,
+            scope,
+        } => {
+            let scope = parse_scope_wire(&scope).map_err(anyhow::Error::msg)?;
+            let hit =
+                surface::pin(&workspace, scope, &content, !unpin).map_err(anyhow::Error::msg)?;
             println!(
                 "{}",
                 if hit {

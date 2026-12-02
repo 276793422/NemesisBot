@@ -2107,6 +2107,7 @@ impl crate::skill_tests::SkillTestRunner for AlwaysPassRunner {
             tools_called: Vec::new(),
             finals: vec!["done".into()],
             errors: Vec::new(),
+            tool_errors: Vec::new(),
             files: Vec::new(),
         })
     }

@@ -103,6 +103,7 @@ fn confirm_writes_confirmed_before_pending_so_crash_never_loses_cases() {
         fixtures: vec![],
         expect: TestExpectations::default(),
         judge: None,
+        replay_tool: None,
     };
     let (target, n) = ingest(dir.path(), &[case], false).unwrap();
     assert_eq!(target, "pending");
@@ -207,4 +208,19 @@ fn to_test_case_uses_user_text_and_normalizes_name() {
         "{:?}",
         case2.turns
     );
+}
+
+// BUG-20261202-040：提取必须钉住失败工具（重放期间同工具再失败 = FAIL 的
+// 牙口来源；漏填 = 工具失败类结构性恒绿）。
+#[test]
+fn to_test_case_pins_replay_tool() {
+    let rec = FailureRecord {
+        session_key: "s1".to_string(),
+        tool: "read_file".to_string(),
+        user: "读配置".to_string(),
+        state: "error".to_string(),
+        ts_ms: 1,
+    };
+    let case = to_test_case(&rec);
+    assert_eq!(case.replay_tool.as_deref(), Some("read_file"));
 }

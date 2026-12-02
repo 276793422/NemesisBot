@@ -1208,7 +1208,10 @@ impl AgentLoop {
             let tool_result = ToolCallResult {
                 tool_name: tc.name.clone(),
                 result: result.clone(),
-                is_error: false,
+                // BUG-20261202-040：is_error 忠实化（此前恒 false 死字段，
+                // 事件消费者无法识别工具失败）——复用 observer/capture/
+                // turn_guard 共用的同刻度判定 helper。
+                is_error: !tool_success,
             };
             events.push(AgentEvent::ToolResult(tool_result));
 

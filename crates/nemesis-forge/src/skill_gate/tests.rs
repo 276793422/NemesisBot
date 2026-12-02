@@ -51,6 +51,7 @@ impl SkillTestRunner for ContentKeyedRunner {
             tools_called: Vec::new(),
             finals: vec![if pass { "ok".into() } else { "nope".into() }],
             errors: Vec::new(),
+            tool_errors: Vec::new(),
             files: Vec::new(),
         })
     }

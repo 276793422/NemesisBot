@@ -135,6 +135,11 @@ pub struct TestCase {
     pub expect: TestExpectations,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge: Option<TestJudge>,
+    /// C 线重放专用：提取自失败记录的工具名（在场 = evaluate_case 判
+    /// 重放期间该工具再失败即 FAIL；BUG-20261202-040）。A 线 skill tests
+    /// 恒 None——不改既有语义（可恢复工具错误允许被用例作者容忍）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_tool: Option<String>,
 }
 
 /// 一个 skill 的全部行为用例（frontmatter `tests` 段）。
@@ -157,6 +162,10 @@ pub struct ExecutionTranscript {
     /// 执行期错误（非断言失败；出现即本用例失败）。
     #[serde(default)]
     pub errors: Vec<String>,
+    /// 执行期失败工具名（去重；BUG-20261202-040：ToolResult is_error 旗标
+    /// 此前不采集，C 线重放对工具失败类结构性恒绿）。
+    #[serde(default)]
+    pub tool_errors: Vec<String>,
     /// 执行后 workspace 内存在的文件（相对路径，供 files_exist 判定）。
     #[serde(default)]
     pub files: Vec<String>,
@@ -353,6 +362,17 @@ pub fn evaluate_case(case: &TestCase, transcript: &ExecutionTranscript) -> CaseR
     // 执行期错误：出现即失败（断言无从谈起）。
     for e in &transcript.errors {
         failures.push(format!("execution error: {e}"));
+    }
+
+    // C 线重放牙口（BUG-20261202-040）：提取时记录的失败工具在重放期间
+    // 再次失败 = 原故障未消失，FAIL（此前 ToolResult.is_error 不进
+    // transcript，同一工具失败复现也报 passed——结构性恒绿）。
+    if let Some(tool) = &case.replay_tool
+        && transcript.tool_errors.iter().any(|e| e == tool)
+    {
+        failures.push(format!(
+            "replay: tool '{tool}' failed again during replay (original fault reproduced)"
+        ));
     }
 
     let joined = transcript.joined_text();

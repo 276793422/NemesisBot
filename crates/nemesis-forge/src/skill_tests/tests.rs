@@ -11,6 +11,7 @@ fn case_with(expect: TestExpectations) -> TestCase {
         fixtures: vec![],
         expect,
         judge: None,
+        replay_tool: None,
     }
 }
 
@@ -21,6 +22,7 @@ fn transcript_ok() -> ExecutionTranscript {
         tools_called: vec!["present_plan".into(), "read_file".into()],
         finals: vec!["这是重构计划，请确认".into()],
         errors: vec![],
+        tool_errors: vec![],
         files: vec!["plan/方案.md".into()],
     }
 }
@@ -229,6 +231,48 @@ fn evaluate_passes_when_all_assertions_hold() {
     let r = evaluate_case(&case, &transcript_ok());
     assert!(r.passed, "failures: {:?}", r.failures);
     assert!(r.failures.is_empty());
+}
+
+// BUG-20261202-040：C 线重放牙口——提取时的失败工具在重放期间再失败 = FAIL。
+#[test]
+fn evaluate_replay_tool_fails_again_when_pinned_tool_errors() {
+    let mut case = case_with(TestExpectations::default());
+    case.replay_tool = Some("read_file".into());
+    let transcript = ExecutionTranscript {
+        tool_errors: vec!["read_file".into()],
+        ..transcript_ok()
+    };
+    let r = evaluate_case(&case, &transcript);
+    assert!(!r.passed);
+    assert!(
+        r.failures
+            .iter()
+            .any(|f| f.contains("read_file") && f.contains("failed again")),
+        "{:?}",
+        r.failures
+    );
+}
+
+#[test]
+fn evaluate_replay_tool_passes_when_rerun_succeeds() {
+    // 重跑成功（失败类消失）= PASS：不误伤「已修复」的重放。
+    let mut case = case_with(TestExpectations::default());
+    case.replay_tool = Some("read_file".into());
+    let r = evaluate_case(&case, &transcript_ok());
+    assert!(r.passed, "failures: {:?}", r.failures);
+}
+
+#[test]
+fn evaluate_replay_tool_ignores_other_tool_errors() {
+    // 只钉提取时的失败工具：别的工具失败不计入该判（A 线容忍语义不变）。
+    let mut case = case_with(TestExpectations::default());
+    case.replay_tool = Some("read_file".into());
+    let transcript = ExecutionTranscript {
+        tool_errors: vec!["grep".into()],
+        ..transcript_ok()
+    };
+    let r = evaluate_case(&case, &transcript);
+    assert!(r.passed, "failures: {:?}", r.failures);
 }
 
 #[test]
