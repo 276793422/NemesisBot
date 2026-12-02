@@ -2135,18 +2135,26 @@ mod w1_http_add {
             .expect(1)
             .mount(&server)
             .await;
-        for method_marker in ["tools/list", "resources/list", "prompts/list"] {
+        // list 响应契约对齐（BUG-20261202-026）：分页读取器（缺陷19 同族
+        // 补漏）要求合规空清单键在场 `{"tools": []}`——result:{} 是
+        // protocol violation，discovery 响亮失败，mock 不能再喂空对象。
+        for (method_marker, items_key) in [
+            ("tools/list", "tools"),
+            ("resources/list", "resources"),
+            ("prompts/list", "prompts"),
+        ] {
             wiremock::Mock::given(wiremock::matchers::method("POST"))
                 .and(wiremock::matchers::body_string_contains(method_marker))
                 .and(wiremock::matchers::header(
                     "authorization",
                     "Bearer disc-tok",
                 ))
-                .respond_with(
-                    wiremock::ResponseTemplate::new(200).set_body_json(
-                        serde_json::json!({"jsonrpc": "2.0", "id": 0, "result": {}}),
-                    ),
-                )
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "jsonrpc": "2.0", "id": 0,
+                        "result": { items_key: [] }
+                    }),
+                ))
                 .mount(&server)
                 .await;
         }
