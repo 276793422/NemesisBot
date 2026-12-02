@@ -85,7 +85,13 @@ fn seed_source(dir: &Path) {
             "security": { "level": "off" },
             "model_list": [
                 { "model": "test/testai-1.1", "api_key": "REAL-KEY", "api_base": "http://127.0.0.1:9" }
-            ]
+            ],
+            "agents": { "defaults": { "max_tokens": 65536 } },
+            "channels": {
+                "slack": { "bot_token": "xoxb-REAL", "app_token": "xapp-REAL" },
+                "line": { "channel_secret": "CH-SECRET", "channel_access_token": "CH-ACCESS" },
+                "wecom": { "encoding_aes_key": "AES-KEY" }
+            }
         })
         .to_string(),
     )
@@ -175,8 +181,8 @@ async fn export_redact_masks_sensitive_keys() {
     .await;
     assert_eq!(out["redacted"], true);
     assert!(
-        out["redacted_count"].as_u64().unwrap() >= 2,
-        "api_key + token 两个敏感键: {}",
+        out["redacted_count"].as_u64().unwrap() >= 6,
+        "api_key + token + 4 复合形态凭据键: {}",
         out["redacted_count"]
     );
 
@@ -187,6 +193,18 @@ async fn export_redact_masks_sensitive_keys() {
         cfg["model_list"][0]["api_key"], "__REDACTED__",
         "redact 后包内不含真 key"
     );
+    // BUG-20261203-011 回归锁：复合形态凭据键（出厂模板 10 个表外键代表）
+    // 必须脱敏——精确匹配漏网形态
+    assert_eq!(cfg["channels"]["slack"]["bot_token"], "__REDACTED__");
+    assert_eq!(cfg["channels"]["slack"]["app_token"], "__REDACTED__");
+    assert_eq!(cfg["channels"]["line"]["channel_secret"], "__REDACTED__");
+    assert_eq!(
+        cfg["channels"]["line"]["channel_access_token"],
+        "__REDACTED__"
+    );
+    assert_eq!(cfg["channels"]["wecom"]["encoding_aes_key"], "__REDACTED__");
+    // 数字值键不脱敏（词表只动非空字符串值——max_tokens 零误伤）
+    assert_eq!(cfg["agents"]["defaults"]["max_tokens"], 65536);
     let cluster: serde_json::Value = serde_json::from_slice(&read_zip_entry(
         zip_path,
         "workspace/config/config.cluster.json",

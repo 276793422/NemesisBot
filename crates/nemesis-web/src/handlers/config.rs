@@ -266,17 +266,14 @@ pub(crate) fn update_json_file<T>(
 #[cfg(feature = "security")]
 const CONFIG_EXPORT_REDACTED_MARKER: &str = "__REDACTED__";
 
-/// redact 敏感键词表（键名小写精确匹配；非字符串值/空串不脱敏）。
+/// redact 敏感键词表（键名小写**子串**命中即脱敏；BUG-20261203-011：精确
+/// 匹配漏 bot_token/app_secret/channel_access_token 等复合形态——出厂模板
+/// 10 个通道凭据键全表外。语义对齐 api_handlers sanitize_map 同款子串
+/// 词表；失败方向 = 多脱敏（marker 回导还原，无损），优于漏脱敏。
+/// 非字符串值/空串不脱敏——max_tokens 等数字键零误伤）。
 #[cfg(feature = "security")]
-const CONFIG_EXPORT_SENSITIVE_KEYS: &[&str] = &[
-    "api_key",
-    "apikey",
-    "api-key",
-    "token",
-    "secret",
-    "password",
-    "auth_token",
-];
+const CONFIG_EXPORT_SENSITIVE_KEYS: &[&str] =
+    &["key", "token", "secret", "password", "auth", "credential"];
 
 /// 人格四件套（include_persona=true 缺省进包；用户自己写的人设文本，
 /// 无凭据概念，redact 不触碰）。
@@ -358,8 +355,11 @@ fn redact_json(v: &mut serde_json::Value) -> usize {
         serde_json::Value::Object(map) => {
             let mut n = 0;
             for (k, val) in map.iter_mut() {
+                let lower = k.to_lowercase();
                 if matches!(val, serde_json::Value::String(s) if !s.is_empty())
-                    && CONFIG_EXPORT_SENSITIVE_KEYS.contains(&k.to_lowercase().as_str())
+                    && CONFIG_EXPORT_SENSITIVE_KEYS
+                        .iter()
+                        .any(|w| lower.contains(w))
                 {
                     *val = serde_json::Value::String(CONFIG_EXPORT_REDACTED_MARKER.into());
                     n += 1;
