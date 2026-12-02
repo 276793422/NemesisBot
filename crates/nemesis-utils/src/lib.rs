@@ -107,6 +107,10 @@ pub mod string_utils;
 // bootstrap_driveby_allowed = 引导态判定 × origin/host 同源判定的策略
 // 单一真相源（nemesis-web 三升级面 + nemesis-channels websocket 四处共用）。
 pub mod ws_origin;
+// WS 首帧认证协议核心（S26 凭据迁出 URL）：wire 格式/时限/失败上限/解析/
+// 失败计数的单一真相源——五类 WS 升级面（nemesis-web 三 axum 面 + channels
+// websocket 通道）共用；各传输层自带读循环包装。
+pub mod ws_first_auth;
 // RFC 3339 时间戳跨偏移安全比较（BUG-20261123-016）：字典序只在同写者
 // 同偏移同精度下成立——本地 `+08:00` 形态写入 × 外部 `Z` 形态输入混用时
 // 时间窗过滤/最新值选取静默错序。forge monitor D1/D3 先例语义晋升共享：

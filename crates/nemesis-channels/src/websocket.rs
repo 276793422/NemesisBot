@@ -4,6 +4,12 @@
 //! Runs on a separate port (default 49001), supports single client connection,
 //! simple JSON protocol for message exchange.
 //!
+//! S26 首帧认证：升级后客户端必须先发 `{"type":"auth","token":"..."}` 文本
+//! 帧（协议核心单一真相源 `nemesis_utils::ws_first_auth`，与 nemesis-web
+//! 三条 axum 升级面同一 wire 协议），通过回 `{"type":"auth_ok"}` 后才进入
+//! 业务会话；引导态（空 token）任意/缺失 token 放行但仍须发 auth 帧。
+//! 凭据不进 URL query（不落代理/访问日志）。
+//!
 //! Mirrors Go's `module/channels/websocket_channel.go`.
 
 use async_trait::async_trait;
@@ -308,94 +314,46 @@ impl Channel for WebSocketChannel {
                             continue;
                         }
 
-                        // WebSocket upgrade (with optional path check and auth)
+                        // WebSocket upgrade（路径校验 + drive-by 闸；S26：token
+                        // 闸已下沉到升级后的首帧认证——凭据不进 URL query，
+                        // 不落代理/访问日志。原「空 token / 有 token」双分支
+                        // 在握手层已无差异（driveby_origin_allowed 内部按
+                        // 引导态/正式态自行裁决），合一。）
                         // 升级等待必须有界——TCP 连上不发
                         // HTTP 升级请求的静默连接（本地扫描/挂死客户端）旧实现
                         // 会永久冻结 accept 循环，通道对一切后续客户端失联。
                         // 10s 上限按 per-connection 淘汰（与 oauth 回调连接
                         // 同款处理；残余退化窗口≤10s/静默连接）。
-                        let ws_stream = if config.auth_token.is_empty() {
-                            let ws_path = config.path.clone();
-                            // 空串克隆零成本；避免 move 闭包整吃 config。
-                            let boot_token = config.auth_token.clone();
-                            tokio::time::timeout(
-                                WS_UPGRADE_TIMEOUT,
-                                tokio_tungstenite::accept_hdr_async(stream, move |req: &Request, response: Response| {
-                                    // Path validation
-                                    if !ws_path.is_empty() && req.uri().path() != ws_path {
-                                        warn!(path = %req.uri().path(), expected = %ws_path, "[WebSocketChannel] rejected: wrong path");
-                                        return Err(http::Response::builder()
-                                            .status(404)
-                                            .body(Some("Not Found".to_string()))
-                                            .unwrap());
-                                    }
-                                    // drive-by 闸（BUG-20261130-093）：引导态（空 token）下
-                                    // Origin×Host 同源校验——空 token 本通道无 token 闸，
-                                    // 本闸是浏览器 drive-by 的唯一防线。
-                                    if !driveby_origin_allowed(&boot_token, req) {
-                                        warn!("[WebSocketChannel] drive-by handshake rejected: bootstrap credential + cross-origin browser upgrade");
-                                        return Err(http::Response::builder()
-                                            .status(403)
-                                            .body(Some("Forbidden".to_string()))
-                                            .unwrap());
-                                    }
-                                    Ok(response)
-                                }),
-                            )
-                            .await
-                        } else {
-                            let token = config.auth_token.clone();
-                            let auth_ws_path = config.path.clone();
-                            tokio::time::timeout(
-                                WS_UPGRADE_TIMEOUT,
-                                tokio_tungstenite::accept_hdr_async(stream, move |req: &Request, response: Response| {
-                                    // Path validation
-                                    if !auth_ws_path.is_empty() && req.uri().path() != auth_ws_path {
-                                        warn!(path = %req.uri().path(), expected = %auth_ws_path, "[WebSocketChannel] rejected: wrong path");
-                                        return Err(http::Response::builder()
-                                            .status(404)
-                                            .body(Some("Not Found".to_string()))
-                                            .unwrap());
-                                    }
-                                    // Token validation（裸 `==` 短路
-                                    // 比较换恒时比较—— 同族横扫缺口，
-                                    // 355 只覆盖了 nemesis-web 三处 WS 升级面。语义等价
-                                    // 论证：此臂 auth_token 非空（else 分支），verify_token
-                                    // 对非空 expected 严格 ≡ `==`；空 token 走无闸分支）。
-                                    let query = req.uri().query().unwrap_or("");
-                                    let mut valid = false;
-                                    for pair in query.split('&') {
-                                        if let Some((key, value)) = pair.split_once('=')
-                                            && key == "token"
-                                            && nemesis_utils::verify::verify_token(value, &token)
-                                        {
-                                            valid = true;
-                                            break;
-                                        }
-                                    }
-                                    if !valid {
-                                        warn!("[WebSocketChannel] auth failed: invalid or missing token");
-                                        return Err(http::Response::builder()
-                                            .status(401)
-                                            .body(Some("Unauthorized".to_string()))
-                                            .unwrap());
-                                    }
-                                    // drive-by 闸（BUG-20261130-093）：引导态（值恰为已知
-                                    // 常量）下 Origin×Host 同源校验；正式凭据态恒放行。
-                                    if !driveby_origin_allowed(&token, req) {
-                                        warn!("[WebSocketChannel] drive-by handshake rejected: bootstrap credential + cross-origin browser upgrade");
-                                        return Err(http::Response::builder()
-                                            .status(403)
-                                            .body(Some("Forbidden".to_string()))
-                                            .unwrap());
-                                    }
-                                    Ok(response)
-                                }),
-                            )
-                            .await
-                        };
+                        let ws_path = config.path.clone();
+                        let boot_token = config.auth_token.clone();
+                        let ws_stream = tokio::time::timeout(
+                            WS_UPGRADE_TIMEOUT,
+                            tokio_tungstenite::accept_hdr_async(stream, move |req: &Request, response: Response| {
+                                // Path validation
+                                if !ws_path.is_empty() && req.uri().path() != ws_path {
+                                    warn!(path = %req.uri().path(), expected = %ws_path, "[WebSocketChannel] rejected: wrong path");
+                                    return Err(http::Response::builder()
+                                        .status(404)
+                                        .body(Some("Not Found".to_string()))
+                                        .unwrap());
+                                }
+                                // drive-by 闸（BUG-20261130-093）：引导凭据态下
+                                // Origin×Host 同源校验——引导态本通道无凭据闸，
+                                // 本闸是浏览器 drive-by 的唯一防线；正式凭据态
+                                // 恒放行（token 即访问控制）。
+                                if !driveby_origin_allowed(&boot_token, req) {
+                                    warn!("[WebSocketChannel] drive-by handshake rejected: bootstrap credential + cross-origin browser upgrade");
+                                    return Err(http::Response::builder()
+                                        .status(403)
+                                        .body(Some("Forbidden".to_string()))
+                                        .unwrap());
+                                }
+                                Ok(response)
+                            }),
+                        )
+                        .await;
 
-                        let ws_stream = match ws_stream {
+                        let mut ws_stream = match ws_stream {
                             Ok(Ok(s)) => s,
                             Ok(Err(e)) => {
                                 warn!(addr = %remote_addr, error = %e, "[WebSocketChannel] upgrade failed");
@@ -407,159 +365,183 @@ impl Channel for WebSocketChannel {
                             }
                         };
 
-                        let (sink, stream) = ws_stream.split();
+                        // 认证 + 业务装配整体 per-connection spawn（code-review
+                        // finding：首帧 auth 曾内联在 accept 循环——慢速客户端
+                        // 连上后不发 auth 帧会卡住循环至多 AUTH_TIMEOUT_SECS，
+                        // 期间一切新连接串行排队，单连接即可低成本拒绝服务）。
+                        // spawn 后 accept 立即回到 accept()；auth 失败/超时的
+                        // 连接自生自灭，不碰槽位。
+                        let conn_auth_token = config.auth_token.clone();
+                        let conn_bus = bus_sender.clone();
+                        let conn_active = Arc::clone(&active_conn);
+                        let conn_reader_tasks = Arc::clone(&reader_tasks);
+                        let conn_base_name = base_name.clone();
+                        let conn_base = Arc::clone(&base_for_reader);
+                        let conn_addr = remote_addr;
+                        tokio::spawn(async move {
+                            // S26 首帧认证（协议核心单一真相源
+                            // nemesis_utils::ws_first_auth，与 nemesis-web 三条
+                            // axum 升级面同一 wire 协议）：`{"type":"auth",...}`
+                            // 通过才进入业务会话装配（reader/writer + latest-wins
+                            // 接管）——未认证连接到不了槽位，更谈不上驱逐旧连接。
+                            if !first_frame_auth(&mut ws_stream, &conn_auth_token).await {
+                                return;
+                            }
 
-                        // Create send-queue
-                        let (send_tx, mut send_rx) =
-                            tokio::sync::mpsc::unbounded_channel::<String>();
-                        let client_id = generate_client_id();
+                            let (sink, stream) = ws_stream.split();
 
-                        // Spawn reader task（先于 writer：其句柄要交给 writer
-                        // 的死亡联动与槽位存管）
-                        let read_active_conn = Arc::clone(&active_conn);
-                        let read_bus = bus_sender.clone();
-                        let read_send_tx = send_tx.clone();
-                        let read_client_id = client_id.clone();
-                        let read_base_name = base_name.clone();
-                        let read_base = Arc::clone(&base_for_reader);
+                            // Create send-queue
+                            let (send_tx, mut send_rx) =
+                                tokio::sync::mpsc::unbounded_channel::<String>();
+                            let client_id = generate_client_id();
 
-                        let read_task = tokio::spawn(async move {
-                            let mut stream = stream;
-                            while let Some(msg_result) = stream.next().await {
-                                match msg_result {
-                                    Ok(Message::Text(text)) => {
-                                        let sync_content = handle_text_message(
-                                            &text,
-                                            &read_client_id,
-                                            &read_bus,
-                                            &read_send_tx,
-                                            &read_base_name,
-                                        );
-                                        // Matches Go's HandleMessage() which calls record_received()
-                                        if sync_content.is_some() {
-                                            read_base.record_received();
+                            // Spawn reader task（先于 writer：其句柄要交给 writer
+                            // 的死亡联动与槽位存管）
+                            let read_active_conn = Arc::clone(&conn_active);
+                            let read_bus = conn_bus.clone();
+                            let read_send_tx = send_tx.clone();
+                            let read_client_id = client_id.clone();
+                            let read_base_name = conn_base_name.clone();
+                            let read_base = Arc::clone(&conn_base);
+
+                            let read_task = tokio::spawn(async move {
+                                let mut stream = stream;
+                                while let Some(msg_result) = stream.next().await {
+                                    match msg_result {
+                                        Ok(Message::Text(text)) => {
+                                            let sync_content = handle_text_message(
+                                                &text,
+                                                &read_client_id,
+                                                &read_bus,
+                                                &read_send_tx,
+                                                &read_base_name,
+                                            );
+                                            // Matches Go's HandleMessage() which calls record_received()
+                                            if sync_content.is_some() {
+                                                read_base.record_received();
+                                            }
+                                            // Inbound sync: mirror to other channels (matches Go's SyncToTargets in handleConnection)
+                                            if let Some(content) = sync_content {
+                                                read_base.sync_to_targets(&content).await;
+                                            }
                                         }
-                                        // Inbound sync: mirror to other channels (matches Go's SyncToTargets in handleConnection)
-                                        if let Some(content) = sync_content {
-                                            read_base.sync_to_targets(&content).await;
+                                        Ok(Message::Close(_)) => {
+                                            info!(client_id = %read_client_id, "[WebSocketChannel] close frame received");
+                                            break;
+                                        }
+                                        Ok(Message::Binary(_)) => {
+                                            warn!(client_id = %read_client_id, "[WebSocketChannel] received binary message, ignoring");
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => {
+                                            debug!(client_id = %read_client_id, error = %e, "[WebSocketChannel] read error");
+                                            break;
                                         }
                                     }
-                                    Ok(Message::Close(_)) => {
-                                        info!(client_id = %read_client_id, "[WebSocketChannel] close frame received");
-                                        break;
-                                    }
-                                    Ok(Message::Binary(_)) => {
-                                        warn!(client_id = %read_client_id, "[WebSocketChannel] received binary message, ignoring");
-                                    }
-                                    Ok(_) => {}
-                                    Err(e) => {
-                                        debug!(client_id = %read_client_id, error = %e, "[WebSocketChannel] read error");
-                                        break;
+                                }
+
+                                // Cleanup: clear active connection (matches Go's defer cleanup)
+                                {
+                                    let mut guard = read_active_conn.lock();
+                                    if let Some(ref conn) = *guard
+                                        && conn.client_id == read_client_id
+                                    {
+                                        *guard = None;
                                     }
                                 }
-                            }
-
-                            // Cleanup: clear active connection (matches Go's defer cleanup)
-                            {
-                                let mut guard = read_active_conn.lock();
-                                if let Some(ref conn) = *guard
-                                    && conn.client_id == read_client_id
-                                {
-                                    *guard = None;
-                                }
-                            }
-                            info!(client_id = %read_client_id, "[WebSocketChannel] client disconnected");
-                        });
-
-                        // Spawn writer task
-                        // BUG-20261120-036：写死亡联动清理——writer 因写超时/写
-                        // 失败退出（对端读停/半开连接，BUG-20261115-016 有界写
-                        // 的 break 臂）时，旧形态只结束 writer 自身：reader 仍
-                        // 挂在 stream.next() 上继续处理僵尸入站，active_conn 槽
-                        // 被死连接占用到对端 TCP 真正断开为止（笔记本休眠等场
-                        // 景可达小时级），期间出站全部诚实报错、通道不可用。
-                        // 现在 death 臂 abort reader + client_id 守卫清槽（与
-                        // reader 正常退出清理同款守卫，连接交错下不误清新槽）。
-                        let write_active_conn = Arc::clone(&active_conn);
-                        let writer_client_id = client_id.clone();
-                        let reader_abort = read_task.abort_handle();
-                        let write_task = tokio::spawn(async move {
-                            let mut sink = sink;
-                            let mut write_died = false;
-                            while let Some(data) = send_rx.recv().await {
-                                // BUG-20261115-016：有界写，超时与发送失败同走 break
-                                if tokio::time::timeout(
-                                    std::time::Duration::from_secs(WS_WRITE_TIMEOUT_SECS),
-                                    sink.send(Message::Text(data.into())),
-                                )
-                                .await
-                                .is_err()
-                                {
-                                    write_died = true;
-                                    break;
-                                }
-                            }
-                            if write_died {
-                                reader_abort.abort();
-                                let mut guard = write_active_conn.lock();
-                                if let Some(ref conn) = *guard
-                                    && conn.client_id == writer_client_id
-                                {
-                                    *guard = None;
-                                }
-                            }
-                            // close 也有界（同一挂死连接上 close 同样可永远 pending）
-                            let _ = tokio::time::timeout(
-                                std::time::Duration::from_secs(WS_WRITE_TIMEOUT_SECS),
-                                sink.close(),
-                            )
-                            .await;
-                        });
-
-                        // Store active connection（同一临界区内 latest-wins 驱逐）
-                        // BUG-20261120-036：旧形态「已占用即拒绝新连接」在完全
-                        // 静默的半开客户端（休眠/崩溃无 RST，双向零流量）下形成
-                        // 僵尸槽——新旧连接都无流量触发清理，槽被永久占住，恢复
-                        // 只能重启 gateway。改为 latest-wins 驱逐：新连接换槽时
-                        // abort 旧连接 reader/writer（对已结束任务是无害 no-op），
-                        // 旧 client_id 的迟到出站走既有死目标软失败。驱逐只发生
-                        // 在升级+鉴权+准入闸全过之后，扫描器/未授权连接进不到这
-                        // 一步（无 auth 部署的「任意客户端换槽」是该形态下的语义
-                        // 选择：可自愈恢复优先于对静默旧连接的保留）。
-                        {
-                            let mut guard = active_conn.lock();
-                            if let Some(old) = guard.as_ref() {
-                                for h in &old.tasks {
-                                    h.abort();
-                                }
-                                warn!(
-                                    old_client_id = %old.client_id,
-                                    new_client_id = %client_id,
-                                    "[WebSocketChannel] evicting previous connection (latest-wins: previous client dead or silent)"
-                                );
-                            }
-                            *guard = Some(ActiveConnection {
-                                send_tx: send_tx.clone(),
-                                client_id: client_id.clone(),
-                                tasks: [read_task.abort_handle(), write_task.abort_handle()],
+                                info!(client_id = %read_client_id, "[WebSocketChannel] client disconnected");
                             });
-                        }
 
-                        info!(client_id = %client_id, addr = %remote_addr, "[WebSocketChannel] client connected");
+                            // Spawn writer task
+                            // BUG-20261120-036：写死亡联动清理——writer 因写超时/写
+                            // 失败退出（对端读停/半开连接，BUG-20261115-016 有界写
+                            // 的 break 臂）时，旧形态只结束 writer 自身：reader 仍
+                            // 挂在 stream.next() 上继续处理僵尸入站，active_conn 槽
+                            // 被死连接占用到对端 TCP 真正断开为止（笔记本休眠等场
+                            // 景可达小时级），期间出站全部诚实报错、通道不可用。
+                            // 现在 death 臂 abort reader + client_id 守卫清槽（与
+                            // reader 正常退出清理同款守卫，连接交错下不误清新槽）。
+                            let write_active_conn = Arc::clone(&conn_active);
+                            let writer_client_id = client_id.clone();
+                            let reader_abort = read_task.abort_handle();
+                            let write_task = tokio::spawn(async move {
+                                let mut sink = sink;
+                                let mut write_died = false;
+                                while let Some(data) = send_rx.recv().await {
+                                    // BUG-20261115-016：有界写，超时与发送失败同走 break
+                                    if tokio::time::timeout(
+                                        std::time::Duration::from_secs(WS_WRITE_TIMEOUT_SECS),
+                                        sink.send(Message::Text(data.into())),
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        write_died = true;
+                                        break;
+                                    }
+                                }
+                                if write_died {
+                                    reader_abort.abort();
+                                    let mut guard = write_active_conn.lock();
+                                    if let Some(ref conn) = *guard
+                                        && conn.client_id == writer_client_id
+                                    {
+                                        *guard = None;
+                                    }
+                                }
+                                // close 也有界（同一挂死连接上 close 同样可永远 pending）
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(WS_WRITE_TIMEOUT_SECS),
+                                    sink.close(),
+                                )
+                                .await;
+                            });
 
-                        // Send welcome message
-                        let welcome = ServerMessage::message(
-                            "system",
-                            format!(
-                                "Connected to NemesisBot WebSocket channel. Client ID: {client_id}"
-                            ),
-                        );
-                        if let Ok(json) = serde_json::to_string(&welcome) {
-                            let _ = send_tx.send(json);
-                        }
+                            // Store active connection（同一临界区内 latest-wins 驱逐）
+                            // BUG-20261120-036：旧形态「已占用即拒绝新连接」在完全
+                            // 静默的半开客户端（休眠/崩溃无 RST，双向零流量）下形成
+                            // 僵尸槽——新旧连接都无流量触发清理，槽被永久占住，恢复
+                            // 只能重启 gateway。改为 latest-wins 驱逐：新连接换槽时
+                            // abort 旧连接 reader/writer（对已结束任务是无害 no-op），
+                            // 旧 client_id 的迟到出站走既有死目标软失败。驱逐只发生
+                            // 在升级+鉴权+准入闸全过之后，扫描器/未授权连接进不到这
+                            // 一步（无 auth 部署的「任意客户端换槽」是该形态下的语义
+                            // 选择：可自愈恢复优先于对静默旧连接的保留）。
+                            {
+                                let mut guard = conn_active.lock();
+                                if let Some(old) = guard.as_ref() {
+                                    for h in &old.tasks {
+                                        h.abort();
+                                    }
+                                    warn!(
+                                        old_client_id = %old.client_id,
+                                        new_client_id = %client_id,
+                                        "[WebSocketChannel] evicting previous connection (latest-wins: previous client dead or silent)"
+                                    );
+                                }
+                                *guard = Some(ActiveConnection {
+                                    send_tx: send_tx.clone(),
+                                    client_id: client_id.clone(),
+                                    tasks: [read_task.abort_handle(), write_task.abort_handle()],
+                                });
+                            }
 
-                        // Track reader task for clean shutdown
-                        reader_tasks.lock().push(read_task);
+                            info!(client_id = %client_id, addr = %conn_addr, "[WebSocketChannel] client connected");
+
+                            // Send welcome message
+                            let welcome = ServerMessage::message(
+                                "system",
+                                format!(
+                                    "Connected to NemesisBot WebSocket channel. Client ID: {client_id}"
+                                ),
+                            );
+                            if let Ok(json) = serde_json::to_string(&welcome) {
+                                let _ = send_tx.send(json);
+                            }
+
+                            // Track reader task for clean shutdown
+                            conn_reader_tasks.lock().push(read_task);
+                        });
                     }
                     Err(e) => {
                         warn!(error = %e, "[WebSocketChannel] accept error");
@@ -693,6 +675,94 @@ impl Channel for WebSocketChannel {
 
     fn remove_sync_target(&self, name: &str) {
         self.base.remove_sync_target(name);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// First-frame authentication (S26)
+// ---------------------------------------------------------------------------
+
+/// 首帧认证读循环（tokio-tungstenite 形态；协议核心单一真相源
+/// [`nemesis_utils::ws_first_auth`]——wire 格式/时限/失败上限与
+/// nemesis-web 三条 axum 升级面同源）。
+///
+/// 升级完成后、业务会话装配（reader/writer + latest-wins 接管）前运行：
+/// [`nemesis_utils::ws_first_auth::AUTH_TIMEOUT_SECS`] 墙钟内读帧，合法
+/// auth 帧且 token 校验通过 → 回 auth_ok、`true`；解析失败或凭据不符 →
+/// 回 auth_err 并计数，[`nemesis_utils::ws_first_auth::AUTH_MAX_FAILURES`]
+/// 次耗尽 → 回 auth_err + Close、`false`；超时/对端断开/读错误 → `false`。
+///
+/// 引导态（通道 token 为空）任意/缺失 token 放行——客户端仍必须发 auth
+/// 帧（五升级面同一 wire 协议，客户端行为跨端点一致）；auth 前收到
+/// Binary/非 auth 文本帧按失败计数（不给「先业务帧试探再补 auth」的
+/// 探测留面）。恒时比较单一真相源 [`nemesis_utils::verify::verify_token`]。
+async fn first_frame_auth(
+    socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    auth_token: &str,
+) -> bool {
+    use nemesis_utils::ws_first_auth::{
+        AUTH_ERR_TEXT, AUTH_OK_TEXT, AUTH_TIMEOUT_SECS, AuthGate, AuthVerdict, parse_auth_frame,
+    };
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(AUTH_TIMEOUT_SECS);
+    let mut gate = AuthGate::new();
+    loop {
+        let msg = match tokio::time::timeout_at(deadline, socket.next()).await {
+            Err(_) => {
+                warn!(
+                    "[WebSocketChannel] first-frame auth timeout ({AUTH_TIMEOUT_SECS}s) — disconnecting"
+                );
+                return false;
+            }
+            // 客户端先断 / 读错误：无认证可谈。
+            Ok(None) => return false,
+            Ok(Some(Err(e))) => {
+                debug!(error = %e, "[WebSocketChannel] socket error during auth");
+                return false;
+            }
+            Ok(Some(Ok(Message::Text(text)))) => text,
+            // tungstenite 读到 Ping 自动排队 Pong（后续读写冲出）；auth 前
+            // Ping/Pong 忽略不计失败。
+            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
+            // 对端在认证前主动 Close：连接已了，不计失败不回帧。
+            Ok(Some(Ok(Message::Close(_)))) => return false,
+            // auth 前 Binary / 其他帧：按失败计数。
+            Ok(Some(Ok(other))) => {
+                warn!(frame = ?other, "[WebSocketChannel] non-text frame before auth");
+                let _ = socket.send(Message::Text(AUTH_ERR_TEXT.into())).await;
+                if matches!(gate.offer(false), AuthVerdict::Rejected) {
+                    let _ = socket.close(None).await;
+                    return false;
+                }
+                continue;
+            }
+        };
+
+        let accepted = match parse_auth_frame(&msg) {
+            Some(frame) => {
+                // 引导态（token 空）恒过；正式态恒时比较。
+                if auth_token.is_empty() {
+                    true
+                } else {
+                    let supplied = frame.token.as_deref().unwrap_or_default();
+                    nemesis_utils::verify::verify_token(supplied, auth_token)
+                }
+            }
+            // 非 auth 帧（业务帧抢先 / 垃圾输入）。
+            None => false,
+        };
+        if accepted {
+            let _ = socket.send(Message::Text(AUTH_OK_TEXT.into())).await;
+            info!("[WebSocketChannel] first-frame auth accepted");
+            return true;
+        }
+        // 失败计数 +1；耗尽即断开。
+        let _ = socket.send(Message::Text(AUTH_ERR_TEXT.into())).await;
+        if matches!(gate.offer(false), AuthVerdict::Rejected) {
+            warn!("[WebSocketChannel] auth failures exhausted — disconnecting");
+            let _ = socket.close(None).await;
+            return false;
+        }
     }
 }
 

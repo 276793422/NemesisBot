@@ -177,17 +177,44 @@ impl WebSocketClient {
         external_rx: &mut mpsc::UnboundedReceiver<String>,
     ) -> Result<()> {
         println!("🔄 Connecting...");
-        let url = if self.config.server.token.is_empty() {
-            self.config.server.url.clone()
-        } else {
-            format!(
-                "{}?token={}",
-                self.config.server.url, self.config.server.token
-            )
-        };
+        // S26 首帧认证：URL 恒净（query token 载体已退役），连接后先发
+        // auth 文本帧，等服务端 auth_ok 才进收发主循环（auth_err / 断开 /
+        // 超时均报错）。空 token 发裸 {"type":"auth"}（引导态形态）。
+        let url = self.config.server.url.clone();
 
-        let (ws_stream, _) = connect_async(&url).await.context("Failed to connect")?;
-        println!("{}", "✅ Connected!".green());
+        let (mut ws_stream, _) = connect_async(&url).await.context("Failed to connect")?;
+        let auth_frame = if self.config.server.token.is_empty() {
+            serde_json::json!({ "type": "auth" })
+        } else {
+            serde_json::json!({ "type": "auth", "token": self.config.server.token })
+        };
+        ws_stream
+            .send(Message::Text(auth_frame.to_string().into()))
+            .await
+            .context("Failed to send auth frame")?;
+        let auth_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let next = tokio::time::timeout_at(auth_deadline, ws_stream.next())
+                .await
+                .context("Auth handshake timed out after 10s")?;
+            match next {
+                Some(Ok(Message::Text(text))) => {
+                    let v: serde_json::Value = serde_json::from_str(&text)
+                        .with_context(|| format!("auth reply not JSON: {}", text))?;
+                    match v.get("type").and_then(|t| t.as_str()) {
+                        Some("auth_ok") => break,
+                        Some("auth_err") => {
+                            anyhow::bail!("authentication rejected: {}", text)
+                        }
+                        _ => continue, // 认证窗口抢跑的其它帧：跳过
+                    }
+                }
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => anyhow::bail!("WS error while awaiting auth_ok: {}", e),
+                None => anyhow::bail!("connection closed during auth handshake"),
+            }
+        }
+        println!("{}", "✅ Connected (authenticated)!".green());
 
         let (mut ws_sender, mut ws_receiver) = ws_stream.split();
         self.stats.connected_at.store(

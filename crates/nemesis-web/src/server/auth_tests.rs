@@ -2,11 +2,12 @@
 //!
 //! 覆盖三块：
 //! 1. `auth_exempt_path` 豁免清单真值表（含近邻前缀不误豁免）；
-//! 2. `extract_request_token` 三载体（头 → 查询参数 → Bearer）与空值跳过；
+//! 2. `extract_request_token` 两载体（X-Auth-Token 头 → Bearer；S26 起
+//!    `?token=` 查询参数载体整体移除——凭据不进 URL）；
 //! 3. `build_router` + `tower::ServiceExt::oneshot` 端到端：非空 token 下
-//!    `/api/status` 无/错 token 401、三载体正确 token 200、豁免路径不过闸、
-//!    `workflow_chat=` 只豁免 WS 路径（其余路径照常 401）、空 expected token
-//!    恒放行（默认部署零影响）。
+//!    `/api/status` 无/错 token 401、两载体正确 token 200、豁免路径不过闸、
+//!    三条 WS 升级路径按路径豁免（首帧认证自治；普通 GET 到 WS 路径仍过
+//!    auth 闸后被提取器 400 拒）、空 expected token 恒放行（默认部署零影响）。
 
 use super::*;
 
@@ -85,7 +86,7 @@ fn test_auth_exempt_path_near_miss_prefixes_not_exempt() {
 }
 
 // ============================================================
-// extract_request_token 三载体
+// extract_request_token 两载体（S26：query 载体已移除）
 // ============================================================
 
 fn req_with(uri: &str, headers: &[(&str, &str)]) -> axum::extract::Request {
@@ -99,7 +100,7 @@ fn req_with(uri: &str, headers: &[(&str, &str)]) -> axum::extract::Request {
 #[test]
 fn test_extract_request_token_header_first() {
     let req = req_with(
-        "/api/status?token=from-query",
+        "/api/status",
         &[
             ("x-auth-token", "from-header"),
             ("authorization", "Bearer from-bearer"),
@@ -113,9 +114,15 @@ fn test_extract_request_token_header_first() {
 }
 
 #[test]
-fn test_extract_request_token_query_fallback() {
+fn test_extract_request_token_query_ignored() {
+    // S26：查询参数载体整体移除——URL 里带 token 一律不认（凭据不进
+    // URL：代理/访问日志泄漏面）。紧邻旧回退臂的真值翻转回归锁。
     let req = req_with("/api/status?token=from-query", &[]);
-    assert_eq!(extract_request_token(&req).as_deref(), Some("from-query"));
+    assert_eq!(
+        extract_request_token(&req),
+        None,
+        "query token 不再被提取（视同缺 token → 401）"
+    );
 }
 
 #[test]
@@ -126,7 +133,8 @@ fn test_extract_request_token_bearer_fallback() {
 
 #[test]
 fn test_extract_request_token_empty_query_skipped() {
-    // 空 token 查询参数视同缺省——继续找 Bearer，找不到则 None
+    // 空 token 查询参数（同一切 query 形态）不再有载体语义——直接看头，
+    // 找不到则 None。
     let req = req_with(
         "/api/status?token=",
         &[("authorization", "Bearer from-bearer")],
@@ -183,10 +191,6 @@ async fn test_auth_missing_token_rejected_401() {
 async fn test_auth_wrong_token_rejected_401() {
     for (label, resp) in [
         (
-            "查询参数错 token",
-            router_oneshot("/api/status?token=wrong", None, None).await,
-        ),
-        (
             "头错 token",
             router_oneshot("/api/status", Some("wrong"), None).await,
         ),
@@ -200,15 +204,29 @@ async fn test_auth_wrong_token_rejected_401() {
 }
 
 #[tokio::test]
-async fn test_auth_valid_token_three_carriers_pass() {
+async fn test_auth_query_token_no_longer_accepted() {
+    // S26 回归锁：query token 无论对错都不再被接受——`?token=` 形态
+    // 视同缺 token（401），正确值也不再放行。
+    for (label, resp) in [
+        (
+            "query 错 token",
+            router_oneshot("/api/status?token=wrong", None, None).await,
+        ),
+        (
+            "query 正确 token",
+            router_oneshot("/api/status?token=sekret", None, None).await,
+        ),
+    ] {
+        assert_eq!(resp.status(), 401, "{label} 必须 401（query 载体已移除）");
+    }
+}
+
+#[tokio::test]
+async fn test_auth_valid_token_two_carriers_pass() {
     for (label, resp) in [
         (
             "头 token",
             router_oneshot("/api/status", Some("sekret"), None).await,
-        ),
-        (
-            "查询参数 token",
-            router_oneshot("/api/status?token=sekret", None, None).await,
         ),
         (
             "Bearer token",
@@ -238,18 +256,19 @@ async fn test_auth_share_endpoint_passes_auth_layer() {
 
 #[tokio::test]
 async fn test_auth_workflow_chat_query_does_not_bypass_other_paths() {
-    // workflow_chat= 豁免只对 WS 路径成立（复核 2026-09-22 收敛）——其余
-    // 路径拼上该查询键**不得**绕过 auth 闸（否则任何端点皆可旁路）。
+    // 任何查询键（含旧 workflow_chat=）都不影响 REST 面鉴权——S26 后
+    // middleware 只按路径豁免 WS 升级面，查询参数零豁免语义（否则任何
+    // 端点皆可旁路）。
     let resp = router_oneshot("/api/status?workflow_chat=1", None, None).await;
     assert_eq!(resp.status(), 401);
 }
 
 #[tokio::test]
-async fn test_auth_workflow_chat_upgrade_on_ws_path_bypasses() {
-    // WS 路径本身：workflow-chat 升级（?workflow_chat=&pwd=）不带 dashboard
-    // token，靠 handler 内 per-workflow 密码闸——middleware 放行。普通 GET
-    // （无 Upgrade 头）会被 WebSocketUpgrade 提取器 400 拒掉，但那已说明
-    // 过了 auth 闸（否则是 401）。
+async fn test_auth_ws_upgrade_path_exempt_by_path() {
+    // WS 升级路径按**路径**豁免（S26：workflow_chat query 特判退役，
+    // /ws、/ws/pty、/ws/vm-display 三条升级面统一首帧认证自治）——
+    // middleware 放行。普通 GET（无 Upgrade 头）会被 WebSocketUpgrade
+    // 提取器 400 拒掉，但那已说明过了 auth 闸（否则是 401）。
     let resp = router_oneshot("/ws?workflow_chat=0&pwd=x", None, None).await;
     assert_eq!(resp.status(), 400);
 }

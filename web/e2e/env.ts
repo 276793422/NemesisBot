@@ -61,7 +61,9 @@ export const EVIDENCE_LOG = path.join(NEMESISBOT_DIR, 'mock-evidence.log')
 export const EVIDENCE_LAST_REQUEST = path.join(NEMESISBOT_DIR, 'mock-evidence.last-request.json')
 
 export const BASE_URL = `http://127.0.0.1:${E2E.webPort}`
-export const WS_URL = `ws://127.0.0.1:${E2E.webPort}/ws?token=${encodeURIComponent(E2E.token)}`
+// S26 首帧认证：URL 恒净（query token 载体退役）；WS 消费方连接后发
+// `{"type":"auth","token":...}` 帧（见 helpers.ts getConnection / wsChatSend）。
+export const WS_URL = `ws://127.0.0.1:${E2E.webPort}/ws`
 export const HEALTH_URL = `http://127.0.0.1:${E2E.healthPort}/health`
 export const MOCK_BASE = `http://127.0.0.1:${E2E.mockPort}`
 /** gateway supervisor（gateway 拥有者进程）的 HTTP 面。 */

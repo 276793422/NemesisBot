@@ -6,6 +6,10 @@
 //! sends one chat.send message, waits for the **assistant reply** (user-echo
 //! frames are skipped), prints it, and exits.
 //!
+//! S26 first-frame auth: URL stays clean (query-token carrier retired);
+//! the token travels in an `auth` text frame right after connect, and the
+//! business message is only sent after the server's `auth_ok`.
+//!
 //! Usage:
 //!   ws-send --url ws://127.0.0.1:37300/ws --token 12345 --msg "hello"
 //!   ws-send --url ws://127.0.0.1:37300/ws --token 12345 --file message.txt
@@ -68,22 +72,50 @@ async fn main() -> Result<()> {
         anyhow::bail!("Either --msg or --file must be specified");
     };
 
-    let full_url = if args.url.contains('?') {
-        format!("{}&token={}", args.url, args.token)
-    } else {
-        format!("{}?token={}", args.url, args.token)
-    };
-
     if args.verbose {
         eprintln!("Connecting to {}...", args.url);
     }
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(&full_url)
+    let (mut ws, _) = tokio_tungstenite::connect_async(&args.url)
         .await
         .context("WebSocket connection failed")?;
 
     if args.verbose {
-        eprintln!("Connected.");
+        eprintln!("Connected; authenticating (first-frame auth)...");
+    }
+    // S26 首帧认证：auth 帧（空 token = 裸 {"type":"auth"} 引导态形态）→
+    // auth_ok 才发业务消息（auth_err / 断开 / 10s 无回执 = 失败退出）。
+    let auth_frame = if args.token.is_empty() {
+        serde_json::json!({ "type": "auth" })
+    } else {
+        serde_json::json!({ "type": "auth", "token": args.token })
+    };
+    ws.send(Message::Text(auth_frame.to_string().into()))
+        .await
+        .context("Failed to send auth frame")?;
+    let auth_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let next = tokio::time::timeout_at(auth_deadline, ws.next())
+            .await
+            .context("Auth handshake timed out after 10s")?;
+        match next {
+            Some(Ok(Message::Text(text))) => {
+                let v: serde_json::Value = serde_json::from_str(&text)
+                    .with_context(|| format!("auth reply not JSON: {}", text))?;
+                match v.get("type").and_then(|t| t.as_str()) {
+                    Some("auth_ok") => break,
+                    Some("auth_err") => anyhow::bail!("authentication rejected: {}", text),
+                    _ => continue,
+                }
+            }
+            Some(Ok(_)) => continue,
+            Some(Err(e)) => anyhow::bail!("WS error while awaiting auth_ok: {}", e),
+            None => anyhow::bail!("connection closed during auth handshake"),
+        }
+    }
+
+    if args.verbose {
+        eprintln!("Authenticated.");
     }
 
     // Build protocol message: {type: "message", module: "chat", cmd: "send", data: {content, session_id?}}

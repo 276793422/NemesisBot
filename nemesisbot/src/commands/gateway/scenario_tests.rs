@@ -98,7 +98,8 @@ impl ScenarioGateway {
         }
     }
 
-    /// 前端同款：连 /ws?token=<token>，拿持久连接。
+    /// 前端同款：连 /ws（S26：净 URL，test-harness ws_connect 内部完成首帧
+    /// auth 握手），拿持久连接。
     async fn connect(&self) -> WsStream {
         ws_connect(self.web_port, &self.token)
             .await

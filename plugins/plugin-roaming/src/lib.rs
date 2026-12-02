@@ -37,6 +37,8 @@ mod identity_tests;
 #[cfg(test)]
 mod registry_backoff_tests;
 #[cfg(test)]
+mod registry_redirect_tests;
+#[cfg(test)]
 mod trust_book_tests;
 
 use std::ffi::{CStr, CString};

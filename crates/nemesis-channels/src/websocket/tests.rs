@@ -603,6 +603,43 @@ fn find_free_port() -> u16 {
     port
 }
 
+/// S26 首帧认证客户端 helper：连接 → 发 auth 帧 → 等 auth_ok → 返回未
+/// split 的流（调用方自行 split）。`token` None = 引导态无 token auth 帧
+/// （服务端 Default config = 空 token，任意/缺失 token 放行）。auth_ok
+/// 不到手即 panic——走本 helper 的测试路径必须先通过认证。
+async fn connect_and_auth(
+    port: u16,
+    token: Option<&str>,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    use futures::{SinkExt, StreamExt};
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws"))
+        .await
+        .expect("client handshake");
+    let auth = match token {
+        Some(t) => format!(r#"{{"type":"auth","token":"{t}"}}"#),
+        None => r#"{"type":"auth"}"#.to_string(),
+    };
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(auth.into()))
+        .await
+        .expect("send auth frame");
+    let first = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+        .await
+        .expect("auth reply within 3s")
+        .expect("stream open")
+        .expect("no ws error");
+    match first {
+        tokio_tungstenite::tungstenite::Message::Text(t) => {
+            assert_eq!(
+                t.as_str(),
+                nemesis_utils::ws_first_auth::AUTH_OK_TEXT,
+                "auth must succeed; got: {t}"
+            );
+        }
+        other => panic!("expected auth_ok text frame, got: {other:?}"),
+    }
+    ws
+}
+
 #[tokio::test]
 async fn test_websocket_start_with_random_port() {
     let port = find_free_port();
@@ -704,7 +741,6 @@ async fn test_websocket_send_when_running_no_client() {
 // start_paused 时钟：10s WS_UPGRADE_TIMEOUT 瞬时快进，墙钟毫秒级完成。
 async fn bug344_silent_tcp_connection_does_not_block_channel_accept_loop() {
     use futures::StreamExt;
-    use tokio_tungstenite::connect_async;
 
     let port = find_free_port();
     let (bus_tx, _) = tokio::sync::broadcast::channel::<InboundMessage>(64);
@@ -726,14 +762,13 @@ async fn bug344_silent_tcp_connection_does_not_block_channel_accept_loop() {
     // 虚拟时钟睡眠瞬时快进：让 accept 循环接住静默连接并进入升级等待。
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-    // 静默连接之后，真客户端必须照常完成升级并收到欢迎帧。
+    // 静默连接之后，真客户端必须照常完成升级 + 首帧认证 + 收到欢迎帧。
     // 外层 30s 必须大于内部 WS_UPGRADE_TIMEOUT 10s——start_paused 自动
     // 快进总是跳到最近的 timer，只有内部淘汰 timer 先到，验收才成立
     // （旧代码无内部 timer，30s 外层超时触发 = 红证）。
-    let url = format!("ws://127.0.0.1:{port}/ws");
     let served = tokio::time::timeout(std::time::Duration::from_secs(30), async move {
-        let (ws, _resp) = connect_async(url).await.unwrap();
-        let (_write, mut read) = ws.split();
+        let mut ws = connect_and_auth(port, None).await;
+        let (_, mut read) = ws.split();
         read.next().await
     })
     .await;
@@ -752,8 +787,8 @@ async fn bug344_silent_tcp_connection_does_not_block_channel_accept_loop() {
 // 永不命中）。突变验证：把 accept 层 IP 闸改回旧 chat_id 匹配，本测连接
 // 升级/欢迎帧照旧但消息被拦在消息层 → 入 bus 断言超时红。
 async fn bug155_allow_from_peer_ip_admission_allows_matching_peer() {
-    use futures::StreamExt;
-    use tokio_tungstenite::{connect_async, tungstenite::Message};
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
 
     let port = find_free_port();
     let (bus_tx, mut bus_rx) = tokio::sync::broadcast::channel::<InboundMessage>(64);
@@ -769,10 +804,7 @@ async fn bug155_allow_from_peer_ip_admission_allows_matching_peer() {
     // 随机端口绑定后等监听就绪（lifecycle 测试同款）。
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let url = format!("ws://127.0.0.1:{port}/ws");
-    let (ws, _resp) = connect_async(&url)
-        .await
-        .expect("回环客户端必须命中 127.0.0.* 白名单完成升级");
+    let mut ws = connect_and_auth(port, None).await;
     let (mut write, mut read) = ws.split();
 
     // 欢迎帧 = accept 层放行的直接证据（连接存活且升级完成）。
@@ -855,7 +887,7 @@ async fn bug155_allow_from_peer_ip_admission_rejects_nonmatching_peer() {
 #[tokio::test]
 async fn test_websocket_send_with_active_client() {
     use futures::StreamExt;
-    use tokio_tungstenite::{connect_async, tungstenite::Message};
+    use tokio_tungstenite::tungstenite::Message;
 
     let port = find_free_port();
     let (bus_tx, _) = tokio::sync::broadcast::channel::<InboundMessage>(64);
@@ -871,8 +903,7 @@ async fn test_websocket_send_with_active_client() {
     // Give the listener time to be ready
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let url = format!("ws://127.0.0.1:{port}/ws");
-    let (ws_stream, _resp) = connect_async(url).await.unwrap();
+    let mut ws_stream = connect_and_auth(port, None).await;
     let (_write, mut read) = ws_stream.split();
 
     // Read welcome message
@@ -926,7 +957,6 @@ async fn test_websocket_send_with_active_client() {
 #[tokio::test]
 async fn test_websocket_full_handshake_no_auth() {
     use futures::StreamExt;
-    use tokio_tungstenite::connect_async;
 
     let port = find_free_port();
     let (bus_tx, _) = tokio::sync::broadcast::channel::<InboundMessage>(64);
@@ -942,11 +972,19 @@ async fn test_websocket_full_handshake_no_auth() {
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let url = format!("ws://127.0.0.1:{port}/ws");
-    let result = connect_async(url).await;
-    assert!(result.is_ok());
-    let (ws_stream, _) = result.unwrap();
-    let (_write, _read) = ws_stream.split();
+    // S26：引导态（空 token）仍须发无 token auth 帧；auth_ok 后才进业务
+    // 会话（收到欢迎帧 = 全链通过）。
+    let mut ws = connect_and_auth(port, None).await;
+    use tokio_tungstenite::tungstenite::Message;
+    let welcome = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+        .await
+        .expect("welcome within 3s")
+        .expect("stream open")
+        .expect("no ws error");
+    assert!(
+        matches!(&welcome, Message::Text(t) if t.contains("Connected to NemesisBot")),
+        "bootstrap state must reach business session (welcome frame), got: {welcome:?}"
+    );
 
     ch.stop().await.unwrap();
 }
@@ -978,9 +1016,6 @@ async fn test_websocket_wrong_path_rejected() {
 
 #[tokio::test]
 async fn test_websocket_valid_token_auth() {
-    use futures::StreamExt;
-    use tokio_tungstenite::connect_async;
-
     let port = find_free_port();
     let (bus_tx, _) = tokio::sync::broadcast::channel::<InboundMessage>(64);
     let config = WebSocketChannelConfig {
@@ -995,19 +1030,28 @@ async fn test_websocket_valid_token_auth() {
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    // Connect with correct token
-    let url = format!("ws://127.0.0.1:{port}/ws?token=secret123");
-    let result = connect_async(url).await;
-    assert!(result.is_ok());
-    let (ws_stream, _) = result.unwrap();
-    let (_write, _read) = ws_stream.split();
+    // S26：凭据走首帧 auth 帧体（URL query 不再承载 token——连接 URL 不带
+    // query）；正确 token → auth_ok → 业务会话（欢迎帧 = 全链通过）。
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let mut ws = connect_and_auth(port, Some("secret123")).await;
+    let welcome = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+        .await
+        .expect("welcome within 3s")
+        .expect("stream open")
+        .expect("no ws error");
+    assert!(
+        matches!(&welcome, Message::Text(t) if t.contains("Connected to NemesisBot")),
+        "valid token must reach business session, got: {welcome:?}"
+    );
 
     ch.stop().await.unwrap();
 }
 
 #[tokio::test]
 async fn test_websocket_invalid_token_rejected() {
-    use tokio_tungstenite::connect_async;
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
 
     let port = find_free_port();
     let (bus_tx, _) = tokio::sync::broadcast::channel::<InboundMessage>(64);
@@ -1023,16 +1067,54 @@ async fn test_websocket_invalid_token_rejected() {
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let url = format!("ws://127.0.0.1:{port}/ws?token=wrong");
-    let result = connect_async(url).await;
-    assert!(result.is_err());
+    // S26 语义：错误 token 握手照常完成（query 不再承载凭据），auth 帧
+    // 校验失败回 auth_err 并计数，AUTH_MAX_FAILURES 次耗尽断开（Close）。
+    let url = format!("ws://127.0.0.1:{port}/ws");
+    let (mut ws, _) = connect_async(url).await.expect("handshake itself succeeds");
+    // 首发 + 每条 auth_err 后重试（服务端在收帧前不发任何帧——客户端
+    // 必须先发才有回帧）。
+    ws.send(Message::Text(r#"{"type":"auth","token":"wrong"}"#.into()))
+        .await
+        .unwrap();
+    let mut err_count = 0usize;
+    let mut disconnected = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next()).await;
+        match next {
+            Ok(Some(Ok(Message::Text(t))))
+                if t.as_str() == nemesis_utils::ws_first_auth::AUTH_ERR_TEXT =>
+            {
+                err_count += 1;
+                // 每条 auth_err 后再补发一次错误 token（重试语义）。
+                ws.send(Message::Text(r#"{"type":"auth","token":"wrong"}"#.into()))
+                    .await
+                    .ok();
+            }
+            Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => {
+                disconnected = true;
+                break;
+            }
+            Ok(Some(Ok(_))) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(
+        disconnected,
+        "wrong token must exhaust failures and disconnect"
+    );
+    assert_eq!(
+        err_count, 3,
+        "each failed attempt must reply exactly one auth_err, got {err_count}"
+    );
 
     ch.stop().await.unwrap();
 }
 
 #[tokio::test]
 async fn test_websocket_missing_token_rejected() {
-    use tokio_tungstenite::connect_async;
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
 
     let port = find_free_port();
     let (bus_tx, _) = tokio::sync::broadcast::channel::<InboundMessage>(64);
@@ -1048,17 +1130,49 @@ async fn test_websocket_missing_token_rejected() {
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
+    // S26 语义：正式凭据态下无 token 的 auth 帧（引导形态）= 凭据不符 →
+    // auth_err 计数 → 耗尽断开。
     let url = format!("ws://127.0.0.1:{port}/ws");
-    let result = connect_async(url).await;
-    assert!(result.is_err());
+    let (mut ws, _) = connect_async(url).await.expect("handshake itself succeeds");
+    ws.send(Message::Text(r#"{"type":"auth"}"#.into()))
+        .await
+        .unwrap();
+    let mut err_count = 0usize;
+    let mut disconnected = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next()).await;
+        match next {
+            Ok(Some(Ok(Message::Text(t))))
+                if t.as_str() == nemesis_utils::ws_first_auth::AUTH_ERR_TEXT =>
+            {
+                err_count += 1;
+                ws.send(Message::Text(r#"{"type":"auth"}"#.into()))
+                    .await
+                    .ok();
+            }
+            Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => {
+                disconnected = true;
+                break;
+            }
+            Ok(Some(Ok(_))) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(
+        disconnected,
+        "missing token must exhaust failures and disconnect"
+    );
+    assert_eq!(
+        err_count, 3,
+        "each missing-token attempt replies one auth_err"
+    );
 
     ch.stop().await.unwrap();
 }
 
 #[tokio::test]
 async fn test_websocket_token_with_other_query_params() {
-    use tokio_tungstenite::connect_async;
-
     let port = find_free_port();
     let (bus_tx, _) = tokio::sync::broadcast::channel::<InboundMessage>(64);
     let config = WebSocketChannelConfig {
@@ -1073,17 +1187,34 @@ async fn test_websocket_token_with_other_query_params() {
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    // Token can be in any position
+    // S26 语义：query 完全不再是凭据通道（`token=`/`auth=` 一律无视），
+    // 杂项 query 参数不影响连接；凭据只认 auth 帧体。
+    use futures::StreamExt;
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
     let url = format!("ws://127.0.0.1:{port}/ws?foo=bar&token=tok&baz=qux");
-    let result = connect_async(url).await;
-    assert!(result.is_ok());
+    let (mut ws, _) = connect_async(url)
+        .await
+        .expect("query is not a credential channel");
+    ws.send(Message::Text(r#"{"type":"auth","token":"tok"}"#.into()))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+        .await
+        .expect("auth reply within 3s")
+        .expect("stream open")
+        .expect("no ws error");
+    assert!(
+        matches!(&reply, Message::Text(t) if t.as_str() == nemesis_utils::ws_first_auth::AUTH_OK_TEXT),
+        "auth frame carries the credential, not the query, got: {reply:?}"
+    );
 
     ch.stop().await.unwrap();
 }
 
 #[tokio::test]
 async fn test_websocket_token_wrong_key_rejected() {
-    use tokio_tungstenite::connect_async;
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
 
     let port = find_free_port();
     let (bus_tx, _) = tokio::sync::broadcast::channel::<InboundMessage>(64);
@@ -1099,10 +1230,40 @@ async fn test_websocket_token_wrong_key_rejected() {
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    // Wrong key (auth instead of token)
-    let url = format!("ws://127.0.0.1:{port}/ws?auth=tok");
-    let result = connect_async(url).await;
-    assert!(result.is_err());
+    // S26 语义：auth 帧缺 token 字段（键名错误形态 `{"pwd":...}` 同样
+    // token 缺席）= 凭据不符 → auth_err 计数 → 耗尽断开。
+    let url = format!("ws://127.0.0.1:{port}/ws");
+    let (mut ws, _) = connect_async(url).await.expect("handshake itself succeeds");
+    ws.send(Message::Text(r#"{"type":"auth","pwd":"tok"}"#.into()))
+        .await
+        .unwrap();
+    let mut err_count = 0usize;
+    let mut disconnected = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next()).await;
+        match next {
+            Ok(Some(Ok(Message::Text(t))))
+                if t.as_str() == nemesis_utils::ws_first_auth::AUTH_ERR_TEXT =>
+            {
+                err_count += 1;
+                ws.send(Message::Text(r#"{"type":"auth","pwd":"tok"}"#.into()))
+                    .await
+                    .ok();
+            }
+            Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => {
+                disconnected = true;
+                break;
+            }
+            Ok(Some(Ok(_))) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(
+        disconnected,
+        "wrong-key auth frame must exhaust failures and disconnect"
+    );
+    assert_eq!(err_count, 3, "each wrong-key attempt replies one auth_err");
 
     ch.stop().await.unwrap();
 }
@@ -1110,7 +1271,7 @@ async fn test_websocket_token_wrong_key_rejected() {
 #[tokio::test]
 async fn test_websocket_client_sends_message_publishes_to_bus() {
     use futures::{SinkExt, StreamExt};
-    use tokio_tungstenite::{connect_async, tungstenite::Message};
+    use tokio_tungstenite::tungstenite::Message;
 
     let port = find_free_port();
     let (bus_tx, mut bus_rx) = tokio::sync::broadcast::channel::<InboundMessage>(64);
@@ -1125,8 +1286,7 @@ async fn test_websocket_client_sends_message_publishes_to_bus() {
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let url = format!("ws://127.0.0.1:{port}/ws");
-    let (ws_stream, _) = connect_async(url).await.unwrap();
+    let mut ws_stream = connect_and_auth(port, None).await;
     let (mut write, mut read) = ws_stream.split();
 
     // Read welcome
@@ -1154,7 +1314,7 @@ async fn test_websocket_client_sends_message_publishes_to_bus() {
 #[tokio::test]
 async fn test_websocket_client_sends_ping_gets_pong() {
     use futures::{SinkExt, StreamExt};
-    use tokio_tungstenite::{connect_async, tungstenite::Message};
+    use tokio_tungstenite::tungstenite::Message;
 
     let port = find_free_port();
     let (bus_tx, _) = tokio::sync::broadcast::channel::<InboundMessage>(64);
@@ -1169,8 +1329,7 @@ async fn test_websocket_client_sends_ping_gets_pong() {
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let url = format!("ws://127.0.0.1:{port}/ws");
-    let (ws_stream, _) = connect_async(url).await.unwrap();
+    let mut ws_stream = connect_and_auth(port, None).await;
     let (mut write, mut read) = ws_stream.split();
 
     // Skip welcome
@@ -1197,7 +1356,7 @@ async fn test_websocket_client_sends_ping_gets_pong() {
 #[tokio::test]
 async fn test_websocket_client_sends_invalid_json_gets_error() {
     use futures::{SinkExt, StreamExt};
-    use tokio_tungstenite::{connect_async, tungstenite::Message};
+    use tokio_tungstenite::tungstenite::Message;
 
     let port = find_free_port();
     let (bus_tx, _) = tokio::sync::broadcast::channel::<InboundMessage>(64);
@@ -1212,8 +1371,7 @@ async fn test_websocket_client_sends_invalid_json_gets_error() {
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let url = format!("ws://127.0.0.1:{port}/ws");
-    let (ws_stream, _) = connect_async(url).await.unwrap();
+    let mut ws_stream = connect_and_auth(port, None).await;
     let (mut write, mut read) = ws_stream.split();
 
     // Skip welcome
@@ -1240,7 +1398,6 @@ async fn test_websocket_client_sends_invalid_json_gets_error() {
 #[tokio::test]
 async fn test_websocket_second_client_evicts_previous_bug036() {
     use futures::{SinkExt, StreamExt};
-    use tokio_tungstenite::connect_async;
     use tokio_tungstenite::tungstenite::Message;
 
     let port = find_free_port();
@@ -1263,8 +1420,7 @@ async fn test_websocket_second_client_evicts_previous_bug036() {
 
     // First client connects and consumes its welcome (驱逐前缓冲内的最后
     // 一帧——此后该连接上任何帧都是异常)。
-    let url = format!("ws://127.0.0.1:{port}/ws");
-    let (ws1, _) = connect_async(url.clone()).await.unwrap();
+    let mut ws1 = connect_and_auth(port, None).await;
     let (mut w1, mut r1) = ws1.split();
     let mut got_a_welcome = false;
     for _ in 0..10 {
@@ -1281,9 +1437,7 @@ async fn test_websocket_second_client_evicts_previous_bug036() {
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
     // Second client connects — must be accepted (latest-wins eviction)
-    let (ws2, _) = connect_async(url)
-        .await
-        .expect("second client must be accepted (latest-wins eviction)");
+    let ws2 = connect_and_auth(port, None).await;
     let (_w2, mut r2) = ws2.split();
 
     // New client gets a welcome message
@@ -1334,7 +1488,6 @@ async fn test_websocket_second_client_evicts_previous_bug036() {
 #[tokio::test]
 async fn test_websocket_disconnect_clears_active_connection() {
     use futures::StreamExt;
-    use tokio_tungstenite::connect_async;
 
     let port = find_free_port();
     let (bus_tx, _) = tokio::sync::broadcast::channel::<InboundMessage>(64);
@@ -1349,8 +1502,7 @@ async fn test_websocket_disconnect_clears_active_connection() {
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let url = format!("ws://127.0.0.1:{port}/ws");
-    let (ws_stream, _) = connect_async(url).await.unwrap();
+    let mut ws_stream = connect_and_auth(port, None).await;
     let (_write, mut read) = ws_stream.split();
 
     // Read welcome
@@ -1641,7 +1793,6 @@ async fn test_w4c_ws_close_frame_cleans_active_connection() {
 #[tokio::test]
 async fn test_w4c_ws_binary_frame_ignored_text_still_works() {
     use futures::{SinkExt, StreamExt};
-    use tokio_tungstenite::connect_async;
     use tokio_tungstenite::tungstenite::Message;
 
     let port = find_free_port();
@@ -1656,9 +1807,7 @@ async fn test_w4c_ws_binary_frame_ignored_text_still_works() {
     ch.start().await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let (ws_stream, _) = connect_async(format!("ws://127.0.0.1:{port}/ws"))
-        .await
-        .unwrap();
+    let mut ws_stream = connect_and_auth(port, None).await;
     let (mut write, _read) = ws_stream.split();
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
@@ -1926,17 +2075,14 @@ fn bug232_generate_client_id_unique_across_calls() {
 /// 保证恒不同。
 #[tokio::test]
 async fn bug232_same_second_reconnect_ids_differ() {
-    use tokio_tungstenite::connect_async;
+    use futures::StreamExt;
 
     async fn read_welcome_client_id(
         port: u16,
     ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
     {
-        let (ws, _) = connect_async(format!("ws://127.0.0.1:{port}/ws"))
-            .await
-            .expect("client must connect");
-        let mut ws = ws;
-        // 首帧 = welcome（system message，content 带 Client ID: <id>）
+        let mut ws = connect_and_auth(port, None).await;
+        // auth_ok 后首帧 = welcome（system message，content 带 Client ID: <id>）
         let first = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
             .await
             .expect("welcome frame must arrive within 5s")
@@ -2115,5 +2261,144 @@ fn test_driveby_real_token_gate_off() {
     assert!(
         allowed,
         "real credential state: token gate is the access control"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// First-frame authentication (S26) — real handshake loopback tests
+// ---------------------------------------------------------------------------
+
+/// 服务端 accept + 握手 + 跑 first_frame_auth，返回认证结论。
+async fn serve_and_auth(listener: tokio::net::TcpListener, auth_token: &'static str) -> bool {
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+    first_frame_auth(&mut ws, auth_token).await
+}
+
+/// 客户端连接 + 发 auth 帧序列，收集服务端回帧文本。
+async fn client_auth_sequence(addr: std::net::SocketAddr, frames: &[&str]) -> Vec<String> {
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .expect("client handshake");
+    let (mut sink, mut stream) = ws.split();
+    use futures::SinkExt;
+    for f in frames {
+        sink.send(Message::Text((*f).into())).await.unwrap();
+    }
+    let mut replies = Vec::new();
+    while let Ok(Some(Ok(msg))) =
+        tokio::time::timeout(std::time::Duration::from_secs(3), stream.next()).await
+    {
+        match msg {
+            Message::Text(t) => replies.push(t.to_string()),
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+    replies
+}
+
+#[tokio::test]
+async fn first_frame_auth_accepts_valid_token() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_and_auth(listener, "secret"));
+    let replies = client_auth_sequence(addr, &[r#"{"type":"auth","token":"secret"}"#]).await;
+    assert!(server.await.unwrap(), "正确 token 必须认证通过");
+    assert_eq!(
+        replies.first().map(String::as_str),
+        Some(nemesis_utils::ws_first_auth::AUTH_OK_TEXT),
+        "通过后第一帧必须是 auth_ok"
+    );
+}
+
+#[tokio::test]
+async fn first_frame_auth_bootstrap_state_accepts_tokenless_frame() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_and_auth(listener, ""));
+    let replies = client_auth_sequence(addr, &[r#"{"type":"auth"}"#]).await;
+    assert!(
+        server.await.unwrap(),
+        "引导态（空 token）无 token auth 帧必须放行"
+    );
+    assert_eq!(
+        replies.first().map(String::as_str),
+        Some(nemesis_utils::ws_first_auth::AUTH_OK_TEXT)
+    );
+}
+
+#[tokio::test]
+async fn first_frame_auth_failure_then_success_accepted() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_and_auth(listener, "secret"));
+    let replies = client_auth_sequence(
+        addr,
+        &[
+            r#"{"type":"auth","token":"wrong"}"#,
+            r#"{"type":"auth","token":"secret"}"#,
+        ],
+    )
+    .await;
+    assert!(server.await.unwrap(), "失败一次后正确 token 必须放行");
+    assert_eq!(
+        replies.first().map(String::as_str),
+        Some(nemesis_utils::ws_first_auth::AUTH_ERR_TEXT),
+        "失败先回 auth_err"
+    );
+    assert_eq!(
+        replies.get(1).map(String::as_str),
+        Some(nemesis_utils::ws_first_auth::AUTH_OK_TEXT),
+        "随后通过回 auth_ok"
+    );
+}
+
+#[tokio::test]
+async fn first_frame_auth_exhausts_and_disconnects() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_and_auth(listener, "secret"));
+    let replies = client_auth_sequence(
+        addr,
+        &[
+            r#"{"type":"auth","token":"bad1"}"#,
+            r#"{"type":"auth","token":"bad2"}"#,
+            r#"{"type":"auth","token":"bad3"}"#,
+        ],
+    )
+    .await;
+    assert!(!server.await.unwrap(), "3 次失败必须断开");
+    let err_count = replies
+        .iter()
+        .filter(|r| r.as_str() == nemesis_utils::ws_first_auth::AUTH_ERR_TEXT)
+        .count();
+    assert_eq!(
+        err_count, 3,
+        "每次失败各回一条 auth_err（统一文案防探测），实际回帧: {replies:?}"
+    );
+}
+
+#[tokio::test]
+async fn first_frame_auth_rejects_business_frame_before_auth() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_and_auth(listener, "secret"));
+    // 业务帧抢先：按失败计数；随后正确 auth 补上 → 放行（证明业务帧未被
+    // 当业务处理——若被处理，ping 会回 pong 而非 auth_err）。
+    let replies = client_auth_sequence(
+        addr,
+        &[r#"{"type":"ping"}"#, r#"{"type":"auth","token":"secret"}"#],
+    )
+    .await;
+    assert!(server.await.unwrap());
+    assert_eq!(
+        replies.first().map(String::as_str),
+        Some(nemesis_utils::ws_first_auth::AUTH_ERR_TEXT),
+        "auth 前业务帧必须按失败计数回 auth_err（而非 pong）"
+    );
+    assert_eq!(
+        replies.get(1).map(String::as_str),
+        Some(nemesis_utils::ws_first_auth::AUTH_OK_TEXT)
     );
 }

@@ -154,12 +154,11 @@ function makeWsapi() {
 
   function connect() {
     return new Promise((resolve, reject) => {
-      const url = `${GATEWAY_WS}?token=${encodeURIComponent(GATEWAY_TOKEN)}`;
-      const sock = new WebSocket(url);
+      // S26 首帧认证：URL 恒净（query token 载体已退役），连接后发 auth
+      // 文本帧，等服务端 auth_ok 才 resolve（auth_err = 凭据被拒）。
+      const sock = new WebSocket(GATEWAY_WS);
       sock.onopen = () => {
-        console.log(`[ws] 已连接 ${GATEWAY_WS}`);
-        ws = sock;
-        resolve();
+        sock.send(JSON.stringify({ type: "auth", token: GATEWAY_TOKEN }));
       };
       sock.onerror = (e) => {
         if (!ws) reject(new Error(`WS 连接失败: ${e.message ?? "unknown"}`));
@@ -169,6 +168,8 @@ function makeWsapi() {
           console.warn("[ws] 连接断开，5s 后重连（pending 请求保留等待）");
           ws = null;
           setTimeout(() => connect().catch(() => {}), 5000);
+        } else {
+          reject(new Error("WS 连接在认证窗口内断开"));
         }
       };
       sock.onmessage = (ev) => {
@@ -176,6 +177,16 @@ function makeWsapi() {
         try {
           frame = JSON.parse(typeof ev.data === "string" ? ev.data : "");
         } catch {
+          return;
+        }
+        if (frame?.type === "auth_ok") {
+          console.log(`[ws] 已连接并认证 ${GATEWAY_WS}`);
+          ws = sock;
+          resolve();
+          return;
+        }
+        if (frame?.type === "auth_err") {
+          reject(new Error(`WS 认证被拒: ${frame.message ?? "authentication failed"}`));
           return;
         }
         const rid = frame?.reqId;

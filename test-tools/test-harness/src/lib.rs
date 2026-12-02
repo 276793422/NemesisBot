@@ -784,19 +784,59 @@ pub async fn wait_for_http(url: &str, timeout: Duration) -> Result<()> {
 pub type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// Connect to WebSocket with auth token.
+/// S26 首帧认证握手：连接建立后发 auth 文本帧（凭据在帧体），等服务端
+/// `auth_ok` 才返回——调用方拿到即已认证，业务帧可直发。`auth_err`、断开
+/// 或 10s（与服务端 AUTH_TIMEOUT_SECS 同量级）无回执均报错。空 token 发裸
+/// `{"type":"auth"}`（引导态形态，与前端 buildAuthFrame 对齐）。
+async fn ws_first_auth(stream: &mut WsStream, token: &str, ctx: &str) -> Result<()> {
+    let frame = if token.is_empty() {
+        serde_json::json!({ "type": "auth" })
+    } else {
+        serde_json::json!({ "type": "auth", "token": token })
+    };
+    stream
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .with_context(|| format!("auth frame send failed: {}", ctx))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let next = tokio::time::timeout_at(deadline, stream.next())
+            .await
+            .map_err(|_| anyhow::anyhow!("auth handshake timed out after 10s: {}", ctx))?;
+        match next {
+            Some(Ok(Message::Text(text))) => {
+                let v: serde_json::Value = serde_json::from_str(&text)
+                    .with_context(|| format!("auth reply not JSON: {}", text))?;
+                match v.get("type").and_then(|t| t.as_str()) {
+                    Some("auth_ok") => return Ok(()),
+                    Some("auth_err") => {
+                        anyhow::bail!("authentication rejected ({}): {}", ctx, text)
+                    }
+                    _ => continue, // 认证窗口抢跑的其它帧：跳过继续等回执
+                }
+            }
+            Some(Ok(_)) => continue,
+            Some(Err(e)) => anyhow::bail!("WS error while awaiting auth_ok ({}): {}", ctx, e),
+            None => anyhow::bail!("connection closed during auth handshake: {}", ctx),
+        }
+    }
+}
+
+/// Connect to WebSocket and complete S26 first-frame auth with the token.
 ///
-/// Bounded at 15s. Without this, connecting to a half-dead port (e.g. a
-/// kernel-orphaned LISTEN socket whose owning process is gone — TCP connect
-/// succeeds but nothing ever completes the WS handshake) hangs forever and
-/// freezes the whole suite.
+/// URL 恒净（query token 载体已退役）；凭据走连接内 auth 帧。Bounded at
+/// 15s（TCP+握手）+ 10s（auth 回执）。Without this, connecting to a
+/// half-dead port (e.g. a kernel-orphaned LISTEN socket whose owning
+/// process is gone — TCP connect succeeds but nothing ever completes the
+/// WS handshake) hangs forever and freezes the whole suite.
 pub async fn ws_connect(port: u16, token: &str) -> Result<WsStream> {
-    let url = format!("ws://127.0.0.1:{}/ws?token={}", port, token);
+    let url = format!("ws://127.0.0.1:{}/ws", port);
     let connect = tokio_tungstenite::connect_async(&url);
-    let (stream, _) = tokio::time::timeout(Duration::from_secs(15), connect)
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(15), connect)
         .await
         .map_err(|_| anyhow::anyhow!("WebSocket connect timed out after 15s: {}", url))?
         .with_context(|| format!("WebSocket connect failed: {}", url))?;
+    ws_first_auth(&mut stream, token, &url).await?;
     Ok(stream)
 }
 

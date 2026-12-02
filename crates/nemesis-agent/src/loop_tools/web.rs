@@ -232,6 +232,11 @@ impl WebSearchTool {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+            // BUG-20261115-009 同族补位（S27 全量兜底扫）：DDG HTML fallback
+            // 与 :115 Brave 同为「用户查询」语义——查询词随 URL 走，对端 302
+            // 即把查询词带到第三方主机。同源跟随保 CDN 合规跳不断链，跨源
+            // 终停（单一真相源 nemesis_utils::http_redirect）。
+            .redirect(nemesis_utils::http_redirect::no_cross_host_redirect_policy())
             .build()
             .map_err(|e| format!("failed to create HTTP client: {}", e))?;
 

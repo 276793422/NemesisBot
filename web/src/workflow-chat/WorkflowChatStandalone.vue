@@ -122,9 +122,9 @@ async function connectChat(pwd: string): Promise<void> {
   phase.value = 'connecting'
   connectError.value = ''
   const idx = props.index || parseIndexFromPath() || ''
-  // connect() with workflow_chat param: server allows no-pwd when
-  // !has_password(index), otherwise verifies pwd. We pass the pwd even
-  // when empty so the server's logic stays simple.
+  // connect() 第三参 = S26 auth 帧附加字段（凭据在帧体，URL 零语义）：
+  // server allows no-pwd when !has_password(index), otherwise verifies
+  // pwd. We pass the pwd even when empty so the server's logic stays simple.
   disconnect()
   connect(null, null, { workflow_chat: idx, pwd })
 

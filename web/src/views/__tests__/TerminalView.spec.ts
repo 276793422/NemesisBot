@@ -2,15 +2,16 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 
-// L8（2026-09-07）TerminalView 冒烟：挂载不炸 + /ws/pty URL 带 token +
-// 信任级脚注诚实披露 + 状态随 WS open/close 翻转。xterm 在 jsdom 里量不出
-// 尺寸（canvas/DOM 测量），两个 xterm 模块整体 mock 掉——行为契约在
-// pty/tests.rs（真 PTY roundtrip）钉住，这里只验前端装配面。
+// L8（2026-09-07）TerminalView 冒烟：挂载不炸 + /ws/pty URL 恒净 + onopen
+// 首帧 auth（S26）+ 信任级脚注诚实披露 + 状态随 auth_ok/close 翻转。xterm
+// 在 jsdom 里量不出尺寸（canvas/DOM 测量），两个 xterm 模块整体 mock 掉
+// ——行为契约在 pty/tests.rs（真 PTY roundtrip）钉住，这里只验前端装配面。
 //
-// token 来源契约（2026-09-08 回归修复）：/ws/pty 的 token 真相源是 auth
-// store 的内存 token（本会话主 WS 用它通过认证）；plugin-ui WebView 经
-// __DASHBOARD_TOKEN__ 注入认证、从不写 localStorage，只读 localStorage 会
-// 拿到空/过期值 → 401「连接已断开」。localStorage 仅作兜底。
+// token 来源契约（2026-09-08 回归修复；S26 起凭据进 auth 帧体而非 URL）：
+// /ws/pty 的 token 真相源是 auth store 的内存 token（本会话主 WS 用它通过
+// 认证）；plugin-ui WebView 经 __DASHBOARD_TOKEN__ 注入认证、从不写
+// localStorage，只读 localStorage 会拿到空/过期值 → auth_err「认证被拒」。
+// localStorage 仅作兜底。
 
 const termInstances: any[] = []
 vi.mock('@xterm/xterm', () => ({
@@ -86,19 +87,24 @@ function mountView() {
 }
 
 describe('TerminalView', () => {
-  it('挂载后连 /ws/pty 且 URL 带 token（store 空 → localStorage 兜底）', async () => {
+  it('挂载后连 /ws/pty 且 URL 恒净，onopen 发 auth 帧（store 空 → localStorage 兜底进帧体）', async () => {
     const w = mountView()
     await flushPromises()
     expect(FakeWebSocket.instances).toHaveLength(1)
-    expect(FakeWebSocket.instances[0].url).toContain('/ws/pty')
-    expect(FakeWebSocket.instances[0].url).toContain('token=tok-term')
+    const ws = FakeWebSocket.instances[0]
+    expect(ws.url).toContain('/ws/pty')
+    expect(ws.url).not.toContain('token=')
+    ws.readyState = 1
+    ws.onopen?.()
+    expect(ws.sent).toHaveLength(1)
+    expect(JSON.parse(ws.sent[0] as string)).toEqual({ type: 'auth', token: 'tok-term' })
     expect(termInstances).toHaveLength(1)
     w.unmount()
   })
 
-  it('WebView 注入场景：auth store token 优先于 localStorage（401 回归锁）', async () => {
+  it('WebView 注入场景：auth store token 优先于 localStorage（401 回归锁，凭据在帧体）', async () => {
     // plugin-ui WebView 经 __DASHBOARD_TOKEN__ 注入认证、从不写 localStorage
-    // ——旧实现只读 localStorage → 空/过期 token → 服务端 401「连接已断开」。
+    // ——旧实现只读 localStorage → 空/过期 token → 服务端认证拒绝。
     localStorage.setItem('nemesisbot_auth_token', 'stale-tok')
     const w = mountView()
     // connect 在 loadTerminalConfig（异步）之后触发——此刻先把有效 token
@@ -107,9 +113,28 @@ describe('TerminalView', () => {
     await flushPromises()
 
     expect(FakeWebSocket.instances).toHaveLength(1)
-    const url = FakeWebSocket.instances[0].url
-    expect(url).toContain('token=store-tok')
-    expect(url).not.toContain('stale-tok')
+    const ws = FakeWebSocket.instances[0]
+    expect(ws.url).not.toContain('token=')
+    ws.readyState = 1
+    ws.onopen?.()
+    const frame = JSON.parse(ws.sent[0] as string)
+    expect(frame.token).toBe('store-tok')
+    expect(frame.token).not.toBe('stale-tok')
+    w.unmount()
+  })
+
+  it('auth_err：写拒绝提示并主动断开（凭据语义失败）', async () => {
+    const w = mountView()
+    await flushPromises()
+    const ws = FakeWebSocket.instances[0]
+    ws.readyState = 1
+    ws.onopen?.()
+    const closeSpy = vi.spyOn(ws, 'close')
+    ws.onmessage?.({ data: JSON.stringify({ type: 'auth_err' }) })
+    await flushPromises()
+    expect(closeSpy).toHaveBeenCalled()
+    expect(w.find('.terminal-status').text()).toBe('未连接')
+    expect(termInstances[0].write).toHaveBeenCalledWith(expect.stringContaining('认证被拒'))
     w.unmount()
   })
 
@@ -122,7 +147,7 @@ describe('TerminalView', () => {
     w.unmount()
   })
 
-  it('状态随 WS open/close 翻转', async () => {
+  it('状态随 WS auth 时序翻转：open 只发 auth 帧（connecting），auth_ok 才算已连接', async () => {
     const w = mountView()
     await flushPromises()
     const ws = FakeWebSocket.instances[0]
@@ -130,6 +155,11 @@ describe('TerminalView', () => {
     expect(w.find('.terminal-status').text()).toBe('连接中…')
     ws.readyState = 1
     ws.onopen?.()
+    await flushPromises()
+    // S26：auth_ok 前仍是 connecting（认证窗口内不发 resize 等业务帧）
+    expect(w.find('.terminal-status').text()).toBe('连接中…')
+    expect(ws.sent.map((m) => JSON.parse(m as string).type)).toEqual(['auth'])
+    ws.onmessage?.({ data: JSON.stringify({ type: 'auth_ok' }) })
     await flushPromises()
     expect(w.find('.terminal-status').text()).toBe('已连接')
     ws.onclose?.()
@@ -195,6 +225,7 @@ describe('TerminalView 终端启用开关', () => {
     const ws = FakeWebSocket.instances[0]
     ws.readyState = 1
     ws.onopen?.()
+    ws.onmessage?.({ data: JSON.stringify({ type: 'auth_ok' }) })
     await flushPromises()
     expect(w.find('.terminal-status').text()).toBe('已连接')
 

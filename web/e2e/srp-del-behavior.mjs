@@ -65,17 +65,29 @@ page.on('websocket', (ws) => {
 async function wsapi(moduleName, cmd, data = null) {
   return page.evaluate(async ([m, c, d]) => {
     const w = window
-    const token = encodeURIComponent(localStorage.getItem('nemesisbot_auth_token') ?? '')
+    // S26 首帧认证：URL 恒净，auth_ok 才算连通
+    const token = localStorage.getItem('nemesisbot_auth_token') ?? ''
     function conn() {
       if (w.__shotWs?.readyState === WebSocket.OPEN) return Promise.resolve(w.__shotWs)
       if (!w.__shotConnecting) {
         w.__shotConnecting = new Promise((resolve, reject) => {
-          const ws = new WebSocket(`ws://${location.host}/ws?token=${token}`)
+          const ws = new WebSocket(`ws://${location.host}/ws`)
           const timer = setTimeout(() => reject(new Error('ws 连接超时')), 20000)
-          ws.onopen = () => { clearTimeout(timer); w.__shotWs = ws; w.__shotPending = new Map(); resolve(ws) }
+          ws.onopen = () => ws.send(JSON.stringify(token ? { type: 'auth', token } : { type: 'auth' }))
           ws.onerror = () => { clearTimeout(timer); reject(new Error('ws 连接失败')) }
           ws.onmessage = (ev) => {
             const msg = JSON.parse(ev.data)
+            if (msg.type === 'auth_ok') {
+              clearTimeout(timer)
+              w.__shotWs = ws; w.__shotPending = new Map()
+              resolve(ws)
+              return
+            }
+            if (msg.type === 'auth_err') {
+              clearTimeout(timer)
+              reject(new Error('ws 认证被拒'))
+              return
+            }
             if (msg.type === 'response' && typeof msg.reqId === 'string') {
               const p = w.__shotPending?.get(msg.reqId)
               if (p) { w.__shotPending.delete(msg.reqId); p(msg.error ? { ok: false, error: msg.error } : { ok: true, data: msg.data ?? null }) }

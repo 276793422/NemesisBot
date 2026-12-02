@@ -4299,6 +4299,7 @@ name = "nemesis-http-pool"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "nemesis-utils",
  "reqwest",
  "serde_json",
  "tempfile",

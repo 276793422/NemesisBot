@@ -13,6 +13,7 @@
 // renderMarkdownHtml，json/文本按 kind 分支。段配色复用 prompt-segments.css
 // 全局类（与构成条/弹层按钮同一真相源）。
 import { ref, computed, nextTick, onUnmounted } from 'vue'
+import { buildAuthFrame } from '../lib/wsAuthFrame'
 import hljs from 'highlight.js/lib/core'
 import javascript from 'highlight.js/lib/languages/javascript'
 import typescript from 'highlight.js/lib/languages/typescript'
@@ -208,7 +209,8 @@ function fetchSegment() {
   errorMsg.value = ''
   let sock: WebSocket
   try {
-    sock = new WebSocket(buildBackendWsUrl() + '?token=' + encodeURIComponent(token))
+    // S26：URL 不携带任何凭据（query 参数零语义）——认证在连接内首帧完成。
+    sock = new WebSocket(buildBackendWsUrl())
   } catch (e) {
     fail('WebSocket 创建失败：' + String(e))
     return
@@ -220,21 +222,30 @@ function fetchSegment() {
     if (state.value === 'loading') fail('请求超时（30s）：网关未响应 chat.prompt_segment')
   }, 30000)
   sock.onopen = () => {
-    sock.send(
-      JSON.stringify({
-        type: 'request',
-        module: 'chat',
-        cmd: 'prompt_segment',
-        reqId,
-        data: { session_id: sessionId, segment: segmentKey, ticket },
-      }),
-    )
+    // S26 首帧认证：凭据在 auth 帧体，auth_ok 后才发业务请求
+    sock.send(buildAuthFrame(token))
   }
   sock.onmessage = (ev: MessageEvent) => {
     let frame: { type?: string; reqId?: string; data?: unknown; error?: unknown }
     try {
       frame = JSON.parse(typeof ev.data === 'string' ? ev.data : '')
     } catch {
+      return
+    }
+    if (frame.type === 'auth_ok') {
+      sock.send(
+        JSON.stringify({
+          type: 'request',
+          module: 'chat',
+          cmd: 'prompt_segment',
+          reqId,
+          data: { session_id: sessionId, segment: segmentKey, ticket },
+        }),
+      )
+      return
+    }
+    if (frame.type === 'auth_err') {
+      fail('认证被拒：凭据无效（token 已失效？请重新登录 Dashboard 后重开本页）')
       return
     }
     if (frame.type !== 'response' || frame.reqId !== reqId) return

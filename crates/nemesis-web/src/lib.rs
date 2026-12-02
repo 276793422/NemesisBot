@@ -71,6 +71,10 @@ pub mod workflow_chat_reply_observer;
 pub mod ws_gate;
 pub mod ws_router;
 
+// WS 首帧认证——axum 升级面包装（S26 凭据迁出 URL）；协议核心单一真相源
+// 在 nemesis_utils::ws_first_auth（测试随核心住 utils）。
+pub mod ws_auth;
+
 pub use conv_router::ConvRouter;
 pub use conv_router::SharedConvRouter;
 pub use cors::CORSConfig;

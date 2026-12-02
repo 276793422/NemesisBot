@@ -313,12 +313,22 @@ async function main() {
   const gw = spawn(BOT, ['gateway'], { env, stdio: 'ignore' });
   procs.push(gw);
   await waitHttp(`http://127.0.0.1:${WS_PORT}/`, 'Gateway web');
+  // S26 首帧认证：URL 恒净，auth_ok 才算连通（auth 握手 listener 完成
+  // 使命后移除，业务消息归 wsOnMessage）
   await new Promise((res, rej) => {
-    ws = new WebSocket(`ws://127.0.0.1:${WS_PORT}/ws?token=${TOKEN}`);
-    ws.on('open', res);
+    ws = new WebSocket(`ws://127.0.0.1:${WS_PORT}/ws`);
+    ws.on('open', () => {
+      ws.send(JSON.stringify(TOKEN ? { type: 'auth', token: TOKEN } : { type: 'auth' }));
+    });
+    ws.on('message', (raw) => {
+      const f = JSON.parse(raw.toString());
+      if (f.type === 'auth_ok') res();
+      else if (f.type === 'auth_err') rej(new Error('ws auth rejected'));
+    });
     ws.on('error', rej);
     setTimeout(() => rej(new Error('ws connect timeout')), 10000);
   });
+  ws.removeAllListeners('message');
   ws.on('message', wsOnMessage);
 
   // ═══ S0【名册面】: experts.list 两专家在册且 enabled ═══

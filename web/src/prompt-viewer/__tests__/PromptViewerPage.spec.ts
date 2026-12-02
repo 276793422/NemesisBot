@@ -63,8 +63,17 @@ function mountWithQuery(query: string) {
   return mount(PromptViewerPage)
 }
 
+// S26 首帧认证驱动：open 只发 auth 帧，回 auth_ok 后业务请求才出。
+function openAndAuth(sock: FakeWebSocket) {
+  sock.simulateOpen()
+  expect(JSON.parse(sock.sent[0]).type).toBe('auth')
+  sock.simulateMessage({ type: 'auth_ok' })
+}
+
 function respondOk(sock: FakeWebSocket, result: unknown) {
-  const frame = JSON.parse(sock.sent[0]) as { reqId: string }
+  const frame = sock.sent
+    .map((s) => JSON.parse(s) as { type?: string; reqId?: string })
+    .find((f) => f.type === 'request') as { reqId: string }
   sock.simulateMessage({ type: 'response', reqId: frame.reqId, data: { prompt_segment: result } })
 }
 
@@ -112,15 +121,19 @@ describe('PromptViewerPage（段全文查看器）', () => {
     w.unmount()
   })
 
-  it('happy path：连接带 token；请求帧 chat.prompt_segment 携票据；渲染 parts', async () => {
+  it('happy path：URL 恒净；open 发 auth 帧（凭据在帧体）；auth_ok 后请求帧 chat.prompt_segment 携票据；渲染 parts', async () => {
     const w = mountWithQuery('?session=s1&segment=system&ticket=tk-e2e-1')
     expect(FakeWebSocket.instances.length).toBe(1)
     const sock = FakeWebSocket.instances[0]
-    expect(sock.url).toContain('token=tok-viewer')
+    // S26：URL 不携带任何凭据（query 参数零语义）
+    expect(sock.url).not.toContain('token=')
 
     sock.simulateOpen()
     expect(sock.sent.length).toBe(1)
-    const frame = JSON.parse(sock.sent[0]) as { type: string; module: string; cmd: string; data: Record<string, string> }
+    expect(JSON.parse(sock.sent[0])).toEqual({ type: 'auth', token: 'tok-viewer' })
+    sock.simulateMessage({ type: 'auth_ok' })
+    expect(sock.sent.length).toBe(2)
+    const frame = JSON.parse(sock.sent[1]) as { type: string; module: string; cmd: string; data: Record<string, string> }
     expect(frame.type).toBe('request')
     expect(frame.module).toBe('chat')
     expect(frame.cmd).toBe('prompt_segment')
@@ -142,6 +155,17 @@ describe('PromptViewerPage（段全文查看器）', () => {
     w.unmount()
   })
 
+  it('auth_err → 错误卡引导重新登录（凭据失效诚实上报）', async () => {
+    const w = mountWithQuery('?session=s1&segment=system&ticket=tk-e2e-1')
+    const sock = FakeWebSocket.instances[0]
+    sock.simulateOpen()
+    sock.simulateMessage({ type: 'auth_err' })
+    await flushPromises()
+    expect(w.find('.pv-error-card').exists()).toBe(true)
+    expect(w.text()).toContain('认证被拒')
+    w.unmount()
+  })
+
   it('一次性链接倒计时：加载/就绪态显示「10 秒后不可访问」横幅，归零转已失效注记', async () => {
     vi.useFakeTimers()
     try {
@@ -153,7 +177,7 @@ describe('PromptViewerPage（段全文查看器）', () => {
 
       // 完成取数进 ready 态，横幅仍在（内容可持续查看）
       const sock = FakeWebSocket.instances[0]
-      sock.simulateOpen()
+      openAndAuth(sock)
       respondOk(sock, SAMPLE_RESULT)
       await flushPromises()
       expect(w.find('.pv-error-card').exists()).toBe(false)
@@ -174,8 +198,10 @@ describe('PromptViewerPage（段全文查看器）', () => {
   it('错误响应 → 错误卡展示后端错误文本', async () => {
     const w = mountWithQuery('?session=s1&segment=system&ticket=tk-e2e-1')
     const sock = FakeWebSocket.instances[0]
-    sock.simulateOpen()
-    const frame = JSON.parse(sock.sent[0]) as { reqId: string }
+    openAndAuth(sock)
+    const frame = sock.sent
+      .map((s) => JSON.parse(s) as { type?: string; reqId?: string })
+      .find((f) => f.type === 'request') as { reqId: string }
     sock.simulateMessage({ type: 'response', reqId: frame.reqId, error: 'unknown segment: x' })
     await flushPromises()
     expect(w.find('.pv-error-card').exists()).toBe(true)
@@ -199,7 +225,7 @@ describe('PromptViewerPage（段全文查看器）', () => {
   it('历史段渲染：多轮 parts + tool_calls 旁注 + 图片计数；头部点击可折叠', async () => {
     const w = mountWithQuery('?session=s1&segment=history&ticket=tk-e2e-1')
     const sock = FakeWebSocket.instances[0]
-    sock.simulateOpen()
+    openAndAuth(sock)
     respondOk(sock, {
       segment: 'history',
       title: '会话历史',
@@ -239,7 +265,7 @@ describe('PromptViewerPage（段全文查看器）', () => {
   it('json 段（tools）：hljs 高亮直渲', async () => {
     const w = mountWithQuery('?session=s1&segment=tools&ticket=tk-e2e-1')
     const sock = FakeWebSocket.instances[0]
-    sock.simulateOpen()
+    openAndAuth(sock)
     respondOk(sock, {
       segment: 'tools',
       title: '工具定义',

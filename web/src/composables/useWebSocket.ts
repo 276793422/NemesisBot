@@ -2,6 +2,7 @@ import { ref, onUnmounted } from 'vue'
 import { handleWSResponse, failAllPendingRequests } from './wsResponseHandler'
 import { initWSAPI } from './useWSAPI'
 import { wsUrl as buildBaseWsUrl, apiUrl } from '../lib/appBase'
+import { buildAuthFrame as buildAuthFrameShared } from '../lib/wsAuthFrame'
 
 export type WSStatus = 'connecting' | 'connected' | 'disconnected'
 
@@ -26,10 +27,17 @@ let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 // 心跳周期（30s）未见 pong → 判半开，主动断开走重连循环。
 let pendingPing = false
 
-// Extra query params appended to the WS URL on connect (e.g.
-// `workflow_chat=<index>&pwd=<password>` for the standalone
-// workflow-chat page). Persists across reconnects.
-let extraQueryParams: Record<string, string> = {}
+// S26 首帧认证：连接建立后必须先发 auth 文本帧（凭据在帧体，不进 URL
+// ——代理/访问日志泄漏面），服务端回 auth_ok 后业务会话才开始；auth_err
+// = 凭据被拒（同旧 401/1008 语义：不重连）。authenticated 只对当前
+// socket 成立，断线即复位；未认证窗口内 sendRaw 的业务帧入队，auth_ok
+// 后统一 flush（先发业务帧会被服务端按 auth 失败计数）。
+let authenticated = false
+
+// Auth 帧附加字段（standalone workflow-chat 页：`workflow_chat=<index>` +
+// `pwd`）。S26 起从 URL query 迁入 auth 帧体；跨重连保持（同旧
+// extraQueryParams 语义）。
+let extraAuthParams: Record<string, string> = {}
 
 // Multi-handler support (replaces single onMessageCallback)
 type MessageHandler = (data: any) => void
@@ -44,16 +52,10 @@ function buildWSUrl(): string {
   return buildBaseWsUrl('/ws')
 }
 
-function applyQueryParams(wsUrl: string): string {
-  const params = new URLSearchParams()
-  if (token) params.set('token', token)
-  for (const [k, v] of Object.entries(extraQueryParams)) {
-    params.set(k, v)
-  }
-  const qs = params.toString()
-  if (!qs) return wsUrl
-  const sep = wsUrl.includes('?') ? '&' : '?'
-  return wsUrl + sep + qs
+/// S26 auth 帧构造消费共享单一真相源（lib/wsAuthFrame.ts；本模块只保留
+/// extraAuthParams 状态的传递）。
+function buildAuthFrame(): string {
+  return buildAuthFrameShared(token, extraAuthParams)
 }
 
 function flushQueue() {
@@ -136,11 +138,13 @@ export function connect(
   }
 
   if (authToken) token = authToken
-  if (extraParams) extraQueryParams = { ...extraParams }
+  if (extraParams) extraAuthParams = { ...extraParams }
   manualClose = false
+  authenticated = false
   notifyStatus('connecting')
 
-  const wsUrl = applyQueryParams(host || buildWSUrl())
+  // S26：URL 不再携带任何凭据（query 参数零语义）——认证在连接内首帧完成。
+  const wsUrl = host || buildWSUrl()
 
   try {
     ws = new WebSocket(wsUrl)
@@ -151,19 +155,36 @@ export function connect(
     // connect 双活 socket 帧双发、状态假断线）。各回调只在自己仍是当前
     // 连接时才动模块状态。
     const sock = ws
+    // S26：本连接 auth 被拒（auth_err）——凭据语义的失败，同旧 401/1008：
+    // onclose 不重连（重连循环会拿同一把错凭据无限打转）。
+    let authFailed = false
 
     sock.onopen = () => {
-      console.log('[NemesisAPI] WebSocket connected')
+      console.log('[NemesisAPI] WebSocket connected, authenticating...')
       reconnectDelay = 1000
       pendingPing = false
-      notifyStatus('connected')
-      flushQueue()
-      startHeartbeat()
+      // S26 首帧认证：认证完成前保持 'connecting'——业务会话要等 auth_ok。
+      sock.send(buildAuthFrame())
     }
 
     sock.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data)
+
+        // S26 auth 态机帧（只认当前连接的回执）。
+        if (ws === sock && (data.type === 'auth_ok' || data.type === 'auth_err')) {
+          if (data.type === 'auth_ok') {
+            authenticated = true
+            notifyStatus('connected')
+            flushQueue()
+            startHeartbeat()
+          } else {
+            authFailed = true
+            console.warn('[NemesisAPI] First-frame authentication rejected')
+            sock.close()
+          }
+          return
+        }
 
         // BUG-20261121-005：服务端对 heartbeat.ping 回 pong 帧（无 reqId，
         // handleWSResponse 不消费）——在此解除半开嫌疑，不进 handlers 分发。
@@ -195,15 +216,16 @@ export function connect(
       ws = null
       stopHeartbeat()
       pendingPing = false
+      authenticated = false
       // BUG-20261201-156：断线清账（自动路径 sentOnly——排队的请求在重连
       // flush 后仍可 resolve，不误杀）。manualClose 路径 disconnect() 已
-      // 全量清账，此处对空表 no-op；1008/4001（token 拒绝）不重连，已发
+      // 全量清账，此处对空表 no-op；1008/4001/S26 auth 拒绝不重连，已发
       // 请求同样是死连接丢失，照常清账。
       failAllPendingRequests('connection lost: websocket disconnected', { sentOnly: true })
 
       if (!manualClose) {
         notifyStatus('disconnected')
-        if (event.code !== 1008 && event.code !== 4001) {
+        if (event.code !== 1008 && event.code !== 4001 && !authFailed) {
           reconnect()
         }
       }
@@ -222,15 +244,17 @@ export function connect(
 }
 
 /**
- * Send a raw WS message object. Handles queuing when disconnected.
- * BUG-20261201-156：返回 true = 已即时发出（OPEN）；false = 已入队（断线
- * 窗口，重连 flush 后送达）。调用方（useWSAPI）据此给 pending 打 queued
- * 标记，断线清账时幸免。
+ * Send a raw WS message object. Handles queuing when disconnected **或未过
+ * 认证**（S26：onopen→auth_ok 窗口内业务帧会被服务端按 auth 失败计数——
+ * 一律入队，auth_ok 后 flush）。
+ * BUG-20261201-156：返回 true = 已即时发出（OPEN 且已认证）；false = 已
+ * 入队（断线/认证窗口，重连 flush 后送达）。调用方（useWSAPI）据此给
+ * pending 打 queued 标记，断线清账时幸免。
  */
 export function sendRaw(msg: object): boolean {
   const payload = { ...msg, timestamp: new Date().toISOString() }
   const json = JSON.stringify(payload)
-  if (ws && ws.readyState === WebSocket.OPEN) {
+  if (ws && authenticated && ws.readyState === WebSocket.OPEN) {
     ws.send(json)
     return true
   }
@@ -296,6 +320,7 @@ export function disconnect() {
   manualClose = true
   stopHeartbeat()
   pendingPing = false
+  authenticated = false
   // W2：取消已排程的重连——manualClose 只拦回调内的老检查点，
   // 不取消的话定时器到点仍会 connect()（显式断开后连接复活）。
   if (reconnectTimer !== null) {
@@ -323,28 +348,32 @@ export function disconnect() {
 
 export function testConnection(testToken: string): Promise<boolean> {
   return new Promise((resolve) => {
-    let wsUrl = buildWSUrl()
-    const sep = wsUrl.includes('?') ? '&' : '?'
-    wsUrl = wsUrl + sep + 'token=' + encodeURIComponent(testToken)
-
-    const testWs = new WebSocket(wsUrl)
+    // S26：token 走 auth 帧（URL 不再带凭据）——auth_ok 才算连通（真实
+    // 校验凭据，不再「握手成功即 true」）。
+    const testWs = new WebSocket(buildWSUrl())
     let done = false
 
-    testWs.onopen = () => {
-      if (!done) { done = true; testWs.close(); resolve(true) }
-    }
-    testWs.onerror = () => {
-      if (!done) { done = true; resolve(false) }
-    }
-    testWs.onclose = (event) => {
+    const finish = (v: boolean) => {
       if (!done) {
         done = true
-        resolve(!(event.code === 1008 || event.code === 4001))
+        try { testWs.close() } catch {}
+        resolve(v)
       }
     }
-    setTimeout(() => {
-      if (!done) { done = true; testWs.close(); resolve(false) }
-    }, 5000)
+
+    testWs.onopen = () => {
+      testWs.send(buildAuthFrameShared(testToken))
+    }
+    testWs.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data)
+        if (data.type === 'auth_ok') finish(true)
+        else if (data.type === 'auth_err') finish(false)
+      } catch {}
+    }
+    testWs.onerror = () => finish(false)
+    testWs.onclose = () => finish(false)
+    setTimeout(() => finish(false), 5000)
   })
 }
 
@@ -357,9 +386,13 @@ export function currentAuthToken(): string | null {
 export function httpGet<T = any>(path: string): Promise<T> {
   // X-Auth-Token 统一鉴权（lib/authFetch.ts）：本模块因循环依赖
   // （auth store → 本模块）不能引 store，但 connect() 已把同一 token
-  // 存进模块级变量——单一来源，直接复用。
+  // 存进模块级变量——单一来源，直接复用。S26（2026-12-02）：query token
+  // 载体退役后这里成为 REST 取数的头载体单点——补 localStorage 兜底
+  // （浏览器手动登录路径的预连接取数；内存优先取最新认证态，与 useSSE
+  // 同口径），否则 WS 未连上时的调用恒裸奔 401。
+  const stored = token || localStorage.getItem('nemesisbot_auth_token')
   return fetch(apiUrl(path), {
-    headers: token ? { 'X-Auth-Token': token } : {},
+    headers: stored ? { 'X-Auth-Token': stored } : {},
   }).then(res => {
     if (!res.ok) throw new Error('HTTP ' + res.status)
     return res.json()

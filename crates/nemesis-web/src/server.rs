@@ -3116,8 +3116,10 @@ fn auth_exempt_path(path: &str) -> bool {
         || path == "/api/relay/status"
 }
 
-/// 从请求提取 token：`X-Auth-Token` 头 → `?token=` 查询参数 →
-/// `Authorization: Bearer`。查询参数兜底 EventSource（SSE 无法携带自定义头）。
+/// 从请求提取 token：`X-Auth-Token` 头 → `Authorization: Bearer`。
+/// S26：`?token=` 查询参数接受路径已整体移除（凭据不进 URL——代理/访问
+/// 日志泄露面；缺凭据 loud 401，不留兼容期）。浏览器 EventSource 的
+/// SSE 接入改走 fetch-based（自定义头），前端 `useSSE.ts` 已迁移。
 fn extract_request_token(req: &axum::extract::Request) -> Option<String> {
     if let Some(v) = req
         .headers()
@@ -3125,16 +3127,6 @@ fn extract_request_token(req: &axum::extract::Request) -> Option<String> {
         .and_then(|v| v.to_str().ok())
     {
         return Some(v.to_string());
-    }
-    #[derive(serde::Deserialize)]
-    struct TokenQuery {
-        token: Option<String>,
-    }
-    if let Ok(q) = axum::extract::Query::<TokenQuery>::try_from_uri(req.uri())
-        && let Some(t) = q.token.as_deref()
-        && !t.is_empty()
-    {
-        return Some(t.to_string());
     }
     if let Some(v) = req
         .headers()
@@ -3151,31 +3143,34 @@ fn extract_request_token(req: &axum::extract::Request) -> Option<String> {
 /// 已注册路由）。空 expected token 恒放行（`verify_token` 文档化约定——默认
 /// 部署与既有测试零影响）；非空 token 时 REST 与 `/ws` 信任边界一致（此前
 /// token 只保护 `/ws`，`/api/config`、`/api/chat/stream` 等全部裸奔）。
-/// workflow-chat 的 WS 升级（`<ws_path>?workflow_chat=&pwd=`）自带
-/// per-workflow 密码闸（`websocket_handler`），不持 dashboard token——**只对
-/// WS 路径放行**；其余路径带 `workflow_chat=` 照常鉴权（否则构成查询参数
-/// 旁路，任何端点拼上该键即可绕过整个 auth 闸）。
+/// S26 后三条 WS 升级面的凭据闸整体下沉到连接内首帧认证（见函数体注释）——
+/// HTTP 层对升级路径放行、凭据不进 query（workflow-chat 凭据同样在 auth
+/// 帧体，query 特判已退役）。
 pub(crate) async fn auth_middleware(
     AxumState(state): AxumState<Arc<AppState>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
     ws_path: &str,
 ) -> axum::response::Response {
-    let is_workflow_chat_upgrade = req.uri().path() == ws_path
-        && req
-            .uri()
-            .query()
-            .map(|q| q.split('&').any(|p| p.starts_with("workflow_chat=")))
-            .unwrap_or(false);
-    if is_workflow_chat_upgrade || auth_exempt_path(req.uri().path()) {
+    // S26：三条 WS 升级面（主 `/ws`、`/ws/pty`、`/ws/vm-display`）的凭据闸
+    // 已下沉到连接内首帧认证态机（`ws_auth::authenticate_socket`）——升级
+    // 请求不再携带凭据（query token 接受路径整体移除），HTTP 层放行升级，
+    // 未认证连接进不了业务会话（auth_err + 断开；原 401 语义等价迁移）。
+    // drive-by 闸对升级请求由各升级 handler 自己跑（三处均在场）。
+    // workflow-chat 凭据同样在 auth 帧体（`verify_first_frame_auth`），
+    // query 特判退役。
+    let is_ws_upgrade = req.uri().path() == ws_path
+        || req.uri().path() == "/ws/pty"
+        || req.uri().path() == "/ws/vm-display";
+    if is_ws_upgrade || auth_exempt_path(req.uri().path()) {
         return next.run(req).await;
     }
     // BUG-20261130-094：HTTP 控制面 drive-by 闸（与 WS 三升级面 + websocket
     // 通道同源谓词 `bootstrap_driveby_allowed`，R3473 只闸了 WS 升级面）。
     // REST 面同样受「引导凭据 × 浏览器 drive-by」：CORS 预检放行依赖
     // config.cors.json（`allow_localhost` 缺省 true = 任意本机端口 origin
-    // 可过预检），鉴权 token 可走 `?token=` 查询参数（免自定义头 = 免
-    // 预检）——引导态 token 是已知常量/空，预检与鉴权双闸皆虚设。此处
+    // 可过预检）——引导态 token 是已知常量/空，预检闸虚设（S26 起 REST
+    // 面也不收 `?token=`，凭据只走头，此面无旁路）。此处
     // 服务端同源校验不依赖浏览器 CORS 语义；正式凭据态闸关（token 即
     // 访问控制，反代/远程拓扑零影响）。
     if !nemesis_utils::ws_origin::bootstrap_driveby_allowed(

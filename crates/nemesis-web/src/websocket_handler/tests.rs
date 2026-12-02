@@ -367,15 +367,18 @@ fn test_broadcast_to_session_no_queue() {
 }
 
 #[test]
-fn test_ws_query_deserialize() {
-    let query: WsQuery = serde_json::from_str(r#"{"token":"my-token"}"#).unwrap();
-    assert_eq!(query.token, Some("my-token".to_string()));
+fn test_auth_frame_parse_with_token() {
+    let frame =
+        nemesis_utils::ws_first_auth::parse_auth_frame(r#"{"type":"auth","token":"my-token"}"#)
+            .expect("auth frame must parse");
+    assert_eq!(frame.token.as_deref(), Some("my-token"));
 }
 
 #[test]
-fn test_ws_query_deserialize_no_token() {
-    let query: WsQuery = serde_json::from_str(r#"{}"#).unwrap();
-    assert_eq!(query.token, None);
+fn test_auth_frame_parse_no_token() {
+    let frame = nemesis_utils::ws_first_auth::parse_auth_frame(r#"{"type":"auth"}"#)
+        .expect("bare auth frame must parse (bootstrap state)");
+    assert_eq!(frame.token, None);
 }
 
 #[test]
@@ -535,9 +538,10 @@ fn test_broadcast_to_session_nonexistent() {
 }
 
 #[test]
-fn test_ws_query_with_empty_token() {
-    let query: WsQuery = serde_json::from_str(r#"{"token":""}"#).unwrap();
-    assert_eq!(query.token, Some("".to_string()));
+fn test_auth_frame_with_empty_token() {
+    let frame = nemesis_utils::ws_first_auth::parse_auth_frame(r#"{"type":"auth","token":""}"#)
+        .expect("empty-string token must parse");
+    assert_eq!(frame.token.as_deref(), Some(""));
 }
 
 #[test]
@@ -1203,9 +1207,11 @@ async fn test_send_queue_ping_nonblocking_not_hi_channel() {
 }
 
 #[test]
-fn test_ws_query_deserialize_with_special_chars() {
-    let query: WsQuery = serde_json::from_str(r#"{"token":"abc123!@#$"}"#).unwrap();
-    assert_eq!(query.token, Some("abc123!@#$".to_string()));
+fn test_auth_frame_parse_with_special_chars_token() {
+    let frame =
+        nemesis_utils::ws_first_auth::parse_auth_frame(r#"{"type":"auth","token":"abc123!@#$"}"#)
+            .expect("special-chars token must parse");
+    assert_eq!(frame.token.as_deref(), Some("abc123!@#$"));
 }
 
 #[tokio::test]

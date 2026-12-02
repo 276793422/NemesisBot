@@ -272,10 +272,30 @@ class NemesisBot:
         return asyncio.run(self._send_async(prompt, timeout))
 
     async def _send_async(self, prompt: str, timeout: float) -> str:
+        # S26 首帧认证：URL 恒净（query token 载体已退役），连接后先发
+        # auth 帧，等服务端 auth_ok 才发业务帧（auth_err / 断开 / 超时均
+        # 报错）。空 token 发裸 {"type":"auth"}（引导态形态）。
         uri = f"ws://127.0.0.1:{self.ws_port}/ws"
-        if self.auth_token:
-            uri = f"{uri}?token={self.auth_token}"
         async with websockets.connect(uri, open_timeout=10) as ws:
+            auth_frame: dict = {"type": "auth"}
+            if self.auth_token:
+                auth_frame["token"] = self.auth_token
+            await ws.send(json.dumps(auth_frame))
+            auth_deadline = asyncio.get_running_loop().time() + 10.0
+            while True:
+                remaining = auth_deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise NemesisBotError("auth handshake timed out after 10s")
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    raise NemesisBotError("auth handshake timed out after 10s") from None
+                frame = json.loads(raw)
+                if frame.get("type") == "auth_ok":
+                    break
+                if frame.get("type") == "auth_err":
+                    raise NemesisBotError("authentication rejected")
+                # 认证窗口抢跑的其它帧：跳过
             send_frame = {
                 "type": "message",
                 "module": "chat",

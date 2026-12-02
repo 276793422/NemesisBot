@@ -1,4 +1,6 @@
 // W2（2026-09-23）回归钉：显式 disconnect() 必须取消已排程的重连定时器。
+// S26（2026-12-02）：URL 不再携带凭据（query token 退役）——connect 的
+// token 断言改在 onopen 的 auth 帧体上验；auth_ok 前状态停 connecting。
 //
 // 修复前：reconnect() 裸 setTimeout 不留句柄，disconnect() 只置 manualClose——
 // 定时器到点照样 connect()，显式断开后的连接「死而复生」（审计场景：切换
@@ -120,7 +122,13 @@ describe('W2：disconnect 取消已排程重连', () => {
     // 叠加一个幽灵重连（实例数 3）。推进完整退避窗口验证不发生。
     expect(FakeWebSocket.instances).toHaveLength(2)
     expect(wsStatus.value).toBe('connecting')
-    expect(lastSocket().url).toContain('tok2')
+    // S26：URL 恒净，新凭据 tok2 在 onopen 的 auth 帧体（不再进 query）
+    expect(lastSocket().url).not.toContain('token=')
+    const fresh = lastSocket()
+    fresh.readyState = FakeWebSocket.OPEN
+    fresh.onopen?.()
+    expect(JSON.parse(fresh.sent[0])).toEqual({ type: 'auth', token: 'tok2' })
+    // 不派发 auth_ok：心跳不启动，下方 60s 推进仍是纯粹的无幽灵重连窗口
     await vi.advanceTimersByTimeAsync(60_000)
     expect(FakeWebSocket.instances, '不得出现幽灵重连').toHaveLength(2)
   })
@@ -146,14 +154,17 @@ describe('W7：被取代的旧 socket 迟到回调不得误杀新连接', () => 
     const fresh = lastSocket()
 
     fresh.readyState = FakeWebSocket.OPEN
-    fresh.onopen?.() // 新连接就绪，心跳已排程
+    fresh.onopen?.()
+    // S26：auth_ok 后业务会话开闸、心跳才排程
+    fresh.onmessage?.({ data: JSON.stringify({ type: 'auth_ok' }) })
 
     stale.onclose?.({ code: 1006 }) // 旧 socket 的关闭事件此刻才迟到
 
     expect(wsStatus.value, '必须保持新连接的 connected').toBe('connected')
     await vi.advanceTimersByTimeAsync(30_000)
-    expect(fresh.sent, '新连接心跳必须存活（旧 bug 的迟到 onclose 会误停心跳）').toHaveLength(1)
-    expect(fresh.sent[0]).toContain('heartbeat')
+    expect(fresh.sent, '新连接心跳必须存活（旧 bug 的迟到 onclose 会误停心跳）').toHaveLength(2)
+    expect(JSON.parse(fresh.sent[0]).type).toBe('auth')
+    expect(fresh.sent[1]).toContain('heartbeat')
     // BUG-20261121-005 起心跳带 pong 半开检测：不回 pong 的话下个周期会
     // 判半开走重连（合法新行为，与本测试「迟到回调不得误杀」无关）——
     // 回 pong 保持连接存活，验证窗口才纯粹。
@@ -176,7 +187,11 @@ describe('W7：被取代的旧 socket 迟到回调不得误杀新连接', () => 
 
     fresh.readyState = FakeWebSocket.OPEN
     fresh.onopen?.()
-    expect(fresh.sent, '入队消息必须在 onopen 后经新 socket 冲出').toHaveLength(1)
+    // S26：onopen 只发 auth 帧，业务消息仍压队（认证窗口不外发）
+    expect(fresh.sent.map((m) => JSON.parse(m).type)).toEqual(['auth'])
+    fresh.onmessage?.({ data: JSON.stringify({ type: 'auth_ok' }) })
+    expect(fresh.sent, '入队消息必须在 auth_ok 后经新 socket 冲出').toHaveLength(2)
+    expect(JSON.parse(fresh.sent[1]).data.content).toBe('hi')
     expect(FakeWebSocket.instances, '不得再造第 3 个 socket').toHaveLength(2)
   })
 

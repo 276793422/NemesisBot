@@ -2,8 +2,8 @@
 //! that `extra_tests.rs` (auth/legacy happy paths) does not reach, all via a
 //! real axum server on an ephemeral 127.0.0.1 port + tokio-tungstenite client:
 //!
-//! - `handle_websocket_upgrade` workflow-chat password arm: wrong pwd → 401,
-//!   correct pwd → upgrade proceeds (163-173)
+//! - workflow-chat 首帧认证 arm（S26：凭据在 auth 帧体）：wrong pwd →
+//!   auth_err、correct pwd → auth_ok + workflow-chat 会话
 //! - request-type message with no WS router configured → `response_err`
 //!   "ws router not configured" echoed on the socket (286-295)
 //! - workflow_chat module message spawn block (304-320; unknown cmd → warn,
@@ -123,12 +123,40 @@ async fn start_server(state: Arc<AppState>) -> std::net::SocketAddr {
     addr
 }
 
-async fn connect_url(addr: &std::net::SocketAddr, query: &str) -> WsStream {
-    let url = format!("ws://{}/ws{}", addr, query);
+/// 裸连接 /ws（无认证——workflow-chat 首帧认证语义测试用）。
+async fn connect_raw(addr: &std::net::SocketAddr) -> WsStream {
+    let url = format!("ws://{}/ws", addr);
     tokio_tungstenite::connect_async(url)
         .await
         .expect("connect")
         .0
+}
+
+/// 发一条 auth 帧并等回执（返回服务端第一帧文本）。
+async fn send_auth_and_read(ws: &mut WsStream, frame: String) -> String {
+    ws.send(WsMessage::Text(frame.into())).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("auth reply within 3s")
+        .expect("stream open")
+        .expect("ws ok");
+    match reply {
+        WsMessage::Text(t) => t.to_string(),
+        other => panic!("expected text auth reply, got {other:?}"),
+    }
+}
+
+/// S26 首帧认证客户端 helper：连接 → 发引导态 auth 帧（服务端空 token
+/// 任意放行）→ 等 auth_ok → 返回流。auth_ok 不到手即 panic。
+async fn connect_url(addr: &std::net::SocketAddr) -> WsStream {
+    let mut ws = connect_raw(addr).await;
+    let reply = send_auth_and_read(&mut ws, r#"{"type":"auth"}"#.to_string()).await;
+    assert_eq!(
+        reply,
+        nemesis_utils::ws_first_auth::AUTH_OK_TEXT,
+        "bootstrap auth must succeed; got: {reply}"
+    );
+    ws
 }
 
 /// Read the next TEXT message, skipping protocol-level Pong/Ping frames.
@@ -158,11 +186,11 @@ async fn assert_loop_alive(ws: &mut WsStream) {
     assert_eq!(v["cmd"], "pong", "loop must still respond, got: {}", pong);
 }
 
-// workflow-chat password auth (handle_websocket_upgrade)
+// workflow-chat password auth（S26 首帧认证：凭据在 auth 帧体）
 
 #[tokio::test]
-async fn workflow_chat_wrong_password_rejects_upgrade_with_401() {
-    // 升级闸要求 index 能解析到已注册工作流（engine 缺失/未知 index 都在
+async fn workflow_chat_wrong_password_yields_auth_err() {
+    // auth 态机要求 index 能解析到已注册工作流（engine 缺失/未知 index 都在
     // 密码检查之前就被拒），所以这里必须先注册一个真工作流拿规范 index。
     let engine = Arc::new(nemesis_workflow::engine::WorkflowEngine::new());
     let index = register_chat_wf(&engine, "PwdWf");
@@ -173,27 +201,23 @@ async fn workflow_chat_wrong_password_rejects_upgrade_with_401() {
         .expect("set password");
     let addr = start_server(state).await;
 
-    // Raw HTTP upgrade probe (same technique as extra_tests) to see the 401.
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let req = format!(
-        "GET /ws?workflow_chat={}&pwd=wrong HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-        index
-    );
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut buf = [0u8; 1024];
-    let n = stream.read(&mut buf).await.unwrap();
-    let resp = String::from_utf8_lossy(&buf[..n]);
-    assert!(
-        resp.starts_with("HTTP/1.1 401"),
-        "wrong workflow-chat pwd must 401, got: {}",
-        resp.lines().next().unwrap_or("")
+    // 升级照常放行（HTTP 层无凭据闸）；错误 pwd 的 auth 帧 → auth_err。
+    let mut ws = connect_raw(&addr).await;
+    let reply = send_auth_and_read(
+        &mut ws,
+        format!(r#"{{"type":"auth","workflow_chat":"{index}","pwd":"wrong"}}"#),
+    )
+    .await;
+    assert_eq!(
+        reply,
+        nemesis_utils::ws_first_auth::AUTH_ERR_TEXT,
+        "wrong workflow-chat pwd must auth_err, got: {reply}"
     );
 }
 
 #[tokio::test]
-async fn workflow_chat_correct_password_allows_upgrade() {
-    // 同上：先注册真工作流拿规范 index，升级闸才能通过解析进入密码检查。
+async fn workflow_chat_correct_password_authenticates_session() {
+    // 同上：先注册真工作流拿规范 index，auth 裁决才能通过解析进入密码检查。
     let engine = Arc::new(nemesis_workflow::engine::WorkflowEngine::new());
     let index = register_chat_wf(&engine, "PwdOkWf");
     let state = make_state(None, Some(engine));
@@ -203,8 +227,18 @@ async fn workflow_chat_correct_password_allows_upgrade() {
         .expect("set password");
     let addr = start_server(state).await;
 
-    let mut ws = connect_url(&addr, &format!("?workflow_chat={index}&pwd=s3cret")).await;
-    // Upgrade succeeded; the session is a workflow-chat session. Probe the
+    let mut ws = connect_raw(&addr).await;
+    let reply = send_auth_and_read(
+        &mut ws,
+        format!(r#"{{"type":"auth","workflow_chat":"{index}","pwd":"s3cret"}}"#),
+    )
+    .await;
+    assert_eq!(
+        reply,
+        nemesis_utils::ws_first_auth::AUTH_OK_TEXT,
+        "correct pwd must auth_ok, got: {reply}"
+    );
+    // 认证后的会话是 workflow-chat 会话。Probe the
     // loop with a workflow_chat-module frame (heartbeat and every other
     // module is capability-denied for this auth method) — the bound session
     // resolves history_request against its own workflow without an index.
@@ -229,7 +263,7 @@ async fn workflow_chat_correct_password_allows_upgrade() {
 async fn request_without_router_gets_error_response() {
     let state = make_state(None, None); // ws_router = None
     let addr = start_server(state).await;
-    let mut ws = connect_url(&addr, "").await;
+    let mut ws = connect_url(&addr).await;
 
     ws.send(WsMessage::Text(
         r#"{"type":"request","module":"chat","cmd":"list","id":"r1","data":{}}"#.into(),
@@ -253,7 +287,7 @@ async fn request_without_router_gets_error_response() {
 async fn workflow_chat_module_message_is_spawned_and_loop_survives() {
     let state = make_state(None, None); // workflow_engine = None
     let addr = start_server(state).await;
-    let mut ws = connect_url(&addr, "").await;
+    let mut ws = connect_url(&addr).await;
 
     // Unknown cmd → the spawned handler returns Err → warn; no reply is sent.
     ws.send(WsMessage::Text(
@@ -272,7 +306,7 @@ async fn workflow_chat_module_message_is_spawned_and_loop_survives() {
 async fn chat_send_with_no_inbound_channel_is_dropped_with_warning() {
     let state = make_state(None, None); // inbound_tx = None
     let addr = start_server(state).await;
-    let mut ws = connect_url(&addr, "").await;
+    let mut ws = connect_url(&addr).await;
 
     ws.send(WsMessage::Text(
         r#"{"type":"message","module":"chat","cmd":"send","data":{"content":"dropped"}}"#.into(),
@@ -289,7 +323,7 @@ async fn chat_send_with_closed_inbound_channel_warns_and_survives() {
     drop(rx); // channel closed → tx.send fails
     let state = make_state(Some(tx), None);
     let addr = start_server(state).await;
-    let mut ws = connect_url(&addr, "").await;
+    let mut ws = connect_url(&addr).await;
 
     ws.send(WsMessage::Text(
         r#"{"type":"message","module":"chat","cmd":"send","data":{"content":"to closed bus"}}"#
@@ -306,7 +340,7 @@ async fn chat_send_with_closed_inbound_channel_warns_and_survives() {
 async fn protocol_ping_frame_receives_text_pong() {
     let state = make_state(None, None);
     let addr = start_server(state).await;
-    let mut ws = connect_url(&addr, "").await;
+    let mut ws = connect_url(&addr).await;
 
     ws.send(WsMessage::Ping(vec![1, 2, 3].into()))
         .await
@@ -321,7 +355,7 @@ async fn protocol_ping_frame_receives_text_pong() {
 async fn abrupt_client_drop_ends_stream_and_cleans_up_session() {
     let state = make_state(None, None);
     let addr = start_server(state.clone()).await;
-    let mut ws = connect_url(&addr, "").await;
+    let mut ws = connect_url(&addr).await;
 
     // Connection is up → session count is 1.
     assert_eq!(

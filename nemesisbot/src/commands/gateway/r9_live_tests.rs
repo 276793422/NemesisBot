@@ -1355,7 +1355,8 @@ fn r10_install_cluster_app_config_lagged(
     .expect("write config.cluster.json");
 }
 
-/// 手搓最小 RFC6455 客户端：连 /ws?token=<token>，升级后发一条掩码文本帧
+/// 手搓最小 RFC6455 客户端：连 /ws（S26：URL 恒净，凭据走连接内首帧 auth
+/// 帧），升级后先发 auth 帧、auth_ok 才发业务帧
 /// {"type":"request","module":<module>,"cmd":<cmd>,"reqId":<req_id>,"data":...}，
 /// 然后读回**一帧**文本响应并解析为 JSON 返回（信封 type=response，data/error 见 protocol.rs）。
 /// 为本批 heartbeat-d（agent.stop 无 HTTP 路由）与 dual-node 伪造错误回调批
@@ -1407,7 +1408,7 @@ fn r10_wsapi_request(
 
     let key_bytes: [u8; 16] = core::array::from_fn(|i| (i as u8).wrapping_mul(31).wrapping_add(7));
     let req = format!(
-        "GET /ws?token={token} HTTP/1.1\r\n\
+        "GET /ws HTTP/1.1\r\n\
          Host: 127.0.0.1:{web_port}\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
@@ -1432,6 +1433,8 @@ fn r10_wsapi_request(
                     return Err("handshake header too large".into());
                 }
             }
+            // EOF 显式报错（Ok(0) 不走 read timeout——忙等 continue 会死循环）。
+            Ok(0) => return Err("handshake: connection closed before header complete".into()),
             Ok(_) => continue,
             Err(e) => return Err(format!("handshake read: {e}")),
         }
@@ -1444,43 +1447,33 @@ fn r10_wsapi_request(
         ));
     }
 
-    // 掩码文本帧（客户端→服务端必须掩码；请求 payload 远小于 125，无需扩展长度）。
-    let payload = match data {
-        Some(d) => serde_json::json!({
-            "type": "request", "module": module, "cmd": cmd,
-            "reqId": req_id, "data": d,
-        })
-        .to_string(),
-        None => serde_json::json!({
-            "type": "request", "module": module, "cmd": cmd, "reqId": req_id,
-        })
-        .to_string(),
-    };
+    // 掩码文本帧发送（客户端→服务端必须掩码；payload 远小于 125，无需扩展长度）。
     let mask = [0x5au8, 0xa5, 0x37, 0xc3];
-    let plen_bytes = payload.as_bytes();
-    let mut frame = Vec::with_capacity(plen_bytes.len() + 16);
-    frame.push(0x81u8);
-    match plen_bytes.len() {
-        n if n < 126 => frame.push(0x80u8 | n as u8),
-        n if n < 65536 => {
-            frame.push(0x80u8 | 126);
-            frame.extend_from_slice(&(n as u16).to_be_bytes());
+    let send_masked_text = |s: &mut std::net::TcpStream, payload: &str| -> Result<(), String> {
+        let plen_bytes = payload.as_bytes();
+        let mut frame = Vec::with_capacity(plen_bytes.len() + 16);
+        frame.push(0x81u8);
+        match plen_bytes.len() {
+            n if n < 126 => frame.push(0x80u8 | n as u8),
+            n if n < 65536 => {
+                frame.push(0x80u8 | 126);
+                frame.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+            n => {
+                frame.push(0x80u8 | 127);
+                frame.extend_from_slice(&(n as u64).to_be_bytes());
+            }
         }
-        n => {
-            frame.push(0x80u8 | 127);
-            frame.extend_from_slice(&(n as u64).to_be_bytes());
-        }
-    }
-    frame.extend_from_slice(&mask);
-    frame.extend(
-        payload
-            .as_bytes()
-            .iter()
-            .zip(mask.iter().cycle())
-            .map(|(b, m)| b ^ m),
-    );
-    s.write_all(&frame)
-        .map_err(|e| format!("frame write: {e}"))?;
+        frame.extend_from_slice(&mask);
+        frame.extend(
+            payload
+                .as_bytes()
+                .iter()
+                .zip(mask.iter().cycle())
+                .map(|(b, m)| b ^ m),
+        );
+        s.write_all(&frame).map_err(|e| format!("frame write: {e}"))
+    };
 
     // 读一帧服务端响应（server→client 不掩码；支持 7/16/64-bit 三档长度）。
     // BUG-20261120-021 横向补齐：服务端加了 Ping 保活（writer tick 空闲臂发
@@ -1493,51 +1486,78 @@ fn r10_wsapi_request(
             .map_err(|e| format!("ws read: {e}"))?;
         Ok(buf)
     }
-    let (opcode, raw) = loop {
-        let hdr = read_exact_n(&mut s, 2)?;
-        let opcode = hdr[0] & 0x0f;
-        let len7 = (hdr[1] & 0x7f) as usize;
-        let plen = match len7 {
-            126 => {
-                let ext = read_exact_n(&mut s, 2)?;
-                u16::from_be_bytes([ext[0], ext[1]]) as usize
+    let read_text_frame = |s: &mut std::net::TcpStream| -> Result<String, String> {
+        loop {
+            let hdr = read_exact_n(s, 2)?;
+            let opcode = hdr[0] & 0x0f;
+            let len7 = (hdr[1] & 0x7f) as usize;
+            let plen = match len7 {
+                126 => {
+                    let ext = read_exact_n(s, 2)?;
+                    u16::from_be_bytes([ext[0], ext[1]]) as usize
+                }
+                127 => {
+                    let ext = read_exact_n(s, 8)?;
+                    u64::from_be_bytes(ext.try_into().unwrap()) as usize
+                }
+                n => n,
+            };
+            if opcode == 0x9 {
+                // Ping → 掩码 Pong（同 payload 回显）+ 继续读下一帧。
+                let ping_payload = read_exact_n(s, plen)?;
+                let mut pong = Vec::with_capacity(ping_payload.len() + 8);
+                pong.push(0x8au8);
+                pong.push(0x80u8 | ping_payload.len() as u8);
+                pong.extend_from_slice(&mask);
+                pong.extend(
+                    ping_payload
+                        .iter()
+                        .zip(mask.iter().cycle())
+                        .map(|(b, m)| b ^ m),
+                );
+                s.write_all(&pong).map_err(|e| format!("pong write: {e}"))?;
+                continue;
             }
-            127 => {
-                let ext = read_exact_n(&mut s, 8)?;
-                u64::from_be_bytes(ext.try_into().unwrap()) as usize
+            if opcode != 0x1 && opcode != 0x8 {
+                return Err(format!("unexpected ws opcode {opcode:#04x}"));
             }
-            n => n,
-        };
-        if opcode == 0x9 {
-            // Ping → 掩码 Pong（同 payload 回显）+ 继续读下一帧。
-            let ping_payload = read_exact_n(&mut s, plen)?;
-            let mut pong = Vec::with_capacity(ping_payload.len() + 8);
-            pong.push(0x8au8);
-            pong.push(0x80u8 | ping_payload.len() as u8);
-            pong.extend_from_slice(&mask);
-            pong.extend(
-                ping_payload
-                    .iter()
-                    .zip(mask.iter().cycle())
-                    .map(|(b, m)| b ^ m),
-            );
-            s.write_all(&pong).map_err(|e| format!("pong write: {e}"))?;
-            continue;
+            if plen > 1024 * 1024 {
+                return Err(format!("response payload too large: {plen}"));
+            }
+            let raw = read_exact_n(s, plen)?;
+            if opcode == 0x8 {
+                return Err("connection closed by server".into());
+            }
+            return Ok(String::from_utf8_lossy(&raw).into_owned());
         }
-        if opcode != 0x1 && opcode != 0x8 {
-            return Err(format!("unexpected ws opcode {opcode:#04x}"));
-        }
-        if plen > 1024 * 1024 {
-            return Err(format!("response payload too large: {plen}"));
-        }
-        let raw = read_exact_n(&mut s, plen)?;
-        break (opcode, raw);
     };
-    if opcode == 0x8 {
-        return Err("connection closed by server".into());
+
+    // S26 首帧认证：升级成功后先发 auth 帧，auth_ok 才发业务帧。
+    let auth_payload = serde_json::json!({ "type": "auth", "token": token }).to_string();
+    send_masked_text(&mut s, &auth_payload)?;
+    let auth_reply = read_text_frame(&mut s)?;
+    let auth_v: serde_json::Value = serde_json::from_str(&auth_reply)
+        .map_err(|e| format!("auth reply json: {e}: {auth_reply}"))?;
+    if auth_v.get("type").and_then(|t| t.as_str()) != Some("auth_ok") {
+        return Err(format!("auth rejected: {auth_reply}"));
     }
-    serde_json::from_slice(&raw)
-        .map_err(|e| format!("response json: {e}: {}", String::from_utf8_lossy(&raw)))
+
+    // 业务帧（auth 后）。
+    let payload = match data {
+        Some(d) => serde_json::json!({
+            "type": "request", "module": module, "cmd": cmd,
+            "reqId": req_id, "data": d,
+        })
+        .to_string(),
+        None => serde_json::json!({
+            "type": "request", "module": module, "cmd": cmd, "reqId": req_id,
+        })
+        .to_string(),
+    };
+    send_masked_text(&mut s, &payload)?;
+
+    let raw = read_text_frame(&mut s)?;
+    serde_json::from_str(&raw).map_err(|e| format!("response json: {e}: {raw}"))
 }
 
 /// agent.stop 薄封装（无返回数据需求；失败即整串错误消息）。

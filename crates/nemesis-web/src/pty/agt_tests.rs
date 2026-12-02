@@ -111,12 +111,31 @@ async fn agt_start_server(state: Arc<AppState>) -> std::net::SocketAddr {
 type AgtWs =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// S26 首帧认证客户端 helper：连接 → 发引导态 auth 帧（服务端空 token
+/// 任意放行）→ 等 auth_ok → 返回流。auth_ok 不到手即 panic。
 async fn agt_connect(addr: std::net::SocketAddr, query: &str) -> AgtWs {
     let url = format!("ws://{}/ws/pty{}", addr, query);
-    tokio_tungstenite::connect_async(url)
+    let mut ws = tokio_tungstenite::connect_async(url)
         .await
         .expect("ws connect")
-        .0
+        .0;
+    ws.send(WsMessage::Text(r#"{"type":"auth"}"#.into()))
+        .await
+        .expect("send auth frame");
+    let first = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("auth reply within 3s")
+        .expect("stream open")
+        .expect("ws ok");
+    match first {
+        WsMessage::Text(t) => assert_eq!(
+            t.as_str(),
+            nemesis_utils::ws_first_auth::AUTH_OK_TEXT,
+            "bootstrap auth must succeed; got: {t}"
+        ),
+        other => panic!("expected auth_ok text frame, got: {other:?}"),
+    }
+    ws
 }
 
 /// 收帧直到出现标记；自动应答 ConPTY DSR 活性检查（同 tests）。

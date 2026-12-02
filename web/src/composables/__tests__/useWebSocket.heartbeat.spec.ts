@@ -45,6 +45,11 @@ class FakeWebSocket {
     this.onclose?.({ code: 1006 })
   }
 
+  /** S26 服务端 auth_ok 帧到达（业务会话开闸）。 */
+  deliverAuthOk() {
+    this.onmessage?.({ data: JSON.stringify({ type: 'auth_ok' }) })
+  }
+
   /** 服务端 heartbeat.pong 帧到达。 */
   deliverPong() {
     this.onmessage?.({
@@ -92,18 +97,22 @@ describe('BUG-20261121-005：heartbeat pong 半开连接检测', () => {
     const sock = lastSocket()
     sock.readyState = FakeWebSocket.OPEN
     sock.onopen?.()
+    sock.deliverAuthOk()
+    expect(sock.sent, 'open + auth_ok 只发 auth 帧').toHaveLength(1)
+    expect(sock.sent[0]).toContain('"auth"')
 
     // 第 1 个周期：发出 ping。
     await vi.advanceTimersByTimeAsync(30_000)
-    expect(sock.sent, '周期 1 发出 heartbeat.ping').toHaveLength(1)
-    expect(sock.sent[0]).toContain('"ping"')
+    expect(sock.sent, '周期 1 发出 heartbeat.ping').toHaveLength(2)
+    expect(sock.sent[1]).toContain('"ping"')
     // pong 到达，解除半开嫌疑。
     sock.deliverPong()
 
     // 第 2 个周期：正常继续（修复前 pong 被无视也无妨；修复后必须有 pong
     // 才能持续存活——这里验证 pong 消费路径本身工作）。
     await vi.advanceTimersByTimeAsync(30_000)
-    expect(sock.sent, 'pong 到达后周期 2 照常 ping').toHaveLength(2)
+    expect(sock.sent, 'pong 到达后周期 2 照常 ping').toHaveLength(3)
+    expect(sock.sent[2]).toContain('"ping"')
     sock.deliverPong()
     expect(FakeWebSocket.instances, 'pong 正常时不重连').toHaveLength(1)
     expect(wsStatus.value).toBe('connected')
@@ -114,10 +123,11 @@ describe('BUG-20261121-005：heartbeat pong 半开连接检测', () => {
     const sock = lastSocket()
     sock.readyState = FakeWebSocket.OPEN
     sock.onopen?.()
+    sock.deliverAuthOk()
 
     // 周期 1：ping 发出，无 pong。
     await vi.advanceTimersByTimeAsync(30_000)
-    expect(sock.sent).toHaveLength(1)
+    expect(sock.sent).toHaveLength(2)
 
     // 周期 2 tick：上个 ping 仍无 pong → 半开判定。
     await vi.advanceTimersByTimeAsync(30_000)
@@ -134,6 +144,7 @@ describe('BUG-20261121-005：heartbeat pong 半开连接检测', () => {
     const first = lastSocket()
     first.readyState = FakeWebSocket.OPEN
     first.onopen?.()
+    first.deliverAuthOk()
 
     // 半开链：ping 1（无 pong）→ 30s 后半开 close → 重连。
     await vi.advanceTimersByTimeAsync(30_000)
@@ -143,13 +154,14 @@ describe('BUG-20261121-005：heartbeat pong 半开连接检测', () => {
     expect(second).not.toBe(first)
     second.readyState = FakeWebSocket.OPEN
     second.onopen?.()
+    second.deliverAuthOk()
 
     // 新连接：周期 1 正常 ping（pendingPing 已被 onopen 重置）。
     await vi.advanceTimersByTimeAsync(30_000)
-    expect(second.sent, '新连接周期 1 照常 ping').toHaveLength(1)
+    expect(second.sent, '新连接周期 1 照常 ping').toHaveLength(2)
     second.deliverPong()
     await vi.advanceTimersByTimeAsync(30_000)
-    expect(second.sent, 'pong 后周期 2 照常 ping').toHaveLength(2)
+    expect(second.sent, 'pong 后周期 2 照常 ping').toHaveLength(3)
   })
 })
 
@@ -168,7 +180,8 @@ describe('BUG-20261121-006：disconnect 清积压队列', () => {
     const fresh = lastSocket()
     fresh.readyState = FakeWebSocket.OPEN
     fresh.onopen?.()
-    expect(fresh.sent, '上个会话积压不得经 flushQueue 复活').toHaveLength(0)
+    // sent 只有 S26 auth 帧——积压的 stale 没有复活
+    expect(fresh.sent.map((m) => JSON.parse(m).type), '上个会话积压不得经 flushQueue 复活').toEqual(['auth'])
   })
 
   it('对照：自动重连路径不经 disconnect——flush 语义保留', () => {
@@ -176,6 +189,7 @@ describe('BUG-20261121-006：disconnect 清积压队列', () => {
     const first = lastSocket()
     first.readyState = FakeWebSocket.OPEN
     first.onopen?.()
+    first.deliverAuthOk()
 
     // 服务端异常断开 → 自动重连（不走 disconnect()）。
     first.simulateAbnormalClose()
@@ -186,8 +200,9 @@ describe('BUG-20261121-006：disconnect 清积压队列', () => {
       const second = lastSocket()
       second.readyState = FakeWebSocket.OPEN
       second.onopen?.()
-      expect(second.sent, '自动重连后积压必须照常冲出').toHaveLength(1)
-      expect(second.sent[0]).toContain('queued')
+      second.deliverAuthOk()
+      expect(second.sent, '自动重连后积压必须照常冲出').toHaveLength(2)
+      expect(second.sent[1]).toContain('queued')
     })
   })
 
@@ -199,6 +214,9 @@ describe('BUG-20261121-006：disconnect 清积压队列', () => {
     expect(sock.sent).toHaveLength(0)
     sock.readyState = FakeWebSocket.OPEN
     sock.onopen?.()
-    expect(sock.sent, '未终结的断线窗口 flush 语义不变').toHaveLength(1)
+    sock.deliverAuthOk()
+    expect(sock.sent, '未终结的断线窗口 flush 语义不变').toHaveLength(2)
+    expect(JSON.parse(sock.sent[0]).type).toBe('auth')
+    expect(sock.sent[1]).toContain('hi')
   })
 })

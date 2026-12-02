@@ -1175,10 +1175,10 @@ describe('状态栏取数（statusbar 槽）', () => {
     expect(mod.skinProjection.statusVersion).toBe('')
   })
 
-  it('有 token：url 带 ?token=（encodeURIComponent）', async () => {
+  it('有 token 残留：URL 恒净（S26 query token 退役——凭据走 httpGet 的 X-Auth-Token 头）', async () => {
     localStorage.setItem('nemesisbot_auth_token', 'tk&x=1')
     h.httpGet.mockResolvedValue({})
     await setupProjection({ slots: ['statusbar'] })
-    expect(h.httpGet).toHaveBeenCalledWith(expect.stringContaining('/api/status?token=tk%26x%3D1'))
+    expect(h.httpGet).toHaveBeenCalledWith(expect.stringMatching(/\/api\/status$/))
   })
 })
