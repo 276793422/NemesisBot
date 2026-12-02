@@ -226,7 +226,7 @@ RUST_LOG=info ./nemesisbot.exe --local gateway   # 使用 run_in_background: tru
 ws://127.0.0.1:49000/ws
 ```
 
-连接建立后必须先发首帧认证帧（BUG-20261203-005：凭据不进 URL query——S26 起 query token 零语义）：
+连接建立后必须先发首帧认证帧（BUG-20261203-008：凭据不进 URL query——S26 起 query token 零语义）：
 ```json
 {"type": "auth", "token": "{auth_token}"}
 ```
