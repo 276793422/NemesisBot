@@ -698,6 +698,30 @@ fn fail_step_retry_caps_then_parks() {
 }
 
 #[test]
+fn mark_running_retry_clears_stale_finished_and_error() {
+    // 发现⑦（自持写通道交付报告）：失败重试开新尝试时，上一轮的
+    // finished_at_ms/error 必须清掉——否则时间线显示 finished_at 早于
+    // started_at 的陈旧残留。
+    let flows = FlowStore::new(&temp_ws("retry-stale"));
+    let mut inst = inst_with_steps("tpl", &[("a", KIND_LAND, "", "retry:2")]);
+    // 第 1 轮：跑 → 失败（记账 finished_at + error，回 Pending 等重试）。
+    mark_running(&flows, &mut inst);
+    let first_started = inst.steps[0].started_at_ms;
+    fail_step(&flows, &mut inst, "第一轮失败");
+    assert_eq!(inst.steps[0].status, StepStatus::Pending);
+    assert!(inst.steps[0].finished_at_ms.is_some());
+    assert!(inst.steps[0].error.is_some());
+    // 第 2 轮：重试开跑 → 残留清零，时间线不再出现 finished < started。
+    mark_running(&flows, &mut inst);
+    assert_eq!(inst.steps[0].status, StepStatus::Running);
+    assert!(inst.steps[0].finished_at_ms.is_none());
+    assert!(inst.steps[0].error.is_none());
+    assert!(inst.steps[0].started_at_ms.is_some());
+    // 首轮 started 保留记账历史（新一轮覆盖为新的 started，不回看旧值）。
+    assert_ne!(inst.steps[0].started_at_ms, first_started);
+}
+
+#[test]
 fn fail_step_continue_records_gap_and_advances() {
     let flows = FlowStore::new(&temp_ws("continue"));
     let mut inst = inst_with_steps(

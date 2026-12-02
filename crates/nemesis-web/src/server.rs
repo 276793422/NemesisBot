@@ -751,16 +751,15 @@ impl WebServer {
 
     /// M1a: spawn the tool-event pump if a receiver was injected. Called
     /// from `start`/`start_with_shutdown` alongside the status loop.
-    fn start_agent_event_pump(&self) {
-        let Some(rx) = self.agent_event_rx.as_ref().map(|rx| rx.resubscribe()) else {
-            return;
-        };
+    fn start_agent_event_pump(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let rx = self.agent_event_rx.as_ref().map(|rx| rx.resubscribe())?;
         let session_manager = self.session_manager.clone();
         let event_hub = self.event_hub.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             pump_agent_events(rx, session_manager, event_hub).await;
         });
         tracing::info!("[AgentEventPump] tool-event pump started");
+        Some(handle)
     }
 
     /// Build the Axum router with all routes.
@@ -1475,19 +1474,6 @@ impl WebServer {
             listen_addr = %self.config.listen_addr,
             "[WebServer] Starting web server"
         );
-        self.running
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-
-        let _status_handle = start_publish_status_loop(
-            self.event_hub.clone(),
-            self.session_count.clone(),
-            self.config.version.clone(),
-            self.start_time,
-            self.running.clone(),
-        );
-        // M1a: tool events → Dashboard WS push + EventHub (no-op if the
-        // gateway never injected a receiver).
-        self.start_agent_event_pump();
 
         let addr: SocketAddr = self.config.listen_addr.parse().map_err(|e| {
             tracing::error!(
@@ -1505,6 +1491,23 @@ impl WebServer {
         let actual_addr = listener
             .local_addr()
             .map_err(|e| format!("failed to get local addr: {}", e))?;
+
+        self.running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _bg_guard = ServerBackgroundGuard {
+            running: self.running.clone(),
+            status_handle: start_publish_status_loop(
+                self.event_hub.clone(),
+                self.session_count.clone(),
+                self.config.version.clone(),
+                self.start_time,
+                self.running.clone(),
+            ),
+            // M1a: tool events → Dashboard WS push + EventHub (no-op if the
+            // gateway never injected a receiver).
+            pump_handle: self.start_agent_event_pump(),
+        };
+
         tracing::info!("[WebServer] Listening on {}", actual_addr);
         // 缺陷 12 修复（2026-09-23）：必须以 with_connect_info 形态挂服务——
         // webhook handler（限流/审计）提取 ConnectInfo<SocketAddr>，裸 Router
@@ -1534,19 +1537,6 @@ impl WebServer {
             listen_addr = %self.config.listen_addr,
             "[WebServer] Starting web server with graceful shutdown"
         );
-        self.running
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-
-        let _status_handle = start_publish_status_loop(
-            self.event_hub.clone(),
-            self.session_count.clone(),
-            self.config.version.clone(),
-            self.start_time,
-            self.running.clone(),
-        );
-        // M1a: tool events → Dashboard WS push + EventHub (no-op if the
-        // gateway never injected a receiver).
-        self.start_agent_event_pump();
 
         let addr: SocketAddr = self.config.listen_addr.parse().map_err(|e| {
             tracing::error!(
@@ -1565,6 +1555,22 @@ impl WebServer {
             .local_addr()
             .map_err(|e| format!("failed to get local addr: {}", e))?;
 
+        self.running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _bg_guard = ServerBackgroundGuard {
+            running: self.running.clone(),
+            status_handle: start_publish_status_loop(
+                self.event_hub.clone(),
+                self.session_count.clone(),
+                self.config.version.clone(),
+                self.start_time,
+                self.running.clone(),
+            ),
+            // M1a: tool events → Dashboard WS push + EventHub (no-op if the
+            // gateway never injected a receiver).
+            pump_handle: self.start_agent_event_pump(),
+        };
+
         // Send the actual address immediately so the caller knows the real port.
         if let Some(tx) = bound_tx {
             let _ = tx.send(actual_addr);
@@ -1572,19 +1578,21 @@ impl WebServer {
 
         tracing::info!("[WebServer] Listening on {}", actual_addr);
 
-        tokio::select! {
-            // 缺陷 12 修复（2026-09-23）：同 start()——with_connect_info 挂载，
-            // 否则 webhook handler 的 ConnectInfo 提取必 500。
-            result = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            ) => {
-                result.map_err(|e| format!("server error: {}", e))?;
-            }
-            _ = shutdown_rx.recv() => {
-                tracing::info!("[WebServer] Shutdown signal received");
-            }
-        }
+        // 缺陷 12 修复（2026-09-23）：同 start()——with_connect_info 挂载，
+        // 否则 webhook handler 的 ConnectInfo 提取必 500。
+        // 停机收口（2026-12-03）：走 axum 原生 with_graceful_shutdown，停机信号
+        // 到达后停止接受新连接并让在飞 HTTP 请求自然写完再退；退出或被 abort 时
+        // _bg_guard 对称置 running=false 并终止状态发布循环与事件泵。
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.recv().await;
+            tracing::info!("[WebServer] Shutdown signal received");
+        })
+        .await
+        .map_err(|e| format!("server error: {}", e))?;
         Ok(())
     }
 
@@ -2968,6 +2976,27 @@ pub async fn pump_agent_events(
 // ---------------------------------------------------------------------------
 // Publish status loop (periodic SSE status push)
 // ---------------------------------------------------------------------------
+
+/// RAII guard for background tasks spawned by `WebServer::start` /
+/// `start_with_shutdown`. Guarantees `running` is cleared and both the status
+/// publish loop (5s tokio timer) and agent event pump are aborted symmetrically
+/// on normal shutdown, serve error, or external future abort/drop.
+struct ServerBackgroundGuard {
+    running: Arc<AtomicBool>,
+    status_handle: tokio::task::JoinHandle<()>,
+    pump_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for ServerBackgroundGuard {
+    fn drop(&mut self) {
+        self.running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.status_handle.abort();
+        if let Some(handle) = self.pump_handle.take() {
+            handle.abort();
+        }
+    }
+}
 
 /// Start a background task that periodically publishes status events via SSE.
 ///

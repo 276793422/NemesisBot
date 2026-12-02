@@ -2945,11 +2945,16 @@ fn save_flow_step(flows: &FlowStore, inst: &FlowInstance) {
     }
 }
 
-/// 转运行态：status=Running + started_at 记账落盘。
+/// 转运行态：status=Running + started_at 记账落盘。重试/replay 开新尝试时
+/// 同步清上一轮残留（finished_at/error）——失败重试回 Pending 后旧
+/// finished_at_ms 早于新 started_at_ms 的展示瑕疵（自持写通道交付报告
+/// 发现⑦，2026-11-03 挂账小修）。
 fn mark_running(flows: &FlowStore, inst: &mut FlowInstance) {
     if let Some(step) = inst.steps.get_mut(inst.current_step) {
         step.status = StepStatus::Running;
         step.started_at_ms = Some(now_ms());
+        step.finished_at_ms = None;
+        step.error = None;
     }
     inst.updated_at_ms = now_ms();
     save_flow_step(flows, inst);
