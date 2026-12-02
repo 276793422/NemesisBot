@@ -292,14 +292,21 @@ fn clean_workspace(workspace: &Path) -> Result<(), String> {
         // Linux 一律 unlink（remove_dir_all 对链接报错）；Windows 目录型
         // 链接（symlink/junction）需 RemoveDirectory 删 reparse 点——
         // DeleteFileW 拒绝。
+        // 韧性删除（BUG-20261202-019）：fsutil 退避重试——Windows AV/索引
+        // 器瞬时句柄是常态，此前目录/文件均单发必败即 Err 阻塞解包（同文
+        // 件临时文件删除路径早已用 remove_file_resilient，唯本路径漏网）。
+        // 上抛变体（非 resilient bool）：失败细节要进「清空工作区失败」
+        // 消息；NotFound 视为成功。
         let res = if is_real_dir || (is_link && !cfg!(unix)) {
-            std::fs::remove_dir_all(&p)
+            nemesis_utils::fsutil::remove_dir_all_retry(&p)
         } else {
-            std::fs::remove_file(&p)
+            nemesis_utils::fsutil::remove_file_retry(&p)
         };
         if let Err(e) = res {
-            // 删除挂起幻影（AV/索引器瞬时句柄）容忍到重试也失败的形态：
-            // clean 是尽力而为的清场，个别残留不阻塞解包（解包同名覆盖）。
+            // 删除挂起幻影兜底：报错但条目实际已消失（AV/索引器句柄释放
+            // 后名字已不可枚举的中间态）→ 视作清空成功。重试耗尽仍失败
+            // 且条目仍在 = 持续占用，残留会让解包同名覆盖出混合状态，
+            // Err 阻塞解包（fail-closed，调用方报错可见）。
             if is_real_dir && !p.exists() {
                 continue;
             }

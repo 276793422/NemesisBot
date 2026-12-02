@@ -1,6 +1,6 @@
 //! Tests for the SseLogLayer.
 //!
-//! These tests use `tracing::dispatch:with_default` to install a subscriber with our layer,
+//! These tests use `tracing::dispatch::with_default` to install a subscriber with our layer,
 //! emit a tracing event, and assert that the callback fired with the expected fields.
 
 use std::sync::{Arc, Mutex};

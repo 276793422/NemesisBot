@@ -6,7 +6,7 @@
 //! 退出（状态已落盘），wake / 下次 execute = 重新 spawn。
 //!
 //! 隔离纪律（①）：spawn 用 `env_clear()` + OS 运行时基线白名单
-//! （[`nemesis_agent::remote_executor_tool:filter_env_allowlist`]，剥离
+//! （[`nemesis_agent::remote_executor_tool::filter_env_allowlist`]，剥离
 //! 宿主凭据 / token / NEMESISBOT_*）+ home 族重定向（HOME/USERPROFILE/
 //! APPDATA/… 全指 agent home）——子进程内 `$HOME` 即 agent home，宿主
 //! 凭据不可见。

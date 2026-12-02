@@ -32,7 +32,7 @@ pub struct AgentLoopSpec {
         Option<std::sync::Arc<dyn Fn() -> Option<(String, std::path::PathBuf)> + Send + Sync>>,
     /// （三方复评）：记录级能力档位契约（`auto|mini|
     /// normal|big`，空 = auto = config 驱动，主/项目形态恒空零影响）。
-    /// 非空时 build 侧解析成 [`nemesis_types::capability:ModelTier`] 后
+    /// 非空时 build 侧解析成 [`nemesis_types::capability::ModelTier`] 后
     /// `set_tier_override` 钉死——config 重解析/换模型不覆盖记录档位。
     pub tier: String,
     /// tool_policy 折算的隐藏清单（deny ∪ hidden 原样，通配语义同
@@ -969,8 +969,8 @@ pub fn build_agent_loop_from_spec(
 /// 件3 层2：审批 manager 观察接线——一次性延迟
 /// 任务。网关在运行期装配（`runtime` 步骤，loop 构建之后）才把真实审批
 /// manager 挂上 auditor 槽，构建时同步 get→wrap→set 必被覆写；改为后台
-/// 轮询：manager 出现即包 [`nemesis_agent::cc_hooks:ObservingApprovalManager`]
-/// 回写槽位。进程级旗标保证只包一次（loop 重建/agent 重启不重复包；
+/// 轮询：manager 出现即包 [`nemesis_agent::cc_hooks::ObservingApprovalManager`]
+/// 回写槽位。按插件实例判重保证只包一次（loop 重建/agent 重启不重复包；
 /// wrapper 的 inner 是包装时的 manager，此后无人再换槽）。超时 = warn
 /// fail-open（审批照常工作，只是观察不到）。无 runtime（部分测试的同步
 /// 构建路径）诚实跳过。
@@ -979,21 +979,37 @@ pub(super) fn spawn_approval_observer_once(
     bridge: std::sync::Arc<nemesis_agent::cc_hooks::CcHookBridge>,
     plugin: std::sync::Arc<nemesis_security::pipeline::SecurityPlugin>,
 ) {
-    static WIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if WIRED.load(std::sync::atomic::Ordering::Acquire) {
-        return; // 已包过（loop 重建路径）——槽位仍是 wrapper。
-    }
+    // 按插件实例判重（Weak 注册表），不用进程级旗标：同一插件只 spawn
+    // 一个观察任务（loop 重建路径早退）；不同插件实例（各 ACP 会话/各
+    // 测试装配各自 build_security_plugin）互不干扰——旧进程级 AtomicBool
+    // 会把先装配者的状态泄漏给后装配者（全量套件里 ACP 会话测试先装配
+    // → 旗标置位 → 其余插件的观察任务永不接线，2026-12-02 merge 重验
+    // 实录的测试顺序干扰）。Weak 持有不延长插件寿命；消亡记录清理防
+    // 地址复用（ABA）误判。
+    static WIRED_PLUGINS: std::sync::Mutex<
+        Vec<std::sync::Weak<nemesis_security::pipeline::SecurityPlugin>>,
+    > = std::sync::Mutex::new(Vec::new());
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         tracing::debug!("[AgentFactory] approval observer skipped: no tokio runtime");
         return;
     };
+    {
+        let mut wired = WIRED_PLUGINS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        wired.retain(|w| w.strong_count() > 0);
+        if wired
+            .iter()
+            .any(|w| w.as_ptr() == std::sync::Arc::as_ptr(&plugin))
+        {
+            return; // 该插件已有观察任务在途/已包过（loop 重建路径）。
+        }
+        wired.push(std::sync::Arc::downgrade(&plugin));
+    }
     handle.spawn(async move {
         // 50ms × 1200 = 60s 封顶。网关装配在启动即挂 manager，60s 绰绰有余。
         for _ in 0..1200 {
             if let Some(mgr) = plugin.auditor().get_approval_manager() {
-                if WIRED.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                    return; // 并发重建已包过。
-                }
                 let wrapped =
                     nemesis_agent::cc_hooks::ObservingApprovalManager::new(mgr, bridge);
                 plugin
@@ -1005,6 +1021,11 @@ pub(super) fn spawn_approval_observer_once(
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // 放弃时撤掉判重记录：后续 loop 重建可重试（原旗标超时路径同样
+        // 未置位，保持重试语义）。
+        if let Ok(mut wired) = WIRED_PLUGINS.lock() {
+            wired.retain(|w| w.as_ptr() != std::sync::Arc::as_ptr(&plugin));
         }
         warn!(
             "[AgentFactory] approval observer gave up after 60s: no approval manager appeared (approval still works, just unobserved)"

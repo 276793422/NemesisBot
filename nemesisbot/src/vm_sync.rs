@@ -2114,7 +2114,7 @@ pub(crate) fn extract_tar_to_host(bytes: &[u8], root: &Path) -> Result<(), Strin
 
 /// [`extract_tar_to_host`] 的可注入条目上限变体（测试用小 cap 钉行为；
 /// 生产包装传 [`PULL_ENTRY_MAX_BYTES`]）。条目读走
-/// `nemesis_utils::zip_util:read_entry_capped` 单一真相源（16KB 分块
+/// `nemesis_utils::zip_util::read_entry_capped` 单一真相源（16KB 分块
 /// 流式、超 cap 即拒——解压炸弹在撑爆内存前被拦），不再裸 `read_to_end`
 /// （straggler）。
 pub(crate) fn extract_tar_to_host_with_caps(

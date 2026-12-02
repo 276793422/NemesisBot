@@ -235,15 +235,34 @@ async fn extract_release_with_cached_7z_propagates_extraction_error() {
 // 联网）。cached 臂已由上面 prefers_cached 测试钉住。
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn resolve_seven_zip_uses_system_7z_when_no_cache() {
+#[test]
+fn resolve_seven_zip_uses_system_7z_when_no_cache() {
+    // PATH 读取串行（本地 cargo test 单进程并行下的实证竞态）：find_system_7z
+    // 走 `where`（读进程全局 PATH），并行 PATH 注入用例（本文件 probe +
+    // cov_wave6b_tests）会临时前插 fakebin——本测试曾无锁并发时把「系统
+    // 7z」解析到别用例的假路径、对方 tempdir 删除后 exists() 假红（CI
+    // nextest 每测试独立进程不受影响，仅本地形态暴露）。锁必须横跨
+    // resolve_seven_zip 的 await，而 clippy 禁止 async 内持 std 锁跨
+    // await——故同 resolve_and_status_hit_system_branch_via_path_probe
+    // 形态：同步测试 + 自建 runtime block_on。PATH_LOCK 是 cfg(windows)
+    //（7z.exe 是 Windows 可执行，注入用例全在 Windows 形态）——Linux 无
+    // 注入用例，语句级 cfg 免锁直跑。
+    #[cfg(windows)]
+    let _path_guard = super::cov_tests::PATH_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let (ok, src) = seven_zip_status(tmp.path());
     if src != "system" {
         eprintln!("skip: 本机无系统 7z（ok={ok}, src={src}），system 臂不可离线测");
         return;
     }
-    let p = resolve_seven_zip(tmp.path()).await.unwrap();
+    let p = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(resolve_seven_zip(tmp.path()))
+        .unwrap();
     assert_ne!(
         p,
         tmp.path().join("7z").join("7z.exe"),

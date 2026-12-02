@@ -1,6 +1,6 @@
 //! Swarm：`nb_bus` 装配（board 信封协议的 gateway 侧 glue）。
 //!
-//! 职责（impl-plan）：RPC 层只注册一个 [`nemesis_cluster::envelope:NB_BUS_ACTION`]
+//! 职责（impl-plan）：RPC 层只注册一个 [`nemesis_cluster::envelope::NB_BUS_ACTION`]
 //! action，信封内 `ns/op` 路由——加功能不加 action。
 //!
 //! **统一 handler（BUG-20261118 看板讨论半残根治）**：nb_bus 是同名
@@ -1056,7 +1056,7 @@ pub(crate) fn note_discussion_reply_failure(
     }
 }
 
-/// [`nemesis_board::service:DiscussionIngress`] 实现：dashboard 发言桥
+/// [`nemesis_board::service::DiscussionIngress`] 实现：dashboard 发言桥
 /// （gateway 装配进 BoardService，web 层 `board.channel.post` 经它入管线）。
 pub struct LocalDiscussionIngress {
     pub deps: MasterBusDeps,
@@ -2218,7 +2218,7 @@ fn sync_advance_target(first_undelivered_seq: Option<i64>, latest: i64) -> i64 {
 }
 
 /// 过滤：补拉条目只入队「@我的 / 我参与的线程」。@ 匹配与 master
-/// 裁决器同源（[`nemesis_board::arbitrator:mentions_node`]：id/name 精准，
+/// 裁决器同源（[`nemesis_board::arbitrator::mentions_node`]：id/name 精准，
 /// @role: 命中本节点拓扑角色或功能类别——@role:qa fan-out 时离线的节点
 /// 靠这条兜回来）。自己的发言不唤醒自己。
 fn sync_entry_targets_me(
@@ -2417,9 +2417,15 @@ fn handle_claim(deps: &MasterBusDeps, env: &Envelope, from_node: &str) -> Envelo
     // 守卫式回滚（rollback_claim）：仅当 assignee 仍是本认领者时清空——
     // claim→dispatch 窗口内并发派发赢家（手动派发/补派抢先占用并回填
     // assignee）的指派不得被无条件清空踩掉（字段与事实脱节回归）。
-    if let Err(e) = nemesis_web::handlers::board::dispatch_issue_core(
-        &deps.store,
+    // B2.4 编排穿透收敛：执行面解析装配侧现求值，编排本体走核心 pub API。
+    let backend = nemesis_web::handlers::board::resolve_remote_backend(
+        from_node,
         Some(&deps.cluster),
+        &deps.store,
+    );
+    if let Err(e) = nemesis_workflow_core::dispatch::dispatch_issue_core(
+        &deps.store,
+        backend,
         issue.id,
         from_node,
         &actor,

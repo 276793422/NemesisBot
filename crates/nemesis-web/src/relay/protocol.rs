@@ -31,7 +31,7 @@
 //! `nemesisbot/src/relay/protocol.rs`，但 nemesis-web 不能引用 bin crate
 //! （nemesisbot）的类型，而路由/handler/状态页都在 nemesis-web——协议类型
 //! 与服务端状态机整体放 `nemesis-web/src/relay/`，桥客户端（nemesisbot）
-//! 引用 `nemesis_web::relay:protocol` 复用。
+//! 引用 `nemesis_web::relay::protocol` 复用。
 
 use serde::{Deserialize, Serialize};
 

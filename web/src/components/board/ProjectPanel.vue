@@ -34,6 +34,9 @@ interface Project {
   // 系统管理字段，前端只读展示——解冻唯一入口是 project.resume）。
   conflict_frozen?: boolean
   pending_merges?: { task_id: string; issue_id: number; reason: string; parked_at_ms: number }[]
+  // 项目类型（v30 列）：决定后台编排流程的身份属性，**创建后不可修改**
+  // （前端/后端均无修改入口）；存量项目由后端宽容读落默认。
+  project_type?: string
 }
 
 // ProjectStatus 四态 → 徽章（与后端 models.rs ProjectStatus 枚举同词表）。
@@ -225,7 +228,20 @@ const frozenPendingCount = computed(() => resumeTarget.value?.pending_merges?.le
 
 const showCreate = ref(false)
 const busy = ref(false)
-const createForm = ref({ name: '', description: '', icon: '', acceptance_criteria: '', auto_start: false, directory: '' })
+// 执行团队档（看板执行团队双档）：项目默认本地执行；两选项无第三档。
+// 项目类型（值域单端对齐后端 nemesis-board PROJECT_TYPES）：决定后台编排
+// 流程的**身份属性**——创建后不可修改（编辑弹窗无此入口，后端也无修改口）。
+// 现仅「项目开发」一档（现有全流程即该类型的编排），未来扩展时同步后端值域。
+const createForm = ref({
+  name: '',
+  description: '',
+  icon: '',
+  acceptance_criteria: '',
+  auto_start: false,
+  directory: '',
+  execution: 'local' as 'local' | 'cluster',
+  project_type: 'project-dev',
+})
 
 // 编辑弹窗（改名/描述/图标）。
 const editing = ref<Project | null>(null)
@@ -279,6 +295,10 @@ async function submitCreate() {
       icon: createForm.value.icon.trim(),
       acceptance_criteria: createForm.value.acceptance_criteria,
       auto_start: createForm.value.auto_start,
+      // 执行团队档：显式声明（缺省后端也落 local，前端显式传保持所见即所得）。
+      execution: createForm.value.execution,
+      // 项目类型：创建后不可修改，显式传所选值（现仅 project-dev）。
+      project_type: createForm.value.project_type,
       ...(dir ? { directory: dir } : {}),
     })
     const started = r?.auto_start?.issue_number
@@ -287,7 +307,7 @@ async function submitCreate() {
     // F5 件①：后端锚点警示（warning 字段）透传 toast。
     if (r?.warning) toast.warn(r.warning)
     showCreate.value = false
-    createForm.value = { name: '', description: '', icon: '', acceptance_criteria: '', auto_start: false, directory: '' }
+    createForm.value = { name: '', description: '', icon: '', acceptance_criteria: '', auto_start: false, directory: '', execution: 'local', project_type: 'project-dev' }
     await load()
   } catch (e: any) {
     toast.error('创建失败: ' + e)
@@ -487,9 +507,19 @@ useBoardChanged(() => load(true))
             <label class="form-label">描述</label>
             <textarea class="form-textarea" v-model="createForm.description" style="min-height: 60px;"></textarea>
           </div>
+          <!-- 项目类型下拉放图标右侧空位（图标输入 120px + 下拉同一行）：
+               类型决定后台编排流程，创建后不可修改——只读展示未来扩展。 -->
           <div class="form-group">
-            <label class="form-label">图标（emoji，可选）</label>
-            <input class="form-input" v-model="createForm.icon" placeholder="🚀" style="max-width: 120px;" />
+            <label class="form-label">图标 / 项目类型</label>
+            <div style="display: flex; align-items: center; gap: var(--space-2);">
+              <input class="form-input" v-model="createForm.icon" placeholder="🚀" style="max-width: 120px; flex: none;" />
+              <select class="form-select" v-model="createForm.project_type" style="flex: 1;" data-test="project-type-select">
+                <option value="project-dev">项目开发</option>
+              </select>
+            </div>
+            <div class="muted" style="margin-top: var(--space-1); font-size: var(--text-xs);">
+              项目类型决定后台编排流程；<strong>创建后不可修改</strong>。
+            </div>
           </div>
           <div class="form-group">
             <label class="form-label">验收标准（可选）</label>
@@ -505,6 +535,18 @@ useBoardChanged(() => load(true))
             <input class="form-input" v-model="createForm.directory" placeholder="留空自动分配到工作区 board-projects/ 下" />
             <div class="muted" style="margin-top: var(--space-1); font-size: var(--text-xs);">
               项目档案落盘目录（docs/ 计划与评审、records/ 派发交付、timeline 时间线）。须为绝对路径，不能与工作区或其他项目目录重叠；创建后不可修改。
+            </div>
+          </div>
+          <!-- 执行团队档（看板执行团队双档）：辖下全部子单继承项目档
+               （显式表态的单据可覆盖）；默认本地。 -->
+          <div class="form-group">
+            <label class="form-label">执行团队</label>
+            <select class="form-select" v-model="createForm.execution" style="max-width: 200px;" data-test="execution-select">
+              <option value="local">本地执行</option>
+              <option value="cluster">集群执行</option>
+            </select>
+            <div class="muted" style="margin-top: var(--space-1); font-size: var(--text-xs);">
+              辖下全部子单默认继承此档：本地执行 = 任务由本机任务级独立 agent 执行（不占集群节点）；集群执行 = 按集群节点匹配派发。单据可显式改档覆盖。
             </div>
           </div>
           <label class="muted" style="display: flex; align-items: center; gap: var(--space-1); cursor: pointer; margin-bottom: var(--space-2);">

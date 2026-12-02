@@ -199,8 +199,8 @@ pub fn sign_mandate(body: &MandateBody, sk: &SigningKey) -> Result<MandateEnvelo
     })
 }
 
-/// A 端签名器（gateway 装配期构造一次，注入 [`crate::rpc:client::RpcClient:
-/// set_mandate_signer`]——dispatch 咽喉对每单出站 peer_chat 调 `sign_for_task`）。
+/// A 端签名器（gateway 装配期构造一次，注入
+/// [`crate::rpc::client::RpcClient::set_mandate_signer`]——dispatch 咽喉对每单出站 peer_chat 调 `sign_for_task`）。
 /// 授权模板快照自 config `[mandate]`（重启生效，无热键——与 cluster 其余系统
 /// 参数同口径）。
 #[derive(Clone)]

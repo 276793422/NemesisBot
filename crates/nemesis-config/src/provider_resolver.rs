@@ -564,7 +564,7 @@ pub struct ProviderPreset {
     /// 本机默认端口）。
     pub api_base: &'static str,
     /// wire 协议：`anthropic` | `openai` | `responses`（与
-    /// `nemesis_types::capability:normalize_model_protocol` 值域一致）。
+    /// `nemesis_types::capability::normalize_model_protocol` 值域一致）。
     pub protocol: &'static str,
     /// 只给 `--provider` 不给 `--model` 时自动采用的默认型号。
     /// 空串 = 该家族无公开固定默认型号（须显式 `--model`）。

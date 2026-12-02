@@ -1255,7 +1255,7 @@ impl AgentLoop {
                         msg: msg.clone(),
                         timestamp: chrono::Local::now().to_rfc3339(),
                         // （引入）：优先级随消息
-                        // metadata 解析（单点 [`crate::inbox:priority_of`]）。
+                        // metadata 解析（单点 [`crate::inbox::priority_of`]）。
                         priority: crate::inbox::priority_of(msg),
                     };
                     // 指令只入 next_turn 队（steer=false——Steer 不认领），
@@ -1345,7 +1345,7 @@ impl AgentLoop {
                         msg: msg.clone(),
                         timestamp: chrono::Local::now().to_rfc3339(),
                         // （引入）：优先级随消息
-                        // metadata 解析（单点 [`crate::inbox:priority_of`]）。
+                        // metadata 解析（单点 [`crate::inbox::priority_of`]）。
                         priority: crate::inbox::priority_of(msg),
                     };
                     // Second-pass review fix: the `!`-prefix steer channel

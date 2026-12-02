@@ -134,7 +134,7 @@ impl TrustBook {
     }
 
     /// 落盘（父目录自动创建；TOML 序列化；原子替换写——TOFU 钉存提升了写频，
-    /// 直写 `std::fs:write` 的撕裂面消除）。
+    /// 直写 `std::fs::write` 的撕裂面消除）。
     pub fn save(&self, workspace: &Path) -> Result<(), String> {
         let path = trust_book_path(workspace);
         if let Some(parent) = path.parent() {

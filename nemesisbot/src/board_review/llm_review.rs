@@ -5,11 +5,13 @@
 use super::*;
 
 /// 模式选择（纯函数；单测钉死）：仅当配置轮数 >1（或 **0=不限**）才开
-/// 执行型取证。最近派发 worker 是本机节点 → `ReadOnly`（全只读白名单）；
-/// 远端 worker → `EvidenceOnly`（档案围栏工具单件——工件虽在远端执行，
-/// 交付档案已合并到本机，可取证）；无派发历史（人工转入 in_review 的手工
-/// 单）保持 `NoTools` 历史形态（零派发=零档案合并记录，工具无输入）。
-/// `max_turns=1` 恒为 `NoTools`（与历史行为字节等价）。
+/// 执行型取证。最近派发 worker 是本机节点**或本地档接收者词**
+/// （`self` / `expert:<slug>`，双档 B2 后本地账本 worker_id = 接收者词；
+/// 工件就在本机项目目录工作树，只读白名单可就地取证）→ `ReadOnly`
+/// （全只读白名单）；远端 worker → `EvidenceOnly`（档案围栏工具单件——
+/// 工件虽在远端执行，交付档案已合并到本机，可取证）；无派发历史（人工
+/// 转入 in_review 的手工单）保持 `NoTools` 历史形态（零派发=零档案合并
+/// 记录，工具无输入）。`max_turns=1` 恒为 `NoTools`（与历史行为字节等价）。
 ///
 /// `cfg_max_turns=0` = 不限取证轮数（对齐 max_tool_iterations /
 /// llm_timeout_secs 的 0=不限惯例； web-FPS 评审预算耗尽事故
@@ -27,8 +29,13 @@ pub(crate) fn pick_review_tool_mode(
         return ReviewToolMode::NoTools;
     }
     let max_turns = if unlimited { u32::MAX } else { cfg_max_turns };
+    // 注意 `.map(f).is_some()` 陷阱：f 返回 Option，map 会得到双层
+    // Option（Some(None)），外层 is_some 恒真 ≡ last_worker.is_some()。
+    // 必须先解内层（is_some_and 闭包内判）才是「是本地接收者词」。
+    let local_word = last_worker
+        .is_some_and(|w| nemesis_workflow_core::dispatch::parse_local_receiver(w).is_some());
     match last_worker {
-        Some(w) if w == local_node => ReviewToolMode::ReadOnly { max_turns },
+        Some(w) if w == local_node || local_word => ReviewToolMode::ReadOnly { max_turns },
         Some(_) => ReviewToolMode::EvidenceOnly { max_turns },
         None => ReviewToolMode::NoTools,
     }
@@ -176,28 +183,10 @@ pub(super) async fn run_review_llm(
     Err(format!("评审输出连续 3 轮无法解析：{last_err}"))
 }
 
-/// agent 引擎系统终态文本判定（run_loop.rs / recovery.rs / tool_batch.rs /
-/// turn_guard.rs 的 Done 文本）：急停 / 取消 / 轮次预算暂停 / LLM hook 拦截 /
-/// 退化输出放弃。评审链拿这类文本当模型输出是污染源（压测①），回灌重试
-/// 只会放大——检测到直接诚实失败。特征串均为引擎独有措辞，评审 JSON 正常
-/// 内容不可能逐字命中；「已取消」引擎产出恒为整串，用整串比对避免理由段
-/// 偶含同词的误伤。
-///
-/// A起对交付写入路径开放（pub(crate)）：
-/// `write_back_board_dispatch`（board_dispatch.rs）在落库终态判定前用本
-/// 谓词守卫——系统暂停/取消文本不是 worker 汇报，不得当交付收货。
-pub(crate) fn is_system_terminal_text(raw: &str) -> bool {
-    if raw.trim() == "已取消" {
-        return true;
-    }
-    const MARKERS: [&str; 4] = [
-        "(E-STOP)",                             // 急停三形态（任务/LLM 调用/工具调用）
-        "轮工具调用后暂停，已完成的工作已保存", // max_turns 暂停（预算/非预算两分支）
-        "HOOK BLOCKED",                         // LLM hook 拦截终局
-        "模型多次未给出有效答复",               // turn_guard 退化输出 GiveUp
-    ];
-    MARKERS.iter().any(|m| raw.contains(m))
-}
+/// agent 引擎系统终态文本判定——本体已下沉 `nemesis_board::report`
+/// （B1.5 回灌漏斗收编：写回交付守卫与评审防污染双侧公共词汇，单一
+/// 真相源落 nemesis-board）。此处 re-export 保全既有消费路径。
+pub(crate) use nemesis_board::report::is_system_terminal_text;
 
 /// 多检查员面板并发上限（/：N 路评审同时最多 4 路在飞，多余排队）。
 pub(super) const PANEL_CONCURRENCY: usize = 4;
@@ -217,7 +206,7 @@ pub(super) const PANEL_MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 /// （`profession_lens`，按 issue.required_profession 选）；多路 = 异构
 /// 三镜按 index 轮换（`checker_lens_for_index`，不再 N 个同质评委，「第
 /// N 号检查员」编号去相关保留）——预取的禁令节引用只注入 constraint 镜
-/// （[`nemesis_prompts::board:CONSTRAINT_LENS_ID`]）。
+/// （[`nemesis_prompts::board::CONSTRAINT_LENS_ID`]）。
 ///
 /// 手法3：双上限背压——pending 上限 =
 /// [`MAX_REVIEW_CHECKERS`]（clamp 后全批可提交）、retained input 字节上限 =
@@ -259,13 +248,13 @@ pub(super) async fn run_review_panel(
     let mut tasks = Vec::with_capacity(checkers);
     // 'static 闭包约束：清单按路克隆进任务（条目各 ≤512B，量级可忽略）。
     let prior_owned = prior_gaps.to_vec();
+    // 'static 闭包约束（同上）：参考文本借用参数 owned 化一次，按路克隆。
+    // 过滤语义（只进 constraint 镜）已收口到渲染层（render_lens_section，
+    // 2026-12-01）；此处直传，非 constraint 镜拿到也会被渲染层忽略。
+    let reference_owned: Option<String> = lens_reference.map(|s| s.to_string());
     for i in 0..checkers {
         let lens = nemesis_prompts::board::checker_lens_for_index(i);
-        let reference = if lens.id == nemesis_prompts::board::CONSTRAINT_LENS_ID {
-            lens_reference.map(str::to_string)
-        } else {
-            None
-        };
+        let reference = reference_owned.clone();
         let prior = prior_owned.clone();
         let prompt = format!(
             "{base_prompt}\n\n（你是第 {} 号检查员：请独立评审，不受其他检查员意见影响）",

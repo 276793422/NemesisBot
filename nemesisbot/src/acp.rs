@@ -17,7 +17,7 @@
 //! - cancel token 触发 → `stopReason=cancelled`
 //!
 //! permission 映射：[`AcpApprovalManager`] 实现
-//! `nemesis_security::auditor:ApprovalManager`，审批请求经
+//! `nemesis_security::auditor::ApprovalManager`，审批请求经
 //! `session/request_permission` 发给编辑器用户阻塞等裁决（ACP 进程无
 //! dashboard，编辑器即唯一审批面；v1 只供 allow_once/reject_once 两选项
 //! ——无 规则表背书，不假供 always 记忆）。
@@ -373,7 +373,7 @@ impl PermissionGate {
 }
 
 /// 审批 → ACP permission 桥：实现
-/// `nemesis_security::auditor:ApprovalManager`（sync 阻塞 trait）。
+/// `nemesis_security::auditor::ApprovalManager`（sync 阻塞 trait）。
 /// 装配进该 session 的 `approval_slot`——auditor 发起审批时经
 /// [`PermissionGate`] 走 `session/request_permission`，编辑器即审批 UI。
 /// 阻塞桥接用 block_in_place（WebQuestionBroker 同款；要求 multi-thread
@@ -1423,7 +1423,7 @@ impl PromptDriver for LoopDriver {
 /// 「打开、无数据、永不 EOF」的管道时，serve 的 blocking 读会永久占住
 /// stdin 锁并拖死整个测试进程
 /// （stdin-eof-assumption-test-deadlock-fix），
-/// 测试一律走 `commands::acp:run_with_io` 喂 duplex。
+/// 测试一律走 `commands::acp::run_with_io` 喂 duplex。
 pub async fn run_server_with_io(
     home: PathBuf,
     reader: impl AsyncRead + Unpin,

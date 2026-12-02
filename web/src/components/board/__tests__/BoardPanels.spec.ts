@@ -218,6 +218,36 @@ describe('ProjectPanel（项目）', () => {
     expect(call[2].name).toBe('新项目')
   })
 
+  it('项目类型下拉：创建弹窗存在唯一选项「项目开发」，payload 带 project_type', async () => {
+    const w = mount(ProjectPanel)
+    await flushPromises()
+    await w.findAll('button').find((b) => b.text().includes('新建项目'))!.trigger('click')
+    // 下拉在图标右侧同一行；现仅「项目开发」一档。
+    const sel = w.find('[data-test="project-type-select"]')
+    expect(sel.exists()).toBe(true)
+    const opts = sel.findAll('option')
+    expect(opts.length).toBe(1)
+    expect(opts[0].text()).toContain('项目开发')
+    // 默认值 + 提交 payload 显式带所选类型（创建后不可修改）。
+    expect((sel.element as HTMLSelectElement).value).toBe('project-dev')
+    await w.findAll('input.form-input').find((i) => i.attributes('placeholder')?.includes('项目名'))!.setValue('类型项目')
+    await w.findAll('button').find((b) => b.text() === '创建')!.trigger('click')
+    await flushPromises()
+    const call = requestMock.mock.calls.find((c) => c[1] === 'project.create')!
+    expect(call[2].project_type).toBe('project-dev')
+
+    // 防误改：编辑弹窗不得提供项目类型修改入口（带项目列表的独立挂载）。
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'project.list')
+        return Promise.resolve({ projects: [proj({ id: 1, name: '主项目' })] })
+      return Promise.resolve({})
+    })
+    const w2 = mount(ProjectPanel)
+    await flushPromises()
+    await w2.findAll('button').find((b) => b.text() === '编辑')!.trigger('click')
+    expect(w2.find('[data-test="project-type-select"]').exists()).toBe(false)
+  })
+
   it('P2/B1：档案目录填写 → payload 带 directory；留空 → 不带该键（自动分配）', async () => {
     const w = mount(ProjectPanel)
     await flushPromises()
@@ -861,7 +891,7 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
     return w
   }
 
-  it('渲染 9 个自动化开关 + 兜底档位下拉 + 参数默认值', async () => {
+  it('渲染 10 个自动化开关 + 兜底档位下拉 + 参数默认值', async () => {
     const w = await mountPanel({})
     expect(w.text()).toContain('拆解自动发车')
     expect(w.text()).toContain('自动验收')
@@ -870,6 +900,7 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
     expect(w.text()).toContain('验收取证')
     expect(w.text()).toContain('项目自动收口')
     expect(w.text()).toContain('合并冲突 AI 自动解决')
+    expect(w.text()).toContain('接力确认（评审无法定案时换人核验）')
     expect(w.text()).toContain('无限模式')
     expect(w.text()).toContain('收口自动导出任务档案')
     expect(w.text()).toContain('无人匹配兜底派发')
@@ -877,16 +908,18 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
     expect(w.text()).toContain('预算护栏')
     expect(w.text()).toContain('任务墙钟时限')
     // 2026-09-29 兜底档位三档化：dispatch_fallback 从 checkbox 列表移出为
-    // 独立 select；2026-09-29 任务档案：新增 dossier.auto_on_complete（第 9 个）。
+    // 独立 select；2026-09-29 任务档案：新增 dossier.auto_on_complete；
+    // 2026-12-01 接力确认：新增 relay.enabled（第 10 个）。
     const checked = w.findAll('input[type="checkbox"]')
-    expect(checked.length).toBe(9)
-    // fullFlags：auto_review=true 开，其余关（toggles 顺序：[0]=plan.auto_confirm、[1]=auto_review、[6]=conflict_auto_resolve、[7]=unlimited_mode、[8]=dossier.auto_on_complete）。
+    expect(checked.length).toBe(10)
+    // fullFlags：auto_review=true 开，其余关（toggles 顺序：[0]=plan.auto_confirm、[1]=auto_review、[6]=conflict_auto_resolve、[7]=relay.enabled、[8]=unlimited_mode、[9]=dossier.auto_on_complete）。
     expect((checked[0].element as HTMLInputElement).checked).toBe(false)
     expect((checked[1].element as HTMLInputElement).checked).toBe(true)
     expect((checked[6].element as HTMLInputElement).checked).toBe(false)
     expect((checked[7].element as HTMLInputElement).checked).toBe(false)
+    expect((checked[8].element as HTMLInputElement).checked).toBe(false)
     // dossier 缺省 = 开（config 未下发该键时前端默认 true，与服务端默认一致）。
-    expect((checked[8].element as HTMLInputElement).checked).toBe(true)
+    expect((checked[9].element as HTMLInputElement).checked).toBe(true)
   })
 
   it('兜底档位下拉：默认 off、切档保存字符串、off 隐藏钉住输入框', async () => {
@@ -1011,13 +1044,13 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
 
   it('自治模式开着时关 unlimited → 前端拦截不发 config.set', async () => {
     const w = await mountPanel({ unlimited_mode: true, autonomy: 'autonomous' })
-    // toggles 顺序：[7]=unlimited_mode。
-    await w.findAll('input[type="checkbox"]')[7].setValue(false)
+    // toggles 顺序：[8]=unlimited_mode（[7]=relay.enabled，2026-12-01 接力确认插入）。
+    await w.findAll('input[type="checkbox"]')[8].setValue(false)
     await flushPromises()
     expect(useToast().toasts.some((t) => t.type === 'warn')).toBe(true)
     expect(requestMock.mock.calls.some((c) => c[1] === 'config.set')).toBe(false)
     // 回读后开关回滚为 true（服务端真实值）。
-    expect((w.findAll('input[type="checkbox"]')[7].element as HTMLInputElement).checked).toBe(true)
+    expect((w.findAll('input[type="checkbox"]')[8].element as HTMLInputElement).checked).toBe(true)
   })
 
   it('数字参数修改 → config.set 提交数值', async () => {
@@ -1052,6 +1085,34 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
     await flushPromises()
     const call = requestMock.mock.calls.find((c) => c[2]?.key === 'review.max_unsure_streak')!
     expect(call[2]).toEqual({ key: 'review.max_unsure_streak', value: 4 })
+  })
+
+  // 接力确认（2026-12-01 relay-confirm 机制 D11 拍板：开关进配置页）。
+  it('接力确认开关：默认关 → 开启发 config.set relay.enabled=true', async () => {
+    const w = await mountPanel({})
+    expect(w.text()).toContain('接力确认（评审无法定案时换人核验）')
+    // toggles 顺序：[7]=relay.enabled（见「渲染 10 个自动化开关」注释）。
+    const box = w.findAll('input[type="checkbox"]')[7]
+    expect((box.element as HTMLInputElement).checked).toBe(false)
+    await box.setValue(true)
+    await flushPromises()
+    const call = requestMock.mock.calls.find((c) => c[2]?.key === 'relay.enabled')!
+    expect(call[2]).toEqual({ key: 'relay.enabled', value: true })
+  })
+
+  it('接力自继续轮数上限：开启时渲染后端值 + 修改即存 relay.self_relay_max；关闭时该行隐藏', async () => {
+    const w = await mountPanel({ relay: { enabled: true, self_relay_max: 5 } })
+    const row = w.findAll('.param-row').find((r) => r.text().includes('接力自继续轮数上限'))!
+    const input = row.find('input[type="number"]')
+    expect((input.element as HTMLInputElement).value).toBe('5')
+    await input.setValue('3')
+    await input.trigger('change')
+    await flushPromises()
+    const call = requestMock.mock.calls.find((c) => c[2]?.key === 'relay.self_relay_max')!
+    expect(call[2]).toEqual({ key: 'relay.self_relay_max', value: 3 })
+    // 关闭接力确认 → 旋钮行随 v-if 隐藏（无探测面）。
+    const w2 = await mountPanel({ relay: { enabled: false, self_relay_max: 5 } })
+    expect(w2.findAll('.param-row').some((r) => r.text().includes('接力自继续轮数上限'))).toBe(false)
   })
 
   it('模型别名清空 → config.set plan.model=null；填值 → 字符串', async () => {

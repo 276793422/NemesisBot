@@ -138,7 +138,7 @@ mod list_sessions_arm {
 // ===========================================================================
 // （coverage-95 goal）：run() 成功路径——经 singleton 重定向。
 // 文件头上方的「结构性豁免」判断被 `nemesis-path` 新增的 `set_home_dir()`
-// 运行时缝推翻：`crate::tests:singleton_test_home()` 把进程级单例永久指向
+// 运行时缝推翻：`crate::tests::singleton_test_home()` 把进程级单例永久指向
 // 测试沙箱，`EnvHomeGuard` 让 resolve_home(local=false) 解析到同一 home，
 // 守卫（pm_home == home）通过，run() 的 List/Show/Fork 全链路可测。
 // 纪律：每测试先拿 GLOBAL_STATE_LOCK；key 全部带 r7 前缀防跨测试撞车。
@@ -568,7 +568,7 @@ async fn branch_summary_cli_full_gate_chain_runs_inside_runtime_context() {
 //   断言文案与源码 bail! 字符串逐字对应（"没有完整 user 轮次"），
 //   不需要重复用例。
 // - 行 199-201 + 203-212（interactive_pick 的 TTY 门控后交互体）：
-//   EXEMPT —— 这些行被 `std::io:stdin().is_terminal()` 守卫包裹；
+//   EXEMPT —— 这些行被 `std::io::stdin().is_terminal()` 守卫包裹；
 //   cargo test 的 stdin 是管道恒走 Ok(None) 早退（上方
 //   interactive_pick_non_tty_defaults_to_full_fork 已钉该守卫本身）。
 //   想进门控体只能伪造 TTY（进程注入/伪终端 spawn），属豁免类：

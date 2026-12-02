@@ -77,6 +77,28 @@ export const PRIORITY_BADGE: Record<number, string> = {
   3: 'badge-error',
 }
 
+// ---- 执行团队档（看板执行团队双档）----
+// 只有两档（用户拍板）：本地（默认）/ 集群。label 徽标两表供看板卡/
+// 详情页共用；receiver 形态随档切换（集群 = 节点，本地 = self/expert:slug）。
+
+/** 执行团队档 → 人话标签。 */
+export const EXECUTION_LABEL: Record<'local' | 'cluster', string> = {
+  local: '本地执行',
+  cluster: '集群执行',
+}
+
+/** 执行团队档 → 徽标样式（本地 neutral / 集群 info）。 */
+export const EXECUTION_BADGE: Record<'local' | 'cluster', string> = {
+  local: 'badge-neutral',
+  cluster: 'badge-info',
+}
+
+/** 改档状态窗口（用户拍板决议 #2）：只有待办类（backlog/todo）可改档；
+ *  in_progress/in_review 在途必拦，done/cancelled 终态不可改。 */
+export function executionEditable(status: string): boolean {
+  return status === 'backlog' || status === 'todo'
+}
+
 // 镜像 state_machine::can_transition（终态无出边；自转移不允许）。
 export const TRANSITIONS: Record<string, string[]> = {
   backlog: ['todo', 'in_progress', 'done', 'blocked', 'cancelled'],
@@ -150,6 +172,14 @@ export interface IssueRow {
   origin: { origin_type: string; origin_id: string } | null
   created_at: number
   updated_at: number
+  /** 执行团队档（看板执行团队双档）：'local' | 'cluster' | null。
+   *  null = 单据未表态 → 继承项目档（项目也默认 local）；解析优先级
+   *  显式 > 项目档 > 默认本地（后端 ExecutionTier::resolve 单点）。 */
+  execution?: 'local' | 'cluster' | null
+  /** 生效档投影（issue_to_view 附带）+ 来源注记：徽标/接收者列表随档
+   *  切换的数据源；旧后端无此键（可选，缺席不渲染徽标）。 */
+  effective_execution?: 'local' | 'cluster'
+  execution_source?: string
   /** C2（goal P1）：环节（待派发/执行中/待重派/验收中/已停车/已完成…）——
    *  后端 issue.list 附带（issue_stage 单一真相源推导）。 */
   stage?: string

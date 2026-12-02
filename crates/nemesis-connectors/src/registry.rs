@@ -615,7 +615,7 @@ pub fn search_connectors(workspace: &Path, query: &str) -> Vec<ConnectorSearchHi
 // ---------------------------------------------------------------------------
 
 /// 独占 server 名 → 工具名前缀（`mcp_<sanitize(server)>_`）。sanitize
-/// 单一权威 = `nemesis_mcp::adapter:sanitize_name`（与 MCP 挂载面、
+/// 单一权威 = `nemesis_mcp::adapter::sanitize_name`（与 MCP 挂载面、
 /// nemesis-web 在位探测同源）。pub = Dashboard 列表的镜像行枚举同源复用。
 pub fn exclusive_prefix(server: &str) -> String {
     format!("mcp_{}_{}", nemesis_mcp::adapter::sanitize_name(server), "")

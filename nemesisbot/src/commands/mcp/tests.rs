@@ -2577,3 +2577,29 @@ fn r1991_list_mixed_shape_renders_all_entries() {
     .unwrap();
     cmd_list(&cfg_path).expect("混合形状 list 必须成功");
 }
+
+// BUG-20261202-024：one-shot discovery 全败裁决——全败 ≠ 真零能力。
+#[test]
+fn test_discovery_all_failed_verdict() {
+    let all = vec![
+        ("tools", "err-a".to_string()),
+        ("resources", "err-b".to_string()),
+        ("prompts", "err-c".to_string()),
+    ];
+    let verdict = discovery_all_failed(&all).expect("三类查询全败必须裁决为失败");
+    assert!(verdict.contains("tools"), "摘要必须逐条带失败明细");
+    assert!(
+        verdict.contains("err-b"),
+        "摘要必须带错误文本（根因可回查）"
+    );
+    assert!(
+        !verdict.contains("capability-less server）"),
+        "措辞必须否定零能力误读"
+    );
+
+    // 部分失败（2/3）→ None（调用方走 ⚠ 警告路径，退出码 0）。
+    assert!(discovery_all_failed(&all[..2]).is_none());
+    // 零失败 → None。
+    assert!(discovery_all_failed(&[]).is_none());
+    assert!(discovery_all_failed(&[("tools", "x".to_string())]).is_none());
+}

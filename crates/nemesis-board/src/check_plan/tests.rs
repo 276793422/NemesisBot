@@ -44,7 +44,7 @@ fn derive_dedupes_and_is_multiline() {
 }
 
 // ---------------------------------------------------------------------------
-// reconcile_check_plan：归一子串匹配 + 诚实 AND
+// reconcile_check_plan：归一 token 边界覆盖 + 诚实 AND
 // ---------------------------------------------------------------------------
 
 fn check_entry(cmd: &str, ok: bool) -> serde_json::Value {
@@ -73,6 +73,35 @@ fn reconcile_substring_covers_narrower_plan() {
     let statuses = reconcile_check_plan(&plan, &[check_entry("cargo test --lib -p x", true)]);
     assert!(statuses[0].ran, "跑得更细 = 覆盖计划项");
     assert_eq!(statuses[0].ok, Some(true));
+}
+
+/// BUG-20261202-013 回归锁：token 边界——同 token 粘连的相邻名命令
+/// （`npm run test-ui` / `cargo test-package`，与计划项是**不同任务**）
+/// 不再假覆盖（旧字符串 contains 把它误判为计划项已跑，SKIP≠PASS 闸被
+/// 绕过）；真覆盖形态（`cargo test --lib` ⊇ `cargo test`、加 flag 的
+/// `npm run test --ui`）不受损。
+#[test]
+fn reconcile_token_boundary_rejects_glued_neighbor_commands() {
+    let plan = vec!["npm run test".to_string(), "cargo test".to_string()];
+    let statuses = reconcile_check_plan(
+        &plan,
+        &[
+            check_entry("npm run test-ui", true), // 粘连：另一个 npm script
+            check_entry("cargo test-package", true), // 粘连：另一个任务
+        ],
+    );
+    assert!(!statuses[0].ran, "test-ui 不是 test：token 粘连不覆盖");
+    assert!(!statuses[1].ran, "test-package 不是 test：token 粘连不覆盖");
+    // 真覆盖形态不受损：加 flag / 跑得更细仍算覆盖。
+    let statuses = reconcile_check_plan(
+        &plan,
+        &[
+            check_entry("npm run test --ui", true),     // 同命令 + flag
+            check_entry("cargo test --lib -p x", true), // 细分覆盖
+        ],
+    );
+    assert!(statuses[0].ran && statuses[0].ok == Some(true));
+    assert!(statuses[1].ran && statuses[1].ok == Some(true));
 }
 
 #[test]

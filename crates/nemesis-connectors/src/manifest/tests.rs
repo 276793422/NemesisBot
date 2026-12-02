@@ -251,6 +251,26 @@ fn rejects_http_undeclared_placeholder_loud() {
     assert!(err.contains("http path"), "got: {err}");
 }
 
+// BUG-20261202-017 回归锁（旧形态必红：无前导 `/` 的 http path 装进注册
+// 表，消费方 `format!("{base}{path}")` 纯拼接把尾段粘连进 base 末段
+// （`…/v1` + `orders/…` = `…/v1orders/…`），每次调用运行期 404、报错离
+// 根因远——「装得进去 ≠ 校验得住」同族闸（BUG-20261118-158 先例）。
+#[test]
+fn rejects_http_path_without_leading_slash_loud() {
+    let bad = VALID_REST.replace(
+        "path = \"/quote?symbol={symbol}\"",
+        "path = \"quote?symbol={symbol}\"",
+    );
+    let err = parse_connector_manifest(&bad).expect_err("无前导 / 的 http path 必须 loud");
+    assert!(err.contains("http path"), "got: {err}");
+    assert!(err.contains("前导"), "got: {err}");
+
+    // 空串不以 `/` 开头，同闸拒绝。
+    let bad = VALID_REST.replace("path = \"/quote?symbol={symbol}\"", "path = \"\"");
+    let err = parse_connector_manifest(&bad).expect_err("空 http path 必须 loud");
+    assert!(err.contains("前导"), "got: {err}");
+}
+
 #[test]
 fn rejects_bad_confirm_and_budget_values() {
     let bad_confirm = VALID_REST.replace("confirm = \"required\"", "confirm = \"maybe\"");

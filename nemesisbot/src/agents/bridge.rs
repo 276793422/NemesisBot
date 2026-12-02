@@ -1,4 +1,4 @@
-//! [`nemesis_web::handlers:agents::AgentsBridge`] 的 nemesisbot 侧实现
+//! [`nemesis_web::handlers::agents::AgentsBridge`] 的 nemesisbot 侧实现
 //! （依赖方向：nemesisbot → nemesis-web 合法，反向不合法——trait 定义在
 //! web 侧，实现落在 Manager 所在的这边）。
 //!

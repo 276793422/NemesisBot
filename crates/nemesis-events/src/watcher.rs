@@ -6,7 +6,8 @@
 //! Access（编辑器读取等）不算「出事」。
 //!
 //! `rearm` 差分纪律：只 unwatch 消失的根、只 watch 新增的根——重载时其余根
-//! 的 in-flight 事件不断流。
+//! 的 in-flight 事件不断流。watch 失败的根不进差分基准（下次规则重载自动
+//! 重试；BUG-20261202-004 之前失败根混进基准、永不重试）。
 
 use notify::{RecursiveMode, Watcher};
 use std::collections::BTreeSet;
@@ -72,8 +73,8 @@ impl FsWatcher {
     }
 
     /// 差分挂监听：新增根 watch（递归），消失根 unwatch。单根 watch 失败
-    /// （目录尚不存在等）= warn 留痕继续（规则仍有效；目录就绪后需再触发
-    /// 重载才会挂上——已知边界，P1 接受）。
+    /// （目录尚不存在等）= warn 留痕继续（规则仍有效；失败根**不进**差分
+    /// 基准——下次规则重载触发的 rearm 差分会自动重试，目录就绪即挂上）。
     pub fn rearm(&mut self, roots: &BTreeSet<PathBuf>) {
         let Some(w) = self.watcher.as_mut() else {
             return;
@@ -83,16 +84,32 @@ impl FsWatcher {
                 tracing::debug!("[Events] unwatch {:?} note: {e}", gone);
             }
         }
+        let mut fresh_armed = BTreeSet::new();
         for fresh in roots.difference(&self.armed) {
             match w.watch(fresh, RecursiveMode::Recursive) {
-                Ok(()) => tracing::info!("[Events] watching {} (recursive)", fresh.display()),
+                Ok(()) => {
+                    tracing::info!("[Events] watching {} (recursive)", fresh.display());
+                    fresh_armed.insert(fresh.clone());
+                }
                 Err(e) => tracing::warn!(
-                    "[Events] watch {} failed: {e}（目录就绪后重触发规则重载才会挂上）",
+                    "[Events] watch {} failed: {e}（不记入已挂基准，下次规则重载自动重试）",
                     fresh.display()
                 ),
             }
         }
-        self.armed = roots.clone();
+        // 已挂基准 = 旧基准中仍在本次 roots 的根（挂上过、无需重挂）∪ 本次
+        // 新挂成功者。失败根不混入——BUG-20261202-004：此前 `roots.clone()`
+        // 把 watch 失败的根也记进差分基准，注释宣称的「目录就绪后重触发
+        // 规则重载即挂上」自愈路径实际不存在（重载触发的 rearm 走差分，
+        // 失败根已在基准里 → difference 为空 → 永不重试），规则静默死亡
+        // （除非删掉规则再加回）。失败根不进基准后，重试频率 = 规则重载
+        // 频率（rearm 只在启动与 rules mtime 变化时调用），无热循环风险。
+        let still = self
+            .armed
+            .intersection(roots)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        self.armed = still.union(&fresh_armed).cloned().collect();
     }
 
     /// 停机：drop watcher（后台线程随之收）。

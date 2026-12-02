@@ -57,7 +57,7 @@
 //! 由 chat_log 同源闭包决定）；测试一律 [`TrashLocations::with_dirs`] 注入
 //! tempdir——进程单例 home 不可 per-test 重定向（OnceLock 固化，cov 系同款
 //! 约束），而真实 home 是在用数据目录，测试写它 = 污染。惯例
-//! `nemesis-plugins-wasm::PluginManager:new_with_dirs`。
+//! `nemesis-plugins-wasm::PluginManager::new_with_dirs`。
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -567,13 +567,24 @@ pub fn trash_chat_log_in(
         return trash_chat_log_tree_in(loc, session_key, source, &home_id, home_type);
     }
 
+    // 守卫走零副作用读位判定（写位 log_path/boundary_path 定形内联会给
+    // 幽灵键物化锚 meta（落平面位）→ src_meta.exists() 自激命中 → 移走
+    // 刚物化的锚 → 幽灵条目（唯一载荷 = 锚 meta）；与 ledger 摘除走读侧
+    // 候选同纪律，chat_log_exists/boundary_exists 注释明文读位消费场景）。
+    // meta_path 纯 join、todo_path 生产实现 = candidates find + 公式回落
+    // （纯读零定形），两者 .exists() 安全。守卫命中后才走下方写位定址
+    // （真实在场会话行为零变化）。
+    let jsonl_present = (loc.log_exists)(session_key);
+    let meta_present = loc.meta_path(session_key).exists();
+    let boundary_present = (loc.boundary_exists)(session_key);
+    let todo_present = loc.todo_path(session_key).exists();
+    if !jsonl_present && !meta_present && !boundary_present && !todo_present {
+        return Ok(None);
+    }
     let src_jsonl = loc.log_path(session_key);
     let src_meta = loc.meta_path(session_key);
     let src_boundary = loc.boundary_path(session_key);
     let src_todo = loc.todo_path(session_key);
-    if !src_jsonl.exists() && !src_meta.exists() && !src_boundary.exists() && !src_todo.exists() {
-        return Ok(None);
-    }
     // todo 在场标记在移动前抓取（移动后 src_todo 已不存在）。
     let has_todo = src_todo.exists();
 

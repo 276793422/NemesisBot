@@ -617,6 +617,63 @@ fn review_lens_table_invariants() {
     }
 }
 
+#[test]
+fn constraint_lens_without_reference_renders_skip_body() {
+    // D1 降级臂（2026-12-01）：服务端确认无架构工件禁令节 → 禁令镜整段
+    // 换跳过指令，不得再要求「清单缺席声明无法核对」（必然 UNSURE 根因）。
+    let lens = board::review_lens_for_profession("dev").expect("dev 有分镜");
+    assert_eq!(lens.id, board::CONSTRAINT_LENS_ID);
+
+    // reference=None：跳过指令在场，旧清单正文与「无法核对」纪律缺席。
+    let rendered =
+        board::render_review_system_prompt_with_lens(board::ReviewTier::Thorough, Some(lens), None);
+    assert!(rendered.contains("本维度直接跳过"), "缺跳过指令");
+    assert!(rendered.contains("不得以「禁令与约束清单缺席」记缺口"));
+    assert!(!rendered.contains(lens.body), "降级臂不得携带旧清单正文");
+    assert!(
+        !rendered.contains("清单缺席或交付文本未覆盖"),
+        "旧诚实臂泄漏"
+    );
+    assert!(!rendered.contains("分镜参考文本"));
+
+    // reference 为空白串 = 等价 None（预取造空节的防御）。
+    let rendered = board::render_review_system_prompt_with_lens(
+        board::ReviewTier::Thorough,
+        Some(lens),
+        Some("  \n "),
+    );
+    assert!(rendered.contains("本维度直接跳过"));
+    assert!(!rendered.contains(lens.body));
+
+    // reference 在场 = 旧清单 + 参考文本照常（架构工件已产出的正常形态）。
+    let rendered = board::render_review_system_prompt_with_lens(
+        board::ReviewTier::Thorough,
+        Some(lens),
+        Some("## 禁令与约束清单\nC1 禁止越界写"),
+    );
+    assert!(rendered.contains(lens.body));
+    assert!(rendered.contains("C1 禁止越界写"));
+    assert!(!rendered.contains("本维度直接跳过"));
+}
+
+#[test]
+fn ban_reference_only_injected_into_constraint_lens() {
+    // 参考文本只进 constraint 镜（渲染层单点收口）：product/test 镜即使
+    // 拿到 reference 也不注入（旧实现单路/vision 路径漏滤的不一致归一）。
+    for slug in ["product", "test-whitebox"] {
+        let lens = board::review_lens_for_profession(slug).expect("有分镜");
+        assert_ne!(lens.id, board::CONSTRAINT_LENS_ID);
+        let rendered = board::render_review_system_prompt_with_lens(
+            board::ReviewTier::Thorough,
+            Some(lens),
+            Some("## 禁令与约束清单\nC1 禁止越界写"),
+        );
+        assert!(rendered.contains(lens.body), "{slug} 清单正文");
+        assert!(!rendered.contains("分镜参考文本"), "{slug} 不消费禁令文本");
+        assert!(!rendered.contains("C1 禁止越界写"));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 集中化资产完整性：每个模块的常量非空且非占位
 // ---------------------------------------------------------------------------

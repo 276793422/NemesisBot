@@ -571,7 +571,7 @@ impl AgentLoop {
     /// (class C, not a schema failure).
     ///
     /// 循环策略槽（WASM 样板工程）：校验裁决先过
-    /// [`crate::r#loop::policy:ValidationPolicy`]——`Builtin` 裁决走下方
+    /// [`crate::r#loop::policy::ValidationPolicy`]——`Builtin` 裁决走下方
     /// 内置 schema 校验 + autofix；`Valid`/`Fixed`/`Reject` 由宿主映射为
     /// 同形态 `Outcome`（Reject 按 schema violation 类计，计 failure 预算）。
     /// 串行（tool_batch）与并行（tool_defs 预计算）两路共用本入口。
@@ -618,7 +618,7 @@ impl AgentLoop {
 // ---------------------------------------------------------------------------
 
 /// (devtool-upgrade)：从「配置的 server 名 × 已注册工具键」正推
-/// 已注册前缀。与 [`nemesis_mcp::manager:McpManager::find_new_servers`] 的
+/// 已注册前缀。与 [`nemesis_mcp::manager::McpManager::find_new_servers`] 的
 /// 前缀计算同源（`mcp_<sanitize(server)>_`），再看工具表里有没有以它开头
 /// 的键。旧实现从注册键反推切分（数下划线取 [2]）：`underscores[2]` 是
 /// 第 3 个下划线，注释声称 `mcp_<srv>_` 实则多切一段（server 或工具名含

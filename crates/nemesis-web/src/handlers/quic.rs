@@ -3,7 +3,7 @@
 //!
 //! **零 Cluster 运行面类型依赖 + 零 iroh 依赖**：config 权威 =
 //! `config.quic.json`（`relay` 服务端段 + `client` 客户端段，见
-//! `nemesis_cluster::roaming:quic_config`，纯 serde 解析函数）；运行态 =
+//! `nemesis_cluster::roaming::quic_config`，纯 serde 解析函数）；运行态 =
 //! `AppState.quic_relay` 槽（plugin_roaming C-ABI 句柄，fn 指针 Copy）——
 //! 启停/成员查询经 `spawn_blocking` 调插件，ok:false 展开
 //! 与 nemesisbot loader `call_roaming` 同源形态。插件未装载 =
@@ -579,7 +579,7 @@ fn save_echo(_path: &std::path::Path, _workspace: &str) -> serde_json::Value {
 
 /// relay_toggle 的实现核心（ctx 解耦——tests 以 handle=None 直接验证
 /// config+载荷契约；真中继拉起/停掉的 roundtrip 归插件侧 e2e +
-/// gateway 装载冒烟，[`crate::handlers:quic::tests`] 只钉 None 臂）。
+/// gateway 装载冒烟，[`crate::handlers::quic::tests`] 只钉 None 臂）。
 ///
 /// ① config 闸先动（统一定义，config.quic.json relay.enabled）：enable
 /// 中途失败（token 空 fail-closed）闸保持开——修复后重开开关即重试。

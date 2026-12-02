@@ -7,7 +7,7 @@ use crate::common;
 use anyhow::Result;
 use nemesis_board::BoardStore;
 use nemesis_board::assignment::{Actor, AssignmentType};
-use nemesis_board::models::{IssueFilter, IssueStatus, NewComment, NewIssue};
+use nemesis_board::models::{ExecutionTier, IssueFilter, IssueStatus, NewComment, NewIssue};
 
 #[derive(clap::Subcommand)]
 pub enum IssueAction {
@@ -30,6 +30,9 @@ pub enum IssueAction {
         /// Acceptance criteria
         #[arg(long)]
         accept: Option<String>,
+        /// Execution team tier: local | cluster（缺省 = 继承项目档）
+        #[arg(long)]
+        execution: Option<String>,
     },
     /// List issues (optionally filtered)
     List {
@@ -60,6 +63,9 @@ pub enum IssueAction {
     },
     /// Transition issue status (state machine enforced)
     Status { issue: String, status: String },
+    /// 改执行团队档（看板执行团队双档）：tier = local | cluster | inherit
+    /// （inherit = 清除显式覆盖回继承项目档；仅 backlog/todo 可改，在途必拦）
+    Execution { issue: String, tier: String },
     /// Reopen a cancelled issue back to backlog (state machine's only
     /// terminal exit; audit comment is appended automatically)
     Reopen { issue: String },
@@ -119,15 +125,21 @@ fn print_issue(issue: &nemesis_board::Issue) {
         (Some(a), Some(id)) => format!("{a}/{id}"),
         _ => "-".to_string(),
     };
+    // 执行团队档：显式值直出；None = 未表态（继承项目档，生效档位随项目）。
+    let execution = issue
+        .execution
+        .map(|t| t.as_str().to_string())
+        .unwrap_or_else(|| "继承".to_string());
     println!(
-        "#{} [{}] P{} {} — {}（创建者 {}/{}）",
+        "#{} [{}] P{} {} — {}（创建者 {}/{}）团队:{}",
         issue.number,
         issue.status,
         issue.priority,
         issue.title,
         assignee,
         issue.creator.kind,
-        issue.creator.id
+        issue.creator.id,
+        execution
     );
 }
 
@@ -142,14 +154,26 @@ pub fn run(action: IssueAction, local: bool) -> Result<()> {
             assignee,
             project_id,
             accept,
+            execution,
         } => {
+            // 执行团队档：显式值词表校验（unknown loud 拒绝）；缺省 = 未表态
+            // 继承项目档（NULL 落库）。写入走收口单点 setter（新建单恒
+            // backlog/todo，窗口闸必过）。
+            let tier = execution
+                .as_deref()
+                .map(|s| {
+                    ExecutionTier::from_str(s).ok_or_else(|| {
+                        anyhow::anyhow!("未知 execution 档位: {s}（合法值：local/cluster）")
+                    })
+                })
+                .transpose()?;
             let mut ni = NewIssue {
                 title,
                 description,
                 priority,
                 project_id,
                 acceptance_criteria: accept,
-                creator: actor,
+                creator: actor.clone(),
                 ..NewIssue::default()
             };
             if let Some(a) = assignee {
@@ -157,7 +181,12 @@ pub fn run(action: IssueAction, local: bool) -> Result<()> {
                 ni.assignee = Some(at);
                 ni.assignee_id = Some(aid);
             }
-            let issue = store.create_issue(ni).map_err(err)?;
+            let mut issue = store.create_issue(ni).map_err(err)?;
+            if let Some(t) = tier {
+                issue = store
+                    .set_issue_execution(issue.id, Some(t), &actor)
+                    .map_err(err)?;
+            }
             println!("已创建 {}", issue.number);
             print_issue(&issue);
         }
@@ -236,6 +265,23 @@ pub fn run(action: IssueAction, local: bool) -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("未知 status: {status}"))?;
             let issue = store.transition_issue(id, to, &actor).map_err(err)?;
             println!("状态已转移");
+            print_issue(&issue);
+        }
+        IssueAction::Execution { issue, tier } => {
+            let id = resolve_issue_id(&store, &issue)?;
+            // inherit = 清除显式覆盖回继承项目档（setter 的 None 臂）；
+            // 其余值词表校验 loud 拒绝。窗口闸（backlog/todo）在 setter。
+            let t = match tier.as_str().trim() {
+                "inherit" => None,
+                s => Some(ExecutionTier::from_str(s).ok_or_else(|| {
+                    anyhow::anyhow!("未知档位: {s}（合法值：local/cluster/inherit）")
+                })?),
+            };
+            let issue = store.set_issue_execution(id, t, &actor).map_err(err)?;
+            match t {
+                None => println!("已清除显式档位（回继承项目档）"),
+                Some(v) => println!("执行团队已切换为 {}", v.as_str()),
+            }
             print_issue(&issue);
         }
         IssueAction::Reopen { issue } => {

@@ -703,7 +703,7 @@ pub struct ContinuationManager {
     handling: std::sync::Mutex<std::collections::HashSet<String>>,
     /// 快照恢复相位机
     /// `checkpoint→restored→confirmed`（非法转移 loud 拒绝，见
-    /// [`crate::interrupt_replay:validate_restore_transition`]）。键缺省 =
+    /// [`crate::interrupt_replay::validate_restore_transition`]）。键缺省 =
     /// Checkpoint（存活快照的出厂相位）。进程内存态，随快照回收清理。
     restore_phases: std::sync::Mutex<HashMap<String, crate::interrupt_replay::RestorePhase>>,
     /// 续行执行中的会话键集合。`handling` 只存 task_id，

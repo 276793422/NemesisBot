@@ -74,6 +74,9 @@ fn fm_manual() -> String {
 // crate（`nemesis_agent::loop_tools::spawn`）——注入焊死在
 // `ExpertDispatch::fenced` 唯一构造入口，本文件不再持有围栏文本。
 // dispatch 经 fenced() 组装；EXPERT.md 存储与专家页编辑仍是纯人格。
+// 交付纪律段（2026-11-30 修复 7：四场景真机 4× UNSURE 同根——专家交付
+// 只报「全绿」不带命令输出，评审侧「自报≠独立证据」恒判 UNSURE）随合并
+// 取并集写回 spawn 侧围栏（验收证据三件套条款），两腿仍一罩全罩。
 
 /// frontmatter（写侧，字段顺序 = 声明序，toml 序列化保序）。
 #[derive(serde::Serialize)]

@@ -950,7 +950,7 @@ impl Cluster {
     /// 零 iroh 面。QUIC 插件化：端点本体（iroh QUIC 栈）在 plugin_roaming
     /// ——本方法只做装配编排：身份经桥 ensure、`endpoint_start` 拉起插件端
     /// 点（accept 侧入站交接经 notify_incoming 漏斗回流）、给 RPC client 挂
-    /// [`crate::roaming:plugin_bridge::BridgeDialer`]（dial 按 `iroh:` 前缀
+    /// [`crate::roaming::plugin_bridge::BridgeDialer`]（dial 按 `iroh:` 前缀
     /// 分派）、名册循环照旧 registry_start。AEAD token 取 server 当前值
     /// （`load_rpc_auth_token` 在 start() 已应用——调用方必须晚于
     /// `cluster.start()`）。

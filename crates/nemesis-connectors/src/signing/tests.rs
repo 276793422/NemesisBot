@@ -111,6 +111,66 @@ fn test_revoked_key_is_rejected() {
 }
 
 #[test]
+fn test_revoked_key_survives_sig_case_rewrite() {
+    // BUG-20261202-016 对抗回归锁：sig 信封里 public_key 大写改写（同一把
+    // 钥的等价 hex 形态，签名字节不动、验签照过）不得让吊销条目漏判——
+    // 旧实现查库按原样字符串精确匹配（验签侧 from_str_radix 大小写不
+    // 敏感），Revoked→Err 拒收被降级成 Unknown→Community 收录；注册目录
+    // 可写者零成本改写即绕过吊销（require_signed=true 下 Unsigned 被拦
+    // 而该形态通过）。库侧 canonical 归一后大写改写照样命中吊销条目。
+    let ws = tempfile::tempdir().expect("ws");
+    let dir = ws.path().join("sample");
+    write_connector(&dir, SAMPLE_TOML);
+    let pair = nemesis_security::signature::generate_key_pair().expect("keygen");
+    sign_connector_dir(&dir, &pair.private_key).expect("sign");
+    // 信封整体重写：public_key 换大写等价形态，signature 原样保留。
+    let sig_text = std::fs::read_to_string(dir.join(SIG_FILE)).expect("read sig");
+    let envelope: serde_json::Value = serde_json::from_str(&sig_text).expect("envelope");
+    let rewritten = serde_json::json!({
+        "algorithm": envelope["algorithm"],
+        "public_key": pair.public_key.to_ascii_uppercase(),
+        "signature": envelope["signature"],
+    });
+    std::fs::write(
+        dir.join(SIG_FILE),
+        serde_json::to_string(&rewritten).expect("serialize"),
+    )
+    .expect("write sig");
+
+    let store = trusted_store(&pair.public_key, TrustLevel::Verified);
+    store
+        .revoke_key_by_public_key(&pair.public_key)
+        .expect("revoke");
+    let err = assess_connector_signature(&dir, &store).expect_err("大写改写不得绕过吊销拒收");
+    assert!(err.contains("吊销"), "实际: {err}");
+}
+
+#[test]
+fn test_verified_badge_with_uppercase_trust_ingestion() {
+    // BUG-20261202-016 合法路径回归锁：操作者手工以大写形态 trust 公钥
+    //（validate_hex64 双形态皆收），合法 sig 恒小写（hex::encode）——旧
+    // 实现精确匹配让 Verified 徽标永不命中、connector 恒显 community
+    // WARN。库侧 canonical 归一后徽标照常透出。
+    let ws = tempfile::tempdir().expect("ws");
+    let dir = ws.path().join("sample");
+    write_connector(&dir, SAMPLE_TOML);
+    let pair = nemesis_security::signature::generate_key_pair().expect("keygen");
+    let signed_key = sign_connector_dir(&dir, &pair.private_key).expect("sign");
+    assert_eq!(signed_key, pair.public_key, "合法 sig 公钥恒小写");
+    let a = assess_connector_signature(
+        &dir,
+        &trusted_store(&pair.public_key.to_ascii_uppercase(), TrustLevel::Verified),
+    )
+    .expect("验签过");
+    assert_eq!(
+        a.trust,
+        ConnectorTrust::Verified,
+        "大写入库的信任必须命中小写 sig"
+    );
+    assert_eq!(a.public_key, pair.public_key);
+}
+
+#[test]
 fn test_bad_sig_file_format_is_loud_error() {
     // 坏 JSON / 未知算法同走拒收（不给静默降级机会）。
     let ws = tempfile::tempdir().expect("ws");

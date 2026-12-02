@@ -75,7 +75,9 @@ fn resolve_rejects_unknown_autopilot_id() {
     assert!(err.contains("加载失败"), "{err}");
 }
 
-#[cfg(all(feature = "board", feature = "cluster"))]
+// ④-g 统一编排后 fire_board_autopilot 为 cfg(board) 单变体——本组三测
+// 随门放宽到 board（board-only 形态同语义同覆盖）。
+#[cfg(feature = "board")]
 #[test]
 fn fire_disabled_rule_skips_without_side_effects() {
     let (_tmp, store) = temp_store();
@@ -83,8 +85,7 @@ fn fire_disabled_rule_skips_without_side_effects() {
         .create_autopilot(&new_ap("停用规则", "", false))
         .unwrap();
     assert!(!ap.enabled);
-    let out =
-        fire_board_autopilot(&format!("board-ap:{}", ap.id), Some(&store), None, None).unwrap();
+    let out = fire_board_autopilot(&format!("board-ap:{}", ap.id), Some(&store), None).unwrap();
     assert!(out.contains("已停用"), "{out}");
     assert!(out.contains("停用规则"), "{out}");
     // 跳过 = 不建单。
@@ -94,13 +95,12 @@ fn fire_disabled_rule_skips_without_side_effects() {
     assert_eq!(issues.len(), 0, "停用规则不得建单");
 }
 
-#[cfg(all(feature = "board", feature = "cluster"))]
+#[cfg(feature = "board")]
 #[test]
 fn fire_enabled_rule_creates_local_issue() {
     let (_tmp, store) = temp_store();
     let ap = store.create_autopilot(&new_ap("日报", "", true)).unwrap();
-    let out =
-        fire_board_autopilot(&format!("board-ap:{}", ap.id), Some(&store), None, None).unwrap();
+    let out = fire_board_autopilot(&format!("board-ap:{}", ap.id), Some(&store), None).unwrap();
     assert!(out.contains("已触发"), "{out}");
     assert!(out.contains("日报"), "{out}");
     let issues = store
@@ -114,7 +114,7 @@ fn fire_enabled_rule_creates_local_issue() {
     );
 }
 
-#[cfg(all(feature = "board", feature = "cluster"))]
+#[cfg(feature = "board")]
 #[test]
 fn fire_with_target_but_no_cluster_is_rejected_before_issue() {
     let (_tmp, store) = temp_store();
@@ -124,8 +124,7 @@ fn fire_with_target_but_no_cluster_is_rejected_before_issue() {
     let err = fire_board_autopilot(
         &format!("board-ap:{}", ap.id),
         Some(&store),
-        None, // 集群缺席
-        None,
+        None, // auto_plan=None（CLI 形态；集群经 backend_of 判定缺席）
     )
     .unwrap_err();
     assert!(err.contains("触发失败"), "{err}");
@@ -183,6 +182,7 @@ fn mk_deps(
         home: tmp.path().to_path_buf(),
         moderator_loop: std::sync::Arc::new(parking_lot::RwLock::new(None)),
         cluster: cluster.clone(),
+        identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(cluster.clone())),
         estop: std::sync::Arc::new(nemesis_agent::estop::EstopState::new()),
         estop_parked: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         selfcheck: crate::board_review::SelfcheckRegistry::new(),

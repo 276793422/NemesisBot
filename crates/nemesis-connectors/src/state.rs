@@ -57,7 +57,7 @@ pub fn state_dir(workspace: &Path) -> PathBuf {
     workspace.join("config").join("connector_state")
 }
 
-/// 单 connector 的 sidecar 路径。id 字符集由 [`super::manifest:validate_id`]
+/// 单 connector 的 sidecar 路径。id 字符集由 [`super::manifest::validate_id`]
 /// 钉死（`[a-z0-9_-]`）——路径安全（无分隔符/`..`/大小写歧义）。
 pub fn state_path(workspace: &Path, connector_id: &str) -> Result<PathBuf, String> {
     super::manifest::validate_id(connector_id, "connector id")
@@ -251,7 +251,7 @@ pub fn is_undone(workspace: &Path, receipt_id: &str) -> bool {
 
 /// effective enabled 单点合并（a）：sidecar 有值 = 用户意志胜；缺省
 /// （None）= 清单 `[connector] enabled` 键（作者安装缺省）。合并落点在
-/// [`crate::registry:scan_connectors`] / [`crate::registry:find_connector`]
+/// [`crate::registry::scan_connectors`] / [`crate::registry::find_connector`]
 /// 两处出口，全部消费面（list / find / invoke 闸 / 独占隐藏表）自动同源。
 pub fn effective_enabled(state: &ToolPolicyState, manifest_enabled: bool) -> bool {
     state.enabled.unwrap_or(manifest_enabled)

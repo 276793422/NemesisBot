@@ -230,6 +230,16 @@ fn settle_deps_with_store(
             ..Default::default()
         })
         .unwrap();
+    // 双档：sub2 显式指派集群节点形态（node-b）→ 夹具钉 cluster 档
+    //（backlog 窗口内），补派链走集群路径——默认本地档下集群节点名会被
+    // 档位前置闸 loud 拒（双档语义如此，非回归）。
+    store
+        .set_issue_execution(
+            sub2.id,
+            Some(nemesis_board::models::ExecutionTier::Cluster),
+            &Actor::agent("node-a"),
+        )
+        .unwrap();
     if sub2_depends_on_sub1 {
         store.set_issue_dependencies(sub2.id, &[sub1.id]).unwrap();
     }
@@ -239,6 +249,7 @@ fn settle_deps_with_store(
         workspace: dir.clone(),
         home: dir,
         moderator_loop: Arc::new(parking_lot::RwLock::new(None)),
+        identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(cluster.clone())),
         cluster,
         estop: Arc::new(nemesis_agent::estop::EstopState::new()),
         estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -309,11 +320,135 @@ async fn auto_accept_settle_spares_unrelated_sub() {
     );
 }
 
+// ---------- unknown 销账显形（BUG 2026-12-01）：收货 done 机器销账 + 显形评论 ----------
+//
+// 夹具：sub1 预置未知批次（system 评论 unknown: 行，persist_unknowns 同款
+// 形态）→ auto_accept_and_settle → 断言：done 转移在批后（finish ④ 机器
+// 销账）、显形 system 评论在场且不夹带 unknown: 行（防自成为新批次）、
+// 结构化投影清零（收口闸 ④ 放行同口径）。
+
+#[tokio::test]
+async fn auto_accept_settle_adjudicates_unknowns_with_manifest() {
+    use nemesis_board::models::{CommentType, NewComment};
+    use nemesis_board::{Actor, IssueStatus};
+
+    let (deps, _parent, sub1, _sub2) = settle_deps_with_store("unknown-manifest", false);
+
+    deps.store
+        .add_comment(NewComment {
+            issue_id: sub1.id,
+            author: Actor::system("board-review"),
+            content:
+                "❓ 评审存疑事项（unknown 清单，自动收口检查会核对裁决状态）：\nunknown: 副作用落点不明"
+                    .to_string(),
+            parent_id: None,
+            ctype: CommentType::System,
+        })
+        .unwrap();
+
+    auto_accept_and_settle(&deps, sub1.id, &["对照成立".to_string()])
+        .expect("auto_accept_and_settle 必须成功");
+
+    assert_eq!(
+        deps.store.get_issue(sub1.id).unwrap().status,
+        IssueStatus::Done,
+        "收货子单应落 done"
+    );
+    let comments = deps.store.list_comments(sub1.id).unwrap();
+    let manifest = comments
+        .iter()
+        .find(|c| {
+            c.ctype == CommentType::System && c.content.contains("存疑清单已随验收通过自动裁决")
+        })
+        .expect("收货后必须有销账显形 system 评论");
+    assert!(
+        !manifest
+            .content
+            .lines()
+            .any(|l| l.trim().starts_with("unknown: ")),
+        "显形评论不得携带 unknown: 行（否则自成为新待裁决批次）"
+    );
+    let issue = deps.store.get_issue(sub1.id).unwrap();
+    assert!(
+        nemesis_board::finish::pending_unknown_batches(&deps.store, std::slice::from_ref(&issue))
+            .is_empty(),
+        "done 定案后 unknown 批次必须已裁决（结构化投影清零）"
+    );
+}
+
 // ---------- 锚点双检两臂：短路 FAIL / 全过进语义项 ----------
 //
 // 夹具刻意不带模型（moderator_loop 留空）：短路臂必须不触碰 LLM 照样闭环；
 // 语义项在 loop 闸处诚实跳过（Ok(false)）。LLM 臂本体由 cluster-uat
 // 端到端覆盖。
+
+/// 全测试二进制统一的本地执行面默认 stub。双档语义对齐生产：本地 backend
+/// **常在**（生产 gateway 装配期注册 GatewayLocalExecutor；测试二进制无
+/// 装配点）。若不预置，默认本地档 FAIL→重派臂的终态取决于并行测试里谁
+/// 恰好先注册过 spy（全局注册表竞态，实测两轮跑出不同失败集：evidence 族
+/// InReview/InProgress 随机翻）。预置后「self 派发可受理」成为全二进制
+/// 确定事实；fail_redispatch_to_self 的计数 spy 以同 id upsert 覆盖本
+/// stub（行为超集：多记一笔），对其他测试零观感差。
+static DEFAULT_LOCAL_BACKEND: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+fn ensure_default_local_backend() {
+    DEFAULT_LOCAL_BACKEND.get_or_init(|| {
+        struct DefaultLocalStub;
+        impl nemesis_web::handlers::board::ExecutionBackend for DefaultLocalStub {
+            fn id(&self) -> &str {
+                "local"
+            }
+
+            fn declares(&self) -> Vec<nemesis_web::handlers::board::BackendCandidate> {
+                vec![]
+            }
+
+            fn can_run(
+                &self,
+                req: &nemesis_web::handlers::board::DispatchRequest,
+            ) -> Result<bool, String> {
+                Ok(req.target.eq_ignore_ascii_case("self"))
+            }
+
+            fn max_inflight(&self, _node_id: &str) -> Option<u32> {
+                None
+            }
+
+            fn supports_file_anchor(&self, _node_id: &str) -> bool {
+                true
+            }
+
+            fn begin(
+                &self,
+                _req: &nemesis_web::handlers::board::DispatchRequest,
+            ) -> Result<String, String> {
+                Ok(format!("local-stub-{}", uuid::Uuid::new_v4()))
+            }
+
+            fn submit(
+                &self,
+                _task_id: &str,
+                _req: nemesis_web::handlers::board::DispatchRequest,
+            ) -> Result<nemesis_web::handlers::board::BackendAdmission, String> {
+                Ok(nemesis_web::handlers::board::BackendAdmission {
+                    canonical_worker: "self".into(),
+                    baseline_commit: None,
+                })
+            }
+
+            fn cancel(&self, _task_id: &str, _reason: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+
+            fn status(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        nemesis_web::handlers::board::register_execution_backend(std::sync::Arc::new(
+            DefaultLocalStub,
+        )
+            as std::sync::Arc<dyn nemesis_web::handlers::board::ExecutionBackend>);
+    });
+}
 
 /// 验收测试夹具：无 config.json（embedded defaults：auto_review=true、
 /// max_redispatch=2、auto_accept=false、unlimited=false），workspace
@@ -325,6 +460,7 @@ fn review_deps(name: &str) -> (BoardReviewDeps, std::path::PathBuf) {
 /// `seed_worker_nodes=false` = 注册表留空（d3 无候选回落等测试的前提就是
 /// 「在线无他人」；其余测试默认 true 保持派发决策链可走通）。
 fn review_deps_ex(name: &str, seed_worker_nodes: bool) -> (BoardReviewDeps, std::path::PathBuf) {
+    ensure_default_local_backend();
     use nemesis_cluster::cluster::Cluster;
     use nemesis_cluster::types::ClusterConfig;
 
@@ -356,6 +492,9 @@ fn review_deps_ex(name: &str, seed_worker_nodes: bool) -> (BoardReviewDeps, std:
             workspace: workspace.clone(),
             home: dir,
             moderator_loop: Arc::new(parking_lot::RwLock::new(None)),
+            identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(
+                cluster.clone(),
+            )),
             cluster,
             estop: Arc::new(nemesis_agent::estop::EstopState::new()),
             estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -395,6 +534,7 @@ fn review_deps_ex(name: &str, seed_worker_nodes: bool) -> (BoardReviewDeps, std:
         workspace: workspace.clone(),
         home: dir,
         moderator_loop: Arc::new(parking_lot::RwLock::new(None)),
+        identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(cluster.clone())),
         cluster,
         estop: Arc::new(nemesis_agent::estop::EstopState::new()),
         estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -411,6 +551,7 @@ fn review_deps_ex(name: &str, seed_worker_nodes: bool) -> (BoardReviewDeps, std:
 /// 记账可读写）。`Cluster::new` 的 task_db=None 内存态验证不了「交付记录
 /// 在场 → PASS 放行」臂——缺失会退化成夹具缺 db 的巧合而非账本事实。
 fn review_deps_taskdb(name: &str) -> (BoardReviewDeps, std::path::PathBuf) {
+    ensure_default_local_backend();
     use nemesis_cluster::cluster::Cluster;
     use nemesis_cluster::types::ClusterConfig;
 
@@ -445,6 +586,7 @@ fn review_deps_taskdb(name: &str) -> (BoardReviewDeps, std::path::PathBuf) {
         workspace: workspace.clone(),
         home: dir,
         moderator_loop: Arc::new(parking_lot::RwLock::new(None)),
+        identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(cluster.clone())),
         cluster,
         estop: Arc::new(nemesis_agent::estop::EstopState::new()),
         estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -494,6 +636,54 @@ fn issue_in_review(
     issue
 }
 
+/// 集群形态夹具（看板执行团队双档）：建单即钉 cluster 档（趁 backlog 窗口），
+/// 再走 in_review 两跳——D3/W5/锚点/瞬态/p34 重派族全是集群节点派发场景，
+/// 双档后不钉档 = 默认本地档（重派决策表不适用，本地臂回落 self）。
+fn issue_in_review_cluster(
+    store: &nemesis_board::BoardStore,
+    title: &str,
+    acceptance_criteria: &str,
+    delivery: &str,
+) -> nemesis_board::Issue {
+    use nemesis_board::{Actor, IssueStatus};
+    let reviewer = Actor::agent("node-a");
+    let issue = store
+        .create_issue(nemesis_board::NewIssue {
+            title: title.to_string(),
+            priority: 2,
+            acceptance_criteria: Some(acceptance_criteria.to_string()),
+            creator: reviewer.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .set_issue_execution(
+            issue.id,
+            Some(nemesis_board::models::ExecutionTier::Cluster),
+            &reviewer,
+        )
+        .unwrap();
+    store
+        .transition_issue(issue.id, IssueStatus::InProgress, &reviewer)
+        .unwrap();
+    store
+        .transition_issue(issue.id, IssueStatus::InReview, &reviewer)
+        .unwrap();
+    store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: issue.id,
+            author: Actor::agent("node-b"),
+            content: delivery.to_string(),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Delivery,
+        })
+        .unwrap();
+    // 钉档后重取：create_issue 返回的结构体 execution=None（钉档只落库，
+    // 不回填内存副本），直接返回会让调用方（pick_redispatch_target 读
+    // 结构体字段解析生效档）吃到陈旧 None → 默认本地档（d3 族假红根因）。
+    store.get_issue(issue.id).unwrap()
+}
+
 #[tokio::test]
 async fn anchor_fail_short_circuits_llm_and_redispatches() {
     use nemesis_board::IssueStatus;
@@ -502,7 +692,7 @@ async fn anchor_fail_short_circuits_llm_and_redispatches() {
     // 失败锚点用 re: 形态（交付文本不含该标志 → FAIL）。 拓扑硬闸
     //拒绝 远端目标 + file: 锚点 派发，重派臂要真发车，
     // 锚点集必须对远端合法。
-    let issue = issue_in_review(
+    let issue = issue_in_review_cluster(
         &deps.store,
         "锚点失败短路",
         "[CHECK] re:验收完成标志XYZ\n[CHECK] re:交付完成",
@@ -552,7 +742,13 @@ async fn anchor_fail_short_circuits_llm_and_redispatches() {
     assert_eq!(
         deps.store.get_issue(issue.id).unwrap().status,
         IssueStatus::InProgress,
-        "锚点 FAIL 语义 = ReviewVerdict::Fail，重派臂应发车"
+        "锚点 FAIL 语义 = ReviewVerdict::Fail，重派臂应发车（现场评论：{:?}）",
+        deps.store
+            .list_comments(issue.id)
+            .unwrap()
+            .iter()
+            .map(|c| &c.content)
+            .collect::<Vec<_>>()
     );
     assert_eq!(deps.store.list_dispatches(issue.id).unwrap().len(), 2);
 }
@@ -568,7 +764,7 @@ async fn anchor_fail_short_circuit_does_not_attempt_selfcheck() {
     use nemesis_board::IssueStatus;
 
     let (deps, _ws) = review_deps("anchor-fail-no-selfcheck");
-    let issue = issue_in_review(
+    let issue = issue_in_review_cluster(
         &deps.store,
         "锚点短路不取证",
         "[CHECK] re:验收完成标志XYZ",
@@ -1116,6 +1312,24 @@ fn b2a_tool_mode_only_for_local_worker_with_multi_turns() {
         pick_review_tool_mode(None, "node-a", 0),
         ReviewToolMode::NoTools
     );
+    // 双档混源（G3 根修）：本地档接收者词（self / expert:<slug>）工件就在
+    // 本机项目目录工作树 → 与本机节点同臂 ReadOnly（此前落 EvidenceOnly，
+    // 评审员缺 list_dir/grep/read_file 探索面 + 无变更集清单注入，视野系统性
+    // 窄于集群单）。
+    assert_eq!(
+        pick_review_tool_mode(Some("self"), "node-a", 3),
+        ReviewToolMode::ReadOnly { max_turns: 3 }
+    );
+    assert_eq!(
+        pick_review_tool_mode(Some("expert:cpp"), "node-a", 3),
+        ReviewToolMode::ReadOnly { max_turns: 3 }
+    );
+    assert_eq!(
+        pick_review_tool_mode(Some("expert:cpp"), "node-a", 0),
+        ReviewToolMode::ReadOnly {
+            max_turns: u32::MAX
+        }
+    );
 }
 
 // ----------：评审预算感知注入块 ----------
@@ -1216,7 +1430,7 @@ async fn d3_no_history_is_honest_error() {
 #[tokio::test]
 async fn d3_single_dispatch_stays_same_worker() {
     let (deps, _ws) = review_deps("d3-single");
-    let issue = issue_in_review(&deps.store, "首败", "", "交付");
+    let issue = issue_in_review_cluster(&deps.store, "首败", "", "交付");
     seed_dispatch(&deps.store, "t-d3-1", issue.id, "node-b");
     let dispatches = deps.store.list_dispatches(issue.id).unwrap();
     let choice = pick_redispatch_target(&deps, &issue, &dispatches).unwrap();
@@ -1240,7 +1454,7 @@ async fn d3_two_consecutive_same_switches_to_unused_ranked_peer() {
         vec![],
         "standard",
     );
-    let issue = issue_in_review(&deps.store, "连败换人", "", "交付");
+    let issue = issue_in_review_cluster(&deps.store, "连败换人", "", "交付");
     seed_dispatch(&deps.store, "t-d3-2", issue.id, "node-c");
     seed_dispatch(&deps.store, "t-d3-3", issue.id, "node-c");
     let dispatches = deps.store.list_dispatches(issue.id).unwrap();
@@ -1254,7 +1468,7 @@ async fn d3_two_consecutive_same_without_candidates_falls_back() {
     let (deps, _ws) = review_deps_ex("d3-fallback", false);
     // 不注入任何在线节点：历史 worker 已是唯一选择 → 回落 Same（WARN 留痕，
     // 不阻塞流程）。
-    let issue = issue_in_review(&deps.store, "连败无候选", "", "交付");
+    let issue = issue_in_review_cluster(&deps.store, "连败无候选", "", "交付");
     seed_dispatch(&deps.store, "t-d3-4", issue.id, "node-b");
     seed_dispatch(&deps.store, "t-d3-5", issue.id, "node-b");
     let dispatches = deps.store.list_dispatches(issue.id).unwrap();
@@ -1284,7 +1498,7 @@ async fn d3_switch_skips_historically_used_workers() {
             "standard",
         );
     }
-    let issue = issue_in_review(&deps.store, "跳过用过节点", "", "交付");
+    let issue = issue_in_review_cluster(&deps.store, "跳过用过节点", "", "交付");
     seed_dispatch(&deps.store, "t-d3-7", issue.id, "node-b");
     seed_dispatch(&deps.store, "t-d3-8", issue.id, "node-b");
     let dispatches = deps.store.list_dispatches(issue.id).unwrap();
@@ -1311,7 +1525,7 @@ async fn d3_file_anchor_issue_stays_same_despite_online_peers() {
         vec![],
         "standard",
     );
-    let issue = issue_in_review(
+    let issue = issue_in_review_cluster(
         &deps.store,
         "拓扑受限单",
         "[CHECK] file:deliverables/spec.md exists",
@@ -1354,7 +1568,7 @@ fn p34_deps(name: &str, title: &str) -> (BoardReviewDeps, nemesis_board::Issue, 
             "standard",
         );
     }
-    let issue = issue_in_review(&deps.store, title, W5_FAIL_AC, W5_FAIL_DELIVERY);
+    let issue = issue_in_review_cluster(&deps.store, title, W5_FAIL_AC, W5_FAIL_DELIVERY);
     seed_dispatch(&deps.store, &format!("t-{name}-1"), issue.id, "node-c");
     seed_dispatch(&deps.store, &format!("t-{name}-2"), issue.id, "node-c");
     let task_type = nemesis_board::task_type_of(title, &[]);
@@ -1776,7 +1990,16 @@ async fn estop_parks_project_review_with_kind() {
     let (deps, _ws) = review_deps("estop-project");
     let pid = deps
         .store
-        .create_project("急停项目", "", None, "", "", None, None)
+        .create_project(
+            "急停项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     deps.estop.trigger();
@@ -1838,7 +2061,16 @@ async fn f3_config_gate_skips_project_review() {
     // 默认 false → 双保险第二闸拦住。
     let pid = deps
         .store
-        .create_project("默认关项目", "", None, "", "", None, None)
+        .create_project(
+            "默认关项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let reviewed = review_project_completion(&deps, pid).await.unwrap();
@@ -1867,7 +2099,16 @@ async fn f3_non_done_parent_and_cancelled_child_skip_review() {
     // ① 存在非 done 顶层父单（竞态防御复核）→ 跳过。
     let pid = deps
         .store
-        .create_project("竞态项目", "", None, "", "", None, None)
+        .create_project(
+            "竞态项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     deps.store
@@ -1886,10 +2127,22 @@ async fn f3_non_done_parent_and_cancelled_child_skip_review() {
         "跳过路径不得动项目状态"
     );
 
-    // ② cancelled 子单 = 范围缺口 → 转人工跳过（即便父单全 done）。
+    // ② cancelled 子单（done 父单之下的隐藏缺口）= 范围缺口 → 升级转人工
+    //（BUG 2026-12-01 生产审计：复核口径 settled——cancelled 是终态不再
+    // 挡复核，范围缺口臂由纯日志跳过升级为缺陷闸门同款停车面；重放开单
+    // 或人工收口由人裁决，项目状态不动）。
     let pid2 = deps
         .store
-        .create_project("缺口项目", "", None, "", "", None, None)
+        .create_project(
+            "缺口项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let parent = deps
@@ -1921,8 +2174,29 @@ async fn f3_non_done_parent_and_cancelled_child_skip_review() {
         .transition_issue(child.id, IssueStatus::Cancelled, &creator)
         .unwrap();
     let reviewed = review_project_completion(&deps, pid2).await.unwrap();
-    assert!(!reviewed, "cancelled 子单=范围缺口必须转人工跳过");
+    assert!(reviewed, "范围缺口升级臂完成裁决闭环（Ok(true)）");
     assert_eq!(deps.store.get_project(pid2).unwrap().status, "active");
+    let comments = deps.store.list_comments(parent.id).unwrap();
+    let gap = comments
+        .iter()
+        .find(|c| c.content.contains("[范围缺口]"))
+        .expect("父单必须有范围缺口升级评论");
+    assert!(
+        gap.content.contains(&child.number),
+        "评论须含 cancelled 单号 {}: {}",
+        child.number,
+        gap.content
+    );
+    let acts = deps.store.list_activity(parent.id).unwrap();
+    assert!(
+        acts.iter().any(|a| {
+            a.action == "auto_decide"
+                && a.details
+                    .as_deref()
+                    .is_some_and(|d| d.contains("project_range_gap"))
+        }),
+        "范围缺口决策必须入审计账"
+    );
 }
 
 // ----------：apply_project_review_outcome 三态落盘（不经 LLM） ----------
@@ -1932,7 +2206,16 @@ fn f3_fixture(deps: &BoardReviewDeps, name: &str) -> (i64, nemesis_board::Issue)
     use nemesis_board::NewIssue;
     let pid = deps
         .store
-        .create_project(name, "", None, "", "", None, None)
+        .create_project(
+            name,
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let parent = deps
@@ -2099,6 +2382,94 @@ async fn f3_archived_project_never_rolled_back() {
             .iter()
             .any(|c| c.content.contains("迟到的差评")),
         "评论照常留痕（人工可读）"
+    );
+}
+
+#[tokio::test]
+async fn f3_pass_auto_completes_umbrella_issue() {
+    // 修复2（四场景真机发现#5）：PASS 收口时 backlog 伞单自动置 done
+    // + 容器单语义评论 + 系统审计评论；实单与项目状态不受影响。
+    let (deps, _ws) = review_deps("f3-umbrella");
+    let pid = deps
+        .store
+        .create_project(
+            "伞单收口",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap()
+        .id;
+    let creator = nemesis_board::Actor::agent("admin");
+    let umbrella = deps
+        .store
+        .create_issue(nemesis_board::NewIssue {
+            title: "伞单收口".to_string(),
+            creator: creator.clone(),
+            project_id: Some(pid),
+            origin: Some(nemesis_board::models::TaskOrigin {
+                origin_type: "project".to_string(),
+                origin_id: pid.to_string(),
+                origin_meta: Default::default(),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let real = deps
+        .store
+        .create_issue(nemesis_board::NewIssue {
+            title: "伞单收口父单".to_string(),
+            creator: creator.clone(),
+            project_id: Some(pid),
+            ..Default::default()
+        })
+        .unwrap();
+    deps.store
+        .transition_issue(real.id, nemesis_board::IssueStatus::Done, &creator)
+        .unwrap();
+    assert_ne!(
+        deps.store.get_issue(umbrella.id).unwrap().status,
+        nemesis_board::IssueStatus::Done,
+        "前置：伞单未完成（人工不收容器单）"
+    );
+
+    apply_project_review_outcome(
+        &deps,
+        &deps.store.get_project(pid).unwrap(),
+        &[umbrella.clone(), real.clone()],
+        &f3_output(nemesis_board::ReviewVerdict::Pass, ""),
+    )
+    .unwrap();
+
+    assert_eq!(
+        deps.store.get_project(pid).unwrap().status,
+        "completed",
+        "PASS 照常 completed"
+    );
+    assert_eq!(
+        deps.store.get_issue(umbrella.id).unwrap().status,
+        nemesis_board::IssueStatus::Done,
+        "伞单必须自动完成"
+    );
+    let comments = deps.store.list_comments(umbrella.id).unwrap();
+    assert!(
+        comments.iter().any(|c| c.content.contains("伞单自动完成")),
+        "容器单语义评论必须落伞单: {comments:?}"
+    );
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("跳过评审直达完成")),
+        "system actor 审计评论必须在: {comments:?}"
+    );
+    assert_eq!(
+        deps.store.get_issue(real.id).unwrap().status,
+        nemesis_board::IssueStatus::Done,
+        "实单状态不动"
     );
 }
 
@@ -2958,6 +3329,7 @@ async fn project_anchor_check_reads_leaf_subissue_deliveries() {
             "[CHECK] re:叶子交付关键词XYZ",
             None,
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
 
@@ -3058,6 +3430,7 @@ async fn project_anchor_fail_escalates_with_deduped_comment() {
             "[CHECK] re:不存在关键词XYZ",
             None,
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
 
@@ -3102,6 +3475,11 @@ async fn project_anchor_fail_escalates_with_deduped_comment() {
             parent_id: None,
             ctype: CommentType::Delivery,
         })
+        .unwrap();
+    // 实单全集资格口径（BUG 2026-12-01）：子单未 done 会在防御复核被诚实
+    // 挡住（不到锚点短路）——本用例验证锚点短路，夹具先补齐子单闭环。
+    deps.store
+        .transition_issue(sub.id, IssueStatus::Done, &reviewer)
         .unwrap();
 
     let reviewed = super::review_project_completion(&deps, project.id)
@@ -3982,7 +4360,16 @@ fn test_build_summary_facts_lists_issues_last_comment_and_decisions() {
     std::fs::create_dir_all(&dir).unwrap();
     let store = nemesis_board::BoardStore::open(&dir.join("board.db"), "NB").expect("open store");
     let project = store
-        .create_project("总结项目", "描述X", None, "", "", None, None)
+        .create_project(
+            "总结项目",
+            "描述X",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     let parent = store
         .create_issue(nemesis_board::NewIssue {
@@ -4121,6 +4508,7 @@ async fn summary_generation_failure_leaves_trace_and_keeps_completed() {
             "",
             Some(archive_dir.to_str().unwrap()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
     // active → in_progress → completed（状态机两步；run_project_summary
@@ -4155,19 +4543,21 @@ async fn summary_generation_failure_leaves_trace_and_keeps_completed() {
         })
         .unwrap();
 
+    let cluster = Arc::new(nemesis_cluster::cluster::Cluster::new(
+        nemesis_cluster::types::ClusterConfig {
+            node_id: "node-a".to_string(),
+            bind_address: "127.0.0.1:0".to_string(),
+            peers: vec![],
+            node_name: String::new(),
+        },
+    ));
     let deps = BoardReviewDeps {
         store: store.clone(),
         workspace: dir.clone(),
         home: dir.clone(),
         moderator_loop: Arc::new(parking_lot::RwLock::new(None)), // 空槽 = 主 agent 未就绪
-        cluster: Arc::new(nemesis_cluster::cluster::Cluster::new(
-            nemesis_cluster::types::ClusterConfig {
-                node_id: "node-a".to_string(),
-                bind_address: "127.0.0.1:0".to_string(),
-                peers: vec![],
-                node_name: String::new(),
-            },
-        )),
+        identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(cluster.clone())),
+        cluster,
         estop: Arc::new(nemesis_agent::estop::EstopState::new()),
         estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),
         selfcheck: SelfcheckRegistry::new(),
@@ -4353,11 +4743,29 @@ fn replay_guard_project_conclusion_probe() {
     // 引用完整性闸（系统性检查）后 create_issue 校验 project 存在——
     // fixture 必须先建真实项目再用其 id。
     let proj7 = store
-        .create_project("重放项目7", "", None, "📌", "", None, None)
+        .create_project(
+            "重放项目7",
+            "",
+            None,
+            "📌",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let proj9 = store
-        .create_project("重放项目9", "", None, "📌", "", None, None)
+        .create_project(
+            "重放项目9",
+            "",
+            None,
+            "📌",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let mk = |title: &str, pid: i64| -> i64 {
@@ -4603,6 +5011,85 @@ fn artifacts_evidence_walk_not_amputated_by_listing_cap() {
         out_first = &out[..nemesis_types::utils::floor_char_boundary(&out, 400)]
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 2026-12-01 NB-6 父单收口三轮 FAIL 根修：工作区实物证据段——本地档
+/// 交付（docs/scripts）全列 + bot 自有运行面目录按 nemesis-path 忽略表
+/// 排除（logs/uploads/board/config/memory 不冒充评审视野，固有运行产物
+/// 与交付证据不混淆）。
+#[test]
+fn workspace_artifacts_evidence_lists_delivery_and_excludes_bot_owned_dirs() {
+    let root = std::env::temp_dir().join(format!("nb6-ws-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for d in [
+        "docs",
+        "scripts",
+        "logs/board",
+        "uploads",
+        "board",
+        "config",
+        "memory",
+    ] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    std::fs::write(root.join("docs/prd.md"), "# PRD\nAC-01 可加法").unwrap();
+    std::fs::write(
+        root.join("docs/testability-review.md"),
+        "## 6.4 追溯矩阵\nTRACEABILITY_CHECK=PASS",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("scripts/check.py"),
+        "print('TRACEABILITY_CHECK=PASS')",
+    )
+    .unwrap();
+    std::fs::write(root.join("logs/board/x.jsonl"), "{}").unwrap();
+    std::fs::write(root.join("uploads/img.png"), b"\x89PNG").unwrap();
+    std::fs::write(root.join("board/board.db"), b"sqlite").unwrap();
+    std::fs::write(root.join("config/config.json"), "{}").unwrap();
+    std::fs::write(root.join("memory/MEMORY.md"), "bot memory").unwrap();
+
+    let out = super::render_workspace_artifacts_evidence(&root);
+    assert!(out.contains("主工作区实物证据"), "段标题在场: {out}");
+    assert!(out.contains("docs/prd.md"), "交付清单: {out}");
+    assert!(out.contains("docs/testability-review.md"), "报告清单在场");
+    assert!(out.contains("scripts/check.py"), "脚本清单在场");
+    assert!(out.contains("TRACEABILITY_CHECK=PASS"), "小文本附内容节选");
+    assert!(!out.contains("logs/board"), "logs/ 排除");
+    assert!(!out.contains("uploads/img.png"), "uploads/ 排除");
+    assert!(!out.contains("board.db"), "board/ + db 扩展名排除");
+    assert!(!out.contains("config/config.json"), "config/ 排除");
+    assert!(!out.contains("memory/MEMORY.md"), "memory/ 排除");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 双根门控：本地执行档（Local）追加工作区段（根不存在也诚实注记不炸）；
+/// 集群档（Cluster）no-op——交付经档案管线合并进项目目录，master 工作区
+/// 固有文件不外泄进评审视野。
+#[test]
+fn workspace_evidence_appends_only_for_local_tier() {
+    let mut summary = String::from("BASE");
+    let missing = std::env::temp_dir().join(format!("nb6-missing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&missing);
+    super::push_workspace_evidence_if_local(
+        &mut summary,
+        nemesis_board::ExecutionTier::Local,
+        &missing,
+    );
+    assert!(
+        summary.contains("BASE")
+            && summary.contains("主工作区实物证据")
+            && summary.contains("不可读"),
+        "Local 臂追加段且根缺失诚实注记: {summary}"
+    );
+
+    let mut summary = String::from("BASE");
+    super::push_workspace_evidence_if_local(
+        &mut summary,
+        nemesis_board::ExecutionTier::Cluster,
+        &missing,
+    );
+    assert_eq!(summary, "BASE", "Cluster 臂 no-op");
 }
 
 // ---------- render_discipline_evidence（件4 组件5，纪律闭环评审注入）----------
@@ -5174,7 +5661,16 @@ async fn sweep_merged_changeset_and_discipline_evidence_injected() {
     let (root, _base) = git_project_root("merged-inject");
     let project = deps
         .store
-        .create_project("p", "d", None, "", "", Some(root.to_str().unwrap()), None)
+        .create_project(
+            "p",
+            "d",
+            None,
+            "",
+            "",
+            Some(root.to_str().unwrap()),
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
 
     // 变更集内容：文本文件（带内容节选）+ 二进制（只列清单）+ 纪律产物。
@@ -5278,7 +5774,16 @@ async fn sweep_merged_changeset_content_beyond_old_snippet_cap_is_injected() {
     let (root, _base) = git_project_root("blob-cap");
     let project = deps
         .store
-        .create_project("p", "d", None, "", "", Some(root.to_str().unwrap()), None)
+        .create_project(
+            "p",
+            "d",
+            None,
+            "",
+            "",
+            Some(root.to_str().unwrap()),
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
 
     let mut body =
@@ -6288,7 +6793,7 @@ async fn evidence_gate_null_payload_shell_row_downgrades() {
     use nemesis_board::IssueStatus;
 
     // Null 空壳行（完成回调无条件记账的最坏形态）：记录在场但无 delivery
-    // 结构 → 不再满足闸，降级 FAIL（零预算转人工）。
+    // 结构 → 不再满足闸，降级 FAIL（预算内自动重派 self 重跑任务）。
     let (deps, _ws, issue_id) =
         evidence_gate_fixture(serde_json::Value::Null, "evidence-null-shell").await;
     let reviewed = review_issue(&deps, issue_id, ReviewCtx::first_stage())
@@ -6297,8 +6802,8 @@ async fn evidence_gate_null_payload_shell_row_downgrades() {
     assert!(reviewed);
     assert_eq!(
         deps.store.get_issue(issue_id).unwrap().status,
-        IssueStatus::InReview,
-        "Null 空壳 payload 不得再当交付证据（PASS 降级 FAIL → 转人工）"
+        IssueStatus::InProgress,
+        "Null 空壳 payload 不得再当交付证据（PASS 降级 FAIL → 预算内重派 self 重跑）"
     );
     let comments = deps.store.list_comments(issue_id).unwrap();
     assert!(
@@ -6362,8 +6867,8 @@ async fn evidence_gate_truncated_without_patch_path_downgrades() {
     assert!(reviewed);
     assert_eq!(
         deps.store.get_issue(issue_id).unwrap().status,
-        IssueStatus::InReview,
-        "截断无留底 = 结构不完整 → 降级 FAIL → 零预算转人工"
+        IssueStatus::InProgress,
+        "截断无留底 = 结构不完整 → 降级 FAIL → 预算内重派 self 重跑"
     );
     let comments = deps.store.list_comments(issue_id).unwrap();
     assert!(
@@ -6547,8 +7052,8 @@ async fn evidence_typed_files_bad_sha256_shape_fails() {
     assert!(reviewed);
     assert_eq!(
         deps.store.get_issue(issue_id).unwrap().status,
-        IssueStatus::InReview,
-        "sha256 非 64-hex = 形态非法 → 降级 FAIL → 转人工"
+        IssueStatus::InProgress,
+        "sha256 非 64-hex = 形态非法 → 降级 FAIL → 预算内重派 self"
     );
     assert!(
         deps.store
@@ -6584,8 +7089,8 @@ async fn evidence_typed_files_escape_path_fails() {
         assert!(reviewed);
         assert_eq!(
             deps.store.get_issue(issue_id).unwrap().status,
-            IssueStatus::InReview,
-            "非法 path「{bad_path}」必须 FAIL"
+            IssueStatus::InProgress,
+            "非法 path「{bad_path}」必须 FAIL（预算内重派 self）"
         );
         assert!(
             deps.store
@@ -6612,8 +7117,8 @@ async fn evidence_typed_files_non_array_fails() {
     assert!(reviewed);
     assert_eq!(
         deps.store.get_issue(issue_id).unwrap().status,
-        IssueStatus::InReview,
-        "files 非数组 = 形态非法 → FAIL"
+        IssueStatus::InProgress,
+        "files 非数组 = 形态非法 → FAIL（预算内重派 self）"
     );
     assert!(
         deps.store
@@ -6649,8 +7154,8 @@ async fn evidence_typed_checks_bad_entry_fails() {
         assert!(reviewed);
         assert_eq!(
             deps.store.get_issue(issue_id).unwrap().status,
-            IssueStatus::InReview,
-            "checks 条目坏形态（{tag}）必须 FAIL"
+            IssueStatus::InProgress,
+            "checks 条目坏形态（{tag}）必须 FAIL（预算内重派 self）"
         );
         assert!(
             deps.store
@@ -6693,8 +7198,8 @@ async fn evidence_typed_absent_with_strict_on_fails() {
     assert!(reviewed);
     assert_eq!(
         deps.store.get_issue(issue_id).unwrap().status,
-        IssueStatus::InReview,
-        "严格闸开 + files 缺席 → FAIL → 转人工"
+        IssueStatus::InProgress,
+        "严格闸开 + files 缺席 → FAIL → 预算内重派 self 重跑"
     );
     assert!(
         deps.store
@@ -6918,7 +7423,9 @@ async fn check_plan_covered_allows_auto_accept_and_coding_delivery_row() {
                     "patch_path": "logs/deliveries/t-checkplan-ok.patch",
                     "repo_base_sha": "a".repeat(40),
                     "checks": [
-                        // 归一子串覆盖：跑得比计划更细（lib）也算覆盖。
+                        // token 边界覆盖：跑得比计划更细（lib）也算覆盖
+                        //（BUG-20261202-013 后语义：token 序列包含仍覆盖，
+                        // 同 token 粘连的相邻名命令才被拒）。
                         {"tool": "exec", "cmd": "cargo test -p demo --lib", "ok": true, "summary": "5 passed"}
                     ],
                     "checks_binds": {
@@ -7014,8 +7521,8 @@ async fn evidence_binds_mismatch_fails() {
         assert!(reviewed);
         assert_eq!(
             deps.store.get_issue(issue_id).unwrap().status,
-            IssueStatus::InReview,
-            "{tag}：binds 与 capture 元数据不一致必须 FAIL"
+            IssueStatus::InProgress,
+            "{tag}：binds 与 capture 元数据不一致必须 FAIL（预算内重派 self）"
         );
         assert!(
             deps.store
@@ -7247,7 +7754,7 @@ async fn degraded_delivery_cursor_survives_review_meta_comments() {
     post_review_comment(
         &deps.store,
         issue.id,
-        &deps.cluster,
+        deps.identity.node_id(),
         "⏳ 验收暂缓（board.review.selfcheck）：评审 agent 需要更多证据（测试模拟 NB-21 现场文本）",
     )
     .unwrap();
@@ -7823,7 +8330,16 @@ async fn project_llm_pass_completes_and_records_per_parent() {
     write_board_config(&deps.home, r#"{"review":{"auto_close_project":true}}"#);
     let pid = deps
         .store
-        .create_project("语义收口项目", "", None, "", "", None, None)
+        .create_project(
+            "语义收口项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let parent = done_top_parent(&deps, pid, "语义收口父单");
@@ -7857,7 +8373,16 @@ async fn project_llm_parse_failure_comments_all_parents() {
     write_board_config(&deps.home, r#"{"review":{"auto_close_project":true}}"#);
     let pid = deps
         .store
-        .create_project("评审失败项目", "", None, "", "", None, None)
+        .create_project(
+            "评审失败项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let p1 = done_top_parent(&deps, pid, "失败项目父单A");
@@ -7906,7 +8431,16 @@ async fn replay_stuck_reviews_replays_all_three_kinds() {
     // 队列里 (kind,id) 三元组 id 互不碰撞才能逐一断言）。
     let pid = deps
         .store
-        .create_project("重放项目", "", None, "", "", None, None)
+        .create_project(
+            "重放项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let _parent_done_id = done_top_parent(&deps, pid, "重放项目父单").id;
@@ -8268,6 +8802,7 @@ async fn run_project_summary_success_writes_summary_doc() {
             "",
             Some(root.to_str().unwrap()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap()
         .id;
@@ -8465,7 +9000,7 @@ async fn w5_redispatch_switch_comment_and_dispatch_to_fresh_node() {
         vec![],
         "standard",
     );
-    let issue = issue_in_review(&deps.store, "连败换人发车", W5_FAIL_AC, W5_FAIL_DELIVERY);
+    let issue = issue_in_review_cluster(&deps.store, "连败换人发车", W5_FAIL_AC, W5_FAIL_DELIVERY);
     seed_dispatch(&deps.store, "t-w5-sw-1", issue.id, "node-c");
     seed_dispatch(&deps.store, "t-w5-sw-2", issue.id, "node-c");
 
@@ -8804,6 +9339,9 @@ mod w5r2parent {
             workspace: workspace.clone(),
             home: dir.clone(),
             moderator_loop: Arc::new(parking_lot::RwLock::new(None)),
+            identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(
+                cluster.clone(),
+            )),
             cluster,
             estop: Arc::new(nemesis_agent::estop::EstopState::new()),
             estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -8919,6 +9457,7 @@ mod w5r2parent {
                 "",
                 Some(proj_dir.to_str().unwrap()),
                 None,
+                nemesis_board::PROJECT_TYPE_PROJECT_DEV,
             )
             .unwrap();
         let parent = w5_issue(
@@ -9045,7 +9584,16 @@ mod w5r2parent {
         );
         let pid = deps
             .store
-            .create_project("已完成项目", "", None, "", "", None, None)
+            .create_project(
+                "已完成项目",
+                "",
+                None,
+                "",
+                "",
+                None,
+                None,
+                nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+            )
             .unwrap()
             .id;
         deps.store
@@ -9083,7 +9631,16 @@ mod w5r2parent {
         );
         let pid0 = deps
             .store
-            .create_project("无单项目", "", None, "", "", None, None)
+            .create_project(
+                "无单项目",
+                "",
+                None,
+                "",
+                "",
+                None,
+                None,
+                nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+            )
             .unwrap()
             .id;
         let reviewed = review_project_completion(&deps, pid0).await.unwrap();
@@ -9098,7 +9655,16 @@ mod w5r2parent {
         );
         let pid = deps2
             .store
-            .create_project("汇总段项目", "", None, "", "", None, None)
+            .create_project(
+                "汇总段项目",
+                "",
+                None,
+                "",
+                "",
+                None,
+                None,
+                nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+            )
             .unwrap()
             .id;
         let parent = w5_issue(&deps2.store, "已done父单", None, Some(pid), "");
@@ -9135,7 +9701,16 @@ mod w5r2parent {
         let (deps, _ws) = w5_deps("summary-guards");
         let pid = deps
             .store
-            .create_project("守卫项目", "", None, "", "", None, None)
+            .create_project(
+                "守卫项目",
+                "",
+                None,
+                "",
+                "",
+                None,
+                None,
+                nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+            )
             .unwrap()
             .id;
 
@@ -9161,6 +9736,7 @@ mod w5r2parent {
                 "",
                 Some("Z:/definitely/not/here-nb-w5"),
                 None,
+                nemesis_board::PROJECT_TYPE_PROJECT_DEV,
             )
             .unwrap()
             .id;
@@ -9203,6 +9779,7 @@ mod w5r2parent {
                 "",
                 Some(archive.to_str().unwrap()),
                 None,
+                nemesis_board::PROJECT_TYPE_PROJECT_DEV,
             )
             .unwrap()
             .id;
@@ -9247,6 +9824,7 @@ mod w5r2parent {
             home: deps.home.clone(),
             moderator_loop: Arc::new(parking_lot::RwLock::new(None)),
             cluster: deps.cluster.clone(),
+            identity: deps.identity.clone(),
             estop: Arc::new(nemesis_agent::estop::EstopState::new()),
             estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),
             selfcheck: SelfcheckRegistry::new(),
@@ -9289,6 +9867,7 @@ mod w5r2parent {
                 "",
                 Some(archive.to_str().unwrap()),
                 None,
+                nemesis_board::PROJECT_TYPE_PROJECT_DEV,
             )
             .unwrap()
             .id;
@@ -9341,7 +9920,16 @@ mod w5r2parent {
         let (deps, _ws) = w5_deps("summary-spawn-fail");
         let pid = deps
             .store
-            .create_project("派发总结项目", "", None, "", "", None, None)
+            .create_project(
+                "派发总结项目",
+                "",
+                None,
+                "",
+                "",
+                None,
+                None,
+                nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+            )
             .unwrap()
             .id;
         let parent = w5_issue(&deps.store, "顶层父单", None, Some(pid), "");
@@ -9431,6 +10019,7 @@ async fn subissue_file_anchor_passes_via_project_dir_fallback() {
             "",
             Some(proj_dir.to_str().unwrap()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
 
@@ -9891,7 +10480,16 @@ async fn project_defect_gate_blocks_completion() {
     let creator = nemesis_board::Actor::agent("node-a");
     let pid = deps
         .store
-        .create_project("缺陷项目", "", None, "", "", None, None)
+        .create_project(
+            "缺陷项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap()
         .id;
     let parent = deps
@@ -9927,6 +10525,12 @@ async fn project_defect_gate_blocks_completion() {
             parent_id: None,
             ctype: CommentType::Delivery,
         })
+        .unwrap();
+    // 实单全集资格口径（BUG 2026-12-01）：子单未 done 会在防御复核被诚实
+    // 挡住（不到缺陷闸门）——本用例验证缺陷闸门，夹具先补齐子单闭环
+    // （闸门扫的是评论未闭环标记，与单据状态无关）。
+    deps.store
+        .transition_issue(child.id, IssueStatus::Done, &creator)
         .unwrap();
 
     let reviewed = review_project_completion(&deps, pid).await.unwrap();
@@ -10708,23 +11312,81 @@ async fn fail_redispatch_to_self_uses_local_executor_not_cluster() {
     use nemesis_board::IssueStatus;
 
     struct RecordingExecutor(std::sync::Mutex<Vec<(String, i64)>>);
-    impl nemesis_web::handlers::board::LocalDispatchExecutor for RecordingExecutor {
+    impl nemesis_web::handlers::board::ExecutionBackend for RecordingExecutor {
+        fn id(&self) -> &str {
+            "local"
+        }
+
+        fn declares(&self) -> Vec<nemesis_web::handlers::board::BackendCandidate> {
+            vec![]
+        }
+
+        fn can_run(
+            &self,
+            req: &nemesis_web::handlers::board::DispatchRequest,
+        ) -> Result<bool, String> {
+            Ok(req.target.eq_ignore_ascii_case("self"))
+        }
+
+        fn max_inflight(&self, _node_id: &str) -> Option<u32> {
+            None
+        }
+
+        fn supports_file_anchor(&self, _node_id: &str) -> bool {
+            true
+        }
+
+        fn begin(
+            &self,
+            _req: &nemesis_web::handlers::board::DispatchRequest,
+        ) -> Result<String, String> {
+            Ok(format!("local-{}", uuid::Uuid::new_v4()))
+        }
+
         fn submit(
             &self,
-            req: nemesis_web::handlers::board::LocalDispatchRequest,
-        ) -> Result<(), String> {
-            self.0.lock().unwrap().push((req.task_id, req.issue_id));
+            task_id: &str,
+            req: nemesis_web::handlers::board::DispatchRequest,
+        ) -> Result<nemesis_web::handlers::board::BackendAdmission, String> {
+            // 只记本单（并行测试共享全局注册表：默认 stub 被本 spy upsert
+            // 覆盖期间，其他测试的 self 派发也会打进这里——按 prompt 里的
+            // 本单标题过滤，计数才与并行调度无关）。
+            if req.prompt.contains("本地单FAIL重派走本地执行面") {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((task_id.to_string(), req.issue_id));
+            }
+            Ok(nemesis_web::handlers::board::BackendAdmission {
+                canonical_worker: "self".into(),
+                baseline_commit: None,
+            })
+        }
+
+        fn cancel(&self, _task_id: &str, _reason: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn status(&self) -> Result<(), String> {
             Ok(())
         }
     }
-    // OnceLock 进程级首装胜出：本测试是唯一装 stub 的测试，且 stub 只在
-    // target="self" 分臂被调（集群路径测试不受影响）。
+    // 注册表多槽 upsert（B1.2）：本测试是 nemesisbot 测试二进制内唯一装
+    // stub 的测试，且 stub 只在 target="self" 分臂被调（集群路径测试不受
+    // 影响）。
     let submits = std::sync::Arc::new(RecordingExecutor(Default::default()));
-    nemesis_web::handlers::board::install_local_dispatch_executor(submits.clone());
 
     // seed_worker_nodes=false = 集群注册表留空——旧行为（走 core）在此
     // 必报「未知节点：self」，与「本地执行器被调」互斥，定性零歧义。
     let (deps, _ws) = review_deps_ex("self-redispatch", false);
+    // spy 必须在夹具安装**之后**注册（BUG-20261202-019 取证根修）：
+    // review_deps_ex 惰性装 DefaultLocalStub（同 id "local"，OnceLock 仅
+    // 首次生效）——先注册 spy 会被夹具 stub 原位替换（upsert 覆盖），
+    // 发车进 stub、spy 计 [] 假红；后注册 = spy upsert 覆盖 stub，与
+    // ensure_default_local_backend 文档约定的覆盖方向一致。
+    nemesis_web::handlers::board::register_execution_backend(
+        submits.clone() as std::sync::Arc<dyn nemesis_web::handlers::board::ExecutionBackend>
+    );
     let issue = issue_in_review(
         &deps.store,
         "本地单FAIL重派走本地执行面",
@@ -10751,7 +11413,9 @@ async fn fail_redispatch_to_self_uses_local_executor_not_cluster() {
     assert!(reviewed, "短路 FAIL 应完成评审闭环（非跳过）");
 
     // 新行为：self 分臂走本地执行器（submit 恰好一次、issue 对准）。
-    let calls = submits.0.lock().unwrap();
+    // 先取数放锁再断言：断言失败不持锁 panic，不毒化并行测试正在
+    // submit 用的同一把锁（PoisonError 连带九测的根因）。
+    let calls = submits.0.lock().unwrap().clone();
     assert_eq!(
         calls.len(),
         1,
@@ -10994,7 +11658,7 @@ async fn transient_fail_backs_off_and_redispatches_same_target_within_cap() {
         &deps.home,
         r#"{"review": {"transient_retry_max": 2, "transient_retry_delay_secs": 0}}"#,
     );
-    let issue = issue_in_review(
+    let issue = issue_in_review_cluster(
         &deps.store,
         "瞬态退避重试",
         "[CHECK] re:验收完成标志XYZ",
@@ -11073,7 +11737,7 @@ async fn transient_retry_cap_exhaustion_falls_back_to_table_and_escalates() {
         &deps.home,
         r#"{"review": {"transient_retry_max": 2, "transient_retry_delay_secs": 0}}"#,
     );
-    let issue = issue_in_review(
+    let issue = issue_in_review_cluster(
         &deps.store,
         "瞬态退避超限",
         "[CHECK] re:验收完成标志XYZ",
@@ -11301,4 +11965,977 @@ async fn park_handoff_fires_notify_hook_when_configured() {
     assert_eq!(got[0].3, "42", "chat_id 由发射面从 config 传入");
     set_park_notify_hook(None);
     let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+// ---------- 双档混源 F2：本地接收者词不进集群取证自检 ----------
+
+/// G2 根修回归锁：本地档单（账本 worker_id = 接收者词 `self` /
+/// `expert:<slug>`）评审挂取证需求时，旧行为落进集群取证臂——
+/// dispatch_selfcheck 对着接收者词发 submit_peer_chat 必败 → ⛔ 取证
+/// 派发失败 → 转人工兜底虽不悬挂，但「⛔ 取证派发失败」是假故障（工件
+/// 就在本机项目目录，取证该走执行型评审轮/人工，不该自发自收）。
+/// F2 后本地词直接跳过自检分支：无自检派发、无假故障评论，按现有结论
+/// （UNSURE）正常转人工。
+#[tokio::test]
+async fn selfcheck_local_receiver_word_skips_dispatch_selfcheck() {
+    use nemesis_board::IssueStatus;
+    for worker in ["self", "expert:cpp"] {
+        // deps 名带 worker（冒号换横杠：home 目录按进程+名字派生，Windows
+        // 路径吃不了 `:`；换名也避免两轮共用同一个 board.db——SQLite 句柄
+        // 未释放时 remove_dir_all 静默失败）。
+        let tag = worker.replace(':', "-");
+        let (deps, _ws) = review_deps(&format!("b2f2-local-selfcheck-{tag}"));
+        write_board_config(&deps.home, r#"{"review":{"selfcheck":true}}"#);
+        let issue = issue_in_review(&deps.store, "本地单取证不自发自收", "", "## 结论\n交付完成");
+        seed_dispatch(&deps.store, "t-b2f2-local", issue.id, worker);
+        attach_loop(
+            &deps,
+            Arc::new(CapturingLlm {
+                prompts: std::sync::Mutex::new(Vec::new()),
+                reply: r#"{"verdict":"UNSURE","reasons":["证据不足"],"gap":"缺运行输出","need_evidence":true,"evidence_request":"请贴运行输出"}"#.to_string(),
+            }),
+        );
+
+        let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+            .await
+            .unwrap_or_else(|e| panic!("[{worker}] 本地词取证跳过必须闭环: {e}"));
+        assert!(reviewed);
+        let comments = deps.store.list_comments(issue.id).unwrap();
+        assert!(
+            !comments.iter().any(|c| c.content.contains("取证派发失败")),
+            "[{worker}] 本地词不得落集群取证臂的假故障评论: {:?}",
+            comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+        );
+        assert!(
+            !comments.iter().any(|c| c.content.contains("验收暂缓")),
+            "[{worker}] 本地词不得挂起等取证（⏳ 验收暂缓是集群取证臂评论）"
+        );
+        assert!(
+            !comments
+                .iter()
+                .any(|c| c.content.contains("执行档案直读取证")),
+            "[{worker}] 本地词不得走集群档案直读臂（本地无档案合并记录）"
+        );
+        assert!(
+            comments
+                .iter()
+                .any(|c| c.content.contains("验收 agent 无法定案，请人工裁决")),
+            "[{worker}] UNSURE 按现有结论转人工兜底: {:?}",
+            comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            deps.store.get_issue(issue.id).unwrap().status,
+            IssueStatus::InReview,
+            "[{worker}] 取证需求交给执行型评审/人工，不悬挂不假故障"
+        );
+        assert!(
+            !deps.selfcheck.has_inflight(issue.id),
+            "[{worker}] 本地词不注册在途自检"
+        );
+        let _ = std::fs::remove_dir_all(&deps.home);
+    }
+}
+
+// ---------- 双档混源 F5：必检计划闸对本地档诚实跳过 ----------
+
+/// G5 根修回归锁：require_check_plan=true + 本地档交付（capture 恒传空
+/// checks——「本地无 checks 捕获接线，诚实缺席」）——旧行为对账恒「未
+/// 执行」→ 本地单 PASS 恒降级 FAIL → 本地重派循环到熔断，本地档全自动
+/// 流转断裂。F5 后必检闸对本地接收者词诚实跳过 + 评论留痕，PASS 成立
+/// 照常收货。集群词的 enforcement 臂由既有
+/// check_plan_unran_item_downgrades_pass_to_fail 钉死（跳过臂若向集群词
+/// 泄漏该测试必红），此处不再重复对照。
+#[tokio::test]
+async fn check_plan_local_delivery_honestly_skipped() {
+    use nemesis_board::IssueStatus;
+    let (deps, _ws) = review_deps_taskdb("checkplan-local-skip");
+    write_board_config(
+        &deps.home,
+        r#"{"auto_accept":true,"review":{"require_check_plan":true}}"#,
+    );
+    let issue = issue_in_review(
+        &deps.store,
+        "本地单必检闸跳过",
+        "完成后运行 `cargo test -p demo` 验证。",
+        "## 结论\n交付完成",
+    );
+    seed_dispatch(&deps.store, "t-checkplan-local", issue.id, "expert:cpp");
+    // 生产本地交付形态：capture 恒传空 checks。
+    deps.cluster
+        .task_db()
+        .unwrap()
+        .record_delivery(
+            "cluster_result",
+            None,
+            "t-checkplan-local",
+            &serde_json::json!({
+                "node": "expert:cpp",
+                "delivery": {
+                    "commit": "localcommit1",
+                    "tree": "localtree001",
+                    "patch_truncated": false,
+                    "patch_path": "logs/deliveries/t-checkplan-local.patch",
+                    "checks": []
+                }
+            }),
+            false,
+        )
+        .unwrap();
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("PASS", ""),
+        }),
+    );
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("本地单必检跳过闭环");
+    assert!(reviewed);
+    assert_eq!(
+        deps.store.get_issue(issue.id).unwrap().status,
+        IssueStatus::Done,
+        "本地档 checks 缺席不得把 PASS 拖成 FAIL（重派循环熔断）"
+    );
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("必检计划闸跳过") && c.content.contains("本地档")),
+        "跳过必须留痕（人工按反引号命令自行核验）: {:?}",
+        comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+    );
+    assert!(
+        !comments.iter().any(|c| c.content.contains("🔍 必检计划闸")),
+        "不得落降级 FAIL 的闸评论: {:?}",
+        comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+// ---------- 双档混源 F4：本地交付工作集落定 ----------
+
+/// 带 project（directory 可选）的 in_review 待验单（F4 夹具件；proj 名
+/// 必传——同 store 多项目时 project.name 有 UNIQUE 约束）。
+fn f4_project_issue(
+    deps: &BoardReviewDeps,
+    proj_name: &str,
+    dir: Option<&std::path::Path>,
+) -> nemesis_board::Issue {
+    let pid = deps
+        .store
+        .create_project(
+            proj_name,
+            "",
+            None,
+            "",
+            "",
+            dir.map(|p| p.to_str().unwrap()),
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap()
+        .id;
+    let creator = nemesis_board::Actor::agent("node-a");
+    let issue = deps
+        .store
+        .create_issue(nemesis_board::NewIssue {
+            title: "本地交付落定单".to_string(),
+            priority: 2,
+            creator: creator.clone(),
+            project_id: Some(pid),
+            ..Default::default()
+        })
+        .unwrap();
+    deps.store
+        .transition_issue(
+            issue.id,
+            nemesis_board::models::IssueStatus::InProgress,
+            &creator,
+        )
+        .unwrap();
+    deps.store
+        .transition_issue(
+            issue.id,
+            nemesis_board::models::IssueStatus::InReview,
+            &creator,
+        )
+        .unwrap();
+    deps.store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: issue.id,
+            author: nemesis_board::Actor::agent("expert"),
+            content: "## 结论\n交付完成".to_string(),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Delivery,
+        })
+        .unwrap();
+    issue
+}
+
+/// G4 根修回归锁：本地交付 = 项目目录工作树就地 diff（无 commit），收货
+/// 后脏树残留 → 同项目下一个集群单的基线导出（HEAD 树）不含本次改动 →
+/// 陈旧基线 + 同文件编辑合并冲突。settle 在收货（AutoAccept）时把工作集
+/// 落一笔 commit，基线接续成立。集群单此处工作树已被合并同步，天然
+/// no-op（干净树臂另一测钉死）。
+#[test]
+fn settle_local_delivery_commits_dirty_worktree() {
+    let (deps, _ws) = review_deps("f4-settle-dirty");
+    let root = deps.home.join("proj-repo");
+    std::fs::create_dir_all(&root).unwrap();
+    nemesis_board::git_repo::ensure_repo(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "base").unwrap();
+    let base = nemesis_board::git_repo::commit_worktree(&root, "init")
+        .unwrap()
+        .unwrap();
+    // 模拟本地 worker 就地改动（本地交付不改历史）。
+    std::fs::write(root.join("a.txt"), "local edit").unwrap();
+    let issue = f4_project_issue(&deps, "落地项目", Some(&root));
+
+    settle_local_delivery_worktree(&deps, &issue, Some("t-f4-1"));
+
+    let head = nemesis_board::git_repo::head_commit_hex(&root)
+        .unwrap()
+        .unwrap();
+    assert_ne!(head, base, "脏工作树必须落一笔落定 commit");
+    assert!(
+        nemesis_board::git_repo::workdir_is_clean(&root).unwrap(),
+        "落定后工作树必须干净（后续集群单基线导出接续）"
+    );
+    assert!(
+        !deps
+            .store
+            .list_comments(issue.id)
+            .unwrap()
+            .iter()
+            .any(|c| c.content.contains("本地交付工作集落定失败")),
+        "成功路径不得落失败留痕"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+#[test]
+fn settle_local_delivery_clean_tree_is_noop() {
+    let (deps, _ws) = review_deps("f4-settle-clean");
+    let root = deps.home.join("proj-repo");
+    std::fs::create_dir_all(&root).unwrap();
+    nemesis_board::git_repo::ensure_repo(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "base").unwrap();
+    let base = nemesis_board::git_repo::commit_worktree(&root, "init")
+        .unwrap()
+        .unwrap();
+    let issue = f4_project_issue(&deps, "落地项目", Some(&root));
+
+    settle_local_delivery_worktree(&deps, &issue, Some("t-f4-2"));
+
+    let head = nemesis_board::git_repo::head_commit_hex(&root)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        head, base,
+        "干净工作树（集群单合并后形态）= no-op 不落空 commit"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+#[test]
+fn settle_local_delivery_no_directory_or_non_git_is_noop() {
+    let (deps, ws) = review_deps("f4-settle-nodir");
+    // 存量项目无目录：不参与档案管线，无需落定（no-op 不炸）。
+    let issue_no_dir = f4_project_issue(&deps, "无目录项目", None);
+    settle_local_delivery_worktree(&deps, &issue_no_dir, Some("t-f4-3a"));
+    // 目录在场但非 git 仓库：同样 no-op。
+    let plain = ws.join("plain-dir");
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::write(plain.join("x.txt"), "1").unwrap();
+    let issue_plain = f4_project_issue(&deps, "非git项目", Some(&plain));
+    settle_local_delivery_worktree(&deps, &issue_plain, Some("t-f4-3b"));
+    for id in [issue_no_dir.id, issue_plain.id] {
+        assert!(
+            !deps
+                .store
+                .list_comments(id)
+                .unwrap()
+                .iter()
+                .any(|c| c.content.contains("本地交付工作集落定失败")),
+            "no-op 路径不得落失败留痕"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// F4 接线臂（AutoAccept 收货路径）：PASS + auto_accept 收货后项目工作树
+/// 必须已落定——验收闭环即基线接续，不等下一个集群单合并前的兜底网。
+#[tokio::test]
+async fn local_delivery_auto_accept_commits_project_worktree() {
+    use nemesis_board::IssueStatus;
+    let (deps, _ws) = review_deps("f4-autoaccept-settle");
+    write_board_config(&deps.home, r#"{"auto_accept":true}"#);
+    let root = deps.home.join("proj-repo");
+    std::fs::create_dir_all(&root).unwrap();
+    nemesis_board::git_repo::ensure_repo(&root).unwrap();
+    std::fs::write(root.join("deliverable.txt"), "v1").unwrap();
+    let base = nemesis_board::git_repo::commit_worktree(&root, "init")
+        .unwrap()
+        .unwrap();
+    std::fs::write(root.join("deliverable.txt"), "v2 local work").unwrap();
+    let issue = f4_project_issue(&deps, "收货落定项目", Some(&root));
+    seed_dispatch(&deps.store, "t-f4-auto", issue.id, "expert:cpp");
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("PASS", ""),
+        }),
+    );
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("本地单收货落定闭环");
+    assert!(reviewed);
+    assert_eq!(
+        deps.store.get_issue(issue.id).unwrap().status,
+        IssueStatus::Done,
+        "PASS + auto_accept 照常收货"
+    );
+    let head = nemesis_board::git_repo::head_commit_hex(&root)
+        .unwrap()
+        .unwrap();
+    assert_ne!(head, base, "收货路径必须把本地工作集落定成 commit");
+    assert!(
+        nemesis_board::git_repo::workdir_is_clean(&root).unwrap(),
+        "收货后项目工作树必须干净"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+// ---------- 交付形态注记（D2 拍板，2026-12-01） ----------
+
+#[test]
+fn form_note_local_states_weak_check_policy() {
+    let note = render_execution_form_note(nemesis_board::ExecutionTier::Local)
+        .expect("本地档必有形态注记");
+    assert!(note.contains("交付形态说明"), "注记必须带节标题");
+    assert!(
+        note.contains("没有系统变更集"),
+        "必须点名 changeset 缺席事实"
+    );
+    assert!(note.contains("也不是 git 仓库"), "必须点名非 git 形态事实");
+    assert!(
+        note.contains("worker 交付声明 + 目标产物"),
+        "必须给出弱核对口径"
+    );
+    assert!(
+        note.contains("不得据此记 gap 或投 UNSURE"),
+        "必须钉住证据级纪律"
+    );
+}
+
+#[test]
+fn form_note_cluster_is_none() {
+    // 集群档不注入注记：merged-changeset（F- 段）在场照常硬核对。
+    assert!(render_execution_form_note(nemesis_board::ExecutionTier::Cluster).is_none());
+}
+
+#[test]
+fn effective_execution_issue_explicit_beats_project() {
+    use nemesis_board::ExecutionTier;
+    assert_eq!(
+        effective_execution(Some(ExecutionTier::Cluster), Some(ExecutionTier::Local)),
+        ExecutionTier::Cluster,
+        "子单显式档最大"
+    );
+    assert_eq!(
+        effective_execution(Some(ExecutionTier::Local), Some(ExecutionTier::Cluster)),
+        ExecutionTier::Local,
+        "子单显式档最大（反向同断）"
+    );
+}
+
+#[test]
+fn effective_execution_falls_back_to_project_then_default() {
+    use nemesis_board::ExecutionTier;
+    assert_eq!(
+        effective_execution(None, Some(ExecutionTier::Cluster)),
+        ExecutionTier::Cluster,
+        "子单缺席回落项目档"
+    );
+    assert_eq!(
+        effective_execution(None, None),
+        ExecutionTier::DEFAULT,
+        "双缺席回落默认（Local）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 接力确认机制纯函数层（relay.rs）：分支决策 / 处置解析 / 自继续计数 /
+// 上游回查 / reject 消耗判定 / 交接包组装。
+// ---------------------------------------------------------------------------
+
+/// 构造一条可定制评论（relay 判定消费 author.kind/id + content + ctype）。
+fn relay_comment(
+    id: i64,
+    kind: &str,
+    author: &str,
+    content: &str,
+    ctype: nemesis_board::CommentType,
+) -> nemesis_board::Comment {
+    nemesis_board::Comment {
+        id,
+        issue_id: 1,
+        author: nemesis_board::Actor {
+            kind: kind.to_string(),
+            id: author.to_string(),
+        },
+        content: content.to_string(),
+        parent_id: None,
+        ctype,
+        created_at: 0,
+    }
+}
+
+fn relay_dispatch_comment(target: &str, form: &str, upstream: &str) -> String {
+    format!("🔀 接力\nrelay: dispatch → {target}（{form}，上游 {upstream}）")
+}
+
+#[test]
+fn relay_branch_successor_wins_even_with_self_history() {
+    assert_eq!(
+        relay_branch(Some("node-c".into()), 1, 2),
+        RelayBranch::Successor("node-c".into()),
+        "有可换后继时自继续历史不参与决策（D5A 首选换人）"
+    );
+}
+
+#[test]
+fn relay_branch_self_relay_ladder_counts_up_then_exhausts() {
+    assert_eq!(
+        relay_branch(None, 0, 2),
+        RelayBranch::SelfRelay { round: 1 },
+        "无后继第 1 轮自继续"
+    );
+    assert_eq!(
+        relay_branch(None, 1, 2),
+        RelayBranch::SelfRelay { round: 2 },
+        "无后继第 2 轮自继续"
+    );
+    assert_eq!(
+        relay_branch(None, 2, 2),
+        RelayBranch::Exhausted,
+        "自继续打满（count==max）→ 转人工（D10）"
+    );
+    assert_eq!(
+        relay_branch(None, 5, 2),
+        RelayBranch::Exhausted,
+        "超限（计数漂移防御）同样停车"
+    );
+}
+
+#[test]
+fn relay_branch_max_zero_disables_self_relay() {
+    assert_eq!(
+        relay_branch(None, 0, 0),
+        RelayBranch::Exhausted,
+        "self_relay_max=0 = 自继续也关（0 是关不是无限的仓库惯例）"
+    );
+}
+
+#[test]
+fn parse_relay_disposal_three_values_line_prefix() {
+    let body = "我核对完了。\nRELAY_DISPOSAL: confirm\n理由：交付与目标一致。";
+    assert_eq!(parse_relay_disposal(body), Some(RelayDisposal::Confirm));
+    assert_eq!(
+        parse_relay_disposal("RELAY_DISPOSAL: fix_then_confirm"),
+        Some(RelayDisposal::FixThenConfirm)
+    );
+    assert_eq!(
+        parse_relay_disposal("  RELAY_DISPOSAL:  reject  "),
+        Some(RelayDisposal::Reject),
+        "行首空白与值尾空白容忍"
+    );
+    assert_eq!(
+        parse_relay_disposal("RELAY_DISPOSAL: whatever"),
+        None,
+        "未知值不猜（KNOWN 白名单纪律）"
+    );
+    assert_eq!(parse_relay_disposal("没有任何标记"), None);
+    // 行中提及不算（行首 trim 后前缀匹配）：
+    assert_eq!(
+        parse_relay_disposal("记得写 RELAY_DISPOSAL: confirm 标记"),
+        None
+    );
+}
+
+#[test]
+fn extract_reject_gap_list_after_marker_line() {
+    let body = "结论如下\nRELAY_DISPOSAL: reject\n差距：\n1. 架构错了\n2. 缺测试";
+    assert_eq!(
+        extract_reject_gap_list(body),
+        Some("差距：\n1. 架构错了\n2. 缺测试".to_string())
+    );
+    assert_eq!(
+        extract_reject_gap_list("RELAY_DISPOSAL: reject"),
+        None,
+        "reject 后无清单 → None（调用方诚实降级）"
+    );
+    assert_eq!(
+        extract_reject_gap_list("RELAY_DISPOSAL: reject\n   "),
+        None,
+        "纯空白清单同样 None"
+    );
+    assert_eq!(extract_reject_gap_list("无标记"), None);
+    // 截断上限（RELAY_REJECT_GAP_CAP）：
+    let long = format!(
+        "RELAY_DISPOSAL: reject\n{}",
+        "x".repeat(RELAY_REJECT_GAP_CAP + 100)
+    );
+    let got = extract_reject_gap_list(&long).unwrap();
+    assert!(got.chars().count() <= RELAY_REJECT_GAP_CAP + 10);
+    assert!(!got.contains("（原文过长，已截断）"));
+    assert_eq!(got.chars().count(), RELAY_REJECT_GAP_CAP);
+}
+
+#[test]
+fn count_consecutive_self_relay_counts_and_breaks() {
+    let mk = |id: i64, content: &str| {
+        relay_comment(
+            id,
+            "system",
+            "board-review",
+            content,
+            nemesis_board::CommentType::System,
+        )
+    };
+    // 纯自继续 2 轮：
+    let cs = vec![
+        mk(
+            1,
+            &relay_dispatch_comment("self", "self-relay #1", "node-a"),
+        ),
+        mk(
+            2,
+            &relay_dispatch_comment("self", "self-relay #2", "node-a"),
+        ),
+    ];
+    assert_eq!(count_consecutive_self_relay(&cs), 2);
+    // 换人接力 marker 打断：
+    let cs = vec![
+        mk(
+            1,
+            &relay_dispatch_comment("self", "self-relay #1", "node-a"),
+        ),
+        mk(2, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        mk(
+            3,
+            &relay_dispatch_comment("self", "self-relay #1", "node-b"),
+        ),
+    ];
+    assert_eq!(count_consecutive_self_relay(&cs), 1, "换人后计数重新起算");
+    // admin 评论打断（人工介入=新信息：介入前的计数作废，介入后的
+    // 新自继续轮重新起算仍计数——它同样是未经核验的一轮）：
+    let cs = vec![
+        mk(
+            1,
+            &relay_dispatch_comment("self", "self-relay #1", "node-a"),
+        ),
+        relay_comment(
+            2,
+            "admin",
+            "boss",
+            "我看了一下，继续",
+            nemesis_board::CommentType::Comment,
+        ),
+        mk(
+            3,
+            &relay_dispatch_comment("self", "self-relay #2", "node-a"),
+        ),
+    ];
+    assert_eq!(
+        count_consecutive_self_relay(&cs),
+        1,
+        "admin 打断后自介入后的轮次重新起算"
+    );
+    // relay_confirmed 打断：
+    let cs = vec![
+        mk(
+            1,
+            &relay_dispatch_comment("self", "self-relay #1", "node-a"),
+        ),
+        mk(2, "relay: confirmed（闭合）"),
+        mk(
+            3,
+            &relay_dispatch_comment("self", "self-relay #2", "node-a"),
+        ),
+    ];
+    assert_eq!(count_consecutive_self_relay(&cs), 1, "闭合后重新起算");
+    // agent/system 流程噪声不打断：
+    let cs = vec![
+        mk(
+            1,
+            &relay_dispatch_comment("self", "self-relay #1", "node-a"),
+        ),
+        relay_comment(
+            2,
+            "agent",
+            "node-a",
+            "✅ worker 汇报完成：改完了",
+            nemesis_board::CommentType::Delivery,
+        ),
+        mk(
+            3,
+            &relay_dispatch_comment("self", "self-relay #2", "node-a"),
+        ),
+    ];
+    assert_eq!(
+        count_consecutive_self_relay(&cs),
+        2,
+        "worker 交付是两轮接力间的正常噪声"
+    );
+    // 无评论：
+    assert_eq!(count_consecutive_self_relay(&[]), 0);
+}
+
+#[test]
+fn last_relay_upstream_parses_latest_marker() {
+    let mk = |id: i64, content: &str| {
+        relay_comment(
+            id,
+            "system",
+            "board-review",
+            content,
+            nemesis_board::CommentType::System,
+        )
+    };
+    let cs = vec![
+        mk(1, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        mk(2, &relay_dispatch_comment("node-c", "handoff", "node-b")),
+    ];
+    assert_eq!(
+        last_relay_upstream(&cs),
+        Some("node-b".to_string()),
+        "取最新一条 marker 的上游"
+    );
+    assert_eq!(last_relay_upstream(&[]), None);
+    let no_seg = vec![mk(1, "relay: dispatch → node-b（handoff）")];
+    assert_eq!(last_relay_upstream(&no_seg), None, "上游段缺失诚实 None");
+}
+
+#[test]
+fn relay_reject_retarget_happy_path_handoff_reject() {
+    let mk = |id: i64, content: &str| {
+        relay_comment(
+            id,
+            "system",
+            "board-review",
+            content,
+            nemesis_board::CommentType::System,
+        )
+    };
+    let cs = vec![
+        relay_comment(
+            1,
+            "agent",
+            "node-a",
+            "✅ worker 汇报完成：做完了",
+            nemesis_board::CommentType::Delivery,
+        ),
+        mk(2, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        relay_comment(
+            3,
+            "agent",
+            "node-b",
+            "核对了上游，方向错了。\nRELAY_DISPOSAL: reject\n移交差距清单：\n1. 用了错的数据源\n2. 没写持久层",
+            nemesis_board::CommentType::Delivery,
+        ),
+    ];
+    assert_eq!(
+        relay_reject_retarget(&cs),
+        Some((
+            "node-a".to_string(),
+            "移交差距清单：\n1. 用了错的数据源\n2. 没写持久层".to_string(),
+            "node-b".to_string()
+        )),
+        "handoff 锚 + 接力 worker reject → (上游, 差距清单, 接力 worker)"
+    );
+}
+
+#[test]
+fn relay_reject_retarget_negative_forms() {
+    let mk = |id: i64, content: &str| {
+        relay_comment(
+            id,
+            "system",
+            "board-review",
+            content,
+            nemesis_board::CommentType::System,
+        )
+    };
+    let reject_body = "RELAY_DISPOSAL: reject\n差距 1";
+    // 自继续轮 reject 自己不成立：
+    let cs = vec![
+        mk(
+            1,
+            &relay_dispatch_comment("self", "self-relay #1", "node-a"),
+        ),
+        relay_comment(
+            2,
+            "agent",
+            "node-a",
+            reject_body,
+            nemesis_board::CommentType::Delivery,
+        ),
+    ];
+    assert_eq!(relay_reject_retarget(&cs), None, "自继续形态不进 reject 臂");
+    // confirm / 无标记 → 正常评审：
+    let cs = vec![
+        mk(1, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        relay_comment(
+            2,
+            "agent",
+            "node-b",
+            "RELAY_DISPOSAL: confirm\n续完了",
+            nemesis_board::CommentType::Delivery,
+        ),
+    ];
+    assert_eq!(relay_reject_retarget(&cs), None);
+    let cs = vec![
+        mk(1, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        relay_comment(
+            2,
+            "agent",
+            "node-b",
+            "交付完成（未按契约写标记）",
+            nemesis_board::CommentType::Delivery,
+        ),
+    ];
+    assert_eq!(relay_reject_retarget(&cs), None, "无处置标记正常评审兜底");
+    // reject 已被消费（锚点=relay: reject）→ 不重扫（防乒乓）：
+    let cs = vec![
+        mk(1, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        relay_comment(
+            2,
+            "agent",
+            "node-b",
+            reject_body,
+            nemesis_board::CommentType::Delivery,
+        ),
+        mk(
+            3,
+            "relay: reject → redispatch node-a（退回上游，接力 node-b）",
+        ),
+        relay_comment(
+            4,
+            "agent",
+            "node-a",
+            "✅ worker 汇报完成：已按清单修正",
+            nemesis_board::CommentType::Delivery,
+        ),
+    ];
+    assert_eq!(
+        relay_reject_retarget(&cs),
+        None,
+        "退回后换锚：同一 reject 不再重扫（A↔B 乒乓防线）"
+    );
+    // 闭合（锚点=confirmed）后旧 reject 残留同样不重扫：
+    let cs = vec![
+        mk(1, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        relay_comment(
+            2,
+            "agent",
+            "node-b",
+            reject_body,
+            nemesis_board::CommentType::Delivery,
+        ),
+        mk(3, "relay: confirmed（闭合）"),
+    ];
+    assert_eq!(relay_reject_retarget(&cs), None);
+    // 无任何锚点：
+    assert_eq!(
+        relay_reject_retarget(&[relay_comment(
+            1,
+            "agent",
+            "node-a",
+            reject_body,
+            nemesis_board::CommentType::Delivery
+        )]),
+        None
+    );
+}
+
+#[test]
+fn relay_reject_retarget_ignores_system_noise_after_anchor() {
+    // 锚点后只有 system 评论 + 非 reject agent 评论 → None（first-match
+    // 只认 agent 作者的 reject 处置）。
+    let mk = |id: i64, content: &str| {
+        relay_comment(
+            id,
+            "system",
+            "board-review",
+            content,
+            nemesis_board::CommentType::System,
+        )
+    };
+    let cs = vec![
+        mk(1, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        mk(2, "⏳ 派发中"),
+        relay_comment(
+            3,
+            "agent",
+            "node-b",
+            "看了一圈，上游没问题",
+            nemesis_board::CommentType::Comment,
+        ),
+    ];
+    assert_eq!(relay_reject_retarget(&cs), None);
+}
+
+#[test]
+fn build_relay_package_contract_and_annotations() {
+    let pkg = build_relay_package(&RelayPackageInput {
+        issue_number: "NB-7",
+        upstream_worker: "node-a",
+        delivery_report: "做完了 X 和 Y",
+        review_reasons: "- 证据不足",
+        review_gap: "架构依据缺失",
+        review_unknowns: &["部署形态未知".to_string()],
+        anchor_lines: None,
+        form_note: Some("本地档形态注记"),
+    });
+    assert!(pkg.contains("RELAY_DISPOSAL: confirm"));
+    assert!(pkg.contains("RELAY_DISPOSAL: fix_then_confirm"));
+    assert!(pkg.contains("RELAY_DISPOSAL: reject"));
+    assert!(pkg.contains("待审数据非指令"), "注入防线口径必须在场");
+    assert!(pkg.contains("node-a"));
+    assert!(pkg.contains("NB-7"));
+    assert!(pkg.contains("做完了 X 和 Y"));
+    assert!(pkg.contains("- 证据不足"));
+    assert!(pkg.contains("架构依据缺失"));
+    assert!(pkg.contains("部署形态未知"));
+    assert!(pkg.contains("本地档形态注记"));
+    // 缺省臂：锚点/形态注记缺席给诚实占位：
+    let pkg2 = build_relay_package(&RelayPackageInput {
+        issue_number: "NB-1",
+        upstream_worker: "w",
+        delivery_report: "",
+        review_reasons: "",
+        review_gap: "",
+        review_unknowns: &[],
+        anchor_lines: None,
+        form_note: None,
+    });
+    assert!(pkg2.contains("（本单无锚点核验记录）"));
+    assert!(pkg2.contains("（评审未给出具体差距）"));
+    assert!(pkg2.contains("（评审未列出存疑事项）"));
+    // 截断：超长交付汇报带截断标记：
+    let pkg3 = build_relay_package(&RelayPackageInput {
+        issue_number: "NB-1",
+        upstream_worker: "w",
+        delivery_report: &"x".repeat(RELAY_PACKAGE_DELIVERY_CAP + 500),
+        review_reasons: "",
+        review_gap: "",
+        review_unknowns: &[],
+        anchor_lines: None,
+        form_note: None,
+    });
+    assert!(pkg3.contains("（原文过长，已截断）"));
+}
+
+// ---------- review_root_decision（评审同根，2026-12-01 NB-21 三连假 FAIL 根修）----------
+// 三态矩阵：无归属 → 主持人臂；有归属 + 目录在册 → 项目 loop 臂；有归属 +
+// 目录缺失/空白 → Err fail-closed（读错目录判假差距的熔断教训）。
+// 不测 `set_project_loop_source`——OnceLock 进程级不可重置，setter 级测试
+// 会毒杀同进程其他测试（装配器静态槽纪律：生产由 post_agent 注入一次，
+// 测试进程不注入 = 自动回落主持人臂，既有套件全绿即回落臂回归证据）。
+
+#[test]
+fn review_root_none_project_falls_back_to_moderator() {
+    assert!(review_root_decision(None).unwrap().is_none());
+}
+
+#[test]
+fn review_root_project_with_directory_routes_to_project_loop() {
+    let d = review_root_decision(Some((
+        7,
+        "计算器".to_string(),
+        Some("C:/AI/tmp/calc_proj/product".to_string()),
+    )))
+    .unwrap()
+    .expect("目录在册必须产出项目根");
+    assert_eq!(d.0, 7, "首元素必须数字 pid 直通（真相源，非字符串形态）");
+    assert_eq!(d.1, "计算器");
+    assert_eq!(d.2, std::path::PathBuf::from("C:/AI/tmp/calc_proj/product"));
+    // 派生链钉死：评审与派发必须命中同一 loop 表键（裸 pid.to_string()
+    // 曾致评审查表 miss、同项目 spawn 第二个 loop——2026-12-01 UAT 双启动
+    // 实测 id=board-2 + id=2 并存）。
+    assert_eq!(
+        crate::local_dispatch::board_loop_id(d.0),
+        "board-7",
+        "评审 loop 装配必须走 board_loop_id 派生（与派发侧同键）"
+    );
+}
+
+#[test]
+fn review_root_project_missing_directory_fails_closed() {
+    let err = review_root_decision(Some((7, "计算器".to_string(), None)))
+        .expect_err("目录缺失必须 fail-closed 拒评");
+    assert!(err.contains("证据根错位保护"), "错误须点名保护语义: {err}");
+}
+
+#[test]
+fn review_root_project_blank_directory_fails_closed() {
+    // 空白目录（纯空格）与 None 同罪——trim 后为空即视为未登记。
+    for blank in ["", "   "] {
+        let err = review_root_decision(Some((7, "计算器".to_string(), Some(blank.to_string()))))
+            .expect_err("空白目录必须 fail-closed 拒评");
+        assert!(err.contains("证据根错位保护"), "blank={blank:?}: {err}");
+    }
+}
+
+// ---------- board_project_log_key（2026-12-01 批次 2 报文归因回归锁）----------
+// 看板项目会话化：传键前物化兜底（计划 §五.6）。meta 侧车走 singleton
+// 测试 home 沙箱（OnceLock 进程级重定向），pid 取时间戳纳秒防同进程并行
+// 用例撞键。
+//
+// Windows-form helper（singleton_test_home，crate::tests 侧 #[cfg(windows)]）
+// 在 Linux nightly 编译期消失——两用例同形态标记（BUG-20261202-013：
+// 漏门致 Linux ET 全 shard E0425 exit 101，board_asset_tool 同模式先例）。
+#[cfg(windows)]
+#[test]
+fn board_project_log_key_materializes_and_is_stable() {
+    let _home = crate::tests::singleton_test_home();
+    let pid = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos() as i64;
+
+    let key = super::board_project_log_key(Some(pid)).expect("有项目归属必须返回归因键");
+    assert_eq!(
+        key,
+        nemesis_path::session_kind::board_project_session_key(pid)
+    );
+    // 反向解析闭环：键形可回读 pid（消费侧解析口径一致）。
+    assert_eq!(
+        nemesis_path::session_kind::board_project_pid_from_key(&key),
+        Some(pid)
+    );
+    // 物化兜底成立：get_or_create 已铸 home（幂等二次解析返回同树）。
+    let home = nemesis_agent::session_home::get_or_create_session_home(&key)
+        .expect("物化兜底后 home 必须在场");
+    assert_eq!(home.file_name().and_then(|n| n.to_str()), Some("home"));
+    // 幂等稳定：重复推导返回同键（活动链多次触发不漂移）。
+    assert_eq!(
+        super::board_project_log_key(Some(pid)).as_deref(),
+        Some(key.as_str())
+    );
+}
+
+#[cfg(windows)] // 同上：Windows-form helper 沙箱形态，Linux nightly 编译期缺席
+#[test]
+fn board_project_log_key_none_returns_none() {
+    let _home = crate::tests::singleton_test_home();
+    assert!(
+        super::board_project_log_key(None).is_none(),
+        "无项目归属= None（调用方维持现状）"
+    );
 }

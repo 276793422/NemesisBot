@@ -355,14 +355,9 @@ pub(crate) fn validate_publish_size(size: u64) -> Result<(), String> {
 
 /// 读本节点集群 node_id（gateway bind 后与 node url 同拍落盘；读不到 =
 /// 空串 = bundle 不带该字段，消费方仅 HTTP 通路——非集群/旧网关形态的
-/// 诚实退化，不是错误）。
-pub(crate) fn read_asset_node_id(workspace: &Path) -> String {
-    std::fs::read_to_string(nemesis_path::resolve_asset_node_id_path_in_workspace(
-        workspace,
-    ))
-    .map(|s| s.trim().to_string())
-    .unwrap_or_default()
-}
+/// 诚实退化，不是错误）。本体已下沉 `nemesis_board::asset_token`
+/// （B1.5 回灌漏斗收编：写回交付线程与资产工具双侧公共薄读，单一真相源）。
+pub(crate) use nemesis_board::asset_token::read_asset_node_id;
 
 /// download_file 错误分类（纯函数便于单测）：nemesis-http-pool 的
 /// download_file 中 reqwest send 阶段失败（DNS 解析 / 连接拒绝 / 连接

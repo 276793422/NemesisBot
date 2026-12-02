@@ -1,7 +1,7 @@
 //! WS 帧编解码——反向桥服务端 WS 长泵模式的转发层（一期）。
 //!
 //! 场景：浏览器与设备 web server 之间的 WS 升级经桥转发。升级握手完成后，
-//! 浏览器侧由 axum 持有（`axum::extract:ws::Message` 抽象），而设备侧的
+//! 浏览器侧由 axum 持有（`axum::extract::ws::Message` 抽象），而设备侧的
 //! conn_data 帧载荷是本机 web server 写出的**原始 ws 帧字节序列**（服务端
 //! 帧：unmasked）。服务端必须做一次帧格式转换：
 //!

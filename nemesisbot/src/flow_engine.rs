@@ -50,8 +50,7 @@ pub(crate) use crate::flow_proto::{
 };
 
 // 派发面私有别名：cluster 编译形态挂 Cluster 引用做派发，非 cluster 形态
-// 诚实不可派发（web 侧 dispatch_issue_for_flow 的非 cluster 臂恒 false，
-// 同款纪律）。
+// 诚实不可派发（集群未启用时 flow 派发臂恒 false——同款纪律）。
 #[cfg(feature = "cluster")]
 type ClusterOwned = Option<Arc<nemesis_cluster::cluster::Cluster>>;
 #[cfg(not(feature = "cluster"))]
@@ -636,13 +635,25 @@ impl FlowStore {
 
     // -- 回写状态（C-2 轮询游标，磁盘=真相） --------------------------------
 
-    /// 回写游标路径：`<flows-root>/_transitions/<模板>/<origin_id 段安全化>.json`。
+    /// 回写游标路径：
+    /// `<flows-root>/_transitions/<模板>/<origin_id 段安全化>-<origin_id FNV 摘要>.json`。
+    ///
     /// `_transitions` 前缀下划线（模板 id 词表 `[a-z0-9-]` 恒不撞）；origin_id
-    /// 过 sanitize_path_segment（含 `/`/`#` 的外部键文件名安全化）。
+    /// 过 sanitize_path_segment（含 `/`/`#` 的外部键文件名安全化）。段安全化是
+    /// **多对一**映射（非白名单字符 → `_`），不同 origin_id 可落同一裸段名
+    /// （如 `a/b` 与 `a_b` 同落 `a_b`）——游标 body 只带 `{status, ts_ms}` 不带
+    /// origin_id，裸段名形态下游标互撞互遮蔽（Noop 误判静默丢回帖 / Compose
+    /// 带错 from）。故文件名恒拼 `-<FNV 摘要 8 位 hex>` 后缀消歧（同文件
+    /// materialize_instances 对 external_keys 碰撞的同款手法）；origin_id 恰为
+    /// `_watermark` 时裸段名还会撞水位文件，后缀同样根除。BUG-20261202-012。
+    ///
+    /// 迁移语义：旧裸段名游标一次性失联（新路径读不到）→ load None → 走
+    /// Adopt 重新收编——Adopt 从不回帖，零重复副作用，首批轮询自愈。
     fn transition_state_path(&self, template: &str, origin_id: &str) -> PathBuf {
         self.root.join("_transitions").join(template).join(format!(
-            "{}.json",
-            nemesis_utils::sanitize::sanitize_path_segment(origin_id)
+            "{}-{:08x}.json",
+            nemesis_utils::sanitize::sanitize_path_segment(origin_id),
+            fnv1a64_short(origin_id.as_bytes())
         ))
     }
 
@@ -668,9 +679,9 @@ impl FlowStore {
     }
 
     /// R4 复评整改：回写水位路径 `<flows-root>/_transitions/<模板>/_watermark.json`
-    /// （`_` 前缀不撞模板 id 词表 `[a-z0-9-]`，也不撞 origin_id 段安全化
-    /// 产物）。水位 = 最后一个成功收口单的 `updated_at`（轮询下界，只进
-    /// 不退）。
+    /// （`_` 前缀不撞模板 id 词表 `[a-z0-9-]`；游标名恒带 `-<FNV 摘要>` 后缀
+    /// （BUG-20261202-012），与本文件名不可能重合）。水位 = 最后一个成功收口
+    /// 单的 `updated_at`（轮询下界，只进不退）。
     fn writeback_watermark_path(&self, template: &str) -> PathBuf {
         self.root
             .join("_transitions")
@@ -826,10 +837,11 @@ fn start_board_land(
 }
 
 /// 执行面声明物化（词法层纯函数）：trim 后原样透传。`self`（大小写不
-/// 敏感）= **单机本地执行面字面量**，消费端 dispatch_issue_for_flow 识别
-/// 后走 dispatch_issue_local（一等公民，与集群是否装配无关）；其余值 =
+/// 敏感）= **单机本地执行面字面量**，消费端
+/// `nemesis_workflow_core::dispatch::dispatch_issue_for_flow_core` 识别后走
+/// dispatch_issue_local（一等公民，与集群是否装配无关）；其余值 =
 /// 显式节点名/id 原样透传（不在注册表 = 消费端诚实停车）。trim 与消费端
-/// dispatch_issue_for_flow 同口径。声明是一等选择：钉住即走，不在线诚实
+/// dispatch_issue_for_flow_core 同口径。声明是一等选择：钉住即走，不在线诚实
 /// 停车——无匹配器无兜底（无回退语义）。
 #[cfg(feature = "cluster")]
 fn materialize_exec_target(raw: &str) -> String {
@@ -1347,6 +1359,24 @@ fn parse_entries_resilient(text: &str) -> (Vec<Value>, bool) {
     (salvage_json_objects(text), false)
 }
 
+/// 单页取数响应解析（截断打捞策略单点，可测缝隙）：完整解析 =
+/// （条目，salvaged=false）；解析失败但对象状态机捞出完整条目 =
+/// （打捞条目，salvaged=true）——**调用方必须 warn**（静默打捞 = 部分数据
+/// 无声摄入，BUG-20261202-011 根因面）；既非 JSON 也无完整对象 = Err
+/// （garbage 不打捞——完整响应解析失败是模板/端点契约问题，得响）。
+fn parse_single_page_entries(text: &str, template_id: &str) -> Result<(Vec<Value>, bool), String> {
+    let (entries, parse_ok) = parse_entries_resilient(text);
+    if parse_ok {
+        return Ok((entries, false));
+    }
+    if entries.is_empty() {
+        return Err(format!(
+            "模板 {template_id} 取数响应既非 JSON 数组/包裹形态也无完整对象可打捞"
+        ));
+    }
+    Ok((entries, true))
+}
+
 /// 外部正文 `[CHECK]` 行提取为 AC（通用原语：容忍缩进与 `- ` 列表前缀；
 /// 行内非行首出现不认；无命中 = None 走 ac_gen）。
 fn extract_check_criteria(body: &str) -> Option<String> {
@@ -1774,7 +1804,24 @@ impl FlowEngine {
                 def.template.id
             ));
         }
-        let page_size = arg("page_size").trim().parse::<usize>().unwrap_or(0);
+        // page_size 三态必须可区分：缺席/留空 = 单页旧形态（既有语义）；
+        // 显式声明非法值（"5O"/负数/溢出）= 诚实 Err——静默落 0 会把分页
+        // 取数翻转成单页（大数据集截断零注记），违反本函数「garbage 不打
+        // 捞」纪律；对齐同函数 max_pages 的防御解析形态。
+        let page_size = {
+            let raw = arg("page_size");
+            let t = raw.trim();
+            if t.is_empty() {
+                0
+            } else {
+                t.parse::<usize>().map_err(|_| {
+                    format!(
+                        "模板 {} fetch 步 page_size 声明非法: {raw:?}（缺席/留空 = 单页旧形态；分页请给非负整数）",
+                        def.template.id
+                    )
+                })?
+            }
+        };
         let limit_key = {
             let k = arg("limit_key");
             if k.trim().is_empty() {
@@ -1803,16 +1850,20 @@ impl FlowEngine {
             _ => json!({}),
         };
         if page_size == 0 {
-            // 单页（旧形态）：整页解析失败 = Err（garbage 不打捞——完整响应
-            // 解析失败是模板/端点契约问题，得响）；只救截断形态没意义因为单
-            // 页不存在截断位置。
+            // 单页（旧形态）：截断打捞策略单点 parse_single_page_entries。
+            // garbage（既非 JSON 也无完整对象）= Err——完整响应解析失败是
+            // 模板/端点契约问题，得响；截断形态（对象状态机捞出完整对象）=
+            // 放行但必须 WARN——BUG-20261202-011：此前打捞静默，部分数据无
+            // 声摄入零观察面，与分页臂「打捞 + warn + 停取」口径不一致。
             let text = self.invoke_connector(&connector, &op, &base_args).await?;
-            let (entries, parse_ok) = parse_entries_resilient(&text);
-            if !parse_ok && entries.is_empty() {
-                return Err(format!(
-                    "模板 {} 取数响应既非 JSON 数组/包裹形态也无完整对象可打捞",
-                    def.template.id
-                ));
+            let (entries, salvaged) = parse_single_page_entries(&text, &def.template.id)?;
+            if salvaged {
+                tracing::warn!(
+                    "[FlowEngine] {}/{} 单页响应解析失败，对象状态机打捞 {} 条（疑似截断）",
+                    def.slug,
+                    def.template.id,
+                    entries.len()
+                );
             }
             let created = materialize_instances(&self.flows, def, &entries)?;
             return Ok(json!({
@@ -2305,13 +2356,24 @@ impl FlowEngine {
     async fn run_report(&self, inst: &FlowInstance, cur: &StepRun) -> Result<Value, String> {
         let issue = find_board_issue(&self.store, inst)?;
         let usage_of = self.usage_closure();
-        let out_root = self.workspace.join("logs").join("dossiers");
+        // 看板项目会话化（批次 4 归家）：项目会话 home 解析在 bot 层
+        // （§五A），默认落点 = home/dossiers/；home 缺席（存量项目）→
+        // 旧默认 logs/dossiers。
+        let proj_home = issue.project_id.and_then(|pid| {
+            let key = nemesis_path::session_kind::board_project_session_key(pid);
+            nemesis_agent::session_home::resolve_session_home(&self.workspace, &key)
+        });
+        let out_root = proj_home
+            .clone()
+            .map(|h| h.join("dossiers"))
+            .unwrap_or_else(|| self.workspace.join("logs").join("dossiers"));
         let outcome = nemesis_board::dossier::export_issue_tree(
             &self.store,
             &issue.number,
             &self.workspace,
             &out_root,
             &usage_of,
+            proj_home.as_deref(),
         )?;
         let report_path = outcome.root.display().to_string();
         // 可选回帖：args.connector 声明才做。路由双形态（自持样板
@@ -2417,7 +2479,7 @@ impl FlowEngine {
         }
     }
 
-    /// 派发当前步骤对应的 board 单（cluster 编译形态走 web 同款双臂；
+    /// 派发当前步骤对应的 board 单（cluster 编译形态走核心 pub API；
     /// 非 cluster 形态诚实不可派发）。`declared` = fixloop 步显式声明的
     /// 执行面（模板 args `target`）：`self` = 本节点 / 节点名 = 指定节点
     /// ——一等声明、钉住即走、不在线诚实停车，不走匹配器与兜底阶梯
@@ -2426,9 +2488,35 @@ impl FlowEngine {
     fn dispatch_issue(&self, issue: &nemesis_board::Issue, declared: Option<&str>) -> bool {
         let explicit = declared.map(materialize_exec_target);
         let actor = nemesis_board::Actor::system("flow-engine");
-        nemesis_web::handlers::board::dispatch_issue_for_flow(
+        // B2.4 编排穿透收敛：self 臂与集群无关且与核心内核 byte 同形——交
+        // 核心 pub API；集群缺席臂是装配语义（warn 留 backlog，不落停车
+        // 评论——与核心空候选臂的 ⏸ 停车评论不同语义），保留在本体，置于
+        // self 之后（原薄壳臂序逐位保留：self 优先于集群缺席判定）。
+        let pinned = explicit.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        let is_self = pinned.map(|t| t.eq_ignore_ascii_case("self")) == Some(true);
+        if !is_self && self.cluster.is_none() {
+            tracing::warn!(
+                "[Board] flow: 集群未启用，issue #{} 留 backlog 等手动处理",
+                issue.number
+            );
+            return false;
+        }
+        // 候选投影（matcher 单一入口）+ 执行面解析闭包（装配投影库现求值）。
+        let candidates = self
+            .cluster
+            .as_ref()
+            .map(|c| nemesis_web::handlers::board::matcher_candidates(&self.store, c))
+            .unwrap_or_default();
+        let backend_of = |t: &str| {
+            self.cluster.as_ref().and_then(|c| {
+                nemesis_web::handlers::board::resolve_remote_backend(t, Some(c), &self.store)
+            })
+        };
+        nemesis_workflow_core::dispatch::dispatch_issue_for_flow_core(
             &self.store,
-            self.cluster.as_ref(),
+            &candidates,
+            &backend_of,
+            nemesis_web::handlers::board::live_board_config().as_ref(),
             issue,
             explicit.as_deref(),
             &actor,
@@ -2437,7 +2525,7 @@ impl FlowEngine {
 
     #[cfg(not(feature = "cluster"))]
     fn dispatch_issue(&self, _issue: &nemesis_board::Issue, _declared: Option<&str>) -> bool {
-        false // 非 cluster 编译形态：诚实不可派发（web 侧同款纪律）
+        false // 非 cluster 编译形态：诚实不可派发（同款纪律）
     }
 
     // -- 回写轮询（C-2） ----------------------------------------------------

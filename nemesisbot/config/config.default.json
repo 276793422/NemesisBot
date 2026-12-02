@@ -261,5 +261,25 @@
   },
   "mcp": {
     "enabled": true
+  },
+  "board": {
+    "auto_review": true,
+    "auto_accept": false,
+    "auto_close_parent": false,
+    "max_redispatch": 2,
+    "review": {
+      "max_turns": 0,
+      "selfcheck": false,
+      "auto_close_project": false,
+      "checkers": 1,
+      "tier": "thorough"
+    },
+    "budget": {
+      "max_subissues_per_parent": 20,
+      "max_total_redispatch": 0,
+      "wall_clock_budget_secs": 0,
+      "max_tokens_per_parent": 0
+    },
+    "relay": { "enabled": false, "self_relay_max": 2 }
   }
 }

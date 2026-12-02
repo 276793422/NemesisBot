@@ -3,7 +3,7 @@
 //! 覆盖 goal 测试面锚点：「子路径：HTML 资源引用/WS/路由在 `/d/<node_id>/`
 //! 前缀下正确落到目标设备（base 注入生效）；本地直连（无前缀）零回归」。
 //!
-//! 测试形态：`WebServer::build_router` + `tower::ServiceExt:oneshot` 直发
+//! 测试形态：`WebServer::build_router` + `tower::ServiceExt::oneshot` 直发
 //! 请求（不 bind 端口），断言路由命中 / 前缀剥离 / base 注入三类语义。
 
 use super::subpath::{BridgeSubpathService, inject_base_tag, strip_self_prefix};

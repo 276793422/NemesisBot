@@ -6,7 +6,7 @@
 //! 值的完整路径：用户 → WSAPI credential.respond → broker 落 vault →
 //! 调用点原地重解析。broker 内存零驻留凭据值（随裁决即弃）。
 //!
-//! 协议纪律（同 [`crate::web_approval:WebApprovalManager`]）：
+//! 协议纪律（同 [`crate::web_approval::WebApprovalManager`]）：
 //! - **先入册后广播**——反序时消费方秒点 respond 查表落空（ET Linux 假红
 //!   案例的同族时序缝）。
 //! - **单点广播**：`CredentialResolved` 只由等待侧（request_credential）
@@ -23,7 +23,7 @@
 //!   报错（盲目重插会在 estop 冻结 / 超时宽限放弃后
 //!   制造前端悬空卡——重插的卡永无人收口、Resolved 广播永不发生）。
 //!
-//! vault 落盘面镜像 `nemesis-web::handlers:vault`（open/unlock/create 三
+//! vault 落盘面镜像 `nemesis-web::handlers::vault`（open/unlock/create 三
 //! 胶水同语义）：现开现解锁（无长驻句柄）；argon2id 模式口令取
 //! `NEMESISBOT_VAULT_PASSPHRASE`；覆盖写即轮换（卡片提交 = 显式轮换意图，
 //! 不再要 force 二次确认——卡面本身就是确认）。**凭据值不落日志/错误/审计**
@@ -31,7 +31,7 @@
 //!
 //! 装配：gateway 侧 `install()` 进静态槽（connector 等工具读取侧零接线
 //! 改动，automations TRIGGER_CACHE / plugins_wasm set_installer 先例）；
-//! respond 侧经 `nemesis_web::handlers:credential::set_broker` 暴露给
+//! respond 侧经 `nemesis_web::handlers::credential::set_broker` 暴露给
 //! WSAPI。headless run/acp 不装配（槽空 = 触发点走原错误路径零回归）。
 
 use std::collections::HashMap;

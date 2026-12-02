@@ -1,6 +1,6 @@
 //! U-B（无人值守）：LLM 端点不可用**恢复探针**。
 //!
-//! 封存判定与中断档案在 web 侧（[`nemesis_web::handlers:board_unavailable`]，
+//! 封存判定与中断档案在 web 侧（[`nemesis_web::handlers::board::unavailable`]，
 //! master 拆解/评审/重派三闸同 crate）。本模块补全恢复闭环：
 //!
 //! - **探测**：封存期间周期性发最小真实 completion（TCP 通 ≠ LLM 活——
@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
 
-use nemesis_web::handlers::board_unavailable as ub;
+use nemesis_web::handlers::board::unavailable as ub;
 
 use crate::board_review::BoardReviewDeps;
 
@@ -145,7 +145,7 @@ async fn probe_loop(deps: UnavailableProbeDeps) {
 fn resume_interruptions(deps: &UnavailableProbeDeps, is_master: bool) {
     // 中断档案统一落 handoff workspace（U-A 停车档案同根；未装配 =
     // 档案本来就写不进去，无事可续）。
-    let Some(ws) = nemesis_web::handlers::board::handoff_workspace_root().map(|p| p.as_path())
+    let Some(ws) = nemesis_workflow_core::funnel::handoff_workspace_root().map(|p| p.as_path())
     else {
         return;
     };
@@ -193,7 +193,7 @@ fn resume_interruptions(deps: &UnavailableProbeDeps, is_master: bool) {
     }
 }
 
-/// plan 档案续拆：经 web 侧 [`nemesis_web::handlers:board::respawn_plan_chain`]
+/// plan 档案续拆：经 bot 效果层 `crate::board_plan_effect::respawn_plan_chain`
 /// （RUNNING_PLANS 在途同单让位 + 恢复评论 + 新 plan_id 链）。agent 槽
 /// 未就绪/单子已查不到 = false（档案保留）。
 fn resume_plan_chain(deps: &UnavailableProbeDeps, issue_id: i64) -> bool {
@@ -203,7 +203,7 @@ fn resume_plan_chain(deps: &UnavailableProbeDeps, issue_id: i64) -> bool {
     let Some(agent_loop) = deps.review.moderator_loop.read().clone() else {
         return false;
     };
-    nemesis_web::handlers::board::respawn_plan_chain(
+    crate::board_plan_effect::respawn_plan_chain(
         &deps.review.store,
         Some(deps.review.cluster.clone()),
         agent_loop,

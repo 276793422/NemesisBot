@@ -26,6 +26,7 @@ pub mod fingerprint;
 pub mod finish;
 pub mod git_repo;
 pub mod handoff;
+pub mod home_manifest;
 pub mod matcher;
 pub mod models;
 pub mod node_perf;
@@ -57,8 +58,8 @@ pub use arbitrator::{
     resolve_wake_targets,
 };
 pub use archive::{
-    ProjectManifest, append_timeline, default_directory, ensure_scaffold, read_manifest,
-    resolve_project_directory, sanitize_project_name, write_manifest,
+    ProjectManifest, append_timeline, default_directory, ensure_git_baseline, ensure_scaffold,
+    read_manifest, resolve_project_directory, sanitize_project_name, write_manifest,
 };
 pub use archive_writer::{
     ACTIVITY_ARCHIVE_WRITE_FAILED, sync_project_manifest, write_delivery_milestone,
@@ -87,14 +88,21 @@ pub use git_repo::{
     commit_resolution, commit_worktree, ensure_repo, export_head_tree, head_commit_hex,
     looks_binary, merge_changeset,
 };
+pub use home_manifest::{
+    DossierExportEntry as HomeDossierExportEntry, HomeManifest, HomeProjectMeta, MANIFEST_FILE,
+    MANIFEST_VERSION, OwnAssetEntry, README_FILE, ReferenceEntry as HomeReferenceEntry,
+    init_home_manifest, manifest_path as home_manifest_path, read_home_manifest,
+    readme_path as home_readme_path, reconcile_dispatch_references, record_dossier_export,
+    record_reference, render_readme,
+};
 pub use matcher::{MatchInput, PeerCandidate, RelaxDepth, pick_relaxed, rank_peers};
 pub use models::{
     ActivityLog, Attachment, Autopilot, AutopilotPatch, BoardAsset, Channel, ChannelMember,
-    ChannelMessage, Comment, CommentType, Issue, IssueFilter, IssuePatch, IssueStatus, NewAsset,
-    NewAutopilot, NewChannel, NewChannelMessage, NewComment, NewIssue, NewNotification,
-    NewTouchpoint, Notification, PlaytestPendingRow, Project, ProjectPatch, SelfcheckPendingRow,
-    TaskOrigin, Touchpoint, TouchpointKind, TouchpointStatus, channel_message_type,
-    notification_kind,
+    ChannelMessage, Comment, CommentType, ExecutionTier, Issue, IssueFilter, IssuePatch,
+    IssueStatus, NewAsset, NewAutopilot, NewChannel, NewChannelMessage, NewComment, NewIssue,
+    NewNotification, NewTouchpoint, Notification, PROJECT_TYPE_PROJECT_DEV, PROJECT_TYPES,
+    PlaytestPendingRow, Project, ProjectPatch, SelfcheckPendingRow, TaskOrigin, Touchpoint,
+    TouchpointKind, TouchpointStatus, channel_message_type, notification_kind, valid_project_type,
 };
 pub use node_perf::{
     MIN_WORKER_SAMPLES, WORKER_SAMPLE_CAP, WorkerDurationSample, normalize_category,

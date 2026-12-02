@@ -2799,7 +2799,7 @@ impl AgentLoop {
 
     /// Plan 模式分发端唯一写放行——`write_file` 且目标路径落在
     /// plans 目录前缀内（项目会话 = `<agent_home>/plans`，主会话 =
-    /// `<workspace>/plans/`）。路径解析与 [`crate::loop_tools:validate_workspace_path`]
+    /// `<workspace>/plans/`）。路径解析与 [`crate::loop_tools::validate_workspace_path`]
     /// 同构（相对路径 join 工作区根 + 双侧 `canonicalize_for_compare` 防
     /// 8.3 短名/大小写失配；目标不存在按最长存在祖先解析）。workspace_root
     /// 未注入（standalone）→ 无放行锚点，一律拦截（诚实从严）。

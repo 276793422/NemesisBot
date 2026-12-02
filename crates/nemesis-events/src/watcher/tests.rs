@@ -46,6 +46,35 @@ async fn fs_event_flows_through_channel() {
     w.shutdown();
 }
 
+/// BUG-20261202-004 回归锁：watch 失败的根不得进差分基准——此前失败根混进
+/// armed，注释宣称的「目录就绪后重触发规则重载即挂上」自愈路径实际不存在
+/// （重载触发的 rearm 差分为空、永不重试，规则静默死亡）。断言：失败根不
+/// 在 armed、成功根照常；目录创建后同集合 rearm（模拟规则重载）→ 重试挂上。
+#[tokio::test]
+async fn rearm_failed_root_retried_on_next_reload() {
+    let (mut w, _rx) = make_watcher();
+    let real = tempfile::tempdir().unwrap();
+    let ghost = real.path().join("created-later");
+    assert!(!ghost.exists(), "ghost 路径必须先不存在");
+    let mut set = BTreeSet::new();
+    set.insert(real.path().to_path_buf());
+    set.insert(ghost.clone());
+    w.rearm(&set);
+    assert!(
+        !w.armed.contains(&ghost),
+        "watch 失败的根不得记入差分基准（否则永不重试）"
+    );
+    assert!(w.armed.contains(real.path()), "成功根照常记入基准");
+    // 目录就绪 + 规则重载（同集合 rearm）→ 差分命中失败根 → 重试挂上。
+    std::fs::create_dir(&ghost).unwrap();
+    w.rearm(&set);
+    assert!(
+        w.armed.contains(&ghost),
+        "目录就绪后规则重载触发的 rearm 必须把失败根挂上"
+    );
+    w.shutdown();
+}
+
 #[test]
 fn now_ms_monotonic_enough() {
     let a = now_ms();

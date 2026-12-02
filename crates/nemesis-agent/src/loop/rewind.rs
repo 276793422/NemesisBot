@@ -306,7 +306,7 @@ impl AgentLoop {
     /// checkpoint turn 开始时的状态，并压入 undo 栈供 [`Self::redo_rewind`]
     /// 反向。
     ///
-    /// 定位契约：`message_index` 是 [`crate::chat_log:read_chat_log`]（=
+    /// 定位契约：`message_index` 是 [`crate::chat_log::read_chat_log`]（=
     /// `sessions.export` / `logs.session_detail` 的行序，同一 jsonl）里该
     /// 会话消息数组的下标。行→turn 精确定位靠 user 行的 `checkpoint_turn`
     /// 标记（本 turn begin 序号随 admission 穿针写入）；无标记的旧行退化为
@@ -385,7 +385,7 @@ impl AgentLoop {
 
         // 对话截断点：index 之后第一个 user 行（turn 边界——assistant 行
         // 属于所在 turn，必须随 turn 一起保留/截掉）。轮边界判定走
-        // [`crate::chat_log:is_user_turn_boundary`] 单一真相源（steer 注入
+        // [`crate::chat_log::is_user_turn_boundary`] 单一真相源（steer 注入
         // 行是轮中间的 user 形态行，不算轮首）。
         let cut = rows[message_index + 1..]
             .iter()

@@ -16,6 +16,15 @@
 //!
 //! 运行：`cargo test -p nemesisbot --test mcp_serve_stdio`
 //! （子进程为 debug 构建 console 程序，stdio 全管道——无弹窗风险。）
+//!
+//! 锁定形态（verify-enforce-lock）整体排除：六个用例全部 spawn 真实
+//! nemesisbot 二进制并以「server 能启动」为前提——锁定形态下启动自验
+//! 对未签名 debug 产物恒拒启（NoSignature → exit 86，main.rs 启动路径
+//! 与 gateway 同源），前提整体不成立、任何用例都无法成立。锁定形态的
+//! 拒启行为由 verify_policy/tests.rs 的 w5 子进程测试覆盖（语义同源）；
+//! 本文件断言的握手/工具/审计语义需要可启动的 server，在锁定形态也不
+//! 存在。
+#![cfg(not(feature = "verify-enforce-lock"))]
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};

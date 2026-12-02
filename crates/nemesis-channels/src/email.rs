@@ -51,7 +51,7 @@ const MAX_IMAP_LINE_BYTES: usize = 8 * 1024 * 1024;
 /// 聊天中继场景无合法用例，拒绝优于无界入内存。
 const MAX_IMAP_LITERAL_BYTES: usize = 64 * 1024 * 1024;
 
-/// 包一层超时：超时映射 `io::ErrorKind:TimedOut`，调用方既有 `.map_err`
+/// 包一层超时：超时映射 `io::ErrorKind::TimedOut`，调用方既有 `.map_err`
 /// 照常拿到带上下文的错误（错误面文案 = `{what} timed out after Ns`）。
 async fn io_timeout<T>(
     what: &str,

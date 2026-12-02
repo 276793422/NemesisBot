@@ -21,14 +21,14 @@
 //!   agent 工具层与 workflow 引擎共用同一套就绪/probe 逻辑（各自持有独立的
 //!   `ExecutorChannel` 实例——它只是无状态配置持有器，per-call spawn，共享无益）。
 //! - [`build_workflow_world`]（`sandbox` feature 门控）：把通道包成
-//!   [`ExecutorWorld`]（实现 `nemesis_sandbox::exec_world:ExecutionWorld`），
+//!   [`ExecutorWorld`]（实现 `nemesis_sandbox::exec_world::ExecutionWorld`），
 //!   交给 `WorkflowEngine::set_execution_world`：
 //!   - **Tool 车道**（`supports_tool_calls() = true`）：无工具注册表的装配
 //!     （CLI）经 `spawn_and_call("run_script", …)` 走 executor 子进程/盒——
 //!     与 agent `exec` 同一开关链；
 //!   - **Spawn 车道**：per-node `sandbox: false` 显式 opt-out 的受守卫直跑
 //!     （cwd 根 + env 清洗 + CREATE_NO_WINDOW + 超时，见
-//!     `nemesis_sandbox::exec_world:guarded_direct_spawn`）；
+//!     `nemesis_sandbox::exec_world::guarded_direct_spawn`）；
 //!   - **writable_roots**：引擎控制面写盘守卫（persist/delete 拒绝根外写）。
 //!
 //! 诚实边界：

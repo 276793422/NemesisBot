@@ -252,7 +252,7 @@ impl AgentLoop {
 
     /// buffer an externally-changed workspace file (workspace-relative).
     /// Drops self-inflicted writes (the agent's own write_file/edit_file
-    /// within [`crate::fs_watcher:SELF_WRITE_WINDOW`]) and caps the buffer.
+    /// within [`crate::fs_watcher::SELF_WRITE_WINDOW`]) and caps the buffer.
     pub fn push_external_change(&self, rel_path: &str) {
         let norm = crate::fs_watcher::normalize_workspace_rel(rel_path);
         {

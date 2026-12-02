@@ -390,7 +390,7 @@ fn embedded_ref_headers(headers: &[String]) -> Vec<String> {
 
 /// `mcp test` 的 HTTP 形态判定。
 ///
-/// 与 [`nemesis_mcp::client:McpClient::from_server_config`] 的分派**同源**：
+/// 与 [`nemesis_mcp::client::McpClient::from_server_config`] 的分派**同源**：
 /// 同一别名集（`http` / `streamable_http` / `streamable-http`）、同大小写
 /// 敏感语义，外加旧手写条目兼容（无 transport_type、无 command、有 url）。
 /// 判定为 HTTP 才走直连测试分支；其余形态按 stdio 走 PATH 探测——与
@@ -1110,6 +1110,28 @@ fn cmd_inspect(mcp_cfg_path: &std::path::Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// BUG-20261202-024：one-shot discovery 全败裁决（纯函数，可测）。
+/// 三类能力查询（tools/resources/prompts）全部失败 → `Some(错误摘要)`，
+/// 调用方非零退出；部分失败或零失败 → `None`（部分失败由调用方把
+/// `failed_lists` 逐条打到 stdout，摘要不误导）。
+fn discovery_all_failed(failed_lists: &[(&'static str, String)]) -> Option<String> {
+    // 与 manager 侧三个 list 查询恒等（tools/resources/prompts）。
+    const TOTAL_QUERIES: usize = 3;
+    if failed_lists.len() < TOTAL_QUERIES {
+        return None;
+    }
+    let detail = failed_lists
+        .iter()
+        .map(|(name, err)| format!("{name}: {err}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(format!(
+        "discovery produced nothing: all {TOTAL_QUERIES} capability queries failed \
+         ({detail}) — server reached initialize but every list errored; \
+         this is NOT a capability-less server"
+    ))
+}
+
 async fn cmd_discover(
     command: Option<&str>,
     url: Option<&str>,
@@ -1156,6 +1178,17 @@ async fn cmd_discover(
 
     match result {
         Ok(result) => {
+            // BUG-20261202-024：全败 ≠ 真零能力。三类查询全失败 → 非零退出
+            // （自动化契约，同 cmd_test 连接失败口径——agent/exec 靠退出码
+            // 判断成败，此前全败返回 0 + 全 (none) 摘要，服务器能力残缺被
+            // 误读成无能力）；部分失败 → stdout 逐条 ⚠ 后照常输出摘要。
+            if let Some(msg) = discovery_all_failed(&result.failed_lists) {
+                anyhow::bail!("{}", msg);
+            }
+            for (name, err) in &result.failed_lists {
+                println!("  ⚠ {name} query failed: {err}");
+            }
+
             // Server info
             if let Some(ref info) = result.server_info {
                 println!("\n  Server: {} v{}", info.name, info.version);

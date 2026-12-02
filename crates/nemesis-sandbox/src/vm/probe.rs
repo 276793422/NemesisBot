@@ -260,7 +260,7 @@ pub enum AccelBootstrap {
 /// 加速器引导态的事实面（采集器产出；分类器纯消费——单测钉死每态）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostAccelFacts {
-    /// `std::env:consts::OS`（"windows" / "linux" / 其他）。
+    /// `std::env::consts::OS`（"windows" / "linux" / 其他）。
     pub os: &'static str,
     /// `/dev/kvm` 在场（Linux）。
     pub kvm_dev_exists: bool,

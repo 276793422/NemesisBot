@@ -1098,7 +1098,7 @@ impl ShellOutputCapture {
         }
     }
 
-    /// [`apply_to`] 的 `std::process:Command` 形态（GitTool 等同步 spawn
+    /// [`apply_to`] 的 `std::process::Command` 形态（GitTool 等同步 spawn
     /// 点用）——同一捕获文件、同一读回路径，形态差异只在 Command 类型。
     pub(super) fn apply_to_std(&mut self, cmd: &mut std::process::Command) {
         if let Some(f) = self.out_file.take() {

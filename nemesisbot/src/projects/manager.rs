@@ -409,6 +409,23 @@ impl ProjectLoopManager {
         Ok(())
     }
 
+    /// 在场即用，缺席即装配（board 本地派发懒装配面，BUG 2026-12-01）。
+    /// 不查注册表——board 命名空间 loop（`board-{pid}`）按 `entry` 直接
+    /// 装配，重启后随下次派发自动重建。spawn 幂等（并发/重复调用安全）；
+    /// 装配后统一取表（双 spawn 窗口输者自清理，句柄可能来自赢家）。
+    /// 目录消失/构建失败 = Err 透传（调用方诚实拒发车）。
+    pub fn ensure_project_loop(
+        &self,
+        entry: &ProjectEntry,
+    ) -> Result<Arc<nemesis_agent::r#loop::AgentLoop>, String> {
+        if let Some(l) = self.project_loop(&entry.id) {
+            return Ok(l);
+        }
+        self.spawn_project(entry)?;
+        self.project_loop(&entry.id)
+            .ok_or_else(|| "项目 loop 装配完成后句柄缺席（并发摘除窗口）".to_string())
+    }
+
     /// 停止单个项目 loop（先摘表再停——路由摘除语义，/ 复用）。
     /// 返回是否确有对应实例被停止。
     pub fn stop_project(&self, project_id: &str) -> bool {
@@ -632,7 +649,7 @@ impl ProjectLoopManager {
     }
 
     /// 开工闸：项目档位为 vm 时，消息投递前做「宿主变更清单 + 嫌疑
-    /// 文件三方对比 + 批量推进」（[`crate::vm_sync:open_work_gate`]——
+    /// 文件三方对比 + 批量推进」（[`crate::vm_sync::open_work_gate`]——
     /// 基线在册且宿主无变更 = 零传输直通；首次 = 开工全量同步，分钟级
     /// 一次性成本； ④ 的开工闸语义——**轮边界批量对齐**，不做透明
     /// 按需 fill）。双改冲突（宿主≠基线 且 VM≠基线）原样上抛，由

@@ -17,7 +17,10 @@
 //! 发车、转入同步沟通等待（通报一次），硬顶 `blocking_cap_secs` 到顶才
 //! 按默认动作收口。unattended 模式（默认）：等待窗到期即按默认收口。
 
-use std::sync::{Arc, OnceLock};
+// Arc 消费面（恢复钩子装配器）在 cluster 形态（PlanChainEnv 是 cluster
+// 效果层）——本文件核心槽区已下沉，留守面仅 cluster 效果层。
+#[cfg(feature = "cluster")]
+use std::sync::Arc;
 
 use nemesis_board::assignment::Actor;
 use nemesis_board::models::{
@@ -35,56 +38,18 @@ const REMIND_AFTER_MS: i64 = 600_000;
 // ---------------------------------------------------------------------------
 // 恢复钩子槽（P2/P3 装配；未装配 = 诚实降级，机器不停摆）
 // ---------------------------------------------------------------------------
+// B1.5b ⑧ 接缝化，B2.2 落位：槽族（TouchpointResume / TouchpointResumeFn /
+// TOUCHPOINT_RESUME_HOOK / install_touchpoint_resume_hook / fire）物理迁
+// nemesis-workflow-core touchpoints 模块（裁定 ⑧ 入核心，零 cfg），
+// install-once 语义零变更。本文件经再导出保持 `super::touchpoints::*`
+// 消费路径与 fire_resume 调用点不变。
 
-/// 恢复载荷（确认/超时默认后触发一次；挂卡方经 hook 续跑机器链）。
-#[derive(Debug, Clone)]
-pub struct TouchpointResume {
-    /// 承载触点单的 issue id（P2 恢复规划链的锚点）。
-    pub issue_id: i64,
-    pub touchpoint_id: i64,
-    pub kind: TouchpointKind,
-    /// `confirm`（人工确认）| `timeout_default`（超时/静音按默认动作）|
-    /// `veto_local`（原型局部返工否决 → 证据回灌重派）。
-    pub action: &'static str,
-    /// 人工输入 JSON（确认 = 落账原文；超时 = `{"default_action":...}`）。
-    pub human_input: String,
-}
-
-pub type TouchpointResumeFn = dyn Fn(&TouchpointResume) -> Result<(), String> + Send + Sync;
-
-static TOUCHPOINT_RESUME_HOOK: OnceLock<Arc<TouchpointResumeFn>> = OnceLock::new();
-
-/// 装配恢复钩子（install-once；P2/P3 在 gateway 装配点注入。重复装配
-/// = false 不覆盖——先装者赢，防双写）。
-pub fn install_touchpoint_resume_hook(hook: Arc<TouchpointResumeFn>) -> bool {
-    TOUCHPOINT_RESUME_HOOK.set(hook).is_ok()
-}
-
-/// 触发恢复钩子（fire-and-forget 语义由钩子实现方负责；本侧只透传）。
-/// 未装配 = warn 降级：触点已收口、单据已流转，机器链续跑缺席是 P1
-/// 底座的诚实形态，不留等待死锁面。
-fn fire_resume(r: &TouchpointResume) {
-    match TOUCHPOINT_RESUME_HOOK.get() {
-        Some(hook) => {
-            if let Err(e) = hook(r) {
-                // 钩子同步失败不回滚已提交的触点状态（确认已落账）；
-                // 续跑链自己的失败路径自兜底（P2 接线点负责）。
-                tracing::warn!(
-                    "[Touchpoint] resume hook 同步失败 tp={} issue={} action={}: {e}",
-                    r.touchpoint_id,
-                    r.issue_id,
-                    r.action
-                );
-            }
-        }
-        None => tracing::warn!(
-            "[Touchpoint] resume hook 未装配（P2/P3 接线），tp={} issue={} action={} 收口但不续跑",
-            r.touchpoint_id,
-            r.issue_id,
-            r.action
-        ),
-    }
-}
+pub use nemesis_workflow_core::touchpoints::{
+    TouchpointResume, TouchpointResumeFn, install_touchpoint_resume_hook,
+};
+use nemesis_workflow_core::touchpoints::{
+    fire_touchpoint_resume as fire_resume, touchpoint_resume_hook_installed,
+};
 
 // ---------------------------------------------------------------------------
 // 时钟与换算（触点族时间统一毫秒口径，见 store::now_ms 注释）
@@ -514,7 +479,7 @@ fn respond_rework_local_prototype(
     };
     // 续跑去向如实注记：钩子在场 = 证据回灌重派（机器闸复验）；缺席 =
     // 诚实降级（触点状态已落账，重派不发车，需人工派发）。
-    let tail = if TOUCHPOINT_RESUME_HOOK.get().is_some() {
+    let tail = if touchpoint_resume_hook_installed() {
         "证据回灌重派，机器闸复验"
     } else {
         "恢复钩子未装配，需人工派发（重派未发车）"
@@ -700,12 +665,9 @@ pub struct TouchpointSweepStats {
 }
 
 fn sweep_estop_engaged() -> bool {
-    // estop 装配面在 cluster feature 内（dispatch.rs BOARD_ESTOP）；
-    // 非 cluster 形态无装配 = 无闸（等价旧无闸行为）。
-    #[cfg(feature = "cluster")]
-    return super::dispatch::board_estop_engaged();
-    #[cfg(not(feature = "cluster"))]
-    return false;
+    // estop 探针闸住核心 gates（B2.2 下沉 + cfg 解除，恒编译）；未装配
+    // = 无闸（board-only 形态探针恒缺席，与旧无闸行为逐位等价）。
+    nemesis_workflow_core::gates::board_estop_engaged()
 }
 
 /// 超时 sweep 内核（计划 §5：复用派发 sweep 模式）。cfg 显式入参；
@@ -938,7 +900,7 @@ fn settled_issue_status(kind: TouchpointKind) -> IssueStatus {
 
 /// 蒸馏产物（触点一挂卡 payload 的结构化形态）。
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct DistilledSpec {
+pub struct DistilledSpec {
     /// 规格版本（v1 初版；revise_spec 自增 v2+）。
     pub version: String,
     /// 规格正文（markdown；蒸馏失败回退 = 原始描述原文）。
@@ -953,7 +915,7 @@ pub(super) struct DistilledSpec {
 
 /// 规格触点闸的判定结果（纯判定，无副作用；plan.rs 按臂落账）。
 #[derive(Debug)]
-pub(super) enum SpecGateAction {
+pub enum SpecGateAction {
     /// 非体验型：照旧直通（gate 零开销路径）。
     Skip,
     /// 已有 pending 规格卡：幂等早退（重复触发不重复挂卡）。
@@ -971,7 +933,7 @@ pub(super) enum SpecGateAction {
 /// 闸判定（同步、只读）：quality 归一（空串/未知值按标准档，计划 §5）
 /// → 无人值守三态解析 → 规格触点在场性检查。任何 Err 向上透传（诚实
 /// 失败，不静默放行）。
-pub(super) fn spec_gate_decision(
+pub fn spec_gate_decision(
     store: &BoardStore,
     issue: &nemesis_board::models::Issue,
 ) -> Result<SpecGateAction, String> {
@@ -1042,7 +1004,7 @@ pub(super) fn apply_spec_checks_to_ac(existing: Option<&str>, checks: &[String])
 
 /// 规格烧进承载单（描述小节 + [CHECK] 锚点源）。patch 无可写内容时
 /// 跳过（幂等重入零副作用）。
-pub(super) fn apply_spec_to_issue(
+pub fn apply_spec_to_issue(
     store: &BoardStore,
     issue: &nemesis_board::models::Issue,
     version: &str,
@@ -1070,7 +1032,7 @@ pub(super) fn apply_spec_to_issue(
 
 /// 从终态触点 payload 提取规格（version/spec/acceptance_checks；payload
 /// 损坏或缺 spec = None → 调用方诚实注记后照旧拆解，不阻塞链）。
-pub(super) fn spec_from_payload(payload: &str) -> Option<DistilledSpec> {
+pub fn spec_from_payload(payload: &str) -> Option<DistilledSpec> {
     let v: serde_json::Value = serde_json::from_str(payload).ok()?;
     let spec = v.get("spec")?.as_str()?.trim().to_string();
     if spec.is_empty() {
@@ -1100,7 +1062,7 @@ pub(super) fn spec_from_payload(payload: &str) -> Option<DistilledSpec> {
 /// 蒸馏输出解析（宽容：剥围栏、取首 `{` 到末 `}`；缺 spec/空 spec =
 /// None → 调用方回退草案）。与 sanitize_ac_draft 同纪律：宽容剥围栏，
 /// 结构校验从严。
-pub(super) fn parse_distill_output(raw: &str) -> Option<DistilledSpec> {
+pub fn parse_distill_output(raw: &str) -> Option<DistilledSpec> {
     let t = raw.trim();
     let start = t.find('{')?;
     let end = t.rfind('}')?;
@@ -1143,7 +1105,7 @@ fn version_of(v: &serde_json::Value) -> String {
 
 /// 蒸馏失败回退草案：原始描述原文即规格（无人值守不因蒸馏失败停摆；
 /// 审计可辨 distilled=false）。
-pub(super) fn fallback_spec(issue: &nemesis_board::models::Issue) -> DistilledSpec {
+pub fn fallback_spec(issue: &nemesis_board::models::Issue) -> DistilledSpec {
     DistilledSpec {
         version: "v1".to_string(),
         spec: format!(
@@ -1159,7 +1121,7 @@ pub(super) fn fallback_spec(issue: &nemesis_board::models::Issue) -> DistilledSp
 /// 规格挂卡 payload（version + spec + assumptions + acceptance_checks +
 /// distilled 五键；revise_spec 的 bump_payload_version 只动 version/spec，
 /// 其余键原样透传）。
-pub(super) fn spec_payload(spec: &DistilledSpec) -> String {
+pub fn spec_payload(spec: &DistilledSpec) -> String {
     serde_json::json!({
         "version": spec.version,
         "spec": spec.spec,
@@ -1178,7 +1140,7 @@ pub(super) fn spec_payload(spec: &DistilledSpec) -> String {
 /// veto_local 证据回灌重派）。
 #[cfg(feature = "cluster")]
 pub(super) fn ensure_touchpoint_resume_hook_installed(state: Arc<crate::api_handlers::AppState>) {
-    if TOUCHPOINT_RESUME_HOOK.get().is_some() {
+    if touchpoint_resume_hook_installed() {
         return;
     }
     let ok = install_touchpoint_resume_hook(Arc::new(move |r| {
@@ -1208,22 +1170,21 @@ pub(super) fn ensure_touchpoint_resume_hook_installed(state: Arc<crate::api_hand
             Some(l) => l,
             None => return Err("agent loop 未运行，无法续跑拆解链".to_string()),
         };
-        let env = Arc::new(super::plan::PlanChainEnv {
+        // ④-d：发车经 S1 接缝回调 bot 效果层（PlanChainEnv/spawn_plan_chain
+        // 已迁 nemesisbot::board_plan_effect；plan_chain_cfg 现读在 bot
+        // 闭包内完成）。
+        let plan_id = format!("tp-resume-{}-{}", r.touchpoint_id, now_ms());
+        super::effect_seams::plan_chain_spawn(super::effect_seams::PlanChainSpawnRequest {
             store: store.clone(),
-            cluster: state.cluster.clone(),
-            agent_loop,
             issue,
             actor: Actor::system("board-touchpoint"),
             home: state.home.clone().map(std::path::PathBuf::from),
+            agent_loop,
+            cluster: state.cluster.clone(),
             hub: Some(state.event_hub.clone()),
-        });
-        let plan_id = format!("tp-resume-{}-{}", r.touchpoint_id, now_ms());
-        super::plan::spawn_plan_chain(
-            env,
             plan_id,
-            1,
-            super::plan::plan_chain_cfg(state.home.as_deref().map(std::path::Path::new)),
-        );
+        })
+        .map_err(|e| format!("拆解链续跑发车失败：{e}"))?;
         Ok(())
     }));
     if ok {
@@ -1274,9 +1235,15 @@ fn prototype_resume(
                 .and_then(|v| v.get("reason").and_then(|x| x.as_str()).map(String::from))
                 .unwrap_or_default();
             let gap = format!("[触点局部返工] {reason}");
-            match dispatch_issue_core(
+            // B2.4 编排穿透收敛：执行面解析装配侧现求值（web 装配投影库），
+            // 编排本体走核心 pub API。
+            let backend = state
+                .cluster
+                .as_ref()
+                .and_then(|c| super::dispatch::resolve_remote_backend(&target, Some(c), store));
+            match nemesis_workflow_core::dispatch::dispatch_issue_core(
                 store,
-                state.cluster.as_ref(),
+                backend,
                 r.issue_id,
                 &target,
                 &actor,

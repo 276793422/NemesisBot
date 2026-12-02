@@ -188,7 +188,7 @@ pub enum TriggerSource {
         session_key: String,
     },
     /// Triggered by a parent workflow's `sub_workflow` node
-    /// ([`crate::nodes:SubWorkflowNodeExecutor`] → `engine.run`).
+    /// ([`crate::nodes::SubWorkflowNodeExecutor`] → `engine.run`).
     ///
     /// 身份三元组随行（A4 归因穿透同戒律，BUG-20261112-115 第四面）：子执行
     /// 内 tool 节点经 `SecureExecutor` 消费 `WorkflowIdentity` ——审批卡按

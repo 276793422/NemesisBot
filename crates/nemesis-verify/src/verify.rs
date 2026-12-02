@@ -80,7 +80,7 @@ pub enum VerifyOutcome {
 /// 必须同源消费——verify_bytes 吊销比对传的是 CMS 内嵌 `content_digest`，
 /// 记账侧存别的口径（如 codec 文件哈希）会让 FileHash 吊销永远查不中。
 ///
-/// - PE → [`crate::pe:authenticode_digest`]（排除 CheckSum 字段与证书表区，
+/// - PE → [`crate::pe::authenticode_digest`]（排除 CheckSum 字段与证书表区，
 ///   无 L 上界 overlay 全含）
 /// - ELF/raw → codec `content_hash`（ELF 保护域 [0,L)、raw 全文件）
 pub fn v4_content_digest(content: &[u8]) -> Result<[u8; 32]> {
@@ -133,7 +133,7 @@ pub fn sign_content_v4(
 
 /// 主签名来源（决定 digest 重算口径）。
 enum PrimarySource {
-    /// PE：证书表首条目（Windows primary），digest = [`crate::pe:authenticode_digest`]。
+    /// PE：证书表首条目（Windows primary），digest = [`crate::pe::authenticode_digest`]。
     CertificateTable { cms_der: Vec<u8> },
     /// ELF/raw：v4 footer 载体，digest = 载体 content_hash（extract 已交叉核 L 契约）。
     Carrier {

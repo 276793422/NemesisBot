@@ -646,6 +646,20 @@ pub struct AgentLoop {
     /// 最旧。
     rewind_undo_stacks:
         parking_lot::Mutex<HashMap<String, std::collections::VecDeque<RewindUndoEntry>>>,
+    /// （BUG-20261202-022）子目录指令懒发现的**会话级**去重：已认领的
+    /// canonical 目录集，按 session_key 分桶（None 兼容路径落 "" 键，与
+    /// skills_digest_state / open_files 先例同形）。此前挂 AgentInstance——
+    /// 而 `get_or_create_instance` 每次消息都 mint 新实例（历史从
+    /// SessionStore 重建，无实例缓存），claims 跨轮即失，「同一子目录的
+    /// 指令至多注入一次」的会话级契约失效（后续每轮重读同目录 = 整段重
+    /// 注入 + 合并消息字节反复漂移）。挂 loop 级后跨轮持久（进程生命周期
+    /// 内存态，与 rewind_undo_stacks 同款诚实边界），跨会话互不串扰。
+    instruction_claims:
+        parking_lot::Mutex<HashMap<String, std::collections::HashSet<std::path::PathBuf>>>,
+    /// （BUG-20261202-022）已发现待注入的指令条目 (path, content)，按
+    /// session_key 分桶。build_messages 每轮 drain 本会话桶一次性注入
+    /// （drain 后桶删除 ⇒ 合并消息字节回稳）。
+    pending_instructions: parking_lot::Mutex<HashMap<String, Vec<(std::path::PathBuf, String)>>>,
     /// 回退中、尚未压入 undo 栈的 tree 在途保护集（hex → 持有者
     /// 计数）。forward_tree 采集于 truncate 之前、压栈在 jsonl 提交
     /// 之后——这个窗口里它既不在索引（本会话 turn ≥ 锚的条目待截）也不在
@@ -687,7 +701,7 @@ pub struct AgentLoop {
         Option<tokio::sync::broadcast::Sender<nemesis_types::agent::AgentEvent>>,
     >,
     /// 会话执行统计 sink——loop 内部计数（LLM 重试/
-    /// 校验失败回灌/压缩成功）经 [`crate::session_stats:SessionStatsSink`]
+    /// 校验失败回灌/压缩成功）经 [`crate::session_stats::SessionStatsSink`]
     /// 上抛宿主聚合器（nemesisbot `session_stats` 装配注入）。`None`
     /// （standalone / 未注入）= 不统计，调用点零开销。
     session_stats:
@@ -770,7 +784,7 @@ pub struct AgentLoop {
     tier_override: parking_lot::RwLock<Option<nemesis_types::capability::ModelTier>>,
     /// prompt-pack pro：提示词体系选择。启动装配型——工厂按
     /// `agents.prompt_system` 注入；Pro 时工具描述走
-    /// [`crate::prompt:tool_description`] 档位表（按 tier 取档），Classic
+    /// [`crate::prompt::tool_description`] 档位表（按 tier 取档），Classic
     /// 恒回落注册表原文（字节不变）。缺省 Classic。
     prompt_system: parking_lot::RwLock<crate::prompt::PromptSystem>,
     /// （devtool-upgrade）：分层价目表（workspace/data）。三级
@@ -882,7 +896,7 @@ pub struct AgentLoop {
     exec_env_resolver:
         parking_lot::RwLock<Option<std::sync::Arc<dyn Fn() -> String + Send + Sync>>>,
     /// 工作区指令信任档（见
-    /// [`crate::workspace_instructions:InstructionTrust`]）。缺省 Trusted
+    /// [`crate::workspace_instructions::InstructionTrust`]）。缺省 Trusted
     /// ——主/集群 loop 不经显式注入即为主循环行为；项目 loop 装配时按注册
     /// 表条目 × 全局策略注入。运行中经 `projects.trust` WSAPI 热更新。
     instruction_trust: parking_lot::RwLock<crate::workspace_instructions::InstructionTrust>,
@@ -895,7 +909,7 @@ pub struct AgentLoop {
     external_changes: parking_lot::Mutex<Vec<String>>,
     /// agent-authored writes (write_file/edit_file) for the self-write
     /// window — watcher events for these paths within
-    /// [`crate::fs_watcher:SELF_WRITE_WINDOW`] are dropped (the agent knows
+    /// [`crate::fs_watcher::SELF_WRITE_WINDOW`] are dropped (the agent knows
     /// what it just wrote). Normalized workspace-relative lowercase.
     // pub(crate) so sibling test modules (fs_watcher/tests.rs) can age
     // entries past the self-write window without sleeping.
@@ -1139,6 +1153,8 @@ impl AgentLoop {
             turn_file_changes: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             turn_deliverables: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             rewind_undo_stacks: parking_lot::Mutex::new(HashMap::new()),
+            instruction_claims: parking_lot::Mutex::new(HashMap::new()),
+            pending_instructions: parking_lot::Mutex::new(HashMap::new()),
             gc_inflight_trees: parking_lot::Mutex::new(std::collections::HashMap::new()),
             hooks: HooksState {
                 tool_hooks: parking_lot::RwLock::new(crate::hooks::ToolHookManager::new()),
@@ -1286,7 +1302,7 @@ impl AgentLoop {
         *self.plan_present.write() = Some(handle);
     }
 
-    /// 中间轮输出发布（[`nemesis_types::agent:AgentEvent::RoundText`]）。
+    /// 中间轮输出发布（[`nemesis_types::agent::AgentEvent::RoundText`]）。
     /// web pump 的默认路径即覆盖全部投递（注入 session_id + record_tool 入环 +
     /// tool_event 通道 WS push），本方法只负责发；agent_event_tx 未装配
     /// （CLI / B 端 worker）为 no-op。
@@ -1450,7 +1466,7 @@ impl AgentLoop {
     }
 
     /// 交付物登记事件发布
-    /// ([`nemesis_types::agent:AgentEvent::DeliverablesRegistered`])。交付物
+    /// ([`nemesis_types::agent::AgentEvent::DeliverablesRegistered`])。交付物
     /// 随 assistant 行落盘（chat_log 权威源）后调用；web pump 转 SSE
     /// `deliverables` + WS push，前端缓冲挂到即将落地的 assistant 回复卡。
     /// agent_event_tx 未装配（CLI / B 端 worker）为 no-op；空清单不发布。
@@ -1472,7 +1488,7 @@ impl AgentLoop {
             });
         }
     }
-    /// canvas 打开事件发布（[`nemesis_types::agent:AgentEvent::CanvasOpen`]）。
+    /// canvas 打开事件发布（[`nemesis_types::agent::AgentEvent::CanvasOpen`]）。
     /// 终答里检出**全部合法**的 ```canvas 块后逐块发布；web pump 转 SSE
     /// `canvas.open`（内层 data 展平 + session_id 注入），前端 CanvasPanel
     /// 渲染。`html` 载荷完整不截断（面板需要全量文档）；agent_event_tx 未

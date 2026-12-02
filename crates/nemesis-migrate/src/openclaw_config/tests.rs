@@ -763,3 +763,98 @@ fn test_convert_keys_to_snake_chinese_mixed_key_no_panic() {
     assert!(obj.contains_key("下载url"));
     assert!(obj.contains_key("my_key"));
 }
+
+// ============================================================
+// BUG-20261202-025 回归：providers→model_list 固定表 vs defaults.model
+// 推断 llm 两源拼接失配——provider 匹配时条目与 llm 同源取值。
+// ============================================================
+
+#[test]
+fn test_convert_config_defaults_model_provider_match_entry_matches_llm() {
+    // defaults.model="glm-4.7"（非固定表预设 flash 变体）+ providers.zhipu：
+    // llm 推断 = "zhipu/glm-4.7"，条目必须同形态（model 字段恒等 llm，
+    // model_name = 裸名），否则 llm 四层查表全不命中 → 静默换模型
+    let mut data = HashMap::new();
+    data.insert(
+        "agents".to_string(),
+        serde_json::json!({"defaults": {"model": "glm-4.7"}}),
+    );
+    data.insert(
+        "providers".to_string(),
+        serde_json::json!({
+            "zhipu": {"api_key": "zk-1", "api_base": "https://open.bigmodel.cn/api/paas/v4"}
+        }),
+    );
+    let (config, warnings) = convert_config(&data);
+    assert!(warnings.is_empty());
+    let llm = config["agents"]["defaults"]["llm"].as_str().unwrap();
+    assert_eq!(llm, "zhipu/glm-4.7");
+    let models = config["model_list"].as_array().unwrap();
+    let entry = models
+        .iter()
+        .find(|m| m["model_name"] == "glm-4.7")
+        .expect("glm-4.7 entry must exist");
+    assert_eq!(entry["model"].as_str().unwrap(), "zhipu/glm-4.7");
+    // llm 与条目 model 字段字节恒等（find_model_by_name 精确层第 2 步命中）
+    assert_eq!(llm, entry["model"].as_str().unwrap());
+}
+
+#[test]
+fn test_convert_config_no_defaults_model_keeps_fixed_table() {
+    // defaults.model 缺省 → 固定表预设形态保持（向后兼容）
+    let mut data = HashMap::new();
+    data.insert(
+        "providers".to_string(),
+        serde_json::json!({
+            "zhipu": {"api_key": "zk-1", "api_base": "https://open.bigmodel.cn/api/paas/v4"}
+        }),
+    );
+    let (config, warnings) = convert_config(&data);
+    assert!(warnings.is_empty());
+    let models = config["model_list"].as_array().unwrap();
+    let entry = models
+        .iter()
+        .find(|m| m["model_name"] == "glm-4.7")
+        .unwrap();
+    assert_eq!(entry["model"].as_str().unwrap(), "zhipu/glm-4.7-flash");
+}
+
+#[test]
+fn test_convert_config_defaults_model_partial_match_only_matching_provider() {
+    // 双 provider + defaults.model 只匹配 anthropic：匹配条目用推断形态，
+    // 不匹配条目维持固定表预设
+    let mut data = HashMap::new();
+    data.insert(
+        "agents".to_string(),
+        serde_json::json!({"defaults": {"model": "claude-sonnet-4-5"}}),
+    );
+    data.insert(
+        "providers".to_string(),
+        serde_json::json!({
+            "anthropic": {"api_key": "sk-a", "api_base": "https://api.anthropic.com"},
+            "zhipu": {"api_key": "zk-1", "api_base": "https://open.bigmodel.cn/api/paas/v4"}
+        }),
+    );
+    let (config, warnings) = convert_config(&data);
+    assert!(warnings.is_empty());
+    let llm = config["agents"]["defaults"]["llm"].as_str().unwrap();
+    assert_eq!(llm, "anthropic/claude-sonnet-4-5");
+    let models = config["model_list"].as_array().unwrap();
+    let anthropic_entry = models
+        .iter()
+        .find(|m| m["model_name"] == "claude-sonnet-4-5")
+        .expect("matched provider entry must use defaults.model");
+    assert_eq!(
+        anthropic_entry["model"].as_str().unwrap(),
+        "anthropic/claude-sonnet-4-5"
+    );
+    // zhipu 条目不匹配 → 固定表预设
+    let zhipu_entry = models
+        .iter()
+        .find(|m| m["model_name"] == "glm-4.7")
+        .unwrap();
+    assert_eq!(
+        zhipu_entry["model"].as_str().unwrap(),
+        "zhipu/glm-4.7-flash"
+    );
+}

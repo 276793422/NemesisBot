@@ -570,14 +570,19 @@ describe('SessionSidebar 暂停（B11）与徽标', () => {
     expect(await run('90 分钟')).toBe('5400')
     expect(await run('2 小时')).toBe('7200')
     expect(await run('3 天')).toBe('259200')
-    // 未来时刻动态生成（BUG-20261201-138 二次补充：首修为 2030 远期定日，
-    // 定日只是推迟炸弹未拆除，动态生成永久免疫）；输入剥毫秒，保留
-    // 「无毫秒 Z → .000Z 规格化」断言面。
+    // 未来时刻动态生成（实现拒过去时刻——硬编码日期是定时炸弹，动态生成
+    // 永久免疫）；输入剥毫秒，保留「无毫秒 Z → .000Z 规格化」断言面。
     const isoInput = new Date(Date.now() + 3_600_000)
         .toISOString()
         .replace(/\.\d{3}Z$/, 'Z')
     const iso = await run(isoInput)
     expect(iso).toBe(new Date(isoInput).toISOString())
+    // offset 形态（+00:00 而非 Z）同样接受并归一。
+    const offsetForm = new Date(Date.now() + 7_200_000)
+        .toISOString()
+        .replace('Z', '+00:00')
+    const rough = await run(offsetForm)
+    expect(rough).toBe(new Date(offsetForm).toISOString())
     w.unmount()
   })
 

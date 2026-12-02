@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 use std::path::Path;
 
-const SCHEMA_VERSION: i32 = 28;
+const SCHEMA_VERSION: i32 = 30;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS board_meta (
@@ -513,6 +513,28 @@ ALTER TABLE project ADD COLUMN unattended INTEGER;
 const SCHEMA_V27: &str = r#"
 ALTER TABLE issue ADD COLUMN milestone INTEGER NOT NULL DEFAULT 0;
 "#;
+
+/// v29（看板执行团队双档）：执行团队档列——`project.execution`（项目档，
+/// NOT NULL DEFAULT 'local'，存量项目 ALTER 落默认本地档）+ `issue.execution`
+/// （单据覆盖，NULL = 未表态 → 动态继承项目档）。只有 local/cluster 两档，
+/// 默认本地是拍板语义（存量集群部署行为翻转已在计划 §六 声明）；planner
+/// 拆解/autopilot/依赖波建的子单不落显式值 = 继承零拷贝。读取宽容（未知值
+/// 按默认），写路径 loud 校验（models::ExecutionTier::from_str）。
+const SCHEMA_V29: &str = r#"
+ALTER TABLE project ADD COLUMN execution TEXT NOT NULL DEFAULT 'local';
+ALTER TABLE issue ADD COLUMN execution TEXT;
+"#;
+
+/// v30（项目类型）：`project.project_type` 列（NOT NULL DEFAULT
+/// 'project-dev'，存量项目 ALTER 落默认「项目开发」）。项目身份属性，
+/// **创建后不可变**——只有 create_project 一个写入入口（ProjectPatch /
+/// update_project / setter 刻意不含）；值域单一真相源
+/// models::PROJECT_TYPES（写路径 loud 校验，读路径宽容未知值落默认）。
+/// 现阶段编排流程无分支（现有全流程即「项目开发」流程）；未来类型
+/// 手写编排差异。
+const SCHEMA_V30: &str = r#"
+ALTER TABLE project ADD COLUMN project_type TEXT NOT NULL DEFAULT 'project-dev';
+"#;
 /// migrate_step + 成功日志 `[BoardStore] {note}`，门面按序跳过已应用步）。
 const fn mig(
     version: i32,
@@ -650,6 +672,16 @@ static BOARD_MIGRATIONS: &[nemesis_utils::sqlite_preflight::Migration] = &[
         28,
         SCHEMA_V28,
         "Database migrated to v28 (human touchpoints P3b: playtest_pending 机器行为闸路由层)",
+    ),
+    mig(
+        29,
+        SCHEMA_V29,
+        "Database migrated to v29 (execution team tier: project.execution + issue.execution)",
+    ),
+    mig(
+        30,
+        SCHEMA_V30,
+        "Database migrated to v30 (project type: project.project_type, immutable after create)",
     ),
 ];
 

@@ -5,7 +5,7 @@
 //! 1. **AI 强制硬解**（复用评审 LLM 通道 detached 调用 + tier 闸拒 mini）：
 //!    输入=冲突三阶段内容（我方/对方/基线）+ 子单任务意图；输出只允许改
 //!    冲突文件（范围钉死，越界拒绝）——「以当前仓库内容为主，不乱搞」；
-//!    无置信回落；产出经 [`nemesis_board::git_repo:commit_resolution`]
+//!    无置信回落；产出经 [`nemesis_board::git_repo::commit_resolution`]
 //!    合入 + commit（message 带 `conflict_auto_resolve` 标记+解题理由）。
 //! 2. **机械失败路径**（产出无法应用/重试 `RESOLVE_MAX_ATTEMPTS` 轮仍败，
 //!    N=3 含错误反馈重试——非置信问题，是不造假的诚实失败）→ 立刻放弃
@@ -142,6 +142,9 @@ async fn run_resolver(
             no_tools: true,
             max_turns: 1,
             label: Some("conflict-resolver"),
+            // 看板项目会话化（2026-12-01 批次 2）：硬解轮报文随项目
+            // 会话 home（物化兜底后落 home/llm/；无归属维持现状）。
+            log_session_key: crate::board_review::board_project_log_key(issue.project_id),
             ..Default::default()
         };
         let raw = match agent_loop.run_detached(&prompt, opts).await {
@@ -217,7 +220,7 @@ async fn run_resolver(
     // 合并串行闸：落盘 commit 与在途合并互斥（std Mutex 持锁不跨 await
     // ——本段无 await，同步持锁安全）。
     let commit = {
-        let _serial = crate::board_archive_ingest::MERGE_SERIAL
+        let _serial = nemesis_workflow_core::funnel::MERGE_SERIAL
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         nemesis_board::git_repo::commit_resolution(&root, overrides, &message)
@@ -387,9 +390,13 @@ async fn redispatch_after_failed_resolve(
         };
         let historical: std::collections::HashSet<&str> =
             dispatches.iter().map(|d| d.worker_id.as_str()).collect();
-        let next = nemesis_web::handlers::board::rank_dispatch_candidates(
+        // B2.4 编排穿透收敛：候选投影（在线节点 ∪ 授予标签合并，matcher
+        // 单一入口）+ 核心 rank pub API。
+        let candidates =
+            nemesis_web::handlers::board::matcher_candidates(&deps.store, &deps.cluster);
+        let next = nemesis_workflow_core::selector::rank_dispatch_candidates(
             &deps.store,
-            &deps.cluster,
+            &candidates,
             &issue,
         )
         .into_iter()
@@ -441,9 +448,15 @@ async fn redispatch_after_failed_resolve(
         target
     };
     // 发车（新派发 = 新 task_id = 新基线下发；旧变更集由 归属校验作废）。
-    match nemesis_web::handlers::board::dispatch_issue_core(
-        &deps.store,
+    // B2.4 编排穿透收敛：执行面解析装配侧现求值 + 核心 pub API。
+    let backend = nemesis_web::handlers::board::resolve_remote_backend(
+        &target,
         Some(&deps.cluster),
+        &deps.store,
+    );
+    match nemesis_workflow_core::dispatch::dispatch_issue_core(
+        &deps.store,
+        backend,
         issue.id,
         &target,
         &Actor::system("conflict-resolver"),

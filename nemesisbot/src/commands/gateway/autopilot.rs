@@ -29,47 +29,30 @@ fn resolve_autopilot_job<'a>(
 }
 
 /// cron on_job 的 board autopilot 分支（job 名 `board-ap:{id}`）：按规则
-/// 模板建单（target 非空时派发）并落 last_run_at；返回值进 job run 历史。
-/// disabled 规则到点跳过（启停是用户意图，不算故障）。
+/// 模板建单（target 非空时经 backend_of 派发）并落 last_run_at；返回值进
+/// job run 历史。disabled 规则到点跳过（启停是用户意图，不算故障）。
 /// 全自动流转：auto_plan 规则经 moderator 槽自动拆解（槽晚填 OnceLock；
 /// hub 传 None——cron 装配早于 web server，诚实降级无 SSE 推送）。
-#[cfg(all(feature = "board", feature = "cluster"))]
+/// ④-g 统一编排（单变体）：backend_of = web 侧 `owning_backend_for_remote`
+/// （执行体注册表空 = 集群未装配 = None；board-only 形态注册表恒空，
+/// 「集群未运行，无法派发」语义与旧非 cluster 变体等价）。
+#[cfg(feature = "board")]
 pub(crate) fn fire_board_autopilot(
     job_name: &str,
     board_store: Option<&std::sync::Arc<nemesis_board::BoardStore>>,
-    cluster: Option<&std::sync::Arc<nemesis_cluster::cluster::Cluster>>,
     auto_plan: Option<&nemesis_web::handlers::board::AutoPlanContext>,
 ) -> Result<String, String> {
     let (store, ap) = resolve_autopilot_job(job_name, board_store)?;
     if !ap.enabled {
         return Ok(format!("autopilot「{}」已停用，跳过", ap.name));
     }
+    let backend_of = |t: &str| nemesis_workflow_core::backend::owning_backend_for_remote(t);
     let out = nemesis_web::handlers::board::fire_autopilot(
         store,
-        cluster,
+        &backend_of,
         &ap,
         &nemesis_board::Actor::system("autopilot"),
         auto_plan,
-    )
-    .map_err(|e| format!("autopilot「{}」触发失败: {e}", ap.name))?;
-    Ok(format!("autopilot「{}」已触发: {out}", ap.name))
-}
-
-/// 非 cluster 编译变体：只有本地建单能力（target 非空的规则由 fire_autopilot
-/// 建单前拒绝，语义与 cluster 版一致）。
-#[cfg(all(feature = "board", not(feature = "cluster")))]
-pub(crate) fn fire_board_autopilot(
-    job_name: &str,
-    board_store: Option<&std::sync::Arc<nemesis_board::BoardStore>>,
-) -> Result<String, String> {
-    let (store, ap) = resolve_autopilot_job(job_name, board_store)?;
-    if !ap.enabled {
-        return Ok(format!("autopilot「{}」已停用，跳过", ap.name));
-    }
-    let out = nemesis_web::handlers::board::fire_autopilot(
-        store,
-        &ap,
-        &nemesis_board::Actor::system("autopilot"),
     )
     .map_err(|e| format!("autopilot「{}」触发失败: {e}", ap.name))?;
     Ok(format!("autopilot「{}」已触发: {out}", ap.name))
@@ -117,79 +100,9 @@ pub(crate) fn sweep_dispatch_timeouts(
         FailClassPolicy, latest_fail_class, pick_sweep_switch_target, redispatch_policy,
     };
 
-    /// 竞态赢者落定三件套（assisted 与自治共用的统一定义）： 账本收账
-    /// + ⛔ System 评论 + dispatch_failed 站内通知。
-    fn sweep_fail_settle(
-        store: &std::sync::Arc<nemesis_board::BoardStore>,
-        rec: &nemesis_board::models::DispatchRecord,
-        reason: &str,
-    ) {
-        nemesis_taskstore::ledger::settle_run(
-            &nemesis_taskstore::ledger::board_dispatch_run_id(&rec.task_id),
-            "failed",
-            Some(reason),
-        );
-        if let Err(ce) = store.add_comment(nemesis_board::NewComment {
-            issue_id: rec.issue_id,
-            author: nemesis_board::Actor::system("board"),
-            content: format!(
-                "⛔ {reason}，派发已标记失败（task {}）。可重新派发或取消任务。",
-                rec.task_id
-            ),
-            parent_id: None,
-            ctype: nemesis_board::CommentType::System,
-        }) {
-            warn!(
-                "[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）",
-                rec.issue_id
-            );
-        }
-        if let Err(e) = store.notify_dispatch_event(
-            rec.issue_id,
-            nemesis_board::notification_kind::DISPATCH_FAILED,
-            reason,
-        ) {
-            warn!(
-                "[Board][Sweep] notify dispatch_failed (task {}): {e}",
-                rec.task_id
-            );
-        }
-        warn!(
-            "[Board][Sweep] dispatch failed: task={} issue={} ({reason})",
-            rec.task_id, rec.issue_id
-        );
-    }
-
-    /// 回流：in_progress → in_review；`true` = 调用方把
-    /// issue_id push 进返回列表（spawn 评审）。非 in_progress（人工已动）
-    /// 让位不回流；转移失败只 WARN。
-    fn sweep_reflow_to_review(
-        store: &std::sync::Arc<nemesis_board::BoardStore>,
-        issue_id: i64,
-    ) -> bool {
-        match store.get_issue(issue_id) {
-            Ok(issue) if issue.status == nemesis_board::IssueStatus::InProgress => {
-                match store.transition_issue(
-                    issue_id,
-                    nemesis_board::IssueStatus::InReview,
-                    &nemesis_board::Actor::system("board-sweep"),
-                ) {
-                    Ok(_) => true,
-                    Err(e) => {
-                        warn!(
-                            "[Board][Sweep] issue {issue_id} 回流 in_review 失败（留人工处置）：{e}"
-                        );
-                        false
-                    }
-                }
-            }
-            Ok(_) => false, /* 非 in_progress（人工已动）→ 让位，不回流 */
-            Err(e) => {
-                warn!("[Board][Sweep] issue {issue_id} 状态读取失败：{e}");
-                false
-            }
-        }
-    }
+    // B1.5 漏斗收编：竞态赢者落定三件套（原 sweep_fail_settle）与回流
+    // （原 sweep_reflow_to_review）已迁 nemesis_web::handlers::board::writeback
+    //（结果回灌单一漏斗臂②③），本函数内调用点改走漏斗单一出口。
 
     /// 自治冻结停车：🛑 System 评论 + dispatch_failed 通知 +
     /// in_review 冻结（**不回流评审链**——autonomous 前置 unlimited=true，
@@ -223,7 +136,7 @@ pub(crate) fn sweep_dispatch_timeouts(
         ) {
             warn!("[Board][Sweep] notify freeze (task {}): {e}", rec.task_id);
         }
-        let _ = sweep_reflow_to_review(store, rec.issue_id);
+        let _ = nemesis_web::handlers::board::reflow_to_review(store, rec.issue_id);
         crate::board_review::record_auto_decide(
             deps,
             rec.issue_id,
@@ -303,8 +216,8 @@ pub(crate) fn sweep_dispatch_timeouts(
             if cap > 0 {
                 // 前置目标预选（与下方自治臂同款判定）：换节点类先挑候选
                 //（此刻本 round 的 ⛔ 还没落，fail_class 只含此前轮次；
-                // sweep_fail_settle 不写 fail_class 标记行 → 预选与臂内
-                // 判定同源同值）；瞬态/无分类按原 worker 重试。
+                // 漏斗 settle_dispatch_failure_checked 不写 fail_class 标记
+                // 行 → 预选与臂内判定同源同值）；瞬态/无分类按原 worker 重试。
                 let switch_pre = offline_triggered
                     || matches!(
                         latest_fail_class(
@@ -333,7 +246,7 @@ pub(crate) fn sweep_dispatch_timeouts(
                     if let Some(slot) = load.get_mut(&rec_key) {
                         *slot = slot.saturating_sub(1);
                     }
-                    if nemesis_web::handlers::board::inflight_full(&load, &canonical, cap) {
+                    if nemesis_workflow_core::selector::inflight_full(&load, &canonical, cap) {
                         // 去重：最后一条 system 评论已是满载暂缓说明 → 不
                         // 重复落（20s 一 tick，不刷屏；与 dispatch_subissue_auto
                         // 共用 INFLIGHT_NOTICE_MARK，互见即去重）。
@@ -341,7 +254,9 @@ pub(crate) fn sweep_dispatch_timeouts(
                             .last_system_comment(record.issue_id)
                             .ok()
                             .flatten()
-                            .map(|c| c.contains(nemesis_web::handlers::board::INFLIGHT_NOTICE_MARK))
+                            .map(|c| {
+                                c.contains(nemesis_workflow_core::selector::INFLIGHT_NOTICE_MARK)
+                            })
                             .unwrap_or(false);
                         if !already_noted
                             && let Err(ce) = store.add_comment(nemesis_board::NewComment {
@@ -349,7 +264,7 @@ pub(crate) fn sweep_dispatch_timeouts(
                                 author: nemesis_board::Actor::system("board-sweep"),
                                 content: format!(
                                     "⏸ {}（{canonical} 在途 {inflight}/{cap}）：自动派发暂缓，监察环本 tick 不失败不重派，目标空闲后自动重估（task {}）",
-                                    nemesis_web::handlers::board::INFLIGHT_NOTICE_MARK,
+                                    nemesis_workflow_core::selector::INFLIGHT_NOTICE_MARK,
                                     record.task_id,
                                     inflight = load.get(&canonical).copied().unwrap_or(0),
                                 ),
@@ -370,23 +285,17 @@ pub(crate) fn sweep_dispatch_timeouts(
                 }
             }
         }
-        // 竞态闸（双闸之一， 代际扩展）：赢者才能收尾/自治。
-        let rec = match store.fail_dispatch_checked(&record.task_id, &reason, record.generation) {
-            Ok(Some(rec)) => Some(rec),
-            Ok(None) => None, /* 输竞态（worker 恰好回报/代际已变），下轮不再列出 */
-            Err(e) => {
-                warn!(
-                    "[Board][Sweep] fail_dispatch_checked (task {}): {e}",
-                    record.task_id
-                );
-                None
-            }
+        // 竞态闸（双闸之一， 代际扩展）：赢者才能收尾/自治。落定三件套
+        //（账本收账 + ⛔ 评论 + dispatch_failed 通知）收编进漏斗
+        // settle_dispatch_failure_checked 单一出口（B1.5 臂③）。
+        let Some(rec) =
+            nemesis_web::handlers::board::settle_dispatch_failure_checked(store, &record, &reason)
+        else {
+            continue;
         };
-        let Some(rec) = rec else { continue };
-        sweep_fail_settle(store, &rec, &reason);
         if !autonomous {
             // assisted（现状行为，零回归）：回流验收决策链。
-            if sweep_reflow_to_review(store, rec.issue_id) {
+            if nemesis_web::handlers::board::reflow_to_review(store, rec.issue_id) {
                 for_review.push(rec.issue_id);
             }
             continue;
@@ -434,7 +343,7 @@ pub(crate) fn sweep_dispatch_timeouts(
                     "[Board][Sweep] issue {} 读取失败（回落评审链）：{e}",
                     rec.issue_id
                 );
-                if sweep_reflow_to_review(store, rec.issue_id) {
+                if nemesis_web::handlers::board::reflow_to_review(store, rec.issue_id) {
                     for_review.push(rec.issue_id);
                 }
                 continue;
@@ -460,16 +369,19 @@ pub(crate) fn sweep_dispatch_timeouts(
             }) {
                 warn!("[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）", rec.issue_id);
             }
-            if sweep_reflow_to_review(store, rec.issue_id) {
+            if nemesis_web::handlers::board::reflow_to_review(store, rec.issue_id) {
                 for_review.push(rec.issue_id);
             }
             continue;
         };
         // 自治重派走派发单一入口（EST-01/02 estop 闸 / 目标校验 / 拓扑
         // 闸全生效）；review_feedback 带失败原因（worker 侧可）。
-        match nemesis_web::handlers::board::dispatch_issue_core(
+        // B2.4 编排穿透收敛：执行面解析装配侧现求值，编排本体走核心 pub API。
+        let backend =
+            nemesis_web::handlers::board::resolve_remote_backend(&target, Some(cluster), store);
+        match nemesis_workflow_core::dispatch::dispatch_issue_core(
             store,
-            Some(cluster),
+            backend,
             rec.issue_id,
             &target,
             &nemesis_board::Actor::system("board-sweep"),
@@ -524,7 +436,8 @@ pub(crate) fn sweep_dispatch_timeouts(
                     warn!("[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）", rec.issue_id);
                 }
                 let estop_now = deps.estop.is_engaged();
-                if !estop_now && sweep_reflow_to_review(store, rec.issue_id) {
+                if !estop_now && nemesis_web::handlers::board::reflow_to_review(store, rec.issue_id)
+                {
                     for_review.push(rec.issue_id);
                 }
             }

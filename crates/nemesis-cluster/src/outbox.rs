@@ -1,6 +1,6 @@
 //! worker 侧持久化发件箱（看板项目档案 goal）。
 //!
-//! 任务任一终态（交付成功/FAIL/取消/超时）经 [`super::rpc:peer_chat_handler::TaskResultPersister:on_task_terminal`]
+//! 任务任一终态（交付成功/FAIL/取消/超时）经 [`super::rpc::peer_chat_handler::TaskResultPersister::on_task_terminal`]
 //! 钩子入队：把 `workspace/logs/cluster_logs/{source_node}/{ts}_{task_id}/`
 //! 执行记录**先复制落盘**到 `<workspace>/cluster/outbox/<task_id>/`（防日志
 //! 轮换丢原件），后台推送循环再分块推给 master；master 落盘 ACK（end ok）

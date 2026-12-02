@@ -1,6 +1,6 @@
 //! （devtool-upgrade）— per-session WS chat 帧环形缓冲。
 //!
-//! 与 [`crate::events:EventHub`]（SSE 全局事件流）平行：WS chat 推送帧
+//! 与 [`crate::events::EventHub`]（SSE 全局事件流）平行：WS chat 推送帧
 //!（`message.chat.receive`）按 session 记录并盖**会话内单调 seq**，
 //! `chat.sync {session_id, after_seq}` 断线补拉（useWebSocket 重连点调用）。
 //!
@@ -134,6 +134,16 @@ fn logs() -> &'static Mutex<SessionTable> {
 /// 入环共用点：分配 seq（会话内单调）、插入环形缓冲、FIFO 逐出、广播
 /// chat.activity。record 与 record_tool 共用——工具事件与 chat 行落在
 /// 同一 seq 序列上，回放按 seq 交错还原真实时序；逐出规则也只有一份。
+///
+/// `collapse_prev_tool_output`（BUG-20261202-020）：入帧是 ToolOutput
+/// 尾窗时先弹出上一帧（若同为 ToolOutput）再入——尾窗是替换式语义
+/// （最近 ≤2048 字符全量快照，非增量 append），环内保留多帧零回放价值
+/// （前端只消费最新一帧）；不折叠则长 exec（300ms 节流 × 60s ≈ 200 帧）
+/// 会把单会话 200 帧环整个刷成尾窗帧，逐出本会话此前全部工具卡——
+/// running exec 卡自身被逐出后，重连补拉的尾窗帧在前端无 running 条目
+/// 可锚（功能自愈路径自破坏）。同族 ProviderStream 因同款洪泛机制走
+/// publish_ephemeral（不入环），本帧因「exec 结束后仍可从环回放最新
+/// 尾窗」保留入环，折叠是两种诉求的交点。
 fn insert_event(
     session_id: &str,
     role: &str,
@@ -144,6 +154,7 @@ fn insert_event(
     source_node: Option<&str>,
     note_kind: Option<&str>,
     occupies: Option<bool>,
+    collapse_prev_tool_output: bool,
 ) -> u64 {
     let mut table = logs().lock();
     let created = !table.map.contains_key(session_id);
@@ -155,6 +166,18 @@ fn insert_event(
             buf: VecDeque::new(),
         });
     let seq = entry.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    // 折叠在 seq 分配之后、入队之前（同一把锁内原子 peek+pop+push，无
+    // 竞态窗口）；被弹帧的 seq 从环上消失——持旧游标的客户端 after < 新
+    // seq 照常补到最新尾窗，单调性不受影响。
+    if collapse_prev_tool_output
+        && entry
+            .buf
+            .back()
+            .map(|e| e.kind.as_deref() == Some("tool") && is_tool_output_payload(e.tool.as_ref()))
+            .unwrap_or(false)
+    {
+        entry.buf.pop_back();
+    }
     // is_tool 先于 move 求值：kind 属权随后移入 ChatEvent。
     let is_tool = kind.is_some();
     let event = Arc::new(ChatEvent {
@@ -220,13 +243,24 @@ pub fn record(
         source_node,
         note_kind,
         occupies,
+        false,
     )
+}
+
+/// 载荷是否为 ToolOutput 尾窗帧（折叠判定；泵传的是 adjacently tagged
+/// 整体 `{"kind":"ToolOutput","data":{..}}`，顶层 kind 即判据）。
+fn is_tool_output_payload(tool: Option<&serde_json::Value>) -> bool {
+    tool.and_then(|t| t.get("kind").and_then(|k| k.as_str())) == Some("ToolOutput")
 }
 
 /// 记录一条工具事件（kind="tool"，`tool` 携带完整 push
 /// 载荷）。与 `record` 同键空间、同 seq 序列——回放时工具事件与 assistant
 /// 行按 seq 交错还原真实时序。返回其 seq。
+///
+/// ToolOutput 尾窗帧入环前折叠上一帧（BUG-20261202-020，见
+/// insert_event 文档）——其余工具事件照常逐帧入环。
 pub fn record_tool(session_id: &str, tool: serde_json::Value) -> u64 {
+    let collapse = is_tool_output_payload(Some(&tool));
     insert_event(
         session_id,
         "",
@@ -237,6 +271,7 @@ pub fn record_tool(session_id: &str, tool: serde_json::Value) -> u64 {
         None,
         None,
         None,
+        collapse,
     )
 }
 

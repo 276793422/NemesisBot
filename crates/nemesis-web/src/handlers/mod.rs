@@ -18,14 +18,9 @@ pub mod charter;
 // 随它退出 iotsmall 依赖图）。关 = board.* 命令从注册表面消失（诚实体裁）。
 #[cfg(feature = "board")]
 pub mod board;
-// c：交付账本 WSAPI（deliveries.list/by_run/get/confirm/
+// 交付账本 WSAPI（deliveries.list/by_run/get/confirm/
 // reject/patch；bridge 未装配时诚实报错——headless/独立 web 测试形态）。
 pub mod deliveries;
-// U-B（无人值守）：LLM 端点不可用本地封存——检测/封存/中断档案
-// 数据面 + WSAPI status/release（恢复探针在 nemesisbot 侧，见
-// nemesisbot/src/board_unavailable.rs）。
-#[cfg(feature = "board")]
-pub mod board_unavailable;
 // Swarm：看板资产下载端点（HTTP，非 WSAPI；token 即凭据）。
 #[cfg(feature = "board")]
 pub mod board_asset;
@@ -490,7 +485,7 @@ pub fn register_all(router: &mut crate::ws_router::WsRouter) {
     // Agent 持久实体 WSAPI（agents.list/get/create/remove；
     // bridge 未装配时诚实报错——headless/独立 web 测试形态）。
     router.register(Arc::new(agents::AgentsHandler));
-    // c：交付账本 WSAPI（deliveries.*；bridge 未装配时诚实
+    // 交付账本 WSAPI（deliveries.*；bridge 未装配时诚实
     // 报错——headless/独立 web 测试形态）。
     router.register(Arc::new(deliveries::DeliveriesHandler));
     // 角色目录（角色目录与分档供给）：roles.list。

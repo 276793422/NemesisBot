@@ -13,7 +13,7 @@
 //! 水合成功/失效占位、URL 占位注记（前诚实降级）。
 //!
 //! 注意：走真实 SecurityPlugin 的测试必须 multi_thread flavor——管线
-//! Layer 7（病毒扫描）无条件 `tokio::task:block_in_place`，current_thread
+//! Layer 7（病毒扫描）无条件 `tokio::task::block_in_place`，current_thread
 //! runtime 会 panic。
 
 use std::path::PathBuf;

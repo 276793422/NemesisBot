@@ -58,7 +58,7 @@ mail = ["nemesis-web/mail"]
 # capture 不隐含在 voice 里——IoT 可只留转写不带设备 IO；全量构建两者都开。
 voice = ["dep:nemesis-voice", "nemesis-web/voice"]
 voice-capture = ["voice", "nemesis-voice/voice-capture", "nemesis-web/voice-capture"]
-cluster = ["dep:nemesis-cluster", "nemesis-web/cluster"]
+cluster = ["dep:nemesis-cluster", "dep:nemesis-workflow-core", "nemesis-web/cluster"]
 # QUIC 漫游面（2026-10-24 QUIC 插件化 M4 收口）：cluster-roaming/quic-relay
 # feature 整体删除（拍板②——少一个 feature 少一分组合矩阵）。代理层
 # （roaming_plugin_loader + CLI/WSAPI 管理面代理，无重依赖）恒编译；
@@ -106,7 +106,9 @@ vm-display = ["vm", "nemesis-web/vm-display"]
 # nemesis-board 是 web 的 optional 依赖（rusqlite bundled 随它进出——iotsmall
 # 里最后一个 SQLite 来源）；关 = `nemesisbot issue` CLI、board.* WSAPI、
 # 看板资产端点与 nemesis-board 整包全部退出依赖图。
-board = ["dep:nemesis-board", "nemesis-web/board"]
+# B2.4 起编排本体住 nemesis-workflow-core（board 形态也要装配本地执行面/
+# 身份源/闸存储）——board 与 cluster 双路拉同一 optional dep。
+board = ["dep:nemesis-board", "dep:nemesis-workflow-core", "nemesis-web/board"]
 # 行动代理连接器数据面（2026-10-14 P0：connector_find/invoke 工具 +
 # `nemesisbot connector` CLI + connectors.*/paperbroker.* WSAPI）。
 # nemesis-security 被本 crate 无条件依赖（Ed25519 签名/信任库复用）——
@@ -292,6 +294,7 @@ nemesis-events = { workspace = true, optional = true }
 nemesis-goals = { workspace = true, optional = true }
 nemesis-loop = { workspace = true, optional = true }
 nemesis-board = { workspace = true, optional = true }
+nemesis-workflow-core = { workspace = true, optional = true }
 nemesis-state = { workspace = true }
 nemesis-desktop = { workspace = true, optional = true }
 nemesis-devices = { workspace = true, optional = true }

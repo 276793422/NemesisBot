@@ -2,7 +2,7 @@
 //!
 //! 把 NemesisBot 的能力作为 MCP（Model Context Protocol）server 通过 stdio
 //! 暴露，Claude Code / Cursor 等 MCP 客户端零改造接入。协议层复用
-//! `nemesis-mcp` 的 server 侧实现（[`nemesis_mcp::server:McpServer`]：
+//! `nemesis-mcp` 的 server 侧实现（[`nemesis_mcp::server::McpServer`]：
 //! initialize / tools/list / tools/call / resources / ping 全套），本模块
 //! 只补 stdio ndjson 帧循环与 式装配。
 //!
@@ -337,7 +337,7 @@ async fn tool_run(asm: Arc<McpServeAssembly>, args: Value) -> ToolCallResult {
 }
 
 /// `sessions_list` 工具：Dashboard `sessions.list` 同源扫描
-/// （`nemesis_web::handlers:logs::scan_session_logs`），裁剪成紧凑字段。
+/// （`nemesis_web::handlers::logs::scan_session_logs`），裁剪成紧凑字段。
 async fn tool_sessions_list(asm: Arc<McpServeAssembly>, args: Value) -> ToolCallResult {
     let workspace = asm.workspace.to_string_lossy().to_string();
     let mut all = nemesis_web::handlers::logs::scan_session_logs(&workspace);

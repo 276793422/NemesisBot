@@ -110,7 +110,7 @@ pub(crate) fn run_checks_passed(result: &str) -> bool {
 }
 
 /// 按工具类选成败判别器（前置条件：拒绝族已排除、`Tool error:` 前缀已
-/// 判负）。`exec` = [`crate::loop_tools:exec_output_passed`]（前缀精确
+/// 判负）。`exec` = [`crate::loop_tools::exec_output_passed`]（前缀精确
 /// 判据，单一真相源直用）；`run_checks` = [`run_checks_passed`]；其余
 /// 工具无结构化退码，默认成功。
 pub(crate) fn classify_by_tool(tool: &str, result: &str) -> bool {

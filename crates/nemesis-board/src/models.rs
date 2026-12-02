@@ -23,6 +23,72 @@ pub enum IssueStatus {
     Cancelled,
 }
 
+/// 执行团队档（看板执行团队双档，v29 列）：`local`（本地档）/ `cluster`
+/// （集群档）。**只有两档**——本地档 = 任务只可交本地 agent 体系执行
+/// （任务级独立 loop 执行者类，与集群成员身份概念解耦）；集群档 = 任务可
+/// 按集群角色分配给集群节点（含本机以集群身份在场时）。`project.execution`
+/// 默认 local；`issue.execution` NULL = 未表态 → 继承项目档（动态解析，
+/// 项目改档对未显式表态的子单即时生效）。分发面的档位前置闸消费
+/// [`ExecutionTier::resolve`] 的解析结果。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionTier {
+    #[default]
+    Local,
+    Cluster,
+}
+
+impl ExecutionTier {
+    /// 默认档 = 本地（2026-11-29 用户拍板：默认档选本地，不存在第三档）。
+    pub const DEFAULT: ExecutionTier = ExecutionTier::Local;
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ExecutionTier::Local => "local",
+            ExecutionTier::Cluster => "cluster",
+        }
+    }
+
+    /// 从库里的字符串解析（未知名回退 `None`，由调用方决定宽容/报错——
+    /// 读路径宽容落默认，写路径 loud 拒绝）。
+    #[allow(clippy::should_implement_trait)] // lenient parser with fallback; deliberately NOT std::str:FromStr (no Err semantics)
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim() {
+            "local" => Some(ExecutionTier::Local),
+            "cluster" => Some(ExecutionTier::Cluster),
+            _ => None,
+        }
+    }
+
+    /// 单据**生效档位**解析（单一真相源）：单据显式表态 > 项目档 > 默认
+    /// 本地。继承是动态的——单据未显式表态时实时跟随项目档。
+    pub fn resolve(issue: Option<ExecutionTier>, project: ExecutionTier) -> ExecutionTier {
+        issue.unwrap_or(project)
+    }
+}
+
+impl std::fmt::Display for ExecutionTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// 项目类型值域（单一真相源，v30 列）：手动编排流程的项目身份属性——
+/// 未来不同类型对应**手写**的不同编排流程（拆解/验收提示词等），框架不
+/// 预建通用分支机制。**创建后不可变**：只有 `create_project` 一个写入
+/// 入口，ProjectPatch / update_project / setter 刻意不含（编排语义创建
+/// 时裁决，中途换型 = 同项目两套流程混血）。写路径 loud 校验
+/// [`valid_project_type`]，读路径宽容（NULL/未知值落默认）。新增类型 =
+/// 此处扩清单 + 前端下拉同步 + 手写编排差异。
+pub const PROJECT_TYPE_PROJECT_DEV: &str = "project-dev";
+pub const PROJECT_TYPES: &[&str] = &[PROJECT_TYPE_PROJECT_DEV];
+
+/// 项目类型写路径校验：精确匹配值域清单（不做大小写折叠——slug 是身份
+/// 属性不是用户自由文本）。
+pub fn valid_project_type(s: &str) -> bool {
+    PROJECT_TYPES.contains(&s)
+}
+
 impl IssueStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -271,7 +337,7 @@ pub struct Issue {
     #[serde(default)]
     pub required_backend: Option<String>,
     /// 交付证据契约：AC 含 file: 类锚点 → 建单时
-    /// 自动置位（统一定义在 [`crate::store:BoardStore::create_issue`]，
+    /// 自动置位（统一定义在 [`crate::store::BoardStore::create_issue`]，
     /// 按 `has_file_anchor` 谓词）；置位后验收 PASS 必须有交付记录背书
     /// （delivered/confirmed），缺失 = 评审门降级 FAIL「缺交付证据」。
     /// 只读字段（无 patch 面）：由 AC 内容决定，不是人工意志位。
@@ -297,6 +363,13 @@ pub struct Issue {
     /// （confirm_plan 落库前归一清零）。
     #[serde(default)]
     pub milestone: bool,
+    /// 执行团队档覆盖（v29 列；看板执行团队双档）：None = 未表态，继承
+    /// 项目档（[`Project::execution`]）动态解析——项目改档对未显式表态的
+    /// 子单即时生效；Some = 单据显式覆盖。planner 拆解的子单不落显式值
+    /// （INSERT 缺列 = NULL = 继承），继承零拷贝。改档窗口闸（backlog/todo）
+    /// 与写入收口在 [`crate::store::BoardStore::set_issue_execution`]。
+    #[serde(default)]
+    pub execution: Option<ExecutionTier>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -449,7 +522,7 @@ pub struct Project {
     pub description: String,
     /// 状态词表：`active / in_progress / completed / archived`（状态机，
     /// 合法转移见 [`crate::project_state`]）。落库为自由字符串——前端兼容
-    /// 旧值；写入校验收口在 [`crate::store:BoardStore::update_project`]。
+    /// 旧值；写入校验收口在 [`crate::store::BoardStore::update_project`]。
     pub status: String,
     pub priority: i32,
     pub lead: Option<crate::assignment::Actor>,
@@ -485,6 +558,19 @@ pub struct Project {
     /// ProjectPatch 刻意不含（无人值守是任务声明，不是随手 patch 面）。
     #[serde(default)]
     pub unattended: Option<bool>,
+    /// 项目执行团队档（v29 列；看板执行团队双档）：`local`（本地档，默认）/
+    /// `cluster`（集群档）。辖下未显式表态的子单动态继承此档；写入收口在
+    /// [`crate::store::BoardStore::set_project_execution`]。读取宽容：库里
+    /// 未知值按默认本地档处理。存量库经 ALTER DEFAULT 'local' 全部落本地档
+    /// ——「默认本地」是 2026-11-29 拍板语义（存量集群部署行为翻转已在
+    /// 计划 §六 声明）。
+    #[serde(default)]
+    pub execution: ExecutionTier,
+    /// 项目类型（v30 列）：手动编排流程的项目身份属性，**创建后不可变**
+    /// （见 [`PROJECT_TYPES`] 常量注释）。读取宽容：NULL/未知值落默认
+    /// 「项目开发」。
+    #[serde(default)]
+    pub project_type: String,
     pub created_at: i64,
 }
 
@@ -638,7 +724,7 @@ pub struct Touchpoint {
     pub updated_at: i64,
 }
 
-/// 建触点的输入（[`crate::store:BoardStore::create_touchpoint`]）。
+/// 建触点的输入（[`crate::store::BoardStore::create_touchpoint`]）。
 #[derive(Debug, Clone)]
 pub struct NewTouchpoint {
     pub issue_id: i64,
@@ -674,7 +760,7 @@ pub mod notification_kind {
     /// 可见，订阅者不推——避免 worker 回报写回时对创建者双份轰炸）。
     pub const STATUS_CHANGED: &str = "status_changed";
     /// 派发失败（超时 sweep / worker 离线兜底；收件人 = 创建者 ∪ 指派
-    /// 对象 ∪ 订阅者，由 sweep 调用方显式 [`crate::BoardStore:notify`]，
+    /// 对象 ∪ 订阅者，由 sweep 调用方显式 [`crate::BoardStore::notify`]，
     /// 不走 store 内部钩子）。
     pub const DISPATCH_FAILED: &str = "dispatch_failed";
     /// 重规划建议被策略闸拒绝（autonomous 模式下建议动作
@@ -709,7 +795,7 @@ pub struct Notification {
     pub created_at: i64,
 }
 
-/// 发通知的输入（[`crate::BoardStore:notify`]）。
+/// 发通知的输入（[`crate::BoardStore::notify`]）。
 #[derive(Debug, Clone)]
 pub struct NewNotification {
     pub recipient: crate::assignment::Actor,
@@ -892,14 +978,14 @@ pub struct Autopilot {
     /// 后回存映射——启动同步据此判「规则有没有挂上 cron」。
     #[serde(default)]
     pub cron_job_id: Option<String>,
-    /// 上次触发时间（Unix 秒；触发落账走 [`crate::BoardStore:mark_autopilot_run`]）。
+    /// 上次触发时间（Unix 秒；触发落账走 [`crate::BoardStore::mark_autopilot_run`]）。
     #[serde(default)]
     pub last_run_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
-/// 建 autopilot 的输入（[`crate::BoardStore:create_autopilot`]）。
+/// 建 autopilot 的输入（[`crate::BoardStore::create_autopilot`]）。
 #[derive(Debug, Clone)]
 pub struct NewAutopilot {
     pub name: String,
@@ -998,7 +1084,7 @@ pub struct Channel {
     pub created_at: i64,
 }
 
-/// 建频道的输入（[`crate::BoardStore:create_channel`]）。
+/// 建频道的输入（[`crate::BoardStore::create_channel`]）。
 #[derive(Debug, Clone)]
 pub struct NewChannel {
     pub name: String,
@@ -1028,7 +1114,7 @@ pub struct ChannelMessage {
     pub created_at: i64,
 }
 
-/// 发频道消息的输入（[`crate::BoardStore:append_channel_message`]）。
+/// 发频道消息的输入（[`crate::BoardStore::append_channel_message`]）。
 #[derive(Debug, Clone)]
 pub struct NewChannelMessage {
     pub channel_id: i64,
@@ -1055,7 +1141,7 @@ pub struct BoardAsset {
     pub created_at: i64,
 }
 
-/// 登记资产的输入（[`crate::BoardStore:register_asset`]；实体文件由调用方
+/// 登记资产的输入（[`crate::BoardStore::register_asset`]；实体文件由调用方
 /// 先落盘，store 只记索引）。
 #[derive(Debug, Clone)]
 pub struct NewAsset {

@@ -506,7 +506,7 @@ pub struct ExternalConfig {
 // gateway 装配点统一经 resolve_secret_or_empty / resolve_auth_token_or_random
 // 解析（见 web_init.rs 各转换臂）。
 
-/// Matrix 通道配置（对应 `nemesis_channels::matrix:MatrixConfig`）。
+/// Matrix 通道配置（对应 `nemesis_channels::matrix::MatrixConfig`）。
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct MatrixConfig {
     #[serde(default)]
@@ -534,7 +534,7 @@ impl_redacted_debug!(MatrixConfig {
     secret { access_token }
 });
 
-/// IRC 通道配置（对应 `nemesis_channels::irc:IRCConfig`）。
+/// IRC 通道配置（对应 `nemesis_channels::irc::IRCConfig`）。
 /// Default 对齐通道侧（use_tls=true、退避 5/300）。
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -600,7 +600,7 @@ fn default_irc_max_backoff_secs() -> i64 {
     300
 }
 
-/// Signal 通道配置（对应 `nemesis_channels::signal:SignalConfig`，
+/// Signal 通道配置（对应 `nemesis_channels::signal::SignalConfig`，
 /// signal-cli-rest-api 桥接形态）。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SignalConfig {
@@ -618,7 +618,7 @@ pub struct SignalConfig {
     pub sync_to: Vec<String>,
 }
 
-/// Mastodon 通道配置（对应 `nemesis_channels::mastodon:MastodonConfig`）。
+/// Mastodon 通道配置（对应 `nemesis_channels::mastodon::MastodonConfig`）。
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct MastodonConfig {
     #[serde(default)]
@@ -639,7 +639,7 @@ impl_redacted_debug!(MastodonConfig {
     secret { access_token }
 });
 
-/// Bluesky 通道配置（对应 `nemesis_channels::bluesky:BlueskyConfig`）。
+/// Bluesky 通道配置（对应 `nemesis_channels::bluesky::BlueskyConfig`）。
 /// Default 对齐通道侧（poll_interval=10）。
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -690,7 +690,7 @@ fn default_bluesky_poll_interval() -> i64 {
     10
 }
 
-/// WeCom（企业微信）通道配置（对应 `nemesis_channels::wecom:WeComConfig`）。
+/// WeCom（企业微信）通道配置（对应 `nemesis_channels::wecom::WeComConfig`）。
 /// 字段默认全空——通道侧 new 对 listen_addr/callback_path 有空值归一。
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct WeComConfig {
@@ -752,7 +752,7 @@ impl std::fmt::Debug for WeComConfig {
     }
 }
 
-/// Mattermost 通道配置（对应 `nemesis_channels::mattermost:MattermostConfig`）。
+/// Mattermost 通道配置（对应 `nemesis_channels::mattermost::MattermostConfig`）。
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct MattermostConfig {
     #[serde(default)]
@@ -778,7 +778,7 @@ impl_redacted_debug!(MattermostConfig {
     secret { bot_token }
 });
 
-/// nostr 通道配置（对应 `nemesis_channels::nostr:NostrConfig`）。
+/// nostr 通道配置（对应 `nemesis_channels::nostr::NostrConfig`）。
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct NostrConfig {
     #[serde(default)]
@@ -806,7 +806,7 @@ impl_redacted_debug!(NostrConfig {
 });
 
 /// MQTT 订阅 topic filter → 回包 topic 映射条目（对应
-/// `nemesis_channels::mqtt:MqttTopicMapping`）。
+/// `nemesis_channels::mqtt::MqttTopicMapping`）。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MqttTopicMapping {
     /// 订阅的 topic filter（支持 `+`/`#` 通配）。
@@ -817,7 +817,7 @@ pub struct MqttTopicMapping {
     pub reply_topic: String,
 }
 
-/// MQTT 通道配置（对应 `nemesis_channels::mqtt:MqttChannelConfig`）。
+/// MQTT 通道配置（对应 `nemesis_channels::mqtt::MqttChannelConfig`）。
 /// Default 对齐通道侧文档默认值（broker 127.0.0.1:1883、keep-alive 30、
 /// clean_session=true、退避 5、QoS 1）——通道侧对 broker_host 空值响亮报错、
 /// 端口/keep-alive 原样透传 rumqttc，缺省值必须在 config 层给足。
@@ -925,7 +925,7 @@ fn default_mqtt_qos() -> i64 {
 }
 
 /// 微信个人微信通道配置（iLink Bot API，对应
-/// `nemesis_channels::wechat:WeChatConfig`）。Default 对齐通道侧
+/// `nemesis_channels::wechat::WeChatConfig`）。Default 对齐通道侧
 /// （base_url/send_path/回调监听/签名方案均为通道侧常量——协议形态为
 /// 实现假设，真机校准只需要改 config）。
 #[derive(Clone, Serialize, Deserialize)]
@@ -998,7 +998,7 @@ fn default_wechat_signature_scheme() -> String {
 }
 
 // 邮件通道配置（IMAP 轮询收件 + SMTP 发件，对应
-// `nemesis_channels::email:EmailConfig`）。Default 对齐通道侧（IMAP 993 /
+// `nemesis_channels::email::EmailConfig`）。Default 对齐通道侧（IMAP 993 /
 // SMTP 465 / folder INBOX / 轮询 30s / TLS 显式 opt-in 默认关——通道侧对
 // imap_host/smtp_host/IMAP 认证材料空值构造期响亮拒绝）。
 #[derive(Clone, Serialize, Deserialize)]

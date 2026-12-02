@@ -1,7 +1,7 @@
 //! （2026-10-16）— `agents.list/get/create/remove` WSAPI + Agent 持久
 //! 实体管理面。
 //!
-//! 依赖方向（同 [`crate::handlers:projects`] 先例）：nemesis-web 不能反向
+//! 依赖方向（同 [`crate::handlers::projects`] 先例）：nemesis-web 不能反向
 //! 依赖 nemesisbot（`AgentManager` 与 tasks.db 在那边），所以这里定义
 //! [`AgentsBridge`] trait + 模块级槽，nemesisbot 在 gateway 装配时把实现
 //! 装进槽。handler 全部经 bridge 走；未装配（headless / 独立 web 测试）
@@ -112,7 +112,7 @@ pub trait AgentsBridge: Send + Sync {
 // agent 会话键（会话身份统一定义）
 
 /// agent 会话键形态：`agents:{agent_id}:session:{sid}`。sid 消毒同主会话
-/// 纪律（[`nemesis_agent::session:SessionStore::sanitize_session_id`]
+/// 纪律（[`nemesis_agent::session::SessionStore::sanitize_session_id`]
 /// 统一定义）。本函数与 [`agent_owner_of`] 是该形态的构造/解析单点。
 pub fn agent_session_key(agent_id: &str, session_id: &str) -> String {
     let sid = nemesis_agent::session::SessionStore::sanitize_session_id(session_id);

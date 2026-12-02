@@ -44,6 +44,11 @@ interface BoardFlags {
     max_tokens_per_parent: number
     max_send_retries: number
   }
+  /** 接力确认（评审无法定案换人核验）：enabled 总开关 + 无后继时自继续轮数上限 */
+  relay: {
+    enabled: boolean
+    self_relay_max: number
+  }
   discussion: {
     retention_days: number
     max_agent_turns_per_thread: number
@@ -92,6 +97,10 @@ async function load() {
         wall_clock_budget_secs: r?.budget?.wall_clock_budget_secs ?? 0,
         max_tokens_per_parent: r?.budget?.max_tokens_per_parent ?? 0,
         max_send_retries: r?.budget?.max_send_retries ?? 5,
+      },
+      relay: {
+        enabled: !!r?.relay?.enabled,
+        self_relay_max: r?.relay?.self_relay_max ?? 2,
       },
       discussion: {
         retention_days: r?.discussion?.retention_days ?? 30,
@@ -154,6 +163,12 @@ const toggles = computed(() =>
           label: '合并冲突 AI 自动解决',
           desc: '多个交付改动撞车时自动尝试 AI 硬解并继续流转（失败重派/换节点，预算打满冻结转人工）；关闭 = 冲突即冻结项目转人工，人工解决后解冻补合并',
           value: flags.value.conflict_auto_resolve,
+        },
+        {
+          key: 'relay.enabled',
+          label: '接力确认（评审无法定案时换人核验）',
+          desc: '同一单连续多次验收无法定案（UNSURE）达到上方阈值时，不再直接转人工：先把已交付的部分交给另一个执行节点核验——上游基本对就接着做完、小毛病顺手修掉、方向性错误则带整改清单退回原节点；没有其他节点可换时由原节点带着前一轮基础继续自改（轮数有限，见下方参数），打满才转人工',
+          value: flags.value.relay.enabled,
         },
         {
           key: 'unlimited_mode',
@@ -459,7 +474,7 @@ onMounted(load)
         <div class="param-row">
           <div class="flag-text">
             <div class="flag-label">连续 UNSURE 停车阈值</div>
-            <div class="flag-desc">同一单连续这么多次评审无法定案（UNSURE）就停止自动重派、转人工裁决（人工处理后自动复评/手动重派会清零计数）；0 = 不限（一直自动重派，配合重派上限兜底）</div>
+            <div class="flag-desc">同一单连续这么多次评审无法定案（UNSURE）就停止自动重派、转人工裁决（人工处理后自动复评/手动重派会清零计数）；0 = 不限（一直自动重派，配合重派上限兜底）。开启「接力确认」后达阈值先换人核验而不是直接转人工</div>
           </div>
           <input
             class="form-input param-input"
@@ -467,6 +482,19 @@ onMounted(load)
             min="0"
             :value="flags.review.max_unsure_streak"
             @change="onNumber('review.max_unsure_streak', $event)"
+          />
+        </div>
+        <div v-if="flags.relay.enabled" class="param-row">
+          <div class="flag-text">
+            <div class="flag-label">接力自继续轮数上限</div>
+            <div class="flag-desc">接力确认没有其他节点可换时，原执行节点带着前一轮基础继续自改的最大轮数，打满转人工；0 = 自继续也关（无可换节点时达阈值直接转人工）</div>
+          </div>
+          <input
+            class="form-input param-input"
+            type="number"
+            min="0"
+            :value="flags.relay.self_relay_max"
+            @change="onNumber('relay.self_relay_max', $event)"
           />
         </div>
         <div class="param-row">

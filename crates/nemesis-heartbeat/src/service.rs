@@ -943,7 +943,7 @@ fn build_prompt_from_workspace(workspace: &Option<String>) -> String {
 /// 消费。UTF-8 BOM 必须剥离（不在 `is_whitespace` 内，`trim` 不剥）：BOM
 /// 开头的注释-only 文件第一行是 `\u{feff}#...`，不以 `#` 开头会被误判为
 /// 有实质内容 → 每拍空跑完整 agent loop（同族
-/// nemesis-utils `fsutil:read_config_string` BOM 剥离）。
+/// nemesis-utils `fsutil::read_config_string` BOM 剥离）。
 fn is_heartbeat_file_empty_static(data: &[u8]) -> bool {
     let content = String::from_utf8_lossy(data);
     let content = content.trim_start_matches('\u{feff}');

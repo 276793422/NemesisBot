@@ -8,6 +8,22 @@
 
 use std::path::{Path, PathBuf};
 
+/// VACUUM INTO 一致性快照的单一公式：每日备份（`backup_database`）与
+/// dossier 过程材料包（`BoardStore::snapshot_into` → `process/board.db`）
+/// 共用。WAL 活库直接 copy 会撕裂，VACUUM INTO 由 SQLite 保证原子；
+/// 目标必须不存在（既有目标的摘除语义属调用方——备份轮转的退避重试
+/// 见 BUG-20261126-121，快照路径上不存在即天然满足）。
+pub(crate) fn vacuum_into(conn: &rusqlite::Connection, target: &Path) -> Result<(), String> {
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| format!("set busy_timeout: {e}"))?;
+    let target_sql = target
+        .to_str()
+        .ok_or_else(|| "snapshot path is not valid UTF-8".to_string())?
+        .replace('\'', "''");
+    conn.execute_batch(&format!("VACUUM INTO '{target_sql}';"))
+        .map_err(|e| format!("VACUUM INTO snapshot: {e}"))
+}
+
 /// 备份文件名前缀（prune 只清这个模式的文件，不碰用户放的其他东西）。
 const BACKUP_PREFIX: &str = "board-";
 
@@ -41,14 +57,7 @@ pub fn backup_database(
     let conn =
         rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| format!("open board db for backup: {e}"))?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
-        .map_err(|e| format!("set busy_timeout: {e}"))?;
-    let target_sql = target
-        .to_str()
-        .ok_or_else(|| "backup path is not valid UTF-8".to_string())?
-        .replace('\'', "''");
-    conn.execute_batch(&format!("VACUUM INTO '{target_sql}';"))
-        .map_err(|e| format!("VACUUM INTO backup: {e}"))?;
+    vacuum_into(&conn, &target)?;
 
     prune_old_backups(backups_dir, keep)?;
     Ok(Some(target))

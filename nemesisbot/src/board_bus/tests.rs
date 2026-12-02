@@ -3595,6 +3595,7 @@ fn new_issue_shape() -> nemesis_board::Issue {
         quality: String::new(),
         unattended: None,
         milestone: false,
+        execution: None,
         created_at: 0,
         updated_at: 0,
     }

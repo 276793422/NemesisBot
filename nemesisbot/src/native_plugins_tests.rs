@@ -19,14 +19,17 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 /// 编译期事实 → 清单应报的签名 mode（锚在位 + verify 编译 = warn 缺省；
 /// 否则 dormant）。与 signature_gate_mode 的输入同源，但期望值由测试独立
-/// 推导（非回读实现）。
+/// 推导（非回读实现）。锁定形态（verify-enforce-lock）锚在位 = 恒 enforced
+/// （resolve_mode 锁定裁决，缺省 config 不落 warn）。
 fn expected_default_mode() -> &'static str {
     #[cfg(feature = "verify")]
     {
-        if crate::verify_policy::ROOT_ANCHOR.is_some() {
-            "warn"
-        } else {
+        if crate::verify_policy::ROOT_ANCHOR.is_none() {
             "dormant"
+        } else if cfg!(feature = "verify-enforce-lock") {
+            "enforced"
+        } else {
+            "warn"
         }
     }
     #[cfg(not(feature = "verify"))]
@@ -96,15 +99,24 @@ fn enforce_blocks_unsigned_env_override_host() {
         }
         // warn（缺省）：放行，且携带的路径 = env 文件本身（装载同源）。
         std::fs::remove_file(config.join("config.security.json")).unwrap();
-        match gate_load(&config, NativePluginId::PluginWasm) {
-            GateOutcome::Allow { path } => {
-                assert_eq!(
-                    path.as_deref(),
-                    Some(junk.as_path()),
-                    "Allow 必须携带 env 文件"
-                );
+        if cfg!(feature = "verify-enforce-lock") {
+            // 锁定形态：config 缺席同样走锁定裁决（resolve_mode 恒 Enforce），
+            // env 未签名文件仍拒载——fail-closed 覆盖缺省臂。
+            match gate_load(&config, NativePluginId::PluginWasm) {
+                GateOutcome::BlockedBySignature(_) => {}
+                other => panic!("锁定态缺省恒 enforce：env 未签名文件必须拒载，实得：{other:?}"),
             }
-            other => panic!("warn 态必须放行，实得：{other:?}"),
+        } else {
+            match gate_load(&config, NativePluginId::PluginWasm) {
+                GateOutcome::Allow { path } => {
+                    assert_eq!(
+                        path.as_deref(),
+                        Some(junk.as_path()),
+                        "Allow 必须携带 env 文件"
+                    );
+                }
+                other => panic!("warn 态必须放行，实得：{other:?}"),
+            }
         }
         // SAFETY: 同上，锁内清理。
         unsafe {
@@ -263,6 +275,15 @@ fn signature_gate_mode_follows_security_config_tri_state() {
             // 无锚：任何配置都休眠（验签能力缺席）。
             write_security(r#""enforce""#);
             assert_eq!(signature_gate_mode_for_test(&config), "dormant");
+        } else if cfg!(feature = "verify-enforce-lock") {
+            // 锁定形态：resolve_mode 恒 Enforce（config 合法值被忽略）；
+            // 非法值仍 Err（Err 判定先于锁定裁决）→ 闸保守 warn。
+            for v in [r#""enforce""#, r#""off""#, r#""warn""#] {
+                write_security(v);
+                assert_eq!(signature_gate_mode_for_test(&config), "enforced");
+            }
+            write_security(r#""bogus""#);
+            assert_eq!(signature_gate_mode_for_test(&config), "warn");
         } else {
             write_security(r#""enforce""#);
             assert_eq!(signature_gate_mode_for_test(&config), "enforced");

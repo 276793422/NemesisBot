@@ -15,12 +15,12 @@ use crate::assignment::{Actor, AssignmentType};
 use crate::db;
 use crate::models::{
     ActivityLog, Attachment, Autopilot, AutopilotPatch, BoardAsset, Channel, ChannelMember,
-    ChannelMessage, Comment, CommentType, DispatchRecord, Issue, IssueFilter, IssuePatch,
-    IssueStatus, LedgerEntry, NewAsset, NewAutopilot, NewChannel, NewChannelMessage, NewComment,
-    NewIssue, NewNotification, NewTeamMemory, NewTouchpoint, Notification, PlaytestPendingRow,
-    PostedMessage, Project, ProjectPatch, SelfcheckPendingRow, Subscriber, TeamMemoryEntry,
-    Touchpoint, TouchpointStatus, channel_message_type, dispatch_state, notification_kind,
-    thread_kind,
+    ChannelMessage, Comment, CommentType, DispatchRecord, ExecutionTier, Issue, IssueFilter,
+    IssuePatch, IssueStatus, LedgerEntry, NewAsset, NewAutopilot, NewChannel, NewChannelMessage,
+    NewComment, NewIssue, NewNotification, NewTeamMemory, NewTouchpoint, Notification,
+    PROJECT_TYPE_PROJECT_DEV, PlaytestPendingRow, PostedMessage, Project, ProjectPatch,
+    SelfcheckPendingRow, Subscriber, TeamMemoryEntry, Touchpoint, TouchpointStatus,
+    channel_message_type, dispatch_state, notification_kind, thread_kind, valid_project_type,
 };
 
 /// Thread-safe SQLite board store.
@@ -135,6 +135,18 @@ impl BoardStore {
     /// dispatch 签发上下文（未注入 → None，派发 prompt 不带资产段）。
     pub fn asset_signing(&self) -> Option<crate::asset_token::AssetSignContext> {
         self.asset_signing.get().cloned()
+    }
+
+    /// 一致性快照到 `target`（dossier 过程材料包 `process/board.db` 用）。
+    /// VACUUM INTO 与每日备份（`crate::backup::vacuum_into`）共用同一快照
+    /// 公式——WAL 活库直接 copy 会撕裂；目标必须不存在（调用方场景是
+    /// 新建导出目录，天然满足，重复导出走新时间戳目录）。
+    pub fn snapshot_into(&self, target: &Path) -> Result<(), String> {
+        if target.exists() {
+            return Err(format!("快照目标已存在: {}", target.display()));
+        }
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        crate::backup::vacuum_into(&conn, target)
     }
 
     fn now() -> i64 {
@@ -710,6 +722,63 @@ impl BoardStore {
                 now,
             )?;
         }
+        tx.commit().map_err(|e| e.to_string())?;
+        drop(conn); // 释放锁再 get_issue（防持锁重入死锁）
+        self.get_issue(id)
+    }
+
+    /// 改单据执行团队档（看板执行团队双档；写入收口单点——WSAPI/CLI 全走
+    /// 这里，`IssuePatch` 刻意不含该字段）。`None` = 清除显式覆盖回「继承
+    /// 项目档」。
+    ///
+    /// **改档窗口闸**（2026-11-29 拍板 #2）：只有 backlog / todo（待办类）
+    /// 可改——in_progress / in_review 拒绝（在途必拦：档位变更会改变补派/
+    /// 重派语义，不许执行中途换队）；done / cancelled 终态不可改，reopen
+    /// 回 backlog 自然解锁；blocked 同拒（从严，放开需专项裁定）。
+    /// 幂等：档位无变化不写库不动 updated_at。
+    pub fn set_issue_execution(
+        &self,
+        id: i64,
+        tier: Option<ExecutionTier>,
+        actor: &Actor,
+    ) -> Result<Issue, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let old: Issue = tx
+            .query_row(
+                "SELECT * FROM issue WHERE id = ?1",
+                params![id],
+                row_to_issue,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("issue {id} not found"))?;
+        if !matches!(old.status, IssueStatus::Backlog | IssueStatus::Todo) {
+            return Err(format!(
+                "执行团队只能在待办类状态（backlog/todo）修改，当前 {}：在途必拦，终态请先 reopen",
+                old.status
+            ));
+        }
+        if old.execution == tier {
+            return Ok(old);
+        }
+        let now = Self::now();
+        tx.execute(
+            "UPDATE issue SET execution = ?1, updated_at = ?2 WHERE id = ?3",
+            params![tier.map(|t| t.as_str()), now, id],
+        )
+        .map_err(|e| e.to_string())?;
+        // 活动留痕带旧→新值（审计可见性；None 显示为 inherit=继承项目档）。
+        let old_s = old.execution.map(|t| t.as_str()).unwrap_or("inherit");
+        let new_s = tier.map(|t| t.as_str()).unwrap_or("inherit");
+        insert_activity(
+            &tx,
+            id,
+            actor,
+            "execution_changed",
+            Some(&format!("{old_s} → {new_s}")),
+            now,
+        )?;
         tx.commit().map_err(|e| e.to_string())?;
         drop(conn); // 释放锁再 get_issue（防持锁重入死锁）
         self.get_issue(id)
@@ -1607,7 +1676,7 @@ impl BoardStore {
     /// 历史记录（`audit_rollback:` / `done_rollback:` 标记行），JOIN 单据
     /// 补编号/标题；audit_rollback 进一步回查原 `auto_decide` 决策详情。
     /// 产出是**历史事实数据**——调用方渲染进评审提示词时必须带数据非指令
-    /// 护栏（`nemesis_prompts::board:render_precedents_block`）。
+    /// 护栏（`nemesis_prompts::board::render_precedents_block`）。
     pub fn list_rollback_precedents(
         &self,
         limit: u32,
@@ -1843,9 +1912,12 @@ impl BoardStore {
 
     /// `directory`（v12 列，看板项目档案 goal）：项目档案目录绝对路径，
     /// None = 不绑定（存量形态）。**绑定不可变**——解析/安全化/重叠拒绝在
-    /// `crate::archive:resolve_project_directory`（调用方先把目录落到磁盘
+    /// `crate::archive::resolve_project_directory`（调用方先把目录落到磁盘
     /// 再传入），store 只存字符串真相；此后无任何写入口（ProjectPatch 不含
     /// 本字段，改名不改目录）。
+    /// 创建项目（项目类型在此一次性写入——**创建后不可变**，本类型无
+    /// setter、ProjectPatch 不含该字段；`project_type` 必须是值域清单
+    /// [`crate::models::PROJECT_TYPES`] 成员，非法值 loud Err）。
     pub fn create_project(
         &self,
         name: &str,
@@ -1855,15 +1927,21 @@ impl BoardStore {
         acceptance_criteria: &str,
         directory: Option<&str>,
         unattended: Option<bool>,
+        project_type: &str,
     ) -> Result<Project, String> {
         if name.trim().is_empty() {
             return Err("project name must not be empty".to_string());
         }
+        if !valid_project_type(project_type) {
+            return Err(format!(
+                "unknown project type: {project_type} (valid: project-dev)"
+            ));
+        }
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = Self::now();
         conn.execute(
-            "INSERT INTO project (name, description, status, priority, lead_type, lead_id, icon, acceptance_criteria, directory, unattended, created_at)
-             VALUES (?1, ?2, 'active', 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO project (name, description, status, priority, lead_type, lead_id, icon, acceptance_criteria, directory, unattended, project_type, created_at)
+             VALUES (?1, ?2, 'active', 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 name,
                 description,
@@ -1873,6 +1951,7 @@ impl BoardStore {
                 acceptance_criteria,
                 directory,
                 unattended.map(|b| b as i64),
+                project_type,
                 now,
             ],
         )
@@ -2275,6 +2354,43 @@ impl BoardStore {
         self.get_project(id)
     }
 
+    /// 改项目执行团队档（看板执行团队双档；写入收口单点——`ProjectPatch`
+    /// 刻意不含，对齐 [`BoardStore::set_project_unattended`] 先例）。
+    /// 无窗口闸：项目档不是单据状态，在途子单的已发派发不受影响，改档只
+    /// 决定此后派发/补派/重派路径上**未显式表态子单**的生效档位（动态
+    /// 继承即时生效）。
+    pub fn set_project_execution(&self, id: i64, tier: ExecutionTier) -> Result<Project, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE project SET execution = ?1 WHERE id = ?2",
+            params![tier.as_str(), id],
+        )
+        .map_err(|e| format!("set_project_execution: {e}"))?;
+        drop(conn);
+        self.get_project(id)
+    }
+
+    /// 生效执行档**单一解析点**（看板执行团队双档；2026-11-29 拍板 #1）：
+    /// 单据显式档 > 项目档 > 默认本地（`ExecutionTier::resolve` 同序）。
+    /// 返回 (生效档, 来源注记)——来源供档位冲突报错文案指路（显式档去单据
+    /// 改、项目档去项目改、默认档无动作面）。项目行缺席（project_id 在但
+    /// 行被删）= Err 上抛（数据不一致诚实报，不静默落默认档）。
+    pub fn effective_execution(
+        &self,
+        issue: &Issue,
+    ) -> Result<(ExecutionTier, &'static str), String> {
+        if let Some(t) = issue.execution {
+            return Ok((t, "单据显式档"));
+        }
+        match issue.project_id {
+            Some(pid) => {
+                let project = self.get_project(pid)?;
+                Ok((project.execution, "项目档"))
+            }
+            None => Ok((ExecutionTier::DEFAULT, "默认档（无项目归属）")),
+        }
+    }
+
     // -----------------------------------------------------------------------
     // 附件（仅元数据）
     // -----------------------------------------------------------------------
@@ -2593,9 +2709,9 @@ impl BoardStore {
     /// （`node_perf` 估计器数据源）。只取 `completed_at` 已落且晚于
     /// `dispatched_at` 的行（时长为正才有预测意义；0/负 = 数据异常，
     /// 排除而非污染中位数）。类别键 = issue 的 `required_profession`
-    /// （trim+小写；空 → `"_"`，与 [`crate::node_perf:normalize_category`]
+    /// （trim+小写；空 → `"_"`，与 [`crate::node_perf::normalize_category`]
     /// 同口径）。按 rowid 降序 = 最新优先，`limit` 由调用方给
-    /// （建议 [`crate::node_perf:WORKER_SAMPLE_CAP`] × 候选节点数）。
+    /// （建议 [`crate::node_perf::WORKER_SAMPLE_CAP`] × 候选节点数）。
     pub fn recent_completed_dispatch_durations(
         &self,
         limit: i64,
@@ -5054,6 +5170,11 @@ fn row_to_issue(row: &rusqlite::Row<'_>) -> rusqlite::Result<Issue> {
             .to_string(),
         unattended: row.get::<_, Option<i64>>("unattended")?.map(|v| v != 0),
         milestone: row.get::<_, i64>("milestone")? != 0,
+        // 执行团队档覆盖（v29 列）：NULL/未知值宽容为 None = 未表态（继承
+        // 项目档）；合法值只有 local/cluster（写路径已 loud 校验）。
+        execution: row
+            .get::<_, Option<String>>("execution")?
+            .and_then(|s| ExecutionTier::from_str(&s)),
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -5155,6 +5276,21 @@ fn row_to_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
             Default::default()
         }),
         unattended: row.get::<_, Option<i64>>("unattended")?.map(|v| v != 0),
+        // 执行团队档（v29 列）：NULL/''/未知值宽容落默认本地档（读不炸，
+        // 写路径 loud 校验保证库里只会有合法值；脏数据是手工改库信号）。
+        execution: row
+            .get::<_, Option<String>>("execution")?
+            .and_then(|s| ExecutionTier::from_str(&s))
+            .unwrap_or(ExecutionTier::Local),
+        // 项目类型（v30 列）：NULL/未知值宽容落默认「项目开发」（写路径
+        // loud 校验；创建后不可变，库中该值只会来自 create_project）。
+        project_type: {
+            let s: Option<String> = row.get("project_type")?;
+            match s {
+                Some(s) if valid_project_type(&s) => s,
+                _ => PROJECT_TYPE_PROJECT_DEV.to_string(),
+            }
+        },
         created_at: row.get("created_at")?,
     })
 }

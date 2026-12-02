@@ -1548,3 +1548,43 @@ fn trash_list_junction_entry_not_listed() {
     );
     assert!(f.is_file(), "外部真实文件原样（读侧守卫）");
 }
+
+/// 回归锁（2026-12-02）：幽灵键软删零副作用——生产形态
+/// （[`TrashLocations::production`] 单例寻址）下守卫若误用写位定址
+/// （log_path/boundary_path 定形内联），会给不存在的键物化锚 meta（落
+/// 平面位）→ meta.exists() 自激命中 → 移走刚物化的锚 → 幽灵条目
+/// （唯一载荷 = 锚 meta；web 并行套件实测污染 sessions_trash 断言两轮）。
+/// 守卫契约（四件全缺席 = Ok(None) 零副作用）必须在生产形态下钉住——
+/// 注入形态测不出此病（with_dirs 的 log_path 本就零副作用），故本测试
+/// 走 nemesis-agent 进程测试 home 重定向（chat_log/session_home 同款）。
+#[test]
+fn trash_ghost_key_is_zero_side_effect_in_production_form() {
+    crate::test_home::ensure_redirected();
+    let key = web_key("ghost");
+    // 前置：键确无盘上存在物（读位谓词）。
+    assert!(
+        !crate::chat_log::chat_log_exists(&key),
+        "前置：幽灵键无 jsonl"
+    );
+    let trash_before = trash_entry_count();
+    let out = trash_chat_log(&key, "single").expect("幽灵键软删须 Ok");
+    assert_eq!(out, None, "四件全缺席 = Ok(None)（守卫契约）");
+    // 零副作用三面：键未定形（无锚）、平面位无 meta 侧车、回收站无新条目。
+    assert!(
+        crate::session_home::resolve_home_agent_id(&key).is_none(),
+        "幽灵键不得被定形（锚 meta 未落盘）"
+    );
+    let safe = nemesis_utils::sanitize::sanitize_path_segment(&key);
+    let meta_p = nemesis_path::default_path_manager()
+        .sessions_log_dir()
+        .join(format!("{safe}.meta.json"));
+    assert!(!meta_p.exists(), "锚 meta 侧车不得落盘");
+    assert_eq!(trash_entry_count(), trash_before, "回收站不得新增条目");
+}
+
+/// 回收站条目计数（生产形态 trash 根；root 缺席 = 0）。
+fn trash_entry_count() -> usize {
+    std::fs::read_dir(trash_root())
+        .map(|rd| rd.filter_map(|e| e.ok()).count())
+        .unwrap_or(0)
+}

@@ -64,7 +64,7 @@ impl LearnedManifest {
     }
 
     /// 从 workspace 读取；文件缺失/损坏按空表处理（损坏时备份.bak 再降级，
-    /// 对齐 `lockfile::SkillsLockfile:load` 口径——不备份就丢排查证据）。
+    /// 对齐 `lockfile::SkillsLockfile::load` 口径——不备份就丢排查证据）。
     pub fn load(workspace: &Path) -> Self {
         let path = learned_manifest_path(workspace);
         if !path.exists() {
@@ -97,7 +97,7 @@ impl LearnedManifest {
         }
     }
 
-    /// 写回 workspace（原子写：tmp + rename；Windows 下 `std::fs:rename`
+    /// 写回 workspace（原子写：tmp + rename；Windows 下 `std::fs::rename`
     /// 带 MOVEFILE_REPLACE_EXISTING，可覆盖已存在文件）。
     pub fn save(&self, workspace: &Path) -> Result<(), String> {
         let path = learned_manifest_path(workspace);

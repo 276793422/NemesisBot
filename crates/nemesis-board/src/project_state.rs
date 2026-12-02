@@ -5,7 +5,7 @@
 //! 旁路（`active/in_progress → archived`），`archived → active` 为重开。
 //! `completed → in_progress` 为 项目级验收 FAIL 自动回退预留。
 //! 非法转移由 [`validate_transition`] 拒绝——写入口统一收在
-//! [`crate::store:BoardStore::update_project`]。
+//! [`crate::store::BoardStore::update_project`]。
 
 use crate::models::ProjectStatus;
 

@@ -19,20 +19,49 @@
 //! │                        逐轮 LLM 原文 + 交付），按 issue 分目录拷贝
 //! ├── inbox-unplaced/      收件箱里尚未安置的执行档案（诚实可见）
 //! ├── handoffs/            停车现场档案（U-A：有停车历史的单逐一拷入）
-//! └── usage.csv            per-task token 用量（调用方从 DataStore 聚合
-//!                          后传入；本模块不碰账本）
+//! ├── usage.csv            per-task token 用量（调用方从 DataStore 聚合
+//! │                        后传入；本模块不碰账本）
+//! └── process/             过程材料包（回溯「当时怎么发生」的一手证据）
+//!     ├── llm_calls/       每轮 LLM 调用完整报文（00.request.md 人类可读
+//!     │                    /01.AI.Request/02.AI.Response/03.response）
+//!     │   └── INDEX.tsv    归属索引（目录→chat_id→阶段→单据）
+//!     ├── sessions/        会话统计 meta（工具调用计数；对话正文不落盘）
+//!     ├── spill/           工具输出溢出存档全文（按会话分目录）
+//!     ├── delivery_quarantine/ 交付卫生闸隔离区（污染证据）
+//!     └── board.db         看板库导出时点一致快照（VACUUM INTO）
 //! ```
 //!
+//! 过程材料收录锚（process/ 子树）：**项目会话 home 在场时（批次 4 归家，
+//! 调用方按 §五A 在 bot/web 层解析后传 `home` 参数），llm_calls 直接从
+//! `home/llm/` 取**（D4 换锚——批次 2 起项目链全轮次物理收拢在
+//! home/llm/，收录 = 派发调用按 dispatches 表 task_id 精确匹配 + 其余
+//! 目录全部按 master/评审轮次收录（物理归因已精确，前缀表退役为阶段
+//! 命名提示），单树/整项目同口径（单树归一））；home 缺席（存量项目）
+//! 走旧锚——request_logs 目录内 `00.request.md` 头部 `**Chat ID**:` 行
+//! 是唯一判据——派发调用（`board_dispatch/<task>` / `board_dispatch:<task>`
+//! 两形态）按 dispatches 表 task_id **精确匹配**收录；master 侧轮次
+//! （planner 拆解/评审/重规划等 detached 子代理）无单据级锚，只按
+//! chat_id 前缀收录且**仅整项目导出**（单树导出跳过并指路整项目导出）。
+//! sessions 按同一 chat_id 集合的消毒名匹配（meta 侧车恒平面位，v3 锚
+//! 纪律）；spill 在 home 在场时取 `home/spill/`（批次 2 spill 归属），
+//! 缺席取平面位。home 在场时导出成功后追加 manifest 导出记录 +
+//! dispatch 实态对账（§六，失败注记不炸导出）。
+//!
 //! 数据面**全部来自 master 本机**：board.db（单真相源）+ 项目档案目录
-//! （worker 经 outbox/transfer 已推回）+ 收件箱。不发起任何 RPC——跨节
+//! （worker 经 outbox/transfer 已推回）+ 收件箱 + 本机过程材料
+//! （request_logs/session_logs/spill/quarantine）。不发起任何 RPC——跨节
 //! 点汇集是既有档案管线的职责（离线节点由 sweep 补拉，补拉落地后再次
 //! 导出即含）。节点离线导致的缺口以 README 注记诚实呈现，不静默。
+//!
+//! 过程材料是增值面（纪律同 report.md）：拷贝/快照失败只注记不炸导出；
+//! 源目录缺席/零匹配是**收录情况**（README 过程材料节状态行），不是缺口
+//! 注记——干净导出的缺口注记保持空。
 //!
 //! 纪律对齐 archive_writer：导出失败向上返回（调用方决定留痕方式）；本
 //! 模块只创建目录与拷贝文件，**绝不删除任何东西**；`read_dir` 结果显式
 //! 排序（顺序是平台实现细节）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::models::{ActivityLog, Comment, DispatchRecord, Issue};
@@ -48,6 +77,32 @@ pub struct DossierUsage {
     pub output_tokens: i64,
 }
 
+/// 过程材料收录口径（单任务树导出 vs 整项目导出）。
+///
+/// 派发材料有单据级锚（dispatches 表 task_id ↔ request_logs Chat ID 行
+/// 精确匹配）；master 侧轮次（planner 拆解/评审/重规划等 detached 子代理）
+/// 没有单据级锚，只能按 chat_id 前缀归属到「本项目范围」——该口径在多
+/// 项目并行期有误收可能，因此只在整项目导出时启用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessScope {
+    /// 单任务树导出：只收派发执行材料（task_id 精确锚定）。
+    DispatchAnchored,
+    /// 整项目导出：派发材料 + master 侧轮次（chat_id 前缀口径）。
+    ProjectWide,
+}
+
+/// master 侧 detached 轮次的 chat_id 前缀 → 阶段名（nemesisbot spawn
+/// label 枚举的同源清单；新 label 出现时与 nemesisbot 侧 spawn 点同步
+/// 维护，字面量漂移 = master 轮次静默漏收）。
+const MASTER_CHAT_PREFIXES: &[(&str, &str)] = &[
+    ("subagent:board-planner:", "planner 拆解"),
+    ("subagent:board-draft-ac:", "AC 起草"),
+    ("subagent:board-spec-distill:", "规格蒸馏"),
+    ("subagent:board-review:", "评审"),
+    ("subagent:board-replan:", "重规划"),
+    ("subagent:board-playtest-quests:", "试玩单生成"),
+];
+
 /// 导出结果。
 #[derive(Debug, Clone)]
 pub struct DossierOutcome {
@@ -60,12 +115,16 @@ pub struct DossierOutcome {
 }
 
 /// 单任务树导出入口：`number` = `NB-N`，树 = 该单 + 全部后代。
+///
+/// `home` = 项目会话 home（§五A：bot/web 层解析传参；None = 存量项目/
+/// 未解析到——process 走旧锚 + 不记 manifest）。
 pub fn export_issue_tree(
     store: &BoardStore,
     number: &str,
     workspace: &Path,
     out_root: &Path,
     usage_of: &dyn Fn(&str) -> Option<DossierUsage>,
+    home: Option<&Path>,
 ) -> Result<DossierOutcome, String> {
     let issue = store
         .get_issue_by_number(number)
@@ -79,6 +138,8 @@ pub fn export_issue_tree(
         workspace,
         out_root,
         usage_of,
+        ProcessScope::DispatchAnchored,
+        home,
     )
 }
 
@@ -89,6 +150,7 @@ pub fn export_project(
     workspace: &Path,
     out_root: &Path,
     usage_of: &dyn Fn(&str) -> Option<DossierUsage>,
+    home: Option<&Path>,
 ) -> Result<DossierOutcome, String> {
     let project = store
         .get_project(project_id)
@@ -101,10 +163,23 @@ pub fn export_project(
         return Err(format!("项目 {project_id}「{}」下没有任务", project.name));
     }
     let title = crate::archive::sanitize_project_name(&project.name);
-    export_core(store, issues, &title, workspace, out_root, usage_of)
+    export_core(
+        store,
+        issues,
+        &title,
+        workspace,
+        out_root,
+        usage_of,
+        ProcessScope::ProjectWide,
+        home,
+    )
 }
 
-/// 共享导出核心。`title` 已sanitize（目录名片段）。
+/// 共享导出核心。`title` 已sanitize（目录名片段）。`scope` 定过程材料
+/// 收录口径（单树=派发锚定 / 整项目=含 master 轮次；home 在场时口径
+/// 归一——见 collect_process_materials）。`home` = 项目会话 home
+/// （None = 存量项目旧锚，不记 manifest）。
+#[allow(clippy::too_many_arguments)]
 fn export_core(
     store: &BoardStore,
     mut issues: Vec<Issue>,
@@ -112,6 +187,8 @@ fn export_core(
     workspace: &Path,
     out_root: &Path,
     usage_of: &dyn Fn(&str) -> Option<DossierUsage>,
+    scope: ProcessScope,
+    home: Option<&Path>,
 ) -> Result<DossierOutcome, String> {
     // 确定性顺序：编号**数值**序（NB-N 编号即序；直排字典序在 N≥10 错乱
     // ——"NB-10" < "NB-2"——见 models::sort_issues_deterministically）。
@@ -210,10 +287,22 @@ fn export_core(
                 .join(nemesis_utils::sanitize::sanitize_path_segment(&d.task_id))
                 .is_dir();
         if !landed {
-            notes.push(format!(
-                "执行档案未落地：{} 的任务 {} → {}（状态 {}）——节点可能离线未推送，等补拉后重新导出",
-                number, d.task_id, d.worker_id, d.state
-            ));
+            // 提示语按派发形态分叉（2026-12-01 批次 5 定性）：集群形态
+            // 档案经 transfer 回灌，缺席 = worker 离线可等补拉；本地形态
+            //（worker_id="self"，backend.rs canonical 身份文档钉住）不走
+            // transfer——执行证据在交付账本（deliveries/patch）与请求日志，
+            // 「等补拉」是误导。
+            notes.push(if d.worker_id == "self" {
+                format!(
+                    "执行档案未落地：{} 的任务 {} → {}（状态 {}）——本地派发形态不走集群档案回灌链，执行证据在交付账本（deliveries）与请求日志",
+                    number, d.task_id, d.worker_id, d.state
+                )
+            } else {
+                format!(
+                    "执行档案未落地：{} 的任务 {} → {}（状态 {}）——节点可能离线未推送，等补拉后重新导出",
+                    number, d.task_id, d.worker_id, d.state
+                )
+            });
         }
     }
 
@@ -309,10 +398,56 @@ fn export_core(
     std::fs::write(root.join("timeline.md"), timeline_md)
         .map_err(|e| format!("写 timeline.md 失败: {e}"))?;
 
+    // ---- 过程材料包（process/）：回溯「当时怎么发生」的一手证据。
+    // 增值面纪律（同 report.md）：失败注记不炸导出；源缺席/零匹配是收录
+    // 情况（README 过程材料节状态行），不进缺口注记（干净导出 notes 空）。
+    let mut process_notes = Vec::new();
+    let process_bullets = collect_process_materials(
+        store,
+        workspace,
+        &root,
+        &all_dispatches,
+        scope,
+        home,
+        &mut process_notes,
+    );
+    notes.extend(process_notes);
+
     // ---- README.md ----
-    let readme = render_readme(store, &issues, title, &notes, &usage_rows, report_written);
+    let readme = render_readme(
+        store,
+        &issues,
+        title,
+        &notes,
+        &usage_rows,
+        report_written,
+        &process_bullets,
+    );
     std::fs::write(root.join("README.md"), readme)
         .map_err(|e| format!("写 README.md 失败: {e}"))?;
+
+    // ---- manifest 导出记录 + dispatch 实态对账（批次 4：§六追加记录，
+    // 对账同点）。增值面纪律：manifest 缺席/损坏 = 注记不炸导出（真相
+    // 档案已完整落盘，总账是增量能力；缺席报错点名先 init 不静默自建）。
+    if let (Some(h), Some(pid)) = (home, project_id) {
+        if let Err(e) = crate::home_manifest::record_dossier_export(
+            h,
+            crate::home_manifest::DossierExportEntry {
+                root: root.display().to_string(),
+                scope: match scope {
+                    ProcessScope::ProjectWide => "whole_project",
+                    ProcessScope::DispatchAnchored => "dispatch_anchored",
+                }
+                .into(),
+                exported_at: String::new(),
+            },
+        ) {
+            notes.push(format!("manifest 导出记录失败：{e}"));
+        }
+        if let Err(e) = crate::home_manifest::reconcile_dispatch_references(h, store, pid) {
+            notes.push(format!("manifest dispatch 对账失败：{e}"));
+        }
+    }
 
     Ok(DossierOutcome {
         root,
@@ -334,6 +469,367 @@ fn collect_descendants(store: &BoardStore, id: i64, out: &mut Vec<Issue>) {
         out.push(c);
         collect_descendants(store, cid, out);
     }
+}
+
+/// 单条 request_logs 目录的归属判定结果。
+enum ProcessChat {
+    /// 收录：阶段名 + 归属单据编号（master 轮次 None）。
+    Collect {
+        stage: &'static str,
+        issue: Option<String>,
+    },
+    /// 跳过：原因（README 收录情况行聚合计数）。
+    Skip { reason: &'static str },
+}
+
+/// chat_id → 归属判定（收录锚见模块头）。派发臂 strip 双前缀
+/// （`board_dispatch/` 与 admission 形态 `board_dispatch:`，sanitize 后
+/// 同名落盘）后与 task_id **精确相等**才收录——前缀子串不得误收。
+/// master 臂分两态：home 源 = 物理归因本 home 全收（前缀表退役为阶段
+/// 命名提示——批次 4 单树归一）；平面旧源 = chat_id 前缀门 + 仅整项目
+/// 导出（存量项目行为不变）。
+fn classify_process_chat(
+    chat_id: &str,
+    task_issue: &BTreeMap<&str, &str>,
+    scope: ProcessScope,
+    home_sourced: bool,
+) -> ProcessChat {
+    let dispatch_rest = chat_id
+        .strip_prefix("board_dispatch/")
+        .or_else(|| chat_id.strip_prefix("board_dispatch:"));
+    if let Some(task_id) = dispatch_rest {
+        return match task_issue.get(task_id) {
+            Some(issue) => ProcessChat::Collect {
+                stage: "派发执行",
+                issue: Some((*issue).to_string()),
+            },
+            None => ProcessChat::Skip {
+                reason: "派发调用（task 不在本档案）",
+            },
+        };
+    }
+    let stage = MASTER_CHAT_PREFIXES
+        .iter()
+        .find(|(prefix, _)| chat_id.starts_with(*prefix))
+        .map(|(_, s)| *s);
+    // web:（dashboard 对话）在 home 全收臂之前短路——管理对话 ≠ 项目过程
+    // （拍板 3，物理上批次 2 也不把它路由进 home/llm/；防御性保持一致）。
+    if chat_id.starts_with("web:") {
+        return ProcessChat::Skip {
+            reason: "dashboard 对话",
+        };
+    }
+    // home 源 = 物理归因本 home：llm/ 里除派发锚定外的全部轮次收录
+    // （批次 2 已保证只有项目链轮次物理在场；前缀表退役为阶段命名提示，
+    // 未命中前缀按「master/评审轮次」兜底标注——单树/整项目同口径）。
+    if home_sourced {
+        return ProcessChat::Collect {
+            stage: stage.unwrap_or("master/评审轮次"),
+            issue: None,
+        };
+    }
+    if let Some(stage) = stage {
+        return match scope {
+            ProcessScope::ProjectWide => ProcessChat::Collect { stage, issue: None },
+            ProcessScope::DispatchAnchored => ProcessChat::Skip {
+                reason: "master 轮次（整项目导出收录）",
+            },
+        };
+    }
+    ProcessChat::Skip {
+        reason: "其他会话（不归属看板）",
+    }
+}
+
+/// `00.request.md` 头部 `**Chat ID**:` 行解析（request_logger 固定头部在
+/// 文件前部；只读前 4KB 防大报文 IO）。None = 文件缺席/行缺席/空值
+/// （不可归属，跳过计数）。
+fn parse_request_chat_id(dir: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(dir.join("00.request.md")).ok()?;
+    let mut head = Vec::new();
+    file.by_ref().take(4096).read_to_end(&mut head).ok()?;
+    for line in String::from_utf8_lossy(&head).lines() {
+        if let Some(rest) = line.strip_prefix("**Chat ID**") {
+            let value = rest.trim_start_matches(':').trim();
+            return (!value.is_empty()).then(|| value.to_string());
+        }
+    }
+    None
+}
+
+/// 增值面拷贝（纪律同 report.md）：失败注记返回 false，不炸导出。
+fn copy_dir_best_effort(src: &Path, dst: &Path, what: &str, notes: &mut Vec<String>) -> bool {
+    match copy_dir_sorted(src, dst) {
+        Ok(()) => true,
+        Err(e) => {
+            notes.push(format!(
+                "过程材料：{what}（{}）拷贝失败: {e}",
+                src.display()
+            ));
+            false
+        }
+    }
+}
+
+/// 单文件版增值拷贝（sessions meta/jsonl）。
+fn copy_file_best_effort(src: &Path, dst: &Path, what: &str, notes: &mut Vec<String>) -> bool {
+    match std::fs::copy(src, dst) {
+        Ok(_) => true,
+        Err(e) => {
+            notes.push(format!(
+                "过程材料：{what}（{}）拷贝失败: {e}",
+                src.display()
+            ));
+            false
+        }
+    }
+}
+
+/// 收集过程材料包到 `<root>/process/`，返回 README「过程材料」节 bullets。
+/// 失败/缺席语义见模块头：增值面失败 → notes（不炸导出）；源缺席/零匹配
+/// → 收录情况 bullets（不是缺口）。
+///
+/// 子树布局：
+/// - `llm_calls/<原目录名>/` 逐目录拷贝 + `INDEX.tsv`（归属索引——人工
+///   INDEX.tsv 管线化的替代物；源目录在场即恒写，空表 = 无匹配调用）；
+/// - `sessions/` `spill/` 按收录 chat_id 集合的消毒名（sanitize 同源落盘
+///   侧）匹配；派发会话键直接从 dispatches 导出（不依赖 request_logs 在
+///   场），master 轮次键从已收录 request 目录的 chat_id 回填（uuid 只在
+///   chat_id 里）；
+/// - `delivery_quarantine/{task_id}/` 按派发 task_id 原名/消毒名双候选；
+/// - `board.db` 一致快照（[`BoardStore::snapshot_into`]）。
+fn collect_process_materials(
+    store: &BoardStore,
+    workspace: &Path,
+    root: &Path,
+    all_dispatches: &[(String, DispatchRecord)],
+    scope: ProcessScope,
+    home: Option<&Path>,
+    notes: &mut Vec<String>,
+) -> Vec<String> {
+    let process = root.join("process");
+    if let Err(e) = std::fs::create_dir_all(&process) {
+        notes.push(format!("过程材料：process/ 目录创建失败，整包缺席: {e}"));
+        return vec![format!("`process/` — 创建失败，过程材料整包缺席（{e}）")];
+    }
+    let mut bullets = Vec::new();
+
+    // task_id → issue 编号（同 task_id 多派发行后写覆盖，键一致无碍）。
+    let task_issue: BTreeMap<&str, &str> = all_dispatches
+        .iter()
+        .map(|(number, d)| (d.task_id.as_str(), number.as_str()))
+        .collect();
+
+    // 会话/溢出材料的收录键：派发会话键直接从 dispatches 导出。
+    let mut session_keys: BTreeSet<String> = all_dispatches
+        .iter()
+        .map(|(_, d)| format!("board_dispatch/{}", d.task_id))
+        .collect();
+
+    // ---- ① llm 报文 → llm_calls/ + INDEX.tsv ----
+    // 换锚（D4，批次 4）：home 在场 → 源 = `home/llm/`（批次 2 起项目链
+    // 全轮次物理收拢于此；缺席 = 零匹配收录情况，**不回落平面旧锚**——
+    // 新旧锚混收会造假象）；home 缺席（存量项目）→ 平面 request_logs 旧锚。
+    let (llm_src, home_sourced) = match home {
+        Some(h) => (h.join("llm"), true),
+        None => (workspace.join("logs").join("request_logs"), false),
+    };
+    let mut llm_calls_written = false;
+    if llm_src.is_dir() {
+        let llm_calls = process.join("llm_calls");
+        bullets.push(if home_sourced {
+            "`process/llm_calls/` 收录口径：项目会话 home/llm/ 全量轮次——派发执行按 dispatch task_id 精确锚定；master/评审轮次物理归因本 home（单树/整项目同口径收录）".into()
+        } else {
+            match scope {
+                ProcessScope::ProjectWide => "`process/llm_calls/` 收录口径：派发调用按 dispatch task_id 精确锚定；master 侧轮次（planner 拆解/评审/重规划等）按 chat_id 前缀收录——无单据级锚，多项目并行期需对照 timeline 时间戳甄别".into(),
+                ProcessScope::DispatchAnchored => "`process/llm_calls/` 收录口径：仅收派发执行调用（task_id 精确锚定）；master 侧轮次不在本档案——整项目导出（CLI `dossier export --project-id <id>` / WSAPI `dossier.export`）含".into(),
+            }
+        });
+        let mut index_rows: Vec<(String, String, &'static str, String)> = Vec::new();
+        let mut skipped: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let (mut dispatch_llm_n, mut master_llm_n) = (0usize, 0usize);
+        match std::fs::read_dir(&llm_src) {
+            Err(e) => notes.push(format!("过程材料：llm 报文源目录读取失败: {e}")),
+            Ok(rd) => {
+                let mut entries: Vec<std::fs::DirEntry> = match rd.collect::<Result<Vec<_>, _>>() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        notes.push(format!("过程材料：llm 报文源目录遍历失败: {e}"));
+                        Vec::new()
+                    }
+                };
+                // read_dir 顺序是平台实现细节，显式排序（模块纪律）。
+                entries.sort_by_key(|e| e.file_name());
+                for entry in entries {
+                    if !entry.path().is_dir() {
+                        continue;
+                    }
+                    let Ok(name) = entry.file_name().into_string() else {
+                        continue;
+                    };
+                    let Some(chat_id) = parse_request_chat_id(&entry.path()) else {
+                        *skipped.entry("无 Chat ID 行").or_default() += 1;
+                        continue;
+                    };
+                    match classify_process_chat(&chat_id, &task_issue, scope, home_sourced) {
+                        ProcessChat::Skip { reason } => {
+                            *skipped.entry(reason).or_default() += 1;
+                        }
+                        ProcessChat::Collect { stage, issue } => {
+                            let is_master = issue.is_none();
+                            if is_master {
+                                // uuid 只存在于 chat_id——回填会话收录键。
+                                session_keys.insert(chat_id.clone());
+                            }
+                            if copy_dir_best_effort(
+                                &entry.path(),
+                                &llm_calls.join(&name),
+                                "llm_calls",
+                                notes,
+                            ) {
+                                if is_master {
+                                    master_llm_n += 1;
+                                } else {
+                                    dispatch_llm_n += 1;
+                                }
+                                index_rows.push((name, chat_id, stage, issue.unwrap_or_default()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // INDEX.tsv 恒写（源目录在场即有索引产物；空表 = 导出时点无匹配）。
+        let mut tsv = String::from("dir\tchat_id\tstage\tissue\n");
+        for (dir, chat, stage, issue) in &index_rows {
+            tsv.push_str(&format!("{dir}\t{chat}\t{stage}\t{issue}\n"));
+        }
+        if let Err(e) = std::fs::write(llm_calls.join("INDEX.tsv"), &tsv) {
+            notes.push(format!("过程材料：INDEX.tsv 写盘失败: {e}"));
+        }
+        bullets.push(format!(
+            "`process/llm_calls/` — 每轮 LLM 调用完整报文：收录 {} 个调用目录（派发执行 {dispatch_llm_n} / master 轮次 {master_llm_n}），`INDEX.tsv` 为归属索引",
+            dispatch_llm_n + master_llm_n
+        ));
+        if !skipped.is_empty() {
+            let detail = skipped
+                .iter()
+                .map(|(reason, n)| format!("{reason}：{n} 个"))
+                .collect::<Vec<_>>()
+                .join("，");
+            bullets.push(format!("llm_calls 不归属跳过：{detail}"));
+        }
+        llm_calls_written = true;
+    }
+    if !llm_calls_written {
+        bullets.push(if home_sourced {
+            "`process/llm_calls/` — 源 home/llm/ 缺席（项目链轮次尚未产生）：无 LLM 调用报文".into()
+        } else {
+            "`process/llm_calls/` — 源 `logs/request_logs/` 缺席（未产生或已清扫）：无 LLM 调用报文"
+                .into()
+        });
+    }
+
+    // ---- ② session_logs → sessions/（meta/jsonl 在场即收）----
+    let session_logs = workspace.join("logs").join("session_logs");
+    let mut session_files = 0usize;
+    if session_logs.is_dir() && !session_keys.is_empty() {
+        let dst = process.join("sessions");
+        // 单文件拷贝不建父目录（copy_dir_sorted 才会）——先建一次。
+        if let Err(e) = std::fs::create_dir_all(&dst) {
+            notes.push(format!("过程材料：sessions 目录创建失败: {e}"));
+        } else {
+            for key in &session_keys {
+                let safe = nemesis_utils::sanitize::sanitize_path_segment(key);
+                for tail in ["jsonl", "meta.json"] {
+                    let file_name = format!("{safe}.{tail}");
+                    let src = session_logs.join(&file_name);
+                    if src.is_file()
+                        && copy_file_best_effort(&src, &dst.join(&file_name), "sessions", notes)
+                    {
+                        session_files += 1;
+                    }
+                }
+            }
+        }
+    }
+    bullets.push(match session_files {
+        0 => "`process/sessions/` — 源 `logs/session_logs/` 无匹配会话文件（派发/子代理会话通常只有工具调用统计 meta；对话正文不落盘，过程在 llm_calls 报文里）".into(),
+        n => format!("`process/sessions/` — 会话统计/记录 {n} 件（按 chat_id 消毒名匹配；对话正文不落盘，过程在 llm_calls 报文里）"),
+    });
+
+    // ---- ③ spill → spill/（工具输出溢出存档全文）----
+    // home 在场 → 源 = `home/spill/`（批次 2 spill 归属收拢位；缺席 =
+    // 零匹配，不回落平面旧锚）；home 缺席（存量）→ 平面 logs/spill/。
+    let spill_root = match home {
+        Some(h) => h.join("spill"),
+        None => workspace.join("logs").join("spill"),
+    };
+    let mut spill_dirs = 0usize;
+    if spill_root.is_dir() && !session_keys.is_empty() {
+        let dst = process.join("spill");
+        for key in &session_keys {
+            let safe = nemesis_utils::sanitize::sanitize_path_segment(key);
+            let src = spill_root.join(&safe);
+            if src.is_dir() && copy_dir_best_effort(&src, &dst.join(&safe), "spill", notes) {
+                spill_dirs += 1;
+            }
+        }
+    }
+    bullets.push(match spill_dirs {
+        0 => format!(
+            "`process/spill/` — 源 {} 无匹配会话目录（工具输出溢出存档按会话分目录）",
+            spill_root.display()
+        ),
+        n => format!(
+            "`process/spill/` — 工具输出溢出存档 {n} 个会话目录（run_checks 等超长输出全文）"
+        ),
+    });
+
+    // ---- ④ delivery_quarantine → delivery_quarantine/（污染证据）----
+    // 落盘命名 = logs/delivery_quarantine/{task_id}（本机派发隔离面）；
+    // 历史残留可能是消毒名——原名/消毒名双候选探测，按实际目录名收。
+    let quarantine_root = workspace.join("logs").join("delivery_quarantine");
+    let mut quarantine_dirs = 0usize;
+    if quarantine_root.is_dir() && !all_dispatches.is_empty() {
+        let dst = process.join("delivery_quarantine");
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for (_, d) in all_dispatches {
+            let mut candidates = vec![d.task_id.clone()];
+            let safe = nemesis_utils::sanitize::sanitize_path_segment(&d.task_id);
+            if safe != d.task_id {
+                candidates.push(safe);
+            }
+            for cand in candidates {
+                let src = quarantine_root.join(&cand);
+                if src.is_dir()
+                    && seen.insert(cand.clone())
+                    && copy_dir_best_effort(&src, &dst.join(&cand), "delivery_quarantine", notes)
+                {
+                    quarantine_dirs += 1;
+                }
+            }
+        }
+    }
+    bullets.push(match quarantine_dirs {
+        0 => "`process/delivery_quarantine/` — 源 `logs/delivery_quarantine/` 无本项目隔离目录（交付卫生闸零触发）".into(),
+        n => format!("`process/delivery_quarantine/` — 交付卫生闸隔离区 {n} 个任务目录（污染证据）"),
+    });
+
+    // ---- ⑤ board.db 一致快照 ----
+    match store.snapshot_into(&process.join("board.db")) {
+        Ok(()) => bullets.push(
+            "`process/board.db` — 看板库导出时点一致快照（VACUUM INTO；可直接 sqlite 打开查询）"
+                .into(),
+        ),
+        Err(e) => {
+            notes.push(format!("过程材料：board.db 快照失败: {e}"));
+            bullets.push("`process/board.db` — 快照失败（见缺口注记）".into());
+        }
+    }
+
+    bullets
 }
 
 /// 递归拷贝目录（read_dir 结果显式排序；只拷常规文件与子目录）。
@@ -534,6 +1030,7 @@ fn render_readme(
     notes: &[String],
     usage_rows: &[(String, String, i64, i64)],
     report_written: bool,
+    process_bullets: &[String],
 ) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -613,6 +1110,13 @@ fn render_readme(
             out,
             "- `report.md` — 项目汇报包（做了什么/替决假设/迷路报告/行为闸/预算/复核清单）"
         );
+    }
+
+    // 过程材料节：收录口径 + 各子源收录情况（由收集器生成，缺席/零匹配
+    // 也是状态行不是缺口）。
+    let _ = writeln!(out, "\n## 过程材料（process/）\n");
+    for b in process_bullets {
+        let _ = writeln!(out, "- {b}");
     }
     out
 }

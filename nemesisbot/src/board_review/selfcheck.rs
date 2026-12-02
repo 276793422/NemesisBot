@@ -24,8 +24,8 @@ pub(crate) fn spawn_selfcheck_second_stage(
         deps.selfcheck.mark_review_started(tid);
     }
     let store = deps.store.clone();
-    let cluster = deps.cluster.clone();
-    spawn_watched(store, cluster, Some(issue_id), "二段验收", async move {
+    let node_id = deps.identity.node_id().to_string();
+    spawn_watched(store, node_id, Some(issue_id), "二段验收", async move {
         run_second_stage_review(&deps, issue_id, status, response).await;
         // 行生命周期收口：二段结束（无论三态处置还是失败臂停车）即删持久
         // 行——后续恢复臂不再重放；行删除失败 warn（sweep 臂 A 会因在途
@@ -50,7 +50,6 @@ async fn run_second_stage_review(
     response: String,
 ) {
     let store = deps.store.clone();
-    let cluster = deps.cluster.clone();
     if status == "error" {
         warn!(
             "[BoardReview] issue {issue_id} 自检取证回报失败（status=error）→ 转人工（评审保持 in_review）"
@@ -81,7 +80,7 @@ async fn run_second_stage_review(
         let _ = post_review_comment(
             &store,
             issue_id,
-            &cluster,
+            deps.identity.node_id(),
             &format!(
                 "⚠ 自检取证回报失败（worker 侧出错），取证闭环无法完成，请人工裁决或重新派发。{handoff_note}"
             ),
@@ -93,7 +92,8 @@ async fn run_second_stage_review(
         allow_selfcheck: false,
         evidence: Some(response.to_string()),
         retry: 0,
-        // B7：二段评审不带执行会话归因（None → `_no_session` 安全网）。
+        // B7：二段评审不带执行会话归因（exec_session_key=None——项目键由
+        // review_issue 内集中推导（issue.project_id），无归属时才落 _no_session）。
         exec_session_key: None,
     };
     match review_issue(deps, issue_id, ctx).await {
@@ -137,7 +137,7 @@ pub(super) async fn dispatch_selfcheck(
 ) -> Result<String, String> {
     let cluster = &deps.cluster;
     let prompt = build_selfcheck_prompt(issue, request);
-    let source_node_id = cluster.node_id().to_string();
+    let source_node_id = deps.identity.node_id().to_string();
     let chat_id = format!("board:{}", issue.number);
     let source_payload = serde_json::json!({
         "node_id": source_node_id,
@@ -280,7 +280,7 @@ async fn selfcheck_sweep_unrouted(
         id: row.task_id.clone(),
         action: nemesis_cluster::rpc_types::ActionType::Custom("query_task_result".to_string()),
         payload: serde_json::json!({ "task_id": row.task_id }),
-        source: deps.cluster.node_id().to_string(),
+        source: deps.identity.node_id().to_string(),
         target: Some(row.worker_id.clone()),
     };
     let resp = match rpc_client
@@ -397,7 +397,7 @@ async fn selfcheck_sweep_give_up(
     let _ = post_review_comment(
         &deps.store,
         row.issue_id,
-        &deps.cluster,
+        deps.identity.node_id(),
         &format!(
             "⚠ 自检取证回调丢失且无法恢复（{reason}），取证闭环无法完成，请人工裁决或重新验收。{handoff_note}"
         ),

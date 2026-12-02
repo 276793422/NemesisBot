@@ -23,7 +23,7 @@
 //! （`<workspace>/data/connectors_budget.json`）——`shared_budget_guard`
 //! 自动挂 store，全部读写经「锁文件互斥 → 读盘 → 改 → 原子写回」漏斗，
 //! 多 gateway 进程 / 多实例共享同一份账目：
-//! - 互斥用**锁文件**（`<store>.lock`，`std::fs:File::lock` 阻塞独占）而
+//! - 互斥用**锁文件**（`<store>.lock`，`std::fs::File::lock` 阻塞独占）而
 //!   非数据文件自身——数据文件经 `write_file_atomic` tmp+rename 原子换装，
 //!   锁句柄存活期与数据文件 inode 解耦（Windows rename-over-open 上限）。
 //! - OS 文件锁进程死亡自动释放 = 无陈锁恢复问题；锁持有窗口是毫秒级

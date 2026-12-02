@@ -17,7 +17,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Results at or above this many chars spill to disk instead of being kept
-/// (pruned) inline. Must be >= `crate::prune:MAX_TOOL_RESULT_INLINE_CHARS`
+/// (pruned) inline. Must be >= `crate::prune::MAX_TOOL_RESULT_INLINE_CHARS`
 /// so the two tiers compose: <=8192 inline, 8193..65535 pruned inline,
 /// >=65536 spilled (and the spill REPLACES the inline text entirely with a
 /// > short preview + locator).
@@ -33,7 +33,7 @@ const SPILL_PREVIEW_CHARS: usize = 2000;
 /// becomes `_`.
 ///
 /// SAN-05：本函数曾是仓内唯一的白名单消毒器（金标准），已晋升为
-/// `nemesis_utils::sanitize:sanitize_path_segment` 单一权威定义；此处保留
+/// `nemesis_utils::sanitize::sanitize_path_segment` 单一权威定义；此处保留
 /// 薄包装维持模块内调用点与测试不动。
 fn sanitize_segment(raw: &str) -> String {
     nemesis_utils::sanitize::sanitize_path_segment(raw)

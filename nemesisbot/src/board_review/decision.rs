@@ -26,6 +26,9 @@ impl RedispatchTargetChoice {
 }
 
 /// 换节点重派目标选择（决策逻辑集中此处；单测钉死决策表）：
+/// - **本地档短路（双档 B2）**：生效档=本地 → 决策表不进——尾派发是
+///   本地接收者词（self / expert:*）则原地 Same，否则 Same("self")；
+///   重派不越界（本地档绝不换到集群节点）。
 /// - 无历史派发 → Err（调用方诚实报错，同旧行为）。
 /// - 尾部连续同 worker 派发 <2 → 维持该 worker（同 worker，会话
 ///   上下文天然延续）。
@@ -44,6 +47,22 @@ pub(crate) fn pick_redispatch_target(
         Some(w) => w,
         None => return Err("无历史派发记录，无法确定重派目标".to_string()),
     };
+    // 双档：本地档单重派**不越界**——决策表短路，跳过集群匹配器阶梯
+    //（本地档候选集 = 本地接收者词：尾派发是本地词则原地维持，否则回
+    // 落 "self" 通用子代理；expert:* 是显式定向，历史尾跑过专家也只在
+    // 本地词形态时维持，绝不跨到集群节点）。集群档不进此臂，走既有
+    // 决策表不变。
+    let is_local_tier = deps
+        .store
+        .effective_execution(issue)
+        .map(|(t, _)| t == nemesis_board::models::ExecutionTier::Local)
+        .unwrap_or(false);
+    if is_local_tier {
+        if nemesis_workflow_core::dispatch::parse_local_receiver(&last).is_some() {
+            return Ok(RedispatchTargetChoice::Same(last));
+        }
+        return Ok(RedispatchTargetChoice::Same("self".to_string()));
+    }
     let consecutive = dispatches
         .iter()
         .rev()
@@ -54,8 +73,10 @@ pub(crate) fn pick_redispatch_target(
     }
     let historical: std::collections::HashSet<&str> =
         dispatches.iter().map(|d| d.worker_id.as_str()).collect();
+    // B2.4 编排穿透收敛：候选投影（matcher 单一入口）+ 核心 rank pub API。
+    let candidates = nemesis_web::handlers::board::matcher_candidates(&deps.store, &deps.cluster);
     let ranked =
-        nemesis_web::handlers::board::rank_dispatch_candidates(&deps.store, &deps.cluster, issue);
+        nemesis_workflow_core::selector::rank_dispatch_candidates(&deps.store, &candidates, issue);
     let ranked = fingerprint_weighted_ranked(deps, issue, ranked);
     // （引入）：耗时估计次级重排——指纹
     // （成功率）先行，速度在成功率中性段内细分；正交信号按此序叠加。
@@ -102,14 +123,59 @@ pub(crate) fn pick_sweep_switch_target(
     issue: &nemesis_board::Issue,
     exclude_worker: &str,
 ) -> Option<String> {
+    // B2.4 编排穿透收敛：候选投影（matcher 单一入口）+ 核心 rank pub API。
+    let candidates = nemesis_web::handlers::board::matcher_candidates(&deps.store, &deps.cluster);
     let ranked =
-        nemesis_web::handlers::board::rank_dispatch_candidates(&deps.store, &deps.cluster, issue);
+        nemesis_workflow_core::selector::rank_dispatch_candidates(&deps.store, &candidates, issue);
     let ranked = fingerprint_weighted_ranked(deps, issue, ranked);
     let ranked = duration_weighted_ranked(&deps.store, issue, ranked);
     let picked = ranked.into_iter().find(|c| c != exclude_worker);
     if let Some(t) = &picked {
         info!(
             "[BoardReview] issue {} sweep 换节点候选：排除 {exclude_worker} 后取 {t}",
+            issue.id
+        );
+    }
+    picked
+}
+
+/// 接力确认后继目标选取（D5A）：在线 ranked 候选经指纹/耗时加权排序后，
+/// 取第一个**历史未用过**的节点——全新视角核验上游交付（评审连续无法
+/// 定案说明既有 worker 集合的产出已不可判，换人比原地重派更有信息量）。
+/// 与 [`pick_redispatch_target`] 的「连续 <2 次 → Same」决策表刻意不同：
+/// 那张表面向常规重派（偶发失败原地重试优先），接力面的成因是「无法定
+/// 案」，首选换人。本地档 → None（单机没有第二个 worker，relay_branch
+/// 落自继续阶梯）。None = 无可换后继。
+pub(crate) fn pick_relay_target(
+    deps: &BoardReviewDeps,
+    issue: &nemesis_board::Issue,
+    dispatches: &[nemesis_board::models::DispatchRecord],
+) -> Option<String> {
+    // 双档：本地档接力不越界（同 pick_redispatch_target 的本地短路纪律
+    // ——本地档候选集只有本地接收者词，没有「另一个 worker」可换）。
+    let is_local_tier = deps
+        .store
+        .effective_execution(issue)
+        .map(|(t, _)| t == nemesis_board::models::ExecutionTier::Local)
+        .unwrap_or(false);
+    if is_local_tier {
+        return None;
+    }
+    let historical: std::collections::HashSet<&str> =
+        dispatches.iter().map(|d| d.worker_id.as_str()).collect();
+    // B2.4 编排穿透收敛：候选投影（matcher 单一入口）+ 核心 rank pub API，
+    // 加权链与重派/监察环同源（rank → fingerprint → duration）。
+    let candidates = nemesis_web::handlers::board::matcher_candidates(&deps.store, &deps.cluster);
+    let ranked =
+        nemesis_workflow_core::selector::rank_dispatch_candidates(&deps.store, &candidates, issue);
+    let ranked = fingerprint_weighted_ranked(deps, issue, ranked);
+    let ranked = duration_weighted_ranked(&deps.store, issue, ranked);
+    let picked = ranked
+        .into_iter()
+        .find(|c| !historical.contains(c.as_str()));
+    if let Some(t) = &picked {
+        info!(
+            "[BoardReview] issue {} 接力后继候选：历史 worker 全排除后取 {t}",
             issue.id
         );
     }
@@ -336,7 +402,7 @@ fn chain_token_usage(deps: &BoardReviewDeps, issue: &nemesis_board::Issue) -> Op
 }
 
 /// 维度 4 的纯聚合：`root` 及全部子单的派发行 → worker 回传用量
-/// （input+output）之和。按 `/{task_id}` 后缀聚合（[`nemesis_data::DataStore:aggregate_session_usage_by_task`]）：
+/// （input+output）之和。按 `/{task_id}` 后缀聚合（[`nemesis_data::DataStore::aggregate_session_usage_by_task`]）：
 /// 账本键 worker 段 = 传输层运行时节点 id，派发行 worker_id = 派发时 peer 名，
 /// 两者不同源，精确键必失配（run 4 真机实证）——task_id 是唯一稳定锚。
 /// 单测直接喂临时 DataStore 钉死矩阵。
@@ -573,7 +639,7 @@ impl ReviewCtx {
 /// pub(crate)：board_replan.rs 重规划起草共用。
 pub(crate) fn spawn_watched<F>(
     store: Arc<nemesis_board::BoardStore>,
-    cluster: Arc<nemesis_cluster::cluster::Cluster>,
+    node_id: String,
     issue_id: Option<i64>,
     what: &'static str,
     fut: F,
@@ -593,7 +659,7 @@ pub(crate) fn spawn_watched<F>(
                 let _ = post_review_comment(
                     &store,
                     issue_id,
-                    &cluster,
+                    &node_id,
                     &format!(
                         "❌ {what}后台任务异常终止（内部错误 panic）：{short}——请人工检查或重试"
                     ),
@@ -601,6 +667,23 @@ pub(crate) fn spawn_watched<F>(
             }
         }
     });
+}
+
+/// 看板项目会话键 + 物化兜底（2026-12-01 批次 2 报文归因）：有项目归属
+/// 的轮次（执行轮/评审轮/master 轮/spill）传 `board:project:{pid}` 作
+/// log_session_key，报文收拢进项目会话 home/llm/。传键前幂等物化（计划
+/// §五.6）——project.create 物化漏接时自愈，防整链静默落 _no_session；
+/// 物化未成立 lenient warn 照传（读侧解析不铸 home，本轮落 _no_session
+/// 安全网，与建项目主流程同纪律）。None = 无项目归属（调用方维持现状）。
+pub(crate) fn board_project_log_key(project_id: Option<i64>) -> Option<String> {
+    let pid = project_id?;
+    let key = nemesis_path::session_kind::board_project_session_key(pid);
+    if nemesis_agent::session_home::get_or_create_session_home(&key).is_none() {
+        warn!(
+            "[BoardReview] 项目会话 home 物化兜底未成立（key={key}）：本轮报文暂落 _no_session 安全网"
+        );
+    }
+    Some(key)
 }
 
 pub(crate) fn spawn_board_review(deps: BoardReviewDeps, issue_id: i64) {
@@ -617,8 +700,8 @@ pub(crate) fn spawn_board_review_with_exec_key(
     exec_session_key: Option<String>,
 ) {
     let store = deps.store.clone();
-    let cluster = deps.cluster.clone();
-    spawn_watched(store, cluster, Some(issue_id), "评审", async move {
+    let node_id = deps.identity.node_id().to_string();
+    spawn_watched(store, node_id, Some(issue_id), "评审", async move {
         let ctx = ReviewCtx {
             allow_selfcheck: true,
             evidence: None,
@@ -642,8 +725,8 @@ pub(super) const REVIEW_RETRY_DELAY_SECS: u64 = 60;
 /// 天然生效；ctx.retry 记账让重评再失败时预算判定继续累积。
 pub(super) fn spawn_review_retry(deps: BoardReviewDeps, issue_id: i64, attempt: u32) {
     let store = deps.store.clone();
-    let cluster = deps.cluster.clone();
-    spawn_watched(store, cluster, Some(issue_id), "评审重试", async move {
+    let node_id = deps.identity.node_id().to_string();
+    spawn_watched(store, node_id, Some(issue_id), "评审重试", async move {
         tokio::time::sleep(std::time::Duration::from_secs(REVIEW_RETRY_DELAY_SECS)).await;
         let ctx = ReviewCtx {
             allow_selfcheck: true,

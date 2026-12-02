@@ -26,8 +26,8 @@ pub struct AgentConfig {
     /// Names of tools available to this agent.
     ///
     /// 职能工具围栏（profession-capability-evolution）：此
-    /// 字段非空 = 实例级工具白名单生效（供给闸 [`crate::loop:tool_defs`]
-    /// 与派发闸 [`crate::loop:tool_dispatch`] 双端交集/拒绝）。写入方只有
+    /// 字段非空 = 实例级工具白名单生效（供给闸 [`crate::loop::tool_defs`]
+    /// 与派发闸 [`crate::loop::tool_dispatch`] 双端交集/拒绝）。写入方只有
     /// cluster_agent 任务装配（B 端职能子单 / 讨论唤醒轮）；loop 级 config
     /// 恒空 → 主 loop/普通对话/项目 loop 零行为变化。
     pub tools: Vec<String>,

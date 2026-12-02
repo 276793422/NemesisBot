@@ -83,7 +83,7 @@ pub fn tokenize_command(cmd: &str) -> Vec<String> {
 ///   `rm -rf *`）。
 /// - allow（审批 pattern 记忆）：**全部段命中才放**——`cd *` 不得罩住
 ///   `cd x && rm -rf y` 的删除段。
-/// - 归约（[`crate::approval_rules:pattern_for`]）：复合命令不构成
+/// - 归约（[`crate::approval_rules::pattern_for`]）：复合命令不构成
 ///   前缀规则（单一 pattern 表达不了全段语义，宁拒绝不放宽）。
 pub fn command_segments(cmd: &str) -> Vec<String> {
     let (segments, balanced) = scan_segments(cmd, true);

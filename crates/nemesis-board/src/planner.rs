@@ -130,13 +130,21 @@ pub fn parse_plan(raw: &str) -> Result<Vec<PlannedSubIssue>, PlanParseError> {
             });
         }
         // required_backend 归一在严格臂就地完成（大小写不敏感是设计语义，
-        // "VM"/" Process" 都收编为合法值再校验值域）。
+        // "VM"/" Process" 都收编为合法值再校验值域）。修复6 归一兜底：
+        // "process" 与空串同义——全节点皆可进程执行，process 闸无信息量
+        // （提示词规则 10 已明示「不要填 process」），归一为空串放行、
+        // 不拒绝（老输出/手填容错）。前提：未来出现不可跑进程的节点类型
+        // （process 重新成为闸值）时需回看本归一。
         if !sub.required_backend.trim().is_empty() {
             let normalized = sub.required_backend.trim().to_ascii_lowercase();
-            if let Some(err) = backend_format_error(i, &normalized) {
-                return Err(err);
+            if normalized == "process" {
+                sub.required_backend.clear();
+            } else {
+                if let Some(err) = backend_format_error(i, &normalized) {
+                    return Err(err);
+                }
+                sub.required_backend = normalized;
             }
-            sub.required_backend = normalized;
         }
         if let Some(err) = profession_format_error(i, &sub.required_profession) {
             return Err(err);
@@ -196,15 +204,17 @@ fn profession_format_error(index: usize, raw: &str) -> Option<PlanParseError> {
 }
 
 /// 后端值校验臂：入参必须是**已归一**（trim + 小写）的值，非空时
-/// 值域 = `process`|`vm`。返回 `Some(PlanParseError)` = 非法（挂进既有回灌
-/// 重试）；空串/空白由调用方先行短路 = 无后端需求。
+/// 值域 = `process`|`vm`（process 在 parse 归一臂已先路短路为空串——值域
+/// 保留它合法是归一不拒绝语义的一部分；实际不会走到本臂）。返回
+/// `Some(PlanParseError)` = 非法（挂进既有回灌重试）；空串/空白由调用方
+/// 先行短路 = 无后端需求。
 fn backend_format_error(index: usize, normalized: &str) -> Option<PlanParseError> {
     if normalized.is_empty() || normalized == "process" || normalized == "vm" {
         return None;
     }
     Some(PlanParseError {
         message: format!(
-            "第 {index} 个子任务的 required_backend=\"{normalized}\" 非法。值域为 process（常规进程执行）或 vm（虚拟机执行，任务需浏览器/GUI 等隔离环境）；无后端需求填空串。"
+            "第 {index} 个子任务的 required_backend=\"{normalized}\" 非法。值域为 vm（虚拟机执行，任务需浏览器/GUI 等隔离环境）；不要填 process——process 是全节点默认执行形态，不是闸值，等同空串；无后端需求填空串。"
         ),
     })
 }
@@ -284,7 +294,10 @@ pub fn parse_plan_lenient(raw: &str) -> Result<LenientPlan, PlanParseError> {
         // 匹配端永不命中，置空让计划落地；严格臂前两轮已给过自纠机会。
         if !sub.required_backend.trim().is_empty() {
             let normalized = sub.required_backend.trim().to_ascii_lowercase();
-            if normalized == "process" || normalized == "vm" {
+            if normalized == "process" {
+                // 修复6 归一兜底：process 与空串同义（闸无信息量），置空。
+                sub.required_backend.clear();
+            } else if normalized == "vm" {
                 sub.required_backend = normalized;
             } else {
                 tracing::warn!(

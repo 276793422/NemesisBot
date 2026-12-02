@@ -589,7 +589,7 @@ impl Reflector {
     ///
     /// `max_tokens`：语义分析请求的输出预算（思考系模型思考 token 计入
     /// max_tokens，None=provider 默认会间歇烧穿——生产调用方传
-    /// [`crate::reflector_llm:AUX_FORGE_MAX_TOKENS`]；测试可传 None）。
+    /// [`crate::reflector_llm::AUX_FORGE_MAX_TOKENS`]；测试可传 None）。
     pub async fn reflect_with_llm(
         &self,
         experiences: &[CollectedExperience],

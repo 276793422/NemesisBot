@@ -572,6 +572,7 @@ async fn precompute_parallel_batch_validation_arms() {
         approval_ref: None,
         secrets: std::sync::Arc::new(Vec::new()),
         tool_images: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        log_session_key: None,
     };
 
     let calls = vec![
@@ -1393,8 +1394,8 @@ async fn bus_flow_big_tool_result_spills() {
     );
     agent_loop.register_tool("s9big".to_string(), Box::new(BigResultTool));
     agent_loop.set_workspace_root(ws.path().to_path_buf());
-    // 原版漏了 set_spill_root —— spill_root=None 时 4853 直接短路，
-    // 4854-4882 整块跳过（只有 prune 档在跑）。补上后 Spilled 臂生效。
+    // 平面位回落槽照旧注入（归属解析未命中时仍需它在场）；本测试的
+    // 真实路由键消息进入即定形 → spill 实际走 home/spill/（下方断言）。
     let spill_root = ws.path().join("spill");
     agent_loop.set_spill_root(spill_root.clone());
     in_tx.send(plain_msg("read something huge")).await.unwrap();
@@ -1402,10 +1403,15 @@ async fn bus_flow_big_tool_result_spills() {
     agent_loop.run_bus_owned(in_rx).await;
     let out = out_rx.recv().await.expect("final after spill");
     assert_eq!(out.content, "spill flow done");
-    // spill 文件应落在 <root>/<sanitized session>/<stamp>_<call_id>.txt。
-    // 真实路由 session_key 是 "agent:main:main" → sanitize 成 agent_main_main
-    // （不是 web_chat1）。
-    let session_dir = spill_root.join("agent_main_main");
+    // spill 落归属会话 home/spill/<sanitized session>/（2026-12-01 批次 2
+    // spill plumbing：真实消息流在进入时已 v3 定形（meta 绑定在单例 home、
+    // 树在 workspace_root 下），工具溢出随归属会话收拢——`log_session_key
+    // .unwrap_or(session_key)` 解析命中 home → 平面位 spill_root 不再用）。
+    // 锚点解析走生产同源 `resolve_session_home`（类型段不硬编码）。
+    let home = crate::session_home::resolve_session_home(ws.path(), "agent:main:main")
+        .expect("消息定形后归属会话 home 应在场");
+    // 文件名约定不变：sanitize 后的 session 子目录 + stamp_call_id。
+    let session_dir = home.join("spill").join("agent_main_main");
     let entries: Vec<_> = std::fs::read_dir(&session_dir)
         .expect("spill session dir exists")
         .collect();
@@ -2504,37 +2510,40 @@ impl Tool for MidResultTool {
     }
 }
 
-/// SpillFailed 臂（4864-4870，root 是文件 → create_dir_all 失败）+
-/// BelowThreshold 臂（4871，40k < 65536 → prune 档）。
+/// SpillFailed 臂（root 是文件 → create_dir_all 失败）+
+/// BelowThreshold 臂（40k < 65536 → prune 档）。
 #[tokio::test]
 async fn bus_flow_spill_failed_and_below_threshold_both_prune() {
     let _logs = capture_logs();
-    // 1) spill_root 指向一个已存在的文件 → SpillFailed → 回落 prune。
+    // 1) spill 根是已存在的文件 → SpillFailed → 回落 prune。走 detached
+    //    轮 + 私有执行键：bus 流程的 "agent:main:main" 是全进程共享键
+    //    （并行测试互相定形/读写同一份单例 meta，归属解析命中与否竞态
+    //    不定），detached 轮不走消息定形、键私有 → 解析确定未命中 →
+    //    消费根确定 = 平面位 blocker。与 bus 轮同一条 spill 管线
+    //    （tool_batch gate），SpillFailed→prune 意图保真。
     {
         let ws = tempfile::tempdir().unwrap();
-        let blocker = ws.path().join("blocker");
+        let blocker = ws.path().join("spill");
         std::fs::write(&blocker, "i am a file").unwrap();
-        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(16);
-        let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
-        let mut agent_loop = AgentLoop::new_bus(
-            Box::new(MockLlmProvider::new(vec![
-                tc_resp(vec![s9_call("f1", "s9big", "{}")]),
-                resp("prune after spill fail"),
-            ])),
-            test_config(),
-            out_tx,
-            ConcurrentMode::Reject,
-            8,
-            0,
-        );
+        let provider = MockLlmProvider::new(vec![
+            tc_resp(vec![s9_call("f1", "s9big", "{}")]),
+            resp("prune after spill fail"),
+        ]);
+        let mut agent_loop = AgentLoop::new(Box::new(provider), test_config());
         agent_loop.register_tool("s9big".to_string(), Box::new(BigResultTool));
         agent_loop.set_workspace_root(ws.path().to_path_buf());
         agent_loop.set_spill_root(blocker);
-        in_tx.send(plain_msg("big but blocked")).await.unwrap();
-        drop(in_tx);
-        agent_loop.run_bus_owned(in_rx).await;
-        let out = out_rx.recv().await.expect("final after spill failure");
-        assert!(out.content.contains("prune after spill fail"));
+        let out = agent_loop
+            .run_detached(
+                "big but blocked",
+                DetachedOpts {
+                    session_key_override: Some("spillfail_blocked/1".to_string()),
+                    ..DetachedOpts::default()
+                },
+            )
+            .await
+            .expect("detached spill-failure 轮应成功（spill 失败回落 prune 不炸轮）");
+        assert!(out.contains("prune after spill fail"));
     }
     // 2) 40k 结果 < 65536 阈值 → BelowThreshold → prune 档。
     {
@@ -3505,4 +3514,112 @@ async fn maintenance_compact_tail_drains_queued_next_turn_message() {
     // 收口：stop 置 running=false（泵 park 在存活的 recv() 上，不 await）。
     agent_loop.stop();
     drop(runner);
+}
+
+// ---------- spill 归属解析（看板项目会话化 2026-12-01 批次 2） ----------
+
+/// detached 轮 `log_session_key` 指向已物化会话 home → 巨型工具结果落
+/// `home/spill/<消毒执行键>/`（溢出资产随会话收拢，拷走 home 即全量
+/// 导出）；执行键目录名照旧（sanitize(session_key)），平面位不落文件
+/// （归因命中即不回落）。
+#[tokio::test]
+async fn detached_spill_follows_log_session_key_home() {
+    let _logs = capture_logs();
+    let ws = tempfile::tempdir().unwrap();
+    // meta 侧车经单例落真实 home（本 crate 测试惯例）——pid 取时间戳
+    // 纳秒防并行碰撞；树在测试 workspace 内物化，零共享态。
+    let pid = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        % 900_000_000) as i64
+        + 100_000_000;
+    let key = format!("board:project:{pid}");
+    let agent_id = crate::session_home::assign_session_home(ws.path(), &key)
+        .expect("项目会话 home 应在测试 workspace 内物化");
+
+    let provider = MockLlmProvider::new(vec![
+        tc_resp(vec![s9_call("sp1", "s9big", "{}")]),
+        resp("spill home flow done"),
+    ]);
+    let mut agent_loop = AgentLoop::new(Box::new(provider), test_config());
+    agent_loop.register_tool("s9big".to_string(), Box::new(BigResultTool));
+    agent_loop.set_workspace_root(ws.path().to_path_buf());
+
+    let out = agent_loop
+        .run_detached(
+            "读大结果",
+            DetachedOpts {
+                log_session_key: Some(key.clone()),
+                session_key_override: Some("board_dispatch/77".to_string()),
+                ..DetachedOpts::default()
+            },
+        )
+        .await
+        .expect("detached 轮应成功");
+    assert_eq!(out, "spill home flow done");
+
+    // spill 落项目会话 home/spill/<board_dispatch_77>/。
+    let home_spill_dir = ws
+        .path()
+        .join("agents")
+        .join(&agent_id)
+        .join("home")
+        .join("spill")
+        .join("board_dispatch_77");
+    let entries: Vec<_> = std::fs::read_dir(&home_spill_dir)
+        .expect("home/spill/<session>/ 目录应存在")
+        .collect();
+    assert!(
+        !entries.is_empty(),
+        "spill 文件应落归属会话 home/spill/ 下: {:?}",
+        home_spill_dir
+    );
+}
+
+/// 回落臂：log_session_key 指向未绑定键（无 home）→ loop 级平面位
+/// （现行行为不变）；home/spill 不物化（读侧解析不铸 home）。
+#[tokio::test]
+async fn detached_spill_falls_back_to_flat_root_without_home() {
+    let _logs = capture_logs();
+    let ws = tempfile::tempdir().unwrap();
+
+    let provider = MockLlmProvider::new(vec![
+        tc_resp(vec![s9_call("sp2", "s9big", "{}")]),
+        resp("spill flat flow done"),
+    ]);
+    let mut agent_loop = AgentLoop::new(Box::new(provider), test_config());
+    agent_loop.register_tool("s9big".to_string(), Box::new(BigResultTool));
+    agent_loop.set_workspace_root(ws.path().to_path_buf());
+    let flat_root = ws.path().join("spill");
+    agent_loop.set_spill_root(flat_root.clone());
+
+    let out = agent_loop
+        .run_detached(
+            "读大结果",
+            DetachedOpts {
+                log_session_key: Some("board:project:999999999".to_string()),
+                session_key_override: Some("board_dispatch/88".to_string()),
+                ..DetachedOpts::default()
+            },
+        )
+        .await
+        .expect("detached 轮应成功");
+    assert_eq!(out, "spill flat flow done");
+
+    // 平面位照旧：<spill_root>/<消毒执行键>/。
+    let session_dir = flat_root.join("board_dispatch_88");
+    let entries: Vec<_> = std::fs::read_dir(&session_dir)
+        .expect("平面位 spill 目录应存在")
+        .collect();
+    assert!(
+        !entries.is_empty(),
+        "无 home 时 spill 应回落平面位: {:?}",
+        session_dir
+    );
+    // 归因键无 home → 不得在 agents/ 树下铸 home（读侧零副作用）。
+    assert!(
+        !ws.path().join("agents").exists(),
+        "解析失败不得物化 home 树"
+    );
 }

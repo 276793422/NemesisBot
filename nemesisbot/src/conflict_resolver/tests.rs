@@ -178,6 +178,7 @@ fn user_prompt_carries_intent_and_three_stages() {
         quality: String::new(),
         unattended: None,
         milestone: false,
+        execution: None,
         created_at: 0,
         updated_at: 0,
     };
@@ -240,6 +241,7 @@ pub(crate) fn resolver_deps(name: &str) -> crate::board_review::BoardReviewDeps 
         workspace,
         home: dir,
         moderator_loop: Arc::new(parking_lot::RwLock::new(None)),
+        identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(cluster.clone())),
         cluster,
         estop: Arc::new(nemesis_agent::estop::EstopState::new()),
         estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -253,7 +255,16 @@ pub(crate) fn resolver_deps(name: &str) -> crate::board_review::BoardReviewDeps 
 /// 建一个绑定项目的 issue（fallback_freeze 冻结要有 project_id 才有落点）。
 fn issue_with_project(store: &nemesis_board::BoardStore, title: &str) -> nemesis_board::Issue {
     let project = store
-        .create_project("p", "d", None, "", "", None, None)
+        .create_project(
+            "p",
+            "d",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     store
         .create_issue(NewIssue {
@@ -743,6 +754,7 @@ fn user_prompt_absent_side_truncation_and_criteria() {
         quality: String::new(),
         unattended: None,
         milestone: false,
+        execution: None,
         created_at: 0,
         updated_at: 0,
     };
@@ -893,6 +905,7 @@ pub(crate) fn issue_on_git_project(
             "",
             Some(root.to_str().unwrap()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
     let issue = deps
@@ -964,7 +977,7 @@ async fn run_resolver_hard_resolve_success_commits_and_audits() {
     let (_n, _bytes) = nemesis_board::git_repo::export_head_tree(&root, &exported).unwrap();
     let merged = std::fs::read(exported.join("a.txt")).expect("HEAD 树必须含 a.txt");
     assert_eq!(merged, b"merged line\n".to_vec(), "HEAD 必须是硬解产出内容");
-    // 收口：评论 + 转 in_review（评审触发因 MERGE_DEPS 未装配而天然跳过）。
+    // 收口：评论 + 转 in_review（评审触发因合并触发钩子槽未装配而天然跳过）。
     assert!(
         deps.store
             .list_comments(issue.id)
@@ -1064,7 +1077,16 @@ async fn run_resolver_project_root_missing_freezes_honestly() {
     // 项目无档案目录 → 硬解产出无处落盘 → 诚实冻结（不伪造成功）。
     let project = deps
         .store
-        .create_project("无档案项目", "d", None, "", "", None, None)
+        .create_project(
+            "无档案项目",
+            "d",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
         .unwrap();
     let issue = deps
         .store
@@ -1124,6 +1146,7 @@ async fn run_resolver_commit_failure_redispatch_gate_freezes() {
             "",
             Some(root.to_str().unwrap()),
             None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
         )
         .unwrap();
     let issue = deps

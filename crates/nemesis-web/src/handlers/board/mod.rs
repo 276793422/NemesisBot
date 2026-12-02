@@ -21,10 +21,11 @@ use nemesis_board::BoardStore;
 use nemesis_board::PARK_NOTICE_MARK;
 use nemesis_board::assignment::{Actor, AssignmentType};
 use nemesis_board::models::{
-    CommentType, IssueFilter, IssuePatch, IssueStatus, NewComment, NewIssue, ProjectPatch,
+    CommentType, ExecutionTier, IssueFilter, IssuePatch, IssueStatus, NewComment, NewIssue,
+    ProjectPatch,
 };
-// 只被 cluster 门控的 sync/cascade 系函数使用（batch-3 SAN-06/08）。
-#[cfg(feature = "cluster")]
+// sync/cascade 系函数使用（batch-3 SAN-06/08）。B1.5 起 sync_parent_status/
+// sync_one_parent 解除 cfg（零 cfg 纪律：回灌接缝消费），导入随行解闸。
 use nemesis_board::store::DescendantEdges;
 use std::sync::Arc;
 
@@ -78,6 +79,50 @@ fn parse_status(data: &serde_json::Value) -> Result<IssueStatus, String> {
     IssueStatus::from_str(&s).ok_or_else(|| format!("未知 status: {s}"))
 }
 
+/// 解析可选 execution 字段（看板执行团队双档；issue/project 两族命令共用）：
+/// 缺键/显式 null = `None`（「未表态/清除覆盖，继承项目档」语义）；字符串值
+/// 走 [`ExecutionTier::from_str`] 词表校验，未知值 loud 拒绝（不静默纠偏，
+/// 对齐 parse_status/parse_assignee 口径）；非字符串非 null 类型同样拒绝。
+fn parse_execution_opt(data: &serde_json::Value) -> Result<Option<ExecutionTier>, String> {
+    match data.get("execution") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or("execution 需要 \"local\"|\"cluster\" 字符串（或 null = 继承项目档）")?;
+            ExecutionTier::from_str(s)
+                .map(Some)
+                .ok_or_else(|| format!("未知 execution 档位: {s}（合法值：local/cluster）"))
+        }
+    }
+}
+
+/// 解析可选 project_type 字段（项目类型，值域单一真相源
+/// [`nemesis_board::PROJECT_TYPES`]）：缺键/显式 null = 默认「项目开发」
+/// （列 DEFAULT 落地，无需补写）；字符串值走 [`nemesis_board::valid_project_type`]
+/// 词表校验，未知值 loud 拒绝（建项目前零副作用——脚手架/库行都不产生，
+/// 对齐 parse_status 口径）；非字符串非 null 类型同样拒绝。**创建后不可变**
+/// ——后续无任何修改入口（update_project / ProjectPatch 不含该字段）。
+fn parse_project_type_opt(data: &serde_json::Value) -> Result<String, String> {
+    match data.get("project_type") {
+        None | Some(serde_json::Value::Null) => {
+            Ok(nemesis_board::PROJECT_TYPE_PROJECT_DEV.to_string())
+        }
+        Some(v) => {
+            let s = v.as_str().ok_or(
+                "project_type 需要字符串（缺省 = \"project-dev\" 项目开发；创建后不可修改）",
+            )?;
+            if nemesis_board::valid_project_type(s) {
+                Ok(s.to_string())
+            } else {
+                Err(format!(
+                    "未知项目类型: {s}（合法值：project-dev 项目开发；项目类型创建后不可修改）"
+                ))
+            }
+        }
+    }
+}
+
 /// 附件文件名消毒：取路径最后一段（防目录穿越），拒空/`.`/`..`/控制字符/
 /// 超长。只保留基本名，原始名存 attachment.filename 供展示。
 fn sanitize_filename(name: &str) -> Result<String, String> {
@@ -108,6 +153,7 @@ impl ModuleHandler for BoardHandler {
             "issue.timeline",
             "issue.create",
             "issue.update",
+            "issue.set_execution",
             "issue.assign",
             "issue.status",
             "issue.move",
@@ -139,6 +185,7 @@ impl ModuleHandler for BoardHandler {
             "project.resume",
             "project.create",
             "project.update",
+            "project.set_execution",
             "project.open_dir",
             "attachment.add",
             "attachment.get",
@@ -186,16 +233,12 @@ impl ModuleHandler for BoardHandler {
                 let total = issues.len();
                 // goal /：逐单附环节（issue_stage 统一定义）——前端
                 // 子单行环节徽标数据源；加法变更，旧前端兼容。
-                // 拆解运行期投影（cluster 编译时）：命中 RUNNING_PLANS
+                // 拆解运行期投影：命中 RUNNING_PLANS
                 // 的单附 `planning: {elapsed_secs, attempt, phase}`（纯展示叠
                 // 加，不改 issue 状态机——backlog 语义不变）。phase=
                 // planning（planner LLM 运行中）/ dispatching（auto_confirm
                 // 发车派发中——子单已可见，前端徽标应显示「发车中」）。
-                #[cfg(feature = "cluster")]
-                let planning_now: std::collections::HashMap<
-                    i64,
-                    (u64, u32, &'static str),
-                > = {
+                let planning_now: std::collections::HashMap<i64, (u64, u32, &'static str)> = {
                     let now = std::time::Instant::now();
                     RUNNING_PLANS
                         .lock()
@@ -237,7 +280,6 @@ impl ModuleHandler for BoardHandler {
                 // 一次快照，per-issue 只做 map 命中与一条 last_system_comment
                 // 查询（仅 in_progress 单，indexed）。
                 let handoffs = scan_live_handoffs();
-                #[cfg(feature = "cluster")]
                 let plan_ready = plan_ready_by_issue();
                 for issue in &issues {
                     let mut v =
@@ -266,6 +308,12 @@ impl ModuleHandler for BoardHandler {
                             "stage".to_string(),
                             serde_json::json!(issue_stage(&store, issue)?),
                         );
+                        // 执行团队生效档投影（看板执行团队双档）：列表行不走
+                        // issue_to_view 全量序列化——与详情/派发结果共用同一
+                        // 注入面（漏接 = 看板徽标在 UI 全灭，真机 UAT 实证）。
+                        nemesis_workflow_core::dispatch::inject_execution_projection(
+                            obj, &store, issue,
+                        );
                         // 强信号：停车等裁决（✋ 待你决策徽标数据源）。
                         if let Some(nu) = needs_user_projection(&handoffs, issue) {
                             obj.insert("needs_user".to_string(), nu);
@@ -285,7 +333,6 @@ impl ModuleHandler for BoardHandler {
                             );
                         }
                         // 中信号：拆解完成等确认发车（📋 计划待确认徽标数据源）。
-                        #[cfg(feature = "cluster")]
                         if let Some((plan_id, subs_count, age)) = plan_ready.get(&issue.id) {
                             obj.insert(
                                 "plan_ready".to_string(),
@@ -300,7 +347,6 @@ impl ModuleHandler for BoardHandler {
                         if issue_needs_attention(&store, issue) {
                             obj.insert("attention".to_string(), serde_json::json!(true));
                         }
-                        #[cfg(feature = "cluster")]
                         if let Some((elapsed, attempt, phase)) = planning_now.get(&issue.id) {
                             obj.insert(
                                 "planning".to_string(),
@@ -349,7 +395,6 @@ impl ModuleHandler for BoardHandler {
                 } else {
                     None
                 };
-                #[cfg(feature = "cluster")]
                 let plan_ready = plan_ready_by_issue().remove(&issue.id).map(
                     |(plan_id, subs_count, created_age_secs)| {
                         serde_json::json!({
@@ -359,8 +404,6 @@ impl ModuleHandler for BoardHandler {
                         })
                     },
                 );
-                #[cfg(not(feature = "cluster"))]
-                let plan_ready: Option<serde_json::Value> = None;
                 let attention = issue_needs_attention(&store, &issue);
                 // 在线节点清单（重派下拉数据源）：非本节点、在线者。非
                 // cluster 编译恒空（派发本就无从谈起）。
@@ -458,7 +501,15 @@ impl ModuleHandler for BoardHandler {
             }
             "issue.create" => {
                 let data = data.ok_or("missing data")?;
-                let issue = store.create_issue(build_new_issue(&data, actor.clone())?)?;
+                // 执行团队档（看板执行团队双档）：可选入参建单即声明——
+                // 缺键/显式 null = 未表态继承项目档（子单继承零拷贝）。
+                // 非法值在建单前拒绝（零副作用）；合法值走收口单点 setter
+                // （新建单恒 backlog/todo，窗口闸必过）。
+                let execution = parse_execution_opt(&data)?;
+                let mut issue = store.create_issue(build_new_issue(&data, actor.clone())?)?;
+                if let Some(tier) = execution {
+                    issue = store.set_issue_execution(issue.id, Some(tier), &actor)?;
+                }
                 let mut out =
                     serde_json::json!({ "created": true, "issue": issue_to_view(&store, &issue)? });
                 // 件①：建单警示——验收标准含 `[CHECK] re:` 锚点时提醒
@@ -477,11 +528,17 @@ impl ModuleHandler for BoardHandler {
                 // 即指派 worker 时同样发车，否则「创建+选目标」永远静默
                 // 躺 backlog。失败不回滚创建（与 assign 路径同语义：⛔ 评论
                 // 留痕在钩子内）。派发推进了状态 → 响应重取反映 in_progress。
+                // ④-f 编排无条件在，只差 backend：cluster 形态用注册表+兜底，
+                // 非 cluster 形态 backend 恒 None → 派发波诚实停车（⛔ 留痕在钩子内）。
                 #[cfg(feature = "cluster")]
-                let dispatched =
-                    auto_dispatch_after_assign(&store, ctx.state.cluster.as_ref(), &issue, &actor);
+                let backend_of = |t: &str| {
+                    dispatch::resolve_remote_backend(t, ctx.state.cluster.as_ref(), &store)
+                };
                 #[cfg(not(feature = "cluster"))]
-                let dispatched = auto_dispatch_after_assign(&store, &issue, &actor);
+                let backend_of = |_: &str| {
+                    None::<std::sync::Arc<dyn nemesis_workflow_core::backend::ExecutionBackend>>
+                };
+                let dispatched = auto_dispatch_after_assign(&store, &backend_of, &issue, &actor);
                 if dispatched {
                     let issue = store.get_issue(issue.id)?;
                     out["issue"] = issue_to_view(&store, &issue)?;
@@ -501,6 +558,21 @@ impl ModuleHandler for BoardHandler {
                     serde_json::json!({ "updated": true, "issue": issue_to_view(&store, &issue)? }),
                 ))
             }
+            // 执行团队改档（看板执行团队双档）：`execution` 缺键/显式 null =
+            // 清除显式覆盖回继承项目档；窗口闸（仅 backlog/todo 可改，在途
+            // 必拦）在 store 收口单点执行——此处不做重复判定。
+            "issue.set_execution" => {
+                let data = data.ok_or("missing data")?;
+                let id = data
+                    .get("id")
+                    .and_then(|v| v.as_i64())
+                    .ok_or("missing field: id")?;
+                let tier = parse_execution_opt(&data)?;
+                let issue = store.set_issue_execution(id, tier, &actor)?;
+                Ok(Some(
+                    serde_json::json!({ "changed": true, "issue": issue_to_view(&store, &issue)? }),
+                ))
+            }
             "issue.assign" => {
                 let data = data.ok_or("missing data")?;
                 let id = data
@@ -515,11 +587,17 @@ impl ModuleHandler for BoardHandler {
                 // 自动派发接口（.5 预留，默认关；board.auto_dispatch=true
                 // 且指派给 worker 时触发）。触发后重取 issue，响应反映派发
                 // 推进的 in_progress 态。
+                // ④-f 编排无条件在，只差 backend：cluster 形态用注册表+兜底，
+                // 非 cluster 形态 backend 恒 None → 派发波诚实停车（⛔ 留痕在钩子内）。
                 #[cfg(feature = "cluster")]
-                let dispatched =
-                    auto_dispatch_after_assign(&store, ctx.state.cluster.as_ref(), &issue, &actor);
+                let backend_of = |t: &str| {
+                    dispatch::resolve_remote_backend(t, ctx.state.cluster.as_ref(), &store)
+                };
                 #[cfg(not(feature = "cluster"))]
-                let dispatched = auto_dispatch_after_assign(&store, &issue, &actor);
+                let backend_of = |_: &str| {
+                    None::<std::sync::Arc<dyn nemesis_workflow_core::backend::ExecutionBackend>>
+                };
+                let dispatched = auto_dispatch_after_assign(&store, &backend_of, &issue, &actor);
                 let issue = if dispatched {
                     store.get_issue(id)?
                 } else {
@@ -632,7 +710,10 @@ impl ModuleHandler for BoardHandler {
                     return Err("issue.draft_ac 需要 number（NB-N）或 id 之一".into());
                 };
                 let prompt = build_issue_ac_draft_prompt(&store, &issue)?;
-                let draft = run_ac_draft(&agent_loop, &prompt, None).await?;
+                // ④-d：LLM 调用经 S2 接缝回调 bot 效果层（run_ac_draft 已迁
+                // nemesisbot::board_plan_effect；None=主模型由 bot 侧闭包
+                // 形态固化——draft_ac 从不带覆盖模型）。
+                let draft = effect_seams::ac_draft_run(&agent_loop, &prompt).await?;
                 tracing::info!(
                     "[Board] issue.draft_ac issue={} by {}/{}（{} 字草稿回前端预填）",
                     issue.number,
@@ -811,35 +892,34 @@ impl ModuleHandler for BoardHandler {
                     .ok_or("missing field: id")?;
                 let ap = store.get_autopilot(id)?;
                 let out = {
+                    // ④-g：编排无条件在，只差 backend。auto_plan 上下文
+                    // WSAPI 有现成 moderator/事件上下文——直接共享 AppState
+                    // 的动态解析槽（槽空 = agent 未运行，auto_plan 走诚实
+                    // 降级；agent 重启后自动跟随，BUG-20261108-012：此前
+                    // 本地 OnceLock 快照一次，重启后打死旧 loop）。集群
+                    // 引用不再随上下文 travels——bot 侧 S3 闭包持 autopilot
+                    // 集群槽句柄在发车时刻现读。
+                    let auto_plan_ctx = AutoPlanContext {
+                        moderator_slot: ctx.state.agent_loop.clone(),
+                        home: ctx
+                            .home
+                            .clone()
+                            .map(std::path::PathBuf::from)
+                            .unwrap_or_default(),
+                        hub: Some(ctx.state.event_hub.clone()),
+                    };
+                    // ④-f 同款接缝：cluster 形态用注册表+临时兜底，
+                    // 非 cluster 形态 backend 恒 None → target 非空的规则
+                    // 建单前诚实拒绝（⛔ 不留半成品）。
                     #[cfg(feature = "cluster")]
-                    {
-                        // WSAPI 有现成 moderator/事件上下文——直接共享
-                        // AppState 的动态解析槽（槽空 = agent 未运行，
-                        // auto_plan 走诚实降级；agent 重启后自动跟随，
-                        // BUG-20261108-012：此前本地 OnceLock 快照一次，
-                        // 重启后打死旧 loop）。
-                        let auto_plan_ctx = AutoPlanContext {
-                            moderator_slot: ctx.state.agent_loop.clone(),
-                            home: ctx
-                                .home
-                                .clone()
-                                .map(std::path::PathBuf::from)
-                                .unwrap_or_default(),
-                            hub: Some(ctx.state.event_hub.clone()),
-                            cluster: ctx.state.cluster.clone(),
-                        };
-                        fire_autopilot(
-                            &store,
-                            ctx.state.cluster.as_ref(),
-                            &ap,
-                            &actor,
-                            Some(&auto_plan_ctx),
-                        )?
-                    }
+                    let backend_of = |t: &str| {
+                        dispatch::resolve_remote_backend(t, ctx.state.cluster.as_ref(), &store)
+                    };
                     #[cfg(not(feature = "cluster"))]
-                    {
-                        fire_autopilot(&store, &ap, &actor)?
-                    }
+                    let backend_of = |_: &str| {
+                        None::<std::sync::Arc<dyn nemesis_workflow_core::backend::ExecutionBackend>>
+                    };
+                    fire_autopilot(&store, &backend_of, &ap, &actor, Some(&auto_plan_ctx))?
                 };
                 Ok(Some(out))
             }
@@ -994,18 +1074,34 @@ impl ModuleHandler for BoardHandler {
                 {
                     return Err("⛔ 急停（E-STOP）生效中：恢复发车被拒绝（先释放急停）".to_string());
                 }
-                // as_ref 借用而非 clone：feature 关时字段退化为 Option<>（Copy），
-                // `.clone()` 会撞 clippy clone_on_copy（裁剪构建 clippy -p 现实告警）；
-                // 两个 cfg 臂的 project_resume 形参（&Arc<Cluster> / &）都恰好收借用。
-                let cluster = ctx
+                // ④-g：编排无条件在，只差 backend。cluster 形态候选池 =
+                // 在线快照 ∪ 授予标签（matcher_candidates 单一入口）+
+                // 注册表→临时兜底执行面；非 cluster 形态候选池空 + 恒 None
+                // backend → 无匹配候选诚实停车（预览/失败行附明细），
+                // 「集群未运行」Err 桩退役。
+                #[cfg(feature = "cluster")]
+                let c = ctx
                     .state
                     .cluster
                     .as_ref()
                     .ok_or("集群未运行，无法恢复派发")?;
+                #[cfg(feature = "cluster")]
+                let candidates = dispatch::matcher_candidates(&store, c);
+                #[cfg(not(feature = "cluster"))]
+                let candidates = std::vec::Vec::<nemesis_board::PeerCandidate>::new();
+                // 非 move 闭包借 c/store（两者存活至调用点；move 会把 Arc
+                // store 吃进闭包，随后 &store 借用即 E0382）。
+                #[cfg(feature = "cluster")]
+                let backend_of = |t: &str| dispatch::resolve_remote_backend(t, Some(c), &store);
+                #[cfg(not(feature = "cluster"))]
+                let backend_of = |_: &str| {
+                    None::<std::sync::Arc<dyn nemesis_workflow_core::backend::ExecutionBackend>>
+                };
                 let board_cfg = live_board_config();
                 let out = project_resume(
                     &store,
-                    cluster,
+                    &candidates,
+                    &backend_of,
                     board_cfg.as_ref(),
                     project_id,
                     dry_run,
@@ -1029,6 +1125,14 @@ impl ModuleHandler for BoardHandler {
                 // + `ensure_scaffold`（绑定不可变，此后无修改入口）。
                 let workspace = require_workspace(ctx)?;
                 let name = get_str(&data, "name")?;
+                // 执行团队档（看板执行团队双档）：可选入参；非法值在建项目
+                // 前拒绝（零副作用——脚手架/库行都不产生）；缺键/显式 null =
+                // 默认本地档（列 DEFAULT 落地，无需 setter 补写）。
+                let execution = parse_execution_opt(&data)?;
+                // 项目类型（下拉框，现仅「项目开发」）：同上零副作用解析；
+                // **创建后不可变**——解析非法值先拒绝，合法值随 create_project
+                // 一次性写入（此后无修改入口）。
+                let project_type = parse_project_type_opt(&data)?;
                 // 同名预检（用户实测）：项目名有 UNIQUE 约束，
                 // 重名此前透传裸 `UNIQUE constraint failed: project.name`
                 // 用户看不懂也无处查。中文提示 + 现状指引；UNIQUE 约束
@@ -1060,6 +1164,27 @@ impl ModuleHandler for BoardHandler {
                     // sync_project_manifest 回填真实 id。
                     0, &name, "active",
                 )?;
+                // git 基线（BUG 2026-12-01 #4）：登记即锚——交付捕获/diff
+                // 管线的基线从「WARN 缺席」变真锚点。嵌套守卫（目录在
+                // workspace/home 内部跳过 + WARN，自动分配目录属预期回落）
+                // 在 ensure_git_baseline 内部；best-effort——基线缺席不阻断
+                // 建项目（与捕获链 WARN 纪律同源）。
+                let forbidden_roots: Vec<std::path::PathBuf> =
+                    [Some(workspace.to_string()), ctx.home.clone()]
+                        .into_iter()
+                        .flatten()
+                        .map(std::path::PathBuf::from)
+                        .collect();
+                let git_baseline =
+                    match nemesis_board::ensure_git_baseline(&dir_path, &forbidden_roots) {
+                        Ok(created) => created,
+                        Err(e) => {
+                            tracing::warn!(
+                                "[Board] 项目「{name}」git 基线初始化失败（交付捕获将缺席）：{e}"
+                            );
+                            false
+                        }
+                    };
                 let project = store.create_project(
                     &name,
                     &get_opt_str(&data, "description").unwrap_or_default(),
@@ -1068,13 +1193,67 @@ impl ModuleHandler for BoardHandler {
                     acceptance_criteria.as_deref().unwrap_or(""),
                     Some(&dir_path.to_string_lossy()),
                     unattended,
+                    &project_type,
                 )?;
                 // manifest 回填真实 project_id（脚手架先建，id 后生成）。
                 nemesis_board::sync_project_manifest(&store, project.id);
+                // 执行团队档非默认（集群档）时补写——走收口单点 setter。
+                let project = if let Some(tier) = execution {
+                    store.set_project_execution(project.id, tier)?
+                } else {
+                    project
+                };
+                // 看板项目会话化（2026-12-01 批次 1）：建项目即物化项目会话
+                // home（`agents/board/{uuid}/home/`，幂等 get-or-create）——
+                // home 从项目诞生就在，后续派发/评审/master 轮报文与 spill
+                // 按 `board:project:{pid}` 键归因收拢进树。失败 lenient warn
+                // 不阻断建项目主流程（资产区是增量能力，不得绑架创建；读侧
+                // 解析不铸 home，物化缺席时项目链报文落 _no_session 安全网，
+                // 同 git 基线 WARN 纪律）。
+                {
+                    let session_key =
+                        nemesis_path::session_kind::board_project_session_key(project.id);
+                    match nemesis_agent::session_home::get_or_create_session_home(&session_key) {
+                        Some(home) => {
+                            // 批次 3（manifest 双写）：初稿（项目元数据 +
+                            // A 类约定声明）+ dispatch 实态对账（此刻尚无
+                            // 派发，对账只落 project_directory 主引用；
+                            // 后续对账在 dossier 导出同点，批次 4）。
+                            // created_by_session = 发起创建的 dashboard
+                            // WS 会话（拍板 3：对话本体不收拢，只记来源）。
+                            // lenient 纪律同物化：失败 warn 不阻断。
+                            let pm = nemesis_board::HomeProjectMeta {
+                                pid: project.id,
+                                name: project.name.clone(),
+                                project_type: project.project_type.clone(),
+                                directory: project.directory.clone(),
+                                created_at: project.created_at,
+                                created_by_session: Some(ctx.session_id.clone()),
+                            };
+                            if let Err(e) = nemesis_board::init_home_manifest(&home, pm) {
+                                tracing::warn!(
+                                    "[Board] 项目「{name}」manifest 初稿写入失败（home={}）: {e}",
+                                    home.display()
+                                );
+                            }
+                            if let Err(e) = nemesis_board::reconcile_dispatch_references(
+                                &home, &store, project.id,
+                            ) {
+                                tracing::warn!("[Board] 项目「{name}」manifest 对账失败: {e}");
+                            }
+                        }
+                        None => {
+                            tracing::warn!(
+                                "[Board] 项目「{name}」会话 home 物化未成立（key={session_key}）：项目链报文将暂落 _no_session 安全网"
+                            );
+                        }
+                    }
+                }
                 let mut out = serde_json::json!({
                     "created": true,
                     "project": project,
                     "directory": dir_path.to_string_lossy(),
+                    "git_baseline": git_baseline,
                 });
                 // 件①：建项目警示——项目层永远没有交付文本（收口评审
                 // 的锚点核验对象是汇总摘要），AC 写 `[CHECK] re:` 锚点在
@@ -1154,6 +1333,23 @@ impl ModuleHandler for BoardHandler {
                 }
                 Ok(Some(
                     serde_json::json!({ "updated": true, "project": project }),
+                ))
+            }
+            // 执行团队改档（看板执行团队双档）：项目档必填（local|cluster，
+            // 无「清除」语义——项目档是继承链终点，不是可置 NULL 的覆盖）。
+            // 辖下未显式表态子单动态继承即时生效；无窗口闸（项目档不是单据
+            // 状态，在途子单已发派发不受影响）。
+            "project.set_execution" => {
+                let data = data.ok_or("missing data")?;
+                let id = data
+                    .get("id")
+                    .and_then(|v| v.as_i64())
+                    .ok_or("missing field: id")?;
+                let tier = parse_execution_opt(&data)?
+                    .ok_or("missing/invalid field: execution（需要 \"local\"|\"cluster\"）")?;
+                let project = store.set_project_execution(id, tier)?;
+                Ok(Some(
+                    serde_json::json!({ "changed": true, "project": project }),
                 ))
             }
             // 看板项目档案：打开档案目录。只放行 board 项目注册表
@@ -1418,12 +1614,30 @@ impl ModuleHandler for BoardHandler {
                         .into_iter()
                         .filter(|i| i.parent_issue_id.is_none())
                         .collect();
-                    if tops.is_empty() {
-                        return Err(format!("项目 {} 无顶层父单，无法复评", project.name));
-                    }
-                    if let Some(p) = tops.iter().find(|p| p.status != IssueStatus::Done) {
+                    // 修复2：资格判定只看实单（伞单/容器单不挡复评，与
+                    // project_completion_eligible 同口径）；BUG 2026-12-01
+                    // 扁平树兼容：实单全集不限深度（[`project_real_issues`]
+                    // 单一真相源）——伞单直挂实单的扁平树顶层实单为空，
+                    // 顶层 shortcut 会让复评永不可达；留痕评论循环仍覆盖
+                    // 全部顶层（伞单是项目入口）。
+                    // BUG 2026-12-01 生产审计根修：前置闸 = 实单全集
+                    // **终态**（done 或 cancelled，与
+                    // project_completion_eligible 同源 settled 语义）——
+                    // cancelled 是终态，严格全 done 会永久拒复评，范围
+                    // 缺口的裁决在评审侧范围缺口臂（停车+评论+审计）。
+                    let reals = project_real_issues(&store, project_id);
+                    if reals.is_empty() {
                         return Err(format!(
-                            "项目 {} 存在非 done 顶层父单（{}={}），先收口父单再复评项目",
+                            "项目 {} 无实单（仅伞单/容器单），无法复评",
+                            project.name
+                        ));
+                    }
+                    if let Some(p) = reals
+                        .iter()
+                        .find(|p| !matches!(p.status, IssueStatus::Done | IssueStatus::Cancelled))
+                    {
+                        return Err(format!(
+                            "项目 {} 存在未终态实单（{}={}），先收口父单再复评项目",
                             project.name,
                             p.number,
                             p.status.as_str()
@@ -1536,23 +1750,22 @@ impl ModuleHandler for BoardHandler {
             // U-B（无人值守）：端点不可用封存观测 + 手动放行。
             // status = 状态机快照 + 待续做中断档案清单（不 load 内容）。
             "unavailable.status" => {
-                let mut snap = super::board_unavailable::snapshot_json();
+                let mut snap = unavailable::snapshot_json();
                 if let Some(ws) = handoff_workspace_root().map(|p| p.as_path()) {
-                    let pending: Vec<String> =
-                        super::board_unavailable::read_pending_interruptions(ws)
-                            .iter()
-                            .filter_map(|d| {
-                                d.get("issue")
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string())
-                            })
-                            .collect();
+                    let pending: Vec<String> = unavailable::read_pending_interruptions(ws)
+                        .iter()
+                        .filter_map(|d| {
+                            d.get("issue")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                        })
+                        .collect();
                     snap["pending_interruptions"] = serde_json::json!(pending);
                 }
                 Ok(Some(snap))
             }
             "unavailable.release" => {
-                let was = super::board_unavailable::manual_release();
+                let was = unavailable::manual_release();
                 tracing::info!(
                     "[Board] board.unavailable.release by {}/{} (was_frozen={was})",
                     actor.kind,
@@ -1584,9 +1797,27 @@ impl ModuleHandler for BoardHandler {
                 let data = data.ok_or("missing data")?;
                 let store = require_board(ctx)?;
                 let workspace = require_workspace(ctx)?;
-                let out_root = std::path::Path::new(workspace)
-                    .join("logs")
-                    .join("dossiers");
+                let workspace_path = std::path::Path::new(workspace);
+                // 看板项目会话化（批次 4 归家）：项目会话 home 解析在
+                // web 层（§五A，resolve_session_home 读侧零副作用）。
+                // 默认落点 = home/dossiers/；home 缺席（存量项目）→
+                // 旧默认 logs/dossiers。
+                let proj_pid = if let Ok(number) = get_str(&data, "number") {
+                    store
+                        .get_issue_by_number(&number)
+                        .ok()
+                        .and_then(|i| i.project_id)
+                } else {
+                    data.get("project_id").and_then(|v| v.as_i64())
+                };
+                let proj_home = proj_pid.and_then(|pid| {
+                    let key = nemesis_path::session_kind::board_project_session_key(pid);
+                    nemesis_agent::session_home::resolve_session_home(workspace_path, &key)
+                });
+                let out_root = proj_home
+                    .clone()
+                    .map(|h| h.join("dossiers"))
+                    .unwrap_or_else(|| workspace_path.join("logs").join("dossiers"));
                 // 用量闭包：DataStore 在（gateway 常态）→ per-task 聚合；
                 // 不在 → 全部 None（usage.csv 缺行诚实，README 总量按有账计）。
                 let ds = ctx.state.data_store.clone();
@@ -1603,17 +1834,19 @@ impl ModuleHandler for BoardHandler {
                     nemesis_board::dossier::export_issue_tree(
                         &store,
                         &number,
-                        std::path::Path::new(workspace),
+                        workspace_path,
                         &out_root,
                         &usage_of,
+                        proj_home.as_deref(),
                     )?
                 } else if let Some(pid) = data.get("project_id").and_then(|v| v.as_i64()) {
                     nemesis_board::dossier::export_project(
                         &store,
                         pid,
-                        std::path::Path::new(workspace),
+                        workspace_path,
                         &out_root,
                         &usage_of,
+                        proj_home.as_deref(),
                     )?
                 } else {
                     return Err("dossier.export 需要 number（NB-N）或 project_id 之一".into());
@@ -1668,6 +1901,7 @@ fn board_config_set(
             "auto_review" => board.auto_review = need_bool(value)?,
             "auto_accept" => board.auto_accept = need_bool(value)?,
             "auto_close_parent" => board.auto_close_parent = need_bool(value)?,
+            "allow_local_dispatch" => board.allow_local_dispatch = need_bool(value)?,
             "unlimited_mode" => {
                 let v = need_bool(value)?;
                 // 矛盾态硬拒（关闭方向）：autonomy=autonomous
@@ -1754,6 +1988,17 @@ fn board_config_set(
                     .ok_or("review.exec_anchor_timeout_secs 需要非负整数")?;
             }
             "review.auto_close_project" => board.review.auto_close_project = need_bool(value)?,
+            // 接力确认总开关（默认关 = 升级零行为变化）：同因 UNSURE 达
+            // 闸后派后继节点接力确认上游交付，无后继走原 worker 自继续
+            // 阶梯（self_relay_max 上限），打满转人工。
+            "relay.enabled" => board.relay.enabled = need_bool(value)?,
+            // 无后继时原 worker 连续自继续轮数上限（0=自继续也关，达闸
+            // 直接转人工）。
+            "relay.self_relay_max" => {
+                board.relay.self_relay_max =
+                    u32::try_from(value.as_u64().ok_or("relay.self_relay_max 需要非负整数")?)
+                        .map_err(|_| "relay.self_relay_max 超出 u32 范围")?;
+            }
             // 必需检查契约（项 B「必需的必须跑」）：whole-map
             // 键——value = 整个 {匹配键: [必需锚点 id 列表]} 对象（匹配键可含
             // 点，per-rule 点后缀键不可行；UI 每次 load→edit→save 全 map）。
@@ -1975,7 +2220,7 @@ fn board_config_set(
             _ => {
                 return Err(format!(
                     "未知或不允许的 board 配置键：{key}（允许：auto_review / auto_accept / \
-                 auto_close_parent / unlimited_mode / autonomy / conflict_auto_resolve / dispatch_fallback / \
+                 auto_close_parent / allow_local_dispatch / unlimited_mode / autonomy / conflict_auto_resolve / dispatch_fallback / \
                  dispatch_fallback_target / fingerprint_weighting / \
                  max_redispatch / dispatch_timeout_secs / worker_max_inflight / \
                  worker.tool_trim.enabled / \
@@ -1986,6 +2231,7 @@ fn board_config_set(
                  review.exec_anchors_enabled / review.exec_anchor_timeout_secs / \
                  review.auto_close_project / review.checkers / review.required_checks / \
                  review.professions.<slug>.* / \
+                 relay.enabled / relay.self_relay_max / \
                  budget.max_subissues_per_parent / \
                  budget.max_total_redispatch / budget.max_send_retries / budget.wall_clock_budget_secs / \
                  budget.max_tokens_per_parent / discussion.*）"
@@ -2102,19 +2348,76 @@ mod l23_tests;
 #[cfg(test)]
 mod touchpoint_tests;
 
+// B1.6 全流程自证：FakeBackend（内存假执行体）驱动拆解→派发→回灌→
+// 评审三态→收口全链（cluster=None 全程 = 编排核心不硬持集群的活证）。
+#[cfg(all(test, feature = "cluster"))]
+mod fake_flow_tests;
+
 // 机械拆分：按域分文件。纯代码搬家，行为零变更；
 // 各子模块项经 pub use 保持原 handlers::board:路径不变。
 mod cascade;
 mod dispatch;
 mod plan;
 mod views;
+// B1.5 结果回灌单一漏斗（四臂确定性面 + 回灌接缝 + 钩子槽收编面）。
+mod writeback;
+// estop 闸装配适配面（B2.2：槽区真相源迁 nemesis-workflow-core——④→funnel /
+// ⑦⑩→plan_chain / ⑧→touchpoints / ②→gates；本文件只剩 EstopState 适配器
+// + 安装签名 shim）。
+mod core_state;
+// U-B（无人值守）LLM 端点不可用本地封存数据面（原 handlers/board_unavailable
+// 整文件随迁 board 模块内——裁定表 ⑪ 入核心；恢复探针在 nemesisbot 侧，
+// 见 nemesisbot/src/board_unavailable.rs）。
+pub mod unavailable;
+// 集群执行面 backend（B1.3 套壳；整体挂 cluster 闸——外围真实环境件，
+// 与核心编排层的零 cfg 纪律分界见 nemesis-workflow-core backend 模块头）。
+#[cfg(feature = "cluster")]
+mod cluster_backend;
 
 // 触点漏斗单独 pub：nemesisbot 侧（P2 resume hook 装配 + gateway sweep
 // ticker）与 workbench handler 直达此模块（不复经 board::* 再导出——
 // 漏斗面是跨 crate 契约，不是 board handler 的别名面）。
 pub mod touchpoints;
 
+// web→bot 效果面接缝三槽（B2.3 ④-d）：效果面迁 nemesisbot::board_plan_effect
+// 后 WSAPI 薄壳臂的回调通道（gateway 装配期安装；槽空=诚实 Err）。单独
+// pub：bot post_agent 装配点直达（跨 crate 契约，同 touchpoints 纪律）。
+pub mod effect_seams;
+
 pub use cascade::*;
+#[cfg(feature = "cluster")]
+pub use cluster_backend::*;
+pub use core_state::*;
 pub use dispatch::*;
+// B2.2 下沉：执行面 trait/注册表/身份源已迁 nemesis-workflow-core
+// （backend + identity 模块）——本模块 pub use 再导出保持
+// handlers::board:: 路径稳定（web/bot 消费面 B2.4 才翻直连 import；
+// 注册表测试串行锁随迁解除 cfg，恒编译——生产装配路径零取锁面）。
+pub use nemesis_workflow_core::backend::*;
+pub use nemesis_workflow_core::identity::*;
+// B2.2 下沉（步②）：进程级槽区 + estop 探针闸 + plan 链运行态迁入核心——
+// 消费面（plan.rs / dispatch.rs / touchpoints / bot archive_ingest 等）经
+// 本模块再导出解析不变。gates 只择名再导出：install_board_estop 的
+// EstopState 签名 shim 留在 core_state（同名单以本模块 shim 为准）。
+pub use nemesis_workflow_core::funnel::*;
+pub use nemesis_workflow_core::gates::{
+    EstopProbe, board_estop_engaged, dispatch_gates, estop_dispatch_frozen, estop_frozen_error,
+};
+// B2.2 下沉（步③-b）：项目状态联动（core cascade，零集群类型纯效果面）。
+pub use nemesis_workflow_core::cascade::link_project_on_dispatch;
+// B2.2 下沉（步②）+ B2.3 ④-a 伴生件：进程级槽区 + plan 链运行态/消费
+// 内核迁入核心——消费面（plan.rs / tests / bot archive_ingest 等）经本模块
+// 再导出解析不变。**择名再导出**（gates 同款纪律）：plan_chain_cfg /
+// board_discussion_wait_secs 两件配置现读**刻意不在列**——本体已下沉 core，
+// plan.rs 保本地薄转发持有名字，若经本 glob 再导出会与 `pub use plan::*`
+// 再导出腿同名相撞（plan.rs `use super::*` 私有导入腿 + 本模块回再导出
+// 成环——ambiguous_glob_reexports 告警 / 裸名 E0603 的根因，实证）。
+pub use nemesis_workflow_core::plan_chain::{
+    PLAN_CACHE, PLAN_TTL, PlanPreview, RUNNING_PLANS, ReplanInflightGuard, RunningPlan,
+    RunningPlanGuard, claim_replan_inflight, consume_plan_preview, plan_ready_by_issue,
+    running_plans_snapshot,
+};
+pub use nemesis_workflow_core::touchpoints::*;
 pub use plan::*;
 pub use views::*;
+pub use writeback::*;

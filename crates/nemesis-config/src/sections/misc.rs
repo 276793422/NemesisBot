@@ -453,6 +453,12 @@ pub struct LogsTtlConfig {
     /// 生命周期短于对话族，短闸快清；进站路径同 `session_tree`）。默认
     /// 7；0 = 该族永不自动清。
     pub session_tree_cluster: u64,
+    /// 看板项目会话树 TTL（home_type=`board`；2026-12-01 看板项目会话化
+    /// 改造 D2：项目 home 是长期过程资产——LLM 轮报文/spill/档案全量收拢
+    /// 点，项目生命周期由看板状态机管不由日志 TTL 管，**默认 0 = 永不
+    /// 自动清**；显式设 N = 树 N 天不活动整树进回收站，进站路径同
+    /// `session_tree`）。
+    pub session_tree_board: u64,
 }
 
 impl Default for LogsTtlConfig {
@@ -477,6 +483,7 @@ impl Default for LogsTtlConfig {
             forge_learn: 30,
             session_tree: 30,
             session_tree_cluster: 7,
+            session_tree_board: 0,
         }
     }
 }

@@ -14,7 +14,7 @@
 //! Windows-only at runtime. The cross-platform helpers (`pipe_name`,
 //! `unique_pipe_id`) compile everywhere; the server/client fns are `cfg(windows)`.
 //!
-//! (Uses `std::io:Result` rather than `anyhow` — nemesis-agent does not depend
+//! (Uses `std::io::Result` rather than `anyhow` — nemesis-agent does not depend
 //! on anyhow; callers map the io error to their own error type.)
 
 #[cfg(windows)]
@@ -32,7 +32,7 @@ pub fn pipe_name(id: &str) -> String {
 /// `\\.\pipe\NemesisAgent_<agent_id_sanitized>_<unique>`.
 ///
 /// The `NemesisAgent_` prefix is pinned by tests in both crates against
-/// `nemesis_sandbox::ini:AGENT_BOX_PREFIX` — the ini `OpenPipePath`
+/// `nemesis_sandbox::ini::AGENT_BOX_PREFIX` — the ini `OpenPipePath`
 /// allowlist (`\Device\NamedPipe\NemesisAgent_<id>_*`) must keep matching
 /// this name form or the boxed child can never connect. (nemesis-agent does
 /// not depend on nemesis-sandbox, so the constant is test-pinned, not

@@ -197,7 +197,7 @@ pub struct ProjectManifest {
 }
 
 /// `.gitignore` 内容：投影文件不进版本库；跟踪树 = 工作集 + artifacts/
-/// （依赖任务产物流转通道）。 落盘、 git 化时生效。
+/// （依赖任务产物流转通道）+ docs/ 交付文档。 落盘、 git 化时生效。
 ///
 /// **自排除**（`.gitignore` 行）：ingest 合并前的 pre-merge 落定（commit_worktree
 /// 的 `add_all`）尊重 ignore 规则——不排除自身则.gitignore 会被第一次 pre-merge
@@ -206,6 +206,27 @@ pub struct ProjectManifest {
 /// 工作集。注：ignore 规则对已跟踪文件无效（存量仓库需 `git rm --cached
 /// .gitignore` 一次性迁出）。
 pub const GITIGNORE_CONTENT: &str = concat!(
+    "# nemesis-board 项目档案：投影文件可从 board.db 重建，不进版本库（goal B6）\n",
+    "# git 跟踪树 = 工作集（代码 + artifacts/ 交付物 + docs/ 交付文档）\n",
+    "/project.json\n",
+    "/timeline.jsonl\n",
+    "# 投影件精确排除（不整目录吞 docs/——其余 docs/ 交付文档属工作集）\n",
+    "/docs/plan.md\n",
+    "/docs/review/\n",
+    "/docs/summary.md\n",
+    "/records/\n",
+    "# 依赖任务运行垃圾：解释器缓存/包管理目录不进交付树\n",
+    "__pycache__/\n",
+    "*.pyc\n",
+    ".pytest_cache/\n",
+    "node_modules/\n",
+    ".gitignore\n",
+);
+
+/// 旧版 `.gitignore` 内容（垃圾段/收窄前的机器形态）。仅作**精确迁移**
+/// 比对基准：盘上内容与它逐字节相等 = 机器产物（无用户意志）→ ensure_scaffold
+/// 原地升级到当前 [`GITIGNORE_CONTENT`]；不等于任何机器版本 = 用户改过 → 不动。
+pub(crate) const GITIGNORE_CONTENT_V1: &str = concat!(
     "# nemesis-board 项目档案：投影文件可从 board.db 重建，不进版本库（goal B6）\n",
     "# git 跟踪树 = 工作集（代码 + artifacts/ 交付物）\n",
     "/project.json\n",
@@ -247,8 +268,101 @@ pub fn ensure_scaffold(
     if !gitignore.exists() {
         std::fs::write(&gitignore, GITIGNORE_CONTENT)
             .map_err(|e| format!("创建 .gitignore 失败: {e}"))?;
+    } else {
+        // 精确迁移臂（修复4/5）：与旧版逐字节相等 = 机器产物（无用户
+        // 意志）→ 原地升级新内容（.gitignore 自身不入库，历史不改写）；
+        // 用户改过 → 原样保留 + 一次性提示（用户自行取舍——若要让垃圾
+        // 段/收窄生效需手工合并，或 `git rm --cached <已入库垃圾>` 一次性
+        // 清理存量）。
+        let stale = std::fs::read(&gitignore)
+            .map(|b| b == GITIGNORE_CONTENT_V1.as_bytes())
+            .unwrap_or(false);
+        if stale {
+            std::fs::write(&gitignore, GITIGNORE_CONTENT)
+                .map_err(|e| format!("升级 .gitignore 失败: {e}"))?;
+        } else {
+            let current = std::fs::read(&gitignore)
+                .map(|b| b == GITIGNORE_CONTENT.as_bytes())
+                .unwrap_or(false);
+            if !current {
+                static HINT_SHOWN: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                if HINT_SHOWN.set(()).is_ok() {
+                    tracing::warn!(
+                        "[BoardArchive] 项目 {} 的 .gitignore 与内置模板不一致（用户定制，保留不动）；\
+                         内置新增的垃圾段（__pycache__ 等）与 docs/ 收窄排除不会生效，\
+                         如需生效请手工合并；已入库垃圾可 `git rm --cached` 一次性迁出",
+                        name
+                    );
+                }
+            }
+        }
     }
     Ok(fresh)
+}
+
+/// git 基线初始化（BUG 2026-12-01 #4）：项目登记时 `git init` + 基线提交
+/// ——交付捕获（本地派发 `pin_local_baseline` 钉 HEAD）与 diff 管线的
+/// 锚点。goal B6 的 `.gitignore` 设计本就假定 git 跟踪树；基线缺席时
+/// 捕获全程 WARN 缺席，worker 自建 git 成唯一版本控制（不受系统管理，
+/// calc_proj 事故放大器）。
+///
+/// - 目录已有 `.git`（用户自带仓库）= 尊重现状，no-op（false）；
+/// - 目录在 `forbidden` 根（主 workspace / home）内部 = 跳过 + WARN
+///   （嵌套仓库污染 checkpoint 影子库语义；自动分配目录
+///   `<workspace>/board-projects/` 天然在 workspace 内，属预期回落，
+///   交付捕获诚实缺席）；
+/// - 其余 = init + `add_all`（尊重 .gitignore——投影件/垃圾不入基线，
+///   `.gitignore` 自排除）+ 基线提交。用户选已有目录时现有文件进基线
+///   = 初始状态锚（goal：用户选已有目录作初始基线保留）。
+///
+/// 返回 true = 新建了仓库与基线。Err 只在 init/commit IO 失败时——
+/// 调用方 best-effort 消费（基线缺席不阻断建项目，WARN 可观测）。
+pub fn ensure_git_baseline(root: &Path, forbidden: &[PathBuf]) -> Result<bool, String> {
+    if root.join(".git").exists() {
+        return Ok(false);
+    }
+    let canonical_root = nemesis_path::canonicalize_for_compare(root);
+    for f in forbidden {
+        let cf = nemesis_path::canonicalize_for_compare(f);
+        if canonical_root == cf || canonical_root.starts_with(&cf) {
+            tracing::warn!(
+                "[BoardArchive] 项目目录 {} 在 {} 内部——跳过 git 基线初始化\
+                 （嵌套仓库污染 checkpoint 影子库语义；交付捕获将缺席）",
+                root.display(),
+                f.display()
+            );
+            return Ok(false);
+        }
+    }
+    let repo = git2::Repository::init(root)
+        .map_err(|e| format!("git init 失败 {}: {e}", root.display()))?;
+    let mut index = repo
+        .index()
+        .map_err(|e| format!("git index 打开失败: {e}"))?;
+    index
+        .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
+        .map_err(|e| format!("基线暂存失败: {e}"))?;
+    index
+        .write()
+        .map_err(|e| format!("git index 写盘失败: {e}"))?;
+    let tree_id = index
+        .write_tree()
+        .map_err(|e| format!("基线 tree 失败: {e}"))?;
+    let tree = repo
+        .find_tree(tree_id)
+        .map_err(|e| format!("基线 tree 读取失败: {e}"))?;
+    let sig = git2::Signature::now("nemesis-board", "board@localhost")
+        .map_err(|e| format!("基线签名构造失败: {e}"))?;
+    repo.commit(
+        Some("HEAD"),
+        &sig,
+        &sig,
+        "基线：项目登记时初始状态（系统初始化）",
+        &tree,
+        &[],
+    )
+    .map_err(|e| format!("基线提交失败: {e}"))?;
+    Ok(true)
 }
 
 /// 读 project.json（缺失/损坏 = None——投影可重建，不炸）。

@@ -1,4 +1,4 @@
-//! c（2026-10-17）— A 端交付账本 web 面（[`nemesis_web::handlers:deliveries`]
+//! 交付账本面（2026-10-17）— A 端交付账本 web 面（[`nemesis_web::handlers::deliveries`]
 //! bridge 实现）。
 //!
 //! 权威 = tasks.db `deliveries` 表；本模块只做两件事：

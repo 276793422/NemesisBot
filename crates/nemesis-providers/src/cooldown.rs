@@ -26,7 +26,7 @@ pub trait Clock: Send + Sync {
     fn now(&self) -> std::time::Instant;
 }
 
-/// Real clock using `std::time:Instant::now()`.
+/// Real clock using `std::time::Instant::now()`.
 pub struct RealClock;
 
 impl Clock for RealClock {

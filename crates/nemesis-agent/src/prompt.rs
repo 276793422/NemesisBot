@@ -8,7 +8,7 @@
 //! - tier→描述档位映射与查表回落（[`tool_description`]）；
 //! - 组装预算告警（[`check_budget`]，tracing 消费点）。
 //!
-//! 全部文本符号经此处 re-export，crate 内调用方路径（`crate::prompt:X`）
+//! 全部文本符号经此处 re-export，crate 内调用方路径（`crate::prompt::X`）
 //! 与既有代码保持不变。
 //!
 //! 设计约束（与资产 crate 一致）：

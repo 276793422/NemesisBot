@@ -110,7 +110,7 @@ fn commit_call_may_have_landed(err: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// agent 迁移对集群传输面的最小依赖投影。与 outbox 的
-/// [`nemesis_cluster::outbox:TransferTransport`] 刻意不同源：迁移是
+/// [`nemesis_cluster::outbox::TransferTransport`] 刻意不同源：迁移是
 /// 破坏性操作，`is_peer_online` 的未知节点（None）必须按 fail-closed
 /// 拒绝——不复用 outbox `unwrap_or(true)`（推送兜底语义）。
 #[async_trait::async_trait]
@@ -127,7 +127,7 @@ pub trait MigrateTransport: Send + Sync {
     fn is_peer_online(&self, peer: &str) -> bool;
 
     /// 推送 staging 目录到对端 inbox（transfer 分块通道；kind=
-    /// [`nemesis_cluster::transfer:TRANSFER_KIND_AGENT_HOME`]，上限 0 =
+    /// [`nemesis_cluster::transfer::TRANSFER_KIND_AGENT_HOME`]，上限 0 =
     /// 不设限——迁移方已过本地 staging 打包，超限在此诚实报错）。
     async fn push_dir(
         &self,
@@ -146,7 +146,7 @@ pub trait MigrateTransport: Send + Sync {
     ) -> Result<serde_json::Value, String>;
 }
 
-/// 生产实现：包 `Arc<Cluster>`（`nemesis_cluster::cluster:Cluster`）。
+/// 生产实现：包 `Arc<Cluster>`（`nemesis_cluster::cluster::Cluster`）。
 pub struct ClusterMigrateTransport {
     pub cluster: Arc<nemesis_cluster::cluster::Cluster>,
 }

@@ -248,14 +248,73 @@ fn ensure_scaffold_first_run_creates_all_and_idempotent() {
     // project.json 未重建（保留首次内容）。
     assert_eq!(read_manifest(&root).unwrap().project_id, 7);
 
-    // .gitignore 内容含四个投影排除项 + 自排除（自排除 = publish
-    // 内容等值臂的前提——pre-merge 落定不得把它带进跟踪树）。
+    // .gitignore 内容断言：投影件精确排除（修复5：不再整目录吞 docs/——
+    // 其余 docs/ 交付文档属工作集）+ 垃圾段（修复4）+ 自排除（自排除 =
+    // publish 内容等值臂的前提——pre-merge 落定不得把它带进跟踪树）。
     assert!(GITIGNORE_CONTENT.contains("/project.json"));
     assert!(GITIGNORE_CONTENT.contains("/timeline.jsonl"));
-    assert!(GITIGNORE_CONTENT.contains("/docs/"));
+    assert!(
+        !GITIGNORE_CONTENT.contains("\n/docs/\n"),
+        "修复5：不得保留 /docs/ 整目录排除行"
+    );
+    assert!(GITIGNORE_CONTENT.contains("/docs/plan.md"));
+    assert!(GITIGNORE_CONTENT.contains("/docs/review/"));
+    assert!(GITIGNORE_CONTENT.contains("/docs/summary.md"));
     assert!(GITIGNORE_CONTENT.contains("/records/"));
+    assert!(GITIGNORE_CONTENT.contains("__pycache__/"));
+    assert!(GITIGNORE_CONTENT.contains("*.pyc"));
+    assert!(GITIGNORE_CONTENT.contains(".pytest_cache/"));
+    assert!(GITIGNORE_CONTENT.contains("node_modules/"));
     assert!(GITIGNORE_CONTENT.contains(".gitignore"));
+    // V1 基准必须还是旧形态（迁移比对基准不得漂移）。
+    assert!(GITIGNORE_CONTENT_V1.contains("\n/docs/\n"));
+    assert!(!GITIGNORE_CONTENT_V1.contains("__pycache__"));
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ensure_scaffold_upgrades_stale_machine_gitignore_in_place() {
+    // 修复4/5 精确迁移臂：与旧版逐字节相等 = 机器产物（无用户意志）→
+    // 原地升级新内容（.gitignore 自身不入库，历史不改写）。
+    let root = temp_root("gitignore-migrate");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".gitignore"), GITIGNORE_CONTENT_V1).unwrap();
+    assert!(ensure_scaffold(&root, 1, "p", "active").unwrap());
+    assert_eq!(
+        std::fs::read_to_string(root.join(".gitignore")).unwrap(),
+        GITIGNORE_CONTENT,
+        "旧机器内容必须原地升级为新内容"
+    );
+    // 升级后再跑一次幂等（不再触发迁移臂写入）。
+    assert!(!ensure_scaffold(&root, 2, "p2", "active").unwrap());
+    assert_eq!(
+        std::fs::read_to_string(root.join(".gitignore")).unwrap(),
+        GITIGNORE_CONTENT
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ensure_scaffold_never_touches_user_gitignore() {
+    // 用户改过（不等于任何机器版本）→ 原样保留 + 一次性日志提示。
+    let root = temp_root("gitignore-user");
+    std::fs::create_dir_all(&root).unwrap();
+    let user_rules = "# my own rules\nbuild/\n";
+    std::fs::write(root.join(".gitignore"), user_rules).unwrap();
+    ensure_scaffold(&root, 1, "p", "active").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join(".gitignore")).unwrap(),
+        user_rules,
+        "用户内容必须原样保留"
+    );
+    // 当前机器版本（含升级后 = 新版）也绝不被「提示臂」重写。
+    std::fs::write(root.join(".gitignore"), GITIGNORE_CONTENT).unwrap();
+    ensure_scaffold(&root, 1, "p", "active").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join(".gitignore")).unwrap(),
+        GITIGNORE_CONTENT
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -318,6 +377,126 @@ fn append_timeline_writes_structured_lines() {
     // issue=None 序列化为 null（字段在场，值可空）。
     let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
     assert!(second["issue"].is_null());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---------------------------------------------------------------------------
+// ensure_git_baseline（BUG 2026-12-01 #4：登记即锚）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn git_baseline_inits_repo_and_commits_head() {
+    let root = temp_root("git-baseline-happy");
+    ensure_scaffold(&root, 1, "计算器", "active").unwrap();
+
+    let created = ensure_git_baseline(&root, &[]).unwrap();
+    assert!(created, "无 .git = 新建仓库与基线");
+
+    // HEAD 在场（本地派发 pin_local_baseline 的锚点条件——空仓无 HEAD
+    // 会诚实缺席，基线提交补的就是这一环）。
+    let repo = git2::Repository::open(&root).unwrap();
+    let head = repo.head().unwrap().peel_to_commit().unwrap();
+    let tree = head.tree().unwrap();
+    // 基线不含投影件（.gitignore 尊重）与 .gitignore 自身（自排除）。
+    assert!(
+        tree.get_path(std::path::Path::new("project.json")).is_err(),
+        "投影件 project.json 不入基线（.gitignore 尊重）"
+    );
+    assert!(
+        tree.get_path(std::path::Path::new(".gitignore")).is_err(),
+        ".gitignore 自排除，不入基线"
+    );
+    assert_eq!(
+        head.message().unwrap(),
+        "基线：项目登记时初始状态（系统初始化）"
+    );
+
+    // 幂等：已有仓库 no-op。
+    assert!(
+        !ensure_git_baseline(&root, &[]).unwrap(),
+        "已有 .git = 尊重现状"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn git_baseline_includes_existing_user_files() {
+    // 用户选已有目录 = 现有文件进基线（goal：初始基线保留）——worker
+    // 变更 diff 有真锚。
+    let root = temp_root("git-baseline-existing");
+    std::fs::create_dir_all(root.join("app")).unwrap();
+    std::fs::write(root.join("app/main.rs"), "fn main() {}\n").unwrap();
+    ensure_scaffold(&root, 2, "已有目录项目", "active").unwrap();
+
+    assert!(ensure_git_baseline(&root, &[]).unwrap());
+    let repo = git2::Repository::open(&root).unwrap();
+    let tree = repo
+        .head()
+        .unwrap()
+        .peel_to_commit()
+        .unwrap()
+        .tree()
+        .unwrap();
+    let blob_oid = tree
+        .get_path(std::path::Path::new("app/main.rs"))
+        .unwrap()
+        .id();
+    assert_eq!(
+        std::str::from_utf8(repo.find_blob(blob_oid).unwrap().content()).unwrap(),
+        "fn main() {}\n",
+        "用户现有文件进基线（初始状态锚）"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn git_baseline_skips_inside_forbidden_root() {
+    // 嵌套守卫：目录在 forbidden 根（主 workspace/home）内部 = 跳过 +
+    // 不建 .git（自动分配目录 <workspace>/board-projects/ 天然命中——
+    // 嵌套仓库污染 checkpoint 影子库语义，宁可捕获缺席不错误嵌套）。
+    let outer = temp_root("git-baseline-nested");
+    let inner = outer.join("board-projects").join("p1");
+    std::fs::create_dir_all(&inner).unwrap();
+
+    let created = ensure_git_baseline(&inner, std::slice::from_ref(&outer)).unwrap();
+    assert!(!created, "forbidden 根内部 = 跳过");
+    assert!(!inner.join(".git").exists(), "跳过 = 不产生嵌套仓库");
+
+    // 外部目录不受影响（守卫只挡内部）。
+    let external = temp_root("git-baseline-external");
+    assert!(ensure_git_baseline(&external, std::slice::from_ref(&outer)).unwrap());
+
+    let _ = std::fs::remove_dir_all(&outer);
+    let _ = std::fs::remove_dir_all(&external);
+}
+
+#[test]
+fn git_baseline_respects_user_repo() {
+    // 用户自带仓库 = 尊重现状 no-op（不 reinit 不动 HEAD）。
+    let root = temp_root("git-baseline-user-repo");
+    let repo = git2::Repository::init(&root).unwrap();
+    std::fs::write(root.join("x.txt"), "user\n").unwrap();
+    let mut index = repo.index().unwrap();
+    index
+        .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let sig = git2::Signature::now("u", "u@u").unwrap();
+    let head = repo
+        .commit(Some("HEAD"), &sig, &sig, "user init", &tree, &[])
+        .unwrap();
+
+    assert!(!ensure_git_baseline(&root, &[]).unwrap(), "已有仓库 no-op");
+    let repo = git2::Repository::open(&root).unwrap();
+    assert_eq!(
+        repo.head().unwrap().peel_to_commit().unwrap().id(),
+        head,
+        "用户 HEAD 不被触碰"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }

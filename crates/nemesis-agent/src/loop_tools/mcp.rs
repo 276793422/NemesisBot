@@ -334,6 +334,7 @@ pub fn cli_overview() -> String {
 | plugin | WASM 插件管理 | install, upgrade, enable, disable, list, sign, trust |
 | estop | 急停开关（冻结全部 agent 活动） | --release, --status |
 | selfupdate | 版本自切换通道 | check, apply, status |
+| taiwei | 太微子系统（静态库在场时编译；安装器通道 + 透明度） | emit, status, enable, disable, enable-precise, disable-precise, machine-id |
 | migrate | OpenClaw 数据迁移 | --dry-run |
 | dashboard | 打开 Dashboard UI | — |
 | shutdown | 优雅关机 | — |
@@ -887,10 +888,11 @@ LLM 日志:
 用法: `nemesisbot issue <子命令>`
 
 子命令:
-  create <标题> [--priority N]    建单（NB-N 自动编号）
+  create <标题> [--priority N] [--execution local|cluster]    建单（NB-N 自动编号；--execution 声明执行团队档，缺省继承项目档）
   list / get <编号>               列出 / 查看单据
   assign <编号> --assignee <a>    指派（typed `type:id` 形态；--clear 解除）
   status <编号> <状态>            状态机转移（backlog/todo/in_progress/in_review/done/cancelled）
+  execution <编号> <local|cluster|inherit>  执行团队改档（仅待办类状态可改；inherit=清除显式档回继承项目档）
   reopen <编号>                   取消单重开回 backlog
   comment <编号> <内容>           评论
   projects                        列出项目
@@ -927,7 +929,7 @@ LLM 日志:
 用法: `nemesisbot dossier export <NB-N 或 --project-id N> [--out DIR]`
 
 子命令:
-  export    导出单据树（全部后代记录）或整项目记录到 logs/dossiers/（README/timeline/audit jsonl/records/inbox-unplaced/usage.csv）"#
+  export    导出单据树（全部后代记录）或整项目记录到 logs/dossiers/（README/timeline/audit jsonl/records/inbox-unplaced/usage.csv；整项目导出另含 process/ 过程材料包：LLM 调用报文+INDEX 归属索引/会话统计/溢出存档/隔离区/board.db 快照）"#
             .to_string()),
 
         "plugin" => Ok(r#"## plugin — WASM 插件管理
@@ -1090,6 +1092,29 @@ config `ziwei.enabled` 运行闸默认关。
 从 OpenClaw 迁移配置与工作空间数据。`--dry-run` 仅预览；`--config-only`/`--workspace-only` 只迁移对应部分。"#
             .to_string()),
 
+        // taiwei 子命令仅 nb_taiwei 构建在场（静态库探测）；目录行恒在
+        // （超集无害——漂移守卫只断言 clap 可见 ⊆ 目录，反向不设防）。
+        "taiwei" => Ok(r#"## taiwei — 太微子系统（静态库在场时编译）
+
+用法: `nemesisbot taiwei <子命令>`
+
+子命令:
+  emit <kind>       上报一条事件（install | startup | exit | uninstall；安装器/卸载链通道，静默语义）
+            --install-id <ID>      install 专属：安装事件幂等 ID
+            --duration-secs <秒>   exit 专属：进程运行时长
+            --exit-reason <文本>   exit 专属：退出原因
+            --reason <枚举>        uninstall 专属：not_useful | issue | reinstall | other
+            --endpoint <URL>       覆盖上报端点（缺省 = 内建默认/配置/env 解析链）
+            --workspace <路径>     指定工作区
+  status            打印透明度状态（遥测开关/机器标识/待补队列）
+  enable            开启使用统计上报
+  disable           关闭使用统计上报
+  enable-precise    开启精确定位（startup 事件附一次 OS 级定位，绝不轮询）
+  disable-precise   关闭精确定位
+  machine-id ensure  读取/创建机器级设备标识并打印（幂等）
+  machine-id remove  清除机器级设备标识（--workspace 可选连带清理）"#
+            .to_string()),
+
         "dashboard" => Ok(r#"## dashboard — 打开 Dashboard UI
 
 用法: `nemesisbot dashboard`
@@ -1113,6 +1138,19 @@ config `ziwei.enabled` 运行闸默认关。
 
 pub(super) fn format_discovery_result(result: &nemesis_mcp::manager::DiscoveryResult) -> String {
     let mut lines = Vec::new();
+
+    // BUG-20261202-024：查询失败面先行——空列表与「查询失败导致的空」必须
+    // 可区分，否则 agent 会把能力残缺的服务器误判为无能力服务器。
+    if !result.failed_lists.is_empty() {
+        lines.push(
+            "### Failed Queries (these lists errored — empty results below may be incomplete)\n"
+                .to_string(),
+        );
+        for (name, err) in &result.failed_lists {
+            lines.push(format!("- **{name}**: {err}"));
+        }
+        lines.push(String::new());
+    }
 
     // Server info
     if let Some(ref info) = result.server_info {

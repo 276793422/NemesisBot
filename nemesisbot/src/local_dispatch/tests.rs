@@ -1,5 +1,7 @@
-//! 本地派发交付捕获回归锁（根修）。
+//! 本地派发回归锁。
 //!
+//! - `local_session_key`：斜杠形态锚定 usage 记账（B2——
+//!   `aggregate_session_usage_by_task` 的 `LIKE '%/{task_id}'` 后缀锚）。
 //! - `pin_local_baseline`：真 git 夹具返 Some（HEAD commit）；非 git 目录 /
 //!   文件形态.git（worktree 链接）/ 空仓（无 HEAD commit）三臂 None。
 //! - `capture_and_record_local_delivery`：真 TaskDb + 真 git 夹具（基线后
@@ -148,112 +150,132 @@ fn capture_on_non_git_dir_is_false() {
     assert!(db.delivery_by_key("loc-cap-2:branch").unwrap().is_none());
 }
 
-/// Fix 1 回归锁（占位回复误判）：busy 排队回执（receipt=true）不得
-/// 被当终局回复捕获——会话忙时首条出站是 ⏳ 排队回执 + 真回复随后，
-/// capture_reply 必须跳过回执等到真回复。 queue-ack 被当终局
-/// → 57ms 空交付 completed，真回复随后无人认领成孤儿。
-#[tokio::test]
-async fn capture_reply_skips_receipt_and_returns_final() {
-    let bus = MessageBus::with_capacity(8);
-    let mut rx = bus.subscribe_outbound();
-    let session_key = "board_dispatch:t-receipt";
-    let queued_ack = OutboundMessage {
-        channel: "web".to_string(),
-        chat_id: "board".to_string(),
-        content: "⏳ 当前正在处理上一条消息。你的消息已排队，将在本轮结束后继续处理。".to_string(),
-        message_type: String::new(),
-        meta: nemesis_types::channel::OutboundMeta {
-            session_key: Some(session_key.to_string()),
-            receipt: true,
-            ..Default::default()
-        },
-    };
-    let final_reply = OutboundMessage {
-        channel: "web".to_string(),
-        chat_id: "board".to_string(),
-        content: "修复完成：add() 已恢复加法 (DEMO-2 / NB-1)".to_string(),
-        message_type: String::new(),
-        meta: nemesis_types::channel::OutboundMeta {
-            session_key: Some(session_key.to_string()),
-            receipt: false,
-            ..Default::default()
-        },
-    };
-    bus.publish_outbound(queued_ack);
-    bus.publish_outbound(final_reply);
-    let got = capture_reply(&mut rx, &bus, session_key).await;
-    assert_eq!(
-        got.as_deref(),
-        Some("修复完成：add() 已恢复加法 (DEMO-2 / NB-1)"),
-        "排队回执必须被跳过，捕获到的必须是终局回复"
+/// 会话键形态回归锁（B2 usage 记账锚）：`board_dispatch/{task_id}` 必须
+/// 是**斜杠形态**——`aggregate_session_usage_by_task` 以 `LIKE '%/{task_id}'
+/// ESCAPE '\'` 后缀匹配聚合 token 回传预算维；冒号形态（旧总线形态
+/// `board_dispatch:{task_id}`）不命中锚 = 本地档 token 预算维静默失踪
+///（集群先例 `cluster_rpc:{worker}/{task_id}` 同为斜杠形态）。
+#[test]
+fn local_session_key_is_slash_anchored() {
+    let key = local_session_key("t-123");
+    assert_eq!(key, "board_dispatch/t-123");
+    assert!(
+        key.ends_with("/t-123"),
+        "必须以斜杠+任务号结尾（usage 记账后缀锚）"
+    );
+    assert!(
+        !key.contains(":t-123"),
+        "禁止冒号形态回归（旧总线形态，不命中记账锚）"
     );
 }
 
-/// 反证：无回执标记（receipt=false，旧出站形态）时首条 session_key 匹配
-/// 即返回——正常终局捕获语义不变。
-#[tokio::test]
-async fn capture_reply_first_final_match_returns_immediately() {
-    let bus = MessageBus::with_capacity(8);
-    let mut rx = bus.subscribe_outbound();
-    let session_key = "board_dispatch:t-final";
-    let reply = OutboundMessage {
-        channel: "web".to_string(),
-        chat_id: "board".to_string(),
-        content: "终局回复".to_string(),
-        message_type: String::new(),
-        meta: nemesis_types::channel::OutboundMeta {
-            session_key: Some(session_key.to_string()),
-            receipt: false,
-            ..Default::default()
-        },
-    };
-    bus.publish_outbound(reply);
-    let got = capture_reply(&mut rx, &bus, session_key).await;
-    assert_eq!(got.as_deref(), Some("终局回复"));
+/// board 命名空间 loop id 形态回归锁（BUG 2026-12-01）：`board-{pid}` 与
+/// registry `p-{8hex}` 无结构撞车——绑定不再要求 L6++ registry 注册。
+#[test]
+fn board_loop_id_namespaced_form() {
+    let id = board_loop_id(7);
+    assert_eq!(id, "board-7");
+    assert!(
+        !id.starts_with("p-"),
+        "board 命名空间 id 不得与 registry `p-` 前缀混淆"
+    );
 }
 
-/// Lagged 接线回归锁：接收端被环形缓冲覆盖（慢消费者）时 recv 报
-/// Lagged(n)，capture_reply 必须把 n 记入 bus 出站 lagged 指标——7 个
-/// 生产订阅点统一记账纪律，本订阅点此前只 warn 不记账，全局 lagged
-/// 总量对本地派发链路的丢失恒少记（BUG-20261108-014）。
-#[tokio::test]
-async fn capture_reply_records_lagged_into_bus_metrics() {
-    let bus = MessageBus::with_capacity(4);
-    let mut rx = bus.subscribe_outbound();
-    let fill = |i: usize| OutboundMessage {
-        channel: "web".to_string(),
-        chat_id: "board".to_string(),
-        content: format!("fill {i}"),
-        message_type: String::new(),
-        meta: nemesis_types::channel::OutboundMeta {
-            session_key: Some("board_dispatch:t-lag".to_string()),
-            receipt: true,
-            ..Default::default()
-        },
-    };
-    // 容量 4 的环灌 5 条回执 + 1 条真回复：seq 3-6 仍在环内，
-    // 滑出覆盖的只有 seq 1-2 → 首 recv 报 Lagged(2)（tokio 语义：
-    // n 只计被覆盖丢失的条数，环内未读的不算），记账后继续 recv
-    // 依次消费 3-5（回执跳过）到 6 命中真回复。
-    for i in 0..5 {
-        bus.publish_outbound(fill(i));
+/// 工作目录契约块回归锁（BUG 2026-12-01 #2）：执行根点名 + 黑名单家族
+/// 点名 + 包装子目录禁令 + 重建语义——worker 唯一的目录指引来源（事故
+/// 形态 = 纯任务文本零契约，worker 自由裁量整树 robocopy 导入）。
+#[test]
+fn workdir_contract_names_root_and_blacklist() {
+    let block = workdir_contract_block(Path::new("C:/X/proj"));
+    assert!(block.contains("C:/X/proj"), "契约必须点名执行根: {block}");
+    assert!(block.contains("执行根"), "契约必须声明执行根语义");
+    // 包装子目录禁令（product/ 事故形态）。
+    assert!(block.contains("product/"), "契约必须点名包装子目录禁令");
+    // 宿主运行状态黑名单家族（点名到事故实物）。
+    for banned in [
+        "identity.json",
+        "IDENTITY.md",
+        "SOUL.md",
+        "MEMORY.md",
+        "config/",
+        "board/",
+        "agents/",
+        "personas/",
+        "backups/",
+        "cron/",
+        "forge/",
+        "goals/",
+    ] {
+        assert!(block.contains(banned), "契约必须点名黑名单家族 {banned}");
     }
-    bus.publish_outbound(OutboundMessage {
-        channel: "web".to_string(),
-        chat_id: "board".to_string(),
-        content: "终局回复".to_string(),
-        message_type: String::new(),
-        meta: nemesis_types::channel::OutboundMeta {
-            session_key: Some("board_dispatch:t-lag".to_string()),
-            receipt: false,
-            ..Default::default()
-        },
-    });
-    let got = capture_reply(&mut rx, &bus, "board_dispatch:t-lag").await;
-    assert_eq!(got.as_deref(), Some("终局回复"), "丢帧后仍须等到真回复");
+    // 宿主禁区 + 重建语义（历史产物缺失就地重建，不回宿主目录找回）。
+    assert!(block.contains("禁止"), "契约必须是禁令形态");
+    assert!(block.contains("宿主"), "契约必须点名宿主运行目录禁区");
+    assert!(
+        block.contains("就地重建"),
+        "契约必须给出历史产物缺失的重建语义"
+    );
+    // 尾部双换行 = 任务文本可直接拼接（prompt = 契约块 + 任务文本）。
+    assert!(block.ends_with("\n\n"), "契约块必须以空行收尾便于拼接");
+}
+
+/// 执行根三态裁决回归锁（BUG 2026-12-01 根修）：
+/// ① 有归属 + 目录 → 绑定（执行根 = 项目目录，首元素 = 数字 pid 直通；
+///    loop id / log_key 均由 pid 单点派生——归因缺失根修：消费方不再
+///    parse loop id）；
+/// ② 有归属 + 目录缺失/空白 → Err（执行根错位保护，不再回落主 workspace）；
+/// ③ 无归属 → Ok(None)（主持人 loop 回落语义保留）。
+#[test]
+fn board_execution_root_tri_state() {
+    // ① 绑定臂：目录给绝对形态，canonical 表示返回（Windows verbatim 剥离）。
+    // 夹具平台中立（abs_root 运行时分支，BUG-20261202-019）：盘符路径在
+    // Linux 是相对形态，canonicalize_for_compare 找不到存在祖先 → 非绝对
+    // 断言炸。勿 #[cfg] 门——会归零 Linux 覆盖；/tmp 恒存在，走
+    // 「最近存在祖先 + 尾巴」臂得到绝对 canonical 位。
+    let proj_root = if cfg!(windows) {
+        "C:\\AI\\tmp\\calc_proj"
+    } else {
+        "/tmp/nemesisbot_calc_proj"
+    };
+    let bound = board_execution_root(Some((7, "计算器".to_string(), Some(proj_root.to_string()))))
+        .expect("有目录必须绑定");
+    let (pid, name, dir) = bound.expect("Some = 绑定三元组");
+    assert_eq!(pid, 7, "首元素必须数字 pid 直通（真相源，非 loop id）");
+    assert_eq!(name, "计算器");
+    assert!(
+        dir.is_absolute(),
+        "绑定目录必须 canonical 绝对路径: {dir:?}"
+    );
+    // 派生链钉死：loop id 与项目会话键都从数字 pid 单点产出（BUG
+    // 2026-12-01 归因缺失的回归锁——曾因返回 "board-{pid}" 致 parse 必败、
+    // 执行轮报文落 _no_session）。
+    assert_eq!(board_loop_id(pid), "board-7");
     assert_eq!(
-        bus.lagged_outbound(),
-        2,
-        "Lagged(n) 必须记入出站 lagged 指标"
+        crate::board_review::board_project_log_key(Some(pid)).as_deref(),
+        Some("board:project:7")
+    );
+
+    // ② 目录缺失（None / 空串 / 纯空白）→ Err，绝不回落。
+    for bad in [None, Some(String::new()), Some("   ".to_string())] {
+        let r = board_execution_root(Some((7, "无目录项目".to_string(), bad)));
+        let e = r.expect_err("目录缺失必须拒绝发车（执行根错位保护）");
+        assert!(
+            e.contains("未登记执行目录"),
+            "拒绝文案必须点名目录缺失: {e}"
+        );
+        assert!(
+            e.contains("执行根错位保护"),
+            "拒绝文案必须说明保护语义: {e}"
+        );
+    }
+
+    // ③ 无归属 → Ok(None)。
+    assert!(
+        board_execution_root(None).unwrap().is_none(),
+        "无项目归属必须回落主持人 loop（Ok(None)）"
     );
 }
+
+// Fix 1 回归锁（占位回复误判）与 Lagged 记账锁已随总线捕获路径退役
+//（B2：本地档改任务级独立 loop 直驱，不再上总线捕获回复）——接收链
+// 语义由 `run_detached` 的 Done 提取替代，无需捕获面。

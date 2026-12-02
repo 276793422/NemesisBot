@@ -17,7 +17,7 @@
 //!   一真实路径 → 同一 SID。standing ACE 是持久物，派生不稳定 = 旧 ACE 全
 //!   部失效（复检候选 2a 实证的 junction 语义在这里是助力：路径解析一次到
 //!   位）。
-//! - **strip_verbatim**：`std::fs:canonicalize` 在 Windows 产出
+//! - **strip_verbatim**：`std::fs::canonicalize` 在 Windows 产出
 //!   `\\?\C:\...`（UNC 为 `\\?\UNC\server\share`）形态；剥掉前缀让 hash
 //!   输入是普通绝对路径（日志展示 SID 溯源时可读）。
 //! - **lowercase**：NTFS 大小写不敏感，`C:\Ws` 与 `c:\ws` 是同一目录，必

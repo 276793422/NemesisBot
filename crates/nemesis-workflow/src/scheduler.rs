@@ -566,7 +566,7 @@ async fn schedule_inner(
 /// Check if a node should be executed based on conditional edges.
 ///
 /// Each incoming conditional edge's expression is evaluated via the same
-/// [`crate::nodes:evaluate_condition`] used by the ConditionNodeExecutor —
+/// [`crate::nodes::evaluate_condition`] used by the ConditionNodeExecutor —
 /// it resolves `{{var}}` placeholders itself, so the documented
 /// `{{count}} > 5` style works uniformly. All incoming conditional edges
 /// must pass (AND). Any condition evaluating false skips the node.

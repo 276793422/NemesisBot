@@ -14,7 +14,7 @@
 //!
 //! 测试：`commands/gateway/tests.rs` 的 load_security_rules /
 //! apply_security_layer_switches / load_scanner_full_config 系列继续以
-//! `crate::security_setup:` 全路径覆盖这些函数（随代码同源验证）。
+//! `crate::security_setup::` 全路径覆盖这些函数（随代码同源验证）。
 
 // use 语句随 security feature 走——feature off 时只剩空桩，模块级 use
 // 会变成 unused import warning（no-default-features 编译门干净）。
@@ -577,7 +577,7 @@ pub(crate) async fn build_security_plugin(
 }
 
 /// Apply the `layers.dlp` config from `config.security.json` onto a
-/// [`nemesis_security::pipeline:SecurityPluginConfig`]（构造期字段，与
+/// [`nemesis_security::pipeline::SecurityPluginConfig`]（构造期字段，与
 /// 层开关同阶段）。gateway（[`build_security_plugin`]）与 校准
 /// （`security_calibrate` 的只读生产同源装配）共用——生产面与校准面
 /// 读同一份 DLP 配置，规则评估语义不漂移。缺键 = 保持当前值。
@@ -614,7 +614,7 @@ pub(crate) fn apply_dlp_config(
 }
 
 /// Apply the `layers.<name>.enabled` switches from `config.security.json`
-/// onto a [`nemesis_security::pipeline:SecurityPluginConfig`] **before**
+/// onto a [`nemesis_security::pipeline::SecurityPluginConfig`] **before**
 /// plugin construction — construction time is the only place layer engines
 /// can be turned off (reload cannot rebuild layers).
 ///

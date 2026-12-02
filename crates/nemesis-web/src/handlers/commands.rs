@@ -13,7 +13,7 @@ use nemesis_path::resolve_commands_config_path_in_workspace;
 use std::path::{Path, PathBuf};
 
 /// 内置命令的展示元数据（描述 / 参数提示）。**名称**的统一定义在
-/// `nemesis_types::constants:BUILTIN_SLASH_COMMANDS`；这里只是 UI 标签表，
+/// `nemesis_types::constants::BUILTIN_SLASH_COMMANDS`；这里只是 UI 标签表，
 /// 未知名兜底「内置命令」（清单扩了没改这里也不会崩）。
 fn builtin_display_meta(name: &str) -> (&'static str, &'static str) {
     match name {

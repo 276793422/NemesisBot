@@ -1,7 +1,7 @@
 //! 紫微动态工具桥（.2）：profile.tools[] → AgentLoop 工具注册表。
 //!
 //! 依赖方向：nemesis-ziwei 不依赖 nemesis-agent——桥在本
-//! crate，会话管理器经 `nemesis_ziwei::session:global()` 取（未装配 =
+//! crate，会话管理器经 `nemesis_ziwei::session::global()` 取（未装配 =
 //! 诚实报错）。注册时机：gateway 装配 / agent 重建（factory 单点，每次
 //! 重建幂等重跑）；新增 profile 后经 WSAPI `ziwei.refresh` 重注册。
 //!

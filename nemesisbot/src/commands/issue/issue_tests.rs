@@ -159,6 +159,7 @@ fn w_run_create_without_assignee_persists_backlog_issue() {
             assignee: None,
             project_id: None,
             accept: Some("all green".into()),
+            execution: None,
         },
         false,
     )
@@ -191,6 +192,7 @@ fn w_run_create_with_worker_assignee_persists_assignee() {
             assignee: Some("worker:node-b".into()),
             project_id: None,
             accept: None,
+            execution: None,
         },
         false,
     )
@@ -220,6 +222,7 @@ fn w_run_list_filters_status_query_and_rejects_unknown_status() {
                 assignee: None,
                 project_id: None,
                 accept: None,
+                execution: None,
             },
             false,
         )
@@ -287,6 +290,7 @@ fn w_run_get_by_number_and_unknown_id_errs() {
             assignee: None,
             project_id: None,
             accept: None,
+            execution: None,
         },
         false,
     )
@@ -338,6 +342,7 @@ fn w_run_assign_set_clear_and_missing_assignee_errs() {
             assignee: None,
             project_id: None,
             accept: None,
+            execution: None,
         },
         false,
     )
@@ -399,6 +404,7 @@ fn w_run_status_transition_valid_invalid_name_and_illegal_move() {
                 assignee: None,
                 project_id: None,
                 accept: None,
+                execution: None,
             },
             false,
         )
@@ -460,6 +466,7 @@ fn w_run_reopen_cancelled_issue_back_to_backlog() {
             assignee: None,
             project_id: None,
             accept: None,
+            execution: None,
         },
         false,
     )
@@ -505,6 +512,7 @@ fn w_run_comment_projects_stats_all_ok() {
             assignee: None,
             project_id: None,
             accept: None,
+            execution: None,
         },
         false,
     )
@@ -524,4 +532,159 @@ fn w_run_comment_projects_stats_all_ok() {
     drop(store);
     run(IssueAction::Projects, false).unwrap();
     run(IssueAction::Stats, false).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 执行团队双档（v29）：CLI --execution 建单入参 + Execution 子命令。
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+#[test]
+fn w_run_create_with_execution_flag_persists_tier() {
+    let _g = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let th = TempHomeEnv::new();
+    run(
+        IssueAction::Create {
+            title: "cluster flag".into(),
+            description: String::new(),
+            priority: 1,
+            assignee: None,
+            project_id: None,
+            accept: None,
+            execution: Some("cluster".into()),
+        },
+        false,
+    )
+    .unwrap();
+    run(
+        IssueAction::Create {
+            title: "no flag".into(),
+            description: String::new(),
+            priority: 1,
+            assignee: None,
+            project_id: None,
+            accept: None,
+            execution: None,
+        },
+        false,
+    )
+    .unwrap();
+    // 未知档位 → Err（建单前拒绝）。
+    let err = run(
+        IssueAction::Create {
+            title: "bad".into(),
+            description: String::new(),
+            priority: 1,
+            assignee: None,
+            project_id: None,
+            accept: None,
+            execution: Some("hybrid".into()),
+        },
+        false,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("local/cluster"), "{err}");
+    let store = reopen_store(&th.home);
+    let all = store
+        .list_issues(&IssueFilter::default())
+        .map_err(anyhow::Error::msg)
+        .unwrap();
+    assert_eq!(all.len(), 2, "未知值拒绝零副作用");
+    let flagged = all.iter().find(|i| i.title == "cluster flag").unwrap();
+    assert_eq!(
+        flagged.execution,
+        Some(nemesis_board::models::ExecutionTier::Cluster)
+    );
+    let plain = all.iter().find(|i| i.title == "no flag").unwrap();
+    assert_eq!(plain.execution, None, "缺省 = 未表态继承");
+}
+
+#[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+#[test]
+fn w_run_execution_subcommand_set_clear_and_gate() {
+    let _g = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let th = TempHomeEnv::new();
+    run(
+        IssueAction::Create {
+            title: "tiered".into(),
+            description: String::new(),
+            priority: 1,
+            assignee: None,
+            project_id: None,
+            accept: None,
+            execution: None,
+        },
+        false,
+    )
+    .unwrap();
+    // 显式设 cluster。
+    run(
+        IssueAction::Execution {
+            issue: "NB-1".into(),
+            tier: "cluster".into(),
+        },
+        false,
+    )
+    .unwrap();
+    let store = reopen_store(&th.home);
+    assert_eq!(
+        store
+            .get_issue(1)
+            .map_err(anyhow::Error::msg)
+            .unwrap()
+            .execution,
+        Some(nemesis_board::models::ExecutionTier::Cluster)
+    );
+    drop(store);
+    // inherit = 清除显式覆盖。
+    run(
+        IssueAction::Execution {
+            issue: "1".into(),
+            tier: "inherit".into(),
+        },
+        false,
+    )
+    .unwrap();
+    let store = reopen_store(&th.home);
+    assert_eq!(
+        store
+            .get_issue(1)
+            .map_err(anyhow::Error::msg)
+            .unwrap()
+            .execution,
+        None
+    );
+    drop(store);
+    // 未知档位 → Err。
+    let err = run(
+        IssueAction::Execution {
+            issue: "1".into(),
+            tier: "hybrid".into(),
+        },
+        false,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("local/cluster/inherit"), "{err}");
+    // 在途必拦（状态转移 in_progress 后窗口闸拒绝，错误透传）。
+    run(
+        IssueAction::Status {
+            issue: "1".into(),
+            status: "in_progress".into(),
+        },
+        false,
+    )
+    .unwrap();
+    let err = run(
+        IssueAction::Execution {
+            issue: "1".into(),
+            tier: "local".into(),
+        },
+        false,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("backlog/todo"), "{err}");
 }

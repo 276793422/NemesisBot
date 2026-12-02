@@ -361,7 +361,7 @@ impl Default for TcpConnConfig {
 /// 泛型于底层流 `S`（`AsyncRead + AsyncWrite`）：默认 `TokioTcpStream`（LAN
 /// TCP 路径，全部既有调用点零改动）；iroh 跨网路径（QUIC 插件化）同泛型
 /// 传 loopback `TokioTcpStream`——插件把 iroh bi-stream 一次性 loopback TCP
-/// 监听交接给宿主（`rpc::server:serve_roaming_loopback`），帧协议/AEAD/
+/// 监听交接给宿主（`rpc::server::serve_roaming_loopback`），帧协议/AEAD/
 /// 空闲监测与 LAN TCP 路径零分叉（双栈）。
 pub struct TcpConn<S = TokioTcpStream> {
     node_id: String,

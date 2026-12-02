@@ -29,7 +29,7 @@ pub fn ensure_global_subscriber() {
 /// panic**。should_panic 测试里方法 panic 展开时会顺带 drop 引擎 → 析构
 /// 再 panic → 双 panic 触发 Windows fail-fast（STATUS_STACK_BUFFER_OVERRUN）
 /// 直接击穿整个测试进程。用 catch_unwind 在闭包边界截住展开（引擎借用在
-/// 闭包外，不会被 drop），随后调用方 `std::mem:forget(engine)` 跳过析构。
+/// 闭包外，不会被 drop），随后调用方 `std::mem::forget(engine)` 跳过析构。
 pub fn catch_panic_msg<F: FnOnce() -> R, R>(f: F) -> String {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
     let payload = match r {

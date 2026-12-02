@@ -106,7 +106,7 @@ pub struct HostCallbacks {
         out_content: *mut *mut c_char,
         out_detail: *mut *mut c_char,
     ) -> c_int,
-    /// 布局哨兵：`std::mem:size_of:<HostCallbacks>`，壳握手校验。
+    /// 布局哨兵：`std::mem::size_of:<HostCallbacks>`，壳握手校验。
     /// **位固定**——新增槽一律追加在本字段之后（实证哨兵漂移 =
     /// 旧布局上越界读栈垃圾，判定随机翻转）。
     pub struct_size: usize,

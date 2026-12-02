@@ -19,7 +19,7 @@ use crate::planner::PlannedSubIssue;
 pub use nemesis_prompts::board::REPLAN_SYSTEM_PROMPT;
 
 /// 重规划系统提示词软预算告警挂在包装层：超
-/// [`nemesis_prompts::board:REPLAN_SOFT_BUDGET_BYTES`] 时 WARN 不截断
+/// [`nemesis_prompts::board::REPLAN_SOFT_BUDGET_BYTES`] 时 WARN 不截断
 /// （提示词资产失控的治理信号，对齐 planner 先例；资产 crate 零运行时
 /// 依赖，tracing 消费点住本 crate）。
 pub fn replan_system_prompt() -> &'static str {

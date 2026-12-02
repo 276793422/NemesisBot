@@ -422,7 +422,7 @@ fn normalize_pattern_shapes_hex() {
 
 /// 根因不对称：向导期 profile_id 只存在于 `ziwei/drafts/<id>/`（本向导
 /// 新造的毫秒戳 id，已提交库 `ziwei/profiles/<id>/` 必不存在）——旧 hook
-/// 臂用 `ProfileStore:load`（只读已提交库）恒 NotFound → hook_notes
+/// 臂用 `ProfileStore::load`（只读已提交库）恒 NotFound → hook_notes
 /// 「draft profile 不可用」+ fn_addrs 永不设置 = hook=true 臂整条死路。
 /// 修复后 hook 臂走 `load_draft`（本测试钉死：同一 id load_draft 成功、
 /// ProfileStore:load 诚实 NotFound）。

@@ -19,7 +19,8 @@ pub enum DossierAction {
         /// Export all issues of this project instead
         #[arg(long)]
         project_id: Option<i64>,
-        /// Output root dir (default: <workspace>/logs/dossiers)
+        /// Output root dir (default: 项目会话 home/dossiers；存量项目
+        /// logs/dossiers)
         #[arg(long)]
         out: Option<String>,
     },
@@ -64,11 +65,32 @@ pub fn run(action: DossierAction, local: bool) -> Result<()> {
             let store = open_store(local)?;
             let home = common::resolve_home(local);
             let workspace = common::workspace_path(&home);
+            let usage_of = usage_closer(local);
+
+            // 看板项目会话化（批次 4 归家）：项目会话 home 解析在 bot 层
+            // （§五A，读侧零副作用），路径传参进导出函数。默认落点 =
+            // home/dossiers/；--out 从命（仅改落点，process 换锚/manifest
+            // 记录照走 home）；home 缺席（存量项目）→ 旧默认
+            // logs/dossiers + None（旧锚行为不变）。
+            let proj_pid = if let Some(number) = issue.as_deref() {
+                store
+                    .get_issue_by_number(number.trim())
+                    .ok()
+                    .and_then(|i| i.project_id)
+            } else {
+                project_id
+            };
+            let proj_home = proj_pid.and_then(|pid| {
+                let key = nemesis_path::session_kind::board_project_session_key(pid);
+                nemesis_agent::session_home::resolve_session_home(&workspace, &key)
+            });
             let out_root: PathBuf = match out {
                 Some(p) => PathBuf::from(p),
-                None => workspace.join("logs").join("dossiers"),
+                None => proj_home
+                    .clone()
+                    .map(|h| h.join("dossiers"))
+                    .unwrap_or_else(|| workspace.join("logs").join("dossiers")),
             };
-            let usage_of = usage_closer(local);
 
             let outcome = if let Some(number) = issue {
                 nemesis_board::dossier::export_issue_tree(
@@ -77,11 +99,17 @@ pub fn run(action: DossierAction, local: bool) -> Result<()> {
                     &workspace,
                     &out_root,
                     &usage_of,
+                    proj_home.as_deref(),
                 )
                 .map_err(anyhow::Error::msg)?
             } else if let Some(pid) = project_id {
                 nemesis_board::dossier::export_project(
-                    &store, pid, &workspace, &out_root, &usage_of,
+                    &store,
+                    pid,
+                    &workspace,
+                    &out_root,
+                    &usage_of,
+                    proj_home.as_deref(),
                 )
                 .map_err(anyhow::Error::msg)?
             } else {

@@ -30,7 +30,7 @@ pub struct LockedSkill {
     pub files: BTreeMap<String, String>,
     /// 安装时间（unix 秒）。
     pub installed_at: i64,
-    /// 信任四态（`trust::TrustState:as_str()`）。
+    /// 信任四态（`trust::TrustState::as_str()`）。
     pub verified_state: String,
 }
 

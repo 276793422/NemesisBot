@@ -42,7 +42,7 @@ use crate::adapters;
 
 /// roster 条目 `state` 判定（纯函数，单测钉死）。常驻执行体存活
 /// → `running`；否则回记录生命周期态（active/provisioning/failed）。
-/// 词汇表契约见 `nemesis_cluster::types:AgentAnnouncement::state`。
+/// 词汇表契约见 `nemesis_cluster::types::AgentAnnouncement::state`。
 /// 唯一生产消费者在 cluster 装配块内；tests 直引，故 allow 不迁 cfg。
 #[cfg_attr(not(feature = "cluster"), allow(dead_code))]
 pub(crate) fn roster_state(
@@ -55,6 +55,19 @@ pub(crate) fn roster_state(
     } else {
         record_status.to_string()
     }
+}
+
+/// board 编排权威判定（修复1 三分支纯函数，单测直测）：board 钩子家族
+///（合并/评审触发/审计/父单+项目收口/总结/dossier/双重触发）装配与触发的
+/// 统一权威闸。
+/// - standalone（`cluster.enabled=false`，无 fleet）→ 本机即权威 → true；
+/// - enabled=true + 权威角色（coordinator/master/manager）→ true；
+/// - enabled=true + role=worker → **false**（fleet worker 本地 board.db 仅
+///   dashboard 视图；误放行 = 真集群 worker 双写权威 board.db——本分支是
+///   安全闸，改动必须过单测）。
+#[cfg(all(feature = "board", feature = "cluster"))]
+pub(crate) fn board_orchestration_authority(cluster_enabled: bool, role: &str) -> bool {
+    !cluster_enabled || matches!(role, "coordinator" | "master" | "manager")
 }
 
 /// 会话键 → web 通道出站路由键映射（事件/循环/审批续执行注入器共用，
@@ -230,19 +243,38 @@ pub(crate) async fn init_post_agent(
 
     // --- 全自动流转：父单收口验收钩子注册 ---
     // sync_parent_status 子单全 done 路径 → 本钩子（读 auto_close_parent
-    // 旗标 + master 角色闸）→ spawn_parent_review。旗标每次现读：config
+    // 旗标 + 权威角色闸）→ spawn_parent_review。旗标每次现读：config
     // 热改即时生效，与 load_board_flags 同语义。worker 节点本地 board.db
-    // 是 dashboard 视图，非权威——角色闸保持与 write_back 触发链同级。
+    // 是 dashboard 视图，非权威——角色闸保持与 write_back 触发链同级；
+    // standalone（cluster.enabled=false，无 fleet）board 权威必然是本机，
+    // 不受角色闸约束（修复1）。
     #[cfg(all(feature = "board", feature = "cluster"))]
     {
+        // 修复1（四场景真机发现#3）：standalone 判定进权威闸。此前
+        // cluster_ok 只看角色——enabled=false 的单机网关 Cluster 对象仍在
+        // 场（adapter refs=Some）、身份缺省 role=worker → 全钩子家族
+        // （合并/评审触发/审计/父单+项目收口/总结/dossier/重触发）不装配，
+        // 升级停车无重入、项目自动收口与 dossier 不可用。三分支：
+        // enabled=false → standalone 权威（本机即权威，ok）；enabled=true
+        // + 角色合格 → ok；enabled=true + role=worker → false + warn
+        //（fleet worker 视图保护保留）。enabled 与 agent_factory 集群 gc
+        // 闸（BUG-95）同款判定（config.json cluster.enabled）；按启动装配
+        // 读一次——cluster 服务 bind 是启动期事实（热改需重启），闭包角色
+        // 闸捕获同一快照保持一致。
+        let cluster_enabled = nemesis_config::load_config(&home.join("config.json"))
+            .map(|c| c.cluster.as_ref().is_some_and(|cc| cc.enabled))
+            .unwrap_or(false);
+        // 三分支纯函数（board_orchestration_authority，单测直测）：
+        // standalone 放行 / enabled + 角色闸。
         let cluster_ok = cluster_adapter_refs
             .as_ref()
-            .map(|(c, _, _, _)| matches!(c.role().as_str(), "coordinator" | "master" | "manager"))
+            .map(|(c, _, _, _)| board_orchestration_authority(cluster_enabled, c.role().as_str()))
             .unwrap_or(false);
         // 装配缺失可观测（真机实证：coordinator 误配 role=worker
         // 时本链静默不装配，档案管线派发完成后合并/评审/父单+项目收口全死、
         // 单据卡 in_progress 无任何决策动作。worker 角色闸是有意设计，但装配
-        // 缺失必须响亮——有集群而角色不符才 warn；无集群单节点看板不噪音）。
+        // 缺失必须响亮——修复1后 !cluster_ok 只剩 enabled=true 且角色不符
+        // 一种形态（standalone 已放行不进此臂），warn 文案语义随之精确）。
         if !cluster_ok && let Some((c, _, _, _)) = cluster_adapter_refs.as_ref() {
             warn!(
                 "[Gateway] Board 合并/评审/收口钩子不装配：节点角色非 coordinator（role={}；worker 本地 board.db 仅 dashboard 视图）——档案管线合并+验收链不会运行",
@@ -262,6 +294,9 @@ pub(crate) async fn init_post_agent(
                 home: home.clone(),
                 moderator_loop: board_moderator_loop.clone(),
                 cluster: cluster.clone(),
+                identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(
+                    cluster.clone(),
+                )),
                 estop: shared_resources.estop.clone(),
                 estop_parked: board_estop_parked.clone(),
                 selfcheck: board_selfcheck_registry.clone(),
@@ -276,12 +311,56 @@ pub(crate) async fn init_post_agent(
             let replay_sweep_deps = hook_deps.clone();
             // /：estop 释放 watcher——把冻结停车的评审逐条复评恢复。
             crate::board_review::spawn_estop_resume_watcher((*hook_deps).clone());
-            // /（看板项目档案 goal 合并批）：合并依赖注入——落地腿
-            //（ingest_landed）/写回腿（write_back）合并触发 + estop release
-            // 补跑共用同一份 deps。
-            if crate::board_archive_ingest::install_merge_deps((*hook_deps).clone()) {
-                info!("[Gateway] Board archive merge deps armed (E4)");
-            }
+            // B1.5 钩子槽收编：合并依赖注入（原 install_merge_deps/MERGE_DEPS
+            // OnceLock）换形为四钩子挂载——合并触发/评审触发/审计漏斗/落定
+            // 下行，全部经 writeback.rs 静态槽回调装配（依赖倒置不变：
+            // nemesis-web 不反向依赖 nemesisbot）。
+            // ① 合并触发（落地腿 ingest_landed / 写回腿 write_back 共用外入口）：
+            let archive_deps = hook_deps.clone();
+            nemesis_web::handlers::board::set_archive_merge_hook(std::sync::Arc::new(
+                move |task_id: &str| {
+                    crate::board_archive_ingest::merge_and_maybe_review_with(
+                        archive_deps.as_ref(),
+                        task_id,
+                    )
+                },
+            ));
+            // ② 合并收口评审触发（finish_merged_review 转成功后 spawn 评审）：
+            let review_deps = hook_deps.clone();
+            nemesis_web::handlers::board::set_board_review_trigger_hook(std::sync::Arc::new(
+                move |issue_id: i64| {
+                    crate::board_review::spawn_board_review((*review_deps).clone(), issue_id);
+                },
+            ));
+            // ③ 评审结论审计漏斗（apply_review_decision 三态 → 单一审计）：
+            let audit_deps = hook_deps.clone();
+            nemesis_web::handlers::board::set_review_decision_audit_hook(std::sync::Arc::new(
+                move |issue_id: i64, decision: &str, verdict: &str, details: serde_json::Value| {
+                    crate::board_review::record_auto_decide(
+                        audit_deps.as_ref(),
+                        issue_id,
+                        decision,
+                        verdict,
+                        details,
+                    );
+                },
+            ));
+            // ④ 落定下行（依赖子单补派/取消级联——原 on_issue_settled 尾段
+            // 实现面；cluster 签名件在此装配）：
+            let downlink_deps = hook_deps.clone();
+            nemesis_web::handlers::board::set_issue_settled_dispatch_hook(std::sync::Arc::new(
+                move |store: &std::sync::Arc<nemesis_board::BoardStore>,
+                      issue_id: i64,
+                      actor: &nemesis_board::assignment::Actor| {
+                    nemesis_web::handlers::board::settle_dispatch_downlink(
+                        store,
+                        Some(&downlink_deps.cluster),
+                        issue_id,
+                        actor,
+                    );
+                },
+            ));
+            info!("[Gateway] Board archive merge/review hooks armed (B1.5)");
             // /：resume 补合并回放钩子——project.resume 冻结先行段经
             // 此回调进 board_archive_ingest::replay_pending_merges（依赖
             // 倒置：nemesis-web 不反向依赖 nemesisbot）。
@@ -304,16 +383,17 @@ pub(crate) async fn init_post_agent(
             ));
             let hook_home = home.clone();
             let hook_cluster = cluster.clone();
+            let hook_cluster_enabled = cluster_enabled;
             if let Err(e) = nemesis_web::handlers::board::set_parent_review_hook(
                 std::sync::Arc::new(move |parent_id: i64| {
-                    // 旗标现读（fail-closed：读失败不收口）。master 判定
+                    // 旗标现读（fail-closed：读失败不收口）。权威判定
                     // 与 nb_bus handler 注册同款（board_store 全员 open
-                    // ≠ master 身份）。
-                    let is_master = matches!(
+                    // ≠ 权威身份）——board_orchestration_authority 三分支。
+                    let is_authority = board_orchestration_authority(
+                        hook_cluster_enabled,
                         hook_cluster.role().as_str(),
-                        "coordinator" | "master" | "manager"
                     );
-                    if !is_master {
+                    if !is_authority {
                         return;
                     }
                     let flags = nemesis_config::load_config(&hook_home.join("config.json"))
@@ -351,6 +431,9 @@ pub(crate) async fn init_post_agent(
                 home: home.clone(),
                 moderator_loop: board_moderator_loop.clone(),
                 cluster: cluster.clone(),
+                identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(
+                    cluster.clone(),
+                )),
                 estop: shared_resources.estop.clone(),
                 estop_parked: board_estop_parked.clone(),
                 selfcheck: board_selfcheck_registry.clone(),
@@ -361,17 +444,21 @@ pub(crate) async fn init_post_agent(
             });
             let proj_home = home.clone();
             let proj_cluster = cluster.clone();
+            let proj_cluster_enabled = cluster_enabled;
             // 快照先行——下方 review hook 闭包会 move 同一对 Arc，
             // 总结钩子（更下方）需要自己的副本。
             let sum_deps = proj_deps.clone();
             let sum_cluster = proj_cluster.clone();
+            let sum_cluster_enabled = cluster_enabled;
             if let Err(e) = nemesis_web::handlers::board::set_project_review_hook(
                 std::sync::Arc::new(move |project_id: i64| {
-                    let is_master = matches!(
+                    // 权威判定：board_orchestration_authority 三分支
+                    //（同父单钩子）。
+                    let is_authority = board_orchestration_authority(
+                        proj_cluster_enabled,
                         proj_cluster.role().as_str(),
-                        "coordinator" | "master" | "manager"
                     );
-                    if !is_master {
+                    if !is_authority {
                         return;
                     }
                     let flags = nemesis_config::load_config(&proj_home.join("config.json"))
@@ -383,7 +470,61 @@ pub(crate) async fn init_post_agent(
                                 project_id,
                             );
                         }
-                        Ok(_) => {}
+                        // 修复3（四场景真机发现#6）：资格满足但旗标关（缺省
+                        // opt-in）= 静默 no-op 的显著化——落限频系统评论
+                        //（marker 幂等，同项目一次）指路补救入口；旗标现读
+                        // 语义不变（用户开启后下次触发即发车）。
+                        Ok(_) => {
+                            let deps = &(*proj_deps);
+                            let store = &deps.store;
+                            // 评论载体：伞单（origin_type=project 容器单）
+                            // 优先，无伞单落首个顶层父单（资格满足保证非空）。
+                            let tops = store.list_issues(&nemesis_board::models::IssueFilter {
+                                project_id: Some(project_id),
+                                ..Default::default()
+                            });
+                            let Ok(tops) = tops else {
+                                return;
+                            };
+                            let tops: Vec<_> = tops
+                                .into_iter()
+                                .filter(|i| i.parent_issue_id.is_none())
+                                .collect();
+                            let Some(target) = tops
+                                .iter()
+                                .find(|i| {
+                                    i.origin
+                                        .as_ref()
+                                        .is_some_and(|o| o.origin_type == "project")
+                                })
+                                .or_else(|| tops.first())
+                            else {
+                                return;
+                            };
+                            const FLAG_HINT_MARKER: &str = "auto_close_project 未开启";
+                            let already = store
+                                .list_comments(target.id)
+                                .map(|cs| cs.iter().any(|c| c.content.contains(FLAG_HINT_MARKER)))
+                                .unwrap_or(true); // 读失败 = 视为已提示（限频优先）
+                            if already {
+                                return;
+                            }
+                            if let Err(ce) = store.add_comment(nemesis_board::models::NewComment {
+                                issue_id: target.id,
+                                author: nemesis_board::Actor::system("board"),
+                                content: format!(
+                                    "ℹ [{FLAG_HINT_MARKER}] 全部实单已完成，项目自动收口未发车——\
+                                     开启 config.json `board.review.auto_close_project` 后下次触发即发车，\
+                                     或 `review.retrigger {{\"project_id\":{project_id}}}` 手动触发。"
+                                ),
+                                parent_id: None,
+                                ctype: nemesis_board::models::CommentType::System,
+                            }) {
+                                tracing::warn!(
+                                    "[Gateway] 项目 {project_id} 收口旗标提示评论落库失败（不影响流程）：{ce}"
+                                );
+                            }
+                        }
                         Err(e) => {
                             tracing::warn!(
                                 "[Gateway] 项目 {project_id} 收口旗标读取失败（fail-closed 转人工）：{e}"
@@ -399,13 +540,13 @@ pub(crate) async fn init_post_agent(
 
             // （看板项目档案）：人工收口（project.update → completed）
             // 触发收口总结；spawn_project_summary 内部自守门（estop/tier/
-            // 目录缺失诚实跳过），生成失败不阻塞收口。master 判定同上
-            //（非 master 节点的 board store 是只读镜像，不跑 LLM 收尾）。
+            // 目录缺失诚实跳过），生成失败不阻塞收口。权威判定同上
+            //（非权威节点的 board store 是只读镜像，不跑 LLM 收尾）。
             if let Err(e) = nemesis_web::handlers::board::set_project_summary_hook(
                 std::sync::Arc::new(move |project_id: i64| {
-                    if !matches!(
+                    if !board_orchestration_authority(
+                        sum_cluster_enabled,
                         sum_cluster.role().as_str(),
-                        "coordinator" | "master" | "manager"
                     ) {
                         return;
                     }
@@ -425,15 +566,16 @@ pub(crate) async fn init_post_agent(
 
             // （机制加固）：评审重触发钩子——WSAPI
             // `review.retrigger` 经此回调 spawn 评审（卡 in_review 单子的
-            // 人工一键重入）。master 判定同父单钩子（非 master 的 board
-            // store 是只读镜像，不跑评审）。
+            // 人工一键重入）。权威判定同父单钩子（非权威的 board
+            // store 是只读镜像，不跑评审；standalone 放行——修复1）。
             let retrig_deps = replay_sweep_deps.clone();
             let retrig_cluster = cluster.clone();
+            let retrig_cluster_enabled = cluster_enabled;
             if let Err(e) = nemesis_web::handlers::board::set_review_retrigger_hook(
                 std::sync::Arc::new(move |issue_id: i64| {
-                    if !matches!(
+                    if !board_orchestration_authority(
+                        retrig_cluster_enabled,
                         retrig_cluster.role().as_str(),
-                        "coordinator" | "master" | "manager"
                     ) {
                         return;
                     }
@@ -451,11 +593,12 @@ pub(crate) async fn init_post_agent(
             // 没有此钩子升级就是死局。
             let proj_retrig_deps = replay_sweep_deps.clone();
             let proj_retrig_cluster = cluster.clone();
+            let proj_retrig_cluster_enabled = cluster_enabled;
             if let Err(e) = nemesis_web::handlers::board::set_project_review_retrigger_hook(
                 std::sync::Arc::new(move |project_id: i64| {
-                    if !matches!(
+                    if !board_orchestration_authority(
+                        proj_retrig_cluster_enabled,
                         proj_retrig_cluster.role().as_str(),
-                        "coordinator" | "master" | "manager"
                     ) {
                         return;
                     }
@@ -484,6 +627,57 @@ pub(crate) async fn init_post_agent(
             // plan recovery 每次启动 skip。改为有界等槽后触发：Step 14b
             // 在毫秒级后到达，正常路径一轮 100ms 轮询即过；adapter 未
             // 启动则 30s 到期按原语义跳过（不阻塞启动）。
+            // ④-d：web→bot 效果面三槽装配（nemesis_web::handlers::board::
+            // effect_seams）。闭包全部无状态——环境全在请求体，agent_loop
+            // 每调用由 web 臂现场解析（防重启陈旧）；槽闭包内即时构
+            // PlanChainEnv 发链，与原 web plan.rs 内联形态逐行为等价。
+            nemesis_web::handlers::board::effect_seams::install_plan_chain_spawn(
+                std::sync::Arc::new(|req| {
+                    let cfg =
+                        nemesis_workflow_core::plan_chain::plan_chain_cfg(req.home.as_deref());
+                    let env = std::sync::Arc::new(crate::board_plan_effect::PlanChainEnv {
+                        store: req.store,
+                        cluster: req.cluster,
+                        agent_loop: req.agent_loop,
+                        issue: req.issue,
+                        actor: req.actor,
+                        home: req.home,
+                        hub: req.hub,
+                    });
+                    crate::board_plan_effect::spawn_plan_chain(env, req.plan_id, 1, cfg);
+                    Ok(())
+                }),
+            );
+            nemesis_web::handlers::board::effect_seams::install_ac_draft_run(std::sync::Arc::new(
+                |agent_loop, user_prompt| {
+                    Box::pin(async move {
+                        // 交互入口（WSAPI 预览臂）无看板项目归属上下文——
+                        // 归因键 None → `_no_session` 安全网（计划钦定例外）。
+                        crate::board_plan_effect::run_ac_draft(
+                            &agent_loop,
+                            &user_prompt,
+                            None,
+                            None,
+                        )
+                        .await
+                    })
+                },
+            ));
+            // ④-g：AutoPlanContext 不再携带 cluster——发链时从 autopilot_
+            // cluster_slot 现场取值（late-fill：cluster_init 晚于本装配也生效）。
+            let ap_cluster_slot = ctx.autopilot_cluster_slot.clone();
+            nemesis_web::handlers::board::effect_seams::install_autoplan_fire(std::sync::Arc::new(
+                move |req| {
+                    Ok(crate::board_plan_effect::fire_autopilot_plan_chain(
+                        &req.store,
+                        req.issue_id,
+                        &req.actor,
+                        req.auto_plan.as_ref(),
+                        ap_cluster_slot.get().cloned(),
+                    ))
+                },
+            ));
+
             let sweep_task_deps = replay_sweep_deps.clone();
             let sweep_cluster = cluster.clone();
             let sweep_home = home.clone();
@@ -512,7 +706,7 @@ pub(crate) async fn init_post_agent(
                 // estop 挂起跳过；worker 镜像不跑）。与评审重放同阶段，槽
                 // 就绪后执行（原「槽已装配（119 set）」注释随装配期 set 移除
                 // 一并失效，此处读到的槽必然已由 adapter start 填充）。
-                let recovered = nemesis_web::handlers::board::recover_interrupted_plans(
+                let recovered = crate::board_plan_effect::recover_interrupted_plans(
                     &sweep_task_deps.store,
                     Some(sweep_cluster),
                     agent_loop,
@@ -723,6 +917,13 @@ pub(crate) async fn init_post_agent(
         let mgr_for_pred = projects_manager.clone();
         agent_adapter.set_skip_predicate(Arc::new(move |msg| mgr_for_pred.bridge_should_skip(msg)));
         projects_manager.start_routing();
+        // 评审同根（2026-12-01 NB-21 三连假 FAIL 根修）：项目归属单的评审
+        // 跑项目 loop（评审员工具根 = 项目目录）——装配器在此注入静态槽
+        //（一次性；plugins_wasm/mail_tool set_tool_sync_hook 同款先例）。
+        // 门随 crate::board_review 模块门（BUG-20261202-019 矩阵
+        // minimal-iot 实录：裸引 E0433）。
+        #[cfg(all(feature = "board", feature = "cluster"))]
+        crate::board_review::set_project_loop_source(projects_manager.clone());
         // ProjectsBridge 接线——projects.* WSAPI 与
         // resolve_session_loop（chat/tools/approval/question/agent/fs 各
         // handler 的归属解析）经此 trait 触达 manager（trait 在
@@ -735,9 +936,10 @@ pub(crate) async fn init_post_agent(
     // --- target="self" 单机本地执行器装配（外循环本地执行面）---
     // 派发 target="self" = 本机 AgentLoop 直驱（dispatch_issue_local →
     // executor.submit 上总线）；submit 同步面只发车，等待/写回/评审在执行
-    // 器内部异步完成（镜像 RPC ACK 后异步回报语义）。Cluster Arc 在场
-    // 只是评审链（BoardReviewDeps）的既有形态要求，不是本地执行的前置
-    // 条件——但装配缺失时 dispatch_issue_local 诚实报「本地执行器未装配」。
+    // 器内部异步完成（镜像 RPC ACK 后异步回报语义）。Cluster Arc 供 R-9
+    // 重估波 sweep 与评审链传输面；署名/记账身份走 NodeIdentity 接缝
+    // （B1.4），编排层不直读 cluster——但装配缺失时 dispatch_issue_local
+    // 诚实报「本地执行器未装配」。
     // None 臂静默（对齐 钩子「无集群不噪音」纪律；角色不符场景上方
     // 已有独立 warn）。
     // cluster_adapter_refs 在上方 take() 进 ClusterServiceAdapter 后恒为
@@ -745,6 +947,28 @@ pub(crate) async fn init_post_agent(
     #[cfg(all(feature = "board", feature = "cluster"))]
     match cluster_arc_ref.clone() {
         Some(cluster_arc) => {
+            // 集群执行面 backend 注册（混源 B1.4 接真：候选池投影 =
+            // 集群在线节点；begin/submit = 任务注册 + 基线前置推送 + wire
+            // 发车，store 随装配注入（submit Err 臂漏斗②收账 / 档案管线
+            // 归属查询）。注册表多槽 upsert，与 local backend 并存）。
+            // BUG-20261202-001：cfg 闸只保证编译期 feature，board_store 是
+            // 运行期 Option——board.db 打开失败（损坏/锁死/权限）时 ctx 降级
+            // 为 None（"board.* disabled"）继续 boot，此处 expect 会把降级态
+            // 打成 panic 拒启。缺席 = 跳过注册 + warn（集群执行面缺席可
+            // 观测），本臂其余装配（交付账本/本地派发执行器）照常。
+            if let Some(cluster_backend_board_store) = ctx.board_store.clone() {
+                nemesis_workflow_core::backend::register_execution_backend(std::sync::Arc::new(
+                    nemesis_web::handlers::board::ClusterExecutionBackend::new_with_store(
+                        cluster_arc.clone(),
+                        cluster_backend_board_store,
+                    ),
+                ));
+                info!("[Gateway] 集群执行面 backend 已装配（候选池=集群在线节点投影）");
+            } else {
+                tracing::warn!(
+                    "[Gateway] board_store 缺席（board.db 损坏降级运行），集群执行面 backend 未装配"
+                );
+            }
             // 交付账本连接（根修：本地执行器 completed 收口
             // 捕获落账 `{task_id}:branch`——publish 查账键）。独立连接（多
             // 连接 WAL 既定形态）；打不开 = 捕获缺席可观测，不炸装配。
@@ -762,24 +986,32 @@ pub(crate) async fn init_post_agent(
                 }
             };
             let executor = crate::local_dispatch::GatewayLocalExecutor::new(
-                bus.clone(),
                 projects_manager.clone(),
                 board_store.clone(),
                 shared_resources.workspace_dir(),
                 home.clone(),
                 board_moderator_loop.clone(),
-                cluster_arc,
+                cluster_arc.clone(),
+                std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(cluster_arc)),
                 shared_resources.estop.clone(),
                 board_estop_parked.clone(),
                 board_selfcheck_registry.clone(),
                 board_playtest_registry.clone(),
                 local_dispatch_task_db,
+                // 专家资源层（双档 B2）：expert:<slug> 接收者雇用三查 +
+                // 提示词/model 配型——与 SpawnTool 同一 store 句柄同源。
+                shared_resources.experts.as_ref().map(|s| s.handle()),
+                // 专家 model 覆盖 provider 重建器（factory 同源构造入口）。
+                std::sync::Arc::new(
+                    crate::agent_factory::shared::ModelProviderReloader::for_home(
+                        home.clone(),
+                        shared_resources.workspace_dir(),
+                    ),
+                ),
                 #[cfg(feature = "security")]
                 Some(ctx.outbound_dlp_slot.clone()),
             );
-            nemesis_web::handlers::board::install_local_dispatch_executor(std::sync::Arc::new(
-                executor,
-            ));
+            crate::local_dispatch::register_gateway_local_executor(std::sync::Arc::new(executor));
             info!("[Gateway] 本地派发执行器已装配（board target=\"self\" 单机执行面可用）");
         }
         None => tracing::debug!(
@@ -800,7 +1032,7 @@ pub(crate) async fn init_post_agent(
             &shared_resources.workspace_dir(),
         )) {
             Ok(db) => {
-                // c：交付账本 bridge 用独立连接（db 本体随 mgr move；
+                // 交付账本 bridge 用独立连接（db 本体随 mgr move；
                 // 多连接 WAL 是既定形态）。：agent loop 管理器同款第三
                 // 连接（store 为权威依据句柄，不持 manager Arc——无引用环）。
                 let deliveries_db = std::sync::Arc::clone(&db);
@@ -1040,7 +1272,7 @@ pub(crate) async fn init_post_agent(
                 let bridge: std::sync::Arc<dyn nemesis_web::handlers::agents::AgentsBridge> =
                     mgr.clone();
                 nemesis_web::handlers::agents::install_agents_bridge(bridge);
-                // c：交付账本 WSAPI 同点接线（deliveries.*
+                // 交付账本 WSAPI 同点接线（deliveries.*
                 // 查询/裁决面；审计插件槽惰性取法同 cluster_init 回闭——
                 // 此刻槽还空着，回调执行时 get() 解析）。
                 #[cfg(feature = "security")]
@@ -1474,7 +1706,7 @@ pub(crate) async fn init_post_agent(
     // （<workspace>/board/handoffs/；模块级 OnceLock，单测不装配零波及）。
     // board 关 = handlers::board 随 nemesis-board 退出编译，注入跳过。
     #[cfg(feature = "board")]
-    if nemesis_web::handlers::board::install_handoff_workspace(home.join("workspace")) {
+    if nemesis_workflow_core::funnel::install_handoff_workspace(home.join("workspace")) {
         info!("[Gateway] Board handoff workspace root installed");
     }
 

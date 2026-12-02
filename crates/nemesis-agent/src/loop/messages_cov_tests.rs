@@ -132,9 +132,8 @@ async fn shell_injection_absent_text_is_byte_identical() {
 #[test]
 fn note_read_without_workspace_root_is_noop() {
     let al = cov_loop(); // 未 set_workspace_root
-    let inst = AgentInstance::new(cov_config());
-    al.note_read_for_instructions(&inst, "src/notes.md");
-    assert!(inst.drain_pending_instructions().is_empty());
+    al.note_read_for_instructions("", "src/notes.md");
+    assert!(al.drain_pending_instructions(None).is_empty());
 }
 
 /// 绝对路径只有根前缀（`C:\`）→ parent()=None → 早退。
@@ -143,9 +142,8 @@ fn note_read_root_only_path_parent_none_is_noop() {
     let dir = tempfile::tempdir().unwrap();
     let al = cov_loop();
     al.set_workspace_root(dir.path().to_path_buf());
-    let inst = AgentInstance::new(cov_config());
-    al.note_read_for_instructions(&inst, std::path::Path::new("C:\\").to_str().unwrap());
-    assert!(inst.drain_pending_instructions().is_empty());
+    al.note_read_for_instructions("", std::path::Path::new("C:\\").to_str().unwrap());
+    assert!(al.drain_pending_instructions(None).is_empty());
 }
 
 /// 普通子目录（无 AGENTS.md/CLAUDE.md）→ 不认领（后续新增仍可被发现）。
@@ -157,13 +155,12 @@ fn note_read_plain_subdir_without_instruction_files_stays_unclaimed() {
 
     let al = cov_loop();
     al.set_workspace_root(dir.path().to_path_buf());
-    let inst = AgentInstance::new(cov_config());
-    al.note_read_for_instructions(&inst, "plain/note.txt");
-    assert!(inst.drain_pending_instructions().is_empty());
+    al.note_read_for_instructions("", "plain/note.txt");
+    assert!(al.drain_pending_instructions(None).is_empty());
 
     // 未认领是持久状态：同一目录重复读也不产生注入。
-    al.note_read_for_instructions(&inst, "plain/note.txt");
-    assert!(inst.drain_pending_instructions().is_empty());
+    al.note_read_for_instructions("", "plain/note.txt");
+    assert!(al.drain_pending_instructions(None).is_empty());
 }
 
 // ---------------------------------------------------------------------------

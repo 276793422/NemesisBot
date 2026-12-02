@@ -196,7 +196,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
     // （estop 句柄创建已上移到 cron 装配前——F-：cron 闭包与评审依赖集
     // / SharedResources 共享同一 Arc。）
     // `#[cfg]` 整段摘除（非 cfg_attr+dead_code）：类型位引用
-    // `crate::board_review:`，feature 关闭时必须整体出编译（
+    // `crate::board_review::`，feature 关闭时必须整体出编译（
     // CI feature-matrix 根修；消费点均挂同闸）。
     #[cfg(all(feature = "board", feature = "cluster"))]
     let board_estop_parked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(
@@ -280,7 +280,6 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
             let self_node_id = cluster.node_id().to_string();
             let sweep_cluster_slot = sweep_cluster_slot.clone();
             let sweep_last = sweep_last.clone();
-            let home_for_rebalance = home.clone();
             // 真机缺陷（双端双平台复现）：本闭包在 std 线程
             // discovery-udp-listen 上触发——该线程无 tokio reactor，闭包内
             // 直接 tokio::spawn 会 panic 并炸死监听线程 → announce 接收全哑
@@ -310,9 +309,6 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                         let store = store_for_hook.clone();
                         let cluster = sweep_cluster_slot.get().unwrap().clone();
                         let node_id = node_id.to_string();
-                        // 外层闭包是 Fn（每次 announce 都调用），async move
-                        // 块须自持 home 副本（PathBuf 非 Copy，不能搬闭包捕获）。
-                        let home_for_rebalance = home_for_rebalance.clone();
                         discovery_rt.spawn(async move {
                             if let Some(store) = store.as_ref() {
                                 let actor = nemesis_board::Actor::system("board");
@@ -327,18 +323,12 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                                 // （goal）重平衡：announce 节点有空闲 slot
                                 // 时，从超载 worker（活跃 = 在途+排队 > cap）偷
                                 // 排队单转派过来——新设备上线即有活接（准入控制
-                                // 留量的承接半环）。board_cfg 每次 announce 现读
-                                // config.json（根此前传 None →
-                                // cap 恒按缺省 1 判定，worker_max_inflight 配置
-                                // 在重平衡面失效；现读同时让热改即时生效）。读
-                                // 失败按无配置处理（cap 回落 1，与旧行为一致）。
-                                let board_flags =
-                                    crate::board_review::load_board_flags(&home_for_rebalance)
-                                        .ok();
+                                // 留量的承接半环）。B1.4 ④：cap 改走 backend
+                                // 容量问询（backend 内部接 config 读数，热改
+                                // 即时生效语义保持）。
                                 let moved = nemesis_web::handlers::board::rebalance_queued_to_worker(
                                     store,
                                     &cluster,
-                                    board_flags.as_ref(),
                                     &node_id,
                                     &actor,
                                 )
@@ -1476,6 +1466,9 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                         home: home_for_sweep.clone(),
                         moderator_loop: sweep_moderator.clone(),
                         cluster: cluster_for_sweep.clone(),
+                        identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(
+                            cluster_for_sweep.clone(),
+                        )),
                         estop: sweep_estop.clone(),
                         estop_parked: sweep_estop_parked.clone(),
                         selfcheck: sweep_selfcheck.clone(),
@@ -1844,6 +1837,9 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                             home: home_for_cb.clone(),
                             moderator_loop: moderator_loop_for_cb.clone(),
                             cluster: cluster_for_cb.clone(),
+                            identity: std::sync::Arc::new(
+                                crate::board_review::ClusterNodeIdentity(cluster_for_cb.clone()),
+                            ),
                             estop: estop_for_cb.clone(),
                             estop_parked: estop_parked_for_cb.clone(),
                             selfcheck: selfcheck_for_cb.clone(),
@@ -1906,6 +1902,9 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                             home: home_for_cb.clone(),
                             moderator_loop: moderator_loop_for_cb.clone(),
                             cluster: cluster_for_cb.clone(),
+                            identity: std::sync::Arc::new(
+                                crate::board_review::ClusterNodeIdentity(cluster_for_cb.clone()),
+                            ),
                             estop: estop_for_cb.clone(),
                             estop_parked: estop_parked_for_cb.clone(),
                             selfcheck: selfcheck_for_cb.clone(),
@@ -1971,6 +1970,9 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                             home: home_for_cb.clone(),
                             moderator_loop: moderator_loop_for_cb.clone(),
                             cluster: cluster_for_cb.clone(),
+                            identity: std::sync::Arc::new(
+                                crate::board_review::ClusterNodeIdentity(cluster_for_cb.clone()),
+                            ),
                             estop: estop_for_cb.clone(),
                             estop_parked: estop_parked_for_cb.clone(),
                             selfcheck: selfcheck_for_cb.clone(),
@@ -2141,6 +2143,11 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                                     home: delivery_home.clone(),
                                     moderator_loop: delivery_moderator.clone(),
                                     cluster: delivery_cluster.clone(),
+                                    identity: std::sync::Arc::new(
+                                        crate::board_review::ClusterNodeIdentity(
+                                            delivery_cluster.clone(),
+                                        ),
+                                    ),
                                     estop: delivery_estop.clone(),
                                     estop_parked: delivery_estop_parked.clone(),
                                     selfcheck: delivery_selfcheck.clone(),

@@ -73,14 +73,10 @@ mod workflow_secure_executor_tests;
 mod shutdown_tests;
 
 pub(crate) use self::agent_build::{AgentWiring, init_agent};
-#[cfg(all(feature = "board", feature = "cluster"))]
-pub(crate) use self::autopilot::fire_board_autopilot;
-#[cfg(all(feature = "board", not(feature = "cluster")))]
+#[cfg(feature = "board")]
 pub(crate) use self::autopilot::fire_board_autopilot;
 #[cfg(all(feature = "board", feature = "cluster"))]
 pub(crate) use self::autopilot::sweep_dispatch_timeouts;
-#[cfg(all(feature = "board", feature = "cluster"))]
-pub(crate) use self::board_dispatch::write_back_board_dispatch;
 #[cfg(all(test, feature = "desktop", feature = "security"))]
 pub(crate) use self::bridges::ApprovalPopupAdapter;
 #[cfg(all(feature = "cluster", feature = "forge"))]
@@ -127,6 +123,8 @@ pub(crate) use self::shutdown::is_shutdown_requested;
 #[cfg(not(target_os = "android"))]
 pub(crate) use self::shutdown::trigger_global_shutdown;
 pub(crate) use self::web_init::{WebWiring, init_web};
+#[cfg(all(feature = "board", feature = "cluster"))]
+pub(crate) use nemesis_web::handlers::board::write_back_board_dispatch;
 
 #[cfg(test)]
 mod tests;

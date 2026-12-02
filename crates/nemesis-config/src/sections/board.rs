@@ -202,6 +202,14 @@ pub struct BoardFlagConfig {
     /// 意图，后果自担）。
     #[serde(default = "default_worker_max_inflight")]
     pub worker_max_inflight: i64,
+    /// 混源候选池开关（混源计划；默认 **false = 现网派发面零变化**）。
+    /// true：自动派发候选池除集群在线节点外，并入注册表非集群 backend 的
+    /// declares()（本机 "self" 伪节点——GatewayLocalExecutor，status 问询
+    /// 不过 = 跳过）。本地单机无需 worker 节点即可承接看板派发（单机全
+    /// 自动流水线）。显式开门纪律：混源池是结构性红利，不静默改变现网
+    /// 派发面（集群部署开闸后 master 本机也进池参与匹配——执行位置变化
+    /// 必须是用户决策）。
+    pub allow_local_dispatch: bool,
     /// 验收 agent 行为配置（全自动流转；`board.review` 段）。
     pub review: BoardReviewConfig,
     /// 自动流转预算保险丝（全自动流转；`board.budget` 段；0 = 该项关闭）。
@@ -232,6 +240,8 @@ pub struct BoardFlagConfig {
     /// 停车转人工时向已配置出站通道推一条停车摘要。三键全默认（关 +
     /// 空目标）= 完全 no-op，现网行为不变。
     pub notify: BoardNotifyConfig,
+    /// 接力确认（`board.relay` 段；看板接力确认机制）。
+    pub relay: BoardRelayConfig,
 }
 
 /// 停车推送配置（`board.notify` 段）。出站走现成 ChannelManager 派发面
@@ -248,6 +258,34 @@ pub struct BoardNotifyConfig {
     pub channel: String,
     /// 出站 chat id（通道各自的会话标识；空 = 不推）。
     pub chat_id: String,
+}
+
+/// 接力确认配置（`board.relay` 段；看板接力确认机制）。
+///
+/// 语义：同因 UNSURE 连续达闸（`board.review.max_unsure_streak`）时，
+/// 不再直接停车转人工，而是派后继节点**接力确认**上游交付——上游做得对
+/// 就确认闭合（relay_confirmed）；小毛病顺手修掉再确认；方向性错误就把
+/// 移交差距清单退回原 worker。无后继（本地档 / 集群无其他在线节点）时原
+/// worker 带前轮基础自继续，连续 `self_relay_max` 轮仍无法定案 → 停车转
+/// 人工。FAIL 路径不受本段影响（维持既有重派/返工链）。
+///
+/// Default（enabled=false）= 现网行为字节不变：UNSURE 达闸照旧停车。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BoardRelayConfig {
+    /// 接力确认总开关（默认 false = 升级零行为变化）。
+    pub enabled: bool,
+    /// 无后继时原 worker 连续自继续轮数上限（默认 2；打满停车转人工）。
+    pub self_relay_max: u32,
+}
+
+impl Default for BoardRelayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            self_relay_max: 2,
+        }
+    }
 }
 
 impl BoardFlagConfig {
@@ -283,6 +321,7 @@ impl Default for BoardFlagConfig {
             dispatch_fallback: DispatchFallbackMode::default(),
             dispatch_fallback_target: None,
             worker_max_inflight: 1,
+            allow_local_dispatch: false,
             review: BoardReviewConfig::default(),
             budget: BoardBudgetConfig::default(),
             archive: BoardArchiveConfig::default(),
@@ -293,6 +332,7 @@ impl Default for BoardFlagConfig {
             attendance: BoardAttendanceConfig::default(),
             worker: BoardWorkerConfig::default(),
             notify: BoardNotifyConfig::default(),
+            relay: BoardRelayConfig::default(),
         }
     }
 }

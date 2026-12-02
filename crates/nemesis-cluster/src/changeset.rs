@@ -16,7 +16,7 @@
 //!   「是否属于活跃 dispatch 轮次」由 master 侧调用方按 dispatch 记录裁决，
 //!   本模块只管 wire 形态 + 完整性核验。
 //! - ** 路径围栏**：清单声明路径在写入/读取两侧都过
-//!   [`super::transfer:safe_relative_path`]（单点校验）。
+//!   [`super::transfer::safe_relative_path`]（单点校验）。
 //! - **完整性**：读取侧逐文件 SHA-256 核验（声明 sha256/size 双对账），
 //!   任何失配 = 诚实 Err——合并绝不吃半套数据。
 

@@ -562,7 +562,9 @@ pub(crate) fn apply_default_chat_mode(
 mod cluster;
 mod main;
 mod project;
-mod shared;
+// pub(crate)：crate 根 local_dispatch（看板本地档执行器）取
+// ModelProviderReloader 构造入口——不是只在本模块内用的私有件。
+pub(crate) mod shared;
 mod spec;
 
 #[cfg(feature = "cluster")]

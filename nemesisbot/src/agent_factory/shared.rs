@@ -51,7 +51,7 @@ pub(super) fn build_route_resolver(cfg: &nemesis_config::Config) -> nemesis_rout
 /// 透传，无需 typed 字段）。本函数只做 config → [`FallbackLevel`] 解析；
 /// 装配语义（自引用跳过/单级构造失败 warn 跳过/FallbackProvider 包装或
 /// 原样返回主 provider）单点在
-/// `nemesis_providers::fallback_provider:assemble_fallback_chain`——运行
+/// `nemesis_providers::fallback_provider::assemble_fallback_chain`——运行
 /// 期热切路径（nemesis-web models handler）同源消费，两条路径不漂移。
 /// `fallback_to` 缺失/全不可用 → 原样返回主 provider（行为与现状字节一致）。
 pub(super) fn wrap_fallback_chain(
@@ -125,6 +125,13 @@ pub(crate) struct ModelProviderReloader {
 }
 
 impl ModelProviderReloader {
+    /// crate 根装配入口（看板本地档执行器 `expert:<slug>` model 覆盖用
+    /// ——字段 pub(super) 不可直构，构造统一走本入口，语义与 spawn 闭包
+    /// 同源：raw config resolve/create/fallback 链）。
+    pub(crate) fn for_home(home: PathBuf, workspace: PathBuf) -> Self {
+        Self { home, workspace }
+    }
+
     /// 读 raw config.json（读/解析失败 = Err，诚实上抛）。
     fn read_raw(&self) -> Result<serde_json::Value, String> {
         let s = nemesis_utils::fsutil::read_config_string(self.home.join("config.json"))

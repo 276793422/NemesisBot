@@ -38,7 +38,7 @@ fn signature_dormant_fallback() -> serde_json::Value {
 
 /// WASM 插件开发包（devkit）的 Release 附件名与落位子目录——CI
 ///（daily-release，仅 linux，平台无关源码包）打包链的固定产物。下载管线
-/// 与 skins 同源（[`crate::handlers:release_fetch`]，SSRF 逐跳闸 + 上限）。
+/// 与 skins 同源（[`crate::handlers::release_fetch`]，SSRF 逐跳闸 + 上限）。
 #[cfg(feature = "plugins-wasm")]
 const DEVKIT_ZIP_NAME: &str = "nightly-wasm-devkit.zip";
 
@@ -95,7 +95,9 @@ impl PluginsHandler {
         let files = tokio::task::spawn_blocking(move || -> Result<usize, String> {
             std::fs::write(&zip_path_sb, &bytes).map_err(|e| format!("写入失败：{e}"))?;
             // 覆盖重下 = 先清旧解包目录（Windows AV/索引器瞬时句柄 → 韧性重试）。
-            if devkit_dir_sb.exists() && !release_fetch::remove_dir_all_resilient(&devkit_dir_sb) {
+            if devkit_dir_sb.exists()
+                && !nemesis_utils::fsutil::remove_dir_all_resilient(&devkit_dir_sb)
+            {
                 return Err(format!(
                     "旧开发包目录清除失败（被占用？）：{}",
                     devkit_dir_sb.display()

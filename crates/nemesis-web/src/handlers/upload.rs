@@ -5,7 +5,7 @@
 //! `/api/internal`）：raw body + `?name=<原始文件名>` → 白名单扩展名 + 25MB
 //! 上限 + magic byte 三道校验 → 落 `{workspace}/uploads/`（路径唯一依据
 //! `nemesis_path::resolve_uploads_dir_in_workspace`）→ 返回 `{id, path,
-//! size}`。写后即落盘（`std::fs:write` 关 fd 即 flush，纪律 4）。
+//! size}`。写后即落盘（`std::fs::write` 关 fd 即 flush，纪律 4）。
 //!
 //! uploads 是 **temp 语义**：[`sweep_uploads_older_than`] 按 mtime 清 7 天
 //! 旧文件（gateway 启动 + 周期，照 task_result_store 惯例）；用户点名路径

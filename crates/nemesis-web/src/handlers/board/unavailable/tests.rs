@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use super::UnavailableState;
-use crate::handlers::board_unavailable::{
+use super::{
     archive_interruption, interruption_path, read_pending_interruptions, unavailable_cfg,
     write_interruption,
 };

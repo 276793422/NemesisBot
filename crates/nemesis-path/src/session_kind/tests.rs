@@ -302,3 +302,47 @@ fn typed_home_resolution() {
     let sanitized = resolve_typed_agent_home_in_workspace(ws, Some("im"), "..\\evil");
     assert!(!sanitized.to_string_lossy().contains("..\\"));
 }
+
+// —— 看板项目会话键（2026-12-01 看板项目会话化改造批次 1）——
+
+#[test]
+fn board_project_session_key_roundtrip() {
+    // 正推：形态钉死 + 分类已映射 Board 族（零改分类器直进树）。
+    assert_eq!(board_project_session_key(1), "board:project:1");
+    assert_eq!(board_project_session_key(42), "board:project:42");
+    let key = board_project_session_key(7);
+    assert_eq!(
+        session_kind(&key).kind,
+        SessionKind::Board,
+        "{key} 归 Board 族"
+    );
+    assert_eq!(seg_of(&key), Some("board"), "{key} 类型段 = board");
+    assert!(
+        placement_type_segment(&key, None).is_some(),
+        "纯 kind 维类型段成立（不依赖 meta.project_id 提升）"
+    );
+    assert_eq!(
+        placement_type_segment(&key, Some("9")),
+        Some("board"),
+        "board 族不被 project 提升越权（提升只对 Chat 族）"
+    );
+    // 反推：roundtrip + 大小写防御 + 非法形态。
+    assert_eq!(board_project_pid_from_key(&key), Some(7));
+    assert_eq!(board_project_pid_from_key("BOARD:PROJECT:7"), Some(7));
+    assert_eq!(board_project_pid_from_key(" board:project:7 "), Some(7));
+    // 非本族键 None。
+    for bad in [
+        "board_dispatch/task-1",
+        "board_dispatch:task-1",
+        "board:chat:1",
+        "agent:main:session:x",
+        "board:project:",
+        "board:project:abc",
+        "board:project:1x",
+        "",
+    ] {
+        assert_eq!(board_project_pid_from_key(bad), None, "{bad}");
+    }
+    // 大负数 / i64 边界也走 roundtrip（pid 恒正，但解析器不设障）。
+    assert_eq!(board_project_pid_from_key("board:project:-3"), Some(-3));
+}
