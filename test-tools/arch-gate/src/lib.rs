@@ -146,6 +146,158 @@ pub fn rules() -> Vec<(&'static str, Rule)> {
                 "nemesis-injector",
             ]),
         ),
+        // ===== R16+（2026-12-02 全量覆盖，BUG-20261202-034）：此前矩阵只
+        // 立 15 条，其余 42 个 nemesis-* 命名 crate（crates/ 下 41 个 +
+        // test-tools 的 build-config，全 workspace 共 57 个）的依赖方向
+        // 完全不受约束（新增 crate 默认逃逸）。以下按当前真实依赖现状立
+        // 白名单（Only/零依赖），白名单制 = 新增依赖必须显式抬规则（与
+        // 门禁设计哲学一致）。已核实的横切追认：voice 实现
+        // channels::base::VoiceTranscriber trait（实现方依赖定义方的正常
+        // 形态）；plugins-wasm 复用 connectors 的 manifest 解析器常量。
+        // ---- 零内部依赖层（现状验证）----
+        ("nemesis-utils", Rule::ZeroInternal),
+        ("nemesis-prompts", Rule::ZeroInternal),
+        ("nemesis-observer", Rule::ZeroInternal),
+        ("nemesis-mail-protocol", Rule::ZeroInternal),
+        ("nemesis-health", Rule::ZeroInternal),
+        ("nemesis-http-pool", Rule::ZeroInternal),
+        ("nemesis-plugin-sdk", Rule::ZeroInternal),
+        ("nemesis-exec-protocol", Rule::ZeroInternal),
+        ("nemesis-routing", Rule::ZeroInternal),
+        ("nemesis-sysint", Rule::Only(&["nemesis-utils"])),
+        ("nemesis-injector", Rule::ZeroInternal),
+        // test-tools 的构建配置器（menuconfig TUI，独立 bin）；nemesis-*
+        // 命名的 workspace 工具 crate 同样入册（零内部依赖现状）。
+        ("nemesis-build-config", Rule::ZeroInternal),
+        // ---- 基础层（types/config/path/data/… 的直接消费方）----
+        ("nemesis-path", Rule::Only(&["nemesis-utils"])),
+        (
+            "nemesis-config",
+            Rule::Only(&["nemesis-types", "nemesis-utils"]),
+        ),
+        ("nemesis-data", Rule::Only(&["nemesis-utils"])),
+        ("nemesis-verify", Rule::Only(&["nemesis-utils"])),
+        ("nemesis-auth", Rule::Only(&["nemesis-utils"])),
+        ("nemesis-logger", Rule::Only(&["nemesis-utils"])),
+        ("nemesis-events", Rule::Only(&["nemesis-utils"])),
+        ("nemesis-goals", Rule::Only(&["nemesis-utils"])),
+        ("nemesis-eval-proxy", Rule::Only(&["nemesis-utils"])),
+        ("nemesis-lsp", Rule::Only(&["nemesis-utils"])),
+        ("nemesis-taskstore", Rule::Only(&["nemesis-types"])),
+        (
+            "nemesis-mcp",
+            Rule::Only(&["nemesis-config", "nemesis-utils"]),
+        ),
+        (
+            "nemesis-browser",
+            Rule::Only(&["nemesis-config", "nemesis-utils"]),
+        ),
+        ("nemesis-plugin", Rule::Only(&["nemesis-http-pool"])),
+        (
+            "nemesis-desktop",
+            Rule::Only(&["nemesis-plugin", "nemesis-utils"]),
+        ),
+        (
+            "nemesis-guest",
+            Rule::Only(&["nemesis-exec-protocol", "nemesis-utils"]),
+        ),
+        (
+            "nemesis-heartbeat",
+            Rule::Only(&["nemesis-path", "nemesis-types"]),
+        ),
+        (
+            "nemesis-state",
+            Rule::Only(&["nemesis-path", "nemesis-types", "nemesis-utils"]),
+        ),
+        (
+            "nemesis-cron",
+            Rule::Only(&["nemesis-taskstore", "nemesis-types", "nemesis-utils"]),
+        ),
+        (
+            "nemesis-devices",
+            Rule::Only(&["nemesis-types", "nemesis-utils"]),
+        ),
+        (
+            "nemesis-loop",
+            Rule::Only(&["nemesis-types", "nemesis-utils"]),
+        ),
+        (
+            "nemesis-migrate",
+            Rule::Only(&["nemesis-types", "nemesis-utils"]),
+        ),
+        (
+            "nemesis-services",
+            Rule::Only(&["nemesis-types", "nemesis-utils"]),
+        ),
+        (
+            "nemesis-memory",
+            Rule::Only(&[
+                "nemesis-config",
+                "nemesis-plugin",
+                "nemesis-types",
+                "nemesis-utils",
+            ]),
+        ),
+        (
+            "nemesis-skills",
+            Rule::Only(&[
+                "nemesis-config",
+                "nemesis-path",
+                "nemesis-security",
+                "nemesis-types",
+                "nemesis-utils",
+            ]),
+        ),
+        // ---- 功能层（引擎/产品子系统的多层组合）----
+        (
+            "nemesis-tools",
+            Rule::Only(&[
+                "nemesis-path",
+                "nemesis-prompts",
+                "nemesis-skills",
+                "nemesis-types",
+                "nemesis-utils",
+            ]),
+        ),
+        (
+            "nemesis-workflow-core",
+            Rule::Only(&[
+                "nemesis-board",
+                "nemesis-config",
+                "nemesis-prompts",
+                "nemesis-taskstore",
+                "nemesis-utils",
+            ]),
+        ),
+        (
+            "nemesis-workflow",
+            Rule::Only(&[
+                "nemesis-config",
+                "nemesis-data",
+                "nemesis-prompts",
+                "nemesis-providers",
+                "nemesis-sandbox",
+                "nemesis-security",
+                "nemesis-taskstore",
+                "nemesis-tools",
+                "nemesis-utils",
+            ]),
+        ),
+        (
+            "nemesis-plugins-wasm",
+            Rule::Only(&[
+                "nemesis-config",
+                "nemesis-connectors",
+                "nemesis-path",
+                "nemesis-security",
+                "nemesis-types",
+                "nemesis-utils",
+            ]),
+        ),
+        (
+            "nemesis-voice",
+            Rule::Only(&["nemesis-channels", "nemesis-utils"]),
+        ),
     ]
 }
 
@@ -214,8 +366,9 @@ pub fn workspace_members(root: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// 规则评审：返回 (crate, 规则名, 违规明细) 列表；空 = 全绿。
-pub fn evaluate(root: &Path) -> Vec<String> {
+/// 解析 workspace 成员 → (package.name → crate 目录) 映射。evaluate 与
+/// 覆盖完整性检查共用（单一真相源，BUG-20261202-034）。
+fn crate_dirs(root: &Path) -> BTreeMap<String, PathBuf> {
     let members = workspace_members(root);
     // member 路径 → crate 目录（成员路径即相对 root 的目录）。
     let mut dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
@@ -237,6 +390,25 @@ pub fn evaluate(root: &Path) -> Vec<String> {
             }
         }
     }
+    dirs
+}
+
+/// 门禁覆盖完整性（BUG-20261202-034）：返回 rules() 未覆盖的 workspace
+/// 内部 crate（`nemesis-*` 前缀）。空 = 全覆盖。新增 crate 默认逃逸矩阵
+/// 的守卫失明缺口由此闭死——新 crate 落地时本清单非空，测试红出提醒立规。
+/// 非 nemesis-* 成员（nemesisbot 装配根、test-tools/* 测试工具）天然不在
+/// 约束范围（依赖产品 crate 是其本职）。
+pub fn uncovered_internal_crates(root: &Path) -> Vec<String> {
+    let dirs = crate_dirs(root);
+    let covered: std::collections::HashSet<&str> = rules().iter().map(|(n, _)| *n).collect();
+    dirs.into_keys()
+        .filter(|k| k.starts_with("nemesis-") && !covered.contains(k.as_str()))
+        .collect()
+}
+
+/// 规则评审：返回 (crate, 规则名, 违规明细) 列表；空 = 全绿。
+pub fn evaluate(root: &Path) -> Vec<String> {
+    let dirs = crate_dirs(root);
 
     let mut violations = Vec::new();
     for (crate_name, rule) in rules() {
