@@ -776,3 +776,39 @@ async fn test_failed_send_does_not_touch_last_active() {
         "失败投递不得刷新 last_active（否则死会话被出站流量喂成永生）"
     );
 }
+
+// ========== 停机令牌 + 队列关闭（gateway 关停 tokio timer 噪音修复） ==========
+
+#[test]
+fn test_shutdown_cancels_token_and_closes_queues() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mgr = SessionManager::with_default_timeout();
+    let session = mgr.create_session();
+
+    // 挂一个无 writer 的测试队列（from_channels），管理侧 close 可观测。
+    let (hi_tx, _hi_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    let (lo_tx, _lo_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+    let queue = std::sync::Arc::new(SendQueue::from_channels(
+        hi_tx,
+        lo_tx,
+        done_rx,
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    ));
+    mgr.set_send_queue(&session.id, queue.clone());
+    assert!(!queue.close_requested(), "初始态不得已请求关闭");
+
+    assert!(!mgr.shutdown_token().is_cancelled());
+    rt.block_on(mgr.shutdown());
+
+    assert!(
+        queue.close_requested(),
+        "shutdown 必须逐条 close 活跃发送队列（writer 发 Close 帧退出）"
+    );
+    assert!(
+        mgr.shutdown_token().is_cancelled(),
+        "shutdown 必须取消停机令牌（唤醒全部 WS 读循环）"
+    );
+    assert_eq!(mgr.active_count(), 0);
+    drop(done_tx);
+}

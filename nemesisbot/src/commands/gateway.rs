@@ -563,6 +563,7 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
     let health_server = services_wiring.health_server;
     let svc_mgr = services_wiring.svc_mgr;
     let web_handle = services_wiring.web_handle;
+    let web_session_manager = services_wiring.web_session_manager;
     let real_port = services_wiring.real_port;
     let internal_cmd_rx = services_wiring.internal_cmd_rx;
 
@@ -605,6 +606,7 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
         skills_install_gate: skills_gate_slot,
         plugin_install_gate: plugin_gate_slot,
         enabled_channels: web_wiring.enabled_channels.clone(),
+        web_session_manager: Some(web_session_manager),
     };
     run_runtime(
         &ctx,

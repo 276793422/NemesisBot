@@ -613,6 +613,7 @@ pub async fn handle_websocket(socket: WebSocket, state: Arc<crate::api_handlers:
 
     // Message read loop
     let mut ping_interval = tokio::time::interval(Duration::from_secs(ws_ping_interval_secs()));
+    let ws_shutdown = state.session_manager_ref().shutdown_token();
 
     // BUG-20261128-015：客户端主动 Close 路径需要等 writer 完成 Close 帧写
     // 出后 handle_websocket 才能返回——回调提前返回会让 axum/hyper 丢
@@ -620,7 +621,23 @@ pub async fn handle_websocket(socket: WebSocket, state: Arc<crate::api_handlers:
     let mut handshake_reply_pending = false;
 
     loop {
+        if ws_shutdown.is_cancelled() {
+            tracing::debug!(
+                session_id = %session_id,
+                "[WebSocket] Closing connection on server shutdown"
+            );
+            send_queue.close();
+            break;
+        }
         tokio::select! {
+            _ = ws_shutdown.cancelled() => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    "[WebSocket] Closing connection on server shutdown"
+                );
+                send_queue.close();
+                break;
+            }
             msg = stream.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {

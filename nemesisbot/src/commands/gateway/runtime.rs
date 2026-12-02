@@ -183,6 +183,9 @@ pub(crate) struct RuntimeHandoff {
     /// 合成通道名（flow-engine 等）的审批卡落 Dashboard 而非静默丢弃
     /// （2026-11-02 publish 审批卡不可见根修）。
     pub enabled_channels: Vec<String>,
+    /// WebSocket 会话管理器（Step 24 在 turn drain 后收口：关闭全部活跃 WS
+    /// `ping_interval` 与 `send_queues` 并终止后台 cleanup 线程；测试桩传 None）。
+    pub web_session_manager: Option<Arc<nemesis_web::session::SessionManager>>,
 }
 
 /// 通道管理器停机槽（BUG-20261128-033）：Step 24 teardown 的同步通道停机臂
@@ -244,6 +247,7 @@ pub(crate) async fn run_runtime(
     let health_server = runtime_handoff.health_server;
     #[cfg(feature = "cluster")]
     let mut cluster_adapter = runtime_handoff.cluster_adapter;
+    let web_session_manager = runtime_handoff.web_session_manager;
 
     // 太微（taiwei，静态直链子系统）：runtime 相位起点 = exit 事件的
     // duration 计时原点。
@@ -2175,9 +2179,15 @@ pub(crate) async fn run_runtime(
         );
     }
 
-    // 给 axum with_graceful_shutdown 有界排空窗口（svc_mgr.shutdown 已广播停机信号）：
-    // 无长连接时立即返回；若仍有常驻 WS/SSE 客户端未断，超时后兜底 abort 并回收
-    // JoinHandle（ServerBackgroundGuard::drop 同步清理状态循环与运行标志）。
+    // WebSocket 会话与 WebServer 任务优雅收口（2026-09-06_gateway-shutdown-tokio-timer-panic-noise）：
+    // 先于 runtime 退出显式调用 `SessionManager::shutdown()`，取消全部活跃 WS 读循环的
+    // `ping_interval` 定时器、关闭发送队列并终止 cleanup 线程（WS 客户端即时断连，
+    // axum graceful 排空不再被常驻连接挂住）；随后给 `with_graceful_shutdown` 有界
+    // 排空窗口（通常毫秒级退出；仍有常驻 WS/SSE 客户端未断时超时兜底 abort 并回收
+    // JoinHandle——ServerBackgroundGuard::drop 同步清理状态循环与运行标志）。
+    if let Some(ref sm) = web_session_manager {
+        sm.shutdown().await;
+    }
     if tokio::time::timeout(std::time::Duration::from_secs(2), &mut web_handle)
         .await
         .is_err()

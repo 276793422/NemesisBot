@@ -66,6 +66,9 @@ pub(crate) struct ServicesWiring {
     pub health_server: Arc<nemesis_health::server::HealthServer>,
     pub svc_mgr: Arc<nemesis_services::ServiceManager>,
     pub web_handle: tokio::task::JoinHandle<()>,
+    /// WS 会话管理器句柄：Step 24 在 turn drain 结束后显式调用 `shutdown().await`，
+    /// 取消全部活跃 WS `ping_interval`、关闭 `send_queues` 并终止后台 cleanup 线程。
+    pub web_session_manager: Arc<nemesis_web::session::SessionManager>,
     pub real_port: i64,
     pub internal_cmd_rx: tokio::sync::mpsc::Receiver<nemesis_web::internal::InternalCommand>,
 }
@@ -744,6 +747,8 @@ pub(crate) async fn init_services(
         nemesis_web::handlers::voice::init_engines_from_config(&home.join("workspace")).await;
     }
 
+    let web_session_manager = web_server.session_manager().clone();
+
     let web_handle = tokio::spawn(async move {
         if let Err(e) = web_server
             .start_with_shutdown(web_shutdown_rx, Some(bound_tx))
@@ -1083,6 +1088,7 @@ pub(crate) async fn init_services(
         health_server,
         svc_mgr,
         web_handle,
+        web_session_manager,
         real_port,
         internal_cmd_rx,
     })

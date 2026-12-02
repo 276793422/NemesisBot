@@ -6421,6 +6421,7 @@ async fn run_runtime_pipeline(
         skills_install_gate: None,
         plugin_install_gate: None,
         enabled_channels: Vec::new(),
+        web_session_manager: None,
     };
 
     run_runtime(

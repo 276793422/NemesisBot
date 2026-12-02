@@ -231,16 +231,18 @@ public class GatewayService extends Service {
             if (!isRunning.get()) {
                 // S12：服务被系统杀后重建时内存句柄已丢，可能存在独立存活的孤儿 gateway。
                 // 在后台线程按 .gateway.lock 清理，避免阻塞主线程（ANR）。
+                // 不再提前 return：同样执行下方 stopForeground(true)/stopSelf()，
+                // 避免前台服务通知残留为空壳。
                 cleanupOrphanGatewayAsync();
-                return;
+            } else {
+                broadcastLog("Stopping nemesisbot...");
+                if (gatewayProcess != null) {
+                    gatewayProcess.destroyForcibly();
+                    gatewayProcess = null;
+                }
+                isRunning.set(false);
+                broadcastStatus(STATUS_STOPPED);
             }
-            broadcastLog("Stopping nemesisbot...");
-            if (gatewayProcess != null) {
-                gatewayProcess.destroyForcibly();
-                gatewayProcess = null;
-            }
-            isRunning.set(false);
-            broadcastStatus(STATUS_STOPPED);
         }
         stopForeground(true);
         stopSelf();

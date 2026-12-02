@@ -13,10 +13,21 @@
 
 /// Constant-time(ish) token comparison: `true` iff `token == expected`.
 ///
-/// - `expected` 为空 → `true`（调用方语义：「未配置 token = 不设闸」）；
-///   需要强制非空的调用方自行前置 `!expected.is_empty()` 闸。
+/// - `expected` 为空 → `true`（历史调用方语义：「未配置 token = 不设闸」）；
 /// - 长度不等 → `false`（长度本身可从流量观测，非秘密）。
 /// - 长度相等 → 逐字节 XOR 折叠，比较次数与内容无关。
+///
+/// # 鉴权纪律（F9 约定，调用方必读）
+///
+/// **`expected` 为空时本函数恒返回 `true`**。该语义仅服务于明确允许
+/// 「引导态/无 token 放行」的既有入口（如 WebServer `auth_token` 引导态）。
+/// **所有 fail-closed 鉴权闸在调用本函数之前必须自行前置 `!expected.is_empty()`
+/// 守卫**（或若参数顺序因查表等原因反置，须前置 `!token.is_empty()`，如
+/// `nemesis-web/src/proxy_keys.rs`），严禁把未经空检查的外部/可配置密钥直接
+/// 传入 `expected` 槽。
+///
+/// 先例：`nemesis-channels/src/webhook_inbound.rs::validate_api_key`、
+/// `nemesis-events/src/manager.rs`（`!t.is_empty() && verify_token(token, t)`）。
 pub fn verify_token(token: &str, expected: &str) -> bool {
     if expected.is_empty() {
         return true;

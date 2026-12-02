@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 /// Event type constants.
 pub const EVENT_LOG: &str = "log";
@@ -58,6 +59,10 @@ pub struct EventHub {
     next_seq: AtomicU64,
     /// 最近 REPLAY_BUFFER_CAP 条事件（seq 升序）——断线补拉唯一数据源。
     replay_buf: parking_lot::RwLock<VecDeque<Arc<Event>>>,
+    /// 实例级停机取消令牌：WebServer 停机时触发，通知全部 SSE 长连接
+    /// （`/api/events`、`/api/chat/stream`、`/v1/chat/completions`）及状态发布/
+    /// 事件泵任务立即结束，不再重新 park 到 tokio timer。
+    shutdown: CancellationToken,
 }
 
 impl EventHub {
@@ -68,7 +73,23 @@ impl EventHub {
             subscriber_count: Arc::new(AtomicUsize::new(0)),
             next_seq: AtomicU64::new(0),
             replay_buf: parking_lot::RwLock::new(VecDeque::new()),
+            shutdown: CancellationToken::new(),
         }
+    }
+
+    /// 触发停机取消信号（幂等）：唤醒所有监听该 EventHub 的 SSE 流与后台任务。
+    pub fn signal_shutdown(&self) {
+        self.shutdown.cancel();
+    }
+
+    /// 获取与本 EventHub 绑定的停机取消令牌。
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
+    /// 是否已收到停机信号。
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown.is_cancelled()
     }
 
     /// Subscribe to events. Returns a receiver.

@@ -858,7 +858,7 @@ async fn test_start_with_shutdown_resets_running_and_releases_listener() {
     drop(stream);
 
     let _ = tx.send(());
-    let _ = tokio::time::timeout(Duration::from_secs(5), handle)
+    tokio::time::timeout(Duration::from_secs(5), handle)
         .await
         .expect("graceful shutdown timeout")
         .expect("task join")

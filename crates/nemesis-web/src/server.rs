@@ -1513,7 +1513,7 @@ impl WebServer {
         // webhook handler（限流/审计）提取 ConnectInfo<SocketAddr>，裸 Router
         // 形态下该扩展不存在，POST/GET /api/workflow/webhook/:name 必 500，
         // webhook 功能整体不可用。
-        axum::serve(
+        let serve_res = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
@@ -1521,7 +1521,15 @@ impl WebServer {
         .map_err(|e| {
             tracing::error!("[WebServer] Server error: {}", e);
             format!("server error: {}", e)
-        })?;
+        });
+
+        // serve 退出（正常/出错）：唤醒长寿命连接面任务（SSE/WS/relay 泵），
+        // running 与状态循环/事件泵由 _bg_guard Drop 对称收口。
+        self.event_hub.signal_shutdown();
+        if let Some(ref relay) = self.relay {
+            relay.shutdown();
+        }
+        serve_res?;
         Ok(actual_addr)
     }
 
@@ -1578,21 +1586,65 @@ impl WebServer {
 
         tracing::info!("[WebServer] Listening on {}", actual_addr);
 
-        // 缺陷 12 修复（2026-09-23）：同 start()——with_connect_info 挂载，
-        // 否则 webhook handler 的 ConnectInfo 提取必 500。
-        // 停机收口（2026-12-03）：走 axum 原生 with_graceful_shutdown，停机信号
-        // 到达后停止接受新连接并让在飞 HTTP 请求自然写完再退；退出或被 abort 时
-        // _bg_guard 对称置 running=false 并终止状态发布循环与事件泵。
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = shutdown_rx.recv().await;
-            tracing::info!("[WebServer] Shutdown signal received");
-        })
-        .await
-        .map_err(|e| format!("server error: {}", e))?;
+        // 停机治理（2026-09-06_gateway-shutdown-tokio-timer-panic-noise）：
+        // 此前 `tokio::select!` 裸 drop `axum::serve(...)` 既未通知 hyper 停收连接，
+        // 又未取消 SSE/KeepAlive/状态发布定时器/事件泵/relay 维护循环，导致关停尾声
+        // 残留带 tokio timer 的脱管任务在 runtime 销毁期撞 timer panic。
+        // 改走 `with_graceful_shutdown` + `EventHub::signal_shutdown` + `RelayServer::shutdown`
+        // + 有界排空窗（2s，避免 Step 24 drain 窗口内仍保活的 Dashboard WS 或慢客户端
+        // 阻塞停机）；running 与状态循环/事件泵由 _bg_guard Drop 对称收口。
+        let running_on_shutdown = self.running.clone();
+        let event_hub_on_shutdown = self.event_hub.clone();
+        let relay_on_shutdown = self.relay.clone();
+        let (grace_tx, grace_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let serve_fut = std::future::IntoFuture::into_future(
+            axum::serve(
+                listener,
+                // 缺陷 12 修复（2026-09-23）：同 start()——with_connect_info 挂载，
+                // 否则 webhook handler 的 ConnectInfo 提取必 500。
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.recv().await;
+                tracing::info!("[WebServer] Shutdown signal received");
+                running_on_shutdown.store(false, std::sync::atomic::Ordering::SeqCst);
+                event_hub_on_shutdown.signal_shutdown();
+                if let Some(ref relay) = relay_on_shutdown {
+                    relay.shutdown();
+                }
+                let _ = grace_tx.send(());
+            }),
+        );
+
+        tokio::pin!(serve_fut);
+
+        let serve_res = tokio::select! {
+            result = &mut serve_fut => Some(result),
+            _ = grace_rx => {
+                match tokio::time::timeout(Duration::from_secs(2), &mut serve_fut).await {
+                    Ok(result) => Some(result),
+                    Err(_) => {
+                        tracing::debug!(
+                            "[WebServer] Graceful drain timed out after 2s; finishing server task"
+                        );
+                        None
+                    }
+                }
+            }
+        };
+
+        // serve 退出（graceful 完成 / 2s drain 超时 / listener 出错）：幂等补发
+        // 停机信号唤醒残留连接面任务；running 与状态循环/事件泵由 _bg_guard
+        // Drop 对称收口。
+        self.event_hub.signal_shutdown();
+        if let Some(ref relay) = self.relay {
+            relay.shutdown();
+        }
+
+        if let Some(result) = serve_res {
+            result.map_err(|e| format!("server error: {}", e))?;
+        }
         Ok(())
     }
 
@@ -1601,6 +1653,10 @@ impl WebServer {
         tracing::info!("[WebServer] Stopping web server");
         self.running
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.event_hub.signal_shutdown();
+        if let Some(ref relay) = self.relay {
+            relay.shutdown();
+        }
     }
 }
 
@@ -1982,10 +2038,15 @@ pub async fn handle_events_stream(
         .to_string()
     });
     let _running = state.running.clone();
+    let shutdown_token = state.event_hub.shutdown_token();
 
     let stream = async_stream::stream! {
         // 守卫移入生成器状态机：drop 即归还订阅计数（BUG-20261025-14）。
         let _subscription_guard = subscription_guard;
+        if shutdown_token.is_cancelled() {
+            tracing::debug!("[WebServer] SSE stream skipped (server shutting down)");
+            return;
+        }
         tracing::debug!("[WebServer] SSE stream started");
         // Send initial heartbeat
         let heartbeat_data = serde_json::json!({"ts": chrono::Local::now().to_rfc3339()});
@@ -2008,7 +2069,19 @@ pub async fn handle_events_stream(
 
         // Stream events from the event hub
         loop {
-            match receiver.recv().await {
+            if shutdown_token.is_cancelled() {
+                tracing::debug!("[WebServer] SSE stream closing on server shutdown");
+                break;
+            }
+            let recv_res = tokio::select! {
+                biased;
+                _ = shutdown_token.cancelled() => {
+                    tracing::debug!("[WebServer] SSE stream closing on server shutdown");
+                    break;
+                }
+                res = receiver.recv() => res,
+            };
+            match recv_res {
                 Ok(event) => {
                     // L10：ephemeral 事件（seq==0，publish_ephemeral）——无 id、
                     // 不推进 last_sent 游标、不参与重放去重；只投递在线订阅者
@@ -2534,8 +2607,21 @@ pub async fn pump_agent_events(
     session_manager: Arc<SessionManager>,
     event_hub: Arc<EventHub>,
 ) {
+    let shutdown_token = event_hub.shutdown_token();
     loop {
-        match rx.recv().await {
+        if shutdown_token.is_cancelled() {
+            tracing::debug!("[AgentEventPump] stopping on server shutdown");
+            break;
+        }
+        let recv_res = tokio::select! {
+            biased;
+            _ = shutdown_token.cancelled() => {
+                tracing::debug!("[AgentEventPump] stopping on server shutdown");
+                break;
+            }
+            res = rx.recv() => res,
+        };
+        match recv_res {
             Ok(event) => {
                 let mut data = match serde_json::to_value(&event) {
                     Ok(v) => v,
@@ -3000,7 +3086,8 @@ impl Drop for ServerBackgroundGuard {
 
 /// Start a background task that periodically publishes status events via SSE.
 ///
-/// The loop terminates when the `running` flag is set to `false`.
+/// The loop terminates immediately when `event_hub` receives a shutdown signal
+/// or when the `running` flag is set to `false`.
 pub fn start_publish_status_loop(
     event_hub: Arc<EventHub>,
     session_count: Arc<AtomicUsize>,
@@ -3009,11 +3096,27 @@ pub fn start_publish_status_loop(
     running: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let shutdown_token = event_hub.shutdown_token();
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         loop {
-            interval.tick().await;
+            if shutdown_token.is_cancelled() || !running.load(std::sync::atomic::Ordering::SeqCst) {
+                tracing::debug!(
+                    "[WebServer] Status publish loop stopping (server no longer running)"
+                );
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown_token.cancelled() => {
+                    tracing::debug!(
+                        "[WebServer] Status publish loop stopping on shutdown signal"
+                    );
+                    break;
+                }
+                _ = interval.tick() => {}
+            }
 
-            if !running.load(std::sync::atomic::Ordering::SeqCst) {
+            if shutdown_token.is_cancelled() || !running.load(std::sync::atomic::Ordering::SeqCst) {
                 tracing::debug!(
                     "[WebServer] Status publish loop stopping (server no longer running)"
                 );
