@@ -3266,9 +3266,17 @@ mod gated {
              （BUG-20261129-017）"
         );
         drop(guard);
+        // 复跑实证（2026-12-02，本地并行 cargo test 首轮 4153+1 假红）：
+        // 断言不可要求锁「瞬时」空闲——13 个锚写者（skins 7 + 本模块 6）
+        // 阻塞排队，guard 释放瞬间会被排队中的合法持有者抢先。回归意图
+        // （guard 必须释放、防泄漏）的等价形态 = 有界窗口内可获得：
+        // 泄漏 = try_lock_for 超时红（确定性）；并发合法持有 = 排队后
+        // 即得绿。断言 1 不受影响（guard::new 阻塞抢锁，持有期判定确定）。
         assert!(
-            crate::skins::tests::ANCHOR_ENV_LOCK.try_lock().is_some(),
-            "guard 释放后统一锚锁必须可用"
+            crate::skins::tests::ANCHOR_ENV_LOCK
+                .try_lock_for(std::time::Duration::from_secs(5))
+                .is_some(),
+            "guard 释放后统一锚锁必须可获得（有界等待）——超时即泄漏红"
         );
     }
 }
