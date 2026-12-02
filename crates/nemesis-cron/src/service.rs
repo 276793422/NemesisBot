@@ -216,6 +216,11 @@ pub struct CronService {
     /// 窗口， 红证）。
     #[cfg(test)]
     persist_delay_ms: std::sync::atomic::AtomicU64,
+    /// 测试钩子（仅 test 构建）：停顿钩子消费后置位不清零（事实锁存）——
+    /// 回归测试事件驱动等待并发方进窗，替代盲 sleep 时钟假设
+    /// （BUG-20261202-036 横扫同族）。
+    #[cfg(test)]
+    persist_delay_entered: std::sync::atomic::AtomicBool,
     /// 测试钩子（仅 test 构建）：add_job_ext 死排程闸通过后、内部注册前
     /// 一次性停顿毫秒数——制造闸-写双时钟读窗口（BUG-20261114-056 红证）。
     #[cfg(test)]
@@ -337,6 +342,8 @@ impl CronService {
             persist_fail_next: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             persist_delay_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            persist_delay_entered: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             add_gate_delay_ms: std::sync::atomic::AtomicU64::new(0),
         };
@@ -1495,6 +1502,7 @@ impl CronService {
             use std::sync::atomic::Ordering;
             let d = self.persist_delay_ms.swap(0, Ordering::SeqCst);
             if d > 0 {
+                self.persist_delay_entered.store(true, Ordering::SeqCst);
                 std::thread::sleep(std::time::Duration::from_millis(d));
             }
             if self.persist_fail_next.swap(false, Ordering::SeqCst) {

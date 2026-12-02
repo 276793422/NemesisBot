@@ -48,6 +48,11 @@ pub struct WorkspaceStateManager {
     /// 保存消费后归零），确定性复现并发保存交错（release 构建不存在）。
     #[cfg(test)]
     save_delay_ms: std::sync::atomic::AtomicU64,
+    /// 测试钩子（仅 test 构建）：停顿钩子消费后置位不清零（事实锁存）——
+    /// 回归测试事件驱动等待并发方进窗，替代盲 sleep 时钟假设
+    /// （BUG-20261202-036）。
+    #[cfg(test)]
+    save_delay_entered: std::sync::atomic::AtomicBool,
 }
 
 impl WorkspaceStateManager {
@@ -74,6 +79,8 @@ impl WorkspaceStateManager {
             state_file,
             #[cfg(test)]
             save_delay_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            save_delay_entered: std::sync::atomic::AtomicBool::new(false),
         });
 
         // Try to load from new location first
@@ -192,6 +199,8 @@ impl WorkspaceStateManager {
                 .save_delay_ms
                 .swap(0, std::sync::atomic::Ordering::SeqCst);
             if d > 0 {
+                self.save_delay_entered
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 std::thread::sleep(std::time::Duration::from_millis(d));
             }
         }
@@ -214,6 +223,22 @@ impl WorkspaceStateManager {
     fn test_arm_save_delay_ms(&self, ms: u64) {
         self.save_delay_ms
             .store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 事件驱动等待并发保存方真实进入停顿窗口（消费标志置位），上限 5s
+    /// （测试钩子，仅 test 构建；BUG-20261202-036）。
+    #[cfg(test)]
+    fn wait_save_delay_entered(&self) -> bool {
+        for _ in 0..5000 {
+            if self
+                .save_delay_entered
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        false
     }
 
     /// Load state from disk.

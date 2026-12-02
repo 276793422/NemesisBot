@@ -16,6 +16,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+/// 事件驱动等待 t1 真实进入持锁停顿窗口（消费标志置位），上限 5s
+/// （BUG-20261202-036：盲 sleep 时钟假设在慢调度下断言翻转）。
+fn wait_persist_delay_entered(svc: &CronService) -> bool {
+    for _ in 0..5000 {
+        if svc.persist_delay_entered.load(Ordering::SeqCst) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    false
+}
+
 fn every_schedule(ms: i64) -> CronSchedule {
     CronSchedule {
         kind: "every".to_string(),
@@ -985,9 +997,9 @@ fn test_w1b_mutator_save_window_cannot_clobber_concurrent_ok_effect() {
     // 缝隙插队 Ok）；修复后 在 的持锁 save 停顿窗口内发起也必须等
     // 临界区（含回滚）完成，其 Ok 干净落在回滚后的状态上，clobber 结
     // 构性不可达。
-    // 时序：两旗标在 启动前全部武装—— 的 save 先消费 delay（持锁停
-    // 顿 1000ms）再消费 fail（Err+回滚）；主线程 200ms 后发起 （此刻正
-    // 值 持锁停顿， 排队）； 走完临界区后 才 mutate+save（旗标
+    // 事件驱动等 真实进入持锁 save 停顿窗口（此刻 排队等 store 锁）；
+    // 盲 sleep 时钟假设在慢调度下让 先消费旗标 → 断言翻转假红
+    // （BUG-20261202-036）。 走完临界区后 才 mutate+save（旗标
     // 已被消费光）→ Ok。旗标若移到 之后：主线程自身会阻塞在 的锁
     // 竞争上，永远无法在 save 期间 arm——那正是修复后的世界。
     svc.persist_delay_ms.store(1000, Ordering::SeqCst);
@@ -1003,10 +1015,10 @@ fn test_w1b_mutator_save_window_cannot_clobber_concurrent_ok_effect() {
         )
     });
 
-    // 给 足够时间完成 mutate 并进入持锁 save 停顿窗口（200ms vs 窗口
-    // 1000ms：数量级余量；post-fix 形态下 会阻塞在 store 锁上直到
-    // 临界区结束）。
-    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        wait_persist_delay_entered(&svc),
+        "T1 必须在超时内进入持锁 save 停顿窗口"
+    );
 
     // patch（修复后形态：阻塞排队到 完整临界区之后才执行）。
     let patched = svc.patch_job(
@@ -1026,6 +1038,64 @@ fn test_w1b_mutator_save_window_cannot_clobber_concurrent_ok_effect() {
     assert_eq!(
         after.name, "t2-name",
         "BUG-20261103-331: T2 已 Ok 的 patch 不得被 T1 失败落盘的回滚抹掉"
+    );
+    assert_eq!(
+        after.schedule.kind, "every",
+        "T1 失败的 update 不得生效（回滚语义）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261202-036 回归锁：慢启动线程下测试仍确定性
+// ---------------------------------------------------------------------------
+
+/// 模拟慢调度：t1 从 spawn 到拿锁延迟 300ms（超旧形态盲 sleep(200ms) 等待
+/// 窗口）——修复前 patch 先消费 delay/fail 旗标（patched=Err、t1=Ok），
+/// 断言翻转假红；修复后事件驱动等待 t1 真实进窗，结果确定性不变。
+#[test]
+fn test_w1b_mutator_save_window_slow_t1_thread_still_deterministic() {
+    let (_dir, path) = tmp_store_path("cron.json");
+    let svc = Arc::new(CronService::new(&path));
+    let job = svc
+        .add_job("j", every_schedule(60000), "m", false, None, None)
+        .unwrap();
+
+    svc.persist_delay_ms.store(200, Ordering::SeqCst);
+    svc.persist_fail_next.store(true, Ordering::SeqCst);
+
+    let svc1 = Arc::clone(&svc);
+    let job_id = job.id.clone();
+    let t1 = std::thread::spawn(move || {
+        // 模拟慢调度（线程 spawn 到拿锁的延迟 > 旧盲 sleep 窗口）。
+        std::thread::sleep(Duration::from_millis(300));
+        svc1.update_job(
+            &job_id,
+            Some("t1-rename"),
+            Some(cron_schedule("*/5 * * * *")),
+        )
+    });
+
+    assert!(
+        wait_persist_delay_entered(&svc),
+        "T1 必须在超时内进入持锁 save 停顿窗口"
+    );
+
+    let patched = svc.patch_job(
+        &job.id,
+        &CronJobPatch {
+            name: Some("t2-name".to_string()),
+            ..Default::default()
+        },
+    );
+    assert!(patched.is_ok(), "T2 patch 必须最终成功返回 Ok");
+
+    let r1 = t1.join().unwrap();
+    assert!(r1.is_err(), "T1 update 必须经注入的落盘失败返回 Err");
+
+    let after = svc.get_job(&job.id).unwrap();
+    assert_eq!(
+        after.name, "t2-name",
+        "BUG-20261202-036: 慢启动 t1 下 T2 已 Ok 的 patch 不得被翻转"
     );
     assert_eq!(
         after.schedule.kind, "every",

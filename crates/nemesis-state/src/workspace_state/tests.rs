@@ -920,8 +920,9 @@ fn concurrent_set_last_channel_last_snapshot_wins_on_disk() {
         let mgr = Arc::clone(&mgr);
         std::thread::spawn(move || mgr.set_last_channel("web:a").unwrap())
     };
-    // 等 进入停顿窗口（"web:a" 已快照、未落盘）。
-    std::thread::sleep(std::time::Duration::from_millis(30));
+    // 事件驱动等 进入停顿窗口（"web:a" 已快照、未落盘；盲 sleep 时钟
+    // 假设在慢调度下会让 消费钩子、断言翻转——BUG-20261202-036）。
+    assert!(mgr.wait_save_delay_entered(), "h1 必须在超时内进入停顿窗口");
     // 变异 "web:b" 并完整落盘（钩子已被 消费，无停顿）。
     let h2 = {
         let mgr = Arc::clone(&mgr);
@@ -936,6 +937,42 @@ fn concurrent_set_last_channel_last_snapshot_wins_on_disk() {
         mgr2.get_last_channel(),
         "web:b",
         "BUG-20261103-335: 并发保存不得让旧快照的 rename 晚落覆盖新值（重启后 last_channel 回退）"
+    );
+}
+
+// ----- BUG-20261202-036 回归锁：慢启动线程下测试仍确定性 -----
+
+/// 模拟慢调度：h1 从 spawn 到拿锁延迟 150ms（超旧形态盲 sleep(30ms) 等待
+/// 窗口）——修复前 h2 先消费停顿钩子先落盘、h1 最后落盘旧值，断言假红；
+/// 修复后事件驱动等待 h1 真实进窗，磁盘终值确定性 = 最后完成的 "web:b"。
+#[test]
+fn concurrent_set_last_channel_slow_h1_thread_still_deterministic() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().to_path_buf();
+    let mgr = WorkspaceStateManager::new(&path);
+
+    mgr.test_arm_save_delay_ms(50);
+    let h1 = {
+        let mgr = Arc::clone(&mgr);
+        std::thread::spawn(move || {
+            // 模拟慢调度（线程 spawn 到拿锁的延迟 > 旧盲 sleep 窗口）。
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            mgr.set_last_channel("web:a").unwrap()
+        })
+    };
+    assert!(mgr.wait_save_delay_entered(), "h1 必须在超时内进入停顿窗口");
+    let h2 = {
+        let mgr = Arc::clone(&mgr);
+        std::thread::spawn(move || mgr.set_last_channel("web:b").unwrap())
+    };
+    h1.join().unwrap();
+    h2.join().unwrap();
+
+    let mgr2 = WorkspaceStateManager::new(&path);
+    assert_eq!(
+        mgr2.get_last_channel(),
+        "web:b",
+        "BUG-20261202-036: 慢启动 h1 下旧快照不得晚落覆盖新值（磁盘终值必须确定性）"
     );
 }
 
