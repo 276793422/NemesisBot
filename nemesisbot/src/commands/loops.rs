@@ -453,3 +453,7 @@ fn truncate(s: &str, max_chars: usize) -> String {
         format!("{cut}…")
     }
 }
+
+/// BUG-20261202-048：update 子命令回归锁（BUG-20261202-042 交付时零覆盖）。
+#[cfg(test)]
+mod tests;

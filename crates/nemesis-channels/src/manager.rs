@@ -173,12 +173,15 @@ impl ChannelManager {
     /// each one to the appropriate channel. Skips internal channels and
     /// channels not in the allowed list. The loop exits when the sender
     /// is dropped (all clones go out of scope) **or** when the shutdown
-    /// flag is set (explicit `stop_all()` call).: on the
-    /// shutdown-flag path the loop first performs a bounded flush of the
-    /// queued backlog (deadline 10s) before exiting, so replies of turns
-    /// that completed during the shutdown drain are delivered instead of
-    /// being dropped with the receiver; anything left after the deadline
-    /// is logged with an honest count (trace, not silence). Messages
+    /// flag is set (explicit `stop_all()` call). On the shutdown-flag
+    /// path the loop first performs a bounded flush of the queued backlog
+    /// (deadline = `SHUTDOWN_FLUSH_SECS`; BUG-20261119-209 contract: must
+    /// stay below main.rs's `shutdown_timeout` (5s) so the deadline branch
+    /// runs before the runtime hard-cut) before exiting, so replies of
+    /// turns that completed during the shutdown drain are delivered
+    /// instead of being dropped with the receiver; anything left after the
+    /// deadline is counted into `ManagerMetrics::dropped_flush_deadline`
+    /// and logged at warn level (honest lower bound, not silence). Messages
     /// arriving after the flush ends are not chased (W4C invariant, pinned
     /// by test) — the outbound bridge leaves a trace for each of them.
     async fn dispatch_loop(&self, mut rx: mpsc::Receiver<OutboundMessage>) {

@@ -570,8 +570,18 @@ fn parse_codex_response(data: &serde_json::Value) -> LLMResponse {
     };
 
     let usage = if let Some(u) = data.get("usage") {
-        let prompt_raw = u.get("input_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
-        let completion = u.get("output_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+        // 服务器可控 i64 负值钳 0（BUG-20261119-175 饱和加同族，与 http lane
+        // extract_usage 同口径）：敌意/故障端点负报数不流入计价。
+        let prompt_raw = u
+            .get("input_tokens")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .max(0);
+        let completion = u
+            .get("output_tokens")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .max(0);
         // Responses API 的 input_tokens 含 input_tokens_details.cached_tokens
         // （子集语义，与 chat/completions 的 prompt_tokens 同族）。归一到
         // Anthropic 语义（账本不变量）：prompt = 非缓存纯输入，缓存读单列

@@ -161,3 +161,62 @@ fn engine_owned_with_states_deterministic_arms() {
         &[(MISSING, ServiceState::Stopped)],
     ));
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261126-125：binary_in_runtime 纯函数（无 sc spawn）跨平台可测。
+// 路径统一 `/` 分隔形态——Linux Path 把 `\` 当普通字符，反斜杠形态会
+// 整段单组件化，钉不住 component 前缀语义（与上方 deterministic_arms
+// 的 `"c:/some/runtime"` 惯例一致）。
+// ---------------------------------------------------------------------------
+
+mod binary_in_runtime_tests {
+    use super::super::binary_in_runtime;
+
+    #[test]
+    fn exact_match_case_insensitive() {
+        // 精确 component 前缀命中；大小写不敏感（Windows sc qc 输出的
+        // 盘符/目录大小写与本方 runtime 记录形态不必一致）。
+        assert!(binary_in_runtime(
+            "C:/home/ws/tools/sandboxie/runtime/SbieSvc.exe",
+            "c:/home/ws/tools/sandboxie/runtime"
+        ));
+        assert!(binary_in_runtime(
+            "c:/home/ws/tools/sandboxie/runtime/sbiesvc.exe",
+            "C:/HOME/WS/TOOLS/SANDBOXIE/RUNTIME"
+        ));
+    }
+
+    #[test]
+    fn sibling_dir_not_ours() {
+        // 回归锁（BUG-20261126-125 核心）：`runtime` 是
+        // `runtime.bak\SbieSvc.exe` 的字符串前缀子串，contains 判定会把
+        // 兄弟目录（备份/副本形态的外国/旧注册引擎）误判本方；
+        // component 比较 `runtime` ≠ `runtime.bak` 必须拒。
+        assert!(!binary_in_runtime(
+            "c:/home/ws/tools/sandboxie/runtime.bak/SbieSvc.exe",
+            "c:/home/ws/tools/sandboxie/runtime"
+        ));
+    }
+
+    #[test]
+    fn prefix_name_not_ours() {
+        // 同族：更长的同名前缀目录（runtimeX / runtime-old）同样非本方。
+        assert!(!binary_in_runtime(
+            "c:/home/ws/tools/sandboxie/runtimeX/SbieSvc.exe",
+            "c:/home/ws/tools/sandboxie/runtime"
+        ));
+        assert!(!binary_in_runtime(
+            "c:/home/ws/tools/sandboxie/runtime-old/SbieSvc.exe",
+            "c:/home/ws/tools/sandboxie/runtime"
+        ));
+    }
+
+    #[test]
+    fn different_prefix_not_ours() {
+        // 完全无关路径（他盘符/他目录树）不在本方 runtime 下。
+        assert!(!binary_in_runtime(
+            "d:/other/place/SbieSvc.exe",
+            "c:/home/ws/tools/sandboxie/runtime"
+        ));
+    }
+}

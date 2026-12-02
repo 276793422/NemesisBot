@@ -274,3 +274,42 @@ fn unsure_gate_matrix() {
         2
     ));
 }
+
+/// BUG-20261121-010 回归：UNSURE 恒定签名 `unsure|no-anchors` 每轮进
+/// 记账，第 3 轮 record_and_check 返回 Tripped(3)——旧 B 闸只匹配
+/// Continue，max_unsure>3 时 Tripped 结局永不触发 B 闸（unreachable!
+/// 断言 = 双重不可达）；且 A 熔断 Tripped(3) 先于 B 闸把 max_unsure=0
+/// （「0=不限恢复完全旧行为」config 契约）在第 3 轮截断。修复后 B 闸
+/// Tripped/Continue 两态取 count 比较，调用方 A 臂对 UNSURE 放行。
+#[test]
+fn unsure_gate_trips_handles_tripped_outcome() {
+    // max_unsure=5（> 熔断阈值 3）：第 3 轮 Tripped(3) 3<5 不停
+    // （调用方 A 臂 UNSURE 放行），第 5 轮 Tripped(5) B 闸兑现。
+    assert!(
+        !unsure_gate_trips(&ReviewVerdict::Unsure, &StreakOutcome::Tripped(3), 5),
+        "Tripped(3) 在 max_unsure=5 下不触发（A 放行后 B 闸按 count 裁决）"
+    );
+    assert!(unsure_gate_trips(
+        &ReviewVerdict::Unsure,
+        &StreakOutcome::Tripped(5),
+        5
+    ));
+    // max_unsure=0（不限）：Tripped(3) 也必须 false——A 放行 + B 短路
+    // = 「0=不限恢复完全旧行为」契约可达（修复前在第 3 轮被 A 熔断截断）。
+    assert!(
+        !unsure_gate_trips(&ReviewVerdict::Unsure, &StreakOutcome::Tripped(3), 0),
+        "max_unsure=0 时 Tripped 也不得触发（0=不限契约）"
+    );
+    // FAIL 轮的 Tripped（真熔断停车）不触发 B 闸——归 A 管。
+    assert!(!unsure_gate_trips(
+        &ReviewVerdict::Fail,
+        &StreakOutcome::Tripped(3),
+        2
+    ));
+    // 默认 2：Continue(2) 先停不变（既有行为零回归）。
+    assert!(unsure_gate_trips(
+        &ReviewVerdict::Unsure,
+        &StreakOutcome::Continue(2),
+        2
+    ));
+}

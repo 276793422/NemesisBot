@@ -2408,3 +2408,148 @@ async fn test_chat_stream_duplicate_finish_frame_does_not_override_terminal() {
     // include_usage 尾帧照常转发（终态闸不吞 usage）。
     assert_eq!(usage_total, Some(16));
 }
+
+// ===========================================================================
+// R2099（BUG-20261121-016/017）：usage 敌意数值钳制 + content 数组形态提取
+// ===========================================================================
+
+// BUG-20261121-016：服务器可控 i64 负值不许流入计价（BUG-20261119-175
+// 饱和加同族）——prompt/completion 负值钳 0，total 缺席/负值以钳后
+// prompt+completion 饱和加兜底（落 0 会把真实用量记成零）。
+#[test]
+fn test_extract_usage_negative_tokens_clamped() {
+    let usage_json = serde_json::json!({
+        "prompt_tokens": -5,
+        "completion_tokens": -3,
+        "total_tokens": -8
+    });
+    let usage = extract_usage(&usage_json);
+    assert_eq!(usage.prompt_tokens, 0);
+    assert_eq!(usage.completion_tokens, 0);
+    assert_eq!(usage.total_tokens, 0, "负 total 不透传，钳后 0+0 兜底");
+}
+
+#[test]
+fn test_extract_usage_missing_total_falls_back_to_sum() {
+    // 部分中继只报两项不报 total——落 0 会把真实用量记成零。
+    let usage_json = serde_json::json!({
+        "prompt_tokens": 100,
+        "completion_tokens": 50
+    });
+    let usage = extract_usage(&usage_json);
+    assert_eq!(usage.prompt_tokens, 100);
+    assert_eq!(usage.completion_tokens, 50);
+    assert_eq!(usage.total_tokens, 150, "total 缺席 → 饱和加兜底");
+}
+
+#[test]
+fn test_extract_usage_negative_total_falls_back_to_sum() {
+    let usage_json = serde_json::json!({
+        "prompt_tokens": 100,
+        "completion_tokens": 50,
+        "total_tokens": -1
+    });
+    let usage = extract_usage(&usage_json);
+    assert_eq!(usage.total_tokens, 150, "负 total → 饱和加兜底");
+}
+
+// BUG-20261121-017：OpenAI wire `message.content` 数组形态（spec 外但部分
+// 兼容桥实测存在）——拼接 text 部分而非静默丢成空串。
+#[test]
+fn test_content_text_from_wire_array_parts_joined() {
+    let v = serde_json::json!([
+        {"type": "text", "text": "array-form "},
+        {"type": "text", "text": "content"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,x"}}
+    ]);
+    assert_eq!(
+        content_text_from_wire(&v),
+        "array-form \ncontent",
+        "text 部分按 to_text 同款 \n 拼接，非 text 部分忽略"
+    );
+}
+
+#[test]
+fn test_content_text_from_wire_string_null_and_other() {
+    assert_eq!(content_text_from_wire(&serde_json::json!("plain")), "plain");
+    // null 是工具调用-only 响应的合法 wire 形态 → ""。
+    assert_eq!(content_text_from_wire(&serde_json::json!(null)), "");
+    assert_eq!(content_text_from_wire(&serde_json::json!(123)), "");
+    // 缺失键（Value::Null 索引产物）同 null。
+    let data = serde_json::json!({});
+    assert_eq!(
+        content_text_from_wire(&data["choices"][0]["message"]["content"]),
+        ""
+    );
+}
+
+#[tokio::test]
+async fn test_chat_array_content_response_not_silently_empty() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": [
+                        {"type": "text", "text": "array-form "},
+                        {"type": "text", "text": "content"}
+                    ]
+                },
+                "finish_reason": "stop"
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let provider = HttpProvider::new(basic_config(server.uri()));
+    let resp = provider
+        .chat(&[user_message("hi")], &[], "m", &ChatOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.content, "array-form \ncontent",
+        "数组形态 content 必须提取 text 部分，不得静默丢成空回复"
+    );
+}
+
+// R2099 横向排查（BUG-20261121-017 同族）：流式请求撞「忽略 stream 回
+// 完整 JSON」的兼容端点时，合成路径的 content 数组形态同样要提取。
+#[tokio::test]
+async fn test_chat_stream_json_200_array_content_extracted() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{
+                "message": {"content": [
+                    {"type": "text", "text": "part-a"},
+                    {"type": "text", "text": "part-b"}
+                ]},
+                "finish_reason": "stop"
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let provider = HttpProvider::new(basic_config(server.uri()));
+    let mut rx = provider.chat_stream(&[user_message("hi")], &[], "m", &ChatOptions::default());
+    let mut content = String::new();
+    let mut finish: Option<String> = None;
+    while let Some(chunk_result) = rx.recv().await {
+        match chunk_result {
+            Ok(chunk) => {
+                content.push_str(&chunk.delta);
+                if let Some(fr) = chunk.finish_reason.clone() {
+                    finish = Some(fr);
+                }
+            }
+            Err(e) => panic!("unexpected stream error: {:?}", e),
+        }
+    }
+    assert_eq!(
+        content, "part-a\npart-b",
+        "合成路径数组 content 必须提取 text 部分"
+    );
+    assert_eq!(finish.as_deref(), Some("stop"));
+}

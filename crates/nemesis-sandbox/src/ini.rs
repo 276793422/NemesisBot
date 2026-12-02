@@ -207,7 +207,13 @@ pub fn upsert_box_section(
     for (k, v) in directives {
         out.push_str(&format!("{k}={v}\n"));
     }
-    std::fs::write(ini_path, out).with_context(|| format!("write {}", ini_path.display()))?;
+    // BUG-20261126-124：原子写（nemesis_utils 唯一权威 helper，同目录 tmp +
+    // rename 替换）。这里是引擎关键配置（各盒 Enabled/OpenPipePath/
+    // FileRootPath 全在此文件）的读改写入口，裸 truncate-and-write 在崩溃/
+    // 断电/满盘窗口留下撕裂 ini = 全部盒段指令丢失；atomic 保证目标要么是
+    // 完整新内容要么是旧文件。temp 同目录落盘 ⇒ rename 恒同卷原子。
+    nemesis_utils::file::write_file_atomic(&ini_path.to_string_lossy(), out.as_bytes(), 0o644)
+        .map_err(|e| anyhow::anyhow!("write {}: {e}", ini_path.display()))?;
     tracing::info!(
         "[sandbox] upserted box section [{box_name}] into {} ({} directives)",
         ini_path.display(),
@@ -275,7 +281,10 @@ pub fn write_sandboxie_ini(
     for (k, v) in global_box_directives(box_name, box_root, allow_network, open_write_through) {
         content.push_str(&format!("{k}={v}\n"));
     }
-    std::fs::write(ini_path, content).with_context(|| format!("write {}", ini_path.display()))?;
+    // BUG-20261126-124 同族：整文件重写同样走原子写（与 upsert 共用 helper；
+    // 撕裂窗口同上——这是引擎总开关 Enabled=y 所在文件）。
+    nemesis_utils::file::write_file_atomic(&ini_path.to_string_lossy(), content.as_bytes(), 0o644)
+        .map_err(|e| anyhow::anyhow!("write {}: {e}", ini_path.display()))?;
     tracing::info!(
         "[sandbox] wrote {} (box={box_name}, root={}, write_through={})",
         ini_path.display(),

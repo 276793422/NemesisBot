@@ -1276,3 +1276,28 @@ fn test_parse_codex_response_hostile_usage_saturates_no_panic() {
     assert_eq!(u.total_tokens, i64::MAX, "饱和加钳在 i64::MAX");
     assert!(u.prompt_tokens > 0);
 }
+
+// R2099 横向排查（BUG-20261121-016 同族）：codex lane Responses usage
+// 负值钳 0——敌意/故障端点负报数不流入计价。
+#[test]
+fn test_parse_codex_response_negative_usage_clamped() {
+    let data = serde_json::json!({
+        "output": [{"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "hi"}]}],
+        "usage": {
+            "input_tokens": -5,
+            "output_tokens": -3,
+            "input_tokens_details": {"cached_tokens": -8}
+        }
+    });
+    let resp = parse_codex_response(&data);
+    let u = resp.usage.expect("usage 应存在");
+    assert_eq!(u.prompt_tokens, 0, "负 input 钳 0");
+    assert_eq!(u.completion_tokens, 0, "负 output 钳 0");
+    assert_eq!(
+        u.cached_tokens,
+        Some(0),
+        "负 cached 钳 0（既有 clamp 上界联动）"
+    );
+    assert_eq!(u.total_tokens, 0);
+}

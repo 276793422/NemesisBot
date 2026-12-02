@@ -304,6 +304,55 @@ fn test_self_ref_nonexistent_and_empty_and_other_not_flagged() {
     assert!(!McpManager::is_self_referential_command("cmd.exe"));
 }
 
+// BUG-20261202-049 回归锁：bare-name 形态（`command: "nemesisbot"` 依赖
+// PATH 解析）此前 canonicalize 按 cwd 解析必 Err → 防护对该形态无牙
+// （fork-bomb 通路）。把 current_exe 所在目录前置进 PATH，用其真实文件名
+// 裸名调用——which 解析到的必须就是当前进程同一个文件（不能复制副本：
+// 副本 canonicalize 后是不同文件，比较恒 false）。PATH 是进程级全局态，
+// 并发测试会竞态——静态锁串行。
+#[test]
+fn test_self_ref_bare_name_resolved_via_path_is_detected() {
+    static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serial = PATH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+    let exe = std::env::current_exe().unwrap();
+    let exe_dir = exe.parent().expect("exe 有父目录").to_path_buf();
+    let bare_name = exe
+        .file_name()
+        .expect("exe 有文件名")
+        .to_string_lossy()
+        .into_owned();
+
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    // edition 2024：set_var 为 unsafe（进程级全局态，本测试用静态锁串行）。
+    unsafe {
+        std::env::set_var("PATH", format!("{}{}{}", exe_dir.display(), sep, orig_path));
+    }
+    let detected = McpManager::is_self_referential_command(&bare_name);
+    // 无扩展名形态（`command: "nemesisbot"` 原文场景）：Windows 靠 PATHEXT
+    // 补全命中 <stem>.exe（= 当前进程同一文件）→ detected；unix 下 stem
+    // 即全名，等价 PATH 直查。同一次 PATH 布置内复用，省 set_var 往返。
+    let bare_stem = exe
+        .file_stem()
+        .expect("exe 有 stem")
+        .to_string_lossy()
+        .into_owned();
+    let detected_stem = McpManager::is_self_referential_command(&bare_stem);
+    unsafe {
+        std::env::set_var("PATH", &orig_path);
+    }
+
+    assert!(
+        detected,
+        "bare-name 经 PATH 解析命中本程序 exe 必须判自引用（BUG-20261202-049）"
+    );
+    assert!(
+        detected_stem,
+        "无扩展名 bare-name（PATHEXT 补全形态）必须判自引用（BUG-20261202-049）"
+    );
+}
+
 #[test]
 fn test_discover_tools_rejects_self_referential_server() {
     let rt = tokio::runtime::Runtime::new().unwrap();

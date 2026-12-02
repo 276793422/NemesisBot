@@ -244,18 +244,23 @@ impl McpManager {
     // Discovery
     // -----------------------------------------------------------------------
 
-    /// BUG-20261202-045：自引用检测——command canonicalize 后与当前进程 exe
-    /// 相等 = 该 stdio 条目会 spawn 本程序自身。任一 canonicalize 失败（路径
-    /// 不存在等）→ false（spawn 也会失败，无递归面；诚实不拦）。HTTP 条目
-    /// command 为空串 → false。
+    /// BUG-20261202-045：自引用检测——command 解析（BUG-20261202-049：经
+    /// which 做 PATH+PATHEXT 解析，bare-name 形态 `command: "nemesisbot"`
+    /// 不再绕过；带分隔符路径 which 直查在活性）后 canonicalize 与当前进程
+    /// exe 相等 = 该 stdio 条目会 spawn 本程序自身。解析失败（路径不存在 /
+    /// PATH 上找不到）→ false（spawn 也会失败或命中他程序，无自引用递归
+    /// 面；诚实不拦）。HTTP 条目 command 为空串 → false。
     pub fn is_self_referential_command(command: &str) -> bool {
         if command.is_empty() {
             return false;
         }
-        let (Ok(cmd), Ok(cur)) = (
-            std::fs::canonicalize(command),
-            std::env::current_exe().and_then(std::fs::canonicalize),
-        ) else {
+        let cmd = which::which(command)
+            .ok()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+        let cur = std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+        let (Some(cmd), Some(cur)) = (cmd, cur) else {
             return false;
         };
         cmd == cur

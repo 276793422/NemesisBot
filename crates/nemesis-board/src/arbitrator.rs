@@ -140,6 +140,16 @@ pub(crate) fn extract_mentions_with_roster(content: &str, names: &[&str]) -> Vec
     out
 }
 
+/// `role:` 语法前缀剥离（ASCII 大小写不敏感——匹配纪律「大小写不敏感」
+/// 对语法前缀同样适用：`@Role:QA` 此前前缀匹配失败落 id/name 精确分支
+/// → not_found 静默不唤醒，与 `@NODE-B` 能命中大写 id 不一致
+/// （BUG-20261121-011）；值侧本来就走 to_lowercase 比较，后缀大小写
+/// 两种形态行为一致）。
+fn strip_role_prefix(token: &str) -> Option<&str> {
+    let (prefix, value) = token.split_once(':')?;
+    prefix.eq_ignore_ascii_case("role").then_some(value)
+}
+
 /// 这条消息是否点名了该节点（规则①同源匹配：@id / @name，大小写不敏感）。
 /// `@role:x` 角色点名按规则②语义判定：x 匹配该节点的拓扑角色或功能类别
 /// 也算点名（master fan-out 时节点离线 → skip → board.sync 补拉靠这里兜住
@@ -161,7 +171,7 @@ pub fn mentions_node(
     extract_mentions_with_roster(content, &roster)
         .iter()
         .any(|t| {
-            if let Some(role) = t.strip_prefix("role:") {
+            if let Some(role) = strip_role_prefix(t) {
                 let role_lc = role.to_lowercase();
                 !role_lc.is_empty()
                     && (node_role.to_lowercase() == role_lc
@@ -240,7 +250,7 @@ pub fn resolve_wake_targets(input: &WakeInput<'_>, nodes: &[NodeCandidate]) -> W
 
     // 有 @：规则①②可混用（"@node-b @role:qa" = 并集），按解析顺序去重。
     for token in &mentions {
-        if let Some(role) = token.strip_prefix("role:") {
+        if let Some(role) = strip_role_prefix(token) {
             let role_lc = role.to_lowercase();
             if role_lc.is_empty() {
                 plan.skipped.push(SkipRecord {

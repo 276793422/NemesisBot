@@ -310,6 +310,24 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
     #[cfg(target_os = "macos")]
     let _tray_channel_guard = nemesis_desktop::main_thread_handoff::channel_guard();
 
+    // 同工作区单实例闸（BUG-20261126-123）：web bind 失败端口走查让第二个
+    // gateway 进程对同一工作区静默双开（双 autopilot cron 同 tick 双建单 /
+    // 双通道轮询同一外部 token / estop 分裂）。锁 = `<workspace>/.gateway.lock`
+    // （create_new + 持有者 pid + 句柄存活到进程退出，陈锁按 pid 判活强抢，
+    // 见 gateway_lock 模块头）。headless run/acp 与各 CLI 不取锁（CLI+gateway
+    // 同工作区是受支持并发）；--relay / --quic-relay 纯中继不占工作区状态，
+    // 同样不取。守卫生命期 = run() 全程；process::exit 路径由 OS 收回句柄 +
+    // 下次 pid 判活兜底。取锁先于 selfupdate 收口与一切工作区写入。
+    let _gateway_instance_lock = if relay || quic_relay {
+        None
+    } else {
+        let home = crate::common::resolve_home(local);
+        Some(
+            crate::gateway_lock::acquire_workspace_lock(&crate::common::workspace_path(&home))
+                .map_err(anyhow::Error::msg)?,
+        )
+    };
+
     // selfupdate：启动收口先于任何端口 bind——journal 未竟事务处置：
     // restarting 相位 commit 命中 = 上次切换成功收口；miss / staging 相位 =
     // .old 归位回滚。**不带 selfupdate feature 的构建也执行**：journal 清理
