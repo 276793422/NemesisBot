@@ -16,7 +16,7 @@ base64.workspace = true
 # path 信任库路径拼接点 plugin_trust.json）
 nemesis-types = { workspace = true }
 nemesis-security = { workspace = true, features = ["scanner"] }
-nemesis-utils = { workspace = true }
+nemesis-utils = { workspace = true, features = ["http"] }
 nemesis-path = { workspace = true }
 nemesis-config = { workspace = true }
 nemesis-connectors = { workspace = true }

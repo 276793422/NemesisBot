@@ -281,7 +281,12 @@ impl ModelScopeRegistry {
             .json(&body)
             .send()
             .await
-            .map_err(|e| NemesisError::Other(format!("ModelScope request failed: {}", e)))?;
+            .map_err(|e| {
+                NemesisError::Other(format!(
+                    "ModelScope request failed: {}",
+                    nemesis_utils::http_redact::reqwest_error_for_log(&e)
+                ))
+            })?;
         if !resp.status().is_success() {
             return Err(NemesisError::Other(format!(
                 "ModelScope HTTP {}",
@@ -342,10 +347,12 @@ impl ModelScopeRegistry {
             url_encode_component(path),
             url_encode_component(name),
         );
-        let resp =
-            self.client.get(&url).send().await.map_err(|e| {
-                NemesisError::Other(format!("ModelScope detail request failed: {}", e))
-            })?;
+        let resp = self.client.get(&url).send().await.map_err(|e| {
+            NemesisError::Other(format!(
+                "ModelScope detail request failed: {}",
+                nemesis_utils::http_redact::reqwest_error_for_log(&e)
+            ))
+        })?;
         if !resp.status().is_success() {
             return Err(NemesisError::Other(format!(
                 "ModelScope detail HTTP {} for '{}/{}'",
@@ -410,7 +417,10 @@ impl ModelScopeRegistry {
             url_encode_filepath(root),
         );
         let resp = self.client.get(&url).send().await.map_err(|e| {
-            NemesisError::Other(format!("ModelScope file-list request failed: {}", e))
+            NemesisError::Other(format!(
+                "ModelScope file-list request failed: {}",
+                nemesis_utils::http_redact::reqwest_error_for_log(&e)
+            ))
         })?;
         if !resp.status().is_success() {
             return Err(NemesisError::Other(format!(
@@ -445,10 +455,12 @@ impl ModelScopeRegistry {
             self.skill_api_url(path, name),
             url_encode_filepath(file_path),
         );
-        let resp =
-            self.client.get(&url).send().await.map_err(|e| {
-                NemesisError::Other(format!("ModelScope file request failed: {}", e))
-            })?;
+        let resp = self.client.get(&url).send().await.map_err(|e| {
+            NemesisError::Other(format!(
+                "ModelScope file request failed: {}",
+                nemesis_utils::http_redact::reqwest_error_for_log(&e)
+            ))
+        })?;
         if !resp.status().is_success() {
             return Err(NemesisError::Other(format!(
                 "ModelScope file HTTP {} for '{}/{}'",

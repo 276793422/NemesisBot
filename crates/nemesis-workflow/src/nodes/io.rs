@@ -219,7 +219,12 @@ impl NodeExecutor for HTTPNodeExecutor {
             )
             .await
             .map_err(|_| format!("HTTP request timed out after {timeout_secs}s"))?
-            .map_err(|e| format!("HTTP request failed: {}", e))?;
+            .map_err(|e| {
+                format!(
+                    "HTTP request failed: {}",
+                    nemesis_utils::http_redact::reqwest_error_for_log(&e)
+                )
+            })?;
 
             let status = hop_resp.status();
             if status.is_redirection() {
@@ -289,11 +294,12 @@ impl NodeExecutor for HTTPNodeExecutor {
         let body_read = async {
             let mut body_bytes: Vec<u8> = Vec::new();
             let mut truncated = false;
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|e| format!("failed to read response body: {}", e))?
-            {
+            while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                format!(
+                    "failed to read response body: {}",
+                    nemesis_utils::http_redact::reqwest_error_for_log(&e)
+                )
+            })? {
                 if body_bytes.len() + chunk.len() > MAX_RESPONSE_BODY_BYTES {
                     let take = MAX_RESPONSE_BODY_BYTES - body_bytes.len();
                     body_bytes.extend_from_slice(&chunk[..take]);

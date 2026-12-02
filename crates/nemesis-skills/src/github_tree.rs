@@ -80,7 +80,12 @@ pub async fn download_skill_tree_from_github(
         .header("Accept", "application/vnd.github.v3+json")
         .send()
         .await
-        .map_err(|e| NemesisError::Other(format!("failed to fetch tree: {}", e)))?;
+        .map_err(|e| {
+            NemesisError::Other(format!(
+                "failed to fetch tree: {}",
+                nemesis_utils::http_redact::reqwest_error_for_log(&e)
+            ))
+        })?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -253,11 +258,12 @@ pub fn decode_tree_blob_paths(body: &[u8], dir_prefix: &str) -> Result<Vec<Strin
 /// 100MB = 10x 放大；自搭 raw 兼容源无上限）。换用共享流式累计闸
 /// （BUG-20261101-273 哲学的 workspace 单一真相源），超限在读入中途即断。
 pub async fn download_file(client: &Client, url: &str, max_size: u64) -> Result<Vec<u8>> {
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| NemesisError::Other(format!("request failed: {}", e)))?;
+    let response = client.get(url).send().await.map_err(|e| {
+        NemesisError::Other(format!(
+            "request failed: {}",
+            nemesis_utils::http_redact::reqwest_error_for_log(&e)
+        ))
+    })?;
 
     if !response.status().is_success() {
         let status = response.status();

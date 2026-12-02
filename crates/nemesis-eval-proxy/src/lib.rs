@@ -52,6 +52,11 @@ pub enum ProxyError {
     Io(#[from] std::io::Error),
     #[error("upstream request failed: {0}")]
     Upstream(#[from] reqwest::Error),
+    /// BUG-20261202-046：send 失败走脱敏形态——reqwest Display 内嵌完整
+    /// 上游 URL（api_base 可能带 query key），错误回给被评估的沙盒 agent
+    /// 前（upstream error 面向不可信代码）必须过 workspace 真相源。
+    #[error("upstream request failed: {0}")]
+    UpstreamRedacted(String),
     #[error("invalid upstream response: {0}")]
     BadUpstream(&'static str),
 }
@@ -254,7 +259,9 @@ async fn forward_with_headers(
     let stream = body.into_data_stream().map_err(std::io::Error::other);
     out_req = out_req.body(reqwest::Body::wrap_stream(stream));
 
-    let resp = out_req.send().await?;
+    let resp = out_req.send().await.map_err(|e| {
+        ProxyError::UpstreamRedacted(nemesis_utils::http_redact::reqwest_error_for_log(&e))
+    })?;
 
     // Convert the upstream response back into an axum response, streaming the
     // body (SSE works because nothing buffers the whole payload).

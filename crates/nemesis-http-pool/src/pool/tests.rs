@@ -733,6 +733,36 @@ async fn test_download_file_connection_refused() {
     assert!(result.unwrap_err().contains("download request"));
 }
 
+/// BUG-20261202-046 回归锁：URL query 凭据不进下载错误串。真实链路形态
+/// （closed port → 真实 reqwest connect 错误，本机 10061 Display 实证带
+/// 完整 URL+query）：query 收敛 `?<redacted>`、秘密值不出现、主机保留
+/// （阳性对照——证明错误串确实承载过 URL 且被真相源处理，而非空串凑绿）。
+#[tokio::test]
+async fn test_download_file_error_url_query_cred_redacted() {
+    let pool = ConnectionPool::new(PoolConfig {
+        connect_timeout: Duration::from_millis(100),
+        ..Default::default()
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let file_path_str = dir.path().join("fail.txt").to_str().unwrap().to_string();
+
+    let result = pool
+        .download_file(
+            "http://127.0.0.1:1/fail?api_key=SECRETVAL12345&model=x",
+            &file_path_str,
+        )
+        .await;
+    let err = result.unwrap_err();
+    assert!(err.contains("download request"));
+    assert!(
+        !err.contains("SECRETVAL12345"),
+        "query 凭据泄漏进错误串: {err}"
+    );
+    assert!(err.contains("?<redacted>"), "query 未收敛: {err}");
+    assert!(err.contains("127.0.0.1"), "主机丢失（阳性对照失败）: {err}");
+}
+
 // ================================================================
 // strict (no-redirect) vs compat (auto-follow) download
 // ================================================================
