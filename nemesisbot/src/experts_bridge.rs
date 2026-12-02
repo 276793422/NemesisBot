@@ -125,4 +125,24 @@ impl ExpertsBridge for ExpertsStore {
     fn config_set(&self, data: &serde_json::Value) -> Result<serde_json::Value, String> {
         ExpertsStore::set_mode_policy(self, data)
     }
+
+    fn auto_roster(&self) -> Vec<nemesis_workflow_core::expert_match::LocalExpertCandidate> {
+        // 专家模式闸（fresh-read 现读同源）：模式关 = 名册投影为空 =
+        // 阶梯直跳 self（计划兼容性三臂之一；显式 expert:<slug> 定向
+        // 不受影响——spawn 面有自己的策略闸）。
+        if !self.policy_now().enabled {
+            return Vec::new();
+        }
+        self.list()
+            .iter()
+            .filter(|e| e.enabled)
+            .map(
+                |e| nemesis_workflow_core::expert_match::LocalExpertCandidate {
+                    slug: e.slug.clone(),
+                    tags: e.tags.clone(),
+                    model: e.model.clone(),
+                },
+            )
+            .collect()
+    }
 }

@@ -554,6 +554,7 @@ pub fn confirm_plan_core(
     store: &Arc<nemesis_board::store::BoardStore>,
     candidates: &[nemesis_board::PeerCandidate],
     backend_of: &dyn Fn(&str) -> Option<Arc<dyn crate::backend::ExecutionBackend>>,
+    experts: &[crate::expert_match::LocalExpertCandidate],
     parent: &nemesis_board::Issue,
     subs: Vec<PlannedSubIssue>,
     actor: &nemesis_board::Actor,
@@ -666,7 +667,7 @@ pub fn confirm_plan_core(
     let mut deferred: Vec<i64> = Vec::new();
     for &cid in &id_by_idx {
         match crate::dispatch::dispatch_subissue_auto_core(
-            board_cfg, store, candidates, backend_of, cid, actor, true,
+            board_cfg, store, candidates, backend_of, experts, cid, actor, true,
         ) {
             Ok(Some(_)) => dispatched += 1,
             Ok(None) => deferred.push(cid),

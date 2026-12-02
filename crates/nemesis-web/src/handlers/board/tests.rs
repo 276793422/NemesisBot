@@ -2656,6 +2656,337 @@ async fn on_issue_settled_syncs_parent_and_attempts_redispatch() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---- 环节封存臂（专家自动阶梯与环节封存计划 批 3 本地档接线回归锁）----
+
+/// git 只读探针（测试内联：-C 目录 + 断言 stderr 进 panic 信息）。
+#[cfg(feature = "cluster")]
+fn seal_git(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("git spawn");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+/// 封存夹具：项目（directory=temp 目录含交付文件）+ 父单 + 子单。
+#[cfg(feature = "cluster")]
+fn seal_fixture(
+    store: &Arc<BoardStore>,
+    proj_dir: &std::path::Path,
+) -> (
+    nemesis_board::models::Project,
+    nemesis_board::models::Issue,
+    nemesis_board::models::Issue,
+) {
+    std::fs::create_dir_all(proj_dir).unwrap();
+    std::fs::write(proj_dir.join("deliver.rs"), "fn main() {}").unwrap();
+    let project = store
+        .create_project(
+            "封存项目",
+            "",
+            None,
+            "📦",
+            "",
+            Some(proj_dir.to_str().unwrap()),
+            None,
+            nemesis_board::models::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap();
+    let parent = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "父单交付".into(),
+            project_id: Some(project.id),
+            ..Default::default()
+        })
+        .unwrap();
+    let child = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "子单搭建骨架".into(),
+            project_id: Some(project.id),
+            parent_issue_id: Some(parent.id),
+            ..Default::default()
+        })
+        .unwrap();
+    (project, parent, child)
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn 环节封存臂_子单done_项目目录入commit_评论回填_幂等防重() {
+    let dir = unique_dir("seal-arm");
+    let proj_dir = unique_dir("seal-arm-proj");
+    let ctx = make_ctx_with_board(&dir);
+    let store = store_of(&ctx);
+    let actor = Actor::admin("test-session");
+    let (_project, _parent, child) = seal_fixture(&store, &proj_dir);
+
+    // 验收评论（auto accept 形态：标记行 + 理由行）→ 落 done → settle。
+    store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: child.id,
+            author: Actor::admin("boss"),
+            content: "✅ agent 验收通过（board.auto_accept 已开启，自动收货）\n\n- 锚点全过（3/3）"
+                .into(),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Comment,
+        })
+        .unwrap();
+    store
+        .transition_issue(child.id, IssueStatus::Done, &actor)
+        .unwrap();
+    super::on_issue_settled(&store, None, child.id, &actor);
+
+    // git 效果面：项目目录已 git 化，msg 三段投影（summary 自最后一条
+    // 验收评论的理由行；无指派缺省 self）。
+    let log = seal_git(&proj_dir, &["log", "--format=%s"]);
+    let lines: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 1, "子单封存单 commit：{log}");
+    assert!(
+        lines[0].starts_with(&format!("{} 子单搭建骨架", child.number)),
+        "msg 首段 = NB-N 标题：{}",
+        lines[0]
+    );
+    assert!(
+        lines[0].contains("锚点全过（3/3）"),
+        "summary 投影自验收评论实质行（跳过 ✅ 标记行）：{}",
+        lines[0]
+    );
+    assert!(
+        lines[0].ends_with("worker=self"),
+        "无指派缺省 self：{}",
+        lines[0]
+    );
+    // 评论回填 📦（sha8 + 环节名）。
+    let comments = store.list_comments(child.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("📦 已封存 commit")),
+        "应有封存回填评论"
+    );
+
+    // 幂等防重：重入（reopen→done 重放形态）不重复打 commit。
+    super::on_issue_settled(&store, None, child.id, &actor);
+    let log2 = seal_git(&proj_dir, &["log", "--format=%s"]);
+    assert_eq!(
+        log2.lines().filter(|l| !l.trim().is_empty()).count(),
+        1,
+        "重入防重：{log2}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&proj_dir);
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn 环节封存臂_父单收口_里程碑empty_commit_注记() {
+    let dir = unique_dir("seal-milestone");
+    let proj_dir = unique_dir("seal-milestone-proj");
+    let ctx = make_ctx_with_board(&dir);
+    let store = store_of(&ctx);
+    let actor = Actor::admin("test-session");
+    let (_project, parent, child) = seal_fixture(&store, &proj_dir);
+
+    // 子单先封存（建立 HEAD）；父单随后收口 = 里程碑臂（无新改动）。
+    store
+        .transition_issue(child.id, IssueStatus::Done, &actor)
+        .unwrap();
+    super::on_issue_settled(&store, None, child.id, &actor);
+    store
+        .transition_issue(parent.id, IssueStatus::Done, &actor)
+        .unwrap();
+    super::on_issue_settled(&store, None, parent.id, &actor);
+
+    let log = seal_git(&proj_dir, &["log", "--format=%s"]);
+    let lines: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 2, "子单环节 + 父单里程碑：{log}");
+    assert!(
+        lines[0].contains("父单收口里程碑"),
+        "里程碑臂 summary：{}",
+        lines[0]
+    );
+    // 里程碑注记进评论。
+    let comments = store.list_comments(parent.id).unwrap();
+    let seal_c = comments
+        .iter()
+        .find(|c| c.content.contains("📦 已封存 commit"))
+        .expect("父单封存评论");
+    assert!(seal_c.content.contains("无文件改动"), "{}", seal_c.content);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&proj_dir);
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn 环节封存回滚衔接_revert_解析sha_反向commit_历史保留() {
+    let dir = unique_dir("seal-rollback");
+    let proj_dir = unique_dir("seal-rollback-proj");
+    let ctx = make_ctx_with_board(&dir);
+    let store = store_of(&ctx);
+    let actor = Actor::admin("test-session");
+    let (_project, _parent, child) = seal_fixture(&store, &proj_dir);
+    store
+        .transition_issue(child.id, IssueStatus::Done, &actor)
+        .unwrap();
+    super::on_issue_settled(&store, None, child.id, &actor);
+    let before = seal_git(&proj_dir, &["log", "--format=%H"]);
+    assert_eq!(before.lines().count(), 1, "封存单 commit");
+
+    // rollback 衔接（audit.rollback 臂同款调用）：从 📦 评论解析 sha8
+    // → revert（反向 commit，历史保留）→ 工作树效果面回退。
+    let issue = store.get_issue(child.id).unwrap();
+    super::seal_revert_on_rollback(&store, &issue);
+    let after = seal_git(&proj_dir, &["log", "--format=%H"]);
+    assert_eq!(after.lines().count(), 2, "原 commit + 反向 commit");
+    assert!(
+        after.contains(before.trim()),
+        "被 revert 的原 commit 仍在历史（非 reset）"
+    );
+    assert!(
+        !proj_dir.join("deliver.rs").exists(),
+        "revert 后交付文件回退"
+    );
+    let comments = store.list_comments(child.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("↩️ 环节封存回滚")),
+        "应有回滚留痕评论"
+    );
+
+    // 无项目归属（主工作区散单）= 静默跳过不炸。
+    let stray = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "散单".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    super::seal_revert_on_rollback(&store, &stray);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&proj_dir);
+}
+
+/// 集群档形态回归锁（批 4 两核实点）：①A 端档案目录（不填目录 = 自动
+/// 分配 board-projects/<安全化名>/，与 WSAPI project.create 同源）git 化
+/// 状态——档案合并管线（git2）先于封存把它 git 化且每次合入即 commit，
+/// 封存内核 ensure_repo 幂等兼容既有仓库；②ingest 时序——merge 先于
+/// review 先于 settle（评审读已合并目录），封存到达时 staged 恒空 =
+/// 环节标记叠加（empty 臂），与 merge commit 在 git log 分层共存。
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn 环节封存臂_集群档_档案目录已git化_封存环节标记叠加() {
+    let dir = unique_dir("seal-cluster");
+    let ctx = make_ctx_with_board(&dir);
+    let store = store_of(&ctx);
+    let actor = Actor::admin("test-session");
+
+    // 自动分配目录（与 project.create 不填目录同源）。
+    let auto =
+        nemesis_board::archive::resolve_project_directory(None, &dir, "集群档案项目", &[]).unwrap();
+    let project = store
+        .create_project(
+            "集群档案项目",
+            "",
+            None,
+            "📦",
+            "",
+            Some(auto.to_str().unwrap()),
+            None,
+            nemesis_board::models::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap();
+
+    // 模拟档案管线既有形态：变更已合并入档并 commit（author=nemesis-board，
+    // git_repo::merge_changeset 每次合入即 commit 的等价物）。
+    std::fs::write(auto.join("merged.md"), "worker 交付").unwrap();
+    seal_git(&auto, &["init"]);
+    seal_git(&auto, &["config", "core.autocrlf", "false"]);
+    seal_git(&auto, &["add", "-A"]);
+    seal_git(
+        &auto,
+        &[
+            "-c",
+            "user.name=nemesis-board",
+            "-c",
+            "user.email=nemesis-board@localhost",
+            "commit",
+            "-m",
+            "merge: worker 变更集",
+        ],
+    );
+
+    let parent = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "父单交付".into(),
+            project_id: Some(project.id),
+            ..Default::default()
+        })
+        .unwrap();
+    let child = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "子单合并入档".into(),
+            project_id: Some(project.id),
+            parent_issue_id: Some(parent.id),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 子单验收落定 → 封存 = 环节标记叠加（内容已被 merge commit 收走 →
+    // empty 臂），叠在 merge commit 之上。
+    store
+        .transition_issue(child.id, IssueStatus::Done, &actor)
+        .unwrap();
+    super::on_issue_settled(&store, None, child.id, &actor);
+
+    let log = seal_git(&auto, &["log", "--format=%s"]);
+    let lines: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 2, "merge commit + 封存标记：{log}");
+    assert!(
+        lines[0].starts_with(&format!("{} 子单合并入档", child.number)),
+        "HEAD = 封存环节标记：{}",
+        lines[0]
+    );
+    assert!(lines[0].ends_with("worker=self"), "{}", lines[0]);
+    assert!(lines[1].contains("merge: worker 变更集"), "{}", lines[1]);
+
+    // empty 臂评论注记（无文件改动——内容在 merge commit 里）。
+    let comments = store.list_comments(child.id).unwrap();
+    let seal_c = comments
+        .iter()
+        .find(|c| c.content.contains("📦 已封存 commit"))
+        .expect("子单封存评论");
+    assert!(seal_c.content.contains("无文件改动"), "{}", seal_c.content);
+
+    // rollback 衔接：empty 标记 = 无文件效果可回退，诚实跳过 revert。
+    let issue = store.get_issue(child.id).unwrap();
+    super::seal_revert_on_rollback(&store, &issue);
+    let log2 = seal_git(&auto, &["log", "--format=%s"]);
+    assert_eq!(
+        log2.lines().filter(|l| !l.trim().is_empty()).count(),
+        2,
+        "empty 标记不 revert（无文件效果）"
+    );
+    let comments2 = store.list_comments(child.id).unwrap();
+    assert!(
+        !comments2
+            .iter()
+            .any(|c| c.content.contains("↩️ 环节封存回滚失败")),
+        "empty 跳过不产生失败留痕"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // Swarm 批次 E：讨论频道（channel.list / channel.messages / channel.post）
 
 /// 假发言桥：记录调用并回固定首响（不写 store——web 层只负责桥接）。
@@ -2904,6 +3235,53 @@ async fn test_board_config_set_conflict_auto_resolve_roundtrip() {
         &ctx,
         "config.set",
         serde_json::json!({ "key": "conflict_auto_resolve", "value": "yes" }),
+    )
+    .await
+    .expect_err("非布尔必须拒绝");
+    assert!(err.contains("布尔"), "got: {err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// expert_auto（本地档专家自动阶梯）：config.set 白名单 round-trip。缺省
+// true（新默认）；false = 自动派发恒通用子代理（专家仅显式 expert:<slug>
+// 定向）。这是 Dashboard 配置页「使用本地专家」开关的唯一写入口。
+#[tokio::test]
+async fn test_board_config_set_expert_auto_roundtrip() {
+    let dir = unique_dir("config-expert-auto");
+    let ctx = make_ctx_with_board(&dir);
+
+    // 初始 get：缺省 true（新默认，与 BoardFlagConfig::default 同源）。
+    let out = dispatch(&ctx, "config.get", serde_json::json!({}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out["expert_auto"], true);
+
+    // set false → get 回读 + 盘上真实落盘。
+    let out = dispatch(
+        &ctx,
+        "config.set",
+        serde_json::json!({ "key": "expert_auto", "value": false }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["updated"], true);
+    let out = dispatch(&ctx, "config.get", serde_json::json!({}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out["expert_auto"], false);
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(raw["board"]["expert_auto"], false);
+
+    // 非布尔 loud 拒绝。
+    let err = dispatch(
+        &ctx,
+        "config.set",
+        serde_json::json!({ "key": "expert_auto", "value": "yes" }),
     )
     .await
     .expect_err("非布尔必须拒绝");
@@ -7287,6 +7665,61 @@ fn dispatch_prompt_renders_redispatch_round_and_loop_marker_contract() {
     assert!(third.contains("REDISPATCH_LOOP:"), "{third}");
     assert!(third.contains("升级通道"), "{third}");
     assert!(third.contains("已尝试方案清单"), "{third}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// R2 锚点契约块（NB-6 根修）：AC 含 [CHECK] 锚点的派发 prompt 必须带
+// 判定对象契约段（re: 查评论 / file: 查文件），AC 无锚点 = prompt 字节
+// 无契约段（不破 prompt cache）。单点实现 =
+// nemesis_board::anchor::anchor_contract_block（本测试只钉注入面行为）。
+
+#[cfg(feature = "cluster")]
+#[test]
+fn dispatch_prompt_injects_anchor_contract_block_only_when_anchored() {
+    let dir = std::env::temp_dir().join(format!("nmb-web-bd-r2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store =
+        std::sync::Arc::new(nemesis_board::BoardStore::open(&dir.join("b.db"), "NB").unwrap());
+
+    // 无锚点：不注入契约段（字节与历史一致）。
+    let plain = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "无锚点单".into(),
+            acceptance_criteria: Some("必须包含回归测试".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let p_plain =
+        nemesis_workflow_core::dispatch::build_dispatch_prompt(&plain, None, None, None, None);
+    assert!(!p_plain.contains("验收锚点契约"), "{p_plain}");
+
+    // re: + file: + exec: 全类：契约段三类说明齐全 + 自检行。
+    let anchored = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "锚点单".into(),
+            acceptance_criteria: Some(
+                "[CHECK] file:docs/api.md contains:鉴权\n\
+                 [CHECK] re:交付完成\n\
+                 [CHECK] exec:cargo test\n\
+                 - 普通文字验收标准"
+                    .into(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+    let p =
+        nemesis_workflow_core::dispatch::build_dispatch_prompt(&anchored, None, None, None, None);
+    assert!(p.contains("[验收锚点契约（系统注入，交付前必读）]"), "{p}");
+    assert!(p.contains("匹配的是你的**交付评论**文本"), "{p}");
+    assert!(p.contains("匹配的是**交付文件**的存在/内容"), "{p}");
+    assert!(p.contains("exec: 锚点在锚点根目录执行命令"), "{p}");
+    assert!(p.contains("自检对象必须与锚点对象一致"), "{p}");
+    assert!(p.contains("[契约结束]"), "{p}");
+    // 契约段在验收标准段之后（判定对象说明紧贴判据）。
+    let ac_pos = p.find("## 验收标准").unwrap();
+    let contract_pos = p.find("[验收锚点契约").unwrap();
+    assert!(contract_pos > ac_pos, "契约段应在验收标准段之后");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

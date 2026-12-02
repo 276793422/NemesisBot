@@ -713,6 +713,19 @@ pub fn build_agent_loop(
         );
         info!("[AgentFactory] board_issue tool registered (master main agent)");
         info!("[AgentFactory] board_evidence_read tool registered (master main agent)");
+
+        // 8b-2. 评审回复等待原语（等待事件化 2026-12-02）：board_wait 工具
+        // （post 发讨论评论 + wait 阻塞等回复）。主 loop 装配 = 主持人回落
+        // 臂（本地派发 worker 无项目归属时回落主持人 loop）也能等待；
+        // self 身份 = "master"（wait 过滤锚 + post 作者，审计可读）。
+        agent_loop.register_tool(
+            crate::board_wait_tool::TOOL_NAME.to_string(),
+            Box::new(crate::board_wait_tool::BoardWaitTool::new(
+                board_store.clone(),
+                "master",
+            )),
+        );
+        info!("[AgentFactory] board_wait tool registered (master main agent)");
     }
 
     // 8c. （WASM 插件框架）：插件工具桥注册（主 agent 专属——项目 loop

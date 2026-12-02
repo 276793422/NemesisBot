@@ -20,6 +20,9 @@ interface BoardFlags {
   /** 自治模式总开关（AOR 批三 5.1）：assisted=辅助（默认）/ autonomous=自治 */
   autonomy: 'assisted' | 'autonomous'
   conflict_auto_resolve: boolean
+  /** 本地档专家自动阶梯（缺省 true，与后端 BoardFlagConfig::default 同源）：
+   *  自动派发无显式指派时优先匹配已雇用专家；false 回旧形态恒通用子代理 */
+  expert_auto: boolean
   /** 项目收口自动导出任务档案（logs/dossiers/ 自包含目录） */
   dossier_auto_on_complete: boolean
   /** 兜底派发档位：off=停车 / role=丢职能保角色（默认） / full=全松弛 */
@@ -34,6 +37,8 @@ interface BoardFlags {
     selfcheck: boolean
     auto_close_project: boolean
     checkers: number
+    /** exec: 锚点执行总闸（验收取证面；缺省 true，与后端 BoardReviewConfig::default 同源） */
+    exec_anchors_enabled: boolean
     /** 必需检查契约：{匹配标签: [必需锚点 id]}；空串键 = 全局兜底规则 */
     required_checks: Record<string, string[]>
   }
@@ -72,6 +77,8 @@ async function load() {
       // 自治模式总开关（AOR 批三 5.1）：非 autonomous 一律归一 assisted。
       autonomy: r?.autonomy === 'autonomous' ? 'autonomous' : 'assisted',
       conflict_auto_resolve: !!r?.conflict_auto_resolve,
+      // 缺省开（与后端 BoardFlagConfig::default 同源）——非 false 一律 true。
+      expert_auto: r?.expert_auto !== false,
       dossier_auto_on_complete: r?.dossier?.auto_on_complete !== false,
       dispatch_fallback: normalizeFallbackMode(r?.dispatch_fallback),
       dispatch_fallback_target: r?.dispatch_fallback_target ?? null,
@@ -89,6 +96,8 @@ async function load() {
         selfcheck: !!r?.review?.selfcheck,
         auto_close_project: !!r?.review?.auto_close_project,
         checkers: r?.review?.checkers ?? 1,
+        // exec: 锚点总闸（缺省开，与后端 BoardReviewConfig::default 同源）。
+        exec_anchors_enabled: r?.review?.exec_anchors_enabled !== false,
         required_checks: r?.review?.required_checks ?? {},
       },
       budget: {
@@ -117,8 +126,8 @@ async function load() {
   }
 }
 
-// 开关组（渲染顺序 = 自动化链路顺序：拆解 → 验收 → 收货 → 父单收口 →
-// 取证/项目收口（P4）→ 无限模式）。
+// 开关组（渲染顺序 = 自动化链路顺序：拆解 → 派发匹配（本地专家）→ 验收 →
+// 收货 → 父单收口 → 取证/项目收口（P4）→ 无限模式）。
 const toggles = computed(() =>
   flags.value
     ? [
@@ -127,6 +136,12 @@ const toggles = computed(() =>
           label: '拆解自动发车',
           desc: 'AI 拆解完成后自动确认子单并派发，不再等人工点确认（拆解失败仍会转人工）',
           value: flags.value.plan.auto_confirm,
+        },
+        {
+          key: 'expert_auto',
+          label: '使用本地专家',
+          desc: '自动派发没有显式指派执行者时，优先按子单职能/标签匹配已雇用的专家来执行（专家职能精确匹配 → 职能 → 标签词面逐级降级，全不命中落通用子代理）；关闭 = 自动派发一律走通用子代理，专家只在拆解计划显式点名 expert:<slug> 时执行。专家名册为空或专家模式未启用时本开关无效果',
+          value: flags.value.expert_auto,
         },
         {
           key: 'auto_review',
@@ -151,6 +166,12 @@ const toggles = computed(() =>
           label: '验收取证（向执行节点追问）',
           desc: '验收 agent 证据不足时可向执行该单的节点发一轮取证请求，等证据回报后做二次验收再下结论（只追问一轮，不循环）',
           value: flags.value.review.selfcheck,
+        },
+        {
+          key: 'review.exec_anchors_enabled',
+          label: 'exec 锚点验收（命令实测）',
+          desc: '验收标准里的 [CHECK] exec: 锚点在本机锚点根目录实测执行（退出码 0 = 过）：构建/测试类命令按交付物技术栈自动核验。危险命令形态被黑名单拒绝，环境缺工具时诚实跳过不计失败；关闭后 exec: 锚点一律跳过（验收回落语义评审）',
+          value: flags.value.review.exec_anchors_enabled,
         },
         {
           key: 'review.auto_close_project',

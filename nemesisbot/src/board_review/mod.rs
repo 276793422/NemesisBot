@@ -1088,6 +1088,9 @@ async fn review_issue(
                 "passed": nemesis_board::all_passed(&anchor_results),
                 "total": anchor_results.len(),
                 "detail": nemesis_board::render_anchor_summary(&anchor_results),
+                // R3 反馈分流（2026-12-02）：编写面诊断（疑似描述混入）只
+                // 投审计面——worker FAIL 文本已是可执行指引，不再携带编写课。
+                "authoring_notes": nemesis_board::render_anchor_authoring_notes(&anchor_results),
                 "checked_at": chrono::Local::now().to_rfc3339(),
             }
         });
@@ -1958,6 +1961,9 @@ async fn review_issue(
                 "passed": nemesis_board::all_passed(&anchor_results),
                 "total": anchor_results.len(),
                 "detail": nemesis_board::render_anchor_summary(&anchor_results),
+                // R3 反馈分流（2026-12-02）：编写诊断只投审计面（整包账），
+                // 不进 worker FAIL 文本。
+                "authoring_notes": nemesis_board::render_anchor_authoring_notes(&anchor_results),
             })
         };
         crate::review_ledger::coding_delivery_record(

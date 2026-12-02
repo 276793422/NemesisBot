@@ -799,6 +799,7 @@ pub(super) fn try_parent_remediation(
         store,
         &candidates,
         &backend_of,
+        &nemesis_web::handlers::experts::live_experts_roster(),
         rem.id,
         &nemesis_board::Actor::system("board-review"),
         true,

@@ -531,16 +531,19 @@ impl HttpProvider {
                 // fallback 链不轮转。unwrap_or_default 只留给 4xx 路径（状态码
                 // 本身已定类）。成功体有帽（BUG-20261115-024）：超限中途断开
                 // →Unknown + "response body exceeds limit" 前缀（可重试）。
-                let body = match crate::body_cap::read_success_body(resp).await {
+                // 读侧墙钟（NB-123 同族收口，2026-12-02 批 A）：chunk() 读
+                // 循环 client 级 .timeout() 不兜底，与下方 SSE 臂同一根线。
+                let body = match crate::body_cap::read_success_body_deadline(
+                    resp,
+                    crate::body_cap::read_deadline(stream_timeout_secs),
+                    &provider_name,
+                    &model,
+                )
+                .await
+                {
                     Ok(b) => b,
                     Err(e) => {
-                        let _ = tx
-                            .send(Err(crate::body_cap::to_failover_error(
-                                &provider_name,
-                                &model,
-                                e,
-                            )))
-                            .await;
+                        let _ = tx.send(Err(e)).await;
                         return;
                     }
                 };
@@ -1338,9 +1341,15 @@ impl LLMProvider for HttpProvider {
         // BUG-20261029-153：此前归 Format 不可重试，fallback 链在 body 断连
         // 时直接终止不轮转）。下方 from_str 的解析错误才是 Format（应用层）。
         // 成功体有帽（BUG-20261115-024）：超限中途断开→Unknown + 前缀锚。
-        let raw_response_text = crate::body_cap::read_success_body(resp)
-            .await
-            .map_err(|e| crate::body_cap::to_failover_error(&self.config.name, model, e))?;
+        // 读侧墙钟（NB-123 同族收口，2026-12-02 批 A）：非流式臂的 chunk()
+        // 读循环同样不受 client 级 .timeout() 兜底。
+        let raw_response_text = crate::body_cap::read_success_body_deadline(
+            resp,
+            crate::body_cap::read_deadline(self.config.timeout_secs),
+            &self.config.name,
+            model,
+        )
+        .await?;
         let data: serde_json::Value =
             serde_json::from_str(&raw_response_text).map_err(|e| FailoverError::Format {
                 provider: self.config.name.clone(),

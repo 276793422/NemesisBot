@@ -501,6 +501,21 @@ pub fn build_cluster_agent_loop(
     if let Some(ref boundary) = tool_config.workspace_boundary {
         agent_loop.set_workspace_boundary(boundary.clone());
     }
+    // F2 睡眠累计预算（等待事件化计划 2026-12-02）：集群 worker 是纯
+    // worker 形态（无用户交互语境，sleep 合法性为零）——装配 sleep 累计
+    // 预算闸，治理 mini 模型自创长眠循环。三态解析单点 =
+    // BoardWorkerConfig::resolved_sleep_budget_secs（显式 0=关 / 显式 n=
+    // 钉死 / 缺省 = review_wait_secs×2 派生）。与项目 loop 臂（spec.rs）
+    // 同一 config 键同一解析——严禁两套。
+    if let Some(total) = cfg.board.as_ref().and_then(|b| {
+        b.worker
+            .resolved_sleep_budget_secs(b.discussion.review_wait_secs)
+    }) {
+        tool_config.sleep_budget = Some(nemesis_agent::loop_tools::SleepBudget::new(total));
+        info!(
+            "[AgentFactory] cluster worker sleep budget armed: {total}s total (board.worker.max_sleep_total_secs)"
+        );
+    }
     // Cluster agent does not use executor separation yet (B.0 scope: main agent
     // only). Pass None → all tools stay local. 常驻路由同不理（worker 执行
     // 语境是任务级一次性装配，无 tasks.db 持久实体可解析）。

@@ -1563,6 +1563,10 @@ impl ModuleHandler for BoardHandler {
                     .and_then(|v| v.as_i64())
                     .ok_or("missing field: activity_id")?;
                 let issue = store.rollback_decision(activity_id)?;
+                // 环节封存回滚衔接（批 3）：决策回滚后同向 revert 单上
+                // 📦 封存 commit（revert 非 reset，历史保留）。exec_root
+                // 裁决与跳过面在 seal 侧统一（seal_revert_on_rollback）。
+                seal_revert_on_rollback(&store, &issue);
                 tracing::info!(
                     "[Board] audit.rollback activity={activity_id} issue={} → in_review",
                     issue.number
@@ -1902,6 +1906,10 @@ fn board_config_set(
             "auto_accept" => board.auto_accept = need_bool(value)?,
             "auto_close_parent" => board.auto_close_parent = need_bool(value)?,
             "allow_local_dispatch" => board.allow_local_dispatch = need_bool(value)?,
+            // 本地档专家自动阶梯（专家自动阶梯计划；默认 true）。false 回
+            // 旧形态：自动派发无显式指派恒 self 通用子代理，专家仅显式
+            // `expert:<slug>` 定向可命中。
+            "expert_auto" => board.expert_auto = need_bool(value)?,
             "unlimited_mode" => {
                 let v = need_bool(value)?;
                 // 矛盾态硬拒（关闭方向）：autonomy=autonomous
@@ -1979,8 +1987,8 @@ fn board_config_set(
             "review.require_check_plan" => {
                 board.review.require_check_plan = need_bool(value)?;
             }
-            // exec 锚点开关 + 超时（默认关=诚实 skipped 注记，
-            // 不进结果组；开=锚点命令在项目根执行，exit 0=过）。
+            // exec 锚点开关 + 超时（缺省开=锚点命令在锚点根执行，exit 0=过；
+            // 关=诚实 skipped 注记，不进结果组）。
             "review.exec_anchors_enabled" => board.review.exec_anchors_enabled = need_bool(value)?,
             "review.exec_anchor_timeout_secs" => {
                 board.review.exec_anchor_timeout_secs = value
@@ -2220,7 +2228,7 @@ fn board_config_set(
             _ => {
                 return Err(format!(
                     "未知或不允许的 board 配置键：{key}（允许：auto_review / auto_accept / \
-                 auto_close_parent / allow_local_dispatch / unlimited_mode / autonomy / conflict_auto_resolve / dispatch_fallback / \
+                 auto_close_parent / allow_local_dispatch / expert_auto / unlimited_mode / autonomy / conflict_auto_resolve / dispatch_fallback / \
                  dispatch_fallback_target / fingerprint_weighting / \
                  max_redispatch / dispatch_timeout_secs / worker_max_inflight / \
                  worker.tool_trim.enabled / \

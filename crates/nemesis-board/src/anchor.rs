@@ -21,16 +21,17 @@
 //! （「应用 ` # ` 分隔注释」）——歧义输入宁 WARN 不假 FAIL，重派前先给
 //! 编写者纠错线索。
 //!
-//! **exec: 锚点（config 闸门默认关）**：`[CHECK] exec:<命令>` 在锚点
+//! **exec: 锚点（config 闸门默认开，2026-12-02 用户拍板；看板配置页可关）**：
+//! `[CHECK] exec:<命令>` 在锚点
 //! 根目录（项目目录在场优先，否则 workspace 根）以子进程执行命令，退出码
 //! 0 = 过、非 0 = 不过。服务「表现层零可执行验证手段」（21 个 JS 文件全
-//! 靠人眼的教训）。护栏三件：[`ExecAnchorPolicy`]（默认
-//! [`ExecAnchorPolicy::Disabled`]，须 `board.review.exec_anchors_enabled`
-//! 显式开启）+ 单条执行超时（默认 120s，超时 = 不过）+ 输出截断（防大输
+//! 靠人眼的教训）。护栏三件：[`ExecAnchorPolicy`]（
+//! `board.review.exec_anchors_enabled`
+//! 总闸，缺省 true）+ 单条执行超时（默认 120s，超时 = 不过）+ 输出截断（防大输
 //! 出撑爆评论/planner prompt）。关闭时 exec 锚点**诚实跳过并注记**
 //! （[`run_anchors_dual_ext`] 的第二返回值），不做 PASS 也不做 FAIL——
 //! 跳过项进提示/评论，不进失败集（否则会触发重派，重蹈假红病灶）。planner
-//! 对可运行时验证的子单**应**产出此形态（改动二翻转；按交付物技术栈
+//! 对可运行时验证的子单**应**产出此形态（按交付物技术栈
 //! 选命令）。两道闸护航：解析期危险命令黑名单（[`validate_exec_anchor_command`]
 //! 删除/网络外联/任意代码执行形态直接拒绝）+ 环境依赖探针（
 //! [`run_exec_anchor`]：命令解释器/关键工具缺失 = 诚实 SKIP 不计失败不进
@@ -63,11 +64,6 @@ const EXEC_OUTPUT_TAIL_CHARS: usize = 1024;
 
 /// 锚点行前缀（trim 后判定；planner 指令段使用同一标记）。
 pub const ANCHOR_PREFIX: &str = "[CHECK]";
-
-/// re: 模式疑似描述混入的失败面诊断（编写面提示，只挂在 FAIL 明细尾部——
-/// PASS 不噪音）。
-const PROSE_PATTERN_HINT: &str =
-    "\n提示：pattern 含空白/非 ASCII，疑似描述混入，应用 ` # ` 分隔注释";
 
 /// 按首个**引号外**的 ` # ` 切掉行尾显式注释，返回（前段, 是否有显式注释）
 /// ——统一定义，re:/exec:/file: 各臂共用。
@@ -147,9 +143,9 @@ fn strip_wrap_quotes(pattern: &str) -> &str {
 /// - **安装 WARN 用窄档**（[`pattern_looks_like_prose_strict`]）：含空白才
 ///   疑似——多词自然语言描述的强信号。纯 CJK 无空白（`re:交付完成`，planner
 ///   提示词自己推荐的形态）是合法匹配式，WARN 是误报噪音。
-/// - **FAIL 提示用宽档**（本函数）：含空白**或**非 ASCII——FAIL 时的提示
-///   是零成本诊断（PASS 不噪音），CJK 模式失配也值得提醒「可能把描述写进
-///   了匹配式」。
+/// - **编写诊断用宽档**（本函数，R3 反馈分流后唯一失败面消费点 =
+///   [`authoring_note`]）：含空白**或**非 ASCII——审计面诊断零成本（只挂
+///   FAIL 条目），CJK 模式失配也值得提醒「可能把描述写进了匹配式」。
 fn pattern_looks_like_prose(pattern: &str) -> bool {
     pattern.chars().any(|c| c.is_whitespace() || !c.is_ascii())
 }
@@ -167,15 +163,6 @@ fn warn_if_prose_pattern(pattern: &str, explicit_comment: bool, raw: &str) {
         tracing::warn!(
             "[Anchor] re: 模式疑似混入描述文本（含空白且未用 ` # ` 分隔注释），已照常安装；若本意为「pattern + 注释」请改写为 `<pattern> # <注释>`：{raw}"
         );
-    }
-}
-
-/// 失败面编写诊断：prose 形模式未命中时在 FAIL 明细尾部追加提示（PASS 不加）。
-fn prose_pattern_hint(pattern: &str) -> &str {
-    if pattern_looks_like_prose(pattern) {
-        PROSE_PATTERN_HINT
-    } else {
-        ""
     }
 }
 
@@ -200,7 +187,7 @@ pub enum AnchorKind {
     /// `re:<正则>` — 对 worker delivery 文本（验收输入）正则匹配。
     ContentRegex,
     /// `exec:<命令>` — 在锚点根目录执行命令，退出码 0 = 过（
-    /// 受 [`ExecAnchorPolicy`] 闸门，默认不执行）。
+    /// 受 [`ExecAnchorPolicy`] 闸门，config 缺省开、看板配置页可关）。
     Exec,
 }
 
@@ -280,6 +267,47 @@ pub fn has_content_regex_anchor(acceptance_criteria: &str) -> bool {
 pub fn has_file_anchor(acceptance_criteria: &str) -> bool {
     let (anchors, _, _) = parse_anchors(acceptance_criteria);
     anchors.iter().any(|a| a.kind.is_file_anchor())
+}
+
+/// R2 锚点契约块（NB-6 根修，2026-12-02）：AC 含 `[CHECK]` 锚点时的派发
+/// 任务文本注入段——worker 第 1 轮就知道每类锚点**查什么**（re: 查交付
+/// 评论 / file: 查交付文件 / exec: 查命令退出码），消「worker 修文件而
+/// 锚点查评论」的判定对象错位（NB-6 三轮熔断链的 ②③ 环节：修对象 ≠
+/// 判定对象，努力与闸门永不相交）。**单点实现**：本地档与集群档任务文本
+/// 构造同源消费（`build_dispatch_prompt` 唯一注入点——手动派发/FAIL 重派/
+/// autopilot 全走 dispatch_issue_core 单一漏斗），严禁两套文案两套语义。
+/// AC 无锚点 = `None`（prompt 字节与无锚点时一致，不破 prompt cache）。
+/// 纯函数（无 IO），单测直测。
+pub fn anchor_contract_block(acceptance_criteria: Option<&str>) -> Option<String> {
+    let ac = acceptance_criteria?;
+    let (anchors, _, _) = parse_anchors(ac);
+    if anchors.is_empty() {
+        return None;
+    }
+    let mut s = String::from(
+        "[验收锚点契约（系统注入，交付前必读）]\n\
+         本单验收标准含 [CHECK] 锚点，验收时由系统自动核验（全部通过后才进入 AI 语义评审）。判定对象逐类说明：\n",
+    );
+    if anchors.iter().any(|a| a.kind == AnchorKind::ContentRegex) {
+        s.push_str(
+            "- re: 锚点匹配的是你的**交付评论**文本（单行，不跨换行）：交付评论里必须包含一行命中该模式的文字。修文件、改代码都过不了它——只有评论里有命中行才算过；模式中 ` # ` 之后是编写注释，不参与匹配。\n",
+        );
+    }
+    if anchors.iter().any(|a| a.kind.is_file_anchor()) {
+        s.push_str(
+            "- file: 锚点匹配的是**交付文件**的存在/内容（路径相对执行根）：确保文件真实在场且内容含目标；只在交付评论里声称「已写入」不算过。\n",
+        );
+    }
+    if anchors.iter().any(|a| a.kind == AnchorKind::Exec) {
+        s.push_str(
+            "- exec: 锚点在锚点根目录执行命令，退出码 0 = 过（执行总闸关闭或环境缺工具时系统诚实跳过，不计失败）。\n",
+        );
+    }
+    s.push_str(
+        "交付自检：逐条核对上述锚点后再交付——自检对象必须与锚点对象一致（评论类查评论、文件类查文件、命令类实跑命令），不要拿文件内容冒充评论命中，也不要拿评论声明冒充文件内容。\n\
+         [契约结束]\n\n",
+    );
+    Some(s)
 }
 
 /// 解析验收标准：`[CHECK]` 行 → 锚点，其余行（含无法解析的 `[CHECK]` 行）
@@ -965,9 +993,16 @@ fn run_one(
                     if re.is_match(&cleaned) {
                         (true, format!("交付文本命中 /{pattern}/"))
                     } else {
+                        // R3 反馈分流（NB-6，2026-12-02）：re: 判定对象 =
+                        // 交付评论文本，FAIL 反馈恒为可执行指引（worker
+                        // 第 2 轮即知怎么补——把验收行补进交付评论）。编写
+                        // 面诊断（疑似描述混入）不进 worker 文本，改投审计
+                        // 面（[`authoring_note`]）。
                         (
                             false,
-                            format!("交付文本未命中 /{pattern}/{}", prose_pattern_hint(pattern)),
+                            format!(
+                                "交付文本未命中 /{pattern}/。你的交付评论必须包含一行匹配 /{pattern}/ 的文字——请把该验收行补进交付评论后重新交付"
+                            ),
                         )
                     }
                 }
@@ -1031,10 +1066,10 @@ fn read_and_match(anchor: &AnchorCheck, root: &Path) -> (bool, String) {
                     if re.is_match(&content) {
                         (true, format!("文件命中 /{pattern}/"))
                     } else {
-                        (
-                            false,
-                            format!("文件未命中 /{pattern}/{}", prose_pattern_hint(pattern)),
-                        )
+                        // R3 反馈分流：编写诊断（疑似描述混入）不进
+                        // worker 文本（改投审计面 [`authoring_note`]）；
+                        // 文件锚点对象明确，FAIL 反馈保持纯事实形态。
+                        (false, format!("文件未命中 /{pattern}/"))
                     }
                 }
                 Err(e) => (false, format!("正则编译失败（{e}）")),
@@ -1204,6 +1239,36 @@ pub fn render_anchor_failures(results: &[AnchorResult]) -> String {
             r.anchor.kind.as_str(),
             r.detail
         ));
+    }
+    out
+}
+
+/// 单条锚点的编写面诊断（R3 反馈分流，2026-12-02）：正则类锚点 FAIL 且
+/// 模式含空白/非 ASCII（[`pattern_looks_like_prose`] 宽档）→「疑似描述
+/// 混入」编写建议。**只投审计/复盘面**（anchor_summary 注记），不进
+/// worker FAIL 文本——worker 收到的是可执行指引（把验收行补进交付评论），
+/// 不是编写课；疑似描述混入是给 planner/编写者的反思材料。
+fn authoring_note(anchor: &AnchorCheck) -> Option<&'static str> {
+    let pattern = anchor.pattern.as_deref()?;
+    let prose_worthy = matches!(
+        anchor.kind,
+        AnchorKind::ContentRegex | AnchorKind::FileRegex
+    );
+    if prose_worthy && pattern_looks_like_prose(pattern) {
+        Some("pattern 含空白/非 ASCII，疑似描述混入，应用 ` # ` 分隔注释")
+    } else {
+        None
+    }
+}
+
+/// 编写面诊断汇总（审计面渲染；仅 FAIL 锚点逐条，空串 = 无诊断）。消费点：
+/// 评审侧 anchor_summary 注记（deliveries.payload / coding_delivery 整包账）。
+pub fn render_anchor_authoring_notes(results: &[AnchorResult]) -> String {
+    let mut out = String::new();
+    for r in results.iter().filter(|r| !r.passed) {
+        if let Some(note) = authoring_note(&r.anchor) {
+            out.push_str(&format!("- ⚠ `{}`：{}\n", r.anchor.raw, note));
+        }
     }
     out
 }

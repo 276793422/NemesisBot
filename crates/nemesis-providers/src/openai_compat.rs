@@ -370,9 +370,15 @@ impl LLMProvider for OpenAICompatProvider {
         // （可重试，与 send 路径同判）；解析失败→Format 带 body 摘要
         //（应用层，不可重试）。成功体有帽（BUG-20261115-024）：超限中途
         // 断开→Unknown + "response body exceeds limit" 前缀（可重试）。
-        let raw = crate::body_cap::read_success_body(resp)
-            .await
-            .map_err(|e| crate::body_cap::to_failover_error(&self.config.name, model, e))?;
+        // 读侧墙钟（NB-123 同族收口，2026-12-02 批 A）：本 lane 只有
+        // client 级 .timeout()，chunk() 读循环上游静默停流时永久挂死。
+        let raw = crate::body_cap::read_success_body_deadline(
+            resp,
+            crate::body_cap::read_deadline(self.config.timeout_secs),
+            &self.config.name,
+            model,
+        )
+        .await?;
         let data: serde_json::Value =
             serde_json::from_str(&raw).map_err(|e| FailoverError::Format {
                 provider: self.config.name.clone(),

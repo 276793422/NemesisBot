@@ -210,6 +210,13 @@ pub struct BoardFlagConfig {
     /// 派发面（集群部署开闸后 master 本机也进池参与匹配——执行位置变化
     /// 必须是用户决策）。
     pub allow_local_dispatch: bool,
+    /// 本地档专家自动阶梯（专家自动阶梯计划；默认 **true** = 新默认）：
+    /// 本地档自动派发无显式指派时优先匹配已雇用专家（职能/标签词面对应，
+    /// L1 双匹配 → L2 profession → L3 tags 词面逐级降级，全灭落 self 通用
+    /// 子代理）。false 回旧形态（自动派发恒 self，专家仅显式
+    /// `expert:<slug>` 定向）。名册空 / 专家模式关
+    /// （`agents.experts.enabled=false`）同效直跳 self——投影面已归零。
+    pub expert_auto: bool,
     /// 验收 agent 行为配置（全自动流转；`board.review` 段）。
     pub review: BoardReviewConfig,
     /// 自动流转预算保险丝（全自动流转；`board.budget` 段；0 = 该项关闭）。
@@ -322,6 +329,7 @@ impl Default for BoardFlagConfig {
             dispatch_fallback_target: None,
             worker_max_inflight: 1,
             allow_local_dispatch: false,
+            expert_auto: true,
             review: BoardReviewConfig::default(),
             budget: BoardBudgetConfig::default(),
             archive: BoardArchiveConfig::default(),
@@ -440,6 +448,34 @@ pub struct BoardWorkerConfig {
     /// 不产生任何行为）。经 config mtime 热感知（check_config_reload 同链），
     /// 改动无需重启。
     pub tool_trim: BoardToolTrimConfig,
+    /// worker 形态 sleep 累计预算秒数（F2 睡眠治理，等待事件化计划
+    /// 2026-12-02）：board 派发 worker loop（项目 loop / 集群 worker loop）
+    /// 的**单 loop 累计** sleep 总秒数上限——治理「不该等的时候乱等」
+    /// （mini 模型无视任务模板自创长眠循环）。超限 = 诚实截断 + 回灌定稿
+    /// 指引（Ok 文本非 Err——模型自行走「按已有信息定稿注记评审不足」
+    /// 分支）。三态：None（缺省）= 按 `board.discussion.review_wait_secs`
+    /// 现读值 × 2 派生（等两轮评审等待的余量；见
+    /// [`Self::resolved_sleep_budget_secs`]）；显式 0 = 关（无界，旧行为）；
+    /// 显式 n = 钉死 n。**主对话 loop / run/acp headless 不装配该闸**
+    /// （用户交互场景 sleep 合法——定时轮询等；闸只进纯 worker 形态）。
+    #[serde(default)]
+    pub max_sleep_total_secs: Option<u64>,
+}
+
+impl BoardWorkerConfig {
+    /// F2 睡眠预算解析（单一真相源，装配点共用）：返回 None = 不装配预算
+    /// 闸（无界）。三态映射见 [`BoardWorkerConfig::max_sleep_total_secs`]。
+    pub fn resolved_sleep_budget_secs(&self, review_wait_secs: u32) -> Option<u64> {
+        match self.max_sleep_total_secs {
+            Some(0) => None,
+            Some(n) => Some(n),
+            // 派生值 0（review_wait_secs=0 不等直接裁决）同「关」语义。
+            None => {
+                let derived = 2 * u64::from(review_wait_secs);
+                (derived > 0).then_some(derived)
+            }
+        }
+    }
 }
 
 /// 职能工具供给裁剪（`board.worker.tool_trim` 段）。
@@ -512,11 +548,13 @@ pub struct BoardReviewConfig {
     /// （保留注入防线与三态 JSON 契约，关闭取证/经验）。无法识别的值安全
     /// 回落 thorough（宁可全量也不放水）。
     pub tier: String,
-    /// exec: 锚点执行开关（+ 激活；代码默认 false = 安全缺省不变，
-    /// 三机环境配置开启）。开启后 `[CHECK] exec:<命令>` 在锚点根目录以子进程
-    /// 执行，退出码 0 = 过。planner 对可运行时验证的子单应产出此形态（
-    /// 改动二），危险命令形态解析期黑名单拒绝；环境依赖缺失诚实跳过不进
-    /// 失败集（探针闸）。
+    /// exec: 锚点执行开关（+ 激活；代码默认 **true**（2026-12-02 用户
+    /// 拍板翻开——exec 锚点定性为验收取证面开关，与安全 8 层危险闸零关系，
+    /// worker 命令照常走全管线；内置防线已齐：危险命令黑名单/单条超时/
+    /// 输出截尾/环境探针诚实 SKIP）。开启后 `[CHECK] exec:<命令>` 在锚点
+    /// 根目录以子进程执行，退出码 0 = 过。planner 对可运行时验证的子单应
+    /// 产出此形态（改动二），危险命令形态解析期黑名单拒绝；环境依赖缺失
+    /// 诚实跳过不进失败集（探针闸）。
     pub exec_anchors_enabled: bool,
     /// exec: 锚点单条执行超时秒数（默认 120；超时 = 不过 + kill）。
     pub exec_anchor_timeout_secs: u64,
@@ -729,7 +767,9 @@ impl Default for BoardReviewConfig {
             auto_close_project: false,
             checkers: 1,
             tier: "thorough".to_string(),
-            exec_anchors_enabled: false,
+            // 2026-12-02 用户拍板翻开（验收取证面开关，非安全闸；防线内
+            // 置——黑名单/超时/截尾/环境探针 SKIP）。看板配置页可关。
+            exec_anchors_enabled: true,
             exec_anchor_timeout_secs: 120,
             failure_retries: 1,
             max_unsure_streak: 2,

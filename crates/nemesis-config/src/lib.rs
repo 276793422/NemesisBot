@@ -1240,6 +1240,11 @@ mod recall_gate_config_tests;
 #[cfg(test)]
 mod attendance_tests;
 
+// F2 睡眠累计预算（board.worker.max_sleep_total_secs）：serde 缺省铁律 /
+// 三态解析（缺省派生 / 显式 0=关 / 显式 n=钉死）/ roundtrip 测试。
+#[cfg(test)]
+mod board_worker_sleep_budget_tests;
+
 // 自治模式总开关：serde 缺省 / 矛盾态加载期降级测试。
 #[cfg(test)]
 mod autonomy_tests;

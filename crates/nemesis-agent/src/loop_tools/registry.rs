@@ -42,7 +42,7 @@ pub fn register_default_tools() -> HashMap<String, Box<dyn Tool>> {
     // 图片路径进 tool_images 槽随 tool 轮落史；vision=no 由 dispatch 层
     // vision 前置闸零 IO 拒绝）。
     tools.insert("read_image".to_string(), Box::new(ReadImageTool::default()));
-    tools.insert("sleep".to_string(), Box::new(SleepTool));
+    tools.insert("sleep".to_string(), Box::new(SleepTool::default()));
     tools
 }
 
@@ -172,6 +172,14 @@ pub struct SharedToolConfig {
     /// 注册 / 测试形态）。executor 子进程按同根注入（NEMESISBOT_EXECUTOR_
     /// WORKSPACE），保证 Layer-1 分离后写路径仍受同一边界约束。
     pub workspace_boundary: Option<Arc<WorkspaceBoundary>>,
+    /// F2 睡眠累计预算（等待事件化计划 2026-12-02）：worker 形态（项目
+    /// loop / 集群 worker loop）装配的 sleep 总秒数上限。Some 时
+    /// register_shared_tools 把基线 `sleep` 工具替换为带预算实例
+    /// （workspace_boundary 替换块同款先例）——超限诚实截断 + 回灌定稿
+    /// 指引，治理 mini 模型自创长眠循环。None（Default）= 不装配（无界，
+    /// 主对话 / run / acp headless / exec_worker 哑执行——用户交互场景
+    /// sleep 合法，闸只进纯 worker 形态）。
+    pub sleep_budget: Option<super::misc::SleepBudget>,
     /// 知识库重定向（天工系统 v1，2026-11-26）：read_file / write_file /
     /// edit_file（含 append）/ multiedit 四工具入口的三件套路径重定向
     /// 句柄（KnowledgeHandle mtime 缓存，knowledge.set 写盘后下一次工具
@@ -440,6 +448,16 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
         tools.insert(
             "read_file".to_string(),
             Box::new(ReadFileTool::default().with_knowledge(k)),
+        );
+    }
+
+    // F2 睡眠累计预算（等待事件化计划 2026-12-02）：worker 形态装配了
+    // 预算时，基线 sleep 换成带预算实例（workspace_boundary 替换块同款
+    // 先例）。无预算 = 基线无界形态零行为变化。
+    if let Some(ref budget) = config.sleep_budget {
+        tools.insert(
+            "sleep".to_string(),
+            Box::new(super::misc::SleepTool::with_budget(budget.clone())),
         );
     }
 
@@ -1155,6 +1173,7 @@ pub fn register_extended_tools(
         skills_install_gate_slot: None,
         security: None,
         workspace_boundary: None,
+        sleep_budget: None,
         knowledge: None,
         todo: None,
         background_registry: None,

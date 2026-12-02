@@ -85,11 +85,22 @@ pub async fn run_planner(
         cluster_profile.as_deref(),
     );
     if let Some(secs) = discussion_wait_secs {
+        // 等待事件化 2026-12-02 批 4：节奏模板条件注入——本地档（无集群
+        // 画像 = 派发必落本机，worker 真实工具面含 board_wait）点名
+        // board_wait post/wait 事件化节奏（「sleep → 轮询」盲睡退役）；
+        // 集群档维持现节奏（board_discuss 是集群 worker 专属工具，跨节点
+        // 事件传导首批不做——同一 planner 输出面二选一，判定锚 = 集群
+        // 画像在缺，严禁两套实现）。
+        let cadence = if cluster_profile.is_some() {
+            "「board_discuss 发帖 @all 邀请 → sleep → 无 content 读取臂轮询本单线程」节奏"
+        } else {
+            "「board_wait action=post 发帖 @all 邀请评审 → board_wait action=wait \
+             （timeout_secs=该等待预算）阻塞等回复，回复到达即唤醒裁决」节奏"
+        };
         prompt.push_str(&format!(
             "\n# 讨论评审等待预算\n\
              board.discussion.review_wait_secs = {secs}s（0=不等直接裁决）。\
-             需求模糊拆多变体时：定稿单 description 写明该等待预算与 \
-             「board_discuss 发帖 @all 邀请 → sleep → 无 content 读取臂轮询本单线程」节奏；\
+             需求模糊拆多变体时：定稿单 description 写明该等待预算与 {cadence}；\
              预算耗尽按已有信息定稿，交付注记「评审不足」。\n"
         ));
     }

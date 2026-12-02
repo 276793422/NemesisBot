@@ -42,6 +42,7 @@ pub mod store;
 pub mod team_memory;
 pub mod timeline;
 pub mod touchpoint;
+pub mod wait;
 pub mod watcher;
 pub mod wrapup;
 
@@ -49,9 +50,9 @@ pub use ac_gen::generate_acceptance_criteria;
 pub use anchor::{
     ANCHOR_PREFIX, AnchorCheck, AnchorKind, AnchorResult, EXEC_ANCHOR_DEFAULT_TIMEOUT_SECS,
     ExecAnchorPolicy, RejectedAnchor, RequiredCheckGap, all_passed, has_content_regex_anchor,
-    parse_anchors, render_anchor_failures, render_anchor_summary, render_required_check_gaps,
-    required_check_gaps, resolve_subtree_path, run_anchors, run_anchors_dual, run_anchors_dual_ext,
-    validate_anchor_path_shape, validate_anchor_roots,
+    parse_anchors, render_anchor_authoring_notes, render_anchor_failures, render_anchor_summary,
+    render_required_check_gaps, required_check_gaps, resolve_subtree_path, run_anchors,
+    run_anchors_dual, run_anchors_dual_ext, validate_anchor_path_shape, validate_anchor_roots,
 };
 pub use arbitrator::{
     NodeCandidate, SkipRecord, WakeInput, WakePlan, has_mentions, mentions_node,
@@ -134,4 +135,5 @@ pub use touchpoint::{
     TouchpointAuditEvent, append_audit_event, can_transition as can_transition_touchpoint,
     default_action_for,
 };
+pub use wait::{ReplyWaitRegistry, WaitRegistration, WaitReply, accept_comment};
 pub use wrapup::render_project_report;

@@ -91,6 +91,12 @@ mod board_review_assets;
 /// 数据面/闸在 nemesis-web board_unavailable（同源）。
 #[cfg(all(feature = "board", feature = "cluster"))]
 mod board_unavailable;
+/// 评审回复等待原语（等待事件化 2026-12-02）：board_wait 工具——本地
+/// 派发 worker 的讨论发帖（post）+ 阻塞等回复（wait，事件唤醒 + 轮询
+/// 兜底 + 预算超时诚实）。注册面：主 loop + 项目 loop（cluster worker
+/// 不装——跨节点事件传导首批不做，内核单点 nemesis_board::wait）。
+#[cfg(all(feature = "board", feature = "cluster"))]
+mod board_wait_tool;
 /// 反向桥客户端（goal：节点显示名 + 反向桥与多设备汇聚，一期）：
 /// 出站连远端中继、hello 握手、退避重连、conn 泵（本机 web server 字节流
 /// 搬运）、access_check 比对。旁路——任何失败不影响本机 dashboard。

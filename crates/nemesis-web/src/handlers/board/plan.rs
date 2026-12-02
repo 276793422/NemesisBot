@@ -990,6 +990,7 @@ pub fn confirm_plan(
         store,
         candidates,
         backend_of,
+        &crate::handlers::experts::live_experts_roster(),
         parent,
         subs,
         actor,

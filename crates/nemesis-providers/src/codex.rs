@@ -744,24 +744,28 @@ fn parse_sse_text(text: &str, model: &str) -> Result<crate::types::LLMResponse, 
 /// SSE 聚合解析入口：读完整事件流文本后走 `parse_sse_text`。
 /// 本接口（`chat()`）本就等完整补全才返回，增量处理无收益；关键在请求侧
 /// `stream: true` 让响应头/事件块持续到达，绕开中转链路的墙钟超时。
+/// `deadline` = 读侧绝对墙钟线（`body_cap::read_deadline`）——SSE 聚合读
+/// 走 `chunk()` 循环，client 级 `.timeout()` 不兜底（NB-123），到线即
+/// Timeout（可重试/可故障转移）。
 async fn parse_sse_response(
     resp: reqwest::Response,
     model: &str,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<crate::types::LLMResponse, FailoverError> {
     // 中途断流：客户端超时→Timeout；其余读错误诚实携带根因链（同 send 臂）。
     // 成功体有帽（BUG-20261115-024）：超限中途断开→Unknown + 前缀锚（可重试）。
-    let text = crate::body_cap::read_success_body(resp)
-        .await
-        .map_err(|e| crate::body_cap::to_failover_error("codex", model, e))?;
+    let text = crate::body_cap::read_success_body_deadline(resp, deadline, "codex", model).await?;
     parse_sse_text(&text, model)
 }
 
 /// 响应解码（自 chat() 抽出，effort 降档重试跳复用同一分派）。
 /// Content-type 分派（流式线缆）：SSE 走聚合解析；
 /// application/json（服务端忽略 stream 回整包）走既有 json 路径。
+/// `deadline` 语义见 [`parse_sse_response`]（NB-123 同族收口）。
 async fn decode_codex_response(
     resp: reqwest::Response,
     model: &str,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<LLMResponse, FailoverError> {
     let content_type = resp
         .headers()
@@ -770,7 +774,7 @@ async fn decode_codex_response(
         .unwrap_or("")
         .to_ascii_lowercase();
     if content_type.contains("text/event-stream") {
-        return parse_sse_response(resp, model).await;
+        return parse_sse_response(resp, model, deadline).await;
     }
 
     // body 读取与 JSON 解析拆分：resp.json() 一步把
@@ -779,9 +783,7 @@ async fn decode_codex_response(
     // SSE 聚合路径早已 transport_error，此路径此前未对齐）。现传输失败
     // →transport_error（可重试）；解析失败→Format 带 body 摘要。
     // 成功体有帽（BUG-20261115-024）：超限中途断开→Unknown + 前缀锚。
-    let raw = crate::body_cap::read_success_body(resp)
-        .await
-        .map_err(|e| crate::body_cap::to_failover_error("codex", model, e))?;
+    let raw = crate::body_cap::read_success_body_deadline(resp, deadline, "codex", model).await?;
     let data: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| FailoverError::Format {
             provider: "codex".to_string(),
@@ -909,7 +911,13 @@ impl LLMProvider for CodexProvider {
                         retry_after2,
                     ));
                 }
-                return decode_codex_response(resp2, &resolved_model).await;
+                return decode_codex_response(
+                    resp2,
+                    &resolved_model,
+                    // 重试跳复用同一读侧墙钟线（effort 降档重试与主跳同约束）。
+                    crate::body_cap::read_deadline(self.config.timeout_secs),
+                )
+                .await;
             }
             return Err(FailoverError::classify_http_error_body(
                 "codex",
@@ -920,7 +928,14 @@ impl LLMProvider for CodexProvider {
             ));
         }
 
-        decode_codex_response(resp, &resolved_model).await
+        decode_codex_response(
+            resp,
+            &resolved_model,
+            // 读侧墙钟（NB-123 同族收口）：SSE 聚合/JSON 两臂的 chunk() 读
+            // 循环 client 级 .timeout() 不兜底，到线即 Timeout（可重试）。
+            crate::body_cap::read_deadline(self.config.timeout_secs),
+        )
+        .await
     }
 
     fn stream_preferred(&self, _model: &str) -> bool {

@@ -412,11 +412,97 @@ impl Tool for CronTool {
 /// Maximum sleep duration: 1 hour (matches Go implementation).
 const MAX_SLEEP_SECONDS: u64 = 3600;
 
+/// worker 形态 sleep **累计预算**（F2 睡眠治理，等待事件化计划 2026-12-02）：
+/// 单 loop 内 sleep 总秒数上限——治理「不该等的时候乱等」（mini 档模型
+/// 无视任务模板自创长眠循环，白等数十分钟烧轮次）。定位是**兜底**不是
+/// 替代：事件化等待（board_wait action=wait）才是正路，预算只管模型
+/// 绕开正路硬睡的情形。
+///
+/// 计数器语义：`used_secs` 是 `Arc<AtomicU64>`——预算随工具实例（即随
+/// loop）共享，多次 `sleep` 调用累计扣减；`consume` 原子扣账返回
+/// `(granted, exhausted)`，requested 超余额时 granted = 剩余额（截断睡）
+/// 或 0（耗尽拒睡），调用方据 granted 决定睡多久、按 exhausted 回灌
+/// 诚实文本。**主对话 loop / run/acp headless 不装配**（用户交互场景
+/// sleep 合法——定时轮询等；闸只进纯 worker 形态，装配点见
+/// SharedToolConfig::sleep_budget）。
+#[derive(Clone, Debug)]
+pub struct SleepBudget {
+    total_secs: u64,
+    used_secs: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl SleepBudget {
+    pub fn new(total_secs: u64) -> Self {
+        Self {
+            total_secs,
+            used_secs: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    pub fn total_secs(&self) -> u64 {
+        self.total_secs
+    }
+
+    pub fn used_secs(&self) -> u64 {
+        self.used_secs.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 请求扣账 `requested` 秒：余额足够 → 全给；不足 → 给剩余（截断）；
+    /// 已耗尽 → 0。返回 `(granted, exhausted)`，exhausted = 本次扣账后
+    /// 余额归零（含本来就为零的情形）。
+    pub(crate) fn consume(&self, requested: u64) -> (u64, bool) {
+        let mut grant = requested;
+        let mut exhausted = false;
+        loop {
+            let used = self.used_secs.load(std::sync::atomic::Ordering::Relaxed);
+            let remaining = self.total_secs.saturating_sub(used);
+            if remaining == 0 {
+                return (0, true);
+            }
+            if grant > remaining {
+                grant = remaining;
+                exhausted = true;
+            }
+            match self.used_secs.compare_exchange(
+                used,
+                used + grant,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return (grant, exhausted),
+                Err(_) => continue, // 并发写竞态：重读重判（单 loop 单任务
+                                    // 实际串行，此臂纯防御）
+            }
+        }
+    }
+}
+
 /// A tool that sleeps for a specified duration in seconds.
 ///
 /// This is a utility tool for testing delays and timeouts.
 /// Maximum duration is 1 hour (`MAX_SLEEP_SECONDS` = 3600)。
-pub struct SleepTool;
+///
+/// 可带累计预算（F2 睡眠治理）：`with_budget` 装配 worker 形态闸——
+/// 超限诚实截断 + 回灌定稿指引；`Default` = 无界（主对话等形态，
+/// 行为与旧 unit struct 字节等价）。
+#[derive(Default)]
+pub struct SleepTool {
+    budget: Option<SleepBudget>,
+}
+
+impl SleepTool {
+    /// 无界形态（主对话/run/acp headless——用户交互 sleep 合法）。
+    pub fn unbounded() -> Self {
+        Self::default()
+    }
+
+    /// 带累计预算形态（worker loop 装配臂）。
+    pub fn with_budget(budget: SleepBudget) -> Self {
+        Self {
+            budget: Some(budget),
+        }
+    }
+}
 
 #[async_trait]
 impl Tool for SleepTool {
@@ -451,6 +537,50 @@ impl Tool for SleepTool {
                 "Duration cannot exceed {} seconds",
                 MAX_SLEEP_SECONDS
             ));
+        }
+
+        // F2 累计预算闸（worker 形态装配；无预算 = 无界路径零行为变化）。
+        // 超限**不报错**：耗尽 → 不睡直接回诚实文本（模型自行走「按已有
+        // 信息定稿注记评审不足」分支）；截断 → 睡剩余额后回灌指引——
+        // Err 会打断模型自查节奏，Ok 文本让模型自己决定下一步。
+        let seconds = if let Some(ref budget) = self.budget {
+            let (grant, exhausted) = budget.consume(seconds);
+            if grant == 0 {
+                tracing::info!(
+                    "[Sleep] budget exhausted (used {}/{}s), refusing sleep",
+                    budget.used_secs(),
+                    budget.total_secs()
+                );
+                return Ok(format!(
+                    "等待预算耗尽（已累计睡眠 {}s / 上限 {}s）。请基于现有信息定稿，并在交付评论中注记「评审不足」。",
+                    budget.used_secs(),
+                    budget.total_secs()
+                ));
+            }
+            if exhausted {
+                tracing::info!(
+                    "[Sleep] budget truncated {}s → {}s (used {}/{}s)",
+                    seconds,
+                    grant,
+                    budget.used_secs(),
+                    budget.total_secs()
+                );
+            }
+            grant
+        } else {
+            seconds
+        };
+
+        // 睡眠可观测（F1，等待事件化计划 2026-12-02）：「看起来卡死」3 秒内
+        // 从日志面定性（睡眠等待中 vs 真挂）——秒数 + 预计醒来时刻。
+        {
+            let now = chrono::Local::now();
+            let wake_at = now + chrono::Duration::seconds(seconds as i64);
+            tracing::info!(
+                "[Sleep] sleeping for {}s (wake at {})",
+                seconds,
+                wake_at.format("%Y-%m-%d %H:%M:%S")
+            );
         }
 
         sleep(Duration::from_secs(seconds)).await;

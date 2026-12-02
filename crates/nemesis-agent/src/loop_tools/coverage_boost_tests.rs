@@ -162,7 +162,7 @@ async fn test_list_empty_directory() {
 
 #[tokio::test]
 async fn test_sleep_tool() {
-    let tool = SleepTool;
+    let tool = SleepTool::default();
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
 
     // Test with seconds (minimum 1 second)
@@ -177,7 +177,7 @@ async fn test_sleep_tool() {
 
 #[tokio::test]
 async fn test_sleep_tool_invalid_duration() {
-    let tool = SleepTool;
+    let tool = SleepTool::default();
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
 
     // Test with invalid duration (should still work but handle parsing)

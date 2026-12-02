@@ -480,12 +480,48 @@ async fn agt_run_planner_discussion_wait_hint_injected() {
     assert!(first.contains("讨论评审等待预算"), "{first}");
     assert!(first.contains("review_wait_secs = 600"), "{first}");
     assert!(first.contains("0=不等直接裁决"), "{first}");
+    // 本地档（无集群画像）节奏 = board_wait 事件化（等待事件化 2026-12-02
+    // 批 4：盲睡退役 + 不再点名 worker 没有的 board_discuss）。
+    assert!(
+        first.contains("board_wait action=post"),
+        "本地档模板点名 board_wait post: {first}"
+    );
+    assert!(
+        first.contains("board_wait action=wait"),
+        "本地档模板点名 board_wait wait: {first}"
+    );
+    assert!(
+        !first.contains("board_discuss"),
+        "本地档模板不得指挥使用集群 worker 专属工具: {first}"
+    );
+
+    // 集群档（集群画像在场）维持现节奏（board_discuss 跨节点专属——首批
+    // 不做跨节点事件传导，严禁两套）。
+    run_planner(
+        &al,
+        &parent,
+        Vec::new(),
+        Some("- node-b [role=worker tags=rust]".to_string()),
+        Some(600),
+        None,
+    )
+    .await
+    .unwrap();
+    let cluster = seen.lock().unwrap()[1].clone();
+    assert!(
+        cluster.contains("board_discuss 发帖 @all 邀请"),
+        "{cluster}"
+    );
+    assert!(
+        !cluster.contains("board_wait"),
+        "集群档模板不点名本地专属工具: {cluster}"
+    );
 
     // None = 不渲染（无该段——传导面关断时不污染既有 prompt 字节）。
     run_planner(&al, &parent, Vec::new(), None, None, None)
         .await
         .unwrap();
-    let second = seen.lock().unwrap()[1].clone();
+    let second = seen.lock().unwrap()[2].clone();
     assert!(!second.contains("讨论评审等待预算"), "{second}");
     let _ = std::fs::remove_dir_all(&dir);
 }

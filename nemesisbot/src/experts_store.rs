@@ -573,8 +573,9 @@ impl ExpertsStore {
     /// 无需重启）。config 缺席/损坏 = 回落 `ExpertsPolicy::default()`
     ///（模式关 + 降级开——无可靠策略源时走保守姿态，读失败 WARN 一次
     /// 每调用）。映射是显式 fn 不是 serde（契约两侧字段同形，默认值
-    /// 相等性由单测钉住）。
-    fn policy_now(&self) -> nemesis_agent::loop_tools::ExpertsPolicy {
+    /// 相等性由单测钉住）。pub(crate)：experts_bridge 的 auto_roster
+    /// 投影同源消费（专家自动阶梯——模式关 = 名册投影为空）。
+    pub(crate) fn policy_now(&self) -> nemesis_agent::loop_tools::ExpertsPolicy {
         let Some(path) = &self.config_path else {
             return nemesis_agent::loop_tools::ExpertsPolicy::default();
         };

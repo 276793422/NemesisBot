@@ -156,6 +156,10 @@ pub fn on_issue_settled(
     issue_id: i64,
     actor: &Actor,
 ) -> Vec<String> {
+    // 环节封存臂（批 3 本地档接线）：done 落定即把执行根变更 commit 进
+    // 项目目录仓库。置于联动最前——commit 顺序 = 验收顺序，先于父单
+    // 垫升/补派波等后续动作（封存失败只 warn，不阻断下方联动）。
+    seal_on_settle(store, issue_id);
     if let Ok(issue) = store.get_issue(issue_id)
         && let Some(pid) = issue.parent_issue_id
         && let Err(e) = sync_parent_status(store, pid, actor)
@@ -166,6 +170,184 @@ pub fn on_issue_settled(
     // 不过 = no-op）。
     notify_project_review_on_parent_done(store, issue_id);
     settle_dispatch_downlink(store, cluster, issue_id, actor)
+}
+
+/// 环节封存臂（专家自动阶梯与环节封存计划 批 3 本地档接线）：单子落定
+/// done 后把执行根变更 commit 进项目目录仓库。内核唯一实现
+/// `nemesis_workflow_core::seal::seal_delivery_commit_core`（统一铁律，
+/// 用户拍板「流程尽量统一，千万不要做成两套」）——本函数只投影装配参数：
+/// - exec_root = board 项目行 directory（v12 列绑定，create_project 写入）；
+/// - summary = 最后一条评论类评论首实质行截 60（auto accept 先写验收
+///   评论再落定，本臂执行时最后一条 Comment 即验收评论；无评论 =
+///   「人工确认验收通过」）；
+/// - worker = assignee_id（缺省 `self`）；顶层父单落 done = 里程碑臂
+///   （summary=「父单收口里程碑」，无新改动时内核 `--allow-empty`）。
+///
+/// 静默跳过面（debug log，不是错误）：非 done / 伞单（容器单无工作
+/// 语义）/ 无项目归属（主工作区散单——**绝不对主工作区 add -A**）/
+/// 项目目录缺席。失败 = warn 不上抛（失败评论内核已落单）——封存是
+/// 证据面增强，不是验收闸门，不反噬落定链。
+#[cfg(feature = "cluster")]
+fn seal_on_settle(store: &Arc<BoardStore>, issue_id: i64) {
+    let Ok(issue) = store.get_issue(issue_id) else {
+        return;
+    };
+    if issue.status != IssueStatus::Done || is_umbrella_issue(&issue) {
+        return;
+    }
+    let root = match seal_exec_root_of(store, &issue) {
+        Some(r) => r,
+        None => {
+            tracing::debug!(
+                issue = %issue.number,
+                "[Seal] 无项目归属或项目目录缺席，跳过环节封存（主工作区散单绝不 add -A）"
+            );
+            return;
+        }
+    };
+    // 顶层父单收口 = 里程碑臂；子单 = 验收评论投影。
+    let summary = if issue.parent_issue_id.is_none() {
+        "父单收口里程碑".to_string()
+    } else {
+        store
+            .list_comments(issue_id)
+            .ok()
+            .and_then(|cs| {
+                cs.iter()
+                    .rev()
+                    .find(|c| c.ctype == CommentType::Comment)
+                    .map(|c| summarize_verdict(&c.content))
+            })
+            .unwrap_or_else(|| "人工确认验收通过".to_string())
+    };
+    let worker = issue
+        .assignee_id
+        .clone()
+        .unwrap_or_else(|| "self".to_string());
+    let req = nemesis_workflow_core::seal::SealRequest {
+        exec_root: &root,
+        issue_number: &issue.number,
+        issue_title: &issue.title,
+        summary: &summary,
+        worker: &worker,
+    };
+    match nemesis_workflow_core::seal::seal_delivery_commit_core(store, issue_id, &req) {
+        Ok(Some(out)) => tracing::info!(
+            issue = %issue.number,
+            sha = %out.short_sha,
+            empty = out.empty,
+            files = out.files_changed,
+            "[Seal] 本地档环节封存完成"
+        ),
+        Ok(None) => {} // 幂等跳过（reopen→done 重入不再打）
+        Err(e) => tracing::warn!(
+            "[Seal] 环节封存失败（失败评论已落单，修复原因后重试合法）：{}：{e}",
+            issue.number
+        ),
+    }
+}
+
+/// 封存执行根裁决（本地档）：单的项目行 directory（存在且为目录才返回
+/// Some）。封存臂与 audit.rollback revert 衔接共用的单一裁决点——无项目
+/// 归属（主工作区散单）/ 目录缺席 = None（调用方静默跳过）。
+fn seal_exec_root_of(
+    store: &Arc<BoardStore>,
+    issue: &nemesis_board::models::Issue,
+) -> Option<std::path::PathBuf> {
+    let dir = store.get_project(issue.project_id?).ok()?.directory?;
+    let root = std::path::PathBuf::from(&dir);
+    root.is_dir().then_some(root)
+}
+
+/// 验收评论摘要投影：跳过标记行（✅/❌ 开头）与空行，取首个实质行截
+/// 60 字符（超出加省略号）；无实质行 = 「人工确认验收通过」。
+#[cfg(feature = "cluster")]
+fn summarize_verdict(content: &str) -> String {
+    let line = content
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('✅') && !l.starts_with('❌'));
+    let mut s: String = line
+        .unwrap_or("人工确认验收通过")
+        .chars()
+        .take(60)
+        .collect();
+    if line.is_some_and(|l| l.chars().count() > 60) {
+        s.push('…');
+    }
+    s
+}
+
+/// audit.rollback 的封存回滚衔接（批 3）：决策回滚后把单上 📦 封存
+/// commit 一并 revert（非 reset，历史保留——内核
+/// `nemesis_workflow_core::seal::revert_delivery_commit_core` 唯一实现，
+/// 与封存同一统一铁律）。静默跳过面：无项目归属 / 目录缺席 / 无 📦
+/// 评论（环节未封存过）/ 里程碑 commit（无文件改动，无需 revert）。
+/// 失败 = warn + 失败评论留痕（revert 撞后续环节改动需人工裁决，内核
+/// 已 abort 保净工作树）。
+pub fn seal_revert_on_rollback(store: &Arc<BoardStore>, issue: &nemesis_board::models::Issue) {
+    let Some(root) = seal_exec_root_of(store, issue) else {
+        return;
+    };
+    let Ok(comments) = store.list_comments(issue.id) else {
+        return;
+    };
+    let Some(seal_c) = comments
+        .iter()
+        .find(|c| c.content.contains("📦 已封存 commit"))
+    else {
+        return; // 该环节未封存过 = 无可回滚物
+    };
+    if seal_c.content.contains("无文件改动") {
+        tracing::debug!(
+            issue = %issue.number,
+            "[Seal] 封存 commit 无文件改动（里程碑或集群档环节标记），rollback 无需 revert"
+        );
+        return;
+    }
+    // sha 提取：评论形态「📦 已封存 commit <sha8>（注记）：NB-N 标题」
+    // ——前缀后取 8 字符（恒 short_sha；「：」非空白，不能按词切分）。
+    let sha: String = seal_c
+        .content
+        .split("📦 已封存 commit")
+        .nth(1)
+        .map(|rest| rest.trim_start().chars().take(8).collect())
+        .unwrap_or_default();
+    if sha.is_empty() {
+        tracing::warn!(
+            issue = %issue.number,
+            "[Seal] 📦 评论缺 sha8，rollback 无法定位封存 commit"
+        );
+        return;
+    }
+    match nemesis_workflow_core::seal::revert_delivery_commit_core(
+        store,
+        issue.id,
+        &root,
+        &issue.number,
+        &sha,
+    ) {
+        Ok(new_sha) => tracing::info!(
+            issue = %issue.number,
+            reverted = %sha,
+            new = %new_sha,
+            "[Seal] rollback 衔接 revert 完成（历史保留）"
+        ),
+        Err(e) => {
+            tracing::warn!(
+                "[Seal] rollback 衔接 revert 失败（需人工处理）：{}：{e}",
+                issue.number
+            );
+            let reason: String = e.split_whitespace().collect::<Vec<_>>().join(" ");
+            let _ = store.add_comment(nemesis_board::NewComment {
+                issue_id: issue.id,
+                author: Actor::system("board"),
+                content: format!("↩️ 环节封存回滚失败：{reason}"),
+                parent_id: None,
+                ctype: CommentType::System,
+            });
+        }
+    }
 }
 
 /// 落定下行动作（B1.5 回灌接缝的簇下行实现；cfg 纪律：签名携带 cluster
@@ -212,6 +394,7 @@ pub fn settle_dispatch_downlink(
                         store,
                         &candidates,
                         &backend_of,
+                        &crate::handlers::experts::live_experts_roster(),
                         dep_id,
                         actor,
                         true,

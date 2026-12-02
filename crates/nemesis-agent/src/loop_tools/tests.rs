@@ -343,7 +343,7 @@ async fn test_delete_dir_tool() {
 
 #[tokio::test]
 async fn test_sleep_tool() {
-    let tool = SleepTool;
+    let tool = SleepTool::default();
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
     // BUG-20261112-107：字段名对齐 schema 单一真相源（`seconds`）——旧
     // 写法 `duration` 是已删除的 nemesis-tools::sleep 死模块字段名的镜像。
@@ -359,7 +359,7 @@ async fn test_sleep_tool() {
 
 #[tokio::test]
 async fn test_sleep_tool_exceeds_max() {
-    let tool = SleepTool;
+    let tool = SleepTool::default();
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
     let args = serde_json::json!({ "seconds": 4000 }).to_string();
 
@@ -370,7 +370,7 @@ async fn test_sleep_tool_exceeds_max() {
 
 #[tokio::test]
 async fn test_sleep_tool_zero_duration() {
-    let tool = SleepTool;
+    let tool = SleepTool::default();
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
     let args = serde_json::json!({ "seconds": 0 }).to_string();
 
@@ -1341,7 +1341,7 @@ async fn test_append_to_new_file() {
 
 #[tokio::test]
 async fn test_sleep_tool_seconds_object() {
-    let tool = SleepTool;
+    let tool = SleepTool::default();
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
     let args = serde_json::json!({"seconds": 1}).to_string();
     let result = tool.execute(&args, &ctx).await.unwrap();
@@ -1355,7 +1355,7 @@ async fn test_sleep_tool_seconds_object() {
 /// "missing required field 'seconds'"，夹具须对齐 schema 而非反向放宽）。
 #[test]
 fn test_sleep_tool_schema_single_truth_source() {
-    let tool = SleepTool;
+    let tool = SleepTool::default();
     let schema = tool.parameters();
     let required = schema["required"].as_array().expect("required array");
     assert_eq!(required.len(), 1);
@@ -1375,7 +1375,7 @@ fn test_sleep_tool_schema_single_truth_source() {
 /// 指向 `seconds`（模型自纠指引与 schema 同源）；`seconds` 形态放行。
 #[test]
 fn test_sleep_tool_validator_rejects_duration_alias() {
-    let tool = SleepTool;
+    let tool = SleepTool::default();
     let schema = tool.parameters();
     let rejected =
         crate::args_validator::check(&schema, &serde_json::json!({ "duration": 30 }).to_string());
@@ -1398,7 +1398,7 @@ fn test_sleep_tool_validator_rejects_duration_alias() {
 
 #[tokio::test]
 async fn test_sleep_tool_invalid_string() {
-    let tool = SleepTool;
+    let tool = SleepTool::default();
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
     let result = tool.execute("not_a_number", &ctx).await;
     assert!(result.is_err());
@@ -1406,11 +1406,122 @@ async fn test_sleep_tool_invalid_string() {
 
 #[tokio::test]
 async fn test_sleep_tool_missing_duration_field() {
-    let tool = SleepTool;
+    let tool = SleepTool::default();
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
     let args = serde_json::json!({"other": 5}).to_string();
     let result = tool.execute(&args, &ctx).await;
     assert!(result.is_err());
+}
+
+// --- F2 睡眠累计预算（等待事件化计划 2026-12-02）---
+
+/// consume 记账语义：余额内全给 / 超额截断到剩余 / 耗尽恒 (0, true)。
+#[test]
+fn test_sleep_budget_consume_accounting() {
+    let b = SleepBudget::new(10);
+    let (g, ex) = b.consume(4);
+    assert_eq!((g, ex), (4, false));
+    assert_eq!(b.used_secs(), 4);
+    // 超额截断到剩余。
+    let (g, ex) = b.consume(100);
+    assert_eq!((g, ex), (6, true));
+    assert_eq!(b.used_secs(), 10);
+    // 耗尽后恒 (0, true)，计数不再增长。
+    let (g, ex) = b.consume(1);
+    assert_eq!((g, ex), (0, true));
+    assert_eq!(b.used_secs(), 10);
+}
+
+/// 耗尽臂：不睡（零时长），回 Ok 诚实文本（预算耗尽 + 定稿指引）——
+/// Err 会打断模型自查节奏，Ok 让模型自己走「注记评审不足」分支。
+#[tokio::test]
+async fn test_sleep_tool_budget_exhausted_honest_text() {
+    let tool = SleepTool::with_budget(SleepBudget::new(0));
+    let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
+    let args = serde_json::json!({"seconds": 30}).to_string();
+    let result = tool.execute(&args, &ctx).await.unwrap();
+    assert!(result.contains("等待预算耗尽"), "实得: {result}");
+    assert!(result.contains("评审不足"), "实得: {result}");
+}
+
+/// 截断臂：预算 1s 请求睡 30s → 实睡 1s（墙钟 <5s 闸）+ 回灌
+/// "Slept for 1 seconds"；随后预算耗尽 → 第二次直接诚实文本。
+#[tokio::test]
+async fn test_sleep_tool_budget_truncation() {
+    let tool = SleepTool::with_budget(SleepBudget::new(1));
+    let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
+    let args = serde_json::json!({"seconds": 30}).to_string();
+    let start = std::time::Instant::now();
+    let result = tool.execute(&args, &ctx).await.unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "截断应只睡 1s，实耗 {:?}",
+        start.elapsed()
+    );
+    assert!(result.contains("Slept for 1 seconds"), "实得: {result}");
+    let result = tool.execute(&args, &ctx).await.unwrap();
+    assert!(result.contains("等待预算耗尽"), "实得: {result}");
+}
+
+/// 累计记账跨调用跨实例：budget 2 → 两工具实例各睡 1s 用满 → 第三次
+/// 撞耗尽。预算共享同一 Arc 计数器 = 装配点单例语义（同 loop 内无论
+/// 多少次工具调用一个总账）。
+#[tokio::test]
+async fn test_sleep_tool_budget_accumulates_across_calls() {
+    let budget = SleepBudget::new(2);
+    let tool_a = SleepTool::with_budget(budget.clone());
+    let tool_b = SleepTool::with_budget(budget);
+    let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
+    let one = serde_json::json!({"seconds": 1}).to_string();
+    assert!(
+        tool_a
+            .execute(&one, &ctx)
+            .await
+            .unwrap()
+            .contains("Slept for 1 seconds")
+    );
+    assert!(
+        tool_b
+            .execute(&one, &ctx)
+            .await
+            .unwrap()
+            .contains("Slept for 1 seconds")
+    );
+    let result = tool_a.execute(&one, &ctx).await.unwrap();
+    assert!(result.contains("等待预算耗尽"), "实得: {result}");
+}
+
+/// 无预算形态（unbounded / Default）：行为与旧 unit struct 字节等价
+/// （主对话形态零变化回归锚）。
+#[tokio::test]
+async fn test_sleep_tool_unbounded_default_equivalent() {
+    let tool = SleepTool::unbounded();
+    let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
+    let args = serde_json::json!({"seconds": 1}).to_string();
+    let result = tool.execute(&args, &ctx).await.unwrap();
+    assert_eq!(result, "Slept for 1 seconds");
+}
+
+/// register_shared_tools 装配臂：sleep_budget 在场 → 基线 sleep 被替换为
+/// 带预算实例（恒耗尽预算 = 零睡眠可断言耗尽文本）；缺席 → 无界形态。
+#[test]
+fn test_shared_tools_sleep_budget_replacement() {
+    let config = SharedToolConfig {
+        sleep_budget: Some(SleepBudget::new(0)),
+        ..Default::default()
+    };
+    let tools = register_shared_tools(&config);
+    let tool = tools.get("sleep").expect("sleep tool registered");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let result = rt
+        .block_on(tool.execute(
+            r#"{"seconds":5}"#,
+            &RequestContext::new("web", "chat1", "user1", "sess1"),
+        ))
+        .unwrap();
+    assert!(result.contains("等待预算耗尽"), "实得: {result}");
 }
 
 // --- ExecTool coverage ---
@@ -2129,7 +2240,7 @@ async fn test_exec_tool_workspace_restriction_denied() {
 
 #[tokio::test]
 async fn test_sleep_tool_duration_field() {
-    let tool = SleepTool;
+    let tool = SleepTool::default();
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
     // BUG-20261112-107：字段名对齐 schema 真相源（seconds）。
     let args = serde_json::json!({"seconds": 1}).to_string();
@@ -2140,7 +2251,7 @@ async fn test_sleep_tool_duration_field() {
 
 #[tokio::test]
 async fn test_sleep_tool_exceeds_max_duration() {
-    let tool = SleepTool;
+    let tool = SleepTool::default();
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
     let args = serde_json::json!({"seconds": 999999}).to_string();
     let result = tool.execute(&args, &ctx).await;
@@ -3637,7 +3748,7 @@ async fn test_list_directory_tool_with_files_and_dirs() {
 
 #[tokio::test]
 async fn test_sleep_tool_with_json_duration() {
-    let tool = SleepTool;
+    let tool = SleepTool::default();
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
     // BUG-20261112-107：字段名对齐 schema 真相源（seconds）。
     let args = serde_json::json!({"seconds": 1}).to_string();

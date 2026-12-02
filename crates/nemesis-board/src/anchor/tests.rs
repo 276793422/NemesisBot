@@ -173,46 +173,123 @@ fn legacy_prose_pattern_still_installs() {
     assert_eq!(anchors.len(), 1);
 }
 
-/// FAIL 面编写诊断：prose 形模式未命中 → 明细带 ` # ` 提示；命中 / ASCII
-/// 纯模式未命中 → 不加（PASS 不噪音、无嫌疑不提示）。
+/// R3 反馈分流（NB-6，2026-12-02）worker 面契约：re: FAIL 恒为可执行指引
+///（把验收行补进交付评论——不分嫌疑，判定对象就是评论）；文件正则 FAIL
+/// 保持纯事实形态；编写诊断（疑似描述混入）不进任何 worker 文本。
 #[test]
-fn fail_detail_carries_prose_hint_only_for_prose_patterns() {
+fn fail_feedback_is_actionable_guidance_without_authoring_notes() {
     let ws = temp_workspace("prose-hint");
     let (prose, _, _) = parse_anchors("[CHECK] re:交付完成 包含测试报告");
     let results = run_anchors(&prose, &ws, "随便什么交付文本");
     assert!(!results[0].passed);
     assert!(
-        results[0].detail.contains("疑似描述混入") && results[0].detail.contains("` # `"),
-        "prose 模式 FAIL 必须带编写面诊断: {}",
+        results[0].detail.contains("你的交付评论必须包含一行匹配")
+            && results[0]
+                .detail
+                .contains("请把该验收行补进交付评论后重新交付"),
+        "re: FAIL 必须是可执行指引: {}",
+        results[0].detail
+    );
+    assert!(
+        !results[0].detail.contains("疑似描述混入"),
+        "编写诊断不得进 worker FAIL 文本: {}",
         results[0].detail
     );
 
     let results = run_anchors(&prose, &ws, "交付完成 包含测试报告");
     assert!(results[0].passed, "{}", results[0].detail);
     assert!(
-        !results[0].detail.contains("疑似描述混入"),
-        "PASS 不带提示: {}",
+        !results[0].detail.contains("你的交付评论"),
+        "PASS 不带指引: {}",
         results[0].detail
+    );
+
+    // ASCII 纯模式 FAIL 同带指引（恒定形态——可执行动作不因 pattern 长相变化）。
+    let (ascii, _, _) = parse_anchors("[CHECK] re:^done$");
+    let results = run_anchors(&ascii, &ws, "not done");
+    assert!(!results[0].passed);
+    assert!(
+        results[0]
+            .detail
+            .contains("请把该验收行补进交付评论后重新交付"),
+        "ASCII 模式 FAIL 同为可执行指引: {}",
+        results[0].detail
+    );
+
+    // 文件正则臂：纯事实形态（对象明确），无编写诊断无评论指引。
+    write_file(&ws, "out/a.md", "内容不含目标");
+    let (file_re, _, _) = parse_anchors("[CHECK] file:out/a.md re:完成 且有总结");
+    let results = run_anchors(&file_re, &ws, "");
+    assert!(!results[0].passed);
+    assert!(
+        results[0].detail.contains("文件未命中") && !results[0].detail.contains("疑似描述混入"),
+        "文件正则 FAIL 为纯事实: {}",
+        results[0].detail
+    );
+    assert!(
+        !results[0].detail.contains("你的交付评论"),
+        "文件锚点反馈不指向评论: {}",
+        results[0].detail
+    );
+}
+
+/// R3 反馈分流审计面契约：编写诊断（疑似描述混入）只由
+/// `render_anchor_authoring_notes` 产出（正则类 FAIL + prose 形模式），
+/// ASCII 模式 / PASS / 非正则类（contains:）零诊断。
+#[test]
+fn authoring_notes_render_only_for_prose_regex_failures() {
+    let ws = temp_workspace("authoring-notes");
+    let (prose, _, _) = parse_anchors("[CHECK] re:交付完成 包含测试报告");
+    let results = run_anchors(&prose, &ws, "随便什么交付文本");
+    assert!(!results[0].passed);
+    let notes = render_anchor_authoring_notes(&results);
+    assert!(
+        notes.contains("疑似描述混入") && notes.contains("` # `"),
+        "prose 正则 FAIL 须产编写诊断: {notes}"
     );
 
     let (ascii, _, _) = parse_anchors("[CHECK] re:^done$");
     let results = run_anchors(&ascii, &ws, "not done");
     assert!(!results[0].passed);
     assert!(
-        !results[0].detail.contains("疑似描述混入"),
-        "ASCII 纯模式无嫌疑不加提示: {}",
-        results[0].detail
+        render_anchor_authoring_notes(&results).is_empty(),
+        "ASCII 纯模式无嫌疑零诊断"
     );
 
-    // 文件正则臂同款：prose 模式未命中 → 提示进明细。
+    // PASS 零诊断（PASS 不噪音）。
+    let results = run_anchors(&prose, &ws, "交付完成 包含测试报告");
+    assert!(results[0].passed);
+    assert!(
+        render_anchor_authoring_notes(&results).is_empty(),
+        "PASS 零诊断"
+    );
+
+    // 非正则类（contains:）FAIL 不产编写诊断（关键词不是模式，无「混入」概念）。
+    let (contains, _, _) = parse_anchors("[CHECK] file:out/a.md contains:完成");
     write_file(&ws, "out/a.md", "内容不含目标");
-    let (file_re, _, _) = parse_anchors("[CHECK] file:out/a.md re:完成 且有总结");
-    let results = run_anchors(&file_re, &ws, "");
+    let results = run_anchors(&contains, &ws, "");
     assert!(!results[0].passed);
     assert!(
-        results[0].detail.contains("疑似描述混入"),
-        "文件正则臂 FAIL 同带诊断: {}",
-        results[0].detail
+        render_anchor_authoring_notes(&results).is_empty(),
+        "contains: 类 FAIL 零编写诊断"
+    );
+}
+
+/// worker 面端到端回归锁：render_anchor_failures（FAIL 短路评论体，
+/// gap → 重派反馈）含可执行指引形态，「疑似描述混入」永不出现。
+#[test]
+fn worker_facing_failure_rendering_carries_guidance_not_authoring_notes() {
+    let ws = temp_workspace("worker-facing-render");
+    let (prose, _, _) = parse_anchors("[CHECK] re:交付完成 包含测试报告");
+    let results = run_anchors(&prose, &ws, "随便什么交付文本");
+    let rendered = render_anchor_failures(&results);
+    assert!(
+        rendered.contains("你的交付评论必须包含一行匹配"),
+        "worker 面渲染须含可执行指引: {rendered}"
+    );
+    assert!(
+        !rendered.contains("疑似描述混入"),
+        "worker 面渲染不得出现编写诊断: {rendered}"
     );
 }
 
@@ -1388,4 +1465,59 @@ fn required_checks_render_includes_rule_and_reason() {
     assert!(text.contains("未声明"));
     assert!(text.contains("`npm test`（规则 全局兜底）"));
     assert!(text.contains("被跳过"));
+}
+
+// ---------- R2 锚点契约块（NB-6 根修） ----------
+
+/// AC 无锚点 = None（prompt 字节与无锚点时一致，不破 prompt cache）。
+#[test]
+fn contract_block_none_without_anchors() {
+    assert!(anchor_contract_block(None).is_none());
+    assert!(anchor_contract_block(Some("")).is_none());
+    assert!(anchor_contract_block(Some("必须包含回归测试")).is_none());
+    // 无法解析的 [CHECK] 行回落语义项，不产出锚点 → 仍 None。
+    assert!(anchor_contract_block(Some("[CHECK] file:../outside exists")).is_none());
+}
+
+/// 单类锚点：契约段只渲染对应类别说明（re: 独占 / file: 三形态同段）。
+#[test]
+fn contract_block_renders_only_present_kinds() {
+    let re_only = anchor_contract_block(Some("[CHECK] re:交付完成 # 汇报结论")).unwrap();
+    assert!(re_only.contains("[验收锚点契约（系统注入，交付前必读）]"));
+    assert!(
+        re_only.contains("匹配的是你的**交付评论**文本"),
+        "{re_only}"
+    );
+    assert!(!re_only.contains("匹配的是**交付文件**"), "{re_only}");
+    assert!(!re_only.contains("exec: 锚点在锚点根目录"), "{re_only}");
+
+    let file_only = anchor_contract_block(Some(
+        "[CHECK] file:docs/api.md contains:鉴权\n[CHECK] file:src/lib.rs exists",
+    ))
+    .unwrap();
+    assert!(
+        file_only.contains("匹配的是**交付文件**的存在/内容"),
+        "{file_only}"
+    );
+    assert!(
+        !file_only.contains("匹配的是你的**交付评论**文本"),
+        "{file_only}"
+    );
+    assert!(!file_only.contains("exec: 锚点在锚点根目录"), "{file_only}");
+}
+
+/// 全类锚点：三类说明齐全 + 交付自检行 + 契约结束标记。
+#[test]
+fn contract_block_full_form_lists_all_kinds_and_selfcheck() {
+    let ac = "[CHECK] file:docs/api.md contains:鉴权\n\
+              [CHECK] re:交付完成\n\
+              [CHECK] exec:cargo test";
+    let b = anchor_contract_block(Some(ac)).unwrap();
+    assert!(b.contains("匹配的是你的**交付评论**文本"), "{b}");
+    assert!(b.contains("匹配的是**交付文件**的存在/内容"), "{b}");
+    assert!(b.contains("exec: 锚点在锚点根目录执行命令"), "{b}");
+    assert!(b.contains("自检对象必须与锚点对象一致"), "{b}");
+    assert!(b.contains("[契约结束]"), "{b}");
+    // 纯函数：同入参同输出（OnceLock/随机性回归防线）。
+    assert_eq!(b, anchor_contract_block(Some(ac)).unwrap());
 }

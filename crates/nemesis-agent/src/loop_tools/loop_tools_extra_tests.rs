@@ -1204,7 +1204,7 @@ async fn test_message_tool_set_context_idempotent() {
 
 #[test]
 fn test_sleep_tool_parameters_schema() {
-    let t = SleepTool;
+    let t = SleepTool::default();
     let p = t.parameters();
     assert!(p["properties"]["seconds"]["type"] == "number");
     let req = p["required"].as_array().unwrap();

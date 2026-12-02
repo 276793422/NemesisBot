@@ -266,13 +266,16 @@
     "auto_review": true,
     "auto_accept": false,
     "auto_close_parent": false,
+    "expert_auto": true,
     "max_redispatch": 2,
     "review": {
       "max_turns": 0,
       "selfcheck": false,
       "auto_close_project": false,
       "checkers": 1,
-      "tier": "thorough"
+      "tier": "thorough",
+      "exec_anchors_enabled": true,
+      "exec_anchor_timeout_secs": 120
     },
     "budget": {
       "max_subissues_per_parent": 20,

@@ -608,16 +608,19 @@ impl AnthropicProvider {
                 // unwrap_or_default 只留给 4xx 路径（状态码本身已定类）。
                 // 成功体走有帽读取（BUG-20261115-024）：超限在读入中途断开，
                 // Unknown + "response body exceeds limit" 前缀（可重试换下一家）。
-                let raw = match crate::body_cap::read_success_body(resp).await {
+                // 读侧墙钟（NB-123 同族收口，2026-12-02 批 A）：chunk() 读
+                // 循环 client 级 .timeout() 不兜底，与下方 SSE 臂同一根线。
+                let raw = match crate::body_cap::read_success_body_deadline(
+                    resp,
+                    crate::body_cap::read_deadline(stream_timeout_secs),
+                    "anthropic",
+                    &model,
+                )
+                .await
+                {
                     Ok(b) => b,
                     Err(e) => {
-                        let _ = tx
-                            .send(Err(crate::body_cap::to_failover_error(
-                                "anthropic",
-                                &model,
-                                e,
-                            )))
-                            .await;
+                        let _ = tx.send(Err(e)).await;
                         return;
                     }
                 };
@@ -1460,9 +1463,15 @@ impl LLMProvider for AnthropicProvider {
         // （可重试，与 send/SSE 读路径同判）；解析失败→Format 带 body 摘要
         //（应用层，不可重试）。成功体有帽（BUG-20261115-024）：超限中途断开
         // →Unknown + "response body exceeds limit" 前缀（可重试）。
-        let raw = crate::body_cap::read_success_body(resp)
-            .await
-            .map_err(|e| crate::body_cap::to_failover_error("anthropic", model, e))?;
+        // 读侧墙钟（NB-123 同族收口，2026-12-02 批 A）：非流式臂的 chunk()
+        // 读循环同样不受 client 级 .timeout() 兜底。
+        let raw = crate::body_cap::read_success_body_deadline(
+            resp,
+            crate::body_cap::read_deadline(self.config.timeout_secs),
+            "anthropic",
+            model,
+        )
+        .await?;
         let data: serde_json::Value =
             serde_json::from_str(&raw).map_err(|e| FailoverError::Format {
                 provider: "anthropic".to_string(),

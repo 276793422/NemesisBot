@@ -235,6 +235,20 @@ fn test_extract_target() {
     assert_eq!(extract_target("exec", &args2), "ls -la");
 }
 
+// 红证（F1 睡眠可观测，等待事件化计划 2026-12-02）：`sleep` 是 Internal
+// 档，但 extract_target 此前无臂 → target 恒空——worker 睡眠等待时
+// 「看起来卡死」，审计面无法区分「睡眠等待中」与「真挂」。target =
+// `sleep(<seconds>s)` 形态，秒数进审计链（3 秒内定性）。
+#[test]
+fn test_extract_target_sleep_reads_seconds_field() {
+    assert_eq!(
+        extract_target("sleep", &serde_json::json!({"seconds": 1800})),
+        "sleep(1800s)"
+    );
+    // 缺 seconds（异常入参）诚实回落 0 形态，不 panic。
+    assert_eq!(extract_target("sleep", &serde_json::json!({})), "sleep(0s)");
+}
+
 // 红证：`run_script` 是 ProcessExec 档（与 exec 同级任意
 // 代码执行），但 extract_target 无臂 → target 恒空 → Layer 2 命令守卫与
 // preexec 脚本内容扫描的 `!target.is_empty()` 前置双双跳过——script 内容

@@ -30,6 +30,13 @@ pub struct BoardStore {
     /// 所有 dispatch 函数已持有 store，资产段渲染零参数蔓延）。None =
     /// 本节点未配资产签发——派发 prompt 不带「## 任务资产」段。
     asset_signing: std::sync::OnceLock<crate::asset_token::AssetSignContext>,
+    /// 评审回复等待注册表（等待事件化 2026-12-02）：评论写收口
+    /// （[`BoardStore::add_comment`] / [`BoardStore::post_message`] ISSUE
+    /// 臂）成功后 notify——worker 的 `board_wait` 阻塞等待在此秒级唤醒。
+    /// 直建直持（免装配）：无 waiter 时 HashMap 空，notify 立即返回零开销。
+    /// CLI 短命进程同构（各自实例，互不相干——跨进程可见性由工具侧轮询
+    /// 兜底臂承担）。
+    wait_registry: std::sync::Arc<crate::wait::ReplyWaitRegistry>,
 }
 
 /// 送达失败标记——评论即账本，以此为准：RPC 送达
@@ -124,6 +131,7 @@ impl BoardStore {
         Ok(Self {
             conn: Mutex::new(conn),
             asset_signing: std::sync::OnceLock::new(),
+            wait_registry: std::sync::Arc::new(crate::wait::ReplyWaitRegistry::new()),
         })
     }
 
@@ -135,6 +143,12 @@ impl BoardStore {
     /// dispatch 签发上下文（未注入 → None，派发 prompt 不带资产段）。
     pub fn asset_signing(&self) -> Option<crate::asset_token::AssetSignContext> {
         self.asset_signing.get().cloned()
+    }
+
+    /// 评审回复等待注册表（等待事件化 2026-12-02）：`board_wait` 工具持
+    /// 同一 Arc 注册等待；评论写收口 notify。open 时直建，免装配决策。
+    pub fn wait_registry(&self) -> std::sync::Arc<crate::wait::ReplyWaitRegistry> {
+        self.wait_registry.clone()
     }
 
     /// 一致性快照到 `target`（dossier 过程材料包 `process/board.db` 用）。
@@ -1390,6 +1404,11 @@ impl BoardStore {
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let comment = add_comment_on(&tx, &new)?;
         tx.commit().map_err(|e| e.to_string())?;
+        // 等待事件化（2026-12-02）：进程内事件臂——评论落库成功后通知
+        // 等待者（self/system 过滤在注册表判定单点 [`crate::wait::
+        // accept_comment`]）。无 waiter 零开销；失败不影响写路径（通知
+        // 是尽力而为，外部写入兜底轮询臂可捞）。
+        self.wait_registry.notify_comment(&comment);
         Ok(comment)
     }
 
@@ -4018,6 +4037,8 @@ impl BoardStore {
         }
 
         // ②③ 落库 + seq 登记；任一步失败 = 事务 drop 整体回滚，同 id 可重试。
+        // 落库成功的评论留档（等待事件化：commit 后 notify 等待者）。
+        let mut landed_comment: Option<Comment> = None;
         let posted = (|| -> Result<PostedMessage, String> {
             let message_id = match target_kind {
                 thread_kind::ISSUE => {
@@ -4032,6 +4053,7 @@ impl BoardStore {
                             ctype,
                         },
                     )?;
+                    landed_comment = Some(comment.clone());
                     comment.id
                 }
                 thread_kind::CHANNEL => {
@@ -4078,6 +4100,12 @@ impl BoardStore {
                 )
                 .map_err(|e| e.to_string())?;
                 tx.commit().map_err(|e| e.to_string())?;
+                // 等待事件化（2026-12-02）：ISSUE 臂评论 commit 后通知
+                // 等待者（进程内事件臂第二收口——board_bus 上行发言路径；
+                // self/system 过滤在 [`crate::wait::accept_comment`] 单点）。
+                if let Some(comment) = landed_comment {
+                    self.wait_registry.notify_comment(&comment);
+                }
                 Ok(p)
             }
             // 失败路径：事务 drop 即整体回滚（认领行 + 已落半套副作用一并

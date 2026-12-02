@@ -300,12 +300,54 @@ fn system_prompt_declares_exec_gate_and_resource_declarations() {
 /// 拓扑纪律防误删快照（双端真机 根修）：planner prompt
 /// 必须声明「远端任务禁止 file: 锚点」——删掉这段 planner 会继续给远端
 /// 子任务配 file: 锚点（硬闸会拦，但每次派发都炸成诚实错误，规划面劣化）。
+/// （2026-12-02 三类归位改造后：条件收紧为「集群画像含远端节点」——
+/// 单机/本地档部署按三类归位放心写 file:，集群档远端子任务仍禁 file:。）
 #[test]
 fn system_prompt_declares_anchor_topology_discipline() {
-    for marker in ["拓扑纪律", "远端", "只允许 `[CHECK] re:` 形态"] {
+    for marker in ["拓扑纪律", "远端", "禁用 `file:` 锚点", "硬闸会拒绝派发"] {
         assert!(
             PLANNER_SYSTEM_PROMPT.contains(marker),
             "system prompt 必须含锚点拓扑纪律标记 {marker}（远端任务禁 file: 锚点）"
+        );
+    }
+}
+
+/// 三类归位编写纪律防误删快照（NB-6 锚点编写语义错位根修）：planner
+/// prompt 必须携带「工件类→file: / 执行类→exec: / 声明类→re:」判定口诀
+/// 与路径纪律（禁凭空造路径）——删掉这段 planner 回归「工件意图写 re:」
+/// 的默认编写风格（worker 修文件而锚点查汇报，努力与闸门永不相交）。
+#[test]
+fn system_prompt_declares_anchor_authoring_discipline() {
+    for marker in [
+        "三类归位",
+        "工件类 → file:",
+        "执行类 → exec:",
+        "声明类 → re:",
+        "禁凭空造路径",
+        "努力与验收永不相交",
+    ] {
+        assert!(
+            PLANNER_SYSTEM_PROMPT.contains(marker),
+            "system prompt 必须含锚点编写纪律标记 {marker}（三类归位口诀）"
+        );
+    }
+}
+
+/// re: 编写细则防误删快照（NB-11 融合单行 + 措辞赌博反面教材固化）：
+/// 单意图单锚点 / 模式宽容（自然汇报可命中）/ 精确措辞须任务文本契约化 /
+/// 单行匹配语义（跨行拆多锚点）——删掉这段融合正则与措辞赌博回归无闸。
+#[test]
+fn system_prompt_declares_re_authoring_rules() {
+    for marker in [
+        "一条锚点只表达",
+        "禁止融合进一条正则",
+        "自然汇报",
+        "契约化该措辞",
+        "正则不跨换行",
+    ] {
+        assert!(
+            PLANNER_SYSTEM_PROMPT.contains(marker),
+            "system prompt 必须含 re: 编写细则标记 {marker}（融合拆分/措辞契约）"
         );
     }
 }

@@ -94,6 +94,17 @@ pub fn build_dispatch_prompt(
             _ => "（未提供——完成判据以背景描述为准，无法客观判定时在自检结果中说明）",
         }
     ));
+    // R2 锚点契约块（NB-6 根修，2026-12-02）：AC 含 [CHECK] 锚点时注入
+    // 判定对象契约——worker 第 1 轮即知「评论类查评论、文件类查文件、
+    // 命令类实跑命令」。nemesis-board anchor::anchor_contract_block 单点
+    // 实现（本地档与集群档 prompt 同源：手动派发/FAIL 重派/autopilot 全走
+    // dispatch_issue_core 单一漏斗）；AC 无锚点 = None 不注入（prompt 字节
+    // 与历史一致，不破 prompt cache）。
+    if let Some(block) =
+        nemesis_board::anchor::anchor_contract_block(issue.acceptance_criteria.as_deref())
+    {
+        p.push_str(&block);
+    }
     // Swarm （检视 2）：重派上下文延续——上轮验收差距原文随包走。
     if let Some(feedback) = review_feedback
         && !feedback.trim().is_empty()
@@ -1053,6 +1064,7 @@ pub fn dispatch_subissue_auto_core(
     store: &Arc<nemesis_board::store::BoardStore>,
     candidates: &[nemesis_board::PeerCandidate],
     backend_of: &dyn Fn(&str) -> Option<Arc<dyn ExecutionBackend>>,
+    experts: &[crate::expert_match::LocalExpertCandidate],
     issue_id: i64,
     actor: &Actor,
     notify_park: bool,
@@ -1135,14 +1147,45 @@ pub fn dispatch_subissue_auto_core(
         }
     }
 
-    // 目标解析：本地档 = 显式指派（本地词，预检已保证形态）> "self"
-    // （通用子代理；自动池 = ["self"] 常量——匹配器/兜底阶梯是集群档
-    // 专属，专家不进自动池，定向靠显式 expert:<slug> 指派）；集群档 =
-    // 显式 worker 指派 > 匹配器 > 兜底开关（阶梯原样）。
+    // 目标解析：本地档 = 显式指派（本地词，预检已保证形态）> 专家自动
+    // 阶梯（专家自动阶梯计划；config 键 board.expert_auto 缺省 true——
+    // 名册投影跑 L1 双匹配 → L2 profession → L3 tags 词面，全灭落
+    // "self"；键关 / 名册空【含专家模式关——投影面已归零】= 直跳 self
+    // 旧行为。命中/全灭均落 🎯/📐 系统评论留痕，失败不反噬派发——与
+    // 兜底 ⚠ 评论同纪律）；集群档 = 显式 worker 指派 > 匹配器 > 兜底
+    // 开关（阶梯原样，集群档 matcher 语义不动——计划：阶梯对集群档不
+    // 直接生效）。
     let target = if effective_tier == ExecutionTier::Local {
         match (&issue.assignee, &issue.assignee_id) {
             (Some(AssignmentType::Worker), Some(wid)) => wid.clone(),
-            _ => "self".to_string(),
+            _ => {
+                let expert_auto = board_cfg.is_none_or(|c| c.expert_auto);
+                if !expert_auto || experts.is_empty() {
+                    "self".to_string()
+                } else {
+                    let outcome = crate::expert_match::match_expert_ladder(
+                        issue.required_profession.as_deref(),
+                        &issue.required_tags,
+                        experts,
+                    );
+                    if let Err(ce) = store.add_comment(nemesis_board::NewComment {
+                        issue_id: issue.id,
+                        author: nemesis_board::Actor::system("board"),
+                        content: outcome.render_comment(
+                            issue.required_profession.as_deref(),
+                            &issue.required_tags,
+                        ),
+                        parent_id: None,
+                        ctype: nemesis_board::CommentType::System,
+                    }) {
+                        tracing::warn!(
+                            "[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）",
+                            issue.id
+                        );
+                    }
+                    outcome.target.unwrap_or_else(|| "self".to_string())
+                }
+            }
         }
     } else {
         match (&issue.assignee, &issue.assignee_id) {
@@ -1350,6 +1393,7 @@ pub fn sweep_parked_dispatches_core(
     store: &Arc<nemesis_board::store::BoardStore>,
     candidates: &[nemesis_board::PeerCandidate],
     backend_of: &dyn Fn(&str) -> Option<Arc<dyn ExecutionBackend>>,
+    experts: &[crate::expert_match::LocalExpertCandidate],
     llm_frozen: bool,
     actor: &Actor,
     notify_park: bool,
@@ -1383,6 +1427,7 @@ pub fn sweep_parked_dispatches_core(
             store,
             candidates,
             backend_of,
+            experts,
             *id,
             actor,
             notify_park,
@@ -1626,6 +1671,7 @@ pub fn sweep_parked_dispatches_core(
                         store,
                         candidates,
                         backend_of,
+                        experts,
                         id,
                         actor,
                         notify_park,
@@ -1728,3 +1774,6 @@ mod tier_tests;
 
 #[cfg(test)]
 mod claim_abort_tests;
+
+#[cfg(test)]
+mod expert_auto_tests;

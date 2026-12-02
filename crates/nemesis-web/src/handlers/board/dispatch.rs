@@ -253,11 +253,16 @@ pub(super) fn dispatch_subissue_auto_with_config(
         .map(|c| matcher_candidates(store, c))
         .unwrap_or_default();
     let backend_of = |t: &str| cluster.and_then(|c| resolve_remote_backend(t, Some(c), store));
+    // 测试专用薄壳传空名册：专家阶梯不参与本壳测试（EXPERTS_BRIDGE 是
+    // 进程级 OnceLock——专家面测试的 mock 桥会跨测试泄漏，板测试须对
+    // 名册投影盲保持确定性 self 语义；生产消费方 cascade/sweep 直调带
+    // live_experts_roster 投影）。
     nemesis_workflow_core::dispatch::dispatch_subissue_auto_core(
         board_cfg,
         store,
         &candidates,
         &backend_of,
+        &[],
         issue_id,
         actor,
         notify_park,
@@ -322,6 +327,7 @@ pub fn sweep_parked_dispatches_with_config(
         store,
         &candidates,
         &backend_of,
+        &crate::handlers::experts::live_experts_roster(),
         super::unavailable::frozen_now(),
         actor,
         notify_park,

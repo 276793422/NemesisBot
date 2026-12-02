@@ -404,6 +404,7 @@ impl GatewayLocalExecutor {
                         &store,
                         &candidates,
                         &backend_of,
+                        &nemesis_web::handlers::experts::live_experts_roster(),
                         nemesis_web::handlers::board::unavailable::frozen_now(),
                         &actor,
                         false,
@@ -422,8 +423,11 @@ impl ExecutionBackend for GatewayLocalExecutor {
     }
 
     /// 候选池投影："self" 伪节点（本机直驱；本地档自动派发池 = `["self"]`
-    /// 常量，core 选择器按此候选承接 auto 派发）。`expert:<slug>` 是**显式
-    /// 定向**接收者，不进自动池——专家是稀缺定向资源，不自动选。
+    /// 常量，core 选择器按此候选承接 auto 派发）。`expert:<slug>` 不进
+    /// **候选池**——但自动目标解析臂另有专家阶梯直解（`expert:<slug>` 由
+    /// `match_expert_ladder` 从名册投影得出后直派，不走 matcher 候选池；
+    /// 旧拍板「专家不自动选」已被专家自动阶梯计划推翻，此处只保留池面
+    /// 语义：matcher/兜底阶梯的候选仍恒 self）。
     fn declares(&self) -> Vec<BackendCandidate> {
         vec![BackendCandidate {
             id: "self".into(),

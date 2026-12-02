@@ -60,6 +60,13 @@ pub trait ExpertsBridge: Send + Sync {
     fn config_set(&self, _data: &serde_json::Value) -> Result<serde_json::Value, String> {
         Err("experts 模式策略面未装配（本进程无 config 写权限）".to_string())
     }
+    /// 本地档专家自动阶梯名册投影（专家自动阶梯计划 批2；dispatch 消费）：
+    /// enabled 专家 → `LocalExpertCandidate`（slug/tags/model）。默认体 =
+    /// 空名册（阶梯直跳 self——桥未注入的诚实保守形态；bot 侧真实现
+    /// 另做专家模式闸：`agents.experts.enabled=false` 投影为空）。
+    fn auto_roster(&self) -> Vec<nemesis_workflow_core::expert_match::LocalExpertCandidate> {
+        Vec::new()
+    }
 }
 
 static EXPERTS_BRIDGE: std::sync::OnceLock<Arc<dyn ExpertsBridge>> = std::sync::OnceLock::new();
@@ -79,6 +86,19 @@ fn require_bridge() -> Result<Arc<dyn ExpertsBridge>, String> {
 /// 桥只读访问（跨 handler 消费：persona.shop.hire_expert 经它落专家盘）。
 pub(crate) fn experts_bridge() -> Result<std::sync::Arc<dyn ExpertsBridge>, String> {
     require_bridge()
+}
+
+/// 本地档专家自动阶梯名册投影（专家自动阶梯计划 批2）：**装配侧唯一投影
+/// 面**——web/bot 全部自动派发调用点（cascade 发车波 / plan confirm /
+/// sweep / evidence FAIL 重派 / local sweep）同源经此读取，严禁各点直查
+/// 名册自建第二投影面。桥缺席 / 专家模式关 / 名册空 = 空向量 = 阶梯直跳
+/// self（`board.expert_auto` 键闸在 dispatch 臂，不在此处——投影面只管
+/// 「名册可见性」，键管「是否使用」）。
+pub fn live_experts_roster() -> Vec<nemesis_workflow_core::expert_match::LocalExpertCandidate> {
+    match require_bridge() {
+        Ok(b) => b.auto_roster(),
+        Err(_) => Vec::new(),
+    }
 }
 
 pub struct ExpertsHandler;
