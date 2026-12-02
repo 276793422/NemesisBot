@@ -481,3 +481,52 @@ fn test_mentions_node_multi_word_name() {
         "general"
     ));
 }
+
+/// BUG-20261121-011 回归：`role:` 语法前缀剥离大小写不敏感
+/// （`@Role:QA` / `@ROLE:dev` 此前前缀匹配失败落 id/name 精确分支 →
+/// not_found 静默不唤醒——master fan-out 与 worker mentions_node 双双
+/// 失灵；匹配纪律「大小写不敏感」对语法前缀同样适用，与 `@Node-B` 能
+/// 命中大写 id 的既有行为对齐）。值侧大小写本就不敏感（`@role:QA` 命中
+/// role=qa 节点），一并钉住。
+#[test]
+fn test_role_prefix_case_insensitive() {
+    let nodes = vec![
+        node("qa-1", "QA One", "qa", true),
+        node("dev-1", "Dev", "worker", true),
+    ];
+
+    // resolve_wake_targets：@Role:QA / @ROLE:qa 前缀形态命中角色全投。
+    let plan = resolve_wake_targets(&input("channel", "@Role:QA 都过一遍", "admin"), &nodes);
+    assert_eq!(
+        plan.targets,
+        vec!["qa-1"],
+        "@Role:QA 必须命中角色（前缀大小写不敏感）"
+    );
+    let plan = resolve_wake_targets(&input("channel", "@ROLE:qa 过一遍", "admin"), &nodes);
+    assert_eq!(
+        plan.targets,
+        vec!["qa-1"],
+        "@ROLE:qa 必须命中角色（前缀全大写）"
+    );
+
+    // mentions_node（worker sync 兜底）同源命中。
+    assert!(
+        mentions_node("@Role:worker 集合", "dev-1", "Dev", "worker", "development"),
+        "@Role:worker 必须命中 worker 节点"
+    );
+    assert!(
+        mentions_node(
+            "@ROLE:DEVELOPMENT 关注",
+            "dev-1",
+            "Dev",
+            "worker",
+            "development"
+        ),
+        "@ROLE:DEVELOPMENT 必须命中 category（值侧大小写不敏感）"
+    );
+
+    // 未命中角色照旧 not_found（前缀修复不放大匹配面）。
+    let plan = resolve_wake_targets(&input("channel", "@Role:security 看看", "admin"), &nodes);
+    assert!(plan.targets.is_empty());
+    assert_eq!(plan.skipped[0].reason, "not_found");
+}

@@ -685,8 +685,13 @@ impl AnthropicProvider {
             let mut buffer = String::new();
             // 增量 UTF-8 解码残尾（chunk 边界劈开的多字节字符）。
             let mut utf8_pending: Vec<u8> = Vec::new();
-            // index -> (tool_use id, name, 累积 partial_json)
-            let mut pending_tools: HashMap<usize, (String, String, String)> = HashMap::new();
+            // index -> (tool_use id, name, 累积 partial_json, start.input 物化种子)
+            // 官方 wire：content_block_start.tool_use.input 恒空对象，参数经
+            // input_json_delta 流式到达。部分中继（cc-switch 类）把完整 input
+            // 物化在 start 帧且不发 delta——种子兜底（delta 与种子同在时 delta
+            // 优先，绝不拼接两种来源）。
+            let mut pending_tools: HashMap<usize, (String, String, String, Option<String>)> =
+                HashMap::new();
             // content_block 出现顺序（终态按序 flush；HashMap 无序）
             let mut tool_order: Vec<usize> = Vec::new();
             let mut input_tokens: Option<i64> = None;
@@ -825,11 +830,19 @@ impl AnthropicProvider {
                                 let b = block.unwrap_or_default();
                                 let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("");
                                 let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                // start.input 物化种子（非空对象才记；官方 wire
+                                // 恒空对象 → None）。中继形态：完整参数在 start
+                                // 帧、无 input_json_delta——不记种子则参数恒落 "{}"。
+                                let input_seed = b
+                                    .get("input")
+                                    .and_then(|v| v.as_object())
+                                    .filter(|o| !o.is_empty())
+                                    .and_then(|o| serde_json::to_string(o).ok());
                                 if !tool_order.contains(&idx) {
                                     tool_order.push(idx);
                                 }
                                 pending_tools.entry(idx).or_insert_with(|| {
-                                    (id.to_string(), name.to_string(), String::new())
+                                    (id.to_string(), name.to_string(), String::new(), input_seed)
                                 });
                             }
                         }
@@ -1021,11 +1034,12 @@ impl AnthropicProvider {
 /// anthropic 流式终态 chunk：finish_reason 归一化（tool_use→tool_calls /
 /// max_tokens→length / 其余→stop；reason 缺失但有累积 tool → tool_calls）+
 /// 按 content_block 顺序 flush tool_calls（arguments 为累积 partial_json，
-/// 空 → "{}"）+ usage 合成（input + output，含 cache 维度）。
+/// 空 → start.input 物化种子，再空 → "{}"）+ usage 合成（input + output，
+/// 含 cache 维度）。
 fn anthropic_final_chunk(
     stop_reason: Option<&str>,
     tool_order: &[usize],
-    pending: &HashMap<usize, (String, String, String)>,
+    pending: &HashMap<usize, (String, String, String, Option<String>)>,
     input_tokens: Option<i64>,
     output_tokens: Option<i64>,
     cache_creation: Option<i64>,
@@ -1035,11 +1049,15 @@ fn anthropic_final_chunk(
     let tool_calls: Vec<ToolCall> = tool_order
         .iter()
         .filter_map(|i| {
-            let (id, name, args_json) = pending.get(i)?;
-            let args = if args_json.trim().is_empty() {
-                "{}".to_string()
-            } else {
+            let (id, name, args_json, input_seed) = pending.get(i)?;
+            // delta 累积优先；无 delta 时回落 start.input 物化种子；两空 →
+            // "{}"（无参工具）。种子与 delta 绝不拼接（同在即畸形上游）。
+            let args = if !args_json.trim().is_empty() {
                 args_json.clone()
+            } else if let Some(seed) = input_seed {
+                seed.clone()
+            } else {
+                "{}".to_string()
             };
             Some(ToolCall {
                 id: id.clone(),
@@ -1063,8 +1081,10 @@ fn anthropic_final_chunk(
     .to_string();
 
     let usage = if input_tokens.is_some() || output_tokens.is_some() {
-        let prompt = input_tokens.unwrap_or(0);
-        let completion = output_tokens.unwrap_or(0);
+        // 服务器可控 i64 负值钳 0（BUG-20261119-175 饱和加同族，与 http lane
+        // extract_usage 同口径）：敌意/故障端点负报数不流入计价。
+        let prompt = input_tokens.unwrap_or(0).max(0);
+        let completion = output_tokens.unwrap_or(0).max(0);
         Some(UsageInfo {
             prompt_tokens: prompt,
             completion_tokens: completion,
@@ -1073,8 +1093,8 @@ fn anthropic_final_chunk(
             // （BUG-20261119-175）。
             total_tokens: prompt.saturating_add(completion),
             cached_tokens: None,
-            cache_creation_tokens: cache_creation,
-            cache_read_tokens: cache_read,
+            cache_creation_tokens: cache_creation.map(|v| v.max(0)),
+            cache_read_tokens: cache_read.map(|v| v.max(0)),
         })
     } else {
         None
@@ -1307,12 +1327,26 @@ fn parse_response(data: &serde_json::Value) -> LLMResponse {
     };
 
     let usage = if let Some(u) = data.get("usage") {
-        let prompt = u.get("input_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
-        let completion = u.get("output_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+        // 服务器可控 i64 负值钳 0（与流式 anthropic_final_chunk / http lane
+        // extract_usage 同口径——敌意/故障端点负报数不流入计价）。
+        let prompt = u
+            .get("input_tokens")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .max(0);
+        let completion = u
+            .get("output_tokens")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .max(0);
         let cache_creation = u
             .get("cache_creation_input_tokens")
-            .and_then(|v| v.as_i64());
-        let cache_read = u.get("cache_read_input_tokens").and_then(|v| v.as_i64());
+            .and_then(|v| v.as_i64())
+            .map(|v| v.max(0));
+        let cache_read = u
+            .get("cache_read_input_tokens")
+            .and_then(|v| v.as_i64())
+            .map(|v| v.max(0));
         Some(UsageInfo {
             prompt_tokens: prompt,
             completion_tokens: completion,
@@ -1380,24 +1414,38 @@ impl LLMProvider for AnthropicProvider {
         model: &str,
         options: &ChatOptions,
     ) -> Result<LLMResponse, FailoverError> {
-        // per-model `stream` 键：`yes` = 内部流式化——复用固有
-        // `chat_stream`（SSE 解析/tool_calls 累积/usage 全同源）聚合为非流式
-        // `LLMResponse`，`chat()` 对调用方签名不变。语义对齐 protocol：构造期
-        // 消费，改条目需重新设默认或重启。auto（缺省）维持非流式现状。
-        if self.config.stream_mode == "yes" {
-            return collect_stream_response(
-                "anthropic",
-                model,
-                AnthropicProvider::chat_stream(self, messages, tools, model, options),
-            )
-            .await;
-        }
-
+        // 空模型名兜底先行（对内流式化与错误归因同源，与 http lane 同款）：
+        // 此前兜底在 stream 分支之后，stream=yes + 空 model 时聚合器错误路径
+        // 携带的是空串。
         let model = if model.is_empty() {
             &self.config.default_model
         } else {
             model
         };
+
+        // per-model `stream` 键：`yes` = 内部流式化——复用固有
+        // `chat_stream`（SSE 解析/tool_calls 累积/usage 全同源）聚合为非流式
+        // `LLMResponse`，`chat()` 对调用方签名不变。语义对齐 protocol：构造期
+        // 消费，改条目需重新设默认或重启。auto（缺省）维持非流式现状。
+        if self.config.stream_mode == "yes" {
+            let mut resp = collect_stream_response(
+                "anthropic",
+                model,
+                AnthropicProvider::chat_stream(self, messages, tools, model, options),
+            )
+            .await?;
+            // 文本形态工具调用修复与非流式同一出口语义（BUG-20261106-007
+            // 同族——claude 协议中继后面的小模型同样会文本发射工具调用）。
+            crate::http_provider::repair_text_tool_calls(
+                "anthropic",
+                model,
+                &resp.content,
+                &mut resp.tool_calls,
+                &mut resp.finish_reason,
+                tools,
+            );
+            return Ok(resp);
+        }
 
         let api_key = self.get_api_key()?;
 
@@ -1473,7 +1521,19 @@ impl LLMProvider for AnthropicProvider {
                 ),
             })?;
 
-        Ok(parse_response(&data))
+        // 文本形态工具调用修复（与 http lane 同一出口语义）：wire 未带
+        // tool_use 块时从 content 恢复（DSML/JSON/XML 文本发射，白名单过滤
+        // 宁可不修复不可误修复）。标准 tool_use 在场时 repair 短路零开销。
+        let mut resp = parse_response(&data);
+        crate::http_provider::repair_text_tool_calls(
+            "anthropic",
+            model,
+            &resp.content,
+            &mut resp.tool_calls,
+            &mut resp.finish_reason,
+            tools,
+        );
+        Ok(resp)
     }
 
     fn chat_stream(

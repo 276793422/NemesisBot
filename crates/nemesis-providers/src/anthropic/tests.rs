@@ -2751,3 +2751,250 @@ fn test_parse_response_hostile_usage_saturates_no_panic() {
     let u = resp.usage.expect("usage 应存在");
     assert_eq!(u.total_tokens, i64::MAX, "饱和加钳在 i64::MAX");
 }
+
+// ===========================================================================
+// R2099（BUG-20261121-013/014）：content_block_start.input 物化种子 +
+// anthropic lane 文本形态工具调用修复出口
+// ===========================================================================
+
+fn one_tool(name: &str) -> Vec<ToolDefinition> {
+    vec![ToolDefinition {
+        tool_type: "function".to_string(),
+        function: ToolFunctionDefinition {
+            name: name.to_string(),
+            description: "test tool".to_string(),
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+        },
+    }]
+}
+
+/// BUG-20261121-013：部分中继（cc-switch 类）把完整参数物化在
+/// content_block_start.tool_use.input 且不发 input_json_delta——官方 wire
+/// 恒空对象、参数走 delta，旧实现只认 delta → 参数恒落 "{}"。种子兜底。
+#[tokio::test]
+async fn test_stream_start_input_seed_reaches_tool_arguments() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_partial_json(json!({"stream": true})))
+        .respond_with(sse_response(concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_file\",\"input\":{\"path\":\"C:/x.txt\"}}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut cfg = anth_config(&server.uri());
+    cfg.stream_mode = "yes".to_string();
+    let provider = AnthropicProvider::new(cfg);
+    let resp = provider
+        .chat(
+            &anth_messages(),
+            &one_tool("read_file"),
+            "m",
+            &ChatOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.finish_reason, "tool_calls");
+    assert_eq!(resp.tool_calls.len(), 1);
+    assert_eq!(resp.tool_calls[0].id, "toolu_1");
+    assert_eq!(
+        resp.tool_calls[0].function.as_ref().unwrap().arguments,
+        r#"{"path":"C:/x.txt"}"#,
+        "start.input 物化种子必须落到 arguments（中继不发 input_json_delta 的形态）"
+    );
+}
+
+/// 混合形态守卫：start.input 种子与 input_json_delta 同在时 delta 累积
+/// 优先（两种来源绝不拼接——拼接会产生非法 JSON 参数）。
+#[tokio::test]
+async fn test_stream_delta_wins_over_start_input_seed() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_partial_json(json!({"stream": true})))
+        .respond_with(sse_response(concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"read_file\",\"input\":{\"path\":\"SEED\"}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"DELTA\\\"}\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut cfg = anth_config(&server.uri());
+    cfg.stream_mode = "yes".to_string();
+    let provider = AnthropicProvider::new(cfg);
+    let resp = provider
+        .chat(
+            &anth_messages(),
+            &one_tool("read_file"),
+            "m",
+            &ChatOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.tool_calls.len(), 1);
+    assert_eq!(
+        resp.tool_calls[0].function.as_ref().unwrap().arguments,
+        r#"{"path":"DELTA"}"#,
+        "delta 与种子同在时 delta 优先，不拼接"
+    );
+}
+
+/// BUG-20261121-014（stream=yes 臂）：claude 协议中继后面的小模型文本
+/// 发射工具调用——聚合出口与非流式同一修复语义（白名单过滤）。
+#[tokio::test]
+async fn test_stream_yes_repairs_text_tool_calls() {
+    let server = MockServer::start().await;
+    let call_json = json!([
+        {"name": "read_file", "arguments": "{\"path\":\"a.txt\"}"}
+    ]);
+    let text = format!("```json\n{}\n```", call_json);
+    let data_line = json!({
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "text_delta", "text": text}
+    })
+    .to_string();
+    let body = format!(
+        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{}}}}\n\nevent: content_block_delta\ndata: {}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+        data_line
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_partial_json(json!({"stream": true})))
+        .respond_with(sse_response(&body))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut cfg = anth_config(&server.uri());
+    cfg.stream_mode = "yes".to_string();
+    let provider = AnthropicProvider::new(cfg);
+    let resp = provider
+        .chat(
+            &anth_messages(),
+            &one_tool("read_file"),
+            "m",
+            &ChatOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.finish_reason, "tool_calls",
+        "恢复成功必须强改 finish_reason（聚合出口与非流式同语义）"
+    );
+    assert_eq!(resp.tool_calls.len(), 1);
+    assert_eq!(
+        resp.tool_calls[0].function.as_ref().unwrap().name,
+        "read_file"
+    );
+}
+
+/// BUG-20261121-014（非流式臂）：wire 无 tool_use 块时从 content 恢复；
+/// 白名单外的名字不恢复（宁可不修复不可误修复）。
+#[tokio::test]
+async fn test_non_stream_repairs_text_tool_calls_whitelist() {
+    let server = MockServer::start().await;
+    let call_json = json!([
+        {"name": "read_file", "arguments": "{\"path\":\"a.txt\"}"},
+        {"name": "not_a_real_tool", "arguments": "{}"}
+    ]);
+    let content_text = format!("```json\n{}\n```", call_json);
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "content": [{"type": "text", "text": content_text}],
+            "stop_reason": "end_turn",
+        })))
+        .mount(&server)
+        .await;
+
+    let provider = AnthropicProvider::new(anth_config(&server.uri()));
+    let resp = provider
+        .chat(
+            &anth_messages(),
+            &one_tool("read_file"),
+            "m",
+            &ChatOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.finish_reason, "tool_calls");
+    assert_eq!(resp.tool_calls.len(), 1, "白名单外的伪调用必须被滤掉");
+    assert_eq!(
+        resp.tool_calls[0].function.as_ref().unwrap().name,
+        "read_file"
+    );
+}
+
+// R2099 横向排查（BUG-20261121-016 同族）：anthropic lane 两处 usage
+// 构造点负值钳 0——敌意/故障端点负报数不流入计价。
+#[test]
+fn test_final_chunk_negative_usage_clamped() {
+    let mut pending = HashMap::new();
+    pending.insert(
+        0usize,
+        (
+            "t1".to_string(),
+            "read_file".to_string(),
+            String::new(),
+            None,
+        ),
+    );
+    let chunk = anthropic_final_chunk(
+        Some("tool_use"),
+        &[0],
+        &pending,
+        Some(-5),
+        Some(-3),
+        Some(-2),
+        Some(-1),
+        None,
+    );
+    let u = chunk.usage.expect("usage 应存在");
+    assert_eq!(u.prompt_tokens, 0);
+    assert_eq!(u.completion_tokens, 0);
+    assert_eq!(u.total_tokens, 0);
+    assert_eq!(u.cache_creation_tokens, Some(0));
+    assert_eq!(u.cache_read_tokens, Some(0));
+}
+
+#[test]
+fn test_parse_response_negative_usage_clamped() {
+    let data = serde_json::json!({
+        "content": [{ "type": "text", "text": "hi" }],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": -9,
+            "output_tokens": -7,
+            "cache_creation_input_tokens": -1,
+            "cache_read_input_tokens": -2
+        }
+    });
+    let resp = parse_response(&data);
+    let u = resp.usage.expect("usage 应存在");
+    assert_eq!(u.prompt_tokens, 0);
+    assert_eq!(u.completion_tokens, 0);
+    assert_eq!(u.total_tokens, 0);
+    assert_eq!(u.cache_creation_tokens, Some(0));
+    assert_eq!(u.cache_read_tokens, Some(0));
+}
