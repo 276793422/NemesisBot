@@ -163,7 +163,7 @@ pub struct Cluster {
     /// 静态种入（同 tier/professions 先例）；-b 落地运行时 key 源后由
     /// key 派生接管。None = 未宣告（announce 不带字段）。
     mandate_pubkey: parking_lot::RwLock<Option<String>>,
-    /// 本节点安全基线档位（#2 三档基线：basic/standard/strict；announce
+    /// 本节点安全基线档位（#2 档位基线：basic/standard/strict/off，announce
     /// 携带，对端学习后进节点面拓扑安全画像）。构造期从 peers.toml
     /// `[node].security_level` 静态种入——**手工声明**，不从 config.json
     /// `security.level` 自动推导（announce 与运行配置解耦，同 tier/
@@ -512,7 +512,7 @@ impl Cluster {
                     None
                 }
             });
-        // #2 三档基线：`[node].security_level` 手工声明种入。
+        // #2 档位基线：`[node].security_level` 手工声明种入。
         // 归一（trim/小写）+ 值域校验（单一真相源
         // `nemesis_config::SecurityLevel::parse`）——非法值 warn 一次且不进
         // announce（同 pubkey 归一失败不宣告纪律：配错的档位宁可不宣告，
@@ -529,7 +529,7 @@ impl Cluster {
                 None => {
                     tracing::warn!(
                         level = %s,
-                        "[Cluster] peers.toml [node].security_level 值非法（期待 basic/standard/strict）——本节点不宣告安全档位"
+                        "[Cluster] peers.toml [node].security_level 值非法（期待 basic/standard/strict/off）——本节点不宣告安全档位"
                     );
                     None
                 }
@@ -1596,7 +1596,7 @@ impl Cluster {
         self.sync_local_node_to_registry();
     }
 
-    /// 本节点安全基线档位（#2 三档基线：basic/standard/strict；以
+    /// 本节点安全基线档位（#2 档位基线：basic/standard/strict/off；以
     /// peers.toml `[node].security_level` 手工声明为准，不从 config.json
     /// `security.level` 自动推导；None = 未宣告）。
     pub fn security_level(&self) -> Option<String> {

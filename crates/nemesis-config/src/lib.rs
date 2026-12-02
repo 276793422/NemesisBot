@@ -838,6 +838,12 @@ pub fn resolve_result_scan(cfg: Option<&serde_json::Value>) -> ResultScanMode {
 /// 安全分级档位。`security.level`，缺省 [`SecurityLevel::Basic`]（= 现形态，
 /// 升级零行为突变）。档位是**起点不是锁死**：各开关显式键优先于档位表
 /// （resolver 族的缺席缺省值按档位查表，显式写的键照常生效）。
+///
+/// 例外（2026-12-02 off 档拍板）：`level=off` 时主闸恒关，`security.enabled`
+/// 键**不参与裁决**（[`resolve_security_enabled_raw`]）——typed 落盘路径
+/// （config.set_field 等）会物化 `enabled: true`，若 off 依赖「enabled 缺席
+/// 才生效」会被静默顶掉；「off 但 enabled=true」没有合理读法，故 off 档
+/// 豁免 enabled 参与。这是显式键优先纪律的**唯一明文例外**。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SecurityLevel {
     /// 出厂默认：8 层管线开，W1 开关维持缺省，流控/配额/隔离关。
@@ -847,10 +853,14 @@ pub enum SecurityLevel {
     Standard,
     /// Standard + 执行体隔离开 + 默认 plan 模式 + MCP/技能装前扫描强制。
     Strict,
+    /// 全关档：主闸恒关（管线+审批+guardian 全停），工作区围栏缺省放开，
+    /// 其余开关缺省全部等价 basic 的「关」侧。vault/estop/turn_guard 等
+    /// 管线外安全网**不在射程**（安全网非防线）。
+    Off,
 }
 
 impl SecurityLevel {
-    /// 按字符串解析（`"basic"`/`"standard"`/`"strict"`，大小写不敏感）。
+    /// 按字符串解析（`"basic"`/`"standard"`/`"strict"`/`"off"`，大小写不敏感）。
     /// 未知值 → None（调用方决定回落或报警告——安全档位配错静默降级
     /// basic 有「以为 strict 实际 basic」的风险，装配面必须响）。
     pub fn parse(s: &str) -> Option<Self> {
@@ -858,6 +868,7 @@ impl SecurityLevel {
             "basic" => Some(SecurityLevel::Basic),
             "standard" => Some(SecurityLevel::Standard),
             "strict" => Some(SecurityLevel::Strict),
+            "off" => Some(SecurityLevel::Off),
             _ => None,
         }
     }
@@ -869,10 +880,11 @@ impl SecurityLevel {
             SecurityLevel::Basic => "basic",
             SecurityLevel::Standard => "standard",
             SecurityLevel::Strict => "strict",
+            SecurityLevel::Off => "off",
         }
     }
 
-    /// #25 流控 enabled 缺席缺省（basic 关 = 现形态；standard+ 开）。
+    /// #25 流控 enabled 缺席缺省（basic/off 关；standard+ 开）。
     pub fn rate_limit_enabled_default(self) -> bool {
         matches!(self, SecurityLevel::Standard | SecurityLevel::Strict)
     }
@@ -882,7 +894,7 @@ impl SecurityLevel {
     /// （模型价差大，定死数字反而误伤——显式配置才生效）。
     pub fn daily_token_limit_default(self) -> u64 {
         match self {
-            SecurityLevel::Basic => 0,
+            SecurityLevel::Basic | SecurityLevel::Off => 0,
             SecurityLevel::Standard | SecurityLevel::Strict => 2_000_000,
         }
     }
@@ -891,7 +903,7 @@ impl SecurityLevel {
     /// 撑爆预算的最终闸，给 10 倍余量覆盖突发 legitimate 用量）。
     pub fn monthly_token_limit_default(self) -> u64 {
         match self {
-            SecurityLevel::Basic => 0,
+            SecurityLevel::Basic | SecurityLevel::Off => 0,
             SecurityLevel::Standard | SecurityLevel::Strict => 20_000_000,
         }
     }
@@ -974,6 +986,44 @@ pub fn resolve_executor_enabled(cfg: Option<&serde_json::Value>) -> bool {
         .unwrap_or_else(|| resolve_security_level(cfg).executor_enabled_default())
 }
 
+/// 安全主闸裁决（`security.enabled`；2026-12-02 off 档批新增，8 层管线+
+/// 审批+guardian 的总开关单一真相源）。
+///
+/// **off 档恒关例外**：`level=off` → 恒 `false`，`security.enabled` 键
+/// **不参与裁决**——typed 整档落盘路径（config.set_field/config.save 及
+/// 各 handler）会把 `enabled: true` 物化进 config.json（`SecurityFlagConfig`
+/// 无 skip_serializing_if），若 off 依赖「enabled 缺席才生效」会被静默顶掉；
+/// 「off 但 enabled=true」没有合理读法。这是显式键优先纪律的**唯一明文例外**。
+///
+/// 非 off 档维持现状：显式键照读（显式 false 永远生效），缺席 → true。
+///
+/// ⚠ 消费面纪律：`SecurityFlagConfig.enabled` 是 typed bool（serde 缺省
+/// true）无法区分「缺席」与「显式 true」，生产消费点一律走本 resolver 读
+/// raw config JSON（`resolve_executor_enabled` 同款「键缺席可观测」纪律）。
+pub fn resolve_security_enabled_raw(cfg: Option<&serde_json::Value>) -> bool {
+    if resolve_security_level(cfg) == SecurityLevel::Off {
+        return false;
+    }
+    cfg.and_then(|v| v.get("security"))
+        .and_then(|s| s.get("enabled"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(true)
+}
+
+/// 工作区围栏开关（`agents.defaults.restrict_to_workspace`；off 档批新增
+/// ——**新接入档位表**的开关）。显式键照读；缺席 → `level != Off`
+/// （off 档缺省放开围栏，其余档缺省 true = 现状不变）。
+///
+/// ⚠ 消费面纪律：typed `AgentDefaults.restrict_to_workspace`（serde 缺省
+/// true）无法区分「缺席」与「显式 true」，off 档联动依赖「键缺席可观测」
+/// ——生产消费点一律走本 resolver 读 raw config JSON（executor 同款纪律）。
+pub fn resolve_restrict_to_workspace_raw(cfg: Option<&serde_json::Value>) -> bool {
+    cfg.and_then(|v| v.get("agents"))
+        .and_then(|a| a.get("defaults"))
+        .and_then(|d| d.get("restrict_to_workspace"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or_else(|| resolve_security_level(cfg) != SecurityLevel::Off)
+}
 // ---------------------------------------------------------------------------
 // #16 提示词安全常态化 / #14 装前扫描（W2 批三，2026-11-20 拍板）
 // ---------------------------------------------------------------------------

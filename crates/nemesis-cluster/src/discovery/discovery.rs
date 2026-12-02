@@ -99,7 +99,7 @@ pub trait ClusterCallbacks: Send + Sync {
     fn mandate_pubkey(&self) -> Option<String> {
         None
     }
-    /// 自报安全基线档位（#2 三档基线：basic/standard/strict，announce
+    /// 自报安全基线档位（#2 档位基线：basic/standard/strict/off，announce
     /// 携带）。默认 `None` = 未宣告（peers.toml `[node].security_level`
     /// 未声明——手工声明不从 config.json 自动推导，同 tier 先例）。
     fn security_level(&self) -> Option<String> {
@@ -130,7 +130,7 @@ pub trait ClusterCallbacks: Send + Sync {
     /// 缺省 None = 未宣告，仅宣告面不设 matcher 闸）。
     /// `mandate_pubkey`：对端自报 mandate 签名公钥（缺省 None =
     /// 未宣告，TOFU 钉存由实现侧在簿激活前提下执行）。
-    /// `security_level`：对端自报安全基线档位（#2 三档基线；
+    /// `security_level`：对端自报安全基线档位（#2 档位基线；
     /// 缺省 None = 未宣告，仅宣告面——拓扑安全画像，不设消费闸）。
     /// `source_addr`：源地址收割——announce UDP 包的源 IP（发现层亲眼
     /// 可见的可达性证据），最低优先级拨号候选；非 UDP 路径传 `None`。

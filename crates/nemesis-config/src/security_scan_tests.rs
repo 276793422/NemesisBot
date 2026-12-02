@@ -476,6 +476,137 @@ fn w2_level_as_str_roundtrip_with_parse() {
 }
 
 // ---------------------------------------------------------------------------
+// off 档（2026-12-02 拍板）：全关档 + 主闸恒关例外 + 围栏档位联动
+// ---------------------------------------------------------------------------
+
+#[test]
+fn off_level_parse_as_str_roundtrip() {
+    assert_eq!(SecurityLevel::parse("off"), Some(SecurityLevel::Off));
+    assert_eq!(
+        SecurityLevel::parse("  OFF "),
+        Some(SecurityLevel::Off),
+        "大小写不敏感 + trim 与同族一致"
+    );
+    assert_eq!(SecurityLevel::Off.as_str(), "off");
+    assert_eq!(
+        SecurityLevel::parse(SecurityLevel::Off.as_str()),
+        Some(SecurityLevel::Off)
+    );
+    // off 是合法值：checked 形态无注记。
+    assert_eq!(
+        resolve_security_level_checked(Some(&serde_json::json!(
+            {"security": {"level": "off"}}
+        ))),
+        (SecurityLevel::Off, None)
+    );
+}
+
+#[test]
+fn off_level_defaults_match_basic_off_side() {
+    // off 档档位表：其余开关缺省全部等价 basic 的「关」侧（唯主闸例外，
+    // 走 resolve_security_enabled_raw 单独测）。
+    let off_cfg = serde_json::json!({"security": {"level": "off"}});
+    assert!(!resolve_rate_limit(Some(&off_cfg)).enabled, "流控关");
+    let b = resolve_usage_budget(Some(&off_cfg));
+    assert_eq!(b.daily_token_limit, 0, "日配额关");
+    assert_eq!(b.monthly_token_limit, 0, "月配额关");
+    assert!(!resolve_executor_enabled(Some(&off_cfg)), "执行体隔离关");
+    assert_eq!(SecurityLevel::Off.default_chat_mode(), "build");
+    assert!(
+        !SecurityLevel::Off.preinstall_scan_required(),
+        "装前扫描不强制"
+    );
+    assert!(!SecurityLevel::Off.charter_required(), "charter 不要求");
+}
+
+#[test]
+fn off_main_gate_constant_off_enabled_key_exempt() {
+    // 主闸恒关例外（PLAN §2.2，typed 物化地雷）：off 档下 enabled 键
+    // **不参与裁决**——显式键优先纪律的唯一明文例外。
+    // 非 off 基线不变：
+    assert!(
+        resolve_security_enabled_raw(None),
+        "全缺席 → Basic 档 + enabled 缺席 → true（现状零漂移）"
+    );
+    assert!(
+        resolve_security_enabled_raw(Some(&serde_json::json!(
+            {"security": {"level": "standard"}}
+        ))),
+        "standard 缺席 → true"
+    );
+    assert!(
+        !resolve_security_enabled_raw(Some(&serde_json::json!(
+            {"security": {"level": "strict", "enabled": false}}
+        ))),
+        "strict + 显式 false = 关（显式键照读，现状）"
+    );
+    assert!(
+        !resolve_security_enabled_raw(Some(&serde_json::json!(
+            {"security": {"enabled": false}}
+        ))),
+        "basic + 显式 false = 关（现状）"
+    );
+    // off 恒关（含 enabled 显式 true 被豁免——「off 但 enabled=true」没有
+    // 合理读法，typed 落盘物化的 enabled:true 不得复活管线）：
+    let off = serde_json::json!({"security": {"level": "off"}});
+    assert!(!resolve_security_enabled_raw(Some(&off)), "off + 无键 = 关");
+    assert!(
+        !resolve_security_enabled_raw(Some(&serde_json::json!(
+            {"security": {"level": "off", "enabled": true}}
+        ))),
+        "off + 显式 true = 仍关（例外规则：enabled 不参与裁决）"
+    );
+    assert!(
+        !resolve_security_enabled_raw(Some(&serde_json::json!(
+            {"security": {"level": "OFF", "enabled": true}}
+        ))),
+        "大小写变体同样恒关"
+    );
+}
+
+#[test]
+fn off_restrict_resolver_three_states() {
+    // 围栏档位联动（PLAN §2.3）：显式键照读，缺席按档位查表。
+    // 缺席形态：
+    assert!(
+        resolve_restrict_to_workspace_raw(None),
+        "全缺席 → Basic 档 → true（现状零漂移）"
+    );
+    assert!(
+        resolve_restrict_to_workspace_raw(Some(&serde_json::json!(
+            {"security": {"level": "strict"}}
+        ))),
+        "strict 缺席 → true"
+    );
+    assert!(
+        !resolve_restrict_to_workspace_raw(Some(&serde_json::json!(
+            {"security": {"level": "off"}}
+        ))),
+        "off 缺席 → false（围栏缺省放开）"
+    );
+    // 显式键永远优先（围栏**没有**主闸那条例外——例外只属于主闸）：
+    assert!(
+        resolve_restrict_to_workspace_raw(Some(&serde_json::json!(
+            {"security": {"level": "off"}, "agents": {"defaults": {"restrict_to_workspace": true}}}
+        ))),
+        "off + 显式 true = true（显式键照读）"
+    );
+    assert!(
+        !resolve_restrict_to_workspace_raw(Some(&serde_json::json!(
+            {"security": {"level": "basic"}, "agents": {"defaults": {"restrict_to_workspace": false}}}
+        ))),
+        "basic + 显式 false = false（现状显式语义）"
+    );
+    // 写坏的非布尔值 → 按档位表，不 panic（executor 同款）。
+    assert!(
+        !resolve_restrict_to_workspace_raw(Some(&serde_json::json!(
+            {"security": {"level": "off"}, "agents": {"defaults": {"restrict_to_workspace": "yes"}}}
+        ))),
+        "非布尔值按档位表回落"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // W2 批三：#16 prompt_eval / #14 preinstall_scan 解析
 // ---------------------------------------------------------------------------
 

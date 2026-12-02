@@ -353,8 +353,8 @@ impl Cluster {
     /// 66/130。合法形态且 trust.toml 已激活时 TOFU 首见钉存进
     /// `[mandate_keys]`——验签消费在 -b；无 key 旧节点维持现行行为）。
     ///
-    /// `security_level`：对端自报安全基线档位（#2 三档基线
-    /// basic/standard/strict；None = 未宣告）。学习后进注册表 + 节点面
+    /// `security_level`：对端自报安全基线档位（#2 档位基线
+    /// basic/standard/strict/off；None = 未宣告）。学习后进注册表 + 节点面
     /// （拓扑安全画像）；本批只宣告不做消费闸。
     #[allow(clippy::too_many_arguments)]
     pub fn handle_discovered_node_ex(
@@ -1578,7 +1578,7 @@ pub struct RealNodeInfo {
     /// 对端自报运行时后端形态（get_info/announce 携带；
     /// None = 未宣告）。本批只宣告不做 matcher 闸（上位）。
     pub runtime_backend: Option<String>,
-    /// 对端自报安全基线档位（#2 三档基线：basic/standard/strict；
+    /// 对端自报安全基线档位（#2 档位基线：basic/standard/strict/off；
     /// get_info/announce 携带；None = 未宣告）。merge 进注册表
     /// ExtendedNodeInfo（拓扑安全画像）。
     pub security_level: Option<String>,

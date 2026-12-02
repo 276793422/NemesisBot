@@ -341,7 +341,6 @@ pub(crate) async fn init_services(
 
     // Step 13: Create ServiceManager with config
     let bot_config = nemesis_services::BotServiceConfig {
-        security_enabled: cfg.security.as_ref().map(|s| s.enabled).unwrap_or(true),
         config_path: config_path.clone(),
         workspace: home.join("workspace"),
         gateway_host: cfg.gateway.host.clone(),

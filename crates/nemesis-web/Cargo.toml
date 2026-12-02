@@ -132,7 +132,7 @@ cluster = ["dep:nemesis-cluster", "dep:zip"]
 forge = ["dep:nemesis-forge"]
 memory = ["dep:nemesis-memory"]
 workflow = ["dep:nemesis-workflow"]
-security = ["dep:nemesis-security", "nemesis-security/security"]
+security = ["dep:nemesis-security", "nemesis-security/security", "dep:zip"]
 # scanner：病毒扫描管理面（WSAPI scanner.* + Dashboard ScannerView 后端）。
 # implies security（第 7 层在 pipeline 内），并穿透 nemesis-security/scanner。
 scanner = ["security", "nemesis-security/scanner"]

@@ -96,9 +96,8 @@ pub async fn assemble(home: &Path) -> Result<McpServeAssembly, String> {
     let workspace = crate::common::workspace_path(home);
 
     // SecurityPlugin——与 gateway 完全同一构造（提取的统一定义）。
-    let security_enabled = cfg.security.as_ref().map(|s| s.enabled).unwrap_or(true);
-    let security_plugin =
-        crate::security_setup::build_security_plugin(home, security_enabled).await;
+    // 主闸裁决已内聚（off 档批）：内部读 raw config.json。
+    let security_plugin = crate::security_setup::build_security_plugin(home).await;
     let security_active = security_plugin.is_some();
 
     let config_store = Arc::new(nemesis_config::ConfigStore::from_config(

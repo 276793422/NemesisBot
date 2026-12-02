@@ -811,9 +811,11 @@ impl RateLimitConfig {
 pub struct SecurityFlagConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// #2 安全分级：`"basic"`（缺省，= 现形态）/ `"standard"` / `"strict"`。
-    /// 档位是各开关缺席缺省的查表起点，显式键优先于档位。非法值在装配面
-    /// WARN（resolve_security_level_checked）。
+    /// #2 安全分级：`"basic"`（缺省）/ `"standard"` / `"strict"` / `"off"`。
+    /// 档位是各开关缺席缺省的查表起点，显式键优先于档位；**唯一例外 =
+    /// off 档主闸恒关**（`enabled` 键不参与裁决，防 typed 物化地雷，
+    /// resolve_security_enabled_raw）。非法值在装配面 WARN
+    /// （resolve_security_level_checked）。
     #[serde(default = "default_security_level")]
     pub level: String,
     /// #26 聊天面扫描（入站 log-only / 出站 redact 缺省）。

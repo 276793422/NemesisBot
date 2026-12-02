@@ -79,10 +79,9 @@ impl SkillTestRunner for BotSkillTestRunner {
                 .map_err(|e| format!("write fixture {}: {e}", fx.path))?;
         }
 
-        // 5. 装配 AgentLoop（镜像 commands::run 的 链：安全插件同一构造）。
-        let security_enabled = cfg.security.as_ref().map(|s| s.enabled).unwrap_or(true);
-        let security_plugin =
-            crate::security_setup::build_security_plugin(&home, security_enabled).await;
+        // 5. 装配 AgentLoop（镜像 commands::run 的链：安全插件同一构造）。
+        // 主闸裁决已内聚（off 档批）：内部读 raw config.json。
+        let security_plugin = crate::security_setup::build_security_plugin(&home).await;
         let config_store = std::sync::Arc::new(nemesis_config::ConfigStore::from_config(
             cfg.clone(),
             cfg_path,
@@ -288,9 +287,8 @@ async fn replay_once(home: &Path, case: &TestCase) -> Result<ExecutionTranscript
     let cfg_json = serde_json::to_string_pretty(&cfg).map_err(|e| format!("serialize: {e}"))?;
     std::fs::write(&cfg_path, cfg_json).map_err(|e| format!("write config: {e}"))?;
 
-    let security_enabled = cfg.security.as_ref().map(|s| s.enabled).unwrap_or(true);
-    let security_plugin =
-        crate::security_setup::build_security_plugin(&tmp_home, security_enabled).await;
+    // 主闸裁决已内聚（off 档批）：内部读 raw config.json。
+    let security_plugin = crate::security_setup::build_security_plugin(&tmp_home).await;
     let shared = std::sync::Arc::new(crate::agent_factory::SharedResources {
         home: tmp_home.clone(),
         workspace: run_ws.clone(),

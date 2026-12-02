@@ -316,14 +316,40 @@ pub(super) fn build_shared_tool_config(
     let steer_slot: Arc<std::sync::OnceLock<nemesis_agent::loop_tools::SubagentSteerFn>> =
         Arc::new(std::sync::OnceLock::new());
 
+    // off 档 loop 级裁决（2026-12-02 安全档位批）：loop 构造期现读
+    // `<home>/config.json` raw——`security.level=off`（或显式 enabled=false）
+    // → 本 loop 的安全管线槽（SSRF 宿主）/editor 闸/deny 审计钩子全 None；
+    // 非 off → 照旧共享 SharedResources 插件 Arc（切档重启 Agent 即原样
+    // 复用，插件不重建）。SharedResources 里的 Arc 不销毁——进程级消费面
+    // （出站 DLP 桥等）不受影响（诚实边界见档位计划 §2.2.1）。主 loop /
+    // 集群 worker loop / 项目 loop 三路装配共用本函数 = 单点裁决。
+    let home_cfg_raw = crate::security_setup::read_home_config_raw(&shared.home);
+    #[cfg(feature = "security")]
+    let loop_security_plugin = if nemesis_config::resolve_security_enabled_raw(
+        home_cfg_raw.as_ref(),
+    ) {
+        shared.security_plugin.clone()
+    } else {
+        info!(
+            "[AgentFactory] security.level=off — this loop's security pipeline/approvals/guardian/SSRF-host/editor-gate/deny-audit disabled (agent-restart semantics)"
+        );
+        None
+    };
+    // 工作区围栏档位联动（off 档批 PLAN §2.3）：显式键照读；缺席 →
+    // `level != Off`（off 档缺省放开围栏，其余档缺席 true = 现状不变）。
+    // typed bool 无法区分「缺席/显式 true」——「键缺席可观测」纪律，
+    // 生产消费点必须走 raw resolver（executor 同款）。
+    let restrict_to_workspace =
+        nemesis_config::resolve_restrict_to_workspace_raw(home_cfg_raw.as_ref());
+
     // editor 开关（Full Access）围栏闸：文件围栏与 exec 族围栏共用同一把
     // 闸（fence_gate 闭包内部委托 evaluate，与 pipeline 层同源同判）——
     // 修复 editor 开关 × 工具层围栏两层不认账。写删族臂管界外写放行，
     // 读族臂管 Full Access 整体放行（exec 族走这条臂）。无 security
-    // feature / auditor 缺席 = None = 围栏旧行为。
+    // feature / auditor 缺席 = None = 围栏旧行为。off 档 loop 级裁决：
+    // 消费 loop_security_plugin（None 时闸随管线一起关）。
     #[cfg(feature = "security")]
-    let editor_gate = shared
-        .security_plugin
+    let editor_gate = loop_security_plugin
         .as_ref()
         .and_then(|p| p.auditor().editor_access())
         .map(|e| e.fence_gate());
@@ -338,8 +364,7 @@ pub(super) fn build_shared_tool_config(
     // 200 字符预览（deny_reject 已截断，凭据扫描在 8 层照常覆盖命令
     // 全文，审计面无绕过新语义）。
     #[cfg(feature = "security")]
-    let deny_audit_hook: Option<nemesis_agent::loop_tools::DenyAuditHook> = shared
-        .security_plugin
+    let deny_audit_hook: Option<nemesis_agent::loop_tools::DenyAuditHook> = loop_security_plugin
         .as_ref()
         .map(|plugin| {
             let plugin = std::sync::Arc::clone(plugin);
@@ -390,11 +415,11 @@ pub(super) fn build_shared_tool_config(
         // 截图 temp / web_fetch spill 不得落那里——数据归属视角）。
         bot_artifacts_root: None,
         // 文件工具工作区边界（write/edit/append 纵深
-        // 防御，不单靠安全 8 层管线）；开关跟 agents.defaults
-        // .restrict_to_workspace 配置走。
+        // 防御，不单靠安全 8 层管线）；开关走围栏档位联动
+        // resolver（显式键照读、缺席按档位——off 档缺省放开）。
         workspace_boundary: Some(Arc::new(nemesis_agent::loop_tools::WorkspaceBoundary {
             root: workspace_dir.clone(),
-            restrict: cfg.agents.defaults.restrict_to_workspace,
+            restrict: restrict_to_workspace,
             extra_roots: knowledge_extra_roots,
             // editor 开关（Full Access）闸：界外即将拒绝的分支先问一次
             // （热生效，与审批层同一开关同一判定）。
@@ -534,8 +559,10 @@ pub(super) fn build_shared_tool_config(
         lsp_manager: Some(shared.lsp_manager.clone()),
         // SSRF guard host for web_fetch's per-hop redirect
         // re-check (same plugin the gateway's Layer-6 pipeline uses).
+        // off 档 loop 级裁决：None = 宿主随管线一起关（web_fetch 无
+        // per-hop 重定向复核——off 是用户显式全关意志）。
         #[cfg(feature = "security")]
-        security: shared.security_plugin.clone(),
+        security: loop_security_plugin,
         #[cfg(not(feature = "security"))]
         security: None,
         // background process trio — gateway-level registry

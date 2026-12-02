@@ -257,8 +257,164 @@ function formatDate(ts?: string): string {
   return Number.isNaN(d.getTime()) ? ts : d.toLocaleString('zh-CN')
 }
 
+// ── 页顶三卡（off 档批 2026-12-02）：档位选择器 / 配置备份 / Agent 控制 ──
+
+// 卡 1：安全档位（security.level.get 投影 + level.set raw 单键落盘 + apply
+// 走 agent 重启通道——与后端 apply_semantics 同源）。
+interface LevelInfo {
+  level: string
+  invalid_note: string | null
+  effective_enabled: boolean
+  restrict_to_workspace: boolean
+  apply_semantics: string
+}
+const levelInfo = ref<LevelInfo | null>(null)
+const levelSel = ref('basic')
+const levelBusy = ref(false)
+
+const LEVELS = [
+  { v: 'basic', label: 'Basic（基础）', desc: '出厂缺省：八层管线全开' },
+  { v: 'standard', label: 'Standard（标准）', desc: '基础 + 配额 / 用途登记 / 预算护栏' },
+  { v: 'strict', label: 'Strict（严格）', desc: '标准 + 执行体隔离 / 默认 Plan / 装前扫描强制' },
+  { v: 'off', label: 'Off（关闭）', desc: '安全管线整体关闭、围栏缺省放开——仅信任本机环境时使用' },
+]
+
+async function loadLevel() {
+  try {
+    const d = await request('security', 'level.get')
+    levelInfo.value = d
+    if (d?.level) levelSel.value = d.level
+  } catch { /* 模块未编译 / 未连接——卡内诚实显示缺省 */ }
+}
+
+async function applyLevel() {
+  const target = levelSel.value
+  if (!target || target === levelInfo.value?.level) return
+  const msg =
+    target === 'off'
+      ? '确定切换到 Off（关闭）档吗？\n\n安全管线（八层 + 审批 + Guardian）将整体关闭，工作区围栏缺省放开，本机数据与系统面自担风险。'
+      : `切换安全档位到 ${target}？\n\n保存后将自动重启 Agent 生效（秒级，聊天会话保留）。`
+  if (!confirm(msg)) {
+    levelSel.value = levelInfo.value?.level || 'basic'
+    return
+  }
+  levelBusy.value = true
+  try {
+    const d = await request('security', 'level.set', { level: target, apply: true })
+    if (d?.applied) {
+      toast.success(`档位已切到 ${target}，Agent 已重启生效`)
+    } else {
+      toast.warn(`档位已保存，但未自动重启：${d?.note || 'Agent 服务未连接'}——手动启动 Agent 后生效`)
+    }
+    await Promise.all([loadLevel(), loadOverview()])
+  } catch (e: any) {
+    toast.error('切换失败: ' + (e?.message || e))
+    await loadLevel()
+  }
+  levelBusy.value = false
+}
+
+// 卡 2：配置备份（config.export / config.import——只搬配置面不搬数据；
+// 导出含明文凭据，卡片文案与 toast 双警示；导入白名单覆盖 + 自动备份）。
+const expRedact = ref(false)
+const expPersona = ref(true)
+const exporting = ref(false)
+const lastExport = ref('')
+const importPath = ref('')
+const importing = ref(false)
+
+async function doExport() {
+  exporting.value = true
+  try {
+    const d = await request('config', 'export', {
+      redact: expRedact.value,
+      include_persona: expPersona.value,
+    })
+    lastExport.value = d?.saved || ''
+    toast.success(
+      d?.redacted
+        ? `已导出（脱敏 ${d?.redacted_count ?? 0} 项凭据）`
+        : '已导出——包含明文凭据，请妥善保管导出文件'
+    )
+  } catch (e: any) {
+    toast.error('导出失败: ' + (e?.message || e))
+  }
+  exporting.value = false
+}
+
+async function doImport() {
+  const p = importPath.value.trim()
+  if (!p) return
+  if (
+    !confirm(
+      '导入将按白名单覆盖本机同名配置文件（主 config.json / workspace 配置 / peers.toml / 人格四件套）。\n\n覆盖前自动备份到 logs/config_imports/（可回滚）。确定继续吗？'
+    )
+  )
+    return
+  importing.value = true
+  try {
+    const d = await request('config', 'import', { path: p })
+    const n = d?.imported?.length ?? 0
+    const s = d?.skipped?.length ?? 0
+    toast.success(
+      `导入完成：${n} 个文件${s ? `（跳过 ${s} 个白名单外条目）` : ''}。重启 Agent 后生效（导出包若未脱敏，凭据已随包恢复）`
+    )
+    if ((d?.redacted_markers_resolved ?? 0) > 0) {
+      toast.info(
+        `脱敏包：${d.redacted_markers_resolved} 个凭据占位已按本机存量还原 / 摘除（无存量的键不落盘）`
+      )
+    }
+    await Promise.all([loadLevel(), loadOverview(), loadConfig()])
+  } catch (e: any) {
+    toast.error('导入失败: ' + (e?.message || e))
+  }
+  importing.value = false
+}
+
+// 卡 3：Agent 控制（复刻概览页同款 agent.status/start/stop——按磁盘
+// config 重建 AgentLoop，是档位切换 / 导入配置的生效通道）。
+const agentRunning = ref(true)
+const agentLoading = ref(false)
+
+async function loadAgentStatus() {
+  try {
+    const data = await request('agent', 'status')
+    agentRunning.value = data?.running ?? true
+  } catch { /* ignore */ }
+}
+
+async function startAgent() {
+  agentLoading.value = true
+  try {
+    const data = await request('agent', 'start')
+    if (data?.started) {
+      agentRunning.value = true
+      toast.success('Agent 已启动，配置已重新加载')
+      loadAgentStatus()
+    }
+  } catch (e: any) {
+    toast.error('启动失败: ' + (e?.message || e))
+  }
+  agentLoading.value = false
+}
+
+async function stopAgent() {
+  if (!confirm('确定停止 Agent Loop 吗？\n\nGateway 和 Web UI 将继续运行，但 Agent 将暂停处理消息。')) return
+  agentLoading.value = true
+  try {
+    const data = await request('agent', 'stop')
+    if (data?.stopped) {
+      agentRunning.value = false
+      toast.success('Agent 已停止，组件已卸载')
+    }
+  } catch (e: any) {
+    toast.error('停止失败: ' + (e?.message || e))
+  }
+  agentLoading.value = false
+}
+
 onMounted(async () => {
-  await Promise.all([loadOverview(), loadConfig()])
+  await Promise.all([loadOverview(), loadConfig(), loadLevel(), loadAgentStatus()])
   loading.value = false
 })
 </script>
@@ -277,6 +433,85 @@ onMounted(async () => {
       </div>
 
       <div v-if="!loading">
+        <!-- 页顶三卡（off 档批 2026-12-02）：档位 / 配置备份 / Agent 控制 -->
+        <div class="top-cards">
+          <div class="card" data-test="level-card">
+            <div class="card-header"><h3>安全档位</h3></div>
+            <div class="card-body">
+              <select
+                v-model="levelSel"
+                class="form-select"
+                style="width: 100%;"
+                data-test="level-select"
+                :disabled="levelBusy"
+                @change="applyLevel"
+              >
+                <option v-for="l in LEVELS" :key="l.v" :value="l.v">{{ l.label }}</option>
+              </select>
+              <div class="hint">{{ LEVELS.find((l) => l.v === levelSel)?.desc }}</div>
+              <div v-if="levelInfo?.invalid_note" class="hint warn-hint" data-test="level-invalid-note">
+                ⚠ config 中存在非法档位值「{{ levelInfo.invalid_note }}」，已按 Basic 兜底
+              </div>
+              <div class="level-facts">
+                <span class="layer-status" :class="levelInfo?.effective_enabled ? 'tone-on' : 'tone-off'" data-test="level-effective">
+                  {{ levelInfo ? (levelInfo.effective_enabled ? '管线开启' : '管线关闭') : '--' }}
+                </span>
+                <span class="layer-status" :class="levelInfo?.restrict_to_workspace ? 'tone-on' : 'tone-warn'" data-test="level-restrict">
+                  {{ levelInfo ? (levelInfo.restrict_to_workspace ? '围栏收' : '围栏放') : '--' }}
+                </span>
+                <span class="effective-chip">重启 Agent 生效</span>
+              </div>
+              <div v-if="levelSel === 'off'" class="hint" data-test="level-off-scope">
+                急停开关 / 凭据 vault 掩码 / 目标文件守卫 / Dashboard 登录等安全网不随档位关闭
+              </div>
+            </div>
+          </div>
+
+          <div class="card" data-test="backup-card">
+            <div class="card-header"><h3>配置备份</h3></div>
+            <div class="card-body">
+              <div class="hint" style="margin-top: 0;">
+                导出全部开关配置换设备随人走；memory / 会话等本地数据不进包。未脱敏的包<b>含明文凭据</b>，请妥善保管。
+              </div>
+              <label class="chk"><input v-model="expRedact" type="checkbox" data-test="exp-redact" /> 脱敏导出（凭据替换占位，导入时按本机存量还原）</label>
+              <label class="chk"><input v-model="expPersona" type="checkbox" /> 包含人格四件套</label>
+              <button class="btn btn-sm btn-primary" data-test="do-export" :disabled="exporting" @click="doExport">
+                {{ exporting ? '导出中…' : '导出配置包' }}
+              </button>
+              <div v-if="lastExport" class="hint mono" data-test="last-export">{{ lastExport }}</div>
+              <div class="card-divider"></div>
+              <div class="import-row">
+                <input
+                  v-model="importPath"
+                  class="form-input"
+                  data-test="import-path"
+                  placeholder="导出包路径，或 config_exports 下的文件名"
+                />
+                <button class="btn btn-sm" data-test="do-import" :disabled="importing || !importPath.trim()" @click="doImport">
+                  {{ importing ? '导入中…' : '导入' }}
+                </button>
+              </div>
+              <div class="hint">导入按白名单覆盖同名配置，覆盖前自动备份（logs/config_imports/）</div>
+            </div>
+          </div>
+
+          <div class="card" data-test="agent-card">
+            <div class="card-header">
+              <h3>Agent</h3>
+              <div style="display: flex; align-items: center; gap: var(--space-3);">
+                <span class="badge" :class="agentRunning ? 'badge-success' : 'badge-error'" data-test="agent-badge">{{ agentRunning ? '启动中' : '停止中' }}</span>
+                <div v-if="agentLoading" class="spinner" style="width: 14px; height: 14px;"></div>
+                <div v-else class="toggle" :class="{ active: agentRunning }" data-test="agent-toggle" @click="agentRunning ? stopAgent() : startAgent()"></div>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="hint" style="margin-top: 0;">
+                档位切换 / 导入的配置在这里「停止 → 启动」后按磁盘 config 重建 AgentLoop（无需重启网关）。
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- 防线状态表（①…⑬ 闸门 + 不占号的凭据隔离行） -->
         <div class="card" style="margin-bottom: var(--space-4);">
           <div class="card-header"><h3>防线总览</h3></div>
@@ -428,6 +663,48 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+.top-cards {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) minmax(0, 1fr);
+  gap: var(--space-4);
+  margin-bottom: var(--space-4);
+}
+@media (max-width: 1100px) {
+  .top-cards {
+    grid-template-columns: 1fr;
+  }
+}
+.level-facts {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  margin-top: var(--space-2);
+}
+.warn-hint {
+  color: var(--warning, #e5a00d);
+}
+.chk {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  margin-top: var(--space-2);
+  cursor: pointer;
+}
+.card-divider {
+  border: none;
+  border-top: 1px solid var(--border, rgba(128, 128, 128, 0.2));
+  margin: var(--space-3) 0;
+}
+.import-row {
+  display: flex;
+  gap: var(--space-2);
+}
+.import-row .form-input {
+  flex: 1;
+  min-width: 0;
+}
 .hint {
   font-size: var(--text-xs);
   color: var(--text-muted, #888);

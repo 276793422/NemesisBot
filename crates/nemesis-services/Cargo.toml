@@ -6,6 +6,8 @@ edition.workspace = true
 
 [dependencies]
 nemesis-types = { workspace = true }
+# off 档批 2026-12-02：组件状态显示走 resolve_security_enabled_raw 单点裁决。
+nemesis-config = { workspace = true }
 # BUG-20261025-51：config 落盘走唯一临时名原子写权威 helper（nemesis_utils::file）。
 nemesis-utils = { workspace = true }
 tokio = { workspace = true }

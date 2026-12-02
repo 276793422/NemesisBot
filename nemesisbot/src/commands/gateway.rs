@@ -228,7 +228,7 @@ pub(crate) fn log_security_level_posture(home: &std::path::Path) {
     let (level, invalid) = nemesis_config::resolve_security_level_checked(raw.as_ref());
     if let Some(bad) = invalid {
         tracing::warn!(
-            "[Security] security.level='{bad}' 不是合法档位（basic/standard/strict），按 basic 运行。\
+            "[Security] security.level='{bad}' 不是合法档位（basic/standard/strict/off），按 basic 运行。\
              请修正 config.json（大小写不敏感）。"
         );
     }

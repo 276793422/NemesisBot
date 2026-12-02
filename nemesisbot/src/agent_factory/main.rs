@@ -354,7 +354,9 @@ pub fn build_agent_loop(
         let discipline_state = nemesis_agent::discipline::DisciplineState::new(
             true,
             shared.workspace_dir(),
-            cfg.agents.defaults.restrict_to_workspace,
+            // 围栏档位联动（off 档批）：raw resolver——显式键照读、缺席按
+            // 档位（off=false 其余 true 现状不变）。
+            nemesis_config::resolve_restrict_to_workspace_raw(Some(&cfg_json)),
         );
         discipline_state.set_estop(shared.estop.clone());
         agent_loop.add_tool_hook(Arc::new(
@@ -857,8 +859,19 @@ pub fn build_agent_loop(
     }
     #[cfg(feature = "security")]
     {
-        if let Some(ref plugin) = shared.security_plugin {
-            agent_loop.set_security_plugin(plugin.clone());
+        // off 档构造期裁决（2026-12-02 安全档位批）：level=off / 显式
+        // enabled=false → 主 loop 不挂安全管线（cfg_json 上方已读——与
+        // tier 解析同一次读，零额外 IO）。None = dispatch 安全段整体跳过
+        // （现成语义）；SharedResources 插件 Arc 不销毁，切回非 off 档
+        // 重启 Agent 即原样复用。
+        if nemesis_config::resolve_security_enabled_raw(Some(&cfg_json)) {
+            if let Some(ref plugin) = shared.security_plugin {
+                agent_loop.set_security_plugin(plugin.clone());
+            }
+        } else {
+            info!(
+                "[AgentFactory] security.level=off — main loop security pipeline/approvals/guardian disabled (agent-restart semantics)"
+            );
         }
         // 免打扰运行时态挂主 loop（doom-loop escalation 自动批准臂）；
         // 槽本体在 security_setup 全局安装，未装配 = None = 现行为。
@@ -1108,12 +1121,18 @@ pub fn build_agent_loop(
             // delegate_start 的 cwd 围栏与 exec 族同规吃 editor 开关
             // （Full Access）闸（resolve_cwd 同一语义；resolve_cwd 第二
             // 调用方接线）。security 裁剪/auditor 缺席 = None 旧行为。
+            // off 档 loop 级裁决：闸随管线一起关（off 时 auditor 不在 picture）。
             #[cfg(feature = "security")]
-            let delegate_editor_gate = shared
-                .security_plugin
-                .as_ref()
-                .and_then(|p| p.auditor().editor_access())
-                .map(|e| e.fence_gate());
+            let delegate_editor_gate =
+                if nemesis_config::resolve_security_enabled_raw(Some(&cfg_json)) {
+                    shared
+                        .security_plugin
+                        .as_ref()
+                        .and_then(|p| p.auditor().editor_access())
+                        .map(|e| e.fence_gate())
+                } else {
+                    None
+                };
             #[cfg(not(feature = "security"))]
             let delegate_editor_gate =
                 None::<std::sync::Arc<dyn Fn(&str, bool) -> bool + Send + Sync>>;
@@ -1122,7 +1141,8 @@ pub fn build_agent_loop(
                 Arc::new(
                     nemesis_agent::delegate_registry::DelegateStartTool::new(
                         &shared.workspace_dir().to_string_lossy(),
-                        cfg.agents.defaults.restrict_to_workspace,
+                        // 围栏档位联动（off 档批）：raw resolver 同点。
+                        nemesis_config::resolve_restrict_to_workspace_raw(Some(&cfg_json)),
                         cfg.agents.delegate.max_lifetime_secs,
                         claude_path,
                         codex_path,

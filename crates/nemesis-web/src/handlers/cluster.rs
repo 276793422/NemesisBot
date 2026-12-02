@@ -1116,7 +1116,7 @@ impl ClusterHandler {
                     "tier": n.tier,
                     "agents": n.agents,
                     "build": n.build,
-                    // #2 三档基线：拓扑安全画像（null = 未宣告）。
+                    // #2 档位基线：拓扑安全画像（null = 未宣告）。
                     "securityLevel": n.security_level,
                     "online": n.is_online(),
                     // 严格三态（online/offline/connecting）：「清理无效」弹窗
@@ -1470,7 +1470,7 @@ impl ClusterHandler {
         // 自报运行时后端形态（旧节点 get_info 无此键 →
         // None = 未宣告）。
         let runtime_backend = resp["runtime_backend"].as_str().map(String::from);
-        // #2 三档基线：自报安全基线档位（旧节点 get_info 无此键 →
+        // #2 档位基线：自报安全基线档位（旧节点 get_info 无此键 →
         // None = 未宣告）。
         let security_level = resp["security_level"].as_str().map(String::from);
 
@@ -1674,7 +1674,7 @@ impl ClusterHandler {
             updated["runtime_backend"] = serde_json::json!(parsed);
             backend_parsed = Some(parsed);
         }
-        // #2 三档基线：security_level 宣告编辑（basic|standard|strict；
+        // #2 档位基线：security_level 宣告编辑（basic|standard|strict|off；
         // null/空 = 清除未宣告状态）。与 tier/runtime_backend 同款：运行时
         // 热改写（下一 announce 拍生效）+ peers.toml [node] 段持久化。
         // 值域单一真相源 = `nemesis_config::SecurityLevel::parse`。

@@ -35,6 +35,13 @@ impl ModuleHandler for ConfigHandler {
             "cors.add",
             "cors.remove",
             "cors.toggle",
+            // 配置备份导出导入（2026-12-02 off 档批，配置搬家/快照回放；
+            // 与安全档位选择器同页——代码随 security feature 进出，IoT
+            // 最小构建无 zip 依赖面）。
+            #[cfg(feature = "security")]
+            "export",
+            #[cfg(feature = "security")]
+            "import",
         ]
     }
 
@@ -78,6 +85,16 @@ impl ModuleHandler for ConfigHandler {
                     .and_then(|v| v.as_bool())
                     .ok_or("missing or invalid 'enabled' field")?;
                 self.cors_toggle(ctx, enabled)
+            }
+            #[cfg(feature = "security")]
+            "export" => {
+                let data = data.ok_or("missing data")?;
+                self.export(ctx, &data)
+            }
+            #[cfg(feature = "security")]
+            "import" => {
+                let data = data.ok_or("missing data")?;
+                self.import(ctx, &data)
             }
             _ => Err(format!("unknown command: config.{}", cmd)),
         }
@@ -226,6 +243,532 @@ pub(crate) fn update_json_file<T>(
     nemesis_utils::write_file_atomic(&path.to_string_lossy(), content.as_bytes(), 0o600)
         .map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 配置备份导出导入（2026-12-02 off 档批；配置搬家 / 快照回放）。只搬配置
+// 面，不搬数据：包内白名单 = home config.json + workspace/config/*.json +
+// cluster/peers.toml + 人格四件套；包外 = memory/logs/sessions/board.db/
+// uploads/vault/skills 等一切数据面（隐含——不在白名单就是不搬）。代码随
+// `security` feature 进出（与安全总览页同进退；IoT 最小构建无 zip 面）。
+// ---------------------------------------------------------------------------
+
+/// redact 脱敏后的占位串（导入侧 marker：见 [`restore_redacted`]）。
+#[cfg(feature = "security")]
+const CONFIG_EXPORT_REDACTED_MARKER: &str = "__REDACTED__";
+
+/// redact 敏感键词表（键名小写精确匹配；非字符串值/空串不脱敏）。
+#[cfg(feature = "security")]
+const CONFIG_EXPORT_SENSITIVE_KEYS: &[&str] = &[
+    "api_key",
+    "apikey",
+    "api-key",
+    "token",
+    "secret",
+    "password",
+    "auth_token",
+];
+
+/// 人格四件套（include_persona=true 缺省进包；用户自己写的人设文本，
+/// 无凭据概念，redact 不触碰）。
+#[cfg(feature = "security")]
+const CONFIG_EXPORT_PERSONA_FILES: &[&str] = &["IDENTITY.md", "SOUL.md", "USER.md", "AGENT.md"];
+
+/// 导入单条目解压上限 16 MiB（配置面文件远小于此——超限=可疑载荷逐条
+/// 拒绝，zip 炸弹不炸进程）；整包累计 64 MiB。
+#[cfg(feature = "security")]
+const CONFIG_IMPORT_ENTRY_CAP: usize = 16 * 1024 * 1024;
+#[cfg(feature = "security")]
+const CONFIG_IMPORT_TOTAL_CAP: usize = 64 * 1024 * 1024;
+
+/// 包内条目 → 落盘目标的分类（导入白名单单一真相源；非变体条目 =
+/// skipped 不致命）。
+#[cfg(feature = "security")]
+enum ImportEntryKind {
+    /// `config.json` → `<home>/config.json`（live 配置，走 write_raw_config
+    /// 对账 store）。
+    HomeConfig,
+    /// `workspace/...` → 相对 workspace 根落盘。
+    Workspace(String),
+}
+
+/// 导入白名单分类：只认导出器产出的四种形态（config.json 根条目 /
+/// workspace/config/ 单段 *.json / workspace/cluster/peers.toml /
+/// workspace/<人格四件套>）。**先 [`reject_entry_name`] 后分类**——
+/// traversal 在分类前就死。
+#[cfg(feature = "security")]
+fn classify_import_entry(name: &str) -> Option<ImportEntryKind> {
+    if name == "config.json" {
+        return Some(ImportEntryKind::HomeConfig);
+    }
+    if let Some(rest) = name.strip_prefix("workspace/config/") {
+        // 单段文件名（拒嵌套目录伪装）；".json" 至少 6 字符
+        if rest.len() > 5 && rest.ends_with(".json") && !rest.contains('/') {
+            return Some(ImportEntryKind::Workspace(format!("config/{rest}")));
+        }
+        return None;
+    }
+    if name == "workspace/cluster/peers.toml" {
+        return Some(ImportEntryKind::Workspace("cluster/peers.toml".into()));
+    }
+    for f in CONFIG_EXPORT_PERSONA_FILES {
+        if name == format!("workspace/{f}") {
+            return Some(ImportEntryKind::Workspace((*f).to_string()));
+        }
+    }
+    None
+}
+
+/// zip 条目名安全闸（分类前第一道）：拒 Windows 反斜杠分隔 / 绝对形态 /
+/// 盘符冒号 / `..` 段 / 空段。命中即 skipped（不炸整包——其余条目照常）。
+#[cfg(feature = "security")]
+fn reject_import_entry_name(name: &str) -> Option<String> {
+    if name.contains('\\') {
+        return Some("backslash in entry name".into());
+    }
+    if name.starts_with('/') {
+        return Some("absolute entry name".into());
+    }
+    if name.contains(':') {
+        return Some("colon in entry name (drive-letter form)".into());
+    }
+    if name.split('/').any(|seg| seg == "..") {
+        return Some("path traversal segment".into());
+    }
+    if name.split('/').any(|seg| seg.is_empty()) {
+        return Some("empty path segment".into());
+    }
+    None
+}
+
+/// 导出侧脱敏（递归；键名小写命中词表的非空字符串值 → marker 占位）。
+/// 返回脱敏键数（响应投影 redacted_count）。
+#[cfg(feature = "security")]
+fn redact_json(v: &mut serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut n = 0;
+            for (k, val) in map.iter_mut() {
+                if matches!(val, serde_json::Value::String(s) if !s.is_empty())
+                    && CONFIG_EXPORT_SENSITIVE_KEYS.contains(&k.to_lowercase().as_str())
+                {
+                    *val = serde_json::Value::String(CONFIG_EXPORT_REDACTED_MARKER.into());
+                    n += 1;
+                } else {
+                    n += redact_json(val);
+                }
+            }
+            n
+        }
+        serde_json::Value::Array(items) => items.iter_mut().map(redact_json).sum(),
+        _ => 0,
+    }
+}
+
+/// 导入侧 marker 还原规则：incoming 中的 marker 值 → 有存量真值则还原
+/// 存量（redact 导出回导=密钥不丢）；无存量（新设备首次导入）→ 键摘除
+/// （绝不把占位串当真值落盘）。返回摘除/还原消费的 marker 数（诚实计数，
+/// 响应投影 redacted_markers_resolved）。
+#[cfg(feature = "security")]
+fn restore_redacted(
+    incoming: &mut serde_json::Value,
+    existing: Option<&serde_json::Value>,
+) -> usize {
+    let marker = serde_json::Value::String(CONFIG_EXPORT_REDACTED_MARKER.into());
+    match (incoming, existing) {
+        (serde_json::Value::Object(map), Some(serde_json::Value::Object(ex))) => {
+            let mut n = 0usize;
+            let mut to_remove: Vec<String> = Vec::new();
+            for (k, val) in map.iter_mut() {
+                if *val == marker {
+                    match ex.get(k) {
+                        Some(e) if *e != marker => {
+                            // 还原 = marker 被存量真值顶替，同属「marker
+                            // 被解决」——与摘除臂一起计数。
+                            *val = e.clone();
+                            n += 1;
+                        }
+                        _ => to_remove.push(k.clone()),
+                    }
+                } else {
+                    n += restore_redacted(val, ex.get(k));
+                }
+            }
+            n += to_remove.len();
+            for k in to_remove {
+                map.remove(&k);
+            }
+            n
+        }
+        (serde_json::Value::Object(map), None) => {
+            let mut n = 0usize;
+            let to_remove: Vec<String> = map
+                .iter()
+                .filter(|(_, v)| **v == marker)
+                .map(|(k, _)| k.clone())
+                .collect();
+            n += to_remove.len();
+            for k in &to_remove {
+                map.remove(k);
+            }
+            for (_, val) in map.iter_mut() {
+                n += restore_redacted(val, None);
+            }
+            n
+        }
+        (serde_json::Value::Array(items), Some(serde_json::Value::Array(ex))) => items
+            .iter_mut()
+            .zip(ex.iter())
+            .map(|(iv, ev)| restore_redacted(iv, Some(ev)))
+            .sum(),
+        (serde_json::Value::Array(items), None) => {
+            items.iter_mut().map(|iv| restore_redacted(iv, None)).sum()
+        }
+        _ => 0,
+    }
+}
+
+/// 导入目标存在 → 先备份到 `<backup_root>/<zip 相对路径>`（fail-closed：
+/// 备份失败中止导入——覆盖旧配置前必须先有退路）。
+#[cfg(feature = "security")]
+fn backup_existing_for_import(
+    target: &std::path::Path,
+    backup_root: &std::path::Path,
+    zip_name: &str,
+) -> Result<(), String> {
+    if !target.exists() {
+        return Ok(());
+    }
+    let dest = backup_root.join(zip_name);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create backup dir {}: {e}", parent.display()))?;
+    }
+    std::fs::copy(target, &dest)
+        .map_err(|e| format!("backup {} -> {}: {e}", target.display(), dest.display()))?;
+    Ok(())
+}
+
+/// 建父目录 + 原子写（非 config.json 目标共用；config.json 走
+/// [`write_raw_config`] 拿 store 对账）。
+#[cfg(feature = "security")]
+fn write_import_target(target: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+    }
+    nemesis_utils::write_file_atomic(&target.to_string_lossy(), bytes, 0o600)
+        .map_err(|e| format!("write {}: {e}", target.display()))
+}
+
+impl ConfigHandler {
+    /// `config.export`：白名单收集 → （可选 redact）→ manifest + zip 落
+    /// `<workspace>/logs/config_exports/config_export_<ts>.zip`。只搬配置
+    /// 面不搬数据；read_dir 结果显式排序（顺序是平台实现细节）。
+    #[cfg(feature = "security")]
+    fn export(
+        &self,
+        ctx: &RequestContext,
+        data: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let home = require_home(ctx)?;
+        let workspace = crate::handlers::require_workspace(ctx)?;
+        let include_persona = data
+            .get("include_persona")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let redact = data
+            .get("redact")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        // --- 白名单收集（存在才进包）---
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        let home_cfg = std::path::Path::new(home).join("config.json");
+        if home_cfg.is_file() {
+            entries.push((
+                "config.json".into(),
+                std::fs::read(&home_cfg)
+                    .map_err(|e| format!("read {}: {e}", home_cfg.display()))?,
+            ));
+        }
+        let ws_cfg_dir = std::path::Path::new(workspace).join("config");
+        if ws_cfg_dir.is_dir() {
+            let mut names: Vec<String> = std::fs::read_dir(&ws_cfg_dir)
+                .map_err(|e| format!("read {}: {e}", ws_cfg_dir.display()))?
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().is_file())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.ends_with(".json"))
+                .collect();
+            names.sort();
+            for n in names {
+                let p = ws_cfg_dir.join(&n);
+                entries.push((
+                    format!("workspace/config/{n}"),
+                    std::fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?,
+                ));
+            }
+        }
+        let peers = std::path::Path::new(workspace).join("cluster/peers.toml");
+        if peers.is_file() {
+            entries.push((
+                "workspace/cluster/peers.toml".into(),
+                std::fs::read(&peers).map_err(|e| format!("read {}: {e}", peers.display()))?,
+            ));
+        }
+        if include_persona {
+            for f in CONFIG_EXPORT_PERSONA_FILES {
+                let p = std::path::Path::new(workspace).join(f);
+                if p.is_file() {
+                    entries.push((
+                        format!("workspace/{f}"),
+                        std::fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?,
+                    ));
+                }
+            }
+        }
+        if entries.is_empty() {
+            return Err("nothing to export: no config files found".into());
+        }
+
+        // --- redact（只动 JSON 面）---
+        let mut redacted_count = 0usize;
+        if redact {
+            for (name, bytes) in entries.iter_mut() {
+                if !name.ends_with(".json") {
+                    continue;
+                }
+                let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+                    continue;
+                };
+                redacted_count += redact_json(&mut v);
+                *bytes = serde_json::to_vec_pretty(&v)
+                    .map_err(|e| format!("serialize redacted {name}: {e}"))?;
+            }
+        }
+
+        // manifest（导出期档位供导入侧展示）
+        let raw = read_raw_config(home).ok();
+        let (level, _) = nemesis_config::resolve_security_level_checked(raw.as_ref());
+        let manifest = serde_json::json!({
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "app_version": ctx.state.version,
+            "level": level.as_str(),
+            "redacted": redact,
+            "files": entries
+                .iter()
+                .map(|(n, b)| serde_json::json!({ "path": n, "bytes": b.len() }))
+                .collect::<Vec<_>>(),
+        });
+
+        // --- 写 zip（finish 落盘错误显式化 + sync_all——persona 备份同款
+        // 纪律：缓冲残尾被 drop 静默吞掉 = 截断包比没有更糟）---
+        let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S_%3f");
+        let file_name = format!("config_export_{ts}.zip");
+        let out_dir = std::path::Path::new(workspace).join("logs/config_exports");
+        std::fs::create_dir_all(&out_dir)
+            .map_err(|e| format!("create {}: {e}", out_dir.display()))?;
+        let out_path = out_dir.join(&file_name);
+        let file = std::fs::File::create(&out_path)
+            .map_err(|e| format!("create {}: {e}", out_path.display()))?;
+        let mut zw = zip::ZipWriter::new(std::io::BufWriter::new(file));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let mut write_entry = |name: &str, bytes: &[u8]| -> Result<(), String> {
+            zw.start_file(name, options)
+                .map_err(|e| format!("zip entry {name}: {e}"))?;
+            std::io::Write::write_all(&mut zw, bytes)
+                .map_err(|e| format!("zip entry {name}: {e}"))?;
+            Ok(())
+        };
+        let manifest_bytes =
+            serde_json::to_vec_pretty(&manifest).map_err(|e| format!("serialize manifest: {e}"))?;
+        write_entry("manifest.json", &manifest_bytes)?;
+        for (name, bytes) in &entries {
+            write_entry(name, bytes)?;
+        }
+        zw.finish()
+            .map_err(|e| format!("finish export zip: {e}"))?
+            .into_inner()
+            .map_err(|e| format!("flush export zip: {}", e.into_error()))?
+            .sync_all()
+            .map_err(|e| format!("sync export zip: {e}"))?;
+        tracing::info!(
+            "[Config] config backup exported: {} ({} files, redacted={} count={})",
+            out_path.display(),
+            entries.len(),
+            redact,
+            redacted_count
+        );
+        Ok(Some(serde_json::json!({
+            "saved": out_path.to_string_lossy(),
+            "file_name": file_name,
+            "files": entries.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            "redacted": redact,
+            "redacted_count": redacted_count,
+            "level": level.as_str(),
+        })))
+    }
+
+    /// `config.import {path}`：路径 = 绝对路径，或 config_exports 目录下的
+    /// 文件名（导出默认落点回导零路径输入）。白名单解包 + 写前备份 +
+    /// marker 还原 + store 对账。全程持 config 写串行锁（与并发写者互斥）。
+    #[cfg(feature = "security")]
+    fn import(
+        &self,
+        ctx: &RequestContext,
+        data: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let home = require_home(ctx)?;
+        let workspace = crate::handlers::require_workspace(ctx)?;
+        let raw_path = data
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or("missing path")?;
+        let zip_path = {
+            let p = std::path::Path::new(raw_path);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                std::path::Path::new(workspace)
+                    .join("logs/config_exports")
+                    .join(raw_path)
+            }
+        };
+        if !zip_path.is_file() {
+            return Err(format!("zip not found: {}", zip_path.display()));
+        }
+        let file = std::fs::File::open(&zip_path)
+            .map_err(|e| format!("open {}: {e}", zip_path.display()))?;
+        let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file))
+            .map_err(|e| format!("invalid zip {}: {e}", zip_path.display()))?;
+
+        let _serial = nemesis_config::config_write_lock();
+        let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S_%3f");
+        let backup_root = std::path::Path::new(workspace)
+            .join("logs/config_imports")
+            .join(format!("{ts}_backup"));
+
+        let mut imported: Vec<String> = Vec::new();
+        let mut skipped: Vec<serde_json::Value> = Vec::new();
+        let mut markers_resolved = 0usize;
+        let mut total_bytes = 0usize;
+        let mut manifest_level: Option<String> = None;
+
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| format!("zip entry {i} unreadable: {e}"))?;
+            // zip 9：条目名解码可失败（skins 同款容错——逐条 skipped 不炸包）
+            let name = match entry.name() {
+                Ok(n) => n.to_string(),
+                Err(e) => {
+                    skipped.push(serde_json::json!({
+                        "path": format!("entry #{i}"),
+                        "reason": format!("undecodable name: {e}"),
+                    }));
+                    continue;
+                }
+            };
+            if entry.is_dir() {
+                continue;
+            }
+            if let Some(reason) = reject_import_entry_name(&name) {
+                skipped.push(serde_json::json!({ "path": name, "reason": reason }));
+                continue;
+            }
+            if name == "manifest.json" {
+                // 元数据条目：读 level 供响应展示，不落盘
+                if let Some(v) =
+                    nemesis_utils::zip_util::read_entry_capped(&mut entry, CONFIG_IMPORT_ENTRY_CAP)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                {
+                    manifest_level = v.get("level").and_then(|x| x.as_str()).map(String::from);
+                }
+                continue;
+            }
+            let Some(kind) = classify_import_entry(&name) else {
+                skipped.push(serde_json::json!({
+                    "path": name,
+                    "reason": "not in import whitelist",
+                }));
+                continue;
+            };
+            let bytes = match nemesis_utils::zip_util::read_entry_capped(
+                &mut entry,
+                CONFIG_IMPORT_ENTRY_CAP,
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    skipped.push(serde_json::json!({
+                        "path": name,
+                        "reason": format!("entry unreadable/oversized: {e}"),
+                    }));
+                    continue;
+                }
+            };
+            total_bytes += bytes.len();
+            if total_bytes > CONFIG_IMPORT_TOTAL_CAP {
+                // 诚实现场：检查是逐条进行的——本条之前的白名单条目已经
+                // backup+write 完成，「nothing was written」字面为假。
+                return Err(format!(
+                    "zip payload exceeds {} MiB total cap (import aborted; \
+                     {} earlier entries already imported — backups in {})",
+                    CONFIG_IMPORT_TOTAL_CAP / (1024 * 1024),
+                    imported.len(),
+                    backup_root.display()
+                ));
+            }
+
+            match &kind {
+                ImportEntryKind::HomeConfig => {
+                    let target = std::path::Path::new(home).join("config.json");
+                    backup_existing_for_import(&target, &backup_root, &name)?;
+                    let mut incoming: serde_json::Value = serde_json::from_slice(&bytes)
+                        .map_err(|e| format!("entry {name} is not valid JSON: {e}"))?;
+                    let existing = read_raw_config(home).ok();
+                    markers_resolved += restore_redacted(&mut incoming, existing.as_ref());
+                    write_raw_config(home, &incoming)?;
+                }
+                ImportEntryKind::Workspace(rel) => {
+                    let target = std::path::Path::new(workspace).join(rel);
+                    backup_existing_for_import(&target, &backup_root, &name)?;
+                    if name.ends_with(".json") {
+                        let mut incoming: serde_json::Value = serde_json::from_slice(&bytes)
+                            .map_err(|e| format!("entry {name} is not valid JSON: {e}"))?;
+                        let existing: Option<serde_json::Value> = std::fs::read_to_string(&target)
+                            .ok()
+                            .and_then(|s| serde_json::from_str(&s).ok());
+                        markers_resolved += restore_redacted(&mut incoming, existing.as_ref());
+                        let out = serde_json::to_vec_pretty(&incoming)
+                            .map_err(|e| format!("serialize {name}: {e}"))?;
+                        write_import_target(&target, &out)?;
+                    } else {
+                        write_import_target(&target, &bytes)?;
+                    }
+                }
+            }
+            imported.push(name);
+        }
+
+        tracing::info!(
+            "[Config] config backup imported: {} ({} files, {} skipped, {} markers resolved)",
+            zip_path.display(),
+            imported.len(),
+            skipped.len(),
+            markers_resolved
+        );
+        Ok(Some(serde_json::json!({
+            "imported": imported,
+            "skipped": skipped,
+            "backup_dir": backup_root.to_string_lossy(),
+            "redacted_markers_resolved": markers_resolved,
+            "level": manifest_level,
+            "note": "restart the agent or gateway to apply imported config",
+        })))
+    }
 }
 
 /// config.json typed 落盘原语（事务内写半边，BUG-20261116-021）：
@@ -631,3 +1174,8 @@ fn walk_dropped(
 
 #[cfg(test)]
 mod tests;
+
+// 配置备份导出导入（2026-12-02 off 档批）：白名单导出/导入往返 + redact
+// marker 语义 + traversal 拒绝 + 写前备份。
+#[cfg(all(test, feature = "security"))]
+mod export_import_tests;

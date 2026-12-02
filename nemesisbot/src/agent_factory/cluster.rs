@@ -193,10 +193,20 @@ pub fn build_cluster_agent_loop(
     // plugin 共享同一 Arc：auditor 审批 manager / guardian judge 随注入一并
     // 生效。security.enabled=false 时 shared 为 None = 文档化合法态（与主
     // 实例一致），不视为漏项（ASM-08 断言按一致性裁决）。
+    // off 档 loop 级裁决（2026-12-02 安全档位批）：与主 loop 同源单点
+    // （loop_security_enabled）——level=off / 显式 enabled=false → 集群
+    // loop 不挂安全管线（B 端跑远端半可信任务恰恰最需要管线，off 是
+    // 用户显式全关意志，尊重之；ASM-01 的 None=合法态扩含 off 态）。
     #[cfg(feature = "security")]
-    if let Some(ref plugin) = shared.security_plugin {
-        agent_loop.set_security_plugin(plugin.clone());
-        info!("[AgentFactory] cluster loop security 8-layer pipeline attached (ASM-01)");
+    if super::loop_security_enabled(shared) {
+        if let Some(ref plugin) = shared.security_plugin {
+            agent_loop.set_security_plugin(plugin.clone());
+            info!("[AgentFactory] cluster loop security 8-layer pipeline attached (ASM-01)");
+        }
+    } else {
+        info!(
+            "[AgentFactory] security.level=off — cluster loop security pipeline/approvals/guardian disabled (agent-restart semantics)"
+        );
     }
     // 免打扰运行时态挂集群 loop（无人值守主战场——worker 执行 board
     // 任务时 doom-loop escalation 不停车等人）。槽未装配 = None = 现行为。

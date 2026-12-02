@@ -105,11 +105,9 @@ pub(crate) async fn init_agent(
     // （devtool-upgrade）：装配逻辑原样迁往 `crate::security_setup`
     // （layer 开关 + DLP + 规则 + 审计日志 + scanner 链）——headless `run`
     // 与 gateway 共用同一构造，安全 9 层在无端口形态不降级。
-    let security_plugin = crate::security_setup::build_security_plugin(
-        &home,
-        cfg.security.as_ref().map(|s| s.enabled).unwrap_or(true),
-    )
-    .await;
+    // 主闸裁决已内聚（off 档批 2026-12-02）：build_security_plugin 内部
+    // 读 raw config.json 走 resolve_security_enabled_raw——level=off 恒关。
+    let security_plugin = crate::security_setup::build_security_plugin(&home).await;
 
     // （扩展计划）：回填出站 DLP 闸槽——Step 9 出站桥创建早于本块，
     // 桥内逐消息查槽；装配前槽空 = 直通（此窗口不可能有出站流量）。
