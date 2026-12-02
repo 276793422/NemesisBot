@@ -50,15 +50,17 @@
 #                                               +构造，配置变更自然跟随；臂 1/2
 #                                               解析非默认槽模型，wrapper 不适用
 #                                               ——同 dreaming_job 每轮重读先例）
-#   crates/nemesis-web/src/handlers/board/plan.rs
-#                                               board.plan.model 拆解 planner 一次性
+#   nemesisbot/src/board_plan_effect.rs         board.plan.model 拆解 planner 一次性
 #                                               （2026-11-05 自 board.rs 按
-#                                               dispatch/cascade/plan 子文件落位，纯搬迁
-#                                               语义零新增；调用点在 plan.rs）
-#                                               通道（每次拆解即时 load_config→
-#                                               resolve→构造，adapter 只喂单次
-#                                               run_planner 即弃，配置变更自然
-#                                               跟随；解析非默认槽模型，wrapper
+#                                               dispatch/cascade/plan 子文件落位
+#                                               nemesis-web handlers/board/plan.rs；
+#                                               2026-12-02 随看板派发编排核心剥离
+#                                               74b9c6fd2 纯搬迁至 nemesisbot，
+#                                               plan.rs 旧位已无装配点，白名单条目
+#                                               随迁。语义零新增：每次拆解即时
+#                                               load_config→resolve→构造，adapter
+#                                               只喂单次 run_planner 即弃，配置变更
+#                                               自然跟随；解析非默认槽模型，wrapper
 #                                               不适用——同 forge.rs/dreaming_job
 #                                               先例）
 #   nemesisbot/src/security_calibrate.rs        安全校准 judge 一次性通道
@@ -83,7 +85,7 @@ cd "$(dirname "$0")/.."
 hits=$(grep -rnE "create_provider(_or_null)?\s*\(" crates nemesisbot/src --include='*.rs' 2>/dev/null \
   | grep -v '/tests' \
   | grep -v '_tests\.rs' \
-  | grep -vE '^(crates/nemesis-providers/src/factory\.rs|crates/nemesis-providers/src/fallback_provider\.rs|nemesisbot/src/agent_factory/main\.rs|nemesisbot/src/agent_factory/spec\.rs|nemesisbot/src/agent_factory/shared\.rs|nemesisbot/src/agent_factory/cluster\.rs|nemesisbot/src/commands/gateway/ctx\.rs|nemesisbot/src/commands/gateway/post_agent\.rs|nemesisbot/src/commands/gateway/runtime\.rs|nemesisbot/src/commands/gateway/dreaming_job\.rs|nemesisbot/src/commands/run\.rs|nemesisbot/src/commands/model\.rs|nemesisbot/src/commands/session\.rs|nemesisbot/src/projects/manager\.rs|crates/nemesis-web/src/handlers/models\.rs|crates/nemesis-web/src/handlers/forge\.rs|crates/nemesis-web/src/handlers/board/plan\.rs|nemesisbot/src/security_calibrate\.rs|nemesisbot/src/recall_gate\.rs):' \
+  | grep -vE '^(crates/nemesis-providers/src/factory\.rs|crates/nemesis-providers/src/fallback_provider\.rs|nemesisbot/src/agent_factory/main\.rs|nemesisbot/src/agent_factory/spec\.rs|nemesisbot/src/agent_factory/shared\.rs|nemesisbot/src/agent_factory/cluster\.rs|nemesisbot/src/commands/gateway/ctx\.rs|nemesisbot/src/commands/gateway/post_agent\.rs|nemesisbot/src/commands/gateway/runtime\.rs|nemesisbot/src/commands/gateway/dreaming_job\.rs|nemesisbot/src/commands/run\.rs|nemesisbot/src/commands/model\.rs|nemesisbot/src/commands/session\.rs|nemesisbot/src/projects/manager\.rs|crates/nemesis-web/src/handlers/models\.rs|crates/nemesis-web/src/handlers/forge\.rs|nemesisbot/src/board_plan_effect\.rs|nemesisbot/src/security_calibrate\.rs|nemesisbot/src/recall_gate\.rs):' \
   || true)
 
 if [ -n "$hits" ]; then
