@@ -307,7 +307,8 @@ pub fn ensure_scaffold(
 /// calc_proj 事故放大器）。
 ///
 /// - 目录已有 `.git`（用户自带仓库）= 尊重现状，no-op（false）；
-/// - 目录在 `forbidden` 根（主 workspace / home）内部 = 跳过 + WARN
+/// - 目录与 `forbidden` 根（主 workspace / home）**双向嵌套**（目录在根
+///   内部，或目录是根的祖先，BUG-20261203-014）= 跳过 + WARN
 ///   （嵌套仓库污染 checkpoint 影子库语义；自动分配目录
 ///   `<workspace>/board-projects/` 天然在 workspace 内，属预期回落，
 ///   交付捕获诚实缺席）；
@@ -324,9 +325,15 @@ pub fn ensure_git_baseline(root: &Path, forbidden: &[PathBuf]) -> Result<bool, S
     let canonical_root = nemesis_path::canonicalize_for_compare(root);
     for f in forbidden {
         let cf = nemesis_path::canonicalize_for_compare(f);
-        if canonical_root == cf || canonical_root.starts_with(&cf) {
+        // 双向包含（BUG-20261203-014）：项目目录在 forbidden 根**内部**
+        // 或是 forbidden 根的**祖先**都跳过——后者 git init 会落在祖先
+        // 目录上、add_all 把整个子树（含 forbidden 根）全量暂存进基线。
+        if canonical_root == cf
+            || canonical_root.starts_with(&cf)
+            || cf.starts_with(&canonical_root)
+        {
             tracing::warn!(
-                "[BoardArchive] 项目目录 {} 在 {} 内部——跳过 git 基线初始化\
+                "[BoardArchive] 项目目录 {} 与 {} 嵌套——跳过 git 基线初始化\
                  （嵌套仓库污染 checkpoint 影子库语义；交付捕获将缺席）",
                 root.display(),
                 f.display()
