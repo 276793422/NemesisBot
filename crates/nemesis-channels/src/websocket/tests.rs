@@ -733,12 +733,17 @@ async fn test_websocket_send_when_running_no_client() {
     ch.stop().await.unwrap();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 // 横向同族红证：静默 TCP 连接（不发 HTTP 升级请求——
 // 本地扫描/挂死客户端形态）旧实现内联 await accept_hdr_async，永久冻结
 // accept 循环，通道对一切后续客户端失联。不变量：静默连接按单连接墙钟
 // 上限淘汰，真客户端照常完成升级并收到欢迎帧。
-// start_paused 时钟：10s WS_UPGRADE_TIMEOUT 瞬时快进，墙钟毫秒级完成。
+// 真钟（BUG-20261202-052）：曾用 start_paused 想 10s 淘汰瞬时快进，但
+// auto-advance 在 runtime 空闲即跳到下一 timer——淘汰 10s 触发后下一个
+// 就是外层 30s，真实回环握手在 CI 慢机/负载下差一个真实调度拍即被
+// Elapsed 跳死（ET Linux shard3 实录 5ms 内 30s 超时假红）。真钟下淘汰
+// 10s 真实先行、外层 30s 真实兜底（3x 裕度），竞态消失；测试墙钟
+// ~10.5s，与同文件 lifecycle 真钟 50ms sleep 同款纪律。
 async fn bug344_silent_tcp_connection_does_not_block_channel_accept_loop() {
     use futures::StreamExt;
 
@@ -759,13 +764,13 @@ async fn bug344_silent_tcp_connection_does_not_block_channel_accept_loop() {
     let _stall = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
-    // 虚拟时钟睡眠瞬时快进：让 accept 循环接住静默连接并进入升级等待。
+    // 虚拟时钟已去（真钟）：真实等待 accept 循环接住静默连接并进入升级等待。
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
     // 静默连接之后，真客户端必须照常完成升级 + 首帧认证 + 收到欢迎帧。
-    // 外层 30s 必须大于内部 WS_UPGRADE_TIMEOUT 10s——start_paused 自动
-    // 快进总是跳到最近的 timer，只有内部淘汰 timer 先到，验收才成立
-    // （旧代码无内部 timer，30s 外层超时触发 = 红证）。
+    // 外层 30s 必须大于内部 WS_UPGRADE_TIMEOUT 10s（真钟 3x 裕度）——
+    // 淘汰 timer 先到、验收其后成立（旧代码无内部 timer，30s 外层超时
+    // 触发 = 红证）。
     let served = tokio::time::timeout(std::time::Duration::from_secs(30), async move {
         let ws = connect_and_auth(port, None).await;
         let (_, mut read) = ws.split();
