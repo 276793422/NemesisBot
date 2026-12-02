@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn rate_domain_helper_bounds() {
+    // BUG-20261202-030：域内（含边界）通过，0/低于下界/超上界诚实拒绝。
+    assert!(ensure_rate_in_audio_domain("t", 16_000).is_ok());
+    assert!(ensure_rate_in_audio_domain("t", 1_000).is_ok());
+    assert!(ensure_rate_in_audio_domain("t", 768_000).is_ok());
+    assert!(ensure_rate_in_audio_domain("t", 0).is_err());
+    assert!(ensure_rate_in_audio_domain("t", 999).is_err());
+    assert!(ensure_rate_in_audio_domain("t", 768_001).is_err());
+}
+
+#[test]
+fn resampler_new_rejects_out_of_domain_rates() {
+    // BUG-20261202-030 主臂：0 样率 → 比值 Inf → 输出长度 0（静默空音频）
+    // / `len × Inf as usize` = usize::MAX（容量炸裂 abort）；超域大样率 →
+    // 巨比值饱和膨胀。构造期诚实拒绝，域内边界值放行。
+    assert!(Resampler::new(0, 16_000).is_err());
+    assert!(Resampler::new(16_000, 0).is_err());
+    assert!(Resampler::new(999, 16_000).is_err());
+    assert!(Resampler::new(16_000, 768_001).is_err());
+    assert!(Resampler::new(1_000, 768_000).is_ok());
+}
+
+#[test]
 fn resampler_ratio_same_rate_is_one() {
     let r = Resampler::new(16000, 16000).unwrap();
     assert_eq!(r.ratio(), 1.0);
@@ -87,8 +110,10 @@ fn resampler_reset_is_noop_safe() {
 
 #[test]
 fn resampler_new_succeeds_with_unusual_rates() {
-    // Edge: very low rates
-    let r = Resampler::new(1, 2).unwrap();
+    // Edge: low-but-in-domain rates。BUG-20261202-030 域契约：原用例的
+    // rate=1/2 属域外（放行会经 `len × rate_out/rate_in` 饱和膨胀臂），
+    // 更新为域内低样率同形态断言。
+    let r = Resampler::new(1000, 2000).unwrap();
     assert_eq!(r.ratio(), 2.0);
 
     // Edge: very high rates

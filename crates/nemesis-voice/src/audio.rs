@@ -234,6 +234,9 @@ impl AudioPlayback {
 
     /// Send samples to the playback queue. Blocks until playback completes.
     pub fn play_blocking(&self, samples: &[f32], input_sample_rate: u32) -> Result<()> {
+        // BUG-20261202-030：入口同源校验（TTS 模型元数据/处理链可报 0——
+        // 比值 Inf → `len × Inf as usize` = usize::MAX → collect 硬炸）。
+        ensure_rate_in_audio_domain("playback input", input_sample_rate)?;
         // Apply gain
         let amplified: Vec<f32> = samples
             .iter()
@@ -319,6 +322,23 @@ impl StopHandle {
 // LinearResampler」，sherpa.rs 的 FFI resampler 绑定全仓无消费者）
 // =============================================================================
 
+/// 样率域校验单一真相源（BUG-20261202-030）：`Resampler::new` 与
+/// `AudioPlayback::play_blocking` 同源校验。域外样率经线性插值长度换算
+/// （`len × rate_out / rate_in`）会把 f64 的 ±Inf / 巨比值经 `as usize`
+/// 饱和成 `usize::MAX` → `Vec::with_capacity` 容量炸裂 abort；`rate_out = 0`
+/// 时比值 Inf → 输出长度 0（静默空音频，管线无声失聪无任何报错）。
+/// 下界 1000 Hz：低于此值不是可听音频（真实设备/WAV 均 ≥ 1000）；上界
+/// 768 kHz：超出任何真实采样设备（pro-audio 顶格 384k 的 2 倍余量）。
+/// 域内最坏比值 768× → 输出长度有界，不会容量炸裂。
+fn ensure_rate_in_audio_domain(label: &str, rate: u32) -> Result<()> {
+    const MIN_RATE: u32 = 1_000;
+    const MAX_RATE: u32 = 768_000;
+    if !(MIN_RATE..=MAX_RATE).contains(&rate) {
+        anyhow::bail!("{label} sample rate {rate} Hz out of audio domain [{MIN_RATE}, {MAX_RATE}]");
+    }
+    Ok(())
+}
+
 /// 线性插值重采样器（纯 Rust：字段仅两个 `f32`，自动 Send+Sync，无裸指针、
 /// 无 native 资源——无需手工 unsafe impl 与 Drop）。
 pub struct Resampler {
@@ -328,6 +348,8 @@ pub struct Resampler {
 
 impl Resampler {
     pub fn new(rate_in: u32, rate_out: u32) -> Result<Self> {
+        ensure_rate_in_audio_domain("input", rate_in)?;
+        ensure_rate_in_audio_domain("output", rate_out)?;
         Ok(Self {
             rate_in: rate_in as f32,
             rate_out: rate_out as f32,
@@ -347,7 +369,9 @@ impl Resampler {
         for i in 0..output_len {
             let src_pos = i as f64 * ratio;
             let idx = src_pos as usize;
-            let frac = src_pos - idx as f32 as f64;
+            // BUG-20261202-030 次臂：idx 恒走 f64（原 `idx as f32 as f64` 在
+            // idx > 2^24 时尾数截断使插值权重失真——f32 整数仅 24 位精度）。
+            let frac = src_pos - idx as f64;
             if idx + 1 < input.len() {
                 let s = input[idx] as f64 * (1.0 - frac) + input[idx + 1] as f64 * frac;
                 output.push(s as f32);
