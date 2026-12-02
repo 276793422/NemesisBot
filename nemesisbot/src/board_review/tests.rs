@@ -11375,13 +11375,18 @@ async fn fail_redispatch_to_self_uses_local_executor_not_cluster() {
     // stub 的测试，且 stub 只在 target="self" 分臂被调（集群路径测试不受
     // 影响）。
     let submits = std::sync::Arc::new(RecordingExecutor(Default::default()));
-    nemesis_web::handlers::board::register_execution_backend(
-        submits.clone() as std::sync::Arc<dyn nemesis_web::handlers::board::ExecutionBackend>
-    );
 
     // seed_worker_nodes=false = 集群注册表留空——旧行为（走 core）在此
     // 必报「未知节点：self」，与「本地执行器被调」互斥，定性零歧义。
     let (deps, _ws) = review_deps_ex("self-redispatch", false);
+    // spy 必须在夹具安装**之后**注册（BUG-20261202-019 取证根修）：
+    // review_deps_ex 惰性装 DefaultLocalStub（同 id "local"，OnceLock 仅
+    // 首次生效）——先注册 spy 会被夹具 stub 原位替换（upsert 覆盖），
+    // 发车进 stub、spy 计 [] 假红；后注册 = spy upsert 覆盖 stub，与
+    // ensure_default_local_backend 文档约定的覆盖方向一致。
+    nemesis_web::handlers::board::register_execution_backend(
+        submits.clone() as std::sync::Arc<dyn nemesis_web::handlers::board::ExecutionBackend>
+    );
     let issue = issue_in_review(
         &deps.store,
         "本地单FAIL重派走本地执行面",
