@@ -296,3 +296,102 @@ fn evict_session_drops_ring_and_replay_goes_gap() {
     evict_session("never-existed-987");
     assert_eq!(latest_seq("never-existed-987"), 0);
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261202-020：ToolOutput 尾窗帧环内折叠（替换式语义，一流一槽）
+// ---------------------------------------------------------------------------
+
+fn tool_frame(kind: &str, extra: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "kind": kind, "data": extra })
+}
+
+#[test]
+fn tool_output_frames_collapse_to_latest_in_ring() {
+    let _guard = table_guard!();
+    let sid = unique_session("collapse");
+    record_tool(
+        &sid,
+        tool_frame("ToolStarted", serde_json::json!({ "call_id": "c1" })),
+    );
+    // 首个 Output 不折叠（上一帧是 Started）；其后逐帧替换上一 Output。
+    for i in 1..=5u64 {
+        record_tool(
+            &sid,
+            tool_frame(
+                "ToolOutput",
+                serde_json::json!({ "tail": format!("window-{i}") }),
+            ),
+        );
+    }
+    let (events, gap) = replay_after(&sid, 0);
+    assert!(!gap);
+    assert_eq!(
+        events.len(),
+        2,
+        "Started + 最新一帧 Output，折叠掉中间 4 帧"
+    );
+    let last = serde_json::to_value(&events[1]).unwrap();
+    assert_eq!(
+        last["tool"]["data"]["tail"], "window-5",
+        "环内保留的是最新尾窗（替换式语义）"
+    );
+    // seq 单调不受折叠影响（每帧分配过的 seq 都递增）。
+    assert_eq!(latest_seq(&sid), 6);
+    // 折叠帧不在环上：持 window-2 帧旧 seq(3) 的客户端补拉拿到的第一帧
+    // 就是最新尾窗（seq 6 > 3）。
+    let (events, _) = replay_after(&sid, 3);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].seq, 6);
+}
+
+#[test]
+fn tool_output_collapse_chain_breaks_at_non_output_frame() {
+    let _guard = table_guard!();
+    let sid = unique_session("collapse-break");
+    record_tool(&sid, tool_frame("ToolStarted", serde_json::json!({})));
+    record_tool(
+        &sid,
+        tool_frame("ToolOutput", serde_json::json!({ "tail": "t1" })),
+    );
+    record_tool(&sid, tool_frame("ToolFinished", serde_json::json!({})));
+    // 新 exec 流的首个 Output 不折叠（上一帧是 Finished，断链）。
+    record_tool(
+        &sid,
+        tool_frame("ToolOutput", serde_json::json!({ "tail": "t2" })),
+    );
+    let (events, _) = replay_after(&sid, 0);
+    assert_eq!(events.len(), 4, "Started/Output/Finished/Output 四帧全保留");
+    let kinds: Vec<String> = events
+        .iter()
+        .map(|e| {
+            serde_json::to_value(e)
+                .unwrap()
+                .pointer("/tool/kind")
+                .and_then(|k| k.as_str())
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        ["ToolStarted", "ToolOutput", "ToolFinished", "ToolOutput"]
+    );
+}
+
+#[test]
+fn chat_row_between_tool_outputs_blocks_collapse() {
+    let _guard = table_guard!();
+    let sid = unique_session("collapse-chat");
+    record_tool(
+        &sid,
+        tool_frame("ToolOutput", serde_json::json!({ "tail": "t1" })),
+    );
+    record(&sid, "assistant", "mid-turn text", None, None, None, None);
+    record_tool(
+        &sid,
+        tool_frame("ToolOutput", serde_json::json!({ "tail": "t2" })),
+    );
+    let (events, _) = replay_after(&sid, 0);
+    assert_eq!(events.len(), 3, "chat 行隔断折叠链，两帧 Output 都在环");
+    assert_eq!(events[1].content, "mid-turn text");
+}
