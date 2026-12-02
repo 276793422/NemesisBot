@@ -224,6 +224,34 @@ pub fn sanitize_csv(s: &str) -> String {
     }
 }
 
+/// Escape one untrusted field for TSV output。
+///
+/// TSV 没有标准引号折叠协议（RFC 4180 只管 CSV），结构破坏字符
+/// `\t` / `\n` / `\r` 用字面转义形态替换（`\t`→`\t` 两字符、`\n`→`\n`、
+/// `\r`→`\r`）——信息保留、列/行结构不破。Excel/WPS/LibreOffice 打开
+/// TSV 同样有公式前缀求值（OWASP CSV Injection / CWE-1236），前置 `'`
+/// 守卫与 [`sanitize_csv`] 同口径。无破坏字符且非公式前缀的字段逐字节
+/// 直通（不加无谓标记）。单一真相源：board 档案 `process/llm_calls/
+/// INDEX.tsv` 的四个字段列都走这里（chat_id 是报文头部原样 value，
+/// 外部通道轮次部分外部可控）。
+pub fn sanitize_tsv(s: &str) -> String {
+    // 公式前缀守卫：= + - @ \t 开头（\t 已在下方转义臂覆盖，守卫判定
+    // 用原始首字符）前置 `'`（Excel 文本标记）。
+    let guarded = if s.starts_with(['=', '+', '-', '@']) {
+        format!("'{s}")
+    } else {
+        s.to_string()
+    };
+    if guarded.contains(['\t', '\n', '\r']) {
+        guarded
+            .replace('\t', "\\t")
+            .replace('\r', "\\r")
+            .replace('\n', "\\n")
+    } else {
+        guarded
+    }
+}
+
 /// hash 后缀输出形态判定：78 字节 = 头 60 + `__` + 16 个小写 hex。
 /// 只认 hash 分支会产出的形态（小写 hex、精确 78 字节）——直通域里的
 /// 撞形输入由此识别并强制改道 hash 分支。
