@@ -920,6 +920,9 @@ pub(crate) async fn init_post_agent(
         // 评审同根（2026-12-01 NB-21 三连假 FAIL 根修）：项目归属单的评审
         // 跑项目 loop（评审员工具根 = 项目目录）——装配器在此注入静态槽
         //（一次性；plugins_wasm/mail_tool set_tool_sync_hook 同款先例）。
+        // 门随 crate::board_review 模块门（BUG-20261202-019 矩阵
+        // minimal-iot 实录：裸引 E0433）。
+        #[cfg(all(feature = "board", feature = "cluster"))]
         crate::board_review::set_project_loop_source(projects_manager.clone());
         // ProjectsBridge 接线——projects.* WSAPI 与
         // resolve_session_loop（chat/tools/approval/question/agent/fs 各

@@ -9537,9 +9537,13 @@ fn w5_estop_slot_install_and_prompt_description_arm() {
     );
     assert!(prompt.contains("经验：先写测试"), "{prompt}");
 }
-/// confirm_plan（1665-1742）：空标题子单（绕过 parse_plan 直构）→ 落库
-/// `?` 诚实失败（1693）；合法子单 + 匹配 peer 在线 → 派发波 Ok(Some)
-/// 计入 dispatched（1718），依赖未满足的子单 deferred、父单 in_progress。
+/// confirm_plan：空标题子单（绕过 parse_plan 直构）→ 落库 `?` 诚实失败；
+/// 合法子单 + 匹配 peer 在线 → 派发波 Ok(Some) 计入 dispatched，依赖未
+/// 满足的子单 deferred、父单 in_progress。
+/// 档位钉法（BUG-20261202-019）：双档拍板（e4b524ee4）后默认档 = 本地，
+/// 无项目归属子单走 self 本地臂（测试二进制无本地执行器装配 = 诚实
+/// Err）——本测断言的是**集群匹配器发车波**，父单挂 Cluster 档项目钉住
+/// 集群臂（项目档 > 默认档），与出生时（默认集群档）语义等价。
 #[cfg(feature = "cluster")]
 #[tokio::test]
 async fn w5_confirm_plan_empty_title_err_and_dispatch_wave() {
@@ -9550,9 +9554,27 @@ async fn w5_confirm_plan_empty_title_err_and_dispatch_wave() {
     let ctx = make_ctx_with_board(&dir);
     let store = store_of(&ctx);
     let actor = Actor::admin("w5");
+    // 集群档项目：子单随父单继承 project_id → 生效档 = 项目档 Cluster。
+    let pid = store
+        .create_project(
+            "确认父单项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap()
+        .id;
+    store
+        .set_project_execution(pid, nemesis_board::models::ExecutionTier::Cluster)
+        .unwrap();
     let parent = store
         .create_issue(nemesis_board::NewIssue {
             title: "确认父单".into(),
+            project_id: Some(pid),
             ..Default::default()
         })
         .unwrap();
