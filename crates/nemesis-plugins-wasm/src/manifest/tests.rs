@@ -707,7 +707,7 @@ fn when_validation() {
 
 #[test]
 fn load_from_dir_missing_and_oversize_and_ok() {
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     let err = PluginManifest::load_from_dir(dir.path())
         .err()
         .unwrap_or_else(|| panic!("missing plugin.toml"));
@@ -735,7 +735,7 @@ fn load_from_dir_missing_and_oversize_and_ok() {
 /// 与 verify_manifest 两个入口，不在裸 parse）。
 #[test]
 fn load_from_dir_signed_manifest_strips_signature_table() {
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     let signed = format!(
         "{}\n[signature]\nalgorithm = \"ed25519\"\npublic-key = \"{}\"\nsignature = \"{}\"\nsigned-at = \"2026-11-20T00:00:00Z\"\n",
         tool_toml(),

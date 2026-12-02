@@ -151,11 +151,31 @@ impl SecretResolver for NoSecrets {
     }
 }
 
+/// 测试临时目录：锚到 workspace `target/tmp/<crate>-tests/` 下，不走系统
+/// 临时目录（BUG-20261201-167 同族根修）。GitHub Windows 宿主 VM 会周期
+/// 清扫 `%TEMP%`，活动中的用例目录在创建后瞬息蒸发（`Os { code: 3,
+/// NotFound }`：`stage_plugin` 的 mkdir / write wasm 即死）；重试窗敌不过
+/// 清扫窗口，根修 = 离开 `%TEMP%`。本 crate 按 `mem::forget` 泄漏 TempDir
+/// （免清理竞态）→ 泄漏物随之落在 target/tmp 下：dev 机由 `cargo clean`
+/// 回收；CI 的 rust-cache 落盘前会递归删光 target 下非构建产物文件
+/// （`cleanTargetDir`，只留空目录骨架），缓存不膨胀。
+/// 集成测试侧同体副本见 `tests/common/tempdir.rs::test_tempdir`。
+pub(crate) fn test_tempdir() -> tempfile::TempDir {
+    let base =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/nemesis-plugins-wasm-tests");
+    let anchored = std::fs::create_dir_all(&base).and_then(|()| tempfile::tempdir_in(&base));
+    if let Ok(dir) = anchored {
+        return dir;
+    }
+    // target 不可写（理论上不发生）→ 回落系统临时目录，保持测试可跑。
+    tempfile::tempdir().expect("test tempdir unavailable")
+}
+
 /// 独立临时 workspace + 显式注入目录的管理器（并行用例零串扰）。
 /// TempDir 泄漏到进程结束（用例生命周期 = 进程生命周期，免清理竞态）。
 pub(crate) fn fresh_manager(limits: PluginLimits) -> (PathBuf, Arc<PluginManager>) {
     ensure_host_dll();
-    let ws = tempfile::tempdir().expect("tempdir");
+    let ws = test_tempdir();
     let root = ws.path().to_path_buf();
     std::mem::forget(ws);
     let mgr = Arc::new(

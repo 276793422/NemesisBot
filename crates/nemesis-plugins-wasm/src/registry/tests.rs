@@ -45,7 +45,7 @@ async fn install_fixture(
         return false;
     };
     let bytes = std::fs::read(&wasm).expect("read fixture");
-    let stage = tempfile::tempdir().expect("stage");
+    let stage = crate::test_support::test_tempdir();
     let src = crate::test_support::stage_plugin(stage.path(), toml, Some(&bytes));
     let installer = PluginInstaller::new(mgr.clone(), Arc::new(AutoApprove), None);
     installer.install(&src, true).await.expect("install");
@@ -63,7 +63,7 @@ async fn install_fixture(
 #[test]
 fn resolve_plugins_wasm_dir_env_authority() {
     let _guard = crate::test_support::env_lock();
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     let target = dir.path().join("custom-plugins");
     let saved = std::env::var("NEMESIS_WASM_PLUGINS_DIR").ok();
     // SAFETY: env_lock 串行化窗口；结束恢复。
@@ -101,7 +101,7 @@ fn resolve_plugins_wasm_dir_blank_env_falls_through() {
 #[tokio::test(flavor = "multi_thread")]
 async fn legacy_payload_migration_moves_tree() {
     crate::test_support::ensure_host_dll();
-    let ws = tempfile::tempdir().expect("tmp");
+    let ws = crate::test_support::test_tempdir();
     crate::test_support::stage_legacy_payload(
         ws.path(),
         "old-plugin",
@@ -132,7 +132,7 @@ async fn legacy_payload_migration_moves_tree() {
 #[tokio::test(flavor = "multi_thread")]
 async fn legacy_migration_conflict_keeps_entry_in_place() {
     crate::test_support::ensure_host_dll();
-    let ws = tempfile::tempdir().expect("tmp");
+    let ws = crate::test_support::test_tempdir();
     crate::test_support::stage_legacy_payload(
         ws.path(),
         "clash",
@@ -735,7 +735,7 @@ async fn master_switch_and_audit_surface() {
     // 审计器未装配 = 静默跳过。
     mgr.audit_event("e", "allow", "t", "LOW", "r", "sess");
     // 装配后落盘。
-    let dir = tempfile::tempdir().expect("audit tmp");
+    let dir = crate::test_support::test_tempdir();
     let logger = nemesis_security::audit_log::AuditLogger::new(
         nemesis_security::audit_log::AuditLogConfig {
             audit_log_dir: dir.path().to_path_buf(),
