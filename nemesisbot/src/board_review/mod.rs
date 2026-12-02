@@ -2186,11 +2186,7 @@ async fn review_issue(
             // 统评论——上游交付经后继核验通过的凭证，同时是自继续计数的打
             // 断锚点。无接力轮 / 已闭合（锚点=confirmed）/ reject 退回后上
             // 游自纠收货（锚点=reject，接力没有确认任何东西）= no-op。
-            if let Some(anchor) = comments.iter().rev().find(|c| {
-                c.content.contains(RELAY_DISPATCH_MARKER)
-                    || c.content.contains(RELAY_CONFIRMED_MARKER)
-            }) && anchor.content.contains(RELAY_DISPATCH_MARKER)
-            {
+            if relay_closure_due(&comments) {
                 let upstream = last_relay_upstream(&comments).unwrap_or_else(|| {
                     dispatches
                         .last()

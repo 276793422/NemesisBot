@@ -12791,6 +12791,239 @@ fn relay_reject_retarget_ignores_system_noise_after_anchor() {
 }
 
 #[test]
+fn relay_closure_due_unclosed_handoff_round_closes() {
+    // 未闭合接力轮（最新锚 = handoff dispatch）后继交付收货 → 应落闭合。
+    let mk = |id: i64, content: &str| {
+        relay_comment(
+            id,
+            "system",
+            "board-review",
+            content,
+            nemesis_board::CommentType::System,
+        )
+    };
+    let cs = vec![
+        mk(1, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        relay_comment(
+            2,
+            "agent",
+            "node-b",
+            "上游没问题，已续完\nRELAY_DISPOSAL: confirm",
+            nemesis_board::CommentType::Delivery,
+        ),
+    ];
+    assert!(
+        relay_closure_due(&cs),
+        "未闭合接力轮收货应落 relay_confirmed"
+    );
+    // 自继续形态同属未闭合轮
+    let cs = vec![
+        mk(1, &relay_dispatch_comment("self", "self-relay", "node-a")),
+        relay_comment(
+            2,
+            "agent",
+            "node-a",
+            "带前轮基础续完",
+            nemesis_board::CommentType::Delivery,
+        ),
+    ];
+    assert!(relay_closure_due(&cs));
+    // 无接力历史 / 已闭合（锚点=confirmed）= no-op
+    assert!(!relay_closure_due(&[relay_comment(
+        1,
+        "agent",
+        "node-a",
+        "普通交付",
+        nemesis_board::CommentType::Delivery
+    )]));
+    let closed = vec![
+        mk(1, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        mk(2, "relay: confirmed（接力确认闭合）"),
+        relay_comment(
+            3,
+            "agent",
+            "node-a",
+            "后续返工交付",
+            nemesis_board::CommentType::Delivery,
+        ),
+    ];
+    assert!(!relay_closure_due(&closed), "已闭合轮不再重复落闭合");
+}
+
+#[test]
+fn relay_closure_due_reject_anchor_is_noop_after_upstream_self_fix() {
+    // BUG-20261203-012 回归：reject 退回后上游自纠收货必须 no-op，不得误落 relay_confirmed。
+    let mk = |id: i64, content: &str| {
+        relay_comment(
+            id,
+            "system",
+            "board-review",
+            content,
+            nemesis_board::CommentType::System,
+        )
+    };
+    let cs = vec![
+        mk(1, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        relay_comment(
+            2,
+            "agent",
+            "node-b",
+            "方向性错误，未续做\nRELAY_DISPOSAL: reject\n移交差距清单：\n1. 数据源错了",
+            nemesis_board::CommentType::Delivery,
+        ),
+        mk(
+            3,
+            "relay: reject → redispatch node-a（退回上游，接力 node-b）",
+        ),
+        relay_comment(
+            4,
+            "agent",
+            "node-a",
+            "✅ worker 汇报完成：已按清单修正",
+            nemesis_board::CommentType::Delivery,
+        ),
+    ];
+    assert!(
+        !relay_closure_due(&cs),
+        "reject 锚在位：上游自纠收货不得落 relay_confirmed"
+    );
+}
+
+#[tokio::test]
+async fn review_issue_auto_accept_relay_closure_respects_reject_anchor() {
+    // BUG-20261203-012 端到端回归：review_issue AutoAccept 闭合臂在 reject 锚后 no-op，未闭合轮正常落 relay: confirmed。
+    use nemesis_board::{Actor, CommentType, IssueStatus, NewComment};
+    let (deps, _ws) = review_deps("relay-closure-reject-anchor");
+    write_board_config(
+        &deps.home,
+        r#"{"auto_accept":true,"relay":{"enabled":true}}"#,
+    );
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("PASS", ""),
+        }),
+    );
+
+    // 场景 A：handoff → reject 退回 → 上游自纠交付 → AutoAccept 不得落 relay: confirmed
+    let rejected_issue = issue_in_review_cluster(
+        &deps.store,
+        "接力 reject 退回后上游自纠收货",
+        "功能达标",
+        "初版交付",
+    );
+    seed_dispatch(&deps.store, "t-rc-1", rejected_issue.id, "node-a");
+    deps.store
+        .add_comment(NewComment {
+            issue_id: rejected_issue.id,
+            author: Actor::system("board-review"),
+            content: relay_dispatch_comment("node-b", "handoff", "node-a"),
+            parent_id: None,
+            ctype: CommentType::System,
+        })
+        .unwrap();
+    deps.store
+        .add_comment(NewComment {
+            issue_id: rejected_issue.id,
+            author: Actor::agent("node-b"),
+            content: "方向性错误\nRELAY_DISPOSAL: reject\n1. 修正数据源".to_string(),
+            parent_id: None,
+            ctype: CommentType::Delivery,
+        })
+        .unwrap();
+    deps.store
+        .add_comment(NewComment {
+            issue_id: rejected_issue.id,
+            author: Actor::system("board-review"),
+            content: "relay: reject → redispatch node-a（退回上游，接力 node-b）".to_string(),
+            parent_id: None,
+            ctype: CommentType::System,
+        })
+        .unwrap();
+    deps.store
+        .add_comment(NewComment {
+            issue_id: rejected_issue.id,
+            author: Actor::agent("node-a"),
+            content: "按差距清单修正完成".to_string(),
+            parent_id: None,
+            ctype: CommentType::Delivery,
+        })
+        .unwrap();
+
+    let reviewed = review_issue(&deps, rejected_issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("reject 退回后评审闭环");
+    assert!(reviewed);
+    assert_eq!(
+        deps.store.get_issue(rejected_issue.id).unwrap().status,
+        IssueStatus::Done
+    );
+    let comments_a = deps.store.list_comments(rejected_issue.id).unwrap();
+    assert!(
+        !comments_a
+            .iter()
+            .any(|c| c.content.contains(RELAY_CONFIRMED_MARKER)),
+        "reject 锚之后上游自纠收货不得写 relay: confirmed，实际评论：{:?}",
+        comments_a
+            .iter()
+            .map(|c| c.content.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    // 场景 B 对照：未闭合 handoff 接力轮 confirm 交付 → AutoAccept 正常落 relay: confirmed
+    let confirmed_issue = issue_in_review_cluster(
+        &deps.store,
+        "接力未闭合轮 confirm 收货",
+        "功能达标",
+        "初版交付",
+    );
+    seed_dispatch(&deps.store, "t-rc-2", confirmed_issue.id, "node-a");
+    deps.store
+        .add_comment(NewComment {
+            issue_id: confirmed_issue.id,
+            author: Actor::system("board-review"),
+            content: relay_dispatch_comment("node-b", "handoff", "node-a"),
+            parent_id: None,
+            ctype: CommentType::System,
+        })
+        .unwrap();
+    deps.store
+        .add_comment(NewComment {
+            issue_id: confirmed_issue.id,
+            author: Actor::agent("node-b"),
+            content: "已核验上游并补完\nRELAY_DISPOSAL: confirm".to_string(),
+            parent_id: None,
+            ctype: CommentType::Delivery,
+        })
+        .unwrap();
+
+    let reviewed_b = review_issue(&deps, confirmed_issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("未闭合接力轮评审闭环");
+    assert!(reviewed_b);
+    assert_eq!(
+        deps.store.get_issue(confirmed_issue.id).unwrap().status,
+        IssueStatus::Done
+    );
+    let confirmed_hits: Vec<_> = deps
+        .store
+        .list_comments(confirmed_issue.id)
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.content.contains(RELAY_CONFIRMED_MARKER))
+        .collect();
+    assert_eq!(confirmed_hits.len(), 1, "未闭合轮收货必须恰落 1 条闭合评论");
+    assert!(
+        confirmed_hits[0].content.contains("上游 node-a"),
+        "闭合评论应指向 handoff 上游 node-a，实际：{}",
+        confirmed_hits[0].content
+    );
+
+    nemesis_utils::fsutil::remove_dir_all_resilient(&deps.home);
+}
+
+#[test]
 fn build_relay_package_contract_and_annotations() {
     let pkg = build_relay_package(&RelayPackageInput {
         issue_number: "NB-7",
