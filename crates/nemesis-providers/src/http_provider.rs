@@ -53,8 +53,13 @@ pub(crate) fn extract_usage(u: &serde_json::Value) -> UsageInfo {
         let c = c.clamp(0, prompt_raw.max(0));
         (prompt_raw - c, Some(c), None, Some(c))
     } else if ant_creation.is_some() || ant_read.is_some() {
-        // Anthropic: prompt_tokens 原生即非缓存纯输入，不动；读写单列。
-        (prompt_raw, None, ant_creation, ant_read)
+        // Anthropic: prompt_tokens 原生即非缓存纯输入，不动；读写单列（BUG-20261203-004：负报数钳 0）。
+        (
+            prompt_raw,
+            None,
+            ant_creation.map(|v| v.max(0)),
+            ant_read.map(|v| v.max(0)),
+        )
     } else {
         (prompt_raw, None, None, None)
     };
