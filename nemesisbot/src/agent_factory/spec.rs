@@ -1017,9 +1017,16 @@ pub(super) fn spawn_approval_observer_once(
         }
         wired.push(std::sync::Arc::downgrade(&plugin));
     }
+    let weak_plugin = std::sync::Arc::downgrade(&plugin);
     handle.spawn(async move {
         // 50ms × 1200 = 60s 封顶。网关装配在启动即挂 manager，60s 绰绰有余。
+        // 仅持 Weak<SecurityPlugin>：调用方停机释放插件后下一拍（≤50ms）即自然退出，
+        // 既不延长插件寿命、也不遗留 60s timer 进 runtime shutdown，且不耦合全局
+        // TERMINAL_CANCEL（避免与并行测试的 OnceLock 取消相互干扰）。
         for _ in 0..1200 {
+            let Some(plugin) = weak_plugin.upgrade() else {
+                return;
+            };
             if let Some(mgr) = plugin.auditor().get_approval_manager() {
                 let wrapped =
                     nemesis_agent::cc_hooks::ObservingApprovalManager::new(mgr, bridge);
@@ -1031,12 +1038,13 @@ pub(super) fn spawn_approval_observer_once(
                 );
                 return;
             }
+            drop(plugin);
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         // 放弃时撤掉判重记录：后续 loop 重建可重试（原旗标超时路径同样
         // 未置位，保持重试语义）。
         if let Ok(mut wired) = WIRED_PLUGINS.lock() {
-            wired.retain(|w| w.as_ptr() != std::sync::Arc::as_ptr(&plugin));
+            wired.retain(|w| w.as_ptr() != weak_plugin.as_ptr() && w.strong_count() > 0);
         }
         warn!(
             "[AgentFactory] approval observer gave up after 60s: no approval manager appeared (approval still works, just unobserved)"

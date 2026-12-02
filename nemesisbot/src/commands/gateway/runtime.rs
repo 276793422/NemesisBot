@@ -219,7 +219,7 @@ pub(crate) async fn run_runtime(
     web_display_host: String,
     real_port: i64,
     svc_mgr: Arc<nemesis_services::ServiceManager>,
-    web_handle: tokio::task::JoinHandle<()>,
+    mut web_handle: tokio::task::JoinHandle<()>,
     internal_cmd_rx: tokio::sync::mpsc::Receiver<nemesis_web::internal::InternalCommand>,
     runtime_handoff: RuntimeHandoff,
 ) -> Result<()> {
@@ -943,7 +943,14 @@ pub(crate) async fn run_runtime(
                 // 已就绪的提醒由 Dashboard status 轮询承担（每次启动都提醒）。
                 let auto_mgr = mgr.clone();
                 tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    if !crate::commands::gateway::shutdown::terminal_loop_tick(
+                        crate::commands::gateway::shutdown::terminal_cancel_token(),
+                        tokio::time::sleep(std::time::Duration::from_secs(30)),
+                    )
+                    .await
+                    {
+                        return;
+                    }
                     // 下载代理调用时读盘（config.proxy.json selfupdate 段——
                     // 保存即对下次检查生效）。
                     let proxy = nemesis_config::proxy_file::load_selfupdate_proxy(
@@ -1461,7 +1468,14 @@ pub(crate) async fn run_runtime(
             let url = format!("http://{}:{}", web_display_host, real_port);
             let token = cfg.channels.web.auth_token.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                if !crate::commands::gateway::shutdown::terminal_loop_tick(
+                    crate::commands::gateway::shutdown::terminal_cancel_token(),
+                    tokio::time::sleep(std::time::Duration::from_millis(800)),
+                )
+                .await
+                {
+                    return;
+                }
                 info!("[Gateway] Bare launch: opening dashboard window");
                 let _ = open_plugin_window(&pm, "dashboard", &url, &token);
             });
@@ -2161,8 +2175,19 @@ pub(crate) async fn run_runtime(
         );
     }
 
-    // Abort background tasks
-    web_handle.abort();
+    // 给 axum with_graceful_shutdown 有界排空窗口（svc_mgr.shutdown 已广播停机信号）：
+    // 无长连接时立即返回；若仍有常驻 WS/SSE 客户端未断，超时后兜底 abort 并回收
+    // JoinHandle（ServerBackgroundGuard::drop 同步清理状态循环与运行标志）。
+    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut web_handle)
+        .await
+        .is_err()
+    {
+        tracing::debug!(
+            "[Gateway] Web server still draining after 2s (likely open WS/SSE); aborting"
+        );
+        web_handle.abort();
+        let _ = web_handle.await;
+    }
     agent_adapter.stop().ok();
     // L6++：项目常驻 loop 收尾（镜像主 agent stop：摘表 + stop + abort 任务）。
     projects_manager.stop_all();

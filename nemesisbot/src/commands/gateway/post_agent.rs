@@ -694,7 +694,14 @@ pub(crate) async fn init_post_agent(
                         );
                         return;
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    if !crate::commands::gateway::shutdown::terminal_loop_tick(
+                        crate::commands::gateway::shutdown::terminal_cancel_token(),
+                        tokio::time::sleep(std::time::Duration::from_millis(100)),
+                    )
+                    .await
+                    {
+                        return;
+                    }
                     slot_wait_ms += 100;
                 };
                 crate::board_review::replay_stuck_reviews(&sweep_task_deps, &[]);

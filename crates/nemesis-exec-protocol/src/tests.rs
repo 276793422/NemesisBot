@@ -374,7 +374,13 @@ async fn read_response_rejects_oversized_frame_as_protocol_error() {
     });
     let mut reader = BufReader::new(read);
     let line = build_v2_request_line("exec", "{}", &serde_json::json!({}), &new_call_id()).unwrap();
-    let err = call_over_halves(write.as_mut(), &mut reader, &line, None, SHORT)
+    // 本用例要把 64MB+1MB 灌过管道让读侧撞闸，预算不能用 SHORT=2s：
+    // coverage 腿（cargo-llvm-cov 全量插桩）实录读侧先撞超时得
+    // `executor transport timed out` 而非 Protocol 错（2MiB 合法帧用例
+    // 体量小 30 倍不受此限）。预算放宽不影响语义——超时即败仍等价于
+    // 「闸失效」，正常跑与插桩跑都远达不到。
+    const FRAME_FLOOD_BUDGET: Duration = Duration::from_secs(60);
+    let err = call_over_halves(write.as_mut(), &mut reader, &line, None, FRAME_FLOOD_BUDGET)
         .await
         .unwrap_err();
     match err {
