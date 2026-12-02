@@ -202,3 +202,107 @@ fn clean_removes_symlink_dir_without_following() {
     assert!(!ws.join("s").exists(), "链接本身应被移除");
     assert!(!ws.join("d").exists(), "真实目录应被移除");
 }
+
+// ---- BUG-20261202-033 回归：读方向（guest→host 回传面）symlink 纪律 ----
+// 写方向有 ensure_no_symlink_components fail-closed、walk_hash「不跟不落」，
+// 读方向（pack_files 打包 / hash_tree 定点指纹 / subtree 扫描）此前用解引用
+// fs::metadata 跟随 workspace 内 symlink——读穿 guest 工作区边界 + 宿主
+// 基线欺骗面（目标 hash 恰好=基线时宿主误判「VM 侧无篡改」）。统一纪律：
+// VM 树是纯文件工作树，读方向同样不跟 symlink，按缺席分类（宿主 commit
+// 闸见 missing 诚实报错）。
+
+#[cfg(unix)]
+#[test]
+fn pack_files_skips_symlink_entry_into_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), b"topsecret").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("secret.txt"), ws.join("leak.txt")).unwrap();
+    std::fs::write(ws.join("real.txt"), b"ok").unwrap();
+
+    // pack_files 直测：present 不含 symlink 条目（不跟链接读目标内容）。
+    let out = ws.join("out.tar");
+    let packed =
+        super::pack_files(ws, &["leak.txt".to_string(), "real.txt".to_string()], &out).unwrap();
+    assert_eq!(
+        packed.present,
+        vec!["real.txt".to_string()],
+        "symlink 条目不得进包（读穿边界）"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bulk_read_reports_symlink_path_as_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), b"topsecret").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("secret.txt"), ws.join("leak.txt")).unwrap();
+
+    let transfers = super::new_transfer_map();
+    let val = serde_json::json!({ "paths": ["leak.txt"] });
+    let resp = super::bulk_read(&val, ws, &transfers).await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+    assert_eq!(
+        v["missing"],
+        serde_json::json!(["leak.txt"]),
+        "symlink 应按缺席分类（宿主 commit 闸见 missing 诚实报错）"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hash_tree_pinned_paths_skip_symlink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("s.txt"), b"secret").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("s.txt"), ws.join("leak.txt")).unwrap();
+    std::fs::write(ws.join("real.txt"), b"ok").unwrap();
+
+    // 定点臂：symlink → 缺席分类（files 不含），普通文件照常。
+    let val = serde_json::json!({ "mode": "files", "paths": ["leak.txt", "real.txt"] });
+    let resp = super::hash_tree(&val, ws).await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+    let paths: Vec<&str> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        vec!["real.txt"],
+        "定点指纹不得跟随 symlink（基线欺骗面）"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hash_tree_subtree_symlink_root_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(outside.path().join("real")).unwrap();
+    std::fs::write(outside.path().join("real").join("f.txt"), b"x").unwrap();
+    // 末端 symlink-to-dir：is_dir 会跟随放过 → 扫 workspace 外。
+    std::os::unix::fs::symlink(outside.path().join("real"), ws.join("evil-root")).unwrap();
+    let val = serde_json::json!({ "mode": "files", "subtree": "evil-root" });
+    let err = super::hash_tree(&val, ws).await.unwrap_err();
+    assert!(
+        err.contains("symlink"),
+        "subtree symlink root 必须 fail-closed: {err}"
+    );
+
+    // 祖先 symlink（subtree="evil-root/sub" 形态）：symlink_metadata 只对
+    // 末端不解引用，祖先链接要逐组件闸——同样 fail-closed。
+    std::fs::write(ws.join("probe.txt"), b"y").unwrap();
+    let val2 = serde_json::json!({ "mode": "files", "subtree": "evil-root/sub" });
+    let err2 = super::hash_tree(&val2, ws).await.unwrap_err();
+    assert!(
+        err2.contains("symlink"),
+        "祖先 symlink 组件必须 fail-closed: {err2}"
+    );
+}

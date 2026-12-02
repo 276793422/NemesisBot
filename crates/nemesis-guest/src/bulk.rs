@@ -504,9 +504,15 @@ fn pack_files(workspace: &Path, rels: &[String], out: &Path) -> Result<PackResul
     let mut present = Vec::new();
     for rel in sorted {
         let src = workspace.join(rel);
-        let meta = match std::fs::metadata(&src) {
+        // BUG-20261202-033：symlink_metadata 不解引用——workspace 内
+        // symlink 指向边界外时不得跟随打包（读穿 guest 工作区边界 +
+        // 宿主基线欺骗面）。与写方向 ensure_no_symlink_components /
+        // walk_hash「不跟不落」同纪律：VM 树是纯文件工作树。symlink 按
+        // 缺席分类（宿主 commit 闸见 missing 诚实报错，见
+        // vm_sync::pull_files_to_host 的 missing 臂）。
+        let meta = match std::fs::symlink_metadata(&src) {
             Ok(m) if m.is_file() => m,
-            _ => continue, // 缺席/非普通文件 → missing
+            _ => continue, // 缺席/symlink/非普通文件 → missing
         };
         let mut header = tar::Header::new_gnu();
         header.set_size(meta.len());
@@ -681,6 +687,27 @@ pub async fn hash_tree(val: &serde_json::Value, workspace: &Path) -> Result<Stri
     } else {
         workspace.join(&subtree)
     };
+    // BUG-20261202-033：subtree 组件逐个 symlink 闸（fail-closed），先于
+    // is_dir 检查——is_dir 会跟随 symlink-to-dir（放过即扫 workspace 外：
+    // 全盘枚举 + strip_prefix 全部失配）；symlink_metadata 只对末端不解
+    // 引用，祖先 symlink（subtree="a/b" 且 a 是链接）同样要拦，且精确
+    // 诊断文案优于 is_dir 的笼统「不存在或不是目录」。与写方向
+    // ensure_no_symlink_components 同纪律。
+    {
+        let mut cur = workspace.to_path_buf();
+        for comp in Path::new(&subtree).components() {
+            cur.push(comp);
+            if std::fs::symlink_metadata(&cur)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(format!(
+                    "subtree 组件含 symlink，拒绝扫描（fail-closed）: {} —— 请先清理 VM 工作区同名链接",
+                    cur.display()
+                ));
+            }
+        }
+    }
     if !root.is_dir() {
         return Err(format!("subtree 不存在或不是目录: {subtree:?}"));
     }
@@ -700,7 +727,11 @@ pub async fn hash_tree(val: &serde_json::Value, workspace: &Path) -> Result<Stri
             let mut files: Vec<(String, String, u64)> = Vec::new();
             for rel in &paths {
                 let p = workspace.join(rel);
-                let Ok(meta) = std::fs::metadata(&p) else {
+                // BUG-20261202-033：symlink_metadata 不解引用——定点指纹
+                // 不跟随链接读目标（基线欺骗面：目标 hash 恰好=基线时宿主
+                // 误判「VM 侧无篡改」）。symlink 按缺席分类，与 walk_hash
+                // 「不跟不落」同纪律。
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
                     continue; // 缺失 = 静默不报（宿主以缺席分类 VM 已删）
                 };
                 if !meta.is_file() {
@@ -832,10 +863,20 @@ fn walk_hash(
         let ft = ent
             .file_type()
             .map_err(|e| format!("stat {} 失败: {e}", path.display()))?;
+        // BUG-20261202-033：strip_prefix 失败 = 扫到了 workspace 外
+        // （subtree 闸后理论不可达，防御兜底）——loud Err 而非静默空串
+        // （空串会让全树条目互覆成 ("", …) 垃圾清单，宿主对账错乱）。
         let rel = path
             .strip_prefix(workspace)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
+            .map_err(|e| {
+                format!(
+                    "条目 {} 不在工作区 {} 内: {e}",
+                    path.display(),
+                    workspace.display()
+                )
+            })?
+            .to_string_lossy()
+            .replace('\\', "/");
         let excluded = prefixes
             .iter()
             .any(|p| rel == p.trim_end_matches('/') || rel.starts_with(p.as_str()));
