@@ -146,7 +146,7 @@ fn audit_event_without_logger_is_silent() {
 
 #[test]
 fn audit_event_with_logger_writes_record() {
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     let logger = nemesis_security::audit_log::AuditLogger::new(
         nemesis_security::audit_log::AuditLogConfig {
             audit_log_dir: dir.path().to_path_buf(),
@@ -167,7 +167,7 @@ fn audit_event_with_logger_writes_record() {
 
 #[test]
 fn read_workspace_rel_rejects_malformed_paths() {
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     // 根 canonicalize（与闸内 canonical 比较同形态，Windows \?\ 前缀对齐）。
     let root = dir.path().canonicalize().expect("canonical root");
     let reject = |rel: &str, needle: &str| {
@@ -212,7 +212,7 @@ fn read_workspace_rel_rejects_malformed_paths() {
 
 #[test]
 fn read_workspace_rel_reads_file_within_root() {
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     // 根先行 canonicalize（与闸内 canonical 比较同形态，Windows \?\ 前缀
     // 才能对齐）。
     let root = dir.path().canonicalize().expect("canonical root");

@@ -2348,7 +2348,20 @@ async fn review_issue(
             let streak_signature =
                 nemesis_board::fail_streak::failure_signature(&anchor_results, &output.verdict);
             let streak_outcome = fail_streaks.record_and_check(issue_id, &streak_signature);
-            if let nemesis_board::fail_streak::StreakOutcome::Tripped(n) = streak_outcome {
+            // A 熔断停车只裁 FAIL 族（同因失败无收敛）：UNSURE 恒定签名
+            // 「unsure|no-anchors」在第 3 轮同样 Tripped——此前直接熔断
+            // 停车，把 max_unsure=0（不限）/ >3 的显式配置静默截断成 3
+            //（BUG-20261121-010）。UNSURE 的重派预算归下方 B 独立收敛闸
+            // 独占裁决，此处放行不停车。
+            let a_tripped = match streak_outcome {
+                nemesis_board::fail_streak::StreakOutcome::Tripped(n)
+                    if output.verdict != nemesis_board::ReviewVerdict::Unsure =>
+                {
+                    Some(n)
+                }
+                _ => None,
+            };
+            if let Some(n) = a_tripped {
                 // （第 6 轮审计）：熔断转人工是**非重派终态**
                 // ——账本清账（与 worker 循环升级/token 预算/UNSURE 闸三臂
                 // 同纪律，fail_streak.rs 不变量「转人工清账」）。曾漏清：
@@ -2409,8 +2422,10 @@ async fn review_issue(
                 return Ok(true);
             }
             // B UNSURE 独立收敛闸（默认 2，0=不限）：UNSURE 恒签名
-            // 「unsure|no-anchors」，2 < 阈值 3 → 本闸先停。语义：给一次
-            // worker 自愈机会，超出即认定「只有人能解」（第 4 轮实证
+            // 「unsure|no-anchors」，默认 2 < 阈值 3 → 本闸先停；0=不限 /
+            // >3 时 A 熔断的 UNSURE 放行臂落到这里，按 count 与阈值裁决
+            //（BUG-20261121-010——0=不限合同不再被 A 第 3 轮截断）。语义：
+            // 给一次 worker 自愈机会，超出即认定「只有人能解」（第 4 轮实证
             // ——已补齐全部证据仍 UNSURE，卡点超出无人环境能力）。复用
             // EscalateHuman 语义：清账 + 审计 + reasons 评论。
             if nemesis_board::fail_streak::unsure_gate_trips(
@@ -2420,9 +2435,10 @@ async fn review_issue(
             ) {
                 let n = match streak_outcome {
                     nemesis_board::fail_streak::StreakOutcome::Continue(n) => n,
-                    nemesis_board::fail_streak::StreakOutcome::Tripped(_) => {
-                        unreachable!("Tripped 已由 M3 熔断臂先行 return，闸判定只收 Continue")
-                    }
+                    // Tripped 可达（BUG-20261121-010）：max_unsure > 3 时
+                    // A 熔断先到 3、UNSURE 已放行落本闸——count 语义同
+                    // Continue，照常参与阈值比较。
+                    nemesis_board::fail_streak::StreakOutcome::Tripped(n) => n,
                 };
                 let max_unsure = cfg.review.max_unsure_streak;
                 // ── 接力确认分支（board.relay.enabled，默认关 = 下方现状停车

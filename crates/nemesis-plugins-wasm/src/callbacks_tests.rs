@@ -691,7 +691,7 @@ impl SecretResolver for OneSecret {
 }
 
 fn audit_logger() -> (tempfile::TempDir, crate::host_impl::SharedAuditLogger) {
-    let dir = tempfile::tempdir().expect("audit tmp");
+    let dir = crate::test_support::test_tempdir();
     let logger = nemesis_security::audit_log::AuditLogger::new(
         nemesis_security::audit_log::AuditLogConfig {
             audit_log_dir: dir.path().to_path_buf(),
@@ -781,7 +781,7 @@ fn secret_get_hit_and_miss() {
 
 #[test]
 fn workspace_read_ok_and_denied() {
-    let dir = tempfile::tempdir().expect("ws tmp");
+    let dir = crate::test_support::test_tempdir();
     std::fs::write(dir.path().join("ok.txt"), b"payload").expect("write");
     let (_audit_dir, audit) = audit_logger();
     // 根 canonicalize（与闸内 canonical 比较同形态）。

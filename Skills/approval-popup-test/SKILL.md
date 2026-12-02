@@ -221,10 +221,17 @@ RUST_LOG=info ./nemesisbot.exe --local gateway   # 使用 run_in_background: tru
 
 **目标**: 通过 WebSocket 发送消息触发文件写入工具调用 → 安全审批
 
-**WebSocket 协议** (Rust 版本三级协议):
+**WebSocket 协议** (Rust 版本三级协议 + S26 首帧认证):
 ```
-ws://127.0.0.1:49000/ws?token={auth_token}
+ws://127.0.0.1:49000/ws
 ```
+
+连接建立后必须先发首帧认证帧（BUG-20261203-008：凭据不进 URL query——S26 起 query token 零语义）：
+```json
+{"type": "auth", "token": "{auth_token}"}
+```
+
+服务端校验通过回 `{"type":"auth_ok"}`，之后才可发业务帧；失败回 `{"type":"auth_err"}` 并计数，累计 3 次失败或 10 秒内未完成认证即断开。
 
 **发送消息格式**:
 ```json
@@ -248,8 +255,17 @@ import json
 
 async def trigger_approval():
     # auth_token 从 onboard 输出获取
-    uri = 'ws://127.0.0.1:49000/ws?token=276793422'
+    token = '276793422'
+    uri = 'ws://127.0.0.1:49000/ws'
     async with websockets.connect(uri) as ws:
+        # S26 首帧认证：先发 auth 帧并等 auth_ok，才能发业务帧
+        # （未认证先发业务帧会被按认证失败计数，累计 3 次断开）
+        await ws.send(json.dumps({'type': 'auth', 'token': token}))
+        reply = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
+        if reply.get('type') != 'auth_ok':
+            print(f'AUTH FAILED: {reply}', flush=True)
+            return
+        print('AUTH OK', flush=True)
         msg = {
             'type': 'message',
             'module': 'chat',
@@ -418,11 +434,11 @@ testai-5.0 是专门用于安全测试的模型，它检测消息中的 `<FILE_O
 
 **解决**: 子进程使用 `CREATE_NEW_PROCESS_GROUP` 标志创建（已在 executor.rs 中实现）
 
-### 问题 5: WebSocket 连接被拒绝 (401)
+### 问题 5: WebSocket 连接连上即断（认证失败）
 
-**原因**: 需要带 auth_token 查询参数
+**原因**: S26 首帧认证——连接后必须先发 `{"type":"auth","token":"..."}` 帧并等 `auth_ok`；未认证先发业务帧会被按认证失败计数，累计 3 次或 10 秒超时即断开
 
-**解决**: WebSocket URL 格式为 `ws://127.0.0.1:49000/ws?token={auth_token}`
+**解决**: 先发首帧 auth（见阶段 6 Python 脚本），auth_token 从 onboard 输出获取
 
 ### 问题 6: Python UnicodeEncodeError
 

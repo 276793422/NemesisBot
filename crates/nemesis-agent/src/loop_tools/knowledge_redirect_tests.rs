@@ -671,39 +671,50 @@ fn hot_reload_new_pair_takes_effect_without_rebuild() {
     .unwrap();
     assert_eq!(got, b, "未挂载 pair 的子树应原样");
 
+    // 缓存键 = 配置文件 mtime（KnowledgeHandle::get）；此刻盘上 mtime 即
+    // 刚 primed 的键。
+    let mtime = || {
+        std::fs::metadata(&config_path)
+            .and_then(|m| m.modified())
+            .ok()
+    };
+    let primed_mtime = mtime().unwrap();
+
     // 写盘追加 pairB → 下一次消费点自动重读（mtime 缓存热生效）。
-    save_knowledge_config(
-        &config_path,
-        &KnowledgeConfig {
-            enabled: true,
-            pairs: vec![
-                pair(&env.code_a, &env.info_a),
-                pair(&env.code_b, &env.info_b),
-            ],
-        },
+    //
+    // 前置不变量：第二次写盘的 mtime 必须异于缓存键。Windows 文件时间戳
+    // 取自内核 timer tick（~15.6ms 粒度）：与首次写盘同 tick 的写盘 mtime
+    // 全等 → 缓存按契约返回旧配置，且文件 mtime 此后永不再变——写盘后
+    // 轮询重定向永远等不到（BUG-20261201-149 的 2s 轮询即栽在此：CI
+    // Windows shard 2 实录 2.102s 耗尽后红）。故改为写盘自校验：重写
+    // （原子写 = 新文件新 mtime）直到 mtime 异于键，再单发断言；Linux
+    // 纳秒时钟下首次写盘即异，循环体零执行。
+    let cfg_ab = KnowledgeConfig {
+        enabled: true,
+        pairs: vec![
+            pair(&env.code_a, &env.info_a),
+            pair(&env.code_b, &env.info_b),
+        ],
+    };
+    save_knowledge_config(&config_path, &cfg_ab).unwrap();
+    let mut rewrote = 0;
+    while mtime() == Some(primed_mtime) {
+        rewrote += 1;
+        assert!(
+            rewrote <= 200,
+            "配置文件 mtime 经 {rewrote} 次重写仍与缓存键相同（时钟不推进？）"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        save_knowledge_config(&config_path, &cfg_ab).unwrap();
+    }
+    let expect = env.info_b.join("AGENTS.md");
+    let got = resolve_tool_path_with_redirect(
+        &b.to_string_lossy(),
+        None,
+        FenceOpFamily::WriteDelete,
+        Some(env.handle.as_ref()),
     )
     .unwrap();
-    // Windows 文件时间戳取自内核 timer tick（~15.6ms 粒度）：毫秒级相邻的
-    // 两次写盘可能落同一 tick（新旧 mtime 全等）→ mtime 缓存按契约返回旧
-    // 配置（本地 5/5 绿；CI 高载 Windows shard 2 实红一例，
-    // BUG-20261201-149；Linux 纳秒时钟永不复现）。契约面是「mtime 变了
-    // 必重读」——tick 推进后必然不等：轮询至重定向出现（10ms×200=2s，
-    // ≈100 tick 余量），不 sleeps-死等单发。
-    let expect = env.info_b.join("AGENTS.md");
-    let mut got = b.clone();
-    for _ in 0..200 {
-        got = resolve_tool_path_with_redirect(
-            &b.to_string_lossy(),
-            None,
-            FenceOpFamily::WriteDelete,
-            Some(env.handle.as_ref()),
-        )
-        .unwrap();
-        if got == expect {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
     assert_eq!(got, expect, "新 pair 应热生效");
 }
 

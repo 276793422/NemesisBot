@@ -144,6 +144,22 @@ fn test_extract_usage_anthropic_both() {
 }
 
 #[test]
+fn test_extract_usage_anthropic_negative_cache_tokens_clamped() {
+    // BUG-20261203-004：anthropic 臂 cache 双键负报数钳 0。
+    let usage_json = serde_json::json!({
+        "prompt_tokens": 100,
+        "completion_tokens": 50,
+        "total_tokens": 150,
+        "cache_creation_input_tokens": -7,
+        "cache_read_input_tokens": -3
+    });
+    let usage = extract_usage(&usage_json);
+    assert_eq!(usage.cached_tokens, None);
+    assert_eq!(usage.cache_creation_tokens, Some(0));
+    assert_eq!(usage.cache_read_tokens, Some(0));
+}
+
+#[test]
 fn test_extract_usage_no_cache_info() {
     let usage_json = serde_json::json!({
         "prompt_tokens": 10,

@@ -157,7 +157,7 @@ async fn fresh_manager_secrets(
     secrets: Arc<dyn SecretResolver>,
 ) -> Result<(tempfile::TempDir, Arc<PluginManager>), PluginError> {
     common::ensure_host_dll();
-    let ws = tempfile::tempdir().map_err(|e| PluginError::Io(e.to_string()))?;
+    let ws = common::test_tempdir();
     // 测试形态 = 目录注入（生产 `new` 指向 exe 旁真实 plugins_wasm/，
     // 并行用例共享会互相串扰）。
     let mgr = Arc::new(PluginManager::new_with_dirs(
@@ -180,7 +180,7 @@ async fn tool_install_roundtrip_and_host_calls() {
         return;
     };
     let (_ws, mgr) = fresh_manager().await.expect("manager");
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = stage_plugin(tmp.path(), TRANSLATE_TOML.to_string(), &wasm).expect("stage");
     let installer = PluginInstaller::new(mgr.clone(), Arc::new(AutoApprove), None);
     let outcome = installer.install(&src, true).await.expect("install");
@@ -259,7 +259,7 @@ async fn egress_denied_by_default() {
         return;
     };
     let (_ws, mgr) = fresh_manager().await.expect("manager");
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = stage_plugin(tmp.path(), TRANSLATE_TOML.to_string(), &wasm).expect("stage");
     let installer = PluginInstaller::new(mgr.clone(), Arc::new(AutoApprove), None);
     installer.install(&src, true).await.expect("install");
@@ -296,7 +296,7 @@ async fn takeover_declaration_survives_install_funnel() {
         return;
     };
     let (_ws, mgr) = fresh_manager().await.expect("manager");
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = stage_plugin(tmp.path(), TRANSLATE_TAKEOVER_TOML.to_string(), &wasm).expect("stage");
     let installer = PluginInstaller::new(mgr.clone(), Arc::new(AutoApprove), None);
     installer.install(&src, true).await.expect("install");
@@ -312,7 +312,7 @@ async fn takeover_declaration_survives_install_funnel() {
     let deny_toml =
         TRANSLATE_TAKEOVER_TOML.replacen("takeover = [\"web_fetch\"]", "takeover = [\"exec\"]", 1);
     let (_ws2, mgr2) = fresh_manager().await.expect("manager2");
-    let tmp2 = tempfile::tempdir().expect("stage tmp2");
+    let tmp2 = common::test_tempdir();
     let src2 = stage_plugin(tmp2.path(), deny_toml, &wasm).expect("stage2");
     let installer2 = PluginInstaller::new(mgr2.clone(), Arc::new(AutoApprove), None);
     // InstallOutcome 无 Debug——expect_err 用不了，match 拿错误面。
@@ -330,7 +330,7 @@ async fn fuel_bomb_times_out() {
         return;
     };
     let (_ws, mgr) = fresh_manager().await.expect("manager");
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = stage_plugin(tmp.path(), TRANSLATE_TOML.to_string(), &wasm).expect("stage");
     let installer = PluginInstaller::new(mgr.clone(), Arc::new(AutoApprove), None);
     installer.install(&src, true).await.expect("install");
@@ -363,7 +363,7 @@ async fn trap_classified() {
         return;
     };
     let (_ws, mgr) = fresh_manager().await.expect("manager");
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = stage_plugin(tmp.path(), TRANSLATE_TOML.to_string(), &wasm).expect("stage");
     let installer = PluginInstaller::new(mgr.clone(), Arc::new(AutoApprove), None);
     installer.install(&src, true).await.expect("install");
@@ -393,7 +393,7 @@ async fn disable_blocks_then_reenable_restores() {
         return;
     };
     let (_ws, mgr) = fresh_manager().await.expect("manager");
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = stage_plugin(tmp.path(), TRANSLATE_TOML.to_string(), &wasm).expect("stage");
     let installer = PluginInstaller::new(mgr.clone(), Arc::new(AutoApprove), None);
     installer.install(&src, true).await.expect("install");
@@ -445,7 +445,7 @@ async fn observer_pipeline_receives_events() {
         return;
     };
     let (_ws, mgr) = fresh_manager().await.expect("manager");
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = stage_plugin(tmp.path(), ACTIVITY_TOML.to_string(), &wasm).expect("stage");
     let installer = PluginInstaller::new(mgr.clone(), Arc::new(AutoApprove), None);
     installer.install(&src, true).await.expect("install");
@@ -503,7 +503,7 @@ async fn audit_events_recorded() {
     let (ws, mgr) = fresh_manager_secrets(Arc::new(OneSecret))
         .await
         .expect("manager");
-    let audit_dir = tempfile::tempdir().expect("audit tmp");
+    let audit_dir = common::test_tempdir();
     let logger = nemesis_security::audit_log::AuditLogger::new(
         nemesis_security::audit_log::AuditLogConfig {
             audit_log_dir: audit_dir.path().to_path_buf(),
@@ -513,7 +513,7 @@ async fn audit_events_recorded() {
     .expect("audit logger");
     mgr.set_audit(Arc::new(std::sync::Mutex::new(logger)));
 
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = stage_plugin(tmp.path(), TRANSLATE_TOML.to_string(), &wasm).expect("stage");
     let installer = PluginInstaller::new(mgr.clone(), Arc::new(AutoApprove), None);
     installer.install(&src, true).await.expect("install");
@@ -611,7 +611,7 @@ async fn uninstall_removes_payload_keeps_data() {
         return;
     };
     let (_ws, mgr) = fresh_manager().await.expect("manager");
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = stage_plugin(tmp.path(), TRANSLATE_TOML.to_string(), &wasm).expect("stage");
     let installer = PluginInstaller::new(mgr.clone(), Arc::new(AutoApprove), None);
     installer.install(&src, true).await.expect("install");
@@ -795,7 +795,7 @@ async fn panel_install_roundtrip_and_ui_invoke() {
         return;
     };
     let (ws, mgr) = fresh_manager().await.expect("manager");
-    let audit_dir = tempfile::tempdir().expect("audit tmp");
+    let audit_dir = common::test_tempdir();
     let logger = nemesis_security::audit_log::AuditLogger::new(
         nemesis_security::audit_log::AuditLogConfig {
             audit_log_dir: audit_dir.path().to_path_buf(),
@@ -805,7 +805,7 @@ async fn panel_install_roundtrip_and_ui_invoke() {
     .expect("audit logger");
     mgr.set_audit(Arc::new(std::sync::Mutex::new(logger)));
 
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = stage_plugin(tmp.path(), PANEL_ECHO_TOML.to_string(), &wasm).expect("stage");
     let installer = PluginInstaller::new(mgr.clone(), Arc::new(AutoApprove), None);
     let outcome = installer.install(&src, true).await.expect("install");
@@ -921,7 +921,7 @@ async fn staged_llm_panel(
         return Err("fixture missing".into());
     };
     let (ws, mgr) = fresh_manager().await.expect("manager");
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = stage_plugin(tmp.path(), toml_body, &wasm).expect("stage");
     let installer = PluginInstaller::new(mgr.clone(), Arc::new(AutoApprove), None);
     installer.install(&src, true).await.expect("install");
@@ -1015,7 +1015,7 @@ async fn flow_step_install_roundtrip_and_run() {
         return;
     };
     let (ws, mgr) = fresh_manager().await.expect("manager");
-    let audit_dir = tempfile::tempdir().expect("audit tmp");
+    let audit_dir = common::test_tempdir();
     let logger = nemesis_security::audit_log::AuditLogger::new(
         nemesis_security::audit_log::AuditLogConfig {
             audit_log_dir: audit_dir.path().to_path_buf(),
@@ -1025,7 +1025,7 @@ async fn flow_step_install_roundtrip_and_run() {
     .expect("audit logger");
     mgr.set_audit(Arc::new(std::sync::Mutex::new(logger)));
 
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = stage_plugin(tmp.path(), STEPDEMO_TOML.to_string(), &wasm).expect("stage");
     let installer = PluginInstaller::new(mgr.clone(), Arc::new(AutoApprove), None);
     let outcome = installer.install(&src, true).await.expect("install");
@@ -1227,7 +1227,7 @@ async fn combined_panel_step_roundtrip() {
         return;
     };
     let (ws, mgr) = fresh_manager().await.expect("manager");
-    let audit_dir = tempfile::tempdir().expect("audit tmp");
+    let audit_dir = common::test_tempdir();
     let logger = nemesis_security::audit_log::AuditLogger::new(
         nemesis_security::audit_log::AuditLogConfig {
             audit_log_dir: audit_dir.path().to_path_buf(),
@@ -1242,7 +1242,7 @@ async fn combined_panel_step_roundtrip() {
     mgr.set_secret_writer(rec.clone());
     mgr.set_config_writer(Arc::new(ManagerConfigWriter(Arc::downgrade(&mgr))));
 
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = stage_plugin(tmp.path(), PANEL_STEP_TOML.to_string(), &wasm).expect("stage");
     let installer = PluginInstaller::new(mgr.clone(), Arc::new(AutoApprove), None);
     let outcome = installer.install(&src, true).await.expect("install");
@@ -1347,7 +1347,7 @@ async fn pure_panel_without_step_meta_rejects_flow_step() {
         return;
     };
     let (_ws, mgr) = fresh_manager().await.expect("manager");
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = stage_plugin(tmp.path(), PANEL_ECHO_TOML.to_string(), &wasm).expect("stage");
     let installer = PluginInstaller::new(mgr.clone(), Arc::new(AutoApprove), None);
     installer.install(&src, true).await.expect("install");
@@ -1387,7 +1387,7 @@ async fn shipped_sc_bugfix_roundtrip() {
     let raw = std::fs::read_to_string(&toml_src).expect("read shipped plugin.toml");
 
     let (ws, mgr) = fresh_manager().await.expect("manager");
-    let audit_dir = tempfile::tempdir().expect("audit tmp");
+    let audit_dir = common::test_tempdir();
     let logger = nemesis_security::audit_log::AuditLogger::new(
         nemesis_security::audit_log::AuditLogConfig {
             audit_log_dir: audit_dir.path().to_path_buf(),
@@ -1402,7 +1402,7 @@ async fn shipped_sc_bugfix_roundtrip() {
 
     // shipped 原文自带 wasm-sha256 根键——不走 stage_plugin（其会再前置一行
     // 哈希 = 重复根键 TOML parse error），手工 staging（零改写过漏斗）。
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&src).expect("stage dir");
     std::fs::write(src.join("plugin.toml"), &raw).expect("write plugin.toml");
