@@ -12441,6 +12441,183 @@ fn relay_branch_max_zero_disables_self_relay() {
     );
 }
 
+/// 接力包上游交付污染回归锁（BUG-20261203-016）：混源形态（集群档派给
+/// 本节点，dispatch worker_id==node-a==评审者署名 id，重平衡事故面的
+/// 合法常见形态）下，晚于交付落库的评审者意见评论（reviewer 署名 =
+/// Actor::agent(node-a)；停车/retrigger 复评轮的标准产物）不得顶掉被
+/// 评审的 worker 交付——旧重扫只认 author==last_worker 一道闸，作者
+/// 退化时把评审意见装进接力包「上游交付」，后继/自继续 worker 拿停车
+/// 文案当交付基础（与包内 review_reasons/gap 指向的被评文本自相矛盾）。
+/// 修复 = 复用主提取产物 worker_report（verdict 即基于它做出，单一真相源）。
+#[tokio::test]
+async fn relay_package_delivery_reuses_reviewed_report_not_reviewer_opinion() {
+    use nemesis_board::models::{ExecutionTier, dispatch_state};
+    use nemesis_board::{Actor, CommentType, IssueStatus, NewComment, NewIssue};
+
+    // 捕获执行面：declares("node-a") 走归属路由（确定性命中，避开注册序
+    // 探针竞态）；submit 捕获 DispatchRequest.prompt（接力包随
+    // review_feedback 渲染进 prompt）。unique id 不与 "local" stub 冲突，
+    // declares 仅 node-a 不影响他测的 self/node-b/c/d 路由。
+    struct RelayCaptureBackend(std::sync::Mutex<Vec<String>>);
+    impl nemesis_web::handlers::board::ExecutionBackend for RelayCaptureBackend {
+        fn id(&self) -> &str {
+            "relay-capture"
+        }
+
+        fn declares(&self) -> Vec<nemesis_web::handlers::board::BackendCandidate> {
+            vec![nemesis_web::handlers::board::BackendCandidate {
+                id: "node-a".into(),
+                name: "node-a".into(),
+                role: "worker".into(),
+                tags: vec![],
+                capabilities: vec![],
+                professions: vec![],
+                tier: Some("big".into()),
+                runtime_backend: None,
+            }]
+        }
+
+        fn can_run(
+            &self,
+            req: &nemesis_web::handlers::board::DispatchRequest,
+        ) -> Result<bool, String> {
+            Ok(req.target == "node-a")
+        }
+
+        fn max_inflight(&self, _node_id: &str) -> Option<u32> {
+            None
+        }
+
+        fn supports_file_anchor(&self, _node_id: &str) -> bool {
+            true
+        }
+
+        fn begin(
+            &self,
+            _req: &nemesis_web::handlers::board::DispatchRequest,
+        ) -> Result<String, String> {
+            Ok(format!("relay-cap-{}", uuid::Uuid::new_v4()))
+        }
+
+        fn submit(
+            &self,
+            _task_id: &str,
+            req: nemesis_web::handlers::board::DispatchRequest,
+        ) -> Result<nemesis_web::handlers::board::BackendAdmission, String> {
+            self.0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(req.prompt);
+            Ok(nemesis_web::handlers::board::BackendAdmission {
+                canonical_worker: "node-a".into(),
+                baseline_commit: None,
+            })
+        }
+
+        fn cancel(&self, _task_id: &str, _reason: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn status(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let captured = std::sync::Arc::new(RelayCaptureBackend(Default::default()));
+    nemesis_web::handlers::board::register_execution_backend(
+        captured.clone() as std::sync::Arc<dyn nemesis_web::handlers::board::ExecutionBackend>
+    );
+
+    // seed_worker_nodes=false = 集群注册表空 → 无后继 → 自继续臂
+    //（target = 尾派发 worker = "node-a"），接力派发落捕获执行面。
+    let (deps, _ws) = review_deps_ex("relay-report-poison", false);
+    // relay 分支仅在 unlimited 可达（决策表 UNSURE→Redispatch 的唯一入口）。
+    write_board_config(
+        &deps.home,
+        r#"{"unlimited_mode":true,"relay":{"enabled":true,"self_relay_max":2}}"#,
+    );
+
+    // 混源形态夹具：交付与评审者意见同署名 agent("node-a")，意见晚于
+    // 交付落库 = retrigger 复评轮的标准时序（停车意见残留 + 无新交付
+    // 直跑评审）。验收标准无 [CHECK] 锚点 → 签名 = unsure|no-anchors。
+    let reviewer = Actor::agent("node-a");
+    let created = deps
+        .store
+        .create_issue(NewIssue {
+            title: "接力包交付污染".into(),
+            description: String::new(),
+            priority: 2,
+            acceptance_criteria: Some("交付内完成即可（无锚点）".into()),
+            creator: reviewer.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    deps.store
+        .set_issue_execution(created.id, Some(ExecutionTier::Cluster), &reviewer)
+        .unwrap();
+    deps.store
+        .transition_issue(created.id, IssueStatus::InProgress, &reviewer)
+        .unwrap();
+    deps.store
+        .transition_issue(created.id, IssueStatus::InReview, &reviewer)
+        .unwrap();
+    deps.store
+        .add_comment(NewComment {
+            issue_id: created.id,
+            author: Actor::agent("node-a"),
+            content: "真实交付正文：RELAY_DELIVERY_TEXT_QWX".into(),
+            parent_id: None,
+            ctype: CommentType::Delivery,
+        })
+        .unwrap();
+    deps.store
+        .add_comment(NewComment {
+            issue_id: created.id,
+            author: Actor::agent("node-a"),
+            content: "评审者停车意见：RELAY_OPINION_TEXT_QWX".into(),
+            parent_id: None,
+            ctype: CommentType::Comment,
+        })
+        .unwrap();
+    let issue = deps.store.get_issue(created.id).unwrap();
+    deps.store
+        .insert_dispatch("task-rp-1", issue.id, "node-a", &Actor::agent("node-a"))
+        .unwrap();
+    deps.store
+        .finish_dispatch("task-rp-1", dispatch_state::DONE)
+        .unwrap();
+    // 预置 UNSURE 计数 1（文件账本自动落盘）：本轮 UNSURE 即达阈（默认 2），
+    // 单轮评审直达接力分支。
+    nemesis_board::fail_streak::FailStreakLedger::load(&deps.workspace)
+        .record_and_check(issue.id, "unsure|no-anchors");
+
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("UNSURE", "证据不足"),
+        }),
+    );
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("UNSURE 达闸接力闭环");
+    assert!(reviewed);
+
+    // 接力包断言：prompt 携带被评审的 worker 交付文本，不带评审者意见。
+    let prompts = captured.0.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    assert_eq!(prompts.len(), 1, "接力派发必须恰好发车一次: {prompts:?}");
+    assert!(
+        prompts[0].contains("RELAY_DELIVERY_TEXT_QWX"),
+        "接力包必须携带被评审的 worker 交付文本: {}",
+        prompts[0]
+    );
+    assert!(
+        !prompts[0].contains("RELAY_OPINION_TEXT_QWX"),
+        "接力包不得携带评审者意见文本（旧重扫 author 一道闸在混源形态被意见顶掉）: {}",
+        prompts[0]
+    );
+}
+
 #[test]
 fn parse_relay_disposal_three_values_line_prefix() {
     let body = "我核对完了。\nRELAY_DISPOSAL: confirm\n理由：交付与目标一致。";

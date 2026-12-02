@@ -2551,14 +2551,12 @@ async fn review_issue(
                         .last()
                         .map(|d| d.worker_id.clone())
                         .unwrap_or_else(|| "self".to_string());
-                    let delivery_report = store
-                        .list_comments(issue_id)
-                        .unwrap_or_default()
-                        .iter()
-                        .rev()
-                        .find(|c| c.author.kind == "agent" && c.author.id == last_worker)
-                        .map(|c| c.content.clone())
-                        .unwrap_or_default();
+                    // 上游交付 = 主提取产物 worker_report（BUG-20261203-016）：
+                    // verdict 即基于它做出，接力包携带同一文本保证包内自洽。
+                    // 旧重扫（author==last_worker 一道闸）在混源形态
+                    //（worker_id==本节点 id==评审者署名）会被晚于交付的评审
+                    // 者意见评论顶掉——评审者停车文案冒充上游交付。
+                    let delivery_report = worker_report;
                     let form_note = render_execution_form_note(effective_execution(
                         issue.execution,
                         issue
