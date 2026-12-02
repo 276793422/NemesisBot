@@ -1051,6 +1051,42 @@ fn wait_for_pid_exit_timeout_for_self() {
     assert!(!wait_for_pid_exit(std::process::id(), 1_000));
 }
 
+/// 串行化读写 `NEMESISBOT_SELFUPDATE_WAIT_PID` 的测试，避免多线程并行踩 env。
+static WAIT_PID_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// BUG-20261203-003：锁前等待入口（ungated）在 env 缺席与死 PID 下均立即放行。
+#[test]
+fn lock_pre_wait_env_absent_or_dead_pid_proceeds() {
+    let _guard = WAIT_PID_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: 持 WAIT_PID_ENV_LOCK 串行操作测试私有 env 键，退出前还原。
+    unsafe {
+        std::env::remove_var("NEMESISBOT_SELFUPDATE_WAIT_PID");
+    }
+    assert!(
+        wait_old_process_before_lock(),
+        "env 缺席 = 非受控重启，放行"
+    );
+
+    #[cfg(windows)]
+    let dead_pid: Option<u32> = Some(u32::MAX);
+    #[cfg(not(windows))]
+    let dead_pid: Option<u32> = std::fs::read_to_string("/proc/sys/kernel/ns_last_pid")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|last| last.saturating_add(1000));
+
+    if let Some(pid) = dead_pid {
+        unsafe {
+            std::env::set_var("NEMESISBOT_SELFUPDATE_WAIT_PID", pid.to_string());
+        }
+        let ok = wait_old_process_before_lock();
+        unsafe {
+            std::env::remove_var("NEMESISBOT_SELFUPDATE_WAIT_PID");
+        }
+        assert!(ok, "死 PID（{pid}）等待立即成功，放行取锁");
+    }
+}
+
 // feature=selfupdate：zip 解包 + apply 前置闸（离线可达的三闸）
 
 /// `updates/`（测试二进制同目录）是跨测试共享面：download/apply 读
@@ -2583,8 +2619,11 @@ mod gated {
     /// 成功臂；env 为进程全局，测试内设置后立即清除）。
     #[test]
     fn boot_wait_pid_env_with_dead_pid_continues() {
+        let _guard = super::WAIT_PID_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let ws = tmp_dir("boot-wait-env");
-        // SAFETY: 单线程测试片段内设置/清除；其他测试不读该键
+        // SAFETY: 持 WAIT_PID_ENV_LOCK 串行操作测试私有 env 键，退出前还原。
         unsafe {
             std::env::set_var("NEMESISBOT_SELFUPDATE_WAIT_PID", "4000000000");
         }

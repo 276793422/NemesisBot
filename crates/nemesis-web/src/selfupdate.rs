@@ -1085,6 +1085,31 @@ pub fn wait_for_pid_exit(pid: u32, timeout_ms: u64) -> bool {
     }
 }
 
+/// BUG-20261203-003：受控重启旧进程退场等待前移至工作区锁获取之前（与 `recover_on_boot` ① 幂等同源）。
+/// 返回 `true` 表示 env 缺席或旧进程已退场，`false` 表示超时仍活。
+pub fn wait_old_process_before_lock() -> bool {
+    let Some(old_pid) = std::env::var("NEMESISBOT_SELFUPDATE_WAIT_PID")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+    else {
+        return true;
+    };
+    let t0 = std::time::Instant::now();
+    if wait_for_pid_exit(old_pid, WAIT_OLD_PID_TIMEOUT_MILLIS) {
+        boot_log_info(&format!(
+            "[SelfUpdate] 旧进程已退场（等待 {}ms），继续取工作区锁",
+            t0.elapsed().as_millis()
+        ));
+        true
+    } else {
+        boot_log_warn(&format!(
+            "[SelfUpdate] 等旧进程 {old_pid} 退场超时（{}s），继续启动（工作区锁若被其持有将诚实拒绝）",
+            WAIT_OLD_PID_TIMEOUT_MILLIS / 1000
+        ));
+        false
+    }
+}
+
 #[cfg(windows)]
 use std::os::windows::process::CommandExt as _;
 

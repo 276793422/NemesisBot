@@ -310,6 +310,9 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
     #[cfg(target_os = "macos")]
     let _tray_channel_guard = nemesis_desktop::main_thread_handoff::channel_guard();
 
+    // BUG-20261203-003：受控重启旧进程退场等待必须先于工作区锁，防新进程撞旧进程活锁拒启。
+    nemesis_web::selfupdate::wait_old_process_before_lock();
+
     // 同工作区单实例闸（BUG-20261126-123）：web bind 失败端口走查让第二个
     // gateway 进程对同一工作区静默双开（双 autopilot cron 同 tick 双建单 /
     // 双通道轮询同一外部 token / estop 分裂）。锁 = `<workspace>/.gateway.lock`
