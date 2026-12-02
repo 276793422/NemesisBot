@@ -69,12 +69,21 @@ function mountedHandler(): (msg: any) => void {
   return vi.mocked(onMessage).mock.calls[0][0] as any
 }
 
-function feedHistory(requestId: string, messages: any[]) {
+function feedHistory(requestId: string, messages: any[], lastSeq?: number) {
+  const data: Record<string, any> = {
+    request_id: requestId,
+    messages,
+    has_more: false,
+    oldest_index: 0,
+  }
+  if (typeof lastSeq === 'number') {
+    data.last_seq = lastSeq
+  }
   mountedHandler()({
     type: 'message',
     module: 'chat',
     cmd: 'history_response',
-    data: { request_id: requestId, messages, has_more: false, oldest_index: 0 },
+    data,
   })
 }
 
@@ -231,6 +240,90 @@ describe('P1c：全量重载后 primeSeqBaseline 回放尾部工具流程', () =
     expect(pendingTools.map(t => t.call_id)).toEqual(['t2'])
     const liveBlock = w.find('.wt-block.live')
     expect(liveBlock.exists()).toBe(true)
+    w.unmount()
+  })
+
+  it('W6：history 在飞窗口实时帧推进游标并挂 work，A1 剔除后强制环回放补工具卡且游标单调', async () => {
+    prepareSession()
+    let syncCalls = 0
+    const syncAfterArgs: number[] = []
+    requestMock.mockImplementation((_mod: string, cmd: string, data?: Record<string, unknown>) => {
+      if (cmd === 'inbox_status') return Promise.resolve({ available: true, busy: false })
+      if (cmd === 'work_current') return Promise.resolve({ work: null })
+      if (cmd === 'sync') {
+        syncCalls += 1
+        syncAfterArgs.push(Number(data?.after_seq ?? -1))
+        // 由 W6 forceReplay 触发：从环形缓冲回放最后轮的工具卡。
+        return Promise.resolve({
+          events: [
+            toolEvent(11, 'ToolStarted', { call_id: 't-w6', tool: 'read_file', args_preview: 'Cargo.toml' }),
+            toolEvent(12, 'ToolFinished', { call_id: 't-w6', ok: true, duration_ms: 9 }),
+            { seq: 13, role: 'assistant', content: 'a2-canonical', ts: 'x' },
+          ],
+        })
+      }
+      return Promise.resolve({})
+    })
+    vi.useFakeTimers()
+    const w = mount(ChatPanel)
+    await flushPromises()
+    const reqId = lastRequestId()
+
+    // 1. chat.history 仍在飞时，实时帧先到：tool_event (seq=11/12) + receive (seq=13)
+    //    推进 lastChatSeq=13 并把 work 挂到视图里的 a2-live-variant 上。
+    mountedHandler()({
+      type: 'push',
+      cmd: 'tool_event',
+      data: {
+        kind: 'ToolStarted',
+        seq: 11,
+        data: { call_id: 't-w6', tool: 'read_file', args_preview: 'Cargo.toml', session_id: 's1' },
+      },
+    })
+    mountedHandler()({
+      type: 'push',
+      cmd: 'tool_event',
+      data: {
+        kind: 'ToolFinished',
+        seq: 12,
+        data: { call_id: 't-w6', ok: true, duration_ms: 9, session_id: 's1' },
+      },
+    })
+    mountedHandler()({
+      type: 'message',
+      module: 'chat',
+      cmd: 'receive',
+      data: { role: 'assistant', content: 'a2-live-variant', seq: 13, session_id: 's1' },
+    })
+    await flushPromises()
+
+    // 2. 在飞的 history_response 返回（last_seq=13，不含 work 字段，文本为规范化副本）：
+    //    mergeHistoryTail 未认领 a2-live-variant，A1 dropAssistantBelowSeq(13) 将其剔除。
+    feedHistory(
+      reqId,
+      [
+        { role: 'user', content: 'q1' },
+        { role: 'assistant', content: 'a2-canonical' },
+      ],
+      13,
+    )
+    await flushPromises()
+
+    // W6：尽管 lastChatSeq 在 history 到达前已被实时帧推进到 13（>0），
+    // 因 A1 剔除了带 work 的 live 行，primeSeqBaseline 仍必须触发环回放补工具卡。
+    expect(syncCalls).toBe(1)
+    expect(syncAfterArgs).toEqual([0])
+    const a2 = w.findAll('.message.assistant').find(d => d.text().includes('a2-canonical'))
+    expect(a2).toBeTruthy()
+    expect(a2!.findAll('.wt-block:not(.live)').length).toBe(1)
+    await a2!.find('.wt-block .wt-header').trigger('click')
+    expect(a2!.find('.wt-block .wt-body').text()).toContain('Cargo.toml')
+
+    // 游标保持单调（已推进到 ≥13）：收到 seq=12 的旧活动信号直接短路，不发 sync 也不重拉。
+    for (const h of sseHandlers()['chat.activity'] ?? []) h({ session_id: 's1', seq: 12 })
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(syncCalls).toBe(1)
+    expect(countHistoryRequests()).toBe(1)
     w.unmount()
   })
 })

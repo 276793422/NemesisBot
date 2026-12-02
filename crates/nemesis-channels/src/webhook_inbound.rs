@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use nemesis_types::channel::OutboundMessage;
 use nemesis_types::error::{NemesisError, Result};
@@ -42,7 +42,7 @@ pub struct WebhookInboundConfig {
     pub listen_addr: String,
     /// Webhook path (e.g. "/webhook/incoming").
     pub path: String,
-    /// API key for authentication (empty = no auth).
+    /// API key for authentication (empty = fail-closed, all requests rejected).
     pub api_key: String,
     /// Allowed sender IDs.
     pub allow_from: Vec<String>,
@@ -134,10 +134,14 @@ impl WebhookInboundChannel {
     }
 
     /// Validates the API key from a request header.
+    ///
+    /// F9（fail-closed）：未配置 `api_key`（空串）时一律拒绝所有请求，
+    /// 不走 `verify_token` 的「expected 空 = 不设闸」约定，避免部署者忘配
+    /// key 时端点匿名暴露；非空时走 `nemesis-utils` 单一真相源恒时比较。
     pub fn validate_api_key(&self, provided_key: &str) -> bool {
-        // 恒时比较（nemesis-utils 单一真相源）：expected 空 = 不设闸放行，
-        // 与 verify_token 语义同构——HTTP 入站路径的时序 oracle 面与 REST
-        // 面同级（verify_token 当初引入的场景即 REST/升级闸）。
+        if self.config.api_key.is_empty() {
+            return false;
+        }
         nemesis_utils::verify::verify_token(provided_key, &self.config.api_key)
     }
 
@@ -244,6 +248,13 @@ impl Channel for WebhookInboundChannel {
     }
 
     async fn start(&self) -> Result<()> {
+        if self.config.api_key.is_empty() {
+            warn!(
+                listen_addr = %self.config.listen_addr,
+                path = %self.config.path,
+                "[WebhookInboundChannel] api_key is empty — fail-closed: all inbound webhook requests will be rejected until api_key is configured"
+            );
+        }
         info!(
             listen_addr = %self.config.listen_addr,
             path = %self.config.path,

@@ -1804,16 +1804,19 @@ async function replayToolsFromRing() {
  * 回放失败则游标保持 last_seq，从它起补拉只拉快照之后的新行，永不 gap。
  * needReplay 按锚定前的游标判定（与旧守卫同语义：视图已有活帧锚定的游标
  * = live 帧已推进到当前，环重放只会重复挂卡）。 */
-async function primeSeqBaseline(fallbackSeq = 0) {
+async function primeSeqBaseline(fallbackSeq = 0, forceReplay = false) {
   if (!isDefaultChat.value) return
-  const needReplay = lastChatSeq === 0
-  if (needReplay && fallbackSeq > 0) lastChatSeq = fallbackSeq
+  const hadBaseline = lastChatSeq > 0
+  const needReplay = !hadBaseline || forceReplay
+  // 游标只推进不倒退：保留 2026-11-25 闪屏修复的基线锚定语义（forceReplay
+  // 仅放开环回放补挂工具卡，绝不把 lastChatSeq 归零致 200 事件环撞 gap）。
+  if (fallbackSeq > 0) lastChatSeq = Math.max(lastChatSeq, fallbackSeq)
   if (!needReplay) return
   try {
     await replayToolsFromRing()
   } catch (e) {
     // 基线拿不到就保持锚定值（或 0）；缺陷 ⑤（2026-11-23）：不再纯静默
-    // ——回放失败 = 最后轮工具卡缺失且用户无从知晓，warn 留观测痕。
+    // ——回放失败 = 最后轮工具卡可能缺失且用户无从知晓，warn 留观测痕。
     console.warn('[seq] primeSeqBaseline 环回放失败——最后轮工具卡可能缺失', e)
   }
 }
@@ -2859,11 +2862,24 @@ function handleHistoryResponse(data: any) {
   // 后端随历史采样环 latest_seq（环空省略）：非翻页分支用于清掉被环丢弃的
   // assistant 残行 + primeSeqBaseline 游标兜底（2026-11-25 观看端闪屏修复）。
   const lastSeq = typeof data.last_seq === 'number' ? data.last_seq : 0
+  // W6（审计收尾）：若 A1 剔除了带 work/deliverables 的实时 assistant 帧，
+  // 历史重渲染可能缺过程卡，且 live 帧已把 lastChatSeq 推到 >0 使
+  // primeSeqBaseline 早退——记录该事实，下面放开一次环回放补卡（游标不归零）。
+  let droppedAssistantHadWork = false
   if (!inflight.paginated) {
     if (historyMessages.length > 0) {
       chatStore.mergeHistoryTail(
         newMessages,
         typeof data.oldest_index === 'number' ? data.oldest_index : null,
+      )
+    }
+    if (lastSeq > 0) {
+      droppedAssistantHadWork = chatStore.messages.some(
+        m =>
+          m.role === 'assistant' &&
+          m.seq !== undefined &&
+          m.seq <= lastSeq &&
+          (!!m.work || !!m.deliverables?.length),
       )
     }
     chatStore.dropAssistantBelowSeq(lastSeq)
@@ -2897,7 +2913,8 @@ function handleHistoryResponse(data: any) {
   // L2：历史落地后对齐补拉基线（只取游标，不渲染；详见 primeSeqBaseline）。
   // last_seq 随行传入作游标兜底（2026-11-25 观看端闪屏修复：环窗口滑出时
   // 环回放锚不上游标，滞留 0 = 占位轮询恒 gap → reset+loadHistory 白屏循环）。
-  primeSeqBaseline(lastSeq)
+  // W6：若 A1 删掉了带过程卡的 live assistant 帧，放开一次环回放补挂。
+  primeSeqBaseline(lastSeq, droppedAssistantHadWork)
   // 切页恢复：历史落地后检测「尾部悬空 user 行」→ 处理中占位 + 轮询
   // （assistant 行落盘后下一轮重拉自动补上并停轮）。
   detectPendingTurn()

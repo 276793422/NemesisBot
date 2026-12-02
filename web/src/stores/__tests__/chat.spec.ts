@@ -785,6 +785,64 @@ describe('chat store A1/A2/②③ history-vs-live merge', () => {
     expect(store.messages.map(m => m.content)).toEqual(['q1', 'a1', 'q2', 'a2'])
   })
 
+  it('W6：历史副本未带 work/deliverables 时保留视图 live 行的过程卡', () => {
+    const store = useChatStore()
+    const liveWork = {
+      started_at_ms: 10,
+      ended_at_ms: 20,
+      rounds: [{ text: '', tools: [{ call_id: 'c1', tool: 'exec', ok: true, duration_ms: 10 }] }],
+    }
+    const liveDeliverables = [{ path: 'out/report.md', title: 'report.md', note: 'summary' }]
+    store.addMessage({ role: 'user', content: 'q', timestamp: 't', optimistic: true })
+    store.addMessage({
+      role: 'assistant',
+      content: 'done',
+      timestamp: 't',
+      seq: 5,
+      work: liveWork,
+      deliverables: liveDeliverables,
+    })
+
+    // 历史回包不带 work（如续行旧路径/历史旧行）→ 合并不得把 live 过程卡冲掉。
+    store.mergeHistoryTail(
+      [
+        { role: 'user', content: 'q', timestamp: 'srv' },
+        { role: 'assistant', content: 'done', timestamp: 'srv' },
+      ],
+      0,
+    )
+    expect(store.messages).toHaveLength(2)
+    expect(store.messages[1].work).toEqual(liveWork)
+    expect(store.messages[1].deliverables).toEqual(liveDeliverables)
+  })
+
+  it('W6：历史副本自带 work/deliverables 时服务端落盘权威优先', () => {
+    const store = useChatStore()
+    const liveWork = {
+      started_at_ms: 10,
+      ended_at_ms: 15,
+      rounds: [{ text: '', tools: [{ call_id: 'c-live', tool: 'exec', ok: false, duration_ms: 0 }] }],
+    }
+    const serverWork = {
+      started_at_ms: 10,
+      ended_at_ms: 30,
+      rounds: [{ text: '', tools: [{ call_id: 'c-srv', tool: 'exec', ok: true, duration_ms: 20 }] }],
+    }
+    store.addMessage({
+      role: 'assistant',
+      content: 'done',
+      timestamp: 't',
+      seq: 5,
+      work: liveWork,
+    })
+
+    store.mergeHistoryTail(
+      [{ role: 'assistant', content: 'done', timestamp: 'srv', work: serverWork }],
+      0,
+    )
+    expect(store.messages[0].work).toEqual(serverWork)
+  })
+
   // --- ③ consumeReplayRow：sync 补拉的环事件认领本地未确认形态 ---
 
   it('③ user replay event claims optimistic unconfirmed row and stamps seq', () => {

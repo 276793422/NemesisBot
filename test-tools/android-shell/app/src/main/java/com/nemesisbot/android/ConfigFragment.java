@@ -25,10 +25,16 @@ import androidx.fragment.app.Fragment;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.textfield.TextInputEditText;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.Iterator;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -604,27 +610,15 @@ public class ConfigFragment extends Fragment {
     private void loadExistingConfig() {
         executor.execute(() -> {
             try {
-                File configFile = binaryManager.getConfigFile();
-                if (!configFile.exists()) return;
+                JSONObject root = readConfigJson();
+                if (root == null) return;
 
-                BufferedReader reader = new BufferedReader(new java.io.FileReader(configFile));
-                StringBuilder sb = new StringBuilder();
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    sb.append(line);
-                }
-                reader.close();
-
-                String content = sb.toString();
-
-                // Extract llm model (format: "llm": "provider/model")
-                String model = extractJsonValue(content, "llm");
-                // Extract api_base from models section
-                String apiBase = extractApiBase(content);
-                // Extract api_key to check existence (don't display)
-                boolean hasApiKey = content.contains("\"api_key\"")
-                    && !content.contains("\"api_key\": \"\"")
-                    && !content.contains("\"api_key\":\"\"");
+                // S11：统一走 JSONObject 解析，优先读现行 agents.defaults.llm + model_list[]，
+                // 兼容极老 models 对象；不再手刮 JSON 或全文 contains("api_key") 误命中 tools.web。
+                String model = extractDefaultLlm(root);
+                JSONObject entry = findActiveModelEntry(root, model);
+                String apiBase = entry != null ? entry.optString("api_base", "").trim() : "";
+                boolean hasApiKey = entry != null && !entry.optString("api_key", "").trim().isEmpty();
 
                 requireActivity().runOnUiThread(() -> {
                     if (!model.isEmpty()) {
@@ -645,39 +639,70 @@ public class ConfigFragment extends Fragment {
         });
     }
 
-    private String extractJsonValue(String json, String key) {
-        String searchKey = "\"" + key + "\"";
-        int idx = json.indexOf(searchKey);
-        if (idx < 0) return "";
+    private JSONObject readConfigJson() throws Exception {
+        File configFile = binaryManager.getConfigFile();
+        if (!configFile.exists()) return null;
 
-        int colonIdx = json.indexOf(':', idx + searchKey.length());
-        if (colonIdx < 0) return "";
-
-        // Find value between quotes
-        int start = json.indexOf('"', colonIdx + 1);
-        if (start < 0) return "";
-        int end = json.indexOf('"', start + 1);
-        if (end < 0) return "";
-
-        return json.substring(start + 1, end);
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(new FileInputStream(configFile), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                sb.append(line).append('\n');
+            }
+        }
+        return new JSONObject(sb.toString());
     }
 
-    private String extractApiBase(String json) {
-        int modelsIdx = json.indexOf("\"models\"");
-        if (modelsIdx < 0) return "";
+    private static String extractDefaultLlm(JSONObject root) {
+        JSONObject agents = root.optJSONObject("agents");
+        JSONObject defaults = agents != null ? agents.optJSONObject("defaults") : null;
+        return defaults != null ? defaults.optString("llm", "").trim() : "";
+    }
 
-        int apiBaseIdx = json.indexOf("\"api_base\"", modelsIdx);
-        if (apiBaseIdx < 0) return "";
+    /**
+     * Find the active model entry in config.json: prefer model_list[] matching defaultLlm
+     * (by model_name or model), fall back to the first model_list entry with a non-empty api_key,
+     * then first entry, and finally legacy "models" object if present.
+     */
+    private static JSONObject findActiveModelEntry(JSONObject root, String defaultLlm) {
+        JSONArray modelList = root.optJSONArray("model_list");
+        if (modelList != null && modelList.length() > 0) {
+            JSONObject firstValid = null;
+            JSONObject firstWithKey = null;
+            for (int i = 0; i < modelList.length(); i++) {
+                JSONObject item = modelList.optJSONObject(i);
+                if (item == null) continue;
+                if (firstValid == null) firstValid = item;
+                if (firstWithKey == null && !item.optString("api_key", "").trim().isEmpty()) {
+                    firstWithKey = item;
+                }
+                if (!defaultLlm.isEmpty()) {
+                    String modelName = item.optString("model_name", "").trim();
+                    String modelId = item.optString("model", "").trim();
+                    if (defaultLlm.equals(modelName) || defaultLlm.equals(modelId)) {
+                        return item;
+                    }
+                }
+            }
+            return firstWithKey != null ? firstWithKey : firstValid;
+        }
 
-        int colonIdx = json.indexOf(':', apiBaseIdx);
-        if (colonIdx < 0) return "";
-
-        int start = json.indexOf('"', colonIdx + 1);
-        if (start < 0) return "";
-        int end = json.indexOf('"', start + 1);
-        if (end < 0) return "";
-
-        return json.substring(start + 1, end);
+        // Legacy fallback: old "models" object format
+        JSONObject models = root.optJSONObject("models");
+        if (models != null) {
+            if (models.has("api_key") || models.has("api_base")) {
+                return models;
+            }
+            Iterator<String> keys = models.keys();
+            while (keys.hasNext()) {
+                JSONObject sub = models.optJSONObject(keys.next());
+                if (sub != null && (sub.has("api_key") || sub.has("api_base"))) {
+                    return sub;
+                }
+            }
+        }
+        return null;
     }
 
     private void matchProviderFromModel(String model) {
@@ -808,37 +833,11 @@ public class ConfigFragment extends Fragment {
 
     private boolean isLlmConfigured() {
         try {
-            File configFile = binaryManager.getConfigFile();
-            if (!configFile.exists()) return false;
-
-            BufferedReader reader = new BufferedReader(new java.io.FileReader(configFile));
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = reader.readLine()) != null) {
-                sb.append(line);
-            }
-            reader.close();
-
-            String content = sb.toString();
-            int modelsIdx = content.indexOf("\"models\"");
-            if (modelsIdx < 0) {
-                int llmIdx = content.indexOf("\"llm\"");
-                if (llmIdx >= 0) {
-                    return content.contains("\"api_key\"") && content.contains("\"api_base\"");
-                }
-                return false;
-            }
-
-            int apiKeyIdx = content.indexOf("\"api_key\"", modelsIdx);
-            if (apiKeyIdx < 0) return false;
-
-            int colonIdx = content.indexOf(":", apiKeyIdx);
-            int commaIdx = content.indexOf(",", apiKeyIdx);
-            if (colonIdx > 0 && commaIdx > colonIdx) {
-                String keyVal = content.substring(colonIdx + 1, commaIdx).trim();
-                keyVal = keyVal.replace("\"", "").trim();
-                return !keyVal.isEmpty();
-            }
+            JSONObject root = readConfigJson();
+            if (root == null) return false;
+            String defaultLlm = extractDefaultLlm(root);
+            JSONObject entry = findActiveModelEntry(root, defaultLlm);
+            return entry != null && !entry.optString("api_key", "").trim().isEmpty();
         } catch (Exception e) {
             Log.w(TAG, "Failed to check LLM config: " + e.getMessage());
         }
