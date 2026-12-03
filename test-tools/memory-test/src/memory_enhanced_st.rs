@@ -159,7 +159,12 @@ async fn st_bot_persistence_across_restart() -> Result<()> {
         let _ai = start_ai_server(&ai_bin, ws.path()).await?;
         let mut gw = start_gateway_and_wait(&nemesisbot_bin, ws.path()).await?;
 
-        let mut stream = ws_connect(WS_PORT, AUTH_TOKEN).await?;
+        // memory_store passes the memory approval gate (BUG-20261203-023) —
+        // auto-approve; the handle dies with the block (connection drops on
+        // gw.kill()).
+        let _approver = spawn_auto_approver(WS_PORT, AUTH_TOKEN, 120);
+
+        let mut stream = ws_connect(WS_PORT, AUTH_TOKEN).await?; // WebServer 口（BUG-20261203-021）
 
         // Store a memory
         let resp = ws_send_and_recv(&mut stream, "记住：持久化测试数据", 30).await?;
@@ -177,7 +182,7 @@ async fn st_bot_persistence_across_restart() -> Result<()> {
         let _ai = start_ai_server(&ai_bin, ws.path()).await?;
         let _gw = start_gateway_and_wait(&nemesisbot_bin, ws.path()).await?;
 
-        let mut stream = ws_connect(WS_PORT, AUTH_TOKEN).await?;
+        let mut stream = ws_connect(WS_PORT, AUTH_TOKEN).await?; // WebServer 口（BUG-20261203-021）
 
         // Search for stored data — strong assertion (BUG-20261129-054):
         // the old `!resp.is_empty()` passes for ANY reply, so this test
@@ -250,7 +255,7 @@ async fn st_bot_degradation_missing_plugin() -> Result<()> {
             .await?;
         assert!(resp.status().is_success());
 
-        // Should be able to use WS
+        // Should be able to use WS（WebServer 口 = set_gateway_port 钉的 WEB_PORT）
         let mut stream = ws_connect(WS_PORT, AUTH_TOKEN).await?;
         let resp = ws_send_and_recv(&mut stream, "你好", 30).await?;
         assert!(!resp.is_empty());

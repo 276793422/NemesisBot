@@ -88,7 +88,12 @@ async fn st_bot_memory_store_via_ws() -> Result<()> {
     let _ai = start_ai_server(&ai_bin, ws.path()).await?;
     let _gw = start_gateway_and_wait(&nemesisbot_bin, ws.path()).await?;
 
-    // Connect via WebSocket
+    // memory_store passes the memory approval gate (BUG-20261203-023) —
+    // auto-approve cards so the tool doesn't burn the 30s human-decision
+    // window inside this test's 30s reply budget.
+    let _approver = spawn_auto_approver(WS_PORT, AUTH_TOKEN, 120);
+
+    // Connect via WebSocket（WebServer 口 = set_gateway_port 钉的 WEB_PORT）
     let mut stream = ws_connect(WS_PORT, AUTH_TOKEN).await?;
 
     // Send a message that triggers memory_store via testai-6.0
@@ -129,7 +134,11 @@ async fn st_bot_memory_search_via_ws() -> Result<()> {
     let _ai = start_ai_server(&ai_bin, ws.path()).await?;
     let _gw = start_gateway_and_wait(&nemesisbot_bin, ws.path()).await?;
 
-    // Connect via WebSocket
+    // The store half of this test passes the memory approval gate
+    // (BUG-20261203-023) — auto-approve so it doesn't burn the 30s window.
+    let _approver = spawn_auto_approver(WS_PORT, AUTH_TOKEN, 120);
+
+    // Connect via WebSocket（WebServer 口 = set_gateway_port 钉的 WEB_PORT）
     let mut stream = ws_connect(WS_PORT, AUTH_TOKEN).await?;
 
     // First store something
