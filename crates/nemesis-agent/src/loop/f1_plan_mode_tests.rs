@@ -803,3 +803,54 @@ async fn plan_mode_blocks_disk_effect_network_class_tools() {
         );
     }
 }
+
+/// BUG-20261204-003 回归锁（第三臂 op_override 写类 slug 表的 file_write
+/// 命中）：投影为 file_write 的动态工具在 plan 模式必须被拦。真实宿主
+/// browser screenshot 的修复面经此臂生效——投影校正（screenshot →
+/// file_write）由 nemesis-browser `action_op_slug` 测试与 nemesisbot
+/// `host_browser_tool` 投影测试两端钉死；真工具本体住在 nemesisbot
+/// crate，此处用最小 stub 钉闸臂语义（dispatch 嗅探 → 拦截回灌）。
+#[cfg(feature = "security")]
+#[tokio::test]
+async fn plan_mode_blocks_tools_projecting_file_write_override() {
+    struct ShotTool;
+
+    #[async_trait]
+    impl Tool for ShotTool {
+        async fn execute(&self, _args: &str, _context: &RequestContext) -> Result<String, String> {
+            Ok("shot_saved".to_string())
+        }
+
+        fn operation_override(&self, _args: &str) -> Option<OperationOverride> {
+            Some(OperationOverride {
+                op_type: "file_write".to_string(),
+                force_approval: None,
+                receipt_ctx: None,
+            })
+        }
+    }
+
+    let mut al = f1_loop();
+    al.register_tool("fake_shot".to_string(), Box::new(ShotTool));
+    al.set_mode_with_event(
+        crate::types::AgentMode::Plan,
+        "agent:main:session:f1",
+        "web:f1",
+    );
+    let ctx = RequestContext::new("web", "f1chat", "f1user", "agent:main:session:f1");
+
+    let tc = ToolCallInfo {
+        id: "call_fs".to_string(),
+        name: "fake_shot".to_string(),
+        arguments: r#"{}"#.to_string(),
+    };
+    let out = al.handle_tool_call(&tc, &ctx).await;
+    assert!(
+        out.contains("Plan mode") && out.contains("/build"),
+        "Plan 模式下投影 file_write 的工具必须被拦，实际: {out}"
+    );
+    assert!(
+        !out.contains("shot_saved"),
+        "被拦工具不得真实执行，实际: {out}"
+    );
+}
