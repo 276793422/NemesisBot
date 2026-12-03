@@ -42,10 +42,11 @@ if [ -f "test-tools/autotest/nemesisbot.pid" ]; then
     rm -f test-tools/autotest/nemesisbot.pid
 fi
 
-# 路径限定兜底停止（BUG-20261129-058 横向同族）：不再映像名全杀——
-# 共享开发机上其他 checkout 可能常驻同名活进程，只清可执行路径位于
-# 本 checkout（cwd）下的实例。
-powershell -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process -Filter \"Name='nemesisbot.exe'\" | Where-Object { \$_.ExecutablePath -like \"\$((Get-Location).Path)*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" 2>/dev/null || true
+# 路径限定兜底停止（BUG-20261129-058 横向同族；BUG-20261203-043 补组件边界）：
+# 不再映像名全杀——共享开发机上其他 checkout 可能常驻同名活进程，只清可执行
+# 路径位于本 checkout（cwd）下的实例。模式必须带 `\` 分隔符（<root>\*）：
+# 裸 <root>* 会前缀串误匹配相邻 checkout（C:\AI\NemesisBot_Rust_2，实证 True）。
+powershell -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process -Filter \"Name='nemesisbot.exe'\" | Where-Object { \$_.ExecutablePath -like \"\$((Get-Location).Path)\*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" 2>/dev/null || true
 
 # === 2. 停止 TestAIServer ===
 
@@ -61,8 +62,9 @@ if [ -f "test-tools/autotest/testaiserver.pid" ]; then
     rm -f test-tools/autotest/testaiserver.pid
 fi
 
-# 路径限定兜底停止（BUG-20261129-058 横向同族，同 nemesisbot 臂）
-powershell -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process -Filter \"Name='testaiserver.exe'\" | Where-Object { \$_.ExecutablePath -like \"\$((Get-Location).Path)*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" 2>/dev/null || true
+# 路径限定兜底停止（BUG-20261129-058 横向同族，同 nemesisbot 臂；
+# BUG-20261203-043 补组件边界分隔符，见上）
+powershell -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process -Filter \"Name='testaiserver.exe'\" | Where-Object { \$_.ExecutablePath -like \"\$((Get-Location).Path)\*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" 2>/dev/null || true
 
 # === 3. 等待文件释放 ===
 
