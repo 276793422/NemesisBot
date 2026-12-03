@@ -5010,6 +5010,52 @@ async fn test_loop_foreach_items_via_ref() {
     assert_eq!(result.output["items_iterated"].as_u64().unwrap(), 3);
 }
 
+// BUG-20261204-009 回归锁：whole-ref 指向缺失键 → 诚实失败并点名键
+// （旧行为 = 残留字面量被行拆分成单元素垃圾迭代，循环体带 `{{...}}`
+// 原文静默跑一轮）。命中非数组引用的既有回落（标量 → 单行）不受影响。
+#[test]
+fn test_bug_20261204_009_items_missing_ref_fails_honestly() {
+    let ctx = HashMap::new();
+    let err = resolve_items_list(&serde_json::json!("{{collect.items}}"), &ctx).unwrap_err();
+    assert!(err.contains("collect.items"), "错误须点名缺失键: {err}");
+
+    let mut ctx2 = HashMap::new();
+    ctx2.insert("ref".to_string(), serde_json::json!(42));
+    assert_eq!(
+        resolve_items_list(&serde_json::json!("{{ref}}"), &ctx2).unwrap(),
+        vec![serde_json::json!("42")]
+    );
+}
+
+#[tokio::test]
+async fn test_bug_20261204_009_loop_foreach_missing_ref_node_failed() {
+    let registry = NodeExecutorRegistry::new_with_composite();
+    registry.register("echo_item", std::sync::Arc::new(LoopEchoItemExecutor));
+    let exec = registry.get("loop").unwrap();
+
+    let mut config = HashMap::new();
+    config.insert("mode".to_string(), serde_json::json!("foreach"));
+    config.insert(
+        "items".to_string(),
+        serde_json::json!("{{upstream.missing}}"),
+    );
+    config.insert(
+        "nodes".to_string(),
+        serde_json::json!([{ "id": "echo", "node_type": "echo_item", "config": {} }]),
+    );
+    let node = make_node("loop1", "loop", config);
+    let result = exec
+        .execute(&node, &HashMap::new(), &empty_wf_ctx())
+        .await
+        .unwrap();
+    assert_eq!(result.state, ExecutionState::Failed);
+    let err = result.error.as_deref().unwrap_or("");
+    assert!(
+        err.contains("upstream.missing"),
+        "节点错误须点名缺失键: {err}"
+    );
+}
+
 #[tokio::test]
 async fn test_loop_counter_mode_still_works() {
     // Regression: default counter mode must behave as before, now with a
