@@ -122,7 +122,8 @@ pub fn revoke_share(workspace: &str, token: &str) -> Result<bool, String> {
     let mut shares = load_shares(workspace);
     let mut found = false;
     for s in shares.iter_mut() {
-        if nemesis_utils::verify::verify_token(token, &s.token) {
+        // BUG-20261203-028：空 token 条目前置空闸——verify_token 空 expected 恒真（万能撤销）。
+        if !s.token.is_empty() && nemesis_utils::verify::verify_token(token, &s.token) {
             s.revoked = true;
             found = true;
         }
@@ -137,7 +138,12 @@ pub fn revoke_share(workspace: &str, token: &str) -> Result<bool, String> {
 pub fn resolve_share(workspace: &str, token: &str) -> Option<ShareEntry> {
     load_shares(workspace)
         .into_iter()
-        .find(|s| !s.revoked && nemesis_utils::verify::verify_token(token, &s.token))
+        // BUG-20261203-028：空 token 条目前置空闸——verify_token 空 expected 恒真（公开端点漏全量历史）。
+        .find(|s| {
+            !s.revoked
+                && !s.token.is_empty()
+                && nemesis_utils::verify::verify_token(token, &s.token)
+        })
 }
 
 pub fn list_shares(workspace: &str) -> Vec<ShareEntry> {

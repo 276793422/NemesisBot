@@ -120,6 +120,40 @@ fn test_wrong_token_share_not_resolvable_nor_revocable() {
 }
 
 #[test]
+fn test_empty_token_registry_entry_never_grants_anything() {
+    // BUG-20261203-028 回归锁：盘上空 token 条目（手编/损坏直写，绕过
+    // create_share——威胁模型同 BUG-20261124-010 直接构造规则）+
+    // verify_token 空 expected 恒真语义 → 任意 token 万能通行（公开端点
+    // 漏全量会话历史 + 万能撤销）。两处匹配点都必须前置空闸；正常条目
+    // 行为不变。
+    let _g = crate::test_home::lock_home();
+    let ws = temp_workspace();
+    let p = ws.path().to_str().unwrap();
+    let dir = std::path::Path::new(p).join("data");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("session_shares.json"),
+        r#"{"shares":[{"token":"","session_id":"s_empty","created_at":"2026-01-01T00:00:00Z","revoked":false}]}"#,
+    )
+    .unwrap();
+    assert!(
+        resolve_share(p, "attacker-guess").is_none(),
+        "空 token 条目不得被任意 token 解析到"
+    );
+    assert!(resolve_share(p, "").is_none(), "空 token 请求同样不得命中");
+    assert!(
+        !revoke_share(p, "attacker-guess").unwrap(),
+        "空 token 条目不得被任意 token 撤销"
+    );
+    // 正常条目行为不变：create 后照常解析、照常撤销。
+    let e = create_share(p, "s_ok").unwrap();
+    let resolved = resolve_share(p, &e.token).unwrap();
+    assert_eq!(resolved.session_id, "s_ok");
+    assert!(revoke_share(p, &e.token).unwrap());
+    assert!(resolve_share(p, &e.token).is_none());
+}
+
+#[test]
 fn test_create_is_idempotent_per_session() {
     let _g = crate::test_home::lock_home();
     let ws = temp_workspace();
