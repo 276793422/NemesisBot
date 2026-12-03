@@ -626,7 +626,7 @@ fn test_search_cache_set_and_get() {
         }],
         truncated: false,
     }];
-    cache.put("pdf", results.clone());
+    cache.put("pdf", results.clone(), 10);
     let cached = cache.get("pdf", 10);
     assert!(cached.is_some());
     let cached = cached.unwrap();

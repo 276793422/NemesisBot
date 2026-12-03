@@ -1064,3 +1064,64 @@ async fn test_skillregistry_delegation_modelscope_name_only() {
 //   https://www.modelscope.cn bases; unlike GitHubRegistry
 //   (set_github_api_url) and ClawHubRegistry (with_urls) there is no
 //   constructor seam to point the client at a local mock.
+
+// ============================================================
+// BUG-20261203-038 回归锁（registry 级）：小 limit 先入缓存后，
+// 同查询大 limit 不得命中缓存静默少给——必须重搜上游拿全量。
+// ============================================================
+
+struct TenResultsRegistry;
+
+#[async_trait]
+impl SkillRegistry for TenResultsRegistry {
+    fn name(&self) -> &str {
+        "ten"
+    }
+    async fn search(&self, _q: &str, limit: usize) -> Result<Vec<SkillSearchResult>> {
+        Ok((0..10)
+            .take(limit)
+            .map(|i| SkillSearchResult {
+                score: 1.0,
+                slug: format!("s-{}", i),
+                display_name: format!("S {}", i),
+                summary: "s".to_string(),
+                version: "1.0".to_string(),
+                registry_name: "ten".to_string(),
+                source_repo: String::new(),
+                download_path: String::new(),
+                downloads: 0,
+                truncated: false,
+            })
+            .collect())
+    }
+    async fn get_skill_meta(&self, _: &str) -> Result<crate::types::SkillMeta> {
+        unimplemented!()
+    }
+    async fn download_and_install(&self, _: &str, _: &str, _: &str) -> Result<InstallResult> {
+        unimplemented!()
+    }
+}
+
+#[tokio::test]
+async fn test_search_cache_limit_dimension_miss_refetches_upstream() {
+    let manager = RegistryManager::new({
+        let mut c = RegistryConfig::default();
+        c.search_cache.enabled = true;
+        c.search_cache.max_size = 10;
+        c.search_cache.ttl_secs = 60;
+        c
+    });
+    manager.add_registry(Arc::new(TenResultsRegistry));
+
+    // 小 limit 先搜：入册条目只承载 2 条/registry。
+    let small = manager.search_all("q", 2).await.unwrap();
+    assert_eq!(small[0].results.len(), 2);
+
+    // 同查询大 limit：不得命中小条目（修复前 = 2 条假命中）。
+    let big = manager.search_all("q", 10).await.unwrap();
+    assert_eq!(
+        big[0].results.len(),
+        10,
+        "bigger limit must refetch upstream, not serve the small cached entry"
+    );
+}
