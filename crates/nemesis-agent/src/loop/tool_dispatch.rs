@@ -660,11 +660,30 @@ impl AgentLoop {
                 }
             }
             {
-                // tier 可见性镜像 build_tool_defs 同一判定（min_tier 秩比较
-                // ∨ 白名单空/含名 ∨ mcp meta 两件套 lazy 豁免）——两端口径
-                // 永不漂移。
+                // BUG-20261203-042：可见性闸与 mcp_list 四闸对齐——独占接管
+                // /tool_policy 白名单外工具的 schema 不可取回（此前只有
+                // hidden/tier 两闸，配置收敛掉的独占与 policy 工具 schema 可
+                // 经本通路取回，绕过工具面收敛；与 mcp_list「列出/可查 face
+                // = dispatch 可达 face」契约矛盾）。出处豁免镜像 dispatch
+                // 独占闸（connector-binding 回灌放行）。
+                if context.channel != "connector-binding"
+                    && tool_name_matches_hidden(&self.current_exclusive_hidden_tools(), &want)
+                {
+                    return format!(
+                        "Error: Tool '{}' is exclusively managed by an enabled connector（独占接管）; its schema cannot be fetched. Discover it via connector_find and call via connector_invoke, or ask the user to set an exemption in Dashboard → Connectors.",
+                        want
+                    );
+                }
+                let policy_allow = self.tool_policy_allow();
+                if !policy_allow.is_empty() && !policy_allow.iter().any(|a| a == &want) {
+                    return format!(
+                        "Error: Tool '{}' is not permitted by this agent's tool_policy allow-list and its schema cannot be fetched. Inform the user; do NOT retry.",
+                        want
+                    );
+                }
+                // tier 可见性走 tier_supplies_tool 单一真相源（与供给闸/
+                // mcp_list 同源——手写镜像在两端口径演进时必漂移）。
                 let tier = *self.tier.read();
-                let allowed = nemesis_types::capability::tier_allowed_tools(tier);
                 let mcp_lazy = self.current_mcp_lazy_supply();
                 let tools_guard = self.tools.read();
                 let Some(tool) = tools_guard.get(want.as_str()) else {
@@ -672,14 +691,7 @@ impl AgentLoop {
                         "Error: tools_schema_get 目标工具 `{want}` 未注册（或已被移除）。检查工具名拼写（区分大小写）后重试。Inform the user."
                     );
                 };
-                let visible = match tool.min_tier() {
-                    Some(min) => active_tier_rank(tier) >= plugin_min_tier_rank(min),
-                    None => {
-                        allowed.is_empty()
-                            || allowed.contains(&want.as_str())
-                            || (mcp_lazy && matches!(want.as_str(), "mcp_call" | "mcp_list"))
-                    }
-                };
+                let visible = tier_supplies_tool(tool.min_tier(), &want, tier, mcp_lazy);
                 if !visible {
                     return format!(
                         "Error: Tool '{}' is not visible at the active model's tier and its schema cannot be fetched. Inform the user; they can switch the default model from the model management page in the Dashboard.",
