@@ -449,7 +449,7 @@ pub(crate) async fn build_security_plugin_with(
     nemesis_web::handlers::editor::install_editor_access(editor_access.clone());
     editor_access.set_workspace_roots(vec![workspace_root.to_string_lossy().to_string()]);
 
-    // 免打扰开关（Part 2）：config.json 是
+    // 免打扰开关（Part 2）：config.security.json 是
     // **持久真相源**（`security.approvals.auto_approve`，默认 false = 现网
     // 零变化），运行期投影同一 Arc 双注入：auditor（RequireApproval 臂
     // 自动放行 + 计数）+ web security handler（WSAPI status 透传 +

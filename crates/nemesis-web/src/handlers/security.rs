@@ -9,7 +9,7 @@ use std::sync::Arc;
 /// 免打扰运行时态槽（Part 2，editor.rs 同款依赖方向：
 /// `ApprovalAutoApproveState` 本体在 nemesis-security，gateway 装配处
 /// `install_auto_approve` 注入，本 handler `approvals.status` 读 +
-/// `config.save` 热翻——统一定义 Arc；config.json 是持久真相源）。
+/// `config.save` 热翻——统一定义 Arc；config.security.json 是持久真相源）。
 static APPROVAL_AUTO: std::sync::RwLock<
     Option<Arc<nemesis_security::approval_auto::ApprovalAutoApproveState>>,
 > = std::sync::RwLock::new(None);
