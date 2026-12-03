@@ -2063,7 +2063,11 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                     // 结果组装消费）。
                     let inbound =
                         nemesis_types::channel::InboundMessage::continuation(
-                            format!("cluster_continuation:{}", task_id),
+                            format!(
+                                "{}{}",
+                                nemesis_types::constants::CLUSTER_CONTINUATION_PREFIX,
+                                task_id
+                            ),
                             String::new(),
                             fail_text.to_string(),
                         )
