@@ -724,23 +724,26 @@ impl ExecutorChannel {
             .map_err(|e| format!("failed to spawn executor child: {e}"))?;
         let stderr_tail = Self::drain_stderr(&mut child);
 
-        // Write the single request line, then drop stdin to signal EOF.
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(request_line.as_bytes()).await;
-            let _ = stdin.flush().await;
-            drop(stdin);
-        }
-
         let stdout = child
             .stdout
             .take()
             .ok_or_else(|| "executor child has no stdout".to_string())?;
         // 读侧带帧帽（BUG-20261126-090）：超帽巨行诚实截断报错，不无界积累。
         let mut reader = BufReader::new(stdout);
-        let outcome = tokio::time::timeout(
-            self.timeout,
-            Self::read_resp_line_capped(&mut reader, MAX_FRAME_BYTES),
-        )
+        // BUG-20261204-004 横向（CDP send 无界同族）：请求写入与读响应同罩
+        // per-call 超时——旧形态 write_all/flush 在超时罩外，子进程初始化
+        // 挂死（AV 扫描/loader 锁）不读 stdin 且请求行超管道缓冲（>64KB）
+        // 时永久阻塞，读侧超时永不开始。写入错误仍静默忽略（子进程早死
+        // = 读侧 EOF 诚实报错，同旧形态）。
+        let mut stdin = child.stdin.take();
+        let outcome = tokio::time::timeout(self.timeout, async {
+            if let Some(s) = stdin.as_mut() {
+                let _ = s.write_all(request_line.as_bytes()).await;
+                let _ = s.flush().await;
+            }
+            drop(stdin); // EOF 信号（子进程读循环依赖），读响应前必达。
+            Self::read_resp_line_capped(&mut reader, MAX_FRAME_BYTES).await
+        })
         .await;
         let (resp_line, resp_truncated) = match outcome {
             Err(_) => {
@@ -983,25 +986,24 @@ impl ExecutorChannel {
             }
         }
 
-        // 4. Write request line.
-        {
-            let mut srv = server.lock().await;
-            srv.write_all(request_line.as_bytes())
-                .await
-                .map_err(|e| format!("write executor pipe: {e}"))?;
-            srv.flush()
-                .await
-                .map_err(|e| format!("flush executor pipe: {e}"))?;
-        }
-
-        // 5. Read response line (timeout; capped — BUG-20261126-090).
+        // 4+5. BUG-20261204-004 横向（CDP send 无界同族）：请求写入与读响应
+        // 同罩 per-call 超时——旧形态 write_all/flush 在超时罩外，executor
+        // 子进程连上管道后挂死（初始化卡住不读请求）且请求行超管道缓冲时
+        // 永久阻塞，读侧超时永不开始。
         let read_out = {
             let mut srv = server.lock().await;
-            let mut reader = BufReader::new(&mut *srv);
-            tokio::time::timeout(
-                self.timeout,
-                Self::read_resp_line_capped(&mut reader, MAX_FRAME_BYTES),
-            )
+            tokio::time::timeout(self.timeout, async {
+                srv.write_all(request_line.as_bytes())
+                    .await
+                    .map_err(|e| format!("write executor pipe: {e}"))?;
+                srv.flush()
+                    .await
+                    .map_err(|e| format!("flush executor pipe: {e}"))?;
+                let mut reader = BufReader::new(&mut *srv);
+                Self::read_resp_line_capped(&mut reader, MAX_FRAME_BYTES)
+                    .await
+                    .map_err(|e| format!("read executor pipe: {e}"))
+            })
             .await
         };
         let (resp_line, resp_truncated) = match read_out {
@@ -1014,7 +1016,7 @@ impl ExecutorChannel {
             }
             Ok(Err(e)) => {
                 let _ = child.start_kill();
-                return Err(format!("read executor pipe: {e}"));
+                return Err(e);
             }
             Ok(Ok(None)) => {
                 let _ = child.start_kill();
