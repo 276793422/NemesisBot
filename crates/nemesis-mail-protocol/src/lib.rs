@@ -176,12 +176,22 @@ pub fn build_smtp_message(from: &str, to: &str, subject: &str, body: &str) -> St
 /// [`encode_rfc2047_subject`] 的 encoded-word 序列解回原文）；cte =
 /// Content-Transfer-Encoding 头值（体解码由 [`parse_email_body`] 消费，
 /// 头缺该字段 = 空串）。
+///
+/// 头槽写入 = **末写胜出**（BUG-20261204-015）：骨架直行与 literal 内容
+/// 统一按到达序入流，同槽多行时最后一行生效。旧「literal 首写保留」
+/// 语义下，ENVELOPE 字段 literal 内容（RFC 3501 nstring，8-bit 值强制
+/// literal 形态）可携头字段形态文本混入流——message-id 是 ENVELOPE 末
+/// 字段，其 literal 内容行后随 `)` 起头续行（非 WSP 起头）逃逸
+/// [`unfold_header_lines`] 的合并吞噬，独立成行**先于**
+/// BODY[HEADER.FIELDS] 真头到达，首写保留 = 攻击文本劫持 From 槽 →
+/// 发送者身份伪造（chat_id/allow-list/回信地址全中，攻击者只控制自己
+/// 邮件的 Message-ID 头值）。真头 literal 在响应序中后到，末写胜出把它
+/// 压回。良性单 literal 输入每槽单行，行为与旧语义完全一致。
 pub fn parse_email_headers(responses: &[String]) -> (String, String, String, String) {
     let mut from = String::new();
     let mut subject = String::new();
     let mut message_id = String::new();
     let mut cte = String::new();
-    let mut in_literal = false;
     let mut header_data = String::new();
 
     // RFC 5322 §2.2.3 unfolding（BUG-20261129-037）：头值续行（WSP 起头）
@@ -189,7 +199,10 @@ pub fn parse_email_headers(responses: &[String]) -> (String, String, String, Str
     // '@' → extract_email_address 空 → 消费方发布闸丢弃且 STORE \Seen 已
     // 先行 = 静默永久丢信），折叠 Subject 截断。首行头字段名恒顶格起头
     //（首字段无「上一行」可续），literal 标记行/信封 ")" 不以 WSP 起头，
-    // 合并语义对响应骨架无副作用。
+    // 合并语义对响应骨架无副作用。该合并同时是 ENVELOPE 字段 literal
+    // 污染的意外吞噬网（污染内容行与后续 WSP 起头续行合并成声明行整行
+    // 丢弃）——但只覆盖中间字段；末字段（message-id）后随 `)` 起头续行
+    // 逃逸，仍需末写胜出兜底（BUG-20261204-015）。
     let unfolded = unfold_header_lines(responses);
 
     for line in &unfolded {
@@ -202,36 +215,16 @@ pub fn parse_email_headers(responses: &[String]) -> (String, String, String, Str
         //（unfold 注释自述同族后果）；Subject/Message-ID 丢失 = 标题空 /
         // 去重键失效每轮重处理。收紧后非行尾数字的花括号行正常进头解析。
         if trailing_literal_size(line).is_some() {
-            in_literal = true;
             continue;
         }
 
-        if in_literal {
-            header_data.push_str(line);
-            header_data.push_str("\r\n");
-            continue;
-        }
-
-        apply_header_field(
-            line,
-            &mut from,
-            &mut subject,
-            &mut message_id,
-            &mut cte,
-            FieldWriteMode::Overwrite,
-        );
+        // 骨架直行与 literal 内容统一入流（末写胜出，见函数 doc）。
+        header_data.push_str(line);
+        header_data.push_str("\r\n");
     }
 
-    // Also parse from the header literal data if present
     for hdr_line in header_data.split("\r\n") {
-        apply_header_field(
-            hdr_line,
-            &mut from,
-            &mut subject,
-            &mut message_id,
-            &mut cte,
-            FieldWriteMode::KeepExisting,
-        );
+        apply_header_field(hdr_line, &mut from, &mut subject, &mut message_id, &mut cte);
     }
 
     let subject = decode_rfc2047(&subject);
@@ -572,43 +565,28 @@ pub fn split_header_field(line: &str) -> Option<(String, String)> {
     Some((name.trim().to_lowercase(), value.trim().to_string()))
 }
 
-/// 头字段写入模式（BUG-20261112-111② 语义保真）：直接 untagged 行 =
-/// 后写覆盖（原语义）；literal 头数据 = 首个命中保留（原语义）。
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FieldWriteMode {
-    Overwrite,
-    KeepExisting,
-}
-
-/// 解析一行头字段并按模式写入目标槽（字段名/值同源切分，message-id 额外
-/// 剥尖括号与空白）。
+/// 解析一行头字段并写入目标槽（字段名/值同源切分，message-id 额外
+/// 剥尖括号与空白；同槽多行末写胜出，BUG-20261204-015——调用方
+/// [`parse_email_headers`] 按到达序逐行调用，最后一行生效）。
 fn apply_header_field(
     line: &str,
     from: &mut String,
     subject: &mut String,
     message_id: &mut String,
     cte: &mut String,
-    mode: FieldWriteMode,
 ) {
     let Some((name, value)) = split_header_field(line) else {
         return;
     };
-    let write = |slot: &mut String, v: &str| match mode {
-        FieldWriteMode::Overwrite => *slot = v.to_string(),
-        FieldWriteMode::KeepExisting => {
-            if slot.is_empty() {
-                *slot = v.to_string();
-            }
-        }
-    };
     match name.as_str() {
-        "from" => write(from, &value),
-        "subject" => write(subject, &value),
-        "message-id" => write(
-            message_id,
-            value.trim_matches(|c| c == '<' || c == '>' || c == ' '),
-        ),
-        "content-transfer-encoding" => write(cte, &value),
+        "from" => *from = value,
+        "subject" => *subject = value,
+        "message-id" => {
+            *message_id = value
+                .trim_matches(|c| c == '<' || c == '>' || c == ' ')
+                .to_string();
+        }
+        "content-transfer-encoding" => *cte = value,
         _ => {}
     }
 }

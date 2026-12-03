@@ -742,8 +742,9 @@ impl EmailChannel {
                                 Ok(responses) => {
                                     let uids = parse_search_results_static(&responses);
                                     for uid in uids {
-                                        // UID FETCH envelope
-                                        let fetch_cmd = uid_fetch_envelope_cmd(&uid);
+                                        // UID FETCH headers（BUG-20261204-015：
+                                        // 不请求 ENVELOPE——零消费纯攻击面）
+                                        let fetch_cmd = uid_fetch_headers_cmd(&uid);
                                         if let Ok(headers) = conn
                                             .send_command_multi(&fetch_cmd)
                                             .await
@@ -1323,13 +1324,20 @@ fn build_reply_subject_static(subject: &str) -> String {
     EmailChannel::build_reply_subject(subject)
 }
 
-/// UID FETCH envelope 命令（BUG-20261117-078 回归锚：UID 命令族免疫
+/// UID FETCH headers 命令（BUG-20261117-078 回归锚：UID 命令族免疫
 /// 并发 EXPUNGE 下的 MSN 重编号；助手化以便单测钉死前缀）。
 /// CONTENT-TRANSFER-ENCODING（BUG-20261127-043）：收件对称臂——体解码
 /// 需要知道 CTE，头 Fetch 不取该字段则收端无从得知正文编码形态。
-fn uid_fetch_envelope_cmd(uid: &str) -> String {
+///
+/// BUG-20261204-015：不请求 ENVELOPE——parse_email_headers 的全部槽位
+/// 来自 BODY[HEADER.FIELDS] literal，ENVELOPE 结构零消费；且 ENVELOPE
+/// 字段是攻击者可控自由文本（如 Message-ID 头值），8-bit 值被 RFC 3501
+/// 强制 literal 形态，其中末字段 literal 内容行逃逸 unfold WSP 合并吞噬
+/// 可携 `From:` 形态文本劫持头解析（详见 nemesis-mail-protocol
+/// parse_email_headers doc）。摘除请求项 = 响应恒单 literal，根除混流面。
+fn uid_fetch_headers_cmd(uid: &str) -> String {
     format!(
-        "UID FETCH {} (ENVELOPE BODY[HEADER.FIELDS (SUBJECT FROM MESSAGE-ID CONTENT-TRANSFER-ENCODING)])",
+        "UID FETCH {} (BODY[HEADER.FIELDS (SUBJECT FROM MESSAGE-ID CONTENT-TRANSFER-ENCODING)])",
         uid
     )
 }

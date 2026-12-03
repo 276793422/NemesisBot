@@ -104,8 +104,10 @@ fn test_seen_tracking() {
 
 #[test]
 fn test_parse_email_headers() {
+    // 响应线形 = uid_fetch_headers_cmd 的真实形态（BUG-20261204-015 起
+    // 不含 ENVELOPE——单 literal，头数据是唯一 literal 段）。
     let responses = vec![
-        "* 1 FETCH (ENVELOPE (...) BODY[HEADER.FIELDS (SUBJECT FROM MESSAGE-ID)] {68}".to_string(),
+        "* 1 FETCH (BODY[HEADER.FIELDS (SUBJECT FROM MESSAGE-ID)] {68}".to_string(),
         "From: Alice <alice@example.com>".to_string(),
         "Subject: Test Subject".to_string(),
         "Message-ID: <msg123@example.com>".to_string(),
@@ -115,6 +117,37 @@ fn test_parse_email_headers() {
     assert_eq!(from, "Alice <alice@example.com>");
     assert_eq!(subject, "Test Subject");
     assert_eq!(message_id, "msg123@example.com");
+}
+
+/// BUG-20261204-015 回归锁（修复前红/修复后绿）：ENVELOPE message-id 末字段
+/// literal（RFC 3501 nstring，8-bit 值强制 literal 形态）内容行逃逸 unfold
+/// WSP 合并吞噬（其后是 `)` 起头续行，非 WSP 起头），携带 `From:` 形态文本
+/// 独立成行混入头解析流——首写保留语义下它先于 BODY[HEADER.FIELDS] 真头
+/// 到达 = 劫持 From 槽 → 发送者身份伪造（chat_id/allow-list/回信地址全中）。
+/// 攻击者只控制自己邮件的 Message-ID 头值即可，无需触碰真实 From 头。
+#[test]
+fn test_parse_email_headers_envelope_field_literal_cannot_hijack_from() {
+    let responses = vec![
+        // 第 1 行：ENVELOPE 骨架 + message-id 字段 literal 声明（行尾 {N}）
+        "* 5 FETCH (UID 5 ENVELOPE (\"04 Dec 2026 10:00:00 +0800\" \"Re: hello\" ((\"Real Sender\" NIL \"real\" \"company.com\")) NIL NIL NIL NIL NIL NIL {22}".to_string(),
+        // msgid literal 内容：攻击者构造的头字段形态文本（22 字节，无内部换行）
+        "From: <spoof@evil.com>".to_string(),
+        // ENVELOPE 收括号 + BODY[HEADER.FIELDS] 声明（`)` 起头不触发 WSP 合并）
+        ") BODY[HEADER.FIELDS (SUBJECT FROM MESSAGE-ID CONTENT-TRANSFER-ENCODING)] {72}".to_string(),
+        "Subject: Test Subject".to_string(),
+        "From: Alice <alice@example.com>".to_string(),
+        "Message-ID: <msg123@example.com>".to_string(),
+        "Content-Transfer-Encoding: base64".to_string(),
+        ")".to_string(),
+    ];
+    let (from, subject, message_id, cte) = EmailChannel::parse_email_headers(&responses);
+    assert_eq!(
+        from, "Alice <alice@example.com>",
+        "ENVELOPE 字段 literal 内容不得劫持 From 槽"
+    );
+    assert_eq!(subject, "Test Subject");
+    assert_eq!(message_id, "msg123@example.com");
+    assert_eq!(cte, "base64");
 }
 
 #[test]
@@ -1363,15 +1396,17 @@ fn test_allow_from_matching_survives_identity_normalization() {
 /// EXPUNGE（其他会话清理邮箱）会重编号 MSN，批内后续 FETCH/STORE 打错
 /// 消息 = 错标已读/内容丢失。UID 稳定唯一（RFC 3501 §2.3.1.2）。
 /// 突变验证：摘掉任一 helper 的 "UID " 前缀本测必红。
+/// BUG-20261204-015：headers 命令不得含 ENVELOPE——ENVELOPE 结构零消费，
+/// 字段 literal 内容可劫持头解析（攻击面移除锚），复活必红。
 #[test]
 fn test_uid_command_family_prefixes() {
     let uid = "42";
-    let env = uid_fetch_envelope_cmd(uid);
+    let headers = uid_fetch_headers_cmd(uid);
     assert!(
-        env.starts_with("UID FETCH 42 ")
-            && env.contains("ENVELOPE")
-            && env.contains("SUBJECT FROM MESSAGE-ID"),
-        "envelope 命令必须是 UID FETCH 形态: {env}"
+        headers.starts_with("UID FETCH 42 ")
+            && headers.contains("BODY[HEADER.FIELDS (SUBJECT FROM MESSAGE-ID")
+            && !headers.contains("ENVELOPE"),
+        "headers 命令必须是 UID FETCH 形态且不含 ENVELOPE: {headers}"
     );
     let body = uid_fetch_body_cmd(uid);
     assert_eq!(body, "UID FETCH 42 (BODY[TEXT])");
