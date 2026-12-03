@@ -320,7 +320,7 @@ fn run_export(
     if !cpath.exists() {
         // No customization => signal to the bridge script to do a default build.
         anyhow::bail!(
-            "no .config at {} (run `nemesis-config` to create one)",
+            "no .config at {} (run `nemesis-build-config` to create one)",
             cpath.display()
         );
     }
@@ -343,7 +343,7 @@ fn run_export(
             // code 1 with the message on stderr — observably identical for the
             // bridge scripts, and the gate stays testable in-process.
             anyhow::bail!(
-                "export aborted: .config validation failed — fix via the TUI or inspect with `nemesis-config check`"
+                "export aborted: .config validation failed — fix via the TUI or inspect with `nemesis-build-config check`"
             );
         }
     }
