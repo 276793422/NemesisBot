@@ -4403,6 +4403,87 @@ variables: {}
         }
     }
 
+    /// 从网关日志文件解析 web **实际**绑定端口（r10-B/C 专用就绪信号）。
+    ///
+    /// B/C 把 workspace/state 敌意化，不能像 r9 主 helper 读 state.web_port；
+    /// 固定探测端口有固有 TOCTOU（[`r9_probe_free_tcp_port`] 注释自认）——
+    /// 并行 gateway 抢走探测端口时 bind_with_port_walk 把被测网关挪到邻
+    /// 端口，按探测端口寻址会把 shutdown 打在别人身上 → wait_exit 90s
+    /// 超时假红（2026-09-06 停机报告遗留项）。日志是权威信号：bind 落点
+    /// 偏离时 server 先打 drift warn，bind 成功后打
+    /// `[WebServer] Listening on <addr>`（info 级，含实际地址），JSON-lines
+    /// 落 `<home>/workspace/logs/gateway/nemesisbot.<YYYY-MM-DD>`
+    /// （ResilientRollingWriter 直写 std File，对轮询读方立即可见；敌意
+    /// 种子只占 state，日志目录不受影响）。
+    #[cfg(windows)] // Windows-form helper (Linux nightly: excluded, sweep)
+    async fn r10_wait_actual_web_port(home: &std::path::Path, what: &str) -> u16 {
+        let logs_dir = home.join("workspace").join("logs").join("gateway");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            // 各场景独占 tempdir workspace，日志目录只有被测网关一个写方。
+            // read_dir 顺序是平台实现细节（NTFS/ext4 序不同），显式排序后
+            // 扫全部 nemesisbot.* 轮转文件、取最后一条 Listening 行。
+            let mut files: Vec<std::path::PathBuf> = match std::fs::read_dir(&logs_dir) {
+                Ok(entries) => entries
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.starts_with("nemesisbot."))
+                            .unwrap_or(false)
+                    })
+                    .collect(),
+                Err(e) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{what}: 日志目录不可读且超时（dir={}，err={e}）",
+                        logs_dir.display()
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    continue;
+                }
+            };
+            files.sort();
+            let mut hit: Option<u16> = None;
+            for f in &files {
+                let Ok(txt) = std::fs::read_to_string(f) else {
+                    continue;
+                };
+                for line in txt.lines() {
+                    // JSON-lines：SseLogEvent.message 是顶层字符串字段；
+                    // 半行/恢复标记行等非 Listening JSON 直接跳过。
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                        continue;
+                    };
+                    let Some(msg) = v.get("message").and_then(|m| m.as_str()) else {
+                        continue;
+                    };
+                    let Some(addr) = msg.strip_prefix("[WebServer] Listening on ") else {
+                        continue;
+                    };
+                    if let Some(port) = addr.rsplit(':').next().and_then(|p| p.parse::<u16>().ok())
+                    {
+                        hit = Some(port);
+                    }
+                }
+            }
+            if let Some(port) = hit {
+                return port;
+            }
+            let names: Vec<String> = files
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what}: 120s 内未从日志解析到 web 实际绑定端口（dir={}，files={names:?}）",
+                logs_dir.display()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
     /// 通用轮询等待器（与 r9_live_tests 的 wait_until 同构；两文件互为独立
     /// 测试模块无法互相导入，就地复制保持各文件的统一定义自足）。
     #[cfg(windows)] // Windows-form helper (Linux nightly: excluded, sweep)
@@ -4550,7 +4631,8 @@ variables: {}
     // ---------------------------------------------------------------------
     // r10-B/C：workspace/state 敌意化两连（1095-1097 create_dir_all warn +
     // 1104-1105 write warn；顺带后续 3468 的状态更新 warn）。state 文件不可
-    // 用后就绪信号换固定端口的 TCP 连通；停机走 /api/internal POST。
+    // 用后就绪信号换「日志解析的实际端口」TCP 连通（固定探测端口有 TOCTOU，
+    // 见 r10_wait_actual_web_port 文档）；停机走 /api/internal POST。
     // ---------------------------------------------------------------------
 
     /// 场景 B：{home}/workspace/state 是一个**普通文件**——create_dir_all
@@ -4578,11 +4660,15 @@ variables: {}
         let bin = test_harness::resolve_nemesisbot_bin().expect("resolve nemesisbot bin");
         let mut proc = R9GatewayProc::spawn("gateway-r10-statefile", &bin, ws.path());
 
-        r10_wait_tcp_ready(web_port, "state-as-file boot").await;
+        // 实际端口从日志解析（TOCTOU 兜底）：探测端口可能被并行 gateway
+        // 抢走 → bind_with_port_walk 挪到邻端口，按探测值寻址会把 shutdown
+        // 打在别人身上 → wait_exit 90s 超时假红。
+        let actual_port = r10_wait_actual_web_port(&home, "state-as-file boot").await;
+        r10_wait_tcp_ready(actual_port, "state-as-file boot").await;
         // 尾巴时间：banner / 自检 / 3461 处二次 state 更新 warn 都跑完。
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
 
-        test_harness::graceful_shutdown_gateway(web_port, "r10-state-token")
+        test_harness::graceful_shutdown_gateway(actual_port, "r10-state-token")
             .await
             .expect("graceful shutdown accepted on hostile-state gateway");
         proc.wait_exit(std::time::Duration::from_secs(90)).await;
@@ -4612,10 +4698,12 @@ variables: {}
         let bin = test_harness::resolve_nemesisbot_bin().expect("resolve nemesisbot bin");
         let mut proc = R9GatewayProc::spawn("gateway-r10-statedir", &bin, ws.path());
 
-        r10_wait_tcp_ready(web_port, "gateway.json-as-dir boot").await;
+        // 实际端口从日志解析（TOCTOU 兜底，同场景 B）。
+        let actual_port = r10_wait_actual_web_port(&home, "gateway.json-as-dir boot").await;
+        r10_wait_tcp_ready(actual_port, "gateway.json-as-dir boot").await;
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
 
-        test_harness::graceful_shutdown_gateway(web_port, "r10-statedir-token")
+        test_harness::graceful_shutdown_gateway(actual_port, "r10-statedir-token")
             .await
             .expect("graceful shutdown accepted");
         proc.wait_exit(std::time::Duration::from_secs(90)).await;
