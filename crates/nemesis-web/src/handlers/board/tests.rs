@@ -1622,7 +1622,7 @@ async fn test_inbox_list_and_mark_read() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// issue.cancel 校验矩阵（无集群实例， 修订后的契约）：无派发
+/// issue.cancel 校验矩阵（无集群实例，修订后的契约）：无派发
 /// 直接终态（停车场单/依赖闸未放行单不需要集群）；有在途派发时集群缺失
 /// 在动账前拒（取消 = 下行 task_cancel，竞态守卫在集群校验之后才动账）。
 #[cfg(feature = "cluster")]
@@ -3320,7 +3320,7 @@ fn p3_ap(store: &BoardStore, name: &str, auto_plan: bool) -> nemesis_board::Auto
 #[cfg(feature = "cluster")]
 #[tokio::test]
 async fn test_fire_autopilot_auto_plan_false_unchanged() {
-    // auto_plan=false（存量默认）→ 行为与 之前一致：只建单，auto_plan=null。
+    // auto_plan=false（存量默认）→ 行为与之前一致：只建单，auto_plan=null。
     let dir = unique_dir("ap-auto-plan-false");
     let ctx = make_ctx_with_board(&dir);
     let store = ctx.state.board.as_ref().unwrap().store().clone();
@@ -3690,7 +3690,7 @@ async fn test_issue_plan_via_handler_one_shot_planning() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// 全自动流转： 项目收口触发面（eligible 矩阵 + notify 守卫）+ config
+// 全自动流转：项目收口触发面（eligible 矩阵 + notify 守卫）+ config
 // review/budget 新键回读
 
 /// eligible 夹具：项目 + 若干顶层父单（前 done_parents 个落 done）。
@@ -4454,7 +4454,7 @@ async fn periodic_sweep_notify_parks_with_notice_then_revives() {
         "整条链在等节点 → 父单 blocked 显形"
     );
 
-    // 重复 tick： 去重，不刷评论不动父单。
+    // 重复 tick：去重，不刷评论不动父单。
     let (cands, dispatched, failed) =
         super::sweep_parked_dispatches_notify(&store, &cluster, &actor, true);
     assert_eq!((cands, dispatched, failed), (1, 0, 0));
@@ -5425,7 +5425,7 @@ async fn fallback_sweep_revives_parked_issue() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// 拓扑硬闸（双端真机 根修）：远端目标 + file: 锚点 = 拒绝派发
+// 拓扑硬闸（双端真机根修）：远端目标 + file: 锚点 = 拒绝派发
 // （被测 fn 本体 cluster-gated → 测试同守卫，无 feature 编译期消失）。
 // B1.4 后可达性判定收编进 backend `supports_file_anchor`（本节点 id/名
 // 谓词，cluster_backend 测试覆盖）——本面只测「可达性入参 × 锚点形态」
@@ -5804,7 +5804,7 @@ fn test_running_dispatch_lifecycle() {
     );
 }
 
-// × 身份归一化回归：auto 派发 target 必须在 闸之前
+// × 身份归一化回归：auto 派发 target 必须在闸之前
 // 归一化为节点 id——人工指派给 peer 名（"Alex"）时，负载表（键=账本
 // worker_id，归一化后全为节点 id）按名字查不到 = 闸失效 + 账本/上报身份
 // 分裂（task.started / delivery.files 校验永假）。
@@ -6604,7 +6604,7 @@ async fn test_dispatch_rejects_unknown_target_upfront() {
     let cluster = Arc::new(nemesis_cluster::cluster::Cluster::new(
         nemesis_cluster::types::ClusterConfig::default(),
     ));
-    // 注入空 client（起 rpc client 前置检查先于 归一化拒绝
+    // 注入空 client（起 rpc client 前置检查先于归一化拒绝
     // 裸 Cluster::new 会先撞「RPC client 未就绪」，走不到本测试要钉的
     // 「未知节点」臂；归一化拒绝发生在任何 send 之前，裸 client 足够）。
     cluster.set_rpc_client(Arc::new(nemesis_cluster::rpc::client::RpcClient::new()));
@@ -7785,7 +7785,7 @@ async fn agt_audit_list_offset_action_rollback_and_retry_merge() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// 附录一： 评审重触发（review.retrigger， 机制加固）---
+// 附录一：评审重触发（review.retrigger，机制加固）---
 
 #[cfg(feature = "cluster")]
 #[tokio::test]
@@ -8456,7 +8456,7 @@ async fn agt_issue_draft_ac_returns_draft_without_persisting() {
         })
         .unwrap();
 
-    // 草稿不落库（保存决定权在用户）。 契约更新：store 建单已
+    // 草稿不落库（保存决定权在用户）。契约更新：store 建单已
     // 自动生成 AC——「不落库」的正确断言 = 起草前后 AC 逐字节不变。
     let ac_before = store.get_issue(parent.id).unwrap().acceptance_criteria;
     assert!(ac_before.is_some(), "建单自动生成 AC 已在场（新契约基线）");
@@ -8830,7 +8830,7 @@ async fn agt_dispatch_gates_matrix() {
     .unwrap_err();
     assert!(err.contains("拒绝派发") && err.contains("file:"), "{err}");
 
-    // project_id 指向已删除项目（存量幽灵行——引用完整性闸 后
+    // project_id 指向已删除项目（存量幽灵行——引用完整性闸后
     // create 不再接受，直连 SQLite 删行复刻存量形态）：两个诚实降级点，
     // 命中哪个取决于 BASELINE_PUSHER OnceLock 的装配赢家（基线测试同进程
     // 并行）——基线装配先跑 = push_dispatch_baseline 的 get_project Err
@@ -10762,7 +10762,7 @@ fn confirm_plan_writes_downgrade_comments_and_keeps_valid_professions() {
 }
 
 // ===========================================================================
-// file: 锚点拓扑约束回归锁（// 根修）。谓词矩阵在
+// file: 锚点拓扑约束回归锁（根修）。谓词矩阵在
 // nemesis-board anchor/tests.rs；此处钉三个决策面的行为：重平衡不偷拓扑受
 // 限单 / 重派失败补偿评论 / 匹配器与兜底对 file: 锚点单返回空候选。
 // ===========================================================================
@@ -10851,7 +10851,7 @@ async fn w5_rebalance_skips_file_anchor_queued_but_moves_plain() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 重派失败补偿（/ 事故面的最小重演）：排队单被 cancel 后重派因
+/// 重派失败补偿（事故面的最小重演）：排队单被 cancel 后重派因
 /// 状态闸失败（issue 已 Blocked）→ moved=0 + ⛔ 系统评论诚实留痕 + issue
 /// 无活跃派发——「无声死透」必须变成「可见停车」。
 #[cfg(feature = "cluster")]
@@ -12009,7 +12009,7 @@ async fn test_issue_depends_on_projection() {
     let ctx = make_ctx_with_board(&dir);
     let store = ctx.state.board.as_ref().unwrap().store().clone();
 
-    // 两个单： 上游、 依赖 。
+    // 两个单：上游、 依赖 。
     let a = dispatch(&ctx, "issue.create", serde_json::json!({ "title": "上游" }))
         .await
         .unwrap()
@@ -12395,7 +12395,7 @@ async fn decision_visibility_projections_via_list_and_decision() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// board.resume（停车续做正门， 主会话污染根修） ---
+// board.resume（停车续做正门，主会话污染根修） ---
 
 #[test]
 fn test_board_resume_prompt_contract() {

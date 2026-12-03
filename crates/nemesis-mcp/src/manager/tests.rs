@@ -1314,7 +1314,7 @@ fn r47_save_config_atomic_no_tmp_residue_and_round_trips() {
 // 回归锁：one-shot 探测的内层逐请求超时必须跟随外层预算
 // （+1s 让位宽限）。此前两处 one-shot（stdio / HTTP）走裸 McpClient::new()，
 // 内层硬编码 30s——调用方传 timeout>30 放宽预算被内层静默截断（外层形同
-// 虚设，报错形态是内层 -3 timeout）。 只修了
+// 虚设，报错形态是内层 -3 timeout）。只修了
 // from_server_config 注册路径，本位点同族漏配。红证（CLI 实跑）：31s 慢
 // server + --timeout 35 → 修复前 32s 失败于内层；修复后 ~31s 成功。
 // 行为级区分度需 >30s 墙钟（不可入 CI），接线咬合以纯函数断言钉死：

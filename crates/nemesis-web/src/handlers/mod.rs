@@ -349,7 +349,7 @@ pub fn register_all(router: &mut crate::ws_router::WsRouter) {
     {
         router.register(Arc::new(goals::GoalsHandler));
     }
-    // 紫微系统（.5）：ziwei.* 全量命令清单随 feature 进出。
+    // 紫微系统：ziwei.* 全量命令清单随 feature 进出。
     #[cfg(feature = "ziwei")]
     {
         router.register(Arc::new(ziwei::ZiweiHandler));

@@ -39,7 +39,7 @@ fn allowlist_explicit_denies_outside() {
 
 #[test]
 fn allowlist_empty_is_zero_authorization() {
-    // 空数组 = 零授权（与 None=不限 语义相反）
+    // 空数组 = 零授权（与 None=不限语义相反）
     let g = guard_with(Some(vec![]), 0, 0);
     assert!(g.check_tool_call("exec", 100).is_err());
 }

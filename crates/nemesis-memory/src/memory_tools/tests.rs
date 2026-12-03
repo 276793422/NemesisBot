@@ -2646,7 +2646,7 @@ async fn agt_search_output_formats_positive_and_zero_scores() {
     assert!(result.success);
     // 正分条目 → "[75%]" 后缀（score > 0.0 臂）
     assert!(result.content.contains("[75%]"), "got: {}", result.content);
-    // 零分条目 → 无百分号后缀（else 臂）； 日期戳 [YYYY-MM-DD] 在场
+    // 零分条目 → 无百分号后缀（else 臂）；日期戳 [YYYY-MM-DD] 在场
     // （created_at 恒有值 = 恒带前缀，无回落分支）。
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let expected_zero = format!("[ID: id-zero] [{today}] zero score doc");
@@ -2680,7 +2680,7 @@ async fn agt_list_graph_query_backend_error_reports_query_failed() {
 }
 
 // ============================================================
-// graph 渲染日期戳回归锁： 修复后 graph 段是
+// graph 渲染日期戳回归锁：修复后 graph 段是
 // 唯一不带日期的检索渲染面——三处（search graph 段 / graph_query /
 // graph_related）补 `[YYYY-MM-DD]` 前缀（created_at 自 INIT 就在
 // GraphTriple 上，纯渲染缺口，无历史裸数据）。三则端到端锁钉死

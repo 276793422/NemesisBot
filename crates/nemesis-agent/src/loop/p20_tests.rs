@@ -67,7 +67,7 @@ fn p20_modify(rel: &str) -> FileChange {
     }
 }
 
-/// 按 真实写入形态摆行：user 行带 checkpoint_turn 标记。
+/// 按真实写入形态摆行：user 行带 checkpoint_turn 标记。
 fn p20_append(key: &str, role: &str, content: &str, turn: Option<usize>) {
     crate::chat_log::append_chat_log_meta(
         key,
@@ -368,7 +368,7 @@ async fn r31_rewind_session_scoped_other_session_paths_block_by_default() {
     assert!(err.contains("没有可重做"), "{err}");
 
     // force 强过：a.txt 恢复到 t2 begin 树（=t1 完成态 v2）；全树恢复把
-    // b.txt 碾掉（force = 用户对波及面的显式意志，与 外部冲突同款）。
+    // b.txt 碾掉（force = 用户对波及面的显式意志，与外部冲突同款）。
     let out = al.rewind_to_message(&key_a, 0, true, None).await.unwrap();
     assert_eq!(out["blocked"], serde_json::Value::Null, "{out}");
     assert_eq!(out["forced"], true, "波及面 + force = 审计留痕: {out}");

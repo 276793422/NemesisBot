@@ -411,7 +411,7 @@ fn ocsp_check_single_all_arms() {
 }
 
 // ----- verify_bytes 集成（Revoked / strict-Unknown 拒 / soft-fail 放行）
-// 起 verify_bytes 走 v4 Authenticode 管线：夹具 = V4Harness（真三级链 +
+// verify_bytes 走 v4 Authenticode 管线：夹具 = V4Harness（真三级链 +
 // CMS + raw 载体）；CRL 由 harness 根私钥签（check_revocation 用链根证书公钥验）。
 
 #[test]

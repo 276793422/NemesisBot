@@ -157,7 +157,7 @@ async fn set_mode_rejects_unknown_value() {
     let dir = tempfile::tempdir().unwrap();
     let (al, _rx) = f1_agent_loop();
     let ctx = make_ctx(&dir, Some(Arc::new(al)));
-    // 未知值回灌错误（不静默落回默认——与 未知档位同一纪律）。
+    // 未知值回灌错误（不静默落回默认——与未知档位同一纪律）。
     let err = ChatHandler
         .handle_cmd(
             "set_mode",

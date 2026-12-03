@@ -84,7 +84,7 @@ crate::debug_redact::impl_redacted_debug!(AnthropicConfig {
 });
 
 // P3A 超时对齐：120s 曾与 openai 兼容 lane 的 600s 口径分裂
-// （超时阶梯「provider 单请求 600s」只对 http lane 成立）——双端真机 评审
+// （超时阶梯「provider 单请求 600s」只对 http lane 成立）——双端真机评审
 // LLM 连续精确 120.01s 超时的根因。全 lane 统一 600s，per-model 可经模型
 // 条目 extra `timeout_secs` 覆盖（provider_resolver → FactoryConfig 透传）。
 fn default_timeout() -> u64 {
@@ -233,7 +233,7 @@ impl AnthropicProvider {
         for msg in messages {
             match msg.role.as_str() {
                 "system" => {
-                    // 回归 防御：system 位不支持图像 Parts，raw 序列化会产出
+                    // 回归防御：system 位不支持图像 Parts，raw 序列化会产出
                     // wire 非法块。system 是内部指令位（无"用户附带"语义），
                     // 取纯文本视图即可，与 codex system 分支同语义。
                     system_parts.push(serde_json::json!({
@@ -492,7 +492,7 @@ impl AnthropicProvider {
     /// Anthropic Messages API 非流式 POST（headers 与流式路径同源：
     /// x-api-key + anthropic-version + JSON）。send 失败诚实
     /// 映射：真超时→Timeout；DNS/连接拒绝等传输错误→
-    /// Unknown + "connect error: <根因链>"（可 failover， 同族）。
+    /// Unknown + "connect error: <根因链>"（可 failover，同族）。
     async fn post_messages(
         client: &reqwest::Client,
         url: &str,
@@ -522,7 +522,7 @@ impl AnthropicProvider {
     /// 其余→stop），随 message_stop 发终态 chunk 并按 block 顺序 flush
     /// tool_calls；usage = message_start 的 input_tokens（含 cache 维度）+
     /// message_delta 的 output_tokens。EOF 无 message_stop 合成终态 chunk
-    ///（对齐 HttpProvider 语义）；流读错误 → Timeout（可 failover， 同族）；
+    ///（对齐 HttpProvider 语义）；流读错误 → Timeout（可 failover，同族）；
     /// error 事件 → Format（overloaded_error → Overloaded）。
     /// 注：本流式路径**没有** thinking 块 wire 兼容回退（adaptive-only 端点
     /// 加用户显式 effort 档仍会 400——既有行为，非杂务通道回归面；杂务全走

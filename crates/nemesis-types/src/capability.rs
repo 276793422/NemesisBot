@@ -50,7 +50,7 @@ impl ModelTier {
     /// schema-violating tool calls to tolerate before stopping the loop.
     /// Smaller models get more rope, since they stumble more often.
     ///
-    /// Big 1→2（P2C， 双端真机 根修）：并行工具调用批
+    /// Big 1→2（P2C，双端真机根修）：并行工具调用批
     /// （单次 LLM 响应多个 tool_calls）已成常态，批内每个畸形调用各 +1——
     /// budget=1 时首个坏调用即停轮，模型从未见到结构化错误回灌就终结
     /// （glm 单响应 2 个 exec 调用全错，第一发就烧光预算）。2 给
@@ -173,7 +173,7 @@ pub fn parse_size_marker(s: &str) -> Option<u32> {
 /// CLI `model add --default` 写的 `agents.defaults.llm` 也是裸名，两条路在此
 /// 汇合）。自定义别名条目（`model_name` ≠ 裸名，Dashboard 加模型表单允许）
 /// 在纯精确匹配下全族失联——per-model 键（tier / vision / context_window /
-/// compact_context_tokens / …）静默回落默认。 真浏览器 E2E 实证：
+/// compact_context_tokens / …）静默回落默认。真浏览器 E2E 实证：
 /// `context_window: 131072` 被无视、压缩观测落价目表值。bare-suffix 语义与
 /// `nemesis_data` 价目表 lookup 的第 3 级对齐；多条目同裸名按数组序先到先得
 /// （与精确匹配、价目表一致）。
@@ -303,7 +303,7 @@ pub const MAX_OUTPUT_CEILING_DEFAULT: u64 = 262_144;
 /// 翻倍阶梯封顶解析（nemesis-agent loop 翻倍阶梯的统一定义）。
 /// `agents.defaults.max_output_ceiling`，0 / 缺席 / 非法（负数、非数字）→
 /// 默认 [`MAX_OUTPUT_CEILING_DEFAULT`]（0 不表示「不限」——翻倍阶梯没有
-/// 不限形态，封顶失守 = 成本无界，惯例与 `max_tool_iterations` 0=不限 相反）。
+/// 不限形态，封顶失守 = 成本无界，惯例与 `max_tool_iterations` 0=不限相反）。
 pub fn resolve_max_output_ceiling(cfg: &serde_json::Value) -> u64 {
     cfg.get("agents")
         .and_then(|v| v.get("defaults"))
@@ -317,7 +317,7 @@ pub fn resolve_max_output_ceiling(cfg: &serde_json::Value) -> u64 {
 /// `agents.defaults.max_tokens` 均未声明时）。：旧值 8192 是
 /// 小模型时代遗产——思考型模型思考 token 计入 max_tokens + agent 大参数
 /// 工具调用必然撞顶（max-tokens-8192截断撞顶复发，
-/// 同根因 已爆发过一次并预言复发）。64K 起步，条目仍可按
+/// 同根因已爆发过一次并预言复发）。64K 起步，条目仍可按
 /// per-model `max_output_tokens` 覆盖。
 pub const DEFAULT_MAX_TOKENS: i64 = 65_536;
 
@@ -429,7 +429,7 @@ pub fn resolve_context_window(cfg: &serde_json::Value, active_alias: &str) -> Op
 /// Per-model 绝对压缩点（压缩点一等公民化）：`compact_context_tokens`
 /// 键——设了就「到点即压」（不乘窗口比例），解决「模型支持 1M 但要在 200K 压
 /// 一次」的表达缺口。镜像 [`resolve_context_window`] 的形态；`None` = 未设
-/// （调用方回落 窗口×75% 既有行为）。钳制（min(值, 真实窗口)）在组合层
+/// （调用方回落窗口×75% 既有行为）。钳制（min(值, 真实窗口)）在组合层
 /// （nemesis-agent `resolve_compact_trigger`）做——本函数只读原始键。
 pub fn resolve_compact_context_tokens(cfg: &serde_json::Value, active_alias: &str) -> Option<i64> {
     find_model_entry(cfg, active_alias)?

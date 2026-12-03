@@ -71,7 +71,7 @@ impl TaskDb {
         Ok(uuid::Uuid::new_v4().to_string())
     }
 
-    /// 以调用方指定的 id 建 run（status=pending）。 运行账本漏斗的
+    /// 以调用方指定的 id 建 run（status=pending）。运行账本漏斗的
     /// 确定性 id 入口（`board_dispatch:{task_id}` / `cron_job:{job}:{ms}` /
     /// `workflow_run:{execution_id}`）——id 先于内容确定，跨重启凭 id 直解，
     /// 不需要内存关联表。幂等：id 已在账（防御性重入/并发建账）→ 原样

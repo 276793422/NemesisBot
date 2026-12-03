@@ -80,7 +80,7 @@ pub struct AgentsConfig {
     pub mcp_lazy_supply: bool,
     /// 角色目录分档供给配套（角色目录与分档供给）：`hidden`
     /// = 从 spawn schema 与 dispatch 双闸隐藏的角色 slug（镜像
-    /// hidden_tools 的 双闸模型；通配语义不开放——角色目录是静态
+    /// hidden_tools 的双闸模型；通配语义不开放——角色目录是静态
     /// 17 项，按名精确匹配）。运行时改键下一轮生效（fresh-read）。
     #[serde(default)]
     pub roles: RolesConfig,

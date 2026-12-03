@@ -38,7 +38,7 @@ pub const UPLOADS_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 ///
 /// 校验序（任一失败即拒绝，不落盘）：
 /// 1. `X-Auth-Token`（空 token 配置 = 鉴权可选，同 `/api/internal` 约定）；
-/// 2. `?name=` 白名单扩展名（png/jpg/jpeg/webp/gif，复用 检测器真相源）；
+/// 2. `?name=` 白名单扩展名（png/jpg/jpeg/webp/gif，复用检测器真相源）；
 /// 3. ≤25MB（`MAX_IMAGE_BYTES`）；
 /// 4. magic byte 嗅探（复用 `sniff_magic`，防文本伪装.png）；落盘扩展名
 ///    按**内容**定（`ext_from_magic`，F-C ——`?name=` 只过协议门，
@@ -93,7 +93,7 @@ pub async fn handle_upload_image(
         ));
     }
 
-    // 4) magic byte（落盘前嗅探；与水合验真的 真相源同一张签名表）。
+    // 4) magic byte（落盘前嗅探；与水合验真的真相源同一张签名表）。
     // F-C（四轮盲审）：落盘扩展名按**内容**定（ext_from_magic），
     // 不信 `?name=` 的声明——JPEG 字节命名.png 会以.png 落盘，下游水合
     // 按扩展名定 media_type 时 content/type 失配。嗅探失败（非图片字节）
@@ -179,7 +179,7 @@ pub async fn handle_upload_image(
 }
 
 /// 解析 WSAPI `chat.send` media 项：`{id}` → uploads 内的文件（id 只允许
-/// 裸文件名，防路径穿越）；`{path}` → 原样引用（用户点名路径语义， 附加
+/// 裸文件名，防路径穿越）；`{path}` → 原样引用（用户点名路径语义，附加
 /// 时照常过安全管线）。返回本地路径字符串；解析失败返回 None（调用方诚实
 /// 注记）。
 ///

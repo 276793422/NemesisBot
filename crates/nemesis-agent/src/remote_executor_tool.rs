@@ -595,7 +595,7 @@ impl ExecutorChannel {
             #[cfg(windows)]
             {
                 // 盒 wrap 缺位且 gateway 选型判定「用户态
-                // ACL 档可顶」→ 降级不走裸 spawn（.1 无盒），改走 stdio +
+                // ACL 档可顶」→ 降级不走裸 spawn（无盒），改走 stdio +
                 // 用户态标记——子进程 engage 按 executor.backend 选型自装
                 // ACL 完整性围栏（恒 Partial，实验档）。未注入/false = 现状
                 // 字节不变。注意 strict 闸门在上面已跑过且仍只认 Sandboxie
@@ -1247,7 +1247,7 @@ pub struct PersistentRoute {
 ///
 /// `persistent` 有值时 execute 先询问常驻路由（身份解析成功 → 常驻
 /// 执行体；`Unavailable` → 回落本通道 per-call 链；`ToolFailed` → 原样上抛
-/// 不回落）。per-call 路径行为与 前逐字节一致（回落即兼容）。
+/// 不回落）。per-call 路径行为与前逐字节一致（回落即兼容）。
 pub struct RemoteExecutorTool {
     name: String,
     local: Box<dyn Tool>,

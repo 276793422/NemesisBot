@@ -951,7 +951,7 @@ fn test_workspace_template_gitea_manifest_is_valid_and_scoped() {
 
 // ---- 收官批：web-ui 模板 connector（浏览器兜底，playwright-mcp）----
 
-/// 示例模板（examples/connectors/， 起不随 onboard 提取）恒合法 + **默认停用**
+/// 示例模板（examples/connectors/，起不随 onboard 提取）恒合法 + **默认停用**
 /// （只声明不默认开）+ op 面对齐 C 段验收表
 /// （读 low/read 直通、写 high/write 强授权卡）+ 全 tool 绑定 playwright-mcp +
 /// 危险 op 不声明（evaluate/run_code_unsafe/file_upload 不进清单）。
@@ -1224,7 +1224,7 @@ async fn gitea_invoke(
     tool.execute(&args, &ctx()).await
 }
 
-/// 真实 Gitea 实例上的全链路验收（验收表 行 4-9）：模板 manifest →
+/// 真实 Gitea 实例上的全链路验收（验收表行 4-9）：模板 manifest →
 /// vault PAT 注入 → HTTP 真发 → 真实副作用（评论计数 +1 / state=closed）→
 /// 未声明 op 越界诚实拒 → 凭据轮换立即生效（坏 token 401 / 好 token 恢复）
 /// → 全 workspace 字节级泄露扫描零命中（凭据铁律：vault 密文、回执 digest）。
@@ -1468,7 +1468,7 @@ async fn gitea_real_chain_e2e_inner() {
 
 /// 分类矩阵：⛔ 家族 = 安全层已裁决（透传不双写）；错误形态文本
 /// （Error:/Tool error:/Exit code:/Plan mode）= dispatch 未代写凭条 →
-/// error 回执；其余 = 成功。 超时特判（二轮复查）：错误形态
+/// error 回执；其余 = 成功。超时特判（二轮复查）：错误形态
 /// 且含 "timed out" 且非 `Exit code:` 前缀 = 结果未知（UnknownOutcome，
 /// 保留账目不回吐）——`Exit code:` 是进程跑完的确定性失败，即便输出里
 /// 恰好含 "timed out" 字样（测试二进制超时输出混入）也保持 Failed。
@@ -2025,7 +2025,7 @@ async fn test_remote_invoke_worker_error_text_prefix_stripped() {
     assert!(receipts[0].budget_consumed.is_none(), "error 不记额度");
 }
 
-/// 回执 envelope 缺 outcome = 结果未知（决策表第四臂， 回检
+/// 回执 envelope 缺 outcome = 结果未知（决策表第四臂，回检
 /// 补口）：请求可能已送达并在 B 端执行——不得按 "error" 兜底走 release
 /// 回吐预算（语义旁路）。落 "unknown" 镜像凭条 + 预算占用保留。
 #[tokio::test]
@@ -3662,7 +3662,7 @@ fn test_utf8_tail_char_boundary() {
 
 // ----：desktop-ui 模板 connector（桌面只读面，window-mcp）----
 
-/// 示例模板（examples/connectors/， 起不随 onboard 提取）恒合法 + **默认停用** +
+/// 示例模板（examples/connectors/，起不随 onboard 提取）恒合法 + **默认停用** +
 /// 只读三 op 全 low/read 无强授权卡 +
 /// 全 tool 绑定 window-mcp + 交互写入/落盘截图不声明（web-ui 同款防线）。
 #[test]
@@ -3972,7 +3972,7 @@ async fn test_find_matches_mirror_description_tokens() {
 }
 
 /// ×镜像（边界补强）：被 `agents.hidden_tools` 隐藏的原生
-/// 工具不进镜像面。 在 dispatch 端是绝对闸（任何出处都拒，绑定回灌
+/// 工具不进镜像面。在 dispatch 端是绝对闸（任何出处都拒，绑定回灌
 /// 也不例外），镜像若照列就是「find 可列、invoke 必死」的死链家族——
 /// 枚举面（mirrors_of/mirror_pairs_of）与调用面（resolve_mirror_op）经
 /// `AgentLoop::tool_matches_hidden_config` 与 dispatch 闸同源过滤。

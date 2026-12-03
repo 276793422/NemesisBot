@@ -30,7 +30,7 @@ const META_QUARANTINE: &str = "quarantine";
 
 pub struct MemoryHandler;
 
-/// team_memory 命令的 store 取用（.5：team_memory 表在 master board.db，
+/// team_memory 命令的 store 取用（team_memory 表在 master board.db，
 /// 由 gateway 装配注入；board 服务缺席时诚实报错）。board 关 = 随 nemesis-board
 /// 整体退出编译，team.* 四臂走未编译诚实分支。
 #[cfg(feature = "board")]

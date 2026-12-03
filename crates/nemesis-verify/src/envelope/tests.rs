@@ -1,5 +1,5 @@
 //! Envelope 单测：v4 CMS SignedData+ v4 locator footer+ ELF/raw
-//! 载体。（v3 字节结构测试段随 v3 代码块 整体删除——v3 形态的
+//! 载体。（v3 字节结构测试段随 v3 代码块整体删除——v3 形态的
 //! 破坏性钉死改由 verify/view tests 的 footer 字节字面量用例承担。）
 
 use super::*;
@@ -32,7 +32,7 @@ fn cms_test_build() -> (Vec<u8>, crate::keygen::KeyHierarchy) {
 }
 
 /// 解析 ContentInfo → SignedData（content 是 [0] EXPLICIT 剥壳后的 ANY——
-/// to_der() 重组完整 TLV 才能喂 from_der， 坑位 5e）。
+/// to_der() 重组完整 TLV 才能喂 from_der，坑位 5e）。
 fn cms_parse(der: &[u8]) -> SignedData {
     let ci = ContentInfo::from_der(der).expect("ContentInfo parse");
     assert_eq!(
@@ -100,7 +100,7 @@ fn signed_data_roundtrip_authenticode_form() {
         );
     }
 
-    // messageDigest 语义 = SHA256(eContent 内容体无头)（osslsigncode 同口径， 实测命中）
+    // messageDigest 语义 = SHA256(eContent 内容体无头)（osslsigncode 同口径，实测命中）
     let md = attrs
         .iter()
         .find(|a| a.oid == OID_ATTR_MESSAGE_DIGEST)
@@ -236,7 +236,7 @@ fn compare_with_osslsigncode_artifact() {
         "MS form: SEQUENCE direct"
     );
     // osslsig.der = 主样本形态：osslsigncode 全链签名（leaf+issuing+root，
-    // spike README 行「全链签名」； 缺根对照是另做的 test-signed.exe）
+    // spike README 行「全链签名」；缺根对照是另做的 test-signed.exe）
     assert_eq!(
         sd.certificates.as_ref().map(|c| c.0.as_slice().len()),
         Some(3usize),
@@ -458,7 +458,7 @@ fn v4_footer_roundtrip_fields() {
 
 #[test]
 fn v4_parse_rejects_v3_magic() {
-    // v3 footer（magic NMBSIG\x03\x00）不是 v4 footer（v3 构造器已随 删除，
+    // v3 footer（magic NMBSIG\x03\x00）不是 v4 footer（v3 构造器已随删除，
     // 钉死用字节内联）
     let mut f = [0u8; 64];
     f[0..8].copy_from_slice(b"NMBSIG\x03\x00");

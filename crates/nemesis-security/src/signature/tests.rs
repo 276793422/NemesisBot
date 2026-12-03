@@ -211,7 +211,7 @@ fn test_revoke_key_by_public_key_not_found() {
 /// 验签侧（`from_str_radix`）大小写不敏感而查库侧原样精确匹配的不对称，
 /// 让：①大写形态 trust 的密钥永远匹配不上小写形态的 sig 公钥（Verified
 /// 徽标永不命中）；②库内小写吊销条目可被 sig 内 public_key 大写改写绕过
-/// （Revoked→拒收 变 Community→收录，改写不动签名、验签照过）；
+/// （Revoked→拒收变 Community→收录，改写不动签名、验签照过）；
 /// ③trust-revoke 按大写形态查钥假阴性。canonical 归一后三面同堵。
 #[test]
 fn test_trust_store_hex64_case_insensitive_lookup() {

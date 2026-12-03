@@ -2200,8 +2200,8 @@ impl LogsHandler {
         // Locate the recorded request envelope.
         // v3 批次 3（B6）读侧跟进（与 logs.requests 同根的失明修复）：树内
         // 会话的报文住在会话 `llm/`（meta 锚解析），安全网落
-        // `request_logs/_no_session/` 二级。自动匹配按 会话 llm/ →
-        // request_logs 一级 → _no_session 二级 顺序扫描（v3 前单臂只扫
+        // `request_logs/_no_session/` 二级。自动匹配按会话 llm/ →
+        // request_logs 一级 → _no_session 二级顺序扫描（v3 前单臂只扫
         // 一级 = 定形入树会话的重放定位失明）。显式 request_id 照旧
         // （parse 闸 + 裸名 join 一级——参数语义 = request_logs 家族目录 id，
         // 带路径段的 id 被 parse 闸诚实拒绝）。

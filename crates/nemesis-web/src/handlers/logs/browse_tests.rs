@@ -317,7 +317,7 @@ async fn cluster_task_detail_perspective_with_real_local_node() {
 
 // session_detail / session_list
 
-// 唯一消费者是下方 memory 门控的 测试——无 memory 构建里一并门控，
+// 唯一消费者是下方 memory 门控的测试——无 memory 构建里一并门控，
 // 否则 lib test 出现 never used 警告。
 #[cfg(feature = "memory")]
 fn make_session_log(ws: &std::path::Path, id: &str, lines: &[(&str, &str)]) {
@@ -512,7 +512,7 @@ async fn security_list_empty_when_dir_missing() {
 
 // session_detail / request_detail 路径消毒闸
 
-/// 客户端 `session` 串直进 join 的容器逃逸（同 fs.rs tree_in 的 类）：
+/// 客户端 `session` 串直进 join 的容器逃逸（同 fs.rs tree_in 的类）：
 /// `..` 穿越与绝对路径顶替都必须读不到 session_logs 之外的文件；合法
 /// stem 行为不变（消毒对白名单内输入逐字节恒等）。
 #[tokio::test]

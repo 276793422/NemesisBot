@@ -3,7 +3,7 @@
 //! （devtool-upgrade）新增的 `` !`cmd` `` 注入与技能回落，
 //! 与五差距补齐（2026-09-28）新增的内置深度模板层（四段解析链第 3 段）。
 //! 命令表写进临时目录的 `config.commands.json`，经 `set_commands_path` 走
-//! 与生产一致的加载路径。 起 rewrite 是 async（模板注入要跑命令）。
+//! 与生产一致的加载路径。rewrite 是 async（模板注入要跑命令）。
 
 use super::*;
 use crate::types::AgentConfig;

@@ -72,13 +72,13 @@ pub enum FailoverError {
     // Display 结构是**契约**：头行（首个 \n 之前）以 "stream interrupted from
     // provider " 开头 = 下游（llm_error_class 入口短路 / recovery 词表短路）
     // 的前缀锚判据，尾段携带 partial 全文（agent loop 侧 LlmProvider trait
-    // 不见 providers 类型，Display 文本是唯一跨层通道——设计文档 关键
+    // 不见 providers 类型，Display 文本是唯一跨层通道——设计文档关键
     // 约束）。头行只含 reason 不含 partial——分类器对整段文本 contains 匹配
     // 会被模型生成的任意内容污染（对抗用例），前缀锚 + 头行根因隔离
     // 是分类诚实性的前提。
     // 头行追加 `has_partial_tool_calls` 标记
     //（「工具调用已截断」字样只出现在头行）——半截 tool_calls 不可当纯文本
-    // 续用的判定面经 Display 跨层（仅携带字段未消费， 拼接续写消费）。
+    // 续用的判定面经 Display 跨层（仅携带字段未消费，拼接续写消费）。
     #[error("stream interrupted from provider {provider}/{model}: {reason}（已接收 {} 字符{}，中断前部分文本随错误通知保留）\n\n{STREAM_PARTIAL_SEPARATOR}{partial_content}", .partial_content.chars().count(), if *.has_partial_tool_calls { STREAM_TOOL_CALLS_TRUNCATED_MARK } else { "" })]
     StreamInterrupted {
         provider: String,
@@ -126,7 +126,7 @@ impl FailoverError {
             // "stream interrupted" 一词之差（was），礼貌报错的应用层事件
             // 反而比粗暴断连处置更差（终局中断 vs 瞬态自愈）。
             // 其余 Unknown（400/404 等应用层错误、Format/ContextOverflow
-            // 终态）维持不可重试——500 过载族自 起由 `from_status` 直接归
+            // 终态）维持不可重试——500 过载族由 `from_status` 直接归
             // Overloaded，不再落 Unknown。
             FailoverError::Unknown { message, .. } => {
                 message.starts_with("connect error")

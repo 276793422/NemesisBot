@@ -591,7 +591,7 @@ fn test_convert_config_skeleton_matches_factory_defaults() {
     // - mcp：模板显式 true；骨架缺段时消费方 unwrap_or(false) 会给迁移
     //   装机静默关掉 MCP 子系统。
     // - BUG-20261125-045 扩项：max_tool_iterations。016 修复时该键出厂值
-    //   仍是 100（2026-11-23 拍板改 0=不限 发生在 016 之后），拍板只改了
+    //   仍是 100（2026-11-23 拍板改 0=不限发生在 016 之后），拍板只改了
     //   nemesis-config serde default + 模板，骨架漏同步——本断言把
     //   「骨架 == capability 单一真相源常量」钉死，未来再拍板改缺省时
     //   骨架自动跟随（常量只有一处），不再需要手工三处同步。

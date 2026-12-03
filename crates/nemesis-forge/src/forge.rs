@@ -237,10 +237,10 @@ impl Forge {
         let reflect_interval = self.config.reflection.interval_secs;
         let cleanup_interval = self.config.storage.cleanup_interval_secs;
 
-        // 0=关 惯例（缺陷 22）：reflector/cleanup 循环对
+        // 0=关惯例（缺陷 22）：reflector/cleanup 循环对
         // interval=0 不 spawn——旧实现 `elapsed >= 0` 恒真，反思（use_llm
         // =true 时含 LLM 调用）与清理每秒各跑一轮，成本与磁盘 churn 失控；
-        // 本仓 0=关 惯例（board.budget/sweep 等同款）下用户设 0 的意图是
+        // 本仓0=关惯例（board.budget/sweep 等同款）下用户设 0 的意图是
         // 关闭循环，旧行为恰好相反。
         if reflect_interval == 0 {
             tracing::warn!("[Forge] reflection.interval_secs = 0，反思循环已关闭（0=关）");
@@ -329,7 +329,7 @@ impl Forge {
             return;
         };
 
-        // Step 1: Learning cycle first（语义反思接入 时序修正）：
+        // Step 1: Learning cycle first（语义反思接入时序修正）：
         // 先跑学习闭环（模式检出 + 技能生成），本轮 LearningCycle 产出后
         // 再做语义反思——报告首次携带**本轮**闭环状态（旧序传 None，语义
         // 分析看到的永远是上一轮的闭环，时序错位）。

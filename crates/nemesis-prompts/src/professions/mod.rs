@@ -28,5 +28,5 @@ mod tests;
 /// 汇报契约 + 工作区纪律）。受 `worker_discipline` 开关控制（缺省 on）。
 pub const CLUSTER_WORKER_CONTRACT: &str = include_str!("cluster_worker.md");
 
-/// planner 拆解方法论段（拼进 planner 系统提示词， 流水线模式）。
+/// planner 拆解方法论段（拼进 planner 系统提示词，流水线模式）。
 pub const PLANNER_METHOD: &str = include_str!("planner_method.md");

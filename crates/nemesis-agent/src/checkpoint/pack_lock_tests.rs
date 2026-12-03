@@ -113,7 +113,7 @@ fn probe_locked(stage: &str, files: &[PathBuf]) -> Vec<String> {
 #[cfg(windows)]
 fn shadow_store_must_not_hold_target_pack_files() {
     let (guard, root) = packed_target_project();
-    // 影子库落临时目录（模拟 的 logs/project_checkpoints 形态：影子在
+    // 影子库落临时目录（模拟的 logs/project_checkpoints 形态：影子在
     // 项目外，root 仅作.git 探测锚）。
     let shadow = guard.path().join("shadow.git");
 

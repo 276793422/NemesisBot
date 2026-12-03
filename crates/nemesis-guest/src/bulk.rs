@@ -2,7 +2,7 @@
 //!
 //! **这些不是 agent 工具**：gateway 同步引擎（`nemesisbot/src/vm_sync.rs`）
 //! 经 `VmSupervisor::internal_call` 专用通道调用——宿主侧 `VM_GUEST_TOOLS`
-//! 子集闸不认识它们，agent 工具面永不暴露（vm_sync 的地基，见 实施计划
+//! 子集闸不认识它们，agent 工具面永不暴露（vm_sync 的地基，见实施计划
 //! bulk_write 收分块 tar 流整树落 /workspace、bulk_read 按清单打包
 //! 回传、hash_tree 返回全树/子树 {相对路径→sha256}）。
 //!

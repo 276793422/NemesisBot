@@ -1166,7 +1166,7 @@ async fn test_s11b_run_set_concurrent_mode_reject_then_queue() {
     assert_eq!(cfg["agents"]["defaults"]["queue_size"], 8);
 }
 
-// (devtool-upgrade): steer 在运行时自 起就支持（loop.rs 三个
+// (devtool-upgrade): steer 在运行时自起就支持（loop.rs 三个
 // 模式都解析），CLI 闸门此前漏了它——写盘行为与 queue 同型（含 queue_size）。
 #[tokio::test]
 async fn test_s11b_run_set_concurrent_mode_steer() {
@@ -1613,7 +1613,7 @@ mod wave_b {
 // ~agent.rs:504-653）+ `agent set llm` 未命中时的裸 stdin y/N 确认
 // （~agent.rs:670-689）。全部经真实 exe 子进程 + 管道 stdin 脚本驱动。
 //
-// 豁免清账：上方 头注与 wave_b 尾注曾把「rustyline REPL」「Set-Llm
+// 豁免清账：上方头注与 wave_b 尾注曾把「rustyline REPL」「Set-Llm
 // stdin 确认」列为不可测（当时按 tty 阻塞推断）。本批用
 // test_harness::TestWorkspace:run_cli_with_stdin（整段脚本写入管道后关闭
 // = 子进程顺序消费脚本、末尾见 EOF）推翻该豁免：rustyline 15 对非 tty
@@ -2020,7 +2020,7 @@ mod r10 {
 
         // build_agent_loop 需要一个带 key 的模型条目才能创建 provider
         // （onboard default 的 model_list 为空，默认引用 zhipu/glm-4.7-flash
-        // 会因无 API key 失败）。REPL 本测只走 空行 / /history / quit，
+        // 会因无 API key 失败）。REPL 本测只走空行 / /history / quit，
         // 从不真正调 LLM，所以用死地址假模型即可。model id 刻意避开
         // infer_provider_from_model 的关键词族（同 r9 的 PROVIDER_MODEL）。
         let add = ws

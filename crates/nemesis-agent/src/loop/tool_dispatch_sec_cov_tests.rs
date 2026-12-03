@@ -557,7 +557,7 @@ async fn guardian_failure_policy_deny_denies() {
 }
 
 /// judge Err + failure_policy=未知非空值 → 从严按 deny 处理（other 臂，
-/// 复核 的 fail-closed 加固语义）。
+/// 复核的 fail-closed 加固语义）。
 #[cfg(feature = "security")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn guardian_failure_policy_unknown_value_treated_as_deny() {

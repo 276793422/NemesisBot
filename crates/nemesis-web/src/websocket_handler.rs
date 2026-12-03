@@ -63,7 +63,7 @@ pub struct IncomingMessage {
     pub metadata: HashMap<String, String>,
     pub voice_playback: Option<bool>,
     /// （多模态）：随消息的图片引用（`chat.send` data.media 解析产物）。
-    /// 空 = 纯文本（老前端零影响）；进 统一附加（安全闸 → 历史引用）。
+    /// 空 = 纯文本（老前端零影响）；进统一附加（安全闸 → 历史引用）。
     pub media: Vec<nemesis_types::channel::MediaAttachment>,
 }
 

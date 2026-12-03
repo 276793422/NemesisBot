@@ -349,7 +349,7 @@ async fn chain_verify_valid_and_tampered() {
     assert_eq!(r["first_broken_index"], 1);
     assert_eq!(r["broken_count"], 1);
 
-    // 3) 无链文件 → 空 也 valid
+    // 3) 无链文件 → 空也 valid
     let dir3 = tempfile::tempdir().unwrap();
     let ctx3 = make_ctx(&dir3);
     let r = LogsHandler

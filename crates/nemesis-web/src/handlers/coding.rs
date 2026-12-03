@@ -5,7 +5,7 @@
 //! `config.set_field` WSAPI (dot-path into config.json via ConfigStore) —
 //! this handler only adds what config files cannot express: runtime PATH
 //! probing of the five LSP language servers (§九.6 状态显示原则：能力状态
-//! 必须问后端，禁止前端硬编码)，以及 的 `lsp_install` 一键安装（唯一
+//! 必须问后端，禁止前端硬编码)，以及的 `lsp_install` 一键安装（唯一
 //! 带副作用的命令：经 agent loop 的 exec dispatch 走安全 8 层 + 审批卡，
 //! 不在本 handler 内裸 spawn）。
 //!
@@ -91,7 +91,7 @@ impl CodingHandler {
     /// （devtool-upgrade）：一键安装缺失的语言服务器。
     ///
     /// 执行走 **AgentLoop 的 exec dispatch**（`handle_tool_call`）——estop /
-    /// hidden / Plan 闸 / 安全 8 层 / guardian / 审批卡/ executor 隔离
+    /// hidden / Plan 闸 / 安全 8 层 / guardian / 审批卡/executor 隔离
     /// 全链路，与模型调用 exec 完全同权同责；审批弹卡复用 dashboard 审批卡
     /// （process_exec 是 CRITICAL → RequireApproval → WebApprovalManager）。
     /// 交互命令（sudo 等）诚实拒绝只给复制。Agent 未运行时诚实报错。

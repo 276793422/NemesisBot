@@ -1,6 +1,6 @@
 // (devtool-upgrade)：plan/build 双模式测试。
 //
-// 覆盖面（对应实施计划 验收）：
+// 覆盖面（对应实施计划验收）：
 // ① AgentMode 解析/序列化（parse 大小写宽容 / 未知 None / 默认 Build）；
 // ② 供给闸——Build 全量；Plan 只读白名单 ∪ mcp_* ∪ spawn；
 // ③ tier × mode 正交——Mini ∩ Plan 双过滤同时生效（交集语义）；
@@ -413,7 +413,7 @@ fn plan_products_root_overrides_plans_dir_for_project_sessions() {
         ),
         "sess",
     ));
-    // 项目目录 plans/ 绝对路径 → 拒（旧放行点被 收紧）。
+    // 项目目录 plans/ 绝对路径 → 拒（旧放行点被收紧）。
     assert!(!al.plan_mode_write_allowed(
         "write_file",
         &format!(

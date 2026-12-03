@@ -3850,7 +3850,7 @@ async fn test_execute_build_mcp_security_scan_blocks_promotion() {
 }
 
 /// 回归钉：forge_update 的 workspace/skills 副本目录段
-/// 必须 slug——registry 历史污染名（`../poison`， 的 resolve_artifact_path
+/// 必须 slug——registry 历史污染名（`../poison`；resolve_artifact_path
 /// 只护了 forge/ 主副本）此前会把副本写到 `skills/../poison-forge` =
 /// workspace 根，越出 skills/ 边界。
 #[tokio::test]

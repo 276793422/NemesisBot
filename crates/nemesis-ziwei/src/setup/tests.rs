@@ -1,4 +1,4 @@
-//! setup 单测（.2-.7 文件面）。
+//! setup 单测（文件面）。
 //!
 //! 纯文件步骤（annotate/define_struct/define_tool/commit/abort/status）
 //! 跨平台直测；select_target/snapshot/diff 依赖真实进程 + payload 管道，

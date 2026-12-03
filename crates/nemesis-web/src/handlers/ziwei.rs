@@ -100,7 +100,7 @@ impl ZiweiHandler {
             .ok_or_else(|| "workspace 未知（gateway 未装配）".to_string())
     }
 
-    /// data 里可选 `struct_addrs: {"Name": <u64>}`（显式注入； 起锚解析）。
+    /// data 里可选 `struct_addrs: {"Name": <u64>}`（显式注入；起锚解析）。
     fn struct_addrs(data: Option<&serde_json::Value>) -> std::collections::HashMap<String, u64> {
         let mut out = std::collections::HashMap::new();
         if let Some(map) = data
@@ -317,7 +317,7 @@ impl ModuleHandler for ZiweiHandler {
                 Ok(Some(serde_json::json!({ "detached": id, "message": msg })))
             }
             "invoke" => {
-                // poll_report 一次性快照； 起 call_fn / hook_capture
+                // poll_report 一次性快照；起 call_fn / hook_capture
                 // 同口 invoke（统一实现在 nemesis_ziwei::runtime——与 agent
                 // 子工具桥同源，两入口语义恒一致）。
                 let obj = data.as_ref().ok_or("缺 data")?;

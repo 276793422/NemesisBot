@@ -922,7 +922,7 @@ fn test_request_body_image_parts_openai_format() {
 
 #[test]
 fn test_request_body_same_image_two_rounds_byte_identical() {
-    // prompt cache 契约（真相源 前提①②）：同一图片多轮序列化字节一致
+    // prompt cache 契约（真相源前提①②）：同一图片多轮序列化字节一致
     let config = OpenAICompatConfig {
         name: "test".to_string(),
         base_url: "https://api.openai.com/v1".to_string(),

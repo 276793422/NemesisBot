@@ -300,7 +300,7 @@ impl ContinuationStore {
         self.ensure_dir()?;
         let path = self.snapshot_path(&snapshot.task_id);
         let json = serde_json::to_string_pretty(snapshot).map_err(std::io::Error::other)?;
-        // （对齐）：改原子写。此前裸 std::fs:write 直写
+        // （对齐）：改原子写。此前裸 std::fs::write 直写
         // 目标——崩溃/断电落在写中 → 半截 JSON 快照，重启后 load 解析失败
         // 被 warn 跳过，该任务续行与 pending 重建静默丢失。同目录的
         // nemesis-cluster 侧 twin store（「快照损坏会导致续行失败，
@@ -1631,7 +1631,7 @@ pub async fn handle_cluster_continuation<T: ToolLookup>(
     session_store: Option<&SessionStore>,
     vision_supported: bool,
     // 集群续行归属：实际干活的 worker 节点名（回调 metadata
-    // source_node， 恢复发布同款）。缺席 = 旧快照/非集群路径，出站不带。
+    // source_node，恢复发布同款）。缺席 = 旧快照/非集群路径，出站不带。
     source_node: Option<&str>,
     // BUG-20261106-041：全局急停句柄。续行路径（集群 + 后台子代理同构）
     // 在 gate_inbound 被 continuation 前缀拦截、不进主循环 turn-top estop
@@ -1768,7 +1768,7 @@ pub async fn handle_cluster_continuation<T: ToolLookup>(
     // 本 tool_call 在历史里还没有结果）。若这里再 push 真实结果，请求里就
     // 出现同 tool_call_id 的**两条** tool 消息，严格 provider（DeepSeek 等
     // OpenAI 兼容实现）直接 400 拒绝（门 3 实机抓到的 wire 证据）。
-    // 正解是**替换**占位：集群 __ASYNC__ 与 后台两条存档路径同修，
+    // 正解是**替换**占位：集群 __ASYNC__ 与后台两条存档路径同修，
     // 已落盘的旧快照（含占位）同样受益。
     let mut messages = merge_real_tool_result(
         cont_data.messages.clone(),

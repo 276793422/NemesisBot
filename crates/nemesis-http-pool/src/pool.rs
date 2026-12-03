@@ -225,7 +225,7 @@ impl ConnectionPool {
     /// 下载实现的统一定义：`max_bytes` 双闸（Content-Length 预检 +
     /// 流式硬上限）+ 全量缓冲后落盘。**落盘是裸 `std::fs::write` 非原子**
     /// ——原子性由调用方负责（board 资产面走 `.part` 临时名 + finalize
-    /// 改名； 修正：旧注释宣称「原子落盘」与实现不符）。重定向行为
+    /// 改名；修正：旧注释宣称「原子落盘」与实现不符）。重定向行为
     /// 由传入的 client 决定（两个公开入口的唯一差异点）。
     ///
     /// `pub`（R829）：board 资产拉取面自建 DNS 钉死 client（SSRF 防

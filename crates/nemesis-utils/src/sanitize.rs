@@ -131,7 +131,7 @@ pub fn sanitize_agent_id(agent_id: &str) -> String {
 /// 段级检查（[`validate_model_id_segments`]）两档都跑。
 ///
 /// 段级规则（与既有的 untrusted-identifier 家族纪律对齐）：
-/// - 每段不得为空、`.` 或 `..`（路径穿越形态； 实机实测 CLI
+/// - 每段不得为空、`.` 或 `..`（路径穿越形态；实机实测 CLI
 ///   `model add --model../../etc/passwd` 曾被 `contains('/')` 弱校验放行
 ///   落盘、WSAPI 则完全裸奔——出口有 `sanitize_path_segment` 白名单兜底，
 ///   但入口分层拒绝穿越形态与家族先例一致，如 skills installer 拒 `..`）；
@@ -263,7 +263,7 @@ fn is_hash_suffix_form(out: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
 }
 
-/// LIKE 通配符转义（/BUG-163 口径，用户搜索词统一入口，配 SQL
+/// LIKE 通配符转义（BUG-163 口径，用户搜索词统一入口，配 SQL
 /// `ESCAPE '\'` 子句使用）：`\` → `\\`、`%` → `\%`、`_` → `\_`——不转义时
 /// `%`/`_` 按 LIKE 通配符解释（字面搜索错配；`\` 必须先转义防二次解义）。
 /// 统一定义：nemesis-board issue/audit 搜索与本 crate usage_store

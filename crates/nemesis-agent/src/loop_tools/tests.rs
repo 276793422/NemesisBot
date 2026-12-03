@@ -5795,7 +5795,7 @@ async fn git_tool_commit_hook_does_not_see_sensitive_env() {
         let _ = git(&["config", k, v]);
     }
     // pre-commit 钩子（cwd = 工作树根）：把可见环境写进探针文件。仓库
-    // 内容模型可控 → 钩子是 git 链路上的任意代码执行点，必须同受 闸。
+    // 内容模型可控 → 钩子是 git 链路上的任意代码执行点，必须同受闸。
     let hook = tmp.path().join(".git").join("hooks").join("pre-commit");
     std::fs::write(
         &hook,

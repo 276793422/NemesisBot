@@ -953,7 +953,7 @@ fn answer_confirm_gate_semantics() {
     let inst = inst_with_steps("tpl", &[("deliver", KIND_PUBLISH, "manual", "")]);
     flows.save(&inst).unwrap();
 
-    // 无 gate 步骤 / 非 Pending / 已完成 / 停车 都诚实报错。
+    // 无 gate 步骤 / 非 Pending / 已完成 / 停车都诚实报错。
     let mut nogate = inst_with_steps("tpl", &[("s", KIND_LAND, "", "")]);
     nogate.instance = "NG".to_string();
     flows.save(&nogate).unwrap();
@@ -2398,7 +2398,7 @@ fn eval_filter_json_path_and_literal() {
 }
 
 // ---------------------------------------------------------------------------
-// plugin 步骤（guest step， 批）：出参四态解析 + 入参投影 +
+// plugin 步骤（guest step，批）：出参四态解析 + 入参投影 +
 // 模板校验 plugin 引用面（自由函数级）。投递链路真组件 e2e 归
 // nemesis-plugins-wasm 的 stepdemo 夹具（tests/e2e_guest.rs）；estop 冻结
 // 由 flow tick loop 天然继承（无新闸），不另设用例。

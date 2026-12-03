@@ -590,7 +590,7 @@ impl SkillManageTool {
             let _ = (operation, target, reason);
             // 尾表达式形式（非 `return Ok`）：not(security) 单臂编译时
             // 本块即函数尾，clippy::needless_return 会判 return 多余
-            // （minimal-feature 形态 远端 clippy）。
+            // （minimal-feature 形态远端 clippy）。
             Ok(())
         }
         #[cfg(feature = "security")]

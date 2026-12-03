@@ -728,7 +728,7 @@ fn set_default_reorders_and_preserves_extras() {
     assert_eq!(list[1]["custom_note"], "keep-me");
 }
 
-/// 集群专业职能框架 守卫②：images-openai 条目不能被设为默认对话模型
+/// 集群专业职能框架守卫②：images-openai 条目不能被设为默认对话模型
 /// 写盘前 loud 拒绝，config 保持原状（不产生半状态）。
 #[test]
 fn set_default_rejects_image_protocol_entry() {
@@ -1074,7 +1074,7 @@ fn catalog_entries_without_key_are_skipped() {
 // key_source 来源徽标 —— list 必须带 key_source（kind + ref），
 // 四种来源各就位，且响应中不泄露明文 key。
 
-/// env:/yaml:/inline/空 四种 api_key 形态 → classify_key_source 映射正确，
+/// env:/yaml:/inline/空四种 api_key 形态 → classify_key_source 映射正确，
 /// ref 只携带引用名（VAR 名 / alias），绝不携带明文。
 #[test]
 fn list_key_source_covers_all_four_kinds() {

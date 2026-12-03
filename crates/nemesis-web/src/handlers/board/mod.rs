@@ -584,7 +584,7 @@ impl ModuleHandler for BoardHandler {
                     None => (None, None),
                 };
                 let issue = store.assign_issue(id, assignee, assignee_id, &actor)?;
-                // 自动派发接口（.5 预留，默认关；board.auto_dispatch=true
+                // 自动派发接口（预留，默认关；board.auto_dispatch=true
                 // 且指派给 worker 时触发）。触发后重取 issue，响应反映派发
                 // 推进的 in_progress 态。
                 // ④-f 编排无条件在，只差 backend：cluster 形态用注册表+兜底，
@@ -1266,7 +1266,7 @@ impl ModuleHandler for BoardHandler {
                     );
                 }
                 if auto_start {
-                    // F-：自动开工链终点是拆解发车（plan 链 波），
+                    // F-：自动开工链终点是拆解发车（plan 链波），
                     // 急停中拒绝整段。项目照建已是事实——响应体照常返回，
                     // auto_start 字段注明拒绝（与非 cluster 降级路径同形），
                     // 不用 `?` 把已建项目信息吞成裸 Err。
@@ -1414,7 +1414,7 @@ impl ModuleHandler for BoardHandler {
                 ))
             }
             // 附件下载：读文件回 base64（MVP 经 WS 传小文件；大文件
-            // 走 HTTP 静态路由留 评估）。
+            // 走 HTTP 静态路由留评估）。
             "attachment.get" => {
                 let data = data.ok_or("missing data")?;
                 let id = data
@@ -1889,7 +1889,7 @@ fn board_config_set(
 ) -> Result<Option<serde_json::Value>, String> {
     let home = ctx.home.as_deref().ok_or("home 未解析")?;
     // 锁在 update_config 内——typed 改字段 → round-trip 验证 → 落盘全程
-    // 串行（live 缓存优先视图由共享入口承担， 闭包事务收口）。
+    // 串行（live 缓存优先视图由共享入口承担，闭包事务收口）。
     super::config::update_config(home, |config| {
         let board = config.board.get_or_insert_with(Default::default);
 

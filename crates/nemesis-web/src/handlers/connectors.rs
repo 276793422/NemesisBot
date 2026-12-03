@@ -9,7 +9,7 @@
 //! 账本单点不双写，读皆直读存储）。
 //!
 //! 执行纪律：常规执行入口是 agent 的 `connector_invoke` 工具（走完整安全
-//! 管线）； 撤销（`connectors.undo`）是唯一例外写入口——但它不直连
+//! 管线）；撤销（`connectors.undo`）是唯一例外写入口——但它不直连
 //! executor，而是经 [`resolve_session_loop`] 拿到会话归属的 AgentLoop 后
 //! 走 `handle_tool_call` 完整 dispatch 瀑布（安全 8 层/审批/审计照常，
 //! 撤销本身也是账）。
@@ -511,7 +511,7 @@ async fn cmd_undo(ctx: &RequestContext, data: Option<&Value>) -> Result<Option<V
 
     // 域 B：write 无 undo 声明 → 会话级 rewind_last_turn。：只回退
     // 本地会话，外部副作用未被撤销——undone=false 如实标注（不宣称
-    // 「撤销完成」）。防重标记同落（边界补强 四轮补口）：
+    // 「撤销完成」）。防重标记同落（边界补强四轮补口）：
     // rewind_last_turn 无凭条→轮次关联（恒回退当下最后一轮），同一凭条
     // 反复 undo = 逐轮级联回退、误伤后续无关轮次——回退成功后落标记，
     // 同凭条第二次 undo 走上方防重闸拒绝。

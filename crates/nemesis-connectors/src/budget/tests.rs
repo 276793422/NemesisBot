@@ -1,5 +1,5 @@
 //! budget 单测：reserve/commit/release 三段原子语义。
-//! 既有五测迁移到 reserve 形态 + 新增 并发闸 / 共享单例 / 四路径收口。
+//! 既有五测迁移到 reserve 形态 + 新增并发闸 / 共享单例 / 四路径收口。
 
 use std::sync::Arc;
 use std::thread;

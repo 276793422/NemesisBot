@@ -399,7 +399,7 @@ impl DataStore {
     }
 
     /// Query request logs with pagination and optional orthogonal filters
-    /// (model 子串 / status 精确 / session_key 子串， 请求明细 tab)。
+    /// (model 子串 / status 精确 / session_key 子串，请求明细 tab)。
     ///
     /// usage-store 关：空列表 + 总数 0。
     #[cfg(not(feature = "usage-store"))]
@@ -553,7 +553,7 @@ impl DataStore {
     /// 会话无请求行 → 全零聚合（不是错误）。
     ///
     /// `input_tokens` 口径 = 完整输入（prompt + cache_creation +
-    /// cache_read； 补全 cache_creation——prompt 列是 provider
+    /// cache_read；补全 cache_creation——prompt 列是 provider
     /// 非缓存纯输入，Anthropic 形态漏计 creation 会话预算系统性偏低），
     /// 与 loop 侧 `usage_full_input`（预算 delta / 压缩信号）同口径。
     ///
@@ -602,7 +602,7 @@ impl DataStore {
     /// 无请求行 → 全零聚合（不是错误）。
     ///
     /// `input_tokens` 口径 = 完整输入（prompt + cache_creation +
-    /// cache_read，与 `aggregate_session_usage` 同式， 补全）。
+    /// cache_read，与 `aggregate_session_usage` 同式，补全）。
     ///
     /// usage-store 关：恒全零聚合（空账本语义；token 预算闸读到的恒是
     /// 0 占用——闸本身 0=关默认，不受影响）。

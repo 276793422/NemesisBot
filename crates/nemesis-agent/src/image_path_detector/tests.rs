@@ -69,7 +69,7 @@ fn test_windows_path_forward_slash_mix() {
 
 // UNC 是 Windows 形态语义（`\` 是分隔符、`\\server` 是根）：POSIX 上
 // `Path::has_root()` 对反斜杠前缀返回 false → 按相对路径处理 → 本测试的
-// 「deliberate + 诚实 NotFound」前提不成立。 约定：Windows 形态
+// 「deliberate + 诚实 NotFound」前提不成立。约定：Windows 形态
 // 测试挂 #[cfg(windows)]，Linux 上编译期消失而非运行期跳过（
 // Linux CI 红 9 处的根因之一）。
 #[test]

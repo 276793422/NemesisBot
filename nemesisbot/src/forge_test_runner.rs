@@ -254,7 +254,7 @@ fn collect_relative_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
 mod tests;
 
 // ---------------------------------------------------------------------------
-// C 线失败重放执行面（用例管理在 nemesis_forge::replay；执行装配同 链）
+// C 线失败重放执行面（用例管理在 nemesis_forge::replay；执行装配同链）
 // ---------------------------------------------------------------------------
 
 /// 重放执行（confirmed 集）：逐条经进程内 AgentLoop 重跑，回传结果摘要。

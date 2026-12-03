@@ -6,11 +6,11 @@
 //!   `records/<issue>/execution/<ts>/` 并写 timeline。无处安置（非看板
 //!   派发 / 存量项目无目录）= **留在收件箱可见**，不删不弃。
 //! - [`note_overlimit`]：`TransferSink::set_on_overlimit` 回调入口（master
-//!   收 transfer_overlimit RPC 后由 sink 转发）。worker 侧 护栏拦下的
+//!   收 transfer_overlimit RPC 后由 sink 转发）。worker 侧护栏拦下的
 //!   诚实失败 → 决策流卡 + 收件箱卡 + 系统评论 + 评审转人工（已被自动
 //!   验收 done 的回滚 in_review）。
 //!
-//! 纪律对齐 archive_writer（/C）：写失败不阻塞主流程，WARN + 审计留痕。
+//! 纪律对齐 archive_writer：写失败不阻塞主流程，WARN + 审计留痕。
 
 use std::path::{Path, PathBuf};
 
@@ -33,7 +33,7 @@ pub const NOTIF_ARCHIVE_OVERLIMIT: &str = "archive_overlimit";
 pub const ACTION_ARCHIVE_ORPHANED: &str = "archive_orphaned";
 /// 决策流 / 活动词：变更集 superseded 丢弃（归属校验）。
 pub const ACTION_ARCHIVE_SUPERSEDED: &str = "archive_superseded";
-/// 决策流 / 活动词：合并停车（冲突/损坏； 最小停车， 漏斗升级）。
+/// 决策流 / 活动词：合并停车（冲突/损坏；最小停车，漏斗升级）。
 pub const ACTION_MERGE_PARKED: &str = "merge_parked";
 /// 决策流 / 活动词：冻结期交付登记待补合并（解冻时串行补）。
 pub const ACTION_MERGE_DEFERRED: &str = "merge_deferred";
@@ -97,7 +97,7 @@ pub fn ingest_landed(store: &BoardStore, task_id: &str, inbox_dir: &Path) -> Opt
             return None;
         }
     };
-    // 存量项目（directory 未绑定）与 里程碑写入同语义：静默跳过。
+    // 存量项目（directory 未绑定）与里程碑写入同语义：静默跳过。
     let root = match project.directory.as_ref() {
         Some(d) => PathBuf::from(d),
         None => {
@@ -589,7 +589,7 @@ pub fn merge_and_maybe_review_with(deps: &BoardReviewDeps, task_id: &str) -> Mer
     // 6.5) / 冻结期交付闸：项目冲突冻结中 → 交付照常入档案（已在
     //      records/ 持久化），变更集不合入——登记待补合并队列
     //      （placement 目录落 board.db，重启后补合并仍可读），解冻时串行
-    //      补合并。已派任务不打断、交付不丢，是 的钦定语义。
+    //      补合并。已派任务不打断、交付不丢，是的钦定语义。
     if let Some(pid) = issue.project_id
         && let Ok(project) = store.get_project(pid)
         && project.conflict_frozen
@@ -770,7 +770,7 @@ pub fn merge_and_maybe_review_with(deps: &BoardReviewDeps, task_id: &str) -> Mer
 }
 
 /// 冲突漏斗入口：真冲突按 `conflict_auto_resolve` 分流——
-/// human 档（默认）：项目域冻结（仅本项目， 不株连）+ 四审计之
+/// human 档（默认）：项目域冻结（仅本项目，不株连）+ 四审计之
 /// `conflict` + 停车明细卡（冲突文件清单+双方改动摘要）；auto 档：移交
 /// AI 硬解执行体（[`crate::conflict_resolver`]，异步接管后续硬解/重派/
 /// 换人），项目不停摆。
@@ -1328,7 +1328,7 @@ fn superseded_note(
 }
 
 /// 最小停车：决策流卡 + ⚠ 系统评论。单据不进 in_review（goal：合并
-/// 失败不进评审）； 漏斗接手项目域冻结 / auto 硬解。冲突硬解执行体的
+/// 失败不进评审）；漏斗接手项目域冻结 / auto 硬解。冲突硬解执行体的
 /// 兜底停车（fallback_freeze）共用本出口。
 pub(crate) fn park_merge(
     store: &BoardStore,

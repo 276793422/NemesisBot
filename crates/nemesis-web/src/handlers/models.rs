@@ -511,7 +511,7 @@ impl ModelsHandler {
     fn proxy_overview(&self, home: &str) -> Result<Option<serde_json::Value>, String> {
         let config = super::config::load_config(home)?;
         let default_llm = config.agents.defaults.llm.clone();
-        // 归属判定与 list() 同源（ref_owner，resolver 同序； 隐患修复）。
+        // 归属判定与 list() 同源（ref_owner，resolver 同序；隐患修复）。
         let pairs: Vec<(String, String)> = config
             .model_list
             .iter()
@@ -995,7 +995,7 @@ impl ModelsHandler {
             let idx = entry_index_by_ref(list, name)
                 .ok_or_else(|| format!("model '{}' not found", name))?;
             let alias = entry_ref_identity(&list[idx]);
-            // 集群专业职能框架 守卫②：图像协议条目唯一消费点 = generate_image
+            // 集群专业职能框架守卫②：图像协议条目唯一消费点 = generate_image
             // 工具，不能坐上 agent 默认对话模型槽（写盘前 loud 拒绝，不产生半状态）。
             {
                 let proto = list[idx]
@@ -1065,7 +1065,7 @@ impl ModelsHandler {
         ))
     }
 
-    /// 运行期热切（唯一 chokepoint， 方案A）：`set_default` 与
+    /// 运行期热切（唯一 chokepoint，方案A）：`set_default` 与
     /// `update_field` 的 protocol/proxy-命中-当前默认分支共用。
     ///
     /// 与启动路径（agent_factory::build_agent_loop）同源：typed 解析 +
@@ -1575,7 +1575,7 @@ impl ModelsHandler {
     }
 
     /// P2B（根修配套）：模型工具健康视图——近 `days` 天
-    /// 每模型 工具调用数 / 参数校验失败数 / 失败率；样本足够（tool_calls
+    /// 每模型工具调用数 / 参数校验失败数 / 失败率；样本足够（tool_calls
     /// ≥ 10）且失败率 ≥ 20% 时给 tier 校准建议（`model probe` / `model
     /// set-tier` / 换出 worker 池）。阈值是启发式护栏（P2A 闸的长期数据
     /// 面），不是硬闸。data.days 可覆盖窗口（1~90 夹取，默认 7）。

@@ -73,7 +73,7 @@ impl MCPInstaller {
     }
 
     /// Uninstall (remove) an MCP server. 幂等：目标不存在时照常成功，且
-    /// **不重写文件**（b， 复查）：McpConfig 顶层无 flatten
+    /// **不重写文件**（b，复查）：McpConfig 顶层无 flatten
     /// extra，no-op 重写会把宽容解析不认识的外来顶层键整体剥掉（旧实现
     /// 只在确实移除时才写盘，本函数恢复该语义；形状归一化只在真实卸载时
     /// 发生）。

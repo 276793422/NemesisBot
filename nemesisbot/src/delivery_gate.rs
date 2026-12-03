@@ -40,7 +40,7 @@ pub(crate) fn delivery_base_tree(_agent_loop: &AgentLoop) -> Option<String> {
 /// canonical 语义）。`checks` = 任务窗口内检查类工具的执行证据
 /// （`checks_capture` 捕获，cluster_agent run 前后 begin/take；空 = 没跑
 /// 过检查，诚实缺席不造值）。`checks_head_tree` = checks 窗口关闭时刻的
-/// 实时影子 tree（take 后同源快照； 版本绑定——与 capture 时刻的
+/// 实时影子 tree（take 后同源快照；版本绑定——与 capture 时刻的
 /// `tree` 独立派生，评审门交叉对账「检查就是在交付那棵树上跑的」）。
 ///
 /// 返回 payload["delivery"] 值：`DeliveryBranchCapture` 序列化 + `branch`
@@ -277,10 +277,10 @@ fn sanitize_delivery_task_id(task_id: &str) -> String {
 /// 恒缺席——本函数从副本就地 diff。
 ///
 /// 1. 基线锚定三链（C 后半：worker 合法 commit 移动 HEAD，
-///    HEAD 当基线 = base==head、diff 恒空， 实证 files_changed=0）：
+///    HEAD 当基线 = base==head、diff 恒空，实证 files_changed=0）：
 ///    透传 `baseline_sha` → `.git/nemesis_baseline` 持久锚点（
 ///    [`ensure_exec_repo`] 定格时落盘）→ HEAD（旧形态 fallback + warn）；
-///    作用域块内取完即关——libgit2 句柄不驻留， 同族纪律；
+///    作用域块内取完即关——libgit2 句柄不驻留，同族纪律；
 /// 2. 临时影子库 `logs/exec_checkpoints/<task_id>.git` 挂副本工作树
 ///    （`CheckpointStore::new_with_shadow` 复用 checkpoint.rs capture/
 ///    diff/patch/files 单一权威定义；alternates 直读副本对象库，零拷贝）；

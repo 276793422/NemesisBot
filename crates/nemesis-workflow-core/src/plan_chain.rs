@@ -297,7 +297,7 @@ pub fn spawn_plan_timeout_watch_core(
         let can_retry =
             cfg.timeout_reattempt && (cfg.max_attempts == 0 || attempt < cfg.max_attempts);
         if !can_retry {
-            // 停车：不重拆（reattempt 关 或 attempt 耗尽），等人工。
+            // 停车：不重拆（reattempt 关或 attempt 耗尽），等人工。
             let why = if !cfg.timeout_reattempt {
                 "自动重拆未开启（board.plan.timeout_reattempt=false）".to_string()
             } else {
@@ -561,7 +561,7 @@ pub fn confirm_plan_core(
     sync_parent: &dyn Fn(&Arc<nemesis_board::store::BoardStore>, i64, &nemesis_board::Actor),
 ) -> Result<serde_json::Value, String> {
     // 1) 落库（保持批内顺序；id_by_idx 供依赖映射）。required_profession
-    //    随拆解落库； 末轮宽和降级明细逐条落被降级子单的系统评论
+    //    随拆解落库；末轮宽和降级明细逐条落被降级子单的系统评论
     //    「required_profession=`…` 非法，已降级无职能」（审计可回查）。
     //    降级子单**强制置空职能**再落库（防御性双保险：清空语义在
     //    confirm_plan 定案，不依赖上游 parse_plan_lenient 是否已剥）。

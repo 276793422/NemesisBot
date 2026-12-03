@@ -244,7 +244,7 @@ impl SkillInstaller {
 
     /// staging 目录（审批通过前下载暂存）。
     ///
-    /// ⚠ 旧共享形态（`.skill-staging/<slug>`， 前的唯一形态）：审批等待
+    /// ⚠ 旧共享形态（`.skill-staging/<slug>`，前的唯一形态）：审批等待
     /// 窗口内另一安装的预清理/下载会换写同目录内容，approve-A 装-B。现在
     /// 只作 `commit_install` 对外部手工构造 plan（无事务号）的兼容回落，
     /// 生产两路安装一律走 [`Self::staging_dir_tx`]。

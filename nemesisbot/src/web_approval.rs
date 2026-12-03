@@ -248,7 +248,7 @@ impl WebApprovalManager {
         let _ = self.continuation.set(injector);
     }
 
-    /// 「总是允许」规则落盘。pattern 由 归约生成（统一定义
+    /// 「总是允许」规则落盘。pattern 由归约生成（统一定义
     /// `approval_rules::pattern_for`，与 auditor 匹配侧同源）；层级安全门
     /// 与写入语义单一收口在 `approval_rules::persist_auto_allow_rule`
     /// （免打扰集群来源持久化同款）：`Ok(Some(pattern))` = 已落盘，
@@ -920,7 +920,7 @@ impl ApprovalResponder for WebApprovalManager {
             }
         };
         // （三方复评）：**裁决状态转移以台账条件更新为准——先
-        // 记账、后通知**。 前置修复（先 durable pending 后入册广播）保证
+        // 记账、后通知**。前置修复（先 durable pending 后入册广播）保证
         // 此刻 pending 行必已在，Ok(false) 只可能来自超时分支抢先。
         // - Ok(true)：本 respond 是先到者 → 送裁决；
         // - Ok(false)：已有人抢先 → 不送不广播（先到者已广播摘卡），诚实
@@ -1106,7 +1106,7 @@ impl ApprovalResponder for WebApprovalManager {
     /// 全部未决卡（前端「全部允许/全部拒绝」按钮）。语义：
     /// - **先摘后裁**（drain，同 resolve_orphans_matching）：同一把锁下摘出
     ///   全部同批卡；respond 先摘走的卡不在集合内（同锁互斥，竞速败方落空）。
-    /// - 逐卡 同款：台账条件更新先到先得——Ok(false) = respond/超时抢先
+    /// - 逐卡同款：台账条件更新先到先得——Ok(false) = respond/超时抢先
     ///   裁决过 → 不送不广播，计入 skipped（不假广播）。
     /// - always 规则：批量「全部总是允许」逐卡落规则；层级门不过（CRITICAL
     ///   仅 process_exec 豁免 + 安装类）= warn 忽略；写失败 = warn 收集不

@@ -3938,7 +3938,7 @@ impl WorkflowEngine {
         }
     }
 
-    /// resume 早期收口（不经 schedule_resume 的臂）： 账本 + checkpoint +
+    /// resume 早期收口（不经 schedule_resume 的臂）：账本 + checkpoint +
     /// persist + 内存回写。`waiting_node` 仅在父执行保持 Waiting 时传
     /// （非终态 checkpoint 的 waiting_node 字段）；终态臂传 None。
     async fn settle_resume_outcome(

@@ -474,7 +474,7 @@ impl BoardStore {
             .map_err(|e| e.to_string())
     }
 
-    /// 后代集合 BFS（SAN-08/06， 横扫加固）：`root_ids` 的全部
+    /// 后代集合 BFS（SAN-08/06，横扫加固）：`root_ids` 的全部
     /// 可达后代（**不含 root 自身**），BFS 序，visited 防环（依赖图理论
     /// 无环，手工建单可造环——防御性截断）。**所有可达节点都返回**（含
     /// 终态单）——「穿过终态单继续下探」正是 SAN-06 需要的能力（done 子单
@@ -578,7 +578,7 @@ impl BoardStore {
             .map_err(|e| e.to_string())
     }
 
-    /// 批量给已取消单打 hidden 标记（/ 列表页「清理」出口）。
+    /// 批量给已取消单打 hidden 标记（列表页「清理」出口）。
     /// hidden 语义只属于取消单清理：非 cancelled 单**报错**（不静默跳过
     /// ——批量调用的调用方需要知道哪个 id 不合法）；幂等（已 hidden 的
     /// 取消单原样计入）。每单写一条 `issue_bulk_archive` 活动审计。
@@ -1010,7 +1010,7 @@ impl BoardStore {
                 ));
             }
         }
-        // 依赖上游存活校验（SAN-07， 横扫加固）：上游依赖仍是
+        // 依赖上游存活校验（SAN-07，横扫加固）：上游依赖仍是
         // cancelled 的单不可单独复活——依赖闸（dispatch_subissue_auto_with_config）
         // 只认上游 done，复活出来的单永远等不到发车，是隐藏更深的 backlog
         // 僵尸。正确顺序：先恢复全部上游，再 reopen 本单。
@@ -1459,7 +1459,7 @@ impl BoardStore {
     /// in_review → 重派语义：原节点在线优先，离线换榜首在线候选）。
     /// **in_review 必须在池**（复检批缺口根修）：评审 FAIL→自动重派直接走
     /// `dispatch_issue_core`（in_review 合法派发态），送达失败回滚回
-    /// in_review——只捞 backlog/todo 会漏掉 原始事故形态（验收实机
+    /// in_review——只捞 backlog/todo 会漏掉原始事故形态（验收实机
     /// in_review 滞留 16 分钟待人工）。
     /// **账本闸**（多角度审计批）：成功交付只写 Delivery/Comment
     /// 评论 + status_changed 审计活动，**不写 system 评论**——只看评论的话，
@@ -1617,7 +1617,7 @@ impl BoardStore {
         Ok(n > 0)
     }
 
-    /// 返工轮数预算重置纪元（打回重开， 用户裁决）：`review.
+    /// 返工轮数预算重置纪元（打回重开，用户裁决）：`review.
     /// retrigger` 打回升级停车单时写入 board_meta，`try_parent_remediation`
     /// 计轮只数纪元后的「返工：」子单——人工重新决策 = 自动验收重新开始。
     /// 无纪元键 = 0（计全部历史，旧行为）。
@@ -1630,7 +1630,7 @@ impl BoardStore {
             .unwrap_or(0)
     }
 
-    /// 最近活动流（/ 决策视图数据源）：按 id 降序（插入序，不受同秒
+    /// 最近活动流（决策视图数据源）：按 id 降序（插入序，不受同秒
     /// 时间戳打平影响），可选按 action 过滤，JOIN issue 补编号/标题。
     /// 决策流最近活动（UAT F- 面板查询面：默认从最新起）。
     pub fn list_recent_activity(
@@ -1747,7 +1747,7 @@ impl BoardStore {
         Ok(out)
     }
 
-    /// 审计回滚（/ 方案②）：把一条 `auto_decide` 决策对应的单据从
+    /// 审计回滚（方案②）：把一条 `auto_decide` 决策对应的单据从
     /// done 退回 in_review，绕过状态机（done 是终态——回滚是人工纠错
     /// 特权，不进 can_transition 词表），同时落 System 评论 + status_change
     /// 活动留痕。只对当前处于 done 的单据生效——再回滚（已在 in_review）
@@ -2514,7 +2514,7 @@ impl BoardStore {
 
     /// 收件箱列表（created_at 降序）。`recipient_id = None` → 该类型的全部
     /// 收件人（dashboard 单管理员收件箱语义：admin 通知全员可见；
-    /// agent 收件人按节点 id 精确过滤，供 通道投递用）。
+    /// agent 收件人按节点 id 精确过滤，供通道投递用）。
     pub fn list_notifications(
         &self,
         recipient_type: &str,
@@ -2617,7 +2617,7 @@ impl BoardStore {
     /// 登记派发（**原子占用闸**， -BUG-2 根修）：同一 conn
     /// 持锁内完成「在途检查 + INSERT」——单写者 Mutex 串行化下，检查与
     /// 写入之间不可能插入其他派发，多触发源并发（依赖闸补派 × 停车场
-    /// sweep 同刻触发，真机实证 双行 dispatched）不再能双双过闸。
+    /// sweep 同刻触发，真机实证双行 dispatched）不再能双双过闸。
     /// 返回 `Ok(None)` = 该 issue 已有在途派发（`dispatched`/`running`），
     /// 本行未写入——调用方诚实弃派并清理本地 task。`Ok(Some(generation))`
     /// = 占用成功，generation 是本次派发的代际号（a ④：同一
@@ -2913,7 +2913,7 @@ impl BoardStore {
         Ok(n > 0)
     }
 
-    /// 记录派发基线（/：基线推送成功后写；task_id → master 下发的
+    /// 记录派发基线（基线推送成功后写；task_id → master 下发的
     /// 档案仓库 HEAD commit hex）。worker 回传变更集时按 base_commit 对照
     /// 本表裁决归属——无基线行的派发未参与档案管线，到达的变更集不合入。
     /// 幂等 upsert（同 task_id 重派理论不会发生，防御性覆盖）。
@@ -3355,7 +3355,7 @@ impl BoardStore {
 
     /// 管理端取消派发（per-task cancel 的 A 侧落账）：state → cancelled +
     /// `dispatch_cancelled` 活动（同事务）。`dispatched` / `running` 态可取消
-    /// ——running 是 的「已开跑」态，worker 侧 token cancel 支持打断
+    /// ——running 是的「已开跑」态，worker 侧 token cancel 支持打断
     /// 执行中的任务，A 侧必须放行（否则用户无法取消在途单，
     /// 误报「派发已终结」）；取消后迟到的回调被写回终态守卫幂等丢弃。
     /// 返回 `Ok(Some(record))` 表示本次调用赢得竞态（调用方据此才下行
@@ -5025,7 +5025,7 @@ fn row_to_asset(row: &rusqlite::Row<'_>) -> rusqlite::Result<BoardAsset> {
     })
 }
 
-/// team_memory 行映射（.5；SELECT 列序必须与本函数一一对应）。
+/// team_memory 行映射（SELECT 列序必须与本函数一一对应）。
 fn row_to_team_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<TeamMemoryEntry> {
     let deprecated: i64 = row.get(7)?;
     Ok(TeamMemoryEntry {
@@ -5096,7 +5096,7 @@ fn row_to_notification(row: &rusqlite::Row<'_>) -> rusqlite::Result<Notification
 }
 
 /// LIKE 通配符转义已提升为 crate 间统一定义 `nemesis_utils::sanitize::escape_like`
-/// （/BUG-163 口径；usage_store request_logs 过滤同源消费）——本 crate 原地委托，语义不变。
+/// （BUG-163 口径；usage_store request_logs 过滤同源消费）——本 crate 原地委托，语义不变。
 fn escape_like(needle: &str) -> String {
     nemesis_utils::sanitize::escape_like(needle)
 }

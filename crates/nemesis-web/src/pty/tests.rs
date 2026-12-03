@@ -607,7 +607,7 @@ async fn auth_token_mismatch_rejected() {
 /// （reap 阻塞 runtime drop，已根修为裸线程）；nextest 硬杀 TIMEOUT；
 /// 裸线程看门狗 abort 精确触发
 /// （runtime 全员陷在同步代码里连 tokio timer 都转不动，fn 内 100s tokio
-/// 看门狗再次未生效），并**证伪 前置假设「nextest 对 crash 记 FAIL
+/// 看门狗再次未生效），并**证伪前置假设「nextest 对 crash 记 FAIL
 /// 并回显捕获输出」**——进程 abort 后捕获输出随进程蒸发，CI 日志 stdout
 /// tail 为空、标记号全失。四轮四种死法全部指向同一点：ConPTY 会话
 /// **kill 路径**在 hosted runner 上不可靠（pty.rs reap 裸线程注释同源

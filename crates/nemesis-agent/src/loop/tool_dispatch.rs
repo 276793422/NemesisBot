@@ -51,8 +51,8 @@ struct ConnectorReceiptCtx {
 // 新约束唯一落点：在两个注册函数各加一臂（拒绝文案就地声明，禁止在调用方
 // inline 复制——并行路径曾因此与串行文案劈叉）。现有两条 = detached
 // （no_tools / allowed_tools 白名单，压测①a）与 profession
-// fence（任务装配白名单）。 的第三条历史约束
-// 「项目模式×background」已随 解锁移除—— 起项目 loop 后台
+// fence（任务装配白名单）。历史约束的第三条
+// 「项目模式×background」已随解锁移除——项目 loop 后台
 // spawn 与主 spawn 同源，无需注册。
 
 /// detached 臂值形态（文案单一权威定义；instance 包装与并行预检都消费它）。
@@ -211,7 +211,7 @@ impl AgentLoop {
     ///
     /// **禁止删除**：未来场景可能复用——（a）分级干预失灵后的对话式追问
     /// （带超时的轻量确认卡语义仍只有本函数提供）；（b）非 car-dialed 部署
-    /// 形态下需要可超时兜底的提问卡。 的 config 闸
+    /// 形态下需要可超时兜底的提问卡。该 config 闸
     /// （`agents.doom_loop_approval`，`current_doom_loop_approval`）保留解析
     /// 但当前无生产消费点——本函数是它唯一的历史消费方，删除本函数会连带
     /// 让该配置键变成无出处的死键。
@@ -260,7 +260,7 @@ impl AgentLoop {
     }
 
     /// 循环干预阶梯终级卡：nudge 阶梯全部无效后的
-    /// 停车问询。与 卡（[`Self::ask_doom_loop_approval`]）的三个差别：
+    /// 停车问询。与卡（[`Self::ask_doom_loop_approval`]）的三个差别：
     /// **无超时**（`timeout_secs=0`，broker 语义 = 无限等——烟雾报警器必须
     /// 响到有人来为止）；**bypass_auto_approve**（免打扰直批分支被绕过，
     /// 无人值守开关压不掉它）；**无 config 闸**（全会话默认行为，用户裁决
@@ -875,7 +875,7 @@ impl AgentLoop {
         }
 
         // (connector 总开关)：dispatch 闸——供给闸（
-        // build_tool_defs 过滤）的镜像， 双闸同模型：陈旧 prompt cache /
+        // build_tool_defs 过滤）的镜像，双闸同模型：陈旧 prompt cache /
         // 在途请求仍可能带出这两个名字，执行时刻以 config 现值为权威。
         // 位置在 security 之前：总闸拒绝不付 judge/scanner 成本。
         if (tool_call.name == "connector_find" || tool_call.name == "connector_invoke")
@@ -930,7 +930,7 @@ impl AgentLoop {
         }
 
         // WASM 插件 min-tier dispatch 闸（插件体系复查 #2）：
-        // 供给侧（build_tool_defs 按档位秩过滤）之外的第二道闸， 双闸
+        // 供给侧（build_tool_defs 按档位秩过滤）之外的第二道闸，双闸
         // 同模型——陈旧 prompt cache / 子代理 defs 快照可能带出已过档的
         // 插件工具。位置在 hidden 闸之后、security 之前：档位拒绝不付
         // judge/scanner 成本。同刻度见 `plugin_min_tier_rank`/`active_tier_rank`。
@@ -992,9 +992,9 @@ impl AgentLoop {
         }
 
         // 角色目录闸（角色目录与分档供给）：spawn `role` 的
-        // dispatch 端权威检查——schema 枚举恒全量（稳定契约， 双闸同模
+        // dispatch 端权威检查——schema 枚举恒全量（稳定契约，双闸同模
         // 型），出界（未知 / tier 分档外 / `agents.roles.hidden` 隐藏）在这
-        // 里拒绝。位置在 工具隐藏闸之后、Plan 闸之前：角色拒绝不必付
+        // 里拒绝。位置在工具隐藏闸之后、Plan 闸之前：角色拒绝不必付
         // Plan/security 成本。陈旧 prompt cache 窗口里模型仍可能带出界角色，
         // dispatch 现读 config + tier 即时裁决。（B18 起 spawn 在
         // mini/normal 档不在 tier 白名单，硬调先死在上方白名单闸——本闸的
@@ -1026,7 +1026,7 @@ impl AgentLoop {
         let _op_override: Option<OperationOverride> = None;
 
         // (devtool-upgrade): Plan 模式分发闸——供给侧
-        // （build_tool_defs 白名单过滤）之外的第二道闸，与 同一防御模型：
+        // （build_tool_defs 白名单过滤）之外的第二道闸，与同一防御模型：
         // 陈旧 prompt cache / 子代理 full 档（其 defs 也被 loop 级过滤，但
         // 未知 MCP 写工具不在过滤范围）都从这里兜底。深度无关：子代理
         // （depth ≥ 1）同样被拦——Plan 语义是「这个 loop 现在不许改文件」，
@@ -1708,7 +1708,7 @@ impl AgentLoop {
                     // 闸位精确性：只查声明槽位（credential_arg_keys），未声明
                     // 槽位里的 vault: 子串不进闸面（字面量明文是凭据扫描层
                     // 管辖）。无审批通道（headless/裸装配）= 卡臂跳过（行为与
-                    // 落地前一致， 设计文档）；有通道但请求失败 =
+                    // 落地前一致，设计文档）；有通道但请求失败 =
                     // fail-closed。闸拒绝的调用在 preview 之前返回——零
                     // checkpoint/turn 记录残留。
                     // ②（三期）：refs 探测移出 cfg 块——绑定
@@ -2287,7 +2287,7 @@ impl AgentLoop {
                                     // 版，逐文件去重依次格式化）成功后、PostToolUse
                                     // hooks **之前**跑——用户自定义 hook 看到/
                                     // 拿到的是格式化后的文件（计划明文的正交语
-                                    // 义）；外层 诊断带在瀑布之后，诊断同样作
+                                    // 义）；外层诊断带在瀑布之后，诊断同样作
                                     // 用于格式化后文件。失败/超时/开关关/无匹配
                                     // 格式化器全部静默——永不拖垮工具调用。
                                     let format_paths: Vec<String> =

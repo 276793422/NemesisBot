@@ -9,7 +9,7 @@
 //!   留痕（`archive_write_failed` 活动），调用方不受影响；存量项目
 //!   （无 directory）静默跳过（debug 日志，不回填，goal §一 Out）；
 //! - 所有时间戳 = master 本机时间（接收/发生时刻，chrono::Local）；
-//!   worker 原生时间戳只在 回传的原始记录里保留，排序键一律
+//!   worker 原生时间戳只在回传的原始记录里保留，排序键一律
 //!   master 时间（Bob 时钟慢 7h 教训）。
 
 use std::path::{Path, PathBuf};
@@ -161,7 +161,7 @@ pub fn write_plan_milestone(store: &BoardStore, parent: &Issue, subs: &[PlannedS
 // ---------------------------------------------------------------------------
 
 /// 派发落定后写 `records/NB-xx/dispatch.md`（挂接点：`dispatch_issue_core`）。
-/// `baseline_marker` 自 起填充（基线 commit）， 恒 None——字段占位。
+/// `baseline_marker` 自起填充（基线 commit），恒 None——字段占位。
 pub fn write_dispatch_milestone(
     store: &BoardStore,
     issue: &Issue,

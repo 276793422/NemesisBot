@@ -775,8 +775,8 @@ fn branch_reuse_decision_absent_branch_proceeds_normal_path() {
 
 /// 交付树锚缺席（旧形态 payload 无 `tree` 键）→ Ok(None) 落入
 /// apply_patch_new_branch 的内容级复用探针（父基线一致 + patch-over-HEAD
-/// tree 等值，复评 移植）——双层校验分工：上层快路要锚，锚缺席不在此
-/// fail-closed（会挡死 续作回归的合法重试），等值校验由 git 层完成。
+/// tree 等值，复评移植）——双层校验分工：上层快路要锚，锚缺席不在此
+/// fail-closed（会挡死续作回归的合法重试），等值校验由 git 层完成。
 #[test]
 fn branch_reuse_decision_missing_delivery_tree_falls_to_git_probe() {
     let none = branch_reuse_decision(Some(&("c1".to_string(), "aa".to_string())), None).unwrap();

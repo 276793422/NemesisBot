@@ -493,7 +493,7 @@ fn convert_agent_md_empty_tools_when_no_tools_section() {
 // 覆盖率：shop.* 快乐路径离线覆盖。
 // GITHUB_API 是硬编码 const（persona.rs:25，无注入点），但三级缓存
 // （TREE_CACHE / FM_CACHE / CONTENT_CACHE）就是天然注入点——预填缓存后
-// fetch_tree 走 命中臂、fetch_agent_content 走 命中臂，全程无网络。
+// fetch_tree 走命中臂、fetch_agent_content 走命中臂，全程无网络。
 // 本文件是 persona 的子模块，可直接访问这些私有 static。
 // ============================================================
 
@@ -565,7 +565,7 @@ pub(crate) fn shop_ctx(dir: &tempfile::TempDir) -> RequestContext {
     }
 }
 
-/// 预填 树缓存 + frontmatter 缓存（browse/search 只依赖这两级）。
+/// 预填树缓存 + frontmatter 缓存（browse/search 只依赖这两级）。
 fn seed_tree_and_fm() {
     *TREE_CACHE.lock().unwrap() = Some(vec![
         ("engineering/rust-dev.md".to_string(), 100),

@@ -8,16 +8,16 @@
 // PostAgentWiring 构造。
 //
 // 签名取 `(ctx, &mut web_server, web_bind_host, web_port, AgentWiring,
-// ClusterWiring)`：web_server 以 &mut 入参（run() 侧 &mut 绑定传递， 起
+// ClusterWiring)`：web_server 以 &mut 入参（run() 侧 &mut 绑定传递，起
 // 继续持有）；web_bind_host/web_port 按值（Step 9 注入日志单点消费，run()
 // 侧保 clone）；agent/cluster 按值——agent_event_rx move 进 set_agent_
 // event_rx、cluster 的 refs 四元组 take + worker inbox take 均原地耗尽，
 // 两 struct 消费后消亡（run() 侧影子已先行 delete）。
 //
-// 相应 run() 侧演进（头注记）： 的 cluster_should_start/
+// 相应 run() 侧演进（头注记）：cluster_should_start/
 // board_worker_inbox/board_estop_parked/board_selfcheck_registry/
 // cluster_adapter_refs 影子与 cluster_adapter None 前向声明删除（消费
-// 全在本函数内）； 的 agent_event_rx 影子删除（唯一消费
+// 全在本函数内）；agent_event_rx 影子删除（唯一消费
 // set_agent_event_rx 在本函数内）；shared_resources/agent_loop/
 // initial_tool_count/security_plugin/bridge_cluster_slot 影子留守（下游
 // Step 15–23 消费）。
@@ -230,7 +230,7 @@ pub(crate) async fn init_post_agent(
     #[allow(unused_variables)] // cluster-off：消费块缺席，槽位无读者
     let transfer_outbox: Option<()> = None;
     // Cluster adapter — manages dynamic start/stop of all cluster components.
-    // 注记：None 前向声明随 迁入本函数——赋值在下方 ClusterService
+    // 注记：None 前向声明随迁入本函数——赋值在下方 ClusterService
     // Adapter 构建（四元组消费点）。
     #[cfg(feature = "cluster")]
     let mut cluster_adapter: Option<Arc<crate::cluster_service::ClusterServiceAdapter>> = None;
@@ -844,9 +844,9 @@ pub(crate) async fn init_post_agent(
             }
             cluster_adapter = Some(adapter);
             // master 重启后从看板在途派发行重建
-            // TaskManager Pending——board 派发无续行快照， 只救 chat 任务；
+            // TaskManager Pending——board 派发无续行快照，只救 chat 任务；
             // worker 已落盘的结果此前永远无人查询（7 天 TTL 蒸发）。重建后
-            // 恢复轮询自然接管，查回结果经 恢复交付回调写回看板。
+            // 恢复轮询自然接管，查回结果经恢复交付回调写回看板。
             #[cfg(all(feature = "board", feature = "cluster"))]
             if cluster_should_start {
                 crate::cluster_service::rebuild_pending_from_board_dispatches(
@@ -890,7 +890,7 @@ pub(crate) async fn init_post_agent(
     // ---：项目常驻 loop 启动（对话/项目双分组）---
     // 共享主 loop 内建的同一 SessionStore Arc（存储全局集中、会话隔离靠
     // session_key）；注册表缺失/损坏走 lenient 空表，目录消失的项目
-    // warn + skip 不炸 gateway。 起项目调度器经 manager 把项目会话消息
+    // warn + skip 不炸 gateway。起项目调度器经 manager 把项目会话消息
     // 转发进对应项目 loop（主桥 skip 谓词同步接线）。
     let projects_manager = {
         let main_store = agent_loop
@@ -947,7 +947,7 @@ pub(crate) async fn init_post_agent(
     // 重估波 sweep 与评审链传输面；署名/记账身份走 NodeIdentity 接缝
     // （B1.4），编排层不直读 cluster——但装配缺失时 dispatch_issue_local
     // 诚实报「本地执行器未装配」。
-    // None 臂静默（对齐 钩子「无集群不噪音」纪律；角色不符场景上方
+    // None 臂静默（对齐钩子「无集群不噪音」纪律；角色不符场景上方
     // 已有独立 warn）。
     // cluster_adapter_refs 在上方 take() 进 ClusterServiceAdapter 后恒为
     // None（真机验证教训）——cluster 引用统一取 cluster_arc_ref。
@@ -1032,7 +1032,7 @@ pub(crate) async fn init_post_agent(
     // 记录与空目录）+ 项目 agent 镜像（惰性物化，不再预建 home）+ 半创建
     // sweep 收敛。四类失败都 warn 降级不炸 gateway（agents 记录是增强面，
     // 不是启动硬依赖；tasks.db 打不开 = agents.* WSAPI 诚实报错）。装进
-    // 进程槽供 WSAPI 与集群节点宣告读取。与 审批台账各持独立连接（多连接
+    // 进程槽供 WSAPI 与集群节点宣告读取。与审批台账各持独立连接（多连接
     // WAL 是既定形态，TaskDb::open 自带并发首开纪律）。
     {
         match nemesis_taskstore::TaskDb::open(&nemesis_path::resolve_tasks_db_path_in_workspace(

@@ -1,4 +1,4 @@
-//! TrustBook 测试（QUIC 插件化 自 endpoint/tests.rs 迁入——裁决语义
+//! TrustBook 测试（QUIC 插件化自 endpoint/tests.rs 迁入——裁决语义
 //! 已随 accept 闸搬 plugin_roaming，数据形态/裁决纯函数仍归宿主）。
 
 use super::{TrustBook, TrustBookData};

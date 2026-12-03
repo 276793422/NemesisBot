@@ -53,7 +53,7 @@ pub const REFLECT_CATEGORIES: &[&str] = &[
 
 /// 反思触发判定（纯函数；G1 触发重构）：
 /// - sweep 计数到顶（持久化计数器 [`super::store::UserProfile::sweeps_since_reflect`]）
-///   或 窗内新增用户消息 ≥ `min_new` → 触发；
+///   或窗内新增用户消息 ≥ `min_new` → 触发；
 /// - `reflect_every` 归一 ≥1（除零防御）；`min_new` 由 config 访问器
 ///   归一（0 = 回落缺省 25）。
 pub fn should_reflect(

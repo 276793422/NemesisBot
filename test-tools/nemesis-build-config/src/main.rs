@@ -1,7 +1,7 @@
-//! nemesis-config — CLI entry point.
+//! nemesis-build-config — CLI entry point.
 //!
 //! Run with no subcommand to launch the TUI:
-//!     nemesis-config
+//!     nemesis-build-config
 //!
 //! Subcommands:
 //!     init                 scaffold/refresh features.toml from nemesisbot/Cargo.toml

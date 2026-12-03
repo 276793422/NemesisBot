@@ -267,7 +267,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// 手工 connector 装配（v1 诚实边界：插件装配不自动注册 connector——样板
 /// README 同款步骤）。op 定义镜像真实 `workspace/connectors/gitea/`（wire
 /// 形态逐字节同源：path/index 整数 schema/receipt），**不含
-/// `[connector.credentials]`**：缺凭据会触发 阻塞审批卡，mock 无需鉴权。
+/// `[connector.credentials]`**：缺凭据会触发阻塞审批卡，mock 无需鉴权。
 /// base 指向本测试 mock 端口。
 fn write_test_connector(ws: &TestWorkspace, gitea_port: u16) {
     let dir = ws.home().join("workspace").join("connectors").join("gitea");

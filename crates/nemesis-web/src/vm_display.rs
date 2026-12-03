@@ -53,7 +53,7 @@ const MAX_DISPLAY_SESSIONS: usize = 4;
 
 /// 单帧字节上限：上行（浏览器→插件）1 MiB——RFB client→server 消息只有
 /// 键鼠/剪贴板/像素格式，剪贴板贴大文本是最坏情形；下行 16 MiB——RFB
-/// 首帧全屏更新理论可到 宽×高×4 字节（1920x1080 ≈ 8.3 MB），上限兜住
+/// 首帧全屏更新理论可到宽×高×4 字节（1920x1080 ≈ 8.3 MB），上限兜住
 /// 失常/恶意插件，正常增量 tile 远小于此。
 const MAX_UPSTREAM_FRAME: usize = 1024 * 1024;
 const MAX_DOWNSTREAM_FRAME: usize = 16 * 1024 * 1024;

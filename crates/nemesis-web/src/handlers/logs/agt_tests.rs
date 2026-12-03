@@ -383,7 +383,7 @@ async fn agt_replay_auto_match_finds_tree_session_llm_round() {
     // 记录面 = LlmMessage 完整序列化形态（g2 make_request_dir 同款：
     // serde_json::to_value 含 null 字段——store 重建面同为 to_value，
     // 两侧字节一致才判 byte_exact；plain {role, content} 会在
-    // tool_calls 上 Some(Null) vs 缺字段 失配）。
+    // tool_calls 上 Some(Null) vs 缺字段失配）。
     let envelope = serde_json::json!({
         "timestamp": "2026-08-28T07:00:00+08:00",
         "round": 1,

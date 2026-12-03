@@ -34,7 +34,7 @@ pub const MANDATE_CALL_DENIED_PREFIX: &str = "mandate denied";
 pub const MAX_RECORDED_VIOLATIONS: usize = 32;
 
 /// 当前 unix 秒（与 nemesis-cluster mandate 模块同一时钟假设：NTP，与
-/// announce 过期 同口径）。
+/// announce 过期同口径）。
 pub fn now_unix() -> u64 {
     chrono::Utc::now().timestamp().max(0) as u64
 }

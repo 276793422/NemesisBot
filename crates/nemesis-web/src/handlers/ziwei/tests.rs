@@ -1,4 +1,4 @@
-//! `ziwei.*` WSAPI 用例（.5）：门关拒绝面 / list·show 只读面 / remove /
+//! `ziwei.*` WSAPI 用例：门关拒绝面 / list·show 只读面 / remove /
 //! 未装配诚实报 / `commands()` 清单。
 
 use super::*;
@@ -96,7 +96,7 @@ async fn call(
     ZiweiHandler.handle_cmd(cmd, data, ctx).await
 }
 
-/// 门关（默认 enabled=false）：全部命令诚实拒绝（.5 验收面）。
+/// 门关（默认 enabled=false）：全部命令诚实拒绝（验收面）。
 #[tokio::test]
 async fn gate_closed_rejects_everything() {
     let (ctx, dir) = make_ctx();

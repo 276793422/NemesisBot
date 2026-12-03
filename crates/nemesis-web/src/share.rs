@@ -48,7 +48,7 @@ fn shares_path(workspace: &str) -> PathBuf {
 
 /// 分享注册表写串行锁——罩 load→改→save 全程（session_shares.json 是共享
 /// RMW 文件，create∥create 并发各持旧快照会互丢记录；姊妹文件
-/// session_bindings.json 的 BINDING_LOCK 同构先例， 补锁）。
+/// session_bindings.json 的 BINDING_LOCK 同构先例，补锁）。
 /// 读路径不入锁（tmp+rename 原子性已够）。
 static SHARE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

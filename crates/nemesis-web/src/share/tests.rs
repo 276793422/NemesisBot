@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Instant;
 
-// env 测试竞争锁惯例： 起并入全 crate 共享的
+// env 测试竞争锁惯例：起并入全 crate 共享的
 // `test_home::HOME_RACE_LOCK`（HTTP 测试经全局 chat_log 单例，与重定向
 // home 的模块互相踩会偶发 count 0——模块内私有锁挡不住跨模块窗口）。
 
@@ -414,7 +414,7 @@ fn test_concurrent_create_and_revoke_no_loss() {
 
 // ===== 回归锁：损坏注册表装载 loud + 恢复语义 =====
 
-/// 日志捕获 sink（/39 同形态）。DefaultGuard 必须由测试体
+/// 日志捕获 sink（39 同形态）。DefaultGuard 必须由测试体
 /// 持有——关在 setup 内会随 setup 返回卸载 thread-local subscriber，
 /// 之后的 emit 全部丢失（教训）。
 #[derive(Clone)]

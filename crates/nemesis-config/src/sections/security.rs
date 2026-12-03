@@ -88,7 +88,7 @@ pub struct SecurityConfig {
     // A-（复核）：typed 缺省必须是**空串**（= runtime 缺键
     // 语义，落 auditor 旧行为），不得物化裁决值——Dashboard 保存走 typed
     // round-trip，若 serde 缺省给 "allow"/"ask"，用户从未显式配置的部署
-    // 保存一次即被静默写入（缺键语义： 落 default_action、 旧
+    // 保存一次即被静默写入（缺键语义：落 default_action、 旧
     // fail-open——被替换成裁决值 = 语义漂移）。前端已按「缺键显示裁决
     // 默认、保存不写键」实现（SecurityView POLICY_KEYS + spec 钉死），
     // typed 侧对齐；`skip_serializing_if` 让未配置（空串）不落盘。用户

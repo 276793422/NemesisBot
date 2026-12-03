@@ -211,7 +211,7 @@ async fn overloaded_error_enters_rate_limit_loop_and_recovers() {
 
 #[tokio::test(start_paused = true)]
 async fn overloaded_exhausted_yields_structured_terminal_error() {
-    // 过载耗尽同样走结构化终局（不裸抛）； 起标签按真类
+    // 过载耗尽同样走结构化终局（不裸抛）；起标签按真类
     // 「上游过载」（环归类口径不变，只改展示层）。
     let provider = RateLimitedThenSuccess {
         calls: std::sync::atomic::AtomicUsize::new(0),

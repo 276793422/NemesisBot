@@ -775,7 +775,7 @@ async fn test_link_locally_closed_conn_evicted_then_fresh_dialed() {
 
 /// 回归锁：同 key 二次归还不得覆盖池内条目。
 /// per-node limit 允许同 node+address 并发租借（get 直接拨新不走池），
-/// 两条租借的 key 相同；旧实现顺序归还时 HashMap:insert 覆盖池内第一条，
+/// 两条租借的 key 相同；旧实现顺序归还时 HashMap::insert 覆盖池内第一条，
 /// 被覆盖连接 dial 时 forget 的 permit + node_count + active_count 三账
 /// 单位永久蒸发（泄漏单位不在池内，cleanup_dead 摸不到）——反复并发调用
 /// 即逼近 "connection limit reached" / "per-node limit reached" 假限流。

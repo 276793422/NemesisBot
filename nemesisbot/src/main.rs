@@ -26,7 +26,7 @@ mod agent_factory;
 /// 基础设施）；gateway boot 装配（post_agent seed 块）+ 进程槽供 WSAPI /
 /// 集群宣告消费。
 mod agents;
-/// 看板项目档案 goal （/ master 侧）：执行档案落地回灌 + 超限出卡
+/// 看板项目档案 goal （master 侧）：执行档案落地回灌 + 超限出卡
 /// （TransferSink on_landed/on_overlimit 回调入口）。
 #[cfg(all(feature = "board", feature = "cluster"))]
 mod board_archive_ingest;
@@ -235,7 +235,7 @@ mod logs_sweeper;
 #[cfg(feature = "loop")]
 mod loop_state_tool;
 /// stdio MCP server——NemesisBot 能力经 MCP 协议
-/// 暴露给 Claude Code / Cursor 等客户端； 式装配与 gateway 同源
+/// 暴露给 Claude Code / Cursor 等客户端；式装配与 gateway 同源
 /// （安全 8 层全量生效，MCP 出口不是安全旁路）。
 mod mcp_serve;
 /// #47 记忆投毒隔离的内容闸桥（W2 批三）：注入检测 + eval 规则双信号
@@ -381,8 +381,8 @@ mod vm_resources;
 mod plugin_lib;
 
 /// plugin_roaming 宿主装载器（C-ABI 解冻第二例：新式交互插件样板——
-/// 常驻服务 + 同步 FFI + vtable 双向回调； 起 feature 门已删，恒编译）。
-/// 装载/调用/停机三面：QUIC 中继服务端面自 起经本装载器
+/// 常驻服务 + 同步 FFI + vtable 双向回调；起 feature 门已删，恒编译）。
+/// 装载/调用/停机三面：QUIC 中继服务端面自起经本装载器
 /// 走插件（iroh 家族重依赖随迁出主二进制）。
 mod roaming_plugin_loader;
 
@@ -1002,7 +1002,7 @@ fn main() -> Result<()> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        // 限时收尾（同非 mac 入口 根修）：runtime drop = 立即
+        // 限时收尾（同非 mac 入口根修）：runtime drop = 立即
         // shutdown + 无限等，停机窗口里被唤醒任务的 timer 注册撞
         // TimerEntry panic。窗口内 runtime 正常运行，timer 注册合法。
         let result = rt.block_on(exec_worker::run());

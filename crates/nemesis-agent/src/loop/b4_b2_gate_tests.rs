@@ -286,7 +286,7 @@ async fn exclusive_gate_blocks_native_and_passes_binding_channel() {
 fn exclusive_provider_default_empty_and_wiring() {
     let agent_loop = gate_loop();
     // 缺省（未注入——独立装配形态，如本测试 / 集群 worker）→ 空表。
-    // 治理补全 起项目/selfbuilt loop 也经 register_connector_governance
+    // 治理补全起项目/selfbuilt loop 也经 register_connector_governance
     // 注入（全覆盖），不再是无注入的例子。
     assert!(agent_loop.current_exclusive_hidden_tools().is_empty());
 
@@ -335,7 +335,7 @@ async fn master_off_releases_exclusive_takeover() {
         "总开关开时独占直调必须被拦，实际: {out}"
     );
 
-    // 总开关关：独占闸一并释放（计划 语义）——原生工具回供给面 + 直调
+    // 总开关关：独占闸一并释放（计划语义）——原生工具回供给面 + 直调
     // 真正执行（connector 工具同时下线 = 用户在系统级显式放弃监管，能力
     // 不允许砖死在「两边都调不到」）。
     let cfg = write_config(&dir, r#"{"connectors": {"enabled": false}}"#);

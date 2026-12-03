@@ -226,7 +226,7 @@ pub fn build_agent_loop(
     agent_loop.set_commands_path(nemesis_path::resolve_commands_config_path_in_workspace(
         &shared.workspace_dir(),
     ));
-    // 内建示例管线插件（around 计时）——「插件」页 可展示/启停的对象。
+    // 内建示例管线插件（around 计时）——「插件」页可展示/启停的对象。
     // 经进程级单例槽注册（WSAPI plugins.set_metrics_enabled 翻转同一实例）。
     agent_loop.add_tool_hook(nemesis_agent::hooks::metrics_plugin_slot().clone());
     // 工具事件观察 hook——有订阅通道才挂（None = CLI/exec_worker 零开销）。
@@ -1208,7 +1208,7 @@ pub fn build_agent_loop(
     }
     // 行动代理：connector_find / connector_invoke 动态工具
     // 对 + 独占隐藏表供给器——装配细节收敛到
-    // [`register_connector_governance`]（治理补全 起主 loop 与统一工厂
+    // [`register_connector_governance`]（治理补全起主 loop 与统一工厂
     // 项目/selfbuilt loop 共用同一治理面装配）。
     #[cfg(all(feature = "security", feature = "connectors"))]
     register_connector_governance(&agent_loop, shared);
@@ -1216,7 +1216,7 @@ pub fn build_agent_loop(
     // 挂在 connector governance 之后（独立面，无 connectors 依赖）。
     register_hooks_tool(&agent_loop, shared);
     // 紫微系统.2：profile.tools[] → 动态工具注册（poll_report 可调；
-    // call_fn/hook_capture 诚实报 实装中）。config 闸同 WSAPI 门关；
+    // call_fn/hook_capture 诚实报实装中）。config 闸同 WSAPI 门关；
     // profile 新增后经 `ziwei.refresh` 幂等重注册（先清 zw_* 再装）。
     // 半热加载失配闸（BUG-1）：工具注册在 agent 构建时读 fresh
     // config，会话管理器却只在 gateway 进程启动时装进 OnceLock 槽——config
@@ -1232,7 +1232,7 @@ pub fn build_agent_loop(
             let n =
                 crate::ziwei_tools::register_profile_tools(&agent_loop, &shared.workspace_dir());
             crate::ziwei_tools::set_current_loop(agent_loop.clone());
-            // 配置期向导元工具（.8）：LLM 经 {action, params} 驱动 SetupManager。
+            // 配置期向导元工具：LLM 经 {action, params} 驱动 SetupManager。
             crate::ziwei_tools::register_bridge_tool(&agent_loop, &shared.workspace_dir());
             if n > 0 {
                 info!("[AgentFactory] ziwei dynamic tools registered ({n})");

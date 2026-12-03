@@ -177,7 +177,7 @@ impl ForgeDataProvider for FileForgeProvider {
         // （三轮审计）：source_node 是远端可控标识符——文件
         // 名成分前消毒（仓内单一真相源白名单段消毒，`../` 等映射 `_`，真
         // 实节点名逐字节不变），否则 `remote-{source_node}-{ts}.json` 可逃
-        // remote_dir 任意路径写（// 同族）。读侧 read_reflection_content
+        // remote_dir 任意路径写（同族）。读侧 read_reflection_content
         // 已有 `file_name()` 围栏，本修只补写侧。
         let safe_name = nemesis_utils::sanitize::sanitize_path_segment(source_node);
         let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S");

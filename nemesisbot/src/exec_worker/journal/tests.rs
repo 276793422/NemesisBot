@@ -235,7 +235,7 @@ fn intent_skipped_when_done_already_present() {
 }
 
 /// 盘写失败（`.runtime` 被文件占位 → 建目录失败）不再放弃记账：仍 admit
-/// 进内存环——进程内 replay at-most-once 保持；账本置不可信（见 用例）。
+/// 进内存环——进程内 replay at-most-once 保持；账本置不可信（见用例）。
 #[test]
 fn disk_write_failure_still_admits_to_memory() {
     let ws = tempfile::tempdir().unwrap();

@@ -58,7 +58,7 @@ impl TrustBook {
             return Ok(None);
         }
         // fsutil 剥 BOM 单一真相源（trust.toml 是手工管理面文件，与
-        // peers.toml 同暴露级； 横扫漏网补齐——记事本
+        // peers.toml 同暴露级；横扫漏网补齐——记事本
         // UTF-8-BOM 形态不再构成坏簿 fail-closed 的意外来源）。
         let text = nemesis_utils::fsutil::read_config_string(&path)
             .map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;

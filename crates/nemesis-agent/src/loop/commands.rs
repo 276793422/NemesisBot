@@ -295,7 +295,7 @@ impl AgentLoop {
         *self.chat_seq_lookup.write() = Some(f);
     }
 
-    /// 自定义 slash 命令改写（改写型，区别于内置命令的短路型）。 补齐后
+    /// 自定义 slash 命令改写（改写型，区别于内置命令的短路型）。补齐后
     /// 四段解析链（每段只在上一段未命中时生效）：
     ///
     /// 1. **自定义命令**：`/name args` → 命令表模板中的 `$ARGUMENTS` 替换为

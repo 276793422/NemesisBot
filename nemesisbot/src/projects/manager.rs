@@ -2,11 +2,11 @@
 //!
 //! 职责：按 projects registry 启动每个项目的常驻 AgentLoop（per-call mpsc
 //! 入站通道，与主 loop 的 adapter 同构），维护「会话 → 项目」归属索引，提供
-//! 优雅停机。bus 路由消费（主桥 skip 谓词 + 项目调度转发）在 接线；本模块
+//! 优雅停机。bus 路由消费（主桥 skip 谓词 + 项目调度转发）在接线；本模块
 //! 只提供路由纯函数与索引数据。
 //!
 //! 归属权威 = meta sidecar（`{session_stem}.meta.json` 的 project_id/
-//! project_path， 落地）；owner_index 是启动期从 sidecar 扫出的内存缓存，
+//! project_path，落地）；owner_index 是启动期从 sidecar 扫出的内存缓存，
 //! 的 sessions.create / fork 增量维护。
 
 use nemesis_agent::cc_hooks::WEB_SESSION_KEY_PREFIX;
@@ -27,7 +27,7 @@ use crate::agent_factory::SharedResources;
 mod tests;
 
 // ---------------------------------------------------------------------------
-// 路由决策纯函数（门测试对象； 主桥 skip 谓词与项目调度共用）
+// 路由决策纯函数（门测试对象；主桥 skip 谓词与项目调度共用）
 // ---------------------------------------------------------------------------
 
 /// 一条入站消息的去向。三值与 impl plan 的桥过滤语义一一对应：
@@ -521,7 +521,7 @@ impl ProjectLoopManager {
     }
 
     /// 项目会话绑定（sessions.create 带 project_id）：校验项目存在 +
-    /// 目录在 → 烧 sidecar project 字段（真相源 chat_log，与 读取端
+    /// 目录在 → 烧 sidecar project 字段（真相源 chat_log，与读取端
     /// 同一格式）+ 登记内存索引。返回绑定到的条目。
     pub fn bind_session(
         &self,
@@ -652,7 +652,7 @@ impl ProjectLoopManager {
     /// 文件三方对比 + 批量推进」（[`crate::vm_sync::open_work_gate`]——
     /// 基线在册且宿主无变更 = 零传输直通；首次 = 开工全量同步，分钟级
     /// 一次性成本； ④ 的开工闸语义——**轮边界批量对齐**，不做透明
-    /// 按需 fill）。双改冲突（宿主≠基线 且 VM≠基线）原样上抛，由
+    /// 按需 fill）。双改冲突（宿主≠基线且 VM≠基线）原样上抛，由
     /// [`Self::spawn_conflict_resolution`] 接管（审批卡三选项，文件粒度
     /// 隔离）。
     ///
@@ -1450,7 +1450,7 @@ struct ConflictResolutionTask {
 
 /// 冲突裁决编排（plan + 停车语义）：**挂起表先于裁决落**（全部
 /// 冲突文件的前置挂起——裁决卡挂着的三百秒窗口内，turn 末回传/手动
-/// commit 的 过滤靠它保护宿主改动不被 VM 版覆盖；落盘失败 = 整轮取
+/// commit 的过滤靠它保护宿主改动不被 VM 版覆盖；落盘失败 = 整轮取
 /// 消，连卡都不发）→ 逐文件一张审批卡（三选项，spawn_blocking 阻塞等
 /// 答）→ ① 记入 host-wins 清单（`apply_conflict_host_wins` 应用时解挂）
 /// / ② 前置条目保留（不进 VM；此后宿主重新改动该文件 = 手动合并完成，
@@ -1458,7 +1458,7 @@ struct ConflictResolutionTask {
 /// 照**（撤销本轮前置——回到「下轮开工闸重新检出重新问」的旧语义，也
 /// 不吞掉更早轮次遗留的旧条目）。① 逐条落盘（独立 internal_call + 基
 /// 线增量刷新；单条失败不拦其余，诚实汇总——失败条的挂起条目留在表
-/// 里， 过滤继续保护该文件）→ 回注消息。取消臂诚实出站告知且不改任
+/// 里，过滤继续保护该文件）→ 回注消息。取消臂诚实出站告知且不改任
 /// 何工作区文件（挂起表恢复快照 = 状态无痕）。
 ///
 /// broker 缺席（headless / 无人值守未接线）= 取消语义：不能悄悄选边。

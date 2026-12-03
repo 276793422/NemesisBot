@@ -1,4 +1,4 @@
-//! payload_file —— payload DLL 落盘与版本戳（.6）。
+//! payload_file —— payload DLL 落盘与版本戳。
 //!
 //! 决议 9：payload 双架构 DLL 编译期内嵌（feature 关 = 零字节），**首次使用**
 //! 写到 `<workspace>/tools/ziwei/`，`ziwei.payload_dir` 可显式覆盖。
@@ -41,7 +41,7 @@ fn sha256_hex(data: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// 1MB / 架构 体积闸（决议 9）。
+/// 1MB / 架构体积闸（决议 9）。
 const PAYLOAD_SIZE_CAP: usize = 1 << 20;
 
 /// 确保 payload 在磁盘上，返回绝对路径（attach 用）。

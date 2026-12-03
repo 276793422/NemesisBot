@@ -328,7 +328,7 @@ pub struct SecurityAuditor {
     /// 保持硬拦，**不进** exec_unknown_policy 开关）。由 security_setup 注入
     /// workspace root + home（含 `~` 形态）；空 = 未注入（跳过扫描）。
     protected_paths: RwLock<Vec<String>>,
-    /// 自杀硬拦豁免路径（A- 方案 1， 用户裁决）：workspace root。
+    /// 自杀硬拦豁免路径（A- 方案 1，用户裁决）：workspace root。
     /// 目标在豁免路径**之内**（不含自身）时「后代臂」不硬拦，交给正常治理
     /// （ABAC/exec_unknown_policy/审批）；本体/祖先/根/~ 等臂不受豁免影响。
     /// 空 = 未注入（三臂全开，旧行为）。
@@ -398,7 +398,7 @@ impl SecurityAuditor {
         *self.protected_paths.write() = normalized;
     }
 
-    /// 注入自杀硬拦豁免路径（A- 方案 1， 用户裁决）：workspace
+    /// 注入自杀硬拦豁免路径（A- 方案 1，用户裁决）：workspace
     /// root。目标在该路径**之内**（严格后代，不含自身）时「后代臂」不硬拦。
     /// 归一化方式与 protected_paths 一致（小写 + 反斜杠转正斜杠 + 去尾斜杠，
     /// 后代判定按字节前缀比较，尾斜杠残留会静默失配）。
@@ -665,7 +665,7 @@ impl SecurityAuditor {
     /// 审批通道在场判定——dispatch 凭据闸的跳过条件。
     /// headless / 裸装配无通道时闸不启用（行为与闸落地前一致）；与
     /// [`Self::request_limit_approval`] 的无通道 fail-closed 是有意分歧
-    /// （limits 基线=超限异常必须人裁，闸基线=现状合法调用，见 设计
+    /// （limits 基线=超限异常必须人裁，闸基线=现状合法调用，见设计
     /// 文档）。
     pub fn has_approval_channel(&self) -> bool {
         self.approval_manager
@@ -978,7 +978,7 @@ impl SecurityAuditor {
     }
 
     /// 免打扰是否生效（未装配或开关关 = false，行为与旧路径一致）。
-    /// 起可见（2026-11-23 ABCD 批 A）：dispatch 凭据闸 auto 臂消费——
+    /// 可见（2026-11-23 ABCD 批 A）：dispatch 凭据闸 auto 臂消费——
     /// 全局免打扰 ∨ 凭据开关任一开即凭据卡免卡（原始投诉根治）。
     pub fn approval_auto_enabled(&self) -> bool {
         self.approval_auto
@@ -1179,8 +1179,8 @@ impl SecurityAuditor {
 
         // 会话级全部放行（长任务）：RequireApproval
         // 且 ctx.session_key 命中启用集 = 自动放行（**含 force_approval 卡
-        // 与 CRITICAL**——裁决语义； 对 force 的跳过闸只管 pattern 记忆，
-        // 管不到本块）。优先级： 规则表 → 本块 → 免打扰 → 人工卡
+        // 与 CRITICAL**——裁决语义；对 force 的跳过闸只管 pattern 记忆，
+        // 管不到本块）。优先级：规则表 → 本块 → 免打扰 → 人工卡
         // （更具体的意图先落审计标记）。硬边界：Denied 根本到不了
         // RequireApproval；estop 冻结在上游 dispatch 已拦。ctx 缺席/无会话
         // 键（cron 等）= 无会话可挂，跳过本块（fail-safe 走后续路径）。
@@ -1216,7 +1216,7 @@ impl SecurityAuditor {
         // 免打扰开关（Part 2）：RequireApproval 且开关开 =
         // 自动放行（不弹卡）。优先级低于 pattern 记忆（上块先命中先走，本块
         // 轮不到）；guardian 二审/approval 弹窗/doom-loop 卡都在 manager 之后
-        // 或另行直调，不经本块（保持人工，计划 不动清单）。集群来源
+        // 或另行直调，不经本块（保持人工，计划不动清单）。集群来源
         // （worker auditor ask，channel=="cluster"）把该 (op,target,risk)
         // 落成持久 pattern 规则——同一节点后续同类操作命中规则即放行，
         // 无需每次经本开关；对话来源不落（用户只对当次操作点头）。
@@ -2037,7 +2037,7 @@ impl SecurityAuditor {
 // Internal helper functions
 // ---------------------------------------------------------------------------
 
-/// 自杀形态检测（exec/spawn 专用， 用户裁决硬拦）：破坏性删除
+/// 自杀形态检测（exec/spawn 专用，用户裁决硬拦）：破坏性删除
 /// 动词 + 递归旗标 + 删除目标命中保护路径（workspace root / home / `~` /
 /// 根 / `.` / `..` / `*` / `.git`）。判定窗口从动词起到下一个命令边界
 /// （`&&` `;` `||` `|` `&`）——`cd <workspace> && rm -rf build` 不误伤

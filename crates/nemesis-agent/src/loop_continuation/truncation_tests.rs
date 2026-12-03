@@ -1,6 +1,6 @@
 //! 集群续行循环的 max_tokens 截断判定 + 续写。
 //!
-//! 覆盖（执行清单 步骤 3）：截断判定纯函数三态（数值命中 / length
+//! 覆盖（执行清单步骤 3）：截断判定纯函数三态（数值命中 / length
 //! 回落 / escalated_to 防误判）、续写追加形态、空内容 2 连停、预算耗尽
 //! 诚实注记、截断带 tool_calls 丢弃。行为面用脚本化 provider 驱动完整
 //! handle_cluster_continuation（快照 → 续行 LLM 循环 → 出站）。
@@ -445,7 +445,7 @@ async fn continuation_escalation_respects_ceiling() {
     ]);
     let mut outbound_rx = run_continuation_with_ceiling(&provider, &HashMap::new(), 20_000).await;
 
-    // ceiling 20000 < 首升档 32768 → 全程不升档，行为与 基线一致：
+    // ceiling 20000 < 首升档 32768 → 全程不升档，行为与基线一致：
     // 三轮调用（截断→截断→终答）。
     assert_eq!(provider.call_count(), 3);
     let out = outbound_rx.try_recv().expect("final response sent");

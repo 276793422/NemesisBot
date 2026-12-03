@@ -408,7 +408,7 @@ pub fn resolve_cluster_config_path_in_workspace(workspace: &Path) -> PathBuf {
 }
 
 /// `<workspace>/config/config.quic.json` —— QUIC 中继配置（服务端 relay 段 +
-/// 客户端 client 段；QUIC 的配置不丢在集群里， 解耦；统一定义）。
+/// 客户端 client 段；QUIC 的配置不丢在集群里，解耦；统一定义）。
 pub fn resolve_quic_config_path_in_workspace(workspace: &Path) -> PathBuf {
     workspace_config_dir(workspace).join("config.quic.json")
 }
@@ -500,7 +500,7 @@ pub fn migrate_legacy_models_catalog_cache(home_dir: &Path) {
 //
 // 背景：全仓审计发现 peers.toml / state.toml / rpc_cache / logs/* /
 // sessions / state 等路径在 3+ crate 里各自 join（跨 crate 读/写对曾真实
-// 分叉过， 抓到 catalog 读写路径分叉）。本区把 workspace
+// 分叉过，抓到 catalog 读写路径分叉）。本区把 workspace
 // 布局的每个子目录收敛为唯一拼接点：改布局只改这里，消费方禁止各自拼。
 
 /// `<home>/workspace` —— 工作空间根。
@@ -800,7 +800,7 @@ pub fn resolve_board_backups_dir_in_workspace(workspace: &Path) -> PathBuf {
 
 /// `<workspace>/board/assets` —— 看板任务资产实体目录（Swarm：
 /// `assets/<ref>` 落盘实体、asset 表存索引；不设 TTL，随所属 issue 删除
-/// 级联清理）。写方 gateway（登记/下载端点）； 下载端点的白名单根。
+/// 级联清理）。写方 gateway（登记/下载端点）；下载端点的白名单根。
 pub fn resolve_board_assets_dir_in_workspace(workspace: &Path) -> PathBuf {
     workspace.join("board").join("assets")
 }
@@ -923,11 +923,11 @@ pub fn home_logs_dir(home_dir: &Path) -> PathBuf {
     home_dir.join("logs")
 }
 
-/// `<home>/logs/spill` —— 【已废弃位置， 迁回 workspace】LLM 请求
-/// 外溢目录的旧位置。 设计（docs/PLAN 更新清单 条目，本地档案）
+/// `<home>/logs/spill` —— 【已废弃位置，迁回 workspace】LLM 请求
+/// 外溢目录的旧位置。设计（docs/PLAN 更新清单条目，本地档案）
 /// 指定 `<workspace>/logs/spill`：spill 定位器文件必须落在
 /// `restrict_to_workspace` 限制范围内，agent 的 file 工具才读得到全文；
-/// 实现期曾漂移到 home 根，且 路径收敛只验证了内部一致性、
+/// 实现期曾漂移到 home 根，且路径收敛只验证了内部一致性、
 /// 未对照设计规格，把漂移固化了下来。新代码一律用
 /// [`resolve_spill_dir_in_workspace`]；本函数保留供历史 spill 数据迁移
 /// （把旧 `<home>/logs/spill` 内容搬进新根）参考。
@@ -936,7 +936,7 @@ pub fn resolve_spill_dir_for_home(home_dir: &Path) -> PathBuf {
 }
 
 /// `<workspace>/logs/spill` —— LLM 请求外溢目录（agent_factory 写 / Logs 页
-/// 读）。 设计指定位置：处于 restrict_to_workspace 限制范围内，agent 可
+/// 读）。设计指定位置：处于 restrict_to_workspace 限制范围内，agent 可
 /// 回读定位器指向的全文。
 pub fn resolve_spill_dir_in_workspace(workspace: &Path) -> PathBuf {
     logs_dir_in_workspace(workspace).join("spill")
@@ -1058,7 +1058,7 @@ pub fn resolve_config_path() -> PathBuf {
 }
 
 /// Fallback home directory when `resolve_home_dir()` fails.
-/// Exposed for testability； 起主 crate `common::resolve_home`
+/// Exposed for testability；起主 crate `common::resolve_home`
 /// 委托 [`resolve_home_dir`] 时同款兜底（home 解析单一真相源的组成部分）。
 pub fn fallback_home_dir(_: String) -> PathBuf {
     dirs::home_dir()
@@ -1274,7 +1274,7 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
 /// 覆盖 VCS/构建产物与运行时属主子树（会话流水、影子 git、rpc_cache、
 /// 看板 db、catalog 派生数据、热重载配置、sandboxie runtime、图像生成
 /// 产物）。补全常见构建/虚拟环境产物目录。
-/// 补 `images`（generate_image 落点， 上线
+/// 补 `images`（generate_image 落点，上线
 /// 时漏更——watch 把 agent 刚生成的图当外部修改注入上下文 + @补全把
 /// 二进制 PNG 当项目文件列出）。
 /// 补 `security_chain`（BUG-6：Merkle 审计链独立目录——checkpoint

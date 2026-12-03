@@ -468,7 +468,7 @@ fn package_prompt_and_annotations() {
     assert_eq!(snip.lines().count(), 4, "3 条 + 截断注记");
 }
 
-// ── 种子补充（.pdata / nopsled， 验收驱动）──────────────────────────
+// ── 种子补充（.pdata / nopsled，验收驱动）──────────────────────────
 
 #[test]
 fn pdata_absent_returns_none_and_nopsled_seeds_found() {

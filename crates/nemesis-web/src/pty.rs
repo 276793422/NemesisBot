@@ -1,6 +1,6 @@
 //! （devtool-upgrade）：WS PTY 内嵌终端（dashboard 终端 tab）。
 //!
-//! **人工通道，与 后台注册表是两回事**：（background_registry）是
+//! **人工通道，与后台注册表是两回事**：（background_registry）是
 //! agent 通道——agent 发起 `background_start`/`output`/`kill`，注册表管
 //! 生命周期；本模块是**人工通道**——dashboard 用户在浏览器里开交互终端
 //! （xterm.js ↔ ConPTY/Unix PTY），不经 agent loop、不进工具注册表、
@@ -167,7 +167,7 @@ fn read_terminal_config() -> Option<nemesis_config::TerminalConfig> {
 /// OnceLock first-wins 首装不可拆卸，装上后同 binary 里 models.rs
 /// `load_config` 的全局优先分支（`load_live()` 短路、忽略 home）会把依赖
 /// home 隔离的既有测试（handlers::tests 的 stress_* 家族）整体劫持到测试
-/// 夹具上（stress_100_* 三连红的根因， 根修）。
+/// 夹具上（stress_100_* 三连红的根因，根修）。
 #[cfg(test)]
 static TEST_TERMINAL_CFG: OnceLock<Option<nemesis_config::TerminalConfig>> = OnceLock::new();
 

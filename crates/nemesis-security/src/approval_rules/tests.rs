@@ -112,7 +112,7 @@ fn matches_rejects_blanket_star_suffix_pattern() {
 
 #[test]
 fn matches_tokenizes_quoted_targets() {
-    // 引号内空格照 分词语义匹配。
+    // 引号内空格照分词语义匹配。
     assert!(matches_rule(
         "process_exec",
         "node server.js *",

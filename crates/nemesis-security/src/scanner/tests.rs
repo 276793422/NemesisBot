@@ -3064,7 +3064,7 @@ async fn t11_eicar_png_blocked_by_scan_chain() {
     chain.add_engine(Box::new(T11EicarSimEngine));
 
     // 文件级路径语义：.png 规则放行 → 引擎读盘 → 判脏 → blocked 短路。
-    // **不写真签名**——本机 Defender 实时防护会在 std::fs:write 后立即
+    // **不写真签名**——本机 Defender 实时防护会在 std::fs::write 后立即
     // 隔离真 EICAR 文件（读盘错误 225），文件级用例与 Defender 天然竞态；
     // 真签名拦截覆盖在内容流（scan_content）+ clamav 协议级（mock clamd
     // INSTREAM）+ 在线 clamd 门控用例。这里用含 EICAR 标记的良性 REPLICA。

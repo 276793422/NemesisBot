@@ -1,4 +1,4 @@
-// Windows 基线专用（nightly 实证）：golden 基线把 环境
+// Windows 基线专用（nightly 实证）：golden 基线把环境
 // 快照段的 Windows 平台块（platform: windows / default_shell: cmd /
 // time_cmd: date /t…）整段钉死（归一化清单规则 4 只归一时间行，且头部
 // 「平台路径分隔符不出现在任何录制面」的假设不覆盖该段平台行变化），
@@ -11,9 +11,9 @@
 // golden transcript = 解剖的等价性最强证据：每个场景把**全部可观测输出
 // 向量**录成一份 JSON 基线（事件向量 / provider 实收 messages+tool_defs /
 // observer 事件 / instance history / chat_log jsonl 行 / boundary sidecar
-// 行）， 各 PR 重放后归一化逐字节 diff 必须为零。
+// 行），各 PR 重放后归一化逐字节 diff 必须为零。
 //
-// 基线在 物理拆分后的语义零变化代码上录制（nemesis-agent 2278 全绿），
+// 基线在物理拆分后的语义零变化代码上录制（nemesis-agent 2278 全绿），
 // 入库于 `loop/testdata/golden/<scenario>.json`。重录：GOLDEN_RECORD=1
 // cargo test -p nemesis-agent golden（仅允许伴随行为变更 PR）。
 //
@@ -509,7 +509,7 @@ fn assemble(scenario: &str, run: ScenarioRun) -> GoldenTranscript {
     }
 }
 
-// --- 场景（场景集；锚点对照见文件头 表） ---
+// --- 场景（场景集；锚点对照见文件头表） ---
 
 /// 纯问答：单轮 Accept 落地（6981 出口主路径）。
 #[tokio::test]

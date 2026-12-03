@@ -22,7 +22,7 @@
 //! 新的攻击面）→ 显式映射 `Internal`（LOW）。`background_steer`（
 //! 2026-11-03）：向自有任务 stdin 注入文本 = 操控进程行为，风险与起进程
 //! 同级 → 显式映射 `ProcessExec`（exec 类审批口径对齐，清单既定项）；steer
-//! 文本作为工具入参照常过注入检测层。 盲点修复后管线未知名 =
+//! 文本作为工具入参照常过注入检测层。盲点修复后管线未知名 =
 //! CRITICAL fail-closed，不再有「未知名放行」分支可搭（types.rs 表内
 //! 显式条目，例外语义保留但不再依赖兜底行为）。
 //!
@@ -127,7 +127,7 @@ impl JobStatus {
 /// 则自动钳到 `dropped`（数据已丢，调用方从 `dropped_bytes` 得知）。
 ///
 /// `pub(crate)`：delegate_registry（委派三动词）复用同一
-/// 环形缓冲语义——delegate 条目是「带 stdin 写口的 条目 + 协议抽取」，
+/// 环形缓冲语义——delegate 条目是「带 stdin 写口的条目 + 协议抽取」，
 /// 缓冲语义必须逐字节一致（offset 坐标跨工具族可迁移）。
 #[derive(Debug, Default)]
 pub(crate) struct OutputBuffer {
@@ -728,7 +728,7 @@ impl BackgroundProcessRegistry {
             None => (None, None),
         };
 
-        // 同 exec 的 管道必须由独立任务并发排干——否则长输出
+        // 同 exec 的管道必须由独立任务并发排干——否则长输出
         // 写满 ~64KB 管道缓冲会把子进程卡死在 write 上。stdout/stderr 合流
         // 追加进同一缓冲（保持产出顺序交错，与终端观感一致）；tee 在场时
         // 双写落盘（append-only 完整镜像）。JoinHandle 直接丢弃——任务随
@@ -1401,7 +1401,7 @@ pub(crate) fn build_platform_shell(command: &str) -> tokio::process::Command {
         c
     };
     // 环境凭据剥离：本函数自注释「与 ExecTool /
-    // AsyncExecTool 同语义」——语义含 剥离，此前漏接（后台命令与前台
+    // AsyncExecTool 同语义」——语义含剥离，此前漏接（后台命令与前台
     // exec 同为 LLM 驱动 spawn，echo 环境即可读凭据）。
     let stripped = nemesis_utils::env_sanitize::sanitize_tokio_command(&mut c);
     if stripped > 0 {

@@ -219,12 +219,12 @@ impl AgentHandler {
     ) -> Result<Option<serde_json::Value>, String> {
         // 可选 session_id——取消落在会话归属的 loop
         // （resolve_session_loop 单一裁决点：项目会话→项目 loop，其余→主
-        // loop）。 停止按钮修复收窄：带 session_id = 精确取消
+        // loop）。停止按钮修复收窄：带 session_id = 精确取消
         // 该会话（cancel_session），不再 cancel_all_sessions——loop 内其他
         // 并发会话不该被误伤（同 loop 令牌表 key 同构：两侧同走
         // `agent:main:session:{sanitize(sid)}`，server.rs:1858 派生 =
         // 此处构造）。cancelled 语义 = 0/1（会话有无在跑轮次）；cancelled=0
-        // 供前端 复位判定。不带 session_id = 主 loop 全取消（现状不变）。
+        // 供前端复位判定。不带 session_id = 主 loop 全取消（现状不变）。
         match data
             .as_ref()
             .and_then(|d| d.get("session_id"))

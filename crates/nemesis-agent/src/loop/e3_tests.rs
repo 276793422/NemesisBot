@@ -363,7 +363,7 @@ async fn stage_two_turns(tag: &str) -> (AgentLoop, String, tempfile::TempDir) {
     (al, key, dir)
 }
 
-/// 按 真实写入形态摆行：user 行带 checkpoint_turn 标记（run_agent_loop_
+/// 按真实写入形态摆行：user 行带 checkpoint_turn 标记（run_agent_loop_
 /// internal 的 append_chat_log_meta 同构）。
 fn e3_append(key: &str, role: &str, content: &str, turn: Option<usize>) {
     crate::chat_log::append_chat_log_meta(
@@ -613,7 +613,7 @@ async fn e3_edge_cases_empty_out_of_range_and_noop() {
     delete_chat_log(&empty_key);
 }
 
-// —— 行动代理 撤销一等动词：rewind_last_turn ——
+// —— 行动代理撤销一等动词：rewind_last_turn ——
 
 /// 撤销最后一轮：两轮会话 undo → turn 2 整轮移除（user 行一并，与
 /// `rewind_to_message` 的「保留 index 所在轮」语义不同）、文件回 turn 2

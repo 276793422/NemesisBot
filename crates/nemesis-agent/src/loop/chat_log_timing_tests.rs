@@ -76,7 +76,7 @@ fn timing_session_key(name: &str) -> String {
 /// 未知窗口模型的首个 turn 会落一条「压缩已停用」系统
 /// 注记，破坏本文件「完整轮恰好 +2 行」类精确断言。夹具统一给 test-model
 /// 钉已知窗口（config.json 唯一依据 fresh-read）→ 自动压缩路径惰性
-/// （信号远低于阈值），本文件继续只测 turn 持久化时序本身； 注记行为
+/// （信号远低于阈值），本文件继续只测 turn 持久化时序本身；注记行为
 /// 由 w1_w2_note_tests 专测。
 fn pin_known_window(al: &AgentLoop) {
     let cfg_path = std::env::temp_dir().join(format!(

@@ -15,7 +15,7 @@
 //! `fail_streak` `budget` `retry_exhausted` `worker_loop` `capability_fail`
 //! `infra` `defect_gate` `parent_unresolved` `project_unresolved` `no_match`
 //! `plan_exhausted` `llm_unavailable` `unsure` `redispatch_budget`
-//! `required_checks`（后三者为 回填：EscalateHuman 臂
+//! `required_checks`（后三者为回填：EscalateHuman 臂
 //! verdict 分型与必需检查契约闸一直在写这三个值，词表缺席致徽标落兜底）。
 //!
 //! `suggested_action` 枚举：`manual_check`（真机走查才需要人）/ `retry`

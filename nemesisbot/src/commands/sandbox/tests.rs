@@ -476,7 +476,7 @@ fn test_s11b_run_startexe_timeout_hang_tree_killed_false() {
 }
 
 // =========================================================================
-// wave_b（覆盖率补测）：CLI 编排层剩余可测臂。沿用 夹具
+// wave_b（覆盖率补测）：CLI 编排层剩余可测臂。沿用夹具
 // （临时 NEMESISBOT_HOME + GLOBAL_STATE_LOCK + 假 Start.exe），零 UAC /
 // 零真实引擎触碰：
 //   1) commit 失败臂：真落盘路径的父目录被普通文件占位 → commit_file 的
@@ -570,7 +570,7 @@ mod wave_b {
 
         // 指定盒在 ini 且 FileRootPath 存活 → vec![b.clone()] 后走完整
         // /terminate + delete_sandbox_silent（假 Start.exe = cmd.exe 副本，
-        // 与 已实证的同款调用形态，秒退无副作用）。
+        // 与已实证的同款调用形态，秒退无副作用）。
         run(
             SandboxCommand::Kill {
                 box_name: Some("WaveBBox".into()),

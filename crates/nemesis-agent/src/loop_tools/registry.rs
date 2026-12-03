@@ -188,7 +188,7 @@ pub struct SharedToolConfig {
     /// 后台进程注册表（gateway 级单例，跨 agent 重启
     /// 存活；Drop 时给残余任务发 kill 旗标）。Some 时注册
     /// background_start / background_output / background_kill /
-    /// background_steer 四动词（steer 为 扩展）。
+    /// background_steer 四动词（steer 为扩展）。
     /// None = 不注册（exec_worker 子进程——per-call 生命周期里起后台任务
     /// 必然孤儿，见 remote_executor_tool.rs 的 exec_async 注记；以及
     /// register_default_tools 基线/测试形态）。
@@ -988,7 +988,7 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
                 }
             };
             // rename 落盘闸宿主——与 web_fetch 的 ssrf 注入同构
-            // （SharedToolConfig.security 是 起的统一注入点）。
+            // （SharedToolConfig.security 是起的统一注入点）。
             // cfg 双形态：security feature 下字段是 Option<Arc<SecurityPlugin>>
             // （clone 增引用计数）；no-security 编译降级 Option<>（Copy 直接
             // 移动，clone 会吃 clone_on_copy）。此前注释「workspace 门禁不触发」

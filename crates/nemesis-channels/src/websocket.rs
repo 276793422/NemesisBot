@@ -195,7 +195,7 @@ pub struct WebSocketChannel {
     accept_task: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Handles to all reader tasks. Aborted on stop().
     reader_tasks: Arc<parking_lot::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
-    /// （web 通道 同款）：已做过「目标会话不属于当前
+    /// （web 通道同款）：已做过「目标会话不属于当前
     /// 连接」一次性 WARN 的 client_id 集合。断线重连后旧 chat_id 失效是
     /// 常态，逐条 WARN 刷屏无信息量——每目标只 WARN 一次，后续降 debug。
     dead_targets: parking_lot::Mutex<std::collections::HashSet<String>>,
@@ -219,7 +219,7 @@ impl WebSocketChannel {
         }
     }
 
-    /// （web 通道 同款）：死目标会话一次性留痕——
+    /// （web 通道同款）：死目标会话一次性留痕——
     /// 同 client_id 首次 WARN（带恢复路径说明），之后 debug。
     fn note_dead_target(&self, target_id: &str, chat_id: &str) {
         let first = self.dead_targets.lock().insert(target_id.to_string());

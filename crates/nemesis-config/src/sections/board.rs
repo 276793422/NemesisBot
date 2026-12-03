@@ -147,7 +147,7 @@ pub struct BoardFlagConfig {
     pub dispatch_timeout_secs: u64,
     /// sweep 扫描间隔秒数（默认 20s；不暴露到配置模板，供测试调快）。
     pub dispatch_sweep_interval_secs: u64,
-    /// 指派后自动派发（.5 接口预留；默认 false = 不自动派发）。
+    /// 指派后自动派发（接口预留；默认 false = 不自动派发）。
     /// 现阶段不做自动派发，但留出接口——置 true 后，
     /// `issue.assign` 指派给 worker 成功即自动走派发单一入口
     /// （dispatch_issue_core；失败不回滚指派，⛔ 系统评论留痕）。
@@ -184,7 +184,7 @@ pub struct BoardFlagConfig {
     /// [`BoardAutonomy`] 类型文档：与 unlimited_mode 正交并存，矛盾态在
     /// 加载期降级 / 面板保存硬拒两处拦截。
     pub autonomy: BoardAutonomy,
-    /// 停车场兜底派发档位（集群完备性加固 引入； 三档化，
+    /// 停车场兜底派发档位（集群完备性加固引入；三档化，
     /// 默认 `Role` = 角色缺失是常态：职能/tier 门槛随职能放开，但角色纪律
     /// 保留，不停车）。`Off` = 无人匹配即停车等节点；`Full` = 全松弛（角色
     /// 也放开）。所有档位：派发前落 ⚠ 系统评论留痕（松弛级说明）；无任何
@@ -236,7 +236,7 @@ pub struct BoardFlagConfig {
     pub attendance: BoardAttendanceConfig,
     /// worker 执行面配置（`board.worker` 段；B36 工具供给裁剪开关）。
     pub worker: BoardWorkerConfig,
-    /// 停车推送（`board.notify` 段；无人值守加固 批三）：看板任务
+    /// 停车推送（`board.notify` 段；无人值守加固批三）：看板任务
     /// 停车转人工时向已配置出站通道推一条停车摘要。三键全默认（关 +
     /// 空目标）= 完全 no-op，现网行为不变。
     pub notify: BoardNotifyConfig,
@@ -549,7 +549,7 @@ pub struct BoardReviewConfig {
     /// 恒转人工（返工修不了「无法判定」）。轮数按「返工：」前缀子单累计数计
     /// （含 cancelled——按尝试计不按存活计），超限保持转人工。
     pub parent_remediation_max: u32,
-    /// 瞬态失败退避重试上限（无人值守加固 批二；默认 **6**，**0 = 关**
+    /// 瞬态失败退避重试上限（无人值守加固批二；默认 **6**，**0 = 关**
     /// = 旧行为）。终态 fail_class 属瞬态集（llm_timeout/llm_rate_limit/
     /// llm_failure/empty_result——上游 failover 已耗尽的罕见事件）时，
     /// 退避 [`Self::transient_retry_delay_secs`] 后同目标重派给环境自愈
@@ -558,7 +558,7 @@ pub struct BoardReviewConfig {
     /// 内存计数按单累计，任一非瞬态 verdict / 超限 / 派发终态清零；
     /// 重启清零可接受（拥塞窗分钟级，重启即环境剧变）。
     pub transient_retry_max: u32,
-    /// 瞬态退避等待秒数（无人值守加固 批二；默认 60，**0 = 不等**——
+    /// 瞬态退避等待秒数（无人值守加固批二；默认 60，**0 = 不等**——
     /// 测试注入用）。复用评审侧延迟重评（`REVIEW_RETRY_DELAY_SECS`）
     /// 先例：立即重派大概率撞同一个拥塞。
     pub transient_retry_delay_secs: u64,
@@ -817,7 +817,7 @@ impl Default for BoardDossierConfig {
     }
 }
 
-/// 任务拆解配置（`board.plan` 段；Swarm；超时重拆四键 无人值守
+/// 任务拆解配置（`board.plan` 段；Swarm；超时重拆四键无人值守
 /// 硬化 #1——凡可致流程停滞处必有开关）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -826,7 +826,7 @@ pub struct BoardPlanConfig {
     pub model: Option<String>,
     /// 拆解后跳过人工确认闸直接建单派发（默认 false = 拆完等人确认）。
     /// 消费点：`issue_plan` 一段异步拆解产出 plan_ready 时现读本旗标，
-    /// true 即自动 confirm 发车（全自动流转 接线；planner 失败仍转
+    /// true 即自动 confirm 发车（全自动流转接线；planner 失败仍转
     /// 人工通知，不自动重试）。
     pub auto_confirm: bool,
     /// 单次拆解链超时阈值秒数（默认 1200 = 20 分钟，用户裁定；0 = 不限）。

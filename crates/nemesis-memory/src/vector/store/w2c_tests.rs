@@ -108,7 +108,7 @@ fn persist_entry_sync_storage_path_is_dir_errors() {
 fn delete_entry_with_unwritable_persist_path_still_deletes() {
     let dir = tempfile::tempdir().unwrap();
     // Persist 路径的父目录不存在：旧实现 File::create(tmp) 失败且全静默；
-    // 起走唯一临时名权威 helper——helper 自带
+    // 走唯一临时名权威 helper——helper 自带
     // create_dir_all，持久化反而成功（行为差异见下方断言），但本测试钉的
     // 核心契约不变：持久化成败不影响内存态 delete。
     let path = dir.path().join("missing_dir").join("v.jsonl");

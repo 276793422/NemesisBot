@@ -384,7 +384,7 @@ impl IRCChannel {
         .await
     }
 
-    /// send_raw 的可注入超时形态（测试用短窗验证 的
+    /// send_raw 的可注入超时形态（测试用短窗验证的
     /// 有界性；生产走 WRITE_TIMEOUT_SECS）。
     async fn send_raw_with_timeout(
         slot: &parking_lot::Mutex<Option<IRCWriter>>,

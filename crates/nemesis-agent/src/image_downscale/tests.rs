@@ -399,7 +399,7 @@ fn downscale_reports_honest_err_when_ladder_exhausted() {
 
 // 回归锁：输入文件字节超过 Limits.max_input_bytes → 诚实
 // Err 且不进入解码读入（旧形态对合法图片头 + 巨量垃圾尾部的文件会
-// `fs::read` 整包进内存——URL 侧 修的是同族问题，本地路径漏网）。
+// `fs::read` 整包进内存——URL 侧修的是同族问题，本地路径漏网）。
 #[test]
 fn test_input_bytes_cap_honest_reject() {
     let dir = TempDir::new("input_bytes_cap");

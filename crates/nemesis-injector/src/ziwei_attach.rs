@@ -1,4 +1,4 @@
-//! ziwei_attach —— 紫微系统运行态注入（.1）。
+//! ziwei_attach —— 紫微系统运行态注入。
 //!
 //! 对**已运行**进程注入 ziwei payload DLL：OpenProcess → VirtualAllocEx(参数块+stub)
 //! → CreateRemoteThread(stub)。stub 在目标进程内 LoadLibraryW(dll) →

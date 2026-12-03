@@ -1968,7 +1968,7 @@ mod cov_tests;
 // 观察包装器：审批/提问边界 → Notification
 // ---------------------------------------------------------------------------
 
-/// loop 提问端观察装饰（件3 层1）： doom-loop 审批卡与 结构化提问都
+/// loop 提问端观察装饰（件3 层1）： doom-loop 审批卡与结构化提问都
 /// 经 `AgentLoop::question_asker()` 槽（wiring.rs 的 setter 处包装）。ask
 /// 发起前发 `Notification`（kind=question, layer=loop），然后**无条件原样
 /// 委托**——装饰器改不了 outcome（红线靠类型不靠纪律）。
@@ -2018,9 +2018,9 @@ impl nemesis_types::agent::QuestionAsker for ObservingQuestionAsker {
 /// （通知先行于审批窗口，窗口本身就是秒级）。
 ///
 /// 覆盖面诚实边界（实施时逐点核对 auditor.rs）：auditor 的 manager 槽有
-/// **四个**调用点——guardian_failure 二审（381）/ rate-limit 升级审批
-/// （512）/ guardian verdict 二审（630）/ 管道 RequireApproval 交互审批
-/// （904）——包装槽即全覆盖。**不覆盖**：skill_manage 写审批与 memory 写
+/// **四个**调用点——guardian_failure 二审（:381）/ rate-limit 升级审批
+/// （:512）/ guardian verdict 二审（:630）/ 管道 RequireApproval 交互审批
+/// （:904）——包装槽即全覆盖。**不覆盖**：skill_manage 写审批与 memory 写
 /// 门（gateway 直接持有裸 manager Arc，不经 auditor 槽）。不宣称全覆盖。
 #[cfg(feature = "security")]
 pub struct ObservingApprovalManager {

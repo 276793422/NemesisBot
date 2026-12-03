@@ -334,7 +334,7 @@ fn test_watcher_remove_create_same_batch_surfaces_change() {
     // 排空残留事件，防止串批。
     while rx.try_recv().is_ok() {}
 
-    // 第二批：快速 先删→再写（同路径、同一防抖窗口——两操作间隔远小于
+    // 第二批：快速先删→再写（同路径、同一防抖窗口——两操作间隔远小于
     // 150ms，事件间 reset 语义保证同批）。
     let p = dir.path().join("notes.txt");
     std::fs::remove_file(&p).unwrap();

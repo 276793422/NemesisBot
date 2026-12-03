@@ -20,7 +20,7 @@
 //!
 //! 「恒编译」撞上 cluster 本身可裁——本模块引用的
 //! `nemesis_cluster` 依赖是 optional（随 cluster feature），minimal-IoT 等
-//! 关 cluster 的裁剪组合此前直接 编译红。修法 = 解析/桥接面整体
+//! 关 cluster 的裁剪组合此前直接编译红。修法 = 解析/桥接面整体
 //! cfg 门控（voice「未编译诚实报」同款惯例）：命令面（clap 枚举）恒注册、
 //! 清单稳定；cluster 关 = 三个动作执行面诚实报「未编译」。
 

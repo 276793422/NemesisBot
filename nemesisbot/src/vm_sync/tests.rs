@@ -861,7 +861,7 @@ fn browser_profile_excluded_uploads_admitted() {
     assert!(!admits(".browser-profile/Default/Cookies"));
     assert!(!admits(".browser-profile")); // 精确目录名边缘形态
     // uploads/ 刻意**不**排除：browser 截图落 <workspace>/uploads/，经
-    // vm_sync 回灌宿主 → vision 评审 同源。
+    // vm_sync 回灌宿主 → vision 评审同源。
     assert!(admits("uploads/browser-1730000000000.png"));
 }
 

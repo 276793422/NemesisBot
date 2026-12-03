@@ -32,7 +32,7 @@ fn keypair(seed: u8) -> (SigningKey, VerifyingKey) {
     (sk, vk)
 }
 
-/// env 根注入值：根证书 SHA-256 指纹 hex（64 字符， 形态）。
+/// env 根注入值：根证书 SHA-256 指纹 hex（64 字符，形态）。
 fn anchor_hex(h: &V4Harness) -> String {
     crate::hex_util::hex_encode(&h.h.root_anchor_fingerprint())
 }
@@ -564,7 +564,7 @@ fn nv_get_signature_detail_with_chain_and_truncation() {
 
 // ---------------------------------------------------------------------------
 // AGT 覆盖率批次：C ABI 剩余状态码臂——nv_list_signatures 非
-// UTF-8 路径（2）；nv_get_signature null 参数（1）/ 非 UTF-8 路径（2）/
+// UTF-8 路径（-2）；nv_get_signature null 参数（-1）/ 非 UTF-8 路径（-2）/
 // publisher（opus programName）穿透与 128B 截断臂。
 // ---------------------------------------------------------------------------
 

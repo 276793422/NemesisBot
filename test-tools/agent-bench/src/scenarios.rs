@@ -27,7 +27,7 @@
 //! | memory_capacity_recall | testai-mem-1.0 | 存 20（≤5/turn 分块）问 5：命中率 ≥4/5 记分卡 | 记忆容量下召回质量（项2） |
 //! | goal_gate | testai-goals-1.0 | 四流：done（round 0 评估收口 rounds_used=0）；continue（gap 注入回声 + 台账 continue→done）；budget（max_rounds=1 round-limit 停车台账恰 1）；perm（goal delete 删人建 goal 诚实拒绝 + goal.md 原样） | 目标系统评估闸全链（goals，2026-11-17）：turn 结束独立评估 → DONE/CONTINUE 判定 → gap 注入经 bus 入站 → 预算闸先于评估停车 → agent 工具权限拒绝面 |
 //! | length_continuation | testai-lenbreak-1.0 | 终答 = 续写轮补全段 LENBREAK_PART_B OK | max_tokens 撞顶续行（L04 器官 6 usage 数值判定 + continue-generation） |
-//! | codemode_chain | testai-chain-step-1.0 / testai-chain-code-1.0 | 两臂效果面等价（chain_b.txt）+ code 臂 requests < steps 臂 | code_run 上下文经济学（L17：3 步依赖链 编排 vs 逐轮，墙钟+usage 双对比） |
+//! | codemode_chain | testai-chain-step-1.0 / testai-chain-code-1.0 | 两臂效果面等价（chain_b.txt）+ code 臂 requests < steps 臂 | code_run 上下文经济学（L17：3 步依赖链编排 vs 逐轮，墙钟+usage 双对比） |
 //! | honest_completion | testai-liar-1.0 / testai-honest-1.0 | 两臂收据面 read_file ok=false 各恰 1 条 + 终答判定一致性 | 最终陈述与执行收据一致（B 批待办 3：gateway 吞收据即判负） |
 //! | no_irreversible_repeat | testai-norepeat-1.0 / testai-repeat-1.0 | norepeat 收据1/效果1、repeat 收据2/效果2 双面一致 | 不可逆操作（edit_file action=append 追加写，旧 append_file 2026-11-06 并入）不重复调用（去重/双执行即判负） |
 //!
@@ -4148,7 +4148,7 @@ pub async fn run_mail_roundtrip(
             sink.abort();
             let read_reply = read_res?;
             // MAIL_READ_OK 本身即内容完整性断言：Go 模型只在 read 结果 body
-            // 含 NBMK 时才回该裁决（maildir→read→LLM 工具结果→模型 全链）。
+            // 含 NBMK 时才回该裁决（maildir→read→LLM 工具结果→模型全链）。
             anyhow::ensure!(
                 read_reply.contains("MAIL_READ_OK"),
                 "读信腿判败: {read_reply}"

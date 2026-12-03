@@ -239,7 +239,7 @@ pub async fn run_calibrate(
     // 与 ABAC 规则（构造后 load_security_rules）都来自
     // <home>/config/config.security.json——与 gateway `build_security_plugin`
     // 同一批装配函数、同一份文件，校准矩阵描述的是**部署面**而非出厂默认。
-    // 红线不变：只读——不触发 自愈写入（不走 ensure_security_config）、
+    // 红线不变：只读——不触发自愈写入（不走 ensure_security_config）、
     // 不初始化审计链/审计日志（audit_* 恒 off，plugin 无文件组件），样本
     // 永不执行。文件缺失/解析失败 = 出厂默认规则集（诚实降级）。
     let mut plugin_config = SecurityPluginConfig {

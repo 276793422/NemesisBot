@@ -7,7 +7,7 @@
 use tracing::warn;
 
 // ---------------------------------------------------------------------------
-// 档案停摆哨兵（BUG- C 可观测； 实证 1.5h 双端「正常」死等
+// 档案停摆哨兵（BUG- C 可观测；实证 1.5h 双端「正常」死等
 // ——交付评论后变更集永不落地，master 只能干等 ingest 腿。链条必须自己喊出来）
 // ---------------------------------------------------------------------------
 
@@ -18,7 +18,7 @@ use tracing::warn;
 #[cfg(all(feature = "board", feature = "cluster"))]
 const INFLIGHT_MARKER: &str = "📦 交付已收，变更集在途";
 /// 停摆警示评论前缀（本 sweep 落；幂等：最新在途评论之后已有警示 = 不重复）。
-/// 单一真相源在 nemesis-board（issue.list attention 投影同源消费， 上移）。
+/// 单一真相源在 nemesis-board（issue.list attention 投影同源消费，上移）。
 // 唯一消费点在下方 gate 内的 sweep_archive_stalls——随其一起按 board+cluster
 // 裁剪（board 关时 nemesis_board 不在依赖图，常量留场 =）。
 #[cfg(all(feature = "board", feature = "cluster"))]

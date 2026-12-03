@@ -458,7 +458,7 @@ fn kill(paths: &nemesis_sandbox::SandboxPaths, box_name: Option<String>) -> Resu
     }
 
     for b in &boxes {
-        // Box-root existence check（eval clean_box 同款守卫， 实证）：
+        // Box-root existence check（eval clean_box 同款守卫，实证）：
         // 对 FileRootPath 已不存在的死段调 Start.exe 会挂死/弹 Code 3 对话框。
         // 死段（历史残留）没有活进程可杀——直接跳过 Start.exe，留给 eval 的
         // ini restore / strip 清理。
@@ -478,7 +478,7 @@ fn kill(paths: &nemesis_sandbox::SandboxPaths, box_name: Option<String>) -> Resu
         println!(
             "[sandbox] killing box {b}: /terminate + delete_sandbox_silent (engine stays up)..."
         );
-        // 命令语法（官方 StartCommandLine 文档， 查证）：
+        // 命令语法（官方 StartCommandLine 文档，查证）：
         // - 停盒内进程是【开关形式】"/terminate"——裸写 "terminate_all" 会被
         //   Start.exe 当成要启动的程序名 → "找不到指定程序"弹窗串（实錯：
         //   20 个盒 × 1 弹窗，用户屏幕实报）。
@@ -533,7 +533,7 @@ fn box_file_root(ini_path: &std::path::Path, section: &str) -> Option<std::path:
 /// 内完成（true=正常结束，false=超时已树杀）。超时树杀（taskkill /T 连孙
 /// 进程）+ WARN——一个坏盒不能卡死整轮 kill。
 ///
-/// 命令语法注意（官方 StartCommandLine 文档， 查证）：
+/// 命令语法注意（官方 StartCommandLine 文档，查证）：
 /// - 开关类（/terminate /reload /listpids）带斜杠；裸写会被当【要启动的
 ///   程序名】→ "找不到指定程序"弹窗串（实测翻车根源）
 /// - 位置命令类（delete_sandbox_silent 等）不带斜杠

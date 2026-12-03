@@ -1226,7 +1226,7 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
             if !cfg_path.exists() {
                 anyhow::bail!("Configuration not found. Run 'nemesisbot onboard default' first.");
             }
-            // 集群专业职能框架 守卫③：探针走对话/工具调用链路，图像协议
+            // 集群专业职能框架守卫③：探针走对话/工具调用链路，图像协议
             // 条目没有这些形状——诚实拒绝，不烧 8 次注定失败的 LLM 调用。
             {
                 let cfg: serde_json::Value =

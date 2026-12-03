@@ -10,7 +10,7 @@ use super::*;
 /// 保持旧行为（按进程 cwd 解析，基线/测试形态）。读族（read/list/delete/
 /// create_dir/delete_dir）此前不走本入口，exe 直启（cwd=部署目录）形态下
 /// 相对路径全部 File not found，且 restrict=true 时无第二道闸。
-/// 起 loop 写后钩子（format-on-save / 诊断回灌）同源
+/// loop 写后钩子（format-on-save / 诊断回灌）同源
 /// 消费本入口——执行器与钩子统一定义，故 pub(crate)。
 pub(crate) fn resolve_tool_path(
     path: &str,
@@ -762,7 +762,7 @@ pub(super) fn extract_edit_args(args: &str) -> Result<(String, String, String, b
 }
 
 /// 单条编辑替换决策的**单一真相源**（纯函数）——
-/// `edit_file`与 `multiedit`共用同一套匹配语义： 多命中
+/// `edit_file`与 `multiedit`共用同一套匹配语义：多命中
 /// 歧义提示 → 全量替换 → 五级模糊级联。错误文案与历史 edit_file
 /// 行为逐字一致（测试锁死）。
 pub(crate) struct EditOutcome {
@@ -823,7 +823,7 @@ pub(crate) fn apply_edit_to_content(
 
     // replace_all=true → 全部替换。注意 Rust 语义：`replacen(…, 0)` 是
     // 「最多换 0 处」（什么都不换）而非全量——全量是 `str::replace`
-    // （实施计划该处笔误，已按 核实现修订）。
+    // （实施计划该处笔误，已按核实现修订）。
     let new_content = if replace_all {
         content.replace(old_text, new_text)
     } else {

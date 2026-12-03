@@ -130,7 +130,7 @@ mod exec_capture_read_cap_tests;
 mod loop_tools_extra_tests;
 #[cfg(test)]
 mod skill_manage_tests;
-// install_skill 工具 漏斗接线回归（lockfile/origin
+// install_skill 工具漏斗接线回归（lockfile/origin
 // 记账凭证 + 门晚填槽时序 + slug/exists/force 语义）。
 #[cfg(test)]
 mod install_skill_funnel_tests;

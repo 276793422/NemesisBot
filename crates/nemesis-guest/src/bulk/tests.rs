@@ -1,5 +1,5 @@
 //! bulk 分块账与打包单测（宿主可跑的纯宿主面；带真实 VM 的全链路归
-//! guest 集成测试 full_chain）。 回归锁住在这里：分块账必须按 tar
+//! guest 集成测试 full_chain）。回归锁住在这里：分块账必须按 tar
 //! 实际长度计，头部开销漏算会让大变更集跨 4MiB 边界时截尾。
 
 #[test]
@@ -45,7 +45,7 @@ async fn bulk_delete_counts_deleted_and_missing() {
 #[test]
 fn pack_files_tar_len_exceeds_payload_sum() {
     // tar 头（512B/条目）+ 1024B 收尾块是真实开销——旧分块账（按 payload
-    // 字节和）漏了它，正是 截尾的根因。小包这里只验证不等式成立；
+    // 字节和）漏了它，正是截尾的根因。小包这里只验证不等式成立；
     // 跨界数学由 read_chunk_plan_boundaries 钉死。
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path();

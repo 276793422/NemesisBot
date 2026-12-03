@@ -1,4 +1,4 @@
-//! verify_policy 单测： 矩阵逐行钉死（消费版 / 锁定版两种 feature 形态
+//! verify_policy 单测：矩阵逐行钉死（消费版 / 锁定版两种 feature 形态
 //! 分别编译验证；锚存在性依赖构建环境，断言按 `ROOT_ANCHOR` 实际值分支）。
 
 use super::*;

@@ -86,7 +86,7 @@ impl Default for RelaySettings {
 
 /// roaming 叠加层开关（config.cluster.json 顶层 `roaming` 段解析产物）。
 ///
-/// 起只剩 enabled——QUIC 客户端/服务端配置全部迁
+/// 只剩 enabled——QUIC 客户端/服务端配置全部迁
 /// `config.quic.json`（[`super::quic_config`]）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RoamingOverlayConfig {

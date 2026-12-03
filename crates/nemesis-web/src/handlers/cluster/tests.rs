@@ -215,7 +215,7 @@ fn test_cluster_gate_payload_reads_both_config_layers() {
 
 #[tokio::test]
 async fn test_roaming_set_enabled_gate_write_and_plugin_absent_note() {
-    // QUIC 插件化 语义：身份备料面（keygen）在 plugin_roaming——闸写是
+    // QUIC 插件化语义：身份备料面（keygen）在 plugin_roaming——闸写是
     // 主操作照常落盘；插件缺席（测试环境桥空）= key_created=false + node_id
     // null + identity_note 诚实注记（闸写不回滚，gateway 启动时叠加层诚实
     // 降级）。插件在场的备料语义由 live 形态覆盖（本处是宿主面回归锁）。
@@ -265,7 +265,7 @@ async fn test_roaming_set_enabled_gate_write_and_plugin_absent_note() {
 #[test]
 fn test_roaming_enabled_write_preserves_relay_siblings() {
     // 回归锁：roaming.enabled 单键写曾整段替换 roaming 对象，把段内兄弟键
-    // 静默抹掉（relay WSAPI 面上线前修复）。 解耦后
+    // 静默抹掉（relay WSAPI 面上线前修复）。解耦后
     // QUIC 键真相源迁 config.quic.json，cluster.json 段内残留 = 无害遗留
     //（首读迁移只拷贝不删除）——单键写依旧不碰它们。
     let dir = tempfile::tempdir().unwrap();

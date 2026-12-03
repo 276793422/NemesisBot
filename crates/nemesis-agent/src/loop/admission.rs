@@ -911,7 +911,7 @@ impl AgentLoop {
         }
 
         // (devtool-upgrade): 用户直发远程编码任务派发——
-        // `/build <task> repo:<node>`。先于 精确匹配（带参形态与裸
+        // `/build <task> repo:<node>`。先于精确匹配（带参形态与裸
         // `/build` 天然互斥）；会话在此获取（Maintenance 同款，防并发回
         // 合踩会话）。session_key 用 route_message 现取。
         if let Some((task_text, node_id)) = parse_user_dispatch(&msg.content) {
@@ -1565,7 +1565,7 @@ impl AgentLoop {
         // 补齐（仅 Steer 模式——Queue/Reject 下 `!` 从来不是信号，busy 时
         // 同样不剥，两边一致保持字面量）；剥除走单一真相源
         // strip_steer_marker（剥一位：`!!x` → `!x` 即字面 `!` 转义，与
-        // shell 惯例同构）。剥除在 早落盘之前：jsonl user 行与模型所见
+        // shell 惯例同构）。剥除在早落盘之前：jsonl user 行与模型所见
         // 同为无标记形态，不产生「历史带 `!`、上下文没有」的漂移。
         let raw = msg;
         let msg: std::borrow::Cow<'_, nemesis_types::channel::InboundMessage>;
@@ -1597,7 +1597,7 @@ impl AgentLoop {
         // ×self-heal 交互修复（agent-bench context_integrity 实证）：
         // 先物化 store 条目、再落 chat_log user 行。新会话若 store 内存+盘双缺失，
         // get_or_create_instance 会走 rebuild_from_chat_log 自愈重建——而 chat_log
-        // 此刻已含本轮 user 行（下面的 早落盘），重建把它回放进模型上下文，
+        // 此刻已含本轮 user 行（下面的早落盘），重建把它回放进模型上下文，
         // run_with_trace 随后再 add 一次 → 首轮请求里用户消息出现两次，且随
         // turn 末 store 全量保存固化为整会话 off-by-one。get_or_create 内存命中
         // 即短路：先行物化 = 重建分支不可达；空条目只进内存不落盘（无垃圾文件）。
@@ -1661,7 +1661,7 @@ impl AgentLoop {
         // （@文件引用）：内联被引用文件内容。相对路径以 workspace 根为基准
         // 解析（与 read_file 同源，不再是 cwd 漂移基准）；安全闸与图片附加
         // 同一套管线（挂真实 SecurityPlugin 时 Layer 7 block_in_place，
-        // multi_thread runtime 为生产前提——同 注释）。
+        // multi_thread runtime 为生产前提——同注释）。
         let at_base = self
             .workspace_root
             .read()
@@ -1677,7 +1677,7 @@ impl AgentLoop {
             None,
         );
         // （多模态，goal）：统一图片附加——文本点名路径（检测）
-        // + media 引用（// 落盘产物）统一过安全闸（8 层管线全跑）产出
+        // + media 引用（落盘产物）统一过安全闸（8 层管线全跑）产出
         // **路径引用**；失败/拒绝诚实注明合并进轮次文本。注意：挂了真实
         // SecurityPlugin 时管线 Layer 7 会 block_in_place，须 multi_thread
         // runtime（gateway 生产 runtime 即是）。
@@ -1782,7 +1782,7 @@ impl AgentLoop {
         // Clean up cancellation token and release session.
         self.remove_cancel_token(&session_key);
         // release 经守卫 Drop（与旧显式 release_session 等价；panic 展开
-        // 路径由守卫兜底，见上方 注）。必须在 drain 之前
+        // 路径由守卫兜底，见上方注）。必须在 drain 之前
         // ——重注入的队首要能通过 gate 的 busy 判定拿到会话。
         drop(_busy_guard);
         // turn 收尾封印——本 turn 声明过的每个

@@ -110,7 +110,7 @@ pub struct WhatsAppConfig {
     pub enabled: bool,
     #[serde(default)]
     pub bridge_url: String,
-    /// 桥 API key（出站鉴权凭据； 补齐——通道侧 `api_key: Option<String>`
+    /// 桥 API key（出站鉴权凭据；补齐——通道侧 `api_key: Option<String>`
     /// 此前无 config 出口，装配点空串 → None）。支持 vault/env/yaml 引用。
     #[serde(default)]
     pub api_key: String,

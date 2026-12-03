@@ -9,7 +9,7 @@
 //! 命令族（实施计划锁定）：`vm.overview` / `vm.config.get` / `vm.config.set`
 //! / `vm.image.list` / `vm.image.build` / `vm.instance.list` /
 //! `vm.instance.sleep` / `vm.instance.wake` / `vm.instance.kill` /
-//! `vm.gc.run`； 自举族：`vm.bootstrap.status`（只读，无闸）/
+//! `vm.gc.run`；自举族：`vm.bootstrap.status`（只读，无闸）/
 //! `vm.bootstrap.install_qemu` / `vm.bootstrap.enable_accel`（enabled 闸）。
 //! 未装配（headless / 独立 web 测试 / `vm` feature 关）时
 //! handler 不注册，命令诚实未知。
@@ -85,7 +85,7 @@ pub trait VmBridge: Send + Sync {
     async fn try_start(&self) -> Result<serde_json::Value, String>;
 
     /// 试玩实例内执行 shell 命令（guest `exec` 工具；未运行时自动先
-    /// ensure_running）。`timeout_secs`： 可选超时透传（秒；None=guest
+    /// ensure_running）。`timeout_secs`：可选超时透传（秒；None=guest
     /// 缺省 60s（口径），>600 由 handler 钳制到 guest 硬上限——慢命令
     /// 如 apt 全程不再假超时）。**enabled 闸**；estop 冻结闸在 handler 层。
     async fn try_exec(

@@ -106,8 +106,8 @@ fn cmds_of<'a>(reg: &'a [(String, Vec<&'static str>)], module: &str) -> &'a [&'s
         .unwrap_or(&[])
 }
 
-/// 无 feature 闸的 33 个模块（register_all 的无条件注册段； 起
-/// 含 projects，起含 canvas， 起含 roles——角色目录
+/// 无 feature 闸的 33 个模块（register_all 的无条件注册段；
+/// 含 projects，含 canvas，含 roles——角色目录
 /// WSAPI 含 selfupdate——版本自切换通道；
 /// 含 quic——QUIC 中继 WSAPI（与集群解耦，零 Cluster 类型依赖）；
 /// 含 proxy——独立代理配置 config.proxy.json 读写面，
@@ -267,7 +267,7 @@ fn registry_anchor_commands_present() {
     assert!(cmds_of(&reg, "knowledge").contains(&"get"));
     assert!(cmds_of(&reg, "knowledge").contains(&"set"));
     // （机制加固）：评审重触发入口（模块内无条件注册，钩子
-    // 未安装时诚实报错）。模块本体 起随 board feature 门控。
+    // 未安装时诚实报错）。模块本体起随 board feature 门控。
     if cfg!(feature = "board") {
         assert!(cmds_of(&reg, "board").contains(&"review.retrigger"));
     }

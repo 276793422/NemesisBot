@@ -128,7 +128,7 @@ fn empty_reasons_get_honest_note() {
 
 // ---------- #0 前置修复回归：AutoAccept → on_issue_settled 补派链 ----------
 //
-// 断链回归（全自动流转 交付物 #0）：AutoAccept 收货必须触发
+// 断链回归（全自动流转交付物 #0）：AutoAccept 收货必须触发
 // `on_issue_settled`（父单状态同步 + 依赖子单补派）——修复前
 // `transition_issue(done)` 后直接返回，依赖子单停在 backlog 永不派出、
 // 父单永不收口。夹具：parent + sub1 + sub2（sub2 依赖 sub1，显式 worker
@@ -689,8 +689,8 @@ async fn anchor_fail_short_circuits_llm_and_redispatches() {
     use nemesis_board::IssueStatus;
 
     let (deps, ws) = review_deps("anchor-fail");
-    // 失败锚点用 re: 形态（交付文本不含该标志 → FAIL）。 拓扑硬闸
-    //拒绝 远端目标 + file: 锚点 派发，重派臂要真发车，
+    // 失败锚点用 re: 形态（交付文本不含该标志 → FAIL）。拓扑硬闸
+    //拒绝远端目标 + file: 锚点派发，重派臂要真发车，
     // 锚点集必须对远端合法。
     let issue = issue_in_review_cluster(
         &deps.store,
@@ -1255,7 +1255,7 @@ async fn parent_anchor_pass_falls_through_to_semantic_gate() {
 }
 
 // ---------------------------------------------------------------------------
-// 全自动流转： 工具模式 / 换节点重派 / 预算保险丝 / 取证
+// 全自动流转：工具模式 / 换节点重派 / 预算保险丝 / 取证
 // 提示词与路由表 / estop 三态停车 / 项目收口落盘
 // ---------------------------------------------------------------------------
 
@@ -1442,7 +1442,7 @@ async fn d3_single_dispatch_stays_same_worker() {
 async fn d3_two_consecutive_same_switches_to_unused_ranked_peer() {
     let (deps, _ws) = review_deps("d3-switch");
     // 注入一个在线 worker 节点（handle_discovered_node 置 Online；rpc_port=0
-    // 会被 闸拒绝，必须给非零端口）。
+    // 会被闸拒绝，必须给非零端口）。
     deps.cluster.handle_discovered_node(
         "node-b",
         "Node-B",
@@ -3300,7 +3300,7 @@ async fn estop_release_watcher_drains_parked_queue() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ===== 项目收口聚合下钻 + 转人工评论去重（双端真机 根修）=====
+// ===== 项目收口聚合下钻 + 转人工评论去重（双端真机根修）=====
 
 /// 项目收口的锚点实核文本必须含叶子子单的交付评论：worker 交付落在子单、
 /// 父单自身无 Delivery 时，聚合下钻后 `re:` 锚点应 PASS（进入 LLM 臂；loop
@@ -3662,7 +3662,7 @@ async fn p2a_capability_fail_blocks_blind_same_target_redispatch() {
     use nemesis_board::{CommentType, IssueStatus, NewComment};
 
     let (deps, _ws) = review_deps("p2a-cap-block");
-    // re: 失败锚点（远端派发合法形态， 拓扑硬闸不拦）——闸的拦截效果
+    // re: 失败锚点（远端派发合法形态，拓扑硬闸不拦）——闸的拦截效果
     // 由此可完全归因于能力类失败保护，而非拓扑硬闸误伤。
     let issue = issue_in_review(
         &deps.store,
@@ -4343,7 +4343,7 @@ async fn token_budget_fail_class_stops_redispatch_even_unlimited() {
 
 #[test]
 fn test_project_archive_root_guards_none_missing_and_existing() {
-    // None（存量项目未绑定）/ 不存在路径 / 存在目录 三态。
+    // None（存量项目未绑定）/ 不存在路径 / 存在目录三态。
     assert!(super::project_archive_root(None).is_err());
     assert!(super::project_archive_root(Some("Z:/definitely/not/here-nb")).is_err());
     let dir = std::env::temp_dir().join(format!("nb-summary-root-{}-guard", std::process::id()));
@@ -4927,7 +4927,7 @@ fn artifacts_evidence_skips_large_and_binary_files_from_content_but_lists_them()
     let root = std::env::temp_dir().join(format!("u3f6-d-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    // 大文本（> 64KB 节选上限）：列清单不附内容。 上限 8KB→64KB
+    // 大文本（> 64KB 节选上限）：列清单不附内容。上限 8KB→64KB
     // （项目收口误升级根修：白盒验收报告 12.9KB 被旧上限整文件排除）。
     let big = "x".repeat(70 * 1024);
     std::fs::write(root.join("big.txt"), &big).unwrap();
@@ -5166,7 +5166,7 @@ fn discipline_evidence_renders_declaration_and_falsification_from_commit() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-// ---- S- 迟到评审守卫（showcase 复跑 实证）----
+// ---- S- 迟到评审守卫（showcase 复跑实证）----
 
 #[test]
 fn stale_review_guard_passes_in_review_and_discards_after_manual_move() {
@@ -5179,7 +5179,7 @@ fn stale_review_guard_passes_in_review_and_discards_after_manual_move() {
         "in_review 单据的评审结论应放行"
     );
 
-    // 人工干预在先（cancel→reopen， 实证路径）→ 结论丢弃 + 审计留痕。
+    // 人工干预在先（cancel→reopen，实证路径）→ 结论丢弃 + 审计留痕。
     let reviewer = nemesis_board::Actor::agent("human-admin");
     deps.store
         .transition_issue(issue.id, IssueStatus::Cancelled, &reviewer)
@@ -5214,7 +5214,7 @@ fn stale_review_guard_passes_in_review_and_discards_after_manual_move() {
     assert_eq!(details["verdict"], "PASS");
 }
 
-/// 复刻 实证全链（showcase 复跑）：mock provider 在评审
+/// 复刻实证全链（showcase 复跑）：mock provider 在评审
 /// LLM「在飞」期间执行人工 cancel→reopen（真实时序——起点校验时单据还在
 /// in_review，结论返回时已被人工改走），并返回合法 PASS 结论 → 迟到 PASS
 /// 必须整体让位：不落「验收通过」评论、不置 done、不重派（backlog→done
@@ -5470,7 +5470,7 @@ fn delivered_issue(
     issue
 }
 
-/// 指定创建者的待验单（admin 创建者用于 @人 断言）。
+/// 指定创建者的待验单（admin 创建者用于 @人断言）。
 fn issue_in_review_as(
     store: &nemesis_board::BoardStore,
     title: &str,
@@ -6964,7 +6964,7 @@ fn typed_blocks_json() -> serde_json::Value {
     })
 }
 
-// 回归锁（原诊断探针翻转）：真实「纯删除」交付在 后是完整的证据面——
+// 回归锁（原诊断探针翻转）：真实「纯删除」交付在后是完整的证据面——
 // capture 侧 files 恒序列化且含 delete 条目（old_sha256 承载证据），形态闸
 // kind 分臂放行，评审通过离开 InReview。
 #[tokio::test]
@@ -7172,7 +7172,7 @@ async fn evidence_typed_checks_bad_entry_fails() {
 async fn evidence_typed_absent_with_strict_on_fails() {
     use nemesis_board::IssueStatus;
 
-    // 严格闸开 + files 缺席（旧 形态交付）= FAIL：git 交付都应可派生
+    // 严格闸开 + files 缺席（旧形态交付）= FAIL：git 交付都应可派生
     // files，缺席 = 证据面残缺。checks 缺席照常可选（不因 checks 拦人）。
     let (deps, _ws, issue_id) = evidence_gate_fixture(
         serde_json::json!({
@@ -7710,7 +7710,7 @@ async fn anchor_ac_forces_selfcheck_even_when_global_switch_off() {
 }
 
 // ===== 降级交付游标不得被验收流程评论抢走（子单 22）=====
-// worker 非结构化交付走 write_back 降级臂落 Comment 形态； 自检挂起评论
+// worker 非结构化交付走 write_back 降级臂落 Comment 形态；自检挂起评论
 //（author=评审节点，同为 agent+Comment 形态）晚于交付写入时，二段验收的
 // worker_report 游标曾被它抢走 → 锚点对「⏳ 验收暂缓…」文本判定必 FAIL，
 // 重派/换节点均不可自愈（三连败转人工）。修复：fallback 限定作者 = 最新
@@ -8682,7 +8682,7 @@ async fn selfcheck_second_stage_error_escalates_honestly() {
 #[tokio::test]
 async fn selfcheck_suspension_comment_never_serves_as_worker_report() {
     use nemesis_board::{CommentType, IssueStatus};
-    // Extended Tests /T-MRG in_review 停车根因回归锁： 锚
+    // Extended Tests /T-MRG in_review 停车根因回归锁：锚
     // 点强制自检在二段评审前挂「⏳ 验收暂缓」（评审者自己 agent 署名），
     // 二段的交付回退（无结构化 Delivery → 最近 agent 评论）此前抓到这张
     // 比 worker 汇报更新的自述评论 → re: 交付文本锚点必假红 → FAIL → 重
@@ -8982,13 +8982,13 @@ async fn w5_redispatch_budget_breach_warns_and_continues_when_unlimited() {
     );
 }
 
-/// 重派决策④： 换节点发车全链 —— node-c 连败 2 轮 + 在线 node-b →
+/// 重派决策④：换节点发车全链 —— node-c 连败 2 轮 + 在线 node-b →
 /// 🔁 换节点评论 + 派发记账落到新 worker。
 #[tokio::test]
 async fn w5_redispatch_switch_comment_and_dispatch_to_fresh_node() {
     use nemesis_board::IssueStatus;
     let (deps, _ws) = review_deps("w5-switch");
-    // 在线候选（rpc_port 非 0 过 闸；node-c 已是历史，ranked 次优 = node-b）。
+    // 在线候选（rpc_port 非 0 过闸；node-c 已是历史，ranked 次优 = node-b）。
     deps.cluster.handle_discovered_node(
         "node-b",
         "Node-B",
@@ -10918,7 +10918,7 @@ fn execution_evidence_inventory_paths_roundtrip_through_evidence_tool() {
 
 /// 循环升级防抖（用户裁决）：升级停车（最近 auto_decide =
 /// parent_escalate_human）且其后无 admin 活动 = 人工未表态——钩子触发的
-/// 复评必须跳过：不烧 LLM、不落新评论、决策词不被反复覆盖。 实证
+/// 复评必须跳过：不烧 LLM、不落新评论、决策词不被反复覆盖。实证
 /// 的 20:45/20:50/22:01 三连升级就是本测钉死的病灶。
 #[tokio::test]
 async fn parent_escalated_park_blocks_hook_rereview_until_admin() {
@@ -11192,7 +11192,7 @@ fn parent_ac_section_injected_for_rework_children() {
     assert!(section.contains("不阻塞自动验收判定"), "口径原文必须在场");
     assert!(section.contains("以口径为准"), "冲突裁决指引必须在场");
 
-    // 真·空 AC 父单 = 诚实跳过（None，不注入空节）。 契约更新：
+    // 真·空 AC 父单 = 诚实跳过（None，不注入空节）。契约更新：
     // store 建单自动生成 AC——须本地抹掉生成值才能测 None 臂。
     let mut bare = store
         .create_issue(nemesis_board::NewIssue {

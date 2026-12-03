@@ -76,13 +76,13 @@ CREATE INDEX IF NOT EXISTS idx_request_logs_status
     ON request_logs(status_code);
 "#;
 
-/// v2 → v3（P2B 模型工具健康）：按 天×模型 聚合的工具调用 /
-/// 参数校验失败计数。 根修配套——worker 端 validation_budget 失败
+/// v2 → v3（P2B 模型工具健康）：按天×模型聚合的工具调用 /
+/// 参数校验失败计数。根修配套——worker 端 validation_budget 失败
 /// （A 端 fail_class 只能看到「失败了」）在此沉淀为可观测的长期趋势，
 /// `models.health`（WSAPI/Dashboard）据此给出 tier 校准建议。
 ///
 /// 与 request_logs 的关系：request_logs 一行 = 一次 LLM 请求（模型维度
-/// 已有）；本表一行 = 天×模型 的工具调用累计（工具维度此前无账）。
+/// 已有）；本表一行 = 天×模型的工具调用累计（工具维度此前无账）。
 /// upsert 增量写（每次工具调用 ~µs，相对秒级工具耗时忽略不计）。
 const SCHEMA_V3: &str = r#"
 CREATE TABLE IF NOT EXISTS tool_validation_stats (
@@ -105,7 +105,7 @@ CREATE TABLE IF NOT EXISTS guard_event_stats (
 );
 "#;
 
-/// v3 → v4（工具使用率账）：按 天×工具 聚合的**真实执行**调用计数
+/// v3 → v4（工具使用率账）：按天×工具聚合的**真实执行**调用计数
 /// （拒绝不计——`checks_capture::classify_result` None 臂在 dispatch
 /// 包装层短路）。`tools.list` 的 `usage_count` 面（Dashboard/工作流
 /// 工具选择器按使用率排序）数据源；与 tool_validation_stats 互补——

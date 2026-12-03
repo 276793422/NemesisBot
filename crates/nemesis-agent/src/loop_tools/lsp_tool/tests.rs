@@ -249,7 +249,7 @@ fn with_manager_shares_the_singleton() {
     );
 }
 
-/// 默认构造（兜底路径）自建 manager——与 前行为一致，不碰全局状态。
+/// 默认构造（兜底路径）自建 manager——与前行为一致，不碰全局状态。
 #[test]
 fn new_builds_its_own_manager() {
     let t = LspTool::new(None, None);
