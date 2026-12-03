@@ -221,7 +221,7 @@ pub mod priority {
 pub mod dispatch_state {
     /// 已派发，等 worker 回报（peer_chat_callback）。
     pub const DISPATCHED: &str = "dispatched";
-    /// worker 已出队开跑（goal / 重平衡信号：queued vs executing 的
+    /// worker 已出队开跑（goal 重平衡信号：queued vs executing 的
     /// 分界——重平衡只挪 queued 单，running 单不可迁移）。由 worker 出队时
     /// 经 nb_bus `task.started` 上报（信封 ns="task"）。
     pub const RUNNING: &str = "running";

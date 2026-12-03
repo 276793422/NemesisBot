@@ -195,7 +195,7 @@ pub struct BoardFlagConfig {
     /// 大小写不敏感）。Some 且该节点不在线 = 诚实停车**不悄悄换人**（钉住
     /// 即点名）；None = 在线节点里松弛排序自动选。
     pub dispatch_fallback_target: Option<String>,
-    /// 派发准入控制（goal /；默认 1）：自动派发链里，目标 worker 的
+    /// 派发准入控制（goal；默认 1）：自动派发链里，目标 worker 的
     /// 在途派发数达到该上限 → 本单不派、留 backlog——新节点上线后由 sweep
     /// 自然承接（防「同波多就绪单全挤单 worker、后上线的设备接不到活」）。
     /// 0 = 不限（旧行为）。人工 `issue.dispatch` 显式派发不受此闸（人类明确
@@ -214,9 +214,9 @@ pub struct BoardFlagConfig {
     pub review: BoardReviewConfig,
     /// 自动流转预算保险丝（全自动流转；`board.budget` 段；0 = 该项关闭）。
     pub budget: BoardBudgetConfig,
-    /// 项目档案传输护栏（看板项目档案 goal /；`board.archive` 段）。
+    /// 项目档案传输护栏（看板项目档案 goal；`board.archive` 段）。
     pub archive: BoardArchiveConfig,
-    /// 合并冲突自动处置（看板项目档案 goal /；默认 false = human 档：
+    /// 合并冲突自动处置（看板项目档案 goal；默认 false = human 档：
     /// 项目域冻结等人工解，`project.resume` 续行）。true = auto 档：AI 硬解
     /// →机械失败重派原 worker→离线三轮接触→换人——项目不停摆为第一原则，
     /// 重派循环套既有预算保险丝打满转人工。开关只控制冲突处置策略，不改

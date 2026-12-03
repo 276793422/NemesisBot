@@ -5516,7 +5516,7 @@ fn remote_file_anchor_gate_ignores_unsafe_path_anchors() {
     );
 }
 
-// goal /+：board.project.progress 项目进度聚合
+// goal：board.project.progress 项目进度聚合
 // （环节计数/卡点环节/逐单环节数据——实机验收=goal §四 T-obs-2/3/4）。
 
 #[test]
@@ -5715,7 +5715,7 @@ fn test_project_progress_empty_and_stage_priority() {
     assert_eq!(out["stage"], "停车待恢复");
 }
 
-// goal /：派发准入控制（worker_max_inflight）纯函数判定。
+// goal：派发准入控制（worker_max_inflight）纯函数判定。
 // （自动链集成路径由 cluster-uat 双 worker 场景覆盖——本处钉判定语义。）
 
 #[test]
@@ -5740,7 +5740,7 @@ fn test_inflight_full_semantics() {
     assert!(!super::inflight_full(&load, "node-x", -1));
 }
 
-// goal /-E：标签授予台账（board_meta granted_tags）。
+// goal：标签授予台账（board_meta granted_tags）。
 
 #[test]
 fn test_grant_tags_to_node_store() {
@@ -5767,7 +5767,7 @@ fn test_grant_tags_to_node_store() {
     );
 }
 
-// goal / 回归：running 态派发的终结与在途判定（卡死类回归防线）。
+// goal 回归：running 态派发的终结与在途判定（卡死类回归防线）。
 
 #[test]
 fn test_running_dispatch_lifecycle() {
@@ -6012,7 +6012,7 @@ async fn mutex_deferred_single_dispatches_after_conflict_settles() {
 
 // 匹配失败明细（goal 复核补齐）：match_failure_detail
 // 纯函数直测（函数注释声称「单测直测」但首轮落地遗漏测试）+
-// project_resume 无匹配候选附 match_detail（goal /D 顺序依赖条款）。
+// project_resume 无匹配候选附 match_detail（goal 顺序依赖条款）。
 
 #[cfg(feature = "cluster")]
 fn cand(id: &str, role: &str, tags: &[&str]) -> nemesis_board::PeerCandidate {

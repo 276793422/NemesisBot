@@ -142,14 +142,14 @@ pub trait TaskResultPersister: Send + Sync {
     ) -> Result<(), String>;
     /// Delete a task result (after successful callback).
     fn delete(&self, task_id: &str) -> Result<(), String>;
-    /// 任务到达终态钩子（看板项目档案 goal /；默认 no-op 兼容既有
+    /// 任务到达终态钩子（看板项目档案 goal；默认 no-op 兼容既有
     /// 实现与测试 fake）。无论回调成功/失败、无论 legacy/work-queue 路径，
     /// 任务终结时都会被调用——gateway 侧适配器在此触发执行档案入队
     /// （TransferOutbox::enqueue）。
     fn on_task_terminal(&self, _task_id: &str, _source_node_id: &str) {}
 }
 
-/// 任务接收钩子（看板项目档案 goal / worker 侧档案工作副本）。work-queue
+/// 任务接收钩子（看板项目档案 goal worker 侧档案工作副本）。work-queue
 /// 路径在 `handle()` 收到任务时调用：payload 带 `_baseline_commit`（档案
 /// 管线派发）= 解包基线工作副本并返回 prompt 工作目录段（追加进任务
 /// content）；`None` = 非档案任务，既有行为零改动。

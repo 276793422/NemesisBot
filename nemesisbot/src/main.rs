@@ -113,7 +113,7 @@ mod cluster_request_logger_observer;
 mod cluster_service;
 mod commands;
 mod common;
-/// 看板项目档案 goal /：冲突硬解执行体（auto 档——AI 硬解→机械失败
+/// 看板项目档案 goal：冲突硬解执行体（auto 档——AI 硬解→机械失败
 /// 重派原 worker→离线三轮接触→换人；budget 保险丝打满回落 human 档）。
 #[cfg(all(feature = "board", feature = "cluster"))]
 mod conflict_resolver;

@@ -1,4 +1,4 @@
-//! 项目档案里程碑写入（看板项目档案 goal /C）。
+//! 项目档案里程碑写入（看板项目档案 goal）。
 //!
 //! 五个里程碑（拆解/派发/交付/评审/状态）由**代码触发**（挂接点在
 //! nemesis-web `confirm_plan` / `dispatch_issue_core`、nemesisbot

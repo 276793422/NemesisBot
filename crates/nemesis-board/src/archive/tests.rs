@@ -1,4 +1,4 @@
-//! archive 项目档案目录测试（看板项目档案 goal /-；2026-09-17 补齐）。
+//! archive 项目档案目录测试（看板项目档案 goal；2026-09-17 补齐）。
 //!
 //! 覆盖：`sanitize_project_name` 纯函数矩阵（非法字符/连续塌缩/多字节截断/
 //! 空名兜底）、`default_directory` 序号分配与 canonical 去重、

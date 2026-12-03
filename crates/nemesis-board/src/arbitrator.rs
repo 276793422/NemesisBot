@@ -273,7 +273,7 @@ pub fn resolve_wake_targets(input: &WakeInput<'_>, nodes: &[NodeCandidate]) -> W
                 });
             }
         } else if token.to_lowercase() == "all" {
-            // @all 群发（goal /，计入）：唤醒全部在线其他节点；
+            // @all 群发（goal，计入）：唤醒全部在线其他节点；
             // 离线节点 → skipped(offline)，board.sync 补拉兜底。发送者本人
             // 由 push_target_or_skip 统一排除。额度三闸照常逐节点扣减。
             for node in nodes {

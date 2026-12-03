@@ -379,7 +379,7 @@ pub struct FsWatcherConfig {
     pub ignore: Vec<String>,
 }
 
-/// goal /：派发准入默认上限（单 worker 在途 1 单；0=不限）。
+/// goal：派发准入默认上限（单 worker 在途 1 单；0=不限）。
 pub(super) fn default_worker_max_inflight() -> i64 {
     1
 }

@@ -290,7 +290,7 @@ const SCHEMA_V10: &str = r#"
 ALTER TABLE project ADD COLUMN acceptance_criteria TEXT NOT NULL DEFAULT '';
 "#;
 
-/// v11（看板项目档案 goal / 取消单清理出口）：issue 加 hidden 列。
+/// v11（看板项目档案 goal 取消单清理出口）：issue 加 hidden 列。
 /// hidden = 取消单「永久收起」标记（列表页「清理」批量打标；任何前端
 /// 表面都不再出现，即使「显示已取消」开关打开）——board.db 仍保留行，
 /// 审计链完整（不做物理删除，与 goal §一 Out 硬删除边界一致）。
@@ -308,7 +308,7 @@ const SCHEMA_V12: &str = r#"
 ALTER TABLE project ADD COLUMN directory TEXT;
 "#;
 
-/// v13（看板项目档案 goal / 变更集归属）：task_id → 派发时 master 下发
+/// v13（看板项目档案 goal 变更集归属）：task_id → 派发时 master 下发
 /// 的基线 commit hex。worker 回传变更集按 `base_commit` 对照本表裁决归属
 /// （≠ 活跃 dispatch 轮次的基线 = superseded 丢弃 + 审计）。基线在
 /// dispatch_issue_core 基线推送成功后写入；无基线行 = 该派发未参与档案
@@ -321,7 +321,7 @@ CREATE TABLE IF NOT EXISTS dispatch_baseline (
 );
 "#;
 
-/// v14（看板项目档案 goal / 冲突漏斗）：project 加冲突冻结标志 +
+/// v14（看板项目档案 goal 冲突漏斗）：project 加冲突冻结标志 +
 /// 待补合并队列。`conflict_frozen` = 项目域冻结（真冲突 human 档停车；冻结
 /// 只限本项目，派发闸在 dispatch_issue_core，不动 ProjectStatus 状态机）。
 /// `pending_merges` = 冻结期在途交付的未合入变更集队列（JSON 数组，按完成

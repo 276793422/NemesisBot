@@ -231,7 +231,7 @@ impl ModuleHandler for BoardHandler {
                 let data = data.ok_or("missing data")?;
                 let issues = store.list_issues(&build_filter(&data)?)?;
                 let total = issues.len();
-                // goal /：逐单附环节（issue_stage 统一定义）——前端
+                // goal：逐单附环节（issue_stage 统一定义）——前端
                 // 子单行环节徽标数据源；加法变更，旧前端兼容。
                 // 拆解运行期投影：命中 RUNNING_PLANS
                 // 的单附 `planning: {elapsed_secs, attempt, phase}`（纯展示叠
@@ -1040,7 +1040,7 @@ impl ModuleHandler for BoardHandler {
                 let projects = store.list_projects()?;
                 Ok(Some(serde_json::json!({ "projects": projects })))
             }
-            // 项目进度聚合（goal /+）：带 project_id = 单项目（含逐单
+            // 项目进度聚合（goal）：带 project_id = 单项目（含逐单
             // 环节数据）；不带 = 全项目摘要（前端列表页一次拉取）。
             "project.progress" => {
                 let project_id = data
@@ -1119,7 +1119,7 @@ impl ModuleHandler for BoardHandler {
                     .get("auto_start")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                // 看板项目档案 goal /-：可选目录入参（None = 自动分配
+                // 看板项目档案 goal：可选目录入参（None = 自动分配
                 // `<workspace>/board-projects/<安全化名>/`）。解析/安全化/
                 // 重叠拒绝/四件套脚手架都在 `archive::resolve_project_directory`
                 // + `ensure_scaffold`（绑定不可变，此后无修改入口）。
