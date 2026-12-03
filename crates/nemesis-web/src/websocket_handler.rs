@@ -429,11 +429,9 @@ async fn run_send_writer<S>(
 /// Protocol-level cap on a single WebSocket message (hardening).
 /// 4 MB comfortably covers any legitimate chat frame (text + base64 images
 /// go through the HTTP upload endpoint, not raw WS), against axum's 64 MB
-/// default.
-const WS_MAX_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
-/// Protocol-level cap on a single WebSocket frame. A message may be split
-/// into fragments; each fragment is bounded by this (1 MB).
-const WS_MAX_FRAME_SIZE: usize = 1024 * 1024;
+/// default. 定义迁单一真相源 [`nemesis_utils::ws_first_auth`]（四升级面共用，
+/// BUG-20261203-039）——本模块保留同名 re-export 供既有引用与测试零改动。
+pub(crate) use nemesis_utils::ws_first_auth::{WS_MAX_FRAME_SIZE, WS_MAX_MESSAGE_SIZE};
 
 /// Handle WebSocket upgrade requests.
 ///

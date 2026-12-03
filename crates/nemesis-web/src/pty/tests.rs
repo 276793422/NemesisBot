@@ -715,3 +715,41 @@ async fn estop_engage_kills_session() {
     }
     DONE.store(true, std::sync::atomic::Ordering::SeqCst);
 }
+
+/// 超限消息在认证前推入 → 服务端在消息组装阶段即拒（协议级 4MB 单消息
+/// 上限，BUG-20261203-039）→ 连接断开，绝不全量缓冲 64MB 默认形态。
+/// 断开语义：读侧 Err（Space limit）或流结束皆算——tungstenite 超限走
+/// 协议错误路径，axum 侧 authenticate_socket 的 Ok(Some(Err)) 臂诚实收场。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oversized_message_before_auth_disconnects() {
+    let _g = TEST_LOCK.lock().await;
+    install_terminal_override();
+    ensure_test_manager();
+
+    let addr = start_server(make_state("sekret", None)).await;
+    let mut ws = connect_pty_raw(addr).await;
+    // 5MB 文本帧（> 4MB 单消息上限）：未认证连接直接推——修复前这条会被
+    // axum/tungstenite 默认 64MB 上限放行全量缓冲后再谈认证。
+    let oversized = "x".repeat(5 * 1024 * 1024);
+    let send = ws.send(WsMessage::Text(oversized.into()));
+    // 发送端可能因服务端提前断开而报错——两种结局都可接受，别让 send
+    // 的 Err 淹掉断言本体。
+    let _send_res = tokio::time::timeout(Duration::from_secs(10), send).await;
+    // 服务端必须在消息组装/解析阶段拒绝（连接死），而不是回 auth_err
+    // 继续等帧。
+    let closed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match ws.next().await {
+                None => return,
+                Some(Ok(WsMessage::Close(_))) => return,
+                Some(Err(_)) => return,
+                Some(Ok(_)) => continue,
+            }
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "oversized pre-auth message must get the connection killed (protocol-level cap)"
+    );
+}

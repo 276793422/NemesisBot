@@ -219,6 +219,12 @@ pub(crate) async fn handle_pty_upgrade(
     if state.estop.as_ref().is_some_and(|e| e.is_engaged()) {
         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "estop engaged").into_response();
     }
+    // 协议级消息/帧上限（BUG-20261203-039，主 /ws 同款硬化同步到本面）：
+    // 认证态机对入站帧是全量缓冲读——axum 默认 64MB 单消息 = 未认证连接
+    // 的廉价 DoS 放大器。PTY 输入是按键/粘贴与 control JSON，4MB 远超合法帧。
+    let ws = ws
+        .max_message_size(nemesis_utils::ws_first_auth::WS_MAX_MESSAGE_SIZE)
+        .max_frame_size(nemesis_utils::ws_first_auth::WS_MAX_FRAME_SIZE);
     ws.on_upgrade(move |socket| handle_pty_socket(socket, state, mgr.clone(), cfg))
 }
 

@@ -265,6 +265,13 @@ pub(crate) async fn handle_vm_display_upgrade(
         }
     };
     let agent = query.agent.unwrap_or_default();
+    // 协议级消息/帧上限（BUG-20261203-039，主 /ws 同款硬化同步到本面）：
+    // 认证态机对入站帧是全量缓冲读——axum 默认 64MB 单消息 = 未认证连接
+    // 的廉价 DoS 放大器。客户端上行只有 control/输入帧（桥层上游闸 1MB，
+    // MAX_UPSTREAM_FRAME），4MB 远超合法帧。
+    let ws = ws
+        .max_message_size(nemesis_utils::ws_first_auth::WS_MAX_MESSAGE_SIZE)
+        .max_frame_size(nemesis_utils::ws_first_auth::WS_MAX_FRAME_SIZE);
     ws.on_upgrade(move |socket| async move {
         // 会话体自 spawn（不交 axum 内联驱动升级 future）：句柄交 manager
         // track 带外持有——estop kill_all 直接 abort，不等会话循环从
