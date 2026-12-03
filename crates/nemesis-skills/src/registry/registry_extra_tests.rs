@@ -2,6 +2,7 @@
 //! install paths, and trait implementations.
 
 use super::*;
+use crate::test_util::test_tempdir;
 use crate::types::{
     GitHubSourceConfig as TypesGitHubSourceConfig, InstallResult, RegistryConfig, SkillContent,
     SkillSearchResult,
@@ -425,7 +426,7 @@ async fn test_search_all_handles_truncation_flag() {
 async fn test_install_calls_registry() {
     let manager = RegistryManager::new_empty();
     manager.add_registry(Arc::new(CountingRegistry::new("a")));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let version = manager
         .install("a", "pdf", dir.path().to_str().unwrap())
         .await
@@ -940,7 +941,7 @@ async fn test_skillregistry_delegation_github() {
     assert_eq!(content.slug, "pdf");
     assert!(content.content.contains("# pdf skill"));
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("pdf");
     reg.download_and_install("pdf", "latest", &target.to_string_lossy())
         .await
@@ -1033,7 +1034,7 @@ async fn test_skillregistry_delegation_clawhub() {
     let content = reg.get_skill_content("pdf").await.unwrap();
     assert!(content.content.contains("# clawhub pdf"));
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("out");
     let install = reg
         .download_and_install("pdf", "1.2.3", &target.to_string_lossy())

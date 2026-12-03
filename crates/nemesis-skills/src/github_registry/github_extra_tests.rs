@@ -2,6 +2,7 @@
 //! and uncovered branches.
 
 use super::*;
+use crate::test_util::test_tempdir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -643,7 +644,7 @@ async fn test_download_and_install_github_api_no_dir_prefix_returns_legacy() {
     };
     let mut reg = GitHubRegistry::from_source(&config);
     reg.base_url = server.uri();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let result = reg
         .download_and_install("pdf", "1.0", dir.path().to_str().unwrap())
         .await;
@@ -666,7 +667,7 @@ async fn test_download_and_install_skills_json_index_with_tree_download() {
 
     let mut reg = GitHubRegistry::from_source(&two_layer_config("org/repo"));
     reg.set_github_api_url(&server.uri());
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let err = reg
         .download_and_install("pdf", "1.0", dir.path().to_str().unwrap())
         .await
@@ -690,7 +691,7 @@ async fn test_download_skill_tree_no_files_under_prefix() {
 
     let mut reg = GitHubRegistry::from_source(&two_layer_config("org/repo"));
     reg.set_github_api_url(&server.uri());
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let err = reg
         .download_skill_tree("skills/pdf", dir.path().to_str().unwrap())
         .await
@@ -708,7 +709,7 @@ async fn test_download_skill_tree_http_error() {
 
     let mut reg = GitHubRegistry::from_source(&two_layer_config("org/repo"));
     reg.set_github_api_url(&server.uri());
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let err = reg
         .download_skill_tree("skills/pdf", dir.path().to_str().unwrap())
         .await

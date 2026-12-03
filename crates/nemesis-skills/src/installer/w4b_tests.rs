@@ -13,6 +13,7 @@
 //! 死 API；GitHub 安装统一走 `install_github`（plan+commit 完整漏斗）。
 
 use super::*;
+use crate::test_util::test_tempdir;
 use std::sync::Arc;
 
 /// 干净内容：过 security_check 不产生拦截。
@@ -133,7 +134,7 @@ fn installer_with_registry(
 
 #[tokio::test]
 async fn test_install_registry_success_writes_origin_tracking() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = installer_with_registry(dir.path(), FileWritingRegistry::new(CLEAN_CONTENT));
 
     let result = installer
@@ -161,7 +162,7 @@ async fn test_install_registry_success_writes_origin_tracking() {
 
 #[tokio::test]
 async fn test_install_registry_malware_blocked_removes_dir() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let registry = FileWritingRegistry::new(CLEAN_CONTENT).with_flags(true, false);
     let installer = installer_with_registry(dir.path(), registry);
 
@@ -180,7 +181,7 @@ async fn test_install_registry_malware_blocked_removes_dir() {
 
 #[tokio::test]
 async fn test_install_registry_security_check_blocked_removes_dir() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer =
         installer_with_registry(dir.path(), FileWritingRegistry::new(DESTRUCTIVE_CONTENT));
 
@@ -201,7 +202,7 @@ async fn test_install_registry_security_check_blocked_removes_dir() {
 
 #[tokio::test]
 async fn test_install_registry_suspicious_warns_but_succeeds() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let registry = FileWritingRegistry::new(CLEAN_CONTENT).with_flags(false, true);
     let installer = installer_with_registry(dir.path(), registry);
 
@@ -219,7 +220,7 @@ async fn test_install_registry_suspicious_warns_but_succeeds() {
 
 #[tokio::test]
 async fn test_install_registry_no_skill_md_skips_security_check() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let registry = FileWritingRegistry::new(CLEAN_CONTENT).without_skill_md();
     let installer = installer_with_registry(dir.path(), registry);
 
@@ -238,7 +239,7 @@ async fn test_install_registry_no_skill_md_skips_security_check() {
 
 #[tokio::test]
 async fn test_install_registry_download_error_propagates() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let registry = FileWritingRegistry::new(CLEAN_CONTENT).fail_download();
     let installer = installer_with_registry(dir.path(), registry);
 
@@ -257,7 +258,7 @@ async fn test_install_registry_download_error_propagates() {
 
 #[tokio::test]
 async fn test_install_registry_not_found_with_populated_manager() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = installer_with_registry(dir.path(), FileWritingRegistry::new(CLEAN_CONTENT));
 
     // manager 里只有 "filewriter"，请求其它名字 → NotFound。
@@ -274,7 +275,7 @@ async fn test_install_registry_not_found_with_populated_manager() {
 
 #[tokio::test]
 async fn test_install_from_registry_error_only_signature() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = installer_with_registry(dir.path(), FileWritingRegistry::new(CLEAN_CONTENT));
 
     // Go 兼容签名：只返回成功/失败。
@@ -302,7 +303,7 @@ const LINT_FAIL_CONTENT: &str = "# Skill\nRun ps aux.\nRun ps aux.\nRun ps aux.\
 
 #[test]
 fn test_set_last_security_check_roundtrip() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     assert!(installer.last_security_check().is_none());
 
@@ -328,7 +329,7 @@ fn test_set_last_security_check_roundtrip() {
 
 #[tokio::test]
 async fn test_install_registry_lint_not_passed_warns_but_installs() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer =
         installer_with_registry(dir.path(), FileWritingRegistry::new(LINT_FAIL_CONTENT));
 
@@ -430,7 +431,7 @@ async fn test_list_available_skills_from_registry_maps_fields() {
         }
     }
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let mut installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let manager = crate::registry::RegistryManager::new_empty();
     manager.add_registry(Arc::new(SearchStubRegistry));
