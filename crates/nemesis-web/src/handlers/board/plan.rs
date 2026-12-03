@@ -294,6 +294,15 @@ pub(crate) fn project_progress_all(store: &BoardStore) -> Result<serde_json::Val
     Ok(serde_json::json!({ "projects": rows }))
 }
 
+/// 「是否有子单」的保守决策点（BUG-20261123-021 FINDING B）：父单判断
+/// 依赖 `list_children` 查询，查询失败保守=视为有子单（父单），绝不因
+/// 一次查询失败把父单当叶子继续恢复派发（重复派风险）。与紧邻的
+/// `has_active_dispatch(...).unwrap_or(true)` 保守默认同向。泛型仅为
+/// 单测可构造性（不必造真实 `Issue`）。
+pub(super) fn has_children_conservative<T>(children: Result<Vec<T>, String>) -> bool {
+    children.map(|c| !c.is_empty()).unwrap_or(true)
+}
+
 /// D（goal）项目级恢复发车（项目域内重试全部可派未派子单，
 /// 派发顺序由依赖闸/AI 自行决定；dry_run=true 只出预览不落任何副作用）。
 ///
@@ -370,7 +379,8 @@ pub async fn project_resume(
         ) {
             continue;
         }
-        if !store.list_children(issue.id).unwrap_or_default().is_empty() {
+        // FINDING B：查询失败保守=视为父单（不落叶子恢复派发；对齐下行保守默认）。
+        if has_children_conservative(store.list_children(issue.id)) {
             continue; // 父单：恢复作用在叶子派发单元。
         }
         if store.has_active_dispatch(issue.id).unwrap_or(true) {

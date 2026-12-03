@@ -6155,6 +6155,26 @@ fn match_detail_file_anchor_reports_topology_not_no_candidates() {
     assert_ne!(d, "无在线候选节点", "不得伪装成无在线节点：{d}");
 }
 
+/// FINDING B（BUG-20261123-021）三臂钉死：`list_children` 查询失败保守=
+/// 有子单（父单，跳过恢复派发——不重复派）；Ok(空)=叶子单（放行）；
+/// Ok(非空)=父单（跳过）。store 是具体类型无法注入故障，保守臂由纯
+/// 函数单测钉住。
+#[test]
+fn has_children_conservative_treats_query_failure_as_parent() {
+    assert!(
+        super::plan::has_children_conservative::<()>(Err("db locked".into())),
+        "查询失败必须保守=视为有子单（父单），不得落叶子恢复派发"
+    );
+    assert!(
+        !super::plan::has_children_conservative(Ok(Vec::<()>::new())),
+        "无子单=叶子单，恢复派发放行"
+    );
+    assert!(
+        super::plan::has_children_conservative(Ok(vec![(), ()])),
+        "有子单=父单，跳过恢复派发"
+    );
+}
+
 /// ×D 接线：project_resume 无匹配候选在 dry_run 预览行与执行失败行附
 /// `match_detail`；匹配成功行不附。
 #[cfg(feature = "cluster")]
