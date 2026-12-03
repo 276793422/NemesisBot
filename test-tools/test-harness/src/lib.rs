@@ -1092,6 +1092,7 @@ pub fn resolve_ai_server_bin() -> Result<PathBuf> {
     // Go TestAIServer in test-tools/
     let bin = root.join("test-tools/TestAIServer/testaiserver.exe");
     if bin.exists() {
+        check_ai_server_bin_freshness(&bin, &root)?;
         return Ok(bin);
     }
     // Fallback: check target/ for any legacy builds
@@ -1106,6 +1107,55 @@ pub fn resolve_ai_server_bin() -> Result<PathBuf> {
     bail!(
         "AI server binary not found (checked test-tools/TestAIServer/testaiserver.exe and target/)"
     );
+}
+
+/// BUG-20261203-019 防线：预构建 oracle 二进制陈旧 = 静默判错（v5b steer
+/// 三连败根因——exe 早于 v_models.go 尾部 strip 修复 1.5h，旧 oracle 把
+/// steer-phase contract 当 last message 落 help 文本兜底臂）。任一 .go 源
+/// 比 exe 新超 60s 容差即 loud 拒绝（60s 容差：全新 git checkout 各文件
+/// mtime 只差秒级，不误伤）。legacy target/ 回落路径无源码对应关系，不查。
+fn check_ai_server_bin_freshness(bin: &Path, root: &Path) -> Result<()> {
+    let bin_mtime = std::fs::metadata(bin)
+        .with_context(|| format!("stat {}", bin.display()))?
+        .modified()?;
+    let src_dir = root.join("test-tools/TestAIServer");
+    let newest = newest_go_source(&src_dir)?;
+    if let Some((src, mtime)) = newest
+        && mtime > bin_mtime + Duration::from_secs(60)
+    {
+        bail!(
+            "TestAIServer binary is STALE: {} is older than {} — the prebuilt oracle binary no longer matches its Go sources (silent-wrong oracle behavior, BUG-20261203-019). Rebuild first:\n  cd test-tools/TestAIServer && go build -o testaiserver.exe .",
+            bin.display(),
+            src.display()
+        );
+    }
+    Ok(())
+}
+
+/// 递归找 test-tools/TestAIServer 下 mtime 最新的 .go 源文件（目录树很小，
+/// std::fs 手写递归，不引依赖）。
+fn newest_go_source(dir: &Path) -> Result<Option<(PathBuf, std::time::SystemTime)>> {
+    let mut best: Option<(PathBuf, std::time::SystemTime)> = None;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let entries = match std::fs::read_dir(&d) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("go")
+                && let Ok(md) = entry.metadata()
+                && let Ok(mtime) = md.modified()
+                && best.as_ref().is_none_or(|(_, t)| mtime > *t)
+            {
+                best = Some((p, mtime));
+            }
+        }
+    }
+    Ok(best)
 }
 
 // ---------------------------------------------------------------------------
