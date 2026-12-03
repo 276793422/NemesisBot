@@ -793,7 +793,9 @@ fn stream_error_payload_numeric_code_carries_message_for_terminal_classes() {
     }});
     let err = classify_stream_error_payload(&payload, "p", "m", "fb".into());
     match &err {
-        FailoverError::Forbidden { status, message, .. } => {
+        FailoverError::Forbidden {
+            status, message, ..
+        } => {
             assert_eq!(*status, 403, "数字码状态真值保留");
             assert_eq!(
                 message, "This content was flagged per our content policy",
