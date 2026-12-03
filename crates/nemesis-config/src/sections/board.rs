@@ -490,8 +490,9 @@ impl Default for BoardReplanConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct BoardReviewConfig {
-    /// 执行型验收轮数上限（默认 1 = 只跑一轮纯文本验收，与历史行为字节
-    /// 等价）。>1 且最近一次派发的 worker 是本机节点时，验收 agent 以只读
+    /// 执行型验收轮数上限（默认 0 = 不限——取证到能下结论为止，与
+    /// Default impl 同源；1 = 只跑一轮纯文本验收的旧行为）。>1 且最近一次
+    /// 派发的 worker 是本机节点时，验收 agent 以只读
     /// 工具白名单最多执行 N 轮取证后再下结论；远端 worker 一律纯文本
     /// （安全闸）。
     pub max_turns: u32,
