@@ -334,6 +334,54 @@ fn matches_rule_nonexec_keeps_exact_semantics() {
 }
 
 #[test]
+#[cfg(windows)] // Windows-form test（cmd.exe `'` 字面量语义，Linux nightly: excluded）
+fn bug_20261203_047_single_quote_pipe_not_auto_allowed_on_windows() {
+    // 核心回归锁：cmd.exe 不认 `'`，`git status 'x|calc.exe '` 的 `|` 是
+    // 活操作符（真实解析切出第二命令）；旧 quote-aware 单段假象让
+    // `git status *` 记忆规则整体罩住 → auto-allow 跳过弹卡 = 审批旁路。
+    // 对齐真实解析器后切成两段，第二段不命中前缀 → 不放行 → 走弹卡。
+    let rules = vec![ApprovalRule {
+        op: "process_exec".to_string(),
+        pattern: "git status *".to_string(),
+        action: "allow".to_string(),
+        created_at: "t".to_string(),
+    }];
+    assert!(
+        find_auto_allow_rule(&rules, "process_exec", "git status 'x|calc.exe '", "HIGH").is_none()
+    );
+    assert!(!matches_rule(
+        "process_exec",
+        "git status *",
+        "process_exec",
+        "git status 'x|calc.exe '"
+    ));
+    assert!(!matches_rule(
+        "process_exec",
+        "git status *",
+        "process_exec",
+        "git status 'x && calc.exe '"
+    ));
+    // 无操作符的单引号形态照常 auto-allow（UX 不回退）
+    assert!(find_auto_allow_rule(&rules, "process_exec", "git status --short", "HIGH").is_some());
+}
+
+#[test]
+#[cfg(not(windows))]
+fn bug_20261203_047_single_quote_pipe_is_single_command_on_posix() {
+    // POSIX 镜像锁：`sh -c` 下平衡单引号是真引号，`|` 是字面量——
+    // 目标真就是一条 git status，auto-allow 合法成立（不弹卡不是旁路）。
+    let rules = vec![ApprovalRule {
+        op: "process_exec".to_string(),
+        pattern: "git status *".to_string(),
+        action: "allow".to_string(),
+        created_at: "t".to_string(),
+    }];
+    assert!(
+        find_auto_allow_rule(&rules, "process_exec", "git status 'x|calc.exe '", "HIGH").is_some()
+    );
+}
+
+#[test]
 fn persist_compound_command_returns_honest_error() {
     let dir = std::env::temp_dir().join(format!("approval_rules_cmd12_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
