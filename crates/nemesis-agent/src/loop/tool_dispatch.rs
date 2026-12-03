@@ -1080,6 +1080,10 @@ impl AgentLoop {
                         | nemesis_security::types::OperationType::ProcessExec
                         | nemesis_security::types::OperationType::ProcessSpawn
                         | nemesis_security::types::OperationType::RegistryWrite
+                        // BUG-20261204-002：下载/装技能的效果面是落盘写，
+                        // 网络类静态档不掩落盘效果（plan 模式两者不供给，
+                        // 拦的只是 stale-cache 路径）。
+                        | nemesis_security::types::OperationType::NetworkDownload
                 ),
             )
             // connector 投影臂（行动代理）：op_override 的 op_type slug
@@ -2856,7 +2860,7 @@ impl AgentLoop {
     /// workspace 根——worker 一旦用相对路径（glm-5.3-flash 实测发生），文件
     /// 就静默落在工作副本之外：变更集扫描只认 exec 目录，成果丢失 + 工作区
     /// 被污染。这里按 `context.tool_path_base` 把相对路径重写进工作副本
-    /// （`exec`/`async_shell` 缺省 cwd 一并注入——缺省执行根=工作副本）；
+    /// （`exec`/`exec_async` 缺省 cwd 一并注入——缺省执行根=工作副本）；
     /// 普通会话 base 为 None，零行为变化。仅改写参数 JSON，不触碰工具语义
     /// 与安全管线（安全层看到的就是重写后的真实落点）。
     pub(crate) fn rewrite_tool_paths_for_base(
@@ -2879,8 +2883,11 @@ impl AgentLoop {
             "grep",
             "multiedit",
         ];
-        // 执行类工具：`cwd`（exec）/ `working_dir`（async_shell），缺省时注入。
-        const CWD_ARG_TOOLS: &[&str] = &["exec", "async_shell"];
+        // 执行类工具：`cwd`（exec）/ `working_dir`（exec_async——注册名是
+        // exec_async，模块文件名 async_shell 不是工具名；BUG-20261204-001
+        // 旧 "async_shell" 死条目使 worker 会话 exec_async 缺省
+        // working_dir 注入失效），缺省时注入。
+        const CWD_ARG_TOOLS: &[&str] = &["exec", "exec_async"];
         let name = call.name.as_str();
         let is_path = PATH_ARG_TOOLS.contains(&name);
         let is_cwd = CWD_ARG_TOOLS.contains(&name);

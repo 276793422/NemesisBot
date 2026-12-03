@@ -936,7 +936,7 @@ pub fn retire_session_store(config_dir: &Path) {
 /// 静默不命中，PreToolUse 审计面漏触发）。
 pub fn cc_tool_alias(raw: &str) -> Option<&'static str> {
     Some(match raw {
-        "exec" | "async_shell" => "Bash",
+        "exec" | "exec_async" => "Bash",
         "edit" | "edit_file" => "Edit",
         "multiedit" => "MultiEdit",
         "write_file" => "Write",

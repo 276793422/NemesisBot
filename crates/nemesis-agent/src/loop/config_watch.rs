@@ -899,6 +899,12 @@ impl AgentLoop {
         "create_dir",
         "delete_dir",
         "multiedit",
+        // BUG-20261204-002：落盘效果面补齐——generate_image 写
+        // workspace/images/、board_asset fetch 下载落盘，静态档归
+        // NetworkRequest 不进 declared_write 写类，plan 模式 stale-cache
+        // 调用可落盘写；两者 plan 模式不供给，整表拦无契约冲突。
+        "generate_image",
+        "board_asset",
     ];
 
     /// a: set the config.json path. After this, the tier is re-resolved

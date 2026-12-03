@@ -106,7 +106,7 @@ impl TurnOutcome {
 /// other（客户端按 other 渲染，不会错）。
 pub fn map_tool_kind(tool: &str) -> &'static str {
     match tool {
-        "exec" | "async_shell" | "shell" => "execute",
+        "exec" | "exec_async" | "shell" => "execute",
         "read_file" | "grep" | "ls" | "dir_list" | "lsp" => "read",
         "write_file" | "edit_file" | "edit" | "file_append" => "edit",
         "web_search" | "web_fetch" => "fetch",

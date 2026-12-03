@@ -761,3 +761,45 @@ async fn plan_mode_spawn_dispatches_and_subagent_writes_still_blocked() {
         "Plan 模式下子代理（depth=1）write_file 必须仍被拦，实际: {out}"
     );
 }
+
+/// 分发闸行为面（BUG-20261204-002 回归锁）：plan 模式下落盘效果面的
+/// 网络类工具必须被拦——install_skill（静态档 NetworkDownload，旧写类
+/// 集漏网）、generate_image / board_asset（静态档 NetworkRequest 但效果
+/// 面落盘 workspace/images/ 与资产下载，旧名单无条目）。三者在 plan
+/// 模式均不供给，拦的只是 stale-cache / 幻觉调用路径，供给↔分发契约
+/// 不受影响。
+#[tokio::test]
+async fn plan_mode_blocks_disk_effect_network_class_tools() {
+    let mut al = f1_loop();
+    al.register_tool("install_skill".to_string(), Box::new(EchoTool));
+    al.register_tool("generate_image".to_string(), Box::new(EchoTool));
+    al.register_tool("board_asset".to_string(), Box::new(EchoTool));
+    al.set_mode_with_event(
+        crate::types::AgentMode::Plan,
+        "agent:main:session:f1",
+        "web:f1",
+    );
+    let ctx = RequestContext::new("web", "f1chat", "f1user", "agent:main:session:f1");
+
+    let cases = [
+        ("call_is", "install_skill", r#"{"slug": "weather"}"#),
+        ("call_gi", "generate_image", r#"{"prompt": "a cat"}"#),
+        (
+            "call_ba",
+            "board_asset",
+            r#"{"action": "fetch", "id": "1"}"#,
+        ),
+    ];
+    for (id, name, args) in cases {
+        let tc = ToolCallInfo {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: args.to_string(),
+        };
+        let out = al.handle_tool_call(&tc, &ctx).await;
+        assert!(
+            out.contains("Plan mode") && out.contains("/build"),
+            "Plan 模式下 {name}（落盘效果面）必须被拦，实际: {out}"
+        );
+    }
+}

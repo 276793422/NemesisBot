@@ -11045,10 +11045,11 @@ fn rewrite_exec_cwd_injects_default_and_rewrites_relative() {
     let out = AgentLoop::rewrite_tool_paths_for_base(&call, &ctx).expect("缺省 cwd 应注入");
     let v: serde_json::Value = serde_json::from_str(&out.arguments).unwrap();
     assert_eq!(v["cwd"].as_str().unwrap(), base.to_string_lossy());
-    // async_shell 的键是 working_dir，相对值重写。
+    // exec_async 的键是 working_dir（注册名 exec_async，BUG-20261204-001），
+    // 相对值重写。
     let call2 = ToolCallInfo {
         id: "c2".to_string(),
-        name: "async_shell".to_string(),
+        name: "exec_async".to_string(),
         arguments: serde_json::json!({ "command": "pytest", "working_dir": "sub" }).to_string(),
     };
     let out2 =

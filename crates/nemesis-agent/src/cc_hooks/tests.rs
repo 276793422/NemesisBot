@@ -456,7 +456,7 @@ fn matcher_hits_cc_alias_and_raw_name() {
 #[test]
 fn alias_table_shape() {
     assert_eq!(cc_tool_alias("exec"), Some("Bash"));
-    assert_eq!(cc_tool_alias("async_shell"), Some("Bash"));
+    assert_eq!(cc_tool_alias("exec_async"), Some("Bash"));
     assert_eq!(cc_tool_alias("edit"), Some("Edit"));
     assert_eq!(cc_tool_alias("edit_file"), Some("Edit"));
     assert_eq!(cc_tool_alias("multiedit"), Some("MultiEdit"));
