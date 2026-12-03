@@ -3076,3 +3076,50 @@ fn purge_session_hooks_waits_for_hooks_file_lock() {
     assert!(!text.contains("s-gone"), "锁释放后 purge 应完成摘除");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// BUG-20261204-005 回归锁：purge 的死者集合须双形态——完整 session_key 圈定
+/// 条目在会话终结时同批摘除。分发层（matches_session）对完整键条目按
+/// `s == session_key` 命中（活会话有效），purge 单形态（只放裸 sid）会让完整键
+/// 条目拖过 SessionEnd 存活到下次启动对账。
+#[tokio::test]
+async fn purge_removes_full_key_scoped_hooks() {
+    let dir = tempdir();
+    let cfg = dir.join("config");
+    let proj = dir.join("ws");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+
+    let doc = serde_json::json!({
+        "hooks": {
+            "Stop": [
+                {
+                    "scope": {"sessions": ["agent:main:session:s-doomed"]},
+                    "hooks": [{"type": "prompt", "prompt": "永远循环"}]
+                }
+            ]
+        }
+    });
+    std::fs::write(cfg.join("hooks.json"), doc.to_string()).unwrap();
+
+    let bridge = CcHookBridge::load_from_dir(&cfg, proj.clone());
+    let end = HookTurnEnd {
+        session_key: "agent:main:session:s-doomed".to_string(),
+        channel: "web".to_string(),
+        chat_id: "chat1".to_string(),
+        final_content: "done".to_string(),
+        stop_hook_active: false,
+    };
+    // 前提：分发层双形态命中——完整键圈定条目对活会话有效。
+    assert!(matches!(
+        bridge.on_turn_end(&end).await,
+        crate::hooks::TurnEndDecision::Inject { .. }
+    ));
+
+    bridge.purge_session_hooks("agent:main:session:s-doomed");
+    assert_eq!(
+        bridge.on_turn_end(&end).await,
+        crate::hooks::TurnEndDecision::Stop,
+        "purge 后完整键圈定条目也须摘除（BUG-20261204-005）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
