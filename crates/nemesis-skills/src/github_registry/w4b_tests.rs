@@ -13,6 +13,7 @@
 //! - `download_skill_tree` 公开包装器（api/raw 双 server）
 
 use super::*;
+use crate::test_util::test_tempdir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -104,7 +105,7 @@ async fn test_download_and_install_tree_success_writes_multiple_files() {
     )
     .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("pdf");
     let result = reg
         .download_and_install("pdf", "1.2", &target.to_string_lossy())
@@ -137,7 +138,7 @@ async fn test_download_and_install_author_slug_rejected_by_validation() {
     // 含 "/" 的 author-qualified slug 会被 validate_skill_identifier 拒绝
     // （skill_dir_prefix 的 author 分支实际只能经 download_skill_tree 到达）。
     let reg = GitHubRegistry::from_source(&author_config("octo/skills"));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
 
     let err = reg
         .download_and_install(
@@ -186,7 +187,7 @@ async fn test_download_and_install_author_pattern_plain_slug_resolves_via_tree()
     )
     .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("pdf");
     let result = reg
         .download_and_install("pdf", "", &target.to_string_lossy())
@@ -228,7 +229,7 @@ async fn test_download_and_install_author_resolution_failure_falls_back_to_legac
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("pdf");
     let result = reg
         .download_and_install("pdf", "", &target.to_string_lossy())
@@ -268,7 +269,7 @@ async fn test_download_and_install_meta_failure_uses_version_fallback() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("s");
     let result = reg
         .download_and_install("s", "", &target.to_string_lossy())
@@ -396,7 +397,7 @@ async fn test_download_skill_tree_wrapper_uses_both_urls() {
         .mount(&raw_server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("pdf");
     reg.download_skill_tree("skills/pdf", &target.to_string_lossy())
         .await

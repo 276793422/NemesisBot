@@ -6,9 +6,10 @@
 //! frontmatter / description 在 frontmatter 外不认 / 多余键不干扰）。
 
 use super::*;
+use crate::test_util::test_tempdir;
 
 fn temp_ws() -> tempfile::TempDir {
-    tempfile::tempdir().unwrap()
+    test_tempdir()
 }
 
 // ---------------------------------------------------------------------------

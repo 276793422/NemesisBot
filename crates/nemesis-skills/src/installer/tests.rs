@@ -1,9 +1,10 @@
 use super::*;
+use crate::test_util::test_tempdir;
 use std::sync::Arc;
 
 #[test]
 fn test_new_installer() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     assert!(!installer.has_registry_manager());
     assert!(installer.last_security_check().is_none());
@@ -11,7 +12,7 @@ fn test_new_installer() {
 
 #[test]
 fn test_uninstall_nonexistent() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let result = installer.uninstall("nonexistent");
     assert!(result.is_err());
@@ -19,7 +20,7 @@ fn test_uninstall_nonexistent() {
 
 #[test]
 fn test_uninstall_existing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skills_dir = dir.path().join("skills");
     let skill_dir = skills_dir.join("test-skill");
     std::fs::create_dir_all(&skill_dir).unwrap();
@@ -33,7 +34,7 @@ fn test_uninstall_existing() {
 
 #[test]
 fn test_origin_tracking_roundtrip() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("skills").join("test-skill");
     std::fs::create_dir_all(&skill_dir).unwrap();
 
@@ -57,7 +58,7 @@ fn test_origin_tracking_roundtrip() {
 
 #[test]
 fn test_get_origin_tracking_nonexistent() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let result = installer.get_origin_tracking("nonexistent");
     assert!(result.is_err());
@@ -65,7 +66,7 @@ fn test_get_origin_tracking_nonexistent() {
 
 #[test]
 fn test_has_registry_no_manager() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     assert!(!installer.has_registry("anything"));
 }
@@ -125,7 +126,7 @@ fn test_flatten_search_results_multiple() {
 
 #[test]
 fn test_set_registry_manager() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let mut installer = SkillInstaller::new(&dir.path().to_string_lossy());
     assert!(!installer.has_registry_manager());
 
@@ -136,7 +137,7 @@ fn test_set_registry_manager() {
 
 #[test]
 fn test_workspace_path() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let path = dir.path().to_string_lossy().to_string();
     let installer = SkillInstaller::new(&path);
     assert_eq!(installer.workspace(), Path::new(&path));
@@ -144,7 +145,7 @@ fn test_workspace_path() {
 
 #[test]
 fn test_has_registry_with_manager_set() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let mut installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let manager = crate::registry::RegistryManager::new_empty();
     installer.set_registry_manager(manager);
@@ -153,14 +154,14 @@ fn test_has_registry_with_manager_set() {
 
 #[test]
 fn test_get_registry_manager_none() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     assert!(installer.get_registry_manager().is_none());
 }
 
 #[test]
 fn test_get_registry_manager_some() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let mut installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let manager = crate::registry::RegistryManager::new_empty();
     installer.set_registry_manager(manager);
@@ -169,7 +170,7 @@ fn test_get_registry_manager_some() {
 
 #[test]
 fn test_set_github_base_url() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let mut installer = SkillInstaller::new(&dir.path().to_string_lossy());
     installer.set_github_base_url("https://custom.example.com");
     assert_eq!(installer.github_base_url, "https://custom.example.com");
@@ -177,7 +178,7 @@ fn test_set_github_base_url() {
 
 #[tokio::test]
 async fn test_search_all_no_registry() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let result = installer.search_all("test", 10).await;
     assert!(result.is_err());
@@ -185,7 +186,7 @@ async fn test_search_all_no_registry() {
 
 #[tokio::test]
 async fn test_search_registries_no_registry() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let result = installer.search_registries("test", 10).await;
     assert!(result.is_err());
@@ -193,7 +194,7 @@ async fn test_search_registries_no_registry() {
 
 #[tokio::test]
 async fn test_install_no_registry() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let result = installer.install("github", "test-skill", "1.0").await;
     assert!(result.is_err());
@@ -213,7 +214,7 @@ fn test_flatten_search_results_empty_group() {
 
 #[test]
 fn test_write_origin_tracking_creates_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("my-skill");
     std::fs::create_dir_all(&skill_dir).unwrap();
 
@@ -233,7 +234,7 @@ fn test_write_origin_tracking_creates_file() {
 
 #[test]
 fn test_last_security_check_initially_none() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     assert!(installer.last_security_check().is_none());
 }
@@ -269,7 +270,7 @@ fn test_skill_origin_deserialization() {
 // 误写真实盘根的污染面）。
 #[test]
 fn test_write_origin_tracking_missing_parent_dir_created() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let skill_dir = dir.path().join("skills").join("new-skill");
     assert!(!skill_dir.exists());
@@ -281,7 +282,7 @@ fn test_write_origin_tracking_missing_parent_dir_created() {
 
 #[test]
 fn test_write_origin_tracking_deep_missing_parents_created() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let skill_dir = dir.path().join("a").join("b").join("c").join("deep-skill");
     assert!(!skill_dir.exists());
@@ -294,7 +295,7 @@ fn test_write_origin_tracking_deep_missing_parents_created() {
 
 #[tokio::test]
 async fn test_install_from_registry_no_registry() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let result = installer
         .install_from_registry("github", "test", "1.0")
@@ -349,7 +350,7 @@ fn test_flatten_search_results_multiple_registries() {
 
 #[tokio::test]
 async fn test_install_skill_already_exists() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("skills").join("existing-skill");
     std::fs::create_dir_all(&skill_dir).unwrap();
 
@@ -365,7 +366,7 @@ async fn test_install_skill_already_exists() {
 
 #[tokio::test]
 async fn test_install_registry_not_found() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let mut installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let manager = crate::registry::RegistryManager::new_empty();
     installer.set_registry_manager(manager);
@@ -399,7 +400,7 @@ fn test_available_skill_from_search_result() {
 
 #[test]
 fn test_origin_tracking_json_format() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("skills").join("json-check");
     std::fs::create_dir_all(&skill_dir).unwrap();
 
@@ -419,7 +420,7 @@ fn test_origin_tracking_json_format() {
 
 #[test]
 fn test_uninstall_cleans_up_directory() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("skills").join("to-remove");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(skill_dir.join("SKILL.md"), "# Remove me").unwrap();
@@ -436,7 +437,7 @@ fn test_uninstall_cleans_up_directory() {
 
 #[test]
 fn test_list_available_skills_no_registry() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     // Without registry manager, falls back to GitHub which fails without network
     // The call should error since there's no network
@@ -447,7 +448,7 @@ fn test_list_available_skills_no_registry() {
 
 #[tokio::test]
 async fn test_list_available_skills_with_registry() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let mut installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let manager = crate::registry::RegistryManager::new_empty();
     manager.add_registry(std::sync::Arc::new(crate::registry::StubRegistryProvider));
@@ -461,7 +462,7 @@ async fn test_list_available_skills_with_registry() {
 
 #[test]
 fn test_has_registry_with_matching_registry() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let mut installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let manager = crate::registry::RegistryManager::new_empty();
     manager.add_registry(std::sync::Arc::new(crate::registry::StubRegistryProvider));
@@ -472,7 +473,7 @@ fn test_has_registry_with_matching_registry() {
 
 #[test]
 fn test_write_origin_tracking_then_read() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("skills").join("origin-test");
     std::fs::create_dir_all(&skill_dir).unwrap();
 
@@ -497,7 +498,7 @@ fn test_write_origin_tracking_then_read() {
 
 #[test]
 fn test_write_origin_tracking_overwrites() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("skills").join("overwrite-test");
     std::fs::create_dir_all(&skill_dir).unwrap();
 
@@ -572,7 +573,7 @@ fn test_flatten_search_results_preserves_order() {
 
 #[test]
 fn test_search_all_alias() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let mut installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let manager = crate::registry::RegistryManager::new_empty();
     manager.add_registry(std::sync::Arc::new(crate::registry::StubRegistryProvider));
@@ -585,7 +586,7 @@ fn test_search_all_alias() {
 
 #[test]
 fn test_install_from_registry_no_manager_error() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let rt = tokio::runtime::Runtime::new().unwrap();
     let result = rt.block_on(installer.install_from_registry("github", "test", "1.0"));
@@ -609,7 +610,7 @@ fn test_available_skill_fields() {
 
 #[test]
 fn test_security_check_result_default() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     // No security check has been run
     assert!(installer.last_security_check().is_none());
@@ -621,7 +622,7 @@ fn test_security_check_result_default() {
 
 #[tokio::test]
 async fn test_search_all_with_registry_manager() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let mut installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let manager = crate::registry::RegistryManager::new_empty();
     manager.add_registry(Arc::new(crate::registry::StubRegistryProvider));
@@ -637,7 +638,7 @@ async fn test_search_all_with_registry_manager() {
 
 #[tokio::test]
 async fn test_search_registries_with_registry_manager() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let mut installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let manager = crate::registry::RegistryManager::new_empty();
     manager.add_registry(Arc::new(crate::registry::StubRegistryProvider));
@@ -649,7 +650,7 @@ async fn test_search_registries_with_registry_manager() {
 
 #[tokio::test]
 async fn test_list_available_skills_with_stub_registry() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let mut installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let manager = crate::registry::RegistryManager::new_empty();
     manager.add_registry(Arc::new(crate::registry::StubRegistryProvider));
@@ -663,7 +664,7 @@ async fn test_list_available_skills_with_stub_registry() {
 
 #[tokio::test]
 async fn test_install_from_registry_registry_not_found_v2() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let mut installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let manager = crate::registry::RegistryManager::new_empty();
     manager.add_registry(Arc::new(crate::registry::StubRegistryProvider));
@@ -677,7 +678,7 @@ async fn test_install_from_registry_registry_not_found_v2() {
 
 #[tokio::test]
 async fn test_install_from_registry_skill_already_exists_v2() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("skills").join("test-skill-v2");
     std::fs::create_dir_all(&skill_dir).unwrap();
 
@@ -695,7 +696,7 @@ async fn test_install_from_registry_skill_already_exists_v2() {
 
 #[tokio::test]
 async fn test_install_from_registry_success_v2() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let mut installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let manager = crate::registry::RegistryManager::new_empty();
     manager.add_registry(Arc::new(crate::registry::StubRegistryProvider));
@@ -712,7 +713,7 @@ async fn test_install_from_registry_success_v2() {
 
 #[test]
 fn test_uninstall_skill_removes_directory() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("skills").join("my-skill");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(skill_dir.join("SKILL.md"), "# My Skill").unwrap();
@@ -726,7 +727,7 @@ fn test_uninstall_skill_removes_directory() {
 
 #[test]
 fn test_uninstall_nonexistent_skill() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let result = installer.uninstall("nonexistent");
     assert!(result.is_ok() || result.is_err());
@@ -734,7 +735,7 @@ fn test_uninstall_nonexistent_skill() {
 
 #[test]
 fn test_origin_tracking_corrupt_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("skills").join("corrupt-skill");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(skill_dir.join(".skill-origin.json"), "not valid json").unwrap();
@@ -746,7 +747,7 @@ fn test_origin_tracking_corrupt_file() {
 
 #[test]
 fn test_origin_tracking_file_read_error() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("skills").join("dir-as-file");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::create_dir_all(skill_dir.join(".skill-origin.json")).unwrap();
@@ -758,14 +759,14 @@ fn test_origin_tracking_file_read_error() {
 
 #[test]
 fn test_has_registry_false_without_manager() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     assert!(!installer.has_registry("github"));
 }
 
 #[test]
 fn test_has_registry_true_with_stub() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let mut installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let manager = crate::registry::RegistryManager::new_empty();
     manager.add_registry(Arc::new(crate::registry::StubRegistryProvider));
@@ -887,7 +888,7 @@ fn test_has_registry_false_no_manager_v2() {
 
 #[test]
 fn test_uninstall_nonexistent_skill_returns_error() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_tempdir();
     let installer = SkillInstaller::new(temp.path().to_str().unwrap());
     let result = installer.uninstall("nonexistent-skill");
     assert!(result.is_err());
@@ -895,7 +896,7 @@ fn test_uninstall_nonexistent_skill_returns_error() {
 
 #[test]
 fn test_uninstall_removes_skill_dir_v2() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_tempdir();
     let installer = SkillInstaller::new(temp.path().to_str().unwrap());
 
     // Create a skill directory
@@ -1003,7 +1004,7 @@ fn test_security_check_result_manual_construction() {
 
 #[tokio::test]
 async fn test_search_all_no_registry_manager() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_tempdir();
     let installer = SkillInstaller::new(temp.path().to_str().unwrap());
     let result = installer.search_all("pdf", 10).await;
     assert!(result.is_err());
@@ -1012,7 +1013,7 @@ async fn test_search_all_no_registry_manager() {
 
 #[tokio::test]
 async fn test_search_registries_no_registry_manager() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_tempdir();
     let installer = SkillInstaller::new(temp.path().to_str().unwrap());
     let result = installer.search_registries("pdf", 10).await;
     assert!(result.is_err());
@@ -1020,7 +1021,7 @@ async fn test_search_registries_no_registry_manager() {
 
 #[tokio::test]
 async fn test_install_no_registry_manager() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_tempdir();
     let installer = SkillInstaller::new(temp.path().to_str().unwrap());
     let result = installer.install("github", "pdf", "1.0").await;
     assert!(result.is_err());
@@ -1029,7 +1030,7 @@ async fn test_install_no_registry_manager() {
 
 #[tokio::test]
 async fn test_install_from_registry_no_registry_manager() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_tempdir();
     let installer = SkillInstaller::new(temp.path().to_str().unwrap());
     let result = installer
         .install_from_registry("github", "pdf", "1.0")
@@ -1039,7 +1040,7 @@ async fn test_install_from_registry_no_registry_manager() {
 
 #[tokio::test]
 async fn test_list_available_skills_no_registry_connection_error() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_tempdir();
     let installer = SkillInstaller::new(temp.path().to_str().unwrap());
     // No registry manager -> falls back to GitHub which will fail (no network)
     let result = installer.list_available_skills().await;
@@ -1048,7 +1049,7 @@ async fn test_list_available_skills_no_registry_connection_error() {
 
 #[test]
 fn test_install_skill_already_exists_dir() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_tempdir();
     let skill_dir = temp.path().join("skills").join("existing-skill");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(skill_dir.join("SKILL.md"), "# Test").unwrap();
@@ -1061,7 +1062,7 @@ fn test_install_skill_already_exists_dir() {
 
 #[test]
 fn test_workspace_returns_correct_path() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_tempdir();
     let path = temp.path().to_str().unwrap();
     let installer = SkillInstaller::new(path);
     assert_eq!(installer.workspace(), std::path::Path::new(path));
@@ -1069,21 +1070,21 @@ fn test_workspace_returns_correct_path() {
 
 #[test]
 fn test_has_registry_manager_false() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_tempdir();
     let installer = SkillInstaller::new(temp.path().to_str().unwrap());
     assert!(!installer.has_registry_manager());
 }
 
 #[test]
 fn test_get_registry_manager_none_v2() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_tempdir();
     let installer = SkillInstaller::new(temp.path().to_str().unwrap());
     assert!(installer.get_registry_manager().is_none());
 }
 
 #[test]
 fn test_write_origin_tracking_creates_file_v2() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("skills").join("origin-test");
     std::fs::create_dir_all(&skill_dir).unwrap();
 
@@ -1106,7 +1107,7 @@ fn test_write_origin_tracking_creates_file_v2() {
 
 #[test]
 fn test_get_origin_tracking_corrupted_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("skills").join("corrupted");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(skill_dir.join(".skill-origin.json"), "not valid json{{{").unwrap();
@@ -1161,7 +1162,7 @@ fn test_flatten_search_results_multiple_registries_v2() {
 
 #[test]
 fn test_uninstall_removes_all_files() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_tempdir();
     let skill_dir = temp.path().join("skills").join("multi-file-skill");
     std::fs::create_dir_all(skill_dir.join("docs")).unwrap();
     std::fs::write(skill_dir.join("SKILL.md"), "# Test").unwrap();
@@ -1182,7 +1183,7 @@ fn test_uninstall_removes_all_files() {
 
 #[tokio::test]
 async fn test_install_rejects_traversal_slug_before_staging_delete() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_tempdir();
     // 哨兵目录：从.skill-staging 上溯两级（`../../victim`）恰落到 temp 根。
     let victim = temp.path().join("victim");
     std::fs::create_dir_all(victim.join("precious")).unwrap();
@@ -1227,7 +1228,7 @@ async fn test_install_rejects_traversal_slug_before_staging_delete() {
 async fn test_install_clean_slug_passes_entry_validation() {
     // 对照组：合法 slug 不被入口校验误伤——错误推进到「registry manager
     // 未配置」而非校验拒绝。
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let err = installer
         .install("github", "ok-slug", "1.0")
@@ -1329,7 +1330,7 @@ fn r2_make_installer(
 /// 旧形态此断言红（落位 = B 内容）。
 #[tokio::test]
 async fn r2_concurrent_install_approves_a_installs_a_not_b() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let a_content =
         "---\nname: shared\ndescription: Safe version A\n---\n# Shared\nReturn version A.\n";
     let b_content =
@@ -1414,7 +1415,7 @@ async fn r2_staging_tamper_after_approval_aborts() {
         }
     }
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let content = "---\nname: shared\ndescription: v1\n---\nbody\n";
     let manager = crate::registry::RegistryManager::new(crate::types::RegistryConfig::default());
     manager.add_registry(std::sync::Arc::new(R2LocalRegistry {
@@ -1463,7 +1464,7 @@ async fn r2_staging_tamper_after_approval_aborts() {
 /// 目录/尾点截断漂移。校验在任何网络语句之前。
 #[tokio::test]
 async fn test_plan_github_install_rejects_windows_reserved_slug() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
 
     // "con" 是合法 GitHub repo 名（纯字母），parse_github_ref 放行；
@@ -1568,7 +1569,7 @@ async fn test_install_age_block_cleans_staging() {
         }
     }
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let mut installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let manager = RegistryManager::new_empty();
     manager.add_registry(Arc::new(FreshSkillRegistry));
@@ -1686,7 +1687,7 @@ async fn test_install_duplicate_target_detected_at_commit() {
         }
     }
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let mut installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let manager = RegistryManager::new_empty();
     manager.add_registry(Arc::new(PlainRegistry));
@@ -1719,7 +1720,7 @@ async fn test_install_duplicate_target_detected_at_commit() {
 // 先恢复原位；过期备份（原位已在）直接删；skill 本体永不被动。
 #[test]
 fn r118_rollback_recover_restores_orphans_and_drops_stale() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
 
     // 遗孤：skills/orphan 缺失（失败/取消现场）→ 恢复。
@@ -1764,7 +1765,7 @@ fn r118_rollback_recover_restores_orphans_and_drops_stale() {
 // workspace 的同 slug 备份互不误伤。
 #[test]
 fn r_f4_recover_skips_registered_inflight_backup() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     std::fs::create_dir_all(dir.path().join("skills")).unwrap();
 
@@ -1801,7 +1802,7 @@ fn r_f4_recover_skips_registered_inflight_backup() {
 // 备份——解析必须按**最后一个** ".old-" 分隔，而非 split('.') 首段切分。
 #[test]
 fn r150_dotted_slug_backup_parses_last_old_marker() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
 
     // 形态 1（旧代码恢复错名）：slug "my.skill" 的遗孤备份——skills/my.skill
@@ -1897,7 +1898,7 @@ impl crate::registry::SkillRegistry for Bug372BytesRegistry {
 
 #[tokio::test]
 async fn bug372_install_non_utf8_skill_md_fails_loud_not_silent_pass() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let manager = crate::registry::RegistryManager::new(crate::types::RegistryConfig::default());
     // 恶意命令藏在正文 + 尾部 0xFF（非法 UTF-8，read_to_string 必失败）。
     manager.add_registry(std::sync::Arc::new(Bug372BytesRegistry {
@@ -1925,7 +1926,7 @@ async fn bug372_install_non_utf8_skill_md_fails_loud_not_silent_pass() {
 /// 由代码注释与函数文档钉死）。
 #[test]
 fn test_sweep_stale_staging_removes_only_old_tx_dirs() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let staging = dir.path().join(".skill-staging");
     std::fs::create_dir_all(&staging).unwrap();
@@ -1986,7 +1987,7 @@ async fn bug20261123_043_skills_index_body_over_cap_is_err_not_unbounded_read() 
         let _ = sock.write_all(resp.as_bytes()).await;
     });
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let url = format!("http://{addr}/skills.json");
     let out = installer.list_available_skills_from_url(&url).await;
@@ -2018,7 +2019,7 @@ async fn bug20261123_043_skills_index_small_body_still_parses() {
         let _ = sock.write_all(resp.as_bytes()).await;
     });
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let url = format!("http://{addr}/skills.json");
     let out = installer.list_available_skills_from_url(&url).await;
@@ -2034,7 +2035,7 @@ async fn bug20261123_043_skills_index_small_body_still_parses() {
 // 诚实拒绝；kebab 形态通过形态闸落到既有的「manager 未配置」错误。
 #[tokio::test]
 async fn test_install_rejects_shape_incompatible_slug_before_registry() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let err = installer
         .install("reg", "my_skill", "1.0")
@@ -2070,7 +2071,7 @@ async fn test_install_rejects_shape_incompatible_slug_before_registry() {
 // repo 在网络之前被拒；kebab repo 越过形态闸（走后续网络/解析错误）。
 #[tokio::test]
 async fn test_github_plan_rejects_shape_incompatible_repo_before_network() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let err = installer
         .plan_github_install("owner/my_tool.v2")

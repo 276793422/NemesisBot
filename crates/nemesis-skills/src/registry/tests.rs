@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::test_tempdir;
 
 /// BUG-20261114-034：RegistryConfig 缺省启用 ModelScope（与 Dashboard 面收敛）。
 /// 只测单一注册表/开关的 from_config 用例用它隔离掉缺省注册，保持计数断言精准。
@@ -303,7 +304,7 @@ async fn test_search_all_empty_registries_error() {
 
 #[tokio::test]
 async fn test_install_from_stub_registry() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let manager = RegistryManager::new_empty();
     manager.add_registry(Arc::new(StubRegistryProvider));
     let result = manager

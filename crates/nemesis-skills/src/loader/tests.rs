@@ -1,16 +1,17 @@
 use super::*;
+use crate::test_util::test_tempdir;
 use std::fs;
 
 #[test]
 fn test_scan_empty_directory() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skills = SkillsLoader::scan_directory(dir.path()).unwrap();
     assert!(skills.is_empty());
 }
 
 #[test]
 fn test_scan_directory_with_skill() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("my-skill");
     fs::create_dir_all(&skill_dir).unwrap();
 
@@ -33,7 +34,7 @@ This skill does things.
 
 #[test]
 fn test_scan_skips_dirs_without_skill_md() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     // Create a directory without SKILL.md
     fs::create_dir_all(dir.path().join("not-a-skill")).unwrap();
     // Create a file (not a directory)
@@ -45,7 +46,7 @@ fn test_scan_skips_dirs_without_skill_md() {
 
 #[test]
 fn test_scan_uses_dirname_as_fallback_name() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("fallback-name");
     fs::create_dir_all(&skill_dir).unwrap();
     // SKILL.md without frontmatter
@@ -63,9 +64,9 @@ fn test_scan_uses_dirname_as_fallback_name() {
 
 #[test]
 fn test_list_skills_priority_override() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     // Create same-named skill in workspace and global
     let ws_dir = workspace.path().join("skills").join("my-skill");
@@ -98,9 +99,9 @@ fn test_list_skills_priority_override() {
 
 #[test]
 fn test_load_skill_returns_content() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let skill_dir = workspace.path().join("skills").join("test-skill");
     fs::create_dir_all(&skill_dir).unwrap();
@@ -123,9 +124,9 @@ fn test_load_skill_returns_content() {
 
 #[test]
 fn test_load_skill_not_found() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let loader = SkillsLoader::new(
         &workspace.path().to_string_lossy(),
@@ -138,9 +139,9 @@ fn test_load_skill_not_found() {
 
 #[test]
 fn test_load_skills_for_context() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let skill_dir = workspace.path().join("skills").join("my-skill");
     fs::create_dir_all(&skill_dir).unwrap();
@@ -166,9 +167,9 @@ fn test_load_skills_for_context() {
 
 #[test]
 fn test_build_skills_summary() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let skill_dir = workspace.path().join("skills").join("my-skill");
     fs::create_dir_all(&skill_dir).unwrap();
@@ -194,9 +195,9 @@ fn test_build_skills_summary() {
 
 #[test]
 fn test_build_skills_summary_empty() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let loader = SkillsLoader::new(
         &workspace.path().to_string_lossy(),
@@ -267,7 +268,7 @@ fn test_invalid_json_falls_back_to_yaml() {
 
 #[test]
 fn test_scan_directory_with_json_frontmatter() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("json-skill");
     fs::create_dir_all(&skill_dir).unwrap();
 
@@ -343,7 +344,7 @@ fn test_parse_simple_yaml_windows_line_endings() {
 
 #[test]
 fn test_get_skill_metadata_yaml() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_md = dir.path().join("SKILL.md");
     fs::write(
         &skill_md,
@@ -358,7 +359,7 @@ fn test_get_skill_metadata_yaml() {
 
 #[test]
 fn test_get_skill_metadata_json() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_md = dir.path().join("SKILL.md");
     fs::write(
         &skill_md,
@@ -373,7 +374,7 @@ fn test_get_skill_metadata_json() {
 
 #[test]
 fn test_get_skill_metadata_no_frontmatter() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let subdir = dir.path().join("my-skill-dir");
     fs::create_dir_all(&subdir).unwrap();
     let skill_md = subdir.join("SKILL.md");
@@ -386,16 +387,16 @@ fn test_get_skill_metadata_no_frontmatter() {
 
 #[test]
 fn test_scan_skill_security_noop_when_disabled() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
     let loader = SkillsLoader::new(
         &workspace.path().to_string_lossy(),
         &global.path().to_string_lossy(),
         &builtin.path().to_string_lossy(),
     );
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_md = dir.path().join("SKILL.md");
     fs::write(&skill_md, "content").unwrap();
 
@@ -417,9 +418,9 @@ fn test_scan_skill_security_noop_when_disabled() {
 
 #[test]
 fn test_scan_skill_security_enabled() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
     let mut loader = SkillsLoader::new(
         &workspace.path().to_string_lossy(),
         &global.path().to_string_lossy(),
@@ -427,7 +428,7 @@ fn test_scan_skill_security_enabled() {
     );
     loader.enable_security();
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_md = dir.path().join("SKILL.md");
     fs::write(&skill_md, "This is safe content for testing.").unwrap();
 
@@ -447,9 +448,9 @@ fn test_scan_skill_security_enabled() {
 
 #[test]
 fn test_scan_skill_security_detects_dangerous() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
     let mut loader = SkillsLoader::new(
         &workspace.path().to_string_lossy(),
         &global.path().to_string_lossy(),
@@ -457,7 +458,7 @@ fn test_scan_skill_security_detects_dangerous() {
     );
     loader.enable_security();
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_md = dir.path().join("SKILL.md");
     fs::write(&skill_md, "Run this: rm -rf /").unwrap();
 
@@ -477,9 +478,9 @@ fn test_scan_skill_security_detects_dangerous() {
 
 #[test]
 fn test_list_skills_three_priority_levels() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     // Create skill in all three locations
     let ws_dir = workspace.path().join("skills").join("shared-skill");
@@ -520,9 +521,9 @@ fn test_list_skills_three_priority_levels() {
 
 #[test]
 fn test_list_skills_global_overrides_builtin() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let g_dir = global.path().join("my-skill");
     fs::create_dir_all(&g_dir).unwrap();
@@ -553,9 +554,9 @@ fn test_list_skills_global_overrides_builtin() {
 
 #[test]
 fn test_list_skills_multiple_different_skills() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let ws_dir = workspace.path().join("skills").join("skill-a");
     fs::create_dir_all(&ws_dir).unwrap();
@@ -593,9 +594,9 @@ fn test_list_skills_multiple_different_skills() {
 
 #[test]
 fn test_load_skill_fallback_to_global() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let g_dir = global.path().join("test-skill");
     fs::create_dir_all(&g_dir).unwrap();
@@ -617,9 +618,9 @@ fn test_load_skill_fallback_to_global() {
 
 #[test]
 fn test_load_skill_fallback_to_builtin() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let b_dir = builtin.path().join("test-skill");
     fs::create_dir_all(&b_dir).unwrap();
@@ -641,9 +642,9 @@ fn test_load_skill_fallback_to_builtin() {
 
 #[test]
 fn test_build_skills_summary_with_xml_escaping() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let skill_dir = workspace.path().join("skills").join("my-skill");
     fs::create_dir_all(&skill_dir).unwrap();
@@ -666,9 +667,9 @@ fn test_build_skills_summary_with_xml_escaping() {
 
 #[test]
 fn test_build_skills_summary_with_security_score() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let skill_dir = workspace.path().join("skills").join("my-skill");
     fs::create_dir_all(&skill_dir).unwrap();
@@ -691,7 +692,7 @@ fn test_build_skills_summary_with_security_score() {
 
 #[test]
 fn test_scan_directory_with_invalid_name() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     // Create skill with invalid name (spaces)
     let skill_dir = dir.path().join("invalid name");
     fs::create_dir_all(&skill_dir).unwrap();
@@ -714,7 +715,7 @@ fn test_scan_directory_not_exists() {
 
 #[test]
 fn test_scan_directory_is_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let file_path = dir.path().join("somefile.txt");
     fs::write(&file_path, "content").unwrap();
 
@@ -724,7 +725,7 @@ fn test_scan_directory_is_file() {
 
 #[test]
 fn test_scan_directory_empty_description_skipped() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("empty-desc");
     fs::create_dir_all(&skill_dir).unwrap();
     fs::write(
@@ -740,9 +741,9 @@ fn test_scan_directory_empty_description_skipped() {
 
 #[test]
 fn test_load_skills_for_context_partial_failure() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let skill_dir = workspace.path().join("skills").join("existing-skill");
     fs::create_dir_all(&skill_dir).unwrap();
@@ -934,7 +935,7 @@ fn test_is_valid_name_double_hyphen() {
 
 #[test]
 fn test_scan_directory_multiple_skills() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
 
     for name in &["skill-a", "skill-b", "skill-c"] {
         let skill_dir = dir.path().join(name);
@@ -952,9 +953,9 @@ fn test_scan_directory_multiple_skills() {
 
 #[test]
 fn test_list_skills_with_security_enabled_clean() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let skill_dir = workspace.path().join("skills").join("safe-skill");
     fs::create_dir_all(&skill_dir).unwrap();
@@ -980,9 +981,9 @@ fn test_list_skills_with_security_enabled_clean() {
 
 #[test]
 fn test_list_skills_with_security_enabled_dangerous() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let skill_dir = workspace.path().join("skills").join("danger-skill");
     fs::create_dir_all(&skill_dir).unwrap();
@@ -1008,9 +1009,9 @@ fn test_list_skills_with_security_enabled_dangerous() {
 
 #[test]
 fn test_build_skills_summary_no_security_score_when_disabled() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let skill_dir = workspace.path().join("skills").join("my-skill");
     fs::create_dir_all(&skill_dir).unwrap();
@@ -1032,9 +1033,9 @@ fn test_build_skills_summary_no_security_score_when_disabled() {
 
 #[test]
 fn test_load_skills_for_context_multiple() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     for name in &["skill-a", "skill-b"] {
         let skill_dir = workspace.path().join("skills").join(name);
@@ -1063,7 +1064,7 @@ fn test_load_skills_for_context_multiple() {
 
 #[test]
 fn test_get_skill_metadata_json_name_only() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_md = dir.path().join("SKILL.md");
     fs::write(&skill_md, "---\n{\"name\": \"NameOnly\"}\n---\nBody").unwrap();
 
@@ -1074,7 +1075,7 @@ fn test_get_skill_metadata_json_name_only() {
 
 #[test]
 fn test_get_skill_metadata_json_description_only() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let subdir = dir.path().join("my-dir");
     fs::create_dir_all(&subdir).unwrap();
     let skill_md = subdir.join("SKILL.md");
@@ -1128,9 +1129,9 @@ fn test_parse_simple_yaml_mixed_quotes() {
 
 #[test]
 fn test_list_skills_skips_invalid_name() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let skill_dir = workspace.path().join("skills").join("invalid name!");
     fs::create_dir_all(&skill_dir).unwrap();
@@ -1152,9 +1153,9 @@ fn test_list_skills_skips_invalid_name() {
 
 #[test]
 fn test_list_skills_skips_empty_description() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let skill_dir = workspace.path().join("skills").join("no-desc");
     fs::create_dir_all(&skill_dir).unwrap();
@@ -1172,9 +1173,9 @@ fn test_list_skills_skips_empty_description() {
 
 #[test]
 fn test_list_skills_skips_too_long_description() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let skill_dir = workspace.path().join("skills").join("long-desc");
     fs::create_dir_all(&skill_dir).unwrap();
@@ -1199,9 +1200,9 @@ fn test_list_skills_skips_too_long_description() {
 
 #[test]
 fn test_list_skills_skips_dir_without_skill_md() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let skill_dir = workspace.path().join("skills").join("no-skill-md");
     fs::create_dir_all(&skill_dir).unwrap();
@@ -1219,9 +1220,9 @@ fn test_list_skills_skips_dir_without_skill_md() {
 
 #[test]
 fn test_load_skill_missing_returns_none() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let loader = SkillsLoader::new(
         &workspace.path().to_string_lossy(),
@@ -1234,9 +1235,9 @@ fn test_load_skill_missing_returns_none() {
 
 #[test]
 fn test_load_skills_for_context_no_names() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let loader = SkillsLoader::new(
         &workspace.path().to_string_lossy(),
@@ -1250,9 +1251,9 @@ fn test_load_skills_for_context_no_names() {
 
 #[test]
 fn test_build_skills_summary_no_skills() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let loader = SkillsLoader::new(
         &workspace.path().to_string_lossy(),
@@ -1266,9 +1267,9 @@ fn test_build_skills_summary_no_skills() {
 
 #[test]
 fn test_build_skills_summary_with_xml_escape() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let skill_dir = workspace.path().join("skills").join("xml-skill");
     fs::create_dir_all(&skill_dir).unwrap();
@@ -1291,9 +1292,9 @@ fn test_build_skills_summary_with_xml_escape() {
 
 #[test]
 fn test_load_skill_global_fallback() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let skill_dir = global.path().join("global-skill");
     fs::create_dir_all(&skill_dir).unwrap();
@@ -1316,9 +1317,9 @@ fn test_load_skill_global_fallback() {
 
 #[test]
 fn test_load_skill_builtin_fallback() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     let skill_dir = builtin.path().join("builtin-skill");
     fs::create_dir_all(&skill_dir).unwrap();
@@ -1350,7 +1351,7 @@ fn test_load_skill_builtin_fallback() {
 fn test_get_skill_metadata_json_without_name_or_description_falls_back_to_yaml() {
     // JSON frontmatter parses but yields neither name nor description ->
     // must fall through to the simple YAML parser, which also finds nothing.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_md = dir.path().join("SKILL.md");
     fs::write(&skill_md, "---\n{\"x\": \"1\"}\n---\n# body\n").unwrap();
 
@@ -1361,7 +1362,7 @@ fn test_get_skill_metadata_json_without_name_or_description_falls_back_to_yaml()
 
 #[test]
 fn test_scan_skill_security_disabled_is_noop() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_md = dir.path().join("SKILL.md");
     fs::write(&skill_md, "ps aux\n").unwrap();
 
@@ -1390,7 +1391,7 @@ fn test_scan_skill_security_disabled_is_noop() {
 fn test_scan_skill_security_without_linter_is_noop() {
     // enable_security=true but linter never constructed (only reachable via
     // struct literal; enable_security() always sets both).
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_md = dir.path().join("SKILL.md");
     fs::write(&skill_md, "ps aux\n").unwrap();
 
@@ -1416,7 +1417,7 @@ fn test_scan_skill_security_without_linter_is_noop() {
 
 #[test]
 fn test_list_skills_skips_stray_file_in_skills_dir() {
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
     let skills_dir = workspace.path().join("skills");
     fs::create_dir_all(&skills_dir).unwrap();
     fs::write(skills_dir.join("notes.txt"), "stray file, not a skill").unwrap();
@@ -1434,7 +1435,7 @@ fn test_list_skills_skips_stray_file_in_skills_dir() {
 fn test_list_skills_skips_skill_whose_skill_md_is_a_directory() {
     // SKILL.md exists (as a directory), so the exists() guard passes, but
     // read_to_string fails -> scan_single_skill Err -> warn + continue.
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
     let broken = workspace.path().join("skills").join("broken");
     fs::create_dir_all(broken.join("SKILL.md")).unwrap();
 
@@ -1449,7 +1450,7 @@ fn test_list_skills_skips_skill_whose_skill_md_is_a_directory() {
 
 #[test]
 fn test_list_skills_with_security_enabled_sets_lint_score() {
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
     let skill_dir = workspace.path().join("skills").join("pdf");
     fs::create_dir_all(&skill_dir).unwrap();
     fs::write(
@@ -1477,7 +1478,7 @@ fn test_list_skills_with_security_enabled_sets_lint_score() {
 fn test_scan_directory_warns_and_skips_unreadable_skill_md() {
     // Static variant: broken/SKILL.md is a directory -> read_to_string Err ->
     // warn arm, but scan_directory still returns Ok for the rest.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let broken = dir.path().join("broken");
     fs::create_dir_all(broken.join("SKILL.md")).unwrap();
     let good = dir.path().join("good");
@@ -1508,9 +1509,9 @@ fn test_scan_directory_warns_and_skips_unreadable_skill_md() {
 /// 等值校验后不一致条目拒绝收录。
 #[test]
 fn test_list_skills_rejects_frontmatter_name_mismatch() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     // 目录名 weather，frontmatter 声明 not-weather（slug 形态、能过 is_valid_name）。
     let skill_dir = workspace.path().join("skills").join("weather");
@@ -1556,9 +1557,9 @@ fn test_list_skills_rejects_frontmatter_name_mismatch() {
 /// 恰好字典序，本测试在该平台恒绿；契约在 Linux ext4 上防回归。
 #[test]
 fn test_list_skills_sorted_by_name_within_source() {
-    let workspace = tempfile::tempdir().unwrap();
-    let global = tempfile::tempdir().unwrap();
-    let builtin = tempfile::tempdir().unwrap();
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
 
     for name in ["z-skill", "a-skill", "m-skill"] {
         let dir = workspace.path().join("skills").join(name);
@@ -1598,7 +1599,7 @@ fn test_extract_frontmatter_bom_prefixed() {
 fn test_scan_directory_bom_skill_md_keeps_metadata() {
     // 端到端：scan_single_skill → parse_frontmatter（trim_start 同样不剥
     // BOM）。不修时 name 回落目录名、description 静默丢空。
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("bom-skill");
     fs::create_dir_all(&skill_dir).unwrap();
     fs::write(
@@ -1617,7 +1618,7 @@ fn test_scan_directory_bom_skill_md_keeps_metadata() {
 fn test_load_skill_bom_prefixed_strips_frontmatter() {
     // BUG-20261109-036：strip_frontmatter 与 extract 同入口剥 BOM——
     // load_skill 返回正文，不带 BOM+frontmatter（提示污染）。
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("skills").join("bom-body");
     fs::create_dir_all(&skill_dir).unwrap();
     fs::write(

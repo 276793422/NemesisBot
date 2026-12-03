@@ -1,6 +1,7 @@
 //! Additional tests for github_tree.rs covering HTTP-mocked downloads.
 
 use super::*;
+use crate::test_util::test_tempdir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -119,7 +120,7 @@ async fn test_download_skill_tree_success_downloads_files() {
         .await;
 
     let client = http_client();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let raw_base = server.uri(); // raw points to mock too
     let result = download_skill_tree_from_github(
         &client,
@@ -157,7 +158,7 @@ async fn test_download_skill_tree_with_trailing_slash_prefix() {
         .await;
 
     let client = http_client();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let result = download_skill_tree_from_github(
         &client,
         &server.uri(),
@@ -183,7 +184,7 @@ async fn test_download_skill_tree_http_error() {
         .await;
 
     let client = http_client();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let err = download_skill_tree_from_github(
         &client,
         &server.uri(),
@@ -210,7 +211,7 @@ async fn test_download_skill_tree_invalid_json() {
         .await;
 
     let client = http_client();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let err = download_skill_tree_from_github(
         &client,
         &server.uri(),
@@ -238,7 +239,7 @@ async fn test_download_skill_tree_no_matching_blobs_returns_not_found() {
         .await;
 
     let client = http_client();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let err = download_skill_tree_from_github(
         &client,
         &server.uri(),
@@ -276,7 +277,7 @@ async fn test_download_skill_tree_filters_out_tree_entries() {
         .await;
 
     let client = http_client();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     download_skill_tree_from_github(
         &client,
         &server.uri(),
@@ -312,7 +313,7 @@ async fn test_download_skill_tree_uses_max_file_size_zero_uses_default() {
         .await;
 
     let client = http_client();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let result = download_skill_tree_from_github(
         &client,
         &server.uri(),
@@ -516,7 +517,7 @@ async fn test_download_skill_tree_blob_equal_to_prefix_is_skipped() {
         .await;
 
     let client = http_client();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let raw_base = server.uri();
     download_skill_tree_from_github(
         &client,
@@ -550,7 +551,7 @@ async fn test_download_skill_tree_rejects_path_traversal_entry() {
         .await;
 
     let client = http_client();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let raw_base = server.uri();
     let err = download_skill_tree_from_github(
         &client,
@@ -586,7 +587,7 @@ async fn test_download_skill_tree_parent_create_fails_when_parent_is_file() {
         .await;
 
     let client = http_client();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("out");
     std::fs::create_dir_all(&target).unwrap();
     // Pre-create target/sub as a FILE: create_dir_all(parent) must fail.
@@ -645,7 +646,7 @@ async fn test_download_skill_tree_aggregate_budget_rejects_before_write() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let err = download_skill_tree_from_github(
         &http_client(),
         &server.uri(),
@@ -693,7 +694,7 @@ async fn test_download_skill_tree_aggregate_budget_passes_within_budget() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     download_skill_tree_from_github(
         &http_client(),
         &server.uri(),
@@ -733,7 +734,7 @@ async fn test_download_skill_tree_file_count_over_limit_rejected_before_download
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let err = download_skill_tree_from_github(
         &http_client(),
         &server.uri(),
