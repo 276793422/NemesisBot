@@ -1117,3 +1117,38 @@ fn attach_uppercase_data_url_classified_as_data() {
         outcome.notes
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261204-014：URL/重定向注记脱敏（046 同罪横扫收尾）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn redirect_note_sanitizes_query_on_both_sides() {
+    // 签名重定向形态：url 与 Location 都带 query 凭据 → 两侧都剥 query。
+    let note = super::redirect_note(
+        "https://a.example/pic.png?token=SECRET1",
+        "https://cdn.example/file.png?token=SECRET2",
+    );
+    assert!(!note.contains("SECRET1"), "url 侧凭据泄漏: {note}");
+    assert!(!note.contains("SECRET2"), "location 侧凭据泄漏: {note}");
+    assert!(
+        note.contains("https://a.example/pic.png?<redacted>")
+            && note.contains("https://cdn.example/file.png?<redacted>"),
+        "脱敏形态不符: {note}"
+    );
+}
+
+#[test]
+fn redirect_note_handles_relative_location() {
+    // 相对路径 Location（`/next?token=…`，无 scheme）——剥 query 不炸。
+    let note = super::redirect_note(
+        "https://a.example/pic.png?token=SECRET1",
+        "/next?token=SECRET2",
+    );
+    assert!(!note.contains("SECRET1"), "url 侧凭据泄漏: {note}");
+    assert!(!note.contains("SECRET2"), "location 侧凭据泄漏: {note}");
+    assert!(
+        note.contains("/next?<redacted>"),
+        "相对 location 脱敏形态不符: {note}"
+    );
+}
