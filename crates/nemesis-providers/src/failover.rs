@@ -561,9 +561,16 @@ pub fn classify_stream_error_payload(
         };
         // 只在真相源收录该码时采纳——未收录码（418 等）不产
         // `Unknown{"status N: "}`（会掩埋 message 真语义），把探测机会
-        // 让给 ②③。
+        // 让给 ②③。err_obj message 随 from_status 既有 message 约定携带
+        // （BUG-20261204-011：此前恒传空 body——Forbidden 用户终局文案
+        // 失去真实拒绝原因，与 ② 字符串码臂「message 随 Forbidden 携带」
+        // 契约不一致；可重试类无 message 槽位，行为零影响）。
         if nemesis_utils::llm_error_class::class_by_status(code).is_some() {
-            return FailoverError::from_status(provider, model, code, "", None);
+            let body = err_obj
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("");
+            return FailoverError::from_status(provider, model, code, body, None);
         }
     }
 
