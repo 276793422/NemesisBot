@@ -2425,6 +2425,12 @@ impl WorkflowEngine {
                 execution.state = ExecutionState::Failed;
                 execution.error = Some(err);
                 execution.ended_at = Some(now);
+                // BUG-20261204-008：fail-fast 同层失败烧父 token，兄弟
+                // sub_workflow 节点任务的 select 取消臂丢 executor future，
+                // 子执行 run future 无人收口（Running 永滞/账本不收/事件不
+                // 发）——补与 cancel_execution/看门狗/close 同款级联（无子
+                // 时幂等 no-op）。细节见 docs/BUG_FIX。
+                self.cancel_subworkflow_children(&execution.id).await;
             }
         }
 
@@ -3681,6 +3687,8 @@ impl WorkflowEngine {
                 execution.state = ExecutionState::Failed;
                 execution.error = Some(err);
                 execution.ended_at = Some(now);
+                // BUG-20261204-008：fail-fast 级联（同 run_async Err 臂）。
+                self.cancel_subworkflow_children(&execution.id).await;
             }
         }
 
