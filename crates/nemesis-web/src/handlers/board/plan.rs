@@ -1619,6 +1619,32 @@ fn arm_autopilot_job_with(
     if ap.enabled
         && !nemesis_cron::cron_expr_can_fire(&ap.cron, chrono::Local::now().timestamp_millis())
     {
+        // BUG-20261203-024：拒绝臂同步停用旧挂载——否则存量 job 按 stale
+        // 旧排程继续触发，违背 sync「以 store 为准」契约（修 cron 后经
+        // autopilot.update 走 patch 臂自动恢复）。
+        if let Some(jid) = ap.cron_job_id.as_deref() {
+            let svc = cron
+                .lock()
+                .map_err(|_| "cron service lock poisoned".to_string())?;
+            if svc.get_job(jid).is_some_and(|j| j.enabled) {
+                match svc.patch_job(
+                    jid,
+                    &nemesis_cron::CronJobPatch {
+                        enabled: Some(false),
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(_) => tracing::info!(
+                        "[Board] autopilot #{} 死排程：旧挂载 job {jid} 已停用（修复 cron 后自动恢复）",
+                        ap.id
+                    ),
+                    Err(pe) => tracing::warn!(
+                        "[Board] autopilot #{} 死排程：旧挂载 job {jid} 停用失败（保留现状）: {pe}",
+                        ap.id
+                    ),
+                }
+            }
+        }
         return Err(format!(
             "autopilot #{} 启用中但 cron `{}` 永不匹配（死排程），拒绝挂载",
             ap.id, ap.cron

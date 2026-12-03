@@ -12735,6 +12735,124 @@ fn autopilot_orphan_sweep_spares_user_collision_names_and_sweeps_real_orphans() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// BUG-20261203-024 回归：启动同步死排程拒绝臂必须同步停用旧挂载 job——
+// 否则存量 job 按 stale 旧排程继续触发；修回合法 cron 后经 sync 自动恢复。
+#[test]
+fn autopilot_sync_dead_schedule_disarms_stale_mounted_job() {
+    let dir = unique_dir("ap-dead-sched-disarm");
+    let store = Arc::new(BoardStore::open(&dir.join("board.db"), "NB").expect("open store"));
+    let cron_path = dir.join("cron.json").to_string_lossy().to_string();
+    let cron = Arc::new(std::sync::Mutex::new(
+        nemesis_cron::service::CronService::new(&cron_path),
+    ));
+
+    // ① 合法 cron 建规则并挂载。
+    let ap = store
+        .create_autopilot(&nemesis_board::NewAutopilot {
+            mode: nemesis_board::models::AUTOPILOT_MODE_LIVE.to_string(),
+            name: "死排程停用规则".to_string(),
+            cron: "0 9 * * *".to_string(),
+            title: "周期任务 {date}".to_string(),
+            description: String::new(),
+            priority: priority::MEDIUM,
+            project_id: None,
+            target: String::new(),
+            enabled: true,
+            auto_plan: false,
+            acceptance_criteria: None,
+            session_key: None,
+        })
+        .unwrap();
+    sync_autopilot_jobs(&cron, &store).unwrap();
+    let job_id = store
+        .get_autopilot(ap.id)
+        .unwrap()
+        .cron_job_id
+        .expect("合法规则应已挂载");
+    {
+        let svc = cron.lock().unwrap();
+        let job = svc.get_job(&job_id).expect("挂载作业在场");
+        assert!(job.enabled, "挂载作业初始应启用");
+        assert!(job.state.next_run_at_ms.is_some(), "启用作业应有 next_run");
+    }
+
+    // ② store 层直改死排程（模拟手工改库/旧版本落库——WSAPI/CLI 入口有
+    //    validate_autopilot_schedule 前置，只有这条路径可达）。再 sync：
+    //    挂载拒绝（Err 被 sync 吞为 warn 跳过），但旧挂载必须被停用。
+    store
+        .update_autopilot(
+            ap.id,
+            &nemesis_board::AutopilotPatch {
+                cron: Some("0 0 30 2 *".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    sync_autopilot_jobs(&cron, &store).unwrap();
+    let disarmed_updated_at = {
+        let svc = cron.lock().unwrap();
+        let job = svc.get_job(&job_id).expect("拒绝臂不应删作业");
+        assert!(!job.enabled, "死排程拒绝臂应停用旧挂载（BUG-20261203-024）");
+        assert!(
+            job.state.next_run_at_ms.is_none(),
+            "停用作业不应有 next_run: {:?}",
+            job.state.next_run_at_ms
+        );
+        job.updated_at_ms
+    };
+
+    // ②b 幂等：旧挂载已停用时再次 sync 不应重复 patch 落盘。
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    sync_autopilot_jobs(&cron, &store).unwrap();
+    {
+        let svc = cron.lock().unwrap();
+        let job = svc.get_job(&job_id).expect("重复 sync 后作业仍在");
+        assert!(!job.enabled);
+        assert_eq!(
+            job.updated_at_ms, disarmed_updated_at,
+            "已停用作业重复 sync 不应 spurious 写盘"
+        );
+    }
+
+    // ③ 恢复：cron 改回合法 → sync 走 patch 臂重新启用。
+    store
+        .update_autopilot(
+            ap.id,
+            &nemesis_board::AutopilotPatch {
+                cron: Some("0 10 * * *".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    sync_autopilot_jobs(&cron, &store).unwrap();
+    {
+        let svc = cron.lock().unwrap();
+        let job = svc.get_job(&job_id).expect("恢复后作业在场");
+        assert!(job.enabled, "修回合法 cron 后应自动恢复挂载");
+        assert!(job.state.next_run_at_ms.is_some());
+    }
+
+    // ④ 非法语法 cron 同样过 cron_expr_can_fire=false 拒绝臂，旧挂载同样被停用。
+    store
+        .update_autopilot(
+            ap.id,
+            &nemesis_board::AutopilotPatch {
+                cron: Some("not-a-cron".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    sync_autopilot_jobs(&cron, &store).unwrap();
+    {
+        let svc = cron.lock().unwrap();
+        let job = svc.get_job(&job_id).expect("非法语法拒绝臂不应删作业");
+        assert!(!job.enabled, "非法语法 cron 拒绝臂也应停用旧挂载");
+        assert!(job.state.next_run_at_ms.is_none());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn autopilot_id_from_job_name_shape_unit() {
     assert_eq!(autopilot_id_from_job_name("board-ap:42"), Some(42));
