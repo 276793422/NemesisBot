@@ -2464,3 +2464,54 @@ async fn test_w4c_ws_oversized_message_preauth_disconnects() {
 
     ch.stop().await.unwrap();
 }
+
+/// BUG-20261205-007 回归锁：reader_tasks 注册表在断开后必须回收已完成句柄。
+/// 旧形态只在 stop() drain 清理——自动重连常态下每连接累积一个死 JoinHandle
+/// 无界慢漏。修复 = push 前 retain(is_finished)；本测试三轮连接-断开后第四轮
+/// 连接，断言注册表尺寸收敛到 1（活跃连接量级；无修复时此处=4）。
+#[tokio::test]
+async fn test_websocket_reader_tasks_reaps_finished_handles_bug20261205_007() {
+    use futures::StreamExt;
+
+    let port = find_free_port();
+    let (bus_tx, _) = tokio::sync::broadcast::channel::<InboundMessage>(64);
+    let config = WebSocketChannelConfig {
+        host: "127.0.0.1".to_string(),
+        port,
+        path: "/ws".to_string(),
+        ..Default::default()
+    };
+    let ch = WebSocketChannel::new(config, bus_tx);
+    ch.start().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // 三轮 连接 → 等注册 → 断开 → 等 reader 退出 + 槽位清理。
+    for _ in 0..3 {
+        let ws_stream = connect_and_auth(port, None).await;
+        let (_write, mut read) = ws_stream.split();
+        let _ = read.next().await; // welcome
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(ch.active_conn.lock().is_some());
+        drop(read);
+        for _ in 0..20 {
+            if ch.active_conn.lock().is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    // 第四轮连接：push 前 retain 扫掉前三轮死句柄，注册表只剩本轮 1 个。
+    let ws_stream = connect_and_auth(port, None).await;
+    let (_write, mut read) = ws_stream.split();
+    let _ = read.next().await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        ch.reader_tasks.lock().len(),
+        1,
+        "BUG-20261205-007: finished reader handles must be reaped before each push (unfixed = 4)"
+    );
+
+    drop(read);
+    ch.stop().await.unwrap();
+}

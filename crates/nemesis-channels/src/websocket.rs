@@ -551,8 +551,16 @@ impl Channel for WebSocketChannel {
                                 let _ = send_tx.send(json);
                             }
 
-                            // Track reader task for clean shutdown
-                            conn_reader_tasks.lock().push(read_task);
+                            // Track reader task for clean shutdown.
+                            // BUG-20261205-007：入队前 retain 扫已完成 handle——
+                            // 注册表只在 stop() drain 回收，自动重连常态下每连接
+                            // 累积一个死 JoinHandle 无界慢漏（同族：peer_chat
+                            // LOW-17、vm_display track）。
+                            {
+                                let mut tasks = conn_reader_tasks.lock();
+                                tasks.retain(|h| !h.is_finished());
+                                tasks.push(read_task);
+                            }
                         });
                     }
                     Err(e) => {
