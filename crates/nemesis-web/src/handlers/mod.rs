@@ -95,6 +95,8 @@ pub mod experts;
 #[cfg(feature = "forge")]
 pub mod forge;
 pub mod fs;
+#[cfg(feature = "gouchen")]
+pub mod gouchen;
 pub mod hooks;
 pub mod identity;
 pub mod logs;
@@ -462,6 +464,10 @@ pub fn register_all(router: &mut crate::ws_router::WsRouter) {
     // 槽空=诚实报「插件未装载」，注册面本身随 feature 裁剪）。
     #[cfg(feature = "mail")]
     router.register(Arc::new(mail::MailHandler));
+    // 勾陈大帝系统 WSAPI（P0.5 消费轮；`gouchen` feature 门控——探针槽空=
+    // 诚实报「未编译」，装载态由 nemesisbot 装配点注入反转）。
+    #[cfg(feature = "gouchen")]
+    router.register(Arc::new(gouchen::GouchenHandler));
     // 独立代理配置（config.proxy.json；恒注册，无 feature 闸）。
     router.register(Arc::new(proxy::ProxyHandler));
     router.register(Arc::new(logs::LogsHandler));

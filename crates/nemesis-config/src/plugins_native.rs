@@ -1,7 +1,10 @@
 //! 原生插件库开关（本地 C-ABI 插件 DLL 的启用/停用持久化）。
 //!
-//! 七个原生插件（plugin_ui / plugin_onnx / eval_monitor_dll / plugin_wasm /
-//! plugin_vm / plugin_roaming / plugin_resources）共用一份开关文件
+//! 九个原生插件（plugin_ui / plugin_onnx / eval_monitor_dll / plugin_wasm /
+//! plugin_vm / plugin_roaming / plugin_resources / plugin_mail /
+//! plugin_gouchen）与通用契约
+//! 夹具 plugin_fixture（Native Plugin ABI 验证件，**不在 Dashboard 名册**）
+//! 共用一份开关文件
 //! `<workspace>/config/config.plugin.native.json`（独立
 //! 配置文件作为长期记忆；2026-10-22 前身文件名 `plugins_native.json`，
 //! 首次读取时惰性迁移改名，见 [`migrate_legacy_file`]）。schema：
@@ -44,6 +47,16 @@ pub enum NativePluginId {
     /// 邮件基础设施（SMTP/POP3 服务端 + 客户端发信；C-ABI 解冻第四例，
     /// 新式交互插件——maildir 分库存储按地址注册制）。
     PluginMail,
+    /// 勾陈大帝系统（操作侧大脑/控制台；C-ABI 解冻第六例，**首个通用
+    /// Native Plugin ABI 契约生产消费者**——经通用装载器装载，工具面
+    /// 经通用工具桥注册，`gouchen` feature 编译闸的第二道运行闸）。
+    PluginGouchen,
+    /// 通用原生插件契约（Native Plugin ABI，`np_` 符号族）夹具——开发/测试
+    /// 态全链验证件。**刻意不在 [`ALL`] 名册**：生产部署目录不该有它，
+    /// Dashboard 清单不列、未知库扫描照常按「不在册」标记；开关/签名
+    /// policy 与正式插件同源（同一份开关文件的 `plugin_fixture` 键），
+    /// 供通用装载器全链验证消费。
+    NativeFixture,
 }
 
 impl NativePluginId {
@@ -57,6 +70,7 @@ impl NativePluginId {
         NativePluginId::PluginRoaming,
         NativePluginId::PluginResources,
         NativePluginId::PluginMail,
+        NativePluginId::PluginGouchen,
     ];
 
     /// 库探测名（find_plugin_library base_name）。
@@ -70,6 +84,8 @@ impl NativePluginId {
             NativePluginId::PluginRoaming => "plugin_roaming",
             NativePluginId::PluginResources => "plugin_resources",
             NativePluginId::PluginMail => "plugin_mail",
+            NativePluginId::PluginGouchen => "plugin_gouchen",
+            NativePluginId::NativeFixture => "plugin_fixture",
         }
     }
 
@@ -79,7 +95,7 @@ impl NativePluginId {
     }
 
     /// 开关是否即时生效（false = 重启后生效）。目前只有 eval 监控是
-    /// 事件驱动装载（每次 eval 会话开始查闸）——其余七个都在 gateway
+    /// 事件驱动装载（每次 eval 会话开始查闸）——其余八个都在 gateway
     /// 装配期一次性消费。
     pub fn immediate_effect(self) -> bool {
         matches!(self, NativePluginId::EvalMonitor)

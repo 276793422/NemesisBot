@@ -49,7 +49,8 @@ pub use vault_domain::{
 
 // Runtime config cache (single source of truth for the live config).
 pub use store::{
-    ConfigHandle, ConfigStore, config_write_lock, global, load_live, save_live, set_global,
+    ConfigHandle, ConfigStore, config_write_lock, global, load_live, load_live_if_source,
+    save_live, set_global,
 };
 
 // Re-export provider_resolver types and functions for backward compatibility

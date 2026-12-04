@@ -77,6 +77,41 @@ pub struct HostServices {
             out_height: *mut u32,
         ) -> i32,
     >,
+
+    // ---- LLM 完成（v3 尾插）----
+    /// 以 host 配置的杂务模型链完成一次 LLM 调用（v3 尾插；真实调用器经
+    /// [`set_llm_complete_invoker`] 装配期注入，未注入 = 诚实报 -4 未接线）。
+    ///
+    /// `request_json`：`{"lane":"judge|small","messages":[{"role":"user","content":"..."}],"max_tokens":N,"timeout_ms":N}`
+    /// （lane 缺省 = judge；messages 至少一条；max_tokens > 0；timeout_ms 0 = 宿主默认）。
+    /// `plugin_name`：记账主体——宿主把 usage 写现有账本（键 `plugin:<plugin_name>/llm`）。
+    /// `out_response_json`：成功时宿主填响应信封指针；
+    /// **调用失败（负返回值）且 error 细节可得时也填**——两种情况都归插件所有，
+    /// 必须经 host vtable `free_string` 释放（信封：
+    /// `{"content":"...","model":"...","usage":{"input_tokens":N,"output_tokens":N}}`
+    /// 或 `{"error":"..."}`）。
+    ///
+    /// 返回：0=成功；-1=参数无效；-2=响应编码失败；-4=宿主未接线；-5=急停冻结
+    /// （estop 闸经 [`set_llm_estop_gate`] 装配期注入）；-6=模型调用失败（error
+    /// 细节在 out_response_json）。
+    /// **同步阻塞调用**——插件侧不得在异步 executor 线程直呼（spawn_blocking 纪律）。
+    pub llm_complete: Option<
+        extern "C" fn(
+            request_json: *const c_char,
+            plugin_name: *const c_char,
+            out_response_json: *mut *mut c_char,
+        ) -> i32,
+    >,
+
+    // ---- 插件自有配置目录（v3 尾插）----
+    /// 获取 plugin 专属配置**子目录**（`workspace/config/plugins/<plugin_name>/`），
+    /// host 保证目录存在（自动创建）。v3 尾插——配置标准由 host 强制：
+    /// `plugin_name` 必须是纯名段（拒绝路径分隔符 / `..` / `.` / Windows
+    /// 保留名 / 空白，防插件可控输入越界写宿主文件系统）。
+    /// 返回写入字节数（不含 \0），负数为错误码（-1=参数无效，-2=名段非法，
+    /// -3=目录创建失败，-4=workspace 基准未就绪）。
+    pub get_plugin_owned_config_dir:
+        Option<extern "C" fn(plugin_name: *const c_char, buf: *mut c_char, buf_len: usize) -> i32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -84,7 +119,16 @@ pub struct HostServices {
 // ---------------------------------------------------------------------------
 
 /// Current vtable version. Increment when adding new functions.
-pub const HOST_SERVICES_VERSION: u32 = 2;
+///
+/// 版本史：
+/// - v1→v2：decode_png 图像解码槽（plugin-ui webview）；
+/// - v2→v3（2026-12-03，Native Plugin ABI 基建轮）：尾插 `llm_complete`
+///   （杂务模型链调用 + usage 记账，真实调用器经 [`set_llm_complete_invoker`]
+///   装配期注入——nemesis-plugin 不依赖 web 层）+ `get_plugin_owned_config_dir`
+///   （每插件配置子目录，host 强制名段消毒）。尾插纪律：旧插件副本读
+///   prefix 布局不受影响（`#[repr(C)]` 只追加），version 字段仅作功能
+///   支持度判断、无相等闸（三个相等闸全在各插件专属 vtable 的 abi_version）。
+pub const HOST_SERVICES_VERSION: u32 = 3;
 
 // Static storage for path pointers (process-lifetime, set once)
 // Wrap raw pointer in a Send+Sync newtype for static storage.
@@ -124,8 +168,170 @@ pub fn build_host_services(workspace_dir: &Path) -> HostServices {
         file_size: Some(host_file_size),
         download_file: Some(host_download_file),
         free_string: Some(host_free_string),
-        decode_png: None, // caller must set if available
+        decode_png: None,                      // caller must set if available
+        llm_complete: Some(host_llm_complete), // 调用器未注入 = 调用时诚实报 -4
+        get_plugin_owned_config_dir: Some(host_get_plugin_owned_config_dir),
     }
+}
+
+// ---------------------------------------------------------------------------
+// v3: LLM 完成调用器注入点（decode_png 同款「caller wires the real impl」）
+// ---------------------------------------------------------------------------
+
+/// LLM 完成调用器（gateway 装配期注入）。入参 `(request_json, plugin_name)`，
+/// 返回响应信封 JSON 或错误消息。nemesis-plugin 不依赖 web 层——
+/// judge 链解析、estop 闸、usage 记账全部住在注入侧（nemesisbot 装载器）。
+pub type LlmCompleteInvoker =
+    std::sync::Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
+
+static LLM_COMPLETE_INVOKER: OnceLock<parking_lot::RwLock<Option<LlmCompleteInvoker>>> =
+    OnceLock::new();
+
+fn llm_invoker_slot() -> &'static parking_lot::RwLock<Option<LlmCompleteInvoker>> {
+    LLM_COMPLETE_INVOKER.get_or_init(|| parking_lot::RwLock::new(None))
+}
+
+/// 注入/更换 LLM 完成调用器（gateway 装配期调用；None = 摘除，之后
+/// `llm_complete` 调用诚实报 -4 未接线）。
+pub fn set_llm_complete_invoker(invoker: Option<LlmCompleteInvoker>) {
+    *llm_invoker_slot().write() = invoker;
+}
+
+/// estop 闸（gateway 装配期注入）：返回 true = 急停冻结中。与调用器分开
+/// 注入——闸是「花销闸」（急停不授 LLM 花销，冻结语义），调用器是「能力
+/// 面」；闸命中 = 机器可读 -5 码（插件据此区分「冻结勿重试」与「业务失败
+/// 可重试」，字符串匹配错误文案是脆弱契约，不给）。
+pub type LlmEstopGate = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+static LLM_ESTOP_GATE: OnceLock<parking_lot::RwLock<Option<LlmEstopGate>>> = OnceLock::new();
+
+fn llm_estop_gate_slot() -> &'static parking_lot::RwLock<Option<LlmEstopGate>> {
+    LLM_ESTOP_GATE.get_or_init(|| parking_lot::RwLock::new(None))
+}
+
+/// 注入/更换 estop 闸（gateway 装配期调用；None = 摘除，之后急停不再经
+/// vtable 拦截）。
+pub fn set_llm_estop_gate(gate: Option<LlmEstopGate>) {
+    *llm_estop_gate_slot().write() = gate;
+}
+
+extern "C" fn host_llm_complete(
+    request_json: *const c_char,
+    plugin_name: *const c_char,
+    out_response_json: *mut *mut c_char,
+) -> i32 {
+    if request_json.is_null() || plugin_name.is_null() || out_response_json.is_null() {
+        return -1;
+    }
+    let invoker = llm_invoker_slot().read().clone();
+    let Some(invoker) = invoker else {
+        // 信封留空——未接线无细节可给。
+        return -4;
+    };
+    // estop 闸（接线面之后——未接线是能力缺席与急停无关，冻结的是已装配
+    // 能力）。
+    let gate = llm_estop_gate_slot().read().clone();
+    if let Some(g) = gate
+        && g()
+    {
+        if fill_error_envelope(
+            out_response_json,
+            "estop engaged（急停冻结中，LLM 花销不授）",
+        ) {
+            return -5;
+        }
+        return -2;
+    }
+    let req = unsafe { CStr::from_ptr(request_json) }
+        .to_string_lossy()
+        .into_owned();
+    let name = unsafe { CStr::from_ptr(plugin_name) }
+        .to_string_lossy()
+        .into_owned();
+    let payload = match invoker(&req, &name) {
+        Ok(resp) => resp,
+        Err(e) => {
+            // 失败信封（{"error":...}）也经宿主分配器，插件 free_string 归还。
+            if fill_error_envelope(out_response_json, &e) {
+                return -6;
+            }
+            return -2;
+        }
+    };
+    match std::ffi::CString::new(payload) {
+        Ok(c) => {
+            unsafe { *out_response_json = c.into_raw() };
+            0
+        }
+        Err(_) => -2,
+    }
+}
+
+/// 失败信封填充（`{"error":...}` 经宿主分配器，插件 free_string 归还）。
+fn fill_error_envelope(out_response_json: *mut *mut c_char, msg: &str) -> bool {
+    let envelope = serde_json::json!({ "error": msg }).to_string();
+    match std::ffi::CString::new(envelope) {
+        Ok(c) => {
+            unsafe { *out_response_json = c.into_raw() };
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+// ---- v3: 插件自有配置子目录 ----
+
+/// 配置子目录名段校验（单一裁决：插件可控输入决定 host 路径，必须消毒）。
+/// 纪律与 image_gen_tool 路径消毒同族：名段字符白名单 + Windows 保留名清单。
+pub fn validate_plugin_dir_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 64 {
+        return false;
+    }
+    if name == "." || name == ".." {
+        return false;
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        return false;
+    }
+    const WINDOWS_RESERVED: [&str; 22] = [
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    !WINDOWS_RESERVED.contains(&name)
+}
+
+extern "C" fn host_get_plugin_owned_config_dir(
+    plugin_name: *const c_char,
+    buf: *mut c_char,
+    buf_len: usize,
+) -> i32 {
+    if plugin_name.is_null() || buf.is_null() {
+        return -1;
+    }
+    let name = unsafe { CStr::from_ptr(plugin_name) }.to_string_lossy();
+    if !validate_plugin_dir_name(&name) {
+        return -2;
+    }
+    let cfg_ptr = CONFIG_DIR_PTR
+        .get()
+        .map(|s| s.0)
+        .unwrap_or(std::ptr::null_mut());
+    if cfg_ptr.is_null() {
+        return -4;
+    }
+    let cfg_root = unsafe { CStr::from_ptr(cfg_ptr) }.to_string_lossy();
+    let dir = Path::new(&*cfg_root).join(&*name);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return -3;
+    }
+    let cstr = match std::ffi::CString::new(dir.to_str().unwrap_or("")) {
+        Ok(c) => c,
+        Err(_) => return -3,
+    };
+    write_cstr_to_buf(cstr.as_ptr(), buf, buf_len)
 }
 
 // ---- Log implementation ----

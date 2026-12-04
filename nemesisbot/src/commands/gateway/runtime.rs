@@ -2179,6 +2179,12 @@ pub(crate) async fn run_runtime(
         );
     }
 
+    // 通用原生插件（C-ABI `np_` 契约）停机通知：逐已装载插件 np_shutdown
+    //（幂等；注册表空 = no-op）。**不 unload**（unload 活线程是 UB）——
+    // 句柄进程生命周期。位置在执行体收口家族（LSP/PTY 同段）：插件内
+    // async 任务也可能 spawn 子进程/持句柄，先于 web 排空窗口通知归位。
+    crate::native_plugin_loader::shutdown_all();
+
     // WebSocket 会话与 WebServer 任务优雅收口（2026-09-06_gateway-shutdown-tokio-timer-panic-noise）：
     // 先于 runtime 退出显式调用 `SessionManager::shutdown()`，取消全部活跃 WS 读循环的
     // `ping_interval` 定时器、关闭发送队列并终止 cleanup 线程（WS 客户端即时断连，

@@ -124,6 +124,10 @@ const routes: RouteRecordRaw[] = [
   // mail.* 命令管理面（列表/读信/写信/地址注册制）。插件未装载时页面
   // 顶部横幅诚实提示（mail.* 命令后端报「插件未装载」）。
   ...(import.meta.env.VITE_FEATURE_MAIL !== 'false' ? [{ path: '/mailbox', name: 'mailbox', component: () => import('../views/MailboxView.vue') }] : []),
+  // 勾陈系统页（P0.5 骨架，gouchen feature / VITE_FEATURE_GOUCHEN 门控）：
+  // gouchen.* 命令管理面。插件未装载时中央空态卡诚实提示（后端 hint 带
+  // 装载臂精确原因）。操作台/现场件面板等页面内容归 P1+。
+  ...(import.meta.env.VITE_FEATURE_GOUCHEN !== 'false' ? [{ path: '/gouchen', name: 'gouchen', component: () => import('../views/GouchenView.vue') }] : []),
   // P5 第 4 步 ②：桌面级 VM 管理页（vm feature / VITE_FEATURE_VM 门控）。
   ...(import.meta.env.VITE_FEATURE_VM !== 'false' ? [{ path: '/vm', name: 'vm', component: () => import('../views/VmView.vue') }] : []),
   // 紫微系统（2026-10-22）：三方程序受控接管（【万物皆工具】）。

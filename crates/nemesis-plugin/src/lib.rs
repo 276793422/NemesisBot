@@ -12,13 +12,23 @@ pub mod resources;
 // 邮件基础设施插件契约（C-ABI 解冻第四例：SMTP/POP3 服务端 + 客户端发信 +
 // maildir 分库存储 + 地址注册制；agent 面可发可收可读不可删）。
 pub mod mail;
+// 通用原生插件契约（Native Plugin ABI，`np_` 符号族）：生命周期 7 符号 +
+// 可选工具面 5 符号，任意 C-ABI 插件以统一形态向 agent 注册工具。
+pub mod native_plugin;
 pub mod wrapper;
 
 #[cfg(test)]
 mod roaming_tests;
 
-pub use host_services::{HOST_SERVICES_VERSION, HostServices, build_host_services};
+pub use host_services::{
+    HOST_SERVICES_VERSION, HostServices, LlmCompleteInvoker, LlmEstopGate, build_host_services,
+    set_llm_complete_invoker, set_llm_estop_gate,
+};
 pub use mail::{HOST_MAIL_ABI_VERSION, HostMailVTable, MailPluginHandle};
+pub use native_plugin::{
+    NATIVE_PLUGIN_ABI_VERSION, NativePluginHandle, NpJobStatus, NpToolContext, NpToolDescriptor,
+    NpToolResult, parse_tools_list, validate_bare_name,
+};
 pub use plugin::{BasePlugin, Plugin, PluginManager, ToolInvocation};
 pub use resources::{
     HOST_RESOURCES_ABI_VERSION, PrsAbiVersionFn, PrsFreeFn, PrsGetFn, PrsStrFn, ResourceEntry,

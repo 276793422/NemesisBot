@@ -340,3 +340,270 @@ fn download_file_impl_cap_exceeded_is_loud_error() {
     );
     let _ = std::fs::remove_file(&dest_path);
 }
+
+// ==================== v3：llm_complete + get_plugin_owned_config_dir ====================
+// （Native Plugin ABI 基建轮 2026-12-03 尾插；llm 调用器是全局 RwLock 可置可清，
+// 相关测试用 INVOKER_LOCK 串行防并行互踩。）
+
+static INVOKER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn v3_slots_present_in_built_vtable() {
+    let _v = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hs = build_host_services(&std::env::temp_dir());
+    assert!(
+        hs.llm_complete.is_some(),
+        "v3 llm_complete 槽必须恒填（未接线 = 调用时诚实报错）"
+    );
+    assert!(
+        hs.get_plugin_owned_config_dir.is_some(),
+        "v3 配置子目录槽必须恒填"
+    );
+}
+
+#[test]
+fn validate_plugin_dir_name_accepts_legal_and_rejects_traversal() {
+    for ok in ["my-plugin", "plugin_2", "a"] {
+        assert!(validate_plugin_dir_name(ok), "{ok:?} 必须放行");
+    }
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../evil",
+        "a/b",
+        "a\\b",
+        "with space",
+        "CON",
+        "con",
+        "nul",
+        "com1",
+        "含中文",
+        &"a".repeat(65),
+    ] {
+        assert!(!validate_plugin_dir_name(bad), "{bad:?} 必须拒绝");
+    }
+}
+
+#[test]
+fn owned_config_dir_creates_and_writes_subdir_under_config_plugins() {
+    let _v = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hs = build_host_services(&std::env::temp_dir());
+    // 基准：进程内实际生效的 workspace（OnceLock 先到先得）
+    let mut ws_buf = vec![0i8; 4096];
+    let ws_n = (hs.get_workspace_dir.unwrap())(ws_buf.as_mut_ptr(), ws_buf.len());
+    assert!(ws_n > 0);
+    let ws = read_c_str(&ws_buf, ws_n as usize);
+
+    let name = CString::new("hs-v3-owned-config-test").unwrap();
+    let mut buf = vec![0i8; 4096];
+    let n = (hs.get_plugin_owned_config_dir.unwrap())(name.as_ptr(), buf.as_mut_ptr(), buf.len());
+    assert!(n > 0, "合法名必须写回路径");
+    let got = read_c_str(&buf, n as usize);
+    let expect = Path::new(&ws)
+        .join("config")
+        .join("plugins")
+        .join("hs-v3-owned-config-test");
+    assert_eq!(
+        Path::new(&got),
+        expect,
+        "owned config dir = <ws>/config/plugins/<name>"
+    );
+    assert!(expect.is_dir(), "host 必须保证目录已创建");
+}
+
+#[test]
+fn owned_config_dir_rejects_traversal_and_reserved_names() {
+    let _v = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hs = build_host_services(&std::env::temp_dir());
+    let f = hs.get_plugin_owned_config_dir.unwrap();
+    let mut buf = vec![0i8; 4096];
+    let call = |s: &str, buf: &mut Vec<i8>| -> i32 {
+        let c = CString::new(s).unwrap();
+        f(c.as_ptr(), buf.as_mut_ptr(), buf.len())
+    };
+    assert_eq!(call("../evil", &mut buf), -2, "目录遍历必须 -2 拒绝");
+    assert_eq!(call("a/b", &mut buf), -2, "路径分隔符必须 -2 拒绝");
+    assert_eq!(call("", &mut buf), -2, "空名必须 -2 拒绝");
+    assert_eq!(call("con", &mut buf), -2, "Windows 保留名必须 -2 拒绝");
+    assert_eq!(
+        f(std::ptr::null(), buf.as_mut_ptr(), buf.len()),
+        -1,
+        "null 名必须 -1"
+    );
+}
+
+#[test]
+fn llm_complete_null_args_return_minus_1() {
+    let _v = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _i = INVOKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hs = build_host_services(&std::env::temp_dir());
+    let f = hs.llm_complete.unwrap();
+    let req = CString::new("{}").unwrap();
+    let name = CString::new("p").unwrap();
+    let mut out: *mut c_char = std::ptr::null_mut();
+    assert_eq!(f(std::ptr::null(), name.as_ptr(), &mut out), -1);
+    assert_eq!(f(req.as_ptr(), std::ptr::null(), &mut out), -1);
+    assert_eq!(f(req.as_ptr(), name.as_ptr(), std::ptr::null_mut()), -1);
+    assert!(out.is_null(), "参数无效路径不得写 out");
+}
+
+#[test]
+fn llm_complete_unwired_returns_minus_4() {
+    let _v = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _i = INVOKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_llm_complete_invoker(None); // 摘除（并行套件里可能已被其他测试注入过）
+    let hs = build_host_services(&std::env::temp_dir());
+    let f = hs.llm_complete.unwrap();
+    let req = CString::new(r#"{"lane":"judge","messages":[]}"#).unwrap();
+    let name = CString::new("p").unwrap();
+    let mut out: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        f(req.as_ptr(), name.as_ptr(), &mut out),
+        -4,
+        "未接线必须 -4"
+    );
+    assert!(out.is_null(), "未接线无细节，不写 out");
+}
+
+#[test]
+fn llm_complete_wired_success_and_failure_envelopes() {
+    let _v = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _i = INVOKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hs = build_host_services(&std::env::temp_dir());
+    let f = hs.llm_complete.unwrap();
+    let req =
+        CString::new(r#"{"lane":"small","messages":[{"role":"user","content":"hi"}]}"#).unwrap();
+    let name = CString::new("fixture").unwrap();
+
+    // 成功臂：0 + 响应信封 + free_string 归还
+    set_llm_complete_invoker(Some(std::sync::Arc::new(|_req: &str, plugin: &str| {
+        assert_eq!(
+            plugin, "fixture",
+            "plugin_name 必须透传给调用器（记账主体）"
+        );
+        Ok(
+            r#"{"content":"answer","model":"m","usage":{"input_tokens":1,"output_tokens":2}}"#
+                .to_string(),
+        )
+    })));
+    let mut out: *mut c_char = std::ptr::null_mut();
+    assert_eq!(f(req.as_ptr(), name.as_ptr(), &mut out), 0);
+    assert!(!out.is_null());
+    let resp = unsafe { std::ffi::CStr::from_ptr(out) }
+        .to_string_lossy()
+        .into_owned();
+    let v: serde_json::Value = serde_json::from_str(&resp).expect("响应必须是合法 JSON 信封");
+    assert_eq!(v["content"], "answer");
+    assert_eq!(v["usage"]["output_tokens"], 2);
+    (hs.free_string.unwrap())(out);
+    out = std::ptr::null_mut();
+
+    // 失败臂：-6 + {"error":...} 信封（也归插件，free_string 归还）
+    set_llm_complete_invoker(Some(std::sync::Arc::new(|_req: &str, _p: &str| {
+        Err("judge chain unreachable".to_string())
+    })));
+    assert_eq!(f(req.as_ptr(), name.as_ptr(), &mut out), -6);
+    assert!(!out.is_null(), "失败时 error 信封必须可得");
+    let err_resp = unsafe { std::ffi::CStr::from_ptr(out) }
+        .to_string_lossy()
+        .into_owned();
+    let ev: serde_json::Value = serde_json::from_str(&err_resp).expect("失败信封必须是合法 JSON");
+    assert!(
+        ev["error"]
+            .as_str()
+            .map(|s| s.contains("judge chain unreachable"))
+            .unwrap_or(false),
+        "error 信封必须携带根因: {err_resp}"
+    );
+    (hs.free_string.unwrap())(out);
+
+    set_llm_complete_invoker(None); // 恢复未接线态，不污染其他测试
+}
+
+#[test]
+fn llm_complete_estop_gate_returns_minus_5_with_error_envelope() {
+    let _v = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _i = INVOKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // 闸与调用器是两个独立槽：闸测试自持闸锁纪律（GATE_LOCK 于此测试内
+    // 置清；与 INVOKER_LOCK 分开是因为未接线态 -4 优先于闸——顺序契约由
+    // 专用测试钉）。
+    static GATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hs = build_host_services(&std::env::temp_dir());
+    let f = hs.llm_complete.unwrap();
+    let req =
+        CString::new(r#"{"lane":"judge","messages":[{"role":"user","content":"hi"}]}"#).unwrap();
+    let name = CString::new("fixture").unwrap();
+    let mut out: *mut c_char = std::ptr::null_mut();
+
+    // 已接线 + 闸命中 → -5 + error 信封（调用器不被触达——冻结优先）。
+    set_llm_complete_invoker(Some(std::sync::Arc::new(|_req: &str, _p: &str| {
+        panic!("急停冻结时调用器不得被触达（闸在能力面之前）");
+    })));
+    // 冻结态启动（AtomicBool::new(true)——闸命中臂先跑）。
+    let frozen: std::sync::Arc<std::sync::atomic::AtomicBool> =
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let gate_flag = frozen.clone();
+    set_llm_estop_gate(Some(std::sync::Arc::new(move || {
+        gate_flag.load(std::sync::atomic::Ordering::SeqCst)
+    })));
+    let rc = f(req.as_ptr(), name.as_ptr(), &mut out);
+    assert_eq!(rc, -5, "闸命中必须 -5");
+    assert!(!out.is_null(), "-5 也要给 error 信封（细节可得即填）");
+    let ev: serde_json::Value =
+        serde_json::from_str(&unsafe { std::ffi::CStr::from_ptr(out) }.to_string_lossy())
+            .expect("失败信封必须是合法 JSON");
+    assert!(
+        ev["error"]
+            .as_str()
+            .map(|s| s.contains("estop"))
+            .unwrap_or(false),
+        "error 信封点名急停: {ev}"
+    );
+    (hs.free_string.unwrap())(out);
+
+    // 闸解除 → 调用器恢复可达（0 + 响应信封）。
+    frozen.store(false, std::sync::atomic::Ordering::SeqCst);
+    set_llm_complete_invoker(Some(std::sync::Arc::new(|_req: &str, _p: &str| {
+        Ok(r#"{"content":"ok","model":"m"}"#.to_string())
+    })));
+    // 上面的调用器冻结臂没跑过（闸先行）——此处解除后换个正常调用器。
+    let mut out2: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        f(req.as_ptr(), name.as_ptr(), &mut out2),
+        0,
+        "闸解除必须放行"
+    );
+    assert!(!out2.is_null());
+    (hs.free_string.unwrap())(out2);
+
+    // 摘闸 + 摘调用器：恢复未接线态（-4），不污染其他测试。
+    set_llm_estop_gate(None);
+    set_llm_complete_invoker(None);
+    let mut out3: *mut c_char = std::ptr::null_mut();
+    assert_eq!(f(req.as_ptr(), name.as_ptr(), &mut out3), -4);
+}
+
+#[test]
+fn llm_complete_unwired_takes_precedence_over_estop_gate() {
+    // 顺序契约：未接线（-4 = 能力缺席）先于急停闸（-5 = 冻结已装配能力）
+    // ——没接线的东西谈不上「冻结」。
+    let _v = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _i = INVOKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    static GATE_LOCK2: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = GATE_LOCK2.lock().unwrap_or_else(|e| e.into_inner());
+    let hs = build_host_services(&std::env::temp_dir());
+    let f = hs.llm_complete.unwrap();
+    let req = CString::new(r#"{"lane":"judge","messages":[]}"#).unwrap();
+    let name = CString::new("p").unwrap();
+    set_llm_complete_invoker(None);
+    set_llm_estop_gate(Some(std::sync::Arc::new(|| true)));
+    let mut out: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        f(req.as_ptr(), name.as_ptr(), &mut out),
+        -4,
+        "未接线优先于闸"
+    );
+    set_llm_estop_gate(None);
+}

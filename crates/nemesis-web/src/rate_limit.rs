@@ -166,8 +166,9 @@ pub(crate) async fn rate_limit_middleware(
         tracing::warn!(path = %path, "[WebServer] rate limit: QPS exceeded, 429");
         return too_many_requests("gateway QPS limit exceeded");
     }
-    // 并发闸：只对 SSE 流端点。
-    let is_stream = STREAM_PATHS.contains(&path);
+    // 并发闸：只对 SSE 流端点（含每插件独立 SSE 通道 /api/plugins/{plugin}/events/stream）。
+    let is_stream = STREAM_PATHS.contains(&path)
+        || (path.starts_with("/api/plugins/") && path.ends_with("/events/stream"));
     if is_stream && !limiter.try_enter_stream() {
         tracing::warn!(path = %path, "[WebServer] rate limit: stream concurrency exceeded, 429");
         return too_many_requests("gateway stream concurrency limit exceeded");

@@ -28,6 +28,8 @@ pub mod internal;
 pub mod llm_bridge;
 // 入站 OpenAI 兼容端点（POST /v1/chat/completions）。
 pub mod openai_compat;
+// 每插件独立事件通道注册表（一插件一通道一命名空间硬标准）。
+pub mod plugin_channels;
 pub mod pricing_sync;
 // 会话资源盘点——web 侧 provider（usage / session_allow；计划 2026-11-17 B1）。
 pub mod resource_providers; // LLM 代理请求用量记账（裸转发 lane + /api/chat/stream 的落账出口；

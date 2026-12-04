@@ -1,0 +1,25 @@
+[package]
+name = "plugin-gouchen"
+version = "0.1.0"
+license = "AGPL-3.0-only"
+edition = "2024"
+description = "勾陈大帝系统 C-ABI 插件本体 — 通用 Native Plugin ABI 的首个生产契约消费者（经通用装载器装载）"
+
+# Standalone project — NOT part of the main workspace（三方插件开发形态：
+# 契约文件逐字节副本 + drift 测试钉死，不依赖宿主 workspace）。
+# 独立构建/签名/分发：主产品默认构建零勾陈代码（nemesisbot gouchen feature
+# 【非默认】），DLL 在场与否是唯一功能开关（缺席 = 装载臂诚实降级）。
+# Build: cargo build --release --manifest-path plugins/plugin-gouchen/Cargo.toml
+# Output: plugins/plugin-gouchen/target/release/plugin_gouchen.dll
+#         (libplugin_gouchen.so / .dylib)
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# 契约副本（native_plugin.rs）serde derive + JSON 解析。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 状态槽锁（started_at / init_config；与宿主 parking_lot 同源选型）。
+parking_lot = "0.12"

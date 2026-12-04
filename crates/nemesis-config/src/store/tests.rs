@@ -221,6 +221,16 @@ fn global_singleton_set_get_load_live_save_live() {
     // Persisted: a fresh load off the same file sees the write.
     let reloaded = crate::load_config(&path).unwrap();
     assert_eq!(reloaded.gateway.port, 12345);
+
+    // 来源匹配闸（load_live_if_source）：同源 = 命中 live 读；异源 = None
+    // （调用方落回自己的磁盘读——多装配测试世界互不串台，全量套件实录
+    // 根修的回归锁）。
+    assert!(
+        load_live_if_source(&path).is_some(),
+        "同源读必须命中 live 槽"
+    );
+    let other = dir.path().join("other.json");
+    assert!(load_live_if_source(&other).is_none(), "异源读必须 None");
 }
 
 // executor.backend 往返与兼容

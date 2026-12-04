@@ -159,6 +159,17 @@ jobs:
           cargo check -p nemesisbot --features sandbox-mxc
           cargo test -p nemesis-sandbox --features mxc
 
+      # 勾陈 opt-in 门（P0.5 消费轮：gouchen 非默认 feature，workspace 全量
+      # check/clippy/nextest 不再覆盖装载臂/WSAPI/页面编译面与插件契约副本
+      # drift——不设本步则「选了 gouchen 就编不过 / 契约副本漂移」无闸）。
+      # 插件本体 crate 是独立 workspace（不在主 workspace 图内），其 drift
+      # 测试（契约副本逐字节相等 + HostServices ABI 布局归一比对）在此一并跑。
+      - name: Gouchen opt-in feature gate (compile + tests)
+        run: |
+          cargo check -p nemesisbot --features gouchen
+          cargo test -p nemesis-web --features gouchen gouchen
+          cargo test --manifest-path plugins/plugin-gouchen/Cargo.toml
+
       # 架构依赖矩阵门禁（扩展计划 T3/D7：分层规则 R1-R7 违规即红，
       # 防依赖倒流/越层直依赖——纯 cargo metadata 读图，秒级）
       - name: Architecture dependency gate
@@ -678,6 +689,15 @@ jobs:
           mkdir -p bin
           cp target/x86_64-pc-windows-msvc/release/ziwei_agent_dll.dll bin/ziwei_agent_x64.dll
           cp target/i686-pc-windows-msvc/release/ziwei_agent_dll.dll bin/ziwei_agent_x86.dll
+
+      # fixture 契约夹具 DLL 现场编译（2026-12-04）：独立 workspace 不进主
+      # workspace → nextest 只构建测试二进制不会带上它；夹具 e2e 七用例
+      # （fixture_native_e2e）按盘上产物判定——缺席 = 诚实 SKIP（e2e 在 CI
+      # 全 SKIP 等于主闸不放真装载链）。零重依赖 cdylib 秒级构建，须在
+      # nextest 前落位（解析路径 plugins/fixture-native-plugin/target/release/）。
+      - name: Build fixture native plugin DLL (on-site)
+        shell: bash
+        run: cargo build --release --manifest-path plugins/fixture-native-plugin/Cargo.toml
 
       - name: Build workspace libs (watchdog)
         shell: powershell

@@ -180,6 +180,7 @@ fn registry_all_modules_nonempty_no_dupes() {
         cfg!(feature = "connectors"), // 同时带 paperbroker，两个模块
         cfg!(feature = "ziwei"),      // 进下限清单（紫微管理面 feature 门控，此前漏列）
         cfg!(feature = "browser"),    // 浏览器接管管理面（2026-11-15 browser.* 八命令）
+        cfg!(feature = "gouchen"),    // 勾陈大帝系统管理面（P0.5 消费轮 gouchen.status）
     ];
     let expected_floor = UNCONDITIONAL_MODULES.len()
         + gated_on.iter().filter(|b| **b).count()
@@ -352,6 +353,10 @@ fn registry_anchor_commands_present() {
             );
         }
     }
+    // 勾陈大帝系统（P0.5 消费轮）：单命令锚点。
+    if cfg!(feature = "gouchen") {
+        assert!(cmds_of(&reg, "gouchen").contains(&"status"));
+    }
 }
 
 // system.commands dispatch 链路
@@ -415,6 +420,7 @@ fn docs_generation_writes_wsapi_commands_md() {
         "mail",
         "browser", // 浏览器接管管理面（不带 browser 重跑会把 browser.* 八命令整模块冲没）
         "profile", // 用户习惯画像（Forge 化重构后随 forge gate；不带会把 profile.* 九命令整模块冲没）
+        "gouchen", // 勾陈大帝系统（P0.5 消费轮；不带会把 gouchen.status 整模块冲没）
     ];
     let missing_module = GATED_DOC_MODULES
         .iter()
@@ -438,7 +444,7 @@ fn docs_generation_writes_wsapi_commands_md() {
              docs/INFO/wsapi-commands.md 冲成残表。带全 feature 重跑：cargo test -p \
              nemesis-web --features \"board,connectors,cluster,workflow,memory,security,scanner,\
              forge,voice,voice-capture,sandbox,skins,plugins-wasm,lsp,vm,ziwei,events,loop,\
-             goals,mail,browser\" docs_generation"
+             goals,mail,browser,gouchen\" docs_generation"
         );
         return;
     }
@@ -451,7 +457,7 @@ docs_generation_writes_wsapi_commands_md` 从 `ModuleHandler::commands()` \
 静态清单生成——**勿手改**。改任何 handler 的命令臂后**带全 feature** 重跑 \
 `cargo test -p nemesis-web --features \"board,connectors,cluster,workflow,memory,\
 security,scanner,forge,voice,voice-capture,sandbox,skins,plugins-wasm,lsp,vm,ziwei,\
-events,loop,goals,mail,browser\" docs_generation` 刷新本文件\
+events,loop,goals,mail,browser,gouchen\" docs_generation` 刷新本文件\
 （feature 不全时本测试诚实 SKIP 不写盘，防止把完整文档冲成残表）。\n\n",
     );
     md.push_str(&format!("共 {} 个模块 / {} 条命令。\n\n", reg.len(), total));

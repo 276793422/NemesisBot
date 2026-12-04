@@ -85,6 +85,9 @@ const ITEM_FEATURE: Record<string, string> = {
   update: 'SELFUPDATE',
   // 紫微系统（2026-10-22）：三方程序受控接管（VITE_FEATURE_ZIWEI 门控）。
   ziwei: 'ZIWEI',
+  // 勾陈系统（P0.5 消费轮，gouchen feature / VITE_FEATURE_GOUCHEN 门控）：
+  // gouchen.status 管理面（操作侧大脑/控制台；P1+ 扩页面内容）。
+  gouchen: 'GOUCHEN',
 }
 
 export const NAV_GROUPS: NavGroupModel[] = [
@@ -216,6 +219,10 @@ export const NAV_GROUPS: NavGroupModel[] = [
       // 紫微系统（2026-10-22）：三方程序受控接管【万物皆工具】
       // （VITE_FEATURE_ZIWEI 门控；config ziwei.enabled 运行闸默认关）。
       { id: 'ziwei', label: '紫微系统', route: '/ziwei', icon: 'M12 2l2.4 7.2H22l-6 4.4 2.3 7.2-6.3-4.5-6.3 4.5L8 13.6 2 9.2h7.6z' },
+      // 勾陈系统（P0.5 消费轮）：操作侧大脑/控制台（gouchen feature /
+      // VITE_FEATURE_GOUCHEN 门控；非默认 feature——裁剪构建与主产品默认
+      // 构建同步消失，与紫微同组同形）。
+      { id: 'gouchen', label: '勾陈系统', route: '/gouchen', icon: 'M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01z' },
     ],
   },
   {

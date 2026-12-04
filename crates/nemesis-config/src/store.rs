@@ -165,6 +165,21 @@ pub fn load_live() -> Option<Config> {
     global().map(|s| s.handle().read().clone())
 }
 
+/// Read the live config **only when the global store was installed from
+/// `path`**（来源匹配闸）。Store 缺席或来源不同 = `None`，调用方落回自己的
+/// 磁盘读。
+///
+/// 为什么需要（2026-12-04 全量套件实录）：`GLOBAL_STORE` 是进程级
+/// first-wins 单例，测试世界里多个 gateway 装配（cov_tests 等）先到者把
+/// 全进程的 live 槽定成**它自己的 config**——后来者（如插件 LLM 面的
+/// e2e）走裸 `load_live()` 会读到别家配置，连错端点/模型还不自知。生产
+/// gateway 全进程只有一个装配、来源天然匹配，本闸零影响；dashboard 热改
+/// 经同一 store，热改可见性照旧。
+pub fn load_live_if_source(path: &Path) -> Option<Config> {
+    let s = global()?;
+    (s.path() == path).then(|| s.handle().read().clone())
+}
+
 /// Convenience: replace the global store's config AND persist to disk in one
 /// step. Returns `None` if no store is installed — callers fall back to
 /// `save_config`. Goes through [`ConfigStore::update`], so every live consumer

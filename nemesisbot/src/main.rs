@@ -105,6 +105,13 @@ mod bridge_rpc;
 /// browser 工具（VM 档 guest 内 headless chromium 的宿主侧入口；
 /// 仅 VM 档诚实执行，注册闸 = persistent 路由在场）。
 mod browser_tool;
+/// 通用原生插件工具桥（Native Plugin ABI 工具面 → agent `Tool` trait）：
+/// 声明工具逐个成桥（`<前缀>_<裸名>`）+ 三伴生 job 工具（async 面才注册）
+/// + 出站凭据复扫 + spawn_blocking/catch_unwind/墙钟帽 FFI 纪律。随
+/// `security` feature（安全 8 层是 agent 工具执行的前置闸——无安全层构建
+/// 不装配插件工具面，生命周期装载照常）。
+#[cfg(feature = "security")]
+mod cabi_tool_bridge;
 #[cfg(feature = "cluster")]
 mod cluster_agent;
 #[cfg(feature = "cluster")]
@@ -242,6 +249,17 @@ mod mcp_serve;
 /// 扫描，挂 `MemoryManager::set_content_gate`——可疑记忆入库隔离留取证。
 #[cfg(all(feature = "memory", feature = "security"))]
 mod memory_content_gate;
+/// 原生插件宿主 LLM 面（HostServices v3 `llm_complete` 真实调用器 + estop
+/// 闸 + usage 记账键 `plugin:<名>/llm`；judge/small 双 lane 回落链）——
+/// gateway 装配期 [`native_llm_bridge::install`] 一次注入。不依赖 security
+/// feature（工具桥才依赖——LLM 面与安全 8 层无交集）。
+mod native_llm_bridge;
+/// 通用原生插件装载器（Native Plugin ABI，`np_` 符号族——C-ABI 解冻第五例）：
+/// 参数化装载 mechanics（dlopen→双向 ABI 闸→符号解析→init→start→工具清单
+/// →注册表）+ estop watch 桥（通知即移交责任）+ 多插件注册表。policy
+///（开关/签名）复用统一闸 [`crate::native_plugins`]——本模块只管 mechanics，
+/// 通用契约消费轮各插件臂同款调用。
+mod native_plugin_loader;
 /// 原生插件装载闸 + 签名策略（四个本地 C-ABI 插件 DLL 的统一裁决点）：
 /// 开关文件 `<workspace>/config/plugins_native.json`（nemesis-config
 /// plugins_native）+ 与 exe 自验同源的三态签名矩阵（enforce=拒载 /
@@ -1611,6 +1629,8 @@ pub(crate) static VAULT_SLOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(
 mod bridge_client_tests;
 #[cfg(test)]
 mod experts_store_tests;
+#[cfg(test)]
+mod fixture_native_e2e_tests;
 #[cfg(test)]
 mod native_plugins_tests;
 #[cfg(test)]

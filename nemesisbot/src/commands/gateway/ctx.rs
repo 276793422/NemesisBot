@@ -1649,6 +1649,87 @@ impl GatewayCtx {
             }
         }
 
+        // plugin_gouchen 装载（勾陈大帝系统 P0.5 消费轮）：通用 Native
+        // Plugin ABI 装载器薄参数化臂——名册开关（config.plugin.native.json
+        // `plugin_gouchen` 键，缺省启用）/ 签名三态 / 双向 ABI 闸 / 生命周期
+        // 全在通用装载器内，本臂只传参数。**双闸**：gouchen feature 编译闸
+        // （关 = 本臂不编译，主产品默认构建零勾陈代码）+ 名册开关运行闸
+        // （停用 = DisabledBySwitch 诚实降级）。装载成功后的运行期三件事
+        // （审计 sink / 专属事件通道 / estop watch 订阅桥）由 agent_build
+        // 的通用 list_loaded() 循环统一接管（与其他契约插件同待遇）；工具
+        // 面经通用工具桥注册（`gouchen_<裸名>`）；WSAPI gouchen.status 探针
+        // 在本臂注入（注册表快照 + np_status，FFI 自守 spawn_blocking）。
+        #[cfg(feature = "gouchen")]
+        {
+            let native_config_dir =
+                nemesis_path::workspace_config_dir(&common::workspace_path(&home));
+            let outcome = crate::native_plugin_loader::load_native_plugin(
+                nemesis_config::plugins_native::NativePluginId::PluginGouchen,
+                &native_config_dir,
+                &common::workspace_path(&home),
+                "{}",
+                "gouchen",
+            );
+            match &outcome {
+                crate::native_plugin_loader::NativeLoadOutcome::Absent => {
+                    info!(
+                        "[Gateway] plugin_gouchen 缺席（gouchen feature 构建但 DLL 未部署——诚实降级）"
+                    );
+                }
+                crate::native_plugin_loader::NativeLoadOutcome::Loaded(registered) => {
+                    info!(
+                        "[Gateway] plugin_gouchen loaded（勾陈大帝系统经通用装载器装载，注册名 {registered}）"
+                    );
+                }
+                crate::native_plugin_loader::NativeLoadOutcome::DisabledBySwitch => {
+                    info!(
+                        "[Gateway] plugin_gouchen 已停用（本地插件库开关）——勾陈面不装配（重启后生效）"
+                    );
+                }
+                crate::native_plugin_loader::NativeLoadOutcome::Rejected(reason) => {
+                    warn!("[Gateway] plugin_gouchen 拒载（勾陈面诚实降级）: {reason}");
+                }
+            }
+            if matches!(
+                outcome,
+                crate::native_plugin_loader::NativeLoadOutcome::Loaded(_)
+            ) {
+                nemesis_web::handlers::gouchen::set_status_probe(std::sync::Arc::new(|| {
+                    std::boxed::Box::pin(async {
+                        let Some(entry) = crate::native_plugin_loader::loaded("plugin_gouchen")
+                        else {
+                            return Err(
+                                "plugin_gouchen 未装载（DLL 缺席 / 名册开关停用 / 装载失败——见 gateway 启动日志）"
+                                    .to_string(),
+                            );
+                        };
+                        let mut v = serde_json::json!({
+                            "name": entry.name,
+                            "prefix": entry.prefix,
+                            "abi_version": entry.abi_version,
+                            "path": entry.path.display().to_string(),
+                            "tools": entry
+                                .tools
+                                .iter()
+                                .map(|t| format!("{}_{}", entry.prefix, t.name))
+                                .collect::<Vec<_>>(),
+                        });
+                        match crate::native_plugin_loader::call_status("plugin_gouchen").await {
+                            Some(Ok(raw)) => {
+                                v["plugin_status"] =
+                                    serde_json::from_str(&raw).unwrap_or(serde_json::json!(raw));
+                            }
+                            Some(Err(e)) => {
+                                v["status_error"] = serde_json::json!(e);
+                            }
+                            None => {}
+                        }
+                        Ok(v)
+                    })
+                }));
+            }
+        }
+
         Ok(Some(GatewayCtx {
             // 身份与配置
             home,

@@ -53,6 +53,13 @@ goals = ["dep:nemesis-goals", "nemesis-web/goals"]
 # = mailbox.* WSAPI / MailboxView（B3）。关 = WSAPI 不注册、页面不进包；
 # 装载器/契约仍在（总闸关 = 双保险第二道）。
 mail = ["nemesis-web/mail"]
+# gouchen = 勾陈大帝系统（P0.5 消费轮）：plugin_gouchen.dll 装载臂随本
+# feature 进出（【非默认】——主产品默认构建零勾陈代码，DLL 单独构建/
+# 签名/分发）。装载走通用 Native Plugin ABI 装载器（config.plugin.native.json
+# 名册开关是运行期第二道闸，缺省启用）；穿透 nemesis-web/gouchen =
+# gouchen.* WSAPI + GouchenView 同闸。关 = 装载臂不编译、WSAPI/页面退出
+# 注册表面；基建（契约/通用装载器/工具桥）恒在，零勾陈语义。
+gouchen = ["nemesis-web/gouchen"]
 # voice = 语音本体（STT/TTS/VAD/标点/声纹/云转写，缓冲区与文件驱动）；
 # voice-capture = 设备 IO（麦克风采集/扬声器播放/AEC/loopback，cpal+wasapi）。
 # capture 不隐含在 voice 里——IoT 可只留转写不带设备 IO；全量构建两者都开。
