@@ -1396,6 +1396,37 @@ fn test_mirror_listing_lexical_normalization() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+#[cfg(windows)]
+fn test_mirror_listing_code_root_verbatim_spelling_hit() {
+    // BUG-20261204-038 同族回归锁：code_root 配置 verbatim 形态（`\\?\`
+    // 前缀）+ dir 围栏 resolved 真实拼写——修复前组件级前缀匹配 miss
+    // （Prefix 组件结构不同），合并视图静默失效；归一后双侧同源命中。
+    let dir = tmp_dir("mirror_listing_verbatim");
+    let code = dir.join("code");
+    let info = dir.join("info");
+    std::fs::create_dir_all(&code).unwrap();
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(info.join("v.md"), "w").unwrap();
+    let cfg = cfg_enabled(vec![pair(
+        &format!(r"\\?\{}", code.display()),
+        &info.to_string_lossy(),
+        TIANGONG_LOAD_POINTER,
+    )]);
+    let names = std::collections::HashSet::new();
+    // dir = TempDir 真实拼写（resolve_tool_path resolved 输出同构）。
+    let out = mirror_dir_missing_entries(&code, &names, &cfg);
+    assert_eq!(out, vec![("v.md".to_string(), "file", 1)]);
+    // 子目录 rel 同理（resolved dir 子层 + verbatim 配置根）。
+    let src = code.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(info.join("src")).unwrap();
+    std::fs::write(info.join("src").join("lib.rs.md"), "s").unwrap();
+    let out = mirror_dir_missing_entries(&src, &names, &cfg);
+    assert_eq!(out, vec![("lib.rs.md".to_string(), "file", 1)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Windows 优先真 symlink_dir（需管理员），失败回落 junction（mklink /J
 /// 免提权，loop_tools knowledge_redirect_tests 同款降级链）；Unix 直接
 /// symlink。

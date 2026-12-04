@@ -383,6 +383,14 @@ pub fn redirect_instruction_path(
 /// 跟随链接把界外目标的 type/size 透进清单——与 fs.rs 物理清单 `[link]`
 /// 同语义，枚举面不得双标，BUG-20261204-028 同族）。`enabled=false` 恒空
 /// （fail-closed 与功能不存在逐字节一致）。
+///
+/// BUG-20261204-038 同族（合并复验 2026-12-04）：围栏 restrict 下返回
+/// resolved 形态（canonicalize 真实拼写），配置 code_root 字符串可能拼写
+/// 异构（8.3 短名 / verbatim / 大小写异形）——任一侧异形都会让组件级
+/// 前缀匹配 miss，合并视图静默失效。匹配双侧统一 [`canonicalize_for_compare`]
+/// 归一（与 [`redirect_instruction_path`] 同款）：code_root 缺席（config
+/// 字面路径测试形态）回落最长存在祖先+词法尾巴，双侧同归一仍命中；
+/// dir 相对入参保持词法（canonicalize 按进程 CWD 解析，无工作区语境）。
 pub fn mirror_dir_missing_entries(
     dir: &Path,
     physical_names: &std::collections::HashSet<String>,
@@ -392,10 +400,15 @@ pub fn mirror_dir_missing_entries(
         return Vec::new();
     }
     let dir = normalize_lexical(dir.to_path_buf());
+    let dir = if dir.is_absolute() {
+        canonicalize_for_compare(&dir)
+    } else {
+        dir
+    };
     let mut out: Vec<(String, &'static str, u64)> = Vec::new();
     for pair in &cfg.pairs {
-        let code = Path::new(&pair.code_root);
-        let Some(rel) = path_strip_prefix_ci(code, &dir) else {
+        let code = canonicalize_for_compare(Path::new(&pair.code_root));
+        let Some(rel) = path_strip_prefix_ci(&code, &dir) else {
             continue;
         };
         let mirror_dir = normalize_lexical(Path::new(&pair.info_root).join(rel));
