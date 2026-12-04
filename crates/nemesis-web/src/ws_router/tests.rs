@@ -269,3 +269,70 @@ async fn test_dispatch_denies_workflow_chat_auth_method() {
     // The handler must never have run — no data leaked through.
     assert!(resp["data"].is_null());
 }
+
+// P0.6: plugin-ui scoped sessions are capability-bound to their own plugin
+// module + `plugins.ui`. Out-of-scope dashboard modules are denied wholesale
+// even though the handler IS registered (fail-closed，不是「没注册才拒」);
+// own-plugin and `plugins.ui` modules pass through to the dispatch path.
+#[tokio::test]
+async fn test_dispatch_plugin_ui_scope_allowlist() {
+    let mut router = WsRouter::new();
+    // 绑定插件自己的模块：放行应真的到达 handler。
+    router.register(Arc::new(TestHandler::new("plugin-a")));
+    // 界外 dashboard 模块也在册——被拒是因为闸，不是因为没注册。
+    router.register(Arc::new(TestHandler::new("dashboard-ish")));
+    let state = make_test_state();
+    let ctx = RequestContext {
+        session_id: "s1".to_string(),
+        chat_id: "test-chat".to_string(),
+        workspace: None,
+        home: None,
+        state,
+        auth_method: crate::session::AuthMethod::PluginUi {
+            plugin: "plugin-a".to_string(),
+        },
+    };
+
+    // ① 界外模块：handler 在册仍拒（permission_denied，data 恒 null）。
+    let (send_queue, mut rx, _lo_rx, _done_tx) = SendQueue::test_channels(16);
+    let msg = ProtocolMessage::request("dashboard-ish", "ping", "req-pui-1", None);
+    router.dispatch(&msg, &ctx, &send_queue).await;
+    let resp: serde_json::Value = serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(resp["reqId"], "req-pui-1");
+    let err = resp["error"].as_str().unwrap();
+    assert!(
+        err.starts_with("permission_denied"),
+        "out-of-scope module must be denied, got: {err}"
+    );
+    assert!(resp["data"].is_null(), "denied frame must not leak data");
+
+    // ② 本插件模块：过闸 + 到 handler（pong 回来）。
+    let (send_queue, mut rx, _lo_rx, _done_tx) = SendQueue::test_channels(16);
+    let msg = ProtocolMessage::request("plugin-a", "ping", "req-pui-2", None);
+    router.dispatch(&msg, &ctx, &send_queue).await;
+    let resp: serde_json::Value = serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(resp["reqId"], "req-pui-2");
+    assert!(
+        resp["error"].is_null(),
+        "own-plugin module must pass the gate, got: {}",
+        resp["error"]
+    );
+    assert_eq!(resp["data"]["pong"], true);
+
+    // ③ `plugins.ui` 模块：过闸（未注册 handler → unknown module 结构性
+    //    错误而非 permission_denied——闸放行了，缺 handler 是另一层的事）。
+    let (send_queue, mut rx, _lo_rx, _done_tx) = SendQueue::test_channels(16);
+    let msg = ProtocolMessage::request("plugins.ui", "whoami", "req-pui-3", None);
+    router.dispatch(&msg, &ctx, &send_queue).await;
+    let resp: serde_json::Value = serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(resp["reqId"], "req-pui-3");
+    let err = resp["error"].as_str().unwrap();
+    assert!(
+        err.contains("unknown module"),
+        "plugins.ui must pass the scope gate, got: {err}"
+    );
+    assert!(
+        !err.contains("permission_denied"),
+        "scope gate must not fire for plugins.ui, got: {err}"
+    );
+}

@@ -15,7 +15,12 @@
 //! 2. **工具面**（5 符号可选，缺席 = 纯生命周期插件）：`np_tools_list /
 //!    np_tool_execute / np_job_poll / np_job_cancel / np_free_string`——
 //!    插件向 agent 注册工具，agent 面全名 `<前缀>_<裸名>` 由装载器拼装
-//!    （前缀是装载参数，契约本身不知道任何具体插件名）。
+//!    （前缀是装载参数，契约本身不知道任何具体插件名）；
+//! 3. **UI 面**（2 符号可选，缺席 = 无自带 UI；v2 起）：`np_ui_manifest /
+//!    np_ui_resource`——插件向 Dashboard 供给自带页面：清单（分区结构）
+//!    与资源（HTML/CSS/JS，mime + base64）全部经接口取用，**单 DLL 发行
+//!    零外部文件**（2026-12-04 用户裁决：插件就是一个 DLL，不该有外部
+//!    文件支持）。宿主经 `/plugins/{name}/ui/*` 内存资源服务面透出。
 //!
 //! # FFI 纪律（roaming 三纪律同源，宿主侧装载器执行）
 //!
@@ -26,8 +31,8 @@
 //! # 字符串所有权（resources 先例同款：谁分配谁释放）
 //!
 //! - 插件返回的 `*mut c_char`（tools_list / tool_execute / job_poll /
-//!   status 的 JSON）：**插件侧分配**（`CString::into_raw`），宿主用完调
-//!   插件导出的 `np_free_string` 归还；
+//!   status / ui_manifest / ui_resource 的 JSON）：**插件侧分配**
+//!   （`CString::into_raw`），宿主用完调插件导出的 `np_free_string` 归还；
 //! - `np_init` 传入的 host vtable 与 `np_tool_execute` 传入的
 //!   `*const c_char` 参数：调用期间有效，插件不得接管所有权；
 //! - host vtable `llm_complete` 的 out 信封：**宿主分配**，插件经 host
@@ -44,6 +49,10 @@
 //! - v1（2026-12-03，通用基建轮）：生命周期 7 符号 + 工具面 5 符号 +
 //!   tools_list 条目 schema（name/description/parameters/operation_type/
 //!   min_tier/mode）+ job 信封（`{job_id}` 受理 / running|done|unknown 轮询）。
+//! - v2（2026-12-04，P0.6 插件 UI 通用服务面）：UI 面 2 符号可选
+//!   （`np_ui_manifest` / `np_ui_resource`）+ manifest/resource JSON
+//!   schema。可选项——v1 插件缺席 UI 面照常装载（双向闸是**相等**闸，
+//!   升 v2 后旧 DLL 必须随宿主重编，与工具面轮次同纪律）。
 
 use serde::{Deserialize, Serialize};
 use std::os::raw::{c_char, c_int};
@@ -51,7 +60,7 @@ use std::os::raw::{c_char, c_int};
 use crate::host_services::HostServices;
 
 /// 宿主侧 ABI 版本（插件侧同款常量双向闸，两侧相等才装载）。
-pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 1;
+pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 2;
 
 // ---------------------------------------------------------------------------
 // 错误码（生命周期与 cancel 返回值；负数 = 错误，对齐 host_services buf 语义）
@@ -86,6 +95,10 @@ pub const NP_TOOL_EXECUTE_SYMBOL: &str = "np_tool_execute";
 pub const NP_JOB_POLL_SYMBOL: &str = "np_job_poll";
 pub const NP_JOB_CANCEL_SYMBOL: &str = "np_job_cancel";
 pub const NP_FREE_STRING_SYMBOL: &str = "np_free_string";
+/// UI 清单导出（v2 可选；返回 [`NpUiManifest`] JSON）。
+pub const NP_UI_MANIFEST_SYMBOL: &str = "np_ui_manifest";
+/// UI 资源导出（v2 可选；入参资源名，返回 [`NpUiResource`] JSON）。
+pub const NP_UI_RESOURCE_SYMBOL: &str = "np_ui_resource";
 
 // ---------------------------------------------------------------------------
 // 符号签名
@@ -145,10 +158,20 @@ pub type NpJobPollFn = unsafe extern "C" fn(job_id: *const c_char) -> *mut c_cha
 /// 0 = 取消请求已受理；NP_ERR_NOT_FOUND = job 不存在/已回收。
 pub type NpJobCancelFn = unsafe extern "C" fn(job_id: *const c_char) -> c_int;
 
-/// 释放插件分配的字符串（tools_list / tool_execute / job_poll / status 的
-/// 返回指针全部经此归还）。工具面在场时**必备**——这是宿主归还内存的
-/// 唯一途径。
+/// 释放插件分配的字符串（tools_list / tool_execute / job_poll / status /
+/// ui_manifest / ui_resource 的返回指针全部经此归还）。工具面或 UI 面在场
+/// 时**必备**——这是宿主归还内存的唯一途径。
 pub type NpFreeStringFn = unsafe extern "C" fn(ptr: *mut c_char);
+
+/// 返回 UI 清单 JSON（[`NpUiManifest`]；解析校验在宿主侧
+/// [`parse_ui_manifest`]）。装载期调用一次缓存——插件永不 unload，清单
+/// 进程生命周期稳定。NULL = 失败。
+pub type NpUiManifestFn = unsafe extern "C" fn() -> *mut c_char;
+
+/// 取一个 UI 资源。`name` 是插件内资源名（如 `index.html`）——宿主侧先过
+/// [`validate_ui_resource_name`] 路径安全闸再调。返回 [`NpUiResource`]
+/// JSON（mime + base64 内容）。NULL = 资源不存在/失败（宿主诚实 404）。
+pub type NpUiResourceFn = unsafe extern "C" fn(name: *const c_char) -> *mut c_char;
 
 // ---------------------------------------------------------------------------
 // 解析后的句柄（装载器符号解析成功后的持有物）
@@ -170,6 +193,10 @@ pub struct NativePluginHandle {
     pub job_poll: Option<NpJobPollFn>,
     pub job_cancel: Option<NpJobCancelFn>,
     pub free_string: Option<NpFreeStringFn>,
+    /// UI 清单导出（v2 可选；与 `ui_resource` 成对——见 [`Self::ui_face_error`]）。
+    pub ui_manifest: Option<NpUiManifestFn>,
+    /// UI 资源导出（v2 可选）。
+    pub ui_resource: Option<NpUiResourceFn>,
 }
 
 impl NativePluginHandle {
@@ -190,6 +217,23 @@ impl NativePluginHandle {
         }
         if self.free_string.is_none() {
             return Some("工具面在场时 np_free_string 必备（宿主归还插件字符串的唯一途径）");
+        }
+        None
+    }
+
+    /// UI 面内部一致性校验（装载器解析 UI 符号后调用）。
+    ///
+    /// - `None` = 可用（完整 UI 面，或纯无 UI 插件——两符号全缺席）；
+    /// - `Some(原因)` = 契约破损，诚实拒载（**不是静默缩水**）。
+    pub fn ui_face_error(&self) -> Option<&'static str> {
+        if self.ui_manifest.is_none() && self.ui_resource.is_none() {
+            return None; // 无 UI 插件——合法形态
+        }
+        if self.ui_manifest.is_none() || self.ui_resource.is_none() {
+            return Some("np_ui_manifest 与 np_ui_resource 必须成对导出");
+        }
+        if self.free_string.is_none() {
+            return Some("UI 面在场时 np_free_string 必备（宿主归还插件字符串的唯一途径）");
         }
         None
     }
@@ -293,6 +337,154 @@ pub fn parse_tools_list(raw: &str) -> Result<Vec<NpToolDescriptor>, String> {
         }
     }
     Ok(list)
+}
+
+// ---------------------------------------------------------------------------
+// UI 清单（np_ui_manifest JSON 的 schema 与校验）与 UI 资源信封
+// ---------------------------------------------------------------------------
+
+/// UI 清单分区条目——竖导航的一个按钮。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NpUiSection {
+    /// 分区 id：`[a-z0-9_-]+` ≤64（裸名词表复用）——进 URL hash 段与
+    /// 资源路径，词表纪律与工具裸名同源。
+    pub id: String,
+    /// 导航按钮文本（人读），1..=64 字符。
+    pub label: String,
+    /// 导航图标（短文本/emoji），≤8 字符；空 = 无图标。
+    #[serde(default)]
+    pub icon: String,
+    /// 分组头文本（空 = 无分组；同组分区渲染在同一组头下，组序 = 首现序）。
+    #[serde(default)]
+    pub group: String,
+    /// 默认分区（进入工作台先展示；全清单至多一个 true，零 true = 首分区）。
+    #[serde(default)]
+    pub entry: bool,
+}
+
+/// UI 清单——插件自带页面的分区结构（框架照此画导航，页面本体归插件）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NpUiManifest {
+    /// 版本串（资源 URL 缓存参数 `?v=`；≤32 字符）。
+    pub version: String,
+    /// 工作台标题（shell 头部/导航分组标题），1..=64 字符。
+    pub title: String,
+    /// 分区清单（非空——空清单 = 没有可展示分区，诚实拒载）。
+    pub sections: Vec<NpUiSection>,
+}
+
+/// 解析并校验 UI 清单 JSON（装载期诚实拒绝——破损清单 = 整体拒载）。
+///
+/// 校验点：sections 非空；每条 id 裸名合法且不重复；label 1..=64 字符；
+/// icon ≤8 字符；group ≤32 字符；entry 全清单至多一个 true；version
+/// 1..=32 字符；title 1..=64 字符。
+pub fn parse_ui_manifest(raw: &str) -> Result<NpUiManifest, String> {
+    let m: NpUiManifest =
+        serde_json::from_str(raw).map_err(|e| format!("ui manifest JSON 解析失败: {e}"))?;
+    if m.sections.is_empty() {
+        return Err("ui manifest sections 不能为空（无可展示分区）".to_string());
+    }
+    if m.version.is_empty() || m.version.chars().count() > 32 {
+        return Err(format!(
+            "ui manifest version 必须 1..=32 字符，实际 {} 字节",
+            m.version.len()
+        ));
+    }
+    if m.title.is_empty() || m.title.chars().count() > 64 {
+        return Err("ui manifest title 必须 1..=64 字符".to_string());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut entry_count = 0usize;
+    for s in &m.sections {
+        validate_bare_name(&s.id).map_err(|e| format!("分区 id 非法（{}）: {e}", s.id))?;
+        if s.label.is_empty() || s.label.chars().count() > 64 {
+            return Err(format!("分区 {} 的 label 必须 1..=64 字符", s.id));
+        }
+        if s.icon.chars().count() > 8 {
+            return Err(format!("分区 {} 的 icon 超 8 字符", s.id));
+        }
+        if s.group.chars().count() > 32 {
+            return Err(format!("分区 {} 的 group 超 32 字符", s.id));
+        }
+        if s.entry {
+            entry_count += 1;
+        }
+        if !seen.insert(s.id.clone()) {
+            return Err(format!("分区 id 重复: {}", s.id));
+        }
+    }
+    if entry_count > 1 {
+        return Err(format!(
+            "ui manifest entry 分区至多一个，实际 {entry_count} 个"
+        ));
+    }
+    Ok(m)
+}
+
+/// `np_ui_resource` 返回信封：mime + base64（standard，含 padding）内容。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NpUiResource {
+    /// MIME 类型（如 `text/html`），1..=128 字符，必须含 `/`。
+    pub mime: String,
+    /// 资源字节（base64 编码；解码与大小校验在宿主侧）。
+    pub data_base64: String,
+}
+
+impl NpUiResource {
+    /// 解析 + 信封校验（mime 形态 + base64 可解码）。
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let r: Self =
+            serde_json::from_str(raw).map_err(|e| format!("ui resource JSON 解析失败: {e}"))?;
+        if r.mime.is_empty() || r.mime.len() > 128 || !r.mime.contains('/') {
+            return Err(format!("ui resource mime 非法: {:?}", r.mime));
+        }
+        if r.data_base64.is_empty() {
+            return Err(
+                "ui resource data_base64 为空（资源不存在请返回 NULL，不发空信封）".to_string(),
+            );
+        }
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(&r.data_base64)
+            .map_err(|e| format!("ui resource data_base64 解码失败: {e}"))?;
+        Ok(r)
+    }
+}
+
+/// UI 资源名合法性（宿主调 `np_ui_resource` 前的路径安全闸）。
+///
+/// 词表：`[a-z0-9_-./]`；相对路径形态——拒绝对路径（`/` 头）、反斜杠、
+/// `..` 段、空段（`//`）、头/尾 `/`、超长（>256）。注意这是**请求名**闸，
+/// 不代表资源内容安全（内容由 mime 决定响应头，body 原样透传）。
+pub fn validate_ui_resource_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("UI 资源名为空".to_string());
+    }
+    if name.len() > 256 {
+        return Err(format!(
+            "UI 资源名超长（>256）: {}…",
+            &name[..8.min(name.len())]
+        ));
+    }
+    if name.starts_with('/') || name.ends_with('/') || name.contains('\\') {
+        return Err(format!("UI 资源名含绝对路径/反斜杠/首尾斜杠: {name:?}"));
+    }
+    if !name.bytes().all(|b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'/')
+    }) {
+        return Err(format!(
+            "UI 资源名含非法字符（允许 [a-z0-9_-./]）: {name:?}"
+        ));
+    }
+    for seg in name.split('/') {
+        if seg.is_empty() {
+            return Err(format!("UI 资源名含空段（//）: {name:?}"));
+        }
+        if seg == ".." || seg == "." {
+            return Err(format!("UI 资源名含 . / .. 段: {name:?}"));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

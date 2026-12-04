@@ -16,6 +16,20 @@
 //! | `panic_tool` | sync | read | 导出内 catch_unwind 遏制纪律示范 |
 //! | `llm_echo` | sync | network | 宿主 vtable v3 `llm_complete` 真调用 |
 //!
+//! # UI 面（v2 契约；P0.6 插件 UI 通用服务面夹具）
+//!
+//! `np_ui_manifest` + `np_ui_resource` 成对导出，演示「单 DLL 零外部文件」
+//! 的资源内嵌形态：
+//!
+//! - 清单：2 分区（`overview` entry / `about`），版本 `1.0.0`（资源 URL
+//!   缓存参数 `?v=` 数据源）；
+//! - 资源：3 个内嵌文本资源（`index.html` / `style.css` / `app.js`）——
+//!   最小 vanilla 页，演示票据桥全链（ready→ticket→exchange→作用域凭据→
+//!   WS `plugins.ui.whoami` 自证）；
+//! - 未知资源名 = NULL（宿主侧诚实 404 语义）；
+//! - UI 面**不受 estop 冻结**——静态只读展示零动作语义，冻结只闸工具
+//!   受理面（清单/资源经宿主进程级缓存，服务面不回落插件侧 FFI）。
+//!
 //! # 遏制纪律（开发指南强制的插件侧义务）
 //!
 //! 每个导出体 `catch_unwind`——panic 在插件侧转结构化返回值，**不跨 FFI
@@ -49,7 +63,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use host_services::HostServices;
-use native_plugin::{NP_ERR_INTERNAL, NP_ERR_INVALID_ARG, NP_ERR_NOT_FOUND, NP_OK, NpJobStatus};
+use native_plugin::{
+    NP_ERR_INTERNAL, NP_ERR_INVALID_ARG, NP_ERR_NOT_FOUND, NP_OK, NpJobStatus, NpUiResource,
+};
 
 // ---------------------------------------------------------------------------
 // 插件状态（np_init 后进程生命周期存活）
@@ -578,6 +594,187 @@ pub unsafe extern "C" fn np_job_cancel(job_id: *const c_char) -> c_int {
                 rec.cancelled.store(true, Ordering::Release);
                 NP_OK
             }
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// UI 面（v2 契约）：内嵌资源 + np_ui_manifest / np_ui_resource 导出
+// ---------------------------------------------------------------------------
+
+/// UI 清单 JSON（宿主侧 parse_ui_manifest 解析校验；装载期调用一次缓存）。
+const UI_MANIFEST_JSON: &str = r#"{
+  "version": "1.0.0",
+  "title": "夹具工作台",
+  "sections": [
+    {"id": "overview", "label": "总览", "icon": "◈", "entry": true},
+    {"id": "about", "label": "关于", "icon": "ℹ", "group": "信息"}
+  ]
+}"#;
+
+/// 内嵌 UI 资源（单 DLL 零外部文件裁决的夹具演示形态——资源全部编译进
+/// 本体，运行期经 np_ui_resource 按名取用）。
+const UI_INDEX_HTML: &str = r#"<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>夹具工作台</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="app">
+  <h1>夹具工作台</h1>
+  <p id="section">加载中…</p>
+  <dl>
+    <dt>资源服务</dt><dd id="res-status">…</dd>
+    <dt>票据兑换</dt><dd id="exch-status">…</dd>
+    <dt>作用域凭据</dt><dd id="cred-status">…</dd>
+  </dl>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
+"#;
+
+const UI_STYLE_CSS: &str = r#":root { color-scheme: light dark; }
+body { font-family: system-ui, sans-serif; margin: 0; padding: 24px; }
+h1 { font-size: 20px; margin: 0 0 8px; }
+#section { color: #5a8; font-size: 14px; }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; margin-top: 16px; font-size: 13px; }
+dt { color: #888; }
+dd { margin: 0; font-family: ui-monospace, monospace; }
+.ok { color: #3a7; } .bad { color: #c44; }
+"#;
+
+/// 桥接演示脚本：ready 握手 → 票据 → 兑换 → 作用域凭据 WS 自证。
+/// postMessage 协议与 shell 侧对齐（npui-ready / npui-ticket）。
+const UI_APP_JS: &str = r#"(function () {
+  var section = 'overview';
+  try { section = (location.hash || '#/overview').replace(/^#\//, '') || 'overview'; } catch (e) {}
+  document.getElementById('section').textContent = '分区: ' + section;
+  function mark(id, ok, text) {
+    var el = document.getElementById(id);
+    el.textContent = text;
+    el.className = ok ? 'ok' : 'bad';
+  }
+  // 资源服务自证：本页能跑说明 index.html 已达（cookie 在则子资源同源）。
+  mark('res-status', true, 'index.html 已服务（本页）');
+  // ready 握手：shell 收到后回投 npui-ticket。插件名 = 宿主注册名
+  // （NativePluginId → plugin_fixture），不是 crate 名。
+  var tries = 0;
+  var timer = setInterval(function () {
+    parent.postMessage({ type: 'npui-ready', plugin: 'plugin_fixture' }, '*');
+    if (++tries > 120) clearInterval(timer);
+  }, 500);
+  window.addEventListener('message', function (ev) {
+    var d = ev.data || {};
+    if (d.type !== 'npui-ticket') return;
+    clearInterval(timer);
+    exchange(d.ticket);
+  });
+  function exchange(ticket) {
+    fetch('/api/plugins/plugin_fixture/ui/exchange', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ticket: ticket })
+    }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(function (j) {
+      mark('exch-status', true, '已兑换（一次性票据作废）');
+      whoami(j.credential);
+    }).catch(function (e) {
+      mark('exch-status', false, '兑换失败: ' + e.message);
+    });
+  }
+  // 作用域凭据 WS 自证：首帧 auth(token=凭据) → plugins.ui.whoami。
+  function whoami(cred) {
+    var proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    var ws = new WebSocket(proto + '://' + location.host + '/ws');
+    ws.onopen = function () {
+      ws.send(JSON.stringify({ type: 'auth', token: cred }));
+    };
+    ws.onmessage = function (ev) {
+      var frame = {};
+      try { frame = JSON.parse(ev.data); } catch (e) {}
+      if (frame.type === 'auth_err') {
+        mark('cred-status', false, 'WS 认证被拒');
+        ws.close();
+        return;
+      }
+      if (frame.type !== 'auth_ok') return;
+      ws.send(JSON.stringify({
+        type: 'request', module: 'plugins.ui', cmd: 'whoami',
+        reqId: 'fx-' + Date.now(), data: {}
+      }));
+    };
+    ws.addEventListener('message', function (ev) {
+      var m = {};
+      try { m = JSON.parse(ev.data); } catch (e) { return; }
+      if (m.module !== 'plugins.ui' || m.cmd !== 'whoami') return;
+      var bound = m.data && m.data.plugin;
+      if (m.ok !== false && bound === 'plugin_fixture') {
+        mark('cred-status', true, 'whoami=' + bound + '（作用域生效）');
+      } else {
+        mark('cred-status', false, 'whoami 异常: ' + JSON.stringify(m));
+      }
+      ws.close();
+    });
+  }
+})();
+"#;
+
+/// 资源注册表（名 → (mime, 内容)；BTreeMap 确定性遍历）。
+fn ui_resources() -> &'static std::collections::BTreeMap<&'static str, (&'static str, &'static str)>
+{
+    use std::collections::BTreeMap;
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<BTreeMap<&'static str, (&'static str, &'static str)>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        BTreeMap::from([
+            ("index.html", ("text/html", UI_INDEX_HTML)),
+            ("style.css", ("text/css", UI_STYLE_CSS)),
+            ("app.js", ("text/javascript", UI_APP_JS)),
+        ])
+    })
+}
+
+/// 资源名 → NpUiResource JSON（base64 编码上行）；未知名 = None（宿主 404）。
+fn ui_resource_payload(name: &str) -> Option<String> {
+    let (mime, body) = ui_resources().get(name)?;
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(body);
+    let envelope = NpUiResource {
+        mime: (*mime).to_string(),
+        data_base64: encoded,
+    };
+    Some(serde_json::to_string(&envelope).unwrap_or_default())
+}
+
+/// UI 清单 JSON（宿主装载期调用一次缓存；进程生命周期稳定）。
+///
+/// # Safety
+///
+/// 返回指针归宿主所有，经 np_free_string 归还。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn np_ui_manifest() -> *mut c_char {
+    guard_ptr(|| alloc_json(UI_MANIFEST_JSON))
+}
+
+/// 取一个 UI 资源（mime + base64 信封）。未知名 = NULL（宿主诚实 404）。
+///
+/// # Safety
+///
+/// `name` 调用期有效；返回指针归宿主所有。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn np_ui_resource(name: *const c_char) -> *mut c_char {
+    guard_ptr(|| {
+        let Some(name) = (unsafe { read_c(name) }) else {
+            return std::ptr::null_mut();
+        };
+        match ui_resource_payload(&name) {
+            Some(json) => alloc_json(&json),
+            None => std::ptr::null_mut(),
         }
     })
 }

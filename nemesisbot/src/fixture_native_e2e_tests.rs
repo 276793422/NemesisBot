@@ -4,7 +4,8 @@
 //! `gated_load_at_path` 完整闸链（开关 + 签名 policy）→ dlopen → 双向
 //! ABI 闸 → init/start → tools_list 解析 → agent 面注册（含 async 伴生
 //! 三件套）→ 经 loop 注册表真执行 → estop 桥 watch→FFI 送达 → vtable
-//! `llm_complete` 真调用（TestAIServer）+ usage 账本落库。
+//! `llm_complete` 真调用（TestAIServer）+ usage 账本落库 → UI 面（v2）
+//! 清单缓存 + 资源真链 + 未知/坏名诚实失败。
 //!
 //! # 诚实 SKIP 纪律
 //!
@@ -748,4 +749,70 @@ async fn tool_events_project_to_own_plugin_channel_with_zero_content_payload() {
     clear_event_sink(OTHER);
     assert!(unregister_plugin_event_hub(FIXTURE_NAME));
     assert!(unregister_plugin_event_hub(OTHER));
+}
+
+// ---------------------------------------------------------------------------
+// ⑧ UI 面全链（P0.6）：v2 契约真 DLL——清单装载缓存 + 资源按需取用 +
+//    未知/坏名诚实失败。缓存命中语义（FFI 只打一次）归 loader 单测的
+//    计数 mock（本文件只有真 DLL，无计数面）。
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn ui_face_manifest_resources_and_honest_failures() {
+    let _serial = FIXTURE_E2E_SERIAL.lock();
+    let Some(plugin) = ensure_loaded() else {
+        return;
+    };
+
+    // 清单装载（装载期解析缓存的产物随快照走）：标题/版本/分区结构。
+    let ui = plugin.ui.as_ref().expect("夹具必须带 UI 面（v2 双导出）");
+    assert_eq!(ui.manifest.title, "夹具工作台");
+    assert_eq!(ui.manifest.version, "1.0.0");
+    assert_eq!(ui.manifest.sections.len(), 2, "总览 + 关于两分区");
+    assert_eq!(ui.manifest.sections[0].id, "overview");
+    assert!(ui.manifest.sections[0].entry, "总览是入口分区");
+    assert_eq!(ui.manifest.sections[1].id, "about");
+    assert_eq!(ui.manifest.sections[1].group, "信息");
+
+    // 名册投影：list_ui_plugins 必须含夹具（plugins.ui.list WSAPI 数据源）。
+    assert!(
+        crate::native_plugin_loader::list_ui_plugins()
+            .iter()
+            .any(|p| p.name == FIXTURE_NAME),
+        "list_ui_plugins 必须投影出夹具"
+    );
+
+    // 资源取用真链（call_ui_resource：FFI → 信封解析 → base64 解码）。
+    let html = crate::native_plugin_loader::call_ui_resource(FIXTURE_NAME, "index.html")
+        .await
+        .expect("夹具在场 → Some")
+        .expect("index.html 必须取用成功");
+    assert_eq!(html.mime, "text/html");
+    assert!(
+        html.bytes.starts_with(b"<!doctype html>"),
+        "index.html 字节形态: {}",
+        String::from_utf8_lossy(&html.bytes[..40.min(html.bytes.len())])
+    );
+
+    let css = crate::native_plugin_loader::call_ui_resource(FIXTURE_NAME, "style.css")
+        .await
+        .expect("Some")
+        .expect("style.css 必须取用成功");
+    assert_eq!(css.mime, "text/css");
+    assert!(css.bytes.starts_with(b":root"), "style.css 字节形态");
+
+    // 未知资源：插件侧 NULL → Some(Err) 诚实留痕（宿主侧 404 的原料）。
+    let unknown = crate::native_plugin_loader::call_ui_resource(FIXTURE_NAME, "nope.css")
+        .await
+        .expect("夹具在场 → Some");
+    let err = unknown.expect_err("未知资源必须 Err");
+    assert!(err.contains("NULL"), "实际: {err}");
+
+    // 坏名（路径穿越）：名词表先于 FFI，fail fast。
+    let evil = crate::native_plugin_loader::call_ui_resource(FIXTURE_NAME, "../evil")
+        .await
+        .expect("夹具在场 → Some");
+    let err = evil.expect_err("路径穿越必须 Err");
+    assert!(err.contains("资源名非法"), "实际: {err}");
 }

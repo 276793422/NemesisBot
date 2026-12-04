@@ -14,6 +14,8 @@
 //! - protocol-level Ping frame → text pong (366-370)
 //! - abrupt client drop → stream-ended arm + session cleanup (392-397)
 //! - direct: chat.send / history_request `session_id` metadata arms
+//! - plugin-ui scoped session gates（P0.6）：作用域凭据 auth_ok + legacy
+//!   message 帧主循环闸（permission_denied）+ request 形态直通 router 层
 //!
 //! Not covered here (structural): SendQueue sink feed/flush failure arms
 //! (68-79; need a sink that fails I/O deterministically) and the stream read
@@ -386,6 +388,54 @@ async fn abrupt_client_drop_ends_stream_and_cleans_up_session() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+// plugin-ui scoped session gates（P0.6 通用服务面：作用域凭据 fail-closed）
+
+/// 作用域凭据 auth（websocket_handler registry-first 臂）→ auth_ok +
+/// PluginUi 会话；legacy chat.send 帧被主循环闸（permission_denied 错误帧，
+/// 不进主 agent 总线）；request 形态不受此闸（无 router 态落结构性错误，
+/// 路由层按认证方法的命令面过滤归 ws_router PluginUi 臂 / plugins_ui 测试）。
+#[tokio::test]
+async fn plugin_ui_scoped_session_denies_legacy_message_frame() {
+    let state = make_state(None, None);
+    let addr = start_server(state).await;
+    let mut ws = connect_raw(&addr).await;
+
+    let cred = crate::plugins_ui::issue_credential("plugin-a");
+    let reply = send_auth_and_read(&mut ws, format!(r#"{{"type":"auth","token":"{cred}"}}"#)).await;
+    assert_eq!(
+        reply,
+        nemesis_utils::ws_first_auth::AUTH_OK_TEXT,
+        "scoped credential must auth_ok, got: {reply}"
+    );
+
+    // legacy chat.send → 闸：permission_denied 错误帧（绝不落总线）
+    ws.send(WsMessage::Text(
+        r#"{"type":"message","module":"chat","cmd":"send","data":{"content":"escape"}}"#.into(),
+    ))
+    .await
+    .unwrap();
+    let resp = next_text(&mut ws).await;
+    assert!(
+        resp.contains("permission_denied"),
+        "plugin-ui scoped session must be denied legacy message frames, got: {resp}"
+    );
+
+    // request 形态不受主循环闸（此处无 router → 结构性错误而非
+    // permission_denied——两种拒绝来自不同层，语义要分清）
+    ws.send(WsMessage::Text(
+        r#"{"type":"request","module":"plugins.ui","cmd":"whoami","id":"w1","data":null}"#.into(),
+    ))
+    .await
+    .unwrap();
+    let resp = next_text(&mut ws).await;
+    assert!(
+        resp.contains("ws router not configured"),
+        "request frames must reach the router path untouched, got: {resp}"
+    );
+    // 凭据留在进程级注册表（uuid 键空间无跨测试碰撞面；无删除 API，
+    // 12h TTL 惰性清扫）——测试卫生可接受。
 }
 
 // direct metadata arms (session_id passthrough)

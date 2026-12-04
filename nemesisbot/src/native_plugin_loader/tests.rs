@@ -50,6 +50,8 @@ fn recording_handle() -> NativePluginHandle {
         job_poll: None,
         job_cancel: None,
         free_string: None,
+        ui_manifest: None,
+        ui_resource: None,
     }
 }
 
@@ -131,6 +133,7 @@ fn registry_entry(name: &str) -> LoadedNativePlugin {
         abi_version: NATIVE_PLUGIN_ABI_VERSION,
         handle: dummy_handle(),
         tools: Vec::new(),
+        ui: None,
     }
 }
 
@@ -351,4 +354,108 @@ fn per_plugin_event_sinks_connect_independent_event_hubs() {
     clear_event_sink(p_b);
     let _ = nemesis_web::plugin_channels::unregister_plugin_event_hub(p_a);
     let _ = nemesis_web::plugin_channels::unregister_plugin_event_hub(p_b);
+}
+
+// ---------------------------------------------------------------------------
+// UI 面（v2）缓存语义：同名片 FFI 只打一次，后续命中进程级缓存
+// ---------------------------------------------------------------------------
+
+/// counting mock 的 FFI 调用计数（同测试独占——用例内先清零）。
+static UI_FFI_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// free_string synth（与 synth_counting_ui_resource 的 into_raw 配对）。
+unsafe extern "C" fn synth_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        // SAFETY: 与 synth_counting_ui_resource 的 CString::into_raw 配对。
+        unsafe {
+            drop(std::ffi::CString::from_raw(ptr));
+        }
+    }
+}
+
+/// 已知名 → (mime, base64) 信封；未知名 → NULL。每次 FFI 计数 +1。
+extern "C" fn synth_counting_ui_resource(name: *const c_char) -> *mut c_char {
+    UI_FFI_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let name = unsafe { CStr::from_ptr(name) }
+        .to_string_lossy()
+        .into_owned();
+    match name.as_str() {
+        "index.html" | "style.css" => {
+            use base64::Engine as _;
+            let envelope = serde_json::json!({
+                "mime": if name == "index.html" { "text/html" } else { "text/css" },
+                "data_base64":
+                    base64::engine::general_purpose::STANDARD.encode(format!("body-{name}")),
+            });
+            std::ffi::CString::new(envelope.to_string())
+                .unwrap()
+                .into_raw()
+        }
+        _ => std::ptr::null_mut(),
+    }
+}
+
+const TEST_UI_MANIFEST_JSON: &str = r#"{
+  "version": "1.0.0",
+  "title": "测试台",
+  "sections": [{"id": "overview", "label": "总览", "entry": true}]
+}"#;
+
+#[tokio::test]
+async fn ui_resource_cache_hits_ffi_once_per_name() {
+    let name = format!("ui-cache-{}", std::process::id());
+    UI_FFI_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+    let manifest = nemesis_plugin::parse_ui_manifest(TEST_UI_MANIFEST_JSON).expect("清单合法");
+    let mut entry = registry_entry(&name);
+    entry.handle = NativePluginHandle {
+        ui_resource: Some(synth_counting_ui_resource),
+        free_string: Some(synth_free_string),
+        ..dummy_handle()
+    };
+    // 私有字段直构（子模块可见）：空缓存起手，FFI 计数是唯一命中观测面。
+    entry.ui = Some(PluginUiFace {
+        manifest,
+        resources: std::sync::Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
+    });
+    registry().write().insert(name.clone(), entry);
+
+    // 首取：FFI 打一次，字节/mime 解码正确。
+    let first = call_ui_resource(&name, "index.html")
+        .await
+        .expect("在场 → Some")
+        .expect("已知名必须成功");
+    assert_eq!(first.mime, "text/html");
+    assert_eq!(first.bytes, b"body-index.html");
+    assert_eq!(UI_FFI_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 同名再取：缓存命中——FFI 计数不动。
+    let second = call_ui_resource(&name, "index.html")
+        .await
+        .expect("Some")
+        .expect("缓存命中必须成功");
+    assert_eq!(second.bytes, b"body-index.html");
+    assert_eq!(
+        UI_FFI_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "同名片不得重打 FFI（进程级缓存语义）"
+    );
+
+    // 异名：各打各的 FFI。
+    let css = call_ui_resource(&name, "style.css")
+        .await
+        .expect("Some")
+        .expect("异名必须新打 FFI");
+    assert_eq!(css.mime, "text/css");
+    assert_eq!(UI_FFI_CALLS.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // 未知名：NULL → Some(Err)（FFI 计数照走——插件被真问询过）。
+    let err = call_ui_resource(&name, "nope.css")
+        .await
+        .expect("Some")
+        .expect_err("未知资源必须 Err");
+    assert!(err.contains("NULL"), "实际: {err}");
+    assert_eq!(UI_FFI_CALLS.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+    // 测试清理（生产注册表永不删——句柄进程生命周期；此处只是测试卫生）。
+    registry().write().remove(&name);
 }

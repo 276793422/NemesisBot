@@ -233,6 +233,8 @@ fn handle_with(
         job_poll: poll.then_some(ret_null_1 as NpJobPollFn),
         job_cancel: cancel.then_some(rc_1 as NpJobCancelFn),
         free_string: free.then_some(free_ptr as NpFreeStringFn),
+        ui_manifest: None,
+        ui_resource: None,
     }
 }
 
@@ -266,6 +268,173 @@ fn tool_face_requires_free_string() {
         err.contains("np_free_string"),
         "报错点名 free_string: {err}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// UI 面一致性校验（ui_face_error）
+// ---------------------------------------------------------------------------
+
+/// 在 handle_with 产物上按对填充 UI 面（manifest/resource/free 三位开关）。
+fn with_ui(h: NativePluginHandle, manifest: bool, resource: bool) -> NativePluginHandle {
+    unsafe extern "C" fn ret_null_0() -> *mut c_char {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn ret_null_1(_a: *const c_char) -> *mut c_char {
+        std::ptr::null_mut()
+    }
+    NativePluginHandle {
+        ui_manifest: manifest.then_some(ret_null_0 as NpUiManifestFn),
+        ui_resource: resource.then_some(ret_null_1 as NpUiResourceFn),
+        ..h
+    }
+}
+
+#[test]
+fn ui_face_pure_no_ui_is_legal() {
+    let h = with_ui(handle_with(false, false, false, false, false), false, false);
+    assert_eq!(h.ui_face_error(), None, "无 UI 插件 = 合法形态");
+}
+
+#[test]
+fn ui_face_full_set_is_legal() {
+    let h = with_ui(handle_with(false, false, false, false, true), true, true);
+    assert_eq!(h.ui_face_error(), None, "完整 UI 面 = 合法形态");
+}
+
+#[test]
+fn ui_face_requires_paired_symbols() {
+    let only_manifest = with_ui(handle_with(false, false, false, false, true), true, false);
+    let err = only_manifest.ui_face_error().unwrap();
+    assert!(err.contains("成对"), "报错点名成对纪律: {err}");
+
+    let only_resource = with_ui(handle_with(false, false, false, false, true), false, true);
+    assert!(only_resource.ui_face_error().is_some());
+}
+
+#[test]
+fn ui_face_requires_free_string() {
+    let h = with_ui(handle_with(false, false, false, false, false), true, true);
+    let err = h.ui_face_error().unwrap();
+    assert!(
+        err.contains("np_free_string"),
+        "报错点名 free_string: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// parse_ui_manifest / parse_ui_resource / validate_ui_resource_name
+// ---------------------------------------------------------------------------
+
+fn manifest_json(sections: &str) -> String {
+    format!(r#"{{"version":"1.0.0","title":"工作台","sections":[{sections}]}}"#)
+}
+
+fn section_json(id: &str, extra: &str) -> String {
+    format!(r#"{{"id":"{id}","label":"按钮"{extra}}}"#)
+}
+
+#[test]
+fn ui_manifest_accepts_valid() {
+    let raw = manifest_json(&format!(
+        "{},{}",
+        section_json("overview", r#","icon":"◈","entry":true"#),
+        section_json("about", r#","group":"信息""#)
+    ));
+    let m = parse_ui_manifest(&raw).expect("合法清单必须通过");
+    assert_eq!(m.sections.len(), 2);
+    assert!(m.sections[0].entry, "entry 缺省 false、显式 true 生效");
+    assert_eq!(m.sections[1].group, "信息");
+    assert!(!m.sections[1].entry);
+}
+
+#[test]
+fn ui_manifest_rejects_empty_sections() {
+    let err = parse_ui_manifest(&manifest_json("")).unwrap_err();
+    assert!(err.contains("sections"), "报错点名 sections: {err}");
+}
+
+#[test]
+fn ui_manifest_rejects_duplicate_ids() {
+    let raw = manifest_json(&format!(
+        "{},{}",
+        section_json("dup", ""),
+        section_json("dup", "")
+    ));
+    let err = parse_ui_manifest(&raw).unwrap_err();
+    assert!(err.contains("重复"), "报错点名重名: {err}");
+}
+
+#[test]
+fn ui_manifest_rejects_multiple_entry() {
+    let raw = manifest_json(&format!(
+        "{},{}",
+        section_json("a", r#","entry":true"#),
+        section_json("b", r#","entry":true"#)
+    ));
+    let err = parse_ui_manifest(&raw).unwrap_err();
+    assert!(err.contains("entry"), "报错点名 entry: {err}");
+}
+
+#[test]
+fn ui_manifest_rejects_illegal_id_and_overlong_label() {
+    let bad_id = manifest_json(&section_json("../evil", ""));
+    assert!(parse_ui_manifest(&bad_id).is_err(), "路径穿越 id 必须被拒");
+
+    let long_label = "标".repeat(65);
+    let raw = format!(
+        r#"{{"version":"1","title":"t","sections":[{{"id":"a","label":"{long_label}"}}]}}"#
+    );
+    assert!(parse_ui_manifest(&raw).is_err(), "65 字符 label 必须被拒");
+}
+
+#[test]
+fn ui_manifest_rejects_bad_version_and_title() {
+    let raw = r#"{"version":"","title":"t","sections":[{"id":"a","label":"b"}]}"#;
+    assert!(parse_ui_manifest(raw).is_err(), "空 version 必须被拒");
+
+    let raw = r#"{"version":"1","title":"","sections":[{"id":"a","label":"b"}]}"#;
+    assert!(parse_ui_manifest(raw).is_err(), "空 title 必须被拒");
+}
+
+#[test]
+fn ui_resource_parse_and_rejects_bad_base64() {
+    use base64::Engine as _;
+    let body = base64::engine::general_purpose::STANDARD.encode("<h1>hi</h1>");
+    let raw = format!(r#"{{"mime":"text/html","data_base64":"{body}"}}"#);
+    let r = NpUiResource::parse(&raw).expect("合法信封必须通过");
+    assert_eq!(r.mime, "text/html");
+
+    let err = NpUiResource::parse(r#"{"mime":"text/html","data_base64":"!!!"}"#).unwrap_err();
+    assert!(err.contains("data_base64"), "报错点名 base64: {err}");
+
+    let err = NpUiResource::parse(r#"{"mime":"noslash","data_base64":"aGk="}"#).unwrap_err();
+    assert!(err.contains("mime"), "报错点名 mime: {err}");
+
+    let err = NpUiResource::parse(r#"{"mime":"text/html","data_base64":""}"#).unwrap_err();
+    assert!(
+        err.contains("空"),
+        "空载荷必须被拒（资源不存在请返 NULL）: {err}"
+    );
+}
+
+#[test]
+fn ui_resource_name_boundaries() {
+    assert!(validate_ui_resource_name("index.html").is_ok());
+    assert!(validate_ui_resource_name("assets/app.css").is_ok());
+    assert!(validate_ui_resource_name("app-2.js").is_ok());
+    assert!(validate_ui_resource_name("").is_err());
+    assert!(validate_ui_resource_name("/abs.html").is_err());
+    assert!(validate_ui_resource_name("a\\b.html").is_err());
+    assert!(validate_ui_resource_name("a/../b.html").is_err());
+    assert!(validate_ui_resource_name("./a.html").is_err());
+    assert!(validate_ui_resource_name("a//b.html").is_err());
+    assert!(validate_ui_resource_name("dir/").is_err());
+    assert!(validate_ui_resource_name("A.html").is_err());
+    assert!(validate_ui_resource_name("含中文.html").is_err());
+    let long = format!("{}.html", "a".repeat(252)); // 257 字符 > 256 帽
+    assert!(validate_ui_resource_name(&long).is_err(), "超 256 必须被拒");
+    let exact = format!("{}.html", "a".repeat(246)); // 恰 256 字符 = 限内
+    assert!(validate_ui_resource_name(&exact).is_ok(), "恰 256 必须放行");
 }
 
 // ---------------------------------------------------------------------------

@@ -147,6 +147,40 @@ impl WsRouter {
             return;
         }
 
+        // 插件 UI 作用域会话（P0.6）：fail-closed 白名单——只放行**本插件
+        // 模块**（module == 绑定插件名，如 `gouchen`）+ `plugins.ui.*`
+        // （whoami 自证/ticket 列表面——模块内部再按作用域拒 list/ticket）。
+        // 其余 dashboard 模块 permission_denied（与 WorkflowChat 全禁臂同构
+        // 的整体闸，不逐命令维护清单）。
+        if let crate::session::AuthMethod::PluginUi { plugin } = &ctx.auth_method {
+            let allowed = msg.module == *plugin || msg.module == "plugins.ui";
+            if !allowed {
+                tracing::warn!(
+                    session_id = %ctx.session_id,
+                    module = %msg.module,
+                    cmd = %msg.cmd,
+                    plugin = %plugin,
+                    "[WSAPI] plugin-ui scoped session denied out-of-scope module"
+                );
+                let response = ProtocolMessage::response_err(
+                    &msg.module,
+                    &msg.cmd,
+                    req_id,
+                    "permission_denied: plugin-ui scoped session is limited to its own plugin module and plugins.ui",
+                );
+                if let Ok(bytes) = response.to_json()
+                    && let Err(e) = send_queue.send_bounded(bytes, WS_BROADCAST_TIMEOUT).await
+                {
+                    tracing::warn!(
+                        req_id = %req_id,
+                        error = %e,
+                        "[WebSocket] Failed to send WS API response"
+                    );
+                }
+                return;
+            }
+        }
+
         let result = match self.handlers.get(&msg.module) {
             Some(handler) => {
                 // 渐进纠偏：debug 构建下 dispatch 到清单外命令时 warn

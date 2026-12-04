@@ -2,8 +2,8 @@
 //! WASM 插件开发包下载（`wasm.devkit_download`）。
 //!
 //! Dashboard「插件」页（PluginsView）的数据源：`plugins.list` 枚举原生插件
-//! 全目录（nemesis-config `plugins_native::NativePluginId` 四成员——目录
-//! 真相源）+ 管线插件；每个原生条目带文件探测 / 用户开关（`<workspace>/
+//! 全目录（nemesis-config `plugins_native::NativePluginId::ALL` 全成员——目录
+//! 真相源，清单逐成员补登记；夹具 plugin_fixture 刻意不在册）+ 管线插件；每个原生条目带文件探测 / 用户开关（`<workspace>/
 //! config/config.plugin.native.json`，缺省启用）/ 签名状态（gateway 装配期经
 //! [`set_native_status_probe`] 注入——验签执行体在 nemesisbot 侧，本 crate
 //! 不依赖 nemesis-verify；槽空 = dormant 诚实降级）/ 未知库清单（只列出，
@@ -300,6 +300,22 @@ impl PluginsHandler {
             "SMTP relay 发信（发信回执 notify）"
         ]);
 
+        // 勾陈大帝系统（C-ABI 解冻第六例——首个通用 Native Plugin ABI 契约
+        // 生产消费者，经通用装载器装载；gouchen feature 编译闸 + 名册开关
+        // 闸，重启后生效。缺登记 = 与 NativePluginId::ALL 目录漂移（名册键
+        // 落了目录、清单不列——第五例补登记 2026-12-04）。
+        let mut gouchen = self.native_entry(
+            "plugin_gouchen",
+            "勾陈大帝系统",
+            "操作侧大脑/控制台（gouchen_* 工具面 + 插件 UI 面）",
+            &config_dir,
+            sig_of("plugin_gouchen"),
+        );
+        gouchen["capabilities"] = serde_json::json!([
+            "gouchen_status 等工具面（通用 Native Plugin ABI 契约）",
+            "插件 UI 服务面（np_ui_manifest / np_ui_resource 单 DLL 内嵌）"
+        ]);
+
         // 管线插件（三段化的进程内插件；启停经 set_metrics_enabled）。
         let metrics = nemesis_agent::hooks::metrics_plugin_slot();
         let pipeline_plugins = serde_json::json!([{
@@ -310,7 +326,7 @@ impl PluginsHandler {
         }]);
 
         Ok(serde_json::json!({
-            "plugins": [onnx, ui, eval_monitor, wasm_shell, vm_display, roaming, resources, mail],
+            "plugins": [onnx, ui, eval_monitor, wasm_shell, vm_display, roaming, resources, mail, gouchen],
             "pipeline_plugins": pipeline_plugins,
             "unrecognized_libraries": unrecognized,
         }))

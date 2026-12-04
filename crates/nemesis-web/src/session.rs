@@ -38,6 +38,13 @@ pub enum AuthMethod {
         /// Workflow name resolved from the chat index at upgrade time.
         workflow: String,
     },
+    /// 插件 UI 作用域凭据会话（P0.6）：凭据绑定单插件，命令面被 ws_router
+    /// 限到本插件模块 + `plugins.ui.*`（fail-closed 最小授权）。凭据经
+    /// 票据桥兑换（`plugins_ui` 模块），12h 绝对 TTL。
+    PluginUi {
+        /// 凭据绑定的插件注册名（= 允许的 WSAPI 模块名）。
+        plugin: String,
+    },
 }
 
 // Session

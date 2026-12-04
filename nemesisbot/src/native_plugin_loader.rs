@@ -28,7 +28,10 @@
 //!   5. `np_start()`（常驻服务启动；失败 = shutdown 回滚 + 拒载）；
 //!   6. 工具面在场则 `np_tools_list()` 解析校验（失败 = shutdown 回滚 +
 //!      拒载）；
-//!   7. 句柄 + 工具清单落 [`REGISTRY`]（幂等：已装载直接成功）。
+//!   7. UI 面（v2）在场则 `np_ui_manifest()` 装载期调用一次 + 解析校验
+//!      缓存（失败 = shutdown 回滚 + 拒载；资源 `np_ui_resource` 按需
+//!      FFI 取用 + 宿主进程级缓存，见 [`call_ui_resource`]）；
+//!   8. 句柄 + 工具清单 + UI 面落 [`REGISTRY`]（幂等：已装载直接成功）。
 //!
 //! estop：[`spawn_estop_bridge`]——每插件一个 watcher 任务订阅
 //! EstopState watch（WASM `spawn_estop_watcher` 同构时序：先订阅后读初值、
@@ -55,11 +58,15 @@ use nemesis_plugin::native_plugin::{
     NATIVE_PLUGIN_ABI_VERSION, NP_ABI_VERSION_SYMBOL, NP_EMERGENCY_STOP_SYMBOL, NP_ERR_INTERNAL,
     NP_FREE_STRING_SYMBOL, NP_INIT_SYMBOL, NP_JOB_CANCEL_SYMBOL, NP_JOB_POLL_SYMBOL,
     NP_SHUTDOWN_SYMBOL, NP_START_SYMBOL, NP_STATUS_SYMBOL, NP_STOP_SYMBOL, NP_TOOL_EXECUTE_SYMBOL,
-    NP_TOOLS_LIST_SYMBOL, NpAbiVersionFn, NpEmergencyStopFn, NpFreeStringFn, NpInitFn,
-    NpJobCancelFn, NpJobPollFn, NpShutdownFn, NpStartFn, NpStatusFn, NpStopFn, NpToolExecuteFn,
-    NpToolsListFn,
+    NP_TOOLS_LIST_SYMBOL, NP_UI_MANIFEST_SYMBOL, NP_UI_RESOURCE_SYMBOL, NpAbiVersionFn,
+    NpEmergencyStopFn, NpFreeStringFn, NpInitFn, NpJobCancelFn, NpJobPollFn, NpShutdownFn,
+    NpStartFn, NpStatusFn, NpStopFn, NpToolExecuteFn, NpToolsListFn, NpUiManifestFn,
+    NpUiResourceFn,
 };
-use nemesis_plugin::{NativePluginHandle, NpToolDescriptor, validate_bare_name};
+use nemesis_plugin::{
+    NativePluginHandle, NpToolDescriptor, NpUiManifest, NpUiResource, parse_ui_manifest,
+    validate_bare_name, validate_ui_resource_name,
+};
 
 use crate::native_plugins::{GateOutcome, gate_load, gate_load_path};
 
@@ -82,6 +89,35 @@ pub enum NativeLoadOutcome {
 // 注册表（多插件通用装载——bespoke 臂的单 HANDLE 槽在此泛化为按名册表）
 // ---------------------------------------------------------------------------
 
+/// UI 资源缓存条目（解码后字节 + mime；进程生命周期——插件永不 unload，
+/// 缓存无失效语义）。
+#[derive(Debug, Clone)]
+pub struct CachedResource {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+/// UI 面（v2 契约可选面）：清单装载期解析缓存 + 资源按需取用后的进程级
+/// 缓存。`Arc` 共享（`LoadedNativePlugin` 克隆共享同一份缓存——快照语义
+/// 不复制资源字节）。
+#[derive(Debug, Clone)]
+pub struct PluginUiFace {
+    pub manifest: NpUiManifest,
+    resources: std::sync::Arc<parking_lot::RwLock<BTreeMap<String, CachedResource>>>,
+}
+
+impl PluginUiFace {
+    /// 读缓存（None = miss，调用方走 FFI 取用）。
+    fn cache_get(&self, name: &str) -> Option<CachedResource> {
+        self.resources.read().get(name).cloned()
+    }
+
+    /// 写缓存（FFI 取用成功后）。
+    fn cache_put(&self, name: &str, res: CachedResource) {
+        self.resources.write().insert(name.to_string(), res);
+    }
+}
+
 /// 装载成功的插件快照。句柄是 Copy fn 指针，指向 Box::leak 的库——进程
 /// 生命周期有效（契约纪律：永不 unload）。
 #[derive(Debug, Clone)]
@@ -98,6 +134,8 @@ pub struct LoadedNativePlugin {
     /// 工具面清单（装载期 `np_tools_list` 解析校验产物；纯生命周期插件
     /// = 空表）。
     pub tools: Vec<NpToolDescriptor>,
+    /// UI 面（v2；无 UI 插件 = None——通用形态，不 gate 任何 feature）。
+    pub ui: Option<PluginUiFace>,
 }
 
 static REGISTRY: OnceLock<parking_lot::RwLock<BTreeMap<String, LoadedNativePlugin>>> =
@@ -120,6 +158,17 @@ pub fn loaded(name: &str) -> Option<LoadedNativePlugin> {
 /// 全部已装载插件快照（注册名序）。
 pub fn list_loaded() -> Vec<LoadedNativePlugin> {
     registry().read().values().cloned().collect()
+}
+
+/// 全部带 UI 面的已装载插件快照（注册名序）——`plugins.ui.list` WSAPI 与
+/// 前端 shell 消费（通用面，不 gate 任何 feature）。
+pub fn list_ui_plugins() -> Vec<LoadedNativePlugin> {
+    registry()
+        .read()
+        .values()
+        .filter(|e| e.ui.is_some())
+        .cloned()
+        .collect()
 }
 
 /// 查前缀占用者（None = 空闲）。装载链入册前的互踩闸消费。
@@ -232,10 +281,16 @@ fn load_core(
         job_poll: opt_sym!(NP_JOB_POLL_SYMBOL, NpJobPollFn),
         job_cancel: opt_sym!(NP_JOB_CANCEL_SYMBOL, NpJobCancelFn),
         free_string: opt_sym!(NP_FREE_STRING_SYMBOL, NpFreeStringFn),
+        ui_manifest: opt_sym!(NP_UI_MANIFEST_SYMBOL, NpUiManifestFn),
+        ui_resource: opt_sym!(NP_UI_RESOURCE_SYMBOL, NpUiResourceFn),
     };
     // ---- 工具面一致性（破损 = 整体拒载，不做纯生命周期静默降级） ----
     if let Some(err) = handle.tool_face_error() {
         return Err(format!("工具面契约破损：{err}"));
+    }
+    // ---- UI 面一致性（v2；破损 = 整体拒载，同工具面纪律） ----
+    if let Some(err) = handle.ui_face_error() {
+        return Err(format!("UI 面契约破损：{err}"));
     }
 
     // ---- init（配置装载；插件侧校验宿主 vtable version——双向闸） ----
@@ -284,6 +339,32 @@ fn load_core(
         );
     }
 
+    // ---- UI 面（v2）：清单装载期调用一次 + 解析校验缓存（失败 = shutdown
+    //      回滚 + 拒载；ui_face_error 已保证 manifest/resource/free 三位齐
+    //      全，此处只管 manifest 内容诚实性） ----
+    let ui = match handle.ui_manifest {
+        Some(f) => {
+            let ptr = unsafe { f() };
+            let Some(raw) = take_plugin_string(&handle, ptr) else {
+                (handle.shutdown)();
+                return Err("np_ui_manifest 返回 NULL——已回滚 shutdown，拒载".to_string());
+            };
+            match parse_ui_manifest(&raw) {
+                Ok(m) => Some(PluginUiFace {
+                    manifest: m,
+                    resources: std::sync::Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
+                }),
+                Err(e) => {
+                    (handle.shutdown)();
+                    return Err(format!(
+                        "ui manifest 校验失败（已回滚 shutdown，拒载）: {e}"
+                    ));
+                }
+            }
+        }
+        None => None,
+    };
+
     Ok(LoadedNativePlugin {
         name: name.to_string(),
         prefix: prefix.to_string(),
@@ -291,6 +372,7 @@ fn load_core(
         abi_version: plugin_abi,
         handle,
         tools,
+        ui,
     })
 }
 
@@ -494,6 +576,67 @@ pub async fn call_status(name: &str) -> Option<Result<String, String>> {
         .await
         .unwrap_or_else(|e| Err(format!("spawn_blocking join 失败: {e}"))),
     )
+}
+
+/// 取一个 UI 资源（缓存优先；miss → spawn_blocking FFI → 解码 → 入缓存）。
+/// - `None` = 插件未装载或无 UI 面（调用方诚实 404）；
+/// - `Some(Err)` = 资源名非法 / 插件侧拒绝（NULL）/ 坏信封 / 解码失败——
+///   全部诚实留痕，不做静默降级。
+///
+/// 缓存为进程生命周期（插件永不 unload，无失效语义）；成功结果在 FFI 后
+/// 入缓存，后续同名片直接命中（静态只读展示面，资源不变性由契约保证——
+/// 版本变化 = 插件换版 = 重启装载，缓存天然重置）。
+pub async fn call_ui_resource(plugin: &str, name: &str) -> Option<Result<CachedResource, String>> {
+    // 资源名词表先于 FFI（fail fast：坏名不进插件）。
+    if let Err(e) = validate_ui_resource_name(name) {
+        return Some(Err(format!("UI 资源名非法: {e}")));
+    }
+    let entry = loaded(plugin)?;
+    let ui = entry.ui.as_ref()?;
+    if let Some(hit) = ui.cache_get(name) {
+        return Some(Ok(hit));
+    }
+    let Some(f) = entry.handle.ui_resource else {
+        // ui_face_error 保证 manifest 在场 ⇔ resource 在场；防御性兜底。
+        return Some(Err("插件 UI 面缺 np_ui_resource（契约破损）".to_string()));
+    };
+    let h = entry.handle;
+    let cname = match CString::new(name) {
+        Ok(c) => c,
+        Err(_) => return Some(Err("UI 资源名含 NUL 字节".to_string())),
+    };
+    let raw = match tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        let ptr = unsafe { (f)(cname.as_ptr()) };
+        Ok(take_plugin_string(&h, ptr))
+    })
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Some(Err(e)),
+        Err(e) => return Some(Err(format!("spawn_blocking join 失败: {e}"))),
+    };
+    let Some(raw) = raw else {
+        return Some(Err(format!(
+            "np_ui_resource({name}) 返回 NULL——资源不存在（插件侧拒绝）"
+        )));
+    };
+    let envelope = match NpUiResource::parse(&raw) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(format!("ui resource 信封校验失败（{name}）: {e}"))),
+    };
+    let bytes = {
+        use base64::Engine as _;
+        match base64::engine::general_purpose::STANDARD.decode(&envelope.data_base64) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(format!("ui resource base64 解码失败（{name}）: {e}"))),
+        }
+    };
+    let cached = CachedResource {
+        mime: envelope.mime,
+        bytes,
+    };
+    ui.cache_put(name, cached.clone());
+    Some(Ok(cached))
 }
 
 /// 停机链：逐插件 `np_shutdown`（幂等；未装载 = no-op）。**不 unload 库**

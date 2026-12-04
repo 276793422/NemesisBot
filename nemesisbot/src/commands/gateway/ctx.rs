@@ -1730,6 +1730,60 @@ impl GatewayCtx {
             }
         }
 
+        // 插件 UI 通用服务面（P0.6）：清单/资源双 provider 注入（**无条件
+        // 通用面**，不 gate 任何 feature——装载器注册表是唯一数据源，带 UI
+        // 面的插件在册即服务，零在册 = plugins.ui.list 诚实报空 + 资源端点
+        // 404）。闭包侧投影 UiPluginSummary/UiResourceBody（nemesis-web 不
+        // 依赖 nemesisbot——gouchen STATUS_PROBE 同款注入反转）。
+        {
+            let manifest_provider: nemesis_web::plugins_ui::ManifestProvider =
+                std::sync::Arc::new(|| {
+                    crate::native_plugin_loader::list_ui_plugins()
+                        .iter()
+                        .filter_map(|e| {
+                            let ui = e.ui.as_ref()?;
+                            Some(nemesis_web::plugins_ui::UiPluginSummary {
+                                plugin: e.name.clone(),
+                                title: ui.manifest.title.clone(),
+                                version: ui.manifest.version.clone(),
+                                sections: ui
+                                    .manifest
+                                    .sections
+                                    .iter()
+                                    .map(|s| nemesis_web::plugins_ui::UiSectionSummary {
+                                        id: s.id.clone(),
+                                        label: s.label.clone(),
+                                        icon: s.icon.clone(),
+                                        group: s.group.clone(),
+                                        entry: s.entry,
+                                    })
+                                    .collect(),
+                            })
+                        })
+                        .collect()
+                });
+            let resource_provider: nemesis_web::plugins_ui::ResourceProvider =
+                std::sync::Arc::new(|plugin: &str, name: &str| {
+                    // 先转 owned 再进 async 块——HRTB 闭包返回借用 future 的
+                    // 生命周期推断在此形态下必挂（loud），owned 化一了百了。
+                    let plugin = plugin.to_string();
+                    let name = name.to_string();
+                    std::boxed::Box::pin(async move {
+                        match crate::native_plugin_loader::call_ui_resource(&plugin, &name).await {
+                            Some(Ok(r)) => Some(Ok(nemesis_web::plugins_ui::UiResourceBody {
+                                mime: r.mime,
+                                bytes: r.bytes,
+                            })),
+                            Some(Err(e)) => Some(Err(e)),
+                            None => None,
+                        }
+                    })
+                });
+            nemesis_web::plugins_ui::set_ui_providers(manifest_provider, resource_provider);
+            let ui_count = crate::native_plugin_loader::list_ui_plugins().len();
+            info!("[Gateway] 插件 UI 服务面装配（通用面）：{ui_count} 个带 UI 面插件在册");
+        }
+
         Ok(Some(GatewayCtx {
             // 身份与配置
             home,

@@ -4453,6 +4453,7 @@ dependencies = [
 name = "nemesis-plugin"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "nemesis-http-pool",
  "parking_lot",
  "serde",

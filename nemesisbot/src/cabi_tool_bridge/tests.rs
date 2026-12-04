@@ -146,6 +146,8 @@ fn tool_handle(tool_execute: NpToolExecuteFnAlias) -> NativePluginHandle {
         job_poll: None,
         job_cancel: None,
         free_string: Some(synth_free),
+        ui_manifest: None,
+        ui_resource: None,
     }
 }
 
@@ -166,6 +168,8 @@ fn job_handle(
         job_poll,
         job_cancel,
         free_string: Some(synth_free),
+        ui_manifest: None,
+        ui_resource: None,
     }
 }
 

@@ -953,6 +953,18 @@ impl WebServer {
                 "/api/plugins/{plugin}/events/stream",
                 get(handle_plugin_events_stream),
             )
+            // 插件 UI 通用服务面（P0.6）：票据兑换 + 资源服务。**豁免统一
+            // 鉴权**（auth_exempt_path）：票据持有即兑换凭据；资源端点自带
+            // 闸（dashboard token 头或本插件作用域 cookie 精确匹配——统一
+            // 中间件表达不了 per-plugin cookie）。见 crate::plugins_ui 模块头。
+            .route(
+                "/api/plugins/{plugin}/ui/exchange",
+                post(crate::plugins_ui::handle_ui_ticket_exchange),
+            )
+            .route(
+                "/plugins/{plugin}/ui/{*path}",
+                get(crate::plugins_ui::handle_ui_resource),
+            )
             // T8（多模态）：Dashboard 图片上传（raw body + ?name=；25MB 上限
             // 需放宽 axum 默认 2MB body 限制，+1MB 余量留给超限错误路径）。
             .route(
@@ -3269,7 +3281,11 @@ pub async fn dispatch_outbound(bus: Arc<MessageBus>, session_manager: Arc<Sessio
 ///   时漏列，CI integration-test `ui/p2_sdk_http` 钉住的公开契约当场红）；
 /// - `/api/events/webhook/`：事件源 webhook——token 即凭据（events.json webhook
 ///   规则 `watch.token` 精确匹配；2026-11-16 事件源扩展，`handlers/events_webhook.rs`
-///   模块头注释；与 /api/workflow/webhook/ 同类外部回调语义）。
+///   模块头注释；与 /api/workflow/webhook/ 同类外部回调语义）；
+/// - `/api/plugins/{p}/ui/exchange` + `/plugins/{p}/ui/*`：插件 UI 服务面
+///   （P0.6）——票据持有即兑换凭据（one-time + 60s TTL）；资源端点自带
+///   闸（dashboard token 头或本插件作用域 cookie 精确匹配，`plugins_ui::
+///   ui_resource_authorized`——统一中间件表达不了 per-plugin cookie）。
 fn auth_exempt_path(path: &str) -> bool {
     path == "/health"
         || path == "/api/health"
@@ -3303,6 +3319,14 @@ fn auth_exempt_path(path: &str) -> bool {
         || path == "/relay/login"
         || path == "/relay/login-nonce"
         || path == "/api/relay/status"
+        // 插件 UI 服务面（P0.6）：票据兑换（票据持有即凭据——票据经
+        // Dashboard WS 会话 postMessage 抵达 iframe，能出示有效票据 =
+        // shell 意志；one-time 销毁 + 60s TTL 防重放）+ 资源服务（端点
+        // 自带闸 = dashboard token 头或本插件作用域 cookie 精确匹配，
+        // 见 plugins_ui::ui_resource_authorized）。与 /api/share/ 同族
+        // 「token 即凭据」形态；统一中间件无法表达 per-plugin cookie。
+        || (path.starts_with("/api/plugins/") && path.ends_with("/ui/exchange"))
+        || (path.starts_with("/plugins/") && path.contains("/ui/"))
 }
 
 /// 从请求提取 token：`X-Auth-Token` 头 → `Authorization: Bearer`。
@@ -3396,6 +3420,15 @@ pub(crate) async fn auth_middleware(
     if crate::api_handlers::verify_token(&token, &state.auth_token) {
         next.run(req).await
     } else {
+        // 插件 UI 作用域凭据特判臂（P0.6）：仅接受**绑定插件的 SSE 端点**
+        // （fetch 自定义头携带——fetch-based SSE 可设头）。其余路径不提前
+        // 放行：落 401（fail-closed 最小授权——scoped 凭据不是 dashboard
+        // token，别想借道 REST 面）。
+        if let Some(plugin) = crate::plugins_ui::credential_plugin(&token)
+            && req.uri().path() == format!("/api/plugins/{plugin}/events/stream")
+        {
+            return next.run(req).await;
+        }
         tracing::warn!(
             path = %req.uri().path(),
             "[WebServer] REST request rejected: missing or invalid auth token"

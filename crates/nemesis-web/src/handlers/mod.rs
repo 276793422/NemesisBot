@@ -468,6 +468,9 @@ pub fn register_all(router: &mut crate::ws_router::WsRouter) {
     // 诚实报「未编译」，装载态由 nemesisbot 装配点注入反转）。
     #[cfg(feature = "gouchen")]
     router.register(Arc::new(gouchen::GouchenHandler));
+    // 插件 UI 通用服务面（P0.6；恒注册，无 feature 闸——通用面；票据/
+    // list 面按认证方法在模块内再拒作用域会话）。
+    router.register(Arc::new(crate::plugins_ui::PluginsUiHandler));
     // 独立代理配置（config.proxy.json；恒注册，无 feature 闸）。
     router.register(Arc::new(proxy::ProxyHandler));
     router.register(Arc::new(logs::LogsHandler));

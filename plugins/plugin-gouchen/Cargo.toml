@@ -21,5 +21,7 @@ crate-type = ["cdylib"]
 # 契约副本（native_plugin.rs）serde derive + JSON 解析。
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 契约副本 ui_resource 信封的 base64 可解码校验（v2 UI 面）。
+base64 = "0.22"
 # 状态槽锁（started_at / init_config；与宿主 parking_lot 同源选型）。
 parking_lot = "0.12"
