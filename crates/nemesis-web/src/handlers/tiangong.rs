@@ -1,13 +1,15 @@
 //! 天工知识库生成面 handler（tiangong feature，2026-12-03 计划 B2）——
 //! `tiangong.list / generate / resume / cancel / status / history / open_dir`
-//! 七命令（open_dir：2026-12-04 生成任务页打开项目/天工库目录）。
+//! 七命令（open_dir：2026-12-04 生成任务页打开项目/天工库目录）+
+//! `tiangong.backups / backup_restore / backup_delete` 三命令（P4/P5
+//! 2026-12-04 第二轮自查：备份管理面——清单/恢复/删除，孤儿可见）。
 //!
 //! 引擎本体（`tiangong_engine`）住 nemesisbot bin crate——本 crate 无法
 //! 命名该类型，故走**窄 trait 槽**：这里只定义 `TiangongSurface`（同步
 //! 方法、JSON 进出），gateway 侧装配适配器经 `install_tiangong_surface`
 //! 注入模块级 OnceLock（browser 管理面同款纪律——AppState 字面量测试
 //! 遍布全库，加字段是断点级改动）。槽空（headless / feature 裁剪构建 /
-//! 旧网关）= 六命令全部诚实报错。
+//! 旧网关）= 十命令全部诚实报错。
 //!
 //! 生成动作落结构化日志（计划 §十：谁点的、pair、mode、版本）。
 
@@ -30,6 +32,13 @@ pub trait TiangongSurface: Send + Sync {
     fn status(&self, code_root: &str) -> Result<serde_json::Value, String>;
     /// 单 pair 历史台账行数组。
     fn history(&self, code_root: &str) -> Result<Vec<serde_json::Value>, String>;
+    /// 备份清单（P4）：`BackupEntry` 序列化行（含孤儿标记 matched=null）。
+    fn backups(&self) -> Result<Vec<serde_json::Value>, String>;
+    /// 从备份恢复（覆盖当前 info_root；引擎侧全链防御——归属校验、
+    /// slip 防御、恢复前自动备份当前库）。
+    fn backup_restore(&self, code_root: &str, archive: &str) -> Result<(), String>;
+    /// 删除单个备份（孤儿清理出口）。
+    fn backup_delete(&self, archive: &str) -> Result<(), String>;
 }
 
 static TIANGONG_SURFACE: OnceLock<Arc<dyn TiangongSurface>> = OnceLock::new();
@@ -122,7 +131,16 @@ impl ModuleHandler for TiangongHandler {
 
     fn commands(&self) -> &'static [&'static str] {
         &[
-            "list", "generate", "resume", "cancel", "status", "history", "open_dir",
+            "list",
+            "generate",
+            "resume",
+            "cancel",
+            "status",
+            "history",
+            "open_dir",
+            "backups",
+            "backup_restore",
+            "backup_delete",
         ]
     }
 
@@ -217,6 +235,47 @@ impl ModuleHandler for TiangongHandler {
                     "target": target,
                     "code_root": code_root,
                 })))
+            }
+            "backups" => {
+                let backups = surface.backups()?;
+                Ok(Some(serde_json::json!({ "backups": backups })))
+            }
+            "backup_restore" => {
+                let data = data.ok_or("missing request data")?;
+                let code_root = code_root_of(Some(&data))?;
+                let archive = data
+                    .get("archive")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺少 archive（备份文件名）")?;
+                surface.backup_restore(&code_root, &archive)?;
+                tracing::info!(
+                    "[Web/WSAPI] tiangong backup_restore: session={} code_root={code_root} archive={archive}",
+                    ctx.session_id
+                );
+                Ok(Some(serde_json::json!({
+                    "restored": true,
+                    "code_root": code_root,
+                    "archive": archive,
+                })))
+            }
+            "backup_delete" => {
+                let data = data.ok_or("missing request data")?;
+                let archive = data
+                    .get("archive")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺少 archive（备份文件名）")?;
+                surface.backup_delete(&archive)?;
+                tracing::info!(
+                    "[Web/WSAPI] tiangong backup_delete: session={} archive={archive}",
+                    ctx.session_id
+                );
+                Ok(Some(
+                    serde_json::json!({ "deleted": true, "archive": archive }),
+                ))
             }
             _ => Err(format!("unknown command: tiangong.{}", cmd)),
         }

@@ -122,6 +122,22 @@ impl nemesis_web::handlers::tiangong::TiangongSurface for TiangongSurfaceAdapter
             .map(|h| serde_json::to_value(h).map_err(|e| format!("history 序列化失败: {e}")))
             .collect()
     }
+
+    fn backups(&self) -> Result<Vec<serde_json::Value>, String> {
+        self.0
+            .backups()?
+            .iter()
+            .map(|b| serde_json::to_value(b).map_err(|e| format!("备份行序列化失败: {e}")))
+            .collect()
+    }
+
+    fn backup_restore(&self, code_root: &str, archive: &str) -> Result<(), String> {
+        self.0.backup_restore(code_root, archive)
+    }
+
+    fn backup_delete(&self, archive: &str) -> Result<(), String> {
+        self.0.backup_delete(archive)
+    }
 }
 
 /// 引擎事件 → SSE JSON（`tiangong_event`；kind 词表 = 前端消费契约）。

@@ -124,6 +124,145 @@ fn test_validate_rejects_relative_and_unknown_mode_and_overlap() {
 }
 
 #[test]
+fn test_validate_rejects_code_info_nesting() {
+    // F4 防线（2026-12-04 边界批）：code↔info 嵌套（含相等）全向 loud 拒。
+    fn one(code: String, info: String) -> KnowledgeConfig {
+        KnowledgeConfig {
+            enabled: true,
+            pairs: vec![KnowledgePair {
+                code_root: code,
+                info_root: info,
+                tiangong_load: "pointer".into(),
+            }],
+            tiangong: None,
+        }
+    }
+    // 同配对：库在码内（生成枚举把库当代码扫描=自喂）。
+    let info_in_code = one(abs_root("proj"), format!("{}/kb", abs_root("proj")));
+    assert!(validate_knowledge_config(&info_in_code).is_err());
+    // 同配对：码在库内（伴生写进代码区）。
+    let code_in_info = one(format!("{}/src", abs_root("lib")), abs_root("lib"));
+    assert!(validate_knowledge_config(&code_in_info).is_err());
+    // 同配对：相等（完全退化）。
+    let same = one(abs_root("same"), abs_root("same"));
+    assert!(validate_knowledge_config(&same).is_err());
+    // 跨配对：pair1 的库落在 pair2 的码内（pair2 枚举面吃进 pair1 的库）。
+    let cross = KnowledgeConfig {
+        enabled: true,
+        pairs: vec![
+            KnowledgePair {
+                code_root: abs_root("p1"),
+                info_root: format!("{}/docs", abs_root("p2")),
+                tiangong_load: "pointer".into(),
+            },
+            KnowledgePair {
+                code_root: abs_root("p2"),
+                info_root: abs_root("i2"),
+                tiangong_load: "pointer".into(),
+            },
+        ],
+        tiangong: None,
+    };
+    assert!(validate_knowledge_config(&cross).is_err());
+    // 跨配对反向：pair2 的码落在 pair1 的库内（agent 写面互相穿仓）。
+    let cross_rev = KnowledgeConfig {
+        enabled: true,
+        pairs: vec![
+            KnowledgePair {
+                code_root: abs_root("p1"),
+                info_root: abs_root("i1"),
+                tiangong_load: "pointer".into(),
+            },
+            KnowledgePair {
+                code_root: format!("{}/inner", abs_root("i1")),
+                info_root: abs_root("i2"),
+                tiangong_load: "pointer".into(),
+            },
+        ],
+        tiangong: None,
+    };
+    assert!(validate_knowledge_config(&cross_rev).is_err());
+    // 半截字符串不算嵌套（组件级前缀语义与重叠检查一致）。
+    let half = one(
+        format!("{}/bc", abs_root("a")),
+        format!("{}/b", abs_root("a")),
+    );
+    assert!(validate_knowledge_config(&half).is_ok());
+    // 互不相干的两配对照常合法。
+    let ok = KnowledgeConfig {
+        enabled: true,
+        pairs: vec![
+            KnowledgePair {
+                code_root: abs_root("c1"),
+                info_root: abs_root("i1"),
+                tiangong_load: "pointer".into(),
+            },
+            KnowledgePair {
+                code_root: abs_root("c2"),
+                info_root: abs_root("i2"),
+                tiangong_load: "pointer".into(),
+            },
+        ],
+        tiangong: None,
+    };
+    assert!(validate_knowledge_config(&ok).is_ok());
+}
+
+#[test]
+fn test_validate_rejects_info_info_overlap() {
+    // P1（2026-12-04 第二轮自查）：任两配对的知识库目录互为前缀（含相等、
+    // 含跨配对）→ loud 拒——meta 互踩、full 孤儿清扫互删对方伴生、父库
+    // 清扫下钻子库。与 code↔code 重叠检查同款组件级前缀语义。
+    fn pair(code: String, info: String) -> KnowledgePair {
+        KnowledgePair {
+            code_root: code,
+            info_root: info,
+            tiangong_load: "pointer".into(),
+        }
+    }
+    // 相等：两任务写同一 tiangong.meta.json。
+    let same = KnowledgeConfig {
+        enabled: true,
+        pairs: vec![
+            pair(abs_root("p1"), abs_root("kb")),
+            pair(abs_root("p2"), abs_root("kb")),
+        ],
+        tiangong: None,
+    };
+    assert!(validate_knowledge_config(&same).is_err());
+    // 跨配对嵌套：pair2 的库落在 pair1 的库内（父库 full 清扫下钻子库）。
+    let nested = KnowledgeConfig {
+        enabled: true,
+        pairs: vec![
+            pair(abs_root("p1"), abs_root("kb")),
+            pair(abs_root("p2"), format!("{}/sub", abs_root("kb"))),
+        ],
+        tiangong: None,
+    };
+    assert!(validate_knowledge_config(&nested).is_err());
+    // 反向嵌套同罪。
+    let nested_rev = KnowledgeConfig {
+        enabled: true,
+        pairs: vec![
+            pair(abs_root("p1"), format!("{}/sub", abs_root("kb"))),
+            pair(abs_root("p2"), abs_root("kb")),
+        ],
+        tiangong: None,
+    };
+    assert!(validate_knowledge_config(&nested_rev).is_err());
+    // 半截字符串不算重叠；互不相干两库合法。
+    let half = KnowledgeConfig {
+        enabled: true,
+        pairs: vec![
+            pair(abs_root("p1"), format!("{}/kb", abs_root("a"))),
+            pair(abs_root("p2"), format!("{}/kbc", abs_root("a"))),
+        ],
+        tiangong: None,
+    };
+    assert!(validate_knowledge_config(&half).is_ok());
+}
+
+#[test]
 fn test_save_load_roundtrip() {
     let dir = tmp_dir("roundtrip");
     let path = dir.join("config.knowledge.json");

@@ -1310,14 +1310,14 @@ fn test_mirror_listing_root_and_subdir_entries() {
     assert_eq!(
         root,
         vec![
-            ("TIANGONG.md".to_string(), false, 5),
-            ("docs".to_string(), true, 0),
-            ("src".to_string(), true, 0),
+            ("TIANGONG.md".to_string(), "file", 5),
+            ("docs".to_string(), "dir", 0),
+            ("src".to_string(), "dir", 0),
         ]
     );
     // 子目录 rel：镜像 src 内条目。
     let src = mirror_dir_missing_entries(&code.join("src"), &names, &cfg);
-    assert_eq!(src, vec![("main.rs.md".to_string(), false, 7)]);
+    assert_eq!(src, vec![("main.rs.md".to_string(), "file", 7)]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1348,15 +1348,15 @@ fn test_mirror_listing_physical_names_filtered_and_pair_dedup() {
     // 物理已有名剔除（b.md 本地已在）。
     let names: std::collections::HashSet<String> = ["b.md".to_string()].into_iter().collect();
     let out = mirror_dir_missing_entries(&code_a, &names, &cfg);
-    assert_eq!(out, vec![("a.md".to_string(), false, 1)]);
+    assert_eq!(out, vec![("a.md".to_string(), "file", 1)]);
     // 空物理集 → 双条目都补进（去重：b.md 第二 pair 不重复）。
     let names_empty = std::collections::HashSet::new();
     let out = mirror_dir_missing_entries(&code_b, &names_empty, &cfg);
     assert_eq!(
         out,
         vec![
-            ("a.md".to_string(), false, 1),
-            ("b.md".to_string(), false, 2),
+            ("a.md".to_string(), "file", 1),
+            ("b.md".to_string(), "file", 2),
         ]
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -1392,7 +1392,64 @@ fn test_mirror_listing_lexical_normalization() {
     let names = std::collections::HashSet::new();
     let drifted = code.join("sub").join("..").join(".");
     let out = mirror_dir_missing_entries(&drifted, &names, &cfg);
-    assert_eq!(out, vec![("x.md".to_string(), false, 1)]);
+    assert_eq!(out, vec![("x.md".to_string(), "file", 1)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Windows 优先真 symlink_dir（需管理员），失败回落 junction（mklink /J
+/// 免提权，loop_tools knowledge_redirect_tests 同款降级链）；Unix 直接
+/// symlink。
+fn make_dir_link_local(target: &Path, link: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::symlink_dir;
+        if symlink_dir(target, link).is_ok() {
+            return;
+        }
+        let out = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("spawn cmd mklink");
+        assert!(
+            out.status.success(),
+            "创建目录链接失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[test]
+fn test_mirror_listing_marks_links_without_size() {
+    // F3 防线（2026-12-04 边界批）：镜像里的链接条目 kind="link" 且不透
+    // size——不撒谎成 dir/file（枚举面不得双标，BUG-20261204-028 同族）；
+    // 物理清单 [link] 行同形，模型读到的是同一个词表。
+    let dir = tmp_dir("mirror_listing_link");
+    let code = dir.join("code");
+    let info = dir.join("info");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&code).unwrap();
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(info.join("TIANGONG.md"), "# map").unwrap();
+    make_dir_link_local(&outside, &info.join("linked"));
+    let cfg = cfg_enabled(vec![pair(
+        &code.to_string_lossy(),
+        &info.to_string_lossy(),
+        TIANGONG_LOAD_POINTER,
+    )]);
+    let names = std::collections::HashSet::new();
+    let out = mirror_dir_missing_entries(&code, &names, &cfg);
+    assert_eq!(
+        out,
+        vec![
+            ("TIANGONG.md".to_string(), "file", 5),
+            ("linked".to_string(), "link", 0),
+        ]
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

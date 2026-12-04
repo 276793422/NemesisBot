@@ -105,6 +105,35 @@ impl TiangongSurface for TestSurface {
             "at_ms": 1764750000000i64,
         })])
     }
+
+    fn backups(&self) -> Result<Vec<serde_json::Value>, String> {
+        Ok(vec![
+            serde_json::json!({
+                "archive": "C__proj-a_v000001_20261204-153012.123.zip",
+                "matched_code_root": "C:\\proj-a",
+                "version": 1,
+                "created_at": "20261204-153012.123",
+                "size_bytes": 1024,
+            }),
+            serde_json::json!({
+                "archive": "orphan_v000001_2026.zip",
+                "matched_code_root": serde_json::Value::Null,
+                "version": serde_json::Value::Null,
+                "created_at": serde_json::Value::Null,
+                "size_bytes": 8,
+            }),
+        ])
+    }
+
+    fn backup_restore(&self, code_root: &str, archive: &str) -> Result<(), String> {
+        self.record("backup_restore", code_root, archive);
+        fail_if_err_marker(code_root)
+    }
+
+    fn backup_delete(&self, archive: &str) -> Result<(), String> {
+        self.record("backup_delete", "", archive);
+        fail_if_err_marker(archive)
+    }
 }
 
 /// `err:<原因>` 形态 = 桩按标记失败（错误透传用例）。
@@ -347,6 +376,55 @@ async fn unknown_command_rejected() {
     assert!(err.contains("unknown command"), "unexpected error: {err}");
 }
 
+#[tokio::test]
+async fn backup_commands_round_trip() {
+    test_surface();
+
+    // backups：清单原样透传（含孤儿标记行）。
+    let out = call("backups", None).await.unwrap().unwrap();
+    let backups = out["backups"].as_array().expect("backups array");
+    assert_eq!(backups.len(), 2);
+    assert_eq!(backups[0]["matched_code_root"], "C:\\proj-a");
+    assert!(backups[1]["matched_code_root"].is_null(), "孤儿标记透传");
+
+    // backup_restore：archive 透传；缺 archive 诚实报错。
+    let out = call(
+        "backup_restore",
+        Some(serde_json::json!({
+            "code_root": "C:\\proj-a",
+            "archive": "C__proj-a_v000001_20261204-153012.123.zip",
+        })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["restored"], true);
+    let calls = TestSurface::calls_for("backup_restore", "C:\\proj-a");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].2, "C__proj-a_v000001_20261204-153012.123.zip");
+    let err = call(
+        "backup_restore",
+        Some(serde_json::json!({ "code_root": "C:\\proj-a" })),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("archive"), "缺 archive 应报错: {err}");
+
+    // backup_delete：archive 透传；缺失报错。
+    let out = call(
+        "backup_delete",
+        Some(serde_json::json!({ "archive": "orphan_v000001_2026.zip" })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["deleted"], true);
+    let err = call("backup_delete", Some(serde_json::json!({})))
+        .await
+        .unwrap_err();
+    assert!(err.contains("archive"), "缺 archive 应报错: {err}");
+}
+
 /// commands() 静态清单与模块名（L1 文档生成消费面）。
 #[test]
 fn commands_manifest() {
@@ -355,7 +433,16 @@ fn commands_manifest() {
     assert_eq!(
         h.commands(),
         &[
-            "list", "generate", "resume", "cancel", "status", "history", "open_dir"
+            "list",
+            "generate",
+            "resume",
+            "cancel",
+            "status",
+            "history",
+            "open_dir",
+            "backups",
+            "backup_restore",
+            "backup_delete"
         ]
     );
     // 清单无重复。

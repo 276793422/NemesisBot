@@ -34,6 +34,10 @@ struct StubInner {
     inventory_json: Option<String>,
     /// path → 前 K 次摘要调用注入内容性失败（测重试 + 兜底轮）。
     fail_first_k: HashMap<String, usize>,
+    /// 盘点角色前 K 次调用注入内容性失败（测 stall 停车 + resume 重跑盘点）。
+    fail_inventory_first_k: usize,
+    /// 综合角色前 K 次调用注入内容性失败（测 stall 停车 + 断点续跑收口）。
+    fail_synthesis_first_k: usize,
     /// (role, user prompt) 调用记录（断言材料拼装用）。
     calls: Vec<(String, String)>,
     /// 每次调用的墙钟延迟（busy 竞态确定性用）。
@@ -111,6 +115,16 @@ impl StubInvoker {
         self
     }
 
+    fn fail_inventory_first_k(self, k: usize) -> Self {
+        self.inner.lock().unwrap().fail_inventory_first_k = k;
+        self
+    }
+
+    fn fail_synthesis_first_k(self, k: usize) -> Self {
+        self.inner.lock().unwrap().fail_synthesis_first_k = k;
+        self
+    }
+
     fn arc(self) -> Arc<Self> {
         Arc::new(self)
     }
@@ -144,6 +158,13 @@ impl TiangongLlmInvoker for StubInvoker {
             }
             match role {
                 "inventory" => {
+                    {
+                        let mut inner = self.inner.lock().unwrap();
+                        if inner.fail_inventory_first_k > 0 {
+                            inner.fail_inventory_first_k -= 1;
+                            return Err(InvokerError::Content("stub 注入盘点失败".into()));
+                        }
+                    }
                     let preset = { self.inner.lock().unwrap().inventory_json.clone() };
                     Ok(preset.unwrap_or_else(|| auto_inventory_json(&user)))
                 }
@@ -164,10 +185,19 @@ impl TiangongLlmInvoker for StubInvoker {
                     }
                     Ok(format!("摘要：{path}——stub 生成的技术摘要。"))
                 }
-                _ => Ok(format!(
-                    "# 综合文档\n\nstub 综合输出（材料 {} 字符）。\n",
-                    user.len()
-                )),
+                _ => {
+                    {
+                        let mut inner = self.inner.lock().unwrap();
+                        if inner.fail_synthesis_first_k > 0 {
+                            inner.fail_synthesis_first_k -= 1;
+                            return Err(InvokerError::Content("stub 注入综合失败".into()));
+                        }
+                    }
+                    Ok(format!(
+                        "# 综合文档\n\nstub 综合输出（材料 {} 字符）。\n",
+                        user.len()
+                    ))
+                }
             }
         })
     }
@@ -366,6 +396,19 @@ fn companion_mapping_and_rejects() {
 }
 
 #[test]
+fn history_mode_reflects_incremental_provenance() {
+    // 台账 mode 单一真相源。回归锁（2026-12-04 真增量首跑）：增量经
+    // resume 续跑收口后曾记 mode:"resume" 且 done 时 incremental 置
+    // None——增量出身在台账上无痕；现按增量状态在场性派生（done 块
+    // 在置 None **之前**派生），resume 续跑收口的增量照记 incremental。
+    assert_eq!(history_mode_for(true), "incremental");
+    assert_eq!(history_mode_for(false), "full");
+    // 词表与 GenMode::as_str 对齐（前端 OUTCOME_LABEL 按这两个键翻译）。
+    assert_eq!(history_mode_for(false), GenMode::Full.as_str());
+    assert_eq!(history_mode_for(true), GenMode::Incremental.as_str());
+}
+
+#[test]
 fn legal_phase_transitions_linear_chain() {
     use TaskPhase::{BottomRound, Done, Idle, Inventorying, Summarizing, Synthesizing};
     // 线性链全通
@@ -502,6 +545,76 @@ fn enumerate_tree_prunes_and_sorts() {
     assert!(!listing.truncated);
 }
 
+// ── ② symlink 防线（2026-12-04 边界批）──────────────────────────────────
+// file_type() 不穿越链接：界外内容不得经枚举面进知识库、清理面不得跟出
+// info_root 实体子树（walk/collect/sweep/zip_walk/prune 五处同款防线，
+// 此处锁枚举入口与最危险的 sweep）。
+
+/// Windows 优先真 symlink_dir（需管理员），失败回落 junction（mklink /J
+/// 免提权；knowledge_redirect_tests 同款降级链）；Unix 直接 symlink。
+fn make_dir_link_local(target: &Path, link: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::symlink_dir;
+        if symlink_dir(target, link).is_ok() {
+            return;
+        }
+        let out = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("spawn cmd mklink");
+        assert!(
+            out.status.success(),
+            "创建目录链接失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[test]
+fn enumerate_tree_skips_symlink_entries() {
+    let dir = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    write_file(dir.path(), "src/lib.rs", "fn main() {}");
+    write_file(outside.path(), "leak.rs", "界外内容");
+    // 目录链接目标在界外：walk 不下钻、链接条目不进清单（防环 + 界外
+    // 内容不入库）。
+    make_dir_link_local(outside.path(), &dir.path().join("link_dir"));
+    // 文件链接 Windows 创建需管理员，只在 Unix 验（防线同 file_type()）。
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        outside.path().join("leak.rs"),
+        dir.path().join("link_file.rs"),
+    )
+    .unwrap();
+    let listing = enumerate_tree(dir.path()).unwrap();
+    assert_eq!(listing.dirs, vec![".".to_string(), "src".to_string()]);
+    assert_eq!(listing.files, vec!["src/lib.rs".to_string()]);
+}
+
+#[test]
+fn sweep_does_not_follow_symlink_dirs() {
+    // sweep 是五处防线里最危险的一处（跟出去会删界外 *.md）：链接目录
+    // 不下钻——界外 *.md 不进清理面，实体孤儿照常清理。
+    let info = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    std::fs::write(info.path().join("orphan.md"), "实体孤儿").unwrap();
+    std::fs::write(outside.path().join("outside.md"), "界外文件").unwrap();
+    make_dir_link_local(outside.path(), &info.path().join("linked"));
+    let selected = BTreeSet::new();
+    let removed = sweep_orphan_companions(info.path(), &selected);
+    assert_eq!(removed, 1, "实体孤儿应被清理");
+    assert!(!info.path().join("orphan.md").exists());
+    assert!(
+        outside.path().join("outside.md").exists(),
+        "界外文件不得被清（链接下钻防线）"
+    );
+}
+
 // ── 引擎流水线 ───────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -635,6 +748,69 @@ async fn content_failure_retries_then_bottom_round_recovers() {
     assert!(
         a_calls >= 4,
         "a.rs 主窗口 3 次耗尽 + 兜底轮 1 次，实际 {a_calls}"
+    );
+}
+
+#[tokio::test]
+async fn synthesis_stall_pauses_then_resume_completes() {
+    // ① 限流死局根修回归锁（2026-12-04 边界批）：LLM 调用重试耗尽 =
+    // Stalled → paused（可续跑），不再落 failed 死局（failed 不可续跑 ×
+    // 仅 done 可增量 × 无在跑任务不可取消——三面撞死只能全量重建，
+    // 2026-12-04 真机实证）。观察面 = meta.pause_reason 持久化。
+    let stub = StubInvoker::auto()
+        // k 取大值：单次 invoke_with_retry 3 attempts 全耗尽即停车。
+        .fail_synthesis_first_k(10)
+        .arc();
+    let rig = rig(stub.clone());
+    write_file(&rig.code_root, "src/a.rs", "a");
+    write_file(&rig.code_root, "src/b.rs", "b");
+    rig.engine.generate(&root_of(&rig), GenMode::Full).unwrap();
+    let meta = wait_status(&rig, "paused", 15_000).await;
+    // 摘要已完成（断点面），综合期停车：phase 留在 synthesizing + 原因在场。
+    assert_eq!(meta.phase, "synthesizing");
+    assert!(
+        !meta.files.done.is_empty(),
+        "摘要断点应在场，实际 done={:?}",
+        meta.files.done
+    );
+    let reason = meta
+        .pause_reason
+        .clone()
+        .expect("stall 停车须带 pause_reason");
+    assert!(reason.contains("stub"), "原因应含 stub 注入文案: {reason}");
+    // 上游恢复 → resume 正门从断点收口，pause_reason 清空。
+    stub.inner.lock().unwrap().fail_synthesis_first_k = 0;
+    rig.engine.resume(&root_of(&rig)).unwrap();
+    let meta = wait_status(&rig, "done", 20_000).await;
+    assert_eq!(meta.phase, TaskPhase::Done.as_str());
+    assert!(meta.pause_reason.is_none(), "done 后停车原因须清空");
+}
+
+#[tokio::test]
+async fn inventory_stall_resume_reruns_inventory() {
+    // 盘点期 stall 停车 → resume 必须**重跑盘点**（相位映射回归锁——旧
+    // 映射把 Inventorying 压成 Summarizing，会带空/旧清单跳过盘点裁决
+    // 直接摘要；既有 Absent→Pause 盘点期停车同样踩此洞）。stub 盘点从
+    // 投影 `D ` 行自动生成：重跑成功后清单必须在场。
+    let stub = StubInvoker::auto().fail_inventory_first_k(10).arc();
+    let rig = rig(stub.clone());
+    write_file(&rig.code_root, "src/a.rs", "a");
+    write_file(&rig.code_root, "src/b.rs", "b");
+    rig.engine.generate(&root_of(&rig), GenMode::Full).unwrap();
+    let meta = wait_status(&rig, "paused", 15_000).await;
+    assert_eq!(meta.phase, "inventorying");
+    assert!(
+        meta.inventory.dirs.is_empty(),
+        "盘点未完成，清单应为空：{:?}",
+        meta.inventory.dirs
+    );
+    // 上游恢复 → resume 重入 Inventorying。
+    stub.inner.lock().unwrap().fail_inventory_first_k = 0;
+    rig.engine.resume(&root_of(&rig)).unwrap();
+    let meta = wait_status(&rig, "done", 20_000).await;
+    assert!(
+        !meta.inventory.dirs.is_empty(),
+        "resume 必须重跑盘点（旧映射会带空清单跳进摘要）"
     );
 }
 
@@ -1127,7 +1303,9 @@ async fn incremental_parks_then_resume_completes() {
     assert!(meta.incremental.is_none(), "done 收口置 None");
     assert_eq!(meta.files.done.len(), 2);
     assert_eq!(meta.history.len(), 2);
-    assert_eq!(meta.history[1].mode, "resume");
+    // 增量经 resume 续跑收口：台账按产出方式记 incremental（回归锁——
+    // 旧形态记 "resume"，增量出身在台账无痕）。
+    assert_eq!(meta.history[1].mode, "incremental");
     assert!(rig.info_root.join("src/a.rs.md").exists());
     assert!(rig.info_root.join("src/b.rs.md").exists());
     assert!(rig.info_root.join("src/TIANGONG.md").exists());
@@ -1173,7 +1351,8 @@ async fn interrupted_incremental_resume_replays_delete_arm() {
     assert_eq!(done, vec!["src/a.rs".to_string()], "删除臂摘出 done");
     assert!(meta.incremental.is_none());
     assert_eq!(meta.version, 2);
-    assert_eq!(meta.history[0].mode, "resume");
+    // 中断增量经 resume 收口：台账记 incremental（产出方式），非 "resume"。
+    assert_eq!(meta.history[0].mode, "incremental");
 }
 
 #[tokio::test]
@@ -1215,6 +1394,52 @@ async fn incremental_merges_surviving_gap_files() {
     );
     assert_eq!(meta.version, 2);
     assert_eq!(meta.history[1].mode, "incremental");
+}
+
+#[tokio::test]
+async fn incremental_pure_gap_topup_without_new_commits() {
+    if skip_no_git() {
+        return;
+    }
+    // 主窗口 + 兜底轮全失败 → done with gap；此后**无新提交**（head ==
+    // base）。P2（2026-12-04 第二轮自查）：LLM 故障造成的 gap 与文件变更
+    // 无关，故障恢复后无新提交也应可增量补跑——旧行为此处「无新提交」
+    // 诚实拒绝，gap 冻结至全量重建（死局）。
+    let stub = StubInvoker::auto()
+        .fail_file_first_k("src/broken.rs", 6)
+        .arc();
+    let rig = git_rig(stub.clone());
+    write_file(&rig.code_root, "src/a.rs", "a");
+    write_file(&rig.code_root, "src/broken.rs", "broken");
+    let base = commit_all(&rig.code_root, "init");
+    rig.engine.generate(&root_of(&rig), GenMode::Full).unwrap();
+    let meta = wait_status(&rig, "done", 20_000).await;
+    assert_eq!(meta.files.gap.len(), 1, "兜底轮耗尽后 gap 诚实保留");
+
+    // 无新提交 + 存量 gap → 纯 gap 补跑放行（窗口仅 gap 文件，锚不动）。
+    let prev = history_len_of(&rig);
+    rig.engine
+        .generate(&root_of(&rig), GenMode::Incremental)
+        .unwrap();
+    let meta = wait_done_after(&rig, prev, 20_000).await;
+    assert!(
+        meta.files.gap.is_empty(),
+        "纯 gap 补跑成功 → gap 清空：{:?}",
+        meta.files.gap
+    );
+    assert_eq!(
+        meta.anchored_commit.as_deref(),
+        Some(base.as_str()),
+        "纯 gap 补跑锚不动（无变更可前移）"
+    );
+    assert_eq!(meta.version, 2);
+
+    // 收口后 gap 已空 → 下一次无新提交增量回归旧语义诚实拒绝。
+    let err = rig
+        .engine
+        .generate(&root_of(&rig), GenMode::Incremental)
+        .unwrap_err();
+    assert!(err.contains("无新提交"), "gap 清空后拒绝应回归: {err}");
 }
 
 #[test]
@@ -1355,6 +1580,301 @@ fn prune_backups_zero_padded_version_ordering() {
     );
 }
 
+#[test]
+fn zip_entry_rel_name_slip_defense() {
+    // P4：slip 防御单点——合法相对路径归一放行，越界形态全拒。
+    assert_eq!(zip_entry_rel_name("src/a.rs"), Some("src/a.rs".to_string()));
+    assert_eq!(
+        zip_entry_rel_name("src\\a.rs"),
+        Some("src/a.rs".to_string())
+    );
+    assert_eq!(zip_entry_rel_name("./a/./b.rs"), Some("a/b.rs".to_string()));
+    assert_eq!(zip_entry_rel_name("a//b"), Some("a/b".to_string()));
+    assert_eq!(zip_entry_rel_name("../evil"), None);
+    assert_eq!(zip_entry_rel_name("a/../b"), None);
+    assert_eq!(zip_entry_rel_name("/abs"), None);
+    // 冒号防线平台感知（C，2026-12-04 第三轮自查）：Windows 恒拒（盘符
+    // /ADS `file:stream`）；Unix 冒号是合法文件名字符——放行（恢复目标
+    // 平台语义，由恢复侧平台决定）。
+    if cfg!(windows) {
+        assert_eq!(zip_entry_rel_name("C:/evil"), None);
+        assert_eq!(zip_entry_rel_name("src/a:b.md"), None);
+    } else {
+        assert_eq!(zip_entry_rel_name("C:/evil"), Some("C:/evil".to_string()));
+        assert_eq!(
+            zip_entry_rel_name("src/a:b.md"),
+            Some("src/a:b.md".to_string())
+        );
+    }
+    assert_eq!(zip_entry_rel_name(""), None);
+    assert_eq!(zip_entry_rel_name("."), None);
+}
+
+#[test]
+fn parse_backup_name_and_archive_validation() {
+    // P4：引擎产物文件名从尾部解析（prefix 内含 `_`）+ 入口闸拒绝形态。
+    let (v, ts) = parse_backup_name("C__code_x_v000003_20261204-153012.123.zip");
+    assert_eq!(v, Some(3));
+    assert_eq!(ts.as_deref(), Some("20261204-153012.123"));
+    assert_eq!(parse_backup_name("random.zip").0, None, "非引擎形态");
+    assert_eq!(parse_backup_name("x_vabc_2026.zip").0, None, "版本非数字");
+    assert_eq!(parse_backup_name("x_v1_2026.zip").0, None, "版本非 6 位");
+    assert!(validate_archive_name("a_b_v000001_2026.zip").is_ok());
+    assert!(validate_archive_name("../evil.zip").is_err());
+    assert!(validate_archive_name("a/b.zip").is_err());
+    assert!(validate_archive_name("a\\b.zip").is_err());
+    assert!(validate_archive_name("noext").is_err());
+    assert!(validate_archive_name("").is_err());
+}
+
+#[tokio::test]
+async fn backup_list_restore_delete_roundtrip() {
+    // P4：备份清单（归属正算 + 版本/时间解析）→ 恢复（旧 meta 回带 +
+    // 当前库自动备份 + 第二代伴生清扫）→ 删除（含非法名/不存在拒绝）。
+    let stub = StubInvoker::auto().arc();
+    let rig = rig(stub.clone());
+    write_file(&rig.code_root, "src/a.rs", "a");
+    rig.engine.generate(&root_of(&rig), GenMode::Full).unwrap();
+    wait_status(&rig, "done", 20_000).await;
+    // 首代空库无备份；改文件后二次 full → v1 备份落库。
+    write_file(&rig.code_root, "src/a.rs", "a2");
+    write_file(&rig.code_root, "src/new.rs", "n");
+    rig.engine.generate(&root_of(&rig), GenMode::Full).unwrap();
+    wait_done_after(&rig, 1, 20_000).await;
+    let list = rig.engine.backups().unwrap();
+    assert_eq!(list.len(), 1, "二次 full 产生一份备份: {list:?}");
+    assert_eq!(
+        list[0].matched_code_root.as_deref(),
+        Some(root_of(&rig).as_str()),
+        "归属正算命中本配对"
+    );
+    assert_eq!(list[0].version, Some(1));
+    assert!(list[0].created_at.is_some());
+    let archive = list[0].archive.clone();
+
+    // 恢复 → 库回第一代（meta version=1、第二代伴生消失）；恢复前当前
+    // 库（第二代）自动备份 → 清单 2 份。
+    rig.engine.backup_restore(&root_of(&rig), &archive).unwrap();
+    let meta = TiangongMeta::load(&rig.info_root).unwrap();
+    assert_eq!(meta.version, 1, "恢复带回旧 meta");
+    assert!(
+        !rig.info_root.join("src/new.rs.md").exists(),
+        "第二代伴生随恢复消失"
+    );
+    let restored = std::fs::read_to_string(rig.info_root.join("src/a.rs.md")).unwrap();
+    assert!(
+        restored.contains("src/a.rs"),
+        "第一代摘要内容回带: {restored}"
+    );
+    let list2 = rig.engine.backups().unwrap();
+    assert_eq!(list2.len(), 2, "恢复前自动备份当前库: {list2:?}");
+
+    // 删除：合法删除一份；不存在/非法名诚实拒绝；跨库恢复拒绝。
+    rig.engine.backup_delete(&list2[0].archive).unwrap();
+    assert_eq!(rig.engine.backups().unwrap().len(), 1);
+    assert!(rig.engine.backup_delete("ghost.zip").is_err());
+    assert!(rig.engine.backup_delete("../evil.zip").is_err());
+    let foreign = "not_this_pair_v000001_20261204-000000.000.zip".to_string();
+    assert!(
+        rig.engine.backup_restore(&root_of(&rig), &foreign).is_err(),
+        "跨库恢复拒绝"
+    );
+    // 孤儿标记（P5）：手放一个异前缀 zip → 清单里 matched=None。
+    let orphan = backup_dir_of(rig._ws.path()).join("orphan_v000001_2026.zip");
+    std::fs::write(&orphan, b"z").unwrap();
+    let list3 = rig.engine.backups().unwrap();
+    let entry = list3
+        .iter()
+        .find(|e| e.archive == "orphan_v000001_2026.zip");
+    assert!(entry.is_some(), "孤儿条目在清单: {list3:?}");
+    assert_eq!(entry.unwrap().matched_code_root, None, "孤儿标记");
+}
+
+#[test]
+fn backup_prefix_collision_isolation() {
+    // A（2026-12-04 第三轮自查）：sanitize 字符串前缀碰撞（`…_work` 是
+    // `…_workflow` 的真前缀）下，裸 starts_with 会清单误归属/跨库恢复
+    // 放行/prune 跨项目误删——严格 `{prefix}_v` 形态判定三处隔离。
+    let ws = TempDir::new().unwrap();
+    let base = TempDir::new().unwrap();
+    let work = base.path().join("work");
+    let workflow = base.path().join("workflow");
+    let kb1 = base.path().join("kb-a");
+    let kb2 = base.path().join("kb-b");
+    for d in [&work, &workflow, &kb1, &kb2] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    write_knowledge_config(
+        ws.path(),
+        &json!({
+            "enabled": true,
+            "pairs": [pair_json(&work, &kb1), pair_json(&workflow, &kb2)],
+            "tiangong": {}
+        }),
+    );
+    let engine = TiangongEngine::new(
+        ws.path().to_path_buf(),
+        StubInvoker::auto().arc(),
+        Arc::new(EstopState::new()),
+        "stub-model".to_string(),
+        None,
+    );
+    let pfx_work = nemesis_utils::sanitize_path_segment(work.to_string_lossy().as_ref());
+    let pfx_flow = nemesis_utils::sanitize_path_segment(workflow.to_string_lossy().as_ref());
+    assert!(
+        pfx_flow.starts_with(pfx_work.as_str()),
+        "碰撞前提成立（{pfx_work} ⊂ {pfx_flow}）"
+    );
+    let dir = backup_dir_of(ws.path());
+    std::fs::create_dir_all(&dir).unwrap();
+    let arch_work = format!("{pfx_work}_v000001_20261204-000000.000.zip");
+    let arch_flow = format!("{pfx_flow}_v000001_20261204-000001.000.zip");
+    std::fs::write(dir.join(&arch_work), b"w").unwrap();
+    std::fs::write(dir.join(&arch_flow), b"f").unwrap();
+
+    // ①清单归属各归各（workflow 备份不误归属 work）。
+    let list = engine.backups().unwrap();
+    let m_work = list.iter().find(|e| e.archive == arch_work).unwrap();
+    let m_flow = list.iter().find(|e| e.archive == arch_flow).unwrap();
+    assert_eq!(
+        m_work.matched_code_root.as_deref(),
+        Some(work.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        m_flow.matched_code_root.as_deref(),
+        Some(workflow.to_string_lossy().as_ref()),
+        "前缀碰撞下 workflow 备份不得误归属 work: {list:?}"
+    );
+
+    // ②跨库恢复拒绝（对 work 配对传 workflow 备份——旧裸前缀闸会放行）。
+    let err = engine
+        .backup_restore(work.to_string_lossy().as_ref(), &arch_flow)
+        .unwrap_err();
+    assert!(err.contains("不属于该配对"), "实际: {err}");
+
+    // ③prune 只删自己的：work 攒满 5 份 → 自己最旧的被删、workflow 原样。
+    for i in 1..=5u64 {
+        let n = format!("{pfx_work}_v{i:06}_202612{i}-000000.000.zip");
+        std::fs::write(dir.join(n), b"w").unwrap();
+    }
+    prune_backups(&dir, &pfx_work, 5);
+    assert!(
+        !dir.join(&arch_work).exists(),
+        "work 自己最旧备份（v1）被 prune"
+    );
+    assert!(
+        dir.join(&arch_flow).exists(),
+        "workflow 备份不得被 work 的 prune 误删"
+    );
+    prune_backups(&dir, &pfx_flow, 5);
+    let remain: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    // workflow prune 后 = work 的 5 份（v1..v5 无损）+ workflow 自己 1 份。
+    assert_eq!(remain.len(), 6, "共 6 份: {remain:?}");
+    assert_eq!(
+        remain.iter().filter(|n| n.contains("_work_")).count(),
+        5,
+        "work 的 5 份全在: {remain:?}"
+    );
+    assert_eq!(
+        remain.iter().filter(|n| n.contains("_workflow_")).count(),
+        1,
+        "workflow 的 1 份还在: {remain:?}"
+    );
+}
+
+#[test]
+fn backup_restore_rejects_parked_and_running_meta() {
+    // B（2026-12-04 第三轮自查）：恢复整库覆盖 meta——停车现场
+    // （paused/budget_parked/interrupted，resume 集恰是这三态）与遗留
+    // running meta 必须拒；done 放行（既有 roundtrip 用例覆盖成功链）。
+    let ws = TempDir::new().unwrap();
+    let code = TempDir::new().unwrap();
+    let info = TempDir::new().unwrap();
+    write_knowledge_config(ws.path(), &default_pair(code.path(), info.path()));
+    let engine = TiangongEngine::new(
+        ws.path().to_path_buf(),
+        StubInvoker::auto().arc(),
+        Arc::new(EstopState::new()),
+        "stub-model".to_string(),
+        None,
+    );
+    let prefix = nemesis_utils::sanitize_path_segment(code.path().to_string_lossy().as_ref());
+    let dir = backup_dir_of(ws.path());
+    std::fs::create_dir_all(&dir).unwrap();
+    let archive = format!("{prefix}_v000001_20261204-000000.000.zip");
+    std::fs::write(dir.join(&archive), b"z").unwrap();
+    for st in ["paused", "budget_parked", "interrupted", "running"] {
+        let mut meta = TiangongMeta::fresh();
+        meta.status = st.to_string();
+        meta.save(info.path()).unwrap();
+        let err = engine
+            .backup_restore(code.path().to_string_lossy().as_ref(), &archive)
+            .unwrap_err();
+        if st == "running" {
+            assert!(err.contains("遗留 running"), "({st}) 实际: {err}");
+        } else {
+            assert!(err.contains("停车任务"), "({st}) 实际: {err}");
+        }
+        assert!(err.contains(st), "错误文案带状态（{st}）: {err}");
+    }
+    // done 态放行（闸只挡未完成态）：真 zip 单条目 → 恢复成功落盘。
+    let mut meta = TiangongMeta::fresh();
+    meta.status = TaskStatus::Done.as_str().to_string();
+    meta.save(info.path()).unwrap();
+    let zf = std::fs::File::create(dir.join(&archive)).unwrap();
+    let mut zw = zip::ZipWriter::new(zf);
+    zw.start_file("note.md", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    use std::io::Write as _;
+    zw.write_all(b"restored").unwrap();
+    zw.finish().unwrap();
+    engine
+        .backup_restore(code.path().to_string_lossy().as_ref(), &archive)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(info.path().join("note.md")).unwrap(),
+        "restored",
+        "done 态闸放行、恢复落盘"
+    );
+}
+
+#[test]
+fn resolve_pair_rejects_workspace_overlap() {
+    // P3（2026-12-04 第二轮自查）：项目目录落在工作区内 → 拒（生成会把
+    // 工作区扫描进库）；info_root ⊆ workspace 是合法形态（隔离部署惯例）。
+    let stub = StubInvoker::auto().arc();
+    let ws = TempDir::new().unwrap();
+    let info = TempDir::new().unwrap();
+    let code_inside = ws.path().join("proj");
+    std::fs::create_dir_all(&code_inside).unwrap();
+    write_knowledge_config(ws.path(), &default_pair(&code_inside, info.path()));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let engine = Arc::new(TiangongEngine::new(
+        ws.path().to_path_buf(),
+        stub,
+        Arc::new(EstopState::new()),
+        "stub-model".to_string(),
+        Some(tx),
+    ));
+    let err = engine
+        .resolve_pair(&code_inside.to_string_lossy())
+        .unwrap_err();
+    assert!(err.contains("工作区重叠"), "拒绝应说明工作区重叠: {err}");
+    // info_root ⊆ workspace 合法（code 仍在工作区外）。
+    let code2 = TempDir::new().unwrap();
+    let info_inside = ws.path().join("kb");
+    std::fs::create_dir_all(&info_inside).unwrap();
+    write_knowledge_config(ws.path(), &default_pair(code2.path(), &info_inside));
+    assert!(
+        engine.resolve_pair(&code2.path().to_string_lossy()).is_ok(),
+        "info_root ⊆ workspace 不应被拒"
+    );
+}
+
 #[tokio::test]
 async fn estop_release_auto_resumes() {
     let stub = StubInvoker::auto().arc();
@@ -1371,7 +1891,9 @@ async fn estop_release_auto_resumes() {
     rig.engine.estop.release();
     let meta = wait_status(&rig, "done", 20_000).await;
     assert_eq!(meta.version, 1);
-    assert_eq!(meta.history[0].mode, "resume");
+    // 全量被 estop 停车后自动续跑收口：台账记 full（产出方式；resume
+    // 只是执行细节，不进台账）。
+    assert_eq!(meta.history[0].mode, "full");
 }
 
 // ── 盘点分片（B4 真仓库试点规模根修）─────────────────────────────────────

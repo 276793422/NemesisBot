@@ -67,6 +67,19 @@ function addPair() {
 }
 
 function removePair(i: number) {
+  // 实配对删除 → confirm 提示孤儿备份出口（P5：配对删除不动历史备份，
+  // 备份归属匹配失效成孤儿——清理出口在天工页「生成任务」TAB 备份区）。
+  const p = pairs.value[i]
+  if (p?.code_root && p?.info_root) {
+    if (
+      !window.confirm(
+        '删除该配对后，此项目的历史知识库备份将成为孤儿（配对已删，无法恢复，可在天工页「生成任务」TAB 的历史备份区删除）。\n' +
+          '确定移除该配对吗？（仍需点「保存」生效）',
+      )
+    ) {
+      return
+    }
+  }
   pairs.value.splice(i, 1)
 }
 

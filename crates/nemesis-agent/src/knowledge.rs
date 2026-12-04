@@ -358,23 +358,26 @@ pub fn redirect_instruction_path(
 ///
 /// 语义：`dir` 落某 pair code_root 子树（[`path_strip_prefix_ci`] 同款
 /// 平台语义判定）时，扫描镜像同 rel 目录，剔除 `physical_names`（物理
-/// 列表已有名）后返回需补进的 `(name, is_dir, size)`，按名排序、跨
-/// pair 去重（多 pair 挂同一镜像目录时只列一次）。**不打来源标记**——
-/// 「以知识库为主」下读写都通镜像，视图统一是既定语义，区分反而诱发
-/// 「把本地删掉」类误操作。镜像目录缺席（Err）安静跳过——纯镜像目录
-/// 形态（天工分层综合建的文档目录）由调用方在物理目录缺席分支调用
-/// 本函数兜住（空 = 原报错路径）。`enabled=false` 恒空（fail-closed 与
-/// 功能不存在逐字节一致）。
+/// 列表已有名）后返回需补进的条目，按名排序、跨 pair 去重（多 pair 挂
+/// 同一镜像目录时只列一次）。**不打来源标记**——「以知识库为主」下读写
+/// 都通镜像，视图统一是既定语义，区分反而诱发「把本地删掉」类误操作。
+/// 镜像目录缺席（Err）安静跳过——纯镜像目录形态（天工分层综合建的文档
+/// 目录）由调用方在物理目录缺席分支调用本函数兜住（空 = 原报错路径）。
+/// 返回 (名字, kind, size)；kind ∈ "dir"/"file"/"link"——链接条目标
+/// "link" 且不透 size（F3 防线，2026-12-04 边界批：`e.metadata()` 会
+/// 跟随链接把界外目标的 type/size 透进清单——与 fs.rs 物理清单 `[link]`
+/// 同语义，枚举面不得双标，BUG-20261204-028 同族）。`enabled=false` 恒空
+/// （fail-closed 与功能不存在逐字节一致）。
 pub fn mirror_dir_missing_entries(
     dir: &Path,
     physical_names: &std::collections::HashSet<String>,
     cfg: &KnowledgeConfig,
-) -> Vec<(String, bool, u64)> {
+) -> Vec<(String, &'static str, u64)> {
     if !cfg.enabled {
         return Vec::new();
     }
     let dir = normalize_lexical(dir.to_path_buf());
-    let mut out: Vec<(String, bool, u64)> = Vec::new();
+    let mut out: Vec<(String, &'static str, u64)> = Vec::new();
     for pair in &cfg.pairs {
         let code = Path::new(&pair.code_root);
         let Some(rel) = path_strip_prefix_ci(code, &dir) else {
@@ -384,15 +387,19 @@ pub fn mirror_dir_missing_entries(
         let Ok(rd) = std::fs::read_dir(&mirror_dir) else {
             continue;
         };
-        let mut pair_entries: Vec<(String, bool, u64)> = rd
+        let mut pair_entries: Vec<(String, &'static str, u64)> = rd
             .filter_map(|e| e.ok())
             .map(|e| {
-                let md = e.metadata().ok();
-                (
-                    e.file_name().to_string_lossy().to_string(),
-                    md.as_ref().map(|m| m.is_dir()).unwrap_or(false),
-                    md.map(|m| m.len()).unwrap_or(0),
-                )
+                let name = e.file_name().to_string_lossy().to_string();
+                match e.file_type() {
+                    Ok(ft) if ft.is_symlink() => (name, "link", 0),
+                    Ok(ft) => {
+                        let kind = if ft.is_dir() { "dir" } else { "file" };
+                        let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                        (name, kind, size)
+                    }
+                    Err(_) => (name, "file", 0),
+                }
             })
             .collect();
         // 排序保证跨 pair 多命中时输出确定（去重保首者）。

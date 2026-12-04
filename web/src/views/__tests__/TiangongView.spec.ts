@@ -13,6 +13,10 @@
 // - TAB2 status 信封（meta + is_running）渲染 + 缺口清单 + 历史；
 //   选择卡双行展示项目代码根 + 知识库目录，【打开项目】【打开天工库】
 //   两钮经 tiangong.open_dir（载荷 {code_root, target} 透传；无配对禁用）。
+// - TAB2 历史备份（2026-12-04 第二轮自查 P4/P5）：tiangong.backups 清单
+//   渲染（版本/时间/大小/归属）+ 孤儿徽标（matched=null）+ 孤儿恢复禁用；
+//   恢复/删除 confirm 打关 + 载荷透传（{code_root, archive} / {archive}）；
+//   SSE task_started → 备份清单重拉（引擎备份先于事件落盘）。
 // - 配对编辑面在 TAB3（配对），聊天资源窗继续用 KnowledgeSettingsModal。
 // 后端行为由 nemesis-web handlers/tiangong/tests.rs + nemesisbot
 // tiangong_engine 测试钉住。
@@ -297,6 +301,33 @@ describe('TiangongView · TAB2 生成任务', () => {
     w.unmount()
   })
 
+  it('stall 停车：pause_reason 注记可见；无原因（done 态）不渲染', async () => {
+    // ① 限流死局根修观察面（2026-12-04 边界批）：paused + pause_reason
+    // 在场（status 投影整体序列化自动透出），指引点「继续」续跑。
+    const w0 = await mountTask()
+    expect(w0.find('[data-testid="task-pause-reason"]').exists()).toBe(false)
+    w0.unmount()
+    requestMock.mockImplementation(async (_m: string, cmd: string) => {
+      if (cmd === 'list') return { pairs: [pair()] }
+      if (cmd === 'status')
+        return statusEnvelope({
+          meta: {
+            ...statusEnvelope().meta,
+            status: 'paused',
+            phase: 'synthesizing',
+            pause_reason: 'LLM 调用重试耗尽（限流/上游故障），可续跑',
+          },
+        })
+      return {}
+    })
+    const w = await mountTask()
+    const note = w.find('[data-testid="task-pause-reason"]')
+    expect(note.exists()).toBe(true)
+    expect(note.text()).toContain('LLM 调用重试耗尽')
+    expect(note.text()).toContain('继续')
+    w.unmount()
+  })
+
   it('选择卡：知识库路径展示 + 打开项目/天工库两钮（open_dir 载荷透传）', async () => {
     const w = await mountTask()
     // 知识库目录路径随选中配对展示（此前只有项目路径——2026-12-04 用户拍板补）。
@@ -385,6 +416,159 @@ describe('TiangongView · TAB2 生成任务', () => {
   })
 })
 
+describe('TiangongView · TAB2 历史备份（P4/P5 第二轮自查）', () => {
+  function backupRows() {
+    return [
+      {
+        archive: 'C__proj-a_v000001_20261204-153012.123.zip',
+        matched_code_root: 'C:\\proj-a',
+        version: 1,
+        created_at: '20261204-153012.123',
+        size_bytes: 2048,
+      },
+      {
+        archive: 'orphan_v000001_2026.zip',
+        matched_code_root: null,
+        version: null,
+        created_at: null,
+        size_bytes: 8,
+      },
+    ]
+  }
+
+  async function mountWithBackups(confirmRetVal = false) {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(confirmRetVal)
+    requestMock.mockImplementation(async (_m: string, cmd: string) => {
+      if (cmd === 'list') return { pairs: [pair()] }
+      if (cmd === 'get') return { scope: 'main', config_path: 'x', config: { enabled: false, pairs: [] } }
+      if (cmd === 'status') return statusEnvelope()
+      if (cmd === 'backups') return { backups: backupRows() }
+      return {}
+    })
+    const w = await mountView()
+    await w.find('[data-testid="tiangong-tab-task"]').trigger('click')
+    await flushPromises()
+    return { w, confirmSpy }
+  }
+
+  it('备份表渲染：版本/大小/归属 + 孤儿徽标 + 孤儿恢复禁用', async () => {
+    const { w, confirmSpy } = await mountWithBackups()
+    expect(w.find('[data-testid="task-backups-card"]').exists()).toBe(true)
+    const rows = w.findAll('[data-testid^="backup-row-"]')
+    expect(rows).toHaveLength(2)
+    // 实配对行：版本 + 归属（取尾段名）。
+    expect(rows[0].text()).toContain('v1')
+    expect(rows[0].text()).toContain('proj-a')
+    expect(rows[0].text()).not.toContain('旧库目录')
+    expect(rows[0].find('button').attributes('disabled')).toBeUndefined()
+    // 孤儿行：徽标 + 恢复禁用 + title 说明；删除钮仍可用。
+    expect(rows[1].find('[data-testid="backup-orphan"]').exists()).toBe(true)
+    expect(rows[1].text()).toContain('旧库目录')
+    const orphanBtns = rows[1].findAll('button')
+    expect(orphanBtns[0].attributes('disabled')).toBeDefined()
+    expect(orphanBtns[0].attributes('title')).toContain('配对已不存在')
+    expect(orphanBtns[1].attributes('disabled')).toBeUndefined()
+    w.unmount()
+    confirmSpy.mockRestore()
+  })
+
+  it('备份空态与错误态（诚实降级）', async () => {
+    // 空清单 → 空态指引（首次全量重建时自动创建）。
+    requestMock.mockImplementation(async (_m: string, cmd: string) => {
+      if (cmd === 'list') return { pairs: [pair()] }
+      if (cmd === 'get') return { scope: 'main', config_path: 'x', config: { enabled: false, pairs: [] } }
+      if (cmd === 'status') return statusEnvelope()
+      return {}
+    })
+    const w = await mountView()
+    await w.find('[data-testid="tiangong-tab-task"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="task-backups-empty"]').exists()).toBe(true)
+    w.unmount()
+    // 清单失败 → 错误文案落 backupsError（不弹 toast 噪音）。
+    requestMock.mockImplementation(async (_m: string, cmd: string) => {
+      if (cmd === 'list') return { pairs: [pair()] }
+      if (cmd === 'get') return { scope: 'main', config_path: 'x', config: { enabled: false, pairs: [] } }
+      if (cmd === 'status') return statusEnvelope()
+      if (cmd === 'backups') throw new Error('引擎未装配')
+      return {}
+    })
+    const w2 = await mountView()
+    await w2.find('[data-testid="tiangong-tab-task"]').trigger('click')
+    await flushPromises()
+    expect(w2.find('[data-testid="task-backups-error"]').exists()).toBe(true)
+    expect(w2.find('[data-testid="task-backups-error"]').text()).toContain('引擎未装配')
+    w2.unmount()
+  })
+
+  it('恢复 confirm 打关：拒绝不发 / 接受透传 {code_root, archive}', async () => {
+    const { w, confirmSpy } = await mountWithBackups(false)
+    const rows = w.findAll('[data-testid^="backup-row-"]')
+    const restoreBtn = rows[0].findAll('button')[0]
+    // 拒绝 → 不发。
+    await restoreBtn.trigger('click')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(confirmSpy.mock.calls[0]?.[0]).toContain('覆盖知识库目录')
+    expect(confirmSpy.mock.calls[0]?.[0]).toContain('自动 zip 备份')
+    expect(requestMock.mock.calls.some(([m, c]: any[]) => m === 'tiangong' && c === 'backup_restore')).toBe(false)
+    // 接受 → 载荷透传。
+    confirmSpy.mockReturnValue(true)
+    await restoreBtn.trigger('click')
+    await flushPromises()
+    const call = requestMock.mock.calls.find(([m, c]: any[]) => m === 'tiangong' && c === 'backup_restore')
+    expect(call?.[2]).toEqual({ code_root: 'C:\\proj-a', archive: 'C__proj-a_v000001_20261204-153012.123.zip' })
+    // 孤儿恢复：disabled 挡住（点击不发请求、confirm 不弹）。
+    confirmSpy.mockClear()
+    const orphanRestore = w.findAll('[data-testid^="backup-row-"]')[1].findAll('button')[0]
+    await orphanRestore.trigger('click')
+    await flushPromises()
+    expect(confirmSpy).not.toHaveBeenCalled()
+    expect(requestMock.mock.calls.filter(([m, c]: any[]) => m === 'tiangong' && c === 'backup_restore')).toHaveLength(1)
+    w.unmount()
+    confirmSpy.mockRestore()
+  })
+
+  it('删除 confirm 打关：拒绝不发 / 接受透传 {archive}（孤儿可删）', async () => {
+    const { w, confirmSpy } = await mountWithBackups(false)
+    const rows = w.findAll('[data-testid^="backup-row-"]')
+    // 孤儿删除：confirm 拒绝 → 不发。
+    const orphanDelete = rows[1].findAll('button')[1]
+    await orphanDelete.trigger('click')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(confirmSpy.mock.calls[0]?.[0]).toContain('orphan_v000001_2026.zip')
+    expect(requestMock.mock.calls.some(([m, c]: any[]) => m === 'tiangong' && c === 'backup_delete')).toBe(false)
+    // 接受 → {archive} 透传。
+    confirmSpy.mockReturnValue(true)
+    await orphanDelete.trigger('click')
+    await flushPromises()
+    const call = requestMock.mock.calls.find(([m, c]: any[]) => m === 'tiangong' && c === 'backup_delete')
+    expect(call?.[2]).toEqual({ archive: 'orphan_v000001_2026.zip' })
+    w.unmount()
+    confirmSpy.mockRestore()
+  })
+
+  it('SSE task_started → 备份清单重拉（引擎备份先于事件落盘）', async () => {
+    const { w, confirmSpy } = await mountWithBackups()
+    const before = requestMock.mock.calls.filter(([m, c]: any[]) => m === 'tiangong' && c === 'backups').length
+    expect(before).toBeGreaterThanOrEqual(1)
+    const handler = sseHandlers['tiangong_event'][sseHandlers['tiangong_event'].length - 1]
+    handler({ kind: 'task_started', code_root: 'C:\\proj-a', mode: 'full' })
+    await flushPromises()
+    const after = requestMock.mock.calls.filter(([m, c]: any[]) => m === 'tiangong' && c === 'backups').length
+    expect(after).toBeGreaterThan(before)
+    // 非 task_started 事件不陪跑备份扫描（file_done 高频不刷备份）。
+    const mid = after
+    handler({ kind: 'file_done', code_root: 'C:\\proj-a', path: 'a.md' })
+    await flushPromises()
+    const end = requestMock.mock.calls.filter(([m, c]: any[]) => m === 'tiangong' && c === 'backups').length
+    expect(end).toBe(mid)
+    w.unmount()
+    confirmSpy.mockRestore()
+  })
+})
+
 describe('TiangongView · TAB3 配对（knowledge.get/set 一等编辑面）', () => {
   it('配对 TAB：编辑器水合（开关 + 配对行字段）', async () => {
     const w = await mountView()
@@ -442,10 +626,30 @@ describe('TiangongView · TAB3 配对（knowledge.get/set 一等编辑面）', (
     expect(w.find('[data-testid="kbtab-error"]').exists()).toBe(true)
     expect(w.find('[data-testid="kbtab-error"]').text()).toContain('绝对路径')
     expect(requestMock.mock.calls.some(([m, c]: any[]) => m === 'knowledge' && c === 'set')).toBe(false)
-    // 删除行恢复。
+    // 删除行：非空行（填过内容的编辑行也算实配对）→ confirm 打关。
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    await w.find('[data-testid="kbtab-remove-1"]').trigger('click')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(w.findAll('[data-testid="kbtab-pair"]').length).toBe(2)
+    // 接受 → 行移除。
+    confirmSpy.mockReturnValue(true)
     await w.find('[data-testid="kbtab-remove-1"]').trigger('click')
     await flushPromises()
     expect(w.findAll('[data-testid="kbtab-pair"]').length).toBe(1)
+    // 实配对删除同样打关（P5 孤儿备份出口提示）：拒绝 → 行保留。
+    confirmSpy.mockReturnValue(false)
+    await w.find('[data-testid="kbtab-remove-0"]').trigger('click')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalledTimes(3)
+    expect(confirmSpy.mock.calls[2]?.[0]).toContain('孤儿')
+    expect(w.findAll('[data-testid="kbtab-pair"]').length).toBe(1)
+    // 接受 → 行移除。
+    confirmSpy.mockReturnValue(true)
+    await w.find('[data-testid="kbtab-remove-0"]').trigger('click')
+    await flushPromises()
+    expect(w.findAll('[data-testid="kbtab-pair"]').length).toBe(0)
+    confirmSpy.mockRestore()
     w.unmount()
   })
 

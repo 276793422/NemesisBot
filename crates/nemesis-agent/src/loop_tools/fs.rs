@@ -653,9 +653,15 @@ impl Tool for ListDirectoryTool {
             if !mirror.is_empty() {
                 let listing: Vec<String> = mirror
                     .into_iter()
-                    .map(|(name, is_dir, size)| {
-                        let type_tag = if is_dir { "dir" } else { "file" };
-                        format!("{} [{}] ({} bytes)", name, type_tag, size)
+                    .map(|(name, kind, size)| {
+                        // kind 由 mirror 面给出（链接不透目标元数据）；
+                        // link 无 size 段——与物理清单 [link] 行逐字节同形。
+                        let size_part = if kind == "link" {
+                            String::new()
+                        } else {
+                            format!(" ({} bytes)", size)
+                        };
+                        format!("{} [{}]{}", name, kind, size_part)
                     })
                     .collect();
                 return Ok(listing.join("\n"));
@@ -705,12 +711,17 @@ impl Tool for ListDirectoryTool {
         }
         // 知识库合并视图（2026-12-04 A）：镜像同 rel 目录条目中本地缺席
         // 的名字补进（物理目录存在时的合并臂；纯镜像目录见上方早退分支）。
+        // kind 直用镜像面结果（链接标 [link] 无 size——与上方物理行同形）。
         if let Some(k) = &self.knowledge {
-            for (name, is_dir, size) in
+            for (name, kind, size) in
                 crate::knowledge::mirror_dir_missing_entries(&path, &physical_names, &k.get())
             {
-                let type_tag = if is_dir { "dir" } else { "file" };
-                listing.push(format!("{} [{}] ({} bytes)", name, type_tag, size));
+                let size_part = if kind == "link" {
+                    String::new()
+                } else {
+                    format!(" ({} bytes)", size)
+                };
+                listing.push(format!("{} [{}]{}", name, kind, size_part));
             }
         }
 

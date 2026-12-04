@@ -10,7 +10,9 @@
 //   白名单缺席 = 页面永不更新的第四例坑，勿删）。选择卡双行展示项目
 //   代码根 + 知识库目录，附【打开项目】【打开天工库】两钮（2026-12-04
 //   用户拍板）——tiangong.open_dir 后端放行集合收在已知配对根，不 spawn
-//   explorer 对任意路径。
+//   explorer 对任意路径。历史备份区（2026-12-04 第二轮自查 P4/P5）：
+//   tiangong.backups 清单 + 恢复（confirm + 孤儿禁用）/删除（confirm）；
+//   孤儿 = 配对已删/已改的历史备份（matched_code_root null）。
 // 【配对】= knowledge.get/set 一等编辑面（2026-12-04 用户拍板从弹窗
 //   升级为 TAB——配对管理是主用面不该藏在弹窗里）。编辑逻辑与聊天
 //   资源窗的 KnowledgeSettingsModal 同源（knowledgeConfig.ts 共享模块，
@@ -90,6 +92,19 @@ function kbAddPair(): void {
   kbPairs.value.push({ code_root: '', info_root: '', tiangong_load: 'pointer' })
 }
 function kbRemovePair(i: number): void {
+  // 实配对删除 → confirm 提示孤儿备份出口（P5：配对删除不动历史备份，
+  // 备份归属匹配失效成孤儿——清理出口在「生成任务」TAB 备份区）。
+  const p = kbPairs.value[i]
+  if (p?.code_root && p?.info_root) {
+    if (
+      !window.confirm(
+        '删除该配对后，此项目的历史知识库备份将成为孤儿（配对已删，无法恢复，可在「生成任务」TAB 的历史备份区删除）。\n' +
+          '确定移除该配对吗？（仍需点「保存」生效）',
+      )
+    ) {
+      return
+    }
+  }
   kbPairs.value.splice(i, 1)
 }
 
@@ -142,6 +157,8 @@ interface TiangongMeta {
   anchored_dirty: boolean
   files: { done: string[]; gap: GapEntry[]; synth_done: string[] }
   history: HistoryEntry[]
+  /** 可续跑停车原因（stall：LLM 调用重试耗尽——限流/上游故障）；停着时有值。 */
+  pause_reason?: string | null
 }
 const taskRoot = ref('')
 const meta = ref<TiangongMeta | null>(null)
@@ -159,6 +176,92 @@ const taskPair = computed(() => pairs.value.find(p => p.code_root === taskRoot.v
 
 /** 可续跑状态词表（TaskStatus::resumable 前端镜像）。 */
 const RESUMABLE = ['budget_parked', 'paused', 'interrupted']
+
+// ── TAB2 历史备份（P4/P5 2026-12-04 第二轮自查）─────────────────────────
+
+/** 备份清单行（engine BackupEntry 前端镜像；matched_code_root null = 孤儿）。 */
+interface BackupEntry {
+  archive: string
+  matched_code_root: string | null
+  version: number | null
+  created_at: string | null
+  size_bytes: number | null
+}
+const backups = ref<BackupEntry[]>([])
+const backupsError = ref('')
+const backupBusy = ref(false)
+
+async function loadBackups(): Promise<void> {
+  try {
+    const data = await request('tiangong', 'backups')
+    backups.value = (data?.backups ?? []) as BackupEntry[]
+    backupsError.value = ''
+  } catch (e: unknown) {
+    backupsError.value = typeof e === 'string' ? e : (e as Error)?.message || '备份清单加载失败'
+  }
+}
+
+function fmtSize(bytes: number | null): string {
+  if (bytes == null) return '—'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+/** 备份时间戳 = 文件名内嵌 ts（引擎本地时间 `%Y%m%d-%H%MSS.3f`），
+ * Date() 解析不了该形态 → 定向拆解；解析失败原样展示（诚实不猜）。 */
+function fmtBackupTime(s: string | null): string {
+  if (!s) return '—'
+  const m = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/.exec(s)
+  if (!m) return s
+  const d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6])
+  return Number.isNaN(d.getTime()) ? s : d.toLocaleString()
+}
+
+/** 孤儿备份 = 生成它的配对已删/已改（prefix 归属匹配不中）——历史备份
+ * 仍可删除，无法恢复（恢复需要已知配对承载，防误植 zip 挂到错库上）。 */
+function isOrphan(b: BackupEntry): boolean {
+  return !b.matched_code_root
+}
+
+async function doBackupRestore(b: BackupEntry): Promise<void> {
+  if (backupBusy.value || isOrphan(b)) return
+  const infoRoot =
+    pairs.value.find(p => p.code_root === b.matched_code_root)?.info_root ?? b.matched_code_root
+  if (
+    !window.confirm(
+      `恢复将用备份「${b.archive}」整体覆盖知识库目录：\n${infoRoot}\n` +
+        '恢复前当前库会先自动 zip 备份一份（防手误）。\n确定恢复吗？',
+    )
+  ) {
+    return
+  }
+  backupBusy.value = true
+  try {
+    await request('tiangong', 'backup_restore', { code_root: b.matched_code_root, archive: b.archive })
+    toast.success(`已恢复备份（v${b.version ?? '?'} → ${infoRoot}）`)
+    await Promise.all([loadBackups(), refreshTask()])
+  } catch (e: unknown) {
+    toast.error(typeof e === 'string' ? e : (e as Error)?.message || '恢复失败')
+  } finally {
+    backupBusy.value = false
+  }
+}
+
+async function doBackupDelete(b: BackupEntry): Promise<void> {
+  if (backupBusy.value) return
+  if (!window.confirm(`确定删除备份「${b.archive}」吗？删除后不可恢复。`)) return
+  backupBusy.value = true
+  try {
+    await request('tiangong', 'backup_delete', { archive: b.archive })
+    toast.success('备份已删除')
+    await loadBackups()
+  } catch (e: unknown) {
+    toast.error(typeof e === 'string' ? e : (e as Error)?.message || '删除失败')
+  } finally {
+    backupBusy.value = false
+  }
+}
 
 // ── 文案映射 ─────────────────────────────────────────────────────────────
 
@@ -257,7 +360,7 @@ async function loadStatus(): Promise<void> {
 
 async function load(): Promise<void> {
   loading.value = true
-  await Promise.all([loadList(), loadKb()])
+  await Promise.all([loadList(), loadKb(), loadBackups()])
   // 自动选中：既有选择保留；否则选生成中的，再否则第一个。
   if (!taskRoot.value) {
     const running = pairs.value.find(p => p.is_running)
@@ -376,6 +479,9 @@ function onTiangongEvent(data: any): void {
   }
   feed.value.unshift({ at: Date.now(), kind, text })
   if (feed.value.length > 30) feed.value.length = 30
+  // 任务发车时新备份已落盘（引擎 zip 备份先于 TaskStarted emit）→ 备份
+  // 清单跟随刷新；其余事件只刷任务态（file_done 高频，不陪跑备份扫描）。
+  if (kind === 'task_started') void loadBackups()
   // 事件即信号：列表与任务态轻刷新（动作按钮/进度跟随）。
   void refreshTask()
 }
@@ -567,6 +673,7 @@ watch(taskRoot, () => {
                     <span>模型：{{ meta.model || '—' }}</span>
                     <span>生成于：{{ fmtTime(meta.generated_at) }}</span>
                     <span v-if="meta.anchored_commit">锚点：<code>{{ meta.anchored_commit.slice(0, 10) }}</code><span v-if="meta.anchored_dirty" class="anchor-dirty" data-testid="task-anchor-dirty">（锚定时有未提交改动，不进增量）</span></span>
+                    <span v-if="meta.pause_reason" class="pause-reason" data-testid="task-pause-reason">停车原因：<strong>{{ meta.pause_reason }}</strong>（点「继续」可续跑）</span>
                   </div>
 
                   <div v-if="meta.files.gap.length" class="gap-block">
@@ -617,6 +724,50 @@ watch(taskRoot, () => {
                     >增量更新</button>
                   </div>
                 </template>
+              </div>
+            </div>
+
+            <div class="card" style="margin-bottom: var(--space-4);" data-testid="task-backups-card">
+              <div class="card-header">
+                <strong>历史备份</strong>
+                <span class="chip st-muted">全量重建 / 恢复前自动 zip 备份（保留最近 5 份）</span>
+              </div>
+              <div class="card-body">
+                <p v-if="backupsError" class="empty-state" data-testid="task-backups-error" style="margin: 0;">{{ backupsError }}</p>
+                <p v-else-if="!backups.length" class="empty-state" data-testid="task-backups-empty" style="margin: 0;">
+                  暂无备份——首次全量重建时自动创建（位于工作区 logs/tiangong/backups/）。
+                </p>
+                <table v-else class="history-table" data-testid="task-backups-table">
+                  <thead>
+                    <tr><th>备份文件</th><th>版本</th><th>时间</th><th>大小</th><th>归属</th><th></th></tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="(b, bi) in backups" :key="b.archive" :data-testid="`backup-row-${bi}`">
+                      <td class="bk-name" :title="b.archive"><code>{{ b.archive }}</code></td>
+                      <td>{{ b.version != null ? `v${b.version}` : '—' }}</td>
+                      <td>{{ fmtBackupTime(b.created_at) }}</td>
+                      <td>{{ fmtSize(b.size_bytes) }}</td>
+                      <td>
+                        <span v-if="b.matched_code_root" :title="b.matched_code_root">{{ b.matched_code_root.split(/[\\/]/).pop() }}</span>
+                        <span
+                          v-else
+                          class="chip st-warn"
+                          data-testid="backup-orphan"
+                          title="生成该备份的配对已删除或已改——备份无法恢复，可在此删除"
+                        >旧库目录（配对已删/已改）</span>
+                      </td>
+                      <td class="bk-actions">
+                        <button
+                          class="btn"
+                          :disabled="backupBusy || isOrphan(b)"
+                          :title="isOrphan(b) ? '配对已不存在，无法恢复' : '恢复此备份（覆盖当前知识库目录，当前库先自动备份）'"
+                          @click="doBackupRestore(b)"
+                        >恢复</button>
+                        <button class="btn danger" :disabled="backupBusy" @click="doBackupDelete(b)">删除</button>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
               </div>
             </div>
 
@@ -829,6 +980,9 @@ watch(taskRoot, () => {
 .anchor-dirty {
   color: var(--warning, #f59e0b);
 }
+.pause-reason {
+  color: var(--warning, #f59e0b);
+}
 .pair-actions {
   display: flex;
   gap: 8px;
@@ -906,6 +1060,19 @@ watch(taskRoot, () => {
 .history-table th {
   color: var(--text-muted);
   font-weight: normal;
+}
+/* 备份表：文件名长（sanitize 前缀 + ts），窄列截断悬浮看全名；动作列不换行 */
+.bk-name {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bk-actions {
+  white-space: nowrap;
+}
+.bk-actions .btn {
+  margin-right: 6px;
 }
 .feed-list {
   margin: 0;

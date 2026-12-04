@@ -184,6 +184,52 @@ pub fn validate_knowledge_config(cfg: &KnowledgeConfig) -> Result<(), String> {
             }
         }
     }
+    // code↔info 嵌套拒绝（F4 防线，2026-12-04 边界批）：任一配对的项目
+    // 目录与任一知识库目录（含同配对、含相等）互为前缀 → loud 拒。同配对
+    // 嵌套 = 生成引擎枚举 code_root 时把知识库当代码扫描（库自喂进知识库）
+    // 或伴生写进代码区；跨配对同罪（j 的枚举面吃进 i 的库、agent 写面互
+    // 相穿仓）。逐段前缀比较与上方重叠检查同款（不分隔符半截匹配排除）。
+    for (i, a) in cfg.pairs.iter().enumerate() {
+        for (j, b) in cfg.pairs.iter().enumerate() {
+            let code = std::path::Path::new(&a.code_root);
+            let info = std::path::Path::new(&b.info_root);
+            if path_components_prefix_of(code, info) || path_components_prefix_of(info, code) {
+                let owner = if i == j {
+                    format!("配对 {}", i + 1)
+                } else {
+                    format!("配对 {} 与配对 {}", i + 1, j + 1)
+                };
+                return Err(format!(
+                    "{owner}：项目目录与知识库目录嵌套（{} ↔ {}）：知识库目录必须在项目目录之外——嵌套会让生成引擎把知识库当代码扫描、或把伴生文件写进代码区",
+                    a.code_root, b.info_root
+                ));
+            }
+        }
+    }
+    // info↔info 重叠拒绝（P1 2026-12-04 第二轮自查）：任两配对的知识库
+    // 目录互为前缀（含相等、含跨配对）→ loud 拒。相等 = 两任务写同一
+    // tiangong.meta.json 互踩 + full 孤儿清扫互删对方伴生；嵌套 = 父库
+    // full 清扫下钻子库删其伴生、父库目录综合读进子库 TIANGONG.md（库
+    // 内容互相渗透）。生成入口 resolve_pair 已挡相等（运行面双保险），
+    // 此处补配置面并覆盖嵌套。逐段前缀比较与 code↔info 检查同款。
+    for (i, a) in cfg.pairs.iter().enumerate() {
+        for (j, b) in cfg.pairs.iter().enumerate() {
+            if j <= i {
+                continue;
+            }
+            let ia = std::path::Path::new(&a.info_root);
+            let ib = std::path::Path::new(&b.info_root);
+            if path_components_prefix_of(ia, ib) || path_components_prefix_of(ib, ia) {
+                return Err(format!(
+                    "配对 {} 与配对 {} 的知识库目录重叠（{} ↔ {}）：两套知识库不能共享或嵌套同一目录——meta 互踩、孤儿清扫互删",
+                    i + 1,
+                    j + 1,
+                    a.info_root,
+                    b.info_root
+                ));
+            }
+        }
+    }
     // 天工段数值校验（保存面 loud 拒绝——WSAPI/Dashboard 同漏斗；计划 §六）。
     // max_files_per_run=0 = 不限（合法）；其余零值/超界拒绝。
     if let Some(t) = &cfg.tiangong {
