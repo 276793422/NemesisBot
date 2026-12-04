@@ -1307,12 +1307,17 @@ fn test_mirror_listing_root_and_subdir_entries() {
 
     // 根层：镜像三样（TIANGONG.md 文件 / docs 子目录 / src 子目录）。
     let root = mirror_dir_missing_entries(&code, &names, &cfg);
+    // 目录 size = 文件系统元数据 len（与物理行 `[dir] (N bytes)` 同形，
+    // 枚举面不双标）：NTFS 恒 0、ext4 恒 4096——平台事实。期望值运行时
+    // 取自真目录而非硬编码 0（BUG-20261204-048：硬编码是 Windows 开发机
+    // 假设，Linux CI 必红——coverage 腿实录 left 4096 / right 0）。
+    let dir_len = |p: &Path| std::fs::metadata(p).unwrap().len();
     assert_eq!(
         root,
         vec![
             ("TIANGONG.md".to_string(), "file", 5),
-            ("docs".to_string(), "dir", 0),
-            ("src".to_string(), "dir", 0),
+            ("docs".to_string(), "dir", dir_len(&info.join("docs"))),
+            ("src".to_string(), "dir", dir_len(&info.join("src"))),
         ]
     );
     // 子目录 rel：镜像 src 内条目。
