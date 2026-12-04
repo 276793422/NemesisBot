@@ -1143,6 +1143,82 @@ async fn asm02_cluster_loop_memory_approval_gate_survives_empty_slot_boot_order(
     );
 }
 
+/// BUG-20261204-046 测试基建：tracing fmt 层的缓冲 writer（捕获 WARN 文本）。
+struct SinkWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SinkWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// BUG-20261204-046 回归：memory 功能关闭（memory_manager None，出厂默认）
+/// 时集群 loop 装配**不得**触发「assembly-order bug」WARN——executor 合法
+/// 缺席由调用方守卫（memory_manager.is_some()，与 executor 构造同源）拦下，
+/// WARN 只留给真装配错误（功能开但 stash 缺失）。捕获形态：thread-local
+/// fmt subscriber + 缓冲 writer（build_cluster_agent_loop 同步，WARN 与
+/// 断言同线程）。旧装配（守卫缺失）此处 WARN 进捕获 = 断言红。
+#[tokio::test]
+#[cfg(all(feature = "memory", feature = "security"))]
+async fn asm02b_cluster_loop_memory_off_no_assembly_order_warn() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().to_path_buf();
+    write_mini_model_config(&home);
+
+    let plugin = crate::security_setup::build_security_plugin_with(&home, true)
+        .await
+        .expect("security plugin must build offline");
+
+    let (outbound_tx, _rx) = tokio::sync::mpsc::channel(16);
+    let shared = Arc::new(SharedResources {
+        home: home.clone(),
+        agent_outbound_tx: outbound_tx,
+        cron_service: Arc::new(std::sync::Mutex::new(
+            nemesis_cron::service::CronService::new(""),
+        )),
+        mcp_config_path: home.join("nonexistent-mcp.json"),
+        security_plugin: Some(plugin),
+        // memory_manager 刻意 None = memory 功能关闭（出厂默认合法形态）。
+        memory_manager: None,
+        ..Default::default()
+    });
+    let cluster = Arc::new(nemesis_cluster::cluster::Cluster::new(ClusterConfig {
+        node_id: "asm02b-gate-node".to_string(),
+        bind_address: "127.0.0.1:0".to_string(),
+        peers: Vec::new(),
+        node_name: String::new(),
+    }));
+
+    let warn_buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>> = Default::default();
+    let sink = warn_buf.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || SinkWriter(sink.clone()))
+        .finish();
+    let (agent_loop, _config, _observer) = tracing::subscriber::with_default(subscriber, || {
+        build_cluster_agent_loop(&shared, cluster).expect("cluster factory must succeed")
+    });
+
+    // executor 合法缺席（memory 工具条件注册兜底 = 无审批面缺口）。
+    assert!(
+        agent_loop.memory_executor().is_none(),
+        "memory 功能关闭时 executor 必须缺席（合法形态，非装配错误）"
+    );
+    let guard = warn_buf.lock().unwrap();
+    let captured = String::from_utf8_lossy(&guard);
+    assert!(
+        !captured.contains("assembly-order bug"),
+        "memory 功能关闭的合法缺席不得触发 assembly-order WARN（BUG-20261204-046 \
+         误报：出厂默认每次冷启动都报假装配错误，淹没 BUG-20261130-104 真信号）；\
+         实际捕获：{captured}"
+    );
+}
+
 #[tokio::test]
 async fn asm08_assert_helper_bails_and_names_missing_keys_on_fresh_loop() {
     let loop_ = fresh_unwired_loop();

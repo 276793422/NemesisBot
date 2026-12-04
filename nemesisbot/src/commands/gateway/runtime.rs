@@ -749,8 +749,11 @@ pub(crate) async fn run_runtime(
             // P2: bridge the same approval manager to the agent's memory write/forget
             // gate — agent memory_store/forget now pop up for approval, never
             // bypassed by YOLO/auto. No-op if no memory executor was stashed.
+            // BUG-20261204-046：memory 功能关闭（memory_manager None）时 executor
+            // 合法缺席（出厂默认），守卫拦下调用防「assembly-order bug」WARN 误报；
+            // 守卫信号与 executor 构造同源，功能开但 stash 缺失仍由 WARN 揪出。
             #[cfg(feature = "memory")]
-            {
+            if shared_resources.memory_manager.is_some() {
                 // clone：adapter 的最后消费方在此之后（L9 selfupdate 装配块
                 // 也要一份——memory feature 开/关两种形态下都取 owned）。
                 agent_loop

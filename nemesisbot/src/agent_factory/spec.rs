@@ -831,8 +831,10 @@ pub fn build_agent_loop_from_spec(
     // wired.669，晚约 170ms）——构建期急读必空。故挂槽版闸（from_slot）：
     // approve 时点才解析 manager，调用时槽早已填齐；槽真空（审批装配缺席）
     // = deny fail-closed（闸内 WARN 揪出），绝不静默放行。
+    // BUG-20261204-046：守卫加 memory_manager（与 executor 构造同源）——
+    // memory 功能关闭时 executor 合法缺席，拦下调用防 assembly-order WARN 误报。
     #[cfg(all(feature = "memory", feature = "security"))]
-    if shared.security_plugin.is_some() {
+    if shared.security_plugin.is_some() && shared.memory_manager.is_some() {
         agent_loop.set_memory_approval_gate(Arc::new(
             crate::commands::gateway::GatewayMemoryGate::from_slot(shared.approval_slot.clone()),
         ));
