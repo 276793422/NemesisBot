@@ -200,7 +200,7 @@ pub(crate) fn signer_matches(cert: &Certificate, ps: &envelope::ParsedSignature)
 
 /// 证书集 → 有序链 `[signer, issuing,..., root]`。
 ///
-/// 证书集是 SetOfVec（按编码字节序，**非链序**， 实证），须按 AKI→SKI
+/// 证书集是 SetOfVec（按编码字节序，**非链序**，实证），须按 AKI→SKI
 /// 逐级上溯排序。终止 = 当前证书自签。诚实失败（None → Untrusted）：
 /// AKI 找不到对应 SKI 的父证书（链断）/ 环 / 非自签却无 AKI 可循。
 /// pub(crate)：view 展示排序同源复用（纯结构排序，链断时 view 降级原序展示）。

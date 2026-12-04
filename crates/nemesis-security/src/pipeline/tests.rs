@@ -201,7 +201,7 @@ fn test_credential_in_args_blocked() {
 // string 值——嵌套载荷（multiedit edits[].new_text、headers 对象、数组）
 // 整体跳过；credential 模式集中 ~20 条（EC/DSA/PGP 私钥头、SendGrid、
 // Slack webhook、npm token、裸 Bearer、…）DLP 无对应规则 → 嵌套位置
-// 双层全漏。 注入与 DLP 均递归提取文本， 同样必须递归。
+// 双层全漏。注入与 DLP 均递归提取文本，同样必须递归。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_credential_nested_multiedit_new_text_blocked() {
     let plugin = make_plugin();
@@ -1750,7 +1750,7 @@ async fn test_plugin_execute_layer7_blocks_infected_path() {
 // 红证：multiedit 待写内容内嵌 edits[].new_text（顶层
 // 无 content/data/body/html 键，上方键循环取不到）+ extract_paths 无
 // multiedit 臂——双盲区 = multiedit 写盘内容完全绕过 Layer 7（write_file
-// 拦得住的 multiedit 拦不住； 同族漂移在扫描面复发）。
+// 拦得住的 multiedit 拦不住；同族漂移在扫描面复发）。
 // content-only 引擎隔离内容臂：file 臂恒干净，命中必来自 new_text 扫描。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[cfg(feature = "scanner")]
@@ -1775,10 +1775,10 @@ async fn test_plugin_execute_layer7_blocks_infected_multiedit_content() {
 }
 
 // 红证：edit_file 待写内容是顶层 new_text（edit.rs schema
-// required 键，execute 落 tokio::fs:write）——Layer 7 内容键循环
+// required 键，execute 落 tokio::fs::write）——Layer 7 内容键循环
 // ["content","data","body","html"] 不含 new_text，multiedit 特判只覆盖
 // edits[] 数组 = edit_file 写盘内容完全绕过病毒扫描（write_file/multiedit
-// 拦得住的 edit_file 拦不住； 同族漂移在扫描面复发）。
+// 拦得住的 edit_file 拦不住；同族漂移在扫描面复发）。
 // content-only 引擎隔离内容臂：file 臂恒干净，命中必来自 new_text 扫描。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[cfg(feature = "scanner")]

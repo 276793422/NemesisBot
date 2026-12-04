@@ -485,3 +485,73 @@ fn gap_comment_dedups_by_exact_content() {
     );
     cleanup(&dir);
 }
+
+/// BUG-20261121-009 回归：③④ 读失败必须 fail-closed（宁阻塞不盲收口，
+/// 与②同款公理）。修复前 ③ `get_active_dispatch` Err 被 `.ok().flatten()`
+/// 当「无在途」、④ `list_comments` Err 被 `Err(_) => continue` 当「无未
+/// 决」——三个调用方（cascade / parent_project×2）均直接消费谓词返回
+/// 值，「保守面由调用方兜底」不实，dispatch/comment 表损坏时收口闸
+/// fail-open。注入手段：第二 rusqlite 连接 DROP TABLE（WAL 下 DDL 跨连
+/// 接可见，store 连接后续查询 = no such table Err）。
+#[test]
+fn read_failures_fail_closed_in_finish_predicates() {
+    let (store, dir) = temp_store("cond34-read-fail");
+    let done = make_child(&store, "已完成");
+    set_status(&store, done.id, IssueStatus::Done);
+    // 预置一批未裁决 unknown（正常态下 ④ 该触发）——读失败后不得因
+    // Err 被当「无未决」而放行。
+    add_comment(
+        &store,
+        done.id,
+        Actor::system("board-review"),
+        &unknown_body(&["副作用落点不明"]),
+    );
+    let subtree = refresh(&store, &[done.id]);
+    assert!(
+        evaluate_parent_finish(&store, &subtree)
+            .iter()
+            .any(|g| g.contains("④ "))
+    );
+
+    // 注入读失败：删 comment 表（④ + ②的读源）+ issue_dispatch 表（③的读源）。
+    let db_path = dir.join("board.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch("DROP TABLE comment; DROP TABLE issue_dispatch;")
+        .unwrap();
+    drop(conn);
+
+    let subtree = refresh(&store, &[done.id]);
+    let full = evaluate_parent_finish(&store, &subtree);
+    assert!(
+        full.iter()
+            .any(|g| g.contains("③ 子树存在活跃派发") && g.contains("dispatch 读取失败")),
+        "③ 读失败必须保守按在途阻塞（fail-open = 在途工作被盲收口）: {full:?}"
+    );
+    assert!(
+        full.iter()
+            .any(|g| g.contains("④ 存在未裁决 unknown 清单") && g.contains("评论读取失败")),
+        "④ 读失败必须保守按未决阻塞: {full:?}"
+    );
+    // 入口面同样 fail-closed（③④ 都在入口面）。
+    let entry = evaluate_parent_entry_finish(&store, &subtree);
+    assert!(
+        entry
+            .iter()
+            .any(|g| g.contains("③ ") && g.contains("dispatch 读取失败")),
+        "入口面 ③ 读失败必须阻塞: {entry:?}"
+    );
+    assert!(
+        entry
+            .iter()
+            .any(|g| g.contains("④ ") && g.contains("评论读取失败")),
+        "入口面 ④ 读失败必须阻塞: {entry:?}"
+    );
+    // 同源投影 pending_unknown_batches：读失败单跳过（诚实降级，
+    // 不造假阳性——模块文档承诺，非 fail-open 放行语义）。
+    assert!(
+        pending_unknown_batches(&store, &subtree).is_empty(),
+        "pending_unknown_batches 对读失败单跳过（与谓词保守降级同源）"
+    );
+    drop(store);
+    cleanup(&dir);
+}

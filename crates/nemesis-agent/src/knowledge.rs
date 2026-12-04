@@ -31,6 +31,7 @@ use nemesis_config::knowledge::{
     KnowledgeConfig, KnowledgePair, TIANGONG_LOAD_FULL, path_components_prefix_of,
     path_strip_prefix_ci,
 };
+use nemesis_path::paths::canonicalize_for_compare;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -300,12 +301,26 @@ pub fn redirect_instruction_path(
     // 路径（子树外本来就不该重定向）。合法形态（`..` 折叠后仍落子树内，
     // 如 `code/src/../AGENTS.md`）行为不变。
     let parent = normalize_lexical(parent.to_path_buf());
+    // BUG-20261204-038：parent 与 code_root 匹配双侧同源归一（canonicalize
+    // 真实拼写）——配置字符串 8.3/大小写异形拼写、或围栏 resolved 输出
+    // 回流后臂，任一侧拼写异构都会让组件级前缀匹配 miss。相对 parent
+    // 保持词法形态（canonicalize 会按进程 CWD 解析，重定向无工作区语境，
+    // 相对入参本来就不命中绝对 code_root，行为不变）。
+    let parent = if parent.is_absolute() {
+        canonicalize_for_compare(&parent)
+    } else {
+        parent
+    };
     for pair in &cfg.pairs {
-        let code = Path::new(&pair.code_root);
-        if !path_components_prefix_of(code, &parent) {
+        // BUG-20261204-038：围栏 restrict 下返回 resolved 形态（canonicalize
+        // 真实拼写），后臂 parent 与配置字符串拼写可能不同构（8.3 短名 /
+        // verbatim / 大小写异形）——匹配侧 code_root 统一 canonicalize_for_compare
+        // 归一，前缀比对双臂同源；配置根缺席时回落词法形态（行为同旧）。
+        let code = canonicalize_for_compare(Path::new(&pair.code_root));
+        if !path_components_prefix_of(&code, &parent) {
             continue;
         }
-        let Some(rel) = path_strip_prefix_ci(code, &parent) else {
+        let Some(rel) = path_strip_prefix_ci(&code, &parent) else {
             continue;
         };
         // 镜像路径词法归一（第五轮横扫 2026-11-27 + BUG-20261127-047）：
@@ -347,6 +362,85 @@ pub fn redirect_instruction_path(
         };
     }
     path.to_path_buf()
+}
+
+/// 镜像目录补进条目（list_dir 知识库合并视图，2026-12-04 用户拍板 A）。
+///
+/// **为什么存在**：2026-12-02「以知识库为主」后三件套写恒镜像、本地副本
+/// 遮蔽不碰——LLM 写完用 list_dir 验证时物理列表看不到文件，误判「写丢」
+/// 反复重写，最坏升级 exec 脚本直写本地（绕过重定向 + 冲刷拦截流程）。
+/// 本函数把镜像侧条目并入 list 视图，读写验证链恢复自洽。
+///
+/// 语义：`dir` 落某 pair code_root 子树（[`path_strip_prefix_ci`] 同款
+/// 平台语义判定）时，扫描镜像同 rel 目录，剔除 `physical_names`（物理
+/// 列表已有名）后返回需补进的条目，按名排序、跨 pair 去重（多 pair 挂
+/// 同一镜像目录时只列一次）。**不打来源标记**——「以知识库为主」下读写
+/// 都通镜像，视图统一是既定语义，区分反而诱发「把本地删掉」类误操作。
+/// 镜像目录缺席（Err）安静跳过——纯镜像目录形态（天工分层综合建的文档
+/// 目录）由调用方在物理目录缺席分支调用本函数兜住（空 = 原报错路径）。
+/// 返回 (名字, kind, size)；kind ∈ "dir"/"file"/"link"——链接条目标
+/// "link" 且不透 size（F3 防线，2026-12-04 边界批：`e.metadata()` 会
+/// 跟随链接把界外目标的 type/size 透进清单——与 fs.rs 物理清单 `[link]`
+/// 同语义，枚举面不得双标，BUG-20261204-028 同族）。`enabled=false` 恒空
+/// （fail-closed 与功能不存在逐字节一致）。
+///
+/// BUG-20261204-038 同族（合并复验 2026-12-04）：围栏 restrict 下返回
+/// resolved 形态（canonicalize 真实拼写），配置 code_root 字符串可能拼写
+/// 异构（8.3 短名 / verbatim / 大小写异形）——任一侧异形都会让组件级
+/// 前缀匹配 miss，合并视图静默失效。匹配双侧统一 [`canonicalize_for_compare`]
+/// 归一（与 [`redirect_instruction_path`] 同款）：code_root 缺席（config
+/// 字面路径测试形态）回落最长存在祖先+词法尾巴，双侧同归一仍命中；
+/// dir 相对入参保持词法（canonicalize 按进程 CWD 解析，无工作区语境）。
+pub fn mirror_dir_missing_entries(
+    dir: &Path,
+    physical_names: &std::collections::HashSet<String>,
+    cfg: &KnowledgeConfig,
+) -> Vec<(String, &'static str, u64)> {
+    if !cfg.enabled {
+        return Vec::new();
+    }
+    let dir = normalize_lexical(dir.to_path_buf());
+    let dir = if dir.is_absolute() {
+        canonicalize_for_compare(&dir)
+    } else {
+        dir
+    };
+    let mut out: Vec<(String, &'static str, u64)> = Vec::new();
+    for pair in &cfg.pairs {
+        let code = canonicalize_for_compare(Path::new(&pair.code_root));
+        let Some(rel) = path_strip_prefix_ci(&code, &dir) else {
+            continue;
+        };
+        let mirror_dir = normalize_lexical(Path::new(&pair.info_root).join(rel));
+        let Ok(rd) = std::fs::read_dir(&mirror_dir) else {
+            continue;
+        };
+        let mut pair_entries: Vec<(String, &'static str, u64)> = rd
+            .filter_map(|e| e.ok())
+            .map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                match e.file_type() {
+                    Ok(ft) if ft.is_symlink() => (name, "link", 0),
+                    Ok(ft) => {
+                        let kind = if ft.is_dir() { "dir" } else { "file" };
+                        let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                        (name, kind, size)
+                    }
+                    Err(_) => (name, "file", 0),
+                }
+            })
+            .collect();
+        // 排序保证跨 pair 多命中时输出确定（去重保首者）。
+        pair_entries.sort();
+        for (name, is_dir, size) in pair_entries {
+            if physical_names.contains(&name) || out.iter().any(|(n, _, _)| n == &name) {
+                continue;
+            }
+            out.push((name, is_dir, size));
+        }
+    }
+    out.sort();
+    out
 }
 
 /// 路径词法归一：`.` 组件剔除、`..` 组件就地折叠（纯词法，不解析
@@ -537,6 +631,12 @@ fn local_or_mirror_tiangong(layer: &Path, cfg: &KnowledgeConfig) -> bool {
     cfg.pairs.iter().any(|p| mirror_tiangong_present(layer, p))
 }
 
+/// shell/exec 视图提示句（2026-12-04 C，pointer 与 full 两形态共用）：
+/// 知识库镜像文件对 exec/shell 的物理目录视图不可见（list_dir 合并视图
+/// 只覆盖 list_dir 工具），堵「list 不可见 → exec 脚本直写」旁路——
+/// 模型确认文件是否在请走工具面。
+const SHELL_VIEW_NOTE: &str = "注意：知识库镜像文件对 shell/exec 视图不可见——确认文件是否在，请用 list_dir 或 read_file 工具核对。";
+
 /// pointer 声明（决策 3 文案；括注**如实列举命中层**——根层命中才列
 /// 「根目录」，全部命中都在子层时括注只列子层，单子层命中同样给括注。
 /// 第五轮横扫 2026-11-27 修正：原实现 `multi = len > 1` 且无条件以
@@ -569,15 +669,17 @@ fn render_pointer_decl(hit_names: &[String]) -> String {
     if !root_only {
         s.push_str(&format!("（存在层级：{}）", display.join("、")));
     }
+    s.push_str(SHELL_VIEW_NOTE);
     s
 }
 
 /// full 模式全文 section（带生效路径；`</system-reminder>` 逃逸同注入链）。
 fn render_full_section(path: &Path, content: &str) -> String {
     format!(
-        "# 天工（TIANGONG.md 全文注入，full 模式）\n生效文件：{}\n\n{}",
+        "# 天工（TIANGONG.md 全文注入，full 模式）\n生效文件：{}\n\n{}{}",
         path.display(),
-        nemesis_utils::sanitize::escape_closing_tag(content, "system-reminder")
+        nemesis_utils::sanitize::escape_closing_tag(content, "system-reminder"),
+        SHELL_VIEW_NOTE
     )
 }
 

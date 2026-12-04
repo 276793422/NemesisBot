@@ -392,7 +392,10 @@ impl Channel for WhatsAppChannel {
         // Start the receive loop
         self.spawn_receive_loop();
 
-        info!("[WhatsAppChannel] channel connected");
+        // BUG-20261204-021：receive loop 是 fire-and-forget spawn，此刻
+        // 零连接尝试（长轮询在 spawned task 内异步进行）——原文
+        // 「channel connected」在打出的瞬间即为失实。
+        info!("[WhatsAppChannel] receive loop spawned");
         Ok(())
     }
 

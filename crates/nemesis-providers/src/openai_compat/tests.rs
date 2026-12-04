@@ -777,7 +777,7 @@ fn test_w4c_oacc_normalize_model_with_base_variants() {
 }
 
 // ============================================================
-// 字节快照（goal / 纪律 6）：content 类型多态化
+// 字节快照（goal 纪律 6）：content 类型多态化
 // （String → MessageContent）前后，纯文本请求体必须逐字节一致
 // ——这是 prompt cache 前缀契约（真相源）。本测试先于
 // 类型改动写好并锁死当前字节；类型改动后必须原样保持绿。
@@ -922,7 +922,7 @@ fn test_request_body_image_parts_openai_format() {
 
 #[test]
 fn test_request_body_same_image_two_rounds_byte_identical() {
-    // prompt cache 契约（真相源 前提①②）：同一图片多轮序列化字节一致
+    // prompt cache 契约（真相源前提①②）：同一图片多轮序列化字节一致
     let config = OpenAICompatConfig {
         name: "test".to_string(),
         base_url: "https://api.openai.com/v1".to_string(),

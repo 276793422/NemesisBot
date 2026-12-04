@@ -3,7 +3,7 @@
 //! 状态集：`active / in_progress / completed / archived`。主链
 //! `active → in_progress → completed`；`archived` 是各活跃态共用的归档
 //! 旁路（`active/in_progress → archived`），`archived → active` 为重开。
-//! `completed → in_progress` 为 项目级验收 FAIL 自动回退预留。
+//! `completed → in_progress` 为项目级验收 FAIL 自动回退预留。
 //! 非法转移由 [`validate_transition`] 拒绝——写入口统一收在
 //! [`crate::store::BoardStore::update_project`]。
 
@@ -20,7 +20,7 @@ pub fn can_transition(from: ProjectStatus, to: ProjectStatus) -> bool {
         (Active, InProgress | Archived) => true,
         // in_progress：收口完成或归档。
         (InProgress, Completed | Archived) => true,
-        // completed：归档，或 验收 FAIL 自动回退重开（接线）。
+        // completed：归档，或验收 FAIL 自动回退重开（接线）。
         (Completed, Archived | InProgress) => true,
         // archived：重开回 active。
         (Archived, Active) => true,

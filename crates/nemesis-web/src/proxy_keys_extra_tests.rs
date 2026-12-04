@@ -175,7 +175,7 @@ fn hot_reload_picks_up_new_key() {
     let state = make_state(Some(ws));
     assert!(match_proxy_caller(&state, "nbk_bbb", "/v1/chat/completions").is_none());
     // WSAPI add 落盘 → 下一请求看到新 key（写代号失配重读——不再赌 mtime
-    // 粒度， 后无 sleep）。
+    // 粒度，后无 sleep）。
     proxy_keys_file::add_key(&config, entry("bot-b", "nbk_bbb")).unwrap();
     let caller = match_proxy_caller(&state, "nbk_bbb", "/v1/chat/completions").unwrap();
     assert_eq!(caller.0.as_str(), "bot-b");

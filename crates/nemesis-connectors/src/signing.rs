@@ -1,4 +1,4 @@
-//! connector.toml detached Ed25519 签名（.1，2026-10-15）。
+//! connector.toml detached Ed25519 签名。
 //!
 //! 签名载体 = detached 签名文件 `connector.toml.sig`（toml 保持人手可编），
 //! JSON 形态 `{algorithm, public_key, signature}`，载荷 = connector.toml

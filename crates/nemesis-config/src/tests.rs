@@ -3995,7 +3995,7 @@ fn test_web_channel_config_rejects_all_non_port_json_types() {
 
 #[test]
 fn test_board_flag_config_auto_dispatch_default_off() {
-    // auto_dispatch（.5 接口预留）默认必须为 false：「现阶段不做
+    // auto_dispatch（接口预留）默认必须为 false：「现阶段不做
     // 自动派发」——缺段 / 空段 / 段内缺字段都不得意外打开。
     let empty: Config = serde_json::from_str("{}").unwrap();
     assert!(!empty.board.unwrap_or_default().auto_dispatch);
@@ -4561,7 +4561,7 @@ fn test_exec_config_deny_gate_keys_default_empty() {
 }
 
 // ============================================================
-// McpServerConfig.extra passthrough（二次回归 同族回归锁）
+// McpServerConfig.extra passthrough（二次回归同族回归锁）
 // ============================================================
 
 #[test]
@@ -4913,7 +4913,7 @@ fn cfg10_security_config_typed_roundtrip_byte_preserving() {
 
 #[test]
 fn test_typed_save_roundtrip_preserves_vault_references() {
-    // vault（计划 纪律项， 完善度检查补齐）：typed
+    // vault（计划纪律项，完善度检查补齐）：typed
     // load→save round-trip 不得把 `vault:`/`env:`/`yaml:` 引用键抹掉、
     // 改写或解析成明文。引用只在消费面（provider_resolver / gateway
     // 装配点 / agent_factory）现解；配置层任何保存（dashboard
@@ -5147,7 +5147,7 @@ fn test_partial_section_defaults_match_impl_default_bug_20261119_187() {
     assert_eq!(wechat.callback_path, "/wechat/callback");
     assert_eq!(wechat.signature_scheme, "hmac-sha256");
 
-    // UI 皮肤（下游 "default"/空 同义，此处对齐 round-trip 形态）。
+    // UI 皮肤（下游 "default"/空同义，此处对齐 round-trip 形态）。
     let ui: UiConfig = serde_json::from_str("{}").unwrap();
     assert_eq!(ui.skin, "default");
 

@@ -1,6 +1,6 @@
 //! （devtool-upgrade）：WS PTY 内嵌终端（dashboard 终端 tab）。
 //!
-//! **人工通道，与 后台注册表是两回事**：（background_registry）是
+//! **人工通道，与后台注册表是两回事**：（background_registry）是
 //! agent 通道——agent 发起 `background_start`/`output`/`kill`，注册表管
 //! 生命周期；本模块是**人工通道**——dashboard 用户在浏览器里开交互终端
 //! （xterm.js ↔ ConPTY/Unix PTY），不经 agent loop、不进工具注册表、
@@ -19,8 +19,10 @@
 //! 用户」——远程可达性是 `!cmd` 本地 CLI 没有的差异，靠 token 闸 +
 //! 双闸 + 审计补偿。
 //!
-//! **协议**：独立 WS 端点 `/ws/pty?token=`（token 校验镜像主 WS）。
-//! Binary 帧 = PTY 原始字节（免 base64）；Text 帧 = control JSON：
+//! **协议**：独立 WS 端点 `/ws/pty`（S26 首帧认证：连接后先发
+//! `{"type":"auth","token":"..."}` 帧——协议核心单一真相源
+//! `nemesis_utils::ws_first_auth`，引导态空 token 放行；认证通过才 spawn
+//! shell）。Binary 帧 = PTY 原始字节（免 base64）；Text 帧 = control JSON：
 //! `{"type":"resize","cols":N,"rows":N}` / `{"type":"ping"}`（回 pong）。
 //! 断连 = kill 会话（v1 无会话驻留/重连附接）。
 
@@ -30,11 +32,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
 use axum::response::IntoResponse;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-use serde::Deserialize;
 
 use crate::api_handlers::AppState;
 
@@ -166,7 +167,7 @@ fn read_terminal_config() -> Option<nemesis_config::TerminalConfig> {
 /// OnceLock first-wins 首装不可拆卸，装上后同 binary 里 models.rs
 /// `load_config` 的全局优先分支（`load_live()` 短路、忽略 home）会把依赖
 /// home 隔离的既有测试（handlers::tests 的 stress_* 家族）整体劫持到测试
-/// 夹具上（stress_100_* 三连红的根因， 根修）。
+/// 夹具上（stress_100_* 三连红的根因，根修）。
 #[cfg(test)]
 static TEST_TERMINAL_CFG: OnceLock<Option<nemesis_config::TerminalConfig>> = OnceLock::new();
 
@@ -188,16 +189,11 @@ fn resolve_shell(override_shell: Option<&str>) -> String {
 
 // WS 升级 + 会话泵
 
-#[derive(Deserialize)]
-pub(crate) struct PtyQuery {
-    token: Option<String>,
-}
-
-/// `/ws/pty` 升级入口：编译闸（feature）→ 运行闸（config）→ token 闸 →
-/// 满员闸在 spawn 后 `register` 处。
+/// `/ws/pty` 升级入口：编译闸（feature）→ drive-by 闸 → 运行闸（config）→
+/// 满员闸在 spawn 后 `register` 处。凭据闸下沉到首帧认证态机（S26：
+/// token 不进 URL——pty 是 drive-by 面上最重的门，凭据一样不进访问日志）。
 pub(crate) async fn handle_pty_upgrade(
     ws: WebSocketUpgrade,
-    Query(query): Query<PtyQuery>,
     headers: axum::http::HeaderMap,
     State(state): State<Arc<AppState>>,
 ) -> axum::response::Response {
@@ -212,16 +208,6 @@ pub(crate) async fn handle_pty_upgrade(
     let Some(cfg) = read_terminal_config() else {
         return (axum::http::StatusCode::NOT_FOUND, "terminal disabled").into_response();
     };
-    // token 闸（镜像 websocket_handler 主 WS 语义：未配 token = 放行）。
-    // 恒时比较（纵深防御覆盖缺口，expected 非空下
-    // verify_token 语义与 `==` 逐字节等价）。
-    if !state.auth_token.is_empty() {
-        let token = query.token.unwrap_or_default();
-        if !crate::api_handlers::verify_token(&token, &state.auth_token) {
-            tracing::warn!("[Pty] WebSocket authentication failed");
-            return (axum::http::StatusCode::UNAUTHORIZED, "unauthorized").into_response();
-        }
-    }
     let Some(mgr) = manager() else {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -233,6 +219,12 @@ pub(crate) async fn handle_pty_upgrade(
     if state.estop.as_ref().is_some_and(|e| e.is_engaged()) {
         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "estop engaged").into_response();
     }
+    // 协议级消息/帧上限（BUG-20261203-039，主 /ws 同款硬化同步到本面）：
+    // 认证态机对入站帧是全量缓冲读——axum 默认 64MB 单消息 = 未认证连接
+    // 的廉价 DoS 放大器。PTY 输入是按键/粘贴与 control JSON，4MB 远超合法帧。
+    let ws = ws
+        .max_message_size(nemesis_utils::ws_first_auth::WS_MAX_MESSAGE_SIZE)
+        .max_frame_size(nemesis_utils::ws_first_auth::WS_MAX_FRAME_SIZE);
     ws.on_upgrade(move |socket| handle_pty_socket(socket, state, mgr.clone(), cfg))
 }
 
@@ -345,11 +337,33 @@ impl Drop for SessionGuard {
 }
 
 async fn handle_pty_socket(
-    mut socket: WebSocket,
+    socket: WebSocket,
     state: Arc<AppState>,
     mgr: Arc<PtySessionManager>,
     cfg: nemesis_config::TerminalConfig,
 ) {
+    // —— S26 首帧认证态机（token 不进 URL）：认证通过才 spawn shell
+    // （认证失败的连接一个执行体都不产生）。10s 超时 + 3 次失败断开。
+    let auth_token = state.auth_token.clone();
+    let socket = match crate::ws_auth::authenticate_socket(socket, "Pty", |frame| {
+        // 引导态空 token 放行（drive-by 闸已在 upgrade 期把关）。
+        if auth_token.is_empty() {
+            return Ok(());
+        }
+        let supplied = frame.token.as_deref().unwrap_or_default();
+        if crate::api_handlers::verify_token(supplied, &auth_token) {
+            Ok(())
+        } else {
+            tracing::warn!("[Pty] first-frame authentication failed");
+            Err(())
+        }
+    })
+    .await
+    {
+        Some((s, ())) => s,
+        None => return,
+    };
+    let mut socket = socket;
     let shell = resolve_shell(cfg.shell.as_deref());
     let cwd = mgr.workspace.clone().map(PathBuf::from);
 

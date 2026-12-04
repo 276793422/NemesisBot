@@ -1,4 +1,4 @@
-//! archive 项目档案目录测试（看板项目档案 goal /-；2026-09-17 补齐）。
+//! archive 项目档案目录测试（看板项目档案 goal；2026-09-17 补齐）。
 //!
 //! 覆盖：`sanitize_project_name` 纯函数矩阵（非法字符/连续塌缩/多字节截断/
 //! 空名兜底）、`default_directory` 序号分配与 canonical 去重、
@@ -498,6 +498,24 @@ fn git_baseline_skips_inside_forbidden_root() {
 
     let _ = std::fs::remove_dir_all(&outer);
     let _ = std::fs::remove_dir_all(&external);
+}
+
+#[test]
+fn git_baseline_skips_when_dir_contains_forbidden_root() {
+    // 逆向包含（BUG-20261203-014）：项目目录是 forbidden 根的**祖先**
+    // ——守卫必须双向，否则 git init 落在祖先目录上、add_all 把整个
+    // 子树（含 forbidden 根）全量暂存进基线。
+    let outer = temp_root("git-baseline-ancestor");
+    let root = outer.join("user-home");
+    let inner_forbidden = root.join(".nemesisbot");
+    std::fs::create_dir_all(&inner_forbidden).unwrap();
+    std::fs::write(inner_forbidden.join("config.json"), "{}").unwrap();
+
+    let created = ensure_git_baseline(&root, &[inner_forbidden]).unwrap();
+    assert!(!created, "forbidden 根在项目目录内部 = 跳过");
+    assert!(!root.join(".git").exists(), "祖先目录不得被 git init");
+
+    let _ = std::fs::remove_dir_all(&outer);
 }
 
 #[test]

@@ -381,14 +381,39 @@ fn migrate_audit_chain_to_security_chain(workspace: &std::path::Path) {
     }
 }
 
+/// 读 `<home>/config.json` raw JSON（读失败/解析失败 = None——resolver
+/// 按「缺席」语义 fail-open，与读盘失败的既有现状一致）。off 档 loop 级
+/// 裁决与围栏档位联动的共享读盘入口（loop 构造期一次性成本，无热路径）。
+pub(crate) fn read_home_config_raw(home: &std::path::Path) -> Option<serde_json::Value> {
+    nemesis_utils::fsutil::read_config_string(home.join("config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+}
+
 /// Build the SecurityPlugin exactly as the gateway's Step 9b + 9c: layer
 /// switches + DLP config from `config.security.json`, ABAC rules, audit log
 /// file, scanner chain from `config.scanner.json`.
 ///
-/// `security_enabled=false`（或 `security` feature 编译掉）返回 `None`，
-/// 与 gateway 原禁用臂同语义。
+/// 主闸裁决单一真相源（off 档批 2026-12-02）：内部读 `<home>/config.json`
+/// raw 走 [`nemesis_config::resolve_security_enabled_raw`]——`security.level=off`
+/// 恒关（`enabled` 键不参与裁决：typed bool 无 skip_serializing_if，任何
+/// typed 整档落盘都会物化 true，off 若依赖「键缺席才生效」会被静默顶掉
+/// ——显式键优先纪律的唯一明文例外）；非 off 档显式键照读、缺席 true。
+/// 测试需要显式注入主闸时用 [`build_security_plugin_with`]。
 #[cfg(feature = "security")]
 pub(crate) async fn build_security_plugin(
+    home: &std::path::Path,
+) -> Option<Arc<nemesis_security::pipeline::SecurityPlugin>> {
+    let security_enabled =
+        nemesis_config::resolve_security_enabled_raw(read_home_config_raw(home).as_ref());
+    build_security_plugin_with(home, security_enabled).await
+}
+
+/// 显式主闸注入形态（测试用）：生产入口 [`build_security_plugin`] 内部
+/// 解析后落到这里；`security_enabled=false`（或 `security` feature 编译掉）
+/// 返回 `None`，与 gateway 原禁用臂同语义。
+#[cfg(feature = "security")]
+pub(crate) async fn build_security_plugin_with(
     home: &std::path::Path,
     security_enabled: bool,
 ) -> Option<Arc<nemesis_security::pipeline::SecurityPlugin>> {
@@ -548,7 +573,7 @@ pub(crate) async fn build_security_plugin(
     };
     if let Some(bad) = invalid_level {
         warn!(
-            "[Security] security.level='{bad}' 不是合法档位（basic/standard/strict），\
+            "[Security] security.level='{bad}' 不是合法档位（basic/standard/strict/off），\
              审计链按 basic 盖章。请修正 config.json（大小写不敏感）。"
         );
     }
@@ -568,7 +593,7 @@ pub(crate) async fn build_security_plugin(
 
     // vault（计划）：config.security.json 的 typed
     // `limits` 段 → agent 限额注册表。缺省空表 = 全关；进程级滑动窗口，
-    // 重启清零（计划 诚实边界）。读失败按未配置处理（缺省语义一致，
+    // 重启清零（计划诚实边界）。读失败按未配置处理（缺省语义一致，
     // 不阻塞启动）。
     let limit_rules = match nemesis_config::load_security_config(&sec_config_path) {
         Ok(sec) => {
@@ -591,7 +616,7 @@ pub(crate) async fn build_security_plugin(
     };
     nemesis_agent::r#loop::limits::set_rules(limit_rules);
 
-    // 硬拦保护路径（自杀形态， 用户裁决：不进 exec_unknown_policy
+    // 硬拦保护路径（自杀形态，用户裁决：不进 exec_unknown_policy
     // 开关）：workspace root + home + `~`。判定在 auditor（命令归一化后扫）。
     // A- 豁免（同日用户裁决方案 1）：workspace root 注入为豁免路径——目标
     // 为 workspace 内严格后代时「后代臂」不硬拦（法定作业区日常删除交正常
@@ -606,7 +631,7 @@ pub(crate) async fn build_security_plugin(
         .auditor()
         .set_self_destruct_exempt_path(&workspace_root.to_string_lossy());
     // pre-exec 扫描的相对脚本路径解析根（workspace，
-    // 与 保护路径同源）。未注入 = 相对路径不解析（诚实降级）。
+    // 与保护路径同源）。未注入 = 相对路径不解析（诚实降级）。
     plugin.set_preexec_workspace_root(&workspace_root.to_string_lossy());
 
     // Full Access 编辑器放行开关(用户裁决):创建运行
@@ -621,7 +646,7 @@ pub(crate) async fn build_security_plugin(
     nemesis_web::handlers::editor::install_editor_access(editor_access.clone());
     editor_access.set_workspace_roots(vec![workspace_root.to_string_lossy().to_string()]);
 
-    // 免打扰开关（Part 2）：config.json 是
+    // 免打扰开关（Part 2）：config.security.json 是
     // **持久真相源**（`security.approvals.auto_approve`，默认 false = 现网
     // 零变化），运行期投影同一 Arc 双注入：auditor（RequireApproval 臂
     // 自动放行 + 计数）+ web security handler（WSAPI status 透传 +
@@ -747,7 +772,15 @@ pub(crate) async fn build_security_plugin(
 /// `security` feature 编译掉时的空桩：headless `run` 与 gateway 共用同一
 /// 调用点，返回 `None` = 无安全插件（与 feature 裁剪语义一致）。
 #[cfg(not(feature = "security"))]
-pub(crate) async fn build_security_plugin(
+pub(crate) async fn build_security_plugin(_home: &std::path::Path) -> Option<()> {
+    None
+}
+
+/// `security` feature 编译掉时的显式注入空桩（与 [`build_security_plugin_with`]
+/// 对称；生产路径不达，测试在非 security 组合下也不可达——签名对称保
+/// 调用点免 cfg 分叉）。
+#[cfg(not(feature = "security"))]
+pub(crate) async fn build_security_plugin_with(
     _home: &std::path::Path,
     _security_enabled: bool,
 ) -> Option<()> {
@@ -756,7 +789,7 @@ pub(crate) async fn build_security_plugin(
 
 /// Apply the `layers.dlp` config from `config.security.json` onto a
 /// [`nemesis_security::pipeline::SecurityPluginConfig`]（构造期字段，与
-/// 层开关同阶段）。gateway（[`build_security_plugin`]）与 校准
+/// 层开关同阶段）。gateway（[`build_security_plugin`]）与校准
 /// （`security_calibrate` 的只读生产同源装配）共用——生产面与校准面
 /// 读同一份 DLP 配置，规则评估语义不漂移。缺键 = 保持当前值。
 #[cfg(feature = "security")]

@@ -17,7 +17,7 @@
 //! - 执行前强制（本地/远程单点覆盖）：args_schema 校验 + 资金参数形态
 //!   （finance op 的 qty 必须在场且为有限正数）在出网前拒绝，不消耗额度；
 //! - 预算护栏（限频 + 资金 fail-closed）在 execute 内、dispatch 审批之后
-//!   ——先过人工卡再过限额，两道闸各自留痕； 起 reserve/commit/release
+//!   ——先过人工卡再过限额，两道闸各自留痕；起 reserve/commit/release
 //!   三段原子占用（裁决即记账，收口按 outcome 决策表，RPC 未知结果保留
 //!   账目），workspace 级共享单例（agent/loop 重建不清零）；
 //! - 凭据注入：vault 别名 `connector/<id>/<slot>` 现开现解锁，真值只进
@@ -75,7 +75,7 @@ const SUMMARY_CAP: usize = 160;
 /// 全量输出 = 上下文爆炸；截断数以 mirrors_truncated 注记）。
 const MIRROR_LIST_CAP: usize = 64;
 /// find 单条镜像 args_schema 序列化字节上限（超限置 null + 注记；参数
-/// 形态以 invoke 期 校验回灌为准）。
+/// 形态以 invoke 期校验回灌为准）。
 const MIRROR_SCHEMA_CAP_BYTES: usize = 4 * 1024;
 
 /// connector op 执行失败的统一判别（工具结果文本前缀）：`Tool error: ` 是
@@ -374,7 +374,7 @@ impl ConnectorFindTool {
     /// - 条数 `MIRROR_LIST_CAP`：截断后由调用方注记（mirrors_truncated）；
     /// - 单条 `args_schema` 序列化超 `MIRROR_SCHEMA_CAP_BYTES` 置 null +
     ///   `args_schema_note`（巨型 schema 模型也读不完，参数形态以 invoke
-    ///   期 校验回灌为准）。
+    ///   期校验回灌为准）。
     fn mirrors_of(&self, c: &ValidatedConnector) -> (Vec<serde_json::Value>, usize) {
         if c.exclusive_mcp.is_empty() {
             return (Vec::new(), 0);
@@ -383,7 +383,7 @@ impl ConnectorFindTool {
         let snapshot = loop_arc.as_ref().map(|l| l.mcp_tool_snapshot());
         let guard = snapshot.as_ref().map(|s| s.read());
         // 隐藏工具滤出镜像清单：config hidden 是绝对闸（任何出处都拒，
-        // dispatch 端 闸先于 出处闸），列出来也调不动——枚举面与
+        // dispatch 端闸先于出处闸），列出来也调不动——枚举面与
         // 执行闸同源过滤，不留「find 列出、invoke 拒绝」的死链。
         let names: Vec<String> = match (&guard, loop_arc.as_ref()) {
             (Some(g), Some(l)) => g
@@ -1212,7 +1212,7 @@ impl ConnectorInvokeTool {
                 summary,
                 result_text,
             }) => {
-                // 决策表第四臂（复查补口； 扩面：超时或传输中途断开）=
+                // 决策表第四臂（复查补口；扩面：超时或传输中途断开）=
                 // 结果未知——请求可能已送达并被对端处理（外部写可能已生效）。
                 // 保留账目不回吐（release 会放行额度 = 绕过限额），与
                 // run_remote 的 RPC Err 臂同语义。
@@ -1277,7 +1277,7 @@ impl ConnectorInvokeTool {
     /// **凭据永不上 RPC 线**——对端用自己的 vault 解锁。master 侧闸照跑：
     /// operation_override 投影在 dispatch 已裁决（审批卡在 master 出），
     /// budget.reserve 在派发前 fail-closed（聚合记账第二道闸；对端还有
-    /// 自己的一套本地限额）。 收口决策表：对端 `executed` → commit；
+    /// 自己的一套本地限额）。收口决策表：对端 `executed` → commit；
     /// 其他 outcome（denied/error/budget_blocked/disabled，对端明确回执）
     /// → release；**RPC 本身 Err（超时/传输错误）→ 保留账目不回吐**——
     /// 结果未知（外部写可能已生效），放行额度 = 绕过限额。镜像凭条
@@ -1802,13 +1802,13 @@ impl ConnectorInvokeTool {
                 // 连接建立失败 / 请求构造错误（reqwest 语义：connect=TCP/
                 // TLS 握手期失败，request=发送前构造失败）= 请求**未发出**，
                 // 确定性未生效 → 普通失败串（上层 Failed 臂 release 回吐
-                // 额度， 决策表 Failed 臂）。
+                // 额度，决策表 Failed 臂）。
                 return Err(format!("HTTP 请求失败: {e}"));
             }
             Err(e) => {
                 // 其余传输层失败（body 写入中途断开、连接 reset 等）= 请求
                 // 可能已完整送达并被对端处理——结果未知，同超时语义保留账目
-                // （release 会放行额度 = 超买旁路， 二轮复查
+                // （release 会放行额度 = 超买旁路，二轮复查
                 // 补口）。
                 return Ok(InvocationOutcome::UnknownOutcome {
                     summary: "HTTP 传输错误（结果未知）".to_string(),
@@ -1965,7 +1965,7 @@ impl ConnectorInvokeTool {
     /// script 绑定：声明式命令模板 → exec 同源通路。
     ///
     /// 展开的命令整体作为 exec 的单参数（command 字段）——占位符白名单
-    /// 在解析期钉死、实参在 出网前已验；执行经 [`Self::run_tool_binding`]
+    /// 在解析期钉死、实参在出网前已验；执行经 [`Self::run_tool_binding`]
     /// 回灌 `handle_tool_call_at_depth`，命令守卫/安全 8 层/审批/审计照跑
     /// ——script 绑定不是绕过命令守卫的后门。超时/目录/捕获是清单作者
     /// 钉死的声明式语义（不是模型现场决定）：timeout 缺省走 config
@@ -2323,7 +2323,7 @@ enum MonitorDecision {
     Baseline { summary: String },
     /// 与上次快照全等。
     Unchanged { summary: String },
-    /// 有变化但摘要被关掉（semantic=false， 机械比对旧行为）。
+    /// 有变化但摘要被关掉（semantic=false，机械比对旧行为）。
     ChangedMechanical { summary: String },
     /// 有变化且需要 LLM 语义摘要（semantic=true 缺省臂）。
     ChangedNeedsSummary { prompt: String },
@@ -2409,7 +2409,7 @@ enum ToolBindingClass {
     /// `Exit code:` 前缀）或 Plan 闸拦截（`Plan mode:` 前缀，此前落 Done
     /// 分支产生假 executed 凭条）。工具侧落 error 回执——错误也是账。
     Failed,
-    /// 绑定工具执行超时（决策表第四臂， 二轮复查补口）：
+    /// 绑定工具执行超时（决策表第四臂，二轮复查补口）：
     /// 错误形态文本含 "timed out" 且非 `Exit code:` 前缀——工具可能已在
     /// 目标上生效后才被掐断（外部写可能已发生）。**保留账目不回吐**，
     /// unknown 凭条（与 run_http / run_remote 超时臂同语义）。
@@ -2521,7 +2521,7 @@ enum InvocationOutcome {
         summary: String,
         result_text: String,
     },
-    /// 结果未知（决策表第四臂， 复查补口）：客户端超时——
+    /// 结果未知（决策表第四臂，复查补口）：客户端超时——
     /// 请求可能已送达并被对端处理（外部写可能已生效）。**保留账目不回吐**
     /// （与 run_remote 的 RPC Err 臂同语义），落 error 回执 + WARN。
     UnknownOutcome {

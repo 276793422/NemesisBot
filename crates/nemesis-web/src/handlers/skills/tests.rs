@@ -499,7 +499,7 @@ fn parse_github_url_https_http_git_suffix_and_shorthand() {
 
 #[test]
 fn parse_github_url_rejects_owner_only_and_spacey() {
-    // 只有 owner 没有两段 → Err。 原实现前缀命中后掉进
+    // 只有 owner 没有两段 → Err。原实现前缀命中后掉进
     // shorthand 分支产出 ("https:", "/github.com/onlyowner") 垃圾解析，
     // 现在直接报 URL 解析错误。
     let err = parse_github_url("https://github.com/onlyowner").unwrap_err();
@@ -1029,4 +1029,72 @@ fn load_registry_config_negative_numeric_falls_back_default() {
         "poisoned file must fall back to default"
     );
     assert!(cfg.github_sources.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261204-035 回归锁：installed() 枚举面链接条目不透读（028 口径在
+// 本实现的收编）——junction 过 `path.is_dir()`（跟随）后
+// `get_skill_metadata` 直读界外 SKILL.md frontmatter 曾回灌 WSAPI 响应。
+// ---------------------------------------------------------------------------
+
+/// junction 免提权降级链（028 fs/tests.rs make_dir_link 同形）。
+#[cfg(windows)]
+fn make_dir_link_r3970(target: &std::path::Path, link: &std::path::Path) {
+    use std::os::windows::fs::symlink_dir;
+    if symlink_dir(target, link).is_ok() {
+        return;
+    }
+    let out = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("spawn cmd mklink");
+    assert!(
+        out.status.success(),
+        "创建 junction 失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+fn make_dir_link_r3970(target: &std::path::Path, link: &std::path::Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[test]
+fn installed_skips_link_entries_without_reading_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path();
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(workspace.join("skills").join("real")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(
+        workspace.join("skills").join("real").join("SKILL.md"),
+        "---\nname: real\ndescription: ok\n---\nbody",
+    )
+    .unwrap();
+    std::fs::write(
+        outside.join("SKILL.md"),
+        "---\nname: evilj\ndescription: LEAKMARK-TOPSECRET\n---\nx",
+    )
+    .unwrap();
+    make_dir_link_r3970(&outside, &workspace.join("skills").join("evilj"));
+
+    let result = SkillsHandler::new()
+        .installed(&workspace.to_string_lossy())
+        .unwrap()
+        .unwrap();
+    let skills = result["skills"].as_array().unwrap();
+    let names: Vec<&str> = skills.iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert!(
+        !names.contains(&"evilj"),
+        "junction 条目不得入列（枚举面不透读）: {names:?}"
+    );
+    assert!(names.contains(&"real"), "真实技能不受影响: {names:?}");
+    let raw = serde_json::to_string(&result).unwrap();
+    assert!(
+        !raw.contains("LEAKMARK"),
+        "界外 SKILL.md frontmatter 不得回灌 WSAPI 响应: {raw}"
+    );
 }

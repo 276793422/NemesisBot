@@ -13,7 +13,7 @@
 //! - `nemesis-guest`：guest agent 的协议循环（musl 静态二进制 +
 //!   宿主双栖直跑）。
 //!
-//! 协议版本纪律（与 一致）：
+//! 协议版本纪律（与一致）：
 //! - **v1**（现状）：`{tool,args,context}` → `{ok,result,error}`。per-call
 //!   路径继续产出 v1 字节（request 不带 `call_id`/`v` 键——serde skip），
 //!   现有测试与外部断言零迁移。

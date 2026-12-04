@@ -41,8 +41,15 @@ fn seed_knowledge_config(
     let ws = home.join("workspace");
     let path = resolve_workspace_knowledge_config_path_in_workspace(&ws);
     std::fs::create_dir_all(path.parent().expect("config dir parent")).expect("mkdir config");
-    save_knowledge_config(&path, &KnowledgeConfig { enabled, pairs })
-        .expect("save knowledge config");
+    save_knowledge_config(
+        &path,
+        &KnowledgeConfig {
+            enabled,
+            pairs,
+            tiangong: None,
+        },
+    )
+    .expect("save knowledge config");
     Arc::new(KnowledgeHandle::new(path))
 }
 

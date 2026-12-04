@@ -96,6 +96,7 @@ pub(crate) async fn handle_chat_stream(
     // async_stream 块 'static，借不了 state——clone 进块。
     let ds_block = state.data_store.clone();
     let estop_block = state.estop.clone();
+    let shutdown_token = state.event_hub.shutdown_token();
     let em_block = execution_model.clone();
     let sk_block = proxy_session_key.clone();
     let tid_block = proxy_trace_id.clone();
@@ -121,6 +122,13 @@ pub(crate) async fn handle_chat_stream(
     };
 
     let stream = async_stream::stream! {
+        if shutdown_token.is_cancelled() {
+            yield Ok(SseEvent::default()
+                .event("error")
+                .data(r#"{"error":"server shutting down"}"#));
+            yield Ok(SseEvent::default().event("done").data("[DONE]"));
+            return;
+        }
         // BUG-20261128-016：急停冻结裸 LLM 代理 lane——openai_compat 同款
         // 纪律：急停时不让请求进 provider 烧 token。闸在 provider 检查
         // 之前（急停语义优先于任何配置状态）；error + done 双事件收尾
@@ -151,7 +159,22 @@ pub(crate) async fn handle_chat_stream(
         // 语义下错误帧在 chunk 之后追加，累积值 = 可恢复的半截文本）。
         let mut forwarded = String::new();
 
-        while let Some(result) = rx.recv().await {
+        loop {
+            let result = tokio::select! {
+                biased;
+                _ = shutdown_token.cancelled() => {
+                    tracing::debug!("[SseChat] Stream closing on server shutdown");
+                    yield Ok(SseEvent::default()
+                        .event("error")
+                        .data(r#"{"error":"server shutting down"}"#));
+                    yield Ok(SseEvent::default().event("done").data("[DONE]"));
+                    return;
+                }
+                item = rx.recv() => match item {
+                    Some(res) => res,
+                    None => break,
+                }
+            };
             match result {
                 Ok(chunk) => {
                     let is_done = chunk.finish_reason.is_some();

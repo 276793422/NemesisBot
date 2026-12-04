@@ -295,7 +295,7 @@ pub struct McpServerConfig {
     /// 优先，不重复注入。false 序列化跳过（存量 config.mcp.json 字节稳定）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub browser_profile: bool,
-    /// 未类型化键兜底（二次回归 同族根修，对齐 `ModelConfig.extra`
+    /// 未类型化键兜底（二次回归同族根修，对齐 `ModelConfig.extra`
     /// 惯例）：typed `save_config` round-trip 时编译器保证保留未知键，不再静默
     /// 抹掉（如未来新增的 per-server 键）。空 map 序列化跳过 → 无 unknown 键的
     /// 条目输出形态与既有字节一致。注意：PartialEq 参与相等比较（round-trip
@@ -375,7 +375,7 @@ impl McpServerConfig {
     }
 }
 
-/// MCP HTTP 头行语法校验（统一定义， 复查）：CLI
+/// MCP HTTP 头行语法校验（统一定义，复查）：CLI
 /// `mcp add`/`mcp discover`、Dashboard `server.add`/`server.update`、运行期
 /// `resolved_header_pairs` 三方同源。只验语法，绝不解引用、绝不回显值段
 /// （值段可能夹带真凭据；错误文案只接头名/引用名——两者非秘密）。
@@ -423,7 +423,7 @@ pub fn validate_mcp_header_line(line: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// MCP stdio env 行语法校验（"KEY=VALUE"； 单一权威定义——
+/// MCP stdio env 行语法校验（"KEY=VALUE"；单一权威定义——
 /// CLI `mcp add` 写入面 / Dashboard server.add·update / 运行期
 /// `resolved_env` WARN 跳过同源）：缺 `=` / 键名空 / 键名含空白 / 整值
 /// `vault:`/`env:`/`yaml:` 引用名为空或带首尾空格。与

@@ -14,10 +14,16 @@ const WebSocket = require('ws')
 
 const BASE = process.env.LIVE_BASE_URL ?? 'ws://127.0.0.1:37355'
 const TOKEN = process.env.LIVE_TOKEN ?? 'demo-local-token'
-const wsUrl = `${BASE}/ws?token=${encodeURIComponent(TOKEN)}`
+// S26 首帧认证：URL 恒净，open 后先发 auth 帧，auth_ok 才发业务请求
+const wsUrl = `${BASE}/ws`
 const ws = new WebSocket(wsUrl)
 const pending = new Map()
 let reqSeq = 0
+let authResolve = null
+const authed = new Promise((resolve, reject) => {
+  authResolve = resolve
+  setTimeout(() => reject(new Error('auth timeout')), 12000)
+})
 
 function call(moduleName, cmd, data = null) {
   const reqId = `probe-${++reqSeq}`
@@ -29,13 +35,19 @@ function call(moduleName, cmd, data = null) {
 }
 
 ws.on('open', async () => {
+  ws.send(JSON.stringify(TOKEN ? { type: 'auth', token: TOKEN } : { type: 'auth' }))
   ws.on('message', (raw) => {
     const msg = JSON.parse(raw.toString())
+    if (msg.type === 'auth_err') {
+      console.error('auth rejected'); process.exit(1)
+    }
+    if (msg.type === 'auth_ok') { authResolve(); return }
     if (msg.type === 'response' && typeof msg.reqId === 'string') {
       const p = pending.get(msg.reqId)
       if (p) { pending.delete(msg.reqId); p(msg.error ? { ok: false, error: msg.error } : { ok: true, data: msg.data ?? null }) }
     }
   })
+  await authed
   const mode = process.argv[2] ?? ''
   const sid = process.argv[3] ?? ''
   const r = await call('session', 'resources', { session_id: sid })

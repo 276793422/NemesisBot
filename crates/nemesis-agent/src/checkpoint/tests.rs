@@ -308,7 +308,7 @@ async fn restore_recreates_parent_directories() {
     let store = CheckpointStore::new(None, root.clone());
 
     store.begin(0, "nested");
-    // The snapshot helper writes via tokio::fs:write, which needs the parent
+    // The snapshot helper writes via tokio::fs::write, which needs the parent
     // to exist — create it explicitly (restore() is the code under test for
     // parent recreation, not snapshot()).
     tokio::fs::create_dir_all(root.join("sub").join("dir"))

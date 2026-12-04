@@ -108,14 +108,14 @@ async fn installed_manager()
         return Err(skip_reason().into());
     };
     common::ensure_host_dll();
-    let ws = tempfile::tempdir()?;
+    let ws = common::test_tempdir();
     let mgr = Arc::new(PluginManager::new_with_dirs(
         ws.path(),
         &ws.path().join("plugins_wasm"),
         PluginLimits::default(),
         Arc::new(NoSecrets),
     )?);
-    let tmp = tempfile::tempdir()?;
+    let tmp = common::test_tempdir();
     let src = stage_plugin(tmp.path(), POLICY_SAMPLE_TOML.to_string(), &wasm)?;
     let installer = PluginInstaller::new(mgr.clone(), Arc::new(AutoApprove), None);
     let outcome = installer.install(&src, true).await?;

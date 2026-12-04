@@ -1182,7 +1182,7 @@ pub(super) fn read_capture_file_capped(path: &Path) -> std::io::Result<Vec<u8>> 
 /// 响）。唯一边界：console TUI 界面不可见（exec 非交互 + 管道收输出，零
 /// 实际损失）。
 ///
-/// **workspace-dacl 受限臂保持 语义**：受限令牌树下**新** console 分配
+/// **workspace-dacl 受限臂保持语义**：受限令牌树下**新** console 分配
 /// 必死 0xC0000142（nemesis-sandbox token.rs 实证；CREATE_NO_WINDOW 的隐
 /// 藏 console 同样算新分配），故：
 /// - exec_worker 附着成功（`NEMESISBOT_CONSOLE=1`）→ `None`：不加 flags，
@@ -1223,13 +1223,13 @@ async fn read_shell_output(
 }
 
 /// 平台 shell 形态的统一定义——ExecTool 与 RunChecksTool
-/// 共用。逐字保留 语义：Windows `cmd /C` + raw_arg（.arg() 的自动加引号
+/// 共用。逐字保留语义：Windows `cmd /C` + raw_arg（.arg() 的自动加引号
 /// 会搅乱 cmd.exe 自身的引号处理）；stdin null（交互式命令立即 EOF 不挂满
 /// 超时）；stdout/stderr piped；kill_on_drop（挂死命令不留孤儿）。
 /// （扩展计划）：spawn 前剥继承环境中的凭据类变量（*KEY*/TOKEN/
 /// SECRET/PASSWORD/CREDENTIAL/NEMESISBOT_*）——`exec` 里 echo 环境变量
 /// 即可读出 agent 进程凭据的缺口在此封堵；`security.sanitize_child_env`
-/// 可关（默认开）。本函数是 exec/run_checks 的接闸点； 是**家族闸**
+/// 可关（默认开）。本函数是 exec/run_checks 的接闸点；是**家族闸**
 /// 不是单一闸——所有 LLM 驱动 exec 类 spawn 点（run_script/exec_async/
 /// git/background_start 等）各自接同一闸（新 spawn 点
 /// 必须显式接闸，覆盖率靠家族清点不靠单一入口）。
@@ -2168,7 +2168,7 @@ impl Tool for RunScriptTool {
         }
 
         // output() → spawn + 并发排水 + wait（exec/run_checks 同
-        // 款 形态）。output() 的隐式 future 取消时只剩 kill_on_drop 直杀
+        // 款形态）。output() 的隐式 future 取消时只剩 kill_on_drop 直杀
         // 解释器本体；结构化出 pid 后超时走树杀。命令形态字节不变
         // （interpreter [flag] script 直 spawn 契约保持），只换捕获管道。
         // spawn 即挂守卫 + 会话注册（estop sweep/drop 可收树）。

@@ -58,7 +58,10 @@ const FIELDS: Record<string, Omit<SchemaField, 'key' | 'default'>> = {
   // memory_limit_mb 不在 config.default.json（serde 默认=单一真相源），故不登记。----
   'agents.codemode.enabled': { label: 'codemode（JS 脚本批量编排，仅 big 档可见）', type: 'boolean' },
   // ---- executor ----
-  'executor.enabled': { label: '执行体隔离（Layer 1）', type: 'boolean' },
+  // executor.enabled 不在 config.default.json（BUG-20261203-002：出厂模板不 pin
+  // 该键——键缺席才走安全档位查表，模板显式 false 会击穿 strict 档缺省），无
+  // 编译期默认值可内联，故不登记（同上方 codemode.timeout_secs 纪律）；
+  // 运行面在「沙盒」页，启停经 overview 专属命令，不走本 schema。
   'executor.sandbox': { label: '沙盒隔离（Layer 2）', type: 'boolean' },
   // ---- executor.persistent（持久执行体，P3）----
   'executor.persistent.enabled': { label: '持久执行体进程池', type: 'boolean' },

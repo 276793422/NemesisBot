@@ -62,7 +62,7 @@ for batch in "0 4" "4 8" "8 12"; do
   ./nemesisbot.exe --local gateway > gw.log 2>&1 &
   sleep 12  # 等启动
   python Skills/model-eval/scripts/run_battery.py \
-      --url "ws://127.0.0.1:49000/ws?token=TOKEN" \
+      --url "ws://127.0.0.1:49000/ws" --token TOKEN \
       --start $(echo $batch|cut -d' ' -f1) --end $(echo $batch|cut -d' ' -f2) \
       --out battery_mini.txt
   taskkill //F //IM nemesisbot.exe 2>/dev/null

@@ -48,7 +48,7 @@ fn shares_path(workspace: &str) -> PathBuf {
 
 /// 分享注册表写串行锁——罩 load→改→save 全程（session_shares.json 是共享
 /// RMW 文件，create∥create 并发各持旧快照会互丢记录；姊妹文件
-/// session_bindings.json 的 BINDING_LOCK 同构先例， 补锁）。
+/// session_bindings.json 的 BINDING_LOCK 同构先例，补锁）。
 /// 读路径不入锁（tmp+rename 原子性已够）。
 static SHARE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -122,7 +122,8 @@ pub fn revoke_share(workspace: &str, token: &str) -> Result<bool, String> {
     let mut shares = load_shares(workspace);
     let mut found = false;
     for s in shares.iter_mut() {
-        if nemesis_utils::verify::verify_token(token, &s.token) {
+        // BUG-20261203-028：空 token 条目前置空闸——verify_token 空 expected 恒真（万能撤销）。
+        if !s.token.is_empty() && nemesis_utils::verify::verify_token(token, &s.token) {
             s.revoked = true;
             found = true;
         }
@@ -137,7 +138,12 @@ pub fn revoke_share(workspace: &str, token: &str) -> Result<bool, String> {
 pub fn resolve_share(workspace: &str, token: &str) -> Option<ShareEntry> {
     load_shares(workspace)
         .into_iter()
-        .find(|s| !s.revoked && nemesis_utils::verify::verify_token(token, &s.token))
+        // BUG-20261203-028：空 token 条目前置空闸——verify_token 空 expected 恒真（公开端点漏全量历史）。
+        .find(|s| {
+            !s.revoked
+                && !s.token.is_empty()
+                && nemesis_utils::verify::verify_token(token, &s.token)
+        })
 }
 
 pub fn list_shares(workspace: &str) -> Vec<ShareEntry> {

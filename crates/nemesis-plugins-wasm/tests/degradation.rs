@@ -12,6 +12,13 @@ use nemesis_plugins_wasm::host_impl::SecretResolver;
 use nemesis_plugins_wasm::limits::PluginLimits;
 use nemesis_plugins_wasm::registry::PluginManager;
 
+// 临时目录锚到 target/tmp（BUG-20261201-167 同族：不走会被宿主 VM 清扫的
+// `%TEMP%`，机理见 common/tempdir.rs）。只挂这一个件、不挂整个 common——
+// 本二进制按设计只含这一个用例（独立进程隔离），不引入 common 的回归锁
+// 用例，也不调 `ensure_host_dll`（被测前提就是壳缺席）。
+#[path = "common/tempdir.rs"]
+mod tempdir;
+
 struct NoSecrets;
 
 impl SecretResolver for NoSecrets {
@@ -31,7 +38,7 @@ fn host_dll_missing_degrades_to_not_available() {
             "Z:/definitely/not/here/plugin_wasm.dll",
         );
     }
-    let ws = tempfile::tempdir().expect("tempdir");
+    let ws = tempdir::test_tempdir();
     let err = PluginManager::new(ws.path(), PluginLimits::default(), Arc::new(NoSecrets))
         .err()
         .expect("DLL 缺席必须失败");

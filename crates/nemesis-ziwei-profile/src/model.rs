@@ -1,7 +1,7 @@
 //! profile.json schema v1 类型（总控）。
 //!
 //! 纪律：
-//! - **profile 是数据不是脚本**：`tools[].action` 只能引用 原语与参数模板；
+//! - **profile 是数据不是脚本**：`tools[].action` 只能引用原语与参数模板；
 //!   任何未知字段 / 未知枚举值 serde 直接报错（loud 拒绝，与 args_validator
 //!   「未知 loud 拒绝」同哲学）。
 //! - 所有 struct `deny_unknown_fields`；所有字符串枚举无 `Other` 兜底——
@@ -48,7 +48,7 @@ pub enum ProfileStatus {
 }
 
 impl ProfileStatus {
-    /// 状态机（.1）：合法转移 = Active→Stale / Stale→Active /
+    /// 状态机：合法转移 = Active→Stale / Stale→Active /
     /// {Active,Stale}→Revoked；同态 no-op；Revoked→* loud 拒绝（吊销不可
     /// 自动复活，只能重建/删除 profile）。
     pub fn can_transition_to(self, to: ProfileStatus) -> Result<(), String> {
@@ -184,7 +184,7 @@ pub struct ArgSpec {
     /// 寄存器名（x64：rcx/rdx/r8/r9；x86：栈槽序号 "stack:0"）。
     pub reg: String,
     /// 参数类型（FieldType 同套字面量："u64"/"f64"/"char[32]"/"wchar[N]"；
-    /// validate 用 FieldType::parse 同源校验——统一定义）。 增补，
+    /// validate 用 FieldType::parse 同源校验——统一定义）。增补，
     /// `#[serde(default)]` 旧文件无此字段照读。
     #[serde(default)]
     pub ty: Option<String>,
@@ -400,7 +400,7 @@ pub enum RunPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ToolAction {
-    /// 只能是 原语（未知原语 loud 拒绝——profile 是数据不是脚本）。
+    /// 只能是原语（未知原语 loud 拒绝——profile 是数据不是脚本）。
     pub primitive: Primitive,
     /// 地址模板："struct:Name"（结构驻留）/ "fn:语义名"（已标注函数）。
     pub addr: String,
@@ -415,7 +415,7 @@ pub struct ToolAction {
     /// call_fn 超时毫秒（看门狗；缺省 5000）。
     #[serde(default)]
     pub timeout_ms: Option<u64>,
-    /// 报警条件（最小 DSL， 实现；这里只做非空 + 字符集校验）。
+    /// 报警条件（最小 DSL，实现；这里只做非空 + 字符集校验）。
     #[serde(default)]
     pub notify: Option<NotifyRule>,
 }

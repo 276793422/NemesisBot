@@ -196,7 +196,7 @@ pub(crate) fn expand_plugin_error(what: &str, v: &serde_json::Value) -> Option<S
 // 身份面（宿主控制面身份操作全部改走桥）
 // ---------------------------------------------------------------------------
 
-/// 身份材料（`identity_keygen`/`identity_ensure` 响应投影）。 起 seed 不出
+/// 身份材料（`identity_keygen`/`identity_ensure` 响应投影）。seed 不出
 /// 插件（插件是 endpoint 唯一消费者——identity_payload 一律不带 secret）。
 #[derive(Debug, Clone, Deserialize)]
 pub struct IdentityInfo {

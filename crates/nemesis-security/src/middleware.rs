@@ -10,7 +10,7 @@
 //!
 //! ⚠️ 状态（2026-09-16）：**未接线模块**——本模块是 Go 版 1:1 复刻的既有
 //! 平行实现，当前无任何生产消费方（安全 8 层管线走 pipeline.rs/auditor.rs）。
-//! 曾在横扫存量 被整体删除，经用户指令恢复保留（代码不得随便
+//! 曾在横扫存量被整体删除，经用户指令恢复保留（代码不得随便
 //! 删）；接线、改造或删除待用户裁决，动手前先问。
 
 use crate::auditor::{AuditFilter, OperationRequest, SecurityAuditor};
@@ -489,7 +489,11 @@ impl SecurityMiddleware {
     /// Equivalent to Go's `GetSecuritySummary()`.
     pub fn get_security_summary(&self) -> serde_json::Value {
         let stats = self.auditor.get_statistics();
-        let pending = self.auditor.get_pending_requests();
+        let mut pending = self.auditor.get_pending_requests();
+        // 确定性纪律：active_requests 是 HashMap，values() 迭代序是进程
+        // 随机态——pending 数组直出 dashboard 审批卡列表，无序迭代 = 卡片
+        // 顺序每次刷新洗牌。按请求 id 排序（BUG-20261125-078）。
+        pending.sort_by(|a, b| a.id.cmp(&b.id));
 
         let pending_summaries: Vec<serde_json::Value> = pending
             .iter()

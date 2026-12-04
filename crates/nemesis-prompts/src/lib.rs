@@ -29,6 +29,7 @@
 //! | [`spawn`] | 旧版子代理单句 system prompt（字节保留） | nemesis-tools |
 //! | [`persona_gen`] | 集群人格生成三阶段（extract/author/audit） | nemesis-web |
 //! | [`professions`] | 集群专业职能：六职能契约/专业方法论/planner 拆解方法论/B 端行为契约 | nemesis-board / nemesisbot |
+//! | [`tiangong`] | 天工引擎：盘点/逐文件摘要/目录综合/根综合四段 | nemesisbot |
 //!
 //! ## 文件形态约定
 //!
@@ -52,6 +53,7 @@ pub mod slash;
 pub mod spawn;
 pub mod subagents;
 pub mod system;
+pub mod tiangong;
 pub mod tools;
 pub mod workflow;
 

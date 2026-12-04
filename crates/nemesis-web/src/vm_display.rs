@@ -12,7 +12,9 @@
 //! 1. `vm-display` cargo feature（编译闸，IoT 裁剪可关）；
 //! 2. `config.json` `executor.vm.display` 运行闸：非 `"vnc"` → 404（端点
 //!    关闭不暴露探测面，PTY enabled=false 同款）；
-//! 3. token 闸：镜像主 WS 语义（未配 token = 放行）；
+//! 3. 首帧认证（S26，[`crate::ws_auth`]）：连接后先发 auth 帧校验
+//!    dashboard token（未配 token = 引导态放行）；通过才连插件回环
+//!    TCP / 启动 RFB 桥——token 不进 URL（代理/访问日志泄露面）；
 //! 4. 插件闸：plugin-vm 未装载/未握手 → **诚实 501「显示插件未安装」**
 //!    （display=vnc 是显式开启，用户值得知道差在哪一环，而不是 404 混过去）；
 //! 5. estop 闸：连接时刻已触发 → 503 拒升级；会话中触发 → 立即断连
@@ -51,7 +53,7 @@ const MAX_DISPLAY_SESSIONS: usize = 4;
 
 /// 单帧字节上限：上行（浏览器→插件）1 MiB——RFB client→server 消息只有
 /// 键鼠/剪贴板/像素格式，剪贴板贴大文本是最坏情形；下行 16 MiB——RFB
-/// 首帧全屏更新理论可到 宽×高×4 字节（1920x1080 ≈ 8.3 MB），上限兜住
+/// 首帧全屏更新理论可到宽×高×4 字节（1920x1080 ≈ 8.3 MB），上限兜住
 /// 失常/恶意插件，正常增量 tile 远小于此。
 const MAX_UPSTREAM_FRAME: usize = 1024 * 1024;
 const MAX_DOWNSTREAM_FRAME: usize = 16 * 1024 * 1024;
@@ -211,16 +213,17 @@ fn read_display_config() -> Option<nemesis_config::ExecutorVmConfig> {
 
 #[derive(Deserialize)]
 pub(crate) struct VmDisplayQuery {
-    token: Option<String>,
     /// 目标 agent id（宿主注册表里的 VM agent；插件经 vtable 反查 QEMU
-    /// display 端口——本 shim 不持 VM 状态）。
+    /// display 端口——本 shim 不持 VM 状态）。非凭据路由参数（S26：token
+    /// 已迁出 URL，agent/mode 不属于凭据面，保留 query 形态）。
     agent: Option<String>,
     /// 观察档 `ro`（缺省）/ 操作档 `rw`；readonly 过滤在插件侧执行。
     mode: Option<String>,
 }
 
-/// `/ws/vm-display` 升级入口：运行闸（config display=vnc）→ token 闸 →
-/// 插件闸（未装载 501）→ estop 闸 → upgrade。
+/// `/ws/vm-display` 升级入口：运行闸（config display=vnc）→ drive-by 闸 →
+/// 插件闸（未装载 501）→ estop 闸 → upgrade。凭据闸下沉到首帧认证态机
+/// （S26：token 不进 URL）。
 pub(crate) async fn handle_vm_display_upgrade(
     ws: WebSocketUpgrade,
     Query(query): Query<VmDisplayQuery>,
@@ -235,16 +238,6 @@ pub(crate) async fn handle_vm_display_upgrade(
     // 运行闸：config.json executor.vm.display（默认 none）。
     if read_display_config().is_none() {
         return (axum::http::StatusCode::NOT_FOUND, "vm display disabled").into_response();
-    }
-    // token 闸（镜像主 WS 语义：未配 token = 放行）。
-    // 恒时比较（纵深防御覆盖缺口，expected 非空下
-    // verify_token 语义与 `==` 逐字节等价）。
-    if !state.auth_token.is_empty() {
-        let token = query.token.unwrap_or_default();
-        if !crate::api_handlers::verify_token(&token, &state.auth_token) {
-            tracing::warn!("[VmDisplay] WebSocket authentication failed");
-            return (axum::http::StatusCode::UNAUTHORIZED, "unauthorized").into_response();
-        }
     }
     // 插件闸：plugin-vm 未装载 → 诚实 501（display=vnc 已开、差的就是插件）。
     let Some(ep) = endpoint().cloned() else {
@@ -272,6 +265,13 @@ pub(crate) async fn handle_vm_display_upgrade(
         }
     };
     let agent = query.agent.unwrap_or_default();
+    // 协议级消息/帧上限（BUG-20261203-039，主 /ws 同款硬化同步到本面）：
+    // 认证态机对入站帧是全量缓冲读——axum 默认 64MB 单消息 = 未认证连接
+    // 的廉价 DoS 放大器。客户端上行只有 control/输入帧（桥层上游闸 1MB，
+    // MAX_UPSTREAM_FRAME），4MB 远超合法帧。
+    let ws = ws
+        .max_message_size(nemesis_utils::ws_first_auth::WS_MAX_MESSAGE_SIZE)
+        .max_frame_size(nemesis_utils::ws_first_auth::WS_MAX_FRAME_SIZE);
     ws.on_upgrade(move |socket| async move {
         // 会话体自 spawn（不交 axum 内联驱动升级 future）：句柄交 manager
         // track 带外持有——estop kill_all 直接 abort，不等会话循环从
@@ -332,12 +332,37 @@ impl Drop for SessionGuard {
 }
 
 async fn handle_vm_display_socket(
-    mut socket: WebSocket,
+    socket: WebSocket,
     state: Arc<AppState>,
     ep: VmDisplayEndpoint,
     agent: String,
     mode: String,
 ) {
+    // S26 首帧认证（dashboard token 形态；引导态 token 缺省放行）。认证
+    // 通过才连插件回环 TCP / 启动 RFB 桥——auth_ok 之后 RFB 字节才可能
+    // 流出（noVNC 前端先自连完成 auth，再 new RFB(container, ws) 移交
+    // socket，时序由浏览器消息按序派发保证）。estop 在认证窗口内触发的
+    // 情形由 manager().track 的带外 abort 兜底（会话任务已被 track）。
+    let auth_token = state.auth_token.clone();
+    let socket = match crate::ws_auth::authenticate_socket(socket, "VmDisplay", |frame| {
+        if auth_token.is_empty() {
+            return Ok(());
+        }
+        let supplied = frame.token.as_deref().unwrap_or_default();
+        if crate::api_handlers::verify_token(supplied, &auth_token) {
+            Ok(())
+        } else {
+            tracing::warn!("[VmDisplay] first-frame authentication failed");
+            Err(())
+        }
+    })
+    .await
+    {
+        Some((s, ())) => s,
+        None => return,
+    };
+    let mut socket = socket;
+
     // 连插件回环监听（connect 有超时；插件不在 = 诚实报错断开）。
     let addr = format!("127.0.0.1:{}", ep.listen_port);
     let tcp = match tokio::time::timeout(

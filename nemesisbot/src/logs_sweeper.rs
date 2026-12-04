@@ -49,7 +49,7 @@
 //! - **session_logs** 删 `{key}.jsonl` 时**配对同删** `{key}.meta.json`
 //!   （不看 sidecar 自身年龄）——只删正文留 sidecar 会在 Logs 页产生
 //!   幽灵会话条目。
-//! - **event_ledger** 删除条件 = 超龄 **且 末行 op==append**：truncate/fork
+//! - **event_ledger** 删除条件 = 超龄 **且末行 op==append**：truncate/fork
 //!   行携带被删行全文 = chat_log 的唯一旁证，末行非 append 的账本保留
 //!   （存量靠 TTL 自然老化，不做人工清账）。
 //! - **terminal** 含回显密码（审计文件头有诚实注记），敏感面最短（默认 7d）。

@@ -82,12 +82,12 @@ pub trait ClusterCallbacks: Send + Sync {
     /// 端点走 Minimal 预设——零发现层，裸 node_id 无解析路径（实测钉死：
     /// `bare_node_id_dial_fails_on_self_relay_minimal_base`），对端必须拿
     /// 到完整形态才能 bridge 解析 → `with_relay_url`。默认空 = 未使用
-    /// 自建中继（裸 `iroh:<hex>` 候选经 `iroh_id` 字段照常携带， 发现
+    /// 自建中继（裸 `iroh:<hex>` 候选经 `iroh_id` 字段照常携带，发现
     /// 层解析）。
     fn roaming_overlay_addresses(&self) -> Vec<String> {
         Vec::new()
     }
-    /// 自报构建号（git 短 hash； 运行时硬化批，announce 携带）。默认
+    /// 自报构建号（git 短 hash；运行时硬化批，announce 携带）。默认
     /// 空 = 未宣告。对端据此在注册表/Dashboard 展示构建偏斜。
     fn build_hash(&self) -> String {
         String::new()
@@ -99,7 +99,7 @@ pub trait ClusterCallbacks: Send + Sync {
     fn mandate_pubkey(&self) -> Option<String> {
         None
     }
-    /// 自报安全基线档位（#2 三档基线：basic/standard/strict，announce
+    /// 自报安全基线档位（#2 档位基线：basic/standard/strict/off，announce
     /// 携带）。默认 `None` = 未宣告（peers.toml `[node].security_level`
     /// 未声明——手工声明不从 config.json 自动推导，同 tier 先例）。
     fn security_level(&self) -> Option<String> {
@@ -130,7 +130,7 @@ pub trait ClusterCallbacks: Send + Sync {
     /// 缺省 None = 未宣告，仅宣告面不设 matcher 闸）。
     /// `mandate_pubkey`：对端自报 mandate 签名公钥（缺省 None =
     /// 未宣告，TOFU 钉存由实现侧在簿激活前提下执行）。
-    /// `security_level`：对端自报安全基线档位（#2 三档基线；
+    /// `security_level`：对端自报安全基线档位（#2 档位基线；
     /// 缺省 None = 未宣告，仅宣告面——拓扑安全画像，不设消费闸）。
     /// `source_addr`：源地址收割——announce UDP 包的源 IP（发现层亲眼
     /// 可见的可达性证据），最低优先级拨号候选；非 UDP 路径传 `None`。

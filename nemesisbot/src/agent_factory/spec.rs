@@ -36,7 +36,7 @@ pub struct AgentLoopSpec {
     /// `set_tier_override` 钉死——config 重解析/换模型不覆盖记录档位。
     pub tier: String,
     /// tool_policy 折算的隐藏清单（deny ∪ hidden 原样，通配语义同
-    /// `agents.hidden_tools`）。 后 allow 白名单不再折入此表。
+    /// `agents.hidden_tools`）。allow 白名单不再折入此表。
     pub tool_policy_hidden: Vec<String>,
     /// tool_policy allow 白名单原样。（二轮复评）：非空时
     /// build 侧 `set_tool_policy_allow` **直挂 loop 槽**（旧「注册面 ∖ allow」
@@ -263,7 +263,7 @@ pub fn build_agent_loop_from_spec(
     let provider_arc: Arc<dyn nemesis_providers::router::LLMProvider> = provider;
 
     // 2. 轻量基线 system prompt：项目目录自身的 IDENTITY/SOUL（若用户放置），
-    //    不 load_skills（skills 是主 workspace 资产， 边界不进项目 loop）。
+    //    不 load_skills（skills 是主 workspace 资产，边界不进项目 loop）。
     //    prompt 体系与主 loop 同一开关（agents.prompt_system）。
     let prompt_system = nemesis_agent::prompt::PromptSystem::from_config(&cfg.agents);
     let (system_prompt, prompt_split) = {
@@ -511,7 +511,13 @@ pub fn build_agent_loop_from_spec(
     // guardian judge 也是 plugin 级装配，随本注入一并生效。
     #[cfg(feature = "security")]
     {
-        if let Some(ref plugin) = shared.security_plugin {
+        // off 档 loop 级裁决（2026-12-02 安全档位批）：与主/集群 loop 同源
+        // 单点（loop_security_enabled）——off 期间新建的项目 loop 同样不挂
+        // 管线；既有项目 loop 不随主 Agent 重启，维持到 gateway 进程重启
+        // （诚实边界，档位计划 §2.2.1）。
+        if super::loop_security_enabled(shared)
+            && let Some(ref plugin) = shared.security_plugin
+        {
             agent_loop.set_security_plugin(plugin.clone());
         }
         // 免打扰运行时态挂项目 loop（同主 loop——项目会话不是安全旁路，
@@ -621,12 +627,17 @@ pub fn build_agent_loop_from_spec(
     // 围栏接开关闸——与 auditor 同一 EditorAccessState 的 fence_gate，
     // Full Access 开 → 界外读族放行，双开 → 界外写删族放行（判定与审批
     // 层 evaluate 同源）；security 裁剪或未装配 = None 旧行为。
+    // off 档 loop 级裁决：闸随管线一起关（off 时 auditor 不在 picture）。
     #[cfg(feature = "security")]
-    let editor_gate = shared
-        .security_plugin
-        .as_ref()
-        .and_then(|p| p.auditor().editor_access())
-        .map(|e| e.fence_gate());
+    let editor_gate = if super::loop_security_enabled(shared) {
+        shared
+            .security_plugin
+            .as_ref()
+            .and_then(|p| p.auditor().editor_access())
+            .map(|e| e.fence_gate())
+    } else {
+        None
+    };
     #[cfg(not(feature = "security"))]
     let editor_gate = None::<std::sync::Arc<dyn Fn(&str, bool) -> bool + Send + Sync>>;
     tool_config.workspace_boundary = Some(Arc::new(nemesis_agent::loop_tools::WorkspaceBoundary {
@@ -713,7 +724,7 @@ pub fn build_agent_loop_from_spec(
             nemesis_agent::knowledge_decl_section(&khandle.get())
         }));
     }
-    // 记忆分域：namespace 空（main/项目镜像）维持 剥离——增强
+    // 记忆分域：namespace 空（main/项目镜像）维持剥离——增强
     // 内存是主 workspace 资产，行为零变化；非空（自建 agent `agents/<id>`）
     // 挂本域 manager（jsonl 与向量库都落自己域），主 corpus 不可见。增强
     // 内存总开关关（shared.memory_manager=None）= 全域一致关闭，自建域
@@ -836,8 +847,10 @@ pub fn build_agent_loop_from_spec(
     // wired.669，晚约 170ms）——构建期急读必空。故挂槽版闸（from_slot）：
     // approve 时点才解析 manager，调用时槽早已填齐；槽真空（审批装配缺席）
     // = deny fail-closed（闸内 WARN 揪出），绝不静默放行。
+    // BUG-20261204-046：守卫加 memory_manager（与 executor 构造同源）——
+    // memory 功能关闭时 executor 合法缺席，拦下调用防 assembly-order WARN 误报。
     #[cfg(all(feature = "memory", feature = "security"))]
-    if shared.security_plugin.is_some() {
+    if shared.security_plugin.is_some() && shared.memory_manager.is_some() {
         agent_loop.set_memory_approval_gate(Arc::new(
             crate::commands::gateway::GatewayMemoryGate::from_slot(shared.approval_slot.clone()),
         ));
@@ -1052,9 +1065,16 @@ pub(super) fn spawn_approval_observer_once(
         }
         wired.push(std::sync::Arc::downgrade(&plugin));
     }
+    let weak_plugin = std::sync::Arc::downgrade(&plugin);
     handle.spawn(async move {
         // 50ms × 1200 = 60s 封顶。网关装配在启动即挂 manager，60s 绰绰有余。
+        // 仅持 Weak<SecurityPlugin>：调用方停机释放插件后下一拍（≤50ms）即自然退出，
+        // 既不延长插件寿命、也不遗留 60s timer 进 runtime shutdown，且不耦合全局
+        // TERMINAL_CANCEL（避免与并行测试的 OnceLock 取消相互干扰）。
         for _ in 0..1200 {
+            let Some(plugin) = weak_plugin.upgrade() else {
+                return;
+            };
             if let Some(mgr) = plugin.auditor().get_approval_manager() {
                 let wrapped =
                     nemesis_agent::cc_hooks::ObservingApprovalManager::new(mgr, bridge);
@@ -1066,12 +1086,13 @@ pub(super) fn spawn_approval_observer_once(
                 );
                 return;
             }
+            drop(plugin);
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         // 放弃时撤掉判重记录：后续 loop 重建可重试（原旗标超时路径同样
         // 未置位，保持重试语义）。
         if let Ok(mut wired) = WIRED_PLUGINS.lock() {
-            wired.retain(|w| w.as_ptr() != std::sync::Arc::as_ptr(&plugin));
+            wired.retain(|w| w.as_ptr() != weak_plugin.as_ptr() && w.strong_count() > 0);
         }
         warn!(
             "[AgentFactory] approval observer gave up after 60s: no approval manager appeared (approval still works, just unobserved)"

@@ -1,4 +1,4 @@
-// Windows 基线专用（nightly 实证）：golden 基线把 环境
+// Windows 基线专用（nightly 实证）：golden 基线把环境
 // 快照段的 Windows 平台块（platform: windows / default_shell: cmd /
 // time_cmd: date /t…）整段钉死（归一化清单规则 4 只归一时间行，且头部
 // 「平台路径分隔符不出现在任何录制面」的假设不覆盖该段平台行变化），
@@ -11,9 +11,9 @@
 // golden transcript = 解剖的等价性最强证据：每个场景把**全部可观测输出
 // 向量**录成一份 JSON 基线（事件向量 / provider 实收 messages+tool_defs /
 // observer 事件 / instance history / chat_log jsonl 行 / boundary sidecar
-// 行）， 各 PR 重放后归一化逐字节 diff 必须为零。
+// 行），各 PR 重放后归一化逐字节 diff 必须为零。
 //
-// 基线在 物理拆分后的语义零变化代码上录制（nemesis-agent 2278 全绿），
+// 基线在物理拆分后的语义零变化代码上录制（nemesis-agent 2278 全绿），
 // 入库于 `loop/testdata/golden/<scenario>.json`。重录：GOLDEN_RECORD=1
 // cargo test -p nemesis-agent golden（仅允许伴随行为变更 PR）。
 //
@@ -509,7 +509,7 @@ fn assemble(scenario: &str, run: ScenarioRun) -> GoldenTranscript {
     }
 }
 
-// --- 场景（场景集；锚点对照见文件头 表） ---
+// --- 场景（场景集；锚点对照见文件头表） ---
 
 /// 纯问答：单轮 Accept 落地（6981 出口主路径）。
 #[tokio::test]
@@ -920,5 +920,44 @@ async fn golden_cancel_top() {
         instance,
     };
     golden_assert("cancel_top", assemble("cancel_top", run));
+    cleanup_golden_files();
+}
+
+// BUG-20261204-023：温度键接活的接缝行为测试——config.json 显式
+// agents.defaults.temperature 必须经世代读进入真实 turn 的 ChatOptions
+// （主循环 run_loop chat_opts 构造点）。golden 场景无 config_path 落缺省
+// 0.7（快照零漂移），本场景单独驱动显式值。
+
+#[tokio::test]
+async fn temperature_config_reaches_captured_chat_options() {
+    // 与 golden 场景同协议：turn 驱动会写共享 chat_log/boundary 侧车
+    // （session_key() 单例路径），必须持进程级串行锁 + 前后清理，
+    // 否则并发 golden 转录读到本测试插入的行（turn_start detail=""
+    // 漂移实录：全量跑 golden_max_turns/length_budget 交错红）。
+    let _g = GOLDEN_LOCK.lock();
+    cleanup_golden_files();
+    let (provider, calls) = GoldenCaptureProvider::new(vec![assistant("ok")]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::json!({"agents": {"defaults": {"temperature": 0.3}}}).to_string(),
+    )
+    .expect("write config");
+    drive_with_capture_provider(
+        Box::new(provider),
+        calls.clone(),
+        golden_config(),
+        |loop_| loop_.set_config_path(cfg_path),
+        "hi",
+    )
+    .await;
+    let calls = calls.lock().unwrap();
+    assert!(!calls.is_empty(), "至少一次 provider 实收调用");
+    assert_eq!(
+        calls[0].temperature,
+        Some(0.3),
+        "config 显式 temperature=0.3 必须原样进入 ChatOptions"
+    );
     cleanup_golden_files();
 }

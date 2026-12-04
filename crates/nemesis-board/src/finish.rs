@@ -6,7 +6,7 @@
 //!   缺口）。①②（终态闭包/fail_class）刻意不在入口：in-flight 子单在场
 //!   时缺陷闸（停车泊车）/ review_issue 父单分流 / FAIL 返工承接链必须
 //!   照常跑——这是既有收口链测试钉住的行为（零回归合同），谓词在入口挡
-//!   ①② 会让 缺陷漏停车、返工链哑火。⑤ 在入口保留旧 cancelled 检查
+//!   ①② 会让缺陷漏停车、返工链哑火。⑤ 在入口保留旧 cancelled 检查
 //!   语义（不烧 LLM token 提前让位）。
 //! - **收口面** [`evaluate_parent_finish`]（完整五条件）——web
 //!   `sync_one_parent` 全 done 垫升闸 + `review_parent_issue` Pass 臂落
@@ -169,14 +169,18 @@ pub fn evaluate_parent_entry_finish(store: &BoardStore, subtree: &[Issue]) -> Ve
 
     // ③ 无活跃派发：queued/running 在途即阻塞（终态历史派发不算——重派
     //    预算结余由既有 round 语义管，这里只看「还有没有人在干」）。
+    //    dispatch 读取失败按在途保守处理（BUG-20261121-009：与②同款
+    //    「宁阻塞不盲收口」公理——读失败当「无人在干」= 收口闸 fail-open，
+    //    在途工作被盲收口吞掉）。
     let inflight: Vec<String> = subtree
         .iter()
-        .filter_map(|c| {
-            store
-                .get_active_dispatch(c.id)
-                .ok()
-                .flatten()
-                .map(|d| format!("{}（task {} {}）", c.number, d.task_id, d.state))
+        .filter_map(|c| match store.get_active_dispatch(c.id) {
+            Ok(Some(d)) => Some(format!("{}（task {} {}）", c.number, d.task_id, d.state)),
+            Ok(None) => None,
+            Err(e) => Some(format!(
+                "{0}（dispatch 读取失败，保守按在途阻塞：{e}）",
+                c.number
+            )),
         })
         .collect();
     if !inflight.is_empty() {
@@ -194,7 +198,16 @@ pub fn evaluate_parent_entry_finish(store: &BoardStore, subtree: &[Issue]) -> Ve
     for c in subtree {
         let comments = match store.list_comments(c.id) {
             Ok(v) => v,
-            Err(_) => continue, // 读失败不造 ④ 假缺口（保守面由调用方兜底）
+            // 读失败按未决保守处理（BUG-20261121-009：与②同款「宁阻塞
+            // 不盲收口」——原注释「保守面由调用方兜底」不实，三个调用方
+            // 均直接消费谓词返回值，读失败当「无未决」= ④闸 fail-open）。
+            Err(e) => {
+                pending.push(format!(
+                    "{0}：（评论读取失败，保守按未决阻塞：{e}）",
+                    c.number
+                ));
+                continue;
+            }
         };
         let items: Vec<String> = unadjudicated_unknown_batches(&comments)
             .into_iter()

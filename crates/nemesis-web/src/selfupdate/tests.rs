@@ -150,7 +150,7 @@ fn release_body_commit_extraction() {
 
 // 发布列表同源解析（check / apply 单一权威源）
 
-/// 复评整改 回归锁：首条 release 无主包资产、更旧的第二条有 →
+/// 复评整改回归锁：首条 release 无主包资产、更旧的第二条有 →
 /// resolve 落在第二条，meta（tag/body commit/下载 URL）同源——check 展示
 /// 与 apply 实际下载从此指向同一对象。
 #[test]
@@ -491,7 +491,7 @@ fn rollback_update_exe_side_real_rollback_not_noop() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
-/// plugins 回滚全舞步（清单驱动， 修复后语义）：backup 归位（同名让位先
+/// plugins 回滚全舞步（清单驱动，修复后语义）：backup 归位（同名让位先
 /// 删）→ 清单 new_install 条目清理（用户自装件不受伤——不在清单 = 不动）→
 /// staging 双目录收尾；二次调用幂等 = noop 前缀。
 #[test]
@@ -619,7 +619,7 @@ fn rollback_w0_prime_staged_without_backup_keeps_original() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
-/// 回归锁（外评 部分失败重试窗口反演）：首轮回滚在 z.dll 上
+/// 回归锁（外评部分失败重试窗口反演）：首轮回滚在 z.dll 上
 /// 失败（运行中映射），a.dll 已归位；重试轮 a.dll 的 backup 已不在——清单
 /// Replaced 条目 backup 缺席 = 已归位，跳过。修复前差集推断会把已归位的
 /// a.dll 当 new-only 删掉。
@@ -1049,6 +1049,42 @@ fn wait_for_pid_exit_returns_fast_for_dead_pid() {
 fn wait_for_pid_exit_timeout_for_self() {
     // 自身 PID 恒存活 → 等到超时返回 false（1s 上限控制测试时长）。
     assert!(!wait_for_pid_exit(std::process::id(), 1_000));
+}
+
+/// 串行化读写 `NEMESISBOT_SELFUPDATE_WAIT_PID` 的测试，避免多线程并行踩 env。
+static WAIT_PID_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// BUG-20261203-003：锁前等待入口（ungated）在 env 缺席与死 PID 下均立即放行。
+#[test]
+fn lock_pre_wait_env_absent_or_dead_pid_proceeds() {
+    let _guard = WAIT_PID_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: 持 WAIT_PID_ENV_LOCK 串行操作测试私有 env 键，退出前还原。
+    unsafe {
+        std::env::remove_var("NEMESISBOT_SELFUPDATE_WAIT_PID");
+    }
+    assert!(
+        wait_old_process_before_lock(),
+        "env 缺席 = 非受控重启，放行"
+    );
+
+    #[cfg(windows)]
+    let dead_pid: Option<u32> = Some(u32::MAX);
+    #[cfg(not(windows))]
+    let dead_pid: Option<u32> = std::fs::read_to_string("/proc/sys/kernel/ns_last_pid")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|last| last.saturating_add(1000));
+
+    if let Some(pid) = dead_pid {
+        unsafe {
+            std::env::set_var("NEMESISBOT_SELFUPDATE_WAIT_PID", pid.to_string());
+        }
+        let ok = wait_old_process_before_lock();
+        unsafe {
+            std::env::remove_var("NEMESISBOT_SELFUPDATE_WAIT_PID");
+        }
+        assert!(ok, "死 PID（{pid}）等待立即成功，放行取锁");
+    }
 }
 
 // feature=selfupdate：zip 解包 + apply 前置闸（离线可达的三闸）
@@ -1586,7 +1622,7 @@ mod gated {
         );
     }
 
-    /// journal 旧文件兼容： 之前的 journal JSON（无 target_manifest 键）
+    /// journal 旧文件兼容：之前的 journal JSON（无 target_manifest 键）
     /// 必须能反序列化（serde default 空 = 无清单，收口不写 applied 副本）。
     #[test]
     fn journal_without_target_manifest_field_loads() {
@@ -2583,8 +2619,11 @@ mod gated {
     /// 成功臂；env 为进程全局，测试内设置后立即清除）。
     #[test]
     fn boot_wait_pid_env_with_dead_pid_continues() {
+        let _guard = super::WAIT_PID_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let ws = tmp_dir("boot-wait-env");
-        // SAFETY: 单线程测试片段内设置/清除；其他测试不读该键
+        // SAFETY: 持 WAIT_PID_ENV_LOCK 串行操作测试私有 env 键，退出前还原。
         unsafe {
             std::env::set_var("NEMESISBOT_SELFUPDATE_WAIT_PID", "4000000000");
         }

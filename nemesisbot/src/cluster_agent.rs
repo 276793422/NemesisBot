@@ -392,7 +392,7 @@ async fn execute_new_task(
     // 交付捕获前置：档案任务在 exec 副本内定格 git 基线（
     // 根修——副本是裸文件树，无基线则成功交付的捕获恒缺席）。基线 SHA
     // 接住透传给交付捕获——重入靠持久化锚点取回真基线，HEAD 会被 worker
-    // 合法提交移动（BUG C 后半， 实证）。失败 warn 后任务照常（交付
+    // 合法提交移动（BUG C 后半，实证）。失败 warn 后任务照常（交付
     // 证据缺席可观测，不阻断主链路）。
     let mut exec_baseline_sha: Option<String> = None;
     if let Some(dir) = context.tool_path_base.as_ref() {
@@ -807,7 +807,7 @@ async fn resume_task(
     }
     // 二期：续行前快照（差值 = 本续行轮消耗）。旧注释「原任务用量已在
     // execute_new_task 成功回调时报过」是假的——async 挂起路径没有成功回调，
-    // 首跳用量自 起由 async_usage_stash 随任务记录暂存，最终
+    // 首跳用量自起由 async_usage_stash 随任务记录暂存，最终
     // 回调时合并上报（此前多跳任务的首跳消耗从未回传 A 端）。
     let carried_usage = task.async_usage_stash.clone();
     let usage_before = snapshot_session_usage(agent_loop, &task.source.session_key);
@@ -888,7 +888,7 @@ async fn resume_task(
             &format!("child={}", child_task_id),
         );
 
-        // 二次 async：暂存更新为 已承接首跳 + 本续行轮 的累计（逐跳累加，
+        // 二次 async：暂存更新为已承接首跳 + 本续行轮的累计（逐跳累加，
         // 最终回调一次合并上报）。本轮差值取不到（未装配 data_store）时
         // 保留已有暂存，不吞账。
         let merged = match extract_task_usage(agent_loop, &task.source.session_key, &usage_before) {
@@ -1529,7 +1529,7 @@ fn count_llm_rounds(events: &[AgentEvent]) -> usize {
 /// 回调成功 → `persister.delete(task_id)` 清理 set_running 占位；回调失败
 /// （对端宕机等）→ `persister.set_result` 落盘真实结果，A 端重启后的恢复
 /// 轮询（query_task_result）才能查到。此前直连裸 send_callback，真实结果
-/// 从不落盘 → 恢复链在生产 work-queue 路径下失效（真机 发现）。
+/// 从不落盘 → 恢复链在生产 work-queue 路径下失效（真机发现）。
 async fn send_task_callback(
     rpc_client: Option<&RpcClient>,
     result_persister: Option<&dyn TaskResultPersister>,
@@ -1738,9 +1738,9 @@ async fn deliver_files_back(
     }
 }
 
-/// P2A（双端真机 根修）：终结失败分类——error 回调负载
+/// P2A（双端真机根修）：终结失败分类——error 回调负载
 /// 携带结构化 `fail_class`，A 端验收重派决策据此避免同 worker 同模型盲目
-/// 重派（能力类失败重派同节点大概率原样复现： 校验预算耗尽连烧两轮
+/// 重派（能力类失败重派同节点大概率原样复现：校验预算耗尽连烧两轮
 /// 重派预算）。分类权威 = 各终结路径的稳定文本前缀（loop.rs 生成侧与此
 /// 处消费侧同步演化，tests 钉死契约）：
 /// - `validation_budget`：工具参数校验连续失败（loop.rs 校验预算耗尽停轮）
@@ -1757,7 +1757,7 @@ async fn deliver_files_back(
 ///   loop 硬停与入口拒接两类文案同前缀
 ///   [`nemesis_agent::token_budget::SESSION_TOKEN_BUDGET_MARKER`]；master
 ///   board_review 识别后转人工不重派
-/// - `mandate_violation`（b， 三期）：mandate 执行面守卫
+/// - `mandate_violation`（b，三期）：mandate 执行面守卫
 ///   终局（时限/token 预算/调用次数超限，稳定前缀
 ///   [`nemesis_agent::mandate_guard::MANDATE_VIOLATION_MARKER`]）——授权
 ///   状态不变时重放大概率复现，board_review 按能力类失败处理；②b 起
@@ -1769,7 +1769,7 @@ async fn deliver_files_back(
 /// - `resource_conflict`（② b）：worker 自报 `失败类别：资源冲突`
 ///   ——[TOUCH] 声明外的并发资源竞争；换节点或错峰重派有意义
 /// - `unknown_side_effect`（② b）：副作用后果不明——当前无 B 端自动
-///   生产者（worker 六词无对应项，留待人工标记/ Replanner 面），
+///   生产者（worker 六词无对应项，留待人工标记/Replanner 面），
 ///   A 端 KNOWN 白名单 + 冻结策略映射已备（识别即冻结不自动重派）
 /// - `exec_failed`：其它失败（兜底；环境特征不命中仍落此类）。success 回
 ///   调返回 None（不落字段）。

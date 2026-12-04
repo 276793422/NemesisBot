@@ -848,7 +848,6 @@ fn test_inject_agent() {
 #[test]
 fn test_bot_service_config_default() {
     let config = BotServiceConfig::default();
-    assert!(config.security_enabled);
     assert!(!config.forge_enabled);
     assert!(!config.cluster_enabled);
     assert!(config.workspace.as_os_str().is_empty());
@@ -1513,7 +1512,6 @@ fn test_init_components_all_disabled_optional() {
     let svc = BotService::new(BotServiceConfig {
         config_path,
         workspace: dir.path().to_path_buf(),
-        security_enabled: false,
         ..BotServiceConfig::default()
     });
     start_resilient(&svc);
@@ -2355,8 +2353,8 @@ fn test_validate_config_not_loaded() {
 // - 650-654（start() init_components 失败 arm）：init_components
 //   唯一的 Err 是 config_file 为 None（bot_service.rs:1231），而走到
 //   前提是 load_config 成功（会把 config_file 置 Some；
-//   校验失败自 起降级不拦，但其两个「未加载/
-//   未解析」臂在 成功后本就不可达，models 臂不依赖 config_file
+//   校验失败自起降级不拦，但其两个「未加载/
+//   未解析」臂在成功后本就不可达，models 臂不依赖 config_file
 //   存在性）→ 650-654 只有在 load_config 成功但 config_file 又是 None 的
 //   矛盾状态下才可达。
 // ============================================================

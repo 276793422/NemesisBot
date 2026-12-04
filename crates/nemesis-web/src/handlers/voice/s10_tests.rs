@@ -1,6 +1,6 @@
 //! voice.rs 非豁免行覆盖（quality-hardening goal 冲刺，2026-08-25）。
 //!
-//! 与 wweb2_tests 同款子模块声明以获得私有项访问。聚焦 豁免范围之外的：
+//! 与 wweb2_tests 同款子模块声明以获得私有项访问。聚焦豁免范围之外的：
 //! WSAPI dispatch 提取臂、start/stop 状态机（通过注入会话/令牌到全局状态）、
 //! 配置读写（config.toml / config.voice.json / config.chat.json）、
 //! 纯逻辑 helper（handle_tts_failure / punctuate_if_loaded）、push 广播 spawn 路径。

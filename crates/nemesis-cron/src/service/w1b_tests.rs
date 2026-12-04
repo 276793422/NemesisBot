@@ -655,7 +655,7 @@ async fn test_bug41_fire_loop_pause_in_handler_leaves_no_phantom_next_run() {
     let paused2 = paused_out.clone();
     svc.set_on_job(move |job: &CronJob| {
         fired2.fetch_add(1, Ordering::SeqCst);
-        // 生产 语义镜像：pause 自己（enabled=false 落盘）+ 诚实 Err。
+        // 生产语义镜像：pause 自己（enabled=false 落盘）+ 诚实 Err。
         let paused = pause_handle.pause_job(&job.id);
         paused2.store(if paused { 1 } else { 2 }, Ordering::SeqCst);
         Err("[定时任务] 已自动暂停".to_string())
@@ -702,7 +702,7 @@ async fn test_bug41_fire_loop_pause_in_handler_leaves_no_phantom_next_run() {
 }
 
 /// b：delete_after_run 是 kind=="at" 的派生旗标，换调度必须
-/// 重算——at→周期 改期若保留旧 true，任务首次成功触发即被 retain 静默删除
+/// 重算——at→周期改期若保留旧 true，任务首次成功触发即被 retain 静默删除
 /// （周期任务无声消失）。update_job 与 patch_job 两条改期路径都钉。
 #[test]
 fn test_bug41_schedule_change_rederives_delete_after_run() {
@@ -846,7 +846,7 @@ async fn test_w1b_fire_loop_delete_after_run_error_keeps_job() {
     assert_eq!(after.state.history.len(), 1);
     assert_eq!(after.state.history[0].status, "error");
     // 留证必须伴随停摆——enabled=true + 过期 at_ms 的僵尸
-    // 会在下次启动被 recompute_next_runs 的 子句复活，每次重启重放。
+    // 会在下次启动被 recompute_next_runs 的子句复活，每次重启重放。
     assert!(
         !after.enabled,
         "failed delete_after_run job must be disabled (evidence kept, no restart replay)"
@@ -980,10 +980,10 @@ async fn test_fire_loop_survives_persist_failure() {
 #[test]
 fn test_w1b_mutator_save_window_cannot_clobber_concurrent_ok_effect() {
     // 红证：(update_job) 在「mutate 后 drop 锁 → save」
-    // 的窗口内，(patch_job) 可完成 mutate+save（整 store 快照包含 的
-    // mutation 并成功落盘、返回 Ok）；随后 的 save 失败回滚把 已 Ok
+    // 的窗口内，(patch_job) 可完成 mutate+save（整 store 快照包含的
+    // mutation 并成功落盘、返回 Ok）；随后的 save 失败回滚把已 Ok
     // 的效果从内存抹掉——Ok 方效果丢失 + 内存/盘分叉。修复后 save 与
-    // mutate 同锁， 必须排在 完整临界区之后（红断言转绿）。
+    // mutate 同锁，必须排在完整临界区之后（红断言转绿）。
     let (_dir, path) = tmp_store_path("cron.json");
     let svc = Arc::new(CronService::new(&path));
     let job = svc
@@ -992,15 +992,15 @@ fn test_w1b_mutator_save_window_cannot_clobber_concurrent_ok_effect() {
 
     // 回归锁（修复后语义）：mutator 的 mutate→save→回滚
     // 全程持同一把 store 锁，save 窗口内并发 mutator 物理上只能排队到临界
-    // 区之后——修复前「 update 落盘失败回滚抹掉 已 Ok patch」的交错
-    // 可达（红证left:"j" right:"t2-name"， 借 drop-锁-再-save 的
-    // 缝隙插队 Ok）；修复后 在 的持锁 save 停顿窗口内发起也必须等
+    // 区之后——修复前「 update 落盘失败回滚抹掉已 Ok patch」的交错
+    // 可达（红证left:"j" right:"t2-name"，借 drop-锁-再-save 的
+    // 缝隙插队 Ok）；修复后在的持锁 save 停顿窗口内发起也必须等
     // 临界区（含回滚）完成，其 Ok 干净落在回滚后的状态上，clobber 结
     // 构性不可达。
-    // 事件驱动等 真实进入持锁 save 停顿窗口（此刻 排队等 store 锁）；
-    // 盲 sleep 时钟假设在慢调度下让 先消费旗标 → 断言翻转假红
-    // （BUG-20261202-036）。 走完临界区后 才 mutate+save（旗标
-    // 已被消费光）→ Ok。旗标若移到 之后：主线程自身会阻塞在 的锁
+    // 事件驱动等真实进入持锁 save 停顿窗口（此刻排队等 store 锁）；
+    // 盲 sleep 时钟假设在慢调度下让先消费旗标 → 断言翻转假红
+    // （BUG-20261202-036）。走完临界区后才 mutate+save（旗标
+    // 已被消费光）→ Ok。旗标若移到之后：主线程自身会阻塞在的锁
     // 竞争上，永远无法在 save 期间 arm——那正是修复后的世界。
     svc.persist_delay_ms.store(1000, Ordering::SeqCst);
     svc.persist_fail_next.store(true, Ordering::SeqCst);
@@ -1020,7 +1020,7 @@ fn test_w1b_mutator_save_window_cannot_clobber_concurrent_ok_effect() {
         "T1 必须在超时内进入持锁 save 停顿窗口"
     );
 
-    // patch（修复后形态：阻塞排队到 完整临界区之后才执行）。
+    // patch（修复后形态：阻塞排队到完整临界区之后才执行）。
     let patched = svc.patch_job(
         &job.id,
         &CronJobPatch {

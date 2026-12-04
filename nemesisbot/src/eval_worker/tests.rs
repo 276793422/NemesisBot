@@ -382,7 +382,7 @@ fn tool_tag_serializes_with_all_report_fields() {
 
 // =========================================================================
 // 补测（quality-hardening goal 冲刺）：run() 入口错误路径。
-// 成功路径需要真 LLM（结构性，eval 命令的 e2e 在 批次覆盖）；
+// 成功路径需要真 LLM（结构性，eval 命令的 e2e 在批次覆盖）；
 // 这里钉三段失败链：①env 未设 ②config.json 坏 ③agent 工厂失败——
 // 全部要求 worker_error.txt 落盘（盒内 stderr 被 Start.exe 吞掉，这个
 // 文件是唯一诊断线索）。

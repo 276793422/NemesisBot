@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::test_tempdir;
 
 #[test]
 fn test_clean_content_passes() {
@@ -189,7 +190,7 @@ fn test_check_result_serialization() {
 /// 检查必须拦（单文件检查放行同样的包）。
 #[test]
 fn test_dir_check_blocks_script_hidden_in_scripts_dir() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     std::fs::write(
         dir.path().join("SKILL.md"),
         "# Safe Skill\nThis skill only reads files.",
@@ -224,7 +225,7 @@ fn test_dir_check_blocks_script_hidden_in_scripts_dir() {
 /// 干净多文件目录 → 不拦截，quality 评分照常产出（信息面不受扩面影响）。
 #[test]
 fn test_dir_check_clean_multifile_dir_passes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     std::fs::write(
         dir.path().join("SKILL.md"),
         "# Good Skill\nDoes useful things with the filesystem tools.",
@@ -248,7 +249,7 @@ fn test_dir_check_clean_multifile_dir_passes() {
 /// 评分/passed 规则与单文件完全同源（Low/Medium 只扣分不硬翻）。
 #[test]
 fn test_dir_check_medium_warnings_pass_with_attribution() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     std::fs::write(dir.path().join("SKILL.md"), "# Skill").unwrap();
     // RECN-004（systeminfo，Low）+ RECN-002（ps aux，Medium）——无 High/Critical。
     std::fs::write(dir.path().join("probe.sh"), "systeminfo\nps aux").unwrap();

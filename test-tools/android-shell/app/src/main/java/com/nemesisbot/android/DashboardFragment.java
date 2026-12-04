@@ -20,10 +20,14 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.fragment.app.Fragment;
 
+import org.json.JSONObject;
+
 import java.io.BufferedReader;
+import java.io.FileInputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 
 /**
  * Page 2: WebView displaying the NemesisBot Dashboard.
@@ -104,7 +108,8 @@ public class DashboardFragment extends Fragment {
                 // Hide all loading UI, show only WebView
                 loadingContainer.setVisibility(View.GONE);
                 webView.setVisibility(View.VISIBLE);
-                Log.i(TAG, "Dashboard loaded: " + url);
+                // S5 同类补齐：loadUrl URL 含 #__dashboard_token，logcat 同样剥除 # 后。
+                Log.i(TAG, "Dashboard loaded: " + redactUrlHash(url));
             }
 
             @Override
@@ -185,7 +190,18 @@ public class DashboardFragment extends Fragment {
     }
 
     /**
-     * Read both web port and auth_token from config.json.
+     * S5 单一真相源：剥除 URL hash 片段（含 #__dashboard_token）再写 logcat。
+     */
+    private static String redactUrlHash(String url) {
+        if (url == null) return "";
+        int hashIdx = url.indexOf('#');
+        return hashIdx >= 0 ? url.substring(0, hashIdx) + "#<redacted>" : url;
+    }
+
+    /**
+     * Read both web port and auth_token from config.json via JSONObject.
+     * S11：替代旧 indexOf(",") 手刮，杜绝对象末字段截断或全局跨段误匹配；
+     * S5 同类补齐：不再把 auth_token 明文打进 logcat。
      * Returns [port, authToken].
      */
     private String[] readWebConfigFromConfig(BinaryManager bm) {
@@ -195,47 +211,30 @@ public class DashboardFragment extends Fragment {
             java.io.File configFile = bm.getConfigFile();
             if (!configFile.exists()) return new String[]{null, null};
 
-            BufferedReader reader = new BufferedReader(new java.io.FileReader(configFile));
             StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = reader.readLine()) != null) {
-                sb.append(line);
-            }
-            reader.close();
-            String content = sb.toString();
-
-            // Find auth_token
-            int tokenIdx = content.indexOf("\"auth_token\"");
-            if (tokenIdx >= 0) {
-                int colonIdx = content.indexOf(":", tokenIdx);
-                int commaIdx = content.indexOf(",", tokenIdx);
-                if (colonIdx > 0 && commaIdx > colonIdx) {
-                    token = content.substring(colonIdx + 1, commaIdx).trim()
-                        .replace("\"", "").trim();
-                    Log.d(TAG, "Parsed auth_token: " + token);
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(new FileInputStream(configFile), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    sb.append(line).append('\n');
                 }
             }
 
-            // Find channels.web.port
-            int channelsIdx = content.indexOf("\"channels\"");
-            if (channelsIdx >= 0) {
-                int webIdx = content.indexOf("\"web\":", channelsIdx);
-                if (webIdx >= 0) {
-                    int braceIdx = content.indexOf("{", webIdx);
-                    if (braceIdx >= 0) {
-                        int portIdx = content.indexOf("\"port\"", braceIdx);
-                        int closeBrace = content.indexOf("}", braceIdx);
-                        if (portIdx > 0 && portIdx < closeBrace) {
-                            int colonIdx = content.indexOf(":", portIdx);
-                            int commaIdx2 = content.indexOf(",", portIdx);
-                            if (colonIdx > 0 && commaIdx2 > colonIdx) {
-                                port = content.substring(colonIdx + 1, commaIdx2).trim()
-                                    .replace("\"", "").trim();
-                                Log.d(TAG, "Parsed web port: " + port);
-                            }
-                        }
+            JSONObject root = new JSONObject(sb.toString());
+            JSONObject channels = root.optJSONObject("channels");
+            JSONObject web = channels != null ? channels.optJSONObject("web") : null;
+            if (web != null) {
+                if (web.has("port") && !web.isNull("port")) {
+                    String rawPort = String.valueOf(web.get("port")).trim();
+                    if (!rawPort.isEmpty()) {
+                        port = rawPort;
                     }
                 }
+                String rawToken = web.optString("auth_token", "").trim();
+                if (!rawToken.isEmpty()) {
+                    token = rawToken;
+                }
+                Log.d(TAG, "Parsed web config: port=" + port + ", hasToken=" + (token != null));
             }
         } catch (Exception e) {
             Log.w(TAG, "Failed to read config: " + e.getMessage());
@@ -252,9 +251,7 @@ public class DashboardFragment extends Fragment {
         }
         // S5（2026-10-14 审计）：token 在 URL hash 里——整条打进 logcat 会
         // 进共享缓冲（adb logcat / bug report 可读）。日志只留 # 之前的部分。
-        int hashIdx = url.indexOf('#');
-        Log.i(TAG, "Loading dashboard: "
-            + (hashIdx >= 0 ? url.substring(0, hashIdx) + "#<redacted>" : url));
+        Log.i(TAG, "Loading dashboard: " + redactUrlHash(url));
         tvError.setVisibility(View.GONE);
         loading.setVisibility(View.VISIBLE);
         webView.setVisibility(View.VISIBLE);

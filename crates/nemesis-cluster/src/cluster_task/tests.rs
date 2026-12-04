@@ -1134,7 +1134,7 @@ fn queue_outcome_tag(o: &DequeueOutcome) -> &'static str {
 
 // ---：conv 文件损坏恢复必须有可见信号 --------------------
 // 写侧 write_file_atomic 原子，读侧遇到的损坏只剩外部篡改/历史残留/磁盘问题
-// （session 坏档 WARN 同族口径， 的漏网点）。跳过语义不变：
+// （session 坏档 WARN 同族口径的漏网点）。跳过语义不变：
 // 任务照常恢复（不炸、不带半吊子上下文），但 WARN 必须在。
 
 #[derive(Clone)]

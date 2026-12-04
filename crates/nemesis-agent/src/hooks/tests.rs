@@ -8,7 +8,7 @@
 //! - ③ security/Forge 行为不变 → `handle_tool_call_no_hooks_unchanged`
 //!   （无钩子路径结果字节不变）+ 既有全量回归
 //! - ④ 旁路覆盖 → loop_executor.rs 为 legacy 零生产构造（已留指针注释，
-//!   见 hooks.rs 模块文档「覆盖范围与旁路」）； 只读并行批内部逐个调
+//!   见 hooks.rs 模块文档「覆盖范围与旁路」）；只读并行批内部逐个调
 //!   `handle_tool_call`，自动被同一插入点覆盖（loop/tests.rs 并发测试）。
 //!
 //! 另外钉住文档化的不对称语义：pre 对**每次分发尝试**都跑（含未知工具名，

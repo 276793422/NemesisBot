@@ -1,9 +1,11 @@
 <script setup lang="ts">
 // L8（devtool-upgrade 阶段 7）：PTY 内嵌终端（dashboard 终端 tab）。
 //
-// 后端：`/ws/pty?token=`（nemesis-web/src/pty.rs，`terminal` feature +
-// config `terminal.enabled` 双闸）。协议：Binary 帧 = PTY 原始字节；
-// Text 帧 = control JSON（本页只发 resize；ping/pong 心跳可选）。
+// 后端：`/ws/pty`（nemesis-web/src/pty.rs，`terminal` feature +
+// config `terminal.enabled` 双闸）。S26 首帧认证：连接后先发
+// `{"type":"auth","token":...}` 文本帧，auth_ok 后 shell 才接通（协议
+// 单一真相源 nemesis_utils::ws_first_auth）。协议：Binary 帧 = PTY 原始
+// 字节；Text 帧 = control JSON（本页只发 resize；ping/pong 心跳可选）。
 //
 // 诚实边界（与后端模块头一致）：交互 shell 无法逐命令审批，信任级 =
 // dashboard 登录用户；全部 I/O 审计落 `<workspace>/logs/terminal/`，
@@ -16,6 +18,7 @@ import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
 import { useAuthStore } from '../stores/auth'
 import { wsUrl } from '../lib/appBase'
+import { buildAuthFrame } from '../lib/wsAuthFrame'
 
 const { request } = useWSAPI()
 const toast = useToast()
@@ -71,25 +74,28 @@ let term: Terminal | null = null
 let fit: FitAddon | null = null
 let resizeObserver: ResizeObserver | null = null
 let disposed = false
+// S26 首帧认证窗口闸：auth_ok 前 resize/control 帧会被服务端按 auth 失败
+// 计数（3 次断开），一律不发。
+let ptyAuthed = false
 
-function ptyUrl(): string {
+function ptyToken(): string {
   // token 真相源 = auth store 的内存 token（本会话主 WS 正是用它通过认证）。
   // localStorage 仅为兜底。历史坑（2026-10-18）：plugin-ui __DASHBOARD_TOKEN__
   // 注入会话曾从不写 localStorage，只读兜底会拿到空/过期值 → /ws/pty 401；
   // 2026-11-13 起 autoLogin 成功也落盘（见 stores/auth.ts），空值窗口已闭，
   // 内存优先仍保留（取最新认证态，防 token 轮换后的旧值）。
   const auth = useAuthStore()
-  const token = auth.token || localStorage.getItem('nemesisbot_auth_token') || ''
+  return auth.token || localStorage.getItem('nemesisbot_auth_token') || ''
+}
+
+function ptyUrl(): string {
+  // S26：URL 不携带任何凭据（query 参数零语义）——认证在连接内首帧完成。
   const backend = (window as any).__DASHBOARD_BACKEND__
-  const base = backend
-    ? 'ws://' + backend + '/ws/pty'
-    : wsUrl('/ws/pty')
-  const qs = token ? '?token=' + encodeURIComponent(token) : ''
-  return base + qs
+  return backend ? 'ws://' + backend + '/ws/pty' : wsUrl('/ws/pty')
 }
 
 function sendResize() {
-  if (!ws || ws.readyState !== WebSocket.OPEN || !fit || !term) return
+  if (!ws || ws.readyState !== WebSocket.OPEN || !ptyAuthed || !fit || !term) return
   try { fit.fit() } catch { /* 容器不可见时 fit 抛错，忽略 */ }
   ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }))
 }
@@ -97,24 +103,38 @@ function sendResize() {
 function connect() {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return
   status.value = 'connecting'
+  ptyAuthed = false
   ws = new WebSocket(ptyUrl())
   ws.binaryType = 'arraybuffer'
 
+  const sock = ws
+
   ws.onopen = () => {
-    status.value = 'connected'
-    term?.writeln('')
-    sendResize()
+    // S26 首帧认证：凭据在 auth 帧体，auth_ok 前不发任何业务帧
+    sock.send(buildAuthFrame(ptyToken()))
   }
 
   ws.onmessage = (ev) => {
     if (typeof ev.data === 'string') {
-      // control JSON（pong 等）——本页只关心展示，忽略未知控制帧
+      let frame: { type?: string } | null = null
+      try { frame = JSON.parse(ev.data) } catch { return }
+      if (frame?.type === 'auth_ok') {
+        ptyAuthed = true
+        status.value = 'connected'
+        term?.writeln('')
+        sendResize()
+      } else if (frame?.type === 'auth_err') {
+        term?.write('\r\n\x1b[31m[认证被拒：凭据无效]\x1b[0m\r\n')
+        sock.close()
+      }
+      // 其余 control JSON（pong 等）——本页只关心展示，忽略
       return
     }
     term?.write(new Uint8Array(ev.data))
   }
 
   ws.onclose = () => {
+    ptyAuthed = false
     status.value = 'disconnected'
     term?.write('\r\n\x1b[90m[连接已断开]\x1b[0m\r\n')
   }
@@ -126,6 +146,7 @@ function connect() {
 
 function disconnect() {
   if (ws) { ws.close(); ws = null }
+  ptyAuthed = false
   status.value = 'disconnected'
 }
 

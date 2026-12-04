@@ -73,6 +73,69 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+// ---------------------------------------------------------------------------
+// 跨主机重定向终止策略（内联复刻）
+//
+// 语义逐点对齐主仓单一真相源 `nemesis_utils::http_redirect::no_cross_host_redirect_policy`
+// （本插件是独立 workspace、零主仓依赖纪律，不能 path 依赖 nemesis-utils——
+// 漂移由本文件头注释 + registry_redirect_tests 锚定同值同语义）。背景：
+// reqwest 默认策略跨主机重定向只剥标准四头，本插件 sync_once 两请求都带
+// `bearer_auth(token)`（rendezvous 注册/拉成员的长期凭据），对端 302 会把
+// token 原样带到第三方主机。同源跟随（注册表自身 CDN/网关合规跳不断链），
+// 跨源 `stop()` 把 3xx 透传为最终响应（上层按非 2xx 诚实报错——token 不
+// 离开配置的注册表主机）。
+// ---------------------------------------------------------------------------
+
+/// 跳数上限（与 reqwest 默认 `Policy::limited(10)` 同值同语义）。
+pub(crate) const MAX_REDIRECT_HOPS: usize = 10;
+
+/// URL 的 origin 键 = `scheme://host:port`——同主机不同端口是不同凭据
+/// 接收面，一并拦（从紧方向，对齐真相源）。host/端口缺席 = None
+/// （裁决函数 fail-closed 终停）。
+pub(crate) fn redirect_origin_key(url: &reqwest::Url) -> Option<String> {
+    Some(format!(
+        "{}://{}:{}",
+        url.scheme(),
+        url.host_str()?,
+        url.port_or_known_default()?
+    ))
+}
+
+/// 重定向裁决纯函数（测试面）：`true` = 跟随，`false` = 终止。跳数耗尽
+/// （`hops > MAX_REDIRECT_HOPS`，与 reqwest `limited(10)` 的 `len() > max`
+/// 同口径——首次判定 len=1 含初始 URL）或目标 origin 与首跳 origin 不同
+/// 时终止；origin 键缺席 fail-closed 终止。
+pub(crate) fn redirect_follow_decision(
+    first_origin: Option<&str>,
+    target_origin: Option<&str>,
+    hops: usize,
+) -> bool {
+    if hops > MAX_REDIRECT_HOPS {
+        return false;
+    }
+    match (first_origin, target_origin) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// 带凭据外呼 client 的重定向策略（本插件内联版）。
+fn no_cross_host_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt: reqwest::redirect::Attempt| {
+        let first_origin = attempt.previous().first().and_then(redirect_origin_key);
+        let target_origin = redirect_origin_key(attempt.url());
+        if redirect_follow_decision(
+            first_origin.as_deref(),
+            target_origin.as_deref(),
+            attempt.previous().len(),
+        ) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
 /// 单次同步：register 自己 + 拉全量成员（两请求一次往返语义）。
 ///
 /// 返回**含自己**的成员列表（调用方自过滤——保留全量便于观测 member_count）。
@@ -187,6 +250,9 @@ async fn run_loop(
     // 日志 + status.last_error 留痕，循环不启动优于无超时裸奔。
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
+        // sync_once 两请求均带 bearer_auth（长期凭据）——跨源重定向终停
+        // 防线（本文件头注释；S27 全量兜底扫确认缺口补位）。
+        .redirect(no_cross_host_redirect_policy())
         .build()
     {
         Ok(c) => c,

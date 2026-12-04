@@ -751,16 +751,15 @@ impl WebServer {
 
     /// M1a: spawn the tool-event pump if a receiver was injected. Called
     /// from `start`/`start_with_shutdown` alongside the status loop.
-    fn start_agent_event_pump(&self) {
-        let Some(rx) = self.agent_event_rx.as_ref().map(|rx| rx.resubscribe()) else {
-            return;
-        };
+    fn start_agent_event_pump(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let rx = self.agent_event_rx.as_ref().map(|rx| rx.resubscribe())?;
         let session_manager = self.session_manager.clone();
         let event_hub = self.event_hub.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             pump_agent_events(rx, session_manager, event_hub).await;
         });
         tracing::info!("[AgentEventPump] tool-event pump started");
+        Some(handle)
     }
 
     /// Build the Axum router with all routes.
@@ -989,6 +988,24 @@ impl WebServer {
             // verify_token** —— token 即凭据（分享链接发给无凭据的接收方），
             // 未知/撤销/会话已删一律 404；见 crate::share 模块头。
             .route("/api/share/{token}", get(crate::share::handle_api_share));
+
+        // 配置备份传输面（2026-12-03 off 档批后补）：备份 zip 上传
+        // （config.import 浏览器通道，64MB 上限 + 1MB 余量）+ 导出包下载。
+        // security 关：路由整体退出编译（IoT 裁剪无 zip 面）。
+        #[cfg(feature = "security")]
+        let router = router
+            .route(
+                "/api/upload/config-zip",
+                axum::routing::post(crate::handlers::config::handle_config_zip_upload).layer(
+                    axum::extract::DefaultBodyLimit::max(
+                        crate::handlers::config::CONFIG_ZIP_BODY_LIMIT_BYTES,
+                    ),
+                ),
+            )
+            .route(
+                "/api/config/export/download",
+                axum::routing::get(crate::handlers::config::handle_config_export_download),
+            );
 
         // webhook 事件源（2026-11-16 事件源扩展 P1）：外部系统 POST 推送。
         // **token 即凭据**（/api/share/ 同款公开端点先例）——token 与
@@ -1457,19 +1474,6 @@ impl WebServer {
             listen_addr = %self.config.listen_addr,
             "[WebServer] Starting web server"
         );
-        self.running
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-
-        let _status_handle = start_publish_status_loop(
-            self.event_hub.clone(),
-            self.session_count.clone(),
-            self.config.version.clone(),
-            self.start_time,
-            self.running.clone(),
-        );
-        // M1a: tool events → Dashboard WS push + EventHub (no-op if the
-        // gateway never injected a receiver).
-        self.start_agent_event_pump();
 
         let addr: SocketAddr = self.config.listen_addr.parse().map_err(|e| {
             tracing::error!(
@@ -1493,12 +1497,29 @@ impl WebServer {
         let actual_addr = listener
             .local_addr()
             .map_err(|e| format!("failed to get local addr: {}", e))?;
+
+        self.running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _bg_guard = ServerBackgroundGuard {
+            running: self.running.clone(),
+            status_handle: start_publish_status_loop(
+                self.event_hub.clone(),
+                self.session_count.clone(),
+                self.config.version.clone(),
+                self.start_time,
+                self.running.clone(),
+            ),
+            // M1a: tool events → Dashboard WS push + EventHub (no-op if the
+            // gateway never injected a receiver).
+            pump_handle: self.start_agent_event_pump(),
+        };
+
         tracing::info!("[WebServer] Listening on {}", actual_addr);
         // 缺陷 12 修复（2026-09-23）：必须以 with_connect_info 形态挂服务——
         // webhook handler（限流/审计）提取 ConnectInfo<SocketAddr>，裸 Router
         // 形态下该扩展不存在，POST/GET /api/workflow/webhook/:name 必 500，
         // webhook 功能整体不可用。
-        axum::serve(
+        let serve_res = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
@@ -1506,7 +1527,15 @@ impl WebServer {
         .map_err(|e| {
             tracing::error!("[WebServer] Server error: {}", e);
             format!("server error: {}", e)
-        })?;
+        });
+
+        // serve 退出（正常/出错）：唤醒长寿命连接面任务（SSE/WS/relay 泵），
+        // running 与状态循环/事件泵由 _bg_guard Drop 对称收口。
+        self.event_hub.signal_shutdown();
+        if let Some(ref relay) = self.relay {
+            relay.shutdown();
+        }
+        serve_res?;
         Ok(actual_addr)
     }
 
@@ -1522,19 +1551,6 @@ impl WebServer {
             listen_addr = %self.config.listen_addr,
             "[WebServer] Starting web server with graceful shutdown"
         );
-        self.running
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-
-        let _status_handle = start_publish_status_loop(
-            self.event_hub.clone(),
-            self.session_count.clone(),
-            self.config.version.clone(),
-            self.start_time,
-            self.running.clone(),
-        );
-        // M1a: tool events → Dashboard WS push + EventHub (no-op if the
-        // gateway never injected a receiver).
-        self.start_agent_event_pump();
 
         let addr: SocketAddr = self.config.listen_addr.parse().map_err(|e| {
             tracing::error!(
@@ -1559,6 +1575,22 @@ impl WebServer {
             .local_addr()
             .map_err(|e| format!("failed to get local addr: {}", e))?;
 
+        self.running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _bg_guard = ServerBackgroundGuard {
+            running: self.running.clone(),
+            status_handle: start_publish_status_loop(
+                self.event_hub.clone(),
+                self.session_count.clone(),
+                self.config.version.clone(),
+                self.start_time,
+                self.running.clone(),
+            ),
+            // M1a: tool events → Dashboard WS push + EventHub (no-op if the
+            // gateway never injected a receiver).
+            pump_handle: self.start_agent_event_pump(),
+        };
+
         // Send the actual address immediately so the caller knows the real port.
         if let Some(tx) = bound_tx {
             let _ = tx.send(actual_addr);
@@ -1566,18 +1598,64 @@ impl WebServer {
 
         tracing::info!("[WebServer] Listening on {}", actual_addr);
 
-        tokio::select! {
-            // 缺陷 12 修复（2026-09-23）：同 start()——with_connect_info 挂载，
-            // 否则 webhook handler 的 ConnectInfo 提取必 500。
-            result = axum::serve(
+        // 停机治理（2026-09-06_gateway-shutdown-tokio-timer-panic-noise）：
+        // 此前 `tokio::select!` 裸 drop `axum::serve(...)` 既未通知 hyper 停收连接，
+        // 又未取消 SSE/KeepAlive/状态发布定时器/事件泵/relay 维护循环，导致关停尾声
+        // 残留带 tokio timer 的脱管任务在 runtime 销毁期撞 timer panic。
+        // 改走 `with_graceful_shutdown` + `EventHub::signal_shutdown` + `RelayServer::shutdown`
+        // + 有界排空窗（2s，避免 Step 24 drain 窗口内仍保活的 Dashboard WS 或慢客户端
+        // 阻塞停机）；running 与状态循环/事件泵由 _bg_guard Drop 对称收口。
+        let running_on_shutdown = self.running.clone();
+        let event_hub_on_shutdown = self.event_hub.clone();
+        let relay_on_shutdown = self.relay.clone();
+        let (grace_tx, grace_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let serve_fut = std::future::IntoFuture::into_future(
+            axum::serve(
                 listener,
+                // 缺陷 12 修复（2026-09-23）：同 start()——with_connect_info 挂载，
+                // 否则 webhook handler 的 ConnectInfo 提取必 500。
                 app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            ) => {
-                result.map_err(|e| format!("server error: {}", e))?;
-            }
-            _ = shutdown_rx.recv() => {
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.recv().await;
                 tracing::info!("[WebServer] Shutdown signal received");
+                running_on_shutdown.store(false, std::sync::atomic::Ordering::SeqCst);
+                event_hub_on_shutdown.signal_shutdown();
+                if let Some(ref relay) = relay_on_shutdown {
+                    relay.shutdown();
+                }
+                let _ = grace_tx.send(());
+            }),
+        );
+
+        tokio::pin!(serve_fut);
+
+        let serve_res = tokio::select! {
+            result = &mut serve_fut => Some(result),
+            _ = grace_rx => {
+                match tokio::time::timeout(Duration::from_secs(2), &mut serve_fut).await {
+                    Ok(result) => Some(result),
+                    Err(_) => {
+                        tracing::debug!(
+                            "[WebServer] Graceful drain timed out after 2s; finishing server task"
+                        );
+                        None
+                    }
+                }
             }
+        };
+
+        // serve 退出（graceful 完成 / 2s drain 超时 / listener 出错）：幂等补发
+        // 停机信号唤醒残留连接面任务；running 与状态循环/事件泵由 _bg_guard
+        // Drop 对称收口。
+        self.event_hub.signal_shutdown();
+        if let Some(ref relay) = self.relay {
+            relay.shutdown();
+        }
+
+        if let Some(result) = serve_res {
+            result.map_err(|e| format!("server error: {}", e))?;
         }
         Ok(())
     }
@@ -1587,6 +1665,10 @@ impl WebServer {
         tracing::info!("[WebServer] Stopping web server");
         self.running
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.event_hub.signal_shutdown();
+        if let Some(ref relay) = self.relay {
+            relay.shutdown();
+        }
     }
 }
 
@@ -1968,10 +2050,15 @@ pub async fn handle_events_stream(
         .to_string()
     });
     let _running = state.running.clone();
+    let shutdown_token = state.event_hub.shutdown_token();
 
     let stream = async_stream::stream! {
         // 守卫移入生成器状态机：drop 即归还订阅计数（BUG-20261025-14）。
         let _subscription_guard = subscription_guard;
+        if shutdown_token.is_cancelled() {
+            tracing::debug!("[WebServer] SSE stream skipped (server shutting down)");
+            return;
+        }
         tracing::debug!("[WebServer] SSE stream started");
         // Send initial heartbeat
         let heartbeat_data = serde_json::json!({"ts": chrono::Local::now().to_rfc3339()});
@@ -1994,7 +2081,19 @@ pub async fn handle_events_stream(
 
         // Stream events from the event hub
         loop {
-            match receiver.recv().await {
+            if shutdown_token.is_cancelled() {
+                tracing::debug!("[WebServer] SSE stream closing on server shutdown");
+                break;
+            }
+            let recv_res = tokio::select! {
+                biased;
+                _ = shutdown_token.cancelled() => {
+                    tracing::debug!("[WebServer] SSE stream closing on server shutdown");
+                    break;
+                }
+                res = receiver.recv() => res,
+            };
+            match recv_res {
                 Ok(event) => {
                     // L10：ephemeral 事件（seq==0，publish_ephemeral）——无 id、
                     // 不推进 last_sent 游标、不参与重放去重；只投递在线订阅者
@@ -2522,8 +2621,21 @@ pub async fn pump_agent_events(
     session_manager: Arc<SessionManager>,
     event_hub: Arc<EventHub>,
 ) {
+    let shutdown_token = event_hub.shutdown_token();
     loop {
-        match rx.recv().await {
+        if shutdown_token.is_cancelled() {
+            tracing::debug!("[AgentEventPump] stopping on server shutdown");
+            break;
+        }
+        let recv_res = tokio::select! {
+            biased;
+            _ = shutdown_token.cancelled() => {
+                tracing::debug!("[AgentEventPump] stopping on server shutdown");
+                break;
+            }
+            res = rx.recv() => res,
+        };
+        match recv_res {
             Ok(event) => {
                 let mut data = match serde_json::to_value(&event) {
                     Ok(v) => v,
@@ -2965,9 +3077,31 @@ pub async fn pump_agent_events(
 // Publish status loop (periodic SSE status push)
 // ---------------------------------------------------------------------------
 
+/// RAII guard for background tasks spawned by `WebServer::start` /
+/// `start_with_shutdown`. Guarantees `running` is cleared and both the status
+/// publish loop (5s tokio timer) and agent event pump are aborted symmetrically
+/// on normal shutdown, serve error, or external future abort/drop.
+struct ServerBackgroundGuard {
+    running: Arc<AtomicBool>,
+    status_handle: tokio::task::JoinHandle<()>,
+    pump_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for ServerBackgroundGuard {
+    fn drop(&mut self) {
+        self.running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.status_handle.abort();
+        if let Some(handle) = self.pump_handle.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Start a background task that periodically publishes status events via SSE.
 ///
-/// The loop terminates when the `running` flag is set to `false`.
+/// The loop terminates immediately when `event_hub` receives a shutdown signal
+/// or when the `running` flag is set to `false`.
 pub fn start_publish_status_loop(
     event_hub: Arc<EventHub>,
     session_count: Arc<AtomicUsize>,
@@ -2976,11 +3110,27 @@ pub fn start_publish_status_loop(
     running: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let shutdown_token = event_hub.shutdown_token();
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         loop {
-            interval.tick().await;
+            if shutdown_token.is_cancelled() || !running.load(std::sync::atomic::Ordering::SeqCst) {
+                tracing::debug!(
+                    "[WebServer] Status publish loop stopping (server no longer running)"
+                );
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown_token.cancelled() => {
+                    tracing::debug!(
+                        "[WebServer] Status publish loop stopping on shutdown signal"
+                    );
+                    break;
+                }
+                _ = interval.tick() => {}
+            }
 
-            if !running.load(std::sync::atomic::Ordering::SeqCst) {
+            if shutdown_token.is_cancelled() || !running.load(std::sync::atomic::Ordering::SeqCst) {
                 tracing::debug!(
                     "[WebServer] Status publish loop stopping (server no longer running)"
                 );
@@ -3130,8 +3280,10 @@ fn auth_exempt_path(path: &str) -> bool {
         || path == "/api/relay/status"
 }
 
-/// 从请求提取 token：`X-Auth-Token` 头 → `?token=` 查询参数 →
-/// `Authorization: Bearer`。查询参数兜底 EventSource（SSE 无法携带自定义头）。
+/// 从请求提取 token：`X-Auth-Token` 头 → `Authorization: Bearer`。
+/// S26：`?token=` 查询参数接受路径已整体移除（凭据不进 URL——代理/访问
+/// 日志泄露面；缺凭据 loud 401，不留兼容期）。浏览器 EventSource 的
+/// SSE 接入改走 fetch-based（自定义头），前端 `useSSE.ts` 已迁移。
 fn extract_request_token(req: &axum::extract::Request) -> Option<String> {
     if let Some(v) = req
         .headers()
@@ -3139,16 +3291,6 @@ fn extract_request_token(req: &axum::extract::Request) -> Option<String> {
         .and_then(|v| v.to_str().ok())
     {
         return Some(v.to_string());
-    }
-    #[derive(serde::Deserialize)]
-    struct TokenQuery {
-        token: Option<String>,
-    }
-    if let Ok(q) = axum::extract::Query::<TokenQuery>::try_from_uri(req.uri())
-        && let Some(t) = q.token.as_deref()
-        && !t.is_empty()
-    {
-        return Some(t.to_string());
     }
     if let Some(v) = req
         .headers()
@@ -3165,31 +3307,34 @@ fn extract_request_token(req: &axum::extract::Request) -> Option<String> {
 /// 已注册路由）。空 expected token 恒放行（`verify_token` 文档化约定——默认
 /// 部署与既有测试零影响）；非空 token 时 REST 与 `/ws` 信任边界一致（此前
 /// token 只保护 `/ws`，`/api/config`、`/api/chat/stream` 等全部裸奔）。
-/// workflow-chat 的 WS 升级（`<ws_path>?workflow_chat=&pwd=`）自带
-/// per-workflow 密码闸（`websocket_handler`），不持 dashboard token——**只对
-/// WS 路径放行**；其余路径带 `workflow_chat=` 照常鉴权（否则构成查询参数
-/// 旁路，任何端点拼上该键即可绕过整个 auth 闸）。
+/// S26 后三条 WS 升级面的凭据闸整体下沉到连接内首帧认证（见函数体注释）——
+/// HTTP 层对升级路径放行、凭据不进 query（workflow-chat 凭据同样在 auth
+/// 帧体，query 特判已退役）。
 pub(crate) async fn auth_middleware(
     AxumState(state): AxumState<Arc<AppState>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
     ws_path: &str,
 ) -> axum::response::Response {
-    let is_workflow_chat_upgrade = req.uri().path() == ws_path
-        && req
-            .uri()
-            .query()
-            .map(|q| q.split('&').any(|p| p.starts_with("workflow_chat=")))
-            .unwrap_or(false);
-    if is_workflow_chat_upgrade || auth_exempt_path(req.uri().path()) {
+    // S26：三条 WS 升级面（主 `/ws`、`/ws/pty`、`/ws/vm-display`）的凭据闸
+    // 已下沉到连接内首帧认证态机（`ws_auth::authenticate_socket`）——升级
+    // 请求不再携带凭据（query token 接受路径整体移除），HTTP 层放行升级，
+    // 未认证连接进不了业务会话（auth_err + 断开；原 401 语义等价迁移）。
+    // drive-by 闸对升级请求由各升级 handler 自己跑（三处均在场）。
+    // workflow-chat 凭据同样在 auth 帧体（`verify_first_frame_auth`），
+    // query 特判退役。
+    let is_ws_upgrade = req.uri().path() == ws_path
+        || req.uri().path() == "/ws/pty"
+        || req.uri().path() == "/ws/vm-display";
+    if is_ws_upgrade || auth_exempt_path(req.uri().path()) {
         return next.run(req).await;
     }
     // BUG-20261130-094：HTTP 控制面 drive-by 闸（与 WS 三升级面 + websocket
     // 通道同源谓词 `bootstrap_driveby_allowed`，R3473 只闸了 WS 升级面）。
     // REST 面同样受「引导凭据 × 浏览器 drive-by」：CORS 预检放行依赖
     // config.cors.json（`allow_localhost` 缺省 true = 任意本机端口 origin
-    // 可过预检），鉴权 token 可走 `?token=` 查询参数（免自定义头 = 免
-    // 预检）——引导态 token 是已知常量/空，预检与鉴权双闸皆虚设。此处
+    // 可过预检）——引导态 token 是已知常量/空，预检闸虚设（S26 起 REST
+    // 面也不收 `?token=`，凭据只走头，此面无旁路）。此处
     // 服务端同源校验不依赖浏览器 CORS 语义；正式凭据态闸关（token 即
     // 访问控制，反代/远程拓扑零影响）。
     if !nemesis_utils::ws_origin::bootstrap_driveby_allowed(

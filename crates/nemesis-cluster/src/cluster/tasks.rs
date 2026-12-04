@@ -107,7 +107,7 @@ impl Cluster {
     }
 
     /// 构造期安装 TaskManager 路由钩子：恢复轮询 sweep 三分支、默认回调
-    /// handler 兜底臂与 清理 tick 的 安全网判死（都是拿不到
+    /// handler 兜底臂与清理 tick 的安全网判死（都是拿不到
     /// `&Cluster` 的旁路 settle 点）经 `task_manager.fire_route_record(...)`
     /// 补记账。闭包捕获 Arc 化的 route_stats/route_recorded——与回调漏斗
     /// 共用同一状态与去重集，双路径绝不双计。幂等覆盖（重复构造/重启安全）。
@@ -505,7 +505,7 @@ impl Cluster {
 
     // -- Accessors ------------------------------------------------------------
 
-    // 注：config() 已删除（LOW-19， 四轮审计）——返回 OnceLock
+    // 注：config() 已删除（LOW-19，四轮审计）——返回 OnceLock
     // 静态 DEFAULT 的死 API，与实例真实配置（config.cluster.json / peers.toml
     // 装载态）零关联，唯一「调用方」是断言其返回假默认值的测试；留着只会
     // 误导读者以为能拿到运行时配置。
@@ -796,7 +796,7 @@ impl Cluster {
                     // 自报运行时后端形态（None = 未宣告，
                     // 旧对端不读未知键，兼容）。
                     "runtime_backend": runtime_backend,
-                    // #2 三档基线：自报安全基线档位（None = 未宣告，
+                    // #2 档位基线：自报安全基线档位（None = 未宣告，
                     // 旧对端不读未知键，兼容）。
                     "security_level": security_level,
                     // 自报 agent 实体清单（announce 子对象同源携带）。
@@ -1351,7 +1351,7 @@ pub(super) async fn poll_stale_pending_tasks(
     // cluster.start() 先于二者），秒级 RPC 查询跨越注入窗口后 done 分支拿
     // 过期 None 静默跳过 publish。 sqlite 持久化使在途任务直接出现在首
     // tick（此前 in-memory store 重启为空、 重建注册只能赶上第二 tick），
-    // 该竞态被 实证暴露。
+    // 该竞态被实证暴露。
     bus: &Arc<Mutex<Option<Arc<dyn MessageBus>>>>,
     include_young: bool,
     // 恢复交付回调——done 分支 confirm 前置闸，见
@@ -1748,7 +1748,7 @@ pub(super) struct ClusterPeerResolver {
 
 /// 纯函数核：候选端点是否落在本节点自身 endpoint 上。
 ///
-/// 判定 = **端口全匹配** 且（主机为回环 或 主机在本机 IP 集合内）。
+/// 判定 = **端口全匹配** 且（主机为回环或主机在本机 IP 集合内）。
 /// 同机多节点（cluster-uat / 本地双实例）靠端口区分——裸 IP 判定会把
 /// 合法同机对端误杀。`host` 允许携带端口（取 host 部分；IPv6 带端口的
 /// `[::1]:8080` 取括号内——2026-11-14 审查发现 #3：旧实现 `split(':').next()`

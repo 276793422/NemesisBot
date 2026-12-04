@@ -751,7 +751,7 @@ fn test_resolved_codex_model_debug() {
     assert!(debug.contains("gpt-4o"));
 }
 
-// 二次回归 回归锁：function_call_output 的 output 必须是字符串，
+// 二次回归回归锁：function_call_output 的 output 必须是字符串，
 // Parts 走文本视图 + 诚实注记（同族），无 base64 泄漏；Text 形态保持原字节。
 #[test]
 fn test_build_request_body_tool_output_with_parts_degrades_to_text_note() {
@@ -1361,4 +1361,29 @@ async fn test_codex_json_body_stall_hits_wall_clock_deadline() {
     // JSON 臂（服务端忽略 stream 回整包）：半截 body 后静默。
     let addr = spawn_stalling_server("application/json", b"{\"id\":").await;
     assert_codex_stall_yields_timeout(format!("http://{addr}")).await;
+}
+
+// R2099 横向排查（BUG-20261121-016 同族）：codex lane Responses usage
+// 负值钳 0——敌意/故障端点负报数不流入计价。
+#[test]
+fn test_parse_codex_response_negative_usage_clamped() {
+    let data = serde_json::json!({
+        "output": [{"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "hi"}]}],
+        "usage": {
+            "input_tokens": -5,
+            "output_tokens": -3,
+            "input_tokens_details": {"cached_tokens": -8}
+        }
+    });
+    let resp = parse_codex_response(&data);
+    let u = resp.usage.expect("usage 应存在");
+    assert_eq!(u.prompt_tokens, 0, "负 input 钳 0");
+    assert_eq!(u.completion_tokens, 0, "负 output 钳 0");
+    assert_eq!(
+        u.cached_tokens,
+        Some(0),
+        "负 cached 钳 0（既有 clamp 上界联动）"
+    );
+    assert_eq!(u.total_tokens, 0);
 }

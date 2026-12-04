@@ -365,7 +365,7 @@ pub(crate) fn budget_breach(
     // 防 u64::MAX as i64 回绕成 -1 让任何存活时间都误判超支）。
     // （第 6 轮审计）：created_at 是 store::now() 的 unix
     // **秒**（store.rs:111），曾直接从毫秒 now 里减——差值恒带 ~1.77e12
-    // ms 的单位偏移，配了墙钟预算的父单**刚建单即报超支**， 保险丝第
+    // ms 的单位偏移，配了墙钟预算的父单**刚建单即报超支**，保险丝第
     // 三维形同虚设且永远误熔断。秒→毫秒显式换算后作差。
     if budget.wall_clock_budget_secs > 0 {
         let now_ms = std::time::SystemTime::now()
@@ -496,7 +496,7 @@ pub(crate) fn decide_review_action(
 }
 
 // ---------------------------------------------------------------------------
-// P2A 能力类失败保护（双端真机 根修）：worker 上报的结构化
+// P2A 能力类失败保护（双端真机根修）：worker 上报的结构化
 // fail_class 驱动重派决策——能力类失败（validation_budget / escalation）在
 // 同一 worker/模型上是确定性失败形态，同目标重派大概率原样复现（
 // 校验预算耗尽连烧两轮重派预算）。
@@ -625,7 +625,7 @@ pub(super) fn capability_fail_hint(fc: &str) -> &'static str {
 }
 
 /// 评审上下文：一段评审 fresh（`allow_selfcheck=true`，配置闸在
-/// review_issue 内现读）； 二段评审带 evidence 且 `allow_selfcheck=false`
+/// review_issue 内现读）；二段评审带 evidence 且 `allow_selfcheck=false`
 /// ——取证只带一程，二段结论直接处置（防取证-评审乒乓死循环）。
 /// `retry` = 已消耗的评审自身失败自动重评次数
 ///（failure_retries 预算记账，随重评链传递）。

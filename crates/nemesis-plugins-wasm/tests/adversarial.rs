@@ -166,7 +166,7 @@ fn ctx() -> ExecContext {
 
 fn manager_with(limits: PluginLimits, secrets: Arc<dyn SecretResolver>) -> Arc<PluginManager> {
     common::ensure_host_dll();
-    let ws = tempfile::tempdir().expect("tempdir");
+    let ws = common::test_tempdir();
     let ws_path = ws.path().to_path_buf();
     std::mem::forget(ws); // 用例生命周期 = 进程生命周期；TempDir 泄漏免清理竞态
     // 测试形态 = 目录注入（生产 `new` 解析 exe 旁真实 plugins_wasm/，
@@ -181,7 +181,7 @@ async fn install_adversarial(
     mgr: &Arc<PluginManager>,
     wasm: &Path,
 ) -> Result<uninstall_guard::Guard, PluginError> {
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = stage_plugin(tmp.path(), ADVERSARIAL_TOML.to_string(), wasm).expect("stage");
     let installer = PluginInstaller::new(mgr.clone(), Arc::new(AutoApprove), None);
     let outcome = installer.install(&src, true).await?;
@@ -355,7 +355,7 @@ async fn secret_semantics_resolved_notfound_denied() {
 
 /// 安装 activity-log（trap marker 行为见其源码头注）。
 async fn install_observer(mgr: &Arc<PluginManager>, wasm: &Path) {
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = stage_plugin(tmp.path(), ACTIVITY_TOML.to_string(), wasm).expect("stage");
     let installer = PluginInstaller::new(mgr.clone(), Arc::new(AutoApprove), None);
     installer

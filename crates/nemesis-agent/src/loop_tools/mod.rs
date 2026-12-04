@@ -130,7 +130,7 @@ mod exec_capture_read_cap_tests;
 mod loop_tools_extra_tests;
 #[cfg(test)]
 mod skill_manage_tests;
-// install_skill 工具 漏斗接线回归（lockfile/origin
+// install_skill 工具漏斗接线回归（lockfile/origin
 // 记账凭证 + 门晚填槽时序 + slug/exists/force 语义）。
 #[cfg(test)]
 mod install_skill_funnel_tests;
@@ -255,3 +255,8 @@ mod mcp_discover_failure_tests;
 // multiedit 双 pair 单调用/knowledge=None 旁路零回归/热生效）。
 #[cfg(test)]
 mod knowledge_redirect_tests;
+
+// BUG-20261204-038：围栏 restrict 返回已解析形态（S24 同款收编活路径），
+// 消除「校验形态 ≠ IO 打开形态」表示漂移。
+#[cfg(test)]
+mod fs_boundary_return_tests;

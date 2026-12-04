@@ -665,7 +665,7 @@ async fn bug012_outer_cancel_during_read_does_not_flag_dirty_frame() {
 
 #[tokio::test]
 async fn test_w4c_stdio_garbage_line_skipped_times_out() {
-    // 起（devtool-upgrade）：服务器回一行非 JSON → 跳过继续读
+    //（devtool-upgrade）：服务器回一行非 JSON → 跳过继续读
     // （旧行为=解析失败 send_failed；垃圾行当 banner 容忍是本变更语义）。
     // 没有后续有效响应 → 按 deadline 超时。
     let script = r#"
@@ -1059,7 +1059,7 @@ fn browser_profile_args_untouched_without_opt_in() {
 }
 
 /// 空串 profile（防御臂）与已显式配置 `--user-data-dir`（空格与 `=` 两
-/// 形态， 修正补 `=` 判重）都不注入、不重复。
+/// 形态，修正补 `=` 判重）都不注入、不重复。
 #[test]
 fn browser_profile_args_skip_on_empty_or_user_configured() {
     let args = vec!["server.js".to_string()];

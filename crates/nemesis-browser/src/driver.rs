@@ -189,7 +189,11 @@ pub fn action_op_slug(action: &WebAction) -> &'static str {
         WebAction::Key { .. } => "network_upload",
         WebAction::Scroll { .. } => "network_upload",
         WebAction::ExtractText { .. } => "internal",
-        WebAction::Screenshot => "internal",
+        // BUG-20261204-003：screenshot 的效果面是落盘写
+        // （b64 → <workspace>/uploads/browser/shot_*.png，std::fs::write），
+        // 旧 internal 档让 plan 只读闸第三臂（op_override 写类 slug 表）
+        // 与 8 层管线双看漏——plan 模式下截图调用可真实落盘。
+        WebAction::Screenshot => "file_write",
         WebAction::WaitFor { .. } => "internal",
         // DOM 只读三动作与 extract_text 同级（免审批卡；审计照常——
         // 2026-11-18 DOM 只读动作计划 §3.5）。

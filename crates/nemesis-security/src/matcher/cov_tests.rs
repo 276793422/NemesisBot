@@ -113,7 +113,7 @@ fn exec_bucket_deny_any_segment_and_env_escape_blocked() {
 
 /// 显式 env 形 deny 规则命中本尊形态（未剥整串臂）：pattern 侧剥 env 的
 /// 只有 target，带 env 头的 pattern 只能靠未剥整串命中其字面输入——§九
-/// 声称的三臂联合在上移单一真相源时曾丢失（多角度审计批 抓回、
+/// 声称的三臂联合在上移单一真相源时曾丢失（多角度审计批抓回、
 /// 独立收敛），此锁钉死不丢第二次。
 #[test]
 fn exec_bucket_deny_env_form_pattern_matches_literal_target() {

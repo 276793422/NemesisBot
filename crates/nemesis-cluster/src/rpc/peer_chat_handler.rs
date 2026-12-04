@@ -28,7 +28,7 @@ use crate::rpc::client::RpcClient;
 pub const DEFAULT_LLM_TIMEOUT: Duration = Duration::from_secs(2 * 3600);
 
 /// `config.cluster.json` 的 `llm_timeout_secs` → B 端 LLM 等待超时
-/// （集群完备性加固 单一权威定义；此前 gateway 内联 0→24h、
+/// （集群完备性加固单一权威定义；此前 gateway 内联 0→24h、
 /// 本 handler 默认 2h、文档写「0=不限」三方不一致）。
 ///
 /// 语义以文档为准：**0 = 不限**（`Duration::MAX`，tokio timeout 永不触发）；
@@ -142,14 +142,14 @@ pub trait TaskResultPersister: Send + Sync {
     ) -> Result<(), String>;
     /// Delete a task result (after successful callback).
     fn delete(&self, task_id: &str) -> Result<(), String>;
-    /// 任务到达终态钩子（看板项目档案 goal /；默认 no-op 兼容既有
+    /// 任务到达终态钩子（看板项目档案 goal；默认 no-op 兼容既有
     /// 实现与测试 fake）。无论回调成功/失败、无论 legacy/work-queue 路径，
     /// 任务终结时都会被调用——gateway 侧适配器在此触发执行档案入队
     /// （TransferOutbox::enqueue）。
     fn on_task_terminal(&self, _task_id: &str, _source_node_id: &str) {}
 }
 
-/// 任务接收钩子（看板项目档案 goal / worker 侧档案工作副本）。work-queue
+/// 任务接收钩子（看板项目档案 goal worker 侧档案工作副本）。work-queue
 /// 路径在 `handle()` 收到任务时调用：payload 带 `_baseline_commit`（档案
 /// 管线派发）= 解包基线工作副本并返回 prompt 工作目录段（追加进任务
 /// content）；`None` = 非档案任务，既有行为零改动。
@@ -187,7 +187,7 @@ pub struct PeerChatHandler {
 impl PeerChatHandler {
     /// Create a new peer chat handler with the default 2-hour LLM timeout
     /// ([`DEFAULT_LLM_TIMEOUT`]；可经 config.cluster.json 的 `llm_timeout_secs`
-    /// 覆盖，0 = 不设超时。 修正：旧注释"59-minute"是错的，59 分钟是
+    /// 覆盖，0 = 不设超时。修正：旧注释"59-minute"是错的，59 分钟是
     /// RPC Client 的 ACK 等待上限，与 B 端 LLM 处理超时是两回事）。
     pub fn new(node_id: String) -> Self {
         Self {
@@ -238,7 +238,7 @@ impl PeerChatHandler {
         self.result_persister = Some(persister);
     }
 
-    /// Set the task receive hook（/ 档案工作副本；gateway 装配期一次）。
+    /// Set the task receive hook（档案工作副本；gateway 装配期一次）。
     pub fn set_task_receive_hook(&mut self, hook: Arc<dyn TaskReceiveHook>) {
         self.task_receive_hook = Some(hook);
     }
@@ -409,10 +409,12 @@ impl PeerChatHandler {
         //
         // When source_node_id is empty (rpc_meta.from absent), fall back to chat_id
         // alone. When chat_id is also missing, it's already "default" from step 4.
+        // BUG-20261204-045：node 段（空 from 分支 = chat 段）先经组件编码——
+        // 含 `/` 的 id 不再与相邻对撞出同一会话键（跨会话串读）。
         let sender_id = if source_node_id.is_empty() {
-            chat_id.clone()
+            encode_session_component(&chat_id)
         } else {
-            format!("{}/{}", source_node_id, chat_id)
+            format!("{}/{}", encode_session_component(&source_node_id), chat_id)
         };
 
         // 7. Enqueue to cluster agent or fall back to legacy LLM channel
@@ -802,11 +804,11 @@ async fn process_async(
 /// Attempt to send the callback to the source node. If all retries fail,
 /// persist the result locally.
 ///
-/// 收口（集群韧性真机复验 发现）：本函数是「回调成功 →
+/// 收口（集群韧性真机复验发现）：本函数是「回调成功 →
 /// 删除已落盘结果 / 回调失败 → 落盘真实结果」语义的统一定义，legacy
 /// 路径（process_async）与 work-queue 路径（cluster_agent）都必须走它。
 /// 此前 work-queue 路径直连裸 [`send_callback`]，B 端结果从不落盘、成功
-/// 后占位也不清理 → A 端恢复轮询永远拿到 running 占位， 恢复链在
+/// 后占位也不清理 → A 端恢复轮询永远拿到 running 占位，恢复链在
 /// 生产路径下失效。
 pub async fn send_callback_or_persist(
     rpc_client: Option<&RpcClient>,
@@ -863,7 +865,7 @@ pub async fn send_callback_or_persist(
         }
     }
 
-    // 任务终态钩子（/ 执行档案入队）：回调成功与否无关紧要——worker 侧
+    // 任务终态钩子（执行档案入队）：回调成功与否无关紧要——worker 侧
     // 档案推送不依赖 A 端是否收到本轮结果。source 为空时钩子内部诚实跳过。
     // 本调用立即返回：钩子实现（ClusterResultPersisterAdapter）内部已线程
     // 化重活（树杀+全树 diff，BUG-20261113-152），不在 async 上下文阻塞。
@@ -876,7 +878,7 @@ pub async fn send_callback_or_persist(
 ///
 /// `usage`（全自动流转 / 二期）：worker 本轮 token 用量（input/output
 /// JSON，serde 兼容——旧 master 忽略未知字段；无用量 = None，字段不落）。
-/// `fail_class`（P2A， 双端真机 根修）：结构化终结失败
+/// `fail_class`（P2A，双端真机根修）：结构化终结失败
 /// 分类（仅 error 回调携带，`None` = 不落字段——wire 兼容与 usage 同款）。
 /// A 端验收重派决策据此避免同 worker 同模型盲重派（能力类失败重派必复现）。
 /// `delivery`：worker 侧交付分支证据（ref/commit/tree/patch
@@ -981,6 +983,18 @@ pub async fn send_callback(
         "[PeerChat] All callback retries exhausted"
     );
     false
+}
+
+/// BUG-20261204-045：复合键组件编码——`%`→`%25`、`/`→`%2F`。
+/// `%` 优先转义保单射（否则 "a%2Fb" 与转义后的 "a/b" 撞形）；输出无裸
+/// `/`，使 `{node}/{chat}` join 对任意组件值单射（跨会话串读根修）；
+/// 无 `%`/`/` 的常规 id 恒等 = 存量会话键零迁移。
+fn encode_session_component(s: &str) -> String {
+    if s.contains('%') || s.contains('/') {
+        s.replace('%', "%25").replace('/', "%2F")
+    } else {
+        s.to_string()
+    }
 }
 
 // ---------------------------------------------------------------------------

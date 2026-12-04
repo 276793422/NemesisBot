@@ -20,8 +20,9 @@ fn test_validate_api_key_no_auth() {
         ..Default::default()
     };
     let ch = WebhookInboundChannel::new(config).unwrap();
-    assert!(ch.validate_api_key("anything"));
-    assert!(ch.validate_api_key(""));
+    // F9 fail-closed：未配置 api_key = 端点不开放，一律拒绝。
+    assert!(!ch.validate_api_key("anything"));
+    assert!(!ch.validate_api_key(""));
 }
 
 #[test]
@@ -179,9 +180,26 @@ fn test_validate_api_key_empty_vs_empty() {
         ..Default::default()
     };
     let ch = WebhookInboundChannel::new(config).unwrap();
-    // No auth required - any key works
-    assert!(ch.validate_api_key(""));
-    assert!(ch.validate_api_key("any-random-key"));
+    // F9 fail-closed：空配置拒绝空串和任意提供串。
+    assert!(!ch.validate_api_key(""));
+    assert!(!ch.validate_api_key("any-random-key"));
+}
+
+#[test]
+fn test_validate_api_key_fail_closed_and_exact_match() {
+    let default_ch = WebhookInboundChannel::new(WebhookInboundConfig::default()).unwrap();
+    assert!(!default_ch.validate_api_key(""));
+    assert!(!default_ch.validate_api_key("token"));
+
+    let authed = WebhookInboundChannel::new(WebhookInboundConfig {
+        api_key: "secret-key".to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(authed.validate_api_key("secret-key"));
+    assert!(!authed.validate_api_key(""));
+    assert!(!authed.validate_api_key("secret-ke"));
+    assert!(!authed.validate_api_key("secret-key!"));
 }
 
 #[test]

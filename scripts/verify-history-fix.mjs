@@ -25,11 +25,13 @@ const PORT = process.env.WS_PORT || '49000';
 const SID = process.env.HIST_SID || 'f4ef5e14-607c-473e-8c22-5ea6cf65b8a7';
 const FENCE_MS = 10000; // 与前端历史加载失败围栏同宽
 
-const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?token=${TOKEN}`);
+// S26 首帧认证：URL 恒净，auth_ok 后才发业务请求
+const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws`);
 let reqId = 0;
 const pending = new Map(); // request_id → {resolve, timer}
 let fail = null;
 const outboundTexts = [];
+let authed = false;
 
 function request(cmd, data, timeoutMs) {
   const id = `rq_${++reqId}`;
@@ -49,6 +51,12 @@ function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 ws.on('message', (buf) => {
   let j;
   try { j = JSON.parse(buf.toString()); } catch { return; }
+  if (!authed) {
+    if (j.type === 'auth_err') { console.error('[WS] auth rejected'); process.exit(1); }
+    if (j.type !== 'auth_ok') return;
+    authed = true;
+    return;
+  }
   // 线上帧形态（server.rs send_history_to_session）：ProtocolMessage
   // ("message","chat","history",data)——cmd 是 history，不是 history_response。
   if (j.type === 'message' && j.cmd === 'history' && j.data?.request_id && pending.has(j.data.request_id)) {
@@ -71,7 +79,14 @@ function report(ok, label, detail) {
 }
 
 ws.on('open', async () => {
-  console.log(`[WS] connected (scenario ${scenario}, sid=${SID})`);
+  ws.send(JSON.stringify(TOKEN ? { type: 'auth', token: TOKEN } : { type: 'auth' }));
+  await new Promise((res, rej) => {
+    const t = setTimeout(() => rej(new Error('auth timeout')), 12000);
+    const poll = setInterval(() => {
+      if (authed) { clearInterval(poll); clearTimeout(t); res(); }
+    }, 20);
+  });
+  console.log(`[WS] connected + authenticated (scenario ${scenario}, sid=${SID})`);
   if (scenario === 'A') {
     const t0 = Date.now();
     const resp = await request('history_request', { limit: 20, session_id: SID }, FENCE_MS);

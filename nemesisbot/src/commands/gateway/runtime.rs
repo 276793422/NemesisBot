@@ -183,6 +183,9 @@ pub(crate) struct RuntimeHandoff {
     /// 合成通道名（flow-engine 等）的审批卡落 Dashboard 而非静默丢弃
     /// （2026-11-02 publish 审批卡不可见根修）。
     pub enabled_channels: Vec<String>,
+    /// WebSocket 会话管理器（Step 24 在 turn drain 后收口：关闭全部活跃 WS
+    /// `ping_interval` 与 `send_queues` 并终止后台 cleanup 线程；测试桩传 None）。
+    pub web_session_manager: Option<Arc<nemesis_web::session::SessionManager>>,
 }
 
 /// 通道管理器停机槽（BUG-20261128-033）：Step 24 teardown 的同步通道停机臂
@@ -219,7 +222,7 @@ pub(crate) async fn run_runtime(
     web_display_host: String,
     real_port: i64,
     svc_mgr: Arc<nemesis_services::ServiceManager>,
-    web_handle: tokio::task::JoinHandle<()>,
+    mut web_handle: tokio::task::JoinHandle<()>,
     internal_cmd_rx: tokio::sync::mpsc::Receiver<nemesis_web::internal::InternalCommand>,
     runtime_handoff: RuntimeHandoff,
 ) -> Result<()> {
@@ -244,6 +247,7 @@ pub(crate) async fn run_runtime(
     let health_server = runtime_handoff.health_server;
     #[cfg(feature = "cluster")]
     let mut cluster_adapter = runtime_handoff.cluster_adapter;
+    let web_session_manager = runtime_handoff.web_session_manager;
 
     // 太微（taiwei，静态直链子系统）：runtime 相位起点 = exit 事件的
     // duration 计时原点。
@@ -745,8 +749,11 @@ pub(crate) async fn run_runtime(
             // P2: bridge the same approval manager to the agent's memory write/forget
             // gate — agent memory_store/forget now pop up for approval, never
             // bypassed by YOLO/auto. No-op if no memory executor was stashed.
+            // BUG-20261204-046：memory 功能关闭（memory_manager None）时 executor
+            // 合法缺席（出厂默认），守卫拦下调用防「assembly-order bug」WARN 误报；
+            // 守卫信号与 executor 构造同源，功能开但 stash 缺失仍由 WARN 揪出。
             #[cfg(feature = "memory")]
-            {
+            if shared_resources.memory_manager.is_some() {
                 // clone：adapter 的最后消费方在此之后（L9 selfupdate 装配块
                 // 也要一份——memory feature 开/关两种形态下都取 owned）。
                 agent_loop
@@ -943,7 +950,14 @@ pub(crate) async fn run_runtime(
                 // 已就绪的提醒由 Dashboard status 轮询承担（每次启动都提醒）。
                 let auto_mgr = mgr.clone();
                 tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    if !crate::commands::gateway::shutdown::terminal_loop_tick(
+                        crate::commands::gateway::shutdown::terminal_cancel_token(),
+                        tokio::time::sleep(std::time::Duration::from_secs(30)),
+                    )
+                    .await
+                    {
+                        return;
+                    }
                     // 下载代理调用时读盘（config.proxy.json selfupdate 段——
                     // 保存即对下次检查生效）。
                     let proxy = nemesis_config::proxy_file::load_selfupdate_proxy(
@@ -1461,7 +1475,14 @@ pub(crate) async fn run_runtime(
             let url = format!("http://{}:{}", web_display_host, real_port);
             let token = cfg.channels.web.auth_token.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                if !crate::commands::gateway::shutdown::terminal_loop_tick(
+                    crate::commands::gateway::shutdown::terminal_cancel_token(),
+                    tokio::time::sleep(std::time::Duration::from_millis(800)),
+                )
+                .await
+                {
+                    return;
+                }
                 info!("[Gateway] Bare launch: opening dashboard window");
                 let _ = open_plugin_window(&pm, "dashboard", &url, &token);
             });
@@ -2161,8 +2182,25 @@ pub(crate) async fn run_runtime(
         );
     }
 
-    // Abort background tasks
-    web_handle.abort();
+    // WebSocket 会话与 WebServer 任务优雅收口（2026-09-06_gateway-shutdown-tokio-timer-panic-noise）：
+    // 先于 runtime 退出显式调用 `SessionManager::shutdown()`，取消全部活跃 WS 读循环的
+    // `ping_interval` 定时器、关闭发送队列并终止 cleanup 线程（WS 客户端即时断连，
+    // axum graceful 排空不再被常驻连接挂住）；随后给 `with_graceful_shutdown` 有界
+    // 排空窗口（通常毫秒级退出；仍有常驻 WS/SSE 客户端未断时超时兜底 abort 并回收
+    // JoinHandle——ServerBackgroundGuard::drop 同步清理状态循环与运行标志）。
+    if let Some(ref sm) = web_session_manager {
+        sm.shutdown().await;
+    }
+    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut web_handle)
+        .await
+        .is_err()
+    {
+        tracing::debug!(
+            "[Gateway] Web server still draining after 2s (likely open WS/SSE); aborting"
+        );
+        web_handle.abort();
+        let _ = web_handle.await;
+    }
     agent_adapter.stop().ok();
     // L6++：项目常驻 loop 收尾（镜像主 agent stop：摘表 + stop + abort 任务）。
     projects_manager.stop_all();

@@ -8,7 +8,7 @@
 //! 评审没出结论就没有重派授权，unlimited_mode 只治理真实 verdict，见
 //! [`review_issue`] Err 分支注记）→ 三态分派（PASS/FAIL/UNSURE）。
 //!
-//! 全自动流转 追加：
+//! 全自动流转追加：
 //! - ** 执行型验收**：最近派发 worker 是本机节点且
 //!   `board.review.max_turns > 1` 时，评审 agent 以只读工具白名单最多
 //!   N 轮取证再下结论（远端 worker 一律纯文本，防读错工作区）。
@@ -54,7 +54,7 @@ use tracing::{debug, error, info, warn};
 /// 总预算，此处 4 倍只是不再二次截伤；子单评审仍走默认 64KB。
 const CLOSURE_WORKER_REPORT_MAX_BYTES: usize = 256 * 1024;
 
-/// estop 停车种类（释放 watcher 据此选复评入口； 加 Project 维度）。
+/// estop 停车种类（释放 watcher 据此选复评入口；加 Project 维度）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParkedKind {
     /// 子单评审。
@@ -139,7 +139,7 @@ pub struct BoardReviewDeps {
     /// 走 NodeIdentity 抽象，不再直读 cluster——核心下沉时抽象随核心走，
     /// cluster 字段只留传输/取证/结果存储职责）。
     pub identity: std::sync::Arc<dyn nemesis_workflow_core::identity::NodeIdentity>,
-    /// workspace 根（/ 锚点检查的路径安全边界：[CHECK] file: 类锚点
+    /// workspace 根（锚点检查的路径安全边界：[CHECK] file: 类锚点
     /// 只在此子树内解析；后续带工具实核/资产读取的评审形态同用此根）。
     pub workspace: PathBuf,
     /// home 根（config.json 读取：auto_review/auto_accept/max_redispatch
@@ -311,7 +311,7 @@ fn resolve_review_agent_loop(
 /// 内存表是 gateway 进程态，重启清零后 worker 取证回调
 /// 路由 miss → master 仍回 `Ok("received")` → worker 销毁唯一持久副本 →
 /// 证据蒸发、单据永久卡死 in_review。修复 = 路由键同步落 board store
-/// `selfcheck_pending` 表（[`Self:with_store`]）：`take` 内存 miss 时以
+/// `selfcheck_pending` 表（[`Self::with_store`]）：`take` 内存 miss 时以
 /// 持久行兜底路由；`status`/`response` 烧入后二段完成前再崩由
 /// [`selfcheck:sweep_selfcheck_pending`] 恢复重放。store 缺席（无 board
 /// feature 的测试形态）= 纯内存旧行为。
@@ -328,7 +328,7 @@ pub struct SelfcheckRegistry {
 
 impl SelfcheckRegistry {
     /// 纯内存形态（后仅测试使用——生产装配走
-    /// [`Self:with_store`] 挂持久层）。
+    /// [`Self::with_store`] 挂持久层）。
     #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
@@ -623,7 +623,7 @@ pub(super) fn arm_unattended_review_guard(
 }
 
 /// 执行一次完整验收。返回 `Ok(false)` = 未评审即跳过（配置关/状态已变/
-/// loop 未就绪/estop 冻结），`Ok(true)` = 评审闭环完成（含 取证挂起）。
+/// loop 未就绪/estop 冻结），`Ok(true)` = 评审闭环完成（含取证挂起）。
 async fn review_issue(
     deps: &BoardReviewDeps,
     issue_id: i64,
@@ -657,7 +657,7 @@ async fn review_issue(
         return Ok(false);
     }
 
-    // U-B：LLM 端点不可用封存闸——评审挂起（不烧 重评链）。
+    // U-B：LLM 端点不可用封存闸——评审挂起（不烧重评链）。
     // 挂起即写中断档案，恢复探针解封后逐单续评（review pending）。手动
     // review.retrigger 期间撞封存也走此路：诚实挂起 + 自动续做，意图不丢。
     if nemesis_web::handlers::board::unavailable::frozen_now() {
@@ -814,7 +814,7 @@ async fn review_issue(
     let round = dispatches.len().saturating_sub(1) as u64;
 
     // 转人工评论的 @人对象 = 创建者是人（admin）时 @ 创建者（impl-plan
-    // 「UNSURE @人 请求裁决」）；agent/system 创建者无人类可 @，退化
+    // 「UNSURE @人请求裁决」）；agent/system 创建者无人类可 @，退化
     // 为普通评论。
     let human_mention = if issue.creator.kind == "admin" {
         format!("@{} ", issue.creator.id)
@@ -1238,7 +1238,7 @@ async fn review_issue(
         // 键 = `{task_id}:branch`（生产唯一必然在场的交付行——peer_chat 回调
         // 收据 branch_delivery_inner 落账）；裸 task_id = 旧形态兼容回落
         // （人工转入/旧流程单/旧夹具）。裸键直合并 = 根修前
-        // 的错法：branch 行命名空间（9e9e06bf）早于 注记（27ba44a1），
+        // 的错法：branch 行命名空间（9e9e06bf）早于注记（27ba44a1），
         // 注记自上线起恒 miss 恒 WARN。
         let branch_key = format!("{task_id}:branch");
         let merged = db
@@ -1282,7 +1282,7 @@ async fn review_issue(
                 .join("\n")
         ));
     }
-    // 锚点全过 → 落 PASS 摘要评论（确定性审计痕迹， 断言锚点；语义
+    // 锚点全过 → 落 PASS 摘要评论（确定性审计痕迹，断言锚点；语义
     // 评审意见另行落评，两层不混）。失败路径的明细由 FAIL 分支评论承载。
     if !anchor_results.is_empty() && nemesis_board::all_passed(&anchor_results) {
         let pass_body = format!(
@@ -1340,7 +1340,7 @@ async fn review_issue(
     // 评审分镜（profession-capability-evolution）：按任务职能
     // 选 lens；禁令节文本服务端预取（vision/文本两路共用；NoTools 形态下
     // 评审员没有读文件工具，注入是唯一有牙齿的通路）。多检查员面板（>1）
-    // 走 异构三镜，镜 1（constraint）消费同一份预取文本——一并预取。
+    // 走异构三镜，镜 1（constraint）消费同一份预取文本——一并预取。
     // 职能无分镜且单检查员 = 历史形态，零读取。
     let review_lens = nemesis_prompts::board::review_lens_for_profession(
         issue.required_profession.as_deref().unwrap_or(""),
@@ -1576,7 +1576,7 @@ async fn review_issue(
                 // 故障（LLM 限流/端点抖动）自愈后重跑同一单据即可，不必打扰
                 // 人工。`board.review.failure_retries`（默认 1，0=关回旧行为）
                 // 预算内 → 落审计评论 + 延迟自动重评（ctx.retry 记账，重评
-                // 再失败预算耗尽才转人工）。重评不重派：与 教训（评审侧
+                // 再失败预算耗尽才转人工）。重评不重派：与教训（评审侧
                 // 故障不可放大成 worker 重写循环）方向相反，worker 不受影响。
                 // estop/状态已变守卫由 review_issue 入口闸天然覆盖（重评走
                 // 同一入口）。
@@ -1686,7 +1686,7 @@ async fn review_issue(
         }) {
             // 本机 worker / 本地档派发（接收者词 self / expert:<slug>，双档
             // B2 后本地账本 worker_id = 接收者词而非节点 id）：工件就在本机
-            // （本地执行根 = 项目目录工作树），取证走 执行型评审轮（或人工），
+            // （本地执行根 = 项目目录工作树），取证走执行型评审轮（或人工），
             // 不绕 peer_chat 自发自收——本地词若落下方集群取证臂，
             // dispatch_selfcheck 对着接收者词发 submit_peer_chat 必败
             // （⛔ 取证派发失败 → 转人工），全自动流转在本地档断裂。
@@ -1770,7 +1770,7 @@ async fn review_issue(
     // 记账，payload 可为 Null）不再满足闸——payload JSON 必须带 `delivery`
     // 结构（真走交付管线的 capture；普通 cluster_result 空壳行不算），
     // `delivery.commit`/`.tree` 非空（不可变交付点），`patch_truncated=true`
-    // ⇒ `patch_path` 非空（截断必有盘上留底， 既有契约复用）。缺口分档
+    // ⇒ `patch_path` 非空（截断必有盘上留底，既有契约复用）。缺口分档
     // 文案：无记录 / rejected / 无 delivery 结构（worker 未走交付管线或
     // 执行体未编译交付管线 checkpoint-git）/ 缺 commit·tree / 截断无留底。
     // typed 证据块加法演进：`delivery.files`
@@ -1782,11 +1782,11 @@ async fn review_issue(
     // 确定性派生，任何 git 交付都应可派生——缺席 = 证据面残缺）；`checks`
     // **恒可选**（没跑检查 = 诚实的事实陈述，强制会诱发造值）。
     // 全部 = 确定性降级 FAIL——结构事实零 token 可判（不劳语义评审，也不
-    // 进 自检挂起：自检取证改变不了账本事实），后续重派/熔断/转人工
+    // 进自检挂起：自检取证改变不了账本事实），后续重派/熔断/转人工
     // 全走既有 FAIL 决策表，无新分支。
     // 版本绑定 = `dispatches.last().task_id`（最新派发锚）——评估方「产物
     // 属于旧 attempt」已被此覆盖：重派产生新 task_id，旧记录不满足新锚。
-    // 本闸在 之后执行：LLM 主动要证据的挂起路径优先走完，二段评审的
+    // 本闸在之后执行：LLM 主动要证据的挂起路径优先走完，二段评审的
     // 结论回到这里同样过闸。
     let mut output = output;
     let evidence_required = cfg.review.require_delivery_evidence || issue.requires_evidence;
@@ -1968,7 +1968,7 @@ async fn review_issue(
     // ——任务文本反引号命令 = 必检计划（derive 纯函数，与 prompt 注入同源
     // 现算），× delivery.checks 执行证据（delivery_checks_for）。计划内没跑
     // （⏭）或跑了失败（❌）= 交付不完整 → PASS 降级 FAIL（结构事实零 token
-    // 可判，不劳语义评审，也不进 自检挂起——取证改变不了执行记录）。
+    // 可判，不劳语义评审，也不进自检挂起——取证改变不了执行记录）。
     // 后续重派/熔断/转人工全走既有 FAIL 决策表，无新分支。开关 =
     // board.review.require_check_plan（默认 false 烧入期）。无计划项 =
     // 诚实跳过（本闸只管「计划内必检项」，不强制所有单都跑检查）。
@@ -2079,10 +2079,10 @@ async fn review_issue(
         );
     }
 
-    // 经验落库（.5 集体记忆 蒸馏唯一写闸）：评审 agent 的
+    // 经验落库（集体记忆蒸馏唯一写闸）：评审 agent 的
     // experience 槽位 → team_memory 表。空壳条目（词表外空白 category /
     // 空 scope/content）丢弃；去重合并与计数在 store 内部；失败只 warn
-    // 不炸评审流程（经验沉淀是增值动作，验收结论不受影响）。 挂起
+    // 不炸评审流程（经验沉淀是增值动作，验收结论不受影响）。挂起
     // 路径在上方 return，不蒸馏（评审未定案）。
     store_experience(
         store,
@@ -2327,11 +2327,7 @@ async fn review_issue(
             // 统评论——上游交付经后继核验通过的凭证，同时是自继续计数的打
             // 断锚点。无接力轮 / 已闭合（锚点=confirmed）/ reject 退回后上
             // 游自纠收货（锚点=reject，接力没有确认任何东西）= no-op。
-            if let Some(anchor) = comments.iter().rev().find(|c| {
-                c.content.contains(RELAY_DISPATCH_MARKER)
-                    || c.content.contains(RELAY_CONFIRMED_MARKER)
-            }) && anchor.content.contains(RELAY_DISPATCH_MARKER)
-            {
+            if relay_closure_due(&comments) {
                 let upstream = last_relay_upstream(&comments).unwrap_or_else(|| {
                     dispatches
                         .last()
@@ -2889,7 +2885,7 @@ async fn review_issue(
                     nemesis_board::ChallengeIntake::NoChallenge => {} // detect 只透出含块评论，防御性 no-op
                 }
             }
-            // worker 循环升级（优先于 计数与 unlimited_mode）：worker
+            // worker 循环升级（优先于计数与 unlimited_mode）：worker
             // 自己声明同问题反复重派无解 → 不再重派直接转人工。worker 喊停
             // 是比失败签名计数更强的信号；unlimited 放大的是「系统侧重派
             // 次数不设限」，不是「无视执行方喊停」。
@@ -3058,8 +3054,27 @@ async fn review_issue(
             let streak_signature =
                 nemesis_board::fail_streak::failure_signature(&anchor_results, &output.verdict);
             let streak_outcome = fail_streaks.record_and_check(issue_id, &streak_signature);
-            if let nemesis_board::fail_streak::StreakOutcome::Tripped(n) = streak_outcome {
-                // （第 6 轮审计）：非重派或动作切换均清 fail_streaks 账本。
+            // A 熔断停车只裁 FAIL 族（同因失败无收敛）：UNSURE 恒定签名
+            // 「unsure|no-anchors」在第 3 轮同样 Tripped——此前直接熔断
+            // 停车，把 max_unsure=0（不限）/ >3 的显式配置静默截断成 3
+            //（BUG-20261121-010）。UNSURE 的重派预算归下方 B 独立收敛闸
+            // 独占裁决，此处放行不停车。
+            let a_tripped = match streak_outcome {
+                nemesis_board::fail_streak::StreakOutcome::Tripped(n)
+                    if output.verdict != nemesis_board::ReviewVerdict::Unsure =>
+                {
+                    Some(n)
+                }
+                _ => None,
+            };
+            if let Some(n) = a_tripped {
+                // （第 6 轮审计）：熔断转人工是**非重派终态**
+                // ——账本清账（与 worker 循环升级/token 预算/UNSURE 闸三臂
+                // 同纪律，fail_streak.rs 不变量「转人工清账」）。曾漏清：
+                // 熔断停车后人按 resume_entry 指引 review.retrigger 复评
+                // （retrigger 不清账），存量 count≥3 仍在账——人工修好后
+                // 首轮同签名失败即刻再熔断，「人工处理后清零复评」的承诺
+                // 在此路径落空，人工修复零重派预算。
                 fail_streaks.clear(issue_id);
                 // 零停车升级行动链（批5）：同因熔断不再盲停——若有结构性缺口
                 // 信号（Plan / Implementation / Environment），按动作阶梯切入
@@ -3201,8 +3216,10 @@ async fn review_issue(
                 );
             }
             // B UNSURE 独立收敛闸（默认 2，0=不限）：UNSURE 恒签名
-            // 「unsure|no-anchors」，2 < 阈值 3 → 本闸先停。语义：给一次
-            // worker 自愈机会，超出即认定「只有人能解」（第 4 轮实证
+            // 「unsure|no-anchors」，默认 2 < 阈值 3 → 本闸先停；0=不限 /
+            // >3 时 A 熔断的 UNSURE 放行臂落到这里，按 count 与阈值裁决
+            //（BUG-20261121-010——0=不限合同不再被 A 第 3 轮截断）。语义：
+            // 给一次 worker 自愈机会，超出即认定「只有人能解」（第 4 轮实证
             // ——已补齐全部证据仍 UNSURE，卡点超出无人环境能力）。复用
             // EscalateHuman 语义：清账 + 审计 + reasons 评论。
             if nemesis_board::fail_streak::unsure_gate_trips(
@@ -3212,9 +3229,10 @@ async fn review_issue(
             ) {
                 let n = match streak_outcome {
                     nemesis_board::fail_streak::StreakOutcome::Continue(n) => n,
-                    nemesis_board::fail_streak::StreakOutcome::Tripped(_) => {
-                        unreachable!("Tripped 已由 M3 熔断臂先行 return，闸判定只收 Continue")
-                    }
+                    // Tripped 可达（BUG-20261121-010）：max_unsure > 3 时
+                    // A 熔断先到 3、UNSURE 已放行落本闸——count 语义同
+                    // Continue，照常参与阈值比较。
+                    nemesis_board::fail_streak::StreakOutcome::Tripped(n) => n,
                 };
                 let max_unsure = cfg.review.max_unsure_streak;
                 // ── 接力确认分支（board.relay.enabled，默认关 = 下方现状停车
@@ -3333,14 +3351,12 @@ async fn review_issue(
                         .last()
                         .map(|d| d.worker_id.clone())
                         .unwrap_or_else(|| "self".to_string());
-                    let delivery_report = store
-                        .list_comments(issue_id)
-                        .unwrap_or_default()
-                        .iter()
-                        .rev()
-                        .find(|c| c.author.kind == "agent" && c.author.id == last_worker)
-                        .map(|c| c.content.clone())
-                        .unwrap_or_default();
+                    // 上游交付 = 主提取产物 worker_report（BUG-20261203-016）：
+                    // verdict 即基于它做出，接力包携带同一文本保证包内自洽。
+                    // 旧重扫（author==last_worker 一道闸）在混源形态
+                    //（worker_id==本节点 id==评审者署名）会被晚于交付的评审
+                    // 者意见评论顶掉——评审者停车文案冒充上游交付。
+                    let delivery_report = worker_report;
                     let form_note = render_execution_form_note(effective_execution(
                         issue.execution,
                         issue
@@ -3997,7 +4013,7 @@ async fn review_issue(
                     // 复评恢复），不落评论；并发触发源已抢到 claim（预检后
                     // 窗口内）→ 让位，不落评论；其余（无在线节点等）→ ⛔
                     // 留痕请人工。前两臂写 system 评论 = 对瞬时态撒谎，
-                    // 且会打断 ⛔/转人工标记链（/停车去重都锚 system 评论）。
+                    // 且会打断 ⛔/转人工标记链（停车去重都锚 system 评论）。
                     if deps.estop.is_engaged() {
                         debug!(
                             "[BoardReview] issue {issue_id} 重派受阻（estop 生效，留待 release 后复评）：{e}"

@@ -1,4 +1,4 @@
-//! session —— 会话管理器（.3）：attach 编排 / 状态机 / detach 卸载 / estop。
+//! session —— 会话管理器：attach 编排 / 状态机 / detach 卸载 / estop。
 //!
 //! 状态机（总控）：`Injecting → Handshaking → Ready ⇄ Busy → Unloading`
 //! （任一步失败 → 会话不入表，失败原因透出给调用方；入表即 Ready）。
@@ -78,7 +78,7 @@ mod imp {
         pub pipe_name: String,
         pub attached_at: chrono::DateTime<chrono::Utc>,
         pub target_exe: String,
-        /// 结构名 → 运行时地址（attach 注入； 起由锚解析自动化）。
+        /// 结构名 → 运行时地址（attach 注入；起由锚解析自动化）。
         struct_addrs: HashMap<String, u64>,
         /// 函数键（语义名 / `{语义}:chain{i}`）→ 运行时地址（resolve 引擎）。
         fn_addrs: Mutex<HashMap<String, u64>>,
@@ -94,7 +94,7 @@ mod imp {
         link: tokio::sync::Mutex<PipeLink>,
     }
 
-    /// 在场 hook 绑定（.2/.6：主函数与链步骤共用一本账）。
+    /// 在场 hook 绑定（主函数与链步骤共用一本账）。
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct HookBinding {
         pub id: u32,
@@ -280,7 +280,7 @@ mod imp {
             rows
         }
 
-        /// 附加：profile × pid → 注入 → 握手 → Ready（.3；无结构地址注入）。
+        /// 附加：profile × pid → 注入 → 握手 → Ready（无结构地址注入）。
         pub async fn attach(
             &self,
             profile: &Profile,
@@ -290,8 +290,8 @@ mod imp {
                 .await
         }
 
-        /// 附加 + 结构地址注入（`struct:Name` → 运行时地址； 前由调用方
-        /// 显式提供， 起锚解析自动化）。
+        /// 附加 + 结构地址注入（`struct:Name` → 运行时地址；前由调用方
+        /// 显式提供，起锚解析自动化）。
         pub async fn attach_with_struct_addrs(
             &self,
             profile: &Profile,
@@ -354,7 +354,7 @@ mod imp {
             }
             let arch = profile.target.machine.payload_suffix().to_string();
 
-            // payload 落盘（.6：内嵌 first-use 写 / payload_dir 覆盖）
+            // payload 落盘（内嵌 first-use 写 / payload_dir 覆盖）
             let payload = ensure_payload(&self.workspace, self.payload_dir.as_deref(), &arch)
                 .map_err(|e| AttachError::Other(e.to_string()))?;
 
@@ -524,7 +524,7 @@ mod imp {
         // 函数地址解析 / call_fn / hook 订阅退订 / capture 拉取
         // -------------------------------------------------------------------
 
-        /// 函数地址解析入册（/.2 支撑）：profile 全函数 locate + 链步骤
+        /// 函数地址解析入册：profile 全函数 locate + 链步骤
         /// → resolve 引擎（byte_pattern 活体扫描 / rva 直算）→ fn_addrs 整表替换。
         /// 返回报告 JSON（resolved 映射 + notes 诚实清单）。
         #[cfg(windows)]
@@ -576,7 +576,7 @@ mod imp {
             result
         }
 
-        /// call_fn（.1）：目标内调函数（地址由调用方解析——语义名→addr 在
+        /// call_fn：目标内调函数（地址由调用方解析——语义名→addr 在
         /// 工具层裁决）。超时预算 = CMD_TIMEOUT + timeout_ms（payload 应答前
         /// 命令循环被占用，须大于看门狗窗口）。
         #[cfg(windows)]
@@ -609,7 +609,7 @@ mod imp {
             result
         }
 
-        /// hook 订阅（.2/.6）：语义名（函数或链步骤键）→ hook_set 补丁。
+        /// hook 订阅：语义名（函数或链步骤键）→ hook_set 补丁。
         /// 幂等：同语义名已订阅 = 直接返回现状（不重复补丁）。
         #[cfg(windows)]
         pub async fn hook_start(
@@ -713,7 +713,7 @@ mod imp {
             }
         }
 
-        /// capture 拉取（.3）：poll_events → 事件批按 hook 绑定归类 →
+        /// capture 拉取：poll_events → 事件批按 hook 绑定归类 →
         /// capture.decode（regs[0] 为指针时读内存解码）→ CaptureStore 回流。
         /// 返回本批 summary（含 dropped 诚实计数）。
         #[cfg(windows)]

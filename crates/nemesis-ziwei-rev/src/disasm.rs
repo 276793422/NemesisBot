@@ -1,4 +1,4 @@
-//! disasm —— iced-x86 反汇编封装（.1）。
+//! disasm —— iced-x86 反汇编封装。
 //!
 //! 只引 decoder 面：块解码 + 指令属性抽取（控制流类别/立即数/直接分支
 //! 目标/rip 相对目标/nop 识别）。x64+x86 双模式按 machine 选 bitness。
@@ -35,7 +35,7 @@ impl Arch {
             _ => None,
         }
     }
-    /// ELF e_machine 命名空间（ELF 容器解析器 批次消费）。
+    /// ELF e_machine 命名空间（ELF 容器解析器批次消费）。
     pub fn from_elf_machine(e_machine: u16) -> Option<Arch> {
         match e_machine {
             0x3E => Some(Arch::X64),   // EM_X86_64

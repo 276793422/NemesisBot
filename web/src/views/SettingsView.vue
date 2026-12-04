@@ -558,6 +558,7 @@ onMounted(async () => {
                    = 当前配置值或 serde 缺省 0.7（default_temperature 同源）。 -->
               <input class="form-input" type="number" step="0.1" min="0" max="2" :value="config.agents?.defaults?.temperature ?? 0.7"
                 @change="(e: any) => saveNum('agents.defaults.temperature', e, config.agents?.defaults?.temperature ?? 0.7, 0, 2)" style="max-width: 200px;">
+              <span class="form-hint">采样温度（0-2，默认 0.7）；主对话与集群续行同源，改值下一轮对话生效。</span>
             </div>
             <div class="form-group">
               <label class="form-label">最大 Tokens</label>
@@ -573,6 +574,7 @@ onMounted(async () => {
               <div class="toggle" :class="{ active: config.agents?.defaults?.restrict_to_workspace !== false }"
                 @click="toggleService('agents.defaults.restrict_to_workspace', config.agents?.defaults?.restrict_to_workspace !== false)"></div>
               <span class="form-hint" style="margin-left: var(--space-2);">{{ config.agents?.defaults?.restrict_to_workspace !== false ? '已启用' : '已禁用' }}</span>
+              <div class="form-hint">文件写入边界闸（write/edit/append 限定工作区内）；改动重启 Agent 生效。</div>
             </div>
             <!-- 批次 4：agent TAB 高频键补全 -->
             <div class="form-group">
@@ -594,7 +596,7 @@ onMounted(async () => {
               <input class="form-input" type="number" min="1" style="max-width: 200px;"
                 :value="config.agents?.defaults?.max_concurrent_turns ?? 8"
                 @change="(e: any) => saveNum('agents.defaults.max_concurrent_turns', e, 8, 1)">
-              <span class="form-hint">同时运行的 LLM 轮数上限；超出走并发请求模式（代码开发页）。</span>
+              <span class="form-hint">同时运行的 LLM 轮数上限；超出走并发请求模式（代码开发页）。改动重启 Agent 生效。</span>
             </div>
             <div class="form-group">
               <label class="form-label">压缩尾巴保留（compact_keep_recent_tokens）</label>
@@ -650,7 +652,7 @@ onMounted(async () => {
               <input class="form-input" type="number" min="0" max="8" style="max-width: 200px;"
                 :value="config.agents?.subagent?.max_depth ?? 1"
                 @change="(e: any) => saveNum('agents.subagent.max_depth', e, 1, 0, 8)">
-              <span class="form-hint">子代理还能再生子代理的层数（默认 1 = 不可再生）。</span>
+              <span class="form-hint">子代理还能再生子代理的层数（默认 1 = 不可再生）。改动重启 Agent 生效。</span>
             </div>
             <div class="form-group">
               <label class="form-label">工具隐藏清单（hidden_tools）</label>
@@ -713,14 +715,14 @@ onMounted(async () => {
                   <div class="toggle" :class="{ active: config.agents?.discipline?.enabled === true }"
                     @click="toggleService('agents.discipline.enabled', config.agents?.discipline?.enabled === true)"></div>
                   <span class="form-hint" style="margin-left: var(--space-2);">{{ config.agents?.discipline?.enabled === true ? '已启用' : '已禁用（默认）' }}</span>
-                  <div class="form-hint">开 = 任务描述含 [discipline:bugfix] 或 /discipline on 的会话进入参与态（声明闸 + 证伪预算）。关 = 全链路不注册。</div>
+                  <div class="form-hint">开 = 任务描述含 [discipline:bugfix] 或 /discipline on 的会话进入参与态（声明闸 + 证伪预算）。关 = 全链路不注册。改动重启 Agent 生效。</div>
                 </div>
                 <div class="form-group">
                   <label class="form-label">工具 schema 惰性供给（mcp_lazy_supply）</label>
                   <div class="toggle" :class="{ active: config.agents?.mcp_lazy_supply === true }"
                     @click="toggleService('agents.mcp_lazy_supply', config.agents?.mcp_lazy_supply === true)"></div>
                   <span class="form-hint" style="margin-left: var(--space-2);">{{ config.agents?.mcp_lazy_supply === true ? '已启用' : '已禁用（默认，随 tier 矩阵）' }}</span>
-                  <div class="form-hint">开 = 全档强制惰性供给（schema 首次用到才注入）；小模型场景可降 token，但首轮工具发现多一步。重启 Agent 生效。</div>
+                  <div class="form-hint">开 = 全档强制惰性供给（schema 首次用到才注入）；小模型场景可降 token，但首轮工具发现多一步。热生效（下一轮工具面重建即生效，无需重启）。</div>
                 </div>
               </div>
             </div>

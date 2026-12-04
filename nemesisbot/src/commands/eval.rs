@@ -575,17 +575,22 @@ fn acquire_eval_lock(sandbox_root: &Path) -> Result<EvalLock> {
 }
 
 /// pid 判活：OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) + GetExitCodeProcess。
-/// 仍在运行（含僵尸 STIll_ACTIVE）→ true。
+/// 仍在运行（含僵尸 STIll_ACTIVE）→ true。OpenProcess 失败分型：
+/// ERROR_ACCESS_DENIED（进程存在但权限不足，他账户）→ true（保守判活——
+/// BUG-20261126-123 横扫同族：一律判死会让并发 eval 误强抢他账户持锁）；
+/// 其余（pid 不存在等）→ false（陈锁强抢依赖此分支）。
 #[cfg(target_os = "windows")]
 fn pid_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE,
+    };
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
-            return false; // 打不开：不存在或权限不足（视为不在跑）
+            return GetLastError() == ERROR_ACCESS_DENIED;
         }
         let mut exit: u32 = 0;
         let ok = GetExitCodeProcess(h, &mut exit);
@@ -1256,9 +1261,13 @@ fn proxy_target_host(real_base: &str) -> String {
 /// Split an api_base into `(origin, base_path)`: `https://h:8080/v1` →
 /// (`https://h:8080`, `/v1`); no path → (`https://h`, ``). Origin = the
 /// verbatim pass-through target for the eval proxy; base_path = mirrored
-/// into the sandboxed agent's api_base (see `box_api_base`).
+/// into the sandboxed agent's api_base (see `box_api_base`). Query component
+/// (`?...`) is stripped first (BUG-20261204-006).
 #[cfg(target_os = "windows")]
 fn split_origin_path(base: &str) -> (String, String) {
+    // BUG-20261204-006：先剥 query 组件（?apikey= 凭据不得镜像进盒内 config
+    // 或随 origin 进代理转发 URL）；细节见 docs/BUG_FIX。
+    let base = base.split_once('?').map(|(b, _)| b).unwrap_or(base);
     let rest = base.split_once("://").map(|(_, r)| r).unwrap_or(base);
     match rest.split_once('/') {
         Some((authority, path)) => {

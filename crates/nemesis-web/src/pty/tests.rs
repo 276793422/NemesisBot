@@ -4,7 +4,7 @@
 //! 1. 纯逻辑（shell 选择 / control JSON 解析 / 管理器注册-满员-kill）；
 //! 2. 真 PTY roundtrip（浏览器侧等价：tokio-tungstenite 客户端 → axum
 //!    最小 router → ConPTY/Unix PTY → echo 标记往返）；
-//! 3. 安全闸（token 失配 401 / estop 触发即 kill 会话）。
+//! 3. 安全闸（auth 帧失配断开 / estop 触发即 kill 会话）。
 //!
 //! 隔离：PTY_MANAGER OnceLock（模块级，只挂会话句柄、不碰数据读路径）
 //! 首装不撤，本模块所有碰它的测试持同一把 TEST_LOCK 串行；tempdir 一律
@@ -18,7 +18,6 @@ use super::*;
 use futures::{SinkExt, StreamExt};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Duration;
-use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 /// PTY manager 串行锁。tokio Mutex——async 测试
@@ -123,12 +122,42 @@ async fn start_server(state: Arc<AppState>) -> std::net::SocketAddr {
 type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-async fn connect_pty(addr: std::net::SocketAddr, query: &str) -> WsStream {
-    let url = format!("ws://{}/ws/pty{}", addr, query);
+async fn connect_pty_raw(addr: std::net::SocketAddr) -> WsStream {
+    let url = format!("ws://{}/ws/pty", addr);
     tokio_tungstenite::connect_async(url)
         .await
         .expect("ws connect")
         .0
+}
+
+/// S26 首帧认证客户端 helper：连接 → 发 auth 帧 → 等 auth_ok → 返回流。
+/// `token: None` = 引导态无 token auth 帧（服务端空 token 任意放行）。
+/// auth_ok 不到手即 panic——走本 helper 的测试路径必须先通过认证。
+async fn connect_pty(addr: std::net::SocketAddr, token: Option<&str>) -> WsStream {
+    let mut ws = connect_pty_raw(addr).await;
+    let auth = match token {
+        Some(t) => format!(r#"{{"type":"auth","token":"{t}"}}"#),
+        None => r#"{"type":"auth"}"#.to_string(),
+    };
+    ws.send(WsMessage::Text(auth.into()))
+        .await
+        .expect("send auth frame");
+    let first = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("auth reply within 3s")
+        .expect("stream open")
+        .expect("no ws error");
+    match first {
+        WsMessage::Text(t) => {
+            assert_eq!(
+                t.as_str(),
+                nemesis_utils::ws_first_auth::AUTH_OK_TEXT,
+                "auth must succeed; got: {t}"
+            );
+        }
+        other => panic!("expected auth_ok text frame, got: {other:?}"),
+    }
+    ws
 }
 
 /// 收二进制帧直到出现标记（拼接全部输出）。
@@ -339,13 +368,13 @@ async fn capacity_reject_delivers_limit_message_and_leaves_no_zombie() {
     // 连满 cap 个会话（占住槽位）。
     let mut holders = Vec::new();
     for _ in 0..cap {
-        let ws = connect_pty(addr, "?token=").await;
+        let ws = connect_pty(addr, None).await;
         holders.push(ws);
         tokio::time::sleep(Duration::from_millis(150)).await; // spawn 落定
     }
 
     // 超员第 cap+1 个：收到上限文案（服务端 spawn→kill→拒注册）。
-    let mut extra = connect_pty(addr, "?token=").await;
+    let mut extra = connect_pty(addr, None).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut rejected = false;
     while tokio::time::Instant::now() < deadline {
@@ -449,7 +478,7 @@ async fn bug234_estop_kills_stalled_client_session() {
             }
         });
     }
-    let mut ws = connect_pty(addr, "?token=").await;
+    let mut ws = connect_pty(addr, None).await;
     tokio::time::sleep(Duration::from_millis(800)).await; // 等 shell 起来
 
     // 无限输出灌满全部在途缓冲（ConPTY 内部缓冲 + 读泵 2MB 有界通道 +
@@ -502,7 +531,7 @@ async fn roundtrip_echo_via_real_pty() {
     ensure_test_manager();
 
     let addr = start_server(make_state("", None)).await;
-    let mut ws = connect_pty(addr, "?token=").await;
+    let mut ws = connect_pty(addr, None).await;
 
     // 发 echo 命令（powershell / sh 通用 echo 内建）。
     let marker = format!(
@@ -522,26 +551,53 @@ async fn roundtrip_echo_via_real_pty() {
     let _ = ws.close(None).await;
 }
 
-/// token 失配 → 升级被 401 拒（安全闸：镜像主 WS 语义）。
+/// auth 帧失配 → auth_err ×3 后服务端断开（S26：升级层不再拒 401，
+/// 凭据裁决下沉到首帧认证态机，镜像主 WS 语义）；正确 token 通过。
+/// 失败的连接零执行体（spawn 在认证之后）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn token_mismatch_rejected_401() {
+async fn auth_token_mismatch_rejected() {
     let _g = TEST_LOCK.lock().await;
     install_terminal_override();
     ensure_test_manager();
 
     let addr = start_server(make_state("sekret", None)).await;
-    let url = format!("ws://{}/ws/pty", addr);
-    let err = tokio_tungstenite::connect_async(url)
+    // 错误 token：auth_err ×3（每发必回）→ 耗尽上限断开。
+    let mut ws = connect_pty_raw(addr).await;
+    for _ in 0..3 {
+        ws.send(WsMessage::Text(
+            r#"{"type":"auth","token":"wrong"}"#.to_string().into(),
+        ))
         .await
-        .expect_err("must reject");
-    match &err {
-        WsError::Http(resp) => {
-            assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+        .expect("send auth frame");
+        let reply = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .expect("auth_err reply within 3s")
+            .expect("stream open")
+            .expect("no ws error");
+        match reply {
+            WsMessage::Text(t) => assert_eq!(
+                t.as_str(),
+                nemesis_utils::ws_first_auth::AUTH_ERR_TEXT,
+                "each wrong token must yield auth_err; got: {t}"
+            ),
+            other => panic!("expected auth_err text frame, got: {other:?}"),
         }
-        other => panic!("expected HTTP 401, got {other:?}"),
     }
-    // 正确 token 放行（升级成功即断言，随后立即关闭）。
-    let mut ws = connect_pty(addr, "?token=sekret").await;
+    // 第 3 次失败耗尽上限：服务端断开（Close / 流结束 / 错误皆算）。
+    let closed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match ws.next().await {
+                None => return,
+                Some(Ok(WsMessage::Close(_))) => return,
+                Some(Err(_)) => return,
+                Some(Ok(_)) => continue,
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "3rd failure must exhaust and disconnect");
+    // 正确 token 放行（auth_ok 即断言，随后立即关闭）。
+    let mut ws = connect_pty(addr, Some("sekret")).await;
     let _ = ws.close(None).await;
 }
 
@@ -551,7 +607,7 @@ async fn token_mismatch_rejected_401() {
 /// （reap 阻塞 runtime drop，已根修为裸线程）；nextest 硬杀 TIMEOUT；
 /// 裸线程看门狗 abort 精确触发
 /// （runtime 全员陷在同步代码里连 tokio timer 都转不动，fn 内 100s tokio
-/// 看门狗再次未生效），并**证伪 前置假设「nextest 对 crash 记 FAIL
+/// 看门狗再次未生效），并**证伪前置假设「nextest 对 crash 记 FAIL
 /// 并回显捕获输出」**——进程 abort 后捕获输出随进程蒸发，CI 日志 stdout
 /// tail 为空、标记号全失。四轮四种死法全部指向同一点：ConPTY 会话
 /// **kill 路径**在 hosted runner 上不可靠（pty.rs reap 裸线程注释同源
@@ -612,7 +668,7 @@ async fn estop_engage_kills_session() {
         let estop = Arc::new(nemesis_agent::estop::EstopState::new());
         let addr = start_server(make_state("", Some(estop.clone()))).await;
         mark(2, "server 就绪，连 WS（≤15s）");
-        let mut ws = tokio::time::timeout(Duration::from_secs(15), connect_pty(addr, "?token="))
+        let mut ws = tokio::time::timeout(Duration::from_secs(15), connect_pty(addr, None))
             .await
             .expect("ws connect 在 15s 内应完成（超时=挂点在握手）");
         mark(3, "WS 已连，500ms 后触发急停");
@@ -658,4 +714,42 @@ async fn estop_engage_kills_session() {
         );
     }
     DONE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 超限消息在认证前推入 → 服务端在消息组装阶段即拒（协议级 4MB 单消息
+/// 上限，BUG-20261203-039）→ 连接断开，绝不全量缓冲 64MB 默认形态。
+/// 断开语义：读侧 Err（Space limit）或流结束皆算——tungstenite 超限走
+/// 协议错误路径，axum 侧 authenticate_socket 的 Ok(Some(Err)) 臂诚实收场。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oversized_message_before_auth_disconnects() {
+    let _g = TEST_LOCK.lock().await;
+    install_terminal_override();
+    ensure_test_manager();
+
+    let addr = start_server(make_state("sekret", None)).await;
+    let mut ws = connect_pty_raw(addr).await;
+    // 5MB 文本帧（> 4MB 单消息上限）：未认证连接直接推——修复前这条会被
+    // axum/tungstenite 默认 64MB 上限放行全量缓冲后再谈认证。
+    let oversized = "x".repeat(5 * 1024 * 1024);
+    let send = ws.send(WsMessage::Text(oversized.into()));
+    // 发送端可能因服务端提前断开而报错——两种结局都可接受，别让 send
+    // 的 Err 淹掉断言本体。
+    let _send_res = tokio::time::timeout(Duration::from_secs(10), send).await;
+    // 服务端必须在消息组装/解析阶段拒绝（连接死），而不是回 auth_err
+    // 继续等帧。
+    let closed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match ws.next().await {
+                None => return,
+                Some(Ok(WsMessage::Close(_))) => return,
+                Some(Err(_)) => return,
+                Some(Ok(_)) => continue,
+            }
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "oversized pre-auth message must get the connection killed (protocol-level cap)"
+    );
 }

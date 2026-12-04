@@ -134,6 +134,9 @@ pub struct RelayServer {
     /// registry 摘要；None = `--relay` 广播自身桥设备表摘要）。广播时
     /// 拉取最新（拉模式——registry 变化无需推钩子，relay 零集群依赖）。
     member_snapshot: Mutex<Option<std::sync::Arc<dyn Fn() -> serde_json::Value + Send + Sync>>>,
+    /// 停机取消令牌：WebServer 停机时取消，供 `ensure_maintenance` 15s 定时器
+    /// 与 `/bridge` 连接循环立即收口，避免跨进 tokio runtime 停机窗口。
+    shutdown: tokio_util::sync::CancellationToken,
 }
 
 impl RelayServer {
@@ -157,7 +160,18 @@ impl RelayServer {
             hub_node_id: Mutex::new(String::new()),
             cluster_frame_sink: super::cluster_frame::ClusterFrameSinkSlot::default(),
             member_snapshot: Mutex::new(None),
+            shutdown: tokio_util::sync::CancellationToken::new(),
         }
+    }
+
+    /// 触发中继服务端停机取消（幂等）：终止维护定时器与 `/bridge` 双向泵。
+    pub fn shutdown(&self) {
+        self.shutdown.cancel();
+    }
+
+    /// 获取停机取消令牌（供维护循环与 `/bridge` handler 监听）。
+    pub fn shutdown_token(&self) -> tokio_util::sync::CancellationToken {
+        self.shutdown.clone()
     }
 
     /// 二期：注入上行 `cluster_rpc` 帧出口（宿主装配处；`--relay`
@@ -675,16 +689,28 @@ impl RelayServer {
 
     /// 启动维护循环（幂等；首次 /bridge 接入时由 handler 惰性拉起）。
     /// 每 15s：90s 无心跳设备判离线踢连接 + 过期授权会话清理 + 泄漏 conn 清理。
+    /// 监听 `self.shutdown` 令牌，停机时立即退出循环不再 re-park 定时器。
     pub fn ensure_maintenance(self: &std::sync::Arc<Self>) {
         if self.sweeper_started.swap(true, Ordering::SeqCst) {
             return;
         }
         let relay = self.clone();
+        let shutdown = self.shutdown.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(MAINTENANCE_INTERVAL_SECS));
             loop {
-                tick.tick().await;
-                relay.maintenance_tick();
+                if shutdown.is_cancelled() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {
+                        break;
+                    }
+                    _ = tick.tick() => {
+                        relay.maintenance_tick();
+                    }
+                }
             }
         });
     }

@@ -23,7 +23,7 @@ use crate::types::{McpTool, Resource, ServerConfig, ServerInfo};
 ///
 /// Reads/writes `config.mcp.json`, discovers tools from MCP servers,
 /// and supports automatic hot-reload via file content comparison
-/// （内容比对不赌钟， 同族收编：mtime 等值判定在 Windows
+/// （内容比对不赌钟，同族收编：mtime 等值判定在 Windows
 /// 毫秒级粒度下漏检同刻改写，Dashboard `save_mcp_config` 直写落盘与热更
 /// 检查撞同刻 → 配置静默永久陈旧）。
 ///
@@ -244,18 +244,23 @@ impl McpManager {
     // Discovery
     // -----------------------------------------------------------------------
 
-    /// BUG-20261202-045：自引用检测——command canonicalize 后与当前进程 exe
-    /// 相等 = 该 stdio 条目会 spawn 本程序自身。任一 canonicalize 失败（路径
-    /// 不存在等）→ false（spawn 也会失败，无递归面；诚实不拦）。HTTP 条目
-    /// command 为空串 → false。
+    /// BUG-20261202-045：自引用检测——command 解析（BUG-20261202-049：经
+    /// which 做 PATH+PATHEXT 解析，bare-name 形态 `command: "nemesisbot"`
+    /// 不再绕过；带分隔符路径 which 直查在活性）后 canonicalize 与当前进程
+    /// exe 相等 = 该 stdio 条目会 spawn 本程序自身。解析失败（路径不存在 /
+    /// PATH 上找不到）→ false（spawn 也会失败或命中他程序，无自引用递归
+    /// 面；诚实不拦）。HTTP 条目 command 为空串 → false。
     pub fn is_self_referential_command(command: &str) -> bool {
         if command.is_empty() {
             return false;
         }
-        let (Ok(cmd), Ok(cur)) = (
-            std::fs::canonicalize(command),
-            std::env::current_exe().and_then(std::fs::canonicalize),
-        ) else {
+        let cmd = which::which(command)
+            .ok()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+        let cur = std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+        let (Some(cmd), Some(cur)) = (cmd, cur) else {
             return false;
         };
         cmd == cur
@@ -374,7 +379,7 @@ fn one_shot_budget(timeout_secs: u64) -> std::time::Duration {
 /// CLI `mcp discover`）传 timeout>30 想放宽预算时被内层静默截断（外层
 /// 形同虚设，报错形态是内层 `-3 request timed out` 而非外层
 /// `timed out after Ns`；红证：31s 慢 server + --timeout 35 → 32s 失败
-/// 于内层）。 只修了 `from_server_config` 注册路径，
+/// 于内层）。只修了 `from_server_config` 注册路径，
 /// one-shot 探测路径同族漏配（当时「裸 new() 无外层配对」的归类对本
 /// 函数不成立——它有 `tokio::time::timeout` 外层包裹）。
 fn one_shot_request_timeout_ms(timeout_secs: u64) -> u64 {

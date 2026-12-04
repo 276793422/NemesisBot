@@ -16,6 +16,12 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+// 独立成件：degradation.rs（单用例隔离进程）经 #[path] 只挂这一个文件，
+// 不挂 common 的回归锁用例。
+mod tempdir;
+
+pub use tempdir::test_tempdir;
+
 static HOST_DLL: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 /// 确保宿主壳 DLL 在场（构建 + env 注入）。panic = 环境不满足（cargo 不可用
@@ -109,7 +115,7 @@ fn build_shell(
 /// 源文件比产物新 → 过期（本次事故形态：壳源码更新、缓存 DLL 停留旧版）。
 #[test]
 fn dll_is_stale_detects_source_newer_than_artifact() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = test_tempdir();
     let out = dir.path().join("plugin_wasm.dll");
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).expect("mkdir src");
@@ -122,7 +128,7 @@ fn dll_is_stale_detects_source_newer_than_artifact() {
 /// 产物最新 → 不过期；产物缺席 → 从严判过期。
 #[test]
 fn dll_is_stale_false_when_artifact_newest_true_when_missing() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = test_tempdir();
     let out = dir.path().join("plugin_wasm.dll");
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).expect("mkdir src");

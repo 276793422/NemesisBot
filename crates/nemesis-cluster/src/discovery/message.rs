@@ -126,7 +126,7 @@ pub struct DiscoveryMessage {
     /// trust.toml `[mandate_keys]`（验签消费在 -b）。
     #[serde(default)]
     pub mandate_pubkey: Option<String>,
-    /// 自报安全基线档位（#2 三档基线：`"basic"`/`"standard"`/`"strict"`）。
+    /// 自报安全基线档位（#2 档位基线：`"basic"`/`"standard"`/`"strict"`/`"off"`）。
     /// **手工声明**（peers.toml `[node].security_level`），不从 config.json
     /// 自动推导（同 tier/runtime_backend 解耦先例）。旧节点 / Go 节点的
     /// announce 无此字段 → serde default None = 未宣告（wire 兼容）。
@@ -227,7 +227,7 @@ impl DiscoveryMessage {
         self
     }
 
-    /// 附自报安全基线档位（#2 三档基线；`None` = 未宣告——peers.toml
+    /// 附自报安全基线档位（#2 档位基线；`None` = 未宣告——peers.toml
     /// 未声明语义。生产 announce 构造点 `build_announce_from_callbacks`
     /// 链式调用，与 with_mandate_pubkey 同一单一真相源纪律）。
     pub fn with_security_level(mut self, level: Option<String>) -> Self {

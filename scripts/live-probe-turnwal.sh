@@ -5,6 +5,8 @@
 # 用法：bash scripts/live-probe-turnwal.sh   (需先 cargo build --release -p nemesisbot)
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Windows 形态根路径（PowerShell ExecutablePath 匹配用；BUG-20261203-043）
+ROOT_WIN="$(cygpath -w "$ROOT" 2>/dev/null || echo "$ROOT")"
 HOME_DIR="$ROOT/target/liveprobe-home"
 BIN="$ROOT/target/release/nemesisbot.exe"
 AI="$ROOT/test-tools/TestAIServer/testaiserver.exe"
@@ -116,6 +118,9 @@ ASSERT_EXIT=$?
 
 echo "== 7. 清理 ="
 # git-bash 的 $! 是 MSYS 伪 PID，taskkill 杀不到——按 exe 路径/端口精准杀真实进程。
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='nemesisbot.exe'\" | Where-Object { \$_.ExecutablePath -like '*target\\release*' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force }" > /dev/null 2>&1
+# BUG-20261203-043：nemesisbot 臂原先 `-like '*target\release*'` 是跨 checkout
+# 子串宽匹配（相邻 checkout 的 release 网关一并误杀）——锚定本 checkout 的
+# BIN 目录，且带 `\` 组件边界分隔符（裸 <root>* 前缀串陷阱：_Rust_2 误匹配）。
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='nemesisbot.exe'\" | Where-Object { \$_.ExecutablePath -like \"$ROOT_WIN\\target\\release\\*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force }" > /dev/null 2>&1
 powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='testaiserver.exe'\" | Where-Object { \$_.CommandLine -like '*--port $AI_PORT*' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force }" > /dev/null 2>&1
 echo "ASSERT_EXIT=$ASSERT_EXIT（0=两臂全过）"

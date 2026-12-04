@@ -586,3 +586,20 @@ fn test_subscription_guard_multiple_live_subscribers() {
     drop(guards); // 其余全部离开
     assert_eq!(hub.subscriber_count(), 0);
 }
+
+// ========== 停机令牌（gateway 关停 tokio timer 噪音修复） ==========
+
+#[test]
+fn test_signal_shutdown_flips_state_and_cancels_token() {
+    let hub = EventHub::new();
+    assert!(!hub.is_shutting_down(), "初始态必须在运行");
+    assert!(!hub.shutdown_token().is_cancelled());
+
+    hub.signal_shutdown();
+
+    assert!(hub.is_shutting_down(), "signal_shutdown 后必须进入停机态");
+    assert!(hub.shutdown_token().is_cancelled(), "令牌必须已取消");
+    // 幂等：重复触发不得 panic。
+    hub.signal_shutdown();
+    assert!(hub.is_shutting_down());
+}

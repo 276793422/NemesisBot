@@ -927,7 +927,7 @@ fn make_exp_ts(tool: &str, success: bool, ts: &str, session: &str) -> CollectedE
 
 /// BUG-20261117-064：同会话跨 offset 形态的失败→恢复配对按真实时刻序。
 /// 失败(tool_a)在 00:00Z（"09:00+09:00"），恢复(tool_b 成功)在 00:30Z
-/// （"08:30+08:00"）——真实顺序为 失败→恢复。裸字典序会把 "08:30+08:00"
+/// （"08:30+08:00"）——真实顺序为失败→恢复。裸字典序会把 "08:30+08:00"
 /// 排前（成功在前、失败在后），配对消失 → 检测器漏报恢复链。
 #[test]
 fn test_bug_20261117_064_error_recovery_pairs_by_instant_order() {

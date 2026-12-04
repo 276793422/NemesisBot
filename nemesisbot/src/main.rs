@@ -26,7 +26,7 @@ mod agent_factory;
 /// 基础设施）；gateway boot 装配（post_agent seed 块）+ 进程槽供 WSAPI /
 /// 集群宣告消费。
 mod agents;
-/// 看板项目档案 goal （/ master 侧）：执行档案落地回灌 + 超限出卡
+/// 看板项目档案 goal （master 侧）：执行档案落地回灌 + 超限出卡
 /// （TransferSink on_landed/on_overlimit 回调入口）。
 #[cfg(all(feature = "board", feature = "cluster"))]
 mod board_archive_ingest;
@@ -119,7 +119,7 @@ mod cluster_request_logger_observer;
 mod cluster_service;
 mod commands;
 mod common;
-/// 看板项目档案 goal /：冲突硬解执行体（auto 档——AI 硬解→机械失败
+/// 看板项目档案 goal：冲突硬解执行体（auto 档——AI 硬解→机械失败
 /// 重派原 worker→离线三轮接触→换人；budget 保险丝打满回落 human 档）。
 #[cfg(all(feature = "board", feature = "cluster"))]
 mod conflict_resolver;
@@ -238,7 +238,7 @@ mod logs_sweeper;
 #[cfg(feature = "loop")]
 mod loop_state_tool;
 /// stdio MCP server——NemesisBot 能力经 MCP 协议
-/// 暴露给 Claude Code / Cursor 等客户端； 式装配与 gateway 同源
+/// 暴露给 Claude Code / Cursor 等客户端；式装配与 gateway 同源
 /// （安全 8 层全量生效，MCP 出口不是安全旁路）。
 mod mcp_serve;
 /// #47 记忆投毒隔离的内容闸桥（W2 批三）：注入检测 + eval 规则双信号
@@ -325,6 +325,17 @@ mod session_stats;
 /// nb_taiwei。库缺席（开源构建）= 本模块不编译，taiwei 子命令不存在。
 #[cfg(nb_taiwei)]
 mod taiwei_bridge;
+/// 天工知识库引擎（feature=`tiangong`，2026-12-03 计划）：三阶段流水线
+/// （盘点→逐文件摘要→分层综合）程序主导生成知识库。磁盘=真相（meta 全
+/// 落盘，重启即恢复）、gate=manual（用户点击=授权）、estop 冻结。裁决
+/// 纯函数（ignore/白名单/伴生映射/状态机）与本模块同文件单测。
+#[cfg(feature = "tiangong")]
+mod tiangong_engine;
+/// 天工 gateway 装配桥（feature=`tiangong`，2026-12-03 计划 B2）：LLM
+/// 调用器（动态 loop 槽 + estop）+ WSAPI 面适配器（窄 trait 槽）+ SSE
+/// 泵 + post_agent 装配入口。
+#[cfg(feature = "tiangong")]
+mod tiangong_gateway;
 /// 无人值守自动放行守卫（BUG 2026-12-03 无人值守看板worker会话不自动挂审批
 /// 放行）：三处无人值守执行窗（本地派发 detached / 集群 B 端 / 主端评审
 /// 取证）给任务会话挂「会话级全部放行」内存态，任务窗 RAII 摘除。消费方
@@ -332,6 +343,9 @@ mod taiwei_bridge;
 /// 类型面随 nemesis-security——双门同闭。
 #[cfg(all(feature = "cluster", feature = "security"))]
 mod unattended_approval;
+/// 同工作区 gateway 单实例闸（BUG-20261126-123）：`.gateway.lock` 抢建 +
+/// 持有者 pid + 句柄存活到进程退出；防端口走查副作用下的静默双 gateway。
+mod gateway_lock;
 /// vault（计划）：进程级 `vault:<alias>` 解析器注入。
 /// 门控随 nemesis-security（security feature off 时 `vault:` 引用诚实报
 /// "解析器未安装"，明文/env/yaml 链路不受影响）。
@@ -391,8 +405,8 @@ mod vm_resources;
 mod plugin_lib;
 
 /// plugin_roaming 宿主装载器（C-ABI 解冻第二例：新式交互插件样板——
-/// 常驻服务 + 同步 FFI + vtable 双向回调； 起 feature 门已删，恒编译）。
-/// 装载/调用/停机三面：QUIC 中继服务端面自 起经本装载器
+/// 常驻服务 + 同步 FFI + vtable 双向回调；起 feature 门已删，恒编译）。
+/// 装载/调用/停机三面：QUIC 中继服务端面自起经本装载器
 /// 走插件（iroh 家族重依赖随迁出主二进制）。
 mod roaming_plugin_loader;
 
@@ -1019,7 +1033,7 @@ fn main() -> Result<()> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        // 限时收尾（同非 mac 入口 根修）：runtime drop = 立即
+        // 限时收尾（同非 mac 入口根修）：runtime drop = 立即
         // shutdown + 无限等，停机窗口里被唤醒任务的 timer 注册撞
         // TimerEntry panic。窗口内 runtime 正常运行，timer 注册合法。
         let result = rt.block_on(exec_worker::run());

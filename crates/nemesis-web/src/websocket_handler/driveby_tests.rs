@@ -1,7 +1,7 @@
 //! WS 升级 drive-by 闸回归测试（BUG-20261130-093）。
 //!
 //! 浏览器对 WebSocket 握手不执行 CORS——引导凭据态（空/已知常量 token）
-//! 下 token 闸形同虚设，任意网页都能向本机控制面发起 WS 握手并获得
+//! 下凭据闸形同虚设，任意网页都能向本机控制面发起 WS 握手并获得
 //! 全量 WSAPI（含 approval.respond 自批审批卡 /ws/pty 直接 shell）。
 //! 本文件钉死引导态 Origin 闸语义：
 //!
@@ -11,6 +11,10 @@
 //! - 引导态 + 无 Origin（非浏览器客户端：SDK/CLI/测试工具）→ 放行
 //! - 正式凭据态 + 跨源 Origin → 放行（token 即访问控制；闸关，
 //!   反向代理/远程桥拓扑零影响）
+//!
+//! S26 注：升级请求不再携带凭据（URL/头均不收——凭据裁决在连接内
+//! 首帧认证态机），握手层只剩 drive-by 闸；本文件只断言握手成败，
+//! 首帧认证语义归 ws_auth / websocket_handler 各测试文件。
 //!
 //! 真实 axum 服务器 + tokio-tungstenite 客户端（s10b_tests 同款），
 //! Origin 经自定义握手请求头注入。
@@ -86,16 +90,16 @@ async fn start_server(state: Arc<AppState>) -> std::net::SocketAddr {
     addr
 }
 
-/// 带/不带 Origin 头的握手：返回 Err 时给出 HTTP 状态码（升级被拒）。
+/// 带/不带 Origin 头的握手（S26：升级不带任何凭据——query 参数零语义）：
+/// 返回 Err 时给出 HTTP 状态码（升级被拒）。
 async fn connect_with_origin(
     addr: &std::net::SocketAddr,
-    query: &str,
     origin: Option<&str>,
 ) -> Result<
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     u16,
 > {
-    let url = format!("ws://{}/ws{}", addr, query);
+    let url = format!("ws://{}/ws", addr);
     let mut req = url.into_client_request().expect("build request");
     if let Some(o) = origin {
         req.headers_mut()
@@ -113,7 +117,7 @@ async fn connect_with_origin(
 #[tokio::test]
 async fn bootstrap_state_cross_origin_handshake_rejected() {
     let addr = start_server(make_state("")).await;
-    let err = connect_with_origin(&addr, "?token=276793422", Some("http://evil.example")).await;
+    let err = connect_with_origin(&addr, Some("http://evil.example")).await;
     assert_eq!(
         err.err(),
         Some(403),
@@ -125,7 +129,7 @@ async fn bootstrap_state_cross_origin_handshake_rejected() {
 #[tokio::test]
 async fn bootstrap_state_absent_origin_allowed() {
     let addr = start_server(make_state("")).await;
-    let ws = connect_with_origin(&addr, "", None).await;
+    let ws = connect_with_origin(&addr, None).await;
     assert!(ws.is_ok(), "absent Origin (non-browser client) must pass");
 }
 
@@ -134,7 +138,7 @@ async fn bootstrap_state_absent_origin_allowed() {
 async fn bootstrap_state_same_origin_allowed() {
     let addr = start_server(make_state("")).await;
     let origin = format!("http://{addr}");
-    let ws = connect_with_origin(&addr, "", Some(&origin)).await;
+    let ws = connect_with_origin(&addr, Some(&origin)).await;
     assert!(ws.is_ok(), "same-origin handshake must pass: {origin}");
 }
 
@@ -145,7 +149,7 @@ async fn bootstrap_state_same_origin_allowed() {
 async fn bootstrap_state_loopback_alias_origin_allowed() {
     let addr = start_server(make_state("")).await;
     let origin = format!("http://localhost:{}", addr.port());
-    let ws = connect_with_origin(&addr, "", Some(&origin)).await;
+    let ws = connect_with_origin(&addr, Some(&origin)).await;
     assert!(ws.is_ok(), "loopback alias handshake must pass: {origin}");
 }
 
@@ -154,7 +158,7 @@ async fn bootstrap_state_loopback_alias_origin_allowed() {
 #[tokio::test]
 async fn real_token_state_cross_origin_allowed() {
     let addr = start_server(make_state("secret-xyz")).await;
-    let ws = connect_with_origin(&addr, "?token=secret-xyz", Some("http://evil.example")).await;
+    let ws = connect_with_origin(&addr, Some("http://evil.example")).await;
     assert!(
         ws.is_ok(),
         "real credential state: token gate is the access control, origin gate must be off"
@@ -166,7 +170,7 @@ async fn real_token_state_cross_origin_allowed() {
 #[tokio::test]
 async fn bootstrap_constant_token_cross_origin_rejected() {
     let addr = start_server(make_state("276793422")).await;
-    let err = connect_with_origin(&addr, "?token=276793422", Some("http://evil.example")).await;
+    let err = connect_with_origin(&addr, Some("http://evil.example")).await;
     assert_eq!(
         err.err(),
         Some(403),

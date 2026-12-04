@@ -9,7 +9,7 @@
 // 体须完整存活到 （init_post_agent 按值消费 refs 四元组 take + worker
 // inbox take，结构体 Clone 不成立），本块对 trio 取.clone()（Arc 家族，
 // 廉价）、refs/web_server 取共享借用（body 仅 as_ref 读 + event_hub 读）。
-// 相应 run() 侧演进（头注记）： 的 trio 影子删除（SharedResources 在
+// 相应 run() 侧演进（头注记）：trio 影子删除（SharedResources 在
 // 本函数内取自 cluster 字段克隆）；cluster_adapter_refs / bridge_cluster_
 // slot / board_worker_inbox / board_estop_parked / board_selfcheck_registry
 // 影子转.clone()（部分移动后结构体不可整体再借——本函数借读全结构体）；
@@ -105,11 +105,9 @@ pub(crate) async fn init_agent(
     // （devtool-upgrade）：装配逻辑原样迁往 `crate::security_setup`
     // （layer 开关 + DLP + 规则 + 审计日志 + scanner 链）——headless `run`
     // 与 gateway 共用同一构造，安全 9 层在无端口形态不降级。
-    let security_plugin = crate::security_setup::build_security_plugin(
-        &home,
-        cfg.security.as_ref().map(|s| s.enabled).unwrap_or(true),
-    )
-    .await;
+    // 主闸裁决已内聚（off 档批 2026-12-02）：build_security_plugin 内部
+    // 读 raw config.json 走 resolve_security_enabled_raw——level=off 恒关。
+    let security_plugin = crate::security_setup::build_security_plugin(&home).await;
 
     // （扩展计划）：回填出站 DLP 闸槽——Step 9 出站桥创建早于本块，
     // 桥内逐消息查槽；装配前槽空 = 直通（此窗口不可能有出站流量）。
@@ -397,7 +395,7 @@ pub(crate) async fn init_agent(
     // 插件 estop 联动 watcher——**先于 build_agent_loop** spawn：
     // 订阅（watch）先于装载期任何 estop 置位窗口（原位置在 loop 建成后，
     // 留一条启动窗口理论缝隙；前移无条件关窗——先订阅后读初值的时序
-    // 纪律见 spawn_estop_watcher 内注释。 复查 #9）。manager 级
+    // 纪律见 spawn_estop_watcher 内注释。复查 #9）。manager 级
     // 一次性任务，不随 agent 重启泄；观察者事件泵仍在 loop 建成后挂。
     #[cfg(feature = "plugins-wasm")]
     if let Some(ref pm) = shared_resources.plugin_manager {

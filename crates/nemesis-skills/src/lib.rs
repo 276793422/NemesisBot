@@ -21,6 +21,8 @@ pub mod security_check;
 pub mod security_rules;
 #[cfg(feature = "security")]
 pub mod signer;
+#[cfg(test)]
+mod test_util;
 pub mod trust;
 pub mod types;
 pub mod url_enc;

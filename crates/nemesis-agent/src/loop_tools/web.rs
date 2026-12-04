@@ -106,7 +106,7 @@ impl WebSearchTool {
     /// 带凭据外呼的 search client（跨源重定向终停，单一真相源
     /// `nemesis_utils::http_redirect`）。BUG-20261115-009：`X-Subscription-Token`
     /// 等自定义凭据头 reqwest 跨源重定向**不剥**（只剥 authorization/cookie
-    /// 等 标准四头）——搜索上游返回（或被劫持后返回）一个 302，API key 就
+    /// 等标准四头）——搜索上游返回（或被劫持后返回）一个 302，API key 就
     /// 静默流向第三方主机（BUG-20261109-014 消费面漏网：providers 六 lane +
     /// channels 三 builder 已挂，search client 三处未挂）。同源跟随保留
     /// （CDN/网关合规场景不断链），跨源 `stop()` 把 3xx 当最终响应透传，
@@ -232,6 +232,11 @@ impl WebSearchTool {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+            // BUG-20261115-009 同族补位（S27 全量兜底扫）：DDG HTML fallback
+            // 与 :115 Brave 同为「用户查询」语义——查询词随 URL 走，对端 302
+            // 即把查询词带到第三方主机。同源跟随保 CDN 合规跳不断链，跨源
+            // 终停（单一真相源 nemesis_utils::http_redirect）。
+            .redirect(nemesis_utils::http_redirect::no_cross_host_redirect_policy())
             .build()
             .map_err(|e| format!("failed to create HTTP client: {}", e))?;
 
@@ -541,7 +546,7 @@ impl WebFetchTool {
         Ok(plain.clone())
     }
 
-    /// 响应体下载 + HTML 提取（原 execute 内联管线； 拆出以便重定向
+    /// 响应体下载 + HTML 提取（原 execute 内联管线；拆出以便重定向
     /// 循环收敛到最终 URL 后调用。`url` 报告的是**最终** URL，消息文本
     /// 格式与旧实现字节一致）。
     async fn read_body(

@@ -177,7 +177,7 @@ impl GitTool {
         Self { workspace }
     }
 
-    /// git 子进程执行的单一入口。 黑窗根修后：普通模式 =
+    /// git 子进程执行的单一入口。黑窗根修后：普通模式 =
     /// `output()`（隐式 piped）+ CREATE_NO_WINDOW 压黑窗（git.exe 是
     /// console 程序，release gateway 无 console 下默认 flags 会闪窗）；
     /// workspace-dacl 受限模式 = 工作区 `.exec_out/` 文件重定向 +
@@ -512,10 +512,15 @@ pub(super) fn grep_recursive(
             return;
         }
         let path = entry.path();
-        // 目录符号链接跳过。file_type() 不穿越链接——
-        // 旧代码 path.is_dir() 跟随链接，链接环下同一文件以「loop\loop\...」
-        // 假路径重复命中几十层（直到 OS 路径长度上限才收敛）。
-        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) && path.is_dir() {
+        // 链接条目（目录/文件）一律跳过。file_type() 不穿越链接——
+        // 目录链接跳过防环（BUG-20261103-343：旧 is_dir() 跟随链接，
+        // 环下同一文件以「loop\loop\...」假路径重复命中几十层）；
+        // 文件链接跳过防越界读（BUG-20261204-028：旧代码只拦目录链接，
+        // 文件链接走 is_file() 跟随把界外目标内容 grep 回灌——read_file
+        // 走围栏对同一链接拒读（canonicalize 解析到界外即拒），递归
+        // 枚举产物不复检 = 绕闸。与 lockfile 记账「链接文件不跟随」
+        // （BUG-20261110-059 测试2）同口径）。
+        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
             continue;
         }
         if path.is_dir() {

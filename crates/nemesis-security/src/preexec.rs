@@ -69,7 +69,7 @@ impl PreExecScanner {
         }
     }
 
-    /// 注入相对路径解析根（security_setup 构造期调用；与 保护路径同源
+    /// 注入相对路径解析根（security_setup 构造期调用；与保护路径同源
     /// 的 workspace root）。
     pub fn set_workspace_root(&self, root: &str) {
         *self.workspace_root.write() = root.trim().to_string();

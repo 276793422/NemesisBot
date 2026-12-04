@@ -43,6 +43,11 @@ pub(crate) fn charter_path(workspace: &str) -> PathBuf {
         .join("agent_charter.json")
 }
 
+/// charter 写串行锁——罩 set 的 read→改→write RMW 全程（PATCH 式合并基于
+/// 旧底，并发 set 各持旧快照互写覆盖丢字段；家族教义 BUG-20261103-333：
+/// 取锁点在第一次读共享盘上状态之前）。BUG-20261203-027。
+static CHARTER_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 读 charter（注册表读路径）。文件缺席 = 全默认 + `registered:false`
 /// （诚实空态）；文件存在但损坏 = 诚实报错（不静默回落默认——登记
 /// 面沉默丢声明比报错更危险）。
@@ -90,6 +95,32 @@ pub fn seed_json() -> &'static str {
 "#
 }
 
+/// set 的 RMW 核：read→PATCH 式合并→write（全程罩锁）。返回合并后 charter
+/// 与落盘路径。
+pub(crate) fn merge_charter_fields(
+    workspace: &str,
+    data: &serde_json::Value,
+) -> Result<(AgentCharter, String), String> {
+    let _g = CHARTER_WRITE_LOCK
+        .lock()
+        .map_err(|_| "charter 锁毒化".to_string())?;
+    let (mut charter, _) = read_charter(workspace)?;
+    if let Some(p) = data.get("purpose") {
+        charter.purpose = p.as_str().ok_or("purpose 必须是字符串")?.trim().to_string();
+    }
+    if let Some(s) = data.get("scenarios") {
+        charter.scenarios = string_vec(s, "scenarios")?;
+    }
+    if let Some(r) = data.get("read_only") {
+        charter.read_only = r.as_bool().ok_or("read_only 必须是布尔")?;
+    }
+    if let Some(b) = data.get("boundaries") {
+        charter.boundaries = string_vec(b, "boundaries")?;
+    }
+    let path = write_charter(workspace, &charter)?;
+    Ok((charter, path))
+}
+
 pub struct CharterHandler;
 
 #[async_trait::async_trait]
@@ -124,20 +155,7 @@ impl ModuleHandler for CharterHandler {
                 let data = data.ok_or("missing data (purpose/scenarios/read_only/boundaries)")?;
                 // 全量替换语义（PATCH 式逐字段可选更新）：给出字段覆盖，
                 // 缺省字段保留现值——避免「只想改 read_only 把 purpose 冲空」。
-                let (mut charter, _) = read_charter(&workspace)?;
-                if let Some(p) = data.get("purpose") {
-                    charter.purpose = p.as_str().ok_or("purpose 必须是字符串")?.trim().to_string();
-                }
-                if let Some(s) = data.get("scenarios") {
-                    charter.scenarios = string_vec(s, "scenarios")?;
-                }
-                if let Some(r) = data.get("read_only") {
-                    charter.read_only = r.as_bool().ok_or("read_only 必须是布尔")?;
-                }
-                if let Some(b) = data.get("boundaries") {
-                    charter.boundaries = string_vec(b, "boundaries")?;
-                }
-                let path = write_charter(&workspace, &charter)?;
+                let (charter, path) = merge_charter_fields(&workspace, &data)?;
                 let mut v = serde_json::to_value(&charter)
                     .map_err(|e| format!("charter 序列化失败：{}", e))?;
                 v["registered"] = serde_json::Value::Bool(true);

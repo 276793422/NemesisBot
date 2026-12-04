@@ -10,8 +10,9 @@
  * 数据源（全部现成单例，零新协议）：
  * - brand/version/scenes ← skinState.meta（useSkin 的 skins.detail）
  * - connected/connectionText/readyText/mobileOpen ← appStore
- * - statusVersion/model ← GET /api/status（REST 鉴权闸 ?token= 惯例；
- *   自 AppLayout fetchStatusbar 迁入；分隔符「 · 」宿主拼好）
+ * - statusVersion/model ← GET /api/status（REST X-Auth-Token 头鉴权，
+ *   S26 起 query token 载体退役；自 AppLayout fetchStatusbar 迁入；
+ *   分隔符「 · 」宿主拼好）
  * - navPrimary/navMore ← 静态导航表（SkinSidebar 迁入 + forge/license
  *   补齐原生覆盖；featureOn + router.resolve matched 双过滤防死链）
  * - sessionGroups/hasSessions ← sessionStore（SkinSidebar 时间分组迁移）
@@ -164,6 +165,11 @@ const ITEM_FEATURE: Record<string, string> = {
   vm: 'VM',
   board: 'BOARD',
   terminal: 'TERMINAL',
+  // 安全域入口 + 本地模型页（BUG-20261204-037：与 navModel.ITEM_FEATURE
+  // 同源收编——两键此前漏挂，靠 router.resolve 第二层兜住无行为差，但
+  // 本表对「路径常注册」类条目（loops→LOOP）是承重层，漏法复发即死按钮）。
+  'security-overview': 'SECURITY',
+  'local-models': 'VOICE',
   // 事件/循环/目标管理面（项1/项5/目标系统）：events / loop / goals
   // feature 闸（与 navModel 同源映射；VITE_FEATURE_X=false 裁掉）。
   events: 'EVENTS',
@@ -221,11 +227,10 @@ function shortModel(m?: string): string {
 }
 
 function fetchStatusbar(): void {
-  const stored = localStorage.getItem('nemesisbot_auth_token')
-  const url = stored
-    ? `${apiUrl('/api/status')}?token=${encodeURIComponent(stored)}`
-    : apiUrl('/api/status')
-  httpGet<StatusbarStatus>(url)
+  // S26（2026-12-02）：query token 载体退役——REST 面唯一凭据载体是请求头。
+  // httpGet（useWebSocket）自带 X-Auth-Token（内存优先 + localStorage 兜底，
+  // 与旧 ?token= 取值链同口径）；URL 恒净。
+  httpGet<StatusbarStatus>(apiUrl('/api/status'))
     .then((s) => {
       // 分隔符宿主拼好（structure.html 直接 bind；  对齐原版间距）
       skinProjection.statusVersion = s.version ? ` · v${s.version}` : ''

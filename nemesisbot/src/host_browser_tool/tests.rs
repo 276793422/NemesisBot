@@ -146,7 +146,9 @@ fn operation_override_single_actions_project_slugs() {
             json!({"action": "extract_text", "selector": "body"}),
             "internal",
         ),
-        (json!({"action": "screenshot"}), "internal"),
+        // BUG-20261204-003：截图效果面=落盘写，投影 file_write（plan 闸
+        // 第三臂写类 slug 表命中拦截；旧 internal 档双面看漏）。
+        (json!({"action": "screenshot"}), "file_write"),
         (json!({"action": "wait_for", "selector": "#a"}), "internal"),
         // DOM 只读三动作 = internal（免审批卡读面，2026-11-18 计划 §3.5）。
         (json!({"action": "inspect", "selector": "#a"}), "internal"),

@@ -1945,7 +1945,7 @@ mod wave_b {
 //     文件不被触碰；直接函数层 + run() 分发层各过一遍。
 //     （确认=y 的真重置链路仍是豁免项——需要喂真实 stdin。）
 //   - Audit Export 输出路径被普通文件阻断时的写盘 Err 上抛
-//     （成功臂已由 的 export 断言覆盖，此处补 Err 臂）。
+//     （成功臂已由的 export 断言覆盖，此处补 Err 臂）。
 // =========================================================================
 mod wave_c {
     use super::*;
@@ -2121,7 +2121,7 @@ mod wave_c {
 
     /// Edit 收尾分支收口：EDITOR 脚本退出码 0 且吃掉路径参数 → 命中
     /// match status 的 success 分支（"Configuration saved." 打印区）。
-    /// （既有 用 EDITOR=hostname 尝试过此分支，但 hostname 带参
+    /// （既有用 EDITOR=hostname 尝试过此分支，但 hostname 带参
     /// 实际退非零 → 只到过 "exited with status" 分支。）
     #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
     #[tokio::test]
@@ -2155,7 +2155,7 @@ mod wave_c {
         .unwrap();
 
         // 输出路径的父目录段被普通文件占用 → fs::write 失败 → Export `?` 上抛
-        // （Export 成功写入臂由 覆盖；此处补写盘 Err 臂）。
+        // （Export 成功写入臂由覆盖；此处补写盘 Err 臂）。
         let blocker = th.home.join("outblock");
         std::fs::write(&blocker, b"occupies dir slot").unwrap();
         let out = blocker.join("export.json");

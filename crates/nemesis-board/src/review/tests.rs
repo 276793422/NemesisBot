@@ -464,7 +464,7 @@ fn parse_criteria_and_unknowns_full_format() {
 #[test]
 fn parse_criteria_absent_is_old_format_back_compat() {
     // 旧格式缺 criteria/unknowns 字段 → 宽容降级空值，不判解析失败
-    // （与 need_evidence 的 兼容闸同构；存量模型输出零迁移）。
+    // （与 need_evidence 的兼容闸同构；存量模型输出零迁移）。
     let out = parse_review(r#"{"verdict":"UNSURE","reasons":["标准模糊"]}"#).unwrap();
     assert!(out.criteria.is_empty());
     assert!(out.unknowns.is_empty());
@@ -679,7 +679,7 @@ fn parse_gap_ledger_round_trips_render_output() {
     assert_eq!(reparsed.len(), 2);
     assert_eq!(reparsed[0].id, "G1");
     assert_eq!(reparsed[1].id, "G2");
-    // 重新编号后旧 结转文本顶到 位。
+    // 重新编号后旧结转文本顶到位。
     assert_eq!(reparsed[0].text, "退出码锚点未过");
     assert_eq!(
         reparsed[1].text,
@@ -702,7 +702,7 @@ fn render_gap_ledger_carries_missing_dispositions_conservatively() {
 
 #[test]
 fn render_gap_ledger_closed_removed_and_renumbered() {
-    // 声明 closed → 从清单移除， 顶位重编号；留痕注记列出闭合编号。
+    // 声明 closed → 从清单移除，顶位重编号；留痕注记列出闭合编号。
     let prior = ledger(&[("G1", "缺口甲"), ("G2", "缺口乙"), ("G3", "缺口丙")]);
     let out = out_with_closure(
         ReviewVerdict::Fail,
@@ -728,7 +728,7 @@ fn render_gap_ledger_falls_back_to_gap_without_criteria() {
     out.gap = "  整单差距原文  ".into();
     let rendered = render_gap_with_ledger(&out, &prior);
     assert!(rendered.contains("- G2: 整单差距原文"), "{rendered}");
-    // 无 prior（清单空）+ gap 非空 → gap 折叠为唯一的 条目。
+    // 无 prior（清单空）+ gap 非空 → gap 折叠为唯一的条目。
     assert!(render_gap_with_ledger(&out, &[]).contains("- G1: 整单差距原文"));
     let mut empty = out_with_closure(ReviewVerdict::Fail, vec![], vec![]);
     empty.gap = "  ".into();

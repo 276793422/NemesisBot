@@ -66,7 +66,7 @@ fn tool_projection_min_tier_and_readonly() {
 
 #[test]
 fn unwired_primitives_rejected_without_session() {
-    // call_fn/hook_capture 已 实装；无 manager 时仍先报「未装配」（诚实拒绝面不变）。
+    // call_fn/hook_capture 已实装；无 manager 时仍先报「未装配」（诚实拒绝面不变）。
     let t = ZiweiDynamicTool {
         profile_id: "p".into(),
         profile_name: "n".into(),
@@ -277,7 +277,7 @@ async fn live_dynamic_tool_invoke() {
     let _ = nemesis_utils::fsutil::remove_dir_all_retry(&ws);
 }
 
-// ── ziwei_bridge 元工具（.8）─────────────────────────────────────────
+// ── ziwei_bridge 元工具─────────────────────────────────────────
 
 #[test]
 fn bridge_approval_gate_mapping() {

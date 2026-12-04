@@ -144,7 +144,7 @@ pub trait ToolHook: Send + Sync {
         HookDecision::Allow
     }
 
-    /// Around 包装（waterfall 语义， 三段化补齐）：默认直通
+    /// Around 包装（waterfall 语义，三段化补齐）：默认直通
     /// 调 `next()`。实现可测量耗时/重试/替换结果——但**取消信号不可被包装层
     /// 脱离**，且必须恰好调用一次 `next`。
     async fn around_tool_use(

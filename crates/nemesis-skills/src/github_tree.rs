@@ -108,6 +108,15 @@ pub async fn download_skill_tree_from_github(
     let tree_response: TreeResponse = serde_json::from_slice(&body_bytes)
         .map_err(|e| NemesisError::Other(format!("failed to parse tree response: {}", e)))?;
 
+    // BUG-20261204-017：truncated=true = API 截断响应（尾部条目丢失），继续装
+    // = 静默装残缺技能——与缺 SKILL.md 诚实报错同口径，拒绝零落盘。
+    if tree_response.truncated == Some(true) {
+        return Err(NemesisError::Security(format!(
+            "GitHub tree truncated (repository too large), refusing partial install of '{}'",
+            repo
+        )));
+    }
+
     // Filter blob paths under dir_prefix.
     let blob_paths: Vec<String> = tree_response
         .tree
@@ -286,7 +295,6 @@ struct TreeResponse {
     #[allow(dead_code)]
     sha: Option<String>,
     tree: Vec<TreeEntry>,
-    #[allow(dead_code)]
     truncated: Option<bool>,
 }
 

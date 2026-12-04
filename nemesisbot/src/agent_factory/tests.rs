@@ -160,7 +160,7 @@ async fn cluster_agent_loop_wires_usage_ledger_from_shared() {
 /// F- 接线回归（UAT round-2 实证，① 同型）：`build_cluster_agent_loop`
 /// 必须接上 `set_workspace_root`——缺了它 `cluster_agent::build_context` 的
 /// tool_path_base 注入条件恒 None，档案管线任务的相对路径重写静默失效
-/// （worker 文件落 workspace 根，变更集丢失，整条 交付链空转）。
+/// （worker 文件落 workspace 根，变更集丢失，整条交付链空转）。
 #[tokio::test]
 async fn cluster_agent_loop_wires_workspace_root_from_shared() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -222,7 +222,7 @@ fn cluster_prompt_joins_identity_and_soul_with_separator() {
     let prompt = load_cluster_system_prompt(tmp.path(), true).expect("两文件齐 → Some");
     // FT：人格段之后固定追加稳定段（worker 契约 + Workspace
     // 尾行；绝对路径随 tempfile 落点不定 → 前缀/收尾断言，不整串比对）。
-    // 顺序（/ 稳定前缀）：IDENTITY → SOUL → worker 契约 → Workspace。
+    // 顺序（稳定前缀）：IDENTITY → SOUL → worker 契约 → Workspace。
     assert!(
         prompt.starts_with("我是集群节点\n\n---\n\n核心原则\n\n---\n\n# 集群工作契约"),
         "{prompt}"
@@ -700,7 +700,7 @@ mod r10 {
     /// rpc_cache 快照（后者清扫是否真的跑取决于 once-guard 抽签）。
     fn seed_aged_main_files(home: &std::path::Path) {
         // spill：<workspace>/logs/spill/<sess>/<file>（cleanup_expired 只扫两层；
-        // 迁回 workspace， 设计位）。
+        // 迁回 workspace，设计位）。
         let spill_file = home
             .join("workspace")
             .join("logs")
@@ -890,7 +890,7 @@ mod r10 {
         }
 
         // SharedResources 不是 Clone（Arc 堆栈 + vtable 字段），按字段从
-        // make_shared 摊平，再补集群 RPC 两项 —— 与现有 测试的字段面一致。
+        // make_shared 摊平，再补集群 RPC 两项 —— 与现有测试的字段面一致。
         let base = make_shared(&home);
         let shared = Arc::new(SharedResources {
             home: base.home.clone(),
@@ -1049,7 +1049,7 @@ async fn asm08_cluster_loop_critical_wiring_matrix() {
     // security_plugin = Some（gateway 生产形态，ASM-01）：security feature
     // 裁剪时字段退化为 Option<>，Some() 同样走 None 分支语义。
     #[cfg(feature = "security")]
-    let plugin = crate::security_setup::build_security_plugin(&home, true)
+    let plugin = crate::security_setup::build_security_plugin_with(&home, true)
         .await
         .expect("security plugin must build offline");
     #[cfg(not(feature = "security"))]
@@ -1103,7 +1103,7 @@ async fn asm02_cluster_loop_memory_approval_gate_survives_empty_slot_boot_order(
     let home = tmp.path().to_path_buf();
     write_mini_model_config(&home);
 
-    let plugin = crate::security_setup::build_security_plugin(&home, true)
+    let plugin = crate::security_setup::build_security_plugin_with(&home, true)
         .await
         .expect("security plugin must build offline");
     let mem_cfg = nemesis_memory::manager::Config::new(home.join("workspace").join("memory"));
@@ -1143,6 +1143,82 @@ async fn asm02_cluster_loop_memory_approval_gate_survives_empty_slot_boot_order(
     );
 }
 
+/// BUG-20261204-046 测试基建：tracing fmt 层的缓冲 writer（捕获 WARN 文本）。
+struct SinkWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SinkWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// BUG-20261204-046 回归：memory 功能关闭（memory_manager None，出厂默认）
+/// 时集群 loop 装配**不得**触发「assembly-order bug」WARN——executor 合法
+/// 缺席由调用方守卫（memory_manager.is_some()，与 executor 构造同源）拦下，
+/// WARN 只留给真装配错误（功能开但 stash 缺失）。捕获形态：thread-local
+/// fmt subscriber + 缓冲 writer（build_cluster_agent_loop 同步，WARN 与
+/// 断言同线程）。旧装配（守卫缺失）此处 WARN 进捕获 = 断言红。
+#[tokio::test]
+#[cfg(all(feature = "memory", feature = "security"))]
+async fn asm02b_cluster_loop_memory_off_no_assembly_order_warn() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().to_path_buf();
+    write_mini_model_config(&home);
+
+    let plugin = crate::security_setup::build_security_plugin_with(&home, true)
+        .await
+        .expect("security plugin must build offline");
+
+    let (outbound_tx, _rx) = tokio::sync::mpsc::channel(16);
+    let shared = Arc::new(SharedResources {
+        home: home.clone(),
+        agent_outbound_tx: outbound_tx,
+        cron_service: Arc::new(std::sync::Mutex::new(
+            nemesis_cron::service::CronService::new(""),
+        )),
+        mcp_config_path: home.join("nonexistent-mcp.json"),
+        security_plugin: Some(plugin),
+        // memory_manager 刻意 None = memory 功能关闭（出厂默认合法形态）。
+        memory_manager: None,
+        ..Default::default()
+    });
+    let cluster = Arc::new(nemesis_cluster::cluster::Cluster::new(ClusterConfig {
+        node_id: "asm02b-gate-node".to_string(),
+        bind_address: "127.0.0.1:0".to_string(),
+        peers: Vec::new(),
+        node_name: String::new(),
+    }));
+
+    let warn_buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>> = Default::default();
+    let sink = warn_buf.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || SinkWriter(sink.clone()))
+        .finish();
+    let (agent_loop, _config, _observer) = tracing::subscriber::with_default(subscriber, || {
+        build_cluster_agent_loop(&shared, cluster).expect("cluster factory must succeed")
+    });
+
+    // executor 合法缺席（memory 工具条件注册兜底 = 无审批面缺口）。
+    assert!(
+        agent_loop.memory_executor().is_none(),
+        "memory 功能关闭时 executor 必须缺席（合法形态，非装配错误）"
+    );
+    let guard = warn_buf.lock().unwrap();
+    let captured = String::from_utf8_lossy(&guard);
+    assert!(
+        !captured.contains("assembly-order bug"),
+        "memory 功能关闭的合法缺席不得触发 assembly-order WARN（BUG-20261204-046 \
+         误报：出厂默认每次冷启动都报假装配错误，淹没 BUG-20261130-104 真信号）；\
+         实际捕获：{captured}"
+    );
+}
+
 #[tokio::test]
 async fn asm08_assert_helper_bails_and_names_missing_keys_on_fresh_loop() {
     let loop_ = fresh_unwired_loop();
@@ -1162,7 +1238,7 @@ async fn asm08_assert_helper_flags_shared_plugin_missing_on_loop() {
     // 一致性规则第三态：shared 有而 loop 没接 = 装配漏项（fail）。
     // （None/None 与 Some/Some 两个合法态分别由主/集群矩阵测试覆盖。）
     let tmp = tempfile::TempDir::new().unwrap();
-    let plugin = crate::security_setup::build_security_plugin(tmp.path(), true)
+    let plugin = crate::security_setup::build_security_plugin_with(tmp.path(), true)
         .await
         .expect("security plugin must build offline");
     let loop_ = fresh_unwired_loop();
@@ -1696,7 +1772,7 @@ fn project_entry(dir: &std::path::Path) -> ProjectEntry {
 }
 
 /// checkpoint 影子库目录派生：{main_ws}/logs/project_checkpoints/{pid}
-/// （resolve_checkpoints_dir 的兄弟目录， 不污染用户项目目录）。
+/// （resolve_checkpoints_dir 的兄弟目录，不污染用户项目目录）。
 #[test]
 fn project_checkpoint_dir_derives_logs_sibling() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -1956,8 +2032,8 @@ fn project_expert_spawn_fixture(
 }
 
 /// 项目 spawn 闭包矩阵①：未知档位诚实 Err（防御纵深臂，先于 Start 钩子）；
-/// ②background=true 走 后台路径返回 marker（解锁——spec loop
-/// continuation manager 已接线，后台子代理在本 loop 闭合，不再 拒绝）。
+/// ②background=true 走后台路径返回 marker（解锁——spec loop
+/// continuation manager 已接线，后台子代理在本 loop 闭合，不再拒绝）。
 #[tokio::test]
 async fn project_spawn_closure_rejects_unknown_profile_and_background() {
     let doc = serde_json::json!({ "hooks": {} }).to_string();
@@ -2315,7 +2391,7 @@ async fn cluster_factory_provider_create_warn_and_approval_gate_wired() {
     std::fs::write(home.join("config.json"), cfg.to_string()).unwrap();
 
     let mut shared_res = base_shared(&home);
-    let plugin = crate::security_setup::build_security_plugin(&home, true)
+    let plugin = crate::security_setup::build_security_plugin_with(&home, true)
         .await
         .expect("security plugin must build offline");
     let mem_cfg = nemesis_memory::manager::Config::new(home.join("workspace").join("memory"));
@@ -2408,7 +2484,7 @@ fn anchor_root_contract_single_source() {
     );
 
     // ④ 显式覆盖形态：workspace_dir() 跟随覆盖——canonical 手拼不跟随，
-    //    这就是 禁手拼的根据。
+    //    这就是禁手拼的根据。
     let overridden = SharedResources {
         home: home.clone(),
         workspace: tmp.path().join("custom-ws"),

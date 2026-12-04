@@ -151,7 +151,7 @@ impl PricingTable {
 /// Compute `total_cost_usd` for one LLM request against the embedded table.
 /// Unknown model → `0.0` (degrade, never guess).
 ///
-/// `input_tokens` 语义（账本不变量， 修复； 补全
+/// `input_tokens` 语义（账本不变量，修复；补全
 /// 口径注记）：**非缓存纯输入**（Anthropic 语义）。三条出站 lane 的
 /// provider 层统一归一后喂入；缓存读写单列各自计价。合并形态的账本聚合
 /// = `SUM(input_tokens + cache_creation_tokens + cache_read_tokens)`

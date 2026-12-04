@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::test_tempdir;
 use std::io::Write;
 
 #[test]
@@ -109,7 +110,7 @@ fn test_skill_detail_deserialization() {
 
 #[test]
 fn test_extract_zip_to_dir() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("extracted");
 
     // Create a minimal ZIP in memory.
@@ -260,7 +261,7 @@ fn test_find_common_prefix_mixed_dirs() {
 
 #[test]
 fn test_extract_zip_to_dir_no_prefix() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("flat");
 
     let mut buf = Vec::new();
@@ -278,7 +279,7 @@ fn test_extract_zip_to_dir_no_prefix() {
 
 #[test]
 fn test_extract_zip_to_dir_multiple_files_in_subdir() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("multi");
 
     let mut buf = Vec::new();
@@ -332,7 +333,7 @@ fn test_site_url_prefers_custom_site() {
 
 #[test]
 fn test_flatten_single_top_dir_single_dir() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let subdir = dir.path().join("inner");
     std::fs::create_dir_all(&subdir).unwrap();
     std::fs::write(subdir.join("file.txt"), "data").unwrap();
@@ -343,7 +344,7 @@ fn test_flatten_single_top_dir_single_dir() {
 
 #[test]
 fn test_flatten_single_top_dir_multiple_entries() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     std::fs::write(dir.path().join("a.txt"), "a").unwrap();
     std::fs::write(dir.path().join("b.txt"), "b").unwrap();
 
@@ -353,14 +354,14 @@ fn test_flatten_single_top_dir_multiple_entries() {
 
 #[test]
 fn test_flatten_single_top_dir_empty() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let result = flatten_single_top_dir(dir.path());
     assert_eq!(result, dir.path().to_path_buf());
 }
 
 #[test]
 fn test_flatten_single_top_dir_file_not_dir() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     std::fs::write(dir.path().join("only.txt"), "data").unwrap();
     let result = flatten_single_top_dir(dir.path());
     assert_eq!(result, dir.path().to_path_buf());
@@ -368,8 +369,8 @@ fn test_flatten_single_top_dir_file_not_dir() {
 
 #[test]
 fn test_move_dir_contents_basic() {
-    let src_dir = tempfile::tempdir().unwrap();
-    let dst_dir = tempfile::tempdir().unwrap();
+    let src_dir = test_tempdir();
+    let dst_dir = test_tempdir();
     std::fs::write(src_dir.path().join("file.txt"), "hello").unwrap();
 
     move_dir_contents(src_dir.path(), dst_dir.path()).unwrap();
@@ -380,8 +381,8 @@ fn test_move_dir_contents_basic() {
 
 #[test]
 fn test_move_dir_contents_with_subdirectories() {
-    let src_dir = tempfile::tempdir().unwrap();
-    let dst_dir = tempfile::tempdir().unwrap();
+    let src_dir = test_tempdir();
+    let dst_dir = test_tempdir();
     let subdir = src_dir.path().join("sub");
     std::fs::create_dir_all(&subdir).unwrap();
     std::fs::write(subdir.join("nested.txt"), "nested data").unwrap();
@@ -392,8 +393,8 @@ fn test_move_dir_contents_with_subdirectories() {
 
 #[test]
 fn test_move_dir_contents_empty() {
-    let src_dir = tempfile::tempdir().unwrap();
-    let dst_dir = tempfile::tempdir().unwrap();
+    let src_dir = test_tempdir();
+    let dst_dir = test_tempdir();
     move_dir_contents(src_dir.path(), dst_dir.path()).unwrap();
     // Should succeed without error
 }
@@ -430,7 +431,7 @@ fn test_convex_stats_deserialization() {
 
 #[test]
 fn test_extract_zip_to_dir_with_directory_entries() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("zipdirs");
 
     let mut buf = Vec::new();
@@ -457,7 +458,7 @@ fn test_find_common_prefix_with_single_file() {
 
 #[test]
 fn test_extract_zip_to_dir_invalid_data() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("bad");
     let data = b"this is not a zip file";
     let result = extract_zip_to_dir(data, &target.to_string_lossy());
@@ -556,8 +557,8 @@ fn test_urlencoding_unreserved_chars() {
 
 #[test]
 fn test_move_dir_contents_nested() {
-    let src_dir = tempfile::tempdir().unwrap();
-    let dst_dir = tempfile::tempdir().unwrap();
+    let src_dir = test_tempdir();
+    let dst_dir = test_tempdir();
 
     let deep = src_dir.path().join("a").join("b");
     std::fs::create_dir_all(&deep).unwrap();
@@ -569,7 +570,7 @@ fn test_move_dir_contents_nested() {
 
 #[test]
 fn test_extract_zip_to_dir_with_nested_dirs() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("nested");
 
     let mut buf = Vec::new();
@@ -736,7 +737,7 @@ fn test_find_common_prefix_no_slash_in_entry() {
 
 #[test]
 fn test_extract_zip_to_dir_empty_zip() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("empty");
 
     let mut buf = Vec::new();
@@ -755,8 +756,8 @@ fn test_extract_zip_to_dir_empty_zip() {
 
 #[test]
 fn test_move_dir_contents_with_file() {
-    let src_dir = tempfile::tempdir().unwrap();
-    let dst_dir = tempfile::tempdir().unwrap();
+    let src_dir = test_tempdir();
+    let dst_dir = test_tempdir();
 
     // Single file at root
     std::fs::write(src_dir.path().join("root.txt"), "root").unwrap();
@@ -769,7 +770,7 @@ fn test_move_dir_contents_with_file() {
 
 #[test]
 fn test_flatten_single_top_dir_file_only() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     // Only a file, no subdirectory
     std::fs::write(dir.path().join("SKILL.md"), "# Skill").unwrap();
     let result = flatten_single_top_dir(dir.path());
@@ -867,7 +868,7 @@ fn test_find_common_prefix_nested() {
 
 #[test]
 fn test_extract_zip_to_dir_with_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("extracted");
 
     let mut buf = Vec::new();
@@ -887,8 +888,8 @@ fn test_extract_zip_to_dir_with_file() {
 
 #[test]
 fn test_move_dir_contents_with_subdirs() {
-    let src_dir = tempfile::tempdir().unwrap();
-    let dst_dir = tempfile::tempdir().unwrap();
+    let src_dir = test_tempdir();
+    let dst_dir = test_tempdir();
 
     std::fs::create_dir_all(src_dir.path().join("subdir")).unwrap();
     std::fs::write(src_dir.path().join("root.txt"), "root").unwrap();
@@ -901,7 +902,7 @@ fn test_move_dir_contents_with_subdirs() {
 
 #[test]
 fn test_flatten_single_top_dir_with_single_subdir() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let subdir = dir.path().join("my-skill");
     std::fs::create_dir_all(&subdir).unwrap();
     std::fs::write(subdir.join("SKILL.md"), "# Skill").unwrap();
@@ -912,7 +913,7 @@ fn test_flatten_single_top_dir_with_single_subdir() {
 
 #[test]
 fn test_flatten_single_top_dir_multiple_entries_v2() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     std::fs::create_dir_all(dir.path().join("a")).unwrap();
     std::fs::create_dir_all(dir.path().join("b")).unwrap();
 
@@ -1887,7 +1888,7 @@ async fn test_download_and_install_zip_success() {
         .await;
 
     // 2. ZIP download returns a real zip containing a single top-level dir.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("installed");
     let mut zip_buf = Vec::new();
     {
@@ -2031,7 +2032,7 @@ async fn test_download_and_install_empty_version_defaults_to_latest() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("out");
     let mut zip_buf = Vec::new();
     {
@@ -2188,7 +2189,7 @@ async fn test_get_skill_content_file_api_send_error_falls_back_to_convex() {
 fn test_extract_zip_to_dir_mixed_top_dirs_no_common_prefix() {
     // Entries under two different top-level dirs -> find_common_prefix None
     // -> prefix is empty string.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("mixed");
 
     let mut buf = Vec::new();
@@ -2209,7 +2210,7 @@ fn test_extract_zip_to_dir_mixed_top_dirs_no_common_prefix() {
 
 #[test]
 fn test_extract_zip_to_dir_rejects_path_traversal() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("trav");
     std::fs::create_dir_all(&target).unwrap();
 
@@ -2233,7 +2234,7 @@ fn test_extract_zip_to_dir_rejects_path_traversal() {
 
 #[test]
 fn test_extract_zip_to_dir_parent_create_fails_when_parent_is_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("blocked");
     // Pre-create target/sub as a FILE: create_dir_all(parent) must fail.
     std::fs::create_dir_all(&target).unwrap();
@@ -2256,8 +2257,8 @@ fn test_extract_zip_to_dir_parent_create_fails_when_parent_is_file() {
 
 #[test]
 fn test_move_dir_contents_write_fails_when_dest_path_is_directory() {
-    let src_dir = tempfile::tempdir().unwrap();
-    let dst_dir = tempfile::tempdir().unwrap();
+    let src_dir = test_tempdir();
+    let dst_dir = test_tempdir();
     std::fs::write(src_dir.path().join("clash.txt"), "data").unwrap();
     // Destination name already exists as a DIRECTORY -> fs::write fails.
     std::fs::create_dir_all(dst_dir.path().join("clash.txt")).unwrap();
@@ -2299,7 +2300,7 @@ fn with_urls_backfills_empty_values_with_defaults() {
 /// 静默跳过，`newdir/../../../evil.txt` 落到 target 之外。
 #[test]
 fn test_extract_zip_rejects_traversal_through_missing_dir() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     // 沙箱根：target 深埋三层，逃逸落点（root/evil.txt）仍在我们可控的
     // 临时目录内——修复失效时污染面不外溢。
     let root = dir.path().join("sandbox-root");
@@ -2330,7 +2331,7 @@ fn test_extract_zip_rejects_traversal_through_missing_dir() {
 /// find_common_prefix 当单层目录剥掉，单条目形态到不了检查点）。
 #[test]
 fn test_extract_zip_rejects_drive_prefix_entry() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("extracted");
 
     let mut buf = Vec::new();
@@ -2422,7 +2423,7 @@ fn extract_zip_to_dir_capped_rejects_decompression_bomb() {
     // 远超 64KB 总量闸。
     let payload: Vec<u8> = (0..512 * 1024).map(|i| (i % 251) as u8).collect();
     let zip_bytes = make_one_entry_zip(&payload);
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let err =
         extract_zip_to_dir_capped(&zip_bytes, tmp.path().to_str().unwrap(), 64 * 1024).unwrap_err();
     assert!(
@@ -2436,7 +2437,7 @@ fn extract_zip_to_dir_capped_rejects_decompression_bomb() {
 fn extract_zip_to_dir_capped_passes_normal_package() {
     let payload = b"SKILL.md content".repeat(64);
     let zip_bytes = make_one_entry_zip(&payload);
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     extract_zip_to_dir_capped(&zip_bytes, tmp.path().to_str().unwrap(), 64 * 1024).unwrap();
     let out = tmp.path().join("big.bin");
     assert_eq!(std::fs::read(&out).unwrap(), payload);
@@ -2573,7 +2574,7 @@ fn extract_zip_to_dir_capped_aborts_single_entry_bomb_mid_stream() {
     // 远超 64KB 总量闸。
     let payload: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
     let zip_bytes = make_one_entry_zip(&payload);
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let err =
         extract_zip_to_dir_capped(&zip_bytes, tmp.path().to_str().unwrap(), 64 * 1024).unwrap_err();
     assert!(err.to_string().contains("exceeds limit"), "{err}");
@@ -2604,7 +2605,7 @@ fn extract_zip_to_dir_capped_rejects_file_count_over_limit() {
         w.finish().unwrap();
     }
     let zip_bytes = cursor.into_inner();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let err = extract_zip_to_dir_capped(
         &zip_bytes,
         tmp.path().to_str().unwrap(),

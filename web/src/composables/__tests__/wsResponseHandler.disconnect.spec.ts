@@ -14,6 +14,9 @@
 //    消息在重连 onopen flushQueue 后照常送达并 resolve（006 保留的 flush
 //    语义）。
 // 3. timer 同步清理：清账后原超时定时器不得再触发二次 reject。
+//
+// S26（2026-12-02）：openFirst 补 auth_ok 派发——auth_ok 前 sendRaw 一律
+// 入队（认证窗口），WSAPI 请求根本发不出去；心跳也只在 auth_ok 启动。
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
@@ -54,6 +57,11 @@ class FakeWebSocket {
     this.onclose?.({ code: 1006 })
   }
 
+  /** S26 服务端 auth_ok 帧到达（业务会话开闸 + 心跳启动）。 */
+  deliverAuthOk() {
+    this.onmessage?.({ data: JSON.stringify({ type: 'auth_ok' }) })
+  }
+
   /** 测试辅助：投递服务端 WSAPI 响应帧。 */
   deliverResponse(reqId: string, data: unknown) {
     this.onmessage?.({ data: JSON.stringify({ type: 'response', reqId, data }) })
@@ -77,10 +85,12 @@ function lastSocket(): FakeWebSocket {
   return FakeWebSocket.instances[FakeWebSocket.instances.length - 1]
 }
 
-/** 从 socket 已发出的 JSON 帧里解析 WSAPI reqId。 */
-function sentReqId(sock: FakeWebSocket, index = 0): string {
-  const frame = JSON.parse(sock.sent[index])
-  expect(frame.type, '发出的帧必须是 request').toBe('request')
+/** 从 socket 已发出的 JSON 帧里解析 WSAPI reqId（S26：跳过首部 auth 帧）。 */
+function sentReqId(sock: FakeWebSocket): string {
+  const frame = sock.sent
+    .map((m) => JSON.parse(m))
+    .find((f) => f.type === 'request')
+  expect(frame?.type, '发出的帧必须是 request').toBe('request')
   return frame.reqId
 }
 
@@ -104,6 +114,7 @@ function openFirst(): FakeWebSocket {
   const sock = lastSocket()
   sock.readyState = FakeWebSocket.OPEN
   sock.onopen?.()
+  sock.deliverAuthOk()
   return sock
 }
 
@@ -112,7 +123,7 @@ describe('BUG-20261201-156：自动断线清账（sentOnly）', () => {
     const sock = openFirst()
     const { request } = useWSAPI()
     const p = request('voice', 'install_runtime', undefined, 0)
-    expect(sock.sent, 'OPEN socket 上必须即时发出').toHaveLength(1)
+    expect(sock.sent, 'OPEN 已认证 socket 上必须即时发出').toHaveLength(2)
 
     sock.simulateAbnormalClose()
     await expect(p).rejects.toBe(DISCONNECT_REASON)
@@ -124,6 +135,7 @@ describe('BUG-20261201-156：自动断线清账（sentOnly）', () => {
     const timersBefore = vi.getTimerCount()
     const p = request('chat', 'compact', undefined, 30_000)
     expect(vi.getTimerCount()).toBe(timersBefore + 1)
+    expect(sock.sent).toHaveLength(2) // auth + request
 
     sock.simulateAbnormalClose()
     await expect(p).rejects.toBe(DISCONNECT_REASON)
@@ -151,7 +163,10 @@ describe('BUG-20261201-156：自动断线清账（sentOnly）', () => {
     expect(second).not.toBe(first)
     second.readyState = FakeWebSocket.OPEN
     second.onopen?.()
-    expect(second.sent, '重连 flush 必须冲出排队的请求').toHaveLength(1)
+    // S26：onopen 只发 auth 帧，flush 等 auth_ok
+    expect(second.sent.map((m) => JSON.parse(m).type)).toEqual(['auth'])
+    second.deliverAuthOk()
+    expect(second.sent, '重连 flush 必须冲出排队的请求').toHaveLength(2)
 
     const reqId = sentReqId(second)
     second.deliverResponse(reqId, { ok: 1 })
@@ -162,7 +177,7 @@ describe('BUG-20261201-156：自动断线清账（sentOnly）', () => {
     const sock = openFirst()
     const { request } = useWSAPI()
     const p = request('voice', 'setup', undefined, 0)
-    expect(sock.sent).toHaveLength(1)
+    expect(sock.sent).toHaveLength(2) // auth + request
 
     // 断言先挂接（reject 发生在 advance 的定时器回调内，晚挂接会算
     // unhandled rejection）。
@@ -181,7 +196,7 @@ describe('BUG-20261201-156：手动 disconnect 全量清账（006 入站对称�
     const sock = openFirst()
     const { request } = useWSAPI()
     const sent = request('memory', 'model.install', { tier: 'embed' }, 0)
-    expect(sock.sent).toHaveLength(1)
+    expect(sock.sent).toHaveLength(2) // auth + request
 
     // 断线窗口排队的第二个请求。
     sock.simulateAbnormalClose()
@@ -210,6 +225,7 @@ describe('BUG-20261201-156：手动 disconnect 全量清账（006 入站对称�
     const second = lastSocket()
     second.readyState = FakeWebSocket.OPEN
     second.onopen?.()
+    second.deliverAuthOk() // S26：flush 挂在 auth_ok
     // flush 后请求可被正常响应（未被断线清账误杀）。
     const reqId = sentReqId(second)
     second.deliverResponse(reqId, { done: true })

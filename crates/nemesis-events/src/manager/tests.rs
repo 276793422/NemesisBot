@@ -210,9 +210,10 @@ fn check_reload_applies_changes_and_rearm_roots_follow() {
     );
 }
 
-/// webhook/probe/sys 规则的 watch.path 恒空（非 fs 源无目录可盯）——
-/// watch_roots 不得把空根喂给 notify rearm（空串 watch 必然 Err，
-/// 假故障 WARN；修复回归锁 2026-11-16）。
+/// 非 fs 规则的 watch.path 不得进 watch_roots——webhook/probe 的 path
+/// 恒空（空串喂 notify watch 必然 Err，假故障 WARN；修复回归锁
+/// 2026-11-16）；sys/disk 的 path 合法非空（定位挂载点用），但不是目录，
+/// 喂 notify 会整盘递归挂监视（BUG-20261203-030 回归锁：按 kind 过滤）。
 #[test]
 fn watch_roots_filters_empty_paths_from_non_fs_rules() {
     let mut wh = rule("wh1", "");
@@ -227,6 +228,31 @@ fn watch_roots_filters_empty_paths_from_non_fs_rules() {
     };
     let roots = st.watch_roots();
     assert_eq!(roots.len(), 1, "空根必须剔除");
+    assert_eq!(roots.iter().next().unwrap(), &PathBuf::from("C:/logs"));
+}
+
+/// BUG-20261203-030 回归锁：sys/disk 规则带非空定位路径（合法形态，
+/// rules.rs WatchSpec 文档钦定「sys+disk：定位挂载点的任意路径」）时，
+/// 该路径是挂载点定位输入不是目录——不得被当 fs 监视根递归挂 notify
+/// （如 `D:\` → 整盘事件风暴 + 通道 1024 cap 打满，sys 匹配不消费 fs
+/// 事件，零收益纯浪费）。
+#[test]
+fn watch_roots_excludes_nonempty_sys_disk_paths() {
+    let mut sy = rule("sy1", "");
+    sy.watch.kind = "sys".to_string();
+    sy.watch.metric = Some("disk".to_string());
+    sy.watch.path = PathBuf::from("D:\\");
+    let mut di = rule("di1", "");
+    di.watch.kind = "sys".to_string();
+    di.watch.metric = Some("disk".to_string());
+    di.watch.path = PathBuf::from("/data");
+    let fs = rule("fs1", "C:/logs");
+    let st = ManagerState {
+        rules: vec![sy, di, fs],
+        ..ManagerState::new(DEFAULT_GLOBAL_HOURLY_CAP)
+    };
+    let roots = st.watch_roots();
+    assert_eq!(roots.len(), 1, "sys/disk 非空定位路径必须剔除");
     assert_eq!(roots.iter().next().unwrap(), &PathBuf::from("C:/logs"));
 }
 

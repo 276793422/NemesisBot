@@ -28,8 +28,8 @@ use super::*;
 ///     概念），装配只会在工作区急切建 state/
 ///   - channel manager：出站不走过路通道，经集群回调回 master
 ///   - commands_path（自定义 slash）：主 gateway 入口专属
-///   - memory_inject（.1 自动注入）：远端 peer 任务上下文不得混入本地
-///     用户私人记忆（与主 loop hooks 豁免同策略，见 注释）。v3 批次 4
+///   - memory_inject（自动注入）：远端 peer 任务上下文不得混入本地
+///     用户私人记忆（与主 loop hooks 豁免同策略，见注释）。v3 批次 4
 ///     （④）后 memory **工具**（store/forget 交互面）经共享 builder 的
 ///     域解析器落 worker 会话私有池（home_type=cluster），注入仍维持
 ///     不装配（隐私理由不变——注入是推送面，工具是拉取面）。
@@ -39,7 +39,7 @@ use super::*;
 ///   (writes LLM details to cluster_logs/{device_id}/{task_id}/)
 /// - Has cluster reference (for cluster_rpc tool to work)
 /// - System prompt loaded from `workspace/cluster/IDENTITY.md` + `SOUL.md`
-/// - 工作区写围栏强制 restrict=true（ASM-04， 裁决——B 端执行远端半可信
+/// - 工作区写围栏强制 restrict=true（ASM-04，裁决——B 端执行远端半可信
 ///   任务，围栏不比本地可信会话松）
 #[cfg(feature = "cluster")]
 pub fn build_cluster_agent_loop(
@@ -193,10 +193,20 @@ pub fn build_cluster_agent_loop(
     // plugin 共享同一 Arc：auditor 审批 manager / guardian judge 随注入一并
     // 生效。security.enabled=false 时 shared 为 None = 文档化合法态（与主
     // 实例一致），不视为漏项（ASM-08 断言按一致性裁决）。
+    // off 档 loop 级裁决（2026-12-02 安全档位批）：与主 loop 同源单点
+    // （loop_security_enabled）——level=off / 显式 enabled=false → 集群
+    // loop 不挂安全管线（B 端跑远端半可信任务恰恰最需要管线，off 是
+    // 用户显式全关意志，尊重之；ASM-01 的 None=合法态扩含 off 态）。
     #[cfg(feature = "security")]
-    if let Some(ref plugin) = shared.security_plugin {
-        agent_loop.set_security_plugin(plugin.clone());
-        info!("[AgentFactory] cluster loop security 8-layer pipeline attached (ASM-01)");
+    if super::loop_security_enabled(shared) {
+        if let Some(ref plugin) = shared.security_plugin {
+            agent_loop.set_security_plugin(plugin.clone());
+            info!("[AgentFactory] cluster loop security 8-layer pipeline attached (ASM-01)");
+        }
+    } else {
+        info!(
+            "[AgentFactory] security.level=off — cluster loop security pipeline/approvals/guardian disabled (agent-restart semantics)"
+        );
     }
     // 免打扰运行时态挂集群 loop（无人值守主战场——worker 执行 board
     // 任务时 doom-loop escalation 不停车等人）。槽未装配 = None = 现行为。
@@ -465,7 +475,7 @@ pub fn build_cluster_agent_loop(
     // spawn 槽此处**不注入**闭包——build_cluster_agent_loop 返回非 Arc
     // 的 AgentLoop（Arc 由 Cluster 调用方创建），Weak 注入点不在此；槽留空
     // 时 SpawnTool 诚实报 "not available"。v1 边界：sub-agent 只在主
-    // gateway loop 开放（cluster B 端 spawn 见 后续）。steer 槽（项3）同款
+    // gateway loop 开放（cluster B 端 spawn 见后续）。steer 槽（项3）同款
     // 不注入——无 spawn 面 = 无子代理可驾驶，工具诚实报 not available。
     let (mut tool_config, _unused_cluster_spawn_slot, _unused_cluster_steer_slot) =
         build_shared_tool_config(shared, &cfg, &model_name, None);
@@ -606,8 +616,10 @@ pub fn build_cluster_agent_loop(
     // 装配缺席）= deny fail-closed（闸内 WARN 揪出），绝不静默放行。
     // （二轮复评语义保留）：desktop 从门里去掉（与 GatewayMemoryGate
     // 本体的 memory+security 门对齐）。
+    // BUG-20261204-046：守卫加 memory_manager（与 executor 构造同源）——
+    // memory 功能关闭时 executor 合法缺席，拦下调用防 assembly-order WARN 误报。
     #[cfg(all(feature = "memory", feature = "security"))]
-    if shared.security_plugin.is_some() {
+    if shared.security_plugin.is_some() && shared.memory_manager.is_some() {
         agent_loop.set_memory_approval_gate(Arc::new(
             crate::commands::gateway::GatewayMemoryGate::from_slot(shared.approval_slot.clone()),
         ));

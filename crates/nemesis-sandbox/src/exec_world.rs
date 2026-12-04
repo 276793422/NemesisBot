@@ -5,7 +5,7 @@
 //! Sandboxie 执行分离（Layer 1/2）此前只罩 agent 工具层（MOVE_TOOLS 经
 //! `RemoteExecutorTool` → `ExecutorChannel`）。工作流引擎的控制面 IO
 //! （定义/执行日志/checkpoint 写盘）与无 registry 的 script 直 spawn 路径
-//! 完全绕过该层。 把「这段代码跑在哪个环境」抽成一等 trait，让
+//! 完全绕过该层。把「这段代码跑在哪个环境」抽成一等 trait，让
 //! MOVE_TOOLS、workflow script/tool 节点、引擎控制面 IO 共享同一套：
 //!
 //! - **writable_roots**：控制面写守卫。引擎的写盘点（定义 CRUD、执行

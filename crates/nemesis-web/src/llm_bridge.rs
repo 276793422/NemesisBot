@@ -325,7 +325,7 @@ impl nemesis_agent::r#loop::LlmProvider for ProviderAdapter {
         let provider_options = agent_options_to_provider(options);
         let provider_tools = agent_tools_to_provider(tools);
 
-        // wire 语义闸（/ 根修）：provider 偏好非流式（显式
+        // wire 语义闸（根修）：provider 偏好非流式（显式
         // stream=no，或 auto 且 lane 缺省非流式——anthropic/openai 兼容）时
         // 静默回落 chat()。此前本 lane 无条件走 chat_stream 真流式，越权覆盖
         // 了 chat() 内部的 stream_mode 语义：流式路径 raw 请求/响应体恒 None
@@ -492,10 +492,11 @@ impl nemesis_agent::r#loop::LlmProvider for ProviderAdapter {
         }
 
         // BUG-20261106-007 同族：文本形态工具调用修复与非流式同一出口语义。
-        // fallback_non_stream 走 inner.chat()（lane 出口已含修复）；真流式
-        // 聚合分支此前漏接——stream=yes 模型在 agent loop 流式主路径下，
-        // 正文里的文本形态工具调用静默降级成纯文本轮。仅恢复成功才回写
-        // finish_reason（None 语义不变）。
+        // fallback_non_stream 走 inner.chat()（http / anthropic lane 出口已含
+        // 修复；codex lane 出口无——Responses API 结构化 output items 面，文本
+        // 发射不属该 lane 的已知模型形态）；真流式聚合分支此前漏接——stream=yes
+        // 模型在 agent loop 流式主路径下，正文里的文本形态工具调用静默降级成
+        // 纯文本轮。仅恢复成功才回写 finish_reason（None 语义不变）。
         let mut finish_for_repair = finish_reason.clone().unwrap_or_default();
         if nemesis_providers::http_provider::repair_text_tool_calls(
             self.inner.name(),

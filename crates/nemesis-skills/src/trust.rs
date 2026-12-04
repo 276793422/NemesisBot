@@ -66,7 +66,7 @@ pub struct VerificationOutcome {
 }
 
 impl VerificationOutcome {
-    /// 按 语义归约出信任四态。
+    /// 按语义归约出信任四态。
     ///
     /// - 无签名：`allow_unsigned=true` -> ReviewRequired；false（strict）-> Blocked。
     /// - 签名有效：Verified -> Trusted；Community -> ReviewRecommended；

@@ -117,7 +117,7 @@ impl AgentInstance {
             state: Mutex::new(AgentState::Idle),
             metadata: Mutex::new(serde_json::Value::Null),
             summary_cache: Mutex::new(None),
-            // (devtool-upgrade)：默认窗口与三级解析链的 兜底
+            // (devtool-upgrade)：默认窗口与三级解析链的兜底
             // 同源——历史 32000 对 128k+ 模型触发压缩过早（编码失忆）。
             context_window: crate::r#loop::FALLBACK_CONTEXT_WINDOW,
             workspace: PathBuf::new(),

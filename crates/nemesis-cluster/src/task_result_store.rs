@@ -17,7 +17,7 @@ use tokio::fs;
 use tracing;
 
 /// SAN-02：task_id 可能来自远端对端（A 端可传任意串）——落盘路径成分前
-/// 白名单消毒。实现已上收 `crate::fsutil::safe_task_file_name`（//
+/// 白名单消毒。实现已上收 `crate::fsutil::safe_task_file_name`（
 /// 同族修复，cluster_task / continuation_store / transfer /
 /// forge handler 全部同源复用，本 store 不再私有一份）。
 use crate::fsutil::safe_task_file_name;
@@ -206,7 +206,7 @@ impl TaskResultStore {
             match std::fs::read_to_string(&path) {
                 Ok(data) => match serde_json::from_str::<TaskResult>(&data) {
                     Ok(result) => {
-                        // Bug D 修复（真机 发现）：set_running
+                        // Bug D 修复（真机发现）：set_running
                         // 占位条目是运行时暂态 —— 它代表的在途工作随进程死亡
                         // 而消失（B 端 peer_chat 任务不进 ClusterTaskList，
                         // 重启后无人重跑）。占位若随盘复活，query_task_result
@@ -505,7 +505,7 @@ impl AsyncTaskResultStore {
                 Ok(data) => match serde_json::from_str::<TaskResult>(&data) {
                     Ok(result) => {
                         // Bug D 同款修复（同步版
-                        // 真机 发现）：set_running 占位条目是运行时暂态
+                        // 真机发现）：set_running 占位条目是运行时暂态
                         // ——它代表的在途工作随进程死亡而消失，占位若随盘
                         // 复活，query_task_result 会永远回答 "running"，A 端
                         // 恢复轮询被吊到 24h 安全网。加载时丢弃占位并删除

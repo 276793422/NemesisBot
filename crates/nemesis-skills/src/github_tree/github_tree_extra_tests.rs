@@ -1,6 +1,7 @@
 //! Additional tests for github_tree.rs covering HTTP-mocked downloads.
 
 use super::*;
+use crate::test_util::test_tempdir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -119,7 +120,7 @@ async fn test_download_skill_tree_success_downloads_files() {
         .await;
 
     let client = http_client();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let raw_base = server.uri(); // raw points to mock too
     let result = download_skill_tree_from_github(
         &client,
@@ -157,7 +158,7 @@ async fn test_download_skill_tree_with_trailing_slash_prefix() {
         .await;
 
     let client = http_client();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let result = download_skill_tree_from_github(
         &client,
         &server.uri(),
@@ -183,7 +184,7 @@ async fn test_download_skill_tree_http_error() {
         .await;
 
     let client = http_client();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let err = download_skill_tree_from_github(
         &client,
         &server.uri(),
@@ -210,7 +211,7 @@ async fn test_download_skill_tree_invalid_json() {
         .await;
 
     let client = http_client();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let err = download_skill_tree_from_github(
         &client,
         &server.uri(),
@@ -238,7 +239,7 @@ async fn test_download_skill_tree_no_matching_blobs_returns_not_found() {
         .await;
 
     let client = http_client();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let err = download_skill_tree_from_github(
         &client,
         &server.uri(),
@@ -276,7 +277,7 @@ async fn test_download_skill_tree_filters_out_tree_entries() {
         .await;
 
     let client = http_client();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     download_skill_tree_from_github(
         &client,
         &server.uri(),
@@ -312,7 +313,7 @@ async fn test_download_skill_tree_uses_max_file_size_zero_uses_default() {
         .await;
 
     let client = http_client();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let result = download_skill_tree_from_github(
         &client,
         &server.uri(),
@@ -326,6 +327,54 @@ async fn test_download_skill_tree_uses_max_file_size_zero_uses_default() {
     )
     .await;
     assert!(result.is_ok());
+}
+
+#[tokio::test]
+async fn test_download_skill_tree_truncated_refuses_partial_install() {
+    // BUG-20261204-017：truncated=true = API 截断 tree（尾部条目丢失）。
+    // 必须拒绝整次安装（Err 且零落盘），不得继续下载部分文件装残缺技能。
+    let server = MockServer::start().await;
+    let tree_body = r#"{
+        "sha": "abc",
+        "tree": [{"path": "skills/pdf/SKILL.md", "type": "blob"}],
+        "truncated": true
+    }"#;
+    Mock::given(method("GET"))
+        .and(path("/repos/org/repo/git/trees/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(tree_body))
+        .mount(&server)
+        .await;
+    // raw mock 也挂上：修复前（无闸）该文件会被真实下载写盘 = 部分安装实证。
+    Mock::given(method("GET"))
+        .and(path("/org/repo/main/skills/pdf/SKILL.md"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("partial"))
+        .mount(&server)
+        .await;
+
+    let client = http_client();
+    let dir = test_tempdir();
+    let err = download_skill_tree_from_github(
+        &client,
+        &server.uri(),
+        &server.uri(),
+        "org/repo",
+        "main",
+        "skills/pdf",
+        dir.path().to_str().unwrap(),
+        0,
+        0,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("truncated"),
+        "error must mention truncation, actual: {err}"
+    );
+    let remaining = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(
+        remaining, 0,
+        "truncated refusal must not write any file into target dir"
+    );
 }
 
 // ============================================================
@@ -516,7 +565,7 @@ async fn test_download_skill_tree_blob_equal_to_prefix_is_skipped() {
         .await;
 
     let client = http_client();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let raw_base = server.uri();
     download_skill_tree_from_github(
         &client,
@@ -550,7 +599,7 @@ async fn test_download_skill_tree_rejects_path_traversal_entry() {
         .await;
 
     let client = http_client();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let raw_base = server.uri();
     let err = download_skill_tree_from_github(
         &client,
@@ -586,7 +635,7 @@ async fn test_download_skill_tree_parent_create_fails_when_parent_is_file() {
         .await;
 
     let client = http_client();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let target = dir.path().join("out");
     std::fs::create_dir_all(&target).unwrap();
     // Pre-create target/sub as a FILE: create_dir_all(parent) must fail.
@@ -645,7 +694,7 @@ async fn test_download_skill_tree_aggregate_budget_rejects_before_write() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let err = download_skill_tree_from_github(
         &http_client(),
         &server.uri(),
@@ -693,7 +742,7 @@ async fn test_download_skill_tree_aggregate_budget_passes_within_budget() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     download_skill_tree_from_github(
         &http_client(),
         &server.uri(),
@@ -733,7 +782,7 @@ async fn test_download_skill_tree_file_count_over_limit_rejected_before_download
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let err = download_skill_tree_from_github(
         &http_client(),
         &server.uri(),

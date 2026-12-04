@@ -259,7 +259,7 @@ pub async fn run(provider: &dyn LlmProvider, model: &str) -> Result<ProbeReport,
     })
 }
 
-/// （多模态）：视觉探针载荷——1×1 透明 PNG（70 字节，业界通用最小
+/// 多模态视觉探针载荷——1×1 透明 PNG（70 字节，业界通用最小
 /// 合法 PNG）的 base64。以 base64 常量内联避免手抄十六进制出错；载荷合法性
 /// 有单测钉死（签名 + chunk CRC + IDAT 可解压）。
 const VISION_PROBE_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";

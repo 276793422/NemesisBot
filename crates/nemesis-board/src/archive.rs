@@ -1,6 +1,6 @@
 //! 项目档案目录（看板项目档案 goal）。
 //!
-//! 每个项目可绑定一个**档案目录**（既是工作集也是档案， 起 git 化）。
+//! 每个项目可绑定一个**档案目录**（既是工作集也是档案，起 git 化）。
 //! 本模块是目录的单一裁决点：
 //! - [`sanitize_project_name`] / [`default_directory`]：项目名 → 文件名安全
 //!   化 + 自动分配（纯函数，单测钉死）；
@@ -115,7 +115,7 @@ pub fn default_directory(
 /// - `requested = None`：[`default_directory`] 自动分配。
 ///
 /// 两条路都**创建时 mkdir**（存在性不要求；已存在同名目录直接使用——
-/// 用户选已有目录作初始基线是 的合法形态）。返回 canonical 显示路径。
+/// 用户选已有目录作初始基线是的合法形态）。返回 canonical 显示路径。
 pub fn resolve_project_directory(
     requested: Option<&str>,
     workspace: &Path,
@@ -197,7 +197,7 @@ pub struct ProjectManifest {
 }
 
 /// `.gitignore` 内容：投影文件不进版本库；跟踪树 = 工作集 + artifacts/
-/// （依赖任务产物流转通道）+ docs/ 交付文档。 落盘、 git 化时生效。
+/// （依赖任务产物流转通道）+ docs/ 交付文档。落盘、git 化时生效。
 ///
 /// **自排除**（`.gitignore` 行）：ingest 合并前的 pre-merge 落定（commit_worktree
 /// 的 `add_all`）尊重 ignore 规则——不排除自身则.gitignore 会被第一次 pre-merge
@@ -314,7 +314,8 @@ pub fn ensure_scaffold(
 ///   集群 `ensure_repo` 导出 HEAD 树，缺席 = 交付证据闸必熔断，board-uat3
 ///   计算器R2 实录。默认分配目录 `<workspace>/board-projects/` 由此获得
 ///   基线）；
-/// - 其余 forbidden 根（主 workspace / home）内部 = 跳过 + WARN（用户
+/// - 其余目录与 `forbidden` 根（主 workspace / home）**双向嵌套**（目录
+///   在根内部，或目录是根的祖先，BUG-20261203-014）= 跳过 + WARN（用户
 ///   手选的 workspace 内非自有子树目录仍受嵌套守卫保护）；
 /// - 其余 = init + `add_all`（尊重 .gitignore——投影件/垃圾不入基线，
 ///   `.gitignore` 自排除）+ 基线提交。用户选已有目录时现有文件进基线
@@ -338,9 +339,15 @@ pub fn ensure_git_baseline(root: &Path, forbidden: &[PathBuf]) -> Result<bool, S
     if !component_exempt {
         for f in forbidden {
             let cf = nemesis_path::canonicalize_for_compare(f);
-            if canonical_root == cf || canonical_root.starts_with(&cf) {
+            // 双向包含（BUG-20261203-014）：项目目录在 forbidden 根**内部**
+            // 或是 forbidden 根的**祖先**都跳过——后者 git init 会落在祖先
+            // 目录上、add_all 把整个子树（含 forbidden 根）全量暂存进基线。
+            if canonical_root == cf
+                || canonical_root.starts_with(&cf)
+                || cf.starts_with(&canonical_root)
+            {
                 tracing::warn!(
-                    "[BoardArchive] 项目目录 {} 在 {} 内部——跳过 git 基线初始化\
+                    "[BoardArchive] 项目目录 {} 与 {} 嵌套——跳过 git 基线初始化\
                      （非自有子树的嵌套仓库污染 checkpoint 影子库语义；交付捕获将缺席）",
                     root.display(),
                     f.display()

@@ -56,7 +56,7 @@ fn test_get_bot_service() {
 fn test_get_bot_config() {
     let mgr = ServiceManager::new();
     let config = mgr.get_bot_config();
-    assert!(config.security_enabled);
+    assert_eq!(config.gateway_port, 8080);
 }
 
 #[test]
@@ -194,11 +194,9 @@ fn test_service_manager_default() {
 fn test_service_manager_with_custom_config() {
     let mut config = BotServiceConfig::default();
     config.gateway_port = 9090;
-    config.security_enabled = false;
     let mgr = ServiceManager::with_config(config);
     assert!(!mgr.is_basic_services_started());
     assert_eq!(mgr.get_bot_config().gateway_port, 9090);
-    assert!(!mgr.get_bot_config().security_enabled);
 }
 
 #[test]

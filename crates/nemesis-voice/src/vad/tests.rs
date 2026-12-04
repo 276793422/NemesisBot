@@ -4,7 +4,7 @@
 //! #[repr(C)] 结构构造（SileroVad / TenVad / VadModelConfig）→ 无 DLL 时在
 //! FFI 符号查找处 panic（不加载任何真 DLL）。
 //!
-//! （2026-08-27）修订： 原把 accept_waveform / is_speech_detected /
+//! （2026-08-27）修订：原把 accept_waveform / is_speech_detected /
 //! is_empty / front / pop / flush / reset / Drop 归为「结构性豁免」——过保守。
 //! 同 crate 测试可以**白盒构造** `VadEngine { vad: null }`（字段私有但子模块
 //! 可），每个包装方法都会执行到 FFI 符号查找处 panic——参数封送代码真实

@@ -160,7 +160,6 @@ pub fn rules() -> Vec<(&'static str, Rule)> {
         ("nemesis-observer", Rule::ZeroInternal),
         ("nemesis-mail-protocol", Rule::ZeroInternal),
         ("nemesis-health", Rule::ZeroInternal),
-        ("nemesis-http-pool", Rule::ZeroInternal),
         ("nemesis-plugin-sdk", Rule::ZeroInternal),
         ("nemesis-exec-protocol", Rule::ZeroInternal),
         ("nemesis-routing", Rule::ZeroInternal),
@@ -183,6 +182,16 @@ pub fn rules() -> Vec<(&'static str, Rule)> {
         ("nemesis-goals", Rule::Only(&["nemesis-utils"])),
         ("nemesis-eval-proxy", Rule::Only(&["nemesis-utils"])),
         ("nemesis-lsp", Rule::Only(&["nemesis-utils"])),
+        // http-pool 基础层化（BUG-20261202-048）：本条原在上方零内部依赖
+        // 段（BUG-20261202-034 按当时现状追认）；BUG-20261202-046 为
+        // reqwest 错误日志脱敏（BUG-20261202-037 凭据泄漏族纪律）引入
+        // nemesis_utils::http_redact::reqwest_error_for_log。二选一按门禁
+        // 头部哲学「改代码或显式修订规则并说明理由」裁决：脱敏是
+        // workspace 级单一真相源（8 消费方），复制进 http-pool 即安全
+        // 脱敏双真相源漂移，严格更差；而 http-pool→utils 与基础层
+        // path/data/verify/auth/logger/events/goals/eval-proxy/lsp 同形，
+        // 零依赖段本就是现状快照非隔离设计。故抬规则：零依赖 → 只认 utils。
+        ("nemesis-http-pool", Rule::Only(&["nemesis-utils"])),
         ("nemesis-taskstore", Rule::Only(&["nemesis-types"])),
         (
             "nemesis-mcp",
@@ -227,7 +236,12 @@ pub fn rules() -> Vec<(&'static str, Rule)> {
         ),
         (
             "nemesis-services",
-            Rule::Only(&["nemesis-types", "nemesis-utils"]),
+            // 2026-12-02 off档批：Security 组件判定弃用 typed bool（serde
+            // 缺省 true 无法区分「缺席/显式」，off 档会假绿）改走
+            // nemesis-config 的 raw resolver 单点
+            // （resolve_security_enabled_raw，bot_service::init_components）
+            // ——服务层成为 config 消费者，与 browser/memory/skills 同形。
+            Rule::Only(&["nemesis-config", "nemesis-types", "nemesis-utils"]),
         ),
         (
             "nemesis-memory",

@@ -3607,10 +3607,12 @@ name = "memory-test"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures",
  "reqwest",
  "serde_json",
  "test-harness",
  "tokio",
+ "tokio-tungstenite 0.26.2",
 ]
 
 [[package]]
@@ -4385,6 +4387,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "which",
  "wiremock",
 ]
 
@@ -4603,6 +4606,7 @@ name = "nemesis-services"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "nemesis-config",
  "nemesis-types",
  "nemesis-utils",
  "parking_lot",
@@ -5062,6 +5066,7 @@ dependencies = [
  "windows-sys 0.59.0",
  "winresource",
  "wiremock",
+ "zip",
 ]
 
 [[package]]

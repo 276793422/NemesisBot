@@ -89,30 +89,64 @@ async fn start_test_server(
     })
 }
 
+/// S26 首帧认证客户端 helper：连接 → 发 auth 帧 → 等 auth_ok → 返回流。
+/// `token: None` = 引导态无 token auth 帧（服务端空 token 任意放行）。
+/// auth_ok 不到手即 panic——走本 helper 的测试路径必须先通过认证。
 async fn ws_connect(
     addr: &std::net::SocketAddr,
     token: Option<&str>,
 ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
-    let url = match token {
-        Some(t) => format!("ws://{}/ws?token={}", addr, t),
-        None => format!("ws://{}/ws", addr),
+    let url = format!("ws://{}/ws", addr);
+    let mut ws = tokio_tungstenite::connect_async(url)
+        .await
+        .expect("ws connect should succeed")
+        .0;
+    let auth = match token {
+        Some(t) => format!(r#"{{"type":"auth","token":"{t}"}}"#),
+        None => r#"{"type":"auth"}"#.to_string(),
     };
+    ws.send(WsMessage::Text(auth.into()))
+        .await
+        .expect("send auth frame");
+    let first = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("auth reply within 3s")
+        .expect("stream open")
+        .expect("no ws error");
+    match first {
+        WsMessage::Text(t) => {
+            assert_eq!(
+                t.as_str(),
+                nemesis_utils::ws_first_auth::AUTH_OK_TEXT,
+                "auth must succeed; got: {t}"
+            );
+        }
+        other => panic!("expected auth_ok text frame, got: {other:?}"),
+    }
+    ws
+}
+
+// handle_websocket_upgrade HTTP 层测试（S26：凭据闸下沉连接内首帧认证）
+
+/// 裸连接 /ws（无认证——首帧认证语义测试用）。
+async fn ws_connect_raw(
+    addr: &std::net::SocketAddr,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    let url = format!("ws://{}/ws", addr);
     tokio_tungstenite::connect_async(url)
         .await
         .expect("ws connect should succeed")
         .0
 }
 
-// handle_websocket_upgrade auth tests (HTTP layer, not WS upgrade)
-
 #[tokio::test]
-async fn test_upgrade_no_token_returns_unauthorized_when_auth_required() {
+async fn test_upgrade_accepts_handshake_without_credentials() {
+    // S26：升级层不再验凭据——无 token 的裸握手也 101（凭据裁决在
+    // 连接内首帧认证态机，认证失败/超时才断开）。
     let state = make_state("secret-token", None, None);
     let (addr, listener) = bind_ephemeral().await;
     let _server = start_test_server(listener, state).await;
 
-    // Try to connect without token — server should reject with HTTP 401
-    // Use a raw HTTP request via TCP to inspect the status code
     let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut buf = [0u8; 1024];
@@ -122,14 +156,16 @@ async fn test_upgrade_no_token_returns_unauthorized_when_auth_required() {
     let n = stream.read(&mut buf).await.unwrap();
     let resp = String::from_utf8_lossy(&buf[..n]);
     assert!(
-        resp.starts_with("HTTP/1.1 401"),
-        "missing token should return 401, got: {}",
+        resp.starts_with("HTTP/1.1 101"),
+        "handshake without credentials must be accepted (auth moved in-band), got: {}",
         resp.lines().next().unwrap_or("")
     );
 }
 
 #[tokio::test]
-async fn test_upgrade_wrong_token_returns_unauthorized() {
+async fn test_upgrade_query_token_ignored_at_http_layer() {
+    // S26 回归锁：URL 里的 token（无论对错）HTTP 层零语义——握手照样
+    // 101，凭据只在 auth 帧体（不再有「错 query token → 401」臂）。
     let state = make_state("secret-token", None, None);
     let (addr, listener) = bind_ephemeral().await;
     let _server = start_test_server(listener, state).await;
@@ -143,35 +179,74 @@ async fn test_upgrade_wrong_token_returns_unauthorized() {
     let n = stream.read(&mut buf).await.unwrap();
     let resp = String::from_utf8_lossy(&buf[..n]);
     assert!(
-        resp.starts_with("HTTP/1.1 401"),
-        "wrong token should return 401, got: {}",
+        resp.starts_with("HTTP/1.1 101"),
+        "query token must be ignored at HTTP layer (101), got: {}",
         resp.lines().next().unwrap_or("")
     );
 }
 
 #[tokio::test]
-async fn test_upgrade_correct_token_succeeds_handshake() {
-    // Auth required + correct token — should accept the upgrade attempt.
-    // The server will accept and respond with 101 Switching Protocols OR
-    // 426/400 if the client's Upgrade headers don't match axum's expectations.
-    // Either way it should NOT be 401.
+async fn test_first_frame_auth_wrong_then_correct_token() {
+    // S26 凭据语义主测试：错误 token auth 帧 → auth_err；改发正确
+    // token → auth_ok；此后连接进入业务会话（心跳 ping → pong）。
     let state = make_state("secret-token", None, None);
     let (addr, listener) = bind_ephemeral().await;
     let _server = start_test_server(listener, state).await;
 
-    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut buf = [0u8; 1024];
-    let mut stream = stream;
-    let req = b"GET /ws?token=secret-token HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
-    stream.write_all(req).await.unwrap();
-    let n = stream.read(&mut buf).await.unwrap();
-    let resp = String::from_utf8_lossy(&buf[..n]);
-    assert!(
-        !resp.starts_with("HTTP/1.1 401"),
-        "correct token must not return 401: {}",
-        resp
-    );
+    let mut ws = ws_connect_raw(&addr).await;
+
+    // 错误 token → auth_err。
+    ws.send(WsMessage::Text(
+        r#"{"type":"auth","token":"wrong"}"#.to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("auth_err within 3s")
+        .expect("stream open")
+        .expect("no ws error");
+    match reply {
+        WsMessage::Text(t) => assert_eq!(
+            t.as_str(),
+            nemesis_utils::ws_first_auth::AUTH_ERR_TEXT,
+            "wrong token must yield auth_err; got: {t}"
+        ),
+        other => panic!("expected auth_err text frame, got: {other:?}"),
+    }
+
+    // 正确 token → auth_ok。
+    ws.send(WsMessage::Text(
+        r#"{"type":"auth","token":"secret-token"}"#.to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("auth_ok within 3s")
+        .expect("stream open")
+        .expect("no ws error");
+    match reply {
+        WsMessage::Text(t) => assert_eq!(
+            t.as_str(),
+            nemesis_utils::ws_first_auth::AUTH_OK_TEXT,
+            "correct token must yield auth_ok; got: {t}"
+        ),
+        other => panic!("expected auth_ok text frame, got: {other:?}"),
+    }
+
+    // 业务会话可用（心跳 ping → pong）。
+    let raw = r#"{"type":"system","module":"heartbeat","cmd":"ping","data":null}"#;
+    ws.send(WsMessage::Text(raw.into())).await.unwrap();
+    let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("timeout")
+        .expect("closed")
+        .expect("err");
+    if let WsMessage::Text(t) = msg {
+        let parsed: serde_json::Value = serde_json::from_str(&t).unwrap();
+        assert_eq!(parsed["cmd"], "pong");
+    }
 }
 
 #[tokio::test]
@@ -682,35 +757,44 @@ async fn test_broadcast_to_session_with_nonexistent_session_fails() {
     assert!(result.is_err());
 }
 
-// WsQuery deserialization edge cases
+// auth 帧解析边界（S26：WsQuery 已退役，凭据载体换成 AuthFrame）
 
 #[test]
-fn test_ws_query_deserialize_with_unicode_token() {
-    let query: WsQuery = serde_json::from_str(r#"{"token":"token-中文-🚀"}"#).unwrap();
-    assert_eq!(query.token, Some("token-中文-🚀".to_string()));
+fn test_auth_frame_parse_with_unicode_token() {
+    let frame = nemesis_utils::ws_first_auth::parse_auth_frame(
+        r#"{"type":"auth","token":"token-中文-🚀"}"#,
+    )
+    .expect("unicode token must parse");
+    assert_eq!(frame.token.as_deref(), Some("token-中文-🚀"));
 }
 
 #[test]
-fn test_ws_query_deserialize_with_long_token() {
+fn test_auth_frame_parse_with_long_token() {
     let long_token = "a".repeat(1000);
-    let json = format!(r#"{{"token":"{}"}}"#, long_token);
-    let query: WsQuery = serde_json::from_str(&json).unwrap();
-    assert_eq!(query.token.unwrap().len(), 1000);
+    let json = format!(r#"{{"type":"auth","token":"{long_token}"}}"#);
+    let frame =
+        nemesis_utils::ws_first_auth::parse_auth_frame(&json).expect("long token must parse");
+    assert_eq!(frame.token.unwrap().len(), 1000);
 }
 
 #[test]
-fn test_ws_query_deserialize_with_null_token() {
-    let result: Result<WsQuery, _> = serde_json::from_str(r#"{"token":null}"#);
-    // null should deserialize to None
-    if let Ok(q) = result {
-        assert!(q.token.is_none());
-    }
+fn test_auth_frame_parse_with_null_token() {
+    // null 显式反序列化为 None（与缺席等价——引导态放行语义一致）。
+    let frame = nemesis_utils::ws_first_auth::parse_auth_frame(r#"{"type":"auth","token":null}"#)
+        .expect("null token must parse");
+    assert!(frame.token.is_none());
 }
 
 #[test]
-fn test_ws_query_deserialize_invalid_type() {
-    let result: Result<WsQuery, _> = serde_json::from_str(r#"{"token":123}"#);
-    assert!(result.is_err());
+fn test_auth_frame_parse_invalid_payload_type() {
+    // token 类型错（数字）/缺 type/type 不是 auth → 一律 None（按失败
+    // 计数处理，不区分「token 错」与「格式错」的探测信号）。
+    assert!(
+        nemesis_utils::ws_first_auth::parse_auth_frame(r#"{"type":"auth","token":123}"#).is_none()
+    );
+    assert!(nemesis_utils::ws_first_auth::parse_auth_frame(r#"{"token":"x"}"#).is_none());
+    assert!(nemesis_utils::ws_first_auth::parse_auth_frame(r#"{"type":"message"}"#).is_none());
+    assert!(nemesis_utils::ws_first_auth::parse_auth_frame("not json").is_none());
 }
 
 // handle_text_message additional dispatch tests

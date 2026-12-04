@@ -164,8 +164,8 @@ pub const PLAYTEST_PROMPT_MARKER: &str = "[试玩取证 board_playtest:";
 /// the cluster agent loop consumes them one at a time.
 ///
 /// 压测②（三设备）：在普通 FIFO 之外带一条**取证优先通道**——
-/// 评审链的 取证→回报→二段评审 与正式任务共用本队列时会被串行排队拖长
-/// （/ 实测 50+ 分钟）。取证任务短平快且评审挂起等待时效敏感，
+/// 评审链的取证→回报→二段评审与正式任务共用本队列时会被串行排队拖长
+/// （实测 50+ 分钟）。取证任务短平快且评审挂起等待时效敏感，
 /// 消费侧绝对插队；正式任务不饿死（取证量是每单个位数的短任务）。
 pub struct ClusterWorkQueue {
     tx: mpsc::Sender<String>,
@@ -452,7 +452,7 @@ impl ClusterTaskList {
     /// 注入后立即落盘（NB-CODE-007）：内存态 Pending + callback_result 若只存在于
     /// 内存，父任务 resume（LLM 分钟级）窗口内崩溃 → 重启恢复成 WaitingRemote →
     /// 回调结果丢失 → 父任务重跑、子任务重复执行。落盘把该窗口收窄到 resume
-    /// 执行中崩溃（走 快照链的固有窗口）。失败透传给调用方（NB-CODE-008 同款
+    /// 执行中崩溃（走快照链的固有窗口）。失败透传给调用方（NB-CODE-008 同款
     /// 诚实化）。
     pub fn inject_callback(&self, task_id: &str, response: &str) -> Result<(), String> {
         // 取消守卫：任务已被 task_cancel 下行取消（终态）→ 迟到的
@@ -733,7 +733,7 @@ impl ClusterTaskList {
                 let conv_path = self.conversation_path(&task_id);
                 // 写侧 write_file_atomic 原子，读侧遇到的损坏
                 // 只剩外部篡改/历史残留/磁盘问题——正是需要第一个可见信号的场景
-                // （session 坏档 WARN 同族口径， 的漏网点）。跳过
+                // （session 坏档 WARN 同族口径的漏网点）。跳过
                 // 语义不变：不炸、任务照常恢复，但丢上下文必须 loud 留痕。
                 if conv_path.exists() {
                     match std::fs::read_to_string(&conv_path) {

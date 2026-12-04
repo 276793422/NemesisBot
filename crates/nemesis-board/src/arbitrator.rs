@@ -81,7 +81,7 @@ fn extract_mentions(content: &str) -> Vec<String> {
 /// - 大小写不敏感；名册按长度降序尝试（"Product Manager" 优先于 "Product"）；
 /// - 名字后必须是词边界（串尾 / 空白 / 标点，非字母数字下划线）——防
 ///   "Manager" 咬住 "@Managerial" 的部分词误配；
-/// - 命中即把**名册原 名**作为 token（canonical，大小写归调用方比较）。
+/// - 命中即把**名册原名**作为 token（canonical，大小写归调用方比较）。
 ///
 /// 已知边界：`mentions_node`（worker sync 兜底过滤）只传本节点 id/name，
 /// 若另有一节点名恰为本节点名的词边界前缀（"Product" vs "Product
@@ -140,6 +140,16 @@ pub(crate) fn extract_mentions_with_roster(content: &str, names: &[&str]) -> Vec
     out
 }
 
+/// `role:` 语法前缀剥离（ASCII 大小写不敏感——匹配纪律「大小写不敏感」
+/// 对语法前缀同样适用：`@Role:QA` 此前前缀匹配失败落 id/name 精确分支
+/// → not_found 静默不唤醒，与 `@NODE-B` 能命中大写 id 不一致
+/// （BUG-20261121-011）；值侧本来就走 to_lowercase 比较，后缀大小写
+/// 两种形态行为一致）。
+fn strip_role_prefix(token: &str) -> Option<&str> {
+    let (prefix, value) = token.split_once(':')?;
+    prefix.eq_ignore_ascii_case("role").then_some(value)
+}
+
 /// 这条消息是否点名了该节点（规则①同源匹配：@id / @name，大小写不敏感）。
 /// `@role:x` 角色点名按规则②语义判定：x 匹配该节点的拓扑角色或功能类别
 /// 也算点名（master fan-out 时节点离线 → skip → board.sync 补拉靠这里兜住
@@ -161,7 +171,7 @@ pub fn mentions_node(
     extract_mentions_with_roster(content, &roster)
         .iter()
         .any(|t| {
-            if let Some(role) = t.strip_prefix("role:") {
+            if let Some(role) = strip_role_prefix(t) {
                 let role_lc = role.to_lowercase();
                 !role_lc.is_empty()
                     && (node_role.to_lowercase() == role_lc
@@ -240,7 +250,7 @@ pub fn resolve_wake_targets(input: &WakeInput<'_>, nodes: &[NodeCandidate]) -> W
 
     // 有 @：规则①②可混用（"@node-b @role:qa" = 并集），按解析顺序去重。
     for token in &mentions {
-        if let Some(role) = token.strip_prefix("role:") {
+        if let Some(role) = strip_role_prefix(token) {
             let role_lc = role.to_lowercase();
             if role_lc.is_empty() {
                 plan.skipped.push(SkipRecord {
@@ -263,7 +273,7 @@ pub fn resolve_wake_targets(input: &WakeInput<'_>, nodes: &[NodeCandidate]) -> W
                 });
             }
         } else if token.to_lowercase() == "all" {
-            // @all 群发（goal /，计入）：唤醒全部在线其他节点；
+            // @all 群发（goal，计入）：唤醒全部在线其他节点；
             // 离线节点 → skipped(offline)，board.sync 补拉兜底。发送者本人
             // 由 push_target_or_skip 统一排除。额度三闸照常逐节点扣减。
             for node in nodes {

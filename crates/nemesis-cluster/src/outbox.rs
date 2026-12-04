@@ -118,7 +118,7 @@ const TASK_DIR_TS_PREFIX: usize = 24;
 /// F-NEW-3（四轮审计）：启动清扫补入队的**年龄闸**。已送达任务
 /// 的发件箱条目被双删而 cluster_logs 原件保留，「已送达」与「崩溃残留」在
 /// 磁盘上不可区分——无闸时每次 worker 重启把保留期内全部历史重新入队重推
-/// （master ingest 搬走落地实体后 dedup 放行， 刻意语义）。年龄闸语义：
+/// （master ingest 搬走落地实体后 dedup 放行，刻意语义）。年龄闸语义：
 /// 只补「新近」目录（崩溃窗口兜底的本来意图），更早的历史不自动重推——
 /// master 侧 `request_pull` 兜底拉取语义不变，仍可点名救取。
 const RESIDUAL_BACKFILL_MAX_AGE_SECS: i64 = 24 * 3600;
@@ -218,14 +218,14 @@ impl TransferTransport for RpcTransferTransport {
 // 条目（磁盘形态：`<outbox>/<task_id>/entry.json`）
 // ---------------------------------------------------------------------------
 
-/// 通用目录推送结果（[`push_transfer_dir`]；outbox 与 基线推送共用）。
+/// 通用目录推送结果（[`push_transfer_dir`]；outbox 与基线推送共用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PushDirOutcome {
     /// master/对端已落盘确认（或 dedup——对端已有同档）。
     Delivered,
     /// 目录为空 → 无档可传。
     NothingToSend,
-    /// 超 护栏（不发 overlimit 通知——调用方决定语义：outbox 标记
+    /// 超护栏（不发 overlimit 通知——调用方决定语义：outbox 标记
     /// over_limit + 出卡；基线推送 = 派发诚实停车）。
     Overlimit { total_bytes: u64, limit: u64 },
 }
@@ -233,7 +233,7 @@ pub enum PushDirOutcome {
 // ---------------------------------------------------------------------------
 
 /// 发件箱条目。entry.json 在场 = 载荷复制完整（enqueue 先写 payload 后写
-/// entry.json）；状态机 `pending → pushing → (删) | over_limit`， 后
+/// entry.json）；状态机 `pending → pushing → (删) | over_limit`，后
 /// pending 失败侧新增 `→ dead`（age 7 天 / attempts 1000 死信停车，可见
 /// + 可手动重放——与零丢失红线不冲突：死信是可见的诚实停车，不是静默丢弃）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,7 +262,7 @@ enum PushOutcome {
     Delivered,
     /// 载荷为空（无执行记录）→ 无档可传，删本地。
     NothingToSend,
-    /// 超 护栏 → 携带实测载荷与护栏值；调用方先落盘 over_limit 再通知
+    /// 超护栏 → 携带实测载荷与护栏值；调用方先落盘 over_limit 再通知
     /// master（顺序倒转：master 出卡出现时本地状态必已就位）。
     Overlimit { total_bytes: u64, limit: u64 },
 }
@@ -347,7 +347,7 @@ pub struct TransferOutbox {
     outbox_root: PathBuf,
     /// `<workspace>/logs/cluster_logs`（入队源；nemesis-path 唯一拼接点）。
     logs_root: PathBuf,
-    /// `<workspace>/cluster/exec`（档案管线工作副本根； 兜底拉取的装配
+    /// `<workspace>/cluster/exec`（档案管线工作副本根；兜底拉取的装配
     /// 观望探针用）。
     exec_root: PathBuf,
     self_node_id: String,
@@ -421,7 +421,7 @@ impl TransferOutbox {
         &self.outbox_root
     }
 
-    /// 传输通路（/：master 基线推送复用节点同一 RPC 通路，不另装配）。
+    /// 传输通路（master 基线推送复用节点同一 RPC 通路，不另装配）。
     pub fn transport(&self) -> &Arc<dyn TransferTransport> {
         &self.transport
     }
@@ -439,7 +439,7 @@ impl TransferOutbox {
         self.enqueue_with_changeset(task_id, source_node, None)
     }
 
-    /// 任务终态入队（/ 扩展）：执行记录之外，把 `changeset_dir`（变更集，
+    /// 任务终态入队（扩展）：执行记录之外，把 `changeset_dir`（变更集，
     /// `changeset.json` + `files/`，见 [`crate::changeset`]）搭进同一载荷——
     /// 同一次分块传输原子落地，master 收到回执时变更集必已随行（保序：
     /// 合并不可能抢在交付前）。`None` = 等价 [`Self::enqueue`]（纯记录交付）。
@@ -744,7 +744,7 @@ impl TransferOutbox {
         let mut candidates: std::collections::VecDeque<(OutboxEntry, PathBuf)> =
             self.list_entries().into();
         loop {
-            // 补位：在途 < 全局闸 且候选表有可推条目 → spawn。
+            // 补位：在途 < 全局闸且候选表有可推条目 → spawn。
             while set.len() < global_cap {
                 match self.next_pushable(&mut candidates, &mut per_target_used, per_target_cap) {
                     Some((entry, dir)) => {
@@ -944,7 +944,7 @@ impl TransferOutbox {
         entry_age_secs(entry).is_some_and(|age| age >= DEAD_LETTER_AGE_SECS)
     }
 
-    /// 推送单个条目： 护栏（+ overlimit 通知）→ [`push_transfer_dir`]
+    /// 推送单个条目：护栏（+ overlimit 通知）→ [`push_transfer_dir`]
     /// 全序列（begin dedup/have → 逐块 → end）。
     async fn attempt_push(&self, entry: &OutboxEntry) -> Result<PushOutcome, String> {
         let payload = self.entry_dir(&entry.task_id).join("payload");
@@ -1011,7 +1011,7 @@ impl TransferOutbox {
         self.write_entry_at(&self.entry_dir(&entry.task_id), entry)
     }
 
-    /// entry.json 原子写（读侧以在场为完整标记； 起委托
+    /// entry.json 原子写（读侧以在场为完整标记；起委托
     /// 唯一临时名权威 helper——固定 `.entry.json.tmp` 并发互踩）。
     fn write_entry_at(&self, dir: &Path, entry: &OutboxEntry) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("建目录失败: {e}"))?;

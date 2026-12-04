@@ -777,7 +777,7 @@ fn cd4_rebuild_skips_unresolvable_worker_and_none_store() {
 }
 
 // =========================================================================
-// wave4 追加（coverage）： 续行快照重登记四形态、discussion_inbox Some
+// wave4 追加（coverage）：续行快照重登记四形态、discussion_inbox Some
 // 臂（sender 换入）、 超安全网行 + 空库短路。
 // =========================================================================
 

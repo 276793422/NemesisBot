@@ -1651,7 +1651,7 @@ async fn maybe_update_summary_compaction_stuck_marks_paused() {
     // 窗口未知时 auto-summarization 整体被抑制（实证：
     // 旧测试连 stuck 分支都没进过——capture 里只有 suppression warn）。挂
     // config 文件给 model_list 条目带 context_window=100 解除抑制
-    // （loop/tests.rs keep_tokens_config_file 的 注记）。
+    // （loop/tests.rs keep_tokens_config_file 的注记）。
     let cfg_path = std::env::temp_dir().join(format!(
         "nemesis_test_s9_stuck_cfg_{}.json",
         std::process::id()
@@ -2139,7 +2139,7 @@ async fn bus_flow_summary_success_notice_and_persist() {
     );
     agent_loop.set_session_store(store.clone());
     // 后 fallback 窗口升到 128k（摘要阈值随之抬到 96k tokens），本测试
-    // 固定走 显式 context_window=32000（阈值 24k），让大历史夹具
+    // 固定走显式 context_window=32000（阈值 24k），让大历史夹具
     // （≈30k tokens）不依赖 fallback 默认值。
     let cfg_path = ws.path().join("config.json");
     std::fs::write(
@@ -2193,7 +2193,7 @@ async fn bus_flow_summary_failure_warns_and_keeps_cache_empty() {
         0,
     );
     agent_loop.set_session_store(store.clone());
-    // 同上： 显式 32000 窗口，让夹具阈值断言不依赖 的 128k fallback。
+    // 同上：显式 32000 窗口，让夹具阈值断言不依赖的 128k fallback。
     let cfg_path = ws.path().join("config.json");
     std::fs::write(
         &cfg_path,

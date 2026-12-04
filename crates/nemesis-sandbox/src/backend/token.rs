@@ -25,7 +25,7 @@
 //! - **组面白名单**（本档围栏的形状）：restricting 只含 Everyone
 //!   （S-1-1-0）+ logon sid——第二检查的组面开口最小化。演进实证：
 //!   * restricting 严格窄于第一检查（首版 `[ws_sid, S-1-5-12]`）→ 子进程
-//!     初始化必死（cmd.exe/whoami/自身 全部 0xC0000142 秒死）；
+//!     初始化必死（cmd.exe/whoami/自身全部 0xC0000142 秒死）；
 //!   * 全组镜像 → Administrators（S-1-5-32-544）与 S-1-5-113 随组面入列，
 //!     admin 账号上机器全盘的 Administrators:(F) ACE 穿透第二检查，围栏
 //!     全空（fence 子进程树外写成功，exit 23）；
@@ -40,10 +40,10 @@
 //!     生产白名单 = `["S-1-1-0"]`。
 //! - **`S-1-5-12` 明确不用**：它是内核 legacy write-restricted 标记（先于
 //!   flag 机制的 svchost 时代产物）——只要出现在 restricting 列表，无论
-//!   flag 组合如何子进程初始化必死（诊断矩阵 15 行实证）。设计 原假设
+//!   flag 组合如何子进程初始化必死（诊断矩阵 15 行实证）。设计原假设
 //!   「混入 S-1-5-12 即 write-restricted 型」已被推翻：写只查语义来自
 //!   flag 本身。
-//! - workspace_sid： 从工作区路径确定性派生；树上预置了它的 GRANT ACE
+//! - workspace_sid：从工作区路径确定性派生；树上预置了它的 GRANT ACE
 //!   （standing ACE）——写工作区内第二检查经它放行；它是 restricting
 //!   列表里**唯一的扩面**。
 //! - **用户自身 SID 与高特权组不进 restricting 列表**（收窄面）：用户/admin
@@ -258,7 +258,7 @@ unsafe fn mint_restricted(
     }
 }
 
-/// 受限子进程尽力**附着**父进程 console（DACL 定向档生产链， 接线）。
+/// 受限子进程尽力**附着**父进程 console（DACL 定向档生产链，接线）。
 /// 附着是打开既有 condrv 对象（非写类访问）——白名单 restricting 下放行
 /// （实证：附着成功且附着后默认 flags 孙进程存活）；成功后本
 /// 进程树内默认 flags spawn 继承该 console，不再触**新分配**面 → 第三方

@@ -14,28 +14,37 @@ const PORT = process.env.WS_PORT || '49000';
 const cfgBefore = JSON.parse(fs.readFileSync(home + '/config.json', 'utf8'));
 const before = (cfgBefore.model_list || []).length;
 
-const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?token=${TOKEN}`);
+// S26 首帧认证：URL 恒净，auth_ok 后才发业务请求
+const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws`);
 let done = false;
 
 ws.on('open', () => {
-  ws.send(JSON.stringify({
-    type: 'request',
-    module: 'models',
-    cmd: 'add',
-    reqId: 'uat-rel7',
-    data: {
-      name: 'test/uat-ws-model',
-      model: 'testai/uat-ws-model',
-      key: 'uat-ws-key',
-      base_url: 'http://127.0.0.1:8080/v1',
-    },
-  }));
+  ws.send(JSON.stringify(TOKEN ? { type: 'auth', token: TOKEN } : { type: 'auth' }));
 });
 
 ws.on('message', (buf) => {
   if (done) return;
   let j;
   try { j = JSON.parse(buf.toString()); } catch { return; }
+  if (j.type === 'auth_err') {
+    console.log('WS auth rejected');
+    process.exit(1);
+  }
+  if (j.type === 'auth_ok') {
+    ws.send(JSON.stringify({
+      type: 'request',
+      module: 'models',
+      cmd: 'add',
+      reqId: 'uat-rel7',
+      data: {
+        name: 'test/uat-ws-model',
+        model: 'testai/uat-ws-model',
+        key: 'uat-ws-key',
+        base_url: 'http://127.0.0.1:8080/v1',
+      },
+    }));
+    return;
+  }
   if (j.type !== 'response' || j.reqId !== 'uat-rel7') return;
   done = true;
   if (j.error) {

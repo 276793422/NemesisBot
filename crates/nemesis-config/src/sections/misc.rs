@@ -396,7 +396,7 @@ pub struct LogsTtlConfig {
     /// PTY 终端全 I/O 审计（`logs/terminal/`，**含回显密码**，敏感面最短）。
     /// 默认 7。
     pub terminal: u64,
-    /// 对话账本（`logs/event_ledger/`；**删除条件 = 超龄 且 末行
+    /// 对话账本（`logs/event_ledger/`；**删除条件 = 超龄且末行
     /// op==append**——truncate/fork 行携带 chat_log 的唯一旁证正文，
     /// 末行非 append 保留）。默认 30。
     pub event_ledger: u64,
@@ -811,9 +811,11 @@ impl RateLimitConfig {
 pub struct SecurityFlagConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// #2 安全分级：`"basic"`（缺省，= 现形态）/ `"standard"` / `"strict"`。
-    /// 档位是各开关缺席缺省的查表起点，显式键优先于档位。非法值在装配面
-    /// WARN（resolve_security_level_checked）。
+    /// #2 安全分级：`"basic"`（缺省）/ `"standard"` / `"strict"` / `"off"`。
+    /// 档位是各开关缺席缺省的查表起点，显式键优先于档位；**唯一例外 =
+    /// off 档主闸恒关**（`enabled` 键不参与裁决，防 typed 物化地雷，
+    /// resolve_security_enabled_raw）。非法值在装配面 WARN
+    /// （resolve_security_level_checked）。
     #[serde(default = "default_security_level")]
     pub level: String,
     /// #26 聊天面扫描（入站 log-only / 出站 redact 缺省）。

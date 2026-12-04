@@ -49,11 +49,11 @@ use nemesis_workflow_core::plan_chain::{
 
 /// planner LLM 编排（一段）：裸提示词 detached 调用（max_turns=1 单轮出
 /// JSON）→ `parse_plan` 失败带 [`nemesis_board::build_retry_prompt`] 回灌
-/// 重试 ≤2 次（首跑 + 2 次自纠）。 三臂：前两轮严格解析（职能格式非法
+/// 重试 ≤2 次（首跑 + 2 次自纠）。三臂：前两轮严格解析（职能格式非法
 /// → 回灌自纠）；**末轮换 [`nemesis_board::parse_plan_lenient`] 宽和臂**
 /// 职能格式非法的子单置空收进计划，降级明细随 Ok 返回（调用方落
 /// 系统评论 + WARN），不废整个计划。纯编排：提示词/解析/校验以
-/// nemesis-board::planner 为准。`team_experience`（.5）是 meta 级经验注入
+/// nemesis-board::planner 为准。`team_experience`是 meta 级经验注入
 /// （调用方检索渲染后传入，空 = 不注入）。
 ///
 /// pub（全自动流转）：WSAPI `issue.plan` 与 agent 工具 `board_issue
@@ -588,7 +588,7 @@ pub fn recover_interrupted_plans(
 }
 
 /// U-B中断续拆：探针解封后对 `pending=plan` 中断档案重建拆解链
-/// （与 恢复同链——走 [`spawn_plan_chain`] 超时重拆链，attempt 重计 1）。
+/// （与恢复同链——走 [`spawn_plan_chain`] 超时重拆链，attempt 重计 1）。
 /// 在途双保险：该单已有在途链 = 让位（扫描/探针/手动三方竞态防双发车）。
 /// 返回是否实际发车。
 pub fn respawn_plan_chain(
@@ -626,7 +626,7 @@ pub fn respawn_plan_chain(
 
 /// 全自动流转 /：plan 链共享编排（WSAPI `issue.plan` 一段、agent 工具
 /// `board_issue plan`、autopilot `auto_plan`、项目 `auto_start` 四入口的
-/// 统一定义）。编排 = 团队经验检索（.5，发起点定格）→ [`run_planner`] →
+/// 统一定义）。编排 = 团队经验检索（发起点定格）→ [`run_planner`] →
 /// 预览入 [`PLAN_CACHE`] + `board.plan_ready` 事件 → 旗标现读（true 则
 /// [`confirm_plan`] 发车 + 系统评论；失败保留预览转人工 + `board.plan_failed`）。
 ///
@@ -672,7 +672,7 @@ async fn backoff_wait_interruptible(
 /// / agent 手里确认发车的凭据）。错误契约：**所有**失败路径的 SSE
 /// `board.plan_failed` 发布在链内完成，调用方只记日志 / 透传错误。
 ///
-/// `home` 供 旗标现读（config.json 热改即时生效；None = 视为关闭，
+/// `home` 供旗标现读（config.json 热改即时生效；None = 视为关闭，
 /// fail-closed 回人工确认）。`hub` 供 SSE 事件（cron 路径 None——诚实降级：
 /// 无实时推送，评论/落库/发车链路完整）。`attempt` = 第几次尝试（1 起；
 /// 超时重拆链每次 +1，随 [`RunningPlan`] 注册与 `board.plan_started`

@@ -4,6 +4,9 @@
 //! 子串搜索词，`%`/`_` 不转义时按 SQL LIKE 通配符解释——搜字面 `_`
 //! 误命中无关行、搜字面 `%` 变全量。转义 + `ESCAPE '\'` 成对后，
 //! 搜索词只能按字面命中。
+//!
+//! SQLite 行为测试随 usage-store feature 进出（off 态 stub 无库可测）。
+#![cfg(feature = "usage-store")]
 
 use nemesis_data::{DataStore, LogFilter, RequestLog};
 use std::fs;

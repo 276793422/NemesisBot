@@ -48,7 +48,7 @@ use std::sync::Arc;
 use nemesis_config::ConfigHandle;
 
 /// （三方复评）：**常驻执行体侧**的隔离策略判读（supervisor
-/// spawn/execute 决策消费； 三轮复查修正措辞——per-call 通道
+/// spawn/execute 决策消费；三轮复查修正措辞——per-call 通道
 /// **不消费本结构**，见下「与 per-call 侧的关系」）。
 ///
 /// 背景：常驻路由（`agents/runtime.rs`）此前不读 `executor.strict`/`executor.
@@ -583,7 +583,7 @@ pub fn build_executor_channel_with_extra_roots(
     // exists under home, so it falls through to the stdio path).
     // （复查，契约注记）：**显式 `executor.backend="acl"` 不抢
     // 盒**——盒就绪时盒照常上岗，本判定不看 backend；ACL 档只走下面的
-    // userland_fallback 钩子（盒缺位的 stdio 通道才咨询，见 契约与
+    // userland_fallback 钩子（盒缺位的 stdio 通道才咨询，见契约与
     // nemesis-sandbox backend 模块决策表）。读代码者勿把「显式 acl 被盒
     // 压制」当 bug——降级选型语义本就如此。
     // **`executor.backend="mxc"` 抢盒**（2026-11-14）：mxc 是独立后端，

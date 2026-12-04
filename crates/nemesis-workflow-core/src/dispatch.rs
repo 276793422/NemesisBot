@@ -279,7 +279,7 @@ pub fn render_dispatch_assets_section(
     ))
 }
 
-/// 派发经验注入的检索（.5）：查库（滤 deprecated）→ scope 对
+/// 派发经验注入的检索：查库（滤 deprecated）→ scope 对
 /// 任务文本（标题+描述+验收标准）与 required_tags 匹配 → top-N。返回
 /// （渲染好的注入段, 命中条目 id——发车成功后由调用方计 use_count）。
 /// 查库失败诚实降级为无注入（经验是增值段，任何异常都不阻断派发主线）。
@@ -313,11 +313,11 @@ pub fn render_issue_experience_section(
     )
 }
 
-/// 派发硬闸（双端真机 拓扑误杀根修）——B1.4 ③ 能力问询化：目标执行
+/// 派发硬闸（双端真机拓扑误杀根修）——B1.4 ③ 能力问询化：目标执行
 /// 单元不支持 `file:` 锚点（执行根不在派发端 workspace）+ 验收标准含
 /// `file:` 锚点 = 拒绝派发。`file:` 锚点在派发端（看板权威端）workspace
 /// 解析实核，任务在他端 workspace 执行——执行者真实交付成功也会被
-/// 假 FAIL（实证： 烧光 2 轮重派预算转人工，B 端交付物早已存在）。
+/// 假 FAIL（实证：烧光 2 轮重派预算转人工，B 端交付物早已存在）。
 /// 本闸是**模型无关**的确定性拦截（planner 提示词拓扑纪律是软防线，这是
 /// 硬防线；手动派发 / FAIL 重派 / autopilot 全走 dispatch_issue_core =
 /// 单一漏斗全覆盖）。`reachable` = backend
@@ -877,14 +877,14 @@ pub fn dispatch_issue_core(
     }))
 }
 
-/// target=本地接收者 单机本地派发（看板执行团队双档 B2）：`receiver` =
+/// target=本地接收者单机本地派发（看板执行团队双档 B2）：`receiver` =
 /// 本地接收者词（`self` = 通用子代理 / `expert:<slug>` = 专家子代理，
 /// 词表与归一化见 [`parse_local_receiver`]；调用方是 [`dispatch_issue_core`]
 /// 入口档位闸——本函数不再重复校验词表/档位）。五闸合一——闸门（estop/
 /// 冲突冻结/状态/查重/计划）单一真相源 = [`dispatch_gates`]（与集群臂同
 /// 源）；本函数承载账务链（经验注入 → attempt → prompt → 账本开账 →
 /// claim(receiver) → 派发里程碑 → in_progress → 指派回填），只把「集群
-/// RPC 发车」换成「本地执行器」。submit 失败 = 任务从未开始，走 同款
+/// RPC 发车」换成「本地执行器」。submit 失败 = 任务从未开始，走同款
 /// 回滚（finish FAILED + 账本收口 + 状态/指派回退 + ⛔ SEND_FAILURE_MARK
 /// 评论，sweep 按 MARK 前缀识别重试候选）。本地面无 push_dispatch_baseline
 /// （对端收件箱协议）/无 canonical_peer_id（目标 = 接收者词）/无 remote
@@ -1361,7 +1361,7 @@ pub fn dispatch_subissue_auto_core(
                     // 明细与决策面同源，含授予标签合并）。
                     let detail = match_failure_detail(&issue, candidates); // 兜底开关（集群完备性）：无人匹配但任务必须
                     // 做下去——按配置兜底派给候选节点（派发前 ⚠ 评论留痕；
-                    // 与 ⏸ 停车评论是不同语义，不受 去重约束）。
+                    // 与 ⏸ 停车评论是不同语义，不受去重约束）。
                     if let Some((fb_target, reason)) =
                         pick_fallback_target(board_cfg, store, candidates, &issue)
                     {
@@ -1459,8 +1459,8 @@ pub fn dispatch_subissue_auto_core(
     };
 
     // 身份口径统一：target 归一化为节点 id（与账本 worker_id / worker 上报
-    // 身份 _rpc.from 同形态； 负载表键随之统一，防同一 worker 名字/id
-    // 双键分裂计数）。 双身份失配第三处落点。B1.6 接缝化：归一经
+    // 身份 _rpc.from 同形态；负载表键随之统一，防同一 worker 名字/id
+    // 双键分裂计数）。双身份失配第三处落点。B1.6 接缝化：归一经
     // backend.canonical_target（集群形态委托 canonical_peer_id）。
     let target = backend_of(&target)
         .and_then(|b| b.canonical_target(&target))
@@ -1470,7 +1470,7 @@ pub fn dispatch_subissue_auto_core(
     // 留 backlog——新节点上线后 sweep 自然承接（防「同波多就绪单全挤单
     // worker、后上线的设备接不到活」）。B1.4 ④：cap 改走 backend 容量
     // 问询（集群 backend 接 config 读数，config 缺席 = 1；None = 不限
-    // 投影为 cap=0）。0 = 不限（旧行为）。 同款
+    // 投影为 cap=0）。0 = 不限（旧行为）。同款
     // 去重（独立 INFLIGHT_NOTICE_MARK）+ 父单受阻联动。
     let cap = backend_of(&target)
         .and_then(|b| b.max_inflight(&target))
@@ -1507,7 +1507,7 @@ pub fn dispatch_subissue_auto_core(
     let out = dispatch_issue_core(store, backend_of(&target), issue.id, &target, actor, None)?;
 
     // 父单联动：首张子单派出 → 父单 backlog/todo/blocked → in_progress
-    //（blocked 来自 停车联动，状态机 blocked→in_progress 合法）。
+    //（blocked 来自停车联动，状态机 blocked→in_progress 合法）。
     if let Some(pid) = issue.parent_issue_id
         && let Ok(parent) = store.get_issue(pid)
         && matches!(
@@ -1607,7 +1607,7 @@ pub fn sweep_parked_dispatches_core(
     // 池（评论 + 派发行账本双闸，gateway 重启不丢退避进度）。池含 in_review：
     // 评审 FAIL 自动重派绕过 backlog/todo 状态闸，issue 带 in_review 直进
     // dispatch_issue_core，送达失败回滚也回 in_review——只捞 backlog/todo
-    // 会漏掉该形态（复检批补： 原始事故形状）。账本闸（多角度审计批）：
+    // 会漏掉该形态（复检批补：原始事故形状）。账本闸（多角度审计批）：
     // 成功交付只写 Delivery/Comment 评论不写 system 评论——无账本闸则旧 ⛔
     // 标记仍是最后一条 system 评论，交付后 in_review 立即重新入池，评审进行
     // 中被重派（乒乓循环）。
@@ -1692,7 +1692,7 @@ pub fn sweep_parked_dispatches_core(
                     // 否则重派就是掷骰子—— 检视 2 同源纪律）。
                     // 在途闸（闭环-13 补齐：backlog 臂经
                     // dispatch_subissue_auto_core 自带此闸，本直派
-                    // 臂此前绕过——目标 worker 在途满载仍硬塞， 的
+                    // 臂此前绕过——目标 worker 在途满载仍硬塞，
                     // 「同波多就绪单不挤单 worker」语义对重试臂失效）。
                     // **只 debug 延后，不落任何 system 评论**—— 候选的
                     // 身份锚 = 最后一条 system 评论是 ⛔ 标记，此处写评论
@@ -1886,7 +1886,7 @@ pub fn sweep_parked_dispatches_core(
 }
 
 /// 送达失败重试的 in_review 重派目标：末次派发 worker 在线则原地重试
-/// （送达失败 = 可达性本身是失败项，与 评审重派的 Same(last) 不同——
+/// （送达失败 = 可达性本身是失败项，与评审重派的 Same(last) 不同——
 /// 那里 worker 刚交付过、可达性成立）；末次 worker 离线/无派发记录 →
 /// 候选池首选（[`rank_dispatch_candidates`] 匹配序）。③-d 核心化口径：
 /// 候选池 = 在线节点投影（装配侧 matcher_candidates 单一入口），末次

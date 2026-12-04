@@ -548,9 +548,9 @@ fn dacl_aces_for_sid(path: &std::path::Path, sid_str: &str) -> Vec<(i32, u32)> {
     }
 }
 
-/// 端到端（基线形态， 证伪后的唯一形态）：树遍历后目录/文件
+/// 端到端（基线形态，证伪后的唯一形态）：树遍历后目录/文件
 /// 都有 workspace SID 的 GRANT（mask 全覆盖，**含 DELETE**——rename/git/
-/// cargo 基线能力；「掐 DELETE 断 rename」的 推演已被真进程证伪）；目录
+/// cargo 基线能力；「掐 DELETE 断 rename」的推演已被真进程证伪）；目录
 /// **无** DENY FILE_DELETE_CHILD；幂等重跑稳定；预算超限诚实 Err。旧形态
 /// 残留滤除见 [`ensure_grant_ace_tree_filters_stale_ace_shapes`]。
 #[cfg(all(target_os = "windows", feature = "acl"))]
@@ -682,7 +682,7 @@ fn ensure_grant_ace_tree_filters_stale_ace_shapes() {
     super::revoke_ace(&f1, &ws_sid).expect("revoke f1");
 }
 
-/// junction DACL 跟随性**第一件事实证**（设计文档 要求实现期首做）：
+/// junction DACL 跟随性**第一件事实证**（设计文档要求实现期首做）：
 /// 给 junction 打 DACL ACE 只作用于 reparse point 自身、**不跟随**目标目录
 /// （与完整性标签侧 `acl_label_on_junction_does_not_follow_to_target` 同向
 /// 的行为记录）。产品实现（ensure_grant_ace_tree）对链接项保守跳过——本测

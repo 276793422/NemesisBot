@@ -73,3 +73,28 @@ fn zero_parsed_entries_is_an_error() {
     let err = parse_litellm_json(raw).expect_err("0 entries must error");
     assert!(err.contains("LiteLLM price table parse failed") || !err.is_empty());
 }
+
+/// BUG-20261202-048 回归锁：越界数字字面量（`1e400`）在解析层整表拒绝
+/// ——头部注释声明的行为钉子。serde_json 对越界字面量报
+/// "number out of range"，不会产出 inf 浮点混入价目表；若未来解析器
+/// 行为变化（放行 inf），此处先红，非有限防御分支重新可达。
+#[test]
+fn out_of_range_number_literal_rejected_at_parse_layer() {
+    let raw = r#"{
+        "good-model": {
+            "mode": "chat",
+            "input_cost_per_token": 0.000001,
+            "output_cost_per_token": 0.000002
+        },
+        "broken-model": {
+            "mode": "chat",
+            "input_cost_per_token": 1e400,
+            "output_cost_per_token": 0.000002
+        }
+    }"#;
+    let err = parse_litellm_json(raw).expect_err("1e400 must fail whole-table parse");
+    assert!(
+        err.contains("number out of range"),
+        "期望 serde_json 越界报错，实际: {err}"
+    );
+}

@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 // Auth method (how a WebSocket session authenticated)
 
@@ -81,6 +82,9 @@ pub struct SessionManager {
     /// manager drop——不调 shutdown 的构造点（Drop 兜底）线程也会在下一拍
     /// 因 `changed()` 返回 Err 退出并归还映射 Arc。
     cleanup_cancel_tx: watch::Sender<bool>,
+    /// WS 读循环与保活定时器停机取消令牌：`shutdown()` 时触发，通知所有活跃
+    /// `handle_websocket` 任务退出 `ping_interval` 循环。
+    shutdown_token: CancellationToken,
 }
 
 impl SessionManager {
@@ -104,9 +108,16 @@ impl SessionManager {
             send_queues: Arc::new(DashMap::new()),
             timeout,
             cleanup_cancel_tx: cancel_tx,
+            shutdown_token: CancellationToken::new(),
         };
         sm.start_cleanup(cleanup_interval);
         sm
+    }
+
+    /// 获取 WS 连接停机取消令牌（`handle_websocket` 监听，避免 `ping_interval`
+    /// 跨进 runtime 停机窗口）。
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown_token.clone()
     }
 
     /// Create a session with default timeout (1 hour).
@@ -347,11 +358,23 @@ impl SessionManager {
 
     /// Shutdown all sessions.
     ///
-    /// 真正终止 cleanup 线程——旧实现 `stop_cleanup`
-    /// 永不 Some，`abort()` 是死路径，线程永续。send(true) 后线程在
-    /// `select!` 的 cancel 臂（或下一拍前的兜底检查）退出。
+    /// 真正终止 cleanup 线程与所有活跃 WS 连接：
+    /// 1. 触发 `shutdown_token` 唤醒每个 `handle_websocket` 读循环，使其立刻退出
+    ///    `ping_interval` 定时器循环；
+    /// 2. 触发 `cleanup_cancel_tx` 让后台 cleanup 线程在 `select!` 取消臂退出；
+    /// 3. 先收集并逐条 `close()` 活跃 `SendQueue`（触发 writer 发 Close 帧并退出，
+    ///    避免持 DashMap 分片锁跨调用），再清空会话与队列映射表。
     pub async fn shutdown(&self) {
+        self.shutdown_token.cancel();
         let _ = self.cleanup_cancel_tx.send(true);
+        let queues: Vec<Arc<SendQueue>> = self
+            .send_queues
+            .iter()
+            .map(|entry| Arc::clone(entry.value()))
+            .collect();
+        for queue in queues {
+            queue.close();
+        }
         self.sessions.clear();
         self.send_queues.clear();
         tracing::info!("[WebSocket] Session manager shutdown complete");

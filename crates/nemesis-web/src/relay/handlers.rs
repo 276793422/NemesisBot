@@ -199,12 +199,21 @@ async fn bridge_socket_loop(socket: WebSocket, relay: Arc<RelayServer>) {
     }
 
     // 双向泵 ----
+    let relay_shutdown = relay.shutdown_token();
     loop {
+        if relay_shutdown.is_cancelled() {
+            tracing::debug!(node_id = %node_id, "[Relay] 服务端停机，关闭桥连接");
+            break;
+        }
         if !relay.generation_valid(&node_id, generation) {
             tracing::debug!(node_id = %node_id, "[Relay] 本连接已被新连接顶替，退出");
             break;
         }
         tokio::select! {
+            _ = relay_shutdown.cancelled() => {
+                tracing::debug!(node_id = %node_id, "[Relay] 服务端停机，关闭桥连接");
+                break;
+            }
             // 下行：服务端 → 设备（ConnOpen/ConnData/AccessCheck/Pong/...）
             maybe_frame = out_rx.recv() => {
                 match maybe_frame {

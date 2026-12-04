@@ -4,6 +4,7 @@
 //! 真实漏斗：pin 解析 → staging 下载 → 验签 → 安全扫描 → 版本龄 → 审批门 →
 //! lockfile 记账。registry 路径的 staging/审批/记账接线也在本文件覆盖。
 
+use crate::test_util::test_tempdir;
 use std::sync::{Arc, Mutex};
 
 use wiremock::matchers::{method, path, query_param};
@@ -138,7 +139,7 @@ async fn test_install_github_pins_commit_records_lockfile_and_origin() {
     )
     .await;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let installer = make_installer(tmp.path(), &server);
 
     let outcome = installer.install_github("acme/demo-skill").await.unwrap();
@@ -191,7 +192,7 @@ async fn test_install_github_explicit_ref_uses_given_ref() {
     )
     .await;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let installer = make_installer(tmp.path(), &server);
 
     let outcome = installer.install_github("acme/pinned@v1.2").await.unwrap();
@@ -231,7 +232,7 @@ async fn test_install_github_denied_by_gate_leaves_no_trace() {
     )
     .await;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let mut installer = make_installer(tmp.path(), &server);
     let gate = Arc::new(RecordingDenyGate {
         seen_plans: Mutex::new(Vec::new()),
@@ -277,7 +278,7 @@ async fn test_install_github_always_allow_gate_installs() {
     )
     .await;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let mut installer = make_installer(tmp.path(), &server);
     installer.set_install_gate(Arc::new(AlwaysAllowGate));
 
@@ -301,7 +302,7 @@ async fn test_install_github_strict_mode_blocks_unsigned() {
     )
     .await;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let mut installer = make_installer(tmp.path(), &server);
     installer.set_allow_unsigned(false);
 
@@ -329,8 +330,8 @@ async fn test_install_github_signed_skill_trusted_state() {
     // 1) 先在别处组装同样内容的目录并签名，取.signature 清单。
     // （私钥文件必须放签名目录之外——非点开头文件会被算进 manifest。）
     let kp = generate_key_pair().unwrap();
-    let key_dir = tempfile::tempdir().unwrap();
-    let sign_dir = tempfile::tempdir().unwrap();
+    let key_dir = test_tempdir();
+    let sign_dir = test_tempdir();
     std::fs::write(sign_dir.path().join("SKILL.md"), SAFE_SKILL_MD).unwrap();
     let key_file = key_dir.path().join("key.hex");
     std::fs::write(&key_file, &kp.private_key).unwrap();
@@ -343,7 +344,7 @@ async fn test_install_github_signed_skill_trusted_state() {
     let signature_json = std::fs::read_to_string(sign_dir.path().join(".signature")).unwrap();
 
     // 2) 信任库：把签名者公钥登记为 Verified 并落盘。
-    let trust_dir = tempfile::tempdir().unwrap();
+    let trust_dir = test_tempdir();
     let trust_path = trust_dir.path().join("skill_trust.json");
     SignatureVerifier::with_persistence(&trust_path).add_trusted_key(&kp.public_key, "acme");
 
@@ -357,7 +358,7 @@ async fn test_install_github_signed_skill_trusted_state() {
     )
     .await;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let mut installer = make_installer(tmp.path(), &server);
     installer.set_trust_store_path(trust_path);
 
@@ -388,7 +389,7 @@ async fn test_age_policy_warn_allows_install() {
     )
     .await;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let mut installer = make_installer(tmp.path(), &server);
     installer.set_age_policy(30, "warn");
 
@@ -418,7 +419,7 @@ async fn test_age_policy_block_rejects_young() {
     )
     .await;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let mut installer = make_installer(tmp.path(), &server);
     installer.set_age_policy(30, "block");
 
@@ -447,7 +448,7 @@ async fn test_age_check_disabled_by_default() {
     )
     .await;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let installer = make_installer(tmp.path(), &server);
     // 默认 min_age_days=0：当天发布的技能也照装；plan 照常回报年龄（0 天）。
     let outcome = installer.install_github("acme/fresh").await.unwrap();
@@ -537,7 +538,7 @@ fn registry_installer(workspace: &std::path::Path) -> SkillInstaller {
 
 #[tokio::test]
 async fn test_registry_install_records_lockfile_and_respects_gate() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
 
     // 放行：落位 + lockfile 记账（registry 来源，验签态 review-required）。
     let mut installer = registry_installer(tmp.path());
@@ -584,7 +585,7 @@ async fn test_verify_drift_reports_modification() {
     )
     .await;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let installer = make_installer(tmp.path(), &server);
     installer.install_github("acme/drift").await.unwrap();
 
@@ -612,7 +613,7 @@ async fn test_verify_drift_reports_modification() {
 // 截断出 workspace 删任意目录；现与 install 同源 validator。
 #[tokio::test]
 async fn uninstall_rejects_path_traversal() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let installer = make_installer(tmp.path(), &wiremock::MockServer::start().await);
 
     for bad in [
@@ -654,7 +655,7 @@ async fn uninstall_rejects_path_traversal() {
 ///（不发任何 IO）。
 #[tokio::test]
 async fn get_origin_tracking_rejects_path_traversal() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let installer = make_installer(tmp.path(), &wiremock::MockServer::start().await);
 
     for bad in ["../escape", "a/b", r"a\b", "..", "C:foo", "foo:bar", ""] {

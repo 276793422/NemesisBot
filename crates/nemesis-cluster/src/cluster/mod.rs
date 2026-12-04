@@ -85,12 +85,12 @@ pub struct Cluster {
     category: parking_lot::RwLock<String>,
     tags: parking_lot::RwLock<Vec<String>>,
     /// 自报职能清单（集群专业职能框架；peers.toml `[node].professions`
-    /// 种入，announce 携带； 起经身份编辑热改）。
+    /// 种入，announce 携带；起经身份编辑热改）。
     professions: parking_lot::RwLock<Vec<String>>,
     /// 节点档位（role_tier 口径；peers.toml `[node].tier` 种入，手工声明）。
     tier: parking_lot::RwLock<Option<String>>,
     /// 自报运行时后端形态（peers.toml `[node].runtime_backend`
-    /// 种入，手工声明；announce 携带。本批只宣告不做 matcher 闸， 上位）。
+    /// 种入，手工声明；announce 携带。本批只宣告不做 matcher 闸，上位）。
     runtime_backend: parking_lot::RwLock<Option<String>>,
     /// 自报 agent 实体清单提供者。闭包每次现读实体注册
     /// 表（fresh read，不缓存快照）——announce / get_info 拿到的都是当前
@@ -141,7 +141,7 @@ pub struct Cluster {
     /// 自建中继形态的完整拨号地址（`iroh:<hex>@<relay_url>`；`setup_roaming`
     /// 成功后写入，announce `addresses` 携带）。Minimal 基座零发现层，裸
     /// node_id 无解析路径——对端需要完整形态才能 bridge → `with_relay_url`。
-    /// 空 = 形态（裸候选经 `roaming_id` 字段， 发现层解析）。
+    /// 空 = 形态（裸候选经 `roaming_id` 字段，发现层解析）。
     roaming_dialable: parking_lot::RwLock<Vec<String>>,
     /// rendezvous 名册客户端状态快照（自动发现；QUIC 插件化
     /// 后由成员回流漏斗（插件名册循环每次推送）覆写；WSAPI roaming.status 读取）。
@@ -163,7 +163,7 @@ pub struct Cluster {
     /// 静态种入（同 tier/professions 先例）；-b 落地运行时 key 源后由
     /// key 派生接管。None = 未宣告（announce 不带字段）。
     mandate_pubkey: parking_lot::RwLock<Option<String>>,
-    /// 本节点安全基线档位（#2 三档基线：basic/standard/strict；announce
+    /// 本节点安全基线档位（#2 档位基线：basic/standard/strict/off，announce
     /// 携带，对端学习后进节点面拓扑安全画像）。构造期从 peers.toml
     /// `[node].security_level` 静态种入——**手工声明**，不从 config.json
     /// `security.level` 自动推导（announce 与运行配置解耦，同 tier/
@@ -221,7 +221,7 @@ pub struct Cluster {
     /// 频道；first-join 语义（成员零行才入）由闭包实现方裁决——cluster
     /// 不依赖 board。未注册时为零开销 no-op。
     ///
-    /// Arc 包裹： 探针循环在 spawn 出去的任务里运行（不持 &self），
+    /// Arc 包裹：探针循环在 spawn 出去的任务里运行（不持 &self），
     /// 必须能活读这个槽——探针复活也是「节点发现」（见
     /// `fire_recovered_callback`）。
     on_node_discovered: Arc<Mutex<Option<Arc<dyn Fn(&str, &str, &str) + Send + Sync>>>>,
@@ -244,7 +244,7 @@ pub struct Cluster {
     /// 是远期项）。主漏斗 = [`Cluster::complete_task`] / [`Cluster::fail_task`]
     /// （覆盖 gateway peer_chat_callback handler 两臂）；旁路 settle 点
     /// （恢复轮询 sweep 三分支 + 默认回调 handler 兜底臂 + 清理 tick
-    /// 的 安全网判死）经 TaskManager 的路由钩子补记账，全部入口共用
+    /// 的安全网判死）经 TaskManager 的路由钩子补记账，全部入口共用
     /// 同一去重集与记账核心（[`record_route_outcome_core`]）；消费方
     /// [`Cluster::pick_auto_route_target`]。
     /// Arc 包裹：构造期路由钩子闭包捕获（'static spawn / handler 闭包）。
@@ -480,7 +480,7 @@ impl Cluster {
             .unwrap_or_else(|| "general".into());
         let tags_default = sc.as_ref().map(|s| s.node.tags.clone()).unwrap_or_default();
         // 职能框架：peers.toml [node] 声明种入（announce 携带 + matcher
-        // 数据源；身份编辑热改走 setter， 接线）。
+        // 数据源；身份编辑热改走 setter，接线）。
         let professions_default = sc
             .as_ref()
             .map(|s| s.node.professions.clone())
@@ -512,7 +512,7 @@ impl Cluster {
                     None
                 }
             });
-        // #2 三档基线：`[node].security_level` 手工声明种入。
+        // #2 档位基线：`[node].security_level` 手工声明种入。
         // 归一（trim/小写）+ 值域校验（单一真相源
         // `nemesis_config::SecurityLevel::parse`）——非法值 warn 一次且不进
         // announce（同 pubkey 归一失败不宣告纪律：配错的档位宁可不宣告，
@@ -529,7 +529,7 @@ impl Cluster {
                 None => {
                     tracing::warn!(
                         level = %s,
-                        "[Cluster] peers.toml [node].security_level 值非法（期待 basic/standard/strict）——本节点不宣告安全档位"
+                        "[Cluster] peers.toml [node].security_level 值非法（期待 basic/standard/strict/off）——本节点不宣告安全档位"
                     );
                     None
                 }
@@ -972,7 +972,7 @@ impl Cluster {
         // identity_ensure（无文件生成+落盘，幂等）等价旧 load_or_create。
         // 插件缺席 = warn 降级 Ok(false)（叠加层整体不启用——CLI 显式路径
         // 才诚实报错，gateway 装配失败不炸启动，与旧「缺 key 正常启动」
-        // 降级哲学同源）。 起 seed 不出插件（插件是身份与端点的唯一
+        // 降级哲学同源）。seed 不出插件（插件是身份与端点的唯一
         // 消费者——identity_payload 一律不带 secret）。
         let identity = match crate::roaming::plugin_bridge::identity_ensure().await {
             crate::roaming::plugin_bridge::BridgeOutcome::Ok(info) => info,
@@ -1034,7 +1034,7 @@ impl Cluster {
         // `iroh:<hex>` 寻址在此形态不可用，对端地址需
         // `iroh:<hex>@<relay_url>` 完整形态）。可选 relay_token 与服务端
         // SharedToken 配对。客户端三键（relay_url/relay_token/rendezvous_url）
-        // 自 起迁 config.quic.json `client` 段（QUIC 的配置不丢
+        // 已迁 config.quic.json `client` 段（QUIC 的配置不丢
         // 在集群里——集群只是 QUIC 的一个消费方）。
         let quic_cfg = crate::roaming::quic_config::resolved_quic(
             &nemesis_path::resolve_quic_config_path_in_workspace(&self.workspace),
@@ -1135,8 +1135,8 @@ impl Cluster {
         *self.roaming_id.write() = Some(iroh_hex.clone());
         // 自建中继形态：自报地址带 `@relay_url` 完整形态（Minimal 基座零
         // 发现层，裸 node_id 对端无解析路径——实测钉死在
-        // `bare_node_id_dial_fails_on_self_relay_minimal_base`）； 形态
-        // 清空——裸候选经 `roaming_id` 字段， 发现层解析。
+        // `bare_node_id_dial_fails_on_self_relay_minimal_base`）；形态
+        // 清空——裸候选经 `roaming_id` 字段，发现层解析。
         *self.roaming_dialable.write() = if quic_client.relay_url.trim().is_empty() {
             Vec::new()
         } else {
@@ -1381,8 +1381,8 @@ impl Cluster {
     /// 漫游开关判定（纯函数）：config.cluster.json 顶层 `roaming.enabled`
     /// 严格为 JSON true 才开。缺文件 / 坏 JSON / 缺字段 / false → false。
     /// 实现委托 `roaming::config::resolved_roaming`（`roaming` 段的统一定义
-    /// ——setup_roaming 装配闸与 WSAPI/CLI 状态面同读此形；段内自
-    /// 起只剩 enabled 一个键，QUIC 客户端/服务端配置已迁
+    /// ——setup_roaming 装配闸与 WSAPI/CLI 状态面同读此形；段内
+    /// 只剩 enabled 一个键，QUIC 客户端/服务端配置已迁
     /// config.quic.json）。
     pub fn roaming_enabled_in_config(config_path: &std::path::Path) -> bool {
         crate::roaming::config::resolved_roaming(config_path).enabled
@@ -1596,7 +1596,7 @@ impl Cluster {
         self.sync_local_node_to_registry();
     }
 
-    /// 本节点安全基线档位（#2 三档基线：basic/standard/strict；以
+    /// 本节点安全基线档位（#2 档位基线：basic/standard/strict/off；以
     /// peers.toml `[node].security_level` 手工声明为准，不从 config.json
     /// `security.level` 自动推导；None = 未宣告）。
     pub fn security_level(&self) -> Option<String> {
@@ -1812,7 +1812,7 @@ impl Cluster {
 
     /// 安装 Arc 自根弱引用（gateway 装配在 `Arc::new(cluster)` 之后调用一次）。
     ///
-    /// 消费方：`ping` RPC handler（探针响应回传自报身份）与 健康探针
+    /// 消费方：`ping` RPC handler（探针响应回传自报身份）与健康探针
     /// 循环（探针成功时应用对端身份）——两者都在只有 `&self` 的上下文里
     /// 注册/启动，经本槽活读自身。未安装（裸构造的单测）时全部优雅降级：
     /// ping 回裸 pong、探针只记活不应用身份。

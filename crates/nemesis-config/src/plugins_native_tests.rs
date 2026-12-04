@@ -133,7 +133,7 @@ fn legacy_file_discarded_when_new_name_present() {
 
 // ==================== 回归锁 ====================
 //
-// set_enabled 曾是裸 std::fs:write 直写目标（崩溃撕裂整文件 → 读侧
+// set_enabled 曾是裸 std::fs::write 直写目标（崩溃撕裂整文件 → 读侧
 // fail-open 短期放行，但下次 set_enabled 的 RMW 从撕裂内容解析失败落到
 // 空 SwitchFile，静默抹掉全部兄弟插件条目）；legacy 迁移曾是「读+写+删」
 // 非原子（中段崩溃新旧两份全丢）。修复 = 写侧走 write_file_atomic、

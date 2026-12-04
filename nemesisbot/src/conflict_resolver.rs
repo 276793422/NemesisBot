@@ -16,7 +16,7 @@
 //!    的「同 worker 连败≥2 才换」规则不适用于接触性失败）。否决
 //!    「排队等原 worker 回来」（停摆风险）。
 //! 4. 换人后原 worker 归来 → 派发记录已被新 target supersede（既有语义），
-//!    旧变更集按 归属校验作废，不会双版本打架。
+//!    旧变更集按归属校验作废，不会双版本打架。
 //! 5. 重派循环套既有预算保险丝（`budget_breach`），打满转人工——兜底，
 //!    非常态（回落 human 档：项目冻结 + 停车）。
 //!
@@ -41,7 +41,7 @@ pub(crate) const PROBE_SCHEDULE_SECS: &[u64] = &[0, 60, 120];
 /// 上下文——硬解只看冲突邻域也够）。
 const PROMPT_SIDE_CAP_BYTES: usize = 16 * 1024;
 
-/// lockfile 清单（/：清单类文件 AI 解时理由必须含「建议重新生成」
+/// lockfile 清单（清单类文件 AI 解时理由必须含「建议重新生成」
 /// ——锁文件正确解法是重新生成而不是手工缝合）。
 const LOCKFILE_NAMES: &[&str] = &[
     "package-lock.json",
@@ -447,7 +447,7 @@ async fn redispatch_after_failed_resolve(
         }
         target
     };
-    // 发车（新派发 = 新 task_id = 新基线下发；旧变更集由 归属校验作废）。
+    // 发车（新派发 = 新 task_id = 新基线下发；旧变更集由归属校验作废）。
     // B2.4 编排穿透收敛：执行面解析装配侧现求值 + 核心 pub API。
     let backend = nemesis_web::handlers::board::resolve_remote_backend(
         &target,

@@ -7,8 +7,8 @@
 //! （claude）= 会话恢复。既有一次性 `claude_code`/`codex_delegate` 工具不动
 //! （新增不改写）。
 //!
-//! 结构（对 后台注册表的扩展面，`background_registry` 复用件逐字节同源）：
-//! - 输出缓冲/管道排干/监督收尸/树杀/工作区围栏复用 的
+//! 结构（对后台注册表的扩展面，`background_registry` 复用件逐字节同源）：
+//! - 输出缓冲/管道排干/监督收尸/树杀/工作区围栏复用的
 //!   `OutputBuffer`/`spawn_pump`/`supervise`/`tree_kill`/`resolve_cwd`——
 //!   delegate 条目 = 「 条目 + stdin 写口 + 协议抽取 + 墙钟上限」，
 //!   offset 分页坐标语义与 `background_output` 一致；

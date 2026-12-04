@@ -96,7 +96,7 @@ pub const PLANNER_SYSTEM_PROMPT: &str = r#"你是 NemesisBot 看板的任务拆�
 pub const PLANNER_SOFT_BUDGET_BYTES: usize = 40_000;
 
 /// planner 系统提示词完整渲染：基础契约 + 职能化拆解方法论段
-/// （[`crate::professions::PLANNER_METHOD`]， 流水线模式）。
+/// （[`crate::professions::PLANNER_METHOD`]，流水线模式）。
 ///
 /// 返回 `&'static str`：消费方经 `DetachedOpts.system_prompt`（`Option<&a str>`
 /// 借用形态）注入，没有 owned 通道——用 `OnceLock` 首调拼装后进程内驻留
@@ -342,8 +342,8 @@ pub struct ReviewLens {
 /// 镜 1/2）。加镜 = 在 [`REVIEW_LENSES`] 前段加表项 + 调此数。
 pub const CHECKER_LENS_COUNT: usize = 3;
 
-/// lens 注册表（统一定义， 表驱动）。前 [`CHECKER_LENS_COUNT`] 项 =
-/// 异构检查员轮换池；其后为 职能分镜专用项。
+/// lens 注册表（统一定义，表驱动）。前 [`CHECKER_LENS_COUNT`] 项 =
+/// 异构检查员轮换池；其后为职能分镜专用项。
 pub const REVIEW_LENSES: &[ReviewLens] = &[
     // ---- 检查员轮换池（镜 1~3）----
     ReviewLens {

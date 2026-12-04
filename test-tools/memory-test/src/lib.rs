@@ -101,7 +101,7 @@ pub async fn setup_basic_workspace(nemesisbot_bin: &Path) -> Result<TestWorkspac
         bail!("onboard default failed: {}", output.stderr);
     }
 
-    // Add test model
+    // Add test model (base 端口与 start_ai_server 的 spawn 端口同锚 ai_server_port())
     let output = ws
         .run_cli(
             nemesisbot_bin,
@@ -111,7 +111,7 @@ pub async fn setup_basic_workspace(nemesisbot_bin: &Path) -> Result<TestWorkspac
                 "--model",
                 "test/testai-6.0",
                 "--base",
-                "http://127.0.0.1:8080/v1",
+                &format!("http://127.0.0.1:{}/v1", ai_server_port()), // BUG-20261203-020 此前裸 8080
                 "--key",
                 "test-key",
                 "--default",
@@ -128,18 +128,28 @@ pub async fn setup_basic_workspace(nemesisbot_bin: &Path) -> Result<TestWorkspac
 /// Start the TestAIServer and return a ManagedProcess.
 pub async fn start_ai_server(ai_bin: &Path, cwd: &Path) -> Result<ManagedProcess> {
     cleanup_ports(&[ai_server_port()]);
-    ManagedProcess::spawn("AI Server", ai_bin, &[], cwd)
+    // BUG-20261203-020 显式传端口（与 model add 同锚 ai_server_port()；此前裸启动依赖 Go 默认 8080）
+    ManagedProcess::spawn(
+        "AI Server",
+        ai_bin,
+        &["--port", &ai_server_port().to_string()],
+        cwd,
+    )
 }
 
-/// Pin the gateway port to the harness HEALTH_PORT before spawn. The
-/// production default (18790) is the ghost-socket port on this dev machine
-/// (see test-harness HEALTH_PORT comment) — poller and gateway must read the
-/// same constant or they drift apart.
+/// Pin the gateway ports before spawn:
+/// - `gateway.port` → HEALTH_PORT（HealthServer，仅 /health；默认 18790 是
+///   本机 ghost-socket 口必须避开）
+/// - `channels.web.port` → WEB_PORT（WebServer，/ws + 全部 API + dashboard；
+///   模板默认 49000——BUG-20261203-021 漏钉此键时 WS 全落 49000 拒连/404）
+///
+/// poller（health 探针）与 WS 客户端各自锚定同一 server 的端口，不漂移。
 pub fn set_gateway_port(cwd: &Path) -> Result<()> {
     let cfg_path = cwd.join(".nemesisbot").join("config.json");
     let content = std::fs::read_to_string(&cfg_path).context("reading config.json")?;
     let mut cfg: serde_json::Value = serde_json::from_str(&content)?;
     cfg["gateway"]["port"] = serde_json::Value::from(HEALTH_PORT as i64);
+    cfg["channels"]["web"]["port"] = serde_json::Value::from(WEB_PORT as i64);
     std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg)?)?;
     Ok(())
 }
@@ -156,4 +166,125 @@ pub async fn start_gateway_and_wait(nemesisbot_bin: &Path, cwd: &Path) -> Result
     .await
     .context("Gateway health check failed")?;
     Ok(gw)
+}
+
+/// Spawn a background auto-approver for gateway approval cards
+/// (BUG-20261203-023).
+///
+/// With `memory.enabled=true`, agent `memory_store`/`memory_forget` pass the
+/// memory approval gate (GatewayMemoryGate, gateway bridges.rs) which blocks
+/// up to 30s waiting for a human decision on the dashboard. ST tests have no
+/// human — without an approver every memory_store burns the full 30s window,
+/// and the `ws_send_and_recv` 30s reply budget times out before the bot's
+/// final reply lands (observed: `Error: Timeout waiting for response (30s)`).
+///
+/// This task polls `approval.pending` over a second WS connection and
+/// approves every card it finds — the real approval round-trip
+/// (WSAPI `approval.respond`), not a bypass. It exits when the connection
+/// drops (gateway killed) or after `budget_secs`, so tests can simply hold
+/// the returned handle and let it die with them.
+pub fn spawn_auto_approver(
+    port: u16,
+    token: &'static str,
+    budget_secs: u64,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        use futures::{SinkExt, StreamExt};
+        let mut stream = match test_harness::ws_connect(port, token).await {
+            Ok(s) => s,
+            Err(_) => return, // gateway not up yet / already torn down
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(budget_secs);
+        let mut seq: u64 = 0;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            seq += 1;
+            let poll = serde_json::json!({
+                "type": "request",
+                "module": "approval",
+                "cmd": "pending",
+                "reqId": format!("mem-approver-poll-{}", seq),
+                "data": {},
+            });
+            if stream
+                .send(tokio_tungstenite::tungstenite::Message::Text(
+                    poll.to_string().into(),
+                ))
+                .await
+                .is_err()
+            {
+                break; // connection gone (gateway killed) — exit quietly
+            }
+            // Read until the response frame matching our reqId arrives.
+            let mut pending_cards: Vec<serde_json::Value> = Vec::new();
+            let expect = format!("mem-approver-poll-{}", seq);
+            loop {
+                let next = match tokio::time::timeout(Duration::from_secs(5), stream.next()).await {
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                let msg = match next {
+                    Some(Ok(m)) => m,
+                    _ => break,
+                };
+                let tokio_tungstenite::tungstenite::Message::Text(text) = msg else {
+                    continue;
+                };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                if v.get("type").and_then(|t| t.as_str()) != Some("response")
+                    || v.get("reqId").and_then(|r| r.as_str()) != Some(expect.as_str())
+                {
+                    continue;
+                }
+                // Handler result sits under data.pending (fallback: pending).
+                let cards = v
+                    .pointer("/data/pending")
+                    .or_else(|| v.get("pending"))
+                    .and_then(|p| p.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                pending_cards = cards;
+                break;
+            }
+            for card in &pending_cards {
+                // Only approve the memory-facing cards (same allowlist as
+                // agent-bench's spawn_memory_approver): the tool-internal
+                // memory gate plus the ABAC file_delete backstop card that
+                // memory_forget additionally triggers on the Windows
+                // security template. Never blanket-approve unrelated cards.
+                let op = card.get("operation").and_then(|o| o.as_str()).unwrap_or("");
+                if op != "memory_store" && op != "memory_forget" && op != "file_delete" {
+                    continue;
+                }
+                let Some(rid) = card.get("request_id").and_then(|r| r.as_str()) else {
+                    continue;
+                };
+                seq += 1;
+                let respond = serde_json::json!({
+                    "type": "request",
+                    "module": "approval",
+                    "cmd": "respond",
+                    "reqId": format!("mem-approver-resp-{}", seq),
+                    "data": {
+                        "request_id": rid,
+                        "approved": true,
+                    },
+                });
+                if stream
+                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                        respond.to_string().into(),
+                    ))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    })
 }

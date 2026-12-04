@@ -1910,7 +1910,7 @@ impl FlowEngine {
         }))
     }
 
-    /// plugin fetch（guest 专管取数， 自持样板批）：模板级
+    /// plugin fetch（guest 专管取数，自持样板批）：模板级
     /// run_flow_step 投递——无实例上下文，session_key 固定
     /// `flow:<template>/fetch`（审计归因键），op + args = 首步声明直投
     /// （装载期已渲染 {{config.*}}；分页声明不适用——分页是 guest args 面）。
@@ -2047,7 +2047,7 @@ impl FlowEngine {
     /// 发起当前步骤（Pending → Running，或同步完成/失败）。
     async fn start_step(&self, inst: &mut FlowInstance, cur: &StepRun) {
         inst.updated_at_ms = now_ms();
-        // plugin 步骤（guest step， 批）：专管路径全权处置——
+        // plugin 步骤（guest step，批）：专管路径全权处置——
         // 同步 done 同 tick 完成（board_land 形态）、running 转 Running 逐
         // tick 轮询、failed/skipped 立即记账。estop 冻结由 tick loop 承担，
         // 这里天然继承。
@@ -2945,11 +2945,16 @@ fn save_flow_step(flows: &FlowStore, inst: &FlowInstance) {
     }
 }
 
-/// 转运行态：status=Running + started_at 记账落盘。
+/// 转运行态：status=Running + started_at 记账落盘。重试/replay 开新尝试时
+/// 同步清上一轮残留（finished_at/error）——失败重试回 Pending 后旧
+/// finished_at_ms 早于新 started_at_ms 的展示瑕疵（自持写通道交付报告
+/// 发现⑦，2026-11-03 挂账小修）。
 fn mark_running(flows: &FlowStore, inst: &mut FlowInstance) {
     if let Some(step) = inst.steps.get_mut(inst.current_step) {
         step.status = StepStatus::Running;
         step.started_at_ms = Some(now_ms());
+        step.finished_at_ms = None;
+        step.error = None;
     }
     inst.updated_at_ms = now_ms();
     save_flow_step(flows, inst);
@@ -3385,7 +3390,7 @@ fn validate_template(t: &FlowTemplate) -> Result<(), String> {
         }
     }
     for s in &t.steps {
-        // plugin 步骤（guest step， 批）：`plugin:<slug>:<op>` 引用
+        // plugin 步骤（guest step，批）：`plugin:<slug>:<op>` 引用
         // 形态合法即过声明面校验（slug/op 词表与安装期对账在运行期路由闸——
         // 未装载/越权 op 诚实失败走 on_fail，不在模板校验期猜注册表）。
         if nemesis_plugins_wasm::manifest::parse_plugin_step_ref(&s.kind).is_some() {

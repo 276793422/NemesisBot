@@ -1022,7 +1022,7 @@ fn spec_from_project_carries_extra_dirs_and_record_form_is_empty() {
 /// 总开关关（shared.memory_manager None）→ 项目域不旁路恒 None（
 /// 「旧数据不管」语义：增强内存不开就谁都没有）；开关开 → manager 在位
 /// （构造走 with_config_dir，data_dir 由调用方传 home 派生目录——目录
-/// 锚定无公开观测面，由 循环测试的物化断言 + 代码字面 join 双保险）。
+/// 锚定无公开观测面，由循环测试的物化断言 + 代码字面 join 双保险）。
 #[cfg(feature = "memory")]
 #[test]
 fn memory_data_dir_gate_disabled_is_none_enabled_is_some() {
@@ -1192,6 +1192,7 @@ async fn project_loop_knowledge_handle_wired_via_agent_home() {
                 info_root,
                 tiangong_load: nemesis_config::knowledge::TIANGONG_LOAD_POINTER.to_string(),
             }],
+            tiangong: None,
         },
     )
     .expect("save mirror knowledge config");

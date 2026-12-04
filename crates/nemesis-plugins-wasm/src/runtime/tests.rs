@@ -10,13 +10,12 @@ impl crate::host_impl::SecretResolver for NoSecrets {
 
 fn frame(slug: &str, kind: PluginKind, limits: PluginLimits) -> CallFrame {
     // 数据目录每帧独立（preopen 需要目录在场；并行用例互不踩踏）。
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let data_dir = std::env::temp_dir().join(format!(
-        "wasm-rt-data-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let _ = std::fs::create_dir_all(&data_dir);
+    // 锚到 target/tmp 而非 `%TEMP%`（BUG-20261201-167 同族，机理见
+    // test_support::test_tempdir）；帧只持路径 → TempDir 泄漏到进程结束
+    // （同 fresh_manager 纪律，免清理竞态）。
+    let data_ws = crate::test_support::test_tempdir();
+    let data_dir = data_ws.path().to_path_buf();
+    std::mem::forget(data_ws);
     let (ring_cap, line_max) = (limits.log_ring_capacity, limits.log_line_max_bytes);
     CallFrame {
         observer_frame: false,
@@ -41,7 +40,7 @@ fn frame(slug: &str, kind: PluginKind, limits: PluginLimits) -> CallFrame {
 
 fn runtime() -> PluginRuntime {
     crate::test_support::ensure_host_dll();
-    let cache = tempfile::tempdir().expect("cache");
+    let cache = crate::test_support::test_tempdir();
     PluginRuntime::new(PluginLimits::default(), Some(cache.path())).expect("runtime")
 }
 
@@ -100,7 +99,7 @@ async fn gate_busy_when_exhausted() {
     crate::test_support::ensure_host_dll();
     let mut limits = PluginLimits::default();
     limits.max_instances = 0;
-    let cache = tempfile::tempdir().expect("cache");
+    let cache = crate::test_support::test_tempdir();
     let rt = PluginRuntime::new(limits, Some(cache.path())).expect("runtime");
     let err = rt
         .probe_metadata(0, frame("ghost", PluginKind::Tool, PluginLimits::default()))

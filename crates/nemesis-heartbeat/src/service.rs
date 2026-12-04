@@ -304,7 +304,7 @@ impl HeartbeatService {
                 // loop（gateway 侧 block_in_place+block_on 跑 LLM+工具轮次），
                 // 每次补拍 = 一次完整心跳执行（LLM 成本 + HEARTBEAT.md 任务
                 // 重复副作用）。Delay = 错过即从当前时刻重排（transport/
-                // conn.rs 心跳先例， 同族）。
+                // conn.rs 心跳先例，同族）。
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     // 臂序铁律：cancelled 第一。select! 按书写顺序 poll——

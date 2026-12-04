@@ -14,7 +14,9 @@ declare module '@novnc/novnc' {
   }
 
   export default class RFB {
-    constructor(target: HTMLElement, url: string, options?: RfbOptions)
+    /** url 或已建立的 channel（WebSocket / RTCDataChannel；noVNC ≥1.2
+     * attach 语义——S26 首帧认证后移交已认证 socket 用）。 */
+    constructor(target: HTMLElement, urlOrChannel: string | WebSocket, options?: RfbOptions)
     disconnect(): void
     focus(options?: { preventScroll?: boolean }): void
     blur(): void

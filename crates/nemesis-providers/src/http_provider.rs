@@ -21,7 +21,12 @@ use std::collections::HashMap;
 /// cached > prompt_raw 时落负 prompt_tokens 记账；同族两处
 /// （本函数 DeepSeek/OpenAI 臂 + codex lane Responses 形态）均有守卫）。
 pub(crate) fn extract_usage(u: &serde_json::Value) -> UsageInfo {
-    let prompt_raw = u["prompt_tokens"].as_i64().unwrap_or(0);
+    // 服务器可控 i64 同款敌意防御（BUG-20261119-175 饱和加同族）：负数
+    // token 数不许流入计价——prompt/completion 负值钳 0；total 缺席或负值
+    // 时以钳后 prompt+completion 饱和加兜底（部分中继只报两项不报 total，
+    // 落 0 会把真实用量记成零）。
+    let prompt_raw = u["prompt_tokens"].as_i64().unwrap_or(0).max(0);
+    let completion_raw = u["completion_tokens"].as_i64().unwrap_or(0).max(0);
 
     // DeepSeek: prompt_cache_hit_tokens + prompt_cache_miss_tokens
     // （miss 段可由 prompt - hit 推导，不单独读取）
@@ -48,20 +53,51 @@ pub(crate) fn extract_usage(u: &serde_json::Value) -> UsageInfo {
         let c = c.clamp(0, prompt_raw.max(0));
         (prompt_raw - c, Some(c), None, Some(c))
     } else if ant_creation.is_some() || ant_read.is_some() {
-        // Anthropic: prompt_tokens 原生即非缓存纯输入，不动；读写单列。
-        (prompt_raw, None, ant_creation, ant_read)
+        // Anthropic: prompt_tokens 原生即非缓存纯输入，不动；读写单列（BUG-20261203-004：负报数钳 0）。
+        (
+            prompt_raw,
+            None,
+            ant_creation.map(|v| v.max(0)),
+            ant_read.map(|v| v.max(0)),
+        )
     } else {
         (prompt_raw, None, None, None)
     };
 
     UsageInfo {
         prompt_tokens: plain_prompt,
-        completion_tokens: u["completion_tokens"].as_i64().unwrap_or(0),
-        total_tokens: u["total_tokens"].as_i64().unwrap_or(0),
+        completion_tokens: completion_raw,
+        total_tokens: {
+            let declared = u["total_tokens"].as_i64().unwrap_or(-1);
+            if declared >= 0 {
+                declared
+            } else {
+                plain_prompt.saturating_add(completion_raw)
+            }
+        },
         cached_tokens: cached,
         cache_creation_tokens: creation,
         cache_read_tokens: read,
     }
+}
+
+/// OpenAI wire `message.content` 文本提取（非流式解析出口）：string 直返；
+/// 数组形态（部分兼容网关/多模态桥回 parts 数组——spec 外但实测存在）拼接
+/// text 部分，拼接约定与 `MessageContent::to_text` 同款 `\n`；null（工具
+/// 调用-only 响应的合法形态）/其他形态 → ""。此前 `as_str()` 对数组落
+/// None → 模型真实产出静默丢成空串（finish=stop 空回复）。
+fn content_text_from_wire(v: &serde_json::Value) -> String {
+    if let Some(s) = v.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = v.as_array() {
+        return arr
+            .iter()
+            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    String::new()
 }
 
 /// 文本形态工具调用修复（DSML/```json/XML 伪工具调用）——启发式恢复 +
@@ -565,10 +601,9 @@ impl HttpProvider {
                     .is_some_and(|a| !a.is_empty());
                 if has_choices {
                     // ② 忽略 stream 的兼容端点：完整 JSON → 合成流。
-                    let content = parsed["choices"][0]["message"]["content"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_string();
+                    // content 数组形态同非流式出口提取（BUG-20261121-017 横向）。
+                    let content =
+                        content_text_from_wire(&parsed["choices"][0]["message"]["content"]);
                     let finish = parsed["choices"][0]["finish_reason"]
                         .as_str()
                         .unwrap_or("stop")
@@ -1250,6 +1285,16 @@ impl LLMProvider for HttpProvider {
         model: &str,
         options: &ChatOptions,
     ) -> Result<LLMResponse, FailoverError> {
+        // 空模型名兜底先行（对内流式化与错误归因同源）：此前兜底在 stream
+        // 分支之后，stream=yes + 空 model 时聚合器错误路径携带的是空串——
+        // chat_stream 内部虽有同款兜底（请求体正确），但 StreamInterrupted /
+        // Timeout 的 model 槽位取自本层入参。
+        let model = if model.is_empty() {
+            &self.config.default_model
+        } else {
+            model
+        };
+
         // per-model `stream` 键（2026-10-13）：`yes` = 内部流式化——复用固有
         // `chat_stream`（SSE 解析/tool_calls 累积/usage 全同源）聚合为非流式
         // `LLMResponse`，`chat()` 对调用方签名不变。语义对齐 protocol：构造期
@@ -1274,12 +1319,6 @@ impl LLMProvider for HttpProvider {
             );
             return Ok(resp);
         }
-
-        let model = if model.is_empty() {
-            &self.config.default_model
-        } else {
-            model
-        };
 
         let url = format!(
             "{}/chat/completions",
@@ -1387,10 +1426,7 @@ impl LLMProvider for HttpProvider {
         }
 
         // Parse OpenAI-compatible response
-        let raw_content = data["choices"][0]["message"]["content"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
+        let raw_content = content_text_from_wire(&data["choices"][0]["message"]["content"]);
         // 内联 <think> 剥离（思考链形态③）——必须在 tool-call repair 之前：
         // 思考文本里的伪工具调用 JSON 不该喂给 repair 启发式。剥出的思考
         // 在下方 LLMResponse 构造处与 reasoning_content 字段合并（\n\n）。

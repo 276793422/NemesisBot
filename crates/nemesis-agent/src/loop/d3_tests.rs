@@ -77,7 +77,7 @@ fn d3_tc(name: &str) -> ToolCallInfo {
 }
 
 /// dispatch 真实走瀑布：变更入桶（session_key 分桶）；不挂 checkpoint 也
-/// 收集；挂了 checkpoint 时快照语义不回归（不炸即可——快照本体归 测）。
+/// 收集；挂了 checkpoint 时快照语义不回归（不炸即可——快照本体归测）。
 #[tokio::test]
 async fn d3_dispatch_collects_without_checkpoint_store() {
     let mut al = AgentLoop::new(Box::new(D3NoopProvider), d3_config());

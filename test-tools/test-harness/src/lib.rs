@@ -784,19 +784,59 @@ pub async fn wait_for_http(url: &str, timeout: Duration) -> Result<()> {
 pub type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// Connect to WebSocket with auth token.
+/// S26 首帧认证握手：连接建立后发 auth 文本帧（凭据在帧体），等服务端
+/// `auth_ok` 才返回——调用方拿到即已认证，业务帧可直发。`auth_err`、断开
+/// 或 10s（与服务端 AUTH_TIMEOUT_SECS 同量级）无回执均报错。空 token 发裸
+/// `{"type":"auth"}`（引导态形态，与前端 buildAuthFrame 对齐）。
+async fn ws_first_auth(stream: &mut WsStream, token: &str, ctx: &str) -> Result<()> {
+    let frame = if token.is_empty() {
+        serde_json::json!({ "type": "auth" })
+    } else {
+        serde_json::json!({ "type": "auth", "token": token })
+    };
+    stream
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .with_context(|| format!("auth frame send failed: {}", ctx))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let next = tokio::time::timeout_at(deadline, stream.next())
+            .await
+            .map_err(|_| anyhow::anyhow!("auth handshake timed out after 10s: {}", ctx))?;
+        match next {
+            Some(Ok(Message::Text(text))) => {
+                let v: serde_json::Value = serde_json::from_str(&text)
+                    .with_context(|| format!("auth reply not JSON: {}", text))?;
+                match v.get("type").and_then(|t| t.as_str()) {
+                    Some("auth_ok") => return Ok(()),
+                    Some("auth_err") => {
+                        anyhow::bail!("authentication rejected ({}): {}", ctx, text)
+                    }
+                    _ => continue, // 认证窗口抢跑的其它帧：跳过继续等回执
+                }
+            }
+            Some(Ok(_)) => continue,
+            Some(Err(e)) => anyhow::bail!("WS error while awaiting auth_ok ({}): {}", ctx, e),
+            None => anyhow::bail!("connection closed during auth handshake: {}", ctx),
+        }
+    }
+}
+
+/// Connect to WebSocket and complete S26 first-frame auth with the token.
 ///
-/// Bounded at 15s. Without this, connecting to a half-dead port (e.g. a
-/// kernel-orphaned LISTEN socket whose owning process is gone — TCP connect
-/// succeeds but nothing ever completes the WS handshake) hangs forever and
-/// freezes the whole suite.
+/// URL 恒净（query token 载体已退役）；凭据走连接内 auth 帧。Bounded at
+/// 15s（TCP+握手）+ 10s（auth 回执）。Without this, connecting to a
+/// half-dead port (e.g. a kernel-orphaned LISTEN socket whose owning
+/// process is gone — TCP connect succeeds but nothing ever completes the
+/// WS handshake) hangs forever and freezes the whole suite.
 pub async fn ws_connect(port: u16, token: &str) -> Result<WsStream> {
-    let url = format!("ws://127.0.0.1:{}/ws?token={}", port, token);
+    let url = format!("ws://127.0.0.1:{}/ws", port);
     let connect = tokio_tungstenite::connect_async(&url);
-    let (stream, _) = tokio::time::timeout(Duration::from_secs(15), connect)
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(15), connect)
         .await
         .map_err(|_| anyhow::anyhow!("WebSocket connect timed out after 15s: {}", url))?
         .with_context(|| format!("WebSocket connect failed: {}", url))?;
+    ws_first_auth(&mut stream, token, &url).await?;
     Ok(stream)
 }
 
@@ -932,7 +972,7 @@ pub async fn ws_recv_matching(
 }
 
 /// chat.receive 帧谓词：type=message + module=chat + cmd=receive，且
-/// （None = 不限该维度）会话 id / 角色 匹配、内容包含 `contains`。
+/// （None = 不限该维度）会话 id / 角色匹配、内容包含 `contains`。
 pub fn chat_receive_match(
     v: &Value,
     session_id: Option<&str>,
@@ -1074,6 +1114,7 @@ pub fn resolve_ai_server_bin() -> Result<PathBuf> {
     // Go TestAIServer in test-tools/
     let bin = root.join("test-tools/TestAIServer/testaiserver.exe");
     if bin.exists() {
+        check_ai_server_bin_freshness(&bin, &root)?;
         return Ok(bin);
     }
     // Fallback: check target/ for any legacy builds
@@ -1088,6 +1129,55 @@ pub fn resolve_ai_server_bin() -> Result<PathBuf> {
     bail!(
         "AI server binary not found (checked test-tools/TestAIServer/testaiserver.exe and target/)"
     );
+}
+
+/// BUG-20261203-019 防线：预构建 oracle 二进制陈旧 = 静默判错（v5b steer
+/// 三连败根因——exe 早于 v_models.go 尾部 strip 修复 1.5h，旧 oracle 把
+/// steer-phase contract 当 last message 落 help 文本兜底臂）。任一 .go 源
+/// 比 exe 新超 60s 容差即 loud 拒绝（60s 容差：全新 git checkout 各文件
+/// mtime 只差秒级，不误伤）。legacy target/ 回落路径无源码对应关系，不查。
+fn check_ai_server_bin_freshness(bin: &Path, root: &Path) -> Result<()> {
+    let bin_mtime = std::fs::metadata(bin)
+        .with_context(|| format!("stat {}", bin.display()))?
+        .modified()?;
+    let src_dir = root.join("test-tools/TestAIServer");
+    let newest = newest_go_source(&src_dir)?;
+    if let Some((src, mtime)) = newest
+        && mtime > bin_mtime + Duration::from_secs(60)
+    {
+        bail!(
+            "TestAIServer binary is STALE: {} is older than {} — the prebuilt oracle binary no longer matches its Go sources (silent-wrong oracle behavior, BUG-20261203-019). Rebuild first:\n  cd test-tools/TestAIServer && go build -o testaiserver.exe .",
+            bin.display(),
+            src.display()
+        );
+    }
+    Ok(())
+}
+
+/// 递归找 test-tools/TestAIServer 下 mtime 最新的 .go 源文件（目录树很小，
+/// std::fs 手写递归，不引依赖）。
+fn newest_go_source(dir: &Path) -> Result<Option<(PathBuf, std::time::SystemTime)>> {
+    let mut best: Option<(PathBuf, std::time::SystemTime)> = None;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let entries = match std::fs::read_dir(&d) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("go")
+                && let Ok(md) = entry.metadata()
+                && let Ok(mtime) = md.modified()
+                && best.as_ref().is_none_or(|(_, t)| mtime > *t)
+            {
+                best = Some((p, mtime));
+            }
+        }
+    }
+    Ok(best)
 }
 
 // ---------------------------------------------------------------------------

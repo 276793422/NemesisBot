@@ -1,6 +1,6 @@
 // (devtool-upgrade)：plan/build 双模式测试。
 //
-// 覆盖面（对应实施计划 验收）：
+// 覆盖面（对应实施计划验收）：
 // ① AgentMode 解析/序列化（parse 大小写宽容 / 未知 None / 默认 Build）；
 // ② 供给闸——Build 全量；Plan 只读白名单 ∪ mcp_* ∪ spawn；
 // ③ tier × mode 正交——Mini ∩ Plan 双过滤同时生效（交集语义）；
@@ -413,7 +413,7 @@ fn plan_products_root_overrides_plans_dir_for_project_sessions() {
         ),
         "sess",
     ));
-    // 项目目录 plans/ 绝对路径 → 拒（旧放行点被 收紧）。
+    // 项目目录 plans/ 绝对路径 → 拒（旧放行点被收紧）。
     assert!(!al.plan_mode_write_allowed(
         "write_file",
         &format!(
@@ -759,5 +759,98 @@ async fn plan_mode_spawn_dispatches_and_subagent_writes_still_blocked() {
     assert!(
         out.contains("Plan mode") && out.contains("/build"),
         "Plan 模式下子代理（depth=1）write_file 必须仍被拦，实际: {out}"
+    );
+}
+
+/// 分发闸行为面（BUG-20261204-002 回归锁）：plan 模式下落盘效果面的
+/// 网络类工具必须被拦——install_skill（静态档 NetworkDownload，旧写类
+/// 集漏网）、generate_image / board_asset（静态档 NetworkRequest 但效果
+/// 面落盘 workspace/images/ 与资产下载，旧名单无条目）。三者在 plan
+/// 模式均不供给，拦的只是 stale-cache / 幻觉调用路径，供给↔分发契约
+/// 不受影响。
+#[tokio::test]
+async fn plan_mode_blocks_disk_effect_network_class_tools() {
+    let mut al = f1_loop();
+    al.register_tool("install_skill".to_string(), Box::new(EchoTool));
+    al.register_tool("generate_image".to_string(), Box::new(EchoTool));
+    al.register_tool("board_asset".to_string(), Box::new(EchoTool));
+    al.set_mode_with_event(
+        crate::types::AgentMode::Plan,
+        "agent:main:session:f1",
+        "web:f1",
+    );
+    let ctx = RequestContext::new("web", "f1chat", "f1user", "agent:main:session:f1");
+
+    let cases = [
+        ("call_is", "install_skill", r#"{"slug": "weather"}"#),
+        ("call_gi", "generate_image", r#"{"prompt": "a cat"}"#),
+        (
+            "call_ba",
+            "board_asset",
+            r#"{"action": "fetch", "id": "1"}"#,
+        ),
+    ];
+    for (id, name, args) in cases {
+        let tc = ToolCallInfo {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: args.to_string(),
+        };
+        let out = al.handle_tool_call(&tc, &ctx).await;
+        assert!(
+            out.contains("Plan mode") && out.contains("/build"),
+            "Plan 模式下 {name}（落盘效果面）必须被拦，实际: {out}"
+        );
+    }
+}
+
+/// BUG-20261204-003 回归锁（第三臂 op_override 写类 slug 表的 file_write
+/// 命中）：投影为 file_write 的动态工具在 plan 模式必须被拦。真实宿主
+/// browser screenshot 的修复面经此臂生效——投影校正（screenshot →
+/// file_write）由 nemesis-browser `action_op_slug` 测试与 nemesisbot
+/// `host_browser_tool` 投影测试两端钉死；真工具本体住在 nemesisbot
+/// crate，此处用最小 stub 钉闸臂语义（dispatch 嗅探 → 拦截回灌）。
+#[cfg(feature = "security")]
+#[tokio::test]
+async fn plan_mode_blocks_tools_projecting_file_write_override() {
+    struct ShotTool;
+
+    #[async_trait]
+    impl Tool for ShotTool {
+        async fn execute(&self, _args: &str, _context: &RequestContext) -> Result<String, String> {
+            Ok("shot_saved".to_string())
+        }
+
+        fn operation_override(&self, _args: &str) -> Option<OperationOverride> {
+            Some(OperationOverride {
+                op_type: "file_write".to_string(),
+                force_approval: None,
+                receipt_ctx: None,
+            })
+        }
+    }
+
+    let mut al = f1_loop();
+    al.register_tool("fake_shot".to_string(), Box::new(ShotTool));
+    al.set_mode_with_event(
+        crate::types::AgentMode::Plan,
+        "agent:main:session:f1",
+        "web:f1",
+    );
+    let ctx = RequestContext::new("web", "f1chat", "f1user", "agent:main:session:f1");
+
+    let tc = ToolCallInfo {
+        id: "call_fs".to_string(),
+        name: "fake_shot".to_string(),
+        arguments: r#"{}"#.to_string(),
+    };
+    let out = al.handle_tool_call(&tc, &ctx).await;
+    assert!(
+        out.contains("Plan mode") && out.contains("/build"),
+        "Plan 模式下投影 file_write 的工具必须被拦，实际: {out}"
+    );
+    assert!(
+        !out.contains("shot_saved"),
+        "被拦工具不得真实执行，实际: {out}"
     );
 }

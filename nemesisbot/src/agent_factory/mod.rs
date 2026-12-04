@@ -413,6 +413,19 @@ impl SharedResources {
     }
 }
 
+/// loop 级安全主闸裁决（off 档批 2026-12-02）：读 `<home>/config.json`
+/// raw → [`nemesis_config::resolve_security_enabled_raw`]。**loop 构造期**
+/// 消费——off 期间（重）建的任何 loop（主/集群 worker/项目）都不挂安全
+/// 管线（Agent 重启生效语义）。`set_security_plugin` 三个装配点共用本
+/// helper，禁再散写解析表达式；进程级装配（`build_security_plugin`）
+/// 另有内聚解析，同一 resolver 同一结论。
+#[cfg(feature = "security")]
+pub(crate) fn loop_security_enabled(shared: &SharedResources) -> bool {
+    nemesis_config::resolve_security_enabled_raw(
+        crate::security_setup::read_home_config_raw(&shared.home).as_ref(),
+    )
+}
+
 /// ASM-08（横扫存量加固，用户裁决 =fail）：gateway 级装配完成点
 /// 的机械自检——关键件未接线即装配失败。
 ///
@@ -447,7 +460,12 @@ fn assert_gateway_critical_wiring(
         }
     }
     #[cfg(feature = "security")]
-    if shared.security_plugin.is_some() && !status.get("security_plugin").copied().unwrap_or(false)
+    if shared.security_plugin.is_some()
+        // off 档（2026-12-02 安全档位批）：loop 构造期裁决 off = 合法不挂
+        // （Agent 重启生效语义）——豁免本断言；非 off 档 shared 有而 loop
+        // 没接仍是装配漏项。
+        && loop_security_enabled(shared)
+        && !status.get("security_plugin").copied().unwrap_or(false)
     {
         missing.push("security_plugin");
     }

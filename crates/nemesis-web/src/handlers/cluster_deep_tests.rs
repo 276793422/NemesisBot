@@ -671,7 +671,7 @@ async fn nodes_refresh_timeout_clamped_to_one_sec() {
 
     let client = Arc::new(RpcClient::with_resolver(Arc::new(OfflineResolver)));
     // 预热：60 次快速失败调用 → 窗口时间戳累积到上限（release 只还 token，
-    // 不清窗口时间戳）。窗口容量 随 RpcClient 限流放宽从 30 提到
+    // 不清窗口时间戳）。窗口容量随 RpcClient 限流放宽从 30 提到
     // 60（30 req/10s = 3 req/s 会卡传输类连发），预热次数必须 ≥ 窗口容量，
     // 否则 refresh 的 acquire 直接放行、内层毫秒级 fast-fail，外层 1s
     // Timeout 永远输（实测回归：错误消息变 "peer is offline"）。

@@ -18,24 +18,18 @@ const disk = fs
   .filter((l) => l.trim())
   .map((l) => JSON.parse(l));
 
-const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?token=${TOKEN}`);
+// S26 首帧认证：URL 恒净，auth_ok 后才发业务请求
+const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws`);
 let reqId = 0;
 let fail = 0;
+let authed = false;
 const check = (name, ok, detail) => {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ' — ' + detail : ''}`);
   if (!ok) fail++;
 };
 
 ws.on('open', () => {
-  const id = `rq_int_${++reqId}`;
-  ws.send(
-    JSON.stringify({
-      type: 'message',
-      module: 'chat',
-      cmd: 'history_request',
-      data: { request_id: id, limit: 100, session_id: SID }, // 与前端同形态：必须带 session_id
-    })
-  );
+  ws.send(JSON.stringify(TOKEN ? { type: 'auth', token: TOKEN } : { type: 'auth' }));
 });
 
 let done = false;
@@ -43,6 +37,24 @@ ws.on('message', (buf) => {
   if (done) return;
   let j;
   try { j = JSON.parse(buf.toString()); } catch { return; }
+  if (!authed) {
+    if (j.type === 'auth_err') {
+      console.log('FAIL  ws auth rejected');
+      process.exit(1);
+    }
+    if (j.type !== 'auth_ok') return;
+    authed = true;
+    const id = `rq_int_${++reqId}`;
+    ws.send(
+      JSON.stringify({
+        type: 'message',
+        module: 'chat',
+        cmd: 'history_request',
+        data: { request_id: id, limit: 100, session_id: SID }, // 与前端同形态：必须带 session_id
+      })
+    );
+    return;
+  }
   if (!(j.type === 'message' && j.cmd === 'history' && j.data?.request_id === `rq_int_1`)) return;
   done = true;
   const d = j.data;

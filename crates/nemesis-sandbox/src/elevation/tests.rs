@@ -3,7 +3,7 @@
 //! `relaunch_elevated` 的**成功臂**结构性不可测：真实调用会弹 UAC 对话框
 //! （红线，见 SandboxPaths 红线清单），且 fire-and-forget 无法在测试里观测
 //! 副作用。**失败臂**可用「不存在的 exe」确定性触发（SE_ERR_FNF，不弹
-//! UAC）， 批次（2026-08-27）已测（见文件末尾）。`is_elevated` 走
+//! UAC），批次（2026-08-27）已测（见文件末尾）。`is_elevated` 走
 //! `GetTokenInformation(TokenElevation)` 只读直查（不再依赖 net.exe PATH 与
 //! LanmanServer 服务状态），测试钉「net session 成功 ⇒ 必须判定提权」的单向
 //! 蕴含——反向不蕴含（服务停转/net.exe 缺失时提权进程也会失败，正是弃用

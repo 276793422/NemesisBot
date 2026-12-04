@@ -7757,6 +7757,104 @@ async fn test_bug_20261201_151_watchdog_cancels_subworkflow_child() {
     );
 }
 
+/// BUG-20261204-008（回归锁）：调度器 fail-fast 失败路径必须级联取消
+/// sub_workflow 子执行——同层兄弟节点最终失败 → schedule 内部烧父 token
+/// → sub_workflow 节点任务的 biased select 取消臂丢 executor future →
+/// 子执行的 run future 无人收口（Running 永滞/账本不收/终态事件不发/
+/// 非终态 checkpoint 复活）。BUG-20261201-151 只补了 cancel_execution/
+/// 看门狗/close 三入口，run_async 与 resume_execution_node 的 Err 收口臂
+/// 漏了同款级联。修复后 Err 臂补 cancel_subworkflow_children（resume
+/// 走同一 schedule 机制，经 run_async 臂测试覆盖级联本体）。
+#[tokio::test]
+async fn test_bug_20261204_008_failfast_cascades_subworkflow_child() {
+    let engine = WorkflowEngine::new_arc();
+
+    // 子工作流：慢节点挂死在飞（同看门狗测试夹具）。
+    let mut slow = make_node("slow", "delay", vec![]);
+    slow.config
+        .insert("seconds".to_string(), serde_json::json!(10_000u64));
+    engine
+        .register_workflow(make_workflow("w008_child_wf", vec![slow]))
+        .unwrap();
+
+    // 父工作流：同层两节点——sub_workflow（在飞子执行）+ 必败 script
+    // （空 script 走入口守卫立即 Failed、零进程 spawn；retry_count=5 的
+    // backoff 阶梯把最终失败拖到 ~7.5s，保证子执行先 Running）。
+    let mut sub = make_node("call_child", "sub_workflow", vec![]);
+    sub.config = HashMap::from([
+        ("workflow".to_string(), serde_json::json!("w008_child_wf")),
+        ("input".to_string(), serde_json::json!({})),
+    ]);
+    let mut failing = make_node("boom", "script", vec![]);
+    failing
+        .config
+        .insert("script".to_string(), serde_json::json!(""));
+    failing.retry_count = 5;
+    engine
+        .register_workflow(make_workflow("w008_parent_wf", vec![sub, failing]))
+        .unwrap();
+
+    let engine_bg = engine.clone();
+    tokio::spawn(async move {
+        let _ = engine_bg.run("w008_parent_wf", HashMap::new(), None).await;
+    });
+
+    // 等子执行出现并 Running（远快于必败节点的 ~7.5s 重试耗尽）。
+    let mut child_id = None;
+    for _ in 0..250 {
+        let execs = engine.list_executions(Some("w008_child_wf")).await;
+        if let Some(c) = execs.first()
+            && c.state == ExecutionState::Running
+        {
+            child_id = Some(c.id.clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let child_id = child_id.expect("子执行必须在 fail-fast 触发前进入 Running");
+
+    // 等父执行落终态（fail-fast 归属 Failed）。
+    let mut parent_state = None;
+    for _ in 0..600 {
+        let execs = engine.list_executions(Some("w008_parent_wf")).await;
+        if let Some(p) = execs.first() {
+            match p.state {
+                ExecutionState::Failed | ExecutionState::Cancelled | ExecutionState::Completed => {
+                    parent_state = Some(p.state);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        parent_state,
+        Some(ExecutionState::Failed),
+        "fail-fast 归属语义不变：父执行落 Failed"
+    );
+
+    // 核心：子执行不得永滞 Running——Err 臂级联已翻 Cancelled。
+    let child = engine
+        .get_execution(&child_id)
+        .await
+        .expect("子执行记录必须在场");
+    assert_eq!(
+        child.state,
+        ExecutionState::Cancelled,
+        "子执行必须被 fail-fast 级联取消，不得孤儿 Running（BUG-20261204-008）"
+    );
+
+    // 孤儿兜底回收残余 token（级联 cancel_execution 的 had_inflight 臂为
+    // 「真」run future 留 token，而子 run future 已随父 JoinSet 丢弃，只有
+    // 孤儿任务会摘它——摘除即证明补收口链路走到）。
+    tokio::time::sleep(std::time::Duration::from_millis(2600)).await;
+    assert!(
+        engine.cancel_tokens.get(&child_id).is_none(),
+        "子执行残余 token 必须被孤儿兜底回收"
+    );
+}
+
 /// BUG-20261201-152（回归锁）：restore 复活的 Running 执行撞 run_async 早退臂
 /// 必须同时翻盘上非终态 checkpoint 为终态——否则下次重启 Failed 执行复活成
 /// Running 僵尸（restore 只跳过 terminal||all_completed）。

@@ -49,6 +49,21 @@ pub fn register_default_tools() -> HashMap<String, Box<dyn Tool>> {
 // ===========================================================================
 // setup_cluster_rpc_channel -- RPC channel setup (mirrors Go's setupClusterRPCChannel)
 // ===========================================================================
+/// install_skill 工具的主配置 skills 安全策略快照
+/// （BUG-20261204-044）。语义对齐 `nemesis-config::SkillsConfig` 同名键；
+/// **不 derive Default**——`allow_unsigned` 的「默认 true 兼容存量」语义
+/// 与 derive(false) 相反（SkillsConfig Default 手工实现同款陷阱注记），
+/// 工具侧未接线（None）时用自己的显式默认。
+#[derive(Clone, Debug)]
+pub struct SkillsInstallPolicy {
+    /// 无签名技能是否放行（false = strict 拒绝）。
+    pub allow_unsigned: bool,
+    /// 版本龄下限（天；0 = 关）。
+    pub min_age_days: i64,
+    /// 版本龄策略："warn" | "block"。
+    pub min_age_policy: String,
+}
+
 /// Extended tool registration configuration.
 ///
 /// Mirrors Go's `registerSharedTools` parameters, bundling all the
@@ -158,6 +173,12 @@ pub struct SharedToolConfig {
     /// `install_skill` 工具的装前审批门槽（gateway 晚填
     /// `LateWebSkillsGate`；None = 无审批面直装——headless/测试装配）。
     pub skills_install_gate_slot: Option<SkillsInstallGateSlot>,
+    /// install_skill 工具的主配置 skills 安全策略快照
+    /// （BUG-20261204-044：`skills.allow_unsigned`/`min_age_days`/
+    /// `min_age_policy` 此前仅 CLI/WSAPI 安装入口消费，agent 工具面恒
+    /// 默认放行——严格档被旁路）。None = 不接线（测试装配）= 工具默认
+    /// （allow_unsigned=true、龄闸关，与接线前行为一致）。
+    pub skills_install_policy: Option<SkillsInstallPolicy>,
     /// SSRF 闸宿主（SecurityPlugin），web_fetch 重定向
     /// 循环逐跳复查用。None = 闸不生效（跳数上限仍生效）。执行体子进程按
     /// 设计不注入（哑执行——判断在 gateway，且 web_fetch 不在 MOVE_TOOLS，
@@ -196,7 +217,7 @@ pub struct SharedToolConfig {
     /// 后台进程注册表（gateway 级单例，跨 agent 重启
     /// 存活；Drop 时给残余任务发 kill 旗标）。Some 时注册
     /// background_start / background_output / background_kill /
-    /// background_steer 四动词（steer 为 扩展）。
+    /// background_steer 四动词（steer 为扩展）。
     /// None = 不注册（exec_worker 子进程——per-call 生命周期里起后台任务
     /// 必然孤儿，见 remote_executor_tool.rs 的 exec_async 注记；以及
     /// register_default_tools 基线/测试形态）。
@@ -306,6 +327,13 @@ impl std::fmt::Debug for SharedToolConfig {
                     .as_ref()
                     .map(|_| "SkillsInstallGateSlot"),
             )
+            .field(
+                "skills_install_policy",
+                &self
+                    .skills_install_policy
+                    .as_ref()
+                    .map(|_| "SkillsInstallPolicy"),
+            )
             .field("todo", &self.todo)
             .field(
                 "question_broker",
@@ -409,7 +437,12 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
         );
         tools.insert(
             "list_dir".to_string(),
-            Box::new(ListDirectoryTool::with_boundary(boundary.clone())),
+            Box::new(
+                ListDirectoryTool::with_boundary(boundary.clone())
+                    // 知识库合并视图（2026-12-04 A）：镜像条目并入 list
+                    // 输出，写恒镜像后的 list 验证链自洽。
+                    .with_knowledge(config.knowledge.clone()),
+            ),
         );
         tools.insert(
             "delete_file".to_string(),
@@ -431,7 +464,8 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
         );
     } else if config.knowledge.is_some() {
         // 无边界但注入了 knowledge 的形态（当前装配点不产生，防御完整）：
-        // 四工具仍以无界 default() 形态接线重定向（绝对路径改写不依赖边界）。
+        // 文件工具仍以无界 default() 形态接线重定向（绝对路径改写不依赖
+        // 边界）；list_dir 同批（2026-12-04 合并视图同源）。
         let k = config.knowledge.clone();
         tools.insert(
             "write_file".to_string(),
@@ -447,7 +481,11 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
         );
         tools.insert(
             "read_file".to_string(),
-            Box::new(ReadFileTool::default().with_knowledge(k)),
+            Box::new(ReadFileTool::default().with_knowledge(k.clone())),
+        );
+        tools.insert(
+            "list_dir".to_string(),
+            Box::new(ListDirectoryTool::default().with_knowledge(k)),
         );
     }
 
@@ -635,14 +673,17 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
             Box::new(FindSkillsTool::new(registry.clone())),
         );
         if let Some(ref workspace) = config.workspace {
-            tools.insert(
-                "install_skill".to_string(),
-                Box::new(InstallSkillTool::new(
-                    registry.clone(),
-                    workspace.clone(),
-                    config.skills_install_gate_slot.clone(),
-                )),
+            let mut install = InstallSkillTool::new(
+                registry.clone(),
+                workspace.clone(),
+                config.skills_install_gate_slot.clone(),
             );
+            // BUG-20261204-044：主配置 skills 安全策略接入工具面（严格档
+            // allow_unsigned=false / 版本龄闸此前被 LLM 工具面旁路）。
+            if let Some(ref policy) = config.skills_install_policy {
+                install = install.with_policy(policy.clone());
+            }
+            tools.insert("install_skill".to_string(), Box::new(install));
         }
     }
 
@@ -1006,7 +1047,7 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
                 }
             };
             // rename 落盘闸宿主——与 web_fetch 的 ssrf 注入同构
-            // （SharedToolConfig.security 是 起的统一注入点）。
+            // （SharedToolConfig.security 是起的统一注入点）。
             // cfg 双形态：security feature 下字段是 Option<Arc<SecurityPlugin>>
             // （clone 增引用计数）；no-security 编译降级 Option<>（Copy 直接
             // 移动，clone 会吃 clone_on_copy）。此前注释「workspace 门禁不触发」
@@ -1171,6 +1212,7 @@ pub fn register_extended_tools(
         approval_manager: None,
         skills_manage_approval: false,
         skills_install_gate_slot: None,
+        skills_install_policy: None,
         security: None,
         workspace_boundary: None,
         sleep_budget: None,

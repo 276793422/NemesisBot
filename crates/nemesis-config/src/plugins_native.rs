@@ -100,7 +100,7 @@ const LEGACY_FILE_NAME: &str = "plugins_native.json";
 /// **调用方必须已持 `config_write_lock`**（读路径
 /// `load_enabled` 的迁移调用曾零锁——rename 会把并发 `set_enabled` 刚落盘
 /// 的开关文件整个替换成旧内容（Windows/Unix rename 皆覆盖已存在目标），
-/// 用户切换静默回退；同族先例 在 plugin_wasm
+/// 用户切换静默回退；同族先例在 plugin_wasm
 /// load_switches 修过同构位点）。写侧（`set_enabled`）自带罩锁；重复调用
 /// 靠「新版在场即短路」幂等。
 fn migrate_legacy_file(path: &Path) {

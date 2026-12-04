@@ -859,23 +859,23 @@ mod loop_e2e {
     }
 
     // -----------------------------------------------------------------------
-    // 收口回归（真机 发现的 work-queue 路径断链）：
+    // 收口回归（真机发现的 work-queue 路径断链）：
     // send_task_callback 必须走 send_callback_or_persist 统一定义 ——
     // 回调失败（无客户端/网络断）→ persister.set_result 落盘真实结果；
     // 回调成功 → persister.delete 清理 set_running 占位。此前 work-queue
     // 路径直连裸 send_callback，两件事都不做 → A 端恢复轮询永远拿到
-    // running 占位， 恢复链在生产路径下失效。
+    // running 占位，恢复链在生产路径下失效。
     // -----------------------------------------------------------------------
 
     use nemesis_cluster::rpc::peer_chat_handler::TaskResultPersister;
 
     // =========================================================================
-    // 收口回归（真机 发现的 work-queue 路径断链）：
+    // 收口回归（真机发现的 work-queue 路径断链）：
     // send_task_callback 必须走 send_callback_or_persist 统一定义 ——
     // 回调失败（无客户端/网络断）→ persister.set_result 落盘真实结果；
     // 回调成功 → persister.delete 清理 set_running 占位。
     // 此前 work-queue 路径直连裸 send_callback，两件事都不做 → A 端恢复
-    // 轮询永远拿到 running 占位， 恢复链在生产路径下失效。
+    // 轮询永远拿到 running 占位，恢复链在生产路径下失效。
     // =========================================================================
 
     /// 录制型 persister：记下每个调用，供断言。
@@ -2353,7 +2353,7 @@ fn test_resolve_fail_class_without_denial_unchanged() {
 }
 
 // ---------------------------------------------------------------------------
-// （集群无人值守硬化）： 重派入口拒接判定（session_budget_rejection）
+// （集群无人值守硬化）：重派入口拒接判定（session_budget_rejection）
 // ---------------------------------------------------------------------------
 
 /// 预算写入 config.json（session_token_budget 键；与 loop 侧 fresh-read
@@ -2900,7 +2900,7 @@ mod wave_d {
         assert_eq!(calls[0].3, "cancelled");
     }
 
-    // -- 升级硬停 / 空交付（/P2A 终态改判） --------------------------------
+    // -- 升级硬停 / 空交付（P2A 终态改判） --------------------------------
 
     /// 新任务 Done 终止但文本带 ESCALATION_MARKER → error 回调（交付=完整
     /// 停止告知文本），A 端据此转人工。
@@ -3555,7 +3555,7 @@ fn expected_default_fence() -> Vec<String> {
         "edit_file",
         "board_issue",
         "board_discuss",
-        // sleep（有界等待：定稿单评审轮询） 入围栏；与
+        // sleep（有界等待：定稿单评审轮询）入围栏；与
         // nemesis-prompts professions/tests.rs 的 common 白名单同步。
         "sleep",
     ]
@@ -3992,7 +3992,7 @@ fn discussion_fence_switch_off_disables() {
     );
 }
 
-// claim 竞速重试判定（实证的 竞态）：master 派发行未落库时回
+// claim 竞速重试判定（实证的竞态）：master 派发行未落库时回
 // UNAVAILABLE —— worker 据此退避重报；VALIDATION/成功/空 result 都不重试。
 #[test]
 fn started_reply_retryable_only_for_unavailable() {
@@ -4111,7 +4111,15 @@ fn test_resolve_delivery_path_relative_joins_path_base() {
     std::fs::create_dir_all(&exec_dir).unwrap();
     let resolved = super::resolve_delivery_path("out/report.txt", Some(&exec_dir), ws.path())
         .expect("exec 副本内相对路径应在围栏内");
-    assert_eq!(resolved, exec_dir.join("out/report.txt"));
+    // BUG-20261204-038 契约：restrict 返回已解析形态（canonicalize 真实
+    // 拼写）——Windows 下 8.3 短名（LOCALA~1）会被展开为长名，两侧都按
+    // canonicalize 比对（对齐 fs_boundary_return_tests 断言范式）。
+    assert_eq!(
+        resolved,
+        nemesis_path::canonicalize_for_compare(&exec_dir)
+            .join("out")
+            .join("report.txt")
+    );
 }
 
 #[test]
@@ -4119,7 +4127,14 @@ fn test_resolve_delivery_path_relative_without_path_base_falls_back_to_ws_root()
     let ws = tempfile::tempdir().unwrap();
     let resolved = super::resolve_delivery_path("docs/notes.md", None, ws.path())
         .expect("无 path_base 的相对路径应回落 workspace root（与文件工具同源）");
-    assert_eq!(resolved, ws.path().join("docs/notes.md"));
+    // BUG-20261204-038 契约：restrict 返回 canonicalize 真实拼写（两侧
+    // canonicalize 比对，Windows 8.3 短名展开不失配）。
+    assert_eq!(
+        resolved,
+        nemesis_path::canonicalize_for_compare(ws.path())
+            .join("docs")
+            .join("notes.md")
+    );
 }
 
 #[test]
@@ -4128,7 +4143,9 @@ fn test_resolve_delivery_path_absolute_inside_workspace_allowed() {
     let target = ws.path().join("data").join("artifact.bin");
     let resolved = super::resolve_delivery_path(target.to_string_lossy().as_ref(), None, ws.path())
         .expect("工作区内绝对路径应放行（worker 文件工具同权限）");
-    assert_eq!(resolved, target);
+    // BUG-20261204-038 契约：restrict 返回 canonicalize 真实拼写（入参
+    // 原样含 8.3 短名时被展开为长名，两侧 canonicalize 比对）。
+    assert_eq!(resolved, nemesis_path::canonicalize_for_compare(&target));
 }
 
 #[test]
@@ -4163,7 +4180,15 @@ fn test_resolve_delivery_path_traversal_within_workspace_allowed() {
     let exec_dir = ws.path().join("cluster").join("exec").join("task-1");
     let resolved = super::resolve_delivery_path("../shared.txt", Some(&exec_dir), ws.path())
         .expect("围栏内 `..` 穿越应放行（与 worker 文件工具同权限）");
-    // 放行返回 join 后原形态（`..` 保留在路径里，围栏裁决用 canonicalize
-    // 归一比对；后续 IO 按原形态读等价命中）。
-    assert_eq!(resolved, exec_dir.join("../shared.txt"));
+    // BUG-20261204-038 契约：restrict 围栏放行返回**已解析形态**（校验过
+    // 的就是 IO 打开的）——`..` 出栈为真实落点，不再保留 join 原形态。
+    // exec_dir 不存在 → 走「最长存在祖先（ws root）+ 归一词法尾巴」臂。
+    assert_eq!(
+        resolved,
+        nemesis_path::canonicalize_for_compare(ws.path())
+            .join("cluster")
+            .join("exec")
+            .join("shared.txt"),
+        "restrict 返回必须是已解析形态（.. 出栈），不是原始 join"
+    );
 }

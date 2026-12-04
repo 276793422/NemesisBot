@@ -9,7 +9,7 @@ use std::sync::Arc;
 /// 免打扰运行时态槽（Part 2，editor.rs 同款依赖方向：
 /// `ApprovalAutoApproveState` 本体在 nemesis-security，gateway 装配处
 /// `install_auto_approve` 注入，本 handler `approvals.status` 读 +
-/// `config.save` 热翻——统一定义 Arc；config.json 是持久真相源）。
+/// `config.save` 热翻——统一定义 Arc；config.security.json 是持久真相源）。
 static APPROVAL_AUTO: std::sync::RwLock<
     Option<Arc<nemesis_security::approval_auto::ApprovalAutoApproveState>>,
 > = std::sync::RwLock::new(None);
@@ -175,6 +175,10 @@ impl ModuleHandler for SecurityHandler {
             // 逐条开关 + 自定义追加；exec 热读即刻生效）。
             "exec_deny_list",
             "exec_deny_set",
+            // 安全档位（2026-12-02 off 档批）：档位读取/切档（raw 单键补丁
+            // + 主闸恒关语义，与 loop 构造期 resolver 同源）。
+            "level.get",
+            "level.set",
         ]
     }
 
@@ -353,6 +357,11 @@ impl ModuleHandler for SecurityHandler {
                     parse_list("extra"),
                 )?))
             }
+            "level.get" => self.level_get(require_home(ctx)?),
+            "level.set" => {
+                let data = data.ok_or("missing data")?;
+                Ok(Some(self.level_set(ctx, &data)?))
+            }
             _ => Err(format!("unknown command: security.{}", cmd)),
         }
     }
@@ -366,8 +375,8 @@ fn security_config_path(workspace: &str) -> PathBuf {
 /// config.security.json RMW 事务唯一入口——写串行锁在函数内取得，罩
 /// 「load → 闭包改 → 落盘」全程；闭包返回 Err 不落盘（abort 语义）。
 /// 纪律：闭包内不得再调任何 update_* / [`nemesis_config::config_write_lock`]
-/// （Mutex 非重入，嵌套即死锁）。（同类横扫七期补网，。）
-/// 起可见（2026-11-23 ABCD 批 A）：vault handler `credential_set` 复用
+/// （Mutex 非重入，嵌套即死锁）。（同类横扫七期补网。）
+/// 可见（2026-11-23 ABCD 批 A）：vault handler `credential_set` 复用
 /// 同一事务入口（单一真相源，不另开写路径）。
 pub(crate) fn update_security_config<T>(
     workspace: &str,
@@ -528,6 +537,110 @@ impl SecurityHandler {
                 "detail": s.detail,
             }),
             None => serde_json::json!({ "injected": false }),
+        }
+    }
+
+    /// 安全档位读取（off 档批 2026-12-02）：raw config.json 直读——typed
+    /// 缺省无法区分「键缺席」与「显式」，而 loop 构造期 resolver 消费的
+    /// 正是 raw 形态，展示面必须同源（同一函数、同一 IO 形态），否则
+    /// 页面档位与真实生效档位会分叉。`resolve_security_level_checked`
+    /// 带非法值注记（装配面 WARN 的展示投影）。
+    fn level_get(&self, home: &str) -> Result<Option<serde_json::Value>, String> {
+        let raw = crate::handlers::config::read_raw_config(home)?;
+        let (level, invalid_note) = nemesis_config::resolve_security_level_checked(Some(&raw));
+        Ok(Some(serde_json::json!({
+            "level": level.as_str(),
+            "invalid_note": invalid_note,
+            "effective_enabled": nemesis_config::resolve_security_enabled_raw(Some(&raw)),
+            "restrict_to_workspace": nemesis_config::resolve_restrict_to_workspace_raw(Some(&raw)),
+            // 生效语义诚实化：主通道是 loop 构造期裁决——切档必须重启主
+            // Agent（level.set apply=true 已代做）；层开关等仍需 gateway
+            // 重启（残留尾巴既有语义，不因本批改变）。
+            "apply_semantics": "agent-restart",
+        })))
+    }
+
+    /// 档位切换：raw patch 单键（`update_raw_config`——不走 typed 整档落
+    /// 盘，未建模键零丢失风险；写串行锁在事务内取）→ 缺省 `apply=true`
+    /// 落盘后 stop/start 重启主 Agent（persona 换人格同款装配点——loop
+    /// 构造期重读 config，新档位即刻生效）。
+    fn level_set(
+        &self,
+        ctx: &RequestContext,
+        data: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let home = crate::handlers::require_home(ctx)?;
+        let level_str = data
+            .get("level")
+            .and_then(|v| v.as_str())
+            .ok_or("missing level")?;
+        let level = nemesis_config::SecurityLevel::parse(level_str).ok_or_else(|| {
+            format!(
+                "invalid security level '{level_str}': expected one of basic|standard|strict|off"
+            )
+        })?;
+        let apply = data.get("apply").and_then(|v| v.as_bool()).unwrap_or(true);
+        // 只动 `security.level` 一个键——显式 `security.enabled` 原样保留
+        // （off 档豁免该键=不参与裁决；切回非 off 档时显式键恢复语义，
+        // 无需清理），其余键零触碰。
+        crate::handlers::config::update_raw_config(home, |cfg| {
+            let doc = cfg
+                .as_object_mut()
+                .ok_or("config.json is not a JSON object")?;
+            let entry = doc
+                .entry("security")
+                .or_insert_with(|| serde_json::json!({}));
+            if !entry.is_object() {
+                // typed `Option<SecurityFlagConfig>` 序列化 None →
+                // `security: null`（出厂/从未配置过的部署经 typed 落盘即此
+                // 形态）：null 重置为空对象再落 level；其余杂形 loud 拒绝。
+                if entry.is_null() {
+                    *entry = serde_json::json!({});
+                } else {
+                    return Err("config.security is not a JSON object".into());
+                }
+            }
+            let sec = entry.as_object_mut().expect("checked is_object above");
+            sec.insert("level".into(), serde_json::json!(level.as_str()));
+            Ok(())
+        })?;
+        tracing::info!(
+            "[Security] security.level set to '{}' via dashboard (apply={})",
+            level.as_str(),
+            apply
+        );
+        if !apply {
+            return Ok(serde_json::json!({
+                "level": level.as_str(),
+                "saved": true,
+                "applied": false,
+                "note": "config saved; restart the agent (or gateway) to take effect",
+            }));
+        }
+        match ctx.state.agent_service.as_ref() {
+            Some(svc) => {
+                svc.stop().map_err(|e| format!("agent stop failed: {e}"))?;
+                tracing::info!("[Security] agent stopped for security level switch");
+                svc.start()
+                    .map_err(|e| format!("agent start failed: {e}"))?;
+                tracing::info!(
+                    "[Security] agent restarted; security.level='{}' now effective",
+                    level.as_str()
+                );
+                Ok(serde_json::json!({
+                    "level": level.as_str(),
+                    "saved": true,
+                    "applied": true,
+                }))
+            }
+            // agent 服务未接（headless/降级装配）：配置已落盘为准，重启
+            // 半边诚实缺席——不谎报 applied:true。
+            None => Ok(serde_json::json!({
+                "level": level.as_str(),
+                "saved": true,
+                "applied": false,
+                "note": "config saved; agent service not connected (apply skipped)",
+            })),
         }
     }
 
@@ -1581,3 +1694,9 @@ mod exec_deny_tests;
 // 目录诚实降级）。
 #[cfg(test)]
 mod guardian_stats_tests;
+
+// 安全档位面（2026-12-02 off 档批）：level.get 投影同源契约 +
+// level.set raw 单键补丁（typed save 不顶掉回归锁——显式 enabled 物化
+// 后 off 语义仍成立）+ apply 语义（agent 服务缺席诚实降级）。
+#[cfg(test)]
+mod level_tests;

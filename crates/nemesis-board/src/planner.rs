@@ -61,7 +61,7 @@ pub struct PlannedSubIssue {
     /// [`parse_plan`]。
     #[serde(default)]
     pub required_backend: String,
-    /// 环境能力硬条件（16）：执行所需节点能力词（小写
+    /// 环境能力硬条件：执行所需节点能力词（小写
     /// 短词，与节点宣告的 capabilities 同词表）。匹配是**全量硬闸**——每项
     /// 都必须命中，且不参与松弛（环境缺口松弛不出来）；空 = 无能力需求。
     /// 词表纪律（只能写集群画像 caps 里出现过的词）在提示词侧约束；本侧只
@@ -453,7 +453,7 @@ pub(crate) fn detect_cycle(plan: &[PlannedSubIssue]) -> Result<(), PlanParseErro
 }
 
 /// 拆解用户提示词（user 段）：父任务上下文 + 可选团队经验注入槽
-/// （.5 集体记忆接线点；空切片 = 不渲染该段）。
+/// （集体记忆接线点；空切片 = 不渲染该段）。
 pub fn build_planner_user_prompt(
     title: &str,
     description: &str,

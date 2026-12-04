@@ -132,7 +132,7 @@ cluster = ["dep:nemesis-cluster", "dep:zip"]
 forge = ["dep:nemesis-forge"]
 memory = ["dep:nemesis-memory"]
 workflow = ["dep:nemesis-workflow"]
-security = ["dep:nemesis-security", "nemesis-security/security"]
+security = ["dep:nemesis-security", "nemesis-security/security", "dep:zip"]
 # scanner：病毒扫描管理面（WSAPI scanner.* + Dashboard ScannerView 后端）。
 # implies security（第 7 层在 pipeline 内），并穿透 nemesis-security/scanner。
 scanner = ["security", "nemesis-security/scanner"]
@@ -195,6 +195,10 @@ ziwei = ["dep:nemesis-ziwei"]
 # 单元浏览器面板后端；由 nemesisbot 的 browser feature 穿透，依赖
 # nemesis-browser）。关 = handler 整体退出注册表面（unknown command）。
 browser = ["dep:nemesis-browser"]
+# 天工知识库引擎管理面（tiangong.* WSAPI + Dashboard 天工页后端；由
+# nemesisbot 的 tiangong feature 穿透）。真实闸 = handlers/tiangong.rs
+# 整模块 cfg 门控（B2 落地；引擎槽 gateway 装配注入）。
+tiangong = []
 
 [dev-dependencies]
 tempfile = "3"

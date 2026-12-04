@@ -24,7 +24,7 @@ use crate::fixtures::{V4Harness, now_secs};
 use crate::pe::append_certificate_table;
 use p256::ecdsa::SigningKey;
 
-// ===== 最小 PE 构造（端口自 pe/tests.rs build_pe，只留 需要的形态）=====
+// ===== 最小 PE 构造（端口自 pe/tests.rs build_pe，只留需要的形态）=====
 
 const P: usize = 0x40; // e_lfanew
 
@@ -172,7 +172,7 @@ fn sign_content_v4_pe_unaligned_length_pad_in_digest() {
 
 // ===== 最小 ELF64 LE 构造（端口自 envelope/tests.rs s34_min_elf，模块私有不可跨文件）=====
 
-/// PT_LOAD 全覆盖形态：codec L = 全文件长（overlay 域为空）， 用它覆盖
+/// PT_LOAD 全覆盖形态：codec L = 全文件长（overlay 域为空），用它覆盖
 /// [`sign_content_v4`] ELF 臂的 `compute_l` Some(L) 路径。
 fn min_elf64_le() -> Vec<u8> {
     let hdr: usize = 64;
@@ -428,7 +428,7 @@ fn expired_when_now_outside_validity() {
 
 #[test]
 fn legacy_v3_envelope_yields_no_signature() {
-    // v3 NMBSIG footer 字节内联（v3 签名器 sign_content 已随 删除）——
+    // v3 NMBSIG footer 字节内联（v3 签名器 sign_content 已随删除）——
     // v3 形态文件在 v4 管线 = 无主签名（goal 破坏性声明）。
     let mut legacy = b"v3 legacy envelope".to_vec();
     let mut footer = [0u8; 64];
@@ -458,7 +458,7 @@ fn legacy_v3_envelope_yields_no_signature() {
 // ---------------------------------------------------------------------------
 
 /// TBS 级变异积木：build_tbs → mutate → seal（签名在变异后盖，证书自洽）。
-/// 独立命名（agt_ 前缀）避免与 段夹具混淆。
+/// 独立命名（agt_ 前缀）避免与段夹具混淆。
 fn agt_mutated_cert(
     subject_vk: &p256::ecdsa::VerifyingKey,
     signer_sk: &p256::ecdsa::SigningKey,

@@ -33,7 +33,7 @@ impl SecretResolver for NoSecrets {
 
 fn fresh_manager() -> (tempfile::TempDir, Arc<PluginManager>) {
     common::ensure_host_dll();
-    let ws = tempfile::tempdir().expect("tempdir");
+    let ws = common::test_tempdir();
     // 测试形态 = 目录注入（生产 `new` 解析 exe 旁真实 plugins_wasm/，
     // 并行测试共享真实目录互相踩踏）。
     let mgr = Arc::new(
@@ -439,7 +439,7 @@ fn disk_manifest_rejects_traversal_slug_before_path_use() {
 #[tokio::test(flavor = "multi_thread")]
 async fn install_rejects_traversal_wasm_filename() {
     let (_ws, mgr) = fresh_manager();
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&src).expect("stage dir");
     let manifest = format!(
@@ -1081,7 +1081,7 @@ async fn runtime_master_gate_hot_toggle_blocks_tool_and_panel_entries() {
     // `<workspace_root.parent()>/config.json`（fresh_manager 形态的 parent
     // 是共享 Temp，不能在此形态下写 config.json——污染并行测试的缺省 true
     // 读面）。
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = common::test_tempdir();
     let ws = tmp.path().join("workspace");
     std::fs::create_dir_all(&ws).expect("mkdir workspace");
     let mgr = Arc::new(
@@ -1356,7 +1356,7 @@ fn read_lockfile_entry(mgr: &PluginManager, slug: &str) -> Option<LockfileEntry>
 #[tokio::test(flavor = "multi_thread")]
 async fn install_registers_bundled_connector() {
     let (ws, mgr) = fresh_manager();
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let body = connector_toml("demo-conn", "装配自动注册样例");
     let src = stage_declarative_with_connector(tmp.path(), "conn-plugin", Some(&body));
 
@@ -1394,7 +1394,7 @@ async fn install_conflicting_connector_not_overwritten() {
     std::fs::create_dir_all(&cdir).expect("mkdir");
     std::fs::write(cdir.join("connector.toml"), &user_body).expect("seed user connector");
 
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let bundled = connector_toml("demo-conn", "插件包版本");
     let src = stage_declarative_with_connector(tmp.path(), "conn-plugin", Some(&bundled));
 
@@ -1422,7 +1422,7 @@ async fn install_conflicting_connector_not_overwritten() {
 #[tokio::test(flavor = "multi_thread")]
 async fn install_same_content_connector_noop_reregisters() {
     let (ws, mgr) = fresh_manager();
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let body = connector_toml("demo-conn", "同内容重装");
     let src = stage_declarative_with_connector(tmp.path(), "conn-plugin", Some(&body));
 
@@ -1454,7 +1454,7 @@ async fn install_same_content_connector_noop_reregisters() {
 #[tokio::test(flavor = "multi_thread")]
 async fn install_rejects_broken_bundled_connector() {
     let (ws, mgr) = fresh_manager();
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     // 坏 connector.toml（id 大写出词表 + 无 op）→ ①.5 fail-closed 拒装。
     let src = stage_declarative_with_connector(
         tmp.path(),
@@ -1489,7 +1489,7 @@ async fn install_rejects_broken_bundled_connector() {
 #[tokio::test(flavor = "multi_thread")]
 async fn uninstall_keeps_registered_connector() {
     let (ws, mgr) = fresh_manager();
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let body = connector_toml("demo-conn", "卸载存活性样例");
     let src = stage_declarative_with_connector(tmp.path(), "conn-plugin", Some(&body));
 
@@ -1640,7 +1640,7 @@ async fn shipped_issue_import_install_e2e() {
     // 声明式形态（0.1.x 只 stage plugin.toml）已随 connector 复用退役——
     // 平台对纯声明式面板的接受度由 panel_declarative_register_and_invoke_
     // honest_error + stage_declarative_with_connector 夹具家族继续钉住。
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&src).expect("stage dir");
     std::fs::write(src.join("plugin.toml"), shipped_issue_import_manifest_raw())
@@ -1926,7 +1926,7 @@ async fn shipped_jira_gitlab_flow_install_e2e() {
     let (_ws, mgr) = fresh_manager();
     // shipped 原文 + 真载荷直接过漏斗（零改写 = drift 锁的装配半边；
     // 清单/哈希不同步在哈希对账步骤当场拒）。
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&src).expect("stage dir");
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2158,7 +2158,7 @@ async fn shipped_sc_bugfix_install_e2e() {
     let (_ws, mgr) = fresh_manager();
     // shipped 原文 + 真载荷直接过漏斗（零改写 = drift 锁的装配半边；
     // 清单/哈希不同步在哈希对账步骤当场拒）。
-    let tmp = tempfile::tempdir().expect("stage tmp");
+    let tmp = common::test_tempdir();
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&src).expect("stage dir");
     let manifest_path =
@@ -2482,7 +2482,7 @@ fn register_step_meta_gate_matrix() {
 // 本测试把容忍行为钉死，crate 升级若翻转此处先行红出来。
 #[test]
 fn bom_prefixed_manifest_parses_via_load_from_dir() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = common::test_tempdir();
     let manifest = format!(
         "\u{feff}wasm-sha256 = \"{}\"\napi-version = 1\nslug = \"bom-plugin\"\nkind = \"tool\"\n\
          name = \"Demo\"\nversion = \"0.1.0\"\ndescription = \"demo\"\nwasm = \"bom-plugin.wasm\"\n\
@@ -2501,7 +2501,7 @@ fn bom_prefixed_manifest_parses_via_load_from_dir() {
 #[cfg(windows)]
 #[test]
 fn legacy_payload_migration_copy_path_skips_file_symlinks() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = common::test_tempdir();
     let ws = tmp.path().join("workspace");
     let legacy = ws.join("plugins");
     let slug = legacy.join("demo");

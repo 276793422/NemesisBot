@@ -92,7 +92,7 @@ export function wsapi(page: Page, module: string, cmd: string, data: unknown = n
         __e2eWs?: Conn
         __e2eWsConnecting?: Promise<Conn>
       }
-      const token = encodeURIComponent(localStorage.getItem('nemesisbot_auth_token') ?? '')
+      const token = localStorage.getItem('nemesisbot_auth_token') ?? ''
 
       function rejectAll(conn: Conn, message: string): void {
         for (const [, p] of conn.pending) p.reject(new Error(message))
@@ -117,14 +117,29 @@ export function wsapi(page: Page, module: string, cmd: string, data: unknown = n
             w.__e2eWs = undefined
           }
           const connecting = (async () => {
-            const ws = new WebSocket(`ws://${location.host}/ws?token=${token}`)
+            // S26 首帧认证：URL 恒净，连接后先发 auth 帧，auth_ok 才算
+            // 连通（auth_err / 断开 / 超时均失败）。
+            const ws = new WebSocket(`ws://${location.host}/ws`)
             const conn: Conn = { ws, pending: new Map() }
             await new Promise<void>((resolve, reject) => {
               const timer = setTimeout(() => reject(new Error('wsapi 连接超时')), 20_000)
               ws.onopen = () => {
-                clearTimeout(timer)
-                w.__e2eWs = conn
-                resolve()
+                ws.send(JSON.stringify(token ? { type: 'auth', token } : { type: 'auth' }))
+              }
+              ws.onmessage = (ev) => {
+                try {
+                  const f = JSON.parse(ev.data as string)
+                  if (f.type === 'auth_ok') {
+                    clearTimeout(timer)
+                    w.__e2eWs = conn
+                    resolve()
+                  } else if (f.type === 'auth_err') {
+                    clearTimeout(timer)
+                    reject(new Error('wsapi 认证被拒'))
+                  }
+                } catch {
+                  /* 非 JSON 帧忽略 */
+                }
               }
               ws.onerror = () => {
                 clearTimeout(timer)
@@ -272,8 +287,9 @@ export function wsChatSend(page: Page, sessionId: string, content: string): Prom
   return page.evaluate(
     async ([sid, text]) => {
       const reqId = `e2e-chat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-      const token = encodeURIComponent(localStorage.getItem('nemesisbot_auth_token') ?? '')
-      const ws = new WebSocket(`ws://${location.host}/ws?token=${token}`)
+      // S26 首帧认证：URL 恒净，auth_ok 后才发业务帧
+      const token = localStorage.getItem('nemesisbot_auth_token') ?? ''
+      const ws = new WebSocket(`ws://${location.host}/ws`)
       return await new Promise<string>((resolve, reject) => {
         const timer = setTimeout(() => {
           try {
@@ -284,11 +300,20 @@ export function wsChatSend(page: Page, sessionId: string, content: string): Prom
           reject(new Error(`chat 种子消息回复超时（session=${sid}）`))
         }, 60_000)
         ws.onopen = () =>
-          ws.send(
-            JSON.stringify({ type: 'message', module: 'chat', cmd: 'send', reqId, data: { content: text, session_id: sid } }),
-          )
+          ws.send(JSON.stringify(token ? { type: 'auth', token } : { type: 'auth' }))
         ws.onmessage = (ev) => {
           const msg = JSON.parse(ev.data as string)
+          if (msg.type === 'auth_ok') {
+            ws.send(
+              JSON.stringify({ type: 'message', module: 'chat', cmd: 'send', reqId, data: { content: text, session_id: sid } }),
+            )
+            return
+          }
+          if (msg.type === 'auth_err') {
+            clearTimeout(timer)
+            reject(new Error('chat 种子消息认证被拒'))
+            return
+          }
           if (
             msg.type === 'message' &&
             msg.module === 'chat' &&

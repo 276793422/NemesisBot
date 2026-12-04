@@ -6,7 +6,7 @@ and records each assistant reply.
 Part of the model-eval Skill. See ../SKILL.md for the full process.
 
 Usage:
-    python run_battery.py --url "ws://127.0.0.1:49000/ws?token=TOKEN" \
+    python run_battery.py --url "ws://127.0.0.1:49000/ws" --token TOKEN \
         --start 0 --end 4 --out battery_mini.txt
 
 The gateway must already be running (this script does not start/stop it).
@@ -23,13 +23,28 @@ PROMPTS = json.load(open(os.path.join(HERE, "prompts.json"), encoding="utf-8"))
 SKIP_SUBSTRINGS = ("Memory threshold", "Optimizing conversation history", "Emergency compression")
 
 
-async def run(url, start, end, outfile):
+async def run(url, token, start, end, outfile):
     out = open(outfile, "a", encoding="utf-8")
+    # Legacy query-token form: strip it from the URL and use it as the token.
+    if "?token=" in url:
+        url, _, legacy = url.partition("?token=")
+        token = token or legacy
     # 无锚拒绝守卫配套（2026-12-04 legacy 大桶根修）：chat.send 必带
     # session_id——per-run 稳定 sid（12 题连跑同一会话，批量对话连续性
     # 与批间清 session 语义不变）。
     sid = "battery-%s-%s" % (os.getpid(), int(time.time() * 1000))
     async with websockets.connect(url, max_size=2**24) as ws:
+        # S26 first-frame auth: send the auth frame, wait for auth_ok before
+        # any business frame (the server counts non-auth frames as failures).
+        auth_frame = {"type": "auth"} if not token else {"type": "auth", "token": token}
+        await ws.send(json.dumps(auth_frame))
+        while True:
+            raw = await asyncio.wait_for(ws.recv(), timeout=15)
+            reply = json.loads(raw)
+            if reply.get("type") == "auth_ok":
+                break
+            if reply.get("type") == "auth_err":
+                sys.exit("authentication rejected: %s" % reply.get("message", ""))
         for tag, prompt in PROMPTS[start:end]:
             out.write("\n===== %s: %s =====\n" % (tag, prompt))
             out.flush()
@@ -64,12 +79,13 @@ async def run(url, start, end, outfile):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--url", required=True, help='ws://host:port/ws?token=TOKEN')
+    ap.add_argument("--url", required=True, help='ws://host:port/ws')
+    ap.add_argument("--token", default="", help="auth token (channels.web.auth_token)")
     ap.add_argument("--start", type=int, default=0)
     ap.add_argument("--end", type=int, default=len(PROMPTS))
     ap.add_argument("--out", default="battery_out.txt")
     a = ap.parse_args()
-    asyncio.run(run(a.url, a.start, a.end, a.out))
+    asyncio.run(run(a.url, a.token, a.start, a.end, a.out))
 
 
 if __name__ == "__main__":

@@ -519,7 +519,7 @@ fn validate(raw: ConnectorManifestRaw) -> Result<ValidatedConnector, String> {
     }
 
     // 治理补全：纯独占接管形态合法化——ops 为空但声明了
-    // exclusive_mcp 时不再要求 [[op]]（镜像 op 就是它的操作面， 语义下
+    // exclusive_mcp 时不再要求 [[op]]（镜像 op 就是它的操作面，语义下
     // 「整体接管一个 server、一个 op 都不写」是主场景；此前被迫写假 op）。
     // 既无 op 又无独占 = 连接器没有任何可调用面，仍拒绝。
     // 闸在归一化**之后**判——旧形态在归一化前看

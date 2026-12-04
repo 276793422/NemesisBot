@@ -20,7 +20,7 @@ fn dll_file_name_matches_platform() {
 fn candidate_paths_env_authority() {
     let _guard = crate::test_support::env_lock();
     crate::test_support::ensure_host_dll();
-    let marker = tempfile::tempdir().expect("tmp");
+    let marker = crate::test_support::test_tempdir();
     let fake = marker.path().join("shell.dll");
     std::fs::write(&fake, b"fake").expect("write");
     let saved = std::env::var("NEMESIS_WASM_HOST_DLL").ok();
@@ -103,7 +103,7 @@ fn open_at_missing_path_fails() {
 
 #[test]
 fn open_at_non_dll_file_fails() {
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     let fake = dir.path().join("fake.dll");
     std::fs::write(&fake, b"this is not a dynamic library").expect("write");
     let err = open_at(&fake).err().unwrap_or_else(|| panic!("not a dll"));
@@ -121,7 +121,7 @@ fn open_at_real_shell_and_engine_init_roundtrip() {
     let host = open_at(&real).expect("real shell loads");
     assert_eq!(unsafe { (host.abi_version)() }, abi::ABI_VERSION);
     // engine_init 幂等成功（缓存目录 = 测试临时目录）。
-    let cache = tempfile::tempdir().expect("cache dir");
+    let cache = crate::test_support::test_tempdir();
     host.engine_init(Some(cache.path())).expect("engine init");
     // 空串缓存根退化为无缓存路径（CString 替换分支）。
     host.engine_init(Some(std::path::Path::new("\0bad"))).ok();

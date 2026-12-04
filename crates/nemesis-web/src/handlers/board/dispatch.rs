@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// 急停发车护栏（F-， 真机实证）：estop 生效中一切看板
+/// 急停发车护栏（F-，真机实证）：estop 生效中一切看板
 /// 发车入口一律拒绝。与 `project.resume` 的「护栏三不变：estop 急停中
 /// 拒绝恢复发车」同族——手动发车（issue.dispatch / issue.plan /
 /// autopilot.run / project.create auto_start）都是发车面，此前唯独它们
@@ -262,7 +262,7 @@ pub(super) async fn manual_dispatch_with_intent_gate(
     Ok(Some(out))
 }
 
-// 派发经验注入的检索（.5）：本体在 core dispatch（③-c-1；web 编排体
+// 派发经验注入的检索：本体在 core dispatch（③-c-1；web 编排体
 // ③-c-2 随迁 core 后，web 侧不再有调用点——直接用 core 路径）。
 
 // /：基线下发（看板项目档案 goal 合并批）
@@ -687,7 +687,7 @@ pub fn sweep_parked_dispatches(
 }
 
 /// 周期兜底 ticker（F）专用入口：`notify_park=true`——首次停车落
-/// ⏸ 评论 + 父单 blocked 显形（与直派路径同语义； 去重保证重复 tick
+/// ⏸ 评论 + 父单 blocked 显形（与直派路径同语义；去重保证重复 tick
 /// 不刷屏），其余行为与 [`sweep_parked_dispatches`] 完全一致。
 #[cfg(feature = "cluster")]
 pub fn sweep_parked_dispatches_notify(
@@ -801,7 +801,7 @@ pub async fn rebalance_queued_to_worker(
         let Ok(issue) = store.get_issue(d.issue_id) else {
             continue;
         };
-        // 拓扑约束（/ 根）：file: 锚点单只能在派发端
+        // 拓扑约束（根）：file: 锚点单只能在派发端
         // workspace 实核，转派远端必被 dispatch_issue_core 拓扑闸拒绝——
         // 而本函数 cancel 先行、失败不可逆。跳过不偷（留在原队列，原节点
         // 空闲后自然出队），谓词统一定义 = has_file_anchor。
@@ -881,7 +881,7 @@ pub async fn rebalance_queued_to_worker(
             }
             Err(e) => {
                 tracing::warn!("[Board] D0b 重平衡重派 issue {} 失败：{e}", d.issue_id);
-                // 补偿（/ 根）：取消已落库且不可逆，
+                // 补偿（根）：取消已落库且不可逆，
                 // issue 此时无活跃派发——系统评论诚实留痕，把「无声死透」
                 // 变成「可见停车」。状态机 in_progress → todo 非法（不走
                 // 回退）；issue 保留 in_progress 可被 dispatch_issue_core

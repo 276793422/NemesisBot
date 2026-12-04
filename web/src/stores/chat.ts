@@ -547,7 +547,15 @@ export const useChatStore = defineStore('chat', () => {
       }
       const h = history[i]
       if (sameText(h, v)) {
-        rebuilt.unshift(num(h, i))
+        // W6（审计收尾）：服务端落盘的 work/deliverables 优先；若批次行未带
+        // work（如集群续行旧路径/历史旧行）而视图 live 行已渲染出过程卡，
+        // 保留视图侧 work/deliverables，避免历史副本替换把过程卡冲掉。
+        const merged = num(h, i)
+        if (!merged.work && v.work) merged.work = v.work
+        if (!merged.deliverables?.length && v.deliverables?.length) {
+          merged.deliverables = v.deliverables
+        }
+        rebuilt.unshift(merged)
         i--
         j--
         continue

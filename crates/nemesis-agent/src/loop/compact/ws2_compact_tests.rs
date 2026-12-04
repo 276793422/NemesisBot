@@ -385,7 +385,7 @@ fn p6_build_summary_instruction_fresh_vs_update() {
 }
 
 /// UPDATE 走线：existing 非空 → 尾部指令携带旧摘要 + 新增条数；schema 回复
-/// 被原样采信。 前缀形状不破：覆盖段消息仍是原样结构（指令是最后一条）。
+/// 被原样采信。前缀形状不破：覆盖段消息仍是原样结构（指令是最后一条）。
 #[tokio::test]
 async fn p6_iterative_update_carries_existing_summary() {
     let provider = CaptureProvider::new(&schema_reply());

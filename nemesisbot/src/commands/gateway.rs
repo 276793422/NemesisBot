@@ -36,7 +36,7 @@ use std::sync::Arc;
 // 仅 use/可见性调整：跨模块消费项 pub(crate) 化（结构体字面量构造的字段
 // 随之），仅测试消费的再导出挂 cfg(test)。
 //
-// Phase B run() 相位化（计划）： 起 Steps 1–9b 收敛为
+// Phase B run() 相位化（计划）：起 Steps 1–9b 收敛为
 // GatewayCtx::assemble（gateway/ctx.rs），下游相位按 PR 逐个提取为独立 fn
 // + 产物 struct；run() 终态为编排骨架（<600 行），Step 编号注释保留。
 // ---------------------------------------------------------------------------
@@ -138,14 +138,14 @@ pub(crate) mod r9_live_tests;
 /// 场景级真机 E2E（多会话并行清账批）：起真 gateway 子进程 +
 /// 可控延时 mock LLM，经持久 WS 连接逐条复现四联 BUG 的原始场景并断言修复
 /// 生效（跨会话并行 / 同会话排队不丢 / Reject 忙弹回留痕 / 绑定注册表全
-/// 生命周期）。同样 Windows 进程边界形态，与 组同门控。
+/// 生命周期）。同样 Windows 进程边界形态，与组同门控。
 #[cfg(all(test, windows))]
 mod scenario_tests;
 
 /// 插件 UI 面板 + flow 剧本全链真机 E2E（样板工程批）：
 /// 手搓 mock connector 服务 + CLI 装配漏斗 + ui.registry 锚点 + 六步剧本（双人工闸 +
 /// publish 诚实缺口）+ guest 血肉面，经 plugins.ui.invoke 全串透传宿主 flow
-/// 引擎逐段断言。零 LLM 链（模型指死端口），Windows 进程边界形态，与 组
+/// 引擎逐段断言。零 LLM 链（模型指死端口），Windows 进程边界形态，与组
 /// 同门控同互斥闸。
 #[cfg(all(test, windows))]
 mod flow_live_tests;
@@ -228,7 +228,7 @@ pub(crate) fn log_security_level_posture(home: &std::path::Path) {
     let (level, invalid) = nemesis_config::resolve_security_level_checked(raw.as_ref());
     if let Some(bad) = invalid {
         tracing::warn!(
-            "[Security] security.level='{bad}' 不是合法档位（basic/standard/strict），按 basic 运行。\
+            "[Security] security.level='{bad}' 不是合法档位（basic/standard/strict/off），按 basic 运行。\
              请修正 config.json（大小写不敏感）。"
         );
     }
@@ -310,6 +310,27 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
     #[cfg(target_os = "macos")]
     let _tray_channel_guard = nemesis_desktop::main_thread_handoff::channel_guard();
 
+    // BUG-20261203-003：受控重启旧进程退场等待必须先于工作区锁，防新进程撞旧进程活锁拒启。
+    nemesis_web::selfupdate::wait_old_process_before_lock();
+
+    // 同工作区单实例闸（BUG-20261126-123）：web bind 失败端口走查让第二个
+    // gateway 进程对同一工作区静默双开（双 autopilot cron 同 tick 双建单 /
+    // 双通道轮询同一外部 token / estop 分裂）。锁 = `<workspace>/.gateway.lock`
+    // （create_new + 持有者 pid + 句柄存活到进程退出，陈锁按 pid 判活强抢，
+    // 见 gateway_lock 模块头）。headless run/acp 与各 CLI 不取锁（CLI+gateway
+    // 同工作区是受支持并发）；--relay / --quic-relay 纯中继不占工作区状态，
+    // 同样不取。守卫生命期 = run() 全程；process::exit 路径由 OS 收回句柄 +
+    // 下次 pid 判活兜底。取锁先于 selfupdate 收口与一切工作区写入。
+    let _gateway_instance_lock = if relay || quic_relay {
+        None
+    } else {
+        let home = crate::common::resolve_home(local);
+        Some(
+            crate::gateway_lock::acquire_workspace_lock(&crate::common::workspace_path(&home))
+                .map_err(anyhow::Error::msg)?,
+        )
+    };
+
     // selfupdate：启动收口先于任何端口 bind——journal 未竟事务处置：
     // restarting 相位 commit 命中 = 上次切换成功收口；miss / staging 相位 =
     // .old 归位回滚。**不带 selfupdate feature 的构建也执行**：journal 清理
@@ -373,7 +394,7 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
         &crate::common::workspace_path(&ctx.home),
     ));
     // ctx 影子说明：– 各相位 fn 均自行从 ctx 克隆/借取所需字段（建
-    // ctx 时的 16 无门影子已随相位迁移逐 PR 删除， 收尾后根部不再持有
+    // ctx 时的 16 无门影子已随相位迁移逐 PR 删除，收尾后根部不再持有
     // 任何 ctx 影子）；root 仅保留 wiring 产物局部名供下游调用传参。
 
     // Phase （计划）：PB-2 集群初始化（Step 9a）提取为 init_cluster
@@ -401,7 +422,7 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
 
     // wiring 影子重绑：bridge_cluster_slot 原局部名沿用（PB-7 桥身份快照
     // 消费）；其余五件（should_start/worker inbox/estop 停车场/selfcheck
-    // 表/refs 四元组） 起消费全在 init_post_agent 内，影子已 delete，
+    // 表/refs 四元组）消费全在 init_post_agent 内，影子已 delete，
     // 结构体按值传入。
     #[cfg(feature = "cluster")]
     let bridge_cluster_slot = cluster_wiring.bridge_cluster_slot.clone();
@@ -409,12 +430,12 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
     // Phase （计划）：PB-4 Agent 构建（Step 9b/9d + LSP/事件通道/
     // 后台注册表 + SharedResources + AgentLoop + workflow 桥）提取为
     // init_agent（gateway/agent_build.rs）——全引用签名（&ctx/&web/&cluster：
-    // wiring 结构体须完整存活到 按值消费），产物 AgentWiring 五项。
+    // wiring 结构体须完整存活到按值消费），产物 AgentWiring 五项。
     let agent_wiring = init_agent(&ctx, &web_wiring, &cluster_wiring).await?;
     // AgentWiring 影子重绑：Arc 家族 clone 保结构体完整（按值传入，
     // 部分移动后不可整体消费），克隆共享同一对象语义不变；security_plugin
     // 下游仅两处 cfg(security) 消费（审批装配 + scanner 停机），随门收放；
-    // agent_event_rx 影子 删除（唯一消费 set_agent_event_rx 在
+    // agent_event_rx 影子删除（唯一消费 set_agent_event_rx 在
     // init_post_agent 内）；initial_tool_count Copy 直读。
     let shared_resources = agent_wiring.shared_resources.clone();
     let agent_loop = agent_wiring.agent_loop.clone();
@@ -459,7 +480,7 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
         let gate = std::sync::Arc::new(crate::web_approval::LateWebSkillsGate::new(300));
         web_server.set_skills_install_gate(gate.clone());
         // 同一门填进 SharedResources 共享槽——agent 的
-        // `install_skill` 工具经此走 审批（旧形态工具面绕过全漏斗，
+        // `install_skill` 工具经此走审批（旧形态工具面绕过全漏斗，
         // 是 web/CLI 之外的唯一旁路）。槽 Arc 早于 loop 构建，晚填可见。
         *shared_resources.skills_install_gate_slot.write() = Some(gate.clone());
         Some(gate)
@@ -477,7 +498,7 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
     // web_port 按值 + AgentWiring/ClusterWiring 按值消费（agent_event_rx
     // move、refs 四元组/worker inbox take 均原地耗尽）；产物 PostAgentWiring
     // 四项（agent_adapter/projects_manager 无门 + cluster_adapter/
-    // cluster_arc_ref @cluster）。 的 cluster_adapter None 前向声明随其
+    // cluster_arc_ref @cluster）。该 cluster_adapter None 前向声明随其
     // 构建段迁入。
     let post_wiring = init_post_agent(
         &ctx,
@@ -490,7 +511,7 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
     .await?;
     // PostAgentWiring 影子重绑：门随下游消费面（cluster 二件下游均在
     // cfg(cluster) 门内消费；cluster_adapter 根部无 take——Step 24 take 已
-    // 随 迁入 run_runtime，按值移交 RuntimeHandoff）。
+    // 随迁入 run_runtime，按值移交 RuntimeHandoff）。
     let agent_adapter = post_wiring.agent_adapter;
     let projects_manager = post_wiring.projects_manager;
     #[cfg(feature = "cluster")]
@@ -542,6 +563,7 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
     let health_server = services_wiring.health_server;
     let svc_mgr = services_wiring.svc_mgr;
     let web_handle = services_wiring.web_handle;
+    let web_session_manager = services_wiring.web_session_manager;
     let real_port = services_wiring.real_port;
     let internal_cmd_rx = services_wiring.internal_cmd_rx;
 
@@ -584,6 +606,7 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
         skills_install_gate: skills_gate_slot,
         plugin_install_gate: plugin_gate_slot,
         enabled_channels: web_wiring.enabled_channels.clone(),
+        web_session_manager: Some(web_session_manager),
     };
     run_runtime(
         &ctx,

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Instant;
 
-// env 测试竞争锁惯例： 起并入全 crate 共享的
+// env 测试竞争锁惯例：起并入全 crate 共享的
 // `test_home::HOME_RACE_LOCK`（HTTP 测试经全局 chat_log 单例，与重定向
 // home 的模块互相踩会偶发 count 0——模块内私有锁挡不住跨模块窗口）。
 
@@ -117,6 +117,40 @@ fn test_wrong_token_share_not_resolvable_nor_revocable() {
         !revoke_share(p, &"0".repeat(32)).unwrap(),
         "错 token 撤销必须 false"
     );
+}
+
+#[test]
+fn test_empty_token_registry_entry_never_grants_anything() {
+    // BUG-20261203-028 回归锁：盘上空 token 条目（手编/损坏直写，绕过
+    // create_share——威胁模型同 BUG-20261124-010 直接构造规则）+
+    // verify_token 空 expected 恒真语义 → 任意 token 万能通行（公开端点
+    // 漏全量会话历史 + 万能撤销）。两处匹配点都必须前置空闸；正常条目
+    // 行为不变。
+    let _g = crate::test_home::lock_home();
+    let ws = temp_workspace();
+    let p = ws.path().to_str().unwrap();
+    let dir = std::path::Path::new(p).join("data");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("session_shares.json"),
+        r#"{"shares":[{"token":"","session_id":"s_empty","created_at":"2026-01-01T00:00:00Z","revoked":false}]}"#,
+    )
+    .unwrap();
+    assert!(
+        resolve_share(p, "attacker-guess").is_none(),
+        "空 token 条目不得被任意 token 解析到"
+    );
+    assert!(resolve_share(p, "").is_none(), "空 token 请求同样不得命中");
+    assert!(
+        !revoke_share(p, "attacker-guess").unwrap(),
+        "空 token 条目不得被任意 token 撤销"
+    );
+    // 正常条目行为不变：create 后照常解析、照常撤销。
+    let e = create_share(p, "s_ok").unwrap();
+    let resolved = resolve_share(p, &e.token).unwrap();
+    assert_eq!(resolved.session_id, "s_ok");
+    assert!(revoke_share(p, &e.token).unwrap());
+    assert!(resolve_share(p, &e.token).is_none());
 }
 
 #[test]
@@ -380,7 +414,7 @@ fn test_concurrent_create_and_revoke_no_loss() {
 
 // ===== 回归锁：损坏注册表装载 loud + 恢复语义 =====
 
-/// 日志捕获 sink（/39 同形态）。DefaultGuard 必须由测试体
+/// 日志捕获 sink（39 同形态）。DefaultGuard 必须由测试体
 /// 持有——关在 setup 内会随 setup 返回卸载 thread-local subscriber，
 /// 之后的 emit 全部丢失（教训）。
 #[derive(Clone)]

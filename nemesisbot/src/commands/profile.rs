@@ -204,3 +204,7 @@ fn set_config_enabled(home: &std::path::Path, enabled: bool) -> Result<()> {
     nemesis_config::save_config(&cfg_path, &mut cfg)?;
     Ok(())
 }
+
+/// BUG-20261202-048：scope wire 解析回归锁（BUG-20261202-039 交付时零覆盖）。
+#[cfg(test)]
+mod tests;

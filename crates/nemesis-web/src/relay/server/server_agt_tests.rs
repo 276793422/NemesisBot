@@ -209,3 +209,24 @@ fn agt_control_frame_dataplane_defense_and_decode_warn() {
     // 编码正常帧恒 Some（失败臂不可达，见头注豁免）。
     assert!(encode_or_none(&BridgeFrame::Pong).is_some());
 }
+
+// ========== 停机令牌（gateway 关停 tokio timer 噪音修复） ==========
+
+#[test]
+fn test_relay_shutdown_cancels_token() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let relay = std::sync::Arc::new(RelayServer::new("tok".to_string(), true));
+    assert!(!relay.shutdown_token().is_cancelled(), "初始态必须在运行");
+
+    rt.block_on(async {
+        relay.shutdown();
+    });
+
+    assert!(
+        relay.shutdown_token().is_cancelled(),
+        "shutdown 必须取消停机令牌（终止维护定时器与 /bridge 泵）"
+    );
+    // 幂等：重复触发不得 panic。
+    relay.shutdown();
+    assert!(relay.shutdown_token().is_cancelled());
+}

@@ -872,6 +872,10 @@ fn remove_session_scopes_locked(
 /// 的会话 → 该会话从 scope 摘除（圈定组随会话消亡；scope 摘空 → 整组删，
 /// 见 [`remove_session_scopes_locked`]）。未圈定组不动（全局配置不随会话
 /// 生死）。返回改写组数。幂等；写失败 warn 不 panic（下次启动重试）。
+///
+/// 判活与 [`CcHookGroup::matches_session`] 双形态同契约：条目 = 剥前缀 sid
+/// 或完整 session_key 任一形态 ∈ `live_sids` 即活（BUG-20261204-005：单形态
+/// 判死会把活会话的完整键圈定误摘，重启即静默丢钩子）。
 pub fn reconcile_session_orphans(config_dir: &Path, live_sids: &HashSet<String>) -> usize {
     let _guard = lock_hooks_file();
     let events = match read_hooks_events(config_dir) {
@@ -890,7 +894,10 @@ pub fn reconcile_session_orphans(config_dir: &Path, live_sids: &HashSet<String>)
         .collect();
     let dead: HashSet<String> = scoped
         .into_iter()
-        .filter(|sid| !live_sids.contains(sid))
+        .filter(|sid| {
+            let stripped = sid.strip_prefix(WEB_SESSION_KEY_PREFIX).unwrap_or(sid);
+            !live_sids.contains(sid) && !live_sids.contains(stripped)
+        })
         .collect();
     match remove_session_scopes_locked(config_dir, &dead) {
         Ok(n) => {
@@ -936,7 +943,7 @@ pub fn retire_session_store(config_dir: &Path) {
 /// 静默不命中，PreToolUse 审计面漏触发）。
 pub fn cc_tool_alias(raw: &str) -> Option<&'static str> {
     Some(match raw {
-        "exec" | "async_shell" => "Bash",
+        "exec" | "exec_async" => "Bash",
         "edit" | "edit_file" => "Edit",
         "multiedit" => "MultiEdit",
         "write_file" => "Write",
@@ -1905,6 +1912,11 @@ impl CcHookBridge {
             .unwrap_or_else(|| PathBuf::from("."));
         let mut dead = HashSet::new();
         dead.insert(sid.to_string());
+        // BUG-20261204-005：完整键圈定条目同批摘除（死者集合双形态，与
+        // matches_session 命中契约对称；单形态只摘裸 sid 条目）。
+        if session_key != sid {
+            dead.insert(session_key.to_string());
+        }
         // 分发（SessionEnd 钩子自身若圈定到本会话已在上面响过最后一次）之后
         // 摘圈定。BUG-20261128-010：调用方必须自持 [`HOOKS_FILE_LOCK`] 再进
         // `_locked` 后缀函数（其契约 = 调用方已持锁、内部不再加锁）——此前
@@ -1968,7 +1980,7 @@ mod cov_tests;
 // 观察包装器：审批/提问边界 → Notification
 // ---------------------------------------------------------------------------
 
-/// loop 提问端观察装饰（件3 层1）： doom-loop 审批卡与 结构化提问都
+/// loop 提问端观察装饰（件3 层1）： doom-loop 审批卡与结构化提问都
 /// 经 `AgentLoop::question_asker()` 槽（wiring.rs 的 setter 处包装）。ask
 /// 发起前发 `Notification`（kind=question, layer=loop），然后**无条件原样
 /// 委托**——装饰器改不了 outcome（红线靠类型不靠纪律）。
@@ -2018,9 +2030,9 @@ impl nemesis_types::agent::QuestionAsker for ObservingQuestionAsker {
 /// （通知先行于审批窗口，窗口本身就是秒级）。
 ///
 /// 覆盖面诚实边界（实施时逐点核对 auditor.rs）：auditor 的 manager 槽有
-/// **四个**调用点——guardian_failure 二审（381）/ rate-limit 升级审批
-/// （512）/ guardian verdict 二审（630）/ 管道 RequireApproval 交互审批
-/// （904）——包装槽即全覆盖。**不覆盖**：skill_manage 写审批与 memory 写
+/// **四个**调用点——guardian_failure 二审（:381）/ rate-limit 升级审批
+/// （:512）/ guardian verdict 二审（:630）/ 管道 RequireApproval 交互审批
+/// （:904）——包装槽即全覆盖。**不覆盖**：skill_manage 写审批与 memory 写
 /// 门（gateway 直接持有裸 manager Arc，不经 auditor 槽）。不宣称全覆盖。
 #[cfg(feature = "security")]
 pub struct ObservingApprovalManager {

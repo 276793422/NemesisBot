@@ -1,6 +1,8 @@
 //! Service state detection via `sc.exe query` (.0 scaffolding — direct SCM
 //! API via the `windows` crate is a cleanup option).
 
+use std::path::Path;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceState {
     Running,
@@ -93,6 +95,21 @@ pub fn engine_owned(paths: &crate::SandboxPaths) -> bool {
     )
 }
 
+/// 判定已注册服务的二进制路径是否落在本方 runtime 目录下（component 前缀，
+/// 两侧 lowercased 保 Windows 大小写不敏感语义）。
+///
+/// BUG-20261126-125：此前是 `binary.to_lowercase().contains(runtime)` 字符串
+/// 子串判定——`...\sandboxie\runtime` 是 `...\sandboxie\runtime.bak\SbieSvc.exe`
+/// 的前缀子串，runtime 的**兄弟目录**（备份/副本形态的旧注册）会被误判为本方
+/// 引擎：归属门（拒装外国 Sandboxie / 退出只停自己的服务）对这一形态失守。
+/// `Path::starts_with` 按 component 比较，`runtime` ≠ `runtime.bak` 兄弟名
+/// 不匹配。纯函数（无 sc spawn），跨平台可测（测试用 `/` 分隔形态，两平台
+/// Path 解析同构）。
+fn binary_in_runtime(binary: &str, runtime: &str) -> bool {
+    Path::new(binary.to_lowercase().as_str())
+        .starts_with(Path::new(runtime.to_lowercase().as_str()))
+}
+
 /// [`engine_owned`] 的预计算变体：调用方（如 web handler 的 overview）已经
 /// 为 `sbiesvc_running` / `driver_installed` 探测查过 service state 时复用
 /// 同一批结果，避免重复 spawn `sc query`（每个 ~160ms，挂载路径去重）。
@@ -104,7 +121,7 @@ pub fn engine_owned_with_states(runtime: &str, states: &[(&str, ServiceState)]) 
         }
         // registered — must be ours (binary under our runtime dir)
         let ours = service_binary_path(name)
-            .map(|b| b.to_lowercase().contains(runtime))
+            .map(|b| binary_in_runtime(&b, runtime))
             .unwrap_or(false);
         if !ours {
             return false; // registered but not ours → foreign Sandboxie

@@ -2,6 +2,7 @@
 //! error mapping, and HTTP mock-based flows.
 
 use super::*;
+use crate::test_util::test_tempdir;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -581,7 +582,7 @@ async fn test_download_and_install_full_success() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let reg = make_registry_pointing_at(&server).await;
     let result = reg
         .download_and_install("pdf", "1.0", dir.path().to_str().unwrap())
@@ -623,7 +624,7 @@ async fn test_download_and_install_rejects_path_traversal() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let reg = make_registry_pointing_at(&server).await;
     let err = reg
         .download_and_install("pdf", "1.0", dir.path().to_str().unwrap())
@@ -640,7 +641,7 @@ async fn live_modelscope_install_divination_full_tree() {
     // Verifies the FULL skill tree (SKILL.md + references/) installs, not just
     // SKILL.md. The `divination` skill (@hhszzzz) has SKILL.md + 7 reference files.
     let reg = ModelScopeRegistry::new();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     reg.download_and_install("divination", "latest", dir.path().to_str().unwrap())
         .await
         .expect("install should succeed");
@@ -694,7 +695,7 @@ async fn test_download_and_install_thin_non_github_skips_fallback() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let reg = make_registry_pointing_at(&server).await;
     reg.download_and_install("pdf", "1.0", dir.path().to_str().unwrap())
         .await
@@ -711,7 +712,7 @@ async fn live_modelscope_install_mingli_partial_mirror_graceful() {
     // where it is not (e.g. a network blocking api.github.com), the install must
     // still degrade gracefully to the mirrored SKILL.md rather than fail.
     let reg = ModelScopeRegistry::new();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     reg.download_and_install("mingli", "latest", dir.path().to_str().unwrap())
         .await
         .expect("install should succeed (at least the mirrored SKILL.md)");
@@ -1363,7 +1364,7 @@ async fn test_download_and_install_github_source_unparseable_url_skips_fallback(
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let reg = make_registry_pointing_at(&server).await;
     reg.download_and_install("pdf", "1.0", dir.path().to_str().unwrap())
         .await
@@ -1400,7 +1401,7 @@ async fn test_download_and_install_canonical_escape_rejected() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let reg = make_registry_pointing_at(&server).await;
     let err = reg
         .download_and_install("pdf", "1.0", dir.path().to_str().unwrap())
@@ -1484,7 +1485,7 @@ async fn test_download_and_install_rejects_file_count_over_limit() {
         .mount(&server)
         .await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let reg = make_registry_pointing_at(&server).await;
     let err = reg
         .download_and_install("pdf", "1.0", dir.path().to_str().unwrap())

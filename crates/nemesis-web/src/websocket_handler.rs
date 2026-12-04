@@ -15,12 +15,10 @@ use crate::server::WS_BROADCAST_TIMEOUT;
 use crate::session::SessionManager;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{Query, State, WebSocketUpgrade};
-use axum::response::IntoResponse;
+use axum::extract::{State, WebSocketUpgrade};
 use futures::stream::SplitSink;
 use futures::{SinkExt, StreamExt};
 use nemesis_agent::cc_hooks::WEB_SESSION_KEY_PREFIX;
-use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -65,7 +63,7 @@ pub struct IncomingMessage {
     pub metadata: HashMap<String, String>,
     pub voice_playback: Option<bool>,
     /// （多模态）：随消息的图片引用（`chat.send` data.media 解析产物）。
-    /// 空 = 纯文本（老前端零影响）；进 统一附加（安全闸 → 历史引用）。
+    /// 空 = 纯文本（老前端零影响）；进统一附加（安全闸 → 历史引用）。
     pub media: Vec<nemesis_types::channel::MediaAttachment>,
 }
 
@@ -420,45 +418,30 @@ async fn run_send_writer<S>(
 
 // WebSocket upgrade handler
 
-/// Query parameters for WebSocket connections.
-/// SEC-002（BUG-20261124-008）：token/pwd 双凭据字段，不得 derive(Debug)
-/// ——对齐 BUG-20261111-068 口径（Debug/panic 展开不落明文凭据）。
-#[derive(Deserialize)]
-pub struct WsQuery {
-    /// Authentication token (dashboard path).
-    pub token: Option<String>,
-    /// Workflow chat index (standalone `/workflow/chat/<index>` path).
-    /// When present, the session is treated as a workflow-chat session,
-    /// bound to the workflow the index resolves to (empty/unknown index →
-    /// the upgrade is rejected), and `pwd` must match the per-workflow
-    /// password configured via `workflow.set_chat_password`.
-    pub workflow_chat: Option<String>,
-    /// Password for the workflow-chat session (paired with `workflow_chat`).
-    #[cfg_attr(not(feature = "workflow"), allow(dead_code))]
-    pub pwd: Option<String>,
-}
-
+/// S26（凭据迁出 URL）：URL query 不再携带任何凭据——token/pwd 进代理
+/// 与访问日志是真实泄露面（S26，autogpt #17288 同域）。升级期只保留
+/// drive-by 闸（Origin×Host），凭据裁决全部下沉到连接层首帧认证态机
+/// （[`verify_first_frame_auth`] + `ws_auth::authenticate_socket`）。
+///
+/// 一次性一步到位（无兼容期）：query 带 token/pwd 的旧客户端将被首帧
+/// 态机拒绝（auth 超时断开）——测试工具与前端同批迁移。
+///
 /// Protocol-level cap on a single WebSocket message (hardening).
 /// 4 MB comfortably covers any legitimate chat frame (text + base64 images
 /// go through the HTTP upload endpoint, not raw WS), against axum's 64 MB
-/// default.
-const WS_MAX_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
-/// Protocol-level cap on a single WebSocket frame. A message may be split
-/// into fragments; each fragment is bounded by this (1 MB).
-const WS_MAX_FRAME_SIZE: usize = 1024 * 1024;
+/// default. 定义迁单一真相源 [`nemesis_utils::ws_first_auth`]（四升级面共用，
+/// BUG-20261203-039）——本模块保留同名 re-export 供既有引用与测试零改动。
+pub(crate) use nemesis_utils::ws_first_auth::{WS_MAX_FRAME_SIZE, WS_MAX_MESSAGE_SIZE};
 
 /// Handle WebSocket upgrade requests.
 ///
 /// This is the entry point for the WebSocket route. It performs:
-/// 1. Auth validation — either dashboard token or workflow-chat password
-///    (workflow-chat sessions are **bound to the resolved workflow** at this
-///    point; empty / unknown indexes are rejected outright)
+/// 1. Drive-by gate (bootstrap-credential Origin×Host check)
 /// 2. WebSocket upgrade (with protocol-level message/frame caps)
-/// 3. Session creation
-/// 4. Handoff to the WebSocket connection handler
+/// 3. Handoff to the connection handler — first-frame authentication
+///    happens there, and the session is created only after auth succeeds.
 pub async fn handle_websocket_upgrade(
-    mut ws: WebSocketUpgrade,
-    Query(query): Query<WsQuery>,
+    ws: WebSocketUpgrade,
     headers: axum::http::HeaderMap,
     State(state): State<Arc<crate::api_handlers::AppState>>,
 ) -> axum::response::Response {
@@ -469,7 +452,31 @@ pub async fn handle_websocket_upgrade(
     if let Err(resp) = crate::ws_gate::driveby_gate(&state, &headers) {
         return resp;
     }
-    let auth_method = if let Some(ref index) = query.workflow_chat {
+    // Protocol-level caps (hardening): axum's defaults are 64 MB
+    // per message / 16 MB per frame — far beyond any legitimate chat frame
+    // and a cheap DoS amplifier (full-buffer read + JSON parse per frame).
+    // Oversized frames fail at the transport layer and never reach handlers.
+    let ws = ws
+        .max_message_size(WS_MAX_MESSAGE_SIZE)
+        .max_frame_size(WS_MAX_FRAME_SIZE);
+    ws.on_upgrade(move |socket| handle_websocket(socket, state))
+}
+
+/// 首帧 auth 凭据裁决（S26：原 upgrade 期校验逻辑整体下沉）。
+///
+/// - `workflow_chat` 字段在 → workflow-chat 形态：index 解析到 workflow
+///   （空/未知 index 拒绝——session 绑定 workflow 的语义原样保留，只是
+///   时点从 upgrade 推迟到 auth 帧到达时）+ password 校验。
+/// - 否则 dashboard 形态：dashboard token 校验（引导态空 token 放行）。
+///
+/// 返回 `Err(())` = 拒绝（细节 warn 留痕；错误面对客户端统一 auth_err
+/// 帧——原 upgrade 期的 401/403/503 状态码在首帧形态下无 HTTP 可回，
+/// 语义等价迁移为「认证失败 + 断开」）。
+fn verify_first_frame_auth(
+    state: &Arc<crate::api_handlers::AppState>,
+    frame: &crate::ws_auth::AuthFrame,
+) -> Result<crate::session::AuthMethod, ()> {
+    if let Some(ref index) = frame.workflow_chat {
         // Standalone workflow-chat path. Password verification rules:
         //   - If a password is configured for this workflow → pwd must match.
         //   - If no password is configured → accept any pwd (including empty).
@@ -482,41 +489,38 @@ pub async fn handle_websocket_upgrade(
             // indexes are rejected here so they can never become (weakly
             // authenticated) dashboard-like sessions.
             if index.trim().is_empty() {
-                tracing::warn!("[WebSocket] workflow_chat connect with empty index rejected");
-                return axum::http::StatusCode::NOT_FOUND.into_response();
+                tracing::warn!("[WebSocket] workflow_chat auth with empty index rejected");
+                return Err(());
             }
             let engine = match state.workflow_engine.as_ref() {
                 Some(e) => e,
                 None => {
-                    tracing::warn!("[WebSocket] workflow_chat connect but engine missing");
-                    return axum::http::StatusCode::NOT_FOUND.into_response();
+                    tracing::warn!("[WebSocket] workflow_chat auth but engine missing");
+                    return Err(());
                 }
             };
             let workflow_name = match engine.workflow_by_chat_index(index) {
                 Some(n) => n,
                 None => {
-                    tracing::warn!(index = %index, "[WebSocket] workflow_chat connect with unknown index rejected");
-                    return axum::http::StatusCode::NOT_FOUND.into_response();
+                    tracing::warn!(
+                        index = %index,
+                        "[WebSocket] workflow_chat auth with unknown index rejected"
+                    );
+                    return Err(());
                 }
             };
             // Password gates are keyed by the canonical index (the store
             // falls back to the legacy 8-hex key on its own).
             let canonical = nemesis_workflow::engine::WorkflowEngine::chat_index(&workflow_name);
-            let pwd = query.pwd.unwrap_or_default();
+            let pwd = frame.pwd.clone().unwrap_or_default();
             let store = state.chat_secret_store.clone();
             if store.is_poisoned() {
-                // Fail-closed with an honest status: the secrets file failed
-                // to load, so no password can be verified right now. A bare
-                // 401 would invite password retry against a store that can
-                // never accept one.
+                // Fail-closed: the secrets file failed to load, so no
+                // password can be verified right now.
                 tracing::error!(
-                    "[WebSocket] workflow_chat connect refused: chat secret store poisoned"
+                    "[WebSocket] workflow_chat auth refused: chat secret store poisoned"
                 );
-                return (
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    "chat password store is locked (corrupt on disk); contact the operator",
-                )
-                    .into_response();
+                return Err(());
             }
             let needs_pwd = store.has_password(&canonical);
             if needs_pwd && !store.verify_password(&canonical, &pwd) {
@@ -524,42 +528,31 @@ pub async fn handle_websocket_upgrade(
                     index = %index,
                     "[WebSocket] workflow_chat authentication failed (password required)"
                 );
-                return axum::http::StatusCode::UNAUTHORIZED.into_response();
+                return Err(());
             }
-            crate::session::AuthMethod::WorkflowChat {
+            Ok(crate::session::AuthMethod::WorkflowChat {
                 workflow: workflow_name,
-            }
+            })
         }
         #[cfg(not(feature = "workflow"))]
         {
             // Workflow feature trimmed — standalone workflow-chat page is gone.
             let _ = index;
-            tracing::warn!("[WebSocket] workflow_chat path disabled (workflow feature off)");
-            return axum::http::StatusCode::NOT_FOUND.into_response();
+            tracing::warn!("[WebSocket] workflow_chat auth disabled (workflow feature off)");
+            Err(())
         }
     } else {
         // Dashboard path: verify the dashboard token (if configured).
         if !state.auth_token.is_empty() {
-            let token = query.token.unwrap_or_default();
-            // 恒时比较（纵深防御覆盖缺口——REST 面走
-            // verify_token 常数时间形态，WS 升级面三处漏跟）。expected 非空
-            // （上行闸），verify_token 语义与 `==` 逐字节等价。
-            if !crate::api_handlers::verify_token(&token, &state.auth_token) {
-                tracing::warn!("[WebSocket] Authentication failed");
-                return axum::http::StatusCode::UNAUTHORIZED.into_response();
+            let token = frame.token.as_deref().unwrap_or_default();
+            // 恒时比较（verify_token 语义与 `==` 逐字节等价）。
+            if !crate::api_handlers::verify_token(token, &state.auth_token) {
+                tracing::warn!("[WebSocket] first-frame authentication failed");
+                return Err(());
             }
         }
-        crate::session::AuthMethod::Dashboard
-    };
-
-    // Protocol-level caps (hardening): axum's defaults are 64 MB
-    // per message / 16 MB per frame — far beyond any legitimate chat frame
-    // and a cheap DoS amplifier (full-buffer read + JSON parse per frame).
-    // Oversized frames fail at the transport layer and never reach handlers.
-    ws = ws.max_message_size(WS_MAX_MESSAGE_SIZE);
-    ws = ws.max_frame_size(WS_MAX_FRAME_SIZE);
-
-    ws.on_upgrade(move |socket| handle_websocket(socket, state, auth_method))
+        Ok(crate::session::AuthMethod::Dashboard)
+    }
 }
 
 // WebSocket connection handler
@@ -567,17 +560,27 @@ pub async fn handle_websocket_upgrade(
 /// Handle a WebSocket connection through its full lifecycle.
 ///
 /// This mirrors the Go `HandleWebSocket` function. It:
-/// 1. Creates a session
-/// 2. Sets up a send queue for thread-safe writes
-/// 3. Reads messages in a loop
-/// 4. Dispatches by protocol type (message/system)
-/// 5. Sends pong responses for heartbeat pings
-/// 6. Cleans up session on disconnect
-pub async fn handle_websocket(
-    socket: WebSocket,
-    state: Arc<crate::api_handlers::AppState>,
-    auth_method: crate::session::AuthMethod,
-) {
+/// 1. Waits for the first-frame authentication (S26：凭据在首帧 auth 帧，
+///    不在 URL；session 在认证通过后才创建)
+/// 2. Creates a session
+/// 3. Sets up a send queue for thread-safe writes
+/// 4. Reads messages in a loop
+/// 5. Dispatches by protocol type (message/system)
+/// 6. Sends pong responses for heartbeat pings
+/// 7. Cleans up session on disconnect
+pub async fn handle_websocket(socket: WebSocket, state: Arc<crate::api_handlers::AppState>) {
+    // —— S26 首帧认证态机（凭据裁决下沉；10s 超时 + 3 次失败断开）——
+    let (socket, auth_method) =
+        match crate::ws_auth::authenticate_socket(socket, "WebSocket", |frame| {
+            verify_first_frame_auth(&state, frame)
+        })
+        .await
+        {
+            Some(pair) => pair,
+            // 认证失败/超时/对端断开：err 帧已回写、日志已留痕，直接收场。
+            None => return,
+        };
+
     let session = state
         .session_manager_ref()
         .create_session_with_method(auth_method.clone());
@@ -608,6 +611,7 @@ pub async fn handle_websocket(
 
     // Message read loop
     let mut ping_interval = tokio::time::interval(Duration::from_secs(ws_ping_interval_secs()));
+    let ws_shutdown = state.session_manager_ref().shutdown_token();
 
     // BUG-20261128-015：客户端主动 Close 路径需要等 writer 完成 Close 帧写
     // 出后 handle_websocket 才能返回——回调提前返回会让 axum/hyper 丢
@@ -615,7 +619,23 @@ pub async fn handle_websocket(
     let mut handshake_reply_pending = false;
 
     loop {
+        if ws_shutdown.is_cancelled() {
+            tracing::debug!(
+                session_id = %session_id,
+                "[WebSocket] Closing connection on server shutdown"
+            );
+            send_queue.close();
+            break;
+        }
         tokio::select! {
+            _ = ws_shutdown.cancelled() => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    "[WebSocket] Closing connection on server shutdown"
+                );
+                send_queue.close();
+                break;
+            }
             msg = stream.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {

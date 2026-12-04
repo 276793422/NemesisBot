@@ -647,7 +647,7 @@ impl CheckpointStore {
 }
 
 /// 目录体积快算（gc 报告素材；读不到 = 0）。符号链接/junction 一律
-/// 跳过（symlink_metadata 判定， 与 collect_relative_files
+/// 跳过（symlink_metadata 判定，与 collect_relative_files
 /// 同族）——跟随版会把链接当目录入栈：外指链接把目标树字节计入体积
 /// （虚报），自指链接无限入栈死循环挂死 gc 任务。git objects 树正常无
 /// 链接，跳过零行为变化。消费点只在 checkpoint-git 重建式清扫。

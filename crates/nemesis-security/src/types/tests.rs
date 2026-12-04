@@ -268,6 +268,33 @@ fn test_extract_target_run_script_reads_script_field() {
     assert_eq!(extract_target("run_script", &serde_json::json!({})), "");
 }
 
+// 红证：`run_checks` 是 ProcessExec 档（types.rs 同组映射），LLM 可控的
+// 命令行片段是 `filter`——loop_tools/exec.rs `checks_commands` 把它
+// `format!("cargo test {f}")` / `format!("go test -run {f} ./...")` 直接
+// 插值进命令行 = 命令载荷本体，但 extract_target 无臂 → target 恒空 →
+// Layer 2 命令守卫与 preexec 扫描被 `!target.is_empty()` 前置整体跳过，
+// 且 RunChecksTool 侧无 deny 词表自检（exec 有）→ `filter: "a; rm -rf …"`
+// 形态直穿 Layer 2。target 取 scope+filter 拼合（同 background_steer
+// /run_script 纪律：ProcessExec 档工具不得空 target 过闸）。
+#[test]
+fn test_extract_target_run_checks_carries_scope_and_filter() {
+    let args = serde_json::json!({"scope": "test", "filter": "a; rm -rf C:/x"});
+    let target = extract_target("run_checks", &args);
+    assert!(
+        target.contains("rm -rf"),
+        "target must carry the LLM-controlled filter so Layer 2 command guard sees it, got: {target}"
+    );
+    assert_eq!(target, "test a; rm -rf C:/x");
+    // 缺 filter（正常形态：scope=all 全量跑）→ target = scope，仍非空，
+    // 不落「两层整体跳过」形态。
+    assert_eq!(
+        extract_target("run_checks", &serde_json::json!({"scope": "all"})),
+        "all"
+    );
+    // 全缺（异常入参）→ scope 默认 all，仍非空。
+    assert_eq!(extract_target("run_checks", &serde_json::json!({})), "all");
+}
+
 // 红证：`multiedit` 是 FileWrite 档，path 内嵌在
 // edits[].path——extract_target 顶层 get("path") 取不到 → 审计链/审计日志
 // target 为空、按路径匹配的 ABAC 规则对 multiedit 失效（edit_file 拦得住

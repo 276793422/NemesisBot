@@ -226,7 +226,7 @@ pub fn build_agent_loop(
     agent_loop.set_commands_path(nemesis_path::resolve_commands_config_path_in_workspace(
         &shared.workspace_dir(),
     ));
-    // 内建示例管线插件（around 计时）——「插件」页 可展示/启停的对象。
+    // 内建示例管线插件（around 计时）——「插件」页可展示/启停的对象。
     // 经进程级单例槽注册（WSAPI plugins.set_metrics_enabled 翻转同一实例）。
     agent_loop.add_tool_hook(nemesis_agent::hooks::metrics_plugin_slot().clone());
     // 工具事件观察 hook——有订阅通道才挂（None = CLI/exec_worker 零开销）。
@@ -354,7 +354,9 @@ pub fn build_agent_loop(
         let discipline_state = nemesis_agent::discipline::DisciplineState::new(
             true,
             shared.workspace_dir(),
-            cfg.agents.defaults.restrict_to_workspace,
+            // 围栏档位联动（off 档批）：raw resolver——显式键照读、缺席按
+            // 档位（off=false 其余 true 现状不变）。
+            nemesis_config::resolve_restrict_to_workspace_raw(Some(&cfg_json)),
         );
         discipline_state.set_estop(shared.estop.clone());
         agent_loop.add_tool_hook(Arc::new(
@@ -881,8 +883,19 @@ pub fn build_agent_loop(
     }
     #[cfg(feature = "security")]
     {
-        if let Some(ref plugin) = shared.security_plugin {
-            agent_loop.set_security_plugin(plugin.clone());
+        // off 档构造期裁决（2026-12-02 安全档位批）：level=off / 显式
+        // enabled=false → 主 loop 不挂安全管线（cfg_json 上方已读——与
+        // tier 解析同一次读，零额外 IO）。None = dispatch 安全段整体跳过
+        // （现成语义）；SharedResources 插件 Arc 不销毁，切回非 off 档
+        // 重启 Agent 即原样复用。
+        if nemesis_config::resolve_security_enabled_raw(Some(&cfg_json)) {
+            if let Some(ref plugin) = shared.security_plugin {
+                agent_loop.set_security_plugin(plugin.clone());
+            }
+        } else {
+            info!(
+                "[AgentFactory] security.level=off — main loop security pipeline/approvals/guardian disabled (agent-restart semantics)"
+            );
         }
         // 免打扰运行时态挂主 loop（doom-loop escalation 自动批准臂）；
         // 槽本体在 security_setup 全局安装，未装配 = None = 现行为。
@@ -1132,12 +1145,18 @@ pub fn build_agent_loop(
             // delegate_start 的 cwd 围栏与 exec 族同规吃 editor 开关
             // （Full Access）闸（resolve_cwd 同一语义；resolve_cwd 第二
             // 调用方接线）。security 裁剪/auditor 缺席 = None 旧行为。
+            // off 档 loop 级裁决：闸随管线一起关（off 时 auditor 不在 picture）。
             #[cfg(feature = "security")]
-            let delegate_editor_gate = shared
-                .security_plugin
-                .as_ref()
-                .and_then(|p| p.auditor().editor_access())
-                .map(|e| e.fence_gate());
+            let delegate_editor_gate =
+                if nemesis_config::resolve_security_enabled_raw(Some(&cfg_json)) {
+                    shared
+                        .security_plugin
+                        .as_ref()
+                        .and_then(|p| p.auditor().editor_access())
+                        .map(|e| e.fence_gate())
+                } else {
+                    None
+                };
             #[cfg(not(feature = "security"))]
             let delegate_editor_gate =
                 None::<std::sync::Arc<dyn Fn(&str, bool) -> bool + Send + Sync>>;
@@ -1146,7 +1165,8 @@ pub fn build_agent_loop(
                 Arc::new(
                     nemesis_agent::delegate_registry::DelegateStartTool::new(
                         &shared.workspace_dir().to_string_lossy(),
-                        cfg.agents.defaults.restrict_to_workspace,
+                        // 围栏档位联动（off 档批）：raw resolver 同点。
+                        nemesis_config::resolve_restrict_to_workspace_raw(Some(&cfg_json)),
                         cfg.agents.delegate.max_lifetime_secs,
                         claude_path,
                         codex_path,
@@ -1212,7 +1232,7 @@ pub fn build_agent_loop(
     }
     // 行动代理：connector_find / connector_invoke 动态工具
     // 对 + 独占隐藏表供给器——装配细节收敛到
-    // [`register_connector_governance`]（治理补全 起主 loop 与统一工厂
+    // [`register_connector_governance`]（治理补全起主 loop 与统一工厂
     // 项目/selfbuilt loop 共用同一治理面装配）。
     #[cfg(all(feature = "security", feature = "connectors"))]
     register_connector_governance(&agent_loop, shared);
@@ -1220,7 +1240,7 @@ pub fn build_agent_loop(
     // 挂在 connector governance 之后（独立面，无 connectors 依赖）。
     register_hooks_tool(&agent_loop, shared);
     // 紫微系统.2：profile.tools[] → 动态工具注册（poll_report 可调；
-    // call_fn/hook_capture 诚实报 实装中）。config 闸同 WSAPI 门关；
+    // call_fn/hook_capture 诚实报实装中）。config 闸同 WSAPI 门关；
     // profile 新增后经 `ziwei.refresh` 幂等重注册（先清 zw_* 再装）。
     // 半热加载失配闸（BUG-1）：工具注册在 agent 构建时读 fresh
     // config，会话管理器却只在 gateway 进程启动时装进 OnceLock 槽——config
@@ -1236,7 +1256,7 @@ pub fn build_agent_loop(
             let n =
                 crate::ziwei_tools::register_profile_tools(&agent_loop, &shared.workspace_dir());
             crate::ziwei_tools::set_current_loop(agent_loop.clone());
-            // 配置期向导元工具（.8）：LLM 经 {action, params} 驱动 SetupManager。
+            // 配置期向导元工具：LLM 经 {action, params} 驱动 SetupManager。
             crate::ziwei_tools::register_bridge_tool(&agent_loop, &shared.workspace_dir());
             if n > 0 {
                 info!("[AgentFactory] ziwei dynamic tools registered ({n})");

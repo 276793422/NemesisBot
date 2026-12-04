@@ -6,8 +6,6 @@ install Python, so this suite never runs under cargo.
 """
 
 import json
-import os
-import shutil
 import sys
 from pathlib import Path
 
@@ -25,11 +23,14 @@ from nemesisbot.client import (  # noqa: E402
 
 
 def _binary_available() -> bool:
-    env = os.environ.get("NEMESISBOT_BIN")
-    if env and Path(env).exists():
+    """与实跑解析同源（BUG-20261203-040）：直接问 `_find_binary`——此前
+    本函数自己认 NEMESISBOT_BIN env、`_find_binary` 不认，skip 条件与执行
+    条件不同源，env 在场时 e2e 不 skip 却必红。"""
+    try:
+        _find_binary()
         return True
-    name = "nemesisbot.exe" if os.name == "nt" else "nemesisbot"
-    return shutil.which(name) is not None
+    except NemesisBotError:
+        return False
 
 
 def test_find_binary_explicit_missing_raises():
@@ -108,11 +109,22 @@ def test_send_timeout_is_turn_wide_not_per_frame(tmp_path, monkeypatch):
     import types
 
     class _FakeWs:
+        def __init__(self):
+            self._authed = False
+
         async def send(self, raw):
             pass
 
         async def recv(self):
+            # S26 首帧认证握手（BUG-20261203-040）：client 发 auth 帧后的
+            # 第一帧必须是 auth_ok——此前 fake 缺握手应答，auth 循环把 push
+            # 帧当「抢跑帧」跳过直到 10s auth 超时 > 外层 3s 护栏，回归锁
+            # 自身恒红（pytest.fail 误报 BUG-041 回归）。auth 后进入 push
+            # 帧泵（BUG-041 红证形态不变：恒有帧、永无 assistant receive）。
             await asyncio.sleep(0.05)
+            if not self._authed:
+                self._authed = True
+                return json.dumps({"type": "auth_ok"})
             return json.dumps({"type": "push", "cmd": "tool_event", "data": {}})
 
         async def close(self):
@@ -155,9 +167,13 @@ def test_send_timeout_is_turn_wide_not_per_frame(tmp_path, monkeypatch):
 def test_end_to_end_send(tmp_path):
     """Real run: spawn gateway in a temp workspace, one turn, stop.
 
-    Requires a configured model — run `nemesisbot model add ... --default`
-    against NEMESISBOT_BIN's home first, or point workspace at an existing
-    configured .nemesisbot dir.
+    Workspace is self-bootstrapped by the gateway（空目录 onboard-on-start，
+    BUG-20261203-040 实机实证）. With no model configured the gateway
+    replies with an error text as the assistant frame — the assertions
+    still verify the full SDK↔gateway chain (config resolve, spawn,
+    health, WS auth handshake, send, reply frame, taskkill stop).
+    Model-backed semantics live in the TestAIServer-driven suites
+    (test-harness family), not here.
     """
     import time
 
@@ -177,8 +193,8 @@ def test_end_to_end_send(tmp_path):
 @pytest.mark.skipif(not _binary_available(), reason="requires nemesisbot binary")
 def test_end_to_end_turn_owns_lifecycle(tmp_path):
     """Real run through the 3-line entry point: turn() starts the gateway
-    when not running and stops it afterwards (same model requirement as
-    test_end_to_end_send)."""
+    when not running and stops it afterwards (self-bootstrapped workspace,
+    same no-model semantics as test_end_to_end_send — see BUG-20261203-040)."""
     import time
 
     bot = NemesisBot(workspace=str(tmp_path))

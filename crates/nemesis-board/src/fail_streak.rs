@@ -88,10 +88,12 @@ pub fn failure_signature(anchor_results: &[AnchorResult], verdict: &ReviewVerdic
 
 /// B UNSURE 独立收敛闸判定（纯函数）：verdict 为 UNSURE 且阈值 > 0 且
 /// 记账后连续次数已达阈值 → 转人工（给一次 worker 自愈机会，超出即认定
-/// 「只有人能解」， 第 4 轮实证）。`max_unsure = 0` = 不限（完全旧行
-/// 为）；FAIL 轮不受此闸（熔断管辖）；`Tripped` 结局由 熔断先行处理
-/// （调用方先查 Tripped 再查本闸——默认阈值 2 < 阈值 3，UNSURE 场景
-/// 本闸先停）。
+/// 「只有人能解」，第 4 轮实证）。`max_unsure = 0` = 不限（完全旧行
+/// 为）；FAIL 轮不受此闸（熔断管辖）。计数取 Continue/Tripped 两态：
+/// max_unsure > 熔断阈值(3) 时 A 熔断先 Tripped（UNSURE 的熔断停车已被
+/// 调用方放行，BUG-20261121-010），Tripped 的 count 照常参与本闸比较；
+/// 默认阈值 2 < 3 时本闸在 Continue(2) 先停。0=不限由调用方 UNSURE
+/// 放行臂兑现（A 不再在第 3 轮截断）。
 pub fn unsure_gate_trips(
     verdict: &ReviewVerdict,
     outcome: &StreakOutcome,
@@ -100,7 +102,11 @@ pub fn unsure_gate_trips(
     if *verdict != ReviewVerdict::Unsure || max_unsure == 0 {
         return false;
     }
-    matches!(outcome, StreakOutcome::Continue(n) if *n >= max_unsure)
+    let count = match outcome {
+        StreakOutcome::Continue(n) => *n,
+        StreakOutcome::Tripped(n) => *n,
+    };
+    count >= max_unsure
 }
 
 impl FailStreakLedger {

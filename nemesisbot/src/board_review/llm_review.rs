@@ -42,7 +42,7 @@ pub(crate) fn pick_review_tool_mode(
 }
 
 /// （机制加固）：评审预算感知注入块——告知评审员可用取证
-/// 轮数，预算内证据仍不足只能 UNSURE（转人工），严禁猜 PASS。 事故
+/// 轮数，预算内证据仍不足只能 UNSURE（转人工），严禁猜 PASS。事故
 /// （评审 2 轮预算耗尽无结论 → 合格交付被反复重派）的提示词
 /// 臂：评审员不知道自己有几轮，烧完预算被强停时连「证据不足」的结论都
 /// 没来得及出；知道预算才会边取证边收敛。
@@ -195,7 +195,7 @@ pub(super) async fn run_review_llm(
 /// 真相源落 nemesis-board）。此处 re-export 保全既有消费路径。
 pub(crate) use nemesis_board::report::is_system_terminal_text;
 
-/// 多检查员面板并发上限（/：N 路评审同时最多 4 路在飞，多余排队）。
+/// 多检查员面板并发上限（N 路评审同时最多 4 路在飞，多余排队）。
 pub(super) const PANEL_CONCURRENCY: usize = 4;
 /// 检查员路数收敛上限（配置面同步 clamp；防手滑写 5000 路烧穿 LLM 配额）。
 pub(crate) const MAX_REVIEW_CHECKERS: u32 = 5;
@@ -218,7 +218,7 @@ pub(super) const PANEL_MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 /// 手法3：双上限背压——pending 上限 =
 /// [`MAX_REVIEW_CHECKERS`]（clamp 后全批可提交）、retained input 字节上限 =
 /// [`PANEL_MAX_INPUT_BYTES`]。超限 = 类型化 overloaded **全批诚实拒绝**
-/// （已提交任务取消释放，不部分执行——与 并行批同款批级原子性）。
+/// （已提交任务取消释放，不部分执行——与并行批同款批级原子性）。
 pub(super) async fn run_review_panel(
     agent_loop: &Arc<nemesis_agent::r#loop::AgentLoop>,
     base_prompt: &str,
@@ -482,7 +482,7 @@ pub(super) fn aggregate_verdicts(
 /// 跳过（无 AC 的项目/父单不产生空段）。
 /// 【label】必须独立成行（根修）：旧实现拼进 AC 首行
 /// （`【项目级】[CHECK] …`），首行不再以 `[CHECK]` 顶格 → 每段第一条
-/// 锚点被 parse_anchors 静默吞掉回落语义项（双端真机 实证：项目级
+/// 锚点被 parse_anchors 静默吞掉回落语义项（双端真机实证：项目级
 /// AC 的 re:index.html 锚点从未参与客观核验；单行 AC 项目整个锚点面
 /// 失效）。
 pub(super) fn join_project_review_ac(
@@ -513,7 +513,7 @@ pub(super) fn join_project_review_ac(
 
 /// 从 home 读 board 段旗标（auto_review/auto_accept/max_redispatch）。
 /// 配置读失败 → Err（评审诚实放弃，fail-closed 到人工验收——不拿默认值
-/// 顶替用户配置）。 冲突漏斗（conflict_auto_resolve）同源消费。
+/// 顶替用户配置）。冲突漏斗（conflict_auto_resolve）同源消费。
 pub(crate) fn load_board_flags(
     home: &std::path::Path,
 ) -> Result<nemesis_config::BoardFlagConfig, String> {

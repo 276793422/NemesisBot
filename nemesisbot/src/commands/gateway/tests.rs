@@ -186,7 +186,7 @@ async fn memory_gate_denies_on_timeout_or_error() {
     assert!(!g.approve_forget("y").await);
 }
 
-// 槽版闸（from_slot， 项目 loop boot 时序修复）：空槽 fail-closed
+// 槽版闸（from_slot，项目 loop boot 时序修复）：空槽 fail-closed
 // deny，绝不静默放行。
 #[cfg(all(feature = "memory", feature = "security"))]
 #[tokio::test]
@@ -3687,7 +3687,7 @@ mod wave_b {
         assert!(!failed.success);
         assert_eq!(failed.result["error"], "远端炸了");
 
-        // delete 真删（内存+盘）。 收口：回调成功 = 结果已
+        // delete 真删（内存+盘）。收口：回调成功 = 结果已
         // 送达 A（TaskManager 经 peer_chat_callback 拿到），占位/结果应清掉；
         // 旧实现 no-op（注释谎称 "由 TaskResultStore 自己清"，但回调成功路径
         // 从不发 confirm）→ 占位文件堆到 7 天 TTL。回调失败才靠 set_result
@@ -3853,7 +3853,7 @@ mod wave_b {
 //   - 2454-2460 security.enabled=true 但 config.security.json 缺失的 sec_json=None 臂
 //     （+ 同块尾部 scanner 配置缺失 info 臂）
 //   - 2540-2545 Security plugin disabled by configuration 显式禁用臂
-//   - 2568-2572 logging.llm 非空 log_dir else 臂（空字符串回退臂已由 覆盖）
+//   - 2568-2572 logging.llm 非空 log_dir else 臂（空字符串回退臂已由覆盖）
 //   - devices.enabled=true 的 DeviceService 装配+注入臂（后 start 归 BotService.start_services）
 //   - 1182-1280 workflow 装配块的活动分支：defs 加载 Ok(n>0) info / cron 触发器
 //     注册计数>0 info / checkpoint 恢复 Ok(n>0) info / executor world Some 接线 /
@@ -3870,7 +3870,7 @@ mod wave_b {
 //   - 优雅停机走 test_harness::graceful_shutdown_gateway（/api/internal +
 //     X-Auth-Token），保证覆盖插桩二进制走正常 atexit 落.profraw。
 //   - 端口冲突场景无法优雅停机（web server 死了 /api/internal 就不可达），
-//     采用 的结构豁免in-process 独立线程跑 run()，测试进程正常
+//     采用的结构豁免in-process 独立线程跑 run()，测试进程正常
 //     退出时统一落盘覆盖率，线程挂起在 wait_for_shutdown 随进程销毁。
 // =========================================================================
 
@@ -4412,7 +4412,7 @@ variables: {}
     // ---------------------------------------------------------------------
 
     /// in-process 版（结构豁免先例）：测试先占住 web 目标端口，网关线程
-    /// 里 bind 走查（`bind_with_port_walk`， 语义：带外线性向上）
+    /// 里 bind 走查（`bind_with_port_walk`，语义：带外线性向上）
     /// 落到某个空闲邻端口成功 serve → bound_tx Ok(walked) → state 写走查后
     /// 端口。确定性边界：「busy 全程被我持有且取带外端口」保证落点必在
     /// busy 之上；具体步数取决于环境端口占用，不可断言—— CI
@@ -4426,7 +4426,7 @@ variables: {}
     ///
     /// 为什么不能优雅停机：/api/internal 挂在 web server 上，POST 不可达；
     /// 强杀子进程会丢 profraw——所以与本模块其余子进程用例不同，这里走
-    /// 进程内线程，测试进程自身干净退出时统一落盘覆盖率（同 注释里的
+    /// 进程内线程，测试进程自身干净退出时统一落盘覆盖率（同注释里的
     /// 「线程随测试进程退出销毁」豁免条款）。
     #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4505,13 +4505,13 @@ variables: {}
 
         // busy_holder 保活到断言结束（放在末尾抑制 unused 警告的真实用途注解）。
         drop(busy_holder);
-        // 网关线程按 豁免条款挂起在 wait_for_shutdown，随测试进程销毁。
+        // 网关线程按豁免条款挂起在 wait_for_shutdown，随测试进程销毁。
     }
 
     // =====================================================================
     // 确定性批（MERGED miss 快照 A 类收口的 r10 波次）
     //
-    // 分工： 各场景管「正常翻转启动面」； 批管「敌意文件系统种子 +
+    // 分工：各场景管「正常翻转启动面」；批管「敌意文件系统种子 +
     // 配置角落分支 + 直调孪生补保险」。全部子进程形态（敌意种子只是普通
     // 文件/目录，不需要进程内装配，也不需要 GLOBAL_STATE_LOCK），复用本模
     // 块既有的 R9GatewayProc / 探测端口 / 优雅停机骨架。
@@ -4537,6 +4537,87 @@ variables: {}
         }
     }
 
+    /// 从网关日志文件解析 web **实际**绑定端口（r10-B/C 专用就绪信号）。
+    ///
+    /// B/C 把 workspace/state 敌意化，不能像 r9 主 helper 读 state.web_port；
+    /// 固定探测端口有固有 TOCTOU（[`r9_probe_free_tcp_port`] 注释自认）——
+    /// 并行 gateway 抢走探测端口时 bind_with_port_walk 把被测网关挪到邻
+    /// 端口，按探测端口寻址会把 shutdown 打在别人身上 → wait_exit 90s
+    /// 超时假红（2026-09-06 停机报告遗留项）。日志是权威信号：bind 落点
+    /// 偏离时 server 先打 drift warn，bind 成功后打
+    /// `[WebServer] Listening on <addr>`（info 级，含实际地址），JSON-lines
+    /// 落 `<home>/workspace/logs/gateway/nemesisbot.<YYYY-MM-DD>`
+    /// （ResilientRollingWriter 直写 std File，对轮询读方立即可见；敌意
+    /// 种子只占 state，日志目录不受影响）。
+    #[cfg(windows)] // Windows-form helper (Linux nightly: excluded, sweep)
+    async fn r10_wait_actual_web_port(home: &std::path::Path, what: &str) -> u16 {
+        let logs_dir = home.join("workspace").join("logs").join("gateway");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            // 各场景独占 tempdir workspace，日志目录只有被测网关一个写方。
+            // read_dir 顺序是平台实现细节（NTFS/ext4 序不同），显式排序后
+            // 扫全部 nemesisbot.* 轮转文件、取最后一条 Listening 行。
+            let mut files: Vec<std::path::PathBuf> = match std::fs::read_dir(&logs_dir) {
+                Ok(entries) => entries
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.starts_with("nemesisbot."))
+                            .unwrap_or(false)
+                    })
+                    .collect(),
+                Err(e) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{what}: 日志目录不可读且超时（dir={}，err={e}）",
+                        logs_dir.display()
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    continue;
+                }
+            };
+            files.sort();
+            let mut hit: Option<u16> = None;
+            for f in &files {
+                let Ok(txt) = std::fs::read_to_string(f) else {
+                    continue;
+                };
+                for line in txt.lines() {
+                    // JSON-lines：SseLogEvent.message 是顶层字符串字段；
+                    // 半行/恢复标记行等非 Listening JSON 直接跳过。
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                        continue;
+                    };
+                    let Some(msg) = v.get("message").and_then(|m| m.as_str()) else {
+                        continue;
+                    };
+                    let Some(addr) = msg.strip_prefix("[WebServer] Listening on ") else {
+                        continue;
+                    };
+                    if let Some(port) = addr.rsplit(':').next().and_then(|p| p.parse::<u16>().ok())
+                    {
+                        hit = Some(port);
+                    }
+                }
+            }
+            if let Some(port) = hit {
+                return port;
+            }
+            let names: Vec<String> = files
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what}: 120s 内未从日志解析到 web 实际绑定端口（dir={}，files={names:?}）",
+                logs_dir.display()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
     /// 通用轮询等待器（与 r9_live_tests 的 wait_until 同构；两文件互为独立
     /// 测试模块无法互相导入，就地复制保持各文件的统一定义自足）。
     #[cfg(windows)] // Windows-form helper (Linux nightly: excluded, sweep)
@@ -4553,7 +4634,7 @@ variables: {}
 
     /// 组装一条预种子过期 "at" 任务（schema 逐字段复刻 nemesis-cron 序列化
     /// 形态；session_key/max_rounds 由调用方对返回值就地改写以驱动 Opt2 分支
-    /// 与 元数据插入）。
+    /// 与元数据插入）。
     #[cfg(windows)] // Windows-form helper (Linux nightly: excluded, sweep)
     fn r10_seed_at_job(id: &str, name: &str, message: &str, due_ms: i64) -> serde_json::Value {
         serde_json::json!({
@@ -4684,7 +4765,8 @@ variables: {}
     // ---------------------------------------------------------------------
     // r10-B/C：workspace/state 敌意化两连（1095-1097 create_dir_all warn +
     // 1104-1105 write warn；顺带后续 3468 的状态更新 warn）。state 文件不可
-    // 用后就绪信号换固定端口的 TCP 连通；停机走 /api/internal POST。
+    // 用后就绪信号换「日志解析的实际端口」TCP 连通（固定探测端口有 TOCTOU，
+    // 见 r10_wait_actual_web_port 文档）；停机走 /api/internal POST。
     // ---------------------------------------------------------------------
 
     /// 场景 B：{home}/workspace/state 是一个**普通文件**——create_dir_all
@@ -4712,11 +4794,15 @@ variables: {}
         let bin = test_harness::resolve_nemesisbot_bin().expect("resolve nemesisbot bin");
         let mut proc = R9GatewayProc::spawn("gateway-r10-statefile", &bin, ws.path());
 
-        r10_wait_tcp_ready(web_port, "state-as-file boot").await;
+        // 实际端口从日志解析（TOCTOU 兜底）：探测端口可能被并行 gateway
+        // 抢走 → bind_with_port_walk 挪到邻端口，按探测值寻址会把 shutdown
+        // 打在别人身上 → wait_exit 90s 超时假红。
+        let actual_port = r10_wait_actual_web_port(&home, "state-as-file boot").await;
+        r10_wait_tcp_ready(actual_port, "state-as-file boot").await;
         // 尾巴时间：banner / 自检 / 3461 处二次 state 更新 warn 都跑完。
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
 
-        test_harness::graceful_shutdown_gateway(web_port, "r10-state-token")
+        test_harness::graceful_shutdown_gateway(actual_port, "r10-state-token")
             .await
             .expect("graceful shutdown accepted on hostile-state gateway");
         proc.wait_exit(std::time::Duration::from_secs(90)).await;
@@ -4746,10 +4832,12 @@ variables: {}
         let bin = test_harness::resolve_nemesisbot_bin().expect("resolve nemesisbot bin");
         let mut proc = R9GatewayProc::spawn("gateway-r10-statedir", &bin, ws.path());
 
-        r10_wait_tcp_ready(web_port, "gateway.json-as-dir boot").await;
+        // 实际端口从日志解析（TOCTOU 兜底，同场景 B）。
+        let actual_port = r10_wait_actual_web_port(&home, "gateway.json-as-dir boot").await;
+        r10_wait_tcp_ready(actual_port, "gateway.json-as-dir boot").await;
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
 
-        test_harness::graceful_shutdown_gateway(web_port, "r10-statedir-token")
+        test_harness::graceful_shutdown_gateway(actual_port, "r10-statedir-token")
             .await
             .expect("graceful shutdown accepted");
         proc.wait_exit(std::time::Duration::from_secs(90)).await;
@@ -4775,7 +4863,7 @@ variables: {}
     //     分支 1365-1372）+ max_rounds=3（元数据插入 1389-1391）；模型死端
     //     点即可：on_job 只发布到总线即记 ok，不依赖 LLM 成败
     // 断言：state 文件 web_host=="127.0.0.1"（归一化铁证）+ cron last_status
-    // =="ok"。state 文件在本场景完好，复用 的标准就绪等待器。
+    // =="ok"。state 文件在本场景完好，复用的标准就绪等待器。
     // ---------------------------------------------------------------------
     #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6555,6 +6643,7 @@ async fn run_runtime_pipeline(
         skills_install_gate: None,
         plugin_install_gate: None,
         enabled_channels: Vec::new(),
+        web_session_manager: None,
     };
 
     run_runtime(
@@ -7425,7 +7514,7 @@ async fn ci2_empty_token_fails_closed() {
 
 /// call_fn 自环（registry peer 指向自身 RPC server 的真实 TCP 回环）：
 /// ACK accepted → TaskManager 登记（成功 + 同 id 幂等 Err 两臂）；
-/// ACK 拒绝 → 占位续行快照清理；非 peer_chat action → 不做 预生成。
+/// ACK 拒绝 → 占位续行快照清理；非 peer_chat action → 不做预生成。
 #[cfg(all(
     feature = "board",
     feature = "cluster",
@@ -7634,7 +7723,7 @@ async fn ci2_recovered_delivery_callback_routes_chat_and_board() {
             .any(|t| t.id == "rec-chat-1" || t.id == "rec-board-1"),
         "recovered tasks must leave pending set"
     );
-    // bus 续行帧（done 分支 唤醒）。
+    // bus 续行帧（done 分支唤醒）。
     let mut saw_continuation = 0;
     while let Ok(msg) = bus_rx.try_recv() {
         if msg.sender_id.starts_with("cluster_continuation:rec-") {
@@ -8201,7 +8290,7 @@ mod w5r2secsetup {
         // logs 换成普通文件 → 审计链目录 create_dir_all 必败。
         std::fs::write(ws.join("logs"), b"not a dir").unwrap();
 
-        let plugin = crate::security_setup::build_security_plugin(&home, true)
+        let plugin = crate::security_setup::build_security_plugin_with(&home, true)
             .await
             .expect("fault arms 不得阻断装配");
         let _ = plugin;
@@ -8249,7 +8338,7 @@ mod w5r2secsetup {
         )
         .unwrap();
 
-        let plugin = crate::security_setup::build_security_plugin(&home, true)
+        let plugin = crate::security_setup::build_security_plugin_with(&home, true)
             .await
             .expect("enabled=true → Some(plugin)");
         let _ = plugin;
@@ -8258,7 +8347,7 @@ mod w5r2secsetup {
 
         // scanner 配置缺席 → info 臂（同 home 删配置后再装配一次）。
         std::fs::remove_file(crate::common::scanner_config_path(&home)).unwrap();
-        let plugin2 = crate::security_setup::build_security_plugin(&home, true)
+        let plugin2 = crate::security_setup::build_security_plugin_with(&home, true)
             .await
             .expect("second pass ok");
         let _ = plugin2;
@@ -8329,7 +8418,7 @@ mod w5bdisp {
     /// 档案管线派发（基线行在场）+ 交付成功 → merge WaitingChangeset →
     /// 「📦 变更集在途」系统评论，且不转 in_review。
     ///
-    /// 📦 评论断言已放宽（F-， 全量跑）：merge_and_maybe_review 读
+    /// 📦 评论断言已放宽（全量跑）：merge_and_maybe_review 读
     /// writeback.rs 进程级合并钩子槽，gateway 装配（post_agent 四钩子挂载）
     /// 在任何引导类测试先跑时会装上「异店」deps——异店
     /// get_dispatch_baseline(本 task) 落空 → NotArchivePipeline → 静默
@@ -8684,7 +8773,7 @@ fn test_migrate_legacy_max_tool_iterations_absent_file_is_noop() {
 
 #[test]
 fn test_migrate_legacy_max_tool_iterations_write_is_atomic() {
-    // 迁移改写主 config.json 走 统一原子写入
+    // 迁移改写主 config.json 走统一原子写入
     //（截断的主 config 是集群禁用级杀伤面，BUG-251 同源）——证据 = 无
     // .tmp-* 残留 + 改写后文件完整可解析。
     let dir = tempfile::tempdir().unwrap();

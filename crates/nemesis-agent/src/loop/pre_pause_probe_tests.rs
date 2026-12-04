@@ -4,7 +4,7 @@
 //!   （cargo short 行摘录 / stdout 回落 / 截断）/ probe_note（四形态文案）。
 //! - loop 级咬合锁：写类工具 + 预算暂停 + workspace 命中 Cargo.toml →
 //!   Done 追加探针结论（真 cargo 编译单文件语法错误，秒败零依赖）；非写类
-//!   工具 / config 显式关闭 两道闸不触发 → Done 无探针字样。
+//!   工具 / config 显式关闭两道闸不触发 → Done 无探针字样。
 
 use super::*;
 use std::path::Path;

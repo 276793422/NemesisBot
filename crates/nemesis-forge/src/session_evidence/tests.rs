@@ -408,7 +408,7 @@ fn test_ingest_dedups_within_batch() {
         "同批重复只落一条"
     );
     assert_eq!(store.read_all().len(), 1);
-    // 同批 新指纹 + 重复指纹 混合：新指纹落、重复不落
+    // 同批新指纹 + 重复指纹混合：新指纹落、重复不落
     let mut d2 = sample_draft("web_1", "是否继续？");
     d2.reply = "User selected: 暂停".into();
     d2.fp = candidate_fingerprint("web_1", "是否继续？", &d2.reply);

@@ -216,7 +216,7 @@ async fn execute_validation_rejects_bad_args() {
         .unwrap_err();
     assert!(err.contains("array of strings"), "err: {}", err);
 
-    // 选项不足 2 / 超过 12（单选上限 起 6→12）。
+    // 选项不足 2 / 超过 12（单选上限起 6→12）。
     let err = tool
         .execute(r#"{"question":"q","options":["a"]}"#, &ctx())
         .await

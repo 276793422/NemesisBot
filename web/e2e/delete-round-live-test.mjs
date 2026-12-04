@@ -27,10 +27,16 @@ fs.mkdirSync(SHOT_DIR, { recursive: true })
 async function wsapi(page, module_, cmd, data) {
   return page.evaluate(
     async ([mod, c, d, token]) => {
-      const ws = new WebSocket(`ws://${location.host}/ws?token=${encodeURIComponent(token)}`)
+      // S26 首帧认证：URL 恒净，auth_ok 后才发业务请求
+      const ws = new WebSocket(`ws://${location.host}/ws`)
       await new Promise((res, rej) => {
-        ws.onopen = res
+        ws.onopen = () => ws.send(JSON.stringify(token ? { type: 'auth', token } : { type: 'auth' }))
         ws.onerror = () => rej(new Error('ws open failed'))
+        ws.onmessage = (ev) => {
+          const f = JSON.parse(ev.data)
+          if (f.type === 'auth_ok') res()
+          else if (f.type === 'auth_err') rej(new Error('ws auth rejected'))
+        }
       })
       const reqId = 'live' + Math.random().toString(36).slice(2)
       const p = new Promise((res) => {

@@ -7,7 +7,7 @@
 //! - web security handler（`install_auto_approve`）：WSAPI
 //!   `security.approvals.status` 透传 enabled + 计数、`config.save` 热切。
 //!
-//! config.json 是**持久真相源**（重启回 config 值，security_setup 构造期
+//! config.security.json 是**持久真相源**（重启回 config 值，security_setup 构造期
 //! 初始化）；本态是运行期投影——count「本次已自动批准 N 条」即进程生命周期
 //! 内计数，重启清零（前端文案「本次」语义）。
 

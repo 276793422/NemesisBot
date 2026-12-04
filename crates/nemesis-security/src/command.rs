@@ -353,7 +353,7 @@ fn get_blocklist() -> &'static BlockList {
     static LIST: OnceLock<BlockList> = OnceLock::new();
     LIST.get_or_init(|| {
         let raw: Vec<(&str, &str)> = vec![
-            // Destructive (CMD-09 扩充， 横扫存量加固)
+            // Destructive (CMD-09 扩充，横扫存量加固)
             // rm_rf：任意 flag 形态——`-rf`/`-fr`/`-r`/`-rfv`/flag 后置
             // （`rm dir -rf`）/长参（`--recursive`），含 r 或 f 即命中；
             // `rm -i file`、`rm file` 不误伤。

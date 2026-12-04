@@ -817,6 +817,106 @@ async fn test_start_with_shutdown_binds_and_serves_until_signal() {
     assert!(inner.is_ok());
 }
 
+#[tokio::test]
+async fn test_start_with_shutdown_resets_running_and_releases_listener() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let config = WebServerConfig {
+        listen_addr: "127.0.0.1:0".to_string(),
+        ..Default::default()
+    };
+    let server = Arc::new(WebServer::new(config));
+    let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+    let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
+
+    let srv = Arc::clone(&server);
+    let handle = tokio::spawn(async move { srv.start_with_shutdown(rx, Some(bound_tx)).await });
+
+    let addr = tokio::time::timeout(Duration::from_secs(3), bound_rx)
+        .await
+        .expect("bound_rx timeout")
+        .expect("bound_rx dropped");
+    assert!(
+        server.is_running(),
+        "server should report running=true while serving"
+    );
+
+    // Send a real HTTP request to confirm axum::serve is active.
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect to running web server");
+    stream
+        .write_all(b"GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write HTTP request");
+    let mut buf = vec![0u8; 256];
+    let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf))
+        .await
+        .expect("read response timeout")
+        .expect("read response");
+    assert!(n > 0, "expected non-empty HTTP response");
+    drop(stream);
+
+    let _ = tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("graceful shutdown timeout")
+        .expect("task join")
+        .expect("server returned error");
+
+    assert!(
+        !server.is_running(),
+        "ServerBackgroundGuard must reset running=false on graceful shutdown"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(addr).await.is_err(),
+        "listener should be closed after graceful shutdown"
+    );
+}
+
+#[tokio::test]
+async fn test_start_with_shutdown_abort_resets_running_via_drop_guard() {
+    let config = WebServerConfig {
+        listen_addr: "127.0.0.1:0".to_string(),
+        ..Default::default()
+    };
+    let server = Arc::new(WebServer::new(config));
+    let (_tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+    let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
+
+    let srv = Arc::clone(&server);
+    let handle = tokio::spawn(async move { srv.start_with_shutdown(rx, Some(bound_tx)).await });
+
+    let _addr = tokio::time::timeout(Duration::from_secs(3), bound_rx)
+        .await
+        .expect("bound_rx timeout")
+        .expect("bound_rx dropped");
+    assert!(server.is_running());
+
+    handle.abort();
+    let _ = handle.await;
+
+    assert!(
+        !server.is_running(),
+        "ServerBackgroundGuard::drop must reset running=false even on task abort"
+    );
+}
+
+#[tokio::test]
+async fn test_start_with_shutdown_invalid_addr_keeps_running_false() {
+    let config = WebServerConfig {
+        listen_addr: "definitely-not-an-addr".to_string(),
+        ..Default::default()
+    };
+    let server = WebServer::new(config);
+    let (_tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+    assert!(server.start_with_shutdown(rx, None).await.is_err());
+    assert!(
+        !server.is_running(),
+        "invalid listen addr must not leave running=true or leak status loop"
+    );
+}
+
 // ============================================================
 // dispatch_outbound
 // ============================================================

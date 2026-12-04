@@ -912,6 +912,14 @@ async fn bare_forward_stream(
     started: Instant,
     caller: Option<&ProxyCaller>,
 ) -> Response {
+    let shutdown_token = state.event_hub.shutdown_token();
+    if shutdown_token.is_cancelled() {
+        return error_response(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "server shutting down".to_string(),
+            "server_error",
+        );
+    }
     let mut rx = provider.chat_stream(&messages, &req.tools, &execution_model, &options);
     let id = completion_id();
     let model_echo = req.model.clone().unwrap_or_default();
@@ -931,7 +939,18 @@ async fn bare_forward_stream(
     // 回落非流式合成 SSE，不把本地能力缺口伪装成上游故障（此前直接 502
     // "not implemented"，请求死在本进程未出网；agent 链路 llm_bridge 同判
     // 同源回落，两条链路行为对齐）。
-    let first = match rx.recv().await {
+    let first_opt = tokio::select! {
+        biased;
+        _ = shutdown_token.cancelled() => {
+            return error_response(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "server shutting down".to_string(),
+                "server_error",
+            );
+        }
+        item = rx.recv() => item,
+    };
+    let first = match first_opt {
         Some(Ok(c)) => c,
         Some(Err(e)) => {
             if nemesis_providers::router::is_stream_unsupported(&e) {
@@ -999,42 +1018,64 @@ async fn bare_forward_stream(
         loop {
             let chunk = match pending.take() {
                 Some(c) => c,
-                None => match rx.recv().await {
-                    Some(Ok(c)) => c,
-                    Some(Err(e)) => {
-                        // 中途断流：带内注记 + 合成 stop（worker 侧 J1 把
-                        // 无终态断流当完整 stop——静默截断不可见）。
-                        let err_msg = e.to_string();
-                        record_proxy_usage(
-                            ds_block.as_deref(),
-                            ProxyUsageRecord {
-                                execution_model: &execution_model_stream,
-                                usage: None,
-                                latency_ms: started.elapsed().as_millis() as u64,
-                                is_streaming: true,
-                                status_code: 500,
-                                error_message: Some(&err_msg),
-                                session_key: sk_block.clone(),
-                                trace_id: tid_block.clone(),
-                            },
-                        );
-                        tracing::warn!(
-                            "[OpenAI-compat] 裸转发流中断：model={execution_model_stream} {e}"
-                        );
-                        yield Ok::<_, Infallible>(SseEvent::default().data(bare_chunk_json(
-                            &id,
-                            &model_echo,
-                            serde_json::json!({ "content": format!("\n\n[nemesis bare-forward upstream error: {e}]") }),
-                            None,
-                        )));
-                        yield Ok(SseEvent::default().data(bare_final_chunk_json(
-                            &id, &model_echo, "stop", None,
-                        )));
-                        finish_sent = true;
-                        break;
+                None => {
+                    let next = tokio::select! {
+                        biased;
+                        _ = shutdown_token.cancelled() => {
+                            tracing::debug!(
+                                "[OpenAI-compat] 裸转发流随停机收口：model={execution_model_stream}"
+                            );
+                            yield Ok::<_, Infallible>(SseEvent::default().data(bare_chunk_json(
+                                &id,
+                                &model_echo,
+                                serde_json::json!({ "content": "\n\n[nemesis server shutting down]" }),
+                                None,
+                            )));
+                            yield Ok(SseEvent::default().data(bare_final_chunk_json(
+                                &id, &model_echo, "stop", None,
+                            )));
+                            finish_sent = true;
+                            break;
+                        }
+                        item = rx.recv() => item,
+                    };
+                    match next {
+                        Some(Ok(c)) => c,
+                        Some(Err(e)) => {
+                            // 中途断流：带内注记 + 合成 stop（worker 侧 J1 把
+                            // 无终态断流当完整 stop——静默截断不可见）。
+                            let err_msg = e.to_string();
+                            record_proxy_usage(
+                                ds_block.as_deref(),
+                                ProxyUsageRecord {
+                                    execution_model: &execution_model_stream,
+                                    usage: None,
+                                    latency_ms: started.elapsed().as_millis() as u64,
+                                    is_streaming: true,
+                                    status_code: 500,
+                                    error_message: Some(&err_msg),
+                                    session_key: sk_block.clone(),
+                                    trace_id: tid_block.clone(),
+                                },
+                            );
+                            tracing::warn!(
+                                "[OpenAI-compat] 裸转发流中断：model={execution_model_stream} {e}"
+                            );
+                            yield Ok::<_, Infallible>(SseEvent::default().data(bare_chunk_json(
+                                &id,
+                                &model_echo,
+                                serde_json::json!({ "content": format!("\n\n[nemesis bare-forward upstream error: {e}]") }),
+                                None,
+                            )));
+                            yield Ok(SseEvent::default().data(bare_final_chunk_json(
+                                &id, &model_echo, "stop", None,
+                            )));
+                            finish_sent = true;
+                            break;
+                        }
+                        None => break,
                     }
-                    None => break,
-                },
+                }
             };
             // delta 帧：content / reasoning_content / tool_calls 同帧可并。
             let mut delta = serde_json::Map::new();

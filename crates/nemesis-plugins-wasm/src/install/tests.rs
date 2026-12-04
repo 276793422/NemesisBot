@@ -124,7 +124,7 @@ async fn install_missing_source_dir_fails() {
 async fn install_missing_manifest_fails() {
     let (_ws, mgr) = fresh();
     let inst = installer(&mgr);
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     let err = inst
         .install(dir.path(), true)
         .await
@@ -136,7 +136,7 @@ async fn install_missing_manifest_fails() {
 async fn install_unsigned_strict_rejected() {
     let (_ws, mgr) = fresh();
     let inst = installer(&mgr);
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     let src = stage(dir.path(), DECLARATIVE_PANEL_TOML, None);
     let err = inst
         .install(&src, false)
@@ -158,7 +158,7 @@ async fn install_approver_rejection_carries_note() {
         }),
         None,
     );
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     let src = stage(dir.path(), DECLARATIVE_PANEL_TOML, None);
     let err = inst
         .install(&src, true)
@@ -175,7 +175,7 @@ async fn install_approver_rejection_carries_note() {
 async fn install_bad_connector_toml_fails_closed() {
     let (_ws, mgr) = fresh();
     let inst = installer(&mgr);
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     let src = stage(dir.path(), DECLARATIVE_PANEL_TOML, None);
     std::fs::write(src.join("connector.toml"), "this is [not a connector").expect("write");
     let err = inst
@@ -193,7 +193,7 @@ async fn install_sha_mismatch_rejected() {
     let inst = installer(&mgr);
     // 载荷在盘但 manifest sha 与内容不符（stage 写的 sha 是对的——手工改坏）。
     let bytes = b"garbage wasm";
-    let dir2 = tempfile::tempdir().expect("tmp2");
+    let dir2 = crate::test_support::test_tempdir();
     let src = stage(dir2.path(), TOOL_TOML_BODY, Some(bytes));
     let raw = std::fs::read_to_string(src.join("plugin.toml")).expect("read");
     // 记账 sha 首个 hex 位改写（长度不变，64 位形态仍合法，值必不同）。
@@ -225,7 +225,7 @@ async fn install_wasm_filename_escape_rejected() {
         use sha2::{Digest, Sha256};
         hex::encode(Sha256::digest(b"garbage wasm"))
     };
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).expect("mkdir");
     std::fs::write(
@@ -243,7 +243,7 @@ async fn install_wasm_filename_escape_rejected() {
 async fn install_oversize_wasm_rejected() {
     let (_ws, mgr) = fresh();
     let inst = installer(&mgr);
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     // 64MiB+1 零字节文件（稀疏写不为零时也是超限——metadata.len 判定）。
     let big = vec![0u8; (WASM_MAX_BYTES + 1) as usize];
     let src = dir.path().join("src");
@@ -266,7 +266,7 @@ async fn install_oversize_wasm_rejected() {
 async fn install_invalid_wasm_fails_at_compile() {
     let (_ws, mgr) = fresh();
     let inst = installer(&mgr);
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     // 垃圾字节 + 正确 sha：过 ③，死在 ⑥ 编译（manifest 自带 sha，不经
     // stage 补写以免重复键）。
     let sha = {
@@ -297,7 +297,7 @@ async fn install_invalid_wasm_fails_at_compile() {
 async fn declarative_panel_full_funnel_roundtrip() {
     let (ws, mgr) = fresh();
     let inst = installer(&mgr);
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     let src = stage(dir.path(), DECLARATIVE_PANEL_TOML, None);
     let outcome = install_ok(&inst, &src, true).await;
     assert_eq!(outcome.slug, "decl-panel");
@@ -436,7 +436,7 @@ async fn set_enabled_missing_payload_fails() {
 async fn set_enabled_off_unregisters_and_writes_switch() {
     let (ws, mgr) = fresh();
     let inst = installer(&mgr);
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     let src = stage(dir.path(), DECLARATIVE_PANEL_TOML, None);
     install_ok(&inst, &src, true).await;
     inst.set_enabled("decl-panel", true).await.expect("enable");
@@ -463,7 +463,7 @@ async fn load_all_respects_switches() {
     assert_eq!(inst.load_all().await, 0);
 
     // 装一个声明式面板：开关关 → 不装载。
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     let src = stage(dir.path(), DECLARATIVE_PANEL_TOML, None);
     install_ok(&inst, &src, true).await;
     assert_eq!(inst.load_all().await, 0, "开关关 = 不装载");
@@ -516,7 +516,7 @@ http = { method = "GET", path = "/quote" }
 async fn bundled_connector_registered_and_recorded() {
     let (ws, mgr) = fresh();
     let inst = installer(&mgr);
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     let src = stage(dir.path(), DECLARATIVE_PANEL_TOML, None);
     std::fs::write(src.join("connector.toml"), CONNECTOR_TOML).expect("write");
     install_ok(&inst, &src, true).await;
@@ -564,7 +564,7 @@ async fn tool_payload_funnel_and_metadata_reconcile() {
         return;
     };
     let bytes = std::fs::read(&wasm).expect("read");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     let src = stage(dir.path(), TOOL_TOML_BODY, Some(&bytes));
     let outcome = install_ok(&inst, &src, true).await;
     assert_eq!(outcome.trust, PluginTrustState::ReviewRequired);
@@ -628,7 +628,7 @@ async fn observer_payload_funnel_skips_probe() {
         return;
     };
     let bytes = std::fs::read(&wasm).expect("read");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     let toml = "api-version = 1\nslug = \"activity-log\"\nkind = \"observer\"\nname = \"A\"\nversion = \"0.1.0\"\n";
     let src = stage(dir.path(), toml, Some(&bytes));
     install_ok(&inst, &src, true).await;
@@ -655,7 +655,7 @@ async fn policy_payload_funnel_reconciles_points() {
         return;
     };
     let bytes = std::fs::read(&wasm).expect("read");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     let toml = "api-version = 1\nslug = \"policy-sample\"\nkind = \"policy\"\nname = \"P\"\nversion = \"0.1.0\"\n";
     let src = stage(dir.path(), toml, Some(&bytes));
     install_ok(&inst, &src, true).await;
@@ -688,7 +688,7 @@ fn eight_short_name_detection() {
 
 #[test]
 fn resilient_remove_dir_all_semantics() {
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     // 不存在 = Ok(false)（首装/已删）。
     assert!(
         !resilient_remove_dir_all(&dir.path().join("absent")).expect("absent"),
@@ -728,7 +728,7 @@ async fn corrupted_lockfile_fails_install_late() {
     // 预置损坏 lockfile → update_lockfile 诚实报错（静默重置会丢安装历史）。
     std::fs::write(mgr.plugins_dir().join("lockfile.json"), "{corrupted json")
         .expect("write corrupted");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     let src = stage(dir.path(), DECLARATIVE_PANEL_TOML, None);
     let err = inst
         .install(&src, true)
@@ -831,7 +831,7 @@ async fn wasm_filename_forms() {
         src
     };
     // 合法纯文件名过闸（sha 记账正确）——死在编译（垃圾字节）。
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     let src = mk(dir.path(), "custom.wasm", b"garbage wasm");
     let err = inst
         .install(&src, true)
@@ -842,7 +842,7 @@ async fn wasm_filename_forms() {
     // C: 盘符形态的平台语义分叉（文件名纯度闸先于读盘）：Windows 下
     // `C:x.wasm` 是盘符相对 → 纯文件名闸拒；POSIX 下只是含冒号的合法
     // 文件名 → 直通读盘，死于编译（与 custom.wasm 同臂）。
-    let dir2 = tempfile::tempdir().expect("tmp2");
+    let dir2 = crate::test_support::test_tempdir();
     let src2 = mk(dir2.path(), "C:evil.wasm", b"garbage wasm");
     let err2 = inst
         .install(&src2, true)
@@ -898,7 +898,7 @@ async fn install_with_overrides_approver_and_injects_reason() {
         return;
     };
     let bytes = std::fs::read(&wasm).expect("read");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_support::test_tempdir();
     let src = stage(dir.path(), TOOL_TOML_BODY, Some(&bytes));
 
     // 覆盖面拒绝 → Rejected；论证确实到达审批面（review 注入值）。

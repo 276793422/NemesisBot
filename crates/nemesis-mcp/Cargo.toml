@@ -18,6 +18,10 @@ base64 = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
 reqwest = { workspace = true }
+# BUG-20261202-049：自引用检测的 bare-name 形态（`command: "nemesisbot"`）
+# 依赖 PATH 解析——canonicalize 只按 cwd 解析必 Err → 防护对该形态无牙。
+# which 是 PATH+PATHEXT 解析的既定真相源（nemesis-lsp/nemesis-browser 同源）。
+which = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }

@@ -10,7 +10,7 @@ use super::*;
 /// 保持旧行为（按进程 cwd 解析，基线/测试形态）。读族（read/list/delete/
 /// create_dir/delete_dir）此前不走本入口，exe 直启（cwd=部署目录）形态下
 /// 相对路径全部 File not found，且 restrict=true 时无第二道闸。
-/// 起 loop 写后钩子（format-on-save / 诊断回灌）同源
+/// loop 写后钩子（format-on-save / 诊断回灌）同源
 /// 消费本入口——执行器与钩子统一定义，故 pub(crate)。
 pub(crate) fn resolve_tool_path(
     path: &str,
@@ -26,8 +26,11 @@ pub(crate) fn resolve_tool_path(
 /// 知识库重定向（天工系统，2026-12-02「以知识库为主」）完整链：围栏前
 /// redirect（绝对路径命中——restrict=true 时围栏外的命中路径先改写成
 /// 解析后路径才能进围栏）→ resolve_tool_path（相对路径锚定边界根 +
-/// 围栏闸）→ 围栏后 redirect（相对路径锚定后的二次命中）。redirect
-/// 纯函数幂等（改写结果不在 code_root 子树内恒原样），两段调用无害。
+/// 围栏闸）→ 围栏后 redirect（相对路径锚定后的二次命中）→ **产物回流
+/// 同一围栏闸复检**（BUG-20261204-030：镜像树内链接条目使词法合法的
+/// 镜像路径 OS 落点越授权根，前臂同形态被 canonicalize 拒，后臂必须
+/// 同闸——两臂语义一致）。redirect 纯函数幂等（改写结果不在 code_root
+/// 子树内恒原样），两段调用无害。
 /// 读/写形态从 `family` 派生（Read 族→读侧语义、WriteDelete 族→写侧
 /// 语义——三件套读写均镜像为主、普通文件读侧本地优先写侧恒本地，见
 /// [`crate::knowledge::KnowledgeRedirectFlavor`]）。knowledge 缺席
@@ -45,9 +48,12 @@ pub(crate) fn resolve_tool_path_with_redirect(
     };
     let pre = crate::knowledge::maybe_redirect_path(Path::new(path), knowledge, flavor);
     let resolved = resolve_tool_path(&pre.to_string_lossy(), boundary, family)?;
-    Ok(crate::knowledge::maybe_redirect_path(
-        &resolved, knowledge, flavor,
-    ))
+    let redirected = crate::knowledge::maybe_redirect_path(&resolved, knowledge, flavor);
+    // BUG-20261204-030：后臂产物回流同一围栏闸复检——镜像路径词法在
+    // info_root 内 ≠ OS 实际落点在 info_root 内（末段链接条目解引用落点
+    // 任意），前臂（绝对入参）同形态被 canonicalize 拒、后臂此前无人复检
+    // = 同一文件两种入参写法安全答案相反。
+    resolve_tool_path(&redirected.to_string_lossy(), boundary, family)
 }
 
 /// preview 侧路径解析（best-effort）：与 execute 同链（复用
@@ -342,7 +348,9 @@ impl std::fmt::Debug for WorkspaceBoundary {
     }
 }
 
-/// 校验 `path` 是否落在边界内，返回归一后的路径供后续 IO 使用。
+/// 校验 `path` 是否落在边界内，restrict 下返回**已解析形态**供后续 IO
+/// 使用（BUG-20261204-038：S24 同款收编到活路径——校验过的就是打开的，
+/// 消除「校验形态 ≠ IO 打开形态」表示漂移；restrict=false 恒等原始 join）。
 ///
 /// 相对路径先 join 到边界根；双侧 `canonicalize_for_compare` 归一（防
 /// symlink escape + Windows 8.3 短名/大小写失配误拒——RUNNER~1 家族），
@@ -421,14 +429,15 @@ pub fn validate_workspace_path(
     let resolved = canonicalize_for_compare(&canonical);
     let ws = canonicalize_for_compare(&boundary.root);
     if resolved.starts_with(&ws) {
-        return Ok(canonical);
+        // BUG-20261204-038：restrict 下返回已解析形态（S24 同款收编活路径）。
+        return Ok(resolved);
     }
     // 附加放行根：与主根同一套 canonicalize 防护（symlink escape /
     // 8.3 短名 / 最长存在祖先），任一根命中即放行。
     for extra in &boundary.extra_roots {
         let extra_canon = canonicalize_for_compare(extra);
         if resolved.starts_with(&extra_canon) {
-            return Ok(canonical);
+            return Ok(resolved);
         }
     }
     // editor 放行开关闸：传**归一后**路径（逃逸/8.3 形态
@@ -436,7 +445,7 @@ pub fn validate_workspace_path(
     if let Some(gate) = &boundary.editor_gate
         && gate(&resolved.to_string_lossy(), family.is_write_delete())
     {
-        return Ok(canonical);
+        return Ok(resolved);
     }
     Err(format!(
         "access denied: path '{}' is outside the workspace",
@@ -576,10 +585,17 @@ impl Tool for WriteFileTool {
 
 /// A tool that lists the contents of a directory.
 ///
-/// FT：可携带工作区边界（同 [`ReadFileTool`] 注记）。
+/// FT：可携带工作区边界（同 [`ReadFileTool`] 注记）。知识库合并视图
+/// （2026-12-04 用户拍板 A）：knowledge 在场且目录落 code_root 子树时，
+/// 物理列表并入镜像同 rel 目录条目（本地缺席的名字补进，不打来源
+/// 标记）——「以知识库为主」写恒镜像后 list 验证链自洽（写完 list
+/// 看得到，不再误判写丢重写循环）；本地目录缺席但镜像有货（天工分层
+/// 综合建的纯文档目录）= 列镜像条目而非 Directory not found。
+/// knowledge=None 行为与引入前一致。
 #[derive(Default)]
 pub struct ListDirectoryTool {
     boundary: Option<Arc<WorkspaceBoundary>>,
+    knowledge: Option<Arc<crate::knowledge::KnowledgeHandle>>,
 }
 
 impl ListDirectoryTool {
@@ -587,7 +603,17 @@ impl ListDirectoryTool {
     pub fn with_boundary(boundary: Arc<WorkspaceBoundary>) -> Self {
         Self {
             boundary: Some(boundary),
+            knowledge: None,
         }
+    }
+
+    /// 知识库合并视图接线（registry 生产形态注入；重复调用覆盖）。
+    pub fn with_knowledge(
+        mut self,
+        knowledge: Option<Arc<crate::knowledge::KnowledgeHandle>>,
+    ) -> Self {
+        self.knowledge = knowledge;
+        self
     }
 }
 
@@ -615,6 +641,34 @@ impl Tool for ListDirectoryTool {
         let path = resolve_tool_path(&path, self.boundary.as_deref(), FenceOpFamily::Read)?;
 
         if !path.exists() {
+            // 纯镜像目录臂（2026-12-04 A）：本地目录缺席但镜像同 rel 目录
+            // 有货（天工分层综合建的文档目录）→ 列镜像条目而非报错；镜像
+            // 也空（含 knowledge=None / enabled=false / 子树外）→ 维持原
+            // 报错文案逐字节不变。
+            let mirror = match &self.knowledge {
+                Some(k) => crate::knowledge::mirror_dir_missing_entries(
+                    &path,
+                    &std::collections::HashSet::new(),
+                    &k.get(),
+                ),
+                None => Vec::new(),
+            };
+            if !mirror.is_empty() {
+                let listing: Vec<String> = mirror
+                    .into_iter()
+                    .map(|(name, kind, size)| {
+                        // kind 由 mirror 面给出（链接不透目标元数据）；
+                        // link 无 size 段——与物理清单 [link] 行逐字节同形。
+                        let size_part = if kind == "link" {
+                            String::new()
+                        } else {
+                            format!(" ({} bytes)", size)
+                        };
+                        format!("{} [{}]{}", name, kind, size_part)
+                    })
+                    .collect();
+                return Ok(listing.join("\n"));
+            }
             return Err(format!("Directory not found: {}", path.display()));
         }
 
@@ -622,24 +676,59 @@ impl Tool for ListDirectoryTool {
             return Err(format!("Path is not a directory: {}", path.display()));
         }
 
-        let mut entries = tokio::fs::read_dir(path)
+        let mut entries = tokio::fs::read_dir(path.clone())
             .await
             .map_err(|e| format!("Failed to read directory: {}", e))?;
 
         let mut listing = Vec::new();
+        let mut physical_names = std::collections::HashSet::new();
         while let Some(entry) = entries
             .next_entry()
             .await
             .map_err(|e| format!("Entry error: {}", e))?
         {
             let name = entry.file_name().to_string_lossy().to_string();
-            let metadata = entry
-                .metadata()
+            // 链接条目标 [link] 不透目标元数据（BUG-20261204-028；
+            // BUG-20261204-034 前提勘误）：DirEntry::metadata 是 lstat
+            // 语义（**不**跟随链接，junction/dir-symlink 返回 reparse 点
+            // 自身 is_dir=false len=0），界外目标 size/type 本就不经本清单
+            // 泄漏——本修复的真实收益是形态修正：旧实现把链接错标成
+            // `[file] (0 bytes)` 误导模型选型。[link] 标签保持，理由换真。
+            // file_type() 不穿越链接，判定用链接自身形态。
+            let file_type = entry
+                .file_type()
                 .await
-                .map_err(|e| format!("Metadata error: {}", e))?;
-            let type_tag = if metadata.is_dir() { "dir" } else { "file" };
-            let size = metadata.len();
-            listing.push(format!("{} [{}] ({} bytes)", name, type_tag, size));
+                .map_err(|e| format!("Entry error: {}", e))?;
+            let (type_tag, size) = if file_type.is_symlink() {
+                ("link".to_string(), None)
+            } else {
+                let metadata = entry
+                    .metadata()
+                    .await
+                    .map_err(|e| format!("Metadata error: {}", e))?;
+                let tag = if metadata.is_dir() { "dir" } else { "file" };
+                (tag.to_string(), Some(metadata.len()))
+            };
+            let size_part = size.map(|s| format!(" ({} bytes)", s)).unwrap_or_default();
+            // 知识库合并视图（2026-12-04 A）：物理在场的名字（含 link 形态
+            // ——名字已被本地面占住）不让镜像同名条目重复出现。
+            physical_names.insert(name.clone());
+            listing.push(format!("{} [{}]{}", name, type_tag, size_part));
+        }
+        // 知识库合并视图（2026-12-04 A）：镜像同 rel 目录条目中本地缺席
+        // 的名字补进（物理目录存在时的合并臂；纯镜像目录见上方早退分支）。
+        // kind 直用镜像面结果（链接标 [link] 无 size——与上方物理行同形）。
+        if let Some(k) = &self.knowledge {
+            for (name, kind, size) in
+                crate::knowledge::mirror_dir_missing_entries(&path, &physical_names, &k.get())
+            {
+                let size_part = if kind == "link" {
+                    String::new()
+                } else {
+                    format!(" ({} bytes)", size)
+                };
+                listing.push(format!("{} [{}]{}", name, kind, size_part));
+            }
         }
 
         if listing.is_empty() {
@@ -762,7 +851,7 @@ pub(super) fn extract_edit_args(args: &str) -> Result<(String, String, String, b
 }
 
 /// 单条编辑替换决策的**单一真相源**（纯函数）——
-/// `edit_file`与 `multiedit`共用同一套匹配语义： 多命中
+/// `edit_file`与 `multiedit`共用同一套匹配语义：多命中
 /// 歧义提示 → 全量替换 → 五级模糊级联。错误文案与历史 edit_file
 /// 行为逐字一致（测试锁死）。
 pub(crate) struct EditOutcome {
@@ -823,7 +912,7 @@ pub(crate) fn apply_edit_to_content(
 
     // replace_all=true → 全部替换。注意 Rust 语义：`replacen(…, 0)` 是
     // 「最多换 0 处」（什么都不换）而非全量——全量是 `str::replace`
-    // （实施计划该处笔误，已按 核实现修订）。
+    // （实施计划该处笔误，已按核实现修订）。
     let new_content = if replace_all {
         content.replace(old_text, new_text)
     } else {

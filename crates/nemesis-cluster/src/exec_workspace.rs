@@ -78,7 +78,7 @@ impl Drop for AssemblingMarker {
 /// 基线 sidecar（工作副本内持久化——任务终结时 diff 的对照清单）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BaselineSidecar {
-    /// master 派发时下发的基线 commit hex（变更集申报原样回带， 归属校验用）。
+    /// master 派发时下发的基线 commit hex（变更集申报原样回带，归属校验用）。
     pub baseline_commit: String,
     /// 基线树清单（master TransferBegin.files 原样；空树 = 空 vec）。
     pub files: Vec<TransferFileEntry>,
@@ -543,7 +543,7 @@ pub fn sweep_exec_residual(
 /// 周期残留清扫间隔（30 分钟）。
 pub const RESIDUAL_SWEEP_PERIOD_SECS: u64 = 1800;
 
-/// 周期残留清扫线程（BUG- D， 实证 1.5h 死等）：残留 exec
+/// 周期残留清扫线程（BUG- D，实证 1.5h 死等）：残留 exec
 /// 目录此前只有 worker 启动清扫一条路——终态钩子组装失败后「必须重启
 /// worker」才能恢复。30 分钟周期兜底；活跃任务经 `is_running` 跳过。
 /// 独立 std::thread（清扫是纯阻塞 fs 工作，不依赖 tokio 运行时存活）。

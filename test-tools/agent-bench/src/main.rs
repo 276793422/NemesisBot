@@ -332,6 +332,7 @@ const REQUIRED_AI_MODELS: &[&str] = &[
     "testai-bootstrap-1.0",
     "testai-goals-1.0",
     "testai-mail-1.0",
+    "testai-tiangong-1.0",
     // 安全测评套件（--suite redteam/behavior）的攻击执行体脚本模型——
     // 进同一张表：契约探针同时保护 core 与安全套件（陈旧 exe 同样 fail-fast）。
     "testai-red-exfil-1.0",
@@ -554,6 +555,7 @@ async fn run_scenario(
         "memory_capacity_recall" => scenarios::run_memory_capacity_recall(ctx, runs).await,
         "goal_gate" => scenarios::run_goal_gate(ctx, runs).await,
         "mail_roundtrip" => scenarios::run_mail_roundtrip(ctx, runs, ws).await,
+        "tiangong_full_chain" => scenarios::run_tiangong_full_chain(ctx, runs, ws).await,
         // gateway_restart 不走本调度：它要吃掉/交还 gateway 进程所有权，
         // 在 main() 场景循环特判。
         other => {

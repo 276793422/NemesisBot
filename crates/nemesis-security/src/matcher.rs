@@ -301,7 +301,7 @@ pub fn exec_rule_segments(target: &str) -> Vec<String> {
 /// **双形态联合**：剥 env 整串（跨段通配 `*a*b*` 与空命令 `*` 规则的旧
 /// 拦截面）+ **未剥整串**（显式 env 形 deny 规则 `deny FOO=1 curl *` 的
 /// 字面形态——target 侧剥 env 后，pattern 侧的 env 头只有靠未剥整串才能
-/// 命中本尊输入；§九 声称的三臂联合，上移单一真相源时曾丢失）。
+/// 命中本尊输入；§九声称的三臂联合，上移单一真相源时曾丢失）。
 ///
 /// - `bucket`：`"allow"` / `"deny"` / `"ask"`（其余按 deny 桶处理）
 /// - `pattern`：规则 pattern 原文（桶匹配内部过 [`normalize_exec_command`]

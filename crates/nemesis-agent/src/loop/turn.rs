@@ -83,7 +83,7 @@ pub struct DetachedOpts<'a> {
     /// 子代理可用工具白名单（工具名集合）。`None` / 空 = 继承主 loop
     /// 全量供给（仍经 tier 过滤）。由 `effective_tool_defs` 消费。
     pub allowed_tools: Option<&'a [&'a str]>,
-    /// 嵌套深度（0 = 顶层 spawn）。 消费两处：`run_detached` 把它写到
+    /// 嵌套深度（0 = 顶层 spawn）。消费两处：`run_detached` 把它写到
     /// instance（`detached_depth`），SpawnTool 层执行
     /// `agents.subagent.max_depth` 深度限制（`parent+1 > max_depth` 拒绝）；
     /// 后台化续行时同值透传。
@@ -124,7 +124,7 @@ pub struct DetachedOpts<'a> {
     pub cancel_token: Option<Arc<tokio_util::sync::CancellationToken>>,
     /// 子代理可见性：注册表条目 id。Some = 回合结束时把终态回写
     /// 注册表（Cancelled > Done > Failed 裁决 + 轮数/摘要摘录）；None =
-    /// 零动作（/ headless 等无注册表路径行为不变）。
+    /// 零动作（headless 等无注册表路径行为不变）。
     pub registry_id: Option<String>,
     /// v3 批次 3（B7，2026-11-28）：**报文归因键**——合成
     /// ConversationStart 事件的 `session_key` 字段改用本值（观察者按它
@@ -153,7 +153,7 @@ impl AgentLoop {
     /// `agents.small_model` / 无资格 / 首条消息缺失 → 不 spawn（返回 None）。
     /// 返回 JoinHandle 供测试 await；生产调用点丢弃句柄。
     ///
-    /// 循环策略槽（WASM 样板工程， 单点回调形态对照）：标题回调在槽
+    /// 循环策略槽（WASM 样板工程，单点回调形态对照）：标题回调在槽
     /// 则整段接管生成（small_model 前置不再必需——回调自带生成来源）；
     /// 无回调走内置小模型路径。两者皆缺 = 不 spawn（原行为）。
     pub(crate) fn spawn_session_title_job(
@@ -327,7 +327,7 @@ impl AgentLoop {
         let start_time = std::time::Instant::now();
 
         // 本 turn 文件变更缓冲从空开始（正常路径上轮 drain 已清；这里
-        // 兜底上轮异常短路未走到 assistant 落盘的残留）。 交付物流水同点
+        // 兜底上轮异常短路未走到 assistant 落盘的残留）。交付物流水同点
         // 同规则兜底。
         self.turn_file_changes.lock().remove(session_key);
         self.turn_deliverables.lock().remove(session_key);
@@ -569,7 +569,7 @@ impl AgentLoop {
         // 这里只补 assistant 行，HD「一轮 = jsonl 恰好 +2 行」不变量由
         // 两处合计维持。
         // 本 turn 声明式文件工具变更随 assistant 行落盘（消息↔文件
-        // 变更映射； 会话级 diff 查看器的数据源）。drain 即清（下 turn
+        // 变更映射；会话级 diff 查看器的数据源）。drain 即清（下 turn
         // 从空开始）；去重规则见 `chat_log::dedup_file_changes`。
         let turn_changes = self.drain_turn_file_changes(session_key);
         // 本 turn 交付物随 assistant 行落盘（前端交付物卡片的数据源；
@@ -964,7 +964,7 @@ impl AgentLoop {
         // 子代理可见性：终态回写注册表。裁决 Cancelled > Done > Failed：
         // 令牌已取消 = 用户「终止」命中（即使事件里已有 Done 也按用户意志记
         // Cancelled）；有 Done = 完成；其余（纯 Error / 空输出）= Failed。
-        // registry_id 未挂载（/ headless 等）= 零动作。
+        // registry_id 未挂载（headless 等）= 零动作。
         if let Some(id) = opts.registry_id.as_deref() {
             let status = if cancel_token.is_cancelled() {
                 crate::subagent_registry::SubagentStatus::Cancelled

@@ -432,7 +432,7 @@ async fn capped_response_body(mut response: reqwest::Response) -> Result<String,
 /// `notifications/progress`、`notifications/message` 等，服务器响应前先推
 /// 进度/日志是 MCP 标准行为）跳过继续读。此前对首个 data 载荷直接
 /// `from_str:<TransportResponse>`：`id` 是必填字段，通知事件反序列化必炸
-/// "missing field `id`"，整个请求硬失败——stdio 侧 分类器
+/// "missing field `id`"，整个请求硬失败——stdio 侧分类器
 /// （`classify_line`）已修的同类问题，HTTP SSE 路径漏配。
 async fn parse_sse_response(
     mut response: reqwest::Response,

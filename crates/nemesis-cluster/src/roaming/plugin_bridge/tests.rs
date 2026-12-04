@@ -39,7 +39,7 @@ fn plugin_absent_keeps_host_snapshot() {
     // 旧插件（无 registry_sync 段）/循环未挂 → 宿主快照原样（旧行为不回归）。
     let host = Some(host_state(true, 1_000, 4, ""));
     assert_eq!(effective_rendezvous_state(host.clone(), None), host);
-    // 宿主快照缺席（循环未挂的 形态）也保持 None。
+    // 宿主快照缺席（循环未挂的形态）也保持 None。
     assert_eq!(effective_rendezvous_state(None, None), None);
 }
 

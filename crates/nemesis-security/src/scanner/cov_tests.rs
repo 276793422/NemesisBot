@@ -476,7 +476,7 @@ fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 #[cfg(windows)]
-// Windows-form test（zip 内容/探测目标都是 clamd.exe，Linux 探测名是 clamd， 约定）
+// Windows-form test（zip 内容/探测目标都是 clamd.exe，Linux 探测名是 clamd，约定）
 #[tokio::test]
 async fn download_success_extracts_and_detects_install_path() {
     let body = zip_bytes(&[("clamav/clamd.exe", b"fake clamd exe")]);

@@ -1061,15 +1061,16 @@ async fn spawn_plan_ready_listener(
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
         let client = reqwest::Client::new(); // 无总超时：SSE 长连接
-        // F1 统一鉴权（2026-09-22）罩到 REST 全部路由后，SSE 裸连会拿 401
-        // JSON（首字节还恰好触发 ready 信号 → 流随即结束 → 「监听器提前
-        // 退出」四连败，CI extended-tests 2026-09-23 案例）。走中间件文档化
-        // 的 EventSource 兜底：?token= 查询参数（与 ws_connect 同一 token）。
-        let url = format!(
-            "http://127.0.0.1:{}/api/events/stream?token={}",
-            port, AUTH_TOKEN
-        );
-        let Ok(resp) = client.get(&url).send().await else {
+        // F1 统一鉴权（2026-09-22）罩到 REST 全部路由；S26（2026-12-02）
+        // 起 query token 载体全面退役（EventSource 兜底已随前端 fetch 化
+        // 删除）——REST/SSE 面只认 X-Auth-Token 头。
+        let url = format!("http://127.0.0.1:{}/api/events/stream", port);
+        let Ok(resp) = client
+            .get(&url)
+            .header("X-Auth-Token", AUTH_TOKEN)
+            .send()
+            .await
+        else {
             return; // 连接失败：接收端 timeout 会如实报失败
         };
         let mut stream = resp.bytes_stream();
@@ -8320,7 +8321,7 @@ async fn main() {
     // 两段（budget.wall_clock_budget_secs=1 秒墙钟闸贯穿）：
     //   ①默认模式熔断：建单（AC 带 <REVIEW_FAIL>）→ 建后停 2s 保证墙钟
     //     必超 → 派 Node-B → 首轮 FAIL 即超预算 → 🛑 停止自动重派转人工。
-    //     断言：🛑 + 超限项 评论、派发数恒 1、状态 in_review。
+    //     断言：🛑 + 超限项评论、派发数恒 1、状态 in_review。
     //   ②无限模式降级：unlimited_mode=true → 预算超限降级为 WARN 继续
     //     （不落 🛑 评论）→ 重派持续；用 auto_review=false 停链（已过闸的
     //     在飞轮次至多再派 1 次，按计数稳定判定）。断言：派发数 ≥3 且稳定
