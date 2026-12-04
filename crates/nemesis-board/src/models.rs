@@ -412,6 +412,39 @@ pub struct Comment {
     pub created_at: i64,
 }
 
+/// 恢复动作系统评论稳定文案（评审窗口锚单一真相源）。
+///
+/// 恢复动作（人工 `review.retrigger` / `board.resume` 续做收口）是对旧轮
+/// 结果的人工处置——处置时刻开启的新一轮评审必须从处置时刻起算轮次窗口
+/// （`board_resume` 与 retrigger 都**不产生新派发行**，最新派发
+/// `dispatched_at` 锚不推进：旧轮 worker 升级声明/挑战块永久命中，重评
+/// 二次停车死循环，NB-49 实证）。构造点（web `review.retrigger` 两臂 +
+/// `board.resume` 完成臂）与消费点（bot 评审窗口 cut 计算）必须引用同一
+/// 常量——文案改动只动这里。
+pub const RECOVERY_RETRIGGER_ESCALATED: &str = "🔁 人工打回升级停车（review.retrigger）";
+pub const RECOVERY_RETRIGGER_REVIEW: &str = "🔁 人工触发重新验收评审（review.retrigger）";
+pub const RECOVERY_RESUME_DONE: &str = "🔄 停车续做（board.resume）完成：";
+pub const RECOVERY_ACTION_MARKERS: &[&str] = &[
+    RECOVERY_RETRIGGER_ESCALATED,
+    RECOVERY_RETRIGGER_REVIEW,
+    RECOVERY_RESUME_DONE,
+];
+
+/// 从评论组提取最新恢复动作时刻（纯函数）：`ctype=System` 且内容含任一
+/// [`RECOVERY_ACTION_MARKERS`] 的最新 `created_at`；无恢复动作 = `None`。
+pub fn latest_recovery_action_at(comments: &[Comment]) -> Option<i64> {
+    comments
+        .iter()
+        .filter(|cm| {
+            cm.ctype == CommentType::System
+                && RECOVERY_ACTION_MARKERS
+                    .iter()
+                    .any(|m| cm.content.contains(m))
+        })
+        .map(|cm| cm.created_at)
+        .max()
+}
+
 /// 时间线条目（表 `activity_log`；details 为 JSON 字符串）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActivityLog {
@@ -775,6 +808,8 @@ pub mod notification_kind {
     pub const TOUCHPOINT_TIMEOUT: &str = "touchpoint_timeout";
     /// 项目汇报包就绪（收口自动产出；收件人 = admin，正文含报告摘要）。
     pub const REPORT_READY: &str = "report_ready";
+    /// 零停车升级行动链异步通知（主链继续流转不阻塞，供用户知情或异步介入）。
+    pub const REMEDIATION_ALERT: &str = "remediation_alert";
 }
 
 /// 站内通知（表 `notification`；收件人是多态 Actor）。

@@ -96,6 +96,20 @@ pub struct ExpertsStore {
     /// 缺席——handle() 的 policy 闭包回落 `ExpertsPolicy::default()`，
     /// 即模式关 + 降级开：无配置读取面时走保守诚实拒绝姿态）。
     config_path: Option<PathBuf>,
+    /// policy 现读缓存（缺陷⑤修复）：`(config mtime, 解析产物)`。
+    /// fresh-read 语义不变——mtime 变化即重读（dashboard/CLI 改键即时
+    /// 生效），mtime 未变走缓存免掉高频全量解析（专家自动阶梯 30s sweep
+    /// 每触发波都过 auto_roster → policy_now，此前每波全量 parse
+    /// config.json = 盘读风暴）。mtime 读失败 = 不缓存走全量解析（保守
+    /// 正确）；读失败策略（Err → Default + WARN）不缓存——照旧每次
+    /// 现读，WARN 限频语义不被本缓存改变。parking_lot Mutex：持锁不跨
+    /// await（policy_now 是同步 fn）。
+    policy_cache: parking_lot::Mutex<
+        Option<(
+            std::time::SystemTime,
+            nemesis_agent::loop_tools::ExpertsPolicy,
+        )>,
+    >,
 }
 
 impl ExpertsStore {
@@ -110,6 +124,7 @@ impl ExpertsStore {
         Self {
             root: workspace.join("experts"),
             config_path: None,
+            policy_cache: parking_lot::Mutex::new(None),
         }
     }
 
@@ -568,23 +583,41 @@ impl ExpertsStore {
     }
 
     /// 专家模式策略现读（2026-11-13 总开关 + 自动降级）：config.json
-    /// `agents.experts` 段 → 契约镜像 `ExpertsPolicy`。每次调用现读
-    ///（fresh-read，spawn 调用稀疏，解析成本可忽略；运行中改键即时生效，
-    /// 无需重启）。config 缺席/损坏 = 回落 `ExpertsPolicy::default()`
+    /// `agents.experts` 段 → 契约镜像 `ExpertsPolicy`。fresh-read 语义
+    /// （运行中改键即时生效，无需重启）由 **mtime 缓存**承载（缺陷⑤
+    /// 修复）：mtime 未变走缓存、变化即重解析——语义不变，盘读消失。
+    /// 背景：专家自动阶梯 30s sweep 每触发波都过 auto_roster →
+    /// policy_now，此前每波全量 parse config.json（spawn 面稀疏调用
+    /// 同样受益）。config 缺席/损坏 = 回落 `ExpertsPolicy::default()`
     ///（模式关 + 降级开——无可靠策略源时走保守姿态，读失败 WARN 一次
-    /// 每调用）。映射是显式 fn 不是 serde（契约两侧字段同形，默认值
-    /// 相等性由单测钉住）。pub(crate)：experts_bridge 的 auto_roster
-    /// 投影同源消费（专家自动阶梯——模式关 = 名册投影为空）。
+    /// 每调用，**不缓存**——损坏是瞬态可修的，修好后下波即恢复）。
+    /// 映射是显式 fn 不是 serde（契约两侧字段同形，默认值相等性由单测
+    /// 钉住）。pub(crate)：experts_bridge 的 auto_roster 投影同源消费
+    ///（专家自动阶梯——模式关 = 名册投影为空）。
     pub(crate) fn policy_now(&self) -> nemesis_agent::loop_tools::ExpertsPolicy {
         let Some(path) = &self.config_path else {
             return nemesis_agent::loop_tools::ExpertsPolicy::default();
         };
+        // mtime 快照（读失败 = None → 走全量解析路径，保守正确）。
+        let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        if let Some(t) = mtime
+            && let Some((cached_t, cached)) = self.policy_cache.lock().as_ref()
+            && *cached_t == t
+        {
+            return cached.clone();
+        }
         match nemesis_config::load_config(path) {
-            Ok(cfg) => nemesis_agent::loop_tools::ExpertsPolicy {
-                enabled: cfg.agents.experts.enabled,
-                degrade: cfg.agents.experts.degrade,
-                notify: cfg.agents.experts.notify,
-            },
+            Ok(cfg) => {
+                let policy = nemesis_agent::loop_tools::ExpertsPolicy {
+                    enabled: cfg.agents.experts.enabled,
+                    degrade: cfg.agents.experts.degrade,
+                    notify: cfg.agents.experts.notify,
+                };
+                if let Some(t) = mtime {
+                    *self.policy_cache.lock() = Some((t, policy.clone()));
+                }
+                policy
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "[experts] config read failed; falling back to default experts policy (mode off)");
                 nemesis_agent::loop_tools::ExpertsPolicy::default()

@@ -1308,6 +1308,11 @@ pub const WORKSPACE_IGNORED_DIRS: &[&str] = &[
     // 上下文、@补全会把树内固定名（chat_log.jsonl/todo.json 等）当项目
     // 文件列出——整树属主，与 logs 同款忽略。
     "agents",
+    // 看板项目树（`board-projects/<项目>/`，2026-12-03）：系统自有子树，
+    // 项目登记时自带 git 基线仓库（`ensure_git_baseline` 对本子树豁免嵌套
+    // 守卫——基线是交付捕获的锚点，缺席 = 交付证据闸必熔断，board-uat3
+    // 计算器R2 实录）。退出本表 = 嵌套 .git 污染 checkpoint 影子库语义。
+    "board-projects",
 ];
 
 /// 文件扩展名忽略（如 `*.jsonl` 会话流水、sqlite 主/侧车文件）。

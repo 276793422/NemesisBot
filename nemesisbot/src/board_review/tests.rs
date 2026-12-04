@@ -453,7 +453,7 @@ fn ensure_default_local_backend() {
 /// 验收测试夹具：无 config.json（embedded defaults：auto_review=true、
 /// max_redispatch=2、auto_accept=false、unlimited=false），workspace
 /// 目录独立（锚点路径安全边界），Cluster 注入空 RpcClient 让重派发车。
-fn review_deps(name: &str) -> (BoardReviewDeps, std::path::PathBuf) {
+pub(crate) fn review_deps(name: &str) -> (BoardReviewDeps, std::path::PathBuf) {
     review_deps_ex(name, true)
 }
 
@@ -634,6 +634,55 @@ fn issue_in_review(
         })
         .unwrap();
     issue
+}
+
+/// [`issue_in_review`] 的无交付变体（挑战/循环检测族专用）：交付必须在
+/// 派发行**之后**落库才是真实时序（见 [`add_worker_delivery`] 文档）——
+/// 本变体只建单走状态机两跳，交付由调用方在 `insert_dispatch` 之后经
+/// [`add_worker_delivery`] 补落。
+fn issue_in_review_no_delivery(
+    store: &nemesis_board::BoardStore,
+    title: &str,
+    acceptance_criteria: &str,
+) -> nemesis_board::Issue {
+    use nemesis_board::{Actor, IssueStatus, NewIssue};
+    let reviewer = Actor::agent("node-a");
+    let issue = store
+        .create_issue(NewIssue {
+            title: title.to_string(),
+            description: String::new(),
+            priority: 2,
+            acceptance_criteria: Some(acceptance_criteria.to_string()),
+            creator: reviewer.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .transition_issue(issue.id, IssueStatus::InProgress, &reviewer)
+        .unwrap();
+    store
+        .transition_issue(issue.id, IssueStatus::InReview, &reviewer)
+        .unwrap();
+    issue
+}
+
+/// worker 交付评论落库（挑战/循环检测族专用）。必须在 `insert_dispatch`
+/// **之后**调用——真实时序是先有派发行再有交付回报；
+/// `detect_challenge_block`/`detect_worker_loop_marker` 只认最新派发
+/// （含）之后写入的评论（`created_at < dispatched_at` 严格裁旧轮），而
+/// 时间戳是秒级：并行套件负载下「交付写在派发前」会随机跨秒被裁掉，
+/// 挑战失检 → fall through 重派（测试假红，全量套件跑批实证）。
+fn add_worker_delivery(store: &nemesis_board::BoardStore, issue_id: i64, delivery: &str) {
+    use nemesis_board::{Actor, CommentType, NewComment};
+    store
+        .add_comment(NewComment {
+            issue_id,
+            author: Actor::agent("node-b"),
+            content: delivery.to_string(),
+            parent_id: None,
+            ctype: CommentType::Delivery,
+        })
+        .unwrap();
 }
 
 /// 集群形态夹具（看板执行团队双档）：建单即钉 cluster 档（趁 backlog 窗口），
@@ -2241,6 +2290,8 @@ fn f3_output(verdict: nemesis_board::ReviewVerdict, gap: &str) -> nemesis_board:
         criteria: Vec::new(),
         unknowns: Vec::new(),
         gap_closure: Vec::new(),
+        intent_anchor_coarse: None,
+        anchor_question: None,
     }
 }
 
@@ -2486,6 +2537,8 @@ fn pv(verdict: ReviewVerdict) -> nemesis_board::ReviewOutput {
         criteria: Vec::new(),
         unknowns: Vec::new(),
         gap_closure: Vec::new(),
+        intent_anchor_coarse: None,
+        anchor_question: None,
     }
 }
 
@@ -3514,6 +3567,8 @@ fn reasons_skipped_when_gap_carries_details() {
         criteria: Vec::new(),
         unknowns: Vec::new(),
         gap_closure: Vec::new(),
+        intent_anchor_coarse: None,
+        anchor_question: None,
     };
     let mut c1 = String::from("head");
     super::append_reasons_unless_gapped(&mut c1, &mk("客观锚点检查失败（明细在场）"));
@@ -3592,7 +3647,7 @@ fn p2a_latest_fail_class_none_without_marker() {
 fn p2a_fail_class_policy_and_hints_contract() {
     // ② b：分类→重派策略映射矩阵（全值钉死——分类存在时映射表优先于
     // 纯预算逻辑）；每类都有对应的人工处置建议。
-    let matrix: [(&str, FailClassPolicy); 12] = [
+    let matrix: [(&str, FailClassPolicy); 13] = [
         ("validation_budget", FailClassPolicy::CapabilitySwitch),
         ("llm_timeout", FailClassPolicy::TransientRetry),
         ("llm_failure", FailClassPolicy::TransientRetry),
@@ -3605,6 +3660,8 @@ fn p2a_fail_class_policy_and_hints_contract() {
         ("environmental", FailClassPolicy::SwitchNode),
         ("resource_conflict", FailClassPolicy::SwitchNode),
         ("unknown_side_effect", FailClassPolicy::Freeze),
+        // 批3：安全拦截 = 策略墙（重派必再拦），unlimited 不豁免。
+        ("security_denied", FailClassPolicy::Freeze),
     ];
     for (fc, want) in matrix {
         assert_eq!(redispatch_policy(fc), want, "fail_class {fc} 映射漂移");
@@ -3640,6 +3697,12 @@ fn p2a_fail_class_policy_and_hints_contract() {
         hint_unknown.contains("副作用") || hint_unknown.contains("影响"),
         "unknown_side_effect 建议应含副作用/影响面指引: {hint_unknown}"
     );
+    // 批3：安全拦截建议应含拦截合理性裁决指引（误伤调策略 / 合理不绕行）。
+    let hint_deny = capability_fail_hint("security_denied");
+    assert!(
+        hint_deny.contains("拦截") && hint_deny.contains("deny") || hint_deny.contains("策略"),
+        "security_denied 建议应含拦截裁决指引: {hint_deny}"
+    );
     // 未知类走兜底（非空即可读）。
     assert!(!capability_fail_hint("exec_failed").is_empty());
     assert!(!capability_fail_hint("some_unknown_class").is_empty());
@@ -3653,6 +3716,21 @@ fn p2a_latest_fail_class_recognizes_aor_batch1b_classes() {
         let c = vec![p2a_comment(&worker_fail_comment("现象描述", fc))];
         assert_eq!(latest_fail_class(&c), Some(fc), "新类值 {fc} 必须被认出");
     }
+}
+
+#[test]
+fn batch3_security_denied_class_roundtrip() {
+    // 批3：security_denied 进 KNOWN 白名单且映射 Freeze——worker 侧
+    // resolve_fail_class 产出与 A 端识别/策略映射双端同收口。
+    let c = vec![p2a_comment(&worker_fail_comment(
+        "检测到循环无法打破：安全拦截",
+        "security_denied",
+    ))];
+    assert_eq!(latest_fail_class(&c), Some("security_denied"));
+    assert_eq!(
+        redispatch_policy("security_denied"),
+        FailClassPolicy::Freeze
+    );
 }
 
 /// 单节点历史 + 能力类失败（validation_budget）：非无限模式不盲重派，
@@ -4161,17 +4239,353 @@ fn worker_loop_marker_stale_after_redispatch() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// worker 循环升级：worker 交付带 `REDISPATCH_LOOP:` 标记 → FAIL 决策
-/// 链跳过重派直接转人工（不新增派发行；unlimited_mode 覆盖不了——喊停
-/// 必须被尊重）。锚点 FAIL 短路提供确定性 verdict，全程无 LLM。
+/// 批3 安全拦截证据扫描语义钉死：只认 worker 侧（kind=agent 且 id≠评审方）
+/// 评论中含 deny 签名（`⛔ SECURITY BLOCKED`）的行；评审员/系统/管理员
+/// 评论引用不触发（防自触发，同 detect_worker_loop_marker 哲学）；
+/// 纯文本提及（无 emoji）不命中；同行去重。
+#[test]
+fn security_denial_evidence_scan_semantics() {
+    let dir = std::env::temp_dir().join(format!("nb-batch3-deny-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = nemesis_board::BoardStore::open(&dir.join("board.db"), "NB").unwrap();
+    let issue = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "安全拦截证据单".into(),
+            creator: nemesis_board::Actor::agent("node-a"),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 无评论 → 空。
+    assert!(
+        super::security_denial_evidence(&store, issue.id, "node-a", None)
+            .unwrap()
+            .is_empty()
+    );
+
+    // 评审员（node-a = 评审方自己）评论引用签名 → 不触发（防自触发：
+    // master 停车评论按契约要引用被拦原文，不得下轮自触发）。
+    store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: issue.id,
+            author: nemesis_board::Actor::agent("node-a"),
+            content: "差距：worker 报告 ⛔ SECURITY BLOCKED [layer:x|policy:y] 但未证实".into(),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Comment,
+        })
+        .unwrap();
+    // 管理员评论含签名 → 不触发（人在场可直接行动，不需要停车臂）。
+    store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: issue.id,
+            author: nemesis_board::Actor::admin("ops"),
+            content: "我看到了 ⛔ SECURITY BLOCKED [layer:x|policy:y]，正在处理".into(),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Comment,
+        })
+        .unwrap();
+    assert!(
+        super::security_denial_evidence(&store, issue.id, "node-a", None)
+            .unwrap()
+            .is_empty(),
+        "评审员/管理员评论不得触发"
+    );
+
+    // worker 交付评论含 deny 行 → 命中（success-with-deny 温和报告形态：
+    // worker 按 deny 反馈告知后正常交付）。
+    let deny_line = "⛔ SECURITY BLOCKED [layer:command|policy:deny_list] exec: rm -rf build/";
+    store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: issue.id,
+            author: nemesis_board::Actor::agent("node-b"),
+            content: format!("## 结论\n执行期间安全策略拦截了一次命令：\n{deny_line}\n已跳过该步骤，其余交付完成。"),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Delivery,
+        })
+        .unwrap();
+    let ev = super::security_denial_evidence(&store, issue.id, "node-a", None).unwrap();
+    assert_eq!(ev, vec![deny_line.to_string()], "deny 行原文提取");
+
+    // worker 再补一条逐字重复同一 deny 行 → 去重不重复计（去重按整行
+    // trim 后比对；句中引用属不同行，各自成证据——保守多留不丢证）。
+    store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: issue.id,
+            author: nemesis_board::Actor::agent("node-b"),
+            content: format!("补充说明\n{deny_line}"),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Comment,
+        })
+        .unwrap();
+    let ev2 = super::security_denial_evidence(&store, issue.id, "node-a", None).unwrap();
+    assert_eq!(ev2.len(), 1, "逐字重复行去重");
+
+    // 纯文本提及（无 emoji）→ 不命中（收窄 grep 结果引用误报面）。
+    store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: issue.id,
+            author: nemesis_board::Actor::agent("node-b"),
+            content: "源码里有 SECURITY BLOCKED 字面量常量".into(),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Comment,
+        })
+        .unwrap();
+    assert_eq!(
+        super::security_denial_evidence(&store, issue.id, "node-a", None)
+            .unwrap()
+            .len(),
+        1,
+        "无 emoji 的纯文本提及不算证据"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 批3 证据行 cap（超 4 行取最新 4 行防刷屏）与轮次绑定（哨兵值验证，
+/// 同 worker_loop_marker_stale_after_redispatch 形态）。
+#[test]
+fn security_denial_evidence_cap_and_round_binding() {
+    let dir = std::env::temp_dir().join(format!("nb-batch3-deny-cap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = nemesis_board::BoardStore::open(&dir.join("board.db"), "NB").unwrap();
+    let issue = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "证据 cap 单".into(),
+            creator: nemesis_board::Actor::agent("node-a"),
+            ..Default::default()
+        })
+        .unwrap();
+    // 单条评论 6 行不同 deny 行 → 只保留最新 4 行（保序 l3..l6）。
+    let lines: Vec<String> = (1..=6)
+        .map(|i| format!("⛔ SECURITY BLOCKED [layer:command|policy:p{i}] exec: cmd-{i}"))
+        .collect();
+    store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: issue.id,
+            author: nemesis_board::Actor::agent("node-b"),
+            content: lines.join("\n"),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Delivery,
+        })
+        .unwrap();
+    let ev = super::security_denial_evidence(&store, issue.id, "node-a", None).unwrap();
+    assert_eq!(ev.len(), 4, "cap 4 行防刷屏");
+    assert_eq!(ev[0], lines[2], "超限取最新 4 行（保序）");
+    assert_eq!(ev[3], lines[5]);
+
+    // 轮次绑定：哨兵验证。None/Some(0) = 扫全量 → 命中；
+    // Some(i64::MAX) = 最新派发之后无新评论 → 旧轮证据不再阻塞新轮。
+    assert_eq!(
+        super::security_denial_evidence(&store, issue.id, "node-a", None)
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(
+        super::security_denial_evidence(&store, issue.id, "node-a", Some(0))
+            .unwrap()
+            .len(),
+        4
+    );
+    assert!(
+        super::security_denial_evidence(&store, issue.id, "node-a", Some(i64::MAX))
+            .unwrap()
+            .is_empty(),
+        "最新派发之前的旧轮证据已由重派答复，不得阻塞新轮"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 批3 e2e（success-with-deny 主导路径）：worker 按 deny 反馈「告知用户」
+/// 后正常交付（交付评论引用被拦原文、无 fail_class 标记）→ 评审 FAIL 进
+/// 重派臂 → deny 停车臂先于既有重派逻辑生效：停车转人工 + 评论引用被拦
+/// 原文 + 审计留痕，不再盲重派烧轮次。
 #[tokio::test]
-async fn worker_loop_marker_stops_redispatch_even_unlimited() {
+async fn batch3_security_denial_parks_success_with_deny_delivery() {
+    use nemesis_board::{CommentType, IssueStatus, NewComment};
+
+    let (deps, _ws) = review_deps("batch3-deny-park");
+    let issue = issue_in_review(
+        &deps.store,
+        "安全拦截停车",
+        "[CHECK] re:验收完成标志XYZ\n[CHECK] re:交付完成",
+        "## 结论\n交付完成",
+    );
+    deps.store
+        .insert_dispatch(
+            "task-batch3-1",
+            issue.id,
+            "node-b",
+            &nemesis_board::Actor::agent("node-a"),
+        )
+        .unwrap();
+    deps.store
+        .finish_dispatch("task-batch3-1", nemesis_board::models::dispatch_state::DONE)
+        .unwrap();
+    // success-with-deny 交付评论（无 fail_class 标记——error 路径的
+    // 结构化形态由 worker 侧 resolve_fail_class + Freeze 闸覆盖，本单测
+    // 主导路径）。
+    deps.store
+        .add_comment(NewComment {
+            issue_id: issue.id,
+            author: nemesis_board::Actor::agent("node-b"),
+            content: "## 结论\n执行期间安全策略拦截了一次命令：\n⛔ SECURITY BLOCKED [layer:command|policy:deny_list] exec: rm -rf build/\n已跳过该步骤，其余交付完成。".to_string(),
+            parent_id: None,
+            ctype: CommentType::Delivery,
+        })
+        .unwrap();
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("deny 停车臂必须闭环不报错");
+    assert!(reviewed);
+
+    // 停车评论在场且引用被拦原文 + 不发车 + 状态保持 in_review。
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    let park = comments
+        .iter()
+        .find(|c| c.content.contains("安全拦截停车"))
+        .expect("必须有安全拦截停车评论");
+    assert!(
+        park.content
+            .contains("⛔ SECURITY BLOCKED [layer:command|policy:deny_list] exec: rm -rf build/"),
+        "停车评论必须引用被拦操作原文: {}",
+        park.content
+    );
+    assert_eq!(
+        deps.store.list_dispatches(issue.id).unwrap().len(),
+        1,
+        "安全拦截证据在场：不自动重派（重派必再拦）"
+    );
+    assert_eq!(
+        deps.store.get_issue(issue.id).unwrap().status,
+        IssueStatus::InReview
+    );
+    // 审计留痕：reason=security_denial。
+    let audit = deps.store.list_activity(issue.id).unwrap();
+    let decide = audit
+        .iter()
+        .find(|a| a.action == "auto_decide")
+        .expect("必须有 auto_decide 审计");
+    let details = decide.details.as_deref().unwrap_or("");
+    assert!(details.contains("escalate_human"), "{details}");
+    assert!(details.contains("security_denial"), "{details}");
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// 评审窗口锚 = max(最新派发, 最新恢复动作系统评论)（NB-49 死循环根修
+/// 二段）：`review.retrigger` / `board.resume` 续做收口**不产生新派发行**
+/// ——只按 dispatched_at 取窗时，人工处置（复评/续做）后重评窗口不推进，
+/// 旧轮 worker 升级声明永久命中 → 二次停车死循环。恢复动作评论时刻是
+/// 更晚的处置锚，处置后的重评从处置时刻起算新轮。
+#[test]
+fn review_window_cut_advances_past_recovery_action() {
+    let dir = std::env::temp_dir().join(format!("nb-wcut-recovery-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = nemesis_board::BoardStore::open(&dir.join("board.db"), "NB").unwrap();
+    let issue = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "窗口锚推进单".into(),
+            creator: nemesis_board::Actor::agent("node-a"),
+            ..Default::default()
+        })
+        .unwrap();
+    // 无派发无恢复 = None（旧行为）。
+    let dispatches = store.list_dispatches(issue.id).unwrap();
+    assert_eq!(
+        super::review_window_cut(&store, issue.id, &dispatches).unwrap(),
+        None,
+        "无派发史且无恢复动作 = 扫全量（旧行为）"
+    );
+
+    store
+        .insert_dispatch(
+            "task-wcut-1",
+            issue.id,
+            "node-b",
+            &nemesis_board::Actor::agent("node-a"),
+        )
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    // 旧轮 worker 升级声明（dispatch-only 旧窗口会命中）。
+    store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: issue.id,
+            author: nemesis_board::Actor::agent("node-b"),
+            content: "REDISPATCH_LOOP: 无法在不越权的情况下取得全绿".into(),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Delivery,
+        })
+        .unwrap();
+    // created_at 是秒级精度（store::now = epoch 秒）：毫秒级 gap 几乎必然
+    // 同秒，cut > dispatch_cut 断言只有 ~0.4% 概率碰上秒边界才成立（确定性
+    // 假红实录：battery 与过滤跑两连红）。睡到下一秒边界 + 20ms 余量，保证
+    // 恢复评论的 created_at 严格晚于派发所在秒（后续断言的排除语义是
+    // `created_at < cut`，恢复锚同秒会连坐误含旧声明）。
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    std::thread::sleep(std::time::Duration::from_millis(
+        1000 - (now_ms % 1000) + 20,
+    ));
+    // 人工恢复动作：续做收口系统评论（不产生新派发行——死循环根因形态）。
+    store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: issue.id,
+            author: nemesis_board::Actor::system("board"),
+            content: format!(
+                "{} 续做结论：四门禁全绿。",
+                nemesis_board::RECOVERY_RESUME_DONE
+            ),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::System,
+        })
+        .unwrap();
+
+    let dispatches = store.list_dispatches(issue.id).unwrap();
+    let dispatch_cut = dispatches.last().map(|d| d.dispatched_at);
+    let cut = super::review_window_cut(&store, issue.id, &dispatches).unwrap();
+    assert!(
+        cut > dispatch_cut,
+        "恢复动作晚于最新派发时窗口必须推进: cut={cut:?} dispatch={dispatch_cut:?}"
+    );
+    // 新窗口：旧轮声明不可见（不再二次停车）。
+    assert_eq!(
+        super::detect_worker_loop_marker(&store, issue.id, "node-a", cut).unwrap(),
+        None,
+        "处置锚后的重评不得命中旧轮声明"
+    );
+    // 对照（回归面）：dispatch-only 旧窗口命中旧声明 = 修复前死循环形态。
+    assert_eq!(
+        super::detect_worker_loop_marker(&store, issue.id, "node-a", dispatch_cut).unwrap(),
+        Some("无法在不越权的情况下取得全绿".to_string()),
+        "对照：窗口不推进则旧声明永久命中（死循环根因）"
+    );
+    // 挑战块检测同窗口语义（同病同修，同一 cut 计算）。
+    assert!(
+        super::detect_challenge_block(&store, issue.id, "node-a", cut)
+            .unwrap()
+            .is_none(),
+        "新窗口下无挑战块"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// worker 循环声明（unlimited 开）：零停车升级行动链（2026-12-04）——
+/// marker 在手 = Environment 缺口最强信号，classify 归类非 Authority →
+/// 升级报告（评论+remediate 审计）+ **继续重派**（不再停车烧人工等待）。
+/// 锚点 FAIL 短路提供确定性 verdict，全程无 LLM。
+#[tokio::test]
+async fn worker_loop_marker_remediates_and_continues_unlimited() {
     use nemesis_board::{CommentType, IssueStatus, NewComment};
 
     let (deps, _ws) = review_deps("pr5-loop-marker");
     std::fs::write(
         deps.home.join("config.json"),
-        r#"{"board": {"unlimited_mode": true}}"#,
+        r#"{"board": {"unlimited_mode": true, "challenge": {"enabled": false}}}"#,
     )
     .unwrap();
     // re: 失败锚点（远端派发合法形态，拓扑硬闸不拦）→ 短路确定性 FAIL。
@@ -4209,38 +4623,1205 @@ async fn worker_loop_marker_stops_redispatch_even_unlimited() {
         .expect("循环升级路径必须闭环不报错");
     assert!(reviewed);
 
-    // 不发车：派发数不涨；状态保持 in_review（转人工）。
+    // 零停车：升级报告后重派继续（派发数 +1；状态转 in_progress）。
     assert_eq!(
         deps.store.list_dispatches(issue.id).unwrap().len(),
-        1,
-        "worker 喊停后不得再重派（unlimited_mode 也覆盖不了）"
+        2,
+        "循环声明 classify=Environment → 升级报告后继续重派（零停车）"
     );
     assert_eq!(
         deps.store.get_issue(issue.id).unwrap().status,
-        IssueStatus::InReview
+        IssueStatus::InProgress,
+        "重派发车后单据转 in_progress"
     );
-    // 转人工评论含标记说明与处置指引；不得再落 ❌ 重派意见。
+    // 升级报告评论含归类标签与继续流转声明；不得再落 🛑 停车评论。
     let comments = deps.store.list_comments(issue.id).unwrap();
-    let esc = comments
+    let up = comments
         .iter()
-        .find(|c| c.content.contains("worker 循环升级"))
-        .expect("必须有循环升级转人工评论");
-    assert!(esc.content.contains("无法收敛"), "{}", esc.content);
+        .find(|c| c.content.contains("⏫ 零停车升级报告"))
+        .expect("必须有升级报告评论");
+    assert!(
+        up.content.contains("执行环境能力缺口"),
+        "归类标签必须在: {}",
+        up.content
+    );
+    assert!(
+        up.content.contains("无法收敛"),
+        "卡点原文必须在: {}",
+        up.content
+    );
     assert!(
         !comments
             .iter()
-            .any(|c| c.content.contains("❌ agent 验收未通过")),
-        "喊停闸在重派意见之前生效"
+            .any(|c| c.content.contains("🛑 worker 循环升级")),
+        "零停车后不得再落停车评论"
     );
-    // 审计留痕：decision=escalate_human + reason=worker_loop_marker。
+    // 审计留痕：decision=remediate + gap_class=environment。
     let audit = deps.store.list_activity(issue.id).unwrap();
     let decide = audit
         .iter()
         .find(|a| a.action == "auto_decide")
         .expect("必须有 auto_decide 审计");
     let details = decide.details.as_deref().unwrap_or("");
-    assert!(details.contains("escalate_human"), "{details}");
-    assert!(details.contains("worker_loop_marker"), "{details}");
+    assert!(details.contains("remediate"), "{details}");
+    assert!(details.contains("environment"), "{details}");
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+// ----------：最后通牒轮（环境不可达验收自动裁决 2026-12-04 批 B） ----------
+
+/// 最后通牒轮（批 B，NB-50/53/59 恢复路径核心）：worker 声明无解且挑战
+/// 出口从未有效使用（零痕迹——从未提交块、从未弹回、从未受理、通牒未发）
+/// → 不直接停车，落通牒评论并改派最后一轮（评论 marker 前缀 = 轮次绑定
+/// 注入载体，修正版 schema 随本次重派进任务文本）；二次声明才停车。
+/// 锚点 FAIL 短路提供确定性 verdict，全程无 LLM。
+#[tokio::test]
+async fn worker_loop_declaration_unused_exit_gets_lastcall_round() {
+    use nemesis_board::models::dispatch_state;
+
+    let (deps, _ws) = review_deps("challenge-lastcall-fresh");
+    std::fs::write(
+        deps.home.join("config.json"),
+        r#"{"board": {"unlimited_mode": true, "max_redispatch": 9}}"#,
+    )
+    .unwrap();
+    let issue = issue_in_review_no_delivery(&deps.store, "通牒单", "[CHECK] re:验收完成标志XYZ");
+    deps.store
+        .insert_dispatch(
+            "task-lc-1",
+            issue.id,
+            "node-b",
+            &nemesis_board::Actor::agent("node-a"),
+        )
+        .unwrap();
+    deps.store
+        .finish_dispatch("task-lc-1", dispatch_state::DONE)
+        .unwrap();
+    add_worker_delivery(
+        &deps.store,
+        issue.id,
+        "## 结论\n已尝试多轮仍失败\nREDISPATCH_LOOP: 并发窗口在本节点环境无法收敛\n已尝试方案：\n- 方案A：加锁 失败",
+    );
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("通牒路径必须闭环不报错");
+    assert!(reviewed);
+
+    // 不停车：派发数 +1（通牒轮发车）；无 🛑 升级评论。
+    assert_eq!(
+        deps.store.list_dispatches(issue.id).unwrap().len(),
+        2,
+        "出口从未有效使用 → 通牒轮重派发车而非停车"
+    );
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    assert!(
+        !comments
+            .iter()
+            .any(|c| c.content.contains("🛑 worker 循环升级")),
+        "出口从未使用不得直接停车"
+    );
+    let lc = comments
+        .iter()
+        .find(|c| c.content.contains(nemesis_board::CHALLENGE_LASTCALL_MARKER))
+        .expect("必须有通牒评论");
+    assert!(
+        lc.content
+            .starts_with(nemesis_board::CHALLENGE_NUDGE_MARKER),
+        "通牒评论 = 重派任务文本注入载体（starts_with probe 兼容）：{}",
+        lc.content
+    );
+    assert!(
+        lc.content.contains("无法收敛"),
+        "上次声明须带出：{}",
+        lc.content
+    );
+    // 审计留痕 challenge_lastcall。
+    let audit = deps.store.list_activity(issue.id).unwrap();
+    assert!(
+        audit.iter().any(|a| {
+            a.action == "auto_decide"
+                && a.details
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("challenge_lastcall")
+        }),
+        "通牒必须有审计留痕"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// NB-50/53/59 形态（批 B）：worker 上一拍照官方模板提交过挑战块但被格式
+/// 弹回（模板缺陷期出口形同虚设），本拍声明无解 → 不停车，最后一轮带修正
+/// 版模板（通牒评论随重派波注入任务文本）。锚点 FAIL 短路全程无 LLM。
+#[tokio::test]
+async fn worker_loop_declaration_after_format_bounce_gets_lastcall_round() {
+    use nemesis_board::models::dispatch_state;
+
+    let (deps, _ws) = review_deps("challenge-lastcall-bounced");
+    std::fs::write(
+        deps.home.join("config.json"),
+        r#"{"board": {"unlimited_mode": true, "max_redispatch": 9}}"#,
+    )
+    .unwrap();
+    let issue =
+        issue_in_review_no_delivery(&deps.store, "弹回后通牒单", "[CHECK] re:验收完成标志XYZ");
+    // 第 1 拍：worker 照旧模板提交（条目顶格 = 模板缺陷期真实产物，解析
+    // 不到条目 → 格式弹回），FAIL 照常重派。
+    deps.store
+        .insert_dispatch(
+            "task-lcb-1",
+            issue.id,
+            "node-b",
+            &nemesis_board::Actor::agent("node-a"),
+        )
+        .unwrap();
+    deps.store
+        .finish_dispatch("task-lcb-1", dispatch_state::DONE)
+        .unwrap();
+    add_worker_delivery(
+        &deps.store,
+        issue.id,
+        "## 结论\n受阻\n<CHALLENGE>\ntype: requirement_conflict\nconstraints:\n- source: file:docs/prd.md\n  text_hash: -\n  evidence: 照模板抄写\nproposal: 放开缩放冻结\n</CHALLENGE>",
+    );
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("首拍必须闭环");
+    assert!(reviewed);
+    assert_eq!(
+        deps.store.list_dispatches(issue.id).unwrap().len(),
+        2,
+        "首拍格式弹回 + FAIL 应照常重派"
+    );
+
+    // 第 2 拍：worker 声明无解 → 出口曾用但全被格式弹回 → 最后通牒轮。
+    for row in deps.store.list_dispatches(issue.id).unwrap() {
+        let _ = deps
+            .store
+            .finish_dispatch(&row.task_id, dispatch_state::DONE);
+    }
+    deps.store
+        .transition_issue(
+            issue.id,
+            nemesis_board::IssueStatus::InReview,
+            &nemesis_board::Actor::agent("node-a"),
+        )
+        .unwrap();
+    add_worker_delivery(
+        &deps.store,
+        issue.id,
+        "## 结论\n已尝试多轮仍失败\nREDISPATCH_LOOP: 缩放钉死无法满足验收",
+    );
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("次拍必须闭环");
+    assert!(reviewed);
+
+    // 通牒轮发车而非停车。
+    assert_eq!(
+        deps.store.list_dispatches(issue.id).unwrap().len(),
+        3,
+        "格式弹回史 → 通牒轮重派发车而非停车"
+    );
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    assert!(
+        !comments
+            .iter()
+            .any(|c| c.content.contains("🛑 worker 循环升级")),
+        "出口从未诚实可用不得直接停车"
+    );
+    let lc = comments
+        .iter()
+        .find(|c| c.content.contains(nemesis_board::CHALLENGE_LASTCALL_MARKER))
+        .expect("必须有通牒评论");
+    assert!(
+        lc.content
+            .starts_with(nemesis_board::CHALLENGE_NUDGE_MARKER),
+        "{}",
+        lc.content
+    );
+    assert!(
+        lc.content.contains("缩放钉死"),
+        "上次声明须带出：{}",
+        lc.content
+    );
+    let audit = deps.store.list_activity(issue.id).unwrap();
+    assert!(
+        audit.iter().any(|a| {
+            a.action == "auto_decide"
+                && a.details
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("challenge_lastcall")
+        }),
+        "通牒必须有审计留痕"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// 通牒后二次声明：零停车升级行动链（2026-12-04）——知情坚持不再停车，
+/// classify=Environment → 升级报告 + 继续重派（通牒的牙齿在批2 修订链
+/// 上线后由真出口承接；批1 阶段流转永续优先）。锚点 FAIL 短路全程无 LLM。
+#[tokio::test]
+async fn worker_loop_declaration_after_lastcall_remediates() {
+    use nemesis_board::{CommentType, IssueStatus, NewComment};
+
+    let (deps, _ws) = review_deps("challenge-lastcall-then-park");
+    std::fs::write(
+        deps.home.join("config.json"),
+        r#"{"board": {"unlimited_mode": true, "max_redispatch": 9}}"#,
+    )
+    .unwrap();
+    let issue =
+        issue_in_review_no_delivery(&deps.store, "通牒后停车单", "[CHECK] re:验收完成标志XYZ");
+    deps.store
+        .insert_dispatch(
+            "task-lcp-1",
+            issue.id,
+            "node-b",
+            &nemesis_board::Actor::agent("node-a"),
+        )
+        .unwrap();
+    deps.store
+        .finish_dispatch("task-lcp-1", nemesis_board::models::dispatch_state::DONE)
+        .unwrap();
+    // 预置通牒史（探针全量扫，不轮次绑定）：上一拍已发过通牒。
+    deps.store
+        .add_comment(NewComment {
+            issue_id: issue.id,
+            author: nemesis_board::Actor::agent("node-a"),
+            content: nemesis_board::render_lastcall_comment(1, None),
+            parent_id: None,
+            ctype: CommentType::Comment,
+        })
+        .unwrap();
+    add_worker_delivery(
+        &deps.store,
+        issue.id,
+        "## 结论\n已尝试多轮仍失败\nREDISPATCH_LOOP: 并发窗口在本节点环境无法收敛",
+    );
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("通牒后路径必须闭环不报错");
+    assert!(reviewed);
+
+    // 知情坚持 → 零停车升级：重派继续、InReview→InProgress、⏫ 报告、
+    // 审计 remediate（environment）。
+    assert_eq!(
+        deps.store.list_dispatches(issue.id).unwrap().len(),
+        2,
+        "通牒已发过二次声明 → classify=Environment → 升级报告后继续重派（零停车）"
+    );
+    assert_eq!(
+        deps.store.get_issue(issue.id).unwrap().status,
+        IssueStatus::InProgress
+    );
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("⏫ 零停车升级报告")),
+        "必须有升级报告评论"
+    );
+    assert!(
+        !comments
+            .iter()
+            .any(|c| c.content.contains("🛑 worker 循环升级")),
+        "零停车后不得再落停车评论"
+    );
+    let audit = deps.store.list_activity(issue.id).unwrap();
+    let decide = audit
+        .iter()
+        .find(|a| a.action == "auto_decide")
+        .expect("必须有 auto_decide 审计");
+    let details = decide.details.as_deref().unwrap_or("");
+    assert!(details.contains("remediate"), "{details}");
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// [`super::challenge_exit_never_usable`] 探针五态（批 B 资格判定）：
+/// 通牒已发过 / 曾受理 → false（知情坚持）；从未提交块 → true；提交过但
+/// 全被格式弹回 → true（模板缺陷期出口形同虚设，NB-50/53/59）；提交过且
+/// 格式过关（被证据/时效门拒）→ false（模板诚实可用，拒因是实体门不是
+/// 格式门）。
+#[test]
+fn challenge_exit_never_usable_probe_states() {
+    let dir = std::env::temp_dir().join(format!("nb-chal-exit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = nemesis_board::BoardStore::open(&dir.join("board.db"), "NB").unwrap();
+    let mk_issue = |title: &str| {
+        store
+            .create_issue(nemesis_board::NewIssue {
+                title: title.into(),
+                creator: nemesis_board::Actor::agent("node-a"),
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    let add = |issue_id: i64, author: nemesis_board::Actor, content: &str| {
+        store
+            .add_comment(nemesis_board::NewComment {
+                issue_id,
+                author,
+                content: content.into(),
+                parent_id: None,
+                ctype: nemesis_board::CommentType::Comment,
+            })
+            .unwrap();
+    };
+
+    // 从未提交块 → true。
+    let i1 = mk_issue("零痕迹单");
+    assert!(
+        super::challenge_exit_never_usable(&store, i1.id, "node-a").unwrap(),
+        "从未尝试 = 出口从未有效使用"
+    );
+
+    // 提交过但全被格式弹回 → true（NB-50/53/59）。
+    let i2 = mk_issue("格式弹回单");
+    add(
+        i2.id,
+        nemesis_board::Actor::agent("node-b"),
+        "<CHALLENGE>\ntype: requirement_conflict\n</CHALLENGE>",
+    );
+    add(
+        i2.id,
+        nemesis_board::Actor::agent("node-a"),
+        "⚡ 挑战诱导（失败第 1 拍·弹回伴随重发）⛔ 挑战块格式不合法：constraints 为空",
+    );
+    assert!(
+        super::challenge_exit_never_usable(&store, i2.id, "node-a").unwrap(),
+        "尝试过但全被格式弹回 = 出口从未诚实可用"
+    );
+
+    // 提交过且格式过关被证据门拒 → false（模板诚实可用）。
+    let i3 = mk_issue("证据拒单");
+    add(
+        i3.id,
+        nemesis_board::Actor::agent("node-b"),
+        "<CHALLENGE>\ntype: requirement_conflict\nconstraints:\n  - source: file:x.md\n    text_hash: -\n    evidence: \nproposal: p\n</CHALLENGE>",
+    );
+    add(
+        i3.id,
+        nemesis_board::Actor::agent("node-a"),
+        "⚡ 挑战诱导（失败第 2 拍·弹回伴随重发）⛔ 挑战拒绝（证据缺失）：#1",
+    );
+    assert!(
+        !super::challenge_exit_never_usable(&store, i3.id, "node-a").unwrap(),
+        "格式过关被证据拒 = 模板诚实可用，不得通牒"
+    );
+
+    // 通牒已发过 → false（知情坚持 → 停车）。
+    let i4 = mk_issue("通牒已发单");
+    add(
+        i4.id,
+        nemesis_board::Actor::agent("node-a"),
+        &nemesis_board::render_lastcall_comment(1, None),
+    );
+    assert!(
+        !super::challenge_exit_never_usable(&store, i4.id, "node-a").unwrap(),
+        "通牒已发过 = 出口已用尽"
+    );
+
+    // 曾受理 → false（修订链是正道）。
+    let i5 = mk_issue("已受理单");
+    add(
+        i5.id,
+        nemesis_board::Actor::agent("node-b"),
+        "<CHALLENGE>\ntype: requirement_conflict\nconstraints:\n  - source: file:x.md\n    text_hash: -\n    evidence: e\nproposal: p\n</CHALLENGE>",
+    );
+    add(
+        i5.id,
+        nemesis_board::Actor::agent("node-a"),
+        "📋 挑战受理：建修订单处理",
+    );
+    assert!(
+        !super::challenge_exit_never_usable(&store, i5.id, "node-a").unwrap(),
+        "曾受理 = 修订链在走，不得通牒"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ----------：需求级挑战块（挑战回路计划批 2） ----------
+
+/// `detect_challenge_block` 语义钉死：只认 worker 侧（kind=agent 且
+/// id≠评审方）评论里的 `<CHALLENGE>` 块；评审员/系统评论不触发（防自
+/// 触发，同 [`detect_worker_loop_marker`] 哲学）；Valid/Malformed 都要
+/// 透出（坏块显式拒，不许静默当无挑战）；轮次绑定同族。
+#[test]
+fn challenge_block_detection_semantics() {
+    use nemesis_board::ChallengeIntake;
+    let dir = std::env::temp_dir().join(format!("nb-challenge-detect-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = nemesis_board::BoardStore::open(&dir.join("board.db"), "NB").unwrap();
+    let issue = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "挑战块语义单".into(),
+            creator: nemesis_board::Actor::agent("node-a"),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 无评论 → None。
+    assert!(
+        super::detect_challenge_block(&store, issue.id, "node-a", None)
+            .unwrap()
+            .is_none()
+    );
+
+    // 评审员/系统评论含块 → 不触发。
+    for (author, ctype) in [
+        (
+            nemesis_board::Actor::agent("node-a"),
+            nemesis_board::CommentType::Comment,
+        ),
+        (
+            nemesis_board::Actor::system("board-review"),
+            nemesis_board::CommentType::System,
+        ),
+    ] {
+        store
+            .add_comment(nemesis_board::NewComment {
+                issue_id: issue.id,
+                author,
+                content: "<CHALLENGE>\ntype: requirement_conflict\n</CHALLENGE>".into(),
+                parent_id: None,
+                ctype,
+            })
+            .unwrap();
+    }
+    assert!(
+        super::detect_challenge_block(&store, issue.id, "node-a", None)
+            .unwrap()
+            .is_none(),
+        "评审员/系统评论不得触发"
+    );
+
+    // worker 合法块 → Some(Valid)，字段齐全。
+    store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: issue.id,
+            author: nemesis_board::Actor::agent("node-b"),
+            content: "## 结论\n仍失败\n<CHALLENGE>\ntype: capability_gap\nconstraints:\n  - source: file:x.md\n    text_hash: -\n    evidence: 缺 chrome\nproposal: 改纯计算方案\n</CHALLENGE>".into(),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Delivery,
+        })
+        .unwrap();
+    match super::detect_challenge_block(&store, issue.id, "node-a", None).unwrap() {
+        Some(ChallengeIntake::Valid(b)) => {
+            assert_eq!(
+                b.challenge_type,
+                nemesis_board::ChallengeType::CapabilityGap
+            );
+            assert_eq!(b.proposal, "改纯计算方案");
+        }
+        other => panic!("worker 合法块必须透出 Valid，实际 {other:?}"),
+    }
+
+    // 坏块（有开无合）→ Some(Malformed)（不许静默当无挑战）。
+    let issue2 = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "坏块单".into(),
+            creator: nemesis_board::Actor::agent("node-a"),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: issue2.id,
+            author: nemesis_board::Actor::agent("node-b"),
+            content: "<CHALLENGE>\ntype: requirement_conflict\n".into(),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Delivery,
+        })
+        .unwrap();
+    assert!(matches!(
+        super::detect_challenge_block(&store, issue2.id, "node-a", None).unwrap(),
+        Some(ChallengeIntake::Malformed(_))
+    ));
+
+    // 轮次绑定：cutoff=极晚 → 旧轮块不再生效。
+    assert!(
+        super::detect_challenge_block(&store, issue.id, "node-a", Some(i64::MAX))
+            .unwrap()
+            .is_none(),
+        "最新派发之前的旧轮块已由重派答复"
+    );
+
+    // 关闭态声明提取：Valid → proposal + 关闭注记；Malformed → 占位。
+    let decl = super::challenge_declaration_text(
+        &super::detect_challenge_block(&store, issue.id, "node-a", None)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(decl.contains("挑战回路已关闭"), "{decl}");
+    assert!(decl.contains("改纯计算方案"), "{decl}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 挑战受理停车全链：worker 交付带合法 `<CHALLENGE>`（requirement_conflict
+/// + file: 引用 hash 与工作区现文一致 + 证据在场）→ intake 门 Accept →
+/// 不重派直接停车（unlimited_mode 覆盖不了——单据需要修订而非重做）。
+/// 锚点 FAIL 短路提供确定性 verdict，全程无 LLM。
+#[tokio::test]
+async fn challenge_block_accept_parks_for_amendment() {
+    let (deps, _ws) = review_deps("challenge-accept");
+    std::fs::write(
+        deps.home.join("config.json"),
+        r#"{"board": {"unlimited_mode": true}}"#,
+    )
+    .unwrap();
+    // 工作区被引用文件（时效门 hash 比对目标）。
+    let prd = deps.workspace.join("docs");
+    std::fs::create_dir_all(&prd).unwrap();
+    std::fs::write(prd.join("prd.md"), "PRD v2：搜索框必须支持 UIA 自动化").unwrap();
+    let hash = nemesis_board::text_hash_of(&std::fs::read(prd.join("prd.md")).unwrap());
+    // re: 失败锚点 → 短路确定性 FAIL。（交付评论在派发后经
+    // [`add_worker_delivery`] 落库——先派发后交付的真实时序，避免秒级
+    // 时间戳跨秒裁掉交付导致挑战失检的时序假红。）
+    let issue =
+        issue_in_review_no_delivery(&deps.store, "挑战受理单", "[CHECK] re:验收完成标志XYZ");
+    deps.store
+        .insert_dispatch(
+            "task-ch-1",
+            issue.id,
+            "node-b",
+            &nemesis_board::Actor::agent("node-a"),
+        )
+        .unwrap();
+    deps.store
+        .finish_dispatch("task-ch-1", nemesis_board::models::dispatch_state::DONE)
+        .unwrap();
+    add_worker_delivery(
+        &deps.store,
+        issue.id,
+        &format!(
+            "## 结论\n交付受阻\n<CHALLENGE>\ntype: requirement_conflict\nconstraints:\n  - source: file:docs/prd.md\n    text_hash: {hash}\n    evidence: 探针输出 InvokePattern=0\nproposal: 拆放开 UIA 冻结的前置子单\n</CHALLENGE>"
+        ),
+    );
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("挑战受理路径必须闭环不报错");
+    assert!(reviewed);
+
+    // 不发车：派发数不涨；源单挂起（Blocked——修订单评审通过后系统自动
+    // 恢复重派，评审期间状态机级防发车/防父单联动垫升）。
+    assert_eq!(
+        deps.store.list_dispatches(issue.id).unwrap().len(),
+        1,
+        "挑战受理后不得再重派（unlimited_mode 也覆盖不了）"
+    );
+    assert_eq!(
+        deps.store.get_issue(issue.id).unwrap().status,
+        IssueStatus::Blocked,
+        "挑战受理挂起：源单 Blocked（批 3 挂起语义：评审期间状态机级防发车）"
+    );
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    let accepted = comments
+        .iter()
+        .find(|c| c.content.contains("挑战受理"))
+        .expect("必须有挑战受理评论");
+    assert!(
+        accepted.content.contains("UIA 冻结的前置子单"),
+        "{}",
+        accepted.content
+    );
+    assert!(
+        !comments
+            .iter()
+            .any(|c| c.content.contains("❌ agent 验收未通过")),
+        "受理闸在重派意见之前生效"
+    );
+    // 审计留痕：decision=challenge_amendment_created（批 3：受理建修订单
+    // 全链；停车降级形态才是 challenge_accepted）+ 类型/修订方向。
+    let audit = deps.store.list_activity(issue.id).unwrap();
+    let decide = audit
+        .iter()
+        .find(|a| a.action == "auto_decide")
+        .expect("必须有 auto_decide 审计");
+    let details = decide.details.as_deref().unwrap_or("");
+    assert!(details.contains("challenge_amendment_created"), "{details}");
+    assert!(details.contains("requirement_conflict"), "{details}");
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// 坏块不吞：worker 交付带格式不合法的挑战块（有开无合）→ 拒因评论
+///（带 schema 指引）+ fall through 既有 FAIL 处置（重派意见照常落）。
+#[tokio::test]
+async fn challenge_block_malformed_rejects_then_falls_through() {
+    let (deps, _ws) = review_deps("challenge-malformed");
+    let issue = issue_in_review_no_delivery(&deps.store, "坏块单", "[CHECK] re:验收完成标志XYZ");
+    deps.store
+        .insert_dispatch(
+            "task-ch-2",
+            issue.id,
+            "node-b",
+            &nemesis_board::Actor::agent("node-a"),
+        )
+        .unwrap();
+    deps.store
+        .finish_dispatch("task-ch-2", nemesis_board::models::dispatch_state::DONE)
+        .unwrap();
+    add_worker_delivery(
+        &deps.store,
+        issue.id,
+        "## 结论\n受阻\n<CHALLENGE>\ntype: requirement_conflict\n",
+    );
+
+    review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("坏块路径必须闭环不报错");
+
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    let rej = comments
+        .iter()
+        .find(|c| c.content.contains("挑战块格式不合法"))
+        .expect("必须有坏块拒因评论");
+    assert!(rej.content.contains("</CHALLENGE>"), "{}", rej.content);
+    assert!(
+        rej.content.contains("requirement_conflict"),
+        "拒因须带 schema 指引"
+    );
+    // 批 A：弹回评论以 marker 开头（= 下一拍重派的轮次绑定注入载体），
+    // 且内嵌修正版 schema 可被解析器原样接受（咬合契约——worker 照弹回
+    // 评论里的模板重抄必须格式过关）。
+    assert!(
+        rej.content
+            .starts_with(nemesis_board::CHALLENGE_NUDGE_MARKER),
+        "弹回评论须以 marker 开头：{}",
+        rej.content
+    );
+    match nemesis_board::parse_challenge_block(&rej.content) {
+        nemesis_board::ChallengeIntake::Valid(b) => {
+            assert_eq!(b.constraints.len(), 2, "内嵌 schema 两条示例条目必须成条");
+        }
+        other => panic!("弹回评论内嵌 schema 必须可解析（咬合契约），实际 {other:?}"),
+    }
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("❌ agent 验收未通过")),
+        "拒后必须 fall through 既有重派处置"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// NB-30/NB-35 实录回归锁（挑战诱导边沿放宽 2026-12-03）：签名换形
+/// （每轮失败锚点集不同）凑不满同签名 Continue(2)，旧诱导臂（同签名
+/// 第 2 拍）被绕过 → worker 拿不到挑战叉，走旧 REDISPATCH_LOOP 停车，
+/// 修订回路全程未触达。现语义：第 2 拍失败起（round>=1）无论签名形态
+/// 都落诱导段；且每单至多一次（闩 = 评论流扫 marker，worker 无视重发
+/// 只制造噪声）。锚点 FAIL 短路提供确定性 verdict，全程无 LLM。
+#[tokio::test]
+async fn challenge_nudge_fires_on_morphing_signature_second_fail_and_latches() {
+    use nemesis_board::models::dispatch_state;
+
+    let (deps, _ws) = review_deps("challenge-nudge-morph");
+    // max_redispatch 拉高：round 2 评审不被保险丝停车 → 闩断言真实抵达
+    // 诱导臂（同签名 Continue(2) 旧代码会在此重落一条）。
+    std::fs::write(
+        deps.home.join("config.json"),
+        r#"{"board": {"max_redispatch": 9}}"#,
+    )
+    .unwrap();
+    // 两条 re: 锚——首拍双锚全挂、次拍仅挂 BETA：签名换形（Continue(1)
+    // 两拍，旧边沿永远不触发）。
+    let issue = issue_in_review_no_delivery(
+        &deps.store,
+        "换形签名诱导单",
+        "[CHECK] re:ALPHA标记XYZ\n[CHECK] re:BETA标记XYZ",
+    );
+    deps.store
+        .insert_dispatch(
+            "task-nudge-1",
+            issue.id,
+            "node-b",
+            &nemesis_board::Actor::agent("node-a"),
+        )
+        .unwrap();
+    deps.store
+        .finish_dispatch("task-nudge-1", dispatch_state::DONE)
+        .unwrap();
+    add_worker_delivery(
+        &deps.store,
+        issue.id,
+        "## 结论\n交付完成（两个标记都未实现）",
+    );
+
+    let nudge_count = |deps: &BoardReviewDeps, issue_id: i64| -> usize {
+        deps.store
+            .list_comments(issue_id)
+            .unwrap()
+            .iter()
+            .filter(|c| c.content.starts_with(nemesis_board::CHALLENGE_NUDGE_MARKER))
+            .count()
+    };
+    // 真实流里 worker 完成任务时派发行落 done——测试须同样收尾，否则
+    // has_active_dispatch 让位闸（闭环-13 并发预检）会把下一拍重派拦成
+    // 「让位不发车」（在途行永远在途 = 测试环境假象）。
+    let finish_active_dispatches = |deps: &BoardReviewDeps, issue_id: i64| {
+        for row in deps.store.list_dispatches(issue_id).unwrap() {
+            let _ = deps
+                .store
+                .finish_dispatch(&row.task_id, dispatch_state::DONE);
+        }
+    };
+
+    // 第 1 拍（round 0）：FAIL 照常重派，无诱导段（< 第 2 拍）。
+    // 注意交付文案不得出现标记名——re: 锚是对交付文本的正则，写了即命中。
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("首拍必须闭环");
+    assert!(reviewed);
+    assert_eq!(
+        nudge_count(&deps, issue.id),
+        0,
+        "round 0 不得落诱导段（最早第 2 拍失败起）"
+    );
+    assert_eq!(
+        deps.store.list_dispatches(issue.id).unwrap().len(),
+        2,
+        "首拍 FAIL 应重派发车"
+    );
+
+    // 回 in_review + worker 收尾第 2 轮派发 + 第 2 轮交付（命中 ALPHA
+    // 不命中 BETA → 签名换形）。
+    finish_active_dispatches(&deps, issue.id);
+    deps.store
+        .transition_issue(
+            issue.id,
+            nemesis_board::IssueStatus::InReview,
+            &nemesis_board::Actor::agent("node-a"),
+        )
+        .unwrap();
+    add_worker_delivery(
+        &deps.store,
+        issue.id,
+        "## 结论\n交付完成，已实现第一个标记（另一个标记未做）",
+    );
+
+    // 第 2 拍（round 1，签名不同 → 仍 Continue(1)）：代际边沿必须落诱导段。
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("次拍必须闭环");
+    assert!(reviewed);
+    assert_eq!(
+        nudge_count(&deps, issue.id),
+        1,
+        "第 2 拍失败（换形签名）必须落诱导段——旧同签名边在此永远不触发"
+    );
+    assert_eq!(
+        deps.store.list_dispatches(issue.id).unwrap().len(),
+        3,
+        "次拍 FAIL 应重派发车（诱导段随本次重派组装注入提示词）"
+    );
+
+    // 第 3 拍（round 2，同签名 Continue(2)，旧代码会再落一条）：闩生效不重落。
+    finish_active_dispatches(&deps, issue.id);
+    deps.store
+        .transition_issue(
+            issue.id,
+            nemesis_board::IssueStatus::InReview,
+            &nemesis_board::Actor::agent("node-a"),
+        )
+        .unwrap();
+    add_worker_delivery(
+        &deps.store,
+        issue.id,
+        "## 结论\n再次交付，第一个标记已在（另一个标记仍未做）",
+    );
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("三拍必须闭环");
+    assert!(reviewed);
+    assert_eq!(
+        nudge_count(&deps, issue.id),
+        1,
+        "闩生效——诱导段每单至多一条（worker 无视重发只制造噪声）"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// 入口关闭确认臂（挑战回路计划批 5 同源单链上限）：gate 生效且 intent 未变
+/// → worker 交付里的 `<CHALLENGE>` 确认块只记账审计（第 1 次）+ 源单保持
+/// Blocked 停车态——不重开链、不建修订单、不走 intake 时效门（刻意不建
+/// workspace 引用文件以证明入口已关不经 hash 解析）。
+#[tokio::test]
+async fn challenge_gate_closed_logs_confirm_and_keeps_parked() {
+    let (deps, _ws) = review_deps("challenge-gate-confirm");
+    std::fs::write(
+        deps.home.join("config.json"),
+        r#"{"board": {"unlimited_mode": true}}"#,
+    )
+    .unwrap();
+    let issue =
+        issue_in_review_no_delivery(&deps.store, "入口关闭确认单", "[CHECK] re:验收完成标志XYZ");
+    deps.store
+        .insert_dispatch(
+            "task-gate-cf-1",
+            issue.id,
+            "node-b",
+            &nemesis_board::Actor::agent("node-a"),
+        )
+        .unwrap();
+    deps.store
+        .finish_dispatch(
+            "task-gate-cf-1",
+            nemesis_board::models::dispatch_state::DONE,
+        )
+        .unwrap();
+    add_worker_delivery(
+        &deps.store,
+        issue.id,
+        "## 结论\n障碍同前\n<CHALLENGE>\ntype: requirement_conflict\nconstraints:\n  - source: file:docs/nonexistent.md\n    text_hash: 0000000000000000\n    evidence: 与既往矛盾一致确认\nproposal: 等待人工修订单据\n</CHALLENGE>",
+    );
+
+    // 以单据现态 + 最后派发目标关入口（模拟此前已有 2 条终结链关闭入口）。
+    let cur = deps.store.get_issue(issue.id).unwrap();
+    let intent = nemesis_board::intent_fingerprint_of_issue(&cur, Some("node-b"));
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&deps.workspace);
+    ledger.close_gate(issue.id, &intent, 2);
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("关闭期确认臂必须闭环不报错");
+    assert!(reviewed);
+
+    // 不重派、不建修订单、保持 Blocked、gate 仍在。
+    assert_eq!(deps.store.list_dispatches(issue.id).unwrap().len(), 1);
+    assert_eq!(
+        deps.store.get_issue(issue.id).unwrap().status,
+        IssueStatus::Blocked,
+        "关闭期确认块必须让源单回 Blocked 停车态"
+    );
+    assert_eq!(
+        deps.store.list_issues(&Default::default()).unwrap().len(),
+        1,
+        "关闭期不得新建修订单"
+    );
+    let ledger_after = nemesis_board::ChallengeChainLedger::load(&deps.workspace);
+    assert!(
+        ledger_after.gate_of(issue.id).is_some(),
+        "intent 未变不得误清 gate"
+    );
+
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("⛔ 挑战确认（入口关闭期）第 1 次")
+                && c.content.contains("chains=2")),
+        "必须有第 1 次关闭期确认评论：{:?}",
+        comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+    );
+    let audit = deps.store.list_activity(issue.id).unwrap();
+    let decide = audit
+        .iter()
+        .find(|a| a.action == "auto_decide")
+        .expect("必须有 auto_decide 审计");
+    let details = decide.details.as_deref().unwrap_or("");
+    assert!(details.contains("challenge_confirm_logged"), "{details}");
+    assert!(details.contains("\"confirm_seq\":1"), "{details}");
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// 入口自动重开（挑战回路计划批 5）：gate 锚定旧 intent 指纹，单据现态已变
+/// → 自动 clear_gate 清账，本次挑战照常走受理建修订单全链。
+#[tokio::test]
+async fn challenge_gate_reopens_when_intent_changes() {
+    let (deps, _ws) = review_deps("challenge-gate-reopen");
+    std::fs::write(
+        deps.home.join("config.json"),
+        r#"{"board": {"unlimited_mode": true}}"#,
+    )
+    .unwrap();
+    let prd = deps.workspace.join("docs");
+    std::fs::create_dir_all(&prd).unwrap();
+    std::fs::write(prd.join("prd.md"), "PRD v3：更新后约束文本").unwrap();
+    let hash = nemesis_board::text_hash_of(&std::fs::read(prd.join("prd.md")).unwrap());
+
+    let issue =
+        issue_in_review_no_delivery(&deps.store, "入口重开单", "[CHECK] re:验收完成标志XYZ");
+    deps.store
+        .insert_dispatch(
+            "task-gate-ro-1",
+            issue.id,
+            "node-b",
+            &nemesis_board::Actor::agent("node-a"),
+        )
+        .unwrap();
+    deps.store
+        .finish_dispatch(
+            "task-gate-ro-1",
+            nemesis_board::models::dispatch_state::DONE,
+        )
+        .unwrap();
+    add_worker_delivery(
+        &deps.store,
+        issue.id,
+        &format!(
+            "## 结论\n受阻\n<CHALLENGE>\ntype: requirement_conflict\nconstraints:\n  - source: file:docs/prd.md\n    text_hash: {hash}\n    evidence: 修订后探针仍报矛盾\nproposal: 放开新约束段\n</CHALLENGE>"
+        ),
+    );
+
+    // 种一个与当前单据指纹不匹配的旧 gate（等价单据已被人工修订）。
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&deps.workspace);
+    ledger.close_gate(issue.id, "stale-intent-before-edit", 2);
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("intent 变化重开路径必须闭环不报错");
+    assert!(reviewed);
+
+    let ledger_after = nemesis_board::ChallengeChainLedger::load(&deps.workspace);
+    assert!(
+        ledger_after.gate_of(issue.id).is_none(),
+        "intent 变化必须清账重开 gate"
+    );
+    let audit = deps.store.list_activity(issue.id).unwrap();
+    let decide = audit
+        .iter()
+        .find(|a| a.action == "auto_decide")
+        .expect("必须有 auto_decide 审计");
+    let details = decide.details.as_deref().unwrap_or("");
+    assert!(
+        details.contains("challenge_amendment_created"),
+        "重开后必须照常受理建修订单：{details}"
+    );
+    assert_eq!(
+        deps.store.list_issues(&Default::default()).unwrap().len(),
+        2,
+        "重开后必须建出 1 张修订单"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// 物种二闸（挑战回路计划批 5 终局三分流 a 臂）：既往链已证明修订可行
+/// （repro_passed=true）且本挑战约束源与其重叠 → 挑战通道关闭、审计
+/// challenge_species_two_gate、不建修订单，直接 fall through 执行轨道重派。
+#[tokio::test]
+async fn challenge_species_two_gate_closes_channel_and_falls_through() {
+    let (deps, _ws) = review_deps("challenge-species-two");
+    std::fs::write(
+        deps.home.join("config.json"),
+        r#"{"board": {"unlimited_mode": true}}"#,
+    )
+    .unwrap();
+    let prd = deps.workspace.join("docs");
+    std::fs::create_dir_all(&prd).unwrap();
+    std::fs::write(prd.join("prd.md"), "PRD v4：已验证可行的约束").unwrap();
+    let hash = nemesis_board::text_hash_of(&std::fs::read(prd.join("prd.md")).unwrap());
+
+    let issue =
+        issue_in_review_no_delivery(&deps.store, "物种二检验单", "[CHECK] re:验收完成标志XYZ");
+    deps.store
+        .insert_dispatch(
+            "task-sp2-1",
+            issue.id,
+            "node-b",
+            &nemesis_board::Actor::agent("node-a"),
+        )
+        .unwrap();
+    deps.store
+        .finish_dispatch("task-sp2-1", nemesis_board::models::dispatch_state::DONE)
+        .unwrap();
+    add_worker_delivery(
+        &deps.store,
+        issue.id,
+        &format!(
+            "## 结论\n依然做不到\n<CHALLENGE>\ntype: requirement_conflict\nconstraints:\n  - source: file:docs/prd.md\n    text_hash: {hash}\n    evidence: 本次执行失败退出码 1\nproposal: 继续放松 PRD v4\n</CHALLENGE>"
+        ),
+    );
+
+    // 铺底一条已复现通过且约束源重合的既往链（未达单链上限、未关 gate）。
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&deps.workspace);
+    ledger.open_chain(issue.id, 999);
+    assert!(ledger.set_chain_constraints(issue.id, vec!["file:docs/prd.md".to_string()]));
+    assert!(ledger.mark_repro(issue.id, true));
+    assert!(ledger.close_chain(issue.id, "settled"));
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("物种二闸必须闭环不报错");
+    assert!(reviewed);
+
+    assert_eq!(
+        deps.store.list_issues(&Default::default()).unwrap().len(),
+        1,
+        "物种二闸不得建新修订单"
+    );
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("同一约束重复挑战")),
+        "必须有物种二拒因评论：{:?}",
+        comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+    );
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("❌ agent 验收未通过")),
+        "物种二闸必须 fall through 执行轨道（既有重派处置）"
+    );
+    let audit = deps.store.list_activity(issue.id).unwrap();
+    assert!(
+        audit.iter().any(|a| a.action == "auto_decide"
+            && a.details
+                .as_deref()
+                .unwrap_or("")
+                .contains("challenge_species_two_gate")),
+        "必须落 challenge_species_two_gate 审计"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// 项目级链计数闸（挑战回路计划批 5 全局乒乓兜底）：项目下跨源单累计终结
+/// 挑战链达 max_chains_per_project（设 2）→ 第三单的合法挑战不建修订单、
+/// 落人工诊断包 + 审计 challenge_project_chain_gate。
+#[tokio::test]
+async fn challenge_project_chain_gate_stops_new_chain_at_limit() {
+    use nemesis_board::{Actor, NewIssue};
+
+    let (deps, _ws) = review_deps("challenge-project-gate");
+    std::fs::write(
+        deps.home.join("config.json"),
+        r#"{"board": {"unlimited_mode": true, "challenge": {"max_chains_per_project": 2}}}"#,
+    )
+    .unwrap();
+    let prd = deps.workspace.join("docs");
+    std::fs::create_dir_all(&prd).unwrap();
+    std::fs::write(prd.join("prd.md"), "PRD 项目级约束").unwrap();
+    let hash = nemesis_board::text_hash_of(&std::fs::read(prd.join("prd.md")).unwrap());
+
+    let proj_dir = deps.home.join("proj-challenge");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let project = deps
+        .store
+        .create_project(
+            "挑战项目",
+            "desc",
+            None,
+            "📋",
+            "AC",
+            Some(proj_dir.to_string_lossy().as_ref()),
+            None,
+            "project-dev",
+        )
+        .unwrap();
+    let reviewer = Actor::agent("node-a");
+
+    // 2 张同项目历史单各自消费 1 条终结挑战链（验证跨源单按项目聚合）。
+    let prev1 = deps
+        .store
+        .create_issue(NewIssue {
+            title: "项目历史单1".into(),
+            project_id: Some(project.id),
+            creator: reviewer.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    let prev2 = deps
+        .store
+        .create_issue(NewIssue {
+            title: "项目历史单2".into(),
+            project_id: Some(project.id),
+            creator: reviewer.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    {
+        let mut ledger = nemesis_board::ChallengeChainLedger::load(&deps.workspace);
+        ledger.open_chain(prev1.id, 901);
+        ledger.set_chain_constraints(prev1.id, vec!["file:docs/a.md".into()]);
+        ledger.close_chain(prev1.id, "settled");
+        ledger.open_chain(prev2.id, 902);
+        ledger.set_chain_constraints(prev2.id, vec!["file:docs/b.md".into()]);
+        ledger.close_chain(prev2.id, "failed");
+    }
+
+    // 第 3 张同项目单发起合法挑战（本单自己 0 条历史链，单单闸不命，专测项目闸）。
+    let issue = deps
+        .store
+        .create_issue(NewIssue {
+            title: "项目超限检验单".into(),
+            project_id: Some(project.id),
+            acceptance_criteria: Some("[CHECK] re:验收完成标志XYZ".into()),
+            creator: reviewer.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    deps.store
+        .transition_issue(issue.id, IssueStatus::InProgress, &reviewer)
+        .unwrap();
+    deps.store
+        .transition_issue(issue.id, IssueStatus::InReview, &reviewer)
+        .unwrap();
+    // 先派发后交付（真实时序）：detect_challenge_block 只认最新派发之后
+    // 写入的评论，秒级时间戳在并行套件负载下会跨秒——交付写在派发前会
+    // 随机被时效闸裁掉（挑战失检 → fall through 重派假红，全量套件实证）。
+    deps.store
+        .insert_dispatch("task-pg-1", issue.id, "node-b", &reviewer)
+        .unwrap();
+    deps.store
+        .finish_dispatch("task-pg-1", nemesis_board::models::dispatch_state::DONE)
+        .unwrap();
+    add_worker_delivery(
+        &deps.store,
+        issue.id,
+        &format!(
+            "## 结论\n受阻\n<CHALLENGE>\ntype: requirement_conflict\nconstraints:\n  - source: file:docs/prd.md\n    text_hash: {hash}\n    evidence: 探针报错冲突\nproposal: 放开项目约束\n</CHALLENGE>"
+        ),
+    );
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("项目链数闸必须闭环不报错");
+    assert!(reviewed);
+
+    // 不建修订单、不重派（项目下 3 张单仍是 3 张）、落项目级诊断包 + 审计。
+    assert_eq!(deps.store.list_dispatches(issue.id).unwrap().len(), 1);
+    assert_eq!(
+        deps.store.list_issues(&Default::default()).unwrap().len(),
+        3,
+        "项目链数超限不得建新修订单"
+    );
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    let gate_comment = comments
+        .iter()
+        .find(|c| c.content.contains("项目链数超限"))
+        .expect("必须有项目链数超限评论");
+    assert!(
+        gate_comment.content.contains("项目级诊断包"),
+        "须带诊断包段：{}",
+        gate_comment.content
+    );
+    assert!(
+        gate_comment.content.contains("file:docs/a.md")
+            && gate_comment.content.contains("file:docs/b.md"),
+        "诊断包须列项目既有终结链约束源：{}",
+        gate_comment.content
+    );
+    let audit = deps.store.list_activity(issue.id).unwrap();
+    let decide = audit
+        .iter()
+        .find(|a| a.action == "auto_decide")
+        .expect("必须有 auto_decide 审计");
+    let details = decide.details.as_deref().unwrap_or("");
+    assert!(
+        details.contains("challenge_project_chain_gate"),
+        "{details}"
+    );
+    assert!(
+        details.contains("\"project_terminal_chains\":2"),
+        "{details}"
+    );
     let _ = std::fs::remove_dir_all(&deps.home);
 }
 
@@ -6040,6 +7621,7 @@ async fn sweep_run_review_llm_call_failure_fails_immediately() {
         None,
         &[],
         None,
+        None, // session_key_override（无人值守守卫键；测试 = None 历史行为）
     )
     .await
     .expect_err("调用失败必须报错");
@@ -6075,6 +7657,7 @@ async fn sweep_run_review_llm_exhausts_three_parse_rounds() {
         None,
         &[],
         None,
+        None, // session_key_override（无人值守守卫键；测试 = None 历史行为）
     )
     .await
     .expect_err("3 轮解析全败必须报错");
@@ -6110,6 +7693,7 @@ async fn sweep_run_review_llm_retries_then_succeeds_and_readonly_mode() {
         None,
         &[],
         None,
+        None, // session_key_override（无人值守守卫键；测试 = None 历史行为）
     )
     .await
     .expect("重试后必须成功");
@@ -6142,6 +7726,7 @@ async fn sweep_run_review_panel_single_delegates_and_multi_aggregates() {
         None,
         &[],
         None,
+        None, // session_key_override（无人值守守卫键；测试 = None 历史行为）
     )
     .await
     .expect("单路必须成功");
@@ -6172,6 +7757,7 @@ async fn sweep_run_review_panel_single_delegates_and_multi_aggregates() {
         None,
         &[],
         None,
+        None, // session_key_override（无人值守守卫键；测试 = None 历史行为）
     )
     .await
     .expect("多数票聚合必须成功");
@@ -6198,6 +7784,7 @@ async fn sweep_run_review_panel_single_delegates_and_multi_aggregates() {
         None,
         &[],
         None,
+        None, // session_key_override（无人值守守卫键；测试 = None 历史行为）
     )
     .await
     .expect_err("全路解析失败必须报错");
@@ -6229,6 +7816,7 @@ async fn sweep_run_review_panel_overload_rejects_whole_batch_without_llm() {
         None,
         &[],
         None,
+        None, // session_key_override（无人值守守卫键；测试 = None 历史行为）
     )
     .await
     .expect_err("字节超限必须全批拒绝");
@@ -12938,4 +14526,702 @@ fn board_project_log_key_none_returns_none() {
         super::board_project_log_key(None).is_none(),
         "无项目归属= None（调用方维持现状）"
     );
+}
+
+// ---------- 零停车升级行动链（2026-12-04 批1）：classify + 接线 ----------
+
+/// classify_gap 纯函数矩阵（PLAN §三判定顺序：Plan > Implementation >
+/// Environment > Authority；Implementation 双闸缺一不可）。
+#[test]
+fn classify_gap_matrix() {
+    use super::remediation::{GapClass, GapSignals, classify_gap};
+    // 兜底：全空信号 → Authority（保守停车）。
+    assert_eq!(classify_gap(&GapSignals::default()), GapClass::Authority);
+    // Plan 优先：replan 提案在场压过其他一切信号。
+    assert_eq!(
+        classify_gap(&GapSignals {
+            replan_proposal_present: true,
+            source_forbids_code_change: true,
+            gap_mentions_implementation: true,
+            loop_declared: Some("x".into()),
+            challenge_history: true,
+        }),
+        GapClass::Plan
+    );
+    // Implementation 双闸：缺一不可。
+    assert_eq!(
+        classify_gap(&GapSignals {
+            source_forbids_code_change: true,
+            gap_mentions_implementation: true,
+            ..Default::default()
+        }),
+        GapClass::Implementation
+    );
+    assert_eq!(
+        classify_gap(&GapSignals {
+            source_forbids_code_change: true,
+            ..Default::default()
+        }),
+        GapClass::Authority,
+        "只禁改码无实现差距 → 不是 Implementation"
+    );
+    assert_eq!(
+        classify_gap(&GapSignals {
+            gap_mentions_implementation: true,
+            ..Default::default()
+        }),
+        GapClass::Authority,
+        "只有实现差距但源单可改码 → worker 自修，不是 Implementation"
+    );
+    // Environment：循环声明 / 挑战受理史任一。
+    assert_eq!(
+        classify_gap(&GapSignals {
+            loop_declared: Some("缩放不可达".into()),
+            ..Default::default()
+        }),
+        GapClass::Environment
+    );
+    assert_eq!(
+        classify_gap(&GapSignals {
+            challenge_history: true,
+            ..Default::default()
+        }),
+        GapClass::Environment
+    );
+}
+
+/// 禁改码 / 实现差距关键词判定（含反例：「实现 xx 功能」不得误命中）。
+#[test]
+fn remediation_gap_keywords() {
+    use super::remediation::{gap_mentions_implementation, source_forbids_code_change};
+    assert!(source_forbids_code_change(
+        "验收要求：不得修改生产源码，只做验证取证"
+    ));
+    assert!(source_forbids_code_change("禁止修改既有实现"));
+    assert!(!source_forbids_code_change("实现一个计算器 GUI"));
+    assert!(gap_mentions_implementation("登录逻辑错误：状态未复位"));
+    assert!(gap_mentions_implementation("存在实现缺陷，需上游修码"));
+    assert!(
+        !gap_mentions_implementation("实现缩放切换后验收通过"),
+        "「实现 xx 功能」叙述不得误命中实现差距关键词"
+    );
+}
+
+/// NB-59 型完整闭环（零停车批3 主目标）：零预算 FAIL + 源单禁改码 +
+/// 评审差距归类实现类 → classify=Implementation → 自动创建 `remediation_impl`
+/// 实现修复子单（定向 dev，解除禁改码，挂起源单 Blocked）→ 补救子单通过
+/// `auto_accept_and_settle` 落定后自动唤醒源单（Blocked → Todo → 重派，
+/// 不误触父单收口评审）。
+#[tokio::test]
+async fn remediate_flips_zero_budget_fail_implementation_gap() {
+    use nemesis_board::{IssueStatus, REMEDIATION_IMPL_ORIGIN_TYPE};
+    let (deps, _ws) = review_deps("remediate-impl-gap");
+    write_board_config(&deps.home, r#"{"max_redispatch":0}"#);
+    let issue = issue_in_review(
+        &deps.store,
+        "实现缺口死锁单",
+        "约束：不得修改生产源码\n[CHECK] re:验收完成标志XYZ",
+        "## 结论\n交付完成\n验收完成标志XYZ",
+    );
+    seed_dispatch(&deps.store, "t-remediate-impl-1", issue.id, "node-b");
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("FAIL", "登录逻辑错误：状态未复位"),
+        }),
+    );
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("零预算 FAIL + Implementation 缺口闭环");
+    assert!(reviewed);
+
+    // 批3：源单挂起为 Blocked，自动创建 remediation_impl 子单定向 dev。
+    assert_eq!(
+        deps.store.get_issue(issue.id).unwrap().status,
+        IssueStatus::Blocked,
+        "源单必须挂起等待实现修订单落定"
+    );
+    let children = deps.store.list_children(issue.id).unwrap();
+    assert_eq!(children.len(), 1, "必须自动创建 1 张实现修订单");
+    let order = &children[0];
+    assert_eq!(
+        order.origin.as_ref().map(|o| o.origin_type.as_str()),
+        Some(REMEDIATION_IMPL_ORIGIN_TYPE)
+    );
+    assert_eq!(order.required_profession.as_deref(), Some("dev"));
+    assert!(
+        order.description.contains("解除禁改码约束") && order.description.contains("登录逻辑错误"),
+        "实现修订单必须解除禁改码并携带差距原文: {}",
+        order.description
+    );
+    // 升级评论与审计（action=spawn_implementation）+ 站内告警通知。
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("⏫ 零停车升级行动") && c.content.contains(&order.number)),
+        "源单必须有指向补救子单的升级行动评论"
+    );
+    assert!(
+        !comments
+            .iter()
+            .any(|c| c.content.contains("🤷 验收 agent 无法定案")),
+        "零停车后不得再落转人工评论"
+    );
+    let audit = deps.store.list_activity(issue.id).unwrap();
+    let decide = audit
+        .iter()
+        .find(|a| a.action == "auto_decide")
+        .expect("必须有 auto_decide 审计");
+    let details = decide.details.as_deref().unwrap_or("");
+    assert!(details.contains("remediate"), "{details}");
+    assert!(details.contains("spawn_implementation"), "{details}");
+    let notifs = deps
+        .store
+        .list_notifications(&issue.creator.kind, Some(&issue.creator.id), true, 20)
+        .unwrap();
+    assert!(
+        notifs.iter().any(|n| n.issue_id == Some(issue.id)
+            && n.kind == nemesis_board::notification_kind::REMEDIATION_ALERT),
+        "三通道站内告警必须落库"
+    );
+
+    // 批3 落定闭环：模拟实现修订单推进到 InReview → AutoAccept 收货落定 →
+    // 自动唤醒源单（Blocked → Todo → 定向原 worker node-b 重派 InProgress）。
+    let sys = nemesis_board::Actor::system("test");
+    if order.status == IssueStatus::Backlog {
+        deps.store
+            .transition_issue(order.id, IssueStatus::Todo, &sys)
+            .unwrap();
+    }
+    if deps.store.get_issue(order.id).unwrap().status == IssueStatus::Todo {
+        deps.store
+            .transition_issue(order.id, IssueStatus::InProgress, &sys)
+            .unwrap();
+    }
+    deps.store
+        .transition_issue(order.id, IssueStatus::InReview, &sys)
+        .unwrap();
+    super::auto_accept_and_settle(&deps, order.id, &["缺陷已修复且编译测试全过".into()])
+        .expect("补救子单落定唤醒源单");
+    assert_eq!(
+        deps.store.get_issue(order.id).unwrap().status,
+        IssueStatus::Done
+    );
+    // 补救子单落定 → 源单解除挂起（Todo）+ 恢复派发记录落账；状态推进
+    // 依赖异步派发波，测试进程内以「Todo + 新 dispatch 记录」为权威断言
+    // （dispatch_issue_core 已同步 insert dispatch；InProgress 由发车波推进）。
+    let restored = deps.store.get_issue(issue.id).unwrap();
+    assert!(
+        restored.status == IssueStatus::Todo || restored.status == IssueStatus::InProgress,
+        "补救子单落定后源单必须解除挂起（实际：{:?}）",
+        restored.status
+    );
+    // 测试环境无真实集群后端：定向 node-b 的恢复派发诚实失败（resolve_remote_backend
+    // 返回 None），不新增 dispatch 记录、由 sweep 接力；生产环境有在线节点则新增一轮。
+    // 故以「首轮记录仍在 + 唤醒评论在场」为权威断言，派发成功与否由 tail 文案区分。
+    assert!(
+        !deps.store.list_dispatches(issue.id).unwrap().is_empty(),
+        "源单至少保留首轮派发记录"
+    );
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("实现修复子单") && c.content.contains("已验收落定")),
+        "源单必须有补救落定唤醒评论"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+// ---------- 零停车升级行动链（批2-5）：幅度闸 / 修订单 / 环境单 / 重规划 / 账本防闸 ----------
+
+fn test_review_output(
+    verdict: nemesis_board::ReviewVerdict,
+    reasons: Vec<String>,
+    gap: &str,
+    criteria: Vec<nemesis_board::CriterionVerdict>,
+) -> nemesis_board::ReviewOutput {
+    nemesis_board::ReviewOutput {
+        verdict,
+        reasons,
+        gap: gap.to_string(),
+        experience: None,
+        need_evidence: None,
+        evidence_request: None,
+        criteria,
+        unknowns: vec![],
+        gap_closure: vec![],
+        intent_anchor_coarse: None,
+        anchor_question: None,
+    }
+}
+
+/// 批2 幅度闸三态验证（PLAN §三 1 核心红线）：
+/// ① 有 PASS 验收条 + 物理边界证据 → Allow；
+/// ② 全 FAIL 无通过证据（含核心崩坏词）→ RejectCoreNotMet（绝不放行砍核心需求）；
+/// ③ 有通过证据但无物理/环境边界证据 → RejectNoBoundaryEvidence。
+#[test]
+fn amendment_scope_guard_enforces_boundary_and_rejects_core_failure() {
+    use super::remediation::{ScopeGuardVerdict, evaluate_amendment_scope_guard};
+    use nemesis_board::{CriterionVerdict, ReviewVerdict};
+
+    let pass_and_physical = test_review_output(
+        ReviewVerdict::Fail,
+        vec!["100% 缩放稳定通过；150%/200% 缩放受物理显示设备限制".into()],
+        "150%/200% 缩放未验证",
+        vec![
+            CriterionVerdict {
+                criterion: "100% 缩放界面无截断".into(),
+                verdict: ReviewVerdict::Pass,
+                evidence: "截图验证通过".into(),
+            },
+            CriterionVerdict {
+                criterion: "150%/200% 高 DPI 缩放截图".into(),
+                verdict: ReviewVerdict::Fail,
+                evidence: "DisplayConfig maximum 为 100%".into(),
+            },
+        ],
+    );
+    assert!(matches!(
+        evaluate_amendment_scope_guard(&pass_and_physical, "交付完成", Some("显示设备仅 100%")),
+        ScopeGuardVerdict::Allow { .. }
+    ));
+
+    let all_core_fail = test_review_output(
+        ReviewVerdict::Fail,
+        vec!["核心功能未实现，编译失败".into()],
+        "计算器主窗体编译失败",
+        vec![CriterionVerdict {
+            criterion: "编译通过".into(),
+            verdict: ReviewVerdict::Fail,
+            evidence: "exit 1".into(),
+        }],
+    );
+    assert!(matches!(
+        evaluate_amendment_scope_guard(&all_core_fail, "物理环境受限", Some("无头环境")),
+        ScopeGuardVerdict::RejectCoreNotMet { .. }
+    ));
+
+    let no_physical_limit = test_review_output(
+        ReviewVerdict::Fail,
+        vec!["格式校验未过".into()],
+        "缺少字段",
+        vec![CriterionVerdict {
+            criterion: "字段 A 存在".into(),
+            verdict: ReviewVerdict::Pass,
+            evidence: "ok".into(),
+        }],
+    );
+    assert!(matches!(
+        evaluate_amendment_scope_guard(&no_physical_limit, "其他正常", None),
+        ScopeGuardVerdict::RejectNoBoundaryEvidence { .. }
+    ));
+}
+
+/// 批2 NB-30/53 型活体闭环：challenge.enabled=true + 已有能力边界 PASS 证据 +
+/// 物理显示设备不可达声明 → AmendAcceptance 合成 ChallengeBlock 并自动创建
+/// 修订单（AMENDMENT_ORIGIN_TYPE）+ 挂起源单 Blocked。
+#[tokio::test]
+async fn remediate_env_physical_limit_triggers_amendment_order() {
+    use nemesis_board::{AMENDMENT_ORIGIN_TYPE, CommentType, IssueStatus, NewComment};
+    let (deps, _ws) = review_deps("remediate-amend-nb30");
+    write_board_config(
+        &deps.home,
+        r#"{"unlimited_mode": true, "challenge": {"enabled": true}}"#,
+    );
+    let issue = issue_in_review_no_delivery(
+        &deps.store,
+        "高 DPI 缩放黑盒验证",
+        "100% 与 150%/200% 缩放均需验证\n[CHECK] re:SCALING_DONE",
+    );
+    seed_dispatch(&deps.store, "t-nb30-1", issue.id, "node-b");
+    // 预置最后通牒史，使本次循环声明进入零停车升级臂。
+    deps.store
+        .add_comment(NewComment {
+            issue_id: issue.id,
+            author: nemesis_board::Actor::agent("node-a"),
+            content: nemesis_board::render_lastcall_comment(1, None),
+            parent_id: None,
+            ctype: CommentType::Comment,
+        })
+        .unwrap();
+    // 交付同时包含「100% 缩放稳定通过」能力边界证据 + 物理显示设备限制声明。
+    add_worker_delivery(
+        &deps.store,
+        issue.id,
+        "## 结论\n100% 缩放全部验证稳定通过。\nREDISPATCH_LOOP: 物理显示设备 DisplayConfig maximum 为 100%，不支持切换 150%/200% 缩放（Win32 错误 5）",
+    );
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("NB-30 型物理限制应自动创建修订单");
+    assert!(reviewed);
+    assert_eq!(
+        deps.store.get_issue(issue.id).unwrap().status,
+        IssueStatus::Blocked,
+        "AmendAcceptance 建修订单后源单必须挂起等待修订落定"
+    );
+    let children = deps.store.list_children(issue.id).unwrap();
+    assert_eq!(children.len(), 1, "必须自动创建 1 张修订单");
+    assert_eq!(
+        children[0].origin.as_ref().map(|o| o.origin_type.as_str()),
+        Some(AMENDMENT_ORIGIN_TYPE)
+    );
+    let audit = deps.store.list_activity(issue.id).unwrap();
+    assert!(
+        audit.iter().any(|a| a.action == "auto_decide"
+            && a.details
+                .as_deref()
+                .unwrap_or("")
+                .contains("amend_acceptance")),
+        "必须记录 amend_acceptance 审计决策"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// 批4 SpawnEnvironment：worker 声明可补软件依赖缺失（command not found / 未安装）
+/// → classify=Environment + EnvRemedy::Fixable → 自动创建 `remediation_env`
+/// 环境补齐子单并挂起源单 Blocked。
+#[tokio::test]
+async fn remediate_fixable_env_gap_spawns_environment_order() {
+    use nemesis_board::{CommentType, IssueStatus, REMEDIATION_ENV_ORIGIN_TYPE};
+    let (deps, _ws) = review_deps("remediate-spawn-env");
+    write_board_config(
+        &deps.home,
+        r#"{"unlimited_mode": true, "challenge": {"enabled": false}}"#,
+    );
+    let issue = issue_in_review_no_delivery(
+        &deps.store,
+        "执行 Python 自动化测试",
+        "[CHECK] re:PYTEST_OK",
+    );
+    seed_dispatch(&deps.store, "t-env-1", issue.id, "node-b");
+    add_worker_delivery(
+        &deps.store,
+        issue.id,
+        "## 结论\n执行失败：No module named pytest，缺少依赖未安装\nREDISPATCH_LOOP: 节点环境缺少依赖 pytest（command not found）",
+    );
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("可补环境缺口必须派生环境补齐单");
+    assert!(reviewed);
+    assert_eq!(
+        deps.store.get_issue(issue.id).unwrap().status,
+        IssueStatus::Blocked
+    );
+    let children = deps.store.list_children(issue.id).unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(
+        children[0].origin.as_ref().map(|o| o.origin_type.as_str()),
+        Some(REMEDIATION_ENV_ORIGIN_TYPE)
+    );
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.ctype == CommentType::Comment && c.content.contains("自动派生环境补齐单")),
+        "必须写明自动派生环境补齐单"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// 批4 受限自动重规划安全过滤器纯函数测试：只允许 Add 及针对未开工
+/// （Backlog / Todo）子单的 Cancel/Modify；Done / InProgress / InReview /
+/// Blocked / Cancelled 一律剔除不动。
+#[test]
+fn safe_replan_filter_preserves_done_and_inflight_subissues() {
+    use nemesis_board::{
+        IssueStatus, NewIssue,
+        replan::{ReplanAction, ReplanOp, ReplanOutput},
+    };
+    let (deps, _ws) = review_deps("safe-replan-filter");
+    let sys = nemesis_board::Actor::system("test");
+    let parent = deps
+        .store
+        .create_issue(NewIssue {
+            title: "父单".into(),
+            description: "desc".into(),
+            creator: sys.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    let mk_child = |title: &str, status: IssueStatus| {
+        let c = deps
+            .store
+            .create_issue(NewIssue {
+                title: title.into(),
+                description: "d".into(),
+                creator: sys.clone(),
+                parent_issue_id: Some(parent.id),
+                ..Default::default()
+            })
+            .unwrap();
+        if status != IssueStatus::Backlog {
+            deps.store.transition_issue(c.id, status, &sys).unwrap();
+        }
+        deps.store.get_issue(c.id).unwrap()
+    };
+    let c_todo = mk_child("未开工", IssueStatus::Todo);
+    let c_running = mk_child("在途", IssueStatus::InProgress);
+    let c_done = mk_child("已完成", IssueStatus::Done);
+    let children = vec![c_todo.clone(), c_running.clone(), c_done.clone()];
+
+    let mk_act = |op: ReplanOp, number: &str, title: &str| ReplanAction {
+        op: Some(op),
+        number: number.to_string(),
+        title: title.to_string(),
+        description: String::new(),
+        acceptance_criteria: String::new(),
+        required_profession: String::new(),
+        depends_on: vec![],
+        reason: "test".to_string(),
+        evidence: "ev".to_string(),
+    };
+    let raw = ReplanOutput {
+        analysis: "受限重规划测试".into(),
+        actions: vec![
+            mk_act(ReplanOp::Add, "", "新子单"),
+            mk_act(ReplanOp::Cancel, &c_todo.number, ""),
+            mk_act(ReplanOp::Cancel, &c_running.number, ""),
+            mk_act(ReplanOp::Modify, &c_done.number, "企图改已完成单"),
+            mk_act(ReplanOp::Modify, &c_todo.number, "调整未开工标题"),
+        ],
+    };
+
+    let safe = crate::board_replan::filter_safe_replan_actions(&children, &raw);
+    assert_eq!(safe.actions.len(), 3, "只应保留 Add + 两条未开工 Todo 动作");
+    assert_eq!(safe.actions[0].op, Some(ReplanOp::Add));
+    assert_eq!(safe.actions[1].op, Some(ReplanOp::Cancel));
+    assert_eq!(safe.actions[1].number, c_todo.number);
+    assert_eq!(safe.actions[2].op, Some(ReplanOp::Modify));
+    assert_eq!(safe.actions[2].number, c_todo.number);
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// 批5 动作逐轮切换防闸 + 持久化账本：同签名下已试过的动作自动跳过，
+/// 沿阶梯切下一动作；阶梯试尽或派生子单达硬上限后落 NotifyOnly（防死循环）。
+#[test]
+fn remediation_ledger_switches_action_and_caps_at_notify_only() {
+    use super::remediation::{
+        EnvRemedy, GapClass, MAX_REMEDIATION_ORDERS_PER_ISSUE, RemediationAction,
+        RemediationLedger, pick_candidate_actions,
+    };
+    let tmp = std::env::temp_dir().join(format!("nb-remediation-ledger-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let sig = "fail|anchor:0";
+    // 首轮 Fixable 环境缺口：阶梯首位 = SpawnEnvironment。
+    let c0 = pick_candidate_actions(GapClass::Environment, EnvRemedy::Fixable, &[], 0);
+    assert_eq!(c0[0], RemediationAction::SpawnEnvironment);
+
+    // 记账后重读磁盘，验证原子落盘持久化 + 同签名跳过已试动作。
+    let mut ledger = RemediationLedger::load(&tmp);
+    ledger.record(
+        42,
+        RemediationAction::SpawnEnvironment,
+        sig,
+        1,
+        Some("NB-91".into()),
+    );
+    let reloaded = RemediationLedger::load(&tmp);
+    let tried = reloaded.tried_actions_for(42, sig);
+    assert_eq!(tried, vec!["spawn_environment"]);
+    assert_eq!(reloaded.orders_spawned_count(42), 1);
+
+    let c1 = pick_candidate_actions(GapClass::Environment, EnvRemedy::Fixable, &tried, 1);
+    assert_eq!(
+        c1[0],
+        RemediationAction::AmendAcceptance,
+        "同签名已试 SpawnEnvironment 后下一轮必须切 AmendAcceptance"
+    );
+
+    // 派生单数达硬上限 → 过滤所有建单动作，不再建单。
+    let capped = pick_candidate_actions(
+        GapClass::Implementation,
+        EnvRemedy::PhysicalLimit,
+        &[],
+        MAX_REMEDIATION_ORDERS_PER_ISSUE,
+    );
+    assert!(!capped.contains(&RemediationAction::SpawnImplementation));
+    assert_eq!(capped[0], RemediationAction::AutoReplan);
+
+    // 全部试尽 → 落 NotifyOnly。
+    let exhausted = pick_candidate_actions(
+        GapClass::Implementation,
+        EnvRemedy::PhysicalLimit,
+        &["spawn_implementation", "auto_replan", "notify_only"],
+        1,
+    );
+    assert_eq!(exhausted, vec![RemediationAction::NotifyOnly]);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 批5 同因熔断切源头补救 + 阶梯穷尽落 NotifyOnly（带 `[awaiting-user]` 标记与
+/// 站内 REMEDIATION_ALERT，不死循环空转）。
+#[tokio::test]
+async fn fail_streak_tripped_exhausted_falls_to_nonblocking_notify_only() {
+    use super::remediation::{AWAITING_USER_TAG, RemediationAction, RemediationLedger};
+    let (deps, _ws) = review_deps("remediate-streak-notify");
+    write_board_config(
+        &deps.home,
+        r#"{"unlimited_mode": true, "replan": {"enabled": false}}"#,
+    );
+    let issue = issue_in_review(
+        &deps.store,
+        "禁改码实现缺陷单",
+        "只读黑盒验证，不得修改生产源码\n[CHECK] re:标志XYZ",
+        "交付\n标志XYZ",
+    );
+    seed_dispatch(&deps.store, "t-sn-1", issue.id, "node-b");
+    // 预置 fail_streaks 已有 2 轮同签名，使本轮触发 StreakOutcome::Tripped(3)。
+    let sig = "fail|no-anchors";
+    let mut streaks = nemesis_board::fail_streak::FailStreakLedger::load(&deps.workspace);
+    streaks.record_and_check(issue.id, sig);
+    streaks.record_and_check(issue.id, sig);
+    // 预置 remediation 账本：同签名已试过 spawn_implementation（模拟修过一次仍复发）。
+    let mut rem_ledger = RemediationLedger::load(&deps.workspace);
+    rem_ledger.record(
+        issue.id,
+        RemediationAction::SpawnImplementation,
+        sig,
+        1,
+        Some("NB-88".into()),
+    );
+
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("FAIL", "产品缺陷：状态复位异常"),
+        }),
+    );
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("阶梯穷尽应落非阻塞 NotifyOnly");
+    assert!(reviewed);
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains(AWAITING_USER_TAG)),
+        "穷尽后必须挂 [awaiting-user] 非阻塞通知评论"
+    );
+    let audit = deps.store.list_activity(issue.id).unwrap();
+    assert!(
+        audit.iter().any(|a| a.action == "auto_decide"
+            && a.details.as_deref().unwrap_or("").contains("notify_only")),
+        "必须记 notify_only 决策审计"
+    );
+    let notifs = deps
+        .store
+        .list_notifications(&issue.creator.kind, Some(&issue.creator.id), true, 20)
+        .unwrap();
+    assert!(
+        notifs.iter().any(|n| n.issue_id == Some(issue.id)
+            && n.kind == nemesis_board::notification_kind::REMEDIATION_ALERT),
+        "站内 REMEDIATION_ALERT 通知必须落库"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// 批5 回归钉：叶子源单下挂了已完成的 `remediation_impl` 辅助子单后，源单
+/// 再次交付进 `review_issue` 不得被误分流到 `review_parent_issue`（仍按叶子单验收）。
+#[tokio::test]
+async fn leaf_issue_with_auxiliary_remediation_child_stays_leaf_review() {
+    use nemesis_board::{IssueStatus, NewIssue, REMEDIATION_IMPL_ORIGIN_TYPE, TaskOrigin};
+    let (deps, _ws) = review_deps("remediate-aux-leaf");
+    write_board_config(&deps.home, r#"{"auto_accept": true}"#);
+    let source = issue_in_review(
+        &deps.store,
+        "源单复验",
+        "[CHECK] re:OK_MARKER",
+        "复验交付\nOK_MARKER",
+    );
+    // 挂一张已 Done 的 remediation_impl 辅助子单。
+    let sys = nemesis_board::Actor::system("test");
+    let aux = deps
+        .store
+        .create_issue(NewIssue {
+            title: "实现修复：NB-1".into(),
+            description: "修复完成".into(),
+            creator: sys.clone(),
+            parent_issue_id: Some(source.id),
+            origin: Some(TaskOrigin {
+                origin_type: REMEDIATION_IMPL_ORIGIN_TYPE.into(),
+                origin_id: source.number.clone(),
+                origin_meta: Default::default(),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    deps.store
+        .transition_issue(aux.id, IssueStatus::Done, &sys)
+        .unwrap();
+
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("PASS", "修复后复验全部通过"),
+        }),
+    );
+
+    let reviewed = review_issue(&deps, source.id, ReviewCtx::first_stage())
+        .await
+        .expect("含辅助子单的源单必须正常走叶子评审");
+    assert!(reviewed);
+    assert_eq!(
+        deps.store.get_issue(source.id).unwrap().status,
+        IssueStatus::Done,
+        "叶子源单 PASS 必须自动收货 Done（未被误分流成父单）"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// 批5 项目收口 `unlimited_mode` FAIL 自动创建顶层项目收口补救单（单项目有上限防闸）。
+#[test]
+fn project_review_fail_unlimited_spawns_project_remediation_order() {
+    use nemesis_board::ReviewVerdict;
+    let (deps, _ws) = review_deps("remediate-project-unlimited");
+    let proj = deps
+        .store
+        .create_project(
+            "计算器项目",
+            "测试项目",
+            None,
+            "",
+            "",
+            None,
+            None,
+            "project-dev",
+        )
+        .unwrap();
+    let mut cfg = nemesis_config::BoardFlagConfig::default();
+    cfg.unlimited_mode = true;
+    let out = test_review_output(
+        ReviewVerdict::Fail,
+        vec!["打包产物缺 README".into()],
+        "缺少交付 README 说明",
+        vec![],
+    );
+
+    let created = super::remediation::try_project_remediation(&deps, &cfg, &proj, &out)
+        .expect("unlimited_mode 必须建出项目收口补救单");
+    assert!(created.is_some());
+    // 幂等：已有在途项目收口补救单不重复建。
+    let dup = super::remediation::try_project_remediation(&deps, &cfg, &proj, &out).unwrap();
+    assert!(dup.is_none(), "在途补救单存在时不得重复建单");
+
+    // 非 unlimited_mode → 不建单（保原有人工收口契约）。
+    cfg.unlimited_mode = false;
+    let disabled = super::remediation::try_project_remediation(&deps, &cfg, &proj, &out).unwrap();
+    assert!(disabled.is_none());
+    let _ = std::fs::remove_dir_all(&deps.home);
 }

@@ -236,6 +236,12 @@ impl ExecutionBackend for ClusterExecutionBackend {
         {
             chat_payload["required_profession"] = serde_json::json!(p);
         }
+        // 无人值守自动放行旗标下行（顶层键；旧 B 端忽略未知键 = 优雅降级，
+        // 与 required_profession 同款兼容语义）。B 端按它给 worker 会话挂
+        // 会话级放行守卫（cluster_agent 执行窗 RAII）。
+        if req.board_unattended {
+            chat_payload["board_unattended"] = serde_json::json!(true);
+        }
         self.cluster
             .submit_peer_chat(&req.target, "peer_chat", chat_payload, "board", &chat_id)
     }
@@ -295,6 +301,14 @@ impl ExecutionBackend for ClusterExecutionBackend {
             .filter(|s| !s.is_empty())
         {
             payload["required_profession"] = serde_json::json!(p);
+        }
+        // 无人值守自动放行旗标下行（顶层键；旧 B 端忽略未知键 = 优雅降级，
+        // 与 required_profession 同款兼容语义）。B 端按它给 worker 会话挂
+        // 会话级放行守卫（cluster_agent 执行窗 RAII）。begin 与 submit 双
+        // 面同键——begin 臂（讨论/交互通道）与 submit 臂（正式派发）都要
+        // 能让 B 端识别无人值守会话。
+        if req.board_unattended {
+            payload["board_unattended"] = serde_json::json!(true);
         }
         let request = nemesis_cluster::rpc_types::RPCRequest {
             id: task_id.to_string(),

@@ -23,8 +23,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nemesis_board::IssueStatus;
-use nemesis_board::models::NewIssue;
 use nemesis_board::models::dispatch_state::FAILED;
+use nemesis_board::models::{ExecutionTier, NewIssue};
 use nemesis_board::store::BoardStore;
 
 use super::dispatch_issue_core;
@@ -455,4 +455,107 @@ fn 乱序回报_代际闸真流可恢复() {
         .expect("第三派行应在");
     assert_eq!(rec.generation, 2);
     assert!(store.has_active_dispatch(issue.id).expect("active"));
+}
+
+// ---------------------------------------------------------------------------
+// 执行型单据项目归属闸（NB-52 错根链修复②）：集群档 + exec 锚点 + 无项目
+// 归属 = fail-closed 拒派（exec 锚点评审重放根 = 单据项目目录，无项目回
+// 落权威端主 workspace 根 → 与 worker 交付目录错位假 FAIL）；补挂项目 /
+// 非 exec 锚点放行（拓扑零回归）。闸在预检/发车之前 = 零副作用。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn 集群档exec锚点无项目归属fail_closed拒派() {
+    let store = open_store("exec-anchor-project-gate");
+    let ac_exec = "[CHECK] exec:cargo test\n[CHECK] re:交付完成";
+    let b = VariantBackend::new();
+
+    // 臂1：集群档 + exec 锚点 + 无项目 → 拒派，错误带补挂引导，零副作用。
+    let issue = store
+        .create_issue(NewIssue {
+            title: "exec锚点无项目".into(),
+            acceptance_criteria: Some(ac_exec.into()),
+            ..Default::default()
+        })
+        .expect("create issue");
+    let issue = store
+        .set_issue_execution(issue.id, Some(ExecutionTier::Cluster), &actor())
+        .expect("钉集群档（exec 归属闸 集群路径夹具）");
+    let err = dispatch_issue_core(
+        &store,
+        Some(b.clone()),
+        issue.id,
+        "node-b36",
+        &actor(),
+        None,
+    )
+    .expect_err("无项目 exec 单应拒派");
+    assert!(
+        err.contains("执行型单据缺项目归属"),
+        "错误应点名缺项目归属：{err}"
+    );
+    assert!(err.contains("issue.update"), "错误应带补挂引导：{err}");
+    assert_eq!(
+        store.get_issue(issue.id).expect("get").status,
+        IssueStatus::Backlog,
+        "归属闸拒派不得改状态"
+    );
+    assert!(
+        store.list_dispatches(issue.id).expect("rows").is_empty(),
+        "归属闸拒派不得写派发行"
+    );
+    assert!(
+        store.list_comments(issue.id).expect("comments").is_empty(),
+        "归属闸拒派不得写评论"
+    );
+
+    // 臂2：同单补挂项目（issue.update project_id 同语义）→ 放行。
+    let project = store
+        .create_project(
+            "exec-gate-p",
+            "归属闸放行夹具",
+            None,
+            "📦",
+            "",
+            None,
+            None,
+            "project-dev",
+        )
+        .expect("create project");
+    let patched = store
+        .update_issue(
+            issue.id,
+            &nemesis_board::models::IssuePatch {
+                project_id: Some(project.id),
+                ..Default::default()
+            },
+            &actor(),
+        )
+        .expect("挂项目");
+    assert_eq!(patched.project_id, Some(project.id));
+    let out = dispatch_issue_core(
+        &store,
+        Some(b.clone()),
+        issue.id,
+        "node-b36",
+        &actor(),
+        None,
+    )
+    .expect("挂项目后应放行");
+    assert_eq!(out["dispatched"], serde_json::json!(true));
+
+    // 臂3：非 exec 锚点（re:）+ 无项目 → 放行（拓扑零回归）。
+    let issue3 = store
+        .create_issue(NewIssue {
+            title: "非exec无项目".into(),
+            acceptance_criteria: Some("[CHECK] re:交付完成".into()),
+            ..Default::default()
+        })
+        .expect("create issue");
+    let issue3 = store
+        .set_issue_execution(issue3.id, Some(ExecutionTier::Cluster), &actor())
+        .expect("钉集群档（exec 归属闸 对照臂夹具）");
+    let out3 = dispatch_issue_core(&store, Some(b), issue3.id, "node-b36", &actor(), None)
+        .expect("非 exec 无项目单应放行");
+    assert_eq!(out3["dispatched"], serde_json::json!(true));
 }

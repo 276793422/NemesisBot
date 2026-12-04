@@ -2240,6 +2240,21 @@ async fn issue_plan_confirm_wrong_issue_preserves_cache_and_consumes_once() {
 #[cfg(feature = "cluster")]
 #[tokio::test]
 async fn issue_plan_confirm_creates_children_with_deps_origin_and_honest_degrade() {
+    // 注册表是进程级共享全局（BACKEND_REGISTRY_TEST_LOCK 纪律）——本测试
+    // 的核心断言是「本地执行器缺席 → 首张自动波收 self 诚实降级 Err（⛔
+    // 评论 + dispatched=0）」，前提 = 注册表无 "local" backend。挑战回路
+    // 批新增的 shared_local_executor() 消费测试会在并行调度下先注册
+    // （每次调用重注册自愈），缺清场时本测试的 ia 波收会成功（实录
+    // 2026-12-03：全量并跑 dispatched=1 假红，solo 恒绿）。开场清场 +
+    // 全程持锁对齐 mixed-pool 先例。
+    //
+    // ⚠ 锁序纪律（死锁实录 2026-12-03）：多锁共存时 BACKEND_REGISTRY_
+    // TEST_LOCK **必须先于** PLAN_TEST_LOCK 取（fake_flow 与派发闸家族
+    // 的既定全序）。本测试初版先 PLAN 后注册表，与 fake_flow 的
+    // registry→plan 倒置成 AB-BA 环——全量并跑双双挂死并堵死全部后续
+    // board 测试（输出零增长 + CPU 零增长定性）。已对齐全序。
+    let _registry_serial = BACKEND_REGISTRY_TEST_LOCK.lock().await;
+    clear_execution_backends();
     // 写/读进程级 plan 全局——串行持锁 + 开场清残留（与派发闸测试同纪律）。
     let _serial = PLAN_TEST_LOCK.lock().await;
     clear_plan_globals();
@@ -2487,6 +2502,102 @@ async fn sync_parent_status_all_done_cancel_gap_and_terminal_noop() {
         store.get_issue(p2.id).unwrap().status,
         IssueStatus::Cancelled
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// NB-55 回归锁：CLI 直写 store 绕过 on_issue_settled（联动丢失形态）→
+/// reconcile sweep 补联动（in_review + 缺口评论）+ 幂等（第二轮零动作，
+/// 防周期 sweep 对 in_review 父单重发评审钩子刷屏）。
+#[tokio::test]
+async fn reconcile_parent_status_heals_cli_bypass_stuck_parent() {
+    let dir = unique_dir("parent-reconcile");
+    let ctx = make_ctx_with_board(&dir);
+    let store = store_of(&ctx);
+    let actor = Actor::admin("test-session");
+
+    // NB-55 形态：顶层父单 + 子一 done + 子二 cancelled，全部走裸
+    // transition_issue（模拟 CLI 收场——不经 on_issue_settled）。
+    let p = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "顶层契约单".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let c1 = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "子交付".into(),
+            parent_issue_id: Some(p.id),
+            ..Default::default()
+        })
+        .unwrap();
+    let c2 = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "续做裁决".into(),
+            parent_issue_id: Some(p.id),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .transition_issue(c1.id, IssueStatus::Done, &actor)
+        .unwrap();
+    store
+        .transition_issue(c2.id, IssueStatus::Cancelled, &actor)
+        .unwrap();
+    // 绕过形态实证：父单未联动（不是 in_review）。
+    assert_ne!(
+        store.get_issue(p.id).unwrap().status,
+        IssueStatus::InReview,
+        "CLI bypass simulation must leave parent un-synced"
+    );
+
+    // sweep 补联动：父单进 in_review + 缺口评论。
+    let healed = super::reconcile_parent_status_all(&store, &actor);
+    assert_eq!(healed, vec![p.id], "stuck parent must be healed");
+    assert_eq!(store.get_issue(p.id).unwrap().status, IssueStatus::InReview);
+    let comments = store.list_comments(p.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("子任务存在未完成项") && c.content.contains("cancelled")),
+        "gap comment expected, got {:?}",
+        comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+    );
+
+    // 幂等：第二轮 sweep 对 healed 后的 in_review 父单零动作（in_review
+    // 刻意不在卡死签名内——防周期 sweep 重发评审钩子刷屏）。
+    let healed2 = super::reconcile_parent_status_all(&store, &actor);
+    assert!(
+        healed2.is_empty(),
+        "in_review parent is replay/retrigger territory, not reconcile: {healed2:?}"
+    );
+
+    // 负例：子树有在途子单（in_progress）→ 不算卡死，不补联动。
+    let p2 = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "在途父单".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let d1 = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "在途子单".into(),
+            parent_issue_id: Some(p2.id),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .transition_issue(d1.id, IssueStatus::InProgress, &actor)
+        .unwrap();
+    let healed3 = super::reconcile_parent_status_all(&store, &actor);
+    assert!(
+        !healed3.contains(&p2.id),
+        "in-flight subtree must not be reconciled: {healed3:?}"
+    );
+    assert_ne!(
+        store.get_issue(p2.id).unwrap().status,
+        IssueStatus::InReview
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3465,6 +3576,90 @@ async fn test_board_config_set_max_unsure_streak_roundtrip() {
         &ctx,
         "config.set",
         serde_json::json!({ "key": "review.max_unsure_streak", "value": "many" }),
+    )
+    .await
+    .expect_err("非整数必须拒绝");
+    assert!(err.contains("非负整数"), "got: {err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// 需求级挑战回路三键（挑战回路批 7）：config.set 白名单 round-trip。
+// challenge.enabled（总开关，缺省 true）+ challenge.max_amendment_rounds
+// （链内修订轮数，缺省 2）+ challenge.max_chains_per_project（项目级链
+// 上限，缺省 5）。issue 级链上限与 replan 阈值刻意 config-only（不入
+// 白名单——未知键 loud 拒绝，防 Dashboard 误改运维旋钮）。
+#[tokio::test]
+async fn test_board_config_set_challenge_keys_roundtrip() {
+    let dir = unique_dir("config-challenge-keys");
+    let ctx = make_ctx_with_board(&dir);
+
+    // 初始 get：缺省 true / 2 / 5（BoardChallengeConfig::default 同源）。
+    let out = dispatch(&ctx, "config.get", serde_json::json!({}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out["challenge"]["enabled"], true);
+    assert_eq!(out["challenge"]["max_amendment_rounds"], 2);
+    assert_eq!(out["challenge"]["max_chains_per_project"], 5);
+
+    // 三键 set → get 回读 + 盘上真实落盘。
+    for (key, value) in [
+        ("challenge.enabled", serde_json::json!(false)),
+        ("challenge.max_amendment_rounds", serde_json::json!(4)),
+        ("challenge.max_chains_per_project", serde_json::json!(9)),
+    ] {
+        let out = dispatch(
+            &ctx,
+            "config.set",
+            serde_json::json!({ "key": key, "value": value }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(out["updated"], true, "{key}");
+    }
+    let out = dispatch(&ctx, "config.get", serde_json::json!({}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out["challenge"]["enabled"], false);
+    assert_eq!(out["challenge"]["max_amendment_rounds"], 4);
+    assert_eq!(out["challenge"]["max_chains_per_project"], 9);
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(raw["board"]["challenge"]["enabled"], false);
+    assert_eq!(raw["board"]["challenge"]["max_amendment_rounds"], 4);
+    assert_eq!(raw["board"]["challenge"]["max_chains_per_project"], 9);
+
+    // config-only 键（issue 级链上限 / replan 阈值）不在白名单——loud 拒绝。
+    for key in [
+        "challenge.max_chains_per_issue",
+        "challenge.replan_min_scope",
+    ] {
+        let err = dispatch(
+            &ctx,
+            "config.set",
+            serde_json::json!({ "key": key, "value": 3 }),
+        )
+        .await
+        .expect_err("config-only 键必须 loud 拒绝");
+        assert!(err.contains("未知或不允许"), "{key}: {err}");
+    }
+
+    // 非布尔 / 非整数 loud 拒绝。
+    let err = dispatch(
+        &ctx,
+        "config.set",
+        serde_json::json!({ "key": "challenge.enabled", "value": "yes" }),
+    )
+    .await
+    .expect_err("非布尔必须拒绝");
+    assert!(err.contains("布尔"), "got: {err}");
+    let err = dispatch(
+        &ctx,
+        "config.set",
+        serde_json::json!({ "key": "challenge.max_amendment_rounds", "value": "few" }),
     )
     .await
     .expect_err("非整数必须拒绝");
@@ -7612,6 +7807,7 @@ fn agt_dispatch_prompt_renders_all_optional_sections() {
         Some("上轮差距：缺测试"),
         Some("## 团队经验\nEXP-SECTION"),
         None,
+        None,
     );
     assert!(p.contains("（未提供）"), "{p}");
     assert!(p.contains("完成判据以背景描述为准"), "{p}");
@@ -7627,8 +7823,9 @@ fn agt_dispatch_prompt_renders_all_optional_sections() {
             ..Default::default()
         })
         .unwrap();
-    let p2 =
-        nemesis_workflow_core::dispatch::build_dispatch_prompt(&issue2, None, None, None, None);
+    let p2 = nemesis_workflow_core::dispatch::build_dispatch_prompt(
+        &issue2, None, None, None, None, None,
+    );
     assert!(p2.contains("必须包含回归测试"), "{p2}");
     assert!(!p2.contains("上轮验收意见"), "{p2}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -7652,14 +7849,21 @@ fn dispatch_prompt_renders_redispatch_round_and_loop_marker_contract() {
         .unwrap();
 
     // 首派（attempt=None）：不渲染重派段（prompt 字节与历史一致）。
-    let first =
-        nemesis_workflow_core::dispatch::build_dispatch_prompt(&issue, None, None, None, None);
+    let first = nemesis_workflow_core::dispatch::build_dispatch_prompt(
+        &issue, None, None, None, None, None,
+    );
     assert!(!first.contains("重派轮次"), "{first}");
     assert!(!first.contains("REDISPATCH_LOOP"), "{first}");
 
     // 第 3 次派发（第 2 次重派）：渲染轮次段 + 循环升级契约。
-    let third =
-        nemesis_workflow_core::dispatch::build_dispatch_prompt(&issue, None, None, None, Some(3));
+    let third = nemesis_workflow_core::dispatch::build_dispatch_prompt(
+        &issue,
+        None,
+        None,
+        None,
+        Some(3),
+        None,
+    );
     assert!(third.contains("重派轮次（第 3 次派发）"), "{third}");
     assert!(third.contains("此前已被派发 2 次"), "{third}");
     assert!(third.contains("REDISPATCH_LOOP:"), "{third}");
@@ -7690,8 +7894,9 @@ fn dispatch_prompt_injects_anchor_contract_block_only_when_anchored() {
             ..Default::default()
         })
         .unwrap();
-    let p_plain =
-        nemesis_workflow_core::dispatch::build_dispatch_prompt(&plain, None, None, None, None);
+    let p_plain = nemesis_workflow_core::dispatch::build_dispatch_prompt(
+        &plain, None, None, None, None, None,
+    );
     assert!(!p_plain.contains("验收锚点契约"), "{p_plain}");
 
     // re: + file: + exec: 全类：契约段三类说明齐全 + 自检行。
@@ -7708,8 +7913,9 @@ fn dispatch_prompt_injects_anchor_contract_block_only_when_anchored() {
             ..Default::default()
         })
         .unwrap();
-    let p =
-        nemesis_workflow_core::dispatch::build_dispatch_prompt(&anchored, None, None, None, None);
+    let p = nemesis_workflow_core::dispatch::build_dispatch_prompt(
+        &anchored, None, None, None, None, None,
+    );
     assert!(p.contains("[验收锚点契约（系统注入，交付前必读）]"), "{p}");
     assert!(p.contains("匹配的是你的**交付评论**文本"), "{p}");
     assert!(p.contains("匹配的是**交付文件**的存在/内容"), "{p}");
@@ -9959,6 +10165,7 @@ fn w5_estop_slot_install_and_prompt_description_arm() {
         Some("评审意见：补边界用例"),
         Some("经验：先写测试"),
         None,
+        None,
     );
     assert!(
         prompt.contains("## 背景") && prompt.contains("先跑回归再改实现"),
@@ -12045,7 +12252,8 @@ async fn test_issue_timeline_surface_contract() {
 
 /// U-A（停车现场工程）：no_match 停车落现场档案。HANDOFF_
 /// WORKSPACE 是模块级 OnceLock（BASELINE_PUSHER 同款单测不装配零波及）——
-/// 本测试是全进程唯一装配点，装一次性临时目录后断言 handoffs/<NB-x>.json。
+/// 本测试与 board.resume 归档回归钉竞争首装：PLAN_TEST_LOCK 严格串行下
+/// 谁先谁定根，后者从槽位读回同根继续断言（路径派生自槽位，断言不变）。
 #[cfg(feature = "cluster")]
 #[tokio::test]
 async fn ua_no_match_park_writes_handoff_archive() {
@@ -12056,10 +12264,15 @@ async fn ua_no_match_park_writes_handoff_archive() {
     let dir = unique_dir("ua-handoff-ws");
     let ws = dir.join("workspace");
     std::fs::create_dir_all(&ws).unwrap();
-    assert!(
-        super::install_handoff_workspace(ws.clone()),
-        "本测试是 HANDOFF_WORKSPACE 的唯一装配点（首装恒成功）"
-    );
+    let ws = if super::install_handoff_workspace(ws.clone()) {
+        ws
+    } else {
+        // 后装：槽位已被（resume 归档钉）占用——复用同根（可能已被上一
+        // 位测试删除，重建即可；内容互不依赖，路径一致就够）。
+        let existing = super::handoff_workspace_root().expect("已装必有根").clone();
+        std::fs::create_dir_all(&existing).ok();
+        existing
+    };
 
     let ctx = make_ctx_with_board(&dir);
     let store = store_of(&ctx);
@@ -12897,6 +13110,140 @@ async fn test_board_resume_surface_contract() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 恒定单轮文本回复 provider（resume 续做探针：无工具调用 → 单轮 Done）。
+#[cfg(feature = "cluster")]
+struct ResumeArchiveProbeProvider;
+
+#[cfg(feature = "cluster")]
+#[async_trait::async_trait]
+impl LlmProvider for ResumeArchiveProbeProvider {
+    async fn chat(
+        &self,
+        _: &str,
+        _: Vec<LlmMessage>,
+        _: Option<nemesis_agent::types::ChatOptions>,
+        _: Vec<nemesis_agent::types::ToolDefinition>,
+    ) -> Result<LlmResponse, String> {
+        Ok(LlmResponse {
+            finish_reason: None,
+            escalated_to: None,
+            content: "续做探针：已复核现场".to_string(),
+            tool_calls: Vec::new(),
+            finished: true,
+            reasoning_content: None,
+            usage: None,
+            raw_request_body: None,
+            raw_response_body: None,
+        })
+    }
+}
+
+/// 回归钉（2026-12-03「续做受理不熄等待徽标」）：board.resume 受理成功 =
+/// 恢复类动作收口——活跃停车档案移入 archive/，needs_human 队列不再列出
+/// 该单。此前 board.resume 是唯一漏归档的恢复入口：续做已发车、徽标恒亮，
+/// 看板「等我决策」与「续做结论已落评论」并存自相矛盾。
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn test_board_resume_acceptance_archives_active_handoff() {
+    // HANDOFF_WORKSPACE 模块级 OnceLock（进程级单装配）：与 UA 停车档案
+    // 测试竞争首装——PLAN_TEST_LOCK 严格串行，谁先谁定根，后者从槽位读回
+    // 同根继续（board_resume 读取面 workspace = 本 ctx 的 dir = 槽位根，
+    // 三面同一路径）。
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    let dir = match super::handoff_workspace_root() {
+        Some(p) => {
+            std::fs::create_dir_all(p).ok();
+            p.clone()
+        }
+        None => {
+            let d = unique_dir("board-resume-archive-ws");
+            std::fs::create_dir_all(&d).unwrap();
+            assert!(
+                super::install_handoff_workspace(d.clone()),
+                "未装态下首装恒成功"
+            );
+            d
+        }
+    };
+
+    let store = Arc::new(BoardStore::open(&dir.join("board.db"), "NB").expect("open store"));
+    let al = Arc::new(AgentLoop::new(
+        Box::new(ResumeArchiveProbeProvider),
+        AgentConfig::default(),
+    ));
+    let ctx = agt_make_ctx_ex(
+        &dir,
+        nemesis_board::BoardService::new(store.clone(), NodeRole::Coordinator),
+        None,
+        Some(al),
+        None,
+    );
+
+    let issue = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "续做归档钉".into(),
+            creator: nemesis_board::Actor::system("board"),
+            ..nemesis_board::NewIssue::default()
+        })
+        .unwrap();
+    // 推进到 in_progress（needs_user 投影状态闸可达）+ 写活跃停车档案
+    // （与 board_resume 读取面同一路径：workspace/board/handoffs/NB-x.json）。
+    dispatch(
+        &ctx,
+        "issue.status",
+        serde_json::json!({ "id": issue.id, "status": "in_progress" }),
+    )
+    .await
+    .unwrap();
+    let active = super::handoff_archive_path(&dir.to_string_lossy(), &issue.number);
+    std::fs::create_dir_all(active.parent().unwrap()).unwrap();
+    std::fs::write(
+        &active,
+        serde_json::json!({ "issue": issue.number, "reason": "UNSURE", "note": "现场注记" })
+            .to_string(),
+    )
+    .unwrap();
+
+    let out = dispatch(
+        &ctx,
+        "board.resume",
+        serde_json::json!({ "number": issue.number }),
+    )
+    .await
+    .expect("resume must be accepted")
+    .expect("resume returns a payload");
+    assert_eq!(out["accepted"], true);
+
+    // 受理即归档：活跃位离场 + archive/ 留带时间戳副本。
+    assert!(
+        !active.exists(),
+        "受理后活跃档案必须移入 archive/: {}",
+        active.display()
+    );
+    let archived_dir = active.parent().unwrap().join("archive");
+    let archived: Vec<String> = std::fs::read_dir(&archived_dir)
+        .expect("archive/ 必须在场")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        archived.iter().any(|f| f.starts_with(&issue.number)),
+        "archive/ 必须有该单副本: {archived:?}"
+    );
+
+    // needs_human 队列不再列出该单（读取面走同一槽位根）。
+    let list = dispatch(&ctx, "board.needs_human.list", serde_json::json!({}))
+        .await
+        .expect("needs_human.list")
+        .expect("needs_human payload");
+    assert!(
+        !list.to_string().contains(&issue.number),
+        "队列不得再列出已续做单: {list}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // 收件箱重复根修回归钉：dashboard 操作者身份必须是固定
 // "dashboard"，不得随 WS session 每连必换——否则每个页面会话以新 admin id
 // 落订阅表（唯一键含 subscriber_id，去重失效）并永久累积，通知按订阅者扇出
@@ -13658,4 +14005,683 @@ fn wsapi_execution_commands_registered() {
     let cmds = BoardHandler.commands();
     assert!(cmds.contains(&"issue.set_execution"));
     assert!(cmds.contains(&"project.set_execution"));
+}
+
+// ---------------------------------------------------------------------------
+// 挑战回路批 6（人工通道）回归锁：AC-11 挂起闸 + C 线意图哈希双向警告 +
+// 行内编辑保存并重派 + 驳回回灌（challenge.reject）
+// ---------------------------------------------------------------------------
+
+/// 挑战挂起夹具：源单 Blocked + 活跃修订单子单（origin=challenge_amendment，
+/// 未终态）——AC-11 挂起闸 / challenge.reject / 挂起期编辑拒绝共用。
+#[cfg(feature = "cluster")]
+fn seed_challenge_suspended(
+    store: &Arc<BoardStore>,
+    title: &str,
+) -> (nemesis_board::Issue, nemesis_board::Issue) {
+    let src = store
+        .create_issue(nemesis_board::NewIssue {
+            title: title.into(),
+            description: "原始需求描述".into(),
+            ..Default::default()
+        })
+        .expect("seed source issue");
+    store
+        .transition_issue(src.id, IssueStatus::Blocked, &Actor::system("t"))
+        .expect("block source");
+    let order = store
+        .create_issue(nemesis_board::NewIssue {
+            title: format!("修订：{title}"),
+            parent_issue_id: Some(src.id),
+            origin: Some(nemesis_board::TaskOrigin {
+                origin_type: nemesis_board::AMENDMENT_ORIGIN_TYPE.into(),
+                origin_id: src.number.clone(),
+                origin_meta: Default::default(),
+            }),
+            ..Default::default()
+        })
+        .expect("seed amendment order");
+    (src, order)
+}
+
+/// 写停车档案（挑战终局停车形态；`intent_hash` 显式给定，None = 旧版
+/// 档案无哈希键形态）。
+#[cfg(feature = "cluster")]
+fn write_parked_handoff(
+    ws: &std::path::Path,
+    src: &nemesis_board::Issue,
+    intent_hash: Option<&str>,
+) {
+    let spec = nemesis_board::handoff::HandoffSpec {
+        stop_kind: "challenge_budget_exhausted",
+        suggested_action: "manual_check",
+        hint: "挑战修订预算耗尽停车（诊断包见档案）".into(),
+        resume_entry: "issue.edit_and_dispatch / challenge.reject".into(),
+        environment: serde_json::json!({}),
+        attempted: vec![],
+    };
+    nemesis_board::handoff::write_handoff_with_intent(
+        ws,
+        &src.number,
+        src.id,
+        &spec,
+        vec![],
+        intent_hash,
+    )
+    .expect("write handoff");
+}
+
+/// AC-11 回归锁：挑战挂起期人工翻状态（issue.status）/ 拖拽（issue.move）/
+/// 直接重派（issue.dispatch）一律被拒，文案点名「挑战处理中」与唯一否决
+/// 出口（评审自动恢复 / 驳回挑战并带反馈重派）。
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn challenge_suspend_blocks_status_move_and_dispatch() {
+    let dir = unique_dir("ch-suspend-guards");
+    let ctx = make_ctx_with_board(&dir);
+    let store = store_of(&ctx);
+    let (src, order) = seed_challenge_suspended(&store, "挂起期闸");
+
+    // issue.status：人工翻状态拒绝，单据原状态不动。
+    let err = dispatch(
+        &ctx,
+        "issue.status",
+        serde_json::json!({ "id": src.id, "status": "todo" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("挑战处理中"), "{err}");
+    assert!(err.contains(&order.number), "文案点名活跃修订单：{err}");
+    assert!(
+        err.contains("驳回挑战并带反馈重派"),
+        "文案点名唯一否决出口：{err}"
+    );
+    assert_eq!(
+        store.get_issue(src.id).unwrap().status,
+        IssueStatus::Blocked,
+        "挂起闸必须零副作用"
+    );
+
+    // issue.move：拖拽跨列 = 状态转移，同拒。
+    let err = dispatch(
+        &ctx,
+        "issue.move",
+        serde_json::json!({ "id": src.id, "status": "todo", "position": 1 }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("挑战处理中"), "{err}");
+
+    // issue.dispatch：直接重派同拒（dispatch_gates 挑战挂起专属文案，
+    // 不是通用 blocked 文案——挂起语义要自解释）。
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let err = dispatch(
+        &ctx,
+        "issue.dispatch",
+        serde_json::json!({ "id": src.id, "target": "self" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("挑战处理中"), "{err}");
+    assert!(
+        !err.contains("处于 blocked 状态"),
+        "挑战挂起必须是专属文案而非通用状态文案：{err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// C 线（意图已变化臂）：停车后改过需求 → 手动重派先拦截确认
+/// （`confirmation_required`，零副作用不派发不解挂），带 `confirm_intent`
+/// 重发才照常派发，且审计评论留痕（需求已变化）。
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn manual_dispatch_intent_changed_warns_then_confirms() {
+    // 注册表/派发全局是进程级共享：与派发测试族全程互斥（既有纪律）。
+    let _registry_serial = BACKEND_REGISTRY_TEST_LOCK.lock().await;
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let submits = shared_local_executor();
+
+    let dir = unique_dir("ch-intent-changed");
+    let ctx = make_ctx_with_board(&dir);
+    let store = store_of(&ctx);
+    let src = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "停车后改需求".into(),
+            description: "原始需求".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let ws = std::path::PathBuf::from(ctx.state.workspace.as_deref().unwrap());
+    // 停车哈希 ≠ 当前指纹（64 个 0 与真实 SHA-256 撞不上）。
+    write_parked_handoff(&ws, &src, Some(&"0".repeat(64)));
+    let baseline = { submits.0.lock().unwrap().len() };
+
+    // 第一次派发：意图已变化 → 确认拦截，零副作用。
+    let out = dispatch(
+        &ctx,
+        "issue.dispatch",
+        serde_json::json!({ "id": src.id, "target": "self" }),
+    )
+    .await
+    .expect("确认拦截不是错误，是确认载荷")
+    .unwrap();
+    assert_eq!(out["confirmation_required"], true, "{out}");
+    assert_eq!(out["require"], "confirm_intent");
+    assert_eq!(out["reason"], "intent_changed");
+    assert!(
+        out["message"].as_str().unwrap().contains("需求已变化"),
+        "{out}"
+    );
+    assert!(
+        out["parked_intent_hash"].is_string() && out["current_intent_hash"].is_string(),
+        "变化臂带前后哈希供前端展示：{out}"
+    );
+    {
+        let calls = submits.0.lock().unwrap();
+        assert_eq!(calls.len(), baseline, "确认拦截不得产生派发");
+    }
+    assert_ne!(
+        store.get_issue(src.id).unwrap().status,
+        IssueStatus::InProgress,
+        "确认拦截不得推进状态"
+    );
+
+    // 确认重发：照常派发 + 审计评论留痕。
+    let out = dispatch(
+        &ctx,
+        "issue.dispatch",
+        serde_json::json!({ "id": src.id, "target": "self", "confirm_intent": true }),
+    )
+    .await
+    .expect("confirmed dispatch must succeed")
+    .unwrap();
+    assert_eq!(out["dispatched"], true, "{out}");
+    assert_eq!(
+        store.get_issue(src.id).unwrap().status,
+        IssueStatus::InProgress
+    );
+    {
+        let calls = submits.0.lock().unwrap();
+        assert_eq!(calls.len(), baseline + 1, "确认后派发恰好一次");
+    }
+    let comments = store.list_comments(src.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("人工重派确认：需求已变化")),
+        "确认必须审计留痕：{:?}",
+        comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// C 线（需求未变 + 已终结链臂）：停车哈希一致但链账本有终结链 → 拦截
+/// 提示原样重派预计同样失败（NB-12 五连原样重放解药），确认后才放行。
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn manual_dispatch_unchanged_with_terminal_chain_warns_then_confirms() {
+    let _registry_serial = BACKEND_REGISTRY_TEST_LOCK.lock().await;
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let submits = shared_local_executor();
+
+    let dir = unique_dir("ch-unchanged-chain");
+    let ctx = make_ctx_with_board(&dir);
+    let store = store_of(&ctx);
+    let src = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "原样重放陷阱".into(),
+            description: "原始需求".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let ws = std::path::PathBuf::from(ctx.state.workspace.as_deref().unwrap());
+    let current = nemesis_board::intent_fingerprint_in_store(&store, &src, Some("self"));
+    write_parked_handoff(&ws, &src, Some(&current));
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    ledger.open_chain(src.id, src.id);
+    ledger.close_chain(src.id, "failed");
+    let baseline = { submits.0.lock().unwrap().len() };
+
+    // 未确认：拦截 + 链数投影。
+    let out = dispatch(
+        &ctx,
+        "issue.dispatch",
+        serde_json::json!({ "id": src.id, "target": "self" }),
+    )
+    .await
+    .expect("确认拦截不是错误")
+    .unwrap();
+    assert_eq!(out["confirmation_required"], true, "{out}");
+    assert_eq!(out["reason"], "unchanged_with_terminal_chain");
+    assert_eq!(out["terminal_chain_count"], 1, "{out}");
+    assert!(
+        out["message"]
+            .as_str()
+            .unwrap()
+            .contains("原样重派预计同样失败"),
+        "{out}"
+    );
+    {
+        let calls = submits.0.lock().unwrap();
+        assert_eq!(calls.len(), baseline, "确认拦截不得产生派发");
+    }
+
+    // 确认重发：放行 + 审计评论（风险已知留痕）。
+    let out = dispatch(
+        &ctx,
+        "issue.dispatch",
+        serde_json::json!({ "id": src.id, "target": "self", "confirm_intent": true }),
+    )
+    .await
+    .expect("confirmed dispatch must succeed")
+    .unwrap();
+    assert_eq!(out["dispatched"], true, "{out}");
+    let comments = store.list_comments(src.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("需求未变且已有 1 条终结挑战链")),
+        "确认必须审计留痕：{:?}",
+        comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 行内编辑防呆臂：`issue.edit_and_dispatch` 免「需求已变化」警告，但
+/// 若补丁未真改意图字段（title 不进指纹）且存在终结链 → 仍提示原样重派
+/// 警告（改单动作不构成对原样重放风险的知情确认）。
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn edit_and_dispatch_anti_footgun_unchanged_intent_still_warns() {
+    let _registry_serial = BACKEND_REGISTRY_TEST_LOCK.lock().await;
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let submits = shared_local_executor();
+
+    let dir = unique_dir("ch-edit-antifootgun");
+    let ctx = make_ctx_with_board(&dir);
+    let store = store_of(&ctx);
+    let src = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "改标题不改意图".into(),
+            description: "原始需求".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let ws = std::path::PathBuf::from(ctx.state.workspace.as_deref().unwrap());
+    let current = nemesis_board::intent_fingerprint_in_store(&store, &src, Some("self"));
+    write_parked_handoff(&ws, &src, Some(&current));
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    ledger.open_chain(src.id, src.id);
+    ledger.close_chain(src.id, "failed");
+    let baseline = { submits.0.lock().unwrap().len() };
+
+    // 只改 title（不进意图指纹）→ 防呆臂仍拦。
+    let out = dispatch(
+        &ctx,
+        "issue.edit_and_dispatch",
+        serde_json::json!({ "id": src.id, "title": "新标题", "target": "self" }),
+    )
+    .await
+    .expect("确认拦截不是错误")
+    .unwrap();
+    assert_eq!(out["confirmation_required"], true, "{out}");
+    assert_eq!(out["reason"], "unchanged_with_terminal_chain", "{out}");
+    {
+        let calls = submits.0.lock().unwrap();
+        assert_eq!(calls.len(), baseline, "确认拦截不得产生派发");
+    }
+
+    // 确认重发：放行（title 补丁保持生效——编辑先落盘语义）。
+    let out = dispatch(
+        &ctx,
+        "issue.edit_and_dispatch",
+        serde_json::json!({
+            "id": src.id, "title": "新标题", "target": "self", "confirm_intent": true
+        }),
+    )
+    .await
+    .expect("confirmed dispatch must succeed")
+    .unwrap();
+    assert_eq!(out["dispatched"], true, "{out}");
+    assert_eq!(store.get_issue(src.id).unwrap().title, "新标题");
+    {
+        let calls = submits.0.lock().unwrap();
+        assert_eq!(calls.len(), baseline + 1, "确认后派发恰好一次");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 行内编辑 happy path：意图真改（description 进指纹）+ skip 旗标 →
+/// 「需求已变化」警告豁免，编辑落盘 + 重派一气呵成。
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn edit_and_dispatch_happy_path_updates_and_dispatches() {
+    let _registry_serial = BACKEND_REGISTRY_TEST_LOCK.lock().await;
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let submits = shared_local_executor();
+
+    let dir = unique_dir("ch-edit-happy");
+    let ctx = make_ctx_with_board(&dir);
+    let store = store_of(&ctx);
+    let src = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "行内编辑重派".into(),
+            description: "原始需求".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let ws = std::path::PathBuf::from(ctx.state.workspace.as_deref().unwrap());
+    write_parked_handoff(&ws, &src, Some(&"0".repeat(64)));
+    let baseline = { submits.0.lock().unwrap().len() };
+
+    let out = dispatch(
+        &ctx,
+        "issue.edit_and_dispatch",
+        serde_json::json!({ "id": src.id, "description": "改后的需求", "target": "self" }),
+    )
+    .await
+    .expect("改单即知情确认，不得拦截")
+    .unwrap();
+    assert!(
+        out.get("confirmation_required").is_none(),
+        "意图真改走知情确认豁免，不得弹确认：{out}"
+    );
+    assert_eq!(out["dispatched"], true, "{out}");
+    assert_eq!(
+        store.get_issue(src.id).unwrap().description,
+        "改后的需求",
+        "编辑必须先落盘"
+    );
+    assert_eq!(
+        store.get_issue(src.id).unwrap().status,
+        IssueStatus::InProgress
+    );
+    {
+        let calls = submits.0.lock().unwrap();
+        assert_eq!(calls.len(), baseline + 1);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 挂起期编辑拒绝（批 6 挂起闸对第三通道的覆盖）：挑战处理中禁止行内
+/// 编辑旁落——且拒绝发生在任何落盘之前（description 原样、修订单仍活跃）。
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn edit_and_dispatch_rejected_when_challenge_suspended_before_mutation() {
+    let dir = unique_dir("ch-edit-suspended");
+    let ctx = make_ctx_with_board(&dir);
+    let store = store_of(&ctx);
+    let (src, _order) = seed_challenge_suspended(&store, "挂起期编辑");
+
+    let err = dispatch(
+        &ctx,
+        "issue.edit_and_dispatch",
+        serde_json::json!({ "id": src.id, "description": "人工篡改", "target": "self" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("挑战处理中"), "{err}");
+    assert_eq!(
+        store.get_issue(src.id).unwrap().description,
+        "原始需求描述",
+        "挂起拒绝必须发生在编辑落盘之前"
+    );
+    assert!(
+        super::active_amendment_child(&store, src.id).is_some(),
+        "修订单保持活跃"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 驳回回灌 happy path（拍板 #3）：非空 reason 必填 → 修订单取消 + 链
+/// 收口 settled + 源单解挂带反馈重派 + 双侧评论留痕。
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn challenge_reject_happy_path_cancels_order_and_redispatches_with_feedback() {
+    let _registry_serial = BACKEND_REGISTRY_TEST_LOCK.lock().await;
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let submits = shared_local_executor();
+
+    let dir = unique_dir("ch-reject-happy");
+    let ctx = make_ctx_with_board(&dir);
+    let store = store_of(&ctx);
+    let (src, order) = seed_challenge_suspended(&store, "驳回回灌");
+    let ws = std::path::PathBuf::from(ctx.state.workspace.as_deref().unwrap());
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    ledger.open_chain(src.id, order.id);
+    let baseline = { submits.0.lock().unwrap().len() };
+
+    let out = dispatch(
+        &ctx,
+        "challenge.reject",
+        serde_json::json!({
+            "number": src.number,
+            "reason": "  挑战误报：AC 已含该约束  ",
+            "target": "self",
+        }),
+    )
+    .await
+    .expect("驳回必须成功")
+    .unwrap();
+    assert_eq!(out["rejected"], true, "{out}");
+    assert_eq!(out["cancelled_order"], order.number.as_str(), "{out}");
+    assert_eq!(
+        out["feedback"], "挑战误报：AC 已含该约束",
+        "reason 必须 trim 后回灌"
+    );
+    assert_eq!(out["redispatched"], true, "{out}");
+
+    // 修订单终态 + 源单解挂并派出。
+    assert_eq!(
+        store.get_issue(order.id).unwrap().status,
+        IssueStatus::Cancelled
+    );
+    assert_eq!(
+        store.get_issue(src.id).unwrap().status,
+        IssueStatus::InProgress
+    );
+    {
+        let calls = submits.0.lock().unwrap();
+        assert_eq!(calls.len(), baseline + 1, "反馈重派恰好一次");
+    }
+
+    // 链收口 settled（人工裁定挑战不成立）。
+    let ledger2 = nemesis_board::ChallengeChainLedger::load(&ws);
+    let chains = ledger2.chains_for(src.id);
+    assert_eq!(chains.len(), 1);
+    assert_eq!(chains[0].state, "settled");
+
+    // 评论留痕：源单带驳回反馈全文，修订单带取消原因。
+    let src_comments = store.list_comments(src.id).unwrap();
+    assert!(
+        src_comments.iter().any(|c| {
+            c.content.contains("挑战已人工驳回") && c.content.contains("挑战误报：AC 已含该约束")
+        }),
+        "源单必须留驳回反馈：{:?}",
+        src_comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+    );
+    let order_comments = store.list_comments(order.id).unwrap();
+    assert!(
+        order_comments
+            .iter()
+            .any(|c| c.content.contains("修订单取消") && c.content.contains("挑战被人工驳回")),
+        "修订单必须留取消原因：{:?}",
+        order_comments
+            .iter()
+            .map(|c| &c.content)
+            .collect::<Vec<_>>()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 驳回理由必填（无纯否决通道）：缺 reason / 纯空白 reason / 缺单据定位
+/// 三负例 loud 拒绝，零副作用。
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn challenge_reject_requires_nonempty_reason() {
+    let dir = unique_dir("ch-reject-neg");
+    let ctx = make_ctx_with_board(&dir);
+    let store = store_of(&ctx);
+    let (src, _order) = seed_challenge_suspended(&store, "驳回负例");
+
+    let err = dispatch(
+        &ctx,
+        "challenge.reject",
+        serde_json::json!({ "number": src.number }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("驳回必须携带非空 reason"), "{err}");
+
+    let err = dispatch(
+        &ctx,
+        "challenge.reject",
+        serde_json::json!({ "number": src.number, "reason": "   " }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("驳回必须携带非空 reason"), "{err}");
+
+    let err = dispatch(
+        &ctx,
+        "challenge.reject",
+        serde_json::json!({ "reason": "有理由但没有单据" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("number") && err.contains("id"), "{err}");
+
+    // 零副作用：修订单仍活跃、源单仍 Blocked。
+    assert_eq!(
+        store.get_issue(src.id).unwrap().status,
+        IssueStatus::Blocked
+    );
+    assert!(super::active_amendment_child(&store, src.id).is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 驳回通道适用性负例：无挑战单（无子单）与未挂起单（子单活跃但源单
+/// 非 Blocked）都诚实拒绝，不静默当普通重派。
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn challenge_reject_rejects_issue_without_active_challenge() {
+    let dir = unique_dir("ch-reject-misuse");
+    let ctx = make_ctx_with_board(&dir);
+    let store = store_of(&ctx);
+
+    // 无挑战单。
+    let plain = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "普通单".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let err = dispatch(
+        &ctx,
+        "challenge.reject",
+        serde_json::json!({ "number": plain.number, "reason": "理由" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("没有进行中的挑战"), "{err}");
+
+    // 子单活跃但源单非 Blocked（未挂起）：第二闸。
+    let src = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "未挂起源单".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .create_issue(nemesis_board::NewIssue {
+            title: "修订：未挂起".into(),
+            parent_issue_id: Some(src.id),
+            origin: Some(nemesis_board::TaskOrigin {
+                origin_type: nemesis_board::AMENDMENT_ORIGIN_TYPE.into(),
+                origin_id: src.number.clone(),
+                origin_meta: Default::default(),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let err = dispatch(
+        &ctx,
+        "challenge.reject",
+        serde_json::json!({ "number": src.number, "reason": "理由" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("未在挂起期"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 非挑战 Blocked 单保持旧行为：无挑战证据（无终结链/无关闭锚）的 Blocked
+/// 单手动派发仍被状态闸拒绝——挑战终局解挂不误解用户手动拉黑的单。
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn non_challenge_blocked_issue_dispatch_stays_rejected() {
+    // 注册本地执行器：self 目标档位分臂先于五闸（core 入口单点），执行器
+    // 缺席会在闸前报「本地执行器未装配」——本测试要钉的是状态闸文案，
+    // 须先过路由到达闸。执行器零调用同步断言（闸拒 = 不发车）。
+    let _registry_serial = BACKEND_REGISTRY_TEST_LOCK.lock().await;
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let submits = shared_local_executor();
+
+    let dir = unique_dir("ch-blocked-plain");
+    let ctx = make_ctx_with_board(&dir);
+    let store = store_of(&ctx);
+    let src = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "用户手动拉黑".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .transition_issue(src.id, IssueStatus::Blocked, &Actor::system("t"))
+        .unwrap();
+    let baseline = { submits.0.lock().unwrap().len() };
+
+    let err = dispatch(
+        &ctx,
+        "issue.dispatch",
+        serde_json::json!({ "id": src.id, "target": "self" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("不可派发"), "{err}");
+    assert!(!err.contains("挑战"), "{err}");
+    assert_eq!(
+        store.get_issue(src.id).unwrap().status,
+        IssueStatus::Blocked
+    );
+    {
+        let calls = submits.0.lock().unwrap();
+        assert_eq!(calls.len(), baseline, "闸拒不得发车");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 人工通道两命令注册表漂移闸（system.commands 汇总发布契约）。
+#[test]
+fn manual_channel_commands_registered() {
+    let cmds = BoardHandler.commands();
+    assert!(cmds.contains(&"issue.edit_and_dispatch"));
+    assert!(cmds.contains(&"challenge.reject"));
 }

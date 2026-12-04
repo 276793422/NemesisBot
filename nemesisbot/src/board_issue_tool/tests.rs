@@ -93,10 +93,80 @@ fn parse_plan_rejects_missing_issue() {
 }
 
 #[test]
+fn parse_status_happy_done_and_cancelled() {
+    for (raw, expected) in [
+        (
+            r#"{"subcommand":"status","issue":"NB-55","status":"done"}"#,
+            "done",
+        ),
+        (
+            r#"{"subcommand":"status","issue":"NB-55","status":"cancelled"}"#,
+            "cancelled",
+        ),
+        // 大小写不敏感（LLM 习惯输出）
+        (
+            r#"{"subcommand":"status","issue":"12","status":"DONE"}"#,
+            "done",
+        ),
+    ] {
+        let cmd =
+            parse_board_issue_args(raw).unwrap_or_else(|e| panic!("{raw} must parse, got {e}"));
+        match cmd {
+            BoardIssueCommand::Status { issue_ref, status } => {
+                assert_eq!(status, expected);
+                assert!(issue_ref == "NB-55" || issue_ref == "12");
+            }
+            other => panic!("expected Status, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn parse_status_rejects_non_terminal_and_missing_fields() {
+    // 非终态状态不放行（联动面只在 done/cancelled 落定点触发）
+    for bad in ["in_progress", "in_review", "backlog", "todo", "blocked", ""] {
+        assert!(
+            parse_board_issue_args(&format!(
+                r#"{{"subcommand":"status","issue":"NB-1","status":"{bad}"}}"#
+            ))
+            .is_err(),
+            "status {bad:?} must be rejected"
+        );
+    }
+    // 缺 issue / 缺 status
+    assert!(parse_board_issue_args(r#"{"subcommand":"status","status":"done"}"#).is_err());
+    assert!(parse_board_issue_args(r#"{"subcommand":"status","issue":"NB-1"}"#).is_err());
+}
+
+#[test]
 fn parse_rejects_unknown_subcommand_and_bad_json() {
     assert!(parse_board_issue_args(r#"{"subcommand":"delete","title":"t"}"#).is_err());
     assert!(parse_board_issue_args(r#"{"title":"no subcommand"}"#).is_err());
     assert!(parse_board_issue_args("not json").is_err());
+}
+
+// ---------------- retrigger_review（NB-55 修复：复评系统管线入口） ----------------
+
+#[test]
+fn parse_retrigger_review_happy_and_alias() {
+    let by_issue = parse_board_issue_args(r#"{"subcommand":"retrigger_review","issue":"NB-55"}"#)
+        .expect("retrigger by issue must parse");
+    let by_alias = parse_board_issue_args(r#"{"subcommand":"retrigger_review","issue_id":"55"}"#)
+        .expect("retrigger by issue_id alias must parse");
+    for cmd in [by_issue, by_alias] {
+        match cmd {
+            BoardIssueCommand::RetriggerReview { issue_ref } => {
+                assert!(issue_ref == "NB-55" || issue_ref == "55");
+            }
+            other => panic!("expected RetriggerReview, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn parse_retrigger_review_rejects_missing_issue() {
+    assert!(parse_board_issue_args(r#"{"subcommand":"retrigger_review"}"#).is_err());
+    assert!(parse_board_issue_args(r#"{"subcommand":"retrigger_review","issue":"  "#).is_err());
 }
 
 // ---------------- tier 闸 ----------------

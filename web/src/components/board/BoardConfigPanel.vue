@@ -54,6 +54,13 @@ interface BoardFlags {
     enabled: boolean
     self_relay_max: number
   }
+  /** 需求级挑战回路：总开关 + 链内修订轮数 + 项目链计数上限（外圈保险丝）。
+   *  max_chains_per_issue / replan_min_scope 是 config-only 运维旋钮，不进页面。 */
+  challenge: {
+    enabled: boolean
+    max_amendment_rounds: number
+    max_chains_per_project: number
+  }
   discussion: {
     retention_days: number
     max_agent_turns_per_thread: number
@@ -110,6 +117,12 @@ async function load() {
       relay: {
         enabled: !!r?.relay?.enabled,
         self_relay_max: r?.relay?.self_relay_max ?? 2,
+      },
+      challenge: {
+        // 缺省开（与后端 BoardChallengeConfig::default 同源）——非 false 一律 true。
+        enabled: r?.challenge?.enabled !== false,
+        max_amendment_rounds: r?.challenge?.max_amendment_rounds ?? 2,
+        max_chains_per_project: r?.challenge?.max_chains_per_project ?? 5,
       },
       discussion: {
         retention_days: r?.discussion?.retention_days ?? 30,
@@ -190,6 +203,12 @@ const toggles = computed(() =>
           label: '接力确认（评审无法定案时换人核验）',
           desc: '同一单连续多次验收无法定案（UNSURE）达到上方阈值时，不再直接转人工：先把已交付的部分交给另一个执行节点核验——上游基本对就接着做完、小毛病顺手修掉、方向性错误则带整改清单退回原节点；没有其他节点可换时由原节点带着前一轮基础继续自改（轮数有限，见下方参数），打满才转人工',
           value: flags.value.relay.enabled,
+        },
+        {
+          key: 'challenge.enabled',
+          label: '挑战回路（验收可质疑需求）',
+          desc: '验收发现「单子做对了但需求本身有问题」时可发起挑战：自动修订任务单据（标题/描述/验收标准）并重新派发，修订通过后恢复流转。每条链修订轮数与项目链总数有上限护栏，打满转人工',
+          value: flags.value.challenge.enabled,
         },
         {
           key: 'unlimited_mode',
@@ -516,6 +535,34 @@ onMounted(load)
             min="0"
             :value="flags.relay.self_relay_max"
             @change="onNumber('relay.self_relay_max', $event)"
+          />
+        </div>
+        <div v-if="flags.challenge.enabled" class="param-row">
+          <div class="flag-text">
+            <div class="flag-label">挑战修订轮数上限</div>
+            <div class="flag-desc">同一条挑战链里修订单最多自动修订轮数（每轮 = 修订单据 → 重派 → 评审裁决），打满转人工；防止「改了又改」无限修订</div>
+          </div>
+          <input
+            class="form-input param-input"
+            type="number"
+            min="1"
+            max="10"
+            :value="flags.challenge.max_amendment_rounds"
+            @change="onNumber('challenge.max_amendment_rounds', $event)"
+          />
+        </div>
+        <div v-if="flags.challenge.enabled" class="param-row">
+          <div class="flag-text">
+            <div class="flag-label">项目挑战链总数上限</div>
+            <div class="flag-desc">一个项目内允许发起的挑战链总数（外圈保险丝：挑战只修单据不干活，链条泛滥说明需求侧问题该人来裁决）；0 = 关闭此护栏</div>
+          </div>
+          <input
+            class="form-input param-input"
+            type="number"
+            min="0"
+            max="50"
+            :value="flags.challenge.max_chains_per_project"
+            @change="onNumber('challenge.max_chains_per_project', $event)"
           />
         </div>
         <div class="param-row">

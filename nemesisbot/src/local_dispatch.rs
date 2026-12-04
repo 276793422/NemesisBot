@@ -610,6 +610,9 @@ impl ExecutionBackend for GatewayLocalExecutor {
         let me = self.clone();
         let issue_number = req.issue_number;
         let generation = req.generation;
+        // 无人值守自动放行旗标（派发入口三态解析随请求下行；worker 执行窗
+        // RAII 挂/摘会话级放行——见 unattended_approval 模块注释）。
+        let board_unattended = req.board_unattended;
         let timeout_secs = local_dispatch_timeout_secs();
         let deadline = if timeout_secs == 0 {
             Duration::from_secs(HARD_CAP_SECS)
@@ -621,6 +624,12 @@ impl ExecutionBackend for GatewayLocalExecutor {
         );
         tokio::spawn(async move {
             let mut estop_rx = estop_rx;
+            // 无人值守执行窗守卫（BUG 2026-12-03）：任务会话挂会话级全部放行，
+            // 任务窗结束 RAII 摘除——Done/Failed/Estop/Timeout/叫停全部退出臂
+            // 都经 Drop 收口。状态槽缺席（无 security 面）= None 无守卫。
+            let _unattended_guard = board_unattended
+                .then(|| crate::unattended_approval::UnattendedApprovalGuard::arm(&session_key))
+                .flatten();
             // 三臂竞速：执行链 / estop / 超时。run_detached 的 estop 冻结
             // 也会以 Err 收场——分类面 engaged 优先（Failed 臂归 estop 类）。
             enum LocalOutcome {

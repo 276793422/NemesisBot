@@ -150,6 +150,39 @@ pub struct ReviewOutput {
     /// （[`check_gap_closure`]）负责在调用侧补位拦截。
     #[serde(default)]
     pub gap_closure: Vec<GapDisposition>,
+    /// 意图锚过粗申报（挑战回路批 6 AC-5）：评审者认为修订单的意图锚
+    /// （`<PLAN_ANCHOR>` 的 file: 锚 / 复现指令）粗到无法客观判定「修订
+    /// 是否保真原意图」，请求放宽锚或保守拒绝。缺字段 = 旧输出格式
+    /// （宽容降级 None——旧模型输出照常解析）。true 时 [`Self::anchor_question`]
+    /// 应带一句话问询（缺省用兜底问询文案）。
+    #[serde(default)]
+    pub intent_anchor_coarse: Option<bool>,
+    /// 意图锚过粗问询正文（intent_anchor_coarse=true 时消费；问人「锚 A
+    /// 与锚 B 是否等价」的结构化问题内容）。
+    #[serde(default)]
+    pub anchor_question: Option<String>,
+}
+
+/// 从评审输出提取意图锚过粗问询文本（挑战回路批 6 AC-5 挂起点）。
+///
+/// 宽容策略：`intent_anchor_coarse=true` 而 `anchor_question` 缺失/空 →
+/// 用通用兜底问询（不判解析失败，问人仍拿得到结构化问题）；其余情况
+/// `None`。
+pub fn intent_anchor_question_text(output: &ReviewOutput) -> Option<String> {
+    if output.intent_anchor_coarse != Some(true) {
+        return None;
+    }
+    let q = output
+        .anchor_question
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    Some(if q.is_empty() {
+        "修订单的意图锚粗到无法客观判定修订是否保真原意图：是否接受放宽锚粒度按现验收结论生效？"
+            .to_string()
+    } else {
+        q.to_string()
+    })
 }
 
 /// 从验收输出提取自检取证请求文本（挂起点）。

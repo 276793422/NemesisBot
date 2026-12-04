@@ -17,6 +17,8 @@ pub mod archive_writer;
 pub mod asset_token;
 pub mod assignment;
 pub mod backup;
+pub mod challenge;
+pub mod challenge_chain;
 pub mod check_plan;
 pub mod db;
 pub mod dossier;
@@ -27,6 +29,7 @@ pub mod finish;
 pub mod git_repo;
 pub mod handoff;
 pub mod home_manifest;
+pub mod intent;
 pub mod matcher;
 pub mod models;
 pub mod node_perf;
@@ -72,6 +75,21 @@ pub use asset_token::{
     sha256_bytes, sha256_file, sign_asset_token, verify_asset_token,
 };
 pub use assignment::{Actor, AssignmentType};
+pub use challenge::{
+    AMENDMENT_ORIGIN_TYPE, AmendmentBlock, AmendmentFile, AmendmentIntake, AmendmentIssueEdit,
+    CHALLENGE_LASTCALL_MARKER, CHALLENGE_NUDGE_MARKER, ChallengeBlock, ChallengeConstraint,
+    ChallengeIntake, ChallengeType, IntakeVerdict, REMEDIATION_ENV_ORIGIN_TYPE,
+    REMEDIATION_IMPL_ORIGIN_TYPE, RIPPLE_ORIGIN_TYPE, amendment_pack_review, intake_review,
+    is_auxiliary_child_origin, parse_amendment_block, parse_challenge_block,
+    profession_for_constraints, render_amendment_order_acceptance,
+    render_amendment_order_description, render_amendment_schema, render_challenge_malformed_notice,
+    render_challenge_reject_notice, render_challenge_schema, render_lastcall_comment,
+    render_nudge_comment, text_hash_of,
+};
+pub use challenge_chain::{
+    CHALLENGE_GATE_MARKER, ChainRecord, ChallengeChainLedger, GateRecord, parse_gate_marker,
+    render_gate_marker,
+};
 pub use check_plan::{
     CheckPlanStatus, derive_check_plan, reconcile_check_plan, render_check_plan_reconciliation,
 };
@@ -96,14 +114,20 @@ pub use home_manifest::{
     readme_path as home_readme_path, reconcile_dispatch_references, record_dossier_export,
     record_reference, render_readme,
 };
+pub use intent::{
+    ManualResumeIntentCheck, check_manual_resume_intent, intent_fingerprint,
+    intent_fingerprint_in_store, intent_fingerprint_of_issue, latest_dispatch_target,
+};
 pub use matcher::{MatchInput, PeerCandidate, RelaxDepth, pick_relaxed, rank_peers};
 pub use models::{
     ActivityLog, Attachment, Autopilot, AutopilotPatch, BoardAsset, Channel, ChannelMember,
     ChannelMessage, Comment, CommentType, ExecutionTier, Issue, IssueFilter, IssuePatch,
     IssueStatus, NewAsset, NewAutopilot, NewChannel, NewChannelMessage, NewComment, NewIssue,
     NewNotification, NewTouchpoint, Notification, PROJECT_TYPE_PROJECT_DEV, PROJECT_TYPES,
-    PlaytestPendingRow, Project, ProjectPatch, SelfcheckPendingRow, TaskOrigin, Touchpoint,
-    TouchpointKind, TouchpointStatus, channel_message_type, notification_kind, valid_project_type,
+    PlaytestPendingRow, Project, ProjectPatch, RECOVERY_ACTION_MARKERS, RECOVERY_RESUME_DONE,
+    RECOVERY_RETRIGGER_ESCALATED, RECOVERY_RETRIGGER_REVIEW, SelfcheckPendingRow, TaskOrigin,
+    Touchpoint, TouchpointKind, TouchpointStatus, channel_message_type, latest_recovery_action_at,
+    notification_kind, valid_project_type,
 };
 pub use node_perf::{
     MIN_WORKER_SAMPLES, WORKER_SAMPLE_CAP, WorkerDurationSample, normalize_category,
@@ -111,16 +135,17 @@ pub use node_perf::{
 };
 pub use planner::{
     MAX_SUBISSUES, PLANNER_SYSTEM_PROMPT, PlanParseError, PlannedSubIssue,
-    build_planner_user_prompt, build_retry_prompt, parse_plan, parse_plan_lenient,
-    parse_touch_paths, planner_system_prompt,
+    build_planner_user_prompt, build_retry_prompt, feasibility_cross_scan,
+    feasibility_hint_comment, parse_plan, parse_plan_lenient, parse_touch_paths,
+    planner_system_prompt,
 };
 pub use report::{DeliveryReport, REPORT_FORMAT_SECTION, TASK_CARD_HEADER, parse_delivery_report};
 pub use review::{
     CriterionVerdict, ExperienceNote, GAP_LEDGER_MARKER, GapDisposition, GapStatus, LedgerItem,
     REVIEW_SYSTEM_PROMPT, ReviewOutput, ReviewParseError, ReviewVerdict, build_review_user_prompt,
-    build_review_user_prompt_with_limits, check_gap_closure, parse_gap_ledger, parse_review,
-    render_gap_ledger_prompt, render_gap_with_criteria, render_gap_with_ledger,
-    selfcheck_request_text, strip_directive_lines,
+    build_review_user_prompt_with_limits, check_gap_closure, intent_anchor_question_text,
+    parse_gap_ledger, parse_review, render_gap_ledger_prompt, render_gap_with_criteria,
+    render_gap_with_ledger, selfcheck_request_text, strip_directive_lines,
 };
 pub use service::BoardService;
 pub use state_machine::{can_transition, validate_transition};

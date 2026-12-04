@@ -23,7 +23,7 @@ fn temp_store(tag: &str) -> (std::path::PathBuf, Arc<nemesis_board::BoardStore>)
 }
 
 fn worker_tool(store: Arc<nemesis_board::BoardStore>) -> BoardWaitTool {
-    BoardWaitTool::new(store, "worker:proj-a")
+    BoardWaitTool::new_with_trace(store, "worker:proj-a", true)
 }
 
 fn make_issue(store: &nemesis_board::BoardStore, title: &str) -> nemesis_board::Issue {
@@ -137,7 +137,7 @@ async fn wait_wakes_on_inprocess_reply_within_budget() {
     });
 
     let started = std::time::Instant::now();
-    let out = wait_for_replies(&store, &issue, &me, 30, FAST_POLL)
+    let out = wait_for_replies(&store, &issue, &me, 30, FAST_POLL, false)
         .await
         .expect("wait must succeed");
     writer.await.expect("writer task");
@@ -185,7 +185,7 @@ async fn wait_ignores_self_and_system_comments_then_times_out() {
     });
 
     let started = std::time::Instant::now();
-    let out = wait_for_replies(&store, &issue, &me, 1, FAST_POLL)
+    let out = wait_for_replies(&store, &issue, &me, 1, FAST_POLL, false)
         .await
         .expect("timeout is an honest result, not an error");
     writer.await.expect("writer task");
@@ -205,12 +205,47 @@ async fn wait_timeout_honest_text_carries_budget() {
     let issue = make_issue(&store, "无人回复");
 
     let started = std::time::Instant::now();
-    let out = wait_for_replies(&store, &issue, &Actor::agent("worker:x"), 1, FAST_POLL)
-        .await
-        .expect("timeout is an honest result");
+    let out = wait_for_replies(
+        &store,
+        &issue,
+        &Actor::agent("worker:x"),
+        1,
+        FAST_POLL,
+        false,
+    )
+    .await
+    .expect("timeout is an honest result");
     assert!(started.elapsed() >= Duration::from_millis(900));
     assert!(out.contains("1s"), "超时文本带预算: {out}");
     assert!(out.contains("无新回复"), "超时文本定性: {out}");
+}
+
+#[tokio::test]
+async fn wait_timeout_text_carries_role_split_guidance() {
+    // NB-55 根修：超时文本按角色分两支——worker 定稿注记「评审不足」；
+    // master/主持人编排复评不得以「评审不足」收场，指向 retrigger_review
+    // 系统管线或 @dashboard 升级（此前单文案把 master 也引向「评审不足」
+    // 定稿 → 复评超时后单据永久悬置）。
+    let (_dir, store) = temp_store("role_split");
+    let issue = make_issue(&store, "角色分支");
+
+    let out = wait_for_replies(
+        &store,
+        &issue,
+        &Actor::agent("worker:x"),
+        1,
+        FAST_POLL,
+        false,
+    )
+    .await
+    .expect("honest result");
+
+    // 分支①（worker 定稿）仍在。
+    assert!(out.contains("交付评论中注记「评审不足」"), "分支①: {out}");
+    // 分支②（master/主持人）必须存在且明确禁止收场 + 给出替代动作。
+    assert!(out.contains("不得以「评审不足」收场"), "分支②禁止: {out}");
+    assert!(out.contains("retrigger_review"), "分支②指向系统管线: {out}");
+    assert!(out.contains("@dashboard"), "分支②升级人工: {out}");
 }
 
 #[tokio::test]
@@ -249,6 +284,7 @@ async fn wait_poll_arm_catches_cross_process_write() {
         &Actor::agent("worker:proj-a"),
         30,
         FAST_POLL,
+        false,
     )
     .await
     .expect("poll arm must catch");
@@ -267,9 +303,16 @@ async fn wait_anchor_excludes_preexisting_comments() {
     let issue = make_issue(&store, "历史评论");
     admin_comment(&store, issue.id, "历史评论（注册前已在场）");
 
-    let out = wait_for_replies(&store, &issue, &Actor::agent("worker:x"), 1, FAST_POLL)
-        .await
-        .expect("honest result");
+    let out = wait_for_replies(
+        &store,
+        &issue,
+        &Actor::agent("worker:x"),
+        1,
+        FAST_POLL,
+        false,
+    )
+    .await
+    .expect("honest result");
     assert!(
         !out.contains("历史评论（注册前已在场）"),
         "锚前评论不得唤醒: {out}"
@@ -364,14 +407,165 @@ async fn post_then_wait_does_not_wake_on_own_post() {
     .await
     .expect("post");
 
-    let out = wait_for_replies(&store, &issue, &Actor::agent("worker:proj-a"), 1, FAST_POLL)
-        .await
-        .expect("honest result");
+    let out = wait_for_replies(
+        &store,
+        &issue,
+        &Actor::agent("worker:proj-a"),
+        1,
+        FAST_POLL,
+        false,
+    )
+    .await
+    .expect("honest result");
     assert!(
         !out.contains("@all 请评审"),
         "自己的邀请评论不得唤醒自己: {out}"
     );
     assert!(out.contains("等待超时"));
+}
+
+// ---------------- 等待收场落痕（boardwait 落痕计划 2026-12-03） ----------------
+
+#[tokio::test]
+async fn wait_timeout_writes_trace_comment() {
+    // 超时臂落痕：system/board 身份单条评论携带起止 + 预算 + 结果全要素
+    // ——评审员可直接采信的独立证据面（NB-35 根治）。
+    let (_dir, store) = temp_store("trace_timeout");
+    let issue = make_issue(&store, "落痕超时");
+
+    let out = wait_for_replies(
+        &store,
+        &issue,
+        &Actor::agent("worker:x"),
+        1,
+        FAST_POLL,
+        true,
+    )
+    .await
+    .expect("honest result");
+    assert!(out.contains("等待超时"));
+
+    let comments = store.list_comments(issue.id).expect("list");
+    assert_eq!(comments.len(), 1, "只有落痕评论一条");
+    let t = &comments[0];
+    assert_eq!(t.author, Actor::system("board"), "落痕身份=system/board");
+    assert_eq!(t.ctype, CommentType::System, "落痕类型=System");
+    assert!(
+        t.content.contains("board_wait 落痕"),
+        "正文标记: {}",
+        t.content
+    );
+    assert!(t.content.contains("起"), "带起始墙钟: {}", t.content);
+    assert!(t.content.contains("→"), "带起止顺序: {}", t.content);
+    assert!(t.content.contains("预算 1s"), "带预算: {}", t.content);
+    assert!(
+        t.content.contains("超时，实质回复 0 条"),
+        "带结果定性: {}",
+        t.content
+    );
+}
+
+#[tokio::test]
+async fn wait_wake_writes_trace_comment_with_reply_ref() {
+    // 唤醒臂落痕：结果要素 = 唤醒 + 回复引用（#id kind/author）——等待
+    // 与回复的时序链评审员可独立重建。
+    let (_dir, store) = temp_store("trace_wake");
+    let issue = make_issue(&store, "落痕唤醒");
+
+    let me = Actor::agent("worker:proj-a");
+    let store2 = store.clone();
+    let issue_id = issue.id;
+    let writer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        admin_comment(&store2, issue_id, "评审意见：通过");
+    });
+
+    let out = wait_for_replies(&store, &issue, &me, 30, FAST_POLL, true)
+        .await
+        .expect("wait must succeed");
+    writer.await.expect("writer task");
+    assert!(out.contains("评审意见：通过"));
+
+    let comments = store.list_comments(issue.id).expect("list");
+    assert_eq!(comments.len(), 2, "回复评论 + 落痕评论");
+    let (reply, trace) = (&comments[0], &comments[1]);
+    assert_eq!(reply.author, Actor::admin("zoo"));
+    assert_eq!(trace.author, Actor::system("board"));
+    assert_eq!(trace.ctype, CommentType::System);
+    assert!(
+        trace.content.contains("唤醒，收到 1 条实质回复"),
+        "唤醒定性: {}",
+        trace.content
+    );
+    assert!(
+        trace.content.contains(&format!("#{} admin/zoo", reply.id)),
+        "带回复引用: {}",
+        trace.content
+    );
+}
+
+#[tokio::test]
+async fn wait_trace_disabled_writes_nothing() {
+    // 开关 off = 不落痕（治理噪声旋钮；评审回落 worker 自述证据形态）。
+    let (_dir, store) = temp_store("trace_off");
+    let issue = make_issue(&store, "关开关");
+
+    let out = wait_for_replies(
+        &store,
+        &issue,
+        &Actor::agent("worker:x"),
+        1,
+        FAST_POLL,
+        false,
+    )
+    .await
+    .expect("honest result");
+    assert!(out.contains("等待超时"));
+
+    let comments = store.list_comments(issue.id).expect("list");
+    assert!(comments.is_empty(), "off = 零落痕: {comments:?}");
+}
+
+#[tokio::test]
+async fn trace_comment_write_failure_does_not_break_wait() {
+    // 落痕写入失败 = best-effort（warn 不影响等待结果）——用已删除的
+    // issue id 制造 store 写失败场景不可行（FK 校验），改用开关单测上
+    // 面已覆盖主路径；本测试钉「落痕评论本身不唤醒任何 waiter」——
+    // trace 写入时 waiter 已在注册表（guard 未 drop），system 评论经
+    // accept_comment 过滤零唤醒，等待结果不受落痕写入扰动。
+    let (_dir, store) = temp_store("trace_no_wake");
+    let issue = make_issue(&store, "落痕零唤醒");
+
+    // 先注册一个 waiter（同进程事件臂在场），再跑一次带落痕的等待——
+    // 落痕 system 评论不得唤醒这个 waiter。
+    let me = Actor::agent("worker:other");
+    let (mut rx, _guard) = store.wait_registry().register(issue.id, me.clone());
+    let store2 = store.clone();
+    let issue_id = issue.id;
+    let waiter_task = tokio::spawn(async move {
+        // true = 被唤醒；false = 2s 窗口内无事件（未被落痕唤醒）。
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .map(|opt| opt.is_some())
+            .unwrap_or(false)
+    });
+
+    let out = wait_for_replies(
+        &store2,
+        &store.get_issue(issue_id).expect("same issue"),
+        &Actor::agent("worker:x"),
+        1,
+        FAST_POLL,
+        true,
+    )
+    .await
+    .expect("honest result");
+    assert!(out.contains("等待超时"));
+
+    // 落痕已写入，但旁边的 waiter 未被唤醒——system 评论零唤醒副作用的
+    // 直接证明。
+    let woke = waiter_task.await.expect("join");
+    assert!(!woke, "落痕 system 评论不得唤醒任何 waiter");
 }
 
 // ---- RequestContext 极简构造（仅 execute 签名占位；本测试不消费会话态）----

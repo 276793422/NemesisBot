@@ -269,6 +269,19 @@ pub fn has_file_anchor(acceptance_criteria: &str) -> bool {
     anchors.iter().any(|a| a.kind.is_file_anchor())
 }
 
+/// AC 是否含 `exec:` 锚点（命令执行形态）。**派发闸谓词**：exec 锚点
+/// 评审重放执行根 = 单据项目目录（无项目回落权威端主 workspace 根），
+/// 集群派发要求单据必须挂项目——否则 worker 按项目目录交付的产物在
+/// 权威端主 workspace 根重放必然错根失败（NB-52 实证链：could not
+/// find Cargo.toml 假 FAIL → 烧熔断 → 停车转人工）。消费方：
+/// `dispatch_issue_core` 项目归属闸（NB-52 修复②）/ anchor_contract_block。
+/// 与 [`has_file_anchor`] / [`has_content_regex_anchor`] 同纪律：消费方
+/// 走谓词，不许各自内联解析。
+pub fn has_exec_anchor(acceptance_criteria: &str) -> bool {
+    let (anchors, _, _) = parse_anchors(acceptance_criteria);
+    anchors.iter().any(|a| a.kind == AnchorKind::Exec)
+}
+
 /// R2 锚点契约块（NB-6 根修，2026-12-02）：AC 含 `[CHECK]` 锚点时的派发
 /// 任务文本注入段——worker 第 1 轮就知道每类锚点**查什么**（re: 查交付
 /// 评论 / file: 查交付文件 / exec: 查命令退出码），消「worker 修文件而
@@ -638,7 +651,12 @@ pub fn run_anchors_dual_ext(
                     passed,
                     detail,
                 }),
-                ExecAnchorOutcome::EnvSkip(note) => skipped.push(note),
+                // EnvSkip（工具缺失）与 EnvMismatch（清单缺失/执行根错位）
+                // 同走诚实跳过通道：不进结果组（无 FAIL 重派冤案）、不计
+                // 失败、不进失败签名集，注记文案区分归因。
+                ExecAnchorOutcome::EnvSkip(note) | ExecAnchorOutcome::EnvMismatch(note) => {
+                    skipped.push(note)
+                }
             }
             continue;
         }
@@ -659,6 +677,41 @@ enum ExecAnchorOutcome {
     /// 环境依赖缺失——诚实跳过（不计失败、不进失败签名集），注记进跳过
     /// 通道（调用方落提示/评论）。
     EnvSkip(String),
+    /// 环境型失败——命令启动成功但执行根缺该工具的项目清单（特征表命中，
+    /// [`env_mismatch_signature`]）：失败发生在评估交付物之前 = 执行根错位
+    /// （评审根没摆对），非 worker 交付质量问题。同 [`ExecAnchorOutcome::EnvSkip`]
+    /// 通道处理（不计失败、不进失败签名集、不回灌 worker 当质量问题），
+    /// 注记文案区分归因并指路（NB-52 三连链实证：worker 在项目目录跑通
+    /// 36 tests，评审锚点在主 workspace 根跑 `could not find Cargo.toml`
+    /// 三连假 FAIL 烧熔断）。
+    EnvMismatch(String),
+}
+
+/// 环境型失败特征表（窄表纪律）：只收「项目清单缺失」类输出特征——命令
+/// 在没有该工具项目清单（Cargo.toml / package.json / Makefile）的执行根
+/// 上启动即败，交付物根本没被评估。宽泛特征（no such file 类）会把真
+/// 交付缺陷（测试文件缺失）也豁免掉，宁漏勿滥：漏网 = 回落 FAIL 链，
+/// 保守方向无害；误豁免 = 真 FAIL 被静默吞掉，方向危险。
+const ENV_MISMATCH_SIGNATURES: &[&str] = &[
+    // cargo：新版带反引号 `could not find `Cargo.toml` in directory ...`，
+    // 旧版无反引号 `could not find Cargo.toml in ...`（lowercase 后两形态）。
+    "could not find `cargo.toml`",
+    "could not find cargo.toml",
+    // npm：`npm error Could not read package.json: ...`
+    "could not read package.json",
+    // yarn：`error Couldn't find a package.json file ...`
+    "couldn't find a package.json",
+    // make：`make: *** No targets specified and no makefile found.  Stop.`
+    "no makefile found",
+];
+
+/// 环境型失败分类器（纯函数，[`ENV_MISMATCH_SIGNATURES`] 单点消费）：
+/// stdout/stderr 合流小写文本中找首条命中特征。
+fn env_mismatch_signature(combined_lower: &str) -> Option<&'static str> {
+    ENV_MISMATCH_SIGNATURES
+        .iter()
+        .find(|s| combined_lower.contains(*s))
+        .copied()
 }
 
 /// exec: 锚点单条执行（std::process，nemesis-board 无 tokio 依赖）：先跑
@@ -787,6 +840,20 @@ fn run_exec_anchor(anchor: &AnchorCheck, root: &Path, timeout_secs: u64) -> Exec
     let tail = truncate_tail(&out, &err);
     if !tail.is_empty() {
         detail.push_str(&format!("\n输出尾部：\n{tail}"));
+    }
+    if !status.success() {
+        // 环境型失败识别（NB-52 三连链修复③）：工具在场、命令启动成功，
+        // 但输出命中「项目清单缺失」特征 = 执行根错位（评审根没摆对），
+        // 失败发生在评估交付物之前——归 EnvMismatch 同 EnvSkip 通道
+        // （不计失败、不进失败签名集、不回灌 worker 当质量问题），注记
+        // 明示归因并指路。
+        let combined_lower = format!("{out}\n{err}").to_lowercase();
+        if let Some(sig) = env_mismatch_signature(&combined_lower) {
+            return ExecAnchorOutcome::EnvMismatch(format!(
+                "⏭ exec 锚点环境不匹配（非交付质量问题）：命令启动成功但执行根缺该工具的项目清单（输出特征「{sig}」）——项目类验证命令需在项目根执行；请确认单据已挂项目（issue.update project_id）或修正执行根后重评：{}",
+                anchor.raw
+            ));
+        }
     }
     ExecAnchorOutcome::Ran(status.success(), detail)
 }

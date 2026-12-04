@@ -361,7 +361,15 @@ pub struct PlanChainEnv {
     /// 全部走缺省值）。与 auto_confirm 同链路：改配置对下一链即时生效。
     pub home: Option<std::path::PathBuf>,
     pub hub: Option<Arc<EventHub>>,
+    /// estop 句柄（失败重试退避可中断用；None = 退避不可中断，重试链在
+    /// estop 挂起期间仍会走完退避再发车——发车后的 LLM 调用本身受 estop
+    /// 打断，行为有界不失控）。cron autopilot / agent 工具同步路径 None。
+    pub estop: Option<Arc<nemesis_agent::estop::EstopState>>,
 }
+
+/// 重拆/重试回调类型（超时监视与失败重试臂共用；新链走装配侧同一
+/// spawn 入口，panic 壳/超时监视对新链自动续上）。
+pub type PlanRespawnFn = std::sync::Arc<dyn Fn(String, u32, BoardPlanConfig) + Send + Sync>;
 
 /// BUG `board.plan.model` dead-key 修复：planner 模型覆盖解析。
 /// `board.plan.model`（BoardPlanConfig.model，「planner 拆解用模型别名
@@ -452,6 +460,13 @@ pub fn spawn_plan_chain(
 ) {
     let chain_plan_id = plan_id.clone();
     let fut_env = env.clone();
+    // 失败重试回调：捕获本 env，重试链走同一 spawn_plan_chain——panic 壳/
+    // 超时监视对新链自动续上（与超时重拆回调同形；attempt/config 由链内
+    // 失败臂现读传入）。
+    let retry_env = env.clone();
+    let retry_respawn: PlanRespawnFn = std::sync::Arc::new(move |new_plan_id, next, new_cfg| {
+        spawn_plan_chain(retry_env.clone(), new_plan_id, next, new_cfg);
+    });
     let fut = async move {
         if let Err(e) = execute_plan_chain(
             &fut_env.store,
@@ -463,6 +478,8 @@ pub fn spawn_plan_chain(
             fut_env.home.as_deref(),
             fut_env.hub.as_deref(),
             attempt,
+            Some(&retry_respawn),
+            fut_env.estop.as_deref(),
         )
         .await
         {
@@ -533,14 +550,14 @@ pub fn recover_interrupted_plans(
     agent_loop: Arc<AgentLoop>,
     home: Option<std::path::PathBuf>,
     hub: Option<Arc<EventHub>>,
-    estop: Option<&nemesis_agent::estop::EstopState>,
+    estop: Option<&std::sync::Arc<nemesis_agent::estop::EstopState>>,
 ) -> usize {
     // role 闸现场求值（None 集群 = 允许；worker 镜像跳过）。
     let role_allows = cluster
         .as_ref()
         .map(|c| matches!(c.role().as_str(), "coordinator" | "master" | "manager"))
         .unwrap_or(true);
-    let probe = estop.map(AgentEstopProbeRef);
+    let probe = estop.map(|e| AgentEstopProbeRef(e.as_ref()));
     // 新链效果面回调。
     let spawn_chain =
         |issue: nemesis_board::Issue, plan_id: String, attempt: u32, cfg: BoardPlanConfig| {
@@ -552,6 +569,7 @@ pub fn recover_interrupted_plans(
                 actor: Actor::system("board"),
                 home: home.clone(),
                 hub: hub.clone(),
+                estop: estop.cloned(),
             });
             spawn_plan_chain(env, plan_id, attempt, cfg);
         };
@@ -580,6 +598,7 @@ pub fn respawn_plan_chain(
     issue: nemesis_board::Issue,
     home: Option<std::path::PathBuf>,
     hub: Option<Arc<EventHub>>,
+    estop: Option<std::sync::Arc<nemesis_agent::estop::EstopState>>,
 ) -> bool {
     // 新链效果面回调。
     let spawn_chain =
@@ -592,6 +611,7 @@ pub fn respawn_plan_chain(
                 actor: Actor::system("board"),
                 home: home.clone(),
                 hub: hub.clone(),
+                estop: estop.clone(),
             });
             spawn_plan_chain(env, plan_id, attempt, cfg);
         };
@@ -610,6 +630,43 @@ pub fn respawn_plan_chain(
 /// 预览入 [`PLAN_CACHE`] + `board.plan_ready` 事件 → 旗标现读（true 则
 /// [`confirm_plan`] 发车 + 系统评论；失败保留预览转人工 + `board.plan_failed`）。
 ///
+/// 失败重试退避秒数（纯函数便于单测）：base × 2^(attempt-1)，封顶
+/// [`RETRY_BACKOFF_CAP_SECS`]。base=0 → 恒 0（立即重试）。
+pub fn retry_backoff_secs(base: u64, attempt: u32) -> u64 {
+    const RETRY_BACKOFF_CAP_SECS: u64 = 300;
+    if base == 0 {
+        return 0;
+    }
+    // 2^(attempt-1)；attempt 上界钳 20（1<<20 已远超 cap，饱和即封顶）。
+    let exp = attempt.saturating_sub(1).min(20);
+    base.saturating_mul(1u64 << exp).min(RETRY_BACKOFF_CAP_SECS)
+}
+
+/// estop 可中断退避等待：返回 false = estop 在退避期间触发（调用方写
+/// 中断档案后停车，重启恢复链接手）。estop=None / secs=0 = 不可中断立即过。
+async fn backoff_wait_interruptible(
+    secs: u64,
+    estop: Option<&nemesis_agent::estop::EstopState>,
+) -> bool {
+    if secs == 0 {
+        return estop.map(|e| !e.is_engaged()).unwrap_or(true);
+    }
+    match estop {
+        Some(e) => {
+            let mut rx = e.subscribe();
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_secs(secs)) => true,
+                // estop 触发（engaged 翻 true）即中断退避。
+                _ = rx.wait_for(|v| *v) => false,
+            }
+        }
+        None => {
+            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            true
+        }
+    }
+}
+
 /// 同步调用（不 spawn）——调用方决定阻塞（agent 工具拿完整结果汇报）还是
 /// 丢后台（WSAPI / autopilot / 项目启动）。`plan_id` 由调用方生成传入（用户
 /// / agent 手里确认发车的凭据）。错误契约：**所有**失败路径的 SSE
@@ -620,6 +677,10 @@ pub fn respawn_plan_chain(
 /// 无实时推送，评论/落库/发车链路完整）。`attempt` = 第几次尝试（1 起；
 /// 超时重拆链每次 +1，随 [`RunningPlan`] 注册与 `board.plan_started`
 /// 载荷透出——前端横幅「第 N 次尝试」数据源）。
+///
+/// `respawn` = 失败重试回调（[`spawn_plan_chain`] 装配；None = agent 工具
+/// 同步路径等无后台语义入口，失败直接停车不重试）。`estop` = 失败退避
+/// 可中断句柄（None = 退避不可中断，退避完照常走 superseded 复查闸）。
 pub async fn execute_plan_chain(
     store: &Arc<BoardStore>,
     cluster: Option<Arc<nemesis_cluster::cluster::Cluster>>,
@@ -630,6 +691,8 @@ pub async fn execute_plan_chain(
     home: Option<&std::path::Path>,
     hub: Option<&EventHub>,
     attempt: u32,
+    respawn: Option<&PlanRespawnFn>,
+    estop: Option<&nemesis_agent::estop::EstopState>,
 ) -> Result<serde_json::Value, String> {
     let started = std::time::Instant::now();
     // U-B：LLM 端点不可用封存闸——拆解发起短路。自动/手动同闸：
@@ -953,17 +1016,140 @@ pub async fn execute_plan_chain(
                 }));
             }
             tracing::warn!("[Board] planner failed issue={}: {e}", issue.id);
-            // 观测面：失败评论留痕（SSE 只在线可见，评论持久可回查；
-            // 截断 200 字符防异常长报错刷屏单据）。U-A：链内重试已耗尽的
-            // 最终失败 = 停车，落现场档案。
             let err_short: String = e.chars().take(200).collect();
+
+            // ---- 失败自动重试臂（BUG：planner 终态失败无自动续拆）----
+            // 旧形态失败即停车转人工——无人值守语义下一次瞬时失败即断流，
+            // 瞬时故障（端点重启/网络抖动/限流尖峰）恢复后流程停在
+            // 「待你决策」。现失败臂先评论留痕 + 指数退避后同链重试
+            //（attempt+1，新 plan_id，panic 壳/超时监视随 spawn_plan_chain
+            // 自动续上），达 max_attempts 上限才落下方停车面。
+            // 排除面：
+            // - tripped（U-B 封存恰触发）= 不在此臂重试——封存闸会在新链
+            //   入口短路，恢复权威路径是探针中断档案续拆（上方已写）；
+            // - respawn=None（agent 工具同步路径）= 无后台语义，直接停车；
+            // - retry_on_error=false / attempt 耗尽 = 落停车面。
+            let retry_cfg = nemesis_workflow_core::plan_chain::plan_chain_cfg(home);
+            let retryable = !tripped
+                && retry_cfg.retry_on_error
+                && (retry_cfg.max_attempts == 0 || attempt < retry_cfg.max_attempts);
+            if retryable && let Some(retry_respawn) = respawn {
+                let next = attempt + 1;
+                let wait = retry_backoff_secs(retry_cfg.retry_backoff_secs, attempt);
+                let wait_note = if wait > 0 {
+                    format!("{wait}s 后")
+                } else {
+                    "立即".to_string()
+                };
+                if let Err(ce) = store.add_comment(NewComment {
+                    issue_id: issue.id,
+                    author: Actor::system("board"),
+                    content: format!(
+                        "🔄 planner 拆解失败（attempt {attempt}），{wait_note}自动重试（第 {next} 次）：{err_short}"
+                    ),
+                    parent_id: None,
+                    ctype: CommentType::System,
+                }) {
+                    tracing::warn!(
+                        "[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）",
+                        issue.id
+                    );
+                }
+                tracing::info!(
+                    "[Board] plan chain retry armed issue={} attempt={attempt} next={next} backoff={wait}s",
+                    issue.id
+                );
+                // 重试面事件（板面横幅/日志流可见；非终态不发布
+                // board.plan_failed——前端 plan_failed=撤 planning 态，重试
+                // 链 plan_started 会自然续上横幅）。
+                if let Some(hub) = hub {
+                    hub.publish(
+                        "board.plan_retrying",
+                        serde_json::json!({
+                            "plan_id": plan_id,
+                            "issue_id": issue.id,
+                            "attempt": next,
+                            "backoff_secs": wait,
+                        }),
+                    );
+                }
+                if !backoff_wait_interruptible(wait, estop).await {
+                    // estop 退避中断：写中断档案（重启恢复链扫 🔄 拆解中
+                    // 前缀续拆；estop release 不自动补跑——急停意志优先）。
+                    if let Some(ws) = handoff_workspace_root().map(|p| p.as_path()) {
+                        write_interruption(
+                            ws,
+                            store,
+                            &issue,
+                            "plan",
+                            format!(
+                                "拆解重试退避中 estop 触发（attempt {attempt}）：恢复后探针自动续拆"
+                            ),
+                            serde_json::json!({ "plan_id": plan_id, "attempt": attempt }),
+                        );
+                    }
+                    tracing::warn!(
+                        "[Board] plan chain 重试退避被 estop 中断 issue={}",
+                        issue.id
+                    );
+                    return Err("拆解重试退避被急停中断（急停释放/恢复后自动续做）".to_string());
+                }
+                // 退避期间超时监视可能已摘条目发起重拆链——双闸复查
+                //（被取代 = 静默放弃，不与新链双发车）。
+                if !RUNNING_PLANS.lock().contains_key(plan_id) {
+                    tracing::info!(
+                        "[Board] plan chain superseded（退避期间已被超时重拆取代）issue={} plan={plan_id}，旧链静默放弃",
+                        issue.id
+                    );
+                    return Ok(serde_json::json!({
+                        "status": "superseded",
+                        "plan_id": plan_id,
+                        "issue_id": issue.id,
+                    }));
+                }
+                RUNNING_PLANS.lock().remove(plan_id);
+                let new_plan_id = format!("plan-{}", uuid::Uuid::new_v4());
+                tracing::info!(
+                    "[Board] plan chain 失败重试发车 issue={} new_plan={new_plan_id} attempt={next}",
+                    issue.id
+                );
+                retry_respawn(new_plan_id, next, retry_cfg);
+                return Ok(serde_json::json!({
+                    "status": "retrying",
+                    "plan_id": plan_id,
+                    "issue_id": issue.id,
+                    "attempt": next,
+                    "note": "拆解失败已按退避计划自动重试（新链接管，达上限仍会停车转人工）",
+                }));
+            }
+
+            // 停车面（重试关闭 / attempt 耗尽 / U-B 封存 / 无后台语义）：
+            // 观测面：失败评论留痕（SSE 只在线可见，评论持久可回查；
+            // 截断 200 字符防异常长报错刷屏单据）。U-A：最终失败 = 停车，
+            // 落现场档案。
+            // 停车原因注记（四条到达路径各自诚实：封存 / 同步入口 /
+            // 开关关 / attempt 耗尽）。
+            let park_ctx = if tripped {
+                "LLM 端点不可用封存中（恢复后探针自动续拆）".to_string()
+            } else if respawn.is_none() {
+                "同步入口无自动重试".to_string()
+            } else if !retry_cfg.retry_on_error {
+                "自动重试未开启（board.plan.retry_on_error=false）".to_string()
+            } else if retry_cfg.max_attempts > 0 {
+                format!(
+                    "已自动重试至 attempt {attempt}/{} 仍失败",
+                    retry_cfg.max_attempts
+                )
+            } else {
+                format!("已自动重试至 attempt {attempt} 仍失败")
+            };
             write_side_handoff(
                 store,
                 &issue,
                 "plan_exhausted",
                 "retry",
                 format!(
-                    "planner 拆解失败（链内重试已耗尽）：核查模型端点后手动重拆（issue.plan），或人工直接创建子单。原因：{err_short}"
+                    "planner 拆解失败（{park_ctx}）：核查模型端点后手动重拆（issue.plan），或人工直接创建子单。原因：{err_short}"
                 ),
                 "issue.plan（number=NB-x）手动重拆；或人工拆解",
                 serde_json::json!({ "plan_id": plan_id }),
@@ -975,7 +1161,7 @@ pub async fn execute_plan_chain(
             if let Err(ce) = store.add_comment(NewComment {
                 issue_id: issue.id,
                 author: Actor::system("board"),
-                content: format!("❌ planner 拆解失败：{err_short}"),
+                content: format!("❌ planner 拆解失败（attempt {attempt}）：{err_short}"),
                 parent_id: None,
                 ctype: CommentType::System,
             }) {
@@ -1149,6 +1335,9 @@ pub async fn execute_plan_chain(
         );
     }
     if !auto_confirm {
+        // 拆解成功 = 此前失败停车残留的待决交接档案已过时（伞单不再
+        // 等决策）——归档移除（archive/，WARN-only），防「待你决策」幽灵。
+        nemesis_workflow_core::funnel::archive_handoff_best_effort(&issue.number);
         return Ok(serde_json::json!({
             "status": "planned",
             "plan_id": plan_id,
@@ -1222,6 +1411,9 @@ pub async fn execute_plan_chain(
                 tracing::warn!("[Board] auto_decide 活动落库失败 issue={}：{ae}", issue.id);
             }
             tracing::info!("[Board] auto_confirm 发车 issue={} subs={count}", issue.id);
+            // 拆解成功发车 = 此前失败停车残留的待决交接档案已过时——
+            // 归档移除（与 planned 臂同款；防「待你决策」幽灵伞单）。
+            nemesis_workflow_core::funnel::archive_handoff_best_effort(&issue.number);
             out["status"] = serde_json::json!("dispatched");
             out["plan_id"] = serde_json::json!(plan_id);
             out["subs"] = serde_json::json!(count);
@@ -1282,6 +1474,7 @@ pub fn fire_autopilot_plan_chain(
     actor: &Actor,
     auto_plan: Option<&nemesis_web::handlers::board::AutoPlanContext>,
     cluster: Option<Arc<nemesis_cluster::cluster::Cluster>>,
+    estop: Option<std::sync::Arc<nemesis_agent::estop::EstopState>>,
 ) -> serde_json::Value {
     let Some(ap_ctx) = auto_plan else {
         return serde_json::json!({
@@ -1323,6 +1516,7 @@ pub fn fire_autopilot_plan_chain(
         actor: actor.clone(),
         home: Some(ap_ctx.home.clone()),
         hub: ap_ctx.hub.clone(),
+        estop,
     });
     let cfg = plan_chain_cfg(env.home.as_deref());
     spawn_plan_chain(env, plan_id.clone(), 1, cfg);

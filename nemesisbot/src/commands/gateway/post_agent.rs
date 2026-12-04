@@ -281,6 +281,18 @@ pub(crate) async fn init_post_agent(
                 c.role().as_str()
             );
         }
+        // 无人值守配置自检（BUG 2026-12-03）：考勤开着无人值守但自动放行闸
+        // 关 = worker/评审会话遇 High/Critical 操作逐张弹审批卡、300s 超时
+        // 自动拒绝 × N——无人值守窗内任务全军覆没的实锤配置态。启动一次性
+        // warn 指路（读失败 = 诚实缺省态不炸）。
+        if let Ok(cfg) = crate::board_review::load_board_flags(&home)
+            && !cfg.attendance.unattended_auto_approve
+            && cfg.attendance.normalized_mode() == Ok(nemesis_config::AttendanceMode::Unattended)
+        {
+            warn!(
+                "[Gateway] board.attendance.mode=unattended 但 unattended_auto_approve=false：无人值守派发的 worker/评审会话不会自动挂会话级放行，High/Critical 操作将逐张弹审批卡并因无人应答超时拒绝——如需全自动请置 board.attendance.unattended_auto_approve=true"
+            );
+        }
         if cluster_ok
             && let (Some(store), Some((cluster, _, _, _))) =
                 (board_store.clone(), cluster_adapter_refs.as_ref())
@@ -631,8 +643,10 @@ pub(crate) async fn init_post_agent(
             // effect_seams）。闭包全部无状态——环境全在请求体，agent_loop
             // 每调用由 web 臂现场解析（防重启陈旧）；槽闭包内即时构
             // PlanChainEnv 发链，与原 web plan.rs 内联形态逐行为等价。
+            // estop：拆解失败重试退避可被急停中断（BUG 修复面）。
+            let plan_chain_estop = shared_resources.estop.clone();
             nemesis_web::handlers::board::effect_seams::install_plan_chain_spawn(
-                std::sync::Arc::new(|req| {
+                std::sync::Arc::new(move |req| {
                     let cfg =
                         nemesis_workflow_core::plan_chain::plan_chain_cfg(req.home.as_deref());
                     let env = std::sync::Arc::new(crate::board_plan_effect::PlanChainEnv {
@@ -643,6 +657,7 @@ pub(crate) async fn init_post_agent(
                         actor: req.actor,
                         home: req.home,
                         hub: req.hub,
+                        estop: Some(plan_chain_estop.clone()),
                     });
                     crate::board_plan_effect::spawn_plan_chain(env, req.plan_id, 1, cfg);
                     Ok(())
@@ -666,6 +681,7 @@ pub(crate) async fn init_post_agent(
             // ④-g：AutoPlanContext 不再携带 cluster——发链时从 autopilot_
             // cluster_slot 现场取值（late-fill：cluster_init 晚于本装配也生效）。
             let ap_cluster_slot = ctx.autopilot_cluster_slot.clone();
+            let ap_estop = shared_resources.estop.clone();
             nemesis_web::handlers::board::effect_seams::install_autoplan_fire(std::sync::Arc::new(
                 move |req| {
                     Ok(crate::board_plan_effect::fire_autopilot_plan_chain(
@@ -674,6 +690,7 @@ pub(crate) async fn init_post_agent(
                         &req.actor,
                         req.auto_plan.as_ref(),
                         ap_cluster_slot.get().cloned(),
+                        Some(ap_estop.clone()),
                     ))
                 },
             ));
@@ -712,13 +729,56 @@ pub(crate) async fn init_post_agent(
                     agent_loop,
                     Some(sweep_home),
                     Some(sweep_hub),
-                    Some(sweep_task_deps.estop.as_ref()),
+                    Some(&sweep_task_deps.estop),
                 );
                 if recovered > 0 {
                     info!(
                         "[Gateway] Board plan recovery: {recovered} interrupted plan(s) re-armed"
                     );
                 }
+
+                // NB-55 修复①（对账 sweep）：启动期父单联动对账——治愈「子树
+                // 全终态、父单非终态」的 CLI 收场绕过形态（静默卡死顶住项目
+                // 收口）。必须在 replay_stuck_reviews 之后（调用序铁律：
+                // reconcile 补出的 in_review 父单经 PARENT_REVIEW_HOOK 发评审，
+                // 先于 replay 跑会被 replay 二次发车）。
+                let healed = nemesis_web::handlers::board::reconcile_parent_status_all(
+                    &sweep_task_deps.store,
+                    &nemesis_board::assignment::Actor::system("board"),
+                );
+                if !healed.is_empty() {
+                    info!(
+                        "[Gateway] Board parent-status reconcile: {} parent(s) healed ({:?})",
+                        healed.len(),
+                        healed
+                    );
+                }
+
+                // NB-55 修复①（周期对账）：sleep-first 每 5 分钟扫一遍同款
+                // 卡死签名（幂等无害：无卡死 = 零动作）。estop 挂起时跳过
+                // 本轮（冻结期不做任何看板自动动作，release 后下轮恢复）。
+                // worker 不装配（本块在 master 闸内，同上）。
+                let reconcile_store = sweep_task_deps.store.clone();
+                let reconcile_estop = sweep_task_deps.estop.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                        if reconcile_estop.is_engaged() {
+                            continue;
+                        }
+                        let healed = nemesis_web::handlers::board::reconcile_parent_status_all(
+                            &reconcile_store,
+                            &nemesis_board::assignment::Actor::system("board"),
+                        );
+                        if !healed.is_empty() {
+                            info!(
+                                "[Gateway] Board parent-status reconcile (periodic): {} healed ({:?})",
+                                healed.len(),
+                                healed
+                            );
+                        }
+                    }
+                });
             });
 
             // U-B（无人值守）：LLM 端点不可用恢复探针——封存期周期
@@ -924,6 +984,12 @@ pub(crate) async fn init_post_agent(
         // minimal-iot 实录：裸引 E0433）。
         #[cfg(all(feature = "board", feature = "cluster"))]
         crate::board_review::set_project_loop_source(projects_manager.clone());
+        // 意图锚过粗问询 broker 槽（挑战回路批 6 AC-5）：修订评审申报锚
+        // 过粗时经 Dashboard question 通道征询在场用户（超时/无人 = 保守
+        // 拒 + 停车诊断包）。装 SharedResources.question_slot 同一 Arc——
+        // broker 迟填充自然生效（B39 启动缺 key 卡同款通路）。
+        #[cfg(all(feature = "board", feature = "cluster"))]
+        crate::board_review::set_anchor_question_slot(shared_resources.question_slot.clone());
         // ProjectsBridge 接线——projects.* WSAPI 与
         // resolve_session_loop（chat/tools/approval/question/agent/fs 各
         // handler 的归属解析）经此 trait 触达 manager（trait 在

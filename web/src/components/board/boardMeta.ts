@@ -133,6 +133,11 @@ const INTERNAL_ORIGINS = new Set([
   'cli',
   'board',
   'manual',
+  // 挑战回路系统建单（challenge.rs AMENDMENT_ORIGIN_TYPE /
+  // RIPPLE_ORIGIN_TYPE）：修订单与涟漪对账单是系统内部单据，不亮外部
+  // 🔗 徽标（challenge_amendment 另驱动派发闸挂起识别，此处仅管徽标）。
+  'challenge_amendment',
+  'ripple_reconcile',
 ])
 
 export function isInternalOrigin(t: string): boolean {
@@ -239,6 +244,21 @@ export const STOP_KIND_LABEL: Record<string, string> = {
   unsure: '单轮评审不确定',
   redispatch_budget: '重派预算耗尽',
   required_checks: '必需检查未满足',
+  // 挑战回路（与后端 handoff.rs stop_kind_label 同步——挑战受理挂起 /
+  // 修订评审待裁决 / 修订生效失败 / 意图锚过粗保守拒 / 终局三分流）。
+  challenge_accepted: '挑战受理待修订',
+  amendment_unsure: '修订评审待裁决',
+  amendment_apply_failed: '修订生效失败',
+  intent_anchor_coarse: '意图锚过粗待确认',
+  challenge_replan: '挑战触发重规划',
+  challenge_budget_exhausted: '挑战修订预算耗尽',
+  challenge_project_chain_limit: '项目挑战链超限',
+  // 评审链其余停车分型（接力自继续 / 失败类别冻结 / 父单范围缺口 /
+  // 原型闸熔断——后端同表既有值，前端补齐镜像防落兜底）。
+  relay_exhausted: '自继续耗尽',
+  fail_class_freeze: '失败类别冻结',
+  range_gap: '范围缺口',
+  prototype_gate_streak: '原型闸连续失败',
 }
 
 export function stopKindLabel(stopKind: string | undefined | null): string {
@@ -250,6 +270,9 @@ export const SUGGESTED_ACTION_LABEL: Record<string, string> = {
   manual_check: '人工核查后裁决',
   retry: '重试/复评',
   redispatch: '重新派发',
+  // 挑战回路终局 replan 臂停车（amendment.rs）：重规划已异步触发，
+  // 无人值守等新计划落地；人工接管走 issue.dispatch。
+  await_replan: '等待重规划落地',
 }
 
 export function suggestedActionLabel(a: string | undefined | null): string {

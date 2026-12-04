@@ -3055,11 +3055,25 @@ fn test_workspace_ignored_dirs_extended_entries() {
     assert!(is_workspace_ignored(
         &PathBuf::from("__PYCACHE__").join("m.pyc")
     ));
+    // 看板项目树（2026-12-03）：系统自有子树整树忽略——嵌套 git 基线
+    // 仓库（ensure_git_baseline 对本子树豁免）不再污染 checkpoint 影子库。
+    assert!(is_workspace_ignored(
+        &PathBuf::from("board-projects")
+            .join("计算器")
+            .join("src")
+            .join("main.rs")
+    ));
+    assert!(is_workspace_ignored(
+        &PathBuf::from("BOARD-PROJECTS").join("x")
+    ));
     // 普通源文件不受牵连（名字只是组件匹配，不吃前缀）。
     assert!(!is_workspace_ignored(&PathBuf::from("src/main.rs")));
     assert!(!is_workspace_ignored(&PathBuf::from("binlib.rs")));
     assert!(!is_workspace_ignored(&PathBuf::from("outset").join("x")));
     assert!(!is_workspace_ignored(&PathBuf::from("venvs").join("x")));
+    assert!(!is_workspace_ignored(
+        &PathBuf::from("board_projects").join("x")
+    ));
 }
 
 #[test]

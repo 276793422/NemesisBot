@@ -140,6 +140,54 @@ fn sync_one_parent(
     Ok(next)
 }
 
+/// 父单联动对账 sweep（NB-55）：治愈「子树全终态、父单非终态且未进评审」
+/// 的联动丢失形态。根因（BUG/2026-12-04_NB-55）：CLI 直写 store / agent 旁路
+/// 收场不经 [`on_issue_settled`]（模块头已知边界），`sync_parent_status` 从未
+/// 触发 → 父单静默卡 in_progress，顶层单顶住项目收口聚合检查。
+///
+/// 卡死签名 = 有子树 + 自己未推进列（backlog/todo/in_progress/blocked——
+/// **in_review 刻意不在射程**：healed 后父单即 in_review，若纳入签名周期
+/// sweep 会对「评审已升级停车等人工」的父单反复重发 PARENT_REVIEW_HOOK 刷评
+/// 审；in_review 态归 replay/retrigger 管辖）+ 子树（Subtree）非空且全终态：
+/// 正常流转中该形态不存在（终态落定必经 settle 联动同步父单），只出现在
+/// 联动丢失场景。补跑 [`sync_parent_status`]（幂等内建：缺口评论逐字去重、
+/// in_review 不重复推列、终态父单跳过、FINISH 谓词闸 all-done 臂）。
+///
+/// **调用序铁律**：必须在 `crate::board_review::replay_stuck_reviews` **之后**
+/// ——本函数会把补出的 in_review 父单经 PARENT_REVIEW_HOOK 发评审，若先于
+/// replay 跑，replay 会扫到「in_review 无结论（评审在飞）」二次发车。
+///
+/// 返回补联动过的父单 id 清单（sweep 日志 / 测试断言用）；单条失败只 warn
+/// 不上抛（sweep 语义：尽力而为，下轮再补）。
+pub fn reconcile_parent_status_all(store: &Arc<BoardStore>, actor: &Actor) -> Vec<i64> {
+    let mut healed = Vec::new();
+    let issues = match store.list_issues(&nemesis_board::IssueFilter::default()) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("[Board] 父单联动对账 sweep 读单据失败，跳过本轮：{e}");
+            return healed;
+        }
+    };
+    for issue in issues {
+        // NB-55 本体就是顶层单（parent_issue_id = None）——候选判据是
+        // 「有子树的未推进列单据」，叶子由下方 subtree 空判据自然排除，
+        // 不看 parent_issue_id。
+        if issue.status.is_terminal() || issue.status == IssueStatus::InReview {
+            continue;
+        }
+        let subtree = store.descendants(&[issue.id], DescendantEdges::Subtree);
+        if subtree.is_empty() || !subtree.iter().all(|c| c.status.is_terminal()) {
+            continue;
+        }
+        if let Err(e) = sync_parent_status(store, issue.id, actor) {
+            tracing::warn!("[Board] 父单 {} 对账补联动失败：{e}", issue.id);
+            continue;
+        }
+        healed.push(issue.id);
+    }
+    healed
+}
+
 /// 子单落定（done/cancelled）后的联动 = 补派触发器 + 父单收口：扫
 /// dependents 中依赖已满足的待派子单补派（`dispatch_subissue_auto` 自带
 /// 状态/在途/依赖闸），随后父单状态联动。错误只 warn 不上抛（联动是

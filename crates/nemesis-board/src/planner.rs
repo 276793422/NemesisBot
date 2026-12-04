@@ -535,3 +535,94 @@ pub fn parse_touch_paths(acceptance_criteria: &str) -> Vec<String> {
     }
     out
 }
+
+// ---------------------------------------------------------------------------
+// 可实现性机械粗筛（A 线：冻结 × 能力反模式确定性网）
+// ---------------------------------------------------------------------------
+
+/// 冻结依赖类词表（「不许动」类表述，含构建锁依赖）。词表刻意**收敛在
+/// 本模块常量内、不外溢配置**：词是提示面不是闸，误报由 planner 自纠/
+/// 人工忽略零成本吸收；调词 = 改代码重编译，防止配置面误动把网整个关掉。
+const FEASIBILITY_FROZEN_TERMS: &[&str] = &[
+    "禁改",
+    "不得修改",
+    "不许修改",
+    "禁止修改",
+    "不得改动",
+    "禁止改动",
+    "不许改动",
+    "不得变更",
+    "禁止变更",
+    "不得删除",
+    "禁止删除",
+    "保持不变",
+    "保持不动",
+    "不要动",
+    "不许动",
+    "禁止动",
+    "不动",
+    "--locked",
+    "frozen",
+    "冻结",
+];
+
+/// 能力开放类词表（「要引入新东西」类表述）。缩写词（UIA/COM/FFI）按
+/// 大小写敏感匹配（全大写形态，防 commit/command 等小写子串误报）；
+/// 「驱动」用多字形态（驱动程序/设备驱动/内核驱动）控制「事件驱动/
+/// 数据驱动」类高频误报噪音。误报零成本吸收（提示不拦截派发）。
+const FEASIBILITY_CAPABILITY_TERMS: &[&str] = &[
+    "新 feature",
+    "新feature",
+    "新依赖",
+    "新增依赖",
+    "添加依赖",
+    "引入依赖",
+    "新 crate",
+    "新crate",
+    "新增 crate",
+    "新模块",
+    "启用 feature",
+    "开启 feature",
+    "UIA",
+    "UI Automation",
+    "UIAutomation",
+    "COM 组件",
+    "COM 接口",
+    "COM接口",
+    "驱动程序",
+    "设备驱动",
+    "内核驱动",
+    "FFI",
+    "内核模块",
+];
+
+/// 机械粗筛单点：扫描任务文本（description ∪ AC 合并），返回（命中的
+/// 冻结词, 命中的能力词）。两侧都非空 = 可实现性交叉命中（NB-12 形态：
+/// 约束冻结 × 能力依赖验收同单共存，执行必然越界）。纯函数零 IO 零
+/// LLM；命中处置（系统评论 + WARN）由调用方决定，**不拦截派发、不回灌
+/// LLM**——本函数只产提示素材。
+pub fn feasibility_cross_scan(text: &str) -> (Vec<&'static str>, Vec<&'static str>) {
+    let frozen: Vec<&'static str> = FEASIBILITY_FROZEN_TERMS
+        .iter()
+        .copied()
+        .filter(|t| text.contains(t))
+        .collect();
+    let capability: Vec<&'static str> = FEASIBILITY_CAPABILITY_TERMS
+        .iter()
+        .copied()
+        .filter(|t| text.contains(t))
+        .collect();
+    (frozen, capability)
+}
+
+/// 交叉命中时落单的系统评论正文（提示面；调用方以 `Actor::system("board")`
+/// + `CommentType::System` 落库，与里程碑/降级评论同构）。
+pub fn feasibility_hint_comment(frozen: &[&str], capability: &[&str]) -> String {
+    format!(
+        "⚡ 可实现性自查提示：本单同时出现冻结约束类表述（{}）与能力开放类表述（{}）\
+——「不许动」与「要引入新」同单共存时执行必然越界。请对照仓库事实自查，或把\
+能力开放拆为前置子单。（机械粗筛提示，不拦截派发；误报请忽略）",
+        frozen.join("、"),
+        capability.join("、"),
+    )
+}

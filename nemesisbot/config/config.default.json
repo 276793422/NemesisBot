@@ -264,6 +264,21 @@
   },
   "board": {
     "auto_review": true,
+    "attendance": {
+      "mode": "unattended",
+      "spec_timeout_secs": 43200,
+      "prototype_timeout_secs": 14400,
+      "veto_max_rounds": 2,
+      "blocking_cap_secs": 259200,
+      "unattended_auto_approve": true
+    },
+    "challenge": {
+      "enabled": true,
+      "max_amendment_rounds": 2,
+      "max_chains_per_project": 5,
+      "max_chains_per_issue": 2,
+      "replan_min_scope": 2
+    },
     "auto_accept": false,
     "auto_close_parent": false,
     "expert_auto": true,

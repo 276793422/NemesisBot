@@ -370,8 +370,17 @@ pub async fn project_resume(
         ) {
             continue;
         }
-        if !store.list_children(issue.id).unwrap_or_default().is_empty() {
-            continue; // 父单：恢复作用在叶子派发单元。
+        let has_business_children = store
+            .list_children(issue.id)
+            .unwrap_or_default()
+            .iter()
+            .any(|c| {
+                !c.origin
+                    .as_ref()
+                    .is_some_and(|o| nemesis_board::is_auxiliary_child_origin(&o.origin_type))
+            });
+        if has_business_children {
+            continue; // 父单：恢复作用在叶子派发单元（仅挂辅助子单的源单仍是叶子）。
         }
         if store.has_active_dispatch(issue.id).unwrap_or(true) {
             continue; // 查询失败保守=视为有在途（不重复派）。
@@ -830,7 +839,22 @@ pub(super) async fn board_resume(
                     "[Board] board.resume {number} 完成（{} 字）",
                     text.chars().count()
                 );
-                format!("🔄 停车续做（board.resume）完成：\n\n{text}")
+                // 续做结论落**新交付记录**（NB-49 死循环根修二段 B）：语义
+                // 评审读「最新一次交付」（CommentType::Delivery 最新一条，
+                // 按 ctype 取不按作者过滤）——ops 续做只落系统评论不产新
+                // 交付时，重评输入仍是修复前旧交付（旧升级声明永久带偏
+                // 语义评审，锚点全过也判 FAIL）。作者 = system("board")：
+                // system 交付语义 = 续做回流（非 worker 冒名）。
+                if let Err(e) = store.add_comment(nemesis_board::NewComment {
+                    issue_id,
+                    author: nemesis_board::Actor::system("board"),
+                    content: text.clone(),
+                    parent_id: None,
+                    ctype: nemesis_board::CommentType::Delivery,
+                }) {
+                    tracing::warn!("[Board] board.resume {number} 续做交付评论落库失败：{e}");
+                }
+                format!("{}\n\n{text}", nemesis_board::RECOVERY_RESUME_DONE)
             }
             Err(e) => {
                 tracing::warn!("[Board] board.resume {number} 执行失败：{e}");
@@ -852,6 +876,13 @@ pub(super) async fn board_resume(
         "[Board] board.resume issue={} by {actor_info} 受理（后台执行）",
         issue.number
     );
+    // 受理即归档旧停车档案（恢复类动作收口，issue.dispatch 确认 /
+    // issue.plan 确认 / reopen 族同款）：needs_human 队列以「活跃档案在场」
+    // 为「在等人」判据——续做已发车 = 机器在管，徽标必须让位，否则看板
+    // 「等我决策」与「续做结论已落评论」并存自相矛盾。续做失败由评审重停
+    // （park_with_handoff 重写活跃档案）自动回队，失败回归可见。档案内容
+    // 已读入续做提示词，archive/ 带时间戳副本不丢现场。
+    archive_handoff_best_effort(&issue.number);
     Ok(Some(serde_json::json!({
         "accepted": true,
         "issue": issue.number,

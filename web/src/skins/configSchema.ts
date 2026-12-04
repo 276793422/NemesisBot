@@ -162,6 +162,17 @@ const FIELDS: Record<string, Omit<SchemaField, 'key' | 'default'>> = {
   'board.budget.max_tokens_per_parent': { label: '每父单 token 预算（0=关）', type: 'number', range: { min: 0, max: 100_000_000, step: 10_000 } },
   'board.relay.enabled': { label: '接力确认（评审无法定案换人核验）', type: 'boolean' },
   'board.relay.self_relay_max': { label: '接力自继续轮数上限（0=关）', type: 'number', range: { min: 0, max: 10, step: 1 } },
+  'board.challenge.enabled': { label: '需求级挑战回路（验收质疑可发起修订）', type: 'boolean' },
+  'board.challenge.max_amendment_rounds': { label: '每条挑战链修订轮数上限', type: 'number', range: { min: 1, max: 10, step: 1 } },
+  'board.challenge.max_chains_per_project': { label: '每项目挑战链总数上限（0=关）', type: 'number', range: { min: 0, max: 50, step: 1 } },
+  'board.challenge.max_chains_per_issue': { label: '每单挑战链数上限（0=关）', type: 'number', range: { min: 0, max: 20, step: 1 } },
+  'board.challenge.replan_min_scope': { label: '重规划触发阈值（修订失效次数）', type: 'number', range: { min: 1, max: 10, step: 1 } },
+  'board.attendance.mode': { label: '全局考勤模式（无人值守/有人值守检查点）', type: 'enum', options: ['unattended', 'checkpoint'] },
+  'board.attendance.spec_timeout_secs': { label: '规格确认触点等待窗（秒，0=不超时）', type: 'number', range: { min: 0, max: 604_800, step: 600 } },
+  'board.attendance.prototype_timeout_secs': { label: '原型评审触点等待窗（秒，0=不超时）', type: 'number', range: { min: 0, max: 604_800, step: 600 } },
+  'board.attendance.veto_max_rounds': { label: '否决轮数上限（0=不限）', type: 'number', range: { min: 0, max: 10, step: 1 } },
+  'board.attendance.blocking_cap_secs': { label: '停车场熔断兜底窗（秒，0=不兜底）', type: 'number', range: { min: 0, max: 2_592_000, step: 600 } },
+  'board.attendance.unattended_auto_approve': { label: '无人值守自动放行（session_allow_all 任务窗）', type: 'boolean' },
 }
 
 /** 通道显示名（`channels.<id>.*` 分组标题用）。 */

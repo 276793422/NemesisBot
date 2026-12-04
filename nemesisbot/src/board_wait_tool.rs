@@ -10,8 +10,10 @@
 //!   原生发言面，作者身份 = 装配点注入的 worker 身份（审计可读，非
 //!   admin/cli 冒名）；
 //! - **`wait`**：**阻塞**等待本单新回复（tokio await，零 token 零 LLM 轮）
-//!   ——回复到达秒级唤醒裁决；预算耗尽诚实超时（模型拿结果自行走「按
-//!   已有信息定稿注记评审不足」既有分支）。
+//!   ——回复到达秒级唤醒裁决；预算耗尽诚实超时（按角色分支：worker 定稿
+//!   注记「评审不足」；master/主持人编排复评**不得**以「评审不足」收场
+//!   ——那会留下无人跟进的悬置单据（NB-55 实录），改走 board_issue
+//!   retrigger_review 系统评审管线或 @dashboard 升级人工）。
 //!
 //! 唤醒两臂（同判定单点 [`nemesis_board::accept_comment`]，严禁两套）：
 //! - **进程内事件臂**：store 评论写收口（add_comment / post_message）成功
@@ -65,13 +67,27 @@ pub struct BoardWaitTool {
     /// `"master"`，项目 loop = `"worker:{display_name}"`——同 kind 精确
     /// 等值过滤，用户（admin）与评审 agent 的评论不被误滤。
     author_id: String,
+    /// 等待收场落痕开关（boardwait 落痕计划 2026-12-03）：true = 等待
+    /// 结束时以 system/board 身份落一条系统评论（起止墙钟 + 预算 + 结果
+    /// ——评审员可直接采信的独立证据面，根治「无法核实 board_wait 实际
+    /// 执行」类 UNSURE）。estop/崩溃中途死 = 函数不再返回 = 不落痕（诚实
+    /// 缺失，不造假证据）。缺省 on（装配点从 `board.discussion.
+    /// wait_trace_comment` 透传）。
+    trace_enabled: bool,
 }
 
 impl BoardWaitTool {
-    pub fn new(store: Arc<nemesis_board::BoardStore>, author_id: impl Into<String>) -> Self {
+    /// 装配（`trace_enabled` = 等待收场落痕开关，从
+    /// `board.discussion.wait_trace_comment` 透传；缺省 on）。
+    pub fn new_with_trace(
+        store: Arc<nemesis_board::BoardStore>,
+        author_id: impl Into<String>,
+        trace_enabled: bool,
+    ) -> Self {
         Self {
             store,
             author_id: author_id.into(),
+            trace_enabled,
         }
     }
 
@@ -162,14 +178,23 @@ pub(crate) fn parse_board_wait_args(args: &str) -> Result<BoardWaitCommand, Stri
 /// 返回 Ok(文本) = 唤醒或超时（模型可读的结果，不是错误）；Err = 环境故障。
 /// `poll_interval` 参数化（生产 = [`POLL_INTERVAL`]；单测注入短间隔验证
 /// 跨进程兜底臂，不真等 5s）。
+/// `trace` = 等待收场落痕（boardwait 落痕计划 2026-12-03）：等待结束时
+/// 往 issue 线程以 system/board 身份落一条系统评论（起止墙钟 + 预算 +
+/// 结果）——等待证据由基础设施落痕，不靠 worker 自述；评审员读看板
+/// 线程即可独立核实「等没等、等多久、结果如何」，根治「无法核实
+/// board_wait 实际执行」类 UNSURE/FAIL（NB-35 实录）。estop/崩溃中途死
+/// = 本函数不再返回 = 不落痕（诚实缺失，不造假证据）。system 评论不经
+/// `accept_comment` 唤醒任何 waiter——落痕写入自身零唤醒副作用。
 async fn wait_for_replies(
     store: &nemesis_board::BoardStore,
     issue: &nemesis_board::Issue,
     me: &Actor,
     timeout_secs: u64,
     poll_interval: Duration,
+    trace: bool,
 ) -> Result<String, String> {
     let registry = store.wait_registry();
+    let start_wall = chrono::Local::now();
     // 增量锚：注册前快照最新评论 id——历史评论（含自己的邀请评论）不触发。
     let mut anchor = store
         .list_comments(issue.id)?
@@ -219,12 +244,46 @@ async fn wait_for_replies(
             }
             _ = &mut deadline_sleep => {
                 break 'wait Err(format!(
-                    "等待超时（预算 {timeout_secs}s），{} 期间无新回复。请基于现有信息定稿，并在交付评论中注记「评审不足」。",
+                    "等待超时（预算 {timeout_secs}s），{} 期间无新回复。后续动作按你的角色分两支：\
+                     ① 你在完成自己的交付、等评审反馈 → 基于现有信息定稿，并在交付评论中注记「评审不足」。\
+                     ② 你是 master/主持人在编排验收或复评 → **不得以「评审不足」收场**（那会留下无人跟进的悬置单据）：\
+                     改用 board_issue subcommand=retrigger_review 触发系统评审管线（异步出结论，自带重试与停车保证），\
+                     或发 @dashboard 系统评论升级人工，说明等待无法成立的原因。",
                     issue.number
                 ));
             }
         }
     };
+
+    // 收场落痕（boardwait 落痕计划 2026-12-03）：唤醒与超时两臂统一在此
+    // 写——单条系统评论携带全部要素（起止时间戳证明顺序与时长 + 结果），
+    // 噪声最小。写失败 best-effort（tracing warn，不影响等待结果）。
+    if trace {
+        let end_wall = chrono::Local::now();
+        let outcome_text = match &outcome {
+            Ok(comment) => format!(
+                "唤醒，收到 1 条实质回复（#{} {}/{}）",
+                comment.id, comment.author.kind, comment.author.id
+            ),
+            Err(_) => "超时，实质回复 0 条".to_string(),
+        };
+        let content = format!(
+            "⏳ board_wait 落痕：起 {} → 止 {}（预算 {}s，结果：{}）",
+            start_wall.format("%H:%M:%S"),
+            end_wall.format("%H:%M:%S"),
+            timeout_secs,
+            outcome_text
+        );
+        if let Err(e) = store.add_comment(nemesis_board::models::NewComment {
+            issue_id: issue.id,
+            author: Actor::system("board"),
+            content,
+            parent_id: None,
+            ctype: nemesis_board::models::CommentType::System,
+        }) {
+            tracing::warn!("[BoardWait] 等待落痕评论写入失败（不影响等待结果）: {e}");
+        }
+    }
 
     match outcome {
         Ok(comment) => {
@@ -252,13 +311,18 @@ async fn wait_for_replies(
 #[async_trait::async_trait]
 impl nemesis_agent::r#loop::Tool for BoardWaitTool {
     fn description(&self) -> String {
-        "Board discussion primitives for dispatched task workers. \
+        "Board discussion primitives for task threads. \
          `post` = publish a comment on the issue thread (e.g. an @all review \
          invitation); `wait` = block until a new reply arrives on the issue \
          thread (wakes within seconds of a human/agent reply; returns honestly \
-         on budget timeout — then finalize with the info you have and note \
-         \"评审不足\" in your delivery comment). Self-authored and system \
-         comments never wake the waiter."
+         on budget timeout). Timeout guidance depends on your role: a \
+         **dispatched worker** finalizing its own delivery notes \
+         \"评审不足\" in the delivery comment; **master/moderator orchestrating \
+         review or re-review must NOT end with \"评审不足\"** — that strands the \
+         issue with no follow-up. Instead call board_issue \
+         subcommand=retrigger_review (system review pipeline, async verdict \
+         with retry/park guarantees) or escalate via an @dashboard system \
+         comment. Self-authored and system comments never wake the waiter."
             .to_string()
     }
 
@@ -352,6 +416,7 @@ impl nemesis_agent::r#loop::Tool for BoardWaitTool {
                     &self.actor(),
                     timeout_secs,
                     POLL_INTERVAL,
+                    self.trace_enabled,
                 )
                 .await
             }

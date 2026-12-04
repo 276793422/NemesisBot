@@ -481,3 +481,62 @@ fn 停车档案_扫描内核_损坏跳过_归档清理() {
     let dest2 = nemesis_board::handoff::archive_handoff(&ws, "NB-341").expect("archive again");
     assert!(dest2.is_none(), "缺席档案归档应 Ok(None)：{dest2:?}");
 }
+
+// ---------------------------------------------------------------------------
+// 恢复类动作清档内核（缺陷⑦回归锁）：archive_handoff_best_effort_in =
+// 活跃档案 → archive/ 时间戳副本 + 在册扫描熄灭；缺席幂等不炸。消费方 =
+// 恢复动作收口臂（web board plan confirm 发车 / board resume 受理 /
+// reopen 族——planner 确认发车即清档，needs_user 徽标让位）。薄壳走
+// HANDOFF_WORKSPACE（未装配 no-op），本测试走内核绕开进程级 OnceLock
+//（单测不装配零波及纪律，模块头注记同源）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn 恢复动作清档内核_归档熄灭_缺席幂等() {
+    let ws = unique_dir("funnel-handoff-clear");
+    let handoffs = ws.join("board").join("handoffs");
+    std::fs::create_dir_all(&handoffs).expect("mkdir handoffs");
+    let store = open_store("funnel-handoff-clear-store");
+
+    let spec = nemesis_board::handoff::HandoffSpec {
+        stop_kind: "test_stop",
+        suggested_action: "manual_check",
+        hint: "planner 清档回归锁夹具".to_string(),
+        resume_entry: "issue.decision".to_string(),
+        environment: serde_json::json!({ "node": "b34" }),
+        attempted: Vec::new(),
+    };
+    nemesis_board::handoff::write_handoff(
+        &ws,
+        "NB-346",
+        346,
+        &spec,
+        nemesis_board::handoff::verdict_chain_from(&store, 346),
+    )
+    .expect("write handoff");
+    assert_eq!(scan_live_handoffs_in(&ws).len(), 1, "预置在册档案");
+
+    // best_effort_in：归档 = 在册扫描熄灭 + archive/ 时间戳副本在场。
+    super::archive_handoff_best_effort_in(&ws, "NB-346");
+    assert!(
+        scan_live_handoffs_in(&ws).is_empty(),
+        "清档后「在等人」集合必须熄灭（needs_user 徽标让位）"
+    );
+    let archive = handoffs.join("archive");
+    let archived_names: Vec<String> = std::fs::read_dir(&archive)
+        .expect("archive dir")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("read archive")
+        .into_iter()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        archived_names.iter().any(|n| n.starts_with("NB-346.")),
+        "archive/ 必须带时间戳副本（追溯不丢现场）：{archived_names:?}"
+    );
+
+    // 缺席幂等：无档案再清（同号/异号）= 静默 no-op 不炸。
+    super::archive_handoff_best_effort_in(&ws, "NB-346");
+    super::archive_handoff_best_effort_in(&ws, "NB-999");
+    let _ = std::fs::remove_dir_all(&ws);
+}

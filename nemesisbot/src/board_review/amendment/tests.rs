@@ -1,0 +1,762 @@
+//! 修订单评审与生效面测试（挑战回路批 3）。全程无 LLM：受理建单全链 +
+//! LLM 前置臂（坏块计轮重派 / 预算耗尽停车 / 交付缺席廉价拒 / 无活跃链
+//! fail-closed 停车 / loop 未就绪交人工兜底）。LLM 三态判定（PASS 生效 /
+//! FAIL 拒因 / UNSURE 停车）与复现否证臂归批 8 UAT（真模型驱动）。
+
+use nemesis_board::models::dispatch_state;
+use nemesis_board::{CommentType, IssueStatus, NewComment, NewIssue};
+
+use super::*;
+
+// ---------------------------------------------------------------------------
+// 夹具
+// ---------------------------------------------------------------------------
+
+fn source_issue(store: &nemesis_board::BoardStore, name: &str) -> nemesis_board::Issue {
+    let reviewer = nemesis_board::Actor::agent("node-a");
+    let issue = store
+        .create_issue(NewIssue {
+            title: name.to_string(),
+            acceptance_criteria: Some("[CHECK] re:验收完成标志XYZ".to_string()),
+            creator: reviewer.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .transition_issue(issue.id, IssueStatus::InProgress, &reviewer)
+        .unwrap();
+    store
+        .transition_issue(issue.id, IssueStatus::InReview, &reviewer)
+        .unwrap();
+    issue
+}
+
+/// 建修订单形态：origin=AMENDMENT + parent=源单 + 两跳 InReview + 可选
+/// 交付评论（worker 侧 Delivery）。
+fn amendment_order_in_review(
+    store: &nemesis_board::BoardStore,
+    source: &nemesis_board::Issue,
+    delivery: Option<&str>,
+) -> nemesis_board::Issue {
+    let reviewer = nemesis_board::Actor::agent("node-a");
+    let order = store
+        .create_issue(NewIssue {
+            title: format!("修订：{}（R1）", source.number),
+            description: "修订事实面（受理模板）".to_string(),
+            priority: source.priority,
+            acceptance_criteria: Some("修订包三件套 + 复现记录".to_string()),
+            parent_issue_id: Some(source.id),
+            origin: Some(nemesis_board::TaskOrigin {
+                origin_type: nemesis_board::AMENDMENT_ORIGIN_TYPE.into(),
+                origin_id: source.number.clone(),
+                origin_meta: Default::default(),
+            }),
+            required_profession: Some("architecture".to_string()),
+            creator: reviewer.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    // 钉集群档（趁 backlog 窗口；受理建单臂对显式集群档源单做同款继承）——
+    // 否则重派臂以默认本地档指名 node-b 会被档位前置闸 loud 拒绝。
+    store
+        .set_issue_execution(
+            order.id,
+            Some(nemesis_board::ExecutionTier::Cluster),
+            &reviewer,
+        )
+        .unwrap();
+    store
+        .transition_issue(order.id, IssueStatus::InProgress, &reviewer)
+        .unwrap();
+    store
+        .transition_issue(order.id, IssueStatus::InReview, &reviewer)
+        .unwrap();
+    if let Some(text) = delivery {
+        store
+            .add_comment(NewComment {
+                issue_id: order.id,
+                author: nemesis_board::Actor::agent("node-b"),
+                content: text.to_string(),
+                parent_id: None,
+                ctype: CommentType::Delivery,
+            })
+            .unwrap();
+    }
+    order
+}
+
+/// 挂一条已完结历史派发（worker=node-b；活跃派发会被重复派发闸拒绝）。
+fn seed_done_dispatch(store: &nemesis_board::BoardStore, issue_id: i64, tag: &str) {
+    store
+        .insert_dispatch(
+            tag,
+            issue_id,
+            "node-b",
+            &nemesis_board::Actor::agent("node-a"),
+        )
+        .unwrap();
+    store.finish_dispatch(tag, dispatch_state::DONE).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 受理建单全链（无 LLM）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn accept_creates_order_suspends_source_and_opens_chain() {
+    let (deps, ws) = crate::board_review::tests::review_deps("am-accept");
+    let store = deps.store.as_ref();
+    let source = source_issue(store, "受理挂起单");
+    let block = nemesis_board::ChallengeBlock {
+        challenge_type: nemesis_board::ChallengeType::RequirementConflict,
+        constraints: vec![nemesis_board::ChallengeConstraint {
+            source: "file:docs/prd.md".into(),
+            text_hash: "deadbeef".into(),
+            evidence: "探针输出 InvokePattern=0".into(),
+        }],
+        proposal: "拆放开 UIA 冻结的前置子单".into(),
+    };
+
+    let order_number =
+        accept_and_create_amendment_order(&deps, &source, &block).expect("受理建单必须成功");
+
+    // 订单形态：标题点名源单 + origin/parent/专业定向。
+    let order = store.get_issue_by_number(&order_number).unwrap();
+    assert!(order.title.starts_with("修订："), "{}", order.title);
+    assert!(order.title.contains(&source.number), "{}", order.title);
+    assert!(is_amendment_order(&order));
+    assert_eq!(order.parent_issue_id, Some(source.id));
+    assert_eq!(order.required_profession.as_deref(), Some("architecture"));
+
+    // 源单挂起：Blocked + 受理挂起/处理中两条 ⏸ 评论。
+    assert_eq!(
+        store.get_issue(source.id).unwrap().status,
+        IssueStatus::Blocked
+    );
+    let comments = store.list_comments(source.id).unwrap();
+    assert!(
+        comments.iter().any(|c| c.content.contains("挑战受理挂起")),
+        "{:?}",
+        comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+    );
+    assert!(comments.iter().any(|c| c.content.contains("挑战处理中")));
+
+    // 链账本：active seq=1 且 order 对上；约束源随受理入账（物种二判定
+    // 比对键，批 5）。
+    let ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    let chain = ledger.active_chain_for(source.id).expect("受理必须开链");
+    assert_eq!(chain.seq, 1);
+    assert_eq!(chain.order_issue_id, order.id);
+    assert_eq!(chain.rounds, 0);
+    assert_eq!(
+        chain.constraint_sources,
+        vec!["file:docs/prd.md".to_string()],
+        "受理必须把挑战书约束源写进链记录"
+    );
+
+    // 派发闸联动：Blocked + 活跃修订单 = 挑战处理中专属文案（自动恢复语义）。
+    let err = nemesis_workflow_core::gates::dispatch_gates(store, source.id).unwrap_err();
+    assert!(err.contains("挑战处理中"), "{err}");
+    assert!(err.contains("自动恢复"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+#[test]
+fn accept_second_chain_increments_seq() {
+    let (deps, ws) = crate::board_review::tests::review_deps("am-accept-seq");
+    let store = deps.store.as_ref();
+    let source = source_issue(store, "二链单");
+    let block = nemesis_board::ChallengeBlock {
+        challenge_type: nemesis_board::ChallengeType::RequirementConflict,
+        constraints: Vec::new(),
+        proposal: "方向一".into(),
+    };
+    let first = accept_and_create_amendment_order(&deps, &source, &block).unwrap();
+    // 第一条链收口（模拟修订生效后的 settled），再受理 = seq 递增。
+    // 恢复模拟走产品同款状态机路径（restore_source_and_redispatch：
+    // blocked→todo→派发 in_progress；blocked→in_review 非法）。
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    ledger.close_chain(source.id, "settled");
+    let t = nemesis_board::Actor::system("t");
+    store
+        .transition_issue(source.id, IssueStatus::Todo, &t)
+        .unwrap();
+    store
+        .transition_issue(source.id, IssueStatus::InProgress, &t)
+        .unwrap();
+    store
+        .transition_issue(source.id, IssueStatus::InReview, &t)
+        .unwrap();
+    let block2 = nemesis_board::ChallengeBlock {
+        proposal: "方向二".into(),
+        ..block
+    };
+    let second = accept_and_create_amendment_order(&deps, &source, &block2).unwrap();
+    let ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    let chains = ledger.chains_for(source.id);
+    assert_eq!(chains.len(), 2);
+    assert_eq!(chains[0].seq, 1);
+    assert_eq!(chains[0].state, "settled");
+    assert_eq!(chains[1].seq, 2);
+    assert_eq!(chains[1].state, "active");
+    let order2 = store.get_issue_by_number(&second).unwrap();
+    assert_eq!(chains[1].order_issue_id, order2.id);
+    assert!(order2.title.contains("R2"), "{}", order2.title);
+    assert_ne!(first, second);
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+// ---------------------------------------------------------------------------
+// 修订评审漏斗：LLM 前置臂
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn review_malformed_block_counts_round_and_redispatches() {
+    let (deps, ws) = crate::board_review::tests::review_deps("am-malformed");
+    let store = deps.store.as_ref();
+    let source = source_issue(store, "坏块修订源单");
+    let order =
+        amendment_order_in_review(store, &source, Some("## 结论\n受阻\n<AMENDMENT>\nfiles:\n"));
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    ledger.open_chain(source.id, order.id);
+    seed_done_dispatch(store, order.id, "task-am-m1");
+
+    let reviewed = review_amendment_order(&deps, order.id, &ReviewCtx::first_stage())
+        .await
+        .expect("坏块修订路径必须闭环");
+    assert!(
+        reviewed,
+        "moderator_loop=None 下 Ok(true) 即证明坏块在 LLM 之前被拒"
+    );
+
+    // 计一轮 + 定向重派（派发数 2，派发即转 in_progress）。
+    let ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    let chain = ledger.active_chain_for(source.id).unwrap();
+    assert_eq!(chain.rounds, 1);
+    assert_eq!(store.list_dispatches(order.id).unwrap().len(), 2);
+    assert_eq!(
+        store.get_issue(order.id).unwrap().status,
+        IssueStatus::InProgress
+    );
+    // 拒因评论带 schema 指引。
+    let comments = store.list_comments(order.id).unwrap();
+    let rej = comments
+        .iter()
+        .find(|c| c.content.contains("修订包格式不合法"))
+        .expect("必须有坏块拒因评论");
+    assert!(rej.content.contains("AMENDMENT"), "{}", rej.content);
+    assert!(rej.content.contains("1/2"), "拒因须报轮次：{}", rej.content);
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+#[tokio::test]
+async fn review_budget_exhaustion_fails_chain_and_parks_source() {
+    let (deps, ws) = crate::board_review::tests::review_deps("am-budget");
+    let store = deps.store.as_ref();
+    let source = source_issue(store, "预算耗尽源单");
+    // 受理语义已成立：源单挂起。
+    store
+        .transition_issue(
+            source.id,
+            IssueStatus::Blocked,
+            &nemesis_board::Actor::system("t"),
+        )
+        .unwrap();
+    let order = amendment_order_in_review(store, &source, Some("## 结论\n<AMENDMENT>\n"));
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    ledger.open_chain(source.id, order.id);
+    // 预支一轮（max_amendment_rounds 缺省 2 → 本轮拒绝即耗尽）。
+    ledger.record_round(source.id);
+    seed_done_dispatch(store, order.id, "task-am-b1");
+
+    let reviewed = review_amendment_order(&deps, order.id, &ReviewCtx::first_stage())
+        .await
+        .expect("预算耗尽路径必须闭环");
+    assert!(reviewed);
+
+    // 链 failed（rounds=2）+ 修订单 Cancelled + 源单保持 Blocked 停车。
+    let ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    assert!(ledger.active_chain_for(source.id).is_none(), "链必须收口");
+    let chains = ledger.chains_for(source.id);
+    assert_eq!(chains.len(), 1);
+    assert_eq!(chains[0].state, "failed");
+    assert_eq!(chains[0].rounds, 2);
+    assert_eq!(
+        store.get_issue(order.id).unwrap().status,
+        IssueStatus::Cancelled
+    );
+    assert_eq!(
+        store.get_issue(source.id).unwrap().status,
+        IssueStatus::Blocked
+    );
+    // 源单停车评论带诊断包 + 指引。
+    let comments = store.list_comments(source.id).unwrap();
+    let parked = comments
+        .iter()
+        .find(|c| c.content.contains("挑战修订预算耗尽"))
+        .expect("必须有预算耗尽停车评论");
+    assert!(parked.content.contains("诊断包"), "{}", parked.content);
+    assert!(parked.content.contains(&order.number), "{}", parked.content);
+    // 审计留痕。
+    let audit = store.list_activity(source.id).unwrap();
+    assert!(
+        audit.iter().any(|a| a.action == "auto_decide"
+            && a.details
+                .as_deref()
+                .unwrap_or("")
+                .contains("challenge_budget_exhausted")),
+        "{:?}",
+        audit.iter().map(|a| &a.action).collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+#[tokio::test]
+async fn review_missing_delivery_rejects_cheap_without_llm() {
+    let (deps, ws) = crate::board_review::tests::review_deps("am-nodelivery");
+    let store = deps.store.as_ref();
+    let source = source_issue(store, "无交付源单");
+    let order = amendment_order_in_review(store, &source, None);
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    ledger.open_chain(source.id, order.id);
+    seed_done_dispatch(store, order.id, "task-am-n1");
+
+    let reviewed = review_amendment_order(&deps, order.id, &ReviewCtx::first_stage())
+        .await
+        .expect("交付缺席路径必须闭环");
+    assert!(reviewed, "Ok(true) 即证明交付缺席在 LLM 之前被廉价拒");
+
+    let ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    assert_eq!(ledger.active_chain_for(source.id).unwrap().rounds, 1);
+    assert_eq!(store.list_dispatches(order.id).unwrap().len(), 2);
+    let comments = store.list_comments(order.id).unwrap();
+    assert!(
+        comments.iter().any(|c| c.content.contains("修订交付缺席")),
+        "{:?}",
+        comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+#[tokio::test]
+async fn review_without_active_chain_parks_infra() {
+    let (deps, _ws) = crate::board_review::tests::review_deps("am-nochain");
+    let store = deps.store.as_ref();
+    let source = source_issue(store, "无链源单");
+    // 手工建修订单但不开链账本（fail-closed 判据）。
+    let order = amendment_order_in_review(
+        store,
+        &source,
+        Some(
+            "## 结论\n<AMENDMENT>\nfiles:\n  - target: file:docs/prd.md\n    staged: prd.md\n</AMENDMENT>",
+        ),
+    );
+    seed_done_dispatch(store, order.id, "task-am-c1");
+
+    let reviewed = review_amendment_order(&deps, order.id, &ReviewCtx::first_stage())
+        .await
+        .expect("无链路径必须闭环");
+    assert!(reviewed);
+    let comments = store.list_comments(order.id).unwrap();
+    let parked = comments
+        .iter()
+        .find(|c| c.content.contains("无活跃挑战链"))
+        .expect("必须有 fail-closed 停车评论");
+    assert!(parked.content.contains("手工建"), "{}", parked.content);
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+#[tokio::test]
+async fn review_valid_block_without_loop_defers_to_manual() {
+    let (deps, ws) = crate::board_review::tests::review_deps("am-valid-noloop");
+    let store = deps.store.as_ref();
+    let source = source_issue(store, "合法包源单");
+    // 工作区被引用文件（target 在场，双根定位命中）。
+    let docs = deps.workspace.join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("prd.md"), "PRD v2 原文").unwrap();
+    // 修订工作区 staged 文件（pack 预检目标）。
+    let scratch = deps
+        .workspace
+        .join("board")
+        .join("amendments")
+        .join(format!("{}-R1", source.number));
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::write(scratch.join("prd.revised.md"), "PRD v3 修订全文").unwrap();
+    let order = amendment_order_in_review(
+        store,
+        &source,
+        Some(
+            "## 结论\n复现成立\n<AMENDMENT>\nfiles:\n  - target: file:docs/prd.md\n    staged: prd.revised.md\nimpact:\n  - NB-x AC 引用 prd.md\n</AMENDMENT>",
+        ),
+    );
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    ledger.open_chain(source.id, order.id);
+    seed_done_dispatch(store, order.id, "task-am-v1");
+
+    // moderator_loop=None：合法包进 LLM 臂 → resolve_review_agent_loop
+    // None → Ok(false) 交人工兜底（终局处置不做，轮次不烧）。
+    let reviewed = review_amendment_order(&deps, order.id, &ReviewCtx::first_stage())
+        .await
+        .expect("loop 未就绪路径必须闭环");
+    assert!(!reviewed, "合法包无 loop 必须交人工兜底而非假装评审");
+
+    // 无任何终局处置痕迹：状态不动、无拒因、无轮次。
+    assert_eq!(
+        store.get_issue(order.id).unwrap().status,
+        IssueStatus::InReview
+    );
+    assert_eq!(store.list_dispatches(order.id).unwrap().len(), 1);
+    let ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    assert_eq!(ledger.active_chain_for(source.id).unwrap().rounds, 0);
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+#[tokio::test]
+async fn review_valid_block_with_missing_staged_fails_cheap() {
+    let (deps, ws) = crate::board_review::tests::review_deps("am-missing-staged");
+    let store = deps.store.as_ref();
+    let source = source_issue(store, "缺staged源单");
+    // target 文件在场（双根定位过）但 staged 缺席 → pack 预检拒绝。
+    let docs = deps.workspace.join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("prd.md"), "PRD v2 原文").unwrap();
+    let order = amendment_order_in_review(
+        store,
+        &source,
+        Some(
+            "## 结论\n<AMENDMENT>\nfiles:\n  - target: file:docs/prd.md\n    staged: 幽灵.md\n</AMENDMENT>",
+        ),
+    );
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    ledger.open_chain(source.id, order.id);
+    seed_done_dispatch(store, order.id, "task-am-s1");
+
+    let reviewed = review_amendment_order(&deps, order.id, &ReviewCtx::first_stage())
+        .await
+        .expect("缺 staged 路径必须闭环");
+    assert!(reviewed, "pack 预检失败必须在 LLM 之前廉价拒");
+    let ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    assert_eq!(ledger.active_chain_for(source.id).unwrap().rounds, 1);
+    let comments = store.list_comments(order.id).unwrap();
+    let rej = comments
+        .iter()
+        .find(|c| c.content.contains("修订包预检失败"))
+        .expect("必须有预检拒因评论");
+    assert!(rej.content.contains("幽灵.md"), "{}", rej.content);
+    assert!(
+        rej.content.contains("AMENDMENT"),
+        "拒因须带 schema 指引：{}",
+        rej.content
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+// ---------------------------------------------------------------------------
+// 终局三分流（挑战回路批 5）
+// ---------------------------------------------------------------------------
+
+/// c 臂提前触发（replan_min_scope=1 → 单单修订包 impact=1 即达阈）：拒绝
+/// 首轮即判计划结构错——链 failed + 修订单 Cancelled + replan 触发审计 +
+/// 源单停车（不烧后续修订轮次）；缺省链上限 2 未达 → gate 不关。
+#[tokio::test]
+async fn review_replan_arm_triggers_when_scope_meets_threshold() {
+    let (deps, ws) = crate::board_review::tests::review_deps("am-replan");
+    std::fs::write(
+        deps.home.join("config.json"),
+        r#"{"board": {"challenge": {"max_amendment_rounds": 2, "replan_min_scope": 1}}}"#,
+    )
+    .unwrap();
+    let store = deps.store.as_ref();
+    let source = source_issue(store, "结构错源单");
+    store
+        .transition_issue(
+            source.id,
+            IssueStatus::Blocked,
+            &nemesis_board::Actor::system("t"),
+        )
+        .unwrap();
+    let order = amendment_order_in_review(store, &source, Some("## 结论\n<AMENDMENT>\n"));
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    ledger.open_chain(source.id, order.id);
+    seed_done_dispatch(store, order.id, "task-am-r1");
+
+    let reviewed = review_amendment_order(&deps, order.id, &ReviewCtx::first_stage())
+        .await
+        .expect("replan 臂路径必须闭环");
+    assert!(reviewed);
+
+    // 链 failed + 修订单 Cancelled；不再定向重派修订单（派发数不涨）。
+    let ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    assert!(ledger.active_chain_for(source.id).is_none(), "链必须收口");
+    assert_eq!(ledger.chains_for(source.id)[0].state, "failed");
+    assert_eq!(
+        store.get_issue(order.id).unwrap().status,
+        IssueStatus::Cancelled
+    );
+    assert_eq!(store.list_dispatches(order.id).unwrap().len(), 1);
+    assert_eq!(
+        store.get_issue(source.id).unwrap().status,
+        IssueStatus::Blocked,
+        "源单停车待重排"
+    );
+    // 源单评论带 replan 终局说明。
+    let comments = store.list_comments(source.id).unwrap();
+    let replan = comments
+        .iter()
+        .find(|c| c.content.contains("计划结构错"))
+        .expect("必须有 replan 终局评论");
+    assert!(
+        replan.content.contains("已触发重规划"),
+        "{}",
+        replan.content
+    );
+    // 审计留痕 challenge_replan_triggered；gate 未关（终结链 1 < 缺省 2）。
+    let audit = store.list_activity(source.id).unwrap();
+    assert!(
+        audit.iter().any(|a| a.action == "auto_decide"
+            && a.details
+                .as_deref()
+                .unwrap_or("")
+                .contains("challenge_replan_triggered")),
+        "{:?}",
+        audit.iter().map(|a| &a.action).collect::<Vec<_>>()
+    );
+    assert!(
+        ledger.gate_of(source.id).is_none(),
+        "终结链 1 条未达缺省上限，gate 不得提前关闭"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// b 臂 + gate 关闭落账（max_chains_per_issue=1 → 预算耗尽即达链上限）：
+/// 链 failed + gate 关闭（marker 评论投影 + 账本记录）+ 诊断包带受质疑
+/// 约束源（受理时入账的 constraint_sources）。
+#[tokio::test]
+async fn review_budget_exhaustion_closes_gate_and_emits_diagnosis() {
+    let (deps, ws) = crate::board_review::tests::review_deps("am-budget-gate");
+    std::fs::write(
+        deps.home.join("config.json"),
+        r#"{"board": {"challenge": {"max_amendment_rounds": 1, "max_chains_per_issue": 1}}}"#,
+    )
+    .unwrap();
+    let store = deps.store.as_ref();
+    let source = source_issue(store, "预算gate源单");
+    store
+        .transition_issue(
+            source.id,
+            IssueStatus::Blocked,
+            &nemesis_board::Actor::system("t"),
+        )
+        .unwrap();
+    let order = amendment_order_in_review(store, &source, Some("## 结论\n<AMENDMENT>\n"));
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    ledger.open_chain(source.id, order.id);
+    ledger.set_chain_constraints(source.id, vec!["file:docs/prd.md".into()]);
+    seed_done_dispatch(store, order.id, "task-am-bg1");
+
+    let reviewed = review_amendment_order(&deps, order.id, &ReviewCtx::first_stage())
+        .await
+        .expect("预算耗尽+gate 关闭路径必须闭环");
+    assert!(reviewed);
+
+    // 链 failed + 修订单 Cancelled + gate 关闭（账本记录锚定 intent）。
+    let ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    assert_eq!(ledger.chains_for(source.id)[0].state, "failed");
+    let gate = ledger.gate_of(source.id).expect("达链上限必须关 gate");
+    assert_eq!(gate.chains, 1);
+    let expected_intent = {
+        let source_now = store.get_issue(source.id).unwrap();
+        let target = store
+            .list_dispatches(source.id)
+            .unwrap()
+            .last()
+            .map(|d| d.worker_id.clone());
+        nemesis_board::intent_fingerprint_of_issue(&source_now, target.as_deref())
+    };
+    assert_eq!(
+        gate.intent_hash, expected_intent,
+        "gate 锚 = 关闭时点源单 intent 指纹"
+    );
+    // marker 评论投影（dispatch 廉价确认段消费面）。
+    let comments = store.list_comments(source.id).unwrap();
+    let marker = comments
+        .iter()
+        .find(|c| c.content.starts_with(nemesis_board::CHALLENGE_GATE_MARKER))
+        .expect("必须有 gate marker 评论");
+    let parsed = nemesis_board::parse_gate_marker(&marker.content).expect("marker 可解析");
+    assert_eq!(parsed.0, 1);
+    assert_eq!(parsed.1, expected_intent);
+    // b 臂诊断包带受质疑约束源。
+    let parked = comments
+        .iter()
+        .find(|c| c.content.contains("真矛盾诊断包"))
+        .expect("必须有升级版诊断包评论");
+    assert!(
+        parked.content.contains("file:docs/prd.md"),
+        "{}",
+        parked.content
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+// ---------------------------------------------------------------------------
+// 意图锚过粗问询闸（挑战回路批 6 AC-5；纯注入矩阵，无 LLM 无静态槽）
+// ---------------------------------------------------------------------------
+
+use nemesis_types::agent::{QuestionAsker, QuestionOutcome, QuestionRequest};
+
+/// 罐头作答 broker（可测内核注入用）：`reply` 收到请求后给出作答
+/// （允许臂从请求里取真选项原文回填，不硬编码副本）；每次 ask 记录请求
+/// （契约断言面）。
+struct CannedAsker {
+    reply: Box<dyn Fn(&QuestionRequest) -> Result<QuestionOutcome, String> + Send + Sync>,
+    seen: parking_lot::Mutex<Vec<QuestionRequest>>,
+}
+
+impl CannedAsker {
+    fn with(
+        reply: impl Fn(&QuestionRequest) -> Result<QuestionOutcome, String> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            reply: Box::new(reply),
+            seen: parking_lot::Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl QuestionAsker for CannedAsker {
+    fn ask(&self, request: QuestionRequest) -> Result<QuestionOutcome, String> {
+        self.seen.lock().push(request.clone());
+        (self.reply)(&request)
+    }
+}
+
+#[tokio::test]
+async fn anchor_gate_no_asker_rejects_conservatively() {
+    // 无人在场管道（headless/测试/未装配）= 直接保守拒，不发卡不等窗。
+    match resolve_anchor_gate(None, "问询正文").await {
+        AnchorGate::Reject("no_asker") => {}
+        other => panic!("期望保守拒 no_asker，实得 {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn anchor_gate_allow_via_first_option_and_request_contract() {
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::<QuestionRequest>::new()));
+    let seen_for_reply = Arc::clone(&seen);
+    let asker = CannedAsker::with(move |req| {
+        seen_for_reply.lock().push(req.clone());
+        Ok(QuestionOutcome::Answered(vec![req.options[0].clone()]))
+    });
+    match resolve_anchor_gate(
+        Some(asker as Arc<dyn QuestionAsker>),
+        "锚 A 与锚 B 是否等价？",
+    )
+    .await
+    {
+        AnchorGate::Allow => {}
+        other => panic!("首选项作答必须放行，实得 {other:?}"),
+    }
+    let reqs = seen.lock();
+    assert_eq!(reqs.len(), 1);
+    let req = &reqs[0];
+    // 问询卡契约：两选项单选、有界等待窗（不做成盲等停车）、正文透传、
+    // bq- 前缀 ID、挂 system 卡（无聊天会话）、不绕免打扰。
+    assert_eq!(req.options.len(), 2);
+    assert!(!req.multi);
+    assert_eq!(req.timeout_secs, 300);
+    assert_eq!(req.question, "锚 A 与锚 B 是否等价？");
+    assert!(req.question_id.starts_with("bq-"));
+    assert_eq!(req.chat_id, "system");
+    assert!(req.session_key.is_empty());
+    assert!(!req.bypass_auto_approve);
+    assert!(req.fields.is_empty());
+}
+
+#[tokio::test]
+async fn anchor_gate_user_rejected_via_second_option() {
+    let asker =
+        CannedAsker::with(|req| Ok(QuestionOutcome::Answered(vec![req.options[1].clone()])));
+    match resolve_anchor_gate(Some(asker as Arc<dyn QuestionAsker>), "问询正文").await {
+        AnchorGate::Reject("user_rejected") => {}
+        other => panic!("保守项作答必须保守拒，实得 {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn anchor_gate_timeout_rejects() {
+    let asker = CannedAsker::with(|_req| Ok(QuestionOutcome::Timeout));
+    match resolve_anchor_gate(Some(asker as Arc<dyn QuestionAsker>), "问询正文").await {
+        AnchorGate::Reject("timeout") => {}
+        other => panic!("超时必须保守拒，实得 {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn anchor_gate_estop_cancel_rejects() {
+    // 急停 broker 强制了结（Cancelled）= 冻结语义：保守拒停车，不继续生效面。
+    let asker = CannedAsker::with(|_req| Ok(QuestionOutcome::Cancelled));
+    match resolve_anchor_gate(Some(asker as Arc<dyn QuestionAsker>), "问询正文").await {
+        AnchorGate::Reject("estop_cancelled") => {}
+        other => panic!("急停取消必须保守拒，实得 {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn anchor_gate_broker_error_rejects() {
+    let asker = CannedAsker::with(|_req| Err("pending 锁中毒".to_string()));
+    match resolve_anchor_gate(Some(asker as Arc<dyn QuestionAsker>), "问询正文").await {
+        AnchorGate::Reject("broker_error") => {}
+        other => panic!("broker 故障必须保守拒，实得 {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn anchor_gate_form_answer_rejects_defensively() {
+    // 选项形态请求不可能合法收到表单作答——防御臂保守拒，不猜。
+    let asker = CannedAsker::with(|_req| {
+        Ok(QuestionOutcome::AnsweredForm(
+            [("k".to_string(), "v".to_string())].into_iter().collect(),
+        ))
+    });
+    match resolve_anchor_gate(Some(asker as Arc<dyn QuestionAsker>), "问询正文").await {
+        AnchorGate::Reject("malformed_answer") => {}
+        other => panic!("表单作答必须防御性保守拒，实得 {other:?}"),
+    }
+}
+
+#[test]
+fn amendment_review_prompt_declares_anchor_coarse_contract() {
+    // 漂移闸：两份评审 prompt 的输出契约必须教 intent_anchor_coarse/
+    // anchor_question——prompt 侧 instruction 被删而字段留在 ReviewOutput
+    // = 申报面静默消失（特性失效且无人察觉）。
+    let (deps, _ws) = crate::board_review::tests::review_deps("am-anchor-prompt");
+    let store = deps.store.as_ref();
+    let source = source_issue(store, "锚问询契约单");
+    let order = amendment_order_in_review(store, &source, None);
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&deps.workspace);
+    let chain = ledger.open_chain(source.id, order.id);
+    let prompt = build_amendment_review_prompt(
+        &source,
+        &order,
+        &chain,
+        3,
+        &nemesis_board::AmendmentBlock::default(),
+        Path::new("nonexistent-scratch"),
+        "交付正文",
+    );
+    assert!(
+        prompt.contains("\"intent_anchor_coarse\""),
+        "修订评审输出契约必须带 intent_anchor_coarse 字段"
+    );
+    assert!(prompt.contains("intent_anchor_coarse=true"));
+    assert!(prompt.contains("anchor_question"));
+    let rp = build_reproduction_review_prompt(&source, &order, &chain, 3, "复现申报正文");
+    assert!(
+        rp.contains("\"intent_anchor_coarse\""),
+        "复现审查输出契约必须带 intent_anchor_coarse 字段"
+    );
+    assert!(rp.contains("anchor_question"));
+}

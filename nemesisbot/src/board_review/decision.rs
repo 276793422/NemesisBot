@@ -325,16 +325,28 @@ pub(crate) fn budget_breach(
     cfg: &nemesis_config::BoardFlagConfig,
 ) -> Option<String> {
     let budget = &cfg.budget;
-    // 维度 1：父单子单数上限（planner 过度拆解的硬闸）。
+    // 维度 1：父单子单数上限（planner 过度拆解的硬闸）。挑战族豁免
+    // （挑战回路批 4）：修订单/涟漪对账单是一致性维护机器动作，不占
+    // planner 拆解预算（挑战回路计划钦定配额旁路）——计数前按挑战族
+    // origin 过滤（is_challenge_family_origin 单点谓词）。
     if budget.max_subissues_per_parent > 0
         && let Ok(children) = deps.store.list_children(issue.id)
-        && children.len() > budget.max_subissues_per_parent as usize
     {
-        return Some(format!(
-            "子单数 {} 超过 board.budget.max_subissues_per_parent={}",
-            children.len(),
-            budget.max_subissues_per_parent
-        ));
+        let counted = children
+            .iter()
+            .filter(|c| {
+                !c.origin.as_ref().is_some_and(|o| {
+                    is_challenge_family_origin(o)
+                        || nemesis_board::is_auxiliary_child_origin(&o.origin_type)
+                })
+            })
+            .count();
+        if counted > budget.max_subissues_per_parent as usize {
+            return Some(format!(
+                "子单数 {} 超过 board.budget.max_subissues_per_parent={}",
+                counted, budget.max_subissues_per_parent
+            ));
+        }
     }
     // 维度 2：父单全链累计派发次数（父单 + 全部子单的 dispatch 记录，
     // 含首轮）。查父链失败 = 预算检查不完整 → 诚实按无预算放行（预算是
@@ -490,6 +502,14 @@ pub(crate) fn decide_review_action(
 // 校验预算耗尽连烧两轮重派预算）。
 // ---------------------------------------------------------------------------
 
+/// 安全管线 deny 反馈的稳定签名（识别刻度）。worker 侧工具被安全 8 层
+/// 拦截时，deny 文本以该前缀回灌对话（tool_dispatch.rs deny 臂渲染，
+/// discipline.rs / tool_adapter.rs / lsp_tool.rs 同款字面量——四处渲染
+/// 形态在 nemesis-agent 侧保持一致；本 crate 不 import nemesis-agent 的
+/// 私有字面量，用字面量定义并在此单一收口）。签名含 emoji：纯文本提及
+/// （如 worker grep 本仓库源码命中的结果行）不含 emoji，不触发。
+pub(crate) const SECURITY_DENY_SIGNATURE: &str = "⛔ SECURITY BLOCKED";
+
 /// ② 分类→重派策略映射（b 泛化，替代原 CAPABILITY_FAIL_CLASSES
 /// 三值集合）：fail_class → 重派处置语义的统一定义。分类存在时映射表
 /// 优先于纯预算逻辑；无分类（None）保持现状预算逻辑（兼容不变）。
@@ -517,6 +537,12 @@ pub(crate) fn redispatch_policy(fc: &str) -> FailClassPolicy {
     match fc {
         "environmental" | "resource_conflict" => FailClassPolicy::SwitchNode,
         "unknown_side_effect" | "token_budget" => FailClassPolicy::Freeze,
+        // 安全拦截（批3）：worker 被安全管线拦停 = 策略墙（同目标重派必
+        // 再拦）；无人值守窗内残余 deny = 用户显式 deny 规则 / 结构性硬墙
+        // / fail-closed——绕用户 deny 规则改道不是无人值守有权做的事。
+        // unlimited 不豁免（Freeze 语义，unlimited 放大的是重派次数不设限，
+        // 不是「无视安全策略墙」）。
+        "security_denied" => FailClassPolicy::Freeze,
         "llm_timeout" | "llm_rate_limit" | "llm_failure" | "empty_result" => {
             FailClassPolicy::TransientRetry
         }
@@ -534,7 +560,7 @@ pub(crate) fn latest_fail_class(comments: &[nemesis_board::Comment]) -> Option<&
     // 认什么；llm_rate_limit 补认、token_budget、
     // ② b 补 environmental/resource_conflict/
     // unknown_side_effect——环境特征细分 + worker 六词自报桥）。
-    const KNOWN: [&str; 12] = [
+    const KNOWN: [&str; 13] = [
         "validation_budget",
         "llm_timeout",
         "llm_failure",
@@ -552,6 +578,9 @@ pub(crate) fn latest_fail_class(comments: &[nemesis_board::Comment]) -> Option<&
         "environmental",
         "resource_conflict",
         "unknown_side_effect",
+        // 批3：安全拦截（worker 会话证据命中 deny 签名时由
+        // resolve_fail_class 置顶覆盖产出）——重派必再拦，识别即冻结。
+        "security_denied",
     ];
     comments.iter().rev().find_map(|c| {
         c.content.lines().find_map(|line| {
@@ -587,6 +616,9 @@ pub(super) fn capability_fail_hint(fc: &str) -> &'static str {
         }
         "unknown_side_effect" => {
             "可选处置：\n- 人工检查失败报告中的副作用描述，确认影响范围\n- 处置干净（清理/回滚）后人工重派；影响不明时不要盲目重派"
+        }
+        "security_denied" => {
+            "可选处置：\n- 查看失败评论中被拦截的操作原文，人工确认拦截是否合理\n- 若属误伤（任务必需操作被策略挡下），调整安全策略/deny 规则后人工重派\n- 拦截合理则不要改道绕行——调整任务形态或人工执行"
         }
         _ => "请人工检查 worker 状态后裁决（重派 / 换节点 / 调整模型）。",
     }
@@ -766,12 +798,27 @@ pub(crate) fn park_with_handoff(
         },
     );
     let chain = nemesis_board::handoff::verdict_chain_from(&deps.store, issue_id);
-    match nemesis_board::handoff::write_handoff(
+    // 意图指纹随档案落盘（挑战回路批 6 C 线数据源）：重派前的停车现场
+    // 记住「当时的需求」，人工通道据此做「需求已变化」双向警告；取指纹
+    // 失败不阻断停车（档案缺 intent_hash = 旧形态诚实降级）。
+    let intent_hash = match deps.store.get_issue(issue_id) {
+        Ok(issue) => Some(nemesis_board::intent_fingerprint_in_store(
+            &deps.store,
+            &issue,
+            None,
+        )),
+        Err(e) => {
+            warn!("[BoardReview] {issue_number} 停车意图指纹取值失败（档案不带哈希）：{e}");
+            None
+        }
+    };
+    match nemesis_board::handoff::write_handoff_with_intent(
         &deps.workspace,
         issue_number,
         issue_id,
         &spec,
         chain,
+        intent_hash.as_deref(),
     ) {
         Ok(path) => format!(
             "\n\n📋 停车现场已存档：{}（人工续做：对本节点说「继续 {issue_number}」；\

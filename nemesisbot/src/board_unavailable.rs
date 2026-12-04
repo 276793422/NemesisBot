@@ -210,6 +210,7 @@ fn resume_plan_chain(deps: &UnavailableProbeDeps, issue_id: i64) -> bool {
         issue,
         Some(deps.home.clone()),
         deps.hub.clone(),
+        Some(deps.review.estop.clone()),
     )
 }
 

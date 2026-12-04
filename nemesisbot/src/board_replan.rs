@@ -504,6 +504,182 @@ pub(crate) async fn draft_replan_proposal(
     Ok(true)
 }
 
+/// 零停车受限自动重规划动作过滤（纯函数，PLAN §三 4 铁律）：只保留对
+/// **未开工子单（Backlog/Todo）**的 cancel/modify 以及 add 新增动作；
+/// `Done`/`InProgress`/`InReview`/`Blocked`/`Cancelled` 一律不动（剔除），
+/// 确保自动重规划不破坏已完成工作、不打断在途执行。
+pub(crate) fn filter_safe_replan_actions(
+    children: &[nemesis_board::Issue],
+    output: &nemesis_board::replan::ReplanOutput,
+) -> nemesis_board::replan::ReplanOutput {
+    let safe_actions = output
+        .actions
+        .iter()
+        .filter(|a| match a.op {
+            Some(nemesis_board::replan::ReplanOp::Add) => true,
+            Some(
+                nemesis_board::replan::ReplanOp::Cancel | nemesis_board::replan::ReplanOp::Modify,
+            ) => children
+                .iter()
+                .find(|c| c.number == a.number.trim())
+                .is_some_and(|c| {
+                    matches!(
+                        c.status,
+                        nemesis_board::IssueStatus::Backlog | nemesis_board::IssueStatus::Todo
+                    )
+                }),
+            None => false,
+        })
+        .cloned()
+        .collect();
+    nemesis_board::replan::ReplanOutput {
+        analysis: output.analysis.clone(),
+        actions: safe_actions,
+    }
+}
+
+/// 零停车升级行动链 `AutoReplan` 入口（批4）：前置就绪即 fire-and-forget
+/// 起草并在受限安全集（仅未开工子单 + 新增）下自动应用，不受 assisted
+/// 仅提案等待卡死；前置未就绪（estop / replan 关 / 无评审引擎 / 无 runtime）
+/// 返回 `false`，由调用方按动作阶梯切下一动作。
+pub(crate) fn spawn_safe_auto_replan(
+    deps: BoardReviewDeps,
+    trigger_issue_id: i64,
+    trigger_source: &'static str,
+) -> bool {
+    if deps.estop.is_engaged() {
+        return false;
+    }
+    let flags = match crate::board_review::load_board_flags(&deps.home) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    if !flags.replan.enabled {
+        return false;
+    }
+    if deps.moderator_loop.read().is_none() {
+        return false;
+    }
+    if tokio::runtime::Handle::try_current().is_err() {
+        return false;
+    }
+    let store = deps.store.clone();
+    let node_id = deps.identity.node_id().to_string();
+    crate::board_review::spawn_watched(
+        store,
+        node_id,
+        Some(trigger_issue_id),
+        "零停车受限重规划",
+        async move {
+            match draft_safe_auto_replan(&deps, trigger_issue_id, trigger_source).await {
+                Ok(_) => {}
+                Err(e) => warn!(
+                    "[BoardReplan] issue {trigger_issue_id} 零停车自动重规划失败（{trigger_source}）：{e}"
+                ),
+            }
+        },
+    );
+    true
+}
+
+/// 零停车受限重规划执行体（bypass assisted pending 阻塞、保 in-flight 去重、
+/// 过滤受限安全动作子集后走 `autonomous_execute` 单一执行真相源）。
+async fn draft_safe_auto_replan(
+    deps: &BoardReviewDeps,
+    trigger_issue_id: i64,
+    trigger_source: &str,
+) -> Result<bool, String> {
+    if deps.estop.is_engaged() {
+        return Ok(false);
+    }
+    let flags = crate::board_review::load_board_flags(&deps.home)?;
+    if !flags.replan.enabled {
+        return Ok(false);
+    }
+    let Some(agent_loop) = deps.moderator_loop.read().clone() else {
+        return Ok(false);
+    };
+    let store = &deps.store;
+    let trigger = store.get_issue(trigger_issue_id)?;
+    let root = match trigger.parent_issue_id {
+        Some(pid) => store.get_issue(pid)?,
+        None => trigger.clone(),
+    };
+    let _inflight = match claim_replan_inflight(root.id) {
+        Some(g) => g,
+        None => {
+            info!(
+                "[BoardReplan] {} 零停车重规划已在飞（去重），跳过",
+                root.number
+            );
+            return Ok(false);
+        }
+    };
+    let version = proposal_state(store, root.id)?.version;
+    let children = store.list_children(root.id)?;
+    let trigger_note = format!(
+        "{trigger_source}（触发单 {}，受限自动重规划）",
+        trigger.number
+    );
+    let mut prompt = build_replan_user_prompt(&root, &children, store, &trigger_note);
+    let raw_output = run_replan_llm(
+        &agent_loop,
+        &mut prompt,
+        crate::board_review::board_project_log_key(root.project_id).as_deref(),
+    )
+    .await?;
+    let safe_output = filter_safe_replan_actions(&children, &raw_output);
+    let proposal_comment = nemesis_board::replan::render_proposal_comment(
+        version,
+        &safe_output.analysis,
+        &safe_output.actions,
+        &trigger_note,
+    );
+    store.add_comment(nemesis_board::NewComment {
+        issue_id: root.id,
+        author: replan_actor(),
+        content: format!(
+            "{proposal_comment}\n（零停车受限自动重规划：已自动过滤终态与在途子单，仅对未开工子单与新增项应用）"
+        ),
+        parent_id: None,
+        ctype: nemesis_board::CommentType::System,
+    })?;
+    crate::board_review::record_auto_decide(
+        deps,
+        root.id,
+        "replan_auto_safe",
+        trigger_source,
+        serde_json::json!({
+            "version": version,
+            "raw_actions": raw_output.actions.len(),
+            "safe_actions": safe_output.actions.len(),
+            "trigger_issue": trigger.number,
+        }),
+    );
+    if safe_output.actions.is_empty() {
+        info!(
+            "[BoardReplan] {} 零停车受限重规划 v{version} 过滤后无安全可执行动作（raw={}）",
+            root.number,
+            raw_output.actions.len()
+        );
+        return Ok(true);
+    }
+    // 经 filter_safe_replan_actions 后 cancel 目标仅限 Backlog/Todo（未开工），
+    // 允许策略闸放行未开工取消（done 与在途已由纯函数提前剔除）。
+    let mut safe_cfg = flags.replan.clone();
+    safe_cfg.allow_cancel_active = true;
+    autonomous_execute(
+        deps,
+        &root,
+        &children,
+        &safe_output,
+        version,
+        trigger_source,
+        &safe_cfg,
+    )?;
+    Ok(true)
+}
+
 /// autonomous 策略闸 + 执行主体（闸拒绝 = 🛑 审计评论 + REPLAN_BLOCKED
 /// 站内通知 + 审计漏斗，不部分执行——宁可停不可闯；全过 = cancel →
 /// modify → add 三段执行，单动作失败 warn 继续、差异评论诚实记账）。

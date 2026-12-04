@@ -66,3 +66,53 @@ fn timeout_secs_by_kind() {
     // 未知 kind 回落 spec 窗（值域在类型层保证，此处是纵深防御）。
     assert_eq!(cfg.timeout_secs_for(""), 43_200);
 }
+
+// ---- 无人值守自动放行闸（BUG 2026-12-03）----
+
+#[test]
+fn unattended_auto_approve_default_true_and_missing_key_defaults() {
+    // 默认 true（无人值守默认态 axiom：装好即全自动）。
+    assert!(BoardAttendanceConfig::default().unattended_auto_approve);
+    // serde 缺键 = 默认（老配置零迁移）。
+    let cfg: BoardAttendanceConfig = serde_json::from_str("{}").unwrap();
+    assert!(cfg.unattended_auto_approve);
+    // 显式 false 落盘 roundtrip 保留。
+    let cfg: BoardAttendanceConfig =
+        serde_json::from_str(r#"{"unattended_auto_approve":false}"#).unwrap();
+    assert!(!cfg.unattended_auto_approve);
+    let back: BoardAttendanceConfig =
+        serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+    assert!(!back.unattended_auto_approve);
+}
+
+#[test]
+fn resolve_unattended_pure_issue_overrides_project_overrides_global() {
+    let cfg = BoardAttendanceConfig::default(); // mode 默认 unattended
+    // 单据显式旗标最高（true/false 都直接采纳）。
+    assert_eq!(cfg.resolve_unattended_pure(Some(true), None), Ok(true));
+    assert_eq!(cfg.resolve_unattended_pure(Some(false), None), Ok(false));
+    assert_eq!(
+        cfg.resolve_unattended_pure(Some(false), Some(true)),
+        Ok(false),
+        "单据旗标压项目旗标"
+    );
+    // 项目旗标次之。
+    assert_eq!(cfg.resolve_unattended_pure(None, Some(true)), Ok(true));
+    assert_eq!(cfg.resolve_unattended_pure(None, Some(false)), Ok(false));
+    // 双缺 = 全局 mode 裁决（默认态 = unattended = true）。
+    assert_eq!(cfg.resolve_unattended_pure(None, None), Ok(true));
+    // 全局 checkpoint 模式 = 非无人值守。
+    let checkpoint = BoardAttendanceConfig {
+        mode: "checkpoint".into(),
+        ..BoardAttendanceConfig::default()
+    };
+    assert_eq!(checkpoint.resolve_unattended_pure(None, None), Ok(false));
+    // mode 非法 = Err 透传（调用方裁决——宁多弹卡不静默放行）。
+    let bad = BoardAttendanceConfig {
+        mode: "strict".into(),
+        ..BoardAttendanceConfig::default()
+    };
+    assert!(bad.resolve_unattended_pure(None, None).is_err());
+    // 非法 mode 但单据/项目显式旗标在场 = 旗标仍然说话（不被全局脏值劫持）。
+    assert_eq!(bad.resolve_unattended_pure(Some(true), None), Ok(true));
+}

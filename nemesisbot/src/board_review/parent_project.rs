@@ -367,6 +367,8 @@ pub(super) async fn review_parent_issue(
             evidence_request: None,
             unknowns: Vec::new(),
             gap_closure: Vec::new(),
+            intent_anchor_coarse: None,
+            anchor_question: None,
         }
     } else {
         if !anchor_results.is_empty() {
@@ -381,10 +383,25 @@ pub(super) async fn review_parent_issue(
             warn!("[BoardReview] 父单 {parent_id} 主 agent 未就绪，跳过收口验收（人工兜底）");
             return Ok(false);
         };
-        // 父单收口预算块（恒纯文本单轮——见下方工具模式注释）。
-        prompt.push_str(&render_review_budget_block(ReviewToolMode::NoTools));
-        // 父单收口恒纯文本（执行型验收只适用子单——父单工件分散在
-        // 多个子单的 worker 会话，master 就地读文件无从对应）。
+        // 父单收口预算块（2026-12-04 NB-50 定性·A 修复：随工具模式分流——
+        // 原硬编码 NoTools 的理由「父单工件分散在多个子单的 worker 会话，
+        // master 就地读文件无从对应」在双档混源后不成立：本地档工件就在
+        // 主工作区/项目目录（评审根=项目目录，read_file 直接可达），集群档
+        // 工件已合并进项目目录（board_evidence_read 档案围栏可达）。NB-50
+        // 终局 UNSURE×2 实证：NoTools 评审员面对 60K 节选预算未覆盖
+        // src/engine.rs/lib.rs/Cargo.toml 时只能诚实报「材料未展示」转人工
+        // ——有工具即可自取到能下结论为止（UNSURE 纪律「严禁猜 PASS」照常
+        // 兜底，取证工具只是消灭「结构性无法核对」）。模式解析与子单同源
+        // 单点（pick_review_tool_mode）：最新派发 worker 本地/本地接收词 →
+        // ReadOnly 全只读白名单；远端 → EvidenceOnly 档案围栏；无派发史 →
+        // NoTools 历史形态字节等价。
+        let parent_dispatches = store.list_dispatches(parent_id)?;
+        let tool_mode = pick_review_tool_mode(
+            parent_dispatches.last().map(|d| d.worker_id.as_str()),
+            deps.identity.node_id(),
+            eff_review.max_turns,
+        );
+        prompt.push_str(&render_review_budget_block(tool_mode));
         // /：父单职能分镜（父单通常无职能 = None）+ 预取禁令节（镜 1
         // 多检查员时消费）。
         let review_lens = nemesis_prompts::board::review_lens_for_profession(
@@ -398,7 +415,7 @@ pub(super) async fn review_parent_issue(
         match run_review_panel(
             &agent_loop,
             &prompt,
-            ReviewToolMode::NoTools,
+            tool_mode,
             eff_review.checkers,
             nemesis_prompts::board::parse_review_tier(&cfg.review.tier),
             review_lens,
@@ -408,6 +425,11 @@ pub(super) async fn review_parent_issue(
             // 看板项目会话化（2026-12-01 批次 2）：父单收口评审报文随
             // 项目会话 home（物化兜底后落 home/llm/）。
             super::board_project_log_key(parent.project_id).as_deref(),
+            // 无人值守评审取证守卫（BUG 2026-12-03 与子单同源接线）：放开
+            // 取证工具后评审可能出审批卡面——无人值守判定成立 ∩ 自动放行开
+            // → 确定性会话键 + 守卫武装（Drop=任务窗摘除）；NoTools/非无
+            // 人值守 = None 历史行为字节等价。
+            review_unattended_override(store, &parent, &cfg.attendance).as_deref(),
         )
         .await
         {
@@ -695,6 +717,13 @@ pub(super) async fn review_parent_issue(
                 "parent_escalate_human",
                 verdict.as_str(),
                 serde_json::json!({ "reasons": render_reasons(&output.reasons) }),
+            );
+            super::remediation::emit_remediation_alert(
+                deps,
+                &parent,
+                super::remediation::GapClass::Authority,
+                super::remediation::RemediationAction::NotifyOnly,
+                &render_reasons(&output.reasons),
             );
             info!(
                 "[BoardReview] 父单 {parent_id} 收口验收 verdict={} → 转人工（保持 in_review）",
@@ -1221,6 +1250,8 @@ pub(super) async fn review_project_completion(
             evidence_request: None,
             unknowns: Vec::new(),
             gap_closure: Vec::new(),
+            intent_anchor_coarse: None,
+            anchor_question: None,
         }
     } else {
         if !anchor_results.is_empty() {
@@ -1256,6 +1287,8 @@ pub(super) async fn review_project_completion(
             // 看板项目会话化（2026-12-01 批次 2）：项目收口评审报文随
             // 项目会话 home（物化兜底后落 home/llm/）。
             super::board_project_log_key(Some(project_id)).as_deref(),
+            // NoTools 无工具调用 = 无审批卡面，无需无人值守守卫/键覆盖。
+            None,
         )
         .await
         {
@@ -1516,6 +1549,51 @@ pub(super) fn apply_project_review_outcome(
                     project.id
                 );
             }
+            // 零停车升级行动链（批5）：unlimited_mode 下项目收口 FAIL 带具体差距 →
+            // 自动建顶层收口补救单承接，落定后由 on_issue_settled 自动重触项目复评。
+            let live_cfg = nemesis_web::handlers::board::live_board_config().unwrap_or_default();
+            if let Some(order_num) =
+                super::remediation::try_project_remediation(deps, &live_cfg, project, output)?
+            {
+                let note = format!(
+                    "🔁 项目「{}」收口验收未通过（FAIL），已按零停车行动链自动创建收口补救单 **{order_num}** 承接；补救单落定后系统自动重跑项目收口验收。\n\n差距：\n{}",
+                    project.name,
+                    nemesis_board::render_gap_with_criteria(output)
+                );
+                for p in parents {
+                    let _ = store.add_comment(NewComment {
+                        issue_id: p.id,
+                        author: reviewer.clone(),
+                        content: note.clone(),
+                        parent_id: None,
+                        ctype: CommentType::Comment,
+                    });
+                    record_auto_decide(
+                        deps,
+                        p.id,
+                        "project_auto_remediate",
+                        verdict.as_str(),
+                        serde_json::json!({
+                            "project_id": project.id,
+                            "remediation_order": order_num,
+                            "reasons": render_reasons(&output.reasons),
+                        }),
+                    );
+                }
+                if let Some(first_parent) = parents.first() {
+                    super::remediation::emit_remediation_alert(
+                        deps,
+                        first_parent,
+                        super::remediation::GapClass::Implementation,
+                        super::remediation::RemediationAction::SpawnImplementation,
+                        &format!(
+                            "项目「{}」收口 FAIL → 自动创建补救单 {order_num}",
+                            project.name
+                        ),
+                    );
+                }
+                return Ok(());
+            }
             let mut comment = format!(
                 "🏛 项目「{name}」收口验收未定案（{ver}），请人工裁决。\n",
                 name = project.name,
@@ -1592,6 +1670,20 @@ pub(super) fn apply_project_review_outcome(
                     }),
                 );
             }
+            if let Some(first_parent) = parents.first() {
+                super::remediation::emit_remediation_alert(
+                    deps,
+                    first_parent,
+                    super::remediation::GapClass::Authority,
+                    super::remediation::RemediationAction::NotifyOnly,
+                    &format!(
+                        "项目「{}」收口验收 {}：{}",
+                        project.name,
+                        verdict.as_str(),
+                        render_reasons(&output.reasons)
+                    ),
+                );
+            }
         }
     }
     Ok(())
@@ -1644,6 +1736,28 @@ pub(super) fn auto_accept_and_settle(
         }) {
             warn!("[BoardReview] issue {issue_id} unknown 销账显形评论写入失败：{e}");
         }
+    }
+    // 批3/批4 补救子单（remediation_impl / remediation_env）落定闭环：
+    // 先把本地工作树改动落定 commit，再自动唤醒挂起源单（Blocked → Todo →
+    // dispatch），跳过常规 on_issue_settled 避免源单被误当作普通父单同步。
+    if let Ok(settled) = store.get_issue(issue_id)
+        && super::remediation::is_remediation_subissue(&settled)
+    {
+        let last_task = store
+            .list_dispatches(issue_id)
+            .ok()
+            .and_then(|ds| ds.last().map(|d| d.task_id.clone()));
+        super::settle_local_delivery_worktree(deps, &settled, last_task.as_deref());
+        super::remediation::resume_source_after_remediation(
+            deps,
+            &settled,
+            deps.identity.node_id(),
+        )?;
+        info!(
+            "[BoardReview] 补救子单 {} PASS → done + 已唤醒源单",
+            settled.number
+        );
+        return Ok(());
     }
     nemesis_web::handlers::board::on_issue_settled(store, Some(&deps.cluster), issue_id, &reviewer);
     info!("[BoardReview] issue {issue_id} PASS → done（auto_accept）+ settle 联动");
@@ -2011,7 +2125,9 @@ pub(crate) fn spawn_project_summary(deps: BoardReviewDeps, project_id: i64) {
 }
 
 /// 任务档案自动导出（goal）：项目收口后把全项目任务记录整合
-/// 成自包含目录（`<workspace>/logs/dossiers/`）。与 spawn_project_summary
+/// 成自包含目录（`dossier::export_project_dossier` 返回的 outcome.root
+/// 落点——项目会话 home/dossiers/ 优先，主 workspace logs/dossiers/ 兜底；
+/// 日志必须记 outcome.root 实际路径，不猜固定目录）。与 spawn_project_summary
 /// 同源双路径触发（自动 PASS / 人工 project.update → completed 两处调用
 /// 点）。纯本机整合（board.db + 项目档案 + 收件箱 + 账本），LLM 零参与
 /// ——不受 estop/tier 闸（档案是保留证据，不是 agent 活动）；
@@ -2031,14 +2147,17 @@ pub(crate) fn spawn_project_dossier(deps: BoardReviewDeps, project_id: i64) {
         if !flags.dossier.auto_on_complete {
             return;
         }
-        if let Err(e) = export_project_dossier(&deps, project_id) {
-            warn!("[BoardReview] 项目 {project_id} 档案自动导出失败（不阻塞收口）: {e}");
-            dossier_fail_note(&deps, project_id, &e);
-        } else {
-            info!(
-                "[BoardReview] 项目 {project_id} 任务档案已自动导出到 {}/logs/dossiers/",
-                deps.workspace.display()
-            );
+        match export_project_dossier(&deps, project_id) {
+            Err(e) => {
+                warn!("[BoardReview] 项目 {project_id} 档案自动导出失败（不阻塞收口）: {e}");
+                dossier_fail_note(&deps, project_id, &e);
+            }
+            Ok(outcome) => {
+                info!(
+                    "[BoardReview] 项目 {project_id} 任务档案已自动导出到 {}",
+                    outcome.root.display()
+                );
+            }
         }
     });
 }

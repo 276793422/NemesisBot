@@ -873,6 +873,8 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
     plan: { auto_confirm: false, model: null },
     review: { max_turns: 1, max_unsure_streak: 2, selfcheck: false, auto_close_project: false },
     budget: { max_subissues_per_parent: 20, max_total_redispatch: 0, wall_clock_budget_secs: 0 },
+    relay: { enabled: false, self_relay_max: 2 },
+    challenge: { enabled: true, max_amendment_rounds: 2, max_chains_per_project: 5 },
     discussion: {
       retention_days: 30,
       max_agent_turns_per_thread: 12,
@@ -913,25 +915,28 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
     // 独立 select；2026-09-29 任务档案：新增 dossier.auto_on_complete；
     // 2026-12-01 接力确认：新增 relay.enabled；
     // 2026-12-02 锚点执行总闸进配置页（exec_anchors_enabled）+
-    // 专家自动阶梯（expert_auto，拆解后派发匹配位）。
+    // 专家自动阶梯（expert_auto，拆解后派发匹配位）；
+    // 2026-12-03 挑战回路（challenge.enabled，无限模式之前）。
     const checked = w.findAll('input[type="checkbox"]')
-    expect(checked.length).toBe(12)
+    expect(checked.length).toBe(13)
     // fullFlags：auto_review=true 开，其余关（toggles 顺序：[0]=plan.auto_confirm、
     // [1]=expert_auto、[2]=auto_review、[3]=auto_accept、[4]=auto_close_parent、
     // [5]=review.selfcheck、[6]=review.exec_anchors_enabled、[7]=review.auto_close_project、
-    // [8]=conflict_auto_resolve、[9]=relay.enabled、[10]=unlimited_mode、
-    // [11]=dossier.auto_on_complete）。
+    // [8]=conflict_auto_resolve、[9]=relay.enabled、[10]=challenge.enabled、
+    // [11]=unlimited_mode、[12]=dossier.auto_on_complete）。
     expect((checked[0].element as HTMLInputElement).checked).toBe(false)
     expect((checked[2].element as HTMLInputElement).checked).toBe(true)
     expect((checked[8].element as HTMLInputElement).checked).toBe(false)
     expect((checked[9].element as HTMLInputElement).checked).toBe(false)
-    expect((checked[10].element as HTMLInputElement).checked).toBe(false)
+    expect((checked[11].element as HTMLInputElement).checked).toBe(false)
     // dossier 缺省 = 开（config 未下发该键时前端默认 true，与服务端默认一致）。
-    expect((checked[11].element as HTMLInputElement).checked).toBe(true)
+    expect((checked[12].element as HTMLInputElement).checked).toBe(true)
     // expert_auto 缺省 = 开（`!== false` 归一，与服务端 BoardFlagConfig::default 同源）。
     expect((checked[1].element as HTMLInputElement).checked).toBe(true)
     // exec_anchors_enabled 缺省 = 开（同源 `!== false` 归一）。
     expect((checked[6].element as HTMLInputElement).checked).toBe(true)
+    // challenge.enabled 缺省 = 开（同源 `!== false` 归一）。
+    expect((checked[10].element as HTMLInputElement).checked).toBe(true)
   })
 
   it('兜底档位下拉：默认 off、切档保存字符串、off 隐藏钉住输入框', async () => {
@@ -1056,13 +1061,14 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
 
   it('自治模式开着时关 unlimited → 前端拦截不发 config.set', async () => {
     const w = await mountPanel({ unlimited_mode: true, autonomy: 'autonomous' })
-    // toggles 顺序：[10]=unlimited_mode（[9]=relay.enabled；[1]=expert_auto 2026-12-02 插入）。
-    await w.findAll('input[type="checkbox"]')[10].setValue(false)
+    // toggles 顺序：[11]=unlimited_mode（[9]=relay.enabled、[10]=challenge.enabled
+    // 2026-12-03 插入；[1]=expert_auto 2026-12-02 插入）。
+    await w.findAll('input[type="checkbox"]')[11].setValue(false)
     await flushPromises()
     expect(useToast().toasts.some((t) => t.type === 'warn')).toBe(true)
     expect(requestMock.mock.calls.some((c) => c[1] === 'config.set')).toBe(false)
     // 回读后开关回滚为 true（服务端真实值）。
-    expect((w.findAll('input[type="checkbox"]')[10].element as HTMLInputElement).checked).toBe(true)
+    expect((w.findAll('input[type="checkbox"]')[11].element as HTMLInputElement).checked).toBe(true)
   })
 
   it('数字参数修改 → config.set 提交数值', async () => {

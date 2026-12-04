@@ -438,15 +438,25 @@ pub fn recover_interrupted_plans_core(
             }
         };
         for issue in issues {
-            // 拆解中形态 = 最新系统评论是「已开始自动拆解」（完成/失败/超时
-            // 评论都在其后顶掉它；用户手动评论是普通类型不影响系统序列）。
+            // 拆解中形态 = 最新系统评论命中「链仍在跑」评论前缀族（完成/
+            // 失败/超时/停车 ❌ 评论都在其后顶掉它——latest-wins 语义使
+            // 恢复自愈；用户手动评论是普通类型不影响系统序列）。前缀族 =
+            // 已开始（首发）+ 超时重拆/重启恢复/失败重试/端点恢复续拆
+            // （自动重试/恢复链中途形态，退避与重试链重启后同样要接续）。
+            const RECOVER_PREFIXES: [&str; 5] = [
+                "🧩 已开始自动拆解",
+                "⏰ 拆解超时",
+                "🔄 检测到上次拆解因重启中断",
+                "🔄 planner 拆解失败",
+                "🔄 LLM 端点已恢复",
+            ];
             let interrupted = store
                 .list_comments(issue.id)
                 .map(|cs| {
                     cs.iter()
                         .rev()
                         .find(|c| c.ctype == nemesis_board::CommentType::System)
-                        .is_some_and(|c| c.content.starts_with("🧩 已开始自动拆解"))
+                        .is_some_and(|c| RECOVER_PREFIXES.iter().any(|p| c.content.starts_with(p)))
                 })
                 .unwrap_or(false);
             if !interrupted {
@@ -642,6 +652,31 @@ pub fn confirm_plan_core(
                 "[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）",
                 created.id
             );
+        }
+        // A 线可实现性机械粗筛（冻结 × 能力反模式确定性网）：单条子单
+        // description/AC 同时命中冻结类词 × 能力开放类词 = 落系统评论提示
+        // + WARN。提示不是闸（不拦截派发、不回灌 LLM、不消耗重试轮），
+        // 误报由 planner 自纠/人工忽略零成本吸收；词表与判定单点在
+        // nemesis_board::planner::feasibility_cross_scan（不外溢配置）。
+        let scan_text = format!("{}\n{}", sub.description, sub.acceptance_criteria);
+        let (frozen, capability) = nemesis_board::planner::feasibility_cross_scan(&scan_text);
+        if !frozen.is_empty() && !capability.is_empty() {
+            tracing::warn!(
+                "[Board] 可实现性粗筛交叉命中 issue={} frozen={frozen:?} capability={capability:?}",
+                created.id
+            );
+            if let Err(ce) = store.add_comment(nemesis_board::models::NewComment {
+                issue_id: created.id,
+                author: nemesis_board::Actor::system("board"),
+                content: nemesis_board::planner::feasibility_hint_comment(&frozen, &capability),
+                parent_id: None,
+                ctype: nemesis_board::CommentType::System,
+            }) {
+                tracing::warn!(
+                    "[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）",
+                    created.id
+                );
+            }
         }
         id_by_idx.push(created.id);
     }

@@ -523,6 +523,8 @@ fn out_with_criteria(gap: &str, criteria: Vec<CriterionVerdict>) -> ReviewOutput
         criteria,
         unknowns: vec![],
         gap_closure: vec![],
+        intent_anchor_coarse: None,
+        anchor_question: None,
     }
 }
 
@@ -612,6 +614,8 @@ fn out_with_closure(
         criteria,
         unknowns: vec![],
         gap_closure,
+        intent_anchor_coarse: None,
+        anchor_question: None,
     }
 }
 
@@ -948,4 +952,80 @@ fn gap_closure_retry_prompt_carries_ledger_and_instruction_last() {
     assert!(p.contains("- G2: 接口无分页"));
     // 产出要求段之后是收尾指令（不能把清单甩在指令后面）。
     assert!(p.ends_with("请修正后重新输出：只输出符合格式的 JSON 对象，不要任何其他文字或解释。"));
+}
+
+// ---------- 意图锚过粗申报（挑战回路批 6 AC-5）----------
+
+#[test]
+fn parse_anchor_coarse_fields_back_compat() {
+    // 旧输出格式（无两字段）= 宽容降级 None，解析不失败。
+    let out = parse_review(r#"{"verdict":"PASS","reasons":[],"gap":""}"#).unwrap();
+    assert_eq!(out.intent_anchor_coarse, None);
+    assert_eq!(out.anchor_question, None);
+    // 字段**缺席**才宽容；类型错误（字符串填布尔槽）= 解析失败进回灌
+    // 重试通道（与其他 typed 字段同一纪律，不静默纠偏）。
+    let err =
+        parse_review(r#"{"verdict":"PASS","reasons":[],"gap":"","intent_anchor_coarse":"yes"}"#);
+    assert!(err.is_err(), "类型错误必须走解析重试，不静默降级");
+}
+
+#[test]
+fn parse_anchor_coarse_declared_roundtrip() {
+    let raw = r#"{
+        "verdict": "PASS",
+        "reasons": ["三检查全过"],
+        "gap": "",
+        "intent_anchor_coarse": true,
+        "anchor_question": "锚 A（file:docs/prd.md）与锚 B（放宽为目录级）是否等价？"
+    }"#;
+    let out = parse_review(raw).unwrap();
+    assert_eq!(out.intent_anchor_coarse, Some(true));
+    assert_eq!(
+        out.anchor_question.as_deref(),
+        Some("锚 A（file:docs/prd.md）与锚 B（放宽为目录级）是否等价？")
+    );
+}
+
+#[test]
+fn anchor_question_text_false_flag_is_none() {
+    let mut out = parse_review(r#"{"verdict":"PASS","reasons":[],"gap":""}"#).unwrap();
+    assert_eq!(intent_anchor_question_text(&out), None);
+    // 申报了但非 true（false）同样不触发问询。
+    out.intent_anchor_coarse = Some(false);
+    out.anchor_question = Some("随便写的问题".into());
+    assert_eq!(intent_anchor_question_text(&out), None);
+}
+
+#[test]
+fn anchor_question_text_fallback_when_question_missing_or_blank() {
+    let out =
+        parse_review(r#"{"verdict":"PASS","reasons":[],"gap":"","intent_anchor_coarse":true}"#)
+            .unwrap();
+    let q = intent_anchor_question_text(&out).expect("兜底文案必须兜住");
+    assert!(
+        q.contains("意图锚粗到无法客观判定"),
+        "兜底文案自含语义：{q}"
+    );
+    // 空白问题同样走兜底（trim 后空）。
+    let out = parse_review(
+        r#"{"verdict":"PASS","reasons":[],"gap":"","intent_anchor_coarse":true,"anchor_question":"   "}"#,
+    )
+    .unwrap();
+    assert!(
+        intent_anchor_question_text(&out)
+            .expect("空白问题走兜底")
+            .contains("意图锚粗到无法客观判定")
+    );
+}
+
+#[test]
+fn anchor_question_text_custom_trimmed() {
+    let out = parse_review(
+        r#"{"verdict":"PASS","reasons":[],"gap":"","intent_anchor_coarse":true,"anchor_question":"  自定义问询正文  "}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        intent_anchor_question_text(&out).as_deref(),
+        Some("自定义问询正文")
+    );
 }

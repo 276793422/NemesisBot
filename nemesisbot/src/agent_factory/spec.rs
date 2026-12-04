@@ -868,11 +868,19 @@ pub fn build_agent_loop_from_spec(
     // 事件传导首批不做（集群档维持既有节奏，后续接同一内核严禁两套）。
     #[cfg(all(feature = "board", feature = "cluster"))]
     if let Some(ref board_store) = shared.board_store {
+        // 落痕开关从 board.discussion.wait_trace_comment 透传（缺省 on——
+        // 等待证据由基础设施落痕，boardwait 落痕计划 2026-12-03）。
+        let board_wait_trace = cfg
+            .board
+            .as_ref()
+            .map(|b| b.discussion.wait_trace_comment)
+            .unwrap_or(true);
         agent_loop.register_tool(
             crate::board_wait_tool::TOOL_NAME.to_string(),
-            Box::new(crate::board_wait_tool::BoardWaitTool::new(
+            Box::new(crate::board_wait_tool::BoardWaitTool::new_with_trace(
                 board_store.clone(),
                 format!("worker:{}", spec.display_name),
+                board_wait_trace,
             )),
         );
         info!(

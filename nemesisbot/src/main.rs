@@ -325,6 +325,13 @@ mod session_stats;
 /// nb_taiwei。库缺席（开源构建）= 本模块不编译，taiwei 子命令不存在。
 #[cfg(nb_taiwei)]
 mod taiwei_bridge;
+/// 无人值守自动放行守卫（BUG 2026-12-03 无人值守看板worker会话不自动挂审批
+/// 放行）：三处无人值守执行窗（本地派发 detached / 集群 B 端 / 主端评审
+/// 取证）给任务会话挂「会话级全部放行」内存态，任务窗 RAII 摘除。消费方
+/// 全在 cluster 面（local_dispatch / cluster_agent / board_review），
+/// 类型面随 nemesis-security——双门同闭。
+#[cfg(all(feature = "cluster", feature = "security"))]
+mod unattended_approval;
 /// vault（计划）：进程级 `vault:<alias>` 解析器注入。
 /// 门控随 nemesis-security（security feature off 时 `vault:` 引用诚实报
 /// "解析器未安装"，明文/env/yaml 链路不受影响）。
@@ -398,6 +405,13 @@ mod mail_plugin_loader;
 /// 邮件通知钩子（B3 消费点静态槽：estop 急停通知 + board 预算熔断通知；
 /// config.mail.json notify 段白名单驱动，缺省静默）。
 mod mail_notify;
+
+/// 安全告警 mail 出口（拦截处置闭环批2）：alert hub "mail" 出口——告警
+/// 事件直写 mail 插件档案库（security 分库 .eml，与框架无关且框架无法
+/// 抹除的证据面）；handle 缺席静默跳过，热装载后自动生效。随 security
+/// feature 裁剪（出口唯一装配点在 services.rs security 闸内）。
+#[cfg(feature = "security")]
+mod gateway_alert_mail;
 
 /// `mail` agent 工具（B4：单工具三 action send/list/read——无 delete，
 /// schema 层面不存在；min_tier=normal 双闸；handle 缺席 = 不注册）。

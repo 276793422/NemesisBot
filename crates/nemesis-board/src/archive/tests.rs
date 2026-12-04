@@ -453,16 +453,43 @@ fn git_baseline_includes_existing_user_files() {
 }
 
 #[test]
+fn git_baseline_exempts_board_projects_subtree() {
+    // 豁免臂（board-uat3 计算器R2 事故）：路径任一组件为 board-projects
+    // = 系统自有子树（checkpoint 忽略表成员），嵌套仓库无害 → 正常 init。
+    // 默认分配目录 `<workspace>/board-projects/<名>` 由此获得基线——基线
+    // 缺席 = pin_local_baseline None = 交付证据闸必熔断。
+    let outer = temp_root("git-baseline-exempt");
+    let auto = outer.join("board-projects").join("p1");
+    std::fs::create_dir_all(&auto).unwrap();
+    assert!(
+        ensure_git_baseline(&auto, std::slice::from_ref(&outer)).unwrap(),
+        "默认分配形态（forbidden 根/board-projects/p）= 豁免 init"
+    );
+    assert!(auto.join(".git").exists(), "豁免 = 仓库在场");
+
+    // 真实嵌套形态：home/workspace/board-projects/p1，forbidden=[home]
+    // （workspace ⊂ home，workspace 根不是末段）——组件扫描照常豁免。
+    let deep = outer.join("workspace").join("board-projects").join("p2");
+    std::fs::create_dir_all(&deep).unwrap();
+    assert!(
+        ensure_git_baseline(&deep, std::slice::from_ref(&outer)).unwrap(),
+        "深层嵌套形态 = 组件级豁免照常命中"
+    );
+
+    let _ = std::fs::remove_dir_all(&outer);
+}
+
+#[test]
 fn git_baseline_skips_inside_forbidden_root() {
-    // 嵌套守卫：目录在 forbidden 根（主 workspace/home）内部 = 跳过 +
-    // 不建 .git（自动分配目录 <workspace>/board-projects/ 天然命中——
-    // 嵌套仓库污染 checkpoint 影子库语义，宁可捕获缺席不错误嵌套）。
+    // 嵌套守卫收窄后（board-projects 子树已豁免）：用户手选的 forbidden
+    // 根内部**非自有子树**目录 = 跳过 + 不建 .git（非自有子树的嵌套仓库
+    // 污染 checkpoint 影子库语义，宁可捕获缺席不错误嵌套）。
     let outer = temp_root("git-baseline-nested");
-    let inner = outer.join("board-projects").join("p1");
+    let inner = outer.join("plain").join("p1");
     std::fs::create_dir_all(&inner).unwrap();
 
     let created = ensure_git_baseline(&inner, std::slice::from_ref(&outer)).unwrap();
-    assert!(!created, "forbidden 根内部 = 跳过");
+    assert!(!created, "forbidden 根内部非自有子树 = 跳过");
     assert!(!inner.join(".git").exists(), "跳过 = 不产生嵌套仓库");
 
     // 外部目录不受影响（守卫只挡内部）。

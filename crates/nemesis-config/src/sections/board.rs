@@ -249,6 +249,50 @@ pub struct BoardFlagConfig {
     pub notify: BoardNotifyConfig,
     /// 接力确认（`board.relay` 段；看板接力确认机制）。
     pub relay: BoardRelayConfig,
+    /// 需求级挑战回路（`board.challenge` 段）。
+    pub challenge: BoardChallengeConfig,
+}
+
+/// 需求级挑战回路配置（`board.challenge` 段）。
+///
+/// Default（enabled=true）= 挑战面开放：worker 交付文本里的
+/// `<CHALLENGE>` 块被评审面识别并走 intake 门；enabled=false = 块视同
+/// 旧循环 marker 停车 + 不注入挑战诱导段（完全关回路）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BoardChallengeConfig {
+    /// 挑战回路总开关（默认 true；批次表钦定默认开放）。
+    pub enabled: bool,
+    /// 链内修订轮数上限（`max_amendment_rounds`，缺省 2；修订评审拒绝
+    /// 计轮，超限 = 链失败 → 挑战源单停车落人工诊断包。第 2 轮强制
+    /// 复合检查的判据也按此键推导——「第 N 轮起复合」N = 本键）。
+    pub max_amendment_rounds: u32,
+    /// 项目级挑战链计数上限（`max_chains_per_project`，缺省 5）：项目下
+    /// 全部挑战链（跨源单，含对账升级的新链）达上限 = 新挑战直接落人工
+    /// 诊断包——「修订→对账→新挑战→新修订」全局乒乓的总量兜底（外圈
+    /// 保险丝；issue 级掐单点死循环见 `max_chains_per_issue`）。
+    pub max_chains_per_project: u32,
+    /// 同一挑战源单链上限（`max_chains_per_issue`，缺省 2）：单源单累计
+    /// 终结链数（settled+failed）达上限 = 挑战入口关闭，直到 intent 指纹
+    /// 变化（单据被改过）才重开；关闭期重派走廉价确认臂（worker 一轮
+    /// 确认替代多轮全量尝试）。
+    pub max_chains_per_issue: u32,
+    /// replan 臂触发阈值（`replan_min_scope`，缺省 2）：链内矛盾涉及
+    /// 环节数（修订包影响面单据数）≥N 即提前触发 replan（不等修订预算
+    /// 耗尽）——多环节矛盾 = 计划结构错，从零重排比逐环修订更省。
+    pub replan_min_scope: u32,
+}
+
+impl Default for BoardChallengeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_amendment_rounds: 2,
+            max_chains_per_project: 5,
+            max_chains_per_issue: 2,
+            replan_min_scope: 2,
+        }
+    }
 }
 
 /// 停车推送配置（`board.notify` 段）。出站走现成 ChannelManager 派发面
@@ -341,6 +385,7 @@ impl Default for BoardFlagConfig {
             worker: BoardWorkerConfig::default(),
             notify: BoardNotifyConfig::default(),
             relay: BoardRelayConfig::default(),
+            challenge: BoardChallengeConfig::default(),
         }
     }
 }
@@ -377,6 +422,14 @@ pub struct BoardAttendanceConfig {
     /// parked_sync 超过该时长 → 定期通报（通知不自动恢复——恢复只走
     /// 显式回滚/人工 respond 路径）。
     pub blocking_cap_secs: u64,
+    /// 无人值守自动放行闸（默认 true）：无人值守判定成立（三态解析，
+    /// [`Self::resolve_unattended_pure`]）的看板会话（worker 执行会话 /
+    /// master 评审取证会话）自动挂「会话级全部放行」（session_allow_all
+    /// 内存态，任务窗 RAII 摘除——审计归因保持 `session_allow_all` 不
+    /// 变）。false = 关（旧行为：高危操作逐张审批卡，无人值守语义失效，
+    /// 卡 300s 超时自动拒）。关闸只关「自动放行」，不关无人值守本身
+    /// （触点超时收口等考勤行为不受影响）。
+    pub unattended_auto_approve: bool,
 }
 
 impl Default for BoardAttendanceConfig {
@@ -387,6 +440,7 @@ impl Default for BoardAttendanceConfig {
             prototype_timeout_secs: 14_400,
             veto_max_rounds: 2,
             blocking_cap_secs: 259_200,
+            unattended_auto_approve: true,
         }
     }
 }
@@ -407,6 +461,25 @@ impl BoardAttendanceConfig {
             "prototype" => self.prototype_timeout_secs,
             _ => self.spec_timeout_secs,
         }
+    }
+
+    /// 无人值守三态解析**纯内核**（优先级单一真相源）：任务级 `Some` >
+    /// 项目级 `Some` > 全局 mode。`None` = 未表态逐级继承。查表（store 读
+    /// issue/project 行）留给调用方——本函数只钉优先级顺序与 mode 判定，
+    /// 消费方（web touchpoints / workflow-core 派发 / 评审取证臂）逐级
+    /// 查表后进这里，顺序漂移在类型层不成立。
+    pub fn resolve_unattended_pure(
+        &self,
+        issue: Option<bool>,
+        project: Option<bool>,
+    ) -> std::result::Result<bool, String> {
+        if let Some(u) = issue {
+            return Ok(u);
+        }
+        if let Some(u) = project {
+            return Ok(u);
+        }
+        Ok(self.normalized_mode()? == AttendanceMode::Unattended)
     }
 }
 
@@ -873,9 +946,9 @@ pub struct BoardPlanConfig {
     /// 超时处置链见 `timeout_reattempt`。计时起点 = 单次链的 started_at
     ///（重拆后重置）——这是「单次拆解」阈值，不是累计。
     pub timeout_secs: u64,
-    /// 拆解重试上限（默认 3；0 = 不限）。超时重拆达到上限后停车：父单评论
-    ///「拆解连续超时」+ `board.plan_failed` 事件 + RUNNING_PLANS 摘除，
-    /// 等人工重拆——停车而非无限烧 LLM。
+    /// 拆解重试上限（默认 5；0 = 不限）。超时重拆/失败重试达到上限后停车：
+    /// 父单评论「拆解连续超时」+ `board.plan_failed` 事件 + RUNNING_PLANS
+    /// 摘除 + 待决交接转人工，等人工重拆——停车而非无限烧 LLM。
     pub max_attempts: u32,
     /// 拆解超时是否自动重拆（默认 true）。false = 超时不重拆，直接转人工
     /// 评论（现行为补强前的语义，保留开关）。
@@ -888,6 +961,19 @@ pub struct BoardPlanConfig {
     /// false = 关回旧行为。手动 cancel 的单子状态非 backlog/todo 天然排除；
     /// 恢复拆解同受 `max_attempts` 闸。
     pub restart_recover: bool,
+    /// planner **终态失败**自动重试总闸（默认 true）。此前终态失败
+    ///（LLM 端点不可用封存例外）直接停车转人工——无人值守语义下一次
+    /// 瞬时失败即断流。true 时失败臂先写「🔄 planner 拆解失败」评论 +
+    /// 指数退避（`retry_backoff_secs`）后同链重试（attempt+1），达
+    /// `max_attempts` 上限才停车转人工（与超时重拆共用上限）。false =
+    /// 关回「失败即停车」旧行为。
+    pub retry_on_error: bool,
+    /// 失败重试基础退避秒数（默认 30；0 = 失败立即重试不等）。实际等待 =
+    /// base × 2^(attempt-1)，封顶 300s（5 分钟）——attempt1 等 30s、
+    /// attempt2 等 60s、attempt3 等 120s、attempt4 等 240s、attempt5 起
+    /// 封顶 300s。退避期间 estop 触发即中断（写中断中断注记，重启恢复
+    /// 链接手）。
+    pub retry_backoff_secs: u64,
 }
 
 impl Default for BoardPlanConfig {
@@ -896,9 +982,11 @@ impl Default for BoardPlanConfig {
             model: None,
             auto_confirm: false,
             timeout_secs: 1200,
-            max_attempts: 3,
+            max_attempts: 5,
             timeout_reattempt: true,
             restart_recover: true,
+            retry_on_error: true,
+            retry_backoff_secs: 30,
         }
     }
 }
@@ -951,6 +1039,12 @@ pub struct BoardDiscussionConfig {
     /// 契约里按职能自选）。消费面 = 定稿单任务提示词渲染（master config
     /// 经 planner/派发描述传给 worker，worker 本地 config 不作数）。
     pub review_wait_secs: u32,
+    /// board_wait 等待收场落痕系统评论（boardwait 落痕计划 2026-12-03）：
+    /// 等待证据由基础设施落痕（system/board 身份单条评论携带起止墙钟、
+    /// 预算、结果）——评审员读看板线程即可独立核实，根治「无法核实
+    /// board_wait 实际执行」类 UNSURE。缺省 **on**（无人值守闭环的关键
+    /// 证据面；off = 不落痕，评审回落 worker 自述证据形态）。
+    pub wait_trace_comment: bool,
 }
 
 impl Default for BoardDiscussionConfig {
@@ -961,6 +1055,7 @@ impl Default for BoardDiscussionConfig {
             hourly_budget_per_node: 20,
             rate_limit_per_min: 12,
             review_wait_secs: 1800,
+            wait_trace_comment: true,
         }
     }
 }

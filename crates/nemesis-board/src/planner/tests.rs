@@ -937,3 +937,88 @@ fn system_prompt_declares_milestone_field() {
     assert!(p.contains("## 📐 规格"), "体验型判据（规格小节）未声明");
     assert!(p.contains("标了 milestone:true"), "自检 4 未声明");
 }
+
+/// 可实现性纪律（冻结 × 能力反模式，NB-12 形态确定性网）防误删快照：
+/// planner prompt 必须携带拆解纪律 15（反模式定义 + 对照仓库事实自查 +
+/// 前置子单出口）+ 自检 5；删段则 NB-12 形态（禁改依赖 × 依赖新能力验收）
+/// 回归纯 LLM 自觉。
+#[test]
+fn system_prompt_declares_feasibility_discipline() {
+    let p = super::super::planner_system_prompt();
+    for marker in [
+        "可实现性纪律（冻结 × 能力反模式",
+        "冻结依赖类约束",
+        "能力开放类验收",
+        "不得共存",
+        "前置子任务",
+        "没有任何子任务同时携带冻结依赖类约束与能力开放类验收",
+    ] {
+        assert!(
+            p.contains(marker),
+            "system prompt 必须含可实现性纪律标记 {marker}"
+        );
+    }
+}
+
+/// 机械粗筛：NB-12 形态命中——description 冻结约束 × AC 能力开放验收
+/// 交叉命中，两侧词都上报（提示素材完整）。
+#[test]
+fn feasibility_scan_cross_hit_nb12_shape() {
+    let text = "实现控件自动化测试支持。\n禁改 Cargo.toml 与 Cargo.lock，构建必须 --locked。\
+                验收：[CHECK] re:UIA InvokePattern 可驱动";
+    let (frozen, capability) = feasibility_cross_scan(text);
+    assert!(
+        frozen.contains(&"--locked") || frozen.contains(&"禁改"),
+        "冻结侧须命中，实际 {frozen:?}"
+    );
+    assert!(
+        capability.iter().any(|t| t.contains("UIA")),
+        "能力侧须命中 UIA，实际 {capability:?}"
+    );
+}
+
+/// 机械粗筛：单侧命中不交叉——只有冻结词或只有能力词都返回空对侧
+/// （交叉判定 = 双侧同时命中，防单词误报落评论）。
+#[test]
+fn feasibility_scan_single_side_no_cross() {
+    let (frozen, capability) = feasibility_cross_scan("禁改 src/config.rs，其余自由发挥");
+    assert!(!frozen.is_empty());
+    assert!(
+        capability.is_empty(),
+        "无能力词=不交叉，实际 {capability:?}"
+    );
+
+    let (frozen, capability) = feasibility_cross_scan("引入依赖 serde_yaml 解析配置");
+    assert!(frozen.is_empty(), "无冻结词=不交叉，实际 {frozen:?}");
+    assert!(!capability.is_empty());
+}
+
+/// 机械粗筛：干净文本双空；小写子串不命中缩写词（大小写敏感降噪）；
+/// 「事件驱动/数据驱动」不命中（驱动用多字形态控制噪音）。
+#[test]
+fn feasibility_scan_clean_and_noise() {
+    let (frozen, capability) = feasibility_cross_scan("重构登录流程，补充单元测试");
+    assert!(frozen.is_empty() && capability.is_empty(), "干净文本须双空");
+
+    let (_, capability) = feasibility_cross_scan("先 commit 再跑 command，输出打到 com 端口日志");
+    assert!(
+        capability.is_empty(),
+        "小写子串不得命中缩写词表，实际 {capability:?}"
+    );
+
+    let (frozen, capability) = feasibility_cross_scan("事件驱动的数据流改造，性能达标");
+    assert!(
+        frozen.is_empty() && capability.is_empty(),
+        "「事件驱动/数据驱动」不得命中驱动多字词，实际 frozen={frozen:?} capability={capability:?}"
+    );
+}
+
+/// 提示文案：两侧命中词都进文案（人工/后续轮次可见矛盾原词）。
+#[test]
+fn feasibility_hint_comment_carries_hit_terms() {
+    let hint = feasibility_hint_comment(&["禁改", "--locked"], &["UIA", "FFI"]);
+    assert!(hint.contains("禁改") && hint.contains("--locked"));
+    assert!(hint.contains("UIA") && hint.contains("FFI"));
+    assert!(hint.contains("前置子单"), "文案须带自查出口指引");
+    assert!(hint.contains("不拦截派发"), "文案须声明提示非闸语义");
+}

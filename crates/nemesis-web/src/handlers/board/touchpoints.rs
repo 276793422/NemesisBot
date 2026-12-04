@@ -28,7 +28,7 @@ use nemesis_board::models::{
     TouchpointStatus, notification_kind,
 };
 use nemesis_board::touchpoint::{TouchpointAuditEvent, default_action_for};
-use nemesis_config::{AttendanceMode, BoardAttendanceConfig};
+use nemesis_config::BoardAttendanceConfig;
 
 use super::*;
 
@@ -103,22 +103,19 @@ pub(crate) fn blocking_cap_ms(cfg: &BoardAttendanceConfig) -> i64 {
 
 /// 无人值守三态解析（计划 §4）：任务级 `Some` > 项目级 `Some` > 全局
 /// mode；None = 未表态逐级继承。任务级覆盖是建单时的一次性意志，项目级
-/// 是「别再问我」的就地翻转落点。
+/// 是「别再问我」的就地翻转落点。优先级顺序单一真相源 =
+/// [`BoardAttendanceConfig::resolve_unattended_pure`]（workflow-core 派发
+/// 臂同源消费）——本函数只承载 store 查表。
 pub fn resolve_unattended(
     store: &BoardStore,
     issue: &nemesis_board::models::Issue,
     cfg: &BoardAttendanceConfig,
 ) -> Result<bool, String> {
-    if let Some(u) = issue.unattended {
-        return Ok(u);
-    }
-    if let Some(pid) = issue.project_id {
-        let project = store.get_project(pid)?; // 行缺失 = Err（诚实失败）
-        if let Some(u) = project.unattended {
-            return Ok(u);
-        }
-    }
-    Ok(cfg.normalized_mode()? == AttendanceMode::Unattended)
+    let project_flag = match issue.project_id {
+        Some(pid) => store.get_project(pid)?.unattended, // 行缺失 = Err（诚实失败）
+        None => None,
+    };
+    cfg.resolve_unattended_pure(issue.unattended, project_flag)
 }
 
 fn audit_has(audit_json: &str, action: &str) -> bool {

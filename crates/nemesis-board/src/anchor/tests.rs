@@ -577,6 +577,16 @@ fn has_file_anchor_and_content_regex_predicate_matrix() {
     // 无锚点 / 空串 → false（零回归面：无锚点的单完全走旧路径）。
     assert!(!has_file_anchor("普通验收标准，无锚点行"));
     assert!(!has_file_anchor(""));
+    // exec 谓词（NB-52 修复②回归锁）：纯 exec / 混合含 exec → true；
+    // file:/re:/无锚点 → false。
+    assert!(has_exec_anchor("[CHECK] exec:cargo test"));
+    assert!(has_exec_anchor(
+        "[CHECK] file:out/plan.md exists\n[CHECK] exec:cargo test"
+    ));
+    assert!(!has_exec_anchor("[CHECK] re:交付完成"));
+    assert!(!has_exec_anchor("[CHECK] file:src/lib.rs exists"));
+    assert!(!has_exec_anchor("普通验收标准，无锚点行"));
+    assert!(!has_exec_anchor(""));
     // 非法正则的 re: 行回落语义项 → 不算锚点。
     assert!(!has_file_anchor("[CHECK] re:[非法正则"));
     // 路径不安全的 file: 行被解析期拒绝（回落语义项 + 告警）→ 不算锚点，
@@ -994,6 +1004,80 @@ fn exec_anchor_env_skips_when_tool_missing() {
             && results.1[0].contains("definitely-not-a-tool-xyz")
             && results.1[0].contains("不计失败"),
         "注记须带工具名与不计失败语义: {}",
+        results.1[0]
+    );
+}
+
+/// 环境型失败分类器（纯函数）：只认「项目清单缺失」窄特征（cargo 新旧
+/// 两形态 / npm / yarn / make）；宽泛的 no-such-file 类特征刻意不入表
+/// （会把真交付缺陷也豁免——宁漏勿滥）。
+#[test]
+fn env_mismatch_signature_classifier() {
+    assert_eq!(
+        env_mismatch_signature(&"error: could not find `Cargo.toml` in directory X".to_lowercase()),
+        Some("could not find `cargo.toml`")
+    );
+    assert_eq!(
+        env_mismatch_signature(&"error: could not find Cargo.toml in directory X".to_lowercase()),
+        Some("could not find cargo.toml")
+    );
+    assert_eq!(
+        env_mismatch_signature(&"npm error could not read package.json: enoent ...".to_lowercase()),
+        Some("could not read package.json")
+    );
+    assert_eq!(
+        env_mismatch_signature(&"error Couldn't find a package.json file in ...".to_lowercase()),
+        Some("couldn't find a package.json")
+    );
+    assert_eq!(
+        env_mismatch_signature(
+            &"make: *** No targets specified and no makefile found.  Stop.".to_lowercase()
+        ),
+        Some("no makefile found")
+    );
+    // 非「清单缺失」失败（真交付缺陷）不豁免——回落 FAIL 链。
+    assert_eq!(
+        env_mismatch_signature("assertion `left == right` failed at tests/x.rs:3"),
+        None
+    );
+    assert_eq!(
+        env_mismatch_signature("error[E0308]: mismatched types"),
+        None
+    );
+    assert_eq!(
+        env_mismatch_signature("no such file or directory: missing_test.rs"),
+        None
+    );
+}
+
+/// 环境型失败识别（NB-52 三连链修复③）：cargo 在无 Cargo.toml 的执行根
+/// 启动即败 = 执行根错位（非交付质量问题）→ EnvMismatch 同 EnvSkip 通道
+/// （不进结果组——无 FAIL 重派冤案；注记明示归因指路补挂项目）。cargo
+/// 缺席的环境 = 探针 EnvSkip 分支先行，本用例诚实跳过（环境不满足不假红）。
+#[test]
+fn exec_anchor_env_mismatch_when_manifest_missing() {
+    let ws = temp_workspace("exec-envmismatch");
+    let results = run_anchors_dual_ext(
+        &exec_anchor("cargo test"),
+        &ws,
+        None,
+        "",
+        &ExecAnchorPolicy::Enabled { timeout_secs: 60 },
+    );
+    if results.1.iter().any(|n| n.contains("环境依赖缺失")) {
+        return; // cargo 缺席 = EnvSkip 通道，非本用例形态（诚实跳过不假红）
+    }
+    assert!(
+        results.0.is_empty(),
+        "EnvMismatch 不得进结果组（无 FAIL 冤案）: {:?}",
+        results.0
+    );
+    assert_eq!(results.1.len(), 1, "须有诚实注记: {:?}", results.1);
+    assert!(
+        results.1[0].contains("环境不匹配")
+            && results.1[0].contains("非交付质量问题")
+            && results.1[0].contains("project_id"),
+        "注记须区分归因（环境错位非 worker 质量）并指路: {}",
         results.1[0]
     );
 }
