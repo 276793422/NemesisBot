@@ -13,6 +13,7 @@
 
 use super::Tool;
 use crate::context::RequestContext;
+use nemesis_path::paths::canonicalize_for_compare;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -85,7 +86,8 @@ fn boundary_inside_absolute_ok() {
         FenceOpFamily::WriteDelete,
     )
     .unwrap();
-    assert_eq!(out, target);
+    // BUG-20261204-038：restrict 返回 resolved 形态（真实拼写）。
+    assert_eq!(out, canonicalize_for_compare(&root).join("file.txt"));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -115,7 +117,13 @@ fn boundary_relative_joined_under_root() {
         FenceOpFamily::WriteDelete,
     )
     .unwrap();
-    assert_eq!(out, root.join("sub/dir/file.txt"));
+    assert_eq!(
+        out,
+        canonicalize_for_compare(&root)
+            .join("sub")
+            .join("dir")
+            .join("file.txt")
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -529,7 +537,8 @@ fn extra_root_inside_absolute_ok() {
         FenceOpFamily::WriteDelete,
     )
     .unwrap();
-    assert_eq!(out, target);
+    // BUG-20261204-038：extra_roots 臂同样返回 resolved 形态。
+    assert_eq!(out, canonicalize_for_compare(&home).join("IDENTITY.md"));
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -576,6 +585,7 @@ fn outside_both_roots_denied() {
 #[test]
 fn relative_path_still_anchors_main_root() {
     // 相对路径仍 join 主根（现状不变）：主根下的 plans/ 与第二根无关。
+    // BUG-20261204-038：restrict 返回 resolved 形态（真实拼写）。
     let root = temp_dir("x4_main");
     let home = temp_dir("x4_home");
     let out = validate_workspace_path(
@@ -584,7 +594,12 @@ fn relative_path_still_anchors_main_root() {
         FenceOpFamily::WriteDelete,
     )
     .unwrap();
-    assert_eq!(out, root.join("plans").join("todo.md"));
+    assert_eq!(
+        out,
+        canonicalize_for_compare(&root)
+            .join("plans")
+            .join("todo.md")
+    );
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&home);
 }

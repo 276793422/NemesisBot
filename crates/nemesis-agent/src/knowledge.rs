@@ -31,6 +31,7 @@ use nemesis_config::knowledge::{
     KnowledgeConfig, KnowledgePair, TIANGONG_LOAD_FULL, path_components_prefix_of,
     path_strip_prefix_ci,
 };
+use nemesis_path::paths::canonicalize_for_compare;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -300,12 +301,26 @@ pub fn redirect_instruction_path(
     // 路径（子树外本来就不该重定向）。合法形态（`..` 折叠后仍落子树内，
     // 如 `code/src/../AGENTS.md`）行为不变。
     let parent = normalize_lexical(parent.to_path_buf());
+    // BUG-20261204-038：parent 与 code_root 匹配双侧同源归一（canonicalize
+    // 真实拼写）——配置字符串 8.3/大小写异形拼写、或围栏 resolved 输出
+    // 回流后臂，任一侧拼写异构都会让组件级前缀匹配 miss。相对 parent
+    // 保持词法形态（canonicalize 会按进程 CWD 解析，重定向无工作区语境，
+    // 相对入参本来就不命中绝对 code_root，行为不变）。
+    let parent = if parent.is_absolute() {
+        canonicalize_for_compare(&parent)
+    } else {
+        parent
+    };
     for pair in &cfg.pairs {
-        let code = Path::new(&pair.code_root);
-        if !path_components_prefix_of(code, &parent) {
+        // BUG-20261204-038：围栏 restrict 下返回 resolved 形态（canonicalize
+        // 真实拼写），后臂 parent 与配置字符串拼写可能不同构（8.3 短名 /
+        // verbatim / 大小写异形）——匹配侧 code_root 统一 canonicalize_for_compare
+        // 归一，前缀比对双臂同源；配置根缺席时回落词法形态（行为同旧）。
+        let code = canonicalize_for_compare(Path::new(&pair.code_root));
+        if !path_components_prefix_of(&code, &parent) {
             continue;
         }
-        let Some(rel) = path_strip_prefix_ci(code, &parent) else {
+        let Some(rel) = path_strip_prefix_ci(&code, &parent) else {
             continue;
         };
         // 镜像路径词法归一（第五轮横扫 2026-11-27 + BUG-20261127-047）：
