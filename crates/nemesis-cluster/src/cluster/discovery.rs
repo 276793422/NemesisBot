@@ -1248,9 +1248,9 @@ impl Cluster {
             // 静默回落空表会让下方 persist 把用户整个 peers.toml 抹掉。
             let content = nemesis_utils::fsutil::read_config_string(path)
                 .map_err(|e| format!("read peers.toml: {}", e))?;
-            Ok(content
+            content
                 .parse::<toml::Value>()
-                .map_err(|e| format!("parse peers.toml: {}", e))?)
+                .map_err(|e| format!("parse peers.toml: {}", e))
         })() {
             Ok(v) => v,
             Err(e) => {
