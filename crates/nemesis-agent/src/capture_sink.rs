@@ -342,8 +342,13 @@ fn now_ts() -> String {
 }
 
 /// Sanitize a string for use as a path segment (session_key contains ':' etc.).
+/// 纯点串组件折叠为 `_`（空串保持原样——空键平面臂语义归调用方特判）：
+/// `.`/`..` 在白名单内会逐字通过，作为目录组件即逃出 capture 根——写侧
+/// 落上一层（logs/），删除级联候选=logs/ 整目录（BUG-20261204-024，
+/// 与 checkpoint 私有 sanitize 同族，BUG-20261204-010 横向扫漏网）。
 fn sanitize(s: &str) -> String {
-    s.chars()
+    let sanitized: String = s
+        .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
                 c
@@ -351,7 +356,12 @@ fn sanitize(s: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    if !sanitized.is_empty() && sanitized.chars().all(|c| c == '.') {
+        "_".to_string()
+    } else {
+        sanitized
+    }
 }
 
 /// 会话 capture 目录单一真相源（flush 落盘写侧入口，v3 批次 1 分派形态）。
