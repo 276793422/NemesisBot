@@ -9,6 +9,9 @@
 //! - Data rollup operations
 //! - Error handling and edge cases
 //! - Concurrent access
+//!
+//! SQLite 行为测试随 usage-store feature 进出（off 态 stub 无库可测）。
+#![cfg(feature = "usage-store")]
 
 use nemesis_data::{DataStore, LogFilter, RequestLog};
 use std::fs;

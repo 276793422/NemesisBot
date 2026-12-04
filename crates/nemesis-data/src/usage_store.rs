@@ -987,11 +987,9 @@ impl DataStore {
             // 贡献累加、crash 重放不可能），保留对齐只为批次边界整齐、
             // 与 2026-10-24 的回归锁语义连续。
             let mut cutoff = (chrono::Local::now().timestamp() - days * 86400) / 86400 * 86400;
-            // BUG-20261125-002：预算窗口保护——cutoff 不早于月窗起点
-            // （max 取保护；窗口起点比 retention 更旧时 retention 语义
-            // 照旧生效，不放大保留面）。
+            // BUG-20261204-050：删除条件为 created_at < cutoff，取 min 保证预算窗与保留窗同时不被删。
             if let Some(keep) = min_keep_since {
-                cutoff = cutoff.max(keep);
+                cutoff = cutoff.min(keep);
             }
             deleted_total += sweep_step(
                 &mut conn,
