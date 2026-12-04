@@ -1406,3 +1406,87 @@ fn force_headless_accepts_convention_bool_set() {
     }
     assert!(!force_headless_requested(None), "absent = not forced");
 }
+
+// ---- host_decode_png 敌意尺寸行为锁（R3960 unsafe 审计）----
+// null 守卫等已有 host_decode_png_tests 覆盖；敌意尺寸行为此前未锁。敌意
+// PNG（IHDR 声明 65536²）被 image 0.25 默认 Limits 拦截（Limits::default()
+// max_alloc=512MiB；decode() 在分配前 reserve(decoder.total_bytes())）→
+// 诚实 -2——保护在 image 库默认 limits 而非本仓代码，行为锁防 image 升级/
+// 换解码 API 时该保护静默丢失。R3960 曾立案 BUG-20261204-026（疑 16GB
+// alloc abort 跨 FFI + u32 乘法溢出），经源码链+实证双路否定撤案：解码成功
+// 要求 total_bytes ≤ 512MiB → w*h ≤ 1.79e8 << 2^30，`w*h*4` u32 永不溢出；
+// 实证=老代码下敌意 PNG 返 -2。
+#[cfg(not(target_os = "android"))]
+mod host_decode_png_hostile_dims_tests {
+    use super::*;
+
+    /// PNG CRC32（IEEE 反射 poly，table-less）。
+    fn crc32(data: &[u8]) -> u32 {
+        let mut c: u32 = 0xFFFF_FFFF;
+        for &b in data {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    (c >> 1) ^ 0xEDB8_8320
+                } else {
+                    c >> 1
+                };
+            }
+        }
+        !c
+    }
+
+    fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut v = (data.len() as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(kind);
+        v.extend_from_slice(data);
+        let mut crc_input = kind.to_vec();
+        crc_input.extend_from_slice(data);
+        v.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+        v
+    }
+
+    /// 最小 PNG：合法 IHDR（声明 w×h, 8bit RGB）、IDAT（合法空 zlib 流）、
+    /// IEND 三块，CRC 全对——limits 拦截发生在 IDAT 内容消费前，IDAT 只需
+    /// zlib 结构合法。
+    fn hostile_png(w: u32, h: u32) -> Vec<u8> {
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&chunk(b"IHDR", &ihdr));
+        png.extend_from_slice(&chunk(
+            b"IDAT",
+            &[
+                0x78, 0x01, 0x01, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01,
+            ],
+        ));
+        png.extend_from_slice(&chunk(b"IEND", &[]));
+        png
+    }
+
+    fn call(png: &[u8], buf_len: usize) -> (i32, u32, u32) {
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let mut buf = vec![0u8; buf_len];
+        let rc = host_decode_png(
+            png.as_ptr(),
+            png.len(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut w,
+            &mut h,
+        );
+        (rc, w, h)
+    }
+
+    #[test]
+    fn hostile_dims_png_honest_error_not_abort() {
+        // 敌意 PNG 头：几 KB 声明 65536²（=16GB RGBA）。保护=image 默认
+        // Limits（max_alloc 512MiB）在分配前 reserve 拦截 → Err → -2。
+        // 测试跑过且进程还活着 = 行为成立（R3960 实证，老代码即如此）。
+        let (rc, _, _) = call(&hostile_png(65536, 65536), 1024);
+        assert_eq!(rc, -2, "敌意尺寸 PNG 应被解码 limits 诚实拒绝");
+    }
+}
