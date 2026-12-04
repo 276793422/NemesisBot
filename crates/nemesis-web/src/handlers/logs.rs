@@ -393,9 +393,15 @@ fn resolve_session_record_file(
     flat_dir.join(flat_name)
 }
 
-/// v3 批次 3（B6）读侧：会话报文轮目录根 = meta 锚解析的树内 `home/llm`；
-/// 平面遗留（无锚）返回 None——其报文落 `request_logs/_no_session/`
-/// 安全网，由调用方在 request_logs 侧扫描。
+/// v3 批次 3（B6）读侧：会话报文轮目录根 = meta 锚解析的会话 `home/llm`；
+/// 树内定形（id+home_type 双全）走树内位，存量绑定（只有 id，拍板 4）走
+/// 扁平位——写侧 `resolve_llm_log_dir` 同源两形态（BUG-20261204-031：
+/// 本地复抄此前漏掉扁平臂，存量绑定报文 no_recording 误报）。未绑定 /
+/// 锚非法返回 None——其报文落 `request_logs/_no_session/` 安全网，由调用
+/// 方在 request_logs 侧扫描。不委派 agent 侧解析器：其 meta 读取绑定
+/// 进程级 path 单例，本读面面向显式 workspace 参数。id 形态校验对齐
+/// `nemesis_path::is_controlled_home_id` 单一真相源；id 段再经
+/// `sanitize_agent_id` 内联白名单（resolve_typed_agent_home_in_workspace）。
 fn resolve_session_llm_dir(workspace: &str, session: &str) -> Option<PathBuf> {
     let stem = sanitize_session_key(session);
     let meta = session_log_dir(workspace).join(format!("{stem}.meta.json"));
@@ -404,14 +410,13 @@ fn resolve_session_llm_dir(workspace: &str, session: &str) -> Option<PathBuf> {
     let id = v
         .get("home_agent_id")
         .and_then(|x| x.as_str())
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty() && nemesis_path::is_controlled_home_id(s))?;
     let t = v
         .get("home_type")
         .and_then(|x| x.as_str())
-        .filter(|t| nemesis_path::session_kind::is_valid_type_segment(t))?;
-    let dir =
-        nemesis_path::resolve_typed_agent_home_in_workspace(Path::new(workspace), Some(t), id)
-            .join("llm");
+        .filter(|t| nemesis_path::session_kind::is_valid_type_segment(t));
+    let dir = nemesis_path::resolve_typed_agent_home_in_workspace(Path::new(workspace), t, id)
+        .join("llm");
     dir.is_dir().then_some(dir)
 }
 
@@ -2199,7 +2204,8 @@ impl LogsHandler {
 
         // Locate the recorded request envelope.
         // v3 批次 3（B6）读侧跟进（与 logs.requests 同根的失明修复）：树内
-        // 会话的报文住在会话 `llm/`（meta 锚解析），安全网落
+        // 会话的报文住在会话 `llm/`（meta 锚解析；树内定形与存量绑定
+        // 扁平位两形态），安全网落
         // `request_logs/_no_session/` 二级。自动匹配按会话 llm/ →
         // request_logs 一级 → _no_session 二级顺序扫描（v3 前单臂只扫
         // 一级 = 定形入树会话的重放定位失明）。显式 request_id 照旧
@@ -2223,7 +2229,9 @@ impl LogsHandler {
                 let roles = &rec.roles;
                 let count = rec.messages_count;
                 let mut found: Option<PathBuf> = None;
-                // ① 会话 llm/（树内定形会话的主位；无锚/目录缺席 = 跳过）
+                // ① 会话 llm/（树内定形 + 存量绑定扁平位的主位；与写侧
+                // resolve_llm_log_dir 同源两形态——本地复抄漏扁平臂 =
+                // BUG-20261204-031；未绑定/目录缺席 = 跳过）
                 if let Some(llm) = resolve_session_llm_dir(workspace, session) {
                     for dir in list_subdirs_sorted_desc(&llm).into_iter().take(200) {
                         if envelope_matches_round(&dir, round, roles, count) {
