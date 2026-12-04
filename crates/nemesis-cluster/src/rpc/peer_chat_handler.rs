@@ -409,10 +409,12 @@ impl PeerChatHandler {
         //
         // When source_node_id is empty (rpc_meta.from absent), fall back to chat_id
         // alone. When chat_id is also missing, it's already "default" from step 4.
+        // BUG-20261204-045：node 段（空 from 分支 = chat 段）先经组件编码——
+        // 含 `/` 的 id 不再与相邻对撞出同一会话键（跨会话串读）。
         let sender_id = if source_node_id.is_empty() {
-            chat_id.clone()
+            encode_session_component(&chat_id)
         } else {
-            format!("{}/{}", source_node_id, chat_id)
+            format!("{}/{}", encode_session_component(&source_node_id), chat_id)
         };
 
         // 7. Enqueue to cluster agent or fall back to legacy LLM channel
@@ -977,6 +979,18 @@ pub async fn send_callback(
         "[PeerChat] All callback retries exhausted"
     );
     false
+}
+
+/// BUG-20261204-045：复合键组件编码——`%`→`%25`、`/`→`%2F`。
+/// `%` 优先转义保单射（否则 "a%2Fb" 与转义后的 "a/b" 撞形）；输出无裸
+/// `/`，使 `{node}/{chat}` join 对任意组件值单射（跨会话串读根修）；
+/// 无 `%`/`/` 的常规 id 恒等 = 存量会话键零迁移。
+fn encode_session_component(s: &str) -> String {
+    if s.contains('%') || s.contains('/') {
+        s.replace('%', "%25").replace('/', "%2F")
+    } else {
+        s.to_string()
+    }
 }
 
 // ---------------------------------------------------------------------------
