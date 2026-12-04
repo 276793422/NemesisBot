@@ -495,11 +495,15 @@ impl ModuleHandler for ZiweiHandler {
             }
             // ── 配置期向导（实装；SetupManager 全局槽惰性自建）──
             "setup.select_target" => {
-                let pid = data
+                let pid = match data
                     .as_ref()
                     .and_then(|d| d.get("pid"))
                     .and_then(|v| v.as_u64())
-                    .map(|v| v as u32);
+                {
+                    None => None,
+                    // BUG-20261204-033：u64 域验域再 cast（017 修复横向漏臂）
+                    Some(v) => Some(nemesis_ziwei::pid::parse(v)?),
+                };
                 let exe = data
                     .as_ref()
                     .and_then(|d| d.get("exe"))

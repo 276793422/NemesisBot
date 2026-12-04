@@ -413,3 +413,19 @@ async fn setup_define_tool_no_draft_errors() {
     .unwrap_err();
     assert!(err.contains("无活跃配置向导"), "got: {err}");
 }
+
+/// BUG-20261204-033：setup.select_target pid 超域诚实 Err（017 修复横向
+/// 漏臂——本面裸 `as u32` 曾把 2^32+k 回绕成小值附着错进程）。
+#[tokio::test]
+async fn setup_select_target_rejects_above_domain_pid() {
+    let (ctx, dir) = make_ctx();
+    write_config(&dir, true);
+    let err = call(
+        "setup.select_target",
+        &ctx,
+        Some(serde_json::json!({ "pid": 4294967297u64 })),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("pid 超出有效范围"), "got: {err}");
+}
