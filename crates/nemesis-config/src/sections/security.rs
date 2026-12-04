@@ -43,6 +43,15 @@ pub struct SecurityConfig {
     /// （与 CFG-01 directory_rules 同族 round-trip 删键 bug）。
     #[serde(default)]
     pub audit_chain_enabled: bool,
+    /// 一次性迁移标记（2026-12-04 拦截处置闭环批1）：出厂 deny 规则降档
+    /// ask 已执行。runtime 侧 security_setup.rs 迁移写 true；标记在场 =
+    /// 迁移不再重跑（用户显式改回 deny 受尊重）。typed 字段的存在只为
+    /// Dashboard typed round-trip 不丢键（audit_chain_enabled 同族防线
+    /// ——缺字段时安全设置页保存一次即抹键，重启迁移重跑会翻转用户显式
+    /// 改回的 deny）。默认 false 且不落盘（skip_serializing_if）：未迁移
+    /// 部署 typed round-trip 字节不变。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub factory_deny_demoted_to_ask: bool,
     // （扩展计划）：子进程环境凭据清洗开关（默认开）。
     // runtime 侧 security_setup.rs 构造期同步到
     // nemesis_utils::env_sanitize 进程级静态；三处 spawn 点
@@ -177,6 +186,7 @@ impl Default for SecurityConfig {
             audit_log_file_enabled: true,
             synchronous_mode: false,
             audit_chain_enabled: false,
+            factory_deny_demoted_to_ask: false,
             sanitize_child_env: true,
             preexec_scan_enabled: true,
             file_rules: None,

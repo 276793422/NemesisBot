@@ -27,6 +27,21 @@ use tracing::{info, warn};
 #[cfg(feature = "security")]
 use crate::common;
 
+/// 平台出厂安全模板选择（ensure_security_config 与出厂 deny 降档迁移
+/// 共用单一真相源——两处各自 if/else 会漂移）。
+#[cfg(feature = "security")]
+fn platform_security_template() -> &'static str {
+    if cfg!(target_os = "windows") {
+        crate::CONFIG_SECURITY_WINDOWS
+    } else if cfg!(target_os = "macos") {
+        crate::CONFIG_SECURITY_DARWIN
+    } else if cfg!(target_os = "linux") {
+        crate::CONFIG_SECURITY_LINUX
+    } else {
+        crate::CONFIG_SECURITY_OTHER
+    }
+}
+
 /// `config.security.json` 缺失自愈（真机 Linux 事故根修）：
 /// 文件缺失时从编译期内嵌平台模板落一份到 `<home>/config/`（只在不存在时
 /// 落，**绝不覆盖已有文件**），返回配置路径。
@@ -43,15 +58,7 @@ pub(crate) fn ensure_security_config(home: &std::path::Path) -> std::path::PathB
     if path.exists() {
         return path;
     }
-    let template: &str = if cfg!(target_os = "windows") {
-        crate::CONFIG_SECURITY_WINDOWS
-    } else if cfg!(target_os = "macos") {
-        crate::CONFIG_SECURITY_DARWIN
-    } else if cfg!(target_os = "linux") {
-        crate::CONFIG_SECURITY_LINUX
-    } else {
-        crate::CONFIG_SECURITY_OTHER
-    };
+    let template: &str = platform_security_template();
     if let Some(parent) = path.parent()
         && let Err(e) = std::fs::create_dir_all(parent)
     {
@@ -80,6 +87,192 @@ pub(crate) fn ensure_security_config(home: &std::path::Path) -> std::path::PathB
         ),
     }
     path
+}
+
+// ── 出厂 deny 规则降档 ask（2026-12-04 拦截处置闭环批1）──────────────
+
+/// 迁移标记键（顶层）：出厂 deny→ask 降档已执行。在场 = 永不再动
+/// （迁移后用户显式改回 deny 受尊重）。typed 镜像字段在 nemesis-config
+/// `SecurityConfig::factory_deny_demoted_to_ask`——typed 字段必须存在，
+/// 否则 Dashboard 安全设置页一次 typed round-trip 保存即抹键
+/// （audit_chain_enabled 同族删键 bug），下次启动迁移重跑会翻转用户
+/// 显式改回的 deny。
+#[cfg(feature = "security")]
+const FACTORY_DENY_DEMOTION_MARKER: &str = "factory_deny_demoted_to_ask";
+
+/// 收集 `*_rules` 顶层段下全部规则条目的 (段路径, pattern) 指纹。
+/// 段路径 = `<顶层键>.<子键>`（如 `process_rules.exec`）；条目形态
+/// `{pattern, action}`，无 pattern 的条目跳过。模板与存量文件同构遍历。
+#[cfg(feature = "security")]
+fn collect_rule_fingerprints(
+    value: &serde_json::Value,
+    out: &mut std::collections::HashSet<(String, String)>,
+) {
+    let Some(obj) = value.as_object() else {
+        return;
+    };
+    for (top, section) in obj {
+        if !top.ends_with("_rules") {
+            continue;
+        }
+        let Some(sec_obj) = section.as_object() else {
+            continue;
+        };
+        for (sub, entries) in sec_obj {
+            let Some(arr) = entries.as_array() else {
+                continue;
+            };
+            for entry in arr {
+                if let Some(p) = entry.get("pattern").and_then(|v| v.as_str()) {
+                    out.insert((format!("{top}.{sub}"), p.to_string()));
+                }
+            }
+        }
+    }
+}
+
+/// 翻档：指纹命中且现值 action=="deny" 的条目 → "ask"。返回翻档条数。
+/// 用户自写规则（pattern 不在指纹集）与用户已改的非 deny 值永不动。
+#[cfg(feature = "security")]
+fn demote_factory_deny_entries(
+    value: &mut serde_json::Value,
+    fingerprints: &std::collections::HashSet<(String, String)>,
+) -> usize {
+    let mut changed = 0usize;
+    let Some(obj) = value.as_object_mut() else {
+        return 0;
+    };
+    for (top, section) in obj.iter_mut() {
+        if !top.ends_with("_rules") {
+            continue;
+        }
+        let Some(sec_obj) = section.as_object_mut() else {
+            continue;
+        };
+        for (sub, entries) in sec_obj.iter_mut() {
+            let Some(arr) = entries.as_array_mut() else {
+                continue;
+            };
+            let section_path = format!("{top}.{sub}");
+            for entry in arr.iter_mut() {
+                let hit = entry
+                    .get("pattern")
+                    .and_then(|v| v.as_str())
+                    .map(|p| fingerprints.contains(&(section_path.clone(), p.to_string())))
+                    .unwrap_or(false);
+                if hit && entry.get("action").and_then(|v| v.as_str()) == Some("deny") {
+                    if let Some(action) = entry.get_mut("action") {
+                        *action = serde_json::Value::String("ask".to_string());
+                    }
+                    changed += 1;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// 存量 `config.security.json` 一次性惰性迁移：出厂模板的 deny 规则
+/// 降档为 ask。旧出厂模板把防呆底线词表写成 `deny` 硬拦——deny 是
+/// 结构性射程外（审批卡/无人值守 allow_all/免打扰都够不到），无人值守
+/// 看板会话被出厂词表硬墙撞停（board-uat3 红字风暴根因之一）。出厂
+/// 规则定位 = 防呆底线，非用户意志：新模板已全部 ask，本迁移把存量
+/// 文件按平台模板指纹集对齐。
+///
+/// 语义（`template` 注入以便测试，生产传平台内嵌模板）：
+/// - 指纹集 = 模板全部 (rules 段, pattern) 对；只翻「指纹命中 &&
+///   现值 deny」的条目 → ask。
+/// - 标记键在场 = 直接跳过（用户显式改回 deny 受尊重）。
+/// - changed>0 才写盘：`.bak` 保存原字节 + write_file_atomic 写回 +
+///   打标记 + warn。changed==0 零写盘零标记（fresh 模板天然全 ask，
+///   每次启动重扫是幂等空操作）。
+/// - 文件读失败/解析失败/模板损坏 = 诚实跳过不动盘（迁移永不制造
+///   新故障面）。
+#[cfg(feature = "security")]
+pub(crate) fn migrate_factory_deny_rules_to_ask(path: &std::path::Path, template: &str) -> bool {
+    let Ok(template_v) = serde_json::from_str::<serde_json::Value>(template) else {
+        warn!("[Security] 出厂 deny 降档迁移：内嵌模板解析失败（不应发生），跳过");
+        return false;
+    };
+    let mut fingerprints = std::collections::HashSet::new();
+    collect_rule_fingerprints(&template_v, &mut fingerprints);
+
+    let raw = match nemesis_utils::fsutil::read_config_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            warn!(
+                "[Security] 出厂 deny 降档迁移：读取 {} 失败（{}），跳过",
+                path.display(),
+                e
+            );
+            return false;
+        }
+    };
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        // 损坏文件不动（读侧 load_security_rules 会对同一文件 loud warn，
+        // 迁移不重复报障面）。
+        return false;
+    };
+    if v.get(FACTORY_DENY_DEMOTION_MARKER)
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let changed = demote_factory_deny_entries(&mut v, &fingerprints);
+    if changed == 0 {
+        return false;
+    }
+    v[FACTORY_DENY_DEMOTION_MARKER] = serde_json::Value::Bool(true);
+    let pretty = match serde_json::to_string_pretty(&v) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    // .bak 保存迁移前的原字节（原样，非 pretty 重排）——用户回查/人工
+    // 恢复的唯一依据。
+    let mut bak_path = path.as_os_str().to_os_string();
+    bak_path.push(".bak");
+    let bak_path = std::path::PathBuf::from(bak_path);
+    if let Err(e) = std::fs::write(&bak_path, raw.as_bytes()) {
+        // 备份失败 = 不迁移（宁可保持旧 deny 也不裸写）。
+        warn!(
+            "[Security] 出厂 deny 降档迁移：备份 {} 失败（{}），本次不迁移",
+            bak_path.display(),
+            e
+        );
+        return false;
+    }
+    match nemesis_utils::file::write_file_atomic(&path.to_string_lossy(), pretty.as_bytes(), 0o644)
+    {
+        Ok(()) => warn!(
+            "[Security] 出厂 deny 规则降档：{} 条 deny → ask（原文件备份至 {}）。\
+             出厂规则是防呆底线不是硬墙——审批卡/无人值守自动批准接管；\
+             如需恢复硬拦请显式编辑该文件（迁移不会重复执行）",
+            changed,
+            bak_path.display()
+        ),
+        Err(e) => {
+            warn!(
+                "[Security] 出厂 deny 降档迁移：写回 {} 失败（{}）；备份保留在 {}",
+                path.display(),
+                e,
+                bak_path.display()
+            );
+            return false;
+        }
+    }
+    true
+}
+
+/// 生产入口：平台模板选择 + 存量文件在场才跑（fresh 部署由
+/// ensure_security_config 落的新模板天然全 ask，无扫描必要）。
+#[cfg(feature = "security")]
+pub(crate) fn run_factory_deny_demotion_migration(home: &std::path::Path) {
+    let path = common::security_config_path(home);
+    if !path.exists() {
+        return;
+    }
+    migrate_factory_deny_rules_to_ask(&path, platform_security_template());
 }
 
 /// 审计链家族文件收集（主文件 `audit_chain.jsonl` + `_segNNNN` 轮转段，
@@ -212,6 +405,10 @@ pub(crate) async fn build_security_plugin(
     // 缺失自愈：不存在则先落平台模板（绝不覆盖已有文件），后续读取/
     // 规则加载拿到的都是同一份刚落盘的配置。
     let sec_config_path = ensure_security_config(home);
+    // 出厂 deny 降档一次性迁移（批1）：存量文件里出厂模板指纹的 deny
+    // 条目翻 ask（标记键防重复；用户自写规则不动）。必须在 raw 读之前
+    // ——迁移后的内容才是本轮装配消费的真相。
+    run_factory_deny_demotion_migration(home);
     // Read config.security.json once; pull both audit_chain and the DLP
     // layer config from it. Previously the plugin was built from default()
     // and the DLP layer config (`layers.dlp`) was never read anywhere — so

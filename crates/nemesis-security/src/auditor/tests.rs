@@ -3865,3 +3865,40 @@ fn test_audit_filter_time_window_same_offset_form_still_works() {
     // "not-a-timestamp" > "2026-.." 字典序 → 旧新一致：放行
     assert!(zfilter.matches(&odd));
 }
+
+#[test]
+fn interpreter_payload_format_param_boundary_not_denied() {
+    // Get-Date -Format 词边界误伤第二处（2026-12-04）：ABAC 内层载荷
+    // 规则匹配子串语义把 `-Format o` 参数位当 `format *` 磁盘格式化
+    // 动词拦（守卫层上午已修、本层漏覆盖——同根不同层二次误伤实录）。
+    // 修复后参数位豁免（matcher::find_keyword_verb_position 单一真相源），
+    // 合法时间戳取证不被出厂 deny 规则误拦。
+    let auditor = auditor_with_rules(
+        OperationType::ProcessExec,
+        vec![rule("powershell *", "allow"), rule("format *", "deny")],
+    );
+    let cmd = "powershell -NoProfile -Command \"(Get-FileHash docs/prd.md -Algorithm SHA256).Hash; (Get-FileHash tests/gui-smoke.ps1 -Algorithm SHA256).Hash; Get-Date -Format o\"";
+    let (allowed, err, _) = auditor.request_permission(&exec_request("fw1", cmd));
+    assert!(
+        allowed,
+        "param-position -Format must not trigger format * deny: {err:?}"
+    );
+}
+
+#[test]
+fn interpreter_payload_format_verb_still_denied() {
+    // 动词位维持拦截：内层真磁盘格式化命令不因词边界豁免放行。
+    let auditor = auditor_with_rules(
+        OperationType::ProcessExec,
+        vec![rule("powershell *", "allow"), rule("format *", "deny")],
+    );
+    let (allowed, err, _) = auditor.request_permission(&exec_request(
+        "fw2",
+        "powershell -NoProfile -Command \"format c: /q\"",
+    ));
+    assert!(!allowed, "verb-position format must stay denied");
+    assert!(
+        err.unwrap().contains("interpreter payload"),
+        "must deny on the inner-payload path"
+    );
+}

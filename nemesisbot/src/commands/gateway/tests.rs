@@ -589,6 +589,9 @@ fn test_load_security_rules_injects_guardian_mode() {
 // 只读 `dir_rules`，失配即整段静默失明）+ 目录删除无 catch-all + exec 递归
 // 删 deny 覆盖窄 —— 三者叠加 default_action=allow，worker agent 把自身
 // home rm 穿。以下测试钉死三层修复。
+// 2026-12-04 拦截处置闭环批1 更新：出厂规则全部降档 ask（防呆底线非
+// 硬墙——审批卡/无人值守自动批准接管；deny 是审批射程外的结构性死端），
+// 递归 rm 覆盖断言的期望值同步 deny→ask（覆盖面本身不变）。
 // -------------------------------------------------------------------------
 
 /// 四平台出厂模板健康检查：键名必须是 `dir_rules`（不是历史
@@ -642,8 +645,8 @@ fn test_security_templates_dir_rules_key_and_catchall() {
 }
 
 /// exec 规则必须覆盖递归删除变体：`rm -rf <path>` / `rm -r <path>` /
-/// `rm -fr <path>` 在 windows/linux/darwin 模板下必须命中 deny 规则
-/// （F-：旧模板只 deny `rm -rf /*` 字面前缀，`rm -r` 直落 allow）。
+/// `rm -fr <path>` 在四平台模板下必须命中非放行规则（出厂 ask——批1
+/// 降档后 deny 不复存在，覆盖面保持）。
 #[test]
 fn test_security_templates_exec_recursive_rm_covered() {
     let cases: &[(&str, &str, &str)] = &[
@@ -653,7 +656,7 @@ fn test_security_templates_exec_recursive_rm_covered() {
                 env!("CARGO_MANIFEST_DIR"),
                 "/config/config.security.windows.json"
             )),
-            "deny",
+            "ask",
         ),
         (
             "linux",
@@ -661,7 +664,7 @@ fn test_security_templates_exec_recursive_rm_covered() {
                 env!("CARGO_MANIFEST_DIR"),
                 "/config/config.security.linux.json"
             )),
-            "deny",
+            "ask",
         ),
         (
             "darwin",
@@ -669,7 +672,7 @@ fn test_security_templates_exec_recursive_rm_covered() {
                 env!("CARGO_MANIFEST_DIR"),
                 "/config/config.security.darwin.json"
             )),
-            "deny",
+            "ask",
         ),
         (
             "other",
@@ -817,6 +820,137 @@ fn test_security_templates_batch2_policy_keys_and_section_layout() {
             .any(|r| r["pattern"] == "*" && r["action"] == "ask"),
         "other: file_rules.delete must end with a '*' ask catch-all"
     );
+}
+
+// -------------------------------------------------------------------------
+// 出厂 deny 降档迁移（2026-12-04 拦截处置闭环批1）：存量 config.security.json
+// 里出厂模板指纹的 deny 条目一次性翻 ask（标记键防重复；用户自写规则与
+// 用户显式改回的 deny 永不动）。测试注入模板串，不依赖平台分支。
+// -------------------------------------------------------------------------
+
+/// 迁移测试指纹源（模板形态与真实出厂模板同构；deny 在此是历史形态占位）。
+const MIG_TEST_TEMPLATE: &str = r#"{
+  "default_action": "allow",
+  "process_rules": {
+    "exec": [
+      {"pattern": "git *", "action": "allow"},
+      {"pattern": "rm -rf *", "action": "ask"},
+      {"pattern": "format *", "action": "ask"}
+    ],
+    "kill": [{"pattern": "*", "action": "ask"}]
+  },
+  "file_rules": {
+    "write": [{"pattern": "C:/Windows/**", "action": "ask"}]
+  }
+}"#;
+
+/// 存量 deny 全量迁移：指纹命中翻 ask + 用户自写 deny 不动 + 标记落盘 +
+/// .bak 保存原字节。
+#[test]
+fn test_factory_deny_migration_flips_marks_and_backs_up() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("config.security.json");
+    let old = r#"{
+      "default_action": "allow",
+      "process_rules": {
+        "exec": [
+          {"pattern": "git *", "action": "allow"},
+          {"pattern": "rm -rf *", "action": "deny"},
+          {"pattern": "format *", "action": "deny"},
+          {"pattern": "user-custom *", "action": "deny"}
+        ],
+        "kill": [{"pattern": "*", "action": "deny"}]
+      },
+      "file_rules": {
+        "write": [{"pattern": "C:/Windows/**", "action": "deny"}]
+      }
+    }"#;
+    std::fs::write(&path, old).unwrap();
+    assert!(crate::security_setup::migrate_factory_deny_rules_to_ask(
+        &path,
+        MIG_TEST_TEMPLATE
+    ));
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let exec = v["process_rules"]["exec"].as_array().unwrap();
+    let action_of = |p: &str| {
+        exec.iter().find(|r| r["pattern"] == p).unwrap()["action"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    // 指纹命中：deny → ask。
+    assert_eq!(action_of("rm -rf *"), "ask");
+    assert_eq!(action_of("format *"), "ask");
+    // 用户已改的 allow 不动；用户自写（不在指纹集）deny 永不动。
+    assert_eq!(action_of("git *"), "allow");
+    assert_eq!(action_of("user-custom *"), "deny");
+    assert_eq!(v["process_rules"]["kill"][0]["action"], "ask");
+    assert_eq!(v["file_rules"]["write"][0]["action"], "ask");
+    // 标记落盘 + .bak = 迁移前原字节。
+    assert_eq!(v["factory_deny_demoted_to_ask"], true);
+    let bak = tmp.path().join("config.security.json.bak");
+    assert!(bak.exists());
+    let bak_raw = std::fs::read_to_string(&bak).unwrap();
+    assert!(bak_raw.contains("\"action\": \"deny\""));
+    assert!(!bak_raw.contains("factory_deny_demoted_to_ask"));
+}
+
+/// 标记在场 = 跳过：用户显式改回的 deny 受尊重（不翻转、不写 .bak）。
+#[test]
+fn test_factory_deny_migration_marker_skips_user_deny() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("config.security.json");
+    let file = serde_json::json!({
+        "default_action": "allow",
+        "factory_deny_demoted_to_ask": true,
+        "process_rules": {
+            "exec": [
+                {"pattern": "git *", "action": "allow"},
+                {"pattern": "rm -rf *", "action": "deny"}
+            ]
+        }
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+    assert!(!crate::security_setup::migrate_factory_deny_rules_to_ask(
+        &path,
+        MIG_TEST_TEMPLATE
+    ));
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(v["process_rules"]["exec"][1]["action"], "deny");
+    assert_eq!(v["factory_deny_demoted_to_ask"], true);
+    assert!(!tmp.path().join("config.security.json.bak").exists());
+}
+
+/// 零翻档 = 零写盘：fresh 模板（全 ask）不落标记、不产 .bak、字节不变。
+#[test]
+fn test_factory_deny_migration_noop_when_no_deny() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("config.security.json");
+    std::fs::write(&path, MIG_TEST_TEMPLATE).unwrap();
+    assert!(!crate::security_setup::migrate_factory_deny_rules_to_ask(
+        &path,
+        MIG_TEST_TEMPLATE
+    ));
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(v.get("factory_deny_demoted_to_ask").is_none());
+    assert!(!tmp.path().join("config.security.json.bak").exists());
+}
+
+/// 损坏文件诚实跳过：不动盘、不产 .bak（迁移永不制造新故障面）。
+#[test]
+fn test_factory_deny_migration_broken_file_untouched() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("config.security.json");
+    std::fs::write(&path, "{ not json").unwrap();
+    assert!(!crate::security_setup::migrate_factory_deny_rules_to_ask(
+        &path,
+        MIG_TEST_TEMPLATE
+    ));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+    assert!(!tmp.path().join("config.security.json.bak").exists());
 }
 
 /// 历史键名 `directory_rules` 必须按 `dir_rules` 别名生效（F- 兼容
@@ -6607,6 +6741,7 @@ async fn ci2_task_cancel_covers_error_queued_terminal_not_found() {
         async_usage_stash: None,
         mandate: None,
         dispatch_generation: None,
+        board_unattended: None,
         created_at: chrono::Local::now().to_rfc3339(),
     });
     let resp = rpc
@@ -6840,6 +6975,7 @@ async fn ci2_peer_chat_callback_routes_all_branches() {
         async_usage_stash: None,
         mandate: None,
         dispatch_generation: None,
+        board_unattended: None,
         created_at: chrono::Local::now().to_rfc3339(),
     });
     let resp = rpc

@@ -255,6 +255,41 @@ fn test_save_and_load_security_config() {
 }
 
 #[test]
+fn test_security_config_factory_deny_marker_roundtrip_and_skip() {
+    // 迁移标记（2026-12-04 拦截处置闭环批1）：typed 字段的存在只为
+    // Dashboard typed round-trip 不丢键——标记被抹掉则重启迁移重跑会
+    // 翻转用户显式改回的 deny。true 落盘 + 回读保真；缺省 false 不落盘
+    // （未迁移部署字节不变）。
+    let _guard = GLOBAL_STATE_LOCK.lock().unwrap();
+    assert!(
+        !SecurityConfig::default().factory_deny_demoted_to_ask,
+        "默认必须 false（未迁移态）"
+    );
+    let default_json = serde_json::to_string(&SecurityConfig::default()).unwrap();
+    assert!(
+        !default_json.contains("factory_deny_demoted_to_ask"),
+        "缺省标记应 skip 序列化: {default_json}"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.security.json");
+    let cfg = SecurityConfig {
+        factory_deny_demoted_to_ask: true,
+        ..Default::default()
+    };
+    save_security_config(&path, &cfg).unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        raw.contains("factory_deny_demoted_to_ask"),
+        "true 须落盘: {raw}"
+    );
+    let loaded = load_security_config(&path).unwrap();
+    assert!(loaded.factory_deny_demoted_to_ask, "回读保真");
+    // 老配置文件（无标记键）容忍缺省。
+    let legacy: SecurityConfig = serde_json::from_str(r#"{"default_action": "allow"}"#).unwrap();
+    assert!(!legacy.factory_deny_demoted_to_ask, "缺键 = 未迁移");
+}
+
+#[test]
 fn test_security_config_approvals_auto_approve_default_off_and_roundtrip() {
     // 免打扰（Part 2）：approvals.auto_approve 缺省关
     // （现行为零变化——弹卡照旧），显式 true 落盘 + 回读保真。

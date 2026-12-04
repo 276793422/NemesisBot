@@ -24,11 +24,11 @@
     "read": [
       {
         "pattern": "/System/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/Library/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/usr/bin/**",
@@ -36,49 +36,49 @@
       },
       {
         "pattern": "/bin/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/sbin/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/usr/sbin/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/private/etc/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/System/Library/Extensions/**",
-        "action": "deny"
+        "action": "ask"
       }
     ],
     "write": [
       {
         "pattern": "/System/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/Library/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/usr/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/bin/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/sbin/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/private/etc/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/Volumes/**",
@@ -88,27 +88,27 @@
     "delete": [
       {
         "pattern": "/System/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/Library/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/usr/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/bin/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/sbin/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/private/etc/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "*",
@@ -144,43 +144,43 @@
       },
       {
         "pattern": "rm -r*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "rm -fr*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "rm --recursive*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "*sudo*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "find*-delete*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "find*-exec*rm*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "dd of=*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "mkfs*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "diskutil erasedisk*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "chmod -r*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "launchctl *",
@@ -208,13 +208,13 @@
     "kill": [
       {
         "pattern": "*",
-        "action": "deny"
+        "action": "ask"
       }
     ],
     "suspend": [
       {
         "pattern": "*",
-        "action": "deny"
+        "action": "ask"
       }
     ]
   },

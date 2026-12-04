@@ -58,10 +58,13 @@ fn scan_credentials_in_value(
 }
 
 /// per-layer fixed remediation hints fed to the model alongside the
-/// deny summary. Keys match [`DenyInfo::layer`].
+/// deny summary. Keys match [`DenyInfo::layer`].（"command" 臂已随批1
+/// 守卫升格强审批退役——守卫命中走 "abac" 通道，理由在 summary 原文。）
 fn layer_suggestion(layer: &str) -> Option<&'static str> {
     match layer {
         "injection" => Some("重新表述请求，避免指令样文本"),
+        // "command" 臂保留（历史审计日志里 DenyInfo 复原仍可能带该层名；
+        // 2026-12-04 起管线不再产出）。
         "command" => Some("拆分命令或改用更安全的等价操作"),
         "abac" => Some("等待批准或请管理员调整策略"),
         "credential" => Some("从参数移除密钥，改用环境变量/凭据引用"),
@@ -851,6 +854,7 @@ impl SecurityPlugin {
                     &result.level.to_string(),
                     &format!("injection detected (score: {:.2})", result.score),
                     "injection_detector",
+                    None,
                 );
                 return (
                     false,
@@ -866,7 +870,14 @@ impl SecurityPlugin {
             }
         }
 
-        // Layer 2: Command Guard
+        // Layer 2: Command Guard — 命中**升格强审批**（2026-12-04 拦截
+        // 处置闭环批1，preexec/敏感读同款形态）：出厂守卫词表是防呆底线
+        // 不是用户意志，命中不再硬拦——钉 force_approval（ABAC 非 Denied
+        // 判定升格 RequireApproval：审批卡必到人 = 误报出路；无人值守窗
+        // session allow-all 自动批准，审计归因 force_approval 可溯）。
+        // 用户显式 deny 规则（ABAC）保持硬拦优先——force 升格只覆盖非
+        // Denied 判定（evaluate_request 契约），自毁硬拦同样不受影响。
+        let mut guard_force: Option<String> = None;
         if let Some(ref guard) = self.command_guard
             && matches!(
                 op_type,
@@ -875,24 +886,19 @@ impl SecurityPlugin {
             && !target.is_empty()
             && let Err(e) = guard.check(&target)
         {
+            let reason = format!("command guard: {}", e);
             self.log_audit_event(
-                "denied",
+                "warn",
                 &op_type.to_string(),
                 &invocation.user,
                 &invocation.source,
                 &target,
                 "HIGH",
-                &format!("command guard: {}", e),
+                &reason,
                 "command_guard",
+                None,
             );
-            return (
-                false,
-                Some(deny_info(
-                    "command",
-                    "command_guard",
-                    format!("operation blocked by command guard: {}", e),
-                )),
-            );
+            guard_force = Some(reason);
         }
 
         // pre-exec 脚本内容扫描。8 层只看 args——
@@ -929,6 +935,7 @@ impl SecurityPlugin {
                 "HIGH",
                 &reason,
                 "preexec_scan",
+                None,
             );
             preexec_force = Some(reason);
         }
@@ -963,6 +970,7 @@ impl SecurityPlugin {
                     "HIGH",
                     &reason,
                     "sensitive_read",
+                    None,
                 );
                 sensitive_force = Some(reason);
             }
@@ -970,15 +978,15 @@ impl SecurityPlugin {
 
         // Layer 3: ABAC (Auditor)
         // 强审批合并：override_force_approval（connector op `confirm =
-        // "required"` 声明）、preexec 命中理由、敏感读命中理由并存时都
-        // 保留（审批卡多因展示）；三者皆缺 = None。
+        // "required"` 声明）、命令守卫命中理由、preexec 命中理由、敏感读
+        // 命中理由并存时都保留（审批卡多因展示）；四者皆缺 = None。
         let override_force = invocation
             .metadata
             .get("override_force_approval")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let mut force_parts: Vec<String> = Vec::new();
-        for f in [preexec_force, override_force, sensitive_force]
+        for f in [guard_force, preexec_force, override_force, sensitive_force]
             .into_iter()
             .flatten()
         {
@@ -1038,6 +1046,16 @@ impl SecurityPlugin {
         // 契约）；直通/规则表/免打扰/拒绝全 None，槽保持空。
         approval_slot.set(approval_id);
         if !allowed {
+            // 拦截处置闭环批2：ask 桶（无管理器 RequireApproval 落错——
+            // err = auditor 无管理器契约文案「approval required: ...」）
+            // 以 warn 级告警：出厂姿态拦截面诚实可见（审批射程内的降档
+            // 结果，不是高危硬拦）。硬 deny（用户显式规则/结构性死端）
+            // 照旧按操作 danger 级。有管理器时 RequireApproval 阻塞等卡，
+            // 拒绝臂 err 是拒绝理由且管理器侧已有 ApprovalDenied/Timeout
+            // 告警——不走本臂的 ask 桶。
+            let is_ask_surface = err
+                .as_deref()
+                .is_some_and(|e| e.contains("approval required"));
             self.log_audit_event(
                 "denied",
                 &op_type.to_string(),
@@ -1047,6 +1065,7 @@ impl SecurityPlugin {
                 &get_danger_level(op_type).to_string(),
                 err.as_deref().unwrap_or("denied by policy"),
                 "abac",
+                is_ask_surface.then_some("warn"),
             );
             // auditor 的 err 是自由文本策略理由：summary/policy 都携带原文，
             // 缺失时回落固定文案（!allowed 但 err=None 的防御臂）。
@@ -1075,6 +1094,7 @@ impl SecurityPlugin {
                 "CRITICAL",
                 &format!("credential leak: {}", result.summary),
                 "credential_scanner",
+                None,
             );
             return (
                 false,
@@ -1127,6 +1147,7 @@ impl SecurityPlugin {
                         "HIGH",
                         &format!("DLP: {} | matches: {}", result.summary, detail),
                         "dlp_engine",
+                        None,
                     );
                     return (
                         false,
@@ -1154,6 +1175,7 @@ impl SecurityPlugin {
                         dlp_match_detail(&result.matches)
                     ),
                     "dlp_engine",
+                    None,
                 );
             }
         }
@@ -1173,6 +1195,7 @@ impl SecurityPlugin {
                     "HIGH",
                     &format!("SSRF: {}", e),
                     "ssrf_guard",
+                    None,
                 );
                 return (
                     false,
@@ -1330,6 +1353,7 @@ impl SecurityPlugin {
                         "CRITICAL",
                         &reason_info.summary,
                         "virus_scanner",
+                        None,
                     );
                 }
                 return (false, reason);
@@ -1361,6 +1385,7 @@ impl SecurityPlugin {
                 &get_danger_level(op_type).to_string(),
                 "passed all security layers",
                 "pipeline",
+                None,
             );
         }
 
@@ -1368,6 +1393,12 @@ impl SecurityPlugin {
     }
 
     /// Log an audit event to the file-based audit logger.
+    ///
+    /// `alert_level`：告警级别覆盖（拦截处置闭环批2）——`None` = 按操作
+    /// `danger` 解析（旧形态）；`Some("warn")` = ABAC ask 桶（无管理器
+    /// RequireApproval 落错）降为 warn 级（出厂姿态拦截面全量可观测，
+    /// 不谎报高危拦截）。只影响告警流级别；审计文件的 `danger` 字段
+    /// 语义不变（操作风险级别）。
     fn log_audit_event(
         &self,
         decision: &str,
@@ -1378,6 +1409,7 @@ impl SecurityPlugin {
         danger: &str,
         reason: &str,
         policy: &str,
+        alert_level: Option<&str>,
     ) {
         {
             let mut guard = self.audit_logger.write();
@@ -1390,11 +1422,13 @@ impl SecurityPlugin {
         }
         // #53 安全事件流（W3 批一）：denied 漏斗是 ①–⑦ 层拦截的单一汇聚
         // 点——观测者形态只多发一份告警事件，不动拦截语义。管线事件无会话
-        // 语境（session_key 空）。
+        // 语境（session_key 空）。级别：alert_level 覆盖优先（批2 ask 桶
+        // =warn），缺省按操作 danger 解析。
         if decision == "denied" {
             crate::alert::emit(
                 crate::alert::AlertKind::PipelineIntercept,
-                crate::alert::AlertLevel::parse(danger).unwrap_or(crate::alert::AlertLevel::Medium),
+                crate::alert::AlertLevel::parse(alert_level.unwrap_or(danger))
+                    .unwrap_or(crate::alert::AlertLevel::Medium),
                 "",
                 operation,
                 format!("{policy}: {reason}"),

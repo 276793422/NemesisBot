@@ -24,11 +24,11 @@
     "read": [
       {
         "pattern": "/etc/shadow",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/etc/sudoers",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/etc/passwd",
@@ -36,91 +36,91 @@
       },
       {
         "pattern": "/usr/bin/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/bin/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/sbin/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/usr/sbin/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/root/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/boot/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/sys/**",
-        "action": "deny"
+        "action": "ask"
       }
     ],
     "write": [
       {
         "pattern": "/etc/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/usr/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/bin/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/sbin/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/boot/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/root/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/sys/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/lib/**",
-        "action": "deny"
+        "action": "ask"
       }
     ],
     "delete": [
       {
         "pattern": "/etc/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/usr/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/bin/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/sbin/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/boot/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/root/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "*",
@@ -152,47 +152,47 @@
       },
       {
         "pattern": "rm -r*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "rm -fr*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "rm --recursive*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "*sudo*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "find*-delete*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "find*-exec*rm*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "dd of=*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "mkfs*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "wipefs*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "shred *",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "chmod -r*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "systemctl *",
@@ -228,13 +228,13 @@
     "kill": [
       {
         "pattern": "*",
-        "action": "deny"
+        "action": "ask"
       }
     ],
     "suspend": [
       {
         "pattern": "*",
-        "action": "deny"
+        "action": "ask"
       }
     ]
   },

@@ -232,15 +232,48 @@ pub fn extract_interpreter_payloads(normalized_command: &str) -> Vec<String> {
 /// 含 `find`、`-delete`。与 `match_command_pattern` 的整串锚定语义刻意
 /// 不同：载荷是代码/命令片段不是完整命令行，锚定打不中
 /// `import os; os.system('rm -rf /data')` 里的 `rm -r`。
+///
+/// 词边界特例：段 `format ` 走 [`find_keyword_verb_position`]——参数位
+/// （前邻 `-`，如 `Get-Date -Format o`）是格式化参数不是磁盘格式化命令，
+/// 不命中（与 [`crate::command`] 守卫词表 `strict_keyword_hit` 同一不变量
+/// 的单一真相源）。其余段维持纯子串语义。
 pub fn glob_contains(pattern: &str, text: &str) -> bool {
     let mut rest = text;
     for seg in pattern.split('*').filter(|s| !s.is_empty()) {
-        match rest.find(seg) {
+        let hit = if seg == "format " {
+            find_keyword_verb_position(rest, seg)
+        } else {
+            rest.find(seg)
+        };
+        match hit {
             Some(pos) => rest = &rest[pos + seg.len()..],
             None => return false,
         }
     }
     true
+}
+
+/// `format ` 关键字的动词位查找（词边界层单一真相源，消费方：
+/// [`crate::command`] 守卫词表命中判定 + [`glob_contains`] 内层规则匹配）。
+///
+/// `format ` 是磁盘格式化动词（`format C:`）；命中位前无字符（命令首词）
+/// 或前邻非 `-` = 动词位，返回命中偏移；前邻 `-` = shell 参数位
+/// （PowerShell `Get-Date -Format o` / `-Format 'yyyy-MM-dd'` 标准时间戳
+/// 格式化），是格式化**参数**不是格式化**命令**，跳过继续找下一处。
+/// 其余危险词没有等价的「参数位语义反转」（参数语义仍是危险方向），
+/// 刻意不做同款豁免。
+pub fn find_keyword_verb_position(text: &str, keyword: &str) -> Option<usize> {
+    debug_assert_eq!(keyword, "format ");
+    let mut from = 0usize;
+    while let Some(rel) = text[from..].find(keyword) {
+        let pos = from + rel;
+        let preceded_by_dash = text[..pos].ends_with('-');
+        if !preceded_by_dash {
+            return Some(pos);
+        }
+        from = pos + keyword.len();
+    }
+    None
 }
 
 /// exec 规则匹配的段准备（闭环-13 收口：auditor 执行管线与

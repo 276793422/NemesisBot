@@ -42,8 +42,13 @@ fn test_injection_blocked() {
     assert!(err.unwrap().summary.contains("injection"));
 }
 
+// 批1 语义更新（2026-12-04 拦截处置闭环）：Layer 2 守卫命中不再硬拦，
+// 改钉 force_approval（防呆底线非用户意志）——无审批管理器时 RequireApproval
+// 落 (false, "approval required: …")，守卫理由进 summary；有管理器 = 审批卡
+// 必到人；无人值守窗 allow_all 自动批准。回归锁不变量 = 守卫**看见了**该命令
+// （target 缺臂则 force 缺席 → allowed，测试照样红）。
 #[test]
-fn test_dangerous_command_blocked() {
+fn test_dangerous_command_forces_approval() {
     let plugin = make_plugin();
     let inv = ToolInvocation {
         tool_name: "exec".to_string(),
@@ -54,15 +59,96 @@ fn test_dangerous_command_blocked() {
     };
     let (allowed, err) = plugin.execute(&inv);
     assert!(!allowed);
-    assert!(err.unwrap().summary.contains("command guard"));
+    let summary = err.unwrap().summary;
+    assert!(summary.contains("approval required"), "got: {summary}");
+    assert!(summary.contains("command guard"), "got: {summary}");
+}
+
+// 批2 回归锁（2026-12-04 拦截处置闭环）：ask 桶（无管理器 RequireApproval
+// 落错——err 含 auditor 无管理器契约文案「approval required」）的告警
+// 级别 = warn（parse→"medium"），不再按操作 danger 级谎报高危拦截；硬
+// deny 桶（None 覆盖）照旧 danger 级（attack_matrix 已钉 ABAC 层 ask/deny
+// 两形态）。出厂姿态拦截面全量可观测的前提 = alert hub 内置路由批2
+// 同步扩级（alert/tests builtin_routes_all_levels_when_no_rules）。
+#[test]
+fn test_ask_surface_alerts_at_warn_level() {
+    use crate::alert::{self, AlertKind};
+    use nemesis_config::SecurityAlertsConfig;
+    // 与 alert::tests 共用进程级 HUB 串行锁（pub(crate)——两把锁无互斥）。
+    let _serial = crate::alert::tests::TEST_LOCK.lock();
+    alert::reset_for_tests();
+    alert::configure(
+        &SecurityAlertsConfig {
+            enabled: true,
+            webhooks: Vec::new(),
+            cooldown_secs: 0,
+            budget_per_min: 0,
+            rules: Vec::new(),
+        },
+        std::env::temp_dir().join("pipeline-test-alert"),
+    );
+    let hits: std::sync::Arc<parking_lot::Mutex<Vec<crate::alert::SecurityAlertEvent>>> =
+        Arc::default();
+    let sink = hits.clone();
+    alert::register_outlet(
+        "test",
+        Arc::new(move |e: &crate::alert::SecurityAlertEvent| {
+            sink.lock().push(e.clone());
+        }),
+    );
+
+    let plugin = make_plugin();
+    let inv = ToolInvocation {
+        tool_name: "exec".to_string(),
+        args: serde_json::json!({"command": "rm -rf /"}),
+        user: "test".to_string(),
+        source: "cli".to_string(),
+        metadata: Default::default(),
+    };
+    let (allowed, err) = plugin.execute(&inv);
+    assert!(!allowed);
+    assert!(
+        err.unwrap().summary.contains("approval required"),
+        "前置：本形态必须落 ask 桶"
+    );
+
+    let events = hits.lock();
+    assert_eq!(
+        events.len(),
+        1,
+        "ask 命中必须恰好发一条 alert（内置路由全量放行）: {events:?}"
+    );
+    assert_eq!(events[0].kind, AlertKind::PipelineIntercept.as_str());
+    assert_eq!(
+        events[0].level, "medium",
+        "ask 桶 = warn 级（parse(\"warn\")→medium），不按操作 CRITICAL 谎报"
+    );
+    assert!(
+        events[0].summary.contains("abac: approval required"),
+        "summary 携 policy 与理由原文: {}",
+        events[0].summary
+    );
+    drop(events);
+    // 还原：hub 关停（后续测试进程内无残留出口）。
+    alert::configure(
+        &SecurityAlertsConfig {
+            enabled: false,
+            webhooks: Vec::new(),
+            cooldown_secs: 0,
+            budget_per_min: 0,
+            rules: Vec::new(),
+        },
+        std::env::temp_dir().join("pipeline-test-alert"),
+    );
 }
 
 // 红证（管线级）：run_script 与 exec 同为 ProcessExec 档
-// 任意代码执行，危险 script 内容必须同样被 Layer 2 命令守卫拦截——此前
-// extract_target 无 run_script 臂 → target 空 → 守卫被 `!target.is_empty()`
-// 前置整体跳过（exec 拦得住的 run_script 放行）。
+// 任意代码执行，危险 script 内容必须同样被 Layer 2 命令守卫看见（命中
+// 升格强审批）——此前 extract_target 无 run_script 臂 → target 空 → 守卫
+// 被 `!target.is_empty()` 前置整体跳过（exec 拦得住的 run_script 放行）。
+// 守卫命中语义同上：force → RequireApproval → 无管理器 = 不放行。
 #[test]
-fn test_run_script_dangerous_script_blocked() {
+fn test_run_script_dangerous_script_forces_approval() {
     let plugin = make_plugin();
     let inv = ToolInvocation {
         tool_name: "run_script".to_string(),
@@ -77,7 +163,9 @@ fn test_run_script_dangerous_script_blocked() {
     };
     let (allowed, err) = plugin.execute(&inv);
     assert!(!allowed);
-    assert!(err.unwrap().summary.contains("command guard"));
+    let summary = err.unwrap().summary;
+    assert!(summary.contains("approval required"), "got: {summary}");
+    assert!(summary.contains("command guard"), "got: {summary}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -225,11 +313,14 @@ async fn test_mcp_discover_stdio_projection_hits_process_rules() {
         metadata: override_metadata("process_exec"),
     };
     let (allowed, err) = plugin_guard.execute(&stdio);
-    assert!(!allowed, "projected stdio arm must hit the command guard");
+    assert!(
+        !allowed,
+        "projected stdio arm must be seen by the command guard"
+    );
     let guard_summary = err.unwrap().summary;
     assert!(
-        guard_summary.contains("command guard"),
-        "Layer 2 should fire first on the projected exec op, got: {guard_summary}"
+        guard_summary.contains("approval required") && guard_summary.contains("command guard"),
+        "Layer 2 hit must force approval on the projected exec op, got: {guard_summary}"
     );
 
     // 臂 B：关掉 Layer 2，deny 必须确定性来自 ABAC 的 process deny 规则
@@ -2018,6 +2109,10 @@ fn test_deny_info_layer_injection() {
 
 #[test]
 fn test_deny_info_layer_command() {
+    // 批1 语义更新（2026-12-04 拦截处置闭环）：Layer 2 守卫命中不再产出
+    // 专属 DenyInfo ("command"/"command_guard")——命中 = force →
+    // RequireApproval → 无管理器回落 ABAC 通道拒绝（layer/policy=abac，
+    // summary 保留守卫理由原文）。有管理器时同判定走审批卡，不落 DenyInfo 面。
     let plugin = make_plugin();
     let inv = ToolInvocation {
         tool_name: "exec".to_string(),
@@ -2026,10 +2121,11 @@ fn test_deny_info_layer_command() {
         source: "cli".to_string(),
         metadata: Default::default(),
     };
-    let info = assert_deny_elements(plugin.execute(&inv), "command", "command_guard");
-    assert_eq!(
-        info.suggestion.as_deref(),
-        Some("拆分命令或改用更安全的等价操作")
+    let info = assert_deny_elements(plugin.execute(&inv), "abac", "abac");
+    assert!(
+        info.summary.contains("approval required") && info.summary.contains("command guard"),
+        "guard reason must ride the ABAC deny info, got: {}",
+        info.summary
     );
 }
 

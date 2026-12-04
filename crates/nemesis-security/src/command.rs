@@ -166,7 +166,7 @@ impl Guard {
             let strict_keywords = get_strict_keywords();
             for candidate in candidates {
                 for keyword in strict_keywords {
-                    if candidate.contains(keyword) {
+                    if strict_keyword_hit(keyword, candidate) {
                         return Err(GuardError::Blocked(format!(
                             "strict mode: contains keyword '{}'",
                             keyword
@@ -295,6 +295,23 @@ fn get_strict_keywords() -> &'static [&'static str] {
         "exec ",
     ];
     KEYWORDS
+}
+
+/// strict 词表命中判定（词边界层）。
+///
+/// 词表默认纯子串匹配；唯一词边界特例是 `format `（磁盘格式化动词，
+/// `format C:`）：参数位（前邻 `-`）不命中——见
+/// [`crate::matcher::find_keyword_verb_position`]（词边界判定单一真相源，
+/// ABAC 内层规则匹配 glob_contains 同源消费；第二处实现漏覆盖实录
+/// 2026-12-04：守卫层修了 ABAC 内层扫描没修，合法时间戳取证在
+/// `format *` deny 规则上二次误伤）。其余词表项维持纯
+/// 子串语义——个别存在参数位撞名的（如 `node --eval` 之 `eval `），
+/// 其参数语义本就是代码执行，拦截方向正确，无需豁免。
+fn strict_keyword_hit(keyword: &str, candidate: &str) -> bool {
+    if keyword != "format " {
+        return candidate.contains(keyword);
+    }
+    crate::matcher::find_keyword_verb_position(candidate, keyword).is_some()
 }
 
 /// CMD-10：自递归命名函数 fork bomb 检测（`bomb(){ bomb|bomb & };bomb`）。
