@@ -2732,7 +2732,10 @@ fn read_raw_model_entries(
     let mut map = std::collections::HashMap::new();
     for entry in arr {
         if let Some(name) = entry.get("model_name").and_then(|n| n.as_str()) {
-            map.insert(name.to_string(), entry.clone());
+            // 首条优先（BUG-20261204-029）：与 find_model_by_name 数组序
+            // 对齐——同名条目时 typed 面取首条，raw extras 面此前末条覆盖，
+            // 属性显示/probe 判定读到另一条目的键。
+            map.entry(name.to_string()).or_insert_with(|| entry.clone());
         }
     }
     Some(map)
