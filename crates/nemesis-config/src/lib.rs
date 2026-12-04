@@ -1370,3 +1370,8 @@ mod channels_debug_redaction_tests;
 // transient_retry 两键（批二）/ board.notify 段（批三）默认与解析。
 #[cfg(test)]
 mod unattended_hardening_tests;
+
+// R3980 审计轴（BUG-20261204-044 漂移家族）：容器级 serde(default)
+// 结构体「缺键反序列化 == Default::default()」全量一致性回归网。
+#[cfg(test)]
+mod defaults_consistency_tests;
