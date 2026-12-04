@@ -43,6 +43,9 @@ progress.txt
 
 # Build configurator local selection (do not commit)
 scripts/customize/.config
+# customize 前端门控生成物（export --frontend-env，customize 写/全量构建清）——
+# 瞬态构建态，入库会把裁剪态钉进仓库（BUG-20261205-006）
+web/.env
 /log
 /test-tools/autotest
 /cluster-uat-logs
