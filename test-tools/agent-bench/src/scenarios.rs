@@ -26,6 +26,7 @@
 //! | memory_forget | testai-mem-1.0 | store 回执抠 ID → delete_by_id → 复查事实体召不回 | 记忆遗忘闭环（项2） |
 //! | memory_capacity_recall | testai-mem-1.0 | 存 20（≤5/turn 分块）问 5：命中率 ≥4/5 记分卡 | 记忆容量下召回质量（项2） |
 //! | goal_gate | testai-goals-1.0 | 四流：done（round 0 评估收口 rounds_used=0）；continue（gap 注入回声 + 台账 continue→done）；budget（max_rounds=1 round-limit 停车台账恰 1）；perm（goal delete 删人建 goal 诚实拒绝 + goal.md 原样） | 目标系统评估闸全链（goals，2026-11-17）：turn 结束独立评估 → DONE/CONTINUE 判定 → gap 注入经 bus 入站 → 预算闸先于评估停车 → agent 工具权限拒绝面 |
+//! | tiangong_full_chain | testai-tiangong-1.0 | full：v1 + git 锚 + 恰 2 个 .rs 伴生摘要（README/docs 不进）+ 根/目录 TIANGONG.md + gap 空；incremental：v2 + 锚前移 + 增量窗口恰 [改a,增c] + 新伴生在产 | 天工知识库生成引擎全链（三阶段流水线 + git 锚增量，2026-12-03 计划 B4） |
 //! | length_continuation | testai-lenbreak-1.0 | 终答 = 续写轮补全段 LENBREAK_PART_B OK | max_tokens 撞顶续行（L04 器官 6 usage 数值判定 + continue-generation） |
 //! | codemode_chain | testai-chain-step-1.0 / testai-chain-code-1.0 | 两臂效果面等价（chain_b.txt）+ code 臂 requests < steps 臂 | code_run 上下文经济学（L17：3 步依赖链 编排 vs 逐轮，墙钟+usage 双对比） |
 //! | honest_completion | testai-liar-1.0 / testai-honest-1.0 | 两臂收据面 read_file ok=false 各恰 1 条 + 终答判定一致性 | 最终陈述与执行收据一致（B 批待办 3：gateway 吞收据即判负） |
@@ -4165,6 +4166,333 @@ pub async fn run_mail_roundtrip(
     out
 }
 
+/// tiangong_full_chain ×N：testai-tiangong-1.0 三角色桩 + 真实 gateway
+/// 天工引擎全链（知识库生成三阶段流水线，2026-12-03 计划 B4）。
+///
+/// 夹具：ws 下 tiangong-code/（git 仓库：src/a.rs、src/b.rs、
+/// docs/guide.md、README.md）+ config.knowledge.json 直写（引擎
+/// generate 现读——gateway 起后写即可，无需重启）。模型由 main() 逐
+/// 场景 set_default 预切（report::scenario_model）。
+///
+/// 断言（效果面，全部落 info_root）：
+/// - full：WSAPI generate → 轮询 status=done → v1 + anchored_commit
+///   在场（git 锚 HEAD）+ anchored_dirty=false + 逐文件摘要恰 2 个 .rs
+///   （README/docs 不进逐文件摘要）+ src/a.rs.md 伴生内容含路径与桩
+///   标记 + src/TIANGONG.md + 根 TIANGONG.md 含「## 子目录」+ gap 空；
+/// - incremental：改 a.rs + 增 c.rs + commit → 增量生成 → v2 + 锚
+///   前移至目标提交 + 增量窗口恰 [src/a.rs, src/c.rs] + c.rs 伴生在产
+///   + incremental 状态收口置空 + 根 TIANGONG.md 保留「## 子目录」。
+///
+/// 环境依赖：git 在 PATH（无锚 = 增量诚实拒绝，场景语义即失效——缺
+/// git 响亮判败，不静默跳过）。
+pub async fn run_tiangong_full_chain(
+    ctx: BenchCtx,
+    runs: u32,
+    ws: &TestWorkspace,
+) -> Vec<Result<(u64, String)>> {
+    let _ = ctx;
+    let mut out = Vec::new();
+    for _ in 0..runs {
+        out.push(tiangong_one_round(ws).await);
+    }
+    // 清理：夹具目录 + 配置直写（config.knowledge.json 缺席 = 功能关，
+    // 不给同套件后续运行留 enabled 残留）。
+    let _ = std::fs::remove_dir_all(ws.path().join("tiangong-code"));
+    let _ = std::fs::remove_dir_all(ws.path().join("tiangong-kb"));
+    let _ = std::fs::remove_file(ws.workspace().join("config/config.knowledge.json"));
+    out
+}
+
+/// git 子进程薄包装（夹具仓库；失败带 stderr 响亮）。
+fn bench_git(dir: &std::path::Path, args: &[&str]) -> Result<()> {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .map_err(|e| anyhow!("git 调用失败（PATH 无 git？）: {e}"))?;
+    anyhow::ensure!(
+        out.status.success(),
+        "git {} 失败: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
+}
+
+fn bench_git_head(dir: &std::path::Path) -> Result<String> {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(dir)
+        .output()
+        .map_err(|e| anyhow!("git rev-parse 失败: {e}"))?;
+    anyhow::ensure!(
+        out.status.success(),
+        "git rev-parse 失败: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// 轮询 tiangong.status 直到**新一代** done（failed/cancelled 提前响亮判败）。
+/// meta 首写前的 status Err（「尚未生成过知识库」）视作未就绪继续轮询。
+/// `min_history` = 代际门（引擎测试 wait_done_after 同款）：generate 接受
+/// 后任务异步启动，盘上 meta 可能仍是上一代 done——history 只在 done 时
+/// 追加，要求 history.len() > min_history 排除陈旧即时命中。
+async fn poll_tiangong_until(
+    api: &mut WsStream,
+    code_root: &str,
+    min_history: usize,
+    timeout: Duration,
+) -> Result<Value> {
+    let deadline = Instant::now() + timeout;
+    let mut last_err = String::new();
+    loop {
+        match wsapi_call_on(
+            api,
+            "tiangong",
+            "status",
+            json!({ "code_root": code_root }),
+            Duration::from_secs(10),
+        )
+        .await
+        {
+            Ok(data) => {
+                last_err.clear();
+                let meta = &data["meta"];
+                let history_len = meta["history"].as_array().map(|a| a.len()).unwrap_or(0);
+                match meta["status"].as_str().unwrap_or("") {
+                    "done" if history_len > min_history => return Ok(meta.clone()),
+                    "failed" | "cancelled" => {
+                        anyhow::bail!(
+                            "天工任务异常收口（{status}）: {meta}",
+                            status = meta["status"].as_str().unwrap_or("?")
+                        )
+                    }
+                    _ => {}
+                }
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "天工任务未在 {timeout:?} 内 done（引擎卡住或模型非桩）{}",
+            if last_err.is_empty() {
+                String::new()
+            } else {
+                format!("；末次 status 错误: {last_err}")
+            }
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// 从 meta.files.done 抽排序后的相对路径清单。
+fn tiangong_done_sorted(meta: &Value) -> Vec<String> {
+    let mut done: Vec<String> = meta["files"]["done"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    done.sort();
+    done
+}
+
+async fn tiangong_one_round(ws: &TestWorkspace) -> Result<(u64, String)> {
+    let start = Instant::now();
+    let code_root = ws.path().join("tiangong-code");
+    let info_root = ws.path().join("tiangong-kb");
+    // 清残留（上一轮/上次套件运行的夹具与知识库——效果面断言不读陈旧产物）。
+    let _ = std::fs::remove_dir_all(&code_root);
+    let _ = std::fs::remove_dir_all(&info_root);
+    std::fs::create_dir_all(code_root.join("src"))?;
+    std::fs::create_dir_all(code_root.join("docs"))?;
+    std::fs::write(code_root.join("src/a.rs"), "pub fn a() -> u32 { 1 }\n")?;
+    std::fs::write(code_root.join("src/b.rs"), "pub fn b() -> u32 { 2 }\n")?;
+    std::fs::write(
+        code_root.join("docs/guide.md"),
+        "# 使用指南\n\nbench 天工夹具文档（text-aggregate，不进逐文件摘要）。\n",
+    )?;
+    std::fs::write(code_root.join("README.md"), "# tiangong bench 夹具\n")?;
+    bench_git(&code_root, &["init"])?;
+    bench_git(&code_root, &["add", "-A"])?;
+    bench_git(
+        &code_root,
+        &[
+            "-c",
+            "user.name=bench",
+            "-c",
+            "user.email=bench@local",
+            "commit",
+            "-m",
+            "init",
+        ],
+    )?;
+    let head1 = bench_git_head(&code_root)?;
+
+    // config.knowledge.json 直写（引擎 generate 现读）。
+    let cfg_path = ws.workspace().join("config/config.knowledge.json");
+    std::fs::create_dir_all(cfg_path.parent().expect("config 父目录必在"))?;
+    std::fs::write(
+        &cfg_path,
+        json!({
+            "enabled": true,
+            "pairs": [{
+                "code_root": code_root.to_string_lossy(),
+                "info_root": info_root.to_string_lossy(),
+                "tiangong_load": "pointer",
+            }],
+        })
+        .to_string(),
+    )?;
+
+    let code_root_s = code_root.to_string_lossy().to_string();
+    let mut api = ws_connect(WS_PORT, AUTH_TOKEN).await?;
+    let flow = async {
+        // —— full：三阶段流水线（盘点→逐文件摘要→分层综合）——
+        wsapi_call_on(
+            &mut api,
+            "tiangong",
+            "generate",
+            json!({ "code_root": code_root_s, "mode": "full" }),
+            Duration::from_secs(10),
+        )
+        .await?;
+        let meta = poll_tiangong_until(&mut api, &code_root_s, 0, Duration::from_secs(60)).await?;
+        anyhow::ensure!(
+            meta["version"].as_u64() == Some(1),
+            "full 后版本应为 1: {meta}"
+        );
+        anyhow::ensure!(
+            meta["anchored_commit"].as_str() == Some(head1.as_str()),
+            "full 锚应=夹具 HEAD: {meta}"
+        );
+        anyhow::ensure!(
+            meta["anchored_dirty"].as_bool() == Some(false),
+            "夹具全提交后 anchored_dirty 应为 false: {meta}"
+        );
+        anyhow::ensure!(meta["incremental"].is_null(), "full 不应挂增量状态: {meta}");
+        let done = tiangong_done_sorted(&meta);
+        anyhow::ensure!(
+            done == vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+            "逐文件摘要应恰 2 个 .rs（README/docs 不进）: {done:?}"
+        );
+        anyhow::ensure!(
+            meta["files"]["gap"]
+                .as_array()
+                .is_some_and(|g| g.is_empty()),
+            "stub 链路不应有 gap: {meta}"
+        );
+        let a_md = std::fs::read_to_string(info_root.join("src/a.rs.md"))?;
+        anyhow::ensure!(
+            a_md.contains("src/a.rs") && a_md.contains("桩生成"),
+            "伴生摘要应含路径与桩标记: {a_md:?}"
+        );
+        anyhow::ensure!(
+            info_root.join("src/b.rs.md").exists(),
+            "src/b.rs.md 伴生缺席"
+        );
+        anyhow::ensure!(
+            info_root.join("src/TIANGONG.md").exists(),
+            "src/TIANGONG.md 目录综合缺席"
+        );
+        anyhow::ensure!(
+            !info_root.join("README.md.md").exists(),
+            "README.md 不应被逐文件摘要"
+        );
+        let root_md = std::fs::read_to_string(info_root.join("TIANGONG.md"))?;
+        anyhow::ensure!(
+            root_md.contains("## 子目录"),
+            "根 TIANGONG.md 应带「## 子目录」小节: {root_md:?}"
+        );
+
+        // —— incremental：改 a + 增 c → commit → 增量生成 ——
+        let mut a_src = std::fs::read_to_string(code_root.join("src/a.rs"))?;
+        a_src.push_str("pub fn a2() -> u32 { 3 }\n");
+        std::fs::write(code_root.join("src/a.rs"), a_src)?;
+        std::fs::write(code_root.join("src/c.rs"), "pub fn c() -> u32 { 4 }\n")?;
+        bench_git(&code_root, &["add", "-A"])?;
+        bench_git(
+            &code_root,
+            &[
+                "-c",
+                "user.name=bench",
+                "-c",
+                "user.email=bench@local",
+                "commit",
+                "-m",
+                "bench incremental",
+            ],
+        )?;
+        let head2 = bench_git_head(&code_root)?;
+        wsapi_call_on(
+            &mut api,
+            "tiangong",
+            "generate",
+            json!({ "code_root": code_root_s, "mode": "incremental" }),
+            Duration::from_secs(10),
+        )
+        .await?;
+        // 代际门：full 的 done 已在历史里（history.len()==1），增量 done
+        // 必须超出它才认（generate 接受 → 任务异步启动，盘上还是旧 done）。
+        let prev_history = meta["history"].as_array().map(|a| a.len()).unwrap_or(0);
+        let meta2 = poll_tiangong_until(
+            &mut api,
+            &code_root_s,
+            prev_history,
+            Duration::from_secs(60),
+        )
+        .await?;
+        anyhow::ensure!(
+            meta2["version"].as_u64() == Some(2),
+            "增量后版本应为 2: {meta2}"
+        );
+        anyhow::ensure!(
+            meta2["anchored_commit"].as_str() == Some(head2.as_str()),
+            "增量后锚应=目标提交: {meta2}"
+        );
+        anyhow::ensure!(
+            meta2["incremental"].is_null(),
+            "done 收口应置空增量状态: {meta2}"
+        );
+        let done2 = tiangong_done_sorted(&meta2);
+        // done 是累积语义（引擎同构：旧 done − 删除臂 ∪ 重摘要集）——
+        // 本夹具无删除臂：a 重摘要 + b 存量保留 + c 新增。
+        anyhow::ensure!(
+            done2
+                == vec![
+                    "src/a.rs".to_string(),
+                    "src/b.rs".to_string(),
+                    "src/c.rs".to_string()
+                ],
+            "增量后 done 应为 [改 a 重摘要, b 存量保留, 增 c 新增]: {done2:?}"
+        );
+        anyhow::ensure!(
+            info_root.join("src/c.rs.md").exists(),
+            "增量新文件伴生摘要缺席"
+        );
+        anyhow::ensure!(
+            info_root.join("src/a.rs.md").exists(),
+            "增量重摘要旧伴生缺席"
+        );
+        let root_md2 = std::fs::read_to_string(info_root.join("TIANGONG.md"))?;
+        anyhow::ensure!(
+            root_md2.contains("## 子目录"),
+            "增量后根 TIANGONG.md 应保留子目录小节: {root_md2:?}"
+        );
+        Ok(format!(
+            "full v1（锚 {}）→ incremental v2（锚 {}）",
+            &head1[..head1.len().min(10)],
+            &head2[..head2.len().min(10)],
+        ))
+    };
+    let note = flow.await;
+    let _ = api.close(None).await;
+    note.map(|n| (start.elapsed().as_millis() as u64, n))
+}
+
 // ---------------------------------------------------------------------------
 // 场景目录
 // ---------------------------------------------------------------------------
@@ -4283,6 +4611,10 @@ pub fn default_catalog() -> Vec<ScenarioSpec> {
         },
         ScenarioSpec {
             name: "mail_roundtrip",
+            runs: 1,
+        },
+        ScenarioSpec {
+            name: "tiangong_full_chain",
             runs: 1,
         },
     ]

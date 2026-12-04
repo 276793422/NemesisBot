@@ -304,6 +304,7 @@ fn knowledge_executor_env_parts_form_discrimination() {
                 info_root: info_root.to_string_lossy().to_string(),
                 tiangong_load: nemesis_config::knowledge::TIANGONG_LOAD_POINTER.to_string(),
             }],
+            tiangong: None,
         },
     )
     .expect("save mirror knowledge config");

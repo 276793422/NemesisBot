@@ -71,6 +71,11 @@ pub mod estop;
 // 实体路由（main=workspace config / selfbuilt=agent home config / 项目
 // 会话 v1 诚实报不支持）；写盘即热生效（KnowledgeHandle mtime 缓存）。
 pub mod knowledge;
+// 天工知识库生成面（tiangong feature 门控，2026-12-03 计划 B2）：
+// tiangong.list/generate/resume/cancel/status/history 六命令——引擎住
+// nemesisbot bin crate，本面走窄 trait 槽（gateway 装配注入，槽空诚实报）。
+#[cfg(feature = "tiangong")]
+pub mod tiangong;
 // 事件驱动唤醒管理面（events.status/rules.get/rules.save；`events` feature
 // 门控——读泵观测快照 + events.json 规则 CRUD；项1 P2）。
 #[cfg(feature = "events")]
@@ -334,6 +339,12 @@ pub fn register_all(router: &mut crate::ws_router::WsRouter) {
     // 知识库重定向管理面（天工系统 v1；无 feature 门控——nemesis-config
     // 核心类型恒编译，功能开关在配置层 fail-closed）。
     router.register(Arc::new(knowledge::KnowledgeHandler));
+    // 天工知识库生成面（`tiangong` feature 门控；引擎槽 gateway 装配注入，
+    // 槽空诚实报「未装配」——headless / 裁剪构建零波及）。
+    #[cfg(feature = "tiangong")]
+    {
+        router.register(Arc::new(tiangong::TiangongHandler));
+    }
     // 事件驱动唤醒管理面（`events` feature 门控；泵快照槽未装配诚实报）。
     #[cfg(feature = "events")]
     {

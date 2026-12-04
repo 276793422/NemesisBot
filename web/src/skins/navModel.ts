@@ -80,6 +80,8 @@ const ITEM_FEATURE: Record<string, string> = {
   events: 'EVENTS',
   // 目标管理面（目标系统，goals feature / VITE_FEATURE_GOALS）。
   goals: 'GOALS',
+  // 天工知识库生成面（天工系统 B2，tiangong feature / VITE_FEATURE_TIANGONG）。
+  tiangong: 'TIANGONG',
   // 更新页（selfupdate feature / VITE_FEATURE_SELFUPDATE 门控）：版本对照 +
   // 手动更新完整面；侧栏自更新长条保留快速入口（同 feature）。
   update: 'SELFUPDATE',
@@ -130,6 +132,10 @@ export const NAV_GROUPS: NavGroupModel[] = [
     title: '能力',
     items: [
       { id: 'memory', label: '记忆', route: '/memory', icon: 'M12 2a7 7 0 0 1 7 7c0 5.25-7 13-7 13S5 14.25 5 9a7 7 0 0 1 7-7z M12 9a1 1 0 1 0 0-2 1 1 0 0 0 0 2z' },
+      // 天工知识库生成（天工系统 B2，2026-12-03，tiangong feature 门控）：
+      // 项目代码根 → 知识库目录的引导文件生成/续跑/取消管理面；与记忆相邻
+      //（同为给 agent 本体装的「知识供给」域）。
+      { id: 'tiangong', label: '天工系统', route: '/tiangong', icon: 'M4 19.5A2.5 2.5 0 0 1 6.5 17H20 M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 4.5v15A2.5 2.5 0 0 1 6.5 19.5z' },
       { id: 'persona-shop', label: '人格超市', route: '/persona-shop', icon: 'M3 3h18v18H3V3zm3 3h12v3H6V6zm0 5h12v3H6v-3zm0 5h8v3H6v-3z' },
       // 人格文档编辑器（2026-11-30 恢复：identity.list/get/save 的唯一 UI
       // 入口，2026-06-12 人格市场上线时误删侧栏项与路由——后端命令与视图

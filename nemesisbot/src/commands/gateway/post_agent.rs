@@ -1689,6 +1689,21 @@ pub(crate) async fn init_post_agent(
         info!("[Gateway] goals evaluation engine armed");
     }
 
+    // 天工知识库引擎装配（2026-12-03 计划 B2）：引擎进程级单例 + 动态
+    // loop 槽调用器（agent 重启跟随最新 loop）+ SSE 泵（tiangong_event，
+    // Dashboard 天工页实时进度）+ WSAPI 面注入（模块级 OnceLock 槽）。
+    // 引擎 drop（gateway 停机）→ 泵自然退出，无常驻孤儿。
+    #[cfg(feature = "tiangong")]
+    {
+        crate::tiangong_gateway::spawn_tiangong_surface(
+            ctx.board_moderator_loop.clone(),
+            std::sync::Arc::clone(&shared_resources.estop),
+            shared_resources.workspace_dir(),
+            web_server.event_hub().clone(),
+        );
+        info!("[Gateway] tiangong engine armed");
+    }
+
     // 后台进程实时输出：同一 B4 注册表 Arc 注入 web 侧
     // ——background.* WSAPI 与 agent 工具通道（background_start 等）同源，
     // 操作员在 Dashboard 看到的就是 agent 起的那些进程。

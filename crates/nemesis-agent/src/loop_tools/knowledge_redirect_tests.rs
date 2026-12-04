@@ -62,6 +62,7 @@ fn kb_env_multi() -> KbEnv {
         &KnowledgeConfig {
             enabled: true,
             pairs: vec![pair(&code_a, &info_a), pair(&code_b, &info_b)],
+            tiangong: None,
         },
     )
     .unwrap();
@@ -659,6 +660,7 @@ fn hot_reload_new_pair_takes_effect_without_rebuild() {
         &KnowledgeConfig {
             enabled: true,
             pairs: vec![pair(&env.code_a, &env.info_a)],
+            tiangong: None,
         },
     )
     .unwrap();
@@ -695,6 +697,7 @@ fn hot_reload_new_pair_takes_effect_without_rebuild() {
             pair(&env.code_a, &env.info_a),
             pair(&env.code_b, &env.info_b),
         ],
+        tiangong: None,
     };
     save_knowledge_config(&config_path, &cfg_ab).unwrap();
     let mut rewrote = 0;
@@ -848,5 +851,134 @@ fn preview_without_knowledge_declares_raw_path() {
         target.to_string_lossy(),
         "无句柄 = 旧 preview 行为（原样路径声明）"
     );
+    let _ = std::fs::remove_dir_all(&env._tmp);
+}
+
+// ---------------------------------------------------------------------------
+// list_dir 知识库合并视图（2026-12-04 A）：写恒镜像后 list 验证链自洽
+// ---------------------------------------------------------------------------
+
+/// 镜像-only 条目在 list 输出可见（形态 A 根修：LLM 写镜像 → list 确认
+/// 成功，不再触发重写循环）。
+#[tokio::test]
+async fn list_dir_shows_mirror_only_entries() {
+    let env = kb_env_multi();
+    let mirror_dir = env.info_a.join("kb");
+    std::fs::create_dir_all(&mirror_dir).unwrap();
+    std::fs::write(mirror_dir.join("TIANGONG.md"), "# map").unwrap();
+
+    let tool = ListDirectoryTool::with_boundary(env.boundary.clone())
+        .with_knowledge(Some(env.handle.clone()));
+    let args = serde_json::json!({ "path": env.code_a.join("kb").to_string_lossy() }).to_string();
+    let out = tool.execute(&args, &ctx()).await.unwrap();
+    assert!(
+        out.contains("TIANGONG.md"),
+        "镜像条目应并入 list 输出: {out}"
+    );
+    let _ = std::fs::remove_dir_all(&env._tmp);
+}
+
+/// 本地同名剔除：物理已在的名字不因镜像重复出现（合并视图不打标记、
+/// 不重复列出）。
+#[tokio::test]
+async fn list_dir_dedupes_physical_names() {
+    let env = kb_env_multi();
+    std::fs::write(env.code_a.join("local.txt"), "phys").unwrap();
+    std::fs::write(env.info_a.join("local.txt"), "mirror dup").unwrap();
+    std::fs::write(env.info_a.join("mirror.txt"), "mirror only").unwrap();
+
+    let tool = ListDirectoryTool::with_boundary(env.boundary.clone())
+        .with_knowledge(Some(env.handle.clone()));
+    let args = serde_json::json!({ "path": env.code_a.to_string_lossy() }).to_string();
+    let out = tool.execute(&args, &ctx()).await.unwrap();
+    assert_eq!(
+        out.matches("local.txt").count(),
+        1,
+        "本地同名只出现一次: {out}"
+    );
+    assert!(out.contains("mirror.txt"), "{out}");
+    let _ = std::fs::remove_dir_all(&env._tmp);
+}
+
+/// disabled 热生效：handle mtime 缓存重读 config（enabled=false）后镜像
+/// 条目退出视图——物理目录照常列出。
+#[tokio::test]
+async fn list_dir_disabled_config_drops_mirror_entries() {
+    let env = kb_env_multi();
+    std::fs::write(env.info_a.join("TIANGONG.md"), "# map").unwrap();
+
+    let tool = ListDirectoryTool::with_boundary(env.boundary.clone())
+        .with_knowledge(Some(env.handle.clone()));
+    let root_args = serde_json::json!({ "path": env.code_a.to_string_lossy() }).to_string();
+    let before = tool.execute(&root_args, &ctx()).await.unwrap();
+    assert!(before.contains("TIANGONG.md"), "{before}");
+
+    // 改盘上 config：enabled=false（mtime 变化 → handle 重读）。
+    let config_path = env.ws.join("config").join("config.knowledge.json");
+    save_knowledge_config(
+        &config_path,
+        &KnowledgeConfig {
+            enabled: false,
+            pairs: vec![
+                pair(&env.code_a, &env.info_a),
+                pair(&env.code_b, &env.info_b),
+            ],
+            tiangong: None,
+        },
+    )
+    .unwrap();
+    let after = tool.execute(&root_args, &ctx()).await.unwrap();
+    assert!(
+        !after.contains("TIANGONG.md"),
+        "disabled 后镜像条目应退出: {after}"
+    );
+    let _ = std::fs::remove_dir_all(&env._tmp);
+}
+
+/// knowledge=None 旁路零回归锁：无句柄 → 镜像条目不出现、原报错/输出
+/// 行为与旧实现一致。
+#[tokio::test]
+async fn list_dir_without_knowledge_is_legacy_behavior() {
+    let env = kb_env_multi();
+    std::fs::write(env.info_a.join("TIANGONG.md"), "# map").unwrap();
+    std::fs::write(env.code_a.join("only.txt"), "x").unwrap();
+
+    let tool = ListDirectoryTool::with_boundary(env.boundary.clone());
+    let args = serde_json::json!({ "path": env.code_a.to_string_lossy() }).to_string();
+    let out = tool.execute(&args, &ctx()).await.unwrap();
+    assert!(out.contains("only.txt"), "{out}");
+    assert!(!out.contains("TIANGONG.md"), "无句柄不应合并镜像: {out}");
+
+    // 不存在目录 → 原报错文案。
+    let missing =
+        serde_json::json!({ "path": env.code_a.join("nope").to_string_lossy() }).to_string();
+    let err = tool.execute(&missing, &ctx()).await.unwrap_err();
+    assert!(err.starts_with("Directory not found: "), "{err}");
+    let _ = std::fs::remove_dir_all(&env._tmp);
+}
+
+/// 纯镜像目录臂：本地目录缺席但镜像同 rel 目录有货（天工分层综合建的
+/// 文档目录）→ 列镜像条目而非报错；虚构目录（镜像也空）维持原报错。
+#[tokio::test]
+async fn list_dir_pure_mirror_dir_lists_instead_of_error() {
+    let env = kb_env_multi();
+    let mirror_dir = env.info_a.join("synth").join("deep");
+    std::fs::create_dir_all(&mirror_dir).unwrap();
+    std::fs::write(mirror_dir.join("note.md"), "n").unwrap();
+
+    let tool = ListDirectoryTool::with_boundary(env.boundary.clone())
+        .with_knowledge(Some(env.handle.clone()));
+    // 本地 code_a/synth/deep 不存在，镜像有货 → 列出。
+    let args =
+        serde_json::json!({ "path": env.code_a.join("synth").join("deep").to_string_lossy() })
+            .to_string();
+    let out = tool.execute(&args, &ctx()).await.unwrap();
+    assert!(out.contains("note.md"), "纯镜像目录应列出: {out}");
+
+    // 虚构目录（镜像也无）→ 原报错文案逐字节。
+    let missing =
+        serde_json::json!({ "path": env.code_a.join("ghost").to_string_lossy() }).to_string();
+    let err = tool.execute(&missing, &ctx()).await.unwrap_err();
+    assert!(err.starts_with("Directory not found: "), "{err}");
     let _ = std::fs::remove_dir_all(&env._tmp);
 }

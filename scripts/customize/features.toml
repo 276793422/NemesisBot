@@ -286,6 +286,18 @@ desc = "plugin_mail（SMTP/POP3 服务端 + 发信 + 按地址分库）+ mail.* 
 category = "subsystems"
 default = true
 
+# NOTE: `tiangong` 天工知识库引擎（2026-12-03）：三阶段流水线（盘点→逐文件
+# 摘要→分层综合）程序主导生成知识库（config.knowledge.json pairs 的
+# TIANGONG.md/伴生摘要由引擎产出）。穿透 nemesis-web/tiangong = tiangong.*
+# WSAPI + 天工页（VITE_FEATURE_TIANGONG 同闸）。关 = 引擎不装配、WSAPI
+# 消失；v1 知识库声明注入面不受影响（重定向照常，只是生成面缺席）。
+[[feature]]
+id = "tiangong"
+label = "天工知识库引擎"
+desc = "程序主导生成项目知识库（三阶段流水线 + 增量更新 + 保险丝 + 天工管理页）。IoT/无知识库场景可关"
+category = "subsystems"
+default = true
+
 [[feature]]
 id = "voice"
 label = "语音管线"

@@ -401,7 +401,12 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
         );
         tools.insert(
             "list_dir".to_string(),
-            Box::new(ListDirectoryTool::with_boundary(boundary.clone())),
+            Box::new(
+                ListDirectoryTool::with_boundary(boundary.clone())
+                    // 知识库合并视图（2026-12-04 A）：镜像条目并入 list
+                    // 输出，写恒镜像后的 list 验证链自洽。
+                    .with_knowledge(config.knowledge.clone()),
+            ),
         );
         tools.insert(
             "delete_file".to_string(),
@@ -423,7 +428,8 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
         );
     } else if config.knowledge.is_some() {
         // 无边界但注入了 knowledge 的形态（当前装配点不产生，防御完整）：
-        // 四工具仍以无界 default() 形态接线重定向（绝对路径改写不依赖边界）。
+        // 文件工具仍以无界 default() 形态接线重定向（绝对路径改写不依赖
+        // 边界）；list_dir 同批（2026-12-04 合并视图同源）。
         let k = config.knowledge.clone();
         tools.insert(
             "write_file".to_string(),
@@ -439,7 +445,11 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
         );
         tools.insert(
             "read_file".to_string(),
-            Box::new(ReadFileTool::default().with_knowledge(k)),
+            Box::new(ReadFileTool::default().with_knowledge(k.clone())),
+        );
+        tools.insert(
+            "list_dir".to_string(),
+            Box::new(ListDirectoryTool::default().with_knowledge(k)),
         );
     }
 

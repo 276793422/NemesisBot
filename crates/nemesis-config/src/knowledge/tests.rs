@@ -56,6 +56,7 @@ fn test_validate_rejects_relative_and_unknown_mode_and_overlap() {
             info_root: abs_root("info"),
             tiangong_load: TIANGONG_LOAD_POINTER.into(),
         }],
+        tiangong: None,
     };
     assert!(validate_knowledge_config(&base).is_ok());
 
@@ -67,6 +68,7 @@ fn test_validate_rejects_relative_and_unknown_mode_and_overlap() {
             info_root: abs_root("info"),
             tiangong_load: "pointer".into(),
         }],
+        tiangong: None,
     };
     assert!(validate_knowledge_config(&rel).is_err());
 
@@ -78,6 +80,7 @@ fn test_validate_rejects_relative_and_unknown_mode_and_overlap() {
             info_root: abs_root("info"),
             tiangong_load: "eager".into(),
         }],
+        tiangong: None,
     };
     assert!(validate_knowledge_config(&bad_mode).is_err());
 
@@ -96,6 +99,7 @@ fn test_validate_rejects_relative_and_unknown_mode_and_overlap() {
                 tiangong_load: "pointer".into(),
             },
         ],
+        tiangong: None,
     };
     assert!(validate_knowledge_config(&overlap).is_err());
 
@@ -114,6 +118,7 @@ fn test_validate_rejects_relative_and_unknown_mode_and_overlap() {
                 tiangong_load: "pointer".into(),
             },
         ],
+        tiangong: None,
     };
     assert!(validate_knowledge_config(&not_overlap).is_ok());
 }
@@ -129,6 +134,7 @@ fn test_save_load_roundtrip() {
             info_root: abs_root("work_info"),
             tiangong_load: TIANGONG_LOAD_FULL.into(),
         }],
+        tiangong: None,
     };
     save_knowledge_config(&path, &cfg).unwrap();
     let loaded = load_knowledge_config(&path);
@@ -166,6 +172,7 @@ fn test_save_rejects_invalid_before_write() {
             info_root: abs_root("info"),
             tiangong_load: "pointer".into(),
         }],
+        tiangong: None,
     };
     assert!(save_knowledge_config(&path, &bad).is_err());
     // 校验失败不落盘。
@@ -203,6 +210,7 @@ fn test_validate_rejects_control_chars_in_roots() {
             info_root: info.into(),
             tiangong_load: TIANGONG_LOAD_POINTER.into(),
         }],
+        tiangong: None,
     };
     // LF 注入形态（绝对路径形态合法，控制字符拒绝）——code / info 双侧。
     let lf_code = format!("{}/kb\nOpenFilePath=C:", abs_root("code"));
@@ -227,6 +235,7 @@ fn test_validate_caps_pair_count() {
                 tiangong_load: TIANGONG_LOAD_POINTER.into(),
             })
             .collect(),
+        tiangong: None,
     };
     assert!(validate_knowledge_config(&mk(MAX_KNOWLEDGE_PAIRS)).is_ok());
     assert!(validate_knowledge_config(&mk(MAX_KNOWLEDGE_PAIRS + 1)).is_err());
@@ -246,6 +255,7 @@ fn test_validate_rejects_padded_and_trailing_dot_roots() {
             info_root: info.into(),
             tiangong_load: TIANGONG_LOAD_POINTER.into(),
         }],
+        tiangong: None,
     };
     // 尾随空白（全平台）：code / info 双侧。夹具走 abs_root（平台中立
     // 绝对路径，BUG-20261201-145）：硬编码 C:/ 形态在 Linux 是相对路径，
@@ -269,4 +279,109 @@ fn test_validate_rejects_padded_and_trailing_dot_roots() {
     {
         assert!(validate_knowledge_config(&mk(&format!("{clean_code}."), &clean_info)).is_ok());
     }
+}
+
+// ── 天工段（2026-12-03 天工系统计划 §六）─────────────────────────────────
+
+/// 缺省键 = None（引擎按全缺省运行；老配置零迁移）。
+#[test]
+fn test_tiangong_section_absent_defaults_to_none() {
+    let v: KnowledgeConfig = serde_json::from_str(r#"{"enabled":true,"pairs":[]}"#).unwrap();
+    assert!(v.tiangong.is_none());
+}
+
+/// typed 字段随 wire 回传即保真（round-trip 保留——抹键回归锁，B2 弹窗
+/// 展开既有 config 修复的 handler 侧断言同源）。
+#[test]
+fn test_tiangong_section_roundtrip_preserved() {
+    let raw = r#"{"enabled":true,"pairs":[],"tiangong":{"max_files_per_run":100,"concurrency":2,"file_retry":3,"single_file_read_cap_bytes":1024}}"#;
+    let v: KnowledgeConfig = serde_json::from_str(raw).unwrap();
+    let t = v.tiangong.as_ref().expect("tiangong 段应解析在场");
+    assert_eq!(t.max_files_per_run, 100);
+    assert_eq!(t.concurrency, 2);
+    assert_eq!(t.file_retry, 3);
+    assert_eq!(t.single_file_read_cap_bytes, 1024);
+    // 序列化回读逐字段不变。
+    let body = serde_json::to_string(&v).unwrap();
+    let v2: KnowledgeConfig = serde_json::from_str(&body).unwrap();
+    assert_eq!(v.tiangong, v2.tiangong);
+}
+
+/// 段落形状非法（"tiangong": "yes"）→ 整份 config 解析失败 → load 按
+/// 关闭处理（fail-closed 契约，不特殊豁免；计划 §六已知形态注记）。
+#[test]
+fn test_tiangong_bad_shape_fails_whole_config_fail_closed() {
+    let v = load_knowledge_config(&tmp_dir("bad_shape").join("cfg.json"));
+    assert!(!v.enabled, "缺席配置 = 关闭");
+    // 手写坏形状文件。
+    let dir = tmp_dir("bad_shape2");
+    let p = dir.join("config.knowledge.json");
+    std::fs::write(&p, r#"{"enabled":true,"pairs":[],"tiangong":"yes"}"#).unwrap();
+    let v = load_knowledge_config(&p);
+    assert!(!v.enabled, "形状非法 = 整体关闭（fail-closed）");
+    assert!(v.tiangong.is_none());
+}
+
+/// 缺键字段走 per-field default（部分覆盖合法）。
+#[test]
+fn test_tiangong_partial_fields_take_defaults() {
+    let v: KnowledgeConfig =
+        serde_json::from_str(r#"{"enabled":true,"pairs":[],"tiangong":{"concurrency":8}}"#)
+            .unwrap();
+    let t = v.tiangong.as_ref().expect("段应在场");
+    assert_eq!(t.concurrency, 8);
+    assert_eq!(t.max_files_per_run, 2000);
+    assert_eq!(t.file_retry, 2);
+    assert_eq!(t.single_file_read_cap_bytes, 524_288);
+}
+
+/// 保存面数值校验：并发/重试 0 拒绝；cap 0 与超 16MiB 拒绝；
+/// max_files_per_run=0（不限）合法。
+#[test]
+fn test_validate_rejects_bad_tiangong_numbers() {
+    let mk = |t: TiangongConfig| KnowledgeConfig {
+        enabled: true,
+        pairs: vec![KnowledgePair {
+            code_root: abs_root("code"),
+            info_root: abs_root("info"),
+            tiangong_load: TIANGONG_LOAD_POINTER.into(),
+        }],
+        tiangong: Some(t),
+    };
+    assert!(validate_knowledge_config(&mk(TiangongConfig::default())).is_ok());
+    assert!(
+        validate_knowledge_config(&mk(TiangongConfig {
+            max_files_per_run: 0,
+            ..TiangongConfig::default()
+        }))
+        .is_ok()
+    );
+    assert!(
+        validate_knowledge_config(&mk(TiangongConfig {
+            concurrency: 0,
+            ..TiangongConfig::default()
+        }))
+        .is_err()
+    );
+    assert!(
+        validate_knowledge_config(&mk(TiangongConfig {
+            file_retry: 0,
+            ..TiangongConfig::default()
+        }))
+        .is_err()
+    );
+    assert!(
+        validate_knowledge_config(&mk(TiangongConfig {
+            single_file_read_cap_bytes: 0,
+            ..TiangongConfig::default()
+        }))
+        .is_err()
+    );
+    assert!(
+        validate_knowledge_config(&mk(TiangongConfig {
+            single_file_read_cap_bytes: TIANGONG_READ_CAP_MAX_BYTES + 1,
+            ..TiangongConfig::default()
+        }))
+        .is_err()
+    );
 }

@@ -18,17 +18,16 @@
 import { ref } from 'vue'
 import { useWSAPI } from '../../composables/useWSAPI'
 import { useToast } from '../../composables/useToast'
+import {
+  isPairValid,
+  normalizePairRows,
+  saveKnowledgeConfig,
+  validatePairRows,
+} from './knowledgeConfig'
+import type { KnowledgeConfigFront, KnowledgePair } from './knowledgeConfig'
 
-export interface KnowledgePair {
-  code_root: string
-  info_root: string
-  tiangong_load: string
-}
-
-export interface KnowledgeConfigFront {
-  enabled: boolean
-  pairs: KnowledgePair[]
-}
+// 类型经本组件再导出（SessionResourcesPanel 等既有导入面兼容）。
+export type { KnowledgeConfigFront, KnowledgePair }
 
 const props = defineProps<{
   /** 会话 id（空 = 主对话）。 */
@@ -50,27 +49,9 @@ const { request } = useWSAPI()
 const toast = useToast()
 
 const enabled = ref(props.config?.enabled ?? false)
-const pairs = ref<KnowledgePair[]>(
-  (props.config?.pairs ?? []).map(p => ({
-    code_root: p.code_root ?? '',
-    info_root: p.info_root ?? '',
-    tiangong_load: p.tiangong_load === 'full' ? 'full' : 'pointer',
-  })),
-)
+const pairs = ref<KnowledgePair[]>(normalizePairRows(props.config?.pairs))
 const inlineError = ref('')
 const busy = ref(false)
-
-/** 绝对路径形态：Windows 盘符或 POSIX 根（仅形态校验，存在性/重叠由
- *  后端 validate_knowledge_config 权威判定）。 */
-function isAbsolutePath(p: string): boolean {
-  return /^[A-Za-z]:[\\/]/.test(p) || p.startsWith('/')
-}
-
-/** 有效配对：两路径都填且都是绝对路径形态。 */
-function isPairValid(p: KnowledgePair): boolean {
-  return !!p.code_root.trim() && !!p.info_root.trim()
-    && isAbsolutePath(p.code_root.trim()) && isAbsolutePath(p.info_root.trim())
-}
 
 /** 关窗校验（用户裁决）：开关开着但没有任何有效配对 → 阻止并提示。 */
 function guardClose(): boolean {
@@ -96,38 +77,27 @@ function onCancel() {
 
 async function save() {
   inlineError.value = ''
-  // 形态前置校验（后端 validate 是权威，这里先拦明显残缺降低往返）。
-  for (let i = 0; i < pairs.value.length; i++) {
-    const p = pairs.value[i]
-    if (!p.code_root.trim() && !p.info_root.trim()) continue // 空行跳过（保存时剔除）
-    if (!isAbsolutePath(p.code_root.trim()) || !isAbsolutePath(p.info_root.trim())) {
-      inlineError.value = `配对 ${i + 1}：项目目录与知识库目录都必须是绝对路径（如 C:\\works\\proj 或 /home/me/kb）`
-      return
-    }
+  const preErr = validatePairRows(pairs.value)
+  if (preErr) {
+    inlineError.value = preErr
+    return
   }
   if (!guardClose()) return
-  const kept = pairs.value
-    .filter(p => p.code_root.trim() || p.info_root.trim())
-    .map(p => ({
-      code_root: p.code_root.trim(),
-      info_root: p.info_root.trim(),
-      tiangong_load: p.tiangong_load === 'full' ? 'full' : 'pointer',
-    }))
   if (busy.value) return
   busy.value = true
   try {
-    await request('knowledge', 'set', {
-      session_id: props.sessionId || '',
-      config: { enabled: enabled.value, pairs: kept },
-    })
+    // 共享保存逻辑：spread 既有配置透传其余键（tiangong 段等），knowledge.set
+    // 是 typed 整档保存，回传缺键 = 静默抹段（逻辑单一真相源：knowledgeConfig.ts）。
+    const merged = await saveKnowledgeConfig(request, props.sessionId || '', props.config, enabled.value, pairs.value)
     toast.success('知识库配置已保存（声明与重定向热生效；项目与知识库目录围栏放行重启网关后生效）')
-    emit('saved', { enabled: enabled.value, pairs: kept })
+    emit('saved', merged)
   } catch (e: unknown) {
     toast.error(typeof e === 'string' ? e : (e as Error)?.message || '保存失败')
   } finally {
     busy.value = false
   }
 }
+
 </script>
 
 <template>

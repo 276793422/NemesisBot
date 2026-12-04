@@ -32,6 +32,7 @@ fn test_redirect_disabled_is_identity() {
     let cfg = KnowledgeConfig {
         enabled: false,
         pairs: vec![pair("C:/code", "C:/info", TIANGONG_LOAD_POINTER)],
+        tiangong: None,
     };
     let p = Path::new("C:/code/src/AGENTS.md");
     assert_eq!(
@@ -49,6 +50,7 @@ fn test_redirect_write_three_files_hit_mirror() {
     let cfg = KnowledgeConfig {
         enabled: true,
         pairs: vec![pair("C:/code", "C:/info", TIANGONG_LOAD_POINTER)],
+        tiangong: None,
     };
     // 三件套写恒镜像（无盘上文件也改写——create-or-edit 纯词法）。
     for name in INSTRUCTION_FILE_NAMES {
@@ -94,6 +96,7 @@ fn test_redirect_read_three_files_needs_real_mirror_else_local_fallback() {
             &info.to_string_lossy(),
             TIANGONG_LOAD_POINTER,
         )],
+        tiangong: None,
     };
     let p = code.join("src").join("TIANGONG.md");
     let mirror = info.join("src").join("TIANGONG.md");
@@ -134,6 +137,7 @@ fn test_redirect_instruction_read_mirror_wins_over_local() {
             &info.to_string_lossy(),
             TIANGONG_LOAD_POINTER,
         )],
+        tiangong: None,
     };
     let p = code.join("AGENTS.md");
     assert_eq!(
@@ -165,6 +169,7 @@ fn test_redirect_regular_file_read_local_first_then_mirror() {
             &info.to_string_lossy(),
             TIANGONG_LOAD_POINTER,
         )],
+        tiangong: None,
     };
     let p = code.join("docs").join("design.md");
     let mirror = info.join("docs").join("design.md");
@@ -210,6 +215,7 @@ fn test_redirect_regular_file_write_never_mirrors() {
             &info.to_string_lossy(),
             TIANGONG_LOAD_POINTER,
         )],
+        tiangong: None,
     };
     let p = code.join("src").join("main.rs");
     assert_eq!(
@@ -227,6 +233,7 @@ fn test_redirect_code_root_exact_layer() {
     let cfg = KnowledgeConfig {
         enabled: true,
         pairs: vec![pair("C:/code", "C:/info", TIANGONG_LOAD_POINTER)],
+        tiangong: None,
     };
     let p = Path::new("C:/code/TIANGONG.md");
     assert_eq!(
@@ -241,6 +248,7 @@ fn test_redirect_relative_path_identity() {
     let cfg = KnowledgeConfig {
         enabled: true,
         pairs: vec![pair("C:/code", "C:/info", TIANGONG_LOAD_POINTER)],
+        tiangong: None,
     };
     let p = Path::new("src/AGENTS.md");
     assert_eq!(
@@ -259,6 +267,7 @@ fn test_redirect_half_component_no_false_prefix() {
     let cfg = KnowledgeConfig {
         enabled: true,
         pairs: vec![pair("C:/a/b", "C:/info", TIANGONG_LOAD_POINTER)],
+        tiangong: None,
     };
     let p = Path::new("C:/a/bc/AGENTS.md");
     assert_eq!(
@@ -274,6 +283,7 @@ fn test_redirect_windows_case_insensitive_subtree() {
     let cfg = KnowledgeConfig {
         enabled: true,
         pairs: vec![pair("C:/Code", "C:/info", TIANGONG_LOAD_POINTER)],
+        tiangong: None,
     };
     let p = Path::new("C:/code/src/CLAUDE.md");
     if cfg!(windows) {
@@ -310,6 +320,7 @@ fn test_redirect_windows_case_variant_trio_name_normalized() {
             &info.to_string_lossy(),
             TIANGONG_LOAD_POINTER,
         )],
+        tiangong: None,
     };
     let variant = code.join("agents.md"); // 小写变体
     if cfg!(windows) {
@@ -365,6 +376,7 @@ fn test_redirect_dotdot_components_lexically_normalized() {
     let cfg = KnowledgeConfig {
         enabled: true,
         pairs: vec![pair("C:/code", "C:/info", TIANGONG_LOAD_POINTER)],
+        tiangong: None,
     };
     let p = Path::new("C:/code/src/../TIANGONG.md");
     assert_eq!(
@@ -410,6 +422,7 @@ fn test_redirect_dotdot_net_escape_out_of_subtree_passthrough() {
             &info.to_string_lossy(),
             TIANGONG_LOAD_POINTER,
         )],
+        tiangong: None,
     };
     // 形态一：code_root 根下两级净 `..` ×3——真实落点 dir/AGENTS.md
     // （code 子树外）。修复前镜像归一后落 dir/AGENTS.md（越出 info_root）。
@@ -430,6 +443,7 @@ fn test_redirect_dotdot_net_escape_out_of_subtree_passthrough() {
             &dir.join("kb").to_string_lossy(),
             TIANGONG_LOAD_POINTER,
         )],
+        tiangong: None,
     };
     let p2 = dir.join("ws/proj/a/b/../../../AGENTS.md");
     assert_eq!(
@@ -489,6 +503,7 @@ fn test_decl_pointer_root_hit() {
             "C:/unused_info",
             TIANGONG_LOAD_POINTER,
         )],
+        tiangong: None,
     };
     let section = knowledge_decl_section(&cfg).unwrap();
     assert!(section.starts_with("# 天工"), "{section}");
@@ -505,6 +520,7 @@ fn test_decl_no_pairs_is_none() {
     let cfg = KnowledgeConfig {
         enabled: true,
         pairs: vec![],
+        tiangong: None,
     };
     assert!(knowledge_decl_section(&cfg).is_none());
 }
@@ -514,6 +530,7 @@ fn test_decl_no_hit_is_none() {
     let cfg = KnowledgeConfig {
         enabled: true,
         pairs: vec![pair("C:/code", "C:/info", TIANGONG_LOAD_POINTER)],
+        tiangong: None,
     };
     assert!(knowledge_decl_section(&cfg).is_none());
 }
@@ -532,6 +549,7 @@ fn test_decl_multi_layer_merged_with_annotation() {
             "C:/unused_info",
             TIANGONG_LOAD_POINTER,
         )],
+        tiangong: None,
     };
     let section = knowledge_decl_section(&cfg).unwrap();
     assert_eq!(section.matches("# 天工").count(), 1, "{section}");
@@ -558,6 +576,7 @@ fn test_decl_mirror_fallback_hit() {
             &info.to_string_lossy(),
             TIANGONG_LOAD_POINTER,
         )],
+        tiangong: None,
     };
     let section = knowledge_decl_section(&cfg).unwrap();
     assert!(section.starts_with("# 天工"), "{section}");
@@ -590,6 +609,7 @@ fn test_decl_pointer_annotation_root_miss_subdirs_only() {
             &info.to_string_lossy(),
             TIANGONG_LOAD_POINTER,
         )],
+        tiangong: None,
     };
     let section = knowledge_decl_section(&cfg).unwrap();
     assert!(section.contains("存在层级：docs、src"), "{section}");
@@ -621,6 +641,7 @@ fn test_decl_root_layer_key_subdir_collision_not_root_only() {
             &info.to_string_lossy(),
             TIANGONG_LOAD_POINTER,
         )],
+        tiangong: None,
     };
     let section = knowledge_decl_section(&cfg).unwrap();
     assert!(section.starts_with("# 天工"), "{section}");
@@ -650,6 +671,7 @@ fn test_decl_root_layer_key_dedup_display_names() {
             &info.to_string_lossy(),
             TIANGONG_LOAD_POINTER,
         )],
+        tiangong: None,
     };
     let section = knowledge_decl_section(&cfg).unwrap();
     assert!(section.contains("存在层级：根目录"), "{section}");
@@ -673,6 +695,7 @@ fn test_decl_pointer_root_only_hit_no_annotation() {
             "C:/unused_info",
             TIANGONG_LOAD_POINTER,
         )],
+        tiangong: None,
     };
     let section = knowledge_decl_section(&cfg).unwrap();
     assert!(section.starts_with("# 天工"), "{section}");
@@ -699,6 +722,7 @@ fn test_decl_mirror_root_and_sub_hit() {
             &info.to_string_lossy(),
             TIANGONG_LOAD_POINTER,
         )],
+        tiangong: None,
     };
     let section = knowledge_decl_section(&cfg).unwrap();
     assert!(section.contains("存在层级：根目录、src"), "{section}");
@@ -717,6 +741,7 @@ fn test_decl_full_mode_injects_content_with_path() {
             "C:/unused_info",
             TIANGONG_LOAD_FULL,
         )],
+        tiangong: None,
     };
     let section = knowledge_decl_section(&cfg).unwrap();
     assert!(section.contains("全文注入，full 模式"), "{section}");
@@ -741,6 +766,7 @@ fn test_decl_full_mode_oversize_degrades_to_pointer() {
             "C:/unused_info",
             TIANGONG_LOAD_FULL,
         )],
+        tiangong: None,
     };
     let section = knowledge_decl_section(&cfg).unwrap();
     assert!(
@@ -825,6 +851,7 @@ fn test_decl_full_mode_scoped_to_source_pair_not_any() {
                 TIANGONG_LOAD_FULL,
             ),
         ],
+        tiangong: None,
     };
     let section = knowledge_decl_section(&cfg).unwrap();
     assert!(section.starts_with("# 天工"), "{section}");
@@ -848,6 +875,7 @@ fn test_decl_full_requires_pair_mode_pointer_stays_pointer() {
             "C:/ui",
             TIANGONG_LOAD_POINTER,
         )],
+        tiangong: None,
     };
     let section = knowledge_decl_section(&cfg).unwrap();
     assert!(section.starts_with("# 天工"));
@@ -871,6 +899,7 @@ fn test_decl_full_mirror_source_uses_pair_mode() {
             &info.to_string_lossy(),
             TIANGONG_LOAD_FULL,
         )],
+        tiangong: None,
     };
     let section = knowledge_decl_section(&cfg).unwrap();
     assert!(section.contains("全文注入"), "{section}");
@@ -898,6 +927,7 @@ fn test_decl_full_mode_prefers_mirror_when_both_exist() {
             &info.to_string_lossy(),
             TIANGONG_LOAD_FULL,
         )],
+        tiangong: None,
     };
     let section = knowledge_decl_section(&cfg).unwrap();
     assert!(section.contains("# 镜像新版"), "{section}");
@@ -942,6 +972,7 @@ fn test_decl_multi_pair_same_name_layer_dedup() {
                 TIANGONG_LOAD_POINTER,
             ),
         ],
+        tiangong: None,
     };
     let section = knowledge_decl_section(&cfg).unwrap();
     assert!(section.starts_with("# 天工"), "{section}");
@@ -1222,4 +1253,169 @@ fn test_global_write_through_roots_project_mirror_contributes() {
         "项目镜像 home 的 enabled 配对 → 双根进全局写穿透集（无特判天然覆盖）"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------- mirror_dir_missing_entries（list_dir 知识库合并视图） ----------
+// 2026-12-04 用户拍板 A：物理列表并入镜像条目（本地缺席补进、跨 pair
+// 去重、不打来源标记）。纯函数但含 read_dir IO——命中类断言一律真目录。
+
+fn cfg_enabled(pairs: Vec<KnowledgePair>) -> KnowledgeConfig {
+    KnowledgeConfig {
+        enabled: true,
+        pairs,
+        tiangong: None,
+    }
+}
+
+#[test]
+fn test_mirror_listing_disabled_is_empty() {
+    let cfg = KnowledgeConfig {
+        enabled: false,
+        pairs: vec![pair("C:/code", "C:/info", TIANGONG_LOAD_POINTER)],
+        tiangong: None,
+    };
+    let names = std::collections::HashSet::new();
+    assert!(mirror_dir_missing_entries(Path::new("C:/code"), &names, &cfg).is_empty());
+}
+
+#[test]
+fn test_mirror_listing_outside_subtree_is_empty() {
+    let cfg = cfg_enabled(vec![pair("C:/code", "C:/info", TIANGONG_LOAD_POINTER)]);
+    let names = std::collections::HashSet::new();
+    // 子树外（兄弟目录 / 前缀字符串相同但组件不同）。
+    assert!(mirror_dir_missing_entries(Path::new("C:/other"), &names, &cfg).is_empty());
+    assert!(mirror_dir_missing_entries(Path::new("C:/code-x"), &names, &cfg).is_empty());
+}
+
+#[test]
+fn test_mirror_listing_root_and_subdir_entries() {
+    let dir = tmp_dir("mirror_listing_tree");
+    let code = dir.join("code");
+    let info = dir.join("info");
+    std::fs::create_dir_all(code.join("src")).unwrap();
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::create_dir_all(info.join("src")).unwrap();
+    std::fs::write(info.join("TIANGONG.md"), "# map").unwrap();
+    std::fs::write(info.join("src").join("main.rs.md"), "summary").unwrap();
+    std::fs::create_dir(info.join("docs")).unwrap();
+    let cfg = cfg_enabled(vec![pair(
+        &code.to_string_lossy(),
+        &info.to_string_lossy(),
+        TIANGONG_LOAD_POINTER,
+    )]);
+    let names = std::collections::HashSet::new();
+
+    // 根层：镜像三样（TIANGONG.md 文件 / docs 子目录 / src 子目录）。
+    let root = mirror_dir_missing_entries(&code, &names, &cfg);
+    assert_eq!(
+        root,
+        vec![
+            ("TIANGONG.md".to_string(), false, 5),
+            ("docs".to_string(), true, 0),
+            ("src".to_string(), true, 0),
+        ]
+    );
+    // 子目录 rel：镜像 src 内条目。
+    let src = mirror_dir_missing_entries(&code.join("src"), &names, &cfg);
+    assert_eq!(src, vec![("main.rs.md".to_string(), false, 7)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_mirror_listing_physical_names_filtered_and_pair_dedup() {
+    let dir = tmp_dir("mirror_listing_dedup");
+    let code_a = dir.join("code_a");
+    let code_b = dir.join("code_b");
+    let info = dir.join("info");
+    for d in [&code_a, &code_b, &info] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    // 双 pair 挂同一 info 根：同名条目跨 pair 只出现一次。
+    let cfg = cfg_enabled(vec![
+        pair(
+            &code_a.to_string_lossy(),
+            &info.to_string_lossy(),
+            TIANGONG_LOAD_POINTER,
+        ),
+        pair(
+            &code_b.to_string_lossy(),
+            &info.to_string_lossy(),
+            TIANGONG_LOAD_POINTER,
+        ),
+    ]);
+    std::fs::write(info.join("a.md"), "x").unwrap();
+    std::fs::write(info.join("b.md"), "yy").unwrap();
+    // 物理已有名剔除（b.md 本地已在）。
+    let names: std::collections::HashSet<String> = ["b.md".to_string()].into_iter().collect();
+    let out = mirror_dir_missing_entries(&code_a, &names, &cfg);
+    assert_eq!(out, vec![("a.md".to_string(), false, 1)]);
+    // 空物理集 → 双条目都补进（去重：b.md 第二 pair 不重复）。
+    let names_empty = std::collections::HashSet::new();
+    let out = mirror_dir_missing_entries(&code_b, &names_empty, &cfg);
+    assert_eq!(
+        out,
+        vec![
+            ("a.md".to_string(), false, 1),
+            ("b.md".to_string(), false, 2),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_mirror_listing_missing_mirror_dir_is_empty() {
+    // config 字面路径（镜像目录在盘上不存在）→ read_dir Err 安静跳过。
+    let cfg = cfg_enabled(vec![pair(
+        "C:/code",
+        "C:/no-such-info-root",
+        TIANGONG_LOAD_POINTER,
+    )]);
+    let names = std::collections::HashSet::new();
+    assert!(mirror_dir_missing_entries(Path::new("C:/code"), &names, &cfg).is_empty());
+}
+
+#[test]
+fn test_mirror_listing_lexical_normalization() {
+    // `..`/`.` 组件归一后仍命中（BUG-20261127-047 同款纪律：先归一再
+    // 判定）。
+    let dir = tmp_dir("mirror_listing_lexical");
+    let code = dir.join("code");
+    let info = dir.join("info");
+    std::fs::create_dir_all(&code).unwrap();
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(info.join("x.md"), "z").unwrap();
+    let cfg = cfg_enabled(vec![pair(
+        &code.to_string_lossy(),
+        &info.to_string_lossy(),
+        TIANGONG_LOAD_POINTER,
+    )]);
+    let names = std::collections::HashSet::new();
+    let drifted = code.join("sub").join("..").join(".");
+    let out = mirror_dir_missing_entries(&drifted, &names, &cfg);
+    assert_eq!(out, vec![("x.md".to_string(), false, 1)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------- SHELL_VIEW_NOTE（list 合并视图配套提示句，2026-12-04 C） ----------
+// pointer 与 full 两渲染形态尾部都带提示句；堵「shell/exec 视图确认 →
+// 脚本直写」旁路。
+
+#[test]
+fn test_pointer_decl_carries_shell_view_note() {
+    let s = render_pointer_decl(&[String::new()]);
+    assert!(s.contains("若有需求可读"), "{s}");
+    assert!(s.contains("list_dir"), "提示句应点名 list_dir: {s}");
+    assert!(s.ends_with("请用 list_dir 或 read_file 工具核对。"), "{s}");
+}
+
+#[test]
+fn test_full_section_carries_shell_view_note() {
+    let p = Path::new("C:/info/TIANGONG.md");
+    let s = render_full_section(p, "# map\nbody");
+    assert!(
+        s.contains("# 天工（TIANGONG.md 全文注入，full 模式）"),
+        "{s}"
+    );
+    assert!(s.contains("list_dir"), "提示句应点名 list_dir: {s}");
+    assert!(s.ends_with("请用 list_dir 或 read_file 工具核对。"), "{s}");
 }

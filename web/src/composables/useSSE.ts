@@ -67,9 +67,14 @@ const eventHandlers: Record<string, EventHandler[]> = {}
 // 走 mail.sent toast）。MailboxView 订阅 + 后端发布都在而白名单缺席 = 落信
 // 不实时刷新 + 回执 toast 永不出现（voice-setup/expert-degraded 后第三例
 // 白名单坑；SSE 是 mailbox 唯一实时传输，无 WS push 兜底）。
+// 2026-12-03：'tiangong_event' = 天工知识库生成事件族（task_started/
+// phase_changed/status_changed/file_done/file_gap/finished/failed，
+// tiangong_gateway 泵 → EventHub），TiangongView【生成任务】TAB 实时刷新
+//（四度同款白名单坑：后端 publish + 前端订阅都在，白名单缺席 = 任务页
+// 永不更新且无任何报错）。
 // S26 注：白名单语义不变——不在名单的 type 不分发（旧 EventSource 只为
 // 名单内 type 挂 listener，等价面）。
-const EVENT_TYPES = ['log', 'status', 'security-alert', 'scanner-progress', 'cluster-event', 'heartbeat', 'memory-setup', 'board-changed', 'usage-changed', 'approval-requested', 'approval-resolved', 'approval-remote-requested', 'approval-remote-resolved', 'question-asked', 'question-resolved', 'credential-requested', 'credential-resolved', 'board.plan_started', 'board.plan_ready', 'board.plan_failed', 'resync', 'session.created', 'session.updated', 'editor-mode', 'chat.activity', 'canvas.open', 'provider_stream_event', 'selfupdate-progress', 'voice-setup', 'system-alert', 'expert-degraded', 'browser_event', 'security_alert', 'security_alert_digest', 'mailbox.updated', 'mail.sent']
+const EVENT_TYPES = ['log', 'status', 'security-alert', 'scanner-progress', 'cluster-event', 'heartbeat', 'memory-setup', 'board-changed', 'usage-changed', 'approval-requested', 'approval-resolved', 'approval-remote-requested', 'approval-remote-resolved', 'question-asked', 'question-resolved', 'credential-requested', 'credential-resolved', 'board.plan_started', 'board.plan_ready', 'board.plan_failed', 'resync', 'session.created', 'session.updated', 'editor-mode', 'chat.activity', 'canvas.open', 'provider_stream_event', 'selfupdate-progress', 'voice-setup', 'system-alert', 'expert-degraded', 'browser_event', 'security_alert', 'security_alert_digest', 'mailbox.updated', 'mail.sent', 'tiangong_event']
 
 function dispatch(eventType: string, data: any) {
   const handlers = eventHandlers[eventType] || []

@@ -40,6 +40,40 @@ fn default_tiangong_load() -> String {
     TIANGONG_LOAD_POINTER.to_string()
 }
 
+/// 天工引擎配置（`tiangong` 段；计划真相源 `2026-12-03_天工系统计划.md` §六）。
+///
+/// 三阶段流水线（盘点→逐文件摘要→分层综合）的运行参数。`None`（缺省键）
+/// = 引擎按全缺省运行；段落形状非法（如 `"tiangong": "yes"`）→ 整份
+/// config 解析失败 → 知识库功能整体关闭（load 既有 fail-closed 契约，
+/// 不特殊豁免——计划 §六已知形态注记）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TiangongConfig {
+    /// 单窗口文件数保险丝（默认 2000；**0 = 不限**）。到顶 → 任务
+    /// `budget_parked` 停车落盘，用户点【继续】授权新窗口。
+    pub max_files_per_run: u64,
+    /// 逐文件摘要 LLM 有界并发（默认 4）。
+    pub concurrency: usize,
+    /// 单文件失败重试次数（默认 2；耗尽进 gap 清单，兜底轮整体再过一轮）。
+    pub file_retry: usize,
+    /// 单文件读取上限字节（默认 512KB；超限截断 + 提示词内诚实注记）。
+    pub single_file_read_cap_bytes: u64,
+}
+
+impl Default for TiangongConfig {
+    fn default() -> Self {
+        Self {
+            max_files_per_run: 2000,
+            concurrency: 4,
+            file_retry: 2,
+            single_file_read_cap_bytes: 524_288,
+        }
+    }
+}
+
+/// 单文件读取 cap 合理上界（保存面 loud 拒绝超限；16MiB）。
+pub const TIANGONG_READ_CAP_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
 /// config.knowledge.json 顶层结构。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct KnowledgeConfig {
@@ -49,6 +83,9 @@ pub struct KnowledgeConfig {
     /// 挂载配对列表（正常一对一；允许多对）。
     #[serde(default)]
     pub pairs: Vec<KnowledgePair>,
+    /// 天工引擎配置（None = 缺省键，引擎按 [`TiangongConfig::default`] 运行）。
+    #[serde(default)]
+    pub tiangong: Option<TiangongConfig>,
 }
 
 /// 配对数上限（第十轮横扫 2026-11-27 定值 32）：声明扫描每轮
@@ -145,6 +182,26 @@ pub fn validate_knowledge_config(cfg: &KnowledgeConfig) -> Result<(), String> {
                     q.code_root
                 ));
             }
+        }
+    }
+    // 天工段数值校验（保存面 loud 拒绝——WSAPI/Dashboard 同漏斗；计划 §六）。
+    // max_files_per_run=0 = 不限（合法）；其余零值/超界拒绝。
+    if let Some(t) = &cfg.tiangong {
+        if t.concurrency == 0 {
+            return Err("天工配置：并发数必须 ≥ 1".to_string());
+        }
+        if t.file_retry == 0 {
+            return Err(
+                "天工配置：单文件重试次数必须 ≥ 1（0 次重试等于放弃兜底轮的先机）".to_string(),
+            );
+        }
+        if t.single_file_read_cap_bytes == 0
+            || t.single_file_read_cap_bytes > TIANGONG_READ_CAP_MAX_BYTES
+        {
+            return Err(format!(
+                "天工配置：单文件读取上限必须在 1..={TIANGONG_READ_CAP_MAX_BYTES} 字节内（当前 {}）",
+                t.single_file_read_cap_bytes
+            ));
         }
     }
     Ok(())

@@ -349,6 +349,65 @@ pub fn redirect_instruction_path(
     path.to_path_buf()
 }
 
+/// 镜像目录补进条目（list_dir 知识库合并视图，2026-12-04 用户拍板 A）。
+///
+/// **为什么存在**：2026-12-02「以知识库为主」后三件套写恒镜像、本地副本
+/// 遮蔽不碰——LLM 写完用 list_dir 验证时物理列表看不到文件，误判「写丢」
+/// 反复重写，最坏升级 exec 脚本直写本地（绕过重定向 + 冲刷拦截流程）。
+/// 本函数把镜像侧条目并入 list 视图，读写验证链恢复自洽。
+///
+/// 语义：`dir` 落某 pair code_root 子树（[`path_strip_prefix_ci`] 同款
+/// 平台语义判定）时，扫描镜像同 rel 目录，剔除 `physical_names`（物理
+/// 列表已有名）后返回需补进的 `(name, is_dir, size)`，按名排序、跨
+/// pair 去重（多 pair 挂同一镜像目录时只列一次）。**不打来源标记**——
+/// 「以知识库为主」下读写都通镜像，视图统一是既定语义，区分反而诱发
+/// 「把本地删掉」类误操作。镜像目录缺席（Err）安静跳过——纯镜像目录
+/// 形态（天工分层综合建的文档目录）由调用方在物理目录缺席分支调用
+/// 本函数兜住（空 = 原报错路径）。`enabled=false` 恒空（fail-closed 与
+/// 功能不存在逐字节一致）。
+pub fn mirror_dir_missing_entries(
+    dir: &Path,
+    physical_names: &std::collections::HashSet<String>,
+    cfg: &KnowledgeConfig,
+) -> Vec<(String, bool, u64)> {
+    if !cfg.enabled {
+        return Vec::new();
+    }
+    let dir = normalize_lexical(dir.to_path_buf());
+    let mut out: Vec<(String, bool, u64)> = Vec::new();
+    for pair in &cfg.pairs {
+        let code = Path::new(&pair.code_root);
+        let Some(rel) = path_strip_prefix_ci(code, &dir) else {
+            continue;
+        };
+        let mirror_dir = normalize_lexical(Path::new(&pair.info_root).join(rel));
+        let Ok(rd) = std::fs::read_dir(&mirror_dir) else {
+            continue;
+        };
+        let mut pair_entries: Vec<(String, bool, u64)> = rd
+            .filter_map(|e| e.ok())
+            .map(|e| {
+                let md = e.metadata().ok();
+                (
+                    e.file_name().to_string_lossy().to_string(),
+                    md.as_ref().map(|m| m.is_dir()).unwrap_or(false),
+                    md.map(|m| m.len()).unwrap_or(0),
+                )
+            })
+            .collect();
+        // 排序保证跨 pair 多命中时输出确定（去重保首者）。
+        pair_entries.sort();
+        for (name, is_dir, size) in pair_entries {
+            if physical_names.contains(&name) || out.iter().any(|(n, _, _)| n == &name) {
+                continue;
+            }
+            out.push((name, is_dir, size));
+        }
+    }
+    out.sort();
+    out
+}
+
 /// 路径词法归一：`.` 组件剔除、`..` 组件就地折叠（纯词法，不解析
 /// symlink）。前导/越根的 `..` 保留（OS 语义：相对路径前导 `..` 合法、
 /// 盘根之上即盘根）。
@@ -537,6 +596,12 @@ fn local_or_mirror_tiangong(layer: &Path, cfg: &KnowledgeConfig) -> bool {
     cfg.pairs.iter().any(|p| mirror_tiangong_present(layer, p))
 }
 
+/// shell/exec 视图提示句（2026-12-04 C，pointer 与 full 两形态共用）：
+/// 知识库镜像文件对 exec/shell 的物理目录视图不可见（list_dir 合并视图
+/// 只覆盖 list_dir 工具），堵「list 不可见 → exec 脚本直写」旁路——
+/// 模型确认文件是否在请走工具面。
+const SHELL_VIEW_NOTE: &str = "注意：知识库镜像文件对 shell/exec 视图不可见——确认文件是否在，请用 list_dir 或 read_file 工具核对。";
+
 /// pointer 声明（决策 3 文案；括注**如实列举命中层**——根层命中才列
 /// 「根目录」，全部命中都在子层时括注只列子层，单子层命中同样给括注。
 /// 第五轮横扫 2026-11-27 修正：原实现 `multi = len > 1` 且无条件以
@@ -569,15 +634,17 @@ fn render_pointer_decl(hit_names: &[String]) -> String {
     if !root_only {
         s.push_str(&format!("（存在层级：{}）", display.join("、")));
     }
+    s.push_str(SHELL_VIEW_NOTE);
     s
 }
 
 /// full 模式全文 section（带生效路径；`</system-reminder>` 逃逸同注入链）。
 fn render_full_section(path: &Path, content: &str) -> String {
     format!(
-        "# 天工（TIANGONG.md 全文注入，full 模式）\n生效文件：{}\n\n{}",
+        "# 天工（TIANGONG.md 全文注入，full 模式）\n生效文件：{}\n\n{}{}",
         path.display(),
-        nemesis_utils::sanitize::escape_closing_tag(content, "system-reminder")
+        nemesis_utils::sanitize::escape_closing_tag(content, "system-reminder"),
+        SHELL_VIEW_NOTE
     )
 }
 

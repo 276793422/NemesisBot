@@ -1192,6 +1192,7 @@ async fn project_loop_knowledge_handle_wired_via_agent_home() {
                 info_root,
                 tiangong_load: nemesis_config::knowledge::TIANGONG_LOAD_POINTER.to_string(),
             }],
+            tiangong: None,
         },
     )
     .expect("save mirror knowledge config");

@@ -180,6 +180,7 @@ fn registry_all_modules_nonempty_no_dupes() {
         cfg!(feature = "connectors"), // 同时带 paperbroker，两个模块
         cfg!(feature = "ziwei"),      // 进下限清单（紫微管理面 feature 门控，此前漏列）
         cfg!(feature = "browser"),    // 浏览器接管管理面（2026-11-15 browser.* 八命令）
+        cfg!(feature = "tiangong"),   // 天工知识库生成面（2026-12-03 计划 B2 六命令）
     ];
     let expected_floor = UNCONDITIONAL_MODULES.len()
         + gated_on.iter().filter(|b| **b).count()
@@ -413,8 +414,9 @@ fn docs_generation_writes_wsapi_commands_md() {
         "loops",
         "goals",
         "mail",
-        "browser", // 浏览器接管管理面（不带 browser 重跑会把 browser.* 八命令整模块冲没）
+        "browser",  // 浏览器接管管理面（不带 browser 重跑会把 browser.* 八命令整模块冲没）
         "profile", // 用户习惯画像（Forge 化重构后随 forge gate；不带会把 profile.* 九命令整模块冲没）
+        "tiangong", // 天工知识库生成面（2026-12-03 计划 B2；不带会把 tiangong.* 六命令整模块冲没）
     ];
     let missing_module = GATED_DOC_MODULES
         .iter()
@@ -438,7 +440,7 @@ fn docs_generation_writes_wsapi_commands_md() {
              docs/INFO/wsapi-commands.md 冲成残表。带全 feature 重跑：cargo test -p \
              nemesis-web --features \"board,connectors,cluster,workflow,memory,security,scanner,\
              forge,voice,voice-capture,sandbox,skins,plugins-wasm,lsp,vm,ziwei,events,loop,\
-             goals,mail,browser\" docs_generation"
+             goals,mail,browser,tiangong\" docs_generation"
         );
         return;
     }
@@ -451,7 +453,7 @@ docs_generation_writes_wsapi_commands_md` 从 `ModuleHandler::commands()` \
 静态清单生成——**勿手改**。改任何 handler 的命令臂后**带全 feature** 重跑 \
 `cargo test -p nemesis-web --features \"board,connectors,cluster,workflow,memory,\
 security,scanner,forge,voice,voice-capture,sandbox,skins,plugins-wasm,lsp,vm,ziwei,\
-events,loop,goals,mail,browser\" docs_generation` 刷新本文件\
+events,loop,goals,mail,browser,tiangong\" docs_generation` 刷新本文件\
 （feature 不全时本测试诚实 SKIP 不写盘，防止把完整文档冲成残表）。\n\n",
     );
     md.push_str(&format!("共 {} 个模块 / {} 条命令。\n\n", reg.len(), total));

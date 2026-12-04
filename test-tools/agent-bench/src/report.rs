@@ -275,6 +275,9 @@ pub(crate) fn scenario_model(name: &str) -> &'static str {
         // mail_roundtrip：send/read 双腿共用 testai-mail-1.0（marker
         // 对话机——外发 <MAIL_SEND>、读信 <MAIL_READ>，工具结果驱动）。
         "mail_roundtrip" => "testai-mail-1.0",
+        // tiangong_full_chain：三角色桩（盘点/摘要/综合按提示词判别），
+        // 天工引擎直调全局默认模型（chore lane）——热切桩即可全链跑。
+        "tiangong_full_chain" => "testai-tiangong-1.0",
         _ => "testai-1.1",
     }
 }

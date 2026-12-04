@@ -24,7 +24,7 @@ default = [
     "terminal", "skins", "plugins-wasm", "codemode", "selfupdate",
     "pricing-embed", "verify", "web-static", "lsp", "browser",
     "checkpoint-git", "image-process", "history-search", "usage-store", "taskstore-sqlite",
-    "events", "loop", "goals", "mail",
+    "events", "loop", "goals", "mail", "tiangong",
 ]
 
 # Optional subsystems (on by default = current full build; drop with --no-default-features)
@@ -53,6 +53,12 @@ goals = ["dep:nemesis-goals", "nemesis-web/goals"]
 # = mailbox.* WSAPI / MailboxView（B3）。关 = WSAPI 不注册、页面不进包；
 # 装载器/契约仍在（总闸关 = 双保险第二道）。
 mail = ["nemesis-web/mail"]
+# tiangong = 天工知识库引擎（2026-12-03 计划）：三阶段流水线（盘点→逐文件
+# 摘要→分层综合）程序主导生成知识库，gateway 装配 tiangong_engine。
+# 穿透 nemesis-web/tiangong = tiangong.* WSAPI + Dashboard 天工页。
+# dep:zip = full 重建前老库备份（B3，备份是覆盖性破坏的唯一回退面）。
+# 关 = 引擎不装配、WSAPI 退出注册表面。
+tiangong = ["nemesis-web/tiangong", "dep:zip"]
 # voice = 语音本体（STT/TTS/VAD/标点/声纹/云转写，缓冲区与文件驱动）；
 # voice-capture = 设备 IO（麦克风采集/扬声器播放/AEC/loopback，cpal+wasapi）。
 # capture 不隐含在 voice 里——IoT 可只留转写不带设备 IO；全量构建两者都开。
@@ -364,6 +370,9 @@ include_dir = "0.7"
 # 只声明在 dev-deps/cfg(windows) 会让 Linux bin 编译 E0433——bin 跨平台代码
 # 引用的 crate 必须在主 [dependencies]）
 tempfile = "3"
+# 天工 full 重建前的老库 zip 备份（tiangong feature 闸内；照抄 nemesis-web
+# 同款形态——deflate-only，不拖整棵 feature 树）
+zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
 
 [build-dependencies]
 chrono = { workspace = true }

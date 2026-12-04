@@ -576,10 +576,17 @@ impl Tool for WriteFileTool {
 
 /// A tool that lists the contents of a directory.
 ///
-/// FT：可携带工作区边界（同 [`ReadFileTool`] 注记）。
+/// FT：可携带工作区边界（同 [`ReadFileTool`] 注记）。知识库合并视图
+/// （2026-12-04 用户拍板 A）：knowledge 在场且目录落 code_root 子树时，
+/// 物理列表并入镜像同 rel 目录条目（本地缺席的名字补进，不打来源
+/// 标记）——「以知识库为主」写恒镜像后 list 验证链自洽（写完 list
+/// 看得到，不再误判写丢重写循环）；本地目录缺席但镜像有货（天工分层
+/// 综合建的纯文档目录）= 列镜像条目而非 Directory not found。
+/// knowledge=None 行为与引入前一致。
 #[derive(Default)]
 pub struct ListDirectoryTool {
     boundary: Option<Arc<WorkspaceBoundary>>,
+    knowledge: Option<Arc<crate::knowledge::KnowledgeHandle>>,
 }
 
 impl ListDirectoryTool {
@@ -587,7 +594,17 @@ impl ListDirectoryTool {
     pub fn with_boundary(boundary: Arc<WorkspaceBoundary>) -> Self {
         Self {
             boundary: Some(boundary),
+            knowledge: None,
         }
+    }
+
+    /// 知识库合并视图接线（registry 生产形态注入；重复调用覆盖）。
+    pub fn with_knowledge(
+        mut self,
+        knowledge: Option<Arc<crate::knowledge::KnowledgeHandle>>,
+    ) -> Self {
+        self.knowledge = knowledge;
+        self
     }
 }
 
@@ -615,6 +632,28 @@ impl Tool for ListDirectoryTool {
         let path = resolve_tool_path(&path, self.boundary.as_deref(), FenceOpFamily::Read)?;
 
         if !path.exists() {
+            // 纯镜像目录臂（2026-12-04 A）：本地目录缺席但镜像同 rel 目录
+            // 有货（天工分层综合建的文档目录）→ 列镜像条目而非报错；镜像
+            // 也空（含 knowledge=None / enabled=false / 子树外）→ 维持原
+            // 报错文案逐字节不变。
+            let mirror = match &self.knowledge {
+                Some(k) => crate::knowledge::mirror_dir_missing_entries(
+                    &path,
+                    &std::collections::HashSet::new(),
+                    &k.get(),
+                ),
+                None => Vec::new(),
+            };
+            if !mirror.is_empty() {
+                let listing: Vec<String> = mirror
+                    .into_iter()
+                    .map(|(name, is_dir, size)| {
+                        let type_tag = if is_dir { "dir" } else { "file" };
+                        format!("{} [{}] ({} bytes)", name, type_tag, size)
+                    })
+                    .collect();
+                return Ok(listing.join("\n"));
+            }
             return Err(format!("Directory not found: {}", path.display()));
         }
 
@@ -622,11 +661,12 @@ impl Tool for ListDirectoryTool {
             return Err(format!("Path is not a directory: {}", path.display()));
         }
 
-        let mut entries = tokio::fs::read_dir(path)
+        let mut entries = tokio::fs::read_dir(path.clone())
             .await
             .map_err(|e| format!("Failed to read directory: {}", e))?;
 
         let mut listing = Vec::new();
+        let mut physical_names = std::collections::HashSet::new();
         while let Some(entry) = entries
             .next_entry()
             .await
@@ -639,7 +679,18 @@ impl Tool for ListDirectoryTool {
                 .map_err(|e| format!("Metadata error: {}", e))?;
             let type_tag = if metadata.is_dir() { "dir" } else { "file" };
             let size = metadata.len();
+            physical_names.insert(name.clone());
             listing.push(format!("{} [{}] ({} bytes)", name, type_tag, size));
+        }
+        // 知识库合并视图（2026-12-04 A）：镜像同 rel 目录条目中本地缺席
+        // 的名字补进（物理目录存在时的合并臂；纯镜像目录见上方早退分支）。
+        if let Some(k) = &self.knowledge {
+            for (name, is_dir, size) in
+                crate::knowledge::mirror_dir_missing_entries(&path, &physical_names, &k.get())
+            {
+                let type_tag = if is_dir { "dir" } else { "file" };
+                listing.push(format!("{} [{}] ({} bytes)", name, type_tag, size));
+            }
         }
 
         if listing.is_empty() {
