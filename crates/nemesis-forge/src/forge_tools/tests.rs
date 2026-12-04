@@ -3968,3 +3968,62 @@ async fn test_execute_update_pure_symbol_traversal_name_stays_contained() {
         "穿越序列不得把主副本写出 forge/ 边界（workspace 根被污染）"
     );
 }
+
+// BUG-20261204-035 回归锁：find_latest_report 链接条目不透读（028 口径
+// 在 forge 反思报告选优的收编）——顶层 .md 命名 junction 走 entry
+// metadata（链接自身 mtime）可赢 latest，子目录臂 `path.is_dir()`（跟随）
+// 曾把界外 .md 路径选进 latest，被 caller 读进 forge 流。
+
+#[cfg(windows)]
+fn make_dir_link_r3970(target: &std::path::Path, link: &std::path::Path) {
+    use std::os::windows::fs::symlink_dir;
+    if symlink_dir(target, link).is_ok() {
+        return;
+    }
+    let out = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("spawn cmd mklink");
+    assert!(
+        out.status.success(),
+        "创建 junction 失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+fn make_dir_link_r3970(target: &std::path::Path, link: &std::path::Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[test]
+fn find_latest_report_skips_link_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let reflections = dir.path().join("forge").join("reflections");
+    std::fs::create_dir_all(&reflections).unwrap();
+
+    // 真实报告：mtime 老化，是唯一合法的 latest。
+    let real = reflections.join("real.md");
+    std::fs::write(&real, "REAL REPORT").unwrap();
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let f = std::fs::OpenOptions::new().write(true).open(&real).unwrap();
+    f.set_modified(past).unwrap();
+    drop(f);
+
+    // 界外：新鲜 secret.md + .md 命名 junction 指过去（顶层扩展名臂+
+    // is_dir 子目录臂双命中面）。
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.md"), "TOPSECRET").unwrap();
+    make_dir_link_r3970(&outside, &reflections.join("evil.md"));
+
+    let latest = find_latest_report(dir.path()).unwrap();
+    assert!(
+        latest.ends_with("real.md"),
+        "latest 不得落在链接条目/界外路径上，got: {latest}"
+    );
+    assert!(!latest.contains("evil.md"), "got: {latest}");
+    assert!(!latest.contains("outside"), "got: {latest}");
+}

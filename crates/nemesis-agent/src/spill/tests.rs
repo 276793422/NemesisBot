@@ -618,3 +618,65 @@ fn test_save_tool_output_distinct_call_ids_unchanged_paths() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// BUG-20261204-035 回归锁：清扫面链接条目不透删（028 口径在 spill
+// cleanup_expired 的收编）——session 级 junction 过 `path.is_dir()`（跟随）
+// 后内层 mtime 判过期曾把界外文件删掉，还会 remove_dir 链接本体。
+
+#[cfg(windows)]
+fn make_dir_link_r3970(target: &Path, link: &Path) {
+    use std::os::windows::fs::symlink_dir;
+    if symlink_dir(target, link).is_ok() {
+        return;
+    }
+    let out = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("spawn cmd mklink");
+    assert!(
+        out.status.success(),
+        "创建 junction 失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+fn make_dir_link_r3970(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[test]
+fn cleanup_expired_skips_link_entries() {
+    let root = temp_root("retention_link");
+    let outside = temp_root("retention_link_outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    // 界外受害者：mtime 老化到必过期。
+    let victim = outside.join("victim.txt");
+    std::fs::write(&victim, "KEEPME").unwrap();
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 3600);
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&victim)
+        .unwrap();
+    f.set_modified(past).unwrap();
+    drop(f);
+
+    make_dir_link_r3970(&outside, &root.join("evilj"));
+    // 对照组：真实过期文件（证明清扫本身在跑）+ 新鲜文件。
+    make_spill_file(&root, "s1", "old.txt", 30 * 24 * 3600, "old");
+    make_spill_file(&root, "s1", "fresh.txt", 0, "fresh");
+
+    let deleted = cleanup_expired(&root, 7);
+    assert!(victim.exists(), "界外文件不得经链接条目被清扫删除");
+    assert_eq!(deleted, 1, "只删真实过期文件 old.txt；界外 victim 不计");
+    assert!(!root.join("s1").join("old.txt").exists());
+    assert!(root.join("s1").join("fresh.txt").exists());
+    assert!(root.join("evilj").exists(), "链接条目本体不得被清扫移除");
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&outside);
+}

@@ -639,9 +639,12 @@ impl Tool for ListDirectoryTool {
             .map_err(|e| format!("Entry error: {}", e))?
         {
             let name = entry.file_name().to_string_lossy().to_string();
-            // 链接条目标 [link] 不透目标元数据（BUG-20261204-028）：
-            // entry.metadata() 跟随链接，界外目标的 size/type 会经本清单
-            // 泄漏（read_file 走围栏拒读同一链接，枚举面不得双标）。
+            // 链接条目标 [link] 不透目标元数据（BUG-20261204-028；
+            // BUG-20261204-034 前提勘误）：DirEntry::metadata 是 lstat
+            // 语义（**不**跟随链接，junction/dir-symlink 返回 reparse 点
+            // 自身 is_dir=false len=0），界外目标 size/type 本就不经本清单
+            // 泄漏——本修复的真实收益是形态修正：旧实现把链接错标成
+            // `[file] (0 bytes)` 误导模型选型。[link] 标签保持，理由换真。
             // file_type() 不穿越链接，判定用链接自身形态。
             let file_type = entry
                 .file_type()

@@ -648,6 +648,17 @@ fn parse_agent_from_path(path: &str) -> AgentEntry {
 }
 
 fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    // BUG-20261204-035：根自身是链接时拒绝——read_dir 跟随链接会枚举
+    // 界外目录，条目级跳过拦不住根面（WholeDir 归档/恢复直调此函数）。
+    if std::fs::symlink_metadata(src)
+        .map(|m| m.is_symlink())
+        .unwrap_or(true)
+    {
+        return Err(format!(
+            "refusing to copy symlinked root: {}",
+            src.display()
+        ));
+    }
     std::fs::create_dir_all(dst).map_err(|e| format!("{}", e))?;
     for entry in std::fs::read_dir(src).map_err(|e| format!("{}", e))? {
         let entry = entry.map_err(|e| format!("{}", e))?;
@@ -656,9 +667,9 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<()
         // BUG-20261116-016：目录符号链接跳过——`is_dir()` 是 metadata 语义
         // （跟随链接），链接指回祖先目录时无限递归拷贝直到路径长度上限
         // （dossier.rs copy_dir_sorted 同族先例）。file_type() 不穿越链接。
-        let is_dir_link =
-            entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) && src_path.is_dir();
-        if is_dir_link {
+        // BUG-20261204-035：文件链接同样跳过——`std::fs::copy` 跟随链接，
+        // 界外目标内容会被物化拷入工作区（016 只跳目录链接漏了文件臂）。
+        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
             continue;
         }
         if src_path.is_dir() {
@@ -1737,6 +1748,11 @@ fn archive_session_dir_filtered(
     {
         let entry = entry.map_err(|e| format!("read_dir entry: {}", e))?;
         let path = entry.path();
+        // BUG-20261204-035：链接条目整条跳过——junction 过 is_dir()（跟随）
+        // 曾把界外目录整棵物化拷入人格镜像，文件链接经 std::fs::copy 泄内容。
+        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+            continue;
+        }
         if path.is_dir() {
             let target = dst_dir.join(entry.file_name());
             copy_dir_recursive(&path, &target)?;
@@ -1808,6 +1824,11 @@ fn restore_session_dir_filtered(
     {
         let entry = entry.map_err(|e| format!("read_dir entry: {}", e))?;
         let path = entry.path();
+        // BUG-20261204-035：链接条目整条跳过（恢复臂同归档臂——镜像里的
+        // 链接曾把界外目录物化拷回根）。
+        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+            continue;
+        }
         if path.is_dir() {
             let target = dst_dir.join(entry.file_name());
             copy_dir_recursive(&path, &target)?;

@@ -211,11 +211,23 @@ pub fn cleanup_expired(spill_root: &Path, retention_days: u64) -> usize {
     };
     for entry in sessions.flatten() {
         let path = entry.path();
+        // BUG-20261204-035：链接条目整条跳过——session 级 junction 过
+        // is_dir()（跟随）后内层 mtime 判过期曾删界外文件，还会 remove_dir
+        // 链接本体；file_type() 不穿越链接，读不到按链接 fail-closed。
+        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+            continue;
+        }
         if path.is_dir() {
             let mut dir_empty = true;
             if let Ok(files) = std::fs::read_dir(&path) {
                 for f in files.flatten() {
                     let fp = f.path();
+                    // BUG-20261204-035：内层文件链接同跳（fs 删除臂跟随语义
+                    // 与条目级闸同源）。
+                    if f.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                        dir_empty = false; // 未知形态——保守视为非空，不动
+                        continue;
+                    }
                     if fp.is_dir() {
                         dir_empty = false; // unexpected nesting — leave it alone
                         continue;
