@@ -1591,11 +1591,11 @@ async fn test_status_fallback_config_exists_but_corrupt() {
 }
 
 // =======================================================================
-// nodes.add — peers.toml corrupt-file fallback path
+// nodes.add — peers.toml corrupt-file 拒写路径（BUG-20261204-051 后契约）
 // =======================================================================
 
 #[tokio::test]
-async fn test_nodes_add_corrupt_peers_toml_falls_back_to_fresh() {
+async fn test_nodes_add_corrupt_peers_toml_reports_not_overwriting() {
     let handler = cluster::ClusterHandler::new();
     let dir = tempfile::tempdir().unwrap();
     ensure_cluster_dir(dir.path());
@@ -1611,13 +1611,20 @@ async fn test_nodes_add_corrupt_peers_toml_falls_back_to_fresh() {
         "address": "10.0.0.30:12000",
         "id": "post-corrupt",
     });
-    // append_peer_to_file treats corrupt content as fresh table.
-    let result = handler
+    // BUG-20261204-051 后契约：corrupt peers.toml 诚实报错拒写——旧契约
+    // 「回落空表再写回」会抹掉 [node] 段与全部手编 peers（正是 051 修掉的
+    // 数据丢失面）。断言两点：add 返回 Err（拒写），且损坏文件字节级原样
+    // （安全属性本体）。
+    let err = handler
         .handle_cmd("nodes.add", Some(data), &ctx)
         .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(result["added"], true);
+        .unwrap_err();
+    assert!(
+        err.contains("not overwriting"),
+        "corrupt peers.toml must refuse the write, got: {err}"
+    );
+    let after = std::fs::read_to_string(dir.path().join("cluster/peers.toml")).unwrap();
+    assert_eq!(after, "this is = = invalid toml");
 }
 
 // =======================================================================
