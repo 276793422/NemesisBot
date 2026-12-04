@@ -275,6 +275,25 @@ pub async fn bulk_write(
     .to_string())
 }
 
+/// Windows：链接 reparse 点自身是否目录形态（junction/目录链接 true，
+/// 文件链接 false）。判定用 raw attributes 的 DIRECTORY 位——FileType::
+/// is_dir() 对 reparse 点恒 false，不可用（BUG-20261204-025 实证）。
+/// 属性读不到按文件链接处理（删除失败走 Err 阻塞，fail-closed 同函数
+/// 风格）。非 Windows 恒 false = 链接一律 unlink（语义不变）。
+#[cfg(windows)]
+fn link_reparse_is_dir(p: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    std::fs::symlink_metadata(p)
+        .map(|m| m.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn link_reparse_is_dir(_p: &Path) -> bool {
+    false
+}
+
 /// 清空工作区内容（首次全量同步的 clean 语义；工作区目录本身保留）。
 fn clean_workspace(workspace: &Path) -> Result<(), String> {
     let entries = std::fs::read_dir(workspace).map_err(|e| format!("读取工作区失败: {e}"))?;
@@ -289,15 +308,17 @@ fn clean_workspace(workspace: &Path) -> Result<(), String> {
             Err(_) => (p.is_dir(), false), // stat 失败极罕见：回落旧行为
         };
         // 链接删除语义按平台分叉（删链接本身，两边都不递归进目标）：
-        // Linux 一律 unlink（remove_dir_all 对链接报错）；Windows 目录型
-        // 链接（symlink/junction）需 RemoveDirectory 删 reparse 点——
-        // DeleteFileW 拒绝。
+        // Linux 一律 unlink（remove_dir_all 对链接报错）；Windows 按
+        // reparse 点自身形态分派（BUG-20261204-025：文件型链接走
+        // remove_dir_all 恒报 NotADirectory → 整个 clean 失败阻塞全量
+        // 同步），目录型（junction/目录链接）仍需 RemoveDirectory 删
+        // reparse 点——DeleteFileW 拒绝。
         // 韧性删除（BUG-20261202-019）：fsutil 退避重试——Windows AV/索引
         // 器瞬时句柄是常态，此前目录/文件均单发必败即 Err 阻塞解包（同文
         // 件临时文件删除路径早已用 remove_file_resilient，唯本路径漏网）。
         // 上抛变体（非 resilient bool）：失败细节要进「清空工作区失败」
         // 消息；NotFound 视为成功。
-        let res = if is_real_dir || (is_link && !cfg!(unix)) {
+        let res = if is_real_dir || (is_link && link_reparse_is_dir(&p)) {
             nemesis_utils::fsutil::remove_dir_all_retry(&p)
         } else {
             nemesis_utils::fsutil::remove_file_retry(&p)
