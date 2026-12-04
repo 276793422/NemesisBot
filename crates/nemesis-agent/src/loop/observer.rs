@@ -176,6 +176,30 @@ impl AgentLoop {
             tracing::warn!("[AgentLoop] Failed to record stream-interrupted ledger row: {e}");
         }
     }
+
+    /// B47（2026-12-04）：向全局 `agent_event_tx` 广播 LLM 请求发起只读
+    /// 元数据（WASM observer 通道消费）。`agent_event_tx` 未装配（CLI /
+    /// B 端 worker / 单元测试默认）时静默 no-op；零内容体（不携带任何
+    /// 消息正文、prompt 或凭据）。
+    pub(crate) fn emit_llm_request_started(
+        &self,
+        context: &RequestContext,
+        model: &str,
+        message_count: usize,
+        tool_count: usize,
+        round: u32,
+    ) {
+        if let Some(tx) = self.agent_event_tx.read().as_ref() {
+            let _ = tx.send(nemesis_types::agent::AgentEvent::LlmRequestStarted {
+                session_key: context.session_key.clone(),
+                chat_id: context.chat_id.clone(),
+                model: model.to_string(),
+                message_count,
+                tool_count,
+                round,
+            });
+        }
+    }
 }
 
 /// S16：从流中断错误文本解析「已接收 N 字符」的 N（partial 字符数）。

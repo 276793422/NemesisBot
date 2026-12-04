@@ -1,9 +1,10 @@
 //! 观察者事件泵：AgentEvent 广播 → 脱敏投影 → per-plugin 有界队列。
 //!
-//! v1 事件型 = `tool_start` / `tool_end` 两型（对齐 AgentEvent 广播承载形
-//! 态）。投影是**结构化元数据**：不含 args/result 预览与错误正文（内容体
-//! 不出宿主——观察者拿到的只有形状）。`turn` / `final` / `error` 三型为
-//! schema 预留挂 v2（宿主广播无对应承载形态，v1 不投影）。
+//! v1 事件型 = `tool_start` / `tool_end` / `llm_request`（B47，2026-12-04 新增）
+//! 三型（对齐 AgentEvent 广播承载形态）。投影是**结构化元数据**：不含
+//! args/result 预览、消息正文、prompt 或错误正文（内容体不出宿主——观察者
+//! 拿到的只有形状）。`turn` / `final` / `error` 三型为 schema 预留挂 v2
+//! （宿主广播无对应承载形态，v1 不投影）。
 //!
 //! 投递语义：fire-and-forget。队列满 / 观察者忙 / observe 失败 = 事件丢弃
 //! + 计数（`dropped_events`），永不反压 agent 事件路径。
@@ -42,6 +43,23 @@ pub fn project_event(event: &AgentEvent) -> Option<String> {
             v.insert("call_id".into(), serde_json::json!(call_id));
             v.insert("duration_ms".into(), serde_json::json!(duration_ms));
             v.insert("ok".into(), serde_json::json!(ok));
+        }
+        AgentEvent::LlmRequestStarted {
+            session_key,
+            model,
+            message_count,
+            tool_count,
+            round,
+            ..
+        } => {
+            // B47 只读观察面：零内容体，仅投影结构化元数据（chat_id 与正文不出宿主）。
+            v.insert("type".into(), "llm_request".into());
+            v.insert("ts_ms".into(), serde_json::json!(unix_millis()));
+            v.insert("session_key".into(), serde_json::json!(session_key));
+            v.insert("model".into(), serde_json::json!(model));
+            v.insert("message_count".into(), serde_json::json!(message_count));
+            v.insert("tool_count".into(), serde_json::json!(tool_count));
+            v.insert("round".into(), serde_json::json!(round));
         }
         // 其余变体 v1 不投影（内容体/无广播承载形态；见模块注释）。
         _ => return None,

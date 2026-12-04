@@ -967,3 +967,79 @@ async fn dashboard_session_key_still_injects_session_id() {
 
     pump.abort();
 }
+
+// B47（2026-12-04）：LlmRequestStarted 仅服务 WASM observer 事件泵，web
+// 事件泵显式 continue 忽略——不得发 WS 帧、不得进 SSE hub、不得污染
+// chat_event_log 补拉环。
+#[tokio::test]
+async fn llm_request_started_is_ignored_by_web_pump() {
+    let manager = SessionManager::with_default_timeout();
+    let session = manager.create_session();
+    let mut queue_rx = attach_fake_queue(&manager, &session.id);
+
+    let event_hub = Arc::new(EventHub::new());
+    let mut hub_rx = event_hub.subscribe();
+
+    let session_key = format!("agent:main:session:llmreq-{}", session.id);
+    let chat_id = format!("web:{}", session.id);
+
+    let (tx, rx) = tokio::sync::broadcast::channel::<AgentEvent>(16);
+    let pump = tokio::spawn(pump_agent_events(rx, Arc::new(manager), event_hub.clone()));
+
+    tx.send(AgentEvent::LlmRequestStarted {
+        session_key: session_key.clone(),
+        chat_id: chat_id.clone(),
+        model: "glm-5.3-flash".into(),
+        message_count: 10,
+        tool_count: 12,
+        round: 1,
+    })
+    .unwrap();
+
+    // 追发一条正常事件当屏障，确认泵已处理完前一条 LlmRequestStarted。
+    tx.send(AgentEvent::ToolStarted {
+        session_key: session_key.clone(),
+        chat_id,
+        call_id: "c-barrier".into(),
+        tool: "read_file".into(),
+        args_preview: "{}".into(),
+    })
+    .unwrap();
+
+    // WS 侧首帧必须是屏障 ToolStarted（绝无 LlmRequestStarted）。
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), queue_rx.recv())
+        .await
+        .expect("timed out waiting for barrier WS frame")
+        .expect("queue closed");
+    let text = String::from_utf8(frame).unwrap();
+    assert!(
+        text.contains("ToolStarted") && !text.contains("LlmRequestStarted"),
+        "LlmRequestStarted must not be sent over WS: {text}"
+    );
+
+    // SSE hub 侧首条也必须是屏障 ToolStarted。
+    let hub_ev = tokio::time::timeout(std::time::Duration::from_secs(5), hub_rx.recv())
+        .await
+        .expect("timed out waiting for barrier hub event")
+        .expect("hub closed");
+    assert_eq!(
+        hub_ev.data["kind"], "ToolStarted",
+        "LlmRequestStarted must not enter SSE hub: {}",
+        hub_ev.data
+    );
+
+    // chat_event_log 环中仅应出现屏障事件，不得落 LlmRequestStarted。
+    let (ring, gap) = crate::chat_event_log::replay_after(&session_key, 0);
+    assert!(!gap);
+    assert_eq!(
+        ring.len(),
+        1,
+        "only barrier tool event should enter ring: {ring:?}"
+    );
+    assert!(
+        !ring.iter().any(|e| e.content.contains("LlmRequestStarted")),
+        "LlmRequestStarted must not enter chat_event_log ring"
+    );
+
+    pump.abort();
+}

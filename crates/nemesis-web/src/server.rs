@@ -2950,6 +2950,15 @@ pub async fn pump_agent_events(
                     }
                     continue;
                 }
+                // B47（2026-12-04）：LLM 请求发起元数据仅服务 WASM observer
+                // 事件泵，不推前端 WS / SSE、不入 chat_event_log 环（防污染
+                // 前端对话视图与补拉环）。
+                if matches!(
+                    event,
+                    nemesis_types::agent::AgentEvent::LlmRequestStarted { .. }
+                ) {
+                    continue;
+                }
                 // BUG-A（2026-09-20）：帧内层注入 web 会话 id。chat_id 是
                 // 连接级（`web:{连接id}`，session.rs create_session_with_method
                 // 派生），与前端会话 id（sessionStore.currentId，create/list

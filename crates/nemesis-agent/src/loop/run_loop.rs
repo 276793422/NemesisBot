@@ -1652,6 +1652,13 @@ impl AgentLoop {
             api_base: String::new(),
         })
         .await;
+        self.emit_llm_request_started(
+            context,
+            &active_model,
+            messages.len(),
+            tool_defs.len(),
+            turns_used + 1,
+        );
 
         // Call LLM.
         instance.set_state(crate::types::AgentState::Thinking);

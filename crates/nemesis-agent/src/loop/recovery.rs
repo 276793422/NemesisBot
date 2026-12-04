@@ -1745,6 +1745,13 @@ impl AgentLoop {
                             api_base: String::new(),
                         })
                         .await;
+                        self.emit_llm_request_started(
+                            context,
+                            active_model,
+                            r_msgs.len(),
+                            r_tools.len(),
+                            turns_used + 1,
+                        );
                         let mut r_estop_rx = self.security.subscribe();
                         // ②A：hook 重呼同样包超时（cancel/estop 臂不
                         // 变，仍可打断超时等待）。

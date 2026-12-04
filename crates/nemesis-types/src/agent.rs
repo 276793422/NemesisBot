@@ -400,6 +400,29 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cron_job_id: Option<String>,
     },
+    /// B47（2026-12-04）：LLM 请求发起只读观测事件（WASM observer 通道）。
+    ///
+    /// 主 loop 每次向 LLM 发起逻辑请求前（`run_loop.rs` 首呼与 `recovery.rs`
+    /// post-hook 重呼，与 `ObserverEvent::LlmRequest` 1:1 对齐）经
+    /// `agent_event_tx` 广播。严守「零内容体」纪律：仅携带结构化元数据
+    /// （会话键/模型名/消息条数/工具个数/1-based 轮次），不含任何消息正文、
+    /// prompt、工具 schema 或凭据。
+    ///
+    /// 消费面：仅 `nemesis-plugins-wasm::observer` 投影为 `type: "llm_request"`
+    /// 投给 WASM 观察者插件；web 事件泵显式 `continue` 忽略（不入
+    /// `chat_event_log` 环、不推 WS/SSE，不污染前端会话流）。
+    LlmRequestStarted {
+        session_key: String,
+        chat_id: String,
+        /// 本次实际请求的模型别名（`effective_model`，含 detached 覆盖）。
+        model: String,
+        /// 发送给 LLM 的消息条数。
+        message_count: usize,
+        /// 本次附带的工具定义个数。
+        tool_count: usize,
+        /// 本 turn 内 1-based 轮次（与 `ObserverEvent::LlmRequest.round` 同源）。
+        round: u32,
+    },
 }
 
 /// H1（devtool-upgrade 阶段 2）：单条 todo（todowrite 全量提交语义）。
@@ -471,6 +494,8 @@ impl AgentEvent {
             AgentEvent::ExpertDegraded { chat_id, .. } => chat_id,
             // 系统注入行绑定注入会话（web pump 转 receive 帧定向房间）。
             AgentEvent::SystemNotice { chat_id, .. } => chat_id,
+            // B47 LLM 请求发起只读观测事件绑定发起会话。
+            AgentEvent::LlmRequestStarted { chat_id, .. } => chat_id,
         }
     }
 
@@ -503,6 +528,8 @@ impl AgentEvent {
             AgentEvent::ExpertDegraded { session_key, .. } => Some(session_key),
             // 系统注入行绑注入会话。
             AgentEvent::SystemNotice { session_key, .. } => Some(session_key),
+            // B47 LLM 请求发起只读观测事件绑发起会话。
+            AgentEvent::LlmRequestStarted { session_key, .. } => Some(session_key),
         }
     }
 
@@ -528,6 +555,7 @@ impl AgentEvent {
             AgentEvent::ToolOutput { .. } => "ToolOutput",
             AgentEvent::ExpertDegraded { .. } => "ExpertDegraded",
             AgentEvent::SystemNotice { .. } => "SystemNotice",
+            AgentEvent::LlmRequestStarted { .. } => "LlmRequestStarted",
         }
     }
 }

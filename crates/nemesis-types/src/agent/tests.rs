@@ -842,3 +842,46 @@ fn test_presented_file_serde_defaults() {
         }
     );
 }
+
+/// B47（2026-12-04）：LlmRequestStarted 的 serde 形状 + accessors。
+#[test]
+fn test_agent_event_llm_request_started_serde_and_accessors() {
+    use super::AgentEvent;
+    let ev = AgentEvent::LlmRequestStarted {
+        session_key: "agent:main:session:s8".to_string(),
+        chat_id: "web:conn-8".to_string(),
+        model: "glm-5.3-flash".to_string(),
+        message_count: 7,
+        tool_count: 19,
+        round: 3,
+    };
+    let v = serde_json::to_value(&ev).unwrap();
+    assert_eq!(v["kind"], "LlmRequestStarted");
+    assert_eq!(v["data"]["session_key"], "agent:main:session:s8");
+    assert_eq!(v["data"]["chat_id"], "web:conn-8");
+    assert_eq!(v["data"]["model"], "glm-5.3-flash");
+    assert_eq!(v["data"]["message_count"], 7);
+    assert_eq!(v["data"]["tool_count"], 19);
+    assert_eq!(v["data"]["round"], 3);
+    match serde_json::from_value::<AgentEvent>(v).unwrap() {
+        AgentEvent::LlmRequestStarted {
+            session_key,
+            chat_id,
+            model,
+            message_count,
+            tool_count,
+            round,
+        } => {
+            assert_eq!(session_key, "agent:main:session:s8");
+            assert_eq!(chat_id, "web:conn-8");
+            assert_eq!(model, "glm-5.3-flash");
+            assert_eq!(message_count, 7);
+            assert_eq!(tool_count, 19);
+            assert_eq!(round, 3);
+        }
+        other => panic!("wrong variant: {:?}", other),
+    }
+    assert_eq!(ev.chat_id(), "web:conn-8");
+    assert_eq!(ev.session_key(), Some("agent:main:session:s8"));
+    assert_eq!(ev.kind(), "LlmRequestStarted");
+}
