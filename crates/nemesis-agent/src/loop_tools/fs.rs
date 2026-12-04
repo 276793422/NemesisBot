@@ -633,13 +633,26 @@ impl Tool for ListDirectoryTool {
             .map_err(|e| format!("Entry error: {}", e))?
         {
             let name = entry.file_name().to_string_lossy().to_string();
-            let metadata = entry
-                .metadata()
+            // 链接条目标 [link] 不透目标元数据（BUG-20261204-028）：
+            // entry.metadata() 跟随链接，界外目标的 size/type 会经本清单
+            // 泄漏（read_file 走围栏拒读同一链接，枚举面不得双标）。
+            // file_type() 不穿越链接，判定用链接自身形态。
+            let file_type = entry
+                .file_type()
                 .await
-                .map_err(|e| format!("Metadata error: {}", e))?;
-            let type_tag = if metadata.is_dir() { "dir" } else { "file" };
-            let size = metadata.len();
-            listing.push(format!("{} [{}] ({} bytes)", name, type_tag, size));
+                .map_err(|e| format!("Entry error: {}", e))?;
+            let (type_tag, size) = if file_type.is_symlink() {
+                ("link".to_string(), None)
+            } else {
+                let metadata = entry
+                    .metadata()
+                    .await
+                    .map_err(|e| format!("Metadata error: {}", e))?;
+                let tag = if metadata.is_dir() { "dir" } else { "file" };
+                (tag.to_string(), Some(metadata.len()))
+            };
+            let size_part = size.map(|s| format!(" ({} bytes)", s)).unwrap_or_default();
+            listing.push(format!("{} [{}]{}", name, type_tag, size_part));
         }
 
         if listing.is_empty() {
