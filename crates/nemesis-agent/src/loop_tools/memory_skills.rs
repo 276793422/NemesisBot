@@ -421,6 +421,9 @@ pub struct InstallSkillTool {
     workspace: String,
     /// 审批门槽（gateway 晚填）。None 槽 / 槽内 None 门 = 无审批面直装。
     install_gate_slot: Option<SkillsInstallGateSlot>,
+    /// 主配置 skills 安全策略快照（BUG-20261204-044）。None = 未接线
+    /// （测试装配）→ 工具缺省（allow_unsigned=true、age 关），与接线前一致。
+    install_policy: Option<super::SkillsInstallPolicy>,
 }
 
 impl InstallSkillTool {
@@ -434,7 +437,15 @@ impl InstallSkillTool {
             registry,
             workspace,
             install_gate_slot,
+            install_policy: None,
         }
+    }
+
+    /// 接入主配置 skills 安全策略快照（BUG-20261204-044：严格档
+    /// allow_unsigned=false / 版本龄闸此前仅 CLI/WSAPI 消费，工具面旁路）。
+    pub fn with_policy(mut self, policy: super::SkillsInstallPolicy) -> Self {
+        self.install_policy = Some(policy);
+        self
     }
 }
 
@@ -469,15 +480,20 @@ impl Tool for InstallSkillTool {
 
         // 漏斗：与 web install_with_ctx 同源走
         // SkillInstaller（staging → 验签 → 安全扫描 → 版本龄 →
-        // 审批门 → 落位 + lockfile）。审批门经共享槽晚绑；/
-        // 主配置消费点在 gateway 侧（槽同款），工具面无 home 语境按缺省
-        // （allow_unsigned=true、age 关）——与改造前工具语义一致，非本轮收缩。
+        // 审批门 → 落位 + lockfile）。审批门经共享槽晚绑；主配置
+        // skills 安全策略（allow_unsigned/版本龄）经 SharedToolConfig
+        // 快照接入（BUG-20261204-044）——未接线（测试装配）时按缺省
+        // （allow_unsigned=true、age 关），与接线前行为一致。
         let mut installer = nemesis_skills::installer::SkillInstaller::new(&self.workspace);
         installer.set_registry_manager_shared(self.registry.clone());
         if let Some(slot) = &self.install_gate_slot
             && let Some(gate) = slot.read().clone()
         {
             installer.set_install_gate(gate);
+        }
+        if let Some(policy) = &self.install_policy {
+            installer.set_allow_unsigned(policy.allow_unsigned);
+            installer.set_age_policy(policy.min_age_days, &policy.min_age_policy);
         }
 
         // Check if skill already exists locally (unless force)

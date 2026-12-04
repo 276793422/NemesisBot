@@ -224,3 +224,99 @@ async fn exists_and_force_semantics_preserved() {
         lock_text
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261204-044：主配置 skills 安全策略接入工具面
+// （allow_unsigned/min_age_days/min_age_policy 此前仅 CLI/WSAPI 消费，
+// agent 工具面恒默认放行——严格档被 LLM 工具面旁路）。
+// ---------------------------------------------------------------------------
+
+/// strict 档（allow_unsigned=false）下无签名 stub 技能必须被拒，
+/// skills/ 与 lockfile 零残留（与审批门拒绝臂同 cleanliness 契约）。
+#[tokio::test]
+async fn strict_policy_blocks_unsigned_install() {
+    let (_dir, ws) = temp_ws();
+    let tool = InstallSkillTool::new(stub_registry(), ws.clone(), None).with_policy(
+        super::SkillsInstallPolicy {
+            allow_unsigned: false,
+            min_age_days: 0,
+            min_age_policy: "warn".to_string(),
+        },
+    );
+    let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
+
+    let err = tool
+        .execute(r#"{"name": "strict-skill", "registry": "stub"}"#, &ctx)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("signature verification"),
+        "strict policy must refuse unsigned skill, got: {}",
+        err
+    );
+    let skills = std::path::Path::new(&ws).join("skills");
+    assert!(
+        !skills.join("strict-skill").exists(),
+        "no skill dir on strict refusal"
+    );
+    assert!(
+        !std::path::Path::new(&ws).join("skills.lock.json").exists(),
+        "no lockfile entry on strict refusal"
+    );
+}
+
+/// allow_unsigned=true 的显式策略仍放行（builder 不翻转缺省语义——
+/// 默认档兼容存量是配置语义，接线不得改变它）。
+#[tokio::test]
+async fn permissive_policy_keeps_unsigned_install() {
+    let (_dir, ws) = temp_ws();
+    let tool = InstallSkillTool::new(stub_registry(), ws.clone(), None).with_policy(
+        super::SkillsInstallPolicy {
+            allow_unsigned: true,
+            min_age_days: 0,
+            min_age_policy: "warn".to_string(),
+        },
+    );
+    let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
+
+    let result = tool
+        .execute(r#"{"name": "permissive-skill", "registry": "stub"}"#, &ctx)
+        .await
+        .unwrap();
+    assert!(result.contains("installed successfully"), "got: {}", result);
+}
+
+/// SharedToolConfig → register_shared_tools 全链接线：配置 strict 策略后
+/// 工具表里的 install_skill 必须继承（装配单点契约——三生产 loop 同源）。
+#[tokio::test]
+async fn shared_config_policy_reaches_registered_tool() {
+    let (_dir, ws) = temp_ws();
+    let shared_config = SharedToolConfig {
+        skills_registry: Some(stub_registry()),
+        workspace: Some(ws.clone()),
+        skills_install_policy: Some(super::SkillsInstallPolicy {
+            allow_unsigned: false,
+            min_age_days: 0,
+            min_age_policy: "warn".to_string(),
+        }),
+        ..Default::default()
+    };
+    let tools = register_shared_tools(&shared_config);
+    let tool = tools
+        .get("install_skill")
+        .expect("install_skill must be registered when skills_registry+workspace present");
+    let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
+
+    let err = tool
+        .execute(
+            r#"{"name": "wired-strict-skill", "registry": "stub"}"#,
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("signature verification"),
+        "registered tool must inherit strict policy, got: {}",
+        err
+    );
+}
