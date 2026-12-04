@@ -137,3 +137,43 @@ fn patch_aborts_on_malformed_line() {
     );
     cleanup(&k);
 }
+
+/// BUG-20261205-003 回归锁：回补改写后的新行按 append 语义补账——
+/// truncate 重写的差集只记旧版被删行（带全文），新版行若无此事件，
+/// 账本对会话现状的重建缺行。账本净账目：2 append + 1 truncate(旧行)
+/// + 1 append(新版行) = events 4 / rows_total 4。
+#[test]
+fn patch_records_ledger_append_for_new_row() {
+    let k = key("ledger");
+    cleanup(&k);
+    append_chat_log(&k, "user", "描述这张图");
+    append_chat_log(&k, "assistant", "VISION_OK:1");
+
+    patch_last_user_row_images(&k, &["p.png".to_string()]);
+
+    let stats = crate::event_ledger::ledger_verify(&crate::event_ledger::ledger_path(&k))
+        .expect("账本链完整");
+    assert_eq!(
+        (
+            stats.events,
+            stats.appends,
+            stats.truncates,
+            stats.rows_total
+        ),
+        (4, 3, 1, 4),
+        "{stats:?}"
+    );
+
+    // 末事件 = 新版行补账：op=append、sha 与改写后行内容一致、不带全文。
+    let raw = std::fs::read_to_string(crate::event_ledger::ledger_path(&k)).expect("账本存在");
+    let last: serde_json::Value = raw.lines().last().unwrap().parse().unwrap();
+    assert_eq!(last["op"], "append");
+    assert_eq!(last["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        last["rows"][0]["content_sha256"],
+        crate::event_ledger::sha256_hex("描述这张图".as_bytes()),
+        "补账行 sha = 改写后行内容"
+    );
+    assert!(last["rows"][0].get("content").is_none(), "sha-only: {last}");
+    cleanup(&k);
+}

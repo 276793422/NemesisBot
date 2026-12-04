@@ -1911,3 +1911,55 @@ async fn rewind_anchor_miss_is_fail_closed() {
     assert_eq!(read_chat_log(&key, usize::MAX, None).1, 4, "零副作用");
     delete_chat_log(&key);
 }
+
+/// BUG-20261205-003 回归锁：redo 行回填按 append 语义补账——修复前
+/// 回填走 truncate_chat_log_rows 原样重写，差集只记「本次被删行」（redo
+/// 场景恒空），账本对会话现状的重建在 redo 后永久少 restored_count 行。
+#[cfg(windows)]
+#[tokio::test]
+async fn redo_backfill_records_ledger_append() {
+    let (al, key, _dir) = stage_two_turns("e3-ledger-redo").await;
+    let verify =
+        || crate::event_ledger::ledger_verify(&crate::event_ledger::ledger_path(&key)).unwrap();
+
+    // 基线：4 行 = 4 append 事件（sha-only，各 1 行）。
+    let s0 = verify();
+    assert_eq!(
+        (s0.events, s0.appends, s0.truncates, s0.rows_total),
+        (4, 4, 0, 4),
+        "{s0:?}"
+    );
+
+    let out = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    assert_eq!(out["redoable"], true, "{out}");
+    let s1 = verify();
+    assert_eq!(
+        (s1.events, s1.appends, s1.truncates, s1.rows_total),
+        (5, 4, 1, 6),
+        "truncate 带被删 2 行全文入账: {s1:?}"
+    );
+
+    let redo = al.redo_rewind(&key).await.unwrap();
+    assert_eq!(redo["restored_count"], 2, "{redo}");
+    let s2 = verify();
+    assert_eq!(
+        (s2.events, s2.appends, s2.truncates, s2.rows_total),
+        (6, 5, 1, 8),
+        "redo 回填补 1 条 append 事件（2 行 sha-only）: {s2:?}"
+    );
+
+    // 末事件形态：op=append、2 行、不带全文（行已回 chat_log 本体）。
+    let path = crate::event_ledger::ledger_path(&key);
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let last: serde_json::Value = raw.lines().last().unwrap().parse().unwrap();
+    assert_eq!(last["op"], "append");
+    assert_eq!(last["rows"].as_array().unwrap().len(), 2);
+    assert!(last["rows"][0].get("content").is_none(), "sha-only: {last}");
+    assert!(
+        !last["rows"][0]["content_sha256"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+    delete_chat_log(&key);
+}

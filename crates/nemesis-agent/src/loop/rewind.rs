@@ -1251,6 +1251,23 @@ impl AgentLoop {
         // R7：redo 全部生效——条目显式消费（不再回栈）。
         let entry = popped.consume();
 
+        // BUG-20261205-003：redo 回填按 append 语义补账——回填写入走
+        // truncate_chat_log_rows 原样重写，其差集只记「本次被删行」（redo
+        // 场景恒空），回填行若无此事件，账本对会话现状的重建在 redo 后
+        // 永久少 restored_count 行。sha-only（行已回 chat_log 本体）。
+        if !entry.removed_rows.is_empty() {
+            crate::event_ledger::ledger_record(
+                session_key,
+                crate::event_ledger::LedgerOp::Append,
+                "chat_log",
+                entry
+                    .removed_rows
+                    .iter()
+                    .map(|v| crate::event_ledger::LedgerRow::from_chat_row(v, false))
+                    .collect(),
+            );
+        }
+
         // 对称：redo force 强过的强恢复动作同 rewind
         // 落审计链台账——覆盖 undo→redo 窗口内的外部漂移是高影响操作，
         // warn! 日志轮转即失，Merkle append-only 审计链才是「留痕」的诚实
