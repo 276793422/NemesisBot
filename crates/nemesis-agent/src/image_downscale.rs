@@ -12,7 +12,7 @@
 //!   超阀诚实拒绝而非尝试（拒绝时保持原图直附语义失败前的原拒绝注记）。
 //! - 输入**文件字节**硬上限（`Limits.max_input_bytes`，
 //!   缺省派生自维度阀理论解码内存 576MB）：入口条件就是 size>entry_bytes，
-//!   超大文件拒绝整包读入内存（URL 侧 同族先例）。
+//!   超大文件拒绝整包读入内存（URL 侧同族先例）。
 //! - **GIF / 动画 WebP 不降采样**（重编码丢动画帧 = 静默语义变更），诚实拒绝。
 //!   动画 WebP 判据见 [`webp_is_animated`]。
 //! - 解码失败（合法 magic 但坏 body）诚实拒绝。
@@ -74,7 +74,7 @@ pub(crate) struct Limits {
     pub out_bytes: usize,
     /// 输入文件字节硬上限：入口条件就是 size>entry_bytes，
     /// 旧形态对超大文件（合法图片头 + 巨量垃圾尾部）`fs::read` 整包读入无
-    /// 上界——URL 侧 已修同族问题，本地文件路径漏网。
+    /// 上界——URL 侧已修同族问题，本地文件路径漏网。
     pub max_input_bytes: u64,
 }
 

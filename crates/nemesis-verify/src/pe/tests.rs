@@ -1,6 +1,6 @@
 //! PE codec 单测（补测，quality-hardening goal 2026-08-25）。
 //!
-//! 此前 pe.rs 0 单测（基线 可疑点：- 端到端跑通走的是
+//! 此前 pe.rs 0 单测（基线可疑点：- 端到端跑通走的是
 //! exe-sign-tool/verify-loader **手工 bin**，cargo 测试从不经过 PE 解析）。
 //! 这里用手工构造的最小 PE 字节流直接钉住布局解析的每个决策点：
 //! L 的多源综合（section 末尾 / section table 兜底 / 文件长度截断）、
@@ -740,8 +740,8 @@ fn s32_write_self_signed_sample() {
     let cms = build_signed_data(
         &digest,
         &h.leaf_sk,
-        1_800_000_000, // 落在自生成链有效期**内**（keygen 链从 起；
-        // 2023 旧值会让 Windows 按签名时间验链时报 HashMismatch—— 实证）
+        1_800_000_000, // 落在自生成链有效期**内**（keygen 链从 2027-01 起；
+        // 2023 旧值会让 Windows 按签名时间验链时报 HashMismatch——2026-09 实证）
         &h.chain(),
         Some("NemesisBot Code Signing"),
         Some("https://nemesisbot.example"),
@@ -752,7 +752,7 @@ fn s32_write_self_signed_sample() {
     std::fs::write(&out_path, &signed)
         .unwrap_or_else(|e| panic!("写 {} 失败: {e}", out_path.display()));
 
-    // 自方结构 + 摘要闭环（信任链判定归 管线）：
+    // 自方结构 + 摘要闭环（信任链判定归管线）：
     let entries = win_cert_entries(&signed).expect("条目提取");
     assert_eq!(entries.len(), 1);
     let sig = parse_signed_data(entries[0]).expect("真 CMS 可解析");
@@ -849,7 +849,7 @@ fn signed_data_includes_statement_type_attr() {
 use crate::envelope::{enumerate_signatures, resign_pe_file};
 use crate::pe::{read_certificate_entries, replace_certificate_table};
 
-/// 公共夹具：8 对齐未签名底层 PE（与 测试同规格）。
+/// 公共夹具：8 对齐未签名底层 PE（与测试同规格）。
 fn s33_base() -> Vec<u8> {
     build_pe(&PeSpec {
         plus: true,

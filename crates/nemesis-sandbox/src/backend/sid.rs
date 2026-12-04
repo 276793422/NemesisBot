@@ -34,7 +34,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-// 非 Windows 平台：lib 目标无消费方（/ 接线都在 cfg(windows) 侧），
+// 非 Windows 平台：lib 目标无消费方（接线都在 cfg(windows) 侧），
 // 但跨平台单测仍钉这三个纯函数的行为——诚实 allow（有单测证明活性），
 // 非 Windows 下防 dead_code 撞 clippy -D warnings 门禁。
 

@@ -318,7 +318,7 @@ fn test_atomic_write_cleanup_on_failure() {
     save_static_config(&path, &config).unwrap();
 
     // After successful save, no tmp file should remain（helper 唯一临时名
-    // 前缀 `.tmp-`——固定名 `.toml.tmp` 已随 退役）
+    // 前缀 `.tmp-`——固定名 `.toml.tmp` 已随退役）
     assert_no_tmp_leftovers(dir.path(), "no tmp file should have been left after save");
     assert!(path.exists());
 }

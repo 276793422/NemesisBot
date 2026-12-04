@@ -278,7 +278,7 @@ async fn run_success_when_mock_gateway_already_running() {
 }
 
 // ===========================================================================
-// r9_spawn_fail（补测批零头组，； 改版）：
+// r9_spawn_fail（补测批零头组，；改版）：
 // start_and_wait 的 spawn-wait 首次真链路覆盖。确定性设计：
 //   - state 文件预置 web_port=1（必然拒绝连接）→ run() 走进 start_and_wait；
 //   - config.json 写 {"model_list":"not-an-array"}：合法 JSON Value 但过不了
@@ -338,7 +338,7 @@ mod r9_spawn_fail {
 }
 
 // ===========================================================================
-// r10_start_wait_direct（终测补测，； 改版）：
+// r10_start_wait_direct（终测补测，；改版）：
 // start_and_wait 的进程内直调覆盖。r9_spawn_fail 走子进程链（CLI 子进程里
 // 跑生产代码），但实测该子进程的 error-exit 镜像在插桩测量下不可靠（llvm
 // 计数器丢失，merged lcov 里 79-119 仍 miss）。直调形态让这些行落进测试

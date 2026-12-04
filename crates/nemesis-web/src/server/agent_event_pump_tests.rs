@@ -338,7 +338,7 @@ async fn tool_event_frame_injects_session_id_from_session_key() {
     let pump = tokio::spawn(pump_agent_events(rx, Arc::new(manager), event_hub.clone()));
 
     // 生产形态：session_key = `agent:main:session:{前端会话id}`，chat_id =
-    // `web:{连接id}`（两域不同——正是 的错配源头）。
+    // `web:{连接id}`（两域不同——正是的错配源头）。
     tx.send(AgentEvent::TodoUpdated {
         session_key: format!("agent:main:session:{}", session.id),
         chat_id: format!("web:{}", session.id),

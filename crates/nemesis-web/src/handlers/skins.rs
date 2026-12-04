@@ -184,7 +184,7 @@ impl SkinsHandler {
         Ok(Some(json!({ "active": id })))
     }
 
-    // 渠道下载（verify-before-install； 四裁决语义）
+    // 渠道下载（verify-before-install；四裁决语义）
 
     /// `skins.install` 入口：`{url}` 任意 https 地址 / `{source:"release"}`
     /// 官方 Release；可选 `overwrite`（默认 false，重名拒绝）。

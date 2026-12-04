@@ -301,9 +301,10 @@ pub(super) fn resp_status_reason(status_code: u16) -> String {
 /// Resolve `{{var}}` placeholders against the executor context.
 ///
 /// Supports nested lookups: `{{node_id.field}}` resolves to the field of a
-/// previously-executed node's output object. Missing keys resolve to empty
-/// string. The implementation is intentionally minimal — full templating
-/// belongs in the scheduler's context-builder, not here.
+/// previously-executed node's output object. Missing keys stay verbatim
+/// (with braces) — the scheduler's condition-edge falsifiability check
+/// relies on that. The implementation is intentionally minimal — full
+/// templating belongs in the scheduler's context-builder, not here.
 /// 替换 `{{key}}` 占位符（键存在才替换；缺失键保留原样——调度器的条件边
 /// 语义靠这一点把「引用了不存在的字段」识别为不可解析，见
 /// `scheduler::eval_edge_conditions`）。
@@ -430,8 +431,9 @@ pub(crate) fn padded_placeholders(cond: &str) -> Vec<String> {
 ///    解析失败返回 Err——调用方必须让节点 Failed 并保留错误上下文，绝不
 ///    静默降级为空值。只识别原文：`{{var}}` 替换产生的值不会被二次解释成
 ///    凭据（上游数据以 `env:` 开头不会误触发解析）。
-/// 2. **`{{var}}` 模板**：对 executor context 占位符替换，缺失键解析为
-///    空串（文档化行为）；此路径永不失败。
+/// 2. **`{{var}}` 模板**：对 executor context 占位符替换，缺失键**原样
+///    保留**（含花括号——条件边可证伪性判定靠这一点识别不可解析）；此
+///    路径永不失败。
 ///
 /// `field_ctx` 仅进错误消息（如 `http.headers.Authorization`）。
 pub(super) fn resolve_runtime_string(

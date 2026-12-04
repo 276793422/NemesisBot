@@ -99,7 +99,7 @@ struct TrustStoreFile {
 /// 大小写不敏感，同一把钥的 `AB..` 与 `ab..` 密码学同钥。信任库若按原样
 /// 字符串精确匹配，两形态互不相识：大写形态 trust 的密钥永远匹配不上小写
 /// 形态的 sig 公钥（Verified 徽标永不命中）；库内小写吊销条目可被 sig 里
-/// public_key 大写改写绕过（Revoked→拒收 变 Community→收录，改写不动签名
+/// public_key 大写改写绕过（Revoked→拒收变 Community→收录，改写不动签名
 /// 字节、验签照过）；trust-revoke 按大写形态查钥假阴性。非 hex64 键
 /// （skills base64 生态 / 测试杂形）原样保留——base64 本身大小写敏感，
 /// 不存在 hex 形态的等价改写，折叠反而会错并不同钥。
@@ -473,7 +473,7 @@ impl TrustStore {
             // hex（KeyPair.public_key / verify_skill 的 public_key_hex，64 字符）。
             // 原实现只用 base64 的 import_public_key：64 个 hex 字符恰好是
             // 合法 base64（解码 48 字节）→ 校验必失败 → 持久化的 hex key 在
-            // 重载时被全部静默跳过（trust store 重启即清空， 测试
+            // 重载时被全部静默跳过（trust store 重启即清空，测试
             // 首触即抓）。
             let b64_ok = import_public_key(&k.public_key).is_ok();
             let hex_ok = match hex_decode_32(&k.public_key) {

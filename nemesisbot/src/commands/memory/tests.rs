@@ -478,7 +478,7 @@ async fn run_enable_without_plugin_errors_via_env_home() {
 }
 
 // ===========================================================================
-// （coverage-95 goal）：cmd_enable 成功链（原 标注
+// （coverage-95 goal）：cmd_enable 成功链（原标注
 // 「结构性豁免：需真实 dll+模型」）——用 bootstrap 先例的哑 DLL +
 // 种子模型文件解锁。detect_plugin_path 探测 {exe_dir}/plugins/（测试二
 // 进程级全局），所以哑 DLL 的写/删必须整体持 GLOBAL_STATE_LOCK。

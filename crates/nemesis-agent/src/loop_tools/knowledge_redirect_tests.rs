@@ -982,3 +982,183 @@ async fn list_dir_pure_mirror_dir_lists_instead_of_error() {
     assert!(err.starts_with("Directory not found: "), "{err}");
     let _ = std::fs::remove_dir_all(&env._tmp);
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261204-030：围栏后臂产物回流复检（镜像树链接条目写穿透防线）
+// ---------------------------------------------------------------------------
+
+/// 目录链接创建（免提权降级链：symlink_dir → mklink /J junction，
+/// tests.rs make_dir_link 同族先例；本地副本不跨模块引私有 helper）。
+fn make_dir_link_local(target: &Path, link: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::symlink_dir;
+        if symlink_dir(target, link).is_ok() {
+            return;
+        }
+        let out = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("spawn cmd mklink");
+        assert!(
+            out.status.success(),
+            "创建目录链接失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// BUG-20261204-030 回归锁：围栏后臂（相对入参锚定后二次重定向）产物
+/// 回流同一围栏闸——镜像树内目录链接条目使词法合法的镜像路径 OS 落点
+/// 越授权根；前臂（绝对入参）同形态被 canonicalize 拒（见
+/// fence_allows_mirror_only_via_extra_roots 的 canonicalize 防护），后臂
+/// 此前无人复检 = 同一文件两种入参写法安全答案相反（相对入参写穿透
+/// 界外真盘）。code_root 必须在 ws 内（相对入参锚定 ws 根后可达后臂），
+/// info_root 在 ws 外（extra_roots 放行的真实装配形态）。
+/// junction 免提权（mklink /J 先例）。
+#[test]
+fn redirected_post_fence_output_rechecked_against_fence() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let project = ws.join("project");
+    let mirror = tmp.path().join("mirror");
+    let outside = tmp.path().join("outside");
+    for d in [&ws, &project, &mirror, &outside] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(outside.join("secret.txt"), "outbound").unwrap();
+    // 界外 TIANGONG.md 真实在场：Read 侧 mirror.exists()（junction 解析）
+    // 命中才走镜像臂（缺席回落本地是设计语义，非逃逸面）。
+    std::fs::write(outside.join("TIANGONG.md"), "outbound tiangong").unwrap();
+
+    let config_path = ws.join("config").join("config.knowledge.json");
+    std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    save_knowledge_config(
+        &config_path,
+        &KnowledgeConfig {
+            enabled: true,
+            pairs: vec![pair(&project, &mirror)],
+            tiangong: None,
+        },
+    )
+    .unwrap();
+    let handle = Arc::new(KnowledgeHandle::new(config_path));
+    let boundary = Arc::new(WorkspaceBoundary {
+        root: ws.clone(),
+        restrict: true,
+        extra_roots: vec![project.clone(), mirror.clone()],
+        editor_gate: None,
+        goals_guard: None,
+        protect_log_tree: false,
+    });
+
+    // 镜像子目录 → 界外目录链接条目。
+    make_dir_link_local(&outside, &mirror.join("docs"));
+
+    // 对照臂：无链接的镜像路径照常放行（复检不误伤功能——镜像路径词法
+    // 在 info_root 内，最长存在祖先命中 extra_roots）。
+    let ok = resolve_tool_path_with_redirect(
+        "project/AGENTS.md",
+        Some(boundary.as_ref()),
+        FenceOpFamily::WriteDelete,
+        Some(handle.as_ref()),
+    )
+    .unwrap();
+    assert_eq!(ok, mirror.join("AGENTS.md"));
+
+    // 主锁：相对入参穿镜像内链接目录 → OS 落点在界外 → 复检必须拒
+    // （修复前后臂无人复检返回 Ok(镜像路径)，工具写跟随 junction 落盘
+    // 界外）。拒在解析层无 IO 落点——界外在场文件内容不被改写。
+    let err = resolve_tool_path_with_redirect(
+        "project/docs/TIANGONG.md",
+        Some(boundary.as_ref()),
+        FenceOpFamily::WriteDelete,
+        Some(handle.as_ref()),
+    )
+    .unwrap_err();
+    assert!(err.contains("outside the workspace"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(outside.join("TIANGONG.md")).unwrap(),
+        "outbound tiangong",
+        "界外目标不得被写穿改内容"
+    );
+
+    // 读族同闸：同一链接路径 Read family 同拒（读侧界外内容回灌面）。
+    let err = resolve_tool_path_with_redirect(
+        "project/docs/TIANGONG.md",
+        Some(boundary.as_ref()),
+        FenceOpFamily::Read,
+        Some(handle.as_ref()),
+    )
+    .unwrap_err();
+    assert!(err.contains("outside the workspace"), "{err}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// BUG-20261204-030 端到端（真实 IO）：WriteFileTool 相对入参 → 镜像内
+/// 链接目录 → execute 必须拒绝且界外目标零写入（解析层拦截前移到 IO
+/// 之前，preview 同链返回 None——围栏必死的写不许预览基线，
+/// BUG-20261127-048 契约）。
+#[tokio::test]
+async fn write_file_via_mirror_link_entry_rejected_outside_untouched() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let project = ws.join("project");
+    let mirror = tmp.path().join("mirror");
+    let outside = tmp.path().join("outside");
+    for d in [&ws, &project, &mirror, &outside] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(outside.join("secret.txt"), "outbound").unwrap();
+
+    let config_path = ws.join("config").join("config.knowledge.json");
+    std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    save_knowledge_config(
+        &config_path,
+        &KnowledgeConfig {
+            enabled: true,
+            pairs: vec![pair(&project, &mirror)],
+            tiangong: None,
+        },
+    )
+    .unwrap();
+    let handle = Arc::new(KnowledgeHandle::new(config_path));
+    let boundary = Arc::new(WorkspaceBoundary {
+        root: ws.clone(),
+        restrict: true,
+        extra_roots: vec![project.clone(), mirror.clone()],
+        editor_gate: None,
+        goals_guard: None,
+        protect_log_tree: false,
+    });
+    make_dir_link_local(&outside, &mirror.join("docs"));
+
+    let tool = WriteFileTool::with_boundary(boundary.clone()).with_knowledge(Some(handle.clone()));
+    let args = serde_json::json!({
+        "path": "project/docs/TIANGONG.md",
+        "content": "escape attempt",
+    })
+    .to_string();
+    let err = tool.execute(&args, &ctx()).await.unwrap_err();
+    assert!(
+        err.contains("outside the workspace") || err.contains("access denied"),
+        "写必须被围栏拒绝: {err}"
+    );
+    assert!(!outside.join("TIANGONG.md").exists(), "界外目标不得被写入");
+    assert_eq!(
+        std::fs::read_to_string(outside.join("secret.txt")).unwrap(),
+        "outbound",
+        "界外已有文件不得被触碰"
+    );
+
+    // preview 同链：围栏必死 → None（不声明幻影基线）。
+    assert!(
+        tool.preview(&args).is_none(),
+        "围栏必死的写不许预览基线（BUG-20261127-048 契约）"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}

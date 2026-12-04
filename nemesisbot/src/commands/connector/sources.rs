@@ -1,4 +1,4 @@
-//! connector 远程清单源（.2，2026-10-15）。
+//! connector 远程清单源。
 //!
 //! 最小生态形态：`add-source`（git clone/拉取到本地缓存）→ `search`
 //! （源内清单扫描）→ `install`（装配漏斗裁剪版：验签 → parse → 落位）。

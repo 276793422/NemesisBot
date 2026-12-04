@@ -16,10 +16,12 @@
 //! - 扫描面 = 基线 commit 以来的 git 变更（tree→workdir+index diff，
 //!   含 untracked）——项目登记基线（`nemesis_board::ensure_git_baseline`）
 //!   里已存在的用户自有内容零 delta，永不被隔离；
-//! - 命中规则分两档：**目录级**（bot 专属族整树隔离，如 `agents/`、
+//! - 命中规则分两档：**目录级**（bot 专属族按目录归类，如 `agents/`、
 //!   `board/`）优先于**文件级**（精确文件名，如 `identity.json`、
-//!   `board.db`）——同一路径先查路径组件再查 basename，整树语义压过
-//!   单文件语义；
+//!   `board.db`）——同一路径先查路径组件再查 basename，目录归类压过
+//!   单件归类；隔离以 **delta 文件**为单位（整树导入形态下每个 blob 都
+//!   是 delta，覆盖面等同整树；签名目录里的零 delta 基线自有内容绝不
+//!   连带，BUG-20261203-013）；
 //! - 隔离目的地在 bot 自有区域（workspace/logs/ 下，不在交付树内），
 //!   相对路径结构保留。
 //!
@@ -165,15 +167,21 @@ pub(crate) fn sweep_changed_bot_state(
             return report;
         }
     };
-    // delta 路径 → 隔离目标（整树根 or 单文件），BTreeSet 去重 + 确定性
-    // 顺序执行（同目录多 delta 归并到同一整树目标）。
+    // delta 路径 → 分类命中 → 逐 delta 文件隔离，BTreeSet 去重 + 确定性
+    // 顺序执行。整树导入形态下每个 blob 都是 delta——逐 delta 移动覆盖面
+    // 等同整树，且签名目录里的零 delta 基线自有内容绝不被连带
+    //（BUG-20261203-013：整树 move 会把基线自有件删出工作树，交付 patch
+    // 记入伪删除）。
     let mut targets: BTreeSet<PathBuf> = BTreeSet::new();
     for delta in diff.deltas() {
+        if delta.status() == git2::Delta::Deleted {
+            continue; // workdir 已无此内容，无可隔离物
+        }
         let Some(path) = delta.new_file().path().or_else(|| delta.old_file().path()) else {
             continue;
         };
-        if let Some(t) = quarantine_target_for(path) {
-            targets.insert(t);
+        if quarantine_target_for(path).is_some() {
+            targets.insert(path.to_path_buf());
         }
     }
     for rel in &targets {
@@ -198,10 +206,11 @@ fn display_rel(rel: &Path) -> String {
         .join("/")
 }
 
-/// delta 相对路径 → 隔离目标（仓库相对）：组件级目录特征整树 > basename
-/// 文件特征单件 > 无匹配 None。SKIP_DIRS 组件任意层出现 = 整条跳过。
-/// 目录匹配取**首个（最浅）命中组件**为整树根；末段组件不做目录匹配
-/// （git delta 恒指向 blob 文件，末段是文件名）。
+/// delta 相对路径 → bot 状态分类命中（Some = 该 delta 文件须隔离；返回
+/// 值为归类根：目录特征返回整树根 or 文件特征返回自身。扫描侧只取
+/// `is_some`，移动单位是 delta 文件本身，BUG-20261203-013）。SKIP_DIRS
+/// 组件任意层出现 = 整条跳过。目录匹配取**首个（最浅）命中组件**为整树
+/// 根；末段组件不做目录匹配（git delta 恒指向 blob 文件，末段是文件名）。
 fn quarantine_target_for(rel: &Path) -> Option<PathBuf> {
     let total = rel.components().count();
     let mut matched_dir: Option<PathBuf> = None;

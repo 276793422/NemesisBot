@@ -1,4 +1,4 @@
-//! setup 单测（.2-.7 文件面）。
+//! setup 单测（文件面）。
 //!
 //! 纯文件步骤（annotate/define_struct/define_tool/commit/abort/status）
 //! 跨平台直测；select_target/snapshot/diff 依赖真实进程 + payload 管道，
@@ -1642,6 +1642,61 @@ fn define_struct_and_tool_validation_matrix() {
     mgr.define_tool(&ws, &tool).unwrap();
     let profile = load_draft(&ws, id).unwrap();
     assert_eq!(profile.tools.len(), 1, "重定义覆盖不追加");
+    cleanup(&ws);
+}
+
+// BUG-20261204-032：输入面 u64→u32 先截断后校验——2^32+k 曾回绕成 k 静默合法化。
+#[test]
+fn define_inputs_reject_above_domain_u64_wrap() {
+    let ws = temp_ws("ds-wrap");
+    let id = "zw-pro-wrp1";
+    let mgr = seeded_mgr(&ws, id);
+    mgr.define_struct(
+        &ws,
+        &json!({"name": "A", "size": 8, "fields": [{"offset": 0, "name": "a", "type": "u32"}]}),
+    )
+    .unwrap();
+
+    // size 2^32+1 曾回绕成 1 溜过 1MB 越界闸
+    let e = mgr
+        .define_struct(
+            &ws,
+            &json!({"name": "B", "size": 4294967297u64, "fields": []}),
+        )
+        .unwrap_err();
+    assert!(e.contains("越界"), "{e}");
+
+    // 字段 offset 2^32 曾回绕成 0（落错字段位；字段重叠合法无二次闸）
+    let e = mgr
+        .define_struct(
+            &ws,
+            &json!({"name": "B", "size": 8, "fields": [
+                {"offset": 4294967296u64, "name": "v", "type": "u32"}
+            ]}),
+        )
+        .unwrap_err();
+    assert!(e.contains("超出 32 位"), "{e}");
+
+    // define_tool max_records 2^32 曾回绕成 0
+    let e = mgr
+        .define_tool(
+            &ws,
+            &json!({"tool_name": "t", "action": {
+                "primitive": "poll_report", "addr": "struct:A",
+                "max_records": 4294967296u64
+            }}),
+        )
+        .unwrap_err();
+    assert!(e.contains("超出 32 位"), "{e}");
+
+    // annotate distance 2^32 曾回绕成 0（v1 无消费面，入参诚实同纪律）
+    let body = serde_json::json!({
+        "rva": 0x60u64, "semantic": "fn_wrap",
+        "anchors": [{"kind": "imm_const", "value": 1u64, "distance": 4294967296u64}],
+    });
+    let e = mgr.annotate(&ws, &body).unwrap_err();
+    assert!(e.contains("超出 32 位"), "{e}");
+
     cleanup(&ws);
 }
 

@@ -977,7 +977,7 @@ impl ForgeToolExecutor {
         // Update skill copy if it's a skill type
         if artifact.kind == ArtifactKind::Skill {
             // 复查：目录段必须 slug——registry 可能装着
-            // 历史污染名（`../x` 等， 的 resolve_artifact_path 只护了
+            // 历史污染名（`../x` 等；resolve_artifact_path 只护了
             // forge/ 主副本），这里拼 workspace/skills/ 同样是名字当路径段。
             // slugify 对合法 kebab 名恒等，对穿越序列消解。
             let skill_slug = crate::forge::slugify_skill_name(&artifact.name);

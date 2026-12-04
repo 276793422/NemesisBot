@@ -857,23 +857,23 @@ mod loop_e2e {
     }
 
     // -----------------------------------------------------------------------
-    // 收口回归（真机 发现的 work-queue 路径断链）：
+    // 收口回归（真机发现的 work-queue 路径断链）：
     // send_task_callback 必须走 send_callback_or_persist 统一定义 ——
     // 回调失败（无客户端/网络断）→ persister.set_result 落盘真实结果；
     // 回调成功 → persister.delete 清理 set_running 占位。此前 work-queue
     // 路径直连裸 send_callback，两件事都不做 → A 端恢复轮询永远拿到
-    // running 占位， 恢复链在生产路径下失效。
+    // running 占位，恢复链在生产路径下失效。
     // -----------------------------------------------------------------------
 
     use nemesis_cluster::rpc::peer_chat_handler::TaskResultPersister;
 
     // =========================================================================
-    // 收口回归（真机 发现的 work-queue 路径断链）：
+    // 收口回归（真机发现的 work-queue 路径断链）：
     // send_task_callback 必须走 send_callback_or_persist 统一定义 ——
     // 回调失败（无客户端/网络断）→ persister.set_result 落盘真实结果；
     // 回调成功 → persister.delete 清理 set_running 占位。
     // 此前 work-queue 路径直连裸 send_callback，两件事都不做 → A 端恢复
-    // 轮询永远拿到 running 占位， 恢复链在生产路径下失效。
+    // 轮询永远拿到 running 占位，恢复链在生产路径下失效。
     // =========================================================================
 
     /// 录制型 persister：记下每个调用，供断言。
@@ -2260,7 +2260,7 @@ fn test_classify_exec_fallback_environmental_features() {
 }
 
 // ---------------------------------------------------------------------------
-// （集群无人值守硬化）： 重派入口拒接判定（session_budget_rejection）
+// （集群无人值守硬化）：重派入口拒接判定（session_budget_rejection）
 // ---------------------------------------------------------------------------
 
 /// 预算写入 config.json（session_token_budget 键；与 loop 侧 fresh-read
@@ -2806,7 +2806,7 @@ mod wave_d {
         assert_eq!(calls[0].3, "cancelled");
     }
 
-    // -- 升级硬停 / 空交付（/P2A 终态改判） --------------------------------
+    // -- 升级硬停 / 空交付（P2A 终态改判） --------------------------------
 
     /// 新任务 Done 终止但文本带 ESCALATION_MARKER → error 回调（交付=完整
     /// 停止告知文本），A 端据此转人工。
@@ -3460,7 +3460,7 @@ fn expected_default_fence() -> Vec<String> {
         "edit_file",
         "board_issue",
         "board_discuss",
-        // sleep（有界等待：定稿单评审轮询） 入围栏；与
+        // sleep（有界等待：定稿单评审轮询）入围栏；与
         // nemesis-prompts professions/tests.rs 的 common 白名单同步。
         "sleep",
     ]
@@ -3897,7 +3897,7 @@ fn discussion_fence_switch_off_disables() {
     );
 }
 
-// claim 竞速重试判定（实证的 竞态）：master 派发行未落库时回
+// claim 竞速重试判定（实证的竞态）：master 派发行未落库时回
 // UNAVAILABLE —— worker 据此退避重报；VALIDATION/成功/空 result 都不重试。
 #[test]
 fn started_reply_retryable_only_for_unavailable() {

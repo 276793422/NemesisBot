@@ -32,7 +32,7 @@ do_build() {
     # cargo composite pulls overriding explicit "off", diverging web/.env).
     if "$CFG" --root "$ROOT" has-config 2>/dev/null; then
         if ! "$CFG" --root "$ROOT" export --features >/dev/null; then
-            echo "[customize] ERROR: .config validation failed (see problems above) — fix via TUI or 'nemesis-config check'" >&2
+            echo "[customize] ERROR: .config validation failed (see problems above) — fix via TUI or 'nemesis-build-config check'" >&2
             exit 1
         fi
     fi

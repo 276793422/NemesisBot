@@ -267,7 +267,7 @@ pub enum SupervisorError {
     /// 拒绝——调用未发生**且**该身份不该再执行任何工具。与 [`Self::Unavailable`]
     /// 的本质区别：Unavailable 是「本次没执行成，换个路径可以」，本变体是
     /// 「这个身份永远不该再执行」——**禁止回落**（回落 per-call = 已删身份的
-    /// 工具照常执行，探针实证的 事故面）。
+    /// 工具照常执行，探针实证的事故面）。
     LifecycleRejected(String),
     /// 调用已尝试且失败（工具报错 / 传输失败）——可能已有副作用，绝不回落。
     ToolFailed(String),
@@ -952,7 +952,7 @@ impl AgentRuntimeSupervisor {
             knowledge_path.as_deref(),
             &knowledge_roots,
         ));
-        // PLAN Linux 项：`executor.sandbox=true` 时挂 标记——子进程
+        // PLAN Linux 项：`executor.sandbox=true` 时挂标记——子进程
         // exec_worker 启动自装 landlock/bwrap（与 per-call 非 Windows 臂同源
         // 语义，stdio 传输不变）。Windows 的盒臂在上面处理隔离；引擎未就绪
         // 退化 stdio 不挂标记（ACL 档的 persistent 接入是后续项）。
@@ -1002,7 +1002,7 @@ impl AgentRuntimeSupervisor {
 
     /// executor.sandbox 现读（非 Windows persistent stdio 臂是否挂
     /// `NEMESISBOT_EXECUTOR_SANDBOX` 标记——子进程 exec_worker 启动时自装
-    /// landlock/bwrap， 与 per-call 同源语义；缺键/缺段/文件缺失 =
+    /// landlock/bwrap，与 per-call 同源语义；缺键/缺段/文件缺失 =
     /// false，与 `ExecutorSeparationConfig` 的 serde default 一致）。
     #[cfg(not(windows))]
     fn executor_sandbox_requested(&self) -> bool {

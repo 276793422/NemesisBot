@@ -36,7 +36,7 @@ pub struct AgentLoopSpec {
     /// `set_tier_override` 钉死——config 重解析/换模型不覆盖记录档位。
     pub tier: String,
     /// tool_policy 折算的隐藏清单（deny ∪ hidden 原样，通配语义同
-    /// `agents.hidden_tools`）。 后 allow 白名单不再折入此表。
+    /// `agents.hidden_tools`）。allow 白名单不再折入此表。
     pub tool_policy_hidden: Vec<String>,
     /// tool_policy allow 白名单原样。（二轮复评）：非空时
     /// build 侧 `set_tool_policy_allow` **直挂 loop 槽**（旧「注册面 ∖ allow」
@@ -263,7 +263,7 @@ pub fn build_agent_loop_from_spec(
     let provider_arc: Arc<dyn nemesis_providers::router::LLMProvider> = provider;
 
     // 2. 轻量基线 system prompt：项目目录自身的 IDENTITY/SOUL（若用户放置），
-    //    不 load_skills（skills 是主 workspace 资产， 边界不进项目 loop）。
+    //    不 load_skills（skills 是主 workspace 资产，边界不进项目 loop）。
     //    prompt 体系与主 loop 同一开关（agents.prompt_system）。
     let prompt_system = nemesis_agent::prompt::PromptSystem::from_config(&cfg.agents);
     let (system_prompt, prompt_split) = {
@@ -708,7 +708,7 @@ pub fn build_agent_loop_from_spec(
             nemesis_agent::knowledge_decl_section(&khandle.get())
         }));
     }
-    // 记忆分域：namespace 空（main/项目镜像）维持 剥离——增强
+    // 记忆分域：namespace 空（main/项目镜像）维持剥离——增强
     // 内存是主 workspace 资产，行为零变化；非空（自建 agent `agents/<id>`）
     // 挂本域 manager（jsonl 与向量库都落自己域），主 corpus 不可见。增强
     // 内存总开关关（shared.memory_manager=None）= 全域一致关闭，自建域

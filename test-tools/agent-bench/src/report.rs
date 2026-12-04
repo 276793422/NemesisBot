@@ -428,7 +428,7 @@ pub fn compare_baseline(
         }
     }
     // L10-量测（改进项三期）：tool defs 字节变化提示（仅 note 不判门——
-    // 字节数变化是 L10-建设 惰性 schema 的预期产物，方向由该项自身验收
+    // 字节数变化是 L10-建设惰性 schema 的预期产物，方向由该项自身验收
     // 承载；这里只保证对比时变化可见）。任一侧缺字段（老基线/量测失败）
     // = 静默跳过。
     let base_td = base.get("tool_defs").filter(|v| !v.is_null());

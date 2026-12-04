@@ -220,14 +220,22 @@ pub async fn test_forge_create_skill(ws: &TestWorkspace, bin: &Path) -> Vec<Test
     // Note: forge_create is a tool, not a CLI command directly.
     // We test via registry manipulation
     let registry_path = ws.forge_dir().join("registry.json");
+    // BUG-20261203-018：夹具必须是 Artifact 的合法序列化形态（kind/status
+    // PascalCase + 全必填字段）——此前小写 "draft" + "type" 键 + 缺字段让
+    // gateway typed 装配链炸降级空注册表，list 断言只靠 CLI 宽容链假阳性。
     let artifact = serde_json::json!({
         "id": "test-skill-001",
-        "type": "skill",
+        "kind": "Skill",
         "name": "test_skill",
         "version": "0.1.0",
-        "status": "draft",
-        "score": 0.0,
-        "usage_count": 0
+        "status": "Draft",
+        "content": "test skill content",
+        "tool_signature": [],
+        "created_at": "2026-12-03T00:00:00+08:00",
+        "updated_at": "2026-12-03T00:00:00+08:00",
+        "usage_count": 0,
+        "last_degraded_at": null,
+        "consecutive_observing_rounds": 0
     });
 
     let mut registry = if registry_path.exists() {

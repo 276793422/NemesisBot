@@ -733,7 +733,7 @@ async fn agt_execute_plan_chain_drafts_parent_ac_when_empty() {
         AgentConfig::default(),
     ));
 
-    // 空基线父单：起草落库 + 评论留痕。 契约更新：store 建单
+    // 空基线父单：起草落库 + 评论留痕。契约更新：store 建单
     // 自动生成 AC——LLM 起草闸只在 AC 真空时触发（存量单形态），本地抹掉
     // 生成值保持该路径覆盖。
     let mut parent = store

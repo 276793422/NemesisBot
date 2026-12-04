@@ -38,7 +38,7 @@ fn cleanup(dir: &PathBuf) {
 }
 
 // ---------------------------------------------------------------------------
-// AC 自动生成（根修， 用户裁决：验收标准就应该自动生成）
+// AC 自动生成（根修，用户裁决：验收标准就应该自动生成）
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1913,7 +1913,7 @@ fn test_list_active_dispatches_across_issues() {
 }
 
 // ---------------------------------------------------------------------------
-// running（已开跑）派发的在途语义（/13/15 实机回归
+// running（已开跑）派发的在途语义（实机回归
 // ——超时 sweep / 取消 / 写回终结必须覆盖 running，否则卡死永久化）
 // ---------------------------------------------------------------------------
 
@@ -2222,7 +2222,7 @@ fn test_notify_dispatch_event_recipients_dedup() {
     ni.assignee_id = Some("node-b".into());
     let issue = store.create_issue(ni).unwrap();
 
-    // 额外订阅者（创建者 ∪ 指派 ∪ 订阅者 去重后应多出这一个）。
+    // 额外订阅者（创建者 ∪ 指派 ∪ 订阅者去重后应多出这一个）。
     store
         .subscribe(issue.id, &Actor::admin("watcher"), "watch")
         .unwrap();
@@ -3171,7 +3171,7 @@ fn test_seq_ledger_and_list_messages_since() {
 }
 
 // ---------------------------------------------------------------------------
-// team_memory（.5 集体记忆：蒸馏写闸 + 检索源）
+// team_memory（集体记忆：蒸馏写闸 + 检索源）
 // ---------------------------------------------------------------------------
 
 use crate::models::NewTeamMemory;
@@ -3788,7 +3788,7 @@ fn test_audit_rollback_done_to_in_review_and_reentry_rejected() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// rollback_done_to_in_review（/ 修复）：done 单 bypass 回滚到
+/// rollback_done_to_in_review（修复）：done 单 bypass 回滚到
 /// in_review + 系统评论 + status_changed 审计；非 done 幂等返回
 /// Ok(false)（T-XFER-5 首轮实机实证：普通 transition_issue 对
 /// done→in_review loud 拒绝，回滚静默失败、单据假性收货）。
@@ -4316,7 +4316,7 @@ fn test_required_profession_roundtrip_and_blank_to_none() {
 }
 
 // ---------------------------------------------------------------------------
-// 环境能力硬条件（16）：required_capabilities 落库 round-trip
+// 环境能力硬条件：required_capabilities 落库 round-trip
 // ---------------------------------------------------------------------------
 
 #[test]

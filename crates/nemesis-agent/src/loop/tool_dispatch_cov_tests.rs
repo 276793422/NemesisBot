@@ -274,8 +274,8 @@ fn rewrite_paths_handles_exec_cwd_shapes() {
         serde_json::Value::String(base.path().join("sub").to_string_lossy().into_owned())
     );
 
-    // async_shell：键名是 working_dir。
-    let c = call("async_shell", serde_json::json!({ "cmd": "ls" }));
+    // exec_async：键名是 working_dir（注册名 exec_async，BUG-20261204-001）。
+    let c = call("exec_async", serde_json::json!({ "cmd": "ls" }));
     let fixed = AgentLoop::rewrite_tool_paths_for_base(&c, &ctx_with_base(Some(base.path())))
         .expect("missing working_dir must be injected");
     assert_eq!(

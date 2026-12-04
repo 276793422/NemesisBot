@@ -1095,7 +1095,7 @@ fn vision_resolution_name_and_default() {
     let cfg = serde_json::json!({
         "model_list": [
             {"model_name": "qwen2.5-vl", "model": "vendor/qwen2.5-vl-72b"},
-            // opaque 别名 + real_name 参与 名字识别。
+            // opaque 别名 + real_name 参与名字识别。
             {"model_name": "astron-code-latest", "model": "vendor/astron-code-latest",
              "real_name": "Qwen2.5-VL-72B"},
             {"model_name": "plain", "model": "x/plain"}
@@ -1255,7 +1255,7 @@ fn resolve_max_tool_iterations_rejects_above_u32_max() {
 
 /// （无人值守）：`agents.defaults.max_output_ceiling` 翻倍
 /// 阶梯封顶解析——值生效 / 0 与负数与非数字回落默认 / 缺席回落默认。
-/// 惯例与 `max_tool_iterations` 0=不限 相反：封顶没有不限形态。
+/// 惯例与 `max_tool_iterations` 0=不限相反：封顶没有不限形态。
 #[test]
 fn resolve_max_output_ceiling_defaulting() {
     let with_key: serde_json::Value = serde_json::json!({

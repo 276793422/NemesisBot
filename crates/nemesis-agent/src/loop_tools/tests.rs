@@ -5795,7 +5795,7 @@ async fn git_tool_commit_hook_does_not_see_sensitive_env() {
         let _ = git(&["config", k, v]);
     }
     // pre-commit 钩子（cwd = 工作树根）：把可见环境写进探针文件。仓库
-    // 内容模型可控 → 钩子是 git 链路上的任意代码执行点，必须同受 闸。
+    // 内容模型可控 → 钩子是 git 链路上的任意代码执行点，必须同受闸。
     let hook = tmp.path().join(".git").join("hooks").join("pre-commit");
     std::fs::write(
         &hook,
@@ -5879,6 +5879,96 @@ fn grep_recursive_skips_symlink_dir_cycles() {
     grep_recursive(&root, &re, None, 100, &mut out);
     // 新实现：链接环不重复命中，a.txt 恰好一次。
     assert_eq!(out.len(), 1, "链接环不得重复命中: {out:?}");
+}
+
+/// BUG-20261204-028 回归锁：grep 递归里的**文件**链接不跟随读界外目标。
+/// 旧实现只拦目录链接（BUG-20261103-343 环动机），文件链接走 is_file()
+/// 跟随把界外内容 grep 回灌——read_file 走围栏对同一链接拒读，递归
+/// 枚举产物不复检 = 绕闸。与 lockfile「链接文件不跟随记账」（059 测试2）
+/// 同口径。Windows 文件 symlink 需开发者模式：缺权时容忍退化（跳过）。
+#[test]
+fn grep_recursive_skips_symlink_file_entries() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("ws");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(root.join("own.txt"), "local needle here").unwrap();
+    std::fs::write(outside.join("secret.txt"), "sensitive-outbound needle").unwrap();
+
+    // 文件链接：ws/link.txt → outside/secret.txt
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_file(outside.join("secret.txt"), root.join("link.txt"))
+            .is_err()
+        {
+            eprintln!("SKIP: 文件 symlink 需开发者模式/管理员，本机不可用");
+            return;
+        }
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("link.txt")).unwrap();
+
+    let re = regex::Regex::new("needle").unwrap();
+    let mut out = Vec::new();
+    grep_recursive(&root, &re, None, 100, &mut out);
+    assert!(
+        out.iter().all(|l| !l.contains("sensitive-outbound")),
+        "文件链接目标内容不得经 grep 回灌: {out:?}"
+    );
+    assert_eq!(out.len(), 1, "界内自有文件恰好命中一次: {out:?}");
+}
+
+/// BUG-20261204-028 回归锁：list_dir 对链接条目标 [link] 不透目标元数据。
+/// 旧实现 entry.metadata() 跟随链接——界外目标的 size/type 经目录清单
+/// 泄漏。junction/symlink 目录免提权可用（mklink /J 先例）。
+#[tokio::test]
+async fn list_dir_marks_link_entries_without_following() {
+    use super::ListDirectoryTool;
+    use crate::loop_tools::Tool;
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), "x").unwrap();
+    std::fs::write(ws.join("plain.txt"), "hello link free").unwrap();
+    std::fs::create_dir_all(ws.join("plaindir")).unwrap();
+
+    // 链接条目：ws/linked -> outside（目录链接，免提权降级链）
+    make_dir_link(&outside, &ws.join("linked"));
+
+    let tool = ListDirectoryTool::default();
+    let out = tool
+        .execute(
+            &serde_json::json!({ "path": ws.to_string_lossy() }).to_string(),
+            &crate::context::RequestContext::new("test", "chat", "user", "s"),
+        )
+        .await
+        .expect("list_dir must succeed");
+
+    let linked_line = out
+        .lines()
+        .find(|l| l.contains("linked"))
+        .expect("链接条目必须出现在清单里");
+    assert!(
+        linked_line.contains("[link]"),
+        "链接条目必须标 [link]: {linked_line}"
+    );
+    // 界外目标 secret.txt 的名字与大小不得透出（跟随元数据泄漏面）。
+    assert!(
+        !out.contains("secret.txt"),
+        "链接目标内容名不得出现在清单: {out}"
+    );
+    // 正常条目不受影响：普通文件/目录仍是旧形态。
+    let plain_line = out.lines().find(|l| l.contains("plain.txt")).unwrap();
+    assert!(
+        plain_line.contains("[file]") && plain_line.contains("bytes"),
+        "{plain_line}"
+    );
+    let dir_line = out.lines().find(|l| l.contains("plaindir")).unwrap();
+    assert!(dir_line.contains("[dir]"), "{dir_line}");
 }
 
 // ===== 负载感知路由（最小版）：cluster_rpc target="auto" 解析面 =====

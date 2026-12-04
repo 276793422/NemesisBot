@@ -296,7 +296,7 @@ nemesis-exec-protocol = { path = "crates/nemesis-exec-protocol" }
 # L8 PTY 内嵌终端（dashboard 终端 tab；`terminal` feature 门控，IoT 裁剪可关）
 portable-pty = "0.9"
 
-# Build-configurator (tools/nemesis-config) — TUI + manifest parsing
+# Build-configurator (test-tools/nemesis-build-config) — TUI + manifest parsing
 ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
 crossterm = "0.28"
 

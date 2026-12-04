@@ -184,7 +184,7 @@ pub fn parse_api_json(raw: &str) -> Result<Vec<CatalogEntry>, String> {
 /// file (corrupt cache should be loud); a missing file is `Ok(None)`.
 ///
 /// 缓存路径唯一依据 = `nemesis_path::models_catalog_cache_path`
-/// （`<home>/workspace/data/models_catalog.json`； 从 home 根迁入，
+/// （`<home>/workspace/data/models_catalog.json`；从 home 根迁入，
 /// 读取时自动 rename 旧位置文件）。本 crate 与 nemesis-web 均经该函数取路径，
 /// 禁止各自拼 join。
 pub fn load_cache(home_dir: &Path) -> Result<Option<Catalog>, String> {

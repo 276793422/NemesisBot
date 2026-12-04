@@ -228,7 +228,7 @@ fn no_signature_empty_list() {
     assert!(list_signatures(&[]).is_empty());
     // PE 无证书表 → 空视图
     assert!(list_signatures(&base_pe()).is_empty());
-    // v3 legacy envelope（footer 字节内联，v3 签名器已随 删除）→ v4 视图
+    // v3 legacy envelope（footer 字节内联，v3 签名器已随删除）→ v4 视图
     // 不可见（破坏性迁移的 view 侧钉死）
     let mut legacy = b"v3 legacy".to_vec();
     let mut footer = [0u8; 64];

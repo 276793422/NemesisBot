@@ -13,7 +13,7 @@
 //! - **审批台账**：`SqliteApprovalJournal` 实现
 //!   `nemesis_types::approval_journal::ApprovalJournal`——pending 落库
 //!   幂等、裁决条件更新幂等（重启后未裁决审批可补裁且只生效一次）。
-//! - **交付账本**：deliveries 表（幂等键 UNIQUE； 泛化——拒绝
+//! - **交付账本**：deliveries 表（幂等键 UNIQUE；泛化——拒绝
 //!   语义 `reject_delivery`（rejected 终态带原因留痕）+ run 维/近期查询
 //!   面，分支交付/评审结论/dossier 均入库）。
 //! - **损坏熔断**：`TaskDb::open` 做完整性快检，损坏 = Err（调用方

@@ -195,7 +195,7 @@ pub struct WebSocketChannel {
     accept_task: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Handles to all reader tasks. Aborted on stop().
     reader_tasks: Arc<parking_lot::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
-    /// （web 通道 同款）：已做过「目标会话不属于当前
+    /// （web 通道同款）：已做过「目标会话不属于当前
     /// 连接」一次性 WARN 的 client_id 集合。断线重连后旧 chat_id 失效是
     /// 常态，逐条 WARN 刷屏无信息量——每目标只 WARN 一次，后续降 debug。
     dead_targets: parking_lot::Mutex<std::collections::HashSet<String>>,
@@ -219,7 +219,7 @@ impl WebSocketChannel {
         }
     }
 
-    /// （web 通道 同款）：死目标会话一次性留痕——
+    /// （web 通道同款）：死目标会话一次性留痕——
     /// 同 client_id 首次 WARN（带恢复路径说明），之后 debug。
     fn note_dead_target(&self, target_id: &str, chat_id: &str) {
         let first = self.dead_targets.lock().insert(target_id.to_string());
@@ -326,9 +326,21 @@ impl Channel for WebSocketChannel {
                         // 同款处理；残余退化窗口≤10s/静默连接）。
                         let ws_path = config.path.clone();
                         let boot_token = config.auth_token.clone();
+                        // 协议级消息/帧上限（BUG-20261203-039，nemesis-web 主
+                        // /ws 同款硬化同步到本面）：认证态机对入站帧是全量缓冲
+                        // 读——tungstenite 默认 64MB 单消息 = 未认证连接的廉价
+                        // DoS 放大器。通道入站只有 chat JSON，4MB 远超合法帧。
+                        let ws_config =
+                            tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+                                .max_message_size(Some(
+                                    nemesis_utils::ws_first_auth::WS_MAX_MESSAGE_SIZE,
+                                ))
+                                .max_frame_size(Some(
+                                    nemesis_utils::ws_first_auth::WS_MAX_FRAME_SIZE,
+                                ));
                         let ws_stream = tokio::time::timeout(
                             WS_UPGRADE_TIMEOUT,
-                            tokio_tungstenite::accept_hdr_async(stream, move |req: &Request, response: Response| {
+                            tokio_tungstenite::accept_hdr_async_with_config(stream, move |req: &Request, response: Response| {
                                 // Path validation
                                 if !ws_path.is_empty() && req.uri().path() != ws_path {
                                     warn!(path = %req.uri().path(), expected = %ws_path, "[WebSocketChannel] rejected: wrong path");
@@ -349,7 +361,7 @@ impl Channel for WebSocketChannel {
                                         .unwrap());
                                 }
                                 Ok(response)
-                            }),
+                            }, Some(ws_config)),
                         )
                         .await;
 

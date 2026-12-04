@@ -143,7 +143,7 @@ mod workflow_chat_s10b_tests;
 #[cfg(test)]
 mod llm_bridge_s10b_tests;
 
-// wire 语义闸（/ 根修）：chat_streamed 尊重 stream_preferred
+// wire 语义闸（根修）：chat_streamed 尊重 stream_preferred
 // 裁决 + 三条真实 lane 判据钉死。
 #[cfg(test)]
 mod llm_bridge_stream_gate_tests;

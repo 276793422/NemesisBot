@@ -569,7 +569,7 @@ fn test_explicit_protocol_unknown_errors_loud() {
     assert!(err.contains("anthropic | openai | responses"));
 }
 
-/// 集群专业职能框架 守卫④：图像协议条目不能构造对话 Provider——
+/// 集群专业职能框架守卫④：图像协议条目不能构造对话 Provider——
 /// chat 形状完全不符（无流式无工具调用），构造路径 loud 拒绝。
 #[test]
 fn test_explicit_protocol_images_openai_rejected_as_chat_model() {

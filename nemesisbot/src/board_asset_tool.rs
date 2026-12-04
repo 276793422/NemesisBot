@@ -1,5 +1,5 @@
 //! Swarm：`board_asset` 工具——cluster agent 的资产拉取 /
-//! 发布执行者。 判据「worker HTTP 拉取 → sha256 校验 → 本地文件可用」
+//! 发布执行者。判据「worker HTTP 拉取 → sha256 校验 → 本地文件可用」
 //! 与其反向对称（worker 产物登记 + 签发引用束回贴线程）都落在这里。
 //!
 //! 自包含设计：只需 workspace 路径（集群句柄可选注入，见下）。fetch 是

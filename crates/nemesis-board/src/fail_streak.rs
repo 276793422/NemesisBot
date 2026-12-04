@@ -88,7 +88,7 @@ pub fn failure_signature(anchor_results: &[AnchorResult], verdict: &ReviewVerdic
 
 /// B UNSURE 独立收敛闸判定（纯函数）：verdict 为 UNSURE 且阈值 > 0 且
 /// 记账后连续次数已达阈值 → 转人工（给一次 worker 自愈机会，超出即认定
-/// 「只有人能解」， 第 4 轮实证）。`max_unsure = 0` = 不限（完全旧行
+/// 「只有人能解」，第 4 轮实证）。`max_unsure = 0` = 不限（完全旧行
 /// 为）；FAIL 轮不受此闸（熔断管辖）。计数取 Continue/Tripped 两态：
 /// max_unsure > 熔断阈值(3) 时 A 熔断先 Tripped（UNSURE 的熔断停车已被
 /// 调用方放行，BUG-20261121-010），Tripped 的 count 照常参与本闸比较；

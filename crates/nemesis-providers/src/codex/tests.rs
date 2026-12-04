@@ -751,7 +751,7 @@ fn test_resolved_codex_model_debug() {
     assert!(debug.contains("gpt-4o"));
 }
 
-// 二次回归 回归锁：function_call_output 的 output 必须是字符串，
+// 二次回归回归锁：function_call_output 的 output 必须是字符串，
 // Parts 走文本视图 + 诚实注记（同族），无 base64 泄漏；Text 形态保持原字节。
 #[test]
 fn test_build_request_body_tool_output_with_parts_degrades_to_text_note() {

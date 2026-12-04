@@ -4,7 +4,7 @@
 //! v4 footer（`NMBSIG\x04\x00` magic，摘要覆盖 `[0, L)`，zip crate 按 spec
 //! 从文件尾反向扫 EOCD，尾部附加数据天然容忍）。
 //!
-//! **载荷三形态（v2 起声明式结构引擎， 起脚本载荷）**：
+//! **载荷三形态（v2 起声明式结构引擎，起脚本载荷）**：
 //! - CSS 载荷（manifest `entry`）——换色，经 `/skins/active.css` 与
 //!   `/skins/{id}` 分发，前端注入当前页 `<style>`；
 //! - 结构载荷（manifest `structure`）——换骨架，皮肤包自带 UI 结构
@@ -306,7 +306,7 @@ async fn handle_skin_structure(
 ///（裁定 1）：① manifest.script 不在场 → 404；② `allow_scripts=false`
 /// → 403（纯 CSS 模式，前端静默）；③ 通过 → 200 `text/javascript` +
 /// `X-Skin-Id` + `X-Skin-Sha256`（整包摘要 = 同意缓存内容戳，内容身份
-/// 而非信任结论；同锁快照防头/体分裂）。**不带签名头**（数据面 不
+/// 而非信任结论；同锁快照防头/体分裂）。**不带签名头**（数据面不
 /// 验签，每请求 ECDSA 违背定案；签名徽标走管理面 skins.list/detail）。
 async fn handle_active_script(State(host): State<SkinHost>) -> impl IntoResponse {
     // 锁快照一次：load 与响应头用同一 id（热翻竞态下不会头/体分裂）。
@@ -707,7 +707,7 @@ pub(crate) fn apply_crl_revocations(dir: &str, anchors: &[[u8; 32]], entries: &m
 //
 // 渠道安装（verify-before-install）与 CRL 快照（吊销第五态）
 //
-// 语义（用户四裁决， 修订版）：
+// 语义（用户四裁决，修订版）：
 // - **物理闸在落盘前**：仅物理不可用（broken ZIP / 非 ZIP / 超限）拒收——
 //   「这不是皮肤包」，与信任无关；
 // - **信任闸单点在 set_active**：渠道验签只产出徽标，✅⚪🔴🚫❔ 全部落盘

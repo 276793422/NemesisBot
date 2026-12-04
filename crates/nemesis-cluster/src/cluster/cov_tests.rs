@@ -453,7 +453,7 @@ fn register_rpc_peer_inherits_static_placeholder() {
     );
 }
 
-/// 占位地址剥不出端口 → rpc_port=0（2215）， 拒登记 → false。
+/// 占位地址剥不出端口 → rpc_port=0（2215），拒登记 → false。
 #[test]
 fn register_rpc_peer_unparseable_port_falls_back_zero() {
     let ws = Ws::new("rpc-peer-zero");

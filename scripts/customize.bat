@@ -64,7 +64,7 @@ REM has-config exit code 1 = no .config = normal full-default path.
 if not errorlevel 1 (
     "%CFG%" --root "%ROOT%" export --features >nul
     if errorlevel 1 (
-        echo [customize] ERROR: .config validation failed - fix via TUI or 'nemesis-config check'
+        echo [customize] ERROR: .config validation failed - fix via TUI or 'nemesis-build-config check'
         exit /b 1
     )
 )

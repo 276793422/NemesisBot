@@ -128,7 +128,7 @@ fn empty_reasons_get_honest_note() {
 
 // ---------- #0 前置修复回归：AutoAccept → on_issue_settled 补派链 ----------
 //
-// 断链回归（全自动流转 交付物 #0）：AutoAccept 收货必须触发
+// 断链回归（全自动流转交付物 #0）：AutoAccept 收货必须触发
 // `on_issue_settled`（父单状态同步 + 依赖子单补派）——修复前
 // `transition_issue(done)` 后直接返回，依赖子单停在 backlog 永不派出、
 // 父单永不收口。夹具：parent + sub1 + sub2（sub2 依赖 sub1，显式 worker
@@ -689,8 +689,8 @@ async fn anchor_fail_short_circuits_llm_and_redispatches() {
     use nemesis_board::IssueStatus;
 
     let (deps, ws) = review_deps("anchor-fail");
-    // 失败锚点用 re: 形态（交付文本不含该标志 → FAIL）。 拓扑硬闸
-    //拒绝 远端目标 + file: 锚点 派发，重派臂要真发车，
+    // 失败锚点用 re: 形态（交付文本不含该标志 → FAIL）。拓扑硬闸
+    //拒绝远端目标 + file: 锚点派发，重派臂要真发车，
     // 锚点集必须对远端合法。
     let issue = issue_in_review_cluster(
         &deps.store,
@@ -1255,7 +1255,7 @@ async fn parent_anchor_pass_falls_through_to_semantic_gate() {
 }
 
 // ---------------------------------------------------------------------------
-// 全自动流转： 工具模式 / 换节点重派 / 预算保险丝 / 取证
+// 全自动流转：工具模式 / 换节点重派 / 预算保险丝 / 取证
 // 提示词与路由表 / estop 三态停车 / 项目收口落盘
 // ---------------------------------------------------------------------------
 
@@ -1442,7 +1442,7 @@ async fn d3_single_dispatch_stays_same_worker() {
 async fn d3_two_consecutive_same_switches_to_unused_ranked_peer() {
     let (deps, _ws) = review_deps("d3-switch");
     // 注入一个在线 worker 节点（handle_discovered_node 置 Online；rpc_port=0
-    // 会被 闸拒绝，必须给非零端口）。
+    // 会被闸拒绝，必须给非零端口）。
     deps.cluster.handle_discovered_node(
         "node-b",
         "Node-B",
@@ -3300,7 +3300,7 @@ async fn estop_release_watcher_drains_parked_queue() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ===== 项目收口聚合下钻 + 转人工评论去重（双端真机 根修）=====
+// ===== 项目收口聚合下钻 + 转人工评论去重（双端真机根修）=====
 
 /// 项目收口的锚点实核文本必须含叶子子单的交付评论：worker 交付落在子单、
 /// 父单自身无 Delivery 时，聚合下钻后 `re:` 锚点应 PASS（进入 LLM 臂；loop
@@ -3662,7 +3662,7 @@ async fn p2a_capability_fail_blocks_blind_same_target_redispatch() {
     use nemesis_board::{CommentType, IssueStatus, NewComment};
 
     let (deps, _ws) = review_deps("p2a-cap-block");
-    // re: 失败锚点（远端派发合法形态， 拓扑硬闸不拦）——闸的拦截效果
+    // re: 失败锚点（远端派发合法形态，拓扑硬闸不拦）——闸的拦截效果
     // 由此可完全归因于能力类失败保护，而非拓扑硬闸误伤。
     let issue = issue_in_review(
         &deps.store,
@@ -4343,7 +4343,7 @@ async fn token_budget_fail_class_stops_redispatch_even_unlimited() {
 
 #[test]
 fn test_project_archive_root_guards_none_missing_and_existing() {
-    // None（存量项目未绑定）/ 不存在路径 / 存在目录 三态。
+    // None（存量项目未绑定）/ 不存在路径 / 存在目录三态。
     assert!(super::project_archive_root(None).is_err());
     assert!(super::project_archive_root(Some("Z:/definitely/not/here-nb")).is_err());
     let dir = std::env::temp_dir().join(format!("nb-summary-root-{}-guard", std::process::id()));
@@ -4927,7 +4927,7 @@ fn artifacts_evidence_skips_large_and_binary_files_from_content_but_lists_them()
     let root = std::env::temp_dir().join(format!("u3f6-d-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    // 大文本（> 64KB 节选上限）：列清单不附内容。 上限 8KB→64KB
+    // 大文本（> 64KB 节选上限）：列清单不附内容。上限 8KB→64KB
     // （项目收口误升级根修：白盒验收报告 12.9KB 被旧上限整文件排除）。
     let big = "x".repeat(70 * 1024);
     std::fs::write(root.join("big.txt"), &big).unwrap();
@@ -5166,7 +5166,7 @@ fn discipline_evidence_renders_declaration_and_falsification_from_commit() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-// ---- S- 迟到评审守卫（showcase 复跑 实证）----
+// ---- S- 迟到评审守卫（showcase 复跑实证）----
 
 #[test]
 fn stale_review_guard_passes_in_review_and_discards_after_manual_move() {
@@ -5179,7 +5179,7 @@ fn stale_review_guard_passes_in_review_and_discards_after_manual_move() {
         "in_review 单据的评审结论应放行"
     );
 
-    // 人工干预在先（cancel→reopen， 实证路径）→ 结论丢弃 + 审计留痕。
+    // 人工干预在先（cancel→reopen，实证路径）→ 结论丢弃 + 审计留痕。
     let reviewer = nemesis_board::Actor::agent("human-admin");
     deps.store
         .transition_issue(issue.id, IssueStatus::Cancelled, &reviewer)
@@ -5214,7 +5214,7 @@ fn stale_review_guard_passes_in_review_and_discards_after_manual_move() {
     assert_eq!(details["verdict"], "PASS");
 }
 
-/// 复刻 实证全链（showcase 复跑）：mock provider 在评审
+/// 复刻实证全链（showcase 复跑）：mock provider 在评审
 /// LLM「在飞」期间执行人工 cancel→reopen（真实时序——起点校验时单据还在
 /// in_review，结论返回时已被人工改走），并返回合法 PASS 结论 → 迟到 PASS
 /// 必须整体让位：不落「验收通过」评论、不置 done、不重派（backlog→done
@@ -5470,7 +5470,7 @@ fn delivered_issue(
     issue
 }
 
-/// 指定创建者的待验单（admin 创建者用于 @人 断言）。
+/// 指定创建者的待验单（admin 创建者用于 @人断言）。
 fn issue_in_review_as(
     store: &nemesis_board::BoardStore,
     title: &str,
@@ -6964,7 +6964,7 @@ fn typed_blocks_json() -> serde_json::Value {
     })
 }
 
-// 回归锁（原诊断探针翻转）：真实「纯删除」交付在 后是完整的证据面——
+// 回归锁（原诊断探针翻转）：真实「纯删除」交付在后是完整的证据面——
 // capture 侧 files 恒序列化且含 delete 条目（old_sha256 承载证据），形态闸
 // kind 分臂放行，评审通过离开 InReview。
 #[tokio::test]
@@ -7172,7 +7172,7 @@ async fn evidence_typed_checks_bad_entry_fails() {
 async fn evidence_typed_absent_with_strict_on_fails() {
     use nemesis_board::IssueStatus;
 
-    // 严格闸开 + files 缺席（旧 形态交付）= FAIL：git 交付都应可派生
+    // 严格闸开 + files 缺席（旧形态交付）= FAIL：git 交付都应可派生
     // files，缺席 = 证据面残缺。checks 缺席照常可选（不因 checks 拦人）。
     let (deps, _ws, issue_id) = evidence_gate_fixture(
         serde_json::json!({
@@ -7710,7 +7710,7 @@ async fn anchor_ac_forces_selfcheck_even_when_global_switch_off() {
 }
 
 // ===== 降级交付游标不得被验收流程评论抢走（子单 22）=====
-// worker 非结构化交付走 write_back 降级臂落 Comment 形态； 自检挂起评论
+// worker 非结构化交付走 write_back 降级臂落 Comment 形态；自检挂起评论
 //（author=评审节点，同为 agent+Comment 形态）晚于交付写入时，二段验收的
 // worker_report 游标曾被它抢走 → 锚点对「⏳ 验收暂缓…」文本判定必 FAIL，
 // 重派/换节点均不可自愈（三连败转人工）。修复：fallback 限定作者 = 最新
@@ -8682,7 +8682,7 @@ async fn selfcheck_second_stage_error_escalates_honestly() {
 #[tokio::test]
 async fn selfcheck_suspension_comment_never_serves_as_worker_report() {
     use nemesis_board::{CommentType, IssueStatus};
-    // Extended Tests /T-MRG in_review 停车根因回归锁： 锚
+    // Extended Tests /T-MRG in_review 停车根因回归锁：锚
     // 点强制自检在二段评审前挂「⏳ 验收暂缓」（评审者自己 agent 署名），
     // 二段的交付回退（无结构化 Delivery → 最近 agent 评论）此前抓到这张
     // 比 worker 汇报更新的自述评论 → re: 交付文本锚点必假红 → FAIL → 重
@@ -8982,13 +8982,13 @@ async fn w5_redispatch_budget_breach_warns_and_continues_when_unlimited() {
     );
 }
 
-/// 重派决策④： 换节点发车全链 —— node-c 连败 2 轮 + 在线 node-b →
+/// 重派决策④：换节点发车全链 —— node-c 连败 2 轮 + 在线 node-b →
 /// 🔁 换节点评论 + 派发记账落到新 worker。
 #[tokio::test]
 async fn w5_redispatch_switch_comment_and_dispatch_to_fresh_node() {
     use nemesis_board::IssueStatus;
     let (deps, _ws) = review_deps("w5-switch");
-    // 在线候选（rpc_port 非 0 过 闸；node-c 已是历史，ranked 次优 = node-b）。
+    // 在线候选（rpc_port 非 0 过闸；node-c 已是历史，ranked 次优 = node-b）。
     deps.cluster.handle_discovered_node(
         "node-b",
         "Node-B",
@@ -10918,7 +10918,7 @@ fn execution_evidence_inventory_paths_roundtrip_through_evidence_tool() {
 
 /// 循环升级防抖（用户裁决）：升级停车（最近 auto_decide =
 /// parent_escalate_human）且其后无 admin 活动 = 人工未表态——钩子触发的
-/// 复评必须跳过：不烧 LLM、不落新评论、决策词不被反复覆盖。 实证
+/// 复评必须跳过：不烧 LLM、不落新评论、决策词不被反复覆盖。实证
 /// 的 20:45/20:50/22:01 三连升级就是本测钉死的病灶。
 #[tokio::test]
 async fn parent_escalated_park_blocks_hook_rereview_until_admin() {
@@ -11192,7 +11192,7 @@ fn parent_ac_section_injected_for_rework_children() {
     assert!(section.contains("不阻塞自动验收判定"), "口径原文必须在场");
     assert!(section.contains("以口径为准"), "冲突裁决指引必须在场");
 
-    // 真·空 AC 父单 = 诚实跳过（None，不注入空节）。 契约更新：
+    // 真·空 AC 父单 = 诚实跳过（None，不注入空节）。契约更新：
     // store 建单自动生成 AC——须本地抹掉生成值才能测 None 臂。
     let mut bare = store
         .create_issue(nemesis_board::NewIssue {
@@ -12441,6 +12441,183 @@ fn relay_branch_max_zero_disables_self_relay() {
     );
 }
 
+/// 接力包上游交付污染回归锁（BUG-20261203-016）：混源形态（集群档派给
+/// 本节点，dispatch worker_id==node-a==评审者署名 id，重平衡事故面的
+/// 合法常见形态）下，晚于交付落库的评审者意见评论（reviewer 署名 =
+/// Actor::agent(node-a)；停车/retrigger 复评轮的标准产物）不得顶掉被
+/// 评审的 worker 交付——旧重扫只认 author==last_worker 一道闸，作者
+/// 退化时把评审意见装进接力包「上游交付」，后继/自继续 worker 拿停车
+/// 文案当交付基础（与包内 review_reasons/gap 指向的被评文本自相矛盾）。
+/// 修复 = 复用主提取产物 worker_report（verdict 即基于它做出，单一真相源）。
+#[tokio::test]
+async fn relay_package_delivery_reuses_reviewed_report_not_reviewer_opinion() {
+    use nemesis_board::models::{ExecutionTier, dispatch_state};
+    use nemesis_board::{Actor, CommentType, IssueStatus, NewComment, NewIssue};
+
+    // 捕获执行面：declares("node-a") 走归属路由（确定性命中，避开注册序
+    // 探针竞态）；submit 捕获 DispatchRequest.prompt（接力包随
+    // review_feedback 渲染进 prompt）。unique id 不与 "local" stub 冲突，
+    // declares 仅 node-a 不影响他测的 self/node-b/c/d 路由。
+    struct RelayCaptureBackend(std::sync::Mutex<Vec<String>>);
+    impl nemesis_web::handlers::board::ExecutionBackend for RelayCaptureBackend {
+        fn id(&self) -> &str {
+            "relay-capture"
+        }
+
+        fn declares(&self) -> Vec<nemesis_web::handlers::board::BackendCandidate> {
+            vec![nemesis_web::handlers::board::BackendCandidate {
+                id: "node-a".into(),
+                name: "node-a".into(),
+                role: "worker".into(),
+                tags: vec![],
+                capabilities: vec![],
+                professions: vec![],
+                tier: Some("big".into()),
+                runtime_backend: None,
+            }]
+        }
+
+        fn can_run(
+            &self,
+            req: &nemesis_web::handlers::board::DispatchRequest,
+        ) -> Result<bool, String> {
+            Ok(req.target == "node-a")
+        }
+
+        fn max_inflight(&self, _node_id: &str) -> Option<u32> {
+            None
+        }
+
+        fn supports_file_anchor(&self, _node_id: &str) -> bool {
+            true
+        }
+
+        fn begin(
+            &self,
+            _req: &nemesis_web::handlers::board::DispatchRequest,
+        ) -> Result<String, String> {
+            Ok(format!("relay-cap-{}", uuid::Uuid::new_v4()))
+        }
+
+        fn submit(
+            &self,
+            _task_id: &str,
+            req: nemesis_web::handlers::board::DispatchRequest,
+        ) -> Result<nemesis_web::handlers::board::BackendAdmission, String> {
+            self.0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(req.prompt);
+            Ok(nemesis_web::handlers::board::BackendAdmission {
+                canonical_worker: "node-a".into(),
+                baseline_commit: None,
+            })
+        }
+
+        fn cancel(&self, _task_id: &str, _reason: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn status(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let captured = std::sync::Arc::new(RelayCaptureBackend(Default::default()));
+    nemesis_web::handlers::board::register_execution_backend(
+        captured.clone() as std::sync::Arc<dyn nemesis_web::handlers::board::ExecutionBackend>
+    );
+
+    // seed_worker_nodes=false = 集群注册表空 → 无后继 → 自继续臂
+    //（target = 尾派发 worker = "node-a"），接力派发落捕获执行面。
+    let (deps, _ws) = review_deps_ex("relay-report-poison", false);
+    // relay 分支仅在 unlimited 可达（决策表 UNSURE→Redispatch 的唯一入口）。
+    write_board_config(
+        &deps.home,
+        r#"{"unlimited_mode":true,"relay":{"enabled":true,"self_relay_max":2}}"#,
+    );
+
+    // 混源形态夹具：交付与评审者意见同署名 agent("node-a")，意见晚于
+    // 交付落库 = retrigger 复评轮的标准时序（停车意见残留 + 无新交付
+    // 直跑评审）。验收标准无 [CHECK] 锚点 → 签名 = unsure|no-anchors。
+    let reviewer = Actor::agent("node-a");
+    let created = deps
+        .store
+        .create_issue(NewIssue {
+            title: "接力包交付污染".into(),
+            description: String::new(),
+            priority: 2,
+            acceptance_criteria: Some("交付内完成即可（无锚点）".into()),
+            creator: reviewer.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    deps.store
+        .set_issue_execution(created.id, Some(ExecutionTier::Cluster), &reviewer)
+        .unwrap();
+    deps.store
+        .transition_issue(created.id, IssueStatus::InProgress, &reviewer)
+        .unwrap();
+    deps.store
+        .transition_issue(created.id, IssueStatus::InReview, &reviewer)
+        .unwrap();
+    deps.store
+        .add_comment(NewComment {
+            issue_id: created.id,
+            author: Actor::agent("node-a"),
+            content: "真实交付正文：RELAY_DELIVERY_TEXT_QWX".into(),
+            parent_id: None,
+            ctype: CommentType::Delivery,
+        })
+        .unwrap();
+    deps.store
+        .add_comment(NewComment {
+            issue_id: created.id,
+            author: Actor::agent("node-a"),
+            content: "评审者停车意见：RELAY_OPINION_TEXT_QWX".into(),
+            parent_id: None,
+            ctype: CommentType::Comment,
+        })
+        .unwrap();
+    let issue = deps.store.get_issue(created.id).unwrap();
+    deps.store
+        .insert_dispatch("task-rp-1", issue.id, "node-a", &Actor::agent("node-a"))
+        .unwrap();
+    deps.store
+        .finish_dispatch("task-rp-1", dispatch_state::DONE)
+        .unwrap();
+    // 预置 UNSURE 计数 1（文件账本自动落盘）：本轮 UNSURE 即达阈（默认 2），
+    // 单轮评审直达接力分支。
+    nemesis_board::fail_streak::FailStreakLedger::load(&deps.workspace)
+        .record_and_check(issue.id, "unsure|no-anchors");
+
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("UNSURE", "证据不足"),
+        }),
+    );
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("UNSURE 达闸接力闭环");
+    assert!(reviewed);
+
+    // 接力包断言：prompt 携带被评审的 worker 交付文本，不带评审者意见。
+    let prompts = captured.0.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    assert_eq!(prompts.len(), 1, "接力派发必须恰好发车一次: {prompts:?}");
+    assert!(
+        prompts[0].contains("RELAY_DELIVERY_TEXT_QWX"),
+        "接力包必须携带被评审的 worker 交付文本: {}",
+        prompts[0]
+    );
+    assert!(
+        !prompts[0].contains("RELAY_OPINION_TEXT_QWX"),
+        "接力包不得携带评审者意见文本（旧重扫 author 一道闸在混源形态被意见顶掉）: {}",
+        prompts[0]
+    );
+}
+
 #[test]
 fn parse_relay_disposal_three_values_line_prefix() {
     let body = "我核对完了。\nRELAY_DISPOSAL: confirm\n理由：交付与目标一致。";
@@ -12788,6 +12965,239 @@ fn relay_reject_retarget_ignores_system_noise_after_anchor() {
         ),
     ];
     assert_eq!(relay_reject_retarget(&cs), None);
+}
+
+#[test]
+fn relay_closure_due_unclosed_handoff_round_closes() {
+    // 未闭合接力轮（最新锚 = handoff dispatch）后继交付收货 → 应落闭合。
+    let mk = |id: i64, content: &str| {
+        relay_comment(
+            id,
+            "system",
+            "board-review",
+            content,
+            nemesis_board::CommentType::System,
+        )
+    };
+    let cs = vec![
+        mk(1, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        relay_comment(
+            2,
+            "agent",
+            "node-b",
+            "上游没问题，已续完\nRELAY_DISPOSAL: confirm",
+            nemesis_board::CommentType::Delivery,
+        ),
+    ];
+    assert!(
+        relay_closure_due(&cs),
+        "未闭合接力轮收货应落 relay_confirmed"
+    );
+    // 自继续形态同属未闭合轮
+    let cs = vec![
+        mk(1, &relay_dispatch_comment("self", "self-relay", "node-a")),
+        relay_comment(
+            2,
+            "agent",
+            "node-a",
+            "带前轮基础续完",
+            nemesis_board::CommentType::Delivery,
+        ),
+    ];
+    assert!(relay_closure_due(&cs));
+    // 无接力历史 / 已闭合（锚点=confirmed）= no-op
+    assert!(!relay_closure_due(&[relay_comment(
+        1,
+        "agent",
+        "node-a",
+        "普通交付",
+        nemesis_board::CommentType::Delivery
+    )]));
+    let closed = vec![
+        mk(1, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        mk(2, "relay: confirmed（接力确认闭合）"),
+        relay_comment(
+            3,
+            "agent",
+            "node-a",
+            "后续返工交付",
+            nemesis_board::CommentType::Delivery,
+        ),
+    ];
+    assert!(!relay_closure_due(&closed), "已闭合轮不再重复落闭合");
+}
+
+#[test]
+fn relay_closure_due_reject_anchor_is_noop_after_upstream_self_fix() {
+    // BUG-20261203-012 回归：reject 退回后上游自纠收货必须 no-op，不得误落 relay_confirmed。
+    let mk = |id: i64, content: &str| {
+        relay_comment(
+            id,
+            "system",
+            "board-review",
+            content,
+            nemesis_board::CommentType::System,
+        )
+    };
+    let cs = vec![
+        mk(1, &relay_dispatch_comment("node-b", "handoff", "node-a")),
+        relay_comment(
+            2,
+            "agent",
+            "node-b",
+            "方向性错误，未续做\nRELAY_DISPOSAL: reject\n移交差距清单：\n1. 数据源错了",
+            nemesis_board::CommentType::Delivery,
+        ),
+        mk(
+            3,
+            "relay: reject → redispatch node-a（退回上游，接力 node-b）",
+        ),
+        relay_comment(
+            4,
+            "agent",
+            "node-a",
+            "✅ worker 汇报完成：已按清单修正",
+            nemesis_board::CommentType::Delivery,
+        ),
+    ];
+    assert!(
+        !relay_closure_due(&cs),
+        "reject 锚在位：上游自纠收货不得落 relay_confirmed"
+    );
+}
+
+#[tokio::test]
+async fn review_issue_auto_accept_relay_closure_respects_reject_anchor() {
+    // BUG-20261203-012 端到端回归：review_issue AutoAccept 闭合臂在 reject 锚后 no-op，未闭合轮正常落 relay: confirmed。
+    use nemesis_board::{Actor, CommentType, IssueStatus, NewComment};
+    let (deps, _ws) = review_deps("relay-closure-reject-anchor");
+    write_board_config(
+        &deps.home,
+        r#"{"auto_accept":true,"relay":{"enabled":true}}"#,
+    );
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("PASS", ""),
+        }),
+    );
+
+    // 场景 A：handoff → reject 退回 → 上游自纠交付 → AutoAccept 不得落 relay: confirmed
+    let rejected_issue = issue_in_review_cluster(
+        &deps.store,
+        "接力 reject 退回后上游自纠收货",
+        "功能达标",
+        "初版交付",
+    );
+    seed_dispatch(&deps.store, "t-rc-1", rejected_issue.id, "node-a");
+    deps.store
+        .add_comment(NewComment {
+            issue_id: rejected_issue.id,
+            author: Actor::system("board-review"),
+            content: relay_dispatch_comment("node-b", "handoff", "node-a"),
+            parent_id: None,
+            ctype: CommentType::System,
+        })
+        .unwrap();
+    deps.store
+        .add_comment(NewComment {
+            issue_id: rejected_issue.id,
+            author: Actor::agent("node-b"),
+            content: "方向性错误\nRELAY_DISPOSAL: reject\n1. 修正数据源".to_string(),
+            parent_id: None,
+            ctype: CommentType::Delivery,
+        })
+        .unwrap();
+    deps.store
+        .add_comment(NewComment {
+            issue_id: rejected_issue.id,
+            author: Actor::system("board-review"),
+            content: "relay: reject → redispatch node-a（退回上游，接力 node-b）".to_string(),
+            parent_id: None,
+            ctype: CommentType::System,
+        })
+        .unwrap();
+    deps.store
+        .add_comment(NewComment {
+            issue_id: rejected_issue.id,
+            author: Actor::agent("node-a"),
+            content: "按差距清单修正完成".to_string(),
+            parent_id: None,
+            ctype: CommentType::Delivery,
+        })
+        .unwrap();
+
+    let reviewed = review_issue(&deps, rejected_issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("reject 退回后评审闭环");
+    assert!(reviewed);
+    assert_eq!(
+        deps.store.get_issue(rejected_issue.id).unwrap().status,
+        IssueStatus::Done
+    );
+    let comments_a = deps.store.list_comments(rejected_issue.id).unwrap();
+    assert!(
+        !comments_a
+            .iter()
+            .any(|c| c.content.contains(RELAY_CONFIRMED_MARKER)),
+        "reject 锚之后上游自纠收货不得写 relay: confirmed，实际评论：{:?}",
+        comments_a
+            .iter()
+            .map(|c| c.content.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    // 场景 B 对照：未闭合 handoff 接力轮 confirm 交付 → AutoAccept 正常落 relay: confirmed
+    let confirmed_issue = issue_in_review_cluster(
+        &deps.store,
+        "接力未闭合轮 confirm 收货",
+        "功能达标",
+        "初版交付",
+    );
+    seed_dispatch(&deps.store, "t-rc-2", confirmed_issue.id, "node-a");
+    deps.store
+        .add_comment(NewComment {
+            issue_id: confirmed_issue.id,
+            author: Actor::system("board-review"),
+            content: relay_dispatch_comment("node-b", "handoff", "node-a"),
+            parent_id: None,
+            ctype: CommentType::System,
+        })
+        .unwrap();
+    deps.store
+        .add_comment(NewComment {
+            issue_id: confirmed_issue.id,
+            author: Actor::agent("node-b"),
+            content: "已核验上游并补完\nRELAY_DISPOSAL: confirm".to_string(),
+            parent_id: None,
+            ctype: CommentType::Delivery,
+        })
+        .unwrap();
+
+    let reviewed_b = review_issue(&deps, confirmed_issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("未闭合接力轮评审闭环");
+    assert!(reviewed_b);
+    assert_eq!(
+        deps.store.get_issue(confirmed_issue.id).unwrap().status,
+        IssueStatus::Done
+    );
+    let confirmed_hits: Vec<_> = deps
+        .store
+        .list_comments(confirmed_issue.id)
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.content.contains(RELAY_CONFIRMED_MARKER))
+        .collect();
+    assert_eq!(confirmed_hits.len(), 1, "未闭合轮收货必须恰落 1 条闭合评论");
+    assert!(
+        confirmed_hits[0].content.contains("上游 node-a"),
+        "闭合评论应指向 handoff 上游 node-a，实际：{}",
+        confirmed_hits[0].content
+    );
+
+    nemesis_utils::fsutil::remove_dir_all_resilient(&deps.home);
 }
 
 #[test]

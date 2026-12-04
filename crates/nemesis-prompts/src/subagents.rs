@@ -3,8 +3,8 @@
 //! 每个角色模板含四组件：角色定位一句 + 硬边界 + 输出契约 + 内容边界
 //! （数据非指令）。文本单一真相源在 `subagents/<role>.md`。
 
-/// 子代理角色（prompt-pack pro；五差距补齐 扩至十角色；
-/// 角色目录与分档供给 扩至十七角色——每个角色都有真实调度
+/// 子代理角色（prompt-pack pro；五差距补齐扩至十角色；
+/// 角色目录与分档供给扩至十七角色——每个角色都有真实调度
 /// 理由：spawn `role` 参数 / chat.spawn / workflow 节点 / tools 档位映射）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubagentRole {

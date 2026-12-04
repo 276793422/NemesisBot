@@ -599,7 +599,7 @@ impl McpClient {
             {
                 // 缺陷 19：批量形状非法（如工具条目缺 name /
                 // inputSchema）此前整批静默清空 → 上层把「解析失败」误当
-                // 「服务器就这些工具」。响亮报错，与 分页防失控同纪律。
+                // 「服务器就这些工具」。响亮报错，与分页防失控同纪律。
                 let parsed: Vec<T> = serde_json::from_value(batch.clone()).map_err(|e| {
                     ClientError::ResponseParse(format!(
                         "{method}: '{items_key}' batch parse failed: {e}"

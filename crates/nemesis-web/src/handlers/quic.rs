@@ -1,4 +1,4 @@
-//! QUIC 中继 WSAPI（2026-10-23 与集群解耦；QUIC 插件化 起**代理化**）
+//! QUIC 中继 WSAPI（2026-10-23 与集群解耦；QUIC 插件化起**代理化**）
 //! `quic.relay.*` + `quic.registry.members`。
 //!
 //! **零 Cluster 运行面类型依赖 + 零 iroh 依赖**：config 权威 =
@@ -10,7 +10,7 @@
 //! 诚实降级（status 带插件缺席注记、启停/名册报 not loaded）。
 //!
 //! feature：无模块级闸（起 cluster-roaming feature 已删，本模块恒编译
-//! 命令面恒注册， 清单稳定）。`client.roaming_enabled` 观测键读集群
+//! 命令面恒注册，清单稳定）。`client.roaming_enabled` 观测键读集群
 //! config（纯 config 函数——客户端是否消费 relay_url 由集群 roaming 开关
 //! 决定，展示给用户判断连通形态）。
 //!
@@ -63,7 +63,7 @@ impl ModuleHandler for QuicHandler {
         &[
             // QUIC 自建中继（运行面在 plugin_roaming 插件；插件缺席 = status
             // 诚实降级 available:false，config 保存/开关/名册报 not loaded——
-            // 命令面恒注册， 清单稳定，roaming.status 同款先例）
+            // 命令面恒注册，清单稳定，roaming.status 同款先例）
             "relay.status",
             "relay.config",
             // 实时开关（免重启网关）：config 闸落盘 + 进程内拉起/停掉一体。
@@ -256,7 +256,7 @@ async fn plugin_runtime_state(
 
 // 自由函数
 
-/// QUIC 中继配置路径（config.quic.json； 与集群解耦后的真相源）。
+/// QUIC 中继配置路径（config.quic.json；与集群解耦后的真相源）。
 pub(crate) fn quic_config_path(workspace: &str) -> PathBuf {
     nemesis_path::resolve_quic_config_path_in_workspace(Path::new(workspace))
 }
@@ -296,7 +296,7 @@ fn relay_settings_payload(
         }
         RelayTls::None => (String::new(), "unused", String::new(), "unused"),
         RelayTls::SelfSigned => {
-            // 插件化 后路径权威 = relay_info（与插件副本同源对账）。
+            // 插件化后路径权威 = relay_info（与插件副本同源对账）。
             let cert = relay_info::relay_cert_path(Path::new(workspace));
             let key = relay_info::relay_key_path(Path::new(workspace));
             (
@@ -546,7 +546,7 @@ fn relay_config_save_impl(
     }
     let json =
         serde_json::to_string_pretty(&cfg).map_err(|e| format!("failed to serialize: {}", e))?;
-    // 统一原子写入（config.quic.json 含 token， 同款）。
+    // 统一原子写入（config.quic.json 含 token，同款）。
     nemesis_utils::write_file_atomic(&path.to_string_lossy(), json.as_bytes(), 0o600)
         .map_err(|e| format!("failed to write quic config: {}", e))?;
     Ok(Some(save_echo(&path, workspace)))

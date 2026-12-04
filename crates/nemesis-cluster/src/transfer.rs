@@ -1,6 +1,6 @@
 //! 双向分块传输通道（看板项目档案 goal）。
 //!
-//! 既有集群 RPC 之上的可靠文件传输：worker→master（执行记录回传； 起
+//! 既有集群 RPC 之上的可靠文件传输：worker→master（执行记录回传；起
 //! 变更集同路）、master→worker（基线下发复用同一机制）。设计裁决：
 //!
 //! - **分块 + 逐块确认**：每个 chunk 是一次独立 RPC request/response
@@ -46,7 +46,7 @@ pub const ACTION_TRANSFER_END: &str = "transfer_end";
 pub const ACTION_TRANSFER_PULL: &str = "transfer_pull";
 pub const ACTION_TRANSFER_OVERLIMIT: &str = "transfer_overlimit";
 
-/// 传输类别（`kind`； 只用 execution_records， 基线/变更集复用通道）。
+/// 传输类别（`kind`；只用 execution_records，基线/变更集复用通道）。
 pub const TRANSFER_KIND_EXECUTION_RECORDS: &str = "execution_records";
 
 /// ：项目档案基线快照（master 派发时 HEAD 树同步推送 worker）。
@@ -190,7 +190,7 @@ fn sha256_digest_hex(digest: &[u8]) -> String {
 /// 不整文件进内存。
 ///
 /// LOW-8（四轮审计）：收集路径此前 `read` 整文件再哈希——
-/// 大工件=单文件级内存尖峰，且 总量护栏要收集完才算得出。exec 侧
+/// 大工件=单文件级内存尖峰，且总量护栏要收集完才算得出。exec 侧
 /// diff_walk 同规则复用本函数（同 crate 单一实现）。
 pub fn sha256_file_streaming(path: &Path) -> Result<(u64, String), String> {
     use std::io::Read;
@@ -279,7 +279,7 @@ pub struct TransferEndReply {
     pub total_bytes: Option<u64>,
 }
 
-/// transfer_pull 载荷（master→worker， 兜底拉取）。
+/// transfer_pull 载荷（master→worker，兜底拉取）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferPull {
     pub task_id: String,
@@ -378,7 +378,7 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<TransferFileEntry>) -> Result<(),
 ///   init 后 `.git/COMMIT_EDITMSG` 被收进变更集 → 合并停车）；
 /// - 依赖/缓存目录（S）：`__pycache__` 等生态固定名目录是运行副产物，
 ///   入库是纯噪音。黑名单只收**无争议名**——`target`/`dist`/`build` 等
-///   通用名不排（静默丢真实交付比噪音入库严重；大目录交给 字节护栏）。
+///   通用名不排（静默丢真实交付比噪音入库严重；大目录交给字节护栏）。
 ///
 /// SAN-09 起 pub：评审证据列举器（nemesisbot board_review）与 transfer
 /// walk 共用同一排除谓词——两处漂移会让 venv/缓存条目挤占 200 条上限、
@@ -705,7 +705,7 @@ impl TransferSink {
 
     /// begin：护栏 → 校验 → 去重/超限/续传三分支。
     pub fn begin(&self, req: &TransferBegin) -> TransferBeginReply {
-        // 1. 护栏**先行**（F-NEW-2， 四轮审计）：远端声明
+        // 1. 护栏**先行**（F-NEW-2，四轮审计）：远端声明
         //    的 total_bytes 超限直接诚实拒绝——此前 validate_manifest 在
         //    前，攻击载荷先撞进校验逻辑（chunk_count 物化）才轮到护栏。
         //    0 = 不限。
@@ -731,7 +731,7 @@ impl TransferSink {
         }
         // 3. 去重：(task_id, content_hash) 已落地 **且档案实体仍在收件箱**
         //    → 免传。ingest 会把 inbox/<task_id> 移走安置进项目档案——此时
-        //    索引虽在、实体已不在 master，必须放行重传：否则 兜底拉取
+        //    索引虽在、实体已不在 master，必须放行重传：否则兜底拉取
         //    被 dedup 挡死（worker 推 → dedup → 删发件箱 → sweep 永远补不回
         //    档案，无限空转）。
         if let Some(entry) = self.dedup.read().get(&req.task_id)

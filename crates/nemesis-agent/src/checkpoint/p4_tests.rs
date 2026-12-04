@@ -233,7 +233,7 @@ fn capture_files_entries_cover_all_kinds_with_old_sha() {
     let cap = store
         .capture_delivery_branch(Some(&base), "run-tf1")
         .unwrap();
-    // 计数含删除（3 形态全计）， 清单同样含全部形态（删除入清单，
+    // 计数含删除（3 形态全计），清单同样含全部形态（删除入清单，
     // old_sha256 承载证据）。
     assert_eq!(cap.files_changed, 3);
     assert_eq!(cap.files.len(), 3, "add/modify/delete 三条目");

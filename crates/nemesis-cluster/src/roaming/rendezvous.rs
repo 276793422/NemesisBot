@@ -73,7 +73,7 @@ pub struct RendezvousMember {
     /// 拉取方以自己的 relay_url 兜底）。
     #[serde(default)]
     pub relay_url: String,
-    /// 功能宣告（严格不兼容语义， 消费方按需过滤——集群
+    /// 功能宣告（严格不兼容语义，消费方按需过滤——集群
     /// 同步循环只收 `features` 含 "cluster" 的成员；空 = 消费侧跳过，不猜）。
     /// 服务端登记容忍：serde default 空 vec，缺字段不拒注册。
     #[serde(default)]

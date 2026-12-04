@@ -991,7 +991,7 @@ fn heartbeat_ziwei_exec_checkpoints_families_sweep() {
     assert_eq!(names(&logs.join("ziwei")), vec!["notify.jsonl"]);
 }
 
-// —— event_ledger：超龄 且 末行 append ——
+// —— event_ledger：超龄且末行 append ——
 
 #[test]
 fn event_ledger_deletes_only_append_tails() {

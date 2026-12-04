@@ -110,7 +110,7 @@ pub enum ContentPart {
 /// 消息内容多态（=A，已批准）：纯文本保持字符串形态（字节兼容现网请求
 /// 与 prompt cache 前缀），含图时为数组形态。
 ///
-/// 序列化契约（字节快照测试锁定，goal / 纪律 6）：
+/// 序列化契约（字节快照测试锁定，goal 纪律 6）：
 /// - `Text` → JSON 字符串（与历史 `content: String` 逐字节一致）
 /// - `Parts` → JSON 数组（每项为 ContentPart；agent 层保证纯文本折叠为 Text）
 ///

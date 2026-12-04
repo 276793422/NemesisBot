@@ -20,7 +20,7 @@
 //! - **spawn 形态**（[`WorkPool::try_submit`]）：future 必须 `'static`，
 //!   许可+账本预留由 worker future 自持；[`WorkTask`] 提供 join/cancel/settle。
 //! - **借用形态**（[`WorkPool::try_reserve`] + [`WorkPool::permits`]）：
-//!   执行体是借用局部状态的 future（无法 `'static` spawn，如 并行批）时，
+//!   执行体是借用局部状态的 future（无法 `'static` spawn，如并行批）时，
 //!   只共享全局准入信号量与双上限账本；预留守卫（[`PoolReservation`]）由
 //!   调用方 future 自持到执行结束。
 //!

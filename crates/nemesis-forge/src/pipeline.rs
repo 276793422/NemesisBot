@@ -94,7 +94,7 @@ pub struct Pipeline {
     /// A 线行为回归执行器（Skill artifact 带 tests 段时调用）。
     /// 未注入 + 带 tests = Stage 2 fail-closed（诚实报错，不静默跳过）。
     skill_test_runner: parking_lot::RwLock<Option<Arc<dyn crate::skill_tests::SkillTestRunner>>>,
-    /// Stage 2 judge 层专用 caller（杂务模型回落链注入点， 三轮
+    /// Stage 2 judge 层专用 caller（杂务模型回落链注入点，三轮
     /// 复查对齐三入口口径）：None = 回落 `llm_caller`（主模型，测试注入
     /// 旧形态）。Stage 3 质量评估不受此槽影响（维持主模型语义）。
     judge_caller: parking_lot::RwLock<Option<Arc<dyn crate::reflector_llm::LLMCaller>>>,

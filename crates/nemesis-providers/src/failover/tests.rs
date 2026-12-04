@@ -782,6 +782,55 @@ fn stream_error_payload_unmapped_code_defers_to_message() {
 }
 
 #[test]
+fn stream_error_payload_numeric_code_carries_message_for_terminal_classes() {
+    // BUG-20261204-011：数字码臂此前恒传空 body——403/400 类的 err_obj
+    // message 在场也被丢成空白（Forbidden 用户终局文案失去真实拒绝原因；
+    // 与 ② 字符串码臂「err_obj message 随 Forbidden 携带」的既有契约
+    // 不一致）。数字码 + message 在场必须同 ② 臂保留文案。
+    let payload = serde_json::json!({"error": {
+        "code": 403,
+        "message": "This content was flagged per our content policy"
+    }});
+    let err = classify_stream_error_payload(&payload, "p", "m", "fb".into());
+    match &err {
+        FailoverError::Forbidden {
+            status, message, ..
+        } => {
+            assert_eq!(*status, 403, "数字码状态真值保留");
+            assert_eq!(
+                message, "This content was flagged per our content policy",
+                "err_obj message 必须随 Forbidden 携带（与 ② 臂同契约）"
+            );
+        }
+        other => panic!("code=403 应归 Forbidden，实际 {other:?}"),
+    }
+    assert!(!err.is_retriable(), "Forbidden 终态不可重试");
+
+    // 400 数字码 → Format 归宿 Unknown，"status N: " 前缀 + 文案摘要
+    //（loop 侧 is_context_error 词表消费面形态不丢）。
+    let payload = serde_json::json!({"error": {"code": 400, "message": "missing required param"}});
+    let err = classify_stream_error_payload(&payload, "openai", "gpt-x", "fb".into());
+    match &err {
+        FailoverError::Unknown { message, .. } => {
+            assert_eq!(
+                message, "status 400: missing required param",
+                "400 数字码臂文案随 from_status 既有前缀形态携带"
+            );
+        }
+        other => panic!("code=400 应归 Unknown(status 前缀形态)，实际 {other:?}"),
+    }
+    assert!(!err.is_retriable(), "Format 终态不可重试");
+
+    // 可重试类（RateLimit）零影响：无 message 槽位，行为不变。
+    let payload = serde_json::json!({"error": {"code": 429, "message": "busy"}});
+    let err = classify_stream_error_payload(&payload, "p", "m", "fb".into());
+    assert!(
+        matches!(err, FailoverError::RateLimit { .. }),
+        "429 数字码臂归 RateLimit 不受影响: {err:?}"
+    );
+}
+
+#[test]
 fn stream_error_payload_nocode_concurrency_wording_maps_rate_limit() {
     // cc-switch 实测形态（无码变体）：无 code 键，文案兜底
     //（matches_rate_limit "concurrency limit" 词，llm_error_class 同批加入）。

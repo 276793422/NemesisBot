@@ -116,12 +116,18 @@ pub fn acquire_workspace_lock(workspace: &Path) -> Result<GatewayLock, String> {
                         // 复用且创建时刻失配）。警告 + 强抢。logger 此时尚未
                         // 初始化（gateway::run 最早段先于 tracing 装配），沿
                         // eval 先例走 eprintln。
-                        eprintln!(
-                            "[gateway] WARN: 发现陈旧单实例锁（pid {} 已退出或已被 \
-                             复用）——上个 gateway 异常终止，抢占锁继续启动",
-                            h.pid
-                        );
-                        let _ = nemesis_utils::fsutil::remove_file_resilient(&path);
+                        // 删除前复核：parse 与 remove 之间持有者可能已被并发
+                        // 强抢者换新（Unix unlink 不受句柄阻拦）——盲目删会
+                        // 干掉他人刚抢到的活锁 → 双持锁静默双开（Windows 侧
+                        // 活锁句柄开天然免疫，此复核对 Windows 无行为变化）。
+                        if stale_holder_still_current(&path, h) {
+                            eprintln!(
+                                "[gateway] WARN: 发现陈旧单实例锁（pid {} 已退出或已被 \
+                                 复用）——上个 gateway 异常终止，抢占锁继续启动",
+                                h.pid
+                            );
+                            let _ = nemesis_utils::fsutil::remove_file_resilient(&path);
+                        }
                         continue;
                     }
                     None => {
@@ -157,6 +163,18 @@ fn parse_holder(content: &str) -> Option<Holder> {
         .find_map(|l| l.strip_prefix("proc_created="))
         .and_then(|v| v.trim().parse::<u64>().ok());
     Some(Holder { pid, stamp })
+}
+
+/// 陈锁强抢前复核：文件现内容仍解析为同一持有者（pid + 创建时刻同）才允许
+/// 删。parse 与 remove 之间持有者可能已被并发强抢者换新——盲目删会干掉他人
+/// 刚抢到的活锁（双持锁静默双开）。文件消失或内容已变 → false（不删，回
+/// 主循环按新内容判定）。
+fn stale_holder_still_current(path: &Path, holder: Holder) -> bool {
+    let reread = std::fs::read_to_string(path).unwrap_or_default();
+    match parse_holder(&reread) {
+        Some(h2) => h2.pid == holder.pid && h2.stamp == holder.stamp,
+        None => false,
+    }
 }
 
 /// 持有者判活：pid 探测存活 **且**（锁内记录了创建时刻时）本侧可读到的
@@ -282,15 +300,31 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
-/// 非 Windows：探测失败同样保守判活。
-#[cfg(not(windows))]
+/// Linux：`/proc/<pid>` 存在性直探——目录树默认世界可读，对他用户进程同样
+/// 可见。不用 `kill -0`：它把「进程存在但无信号权限」（EPERM，他用户活
+/// 进程）也报非零 → 一律判死会强抢他人活锁 → 静默双开（与 Windows 侧
+/// ERROR_ACCESS_DENIED 保守判活同族分型，见 eval.rs pid_alive 同源注释；
+/// 多人共用 Linux 主机是真实部署形态）。判活后创建时刻核对由
+/// [`holder_alive`] 经 [`probe_process_start_stamp`]（/proc stat 世界可读）
+/// 完成，stamp 网在活进程分支必然可达。
+#[cfg(target_os = "linux")]
 fn pid_alive(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .arg("-0")
+    std::fs::metadata(format!("/proc/{pid}")).is_ok()
+}
+
+/// 其余 Unix（macOS 等，无 /proc）：`ps -p` 存在性探测——kill -0 的 EPERM
+/// 形态同上；ps 对他用户进程存在性仍成功且非空输出。spawn 失败保守判活
+/// （误拒删锁可恢复，优于误放行双开）。
+#[cfg(all(unix, not(target_os = "linux")))]
+fn pid_alive(pid: u32) -> bool {
+    match std::process::Command::new("ps")
+        .arg("-p")
         .arg(pid.to_string())
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(true)
+    {
+        Ok(o) => o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty(),
+        Err(_) => true,
+    }
 }
 
 #[cfg(test)]

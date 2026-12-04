@@ -858,7 +858,7 @@ const FILE_GENERIC_ALL: u32 = 0x001F_01FF;
 /// 结论：「内核强制树内不许删」在用户态 write-restricted 机制内不存在
 /// 可行通路（trustee=Everyone 的 deny 会伤及用户自己的进程，违反定向承诺；
 /// minifilter/Sandboxie 级别才做得到），树内删除/改名治理归 8 层策略层与
-/// 审批——见 ACL 定向档报告 已知边界。
+/// 审批——见 ACL 定向档报告已知边界。
 pub const GRANT_MASK: u32 = FILE_GENERIC_ALL & !(WRITE_DAC | WRITE_OWNER);
 
 /// 递归给整棵树打 workspace SID 的 standing GRANT ACE（DACL 定向档）。
@@ -1098,7 +1098,7 @@ fn ensure_grant_ace_single(path: &Path, ws_sid: PSID, is_dir: bool) -> Result<()
     }
 }
 
-/// DACL 定向档 状态面：只读查根对象的 standing ACE 达标态
+/// DACL 定向档状态面：只读查根对象的 standing ACE 达标态
 /// ——**不打标、不写回、零副作用**（与 [`ensure_grant_ace_tree`] 的幂等写
 /// 路径区分：状态查询绝不能触发打标）。返回
 /// `(grant 达标, deny 现存, 是否目录)`；grant 达标按 [`GRANT_MASK`] 覆盖判

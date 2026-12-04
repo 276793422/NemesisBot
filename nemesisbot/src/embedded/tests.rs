@@ -134,7 +134,7 @@ fn test_list_embedded_files_no_backslashes() {
 #[test]
 #[allow(deprecated)]
 fn test_resolve_embedded_static_dir_returns_path() {
-    // GLOBAL_STATE_LOCK：与 磁盘覆盖测试（exe 旁瞬时 static）互斥。
+    // GLOBAL_STATE_LOCK：与磁盘覆盖测试（exe 旁瞬时 static）互斥。
     let _guard = crate::GLOBAL_STATE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -148,7 +148,7 @@ fn test_resolve_embedded_static_dir_returns_path() {
 #[cfg(all(windows, feature = "web-static"))] // Windows-form CLI test (Linux nightly: excluded, sweep)
 #[test]
 fn test_resolve_static_files_returns_provider() {
-    // GLOBAL_STATE_LOCK：与 磁盘覆盖测试（exe 旁瞬时 static）互斥。
+    // GLOBAL_STATE_LOCK：与磁盘覆盖测试（exe 旁瞬时 static）互斥。
     let _guard = crate::GLOBAL_STATE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -165,7 +165,7 @@ fn test_resolve_static_files_returns_provider() {
 #[cfg(all(windows, feature = "web-static"))] // Windows-form CLI test (Linux nightly: excluded, sweep)
 #[test]
 fn test_resolve_static_files_list() {
-    // GLOBAL_STATE_LOCK：与 磁盘覆盖测试（exe 旁瞬时 static）互斥。
+    // GLOBAL_STATE_LOCK：与磁盘覆盖测试（exe 旁瞬时 static）互斥。
     let _guard = crate::GLOBAL_STATE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());

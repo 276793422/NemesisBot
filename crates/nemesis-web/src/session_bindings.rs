@@ -71,7 +71,7 @@ fn load_bindings(workspace: &str) -> BTreeMap<String, SessionBinding> {
 }
 
 /// 原子落盘（torn write 会砸掉全部绑定 → 空会话复制机器复发）。
-/// 换 唯一权威 helper——手搓 tmp+rename 无
+/// 换唯一权威 helper——手搓 tmp+rename 无
 /// sync_all，断电可落零长度目标，叠加 load 静默返空即整表清零链。
 fn save_bindings(
     workspace: &str,

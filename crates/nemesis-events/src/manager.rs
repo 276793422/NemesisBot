@@ -484,12 +484,17 @@ impl ManagerState {
         true
     }
 
-    /// 当前全部监视根（rearm 差分基准）。空路径剔除——webhook/probe/sys
-    /// 规则的 watch.path 恒空（非 fs 源无目录可盯），不过滤会对空串调
-    /// notify watch → 必然 Err → 每次生命周期一条假故障 WARN。
+    /// 当前全部 fs 监视根（rearm 差分基准）。非 fs 规则一律剔除——
+    /// webhook/probe 的 watch.path 恒空（空串喂 notify watch 必然 Err，
+    /// 每次生命周期一条假故障 WARN）；sys/disk 的 watch.path 合法非空
+    /// （定位挂载点用），但不是目录，喂 notify 会整盘递归挂监视（如
+    /// `D:\` → 盘面全量事件风暴 + 通道打满，而 sys 规则匹配根本不消费
+    /// fs 事件，纯浪费）。BUG-20261203-030 回归锁：按 kind 过滤，
+    /// 空路径过滤保留兜底。
     pub fn watch_roots(&self) -> BTreeSet<PathBuf> {
         self.rules
             .iter()
+            .filter(|r| r.watch.kind == "fs")
             .map(|r| r.watch.path.clone())
             .filter(|p| !p.as_os_str().is_empty())
             .collect()

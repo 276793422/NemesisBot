@@ -1298,7 +1298,7 @@ pub async fn handle_api_internal(
                         }
                     };
                     // attach + 按需 poll 调度一站式（结构地址显式注入面
-                    // 留给 WSAPI/测试；CLI 附加面 前不带地址 = poll 工具
+                    // 留给 WSAPI/测试；CLI 附加面前不带地址 = poll 工具
                     // 诚实停用，读写面照常）。
                     let struct_addrs: std::collections::HashMap<String, u64> = body
                         .get("struct_addrs")
@@ -1616,7 +1616,7 @@ pub async fn handle_api_chat_session_turns(
 /// BUG-2 修复（2026-11-23）行号直传形态：body 可选 `message_index`
 /// （chat_log jsonl **绝对行号**，与 rewind 族同一坐标系；present 时**优先
 /// 于** `at_turn`）+ 可选 `anchor_content`（B2 内容锚，漂移防护与 rewind
-/// 对称）。present 时在下方 spawn_blocking 内先读全量行做 锚定位 →
+/// 对称）。present 时在下方 spawn_blocking 内先读全量行做锚定位 →
 /// [`nemesis_agent::session_fork::message_index_to_turn`] 换算 → 走
 /// `fork_session_opts` 现有 at_turn 路径不动。此前前端「从此分叉」自己
 /// 在已加载窗口内数 user 轮传窗口相对值，后端按绝对轮号切——70 轮会话

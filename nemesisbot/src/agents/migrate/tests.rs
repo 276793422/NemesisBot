@@ -405,7 +405,7 @@ impl super::MigrateTransport for LocalTransport {
     }
 }
 
-/// 回归锁（外评 探针反演）：commit ACK 已达（B 端真活）后
+/// 回归锁（外评探针反演）：commit ACK 已达（B 端真活）后
 /// 本地 store.remove 失败（SQLite trigger 注入 RAISE(ABORT)）——修复前外
 /// 层一视同仁回滚 active = 同 uuid 双活且 sweep 失明（ACTIVE 不在收敛射
 /// 程）；修复后错误带 post-ACK 标记、源端**保持 migrating** + 墓碑在场，
@@ -736,7 +736,7 @@ fn sweep_journal_removed_by_human_then_reactivates() {
 // 残余面（台账复核）：commit call **模糊类**失败（超时/取消/
 // 连接中断——请求可能已达 B 且被处理）——修复前 ⑫ 删意图日志 + 回滚 active，
 // B 端恰好已激活时 = 同 uuid 双活且 sweep 永久失明（v1 诚实窗口）；修复后
-// 标记 COMMIT_ACK_LOST_MARK 走冻结轨（与 同机制）。明确拒绝/确定未发出
+// 标记 COMMIT_ACK_LOST_MARK 走冻结轨（与同机制）。明确拒绝/确定未发出
 // 类照旧回滚（防冻结轨扩大化）。
 // ---------------------------------------------------------------------------
 

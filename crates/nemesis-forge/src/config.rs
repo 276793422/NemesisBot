@@ -186,7 +186,7 @@ pub struct ReflectionConfig {
     /// LLM budget tokens per reflection.
     ///
     /// ⚠ 保留键（核实未消费）：实际预算统一走
-    /// `reflector_llm::AUX_FORGE_MAX_TOKENS`（8192， 事故后上调
+    /// `reflector_llm::AUX_FORGE_MAX_TOKENS`（8192，事故后上调
     /// ——低预算被 thinking 系模型烧穿、真机草稿全空），接线会重引该风险。
     #[serde(default = "default_llm_budget")]
     pub llm_budget_tokens: u32,

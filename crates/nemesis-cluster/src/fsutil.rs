@@ -5,7 +5,7 @@
 //! crate 内既有调用点零改动。
 
 /// 远端可控 task_id → 安全文件名成分（crate 内单一包装，/// 同族
-/// 修复的统一入口， 三轮审计）。
+/// 修复的统一入口，三轮审计）。
 ///
 /// 委托仓内统一定义 [`nemesis_utils::sanitize::sanitize_path_segment`]
 /// 白名单消毒（兜 `..` / 路径分隔符 / 超长）；消毒改变原值时 WARN 留痕
@@ -21,7 +21,7 @@ pub(crate) fn safe_task_file_name(task_id: &str) -> String {
     safe
 }
 
-/// 带退避重试的**单文件**删除，返回是否删除成功（LOW-5， 四轮
+/// 带退避重试的**单文件**删除，返回是否删除成功（LOW-5，四轮
 /// 审计）：Windows 瞬时句柄（AV/索引器）对单文件同样成立——裸
 /// `std::fs::remove_file` 单发必胜假设与目录树版同理不成立，影响 = 残留
 /// 文件 + WARN（清理类调用点维持「尽力而为」语义：NotFound 视为成功，

@@ -567,12 +567,16 @@ fn default_max_tokens() -> i64 {
     // max-tokens-8192截断撞顶复发）
     nemesis_types::capability::DEFAULT_MAX_TOKENS
 }
+/// `agents.defaults.temperature` 缺省值 = 0.7（BUG-20261204-023 接活前
+/// 主循环硬编码同值——接活后 typed 缺省 / raw 解析缺省 / UI 展示缺省三方
+/// 同源此常量）。
+pub const DEFAULT_TEMPERATURE: f64 = 0.7;
 fn default_temperature() -> f64 {
-    0.7
+    DEFAULT_TEMPERATURE
 }
 fn default_max_tool_iterations() -> i64 {
     // 2026-11-23 拍板：缺省 0 = 不限（原缺省 100——长任务撞顶 grace+暂停
-    // 中断现场，用户裁决改为不限）。0=不限 是本键既有惯例（显式 0 本来就
+    // 中断现场，用户裁决改为不限）。0=不限是本键既有惯例（显式 0 本来就
     // 支持）；无界形态的常驻护栏 = turn_guard 循环检测（交替/退化阶梯 +
     // 终级无超时卡）+ estop + 各预算保险丝，迭代闸仅在显式配置非 0 时存在。
     // 单一真相源：nemesis-types capability 常量（nemesis-migrate 迁移骨架
@@ -684,6 +688,31 @@ pub fn resolve_tool_result_cap(cfg: Option<&serde_json::Value>) -> usize {
     cfg.and_then(|v| v.get("agents")?.get("tool_result_cap")?.as_i64())
         .map(|n| n.max(0) as usize)
         .unwrap_or(DEFAULT_TOOL_RESULT_CAP)
+}
+
+/// `agents.defaults.temperature` 合法值域上界（OpenAI 兼容 lane 全域；
+/// Anthropic lane 收窄 0..=1 由 provider 侧钳制，见 nemesis-providers
+/// anthropic translate）。UI 侧 0-2 校验同源此界。
+pub const TEMPERATURE_MAX: f64 = 2.0;
+
+/// （BUG-20261204-023 死键接活）：raw config JSON 读取
+/// `agents.defaults.temperature`——主循环 chat_opts 采样温度的单一真相源。
+/// 此前三条写路径（env `NEMESISBOT_AGENTS_DEFAULTS_TEMPERATURE` /
+/// config.set_field / OpenClaw 迁移映射）+ SettingsView 编辑字段全部落在
+/// 死键上，主循环硬编码 0.7——用户改值静默 no-op。接活后 AgentLoop 世代
+/// 快照读（同 `resolve_tool_result_cap` 模式，运行中改键下一轮生效），
+/// 键路径/缺省/值域必须与 typed 字段单源，这里就是那个单源。缺键/缺段/
+/// 非数/NaN/越域（<0 或 >2）→ 缺省 **0.7**（= 接活前硬编码行为，配置
+/// 零漂移）；合法域 0.0..=2.0 与 SettingsView 表单校验同界。
+pub fn resolve_temperature(cfg: Option<&serde_json::Value>) -> f64 {
+    cfg.and_then(|v| {
+        v.get("agents")?
+            .get("defaults")?
+            .get("temperature")?
+            .as_f64()
+    })
+    .filter(|t| t.is_finite() && (0.0..=TEMPERATURE_MAX).contains(t))
+    .unwrap_or(DEFAULT_TEMPERATURE)
 }
 
 /// （持续性预算，2026-11-23 拍板二次修订）：turn-end hook（Stop 钩点
@@ -1255,6 +1284,10 @@ mod tool_result_cap_tests;
 // （持续性预算，2026-11-23 拍板）：`agents.turn_end_continues` 配置面测试。
 #[cfg(test)]
 mod turn_end_continues_tests;
+
+// BUG-20261204-023（死键接活）：`agents.defaults.temperature` 配置面测试。
+#[cfg(test)]
+mod temperature_tests;
 
 // W1 安全图谱地基批（2026-11-19）：chat_scan / untrusted_wrap /
 // result_scan / rate_limit / usage.budget 配置面测试。

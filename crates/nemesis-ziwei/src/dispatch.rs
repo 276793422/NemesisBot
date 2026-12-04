@@ -1,5 +1,5 @@
-//! dispatch —— 协议解析 + 结构解码（.4 read_mem 协议面；call_fn/hook_capture
-//! 随 接入）。
+//! dispatch —— 协议解析 + 结构解码（read_mem 协议面；call_fn/hook_capture
+//! 随接入）。
 //!
 //! 职责切分（平台无关面）：帧 JSON 解析（[`json_get_str`]/[`json_get_u64`]）、
 //! read_mem 应答解析（[`parse_read_mem_resp`]）、内存镜像 → profile 数据结构

@@ -1,8 +1,9 @@
 //! 交付面卫生闸回归锁（BUG 2026-12-01 #3）。
 //!
-//! - `quarantine_target_for` 纯函数矩阵：目录特征整树 / 文件特征单件 /
+//! - `quarantine_target_for` 纯函数矩阵：目录特征归类 / 文件特征单件 /
 //!   SKIP_DIRS 跳过 / 末段不做目录匹配 / 大小写不敏感。
-//! - `sweep_changed_bot_state` 真仓夹具：基线后导入的 bot 状态件整树 +
+//! - `sweep_changed_bot_state` 真仓夹具：基线后导入的 bot 状态件整树
+//!   （逐 delta 文件隔离）+
 //!   单件隔离（相对结构保留 + 原件移走 + 合法新增保留）；基线里已存在
 //!   的同名内容零 delta 永不隔离（防误杀核心保证）；系统投影件
 //!   （project.json/timeline.jsonl）不在特征表自然安全；非 git 目录诚实
@@ -141,11 +142,13 @@ fn sweep_quarantines_bot_state_imported_since_baseline() {
     let q = tempfile::tempdir().unwrap();
     let report = sweep_changed_bot_state(proj.path(), &baseline, q.path());
     assert!(report.failed.is_empty(), "隔离零失败: {:?}", report.failed);
-    // 整树 2 + 单件 6。
+    // 整树导入形态 = 每个 blob 都是 delta，逐 delta 文件隔离（10 件）。
     for expect in [
         "identity.json",
-        "product/board",
-        "product/agents",
+        "product/board/board.db",
+        "product/board/fail_streaks.json",
+        "product/board/handoffs/h1.json",
+        "product/agents/n1/home/s.json",
         "product/SOUL.md",
         "config/asset_secret.key",
         "config/config.security.json",
@@ -158,10 +161,11 @@ fn sweep_quarantines_bot_state_imported_since_baseline() {
             report.moved
         );
     }
-    // 原件已移走（整树目录消失）。
+    // 原件已移走（逐件断言文件，不断言目录存在性——空目录残壳是良性的）。
     assert!(!proj.path().join("identity.json").exists());
-    assert!(!proj.path().join("product/board").exists());
-    assert!(!proj.path().join("product/agents").exists());
+    assert!(!proj.path().join("product/board/board.db").exists());
+    assert!(!proj.path().join("product/board/handoffs/h1.json").exists());
+    assert!(!proj.path().join("product/agents/n1/home/s.json").exists());
     assert!(!proj.path().join("config/asset_secret.key").exists());
     // 合法内容保留。
     assert!(proj.path().join("src/lib.rs").exists());
@@ -237,6 +241,65 @@ fn sweep_on_non_git_dir_is_honest_noop() {
     assert!(
         proj.path().join("identity.json").exists(),
         "无仓可依 = 不动交付树（诚实降级）"
+    );
+}
+
+#[test]
+fn sweep_preserves_zero_delta_baseline_files_inside_signature_dir() {
+    // 混合目录（BUG-20261203-013）：签名目录里同时有基线自有内容（零
+    // delta）与 worker 新增件——防误杀核心保证：基线内容永不被隔离连带。
+    let proj = tempfile::tempdir().unwrap();
+    let baseline = repo_with_baseline(
+        proj.path(),
+        &[
+            ("src/board/Card.tsx", "export const Card = () => null;\n"),
+            ("src/board/index.ts", "export * from './Card';\n"),
+        ],
+    );
+    std::fs::write(
+        proj.path().join("src/board/List.tsx"),
+        "export const List = () => null;\n",
+    )
+    .unwrap();
+    let q = tempfile::tempdir().unwrap();
+    let report = sweep_changed_bot_state(proj.path(), &baseline, q.path());
+    assert!(report.failed.is_empty(), "隔离零失败: {:?}", report.failed);
+    assert_eq!(
+        report.moved,
+        vec!["src/board/List.tsx".to_string()],
+        "只隔离 delta 面上的新增件: {:?}",
+        report.moved
+    );
+    assert!(
+        proj.path().join("src/board/Card.tsx").exists(),
+        "基线自有件零 delta 不得被隔离删除"
+    );
+    assert!(proj.path().join("src/board/index.ts").exists());
+    assert_eq!(
+        std::fs::read_to_string(proj.path().join("src/board/Card.tsx")).unwrap(),
+        "export const Card = () => null;\n"
+    );
+    assert!(!proj.path().join("src/board/List.tsx").exists());
+    assert_eq!(
+        std::fs::read_to_string(q.path().join("src/board/List.tsx")).unwrap(),
+        "export const List = () => null;\n"
+    );
+}
+
+#[test]
+fn sweep_skips_deleted_deltas_without_failed_noise() {
+    // worker 删除基线特征件（Deleted delta）：workdir 已无此内容 = 无可
+    // 隔离物，不产生 failed 噪声（BUG-20261203-013 同族）。
+    let proj = tempfile::tempdir().unwrap();
+    let baseline = repo_with_baseline(proj.path(), &[("identity.json", "old")]);
+    std::fs::remove_file(proj.path().join("identity.json")).unwrap();
+    let q = tempfile::tempdir().unwrap();
+    let report = sweep_changed_bot_state(proj.path(), &baseline, q.path());
+    assert!(
+        report.is_empty(),
+        "moved={:?} failed={:?}",
+        report.moved,
+        report.failed
     );
 }
 

@@ -23,7 +23,7 @@
 //! [limits]                   # 可选；只允许在宿主全局上限内收紧
 //! fuel = 100_000_000
 //!
-//! [config-schema]            # 可选；实例配置声明（键 → 描述，或 描述+缺省值）
+//! [config-schema]            # 可选；实例配置声明（键 → 描述，或描述+缺省值）
 //! target_lang = "翻译目标语言"
 //! owner = { desc = "Gitea owner", default = "octocat" }
 //!
@@ -61,9 +61,9 @@ pub enum PluginKind {
     Tool,
     /// 观察者插件（world `plugin-observer`）。
     Observer,
-    /// 循环策略插件（world `plugin-loop-policy`； 样板工程）。
+    /// 循环策略插件（world `plugin-loop-policy`；样板工程）。
     Policy,
-    /// 面板插件（world `plugin-panel`； 面板扩展批）——Dashboard
+    /// 面板插件（world `plugin-panel`；面板扩展批）——Dashboard
     /// 「定制」分组页面：骨架由 `[[ui]]` 段声明、宿主预置组件渲染，命令
     /// 通道 `handle-ui-command`；流程剧本由 `[[flow]]` 段声明、宿主 flow
     /// 引擎执行。可带 guest 载荷（动作翻译），也可纯声明式（无载荷）。
@@ -117,7 +117,7 @@ pub struct ManifestPermissions {
     pub x_llm: bool,
 }
 
-/// 面板视图词汇表（v1 六种； 面板扩展批，chart 加入 =
+/// 面板视图词汇表（v1 六种；面板扩展批，chart 加入 =
 /// 决策 A）。
 ///
 /// 骨架由宿主预置组件渲染，插件永不自带 HTML/JS（三方任意前端代码 =
@@ -298,7 +298,7 @@ pub struct FlowTemplate {
     #[serde(default)]
     pub steps: Vec<FlowStep>,
     /// 本模板绑定的来源类型（TaskOrigin.origin_type；回写订阅匹配键 + 导入
-    /// 建单的 origin_type 透传。空 = 不参与回写订阅。 外循环域
+    /// 建单的 origin_type 透传。空 = 不参与回写订阅。外循环域
     /// 剥离批 C-1/C-2）。
     #[serde(default)]
     pub origin_type: String,
@@ -348,25 +348,25 @@ pub struct PluginManifest {
     /// 资源收紧覆盖（只允许收紧）。
     #[serde(default)]
     pub limits: BTreeMap<String, u64>,
-    /// 实例配置声明（键 → 描述（旧形态）或 描述+缺省值；x-secret 键不在
+    /// 实例配置声明（键 → 描述（旧形态）或描述+缺省值；x-secret 键不在
     /// 此——凭据面分离）。缺省值供 flow 剧本 `{{config.<key>}}` 未配置时
     /// 回落（实例配置参数化批）。
     #[serde(default)]
     pub config_schema: BTreeMap<String, ConfigSchemaEntry>,
-    /// 面板页面声明（仅 `kind=panel` 可声明； 面板扩展批）。
+    /// 面板页面声明（仅 `kind=panel` 可声明；面板扩展批）。
     #[serde(default, rename = "ui")]
     pub ui: UiSection,
-    /// flow 剧本模板声明（仅 `kind=panel` 可声明； 面板扩展批）。
+    /// flow 剧本模板声明（仅 `kind=panel` 可声明；面板扩展批）。
     #[serde(default)]
     pub flow: FlowSection,
-    /// 接管声明（内置工具名清单； 工具接管层）。仅 `kind=tool`
+    /// 接管声明（内置工具名清单；工具接管层）。仅 `kind=tool`
     /// 可声明；deny-list 命中 parse 拒绝。声明 = 安装审批卡 + wasm.list
     /// 徽标双留痕，激活还要过「目标在 loop 注册表在场」闸（agent_factory 8d）。
     #[serde(default)]
     pub takeover: Vec<String>,
 }
 
-/// config-schema 条目值：纯人读描述（旧形态）或 描述+缺省值（untagged 双臂，
+/// config-schema 条目值：纯人读描述（旧形态）或描述+缺省值（untagged 双臂，
 /// 旧清单零迁移）。缺省值是 flow 剧本 `{{config.<key>}}` 未配置时的回落值
 /// （空串 = 无缺省，未配置即未设值）。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

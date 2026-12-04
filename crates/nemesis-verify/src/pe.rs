@@ -106,7 +106,7 @@ fn parse_pe(bytes: &[u8]) -> Result<PeLayout, CodecError> {
     // CheckSum @ P+88（与 + 相同）
     let checksum_range = (p + 88, p + 92);
 
-    // NumberOfRvaAndSizes 与 DataDirectory 起点（/ + 不同）
+    // NumberOfRvaAndSizes 与 DataDirectory 起点（PE32 / PE32+ 不同）
     let (nrva_off, datadir_start) = if is_plus {
         (p + 132, p + 136)
     } else {
@@ -196,7 +196,7 @@ fn parse_pe(bytes: &[u8]) -> Result<PeLayout, CodecError> {
 /// 3. 证书数据块 `[VA, VA+Size)` **整体排除**（Size > 0 时）；
 /// 4. 其余全文件参与——**无 L 上界，overlay 全含**（与 v3 [`ExecutableCodec::content_hash`]
 ///    的差异只在无 L 截断 + 证书块排除；字段跳过语义两者相同。
-///    v3 路径 消费方切换后删除）。
+///    v3 路径消费方切换后删除）。
 ///
 /// 参照交叉验证：`pe/tests.rs` 段对本机 signtool/osslsigncode 签的参照 PE
 /// （含 overlay 大 / mingw 异构形态），本实现结果与签名内嵌 messageDigest 逐字节

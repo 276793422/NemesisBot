@@ -81,7 +81,7 @@ fn extract_mentions(content: &str) -> Vec<String> {
 /// - 大小写不敏感；名册按长度降序尝试（"Product Manager" 优先于 "Product"）；
 /// - 名字后必须是词边界（串尾 / 空白 / 标点，非字母数字下划线）——防
 ///   "Manager" 咬住 "@Managerial" 的部分词误配；
-/// - 命中即把**名册原 名**作为 token（canonical，大小写归调用方比较）。
+/// - 命中即把**名册原名**作为 token（canonical，大小写归调用方比较）。
 ///
 /// 已知边界：`mentions_node`（worker sync 兜底过滤）只传本节点 id/name，
 /// 若另有一节点名恰为本节点名的词边界前缀（"Product" vs "Product
@@ -273,7 +273,7 @@ pub fn resolve_wake_targets(input: &WakeInput<'_>, nodes: &[NodeCandidate]) -> W
                 });
             }
         } else if token.to_lowercase() == "all" {
-            // @all 群发（goal /，计入）：唤醒全部在线其他节点；
+            // @all 群发（goal，计入）：唤醒全部在线其他节点；
             // 离线节点 → skipped(offline)，board.sync 补拉兜底。发送者本人
             // 由 push_target_or_skip 统一排除。额度三闸照常逐节点扣减。
             for node in nodes {

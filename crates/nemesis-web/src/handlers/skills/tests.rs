@@ -499,7 +499,7 @@ fn parse_github_url_https_http_git_suffix_and_shorthand() {
 
 #[test]
 fn parse_github_url_rejects_owner_only_and_spacey() {
-    // 只有 owner 没有两段 → Err。 原实现前缀命中后掉进
+    // 只有 owner 没有两段 → Err。原实现前缀命中后掉进
     // shorthand 分支产出 ("https:", "/github.com/onlyowner") 垃圾解析，
     // 现在直接报 URL 解析错误。
     let err = parse_github_url("https://github.com/onlyowner").unwrap_err();

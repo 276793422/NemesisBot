@@ -49,7 +49,7 @@ pub(super) fn issue_needs_attention(store: &BoardStore, issue: &nemesis_board::I
 // plan_chain.rs，经 mod.rs glob 再导出照常解析。）
 
 // B1.5 钩子槽收编：父单收口/项目收口/项目总结/评审重触发/项目复评重触发/
-// resume 回放/合并停车重试 七槽物理迁入 writeback.rs（语义零变更）——
+// resume 回放/合并停车重试七槽物理迁入 writeback.rs（语义零变更）——
 // 消费者经 mod.rs glob 再导出照常按 `use super::*` 解析，无漂移。
 // B1.5b 接缝化，B2.2 落位：PLAN_CACHE / RUNNING_PLANS 运行态族物理迁入
 // nemesis-workflow-core plan_chain.rs（cfg 已解除——board-only 形态缓存
@@ -167,7 +167,7 @@ pub(super) fn issue_stage(
     })
 }
 
-/// 项目进度聚合（goal /+）：单项目子单按环节计数 + 当前卡点环节 +
+/// 项目进度聚合（goal）：单项目子单按环节计数 + 当前卡点环节 +
 /// 逐单环节数据（前端 ProjectPanel 进度行/环节徽标的数据源）。环节推导
 /// 规则见 goal §三 /——停车判定与 sweep 同源（PARK_NOTICE_MARK 系统
 /// 评论）；「执行中/待重派」以在途派发区分（无在途的 in_progress = 打回
@@ -294,6 +294,15 @@ pub(crate) fn project_progress_all(store: &BoardStore) -> Result<serde_json::Val
     Ok(serde_json::json!({ "projects": rows }))
 }
 
+/// 「是否有子单」的保守决策点（BUG-20261123-021 FINDING B）：父单判断
+/// 依赖 `list_children` 查询，查询失败保守=视为有子单（父单），绝不因
+/// 一次查询失败把父单当叶子继续恢复派发（重复派风险）。与紧邻的
+/// `has_active_dispatch(...).unwrap_or(true)` 保守默认同向。泛型仅为
+/// 单测可构造性（不必造真实 `Issue`）。
+pub(super) fn has_children_conservative<T>(children: Result<Vec<T>, String>) -> bool {
+    children.map(|c| !c.is_empty()).unwrap_or(true)
+}
+
 /// D（goal）项目级恢复发车（项目域内重试全部可派未派子单，
 /// 派发顺序由依赖闸/AI 自行决定；dry_run=true 只出预览不落任何副作用）。
 ///
@@ -301,7 +310,7 @@ pub(crate) fn project_progress_all(store: &BoardStore) -> Result<serde_json::Val
 /// 非父单（有子单的单不是派发单元）&& 非 blocked（blocked=人工把关信号，
 /// 解除后自然进入候选）。
 ///
-/// 明细（goal /D 顺序依赖条款， 就绪后生效）：无匹配候选在
+/// 明细（goal 顺序依赖条款，就绪后生效）：无匹配候选在
 /// dry_run 预览行与执行失败行附 `match_detail`（要求 vs 每个在线候选差
 /// 什么），不再是泛化文案。
 ///
@@ -370,7 +379,8 @@ pub async fn project_resume(
         ) {
             continue;
         }
-        if !store.list_children(issue.id).unwrap_or_default().is_empty() {
+        // FINDING B：查询失败保守=视为父单（不落叶子恢复派发；对齐下行保守默认）。
+        if has_children_conservative(store.list_children(issue.id)) {
             continue; // 父单：恢复作用在叶子派发单元。
         }
         if store.has_active_dispatch(issue.id).unwrap_or(true) {
@@ -388,7 +398,7 @@ pub async fn project_resume(
     }
 
     // 明细数据源：调用方传入的在线候选快照（只读，供无匹配候选附
-    // 「差什么」明细；goal /D 顺序依赖条款， 就绪后接入）。④-g：候选池
+    // 「差什么」明细；goal 顺序依赖条款，就绪后接入）。④-g：候选池
     // 由调用方构造（matcher_candidates 单一入口在调用点），明细与决策面
     // 同源纪律不变。
     let peers = candidates;
@@ -1297,7 +1307,7 @@ pub fn pause_autopilots_bound_to(
     paused
 }
 
-/// 把 上下文块注入 NewIssue 的 description（既有描述在前、块在后；
+/// 把上下文块注入 NewIssue 的 description（既有描述在前、块在后；
 /// 既有描述为空时块即描述）。返回注入后的 NewIssue。
 fn inject_parent_context(mut ni: NewIssue, block: String) -> NewIssue {
     if ni.description.trim().is_empty() {
@@ -1619,6 +1629,32 @@ fn arm_autopilot_job_with(
     if ap.enabled
         && !nemesis_cron::cron_expr_can_fire(&ap.cron, chrono::Local::now().timestamp_millis())
     {
+        // BUG-20261203-024：拒绝臂同步停用旧挂载——否则存量 job 按 stale
+        // 旧排程继续触发，违背 sync「以 store 为准」契约（修 cron 后经
+        // autopilot.update 走 patch 臂自动恢复）。
+        if let Some(jid) = ap.cron_job_id.as_deref() {
+            let svc = cron
+                .lock()
+                .map_err(|_| "cron service lock poisoned".to_string())?;
+            if svc.get_job(jid).is_some_and(|j| j.enabled) {
+                match svc.patch_job(
+                    jid,
+                    &nemesis_cron::CronJobPatch {
+                        enabled: Some(false),
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(_) => tracing::info!(
+                        "[Board] autopilot #{} 死排程：旧挂载 job {jid} 已停用（修复 cron 后自动恢复）",
+                        ap.id
+                    ),
+                    Err(pe) => tracing::warn!(
+                        "[Board] autopilot #{} 死排程：旧挂载 job {jid} 停用失败（保留现状）: {pe}",
+                        ap.id
+                    ),
+                }
+            }
+        }
         return Err(format!(
             "autopilot #{} 启用中但 cron `{}` 永不匹配（死排程），拒绝挂载",
             ap.id, ap.cron

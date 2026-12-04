@@ -1,8 +1,9 @@
 use super::*;
+use crate::test_util::test_tempdir;
 
 #[test]
 fn test_generate_key_pair() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let output = dir.path().to_string_lossy().to_string();
     let result = SkillSigner::generate_key_pair(&output).unwrap();
     assert_eq!(result, output);
@@ -23,7 +24,7 @@ fn test_generate_key_pair() {
 
 #[test]
 fn test_verify_skill_no_signature_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let signer = SkillSigner::new();
     let result = signer.verify_skill(&dir.path().to_string_lossy()).unwrap();
     assert!(!result.valid);
@@ -32,7 +33,7 @@ fn test_verify_skill_no_signature_file() {
 
 #[test]
 fn test_sign_and_verify_skill() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("test-skill");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(skill_dir.join("SKILL.md"), "# Test Skill\nHello world").unwrap();
@@ -134,7 +135,7 @@ fn test_signer_new() {
 
 #[test]
 fn test_sign_skill_missing_key() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("skill");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(skill_dir.join("SKILL.md"), "# Test").unwrap();
@@ -205,7 +206,7 @@ fn test_signer_verifier() {
 
 #[test]
 fn test_signer_with_persistence() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let config_path = dir.path().join("trust.json").to_string_lossy().to_string();
     let signer = SkillSigner::with_persistence(&config_path);
     assert!(signer.trust_store().list_keys().is_empty());
@@ -213,7 +214,7 @@ fn test_signer_with_persistence() {
 
 #[test]
 fn test_sign_skill_not_a_directory() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let file_path = dir.path().join("not_a_dir.txt");
     std::fs::write(&file_path, "test").unwrap();
 
@@ -224,7 +225,7 @@ fn test_sign_skill_not_a_directory() {
 
 #[test]
 fn test_verify_skill_not_a_directory() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let file_path = dir.path().join("not_a_dir.txt");
     std::fs::write(&file_path, "test").unwrap();
 
@@ -235,7 +236,7 @@ fn test_verify_skill_not_a_directory() {
 
 #[test]
 fn test_sign_skill_with_invalid_key_content() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("skill");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(skill_dir.join("SKILL.md"), "# Test").unwrap();
@@ -250,7 +251,7 @@ fn test_sign_skill_with_invalid_key_content() {
 
 #[test]
 fn test_generate_key_pair_creates_valid_keys() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let output = dir.path().to_string_lossy().to_string();
     SkillSigner::generate_key_pair(&output).unwrap();
 
@@ -287,7 +288,7 @@ fn test_key_metadata_serialization() {
 
 #[test]
 fn test_build_manifest_with_subdirectory() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("skill-with-subdir");
     let sub_dir = skill_dir.join("docs");
     std::fs::create_dir_all(&sub_dir).unwrap();
@@ -316,7 +317,7 @@ fn test_build_manifest_with_subdirectory() {
 /// 拼接，重复构建必须字节一致。
 #[test]
 fn test_build_manifest_deterministic_across_builds() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("skill");
     let sub = skill_dir.join("a/b");
     std::fs::create_dir_all(&sub).unwrap();
@@ -338,7 +339,7 @@ fn test_build_manifest_deterministic_across_builds() {
 /// 回归锁：此前 read_to_string 遇非 UTF-8 直接 Err）。
 #[test]
 fn test_sign_and_verify_with_binary_asset() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("binary-skill");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(skill_dir.join("SKILL.md"), "# Binary asset skill").unwrap();
@@ -372,7 +373,7 @@ fn test_sign_and_verify_with_binary_asset() {
 
 #[test]
 fn test_build_manifest_metadata_entries_narrowed() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("skill");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(skill_dir.join("SKILL.md"), "# Main").unwrap();
@@ -409,7 +410,7 @@ fn test_build_manifest_metadata_entries_narrowed() {
 
 #[test]
 fn test_build_manifest_empty_directory() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("empty-skill");
     std::fs::create_dir_all(&skill_dir).unwrap();
 
@@ -421,7 +422,7 @@ fn test_build_manifest_empty_directory() {
 
 #[test]
 fn test_sign_and_verify_tampered_content() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("tampered-skill");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(skill_dir.join("SKILL.md"), "# Original").unwrap();
@@ -454,7 +455,7 @@ fn test_sign_and_verify_tampered_content() {
 
 #[test]
 fn test_verify_skill_invalid_signature_format() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("bad-sig");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(skill_dir.join("SKILL.md"), "# Test").unwrap();
@@ -471,7 +472,7 @@ fn test_verify_skill_invalid_signature_format() {
 
 #[test]
 fn test_sign_skill_with_binary_key() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let skill_dir = dir.path().join("skill");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(skill_dir.join("SKILL.md"), "# Test").unwrap();
@@ -498,7 +499,7 @@ fn test_sign_skill_with_binary_key() {
 
 #[test]
 fn test_generate_key_pair_overwrite() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let output = dir.path().to_string_lossy().to_string();
 
     SkillSigner::generate_key_pair(&output).unwrap();
@@ -552,7 +553,7 @@ fn test_hex_decode_rejects_bad_hex_content() {
 fn test_generate_key_pair_private_key_mode_0600() {
     // 私钥是凭据面文件，落盘必须 0o600（对齐 auth.json
     // 纪律）。Windows 无 POSIX 权限位，本测试 unix-only。
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     SkillSigner::generate_key_pair(&dir.path().to_string_lossy()).unwrap();
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(dir.path().join("skill_sign.key"))

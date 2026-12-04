@@ -2,7 +2,7 @@
 //!
 //! Provides `/api/usage/summary`, `/api/usage/trends`, `/api/usage/logs`,
 //! `/api/usage/pricing`（分层价目表）以及价目表管理端点
-//! （`update` / `custom` / `custom/remove` / `import`， 在线更新）。
+//! （`update` / `custom` / `custom/remove` / `import`，在线更新）。
 
 use crate::api_handlers::AppState;
 use crate::pricing_sync;
@@ -160,7 +160,7 @@ pub async fn handle_api_usage_logs(
     }
 }
 
-/// RequestLog → JSON（列表行与详情面板共用同一形状， 扩展字段全量带出）。
+/// RequestLog → JSON（列表行与详情面板共用同一形状，扩展字段全量带出）。
 fn request_log_json(l: &nemesis_data::RequestLog) -> serde_json::Value {
     serde_json::json!({
         "id": l.id,
@@ -237,7 +237,7 @@ fn pricing_entry_json(p: &nemesis_data::ModelPricing, source: &str) -> serde_jso
     })
 }
 
-/// Effective merged pricing view（查表优先级 自定义 > 下载 > 内置 的列表投
+/// Effective merged pricing view（查表优先级自定义 > 下载 > 内置的列表投
 /// 影）：先铺内置层垫底、再下载层、最后自定义层——`overlay` 后到者覆盖同
 /// `model_id` 条目 = 高优先层胜出，每条带 `source`。
 fn layered_entries(store: Option<&nemesis_data::PricingStore>) -> Vec<serde_json::Value> {

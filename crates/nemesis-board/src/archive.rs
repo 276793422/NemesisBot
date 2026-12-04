@@ -1,6 +1,6 @@
 //! 项目档案目录（看板项目档案 goal）。
 //!
-//! 每个项目可绑定一个**档案目录**（既是工作集也是档案， 起 git 化）。
+//! 每个项目可绑定一个**档案目录**（既是工作集也是档案，起 git 化）。
 //! 本模块是目录的单一裁决点：
 //! - [`sanitize_project_name`] / [`default_directory`]：项目名 → 文件名安全
 //!   化 + 自动分配（纯函数，单测钉死）；
@@ -115,7 +115,7 @@ pub fn default_directory(
 /// - `requested = None`：[`default_directory`] 自动分配。
 ///
 /// 两条路都**创建时 mkdir**（存在性不要求；已存在同名目录直接使用——
-/// 用户选已有目录作初始基线是 的合法形态）。返回 canonical 显示路径。
+/// 用户选已有目录作初始基线是的合法形态）。返回 canonical 显示路径。
 pub fn resolve_project_directory(
     requested: Option<&str>,
     workspace: &Path,
@@ -197,7 +197,7 @@ pub struct ProjectManifest {
 }
 
 /// `.gitignore` 内容：投影文件不进版本库；跟踪树 = 工作集 + artifacts/
-/// （依赖任务产物流转通道）+ docs/ 交付文档。 落盘、 git 化时生效。
+/// （依赖任务产物流转通道）+ docs/ 交付文档。落盘、git 化时生效。
 ///
 /// **自排除**（`.gitignore` 行）：ingest 合并前的 pre-merge 落定（commit_worktree
 /// 的 `add_all`）尊重 ignore 规则——不排除自身则.gitignore 会被第一次 pre-merge
@@ -307,7 +307,8 @@ pub fn ensure_scaffold(
 /// calc_proj 事故放大器）。
 ///
 /// - 目录已有 `.git`（用户自带仓库）= 尊重现状，no-op（false）；
-/// - 目录在 `forbidden` 根（主 workspace / home）内部 = 跳过 + WARN
+/// - 目录与 `forbidden` 根（主 workspace / home）**双向嵌套**（目录在根
+///   内部，或目录是根的祖先，BUG-20261203-014）= 跳过 + WARN
 ///   （嵌套仓库污染 checkpoint 影子库语义；自动分配目录
 ///   `<workspace>/board-projects/` 天然在 workspace 内，属预期回落，
 ///   交付捕获诚实缺席）；
@@ -324,9 +325,15 @@ pub fn ensure_git_baseline(root: &Path, forbidden: &[PathBuf]) -> Result<bool, S
     let canonical_root = nemesis_path::canonicalize_for_compare(root);
     for f in forbidden {
         let cf = nemesis_path::canonicalize_for_compare(f);
-        if canonical_root == cf || canonical_root.starts_with(&cf) {
+        // 双向包含（BUG-20261203-014）：项目目录在 forbidden 根**内部**
+        // 或是 forbidden 根的**祖先**都跳过——后者 git init 会落在祖先
+        // 目录上、add_all 把整个子树（含 forbidden 根）全量暂存进基线。
+        if canonical_root == cf
+            || canonical_root.starts_with(&cf)
+            || cf.starts_with(&canonical_root)
+        {
             tracing::warn!(
-                "[BoardArchive] 项目目录 {} 在 {} 内部——跳过 git 基线初始化\
+                "[BoardArchive] 项目目录 {} 与 {} 嵌套——跳过 git 基线初始化\
                  （嵌套仓库污染 checkpoint 影子库语义；交付捕获将缺席）",
                 root.display(),
                 f.display()

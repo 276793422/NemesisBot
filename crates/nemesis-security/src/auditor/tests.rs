@@ -3373,7 +3373,7 @@ fn session_allow_all_cluster_ask_matches_by_session_key() {
 
 #[test]
 fn session_allow_all_beats_auto_config_in_audit_attribution() {
-    // 优先级钉死：session 块先于 免打扰——两者都开时审计归因必须是
+    // 优先级钉死：session 块先于免打扰——两者都开时审计归因必须是
     // session_allow_all（更具体的意图先落标记）。
     let dir = tempfile::tempdir().unwrap();
     let auditor = SecurityAuditor::new(AuditorConfig {

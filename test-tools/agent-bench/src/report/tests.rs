@@ -304,7 +304,7 @@ fn tool_defs_defaults_to_null_in_json() {
 }
 
 // 量测块进 JSON 与 Markdown；基线带 tool_defs 且字节变化 → note（不判门——
-// 字节变化是 L10-建设 的预期产物，方向由该项自身验收承载）。
+// 字节变化是 L10-建设的预期产物，方向由该项自身验收承载）。
 #[test]
 fn tool_defs_snapshot_recorded_and_compared_as_note() {
     let dir = tempfile::TempDir::new().unwrap();

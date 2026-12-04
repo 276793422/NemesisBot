@@ -825,7 +825,7 @@ async fn test_async_store_get_nonexistent() {
 // coverage batch: I/O failure arms that the existing suite
 // never drives — cache_dir creation warn, read_dir failure,
 // per-file read failure, tmp-write / rename / delete failures
-// (sync + async).（GoTaskResultStore 相关用例随 死代码删除）
+// (sync + async).（GoTaskResultStore 相关用例随死代码删除）
 // ============================================================
 
 #[test]
@@ -1179,7 +1179,7 @@ fn test_sweep_no_persistence_noop() {
     assert!(store.get("sweep-mem").is_some(), "fresh memory entry kept");
 }
 
-/// Bug D 回归（真机 发现）：set_running 占位条目不随盘复活。
+/// Bug D 回归（真机发现）：set_running 占位条目不随盘复活。
 /// 占位代表的在途工作随进程死亡而消失（B 端 peer_chat 任务不进
 /// ClusterTaskList，重启后无人重跑）；占位若被 load_from_disk 回载，
 /// query_task_result 永远回答 "running"，A 端恢复轮询被吊到 24h 安全网。

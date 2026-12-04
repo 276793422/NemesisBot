@@ -217,11 +217,11 @@ pub mod priority {
     }
 }
 
-/// 派发记录状态（表 `issue_dispatch.state`； 超时/取消策略在此基础上扩展）。
+/// 派发记录状态（表 `issue_dispatch.state`；超时/取消策略在此基础上扩展）。
 pub mod dispatch_state {
     /// 已派发，等 worker 回报（peer_chat_callback）。
     pub const DISPATCHED: &str = "dispatched";
-    /// worker 已出队开跑（goal / 重平衡信号：queued vs executing 的
+    /// worker 已出队开跑（goal 重平衡信号：queued vs executing 的
     /// 分界——重平衡只挪 queued 单，running 单不可迁移）。由 worker 出队时
     /// 经 nb_bus `task.started` 上报（信封 ns="task"）。
     pub const RUNNING: &str = "running";
@@ -234,7 +234,7 @@ pub mod dispatch_state {
     pub const CANCELLED: &str = "cancelled";
 }
 
-/// 派发记录（表 `issue_dispatch`； 派发链路：issue ↔ peer_chat task 绑定）。
+/// 派发记录（表 `issue_dispatch`；派发链路：issue ↔ peer_chat task 绑定）。
 /// task_id 是 peer_chat_callback 的写回路由键。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DispatchRecord {
@@ -325,7 +325,7 @@ pub struct Issue {
     /// 匹配无继承；None/空 = 不限职能）。
     #[serde(default)]
     pub required_profession: Option<String>,
-    /// 环境能力硬条件（16）：派发需求节点能力词（与
+    /// 环境能力硬条件：派发需求节点能力词（与
     /// 节点宣告的 capabilities 同词表；匹配是全量硬闸、不参与松弛，见
     /// matcher 硬条件 5）；空 = 无能力需求。
     #[serde(default)]
@@ -343,7 +343,7 @@ pub struct Issue {
     /// 只读字段（无 patch 面）：由 AC 内容决定，不是人工意志位。
     #[serde(default)]
     pub requires_evidence: bool,
-    /// 取消单「永久收起」标记（/ 清理出口）：任何前端表面都不再出现，
+    /// 取消单「永久收起」标记（清理出口）：任何前端表面都不再出现，
     /// 即使「显示已取消」开关打开。board.db 仍保留行（审计链完整）。
     #[serde(default)]
     pub hidden: bool,
@@ -452,7 +452,7 @@ pub struct RollbackPrecedent {
     pub rollback_reason: String,
 }
 
-/// 订阅者（表 `issue_subscriber`；通知投递 接通道）。
+/// 订阅者（表 `issue_subscriber`；通知投递接通道）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Subscriber {
     pub issue_id: i64,
@@ -500,7 +500,7 @@ impl ProjectStatus {
         match self {
             ProjectStatus::Active => "in_progress/archived",
             ProjectStatus::InProgress => "completed/archived",
-            // completed → in_progress 为 项目级验收 FAIL 自动回退预留。
+            // completed → in_progress 为项目级验收 FAIL 自动回退预留。
             ProjectStatus::Completed => "archived/in_progress",
             ProjectStatus::Archived => "active（重开）",
         }
@@ -528,7 +528,7 @@ pub struct Project {
     pub lead: Option<crate::assignment::Actor>,
     #[serde(default)]
     pub icon: String,
-    /// 项目级验收标准（v10 列；空 = 无）。 收口验收聚合父单 AC 时本字段
+    /// 项目级验收标准（v10 列；空 = 无）。收口验收聚合父单 AC 时本字段
     /// 排首位——project.create/patch 写入，完成判定真实消费（此前只存父单，
     /// 项目级标准无处安放）。
     #[serde(default)]
@@ -736,7 +736,7 @@ pub struct NewTouchpoint {
     pub payload: String,
 }
 
-/// 附件元数据（表 `attachment`； 只记录元数据，文件上传）。
+/// 附件元数据（表 `attachment`；只记录元数据，文件上传）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Attachment {
     pub id: i64,
@@ -828,7 +828,7 @@ pub struct NewIssue {
     pub required_tags: Vec<String>,
     /// 集群专业职能框架：派发需求职能 slug（None/空 = 不限）。
     pub required_profession: Option<String>,
-    /// 环境能力硬条件（16）：派发需求节点能力词
+    /// 环境能力硬条件：派发需求节点能力词
     /// （匹配硬闸、不参与松弛）；空 = 无能力需求。
     pub required_capabilities: Vec<String>,
     /// 派发需求运行时后端：`process`|`vm`，精确匹配 + fail-closed
@@ -897,7 +897,7 @@ pub struct IssueFilter {
     /// 排除已取消单。Default false = 全量；WSAPI issue.list 按
     /// `include_cancelled` 入参映射（默认排除，可开关显示）。
     pub exclude_cancelled: bool,
-    /// 排除 hidden 单（/ 清理出口——永久收起，没有放行口）。Default
+    /// 排除 hidden 单（清理出口——永久收起，没有放行口）。Default
     /// false = 全量（内部调用/详情可）；WSAPI issue.list 恒置 true。
     pub exclude_hidden: bool,
 }
@@ -924,7 +924,7 @@ pub struct ProjectPatch {
     pub description: Option<String>,
     pub status: Option<String>,
     pub icon: Option<String>,
-    /// 项目级验收标准（v10 列； 收口验收聚合输入首位）。None = 不改。
+    /// 项目级验收标准（v10 列；收口验收聚合输入首位）。None = 不改。
     pub acceptance_criteria: Option<String>,
 }
 
@@ -1057,7 +1057,7 @@ pub fn validate_autopilot_mode(mode: &str) -> Result<String, String> {
 // 讨论频道 + 任务资产（Swarm 本地保存；impl-plan）
 // ---------------------------------------------------------------------------
 
-/// 频道消息种类词表（`channel_message.mtype`）。 先立两态； 信封落地
+/// 频道消息种类词表（`channel_message.mtype`）。先立两态；信封落地
 /// 后按需扩展（如 delivery 回流卡）。
 pub mod channel_message_type {
     /// 普通发言。
@@ -1131,7 +1131,7 @@ pub struct NewChannelMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoardAsset {
     pub id: i64,
-    /// 全局唯一引用名（如 `a3f9…-report.md`； 信封里以 asset_ref 流转）。
+    /// 全局唯一引用名（如 `a3f9…-report.md`；信封里以 asset_ref 流转）。
     pub ref_name: String,
     pub origin_issue: Option<i64>,
     pub sha256: String,

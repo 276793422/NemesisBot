@@ -75,7 +75,7 @@ impl AgentLoop {
     /// 装配免打扰运行时态（Part 2，gateway 与 auditor /
     /// web security handler 同一 Arc）。消费方变迁（循环干预
     /// 阶梯）：`check_escalation` 的免打扰直批分支已删（终级卡 bypass，
-    /// 任何自动化开关压不掉）；auditor 侧的 审批直批块走
+    /// 任何自动化开关压不掉）；auditor 侧的审批直批块走
     /// nemesis-security 内部同 Arc，不经本槽。本槽保留=注入面不破坏
     /// （wiring 回环测试消费），当前无生产读取点。
     #[cfg(feature = "security")]
@@ -443,7 +443,7 @@ impl AgentLoop {
     // Bus-integrated main loop
     // -----------------------------------------------------------------------
 
-    /// 注入 事件广播发送端（`SharedResources.agent_event_tx`）。
+    /// 注入事件广播发送端（`SharedResources.agent_event_tx`）。
     /// 模式切换发布 `ModeChanged` 用；`None` = 发布静默跳过。
     pub fn set_agent_event_tx(
         &self,

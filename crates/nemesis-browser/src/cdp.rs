@@ -374,21 +374,45 @@ impl CdpConn {
         if let Some(sid) = session {
             frame["sessionId"] = Value::String(sid.to_string());
         }
-        {
+        // BUG-20261204-004：send 与等响应共用同一命令预算（外层 timeout 罩
+        // send+recv 全程）。旧形态超时只包 rx——sink.send（连同 sink.lock）
+        // 是第二个无界 await：TCP 背压（浏览器进程挂起 / 安全软件吞包把窗口
+        // 顶满）下 send 永久阻塞，后续并发 call 还会全部堵死在 sink.lock()
+        // 上，命令超时形同虚设。与 connect() 15s 有界注释自认的「不受界
+        // await 零容忍」威胁模型同源，send 漏界（Linux 实证：不读取的
+        // loopback 对端 + 64MB 帧让旧形态永久挂死）。send 失败仍即时移除
+        // pending id；超时后迟到响应因 id 已移除被 reader 丢弃（id 单调
+        // 自增不复用，无误路由）。
+        let attempt = async {
             let mut sink = self.sink.lock().await;
-            if let Err(e) = sink
+            let sent = sink
                 .send(tokio_tungstenite::tungstenite::Message::text(
                     frame.to_string(),
                 ))
-                .await
-            {
-                self.pending.lock().remove(&id);
-                return Err(format!("cdp send {method}: {e}"));
+                .await;
+            match sent {
+                Err(e) => (true, Err(format!("cdp send {method}: {e}"))),
+                Ok(()) => {
+                    // 先释放锁再等响应——否则整个命令等待期串行化所有并发
+                    // call（旧形态隐含此行为，修复顺带解除）。
+                    drop(sink);
+                    match rx.await {
+                        Ok(res) => (false, res),
+                        Err(_recv_dropped) => {
+                            (false, Err(format!("cdp {method}: connection dropped")))
+                        }
+                    }
+                }
             }
-        }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_recv_dropped)) => Err(format!("cdp {method}: connection dropped")),
+        };
+        match tokio::time::timeout(timeout, attempt).await {
+            Ok((send_failed, res)) => {
+                if send_failed {
+                    // send 失败：响应永远不会来，移除 pending id 防泄漏。
+                    self.pending.lock().remove(&id);
+                }
+                res
+            }
             Err(_elapsed) => {
                 self.pending.lock().remove(&id);
                 Err(format!("cdp {method}: timeout ({}s)", timeout.as_secs()))

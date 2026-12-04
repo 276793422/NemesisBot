@@ -7,7 +7,7 @@
 //!
 //! 输出 schema 见 `swarm-impl-plan`：
 //! `{verdict: PASS|FAIL|UNSURE, reasons: [...], gap: "...", experience}`；
-//! 全自动流转 追加取证槽位 `need_evidence`/`evidence_request`。
+//! 全自动流转追加取证槽位 `need_evidence`/`evidence_request`。
 //! 解析失败 → 调用方按 UNSURE 诚实处置。`experience` 槽位是.5 集体
 //! 记忆的蒸馏写闸（落库在装配层 `nemesisbot/src/board_review.rs`）。
 
@@ -487,7 +487,7 @@ pub fn build_retry_prompt(prev_output: &str, error: &ReviewParseError) -> String
 
 /// 带清单语境的回灌重试提示词：在 [`build_retry_prompt`] 的错误回灌基础
 /// 上，把上一轮缺口清单一并带上——机械闸/校验的错误消息只报编号（如
-/// 「缺少对编号 的处置」），不带条目原文；整 prompt 被重试文本替换后
+/// 「缺少对编号的处置」），不带条目原文；整 prompt 被重试文本替换后
 /// 清单注入段已不在场，没有清单模型无法对着内容自纠。prior 为空时输出
 /// 与 [`build_retry_prompt`] 字节一致（首评/无清单史行为不变）。
 pub fn build_gap_closure_retry_prompt(
@@ -541,7 +541,7 @@ pub fn strip_directive_lines(acceptance_criteria: &str) -> String {
 /// pub：重规划证据材料共用（nemesisbot `board_replan.rs` 提示词组装，
 /// ）；pub(crate)：planner 回灌提示词共用（planner.rs:363 曾
 /// 裸字节切片 `&s[..4000]`，中文第 4000 字节落在多字节字符中间直接
-/// panic——tokio 任务无声死亡、规划链断、看板零留痕， 真机实证）。
+/// panic——tokio 任务无声死亡、规划链断、看板零留痕，真机实证）。
 pub fn truncate_bytes(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();

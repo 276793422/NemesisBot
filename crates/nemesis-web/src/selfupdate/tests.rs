@@ -150,7 +150,7 @@ fn release_body_commit_extraction() {
 
 // 发布列表同源解析（check / apply 单一权威源）
 
-/// 复评整改 回归锁：首条 release 无主包资产、更旧的第二条有 →
+/// 复评整改回归锁：首条 release 无主包资产、更旧的第二条有 →
 /// resolve 落在第二条，meta（tag/body commit/下载 URL）同源——check 展示
 /// 与 apply 实际下载从此指向同一对象。
 #[test]
@@ -491,7 +491,7 @@ fn rollback_update_exe_side_real_rollback_not_noop() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
-/// plugins 回滚全舞步（清单驱动， 修复后语义）：backup 归位（同名让位先
+/// plugins 回滚全舞步（清单驱动，修复后语义）：backup 归位（同名让位先
 /// 删）→ 清单 new_install 条目清理（用户自装件不受伤——不在清单 = 不动）→
 /// staging 双目录收尾；二次调用幂等 = noop 前缀。
 #[test]
@@ -619,7 +619,7 @@ fn rollback_w0_prime_staged_without_backup_keeps_original() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
-/// 回归锁（外评 部分失败重试窗口反演）：首轮回滚在 z.dll 上
+/// 回归锁（外评部分失败重试窗口反演）：首轮回滚在 z.dll 上
 /// 失败（运行中映射），a.dll 已归位；重试轮 a.dll 的 backup 已不在——清单
 /// Replaced 条目 backup 缺席 = 已归位，跳过。修复前差集推断会把已归位的
 /// a.dll 当 new-only 删掉。
@@ -1622,7 +1622,7 @@ mod gated {
         );
     }
 
-    /// journal 旧文件兼容： 之前的 journal JSON（无 target_manifest 键）
+    /// journal 旧文件兼容：之前的 journal JSON（无 target_manifest 键）
     /// 必须能反序列化（serde default 空 = 无清单，收口不写 applied 副本）。
     #[test]
     fn journal_without_target_manifest_field_loads() {

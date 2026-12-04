@@ -5,7 +5,7 @@
 use super::*;
 
 /// 父单收口汇总验收：输入=父单目标/验收标准 + 全部子单状态与最新交付摘要
-/// （阶段 LLM 汇总单判； 锚点检查器建成后自动升级双检）。三态：
+/// （阶段 LLM 汇总单判；锚点检查器建成后自动升级双检）。三态：
 /// PASS → done（auto_close_parent 本身即收货授权，评论注明）；FAIL/UNSURE
 /// → 先试自动返工承接（差距/证据缺口可派发时，见 try_parent_remediation）
 /// ——承接被拒（预算用满/配置关/双空无差距）才转人工保持 in_review。
@@ -237,7 +237,7 @@ pub(super) async fn review_parent_issue(
             warn!("[BoardReview] 父单 {parent_id} 锚点告警评论落库失败：{e}");
         }
     }
-    // 双根核验（子单同款， 锚点全败根修）：子单产物经档案管线合并在
+    // 双根核验（子单同款，锚点全败根修）：子单产物经档案管线合并在
     // 项目目录，父单锚点同样要能核到它们。
     let parent_fallback = parent
         .project_id
@@ -436,7 +436,7 @@ pub(super) async fn review_parent_issue(
                         &last_err,
                     );
                 }
-                // U-A：评审自身失败也是停车路径（父单无 重评链——文本
+                // U-A：评审自身失败也是停车路径（父单无重评链——文本
                 // 单轮），落停车档案 + 评论注记，resume=review.retrigger。
                 let handoff_note = park_with_handoff(
                     deps,
@@ -478,7 +478,7 @@ pub(super) async fn review_parent_issue(
     }
     match output.verdict {
         nemesis_board::ReviewVerdict::Pass => {
-            // EST-03（横扫加固； 补父单收口 PASS
+            // EST-03（横扫加固；补父单收口 PASS
             // 臂）：收口评审 LLM 是长跑——发起时 estop 未生效不代表结束时
             // 仍未生效。落 done + on_issue_settled 级联（祖先链 sync/依赖
             // 补派/项目收口触发）前补检查点：挂起即停车入队（release 复评
@@ -969,11 +969,11 @@ pub(super) async fn review_project_completion(
     }
 
     // ---- 组装汇总输入：每顶层父单段 = 自身最新交付（若有）+ 子单交付
-    // 摘要（截断防 prompt 爆炸）。 根修：旧实现只取父单**自身**
+    // 摘要（截断防 prompt 爆炸）。根修：旧实现只取父单**自身**
     // 最新 Delivery——实际数据流中 worker 交付评论落在叶子子单上（对比
     // review_parent_issue：它遍历的就是子单），父单自身常无 Delivery，
     // 聚合到空集 → 项目级锚点对「（无结构化交付汇报）」实核必然全 FAIL
-    // （双端真机 实证：三条 re: 锚点全败，子单真实交付从未进入实核
+    // （双端真机实证：三条 re: 锚点全败，子单真实交付从未进入实核
     // 文本）。聚合深度对齐 review_parent_issue（单层子单——planner 拆解
     // 纪律即单层），不引入新的嵌套深度语义。
     //
@@ -1039,7 +1039,7 @@ pub(super) async fn review_project_completion(
                 .map(|cm| nemesis_utils::truncate(cm.content.trim(), 1500))
                 .unwrap_or_else(|| "（无结构化交付汇报）".to_string());
             // F-：附子单独立验收结论（最新 auto_decide）——此前评审员
-            // 只看到「状态=done」会误读为「worker 自评」， 实证 UNSURE
+            // 只看到「状态=done」会误读为「worker 自评」，实证 UNSURE
             // 理由即含「子单仅有自评 done、无独立验收结论」（事实错误：
             // 每张子单都有 agent 评审 auto_accept 决策入账）。只带决策词
             // 不带理由全文（防 prompt 爆炸）。
@@ -1098,11 +1098,11 @@ pub(super) async fn review_project_completion(
             rejected_anchors.len()
         );
     }
-    // 双根核验（子单/父单同款， 锚点全败根修）：项目收口锚点核的也是
+    // 双根核验（子单/父单同款，锚点全败根修）：项目收口锚点核的也是
     // 全项目产物（子单变更集都在项目目录）。
     let project_fallback = project_archive_root(project.directory.as_deref()).ok();
     // 三态分流（项目收口同款）：根全不可达 = 基础设施故障，转人工——
-    // 缺口评论落全部顶层父单（项目无 comment 载体， 惯例同款）。
+    // 缺口评论落全部顶层父单（项目无 comment 载体，惯例同款）。
     if let Err(root_err) = nemesis_board::validate_anchor_roots(
         &anchors,
         resolve_anchor_root(deps),
@@ -1679,7 +1679,7 @@ pub(super) fn estop_fuse_engaged(deps: &BoardReviewDeps, issue_id: i64, kind: Pa
     true
 }
 
-/// 停车场 sweep 触发闸（estop × 节流；集群完备性加固 从
+/// 停车场 sweep 触发闸（estop × 节流；集群完备性加固从
 /// gateway 内联闭包抽取，可测）：急停挂起 → false 且**不消耗节流窗口**
 /// —— 急停期间的 announce 刷新不吃掉释放后的首次重试机会。非急停时按
 /// `min_interval` 节流（抗 announce 风暴），放行即盖章。gateway 装配的
@@ -1821,7 +1821,7 @@ pub(super) fn project_review_already_concluded(
 /// 卡「验收中」，真机实证：父单收口验收 spawn 15s 后 master 被杀，重启后
 /// 永卡 in_review）；② estop 在评审**入口检查点之后**打断（LLM 中途
 /// 被杀）——此路不走 `estop_fuse_engaged` 停车登记，release 后 resume
-/// watcher 的停车场队列是空的，单据同样永卡（真机实证： 收口评审
+/// watcher 的停车场队列是空的，单据同样永卡（真机实证：收口评审
 /// LLM 中被打断，release 后 10s 零复活）。与 estop resume watcher（冻结
 /// 恢复）互补，这里管「评审死了没结论」的按态恢复：
 ///

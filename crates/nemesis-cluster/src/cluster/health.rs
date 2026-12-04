@@ -217,7 +217,7 @@ impl Cluster {
     /// confirms the peer is alive — independent of the UDP discovery loop.
     ///
     /// Offline→Online 翻转同样触发 `on_node_discovered`（复活也是节点发现，
-    /// 与 探针复活同语义，见 `fire_recovered_callback`）；已 Online 的
+    /// 与探针复活同语义，见 `fire_recovered_callback`）；已 Online 的
     /// 重复确认不触发（幂等）。
     pub fn mark_peer_healthy(&self, node_id: &str) {
         let was_offline = self
@@ -311,11 +311,11 @@ pub(super) fn probe_drift_gate() -> &'static crate::discovery::AnnounceWarnGate 
 /// 节点成功率失真。空 peer_id / 本节点自身任务不入账（路由只关心「派给
 /// 谁」）。入口三处共用：① 回调漏斗 [`Cluster::record_route_outcome`]；
 /// ② 构造期路由钩子（恢复轮询 sweep 三分支 + 默认回调 handler 兜底臂 +
-/// 清理 tick 的 安全网判死，经 `TaskManager::fire_route_record`
+/// 清理 tick 的安全网判死，经 `TaskManager::fire_route_record`
 /// 触达）；③ 两臂全部捕获同一 stats/去重集。
 /// 路由去重集容量上限（内存护栏）。条目只在「settle 后短时间内可能收到
-/// 重放」的窗口内有意义（送达重试/ 恢复轮询都在分钟级），而任务本体
-/// 2h 后即被 清理——集内旧条目是纯死重量。超限**按序逐出最老一条**
+/// 重放」的窗口内有意义（送达重试/恢复轮询都在分钟级），而任务本体
+/// 2h 后即被清理——集内旧条目是纯死重量。超限**按序逐出最老一条**
 /// （RouteRecordedSet::insert_evicting_oldest，seen+order 双账同步；
 /// 旧「整体清空重新计数」形态会把去重位提前丢光，窗口内重放双计风险
 /// 随清空放大——逐条逐出只影响最老的死重量条目）。10 万条 ≈ 15MB 上界，

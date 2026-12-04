@@ -1007,7 +1007,7 @@ fn oracle_empty_alias_message_preserved() {
     assert!(!err.message.is_empty(), "空引用应带根因串");
 }
 
-/// 闸面探测六形态：顶层 string 槽 / 对象叶（键.叶键 路径）/ 未声明槽里的
+/// 闸面探测六形态：顶层 string 槽 / 对象叶（键.叶键路径）/ 未声明槽里的
 /// vault: 忽略（闸位精确性——不扩大到字面量明文管辖面）/ 非 JSON → 空 /
 /// 槽缺席 → 空 / 空 alias 保留（空引用也是引用）。
 #[test]

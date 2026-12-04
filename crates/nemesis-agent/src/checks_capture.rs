@@ -124,7 +124,7 @@ pub(crate) fn classify_by_tool(tool: &str, result: &str) -> bool {
 /// 结果分类（拒绝/执行单点判定）：`Some(ok)` = 工具真实执行过（ok 按工具
 /// 类选精确判别器）；`None` = 被闸拒绝未执行（不入账）。
 ///
-/// 拒绝文案族（tool_dispatch.rs 各闸的稳定形态， 逐点核对）：
+/// 拒绝文案族（tool_dispatch.rs 各闸的稳定形态，逐点核对）：
 /// `⛔` 前缀族（ESTOP / RATE LIMIT 拒绝）、`Plan mode:` 写闸、
 /// `Error: Tool '<名>'...`（hidden / connector / allow / min-tier / tier
 /// 白名单诸闸同前缀——工具执行结果不会长这样，工具失败是

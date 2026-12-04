@@ -1,6 +1,7 @@
 //! lockfile 测试：roundtrip + 三路维护 + 漂移检测。
 
 use super::*;
+use crate::test_util::test_tempdir;
 
 fn write_skill_dir(root: &Path, slug: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
     let dir = root.join("skills").join(slug);
@@ -16,7 +17,7 @@ fn write_skill_dir(root: &Path, slug: &str, files: &[(&str, &str)]) -> std::path
 
 #[test]
 fn test_load_missing_file_returns_empty() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let lock = SkillsLockfile::load(tmp.path());
     assert!(lock.skills.is_empty());
     assert_eq!(lock.version, 1);
@@ -24,7 +25,7 @@ fn test_load_missing_file_returns_empty() {
 
 #[test]
 fn test_corrupt_file_warns_and_continues() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     std::fs::write(SkillsLockfile::path_for(tmp.path()), "{ not json").unwrap();
     let lock = SkillsLockfile::load(tmp.path());
     assert!(lock.skills.is_empty());
@@ -34,7 +35,7 @@ fn test_corrupt_file_warns_and_continues() {
 /// 不备份就丢排查证据）。
 #[test]
 fn test_corrupt_file_backed_up_before_fallback() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let path = SkillsLockfile::path_for(tmp.path());
     std::fs::write(&path, "{ not json").unwrap();
 
@@ -52,7 +53,7 @@ fn test_corrupt_file_backed_up_before_fallback() {
 
 #[test]
 fn test_intact_file_not_backed_up() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let mut lock = SkillsLockfile::new();
     lock.record(LockedSkill {
         slug: "ok".to_string(),
@@ -76,7 +77,7 @@ fn test_intact_file_not_backed_up() {
 
 #[test]
 fn test_record_save_load_roundtrip() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let mut lock = SkillsLockfile::new();
     let mut files = BTreeMap::new();
     files.insert("SKILL.md".to_string(), "abc".to_string());
@@ -126,7 +127,7 @@ fn test_remove_and_update() {
 
 #[test]
 fn test_compute_dir_hashes_metadata_entries_narrowed() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let dir = write_skill_dir(
         tmp.path(),
         "demo",
@@ -153,7 +154,7 @@ fn test_compute_dir_hashes_metadata_entries_narrowed() {
 /// / `.skill-origin.json` 名单内照常豁免——安装后落盘的记账文件不是漂移）。
 #[test]
 fn test_verify_drift_catches_dot_payload_but_not_origin_metadata() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     write_skill_dir(tmp.path(), "demo", &[("SKILL.md", "v1")]);
     let mut lock = SkillsLockfile::new();
     let hashes = SkillsLockfile::compute_dir_hashes(&tmp.path().join("skills/demo")).unwrap();
@@ -176,7 +177,7 @@ fn test_verify_drift_catches_dot_payload_but_not_origin_metadata() {
 
 #[test]
 fn test_verify_drift_clean() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     write_skill_dir(tmp.path(), "demo", &[("SKILL.md", "v1")]);
     let mut lock = SkillsLockfile::new();
     let hashes = SkillsLockfile::compute_dir_hashes(&tmp.path().join("skills/demo")).unwrap();
@@ -194,7 +195,7 @@ fn test_verify_drift_clean() {
 
 #[test]
 fn test_verify_drift_detects_modification_and_missing() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     write_skill_dir(tmp.path(), "demo", &[("SKILL.md", "v1"), ("a.txt", "aaa")]);
     let mut lock = SkillsLockfile::new();
     let hashes = SkillsLockfile::compute_dir_hashes(&tmp.path().join("skills/demo")).unwrap();
@@ -221,7 +222,7 @@ fn test_verify_drift_detects_modification_and_missing() {
 
 #[test]
 fn test_verify_drift_detects_new_file() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     write_skill_dir(tmp.path(), "demo", &[("SKILL.md", "v1")]);
     let mut lock = SkillsLockfile::new();
     let hashes = SkillsLockfile::compute_dir_hashes(&tmp.path().join("skills/demo")).unwrap();
@@ -242,7 +243,7 @@ fn test_verify_drift_detects_new_file() {
 
 #[test]
 fn test_verify_drift_unknown_skill_and_missing_dir() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let lock = SkillsLockfile::new();
     let report = lock.verify_drift(tmp.path(), "ghost");
     assert!(!report.clean);
@@ -267,7 +268,7 @@ fn test_verify_drift_unknown_skill_and_missing_dir() {
 #[test]
 fn test_binary_file_hash_stable() {
     // 非 UTF-8 文件按字节哈希不炸。
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let dir = tmp.path().join("skills/bin");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("logo.bin"), [0u8, 159, 146, 150]).unwrap();
@@ -281,7 +282,7 @@ fn test_binary_file_hash_stable() {
 // 挂死而非失败；同 gc_tests::dir_size_skips_link_entries 形态）。
 #[test]
 fn test_compute_dir_hashes_skips_link_entries() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let dir = write_skill_dir(tmp.path(), "demo", &[("SKILL.md", "hello")]);
     let outside = tmp.path().join("outside");
     std::fs::create_dir_all(&outside).unwrap();
@@ -318,7 +319,7 @@ fn test_compute_dir_hashes_skips_outbound_link_file() {
     // Windows 文件 symlink 需要开发者模式，创建失败时诚实跳过断言
     //（与 anchor/tests.rs 的容忍形态一致）；junction 环测试已覆盖
     // Windows 主路径。
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let dir = write_skill_dir(tmp.path(), "demo", &[("SKILL.md", "hello")]);
     let outside = tmp.path().join("outside.txt");
     std::fs::write(&outside, "secret").unwrap();
@@ -347,7 +348,7 @@ fn test_compute_dir_hashes_skips_outbound_link_file() {
 /// 设施级覆盖，此锁钉调用形态（对齐 BUG-20261118-152 诚实边界）。
 #[test]
 fn test_save_atomic_no_tmp_residue_and_roundtrip() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let mut lock = SkillsLockfile::new();
     lock.record(LockedSkill {
         slug: "demo".to_string(),

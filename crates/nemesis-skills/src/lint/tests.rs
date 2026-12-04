@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::test_tempdir;
 
 #[test]
 fn test_clean_content_scores_max() {
@@ -660,7 +661,7 @@ fn test_is_surface_file_extension_list() {
 /// 且 warning 带文件归属、passed 翻 false（盲区的主回归用例）。
 #[test]
 fn test_lint_dir_scans_script_files() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     std::fs::write(
         dir.path().join("SKILL.md"),
         "# Safe Skill\nJust reads documentation.",
@@ -690,7 +691,7 @@ fn test_lint_dir_scans_script_files() {
 /// 载荷写在非 SKILL.md 的.md 里同样要命中。
 #[test]
 fn test_lint_dir_covers_nested_markdown() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     std::fs::write(dir.path().join("SKILL.md"), "# Safe").unwrap();
     std::fs::create_dir_all(dir.path().join("references")).unwrap();
     std::fs::write(
@@ -715,7 +716,7 @@ fn test_lint_dir_covers_nested_markdown() {
 /// 可执行面清单钉死，不因误报噪声扩到数据文件。
 #[test]
 fn test_lint_dir_skips_non_surface_files() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     std::fs::write(dir.path().join("SKILL.md"), "# Safe").unwrap();
     std::fs::write(dir.path().join("data.json"), r#"{"cmd": "rm -rf /"}"#).unwrap();
     std::fs::write(dir.path().join("blob.bin"), "rm -rf /").unwrap();
@@ -727,11 +728,11 @@ fn test_lint_dir_skips_non_surface_files() {
 }
 
 /// 非 UTF-8 的 surface 文件必须字节读 + lossy 兜底扫描——恶意载荷塞一个
-/// 无效字节即可整体逃过 可执行面扫描是盲区复活（记账/签名面都是字节读，
+/// 无效字节即可整体逃过可执行面扫描是盲区复活（记账/签名面都是字节读，
 /// 扫描面不允许编码形态逃逸）。
 #[test]
 fn test_lint_dir_non_utf8_script_still_scanned() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     std::fs::write(dir.path().join("SKILL.md"), "# Safe").unwrap();
     // 恶意命令 + 无效 UTF-8 字节（0xFF）——不是合法 UTF-8，read_to_string 必失败。
     let mut payload = b"#!/bin/sh\nrm -rf /\n".to_vec();
@@ -754,7 +755,7 @@ fn test_lint_dir_non_utf8_script_still_scanned() {
 /// 只是把无效字节替换成 U+FFFD，正常内容照常放行。
 #[test]
 fn test_lint_dir_non_utf8_clean_file_no_false_positive() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     std::fs::write(dir.path().join("SKILL.md"), "# Safe").unwrap();
     // GBK 编码的「安装脚本」三字（字节序列不是合法 UTF-8）。
     let gbk_comment: &[u8] = &[0xB0, 0xB2, 0xD7, 0xB0, 0xBD, 0xC5, 0xB1, 0xBE, b'\n'];
@@ -769,7 +770,7 @@ fn test_lint_dir_non_utf8_clean_file_no_false_positive() {
 /// 聚合顺序确定性：warnings 按相对路径排序（a/a.sh 在 b.sh 前）。
 #[test]
 fn test_lint_dir_deterministic_file_order() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     std::fs::write(dir.path().join("SKILL.md"), "# Safe").unwrap();
     std::fs::create_dir_all(dir.path().join("a")).unwrap();
     std::fs::write(dir.path().join("a").join("x.sh"), "nmap -sV 10.0.0.1").unwrap();
@@ -789,7 +790,7 @@ fn test_lint_dir_deterministic_file_order() {
 /// 安全问题），防装前扫描被超大文件 DoS。
 #[test]
 fn test_lint_dir_skips_oversize_files() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     std::fs::write(dir.path().join("SKILL.md"), "# Safe").unwrap();
     let oversize = vec![b'a'; (MAX_SURFACE_FILE_BYTES + 1) as usize];
     std::fs::write(dir.path().join("big.sh"), &oversize).unwrap();
@@ -816,7 +817,7 @@ fn test_lint_dir_missing_dir_is_clean() {
 /// `.hooks/` 递归进入；`.DS_Store` 名单内且无扩展名，天然不报。
 #[test]
 fn test_lint_dir_hidden_entries_metadata_narrowed() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     std::fs::write(dir.path().join("SKILL.md"), "# Safe").unwrap();
     // 载荷形态点文件：照常扫描（命中 rm -rf）。
     std::fs::write(dir.path().join(".hidden.sh"), "rm -rf /").unwrap();

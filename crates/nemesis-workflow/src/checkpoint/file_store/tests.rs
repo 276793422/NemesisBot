@@ -209,6 +209,37 @@ fn collect_relative_paths(root: &Path, dir: &Path, out: &mut Vec<String>) {
     }
 }
 
+// BUG-20261204-010 回归锁：纯点串 id（`..`/`.`/空）折叠为 `_`——`.` 在
+// 白名单内逐字通过，`..` 作目录组件即逃出 checkpoints 目录（带斜杠形态
+// 既有测试已钉，纯点串是漏网面）。
+#[test]
+fn sanitize_folds_pure_dot_components() {
+    assert_eq!(sanitize_path_component(".."), "_");
+    assert_eq!(sanitize_path_component("."), "_");
+    assert_eq!(sanitize_path_component(""), "_");
+    // 混合形态不折叠（作为文件名组件是安全的）。
+    assert_eq!(sanitize_path_component("a..b"), "a..b");
+    assert_eq!(sanitize_path_component("...x"), "...x");
+}
+
+#[tokio::test]
+async fn dot_dot_execution_id_stays_inside_checkpoints_dir() {
+    let (tmp, store) = make_store();
+    let cp = make_checkpoint("..", "c1", 0);
+    store.save(cp.clone()).await.unwrap();
+
+    // 逃逸形态（修复前落点 = store root 下的 c1.json）不得存在。
+    assert!(
+        !tmp.path().join("c1.json").exists(),
+        "`..` execution id escaped the checkpoints dir"
+    );
+    // 折叠落点在位且可回读（同 id load/save 一致——双方都过同一消毒）。
+    let folded = tmp.path().join("checkpoints").join("_").join("c1.json");
+    assert!(folded.exists());
+    let loaded = store.load("..", "c1").await.unwrap();
+    assert_eq!(loaded, cp);
+}
+
 // ---------------------------------------------------------------------------
 // coverage gap closure (quarantine paths: load() corrupt, latest() scan
 // corrupt, quarantine-rename-failure fallback)

@@ -148,24 +148,22 @@ pub(crate) fn last_relay_upstream(comments: &[nemesis_board::Comment]) -> Option
 /// / A↔B 乒乓）。
 pub(crate) const RELAY_REJECT_MARKER: &str = "relay: reject";
 
+/// 接力生命周期锚点谓词（dispatch / reject / confirmed 三 marker 任一），
+/// 作为 reject 消耗侧与闭合判定的单一真相源（BUG-20261203-012）。
+pub(crate) fn is_relay_anchor(c: &nemesis_board::Comment) -> bool {
+    c.content.contains(RELAY_DISPATCH_MARKER)
+        || c.content.contains(RELAY_REJECT_MARKER)
+        || c.content.contains(RELAY_CONFIRMED_MARKER)
+}
+
 /// reject 消耗侧判定（纯读，单测钉死；D8B/D9A）：最近一条接力生命周期
-/// 锚点（dispatch / reject / confirmed 三 marker 任一）是**换人接力**
-/// （handoff 形态 dispatch）且其后有 agent 落下的 `RELAY_DISPOSAL: reject`
-/// 处置 → `Some((上游 worker, 移交差距清单, 接力 worker id))`。其余形态
-/// → None（正常评审路径兜底）：
-/// - 锚点是自继续 dispatch / reject / confirmed → 该接力轮已消费或形态
-///   不适用（自继续轮 reject 自己不成立）；
-/// - 锚点后无 reject 处置（confirm/fix_then_confirm/无标记）→ 正常评审
-///   ——旧 worker 没按契约写标记也走这里，交付照常进验收。
+/// 锚点（[`is_relay_anchor`]）是**换人接力**（handoff 形态 dispatch）且其
+/// 后有 agent 落下的 `RELAY_DISPOSAL: reject` 处置 →
+/// `Some((上游 worker, 移交差距清单, 接力 worker id))`。其余形态 → None。
 pub(crate) fn relay_reject_retarget(
     comments: &[nemesis_board::Comment],
 ) -> Option<(String, String, String)> {
-    let is_anchor = |c: &nemesis_board::Comment| {
-        c.content.contains(RELAY_DISPATCH_MARKER)
-            || c.content.contains(RELAY_REJECT_MARKER)
-            || c.content.contains(RELAY_CONFIRMED_MARKER)
-    };
-    let idx = comments.iter().rposition(is_anchor)?;
+    let idx = comments.iter().rposition(is_relay_anchor)?;
     let anchor = &comments[idx];
     if !anchor.content.contains(RELAY_DISPATCH_MARKER)
         || !anchor.content.contains(RELAY_FORM_HANDOFF)
@@ -183,6 +181,16 @@ pub(crate) fn relay_reject_retarget(
         }
     }
     None
+}
+
+/// 接力闭合判定（BUG-20261203-012）：最新生命周期锚点（[`is_relay_anchor`]）
+/// 为 dispatch 时返回 true；confirmed / reject / 无锚点均返回 false。
+pub(crate) fn relay_closure_due(comments: &[nemesis_board::Comment]) -> bool {
+    comments
+        .iter()
+        .rev()
+        .find(|c| is_relay_anchor(c))
+        .is_some_and(|c| c.content.contains(RELAY_DISPATCH_MARKER))
 }
 
 /// reject 消耗侧执行（D9A）：按移交差距清单退回原 worker 定向整改。

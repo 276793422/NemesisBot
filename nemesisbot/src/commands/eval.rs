@@ -1261,9 +1261,13 @@ fn proxy_target_host(real_base: &str) -> String {
 /// Split an api_base into `(origin, base_path)`: `https://h:8080/v1` →
 /// (`https://h:8080`, `/v1`); no path → (`https://h`, ``). Origin = the
 /// verbatim pass-through target for the eval proxy; base_path = mirrored
-/// into the sandboxed agent's api_base (see `box_api_base`).
+/// into the sandboxed agent's api_base (see `box_api_base`). Query component
+/// (`?...`) is stripped first (BUG-20261204-006).
 #[cfg(target_os = "windows")]
 fn split_origin_path(base: &str) -> (String, String) {
+    // BUG-20261204-006：先剥 query 组件（?apikey= 凭据不得镜像进盒内 config
+    // 或随 origin 进代理转发 URL）；细节见 docs/BUG_FIX。
+    let base = base.split_once('?').map(|(b, _)| b).unwrap_or(base);
     let rest = base.split_once("://").map(|(_, r)| r).unwrap_or(base);
     match rest.split_once('/') {
         Some((authority, path)) => {

@@ -82,12 +82,12 @@ pub trait ClusterCallbacks: Send + Sync {
     /// 端点走 Minimal 预设——零发现层，裸 node_id 无解析路径（实测钉死：
     /// `bare_node_id_dial_fails_on_self_relay_minimal_base`），对端必须拿
     /// 到完整形态才能 bridge 解析 → `with_relay_url`。默认空 = 未使用
-    /// 自建中继（裸 `iroh:<hex>` 候选经 `iroh_id` 字段照常携带， 发现
+    /// 自建中继（裸 `iroh:<hex>` 候选经 `iroh_id` 字段照常携带，发现
     /// 层解析）。
     fn roaming_overlay_addresses(&self) -> Vec<String> {
         Vec::new()
     }
-    /// 自报构建号（git 短 hash； 运行时硬化批，announce 携带）。默认
+    /// 自报构建号（git 短 hash；运行时硬化批，announce 携带）。默认
     /// 空 = 未宣告。对端据此在注册表/Dashboard 展示构建偏斜。
     fn build_hash(&self) -> String {
         String::new()

@@ -8,7 +8,7 @@
 //! 本模块总开关 = `executor.vm.enabled`（**默认 false**——关闭态 VM 路径
 //! 零激活，铁律见 `桌面级VM实施计划`）。
 //! 硬件加速缺席 = 诚实 Unavailable；`executor.strict` 开启时拒绝执行而非
-//! 降级假跑（对齐 既有语义）。
+//! 降级假跑（对齐既有语义）。
 //!
 //! 子模块（按 v2 实施计划逐步落地）：
 //! - [`guest_arch`]：GuestArch / QemuAccel / QEMU 机型映射（aarch64 接口

@@ -1,4 +1,4 @@
-//! notify —— 报警条件 DSL 运行时求值（.3）。
+//! notify —— 报警条件 DSL 运行时求值。
 //!
 //! 语法与 [`nemesis_ziwei_profile::model::validate_notify_expr`]（入库校验）
 //! 同源：`字段 操作符 字面量`，操作符 `== != >= <= > <`，字面量 = 标识符

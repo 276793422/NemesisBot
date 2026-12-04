@@ -62,7 +62,7 @@ struct PendingEntry {
 type PendingMap = parking_lot::Mutex<HashMap<String, PendingEntry>>;
 
 /// 等待方守卫（RAII）：`request_credential` 入册后持有，任何退出路径
-/// Drop。Drop 做 的自愈摘卡——respond 落库失败可能在
+/// Drop。Drop 做的自愈摘卡——respond 落库失败可能在
 /// 等待方已死（estop 冻结下 future 被 abort / 超时宽限已放弃）后把卡
 /// 重插回 pending，Drop 持 pending 锁摘掉它并翻存活旗标（此后 respond
 /// 失败臂锁内读旗标=dead，不再重插）。**必须是 Drop guard 而非函数尾部

@@ -25,7 +25,7 @@ pub fn set_http_ssrf_guard(guard: Option<nemesis_security::ssrf::Guard>) {
     *HTTP_SSRF_GUARD_SLOT.write() = guard;
 }
 
-/// 重定向跨源判定（剥敏感头的开关， 提取为纯函数单测）：
+/// 重定向跨源判定（剥敏感头的开关，提取为纯函数单测）：
 /// host、端口、scheme 任一变化即跨源，对齐 reqwest
 /// `remove_sensitive_headers` 的判定形态（端口比
 /// `port_or_known_default()`、scheme 独立比较）。修复前只比

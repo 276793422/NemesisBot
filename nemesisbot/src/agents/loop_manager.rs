@@ -320,7 +320,7 @@ impl AgentLoopManager {
 
     /// agent loop 是否在跑（可观测面）。`#[allow(dead_code)]`：当前唯一
     /// 消费方是本 crate 测试（round-trip/remove 用例）；Dashboard agent
-    /// 管理页接入「loop 存活」徽标时转正（同 credential_alias 的 形态）。
+    /// 管理页接入「loop 存活」徽标时转正（同 credential_alias 的形态）。
     #[allow(dead_code)]
     pub fn is_running(&self, agent_id: &str) -> bool {
         self.state.lock().unwrap().contains_key(agent_id)

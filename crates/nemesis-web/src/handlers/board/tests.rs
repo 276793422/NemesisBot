@@ -1622,7 +1622,7 @@ async fn test_inbox_list_and_mark_read() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// issue.cancel 校验矩阵（无集群实例， 修订后的契约）：无派发
+/// issue.cancel 校验矩阵（无集群实例，修订后的契约）：无派发
 /// 直接终态（停车场单/依赖闸未放行单不需要集群）；有在途派发时集群缺失
 /// 在动账前拒（取消 = 下行 task_cancel，竞态守卫在集群校验之后才动账）。
 #[cfg(feature = "cluster")]
@@ -3320,7 +3320,7 @@ fn p3_ap(store: &BoardStore, name: &str, auto_plan: bool) -> nemesis_board::Auto
 #[cfg(feature = "cluster")]
 #[tokio::test]
 async fn test_fire_autopilot_auto_plan_false_unchanged() {
-    // auto_plan=false（存量默认）→ 行为与 之前一致：只建单，auto_plan=null。
+    // auto_plan=false（存量默认）→ 行为与之前一致：只建单，auto_plan=null。
     let dir = unique_dir("ap-auto-plan-false");
     let ctx = make_ctx_with_board(&dir);
     let store = ctx.state.board.as_ref().unwrap().store().clone();
@@ -3690,7 +3690,7 @@ async fn test_issue_plan_via_handler_one_shot_planning() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// 全自动流转： 项目收口触发面（eligible 矩阵 + notify 守卫）+ config
+// 全自动流转：项目收口触发面（eligible 矩阵 + notify 守卫）+ config
 // review/budget 新键回读
 
 /// eligible 夹具：项目 + 若干顶层父单（前 done_parents 个落 done）。
@@ -4454,7 +4454,7 @@ async fn periodic_sweep_notify_parks_with_notice_then_revives() {
         "整条链在等节点 → 父单 blocked 显形"
     );
 
-    // 重复 tick： 去重，不刷评论不动父单。
+    // 重复 tick：去重，不刷评论不动父单。
     let (cands, dispatched, failed) =
         super::sweep_parked_dispatches_notify(&store, &cluster, &actor, true);
     assert_eq!((cands, dispatched, failed), (1, 0, 0));
@@ -5425,7 +5425,7 @@ async fn fallback_sweep_revives_parked_issue() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// 拓扑硬闸（双端真机 根修）：远端目标 + file: 锚点 = 拒绝派发
+// 拓扑硬闸（双端真机根修）：远端目标 + file: 锚点 = 拒绝派发
 // （被测 fn 本体 cluster-gated → 测试同守卫，无 feature 编译期消失）。
 // B1.4 后可达性判定收编进 backend `supports_file_anchor`（本节点 id/名
 // 谓词，cluster_backend 测试覆盖）——本面只测「可达性入参 × 锚点形态」
@@ -5516,7 +5516,7 @@ fn remote_file_anchor_gate_ignores_unsafe_path_anchors() {
     );
 }
 
-// goal /+：board.project.progress 项目进度聚合
+// goal：board.project.progress 项目进度聚合
 // （环节计数/卡点环节/逐单环节数据——实机验收=goal §四 T-obs-2/3/4）。
 
 #[test]
@@ -5715,7 +5715,7 @@ fn test_project_progress_empty_and_stage_priority() {
     assert_eq!(out["stage"], "停车待恢复");
 }
 
-// goal /：派发准入控制（worker_max_inflight）纯函数判定。
+// goal：派发准入控制（worker_max_inflight）纯函数判定。
 // （自动链集成路径由 cluster-uat 双 worker 场景覆盖——本处钉判定语义。）
 
 #[test]
@@ -5740,7 +5740,7 @@ fn test_inflight_full_semantics() {
     assert!(!super::inflight_full(&load, "node-x", -1));
 }
 
-// goal /-E：标签授予台账（board_meta granted_tags）。
+// goal：标签授予台账（board_meta granted_tags）。
 
 #[test]
 fn test_grant_tags_to_node_store() {
@@ -5767,7 +5767,7 @@ fn test_grant_tags_to_node_store() {
     );
 }
 
-// goal / 回归：running 态派发的终结与在途判定（卡死类回归防线）。
+// goal 回归：running 态派发的终结与在途判定（卡死类回归防线）。
 
 #[test]
 fn test_running_dispatch_lifecycle() {
@@ -5804,7 +5804,7 @@ fn test_running_dispatch_lifecycle() {
     );
 }
 
-// × 身份归一化回归：auto 派发 target 必须在 闸之前
+// × 身份归一化回归：auto 派发 target 必须在闸之前
 // 归一化为节点 id——人工指派给 peer 名（"Alex"）时，负载表（键=账本
 // worker_id，归一化后全为节点 id）按名字查不到 = 闸失效 + 账本/上报身份
 // 分裂（task.started / delivery.files 校验永假）。
@@ -6012,7 +6012,7 @@ async fn mutex_deferred_single_dispatches_after_conflict_settles() {
 
 // 匹配失败明细（goal 复核补齐）：match_failure_detail
 // 纯函数直测（函数注释声称「单测直测」但首轮落地遗漏测试）+
-// project_resume 无匹配候选附 match_detail（goal /D 顺序依赖条款）。
+// project_resume 无匹配候选附 match_detail（goal 顺序依赖条款）。
 
 #[cfg(feature = "cluster")]
 fn cand(id: &str, role: &str, tags: &[&str]) -> nemesis_board::PeerCandidate {
@@ -6153,6 +6153,26 @@ fn match_detail_file_anchor_reports_topology_not_no_candidates() {
     assert!(d.contains("file: 类锚点"), "必须点名拓扑约束：{d}");
     assert!(d.contains("只能本节点执行"), "要写明只能本节点执行：{d}");
     assert_ne!(d, "无在线候选节点", "不得伪装成无在线节点：{d}");
+}
+
+/// FINDING B（BUG-20261123-021）三臂钉死：`list_children` 查询失败保守=
+/// 有子单（父单，跳过恢复派发——不重复派）；Ok(空)=叶子单（放行）；
+/// Ok(非空)=父单（跳过）。store 是具体类型无法注入故障，保守臂由纯
+/// 函数单测钉住。
+#[test]
+fn has_children_conservative_treats_query_failure_as_parent() {
+    assert!(
+        super::plan::has_children_conservative::<()>(Err("db locked".into())),
+        "查询失败必须保守=视为有子单（父单），不得落叶子恢复派发"
+    );
+    assert!(
+        !super::plan::has_children_conservative(Ok(Vec::<()>::new())),
+        "无子单=叶子单，恢复派发放行"
+    );
+    assert!(
+        super::plan::has_children_conservative(Ok(vec![(), ()])),
+        "有子单=父单，跳过恢复派发"
+    );
 }
 
 /// ×D 接线：project_resume 无匹配候选在 dry_run 预览行与执行失败行附
@@ -6604,7 +6624,7 @@ async fn test_dispatch_rejects_unknown_target_upfront() {
     let cluster = Arc::new(nemesis_cluster::cluster::Cluster::new(
         nemesis_cluster::types::ClusterConfig::default(),
     ));
-    // 注入空 client（起 rpc client 前置检查先于 归一化拒绝
+    // 注入空 client（起 rpc client 前置检查先于归一化拒绝
     // 裸 Cluster::new 会先撞「RPC client 未就绪」，走不到本测试要钉的
     // 「未知节点」臂；归一化拒绝发生在任何 send 之前，裸 client 足够）。
     cluster.set_rpc_client(Arc::new(nemesis_cluster::rpc::client::RpcClient::new()));
@@ -7785,7 +7805,7 @@ async fn agt_audit_list_offset_action_rollback_and_retry_merge() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// 附录一： 评审重触发（review.retrigger， 机制加固）---
+// 附录一：评审重触发（review.retrigger，机制加固）---
 
 #[cfg(feature = "cluster")]
 #[tokio::test]
@@ -8456,7 +8476,7 @@ async fn agt_issue_draft_ac_returns_draft_without_persisting() {
         })
         .unwrap();
 
-    // 草稿不落库（保存决定权在用户）。 契约更新：store 建单已
+    // 草稿不落库（保存决定权在用户）。契约更新：store 建单已
     // 自动生成 AC——「不落库」的正确断言 = 起草前后 AC 逐字节不变。
     let ac_before = store.get_issue(parent.id).unwrap().acceptance_criteria;
     assert!(ac_before.is_some(), "建单自动生成 AC 已在场（新契约基线）");
@@ -8830,7 +8850,7 @@ async fn agt_dispatch_gates_matrix() {
     .unwrap_err();
     assert!(err.contains("拒绝派发") && err.contains("file:"), "{err}");
 
-    // project_id 指向已删除项目（存量幽灵行——引用完整性闸 后
+    // project_id 指向已删除项目（存量幽灵行——引用完整性闸后
     // create 不再接受，直连 SQLite 删行复刻存量形态）：两个诚实降级点，
     // 命中哪个取决于 BASELINE_PUSHER OnceLock 的装配赢家（基线测试同进程
     // 并行）——基线装配先跑 = push_dispatch_baseline 的 get_project Err
@@ -10762,7 +10782,7 @@ fn confirm_plan_writes_downgrade_comments_and_keeps_valid_professions() {
 }
 
 // ===========================================================================
-// file: 锚点拓扑约束回归锁（// 根修）。谓词矩阵在
+// file: 锚点拓扑约束回归锁（根修）。谓词矩阵在
 // nemesis-board anchor/tests.rs；此处钉三个决策面的行为：重平衡不偷拓扑受
 // 限单 / 重派失败补偿评论 / 匹配器与兜底对 file: 锚点单返回空候选。
 // ===========================================================================
@@ -10851,7 +10871,7 @@ async fn w5_rebalance_skips_file_anchor_queued_but_moves_plain() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 重派失败补偿（/ 事故面的最小重演）：排队单被 cancel 后重派因
+/// 重派失败补偿（事故面的最小重演）：排队单被 cancel 后重派因
 /// 状态闸失败（issue 已 Blocked）→ moved=0 + ⛔ 系统评论诚实留痕 + issue
 /// 无活跃派发——「无声死透」必须变成「可见停车」。
 #[cfg(feature = "cluster")]
@@ -12009,7 +12029,7 @@ async fn test_issue_depends_on_projection() {
     let ctx = make_ctx_with_board(&dir);
     let store = ctx.state.board.as_ref().unwrap().store().clone();
 
-    // 两个单： 上游、 依赖 。
+    // 两个单：上游、 依赖 。
     let a = dispatch(&ctx, "issue.create", serde_json::json!({ "title": "上游" }))
         .await
         .unwrap()
@@ -12395,7 +12415,7 @@ async fn decision_visibility_projections_via_list_and_decision() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// board.resume（停车续做正门， 主会话污染根修） ---
+// board.resume（停车续做正门，主会话污染根修） ---
 
 #[test]
 fn test_board_resume_prompt_contract() {
@@ -12730,6 +12750,124 @@ fn autopilot_orphan_sweep_spares_user_collision_names_and_sweeps_real_orphans() 
             after.iter().any(|(jid, _)| jid == id),
             "{label} 不应被孤儿清理误删: {after:?}"
         );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// BUG-20261203-024 回归：启动同步死排程拒绝臂必须同步停用旧挂载 job——
+// 否则存量 job 按 stale 旧排程继续触发；修回合法 cron 后经 sync 自动恢复。
+#[test]
+fn autopilot_sync_dead_schedule_disarms_stale_mounted_job() {
+    let dir = unique_dir("ap-dead-sched-disarm");
+    let store = Arc::new(BoardStore::open(&dir.join("board.db"), "NB").expect("open store"));
+    let cron_path = dir.join("cron.json").to_string_lossy().to_string();
+    let cron = Arc::new(std::sync::Mutex::new(
+        nemesis_cron::service::CronService::new(&cron_path),
+    ));
+
+    // ① 合法 cron 建规则并挂载。
+    let ap = store
+        .create_autopilot(&nemesis_board::NewAutopilot {
+            mode: nemesis_board::models::AUTOPILOT_MODE_LIVE.to_string(),
+            name: "死排程停用规则".to_string(),
+            cron: "0 9 * * *".to_string(),
+            title: "周期任务 {date}".to_string(),
+            description: String::new(),
+            priority: priority::MEDIUM,
+            project_id: None,
+            target: String::new(),
+            enabled: true,
+            auto_plan: false,
+            acceptance_criteria: None,
+            session_key: None,
+        })
+        .unwrap();
+    sync_autopilot_jobs(&cron, &store).unwrap();
+    let job_id = store
+        .get_autopilot(ap.id)
+        .unwrap()
+        .cron_job_id
+        .expect("合法规则应已挂载");
+    {
+        let svc = cron.lock().unwrap();
+        let job = svc.get_job(&job_id).expect("挂载作业在场");
+        assert!(job.enabled, "挂载作业初始应启用");
+        assert!(job.state.next_run_at_ms.is_some(), "启用作业应有 next_run");
+    }
+
+    // ② store 层直改死排程（模拟手工改库/旧版本落库——WSAPI/CLI 入口有
+    //    validate_autopilot_schedule 前置，只有这条路径可达）。再 sync：
+    //    挂载拒绝（Err 被 sync 吞为 warn 跳过），但旧挂载必须被停用。
+    store
+        .update_autopilot(
+            ap.id,
+            &nemesis_board::AutopilotPatch {
+                cron: Some("0 0 30 2 *".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    sync_autopilot_jobs(&cron, &store).unwrap();
+    let disarmed_updated_at = {
+        let svc = cron.lock().unwrap();
+        let job = svc.get_job(&job_id).expect("拒绝臂不应删作业");
+        assert!(!job.enabled, "死排程拒绝臂应停用旧挂载（BUG-20261203-024）");
+        assert!(
+            job.state.next_run_at_ms.is_none(),
+            "停用作业不应有 next_run: {:?}",
+            job.state.next_run_at_ms
+        );
+        job.updated_at_ms
+    };
+
+    // ②b 幂等：旧挂载已停用时再次 sync 不应重复 patch 落盘。
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    sync_autopilot_jobs(&cron, &store).unwrap();
+    {
+        let svc = cron.lock().unwrap();
+        let job = svc.get_job(&job_id).expect("重复 sync 后作业仍在");
+        assert!(!job.enabled);
+        assert_eq!(
+            job.updated_at_ms, disarmed_updated_at,
+            "已停用作业重复 sync 不应 spurious 写盘"
+        );
+    }
+
+    // ③ 恢复：cron 改回合法 → sync 走 patch 臂重新启用。
+    store
+        .update_autopilot(
+            ap.id,
+            &nemesis_board::AutopilotPatch {
+                cron: Some("0 10 * * *".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    sync_autopilot_jobs(&cron, &store).unwrap();
+    {
+        let svc = cron.lock().unwrap();
+        let job = svc.get_job(&job_id).expect("恢复后作业在场");
+        assert!(job.enabled, "修回合法 cron 后应自动恢复挂载");
+        assert!(job.state.next_run_at_ms.is_some());
+    }
+
+    // ④ 非法语法 cron 同样过 cron_expr_can_fire=false 拒绝臂，旧挂载同样被停用。
+    store
+        .update_autopilot(
+            ap.id,
+            &nemesis_board::AutopilotPatch {
+                cron: Some("not-a-cron".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    sync_autopilot_jobs(&cron, &store).unwrap();
+    {
+        let svc = cron.lock().unwrap();
+        let job = svc.get_job(&job_id).expect("非法语法拒绝臂不应删作业");
+        assert!(!job.enabled, "非法语法 cron 拒绝臂也应停用旧挂载");
+        assert!(job.state.next_run_at_ms.is_none());
     }
 
     let _ = std::fs::remove_dir_all(&dir);

@@ -592,7 +592,7 @@ impl BotService {
         // 校验失败不再拦截启动：gateway 对无模型配置走
         // NullProvider 降级哲学（对话面诚实报「未配置模型」，Dashboard 配好
         // 后 set_default 热切恢复），服务面生命周期不应被模型面校验闸死——
-        // 此前 失败 → state=Error → health/heartbeat/devices 三服务
+        // 此前失败 → state=Error → health/heartbeat/devices 三服务
         // （唯一启动点在本函数）永不启动，且 Error 态 can_stop()=false
         // 令 shutdown 跳过 bot stop。现降级：warn + last_error 记录 + 继续，
         // state 终态 Running（诚实反映「降级运行」）。写路径校验（save_config）
@@ -1024,9 +1024,9 @@ impl BotService {
         let config_str = serde_json::to_string_pretty(config_json)
             .map_err(nemesis_types::error::NemesisError::Serialization)?;
 
-        // 落盘走 权威 helper（唯一临时名）——旧手搓
+        // 落盘走权威 helper（唯一临时名）——旧手搓
         // 固定 `json.tmp` 同名互踩（dashboard 保存 × CLI 写模型等并发/跨进程），
-        // 正是 文档点名「不在各模块重复自制 tmp+rename」的路径。
+        // 正是文档点名「不在各模块重复自制 tmp+rename」的路径。
         nemesis_utils::file::write_file_atomic(
             &self.config.config_path.to_string_lossy(),
             config_str.as_bytes(),

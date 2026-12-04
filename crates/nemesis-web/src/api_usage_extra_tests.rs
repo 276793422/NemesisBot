@@ -542,7 +542,7 @@ async fn pricing_returns_embedded_table() {
         .as_f64()
         .expect("cache read numeric");
     assert!(ds_cache >= 0.0, "cache read price must be non-negative");
-    // 上游 快照已自带裸名 deepseek-chat（无 aliases，同义名靠
+    // 上游快照已自带裸名 deepseek-chat（无 aliases，同义名靠
     // lookup 后缀匹配）；aliases 序列化改钉 extras 精选条目（带反查别名，
     // 与 nemesis-data pricing/tests.rs 的 aliases 钉法对齐）。
     assert!(ds["aliases"].is_array());
@@ -796,7 +796,7 @@ async fn pricing_update_requires_data_store() {
 
 use crate::api_usage::handle_api_usage_log_detail;
 
-/// 列表响应包含 新字段（分项成本 / pricingModel / firstTokenMs / sessionKey）。
+/// 列表响应包含新字段（分项成本 / pricingModel / firstTokenMs / sessionKey）。
 #[tokio::test]
 async fn logs_json_includes_a3_fields() {
     let (_dir, ds) = open_store();
@@ -908,7 +908,7 @@ async fn log_detail_found_missing_and_no_store() {
         .id;
     let state = make_state_with_store(ds);
 
-    // 命中：data 带 字段。
+    // 命中：data 带字段。
     let Json(v) = handle_api_usage_log_detail(State(state.clone()), axum::extract::Path(id)).await;
     assert_eq!(v["status"], "success");
     assert_eq!(v["data"]["traceId"], "t-detail");

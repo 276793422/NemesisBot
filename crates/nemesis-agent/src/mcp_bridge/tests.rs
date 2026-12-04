@@ -136,7 +136,7 @@ fn write_png(dir: &std::path::Path, name: &str) -> String {
 }
 
 /// 标记解析：真实 PNG 路径提取成功；缺失文件 / 非图片字节 / 无 `]` 闭合 /
-/// 无标记 四类防御臂全部跳过。
+/// 无标记四类防御臂全部跳过。
 #[test]
 fn test_extract_saved_image_paths_matrix() {
     let tmp = std::env::temp_dir().join(format!("mcpb_{}", std::process::id()));

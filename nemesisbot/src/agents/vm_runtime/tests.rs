@@ -303,7 +303,7 @@ fn gc_decision_table() {
 /// 三碰 [`IMAGE_SWAP_GATE`] 的测试（决策表 + bug196 两臂）用模块级锁串行：
 /// sweep_disk_garbage 对该闸是 `try_lock` 撞闸即跳过（闸忙返回 0），cargo
 /// 并行调度下持闸测试与验「闸空闲」测试同跑会互踩假红（同
-/// background_registry TEST_LOCK 先例， 全量）。
+/// background_registry TEST_LOCK 先例，全量）。
 static GC_GATE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// sweep_disk_garbage 决策表：引用三族（run 目录名 / 记录 sanitize id /

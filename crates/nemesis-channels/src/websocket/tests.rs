@@ -2407,3 +2407,60 @@ async fn first_frame_auth_rejects_business_frame_before_auth() {
         Some(nemesis_utils::ws_first_auth::AUTH_OK_TEXT)
     );
 }
+
+/// 超限消息在认证前推入 → 服务端在消息组装阶段即拒（协议级 4MB 单消息
+/// 上限，BUG-20261203-039，tungstenite WebSocketConfig 收紧）→ 连接断开，
+/// 绝不全量缓冲 64MB 默认形态。引导态（空 token）同样生效——放大面与
+/// 凭据态无关。
+#[tokio::test]
+async fn test_w4c_ws_oversized_message_preauth_disconnects() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let port = find_free_port();
+    let (bus_tx, _) = tokio::sync::broadcast::channel::<InboundMessage>(64);
+    let config = WebSocketChannelConfig {
+        host: "127.0.0.1".to_string(),
+        port,
+        path: "/ws".to_string(),
+        // 引导态：放大面与凭据无关（未认证连接即可推大帧）。
+        auth_token: String::new(),
+        ..Default::default()
+    };
+    let ch = WebSocketChannel::new(config, bus_tx);
+    ch.start().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let (ws_stream, _) = connect_async(format!("ws://127.0.0.1:{port}/ws"))
+        .await
+        .unwrap();
+    let (mut write, mut read) = ws_stream.split();
+
+    // 5MB 文本帧（> 4MB 单消息上限）：未认证直接推。发送端可能因服务端
+    // 提前断开而报错——两种结局都可接受，别让 send 的 Err 淹掉断言本体。
+    let oversized = "x".repeat(5 * 1024 * 1024);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let _ = write.send(Message::Text(oversized.into())).await;
+    })
+    .await;
+
+    // 服务端必须在消息组装阶段拒绝（连接死），而不是回 auth_err 继续等帧。
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match read.next().await {
+                None => return,
+                Some(Ok(Message::Close(_))) => return,
+                Some(Err(_)) => return,
+                Some(Ok(_)) => continue,
+            }
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "oversized pre-auth message must get the connection killed (protocol-level cap)"
+    );
+
+    ch.stop().await.unwrap();
+}

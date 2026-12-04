@@ -144,7 +144,7 @@ fn is_discipline_path_matches_component_anywhere() {
 }
 
 /// Windows 形态路径（反斜杠分隔符）。Linux 上反斜杠是文件名普通字符，
-/// 不匹配才是正确平台行为——按 标记约定挂 #[cfg(windows)]
+/// 不匹配才是正确平台行为——按标记约定挂 #[cfg(windows)]
 /// （Linux 编译期消失，nightly 不红； run 35982550210 实证）。
 #[cfg(windows)]
 #[test]

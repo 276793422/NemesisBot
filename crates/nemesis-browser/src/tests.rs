@@ -156,7 +156,9 @@ fn action_op_slug_covers_all_variants() {
             "network_upload",
         ),
         (WebAction::ExtractText { selector: None }, "internal"),
-        (WebAction::Screenshot, "internal"),
+        // BUG-20261204-003：截图效果面=落盘写（uploads/browser/*.png），
+        // 投影 file_write（plan 只读闸第三臂 + 管线写类分档同源校正）。
+        (WebAction::Screenshot, "file_write"),
         (
             WebAction::WaitFor {
                 selector: "s".into(),

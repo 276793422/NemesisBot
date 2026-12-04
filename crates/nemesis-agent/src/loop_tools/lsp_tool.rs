@@ -251,7 +251,7 @@ impl LspTool {
     ///    dispatch 同源），全部放行才进入写阶段——半改名状态是破碎代码，
     ///    宁可全有全无；
     /// 3. 逐文件写盘 → `notify_change` 回同步服务器文档 → 主文件等诊断
-    ///    （编辑后闭环，复用 的推送缓存：同一会话的 drain 顺带把其余
+    ///    （编辑后闭环，复用的推送缓存：同一会话的 drain 顺带把其余
     ///    被改文件的推送也收进缓存）。
     async fn execute_rename(
         &self,
@@ -430,7 +430,7 @@ async fn gate_and_write(
 ) -> Result<(Vec<String>, Vec<(String, String)>), String> {
     // 边界预分：越界文件不进闸（省审批面）也不落盘。界内文件带**解析后
     // 的绝对路径**进闸+落盘（相对路径锚定边界根）——预分只校验不替换落点
-    // 的话，相对路径会写进进程 cwd（污染源树/丢文件， 实测抓到的缺陷）。
+    // 的话，相对路径会写进进程 cwd（污染源树/丢文件，实测抓到的缺陷）。
     // None 边界 = resolve 透传（行为同前）。
     // 族 = WriteDelete（复核修正）：rename 落盘是写操作（与
     // 下方合成 `write_file` 安全闸同一口径）——围栏按写删族问闸，full-only
@@ -450,14 +450,11 @@ async fn gate_and_write(
     }
 
     if let Some(security) = security {
-        let approval_ctx = nemesis_security::auditor::ApprovalContext {
-            channel: context.channel.clone(),
-            chat_id: context.chat_id.clone(),
-            session_key: context.session_key.clone(),
-            ..Default::default()
-        };
         for (f, resolved) in &in_scope {
             let args = serde_json::json!({"path": resolved, "content": f.new_text});
+            // BUG-20261204-027：统一装配点随循环逐文件构造（此前
+            // ..Default 漏 sender_id/tool_args——guardian 卡丢预览/发起人）。
+            let approval_ctx = crate::r#loop::dispatch_approval_ctx(context, args.clone(), None);
             let invocation = nemesis_security::types::ToolInvocation {
                 tool_name: "write_file".to_string(),
                 args: args.clone(),

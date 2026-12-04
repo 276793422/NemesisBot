@@ -734,7 +734,7 @@ impl TelegramChannel {
         }
 
         // Photo — （多模态）：getFile → 下载落盘 uploads → **本地路径引用**
-        // 进 统一 attach（安全闸 → 历史引用 → build_messages 水合）。
+        // 进统一 attach（安全闸 → 历史引用 → build_messages 水合）。
         // 下载失败诚实降级为 "[Photo received]" 文案（不产出无法水合的引用）。
         if let Some(ref photos) = msg.photo
             && !photos.is_empty()

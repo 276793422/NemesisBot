@@ -1,4 +1,4 @@
-//! `install_skill` 工具 漏斗接线回归。
+//! `install_skill` 工具漏斗接线回归。
 //!
 //! 旧形态裸 `RegistryManager::install` 直落 skills/，绕过验签/安全
 //! 扫描/审批门/lockfile 记账/staging 全漏斗——web/CLI 同

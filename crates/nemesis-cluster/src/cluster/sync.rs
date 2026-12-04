@@ -12,7 +12,7 @@ impl Cluster {
     /// 或 announce 到达时复活；**绝不因回读直接 Online**——诚实语义：存活
     /// 未知）。跳过：空 id、本节点、黑名单节点（removed_peers 不复活）、
     /// 已有条目（静态 peers 在 start() 前装载，不覆盖）、不可拨号地址
-    /// （空/无 host:port 形态，与 的 rpc_port=0 同语义）、**同地址或
+    /// （空/无 host:port 形态，与的 rpc_port=0 同语义）、**同地址或
     /// 同名的既有条目**（根修：注册表里已有该物理节点时再
     /// 种一份会造出「同节点双条目」—— RpcClient 直接键命中离线影子就拒绝
     /// 拨号，遮蔽同地址的运行时 id 在线条目）。返回种入数。
@@ -236,7 +236,7 @@ impl Cluster {
         };
         self.registry.upsert(info);
 
-        // QUIC 插件化 热更钩子：身份热改（8 个 setter 调用点全覆盖——
+        // QUIC 插件化热更钩子：身份热改（8 个 setter 调用点全覆盖——
         // 本函数是它们共同尾站）后名册注册载荷里的成员身份字段同步刷新。
         // registry_start 插件侧幂等停旧起新；无 runtime 上下文（纯同步
         // 测试路径）/ 名册未挂（params None）= 静默跳过。

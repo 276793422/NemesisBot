@@ -291,7 +291,7 @@ impl IssuingMaterial {
         })
     }
 
-    /// issuing↔根 手动链校验（`cert::verify_chain` 硬性要求链头带 codeSigning EKU，
+    /// issuing↔根手动链校验（`cert::verify_chain` 硬性要求链头带 codeSigning EKU，
     /// 只适用于签名链；CA 材料在此做等价四项：匹配 + 有效期 + AKI/SKI 链接 + 签名）。
     pub fn validate(&self, now_unix: u64) -> Result<()> {
         check_sk_cert_match(&self.issuing_sk, &self.issuing_cert, "issuing")?;

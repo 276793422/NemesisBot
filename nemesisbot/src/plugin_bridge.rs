@@ -315,7 +315,7 @@ impl nemesis_agent::r#loop::Tool for TakeoverToolBridge {
             // ——单一快照决定整条路径，无混合态：load=false → 注入后的
             // 明文只进内置执行体；load=true → 未注入的别名原文才进 wasm。
             // 注入失败 = 与 dispatch 层注入同语义（Err 直接作为工具结果，
-            // 本轮不执行）；差异面：broker 在场时先走 发卡恢复（发凭据
+            // 本轮不执行）；差异面：broker 在场时先走发卡恢复（发凭据
             // 卡 → Stored 后原地重注入续行），缺席/被拒/超时回落原错误串。
             // vault 计划 P2（2026-11-11）：本路径脱离 dispatch 掩码池
             //（wrapper 对 dispatch 恒见空槽位），故注入解析出的明文在此
@@ -990,7 +990,7 @@ pub fn register_plugin_tools(
     let mut registered = 0usize;
     for reg in manager.list() {
         // 禁用插件的工具不进供给面（与 WSAPI enable/disable 热同步同语义：
-        // agent 重启/loop 重建后不复活， 交付审查 1.1）。
+        // agent 重启/loop 重建后不复活，交付审查 1.1）。
         if !reg.enabled.load(Ordering::SeqCst) {
             continue;
         }
@@ -1416,7 +1416,7 @@ impl nemesis_agent::r#loop::policy::CompactPolicy for PolicyBridge {
                     return CompactExecVerdict::Builtin;
                 };
                 // 宿主硬闸：空摘要拒绝（无声抹掉覆盖前缀 = 内置 summarize
-                // 拒空同语义）+ 超长钳制（下轮 无进展守卫还会复检省幅）。
+                // 拒空同语义）+ 超长钳制（下轮无进展守卫还会复检省幅）。
                 if s.trim().is_empty() {
                     self.fallback(PolicyPoint::Compact, "empty summary rejected".into());
                     return CompactExecVerdict::Builtin;

@@ -129,10 +129,11 @@ echo "Starting TestAIServer..."
 
 cd test-tools/autotest
 
-# 停止可能存在的旧进程（BUG-20261129-058 横向同族）：按可执行路径限定
-# 在本 checkout（cwd）下，不映像名全杀——共享开发机上其他 checkout 可能
-# 常驻同名活进程。
-powershell -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process -Filter \"Name='testaiserver.exe'\" | Where-Object { \$_.ExecutablePath -like \"\$((Get-Location).Path)*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" 2>/dev/null || true
+# 停止可能存在的旧进程（BUG-20261129-058 横向同族；BUG-20261203-043 补组件
+# 边界）：按可执行路径限定在本 checkout（cwd）下，不映像名全杀——共享开发机
+# 上其他 checkout 可能常驻同名活进程。模式带 `\` 分隔符（<root>\*）：裸
+# <root>* 会前缀串误匹配相邻 checkout（C:\AI\NemesisBot_Rust_2，实证 True）。
+powershell -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process -Filter \"Name='testaiserver.exe'\" | Where-Object { \$_.ExecutablePath -like \"\$((Get-Location).Path)\*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" 2>/dev/null || true
 sleep 1
 
 # 启动 TestAIServer

@@ -30,7 +30,7 @@
 //! | 36 | 4 | footer_crc32（footer\[0..36\] 校验，LE）|
 //! | 40 | 24 | reserved（0）|
 //!
-//! # 历史（v3 NMBSIG， 已删除）
+//! # 历史（v3 NMBSIG，已删除）
 //! v3 envelope（Ed25519→P-256 时代的 footer+body 自定义布局）随最后一个生产
 //! 消费方迁移整体退役：v4 管线对 v3 签名文件 = NoSignature（破坏性
 //! 声明），v3 形态只剩测试里的 footer 字节字面量（破坏性钉死用）。footer 定位
@@ -84,8 +84,8 @@ fn rd_u64(b: &[u8], off: usize) -> u64 {
 }
 
 // ============================================================================
-// v4 CMS SignedData 层（Authenticode 形态； 选型 = cms crate builder
-// + 类型化后处理。载荷假设全部经 spike 实证，见 goal §七 五条结论）
+// v4 CMS SignedData 层（Authenticode 形态；选型 = cms crate builder
+// + 类型化后处理。载荷假设全部经 spike 实证，见 goal §七五条结论）
 // ============================================================================
 
 use cms::builder::{SignedDataBuilder, SignerInfoBuilder};
@@ -137,7 +137,7 @@ pub const OID_ATTR_SIGNING_TIME: ObjectIdentifier =
 /// 单 CMS，第二个签名以本属性挂在主 SignerInfo 的 unauthenticatedAttributes
 /// （属性值 = SET { 完整嵌套 ContentInfo DER }），signtool verify 的
 /// 「Signature Index」从属性树枚举；**多 WIN_CERTIFICATE 条目形态 Windows
-/// 主签名枚举不可见，v4 否决**（原 多条目方案因此推翻）。
+/// 主签名枚举不可见，v4 否决**（原多条目方案因此推翻）。
 pub const OID_SPC_NESTED_SIGNATURE: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.3.6.1.4.1.311.2.4.1");
 
@@ -160,7 +160,7 @@ pub struct SpcAttributeTypeAndOptionalValue {
 }
 
 /// DigestInfo:= SEQUENCE { digestAlgorithm AlgorithmIdentifier, digest OCTET STRING }。
-/// digestAlgorithm 带 NULL parameters（osslsigncode 形态， 实证）。
+/// digestAlgorithm 带 NULL parameters（osslsigncode 形态，实证）。
 #[derive(Sequence)]
 pub struct DigestInfo<'a> {
     pub digest_algorithm: AlgorithmIdentifierOwned,
@@ -307,7 +307,7 @@ pub fn build_signed_data(
         sdb.add_certificate(CertificateChoices::Certificate(c.parsed()?))
             .map_err(cms_err)?;
     }
-    // Authenticode 要求 sid = IssuerAndSerialNumber（非 SubjectKeyIdentifier， 实证）
+    // Authenticode 要求 sid = IssuerAndSerialNumber（非 SubjectKeyIdentifier，实证）
     let leaf_x509 = leaf.parsed()?;
     let sid = SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
         issuer: leaf_x509.tbs_certificate.issuer.clone(),
@@ -534,7 +534,7 @@ pub fn resign_pe_file(
 }
 
 // ---------------------------------------------------------------------------
-// SignedData 解析（verify/view 的消费面； 接线到九态管线）
+// SignedData 解析（verify/view 的消费面；接线到九态管线）
 // ---------------------------------------------------------------------------
 
 /// 结构坏（DER 形态 / OID 不符 / 自洽校验失败）—— 映射 `VerifyOutcome::Malformed`。
@@ -547,7 +547,7 @@ fn unsupported(msg: impl std::fmt::Display) -> anyhow::Error {
     anyhow!("unsupported SignedData: {msg}")
 }
 
-/// 解析后的 CMS 签名（结构 + 自洽信息；**不含任何信任判断**——链/EKU/根锚/吊销归 管线）。
+/// 解析后的 CMS 签名（结构 + 自洽信息；**不含任何信任判断**——链/EKU/根锚/吊销归管线）。
 #[derive(Debug)]
 pub struct ParsedSignature {
     /// SpcIndirectDataContent.message_digest.digest（与重算的 byte-range digest 比对，
@@ -557,13 +557,13 @@ pub struct ParsedSignature {
     pub content_type: ObjectIdentifier,
     /// 证书集（leaf 在前、含根—— 约束；解析只要求非空可解析，含根检查归链验证）。
     pub certs: Vec<crate::cert::Certificate>,
-    /// 签名者序列号（SerialNumber 原始整数字节， 与 leaf 证书比对定位签名者）。
+    /// 签名者序列号（SerialNumber 原始整数字节，与 leaf 证书比对定位签名者）。
     pub signer_serial: Vec<u8>,
     /// 签名者 issuer（Name DER，同上）。
     pub signer_issuer_der: Vec<u8>,
-    /// 验签消息 = signedAttrs 的 SET OF（0x31）DER（RFC 5652 口径， 实测）。
+    /// 验签消息 = signedAttrs 的 SET OF（0x31）DER（RFC 5652 口径，实测）。
     pub signature_message: Vec<u8>,
-    /// SignerInfo.signature（DER ECDSA 包装， 解为 `ecdsa::der::Signature` 后验签）。
+    /// SignerInfo.signature（DER ECDSA 包装，解为 `ecdsa::der::Signature` 后验签）。
     pub signature: Vec<u8>,
     /// messageDigest 属性值（解析期已核对 == SHA256(eContent 内容体)，自洽）。
     pub message_digest: [u8; 32],
@@ -624,7 +624,7 @@ pub fn parse_signed_data(der: &[u8]) -> Result<ParsedSignature> {
     }
     content_digest.copy_from_slice(spc.message_digest.digest.as_bytes());
 
-    // 证书集：必须存在且逐张可解析（嵌入≠信任；含根约束在 链验证层）
+    // 证书集：必须存在且逐张可解析（嵌入≠信任；含根约束在链验证层）
     let cert_set = sd
         .certificates
         .as_ref()
@@ -640,7 +640,7 @@ pub fn parse_signed_data(der: &[u8]) -> Result<ParsedSignature> {
         }
     }
 
-    // signerInfos：恰一个；sid = IssuerAndSerialNumber（Authenticode 要求， 实证）
+    // signerInfos：恰一个；sid = IssuerAndSerialNumber（Authenticode 要求，实证）
     let sis = sd.signer_infos.0.as_slice();
     if sis.len() != 1 {
         return Err(malformed(format!(
@@ -662,7 +662,7 @@ pub fn parse_signed_data(der: &[u8]) -> Result<ParsedSignature> {
     // - ecdsa-with-SHA256（RFC 5758 标准，osslsigncode 所写）；
     // - id-ecPublicKey（signtool 对 ECDSA 证书的现实怪癖：复用证书 SPKI 的
     //   算法标识符，Windows 原样接受—— 参照交叉验证实证）。
-    // 曲线归属在 验签时由签名者证书 SPKI 决定，此处不重复判断。
+    // 曲线归属在验签时由签名者证书 SPKI 决定，此处不重复判断。
     if si.digest_alg.oid != OID_SHA256 {
         return Err(unsupported("SignerInfo 摘要算法非 SHA-256"));
     }
@@ -717,7 +717,7 @@ pub fn parse_signed_data(der: &[u8]) -> Result<ParsedSignature> {
         }
     }
     let message_digest = message_digest.ok_or_else(|| malformed("messageDigest 属性缺席"))?;
-    // 自洽闸：messageDigest == SHA256(eContent 内容体)（MS 口径， 实测命中）
+    // 自洽闸：messageDigest == SHA256(eContent 内容体)（MS 口径，实测命中）
     {
         use sha2::Digest;
         let expect: [u8; 32] = sha2::Sha256::digest(econtent.value()).into();

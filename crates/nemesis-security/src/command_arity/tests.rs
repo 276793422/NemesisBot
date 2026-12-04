@@ -345,11 +345,45 @@ fn test_segments_split_top_level_operators() {
 
 #[test]
 fn test_segments_quoted_operators_not_split() {
-    // 引号内的操作符是字面量，不切
+    // 引号内的操作符是字面量，不切。双引号两平台同语义（cmd 与 sh 都认
+    // `"`）；单引号语义按平台分臂（见下方两个平台形态测试）。
     assert_eq!(segs("echo \"a && b\""), vec!["echo \"a && b\""]);
-    assert_eq!(segs("grep 'x|y' file"), vec!["grep 'x|y' file"]);
-    // 单引号内的双引号不开启双引号态
+    // 单引号内的双引号不开启双引号态（POSIX）；Windows 上 `'` 是字面量、
+    // `" && "` 自身进双引号域——两平台殊途同归同输出
     assert_eq!(segs("echo '\" && \"'"), vec!["echo '\" && \"'"]);
+}
+
+#[test]
+#[cfg(not(windows))]
+fn test_segments_single_quote_posix_literal_operator() {
+    // POSIX 执行路径（`sh -c`）：平衡单引号是真引号，引号内操作符是
+    // 字面量 = 单段。Windows 形态（cmd.exe `'` 是字面量、操作符真切分）
+    // 见 test_segments_single_quote_cmd_literal_operator。
+    assert_eq!(segs("grep 'x|y' file"), vec!["grep 'x|y' file"]);
+}
+
+#[test]
+#[cfg(windows)] // Windows-form test（cmd.exe `'` 字面量语义，Linux nightly: excluded）
+fn test_segments_single_quote_cmd_literal_operator() {
+    // BUG-20261203-047：cmd.exe（本项目 Windows 主执行路径 `cmd /C`）不认
+    // `'`——平衡单引号内的 `|`/`&&` 在真实解析下是活操作符，切段必须
+    // 对齐真实解析器（与不平衡引号盲切同方向）。旧 quote-aware 单段
+    // 假象让审批记忆 auto-allow 整体击穿（`git status *` 规则罩住
+    // `git status 'x|calc.exe '`，cmd 真切出管道，弹卡审批被跳过）。
+    assert_eq!(segs("grep 'x|y' file"), vec!["grep 'x", "y' file"]);
+    assert_eq!(
+        segs("git status 'x|calc.exe '"),
+        vec!["git status 'x", "calc.exe '"]
+    );
+    assert_eq!(
+        segs("git status 'x && calc.exe '"),
+        vec!["git status 'x", "calc.exe '"]
+    );
+    // 无操作符的单引号形态不受影响（单段，auto-allow UX 保持）
+    assert_eq!(
+        segs("git commit -m 'fix two bugs'"),
+        vec!["git commit -m 'fix two bugs'"]
+    );
 }
 
 #[test]

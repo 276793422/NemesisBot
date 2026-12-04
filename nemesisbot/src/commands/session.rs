@@ -212,7 +212,7 @@ fn list_sessions(home: &Path) -> Result<()> {
     Ok(())
 }
 
-/// CLI 形态的分支摘要生成（与 WSAPI fork 的 通道
+/// CLI 形态的分支摘要生成（与 WSAPI fork 的通道
 /// 对齐）——解析 small_model 槽位 → `prepare_branch_summary_with` → 同一
 /// 生成通道 run + 写新会话 meta。返回面向用户的输出行（各闸门的诚实注
 /// 记，含跳过原因）。绝不 panic、绝不阻塞分叉本体（任何失败都折算成注

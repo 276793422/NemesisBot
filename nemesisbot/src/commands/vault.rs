@@ -409,7 +409,7 @@ fn save_domain_config(
 /// （计划）：模型 key 迁移——CLI 壳。
 ///
 /// 迁移核心已下沉 `nemesis_security::vault::migrate_model_keys_to_vault`
-/// （raw Value 统一定义， 与 WSAPI `models.migrate_keys` 共用）；
+/// （raw Value 统一定义，与 WSAPI `models.migrate_keys` 共用）；
 /// 本壳只负责定位文件、装配 creds、按顺序不变量落盘：
 ///
 /// 持久化顺序不变量：**vault 落盘先于 config 回写**——迁移的本质是

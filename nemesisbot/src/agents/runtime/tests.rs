@@ -319,7 +319,7 @@ fn knowledge_executor_env_parts_form_discrimination() {
     assert_eq!(roots, want, "enabled 配对 → 随行双根排序去重");
 }
 
-/// （PLAN Linux 项）：persistent stdio 臂的 标记开关取自 config
+/// （PLAN Linux 项）：persistent stdio 臂的标记开关取自 config
 /// `executor.sandbox` 的**现读**（每次 spawn 读盘）；缺键/缺段/文件缺失 =
 /// false（与 `ExecutorSeparationConfig` serde default 一致）。仅非 Windows
 /// （方法本体 cfg 门控；Windows 的隔离走 Sandboxie 盒臂）。
@@ -1207,7 +1207,7 @@ mod sup_real_child {
     }
 
     /// sleep/wake 生命周期 + slot_states 观测面：sleep 杀进程清槽（幂等），
-    /// wake 产生新进程； 宣告消费的快照形态正确。
+    /// wake 产生新进程；宣告消费的快照形态正确。
     #[tokio::test]
     async fn sup_sleep_wake_and_slot_states() {
         let _env = GLOBAL_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());

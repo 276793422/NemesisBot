@@ -1,4 +1,4 @@
-//! exec_workspace 单测（/ worker 侧档案工作副本）。
+//! exec_workspace 单测（worker 侧档案工作副本）。
 //!
 //! 场景矩阵：非档案任务零接管 / 基线解包（收件箱消费+sidecar）/ 空树基线 /
 //! prompt 附加段 / 全树 diff（增/改/删/未动）/ finish 全链（真 outbox 入队

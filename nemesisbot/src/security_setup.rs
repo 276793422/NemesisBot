@@ -396,7 +396,7 @@ pub(crate) async fn build_security_plugin_with(
 
     // vault（计划）：config.security.json 的 typed
     // `limits` 段 → agent 限额注册表。缺省空表 = 全关；进程级滑动窗口，
-    // 重启清零（计划 诚实边界）。读失败按未配置处理（缺省语义一致，
+    // 重启清零（计划诚实边界）。读失败按未配置处理（缺省语义一致，
     // 不阻塞启动）。
     let limit_rules = match nemesis_config::load_security_config(&sec_config_path) {
         Ok(sec) => {
@@ -419,7 +419,7 @@ pub(crate) async fn build_security_plugin_with(
     };
     nemesis_agent::r#loop::limits::set_rules(limit_rules);
 
-    // 硬拦保护路径（自杀形态， 用户裁决：不进 exec_unknown_policy
+    // 硬拦保护路径（自杀形态，用户裁决：不进 exec_unknown_policy
     // 开关）：workspace root + home + `~`。判定在 auditor（命令归一化后扫）。
     // A- 豁免（同日用户裁决方案 1）：workspace root 注入为豁免路径——目标
     // 为 workspace 内严格后代时「后代臂」不硬拦（法定作业区日常删除交正常
@@ -434,7 +434,7 @@ pub(crate) async fn build_security_plugin_with(
         .auditor()
         .set_self_destruct_exempt_path(&workspace_root.to_string_lossy());
     // pre-exec 扫描的相对脚本路径解析根（workspace，
-    // 与 保护路径同源）。未注入 = 相对路径不解析（诚实降级）。
+    // 与保护路径同源）。未注入 = 相对路径不解析（诚实降级）。
     plugin.set_preexec_workspace_root(&workspace_root.to_string_lossy());
 
     // Full Access 编辑器放行开关(用户裁决):创建运行
@@ -449,7 +449,7 @@ pub(crate) async fn build_security_plugin_with(
     nemesis_web::handlers::editor::install_editor_access(editor_access.clone());
     editor_access.set_workspace_roots(vec![workspace_root.to_string_lossy().to_string()]);
 
-    // 免打扰开关（Part 2）：config.json 是
+    // 免打扰开关（Part 2）：config.security.json 是
     // **持久真相源**（`security.approvals.auto_approve`，默认 false = 现网
     // 零变化），运行期投影同一 Arc 双注入：auditor（RequireApproval 臂
     // 自动放行 + 计数）+ web security handler（WSAPI status 透传 +
@@ -592,7 +592,7 @@ pub(crate) async fn build_security_plugin_with(
 
 /// Apply the `layers.dlp` config from `config.security.json` onto a
 /// [`nemesis_security::pipeline::SecurityPluginConfig`]（构造期字段，与
-/// 层开关同阶段）。gateway（[`build_security_plugin`]）与 校准
+/// 层开关同阶段）。gateway（[`build_security_plugin`]）与校准
 /// （`security_calibrate` 的只读生产同源装配）共用——生产面与校准面
 /// 读同一份 DLP 配置，规则评估语义不漂移。缺键 = 保持当前值。
 #[cfg(feature = "security")]

@@ -1305,3 +1305,98 @@ fn editor_gate_real_state_same_source_semantics() {
         other => panic!("开态应放行界外存在文件，得 {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261204-028 回归锁：链接条目（symlink/junction）不得成为界外枚举面
+// ---------------------------------------------------------------------------
+
+/// 链接创建免提权降级链：symlink_dir（开发者模式/管理员）→ junction
+/// （mklink /J，任何用户）。与 loop_tools/tests.rs make_dir_link 同形。
+#[cfg(windows)]
+fn make_dir_link(target: &Path, link: &Path) {
+    use std::os::windows::fs::symlink_dir;
+    if symlink_dir(target, link).is_ok() {
+        return;
+    }
+    let out = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("spawn cmd mklink");
+    assert!(
+        out.status.success(),
+        "创建目录链接失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+fn make_dir_link(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// @ 补全的遍历对目录链接不跟随：界外目录条目名不得经链接目录列出。
+/// 旧 path.is_dir() 跟随 → 链接目录入队递归 → 界外文件名进补全结果。
+#[test]
+fn complete_path_skips_link_dir_recursion() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), "s").unwrap();
+    std::fs::write(ws.join("local.txt"), "l").unwrap();
+
+    make_dir_link(&outside, &ws.join("linked"));
+
+    let h = FsHandler::new();
+    let v = h
+        .complete_path_in(ws.to_str().unwrap(), "l")
+        .expect("complete_path must succeed");
+    let paths: Vec<String> = v["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        !paths.iter().any(|p| p.contains("secret")),
+        "界外条目名不得经链接目录进补全: {paths:?}"
+    );
+    assert!(
+        paths.iter().any(|p| p.starts_with("linked")),
+        "链接入口名本身可见: {paths:?}"
+    );
+}
+
+/// fs.tree 入口是链接目录时诚实拒绝（read_dir 会直接列出界外目标条目，
+/// list_level 的 file_type 判定只防递归深入防不了入口）。
+#[test]
+fn tree_rejects_link_dir_entry() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), "s").unwrap();
+
+    make_dir_link(&outside, &ws.join("linked"));
+
+    let h = FsHandler::new();
+    let err = h.tree_in(ws.to_str().unwrap(), "linked", 2).unwrap_err();
+    assert!(err.contains("符号链接"), "链接目录入口必须诚实拒绝: {err}");
+    // ws 层列出时链接条目照常可见（列名合法，只是不透读不跟入）。
+    let v = tree(&tmp, "ws", 1);
+    let names: Vec<&str> = v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"linked"), "{v}");
+    assert!(
+        !v["entries"].to_string().contains("secret"),
+        "界外条目名不得出现在根层树里: {v}"
+    );
+}

@@ -356,7 +356,7 @@ pub async fn cmd_install(data: Option<serde_json::Value>) -> Result<serde_json::
     // 面同步事件只在「本次已装载」（升级且开关原开）时发：新装/开关关的
     // 升级注册表缺席，loop 面无此插件可清（此前 disable/卸载路径已摘净）。
     // 工具事件恒发（方向由 install_sync_event 决策——tool→observer 化升级
-    // 走前缀摘除， 复查 #4 纪律）；策略事件恒发（hook 收到即
+    // 走前缀摘除，复查 #4 纪律）；策略事件恒发（hook 收到即
     // 全槽对账，换形旧接管不留幽灵）。
     if let Some(reg) = outcome.registered.as_ref() {
         notify_tool_sync(install_sync_event(
@@ -410,7 +410,7 @@ fn validate_source_dir(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 安装完成后的工具面同步事件决策（纯函数，独立可测； 复查 #4）。
+/// 安装完成后的工具面同步事件决策（纯函数，独立可测；复查 #4）。
 /// `tool + 有 meta + 启用` → add=true 注册；其余一律 add=false——observer
 /// 化升级 / 缺 meta / 禁用升级都走前缀摘除路径，把 loop 里残留的旧版工具
 /// 清掉（hook 的 remove 按 `plugin.<slug>.` 前缀整面摘除，tool_name 不用）。

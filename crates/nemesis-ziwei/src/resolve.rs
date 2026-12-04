@@ -1,4 +1,4 @@
-//! resolve —— 运行时锚扫描（/.2 支撑）：profile 函数 locate → 运行时地址。
+//! resolve —— 运行时锚扫描：profile 函数 locate → 运行时地址。
 //!
 //! - **byte_pattern**：主模块可执行节经 read_mem 分块扫**活体内存**（诚实面：
 //!   锚在内存不在场 = 不入表 + note，不猜）；分块带 (pattern_len-1) 重叠窗，
@@ -98,7 +98,7 @@ struct Pending {
 }
 
 /// 把 profile 侧 locate 列表编译成（键, LocateSpec）待解析清单的公共入口——
-/// 函数 locate 键 = 语义名；链步骤键 = `{语义}:chain{i}`（.6 链式捕获）。
+/// 函数 locate 键 = 语义名；链步骤键 = `{语义}:chain{i}`（链式捕获）。
 pub fn collect_profile_locates(
     profile: &nemesis_ziwei_profile::Profile,
 ) -> Vec<(String, LocateSpec)> {

@@ -169,7 +169,7 @@ pub struct SessionUsageAgg {
     pub total_cost_usd: f64,
 }
 
-/// 单模型的工具健康聚合（P2B `models.health`， 根修配套）。
+/// 单模型的工具健康聚合（P2B `models.health`，根修配套）。
 ///
 /// `failure_rate` = validation_failures / tool_calls（无调用 = 0.0）。
 /// `hint` 是消费侧（WSAPI handler）按阈值追加的处置建议——数据层只出

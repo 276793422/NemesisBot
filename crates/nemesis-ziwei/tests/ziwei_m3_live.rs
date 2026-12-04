@@ -1,5 +1,5 @@
 #![cfg(windows)]
-//! 实弹集成（总控 验收）：dummy-draw 从零走配置向导。
+//! 实弹集成（总控验收）：dummy-draw 从零走配置向导。
 //!
 //! select_target → snapshot → analyze → candidates → diff_window →
 //! annotate/define_struct/define_tool → commit → read_struct 真值断言。

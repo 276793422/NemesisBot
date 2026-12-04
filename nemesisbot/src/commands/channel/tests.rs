@@ -2560,14 +2560,14 @@ mod wave_b {
 //     立即退出）→ input/output 两槽的 spawn-Ok → kill/wait → OK 臂；
 //   - input 槽存在但是目录 → spawn Err → FAILED 臂；output 槽未配置 →
 //     "Output program: not configured" 侧臂。
-//   另含 回归：端口数字落盘 + read_port_flex 对旧字符串盘的容错读。
+//   另含回归：端口数字落盘 + read_port_flex 对旧字符串盘的容错读。
 // 豁免：Setup/Auth/交互式提示里需要用户真实键入的赋值臂（stdin 无法注入）。
 // =========================================================================
 
 mod wave_c {
     use super::*;
 
-    /// Enable 已知通道、条目为字符串： 修复后 loud bail、文件不动。
+    /// Enable 已知通道、条目为字符串：修复后 loud bail、文件不动。
     #[test]
     fn wc_enable_non_object_entry_loud_bails_untouched() {
         let _guard = crate::GLOBAL_STATE_LOCK

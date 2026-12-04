@@ -160,7 +160,7 @@ async fn cluster_agent_loop_wires_usage_ledger_from_shared() {
 /// F- 接线回归（UAT round-2 实证，① 同型）：`build_cluster_agent_loop`
 /// 必须接上 `set_workspace_root`——缺了它 `cluster_agent::build_context` 的
 /// tool_path_base 注入条件恒 None，档案管线任务的相对路径重写静默失效
-/// （worker 文件落 workspace 根，变更集丢失，整条 交付链空转）。
+/// （worker 文件落 workspace 根，变更集丢失，整条交付链空转）。
 #[tokio::test]
 async fn cluster_agent_loop_wires_workspace_root_from_shared() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -222,7 +222,7 @@ fn cluster_prompt_joins_identity_and_soul_with_separator() {
     let prompt = load_cluster_system_prompt(tmp.path(), true).expect("两文件齐 → Some");
     // FT：人格段之后固定追加稳定段（worker 契约 + Workspace
     // 尾行；绝对路径随 tempfile 落点不定 → 前缀/收尾断言，不整串比对）。
-    // 顺序（/ 稳定前缀）：IDENTITY → SOUL → worker 契约 → Workspace。
+    // 顺序（稳定前缀）：IDENTITY → SOUL → worker 契约 → Workspace。
     assert!(
         prompt.starts_with("我是集群节点\n\n---\n\n核心原则\n\n---\n\n# 集群工作契约"),
         "{prompt}"
@@ -700,7 +700,7 @@ mod r10 {
     /// rpc_cache 快照（后者清扫是否真的跑取决于 once-guard 抽签）。
     fn seed_aged_main_files(home: &std::path::Path) {
         // spill：<workspace>/logs/spill/<sess>/<file>（cleanup_expired 只扫两层；
-        // 迁回 workspace， 设计位）。
+        // 迁回 workspace，设计位）。
         let spill_file = home
             .join("workspace")
             .join("logs")
@@ -890,7 +890,7 @@ mod r10 {
         }
 
         // SharedResources 不是 Clone（Arc 堆栈 + vtable 字段），按字段从
-        // make_shared 摊平，再补集群 RPC 两项 —— 与现有 测试的字段面一致。
+        // make_shared 摊平，再补集群 RPC 两项 —— 与现有测试的字段面一致。
         let base = make_shared(&home);
         let shared = Arc::new(SharedResources {
             home: base.home.clone(),
@@ -1696,7 +1696,7 @@ fn project_entry(dir: &std::path::Path) -> ProjectEntry {
 }
 
 /// checkpoint 影子库目录派生：{main_ws}/logs/project_checkpoints/{pid}
-/// （resolve_checkpoints_dir 的兄弟目录， 不污染用户项目目录）。
+/// （resolve_checkpoints_dir 的兄弟目录，不污染用户项目目录）。
 #[test]
 fn project_checkpoint_dir_derives_logs_sibling() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -1956,8 +1956,8 @@ fn project_expert_spawn_fixture(
 }
 
 /// 项目 spawn 闭包矩阵①：未知档位诚实 Err（防御纵深臂，先于 Start 钩子）；
-/// ②background=true 走 后台路径返回 marker（解锁——spec loop
-/// continuation manager 已接线，后台子代理在本 loop 闭合，不再 拒绝）。
+/// ②background=true 走后台路径返回 marker（解锁——spec loop
+/// continuation manager 已接线，后台子代理在本 loop 闭合，不再拒绝）。
 #[tokio::test]
 async fn project_spawn_closure_rejects_unknown_profile_and_background() {
     let doc = serde_json::json!({ "hooks": {} }).to_string();
@@ -2408,7 +2408,7 @@ fn anchor_root_contract_single_source() {
     );
 
     // ④ 显式覆盖形态：workspace_dir() 跟随覆盖——canonical 手拼不跟随，
-    //    这就是 禁手拼的根据。
+    //    这就是禁手拼的根据。
     let overridden = SharedResources {
         home: home.clone(),
         workspace: tmp.path().join("custom-ws"),

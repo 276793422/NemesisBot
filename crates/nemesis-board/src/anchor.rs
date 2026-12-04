@@ -34,7 +34,7 @@
 //! 选命令）。两道闸护航：解析期危险命令黑名单（[`validate_exec_anchor_command`]
 //! 删除/网络外联/任意代码执行形态直接拒绝）+ 环境依赖探针（
 //! [`run_exec_anchor`]：命令解释器/关键工具缺失 = 诚实 SKIP 不计失败不进
-//! 失败签名集——master 环境缺失不得冤枉重派， 同型冤案防线）。
+//! 失败签名集——master 环境缺失不得冤枉重派，同型冤案防线）。
 //!
 //! 其余文件类锚点只读 `std::fs`，路径经 [`resolve_anchor_path`] 单点收紧：
 //! 仅限根子树内相对路径，拒绝绝对路径 / `..` 穿越 / 8.3 短名 /
@@ -259,7 +259,7 @@ pub struct RejectedAnchor {
 
 /// AC 是否含 `re:`（交付文本正则）锚点：这类锚点核对的
 /// 是 worker delivery 文本本体，可被「把标记字符串抄进交付文本」欺骗
-/// （真机 实证）；file: 类锚点核的是真实文件，不在本判定内。调用方
+/// （真机实证）；file: 类锚点核的是真实文件，不在本判定内。调用方
 /// （评审）据此按需启用自检取证。
 pub fn has_content_regex_anchor(acceptance_criteria: &str) -> bool {
     let (anchors, _, _) = parse_anchors(acceptance_criteria);
@@ -651,7 +651,7 @@ fn run_exec_anchor(anchor: &AnchorCheck, root: &Path, timeout_secs: u64) -> Exec
     // 环境依赖探针（master 侧执行环境保障；仓库纪律「二进制在场 ≠
     // 可用，用前实跑 trivial 探针」）：实跑前先以 where/command -v 实探
     // 首 token 工具是否在场——缺失 = EnvSkip 不计失败（master 缺环境不得
-    // 变成 FAIL 冤枉重派， 同型冤案）。shell 内建（cd/echo/set…解释器
+    // 变成 FAIL 冤枉重派，同型冤案）。shell 内建（cd/echo/set…解释器
     // 在场即成立）与路径形态首 token（相对脚本缺失属交付缺陷，走真 FAIL）
     // 不探。
     if let Some(tool) = probe_target_token(command)

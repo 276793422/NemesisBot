@@ -95,6 +95,9 @@ fn stale_lock_takeover() {
 
 /// pid 复用形态：锁内 pid 是活进程（本进程）但创建时刻戳与记录失配 =
 /// 原持有者已死（Windows pid 激进复用实测形态）→ 判死强抢而非误拒。
+/// （时刻戳探测能力仅 Windows/Linux 具备；macOS probe 恒 None 退化
+/// pid-only，失配形态在该平台不可判定——gate 防假红。）
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn pid_reused_stamp_mismatch_takeover() {
     let ws = TempDir::new("reuse");
@@ -104,7 +107,8 @@ fn pid_reused_stamp_mismatch_takeover() {
 }
 
 /// 锁内 pid 活 + 记录时刻戳与本进程真实时刻戳同源匹配 = 持有者在场 → 拒绝
-/// （时刻核对不误伤真实持有者）。
+/// （时刻核对不误伤真实持有者）。（同上：时刻戳探测仅 Windows/Linux。）
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn stamp_mismatch_not_triggered_for_real_holder() {
     let ws = TempDir::new("realstamp");
@@ -112,6 +116,28 @@ fn stamp_mismatch_not_triggered_for_real_holder() {
     write_lock_with(ws.path(), std::process::id(), Some(mine));
     let err = acquire_workspace_lock(ws.path()).unwrap_err();
     assert!(err.contains("另一个 gateway"), "err={err}");
+}
+
+/// 陈锁强抢互删复核：持有者身份未变才允许删；已被并发强抢者换成活持有者
+/// （或文件消失）→ 不得删（防 Unix unlink 无句柄阻拦下的跨进程互删活锁
+/// → 双持锁双开）。
+#[test]
+fn stale_confirm_blocks_removal_when_holder_replaced_or_gone() {
+    let ws = TempDir::new("confirm");
+    let path = ws.path().join(".gateway.lock");
+    write_lock_with(ws.path(), dead_pid(), None);
+    let h = parse_holder(&fs::read_to_string(&path).unwrap()).unwrap();
+    // 同一陈锁持有者仍在 → 允许删
+    assert!(stale_holder_still_current(&path, h), "同一陈锁应放行删除");
+    // 持有者已被并发强抢者换成活进程（本进程）→ 不得删
+    write_lock_with(ws.path(), std::process::id(), current_process_start_stamp());
+    assert!(
+        !stale_holder_still_current(&path, h),
+        "持有者已被换新不得删（会干掉他人活锁）"
+    );
+    // 文件已消失（他人已抢先删）→ 不得删
+    fs::remove_file(&path).unwrap();
+    assert!(!stale_holder_still_current(&path, h), "文件消失不得删");
 }
 
 #[test]

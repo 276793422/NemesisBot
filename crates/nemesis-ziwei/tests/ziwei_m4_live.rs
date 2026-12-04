@@ -1,5 +1,5 @@
 #![cfg(windows)]
-//! 实弹集成（总控 验收）：dummy-draw 场景 A 闭环。
+//! 实弹集成（总控验收）：dummy-draw 场景 A 闭环。
 //!
 //! 覆盖：resolve 锚扫描真值（唯一命中 + 锚点回读逐字等于 pattern + 距入口
 //! ≤64B）、call_fn 真值/超时看门狗/单飞拒绝/SEH 救援（宿主存活）、hook

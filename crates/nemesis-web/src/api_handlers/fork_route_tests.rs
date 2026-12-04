@@ -515,7 +515,7 @@ async fn test_fork_routes_registered_in_full_router() {
 // BUG-2 修复（2026-11-23）：fork 行号直传形态（message_index + anchor_content）。
 // ChatPanel 三点菜单「从此分叉」此前前端自数窗口相对轮次（70 轮会话切到
 // 第 6 轮的实录根因）；修复 = 前端传 jsonl 绝对行号 + B2 内容锚，后端
-// spawn_blocking 内 锚定位 → message_index_to_turn 换算 → 既有 at_turn 路径。
+// spawn_blocking 内锚定位 → message_index_to_turn 换算 → 既有 at_turn 路径。
 // ---------------------------------------------------------------------------
 
 /// message_index 直传：点击轮 1 回复（jsonl row 1）→ at_turn 1 → 保留

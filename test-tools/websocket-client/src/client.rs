@@ -361,14 +361,16 @@ impl WebSocketClient {
                         }
                     }
                 }
+
+                // BUG-20261203-041: 退出条件原只在事件到达时求值，静默连接
+                // 永不检查；1s tick 让其定期被评估。
+                _ = sleep(Duration::from_secs(1)) => {}
             }
 
-            // Exit conditions:
-            // 1. If CLI is closed AND running is false AND no activity for timeout period
-            if cli_rx_closed
-                && !running.load(Ordering::Relaxed)
-                && last_activity.elapsed() > idle_timeout
-            {
+            // Exit: CLI closed (/quit or EOF) AND quiet for idle_timeout —
+            // 静默窗口先排干 in-flight 回复再退出（原设计 drain 语义）。
+            // BUG-20261203-041: 原 !running 与项让 EOF 路径（running 恒真）永不退出。
+            if cli_rx_closed && last_activity.elapsed() > idle_timeout {
                 println!("⏱️  Idle timeout after CLI closed, exiting");
                 break;
             }

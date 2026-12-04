@@ -72,7 +72,10 @@ fn internal_shape_marker(msg: &InboundMessage) -> Option<String> {
     }
     for (prefix, name) in [
         ("cron:", "sender cron:*"),
-        ("cluster_continuation:", "sender cluster_continuation:*"),
+        (
+            nemesis_types::constants::CLUSTER_CONTINUATION_PREFIX,
+            "sender cluster_continuation:*",
+        ),
         (
             nemesis_types::constants::SUBAGENT_CONTINUATION_PREFIX,
             "sender subagent_continuation:*",

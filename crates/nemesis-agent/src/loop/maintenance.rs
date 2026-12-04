@@ -12,7 +12,7 @@ pub enum SessionMaintenance {
     Compact,
     /// 清空会话历史（chat_log 截断 + SessionStore 清除，key 保留可用）。
     Clear,
-    /// 行动代理 撤销一等动词：回退上一用户轮（对话截断 +
+    /// 行动代理撤销一等动词：回退上一用户轮（对话截断 +
     /// 文件还原到该轮开始前的 checkpoint 态，`rewind_last_turn`）。
     Undo,
 }
@@ -304,7 +304,7 @@ impl AgentLoop {
         self.finish_message(msg, result, None, true, false, Some(false), None)
             .await;
         drop(_busy_guard); // = release_session（同步出口；panic 展开由守卫兜底）
-        // 排队消息排空（与 admitted/维护尾巴同源， 滞留修复）。
+        // 排队消息排空（与 admitted/维护尾巴同源，滞留修复）。
         self.drain_next_turn_queue(session_key).await;
     }
 
