@@ -203,6 +203,26 @@ pub(crate) fn filter_defs_by_environment_constraints(
     defs
 }
 
+/// BUG-20261204-027：dispatch 族审批卡 ApprovalContext 单一装配点
+/// （guardian 二审/limits 超限/凭据确认三路径共用）——六字段全填；
+/// 此前 guardian 路径 `..Default::default()` 漏接三字段，发卡丢 diff
+/// 预览、并行批不聚合、审计丢发起人。禁再散写六字段字面量。
+#[cfg(feature = "security")]
+pub(crate) fn dispatch_approval_ctx(
+    context: &RequestContext,
+    tool_args: serde_json::Value,
+    batch_id: Option<&str>,
+) -> nemesis_security::auditor::ApprovalContext {
+    nemesis_security::auditor::ApprovalContext {
+        channel: context.channel.clone(),
+        chat_id: context.chat_id.clone(),
+        sender_id: context.user.clone(),
+        session_key: context.session_key.clone(),
+        tool_args,
+        batch_id: batch_id.unwrap_or_default().to_string(),
+    }
+}
+
 impl AgentLoop {
     /// ⚠️ 已被循环干预阶梯取代（见
     /// 会话级全部放行与循环干预阶梯）：`check_escalation`
@@ -1196,20 +1216,14 @@ impl AgentLoop {
                         .map(|t| t.limit_categories().iter().map(|s| s.to_string()).collect())
                         .unwrap_or_default();
                     if let Some(over) = limits::check_and_record(&limit_categories) {
-                        let approval_ctx = nemesis_security::auditor::ApprovalContext {
-                            channel: context.channel.clone(),
-                            chat_id: context.chat_id.clone(),
-                            sender_id: context.user.clone(),
-                            session_key: context.session_key.clone(),
-                            // limits 超限卡同样产 diff 预览（数据源同主
-                            // 审批路径——原始 args 透传）。
-                            tool_args: serde_json::from_str(&tool_call.arguments)
+                        // limits 超限卡同样产 diff 预览（数据源同主审批路径）；
+                        // 批内同批号聚合（BUG-20261204-027 统一装配点）。
+                        let approval_ctx = dispatch_approval_ctx(
+                            context,
+                            serde_json::from_str(&tool_call.arguments)
                                 .unwrap_or(serde_json::Value::Null),
-                            // 并行批审批聚合（第三层）：批撞限卡同批号
-                            // ——并行批内的超限升级也是批的一部分，聚合卡
-                            // 一次裁决全批（含它）。空串 = 串行路径单卡。
-                            batch_id: batch_id.unwrap_or_default().to_string(),
-                        };
+                            batch_id,
+                        );
                         // limits 超限审批同是
                         // 同步 ask（auditor 内阻塞等人工裁决/审批超时）——并行
                         // 批撞限同样占死 tokio worker。spawn_blocking 出线程，
@@ -1516,12 +1530,14 @@ impl AgentLoop {
                 // 在 guardian_gate 模块（LSP rename 合成写
                 // 闸同源消费；此前审查决策表只活在本内联块，语义与原块一致，
                 // ⛔ 文案原样迁移）。
-                let approval_ctx = nemesis_security::auditor::ApprovalContext {
-                    channel: context.channel.clone(),
-                    chat_id: context.chat_id.clone(),
-                    session_key: context.session_key.clone(),
-                    ..Default::default()
-                };
+                // BUG-20261204-027：统一装配点（此前 ..Default 漏
+                // sender_id/tool_args/batch_id——guardian 卡丢 diff 预览、
+                // 并行批不聚合、审计丢发起人）。
+                let approval_ctx = dispatch_approval_ctx(
+                    context,
+                    serde_json::from_str(&tool_call.arguments).unwrap_or(serde_json::Value::Null),
+                    batch_id,
+                );
                 if let crate::guardian_gate::GuardianGate::Blocked(text) =
                     crate::guardian_gate::guardian_gate(
                         security,
@@ -2010,18 +2026,14 @@ impl AgentLoop {
                                     "本调用将把声明槽位（{fields_csv}）中的 vault: 凭据引用解析为真值后随本次 {} 调用发出（如 HTTP 首跳）。若目标是外部地址，凭据可能外泄。批准=本次调用携带凭据执行；拒绝=调用不执行。",
                                     call.name
                                 );
-                                let approval_ctx = nemesis_security::auditor::ApprovalContext {
-                                    channel: ctx.channel.clone(),
-                                    chat_id: ctx.chat_id.clone(),
-                                    sender_id: ctx.user.clone(),
-                                    session_key: ctx.session_key.clone(),
-                                    tool_args: serde_json::from_str(&call.arguments)
+                                // 并行批内凭据卡同批号聚合
+                                // （BUG-20261204-027 统一装配点）。
+                                let approval_ctx = dispatch_approval_ctx(
+                                    &ctx,
+                                    serde_json::from_str(&call.arguments)
                                         .unwrap_or(serde_json::Value::Null),
-                                    // 并行批审批聚合（第三层）：凭据发卡
-                                    // 同批号——并行批内的凭据确认卡同属一批，
-                                    // 聚合卡一次裁决全批。空串 = 串行路径单卡。
-                                    batch_id: batch_id.clone().unwrap_or_default(),
-                                };
+                                    batch_id.as_deref(),
+                                );
                                 match auditor.request_credential_use_approval(
                                     &call.name,
                                     &reason,

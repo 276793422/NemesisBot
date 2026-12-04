@@ -645,3 +645,35 @@ async fn mcp_discover_stdio_command_hits_process_deny_rule_e2e() {
         "url 臂不得被 process 规则误伤，实际: {out}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261204-027 回归锁：dispatch 族审批卡 ApprovalContext 统一装配点
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dispatch_approval_ctx_fills_all_six_fields() {
+    // guardian 二审路径曾以 ..Default::default() 漏接 sender_id/tool_args/
+    // batch_id 三字段：审批卡丢 diff 预览（tool_args 是预览唯一数据源）、
+    // 并行批内不进批聚合（前端按 batch_id 过滤）、审计丢发起人。装配点
+    // 必须六字段全填（与 pipeline 主路径/limits/凭据路径对称）。
+    let ctx = sec_ctx();
+    let tool_args = serde_json::json!({"path": "/tmp/x", "content": "hi"});
+
+    let got = dispatch_approval_ctx(&ctx, tool_args.clone(), Some("batch-abc"));
+    assert_eq!(got.channel, "web");
+    assert_eq!(got.chat_id, "chat-1");
+    assert_eq!(got.sender_id, "covuser", "发起人必须随行（审计记录用）");
+    assert_eq!(got.session_key, "agent:main:session:seccov");
+    assert_eq!(
+        got.tool_args, tool_args,
+        "args 必须透传（卡片 diff 预览数据源）"
+    );
+    assert_eq!(
+        got.batch_id, "batch-abc",
+        "并行批内必须带批号（批聚合过滤键）"
+    );
+
+    let got_serial = dispatch_approval_ctx(&ctx, serde_json::Value::Null, None);
+    assert_eq!(got_serial.batch_id, "", "串行路径批号为空 = 单卡，不进聚合");
+    assert_eq!(got_serial.tool_args, serde_json::Value::Null);
+}

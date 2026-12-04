@@ -450,14 +450,11 @@ async fn gate_and_write(
     }
 
     if let Some(security) = security {
-        let approval_ctx = nemesis_security::auditor::ApprovalContext {
-            channel: context.channel.clone(),
-            chat_id: context.chat_id.clone(),
-            session_key: context.session_key.clone(),
-            ..Default::default()
-        };
         for (f, resolved) in &in_scope {
             let args = serde_json::json!({"path": resolved, "content": f.new_text});
+            // BUG-20261204-027：统一装配点随循环逐文件构造（此前
+            // ..Default 漏 sender_id/tool_args——guardian 卡丢预览/发起人）。
+            let approval_ctx = crate::r#loop::dispatch_approval_ctx(context, args.clone(), None);
             let invocation = nemesis_security::types::ToolInvocation {
                 tool_name: "write_file".to_string(),
                 args: args.clone(),
