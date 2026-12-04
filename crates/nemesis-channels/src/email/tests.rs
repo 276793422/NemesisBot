@@ -1764,3 +1764,133 @@ async fn b019_start_stop_maintain_base_running_flag_and_guard_duplicate_start() 
         "stop 后 trait is_running 必须为 false"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261204-018：dedup 命中副本标读收口——同 Message-ID 新 UID 重投副本
+// 不 STORE 则永远 UNSEEN（运行期每轮重拉 headers；重启后内存去重清零 →
+// 副本被完整重处理 = 重复发布）。
+// ---------------------------------------------------------------------------
+
+/// 重投形态假 IMAP（accept 循环，每轮 poll 一条新连接）：uid 1 带非空
+/// Message-ID <m1@example.com>，STORE uid 1 成功后置 `first_store_done`——
+/// 其后 SEARCH 恒返回 uid 2（同 Message-ID 的重投副本，模拟服务器上永远
+/// UNSEEN 的副本），直到客户端对 uid 2 发 STORE（副本标读）才置 `seen`
+/// → SEARCH 返回空。返回 `dup_store_seen` 供断言「副本是否被标读」。
+async fn spawn_fake_imap_dup_uid() -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dup_store_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let first_store_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_srv = seen.clone();
+    let dup_srv = dup_store_seen.clone();
+    let first_srv = first_store_done.clone();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            let (rd, mut wr) = stream.into_split();
+            let mut rd = BufReader::new(rd);
+            let mut line = String::new();
+            if wr.write_all(b"* OK IMAP4rev1 ready\r\n").await.is_err() {
+                return;
+            }
+            loop {
+                line.clear();
+                if rd.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let resp = if line.contains("LOGIN") {
+                    "NB001 OK LOGIN\r\n".to_string()
+                } else if line.contains("SELECT") {
+                    "NB002 OK SELECT\r\n".to_string()
+                } else if line.contains("SEARCH") {
+                    if seen_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                        "* SEARCH\r\nNB003 OK SEARCH\r\n".to_string()
+                    } else if first_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                        "* SEARCH 2\r\nNB003 OK SEARCH\r\n".to_string()
+                    } else {
+                        "* SEARCH 1\r\nNB003 OK SEARCH\r\n".to_string()
+                    }
+                } else if line.contains("BODY[HEADER") {
+                    "* 1 FETCH (BODY[HEADER.FIELDS (SUBJECT FROM MESSAGE-ID)] {85}\r\n\
+                     From: Alice <alice@example.com>\r\n\
+                     Subject: Hello there\r\n\
+                     Message-ID: <m1@example.com>\r\n\
+                     )\r\n\
+                     NB004 OK FETCH\r\n"
+                        .to_string()
+                } else if line.contains("BODY[TEXT]") {
+                    "* 1 FETCH (BODY[TEXT] {10}\r\nHello body\r\n)\r\nNB005 OK FETCH\r\n"
+                        .to_string()
+                } else if line.contains("STORE") {
+                    if line.contains("STORE 2") {
+                        dup_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                        seen_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                    } else {
+                        first_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    "NB006 OK STORE\r\n".to_string()
+                } else if line.contains("LOGOUT") {
+                    "NB007 OK LOGOUT\r\n".to_string()
+                } else {
+                    "NB999 OK\r\n".to_string()
+                };
+                if wr.write_all(resp.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    (addr, dup_store_seen)
+}
+
+/// 修复前红证形态：第 2 轮 poll 起 SEARCH 恒返回重投副本 uid 2（同
+/// Message-ID）→ dedup 命中 `continue` 在 STORE 之前 → 副本永不标读，
+/// `dup_store_seen` 恒 false（且服务器侧永远 UNSEEN = 真实部署里每轮重拉
+/// headers、重启后重发布）。修复后：dedup 命中对副本 best-effort STORE
+/// \Seen → 服务器侧循环收口，窗口内恰好 1 条发布。
+#[tokio::test]
+async fn test_poll_loop_dedup_hit_marks_duplicate_uid_seen() {
+    let (addr, dup_store_seen) = spawn_fake_imap_dup_uid().await;
+    let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+    let ch = EmailChannel::new(store_gate_config(addr), tx).unwrap();
+    ch.start().await.unwrap();
+
+    // 第 1 轮 poll：原投递完整处理并发布。
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("first delivery must publish within 5s")
+        .unwrap();
+    assert_eq!(first.content, "Hello body");
+
+    // 窗口 ≥ 3 轮 poll（1s 间隔）：第 2 轮 dedup 命中（修复后 STORE 标读
+    // 副本）、第 3 轮 SEARCH 空。进程内去重保证副本零重发布。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3500);
+    let mut count = 0usize;
+    while std::time::Instant::now() < deadline {
+        let remain = deadline.saturating_duration_since(std::time::Instant::now());
+        match tokio::time::timeout(remain, rx.recv()).await {
+            Ok(Ok(_)) => count += 1,
+            _ => break,
+        }
+    }
+    assert_eq!(
+        count, 0,
+        "duplicate-copy polls must not republish (in-memory dedup), got {count}"
+    );
+    assert!(
+        dup_store_seen.load(std::sync::atomic::Ordering::SeqCst),
+        "dedup hit must STORE \\Seen on the duplicate UID (server-side close); \
+         pre-fix the copy stays UNSEEN forever (per-poll header refetch + \
+         full reprocess after restart = duplicate publish)"
+    );
+
+    ch.stop().await.unwrap();
+}

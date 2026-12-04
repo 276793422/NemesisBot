@@ -758,11 +758,21 @@ impl EmailChannel {
                                             // 之外 = 静默永久丢失；修后语义 = 延迟一轮
                                             // 整体重试。空串不可作键："" 键会让所有无
                                             // Message-ID 邮件互相误吞。）
-                                            {
+                                            let is_dup = {
                                                 let map = seen_uids.read();
-                                                if !message_id.is_empty() && map.contains_key(&message_id) {
-                                                    continue;
-                                                }
+                                                !message_id.is_empty() && map.contains_key(&message_id)
+                                            };
+                                            if is_dup {
+                                                // BUG-20261204-018：dedup 命中副本标读收口——
+                                                // 同 message_id 新 UID 重投副本永不发布，但不
+                                                // 标读则永远 UNSEEN（运行期每轮重拉 headers +
+                                                // 重启后去重清零 → 副本完整重处理 = 重复发布）。
+                                                // 此前已走完全路径才入表，标读零丢失面。判定
+                                                // 先收成 owned bool：guard 不活过 await。
+                                                let _ = conn
+                                                    .send_command(&uid_store_seen_cmd(&uid))
+                                                    .await;
+                                                continue;
                                             }
 
                                             // UID FETCH body（失败必须
