@@ -837,10 +837,14 @@ impl EmailChannel {
                                             // 每轮 poll 重复 FETCH + 重复发布（READ-ONLY
                                             // 邮箱等持续失败形态 = 默认 30s 一条的无限重复
                                             // 风暴）。修后：发布 ⟹ STORE 成功 ⟹ 下轮
-                                            // SEARCH UNSEEN 不再返回 = 恰好一次结构性成立；
-                                            // 瞬时失败退化为延迟一轮重试。非空 message_id
-                                            // 的 seen_uids 入表同步推迟到此点（承诺点入表
-                                            // =「本轮必发布或下轮可重试」）。
+                                            // SEARCH UNSEEN 不再返回 = 结构性不重复；
+                                            // STORE 失败 continue 在入表前 = 下轮可重试。
+                                            // 非空 message_id 的 seen_uids 入表同步推迟
+                                            // 到此点。BUG-20261204-020：原注释「恰好一次
+                                            // 结构性成立 / 本轮必发布或下轮可重试」过度
+                                            // 承诺——STORE 成功后发布步失败（bus send Err
+                                            // 仅 warn）= 本轮丢信且无重试，结构性保证是
+                                            // 至多一次。
                                             if conn
                                                 .send_command(&uid_store_seen_cmd(&uid))
                                                 .await
