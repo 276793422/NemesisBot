@@ -577,15 +577,14 @@ pub(crate) fn append_peer_to_file_with_name_locked(
     // Load existing content or start with an empty table
     let mut doc: toml::Value = if path.exists() {
         let content = nemesis_utils::fsutil::read_config_string(path)?;
-        match content.parse::<toml::Value>() {
-            Ok(v) => v,
-            Err(_) => {
-                // File is corrupt — fall back to a fresh table. Better than
-                // blocking the user from adding peers; they can investigate
-                // the original file from backups if needed.
-                toml::Value::Table(toml::value::Table::new())
-            }
-        }
+        content.parse::<toml::Value>().map_err(|e| {
+            // BUG-20261204-051：corrupt 回落空表再写回会抹掉 [node] 段与
+            // 全部手编 peers，改诚实报错（对齐 remove_peer corrupt 跳过语义）。
+            ConfigError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("peers.toml parse failed, not overwriting: {}", e),
+            ))
+        })?
     } else {
         toml::Value::Table(toml::value::Table::new())
     };
