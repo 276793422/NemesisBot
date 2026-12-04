@@ -383,6 +383,55 @@ async fn read_actions_allow_numeric_count_and_plain_paths() {
     );
 }
 
+// --- NB-52 取证摩擦修复：`--` 分隔符（纯语法 token）放行 ----------------------
+//
+// `--` 是 git「选项区结束/路径区开始」标准分隔符，不携带执行语义；与
+// `--output`/`--ext-diff`（真写/执行原语）同槽一刀切是守卫误伤——评审员
+// 标准备证写法 `git diff -- <path>` 被拒。修后：`--` 放行，且其后所有
+// token git 只按路径解析（零选项语义），`-` 开头的怪文件名也照常通过；
+// `--` **之前**的带语义选项照旧拒绝。
+#[tokio::test]
+async fn read_actions_allow_double_dash_path_separator() {
+    let tmp = TempDir::new().unwrap();
+    assert!(init_repo(tmp.path()), "git must be available");
+    write_file(tmp.path(), "f.txt", "hello\n");
+    let tool = GitTool::new(tmp.path().to_string_lossy().to_string());
+
+    run(&tool, r#"{"action":"add","paths":"f.txt"}"#)
+        .await
+        .unwrap();
+    run(&tool, r#"{"action":"commit","message":"c1"}"#)
+        .await
+        .unwrap();
+
+    // 标准备证写法 `diff -- <path>` 放行。
+    let diff = run(&tool, r#"{"action":"diff","args":"-- f.txt"}"#)
+        .await
+        .expect("standard `-- <path>` form must be allowed");
+    assert!(
+        !diff.contains("does not accept"),
+        "`-- f.txt` must pass through, got: {diff}"
+    );
+
+    // `--` 之后 `-` 开头 token 是路径（git 只按路径解析）——放行。
+    let log = run(&tool, r#"{"action":"log","args":"-- -weird-name"}"#)
+        .await
+        .expect("tokens after `--` are paths, not options");
+    assert!(
+        !log.contains("does not accept"),
+        "post-`--` tokens must bypass option guard, got: {log}"
+    );
+
+    // `--` **之前**的带语义选项照旧拒绝（`--` 不构成走私通道）。
+    let err = run(&tool, r#"{"action":"diff","args":"--output=x -- f.txt"}"#)
+        .await
+        .expect_err("option before `--` must still be rejected");
+    assert!(
+        err.contains("does not accept option"),
+        "pre-`--` option must be rejected, got: {err}"
+    );
+}
+
 // --- BUG-20261124-009：写动作专用参数值的选项走私封死 -------------------------
 //
 // enum 白名单 + 专用键只挡 free-form `args`；**值本身**仍可走私 git 选项：
