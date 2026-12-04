@@ -736,7 +736,7 @@ pub struct BoardAskNotice {
 /// connector invoke 用 `RequestContext::new("flow-engine",...)`——合成通道
 /// 名不在 ChannelManager 的 allowed-channels 白名单里，卡片 `bus.publish_
 /// outbound("flow-engine",...)` 无投递面 = 静默丢弃，ask 无声等满超时被拒
-/// （journal 实证三卡 broker='channel'，与 的 cluster 通道同族问题）。
+/// （journal 实证三卡 broker='channel'，与的 cluster 通道同族问题）。
 /// 装配点注入出站白名单后：**不在册的通道名一律落默认管理器**（Dashboard
 /// 卡，approval.pending/respond 可达），安全语义不旁路；未注入 = 维持旧
 /// 白名单语义（测试形态兼容）。

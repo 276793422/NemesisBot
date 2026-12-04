@@ -396,7 +396,7 @@ pub struct LogsTtlConfig {
     /// PTY 终端全 I/O 审计（`logs/terminal/`，**含回显密码**，敏感面最短）。
     /// 默认 7。
     pub terminal: u64,
-    /// 对话账本（`logs/event_ledger/`；**删除条件 = 超龄 且 末行
+    /// 对话账本（`logs/event_ledger/`；**删除条件 = 超龄且末行
     /// op==append**——truncate/fork 行携带 chat_log 的唯一旁证正文，
     /// 末行非 append 保留）。默认 30。
     pub event_ledger: u64,

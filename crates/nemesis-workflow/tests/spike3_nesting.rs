@@ -521,7 +521,7 @@ fn test_nested_waiting_data_model() {
     println!("  - 文档明确,UI(阶段 3)可加'级联 resume'按钮");
 
     // 验证:parent_execution_id 字段足够支持未来"级联 resume"功能
-    // 即使 不实现,数据模型已支持
+    // 即使不实现,数据模型已支持
     let parent_of_b = store.latest("exec-B").unwrap().parent_execution_id;
     assert_eq!(parent_of_b, Some("exec-A".to_string()));
     println!("\n✓ parent_execution_id 字段足够支持未来级联 resume,数据模型正确");

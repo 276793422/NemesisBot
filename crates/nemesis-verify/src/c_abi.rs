@@ -6,13 +6,13 @@
 //! # 当前状态
 //! - `nv_verify_target` / `nv_verify_current_exe` / `nv_self_verify`：v4
 //!   Authenticode 管线——PE 载体定位走 Certificate Table（DLL 自验
-//!   同管线），ELF/raw 走 v4 footer 载体；nv_* 签名与返回码 形态不变。
+//!   同管线），ELF/raw 走 v4 footer 载体；nv_* 签名与返回码形态不变。
 //! - **根锚注入**：单一权威 = [`crate::builtin_root_anchors`]（lib.rs）——
 //!   编译期 `NEMESIS_BUILD_ROOT_ANCHOR`（根证书 SHA-256 指纹 hex）优先，
 //!   fallback 运行时 `NEMESIS_ROOT_ANCHOR`；两者皆缺/非法 = 空锚集 → `NV_UNTRUSTED`。
 //! - `nv_self_verify`：读 DLL 字节 + `verify_bytes`（Valid→0，非
-//!   Valid→-4，无锚→-5）；防 patch/防替换等 DLL 自身安全仍是 后续独立命题。
-//! - 查看接口（`nv_list_signatures` / `nv_get_signature`）： 起 v4（view
+//!   Valid→-4，无锚→-5）；防 patch/防替换等 DLL 自身安全仍是后续独立命题。
+//! - 查看接口（`nv_list_signatures` / `nv_get_signature`）：起 v4（view
 //!   判据同源，不下结论）。
 
 use crate::verify;

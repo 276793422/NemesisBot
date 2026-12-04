@@ -119,7 +119,7 @@ fn roundtrip_full_profile() {
     let s = serde_json::to_string(&p).unwrap();
     let p2: Profile = serde_json::from_str(&s).unwrap();
     assert_eq!(p, p2);
-    // 总控 的 JSON 键形态："type" 字段与枚举 snake_case 都要还原。
+    // 总控的 JSON 键形态："type" 字段与枚举 snake_case 都要还原。
     assert_eq!(
         p2.data_structures[0].fields[2].type_,
         FieldType::parse("char[32]").unwrap()

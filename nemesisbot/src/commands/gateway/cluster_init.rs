@@ -4,7 +4,7 @@
 // 单参（重排的动机）。原文自 run() 逐字迁入，仅三处机械改写：fn 体包裹、
 // ctx 依赖项影子重绑、末尾 ClusterWiring 构造。
 //
-// ClusterWiring 字段 = 实测逃逸本块、被下游相位消费的完整集合。计划 表
+// ClusterWiring 字段 = 实测逃逸本块、被下游相位消费的完整集合。计划表
 // 列十项的差异如实说明：cluster/task_list/work_queue/persister 随
 // cluster_adapter_refs 四元组整体传递（下游仅以元组消费，独立字段会成为
 // dead_code 违 clippy -D）；node_id/node_name 消费不出块（末注，
@@ -423,7 +423,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                 let rpc_port =
                     nemesis_cluster::cluster_config::resolve_peer_rpc_port(val, udp_port);
                 // iroh-only 条目不依赖 rpc_port 寻址（node_id 即地址，
-                // primary 不拼 port）——缺省给非 0 占位过 闸（rpc_port
+                // primary 不拼 port）——缺省给非 0 占位过闸（rpc_port
                 // ==0 视为 unusable 记录会被拒绝入册）。
                 let rpc_port = if addr.starts_with("iroh:") && rpc_port == 0 {
                     1
@@ -703,7 +703,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
 
         // --- /-（看板项目档案 goal）：分块档案传输栈 ---
         // 收件 sink（inbox 落地 + manifest 核验 + master 护栏）与发件
-        // outbox（worker 推送循环）。 护栏初值读 board.archive.max_transfer_bytes，
+        // outbox（worker 推送循环）。护栏初值读 board.archive.max_transfer_bytes，
         // 热刷新循环在 handler 注册段启动。on_landed/on_overlimit 回调 =
         // board_archive_ingest（无处安置诚实留收件箱，不删不弃）。
         #[cfg(all(feature = "board", feature = "cluster"))]
@@ -1527,7 +1527,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
 
         // --- F-（真机）：停车场周期兜底 sweep ticker ---
         // 停车场 sweep 此前只有边沿触发（announce 回调 / 派发落定重估波）。
-        // 真机实证：announce 单向不可达（跨子网 UDP/防火墙不对称； 探针
+        // 真机实证：announce 单向不可达（跨子网 UDP/防火墙不对称；探针
         // 走 RPC 让节点照常 Online——高度迷惑）+ 稳态在线（无 Offline→Online
         // 翻转）+ 无派发落定时，停车场**永不重估**——停车单/reopen 单无限期
         // 滞留且零反馈（实证：reopen 后 10+ 分钟零动静）。补 30s 周期
@@ -1772,7 +1772,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                 );
                 // worker 交付分支证据（可选字段，serde 兼容——
                 // 旧 worker 无此字段不炸；只认 object 形态）→ deliveries
-                // 台账入账（幂等键 `{task_id}:branch`， 恢复轮询重复回调
+                // 台账入账（幂等键 `{task_id}:branch`，恢复轮询重复回调
                 // = 幂等静默）。Ok(false) 不重复记账，Err warn 不阻断路由。
                 let delivery = payload.get("delivery").filter(|v| v.is_object());
                 #[cfg(feature = "security")]
@@ -2047,7 +2047,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                 if !task_id.is_empty() && !is_board_task {
                     // 集群续行归属：回调 source 是节点 ID——
                     // 徽章要人读名字，注册表在线时换名；查不到（对端已逐出/
-                    // 老恢复快照）回退原 ID（诚实显示）。 恢复发布点在
+                    // 老恢复快照）回退原 ID（诚实显示）。恢复发布点在
                     // nemesis-cluster 内无注册表句柄，保持 ID 直传。
                     let source_display = cluster_for_cb
                         .get_peer(source_node)
@@ -2063,7 +2063,11 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                     // 结果组装消费）。
                     let inbound =
                         nemesis_types::channel::InboundMessage::continuation(
-                            format!("cluster_continuation:{}", task_id),
+                            format!(
+                                "{}{}",
+                                nemesis_types::constants::CLUSTER_CONTINUATION_PREFIX,
+                                task_id
+                            ),
                             String::new(),
                             fail_text.to_string(),
                         )
@@ -2256,7 +2260,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                             None
                         };
 
-                        // b：派发前落占位续行快照——崩溃后 重建（扫
+                        // b：派发前落占位续行快照——崩溃后重建（扫
                         // rpc_cache 登记 Pending）+ 恢复轮询至少能诚实收口；
                         // peer_id 随行（恢复时才知道 poll 该问谁）。正式快照
                         // （AgentLoop 存续行快照，同 task_id）会覆盖它。

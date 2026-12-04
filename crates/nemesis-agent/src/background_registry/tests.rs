@@ -744,7 +744,7 @@ async fn background_kill_ladder_terminates_stubborn_job_end_to_end() {
 }
 
 /// 回归锁：background_start 的平台 shell 与 ExecTool
-/// 「同语义」（本模块注释原文），语义含 环境凭据剥离——此前漏接。
+/// 「同语义」（本模块注释原文），语义含环境凭据剥离——此前漏接。
 /// 敏感探针变量必须剥、非敏感探针必须可见（探针管道自证）。
 #[tokio::test]
 async fn build_platform_shell_strips_sensitive_env() {

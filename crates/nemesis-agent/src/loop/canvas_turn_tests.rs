@@ -1,5 +1,5 @@
 // canvas 块终答检出 → CanvasOpen 事件 / 语法错误回灌自纠 /
-// 回灌预算耗尽诚实放行 的轮级集成测试。
+// 回灌预算耗尽诚实放行的轮级集成测试。
 //
 // 覆盖面：
 // ① 终答含合法 ```canvas 块 → agent_event_tx 广播 CanvasOpen（html/index/

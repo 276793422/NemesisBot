@@ -259,21 +259,39 @@ impl SkillsLoader {
     ///
     /// Priority order: workspace -> global -> builtin.
     pub fn load_skill(&self, name: &str) -> Option<String> {
+        // BUG-20261204-035：两级链接闸（技能目录 + SKILL.md 本体）——
+        // read_to_string 跟随链接，界外全文曾直读进 LLM 注入。路径段
+        // [a-z0-9_-] 等既有校验在 callers 侧，这里按链接面 fail-closed。
+        let readable = |path: &Path| -> Option<String> {
+            let dir_link = path
+                .parent()
+                .and_then(|p| std::fs::symlink_metadata(p).ok())
+                .map(|m| m.is_symlink())
+                .unwrap_or(true);
+            let file_link = std::fs::symlink_metadata(path)
+                .map(|m| m.is_symlink())
+                .unwrap_or(true);
+            if dir_link || file_link {
+                return None;
+            }
+            std::fs::read_to_string(path).ok()
+        };
+
         // 1. Workspace
         let path = self.workspace_skills.join(name).join("SKILL.md");
-        if let Ok(content) = std::fs::read_to_string(&path) {
+        if let Some(content) = readable(&path) {
             return Some(Self::strip_frontmatter(&content));
         }
 
         // 2. Global
         let path = self.global_skills.join(name).join("SKILL.md");
-        if let Ok(content) = std::fs::read_to_string(&path) {
+        if let Some(content) = readable(&path) {
             return Some(Self::strip_frontmatter(&content));
         }
 
         // 3. Built-in
         let path = self.builtin_skills.join(name).join("SKILL.md");
-        if let Ok(content) = std::fs::read_to_string(&path) {
+        if let Some(content) = readable(&path) {
             return Some(Self::strip_frontmatter(&content));
         }
 
@@ -396,6 +414,12 @@ impl SkillsLoader {
                 Err(_) => continue,
             };
             let path = entry.path();
+
+            // BUG-20261204-035：链接条目跳过——junction 过 is_dir()（跟随）
+            // 曾把界外目录当技能，frontmatter 经 scan_single_skill 注入 LLM。
+            if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                continue;
+            }
 
             if !path.is_dir() {
                 continue;
@@ -615,6 +639,12 @@ impl SkillsLoader {
         for entry in entries {
             let entry = entry.map_err(NemesisError::Io)?;
             let path = entry.path();
+
+            // BUG-20261204-035：链接条目跳过（static 扫描面同族——安装校验
+            // 链路同样不得把界外目录当技能）。
+            if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                continue;
+            }
 
             if !path.is_dir() {
                 continue;

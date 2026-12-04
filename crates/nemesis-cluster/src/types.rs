@@ -97,7 +97,7 @@ pub struct ExtendedNodeInfo {
     /// serde default 兼容旧 state.toml / 旧 announce。
     #[serde(default)]
     pub security_level: Option<String>,
-    /// 对端自报构建号（git 短 hash； 运行时硬化批）。旧 state.toml /
+    /// 对端自报构建号（git 短 hash；运行时硬化批）。旧 state.toml /
     /// 旧 announce 无此字段 → serde default 空 = 未宣告（同 professions
     /// 先例）。Dashboard 节点面展示，三机换装偏斜一眼可见。
     #[serde(default)]

@@ -6,7 +6,7 @@
 //! 缺失回内嵌模板，首装释放），代码零硬编码 URL。统一入口
 //! [`install_qemu_for_host_workspace`] 按宿主键取条目后按 `kind` 分派：
 //! - `archive`：ranged 并行下载 → SHA-512 双锚校验（钉值 + 上游 sidecar）→
-//!   7z 免安装直解（未运行安装器， 实证直跑）→ 最小文件集定位 →
+//!   7z 免安装直解（未运行安装器，实证直跑）→ 最小文件集定位 →
 //!   落位 `<ws>/tools/vm/runtime/qemu/` → manifest 钉基线；
 //! - `packages`：包管理器链按宿主分臂——Linux apt/dnf（免密 sudo 探测 +
 //!   非交互安装）、Windows MSYS2 pacman（CLANGARM64，ARM64 宿主原生包源）、
@@ -21,7 +21,7 @@
 //! 不支持 = 诚实单线回落。总长对账 Content-Length，全部完成后 SHA-512。
 //!
 //! 关闭态铁律不变：本模块所有函数只在用户显式触发安装时被调用
-//! （CLI `vm install` / WSAPI `vm.install_qemu`， 接线）；VM 总开关
+//! （CLI `vm install` / WSAPI `vm.install_qemu`，接线）；VM 总开关
 //! `executor.vm.enabled=false` 时命令族诚实拒绝。
 
 use std::path::{Path, PathBuf};
@@ -30,7 +30,7 @@ use anyhow::{Context, Result, bail};
 
 use super::qemu_config::{QemuInstallKind, QemuPlatformEntry};
 
-/// 默认并行分块数（weilnetz 单连接 ~20KB/s，12 路 ~5min/197MB， 实测口径）。
+/// 默认并行分块数（weilnetz 单连接 ~20KB/s，12 路 ~5min/197MB，实测口径）。
 pub const DEFAULT_PARALLEL: usize = 12;
 
 /// 单块读超时（连接假死检测——每读一段 120s 无进展即失败重试整块）。

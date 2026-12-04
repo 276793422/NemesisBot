@@ -686,7 +686,9 @@ impl Tool for HostBrowserTool {
     /// fail-closed CRITICAL）——spawn=network_request（拉起外部进程访问
     /// 网络）、tabs/close_tab/close_browser=internal（会话簿记面）。
     /// navigate=network_request / click·type·key·scroll=network_upload /
-    /// extract·screenshot·wait + DOM 只读三动作=internal /
+    /// extract·wait + DOM 只读三动作=internal / screenshot=file_write
+    /// （BUG-20261204-003：效果面=落盘写 uploads/browser/*.png，旧
+    /// internal 档让 plan 只读闸与管线双看漏）/
     /// run_script=process_exec + **强制人工审批**（卡片展示完整脚本，跳过
     /// 「总是允许」规则表）。
     ///

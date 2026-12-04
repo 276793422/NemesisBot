@@ -728,7 +728,7 @@ fn test_lint_dir_skips_non_surface_files() {
 }
 
 /// 非 UTF-8 的 surface 文件必须字节读 + lossy 兜底扫描——恶意载荷塞一个
-/// 无效字节即可整体逃过 可执行面扫描是盲区复活（记账/签名面都是字节读，
+/// 无效字节即可整体逃过可执行面扫描是盲区复活（记账/签名面都是字节读，
 /// 扫描面不允许编码形态逃逸）。
 #[test]
 fn test_lint_dir_non_utf8_script_still_scanned() {

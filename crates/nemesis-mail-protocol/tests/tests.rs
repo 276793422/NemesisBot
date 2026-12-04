@@ -353,3 +353,38 @@ fn test_trailing_literal_size_shapes() {
     assert_eq!(trailing_literal_size("From: admin{1}@example.com"), None);
     assert_eq!(trailing_literal_size("Subject: {urgent} server down"), None);
 }
+
+#[test]
+fn test_parse_email_headers_header_shape_line_with_trailing_digits_kept() {
+    // BUG-20261204-019：头字段形态行行尾恰为 {纯数字}（模板/编号类主题
+    // 实务形态 `Subject: 月报{2026}`）不得被 literal 锚定吞掉——literal
+    // 声明行在协议位置恒为响应骨架（`* N FETCH …` / tagged 行），不以
+    // RFC 5322 头字段形态起头；头形态行豁免后照常进头解析。修复前该行
+    // 被跳过 = Subject 槽静默空（BUG-20261202-018「静默吞」同族残余，
+    // 违反其「宁可误保不误吞」哲学）。
+    let responses = vec![
+        "* 1 FETCH (UID 1 BODY[HEADER] {88}".to_string(),
+        "From: alice@example.com".to_string(),
+        "Subject: 月报{2026}".to_string(),
+        "Message-ID: <m9@example.com>".to_string(),
+        ")".to_string(),
+    ];
+    let (from, subject, message_id, _) = parse_email_headers(&responses);
+    assert_eq!(from, "alice@example.com", "got: {from:?}");
+    assert_eq!(subject, "月报{2026}", "got: {subject:?}");
+    assert_eq!(message_id, "m9@example.com", "got: {message_id:?}");
+}
+
+#[test]
+fn test_parse_email_headers_skeleton_literal_still_skipped_with_colon_free_shape() {
+    // 019 豁免不得反向破坏锚定：非头形态（无冒号）+ 行尾 {N} 照跳。
+    let responses = vec![
+        "* 1 FETCH (UID 1 BODY[HEADER] {52}".to_string(),
+        "From: alice@example.com".to_string(),
+        "Subject: {just} plain".to_string(),
+        ")".to_string(),
+    ];
+    let (from, subject, _, _) = parse_email_headers(&responses);
+    assert_eq!(from, "alice@example.com", "got: {from:?}");
+    assert_eq!(subject, "{just} plain", "got: {subject:?}");
+}

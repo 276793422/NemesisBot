@@ -539,6 +539,16 @@ pub(super) fn build_shared_tool_config(
             .as_ref()
             .map(|s| s.manage_approval)
             .unwrap_or(false),
+        // BUG-20261204-044：install_skill 工具面的主配置 skills 安全策略
+        // 快照（allow_unsigned/版本龄）。None（config 无 skills 段）= 工具
+        // 缺省放行，与接线前行为一致。
+        skills_install_policy: cfg.skills.as_ref().map(|s| {
+            nemesis_agent::loop_tools::SkillsInstallPolicy {
+                allow_unsigned: s.allow_unsigned,
+                min_age_days: s.min_age_days,
+                min_age_policy: s.min_age_policy.clone(),
+            }
+        }),
         // (half): opt-in claude_code delegation tool.
         claude_code_tool_enabled: cfg.agents.claude_code_tool.enabled,
         claude_code_tool_timeout_secs: cfg.agents.claude_code_tool.timeout_secs,
@@ -1243,8 +1253,8 @@ pub(super) fn persistent_resolve_by(
 /// 落库后下一次调用即生效，无需重建 loop—— ⑦「上层无感切档」的实现锚）：
 /// - `vm` → manager 的 VM 后端槽（未装配 = `Unavailable`，上层回落 per-call
 ///   并 info 留痕——与「开关关」同语义的诚实降级）；
-/// - `process` / manager 未装 / 读库失败 → 进程档（保守默认， 行为不变；
-///   off-state 记录默认全 `process`，行为与 字节一致）。
+/// - `process` / manager 未装 / 读库失败 → 进程档（保守默认，行为不变；
+///   off-state 记录默认全 `process`，行为与字节一致）。
 ///
 /// 进程监督器 Arc 在 loop 建成时捕获；VM 槽经 manager **每调用现取**——
 /// VM supervisor 装配晚于 loop 构建（post_agent 晚注入纪律），静态绑定必空。
@@ -1298,7 +1308,7 @@ impl nemesis_agent::remote_executor_tool::PersistentExecutor for BackendRoutingE
 /// None = 无 supervisor 形态（headless run / acp / 测试），工厂跳过挂接。
 /// 第 4 步起 executor 一律经档位路由执行器（per-agent `runtime_backend`
 /// 现读分派 vm/process——VM 槽缺席时 VM 档记 Unavailable 回落 per-call，
-/// 进程档行为与 一致）。
+/// 进程档行为与一致）。
 pub(super) fn persistent_route_for(
     shared: &SharedResources,
     resolve: std::sync::Arc<dyn Fn() -> Option<(String, std::path::PathBuf)> + Send + Sync>,

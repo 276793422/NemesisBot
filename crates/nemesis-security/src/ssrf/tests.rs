@@ -117,7 +117,7 @@ fn test_private_ip_blocked() {
 // =======================================================================
 
 /// `:ffff:127.0.0.1` 等映射形态在双栈 socket 上按内嵌 IPv4 连接；
-/// 不归一则 std 的 分类（is_loopback 只认:1 等）全部漏放 —— SSRF
+/// 不归一则 std 的分类（is_loopback 只认:1 等）全部漏放 —— SSRF
 /// 旁路。修复后分类必须与内嵌 IPv4 同判。
 #[test]
 fn test_ipv4_mapped_ipv6_blocked() {
@@ -180,13 +180,13 @@ fn test_ipv4_compatible_ipv6_blocked() {
     assert!(guard.check_ip("2001:4860:4860::8888").is_ok());
 }
 
-/// 真 IPv6 不受归一影响：公网 字面量（非映射、非保留）照常放行。
+/// 真 IPv6 不受归一影响：公网字面量（非映射、非保留）照常放行。
 #[test]
 fn test_real_ipv6_unaffected_by_mapping_normalization() {
     let guard = Guard::new(SsrfConfig::default()).unwrap();
     // 2606:4700:1111（公网单播）——check_ip 不做 DNS，纯分类。
     assert!(guard.check_ip("2606:4700::1111").is_ok());
-    // 真 公网同样放行。
+    // 真公网同样放行。
     assert!(guard.check_ip("93.184.216.34").is_ok());
 }
 
@@ -305,7 +305,7 @@ fn test_from_enabled_with_allowlist_passes_loopback() {
             .resolve_and_validate_collect("http://127.0.0.1:18094/quote")
             .is_ok()
     );
-    // 白名单外回环地址（1）不受放行影响
+    // 白名单外回环地址（::1）不受放行影响
     assert!(guard.validate_url("http://[::1]:9/pwn").is_err());
 
     let plain = Guard::from_enabled(true);

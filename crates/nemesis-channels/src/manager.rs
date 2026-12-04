@@ -17,7 +17,7 @@ use nemesis_types::error::{NemesisError, Result};
 use crate::base::Channel;
 use nemesis_types::channel::InboundMessage;
 
-// 内部通道清单（原 const 已删， 收编）：cli/system/subagent
+// 内部通道清单（原 const 已删，收编）：cli/system/subagent
 // 这类内部通道的消息由 agent loop 等子系统静默消费，绝不转发给外部通道
 // 适配器。单一真相源在 `nemesis_types::INTERNAL_CHANNELS`，本模块的
 // `is_internal_channel` 直接委托它。

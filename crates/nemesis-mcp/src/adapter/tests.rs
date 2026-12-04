@@ -1029,7 +1029,7 @@ fn test_w4c_sanitize_schema_keeps_existing_additional_properties() {
 async fn test_s1_adapter_execute_unknown_content_type_falls_back_to_raw_text() {
     let mock = MockClient::new("test", vec![]);
     mock.with_call_result(ToolCallResult {
-        // 起 audio 有专属臂（规范 data/mimeType 消费），
+        // audio 有专属臂（规范 data/mimeType 消费），
         // 未知回退臂语义改用真未知类型保留原测试意图。
         content: vec![ToolContent {
             content_type: "custom_binary".to_string(),

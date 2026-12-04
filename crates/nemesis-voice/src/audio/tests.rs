@@ -268,7 +268,7 @@ fn hw_audio_enabled() -> bool {
 
 const HW_AUDIO_SKIP_MSG: &str = "SKIP: 会打开真实输出流（cpal WASAPI 在 CI 虚拟音频设备上播放会 0xc0000005 崩进程，2026-09-01）— 补齐命令：设 NEMESISBOT_VOICE_HW_TESTS=1";
 
-/// CI 虚拟音频栈双保险闸（/09-02 二连崩）：二轮实证崩溃面不止
+/// CI 虚拟音频栈双保险闸（09-02 二连崩）：二轮实证崩溃面不止
 /// 播放流——GitHub runner 上**设备枚举/默认设备查询**（input_devices /
 /// default_input_device）同样挂死 + native AV，且行为随并发时序漂移。
 /// ci.yml 已 `--exclude nemesis-voice` 整体规避；此闸是摘掉 exclude 后的

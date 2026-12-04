@@ -1,7 +1,7 @@
 //! （2026-10-25 加固）：
 //! MCP 工具惰性供给测试——供给闸（lazy on →
 //! tool_defs 无 mcp_* 长尾，有 meta 两件套 mcp_call + mcp_list；tier 白
-//! 名单放行 meta； 补 mcp_list 豁免——查询面被长尾隐藏
+//! 名单放行 meta；补 mcp_list 豁免——查询面被长尾隐藏
 //! 一并裁掉则两步流程无工具可用）、dispatch 解包（真实名重走瀑布、
 //! args 透传、四诚实拒绝臂）、mcp_list dispatch 拦截可见性面
 //! （BUG-20261118-095：hidden/tier 过滤 + 自闸 + registry 真值渲染）、

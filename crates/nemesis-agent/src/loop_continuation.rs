@@ -300,7 +300,7 @@ impl ContinuationStore {
         self.ensure_dir()?;
         let path = self.snapshot_path(&snapshot.task_id);
         let json = serde_json::to_string_pretty(snapshot).map_err(std::io::Error::other)?;
-        // （对齐）：改原子写。此前裸 std::fs:write 直写
+        // （对齐）：改原子写。此前裸 std::fs::write 直写
         // 目标——崩溃/断电落在写中 → 半截 JSON 快照，重启后 load 解析失败
         // 被 warn 跳过，该任务续行与 pending 重建静默丢失。同目录的
         // nemesis-cluster 侧 twin store（「快照损坏会导致续行失败，
@@ -1631,7 +1631,7 @@ pub async fn handle_cluster_continuation<T: ToolLookup>(
     session_store: Option<&SessionStore>,
     vision_supported: bool,
     // 集群续行归属：实际干活的 worker 节点名（回调 metadata
-    // source_node， 恢复发布同款）。缺席 = 旧快照/非集群路径，出站不带。
+    // source_node，恢复发布同款）。缺席 = 旧快照/非集群路径，出站不带。
     source_node: Option<&str>,
     // BUG-20261106-041：全局急停句柄。续行路径（集群 + 后台子代理同构）
     // 在 gate_inbound 被 continuation 前缀拦截、不进主循环 turn-top estop
@@ -1639,6 +1639,12 @@ pub async fn handle_cluster_continuation<T: ToolLookup>(
     // 派发新任务、出站回复，违反「冻结全部 agent 活动」承诺。None（未
     // 接线，测试/极简装配）= 不设闸（行为同旧）。
     estop: Option<&crate::estop::EstopState>,
+    // BUG-20261204-023：续行采样温度与主循环 chat_opts 同源
+    // （agents.defaults.temperature，解析在 loop 侧 `current_temperature`
+    // 完成——本函数不重读 config）。同一对话的续行轮与主循环轮采样参数
+    // 一致（接活前主循环/续行恒 0.7；接活后续行跟随配置值，缺键 0.7
+    // 零漂移）。
+    temperature: f32,
 ) {
     // Generate trace_id for observer event correlation.
     let trace_id = format!(
@@ -1768,7 +1774,7 @@ pub async fn handle_cluster_continuation<T: ToolLookup>(
     // 本 tool_call 在历史里还没有结果）。若这里再 push 真实结果，请求里就
     // 出现同 tool_call_id 的**两条** tool 消息，严格 provider（DeepSeek 等
     // OpenAI 兼容实现）直接 400 拒绝（门 3 实机抓到的 wire 证据）。
-    // 正解是**替换**占位：集群 __ASYNC__ 与 后台两条存档路径同修，
+    // 正解是**替换**占位：集群 __ASYNC__ 与后台两条存档路径同修，
     // 已落盘的旧快照（含占位）同样受益。
     let mut messages = merge_real_tool_result(
         cont_data.messages.clone(),
@@ -1879,6 +1885,8 @@ pub async fn handle_cluster_continuation<T: ToolLookup>(
         // +：cap 用当前阶梯档位（续写再撞顶时翻倍升档）。
         let chat_options = crate::types::ChatOptions {
             max_tokens: Some(saturate_cap_u32(effective_cap)),
+            // BUG-20261204-023：与主循环同源的采样温度（形参透传）。
+            temperature: Some(temperature),
             ..Default::default()
         };
         let mut response = match provider

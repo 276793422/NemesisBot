@@ -34,7 +34,7 @@ pub(crate) fn plugin_ui_library_exists() -> bool {
 ///
 /// （二轮复评）：实现体只依赖 `Arc<dyn ApprovalManager>`（security）
 /// 与 memory trait，零 desktop 依赖——cfg 门从 desktop+memory+security 收窄为
-/// memory+security（memory+security 无 desktop 的裁剪组合此前 编译失败）。
+/// memory+security（memory+security 无 desktop 的裁剪组合此前编译失败）。
 /// memory-without-security 组合无审批闸（本结构体不编译；调用点另有 security
 /// 外层闸），见 scripts/customize/features.toml memory 条目注记。
 #[cfg(all(feature = "memory", feature = "security"))]
@@ -564,7 +564,7 @@ impl nemesis_cluster::cluster::MessageBus for BusToClusterAdapter {
         // 全量流量 = 集群续行回灌（sender 形态 `cluster_continuation:
         // {task_id}`，gate 闸顶前缀臂消费）——continuation() 构造器烤死
         // Continuation 类；sender 前缀由 cluster 侧给定，channel/chat_id
-        // 按桥接来源回填（构造器缺省 system/空 不符）。
+        // 按桥接来源回填（构造器缺省 system/空不符）。
         let mut inbound = nemesis_types::channel::InboundMessage::continuation(
             msg.sender_id,
             String::new(),

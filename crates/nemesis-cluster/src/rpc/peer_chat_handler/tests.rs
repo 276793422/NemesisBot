@@ -1248,6 +1248,114 @@ async fn test_session_key_no_rpc_meta_falls_back_to_chat_id() {
     assert_eq!(task.source.session_key, "cluster_rpc:web:degraded");
 }
 
+/// BUG-20261204-045 回归锁：`{node_id}/{chat_id}` join 的分隔符歧义碰撞。
+///
+/// 修复前 (node="n1", chat="a/b") 与 (node="n1/a", chat="b") 拼出同一
+/// session_key（"cluster_rpc:n1/a/b"）→ 两个不同来源共享同一 B 端会话
+/// （restore_session_history 按它恢复历史 = 跨会话串读），违反本模块
+/// 「Different source nodes → different sessions」隔离契约。可达性：
+/// discovery validate 只查 node_id 非空（无字符集校验），wire `from`
+/// 自声明，含 `/` 的节点 id 合法在场。
+#[tokio::test]
+async fn test_session_key_separator_ambiguity_is_impossible() {
+    let task_list = Arc::new(ClusterTaskList::new(std::env::temp_dir()));
+    let work_queue = Arc::new(ClusterWorkQueue::new(64));
+    let mut handler = PeerChatHandler::new("node-b".into());
+    handler.set_cluster_queue(task_list.clone(), work_queue.clone());
+
+    let mk = |task_id: &str, from: &str, chat_id: &str| {
+        (
+            serde_json::json!({
+                "content": "Hello",
+                "task_id": task_id,
+                "_source": {"chat_id": chat_id},
+            }),
+            RpcMeta {
+                from: Some(from.into()),
+            },
+        )
+    };
+
+    let (p1, m1) = mk("t-sep-1", "n1", "a/b");
+    let ack1 = handler.handle(p1, Some(m1));
+    assert_eq!(ack1.status, "accepted");
+    let (p2, m2) = mk("t-sep-2", "n1/a", "b");
+    let ack2 = handler.handle(p2, Some(m2));
+    assert_eq!(ack2.status, "accepted");
+
+    let k1 = task_list
+        .get_task("t-sep-1")
+        .expect("task t-sep-1 enqueued")
+        .source
+        .session_key
+        .clone();
+    let k2 = task_list
+        .get_task("t-sep-2")
+        .expect("task t-sep-2 enqueued")
+        .source
+        .session_key
+        .clone();
+    assert_ne!(
+        k1, k2,
+        "不同 (node, chat) 对拼出同一 session_key = 跨会话串读（BUG-20261204-045）: {k1}"
+    );
+
+    // 同一对稳定映射同一会话（多轮同会话契约不受编码影响）。
+    let (p3, m3) = mk("t-sep-3", "n1", "a/b");
+    let ack3 = handler.handle(p3, Some(m3));
+    assert_eq!(ack3.status, "accepted");
+    let k3 = task_list
+        .get_task("t-sep-3")
+        .expect("task t-sep-3 enqueued")
+        .source
+        .session_key
+        .clone();
+    assert_eq!(k3, k1, "同一 (node, chat) 对必须稳定映射同一会话");
+}
+
+/// BUG-20261204-045 配套：空 from 分支含 `/` 的 chat_id 同样编码逃逸。
+/// 逃逸后该分支键无裸 `/`，与主分支键域（恒含裸 `/` join 符）不相交。
+#[tokio::test]
+async fn test_session_key_empty_from_branch_escapes_separator() {
+    let task_list = Arc::new(ClusterTaskList::new(std::env::temp_dir()));
+    let work_queue = Arc::new(ClusterWorkQueue::new(64));
+    let mut handler = PeerChatHandler::new("node-b".into());
+    handler.set_cluster_queue(task_list.clone(), work_queue.clone());
+
+    let payload = serde_json::json!({
+        "content": "Hello",
+        "task_id": "t-sep-4",
+        "_source": {"chat_id": "x/y"},
+    });
+    let ack = handler.handle(payload, None);
+    assert_eq!(ack.status, "accepted");
+
+    let key = task_list
+        .get_task("t-sep-4")
+        .expect("task t-sep-4 enqueued")
+        .source
+        .session_key;
+    assert_eq!(key, "cluster_rpc:x%2Fy");
+    let bare = key.strip_prefix("cluster_rpc:").unwrap_or(&key);
+    assert!(
+        !bare.contains('/'),
+        "空 from 分支逃逸后不应残留裸 `/`（与主分支键域不相交）: {key}"
+    );
+}
+
+/// BUG-20261204-045 配套：组件编码单射性（`%` 优先转义保单射——无此步
+/// "a%2Fb" 与转义后的 "a/b" 撞形）+ 常规 id 恒等（存量会话键零迁移）。
+#[test]
+fn test_encode_session_component_injective() {
+    let enc = super::encode_session_component;
+    assert_eq!(enc("a%2Fb"), "a%252Fb");
+    assert_eq!(enc("a/b"), "a%2Fb");
+    assert_ne!(enc("a%2Fb"), enc("a/b"), "不转义 % 时两者撞形，编码不单射");
+    assert_eq!(enc("node-a"), "node-a");
+    assert_eq!(enc("web:abc123"), "web:abc123");
+    assert_eq!(enc(""), "");
+}
+
 // ============================================================
 // coverage batch: setter bodies (set_llm_channel /
 // set_rpc_client / set_timeout), cluster-queue enqueue +

@@ -325,7 +325,7 @@ impl nemesis_agent::r#loop::LlmProvider for ProviderAdapter {
         let provider_options = agent_options_to_provider(options);
         let provider_tools = agent_tools_to_provider(tools);
 
-        // wire 语义闸（/ 根修）：provider 偏好非流式（显式
+        // wire 语义闸（根修）：provider 偏好非流式（显式
         // stream=no，或 auto 且 lane 缺省非流式——anthropic/openai 兼容）时
         // 静默回落 chat()。此前本 lane 无条件走 chat_stream 真流式，越权覆盖
         // 了 chat() 内部的 stream_mode 语义：流式路径 raw 请求/响应体恒 None

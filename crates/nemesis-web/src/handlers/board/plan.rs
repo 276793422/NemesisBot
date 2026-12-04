@@ -49,7 +49,7 @@ pub(super) fn issue_needs_attention(store: &BoardStore, issue: &nemesis_board::I
 // plan_chain.rs，经 mod.rs glob 再导出照常解析。）
 
 // B1.5 钩子槽收编：父单收口/项目收口/项目总结/评审重触发/项目复评重触发/
-// resume 回放/合并停车重试 七槽物理迁入 writeback.rs（语义零变更）——
+// resume 回放/合并停车重试七槽物理迁入 writeback.rs（语义零变更）——
 // 消费者经 mod.rs glob 再导出照常按 `use super::*` 解析，无漂移。
 // B1.5b 接缝化，B2.2 落位：PLAN_CACHE / RUNNING_PLANS 运行态族物理迁入
 // nemesis-workflow-core plan_chain.rs（cfg 已解除——board-only 形态缓存
@@ -167,7 +167,7 @@ pub(super) fn issue_stage(
     })
 }
 
-/// 项目进度聚合（goal /+）：单项目子单按环节计数 + 当前卡点环节 +
+/// 项目进度聚合（goal）：单项目子单按环节计数 + 当前卡点环节 +
 /// 逐单环节数据（前端 ProjectPanel 进度行/环节徽标的数据源）。环节推导
 /// 规则见 goal §三 /——停车判定与 sweep 同源（PARK_NOTICE_MARK 系统
 /// 评论）；「执行中/待重派」以在途派发区分（无在途的 in_progress = 打回
@@ -310,7 +310,7 @@ pub(super) fn has_children_conservative<T>(children: Result<Vec<T>, String>) -> 
 /// 非父单（有子单的单不是派发单元）&& 非 blocked（blocked=人工把关信号，
 /// 解除后自然进入候选）。
 ///
-/// 明细（goal /D 顺序依赖条款， 就绪后生效）：无匹配候选在
+/// 明细（goal 顺序依赖条款，就绪后生效）：无匹配候选在
 /// dry_run 预览行与执行失败行附 `match_detail`（要求 vs 每个在线候选差
 /// 什么），不再是泛化文案。
 ///
@@ -398,7 +398,7 @@ pub async fn project_resume(
     }
 
     // 明细数据源：调用方传入的在线候选快照（只读，供无匹配候选附
-    // 「差什么」明细；goal /D 顺序依赖条款， 就绪后接入）。④-g：候选池
+    // 「差什么」明细；goal 顺序依赖条款，就绪后接入）。④-g：候选池
     // 由调用方构造（matcher_candidates 单一入口在调用点），明细与决策面
     // 同源纪律不变。
     let peers = candidates;
@@ -1307,7 +1307,7 @@ pub fn pause_autopilots_bound_to(
     paused
 }
 
-/// 把 上下文块注入 NewIssue 的 description（既有描述在前、块在后；
+/// 把上下文块注入 NewIssue 的 description（既有描述在前、块在后；
 /// 既有描述为空时块即描述）。返回注入后的 NewIssue。
 fn inject_parent_context(mut ni: NewIssue, block: String) -> NewIssue {
     if ni.description.trim().is_empty() {

@@ -94,7 +94,7 @@ fn l18_unchanged_check_is_noop() {
     let loop_ = fresh_loop();
     loop_.set_config_path(path);
     assert_eq!(loop_.config_generation_seq(), 1);
-    // 无盘上变化：重复 round start 零发布（内容闸短路； 起
+    // 无盘上变化：重复 round start 零发布（内容闸短路；
     // 闸从 mtime 等值改内容比对——Windows 粗时钟同 tick 写 mtime 不可分辨）。
     loop_.check_config_reload();
     loop_.check_config_reload();

@@ -51,8 +51,8 @@ struct ConnectorReceiptCtx {
 // 新约束唯一落点：在两个注册函数各加一臂（拒绝文案就地声明，禁止在调用方
 // inline 复制——并行路径曾因此与串行文案劈叉）。现有两条 = detached
 // （no_tools / allowed_tools 白名单，压测①a）与 profession
-// fence（任务装配白名单）。 的第三条历史约束
-// 「项目模式×background」已随 解锁移除—— 起项目 loop 后台
+// fence（任务装配白名单）。历史约束的第三条
+// 「项目模式×background」已随解锁移除——项目 loop 后台
 // spawn 与主 spawn 同源，无需注册。
 
 /// detached 臂值形态（文案单一权威定义；instance 包装与并行预检都消费它）。
@@ -203,6 +203,26 @@ pub(crate) fn filter_defs_by_environment_constraints(
     defs
 }
 
+/// BUG-20261204-027：dispatch 族审批卡 ApprovalContext 单一装配点
+/// （guardian 二审/limits 超限/凭据确认三路径共用）——六字段全填；
+/// 此前 guardian 路径 `..Default::default()` 漏接三字段，发卡丢 diff
+/// 预览、并行批不聚合、审计丢发起人。禁再散写六字段字面量。
+#[cfg(feature = "security")]
+pub(crate) fn dispatch_approval_ctx(
+    context: &RequestContext,
+    tool_args: serde_json::Value,
+    batch_id: Option<&str>,
+) -> nemesis_security::auditor::ApprovalContext {
+    nemesis_security::auditor::ApprovalContext {
+        channel: context.channel.clone(),
+        chat_id: context.chat_id.clone(),
+        sender_id: context.user.clone(),
+        session_key: context.session_key.clone(),
+        tool_args,
+        batch_id: batch_id.unwrap_or_default().to_string(),
+    }
+}
+
 impl AgentLoop {
     /// ⚠️ 已被循环干预阶梯取代（见
     /// 会话级全部放行与循环干预阶梯）：`check_escalation`
@@ -211,7 +231,7 @@ impl AgentLoop {
     ///
     /// **禁止删除**：未来场景可能复用——（a）分级干预失灵后的对话式追问
     /// （带超时的轻量确认卡语义仍只有本函数提供）；（b）非 car-dialed 部署
-    /// 形态下需要可超时兜底的提问卡。 的 config 闸
+    /// 形态下需要可超时兜底的提问卡。该 config 闸
     /// （`agents.doom_loop_approval`，`current_doom_loop_approval`）保留解析
     /// 但当前无生产消费点——本函数是它唯一的历史消费方，删除本函数会连带
     /// 让该配置键变成无出处的死键。
@@ -260,7 +280,7 @@ impl AgentLoop {
     }
 
     /// 循环干预阶梯终级卡：nudge 阶梯全部无效后的
-    /// 停车问询。与 卡（[`Self::ask_doom_loop_approval`]）的三个差别：
+    /// 停车问询。与卡（[`Self::ask_doom_loop_approval`]）的三个差别：
     /// **无超时**（`timeout_secs=0`，broker 语义 = 无限等——烟雾报警器必须
     /// 响到有人来为止）；**bypass_auto_approve**（免打扰直批分支被绕过，
     /// 无人值守开关压不掉它）；**无 config 闸**（全会话默认行为，用户裁决
@@ -660,11 +680,30 @@ impl AgentLoop {
                 }
             }
             {
-                // tier 可见性镜像 build_tool_defs 同一判定（min_tier 秩比较
-                // ∨ 白名单空/含名 ∨ mcp meta 两件套 lazy 豁免）——两端口径
-                // 永不漂移。
+                // BUG-20261203-042：可见性闸与 mcp_list 四闸对齐——独占接管
+                // /tool_policy 白名单外工具的 schema 不可取回（此前只有
+                // hidden/tier 两闸，配置收敛掉的独占与 policy 工具 schema 可
+                // 经本通路取回，绕过工具面收敛；与 mcp_list「列出/可查 face
+                // = dispatch 可达 face」契约矛盾）。出处豁免镜像 dispatch
+                // 独占闸（connector-binding 回灌放行）。
+                if context.channel != "connector-binding"
+                    && tool_name_matches_hidden(&self.current_exclusive_hidden_tools(), &want)
+                {
+                    return format!(
+                        "Error: Tool '{}' is exclusively managed by an enabled connector（独占接管）; its schema cannot be fetched. Discover it via connector_find and call via connector_invoke, or ask the user to set an exemption in Dashboard → Connectors.",
+                        want
+                    );
+                }
+                let policy_allow = self.tool_policy_allow();
+                if !policy_allow.is_empty() && !policy_allow.iter().any(|a| a == &want) {
+                    return format!(
+                        "Error: Tool '{}' is not permitted by this agent's tool_policy allow-list and its schema cannot be fetched. Inform the user; do NOT retry.",
+                        want
+                    );
+                }
+                // tier 可见性走 tier_supplies_tool 单一真相源（与供给闸/
+                // mcp_list 同源——手写镜像在两端口径演进时必漂移）。
                 let tier = *self.tier.read();
-                let allowed = nemesis_types::capability::tier_allowed_tools(tier);
                 let mcp_lazy = self.current_mcp_lazy_supply();
                 let tools_guard = self.tools.read();
                 let Some(tool) = tools_guard.get(want.as_str()) else {
@@ -672,14 +711,7 @@ impl AgentLoop {
                         "Error: tools_schema_get 目标工具 `{want}` 未注册（或已被移除）。检查工具名拼写（区分大小写）后重试。Inform the user."
                     );
                 };
-                let visible = match tool.min_tier() {
-                    Some(min) => active_tier_rank(tier) >= plugin_min_tier_rank(min),
-                    None => {
-                        allowed.is_empty()
-                            || allowed.contains(&want.as_str())
-                            || (mcp_lazy && matches!(want.as_str(), "mcp_call" | "mcp_list"))
-                    }
-                };
+                let visible = tier_supplies_tool(tool.min_tier(), &want, tier, mcp_lazy);
                 if !visible {
                     return format!(
                         "Error: Tool '{}' is not visible at the active model's tier and its schema cannot be fetched. Inform the user; they can switch the default model from the model management page in the Dashboard.",
@@ -875,7 +907,7 @@ impl AgentLoop {
         }
 
         // (connector 总开关)：dispatch 闸——供给闸（
-        // build_tool_defs 过滤）的镜像， 双闸同模型：陈旧 prompt cache /
+        // build_tool_defs 过滤）的镜像，双闸同模型：陈旧 prompt cache /
         // 在途请求仍可能带出这两个名字，执行时刻以 config 现值为权威。
         // 位置在 security 之前：总闸拒绝不付 judge/scanner 成本。
         if (tool_call.name == "connector_find" || tool_call.name == "connector_invoke")
@@ -930,7 +962,7 @@ impl AgentLoop {
         }
 
         // WASM 插件 min-tier dispatch 闸（插件体系复查 #2）：
-        // 供给侧（build_tool_defs 按档位秩过滤）之外的第二道闸， 双闸
+        // 供给侧（build_tool_defs 按档位秩过滤）之外的第二道闸，双闸
         // 同模型——陈旧 prompt cache / 子代理 defs 快照可能带出已过档的
         // 插件工具。位置在 hidden 闸之后、security 之前：档位拒绝不付
         // judge/scanner 成本。同刻度见 `plugin_min_tier_rank`/`active_tier_rank`。
@@ -992,9 +1024,9 @@ impl AgentLoop {
         }
 
         // 角色目录闸（角色目录与分档供给）：spawn `role` 的
-        // dispatch 端权威检查——schema 枚举恒全量（稳定契约， 双闸同模
+        // dispatch 端权威检查——schema 枚举恒全量（稳定契约，双闸同模
         // 型），出界（未知 / tier 分档外 / `agents.roles.hidden` 隐藏）在这
-        // 里拒绝。位置在 工具隐藏闸之后、Plan 闸之前：角色拒绝不必付
+        // 里拒绝。位置在工具隐藏闸之后、Plan 闸之前：角色拒绝不必付
         // Plan/security 成本。陈旧 prompt cache 窗口里模型仍可能带出界角色，
         // dispatch 现读 config + tier 即时裁决。（B18 起 spawn 在
         // mini/normal 档不在 tier 白名单，硬调先死在上方白名单闸——本闸的
@@ -1026,7 +1058,7 @@ impl AgentLoop {
         let _op_override: Option<OperationOverride> = None;
 
         // (devtool-upgrade): Plan 模式分发闸——供给侧
-        // （build_tool_defs 白名单过滤）之外的第二道闸，与 同一防御模型：
+        // （build_tool_defs 白名单过滤）之外的第二道闸，与同一防御模型：
         // 陈旧 prompt cache / 子代理 full 档（其 defs 也被 loop 级过滤，但
         // 未知 MCP 写工具不在过滤范围）都从这里兜底。深度无关：子代理
         // （depth ≥ 1）同样被拦——Plan 语义是「这个 loop 现在不许改文件」，
@@ -1068,6 +1100,10 @@ impl AgentLoop {
                         | nemesis_security::types::OperationType::ProcessExec
                         | nemesis_security::types::OperationType::ProcessSpawn
                         | nemesis_security::types::OperationType::RegistryWrite
+                        // BUG-20261204-002：下载/装技能的效果面是落盘写，
+                        // 网络类静态档不掩落盘效果（plan 模式两者不供给，
+                        // 拦的只是 stale-cache 路径）。
+                        | nemesis_security::types::OperationType::NetworkDownload
                 ),
             )
             // connector 投影臂（行动代理）：op_override 的 op_type slug
@@ -1180,20 +1216,14 @@ impl AgentLoop {
                         .map(|t| t.limit_categories().iter().map(|s| s.to_string()).collect())
                         .unwrap_or_default();
                     if let Some(over) = limits::check_and_record(&limit_categories) {
-                        let approval_ctx = nemesis_security::auditor::ApprovalContext {
-                            channel: context.channel.clone(),
-                            chat_id: context.chat_id.clone(),
-                            sender_id: context.user.clone(),
-                            session_key: context.session_key.clone(),
-                            // limits 超限卡同样产 diff 预览（数据源同主
-                            // 审批路径——原始 args 透传）。
-                            tool_args: serde_json::from_str(&tool_call.arguments)
+                        // limits 超限卡同样产 diff 预览（数据源同主审批路径）；
+                        // 批内同批号聚合（BUG-20261204-027 统一装配点）。
+                        let approval_ctx = dispatch_approval_ctx(
+                            context,
+                            serde_json::from_str(&tool_call.arguments)
                                 .unwrap_or(serde_json::Value::Null),
-                            // 并行批审批聚合（第三层）：批撞限卡同批号
-                            // ——并行批内的超限升级也是批的一部分，聚合卡
-                            // 一次裁决全批（含它）。空串 = 串行路径单卡。
-                            batch_id: batch_id.unwrap_or_default().to_string(),
-                        };
+                            batch_id,
+                        );
                         // limits 超限审批同是
                         // 同步 ask（auditor 内阻塞等人工裁决/审批超时）——并行
                         // 批撞限同样占死 tokio worker。spawn_blocking 出线程，
@@ -1500,12 +1530,14 @@ impl AgentLoop {
                 // 在 guardian_gate 模块（LSP rename 合成写
                 // 闸同源消费；此前审查决策表只活在本内联块，语义与原块一致，
                 // ⛔ 文案原样迁移）。
-                let approval_ctx = nemesis_security::auditor::ApprovalContext {
-                    channel: context.channel.clone(),
-                    chat_id: context.chat_id.clone(),
-                    session_key: context.session_key.clone(),
-                    ..Default::default()
-                };
+                // BUG-20261204-027：统一装配点（此前 ..Default 漏
+                // sender_id/tool_args/batch_id——guardian 卡丢 diff 预览、
+                // 并行批不聚合、审计丢发起人）。
+                let approval_ctx = dispatch_approval_ctx(
+                    context,
+                    serde_json::from_str(&tool_call.arguments).unwrap_or(serde_json::Value::Null),
+                    batch_id,
+                );
                 if let crate::guardian_gate::GuardianGate::Blocked(text) =
                     crate::guardian_gate::guardian_gate(
                         security,
@@ -1708,7 +1740,7 @@ impl AgentLoop {
                     // 闸位精确性：只查声明槽位（credential_arg_keys），未声明
                     // 槽位里的 vault: 子串不进闸面（字面量明文是凭据扫描层
                     // 管辖）。无审批通道（headless/裸装配）= 卡臂跳过（行为与
-                    // 落地前一致， 设计文档）；有通道但请求失败 =
+                    // 落地前一致，设计文档）；有通道但请求失败 =
                     // fail-closed。闸拒绝的调用在 preview 之前返回——零
                     // checkpoint/turn 记录残留。
                     // ②（三期）：refs 探测移出 cfg 块——绑定
@@ -1994,18 +2026,14 @@ impl AgentLoop {
                                     "本调用将把声明槽位（{fields_csv}）中的 vault: 凭据引用解析为真值后随本次 {} 调用发出（如 HTTP 首跳）。若目标是外部地址，凭据可能外泄。批准=本次调用携带凭据执行；拒绝=调用不执行。",
                                     call.name
                                 );
-                                let approval_ctx = nemesis_security::auditor::ApprovalContext {
-                                    channel: ctx.channel.clone(),
-                                    chat_id: ctx.chat_id.clone(),
-                                    sender_id: ctx.user.clone(),
-                                    session_key: ctx.session_key.clone(),
-                                    tool_args: serde_json::from_str(&call.arguments)
+                                // 并行批内凭据卡同批号聚合
+                                // （BUG-20261204-027 统一装配点）。
+                                let approval_ctx = dispatch_approval_ctx(
+                                    &ctx,
+                                    serde_json::from_str(&call.arguments)
                                         .unwrap_or(serde_json::Value::Null),
-                                    // 并行批审批聚合（第三层）：凭据发卡
-                                    // 同批号——并行批内的凭据确认卡同属一批，
-                                    // 聚合卡一次裁决全批。空串 = 串行路径单卡。
-                                    batch_id: batch_id.clone().unwrap_or_default(),
-                                };
+                                    batch_id.as_deref(),
+                                );
                                 match auditor.request_credential_use_approval(
                                     &call.name,
                                     &reason,
@@ -2287,7 +2315,7 @@ impl AgentLoop {
                                     // 版，逐文件去重依次格式化）成功后、PostToolUse
                                     // hooks **之前**跑——用户自定义 hook 看到/
                                     // 拿到的是格式化后的文件（计划明文的正交语
-                                    // 义）；外层 诊断带在瀑布之后，诊断同样作
+                                    // 义）；外层诊断带在瀑布之后，诊断同样作
                                     // 用于格式化后文件。失败/超时/开关关/无匹配
                                     // 格式化器全部静默——永不拖垮工具调用。
                                     let format_paths: Vec<String> =
@@ -2844,7 +2872,7 @@ impl AgentLoop {
     /// workspace 根——worker 一旦用相对路径（glm-5.3-flash 实测发生），文件
     /// 就静默落在工作副本之外：变更集扫描只认 exec 目录，成果丢失 + 工作区
     /// 被污染。这里按 `context.tool_path_base` 把相对路径重写进工作副本
-    /// （`exec`/`async_shell` 缺省 cwd 一并注入——缺省执行根=工作副本）；
+    /// （`exec`/`exec_async` 缺省 cwd 一并注入——缺省执行根=工作副本）；
     /// 普通会话 base 为 None，零行为变化。仅改写参数 JSON，不触碰工具语义
     /// 与安全管线（安全层看到的就是重写后的真实落点）。
     pub(crate) fn rewrite_tool_paths_for_base(
@@ -2867,8 +2895,11 @@ impl AgentLoop {
             "grep",
             "multiedit",
         ];
-        // 执行类工具：`cwd`（exec）/ `working_dir`（async_shell），缺省时注入。
-        const CWD_ARG_TOOLS: &[&str] = &["exec", "async_shell"];
+        // 执行类工具：`cwd`（exec）/ `working_dir`（exec_async——注册名是
+        // exec_async，模块文件名 async_shell 不是工具名；BUG-20261204-001
+        // 旧 "async_shell" 死条目使 worker 会话 exec_async 缺省
+        // working_dir 注入失效），缺省时注入。
+        const CWD_ARG_TOOLS: &[&str] = &["exec", "exec_async"];
         let name = call.name.as_str();
         let is_path = PATH_ARG_TOOLS.contains(&name);
         let is_cwd = CWD_ARG_TOOLS.contains(&name);

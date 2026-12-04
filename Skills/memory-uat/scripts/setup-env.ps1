@@ -5,7 +5,9 @@
 
 $ErrorActionPreference = "Stop"
 
-$ProjectRoot = Resolve-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent)
+# BUG-20261203-044：scripts → memory-uat → Skills → 仓库根，需三层 Split-Path
+# （原两层停在 Skills/，setup 恒假 MISSING exit 1、cleanup 永远 miss pid/workdir）。
+$ProjectRoot = Resolve-Path (Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Parent)
 $WorkDir = Join-Path $ProjectRoot "test-tools\memory-uat-workdir"
 
 Write-Host "=========================================" -ForegroundColor Cyan

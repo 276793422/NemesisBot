@@ -417,7 +417,7 @@ fn vm_image_script_path(workspace: &Path) -> Option<PathBuf> {
 /// build-guest.sh 的 `bin/bin_guest/<短arch>/` 一致）；② 开发形态 = 仓库
 /// target 交叉编译产物（guest 命名跟 **target** 走不跟宿主走：
 /// guest_target 恒为 linux-musl，cargo 产物恒无.exe——build-guest.sh 的
-/// .exe 只用于宿主冒烟件； 全新环境实跑抓出的 遗留错配）。
+/// .exe 只用于宿主冒烟件；全新环境实跑抓出的遗留错配）。
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn guest_bin_candidates_with(
     released: Option<&Path>,
@@ -1082,7 +1082,7 @@ impl VmBridge for VmSupervisor {
 
         // 基础镜像在场（build 链产出的正式位）+ 构建路由六态（Windows
         // 宿主经 WSL 自动构建的可达面——「能不能点」与「缺什么怎么补」
-        // 同一份事实， 八态同款每态给可执行下一步）。
+        // 同一份事实，八态同款每态给可执行下一步）。
         let image_ready = vm_images_root(workspace).join("base.qcow2").exists();
         let image_route = image_route_json(workspace, &arch);
 

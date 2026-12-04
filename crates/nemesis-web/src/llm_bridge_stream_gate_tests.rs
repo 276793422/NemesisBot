@@ -502,7 +502,7 @@ async fn mid_stream_err_with_only_tool_calls_wraps_stream_interrupted() {
 #[tokio::test]
 async fn mid_stream_err_with_nothing_aggregated_maps_raw_error() {
     // 全空（空 delta 块 + 无 tool_calls）：原错误原样上抛，不虚构中断框架
-    // （诚实分类不吞——对齐 collect_stream_response 空 臂）。
+    // （诚实分类不吞——对齐 collect_stream_response 空臂）。
     let mock = MidStreamBreakMock {
         delta: "",
         tool_calls: vec![],

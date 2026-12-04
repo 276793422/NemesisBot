@@ -1,4 +1,4 @@
-//! capture —— 使用期数据回流落盘（.4，决议 3）。
+//! capture —— 使用期数据回流落盘（决议 3）。
 //!
 //! 布局：`<workspace>/ziwei/runs/<profile_id>/capture.jsonl`，每行一条
 //! JSON（ts + 来源工具 + 数据快照）。保留策略：7 天 TTL +

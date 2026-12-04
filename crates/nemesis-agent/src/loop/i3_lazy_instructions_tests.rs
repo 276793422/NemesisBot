@@ -1,6 +1,6 @@
 // (devtool-upgrade)：子目录指令懒注入测试。
 //
-// 覆盖面（对应实施计划 验收）：
+// 覆盖面（对应实施计划验收）：
 // ① 单目录加载器 `load_dir_instruction_files`——仅 AGENTS.md / 仅 CLAUDE.md /
 //    双文件镜像折叠 / 双文件并存 / 双缺，五形态；chain 重构后行为不变；
 // ② 一次性渲染器——空表缺席、含标题/路径锚/内容/`</system-reminder>` 转义；
@@ -20,7 +20,7 @@ use super::*;
 // 夹具
 // ---------------------------------------------------------------------------
 
-/// 恒定回复的迷你 provider（同 f8_hidden_tools_tests 形状； 全部测试
+/// 恒定回复的迷你 provider（同 f8_hidden_tools_tests 形状；全部测试
 /// 不真正调 LLM，只需要构造 AgentLoop）。
 struct I3MockProvider;
 

@@ -222,7 +222,7 @@ impl AgentLoop {
                 //     "invalid api key" 含 "invalid" 会误入 context 压缩环
                 //     白烧 2 次重试；401/402 重试天然无意义），用户文案换
                 //     可行动提示，原始错误继续走 history/observer/capture
-                //     （诊断保真， 同纪律）。
+                //     （诊断保真，同纪律）。
                 //   RateLimit/Timeout/Overloaded → 并集进对应恢复环（分类器
                 //     覆盖词表盲区：Gemini 配额 "exceeded your current quota"、
                 //     gRPC "deadline exceeded" 等旧词表不认即终局的文案）。
@@ -468,7 +468,7 @@ impl AgentLoop {
                     // （BUG-20261123-011：旧注释假设「限流文案不含
                     // token/context/length」是错的——Anthropic RPM 限流
                     // 原文即含 "tokens"，该假设下限流文案被泛词劫进压缩环），
-                    // 与 transient 词表不重叠。 起对
+                    // 与 transient 词表不重叠。自此对
                     // StreamInterrupted 显式排除：其 Display 尾段携带的
                     // partial 全文可能含 "429"/"rate limit" 字样（模型
                     // 任意输出），误入限流环会把退避逻辑错用在流中断上。
@@ -1368,7 +1368,7 @@ impl AgentLoop {
         // 时长——相邻两次失败几乎同时长（±1s）= 大概率固定
         // 超时阈值拦截（provider timeout / 上游网关 / CC
         // Switch 类代理的固定超时），继续盲重试只是重复烧墙。
-        // 双端真机 实证：评审 LLM 连续 4 次精确 120.01s
+        // 双端真机实证：评审 LLM 连续 4 次精确 120.01s
         // 超时——根因 anthropic lane 默认 120s（已另行根修
         // 为全 lane 600s + per-model timeout_secs 覆盖）。
         let mut prev_fail_after = Some(first_call_failed_after);

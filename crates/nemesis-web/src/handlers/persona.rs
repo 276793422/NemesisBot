@@ -495,7 +495,7 @@ fn resolve_shop_source(data: Option<&serde_json::Value>) -> Result<&'static str,
 /// （default 档案 + 激活标记 + 全部已装人格，不可逆），activate 清空工作区
 /// 人格文件后把激活标记写成空名。验证器拒空串/路径分隔符/`..`/`:`（盘符
 /// 相对路径 + NTFS ADS）/Windows 保留名/尾点尾空格，必须在触碰文件系统
-/// 与网络之前调用（CLI install/remove 同源， 起）。
+/// 与网络之前调用（CLI install/remove 同源，起）。
 fn validate_persona_name(name: &str) -> Result<(), String> {
     nemesis_skills::types::validate_skill_identifier(name)
         .map_err(|e| format!("persona name '{}' invalid: {}", name, e))
@@ -599,7 +599,7 @@ pub fn map_category(dir: &str) -> &'static str {
 
 // File filtering & parsing
 
-/// 超市.md 路径筛选（CLI `persona search` 同源消费； 前
+/// 超市.md 路径筛选（CLI `persona search` 同源消费；前
 /// CLI 侧简化版漏 `filename == id` 臂）。
 pub fn is_agent_file(path: &str) -> bool {
     if !path.ends_with(".md") {
@@ -648,6 +648,17 @@ fn parse_agent_from_path(path: &str) -> AgentEntry {
 }
 
 fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    // BUG-20261204-035：根自身是链接时拒绝——read_dir 跟随链接会枚举
+    // 界外目录，条目级跳过拦不住根面（WholeDir 归档/恢复直调此函数）。
+    if std::fs::symlink_metadata(src)
+        .map(|m| m.is_symlink())
+        .unwrap_or(true)
+    {
+        return Err(format!(
+            "refusing to copy symlinked root: {}",
+            src.display()
+        ));
+    }
     std::fs::create_dir_all(dst).map_err(|e| format!("{}", e))?;
     for entry in std::fs::read_dir(src).map_err(|e| format!("{}", e))? {
         let entry = entry.map_err(|e| format!("{}", e))?;
@@ -656,9 +667,9 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<()
         // BUG-20261116-016：目录符号链接跳过——`is_dir()` 是 metadata 语义
         // （跟随链接），链接指回祖先目录时无限递归拷贝直到路径长度上限
         // （dossier.rs copy_dir_sorted 同族先例）。file_type() 不穿越链接。
-        let is_dir_link =
-            entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) && src_path.is_dir();
-        if is_dir_link {
+        // BUG-20261204-035：文件链接同样跳过——`std::fs::copy` 跟随链接，
+        // 界外目标内容会被物化拷入工作区（016 只跳目录链接漏了文件臂）。
+        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
             continue;
         }
         if src_path.is_dir() {
@@ -1737,6 +1748,11 @@ fn archive_session_dir_filtered(
     {
         let entry = entry.map_err(|e| format!("read_dir entry: {}", e))?;
         let path = entry.path();
+        // BUG-20261204-035：链接条目整条跳过——junction 过 is_dir()（跟随）
+        // 曾把界外目录整棵物化拷入人格镜像，文件链接经 std::fs::copy 泄内容。
+        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+            continue;
+        }
         if path.is_dir() {
             let target = dst_dir.join(entry.file_name());
             copy_dir_recursive(&path, &target)?;
@@ -1808,6 +1824,11 @@ fn restore_session_dir_filtered(
     {
         let entry = entry.map_err(|e| format!("read_dir entry: {}", e))?;
         let path = entry.path();
+        // BUG-20261204-035：链接条目整条跳过（恢复臂同归档臂——镜像里的
+        // 链接曾把界外目录物化拷回根）。
+        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+            continue;
+        }
         if path.is_dir() {
             let target = dst_dir.join(entry.file_name());
             copy_dir_recursive(&path, &target)?;
@@ -3392,7 +3413,7 @@ fn backup_cluster_persona_files(workspace: &str) -> Result<Option<String>, Strin
     // ≤8KiB 的 flush 错误会被 std 静默吞掉——本函数返回 Ok 却留下截断的
     // 备份 zip，调用方照常覆盖旧人格文件，架空「绝不在无备份的情况下
     // 覆盖旧文件」的 fail-closed 契约（截断备份比没有更糟：虚假信心）。
-    // 对齐 纪律：显式落盘报错 + sync_all 后才算备份成功（备份必须
+    // 对齐纪律：显式落盘报错 + sync_all 后才算备份成功（备份必须
     // 先于紧随其后的覆盖写，确保掉电也存活）。
     let inner = zw.finish().map_err(|e| format!("收尾备份 zip 失败: {e}"))?;
     inner

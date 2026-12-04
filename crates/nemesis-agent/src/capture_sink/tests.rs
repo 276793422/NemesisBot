@@ -7,6 +7,20 @@ fn sanitize_replaces_unsafe_chars() {
 }
 
 #[test]
+fn sanitize_pure_dot_components_collapse_to_underscore() {
+    // BUG-20261204-024 回归锁：`.`/`..` 在白名单内逐字直通 → 作为目录组件
+    // 逃出 capture 根（写侧落 logs/，删除级联候选=logs/ 整目录）。纯点串
+    // 折叠 `_`；空串保持原样（空键平面臂归调用方特判，字节稳定）；混合
+    // 形态（含非点字符）不受影响。
+    assert_eq!(sanitize(".."), "_");
+    assert_eq!(sanitize("."), "_");
+    assert_eq!(sanitize("..."), "_");
+    assert_eq!(sanitize(""), "");
+    assert_eq!(sanitize("a.."), "a..");
+    assert_eq!(sanitize("chan:tg:..x"), "chan_tg_..x");
+}
+
+#[test]
 fn uninit_global_is_noop() {
     // Without init, global() is None — call sites must tolerate this.
     let _ = CaptureSink::global(); // must not panic

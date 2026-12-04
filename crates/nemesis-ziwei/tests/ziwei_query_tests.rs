@@ -3,7 +3,7 @@
 //! `SetupManager::new()` 直调查询方法即可走全链路。
 //!
 //! 夹具契约（手构最小 x64 PE，布局与断言一一对应）。image_base =
-//! 0x140000000（标准 x64 默认基址， 的 VA→RVA 换算依赖它）。.text
+//! 0x140000000（标准 x64 默认基址的 VA→RVA 换算依赖它）。.text
 //! @rva 0x1000（raw 0x400）：func0@0x1000 为 8 个 nop 加 mov eax,
 //! 0xDEADBEEF 加对 func2@0x1030 的 call 加 ret；func2 为 mov rax,rcx 加对
 //! func1@0x1020 的 call 加 ret；func1 为 lea rax,[rip+0xFE5]（指向 0x200C

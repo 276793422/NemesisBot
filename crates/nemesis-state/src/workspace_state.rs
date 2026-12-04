@@ -185,14 +185,14 @@ impl WorkspaceStateManager {
     }
 
     /// 序列化给定状态快照并原子落盘。调用方必须**已持 state 写锁**且覆盖
-    /// 「变异→本函数落盘」整段——锁跨度分离即复现 竞态
+    /// 「变异→本函数落盘」整段——锁跨度分离即复现竞态
     /// （旧快照 rename 晚落覆盖新值）。测试钩子停顿也在锁内（并发方在写锁
     /// 上排队，无法插入交错窗口）。
     fn persist(&self, state: &WorkspaceState) -> Result<(), String> {
         let data =
             serde_json::to_string_pretty(state).map_err(|e| format!("marshal state: {}", e))?;
         // 测试钩子：确定性制造「快照后、落盘前」的并发窗口（仅 test 构建；
-        // 一次性——首个保存消费后归零）。 红证/回归锁用。
+        // 一次性——首个保存消费后归零）。红证/回归锁用。
         #[cfg(test)]
         {
             let d = self

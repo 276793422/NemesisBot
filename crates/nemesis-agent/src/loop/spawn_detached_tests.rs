@@ -1,6 +1,6 @@
 // (devtool-upgrade)：SpawnTool 生产化 + run_detached 测试。
 //
-// 覆盖面（对应实施计划 验收）：
+// 覆盖面（对应实施计划验收）：
 // ① 无 spawn_fn（旧装配路径）诚实报错，行为不回归；
 // ② 闭包参数透传——task 原样、agent_id 缺省 "default"、model=SpawnConfig
 //    .default_model、channel/chat_id 来自 RequestContext；schema 中 agent_id

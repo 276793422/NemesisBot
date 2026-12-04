@@ -997,10 +997,14 @@ function subagentElapsed(row: Record<string, unknown>): string {
           :disabled="!props.sessionId"
           @click="showShare = true"
         >🔗 分享</button>
+        <!-- BUG-20261204-012：项目 loop 无 spawn 槽（v1 边界），项目会话
+             委派提交必失败——按钮诚实禁用，细节见 docs/BUG_FIX。 -->
         <button
           class="srp-tool-btn"
-          title="委派任务给子代理（选角色 + 工具档位，完成后回复交回本会话）"
-          :disabled="!props.sessionId"
+          :title="resolvedProject
+            ? '项目会话不支持委派（子代理仅主对话会话开放）'
+            : '委派任务给子代理（选角色 + 工具档位，完成后回复交回本会话）'"
+          :disabled="!props.sessionId || !!resolvedProject"
           @click="showDelegate = true"
         >🤝 委派</button>
         <select

@@ -729,7 +729,7 @@ impl ForgeHandler {
         let reflections_dir = fd.join("reflections");
         let reflector = nemesis_forge::reflector::Reflector::with_reflections_dir(reflections_dir);
 
-        // use_llm 消费（缺陷 21）： 契约「use_llm = 是否用
+        // use_llm 消费（缺陷 21）：契约「use_llm = 是否用
         // LLM 做语义分析，gateway 与 CLI 同语义」的第三入口——此前本命令
         // 无条件纯统计反思，Dashboard 手动反思在默认配置（use_llm=true）下
         // 永远拿不到 LLM 洞察，静默缺失。接线与 CLI `forge reflect` 同源：
@@ -1333,7 +1333,7 @@ fn forge_test_cmd(
         .get("name")
         .and_then(|v| v.as_str())
         .ok_or("missing 'name'")?;
-    // name 围栏（引入， 起走 forge crate 统一定义）：单段目录名，
+    // name 围栏（引入，起走 forge crate 统一定义）：单段目录名，
     // 拒 `../x` 穿越读面与 `C:evil` 盘符相对形态（is_absolute()==false 但
     // join 整段换基座）。合法技能目录名是 kebab/单段（slugify 产物）。
     nemesis_forge::forge::valid_skill_dir_name(name)?;

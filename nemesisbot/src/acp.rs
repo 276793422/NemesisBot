@@ -1,12 +1,12 @@
 //! ACP server（devtool-upgrade）—— Agent Client Protocol agent 侧。
 //!
 //! `nemesisbot acp` 以 stdio JSON-RPC（ndjson 帧，一行一帧）说 ACP v1，
-//! 编辑器等 ACP 客户端直接接入。每个 ACP session = 一次完整 式装配
+//! 编辑器等 ACP 客户端直接接入。每个 ACP session = 一次完整式装配
 //! （`build_security_plugin` + `SharedResources` + `build_agent_loop`，
 //! 与 `commands/run.rs` 逐行同构）——安全 8 层 + guardian + tier 过滤 +
 //! spill + turn_guard 与 gateway **同源生效**，编辑器不是安全旁路。
 //! session cwd 即 workspace（编辑器打开的项目目录），多轮对话靠 session
-//! 持久 `AgentInstance`（与 临时 instance 的唯一实质分叉）。
+//! 持久 `AgentInstance`（与临时 instance 的唯一实质分叉）。
 //!
 //! 事件映射（broadcast + `run_with_trace` 返回 Vec，run.rs json 模式
 //! 同款 select 模式）：
@@ -20,7 +20,7 @@
 //! `nemesis_security::auditor::ApprovalManager`，审批请求经
 //! `session/request_permission` 发给编辑器用户阻塞等裁决（ACP 进程无
 //! dashboard，编辑器即唯一审批面；v1 只供 allow_once/reject_once 两选项
-//! ——无 规则表背书，不假供 always 记忆）。
+//! ——无规则表背书，不假供 always 记忆）。
 //!
 //! 诚实边界（v1）：
 //! - **文本无增量流式**：`AgentEvent::Message`（nemesis-agent）在 loop.rs
@@ -106,7 +106,7 @@ impl TurnOutcome {
 /// other（客户端按 other 渲染，不会错）。
 pub fn map_tool_kind(tool: &str) -> &'static str {
     match tool {
-        "exec" | "async_shell" | "shell" => "execute",
+        "exec" | "exec_async" | "shell" => "execute",
         "read_file" | "grep" | "ls" | "dir_list" | "lsp" => "read",
         "write_file" | "edit_file" | "edit" | "file_append" => "edit",
         "web_search" | "web_fetch" => "fetch",
@@ -513,7 +513,7 @@ pub trait PromptDriver: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = TurnOutcome> + Send + 'a>>;
 }
 
-/// session 装配方（生产 = RealSessionFactory 的 同源装配；测试 = 假）。
+/// session 装配方（生产 = RealSessionFactory 的同源装配；测试 = 假）。
 pub trait SessionFactory: Send + Sync {
     fn create<'a>(
         &'a self,
@@ -1157,7 +1157,7 @@ async fn serve_with_frame_cap(
 // 生产装配：RealSessionFactory + LoopDriver（同源）
 // ---------------------------------------------------------------------------
 
-/// 生产 session 装配：以 cwd 为 workspace 走完整 式装配
+/// 生产 session 装配：以 cwd 为 workspace 走完整式装配
 /// （run.rs 逐行同构），审批槽填 [`AcpApprovalManager`]（ACP 桥）。
 pub struct RealSessionFactory {
     pub home: PathBuf,
@@ -1240,7 +1240,7 @@ impl SessionFactory for RealSessionFactory {
             // 急停跟随任务进程级一次性 spawn（幂等，每会话装配都调也不泄漏）。
             crate::estop_follower::ensure_spawned(self.home.clone());
             // 审批桥：ACP 进程无 dashboard，编辑器即唯一审批面。
-            // security feature 关闭时槽是 占位，审批整层不存在。
+            // security feature 关闭时槽是占位，审批整层不存在。
             #[cfg(feature = "security")]
             {
                 // 审批台账（本会话工作区的 tasks.db；开失败诚实降级为
@@ -1429,7 +1429,7 @@ pub async fn run_server_with_io(
     writer: impl AsyncWrite + Unpin + Send + 'static,
 ) -> Result<(), String> {
     // D-3（复核）：会话日志平化迁移（SAN-01）与 gateway 同源
-    // （幂等 best-effort）——ACP 每会话 式装配会读写 session_logs，
+    // （幂等 best-effort）——ACP 每会话式装配会读写 session_logs，
     // 旧嵌套目录历史先平化再服务。
     nemesis_agent::chat_log::migrate_nested_session_logs();
     let factory = Arc::new(RealSessionFactory { home });

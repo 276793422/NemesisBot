@@ -297,7 +297,7 @@ pub fn extract_json(response: &str) -> Option<serde_json::Value> {
     }
 }
 
-/// 质量评审维度分数解析（统一定义， 钳制修复）：从 LLM
+/// 质量评审维度分数解析（统一定义，钳制修复）：从 LLM
 /// 回复 JSON 取一个维度分并**钳制到 0-100**。三个评审调用点（pipeline /
 /// validator / evaluator）共用。
 ///

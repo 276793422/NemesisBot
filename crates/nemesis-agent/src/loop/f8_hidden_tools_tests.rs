@@ -1,6 +1,6 @@
 // (devtool-upgrade)：`agents.hidden_tools` 双闸测试。
 //
-// 覆盖面（对应实施计划 验收）：
+// 覆盖面（对应实施计划验收）：
 // ① 通配匹配器——精确命中 / `mcp_*` 前缀通配 / 裸 `*` 全隐 / 不命中 / 空表；
 // ② `current_hidden_tools` 新鲜读——无 config_path、缺键、坏 JSON → 空表
 //    （不隐藏），合法键 → 解析+trim+跳过空项；

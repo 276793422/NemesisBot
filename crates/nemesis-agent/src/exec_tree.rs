@@ -3,7 +3,7 @@
 //! 同步 exec 族（`exec` / `run_script` / `run_checks` 的 `run_one_stage`
 //! 注入内核）spawn 的 shell 子进程会派生真实工作进程（cargo/rustc/编译器）。
 //! 此前收杀面只有超时臂的 `tree_kill`（taskkill /T）——estop 与中途 drop
-//! 完全不触达，卡死会话里的进程树继续烧 CPU（/ 现场）。
+//! 完全不触达，卡死会话里的进程树继续烧 CPU（现场）。
 //!
 //! 本模块给每次 spawn 挂一个守卫：
 //!

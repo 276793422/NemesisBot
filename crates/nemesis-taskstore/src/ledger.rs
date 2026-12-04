@@ -18,7 +18,7 @@
 //!   槽（并行测试互不污染）。
 //! - **诚实边界**：审批跨重启续执行不做（audit-only，文档认可的边界）；
 //!   boot sweep 只圈 cron_job（单发语义，网关死亡 = 该次触发失败）——
-//!   board/cluster/workflow 的在途 run 由 恢复、dispatch sweep、
+//!   board/cluster/workflow 的在途 run 由恢复、dispatch sweep、
 //!   resume 链等生产收口路径负责，重启不等于死亡。
 
 use std::sync::Arc;

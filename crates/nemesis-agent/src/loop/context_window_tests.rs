@@ -3,7 +3,7 @@
 //! config 显式 > 价目表 catalog > fallback-128k，外加 instance
 //! 默认值同源断言与「 猜大 → provider 溢出 → 应急压缩 → 重试成功」
 //! 端到端回归锁（溢出应急链的机制测试本就存在于 tests.rs 的
-//! `test_run_with_context_error_and_retry_success`——这里补 场景版）。
+//! `test_run_with_context_error_and_retry_success`——这里补场景版）。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -181,7 +181,7 @@ async fn agent_loop_resolves_all_three_tiers() {
     assert_eq!(agent_loop.current_context_window(), Some(64_000));
 }
 
-/// 回归锁： 猜大（128k）但真实模型更小 → provider 报溢出 → 应急
+/// 回归锁：猜大（128k）但真实模型更小 → provider 报溢出 → 应急
 /// 压缩（force_compression）→ 重试成功。机制与
 /// `test_run_with_context_error_and_retry_success` 相同，差异在配置侧
 /// **明确走 **（无 context_window 键、无价目表注入）。

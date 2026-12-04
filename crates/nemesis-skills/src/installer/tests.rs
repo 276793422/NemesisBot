@@ -1853,7 +1853,7 @@ fn r150_dotted_slug_backup_parses_last_old_marker() {
 }
 
 // ---------------------------------------------------------------------------
-// SKILL.md 存在但非 UTF-8 → install 的 安全检查
+// SKILL.md 存在但非 UTF-8 → install 的安全检查
 // 曾被 `let Ok(content)` 静默短路成默认满分放行。回归锁：读失败必须 fail
 // loud（Io 错误 + staging 清理 + 零落位），与 plan_github_install 的 map_err
 // 同口径。

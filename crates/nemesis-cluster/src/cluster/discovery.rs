@@ -52,7 +52,7 @@ impl Cluster {
         // 旗标均未置位）——即集群未配置却手工挂 discovery 的 exotic 接线
         // （测试直驱属此类）。生产路径（gateway / `cluster node`）config
         // 存在且 token 为空时已在上面 token_missing 闸拒绝（
-        // 推翻 语义矩阵的「空 token = 明文广播运行」兼容臂：与 RPC
+        // 推翻语义矩阵的「空 token = 明文广播运行」兼容臂：与 RPC
         // fail-closed 对齐，拒绝无加密发现）。
         if secret.is_empty() {
             tracing::warn!(
@@ -340,7 +340,7 @@ impl Cluster {
     /// 发现路径（announce 接收）走本方法；其余路径（桥接/静态）无扩展
     /// 数据，走旧签名。
     ///
-    /// `source_addr`： 源地址收割——UDP announce 的包源 IP（发现层亲眼
+    /// `source_addr`：源地址收割——UDP announce 的包源 IP（发现层亲眼
     /// 可见的可达性证据；载荷地址可能因对端枚举缺口缺失，如 if_addrs 的
     /// APIPA 缺口）。作为最低优先级拨号候选并入地址池；非 UDP 路径
     /// （TCP 探针身份回传/静态装载）传 `None`。
@@ -714,7 +714,7 @@ impl Cluster {
             // 静态 peer 配的恰是 127.0.0.1——纯地址比对在此拓扑下永不命中，
             // 占位条目永不升级、与真实条目长期并存（占位 id = 人读名），
             // 进而遮蔽 canonical_peer_id 的解析（registry.get 先命中占位 →
-            // 返回占位 id 而非运行时 id， 账本身份失配，UAT 实证）。
+            // 返回占位 id 而非运行时 id，账本身份失配，UAT 实证）。
             // 补名匹配臂：仅对「id==name」的自键占位条目、且本次 announce
             // 携带非空人读名（≠ node_id）时按名归并。真实条目（id≠name）
             // 不参与名合并——同名异 id 的两个真实节点不会被误并。
@@ -724,7 +724,7 @@ impl Cluster {
             // 出口 IP+端口）时，地址比对臂会把 registry 的本机自条目当
             // stale 占位吞掉——自条目被删、peers.toml [peers.{对端}] 被写成
             // 本机 name + UDP 派生端口、对端单播从此打回本机 socket（发现
-            // 自环， 探针只能走 overlay）。自条目不参与占位匹配。
+            // 自环，探针只能走 overlay）。自条目不参与占位匹配。
             let local_node_id = self.node_id.clone();
             let placeholders: Vec<(String, String, Vec<String>)> = self
                 .registry
@@ -1292,7 +1292,7 @@ impl Cluster {
         // TOCTOU 根修：真实条目**并入同一份 doc 后单次原子
         // 写**。旧两段式（先删占位写一次，再追加真实条目又写一次）在两次写
         // 之间留出「既无占位也无真实条目」的窗口—— 探针身份化（probe-identity
-        // 改造）后升级路径触发频率大增，并发读盘的 检查恰好落窗即假红。
+        // 改造）后升级路径触发频率大增，并发读盘的检查恰好落窗即假红。
         // 四审 #6 同族：占位条目（静态 peers 手写）的扩展字段（professions/
         // tier/tags/…）随键迁移**搬运**到新键——removed 旧 table 的非五字段
         // 并入新 entry，operator 手写职能/档位不因升级丢失。
@@ -1468,7 +1468,7 @@ impl Cluster {
 
         let Some(ph) = chosen else {
             // 无占位可继承：保守登记（旧行为，仅 hint 可用时）。announce
-            // 到达后由 upsert_if_changed 修正为真实自报身份。 纪律：
+            // 到达后由 upsert_if_changed 修正为真实自报身份。纪律：
             // rpc_port 未知（hint=0）登记不可达条目不如不登记。
             if rpc_port_hint == 0 {
                 return false;
@@ -1501,7 +1501,7 @@ impl Cluster {
             0
         };
         // 占位 base.address 的 host 并入地址池（单机拓扑回环往往是唯一
-        // 可达地址，见 handle_discovered_node 升级臂 注记）。形态走
+        // 可达地址，见 handle_discovered_node 升级臂注记）。形态走
         // host_fallback_candidate 单一真相源（IPv6 full 形态 / iroh 整条，
         // 旧 `split(':').next()` 恒得 "["/"iroh" 垃圾候选——BUG-20261123-036）。
         let host = super::tasks::host_fallback_candidate(&ph.base.address);

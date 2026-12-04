@@ -323,7 +323,7 @@ fn validate_skills_numeric_fields(cfg: &nemesis_config::SkillsFullConfig) -> Res
     Ok(())
 }
 
-/// 主配置 `{home}/config.json` 的 skills 段（/ 消费）。
+/// 主配置 `{home}/config.json` 的 skills 段（消费）。
 /// 优先 live 缓存（与 Dashboard config 面同源），回退磁盘读取；
 /// 两路都不可得 = None（调用方按 installer 默认走）。
 fn load_main_skills_config(home: &str) -> Option<nemesis_config::SkillsConfig> {
@@ -350,7 +350,7 @@ fn normalize_repo_ref(repo: &str, ref_field: Option<&str>) -> Result<String, Str
     }
 }
 
-/// skills 面 name 参数路径安全闸——复用 技能 slug
+/// skills 面 name 参数路径安全闸——复用技能 slug
 /// 验证器单一真相源（拒空串/路径分隔符/`..`/Windows 保留名/尾点尾空格）。
 /// detail/open_dir 此前裸拼 `skills/<name>`：detail 读任意
 /// `*/SKILL.md`、open_dir explorer 打开 workspace 外任意目录（且报错
@@ -414,6 +414,11 @@ impl SkillsHandler {
         for entry in read_dir {
             let entry = entry.map_err(|e| format!("failed to read entry: {}", e))?;
             let path = entry.path();
+            // BUG-20261204-035：链接条目跳过——junction 过 is_dir()（跟随）
+            // 后 get_skill_metadata 直读界外 SKILL.md frontmatter 回灌 WSAPI。
+            if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                continue;
+            }
             if path.is_dir() {
                 let name = path
                     .file_name()

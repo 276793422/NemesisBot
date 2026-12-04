@@ -1,8 +1,8 @@
 //! container —— 容器抽象。
 //!
-//! 魔数分派：MZ → PE、`\x7fELF` → ELF（声明在册，解析器 批次实装，
+//! 魔数分派：MZ → PE、`\x7fELF` → ELF（声明在册，解析器批次实装，
 //! 现阶段诚实报错）。/ 形态注记：镜像装载（ImageMap）与种子装配在本
-//! 批保持 PE 专名直用——容器统一抽象（trait 或双变体 enum）等 有了
+//! 批保持 PE 专名直用——容器统一抽象（trait 或双变体 enum）等有了
 //! ElfMap 真实第二个变体再定形态，避免单变体 enum 的纯猜测抽象；
 //! `BinHeaders::parse` 就是那道接缝：ELF 到来时同一入口诚实分派。
 //!
@@ -17,7 +17,7 @@ use crate::pe::{self, ImageMap, PeInfo};
 /// 容器头解析产物（魔数分派）。
 pub enum BinHeaders {
     Pe(PeInfo),
-    /// ELF 魔数已识别（\x7fELF）；字段化解析 批次实装。
+    /// ELF 魔数已识别（\x7fELF）；字段化解析批次实装。
     Elf,
 }
 

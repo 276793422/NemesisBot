@@ -334,7 +334,7 @@ pub(crate) fn app_config_from_str(content: &str) -> Result<AppConfig, String> {
 /// **默认构造**的 `AppConfig` 会把用户已配置的 `enabled`/`port`/`rpc_port`/
 /// `token` 等**全部抹回默认值**。新增写入方前先确认你是「读-改-写」同一份
 /// （`load_app_config` → 改字段 → 本函数），不要拿 default 直接存。
-/// （集群完备性加固 审计注记；当前生产无调用方，本函数是
+/// （集群完备性加固审计注记；当前生产无调用方，本函数是
 /// 潜在脚枪，留 doc 而非删除——恢复/新增消费方时按上述纪律使用。）
 pub fn save_app_config(workspace: &Path, config: &AppConfig) -> Result<(), ConfigError> {
     // 委托 nemesis-path 唯一拼接点。

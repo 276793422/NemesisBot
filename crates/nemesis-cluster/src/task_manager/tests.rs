@@ -342,7 +342,7 @@ fn test_cleanup_h4_timeout_records_route_failure() {
             captured_clone.lock().push((task_id.to_string(), ok));
         }));
 
-    // Running 卡死任务：恢复 sweep 只扫 Pending， 是唯一回收路径——
+    // Running 卡死任务：恢复 sweep 只扫 Pending，是唯一回收路径——
     // 不补记账则「领了任务挂死」的坏节点信号永久丢失。
     let old_time = (chrono::Local::now() - chrono::Duration::hours(25)).to_rfc3339();
     store

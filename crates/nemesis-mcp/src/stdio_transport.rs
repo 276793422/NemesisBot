@@ -194,7 +194,7 @@ fn classify_line(line: &str) -> LineKind {
 // +: per-agent browser profile injection
 // ---------------------------------------------------------------------------
 
-/// 浏览器 profile 注入（引入， 修正）。
+/// 浏览器 profile 注入（引入，修正）。
 ///
 /// 两条生产路径，同一 helper 消费：
 /// - **gateway agent loop 路径**：selfbuilt agent 的常驻 loop 携带

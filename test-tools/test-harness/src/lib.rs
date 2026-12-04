@@ -950,7 +950,7 @@ pub async fn ws_recv_matching(
 }
 
 /// chat.receive 帧谓词：type=message + module=chat + cmd=receive，且
-/// （None = 不限该维度）会话 id / 角色 匹配、内容包含 `contains`。
+/// （None = 不限该维度）会话 id / 角色匹配、内容包含 `contains`。
 pub fn chat_receive_match(
     v: &Value,
     session_id: Option<&str>,

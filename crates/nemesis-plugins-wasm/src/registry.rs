@@ -639,7 +639,7 @@ impl PluginManager {
                 }
             }
         }
-        // flow 步骤注册面（guest step 批； 组合 world
+        // flow 步骤注册面（guest step 批；组合 world
         // 批放宽到 kind=panel）：必须携 step 元数据快照（扩展点本体 =
         // run-step 出口，安装期 get-step-metadata 对账产物）；kind 词表非空
         // + 形态校验（运行期路由按此对账，越权 kind 诚实拒绝）。组合

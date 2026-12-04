@@ -13,7 +13,7 @@
 //! - **复用六节 schema**（Goal / Constraints / Progress / Decisions / Files
 //!   / Next Steps）与 [`super::parse_structured_summary`] 解析——schema
 //!   单一真相源在 compact 域，这里只消费不复制；
-//! - **只走 small_model 槽位**（与 标题生成同通道）：未配置 = 诚实跳过
+//! - **只走 small_model 槽位**（与标题生成同通道）：未配置 = 诚实跳过
 //!   （INFO 日志 + 不落盘），**绝不回退主模型**——分支摘要属杂务，不该
 //!   消耗大模型预算，也不该因摘要失败阻塞 fork/rewind 本体；
 //! - **阈值闸**：遗弃 <3 个完整 user 轮不生成（没什么可摘要的）；
@@ -121,7 +121,7 @@ pub struct PreparedBranchSummary {
 impl PreparedBranchSummary {
     pub async fn run(self) -> Option<String> {
         // 杂务旁路护栏（重试版）：aux 预算 + 显式禁思考 + 墙钟超时 + 空输出
-        // 单次重试——与 标题/compact 摘要同一治理面（此前本调用点是裸调
+        // 单次重试——与标题/compact 摘要同一治理面（此前本调用点是裸调
         // provider.chat 的漏网之鱼）。失败/超时/空输出 → None（调用方诚实
         // 跳过，绝不阻塞主流程）。S8：成功路径落 aux 账本行
         // （`aux_kind="branch_summary"`，session_key 如实携带）。

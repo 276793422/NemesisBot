@@ -3,7 +3,7 @@
 //! 覆盖：装饰器转发（内层裁决生效 + ask_closed 上行不炸）、内层失败不产生
 //! 上行且 Err 透传、pending 直通、truncate_chars、spawn 上行在裸 Cluster
 //! （无在线 coordinator）静默跳过。跨网络行为（真双节点转发）归 cluster-uat
-//! U 系列（文件锁推迟，见计划 诚实边界）。
+//! U 系列（文件锁推迟，见计划诚实边界）。
 
 use super::*;
 use std::sync::Mutex as StdMutex;

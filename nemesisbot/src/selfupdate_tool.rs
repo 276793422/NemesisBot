@@ -1,6 +1,6 @@
 //! 版本自切换通道工具面：`selfupdate_check` / `selfupdate_apply`。
 //!
-//! 职责（设计文档 LLM自更新通道设计方案 §四 工具面；
+//! 职责（设计文档 LLM自更新通道设计方案 §四工具面；
 //! 2026-10-21 两段式改版——审批卡退役）：
 //! - `selfupdate_check`：只读查询最新 Release vs 本进程 commit 身份——LLM 可
 //!   自主调用（NetworkRequest 档，与 web_fetch 同源管线，默认无审批摩擦）；

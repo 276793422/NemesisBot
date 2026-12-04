@@ -1,5 +1,5 @@
 //! bulk 分块账与打包单测（宿主可跑的纯宿主面；带真实 VM 的全链路归
-//! guest 集成测试 full_chain）。 回归锁住在这里：分块账必须按 tar
+//! guest 集成测试 full_chain）。回归锁住在这里：分块账必须按 tar
 //! 实际长度计，头部开销漏算会让大变更集跨 4MiB 边界时截尾。
 
 #[test]
@@ -45,7 +45,7 @@ async fn bulk_delete_counts_deleted_and_missing() {
 #[test]
 fn pack_files_tar_len_exceeds_payload_sum() {
     // tar 头（512B/条目）+ 1024B 收尾块是真实开销——旧分块账（按 payload
-    // 字节和）漏了它，正是 截尾的根因。小包这里只验证不等式成立；
+    // 字节和）漏了它，正是截尾的根因。小包这里只验证不等式成立；
     // 跨界数学由 read_chunk_plan_boundaries 钉死。
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path();
@@ -201,6 +201,62 @@ fn clean_removes_symlink_dir_without_following() {
     );
     assert!(!ws.join("s").exists(), "链接本身应被移除");
     assert!(!ws.join("d").exists(), "真实目录应被移除");
+}
+
+// ---- BUG-20261204-025 回归：Windows 链接删除按 reparse 形态分派 ----
+// 修复前所有链接（`is_link && !cfg!(unix)`）都走 remove_dir_all——文件
+// 型符号链接被 std remove_dir_all 恒报 NotADirectory → 整个 clean 失败
+// → 全量同步不可用。分派键=raw attributes DIRECTORY 位（junction 带
+// DIRECTORY / 文件链接不带）；junction 无特权可建，文件链接需 dev
+// mode/管理员（不可用=诚实 SKIP）。
+#[cfg(windows)]
+#[test]
+fn clean_windows_removes_file_symlink_and_junction_without_following() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(ws.join("plain.txt"), b"x").unwrap();
+    std::fs::create_dir_all(ws.join("d")).unwrap();
+    std::fs::write(outside.join("t_file.txt"), b"valuable").unwrap();
+    std::fs::create_dir_all(outside.join("t_dir")).unwrap();
+    std::fs::write(outside.join("t_dir").join("f.txt"), b"valuable").unwrap();
+    let jok = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(ws.join("jdir").as_os_str())
+        .arg(outside.join("t_dir").as_os_str())
+        .output()
+        .unwrap()
+        .status
+        .success();
+    let fok = std::process::Command::new("cmd")
+        .args(["/C", "mklink"])
+        .arg(ws.join("flink.txt").as_os_str())
+        .arg(outside.join("t_file.txt").as_os_str())
+        .output()
+        .unwrap()
+        .status
+        .success();
+    if !jok && !fok {
+        eprintln!("SKIP: mklink 不可用（无特权/dev mode），跳过 Windows 链接删除回归");
+        return;
+    }
+    super::clean_workspace(&ws).unwrap();
+    // 工作区内容清空（含链接本体），工作区目录保留。
+    assert!(!ws.join("plain.txt").exists());
+    assert!(!ws.join("d").exists());
+    assert!(!ws.join("jdir").exists(), "junction 应被移除");
+    assert!(!ws.join("flink.txt").exists(), "文件符号链接应被移除");
+    // 目标存活（不跟随）。
+    assert!(
+        outside.join("t_dir").join("f.txt").exists(),
+        "clean 不得顺着 junction 清到工作区外"
+    );
+    assert!(
+        outside.join("t_file.txt").exists(),
+        "clean 不得顺着文件链接清到工作区外"
+    );
 }
 
 // ---- BUG-20261202-033 回归：读方向（guest→host 回传面）symlink 纪律 ----

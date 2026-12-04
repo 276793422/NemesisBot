@@ -294,7 +294,7 @@ async fn l23_sessions_delete_cascades_pause_bound_autopilot() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// sessions.clear 级联： 规格明确 clear 也在裁决范围（空会话继承零
+/// sessions.clear 级联：规格明确 clear 也在裁决范围（空会话继承零
 /// 上下文 = 绑定无意义）——绑定规则自动暂停（不同于普通 cron job 的
 /// 「clear 不级联」先例）。
 #[tokio::test]

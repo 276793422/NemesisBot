@@ -255,7 +255,7 @@ impl ProviderStreamSink {
     }
 
     fn emit_with_elapsed(&self, seq: u64, phase: &str, text: &str, elapsed_ms: Option<u64>) {
-        // 注意： 事件枚举是 `nemesis_types::agent::AgentEvent`（agent_event_tx
+        // 注意：事件枚举是 `nemesis_types::agent::AgentEvent`（agent_event_tx
         // 同型）；prelude 的 `AgentEvent` 是本 crate legacy types.rs 的旧枚举。
         let _ = self
             .tx

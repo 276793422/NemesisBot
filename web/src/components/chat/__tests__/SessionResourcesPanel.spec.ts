@@ -1229,3 +1229,44 @@ describe('知识库（天工系统 v1）', () => {
     w.unmount()
   })
 })
+
+// BUG-20261204-012：项目 loop 无 spawn 槽（v1 边界），项目会话委派此前
+// 可点 → roles.list 展示主 loop 角色面（跨 loop 错位）→ chat.spawn 落项目
+// loop 必失败（诚实 Err），用户白填任务。按钮对项目会话诚实禁用。
+describe('委派按钮项目会话禁用（BUG-20261204-012）', () => {
+  function delegateBtn(w: { findAll: (s: string) => { text(): string; attributes(name?: string): any }[] }) {
+    const btn = w.findAll('button').find((b: { text(): string }) => b.text().includes('委派'))
+    expect(btn, '委派按钮必须渲染').toBeDefined()
+    return btn!
+  }
+
+  it('项目会话 → disabled + title 诚实提示（projectId 精确匹配臂）', async () => {
+    const store = useSessionStore()
+    store.sessions = [{ id: 's1', channel: 'web', startTime: 't', lastTime: 't', messageCount: 0, firstMessage: '', model: 'm', projectId: 'p1' }]
+    store.projects = [{ id: 'p1', name: '演示项目', path: 'C:/proj/a', created_at: '', running: false }]
+    const w = await mountPanel('s1')
+    const btn = delegateBtn(w)
+    expect(btn.attributes('disabled')).toBeDefined()
+    expect(btn.attributes('title')).toContain('项目会话不支持委派')
+    w.unmount()
+  })
+
+  it('主对话组会话（无项目归属）→ 委派按钮可用（现状不变）', async () => {
+    const w = await mountPanel('s1')
+    const btn = delegateBtn(w)
+    expect(btn.attributes('disabled')).toBeUndefined()
+    expect(btn.attributes('title')).toContain('委派任务给子代理')
+    w.unmount()
+  })
+
+  it('兜底臂：sessions 缺 projectId 但 identity project_path 与注册表相等 → 同样禁用', async () => {
+    const store = useSessionStore()
+    store.sessions = [{ id: 's1', channel: 'web', startTime: 't', lastTime: 't', messageCount: 0, firstMessage: '', model: 'm' }]
+    store.projects = [{ id: 'p1', name: '演示项目', path: 'C:/proj/a', created_at: '', running: false }]
+    // 默认 resourcesPayload 的 identity.summary.project_path = 'C:/proj/a'
+    const w = await mountPanel('s1')
+    const btn = delegateBtn(w)
+    expect(btn.attributes('disabled')).toBeDefined()
+    w.unmount()
+  })
+})

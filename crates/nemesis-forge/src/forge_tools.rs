@@ -977,7 +977,7 @@ impl ForgeToolExecutor {
         // Update skill copy if it's a skill type
         if artifact.kind == ArtifactKind::Skill {
             // 复查：目录段必须 slug——registry 可能装着
-            // 历史污染名（`../x` 等， 的 resolve_artifact_path 只护了
+            // 历史污染名（`../x` 等；resolve_artifact_path 只护了
             // forge/ 主副本），这里拼 workspace/skills/ 同样是名字当路径段。
             // slugify 对合法 kebab 名恒等，对穿越序列消解。
             let skill_slug = crate::forge::slugify_skill_name(&artifact.name);
@@ -1649,6 +1649,11 @@ fn find_latest_report(workspace: &std::path::Path) -> Option<String> {
     if let Ok(entries) = std::fs::read_dir(&reflections_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
+            // BUG-20261204-035：链接条目跳过——.md 命名 junction 走
+            // entry.metadata()（链接自身 mtime）曾赢 latest 被读进 forge 流。
+            if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                continue;
+            }
             if path.extension().map(|e| e == "md").unwrap_or(false)
                 && let Ok(meta) = entry.metadata()
                 && let Ok(modified) = meta.modified()
@@ -1664,6 +1669,11 @@ fn find_latest_report(workspace: &std::path::Path) -> Option<String> {
     if let Ok(entries) = std::fs::read_dir(&reflections_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
+            // BUG-20261204-035：链接条目跳过——junction 过 is_dir()（跟随）
+            // 曾把界外 .md 路径选进 latest。
+            if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                continue;
+            }
             if path.is_dir()
                 && let Ok(sub_entries) = std::fs::read_dir(&path)
             {

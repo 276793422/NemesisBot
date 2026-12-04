@@ -1,4 +1,4 @@
-//! exec_worker 测试： 用户态沙盒路径决策表（纯函数，跨平台）。
+//! exec_worker 测试：用户态沙盒路径决策表（纯函数，跨平台）。
 //! 真实行为断言（landlock 写外拒/写内放行）在 `tests/executor.rs` 的
 //! Linux e2e（cfg linux）里。
 
@@ -662,7 +662,7 @@ async fn run_requires_workspace_env() {
 // 补测（quality-hardening goal 冲刺）：executor_main 粘合层。
 // - stdio 传输：无 PIPE/无 SANDBOX 标记 → register_shared_tools + transport_loop
 //   （cargo test 的 stdin 是管道 EOF → 立即干净退出）。
-// - 沙盒标记：fail-open（warn+Continue）与 严格模式（engage Err →
+// - 沙盒标记：fail-open（warn+Continue）与严格模式（engage Err →
 //   emit_error_response 一行协议错误 + Ok 退出，不读 stdin）。
 // - Windows 具名管道传输：run() 全链（server 假 gateway 一来一回 + EOF）。
 // =========================================================================
@@ -1068,7 +1068,7 @@ mod sandbox_denial_hooks {
 }
 //
 // dispatch 协议四臂已由上方 dispatch_protocol 单测逐行钉死；本批补的是
-// stdio_loop 本体的 读一行→dispatch→序列化→write_all→flush→再读 循环
+// stdio_loop 本体的读一行→dispatch→序列化→write_all→flush→再读循环
 // （exec_worker.rs ~380-388）——libtest 内进程的 stdin 是死的、无法注入多行，
 // 只能按 gateway 生产同款 spawn 形态（ROLE=executor + 绝对路径 WORKSPACE、
 // 不带任何 CLI 参数 = main() 短路在 clap 之前）喂两条协议请求：

@@ -96,6 +96,11 @@ pub fn cached_triggers() -> Arc<Vec<AutomationTrigger>> {
     TRIGGER_CACHE.read().clone()
 }
 
+/// 缓存触碰类测试的共享串行锁（进程级缓存是共享态——并行测试互刷会
+/// 假红；DELIVERIES_BRIDGE_TEST_LOCK 同款纪律）。只在 tests 里 acquire。
+#[cfg(test)]
+pub(crate) static TRIGGER_CACHE_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 /// 从给定触发器集刷新缓存（WSAPI 写后 / gateway 启动加载共用）。
 pub(crate) fn refresh_cache_from(triggers: Vec<AutomationTrigger>) {
     *TRIGGER_CACHE.write() = Arc::new(triggers);
@@ -303,6 +308,69 @@ impl ModuleHandler for AutomationsHandler {
     }
 }
 
+/// 注册表写串行锁——罩 set/remove 的 load→改→save→刷缓存全程（共享 RMW
+/// 文件 + WSAPI 每帧独立 spawn，无锁并发各持旧快照互写覆盖丢条目；
+/// SHARE_LOCK/BINDING_LOCK 同构先例，家族教义 BUG-20261103-333：取锁点在
+/// 第一次读共享盘上状态之前）。读路径（list/load）不入锁（tmp+rename 原子
+/// 性已够）。BUG-20261203-027。
+static TRIGGER_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// set 的 RMW 核：load→upsert→save→刷缓存（全程罩锁；刷新留在锁内——
+/// 留锁外会被并发后写者的刷新反序盖回旧快照，泵缓存滞后到下次写盘）。
+/// 返回落盘条目数。
+pub(crate) fn upsert_trigger(
+    path: &Path,
+    id: &str,
+    pattern: String,
+    workflow_id: String,
+    cooldown_secs: u64,
+    enabled: bool,
+) -> Result<usize, String> {
+    let _g = TRIGGER_WRITE_LOCK
+        .lock()
+        .map_err(|_| "automation 注册表锁毒化".to_string())?;
+    let mut triggers = load_triggers_from_file(path)?;
+    match triggers.iter_mut().find(|t| t.id == id) {
+        Some(t) => {
+            // upsert：created_at 保留原值（身份字段不因编辑漂移）。
+            t.pattern = pattern;
+            t.workflow_id = workflow_id;
+            t.cooldown_secs = cooldown_secs;
+            t.enabled = enabled;
+        }
+        None => triggers.push(AutomationTrigger {
+            id: id.to_string(),
+            pattern,
+            workflow_id,
+            cooldown_secs,
+            enabled,
+            created_at: now_millis(),
+        }),
+    }
+    save_triggers(path, &triggers)?;
+    let count = triggers.len();
+    refresh_cache_from(triggers);
+    Ok(count)
+}
+
+/// remove 的 RMW 核：load→摘除→save→刷缓存（全程罩锁，同 upsert_trigger）。
+/// 不存在 = 诚实报错。返回剩余条目数。
+pub(crate) fn remove_trigger(path: &Path, id: &str) -> Result<usize, String> {
+    let _g = TRIGGER_WRITE_LOCK
+        .lock()
+        .map_err(|_| "automation 注册表锁毒化".to_string())?;
+    let mut triggers = load_triggers_from_file(path)?;
+    let before = triggers.len();
+    triggers.retain(|t| t.id != id);
+    if triggers.len() == before {
+        return Err(format!("automation 触发器不存在: {id}"));
+    }
+    save_triggers(path, &triggers)?;
+    let count = triggers.len();
+    refresh_cache_from(triggers);
+    Ok(count)
+}
+
 impl AutomationsHandler {
     pub(crate) fn list(&self, workspace: &str) -> Result<Option<serde_json::Value>, String> {
         let triggers = load_triggers_from_file(&registry_path(Path::new(workspace)))?;
@@ -341,27 +409,7 @@ impl AutomationsHandler {
         };
 
         let path = registry_path(Path::new(workspace));
-        let mut triggers = load_triggers_from_file(&path)?;
-        match triggers.iter_mut().find(|t| t.id == id) {
-            Some(t) => {
-                // upsert：created_at 保留原值（身份字段不因编辑漂移）。
-                t.pattern = pattern;
-                t.workflow_id = workflow_id;
-                t.cooldown_secs = cooldown_secs;
-                t.enabled = enabled;
-            }
-            None => triggers.push(AutomationTrigger {
-                id: id.clone(),
-                pattern,
-                workflow_id,
-                cooldown_secs,
-                enabled,
-                created_at: now_millis(),
-            }),
-        }
-        save_triggers(&path, &triggers)?;
-        let count = triggers.len();
-        refresh_cache_from(triggers);
+        let count = upsert_trigger(&path, &id, pattern, workflow_id, cooldown_secs, enabled)?;
         Ok(Some(serde_json::json!({
             "id": id,
             "saved": true,
@@ -376,15 +424,7 @@ impl AutomationsHandler {
     ) -> Result<Option<serde_json::Value>, String> {
         let id = crate::handlers::get_str(data, "id")?;
         let path = registry_path(Path::new(workspace));
-        let mut triggers = load_triggers_from_file(&path)?;
-        let before = triggers.len();
-        triggers.retain(|t| t.id != id);
-        if triggers.len() == before {
-            return Err(format!("automation 触发器不存在: {id}"));
-        }
-        save_triggers(&path, &triggers)?;
-        let count = triggers.len();
-        refresh_cache_from(triggers);
+        let count = remove_trigger(&path, &id)?;
         Ok(Some(serde_json::json!({
             "removed": id,
             "count": count,

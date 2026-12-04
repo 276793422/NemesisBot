@@ -1,6 +1,6 @@
 #![cfg(windows)]
-//! 实弹演练（总控 验收）：验证链 / 一次性降级注记 / stale 通知 /
-//! 授权找回 全链路，真 exe 文件面（三变体 dummy-draw）。
+//! 实弹演练（总控验收）：验证链 / 一次性降级注记 / stale 通知 /
+//! 授权找回全链路，真 exe 文件面（三变体 dummy-draw）。
 //!
 //! 腿 A：首次验证锚定 hash 基准 → Active；复验 hash 一致 → Active（不重扫）。
 //! 腿 B：（bake-mutate，锚同 hash 异）→ 锚投票 3≥2 → ActiveDegraded +
@@ -14,7 +14,7 @@
 //! 腿 E：recover_confirm（全锚命中，「误报恢复」：noanchor 是错误构建，
 //!       真目标仍是）→ all_recovered + Active + hash 基准回锚 →
 //!       verify() hash 一致 → Active；guard 放行。
-//!       （缺 feed_render 锚，找回只能保命中函数 → 对 全找回不可达，
+//!       （缺 feed_render 锚，找回只能保命中函数 → 对全找回不可达，
 //!       只能降级（B 腿）或重配——设计语义，见 README 诚实边界。）
 //! 腿 F：吊销 → verify loud 拒 + guard 拒（不可自动复活）。
 //!
@@ -195,7 +195,7 @@ fn m5_profile(profile_id: &str) -> Profile {
 /// 真锚集（与夹具字节布局一一对应；4 锚，阈值 2）：
 /// - push_record: byte_pattern（sled+imm 13B，全变体唯一）
 /// - feed_render: str_ref（产品串；bake-mutate 常量折叠会消除该串——
-///   版本升级锚衰减的真实样本， 投票 3/4 的来源）
+///   版本升级锚衰减的真实样本，投票 3/4 的来源）
 /// - slow_op: imm_const 0x00112233（仅 asm 预埋）
 /// - crash_op: imm_const 0x0BADF00D（仅 asm 预埋）
 ///
@@ -331,7 +331,7 @@ async fn m5_verify_recover_live_on_dummy_variants() {
     assert!(out.report.notes.iter().any(|n| n.contains("降级注记")));
     let profile_b = out.profile_updated.expect("B 更新");
     assert_eq!(profile_b.status, ProfileStatus::Active, "降级不改状态");
-    // 缺的是 feed_render 的 产品串锚（版本升级真实语义）
+    // 缺的是 feed_render 的产品串锚（版本升级真实语义）
     assert_eq!(
         hit_functions(&store, id, &exe_v2).unwrap(),
         vec!["crash_op", "push_record", "slow_op"],
@@ -447,7 +447,7 @@ async fn m5_verify_recover_live_on_dummy_variants() {
         }),
     );
 
-    // ── 腿 E：对 找回确认（全锚命中，「误报恢复」）→ Active + 复验闭环 ──
+    // ── 腿 E：对找回确认（全锚命中，「误报恢复」）→ Active + 复验闭环 ──
     let hits = hit_functions(&store, id, &exe_v1).expect("E hit_functions");
     assert_eq!(
         hits,
@@ -463,7 +463,7 @@ async fn m5_verify_recover_live_on_dummy_variants() {
         Some(h_v1.as_str()),
         "hash 基准回锚 V1"
     );
-    // byte_pattern 载荷在 中逐字相同 → 不需要重生（重生数 0 是正确语义）
+    // byte_pattern 载荷在中逐字相同 → 不需要重生（重生数 0 是正确语义）
     assert_eq!(rep["regenerated_anchors"], 0, "V1 锚字节未变，无需重生");
     // 复验：hash 一致 → Active（闭环）
     let out = verify_profile(&store, &ws, &profile_e, &exe_v1).expect("E 复验");

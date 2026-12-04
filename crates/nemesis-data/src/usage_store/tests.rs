@@ -586,24 +586,27 @@ fn retention_sweep_rollups_trims_and_noops() {
     let _ = std::fs::remove_file(path);
 }
 
-/// BUG-20261125-002：min_keep_since 豁免（按天分支）——月预算窗口起点
-/// 之后的明细行不被 sweep 删除（月保险丝只查明细表，删窗内行 = 漏计
-/// fail-open）；rollup 聚合范围 = 删除范围不变量保持（豁免行不进
-/// daily_rollups，不产生双计）。
+/// BUG-20261125-002 + BUG-20261204-050：min_keep_since 豁免（按天分支，
+/// `min_keep < retention_cutoff` 臂）——落在保留期外但在月预算窗内的行
+/// 必须豁免不被删；rollup 聚合范围 = 删除范围不变量保持。
 #[test]
 fn retention_sweep_min_keep_exempts_budget_window_by_day() {
     let (store, path) = open_store("w4_sweep_minkeep_day");
     let now = chrono::Local::now().timestamp();
-    let ancient = now - 10 * 86400; // 远超 retention 1 天
-    let in_window = now - 3600; // min_keep 之后（月窗内）
+    let ancient = now - 10 * 86400; // 早于 min_keep 也早于 cutoff → 应删
+    let past_retention_in_budget = now - 3 * 86400; // 超 retention(1d) 但在 min_keep(-5d) 内 → 必须豁免
+    let in_window = now - 3600; // 双窗内 → 保留
     store
         .insert_request_log(&w4_log("m/a", ancient, "s1", 200))
+        .unwrap();
+    store
+        .insert_request_log(&w4_log("m/a", past_retention_in_budget, "s_mid", 200))
         .unwrap();
     store
         .insert_request_log(&w4_log("m/a", in_window, "s2", 200))
         .unwrap();
 
-    // min_keep 钉在 ancient 与 in_window 之间：只有 ancient 被删。
+    // min_keep(-5d) 早于 retention cutoff(~-1d)：只删 ancient，s_mid 豁免。
     let min_keep = now - 5 * 86400;
     let deleted = store
         .retention_sweep(Some(1), None, Some(min_keep))
@@ -612,8 +615,10 @@ fn retention_sweep_min_keep_exempts_budget_window_by_day() {
     let (left, total) = store
         .query_logs(0, now + 86400, 1, 10, &LogFilter::default())
         .expect("after sweep");
-    assert_eq!(total, 1);
-    assert_eq!(left[0].session_key, "s2", "月窗内行豁免");
+    assert_eq!(total, 2);
+    let keys: Vec<&str> = left.iter().map(|r| r.session_key.as_str()).collect();
+    assert!(keys.contains(&"s_mid"), "超保留期但在月窗内的行必须豁免");
+    assert!(keys.contains(&"s2"), "双窗内行保留");
 
     // rollup 只聚合被删行（豁免行不进 daily_rollups）。
     {
@@ -626,6 +631,107 @@ fn retention_sweep_min_keep_exempts_budget_window_by_day() {
             )
             .unwrap();
         assert_eq!(requests, 1, "rollup 只含被删的 1 行");
+    }
+
+    // 对照臂：撤掉 min_keep 后 s_mid 确被 retention(1d) 清理（证明 s_mid 真在保留期外）。
+    let deleted_no_guard = store
+        .retention_sweep(Some(1), None, None)
+        .expect("no guard");
+    assert_eq!(deleted_no_guard, 1, "无保护时 s_mid 按 retention 清理");
+    let _ = std::fs::remove_file(path);
+}
+
+/// BUG-20261204-050：按天分支 `min_keep > retention_cutoff` 臂（月初常规
+/// 生产拓扑：retention=30d 而月窗起点在 3 天前）——min_keep 绝不得反过来
+/// 截断保留期内上月明细。
+#[test]
+fn retention_sweep_min_keep_does_not_truncate_retention_window() {
+    let (store, path) = open_store("w4_sweep_minkeep_no_trunc");
+    let now = chrono::Local::now().timestamp();
+    let expired = now - 40 * 86400; // 超 30d 保留期 → 应删
+    let prev_month_in_retention = now - 10 * 86400; // 30d 保留期内、早于 min_keep(-3d) → 必须保留
+    let this_month = now - 3600; // 双窗内 → 保留
+    store
+        .insert_request_log(&w4_log("m/a", expired, "s_old", 200))
+        .unwrap();
+    store
+        .insert_request_log(&w4_log("m/a", prev_month_in_retention, "s_prev", 200))
+        .unwrap();
+    store
+        .insert_request_log(&w4_log("m/a", this_month, "s_cur", 200))
+        .unwrap();
+
+    let min_keep = now - 3 * 86400;
+    let deleted = store
+        .retention_sweep(Some(30), None, Some(min_keep))
+        .expect("sweep");
+    assert_eq!(
+        deleted, 1,
+        "只删超过 30d 保留期的行，不误删保留期内上月明细"
+    );
+    let (left, total) = store
+        .query_logs(0, now + 86400, 1, 10, &LogFilter::default())
+        .expect("after sweep");
+    assert_eq!(total, 2);
+    let keys: Vec<&str> = left.iter().map(|r| r.session_key.as_str()).collect();
+    assert!(keys.contains(&"s_prev"), "保留期内上月明细必须保留");
+    assert!(keys.contains(&"s_cur"), "本月明细保留");
+
+    {
+        let raw = rusqlite::Connection::open(path.to_string_lossy().as_ref()).unwrap();
+        let requests: i64 = raw
+            .query_row(
+                "SELECT COALESCE(SUM(request_count),0) FROM daily_rollups",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(requests, 1, "rollup 只聚合真正被删的 1 行");
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+/// BUG-20261204-050：非 UTC 日界 min_keep 劈开同一 UTC 日的两行后，
+/// 分两批 sweep 累加 rollup 精确合并（无双计、无漏记）。
+#[test]
+fn retention_sweep_non_utc_day_min_keep_splits_day_without_double_count() {
+    let (store, path) = open_store("w4_sweep_minkeep_split_day");
+    let now = chrono::Local::now().timestamp();
+    // 选 5 天前的 UTC 00:00 作为同一 UTC 日基准，分别落 08:00 与 20:00。
+    let day_base = (now - 5 * 86400) / 86400 * 86400;
+    let morning = day_base + 8 * 3600;
+    let evening = day_base + 20 * 3600;
+    let split_keep = day_base + 16 * 3600; // 模拟 UTC+8 次日 00:00（非 UTC 日界）
+    store
+        .insert_request_log(&w4_log("m/a", morning, "s_am", 200))
+        .unwrap();
+    store
+        .insert_request_log(&w4_log("m/a", evening, "s_pm", 200))
+        .unwrap();
+
+    // 第一批：min_keep 在 16:00 UTC → 只 rollup+删 morning，evening 豁免。
+    let d1 = store
+        .retention_sweep(Some(1), None, Some(split_keep))
+        .expect("batch 1");
+    assert_eq!(d1, 1, "仅 16:00 UTC 之前的一行落入删除");
+
+    // 第二批：跨月后 min_keep 前移到 now → 同日剩余 evening 被 rollup+删并累加。
+    let d2 = store
+        .retention_sweep(Some(1), None, Some(now))
+        .expect("batch 2");
+    assert_eq!(d2, 1, "同日后半段随下轮 sweep 补收");
+
+    {
+        let raw = rusqlite::Connection::open(path.to_string_lossy().as_ref()).unwrap();
+        let (reqs, inp): (i64, i64) = raw
+            .query_row(
+                "SELECT COALESCE(SUM(request_count),0), COALESCE(SUM(input_tokens),0) FROM daily_rollups",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(reqs, 2, "同日两批累加 request_count == 2（无双计无漏记）");
+        assert_eq!(inp, 200, "同日两批 input_tokens 累加准确（100+100）");
     }
     let _ = std::fs::remove_file(path);
 }

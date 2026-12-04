@@ -249,7 +249,7 @@ fn anchor_restored_tail_append_does_not_deadlock() {
         .expect("append 10s 未返回 = BUG-109 死锁复现（Restored 臂持 guard 写锚）");
     let event2 = appended.expect("append after restored tail succeeds");
 
-    // 撕裂事件被采纳为链尾（prev_hash=全零 匹配新实例内存尾），事件 2
+    // 撕裂事件被采纳为链尾（prev_hash=全零匹配新实例内存尾），事件 2
     // 链在其后；锚最终同步到事件 2 的链尾。
     assert_eq!(event2.prev_hash, ev1.hash, "事件 2 链在采纳的撕裂事件之后");
     let anchor = fx.read_anchor();

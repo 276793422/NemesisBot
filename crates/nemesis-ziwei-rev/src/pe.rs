@@ -1,4 +1,4 @@
-//! pe —— 轻量 PE 解析（.1）。
+//! pe —— 轻量 PE 解析。
 //!
 //! 双布局：磁盘文件（PointerToRawData 映射）与内存快照（节 blob 独立存储，
 //! VirtualAddress 映射）。头部结构两者逐字节同形；映射只在节区段不同。
@@ -88,7 +88,7 @@ impl SectionInfo {
     }
 }
 
-/// 数据目录索引（我们关心的子集； 六解析器补齐 TLS/LoadConfig/DelayImport/
+/// 数据目录索引（我们关心的子集；六解析器补齐 TLS/LoadConfig/DelayImport/
 /// Debug/Reloc 五个索引——口径对齐 winnt.h IMAGE_DIRECTORY_ENTRY）。
 pub const DIRECTORY_EXPORT: usize = 0;
 pub const DIRECTORY_IMPORT: usize = 1;
@@ -823,7 +823,7 @@ pub struct RelocBlock {
     pub offsets: Vec<u16>,
 }
 
-/// 重定位表（dd[5]）解析产物。 只存表（v2 池 vtable 扫描先验），查询面
+/// 重定位表（dd[5]）解析产物。只存表（v2 池 vtable 扫描先验），查询面
 /// 不暴露。
 #[derive(Debug, Clone, Serialize)]
 pub struct RelocTable {

@@ -18,7 +18,7 @@
 //! 持锁形态（架构要点）：**guard 不出借**——`fd-lock` 的
 //! `RwLockWriteGuard<'lock, File>` 借用 `RwLock` 本体，「自持锁 + 自持
 //! guard」是自引用结构，借用检查容不下；轮询重试循环里 guard 携带
-//! `'a` 逃逸更是 必然。因此锁由**专用 std 线程**持有（线程内
+//! `'a` 逃逸更是必然。因此锁由**专用 std 线程**持有（线程内
 //! try_write 轮询 → 持 guard → 阻塞等释放信号；sync 阻塞在独立线程无
 //! 害），调用方只拿 owned 的 [`LeaseAcquisition`]（Drop 发释放信号）。
 //!

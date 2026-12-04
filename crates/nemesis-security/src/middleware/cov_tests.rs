@@ -200,7 +200,7 @@ async fn signal_reports_unsupported_on_windows() {
 // ---------------------------------------------------------------------------
 // i2c 成功臂：伪造 i2cget / i2cset 提前注入 PATH（单测内自含、结束还原）
 // Windows 形态：假工具是.cmd 批处理、PATH 用 ';' 前插——Linux 下无 cmd
-// 且分隔符不同，照 约定排除。
+// 且分隔符不同，照约定排除。
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)] // Windows-form test（.cmd 假工具 + ';' PATH 前插，Linux nightly: excluded）

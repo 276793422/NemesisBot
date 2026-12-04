@@ -1979,6 +1979,14 @@ impl SetupManager {
                 "bb_hash" => return Err("bb_hash 锚 v1 未实装（M5 找回期补）".to_string()),
                 other => return Err(format!("anchors[{i}] kind {other:?} 未知")),
             };
+            // BUG-20261204-032：先验域后收窄（v1 无消费面，同纪律）
+            let distance = match a.get("distance").and_then(|v| v.as_u64()) {
+                None => None,
+                Some(v) if v > u32::MAX as u64 => {
+                    return Err(format!("anchors[{i}] distance {v} 超出 32 位"));
+                }
+                Some(v) => Some(v as u32),
+            };
             let mut anchor = Anchor {
                 function: semantic.clone(),
                 kind,
@@ -1988,7 +1996,7 @@ impl SetupManager {
                     .and_then(|v| v.as_str())
                     .map(str::to_string),
                 text: a.get("text").and_then(|v| v.as_str()).map(str::to_string),
-                distance: a.get("distance").and_then(|v| v.as_u64()).map(|v| v as u32),
+                distance,
                 value: a.get("value").and_then(|v| v.as_u64()),
                 imports: a
                     .get("imports")
@@ -2096,23 +2104,30 @@ impl SetupManager {
             .filter(|s| !s.is_empty())
             .ok_or("缺 name")?
             .to_string();
-        let size = data
+        // BUG-20261204-032：先验域后收窄，2^32+k 曾回绕成 k 溜过越界闸
+        let size_u = data
             .get("size")
             .and_then(|v| v.as_u64())
-            .ok_or("缺 size（字节）")? as u32;
-        if size == 0 || size > 1 << 20 {
-            return Err(format!("size {size} 越界（1B..1MB）"));
+            .ok_or("缺 size（字节）")?;
+        if size_u == 0 || size_u > 1 << 20 {
+            return Err(format!("size {size_u} 越界（1B..1MB）"));
         }
+        let size = size_u as u32;
         let fields_in = data
             .get("fields")
             .and_then(|v| v.as_array())
             .ok_or("缺 fields")?;
         let mut fields = Vec::with_capacity(fields_in.len());
         for (i, f) in fields_in.iter().enumerate() {
-            let offset = f
+            let offset_u = f
                 .get("offset")
                 .and_then(|v| v.as_u64())
-                .ok_or_else(|| format!("fields[{i}] 缺 offset"))? as u32;
+                .ok_or_else(|| format!("fields[{i}] 缺 offset"))?;
+            // BUG-20261204-032：先验域后收窄，2^32 曾回绕成 0 落错字段位
+            if offset_u > u32::MAX as u64 {
+                return Err(format!("fields[{i}] offset 0x{offset_u:X} 超出 32 位"));
+            }
+            let offset = offset_u as u32;
             let fname = f
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -2223,15 +2238,20 @@ impl SetupManager {
                     .map_err(|e| format!("notify 非法：{e}"))?,
             ),
         };
+        // BUG-20261204-032：先验域后收窄，2^32+k 曾回绕成 k 静默入账
+        let max_records = match action_v.get("max_records").and_then(|v| v.as_u64()) {
+            None => None,
+            Some(v) if v > u32::MAX as u64 => {
+                return Err(format!("max_records {v} 超出 32 位"));
+            }
+            Some(v) => Some(v as u32),
+        };
         let action = ToolAction {
             primitive,
             addr,
             mode,
             interval_secs: action_v.get("interval_secs").and_then(|v| v.as_u64()),
-            max_records: action_v
-                .get("max_records")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u32),
+            max_records,
             timeout_ms: action_v.get("timeout_ms").and_then(|v| v.as_u64()),
             notify,
         };

@@ -125,7 +125,7 @@ pub type RoamingStrFn = unsafe extern "C" fn() -> *const c_char;
 /// 传输设施不是 agent 活动面）。断通道不卸库（Library 进程生命周期，防 UB）。
 pub type RoamingShutdownFn = extern "C" fn();
 
-// --- transport（集群数据路径用，2； 接线生效） ---
+// --- transport（集群数据路径用，2；接线生效） ---
 
 pub const ROAMING_DIAL_SYMBOL: &str = "roaming_dial";
 pub const ROAMING_CLOSE_CONN_SYMBOL: &str = "roaming_close_conn";
@@ -138,7 +138,7 @@ pub type RoamingDialFn = unsafe extern "C" fn(addr: *const c_char) -> *const c_c
 /// 按连接 id 显式关闭（半开兜底）。
 pub type RoamingCloseConnFn = unsafe extern "C" fn(conn_id: u64) -> *const c_char;
 
-// --- identity（4； 接线） ---
+// --- identity（4；接线） ---
 
 pub const ROAMING_IDENTITY_KEYGEN_SYMBOL: &str = "roaming_identity_keygen";
 pub const ROAMING_IDENTITY_LOAD_SYMBOL: &str = "roaming_identity_load";
@@ -150,14 +150,14 @@ pub const ROAMING_SET_IDENTITY_SYMBOL: &str = "roaming_identity_set";
 /// set 入参：`{"secret_key_hex":"..."}`（node.update_identity 热更新同步）。
 pub type RoamingJsonFn = unsafe extern "C" fn(arg: *const c_char) -> *const c_char;
 
-// --- trust（4； 起插件内实作裁决与文件操作） ---
+// --- trust（4；起插件内实作裁决与文件操作） ---
 
 pub const ROAMING_TRUST_TRUST_SYMBOL: &str = "roaming_trust_trust";
 pub const ROAMING_TRUST_REVOKE_SYMBOL: &str = "roaming_trust_revoke";
 pub const ROAMING_TRUST_UNREVOKE_SYMBOL: &str = "roaming_trust_unrevoke";
 pub const ROAMING_TRUST_LIST_SYMBOL: &str = "roaming_trust_list";
 
-// --- registry（2； 接线） ---
+// --- registry（2；接线） ---
 
 pub const ROAMING_REGISTRY_START_SYMBOL: &str = "roaming_registry_start";
 pub const ROAMING_REGISTRY_STOP_SYMBOL: &str = "roaming_registry_stop";
@@ -166,7 +166,7 @@ pub const ROAMING_REGISTRY_STOP_SYMBOL: &str = "roaming_registry_stop";
 /// start 入参：注册载荷 JSON（成员字段 + registry_url）；stop 无入参。
 pub type RoamingRegistryStartFn = unsafe extern "C" fn(config: *const c_char) -> *const c_char;
 
-// --- endpoint（2； 接线，v2 追加） ---
+// --- endpoint（2；接线，v2 追加） ---
 
 pub const ROAMING_ENDPOINT_START_SYMBOL: &str = "roaming_endpoint_start";
 pub const ROAMING_ENDPOINT_STOP_SYMBOL: &str = "roaming_endpoint_stop";

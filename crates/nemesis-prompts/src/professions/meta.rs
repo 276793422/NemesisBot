@@ -49,7 +49,9 @@ pub const CATALOG: &[ProfessionMeta] = &[
         artifacts: &["docs/prd.md"],
         contract: include_str!("contracts/product.md"),
         // PRD 撰写不需要执行命令与版本管理。
-        tool_trim: &["exec", "async_shell", "git"],
+        // 注册名 exec_async（模块文件名 async_shell 不是工具名）；
+        // BUG-20261204-001 旧 "async_shell" 死条目使 exec_async 逃过裁剪。
+        tool_trim: &["exec", "exec_async", "git"],
     },
     ProfessionMeta {
         slug: "ui-design",

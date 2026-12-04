@@ -24,7 +24,7 @@ pub static PLACED: LazyLock<Mutex<HashMap<String, PathBuf>>> =
 pub static MERGED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// 合并全局串行闸（合并时序钦定串行；std Mutex 持锁不跨 await）。
-/// 起冲突硬解的落盘 commit（commit_resolution）同走本闸——AI 硬解耗时
+/// 冲突硬解的落盘 commit（commit_resolution）同走本闸——AI 硬解耗时
 /// 与合并解耦，但落盘那一下必须与在途合并互斥。
 pub static MERGE_SERIAL: Mutex<()> = Mutex::new(());
 

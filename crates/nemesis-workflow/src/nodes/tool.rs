@@ -249,16 +249,21 @@ pub(super) fn resolve_items_list(
     // stringification) so an array output stays an array.
     if trimmed.starts_with("{{") && trimmed.ends_with("}}") {
         let inner = trimmed[2..trimmed.len() - 2].trim();
-        if !inner.is_empty()
-            && !inner.contains("{{")
-            && !inner.contains(' ')
-            && let Some(val) = context.get(inner)
-            && let Some(arr) = val.as_array()
-        {
-            return Ok(arr.clone());
+        if !inner.is_empty() && !inner.contains("{{") && !inner.contains(' ') {
+            let Some(val) = context.get(inner) else {
+                // BUG-20261204-009：whole-ref 缺失键诚实失败并点名键（旧行为
+                // = 残留字面量被行拆分成单元素垃圾迭代，循环体带 `{{...}}`
+                // 原文跑一轮）；细节见 docs/BUG_FIX。
+                return Err(format!(
+                    "foreach `items` 引用了上下文中不存在的键 '{inner}'（须指向已完成节点的数组输出）"
+                ));
+            };
+            if let Some(arr) = val.as_array() {
+                return Ok(arr.clone());
+            }
+            // Referenced value isn't an array — fall through to string
+            // parsing (JSON-array string or newline-separated list).
         }
-        // Referenced value isn't an array — fall through to string
-        // parsing (JSON-array string or newline-separated list).
     }
 
     // General string: resolve placeholders (or a whole-value credential

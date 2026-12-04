@@ -59,7 +59,7 @@ pub struct AnchorSet {
     pub anchors: Vec<Anchor>,
 }
 
-/// 单锚重扫结果（由 rev 引擎填写； 找回流程消费）。
+/// 单锚重扫结果（由 rev 引擎填写；找回流程消费）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnchorScanResult {
     pub function: String,

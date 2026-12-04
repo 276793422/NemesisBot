@@ -56,7 +56,7 @@ pub mod migrate;
 
 /// 第 4 步：`vm.*` WSAPI 桥（web 侧 [`nemesis_web::handlers::vm::VmBridge`]
 /// trait 的 [`VmSupervisor`](vm_runtime::VmSupervisor) 实现——投影与转发，
-/// gateway 装配期装槽）。 起 pub(crate)：CLI `vm build-image` 前台臂
+/// gateway 装配期装槽）。pub(crate)：CLI `vm build-image` 前台臂
 /// 复用其输入裁决与任务槽判定（同源复用，不另写一份预检）。
 #[cfg(feature = "vm")]
 pub(crate) mod vm_bridge;
@@ -916,7 +916,7 @@ fn validate_exec_root(path: &Path) -> Result<PathBuf, String> {
 /// 凭据本体只存 vault（AES-256-GCM），agents 表的 credential_refs 只存
 /// 引用——web 面投影只出条数不出内容（bridge.rs 同纪律）。
 ///
-/// `#[allow(dead_code)]`： 消费面（agent 实体持久化/重启链的凭据装配），
+/// `#[allow(dead_code)]`：消费面（agent 实体持久化/重启链的凭据装配），
 /// 当前无生产调用方；格式由 tests.rs `credential_alias_format` 钉住。
 #[allow(dead_code)]
 pub fn credential_alias(agent_id: &str, name: &str) -> String {

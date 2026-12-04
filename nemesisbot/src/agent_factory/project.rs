@@ -246,7 +246,7 @@ pub(super) fn inject_project_spawn_fn(
                         "[SpawnTool] project loop detached sub-agent (L6++)"
                     );
                     // 子代理可见性：入册 + 挂取消令牌（同主 spawn；
-                    // loop_origin 按宿主形态标识， 详情视图按宿主过滤）。
+                    // loop_origin 按宿主形态标识，详情视图按宿主过滤）。
                     let registry_id =
                         nemesis_agent::r#loop::AgentLoop::detached_session_key(None);
                     let cancel_token = Arc::new(tokio_util::sync::CancellationToken::new());

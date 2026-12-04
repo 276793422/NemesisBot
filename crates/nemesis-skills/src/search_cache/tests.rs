@@ -103,7 +103,7 @@ fn test_cache_put_and_get_exact() {
     let cache = SearchCache::new(SearchCacheConfig::default());
     let results = make_search_result("test", 3);
 
-    cache.put("pdf", results.clone());
+    cache.put("pdf", results.clone(), 10);
     let hit = cache.get("pdf", 10);
     assert!(hit.is_some());
 
@@ -127,7 +127,7 @@ fn test_cache_similar_match() {
     let cache = SearchCache::new(SearchCacheConfig::default());
     let results = make_search_result("test", 3);
 
-    cache.put("pdf converter tool", results);
+    cache.put("pdf converter tool", results, 10);
     let hit = cache.get("pdf converter", 10);
     // Should find a similar match via trigrams.
     assert!(hit.is_some());
@@ -141,9 +141,9 @@ fn test_cache_lru_eviction() {
     };
     let cache = SearchCache::new(config);
 
-    cache.put("a", make_search_result("r1", 1));
-    cache.put("b", make_search_result("r2", 1));
-    cache.put("c", make_search_result("r3", 1)); // Should evict "a"
+    cache.put("a", make_search_result("r1", 1), 10);
+    cache.put("b", make_search_result("r2", 1), 10);
+    cache.put("c", make_search_result("r3", 1), 10); // Should evict "a"
 
     assert!(cache.get("a", 10).is_none()); // evicted
     assert!(cache.get("b", 10).is_some());
@@ -156,7 +156,7 @@ fn test_cache_lru_eviction() {
 #[test]
 fn test_cache_clear() {
     let cache = SearchCache::new(SearchCacheConfig::default());
-    cache.put("test", make_search_result("r", 1));
+    cache.put("test", make_search_result("r", 1), 10);
     cache.clear();
 
     let stats = cache.stats();
@@ -192,7 +192,7 @@ fn test_cache_ttl_expiration() {
         ttl: Duration::from_millis(1), // Very short TTL
     };
     let cache = SearchCache::new(config);
-    cache.put("test", make_search_result("r", 1));
+    cache.put("test", make_search_result("r", 1), 10);
 
     // Wait for TTL to expire
     std::thread::sleep(Duration::from_millis(10));
@@ -204,8 +204,8 @@ fn test_cache_ttl_expiration() {
 #[test]
 fn test_cache_overwrite_existing_key() {
     let cache = SearchCache::new(SearchCacheConfig::default());
-    cache.put("key", make_search_result("r1", 1));
-    cache.put("key", make_search_result("r2", 5));
+    cache.put("key", make_search_result("r1", 1), 10);
+    cache.put("key", make_search_result("r2", 5), 10);
 
     let hit = cache.get("key", 10).unwrap();
     assert_eq!(hit[0].results.len(), 5);
@@ -215,7 +215,7 @@ fn test_cache_overwrite_existing_key() {
 #[test]
 fn test_cache_stats_hit_rate() {
     let cache = SearchCache::new(SearchCacheConfig::default());
-    cache.put("test", make_search_result("r", 1));
+    cache.put("test", make_search_result("r", 1), 10);
 
     // 1 hit
     let _ = cache.get("test", 10);
@@ -260,14 +260,14 @@ fn test_cache_update_lru() {
     };
     let cache = SearchCache::new(config);
 
-    cache.put("a", make_search_result("r1", 1));
-    cache.put("b", make_search_result("r2", 1));
+    cache.put("a", make_search_result("r1", 1), 10);
+    cache.put("b", make_search_result("r2", 1), 10);
 
     // Access "a" to move it to end of LRU
     cache.update_lru("a");
 
     // Now add "c" which should evict "b" (least recently used)
-    cache.put("c", make_search_result("r3", 1));
+    cache.put("c", make_search_result("r3", 1), 10);
 
     assert!(cache.get("a", 10).is_some(), "a should still exist");
     assert!(cache.get("b", 10).is_none(), "b should be evicted");
@@ -281,8 +281,8 @@ fn test_cache_evict_lru_direct() {
         ttl: Duration::from_secs(300),
     };
     let cache = SearchCache::new(config);
-    cache.put("a", make_search_result("r", 1));
-    cache.put("b", make_search_result("r", 1));
+    cache.put("a", make_search_result("r", 1), 10);
+    cache.put("b", make_search_result("r", 1), 10);
 
     cache.evict_lru();
     assert!(cache.get("a", 10).is_none(), "a should be evicted");
@@ -322,7 +322,7 @@ fn test_cache_stats_serialization() {
 #[test]
 fn test_cache_short_query_no_similarity() {
     let cache = SearchCache::new(SearchCacheConfig::default());
-    cache.put("ab", make_search_result("r", 1)); // Too short for trigrams
+    cache.put("ab", make_search_result("r", 1), 10); // Too short for trigrams
 
     // "ab" is too short, should still do exact match
     let hit = cache.get("ab", 10);
@@ -520,7 +520,7 @@ fn test_cache_config_zero_size() {
     };
     let cache = SearchCache::new(config);
     // Put should still work (auto-evicts)
-    cache.put("test", make_search_result("r", 1));
+    cache.put("test", make_search_result("r", 1), 10);
     let stats = cache.stats();
     assert!(stats.size == 0 || stats.size == 1); // Depends on eviction logic
 }
@@ -545,7 +545,7 @@ fn test_get_skips_expired_similar_entry() {
         max_size: 10,
         ttl: Duration::from_millis(1),
     });
-    cache.put("alpha query", make_search_result("r", 1));
+    cache.put("alpha query", make_search_result("r", 1), 10);
     std::thread::sleep(Duration::from_millis(10));
 
     // Different key: exact miss; the similar-but-expired "alpha query" entry
@@ -579,8 +579,8 @@ fn test_cache_size_cap_survives_ttl_expiry_ghosts() {
         max_size: 2,
         ttl: Duration::from_millis(100),
     });
-    cache.put("a", make_search_result("r", 1));
-    cache.put("b", make_search_result("r", 1));
+    cache.put("a", make_search_result("r", 1), 10);
+    cache.put("b", make_search_result("r", 1), 10);
     std::thread::sleep(Duration::from_millis(500));
 
     // 精确命中但已过期 → 条目删除（含 lru_list 同步）→ 整体 miss。
@@ -588,8 +588,8 @@ fn test_cache_size_cap_survives_ttl_expiry_ghosts() {
 
     // 重灌两条新键：b 未过期仍在，c 顺位插入，d 触发淘汰——
     // 修复前：a 的幽灵键占 lru 队头，d 的淘汰弹到幽灵白干，size 超至 3。
-    cache.put("c", make_search_result("r", 1));
-    cache.put("d", make_search_result("r", 1));
+    cache.put("c", make_search_result("r", 1), 10);
+    cache.put("d", make_search_result("r", 1), 10);
 
     let stats = cache.stats();
     assert!(
@@ -614,8 +614,8 @@ fn test_evict_lru_skips_ghost_heads() {
         max_size: 10,
         ttl: Duration::from_secs(300),
     });
-    cache.put("real-a", make_search_result("r", 1));
-    cache.put("real-b", make_search_result("r", 1));
+    cache.put("real-a", make_search_result("r", 1), 10);
+    cache.put("real-b", make_search_result("r", 1), 10);
 
     // 人工制造幽灵头（防御性兜底路径的直测——正常路径已不可能产生）。
     {
@@ -644,15 +644,15 @@ fn test_expired_entry_removal_keeps_lru_consistent() {
         max_size: 3,
         ttl: Duration::from_millis(100),
     });
-    cache.put("x", make_search_result("r", 1));
+    cache.put("x", make_search_result("r", 1), 10);
     std::thread::sleep(Duration::from_millis(500));
 
     // 过期精确命中 → 双结构同步删 → 再 put 同键不产生 lru 重复条目。
     assert!(cache.get("x", 10).is_none());
-    cache.put("x", make_search_result("r", 1));
-    cache.put("y", make_search_result("r", 1));
-    cache.put("z", make_search_result("r", 1));
-    cache.put("w", make_search_result("r", 1)); // evicts x (LRU)
+    cache.put("x", make_search_result("r", 1), 10);
+    cache.put("y", make_search_result("r", 1), 10);
+    cache.put("z", make_search_result("r", 1), 10);
+    cache.put("w", make_search_result("r", 1), 10); // evicts x (LRU)
 
     assert!(cache.get("x", 10).is_none(), "x must be evicted normally");
     assert!(cache.get("y", 10).is_some());
@@ -666,3 +666,48 @@ fn test_expired_entry_removal_keeps_lru_consistent() {
 //   when the loop is reached with a key equal to the query, the exact-match
 //   branch above has already REMOVED the entry (expired) or returned, so the
 //   loop can never observe the query key itself.
+
+// ============================================================
+// BUG-20261203-038 回归锁：缓存条目 limit 维度命中校验
+// ============================================================
+
+#[test]
+fn test_cache_small_entry_not_served_for_bigger_limit() {
+    let cache = SearchCache::new(SearchCacheConfig::default());
+    cache.put("pdf", make_search_result("test", 3), 5);
+    // 请求 limit 超过条目承载 limit = miss（不得静默少给结果）。
+    assert!(cache.get("pdf", 50).is_none());
+    // 相同/更小 limit 正常命中。
+    assert!(cache.get("pdf", 5).is_some());
+    let stats = cache.stats();
+    assert_eq!(stats.miss_count, 1);
+    assert_eq!(stats.hit_count, 1);
+}
+
+#[test]
+fn test_cache_down_clamps_and_marks_truncated() {
+    let cache = SearchCache::new(SearchCacheConfig::default());
+    cache.put("pdf", make_search_result("test", 10), 50);
+    let hit = cache.get("pdf", 5).unwrap();
+    let g = hit.first().unwrap();
+    assert_eq!(g.results.len(), 5);
+    assert!(g.truncated, "down-clamp must mark truncated");
+}
+
+#[test]
+fn test_cache_similar_match_respects_limit_dimension() {
+    let cache = SearchCache::new(SearchCacheConfig::default());
+    cache.put("pdf converter tool", make_search_result("test", 3), 3);
+    // 相似查询请求更大 limit：条目不满足 → miss。
+    assert!(cache.get("pdf converter", 10).is_none());
+    // 请求 ≤ 条目 limit：相似命中。
+    assert!(cache.get("pdf converter", 3).is_some());
+}
+
+#[test]
+fn test_cache_zero_limit_always_hit_eligible() {
+    let cache = SearchCache::new(SearchCacheConfig::default());
+    cache.put("pdf", make_search_result("test", 3), 5);
+    // limit=0 = 不限量，小条目也可命中。
+    assert!(cache.get("pdf", 0).is_some());
+}

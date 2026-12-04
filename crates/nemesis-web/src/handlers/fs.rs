@@ -554,7 +554,10 @@ impl FsHandler {
                     continue; // 运行时目录/产物与 watch 过滤同表
                 }
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
-                let is_dir = path.is_dir();
+                // BUG-20261204-028：file_type() 不穿越链接——目录链接
+                // 不入队（旧 path.is_dir() 跟随，链接目录树里的界外条目名
+                // 经 @ 补全列出 + 链接环烧扫描预算）。与 list_level 同口径。
+                let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
                 let rel_lc = rel_str.to_lowercase();
                 let path_hit = rel_lc.starts_with(&prefix_lc);
                 let name_hit = !name_part.is_empty() && name.to_lowercase().starts_with(name_part);
@@ -624,6 +627,16 @@ impl FsHandler {
         };
         if !dir.is_dir() {
             return Err(format!("目录不存在: {}", norm));
+        }
+        // BUG-20261204-028：入口本身是链接条目时 read_dir 直接列出界外
+        // 目标条目——list_level 的 file_type 判定只防递归深入，防不了
+        // 入口。链接目录诚实拒绝（界内相对路径词法闸 + join 纵深闸均
+        // 不解析链接，此处补最后一道）。
+        if std::fs::symlink_metadata(&dir)
+            .map(|m| m.is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(format!("path 是符号链接，拒绝列出界外目标: {}", norm));
         }
         let depth = depth.clamp(1, MAX_TREE_DEPTH);
         let mut scan = TreeScan {

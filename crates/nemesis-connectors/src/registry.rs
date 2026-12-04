@@ -31,7 +31,7 @@ pub struct LoadedConnector {
     pub dir: PathBuf,
     pub connector: Option<ValidatedConnector>,
     pub error: Option<String>,
-    /// 签名徽标（.1）：verified / community / unsigned。验签失败的条目
+    /// 签名徽标：verified / community / unsigned。验签失败的条目
     /// 走 `error` 拒收路径，不落条目。
     pub trust: ConnectorTrust,
 }
@@ -173,7 +173,7 @@ pub fn scan_connectors(workspace: &Path) -> Vec<LoadedConnector> {
     out
 }
 
-/// 按 id 查找单个 connector（区分 不存在 / 损坏 / 停用 三态）。
+/// 按 id 查找单个 connector（区分不存在 / 损坏 / 停用三态）。
 ///
 /// 双轨解析（边界补强）：先直达 `connectors/<id>/`（目录名
 /// 命中，快路径）；未命中再扫描注册表按**清单 id** 匹配（存量手放目录

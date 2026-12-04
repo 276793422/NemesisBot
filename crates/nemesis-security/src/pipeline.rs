@@ -1240,7 +1240,7 @@ impl SecurityPlugin {
                 // Scan content in tool arguments (check multiple content fields)
                 // new_text 在列——edit_file 待写内容是顶层
                 // new_text（edit.rs schema required 键，execute 落
-                // tokio::fs:write），缺键 = edit_file 写盘内容完全绕过病毒
+                // tokio::fs::write），缺键 = edit_file 写盘内容完全绕过病毒
                 // 扫描（write_file/multiedit 拦得住的 edit_file 拦不住；
                 // 同族漂移在扫描面复发）。old_text 刻意不扫
                 // ——它是待删除文本（须已存在于文件中），拦截其删除是反向
@@ -1285,7 +1285,7 @@ impl SecurityPlugin {
                 // multiedit 待写内容内嵌 edits[].new_text
                 // （顶层无 content/data/body/html 键，上方键循环取不到）——
                 // 缺此段 = multiedit 写盘内容完全绕过病毒扫描（write_file
-                // 拦得住的 multiedit 拦不住； 同族漂移在
+                // 拦得住的 multiedit 拦不住；同族漂移在
                 // 扫描面复发）。逐条扫，命中即拦。
                 if tool_name == "multiedit"
                     && let Some(edits) = args.get("edits").and_then(|v| v.as_array())
@@ -1423,7 +1423,7 @@ impl SecurityPlugin {
     }
 
     /// 注入 pre-exec 扫描的相对脚本路径解析根
-    /// （workspace root，security_setup 构造期调用；与 保护路径同源）。
+    /// （workspace root，security_setup 构造期调用；与保护路径同源）。
     /// 未注入 = 相对路径不解析（诚实降级，绝对路径仍覆盖）。
     pub fn set_preexec_workspace_root(&self, root: &str) {
         if let Some(ref scanner) = self.preexec {

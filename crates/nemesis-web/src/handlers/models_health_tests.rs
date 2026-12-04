@@ -1,4 +1,4 @@
-//! P2B（2026-09-12， 根修配套）：`models.health` WSAPI 测试——
+//! P2B（2026-09-12，根修配套）：`models.health` WSAPI 测试——
 //! 工具健康视图的阈值建议、窗口夹取与账本未装配诚实空三臂。
 
 use super::models::ModelsHandler;

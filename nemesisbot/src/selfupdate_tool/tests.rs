@@ -17,7 +17,7 @@ fn manifests_nonempty_and_readonly_flag() {
     let check = SelfupdateCheckTool;
     assert!(!check.description().is_empty());
     assert!(check.parameters().is_object());
-    // 只读检查：进 并行读池（fail-closed 默认的例外须显式声明）。
+    // 只读检查：进并行读池（fail-closed 默认的例外须显式声明）。
     assert!(check.is_read_only());
 
     let apply = SelfupdateApplyTool;

@@ -73,7 +73,7 @@ pub(crate) struct SessionTokenBudgetLedger {
 }
 
 /// 底账种入值：`Some(total)` = DB 聚合成功（完整输入 = prompt +
-/// cache_creation + cache_read， 口径）；`None`
+/// cache_creation + cache_read，口径）；`None`
 /// = 无 data store 或查询失败（调用方回落内存增量）。
 fn seed_total(ds: Option<&nemesis_data::DataStore>, session_key: &str) -> Option<u64> {
     let agg = ds?.aggregate_session_usage(session_key).ok()?;

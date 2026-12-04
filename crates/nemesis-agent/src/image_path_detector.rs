@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 /// 单图大小上限（25MB；真实上限在 provider 侧，bot 侧不过度设卡）。
 pub const MAX_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
 
-/// 每消息图片张数上限（8 张， 用户定值；两来源合计、去重后计）。
+/// 每消息图片张数上限（8 张，用户定值；两来源合计、去重后计）。
 /// 超出部分不附加，由附加层聚合成一条诚实注记（[`super::attach_turn_images`]）。
 pub const MAX_IMAGES_PER_MESSAGE: usize = 8;
 
@@ -269,7 +269,7 @@ pub fn media_type_for_path(path: &Path) -> Option<&'static str> {
     }
 }
 
-/// 从消息文本检测图片路径并验真（主入口； 轮次摄取调用）。
+/// 从消息文本检测图片路径并验真（主入口；轮次摄取调用）。
 ///
 /// - `workspace_dir`：工作区相对路径的解析基准；None 时相对候选不产出。
 /// - 相对候选不存在 → 静默丢弃（行文误报防线）；绝对/UNC 候选不存在 →

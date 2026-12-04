@@ -262,7 +262,7 @@ impl EpisodicStore for FileEpisodicStore {
                         out.push('\n');
                     }
                     // 原子重写（旧 fs::write 截断原地写，
-                    // 崩溃窗口丢整段会话； 同族漏修兄弟）。
+                    // 崩溃窗口丢整段会话；同族漏修兄弟）。
                     nemesis_utils::file::write_file_atomic(
                         &path.to_string_lossy(),
                         out.as_bytes(),

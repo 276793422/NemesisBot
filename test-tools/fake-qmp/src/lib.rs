@@ -243,7 +243,20 @@ async fn serve_connection(
                 )
             });
 
-        let payload = match behavior {
+        // 解析 Delay 包装链至终态行为（BUG-20261203-045：旧两段式 match 里
+        // Delay(d, Hang/Reset/Delay) 的 inner 落默认应答臂立即回 {"return":{}}
+        // ——挂起/断连/嵌套延迟语义静默丢失，超时类测试会假绿）。
+        let mut pending = behavior;
+        let payload = loop {
+            match pending {
+                Behavior::Delay(d, inner) => {
+                    tokio::time::sleep(d).await;
+                    pending = *inner;
+                }
+                other => break other,
+            }
+        };
+        let resp = match payload {
             Behavior::Hang => {
                 // 永不应答：等客户端断开（读半已在循环里，这里直接继续
                 // 外层循环等下一行/EOF——挂起语义 = 不写响应）。
@@ -254,13 +267,6 @@ async fn serve_connection(
                 // reader/writer 两半 → 客户端读到对端关闭。
                 return;
             }
-            Behavior::Delay(d, inner) => {
-                tokio::time::sleep(d).await;
-                *inner
-            }
-            other => other,
-        };
-        let resp = match payload {
             Behavior::Return(v) => {
                 let v = if v.is_null() {
                     serde_json::json!({})
@@ -272,7 +278,7 @@ async fn serve_connection(
             Behavior::Error { class, desc } => {
                 serde_json::json!({"error": {"class": class, "desc": desc}})
             }
-            _ => serde_json::json!({"return": {}}),
+            Behavior::Delay(..) => unreachable!("Delay 已在上方循环解析至终态"),
         };
         if writer_half
             .write_all(format!("{resp}\n").as_bytes())

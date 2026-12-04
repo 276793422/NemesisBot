@@ -47,7 +47,7 @@ pub struct ExecutorSeparationConfig {
     ///
     /// ⚠ 实验性标注：acl 档是**半档隔离**（强制完整性标签 No-Write-Up
     /// 围栏 + DACL 原语），禁不了网、写围栏依赖令牌降级——详见
-    /// `crates/nemesis-sandbox/src/backend.rs` 的 模块文档与诚实边界。
+    /// `crates/nemesis-sandbox/src/backend.rs` 的模块文档与诚实边界。
     /// 兼容性：`#[serde(default)]`——老 config.json 缺键 = `"auto"`，行为与
     /// 升级前完全一致（typed save 会把缺省值显式写回，语义不变）。
     ///
@@ -68,7 +68,7 @@ pub struct ExecutorSeparationConfig {
     pub persistent: ExecutorPersistentConfig,
     /// （桌面级 VM）：VM 后端开关组（`executor.vm` 段）。
     /// **铁律：`enabled` 默认 false**——关闭态 VM 路径零激活（零 QEMU 进程、
-    /// 零镜像下载、工具走原路径），全链行为字节不变（验收门 专项断言）。
+    /// 零镜像下载、工具走原路径），全链行为字节不变（验收门专项断言）。
     /// 见 [`ExecutorVmConfig`]。
     #[serde(default)]
     pub vm: ExecutorVmConfig,

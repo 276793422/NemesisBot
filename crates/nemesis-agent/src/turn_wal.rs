@@ -128,7 +128,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
-/// 工具调用 id 兜底：模型漏给 id（或空串）时用 时间戳+工具名 合成，
+/// 工具调用 id 兜底：模型漏给 id（或空串）时用时间戳+工具名合成，
 /// 保证 WAL 分组键永不空。
 pub fn call_id_for(raw_id: &str, tool: &str) -> String {
     if raw_id.trim().is_empty() {

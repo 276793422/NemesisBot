@@ -109,7 +109,7 @@ fn new_embedding_func_end_to_end_with_stub_plugin_serves_embeddings() {
         }
     };
 
-    // 经后台线程通道往返：stub 契约 = 首元素 首字节/255，维度 = medium 档 384。
+    // 经后台线程通道往返：stub 契约 = 首元素首字节/255，维度 = medium 档 384。
     let v = f("hello").expect("embed through channel must work");
     assert_eq!(v.len(), 384);
     assert!((v[0] - 104.0 / 255.0).abs() < 1e-6, "v[0]={}", v[0]);

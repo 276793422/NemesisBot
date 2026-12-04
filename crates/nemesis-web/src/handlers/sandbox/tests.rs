@@ -474,7 +474,7 @@ async fn unknown_sandbox_command_rejected() {
 }
 
 // sandbox.self_test —— 无用户态后端路径（Windows 恒定；Linux 上
-// landlock/bwrap 可用性随环境变，真机拦截证据由 验收覆盖，不在单测伪造）。
+// landlock/bwrap 可用性随环境变，真机拦截证据由验收覆盖，不在单测伪造）。
 
 #[cfg(target_os = "windows")]
 #[tokio::test]

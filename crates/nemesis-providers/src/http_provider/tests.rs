@@ -4,7 +4,7 @@ use super::*;
 /// 只认 `"data: "` 带空格形态，无空格上游（`data:{...}`，合规服务存在）
 /// 事件全被跳过 → 流式回复静默变空。anthropic lane 双臂 / codex lane
 /// strip_prefix 单臂早已兼容，本 lane 是唯一缺口。
-/// 起多行 `data:` 行按规范拼接为单一载荷（每行值后接
+/// 多行 `data:` 行按规范拼接为单一载荷（每行值后接
 /// 换行，serde_json 容忍）；旧行为逐行独立解析会把按行拆分的 JSON 拆碎。
 #[test]
 fn data_payload_recognizes_both_space_forms() {

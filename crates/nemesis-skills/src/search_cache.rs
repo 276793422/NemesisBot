@@ -23,6 +23,10 @@ struct CacheEntry {
     trigrams: Vec<u32>,
     /// When this entry was created.
     created_at: Instant,
+    /// 入册时的上游搜索 limit——条目内结果至多 limit/registry 条
+    /// （上游 search(query, limit) 截断）。命中校验用：请求 limit 超过
+    /// 条目 limit = 条目无法满足请求，按 miss 处理（BUG-20261203-038）。
+    limit: usize,
 }
 
 /// Cache statistics.
@@ -92,6 +96,11 @@ impl SearchCache {
     /// First tries an exact match, then falls back to similarity matching
     /// (trigram Jaccard coefficient > 0.7 threshold).
     ///
+    /// 命中校验含 limit 维度（BUG-20261203-038）：条目只承载入册那次搜索
+    /// 的结果量（至多 limit/registry），请求 limit > 条目 limit 时条目
+    /// 无法满足请求——exact 与 similarity 两路都按 miss 处理，让上游
+    /// 重新搜索补齐；`limit == 0` = 不限量，恒可命中。
+    ///
     /// Returns `Some(results)` on hit (exact or similar), `None` on miss.
     /// Results are clamped per-registry to the given limit.
     pub fn get(&self, query: &str, limit: usize) -> Option<Vec<RegistrySearchResult>> {
@@ -101,23 +110,27 @@ impl SearchCache {
         let exact_match = inner.cache.get(query).map(|entry| {
             (
                 entry.created_at.elapsed() > inner.ttl,
+                entry.limit,
                 entry.results.clone(),
             )
         });
 
-        if let Some((expired, results)) = exact_match {
+        if let Some((expired, entry_limit, results)) = exact_match {
             if expired {
                 // 过期删除必须同步清 lru_list——只删 cache 会留幽灵键在队头，
                 // 后续 evict_lru 弹到它时 cache.remove 返回 None = 白淘汰一次，
                 // 真实条目永不被逐出、缓存越过 max_size 无界增长（2026-11-30 修）。
                 inner.remove_entry(query);
                 // Fall through to try similarity match with remaining entries.
-            } else {
-                // Exact match found and not expired.
+            } else if limit == 0 || entry_limit >= limit {
+                // Exact match found, not expired, and the entry can satisfy
+                // the requested limit（条目 limit ≥ 请求 limit 才可服务）。
                 inner.hit_count += 1;
                 inner.update_lru(query);
                 return Some(clamp_registry_results(&results, limit));
             }
+            // entry_limit < limit：条目结果量不足，按 miss 落到相似匹配/
+            // 未命中（条目保留——更小 limit 的后续查询仍可用）。
         }
 
         // 2. Try similarity match.
@@ -133,6 +146,10 @@ impl SearchCache {
                     continue; // Skip self (exact match already tried).
                 }
                 if entry.created_at.elapsed() > inner.ttl {
+                    continue;
+                }
+                // 条目结果量不足同样不可服务（BUG-20261203-038）。
+                if limit != 0 && entry.limit < limit {
                     continue;
                 }
 
@@ -156,7 +173,9 @@ impl SearchCache {
     }
 
     /// Store search results in the cache.
-    pub fn put(&self, query: &str, results: Vec<RegistrySearchResult>) {
+    ///
+    /// `limit` = 本次上游搜索使用的 per-registry limit（条目可服务上限）。
+    pub fn put(&self, query: &str, results: Vec<RegistrySearchResult>, limit: usize) {
         let mut inner = self.inner.write();
         let trigrams = build_trigrams(query);
         let now = Instant::now();
@@ -165,6 +184,7 @@ impl SearchCache {
             results,
             trigrams,
             created_at: now,
+            limit,
         };
 
         if inner.cache.contains_key(query) {

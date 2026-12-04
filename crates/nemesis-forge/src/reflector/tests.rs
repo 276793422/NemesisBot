@@ -425,7 +425,7 @@ fn test_filter_by_period() {
     let filtered = reflector.filter_by_period(&experiences, "today");
     // 夹具时间戳固定 （make_collected），已永久处于过去；"today"
     // 截止点 = 本地今天零点 → 两条必然被过滤。旧版只跑不断言——「可能过滤
-    // 可能不过滤」的注释写于 尚可能是今天时，现已确定性成立。
+    // 可能不过滤」的注释写于尚可能是今天时，现已确定性成立。
     assert!(
         filtered.is_empty(),
         "2026-04-29 fixture timestamps must fall outside today's window, got {}",

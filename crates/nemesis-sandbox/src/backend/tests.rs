@@ -222,7 +222,7 @@ fn read_executor_strict_intent_table() {
     assert_eq!(read_executor_strict(dir.path()), None);
 }
 
-/// 逐后端探测： 起 Windows 列 acl 档（feature 裁掉时如实 Unavailable，
+/// 逐后端探测：起 Windows 列 acl 档（feature 裁掉时如实 Unavailable，
 /// 条目仍在）；Linux/macOS 至少列出本平台后端且名字唯一。结构断言不依赖
 /// 机器能力（缺 bwrap 的内核也合法返回 Unavailable）。
 #[test]

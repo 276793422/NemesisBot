@@ -10,7 +10,7 @@
 //!   三节选择）→ 六源种子 → 递归下降 → imports/xref/反查/CRCT 折叠。快照域
 //!   语义纯文件跨主机：同一 PE 字节在 Windows 本机与 Linux 目标机必须产出
 //!   同一摘要（`ZIWEI_REAL_PE_OUT` 落 JSON 对质）。
-//! - 场景 2 `real_elf_honest_dispatch`（跨平台）：真实 ELF 的 诚实分派——
+//! - 场景 2 `real_elf_honest_dispatch`（跨平台）：真实 ELF 的诚实分派——
 //!   BinHeaders::Elf 变体 + e_machine 归一（容器解析器未实装，分派先到且
 //!   上层 analyze 对该变体显式报错，不炸不静默）。
 //! - 场景 3 `real_pe_live_setup_chain`（Windows-only）：真实系统进程走
@@ -199,9 +199,9 @@ fn real_elf_honest_dispatch() {
         matches!(hdrs, BinHeaders::Elf),
         "真实 ELF 应分派 Elf 变体（诚实分派先到）"
     );
-    // e_machine 归一： 占位 Elf 变体不带字段——arch() 诚实 None（不伪造
+    // e_machine 归一：占位 Elf 变体不带字段——arch() 诚实 None（不伪造
     // 机器类型；上层 analyze 在 arch 闸即报「machine 0x0000 无法归一」，
-    // ELF 专属报错臂随 字段化实装启用）。真实 ELF 全链今天的行为 =
+    // ELF 专属报错臂随字段化实装启用）。真实 ELF 全链今天的行为 =
     // 分派成功 + 上层诚实拒绝，不炸不静默。
     assert!(
         hdrs.arch().is_none(),

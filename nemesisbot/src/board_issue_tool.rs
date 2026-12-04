@@ -1,7 +1,7 @@
 //! 全自动流转 /：`board_issue` 工具——主 agent 的看板建单 + AI 拆解入口。
 //!
 //! 产品语义「对 master 说一句话建单」：用户在对话里说「建个单把登录修了」，
-//! LLM 调 `board_issue create`；「把 拆解发车」→ `board_issue plan`。
+//! LLM 调 `board_issue create`；「把拆解发车」→ `board_issue plan`。
 //!
 //! 注册面：**仅主 agent**（`agent_factory.rs::build_agent_loop`；store 未装配
 //! = 工具不注册）。cluster agent（worker）**不装**——worker 本地 board.db 是

@@ -246,7 +246,7 @@ pub struct BaselineManifest {
     pub skipped_symlinks: usize,
     pub files: BTreeMap<String, String>,
     /// 宿主侧元数据快照（起：非 git 项目开工闸 mtime 快检 + git
-    /// 项目回落检测的依据）。`#[serde(default)]` 兼容 旧基线（缺
+    /// 项目回落检测的依据）。`#[serde(default)]` 兼容旧基线（缺
     /// 键 = 空表 → 全量嫌疑，由嫌疑阈值兜底走重同步）。
     #[serde(default)]
     pub host_meta: BTreeMap<String, HostFileMeta>,
@@ -413,7 +413,7 @@ pub async fn park_diverged_files(
     Ok(n)
 }
 
-/// 挂起文件去留判定（纯函数；单测钉 语义）。
+/// 挂起文件去留判定（纯函数；单测钉语义）。
 pub(crate) enum DivergedVerdict {
     /// 宿主没再动（与挂起时同指纹，含「当时缺现在仍缺」）——继续挂起。
     KeepParked,
@@ -752,7 +752,7 @@ async fn select_files_git(root: &Path) -> Result<Vec<FileSync>, String> {
     Ok(files)
 }
 
-/// 非 git（/git 回落）walk：排序读目录、排除目录整枝剪、unix 实际权限
+/// 非 git（git 回落）walk：排序读目录、排除目录整枝剪、unix 实际权限
 /// 位（非 unix 缺省 755）。symlink 不跟（file_type 不解引用）。
 fn select_files_walk(root: &Path) -> Result<Vec<FileSync>, String> {
     let ex = SyncExclusion::detect(root);
@@ -948,7 +948,7 @@ pub async fn open_work_gate(
             synced_at_ms: baseline.synced_at_ms,
         });
     }
-    // 嫌疑面过大 = 增量对齐成本逼近全量（如 旧基线缺 host_meta 的
+    // 嫌疑面过大 = 增量对齐成本逼近全量（如旧基线缺 host_meta 的
     // 首个开工轮）：诚实走全量重同步。但全量（clean 清场）会覆盖 VM 未
     // 同步改动（守卫）——先对账，VM 有偏离就诚实停车（清场走显式
     // resync，调用方负责披露丢失语义），VM 干净才自动全量。
@@ -1358,7 +1358,7 @@ async fn query_vm_shas(
     Ok(out)
 }
 
-/// VM 树全指纹（排除表同源；正确性优先于增量——commit 与 全量前
+/// VM 树全指纹（排除表同源；正确性优先于增量——commit 与全量前
 /// 对账共用，单一实现）。truncated = 诚实报错（调用方各自决定不落基线
 /// / 停车，错误信息带语境由调用方包裹）。
 async fn vm_tree_shas(
@@ -2001,7 +2001,7 @@ fn check_pull_chunk_budget(buf_len: usize, chunk_len: usize) -> Result<(), Strin
     Ok(())
 }
 
-/// VM→宿主 定点回传（commit 闸；bulk_read 打包 → 分块拉取组装 → tar
+/// VM→宿主定点回传（commit 闸；bulk_read 打包 → 分块拉取组装 → tar
 /// 解包落盘）。返回 payload 字节数。
 async fn pull_files_to_host(
     sup: &VmSupervisor,
@@ -2135,7 +2135,7 @@ pub(crate) fn extract_tar_to_host_with_caps(
         if !ent.header().entry_type().is_file() {
             continue; // 目录/链接条目忽略：父目录按需创建；symlink 不进工作副本
         }
-        // 组件 symlink 闸在落盘前统一执行（std::fs:write 会跟随链接）。
+        // 组件 symlink 闸在落盘前统一执行（std::fs::write 会跟随链接）。
         ensure_no_symlink_components_host(root, &rel)?;
         let dst = root.join(&rel);
         if let Some(parent) = dst.parent() {

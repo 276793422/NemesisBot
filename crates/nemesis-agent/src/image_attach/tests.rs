@@ -9,7 +9,7 @@
 //! 3. **文件工具 restrict=true**：同一工作区外路径，agent 自主 `read_file`
 //!    工具仍拒（工具层开关继续管 agent，不受附加语义影响）。
 //!
-//! 另：审计链事件记 target=path + reason=sha256（.2 hash-only 语义）、
+//! 另：审计链事件记 target=path + reason=sha256（hash-only 语义）、
 //! 水合成功/失效占位、URL 占位注记（前诚实降级）。
 //!
 //! 注意：走真实 SecurityPlugin 的测试必须 multi_thread flavor——管线
@@ -214,7 +214,7 @@ async fn read_file_tool_restrict_still_rejects_outside_path() {
 }
 
 // ---------------------------------------------------------------------------
-// 审计链：path + sha256（.2 hash-only 语义）
+// 审计链：path + sha256（hash-only 语义）
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -611,7 +611,7 @@ async fn s1_streaming_read_aborts_when_body_exceeds_cap() {
 }
 
 // ---------------------------------------------------------------------------
-// 水合（build_messages 每轮重读的 语义）
+// 水合（build_messages 每轮重读的语义）
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -765,7 +765,7 @@ fn merge_into_text_no_notes_returns_text_unchanged() {
 }
 
 // ---------------------------------------------------------------------------
-// 每消息张数上限（二次回归 补齐：两来源合计 ≤8，超出聚合注记）
+// 每消息张数上限（二次回归补齐：两来源合计 ≤8，超出聚合注记）
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1115,5 +1115,40 @@ fn attach_uppercase_data_url_classified_as_data() {
         !outcome.notes.iter().any(|n| n.contains("文件不存在")),
         "不得假报文件不存在：{:?}",
         outcome.notes
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261204-014：URL/重定向注记脱敏（046 同罪横扫收尾）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn redirect_note_sanitizes_query_on_both_sides() {
+    // 签名重定向形态：url 与 Location 都带 query 凭据 → 两侧都剥 query。
+    let note = super::redirect_note(
+        "https://a.example/pic.png?token=SECRET1",
+        "https://cdn.example/file.png?token=SECRET2",
+    );
+    assert!(!note.contains("SECRET1"), "url 侧凭据泄漏: {note}");
+    assert!(!note.contains("SECRET2"), "location 侧凭据泄漏: {note}");
+    assert!(
+        note.contains("https://a.example/pic.png?<redacted>")
+            && note.contains("https://cdn.example/file.png?<redacted>"),
+        "脱敏形态不符: {note}"
+    );
+}
+
+#[test]
+fn redirect_note_handles_relative_location() {
+    // 相对路径 Location（`/next?token=…`，无 scheme）——剥 query 不炸。
+    let note = super::redirect_note(
+        "https://a.example/pic.png?token=SECRET1",
+        "/next?token=SECRET2",
+    );
+    assert!(!note.contains("SECRET1"), "url 侧凭据泄漏: {note}");
+    assert!(!note.contains("SECRET2"), "location 侧凭据泄漏: {note}");
+    assert!(
+        note.contains("/next?<redacted>"),
+        "相对 location 脱敏形态不符: {note}"
     );
 }

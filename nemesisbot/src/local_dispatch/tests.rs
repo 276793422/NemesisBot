@@ -7,7 +7,7 @@
 //! - `capture_and_record_local_delivery`：真 TaskDb + 真 git 夹具（基线后
 //!   改文件）→ true + `delivery_by_key("{task_id}:branch")` 命中 +
 //!   payload `repo_base_sha` == 钉住基线（agent 合法 commit 移动 HEAD 后
-//!   HEAD 当基线会失真的 同族根修）+ patch 非空 + tree 在场；非 git
+//!   HEAD 当基线会失真的同族根修）+ patch 非空 + tree 在场；非 git
 //!   目录 → false（capture 缺席诚实上报）。
 
 use super::*;

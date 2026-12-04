@@ -329,6 +329,54 @@ async fn test_download_skill_tree_uses_max_file_size_zero_uses_default() {
     assert!(result.is_ok());
 }
 
+#[tokio::test]
+async fn test_download_skill_tree_truncated_refuses_partial_install() {
+    // BUG-20261204-017：truncated=true = API 截断 tree（尾部条目丢失）。
+    // 必须拒绝整次安装（Err 且零落盘），不得继续下载部分文件装残缺技能。
+    let server = MockServer::start().await;
+    let tree_body = r#"{
+        "sha": "abc",
+        "tree": [{"path": "skills/pdf/SKILL.md", "type": "blob"}],
+        "truncated": true
+    }"#;
+    Mock::given(method("GET"))
+        .and(path("/repos/org/repo/git/trees/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(tree_body))
+        .mount(&server)
+        .await;
+    // raw mock 也挂上：修复前（无闸）该文件会被真实下载写盘 = 部分安装实证。
+    Mock::given(method("GET"))
+        .and(path("/org/repo/main/skills/pdf/SKILL.md"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("partial"))
+        .mount(&server)
+        .await;
+
+    let client = http_client();
+    let dir = test_tempdir();
+    let err = download_skill_tree_from_github(
+        &client,
+        &server.uri(),
+        &server.uri(),
+        "org/repo",
+        "main",
+        "skills/pdf",
+        dir.path().to_str().unwrap(),
+        0,
+        0,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("truncated"),
+        "error must mention truncation, actual: {err}"
+    );
+    let remaining = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(
+        remaining, 0,
+        "truncated refusal must not write any file into target dir"
+    );
+}
+
 // ============================================================
 // download_file via wiremock
 // ============================================================

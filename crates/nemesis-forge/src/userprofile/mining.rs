@@ -534,6 +534,8 @@ pub struct UsageRow {
 /// 日界被拆成两个「天」（假触发跨天阈值），固定早间用户则永远凑不满
 /// MIN_DAYS（漏报）。全仓 `from_timestamp→format` 家族其余位点均带
 /// `with_timezone(&Local)`，本文件三处历史漏网（BUG-20261126-131）。
+/// 本文件消费方注释的 UTC 口径残留（同修复漏改面）已由 BUG-20261204-022
+/// 统一为本地日历日。
 pub(crate) fn local_day_label(ts_ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ts_ms)
         .map(|d| {
@@ -581,12 +583,12 @@ pub fn read_usage_rows(workspace: &std::path::Path) -> Vec<UsageRow> {
 /// - 标记行为：`module==cluster && cmd 以 "diagnostics" 开头`（集群诊断页
 ///   的诊断动作簇）→ 挂起「已诊断」时间戳；
 /// - 后果行为：挂起窗内（60min）出现 `module==cluster`（非诊断）或
-///   `module==board` → 记一次 occurrence（按 UTC 日期去重）；
+///   `module==board` → 记一次 occurrence（按本地日历日去重）；
 /// - **≥3 个不同日期**都出现该序列 → workflow 条目「使用集群/看板前先做
 ///   集群诊断检查」（跨日重现 = 稳定行为习惯；单日可能是一时兴起）。
 ///
 /// steps 是可执行的动作对（先诊断、确认在线、再操作）；evidence =
-/// occurrence 日期（UTC YYYY-MM-DD，落库时截 [`MAX_EVIDENCE`]）。
+/// occurrence 日期（本地 YYYY-MM-DD，落库时截 [`MAX_EVIDENCE`]）。
 pub(crate) fn antecedent_candidates(rows: &[UsageRow]) -> Vec<SignalCard> {
     let mut out = Vec::new();
     let mut pending_diag: Option<i64> = None;
@@ -642,7 +644,7 @@ const ROUTE_MIN_DAYS: usize = 3;
 const ROUTE_MAX_ENTRIES: usize = 2;
 
 /// 页面足迹链候选：`module=="route"` 遥测行（Dashboard 侧栏导航打点）按
-/// UTC 日分组，组内**相邻去重**成页面序列，序列的相邻对 `(from, to)` 按
+/// 本地日历日分组，组内**相邻去重**成页面序列，序列的相邻对 `(from, to)` 按
 /// 出现日期去重计数；同一转移跨 ≥[`ROUTE_MIN_DAYS`] 个不同日期 → workflow
 /// 信号卡「先 X 再 Y」（参数化规则 [`RULE_ROUTE_PAIR`]；steps=两步页面
 /// 序列，evidence=日期）。保守阈值：只挖相邻对不挖长链；产出封顶
@@ -665,7 +667,7 @@ pub(crate) fn route_chain_candidates(rows: &[UsageRow]) -> Vec<SignalCard> {
             seq.push(r.cmd.clone());
         }
     }
-    // (from, to) → 出现过的 UTC 日期（去重）。
+    // (from, to) → 出现过的本地日历日（去重）。
     let mut transitions: std::collections::BTreeMap<(String, String), Vec<String>> =
         Default::default();
     for (day, seq) in &days {

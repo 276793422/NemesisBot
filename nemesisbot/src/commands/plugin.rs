@@ -496,7 +496,7 @@ pub async fn run(local: bool, action: PluginAction) -> Result<()> {
                 nemesis_security::signature::SignatureVerifier::with_persistence(trust_path(&home));
             verifier.trust_store_ref().add_key(&key, &name, lvl);
             // 盘上真相回读（信任库持久化失败不得静默报成功——内存态与磁盘
-            // 分叉时重启即丢； 交付审查）。
+            // 分叉时重启即丢；交付审查）。
             let persisted = nemesis_security::signature::TrustStore::new(Some(trust_path(&home)))
                 .is_trusted(&key)
                 .1;

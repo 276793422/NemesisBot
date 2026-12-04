@@ -88,11 +88,24 @@ def _read_ws_endpoint(workspace: Path, fallback_port: int) -> tuple[int, str, in
 
 
 def _find_binary(explicit: Optional[str] = None) -> str:
-    """Locate nemesisbot(.exe): explicit path first, then PATH."""
+    """Locate nemesisbot(.exe): explicit path first, then NEMESISBOT_BIN
+    env, then PATH.
+
+    BUG-20261203-040：NEMESISBOT_BIN env 解析与测试套件 `_binary_available`
+    同源化——此前 skipif 认 env、本函数不认，env 在场时 e2e 测试不 skip
+    却在实跑解析时必红（skip 条件与执行条件不同源）。env 设了但路径不
+    存在 = 诚实报错（env 是显式意志，不静默回落 PATH）。
+    """
     if explicit:
         p = Path(explicit)
         if not p.exists():
             raise NemesisBotError(f"binary not found: {explicit}")
+        return str(p)
+    env = os.environ.get("NEMESISBOT_BIN")
+    if env:
+        p = Path(env)
+        if not p.exists():
+            raise NemesisBotError(f"NEMESISBOT_BIN set but binary not found: {env}")
         return str(p)
     name = "nemesisbot.exe" if os.name == "nt" else "nemesisbot"
     found = shutil.which(name)
@@ -132,7 +145,6 @@ class NemesisBot:
         self.auth_token: str = ""
         self.startup_timeout = startup_timeout
         self._proc: Optional[subprocess.Popen] = None
-        self._ws = None
         # Health port for THIS workspace (per-config gateway.port). Resolved
         # at start(); NOT a machine constant — another gateway may already
         # own the default 18790, which would false-positive the probe.
@@ -208,12 +220,9 @@ class NemesisBot:
 
     def stop(self) -> None:
         """Terminate the subprocess tree."""
-        if self._ws is not None:
-            try:
-                asyncio.get_event_loop().run_until_complete(self._ws.close())
-            except Exception:  # noqa: BLE001 — best-effort close
-                pass
-            self._ws = None
+        # WS 连接由 send() 的局部 `async with websockets.connect` 管理（每轮
+        # 开关），实例上无可关连接——BUG-20261203-040 顺手清理恒假分支
+        # （旧 self._ws 从未被赋值，close 分支永不可达）。
         if self._proc is None:
             return
         if os.name == "nt":

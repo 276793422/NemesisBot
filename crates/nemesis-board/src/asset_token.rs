@@ -21,7 +21,7 @@ pub const DEFAULT_TOKEN_TTL_SECS: i64 = 3600;
 type HmacSha256 = Hmac<Sha256>;
 
 /// 资产引用束（dispatch payload / 评论内容里随 `asset_ref` 一起流转的
-/// 下载凭据；serde 形状即信封/HTTP query 的统一定义）。 层 1
+/// 下载凭据；serde 形状即信封/HTTP query 的统一定义）。层 1
 /// 「引用 = {asset_ref, sha256, size}」+ 下载凭据四件套——消费方
 /// （board_asset 工具）把字段逐字抄进 fetch 参数即可，sha256 是完整性
 /// 校验的期望值，必须随引用走而不是靠截断展示。
@@ -254,7 +254,7 @@ pub fn load_or_create_secret(path: &std::path::Path) -> Result<Vec<u8>, String> 
     getrandom::getrandom(&mut bytes).map_err(|e| format!("generate asset secret: {e}"))?;
     let hex = hex_encode(&bytes);
     // 签名熵落盘走 write_file_atomic 0o600（
-    // 同族：凭据面纪律——裸 fs:write 按 umask 常为 0644 世界可读 + 中断撕裂）。
+    // 同族：凭据面纪律——裸 fs::write 按 umask 常为 0644 世界可读 + 中断撕裂）。
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }

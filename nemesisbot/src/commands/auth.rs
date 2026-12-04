@@ -64,9 +64,13 @@ pub async fn run(action: AuthAction, local: bool) -> Result<()> {
         } => {
             let valid_providers = ["openai", "anthropic"];
             if !valid_providers.contains(&provider.as_str()) {
-                println!("Unsupported provider: {}", provider);
-                println!("Supported providers: {}", valid_providers.join(", "));
-                return Ok(());
+                // BUG-20261204-007：无效输入按 CLI 族契约 bail（exit 1，
+                // model add「模型名不能为空」同族）——print+Ok 掩盖失败。
+                anyhow::bail!(
+                    "Unsupported provider: {} (supported: {})",
+                    provider,
+                    valid_providers.join(", ")
+                );
             }
 
             println!("Logging in to {}...", provider);

@@ -342,7 +342,7 @@ fn test_hostname_node_id_shape() {
 // ---------------------------------------------------------------------------
 
 /// 本机 TCP echo 服务：模拟真实 web server 的请求完整性语义——按
-/// content-length 读满请求（**不依赖**写半 EOF； 修复后设备
+/// content-length 读满请求（**不依赖**写半 EOF；修复后设备
 /// 侧不再 shutdown 写半）→ 回 echo 响应 → 主动关连接（客户端读泵读到
 /// EOF → 空 fin 帧，覆盖 EOF 约定路径）。
 async fn spawn_echo_server() -> u16 {

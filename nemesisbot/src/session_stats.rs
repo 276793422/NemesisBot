@@ -8,7 +8,7 @@
 //! LLM 重试/校验失败/压缩成功走 sink（loop 内部计数器无事件载体）。
 //! 审批裁决事件（`ApprovalResolved`）不带 session_key——用
 //! `ApprovalRequested` 时记下的 `request_id → session_key` 映射配对归账
-//! （设计文档 偏差②）。estop 不入会话统计（偏差①）：全局事件
+//! （设计文档偏差②）。estop 不入会话统计（偏差①）：全局事件
 //! 不归属单会话。
 //!
 //! 落盘节流：内存累计为主真相源，每会话距上次落盘 ≥5s 或 ≥32 次增量才
@@ -51,7 +51,7 @@ impl SessionAccum {
         self.pending_count += 1;
     }
 
-    /// 节流判定：增量满 [`FLUSH_PENDING_LIMIT`]，或距上次落盘（/首次增量
+    /// 节流判定：增量满 [`FLUSH_PENDING_LIMIT`]，或距上次落盘（首次增量
     /// 时刻）≥ [`FLUSH_INTERVAL`]。
     fn due(&self) -> bool {
         self.pending_count >= FLUSH_PENDING_LIMIT

@@ -1,5 +1,5 @@
 //! [`super::BoardAssetTool`] 单测。全部本地：publish 走临时 workspace 真库
-//! 真文件；fetch 用 tokio 裸 TCP 手写 HTTP 响应（免新增 dev-dep， 端到端
+//! 真文件；fetch 用 tokio 裸 TCP 手写 HTTP 响应（免新增 dev-dep，端到端
 //! 语义在批次 G cluster-uat 再覆盖真 gateway）。
 
 use super::*;

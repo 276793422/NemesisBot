@@ -2281,7 +2281,7 @@ async fn test_run_set_family_empty_name_bails() {
 //    而 spawn 子进程被测试纪律禁止 ⇒ 不存在确定性注入手段，宁缺勿挂死全量套件。
 //  - 597-604 Probe 主体 + 609-646 CatalogUpdate 主体 —— run_probe 逐题调真实
 //    LLM 端点、catalog::fetch_http 走真网络（reqwest），均属「真外部交互」纪律
-//    豁免面；离线快失败/缓存保留语义由 catalog 单元级测试与历史 钉住。
+//    豁免面；离线快失败/缓存保留语义由 catalog 单元级测试与历史钉住。
 // ===========================================================================
 
 mod wave_b {
@@ -2784,7 +2784,7 @@ mod r9_subprocess {
 // `name.is_empty()` 时改走 get_effective_llm(Some(&cfg)) 取 agents.defaults.llm
 // 作为探测目标。唯一入口是 CLI 传空字符串参数；子进程 + MockAiServer 全链
 // 驱动（七题脚本沿用 r9_subprocess 形态，本模块内自带一份避免跨界借用）。
-// 空名的写回语义由 翻转：写回目标 = 实际被探测的
+// 空名的写回语义由翻转：写回目标 = 实际被探测的
 // llm_ref（空名时 = 生效默认模型别名），update_model_entry 三匹配命中
 // 真实条目 → wrote=true → tier 落盘到默认模型条目（734-739 写回路径），
 // 一并断言。
@@ -4600,7 +4600,7 @@ mod cov_m4 {
         assert!(res.is_err(), "模型不存在必须 bail");
     }
 
-    /// SetCompactContext：缺失/坏值/设置/清除/模型缺 五臂。
+    /// SetCompactContext：缺失/坏值/设置/清除/模型缺五臂。
     #[tokio::test]
     async fn cov_setcompact_context_arms() {
         let _guard = lock();

@@ -45,8 +45,14 @@ if (Test-Path "test-tools\autotest\nemesisbot.pid") {
     Remove-Item -Path "test-tools\autotest\nemesisbot.pid" -Force -ErrorAction SilentlyContinue
 }
 
-# 通过进程名强制停止
-Stop-Process -Name "nemesisbot" -Force -ErrorAction SilentlyContinue
+# 路径限定兜底停止（BUG-20261129-058 同族；BUG-20261203-043 补 ps1 孪生漏网）：
+# 不映像名全杀——共享开发机上其他 checkout 可能常驻同名活进程（如相邻
+# C:\AI\NemesisBot_Rust_2），只清可执行路径位于本 checkout（cwd）下的实例。
+# StartsWith 带 `\` 组件边界：裸 <root>* 前缀串会误匹配相邻 checkout；
+# 空 ExecutablePath（权限/竞态）豁免不杀（058 三态语义）。
+Get-CimInstance Win32_Process -Filter "Name='nemesisbot.exe'" |
+    Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith((Get-Location).Path + '\', [StringComparison]::OrdinalIgnoreCase) } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
 # === 2. 停止 TestAIServer ===
 
@@ -63,8 +69,11 @@ if (Test-Path "test-tools\autotest\testaiserver.pid") {
     Remove-Item -Path "test-tools\autotest\testaiserver.pid" -Force -ErrorAction SilentlyContinue
 }
 
-# 通过进程名强制停止
-Stop-Process -Name "testaiserver" -Force -ErrorAction SilentlyContinue
+# 路径限定兜底停止（BUG-20261129-058 同族；BUG-20261203-043 补 ps1 孪生漏网，
+# 同 nemesisbot 臂语义）
+Get-CimInstance Win32_Process -Filter "Name='testaiserver.exe'" |
+    Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith((Get-Location).Path + '\', [StringComparison]::OrdinalIgnoreCase) } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
 # === 3. 等待文件释放 ===
 

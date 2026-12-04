@@ -1202,7 +1202,7 @@ mod wave_b {
 // 补测批（coverage-95 goal）：main 进程边界。
 //
 // 豁免清账：
-// - 上方 注释「Estop/Dashboard 失败即 process::exit(1) 会杀掉测试
+// - 上方注释「Estop/Dashboard 失败即 process::exit(1) 会杀掉测试
 //   进程 → 列结构豁免」——本批经真实 exe 子进程观察退码，覆盖这两个臂
 //   （main.rs Dashboard/Estop 分支的 exit(1) 收尾）。
 // - main.rs 顶部短路与 Cli::parse 之前的早退路径（eval-agent 角色、
@@ -1496,7 +1496,7 @@ mod r9_process_boundary {
 
     /// 空 home（onboard 未执行）下 estop/dashboard 在读
     /// config.json 即 Err → main.rs 对应分支 eprintln "Error:..." +
-    /// process::exit(1)。这正是 当年列结构豁免的两个臂。
+    /// process::exit(1)。这正是当年列结构豁免的两个臂。
     #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
     #[tokio::test]
     async fn r9_dashboard_and_estop_empty_home_exit_1() {
@@ -1986,7 +1986,7 @@ mod r10_main {
 
         // hidden `test approval-headless`：内部自起 ProcessManager（WS 绑
         // ephemeral 端口）+ 强制 headless + 子审批进程自动批复。成功/失败都
-        // 走 Result 链干净退出（不对称清理已被 修掉）。
+        // 走 Result 链干净退出（不对称清理已被修掉）。
         let out = ws
             .run_cli_with_timeout(
                 &bin,

@@ -1,4 +1,4 @@
-//! QMP 客户端（QEMU Machine Protocol over TCP， 第 2 步）。
+//! QMP 客户端（QEMU Machine Protocol over TCP，第 2 步）。
 //!
 //! 面向本仓 lifecycle 的最小 QMP 面：连接 → 握手（greeting +
 //! `qmp_capabilities`）→ `execute`（带超时）→ `query-status` / `quit`。

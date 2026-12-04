@@ -205,10 +205,10 @@ pub fn build_signals(entry: &Entry, rel: &RelSignals, now: DateTime<Local>) -> D
 }
 
 // ---------------------------------------------------------------------------
-// 词面关系启发式（宿主预计算 冲突/冗余 信号）
+// 词面关系启发式（宿主预计算冲突/冗余信号）
 // ---------------------------------------------------------------------------
 
-/// 词面 token 集（复用 分词——CJK 单字切分，中文条目可比）。
+/// 词面 token 集（复用分词——CJK 单字切分，中文条目可比）。
 fn token_set(text: &str) -> HashSet<String> {
     crate::retrieval::tokens(text).into_iter().collect()
 }

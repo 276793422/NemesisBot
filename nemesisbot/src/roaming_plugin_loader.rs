@@ -140,7 +140,7 @@ extern "C" fn host_notify_incoming(conn_id: u64, port: u16, remote_hex: *const c
 }
 
 extern "C" fn host_notify_members(json: *const c_char) {
-    // QUIC 插件化 接线：名册循环拉到成员 → 桥漏斗（集群
+    // QUIC 插件化接线：名册循环拉到成员 → 桥漏斗（集群
     // merge_rendezvous_members）。漏斗未挂载（集群装配前/已停机）时桥内
     // debug 丢弃——插件下 tick 重推全量包，自愈语义无需补发。
     // 桥面随 cluster feature——关裁剪形态留痕丢弃。
@@ -412,7 +412,7 @@ pub async fn roaming_stop() -> Result<serde_json::Value, String> {
 
 /// 运行态快照（running/http_addr/quic_addr/registry_addr/registry_members）。
 /// 静态槽形态（读当前进程装载的插件）—— 消费面全走 handle 参数化
-/// （nemesis-web plugin_call / web 面持 AppState 句柄），本入口供 客户端
+/// （nemesis-web plugin_call / web 面持 AppState 句柄），本入口供客户端
 /// 控制面与未来无句柄上下文消费；现无 bin 调用点，保留对称 API 面。
 #[allow(dead_code)]
 pub async fn roaming_status() -> Result<serde_json::Value, String> {

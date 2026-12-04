@@ -187,8 +187,8 @@ impl AuthStore {
     fn persist_guarded(&self, creds: &HashMap<String, AuthCredential>) -> Result<(), String> {
         let data = serde_json::to_string_pretty(creds).map_err(|e| format!("serialize: {}", e))?;
         // auth.json 存 OAuth access/refresh token（bearer
-        // 凭据），落盘必须原子写 + 0o600（对齐 TrustStore 的 纪律）。
-        // 此前裸 std::fs:write 非原子：进程中断撕裂 = 半截 JSON，构造期
+        // 凭据），落盘必须原子写 + 0o600（对齐 TrustStore 的纪律）。
+        // 此前裸 std::fs::write 非原子：进程中断撕裂 = 半截 JSON，构造期
         // load 失败（现在会 loud）→ 空 store → 下次 save 覆盖即全量丢失；
         // 且默认权限在 Unix 下按 umask 常为 0644 世界可读。
         // write_file_atomic 自带父目录创建，错误统一 "atomic write..." 前缀。

@@ -257,7 +257,7 @@ fn read_rules_config(security_cfg: &std::path::Path) -> Result<serde_json::Value
 }
 
 /// 最小出厂骨架。注意（B- 复核）：这是「出厂模板形态」的
-/// 近似（/ 用户裁决值），**不是**「缺文件时 runtime 的默认」——
+/// 近似（用户裁决值），**不是**「缺文件时 runtime 的默认」——
 /// config.security.json 缺失时 load_security_rules 提前返回，auditor 保持
 /// 构造默认 `default_action: "deny"`；而本骨架写盘后下次启动生效的是
 /// `allow`。即：对一个缺文件系统执行 reset/写盘类命令 = 从 deny 放宽到

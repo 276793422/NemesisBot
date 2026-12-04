@@ -6,7 +6,7 @@
 //! - **开关一 Full Access**:项目目录内文件操作全放行;项目目录外
 //!   read/exec/network/system 等放行;项目目录外 write/delete 保留原
 //!   判定(仍走审批)。exec 族不分内外整体放行(真沙盒兜底,第九道防护)。
-//! - **开关二 外部写删放行**:项目外 write/delete 也放行;依赖开关一
+//! - **开关二外部写删放行**:项目外 write/delete 也放行;依赖开关一
 //!   ([`EditorAccessState::set_flags`] 内嵌联动,ext=true ⇒ full=true)。
 //!
 //! 消费方:`SecurityAuditor::evaluate_request` 在自毁硬拦之后、规则遍之前
@@ -46,7 +46,7 @@ const REGISTRY_OPS: &[OperationType] = &[
 pub struct EditorAccessState {
     /// 开关一 Full Access。
     full_access: AtomicBool,
-    /// 开关二 外部写删放行(依赖开关一,单独为 true 无意义)。
+    /// 开关二外部写删放行(依赖开关一,单独为 true 无意义)。
     external_write: AtomicBool,
     /// 「项目目录」根列表(workspace roots,归一化形态)。判定 target
     /// 内外用;gateway 启动注入主 workspace + 项目 registry 全部项目根,

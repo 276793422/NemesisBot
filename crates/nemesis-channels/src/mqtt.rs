@@ -18,7 +18,7 @@
 //!   JSON 信封（`{"from":"nemesisbot","content":...}`），入站侧遇到带该标记的
 //!   信封直接跳过（订阅 filter 覆盖到回包 topic / 双 bot 共享 broker 时不自对话）；
 //! - **凭据纪律**：username/password 只进 config 结构体，绝不硬编码；装配层
-//!   （gateway， 先例）可对字段做 vault:/env:/yaml: 引用解析；
+//!   （gateway，先例）可对字段做 vault:/env:/yaml: 引用解析；
 //! - **凭据为空 = 匿名连接**（LAN broker 常态），不隐式填充。
 //!
 //! 已知边界（诚实声明）：
@@ -661,7 +661,7 @@ impl Channel for MqttChannel {
             .ok_or_else(|| NemesisError::Channel("mqtt channel not running".to_string()))?;
         // 防回环信封：出站带 from="nemesisbot" 标记，让入站侧的 Skip 兜底真正
         // 生效（订阅 filter 覆盖到回包 topic / 双 bot 共享 broker 时，自己发的
-        // 消息会被自己当纯文本入站 → 自对话放大循环）。 复查修复：
+        // 消息会被自己当纯文本入站 → 自对话放大循环）。复查修复：
         // 此前出站发裸 content，入站 Skip 分支永不触发。
         let envelope = serde_json::json!({
             "from": "nemesisbot",

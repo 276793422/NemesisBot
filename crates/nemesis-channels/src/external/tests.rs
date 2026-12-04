@@ -815,7 +815,7 @@ fn test_process_input_line_returns_same_chat_id_in_both_slots() {
 }
 
 // ===========================================================================
-// 补测： 回归测试（input EXE 行发布到 bus——修复前
+// 补测：回归测试（input EXE 行发布到 bus——修复前
 // 只 debug 日志直接丢弃，Go 原版 external.go:192 HandleMessage 有发布）+ 允许列表
 // 拦截 + sync_to_targets 联动 + send 真写 output EXE stdin + 长驻 input 的 cancel 臂
 // ===========================================================================

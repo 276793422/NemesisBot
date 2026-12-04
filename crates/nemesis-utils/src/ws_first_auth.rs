@@ -38,6 +38,19 @@ pub const AUTH_TIMEOUT_SECS: u64 = 10;
 /// drive-by 闸与握手成本。
 pub const AUTH_MAX_FAILURES: u32 = 3;
 
+/// WS 单条消息字节上限（升级面共用）。认证态机对入站帧是**全量缓冲读 +
+/// 解析**——不设上限时，未认证连接即可推一条 64MiB 级消息（axum/tungstenite
+/// 默认）在组装阶段吃满内存再谈认证，N 并发 = N×64MiB 瞬时放大（OOM 面）。
+/// 主 `/ws` 2026-09 硬化取 4MB/1MB（合法 chat 帧远低于此）；BUG-20261203-039
+/// 起提升为**升级面共用单一真相源**（/ws、/ws/pty、/ws/vm-display、
+/// channels websocket、desktop 子窗口 server——前四者审计直修，desktop 为
+/// 横向排查同族实锤一并收口）。relay bridge 的 MAX_BRIDGE_UP_BUF 自带
+/// 64MiB 锚定注释（已声明决策，设备帧可能 MB 级，不在本常量收窄范围）。
+pub const WS_MAX_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
+
+/// WS 单帧字节上限（分片场景下每片上限；见 [`WS_MAX_MESSAGE_SIZE`]）。
+pub const WS_MAX_FRAME_SIZE: usize = 1024 * 1024;
+
 /// 首帧 auth 载荷（serde 解析形态）。三字段全部 optional：
 /// - dashboard 形态：`{"type":"auth","token":"..."}`（引导态 token 可缺省）
 /// - workflow-chat 形态：`{"type":"auth","workflow_chat":"<index>","pwd":"..."}`

@@ -135,7 +135,7 @@ pub struct DiscussionEvent {
     #[serde(default)]
     pub new_sender: String,
     /// 触发消息发送者的身份种类（Actor.kind：admin=人类 / agent=节点 /
-    /// system=系统； 身份透传——此前只传裸 id，worker 的 LLM
+    /// system=系统；身份透传——此前只传裸 id，worker 的 LLM
     /// 无从知晓说话的是人还是节点，@all 后对着人类只能 @ 自己）。
     #[serde(default)]
     pub sender_kind: String,

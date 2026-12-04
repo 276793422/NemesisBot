@@ -610,7 +610,7 @@ fn test_fork_inherits_project_binding() {
         "绑定随 save 落盘（Z1 磁盘回填双读候选命中树内快照）"
     );
 
-    // 无绑定源：fork 后仍无绑定（meta 只带 血缘，project 双字段缺席）。
+    // 无绑定源：fork 后仍无绑定（meta 只带血缘，project 双字段缺席）。
     let src2 = unique_src();
     seed_clean_log(&src2);
     let info2 = fork_session(&store, &src2, None, None).unwrap();

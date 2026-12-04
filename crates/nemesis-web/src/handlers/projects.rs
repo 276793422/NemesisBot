@@ -330,7 +330,7 @@ impl ModuleHandler for ProjectsHandler {
                     }
                 }
                 let info = bridge.remove(&project_id)?;
-                // 文案与设计档 对齐：默认移除只解除分组，不删任何文件；
+                // 文案与设计档对齐：默认移除只解除分组，不删任何文件；
                 // 显式 delete_sessions 时如实报删除账（回收站可恢复）。
                 let note = if delete_sessions {
                     if failed_sessions.is_empty() {

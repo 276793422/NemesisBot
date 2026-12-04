@@ -1039,9 +1039,9 @@ impl CheckpointStore {
             .map_err(|e| format!("影子 diff 统计失败: {e}"))?;
         let mut buf = Vec::new();
         // git2 0.21 无 Diff::format——patch 输出走 print 回调。⚠ line.content()
-        // **不含** +/-/空格 前缀字节（context/add/del 三类须手动补 origin 字符，
+        // **不含** +/-/空格前缀字节（context/add/del 三类须手动补 origin 字符，
         // FileHeader/HunkHeader 自带完整换行）——漏补产出的 patch 无法被
-        // Diff::from_buffer 回读（"invalid patch hunk"）， 发布链实证。
+        // Diff::from_buffer 回读（"invalid patch hunk"），发布链实证。
         diff.print(git2::DiffFormat::Patch, |_delta, _hunk, line| {
             match line.origin() {
                 '+' | '-' | ' ' => buf.push(line.origin() as u8),
@@ -2536,7 +2536,7 @@ impl CheckpointStore {
         b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()
     }
 
-    /// 树接口路径归一（单一入口， 会话 diff / 预检
+    /// 树接口路径归一（单一入口，会话 diff / 预检
     /// 排除集共用）：任意调用方/声明形态 → 影子库 repo 相对路径（正斜杠）。
     /// 影子 tree 条目是 `add_all` 工作区扫描产物（repo 相对），而声明侧存
     /// 工具入参逐字串（常态绝对路径）——不归一直接喂树接口必错位。工作区
@@ -2667,7 +2667,7 @@ impl CheckpointStore {
             return;
         }
         let path = dir.join(format!("turn-{}.json", cp.turn));
-        // 改原子写。此前裸 std::fs:write 直写目标——崩溃/
+        // 改原子写。此前裸 std::fs::write 直写目标——崩溃/
         // 断电落在写中 → 半截 JSON，且 turn-N.json 每 turn 被 snapshot/seal
         // 多次覆写，撕裂毁掉的是先前已落盘的好镜像。重启后 load 解析失败
         // 静默跳过 → rewind 选择器丢条目、tree 基线/封印指纹消失（冲突预检

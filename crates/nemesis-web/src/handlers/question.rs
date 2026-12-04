@@ -4,7 +4,7 @@
 //! `WebQuestionBroker::ask`（question 工具的阻塞点）。Responder 经
 //! `ctx.state.agent_loop` 的 question_responder 槽触达（gateway 装配时
 //! `set_question_responder` 注入）——未装配（headless / 旧装配）时诚实报
-//! 「未装配」。载荷校验（空选择/非候选/单选多项； 表单：未知键/必填
+//! 「未装配」。载荷校验（空选择/非候选/单选多项；表单：未知键/必填
 //! 空缺/select 非候选）在 broker 侧，这里只做传输形态校验（question_id
 //! 存在、selected 是字符串数组 / values 是字符串值 object—— 两形态
 //! 二选一，都给诚实报错）。

@@ -505,7 +505,7 @@ impl MaixCamChannel {
         map.remove_if(key, |_, v| Arc::ptr_eq(v, stale)).is_some()
     }
 
-    /// send 的可注入超时形态（测试用短窗验证 的
+    /// send 的可注入超时形态（测试用短窗验证的
     /// 有界性；生产走 WRITE_TIMEOUT_SECS）。
     async fn send_with_timeout(
         &self,

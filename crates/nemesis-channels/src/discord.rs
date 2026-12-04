@@ -871,7 +871,10 @@ impl Channel for DiscordChannel {
         // Start the WebSocket gateway receive loop
         self.start_gateway_loop();
 
-        info!("[DiscordChannel] bot connected");
+        // BUG-20261204-021：gateway loop 是 fire-and-forget spawn，此刻
+        // 尚无任何连接尝试——真连接由 gateway handler 事件的
+        // 「gateway connected」上报，此处只声明生命周期事实。
+        info!("[DiscordChannel] gateway loop spawned");
         Ok(())
     }
 

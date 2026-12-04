@@ -8,7 +8,7 @@
 //!   （守卫：仅 `pending` 义务行入箱）。
 //! - **重试 sweeper**（[`sweep_once`] + [`spawn_sweeper`]）：到期行重投
 //!   （复用 `dispatch_outbound`——钩子自动记账，无双重计数：UPSERT 按
-//!   delivery_key 幂等）；死信闸（age 7 天 / attempts 1000， 同款）。
+//!   delivery_key 幂等）；死信闸（age 7 天 / attempts 1000，同款）。
 //! - **惰性接线**（[`install_notify_db`] / [`NOTIFY_DB`]）：db 槽由
 //!   post_agent 在交付账本装配点注入；sweeper 每 tick 惰性读槽，槽空 =
 //!   no-op（headless/测试形态零开销）。

@@ -587,3 +587,54 @@ fn reconcile_orphans_removes_dead_sessions_and_keeps_live() {
         0
     );
 }
+
+/// BUG-20261204-005 回归锁：reconcile 判死须与 matches_session 双形态契约
+/// 同源——完整 session_key 圈定的**活**会话不得被启动对账误摘（生产 live 集
+/// 是剥前缀裸 sid，单形态判死把完整键条目误判为孤儿，重启即静默丢钩子）；
+/// 完整键圈定的**死**会话仍正常摘除。
+#[test]
+fn reconcile_respects_full_key_scope_entries_dual_form() {
+    let cfg = tempdir();
+    let doc = serde_json::json!({
+        "hooks": {
+            "Stop": [
+                {
+                    "scope": {"sessions": ["agent:main:session:live-full"]},
+                    "hooks": [{"type": "command", "command": "echo live"}]
+                },
+                {
+                    "scope": {"sessions": ["agent:main:session:dead-full"]},
+                    "hooks": [{"type": "command", "command": "echo dead"}]
+                }
+            ]
+        }
+    });
+    std::fs::write(
+        cfg.join(nemesis_agent::cc_hooks::HOOKS_FILE),
+        doc.to_string(),
+    )
+    .unwrap();
+
+    // 生产同形 live 集（agent_factory/main.rs：scan_session_logs 剥前缀）。
+    let live: std::collections::HashSet<String> = ["live-full".to_string()].into();
+    let removed = nemesis_agent::cc_hooks::reconcile_session_orphans(&cfg, &live);
+    assert_eq!(
+        removed, 1,
+        "只摘死者（完整键 dead-full）；活者 live-full 不得误摘"
+    );
+
+    // 活者：matches_session 同源谓词（count_session_hooks 双形态）仍命中。
+    assert_eq!(
+        nemesis_agent::cc_hooks::count_session_hooks(&cfg, "agent:main:session:live-full")
+            .expect("live count"),
+        1,
+        "活会话的完整键圈定不得被对账误摘（BUG-20261204-005）"
+    );
+    // 死者：条目已摘，不再命中。
+    assert_eq!(
+        nemesis_agent::cc_hooks::count_session_hooks(&cfg, "agent:main:session:dead-full")
+            .expect("dead count"),
+        0
+    );
+    let _ = std::fs::remove_dir_all(&cfg);
+}

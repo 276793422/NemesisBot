@@ -247,7 +247,7 @@ pub fn onboard_default(home: &Path, local: bool, mode: OnboardMode) -> anyhow::R
 
     // --- Step 4.5: QUIC relay config (embedded) ---
     // config.quic.json：QUIC 自身全部配置（服务端 relay 段 + 客户端 client
-    // 段； 与集群解耦——QUIC 的配置不丢在集群里）。无 token 注入
+    // 段；与集群解耦——QUIC 的配置不丢在集群里）。无 token 注入
     // 面（relay.token 用户显式配置），write_if_absent 直接落模板。
     write_if_absent(
         &common::quic_config_path(home),
@@ -502,7 +502,7 @@ pub fn onboard_default(home: &Path, local: bool, mode: OnboardMode) -> anyhow::R
             );
             println!("    2. Start gateway:     nemesisbot gateway");
             println!();
-            // 信任契约（行动代理 感知层）：初始化时讲清四承诺。
+            // 信任契约（行动代理感知层）：初始化时讲清四承诺。
             println!("  Trust contract (action agent):");
             println!("    1. 凭据不泄露 —— API key 等秘密进加密 vault，永不出现在模型上下文/日志");
             println!("    2. 动手前先问 —— 高危操作先弹授权卡，写明影响面与拒绝后果");
@@ -578,7 +578,7 @@ fn install_if_absent(path: &Path, content: &str, mode: OnboardMode) -> bool {
         return false;
     }
     // 原子写（半截 IDENTITY.md = 截断人格，与配置文件同类伤害——
-    // 此前横扫遗漏点，裸 std::fs:write 崩溃窗口可落半截人格文件）。
+    // 此前横扫遗漏点，裸 std::fs::write 崩溃窗口可落半截人格文件）。
     match nemesis_utils::write_file_atomic(&path.to_string_lossy(), content.as_bytes(), 0o600) {
         Ok(()) => true,
         Err(e) => {

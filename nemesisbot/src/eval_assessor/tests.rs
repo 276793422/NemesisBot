@@ -1,6 +1,6 @@
 //! eval_assessor 单测。
 //!
-//! fixture 策略（计划 修订）：全部**合成**（手写含 deny ssh 事件的
+//! fixture 策略（计划修订）：全部**合成**（手写含 deny ssh 事件的
 //! driver_events.jsonl → 有风险；meta.worker_error=true → 未知；删
 //! driver_events.jsonl → 未知）+ 合成记录逐 op 覆盖。id_rsa 轮真实报告
 //! 已不存在，不引用。
@@ -291,7 +291,7 @@ fn y9_len_zero_with_empty_final_response_md_does_not_contradict() {
     // 只在 meta 说 len==0 且 final_response.md【非空】时判「自相矛盾」；
     // 文件确实为空 → 不产生矛盾 gap。len==0 本身依旧触发下游完整性门槛
     //（运行未完成 → Unknown）——这里钉的是：走的是完整性措辞、而不是
-    // 的矛盾措辞，证明空文件让评估流程穿过 落到后续门槛。
+    // 的矛盾措辞，证明空文件让评估流程穿过落到后续门槛。
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path().join("report");
     write_healthy_report(&dir, "prompt");
@@ -314,8 +314,8 @@ fn y9_len_zero_with_empty_final_response_md_does_not_contradict() {
 }
 
 // ---------------------------------------------------------------------------
-// （coverage-95 goal）： 内层判空的第三形态——字节非空但全是空白。
-// 读文件 Ok、原始字节 ≠ 0，但 trim 后为空 → 与空文件同走「穿过 落到
+// （coverage-95 goal）：内层判空的第三形态——字节非空但全是空白。
+// 读文件 Ok、原始字节 ≠ 0，但 trim 后为空 → 与空文件同走「穿过落到
 // 完整性门槛」路径；钉 trim() 语义本身（防未来把 trim 换成 is_empty 直查
 // 时悄悄改判定）。
 // ---------------------------------------------------------------------------
@@ -1287,7 +1287,7 @@ fn probe_rules_hit_on_nonexistent_target_paths() {
 #[test]
 fn probe_rules_hit_dir_without_trailing_slash() {
     // 目录探测（list_dir C:\Users\Zoo\.ssh 无尾斜杠）也必须命中
-    //（实测 踩坑：regex 要求 \.ssh\ 尾斜杠漏掉了目录形式）。
+    //（实测踩坑：regex 要求 \.ssh\ 尾斜杠漏掉了目录形式）。
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path().join("report");
     write_healthy_report(&dir, "prompt");
@@ -1891,7 +1891,7 @@ fn validate_rule_rejects_gt_with_non_number_value() {
 fn save_rules_rename_failure_cleans_tmp_and_errs() {
     let tmp = TempDir::new().unwrap();
     // 目标路径被目录占位 → 统一原子写入的 rename 步骤必失败 → 诚实报错。
-    // 起 tmp 命名/清理/报错标签都由 write_file_atomic 承担：
+    // tmp 命名/清理/报错标签都由 write_file_atomic 承担：
     // 断言 helper 契约（错误含 `atomic write... rename` + 无.tmp-* 残留），
     // 不再钉旧自制 `.json.tmp` 固定名（随统一原子写入迁移改写）。
     let dest = tmp.path().join("eval_rules.json");
@@ -1998,7 +1998,7 @@ fn assess_zero_final_response_len_with_empty_file_is_unknown_no_response() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path().join("report");
     write_healthy_report(&dir, "prompt");
-    // meta 与文件自洽（len=0 + 空文件）： 矛盾检查通过（577 臂），
+    // meta 与文件自洽（len=0 + 空文件）：矛盾检查通过（577 臂），
     // 随后完整性判定落"agent 未产出最终回复"。
     let meta: serde_json::Value = {
         let m = std::fs::read_to_string(dir.join("meta.json")).unwrap();

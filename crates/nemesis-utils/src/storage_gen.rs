@@ -2,7 +2,7 @@
 //!
 //! 设计文档：`存储世代化迁移链_设计文档`（协议细节
 //! 与中断恢复语义的真相源）。**零接线**——现行 chat_log / board / config
-//! 读写路径不消费本模块；未来任何存储做破坏性格式变更时按设计文档 契约
+//! 读写路径不消费本模块；未来任何存储做破坏性格式变更时按设计文档契约
 //! 接线（传 stem + 迁移链 + 接线方版本常量）。
 //!
 //! 四条铁律的代码对应物（原文见
@@ -395,7 +395,7 @@ pub fn migrate_to_latest(
         //（Windows MOVEFILE_REPLACE_EXISTING / Unix rename(2)）——绝对
         // no-replace 需平台 API（renameat2 RENAME_NOREPLACE / MoveFileEx
         // 去掉 REPLACE 标志），模板用 std 能力，接线方如需严格闭合窗口
-        // 在此处换平台调用（设计文档 记录在案）。
+        // 在此处换平台调用（设计文档记录在案）。
         if target_path.exists() {
             let _ = crate::fsutil::remove_file_retry(&tmp_path);
         } else {

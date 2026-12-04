@@ -3,7 +3,7 @@
 //!
 //! 职责：把 [`nemesis_providers::images::generate_image`] 的 b64 结果落盘到
 //! 工作区 `images/` 目录，返回**路径 + 元数据**（不回传字节——LLM 上下文
-//! 塞不进图像字节； 验收侧经资产通道按路径取用）。
+//! 塞不进图像字节；验收侧经资产通道按路径取用）。
 //!
 //! 安全形态：
 //! - 端点固定（装配期 [`super::agent_factory::resolve_image_model`] 解析自
@@ -258,7 +258,7 @@ impl nemesis_agent::r#loop::Tool for GenerateImageTool {
         );
 
         // 结果只回路径 + 元数据，不回传字节（LLM 上下文承载不了图像字节；
-        // 多模态验收走 资产通道按路径读）。
+        // 多模态验收走资产通道按路径读）。
         let meta = serde_json::json!({
             "path": out_path.to_string_lossy(),
             "bytes": n_bytes,

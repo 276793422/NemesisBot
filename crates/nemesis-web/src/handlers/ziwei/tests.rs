@@ -1,4 +1,4 @@
-//! `ziwei.*` WSAPI 用例（.5）：门关拒绝面 / list·show 只读面 / remove /
+//! `ziwei.*` WSAPI 用例：门关拒绝面 / list·show 只读面 / remove /
 //! 未装配诚实报 / `commands()` 清单。
 
 use super::*;
@@ -96,7 +96,7 @@ async fn call(
     ZiweiHandler.handle_cmd(cmd, data, ctx).await
 }
 
-/// 门关（默认 enabled=false）：全部命令诚实拒绝（.5 验收面）。
+/// 门关（默认 enabled=false）：全部命令诚实拒绝（验收面）。
 #[tokio::test]
 async fn gate_closed_rejects_everything() {
     let (ctx, dir) = make_ctx();
@@ -412,4 +412,20 @@ async fn setup_define_tool_no_draft_errors() {
     .await
     .unwrap_err();
     assert!(err.contains("无活跃配置向导"), "got: {err}");
+}
+
+/// BUG-20261204-033：setup.select_target pid 超域诚实 Err（017 修复横向
+/// 漏臂——本面裸 `as u32` 曾把 2^32+k 回绕成小值附着错进程）。
+#[tokio::test]
+async fn setup_select_target_rejects_above_domain_pid() {
+    let (ctx, dir) = make_ctx();
+    write_config(&dir, true);
+    let err = call(
+        "setup.select_target",
+        &ctx,
+        Some(serde_json::json!({ "pid": 4294967297u64 })),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("pid 超出有效范围"), "got: {err}");
 }

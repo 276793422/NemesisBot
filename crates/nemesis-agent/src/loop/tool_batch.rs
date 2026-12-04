@@ -781,7 +781,7 @@ impl AgentLoop {
     /// for-loop ends the turn (a bare `break` here only exits the batch, not
     /// the LLM loop).
     ///
-    /// 循环干预阶梯终级（取代 审批化消费）：发**无超时严重
+    /// 循环干预阶梯终级（取代审批化消费）：发**无超时严重
     /// 卡**问用户（`ask_doom_loop_terminal`：timeout_secs=0 + 免打扰直批
     /// 分支绕过——任何自动化开关都压不掉终级卡，烟雾报警器必须响）。
     /// 批准 = 清签名计数继续；用户选停止 / 急停 cancelled / asker 缺席 /
@@ -811,7 +811,7 @@ impl AgentLoop {
                 // （真机日志分析）：升级停轮也是失败终止——
                 // 记终端原因，turn_end 边界标记不再谎报 "done"。
                 // ESCALATION_MARKER 前缀逐字节保留（cluster_agent 跨 crate
-                // 识别依赖， 阶梯化不改编排文案）。
+                // 识别依赖，阶梯化不改编排文案）。
                 return Some(AgentEvent::Done(context.format_rpc_message(
                     &crate::turn_guard::TurnGuard::escalation_message(&sig, count),
                 )));
@@ -1234,7 +1234,7 @@ impl AgentLoop {
 
             // 器官 8e（tool_batch.rs）：两终局判定（Some = 终局
             // 事件 → terminal_reason 照记 + return Stop（骨架 push +
-            // break）； 批准继续 = None 落回批次）。
+            // break）；批准继续 = None 落回批次）。
             if let Some(ev) = self.check_escalation(&mut st.turn_guard, context).await {
                 st.terminal_reason = Some("escalation");
                 return TurnFlow::Stop(ev);

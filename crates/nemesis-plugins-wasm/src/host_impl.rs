@@ -106,7 +106,7 @@ pub trait HostToolInvoker: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>>;
 }
 
-/// 杂务 LLM 补全面（gateway 注入； 样板工程）。实现 =
+/// 杂务 LLM 补全面（gateway 注入；样板工程）。实现 =
 /// Weak<AgentLoop> 委托 `chore_completion`（bypass_llm 护栏同源 + estop
 /// fail-closed + small_model 杂务槽）。帧纪律：policy 帧（kind 硬规则）
 /// 与 panel 帧（双闸 manifest `x-llm` × 总闸 `panel_llm_enabled`，
@@ -121,7 +121,7 @@ pub trait LlmInvoker: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>>;
 }
 
-/// 凭据写回面（gateway 注入； 自持写通道批）。实现 =
+/// 凭据写回面（gateway 注入；自持写通道批）。实现 =
 /// `VaultPluginSecretWriter`（vault 文件现开现解锁 → upsert → 原子落盘，
 /// 与读取同源语义）。alias = vault 裸别名 `plugin/<slug>/<name>`（不带
 /// `vault:` 前缀——前缀是组件侧视图，写面只认存储视图）。帧纪律：仅
@@ -359,7 +359,7 @@ pub(crate) fn read_workspace_rel(
 }
 
 /// 错误文本截断（回 guest 的错误串恒定上限，防大错误撑爆 guest 内存）。
-/// 切点向字符边界收（同 [`CallCaps::log_line`]， 交付审查）。
+/// 切点向字符边界收（同 [`CallCaps::log_line`]，交付审查）。
 pub(crate) fn truncate_err(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();

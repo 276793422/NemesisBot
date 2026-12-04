@@ -336,7 +336,7 @@ fn l02_non_prefixed_text_with_stream_word_not_short_circuited() {
     // 短路只认头行前缀锚（starts_with）——普通错误文本里恰好含
     // "stream interrupted" 字样不享受短路（词表照常工作）。
     let msg = "upstream error: stream interrupted budget; invalid request format";
-    // "invalid request" → Format（词表既有行为，不被 短路劫持）。
+    // "invalid request" → Format（词表既有行为，不被短路劫持）。
     assert_eq!(classify_llm_error(msg), Some(LlmErrorClass::Format));
 }
 

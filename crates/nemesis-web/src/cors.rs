@@ -174,9 +174,10 @@ impl CORSManager {
 
         tracing::info!(origin = %origin, "[WebServer] CORS: added allowed origin");
 
-        let cloned = cfg.clone();
-        drop(cfg); // release write lock before I/O
-        Self::save_to_file(&cloned, &self.config_path)
+        // BUG-20261203-027：落盘留在写锁内——先改者后落盘会用旧快照覆盖
+        // 文件（并发改动重启即丢）；内存变更已由本 guard 串行，落盘同锁
+        // 才保「最后改者最后写盘」。小文件原子写，读侧停顿微秒级。
+        Self::save_to_file(&cfg, &self.config_path)
     }
 
     /// Remove an origin from the allow-list. No-op if it does not exist.
@@ -193,9 +194,8 @@ impl CORSManager {
 
         tracing::info!(origin = %origin, "[WebServer] CORS: removed allowed origin");
 
-        let cloned = cfg.clone();
-        drop(cfg);
-        Self::save_to_file(&cloned, &self.config_path)
+        // BUG-20261203-027：落盘留在写锁内（同 add_origin）。
+        Self::save_to_file(&cfg, &self.config_path)
     }
 
     /// Return a snapshot of the current allowed origins list.
@@ -210,9 +210,8 @@ impl CORSManager {
 
         tracing::info!(enabled = %enabled, "[WebServer] CORS: development mode changed");
 
-        let cloned = cfg.clone();
-        drop(cfg);
-        Self::save_to_file(&cloned, &self.config_path)
+        // BUG-20261203-027：落盘留在写锁内（同 add_origin）。
+        Self::save_to_file(&cfg, &self.config_path)
     }
 
     /// Return a clone of the current configuration.

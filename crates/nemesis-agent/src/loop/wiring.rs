@@ -75,7 +75,7 @@ impl AgentLoop {
     /// 装配免打扰运行时态（Part 2，gateway 与 auditor /
     /// web security handler 同一 Arc）。消费方变迁（循环干预
     /// 阶梯）：`check_escalation` 的免打扰直批分支已删（终级卡 bypass，
-    /// 任何自动化开关压不掉）；auditor 侧的 审批直批块走
+    /// 任何自动化开关压不掉）；auditor 侧的审批直批块走
     /// nemesis-security 内部同 Arc，不经本槽。本槽保留=注入面不破坏
     /// （wiring 回环测试消费），当前无生产读取点。
     #[cfg(feature = "security")]
@@ -246,6 +246,11 @@ impl AgentLoop {
     /// （集群 loop 装配把本调用放在 `set_memory_executor` 之前 350 行，闸
     /// 恒缺席两周无人察觉）。现 WARN 揪出：调用本函数前必须先 stash
     /// executor，缺席 = 装配顺序错误。
+    ///
+    /// 调用方契约（BUG-20261204-046）：调用前必须以「memory 功能装配信号」
+    /// 守卫（`memory_manager.is_some()`——与 executor 构造同源），不得以
+    /// executor 在场与否守卫（那会把真装配错误静默化）。功能关闭的合法
+    /// 缺席由调用方守卫拦下，本函数 WARN 只留给真装配错误。
     #[cfg(feature = "memory")]
     pub fn set_memory_approval_gate(
         &self,
@@ -443,7 +448,7 @@ impl AgentLoop {
     // Bus-integrated main loop
     // -----------------------------------------------------------------------
 
-    /// 注入 事件广播发送端（`SharedResources.agent_event_tx`）。
+    /// 注入事件广播发送端（`SharedResources.agent_event_tx`）。
     /// 模式切换发布 `ModeChanged` 用；`None` = 发布静默跳过。
     pub fn set_agent_event_tx(
         &self,

@@ -2123,7 +2123,7 @@ fn test_get_rpc_channel_initially_none() {
 }
 
 // 注：test_config_returns_default 已随 config() 死 API 一并删除
-// （LOW-19， 四轮审计）。
+// （LOW-19，四轮审计）。
 
 #[test]
 fn test_handle_discovered_node_with_multiple_addresses() {
@@ -4052,7 +4052,7 @@ fn test_rendezvous_merge_steady_state_no_churn() {
 
 /// `roaming_hex_of`：注册表节点地址抠 `iroh:<hex>`（裸形态 / 带 relay 后缀
 /// 形态都剥出，小写归一）；纯 LAN 节点 / 未注册节点 None。无 feature 门
-/// （纯字符串语义——QUIC 插件化 后端点观测在插件，节点→hex 映射归宿主）。
+/// （纯字符串语义——QUIC 插件化后端点观测在插件，节点→hex 映射归宿主）。
 #[test]
 fn roaming_hex_of_extracts_iroh_hex_and_normalizes() {
     let cluster = Cluster::new(make_config());
@@ -5680,7 +5680,7 @@ fn test_merge_real_node_info_static_pin_survives_peers_toml_persist() {
     // keeps_static_peer_address）保住 base.address，但 persist 路径用的是
     // 入参 info.address——append 路径对已存在键=有意覆盖，nodes.ping 一
     // 次，peers.toml 手写的 pin 地址就被 announce 自报 primary 冲掉，重
-    // 启后 静态语义丢失（内存 pin 只活到下次重启）。盘面与内存同纪律。
+    // 启后静态语义丢失（内存 pin 只活到下次重启）。盘面与内存同纪律。
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().to_path_buf();
     let config = make_config();
@@ -6254,7 +6254,7 @@ fn test_handle_discovered_node_never_consumes_local_self_entry_as_placeholder() 
     // （同机多实例同 rpc_port / NAT 共出口 IP+端口）时，占位升级的地
     // 址比对臂曾把 registry 本机自条目当 stale 占位吞掉——自条目被
     // 删、peers.toml [peers.{对端}] 被写成本机 name + UDP 派生端口、
-    // 对端单播打回本机 socket（发现自环， 探针只能走 overlay）。
+    // 对端单播打回本机 socket（发现自环，探针只能走 overlay）。
     let dir = tempfile::tempdir().unwrap();
     let cluster = Cluster::with_workspace(make_config(), dir.path().to_path_buf());
 
@@ -6904,7 +6904,7 @@ fn test_load_rpc_auth_token_invalid_json_is_tolerated() {
     cluster.stop();
 }
 
-/// 空 token： 起 fail-closed——置位 rpc_token_missing、
+/// 空 token：起 fail-closed——置位 rpc_token_missing、
 /// rpc_auth_unavailable 统一裁决为 true（节点本体照常运行，只有 RPC/
 /// discovery 拒绝启动；绑定点消费统一裁决）。
 #[test]
@@ -8705,7 +8705,7 @@ async fn test_sync_call_missing_result_field_returns_empty() {
     // the direct fallback yields result: None.
     //
     // 曾经的 one-shot 形态（只 accept 一次、回完即 drop listener）是 flaky
-    // 根因： 健康探针循环随 cluster.start() 启动，
+    // 根因：健康探针循环随 cluster.start() 启动，
     // tokio::time:interval 首 tick 立即到期；若 probe task 首次 poll 晚于
     // register_node，探针与本测试的主调用会并发争抢这唯一一次 accept——
     // 探针抢到则主连接还挂在 backlog 里，listener 一 drop 被 Windows RST
@@ -9262,7 +9262,7 @@ fn restore_skips_name_shadow_of_existing_entry() {
 
 // ------------------------------------------------------------------
 // 探针降频（集群完备性加固）：should_probe_peer 纯函数
-// + spawn 链路测试。 启动冲刺：Offline 前 12 tick 全探（纯中继/
+// + spawn 链路测试。启动冲刺：Offline 前 12 tick 全探（纯中继/
 // UDP 静默拓扑首次上线不能等 5 个 interval；窗口 12 = 60s 默认间隔下覆盖
 // 12 分钟人尺度启动偏差），之后恢复 1/5 降频。
 // ------------------------------------------------------------------
@@ -9936,7 +9936,7 @@ fn test_load_rpc_auth_token_broken_reference_sets_fail_closed_flag() {
     nemesis_config::clear_global_vault_resolver();
 }
 
-/// 空字面量 token： 起置位 rpc_token_missing（与坏引用
+/// 空字面量 token：起置位 rpc_token_missing（与坏引用
 /// 同款 fail-closed），但 broken 旗标不置位——两因可区分，统一裁决收敛
 /// 于 rpc_auth_unavailable。
 #[test]
@@ -11455,7 +11455,7 @@ fn test_announce_build_propagates_to_registry_new_entry() {
         None,
         None, // mandate 公钥：未宣告
         None, // security_level：未宣告
-        None, // runtime_backend：未宣告（合并补齐 参数位）
+        None, // runtime_backend：未宣告（合并补齐参数位）
         "6f96d056",
     );
     assert!(changed, "new entry must register");
@@ -11485,7 +11485,7 @@ fn test_announce_build_refreshes_existing_entry() {
         None,
         None, // mandate 公钥：未宣告
         None, // security_level：未宣告
-        None, // runtime_backend：未宣告（合并补齐 参数位）
+        None, // runtime_backend：未宣告（合并补齐参数位）
         "aaaa1111",
     );
     // 第二拍：同节点换装（build 变化），地址/身份不变。
@@ -11506,7 +11506,7 @@ fn test_announce_build_refreshes_existing_entry() {
         None,
         None, // mandate 公钥：未宣告
         None, // security_level：未宣告
-        None, // runtime_backend：未宣告（合并补齐 参数位）
+        None, // runtime_backend：未宣告（合并补齐参数位）
         "bbbb2222",
     );
     let node = cluster.registry.get("build-peer").expect("registered");
@@ -11979,7 +11979,7 @@ fn l13a_announce_pubkey_pins_into_active_book() {
 }
 
 /// 簿缺席（regime 未激活）+ announce 携公钥 → 不建文件不钉存，入册照常
-/// （announce 抵达绝不激活 trust.toml， 纪律镜像）。
+/// （announce 抵达绝不激活 trust.toml，纪律镜像）。
 #[test]
 fn l13a_announce_pubkey_book_absent_no_touch() {
     let dir = tempfile::tempdir().unwrap();

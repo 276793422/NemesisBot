@@ -392,7 +392,7 @@ pub trait LLMProvider: Send + Sync {
         rx
     }
 
-    /// 流式偏好裁决（/ 根修）：当前配置下该 provider 的
+    /// 流式偏好裁决（根修）：当前配置下该 provider 的
     /// LLM wire 请求是否应为流式。显式 per-model `stream` 键恒赢（yes=流 /
     /// no=非流），缺省（auto）按 lane 缺省——codex lane 流式（上游排队墙钟
     /// 语义），anthropic / openai 兼容 lane 非流式。
@@ -819,7 +819,7 @@ impl Router {
 /// 历史：这里曾写成 `c.model == resolved || resolved.contains('/') &&
 /// c.model == resolved`——右半边是左半边的子集，整个表达式恒等于
 /// `c.model == resolved`，前缀形态从未匹配过（clippy overly_complex_bool_expr
-/// 抓出， 修复）。model 的 `provider/name` 双形态是真实需求
+/// 抓出，修复）。model 的 `provider/name` 双形态是真实需求
 ///（config.model_list 存全名、agents.defaults.llm 存裸名，见
 /// nemesisbot/src/commands/eval.rs 的 model_ref 组装）。
 fn model_matches(candidate_model: &str, requested: &str) -> bool {

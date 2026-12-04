@@ -5,7 +5,7 @@ use crate::models::IssueStatus::*;
 
 #[test]
 fn test_valid_transitions_from_table() {
-    // (from, 合法目标集)——逐条对照 转移表。
+    // (from, 合法目标集)——逐条对照转移表。
     let table: &[(IssueStatus, &[IssueStatus])] = &[
         (Backlog, &[Todo, InProgress, Done, Blocked, Cancelled]),
         (Todo, &[InProgress, Done, Blocked, Cancelled]),

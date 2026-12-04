@@ -316,7 +316,7 @@ pub async fn create_tools_from_client_named_with_sink(
     // 已有 sanitize_prefix_collisions 三面检测，server 内工具名层面此前无人管）：
     // MCP 工具名允许 `.`/`-` 等字符，`file.read` 与 `file_read` sanitize 后
     // 前缀名逐字节相同——无检测时注册 map 后到者覆盖，一个工具静默死亡且
-    // 名字路由到错误执行体（描述与行为错配）。处置对齐 缺陷 17 先例：
+    // 名字路由到错误执行体（描述与行为错配）。处置对齐缺陷 17 先例：
     // 首个挂载（list_tools 顺序，确定性），后续丢弃 + loud warn。
     let mut seen_prefixed: std::collections::HashSet<String> = Default::default();
 
@@ -577,7 +577,7 @@ fn sanitize_schema(mut schema: serde_json::Value) -> serde_json::Value {
 
     // Sanitize nested property schemas
     // flatten_type 递归覆盖 properties/items
-    // 全深度（含数组元素）； 收编复合关键字
+    // 全深度（含数组元素）；收编复合关键字
     // （anyOf/oneOf/allOf、对象形态 additionalProperties、$defs/definitions、
     // patternProperties/prefixItems）。此处一遍调用即可，无需分层手抄。
     flatten_type(&mut schema);

@@ -2826,13 +2826,13 @@ async fn test_cron_arm_idempotent_and_latches() {
     assert!(!svc.is_disarmed());
 }
 
-/// 已执行失败的僵尸单发不得被 重启复活。旧代码留下的磁盘
+/// 已执行失败的僵尸单发不得被重启复活。旧代码留下的磁盘
 /// 形态（enabled=true + 过期 at_ms + last_run=Some + last_status=error，
 /// fire loop 失败臂忘 disable）在新进程 recompute_next_runs 里曾被无条件
 /// 塞回 stale due time → 每次网关重启重放一次已失败的单发（建单/LLM turn
 /// 副作用重复）。last_run=Some = 单发语义已消耗；只有 last_run=None（停机
 /// 期间从未执行）才享有 stale-due-once（`test_cron_startup_disarmed_until_arm`
-/// 钉住的 原案不受影响）。
+/// 钉住的原案不受影响）。
 #[test]
 fn test_recompute_does_not_resurrect_failed_one_shot() {
     let dir = tempfile::tempdir().unwrap();
@@ -3025,7 +3025,7 @@ fn reserved_names_rejected_on_user_paths_and_not_created() {
             err.contains("保留前缀"),
             "{name}: 报错应点明保留前缀: {err}"
         );
-        // Err 必须意味着「没建」——不留半成品（与 同纪律）。
+        // Err 必须意味着「没建」——不留半成品（与同纪律）。
         assert!(
             svc.list_jobs(true).iter().all(|j| j.name != name),
             "被拒绝的名字不应产生 job: {name}"
@@ -3970,12 +3970,12 @@ fn w3_pause_handle_shares_store_and_avoids_outer_lock() {
 }
 // ===========================================================================
 // 死排程闸覆盖缺口（更新/patch/启用路径）+ toggle 停用
-// 幻影 next_run。 的闸只设在创建漏斗 add_job_ext，四条
+// 幻影 next_run。该闸只设在创建漏斗 add_job_ext，四条
 // 用户面变更路径（update_job / patch_job / enable_job(true) / toggle 翻正）
 // 全部绕过——enabled + 算不出任何下一次触发 = 静默僵尸。补闸 = 同一不变量
 // 覆盖全部用户面路径（内部旁路 add_job_internal 维持豁免，board 同步有
 // 挂载防线前置）。A 面：toggle 停用残留旧 next_run，
-// 对齐 enable_job / patch_job 的 不变量（disabled 作业不排程）。
+// 对齐 enable_job / patch_job 的不变量（disabled 作业不排程）。
 // ===========================================================================
 
 /// 永不触发的 cron：2 月没有 30 日（同款盲区样本）。
@@ -4158,7 +4158,7 @@ fn toggle_job_disable_clears_next_run() {
     );
 }
 
-// --： 损坏守卫（gateway 侧补位）+ pause_job 补位 --
+// --：损坏守卫（gateway 侧补位）+ pause_job 补位 --
 
 #[test]
 fn r127_corrupt_store_blocks_save_and_preserves_file_bytes() {
@@ -4989,7 +4989,7 @@ fn test_execute_job_detached_poisoned_store_rejects() {
 
 #[test]
 fn test_execute_job_detached_does_not_block_caller() {
-    // 差分钉死 核心：handler 慢时 detached 调用必须在远
+    // 差分钉死核心：handler 慢时 detached 调用必须在远
     // 小于 handler 时长内返回（同步内联形态此断言必红——execute_job 阻塞
     // 到 handler 完成）。测试钩子只在这条测试里用慢 handler。
     let dir = tempfile::tempdir().unwrap();

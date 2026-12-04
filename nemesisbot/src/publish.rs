@@ -27,7 +27,7 @@
 //! 5. **落账**：`mark_delivery_published_with_payload`（published 终态 +
 //!    payload 单事务同落）+ external_ref/external_url/published_*。
 //!
-//! 续作留痕（2026-11-02 复评 移植）：交付 payload 的 `publish_stage`
+//! 续作留痕（2026-11-02 复评移植）：交付 payload 的 `publish_stage`
 //! 单调记账（commit_generated → push_completed → pr_pending → published，
 //! **只前进不后退**——pr_pending 续作跳过中间态写入，防把现场覆盖回退）。
 //! push/创建阶段失败后的重试凭此续作：分支已存在走内容级幂等复用（git 层
@@ -458,7 +458,7 @@ const PREFLIGHT_NO_PATCH: &str =
 ///   直接复用上次产物（免 git 层探针）；
 /// - 分支在场、交付树锚缺席 = `Ok(None)` → 落入
 ///   [`nemesis_board::git_repo::apply_patch_new_branch`] 的内容级复用探针
-///   （父基线一致 + patch-over-HEAD tree 等值， 复评 移植）——
+///   （父基线一致 + patch-over-HEAD tree 等值，复评移植）——
 ///   载荷无 `tree` 锚也能安全续作，等值校验由 git 层完成；
 /// - 分支在场且树不等值（有锚可比）→ Err 诚实拒绝不猜（分支被其他内容
 ///   占用；人为改分支仍拒绝，验收保全）。
@@ -932,7 +932,7 @@ pub(crate) async fn publish_task_delivery(
 
 /// ⑥ 落账收敛：published 终态 + 外部引用留痕（**单事务**——状态与留痕要么
 /// 同落要么都不落，杜绝「状态已 published 而 payload 无引用」的半行账让
-/// 重试误判， 复评）。正常创建与 pr_pending 对账续作共用此
+/// 重试误判，复评）。正常创建与 pr_pending 对账续作共用此
 /// 出口。`external_url` 允许 None（对账只拿到引用号没拿到链接），落账为
 /// null、响应同形。
 #[allow(clippy::too_many_arguments)]

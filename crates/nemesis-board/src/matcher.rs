@@ -11,7 +11,7 @@
 //!   门槛**不参与松弛**——有职能的松弛级照常带门槛；
 //! - **硬条件 5（能力硬闸， -16）**：`required_capabilities`
 //!   非空则节点必须**全量命中**所列能力词（大小写不敏感、trim 后精确词
-//!   匹配）。**不参与松弛**——环境缺口松弛不出来， 阶梯每一级都带本
+//!   匹配）。**不参与松弛**——环境缺口松弛不出来，阶梯每一级都带本
 //!   条件（无节点具备 = 诚实停车，不硬塞给装不出环境的节点）；
 //! - **硬条件 6（backend 闸，- 2026-10-21）**：`required_backend`
 //!   非空则节点必须**精确宣告同值**（`process`|`vm`，大小写不敏感）。
@@ -37,7 +37,7 @@ pub struct PeerCandidate {
     pub tags: Vec<String>,
     /// 能力词（capabilities 广播；小写短语如 "rust" / "docker"）。
     pub capabilities: Vec<String>,
-    /// 节点宣告的职能 slug 清单（`family[:spec]`； 匹配数据源）。
+    /// 节点宣告的职能 slug 清单（`family[:spec]`；匹配数据源）。
     pub professions: Vec<String>,
     /// 节点自报档位（mini/normal/big；None = 未宣告，tier 闸 fail-open）。
     pub tier: Option<String>,
@@ -55,7 +55,7 @@ pub struct MatchInput<'a> {
     pub required_tags: &'a [String],
     /// 需求职能 slug；None/空 = 不限职能（硬条件 3/4 跳过）。
     pub required_profession: Option<&'a str>,
-    /// 需求能力词（硬条件 5， 批）：非空则必须全量命中节点
+    /// 需求能力词（硬条件 5，批）：非空则必须全量命中节点
     /// capabilities；**不参与松弛**。空 = 不限能力。
     pub required_capabilities: &'a [String],
     /// 需求运行时后端（硬条件 6）：非空则节点必须精确宣告同值
@@ -70,7 +70,7 @@ pub struct MatchInput<'a> {
 const CAPABILITY_BONUS_CAP: i64 = 15;
 const CAPABILITY_BONUS_PER_HIT: i64 = 5;
 
-/// 对候选节点打分排序，返回 `(node_id, score)` 列表（已按 分数↓ 负载↑
+/// 对候选节点打分排序，返回 `(node_id, score)` 列表（已按分数↓ 负载↑
 /// 排序）。空结果 = 无满足硬条件的节点（调用方诚实留 backlog + 通知）。
 pub fn rank_peers(
     input: &MatchInput<'_>,
@@ -211,7 +211,7 @@ pub fn pick_peer(
 /// tier 门槛**不参与松弛**：门槛是 required_profession 的函数，
 /// 有职能的松弛级照常带门槛，职能被丢掉后门槛自然随行——不存在「保留
 /// 门槛要求但放开职能」的中间态。required_capabilities 同样**不参与松弛**
-/// （硬条件 5， 批）：能力是环境事实，缺口松弛不出来——各级原样
+/// （硬条件 5，批）：能力是环境事实，缺口松弛不出来——各级原样
 /// 携带，无节点具备 = 全阶梯走完仍 None = 调用方诚实停车。
 ///
 /// 无职能子单：② 蜕化为「保角色丢标签」（与旧 fallback 一级等价），③
@@ -279,7 +279,7 @@ pub fn pick_relaxed<'a>(
     None
 }
 
-/// 松弛阶梯深度档（`pick_relaxed` 的截断点； 三档化的内核侧
+/// 松弛阶梯深度档（`pick_relaxed` 的截断点；三档化的内核侧
 /// 投影——`Off` 不进入本函数，由调用方在 fallback 入口处诚实停车）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelaxDepth {

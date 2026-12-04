@@ -1,6 +1,6 @@
 //! FallbackProvider with provider chain and auto-retry.
 //!
-//! 装配状态（扩展计划 接线后更新，取代 2026-09-17「预留未装配」声明）：
+//! 装配状态（扩展计划接线后更新，取代 2026-09-17「预留未装配」声明）：
 //! 链已进入生产装配——启动路径（nemesisbot `agent_factory::wrap_fallback_chain`）
 //! 与运行期热切路径（nemesis-web models handler `apply_runtime_swap`）共用
 //! [`assemble_fallback_chain`] 单点：active 模型条目的 per-model extra 键
@@ -498,7 +498,7 @@ impl LLMProvider for FallbackProvider {
             // resolve 模型名，而 ProviderAdapter 对 loop 的调用恒传非空主模
             // 型别名 → 备用 provider 的 api_base 收到主模型名 → 真实上游
             // 400 model not exist（不可重试）→ 跨模型故障转移从未生效过。
-            // mock 测试不模拟 400，错误语义被 测试钉住未暴露。主级
+            // mock 测试不模拟 400，错误语义被测试钉住未暴露。主级
             // entry.model == 调用方名（装配契约：primary_model），字节不变。
             let effective_model = if entry.model.is_empty() {
                 model

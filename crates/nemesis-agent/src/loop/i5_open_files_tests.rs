@@ -11,7 +11,7 @@
 //
 // set/clear 的生产配对点在 process_admitted（进轮 set / 出轮 clear，词法
 // 相邻）；本文件直接操纵 pending_open_files 验证渲染与生命周期语义
-// （同 直接操纵 drained 状态的先例——全 admitted-turn 编排不在此复刻）。
+// （同直接操纵 drained 状态的先例——全 admitted-turn 编排不在此复刻）。
 //
 // 自带迷你 Mock（兄弟模块私有类型不共享）。
 
@@ -21,7 +21,7 @@ use super::*;
 // 夹具
 // ---------------------------------------------------------------------------
 
-/// 恒定回复的迷你 provider（同 i3_lazy_instructions_tests 形状； 全部测试
+/// 恒定回复的迷你 provider（同 i3_lazy_instructions_tests 形状；全部测试
 /// 不真正调 LLM，只需要构造 AgentLoop）。
 struct I5MockProvider;
 

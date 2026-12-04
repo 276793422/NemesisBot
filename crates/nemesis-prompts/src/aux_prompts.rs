@@ -9,7 +9,7 @@
 // 分支摘要三处 aux LLM 调用共用的文本真相。
 //
 // 历史注记：本节曾存七节中文 COMPACT_INSTRUCTION（session::Summarizer 批式
-// 路径）； 真源归一时随 Summarizer 一并退役——loop::compact 的
+// 路径）；真源归一时随 Summarizer 一并退役——loop::compact 的
 // 六节 schema 是唯一活跃摘要体系，本节即其文本真相。
 // ---------------------------------------------------------------------------
 

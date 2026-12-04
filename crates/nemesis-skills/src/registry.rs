@@ -423,7 +423,7 @@ impl RegistryManager {
             if let Some(ref cache) = *cache
                 && !grouped.is_empty()
             {
-                cache.put(query, grouped.clone());
+                cache.put(query, grouped.clone(), limit);
                 debug!(
                     "Search cache stored for '{}' ({} registries)",
                     query,

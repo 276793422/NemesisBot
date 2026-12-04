@@ -245,7 +245,7 @@ fn inbound(channel: &str, chat: &str, content: &str) -> InboundMessage {
 /// 轮询出站广播直到拿到下一条（测试用，30s 兜底超时）。
 /// 30s 而非 5s：全量 nemesisbot 并行测试（630s 级满载）抢 CPU 时，
 /// watcher spawn → inbound 路由 → outbound 广播链路实测会超 5s（
-/// flake 加到 5s 后 全量仍命中一次，watcher_rejects_cross_chat_reply
+/// flake 加到 5s 后全量仍命中一次，watcher_rejects_cross_chat_reply
 /// panic 在本函数窗口）；隔离复跑 6/6 绿确认为负载时序非逻辑回归。
 async fn next_outbound(
     rx: &mut tokio::sync::broadcast::Receiver<OutboundMessage>,

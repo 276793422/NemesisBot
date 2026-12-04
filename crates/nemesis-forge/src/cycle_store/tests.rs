@@ -498,7 +498,7 @@ async fn test_read_cycles_skips_stray_files_and_notes() {
         .unwrap()
         .path();
     // 追加（不是覆盖）脏行——真 cycle 的 jsonl 行必须保留，才验证 skip 逻辑。
-    // tokio::fs:write 会整文件替换，之前写成 write 导致真 cycle 被抹掉、读回 0 条。
+    // tokio::fs::write 会整文件替换，之前写成 write 导致真 cycle 被抹掉、读回 0 条。
     let mut f = tokio::fs::OpenOptions::new()
         .append(true)
         .open(&jsonl)

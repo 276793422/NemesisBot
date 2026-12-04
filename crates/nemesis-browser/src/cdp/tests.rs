@@ -1,4 +1,5 @@
-//! cdp 纯函数单测：状态行/Content-Length 解析、端口文件解析、target 投影。
+//! cdp 单测：状态行/Content-Length 解析、端口文件解析、target 投影、
+//! WS 命令通道 send 背压有界性。
 
 use super::{extract_content_length, page_targets, parse_status_line, read_devtools_active_port};
 use std::path::Path;
@@ -120,4 +121,58 @@ fn page_targets_filters_to_pages() {
 fn page_targets_non_array_is_empty() {
     assert!(page_targets(&serde_json::json!({"x": 1})).is_empty());
     assert!(page_targets(&serde_json::Value::Null).is_empty());
+}
+
+// --- call_in_session send 背压有界性（WS 命令通道） ---
+
+/// BUG-20261204-004 回归锁：`call_in_session` 的 `sink.send` 必须与 rx 同罩
+/// 在命令预算内（旧形态超时只包 rx——TCP 背压下 send 是第二个无界 await，
+/// 30s 命令超时形同虚设）。假服务器完成 WS 握手后永不读取 → 64MB 帧顶满
+/// 内核缓冲 → send 阻塞。修复后 call 在命令预算（2s）内诚实返回 timeout；
+/// 旧形态外层 10s 哨兵先火 = 红（哨兵避免挂死整个测试套件）。
+#[tokio::test]
+async fn call_times_out_when_send_backpressured() {
+    use std::time::{Duration, Instant};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        // 握手完成后永不读取——接收窗口永久关闭（背压源头）；持有连接
+        // 不让它 RST。
+        let _ = ws;
+        futures::future::pending::<()>().await;
+    });
+
+    let conn = super::CdpConn::connect(addr.port(), "/").await.unwrap();
+    let big = "x".repeat(64 * 1024 * 1024);
+    let t0 = Instant::now();
+    let res = tokio::time::timeout(
+        Duration::from_secs(10),
+        conn.call(
+            "Runtime.evaluate",
+            serde_json::json!({ "expression": big }),
+            Duration::from_secs(2),
+        ),
+    )
+    .await;
+    server.abort();
+    let inner = match res {
+        Ok(r) => r,
+        Err(_) => panic!(
+            "BUG-20261204-004：send 背压下 call 10s 仍未返回——send 是无界 await（旧形态），命令超时形同虚设"
+        ),
+    };
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(9),
+        "call 应在命令预算 2s 附近返回，实际墙钟 {:?}",
+        elapsed
+    );
+    let msg = inner.expect_err("不读取的假服务器下 call 必须以 Err 收场（timeout）");
+    assert!(
+        msg.contains("timeout"),
+        "错误应指明命令超时（预算罩 send+recv 全程），实际: {msg}"
+    );
 }

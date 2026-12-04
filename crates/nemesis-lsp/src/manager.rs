@@ -621,7 +621,7 @@ impl LspManager {
 
     /// `textDocument/codeAction` — 列出当前位置的 quickfix。上下文
     /// 带该文件当前诊断缓存，让服务器给出针对性的修复动作。只列
-    /// 表不执行（apply 后置，见计划 规格）。
+    /// 表不执行（apply 后置，见计划规格）。
     pub async fn code_actions(
         &self,
         path: &Path,
@@ -856,7 +856,7 @@ impl Session {
 impl LspManager {
     /// （devtool-upgrade）：把磁盘上的文件全文同步给语言服务器
     /// ——未 open 过则 `textDocument/didOpen`，已 open 则 `textDocument/didChange`
-    /// （full 同步）。 编辑后诊断回灌的入口之一。
+    /// （full 同步）。编辑后诊断回灌的入口之一。
     pub async fn touch_file(&self, path: &Path) -> Result<(), String> {
         self.sync_doc(path, None).await
     }
@@ -990,7 +990,7 @@ impl LspManager {
     }
 
     /// 等待并收集某文件的诊断。无会话（文档从未 touch/notify 同步过）
-    /// 诚实返回空——不 spawn，等待语义只对服务器已见过的文档成立； 的
+    /// 诚实返回空——不 spawn，等待语义只对服务器已见过的文档成立；
     /// 调用序是编辑 → notify_change → wait，会话必然已存在。
     pub async fn wait_for_diagnostics(
         &self,

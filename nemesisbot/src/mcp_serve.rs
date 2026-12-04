@@ -4,9 +4,9 @@
 //! 暴露，Claude Code / Cursor 等 MCP 客户端零改造接入。协议层复用
 //! `nemesis-mcp` 的 server 侧实现（[`nemesis_mcp::server::McpServer`]：
 //! initialize / tools/list / tools/call / resources / ping 全套），本模块
-//! 只补 stdio ndjson 帧循环与 式装配。
+//! 只补 stdio ndjson 帧循环与式装配。
 //!
-//! 装配与 ACP（`crate::acp.rs`）同构：进程启动时**一次完整 式装配**
+//! 装配与 ACP（`crate::acp.rs`）同构：进程启动时**一次完整式装配**
 //! （`build_security_plugin` + `SharedResources` + `build_agent_loop`，与
 //! `commands/run.rs` 逐行同源）——安全 8 层 + guardian + tier 过滤 +
 //! turn_guard 与 gateway **同源生效**，MCP 出口不是安全旁路。`run` 工具
@@ -79,7 +79,7 @@ impl std::fmt::Debug for McpServeAssembly {
     }
 }
 
-/// 一次完整 式装配（`commands/run.rs` 同源：config 加载 → credentials/
+/// 一次完整式装配（`commands/run.rs` 同源：config 加载 → credentials/
 /// vault（调用方 run_command 已做）→ security plugin → SharedResources →
 /// build_agent_loop）。装配失败 = Err（含用户可读 remedy）。
 pub async fn assemble(home: &Path) -> Result<McpServeAssembly, String> {

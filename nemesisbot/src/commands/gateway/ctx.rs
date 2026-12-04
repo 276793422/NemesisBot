@@ -12,7 +12,7 @@
 // （resolution / chat_secret_store / bridge_outbound_handle）。表外机械
 // 必需项（agent_outbound_tx / model_name / llm_provider / mcp_enabled /
 // skills_* / board_quota / config_path——SharedResources 字面量与 PB-8
-// judge、PB-6 svc_mgr 的直接消费点）按 收编规则补入，实施报告如实
+// judge、PB-6 svc_mgr 的直接消费点）按收编规则补入，实施报告如实
 // 记录。行号注记均为计划口径（拆解前 6,735 行版）。
 // ---------------------------------------------------------------------------
 
@@ -124,7 +124,7 @@ pub(crate) struct GatewayCtx {
     /// 即被前置 is_cancelled 短路收线，SSE 永不发布）。生产恒 None
     /// （= 全局 terminal_cancel_token()，语义不变）。
     pub terminal_cancel_override: Option<tokio_util::sync::CancellationToken>,
-    // QUIC 中继（quic-relay）自 QUIC 插件化 起无 ctx 字段：
+    // QUIC 中继（quic-relay）自 QUIC 插件化起无 ctx 字段：
     // 运行面在 plugin_roaming C-ABI 插件，句柄住 loader 静态槽
     //（[`crate::roaming_plugin_loader::plugin_handle`]，进程级单例）——
     // init_cluster 闸拉起、post_agent 注入 web 面、runtime teardown 停机。
@@ -759,7 +759,7 @@ impl GatewayCtx {
             nemesis_cron::service::CronService::new(&cron_store_path.to_string_lossy()),
         ));
 
-        // Swarm：本节点对外 web 基址槽（bind 后 set； 起可由
+        // Swarm：本节点对外 web 基址槽（bind 后 set；起可由
         // 自愈任务随集群注册表知识更新——多重网卡选对 NIC、DHCP 换 IP 自动
         // 跟随。dispatch 签发资产 bundle 时经 store 的 AssetSignContext 读取；
         // 未 set = 基址未解析，签发诚实跳过）。
@@ -1175,7 +1175,7 @@ impl GatewayCtx {
                             // chat_id 必须 "web:broadcast"（web 通道只认
                             // web:<session-id>/web:broadcast 两种形态——此前裸
                             // "cron" 在 WebChannel::send 的格式闸被丢弃，通知
-                            // 从未真正到达 Dashboard， 真实场景 C 抓出）。
+                            // 从未真正到达 Dashboard，真实场景 C 抓出）。
                             bus_for_cron.publish_outbound(
                                 nemesis_types::channel::OutboundMessage::new(
                                     "web", "web:broadcast", &msg,
@@ -1372,7 +1372,7 @@ impl GatewayCtx {
             // 恒启动后台循环（2026-11-20 C3 热生效语义）：循环内部每 cycle
             // 前看 is_enabled() 总闸（热读 config）——关 = 跳过 cycle，改
             // forge.enabled 即刻生效（无需重启）。interval=0 的循环仍不
-            // spawn（0=关 惯例不变）；forge_enabled=false 时循环空转待命
+            // spawn（0=关惯例不变）；forge_enabled=false 时循环空转待命
             // （每秒一次 flag/elapsed 检查，成本可忽略）。
             let forge_for_start = forge.clone();
             tokio::spawn(async move {

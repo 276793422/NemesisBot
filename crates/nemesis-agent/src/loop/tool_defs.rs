@@ -22,7 +22,7 @@ pub(crate) struct PrecomputedTool {
     pub(crate) duration_ms: u64,
 }
 
-// 并行批双上限（手法3 背压的 形态）。
+// 并行批双上限（手法3 背压的形态）。
 // 取宽值防回归：128 调用 / 8 MiB 覆盖任何现实批（模型输出级别的 args），
 // 只有病态大包才被诚实拒绝。
 pub(crate) const PARALLEL_BATCH_MAX_CALLS: usize = 128;
@@ -733,7 +733,7 @@ impl AgentLoop {
     }
 
     /// 批 ④：工具调用墙钟看门狗——世代快照读
-    /// `agents.executor_tool_timeout_secs`（秒； 世代化）。缺键/无
+    /// `agents.executor_tool_timeout_secs`（秒；世代化）。缺键/无
     /// config_path/无代 = 默认 1800s；0 = 关（返回 None）。这是**卡死兜底闸
     /// 不是提速闸**：阈值要放得过合法长活（cargo build --release 10-20 分钟
     /// 量级）。

@@ -357,7 +357,7 @@ async fn test_memory_entries_store_creates_file_and_appends() {
     assert!(r2["stored"].as_bool().unwrap());
 
     // Raw-append fallback writes the manager's load path
-    // （memory_vector/vector/， 修复）；legacy `memory/vector/`
+    // （memory_vector/vector/，修复）；legacy `memory/vector/`
     // 是 manager 永远不加载的死树，不得再写。
     let jsonl = ws
         .join("memory_vector")

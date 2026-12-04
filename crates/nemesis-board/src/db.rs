@@ -111,7 +111,7 @@ CREATE INDEX IF NOT EXISTS idx_dispatch_issue ON issue_dispatch(issue_id);
 "#;
 
 /// v3（收件箱）：站内通知表。收件人是多态 Actor（recipient_type +
-/// recipient_id）； 只做 store + dashboard 收件箱（inbox.list 按 admin 收，
+/// recipient_id）；只做 store + dashboard 收件箱（inbox.list 按 admin 收，
 /// MVP 单管理员语义），经 21 通道的站外投递留 。
 const SCHEMA_V3: &str = r#"
 CREATE TABLE IF NOT EXISTS notification (
@@ -283,14 +283,14 @@ ALTER TABLE autopilot ADD COLUMN auto_plan INTEGER NOT NULL DEFAULT 0;
 
 /// v10（全自动流转 / 修复）：project 加 acceptance_criteria 列。此前
 /// project.create 的 AC 只在 auto_start=true 时透传给自动拆解父单——项目
-/// 自身无处可存， 收口验收聚合父单 AC 时项目级标准被静默丢弃（前端表单
+/// 自身无处可存，收口验收聚合父单 AC 时项目级标准被静默丢弃（前端表单
 /// 占位文案承诺「完成判定会参考」，属承诺与行为不符）。DEFAULT '' 让存量
 /// 项目行为不变（空 = 不参与验收聚合）。
 const SCHEMA_V10: &str = r#"
 ALTER TABLE project ADD COLUMN acceptance_criteria TEXT NOT NULL DEFAULT '';
 "#;
 
-/// v11（看板项目档案 goal / 取消单清理出口）：issue 加 hidden 列。
+/// v11（看板项目档案 goal 取消单清理出口）：issue 加 hidden 列。
 /// hidden = 取消单「永久收起」标记（列表页「清理」批量打标；任何前端
 /// 表面都不再出现，即使「显示已取消」开关打开）——board.db 仍保留行，
 /// 审计链完整（不做物理删除，与 goal §一 Out 硬删除边界一致）。
@@ -308,7 +308,7 @@ const SCHEMA_V12: &str = r#"
 ALTER TABLE project ADD COLUMN directory TEXT;
 "#;
 
-/// v13（看板项目档案 goal / 变更集归属）：task_id → 派发时 master 下发
+/// v13（看板项目档案 goal 变更集归属）：task_id → 派发时 master 下发
 /// 的基线 commit hex。worker 回传变更集按 `base_commit` 对照本表裁决归属
 /// （≠ 活跃 dispatch 轮次的基线 = superseded 丢弃 + 审计）。基线在
 /// dispatch_issue_core 基线推送成功后写入；无基线行 = 该派发未参与档案
@@ -321,7 +321,7 @@ CREATE TABLE IF NOT EXISTS dispatch_baseline (
 );
 "#;
 
-/// v14（看板项目档案 goal / 冲突漏斗）：project 加冲突冻结标志 +
+/// v14（看板项目档案 goal 冲突漏斗）：project 加冲突冻结标志 +
 /// 待补合并队列。`conflict_frozen` = 项目域冻结（真冲突 human 档停车；冻结
 /// 只限本项目，派发闸在 dispatch_issue_core，不动 ProjectStatus 状态机）。
 /// `pending_merges` = 冻结期在途交付的未合入变更集队列（JSON 数组，按完成
@@ -402,7 +402,7 @@ const SCHEMA_V21: &str = r#"
 ALTER TABLE issue ADD COLUMN origin_meta TEXT NOT NULL DEFAULT '';
 "#;
 
-/// v22（三期 定时任务父子上下文语义）：autopilot 加可选
+/// v22（三期定时任务父子上下文语义）：autopilot 加可选
 /// 父会话绑定列（TEXT，空串 = 未绑定 = 现行行为零变化）。绑定的规则触发
 /// 时先验父会话存活（jsonl 在档且非空）：存活 = 建单继承父会话近段上下文
 /// （description 注入，plan/派发/评审三条既有链路自动看到）+ 单据可溯源
@@ -429,7 +429,7 @@ ALTER TABLE issue_dispatch ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;
 /// `send_callback_or_persist` 见送达成功即销毁唯一持久副本，取证证据从此
 /// 不存在于任何介质，单据永久卡死 in_review。本表 = 路由键持久化 +
 /// 二段验收状态机（status/response 为 NULL = 回调未到；非空 = 已路由待
-/// 二段完成，完成删行）。`worker_id` 供 式 query_task_result 恢复轮询。
+/// 二段完成，完成删行）。`worker_id` 供式 query_task_result 恢复轮询。
 const SCHEMA_V24: &str = r#"
 CREATE TABLE IF NOT EXISTS selfcheck_pending (
     task_id    TEXT PRIMARY KEY,

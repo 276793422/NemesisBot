@@ -5,6 +5,9 @@
 //!    cache_read， 2026-10-22 补全 creation 列），cost 直接 SUM；
 //! 2. session_key **精确匹配**隔离（不是 LIKE 子串——两个会话互不污染）；
 //! 3. 未知 key → 全零聚合（前端按零值不渲染，而非报错）。
+//!
+//! SQLite 行为测试随 usage-store feature 进出（off 态 stub 无库可测）。
+#![cfg(feature = "usage-store")]
 
 use nemesis_data::{DataStore, RequestLog};
 use std::fs;

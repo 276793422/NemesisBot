@@ -165,6 +165,11 @@ const ITEM_FEATURE: Record<string, string> = {
   vm: 'VM',
   board: 'BOARD',
   terminal: 'TERMINAL',
+  // 安全域入口 + 本地模型页（BUG-20261204-037：与 navModel.ITEM_FEATURE
+  // 同源收编——两键此前漏挂，靠 router.resolve 第二层兜住无行为差，但
+  // 本表对「路径常注册」类条目（loops→LOOP）是承重层，漏法复发即死按钮）。
+  'security-overview': 'SECURITY',
+  'local-models': 'VOICE',
   // 事件/循环/目标管理面（项1/项5/目标系统）：events / loop / goals
   // feature 闸（与 navModel 同源映射；VITE_FEATURE_X=false 裁掉）。
   events: 'EVENTS',

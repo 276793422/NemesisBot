@@ -584,7 +584,7 @@ fn run_tool_security_disabled_leaves_no_audit_chain() {
 // 6. 成帧层韧性（BUG-20261113-133）：一行非 UTF-8 坏字节不杀 server
 // ---------------------------------------------------------------------------
 
-/// 回归锁（BUG-20261113-133，真 二进制端到端）：旧 `BufReader::lines()`
+/// 回归锁（BUG-20261113-133，真二进制端到端）：旧 `BufReader::lines()`
 /// 形态遇非 UTF-8 字节 → next_line Err(InvalidData) → run_server 返回
 /// Err → 整个 mcp-serve 进程退出（本测试的 ping 永无响应 = 超时红）。
 /// 新契约：lossy 替换 → -32700 → 同一连接继续服务。

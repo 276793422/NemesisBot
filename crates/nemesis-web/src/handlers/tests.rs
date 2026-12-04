@@ -633,7 +633,7 @@ async fn test_channels_get_nonexistent() {
 }
 
 // Scanner handler tests（feature 闸：mod tests 只闸 workflow+security，
-// scanner 关闭时本组测试整体不编译——， 外评）
+// scanner 关闭时本组测试整体不编译——，外评）
 
 #[cfg(feature = "scanner")]
 #[tokio::test]

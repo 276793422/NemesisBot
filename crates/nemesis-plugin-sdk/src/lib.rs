@@ -231,7 +231,7 @@ pub mod guide {
     pub const LOOP_POLICY_GUEST: &str = "exports::nemesis::plugin::loop_policy::Guest";
     /// 面板插件 Guest trait（生成后位于插件 crate）。
     pub const UI_GUEST: &str = "exports::nemesis::plugin::ui::Guest";
-    /// flow 步骤插件 Guest trait（生成后位于插件 crate； 批）。
+    /// flow 步骤插件 Guest trait（生成后位于插件 crate；批）。
     pub const FLOW_STEP_GUEST: &str = "exports::nemesis::plugin::flow_step::Guest";
     /// 组合面板+步骤插件 Guest traits（生成后位于插件 crate；
     /// 组合 world 批；两个 trait 都要实现，缺一编译失败）。

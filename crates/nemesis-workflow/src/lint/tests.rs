@@ -1,5 +1,5 @@
 //! lint 规则单测——自生产文件内联测试外置（2026-09-23，
-//! check-inline-tests 纪律；原内联模块随 faed9364 引入， 用例随
+//! check-inline-tests 纪律；原内联模块随 faed9364 引入，用例随
 //! e16a4702 增补，外置时一并纳入）。
 
 use super::*;

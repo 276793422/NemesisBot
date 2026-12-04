@@ -126,7 +126,7 @@ impl ModuleHandler for ClusterHandler {
             "firewall.add_rules",
             "diagnostics.run",
             // iroh 跨网漫游（起 cluster-roaming feature 已删，恒编译——命令面
-            // 恒注册， 清单稳定，voice-capture 先例）
+            // 恒注册，清单稳定，voice-capture 先例）
             "roaming.status",
             "roaming.enable",
             "roaming.disable",

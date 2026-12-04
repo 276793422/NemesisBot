@@ -5,7 +5,7 @@
 //! planner 注入字符串，都是纯函数（单测零依赖）；查库时机、`use_count`
 //! 计数与注入调用在装配层（board handler / board_review）完成。
 //!
-//! MVP 检索语义（impl-plan， 裁决不上向量）：scope 关键词与
+//! MVP 检索语义（impl-plan，裁决不上向量）：scope 关键词与
 //! 任务文本做大小写不敏感子串匹配，或与 required_tags 精确匹配；排除
 //! deprecated 条目；按 use_count 降序取 top-N。
 

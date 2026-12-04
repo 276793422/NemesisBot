@@ -17,7 +17,7 @@
 //! - 与 organ 5 的刻意偏差：上游错误也记一笔（status=500、token 全 0、
 //!   error_message 在账）——代理错误本身是值得观测的请求事件。
 //! - 与 organ 5 的另一处差异：provider_type 恒空串（同 organ 5 口径，
-//!   该列自 起未再消费）。
+//!   该列自起未再消费）。
 
 use crate::api_handlers::AppState;
 use nemesis_providers::types::UsageInfo;

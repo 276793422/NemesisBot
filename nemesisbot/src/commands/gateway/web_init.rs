@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// PB-3 Web/Channel 装配（计划）： 段（计划口径原 3969–4417）整体
+// PB-3 Web/Channel 装配（计划）：段（计划口径原 3969–4417）整体
 // 迁入 `init_web`——WebServer 构建、CORS、relay 服务端装配（桥 hub 侧身份
 // sink / 帧枢纽 / 成员快照）、桥客户端身份注入、ChannelManager 全 Channel
 // 初始化与 dispatch loop。原文自 run() 逐字迁入，仅四处机械改写：fn 体包
@@ -226,7 +226,7 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
     // 皮肤包（.nbskin）装配：目录 = exe 同级 `skins/`（与 static/ 同策略，
     // 不落 home）；激活 id = config `ui.skin`（"default"/空 = 内置皮肤）。
     // setter 注入而非 WebServerConfig 字段——后者有大量测试字面量装配，
-    // 加字段即 面扩大（79b49a25 教训）。`skins` feature 关（IoT
+    // 加字段即面扩大（79b49a25 教训）。`skins` feature 关（IoT
     // 裁剪）时整段不编译，config `ui.skin` 残留无害。
     #[cfg(feature = "skins")]
     {
@@ -734,7 +734,7 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
                     api_key: if cfg.channels.whatsapp.api_key.is_empty() {
                         None
                     } else {
-                        // 桥 API key：出站鉴权凭据（config 侧字段为本次 补齐）
+                        // 桥 API key：出站鉴权凭据（config 侧字段为本次补齐）
                         Some(crate::common::resolve_secret_or_empty(
                             &cfg.channels.whatsapp.api_key,
                             "channels.whatsapp.api_key",

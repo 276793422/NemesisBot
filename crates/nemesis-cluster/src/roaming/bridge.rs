@@ -1,4 +1,4 @@
-//! — 集群帧协议组件（QUIC 插件化 后宿主侧仅存的桥件）。
+//! — 集群帧协议组件（QUIC 插件化后宿主侧仅存的桥件）。
 //!
 //! 现有 TCP 路径的帧协议组件（`transport::frame`：4B 长度前缀 + AEAD）与
 //! 底层 IO 解耦——`AsyncFrameReader<R>`/`write_frame_async<W>` 泛型于

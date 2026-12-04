@@ -479,7 +479,7 @@ fn render_summary_and_failures_are_per_anchor_readable() {
     assert!(!all_passed(&results));
 }
 
-// ---------- 拓扑约束谓词（// 根修回归锁）----------
+// ---------- 拓扑约束谓词（根修回归锁）----------
 
 #[test]
 fn has_file_anchor_and_content_regex_predicate_matrix() {
@@ -1096,7 +1096,7 @@ fn parse_exec_comment_after_quoted_arg_splits_top_level() {
 }
 
 /// ContentRegex 模式含成对引号包住的 ` # `——切分不误切（quote-aware），
-/// 且**包裹引号对被剥除**（多角度审计批 根修：引号字面进正则永远
+/// 且**包裹引号对被剥除**（多角度审计批根修：引号字面进正则永远
 /// 匹配不上——`re:"交付完成"` 字面找 `"交付完成"`）。
 #[test]
 fn parse_content_regex_quoted_hash_stays() {

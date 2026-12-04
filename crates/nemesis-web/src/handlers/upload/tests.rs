@@ -253,7 +253,7 @@ async fn upload_stores_file_and_refs_resolve() {
     let stored = std::path::PathBuf::from(json["path"].as_str().unwrap());
     assert!(stored.starts_with(&uploads_dir));
 
-    // 文件落盘且字节逐位一致（写后即落盘：std::fs:write 关 fd 即 flush）。
+    // 文件落盘且字节逐位一致（写后即落盘：std::fs::write 关 fd 即 flush）。
     assert_eq!(std::fs::read(&stored).unwrap(), payload);
 
     // 上传返回的 id 可被 resolve_media_ref 解析回同一路径（WSAPI 闭环）。

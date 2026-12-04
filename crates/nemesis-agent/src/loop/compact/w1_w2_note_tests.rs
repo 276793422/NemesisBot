@@ -285,7 +285,7 @@ fn trigger_catalog_window() {
 // ---------------------------------------------------------------------------
 
 /// 三级链全 miss（只配 keep 不配窗口 + 显式小实例窗口）时自动压缩照常跑
-/// ——不再有「窗口未知整条停用」形态（旧 废除后的行为锁）。
+/// ——不再有「窗口未知整条停用」形态（旧废除后的行为锁）。
 #[tokio::test]
 async fn fallback_window_still_auto_summarizes() {
     let key = unique_key("fallback-compacts");
@@ -434,7 +434,7 @@ async fn stuck_pause_emits_one_shot_chat_note() {
         instance.add_assistant_message(&format!("reply {i} {}", "x".repeat(95)), Vec::new(), None);
     }
 
-    // 三轮： 记账 last；/ 失效轴连续计数到
+    // 三轮：记账 last；/ 失效轴连续计数到
     // COMPACT_STUCK_LIMIT(2) → stuck 置位 + 注记。
     for _ in 0..3 {
         agent_loop

@@ -163,7 +163,7 @@ pub enum AgentEvent {
         /// 其余=完整 target；前端按钮回显确认串）。空串=不适用（如空
         /// target / run_script 无 target 提取）。
         pattern: String,
-        /// 行动代理 授权卡自解释三字段（感知层）：
+        /// 行动代理授权卡自解释三字段（感知层）：
         /// why=为什么要人工确认（force/connector 声明原文）；impact=影响
         /// 面（操作会碰什么）；reject_note=拒绝后果。展示层程序化派生
         /// （web_approval::approval_card_fields 统一定义），serde default
@@ -323,7 +323,7 @@ pub enum AgentEvent {
     /// 与倒计时）。**全局卡**：无会话字段（凭据是进程级资产，同
     /// ApprovalResolved 的全局语义）。`request_id` 由 broker 生成，WSAPI
     /// `credential.respond` 用它路由回等待中的 `request_credential` 调用。
-    /// **凭据值绝不进事件**——载荷只有元数据，值只走 用户→WSAPI→broker
+    /// **凭据值绝不进事件**——载荷只有元数据，值只走用户→WSAPI→broker
     /// 落 vault 的单向链，broker 内存零驻留。
     CredentialRequested {
         request_id: String,

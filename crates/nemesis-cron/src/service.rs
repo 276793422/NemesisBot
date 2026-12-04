@@ -187,7 +187,7 @@ pub struct CronService {
     on_job: Arc<Mutex<Option<Box<dyn Fn(&CronJob) -> Result<String, String> + Send + Sync>>>>,
     /// 损坏守卫（gateway 侧补位）：store 加载失败
     /// （损坏/半截/迁移失败）后置位——此后一切落盘拒绝，防止「空内存 store
-    /// 写穿盘上未知数据」。CLI（`commands/cron.rs` 的 守卫）早已
+    /// 写穿盘上未知数据」。CLI（`commands/cron.rs` 的守卫）早已
     /// 拒绝对损坏 store 做任何改动，gateway 侧此前只 warn + 空转，且
     /// `start()` 无条件 save —— 一次重启即把用户全部定时任务静默顶掉。
     /// `reload()` 成功 = 解毒（文件修复后的恢复入口）。
@@ -213,7 +213,7 @@ pub struct CronService {
     #[cfg(test)]
     persist_fail_next: std::sync::atomic::AtomicBool,
     /// 测试钩子（仅 test 构建）：落盘前一次性停顿毫秒数（制造 mutate→save
-    /// 窗口， 红证）。
+    /// 窗口，红证）。
     #[cfg(test)]
     persist_delay_ms: std::sync::atomic::AtomicU64,
     /// 测试钩子（仅 test 构建）：停顿钩子消费后置位不清零（事实锁存）——
@@ -256,7 +256,7 @@ impl JobPauseHandle {
         // 不变量（对齐 toggle_job / enable_job / patch_job；
         // 补位）：停用作业不排程——残留旧 next_run 会让禁用作业带上幻影
         // 「下次触发」，且 recompute_next_runs 只碰 enabled 作业，幻影跨重启
-        // 存留。生产 触发期路径此刻 next_run 已被触发循环置 None（本行
+        // 存留。生产触发期路径此刻 next_run 已被触发循环置 None（本行
         // no-op），此行封的是非触发期调用面的不变量缺口。
         job.state.next_run_at_ms = None;
         job.updated_at_ms = Local::now().timestamp_millis();
@@ -558,7 +558,7 @@ impl CronService {
                                     // 停摆保留。失败的 delete_after_run 任务被
                                     // retain 留作证据，但必须一并 disable——
                                     // 留着 enabled=true + 过期 at_ms 的僵尸会在
-                                    // 下次启动被 recompute_next_runs 的 子句
+                                    // 下次启动被 recompute_next_runs 的子句
                                     // 复活成 stale due time，每次网关重启都
                                     // 重放一次已失败的单发（副作用重复：建单/
                                     // LLM turn）。
@@ -576,7 +576,7 @@ impl CronService {
                                 // 除自动暂停，pause 落盘先于本段）不得回填
                                 // next_run。裸重算会让停用作业带幻影「下次触发」
                                 // 持久化且跨重启存留（recompute_next_runs 只碰
-                                // enabled 作业）——违反 不变量（disabled 作业
+                                // enabled 作业）——违反不变量（disabled 作业
                                 // 不排程，与 toggle/enable/patch 同一约束）。
                                 job.state.next_run_at_ms = None;
                             }
@@ -600,7 +600,7 @@ impl CronService {
                         });
                         // 落盘失败必须留痕——执行后状态
                         // （last_status/history/停摆/删除）只活在内存，重启即
-                        // 丢；失败单发的 disable 落盘失败会让 修过的
+                        // 丢；失败单发的 disable 落盘失败会让修过的
                         // 「失败单发重启重放」僵尸复活。不置毒不改控制流：
                         // 内存状态真实，调度继续，但重启重放风险必须可追溯。
                         if let Err(e) = save_store_to_path(&store_path, &s) {
@@ -850,7 +850,7 @@ impl CronService {
     }
 
     /// Remove a job. `Ok(false)` = 不存在；`Err` = 落盘失败（内存已回滚，
-    /// 与 [`Self::add_job_ext`] / [`Self::enable_job`] 同一 纪律：
+    /// 与 [`Self::add_job_ext`] / [`Self::enable_job`] 同一纪律：
     /// Err 必须意味着"没删成"——吞掉保存错误会造成内存/磁盘分叉，调用方
     /// 以为删了而盘上任务照常触发）。
     pub fn remove_job(&self, job_id: &str) -> Result<bool, String> {
@@ -988,7 +988,7 @@ impl CronService {
         if let Some(s) = schedule {
             job.schedule = s;
             // delete_after_run 是 kind=="at" 的派生旗标（与
-            // add_job_internal 同一派生式），换调度必须重算——at→周期 的改期
+            // add_job_internal 同一派生式），换调度必须重算——at→周期的改期
             // 若保留旧 true，任务首次成功触发即被 retain 静默删除（周期任务
             // 无声消失、零日志）。
             job.delete_after_run = job.schedule.kind == "at";
@@ -1052,7 +1052,7 @@ impl CronService {
         // 永不触发的静默僵尸，loud 拒绝。校验在任何变更应用前，Err = 无副
         // 作用（与上方保留前缀检查同位）。禁用终态放行（不排程不触发，
         // 与 add_job_ext 对 disabled 死排程放行同语义；board 自动驾驶同步
-        // 另有 挂载防线前置，dreaming 更新失败走 warn 保留
+        // 另有挂载防线前置，dreaming 更新失败走 warn 保留
         // 旧有效排程）。
         let final_schedule = patch
             .schedule
@@ -1270,7 +1270,7 @@ impl CronService {
     }
 
     /// Reload jobs from disk. Mirrors Go's `CronService.Load()`.
-    /// 加载成功 = 清除 毒态（文件修复后的恢复入口）；失败 = 置毒。
+    /// 加载成功 = 清除毒态（文件修复后的恢复入口）；失败 = 置毒。
     pub fn reload(&self) -> Result<(), String> {
         self.load_store()
     }
@@ -1626,7 +1626,7 @@ pub fn secs_to_ms_checked(secs: u64) -> Result<i64, String> {
         .ok_or_else(|| "seconds value too large".to_string())
 }
 
-/// cron 表达式「能否触发」组合判定（语法 + 语义， 的单一
+/// cron 表达式「能否触发」组合判定（语法 + 语义的单一
 /// 真相源）：解析失败 = false；解析通过但从 `now_ms` 起算不出任何下一次
 /// 触发（永不匹配，如 `0 0 30 2 *`——2 月没有 30 日）= false。挂载面用
 /// 它在 enabled 作业上拒绝死排程（不变量覆盖

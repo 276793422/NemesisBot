@@ -330,7 +330,7 @@ pub struct TaskManager {
     /// 负载感知路由记账回调（A 端，Cluster 构造期安装）。回调漏斗
     /// （complete_task/fail_task）之外的五处旁路 settle 点——恢复轮询
     /// sweep 三分支（安全网超时判死 / done 回灌 / not_found 判死）、默认
-    /// peer_chat_callback handler 兜底臂、 清理 tick 的 安全网判死
+    /// peer_chat_callback handler 兜底臂、 清理 tick 的安全网判死
     /// （`cleanup_completed`）——经 [`Self::fire_route_record`] 补记账，
     /// 慢/坏节点的失败样本才进得了路由统计。未安装 = fire no-op
     /// （独立 TaskManager 的单测路径）。
@@ -878,7 +878,7 @@ fn cleanup_completed(
                             ),
                         );
 
-                        // 负载感知路由： 判死也是任务终态 settle，经路由
+                        // 负载感知路由：判死也是任务终态 settle，经路由
                         // 钩子补记账失败样本。Running 卡死任务没有其他回收
                         // 路径（恢复 sweep 只扫 Pending）；Pending 分支与
                         // 恢复 sweep 竞速（本 tick 30s vs sweep 120s，本臂

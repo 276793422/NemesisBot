@@ -1,5 +1,5 @@
 #![cfg(windows)]
-//! 实弹集成（总控 验收）：真实 spawn dummy 目标 → 注入 payload →
+//! 实弹集成（总控验收）：真实 spawn dummy 目标 → 注入 payload →
 //! 管道握手（PID/令牌/协议/架构四重校验）→ read_mem + profile 结构解码 →
 //! unload 自卸 → 目标进程存活确认。
 //!

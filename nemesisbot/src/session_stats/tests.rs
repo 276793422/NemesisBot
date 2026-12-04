@@ -206,7 +206,7 @@ fn test_all_fields_combined() {
     let key = uniq_key("combo");
     cleanup(&key);
     let agg = SessionStatsAggregator::default();
-    // 事件路：工具 2 调 1 败 + 审 请求 1 拒。
+    // 事件路：工具 2 调 1 败 + 审批 2 请求 1 批 1 拒。
     agg.observe(&tool_started(&key, "c1"));
     agg.observe(&tool_finished(&key, "c1", true));
     agg.observe(&tool_started(&key, "c2"));

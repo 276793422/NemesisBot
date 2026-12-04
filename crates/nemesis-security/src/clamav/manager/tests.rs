@@ -484,7 +484,7 @@ fn test_parse_duration_hours_and_minutes() {
 // - 假 clamd.exe = where.exe 副本（spawn 成功即退，start() 只看 ping）
 // - 假 clamd 服务 = 进程内 PONG server（readiness + scanner.ping 都打它）
 // - 预置 <data_dir>/database/main.cvd（mtime 新鲜 → is_database_stale=false
-//   → 跳过 freshclam；同时过 检查）
+//   → 跳过 freshclam；同时过检查）
 // - update_interval "1h" → 覆盖 step 8 的 spawn 分支（1h 内不会真跑 freshclam）
 
 #[cfg(windows)]

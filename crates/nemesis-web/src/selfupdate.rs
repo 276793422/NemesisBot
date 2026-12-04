@@ -1,4 +1,4 @@
-//! selfupdate 版本自切换通道（2026-10-13， 战略项；
+//! selfupdate 版本自切换通道（2026-10-13，战略项；
 //! 2026-10-22 两段式改造：审批卡/频率保险丝退役，下载与安装分离）。
 //!
 //! apply 通道（LLM自更新通道设计方案 §四；两段式
@@ -119,7 +119,7 @@ pub struct UpdateJournal {
     pub started_ms: u64,
     /// 目标更新清单的**已验签载体字节**（base64）。boot `update_success`
     /// 收口时写入 `<exe_dir>/applied_manifest.json`（写前再验签）——下次 apply
-    /// 的顺序基准。`#[serde(default)]` 兼容 之前的旧 journal（空 = 无清单，
+    /// 的顺序基准。`#[serde(default)]` 兼容之前的旧 journal（空 = 无清单，
     /// 不写 applied 副本）。
     #[serde(default)]
     pub target_manifest: String,
@@ -502,7 +502,7 @@ pub(crate) fn sequence_verdict(current: Option<u64>, target: u64) -> DowngradeVe
     }
 }
 
-/// 结论 → 拒绝文案（None = 放行）。 语义反转：**Unknown 也默认拒绝**——
+/// 结论 → 拒绝文案（None = 放行）。语义反转：**Unknown 也默认拒绝**——
 /// 顺序证据缺失（清单缺失/验签失败/applied 副本缺失）不能默认当成升级；
 /// `allow_downgrade` 是「顺序未知」显式豁免。v4 验签在任何路径都不豁免
 ///（不变）。
@@ -743,7 +743,7 @@ pub(crate) fn sequence_baseline_present(exe: &Path) -> bool {
     applied_manifest_path(exe).exists()
 }
 
-/// journal → applied 副本落盘（boot `update_success` 收口接线； 写入链
+/// journal → applied 副本落盘（boot `update_success` 收口接线；写入链
 /// 闭环的最后一步）。carrier 为空（旧 journal）= 无事返回 Ok；锚集空 = 诚实
 /// 跳过（下次 apply 走 Unknown 拒绝，不假装有基准）。
 #[cfg(feature = "selfupdate")]
@@ -1474,7 +1474,7 @@ fn remove_loaded_file(target: &Path) -> Result<(), String> {
     }
 }
 
-/// plugins 回滚本体（清单驱动， 根修）。幂等 + 诚实化：Ok =
+/// plugins 回滚本体（清单驱动，根修）。幂等 + 诚实化：Ok =
 /// 回滚完成（detail 区分 noop）/ Err = 失败原因（调用方保 journal，下次
 /// boot 重试）。
 ///

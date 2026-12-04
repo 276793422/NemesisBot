@@ -40,7 +40,7 @@ use nemesis_sandbox::vm::lifecycle::{
 use nemesis_sandbox::vm::overlay;
 use nemesis_utils::sanitize::sanitize_path_segment;
 
-/// watchdog tick（对齐 槽位看护节奏）。
+/// watchdog tick（对齐槽位看护节奏）。
 const WATCHDOG_TICK: Duration = Duration::from_secs(15);
 /// sleep 墙钟预算（savevm/migrate 都是墙钟敏感操作；实机探针同量级）。
 const SLEEP_BUDGET: Duration = Duration::from_secs(300);
@@ -953,7 +953,7 @@ impl VmSupervisor {
     }
 
     /// `executor.strict` 裸读（fail-closed 闸：要求加速但本机不可用 → 拒绝
-    /// 而非降级，对齐 语义）。
+    /// 而非降级，对齐语义）。
     fn executor_strict(&self) -> bool {
         nemesis_utils::fsutil::read_config_string(&self.config_path)
             .ok()
@@ -2024,7 +2024,7 @@ impl VmSupervisor {
     /// vm_sync 同步引擎的**内部方法通道**（bulk_write/bulk_read/
     /// bulk_read_chunk/hash_tree）。与 agent 工具面的唯一差别 = **不过
     /// `VM_GUEST_TOOLS` 子集闸**——这四个方法名宿主闸根本不认识，agent
-    /// 永远摸不到（vm_sync 地基， 实施计划 ③「guest 三个内部
+    /// 永远摸不到（vm_sync 地基，实施计划 ③「guest 三个内部
     /// 方法」的宿主侧入口）。ctx 钉 `source: "vm_sync"` 供 guest 侧区分。
     pub(crate) async fn internal_call(
         &self,

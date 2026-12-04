@@ -132,8 +132,13 @@ Write-Host "Starting TestAIServer..."
 
 Set-Location "test-tools\autotest"
 
-# 停止可能存在的旧进程
-Stop-Process -Name "testaiserver" -Force -ErrorAction SilentlyContinue
+# 停止可能存在的旧进程（BUG-20261129-058 同族；BUG-20261203-043 补 ps1 孪生
+# 漏网）：不映像名全杀，只清可执行路径位于本目录（cwd=test-tools\autotest）下
+# 的实例；StartsWith 带 `\` 组件边界（裸前缀串会误匹配相邻 checkout）；
+# 空 ExecutablePath 豁免不杀。
+Get-CimInstance Win32_Process -Filter "Name='testaiserver.exe'" |
+    Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith((Get-Location).Path + '\', [StringComparison]::OrdinalIgnoreCase) } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Seconds 1
 
 # 启动 TestAIServer

@@ -7,7 +7,7 @@
 //! 未注入或类别无规则 = 不限（缺省全关）。
 //!
 //! 计数是**进程内滑动窗口**（`VecDeque<Instant>` 淘汰出窗项）：重启清零
-//! 是诚实的 v1 边界（计划 明示），跨进程聚合留给后续批次。
+//! 是诚实的 v1 边界（计划明示），跨进程聚合留给后续批次。
 //!
 //! 检查点：estop 之后、security 管线之前（限额不是内容安全——不付
 //! judge/scanner 成本）。超限不静默拒绝：走 auditor 审批直通车升级
@@ -111,7 +111,7 @@ pub fn record(categories: &[String]) {
 /// 检查与记录在**同一临界区**完成（RULES.read + COUNTERS.lock 一次持有到
 /// 结束，锁序恒为 RULES → COUNTERS）：旧实现分离两次加锁，check 与 record
 /// 之间存在 TOCTOU——两个并发调用都在对方 record 前看到 count = max-1，
-/// 双双放行，窗口计数超出 max（安全特性不允许， 复审修复）。
+/// 双双放行，窗口计数超出 max（安全特性不允许，复审修复）。
 pub fn check_and_record(categories: &[String]) -> Option<OverLimit> {
     if categories.is_empty() {
         return None;

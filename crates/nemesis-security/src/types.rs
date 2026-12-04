@@ -623,6 +623,27 @@ pub fn extract_target(tool_name: &str, args: &serde_json::Value) -> String {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
+        // run_checks 是 ProcessExec 档（types.rs 同组映射），LLM 可控的
+        // 命令行片段是 `filter`——loop_tools/exec.rs `checks_commands` 把它
+        // `format!("cargo test {f}")` / `format!("go test -run {f} ./...")` 直接
+        // 插值进命令行 = 命令载荷本体，但无臂 → target 恒空 →
+        // Layer 2 命令守卫与 preexec 扫描被 `!target.is_empty()` 前置整体
+        // 跳过，且 RunChecksTool 侧无 deny 词表自检（exec 有）→
+        // `filter: "a; rm -rf …"` 形态直穿 Layer 2。target 取 scope+filter
+        // 拼合（同 background_steer/run_script 纪律：ProcessExec 档工具
+        // 不得空 target 过闸）。缺 filter（正常形态：scope=all 全量跑）→
+        // target = scope，仍非空；全缺 → scope 默认 all，仍非空。
+        "run_checks" => {
+            let scope = args
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .unwrap_or("all")
+                .to_lowercase();
+            match args.get("filter").and_then(|v| v.as_str()) {
+                Some(f) if !f.is_empty() => format!("{scope} {f}"),
+                _ => scope,
+            }
+        }
         // multiedit 的 path 内嵌在 edits[].path（顶层无
         // path）——取首个 edit 的 path 作 target，审计链/审计日志与按路径
         // 匹配的 ABAC 规则对 multiedit 生效（与 edit_file 对齐）。

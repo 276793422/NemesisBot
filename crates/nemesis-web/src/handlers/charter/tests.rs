@@ -2,7 +2,7 @@
 //! 全部用自建 temp workspace 显式传路径（read/write_charter 均按入参
 //! 定位），不重定向 home、不触碰真实盘工作区。
 
-use super::{AgentCharter, plan_mode_hint, read_charter, write_charter};
+use super::{AgentCharter, merge_charter_fields, plan_mode_hint, read_charter, write_charter};
 
 fn temp_workspace(tag: &str) -> std::path::PathBuf {
     let base = std::env::temp_dir().join(format!(
@@ -92,4 +92,39 @@ fn plan_hint_only_fires_for_readonly_in_build() {
     assert!(plan_mode_hint(Some(ws_str), "build").is_none());
     // workspace 未知：无建议（不撒谎）。
     assert!(plan_mode_hint(None, "build").is_none());
+}
+
+// BUG-20261203-027 回归锁：set 的 RMW 写串行——PATCH 式合并基于旧底，
+// 并发 set 各持旧快照互写覆盖丢字段（家族教义 BUG-20261103-333：取锁点
+// 在第一次读共享盘上状态之前）。
+
+#[test]
+fn concurrent_sets_all_fields_survive() {
+    let ws = temp_workspace("concurrent");
+    let ws_str = ws.to_str().unwrap();
+    std::thread::scope(|s| {
+        // 四线程各改一个不同字段：串行合并后四个字段全在；丢更新形态下
+        // 后写者以自己读到的旧底整体覆盖，只活最后一个字段。
+        s.spawn(|| {
+            merge_charter_fields(ws_str, &serde_json::json!({ "purpose": "审计用途" })).unwrap();
+        });
+        s.spawn(|| {
+            merge_charter_fields(ws_str, &serde_json::json!({ "read_only": true })).unwrap();
+        });
+        s.spawn(|| {
+            merge_charter_fields(ws_str, &serde_json::json!({ "scenarios": ["场景A"] })).unwrap();
+        });
+        s.spawn(|| {
+            merge_charter_fields(ws_str, &serde_json::json!({ "boundaries": ["不删库"] })).unwrap();
+        });
+    });
+    let (c, registered) = read_charter(ws_str).unwrap();
+    assert!(registered);
+    assert_eq!(
+        c.purpose, "审计用途",
+        "并发 set 后 purpose 存活（丢更新形态会被旧底冲掉）"
+    );
+    assert!(c.read_only, "read_only 存活");
+    assert_eq!(c.scenarios, vec!["场景A".to_string()], "scenarios 存活");
+    assert_eq!(c.boundaries, vec!["不删库".to_string()], "boundaries 存活");
 }

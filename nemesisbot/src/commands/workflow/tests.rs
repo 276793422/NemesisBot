@@ -1117,7 +1117,7 @@ mod cmd_run_tests {
             serde_json::from_str(&std::fs::read_to_string(&entries[0]).unwrap()).unwrap();
         // 整单 Failed，不再假成功 Completed。CLI 路径的持久化记录里失败
         // 信息由执行级 error 字段携带（node_results 在该持久化快照为空，
-        // 引擎内存态才有节点级结果——见 engine 侧 回归测试）。
+        // 引擎内存态才有节点级结果——见 engine 侧回归测试）。
         assert_eq!(rec["state"], "failed");
         let err = rec["error"].as_str().unwrap_or_default();
         assert!(

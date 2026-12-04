@@ -31,7 +31,7 @@ fn port_query_null_agent_is_unknown() {
     }
 }
 
-/// workspace 路径写入：截断拒绝（1）、精确写入成功。
+/// workspace 路径写入：截断拒绝（-1）、精确写入成功。
 #[test]
 fn write_cstr_semantics() {
     let mut buf = [0i8; 16];

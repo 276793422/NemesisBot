@@ -404,7 +404,7 @@ impl Guard {
     ///
     /// 全部 IP 分类路径（直查 / DNS 解析结果 / URL 字面量）的唯一漏斗；
     /// 判定前先做 IPv4-mapped IPv6 归一（映射形态在
-    /// 双栈 socket 上按内嵌 IPv4 连接，不归一则 危险段全部漏放），
+    /// 双栈 socket 上按内嵌 IPv4 连接，不归一则危险段全部漏放），
     /// 再折 IPv4-compatible 形态（`::a.b.c.d` 按等价 v4 分类）。
     fn check_ip_locked(
         &self,

@@ -8,9 +8,9 @@
 //! 文件而非还原（JSON 形态无影子 tree，前向内容不可恢复）。
 //!
 //! 覆盖：
-//! - 工具级：write_file 相对路径 已存在=Modify / 不存在=Create；
-//!   绝对路径界内 已存在=Modify（旧行为保持）；界外路径（围栏必拒）=None。
-//! - edit_file append 分支：相对路径 已存在=Modify / 不存在=Create；
+//! - 工具级：write_file 相对路径已存在=Modify / 不存在=Create；
+//!   绝对路径界内已存在=Modify（旧行为保持）；界外路径（围栏必拒）=None。
+//! - edit_file append 分支：相对路径已存在=Modify / 不存在=Create；
 //!   action=edit 恒 Modify。
 //! - checkpoint 级闭环锁：相对路径覆盖写的基线（Modify + 现盘内容）被
 //!   快照捕获，restore_code_scoped 还原**上一版内容**而非删除文件。

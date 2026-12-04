@@ -7,8 +7,8 @@
 //! recovery.rs 五个调用点）包翻倍阶梯：
 //!
 //! - **判定**：`finish_reason == "length"` 且正文空白，且（① 无工具调用 =
-//!   纯思考烧穿， 原形态；② 工具调用参数全为空对象/空串/非法 JSON 且
-//!   schema 需要参数 = 工具参数截断， 第四形态扩展——主
+//!   纯思考烧穿，原形态；② 工具调用参数全为空对象/空串/非法 JSON 且
+//!   schema 需要参数 = 工具参数截断，第四形态扩展——主
 //!   agent 轮恒挂工具，同一故障必然带着 tool_calls 出现）＝ 烧穿形态。
 //!   非空截断 / 带合法参数的工具调用走既有 continue-generation，
 //!   [`super::run_loop] 的 `handle_length_continuation`，分工边界。

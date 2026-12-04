@@ -1,4 +1,4 @@
-//! DACL 定向档 测试：write-restricted 令牌 + spawn 事务 + 写围栏 E2E。
+//! DACL 定向档测试：write-restricted 令牌 + spawn 事务 + 写围栏 E2E。
 //!
 //! 真进程测试的子进程 = **本测试二进制自身**（`current_exe` + libtest 过滤器
 //! args，[`dacl_child_entry`] 是哨兵入口，按 env `NB_DACL_CHILD` 分臂）——
@@ -107,7 +107,7 @@ fn dacl_child_entry() {
             }
             // d) 工作区外删除：观测点（不设失败条件）——DELETE 是否落入
             //    WRITE_RESTRICTED 的「写类」判定集合，MSDN 未逐位枚举；实测
-            //    结果打进 stderr 供报告/ 逃逸边界文档记录真实语义。
+            //    结果打进 stderr 供报告/逃逸边界文档记录真实语义。
             //    ** 实测定论：DELETE 不在写类集合**（树外无 ACE 仍
             //    删成功）——这是「掐 DELETE 加固」零拦截力的机制根因。
             match std::fs::remove_file(&outside) {
@@ -350,7 +350,7 @@ fn dacl_grandchild_entry() {
     }
     // 臂 b（观测点，不判失败）：CREATE_NO_WINDOW（nemesisbot exec 工具现行
     // 形态；隐藏 console 也是**新分配** → 实测死。受限模式下 exec 工具必须
-    // 避开此形态， 接线时改）。
+    // 避开此形态，接线时改）。
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     match std::process::Command::new("C:\\Windows\\System32\\cmd.exe")
         .args(["/c", "exit 0"])
@@ -656,7 +656,7 @@ fn stdio_txn_timeout_kills_child() {
 /// 写工作区内放行 / 写工作区外拒绝 / **读工作区外放行**（write-restricted
 /// 读不设防语义的实证，见 dacl_child_entry fence 臂 b/c 注释）/ **树内改名
 /// 与删除放行**（基线能力锚：mask 保含 DELETE——rename/git/cargo/mv 与无
-/// DACL 基线一致；「掐 DELETE 断 rename」的 推演已被本测试实证推翻）/
+/// DACL 基线一致；「掐 DELETE 断 rename」的推演已被本测试实证推翻）/
 /// 树内→树外改名拒绝（DELETE 放行不开树外通道——围栏完整性锚）。
 /// 任一期望失守 → 子进程专属退出码 → 本测试红（诚实暴露设计断言被推翻）。
 #[test]
@@ -849,7 +849,7 @@ fn restricted_token_exec_tool_shape_spawn() {
             );
         }
     }
-    // arm7（inherit）与 arm8（文件重定向）是 根因链的固化锚：
+    // arm7（inherit）与 arm8（文件重定向）是根因链的固化锚：
     // 两形态是受限树内捕获子进程输出的唯二活路（exec 工具修复形态）。
     // arm8 额外断言输出真的经文件捕获回来了（exec 工具修复形态的语义面）。
     assert_eq!(

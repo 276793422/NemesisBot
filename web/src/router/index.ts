@@ -65,6 +65,10 @@ const routes: RouteRecordRaw[] = [
   // 目标管理面（目标系统，goals feature / VITE_FEATURE_GOALS 门控）：
   // goal 注册表 + 评估台账 + 人控 create/update/enable/disable/delete。
   ...(import.meta.env.VITE_FEATURE_GOALS !== 'false' ? [{ path: '/goals', name: 'goals', component: () => import('../views/GoalsView.vue') }] : []),
+  // 天工知识库生成面（天工系统 B2，tiangong feature / VITE_FEATURE_TIANGONG
+  // 门控）：知识库列表（pair 概览 + 生成/续跑/取消）+ 生成任务（相位/进度/
+  // 缺口清单 + SSE 实时刷新）；pair 增删改走知识库设置弹窗（双入口同真相源）。
+  ...(import.meta.env.VITE_FEATURE_TIANGONG !== 'false' ? [{ path: '/tiangong', name: 'tiangong', component: () => import('../views/TiangongView.vue') }] : []),
   // Note: `/workflow/chat/<index>` is served as a standalone HTML page
   // (workflow-chat.html, see vite.config.ts + serve_embedded_static),
   // not as a Vue Router route. The dashboard SPA never renders this path;

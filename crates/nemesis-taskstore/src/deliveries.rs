@@ -1,4 +1,4 @@
-//! deliveries 表 —— 交付账本（建表； 泛化：拒绝语义 + 查询面；
+//! deliveries 表 —— 交付账本（建表；泛化：拒绝语义 + 查询面；
 //! 项 C 通知三段：notify_state 与出站失败重试箱）。
 //!
 //! 幂等键 UNIQUE：同键重复 `record_delivery` 返回 `Ok(false)`（已记过，

@@ -101,7 +101,7 @@ pub struct InstallReview {
     /// wasm 字节数。
     pub wasm_bytes: u64,
     /// wasm sha256（hex64，第③步重算值——审批卡上的人比对照锚点，与
-    /// manifest/lockfile 记账同源。 复查 #12：装的是哪个载荷，
+    /// manifest/lockfile 记账同源。复查 #12：装的是哪个载荷，
     /// 审批者有权知道。纯声明式 = 空串）。
     pub wasm_sha256: String,
     /// 面板页面数（kind=panel 的声明面摘要；其他 kind = 0）。
@@ -467,7 +467,7 @@ impl PluginInstaller {
         // ⑦ lockfile（lockfile-first：落位之前写——失败 = 零突变干净中止，
         // 优于「报失败但新载荷已生效」的谎报；与 uninstall 的 remove-lockfile
         // 先行对称。load_one 不读 lockfile（sha 自洽比对），此处失败留下的
-        // 元数据超前不破本进程装载，重装自愈。 复查 #5）
+        // 元数据超前不破本进程装载，重装自愈。复查 #5）
         self.update_lockfile(
             &manifest,
             trust_state,
@@ -770,7 +770,7 @@ impl PluginInstaller {
     ) -> Result<(), PluginError> {
         let path = self.manager.plugins_dir().join("lockfile.json");
         // 文件缺失 = 全新 lockfile；损坏 = 诚实报错（静默重置会丢全部安装
-        // 历史， 交付审查）。
+        // 历史，交付审查）。
         let mut lockfile: PluginLockfile = match std::fs::read_to_string(&path) {
             Ok(s) => serde_json::from_str(&s).map_err(|e| {
                 PluginError::Io(format!("lockfile 解析失败 {}: {e}", path.display()))
@@ -972,7 +972,7 @@ impl PluginInstaller {
         let (manifest, outcome) = verify_manifest(&raw, &self.verifier)?;
         // 目录名与 manifest.slug 不一致 = 孤儿载荷（注册用 manifest.slug、
         // 卸载/升级只操作 canonical 目录名——错位目录每次启动都会重装成
-        // 幽灵注册项； 交付审查）。
+        // 幽灵注册项；交付审查）。
         let dir_name = pdir
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -1147,7 +1147,7 @@ pub fn resilient_remove_dir_all(path: &Path) -> Result<bool, String> {
 
 /// wasm 载荷文件名必须为纯文件名（防 join 逃逸：`../`、绝对路径、`C:foo`
 /// 盘符相对形态——`file_name()` 归一化比较一次覆盖全部形态；join 绝对路径
-/// 时整体替换，可把载荷读到源目录之外。 交付审查）。
+/// 时整体替换，可把载荷读到源目录之外。交付审查）。
 fn ensure_plain_filename(name: &str) -> Result<(), PluginError> {
     if name.is_empty() || std::path::Path::new(name).file_name() != Some(std::ffi::OsStr::new(name))
     {

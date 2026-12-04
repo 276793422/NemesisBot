@@ -24,7 +24,7 @@ pub(crate) struct CompactState {
     stuck: bool,
     /// （口径补全）：最近一次
     /// provider 实报的整请求完整输入 token（prompt + cache_creation +
-    /// cache_read，与 会话预算记账同口径）。压缩触发
+    /// cache_read，与会话预算记账同口径）。压缩触发
     /// 比较的混合信号锚点——锚点在时判定/观测信号 = 实报 + 锚后增量估算
     /// （见 [`compact_signal_components`]）；无 usage 的 lane（claude-cli/
     /// codex-cli）保持 None = 纯估算诚实回落。
@@ -251,7 +251,7 @@ pub struct CompactTrigger {
 }
 
 /// 组合解析：per-model 绝对压缩点（`compact_context_tokens`，到点即压）→
-/// 未设回落 窗口×75% 既有行为（比例一律不动，零行为变化）。纯函数可单测；
+/// 未设回落窗口×75% 既有行为（比例一律不动，零行为变化）。纯函数可单测；
 /// fresh-read 胶水在 `config_watch::current_compact_trigger`。
 ///
 /// `fallback` = 三级链全 miss 时的（窗口, 来源标签）：agent 侧传实例窗口
@@ -684,7 +684,7 @@ impl AgentLoop {
     ) {
         let history = instance.get_history();
         // 压缩点一等公民化：触发点 = per-model `compact_context_tokens`
-        // （到点即压）→ 未设回落 窗口×75% 既有行为（三级链 fresh-read，
+        // （到点即压）→ 未设回落窗口×75% 既有行为（三级链 fresh-read，
         // `current_compact_trigger` 组合钳制）。真实窗口（trig.window）继续
         // 供 summarize 的 max_msg_tokens 守卫使用，语义不变。
         let trig = self.current_compact_trigger(instance.context_window());
@@ -806,7 +806,7 @@ impl AgentLoop {
         // 空转前缀闸（小窗口实测根修）：物理可能性优先于策略
         // 意志——前缀没有可摘要内容时任何策略的 Compact 都只能产出瞬时
         // None。闸门拦截发生在失败记账（⑩ 块）之前，空转不再烧 stuck 闩；
-        // 一次性系统注记对齐 停用态（用户侧 pct 长期偏高不再零解释）。
+        // 一次性系统注记对齐停用态（用户侧 pct 长期偏高不再零解释）。
         if will_summarize && !summarize_advance_worthwhile(&history, c, new_c, context_window) {
             will_summarize = false;
             info!(
@@ -1019,7 +1019,7 @@ impl AgentLoop {
         let model = self.active_model.read().clone();
         let observer_mgr = self.observer_manager.clone();
 
-        // 方言 PreCompact（观察型， 三段化扩展）：exit 2 不阻止压缩
+        // 方言 PreCompact（观察型，三段化扩展）：exit 2 不阻止压缩
         // （稳定性机制）。先 clone Arc 再 await（不持锁跨 await）。
         let bridge_pre = self.cc_bridge.read().as_ref().cloned();
         if let Some(bridge) = bridge_pre {
@@ -1083,7 +1083,7 @@ impl AgentLoop {
             // 是纯亏损，且历史原文比同尺寸摘要信息量大）。基线刻意不用混合
             // `signal`：provider 实报含 system+tools 常量开销而 projected 不
             // 含，saved 会被开销抬高——开销 ≥ 5%×signal 时零进展摘要照样过闸
-            // （守卫被架空；复查 根修）。触发判定继续用 signal
+            // （守卫被架空；复查根修）。触发判定继续用 signal
             // （偏早触发是安全侧），守卫只认同轴省幅。弃用计数 no_progress
             // 联动 COMPACT_NO_PROGRESS_LIMIT 暂停闩（连续 2 次暂停自动压缩；
             // 手动 /compact 走 force_compression 不受限）。无进展弃用后下轮
@@ -1430,7 +1430,7 @@ impl AgentLoop {
     /// 入口（`/compact`）优先用 `agents.small_model` 跑摘要；自动压缩
     /// 路径维持 `false`（主模型，质量敏感不降档）。
     ///
-    /// `session_key`： 会话统计的压缩成功计数归属（成功采用时 bump）。
+    /// `session_key`：会话统计的压缩成功计数归属（成功采用时 bump）。
     ///
     /// 返回 `true` = 已发起摘要生成尝试；`false` = 无可推进内容（未触达 LLM）。
     pub async fn force_compression_opts(
@@ -1972,7 +1972,7 @@ impl AgentLoop {
                 "history": history_seg,
                 "free": free_seg,
             },
-            // （集群无人值守硬化； 口径补全）：会话累计
+            // （集群无人值守硬化；口径补全）：会话累计
             // token（口径 = 完整输入（prompt + cache_creation + cache_read）
             // + output，与 session_token_budget 同源）。预算关闭时也可观测
             // ——账目缺失路径从底账种入，与预算闸独立。
@@ -2203,7 +2203,7 @@ impl AgentLoop {
 // 自由函数归位（c 自 loop.rs 根搬迁；仅增 pub(crate) 可见性标注）
 // ---------------------------------------------------------------------------
 
-// / 文本真相已上收 nemesis-prompts（aux 模块， 真源归一）：
+// / 文本真相已上收 nemesis-prompts（aux 模块，真源归一）：
 // 六节 schema 与文件台账标题在此 re-export——本 crate 内既有 `super:*`
 // 消费方（branch_summary、ws2 测试）路径不变。
 pub(crate) use crate::prompt::{FILE_LEDGER_HEADING, SUMMARY_SCHEMA_SECTIONS};
@@ -2230,7 +2230,7 @@ pub(crate) struct FileOp {
 ///   纪律不破（前缀字节不变的硬约束）。
 /// - `new_segment_turns`：旧摘要覆盖点之后的新增消息轮数（new_c - c），
 ///   UPDATE 指令据此告知模型「前缀末尾约 N 条是新增内容」。
-/// - `ledger`： 宿主文件操作台账（空 = 覆盖段无文件操作）。
+/// - `ledger`：宿主文件操作台账（空 = 覆盖段无文件操作）。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SummaryUpdate<'a> {
     pub existing: &'a str,
@@ -2290,11 +2290,11 @@ fn line_heading(line: &str) -> Option<&str> {
 
 /// 从覆盖段 assistant tool_calls 聚合文件操作台账。
 ///
-/// 纯历史驱动： 的 turn_file_changes 收集桶在 assistant 回复落盘时已
+/// 纯历史驱动：turn_file_changes 收集桶在 assistant 回复落盘时已
 /// drain（写 chat_log jsonl），压缩时不可用；这里从 assistant 轮的
 /// tool_calls args 直接解析——与 preview_all 同信息源（声明式文件
 /// 工具的 path 参数），但无需工具注册表/文件系统，compact 域内自洽可单测。
-/// exec 等非声明式写盘不在账（诚实边界：与 消息级映射同口径）。
+/// exec 等非声明式写盘不在账（诚实边界：与消息级映射同口径）。
 ///
 /// 累积性：每次压缩都对完整前缀 history[..new_c] 重算，旧摘要已覆盖段
 /// 的操作天然包含 → 台账随迭代更新单调累积。同 path 后声明 kind 覆盖、
@@ -2646,7 +2646,7 @@ pub(crate) async fn summarize_batch_owned(
         // /responses）校验 tool_calls↔tool 输出配对直接 400（宽容上游放行
         // 是侥幸不是正确）。摘要请求本就不摘要工具结构（见
         // summarize_prefix_owned doc「tool_calls and tool results are not
-        // summarized」），剥字段保文本。 字节等价前提在此轮形态上已被
+        // summarized」），剥字段保文本。字节等价前提在此轮形态上已被
         // tool 输出过滤打破，剥离使其重新成为合法请求。
         msg.tool_calls = None;
         messages.push(msg);
@@ -3083,7 +3083,7 @@ mod compact_signal_tests;
 
 // ---------------------------------------------------------------------------
 // （加固）压缩原因注记（档位/限频/落盘）+ 压缩点解析窗口
-// 来源各臂测试（fallback 窗口照常压缩回归锁，旧 停用已废）。
+// 来源各臂测试（fallback 窗口照常压缩回归锁，旧停用已废）。
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod w1_w2_note_tests;

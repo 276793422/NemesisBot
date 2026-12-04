@@ -33,7 +33,7 @@ use super::trust::{MandateKeyVerdict, mandate_key_state};
 // Wire 形态
 // ---------------------------------------------------------------------------
 
-/// mandate 时间窗（绝对 epoch secs；假设 NTP，与 announce 过期 同一假设）。
+/// mandate 时间窗（绝对 epoch secs；假设 NTP，与 announce 过期同一假设）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MandateTimeWindow {
     /// 生效下界（unix secs）。
@@ -156,12 +156,12 @@ pub fn key_fp_hex(pubkey: &[u8]) -> String {
 
 /// 时钟容差：not_before 相对 signed_at 回拨量。B 端时钟落后 A 端时，
 /// `not_before = signed_at` 会让合规 mandate 在 B 端 NotYetValid 假拒
-/// （e2e 实测双机 epoch 差 4s）。与 announce 时钟漂移 预警线（60s）
+/// （e2e 实测双机 epoch 差 4s）。与 announce 时钟漂移预警线（60s）
 /// 同口径。
 pub const CLOCK_SKEW_TOLERANCE_SECS: u64 = 60;
 
 /// 从授权配置构建默认 mandate body（A 端派发统一授权模板；chat 派发与
-/// board 派发共用，v1 不按任务粒度分化——设计文档 明确不做）。
+/// board 派发共用，v1 不按任务粒度分化——设计文档明确不做）。
 ///
 /// `tool_allowlist` 空数组 = 不限（None 语义）；显式列名 = 白名单。
 pub fn build_default_mandate(
@@ -277,7 +277,7 @@ impl MandatePolicy {
     ///   → 绑定 → 时限），通过 = 投影 enforcement；钉存钥缺席（簿未激活/
     ///   对端未钉）时 Verify → 放行 + warn（regime 休眠降级，
     ///   全新集群默认形态死锁修复）/ Require → 拒；**簿在场但读失败**
-    ///   （TrustBookUnreadable， 分立）Verify/Require 均
+    ///   （TrustBookUnreadable，分立）Verify/Require 均
     ///   拒——降级只给 regime 休眠，不给已激活 regime 的坏簿。
     ///
     /// 失败返回 [`MandateViolation`]（Display 即 ACK reason 文案）。
@@ -322,7 +322,7 @@ impl MandatePolicy {
             Ok(body) => body,
             // verify 降级臂（CI UAT T-MRG）：钉存钥缺席
             // （簿未激活/对端未钉）= trust regime 对该对端休眠，验签基础
-            // 设施不在场——「在场即验」不可行时按 默认形态承诺放行
+            // 设施不在场——「在场即验」不可行时按默认形态承诺放行
             // （旧行为），管理面激活 + announce 重钉后下单起自动恢复全链
             // 验签。钉存钥**在场但验不过**（TOFU 首见污染/伪造）仍拒——
             // 降级只给「无从验起」，不给「验出问题」。require 保持拒（显

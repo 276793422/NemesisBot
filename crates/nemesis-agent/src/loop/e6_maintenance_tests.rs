@@ -145,7 +145,7 @@ fn parse_maintenance_extra_args_ignored() {
     assert_eq!(kind, SessionMaintenance::Clear);
 }
 
-/// 行动代理 撤销一等动词：「撤销」/「/undo」首词命中即接
+/// 行动代理撤销一等动词：「撤销」/「/undo」首词命中即接
 /// 管（尾随参数忽略）；连写「撤销一下」不命中（落普通轮由 agent 自行理
 /// 解——与 /compact 同款首词法）。
 #[test]

@@ -750,7 +750,7 @@ fn wake_summary_json(plan: &WakePlan) -> serde_json::Value {
 /// `from_local=false`）与 dashboard 本地发言（[`post_discussion_locally`]，
 /// `from_local=true`）共用，/ 语义同源。
 ///
-/// `from_local` 同时是 审批回源闸（第 6 轮审计）：
+/// `from_local` 同时是审批回源闸（第 6 轮审计）：
 /// `/approve|/deny <短号>` → 远程审批 verdict 是**人**的裁决——曾对一切
 /// 来源开放，worker 经 board.comment.post 上行一条同形文本即可批复自己
 /// 的待审批卡（审批闸被执行方自答击穿）。回源只走 dashboard 本地发言
@@ -1363,7 +1363,7 @@ async fn deliver_wakeups(
 ///   [SILENT]，见 cluster_agent::build_discussion_prompt）——名册降级为
 ///   上下文（标注「已被直接唤醒，无需转达」），不再诱导转达式点名。
 ///
-/// 发送者身份渲染（LLM 投影的统一定义， 身份透传）：Actor.kind
+/// 发送者身份渲染（LLM 投影的统一定义，身份透传）：Actor.kind
 /// 全链路落库齐全（上行带 type / DB 存 type / 台账投影带 sender_type），此前
 /// 丢失在 wake 信封与 prompt 渲染——worker 的 LLM 只见裸 id，无从知晓说话的
 /// 是人还是节点（@all 后人类名不在节点名册，agent 想 @ 说话对象只能 @ 自己
@@ -2171,7 +2171,7 @@ async fn worker_sync_once(
         // reply_to 必须是 master 台账 message id（DiscussionEvent 契约）；
         // sync 台账投影里只有线程 seq，冒充 id 会与全局评论 id 空间相撞
         // ——worker 原样回传 post，parent_id 错挂到别的单子的评论上
-        // （run4： 讨论回帖 parent=2/3/4/5 全是
+        // （run4：讨论回帖 parent=2/3/4/5 全是
         // 时代的评论 id）。补拉是批量追赶形态，回复落根评论
         // （reply_to=None）即诚实且无碰撞。
         let event = DiscussionEvent {

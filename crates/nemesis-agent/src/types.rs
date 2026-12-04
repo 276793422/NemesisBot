@@ -299,7 +299,7 @@ impl AgentMode {
     }
 
     /// 从线上形态解析（大小写宽容）。未知值返回 None（调用方回灌错误，
-    /// 不静默落回默认——与 未知档位 Err 同一纪律）。
+    /// 不静默落回默认——与未知档位 Err 同一纪律）。
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "build" => Some(AgentMode::Build),

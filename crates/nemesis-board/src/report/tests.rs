@@ -69,7 +69,7 @@ fn missing_optional_risks_section_is_empty_string() {
 
 #[test]
 fn missing_experience_section_is_empty_string_backward_compatible() {
-    // 旧四段汇报（.5 之前的 worker 输出）照常解析，experience 空串。
+    // 旧四段汇报（五段化之前的 worker 输出）照常解析，experience 空串。
     let text = "\
 ## 结论
 完成。

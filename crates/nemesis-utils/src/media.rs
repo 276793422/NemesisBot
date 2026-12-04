@@ -132,12 +132,16 @@ pub async fn download_file(
     filename: &str,
     timeout: std::time::Duration,
 ) -> Result<String, String> {
+    // env::temp_dir() 读取收口在公开入口（内缝测试显式传目录，避免测试
+    // 进程内并行读 env 与任何 env 变更互相踩踏）。
+    let media_dir = std::env::temp_dir().join("nemesisbot_media");
     download_file_inner(
         url,
         filename,
         timeout,
         &HashMap::new(),
         MAX_MEDIA_DOWNLOAD_BYTES,
+        &media_dir,
     )
     .await
 }
@@ -154,6 +158,7 @@ async fn download_file_inner(
     timeout: Duration,
     extra_headers: &HashMap<String, String>,
     max_bytes: u64,
+    media_dir: &std::path::Path,
 ) -> Result<String, String> {
     let client = reqwest::Client::builder()
         .timeout(timeout)
@@ -179,8 +184,7 @@ async fn download_file_inner(
         .await
         .map_err(|e| format!("read body: {e}"))?;
 
-    let media_dir = std::env::temp_dir().join("nemesisbot_media");
-    std::fs::create_dir_all(&media_dir).map_err(|e| format!("mkdir: {}", e))?;
+    std::fs::create_dir_all(media_dir).map_err(|e| format!("mkdir: {}", e))?;
 
     let safe_name = sanitize_filename(filename);
     let id = crate::string_utils::random_short_id();
@@ -205,6 +209,21 @@ async fn download_file_inner(
 /// # Returns
 /// The local file path on success, or an empty string on error.
 pub async fn download_file_with_opts(url: &str, filename: &str, opts: DownloadOptions) -> String {
+    // env::temp_dir() 读取收口在公开入口（内缝测试显式传目录，避免测试
+    // 进程内并行读 env 与任何 env 变更互相踩踏——CI coverage 腿实录
+    // EEXIST：并行线程读到重定向 TMPDIR 时 media_dir 撞测试栽的假文件）。
+    let media_dir = std::env::temp_dir().join("nemesisbot_media");
+    download_file_with_opts_in(url, filename, opts, &media_dir).await
+}
+
+/// [`download_file_with_opts`] 的落盘目录显式版（测试缝：错误路径测试
+/// 传栽好障碍的目录，无需改进程级 TMP/TEMP/TMPDIR 环境变量）。
+pub async fn download_file_with_opts_in(
+    url: &str,
+    filename: &str,
+    opts: DownloadOptions,
+    media_dir: &std::path::Path,
+) -> String {
     let timeout = if opts.timeout.is_zero() {
         Duration::from_secs(60)
     } else {
@@ -222,6 +241,7 @@ pub async fn download_file_with_opts(url: &str, filename: &str, opts: DownloadOp
         timeout,
         &opts.extra_headers,
         MAX_MEDIA_DOWNLOAD_BYTES,
+        media_dir,
     )
     .await
     {

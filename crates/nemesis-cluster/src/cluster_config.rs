@@ -534,7 +534,7 @@ pub(crate) fn merge_peer_entry_extras(
 ///
 /// `rpc_port`：pair 探测到的对端真实 RPC 端口（>0 时显式落盘）。此前只写
 /// UDP `address`，装载端按 `udp+10000` 猜 RPC——非约定端口布局（如
-/// udp=19411/rpc=29412）会永久猜错，且 占位升级的地址比对同样含端口
+/// udp=19411/rpc=29412）会永久猜错，且占位升级的地址比对同样含端口
 /// 永不命中（真机实证：占位与真实 ID 双条目并存）。
 pub fn append_peer_to_file_with_name(
     path: &Path,

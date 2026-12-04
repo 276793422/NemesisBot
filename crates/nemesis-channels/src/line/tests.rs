@@ -2429,7 +2429,11 @@ async fn b019_start_stop_maintain_base_running_flag_and_guard_duplicate_start() 
         channel_access_token: "t".to_string(),
         channel_secret: "s".to_string(),
         webhook_host: "127.0.0.1".to_string(),
-        webhook_port: 39423,
+        // 硬编码端口落 Linux 临时端口池（32768-60999）：并行测试经
+        // find_free_port() 弃置回池的端口可被复用到 39423 → bind 撞车
+        // "Address already in use"（ET CI 实录，BUG-20261204-036）。
+        // 同文件 28 处调用皆用 find_free_port()，此处对齐范式。
+        webhook_port: find_free_port(),
         webhook_path: "/hook".to_string(),
         allow_from: Vec::new(),
     };

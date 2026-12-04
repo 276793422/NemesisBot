@@ -728,7 +728,7 @@ fn set_default_reorders_and_preserves_extras() {
     assert_eq!(list[1]["custom_note"], "keep-me");
 }
 
-/// 集群专业职能框架 守卫②：images-openai 条目不能被设为默认对话模型
+/// 集群专业职能框架守卫②：images-openai 条目不能被设为默认对话模型
 /// 写盘前 loud 拒绝，config 保持原状（不产生半状态）。
 #[test]
 fn set_default_rejects_image_protocol_entry() {
@@ -1074,7 +1074,7 @@ fn catalog_entries_without_key_are_skipped() {
 // key_source 来源徽标 —— list 必须带 key_source（kind + ref），
 // 四种来源各就位，且响应中不泄露明文 key。
 
-/// env:/yaml:/inline/空 四种 api_key 形态 → classify_key_source 映射正确，
+/// env:/yaml:/inline/空四种 api_key 形态 → classify_key_source 映射正确，
 /// ref 只携带引用名（VAR 名 / alias），绝不携带明文。
 #[test]
 fn list_key_source_covers_all_four_kinds() {
@@ -1770,4 +1770,49 @@ async fn add_persists_vision_and_rejects_invalid() {
             .iter()
             .all(|m| m["model_name"] != "badv")
     );
+}
+
+/// BUG-20261204-029：同名条目 raw extras 索引必须首条优先——typed 面
+/// （find_model_by_name）按数组序取首条，raw 面此前末条 insert 覆盖，
+/// 属性编辑器显示与 effort probe 判定会读到另一条目的键（手编 config
+/// 同名两条无闸，劈半读）。
+#[test]
+fn read_raw_model_entries_duplicate_name_takes_first() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(
+        dir.path(),
+        r#"{
+  "model_list": [
+    {
+      "model_name": "dup",
+      "model": "v/first",
+      "api_key": "k1",
+      "model_tier": "mini",
+      "real_name": "First"
+    },
+    {
+      "model_name": "dup",
+      "model": "v/second",
+      "api_key": "k2"
+    },
+    {
+      "model_name": "solo",
+      "model": "v/solo",
+      "api_key": "k3",
+      "custom_note": "keep"
+    }
+  ]
+}"#,
+    );
+    let map = read_raw_model_entries(&home_str(&dir)).expect("config readable");
+    let dup = map.get("dup").expect("dup indexed");
+    assert_eq!(
+        dup["model"], "v/first",
+        "同名条目 raw extras 必须取首条（与 find_model_by_name 数组序对齐）"
+    );
+    assert_eq!(dup["model_tier"], "mini");
+    assert_eq!(dup["real_name"], "First");
+    assert_eq!(dup["api_key"], "k1", "整条目投影取首条，字段不得混拼");
+    // 唯一名字条目不受影响。
+    assert_eq!(map.get("solo").unwrap()["custom_note"], "keep");
 }

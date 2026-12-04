@@ -1,6 +1,6 @@
 //! 会话回收站（2026-10-30）WSAPI handler 层测试：sessions.delete 默认
 //! 移入回收站+ `hard:true` 旧硬删除语义 / trash_list /
-//! trash_restore（含 冲突改名恢复）/ trash_purge / trash_purge_all
+//! trash_restore（含冲突改名恢复）/ trash_purge / trash_purge_all
 //! 四命令守卫与全链。
 //!
 //! home 单例经 session_bindings::tests 同款 HomeGuard 重定向到 tempdir

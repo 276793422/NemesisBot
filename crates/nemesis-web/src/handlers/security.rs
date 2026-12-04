@@ -9,7 +9,7 @@ use std::sync::Arc;
 /// 免打扰运行时态槽（Part 2，editor.rs 同款依赖方向：
 /// `ApprovalAutoApproveState` 本体在 nemesis-security，gateway 装配处
 /// `install_auto_approve` 注入，本 handler `approvals.status` 读 +
-/// `config.save` 热翻——统一定义 Arc；config.json 是持久真相源）。
+/// `config.save` 热翻——统一定义 Arc；config.security.json 是持久真相源）。
 static APPROVAL_AUTO: std::sync::RwLock<
     Option<Arc<nemesis_security::approval_auto::ApprovalAutoApproveState>>,
 > = std::sync::RwLock::new(None);
@@ -375,8 +375,8 @@ fn security_config_path(workspace: &str) -> PathBuf {
 /// config.security.json RMW 事务唯一入口——写串行锁在函数内取得，罩
 /// 「load → 闭包改 → 落盘」全程；闭包返回 Err 不落盘（abort 语义）。
 /// 纪律：闭包内不得再调任何 update_* / [`nemesis_config::config_write_lock`]
-/// （Mutex 非重入，嵌套即死锁）。（同类横扫七期补网，。）
-/// 起可见（2026-11-23 ABCD 批 A）：vault handler `credential_set` 复用
+/// （Mutex 非重入，嵌套即死锁）。（同类横扫七期补网。）
+/// 可见（2026-11-23 ABCD 批 A）：vault handler `credential_set` 复用
 /// 同一事务入口（单一真相源，不另开写路径）。
 pub(crate) fn update_security_config<T>(
     workspace: &str,

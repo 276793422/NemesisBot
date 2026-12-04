@@ -1,6 +1,9 @@
 //! Unit tests for nemesis-data crate.
 //!
 //! These tests verify edge cases and internal behavior.
+//!
+//! SQLite 行为测试随 usage-store feature 进出（off 态 stub 无库可测）。
+#![cfg(feature = "usage-store")]
 
 use nemesis_data::{DataStore, LogFilter, RequestLog};
 use std::fs;

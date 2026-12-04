@@ -450,7 +450,7 @@ mod wave_a {
             dead_provider_config().to_string(),
         )
         .unwrap();
-        // json 模式：走 事件通道分支（agent_event_tx Some + NDJSON 打印），
+        // json 模式：走事件通道分支（agent_event_tx Some + NDJSON 打印），
         // 同样不得 panic / 挂起。
         let res = run(
             &th.home,

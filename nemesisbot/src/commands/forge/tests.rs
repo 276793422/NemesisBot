@@ -982,7 +982,7 @@ mod r7_cmd_paths {
     }
 
     fn seed_experiences(forge_dir: &std::path::Path) {
-        // 起 cmd_reflect 读 canonical flat store（
+        // cmd_reflect 读 canonical flat store（
         // experiences/experiences.jsonl，与 Collector 持久化/网关反思循环
         // 同源）；旧聚合月度文件不再是 CLI 反思输入。
         let rows = [
@@ -1550,7 +1550,7 @@ mod wave_b {
     /// 当前月的 experiences/<yyyymm>/wb.jsonl 播种（时间取运行时刻，
     /// 不依赖固定日期，避免跨月漂移失效）。
     fn wb_seed_experience_rows(forge_dir: &std::path::Path, rows: &[serde_json::Value]) {
-        // 起 CLI 反思读 canonical flat store（experiences/experiences.jsonl）。
+        // CLI 反思读 canonical flat store（experiences/experiences.jsonl）。
         let dir = forge_dir.join("experiences");
         std::fs::create_dir_all(&dir).unwrap();
         let body: String = rows
@@ -1664,7 +1664,7 @@ mod wave_b {
             .unwrap_or_else(|e| e.into_inner());
         let g = WbEnvGuard::new();
         wb_write_config(&g.home, true);
-        // 起 cmd_reflect 只读 canonical flat store
+        // cmd_reflect 只读 canonical flat store
         //（experiences/experiences.jsonl，store.read_recent），月度聚合布局
         // 不再是输入——旧 read_aggregated 路径已退役。旧版此用例钉「月目录
         // 下 jsonl 名为目录 → read_aggregated Err 提示臂」；该路径删除后

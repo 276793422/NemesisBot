@@ -386,7 +386,7 @@ impl LifecycleService for ClusterServiceAdapter {
 // rpc_cache/results TTL sweep + disk reload
 // ---------------------------------------------------------------------------
 
-/// （集群韧性 goal； 提为自由函数以便链路测试）：
+/// （集群韧性 goal；提为自由函数以便链路测试）：
 /// rpc_cache/results 7 天 TTL 清扫 + 磁盘结果回载（A 崩溃前本地完成的任务
 /// 结果，轮询恢复时可直接命中）。返回 (清扫数, 回载数)。
 ///
@@ -608,7 +608,7 @@ async fn start_cluster_components(
 /// 任务）→ 恢复轮询对 board 在途单失明，worker 落盘的真实结果无人查询
 /// （7 天 TTL 蒸发）+ 派发超时 sweep 按「超时无回报」误标（实际可能已完成）。
 ///
-/// 重建后恢复轮询自然接管查询；查回结果经 恢复交付回调写回看板。
+/// 重建后恢复轮询自然接管查询；查回结果经恢复交付回调写回看板。
 ///
 /// 身份兜底（双身份教训）：新派发行 worker_id 已是 real id（写前
 /// canonical 归一）；存量行可能是 peer 名——`canonical_peer_id` 先按 id 查

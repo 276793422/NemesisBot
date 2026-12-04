@@ -112,7 +112,7 @@ fn guard(out_detail: *mut *mut c_char, f: impl FnOnce() -> (c_int, Option<String
 }
 
 // ---------------------------------------------------------------------------
-// 11 个 shim（增补 llm-complete； 自持写通道批增补
+// 11 个 shim（增补 llm-complete；自持写通道批增补
 // secret-set / config-set）
 // ---------------------------------------------------------------------------
 
@@ -523,7 +523,7 @@ unsafe extern "C" fn cb_tool_invoke(
 /// 花销能力只授循环治理路径与显式开关的面板通道，见
 /// host_impl::LlmInvoker 契约）。壳侧 llm-complete 恒注册（不按 world
 /// 区分）是 link 兼容（无辜组件不因 import 缺席实例化失败），授权在
-/// 调用时闸。 补齐：此前只拦 observe 帧，tool 帧经
+/// 调用时闸。补齐：此前只拦 observe 帧，tool 帧经
 /// build_frame 无差别注入的 llm 面即可调用——绕过 egress
 /// deny-by-default 形成未声明出站通道（manifest 零权限插件可把任意
 /// 内容经 prompt 送外部模型端点）。max_tokens=0 视为未给预算诚实拒绝

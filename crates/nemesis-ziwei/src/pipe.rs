@@ -1,4 +1,4 @@
-//! pipe —— bot 侧具名管道 SERVER + 帧协议客户端（.2/.5）。
+//! pipe —— bot 侧具名管道 SERVER + 帧协议客户端。
 //!
 //! 职责反转（决议：bot 是 server，payload 是 client）——bot 无法预知目标内
 //! LoadLibrary 时机，server 侧被动等连接 + 首帧握手最稳。

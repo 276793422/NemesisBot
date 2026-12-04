@@ -140,3 +140,9 @@ test-tools/product-validation/evaluators/
 
 # 遥测信封私钥（默认钥/轮换钥）绝不入仓——公钥在构建脚本内建，私钥仓库外保管
 envelope_keys*.json
+
+# e2e/playwright 产物与 msys 崩溃转储散落仓库根（错误 cwd 跑 playwright /
+# grep.exe 崩溃，2026-12-04 实例）：web/ 内的产物由 web/.gitignore 盖住，
+# 这里只防根目录散落。
+/test-results/
+*.stackdump

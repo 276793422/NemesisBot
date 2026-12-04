@@ -1041,7 +1041,7 @@ async fn test_cleanup_old_sweeps_tmp_orphans_with_fixed_grace() {
     );
 }
 
-/// 孤儿不进快照清单/恢复路径（扩展名过滤防误判， 语义保持）：
+/// 孤儿不进快照清单/恢复路径（扩展名过滤防误判，语义保持）：
 /// cleanup_old 清完孤儿后，list_pending / recover_from_disk 仍只认.json。
 #[tokio::test]
 async fn test_tmp_orphans_never_count_as_snapshots() {

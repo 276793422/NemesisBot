@@ -65,7 +65,7 @@ pub(crate) fn fire_board_autopilot(
 ///      → 离线失败。peer 缺失不判——未发现的 worker 可能只是还没上线，
 ///      保守等超时。
 /// `fail_dispatch_checked` 是竞态闸（state IN dispatched/running + generation
-/// 等值， 双闸代际扩展）：赢者补 ⛔ 系统评论 + dispatch_failed
+/// 等值，双闸代际扩展）：赢者补 ⛔ 系统评论 + dispatch_failed
 /// 站内通知；输者（worker 恰好回报/代际已变）不动，下一轮自然不再列出。
 ///
 /// （机制加固）：assisted 模式下清扫失败的 issue **回流验
@@ -285,7 +285,7 @@ pub(crate) fn sweep_dispatch_timeouts(
                 }
             }
         }
-        // 竞态闸（双闸之一， 代际扩展）：赢者才能收尾/自治。落定三件套
+        // 竞态闸（双闸之一，代际扩展）：赢者才能收尾/自治。落定三件套
         //（账本收账 + ⛔ 评论 + dispatch_failed 通知）收编进漏斗
         // settle_dispatch_failure_checked 单一出口（B1.5 臂③）。
         let Some(rec) =

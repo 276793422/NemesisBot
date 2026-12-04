@@ -23,7 +23,7 @@ use crate::types::{McpTool, Resource, ServerConfig, ServerInfo};
 ///
 /// Reads/writes `config.mcp.json`, discovers tools from MCP servers,
 /// and supports automatic hot-reload via file content comparison
-/// （内容比对不赌钟， 同族收编：mtime 等值判定在 Windows
+/// （内容比对不赌钟，同族收编：mtime 等值判定在 Windows
 /// 毫秒级粒度下漏检同刻改写，Dashboard `save_mcp_config` 直写落盘与热更
 /// 检查撞同刻 → 配置静默永久陈旧）。
 ///
@@ -379,7 +379,7 @@ fn one_shot_budget(timeout_secs: u64) -> std::time::Duration {
 /// CLI `mcp discover`）传 timeout>30 想放宽预算时被内层静默截断（外层
 /// 形同虚设，报错形态是内层 `-3 request timed out` 而非外层
 /// `timed out after Ns`；红证：31s 慢 server + --timeout 35 → 32s 失败
-/// 于内层）。 只修了 `from_server_config` 注册路径，
+/// 于内层）。只修了 `from_server_config` 注册路径，
 /// one-shot 探测路径同族漏配（当时「裸 new() 无外层配对」的归类对本
 /// 函数不成立——它有 `tokio::time::timeout` 外层包裹）。
 fn one_shot_request_timeout_ms(timeout_secs: u64) -> u64 {

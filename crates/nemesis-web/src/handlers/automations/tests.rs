@@ -202,8 +202,13 @@ fn make_ctx(dir: &tempfile::TempDir) -> RequestContext {
     }
 }
 
+// 串行锁跨 await 持有是刻意的：缓存断言与异步 handler 调用全程交错，
+// 锁必须罩住整个测试体；同 runtime 无其他任务抢此锁（并发测试是独立
+// OS 线程），无死锁面。
+#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn dispatch_set_list_remove_roundtrip() {
+    let _serial = TRIGGER_CACHE_TEST_LOCK.lock();
     let dir = tempfile::tempdir().unwrap();
     let ctx = make_ctx(&dir);
     let h = AutomationsHandler;
@@ -339,4 +344,92 @@ fn load_triggers_tolerates_utf8_bom_file() {
     // 对照：BOM + 真损坏 → 仍报错（剥 BOM 不吞解析错误）。
     std::fs::write(&path, "\u{feff}{ not json").unwrap();
     assert!(load_triggers_from_file(&path).is_err());
+}
+
+// BUG-20261203-027 回归锁：注册表 RMW 写串行——共享 RMW 文件 + WSAPI 每帧
+// 独立 spawn，无锁并发 set/remove 各持旧快照互写覆盖丢条目（家族教义
+// BUG-20261103-333：取锁点在第一次读共享盘上状态之前）。缓存断言刻意不铺：
+// TRIGGER_CACHE 是进程级静态槽，并行测试互相刷新会假红（文件断言已钉住
+// 丢更新行为；「刷缓存必须留在锁内」的次序不变量由实现结构保证）。
+
+#[test]
+fn concurrent_upserts_all_survive() {
+    let _serial = TRIGGER_CACHE_TEST_LOCK.lock();
+    let dir = tempfile::tempdir().unwrap();
+    let path = registry_path(dir.path());
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let p = path.clone();
+                s.spawn(move || {
+                    for r in 0..25 {
+                        let id = format!("at-c{i}-{r}");
+                        upsert_trigger(&p, &id, "exec".into(), format!("wf-{i}"), 0, true)
+                            .expect("upsert ok");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let all = load_triggers_from_file(&path).unwrap();
+        assert_eq!(
+            all.len(),
+            200,
+            "8×25 并发 upsert 全部存活（丢更新形态会互相冲掉，实际 {}）",
+            all.len()
+        );
+    });
+}
+
+#[test]
+fn concurrent_upsert_and_remove_no_loss() {
+    let _serial = TRIGGER_CACHE_TEST_LOCK.lock();
+    let dir = tempfile::tempdir().unwrap();
+    let path = registry_path(dir.path());
+    // 种 2 条将被并发删除的种子；并发臂新建 4 个全新 id（无 upsert 复用
+    // 歧义：无锁时 remove 写回旧快照会抹掉并发新建，upsert 写回旧快照
+    // 会抹掉删除）。
+    for seeded in ["at-r1", "at-r2"] {
+        upsert_trigger(&path, seeded, "exec".into(), "wf".into(), 0, true).unwrap();
+    }
+    std::thread::scope(|s| {
+        for seeded in ["at-r1", "at-r2"] {
+            let p = path.clone();
+            let id = seeded.to_string();
+            s.spawn(move || remove_trigger(&p, &id).expect("remove ok"));
+        }
+        for i in 0..4 {
+            let p = path.clone();
+            s.spawn(move || {
+                upsert_trigger(
+                    &p,
+                    &format!("at-n{i}"),
+                    "web_*".into(),
+                    "wf".into(),
+                    0,
+                    true,
+                )
+                .expect("upsert ok");
+            });
+        }
+    });
+    let all = load_triggers_from_file(&path).unwrap();
+    assert_eq!(
+        all.len(),
+        4,
+        "并发 remove ∥ upsert 后 4 条新建全在（实际 {}）",
+        all.len()
+    );
+    assert!(
+        all.iter().all(|t| !t.id.starts_with("at-r")),
+        "两条种子必须被并发删除干净"
+    );
+    for i in 0..4 {
+        assert!(
+            all.iter().any(|t| t.id == format!("at-n{i}")),
+            "at-n{i} 存活"
+        );
+    }
 }

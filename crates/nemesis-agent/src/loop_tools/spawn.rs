@@ -426,7 +426,7 @@ impl Tool for SpawnTool {
             .store(depth, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// spawn 加入 并行池——并发安全由构造保证：池 4 许可 +
+    /// spawn 加入并行池——并发安全由构造保证：池 4 许可 +
     /// 信号量双层限流、深度经 at_depth 注入（上面覆写消费）、每笔分发
     /// 仍过完整瀑布、兄弟子代理实例/会话全隔离。spawn 有副作用（真的
     /// 起子代理）故 `is_read_only` 保持默认 false。

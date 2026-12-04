@@ -100,7 +100,7 @@ fn partial_availability_counts_as_available() {
 // 平台路径不受影响（验收：非 Linux 路径行为不变）
 // ---------------------------------------------------------------------------
 
-/// Windows：恒 None（Sandboxie 承担， 设计契约）——入参两态都 None。
+/// Windows：恒 None（Sandboxie 承担，设计契约）——入参两态都 None。
 #[cfg(target_os = "windows")]
 #[test]
 fn detect_backend_none_on_windows_both_network_modes() {
@@ -110,7 +110,7 @@ fn detect_backend_none_on_windows_both_network_modes() {
 
 /// macOS：Seatbelt 恒被选中（可用时）——其 profile 本身按 allow_network 生成
 /// `(deny network*)`，禁网是真强制、无需换挡。可用性随机器变，只断言
-/// 「选择不因 allow_network 翻转」这一 不变量。
+/// 「选择不因 allow_network 翻转」这一不变量。
 #[cfg(target_os = "macos")]
 #[test]
 fn detect_backend_seatbelt_unaffected_by_network_mode() {

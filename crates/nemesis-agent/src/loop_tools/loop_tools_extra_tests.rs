@@ -1431,7 +1431,7 @@ async fn test_spi_tool_unknown_action_on_linux() {
 async fn test_i2c_tool_write_without_confirm() {
     let t = I2CTool::default();
     let ctx = RequestContext::new("web", "c1", "u1", "s1");
-    // 地址用白名单内的 0x38（同上：5=0x05 属保留段， 后会被策略先拒）
+    // 地址用白名单内的 0x38（同上：5=0x05 属保留段，后会被策略先拒）
     let r = t
         .execute(r#"{"action": "write", "address": 56}"#, &ctx)
         .await;

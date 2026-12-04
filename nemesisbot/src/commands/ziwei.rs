@@ -60,7 +60,7 @@ pub enum ZiweiCommand {
         /// 工具入参（JSON 对象，可选）
         args: Option<String>,
     },
-    /// 手动触发附加验证链（.1：hash→version→锚投票→状态机）
+    /// 手动触发附加验证链（hash→version→锚投票→状态机）
     Verify {
         /// profile id
         id: String,
@@ -68,7 +68,7 @@ pub enum ZiweiCommand {
         #[arg(long)]
         exe: Option<String>,
     },
-    /// 对 stale profile 发起找回（.3：逐锚重扫 + 找回报告）
+    /// 对 stale profile 发起找回（逐锚重扫 + 找回报告）
     Refresh {
         /// profile id
         id: String,
@@ -76,7 +76,7 @@ pub enum ZiweiCommand {
         #[arg(long)]
         exe: Option<String>,
     },
-    /// 找回确认（.3 后半：用户逐条确认后入库；全接受 = 恢复 active）
+    /// 找回确认（后半：用户逐条确认后入库；全接受 = 恢复 active）
     RefreshConfirm {
         /// profile id
         id: String,
@@ -430,7 +430,7 @@ pub async fn run(action: ZiweiCommand, local: bool) -> Result<()> {
         }
         ZiweiCommand::Invoke { id, tool, args: _ } => {
             // 一次性 poll 快照（gateway internal 直连——会话在常驻进程里）。
-            // call_fn/hook_capture 由服务端诚实报（随 实装）。
+            // call_fn/hook_capture 由服务端诚实报（随实装）。
             let resp = gateway_internal(
                 &home,
                 serde_json::json!({ "cmd": "ziwei_invoke", "profile_id": id, "tool": tool }),

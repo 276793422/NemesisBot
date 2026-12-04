@@ -313,7 +313,7 @@ async fn f2_run_and_observe(
     (seen_content, user_row)
 }
 
-/// Steer 模式空闲：`! 前缀` 剥除后才进模型与 早落盘（与 busy 态同形
+/// Steer 模式空闲：`! 前缀` 剥除后才进模型与早落盘（与 busy 态同形
 /// ——标记是路由信号不是内容，模型/历史/上下文三面一致）。
 #[tokio::test]
 async fn f2_steer_mode_idle_admission_strips_marker() {

@@ -383,7 +383,7 @@ async fn agt_replay_auto_match_finds_tree_session_llm_round() {
     // 记录面 = LlmMessage 完整序列化形态（g2 make_request_dir 同款：
     // serde_json::to_value 含 null 字段——store 重建面同为 to_value，
     // 两侧字节一致才判 byte_exact；plain {role, content} 会在
-    // tool_calls 上 Some(Null) vs 缺字段 失配）。
+    // tool_calls 上 Some(Null) vs 缺字段失配）。
     let envelope = serde_json::json!({
         "timestamp": "2026-08-28T07:00:00+08:00",
         "round": 1,
@@ -422,6 +422,103 @@ async fn agt_replay_auto_match_finds_tree_session_llm_round() {
     // 不再 no_recording：自动匹配从会话 llm/ 命中（byte_exact 主链路）
     assert_eq!(out["verdict"], "byte_exact", "{out}");
     assert_eq!(out["request_id"], "2026-08-28_07-00-00_l1", "{out}");
+}
+
+// BUG-20261204-031 回归锁：存量绑定会话（meta 只有 home_agent_id、无
+// home_type，拍板 4 扁平保留）v3 后报文写侧落扁平位 `agents/{id}/home/llm/`
+// （resolve_llm_log_dir 单一真相源），自动匹配臂① 必须同源解析命中——
+// 此前 web 本地复抄解析器要求 id+home_type 双全，存量绑定 → None →
+// 三臂全空 → no_recording 误报（报文明明就在会话 llm/ 扁平臂）。
+#[tokio::test]
+async fn agt_replay_auto_match_finds_flat_legacy_session_llm_round() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = agt_ctx(&dir);
+    let ws = dir.path();
+    let h = LogsHandler;
+
+    agt_seed_store(ws);
+    agt_write_ledger(ws, &[agt_projection_record(1, RAW_KEY)]);
+
+    // 存量绑定 home：meta 锚只有 home_agent_id + 扁平位
+    // agents/{id}/home/llm/{ts}_{rand}/ 报文（round 1 正确 envelope）
+    let home_id = "b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6";
+    let sdir = session_log_dir(ws.to_str().unwrap());
+    std::fs::create_dir_all(&sdir).unwrap();
+    std::fs::write(
+        sdir.join(format!("{STEM}.meta.json")),
+        serde_json::json!({
+            "key": RAW_KEY,
+            "home_agent_id": home_id,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let llm_round = ws
+        .join("agents")
+        .join(home_id)
+        .join("home")
+        .join("llm")
+        .join("2026-08-28_07-00-00_f1");
+    std::fs::create_dir_all(&llm_round).unwrap();
+    let envelope = serde_json::json!({
+        "timestamp": "2026-08-28T07:00:00+08:00",
+        "round": 1,
+        "body": {
+            "model": "test-model",
+            "messages": agt_msgs()
+                .iter()
+                .map(|m| serde_json::to_value(m).unwrap())
+                .collect::<Vec<_>>(),
+            "tools": [],
+            "messages_count": agt_msgs().len(),
+            "tools_count": 0,
+        },
+    });
+    std::fs::write(
+        llm_round.join("01.AI.Request.raw.json"),
+        envelope.to_string(),
+    )
+    .unwrap();
+
+    // 臂② request_logs 一级与臂③ _no_session 二级各留不匹配 decoy——
+    // 证明命中只能来自臂① 的扁平位解析
+    let decoy_msgs = &agt_msgs()[..1];
+    agt_request_dir(ws, "2026-08-28_07-00-01_d9", 1, decoy_msgs);
+    let ns_dir = request_log_dir(ws.to_str().unwrap())
+        .join("_no_session")
+        .join("2026-08-28_07-00-02_n1");
+    std::fs::create_dir_all(&ns_dir).unwrap();
+    let ns_envelope = serde_json::json!({
+        "timestamp": "2026-08-28T07:00:00+08:00",
+        "round": 1,
+        "body": {
+            "model": "test-model",
+            "messages": decoy_msgs
+                .iter()
+                .map(|m| serde_json::to_value(m).unwrap())
+                .collect::<Vec<_>>(),
+        },
+    });
+    std::fs::write(
+        ns_dir.join("01.AI.Request.raw.json"),
+        ns_envelope.to_string(),
+    )
+    .unwrap();
+
+    let out = h
+        .replay_verify(
+            replay_store_from_ctx(&ctx).unwrap(),
+            ws.to_str().unwrap(),
+            STEM,
+            1,
+            None,
+            Some("trace-1"),
+        )
+        .unwrap()
+        .unwrap();
+    // 存量绑定会话从扁平位 llm/ 命中（byte_exact 主链路），不再 no_recording
+    assert_eq!(out["verdict"], "byte_exact", "{out}");
+    assert_eq!(out["request_id"], "2026-08-28_07-00-00_f1", "{out}");
 }
 
 #[cfg(feature = "memory")]

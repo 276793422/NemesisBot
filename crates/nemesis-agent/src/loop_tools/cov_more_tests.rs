@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::context::RequestContext;
+use nemesis_path::paths::canonicalize_for_compare;
 
 fn cov_ctx() -> RequestContext {
     RequestContext::new("web", "chat-cov", "user-cov", "agent:cov/session")
@@ -96,7 +97,13 @@ fn resolve_tool_path_with_and_without_boundary() {
         FenceOpFamily::WriteDelete,
     )
     .unwrap();
-    assert_eq!(inside, dir.path().join("sub/new.txt"));
+    // BUG-20261204-038：restrict 返回 resolved 形态（真实拼写）。
+    assert_eq!(
+        inside,
+        canonicalize_for_compare(dir.path())
+            .join("sub")
+            .join("new.txt")
+    );
 
     let err = resolve_tool_path(
         if cfg!(windows) {

@@ -404,7 +404,7 @@ impl AgentLoop {
     ///   → 空 section（诚实降级，不炸构建）；profile 解析失败 → 空 +
     ///   warn（损坏画像不注入，等用户修复或 sweep 重建）。
     /// - 内容纯状态派生（文件内容渲染）：两次变更之间字节稳定 → prompt
-    ///   cache 前缀不受损；随 InjectionRecord 台账回放一致（同 机制）。
+    ///   cache 前缀不受损；随 InjectionRecord 台账回放一致（同机制）。
     pub(crate) fn user_profile_section_now(&self) -> String {
         // Forge 化重构（2026-11-24）：画像存储/渲染迁
         // `nemesis-forge::userprofile::store`（与挖掘器/反思/遥测同族），
@@ -915,7 +915,7 @@ impl AgentLoop {
             // 对话生成：workflow_edit 会话上下文。命名会话渲染
             // 当前定义 YAML（引擎未装配/未找到时诚实注明）；_new 会话渲染
             // 能力表引导块。空目标 = 无 section（字节稳定）。内容随既有
-            // InjectionRecord 台账落账 → 回放免费一致（同 机制）。
+            // InjectionRecord 台账落账 → 回放免费一致（同机制）。
             let wf_edit_target = self
                 .pending_workflow_edit
                 .lock()
@@ -998,9 +998,9 @@ impl AgentLoop {
             // 语音 realtime：语音对话模式提示词。热态经
             // voice_prompt Arc<AtomicBool>（gateway `set_voice_prompt` 注入，
             // `chat_config_set` 改内存热态即被下轮读到）；true 且 tier≠mini
-            // （计划 §七-5：mini 档跳过 只走 兜底）才渲染 section。
+            // （计划 §七-5：mini 档跳过只走兜底）才渲染 section。
             // 关 = 无 section = prompt 字节不变 cache 不动；内容纯状态派生
-            // → 字节稳定；随 InjectionRecord 台账回放一致（同 机制）。
+            // → 字节稳定；随 InjectionRecord 台账回放一致（同机制）。
             let voice_prompt_on = self
                 .voice_prompt
                 .read()
@@ -1015,7 +1015,7 @@ impl AgentLoop {
             // sweep 学习 / veto / disable 即时生效（原挂 ContextBuilder build
             // 时冻结，仅 classic 路径覆盖；迁入 snapshot 后 classic/pro 与所有
             // loop 统一）。内容纯状态派生 → 字节稳定；随 InjectionRecord 台账
-            // 回放一致（同 机制）；空 = 无 section。
+            // 回放一致（同机制）；空 = 无 section。
             let profile_section = self.user_profile_section_now();
             if !profile_section.is_empty() {
                 sections.push(profile_section);
@@ -1164,7 +1164,7 @@ pub(crate) fn textwise_similar(a: &str, b: &str) -> f64 {
 /// main loop's.
 ///
 /// （多模态）：摘要请求**不发图片字节**（摘要模型可能是不支持视觉的廉价
-/// 档，且图片字节会破坏 前缀复用的字节等价前提）——历史 turn 的
+/// 档，且图片字节会破坏前缀复用的字节等价前提）——历史 turn 的
 /// `image_refs` 在此不水合，`images` 恒空。失效图片的占位文本也只出现在
 /// 主循环请求（`turn_to_request_message`）里，摘要请求保持纯文本。
 pub(crate) fn conversation_turn_to_llm_message(
@@ -1218,7 +1218,7 @@ pub(crate) fn turn_to_request_message_in(
 /// build 与 replay 重建共用）。带引用的 turn 一律清空 `image_refs` 并把占位
 /// 文本行追加进 content：
 /// - 最新 user 轮（本轮要发的图）→ `[图片未发送: 当前模型 vision=no（不支持
-///   图像输入），图片已忽略]`（拒绝注明，文本照常处理，与 失败路径同构）；
+///   图像输入），图片已忽略]`（拒绝注明，文本照常处理，与失败路径同构）；
 /// - 其余（历史）轮 → `[图片已省略: 当前模型仅支持文本]`（模型中途切换不
 ///   砖会话）。
 ///

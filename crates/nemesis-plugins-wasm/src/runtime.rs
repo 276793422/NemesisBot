@@ -364,7 +364,7 @@ impl PluginRuntime {
     ///
     /// 帧纪律：非观察者帧（guest 动作要经 invoker 走 tool-invoke 全闸）；
     /// llm 只在 build_frame 双闸授予时在场（manifest `x-llm` × 宿主总闸
-    /// `panel_llm_enabled`， 决策 C——授予裁决在供给面单一收口，
+    /// `panel_llm_enabled`，决策 C——授予裁决在供给面单一收口，
     /// 这里不二次改写；未授予 = None 恒 unavailable）；session key 从入参
     /// 投影抽取（审计 user 字段，策略点同源）。
     pub(crate) async fn call_ui(

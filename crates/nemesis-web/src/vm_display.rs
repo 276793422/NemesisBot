@@ -53,7 +53,7 @@ const MAX_DISPLAY_SESSIONS: usize = 4;
 
 /// 单帧字节上限：上行（浏览器→插件）1 MiB——RFB client→server 消息只有
 /// 键鼠/剪贴板/像素格式，剪贴板贴大文本是最坏情形；下行 16 MiB——RFB
-/// 首帧全屏更新理论可到 宽×高×4 字节（1920x1080 ≈ 8.3 MB），上限兜住
+/// 首帧全屏更新理论可到宽×高×4 字节（1920x1080 ≈ 8.3 MB），上限兜住
 /// 失常/恶意插件，正常增量 tile 远小于此。
 const MAX_UPSTREAM_FRAME: usize = 1024 * 1024;
 const MAX_DOWNSTREAM_FRAME: usize = 16 * 1024 * 1024;
@@ -265,6 +265,13 @@ pub(crate) async fn handle_vm_display_upgrade(
         }
     };
     let agent = query.agent.unwrap_or_default();
+    // 协议级消息/帧上限（BUG-20261203-039，主 /ws 同款硬化同步到本面）：
+    // 认证态机对入站帧是全量缓冲读——axum 默认 64MB 单消息 = 未认证连接
+    // 的廉价 DoS 放大器。客户端上行只有 control/输入帧（桥层上游闸 1MB，
+    // MAX_UPSTREAM_FRAME），4MB 远超合法帧。
+    let ws = ws
+        .max_message_size(nemesis_utils::ws_first_auth::WS_MAX_MESSAGE_SIZE)
+        .max_frame_size(nemesis_utils::ws_first_auth::WS_MAX_FRAME_SIZE);
     ws.on_upgrade(move |socket| async move {
         // 会话体自 spawn（不交 axum 内联驱动升级 future）：句柄交 manager
         // track 带外持有——estop kill_all 直接 abort，不等会话循环从

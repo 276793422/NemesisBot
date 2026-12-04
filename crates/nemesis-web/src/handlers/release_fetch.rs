@@ -323,7 +323,7 @@ pub(crate) struct ReleaseAsset {
     pub name: String,
     pub url: String,
     /// GitHub API 申报字节数（bytes；异常载荷缺省 None）——下载进度条的
-    /// total 优先源（早于 Content-Length， 预签 URL 也稳定给数）。
+    /// total 优先源（早于 Content-Length，预签 URL 也稳定给数）。
     pub size: Option<u64>,
 }
 
@@ -481,7 +481,7 @@ pub(crate) async fn fetch_release_for_asset(
 
 /// 官方 Release 指定附件下载：同源解析 → SSRF 闸逐跳下载。找不到附件 =
 /// 诚实报错（CI 尚未产出）。消费方=skins / plugins-wasm devkit（selfupdate
-/// apply 的 单候选链已改为复用早闸解析的列表直连 `fetch_bytes`，不再经
+/// apply 的单候选链已改为复用早闸解析的列表直连 `fetch_bytes`，不再经
 /// 此函数）——裸构建无人调用，条件放行 dead_code。
 #[cfg_attr(
     not(any(feature = "skins", feature = "plugins-wasm")),

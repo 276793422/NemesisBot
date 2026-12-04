@@ -31,7 +31,7 @@ pub const ALTERNATING_LOOP_THRESHOLD: u32 = 3;
 ///
 /// 计次分级阶梯：3–5 通用 nudge → 6–11 换方法 → 12–17 换路径/
 /// 分解 → 18–23 绕过+记录缺口 → ≥24 终级（无超时严重卡问用户；asker
-/// 缺席 = fail-closed 停轮）。旧值 6 是 审批化时代的硬停点；阶梯化后
+/// 缺席 = fail-closed 停轮）。旧值 6 是审批化时代的硬停点；阶梯化后
 /// 终级前先走完四级 nudge 干预，24 给模型完整的四级自纠机会。
 pub const ALTERNATING_LOOP_HARD_STOP: u32 = 24;
 

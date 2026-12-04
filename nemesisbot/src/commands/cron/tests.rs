@@ -235,7 +235,7 @@ fn enable_write_failure_denied_by_readonly_store_surfaces_error() {
             r.is_err(),
             "readonly store → 收尾写入被拒 → Err（此前被吞成 not found）"
         );
-        // 服务层 回滚：盘上 enabled 保持 false（禁用态未被顶掉）。
+        // 服务层回滚：盘上 enabled 保持 false（禁用态未被顶掉）。
         assert!(!read_store(&home).jobs[0].enabled);
     });
 }

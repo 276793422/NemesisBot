@@ -1,6 +1,6 @@
 //! （devtool-upgrade）：WS PTY 内嵌终端（dashboard 终端 tab）。
 //!
-//! **人工通道，与 后台注册表是两回事**：（background_registry）是
+//! **人工通道，与后台注册表是两回事**：（background_registry）是
 //! agent 通道——agent 发起 `background_start`/`output`/`kill`，注册表管
 //! 生命周期；本模块是**人工通道**——dashboard 用户在浏览器里开交互终端
 //! （xterm.js ↔ ConPTY/Unix PTY），不经 agent loop、不进工具注册表、
@@ -167,7 +167,7 @@ fn read_terminal_config() -> Option<nemesis_config::TerminalConfig> {
 /// OnceLock first-wins 首装不可拆卸，装上后同 binary 里 models.rs
 /// `load_config` 的全局优先分支（`load_live()` 短路、忽略 home）会把依赖
 /// home 隔离的既有测试（handlers::tests 的 stress_* 家族）整体劫持到测试
-/// 夹具上（stress_100_* 三连红的根因， 根修）。
+/// 夹具上（stress_100_* 三连红的根因，根修）。
 #[cfg(test)]
 static TEST_TERMINAL_CFG: OnceLock<Option<nemesis_config::TerminalConfig>> = OnceLock::new();
 
@@ -219,6 +219,12 @@ pub(crate) async fn handle_pty_upgrade(
     if state.estop.as_ref().is_some_and(|e| e.is_engaged()) {
         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "estop engaged").into_response();
     }
+    // 协议级消息/帧上限（BUG-20261203-039，主 /ws 同款硬化同步到本面）：
+    // 认证态机对入站帧是全量缓冲读——axum 默认 64MB 单消息 = 未认证连接
+    // 的廉价 DoS 放大器。PTY 输入是按键/粘贴与 control JSON，4MB 远超合法帧。
+    let ws = ws
+        .max_message_size(nemesis_utils::ws_first_auth::WS_MAX_MESSAGE_SIZE)
+        .max_frame_size(nemesis_utils::ws_first_auth::WS_MAX_FRAME_SIZE);
     ws.on_upgrade(move |socket| handle_pty_socket(socket, state, mgr.clone(), cfg))
 }
 

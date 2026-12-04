@@ -145,24 +145,7 @@ fn cmd_path(
     }
     println!("  OK onboard default completed");
 
-    // 4. Patch config.json — enable cluster, set ports
-    let config_path = target.join(".nemesisbot").join("config.json");
-    if config_path.exists() {
-        let raw = fs::read_to_string(&config_path)?;
-        let mut config: serde_json::Value = serde_json::from_str(&raw)?;
-        if let Some(cluster) = config.get_mut("cluster") {
-            cluster["enabled"] = serde_json::json!(true);
-            cluster["port"] = serde_json::json!(port);
-            cluster["rpc_port"] = serde_json::json!(rpc_port);
-        }
-        fs::write(&config_path, serde_json::to_string_pretty(&config)?)?;
-        println!(
-            "  OK config.json cluster enabled (port={}, rpc_port={})",
-            port, rpc_port
-        );
-    }
-
-    // 5. Generate random cluster parameters
+    // 4. Generate random cluster parameters
     let mut rng = rand::thread_rng();
     let role = role
         .map(String::from)
@@ -177,7 +160,10 @@ fn cmd_path(
     let tags = pick_random(TAG_POOL, 1..=3, &mut rng);
     let caps = pick_random(CAP_POOL, 2..=4, &mut rng);
 
-    // 6. Run cluster init
+    // 5. Run cluster init
+    // BUG-20261203-046：init 必须先于端口 patch——init 用模板整写
+    // config.cluster.json（enabled=false + 默认端口 + token），任何先行的
+    // patch 都会被这次整写覆盖。
     let args = vec![
         "cluster".to_string(),
         "init".to_string(),
@@ -204,7 +190,52 @@ fn cmd_path(
     }
     println!("  OK cluster init completed");
 
-    // 7. Summary
+    // 6. Patch config.cluster.json —— 集群系统参数真相源
+    // BUG-20261203-046：旧版把 port/rpc_port 写进 config.json 的 cluster 键
+    // ——config.json 只有 cluster.enabled 被消费（装配闸主旗标，typed
+    // ClusterFlagConfig 仅 enabled 字段），端口键零消费点，--port/--rpc-port
+    // 静默失效（节点实际落模板端口 11949/21949）。端口真相源 =
+    // <workspace>/config/config.cluster.json（gateway 装配经 load_app_config）。
+    let cluster_cfg_path = target
+        .join(".nemesisbot")
+        .join("workspace")
+        .join("config")
+        .join("config.cluster.json");
+    if cluster_cfg_path.exists() {
+        let raw = fs::read_to_string(&cluster_cfg_path)?;
+        let mut cfg: serde_json::Value = serde_json::from_str(&raw)?;
+        cfg["port"] = serde_json::json!(port);
+        cfg["rpc_port"] = serde_json::json!(rpc_port);
+        fs::write(&cluster_cfg_path, serde_json::to_string_pretty(&cfg)?)?;
+        println!(
+            "  OK config.cluster.json ports set (port={}, rpc_port={})",
+            port, rpc_port
+        );
+    } else {
+        bail!(
+            "cluster init did not produce {}",
+            cluster_cfg_path.display()
+        );
+    }
+
+    // 7. cluster enable —— 规范启用路径
+    // BUG-20261203-046：gateway 集群装配闸 = config.json cluster.enabled（主
+    // 旗标）&& config.cluster.json enabled（子系统旗标），二者缺一集群不启。
+    // init 只写子系统文件且 enabled=false，旧版工具从不启用 → 节点集群完全
+    // 不启动（工具核心用途失效）。enable 幂等补写双旗标；token 已由 init
+    // 生成则不覆盖。
+    let status = Command::new(&exe)
+        .args(["cluster", "enable", "--local"])
+        .current_dir(&target)
+        .env("NEMESISBOT_NO_COLOR", "1")
+        .status()
+        .context("Failed to run nemesisbot cluster enable")?;
+    if !status.success() {
+        bail!("nemesisbot cluster enable failed with status: {}", status);
+    }
+    println!("  OK cluster enable completed");
+
+    // 8. Summary
     println!();
     println!("  Node:     {}", name);
     println!("  Role:     {}", role);

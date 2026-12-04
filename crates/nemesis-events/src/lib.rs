@@ -1,4 +1,4 @@
-//! NemesisBot Events Module —— 事件驱动唤醒（质变计划 项1 P1 + 事件源扩展）。
+//! NemesisBot Events Module —— 事件驱动唤醒（质变计划项1 P1 + 事件源扩展）。
 //!
 //! 「出事它主动叫你」：文件系统变化 / 外部 webhook 推送 / 后台任务输出正则 /
 //! 系统指标阈值，按规则唤醒指定会话，agent 主动行动。

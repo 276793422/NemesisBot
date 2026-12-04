@@ -399,7 +399,7 @@ impl DataStore {
     }
 
     /// Query request logs with pagination and optional orthogonal filters
-    /// (model 子串 / status 精确 / session_key 子串， 请求明细 tab)。
+    /// (model 子串 / status 精确 / session_key 子串，请求明细 tab)。
     ///
     /// usage-store 关：空列表 + 总数 0。
     #[cfg(not(feature = "usage-store"))]
@@ -553,7 +553,7 @@ impl DataStore {
     /// 会话无请求行 → 全零聚合（不是错误）。
     ///
     /// `input_tokens` 口径 = 完整输入（prompt + cache_creation +
-    /// cache_read； 补全 cache_creation——prompt 列是 provider
+    /// cache_read；补全 cache_creation——prompt 列是 provider
     /// 非缓存纯输入，Anthropic 形态漏计 creation 会话预算系统性偏低），
     /// 与 loop 侧 `usage_full_input`（预算 delta / 压缩信号）同口径。
     ///
@@ -602,7 +602,7 @@ impl DataStore {
     /// 无请求行 → 全零聚合（不是错误）。
     ///
     /// `input_tokens` 口径 = 完整输入（prompt + cache_creation +
-    /// cache_read，与 `aggregate_session_usage` 同式， 补全）。
+    /// cache_read，与 `aggregate_session_usage` 同式，补全）。
     ///
     /// usage-store 关：恒全零聚合（空账本语义；token 预算闸读到的恒是
     /// 0 占用——闸本身 0=关默认，不受影响）。
@@ -987,11 +987,9 @@ impl DataStore {
             // 贡献累加、crash 重放不可能），保留对齐只为批次边界整齐、
             // 与 2026-10-24 的回归锁语义连续。
             let mut cutoff = (chrono::Local::now().timestamp() - days * 86400) / 86400 * 86400;
-            // BUG-20261125-002：预算窗口保护——cutoff 不早于月窗起点
-            // （max 取保护；窗口起点比 retention 更旧时 retention 语义
-            // 照旧生效，不放大保留面）。
+            // BUG-20261204-050：删除条件为 created_at < cutoff，取 min 保证预算窗与保留窗同时不被删。
             if let Some(keep) = min_keep_since {
-                cutoff = cutoff.max(keep);
+                cutoff = cutoff.min(keep);
             }
             deleted_total += sweep_step(
                 &mut conn,

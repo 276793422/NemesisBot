@@ -317,24 +317,35 @@ impl WebSocketServer {
         state: Arc<Mutex<ServerState>>,
         key_gen: Arc<KeyGenerator>,
     ) {
+        // 协议级消息/帧上限（BUG-20261203-039，nemesis-web 主 /ws 同款硬化
+        // 同步到本面）：认证态机对入站帧是全量缓冲读——tungstenite 默认
+        // 64MB 单消息 = 未认证连接的廉价放大器。本面 loopback-only（子窗口
+        // UI 连接），威胁模型较弱，但收紧无害且与四升级面统一基线；UI 控
+        // 制消息远低于 4MB。
+        let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(nemesis_utils::ws_first_auth::WS_MAX_MESSAGE_SIZE))
+            .max_frame_size(Some(nemesis_utils::ws_first_auth::WS_MAX_FRAME_SIZE));
         // Upgrade to WebSocket（有界——BUG-20261128-036：升级段是对端可控
         // IO，静默 TCP 对端不能永久钉住本任务；AUTH_TIMEOUT 与鉴权段同盖）
-        let ws_stream =
-            match tokio::time::timeout(AUTH_TIMEOUT, tokio_tungstenite::accept_async(stream)).await
-            {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
-                    warn!("[WebSocketServer] WebSocket upgrade failed: {}", e);
-                    return;
-                }
-                Err(_) => {
-                    warn!(
-                        "[WebSocketServer] WebSocket upgrade timed out ({}s): silent TCP peer",
-                        AUTH_TIMEOUT.as_secs()
-                    );
-                    return;
-                }
-            };
+        let ws_stream = match tokio::time::timeout(
+            AUTH_TIMEOUT,
+            tokio_tungstenite::accept_async_with_config(stream, Some(ws_config)),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                warn!("[WebSocketServer] WebSocket upgrade failed: {}", e);
+                return;
+            }
+            Err(_) => {
+                warn!(
+                    "[WebSocketServer] WebSocket upgrade timed out ({}s): silent TCP peer",
+                    AUTH_TIMEOUT.as_secs()
+                );
+                return;
+            }
+        };
 
         let (ws_write, mut ws_read) = ws_stream.split();
 

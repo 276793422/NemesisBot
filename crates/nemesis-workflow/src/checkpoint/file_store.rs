@@ -107,8 +107,12 @@ impl FileCheckpointStore {
 
 /// Reduce an arbitrary ID to a path-safe single component (no slashes, no
 /// `..`, no `:`). Anything outside `[A-Za-z0-9_.-]` becomes `_`.
+/// 纯点串组件（`.`/`..`/空串）折叠为 `_`：`.` 在白名单内会逐字通过，
+/// `..` 作为目录组件即逃出 checkpoints 目录（HTTP handler 直传 URL id
+/// 可达，BUG-20261204-010）。
 fn sanitize_path_component(id: &str) -> String {
-    id.chars()
+    let sanitized: String = id
+        .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' {
                 c
@@ -116,7 +120,12 @@ fn sanitize_path_component(id: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    if sanitized.chars().all(|c| c == '.') {
+        "_".to_string()
+    } else {
+        sanitized
+    }
 }
 
 #[async_trait]

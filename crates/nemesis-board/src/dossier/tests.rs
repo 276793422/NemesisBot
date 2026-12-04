@@ -1240,3 +1240,120 @@ fn test_dossier_index_tsv_field_sanitization() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+/// BUG-20261204-043：export_core 数据收集吞读错误——旧 `if let Ok` 把
+/// 解码失败的单子记录静默丢出 audit jsonl 且 notes 干净（部分导出伪装
+/// 完整导出，审计面不可信）。毒行 = 裸 SQL 塞非数值 TEXT 进 INTEGER 列
+/// （row_to_* 解码 i64 失败 → list_* 返回 Err）。
+#[test]
+fn test_read_failure_annotated_not_silently_dropped() {
+    let (store, dir) = temp_store("readfail");
+    let ws = temp_dir("readfailws");
+    let issue = store.create_issue(new_issue("读失败单")).unwrap();
+    store
+        .add_activity(issue.id, &admin(), "status_changed", Some("todo→done"))
+        .unwrap();
+    store
+        .add_comment(NewComment {
+            issue_id: issue.id,
+            author: admin(),
+            content: "正经评论".into(),
+            parent_id: None,
+            ctype: CommentType::Comment,
+        })
+        .unwrap();
+
+    // 毒行注入（绕过类型 API）：created_at = 非数值 TEXT。
+    let raw = rusqlite::Connection::open(dir.join("board.db")).unwrap();
+    raw.execute(
+        "INSERT INTO comment (issue_id, author_type, author_id, content, ctype, created_at)
+         VALUES (?1, 'user', 'poison', '毒评论', 'comment', 'oops')",
+        rusqlite::params![issue.id],
+    )
+    .unwrap();
+    raw.execute(
+        "INSERT INTO activity_log (issue_id, actor_type, actor_id, action, details, created_at)
+         VALUES (?1, 'user', 'poison', 'poisoned', NULL, 'oops')",
+        rusqlite::params![issue.id],
+    )
+    .unwrap();
+    drop(raw);
+
+    // 读失败注记不炸导出（主体面纪律：缺口诚实可见，档案其余部分照常）。
+    let outcome = export_issue_tree(&store, &issue.number, &ws, &ws.join("out"), &NO_USAGE, None)
+        .expect("读失败必须注记而非静默丢失");
+    assert!(
+        outcome
+            .notes
+            .iter()
+            .any(|n| n.contains("活动记录失败") && n.contains(&issue.number)),
+        "notes: {:?}",
+        outcome.notes
+    );
+    assert!(
+        outcome
+            .notes
+            .iter()
+            .any(|n| n.contains("评论记录失败") && n.contains(&issue.number)),
+        "notes: {:?}",
+        outcome.notes
+    );
+    // 未注入毒的面（派发）不得产生注记。
+    assert!(
+        !outcome.notes.iter().any(|n| n.contains("派发记录失败")),
+        "notes: {:?}",
+        outcome.notes
+    );
+    // 注记进 README（自包含档案诚实可见）。
+    let readme = std::fs::read_to_string(outcome.root.join("README.md")).unwrap();
+    assert!(readme.contains("活动记录失败"), "readme: {readme}");
+    assert!(readme.contains("评论记录失败"), "readme: {readme}");
+    // 其余导出面照常落盘。
+    assert!(outcome.root.join("timeline.md").is_file());
+    assert!(outcome.root.join("usage.csv").is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// BUG-20261204-043：collect_descendants 吞 list_children 读错误——
+/// 后代单被静默截断出档案树（issue_numbers 缺员且 notes 干净）。
+/// 毒行 = 后代单 issue 行 created_at 非数值 TEXT（row_to_issue 解码失败）。
+#[test]
+fn test_descendant_read_failure_annotated_tree_not_silently_truncated() {
+    let (store, dir) = temp_store("treefail");
+    let ws = temp_dir("treefailws");
+    let p = store.create_issue(new_issue("父")).unwrap();
+    let c = store
+        .create_issue(NewIssue {
+            parent_issue_id: Some(p.id),
+            ..new_issue("子")
+        })
+        .unwrap();
+    // 毒后代行：created_at = 非数值 TEXT。
+    let raw = rusqlite::Connection::open(dir.join("board.db")).unwrap();
+    raw.execute(
+        "UPDATE issue SET created_at = 'oops' WHERE id = ?1",
+        rusqlite::params![c.id],
+    )
+    .unwrap();
+    drop(raw);
+
+    let outcome = export_issue_tree(&store, &p.number, &ws, &ws.join("out"), &NO_USAGE, None)
+        .expect("子树遍历失败必须注记而非静默截断");
+    assert!(
+        !outcome.issue_numbers.contains(&c.number),
+        "解码失败的后代不得硬塞进树: {:?}",
+        outcome.issue_numbers
+    );
+    assert!(
+        outcome.notes.iter().any(|n| n.contains("子树遍历中断")),
+        "notes: {:?}",
+        outcome.notes
+    );
+    let readme = std::fs::read_to_string(outcome.root.join("README.md")).unwrap();
+    assert!(readme.contains("子树遍历中断"), "readme: {readme}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ws);
+}

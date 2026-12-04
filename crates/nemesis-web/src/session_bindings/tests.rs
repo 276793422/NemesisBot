@@ -183,7 +183,7 @@ fn empty_or_overlong_key_is_rejected() {
 
 // ===== 回归锁：损坏注册表装载 loud + 恢复语义 =====
 
-/// 日志捕获 sink（/39 同形态）。DefaultGuard 必须由测试体
+/// 日志捕获 sink（39 同形态）。DefaultGuard 必须由测试体
 /// 持有——关在 setup 内会随 setup 返回卸载 thread-local subscriber，
 /// 之后的 emit 全部丢失（教训）。
 #[derive(Clone)]

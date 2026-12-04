@@ -413,7 +413,7 @@ async fn malformed_domain_config_fails_secure() {
     assert!(!events_text(&events).contains("OUT OF DOMAIN"));
 }
 
-/// 出域拒绝无冷却（对抗清单 末行）：同键连续两次出域调用，每次
+/// 出域拒绝无冷却（对抗清单末行）：同键连续两次出域调用，每次
 /// 确定性拒绝（判定臂无状态，v1 冷却属卡臂不属判定臂）；工具恒零执行。
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
@@ -452,7 +452,7 @@ async fn out_of_domain_rejects_deterministically_no_cooldown() {
     );
 }
 
-/// 出域拒绝的 audit 链条目（plugin 在场形态， 测试矩阵）：allow-all
+/// 出域拒绝的 audit 链条目（plugin 在场形态，测试矩阵）：allow-all
 /// 插件装配后管线放行、判定臂拒绝 → auditor 日志可查 denied +
 /// policy_rule=security.credential_domain；值零参与（reason 无真值）。
 #[cfg(feature = "security")]

@@ -765,7 +765,7 @@ async fn test_full_turn_replay_byte_exact() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Acceptance (goal /): a full turn whose tool result is OVERSIZED
+/// Acceptance (goal): a full turn whose tool result is OVERSIZED
 /// (above the 8192-char inline budget, below the spill threshold). Three
 /// properties must hold end-to-end:
 ///   1. HISTORY keeps the ORIGINAL bytes (recoverable mid-section);

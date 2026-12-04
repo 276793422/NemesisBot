@@ -1,4 +1,4 @@
-//! profile 目录存储（总控 布局 + 存储汇总）。
+//! profile 目录存储（总控布局 + 存储汇总）。
 //!
 //! ```text
 //! <workspace>/ziwei/profiles/<id>/

@@ -130,7 +130,11 @@ pub fn export_issue_tree(
         .get_issue_by_number(number)
         .map_err(|e| format!("读取 issue {number} 失败: {e}"))?;
     let mut issues = vec![issue];
-    collect_descendants(store, issues[0].id, &mut issues);
+    let mut pre_notes = Vec::new();
+    // BUG-20261204-043：子树遍历失败必须注记（旧静默截断后代）。
+    if let Err(e) = collect_descendants(store, issues[0].id, &mut issues) {
+        pre_notes.push(format!("子树遍历中断：{e}——档案可能缺后代单"));
+    }
     export_core(
         store,
         issues,
@@ -140,6 +144,7 @@ pub fn export_issue_tree(
         usage_of,
         ProcessScope::DispatchAnchored,
         home,
+        pre_notes,
     )
 }
 
@@ -172,13 +177,15 @@ pub fn export_project(
         usage_of,
         ProcessScope::ProjectWide,
         home,
+        Vec::new(),
     )
 }
 
 /// 共享导出核心。`title` 已sanitize（目录名片段）。`scope` 定过程材料
 /// 收录口径（单树=派发锚定 / 整项目=含 master 轮次；home 在场时口径
 /// 归一——见 collect_process_materials）。`home` = 项目会话 home
-/// （None = 存量项目旧锚，不记 manifest）。
+/// （None = 存量项目旧锚，不记 manifest）。`pre_notes` = 入口预注记
+/// （子树遍历中断等，BUG-20261204-043）。
 #[allow(clippy::too_many_arguments)]
 fn export_core(
     store: &BoardStore,
@@ -189,6 +196,7 @@ fn export_core(
     usage_of: &dyn Fn(&str) -> Option<DossierUsage>,
     scope: ProcessScope,
     home: Option<&Path>,
+    pre_notes: Vec<String>,
 ) -> Result<DossierOutcome, String> {
     // 确定性顺序：编号**数值**序（NB-N 编号即序；直排字典序在 N≥10 错乱
     // ——"NB-10" < "NB-2"——见 models::sort_issues_deterministically）。
@@ -201,7 +209,7 @@ fn export_core(
     let audit_dir = root.join("audit");
     std::fs::create_dir_all(&audit_dir).map_err(|e| format!("创建 audit 目录失败: {e}"))?;
 
-    let mut notes: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = pre_notes;
 
     // ---- 项目档案根解析（records/ 拷贝源）----
     let archive_root: Option<PathBuf> = issues
@@ -222,21 +230,41 @@ fn export_core(
     let mut activities: Vec<(String, ActivityLog)> = Vec::new();
     let mut comments: Vec<(String, Comment)> = Vec::new();
 
+    // BUG-20261204-043：读失败必须注记——旧 `if let Ok` 把该单记录静默
+    // 丢出 audit jsonl 且 notes 干净（部分导出伪装完整导出，审计面不可信）。
     for issue in &issues {
-        if let Ok(list) = store.list_activity(issue.id) {
-            for a in list {
-                activities.push((issue.number.clone(), a));
+        match store.list_activity(issue.id) {
+            Ok(list) => {
+                for a in list {
+                    activities.push((issue.number.clone(), a));
+                }
             }
+            Err(e) => notes.push(format!(
+                "读取 {} 活动记录失败：{e}——audit/activities.jsonl 缺该单记录",
+                issue.number
+            )),
         }
-        if let Ok(list) = store.list_comments(issue.id) {
-            for c in list {
-                comments.push((issue.number.clone(), c));
+        match store.list_comments(issue.id) {
+            Ok(list) => {
+                for c in list {
+                    comments.push((issue.number.clone(), c));
+                }
             }
+            Err(e) => notes.push(format!(
+                "读取 {} 评论记录失败：{e}——audit/comments.jsonl 缺该单记录",
+                issue.number
+            )),
         }
-        if let Ok(list) = store.list_dispatches(issue.id) {
-            for d in list {
-                all_dispatches.push((issue.number.clone(), d));
+        match store.list_dispatches(issue.id) {
+            Ok(list) => {
+                for d in list {
+                    all_dispatches.push((issue.number.clone(), d));
+                }
             }
+            Err(e) => notes.push(format!(
+                "读取 {} 派发记录失败：{e}——audit/dispatches.jsonl 缺该单记录",
+                issue.number
+            )),
         }
 
         // records/<number>/ 子树拷贝（存在才拷；布局由 ingest_landed 定）。
@@ -456,19 +484,21 @@ fn export_core(
     })
 }
 
-/// 深度优先收集全部后代（防环：visited 集合）。
-fn collect_descendants(store: &BoardStore, id: i64, out: &mut Vec<Issue>) {
-    let Ok(children) = store.list_children(id) else {
-        return;
-    };
+/// 深度优先收集全部后代（防环：visited 集合）。读失败向上传播
+/// （BUG-20261204-043：调用方注记，不静默截断树）。
+fn collect_descendants(store: &BoardStore, id: i64, out: &mut Vec<Issue>) -> Result<(), String> {
+    let children = store
+        .list_children(id)
+        .map_err(|e| format!("读取单 {id} 子单失败: {e}"))?;
     for c in children {
         if out.iter().any(|i| i.id == c.id) {
             continue;
         }
         let cid = c.id;
         out.push(c);
-        collect_descendants(store, cid, out);
+        collect_descendants(store, cid, out)?;
     }
+    Ok(())
 }
 
 /// 单条 request_logs 目录的归属判定结果。

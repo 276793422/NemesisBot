@@ -1,5 +1,5 @@
 //! quic WSAPI 覆盖率（2026-10-23 与集群解耦，自 handlers/cluster/tests.rs
-//! 迁入；QUIC 插件化 起 handler 代理化——此处钉 config 合并/清除语义、
+//! 迁入；QUIC 插件化起 handler 代理化——此处钉 config 合并/清除语义、
 //! status 载荷形状、客户端面两键、handle=None 实时开关契约 + 名册命令表面）。
 
 use super::*;
@@ -258,7 +258,7 @@ async fn relay_toggle_enable_refreshes_plugin_config_snapshot_before_start() {
     assert_eq!(v["relay"]["enabled"], serde_json::json!(true));
 }
 
-// 命令表面： 清单恒注册 + feature 关诚实降级（双形态锚点）
+// 命令表面：清单恒注册 + feature 关诚实降级（双形态锚点）
 
 #[test]
 fn quic_module_commands_surface_is_stable() {
@@ -276,7 +276,7 @@ fn quic_module_commands_surface_is_stable() {
     }
 }
 
-/// 插件化 表面锚点：registry.members 命令恒注册（诚实降级形态在
+/// 插件化表面锚点：registry.members 命令恒注册（诚实降级形态在
 /// handler None 臂——插件缺席 = available:false + reason，不伪装空表）。
 #[test]
 fn registry_members_command_registered_when_plugin_absent() {

@@ -450,7 +450,7 @@ async fn estop_interrupts_in_flight_llm_call() {
     let run_task = tokio::spawn(async move { al.run(&instance, "Hi", &context).await });
 
     // 等 chat() 被 poll 到（说明 select 已在等 LLM），再触发急停——
-    // 这样保证是 的 select arm 命中，而不是 的 checkpoint A。
+    // 这样保证是的 select arm 命中，而不是的 checkpoint A。
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while !entered.load(Ordering::SeqCst) {
         if std::time::Instant::now() > deadline {
@@ -1416,7 +1416,7 @@ impl nemesis_types::agent::QuestionAsker for FakeDoomAsker {
         self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // 终级卡契约钉死（bypass 是判别器）：无超时（timeout_secs=0）——
         // 任何自动化开关都压不掉这张卡（用户裁决第 5 点：烟雾报警器必须
-        // 响）。 保留件卡走常规超时，不受此约束。
+        // 响）。保留件卡走常规超时，不受此约束。
         if request.bypass_auto_approve {
             assert_eq!(request.timeout_secs, 0, "terminal card must never time out");
         }
@@ -1646,7 +1646,7 @@ async fn doom_loop_terminal_without_asker_stops_turn() {
 #[tokio::test]
 async fn doom_loop_terminal_fires_card_by_default() {
     // 用户裁决第 7 点：阶梯 + 终级卡是**默认行为**——无需
-    // 任何 config 开关，全会话生效（取代 的「开关关默认不发卡」语义）。
+    // 任何 config 开关，全会话生效（取代的「开关关默认不发卡」语义）。
     let provider = MockLlmProvider::new(
         (0..30)
             .map(|i| failing_exec_response(&format!("tc_{}", i)))
@@ -11045,10 +11045,11 @@ fn rewrite_exec_cwd_injects_default_and_rewrites_relative() {
     let out = AgentLoop::rewrite_tool_paths_for_base(&call, &ctx).expect("缺省 cwd 应注入");
     let v: serde_json::Value = serde_json::from_str(&out.arguments).unwrap();
     assert_eq!(v["cwd"].as_str().unwrap(), base.to_string_lossy());
-    // async_shell 的键是 working_dir，相对值重写。
+    // exec_async 的键是 working_dir（注册名 exec_async，BUG-20261204-001），
+    // 相对值重写。
     let call2 = ToolCallInfo {
         id: "c2".to_string(),
-        name: "async_shell".to_string(),
+        name: "exec_async".to_string(),
         arguments: serde_json::json!({ "command": "pytest", "working_dir": "sub" }).to_string(),
     };
     let out2 =
@@ -11079,7 +11080,7 @@ fn rewrite_exec_cwd_injects_default_and_rewrites_relative() {
 /// 未知窗口模型的首个 turn 会落一条「压缩已停用」系统
 /// 注记，污染「恰好 +2 行」类精确断言。夹具给 test-model 钉已知窗口
 /// （config.json 唯一依据 fresh-read）→ 自动压缩路径惰性，断言继续只
-/// 管 turn 持久化本身； 注记行为由 w1_w2_note_tests 专测。
+/// 管 turn 持久化本身；注记行为由 w1_w2_note_tests 专测。
 fn pin_known_window_config(al: &AgentLoop) {
     let cfg_path = std::env::temp_dir().join(format!(
         "nemesis_test_known_window_{}.json",

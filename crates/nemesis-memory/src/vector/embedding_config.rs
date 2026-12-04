@@ -339,7 +339,7 @@ pub fn save_embedding_config(config: &EmbeddingConfig, config_dir: &Path) {
     match serde_json::to_string_pretty(config) {
         Ok(content) => {
             // 落盘走 write_file_atomic（原子
-            // 写家族）——裸 std::fs:write 直写终路径，写一半（进程被杀/磁盘
+            // 写家族）——裸 std::fs::write 直写终路径，写一半（进程被杀/磁盘
             // 满）残留半截 JSON；load 解析失败回落 default（enabled=false），
             // 损坏文件滞留盘上，增强记忆静默自禁且需手工清理。
             if let Err(e) = nemesis_utils::file::write_file_atomic(

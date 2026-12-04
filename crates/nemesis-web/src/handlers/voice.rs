@@ -4240,7 +4240,7 @@ fn installed_variants(model_dir: &std::path::Path, category: &str) -> Vec<String
 mod wweb2_tests;
 
 // quality-hardening goal 冲刺：voice.rs 非豁免行覆盖第二子模块。
-// 聚焦 豁免范围外的 WSAPI dispatch 提取臂、start/stop 状态机（注入会话）、
+// 聚焦豁免范围外的 WSAPI dispatch 提取臂、start/stop 状态机（注入会话）、
 // 配置读写、纯逻辑 helper 与 push 广播路径。测试间全局状态竞态由模块内
 // voice_state_lock() 串行化（wweb2_tests::voice_shutdown_idle_is_safe 也持有同一把锁）。
 #[cfg(all(test, target_os = "windows"))]

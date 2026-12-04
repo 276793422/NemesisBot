@@ -268,8 +268,9 @@ mod run_arm {
 
     #[tokio::test]
     async fn login_invalid_provider_is_rejected_cleanly() {
-        with_env_home(|_home| async {
-            run(
+        with_env_home(|home| async move {
+            std::fs::create_dir_all(&home).unwrap();
+            let err = run(
                 AuthAction::Login {
                     provider: "google".into(),
                     device_code: false,
@@ -277,7 +278,15 @@ mod run_arm {
                 false,
             )
             .await
-            .expect("非法 provider → 打印支持列表后 Ok，不写 auth.json");
+            .expect_err("非法 provider → Err 拒绝（BUG-20261204-007：CLI 族契约退码 1）");
+            assert!(
+                format!("{err:#}").contains("Unsupported provider"),
+                "错误须指明无效 provider\n{err:#}"
+            );
+            assert!(
+                !home.join("auth.json").exists(),
+                "拒绝路径不得落盘 auth.json"
+            );
         })
         .await;
     }
@@ -857,40 +866,16 @@ mod r10_device_code_flow {
 }
 
 // ===========================================================================
-// wave5 batch-2：auth run() 的 paste-token EOF 弃权臂
-//（非 openai provider 跳过 OAuth → 提示输入 → cargo test stdin 管道 EOF →
-// 空输入 → Login cancelled）与 Status 的完整凭据明细臂（account_id +
-// expires_at 两行注记）。
+// wave5 batch-2：Status 的完整凭据明细臂（account_id + expires_at 两行
+// 注记）。（原 w5_login_non_openai_eof_cancel 已随 BUG-20261204-007 删除
+// ——provider zhipu 实际走白名单拒绝臂，测试空转通过；EOF-cancel 臂由
+// run_arm::login_anthropic_eof_stdin_cancels_without_writing 覆盖。）
 // ===========================================================================
 
 #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
 mod w5b2 {
     use super::super::{AuthAction, run};
     use crate::tests::EnvHomeGuard;
-
-    /// 非 openai provider 的 Login：无 OAuth 环节 → paste-token 提示 →
-    /// stdin EOF → 空 token →「Login cancelled」Ok 臂（不落盘）。
-    #[tokio::test]
-    async fn w5_login_non_openai_eof_cancel() {
-        let _guard = crate::GLOBAL_STATE_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let tmp = tempfile::TempDir::new().unwrap();
-        let home = tmp.path().join(".nemesisbot");
-        std::fs::create_dir_all(&home).unwrap();
-        let _env = EnvHomeGuard::point_at(&home);
-
-        run(
-            AuthAction::Login {
-                provider: "zhipu".into(),
-                device_code: false,
-            },
-            false,
-        )
-        .await
-        .expect("EOF 弃权臂必须 Ok 早退");
-        assert!(!home.join("auth.json").exists(), "取消臂不得写凭据文件");
-    }
 
     /// Status：存量凭据带 account_id + expires_at → 明细两行注记臂
     ///（Account / Expires），整体 Ok。
@@ -940,4 +925,27 @@ fn expiry_display_is_utc_wall_clock_not_local() {
         .unwrap()
         .into();
     assert_eq!(format_expiry_utc(t), "2026-01-01 00:00 UTC");
+}
+
+// ===========================================================================
+// BUG-20261204-007 回归锁：无效 provider 是无效输入不是幂等 no-op——
+// run() 必须 Err（main 落 exit 1，model add「模型名不能为空」bail 同族），
+// 不得 print+Ok 掩盖失败（脚本侧 && 链把失败当成功继续）。
+// ===========================================================================
+#[tokio::test]
+async fn unsupported_provider_is_error_not_ok() {
+    use super::{AuthAction, run};
+    let err = run(
+        AuthAction::Login {
+            provider: "google".to_string(),
+            device_code: false,
+        },
+        true,
+    )
+    .await
+    .expect_err("unsupported provider 必须 Err 而非 Ok");
+    assert!(
+        format!("{err:#}").contains("Unsupported provider"),
+        "错误须指明无效 provider\n{err:#}"
+    );
 }

@@ -16,6 +16,7 @@ use super::AgentLoop;
 use crate::r#loop::{LlmMessage, LlmProvider, LlmResponse};
 use crate::loop_tools::{FenceOpFamily, WorkspaceBoundary, resolve_tool_path};
 use crate::types::ChatOptions;
+use nemesis_path::paths::canonicalize_for_compare;
 
 struct NeverProvider;
 
@@ -83,7 +84,8 @@ fn hook_resolution_anchors_relative_paths_to_workspace_root_not_cwd() {
     let boundary = ws_boundary(ws.path().to_path_buf());
     let resolved = resolve_tool_path("sub/a.rs", Some(&boundary), FenceOpFamily::WriteDelete)
         .expect("界内相对路径必须解析成功");
-    let expected = ws.path().join("sub").join("a.rs");
+    // BUG-20261204-038：restrict 返回 resolved 形态（真实拼写）。
+    let expected = canonicalize_for_compare(ws.path()).join("sub").join("a.rs");
     assert_eq!(resolved, expected, "落点必须是工作区根拼接");
     assert_ne!(
         resolved,

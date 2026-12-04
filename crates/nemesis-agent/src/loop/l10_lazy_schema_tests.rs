@@ -386,6 +386,59 @@ async fn dispatch_tools_schema_get_self_hidden_refused() {
     );
 }
 
+// BUG-20261203-042：tool_policy 白名单外工具的 schema 不可取回（取回
+// 端口与供给/dispatch/mcp_list 同面）；白名单内正样本照常取回。
+#[tokio::test]
+async fn dispatch_policy_outside_schema_refused() {
+    let al = l10_loop();
+    *al.tier.write() = nemesis_types::capability::ModelTier::Normal;
+    with_config(&al, Some(true), &[]);
+    al.set_tool_policy_allow(vec!["read_file".to_string()]);
+    let res = fetch(&al, "multiedit").await;
+    assert!(
+        res.contains("not permitted by this agent's tool_policy allow-list"),
+        "{res}"
+    );
+    // 白名单内正样本：schema 照常取回（闸只收敛白名单外）。
+    let res = fetch(&al, "read_file").await;
+    assert!(res.contains("# Schema: `read_file`"), "{res}");
+}
+
+// BUG-20261203-042：connector 独占接管工具的 schema 不可取回；出处豁免
+// 镜像 dispatch 独占闸——connector-binding 回灌通道放行。
+#[tokio::test]
+async fn dispatch_exclusive_schema_refused_with_binding_exempt() {
+    let al = l10_loop();
+    *al.tier.write() = nemesis_types::capability::ModelTier::Normal;
+    with_config(&al, Some(true), &[]);
+    // 独占表供给器注入；connectors.enabled 缺省 true（无 config 短路不触发）。
+    al.set_exclusive_hidden_provider(std::sync::Arc::new(|| vec!["read_file".to_string()]));
+    // 普通通道（web）：拒绝。
+    let res = fetch(&al, "read_file").await;
+    assert!(
+        res.contains("exclusively managed by an enabled connector"),
+        "{res}"
+    );
+    // connector-binding 回灌通道：豁免放行（治理通路正向路由）。
+    let binding_ctx = RequestContext::new(
+        "connector-binding",
+        "l10chat",
+        "l10user",
+        "agent:main:session:l10",
+    );
+    let res = al
+        .handle_tool_call(
+            &ToolCallInfo {
+                id: "c2".to_string(),
+                name: "tools_schema_get".to_string(),
+                arguments: r#"{"name": "read_file"}"#.to_string(),
+            },
+            &binding_ctx,
+        )
+        .await;
+    assert!(res.contains("# Schema: `read_file`"), "{res}");
+}
+
 // tier 可见性镜像 build_tool_defs 同一判定：白名单外（mini 档的 multiedit）
 // 与 min_tier 秩不足（normal 档的 big_only）都不可取；秩足（big 档的
 // big_only）可取。

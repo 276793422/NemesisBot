@@ -2418,6 +2418,36 @@ fn split_origin_path_codex_default_base() {
     assert_eq!(p, "/backend-api/codex");
 }
 
+// BUG-20261204-006：query 组件（?apikey= 凭据形态）不得进 base_path（镜像
+// 进盒内 config.json）或 origin（随代理转发 URL 带出）。细节见 docs/BUG_FIX。
+
+#[test]
+fn split_origin_path_strips_query_component() {
+    let (o, p) = split_origin_path("https://api.example.com/v1?apikey=REALKEY");
+    assert_eq!(o, "https://api.example.com");
+    assert_eq!(p, "/v1");
+    assert!(
+        !o.contains("REALKEY") && !p.contains("REALKEY"),
+        "query 凭据不得落入任一输出 o={o} p={p}"
+    );
+}
+
+#[test]
+fn split_origin_path_query_without_path_no_origin_query() {
+    // 无 path 带 query：origin 同样不得携带 query。
+    let (o, p) = split_origin_path("https://api.example.com?k=1");
+    assert_eq!(o, "https://api.example.com");
+    assert_eq!(p, "");
+}
+
+#[test]
+fn split_origin_path_query_in_deep_path_mirrored_clean() {
+    // 深路径镜像族（Zhipu 形态）+ query：镜像 path 不含 query。
+    let (o, p) = split_origin_path("https://open.bigmodel.cn/api/paas/v4/?key=REALKEY");
+    assert_eq!(o, "https://open.bigmodel.cn");
+    assert_eq!(p, "/api/paas/v4/");
+}
+
 // ---------------------------------------------------------------------------
 // skill 名围栏（BUG-20261115-042 回归钉）——入口闸 + copy_skill_dir 纵深闸
 // ---------------------------------------------------------------------------

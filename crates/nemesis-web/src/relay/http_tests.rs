@@ -224,7 +224,7 @@ fn sha256_hex(input: &str) -> String {
 }
 
 /// HTTP 隧道测试的设备侧响应模板：收 ConnOpen + 请求 → 回指定响应字节 →
-/// 等服务端收口通知。 修复后：响应完整性由 content-length 界定，
+/// 等服务端收口通知。修复后：响应完整性由 content-length 界定，
 /// 设备侧不再发 EOF 帧（EOF 约定保留为无长度头响应的兜底，专项测试覆盖）；
 /// 收口权在服务端 handler——body 读满后回发 `ConnClose("response complete")`。
 /// 返回 (conn_id, 完整请求字节)。

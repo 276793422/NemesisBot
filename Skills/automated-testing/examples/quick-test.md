@@ -207,10 +207,15 @@ bash Skills/automated-testing/scripts/cleanup-env.sh
 
 ### 4. 进程未停止
 
-**解决**: 手动停止进程
+**解决**: 手动停止进程（按可执行路径限定，禁映像名全杀——共享开发机上
+其他 checkout 可能常驻同名活进程；BUG-20261129-058 / BUG-20261203-043）
 ```powershell
-Stop-Process -Name "nemesisbot" -Force
-Stop-Process -Name "testaiserver" -Force
+Get-CimInstance Win32_Process -Filter "Name='nemesisbot.exe'" |
+    Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith((Get-Location).Path + '\', [StringComparison]::OrdinalIgnoreCase) } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Get-CimInstance Win32_Process -Filter "Name='testaiserver.exe'" |
+    Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith((Get-Location).Path + '\', [StringComparison]::OrdinalIgnoreCase) } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
 ```
 
 ---

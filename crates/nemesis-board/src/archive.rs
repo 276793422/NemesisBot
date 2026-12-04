@@ -1,6 +1,6 @@
 //! 项目档案目录（看板项目档案 goal）。
 //!
-//! 每个项目可绑定一个**档案目录**（既是工作集也是档案， 起 git 化）。
+//! 每个项目可绑定一个**档案目录**（既是工作集也是档案，起 git 化）。
 //! 本模块是目录的单一裁决点：
 //! - [`sanitize_project_name`] / [`default_directory`]：项目名 → 文件名安全
 //!   化 + 自动分配（纯函数，单测钉死）；
@@ -115,7 +115,7 @@ pub fn default_directory(
 /// - `requested = None`：[`default_directory`] 自动分配。
 ///
 /// 两条路都**创建时 mkdir**（存在性不要求；已存在同名目录直接使用——
-/// 用户选已有目录作初始基线是 的合法形态）。返回 canonical 显示路径。
+/// 用户选已有目录作初始基线是的合法形态）。返回 canonical 显示路径。
 pub fn resolve_project_directory(
     requested: Option<&str>,
     workspace: &Path,
@@ -197,7 +197,7 @@ pub struct ProjectManifest {
 }
 
 /// `.gitignore` 内容：投影文件不进版本库；跟踪树 = 工作集 + artifacts/
-/// （依赖任务产物流转通道）+ docs/ 交付文档。 落盘、 git 化时生效。
+/// （依赖任务产物流转通道）+ docs/ 交付文档。落盘、git 化时生效。
 ///
 /// **自排除**（`.gitignore` 行）：ingest 合并前的 pre-merge 落定（commit_worktree
 /// 的 `add_all`）尊重 ignore 规则——不排除自身则.gitignore 会被第一次 pre-merge

@@ -38,7 +38,7 @@ pub mod config;
 /// wire 接线在 rpc/client（A 端签名注入）与 rpc/peer_chat_handler（B 端
 /// 前置闸）。
 pub mod mandate;
-/// C-ABI 桥（QUIC 插件化 控制面 + 连接面）：插件句柄槽 +
+/// C-ABI 桥（QUIC 插件化控制面 + 连接面）：插件句柄槽 +
 /// spawn_blocking 调用 + 三态裁决 + 成员回流漏斗 + dial/accept 交接与
 /// 端点启停。依赖 `nemesis-plugin`（optional，随本 feature）。
 pub mod plugin_bridge;
@@ -60,7 +60,7 @@ pub fn roaming_key_path(workspace: &std::path::Path) -> std::path::PathBuf {
 /// 64 字符 hex → 32 字节 node_id（大小写不敏感；长度/字符/on-curve 非法
 /// loud 报错）。
 ///
-/// QUIC 插件化 宿主侧重实现：iroh `EndpointId` 已随端点迁入插件，
+/// QUIC 插件化宿主侧重实现：iroh `EndpointId` 已随端点迁入插件，
 /// announce 入池前置校验换 ed25519-dalek 同语义底座——
 /// `VerifyingKey::from_bytes` 的 on-curve 校验与 `EndpointId::from_bytes`
 /// 等价（拒绝非曲线点/非规范编码）。

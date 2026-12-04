@@ -235,7 +235,7 @@ mod imp {
     impl Tool for CodeRunTool {
         fn description(&self) -> String {
             // 不限时配置诚实显示（Duration::MAX.as_secs() 的 20 位数字对模型
-            // 是噪音； 随手修复）。
+            // 是噪音；随手修复）。
             let budget = if self.timeout == Duration::MAX {
                 "unlimited".to_string()
             } else {

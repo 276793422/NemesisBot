@@ -1,7 +1,7 @@
 //! 评审取证自取（evidence-on-demand，2026-10-15）：`board_evidence_read`
 //! 工具——评审 agent 在项目档案根围栏内只读交付文件。
 //!
-//! 背景（/ 真机实证）：变更集注入层是「任意硬编码上限」——
+//! 背景（真机实证）：变更集注入层是「任意硬编码上限」——
 //! 单文件节选、总预算、文件数名额，超限即「未附内容」，评审员对内容无法
 //! 核对只能 UNSURE 转人工。上限再宽也是猜的（「随便写点小作文不就超了」
 //! ——用户 2026-10-15）。正确性不该由注入预算决定：清单与节选只是省轮次
@@ -20,7 +20,7 @@
 //!
 //! 注册面：仅主 agent（`agent_factory.rs` 8b 块，store 未装配 = 不注册）。
 //! 主对话（big 档全量供给）也会看到本工具——它对主 agent 同样无害且有用
-//! （「读一下 交付的 PRD」）；mini/normal 档走 `tier_allowed_tools`
+//! （「读一下交付的 PRD」）；mini/normal 档走 `tier_allowed_tools`
 //! 白名单天然不含本工具。
 //!
 //! 评审消费：`board_review.rs` 的 `ReviewToolMode::EvidenceOnly`（远端

@@ -742,8 +742,9 @@ impl EmailChannel {
                                 Ok(responses) => {
                                     let uids = parse_search_results_static(&responses);
                                     for uid in uids {
-                                        // UID FETCH envelope
-                                        let fetch_cmd = uid_fetch_envelope_cmd(&uid);
+                                        // UID FETCH headers（BUG-20261204-015：
+                                        // 不请求 ENVELOPE——零消费纯攻击面）
+                                        let fetch_cmd = uid_fetch_headers_cmd(&uid);
                                         if let Ok(headers) = conn
                                             .send_command_multi(&fetch_cmd)
                                             .await
@@ -757,11 +758,21 @@ impl EmailChannel {
                                             // 之外 = 静默永久丢失；修后语义 = 延迟一轮
                                             // 整体重试。空串不可作键："" 键会让所有无
                                             // Message-ID 邮件互相误吞。）
-                                            {
+                                            let is_dup = {
                                                 let map = seen_uids.read();
-                                                if !message_id.is_empty() && map.contains_key(&message_id) {
-                                                    continue;
-                                                }
+                                                !message_id.is_empty() && map.contains_key(&message_id)
+                                            };
+                                            if is_dup {
+                                                // BUG-20261204-018：dedup 命中副本标读收口——
+                                                // 同 message_id 新 UID 重投副本永不发布，但不
+                                                // 标读则永远 UNSEEN（运行期每轮重拉 headers +
+                                                // 重启后去重清零 → 副本完整重处理 = 重复发布）。
+                                                // 此前已走完全路径才入表，标读零丢失面。判定
+                                                // 先收成 owned bool：guard 不活过 await。
+                                                let _ = conn
+                                                    .send_command(&uid_store_seen_cmd(&uid))
+                                                    .await;
+                                                continue;
                                             }
 
                                             // UID FETCH body（失败必须
@@ -826,10 +837,14 @@ impl EmailChannel {
                                             // 每轮 poll 重复 FETCH + 重复发布（READ-ONLY
                                             // 邮箱等持续失败形态 = 默认 30s 一条的无限重复
                                             // 风暴）。修后：发布 ⟹ STORE 成功 ⟹ 下轮
-                                            // SEARCH UNSEEN 不再返回 = 恰好一次结构性成立；
-                                            // 瞬时失败退化为延迟一轮重试。非空 message_id
-                                            // 的 seen_uids 入表同步推迟到此点（承诺点入表
-                                            // =「本轮必发布或下轮可重试」）。
+                                            // SEARCH UNSEEN 不再返回 = 结构性不重复；
+                                            // STORE 失败 continue 在入表前 = 下轮可重试。
+                                            // 非空 message_id 的 seen_uids 入表同步推迟
+                                            // 到此点。BUG-20261204-020：原注释「恰好一次
+                                            // 结构性成立 / 本轮必发布或下轮可重试」过度
+                                            // 承诺——STORE 成功后发布步失败（bus send Err
+                                            // 仅 warn）= 本轮丢信且无重试，结构性保证是
+                                            // 至多一次。
                                             if conn
                                                 .send_command(&uid_store_seen_cmd(&uid))
                                                 .await
@@ -1323,13 +1338,20 @@ fn build_reply_subject_static(subject: &str) -> String {
     EmailChannel::build_reply_subject(subject)
 }
 
-/// UID FETCH envelope 命令（BUG-20261117-078 回归锚：UID 命令族免疫
+/// UID FETCH headers 命令（BUG-20261117-078 回归锚：UID 命令族免疫
 /// 并发 EXPUNGE 下的 MSN 重编号；助手化以便单测钉死前缀）。
 /// CONTENT-TRANSFER-ENCODING（BUG-20261127-043）：收件对称臂——体解码
 /// 需要知道 CTE，头 Fetch 不取该字段则收端无从得知正文编码形态。
-fn uid_fetch_envelope_cmd(uid: &str) -> String {
+///
+/// BUG-20261204-015：不请求 ENVELOPE——parse_email_headers 的全部槽位
+/// 来自 BODY[HEADER.FIELDS] literal，ENVELOPE 结构零消费；且 ENVELOPE
+/// 字段是攻击者可控自由文本（如 Message-ID 头值），8-bit 值被 RFC 3501
+/// 强制 literal 形态，其中末字段 literal 内容行逃逸 unfold WSP 合并吞噬
+/// 可携 `From:` 形态文本劫持头解析（详见 nemesis-mail-protocol
+/// parse_email_headers doc）。摘除请求项 = 响应恒单 literal，根除混流面。
+fn uid_fetch_headers_cmd(uid: &str) -> String {
     format!(
-        "UID FETCH {} (ENVELOPE BODY[HEADER.FIELDS (SUBJECT FROM MESSAGE-ID CONTENT-TRANSFER-ENCODING)])",
+        "UID FETCH {} (BODY[HEADER.FIELDS (SUBJECT FROM MESSAGE-ID CONTENT-TRANSFER-ENCODING)])",
         uid
     )
 }

@@ -752,8 +752,6 @@ async fn test_download_file_with_opts_truncated_body_returns_empty() {
 // an enabled subscriber, hence the thread-local sink subscriber.
 // ---------------------------------------------------------------------------
 
-static S1_ENV_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
 fn s1_subscriber() -> impl tracing::Subscriber + Send + Sync + 'static {
     // TRACE sink to /dev/null: only exists to make tracing evaluate event
     // field arguments. Thread-local via with_default, no global state.
@@ -802,62 +800,35 @@ async fn test_s1_download_with_opts_mkdir_failure() {
         .mount(&server)
         .await;
 
-    // Redirect TMP/TEMP to a dir where "nemesisbot_media" is a FILE:
-    // create_dir_all fails → tracing::error! + return "" (lines 221-222).
+    // mkdir 失败路径：传入的落盘目录路径本身被 FILE 占用 →
+    // create_dir_all EEXIST → tracing::error! + return ""。经
+    // download_file_with_opts_in 显式传目录，不再改进程级 TMP/TEMP/
+    // TMPDIR——env 变更是进程全局，libtest 进程内并行下其他线程读
+    // temp_dir() 会拼出撞车路径（CI coverage 腿实录：
+    // test_download_under_cap_success_writes_body 撞
+    // "mkdir: File exists (os error 17)"）。
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("nemesisbot_media"), b"not a dir").unwrap();
-
-    let _guard = S1_ENV_LOCK.lock();
-    let saved_tmp = std::env::var("TMP").ok();
-    let saved_temp = std::env::var("TEMP").ok();
-    let saved_tmpdir = std::env::var("TMPDIR").ok();
-    // SAFETY: guarded by S1_ENV_LOCK (the only env mutation in this crate's
-    // tests); other tests only read env (temp_dir/tempfile), which stays valid
-    // because the redirected TMP/TEMP is a real directory.
-    unsafe {
-        std::env::set_var("TMP", tmp.path());
-        std::env::set_var("TEMP", tmp.path());
-        // std::env:temp_dir() 在 Unix 读 TMPDIR（Windows 读 TMP/TEMP）——
-        // 只重定向 TMP/TEMP 在 Linux 拦不住 create_dir_all（远端
-        // 首跑暴露：下载成功返回真实路径，期望 ""）。
-        std::env::set_var("TMPDIR", tmp.path());
-    }
+    let media_dir = tmp.path().join("media_target");
+    std::fs::write(&media_dir, b"not a dir").unwrap();
 
     let handle = tokio::runtime::Handle::current();
     let url = format!("{}/file.txt", server.uri());
     let out = tokio::task::block_in_place(|| {
         tracing::subscriber::with_default(s1_subscriber(), || {
-            handle.block_on(download_file_with_opts(
+            handle.block_on(download_file_with_opts_in(
                 &url,
                 "a.txt",
                 DownloadOptions {
                     timeout: Duration::from_secs(5),
                     ..Default::default()
                 },
+                &media_dir,
             ))
         })
     });
 
-    // SAFETY: restoring the exact pre-test values under S1_ENV_LOCK.
-    unsafe {
-        match saved_tmp {
-            Some(v) => std::env::set_var("TMP", v),
-            None => std::env::remove_var("TMP"),
-        }
-        match saved_temp {
-            Some(v) => std::env::set_var("TEMP", v),
-            None => std::env::remove_var("TEMP"),
-        }
-        match saved_tmpdir {
-            Some(v) => std::env::set_var("TMPDIR", v),
-            None => std::env::remove_var("TMPDIR"),
-        }
-    }
-    drop(_guard);
-
     assert_eq!(out, "");
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_s1_download_with_opts_write_failure_nul_filename() {
     use wiremock::matchers::method;
@@ -907,12 +878,14 @@ async fn test_download_over_cap_fails_midread_with_limit_error() {
         .mount(&server)
         .await;
 
+    let dir = tempfile::tempdir().unwrap();
     let err = download_file_inner(
         &format!("{}/f.bin", server.uri()),
         "f.bin",
         Duration::from_secs(5),
         &HashMap::new(),
         1024, // 测试缝小帽
+        dir.path(),
     )
     .await
     .expect_err("超帽必须中途断开报错（旧实现 resp.bytes() 无帽全量读入）");
@@ -933,12 +906,16 @@ async fn test_download_under_cap_success_writes_body() {
         .mount(&server)
         .await;
 
+    // 显式独立目录：不读进程 env（曾有并行测试改 TMPDIR 的窗口撞
+    // "mkdir: File exists" —— EEXIST 实录后统一收口显式传目录）。
+    let dir = tempfile::tempdir().unwrap();
     let path = download_file_inner(
         &format!("{}/f.bin", server.uri()),
         "f.bin",
         Duration::from_secs(5),
         &HashMap::new(),
         MAX_MEDIA_DOWNLOAD_BYTES,
+        dir.path(),
     )
     .await
     .expect("帽内正常下载应成功");
@@ -970,12 +947,14 @@ async fn test_download_cross_host_redirect_is_stopped_not_followed() {
         .mount(&origin)
         .await;
 
+    let dir = tempfile::tempdir().unwrap();
     let err = download_file_inner(
         &format!("{}/f", origin.uri()),
         "f.bin",
         Duration::from_secs(5),
         &HashMap::new(),
         MAX_MEDIA_DOWNLOAD_BYTES,
+        dir.path(),
     )
     .await
     .expect_err("跨主机 302 必须终停（凭据头不流向第三方主机）");
@@ -1001,12 +980,14 @@ async fn test_download_same_host_redirect_still_follows() {
         .mount(&origin)
         .await;
 
+    let dir = tempfile::tempdir().unwrap();
     let path = download_file_inner(
         &format!("{}/a", origin.uri()),
         "f.bin",
         Duration::from_secs(5),
         &HashMap::new(),
         MAX_MEDIA_DOWNLOAD_BYTES,
+        dir.path(),
     )
     .await
     .expect("同源 302 应跟随到最终 200");

@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::context::RequestContext;
+use nemesis_path::paths::canonicalize_for_compare;
 
 fn cov_ctx() -> RequestContext {
     RequestContext::new("web", "chat-1", "covuser", "agent:main:session:covlsp")
@@ -270,7 +271,12 @@ fn gate_and_write_boundary_rejects_out_of_workspace_files() {
     let (written, rejected) = rt
         .block_on(gate_and_write(&files, None, Some(&boundary), &cov_ctx()))
         .expect("partial success must be Ok");
-    assert_eq!(written, vec![inside.to_string_lossy().into_owned()]);
+    // BUG-20261204-038：restrict 返回 resolved 形态（真实拼写）。
+    let expected_inside = canonicalize_for_compare(ws.path()).join("in.rs");
+    assert_eq!(
+        written,
+        vec![expected_inside.to_string_lossy().into_owned()]
+    );
     assert_eq!(
         std::fs::read_to_string(&inside).unwrap(),
         "fn inside() {}",

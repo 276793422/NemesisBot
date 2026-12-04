@@ -365,7 +365,7 @@ fn cmd_status(
     Ok(())
 }
 
-/// 主 config.json 改写统一走 原子写入。旧形态是裸 `fs::write` +
+/// 主 config.json 改写统一走原子写入。旧形态是裸 `fs::write` +
 /// `to_string_pretty(&cfg).unwrap_or_default()`——序列化失败会被翻译成
 /// 「写空串清空整个 config」，半截写则是截断 config（集群禁用级杀伤面，
 /// BUG-251 同源）。Value 序列化实际不会失败，但失败路径不该是清空。

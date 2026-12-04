@@ -221,7 +221,7 @@ pub fn load_rules(path: &Path) -> Result<RulesFile> {
 }
 
 /// 保存规则文件（写回唯一依据；pretty JSON 便于手工编辑）。
-/// 起要求原子替换； 起统一走 `write_file_atomic`（唯一临时名
+/// 要求原子替换；统一走 `write_file_atomic`（唯一临时名
 /// `.tmp-{pid}-{nanos}` + sync_all + 失败清理，替代此前的自制固定名
 /// `.json.tmp` + rename——旧形态无 sync、并发互踩、失败清理只覆盖 rename 臂）。
 pub fn save_rules(path: &Path, file: &RulesFile) -> Result<()> {

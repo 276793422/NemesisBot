@@ -1,4 +1,4 @@
-//! 紫微动态工具桥（.2）：profile.tools[] → AgentLoop 工具注册表。
+//! 紫微动态工具桥：profile.tools[] → AgentLoop 工具注册表。
 //!
 //! 依赖方向：nemesis-ziwei 不依赖 nemesis-agent——桥在本
 //! crate，会话管理器经 `nemesis_ziwei::session::global()` 取（未装配 =
@@ -10,9 +10,9 @@
 //! （OperationType::Ziwei = CRITICAL 档，8 层管线照跑）；`run_policy
 //! = confirm` 投强审批卡（跳过「总是允许」规则表）。
 //!
-//! 范围：`poll_report` 工具实装（一次性快照读）； 起 `call_fn` /
-//! `hook_capture` 实装——call_fn 整数参校验（.1）+ 看门狗超时；hook_capture
-//! 全锚幂等订阅（.3/.6）+ 拉取解码回流 + output.dest 报表渲染（.5）。
+//! 范围：`poll_report` 工具实装（一次性快照读）；起 `call_fn` /
+//! `hook_capture` 实装——call_fn 整数参校验+ 看门狗超时；hook_capture
+//! 全锚幂等订阅+ 拉取解码回流 + output.dest 报表渲染。
 
 use std::sync::Arc;
 
@@ -85,7 +85,7 @@ impl ZiweiDynamicTool {
             .ok_or_else(|| nemesis_ziwei::session::SESSION_MANAGER_NOT_ASSEMBLED_MSG.to_string())
     }
 
-    /// call_fn 执行体（.1）：统一实现下沉 runtime（与 WSAPI invoke 同源），
+    /// call_fn 执行体：统一实现下沉 runtime（与 WSAPI invoke 同源），
     /// 这里只做 addr 模板解析 + 入参 JSON + 工具身份装饰。
     #[cfg(windows)]
     async fn exec_call_fn(
@@ -117,7 +117,7 @@ impl ZiweiDynamicTool {
         Ok(serde_json::to_string(&obj).unwrap_or_default())
     }
 
-    /// hook_capture 执行体（.3/.5/.6）：统一实现下沉 runtime（与
+    /// hook_capture 执行体：统一实现下沉 runtime（与
     /// WSAPI invoke 同源），这里只做 addr 模板解析 + 工具身份装饰。
     #[cfg(windows)]
     async fn exec_hook_capture(&self, manager: &Arc<SessionManager>) -> Result<String, String> {
@@ -346,7 +346,7 @@ pub fn remove_profile_tools(agent_loop: &Arc<AgentLoop>) -> usize {
     removed
 }
 
-// ── ziwei_bridge 配置期向导元工具（.8）────────────────────────────────
+// ── ziwei_bridge 配置期向导元工具────────────────────────────────
 
 /// 配置期向导元工具名（唯一、常驻注册）。
 pub const BRIDGE_TOOL_NAME: &str = "ziwei_bridge";

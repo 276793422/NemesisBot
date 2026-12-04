@@ -308,6 +308,10 @@ async fn main() -> Result<()> {
     // This is crucial for Windows where async stdin can block the entire runtime
     run_cli_loop_thread(state_clone, config_for_input, cli_tx_clone);
 
+    // BUG-20261203-041: 原始 cli_tx 不 drop 则 cli_rx.recv() 永不返回 None，
+    // cli_rx_closed 恒假 → /quit 与 EOF 双路径挂死。
+    drop(cli_tx);
+
     // Wait for client task to complete
     // The client runs until /quit command or connection error
     if let Err(e) = client_handle.await {

@@ -70,7 +70,7 @@ fn r840_modify(rel: &str) -> FileChange {
     }
 }
 
-/// 按 真实写入形态摆行：user 行带 checkpoint_turn 标记。
+/// 按真实写入形态摆行：user 行带 checkpoint_turn 标记。
 fn r840_append(key: &str, role: &str, content: &str, turn: Option<usize>) {
     crate::chat_log::append_chat_log_meta(
         key,

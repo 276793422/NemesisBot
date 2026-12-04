@@ -183,7 +183,7 @@ pub(crate) fn print_gateway_banner(
 /// 形态（集群启动、`--relay` 纯中继服务端）必须**如实绑定**：worker 跨机
 /// 拉资产走 HTTP、桥接入与状态页走公网，绑定回环则 bundle 广告出去的
 /// LAN IP 全是空头支票（旧逻辑无条件翻译成 127.0.0.1，逼用户手工把 host
-/// 配成 LAN IP 才能跑通 场景；`--relay` 传 false 曾使 VPS 上 0.0.0.0
+/// 配成 LAN IP 才能跑通场景；`--relay` 传 false 曾使 VPS 上 0.0.0.0
 /// 被静默回环—— 真机验收修正）。单机场景维持保守回环绑定，
 /// dashboard 不无谓暴露局域网。展示地址（gateway state / banner / 浏览器
 /// URL）永远用可进地址栏的地址——0.0.0.0 不是合法浏览器地址。
@@ -204,7 +204,7 @@ pub(crate) fn web_bind_and_display_hosts(configured: &str, bind_all: bool) -> (S
 /// 对外资产基址 host 选择——只在 socket **真实监听所有网卡**（绑定
 /// unspecified 地址）时才广告 LAN IP（此时跨机可达为真，与 cluster 节点
 /// 注册挑 announce 地址同策略）；绑定回环或具体网卡时如实广告实际绑定
-/// 地址（回环绑定 + 广告 LAN IP = 承诺不可达 URL，正是 病灶）。
+/// 地址（回环绑定 + 广告 LAN IP = 承诺不可达 URL，正是病灶）。
 #[cfg_attr(
     not(all(feature = "board", feature = "cluster")),
     allow(dead_code) // 唯一调用点在 board+cluster 资产基址块；裁剪构建下不参与

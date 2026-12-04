@@ -68,6 +68,16 @@ pub fn tokenize_command(cmd: &str) -> Vec<String> {
 /// 引号感知（同 [`tokenize_command`]：单双引号内不切分；不支持引号内
 /// 反斜杠转义）。段各自 trim，空段（连续操作符）跳过。
 ///
+/// **单引号引号域按平台取舍**（BUG-20261203-047）：Windows 主执行路径
+/// 是 cmd.exe（消费方 `cmd /C` 直传原文），cmd **不认 `'`**——平衡单
+/// 引号内的 `|`/`&&` 在真实解析下是活操作符，quote-aware 单段假象曾让
+/// 审批记忆 auto-allow 整体击穿（`git status *` 规则罩住
+/// `git status 'x|calc.exe '`，弹卡审批被跳过）。Windows 上 `'` 按普通
+/// 字符进段、引号内操作符真切分（与下方盲切同方向：对齐真实解析器）；
+/// POSIX 执行路径（`sh -c`）单引号是真引号，保持引号感知（`sh` 下引号
+/// 内操作符确实不是操作符，单段 = 真实语义）。双引号两平台同语义
+/// （cmd 与 sh 都认 `"`），引号域不变。
+///
 /// **引号不闭合 → 退 quote-blind 盲切**（复检批改向）：视引号为普通字符
 /// 照切操作符。方向论证：不平衡引号在 POSIX shell 本身就是残命令（bash
 /// 等 EOF 直接失败，切错无害）；在 cmd.exe（本项目 Windows 主执行路径）
@@ -86,20 +96,28 @@ pub fn tokenize_command(cmd: &str) -> Vec<String> {
 /// - 归约（[`crate::approval_rules::pattern_for`]）：复合命令不构成
 ///   前缀规则（单一 pattern 表达不了全段语义，宁拒绝不放宽）。
 pub fn command_segments(cmd: &str) -> Vec<String> {
-    let (segments, balanced) = scan_segments(cmd, true);
+    // 单引号引号域仅 POSIX：Windows（cmd.exe 执行路径）`'` 是字面量，
+    // 不进引号域（BUG-20261203-047）。
+    let single_quote_aware = !cfg!(target_os = "windows");
+    let (segments, balanced) = scan_segments(cmd, true, single_quote_aware);
     if balanced {
         return finish_segments(segments);
     }
     // 引号不闭合 → quote-blind 盲切（fail-closed 方向：deny 侧宁可多切，
-    // 切错段至多伤 allow 自动放行 UX；不切则 deny 整体失明）。
-    let (segments, _) = scan_segments(cmd, false);
+    // 切错段至多伤 allow 自动放行 UX；不切则 deny 整体失明）。Windows 下
+    // `"` 不闭合同样走此臂（`'` 已按字面量进段，不影响 balanced 判定）。
+    let (segments, _) = scan_segments(cmd, false, false);
     finish_segments(segments)
 }
 
 /// 引号感知（`quote_aware=true`）或盲切（`false`）的一遍扫描。返回
 /// （原始段列表，引号是否闭合）。`quote_aware=false` 时 `'`/`"` 按普通
 /// 字符进段——盲切模式不存在「引号内」概念，操作符一律切。
-fn scan_segments(cmd: &str, quote_aware: bool) -> (Vec<String>, bool) {
+///
+/// `single_quote_aware=false`（Windows/cmd.exe 形态）时 `'` 视同普通
+/// 字符（cmd 不认单引号），只有 `"` 进引号域；`quote_aware=false` 时
+/// 本参数无效果（盲切无引号概念）。
+fn scan_segments(cmd: &str, quote_aware: bool, single_quote_aware: bool) -> (Vec<String>, bool) {
     let mut segments = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
@@ -109,12 +127,13 @@ fn scan_segments(cmd: &str, quote_aware: bool) -> (Vec<String>, bool) {
     let mut chars = cmd.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
-            '\'' | '"' if quote_aware => {
-                if ch == '\'' && !in_double {
-                    in_single = !in_single;
-                } else if ch == '"' && !in_single {
-                    in_double = !in_double;
-                }
+            '\'' if quote_aware && single_quote_aware && !in_double => {
+                in_single = !in_single;
+                cur.push(ch);
+                prev_char = Some(ch);
+            }
+            '"' if quote_aware && !in_single => {
+                in_double = !in_double;
                 cur.push(ch);
                 prev_char = Some(ch);
             }

@@ -1,4 +1,4 @@
-//! NemesisBot Loop Module —— 自配速 durable loop（质变计划 项5）。
+//! NemesisBot Loop Module —— 自配速 durable loop（质变计划项5）。
 //!
 //! 「任务从跑完即退变 agent 自己规划节奏、跨重启持续自驱」。
 //!

@@ -277,6 +277,17 @@ fn pinned_no_redirect_client(url: &str, ips: &[std::net::IpAddr]) -> Option<reqw
     )
 }
 
+/// BUG-20261204-014：重定向注记构造（双侧脱敏）——Location 是服务端控制
+/// 内容（签名重定向 `Location: https://cdn/…?token=…` 的 query 凭据与 url
+/// 同罪；图片管线无任意外部文本通道，本注记是唯一入口）。
+fn redirect_note(url: &str, location: &str) -> String {
+    format!(
+        "[图片未附加: URL 重定向未跟随（防 SSRF 绕过）{} → {}]",
+        nemesis_utils::sanitize::sanitize_url_for_log(url),
+        nemesis_utils::sanitize::sanitize_url_for_log(location),
+    )
+}
+
 /// T9（多模态 goal 2026-09-03）：URL media 预取——把 http(s) 引用改为本地
 /// 路径引用，随后统一走同步附加链（验真/安全闸/hash 审计/去重/历史持久化
 /// 全复用，URL 项不新增旁路）。
@@ -294,6 +305,8 @@ fn pinned_no_redirect_client(url: &str, ips: &[std::net::IpAddr]) -> Option<reqw
 /// 通过 → 落 `uploads_dir/url_{hash8}_{millis}.{ext}` 并改写为路径引用；
 /// 失败 → 诚实注明 `[图片未附加: ...]` 并从 media 中移除（调用方合并注记）。
 /// 同批同 URL 只拉一次（复用同一落盘路径，附加层照常跨来源去重）。
+/// BUG-20261204-014：全部失败注记与成功日志的 URL 显示形态过脱敏
+/// （046 同罪横扫收尾，逻辑判定仍用原始 url）。
 pub async fn fetch_url_media(
     media: &[nemesis_types::channel::MediaAttachment],
     uploads_dir: &Path,
@@ -350,6 +363,10 @@ pub async fn fetch_url_media(
             });
             continue;
         }
+        // BUG-20261204-014：全部失败注记的 URL 显示形态统一过脱敏（046 只
+        // 收敛了 send/status 两臂；注记进模型上下文+会话日志，URL query
+        // 凭据不进注记，与 046 同罪同治）。逻辑判定仍用原始 url。
+        let url_disp = nemesis_utils::sanitize::sanitize_url_for_log(url);
 
         // 1) SSRF 闸（Layer 6 同源 Guard；None = 直通，同管线三态语义）。
         //    S2（2026-09-04 四轮盲审）：验证过的 IP 取回并钉死到下载
@@ -361,7 +378,7 @@ pub async fn fetch_url_media(
                 Ok(ips) if ips.is_empty() => None,
                 Ok(ips) => pinned_no_redirect_client(url, &ips),
                 Err(e) => {
-                    notes.push(format!("[图片未附加: SSRF 拦截 {} ({})]", url, e));
+                    notes.push(format!("[图片未附加: SSRF 拦截 {} ({})]", url_disp, e));
                     continue;
                 }
             }
@@ -388,7 +405,7 @@ pub async fn fetch_url_media(
                 Err(e) => {
                     notes.push(format!(
                         "[图片未附加: 下载 client 构建失败 {} ({})]",
-                        url, e
+                        url_disp, e
                     ));
                     continue;
                 }
@@ -431,11 +448,7 @@ pub async fn fetch_url_media(
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("?");
-            notes.push(format!(
-                "[图片未附加: URL 重定向未跟随（防 SSRF 绕过）{} → {}]",
-                nemesis_utils::sanitize::sanitize_url_for_log(url),
-                location
-            ));
+            notes.push(redirect_note(url, location));
             continue;
         }
         let content_type = resp
@@ -455,7 +468,7 @@ pub async fn fetch_url_media(
         {
             notes.push(format!(
                 "[图片未附加: 图片超过 25MB 上限 (Content-Length {len} 字节): {}]",
-                url
+                url_disp
             ));
             continue;
         }
@@ -481,13 +494,18 @@ pub async fn fetch_url_media(
             }
         }
         if let Some(e) = read_err {
-            notes.push(format!("[图片未附加: URL 响应读取失败 {} ({})]", url, e));
+            // BUG-20261204-014：读体错误串同样嵌 URL（046 同罪），过真相源。
+            notes.push(format!(
+                "[图片未附加: URL 响应读取失败 {} ({})]",
+                url_disp,
+                nemesis_utils::http_redact::reqwest_error_for_log(&e)
+            ));
             continue;
         }
         if overflow {
             notes.push(format!(
                 "[图片未附加: 图片超过 25MB 上限（流式读取中止）: {}]",
-                url
+                url_disp
             ));
             continue;
         }
@@ -495,11 +513,11 @@ pub async fn fetch_url_media(
         // 3) 验真：非空 + magic（与落盘图片同一张签名表）。
         //    （大小上限已由上方流式读取保证恒 ≤ 25MB，不再重复检查。）
         if bytes.is_empty() {
-            notes.push(format!("[图片未附加: URL 响应为空 {}]", url));
+            notes.push(format!("[图片未附加: URL 响应为空 {}]", url_disp));
             continue;
         }
         if !image_path_detector::sniff_magic(&bytes) {
-            notes.push(format!("[图片未附加: URL 内容不是图片 {}]", url));
+            notes.push(format!("[图片未附加: URL 内容不是图片 {}]", url_disp));
             continue;
         }
 
@@ -527,18 +545,19 @@ pub async fn fetch_url_media(
             if let Err(e) = std::fs::create_dir_all(uploads_dir) {
                 notes.push(format!(
                     "[图片未附加: 创建 uploads 目录失败: {} ({})]",
-                    e, url
+                    e, url_disp
                 ));
                 continue;
             }
             dir_ready = true;
         }
         if let Err(e) = std::fs::write(&dest, &bytes) {
-            notes.push(format!("[图片未附加: 落盘失败 {} ({})]", url, e));
+            notes.push(format!("[图片未附加: 落盘失败 {} ({})]", url_disp, e));
             continue;
         }
         tracing::info!(
-            url = %url,
+            // BUG-20261204-014：info 级落日志文件，URL query 凭据不进日志。
+            url = %url_disp,
             file = %dest.display(),
             "[ImageAttach] URL image fetched"
         );

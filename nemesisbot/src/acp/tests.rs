@@ -20,7 +20,7 @@ use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 #[test]
 fn tool_kind_mapping_conservative() {
     assert_eq!(map_tool_kind("exec"), "execute");
-    assert_eq!(map_tool_kind("async_shell"), "execute");
+    assert_eq!(map_tool_kind("exec_async"), "execute");
     assert_eq!(map_tool_kind("read_file"), "read");
     assert_eq!(map_tool_kind("grep"), "read");
     assert_eq!(map_tool_kind("write_file"), "edit");

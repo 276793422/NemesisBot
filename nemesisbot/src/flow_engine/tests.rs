@@ -712,6 +712,9 @@ fn mark_running_retry_clears_stale_finished_and_error() {
     assert!(inst.steps[0].finished_at_ms.is_some());
     assert!(inst.steps[0].error.is_some());
     // 第 2 轮：重试开跑 → 残留清零，时间线不再出现 finished < started。
+    // now_ms 毫秒粒度：两轮连续快跑可落同一毫秒（ET CI Linux shard
+    // 实录，assert_ne 变毫秒彩票）→ 按本文件惯例 sleep 50ms 强制错开。
+    std::thread::sleep(std::time::Duration::from_millis(50));
     mark_running(&flows, &mut inst);
     assert_eq!(inst.steps[0].status, StepStatus::Running);
     assert!(inst.steps[0].finished_at_ms.is_none());
@@ -953,7 +956,7 @@ fn answer_confirm_gate_semantics() {
     let inst = inst_with_steps("tpl", &[("deliver", KIND_PUBLISH, "manual", "")]);
     flows.save(&inst).unwrap();
 
-    // 无 gate 步骤 / 非 Pending / 已完成 / 停车 都诚实报错。
+    // 无 gate 步骤 / 非 Pending / 已完成 / 停车都诚实报错。
     let mut nogate = inst_with_steps("tpl", &[("s", KIND_LAND, "", "")]);
     nogate.instance = "NG".to_string();
     flows.save(&nogate).unwrap();
@@ -2398,7 +2401,7 @@ fn eval_filter_json_path_and_literal() {
 }
 
 // ---------------------------------------------------------------------------
-// plugin 步骤（guest step， 批）：出参四态解析 + 入参投影 +
+// plugin 步骤（guest step，批）：出参四态解析 + 入参投影 +
 // 模板校验 plugin 引用面（自由函数级）。投递链路真组件 e2e 归
 // nemesis-plugins-wasm 的 stepdemo 夹具（tests/e2e_guest.rs）；estop 冻结
 // 由 flow tick loop 天然继承（无新闸），不另设用例。

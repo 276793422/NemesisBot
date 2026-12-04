@@ -2,7 +2,7 @@
 //!
 //! 与 tests / s10b_tests 互补，聚焦仍缺的确定性臂：
 //! - `require_team_memory_store`：board 缺席的诚实报错臂
-//! - team_memory 命令组（.5，master board.db）：team.list 的 scope/
+//! - team_memory 命令组（master board.db）：team.list 的 scope/
 //!   include_deprecated 提取、team.search、team.set_deprecated、team.remove
 //! - `migrate_legacy_vector_store` 的旧树一次性拷贝成功臂
 //! - entries.get / entries.delete 的 JSONL 兜底路径：store 缺失臂、

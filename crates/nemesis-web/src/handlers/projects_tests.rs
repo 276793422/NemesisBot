@@ -447,7 +447,7 @@ async fn projects_list_create_remove_rename_route_through_bridge() {
         .expect("remove returns payload");
     assert_eq!(out["removed"]["id"], new_pid);
     // 后端 note 是事后陈述（「未删除」）；「不删除」是前端确认弹窗的事前
-    // 承诺文案（goal F-10， 面），两表面不同。
+    // 承诺文案（goal F-10，面），两表面不同。
     assert!(out["note"].as_str().unwrap().contains("未删除"));
     let err = h
         .handle_cmd(

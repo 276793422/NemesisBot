@@ -392,7 +392,7 @@ async fn bb4_local_missing_write_rejected_readonly_degrades() {
 
 // ===========================================================================
 // （quality-hardening goal 冲刺）：cmd_new 的 EOF 取消臂（stdin 管道
-// EOF → ask 返回 "" → kind 默认 1 → 路径空 → bail）+ run() 非 的正常
+// EOF → ask 返回 "" → kind 默认 1 → 路径空 → bail）+ run() 的正常
 // 分发臂（既有测试只跑过 local-missing 分支）。env home 隔离。
 // ===========================================================================
 
@@ -720,7 +720,7 @@ mod r9_wizard_pipeline {
         }
     }
 
-    /// 建 home 的隔离工作区 + 二进制；home 不建会被 写命令 bail。
+    /// 建 home 的隔离工作区 + 二进制；home 不建会被写命令 bail。
     /// 二进制解析不了（未构建 / 非 Windows）→ None（调用方 SKIP 早退）。
     fn r9_ws() -> Option<(
         test_harness::TestWorkspace,
@@ -1032,7 +1032,7 @@ mod r10_wizard_deep_branches {
         }
     }
 
-    /// 建 home 的隔离工作区 + 二进制（home 不建会被 写命令拦停）。
+    /// 建 home 的隔离工作区 + 二进制（home 不建会被写命令拦停）。
     fn r10_ws() -> Option<(
         test_harness::TestWorkspace,
         std::path::PathBuf,

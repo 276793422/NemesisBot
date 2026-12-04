@@ -312,7 +312,7 @@ pub(crate) struct MemoryState {
 
 /// 安全/应急六槽收拢（SecurityState）：security_plugin（cfg 门）、
 /// checkpoint_store（编辑安全网快照）、estop（全局急停）、approval/question
-/// responder（/ 响应端）、question_asker（发起端）原字段逐字迁入，
+/// responder（响应端）、question_asker（发起端）原字段逐字迁入，
 /// 锁类型不变；访问经 `self.security.<field>`。setter
 /// （`set_security_plugin`/`set_estop`/`set_checkpoint_store`/
 /// `set_approval_responder`/`set_question_responder`/`set_question_asker`）
@@ -371,7 +371,7 @@ pub(crate) struct SecurityState {
     /// 免打扰运行时态（Part 2，security feature）：gateway
     /// 注入与 auditor / web security handler 同一 Arc（editor_access
     /// 同款双注入）。（循环干预阶梯起 `check_escalation`
-    /// 不再读它——终级卡不可自动批；auditor 侧 直批块走 nemesis-security
+    /// 不再读它——终级卡不可自动批；auditor 侧直批块走 nemesis-security
     /// 内部同 Arc。本槽保留=注入面不破坏，仅测试消费。）
     #[cfg(feature = "security")]
     pub(crate) approval_auto:
@@ -509,7 +509,7 @@ pub struct AgentLoop {
     #[allow(dead_code)]
     queue_size: usize,
     /// 件4：纪律闭环共享态。None = 未启用
-    /// （`agents.discipline.enabled=false`， 灰度默认关）——闸/证伪钩子
+    /// （`agents.discipline.enabled=false`，灰度默认关）——闸/证伪钩子
     /// 不注册、`/discipline` 提示未启用。字段本体在根（工厂构造后经
     /// `set_discipline` 注入，admission gate 与钩子各自借出 Arc）。
     pub(crate) discipline:
@@ -626,7 +626,7 @@ pub struct AgentLoop {
     /// session_key 分桶。dispatch 瀑布（`preview_all` 处）顺带收集（独立于
     /// checkpoint 是否挂载）；`run_agent_loop_internal` 在 assistant 最终
     /// 回复落盘时 drain+去重，写进 chat_log jsonl 行的 `file_changes` 字段
-    /// （消息↔文件变更映射； 会话级 diff 查看器的数据源）。Arc 外壳：
+    /// （消息↔文件变更映射；会话级 diff 查看器的数据源）。Arc 外壳：
     /// dispatch 瀑布闭包是 `Fn`（'static），须经 Arc 捕获共享。清理时点 =
     /// drain（写后即清）+ turn 开始兜底清（上轮异常短路未走到落盘也不残留
     /// 到本轮）；steer 注入不重入 `run_agent_loop_internal`，正在跑的 turn
@@ -788,7 +788,7 @@ pub struct AgentLoop {
     /// 恒回落注册表原文（字节不变）。缺省 Classic。
     prompt_system: parking_lot::RwLock<crate::prompt::PromptSystem>,
     /// （devtool-upgrade）：分层价目表（workspace/data）。三级
-    /// context_window 解析链的第 级——config 未显式配置 `context_window`
+    /// context_window 解析链的第级——config 未显式配置 `context_window`
     /// 时按价目表 `max_input_tokens` 猜。`None`（未注入/打开失败）→ 直接落到
     /// fallback（[`FALLBACK_CONTEXT_WINDOW`]）。
     pricing_store: parking_lot::RwLock<Option<std::sync::Arc<nemesis_data::PricingStore>>>,
@@ -1849,7 +1849,7 @@ mod recovery_effort_tests;
 // 中间轮逐条发布 + 观察者通道与 chat 事件 Vec 隔离 + 空正文轮不发）。
 #[cfg(test)]
 mod round_text_tests;
-// canvas 终答检出/回灌自纠/预算放行 轮级测试。
+// canvas 终答检出/回灌自纠/预算放行轮级测试。
 #[cfg(test)]
 mod canvas_turn_tests;
 // 免打扰（Part 2）：wiring 注入/判定回环 +

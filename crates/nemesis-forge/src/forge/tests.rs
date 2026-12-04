@@ -2575,12 +2575,12 @@ async fn test_learn_disabled_cycle_keeps_semantic_call() {
 }
 
 // ---------------------------------------------------------------------------
-// 0=关 惯例（复查）
+// 0=关惯例（复查）
 // ---------------------------------------------------------------------------
 
-/// 0=关 惯例（缺陷 22）：reflection.interval_secs=0 → 反思循环不 spawn。
+/// 0=关惯例（缺陷 22）：reflection.interval_secs=0 → 反思循环不 spawn。
 /// 旧实现 `elapsed >= 0` 恒真 = 每秒一轮反思（use_llm=true 时每秒一次 LLM
-/// 调用）——本仓 0=关 惯例下用户设 0 的意图是关闭循环。回归钉咬合：摘掉
+/// 调用）——本仓0=关惯例下用户设 0 的意图是关闭循环。回归钉咬合：摘掉
 /// start() 的 interval==0 守卫，本测试必红（~1.2s 首轮反思即写报告）。
 #[tokio::test]
 async fn test_start_reflect_interval_zero_disables_reflection_loop() {

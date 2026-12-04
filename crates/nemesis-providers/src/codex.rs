@@ -183,7 +183,7 @@ impl CodexProvider {
                         input_items.push(serde_json::json!({
                             "type": "message",
                             "role": "user",
-                            // 该 provider 未实现 vision 数组 → 图像按 诚实降级
+                            // 该 provider 未实现 vision 数组 → 图像按诚实降级
                             "content": msg.content.to_prompt_text_with_image_note()
                         }));
                     }

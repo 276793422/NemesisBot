@@ -20,7 +20,7 @@ fn preview_line(line: &str, max_chars: usize) -> String {
 }
 
 /// 带行号的文件内容预览：≤60 行全量；更长则 head 30 + 省略标记 + tail 15
-/// （与实施计划 一致）。超长行截断到 200 字符。
+/// （与实施计划一致）。超长行截断到 200 字符。
 fn numbered_preview(content: &str) -> String {
     let total = content.lines().count();
     let mut out = String::new();

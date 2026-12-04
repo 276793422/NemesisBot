@@ -50,7 +50,7 @@ pub mod code_run;
 pub mod context;
 /// 委派持续操控：delegate 四工具 + 协议 adapter（claude
 /// stream-json / codex app-server）。运行闸 `agents.delegate.enabled`（默认
-/// 关）+ CLI 在场探测；复用 后台注册表复用件；estop 联动。
+/// 关）+ CLI 在场探测；复用后台注册表复用件；estop 联动。
 pub mod delegate_registry;
 pub mod discipline;
 pub mod estop;

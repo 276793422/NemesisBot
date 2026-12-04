@@ -2,7 +2,7 @@
 // read_all/read_recent/count/clear/cleanup).
 //
 // 聚合 API（append_aggregated/read_aggregated/get_top_patterns/get_stats/
-// 每日限额/file_newer_than/walk_jsonl_files） 随生产代码整体移除
+// 每日限额/file_newer_than/walk_jsonl_files）随生产代码整体移除
 // （审计 -a），对应测试同步删除。
 
 use super::*;

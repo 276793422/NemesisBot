@@ -1076,3 +1076,42 @@ async fn resp_line_multibyte_boundary_not_split_by_lossy() {
     assert!(line.starts_with("你你"), "line: {line:?}");
     assert!(line.contains('\u{FFFD}'), "line: {line:?}");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261204-004 横向：请求写入必须在 per-call 超时罩内
+// ---------------------------------------------------------------------------
+
+/// BUG-20261204-004 横向回归锁（stdio 路径）：请求行写入 stdin 必须与读
+/// 响应同罩 per-call 超时。假子进程（.bat → ping）永不读 stdin，>64KB
+/// 请求行顶满匿名管道缓冲 → 旧形态 write_all 永久阻塞、读侧超时永不开始。
+/// 修复后 call 在 with_timeout（3s）内诚实返回 timed out；旧形态外层 20s
+/// 哨兵先火 = 红（哨兵避免挂死整个测试套件）。
+#[cfg(windows)]
+#[tokio::test]
+async fn stdio_write_backpressure_is_bounded_by_call_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    // 纯 cmd 忙循环：不读 stdin、不派生子进程（kill 即释放管道句柄——
+    // ping 形态的孤儿子进程会让阻塞写线程挂到 ping 自然退出，runtime
+    // Drop 等它 join，测试多耗 20s+）。循环量远超外层哨兵 20s。
+    let bat = dir.path().join("stall.bat");
+    std::fs::write(&bat, "@for /l %%a in (1,1,50000000) do @rem\r\n").unwrap();
+    let ch = ExecutorChannel::new(bat, "/ws".into(), Arc::new(|| false))
+        .with_timeout(Duration::from_secs(3));
+    let big = "x".repeat(256 * 1024);
+    let args = format!(r#"{{"command": "{big}"}}"#);
+    let res = tokio::time::timeout(
+        Duration::from_secs(20),
+        ch.spawn_and_call("exec", &args, &req_ctx()),
+    )
+    .await;
+    let err = match res {
+        Ok(r) => r.expect_err("不读 stdin 的假子进程不可能应答"),
+        Err(_) => panic!(
+            "BUG-20261204-004：请求写入背压下 spawn_and_call 20s 仍未返回——stdin write_all 是无界 await（旧形态）"
+        ),
+    };
+    assert!(
+        err.contains("timed out"),
+        "应以 per-call 超时诚实收场，实际: {err}"
+    );
+}

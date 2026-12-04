@@ -920,10 +920,10 @@ fn concurrent_set_last_channel_last_snapshot_wins_on_disk() {
         let mgr = Arc::clone(&mgr);
         std::thread::spawn(move || mgr.set_last_channel("web:a").unwrap())
     };
-    // 事件驱动等 进入停顿窗口（"web:a" 已快照、未落盘；盲 sleep 时钟
-    // 假设在慢调度下会让 消费钩子、断言翻转——BUG-20261202-036）。
+    // 事件驱动等进入停顿窗口（"web:a" 已快照、未落盘；盲 sleep 时钟
+    // 假设在慢调度下会让消费钩子、断言翻转——BUG-20261202-036）。
     assert!(mgr.wait_save_delay_entered(), "h1 必须在超时内进入停顿窗口");
-    // 变异 "web:b" 并完整落盘（钩子已被 消费，无停顿）。
+    // 变异 "web:b" 并完整落盘（钩子已被消费，无停顿）。
     let h2 = {
         let mgr = Arc::clone(&mgr);
         std::thread::spawn(move || mgr.set_last_channel("web:b").unwrap())

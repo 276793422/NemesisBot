@@ -1,4 +1,4 @@
-//! recover —— 失效找回的逐锚重扫引擎（.3）。
+//! recover —— 失效找回的逐锚重扫引擎。
 //!
 //! 输入 = 旧 profile 锚集（中性 [`AnchorLite`] 形态，跨 crate 不耦合
 //! ziwei-profile）+ 新目标 exe 文件字节；输出 = 每锚命中判定 + 整体
@@ -86,7 +86,7 @@ pub fn load_image(file: &[u8]) -> Result<ImageMap, String> {
     ImageMap::new(pe_info, blobs).map_err(|e| format!("镜像组装失败：{e}"))
 }
 
-/// 逐锚重扫全流程（.3 主入口）。
+/// 逐锚重扫全流程（主入口）。
 pub fn rescan(file: &[u8], anchors: &[AnchorLite]) -> Result<RecoverVerdict, String> {
     let img = load_image(file)?;
     let imports = pe::parse_imports_file(file, &img.pe).unwrap_or_default();

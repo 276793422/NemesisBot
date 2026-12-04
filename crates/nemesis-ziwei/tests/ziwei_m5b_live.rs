@@ -116,7 +116,7 @@ async fn recover_confirm_regen_keeps_anchors_faithful() {
             exe_name: "dummy-draw.exe".into(),
             exe_path_hint: None,
             machine: Machine::X64,
-            file_sha256: Some("f".repeat(64)), // 与 无关——confirm 不看 hash
+            file_sha256: Some("f".repeat(64)), // 与 V1 无关——confirm 不看 hash
             version_resource: Default::default(),
             verify_policy: VerifyPolicy::HashOrVersion,
         },

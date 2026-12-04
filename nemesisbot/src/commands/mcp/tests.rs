@@ -1156,7 +1156,7 @@ mod wave_b {
     /// cmd_add 对既有 servers 数组的两条路径：
     /// 相位1 无重名 → for 完整扫描掉落（289/291）、push 追加成功、
     /// 主开关 false→true 翻转并写盘 —— 这是有数组时的正常路径，
-    /// 与下方 可疑点（无数组时静默丢弃）互为对照。
+    /// 与下方可疑点（无数组时静默丢弃）互为对照。
     /// 相位2 重名 → 扫描命中直接早退（285-288）：不追加、不覆盖旧条目、
     /// 主开关保持原值不翻转。
     #[test]
@@ -1339,7 +1339,7 @@ for line in sys.stdin:
     }
 
     /// cmd_test：tools/list 返回 JSON-RPC error 对象 → list_tools Err →
-    /// 「Tools: error -...」臂（391）；随后 close 正常。
+    /// 「Tools: error - ...」臂（391）；随后 close 正常。
     #[tokio::test]
     async fn wave_b_cmd_test_tools_error_response_prints_error_line() {
         if !s11b_have_python() {

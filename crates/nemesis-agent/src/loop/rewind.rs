@@ -396,7 +396,7 @@ impl AgentLoop {
             .await
     }
 
-    /// 行动代理 撤销一等动词后端：回退**最后一个用户轮**。
+    /// 行动代理撤销一等动词后端：回退**最后一个用户轮**。
     /// 语义 = 把 jsonl 截到最后一个 user 行之前（该 user 行及其回复一并移
     /// 除）+ 文件还原到该轮开始前的 checkpoint 态 + 压 undo 栈（redo 可反
     /// 向）。与 [`Self::rewind_to_message`] 共享 [`Self::rewind_from_cut`]
@@ -665,7 +665,7 @@ impl AgentLoop {
         // undo 依据采集：forward（redo 前向恢复目标）必须在任何突变前读
         // （truncate_from 会清掉 turn ≥ restore 的索引，兜底 latest 要趁
         // 索引还在时读）；post 基线相反——必须在 scoped 截断**之后**读
-        // （见步骤 1， 口径修复）。
+        // （见步骤 1，口径修复）。
         let forward_tree = match self.attached_checkpoint() {
             // redo 前向恢复目标 = rewind 时刻的实时 tree（begin 树只到
             // 各 turn 开始态，最后一个 turn 的变更只在实况里）。仅文件

@@ -49,7 +49,7 @@ pub async fn run(action: PersonaAction, _home: &str, workspace: &str) -> Result<
 // Local commands (synchronous)
 // ---------------------------------------------------------------------------
 
-/// persona id 路径安全闸——复用 技能 slug 验证器单一真相源（拒路径
+/// persona id 路径安全闸——复用技能 slug 验证器单一真相源（拒路径
 /// 分隔符/`..`/`:`/Windows 保留名/尾点尾空格）。CLI install/remove 对
 /// `personas/{id}` 是裸 `join`（web 面同路径有 `resolve_path` 兜底，CLI
 /// 此前无任何闸）：远端树里合法存在的 `..\x.md` 文件名（git/Linux 允许
@@ -179,7 +179,7 @@ fn cmd_activate(workspace: &std::path::Path, name: &str) -> Result<()> {
     // 人格文件后把激活标记写成非法名）。
     validate_persona_id(name)?;
     // 与 web 面同源的完整生命周期（归档当前人格 → 清理根 → 恢复目标 →
-    // 原子写标记； 前 CLI 简化版只拷 4 个.md 不归档，
+    // 原子写标记；前 CLI 简化版只拷 4 个.md 不归档，
     // 运行期 memory 滞留根目录，下次 web 切换时被归档进错误人格目录）。
     nemesis_web::handlers::persona::activate_persona_workspace(&workspace.to_string_lossy(), name)
         .map_err(anyhow::Error::msg)?;

@@ -105,7 +105,7 @@ pub(super) fn review_still_relevant(
     false
 }
 
-/// 经验落库（.5 蒸馏写闸；子单/父单评审共用统一定义）。空壳条目
+/// 经验落库（蒸馏写闸；子单/父单评审共用统一定义）。空壳条目
 /// 丢弃；失败只 warn 不炸评审流程。
 pub(super) fn store_experience(
     store: &nemesis_board::BoardStore,
@@ -229,12 +229,12 @@ pub(super) fn render_artifacts_evidence_core(
     section_title: &str,
     dir_excluded: &dyn Fn(&str, &str) -> bool,
 ) -> String {
-    /// 内容节选的文件大小上限（字节）。 项目收口误升级
+    /// 内容节选的文件大小上限（字节）。项目收口误升级
     /// 根修：旧值 8KB 把最终验收报告（白盒 12.9KB）整文件排除在节选外。
     const CONTENT_MAX_BYTES: u64 = 64 * 1024;
     /// 附内容节选的文件数上限（prompt 爆炸硬帽）。
     const CONTENT_MAX_FILES: usize = 24;
-    /// 清单展示条目上限（超出诚实截断注记）。 四轮根修：200 在
+    /// 清单展示条目上限（超出诚实截断注记）。四轮根修：200 在
     /// 真实项目（docs 122 件 + src/styles/test）上把 walk 掐断在 test/ 第 3
     /// 个文件——评审员以「报告引用的测试源文件不在清单」为据判交付不一致，
     /// 实为清单残缺。提到 400 覆盖真实项目全树；超过仍有诚实注记兜底。

@@ -1,4 +1,4 @@
-//! 子进程侧幂等账（在途工具调用 kill -9 语义； 两相账：2026-10-18
+//! 子进程侧幂等账（在途工具调用 kill -9 语义；两相账：2026-10-18
 //! 三方复评）。
 //!
 //! persistent 执行体（`NEMESISBOT_EXECUTOR_AGENT_ID` 在场且非空）对工具调用
@@ -349,9 +349,9 @@ impl Journal {
 }
 
 /// 追加一行到账本（建目录 + append + flush + fsync）。record/record_intent
-/// 共用。fsync（①断电级收口， 三步计划）：意图/完成行落盘即持久
+/// 共用。fsync（①断电级收口，三步计划）：意图/完成行落盘即持久
 /// ——断电窗口不再丢最近几行账（丢意图 = 监督器重启重发无账可查 → 副作用
-/// 重放， 要防的退化正好从这回来）。sync 失败走既有 append 失败路径
+/// 重放，要防的退化正好从这回来）。sync 失败走既有 append 失败路径
 /// （durable=false + 闸），无新分支。
 fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {

@@ -658,7 +658,7 @@ fn last_system_comment_returns_latest_system_only() {
     );
 }
 
-/// list_dispatch_park_candidates：backlog/todo + planner 来源 或 ⏸ 暂缓
+/// list_dispatch_park_candidates：backlog/todo + planner 来源或 ⏸ 暂缓
 /// 系统评论 → 入选；普通 backlog / 终态 planner → 排除。
 #[test]
 fn dispatch_park_candidates_filter_by_origin_and_marker() {

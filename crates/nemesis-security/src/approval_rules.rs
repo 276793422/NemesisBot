@@ -3,7 +3,7 @@
 //! 「总是允许」规则表：`{op, pattern, action: "allow"}` 持久化在
 //! `<workspace>/config/approval_rules.json`（[`resolve_rules_path`]）。
 //! auditor 命中 require_approval 时先查本表，命中（且层级安全门放行）则
-//! 自动放行并在审计事件标注 `auto_by_rule`； 审批卡「总是允许」按钮
+//! 自动放行并在审计事件标注 `auto_by_rule`；审批卡「总是允许」按钮
 //! respond 时写入规则。读取走 `nemesis_config::HotReloader` 热载（模式照
 //! commands）——本模块只提供加载/保存/匹配纯函数，装载与消费在
 //! auditor（查）与 web_approval（写）。
@@ -13,7 +13,7 @@
 //! 精确匹配。层级安全：**CRITICAL 操作规则不生效**（永远人工）——唯一
 //! 豁免是 `process_exec`（前缀 pattern 本身就是作用域，这正是本机制的
 //! 存在意义；`cargo test` 批准 always → `cargo test --release` 自动放行、
-//! `cargo publish` 不放行，即 验收）。
+//! `cargo publish` 不放行，即验收）。
 
 use std::path::Path;
 
@@ -28,7 +28,7 @@ pub struct ApprovalRule {
     /// 操作类型（`process_exec` / `file_write` /...，与
     /// `OperationRequest.op_type` 字符串一致）。
     pub op: String,
-    /// 匹配 pattern：exec 类为 归约前缀（`cargo test *`），其余为完整
+    /// 匹配 pattern：exec 类为归约前缀（`cargo test *`），其余为完整
     /// target 精确串。
     pub pattern: String,
     /// 动作，v1 恒为 `allow`。
@@ -37,7 +37,7 @@ pub struct ApprovalRule {
     pub created_at: String,
 }
 
-/// exec 类操作：target 是命令行，pattern 走 归约。
+/// exec 类操作：target 是命令行，pattern 走归约。
 fn is_command_op(op: &str) -> bool {
     op == "process_exec" || op == "process_spawn"
 }
@@ -53,7 +53,7 @@ fn is_install_op(op: &str) -> bool {
 ///
 /// exec 类 → 归约前缀且**恒带 ` *`**（`cargo test --release` →
 /// `cargo test *`；`cargo publish` 归约后无参数也补 ` *`——「总是允许」
-/// 的意图是「这条命令 + 任意参数」，退化为精确串就丢了 前缀粒度；
+/// 的意图是「这条命令 + 任意参数」，退化为精确串就丢了前缀粒度；
 /// [`matches_rule`] 对带 ` *` 的 pattern 做 token 前缀匹配，裸命令照常
 /// 命中，无回退损失）。归约结果为空（target 全是 env 前缀）→ 空串
 /// （不构成规则——空 token 前缀若带 ` *` 会变成全放行，绝不产生）。
@@ -262,12 +262,12 @@ pub fn save_rules(path: &Path, rules: &[ApprovalRule]) -> Result<(), String> {
         .map_err(|e| format!("write rules {}: {e}", path.display()))
 }
 
-/// 规则落盘进程级串行闸（「总是允许」写入与 免打扰集群来源持久化
+/// 规则落盘进程级串行闸（「总是允许」写入与免打扰集群来源持久化
 /// 双写者共用——防 read-modify-write 交错 last-write-wins 丢规则）。
 static RULES_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// 层级安全门 + pattern 生成 + upsert + save **单一收口**（「总是允许」
-/// 与 免打扰集群来源持久化共用——写入语义单点，web_approval 的
+/// 与免打扰集群来源持久化共用——写入语义单点，web_approval 的
 /// save_always_rule 与 auditor auto-approve 都走这里）。config 家族写
 /// 串行锁在此叠加：approval_rules.json 的另一写者（security.approvals
 /// .clear）持 config_write_lock——双写者互斥（同类横扫四期）。
@@ -275,7 +275,7 @@ static RULES_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 ///
 /// 返回 `Some(pattern)` = 已落盘；`Ok(None)` = 层级门不过（CRITICAL 仅
 /// process_exec 豁免 + 安装类永不入规则），调用方 warn 忽略；`Err` = 写盘
-/// 失败（调用方裁决是否影响主流程—— 主流程批准已生效不回滚， 同）。
+/// 失败（调用方裁决是否影响主流程—— 主流程批准已生效不回滚，同）。
 pub fn persist_auto_allow_rule(
     path: &Path,
     operation: &str,

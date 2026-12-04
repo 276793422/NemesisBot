@@ -97,7 +97,7 @@ pub struct AgentRecord {
     pub tier: String,
     /// 运行时后端（恒 `process`；`vm` 预留）。
     pub runtime_backend: String,
-    /// 多租户主体（预留， 恒空串）。
+    /// 多租户主体（预留，恒空串）。
     pub principal: String,
     /// 归属节点 id（集群可寻址）。
     pub home_node: String,

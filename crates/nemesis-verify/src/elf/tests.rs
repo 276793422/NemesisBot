@@ -1,6 +1,6 @@
 //! ELF codec 单测（补测，quality-hardening goal 2026-08-25）。
 //!
-//! 与 pe/tests.rs 同理：此前 elf.rs 0 单测（基线 可疑点）。手工构造
+//! 与 pe/tests.rs 同理：此前 elf.rs 0 单测（基线可疑点）。手工构造
 //! 最小 ELF 字节流（ELF64 LE / ELF32 BE 双轴），钉住 L 的两个来源
 //! （PT_LOAD 段末尾 / section header table 末尾）、字节序处理、哈希
 //! 前缀语义与全部错误路径。

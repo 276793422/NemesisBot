@@ -493,7 +493,7 @@ fn convert_agent_md_empty_tools_when_no_tools_section() {
 // 覆盖率：shop.* 快乐路径离线覆盖。
 // GITHUB_API 是硬编码 const（persona.rs:25，无注入点），但三级缓存
 // （TREE_CACHE / FM_CACHE / CONTENT_CACHE）就是天然注入点——预填缓存后
-// fetch_tree 走 命中臂、fetch_agent_content 走 命中臂，全程无网络。
+// fetch_tree 走命中臂、fetch_agent_content 走命中臂，全程无网络。
 // 本文件是 persona 的子模块，可直接访问这些私有 static。
 // ============================================================
 
@@ -565,7 +565,7 @@ pub(crate) fn shop_ctx(dir: &tempfile::TempDir) -> RequestContext {
     }
 }
 
-/// 预填 树缓存 + frontmatter 缓存（browse/search 只依赖这两级）。
+/// 预填树缓存 + frontmatter 缓存（browse/search 只依赖这两级）。
 fn seed_tree_and_fm() {
     *TREE_CACHE.lock().unwrap() = Some(vec![
         ("engineering/rust-dev.md".to_string(), 100),
@@ -1438,4 +1438,109 @@ fn case_variant_remove_missing_dir_is_honest_not_found() {
     assert!(err.contains("not found"), "实际错误：{err}");
     // 原目录不受影响。
     assert!(resolve_path(ws, "personas/Coder").unwrap().exists());
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261204-035 回归锁：归档/拷贝面链接条目不物化——028「链接条目不透
+// 读」口径在 persona 拷贝族实现上的收编（R3970 对抗复审：016 只闭合了环维，
+// 文件链接 std::fs::copy 跟随把界外内容物化进工作区；archive 条目级无链接
+// 闸，junction 过 is_dir() 后以链接为根深拷界外树进归档目录）。
+// ---------------------------------------------------------------------------
+
+/// junction 免提权降级链：symlink_dir（开发者模式）→ mklink /J（任何用户）。
+#[cfg(windows)]
+fn make_dir_link_r3970(target: &std::path::Path, link: &std::path::Path) {
+    use std::os::windows::fs::symlink_dir;
+    if symlink_dir(target, link).is_ok() {
+        return;
+    }
+    let out = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("spawn cmd mklink");
+    assert!(
+        out.status.success(),
+        "创建 junction 失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+fn make_dir_link_r3970(target: &std::path::Path, link: &std::path::Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// 文件链接（Windows 需开发者模式/管理员：缺权返回 false，用例裁剪对应断言）。
+fn make_file_link_r3970(target: &std::path::Path, link: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+}
+
+/// 归档过滤臂：junction 条目不入列、junction 根界外条目不物化、文件链接
+/// 不跟随拷内容；真实条目不受影响。
+#[test]
+fn archive_session_dir_filtered_skips_link_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(src.join("real.jsonl"), b"{}").unwrap();
+    std::fs::write(outside.join("secret.txt"), b"TOPSECRET-CONTENT").unwrap();
+    make_dir_link_r3970(&outside, &src.join("jdir"));
+    let flink_ok = make_file_link_r3970(&outside.join("secret.txt"), &src.join("flink.jsonl"));
+
+    super::archive_session_dir_filtered(
+        &src,
+        &dst,
+        super::PersonaArchiveDirKind::SessionLogs,
+        &std::collections::HashSet::new(),
+    )
+    .unwrap();
+
+    assert!(!dst.join("jdir").exists(), "junction 条目不得作为目录拷入");
+    assert!(
+        !dst.join("jdir").join("secret.txt").exists(),
+        "junction 根界外条目不得经深拷物化进归档目录"
+    );
+    if flink_ok {
+        assert!(
+            !dst.join("flink.jsonl").exists(),
+            "文件链接不得跟随把界外目标内容拷进工作区"
+        );
+    }
+    assert!(dst.join("real.jsonl").exists(), "真实条目不受影响");
+}
+
+/// copy_dir_recursive 本体：016 已跳目录链接（环维），本锁补文件链接维
+///（cluster transfer 093「文件+目录链接一律 skip」同款口径）。
+#[test]
+fn copy_dir_recursive_skips_file_link_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(src.join("real.md"), b"body").unwrap();
+    std::fs::write(outside.join("secret.txt"), b"TOPSECRET-CONTENT").unwrap();
+    make_dir_link_r3970(&outside, &src.join("jdir"));
+    let flink_ok = make_file_link_r3970(&outside.join("secret.txt"), &src.join("flink.md"));
+
+    super::copy_dir_recursive(&src, &dst).unwrap();
+
+    assert!(!dst.join("jdir").exists(), "目录链接跳过（016 既有锁形态）");
+    if flink_ok {
+        assert!(!dst.join("flink.md").exists(), "文件链接不得跟随拷内容");
+    }
+    assert!(dst.join("real.md").exists(), "真实条目不受影响");
 }

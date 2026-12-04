@@ -67,7 +67,7 @@ fn level_rank(level: &str) -> u8 {
 }
 
 /// 单条记录对全部 conditions 求值（记录内 AND）。
-/// ⚠ 评估主路径不经过这里（assess 用预编译正则的内联循环，见 修复）——
+/// ⚠ 评估主路径不经过这里（assess 用预编译正则的内联循环，见修复）——
 /// 保留给单测直测求值原语语义（op 矩阵测试）。生产代码不要新增调用点，
 /// 要用就先确认与 assess 内联路径语义一致（两处同步改）。
 #[cfg_attr(not(test), allow(dead_code))]
@@ -604,7 +604,7 @@ fn regex_match_value(re: &regex::Regex, value: &serde_json::Value) -> bool {
 /// 读 JSONL（driver_events.jsonl）：每行一个 JSON 对象；文件缺失 → Err；
 /// 单行解析失败跳过（截断的尾行不该废掉整份报告）。
 /// 但**全部 `{` 开头的行都解析失败** = 文件损坏 → Err（返回 Ok(空) 会让
-/// 零事件参与求值、完整性字段又正常 → 误判"安全"——正是 要防的）。
+/// 零事件参与求值、完整性字段又正常 → 误判"安全"——正是要防的）。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn read_jsonl(dir: &Path, name: &str) -> Result<Vec<serde_json::Value>> {
     let p = dir.join(name);

@@ -11,7 +11,7 @@
 //!
 //! - 任务来源：位置参数，或 `-` / 缺省 = 从 stdin 读（管道友好）。
 //! - `--workspace DIR`：工作区覆盖（config.json 仍从 home 解析）。
-//! - `--mode plan|build`： 双模式，plan 只读 + plans/ 写放行。
+//! - `--mode plan|build`：双模式，plan 只读 + plans/ 写放行。
 //! - `--model ALIAS`：本次运行覆盖模型（须在 model_list 内）。
 //! - `--format json`： NDJSON 事件流（schema 见
 //!   `k2-ndjson-event-stream-schema`）——
@@ -231,7 +231,7 @@ pub fn serialize_terminal_events(events: &[nemesis_agent::types::AgentEvent]) ->
 /// headless 进程的急停态绑定：进程级共享 EstopState + 跨进程跟随器一次性
 /// spawn（幂等）。此前 `..Default::default()` 给本进程一个**孤立**的新建
 /// EstopState——loop 的急停闸全部在位却永远无人触发，gateway 全局急停对
-/// headless 不可达（与 修复的 mcp-serve/acp 同一缺陷类，本入口
+/// headless 不可达（与修复的 mcp-serve/acp 同一缺陷类，本入口
 /// 被遗漏）。绑定 `shared_estop()` 后，gateway 急停经 `/api/internal`
 /// 镜像进来；无 gateway（gateway.json 缺失 / web_port=0）时 discover=None
 /// 纯 no-op，headless 行为零变化。
@@ -339,7 +339,7 @@ pub async fn run(
 
     // 3.5 事件通道（broadcast——Some 时工厂给 AgentLoop 装 ToolEventHook）：
     //     json 模式消费 tool_start/tool_end 实时流；`--thinking` 消费
-    //     RoundText 的轮级 reasoning。两者都不需要时保持 形态 None =
+    //     RoundText 的轮级 reasoning。两者都不需要时保持形态 None =
     //     零 hook 开销。
     let (agent_event_tx, event_rx) = if v.format == OutputFormat::Json || v.thinking {
         let (tx, rx) = tokio::sync::broadcast::channel(256);

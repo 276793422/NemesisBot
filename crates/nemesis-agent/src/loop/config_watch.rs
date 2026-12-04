@@ -482,8 +482,8 @@ impl AgentLoop {
     ///
     /// ⚠ 循环干预阶梯：`check_escalation` 改走无 config 闸的
     /// 终级卡（全会话默认行为），本读取器**不再被生产消费**——键保留解析
-    /// （老 config 不炸）， 的历史消费方 `ask_doom_loop_approval` 保留可
-    /// 调用（禁止删除，见其注释块）。若未来复用 卡，本读取器即闸。
+    /// （老 config 不炸），其历史消费方 `ask_doom_loop_approval` 保留可
+    /// 调用（禁止删除，见其注释块）。若未来复用卡，本读取器即闸。
     #[allow(dead_code)]
     pub(crate) fn current_doom_loop_approval(&self) -> bool {
         let Some(v) = self.config_generation() else {
@@ -496,7 +496,7 @@ impl AgentLoop {
     }
 
     /// （profession-capability-evolution）：职能工具围栏总开关
-    /// `agents.profession_tool_fence` 世代快照读（模式的 世代化形态
+    /// `agents.profession_tool_fence` 世代快照读（模式的世代化形态
     /// ——以 config.json 为准，dashboard/CLI 改键下轮生效）。
     /// 缺省 **true**（围栏开）——关闭 = B 端任务装配不写 `AgentConfig.tools`
     /// 白名单（供给/派发双闸的权威判据为空 = 不围），已围着的实例也照常
@@ -608,7 +608,7 @@ impl AgentLoop {
 
     /// `agents.defaults.<key>` 世代快照读（世代化，
     /// 同 [`Self::current_rate_limit_retries`] 口径）。解析失败或缺键 = 默认值。
-    /// 起 pub(crate)：loop/token_budget.rs 的 session_token_budget
+    /// pub(crate)：loop/token_budget.rs 的 session_token_budget
     /// 世代读复用同一配置来源。
     pub(crate) fn agents_defaults_u64(&self, key: &str, default: u64) -> u64 {
         let Some(v) = self.config_generation() else {
@@ -755,7 +755,7 @@ impl AgentLoop {
     /// 共用 `register_connector_governance` 装配（独占接管全覆盖）；**集群
     /// worker 不注入**（v1 决策：worker 不开行动面）。与
     /// `current_hidden_tools`（绝对闸）分开消费：独占闸在 dispatch 端是
-    /// 出处感知的（`connector-binding` 通道放行），两表混用会让 的
+    /// 出处感知的（`connector-binding` 通道放行），两表混用会让的
     /// 隐藏也被绑定回灌绕过。
     ///
     /// 层级闸（计划明文「总开关关 = 独占闸一并释放，全部回原生直通」）：
@@ -809,7 +809,7 @@ impl AgentLoop {
 
     /// 单工具是否被当前隐藏表命中（同一匹配器、同一现读——与 dispatch
     /// 端绝对闸同源）。pub 判定面——连接器镜像枚举（connector_tools）用它
-    /// 把 隐藏工具滤出镜像清单： 是绝对闸（任何出处都拒），镜像列出
+    /// 把隐藏工具滤出镜像清单：是绝对闸（任何出处都拒），镜像列出
     /// 也调不动，枚举面必须同源过滤（否则 find 列出、invoke 拒绝的死链）。
     pub fn tool_matches_hidden_config(&self, name: &str) -> bool {
         super::tool_defs::tool_name_matches_hidden(&self.current_hidden_tools(), name)
@@ -883,7 +883,7 @@ impl AgentLoop {
     /// （MOVE_TOOLS 全量并集会把 read_file/grep/list_dir/git 四个只读工具
     /// 也拦掉——与计划自己的供给白名单矛盾）：取「可变更外部状态」语义集
     /// = MOVE_TOOLS 去掉四个只读 + multiedit（已落码）。
-    /// exec/run_script 可落盘必拦；git 的写子命令由安全 8 层管线与 自
+    /// exec/run_script 可落盘必拦；git 的写子命令由安全 8 层管线与自
     /// 管，模式层不重复。
     pub(crate) const PLAN_MODE_WRITE_TOOLS: &'static [&'static str] = &[
         "exec",
@@ -899,6 +899,12 @@ impl AgentLoop {
         "create_dir",
         "delete_dir",
         "multiedit",
+        // BUG-20261204-002：落盘效果面补齐——generate_image 写
+        // workspace/images/、board_asset fetch 下载落盘，静态档归
+        // NetworkRequest 不进 declared_write 写类，plan 模式 stale-cache
+        // 调用可落盘写；两者 plan 模式不供给，整表拦无契约冲突。
+        "generate_image",
+        "board_asset",
     ];
 
     /// a: set the config.json path. After this, the tier is re-resolved
@@ -953,7 +959,7 @@ impl AgentLoop {
     /// 读 `agents.defaults.diagnostics_loop`（世代快照读，同
     /// `current_tool_doc_folding` 的世代化模式——dashboard/CLI 可在网
     /// 关运行中翻转开关，下轮生效）。缺段 / standalone → 全默认（能力
-    /// 扩展 起默认 `enabled=true`；standalone 无 manager 注入时反馈链路
+    /// 扩展起默认 `enabled=true`；standalone 无 manager 注入时反馈链路
     /// 自幂等跳过，不受默认翻转影响）。
     #[cfg(feature = "lsp")]
     pub(crate) fn current_diagnostics_loop(&self) -> nemesis_config::DiagnosticsLoopConfig {
@@ -1170,7 +1176,7 @@ impl AgentLoop {
 
     /// 内置 slash 命令名（与 [`Self::handle_command_with_context`] 的 match 臂
     /// **同步维护**）：自定义命令表命中这些名字时跳过改写——内置优先。
-    /// `compact`/`clear`/`undo` 是 会话维护命令（gate 内 `parse_maintenance_command`
+    /// `compact`/`clear`/`undo` 是会话维护命令（gate 内 `parse_maintenance_command`
     /// 拦截，有副作用，同样不许被自定义命令表遮蔽）；`plan`/`build` 是
     /// 模式切换（gate 内独立臂，要先拿 chat_id 发布 ModeChanged）；
     /// `approve`/`deny` 是 IM 审批卡回执（gate `parse_approval_reply` 短路，
@@ -1321,6 +1327,16 @@ impl AgentLoop {
             .unwrap_or_else(|| self.active_model.read().clone())
     }
 
+    /// `agents.defaults.temperature` 的每轮世代快照读
+    /// （BUG-20261204-023 死键接活——此前主循环硬编码 0.7，三条写路径
+    /// env/config.set_field/OpenClaw 迁移 + SettingsView 编辑字段全部
+    /// 落空）。键路径/缺省 0.7/值域 0..=2 校验的单一真相源在
+    /// `nemesis_config::resolve_temperature`——此处整段复用，不自建散表。
+    /// 无 config_path / 无代 = 缺省。f32 出参对齐 ChatOptions.temperature。
+    pub(crate) fn current_temperature(&self) -> f32 {
+        nemesis_config::resolve_temperature(self.config_generation().as_deref()) as f32
+    }
+
     /// （机制加固）：`agents.defaults.max_tool_iterations`
     /// 的每轮世代快照读（世代化，同 [`Self::current_max_tokens`] 模式）
     /// ——dashboard / CLI 改值不再需要重启或等 mtime 翻转（organ 1 每轮消费）。
@@ -1383,7 +1399,7 @@ impl AgentLoop {
     }
 
     /// [`Self::current_context_window`] 带来源标记（可观测）：
-    /// `Some((窗口, "config" | "catalog"))`； 未命中 → `(None, "fallback-128k")`
+    /// `Some((窗口, "config" | "catalog"))`；未命中 → `(None, "fallback-128k")`
     /// ——调用方用 `instance.context_window()`（= [`FALLBACK_CONTEXT_WINDOW`]）。
     pub(crate) fn current_context_window_with_source(&self) -> (Option<usize>, &'static str) {
         let active = self.active_model.read().clone();

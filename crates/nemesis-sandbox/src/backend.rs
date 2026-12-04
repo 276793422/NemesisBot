@@ -1,7 +1,7 @@
 //! 用户态沙盒后端（Linux landlock/bwrap、macOS Seatbelt）。
 //!
 //! Windows 不注册任何后端——Sandboxie（内核态驱动 + 盒虚拟化）是 Windows 上
-//! 更强的方案，见 crate 根文档与本 goal 的 条目「Windows 不动」。
+//! 更强的方案，见 crate 根文档与本 goal 的条目「Windows 不动」。
 //!
 //! ## 两种后端形态
 //!
@@ -85,7 +85,7 @@
 //!   executor 子进程装（与 Sandboxie 只盒 executor 的边界一致）。
 //! - Seatbelt（macOS）路径无真机验证：`wrap_command` 的 SBPL profile 生成
 //!   是纯函数有单测，`sandbox-exec` 调用形态按 Apple 文档实现——**交付代码 +
-//!   诚实标注， 的 mac 半边保留欠账**（goal -08-23）。
+//!   诚实标注，mac 半边保留欠账。
 //! - bwrap 需要发行版安装（Ubuntu 24.04 自带）；缺二进制 = Unavailable，
 //!   链条降级终止（warn + 无盒），不阻断执行。
 //! - AclBackend（Windows）：半档隔离 + 实验性，见 `acl_impl` 文档与上节。
@@ -346,7 +346,7 @@ fn detect_platform_backend(allow_network: bool) -> Option<std::sync::Arc<dyn San
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn detect_platform_backend(_allow_network: bool) -> Option<std::sync::Arc<dyn SandboxBackend>> {
     // Windows：默认仍不注册用户态后端——Sandboxie（内核态盒）承担首选档。
-    // 起本 crate 有了用户态轻量档（[`AclBackend`]），但它只在
+    // 本 crate 有了用户态轻量档（[`AclBackend`]），但它只在
     // `executor.backend` 选型指向它时上岗（决策表见模块文档），接线点 =
     // exec_worker engage（读 read_executor_backend + select_windows_backend
     // 后构造）；本函数签名没有 config 上下文，维持 Windows → None 契约不变
@@ -400,7 +400,7 @@ pub fn parse_executor_backend(s: Option<&str>) -> ExecutorBackendChoice {
 /// 同判据；Unavailable 才算不可用）。语义（逐行单测在 selection_tests）：
 ///
 /// - auto：Sandboxie 就绪 → Sandboxie；否则 **None（不回落 ACL——显式钉
-///   acl 才启用， 契约）**。
+///   acl 才启用，契约）**。
 /// - 显式 sandboxie/acl：各自一条路，不可用 = None（诚实失败，不改道）。
 /// - 未知值：None（调用方 warn——不静默猜测用户意图）。
 pub fn select_windows_backend(
@@ -495,7 +495,7 @@ pub fn read_executor_strict(home: &Path) -> Option<bool> {
 }
 
 // ---------------------------------------------------------------------------
-// 逐后端探测（诊断/状态展示， 沙盒页「后端探测状态」）
+// 逐后端探测（诊断/状态展示，沙盒页「后端探测状态」）
 // ---------------------------------------------------------------------------
 
 /// 单个用户态后端的探测结果（不参与 [`detect_backend`] 的优先级选择——
@@ -511,7 +511,7 @@ pub struct UserlandBackendProbe {
     pub availability: Availability,
 }
 
-/// 逐个探测本机**全部**用户态后端（不排序、不选择）。 起 Windows 也列
+/// 逐个探测本机**全部**用户态后端（不排序、不选择）。Windows 也列
 /// acl 档（feature 裁掉时其 availability 如实报 Unavailable；Sandboxie 是
 /// 内核态盒、不属 userland 探测面——就绪态看 crate `status` 模块）。
 pub fn probe_userland_backends() -> Vec<UserlandBackendProbe> {
@@ -550,7 +550,7 @@ fn probe_platform_userland_backends() -> Vec<UserlandBackendProbe> {
 fn probe_platform_userland_backends() -> Vec<UserlandBackendProbe> {
     // Windows 用户态轻量档（acl）进入并列探测面——
     // 状态页要能「Sandboxie 之外还有什么」。detect_backend 的 Windows 契约
-    // 维持 None 不变（选型与接线见模块文档 小节）。feature 裁掉时
+    // 维持 None 不变（选型与接线见模块文档小节）。feature 裁掉时
     // acl_stub 的 availability = Unavailable，探测面如实展示。
     let acl = AclBackend::new();
     vec![UserlandBackendProbe {

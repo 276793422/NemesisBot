@@ -261,7 +261,7 @@ fn system_prompt_declares_ac_autonomous_reachability() {
 
 /// 防误删快照：planner prompt 必须携带 `[CHECK]` 锚点指令段
 /// （与 `crate::anchor::ANCHOR_PREFIX` 及 anchor 解析器同步演化——删段
-/// 则 planner 不再产出锚点， 双检退化回纯语义）。
+/// 则 planner 不再产出锚点，双检退化回纯语义）。
 #[test]
 fn system_prompt_declares_check_anchor_instructions() {
     for marker in ["[CHECK]", "file:", "contains:", "re:", "相对路径"] {
@@ -297,7 +297,7 @@ fn system_prompt_declares_exec_gate_and_resource_declarations() {
     }
 }
 
-/// 拓扑纪律防误删快照（双端真机 根修）：planner prompt
+/// 拓扑纪律防误删快照（双端真机根修）：planner prompt
 /// 必须声明「远端任务禁止 file: 锚点」——删掉这段 planner 会继续给远端
 /// 子任务配 file: 锚点（硬闸会拦，但每次派发都炸成诚实错误，规划面劣化）。
 #[test]
@@ -549,7 +549,7 @@ fn system_prompt_declares_shared_file_discipline() {
 }
 
 // -----------------------------------------------------------------------
-// required_profession（集群专业职能框架， 三臂）
+// required_profession（集群专业职能框架，三臂）
 // -----------------------------------------------------------------------
 
 use crate::planner::{parse_plan, parse_plan_lenient};
@@ -571,7 +571,7 @@ fn profession_format_invalid_rejected_in_strict_parse() {
 }
 
 /// 臂 1 补充：合法 slug（含目录外合法形态）→ 保留派发（匹配端诚实找
-/// 不到； 明文不拦用户自定义职能）。
+/// 不到；明文不拦用户自定义职能）。
 #[test]
 fn profession_legal_but_unknown_slug_preserved() {
     let plan = parse_plan(r#"[{"title":"子甲","required_profession":"dev:cuda"}]"#).unwrap();

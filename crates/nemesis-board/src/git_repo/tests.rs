@@ -1223,7 +1223,7 @@ fn reset_worktree_to_head(root: &Path) {
         .unwrap();
 }
 
-/// 克隆产物工作树必须与 HEAD blob 字节一致（回归锁： 全文件
+/// 克隆产物工作树必须与 HEAD blob 字节一致（回归锁：全文件
 /// 伪冲突案例——clone 自带的 checkout 先于 autocrlf 钉落执行，local config
 /// 尚无键时 libgit2 落到系统级配置（本机 autocrlf=true），LF blob 被
 /// smudge 成 CRLF 工作树；合并三方 base(blob LF) 与 ours/theirs(工作树

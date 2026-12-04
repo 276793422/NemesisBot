@@ -149,7 +149,7 @@ impl SkillSigner {
             .map_err(|e| NemesisError::Security(format!("failed to generate key pair: {}", e)))?;
 
         // Save private key.：私钥落盘 0o600 + 原子写（对齐
-        // auth.json 的凭据面纪律——裸 std:fs:write 在 Unix
+        // auth.json 的凭据面纪律——裸 std::fs::write 在 Unix
         // 按 umask 常为 0644 世界可读，进程中断撕裂 = 半截 hex key）。
         // 公钥与 meta 非敏感，维持普通写。
         let priv_path = out_path.join("skill_sign.key");

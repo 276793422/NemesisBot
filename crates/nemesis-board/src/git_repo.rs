@@ -4,11 +4,11 @@
 //! 进程内 git2，静态编译，零外部 git 安装/零新进程/零新端口）：
 //!
 //! - [`ensure_repo`]：幂等 init（缺则建；对现有内容首 commit——用户选已有
-//!   目录作初始基线是 合法形态；`.gitignore` 照常生效，投影文件不进库）；
+//!   目录作初始基线是合法形态；`.gitignore` 照常生效，投影文件不进库）；
 //! - [`commit_worktree`]：工作集现状落一笔 commit（tree 无变化 = no-op）；
 //! - [`export_head_tree`]：HEAD 树全量导出到目录（基线快照，天然只含
 //!   跟踪树——投影文件已被.gitignore 排除，不会下发历史执行记录）；
-//! - [`merge_changeset`]： 三方合并——基线 commit 为 ancestor、worker 树
+//! - [`merge_changeset`]：三方合并——基线 commit 为 ancestor、worker 树
 //!   为 theirs、当前 HEAD 为 ours（行级合并，git2 [`Repository::merge_trees`]）；
 //!   无冲突 = 自动合入 + commit + 工作区同步；冲突 = 逐文件明细（内容级
 //!   二进制判定）原样返回，**不触碰仓库任何状态**。
@@ -54,7 +54,7 @@ pub struct MergeInput {
 pub enum MergeOutcome {
     /// 已合入并 commit（空变更集 = no-op，返回当前 HEAD，不产空 commit）。
     Merged { commit_oid: String },
-    /// 真冲突：逐文件明细（`binary` = 内容级判定， 二进制不进行级合并）。
+    /// 真冲突：逐文件明细（`binary` = 内容级判定，二进制不进行级合并）。
     Conflict { files: Vec<ConflictFile> },
 }
 
@@ -213,7 +213,7 @@ fn head_commit(repo: &Repository) -> Option<git2::Commit<'_>> {
     head.peel_to_commit().ok()
 }
 
-/// HEAD commit hex（空仓库 = None； 派发里程碑基线标记用）。
+/// HEAD commit hex（空仓库 = None；派发里程碑基线标记用）。
 pub fn head_commit_hex(root: &Path) -> Result<Option<String>, String> {
     let repo =
         Repository::open(root).map_err(|e| format!("打开项目仓库 {} 失败: {e}", root.display()))?;
@@ -1108,7 +1108,7 @@ pub fn commit_changed_files(
 // 三方合并
 // ---------------------------------------------------------------------------
 
-/// 读 commit 内指定路径的 blob 文本（F-， 真机）：验收
+/// 读 commit 内指定路径的 blob 文本（F-，真机）：验收
 /// 评审的证据段需要文件内容实物（变更集清单只证实「落盘」，评审员无法
 /// 核对「内容」—— 实证 UNSURE 转人工的直因）。二进制 / 超限 /
 /// 路径不存在 / 父 commit 删除态 = `Ok(None)` 诚实降级为只列清单。
