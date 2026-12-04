@@ -539,6 +539,16 @@ pub(super) fn build_shared_tool_config(
             .as_ref()
             .map(|s| s.manage_approval)
             .unwrap_or(false),
+        // BUG-20261204-044：install_skill 工具面的主配置 skills 安全策略
+        // 快照（allow_unsigned/版本龄）。None（config 无 skills 段）= 工具
+        // 缺省放行，与接线前行为一致。
+        skills_install_policy: cfg.skills.as_ref().map(|s| {
+            nemesis_agent::loop_tools::SkillsInstallPolicy {
+                allow_unsigned: s.allow_unsigned,
+                min_age_days: s.min_age_days,
+                min_age_policy: s.min_age_policy.clone(),
+            }
+        }),
         // (half): opt-in claude_code delegation tool.
         claude_code_tool_enabled: cfg.agents.claude_code_tool.enabled,
         claude_code_tool_timeout_secs: cfg.agents.claude_code_tool.timeout_secs,

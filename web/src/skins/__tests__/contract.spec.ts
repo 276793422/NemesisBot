@@ -207,6 +207,48 @@ describe('导航模型与路由一致性（契约 vs router）', () => {
       ...navFeatures,
     ].sort())
   })
+
+  it('皮肤 flyout 投影表与 navModel 门控同源（2026-12-04：security-overview/local-models 漏收编 = 红）', () => {
+    // projection.ts 自持一份 ITEM_FEATURE（navMore 过滤臂），注释承诺
+    // 「与 navModel 同源」——R497 同族第三份拷贝，契约测试此前只兜
+    // navModel↔router 两面。该表对「路径常注册」类条目（loops→LOOP，
+    // /executors 无门常注册）是承重层：router.resolve 拦不住，漏收编
+    // 即死按钮复发（BUG-20261129-057 同族）。本测试钉死：NAV_MORE 每个
+    // navModel 认识的门控 id，projection 表必须同名收编。
+    const projSrc = readFileSync(resolve(import.meta.dirname, '../projection.ts'), 'utf8')
+    const navSrc = readFileSync(resolve(import.meta.dirname, '../navModel.ts'), 'utf8')
+    const moreBlock = projSrc.slice(
+      projSrc.indexOf('const NAV_MORE'),
+      projSrc.indexOf('const ITEM_FEATURE'),
+    )
+    const moreIds = [...moreBlock.matchAll(/id: '([^']+)'/g)].map((m) => m[1])
+    expect(moreIds.length).toBeGreaterThan(20) // NAV_MORE 解析失败 = 红防假绿
+    // 剥行注释（projection 表内有「曾陈旧地写 scanner: 'SECURITY'」历史
+    // 注记，不剥会误匹配）+ 标识符边界锚定（overview 不得命中
+    // security-overview 的尾巴）。
+    const strip = (s: string) => s.replace(/\/\/[^\n]*/g, '')
+    const navTable = strip(
+      navSrc.slice(
+        navSrc.indexOf('const ITEM_FEATURE'),
+        navSrc.indexOf('export const NAV_GROUPS'),
+      ),
+    )
+    const projTable = strip(
+      projSrc.slice(
+        projSrc.indexOf('const ITEM_FEATURE'),
+        projSrc.indexOf('// ---- 会话时间分组'),
+      ),
+    )
+    const gateOf = (table: string, id: string) =>
+      table.match(new RegExp("(?:^|[^A-Za-z0-9_-])'?" + id + "'?: '([A-Z_]+)'"))?.[1]
+    const missing: string[] = []
+    for (const id of moreIds) {
+      const navGate = gateOf(navTable, id)
+      if (!navGate) continue // navModel 不门控的 id（overview/logs/...）不比
+      if (gateOf(projTable, id) !== navGate) missing.push(`${id}（应为 ${navGate}）`)
+    }
+    expect(missing).toEqual([])
+  })
 })
 
 describe('config schema 漂移防线（v2 修订）', () => {

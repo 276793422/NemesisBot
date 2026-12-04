@@ -1649,6 +1649,11 @@ fn find_latest_report(workspace: &std::path::Path) -> Option<String> {
     if let Ok(entries) = std::fs::read_dir(&reflections_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
+            // BUG-20261204-035：链接条目跳过——.md 命名 junction 走
+            // entry.metadata()（链接自身 mtime）曾赢 latest 被读进 forge 流。
+            if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                continue;
+            }
             if path.extension().map(|e| e == "md").unwrap_or(false)
                 && let Ok(meta) = entry.metadata()
                 && let Ok(modified) = meta.modified()
@@ -1664,6 +1669,11 @@ fn find_latest_report(workspace: &std::path::Path) -> Option<String> {
     if let Ok(entries) = std::fs::read_dir(&reflections_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
+            // BUG-20261204-035：链接条目跳过——junction 过 is_dir()（跟随）
+            // 曾把界外 .md 路径选进 latest。
+            if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                continue;
+            }
             if path.is_dir()
                 && let Ok(sub_entries) = std::fs::read_dir(&path)
             {

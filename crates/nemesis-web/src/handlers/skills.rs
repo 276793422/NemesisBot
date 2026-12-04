@@ -414,6 +414,11 @@ impl SkillsHandler {
         for entry in read_dir {
             let entry = entry.map_err(|e| format!("failed to read entry: {}", e))?;
             let path = entry.path();
+            // BUG-20261204-035：链接条目跳过——junction 过 is_dir()（跟随）
+            // 后 get_skill_metadata 直读界外 SKILL.md frontmatter 回灌 WSAPI。
+            if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                continue;
+            }
             if path.is_dir() {
                 let name = path
                     .file_name()

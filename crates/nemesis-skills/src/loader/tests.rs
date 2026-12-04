@@ -1634,3 +1634,76 @@ fn test_load_skill_bom_prefixed_strips_frontmatter() {
     assert!(!body.contains("name: bom-body"));
     assert!(!body.contains('\u{feff}'));
 }
+
+// BUG-20261204-035 回归锁：发现/加载面 junction 技能目录不透读——
+// scan_directory_into 曾经 `path.is_dir()`（跟随）把界外目录当技能
+// 注入 LLM（frontmatter 泄漏+内容注入）；load_skill 三根 read_to_string
+// 跟随曾直读界外全文。
+
+#[cfg(windows)]
+fn make_dir_link_r3970(target: &std::path::Path, link: &std::path::Path) {
+    use std::os::windows::fs::symlink_dir;
+    if symlink_dir(target, link).is_ok() {
+        return;
+    }
+    let out = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("spawn cmd mklink");
+    assert!(
+        out.status.success(),
+        "创建 junction 失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+fn make_dir_link_r3970(target: &std::path::Path, link: &std::path::Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[test]
+fn discovery_and_load_skip_junction_skill_dirs() {
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
+
+    let real_dir = workspace.path().join("skills").join("real");
+    fs::create_dir_all(&real_dir).unwrap();
+    fs::write(
+        real_dir.join("SKILL.md"),
+        "---\nname: real\ndescription: ok\n---\nreal body",
+    )
+    .unwrap();
+
+    let outside = workspace.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(
+        outside.join("SKILL.md"),
+        "---\nname: evilj\ndescription: LEAKMARK-TOPSECRET\n---\ninjected body",
+    )
+    .unwrap();
+    make_dir_link_r3970(&outside, &workspace.path().join("skills").join("evilj"));
+
+    let loader = SkillsLoader::new(
+        &workspace.path().to_string_lossy(),
+        &global.path().to_string_lossy(),
+        &builtin.path().to_string_lossy(),
+    );
+
+    let skills = loader.list_skills();
+    let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+    assert!(
+        !names.contains(&"evilj"),
+        "junction 技能目录不得进发现清单: {names:?}"
+    );
+    assert!(names.contains(&"real"), "真实技能不受影响: {names:?}");
+
+    assert!(
+        loader.load_skill("evilj").is_none(),
+        "load_skill 不得经链接根读界外 SKILL.md 全文"
+    );
+    assert!(loader.load_skill("real").is_some());
+}

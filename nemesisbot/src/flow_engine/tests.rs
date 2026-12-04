@@ -712,6 +712,9 @@ fn mark_running_retry_clears_stale_finished_and_error() {
     assert!(inst.steps[0].finished_at_ms.is_some());
     assert!(inst.steps[0].error.is_some());
     // 第 2 轮：重试开跑 → 残留清零，时间线不再出现 finished < started。
+    // now_ms 毫秒粒度：两轮连续快跑可落同一毫秒（ET CI Linux shard
+    // 实录，assert_ne 变毫秒彩票）→ 按本文件惯例 sleep 50ms 强制错开。
+    std::thread::sleep(std::time::Duration::from_millis(50));
     mark_running(&flows, &mut inst);
     assert_eq!(inst.steps[0].status, StepStatus::Running);
     assert!(inst.steps[0].finished_at_ms.is_none());

@@ -5920,8 +5920,10 @@ fn grep_recursive_skips_symlink_file_entries() {
 }
 
 /// BUG-20261204-028 回归锁：list_dir 对链接条目标 [link] 不透目标元数据。
-/// 旧实现 entry.metadata() 跟随链接——界外目标的 size/type 经目录清单
-/// 泄漏。junction/symlink 目录免提权可用（mklink /J 先例）。
+/// BUG-20261204-034 前提勘误：DirEntry::metadata 是 lstat 语义（**不**
+/// 跟随链接），界外目标 size/type 本就未经清单泄漏——本锁钉的真实收益是
+/// 形态修正（旧实现把链接错标 `[file] (0 bytes)` 误导模型选型）。
+/// junction/symlink 目录免提权可用（mklink /J 先例）。
 #[tokio::test]
 async fn list_dir_marks_link_entries_without_following() {
     use super::ListDirectoryTool;

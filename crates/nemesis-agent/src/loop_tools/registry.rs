@@ -49,6 +49,21 @@ pub fn register_default_tools() -> HashMap<String, Box<dyn Tool>> {
 // ===========================================================================
 // setup_cluster_rpc_channel -- RPC channel setup (mirrors Go's setupClusterRPCChannel)
 // ===========================================================================
+/// install_skill 工具的主配置 skills 安全策略快照
+/// （BUG-20261204-044）。语义对齐 `nemesis-config::SkillsConfig` 同名键；
+/// **不 derive Default**——`allow_unsigned` 的「默认 true 兼容存量」语义
+/// 与 derive(false) 相反（SkillsConfig Default 手工实现同款陷阱注记），
+/// 工具侧未接线（None）时用自己的显式默认。
+#[derive(Clone, Debug)]
+pub struct SkillsInstallPolicy {
+    /// 无签名技能是否放行（false = strict 拒绝）。
+    pub allow_unsigned: bool,
+    /// 版本龄下限（天；0 = 关）。
+    pub min_age_days: i64,
+    /// 版本龄策略："warn" | "block"。
+    pub min_age_policy: String,
+}
+
 /// Extended tool registration configuration.
 ///
 /// Mirrors Go's `registerSharedTools` parameters, bundling all the
@@ -158,6 +173,12 @@ pub struct SharedToolConfig {
     /// `install_skill` 工具的装前审批门槽（gateway 晚填
     /// `LateWebSkillsGate`；None = 无审批面直装——headless/测试装配）。
     pub skills_install_gate_slot: Option<SkillsInstallGateSlot>,
+    /// install_skill 工具的主配置 skills 安全策略快照
+    /// （BUG-20261204-044：`skills.allow_unsigned`/`min_age_days`/
+    /// `min_age_policy` 此前仅 CLI/WSAPI 安装入口消费，agent 工具面恒
+    /// 默认放行——严格档被旁路）。None = 不接线（测试装配）= 工具默认
+    /// （allow_unsigned=true、龄闸关，与接线前行为一致）。
+    pub skills_install_policy: Option<SkillsInstallPolicy>,
     /// SSRF 闸宿主（SecurityPlugin），web_fetch 重定向
     /// 循环逐跳复查用。None = 闸不生效（跳数上限仍生效）。执行体子进程按
     /// 设计不注入（哑执行——判断在 gateway，且 web_fetch 不在 MOVE_TOOLS，
@@ -297,6 +318,13 @@ impl std::fmt::Debug for SharedToolConfig {
                     .skills_install_gate_slot
                     .as_ref()
                     .map(|_| "SkillsInstallGateSlot"),
+            )
+            .field(
+                "skills_install_policy",
+                &self
+                    .skills_install_policy
+                    .as_ref()
+                    .map(|_| "SkillsInstallPolicy"),
             )
             .field("todo", &self.todo)
             .field(
@@ -627,14 +655,17 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
             Box::new(FindSkillsTool::new(registry.clone())),
         );
         if let Some(ref workspace) = config.workspace {
-            tools.insert(
-                "install_skill".to_string(),
-                Box::new(InstallSkillTool::new(
-                    registry.clone(),
-                    workspace.clone(),
-                    config.skills_install_gate_slot.clone(),
-                )),
+            let mut install = InstallSkillTool::new(
+                registry.clone(),
+                workspace.clone(),
+                config.skills_install_gate_slot.clone(),
             );
+            // BUG-20261204-044：主配置 skills 安全策略接入工具面（严格档
+            // allow_unsigned=false / 版本龄闸此前被 LLM 工具面旁路）。
+            if let Some(ref policy) = config.skills_install_policy {
+                install = install.with_policy(policy.clone());
+            }
+            tools.insert("install_skill".to_string(), Box::new(install));
         }
     }
 
@@ -1163,6 +1194,7 @@ pub fn register_extended_tools(
         approval_manager: None,
         skills_manage_approval: false,
         skills_install_gate_slot: None,
+        skills_install_policy: None,
         security: None,
         workspace_boundary: None,
         knowledge: None,

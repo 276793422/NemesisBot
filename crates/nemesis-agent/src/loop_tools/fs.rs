@@ -348,7 +348,9 @@ impl std::fmt::Debug for WorkspaceBoundary {
     }
 }
 
-/// 校验 `path` 是否落在边界内，返回归一后的路径供后续 IO 使用。
+/// 校验 `path` 是否落在边界内，restrict 下返回**已解析形态**供后续 IO
+/// 使用（BUG-20261204-038：S24 同款收编到活路径——校验过的就是打开的，
+/// 消除「校验形态 ≠ IO 打开形态」表示漂移；restrict=false 恒等原始 join）。
 ///
 /// 相对路径先 join 到边界根；双侧 `canonicalize_for_compare` 归一（防
 /// symlink escape + Windows 8.3 短名/大小写失配误拒——RUNNER~1 家族），
@@ -427,14 +429,15 @@ pub fn validate_workspace_path(
     let resolved = canonicalize_for_compare(&canonical);
     let ws = canonicalize_for_compare(&boundary.root);
     if resolved.starts_with(&ws) {
-        return Ok(canonical);
+        // BUG-20261204-038：restrict 下返回已解析形态（S24 同款收编活路径）。
+        return Ok(resolved);
     }
     // 附加放行根：与主根同一套 canonicalize 防护（symlink escape /
     // 8.3 短名 / 最长存在祖先），任一根命中即放行。
     for extra in &boundary.extra_roots {
         let extra_canon = canonicalize_for_compare(extra);
         if resolved.starts_with(&extra_canon) {
-            return Ok(canonical);
+            return Ok(resolved);
         }
     }
     // editor 放行开关闸：传**归一后**路径（逃逸/8.3 形态
@@ -442,7 +445,7 @@ pub fn validate_workspace_path(
     if let Some(gate) = &boundary.editor_gate
         && gate(&resolved.to_string_lossy(), family.is_write_delete())
     {
-        return Ok(canonical);
+        return Ok(resolved);
     }
     Err(format!(
         "access denied: path '{}' is outside the workspace",
@@ -685,9 +688,12 @@ impl Tool for ListDirectoryTool {
             .map_err(|e| format!("Entry error: {}", e))?
         {
             let name = entry.file_name().to_string_lossy().to_string();
-            // 链接条目标 [link] 不透目标元数据（BUG-20261204-028）：
-            // entry.metadata() 跟随链接，界外目标的 size/type 会经本清单
-            // 泄漏（read_file 走围栏拒读同一链接，枚举面不得双标）。
+            // 链接条目标 [link] 不透目标元数据（BUG-20261204-028；
+            // BUG-20261204-034 前提勘误）：DirEntry::metadata 是 lstat
+            // 语义（**不**跟随链接，junction/dir-symlink 返回 reparse 点
+            // 自身 is_dir=false len=0），界外目标 size/type 本就不经本清单
+            // 泄漏——本修复的真实收益是形态修正：旧实现把链接错标成
+            // `[file] (0 bytes)` 误导模型选型。[link] 标签保持，理由换真。
             // file_type() 不穿越链接，判定用链接自身形态。
             let file_type = entry
                 .file_type()

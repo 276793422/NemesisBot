@@ -18,6 +18,7 @@ use super::*;
 use crate::context::RequestContext;
 use crate::knowledge::KnowledgeHandle;
 use nemesis_config::knowledge::{KnowledgeConfig, KnowledgePair, save_knowledge_config};
+use nemesis_path::paths::canonicalize_for_compare;
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -55,6 +56,14 @@ fn kb_env_multi() -> KbEnv {
     for d in [&ws, &code_a, &code_b, &info_a, &info_b] {
         std::fs::create_dir_all(d).unwrap();
     }
+    // BUG-20261204-038 新契约：围栏 restrict 返回 resolved（canonicalize
+    // 真实拼写）——env 根目录统一走真实拼写，config 字符串/断言期望值
+    // 与 fence 输出同构（8.3 短名 TempDir 路径直接当根会双向失配）。
+    let ws = canonicalize_for_compare(&ws);
+    let code_a = canonicalize_for_compare(&code_a);
+    let code_b = canonicalize_for_compare(&code_b);
+    let info_a = canonicalize_for_compare(&info_a);
+    let info_b = canonicalize_for_compare(&info_b);
     let config_path = ws.join("config").join("config.knowledge.json");
     std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
     save_knowledge_config(
@@ -1030,6 +1039,11 @@ fn redirected_post_fence_output_rechecked_against_fence() {
     for d in [&ws, &project, &mirror, &outside] {
         std::fs::create_dir_all(d).unwrap();
     }
+    // BUG-20261204-038 新契约：env 根目录统一真实拼写（同 kb_env_multi）。
+    let ws = canonicalize_for_compare(&ws);
+    let project = canonicalize_for_compare(&project);
+    let mirror = canonicalize_for_compare(&mirror);
+    let outside = canonicalize_for_compare(&outside);
     std::fs::write(outside.join("secret.txt"), "outbound").unwrap();
     // 界外 TIANGONG.md 真实在场：Read 侧 mirror.exists()（junction 解析）
     // 命中才走镜像臂（缺席回落本地是设计语义，非逃逸面）。
@@ -1113,6 +1127,11 @@ async fn write_file_via_mirror_link_entry_rejected_outside_untouched() {
     for d in [&ws, &project, &mirror, &outside] {
         std::fs::create_dir_all(d).unwrap();
     }
+    // BUG-20261204-038 新契约：env 根目录统一真实拼写（同 kb_env_multi）。
+    let ws = canonicalize_for_compare(&ws);
+    let project = canonicalize_for_compare(&project);
+    let mirror = canonicalize_for_compare(&mirror);
+    let outside = canonicalize_for_compare(&outside);
     std::fs::write(outside.join("secret.txt"), "outbound").unwrap();
 
     let config_path = ws.join("config").join("config.knowledge.json");

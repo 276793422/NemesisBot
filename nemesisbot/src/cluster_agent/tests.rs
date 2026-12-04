@@ -4016,7 +4016,15 @@ fn test_resolve_delivery_path_relative_joins_path_base() {
     std::fs::create_dir_all(&exec_dir).unwrap();
     let resolved = super::resolve_delivery_path("out/report.txt", Some(&exec_dir), ws.path())
         .expect("exec 副本内相对路径应在围栏内");
-    assert_eq!(resolved, exec_dir.join("out/report.txt"));
+    // BUG-20261204-038 契约：restrict 返回已解析形态（canonicalize 真实
+    // 拼写）——Windows 下 8.3 短名（LOCALA~1）会被展开为长名，两侧都按
+    // canonicalize 比对（对齐 fs_boundary_return_tests 断言范式）。
+    assert_eq!(
+        resolved,
+        nemesis_path::canonicalize_for_compare(&exec_dir)
+            .join("out")
+            .join("report.txt")
+    );
 }
 
 #[test]
@@ -4024,7 +4032,14 @@ fn test_resolve_delivery_path_relative_without_path_base_falls_back_to_ws_root()
     let ws = tempfile::tempdir().unwrap();
     let resolved = super::resolve_delivery_path("docs/notes.md", None, ws.path())
         .expect("无 path_base 的相对路径应回落 workspace root（与文件工具同源）");
-    assert_eq!(resolved, ws.path().join("docs/notes.md"));
+    // BUG-20261204-038 契约：restrict 返回 canonicalize 真实拼写（两侧
+    // canonicalize 比对，Windows 8.3 短名展开不失配）。
+    assert_eq!(
+        resolved,
+        nemesis_path::canonicalize_for_compare(ws.path())
+            .join("docs")
+            .join("notes.md")
+    );
 }
 
 #[test]
@@ -4033,7 +4048,9 @@ fn test_resolve_delivery_path_absolute_inside_workspace_allowed() {
     let target = ws.path().join("data").join("artifact.bin");
     let resolved = super::resolve_delivery_path(target.to_string_lossy().as_ref(), None, ws.path())
         .expect("工作区内绝对路径应放行（worker 文件工具同权限）");
-    assert_eq!(resolved, target);
+    // BUG-20261204-038 契约：restrict 返回 canonicalize 真实拼写（入参
+    // 原样含 8.3 短名时被展开为长名，两侧 canonicalize 比对）。
+    assert_eq!(resolved, nemesis_path::canonicalize_for_compare(&target));
 }
 
 #[test]
@@ -4068,7 +4085,15 @@ fn test_resolve_delivery_path_traversal_within_workspace_allowed() {
     let exec_dir = ws.path().join("cluster").join("exec").join("task-1");
     let resolved = super::resolve_delivery_path("../shared.txt", Some(&exec_dir), ws.path())
         .expect("围栏内 `..` 穿越应放行（与 worker 文件工具同权限）");
-    // 放行返回 join 后原形态（`..` 保留在路径里，围栏裁决用 canonicalize
-    // 归一比对；后续 IO 按原形态读等价命中）。
-    assert_eq!(resolved, exec_dir.join("../shared.txt"));
+    // BUG-20261204-038 契约：restrict 围栏放行返回**已解析形态**（校验过
+    // 的就是 IO 打开的）——`..` 出栈为真实落点，不再保留 join 原形态。
+    // exec_dir 不存在 → 走「最长存在祖先（ws root）+ 归一词法尾巴」臂。
+    assert_eq!(
+        resolved,
+        nemesis_path::canonicalize_for_compare(ws.path())
+            .join("cluster")
+            .join("exec")
+            .join("shared.txt"),
+        "restrict 返回必须是已解析形态（.. 出栈），不是原始 join"
+    );
 }

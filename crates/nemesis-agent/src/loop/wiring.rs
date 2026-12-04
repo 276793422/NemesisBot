@@ -246,6 +246,11 @@ impl AgentLoop {
     /// （集群 loop 装配把本调用放在 `set_memory_executor` 之前 350 行，闸
     /// 恒缺席两周无人察觉）。现 WARN 揪出：调用本函数前必须先 stash
     /// executor，缺席 = 装配顺序错误。
+    ///
+    /// 调用方契约（BUG-20261204-046）：调用前必须以「memory 功能装配信号」
+    /// 守卫（`memory_manager.is_some()`——与 executor 构造同源），不得以
+    /// executor 在场与否守卫（那会把真装配错误静默化）。功能关闭的合法
+    /// 缺席由调用方守卫拦下，本函数 WARN 只留给真装配错误。
     #[cfg(feature = "memory")]
     pub fn set_memory_approval_gate(
         &self,

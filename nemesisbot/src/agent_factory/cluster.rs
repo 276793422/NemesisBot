@@ -601,8 +601,10 @@ pub fn build_cluster_agent_loop(
     // 装配缺席）= deny fail-closed（闸内 WARN 揪出），绝不静默放行。
     // （二轮复评语义保留）：desktop 从门里去掉（与 GatewayMemoryGate
     // 本体的 memory+security 门对齐）。
+    // BUG-20261204-046：守卫加 memory_manager（与 executor 构造同源）——
+    // memory 功能关闭时 executor 合法缺席，拦下调用防 assembly-order WARN 误报。
     #[cfg(all(feature = "memory", feature = "security"))]
-    if shared.security_plugin.is_some() {
+    if shared.security_plugin.is_some() && shared.memory_manager.is_some() {
         agent_loop.set_memory_approval_gate(Arc::new(
             crate::commands::gateway::GatewayMemoryGate::from_slot(shared.approval_slot.clone()),
         ));
