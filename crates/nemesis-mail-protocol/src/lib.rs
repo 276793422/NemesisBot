@@ -214,7 +214,14 @@ pub fn parse_email_headers(responses: &[String]) -> (String, String, String, Str
         // 失败 → 消费方发布闸丢弃且 STORE \Seen 已先行 = 静默永久丢信
         //（unfold 注释自述同族后果）；Subject/Message-ID 丢失 = 标题空 /
         // 去重键失效每轮重处理。收紧后非行尾数字的花括号行正常进头解析。
-        if trailing_literal_size(line).is_some() {
+        // BUG-20261204-019：RFC 5322 头字段形态行豁免锚定——literal 声明
+        // 行在协议位置恒为响应骨架（`* N FETCH …` / tagged 行），不以头
+        // 字段形态起头；而邮件真头值可合法以行尾 `{纯数字}` 结尾（模板/
+        // 编号类主题 `Subject: 月报{2026}`），无豁免时该行仍被跳过 =
+        // Subject 静默空（018 收紧的残余面，「宁可误保不误吞」哲学）。
+        // 头形态攻击面不受影响：literal 污染行伪装 `From: attacker` 豁免
+        // 后照常进流，末写胜出（BUG-20261204-015）仍由后到真头压回。
+        if !is_header_field_shape(line) && trailing_literal_size(line).is_some() {
             continue;
         }
 
@@ -269,6 +276,23 @@ pub fn trailing_literal_size(line: &str) -> Option<usize> {
         return None;
     }
     digits.parse().ok()
+}
+
+/// RFC 5322 头字段形态识别（BUG-20261204-019 豁免判据）：首个 `:` 前为
+/// 非空 field-name（1*ftext——可见 ASCII 除冒号，RFC 5322 §2.2；空格/
+/// 控制字符起头的不是头字段）。literal 声明行在协议位置恒为响应骨架
+///（`* N FETCH …` / tagged 行），不以头字段形态起头——parse 侧骨架行
+/// 锚定据此豁免头形态行。只看首冒号前段：值区可含任意文本（含冒号）。
+fn is_header_field_shape(line: &str) -> bool {
+    match line.split_once(':') {
+        Some((name, _)) => {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| (0x21..=0x7e).contains(&b) && b != b':')
+        }
+        None => false,
+    }
 }
 
 /// Parses email body from IMAP FETCH BODY[TEXT] response lines.
