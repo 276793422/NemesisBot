@@ -222,7 +222,10 @@ impl AgentLoop {
                     self.current_max_tokens_override(instance.detached_model_name().as_deref())
                         .unwrap_or(nemesis_types::capability::DEFAULT_MAX_TOKENS as u32),
                 ),
-                temperature: Some(0.7),
+                // temperature: agents.defaults.temperature（BUG-20261204-023
+                // 死键接活——此前恒硬编码 0.7，dashboard/env/迁移写路径全部
+                // 落空；世代快照读，改键下一轮生效。缺键回落 0.7 零漂移）。
+                temperature: Some(self.current_temperature()),
                 // H4 (U16 half): per-model reasoning effort from config.json.
                 // G3 (2026-11-09)：会话级 override（chat.set_effort）优先；
                 // 无 override（或已清除）回落 config 模型级解析，原路径

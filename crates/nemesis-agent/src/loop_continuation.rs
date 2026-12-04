@@ -1639,6 +1639,12 @@ pub async fn handle_cluster_continuation<T: ToolLookup>(
     // 派发新任务、出站回复，违反「冻结全部 agent 活动」承诺。None（未
     // 接线，测试/极简装配）= 不设闸（行为同旧）。
     estop: Option<&crate::estop::EstopState>,
+    // BUG-20261204-023：续行采样温度与主循环 chat_opts 同源
+    // （agents.defaults.temperature，解析在 loop 侧 `current_temperature`
+    // 完成——本函数不重读 config）。同一对话的续行轮与主循环轮采样参数
+    // 一致（接活前主循环/续行恒 0.7；接活后续行跟随配置值，缺键 0.7
+    // 零漂移）。
+    temperature: f32,
 ) {
     // Generate trace_id for observer event correlation.
     let trace_id = format!(
@@ -1879,6 +1885,8 @@ pub async fn handle_cluster_continuation<T: ToolLookup>(
         // +：cap 用当前阶梯档位（续写再撞顶时翻倍升档）。
         let chat_options = crate::types::ChatOptions {
             max_tokens: Some(saturate_cap_u32(effective_cap)),
+            // BUG-20261204-023：与主循环同源的采样温度（形参透传）。
+            temperature: Some(temperature),
             ..Default::default()
         };
         let mut response = match provider

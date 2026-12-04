@@ -1327,6 +1327,16 @@ impl AgentLoop {
             .unwrap_or_else(|| self.active_model.read().clone())
     }
 
+    /// `agents.defaults.temperature` 的每轮世代快照读
+    /// （BUG-20261204-023 死键接活——此前主循环硬编码 0.7，三条写路径
+    /// env/config.set_field/OpenClaw 迁移 + SettingsView 编辑字段全部
+    /// 落空）。键路径/缺省 0.7/值域 0..=2 校验的单一真相源在
+    /// `nemesis_config::resolve_temperature`——此处整段复用，不自建散表。
+    /// 无 config_path / 无代 = 缺省。f32 出参对齐 ChatOptions.temperature。
+    pub(crate) fn current_temperature(&self) -> f32 {
+        nemesis_config::resolve_temperature(self.config_generation().as_deref()) as f32
+    }
+
     /// （机制加固）：`agents.defaults.max_tool_iterations`
     /// 的每轮世代快照读（世代化，同 [`Self::current_max_tokens`] 模式）
     /// ——dashboard / CLI 改值不再需要重启或等 mtime 翻转（organ 1 每轮消费）。

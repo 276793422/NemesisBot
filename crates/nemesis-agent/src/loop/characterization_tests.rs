@@ -922,3 +922,42 @@ async fn golden_cancel_top() {
     golden_assert("cancel_top", assemble("cancel_top", run));
     cleanup_golden_files();
 }
+
+// BUG-20261204-023：温度键接活的接缝行为测试——config.json 显式
+// agents.defaults.temperature 必须经世代读进入真实 turn 的 ChatOptions
+// （主循环 run_loop chat_opts 构造点）。golden 场景无 config_path 落缺省
+// 0.7（快照零漂移），本场景单独驱动显式值。
+
+#[tokio::test]
+async fn temperature_config_reaches_captured_chat_options() {
+    // 与 golden 场景同协议：turn 驱动会写共享 chat_log/boundary 侧车
+    // （session_key() 单例路径），必须持进程级串行锁 + 前后清理，
+    // 否则并发 golden 转录读到本测试插入的行（turn_start detail=""
+    // 漂移实录：全量跑 golden_max_turns/length_budget 交错红）。
+    let _g = GOLDEN_LOCK.lock();
+    cleanup_golden_files();
+    let (provider, calls) = GoldenCaptureProvider::new(vec![assistant("ok")]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::json!({"agents": {"defaults": {"temperature": 0.3}}}).to_string(),
+    )
+    .expect("write config");
+    drive_with_capture_provider(
+        Box::new(provider),
+        calls.clone(),
+        golden_config(),
+        |loop_| loop_.set_config_path(cfg_path),
+        "hi",
+    )
+    .await;
+    let calls = calls.lock().unwrap();
+    assert!(!calls.is_empty(), "至少一次 provider 实收调用");
+    assert_eq!(
+        calls[0].temperature,
+        Some(0.3),
+        "config 显式 temperature=0.3 必须原样进入 ChatOptions"
+    );
+    cleanup_golden_files();
+}

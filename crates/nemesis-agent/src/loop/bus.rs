@@ -2011,6 +2011,8 @@ impl AgentLoop {
                     self.current_vision().supported,
                     task_source_node,
                     cont_estop.as_deref(),
+                    // BUG-20261204-023：续行温度与主循环 chat_opts 同源。
+                    self.current_temperature(),
                 )
                 .await;
             }

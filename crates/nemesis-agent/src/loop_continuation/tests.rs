@@ -741,6 +741,7 @@ async fn test_handle_cluster_continuation_no_data() {
         true, // F-F vision_supported
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
     // No outbound should be sent
@@ -795,6 +796,7 @@ async fn test_handle_cluster_continuation_simple_response() {
         true, // F-F vision_supported
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
 
@@ -853,6 +855,7 @@ async fn test_handle_cluster_continuation_failed_task() {
         true, // F-F vision_supported
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
 
@@ -937,6 +940,7 @@ async fn test_handle_cluster_continuation_with_tool_calls() {
         true, // F-F vision_supported
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
 
@@ -1000,6 +1004,7 @@ async fn test_continuation_empty_final_content_gets_fallback_outbound() {
         true, // F-F vision_supported
         None, // source_node
         None, // estop
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
 
@@ -1069,6 +1074,7 @@ async fn test_continuation_estop_engaged_at_entry_no_llm_call() {
         true, // F-F vision_supported
         None, // source_node
         Some(&estop),
+        0.7, // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
 
@@ -1152,6 +1158,7 @@ async fn test_continuation_estop_midway_stops_next_round() {
         true, // F-F vision_supported
         None, // source_node
         Some(&estop),
+        0.7, // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
 
@@ -1200,6 +1207,7 @@ async fn test_handle_cluster_continuation_llm_error() {
         true, // F-F vision_supported
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
 
@@ -1272,6 +1280,7 @@ async fn test_handle_cluster_continuation_unknown_tool() {
         true, // F-F vision_supported
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
 
@@ -1628,6 +1637,7 @@ async fn test_handle_cluster_continuation_failed_task_no_error_msg() {
         true, // F-F vision_supported
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
 
@@ -1706,6 +1716,7 @@ async fn test_handle_cluster_continuation_writes_session_log() {
         true, // F-F vision_supported
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
 
@@ -1787,6 +1798,7 @@ async fn test_handle_cluster_continuation_writes_session_store_when_provided() {
         true, // F-F vision_supported
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
 
@@ -1858,6 +1870,7 @@ async fn test_handle_cluster_continuation_skips_log_when_session_key_empty() {
         true, // F-F vision_supported
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
 
@@ -2014,6 +2027,7 @@ async fn test_disk_recovery_preserves_session_key_for_handle() {
         true, // F-F vision_supported
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
 
@@ -2158,6 +2172,7 @@ async fn test_handle_cluster_continuation_emits_observer_events() {
         true, // F-F vision_supported
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
 
@@ -2215,6 +2230,7 @@ async fn test_handle_cluster_continuation_persists_to_session_store() {
         true, // F-F vision_supported
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
 
@@ -2971,6 +2987,7 @@ async fn final_outbound_send_error_warns_no_panic() {
         true, // F-F vision_supported
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
     assert!(!manager.has_continuation("task-out").await);
@@ -3032,6 +3049,7 @@ async fn handle_continuation_with_observer_manager_persists_and_sends() {
         true, // F-F vision_supported
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
 
@@ -3599,6 +3617,7 @@ async fn ff_handler_projects_images_when_vision_unsupported() {
         false, // vision_supported = false → 投影
         None,  // source_node
         None,  // estop（测试未接线 = 不设闸，旧行为）
+        0.7,   // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
     let counts = provider_no_vision.seen_image_counts();
@@ -3656,6 +3675,7 @@ async fn ff_handler_projects_images_when_vision_unsupported() {
         true, // vision_supported = true → 零改动
         None, // source_node
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
     let counts = provider_vision.seen_image_counts();
@@ -3987,6 +4007,7 @@ async fn test_handle_cluster_continuation_final_persisted_flag_skips_rerun() {
         true, // F-F vision_supported
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
 
@@ -4058,6 +4079,7 @@ async fn test_cluster_continuation_source_node_flows_to_outbound_meta() {
         true,           // F-F vision_supported
         Some("node-b"), // worker 节点名（gateway Route 2 metadata 透传）
         None,           // estop（测试未接线 = 不设闸，旧行为）
+        0.7,            // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
 
@@ -4116,6 +4138,7 @@ async fn test_cluster_continuation_no_source_node_meta_absent() {
         true, // F-F vision_supported
         None, // 缺席 = 旧发布方/非集群 → 出站不带节点键
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
 

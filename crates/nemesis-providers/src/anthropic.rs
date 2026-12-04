@@ -367,7 +367,13 @@ impl AnthropicProvider {
         }
 
         if let Some(temp) = options.temperature {
-            body["temperature"] = serde_json::json!(temp);
+            // Anthropic API temperature 合法域 0..=1（越域=每请求 400，配置
+            // 坏值会让 agent loop 整体瘫痪）。统一值域 0..=2 由 loop 侧
+            // resolve_temperature 校验（BUG-20261204-023 温度键接活）；本 lane
+            // 收窄到 API 实际接受域——钳制而非拒绝（配置值语义是「越高越
+            // 发散」，1.5 的意图落在 1.0 上仍成立；诚实性由 loop 侧值域闸
+            // 承担）。
+            body["temperature"] = serde_json::json!(temp.clamp(0.0, 1.0));
         }
 
         if !tools.is_empty() {

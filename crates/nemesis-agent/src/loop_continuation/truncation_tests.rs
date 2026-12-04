@@ -220,6 +220,7 @@ async fn run_continuation(
         true, // vision_supported
         None, // source_node
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
     outbound_rx
@@ -397,6 +398,7 @@ async fn run_continuation_with_ceiling(
         true,
         None,
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
     outbound_rx

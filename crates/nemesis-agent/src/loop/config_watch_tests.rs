@@ -496,3 +496,29 @@ fn stale_mark_and_accepted_read_tolerate_bom_config() {
         "BOM config 的 stale 标记必须落盘"
     );
 }
+
+// BUG-20261204-023：current_temperature 世代读包装（agents.defaults.temperature
+// → resolve_temperature 单源），主循环 chat_opts 与集群续行共用。
+
+#[test]
+fn temperature_reader_follows_config_value() {
+    let (_dir, loop_) = loop_with_config(serde_json::json!({
+        "agents": {"defaults": {"temperature": 0.3}}
+    }));
+    assert!(
+        (loop_.current_temperature() - 0.3).abs() < 1e-6,
+        "显式 temperature=0.3 必须被世代读读到"
+    );
+}
+
+#[test]
+fn temperature_reader_defaults_when_key_absent() {
+    let (_dir, loop_) = loop_with_config(serde_json::json!({}));
+    let got = loop_.current_temperature();
+    let want = nemesis_config::DEFAULT_TEMPERATURE as f32;
+    assert!(
+        (got - want).abs() < 1e-6,
+        "缺键 = 缺省 {}（接活前主循环硬编码同值，零漂移）",
+        want
+    );
+}

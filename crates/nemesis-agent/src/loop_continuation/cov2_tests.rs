@@ -225,6 +225,7 @@ async fn claim_failure_early_returns_without_processing() {
         true,
         None,
         None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
     )
     .await;
 
