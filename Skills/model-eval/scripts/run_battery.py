@@ -13,7 +13,7 @@ The gateway must already be running (this script does not start/stop it).
 Run in batches of 4 with a fresh session between batches to avoid
 context-accumulation compression notices contaminating the replies.
 """
-import argparse, asyncio, json, os, sys, websockets
+import argparse, asyncio, json, os, sys, time, websockets
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROMPTS = json.load(open(os.path.join(HERE, "prompts.json"), encoding="utf-8"))
@@ -25,13 +25,17 @@ SKIP_SUBSTRINGS = ("Memory threshold", "Optimizing conversation history", "Emerg
 
 async def run(url, start, end, outfile):
     out = open(outfile, "a", encoding="utf-8")
+    # 无锚拒绝守卫配套（2026-12-04 legacy 大桶根修）：chat.send 必带
+    # session_id——per-run 稳定 sid（12 题连跑同一会话，批量对话连续性
+    # 与批间清 session 语义不变）。
+    sid = "battery-%s-%s" % (os.getpid(), int(time.time() * 1000))
     async with websockets.connect(url, max_size=2**24) as ws:
         for tag, prompt in PROMPTS[start:end]:
             out.write("\n===== %s: %s =====\n" % (tag, prompt))
             out.flush()
             await ws.send(json.dumps({
                 "type": "message", "module": "chat", "cmd": "send",
-                "data": {"content": prompt},
+                "data": {"content": prompt, "session_id": sid},
             }))
             got = False
             while True:

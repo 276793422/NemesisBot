@@ -3463,11 +3463,20 @@ async function sendValidated(
   // 此前 chat.send 不带 session_id → 后端自动落连接级会话 → 回复帧的
   // session_id 与本地空锚恒不等 → tool_event 实时帧全被「异会话」过滤
   // 丢弃、回复落地也无进行中指示，用户体验为「右侧啥都没有，过一会突然
-  // 蹦一句话，点会话才看到工具记录」。先建会话锚定，全链帧同域。standalone
-  // 面板不建（无 session store 语义，保持 legacy 接受路径）；create 失败
-  // 同样退 legacy 无锚发送（tool_event 过滤对无锚态豁免）。
-  if (!effectiveSid.value && !props.standalone && (props.module ?? 'chat') === 'chat') {
-    await sessionStore.create(undefined, undefined, { markJustCreated: true })
+  // 蹦一句话，点会话才看到工具记录」。先建会话锚定，全链帧同域。
+  // 2026-12-04 legacy 大桶根修：无锚 chat.send 在服务端被守卫拒绝（身份
+  // 是持久化对话的代价，不再静默物化进全局共享桶）——standalone 页同样
+  // 在此建会话（sid 由 ChatApp 壳持久化 localStorage，每浏览器一个稳定
+  // 会话）；create 失败 = 无身份可锚 → 撤回乐观回显 + 诚实报错不发。
+  if (!effectiveSid.value && (props.module ?? 'chat') === 'chat') {
+    const minted = await sessionStore.create(undefined, undefined, { markJustCreated: true })
+    if (!minted && !effectiveSid.value) {
+      const msgs = chatStore.messages
+      const last = msgs[msgs.length - 1]
+      if (last?.optimistic && last.seq === undefined) msgs.pop()
+      toast.error('会话创建失败，消息未发送（请检查网关连接后重试）')
+      return
+    }
   }
 
   chatStore.clearInput()

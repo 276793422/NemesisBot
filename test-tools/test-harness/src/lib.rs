@@ -800,6 +800,23 @@ pub async fn ws_connect(port: u16, token: &str) -> Result<WsStream> {
     Ok(stream)
 }
 
+/// Per-process stable session id for harness-sent `chat.send` frames.
+///
+/// 无锚拒绝守卫配套（2026-12-04 legacy 大桶根修）：服务端已拒绝不带
+/// session_id 的 chat.send。harness 侧每进程铸造一个稳定 sid（pid + 进程
+/// 启动毫秒）全程复用——旧「全体共享 legacy 大桶」的多轮连续性语义由
+/// 「全体共享一个命名会话」等价承接，消费方零改动；pid+启动毫秒保证
+/// 跨进程唯一。
+pub fn harness_session_id() -> String {
+    static HARNESS_SID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HARNESS_SID
+        .get_or_init(|| {
+            let millis = chrono::Utc::now().timestamp_millis();
+            format!("harness-{}-{}", std::process::id(), millis)
+        })
+        .clone()
+}
+
 /// Send a chat message via WebSocket and wait for a response.
 pub async fn ws_send_and_recv(
     stream: &mut tokio_tungstenite::WebSocketStream<
@@ -808,12 +825,17 @@ pub async fn ws_send_and_recv(
     content: &str,
     timeout_secs: u64,
 ) -> Result<String> {
+    // 无锚拒绝守卫配套（2026-12-04 legacy 大桶根修）：服务端已拒绝不带
+    // session_id 的 chat.send——每进程铸造一个稳定 sid 全程复用。旧语义
+    // （全部调用共享 legacy 大桶、多轮连续性成立）由「全体共享一个命名
+    // 会话」等价承接，消费方零改动；pid+启动毫秒保证跨进程唯一。
     let msg = json!({
         "type": "message",
         "module": "chat",
         "cmd": "send",
         "data": {
-            "content": content
+            "content": content,
+            "session_id": harness_session_id(),
         },
         "timestamp": chrono::Local::now().to_rfc3339()
     });

@@ -196,7 +196,7 @@ async fn test_websocket_chat_send_message_round_trip() {
 
     let mut ws = ws_connect(&addr, None).await;
 
-    let raw = r#"{"type":"message","module":"chat","cmd":"send","data":{"content":"hello world"}}"#;
+    let raw = r#"{"type":"message","module":"chat","cmd":"send","data":{"content":"hello world","session_id":"rt-1"}}"#;
     ws.send(WsMessage::Text(raw.into())).await.unwrap();
 
     // Verify the message reached the inbound_tx channel
@@ -956,7 +956,7 @@ async fn test_websocket_multiple_messages_in_sequence() {
 
     for i in 0..10 {
         let raw = format!(
-            r#"{{"type":"message","module":"chat","cmd":"send","data":{{"content":"msg-{}"}}}}"#,
+            r#"{{"type":"message","module":"chat","cmd":"send","data":{{"content":"msg-{}","session_id":"seq-1"}}}}"#,
             i
         );
         ws.send(WsMessage::Text(raw.into())).await.unwrap();
@@ -1195,4 +1195,60 @@ async fn test_client_close_frame_gets_server_close_reply() {
         got_close,
         "server must reply with a Close frame after receiving client Close (RFC 6455 §5.5.1); saw: {saw:?}"
     );
+}
+
+// 2026-12-04 legacy 大桶根修：无锚 chat.send 守卫——裸 send（不带
+// session_id）回 system/error 直发帧，不再进 bus 物化进全局共享
+// legacy 大桶（inbound_tx=None 环境下守卫先于转发，等价断言）。
+#[tokio::test]
+async fn test_websocket_unanchored_chat_send_rejected() {
+    let state = make_state("", None, None);
+    let (addr, listener) = bind_ephemeral().await;
+    let _server = start_test_server(listener, state).await;
+
+    let mut ws = ws_connect(&addr, None).await;
+
+    let raw = r#"{"type":"message","module":"chat","cmd":"send","data":{"content":"no anchor"}}"#;
+    ws.send(WsMessage::Text(raw.into())).await.unwrap();
+
+    // 跳过协议级 Ping/控制帧（021 首 tick 立即），等第一个 Text 帧 = 守卫错误帧。
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("timeout waiting for guard error frame")
+            .expect("closed")
+            .expect("err");
+        let WsMessage::Text(t) = msg else { continue };
+        let parsed: serde_json::Value = serde_json::from_str(&t).unwrap();
+        assert_eq!(parsed["module"], "error");
+        let content = parsed["data"]["content"].as_str().unwrap();
+        assert!(content.contains("session_id"), "{content}");
+        break;
+    }
+
+    // 对照：带 session_id 的 send 不触发守卫（无 inbound_tx 时静默转发，
+    // 无 error 帧回到本连接——等价断言「有锚不受守卫影响」；协议级
+    // Ping 帧照常可能到达，只把 Text error 帧当守卫误伤证据）。
+    let mut ws2 = ws_connect(&addr, None).await;
+    let raw = r#"{"type":"message","module":"chat","cmd":"send","data":{"content":"anchored","session_id":"conv-x"}}"#;
+    ws2.send(WsMessage::Text(raw.into())).await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_millis(600);
+    loop {
+        let wait = deadline.saturating_duration_since(std::time::Instant::now());
+        if wait.is_zero() {
+            break; // 超时 = 没有 error 帧 = 守卫未误伤（预期）
+        }
+        match tokio::time::timeout(wait, ws2.next()).await {
+            Err(_) => break,
+            Ok(Some(Ok(WsMessage::Text(t)))) => {
+                let parsed: serde_json::Value = serde_json::from_str(&t).unwrap();
+                assert_ne!(
+                    parsed["module"], "error",
+                    "anchored send must not be rejected by the guard"
+                );
+                break;
+            }
+            Ok(_) => continue, // Ping/控制帧跳过
+        }
+    }
 }

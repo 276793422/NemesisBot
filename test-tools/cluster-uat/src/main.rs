@@ -875,7 +875,7 @@ async fn ws_send_recv_until<P: Fn(&str) -> bool>(
         "type": "message",
         "module": "chat",
         "cmd": "send",
-        "data": { "content": content },
+        "data": { "content": content, "session_id": test_harness::harness_session_id() },
         "timestamp": chrono::Local::now().to_rfc3339()
     });
     stream.send(Message::Text(msg.to_string().into())).await?;
@@ -2434,9 +2434,10 @@ async fn vm_drive_tool_in_session(
     // 不能做任何转义——转义即 BAD_TOOL_TAG。
     let drive = format!("<TOOL>{{\"name\":\"{tool}\",\"args\":{args}}}</TOOL>");
     let mut data = json!({ "content": drive });
-    if let Some(sid) = session_id {
-        data["session_id"] = json!(sid);
-    }
+    // None 臂（主 loop）也带 harness 每进程稳定 sid：无锚 chat.send 已被服务端
+    // 守卫拒绝（2026-12-04 legacy 大桶根修），主 loop 语义由「主 loop 命名
+    // 会话」等价承接（主 loop 处理一切非项目会话，对照关系不变）。
+    data["session_id"] = json!(session_id.unwrap_or(&test_harness::harness_session_id()));
     let msg = json!({
         "type": "message",
         "module": "chat",
@@ -5050,7 +5051,7 @@ async fn main() {
                 "data": { "content": format!(
                     r#"<PEER_CHAT>{{"peer_id":"Node-B","content":"{}"}}</PEER_CHAT>"#,
                     marker
-                ) },
+                ), "session_id": test_harness::harness_session_id() },
                 "timestamp": chrono::Local::now().to_rfc3339()
             });
             if let Err(e) = ws.send(Message::Text(send_msg.to_string().into())).await {

@@ -275,7 +275,7 @@ async fn chat_send_with_no_inbound_channel_is_dropped_with_warning() {
     let mut ws = connect_url(&addr, "").await;
 
     ws.send(WsMessage::Text(
-        r#"{"type":"message","module":"chat","cmd":"send","data":{"content":"dropped"}}"#.into(),
+        r#"{"type":"message","module":"chat","cmd":"send","data":{"content":"dropped","session_id":"s10b-drop"}}"#.into(),
     ))
     .await
     .unwrap();
@@ -292,7 +292,7 @@ async fn chat_send_with_closed_inbound_channel_warns_and_survives() {
     let mut ws = connect_url(&addr, "").await;
 
     ws.send(WsMessage::Text(
-        r#"{"type":"message","module":"chat","cmd":"send","data":{"content":"to closed bus"}}"#
+        r#"{"type":"message","module":"chat","cmd":"send","data":{"content":"to closed bus","session_id":"s10b-bus"}}"#
             .into(),
     ))
     .await
