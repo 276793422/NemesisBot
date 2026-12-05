@@ -119,10 +119,10 @@ fn order_id_continues_after_manual_deletion() {
     l.buy("A", 1.0, 1.0, TS).expect("buy1");
     l.buy("A", 1.0, 1.0, TS).expect("buy2");
     l.buy("A", 1.0, 1.0, TS).expect("buy3");
-    assert_eq!(l.next_order_id(), "NB-ORD-4");
+    assert_eq!(l.next_order_id().unwrap(), "NB-ORD-4");
     // 手工删掉中间订单，下一单不重号
     l.orders.remove(1);
-    assert_eq!(l.next_order_id(), "NB-ORD-4");
+    assert_eq!(l.next_order_id().unwrap(), "NB-ORD-4");
 }
 
 #[test]
@@ -360,4 +360,22 @@ fn buy_qty_accumulation_overflow_rejected_ledger_intact() {
     assert_eq!(l.cash, 1e306, "被拒订单不得动现金");
     assert!(l.orders.is_empty(), "拒单不得追加订单记录");
     save_ledger(ws.path(), &l).expect("拒单后账本照常可落盘");
+}
+
+// BUG-20261205-054 回归锁：u64::MAX 手放订单号 → 诚实 Err（旧形态 max+1
+// debug panic / release 回绕 NB-ORD-0，后续订单全撞号）。
+#[test]
+fn order_id_overflow_errs() {
+    let mut l = BrokerLedger::default();
+    l.orders.push(OrderRecord {
+        order_id: format!("NB-ORD-{}", u64::MAX),
+        ts: TS.to_string(),
+        side: OrderSide::Buy,
+        symbol: "A".to_string(),
+        qty: 1.0,
+        price: 1.0,
+        status: OrderStatus::Filled,
+    });
+    let err = l.next_order_id().expect_err("耗尽必须诚实 Err");
+    assert!(err.contains("耗尽"), "{err}");
 }

@@ -171,7 +171,7 @@ impl GoalTool {
                     existing.id
                 ));
             }
-            let id = nemesis_goals::alloc_id(&self.workspace);
+            let id = nemesis_goals::alloc_id(&self.workspace)?;
             // BUG-20261124-037：内容先于登记提交——md 写失败时闭包 Err =
             // update_registry 整表放弃不落盘（store.rs 契约），注册表不留
             // 无内容的 Active 条目。旧序（登记先落盘、md 写 `?` 在闭包外）

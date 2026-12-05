@@ -151,9 +151,20 @@ pub fn read_evals_tail(workspace: &Path, id: &str, n: usize) -> Vec<EvalRecord> 
 /// 文件/部分恢复造成的文件-注册表错位下，不与残留条目撞 id（撞 id 会让
 /// 按 id 查找的更新/删除命中错行）。在 `update_registry` 闭包内调用安全：
 /// `load_registry` 不取 `REGISTRY_LOCK`，无重入。
-pub fn alloc_id(workspace: &Path) -> String {
+/// BUG-20261205-051：Result 化——`max+1` 在注册表条目/手放文件 id 为
+/// `G<u64::MAX>` 时 debug panic / release 回绕 `G0`（后续创建与 find-by-id
+/// 撞错行）；目录读失败（非 NotFound）与注册表损坏不再静默跳过（id 集
+/// 未知时冒险分配可能撞号），一律诚实 Err。
+pub fn alloc_id(workspace: &Path) -> Result<String, String> {
     let mut max = 0u64;
-    if let Ok(entries) = std::fs::read_dir(goals_dir(workspace)) {
+    // 目录未建（NotFound）= 文件源贡献 0，继续并扫注册表源（双源缺一不可
+    // ——注册表有残留条目而目录被手删的错位态正是本函数要防的撞 id 面）。
+    let entries = match std::fs::read_dir(goals_dir(workspace)) {
+        Ok(e) => Some(e),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("扫描 goals 目录失败: {e}")),
+    };
+    if let Some(entries) = entries {
         for e in entries.filter_map(|e| e.ok()) {
             let name = e.file_name();
             let name = name.to_string_lossy();
@@ -168,15 +179,16 @@ pub fn alloc_id(workspace: &Path) -> String {
             }
         }
     }
-    if let Ok(entries) = load_registry(workspace) {
-        for e in entries {
-            let Some(n) = e.id.strip_prefix('G').and_then(|s| s.parse::<u64>().ok()) else {
-                continue;
-            };
-            max = max.max(n);
-        }
+    let registry = load_registry(workspace)?;
+    for e in registry {
+        let Some(n) = e.id.strip_prefix('G').and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        max = max.max(n);
     }
-    format!("G{}", max + 1)
+    max.checked_add(1)
+        .map(|n| format!("G{n}"))
+        .ok_or_else(|| "goal id 空间已耗尽（u64::MAX 已在用），无法分配新 id".to_string())
 }
 
 /// 删除 goal 三清：goal.md + evals.jsonl + 注册表行。文件已被手删时幂等
