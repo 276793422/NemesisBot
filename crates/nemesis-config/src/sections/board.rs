@@ -536,7 +536,9 @@ pub struct BoardReviewConfig {
     pub max_unsure_streak: u32,
     /// 职能→评审预设查表（职能能力演进；`board.review.professions`
     /// 嵌套 map，键=职能 slug，大小写不敏感）。查表三层覆盖：职能预设 >
-    /// 本结构全局字段 > 内置默认；slug 先精确匹配再裸 family 回落
+    /// 内置默认 > 本结构全局字段（全局只在预设与内置均未设该维度时生效；
+    /// BUG-20261205-069：原文档顺序写反，与 resolve_for_profession 实测语义相反）。
+    /// slug 先精确匹配再裸 family 回落
     /// （`dev:cpp` 无精确键时落 `dev` 键——自定义 spec 项继承 family 预设）。
     /// 代码内置预设：`product`（max_turns=0 + checkers=2 + selfcheck=true，
     /// 需求源头单全维加强）、`test-blackbox`（checkers=2，人工级防线双
