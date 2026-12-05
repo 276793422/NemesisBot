@@ -104,7 +104,7 @@ fn keys_at_or_under_80_stay_byte_identical() {
 
 #[test]
 fn whitelist_is_idempotent() {
-    // 读侧对已消毒 stem 再消毒必须原样（logs.rs ledger_file_name 语义）。
+    // 读侧对已消毒 stem 再消毒必须原样（logs.rs 会话记录读面语义）。
     let once = sanitize_path_segment("web://user/chat|file?x");
     assert_eq!(sanitize_path_segment(&once), once);
     assert_eq!(once, "web___user_chat_file_x");
@@ -182,7 +182,7 @@ fn non_ascii_ids_get_distinguishing_hash_suffix() {
     // 确定性：同输入恒同输出（读写两侧同源）。
     assert_eq!(sanitize_path_segment("甲"), a);
     // 读侧再消毒幂等（77 字节形态不撞 is_hash_suffix_form 判定域——
-    // 撞形会被强制改道破坏幂等，logs.rs ledger_file_name 显式依赖）。
+    // 撞形会被强制改道破坏幂等，logs.rs 会话记录读面显式依赖）。
     assert_eq!(sanitize_path_segment(&a), a);
     // 满 60 ASCII 头的非 ASCII 输入：输出恰 77 字节仍不进撞形域。
     let long_head = sanitize_path_segment(&format!("{}甲", "a".repeat(60)));
