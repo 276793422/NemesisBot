@@ -1361,11 +1361,14 @@ fn test_run_enable_unknown_channel() {
 
 #[test]
 fn test_run_enable_without_config_file() {
+    // BUG-20261205-062 新契约：无 config 时 Enable 必须 loud Err（此前
+    // 守卫跳过写入后打印 enabled=假成功；helper 内 bail 承载报错）。
     let _guard = crate::GLOBAL_STATE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let th = temp_home_env();
-    run(ChannelAction::Enable { name: "web".into() }, false).unwrap();
+    let r = run(ChannelAction::Enable { name: "web".into() }, false);
+    assert!(r.is_err(), "enable without config must fail loudly (062)");
     assert!(!crate::common::config_path(&th.home).exists());
 }
 
@@ -2875,20 +2878,23 @@ mod r10_interactive_flows {
             return;
         };
 
-        // 空 token → Error 提示提前 return Ok。
+        // 空 token → Error 提示 bail（BUG-20261205-059 契约：自称 Error
+        // 必须 true 非零退码——旧断言钉「早退缩 0」是 059 修复漏改的伴生，
+        // R4063 跑全量 channel 套件时暴露并按 059 后契约改齐）。
         let empty = tw
             .run_cli_with_stdin(bin.as_path(), &["channel", "web", "auth"], "\n", 30)
             .await;
         assert!(
-            empty.success(),
-            "早退是正常出口退 0:\n{}\n{}",
+            !empty.success(),
+            "059 契约：空 token 必须 bail 退非 0:\n{}\n{}",
             empty.stdout,
             empty.stderr
         );
         assert!(
-            empty.stdout.contains("Token cannot be empty"),
-            "got:\n{}",
-            empty.stdout
+            empty.stderr.contains("Token cannot be empty"),
+            "bail 消息走 stderr，got stdout:\n{}\nstderr:\n{}",
+            empty.stdout,
+            empty.stderr
         );
 
         // 合法 token + 答 n → Cancelled，绝不写入。
@@ -3184,6 +3190,149 @@ mod cov_ch {
         assert_eq!(
             cfg["channels"]["websocket"]["port"],
             serde_json::json!(50123)
+        );
+    }
+}
+
+// ===========================================================================
+// BUG-20261205-062（enable/disable 无 config 假成功）+ BUG-20261205-063
+// （Status 通配臂 / websocket+external Config 全文打印凭据明文回显）。
+// ===========================================================================
+mod cov_ch_062_063 {
+    use super::*;
+
+    // ---- 062：config 不存在 → loud Err（修复前打印 enabled 且 Ok 假成功）--
+
+    #[test]
+    fn run_enable_missing_config_errors() {
+        let _guard = crate::GLOBAL_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let th = temp_home_env();
+        // 不写 config.json
+        let r = run(
+            ChannelAction::Enable {
+                name: "telegram".to_string(),
+            },
+            false,
+        );
+        assert!(r.is_err(), "enable without config must fail loudly");
+        assert!(!crate::common::config_path(&th.home).exists());
+    }
+
+    #[test]
+    fn run_disable_missing_config_errors() {
+        // 062 复核改向：Disable 维持既有语义拍板（no-op Ok，频道本就未
+        // 启用，禁用意图已满足；不物化假条目）——test_run_disable_unknown_
+        // and_no_config / test_run_disable_when_channels_absent_is_noop /
+        // wave_b_disable_known_channel_absent_entry_still_rewrites_config
+        // 三测试钉住，此处不另立 Err 断言。
+        let _guard = crate::GLOBAL_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let th = temp_home_env();
+        run(
+            ChannelAction::Disable {
+                name: "telegram".to_string(),
+            },
+            false,
+        )
+        .expect("disable without config stays a documented no-op");
+        assert!(!crate::common::config_path(&th.home).exists());
+    }
+
+    // ---- 063：掩码纯函数 --
+
+    #[test]
+    fn mask_credential_value_masks_nonempty_string_token() {
+        let v = serde_json::json!("ghp_TESTSECRET1234567890abcdefgh");
+        let m = mask_credential_value("token", &v).expect("non-empty token must mask");
+        assert!(m.starts_with("****"), "masked form: {m}");
+        assert!(m.ends_with("(length: 32)"), "masked form: {m}");
+        assert!(!m.contains("TESTSECRET"), "secret must not leak: {m}");
+    }
+
+    #[test]
+    fn mask_credential_value_passthrough_empty_nonstring_and_noncred() {
+        assert_eq!(mask_credential_value("token", &serde_json::json!("")), None);
+        // 非字符串凭据键（意外形态）不掩码也不 panic
+        assert_eq!(mask_credential_value("token", &serde_json::json!(42)), None);
+        // 非凭据键原样
+        assert_eq!(
+            mask_credential_value("host", &serde_json::json!("0.0.0.0")),
+            None
+        );
+    }
+
+    #[test]
+    fn mask_credential_value_wordlist_covers_template_cred_keys() {
+        // 模板全量凭据键名逐个命中
+        for k in [
+            "token",
+            "auth_token",
+            "bot_token",
+            "app_token",
+            "access_token",
+            "channel_access_token",
+            "verification_token",
+            "app_secret",
+            "client_secret",
+            "channel_secret",
+            "encrypt_key",
+            "encoding_aes_key",
+            "api_key",
+        ] {
+            assert!(
+                is_credential_key(k),
+                "credential key must match wordlist: {k}"
+            );
+        }
+        // 非凭据键不误命中
+        for k in [
+            "host",
+            "port",
+            "path",
+            "enabled",
+            "allow_from",
+            "proxy",
+            "chat_id",
+        ] {
+            assert!(!is_credential_key(k), "non-credential key hit: {k}");
+        }
+    }
+
+    #[test]
+    fn mask_credential_value_multibyte_token_no_panic_and_boundary_safe() {
+        // 中文 token：last4 切片必须走 char boundary 安全路径（同文件既有纪律）
+        let v = serde_json::json!("密码令牌测试值超长内容abcdefgh");
+        let m = mask_credential_value("token", &v).expect("non-empty token must mask");
+        assert!(
+            !m.contains("密码令牌"),
+            "multibyte secret must not leak: {m}"
+        );
+    }
+
+    #[test]
+    fn mask_config_for_display_masks_token_keeps_rest() {
+        let ws = serde_json::json!({
+            "enabled": true,
+            "host": "127.0.0.1",
+            "port": 49001,
+            "path": "/ws",
+            "auth_token": "supersecretTOKEN99"
+        });
+        let out = mask_config_for_display(&ws);
+        assert_eq!(out["host"], "127.0.0.1");
+        assert_eq!(out["port"], 49001);
+        assert_eq!(out["path"], "/ws");
+        assert_eq!(out["enabled"], true);
+        let tok = out["auth_token"].as_str().unwrap();
+        assert!(tok.starts_with("****"), "token must be masked: {tok}");
+        assert!(!tok.contains("supersecret"), "token must not leak: {tok}");
+        // 非对象输入原样 clone
+        assert_eq!(
+            mask_config_for_display(&serde_json::json!(7)),
+            serde_json::json!(7)
         );
     }
 }

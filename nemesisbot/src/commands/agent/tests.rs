@@ -2136,3 +2136,39 @@ fn r11_ensure_agents_defaults_rejects_non_object_shapes() {
     let err = ensure_agents_defaults(&mut cfg).unwrap_err();
     assert!(err.contains("defaults 段不是 JSON 对象"), "got: {err}");
 }
+
+// -------------------------------------------------------------------------
+// BUG-20261205-062 同族第二处：set concurrent-mode 无 config 假成功
+// -------------------------------------------------------------------------
+
+// 旧形态：exists 守卫跳写 + 守卫外照印 "Concurrent mode set to"（假成功，
+// config 从未落盘）。修复后无 config 必须 loud Err（对齐 LLM 臂 bail 形态）。
+#[tokio::test]
+async fn test_set_concurrent_mode_without_config_errors() {
+    let _guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    unsafe { std::env::set_var("NEMESISBOT_HOME", tmp.path()) };
+    let home = tmp.path().join(".nemesisbot");
+    let r = run(
+        Some(AgentSetCommand::Set {
+            action: AgentSetAction::ConcurrentMode {
+                mode: "queue".to_string(),
+                queue_size: Some(4),
+            },
+        }),
+        None,
+        "default".to_string(),
+        false,
+        false,
+        false,
+        false,
+    )
+    .await;
+    assert!(
+        r.is_err(),
+        "set concurrent-mode without config must fail loudly (062)"
+    );
+    assert!(!crate::common::config_path(&home).exists());
+}
