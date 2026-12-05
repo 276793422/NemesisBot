@@ -100,8 +100,6 @@ pub mod experts;
 #[cfg(feature = "forge")]
 pub mod forge;
 pub mod fs;
-#[cfg(feature = "gouchen")]
-pub mod gouchen;
 pub mod hooks;
 pub mod identity;
 pub mod logs;
@@ -119,6 +117,9 @@ pub mod ziwei;
 pub mod outbox;
 pub mod persona;
 pub mod plugins;
+// 原生插件 UI 直调数据面（P0.7 基建通用化；恒编译无 feature 闸——
+// 通用面；插件绑定/自信任边界在模块内按认证方法拒）。
+pub mod plugins_native;
 // 用户习惯画像（Forge 化重构后 API 面迁 nemesis-forge::userprofile；
 // 无 forge feature = 画像子系统整体裁掉，profile.* 命令消失）。
 #[cfg(feature = "forge")]
@@ -475,13 +476,12 @@ pub fn register_all(router: &mut crate::ws_router::WsRouter) {
     // 槽空=诚实报「插件未装载」，注册面本身随 feature 裁剪）。
     #[cfg(feature = "mail")]
     router.register(Arc::new(mail::MailHandler));
-    // 勾陈大帝系统 WSAPI（P0.5 消费轮；`gouchen` feature 门控——探针槽空=
-    // 诚实报「未编译」，装载态由 nemesisbot 装配点注入反转）。
-    #[cfg(feature = "gouchen")]
-    router.register(Arc::new(gouchen::GouchenHandler));
     // 插件 UI 通用服务面（P0.6；恒注册，无 feature 闸——通用面；票据/
     // list 面按认证方法在模块内再拒作用域会话）。
     router.register(Arc::new(crate::plugins_ui::PluginsUiHandler));
+    // 原生插件 UI 直调数据面（P0.7；恒注册，无 feature 闸——通用面；
+    // 桥槽空诚实报错，信任阶梯在 nemesisbot 侧桥）。
+    router.register(Arc::new(plugins_native::PluginsNativeHandler));
     // 独立代理配置（config.proxy.json；恒注册，无 feature 闸）。
     router.register(Arc::new(proxy::ProxyHandler));
     router.register(Arc::new(logs::LogsHandler));

@@ -183,10 +183,6 @@ loop = ["dep:nemesis-loop"]
 # 关 = handler 整体退出注册表面；plugin_mail 装载臂在 nemesisbot 侧恒编译
 # （总闸+名册开关双闸运行期判），两侧职责分离。
 mail = []
-# 勾陈大帝系统管理面（gouchen.* WSAPI；由 nemesisbot 的 gouchen feature
-# 穿透）。关 = handler 整体退出注册表面；通用装载器装载臂在 nemesisbot
-# 侧随同名 feature 进出（装载态经静态探针槽注入反转，本 crate 零装载面）。
-gouchen = []
 goals = ["dep:nemesis-goals"]
 # 行动代理连接器管理面（connectors.* / paperbroker.* WSAPI；由 nemesisbot
 # 的 connectors feature 穿透）。关 = handler 整体退出注册表面。

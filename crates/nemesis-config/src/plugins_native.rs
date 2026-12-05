@@ -1,8 +1,9 @@
 //! 原生插件库开关（本地 C-ABI 插件 DLL 的启用/停用持久化）。
 //!
-//! 九个原生插件（plugin_ui / plugin_onnx / eval_monitor_dll / plugin_wasm /
-//! plugin_vm / plugin_roaming / plugin_resources / plugin_mail /
-//! plugin_gouchen）与通用契约
+//! 八个原生插件（plugin_ui / plugin_onnx / eval_monitor_dll / plugin_wasm /
+//! plugin_vm / plugin_roaming / plugin_resources / plugin_mail；名册 =
+//! 宿主器官清单，2026-12-05 P0.7 基建通用化起冻结——新 C-ABI 插件一律走
+//! 纯轨扫描自动发现，无宿主码改动）与通用契约
 //! 夹具 plugin_fixture（Native Plugin ABI 验证件，**不在 Dashboard 名册**）
 //! 共用一份开关文件
 //! `<workspace>/config/config.plugin.native.json`（独立
@@ -17,6 +18,11 @@
 //! 首次使用无需迁移）。装载点消费 [`load_enabled`]；Dashboard 开关切
 //! 走 [`set_enabled`]（读-改-写，保留其他插件条目）。装载闸与签名策略
 //! 在 nemesisbot 侧（`native_plugins` 模块）——本 crate 只管文件真相。
+//!
+//! **P0.7 纯轨字符串键变体**（[`load_enabled_opt`] / [`set_enabled_key`]）：
+//! 任意 `plugin_<name>` 键同一份文件同一语义；`_opt` 三态读供纯轨签名
+//! 锚定缺省裁决（None = 无用户意志）。enum 形态是字符串形态的薄委托
+//!（单一真相源），键空间不隔离——同键互写合法。
 //!
 //! 注意与 wasm 插件开关（`plugin_wasm` 模块，`config.plugin.wasm.json`）
 //! 的纪律差异：native 有签名验签体系、缺省启用；wasm 组件一律默认
@@ -47,10 +53,6 @@ pub enum NativePluginId {
     /// 邮件基础设施（SMTP/POP3 服务端 + 客户端发信；C-ABI 解冻第四例，
     /// 新式交互插件——maildir 分库存储按地址注册制）。
     PluginMail,
-    /// 勾陈大帝系统（操作侧大脑/控制台；C-ABI 解冻第六例，**首个通用
-    /// Native Plugin ABI 契约生产消费者**——经通用装载器装载，工具面
-    /// 经通用工具桥注册，`gouchen` feature 编译闸的第二道运行闸）。
-    PluginGouchen,
     /// 通用原生插件契约（Native Plugin ABI，`np_` 符号族）夹具——开发/测试
     /// 态全链验证件。**刻意不在 [`ALL`] 名册**：生产部署目录不该有它，
     /// Dashboard 清单不列、未知库扫描照常按「不在册」标记；开关/签名
@@ -70,7 +72,6 @@ impl NativePluginId {
         NativePluginId::PluginRoaming,
         NativePluginId::PluginResources,
         NativePluginId::PluginMail,
-        NativePluginId::PluginGouchen,
     ];
 
     /// 库探测名（find_plugin_library base_name）。
@@ -84,7 +85,6 @@ impl NativePluginId {
             NativePluginId::PluginRoaming => "plugin_roaming",
             NativePluginId::PluginResources => "plugin_resources",
             NativePluginId::PluginMail => "plugin_mail",
-            NativePluginId::PluginGouchen => "plugin_gouchen",
             NativePluginId::NativeFixture => "plugin_fixture",
         }
     }
@@ -95,7 +95,7 @@ impl NativePluginId {
     }
 
     /// 开关是否即时生效（false = 重启后生效）。目前只有 eval 监控是
-    /// 事件驱动装载（每次 eval 会话开始查闸）——其余八个都在 gateway
+    /// 事件驱动装载（每次 eval 会话开始查闸）——其余七个都在 gateway
     /// 装配期一次性消费。
     pub fn immediate_effect(self) -> bool {
         matches!(self, NativePluginId::EvalMonitor)
@@ -163,21 +163,25 @@ fn default_true() -> bool {
     true
 }
 
-/// 读开关。文件/键缺席 = 启用（向后兼容缺省）；非法 JSON = 启用 + 保守
-/// 放行（开关文件损坏不应肢解产品功能——损坏本身由写入方负责，读侧诚实
-/// 放行并让日志可见性留给调用方）。首次调用完成旧文件名惰性迁移。
+/// 三态开关读（P0.7 纯轨签名锚定缺省消费）：`Some(bool)` = 用户显式键；
+/// `None` = 键缺席（文件缺席 / 解析失败同归 None——纯轨缺省裁决按
+/// 「无用户意志」走签名锚定缺省，与 enum 轨的 fail-open 缺省启用是两个
+/// 语义面，刻意分开）。解析失败 WARN 可见性与 [`load_enabled`] 同款。
 ///
-/// 本函数**非纯读**（首读可能触发迁移 rename 落盘），
-/// 全程罩 `config_write_lock`——不入「读路径不入锁」豁免（与 plugin_wasm
-/// `load_switches` 同款纪律；本函数在 gateway 是热路径：wasm 运行期总闸
-/// 每 guest 命令/面板帧经 `runtime_enabled` 到此，迁移窗口内与 Dashboard
-/// `set_enabled` 并发时零锁 rename 会覆盖刚落盘的开关文件）。
-pub fn load_enabled(config_dir: &Path, id: NativePluginId) -> bool {
+/// 本函数**非纯读**（首读可能触发迁移 rename 落盘），全程罩
+/// `config_write_lock`（同 [`load_enabled`] 纪律）。
+pub fn load_enabled_opt(config_dir: &Path, key: &str) -> Option<bool> {
     let _serial = crate::config_write_lock();
     let path = plugins_native_config_path(config_dir);
     migrate_legacy_file(&path);
-    let Ok(content) = nemesis_utils::fsutil::read_config_string(&path) else {
-        return true;
+    read_switch_state_locked(&path, key)
+}
+
+/// 锁内共享读核（enum / 字符串键两轨单一真相源）：文件缺席 / 解析失败 /
+/// 键缺席 → None；显式键 → Some。解析失败 WARN（损坏可见性家族纪律）。
+fn read_switch_state_locked(path: &Path, key: &str) -> Option<bool> {
+    let Ok(content) = nemesis_utils::fsutil::read_config_string(path) else {
+        return None;
     };
     // 形状闸前置（`ensure_object`，BUG-20261125-008）：SwitchFile 全字段
     // default 无 flatten，`[]` 曾走 serde visit_seq 零元素臂 = 静默「全空」
@@ -198,10 +202,23 @@ pub fn load_enabled(config_dir: &Path, id: NativePluginId) -> bool {
                 error = %e,
                 "[NativePlugin] 开关文件解析失败/形状非法，按全启用处理"
             );
-            return true;
+            return None;
         }
     };
-    file.plugins.get(id.id()).map(|e| e.enabled).unwrap_or(true)
+    file.plugins.get(key).map(|e| e.enabled)
+}
+
+/// 读开关。文件/键缺席 = 启用（向后兼容缺省）；非法 JSON = 启用 + 保守
+/// 放行（开关文件损坏不应肢解产品功能——损坏本身由写入方负责，读侧诚实
+/// 放行并让日志可见性留给调用方）。首次调用完成旧文件名惰性迁移。
+///
+/// 本函数**非纯读**（首读可能触发迁移 rename 落盘），
+/// 全程罩 `config_write_lock`——不入「读路径不入锁」豁免（与 plugin_wasm
+/// `load_switches` 同款纪律；本函数在 gateway 是热路径：wasm 运行期总闸
+/// 每 guest 命令/面板帧经 `runtime_enabled` 到此，迁移窗口内与 Dashboard
+/// `set_enabled` 并发时零锁 rename 会覆盖刚落盘的开关文件）。
+pub fn load_enabled(config_dir: &Path, id: NativePluginId) -> bool {
+    load_enabled_opt(config_dir, id.id()).unwrap_or(true)
 }
 
 /// 写开关（读-改-写整文件；文件不存在 = 只写目标键。保留其他插件条目）。
@@ -209,6 +226,13 @@ pub fn load_enabled(config_dir: &Path, id: NativePluginId) -> bool {
 /// 以空底重建、静默抹掉全部兄弟插件条目）；罩 config 家族写串行锁
 /// （与 config 写臂族互斥，同 approval_rules 惯例）。
 pub fn set_enabled(config_dir: &Path, id: NativePluginId, enabled: bool) -> Result<(), String> {
+    set_enabled_key(config_dir, id.id(), enabled)
+}
+
+/// 字符串键写开关（P0.7 纯轨：任意 `plugin_<name>` 键；enum 轨经
+/// [`set_enabled`] 委托同一实现——单一真相源）。锁/形状闸/原子落盘纪律
+/// 与 enum 形态全同。
+pub fn set_enabled_key(config_dir: &Path, key: &str, enabled: bool) -> Result<(), String> {
     let _serial = crate::config_write_lock();
     let path = plugins_native_config_path(config_dir);
     migrate_legacy_file(&path);
@@ -241,7 +265,7 @@ pub fn set_enabled(config_dir: &Path, id: NativePluginId, enabled: bool) -> Resu
         }
     };
     file.plugins
-        .insert(id.id().to_string(), SwitchEntry { enabled });
+        .insert(key.to_string(), SwitchEntry { enabled });
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
     }

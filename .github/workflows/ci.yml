@@ -159,15 +159,19 @@ jobs:
           cargo check -p nemesisbot --features sandbox-mxc
           cargo test -p nemesis-sandbox --features mxc
 
-      # 勾陈 opt-in 门（P0.5 消费轮：gouchen 非默认 feature，workspace 全量
-      # check/clippy/nextest 不再覆盖装载臂/WSAPI/页面编译面与插件契约副本
-      # drift——不设本步则「选了 gouchen 就编不过 / 契约副本漂移」无闸）。
-      # 插件本体 crate 是独立 workspace（不在主 workspace 图内），其 drift
-      # 测试（契约副本逐字节相等 + HostServices ABI 布局归一比对）在此一并跑。
-      - name: Gouchen opt-in feature gate (compile + tests)
+      # 夹具契约副本 drift 门（P0.7 基建通用化）：fixture-native-plugin /
+      # fixture-pure-plugin 是独立 workspace（不在主 workspace 图内），契约
+      # 副本（native_plugin.rs 逐字节相等 + HostServices ABI 布局归一比对）
+      # 只有各 crate 自身的 drift 测试守——主 workspace 的 check/clippy/
+      # nextest 都覆盖不到，不设本步则「改契约漏同步某个副本」无闸。
+      # 纯轨夹具同时是 pure_track e2e 的真件来源（rust-test /
+      # extended-tests 的现场编译步落位）。
+      # plugin-gouchen 同属独立 workspace：P0.7 勾陈 feature 装配臂退役后
+      # 插件改走纯轨装载（无宿主侧编译闸可挂），契约副本 drift 测试在此一并跑。
+      - name: Fixture plugin crates (contract drift tests)
         run: |
-          cargo check -p nemesisbot --features gouchen
-          cargo test -p nemesis-web --features gouchen gouchen
+          cargo test --manifest-path plugins/fixture-native-plugin/Cargo.toml
+          cargo test --manifest-path plugins/fixture-pure-plugin/Cargo.toml
           cargo test --manifest-path plugins/plugin-gouchen/Cargo.toml
 
       # 架构依赖矩阵门禁（扩展计划 T3/D7：分层规则 R1-R7 违规即红，
@@ -698,6 +702,15 @@ jobs:
       - name: Build fixture native plugin DLL (on-site)
         shell: bash
         run: cargo build --release --manifest-path plugins/fixture-native-plugin/Cargo.toml
+
+      # 纯轨夹具 DLL 现场编译（P0.7 基建通用化，同上缺口同款）：纯轨装载
+      # 循环 e2e（pure_track_* 用例：扫描→身份派生→注册表落槽 + 文件名
+      # 不一致/前缀互踩/缺省不装等负向面）按盘上产物判定——缺席 = 诚实
+      # SKIP（等于纯轨主闸不放真装载链）。须在 nextest 前落位（解析路径
+      # plugins/fixture-pure-plugin/target/release/）。
+      - name: Build pure-track fixture plugin DLL (on-site)
+        shell: bash
+        run: cargo build --release --manifest-path plugins/fixture-pure-plugin/Cargo.toml
 
       - name: Build workspace libs (watchdog)
         shell: powershell

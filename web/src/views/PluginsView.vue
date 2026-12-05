@@ -10,6 +10,8 @@ import { useToast } from '../composables/useToast'
 //   2026-11-01 面板 LLM 总闸开关（wasm.panel_llm.get/set；总闸 × manifest
 //   x-llm 声明双闸，缺省关——用户在此打开，不改 config 文件）。
 // - 本地插件库：C-ABI 动态库（plugin_onnx/plugin_ui），只读探测总览。
+//   P0.7 起含纯轨插件面（目录自动发现 plugin_<name> 库文件：已装载条目开关 +
+//   签名徽标 + 信任按钮；未装载文件文件名条目 + 开关）。
 // - 管线插件：T2 三段化（pre/around/post）进程内插件，启停即时生效。
 // 编译期子系统 feature 状态已迁「关于」页「构建形态」tab（system.features）。
 
@@ -34,6 +36,27 @@ interface PluginEntry {
 interface UnrecognizedLibrary {
   name: string
   path: string
+}
+
+/** 纯轨已装载条目（plugins.list → pure_plugins.loaded；装载期缓存信息投影）。 */
+interface PureLoadedEntry {
+  id: string
+  prefix: string
+  tools: string[]
+  path: string
+  enabled: boolean
+  immediate_effect: boolean
+  signature: { mode: string; state: string | null; detail: string; valid: boolean }
+  /** 运行期信任位（per-boot 内存态；签名 Valid 的插件不消费此位）。 */
+  trusted?: boolean
+}
+
+/** 纯轨未装载文件条目（文件名形态——不执行代码不猜名）。 */
+interface PureUnloadedEntry {
+  id: string
+  filename: string
+  /** absent = 无用户意志（缺省不装载）；off = 显式停用；on = 待重启装载。 */
+  switch_state: 'absent' | 'off' | 'on'
 }
 
 interface PipelinePlugin {
@@ -105,6 +128,8 @@ const activeTab = ref(wasmFeatureEnabled ? 'wasm' : 'native')
 const plugins = ref<PluginEntry[]>([])
 const pipelinePlugins = ref<PipelinePlugin[]>([])
 const unrecognizedLibraries = ref<UnrecognizedLibrary[]>([])
+const pureLoaded = ref<PureLoadedEntry[]>([])
+const pureUnloaded = ref<PureUnloadedEntry[]>([])
 const loading = ref(true)
 
 const wasmPlugins = ref<WasmPluginRow[]>([])
@@ -148,6 +173,8 @@ async function loadPlugins() {
     plugins.value = data?.plugins || []
     pipelinePlugins.value = data?.pipeline_plugins || []
     unrecognizedLibraries.value = data?.unrecognized_libraries || []
+    pureLoaded.value = data?.pure_plugins?.loaded || []
+    pureUnloaded.value = data?.pure_plugins?.unloaded || []
   } catch (e: any) {
     toast.error('加载插件状态失败: ' + e)
   }
@@ -183,6 +210,59 @@ function signatureBadge(p: PluginEntry): { text: string; color: string } {
   if (sig.state === 'Valid') return { text: '已验签', color: 'var(--success)' }
   if (sig.state) return { text: `签名拦截：${sig.state}`, color: 'var(--danger)' }
   return { text: '未验签', color: 'var(--warning)' }
+}
+
+/** 纯轨签名徽标：装载期裁定（Valid=静默信自声明；其余=信任阶梯接管）。 */
+function pureSignatureBadge(p: PureLoadedEntry): { text: string; color: string } {
+  const sig = p.signature
+  if (sig?.valid) return { text: '已验签（自声明可信）', color: 'var(--success)' }
+  if (sig?.state === 'Abnormal') return { text: '签名异常（逐笔安全管线）', color: 'var(--warning)' }
+  return { text: '无密码学背书（逐笔安全管线）', color: 'var(--text-muted)' }
+}
+
+/** 纯轨插件信任位切换（plugins.native.trust；per-boot 内存态——重启后重做
+ * 信任决策。签名 Valid 的插件恒静默信，不出信任按钮）。 */
+async function togglePureTrust(p: PureLoadedEntry) {
+  const target = !p.trusted
+  try {
+    await request('plugins.native', 'trust', { plugin: p.id, trusted: target })
+    p.trusted = target
+    toast.success(
+      target
+        ? `${p.prefix} 已信任（本次启动内自声明静默采信）`
+        : `${p.prefix} 已撤销信任（工具调用逐笔过安全管线）`
+    )
+    // 撤销信任后刷新（信任位是后端内存态，本地同步即可，无需整页重载）
+  } catch (e: any) {
+    toast.error('信任切换失败: ' + e)
+  }
+}
+
+/** 纯轨已装载条目开关（同 native_set_enabled 双轨键；重启生效）。 */
+async function togglePureLoaded(p: PureLoadedEntry) {
+  const target = !p.enabled
+  try {
+    const data = await request('plugins', 'native_set_enabled', { id: p.id, enabled: target })
+    p.enabled = data?.enabled ?? target
+    toast.success(`${p.prefix} 已${p.enabled ? '启用' : '停用'}（重启 gateway 后生效）`)
+  } catch (e: any) {
+    toast.error('开关写入失败: ' + e)
+  }
+}
+
+/** 纯轨未装载文件开关（absent/off → on 写 true；on → off 写 false）。
+ * 缺省态「无用户意志」被显式意志覆盖后长期记忆。 */
+async function togglePureUnloaded(u: PureUnloadedEntry) {
+  const target = u.switch_state !== 'on'
+  try {
+    const data = await request('plugins', 'native_set_enabled', { id: u.id, enabled: target })
+    u.switch_state = data?.enabled ? 'on' : 'off'
+    toast.success(
+      target ? `${u.filename} 已启用（重启 gateway 后装载）` : `${u.filename} 已停用`
+    )
+  } catch (e: any) {
+    toast.error('开关写入失败: ' + e)
+  }
 }
 
 async function togglePipeline(p: PipelinePlugin) {
@@ -630,6 +710,61 @@ onMounted(() => {
                   </span>
                   （可在「记忆」页环境准备卡安装）
                 </template>
+              </div>
+            </div>
+            <!-- 纯轨插件（P0.7 基建通用化）：目录扫描自动发现，无宿主登记。
+                 已装载 = 注册表缓存信息；未装载 = 文件名条目（不猜名）。 -->
+            <div v-if="pureLoaded.length || pureUnloaded.length" style="margin-top: var(--space-4);">
+              <h4 style="margin: 0 0 var(--space-2); font-size: var(--text-sm);">纯轨插件（目录自动发现）</h4>
+              <p style="font-size: var(--text-xs); color: var(--text-muted); margin: 0 0 var(--space-2);">
+                <code>plugin_&lt;名称&gt;</code> 形态的插件库（Windows <code>plugin_&lt;名称&gt;.dll</code>；Linux/macOS
+                <code>libplugin_&lt;名称&gt;.so</code> / <code>.dylib</code>）：放入 <code>plugins/</code> 目录 + 打开开关即接入（重启后装载）。
+                签名验证通过的插件缺省自动装载；无签名字面背书的插件需显式开启。
+              </p>
+              <div v-for="p in pureLoaded" :key="p.id" class="plugin-card" :style="{ opacity: p.enabled ? 1 : 0.55 }">
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                  <div style="display: flex; align-items: center; gap: var(--space-2);">
+                    <span style="color: var(--success); font-size: 18px;">●</span>
+                    <span style="font-weight: 600; font-family: var(--font-mono);">{{ p.id }}</span>
+                    <span class="plugin-badge" :class="p.enabled ? 'plugin-badge--ok' : 'plugin-badge--off'">
+                      {{ p.enabled ? '已装载' : '已装载（开关已停用）' }}
+                    </span>
+                    <span :style="{ color: pureSignatureBadge(p).color }" style="font-size: var(--text-xs);">{{ pureSignatureBadge(p).text }}</span>
+                    <span v-if="p.signature.valid !== true && p.trusted" class="plugin-badge plugin-badge--ok">已信任（本次启动）</span>
+                  </div>
+                  <div style="display: flex; align-items: center; gap: var(--space-3);">
+                    <button
+                      v-if="p.signature.valid !== true"
+                      class="btn btn-sm"
+                      :class="p.trusted ? '' : 'btn-primary'"
+                      @click="togglePureTrust(p)"
+                    >{{ p.trusted ? '撤销信任' : '信任此插件' }}</button>
+                    <label class="toggle-switch" title="开关改动重启后生效">
+                      <input type="checkbox" :checked="p.enabled" @change="togglePureLoaded(p)" />
+                      <span class="toggle-slider"></span>
+                    </label>
+                  </div>
+                </div>
+                <div style="margin-top: var(--space-1); color: var(--text-secondary); font-size: var(--text-sm);">
+                  工具前缀 <code>{{ p.prefix }}</code><template v-if="p.tools.length"> —— 工具：{{ p.tools.join(', ') }}</template><template v-else> —— 纯生命周期插件（无工具面）</template>
+                </div>
+                <div style="color: var(--text-muted); font-size: var(--text-xs); margin-top: 2px;">
+                  开关改动重启后生效<template v-if="p.signature?.detail"> · 签名：{{ p.signature.detail }}</template>
+                </div>
+                <div style="color: var(--text-muted); font-size: var(--text-xs); margin-top: 2px; word-break: break-all;">{{ p.path }}</div>
+              </div>
+              <div v-for="u in pureUnloaded" :key="u.id" class="plugin-card" style="display: flex; justify-content: space-between; align-items: center;">
+                <div>
+                  <span style="font-family: var(--font-mono); font-size: var(--text-sm);">{{ u.filename }}</span>
+                  <span class="plugin-badge plugin-badge--off" style="margin-left: var(--space-2);">
+                    {{ u.switch_state === 'on' ? '待重启装载' : u.switch_state === 'off' ? '已停用' : '未启用（缺省不装载）' }}
+                  </span>
+                  <div style="color: var(--text-muted); font-size: var(--text-xs); margin-top: 2px;">未装载文件（插件身份未读取——开启开关并重启后接入）</div>
+                </div>
+                <label class="toggle-switch" title="开启后重启 gateway 生效">
+                  <input type="checkbox" :checked="u.switch_state === 'on'" @change="togglePureUnloaded(u)" />
+                  <span class="toggle-slider"></span>
+                </label>
               </div>
             </div>
             <div v-if="unrecognizedLibraries.length" style="margin-top: var(--space-4);">

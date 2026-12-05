@@ -7,7 +7,10 @@
 //! config/config.plugin.native.json`，缺省启用）/ 签名状态（gateway 装配期经
 //! [`set_native_status_probe`] 注入——验签执行体在 nemesisbot 侧，本 crate
 //! 不依赖 nemesis-verify；槽空 = dormant 诚实降级）/ 未知库清单（只列出，
-//! 不装载）。`wasm.*` 系列代理到 handlers/plugins_wasm.rs（宿主运行时管理
+//! 不装载）。P0.7 起响应追加 `pure_plugins`（纯轨面：已装载条目 = probe
+//! 缓存信息 + 运行期信任位 join；未装载纯文件 = 文件名条目 + 开关三态；
+//! probe 缺席 = 空表降级；`native_set_enabled` 同时受理纯轨键——
+//! `plugin_<bare>` 形态过裸名词表直写字符串键）。`wasm.*` 系列代理到 handlers/plugins_wasm.rs（宿主运行时管理
 //! 面），其中 `wasm.devkit_download` 自处理。编译期子系统 feature 状态不在
 //! 此处（system.features）。开关写有副作用（长期记忆文件），其余只读。
 
@@ -34,6 +37,41 @@ fn signature_dormant_fallback() -> serde_json::Value {
         "state": null,
         "detail": "签名状态探测未接入（gateway 未注入 probe）",
     })
+}
+
+/// probe 载荷 → 纯轨面两清单（`(loaded, unloaded)`；probe 缺席 / 缺 `pure`
+/// 键 = 空表诚实降级——与签名 dormant 同语义）。loaded 条目 join 运行期
+/// 信任位（[`crate::handlers::plugins_native::ui_trusted`]——per-boot 内存态，
+/// 信任阶梯 Dashboard 按钮消费）。测试直测本函数（probe 是 OnceLock 进程
+/// 单例，注入后不可复位）。
+fn pure_faces_from_probe(
+    probe: &Option<serde_json::Value>,
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let Some(pure) = probe.as_ref().and_then(|p| p.get("pure")) else {
+        return (Vec::new(), Vec::new());
+    };
+    let loaded = pure
+        .get("loaded")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|e| {
+                    let mut obj = e.clone();
+                    obj["trusted"] =
+                        serde_json::json!(crate::handlers::plugins_native::ui_trusted(
+                            obj.get("id").and_then(|i| i.as_str()).unwrap_or_default(),
+                        ));
+                    obj
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let unloaded = pure
+        .get("unloaded")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    (loaded, unloaded)
 }
 
 /// WASM 插件开发包（devkit）的 Release 附件名与落位子目录——CI
@@ -180,6 +218,9 @@ impl PluginsHandler {
             .and_then(|p| p.get("unrecognized"))
             .cloned()
             .unwrap_or_else(|| serde_json::json!([]));
+        // 纯轨面（P0.7）：已装载条目（缓存信息 + 信任位 join）+ 未装载
+        // 文件名条目。probe 缺席 = 空表降级。
+        let (pure_loaded, pure_unloaded) = pure_faces_from_probe(&probe);
 
         // plugin_onnx：能力状态取自 embedding 配置（active tier 模型就绪与否）。
         // nemesis-memory 是可选依赖：feature off 时仅报告文件探测结果。
@@ -300,22 +341,6 @@ impl PluginsHandler {
             "SMTP relay 发信（发信回执 notify）"
         ]);
 
-        // 勾陈大帝系统（C-ABI 解冻第六例——首个通用 Native Plugin ABI 契约
-        // 生产消费者，经通用装载器装载；gouchen feature 编译闸 + 名册开关
-        // 闸，重启后生效。缺登记 = 与 NativePluginId::ALL 目录漂移（名册键
-        // 落了目录、清单不列——第五例补登记 2026-12-04）。
-        let mut gouchen = self.native_entry(
-            "plugin_gouchen",
-            "勾陈大帝系统",
-            "操作侧大脑/控制台（gouchen_* 工具面 + 插件 UI 面）",
-            &config_dir,
-            sig_of("plugin_gouchen"),
-        );
-        gouchen["capabilities"] = serde_json::json!([
-            "gouchen_status 等工具面（通用 Native Plugin ABI 契约）",
-            "插件 UI 服务面（np_ui_manifest / np_ui_resource 单 DLL 内嵌）"
-        ]);
-
         // 管线插件（三段化的进程内插件；启停经 set_metrics_enabled）。
         let metrics = nemesis_agent::hooks::metrics_plugin_slot();
         let pipeline_plugins = serde_json::json!([{
@@ -326,14 +351,23 @@ impl PluginsHandler {
         }]);
 
         Ok(serde_json::json!({
-            "plugins": [onnx, ui, eval_monitor, wasm_shell, vm_display, roaming, resources, mail, gouchen],
+            "plugins": [onnx, ui, eval_monitor, wasm_shell, vm_display, roaming, resources, mail],
             "pipeline_plugins": pipeline_plugins,
             "unrecognized_libraries": unrecognized,
+            "pure_plugins": {
+                "loaded": pure_loaded,
+                "unloaded": pure_unloaded,
+            },
         }))
     }
 
     /// `plugins.native_set_enabled {id, enabled}`：写开关文件（长期记忆，
     /// 读-改-写保留他条目；写锁与 config 家族同源）。返回生效语义提示。
+    ///
+    /// 双轨键：名册 id（`NativePluginId::from_id` 命中）走枚举写；否则按
+    /// 纯轨键处理——`plugin_<bare>` 形态且 bare 过裸名词表（单一真相源
+    /// `nemesis_plugin::validate_bare_name`）→ 字符串键写（P0.7）。其余
+    /// 形态 loud 拒绝（任意键不落盘）。纯轨开关恒重启生效（无热卸载）。
     fn native_set_enabled(
         &self,
         workspace: &str,
@@ -348,19 +382,33 @@ impl PluginsHandler {
             .get("enabled")
             .and_then(|v| v.as_bool())
             .ok_or("enabled (bool) is required")?;
-        let pid = nemesis_config::plugins_native::NativePluginId::from_id(id)
-            .ok_or_else(|| format!("未知原生插件 id：{id}"))?;
         let config_dir = nemesis_path::workspace_config_dir(Path::new(workspace));
-        nemesis_config::plugins_native::set_enabled(&config_dir, pid, enabled)?;
+        let pid = nemesis_config::plugins_native::NativePluginId::from_id(id);
+        if let Some(pid) = pid {
+            nemesis_config::plugins_native::set_enabled(&config_dir, pid, enabled)?;
+            return Ok(serde_json::json!({
+                "id": pid.id(),
+                "enabled": enabled,
+                "immediate_effect": pid.immediate_effect(),
+                "note": if pid.immediate_effect() {
+                    "开关即时生效（事件驱动装载）"
+                } else {
+                    "重启 gateway 后生效"
+                },
+            }));
+        }
+        // 纯轨键臂：形态闸（防任意键落盘）→ 字符串键写。
+        let bare = id
+            .strip_prefix("plugin_")
+            .ok_or_else(|| format!("未知原生插件 id：{id}"))?;
+        nemesis_plugin::validate_bare_name(bare)
+            .map_err(|e| format!("非法纯轨插件键：{id}（{e}）"))?;
+        nemesis_config::plugins_native::set_enabled_key(&config_dir, id, enabled)?;
         Ok(serde_json::json!({
-            "id": pid.id(),
+            "id": id,
             "enabled": enabled,
-            "immediate_effect": pid.immediate_effect(),
-            "note": if pid.immediate_effect() {
-                "开关即时生效（事件驱动装载）"
-            } else {
-                "重启 gateway 后生效"
-            },
+            "immediate_effect": false,
+            "note": "重启 gateway 后生效（原生插件无热卸载）",
         }))
     }
 }

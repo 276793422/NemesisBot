@@ -27,8 +27,8 @@ pub use host_services::{
 pub use mail::{HOST_MAIL_ABI_VERSION, HostMailVTable, MailPluginHandle};
 pub use native_plugin::{
     NATIVE_PLUGIN_ABI_VERSION, NativePluginHandle, NpJobStatus, NpToolContext, NpToolDescriptor,
-    NpToolResult, NpUiManifest, NpUiResource, NpUiSection, parse_tools_list, parse_ui_manifest,
-    validate_bare_name, validate_ui_resource_name,
+    NpToolResult, NpUiManifest, NpUiResource, NpUiSection, UiToolScope, parse_tools_list,
+    parse_ui_manifest, validate_bare_name, validate_ui_resource_name,
 };
 pub use plugin::{BasePlugin, Plugin, PluginManager, ToolInvocation};
 pub use resources::{

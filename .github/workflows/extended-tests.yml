@@ -130,6 +130,7 @@ jobs:
             plugins/wasm/policy-sample
             plugins/plugin-roaming
             plugins/fixture-native-plugin
+            plugins/fixture-pure-plugin
 
       - name: Setup Node.js
         uses: actions/setup-node@v5
@@ -186,8 +187,12 @@ jobs:
       # 不会带上它；夹具 e2e 七用例按盘上产物判定，缺席 = 诚实 SKIP（Linux
       # 侧产物名 libfixture_native_plugin.so，e2e 解析器按平台取扩展名）。
       # 零重依赖 cdylib 秒级构建。
-      - name: Build fixture native plugin .so (on-site)
-        run: cargo build --release --manifest-path plugins/fixture-native-plugin/Cargo.toml
+      # 纯轨夹具同款（P0.7 基建通用化）：pure_track e2e 真件
+      # libplugin_purefixture.so，同此落位。
+      - name: "Build fixture plugin .so (on-site: native + pure-track)"
+        run: |
+          cargo build --release --manifest-path plugins/fixture-native-plugin/Cargo.toml
+          cargo build --release --manifest-path plugins/fixture-pure-plugin/Cargo.toml
 
       - name: cargo nextest --workspace (partition ${{ matrix.shard }}/3)
         # 雷区 11（2026-09-01 nemesis_web 实录）：GH ubuntu runner 默认

@@ -266,6 +266,12 @@ mod native_plugin_loader;
 /// warn=放行示警 / dormant=放行不验）+ Dashboard 本地插件库清单
 ///（status_list / scan_unrecognized）。
 mod native_plugins;
+/// 原生插件 UI 直调数据面桥（P0.7 基建通用化 Batch 1）：信任阶梯裁决 +
+/// `ui_tool_scope` 作用域预筛 + dispatch 瀑布路由（ui-direct 通道）+ 信任
+/// 管理面（CRITICAL 审批卡 + 审计链）。恒编译（dispatcher 无 feature 闸；
+/// trust manager 依赖 security），gateway 装配期注入 nemesis-web
+/// plugins.native 槽。
+mod native_ui_bridge;
 /// 项 C：出站通知记账 + 失败重试 sweeper——notify_state
 /// 三段推进（pending→channel_accepted→confirmed）与 notify_outbox 重投。
 mod notify;

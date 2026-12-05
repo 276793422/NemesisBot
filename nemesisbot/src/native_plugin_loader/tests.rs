@@ -52,6 +52,7 @@ fn recording_handle() -> NativePluginHandle {
         free_string: None,
         ui_manifest: None,
         ui_resource: None,
+        plugin_name: None,
     }
 }
 
@@ -125,7 +126,7 @@ async fn estop_bridge_delivers_initial_trigger_release_and_pre_engaged_alignment
 // 注册表语义（真 DLL 全链归夹具——登记/幂等在此钉住）
 // ---------------------------------------------------------------------------
 
-fn registry_entry(name: &str) -> LoadedNativePlugin {
+pub(super) fn registry_entry(name: &str) -> LoadedNativePlugin {
     LoadedNativePlugin {
         name: name.to_string(),
         prefix: "fx".to_string(),
@@ -134,6 +135,9 @@ fn registry_entry(name: &str) -> LoadedNativePlugin {
         handle: dummy_handle(),
         tools: Vec::new(),
         ui: None,
+        // 合成条目无验签上下文（真 DLL 验签闸在 gate_load）——Dormant 诚实缺席。
+        signature: GateSignature::Dormant,
+        track: LoadTrack::Mixed,
     }
 }
 
@@ -167,22 +171,81 @@ fn registry_insert_list_and_idempotent_short_circuit() {
 #[test]
 fn load_core_rejects_invalid_prefix_before_dlopen() {
     let ghost = Path::new("./definitely-not-loaded.dll");
-    let err = load_core("load-core-test", ghost, "Bad Prefix!", Path::new("."), "{}").unwrap_err();
+    let err = load_core(
+        "load-core-test",
+        ghost,
+        Some("Bad Prefix!"),
+        Path::new("."),
+        "{}",
+    )
+    .unwrap_err();
     assert!(err.contains("前缀非法"), "报错点名前缀: {err}");
 }
 
 #[test]
 fn load_core_rejects_config_json_with_nul() {
     let ghost = Path::new("./definitely-not-loaded.dll");
-    let err = load_core("load-core-test", ghost, "fx", Path::new("."), "{}\0").unwrap_err();
+    let err = load_core("load-core-test", ghost, Some("fx"), Path::new("."), "{}\0").unwrap_err();
     assert!(err.contains("NUL"), "报错点名 NUL 字节: {err}");
 }
 
 #[test]
 fn load_core_rejects_missing_library_file() {
     let ghost = std::env::temp_dir().join(format!("np_loader_ghost_{}.dll", std::process::id()));
-    let err = load_core("load-core-test", &ghost, "fx", Path::new("."), "{}").unwrap_err();
+    let err = load_core("load-core-test", &ghost, Some("fx"), Path::new("."), "{}").unwrap_err();
     assert!(err.contains("库加载失败"), "报错点名库加载失败: {err}");
+}
+
+#[test]
+fn load_core_pure_track_rejects_without_np_plugin_name_symbol() {
+    // 纯轨形态（prefix=None）：无 np_plugin_name 导出 = 拒载（身份核验
+    // 先于 np_init）。夹具正是「无身份符号」的混合轨形态 = 天然负例；
+    // DLL 缺席（未构建）时 dlopen 失败同属诚实拒绝——负向意图不受环境
+    // 影响，两态断言并存。真件按平台产物名解析（Unix 是
+    // `libfixture_native_plugin.so`——写死 `.dll` 时该用例在 Unix 上恒走
+    // dlopen 失败臂，身份闸从未被真件触发）。
+    let dll = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../plugins/fixture-native-plugin/target/release")
+        .join(nemesis_utils::plugin_library_filename(
+            "fixture_native_plugin",
+        ));
+    let err = load_core("plugin_fixture", &dll, None, Path::new("."), "{}").unwrap_err();
+    assert!(
+        err.contains("np_plugin_name") || err.contains("库加载失败"),
+        "拒因点名身份符号或 dlopen: {err}"
+    );
+}
+
+/// 纯轨文件侧身份词干的平台归一（回归锁）：Unix 产物 `libplugin_<name>.so`
+/// / `.dylib` 的身份是 `plugin_<name>`——按原始词干比对时 Unix 上自家产物
+/// 恒判「文件名与 np_plugin_name 不一致」拒载。Windows 约定无 `lib` 前缀
+/// （与 `plugin_library_filename` 对称：`libplugin_<name>.dll` 的身份就是
+/// `libplugin_<name>`，不被当成 `plugin_<name>`）。空词干 = Err。
+#[test]
+fn pure_identity_stem_follows_platform_lib_naming() {
+    let ok = |file: &str, unix: bool| pure_identity_stem_on(file, unix);
+    assert_eq!(
+        ok("libplugin_purefixture.so", true).as_deref(),
+        Ok("plugin_purefixture")
+    );
+    assert_eq!(
+        ok("libplugin_purefixture.dylib", true).as_deref(),
+        Ok("plugin_purefixture")
+    );
+    assert_eq!(
+        ok("plugin_purefixture.so", true).as_deref(),
+        Ok("plugin_purefixture")
+    );
+    assert_eq!(
+        ok("plugin_purefixture.dll", false).as_deref(),
+        Ok("plugin_purefixture")
+    );
+    assert_eq!(
+        ok("libplugin_purefixture.dll", false).as_deref(),
+        Ok("libplugin_purefixture"),
+        "Windows 约定不剥 lib 前缀"
+    );
+    assert!(ok("lib.so", true).is_err(), "空词干 = 无法解析");
 }
 
 // ---------------------------------------------------------------------------
@@ -206,41 +269,9 @@ fn prefix_owner_detects_and_releases() {
 }
 
 // ---------------------------------------------------------------------------
-// 生产入口（名册开关闸消费 + 路径感知形态）
+// 生产入口（路径感知形态；P0.7 装配臂退役后无按名册 id 的通用装载入口
+// ——插件一律走纯轨装载循环，按名册开关闸的 wrapper 已随臂删除）
 // ---------------------------------------------------------------------------
-
-#[test]
-fn load_native_plugin_respects_roster_switch() {
-    let dir = std::env::temp_dir().join(format!("np_loader_switch_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    // 关 = DisabledBySwitch（文件在不在无关）
-    nemesis_config::plugins_native::set_enabled(&dir, NativePluginId::NativeFixture, false)
-        .unwrap();
-    let out = load_native_plugin(
-        NativePluginId::NativeFixture,
-        &dir,
-        Path::new("."),
-        "{}",
-        "fx",
-    );
-    assert!(
-        matches!(out, NativeLoadOutcome::DisabledBySwitch),
-        "开关关 = DisabledBySwitch: {out:?}"
-    );
-    // 开回（文件缺席常态）= Absent（夹具 DLL 不在测试 exe 旁——缺席不装载）
-    nemesis_config::plugins_native::set_enabled(&dir, NativePluginId::NativeFixture, true).unwrap();
-    let out = load_native_plugin(
-        NativePluginId::NativeFixture,
-        &dir,
-        Path::new("."),
-        "{}",
-        "fx",
-    );
-    assert!(
-        matches!(out, NativeLoadOutcome::Absent),
-        "开 + 缺席 = Absent: {out:?}"
-    );
-}
 
 #[test]
 fn gated_load_at_path_rejects_missing_file_as_rejected() {

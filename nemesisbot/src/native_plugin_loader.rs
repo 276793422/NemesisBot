@@ -57,22 +57,21 @@ use nemesis_config::plugins_native::NativePluginId;
 use nemesis_plugin::native_plugin::{
     NATIVE_PLUGIN_ABI_VERSION, NP_ABI_VERSION_SYMBOL, NP_EMERGENCY_STOP_SYMBOL, NP_ERR_INTERNAL,
     NP_FREE_STRING_SYMBOL, NP_INIT_SYMBOL, NP_JOB_CANCEL_SYMBOL, NP_JOB_POLL_SYMBOL,
-    NP_SHUTDOWN_SYMBOL, NP_START_SYMBOL, NP_STATUS_SYMBOL, NP_STOP_SYMBOL, NP_TOOL_EXECUTE_SYMBOL,
-    NP_TOOLS_LIST_SYMBOL, NP_UI_MANIFEST_SYMBOL, NP_UI_RESOURCE_SYMBOL, NpAbiVersionFn,
-    NpEmergencyStopFn, NpFreeStringFn, NpInitFn, NpJobCancelFn, NpJobPollFn, NpShutdownFn,
-    NpStartFn, NpStatusFn, NpStopFn, NpToolExecuteFn, NpToolsListFn, NpUiManifestFn,
-    NpUiResourceFn,
+    NP_PLUGIN_NAME_SYMBOL, NP_SHUTDOWN_SYMBOL, NP_START_SYMBOL, NP_STATUS_SYMBOL, NP_STOP_SYMBOL,
+    NP_TOOL_EXECUTE_SYMBOL, NP_TOOLS_LIST_SYMBOL, NP_UI_MANIFEST_SYMBOL, NP_UI_RESOURCE_SYMBOL,
+    NpAbiVersionFn, NpEmergencyStopFn, NpFreeStringFn, NpInitFn, NpJobCancelFn, NpJobPollFn,
+    NpPluginNameFn, NpShutdownFn, NpStartFn, NpStatusFn, NpStopFn, NpToolExecuteFn, NpToolsListFn,
+    NpUiManifestFn, NpUiResourceFn,
 };
 use nemesis_plugin::{
     NativePluginHandle, NpToolDescriptor, NpUiManifest, NpUiResource, parse_ui_manifest,
     validate_bare_name, validate_ui_resource_name,
 };
 
-use crate::native_plugins::{GateOutcome, gate_load, gate_load_path};
+use crate::native_plugins::{GateOutcome, GateSignature, gate_load_path};
 
-/// 装载结果（roaming 同款四态）。`Loaded`/`Rejected` 携带注册名/拒因供
-/// 调用方留痕与测试断言（测试态 + gouchen 生产臂消费）。
-#[cfg_attr(not(feature = "gouchen"), allow(dead_code))]
+/// 装载结果（roaming 同款四态 + 纯轨缺省态）。`Loaded`/`Rejected` 携带
+/// 注册名/拒因供调用方留痕与测试断言（测试态 + 纯轨循环消费）。
 #[derive(Debug, Clone)]
 pub enum NativeLoadOutcome {
     /// 库文件缺席（常态，静默——降级路径由调用方决定）。
@@ -83,6 +82,9 @@ pub enum NativeLoadOutcome {
     Rejected(String),
     /// 名册开关停用（`config.plugin.native.json`，关了就是不装）。
     DisabledBySwitch,
+    /// 纯轨缺省不装载（键缺席 + 签名锚定缺省不启用——「缺省不装」是
+    /// 纪律不是故障；gate 侧已 info 留痕）。
+    DefaultOff,
 }
 
 // ---------------------------------------------------------------------------
@@ -136,6 +138,24 @@ pub struct LoadedNativePlugin {
     pub tools: Vec<NpToolDescriptor>,
     /// UI 面（v2；无 UI 插件 = None——通用形态，不 gate 任何 feature）。
     pub ui: Option<PluginUiFace>,
+    /// 装载闸签名裁定（P0.7 UI 直调信任阶梯消费：只有 Valid 静默信
+    /// 自声明；Abnormal/Dormant 逐启动显式信）。
+    pub signature: GateSignature,
+    /// 装载轨道（P0.7 纯轨面判别的单一真相源——装载核亲知，不做名字
+    /// 猜测：名册目录 ALL 与枚举成员集不同（夹具刻意不在册），按名解析
+    /// 会把混合轨夹具误判成纯轨）。
+    pub track: LoadTrack,
+}
+
+/// 装载轨道（P0.7）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadTrack {
+    /// 混合轨：名册枚举点名装载（生产名册 + 夹具；prefix 显式传入）。
+    Mixed,
+    /// 纯轨：目录扫描自动发现装载（`plugin_<name>` 库文件——Windows
+    /// `plugin_<name>.dll` / Unix `libplugin_<name>.so`——+ `np_plugin_name`
+    /// 自报派生前缀 + 文件名一致性闸）。
+    Pure,
 }
 
 static REGISTRY: OnceLock<parking_lot::RwLock<BTreeMap<String, LoadedNativePlugin>>> =
@@ -213,18 +233,38 @@ fn take_plugin_string(h: &NativePluginHandle, ptr: *mut c_char) -> Option<String
 // 装载主流程（mechanics）
 // ---------------------------------------------------------------------------
 
+/// 纯轨文件侧身份词干（文件名一致性闸的「文件半边」）：平台归一词干
+/// （[`nemesis_utils::plugin_library_stem`]——Unix 产物 `libplugin_<name>.so`
+/// 的身份是 `plugin_<name>`，与候选扫描同一映射；按原始词干比对则 Unix 上
+/// 自家产物恒判不一致）。空词干 = 无法解析 = Err。平台参数化形态供任意
+/// 平台的单测钉 Unix 分支。
+fn pure_identity_stem_on(file_name: &str, unix: bool) -> Result<String, String> {
+    let stem = nemesis_utils::plugin_library_stem_on(file_name, unix);
+    if stem.is_empty() {
+        Err("库文件名无法解析出词干（纯轨要求 plugin_<name> 命名）".to_string())
+    } else {
+        Ok(stem)
+    }
+}
+
 /// 装载 mechanics（闸已过的单插件装载链）。`name` = 注册表键，`prefix` =
-/// agent 面工具全名前缀。失败 = Err（原因已留痕由调用方写日志）。
+/// agent 面工具全名前缀——`Some(p)` = 混合轨形态（调用方点名前缀）；
+/// `None` = **纯轨形态**（P0.7）：`np_plugin_name` 必读派生前缀（身份
+/// 核验先于 `np_init`——一切插件副作用之前）+ 文件名词干一致性闸
+/// （`plugin_<name>` 命名）。失败 = Err（原因已留痕由调用方写日志）。
 fn load_core(
     name: &str,
     path: &Path,
-    prefix: &str,
+    prefix: Option<&str>,
     workspace: &Path,
     config_json: &str,
 ) -> Result<LoadedNativePlugin, String> {
-    // ---- 注册名 / 前缀校验（同一词表：[a-z0-9_-]+ ≤64；先于一切 FFI） ----
+    // ---- 注册名 / 前缀校验（同一词表：[a-z0-9_-]+ ≤64；先于一切 FFI）。
+    //      纯轨前缀派生自插件自报（FFI 后），词表校验随派生点走。 ----
     validate_bare_name(name).map_err(|e| format!("注册名非法: {e}"))?;
-    validate_bare_name(prefix).map_err(|e| format!("工具面前缀非法: {e}"))?;
+    if let Some(p) = prefix {
+        validate_bare_name(p).map_err(|e| format!("工具面前缀非法: {e}"))?;
+    }
     // config_json 的 NUL 在 dlopen 之前拦截（fail fast，不留半装载库）。
     let cfg_c = CString::new(config_json).map_err(|_| "config_json 含 NUL 字节".to_string())?;
 
@@ -283,6 +323,7 @@ fn load_core(
         free_string: opt_sym!(NP_FREE_STRING_SYMBOL, NpFreeStringFn),
         ui_manifest: opt_sym!(NP_UI_MANIFEST_SYMBOL, NpUiManifestFn),
         ui_resource: opt_sym!(NP_UI_RESOURCE_SYMBOL, NpUiResourceFn),
+        plugin_name: opt_sym!(NP_PLUGIN_NAME_SYMBOL, NpPluginNameFn),
     };
     // ---- 工具面一致性（破损 = 整体拒载，不做纯生命周期静默降级） ----
     if let Some(err) = handle.tool_face_error() {
@@ -292,6 +333,37 @@ fn load_core(
     if let Some(err) = handle.ui_face_error() {
         return Err(format!("UI 面契约破损：{err}"));
     }
+
+    // ---- 前缀解析（纯轨 None 臂）：`np_plugin_name` 必读（纯轨身份符号
+    //      ——混合轨可选不消费）。核验链：符号在场 → 非 NULL → 词表合法
+    //      → 文件词干一致性（`plugin_<name>` 命名，防改名冒充/错装）。
+    //      全部先于 np_init——身份核验先于一切插件副作用。 ----
+    let (prefix, track) = match prefix {
+        Some(p) => (p.to_string(), LoadTrack::Mixed),
+        None => {
+            let Some(f) = handle.plugin_name else {
+                return Err(
+                    "纯轨装载要求 np_plugin_name 导出（纯轨身份符号必读）——缺符号拒载".to_string(),
+                );
+            };
+            let ptr = unsafe { f() };
+            let bare = take_plugin_string(&handle, ptr)
+                .ok_or_else(|| "np_plugin_name 返回 NULL——纯轨身份缺失，拒载".to_string())?;
+            validate_bare_name(&bare)
+                .map_err(|e| format!("np_plugin_name 值非法（{bare:?}）: {e}"))?;
+            let file = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
+                "库文件名无法解析出词干（纯轨要求 plugin_<name> 命名）".to_string()
+            })?;
+            let stem = pure_identity_stem_on(file, cfg!(unix))?;
+            if stem != format!("plugin_{bare}") {
+                return Err(format!(
+                    "文件名与 np_plugin_name 不一致：文件词干 {stem:?}，插件自报 {bare:?}\
+                     （要求 plugin_{bare} 形态命名）——拒载"
+                ));
+            }
+            (bare, LoadTrack::Pure)
+        }
+    };
 
     // ---- init（配置装载；插件侧校验宿主 vtable version——双向闸） ----
     let rc = unsafe { (handle.init)(host_vtable(workspace), cfg_c.as_ptr()) };
@@ -367,12 +439,15 @@ fn load_core(
 
     Ok(LoadedNativePlugin {
         name: name.to_string(),
-        prefix: prefix.to_string(),
+        prefix,
         path: path.to_path_buf(),
         abi_version: plugin_abi,
         handle,
         tools,
         ui,
+        // 占位——闸的裁定由 load_with_gate 落快照（load_core 看不到闸）。
+        signature: GateSignature::Dormant,
+        track,
     })
 }
 
@@ -380,23 +455,31 @@ fn load_core(
 // 装载入口（policy 闸 + mechanics）
 // ---------------------------------------------------------------------------
 
-/// 统一收尾：gate 裁决 → 幂等检查 → mechanics → 注册表落槽。
+/// 统一收尾：gate 裁决 → 幂等检查 → mechanics → 注册表落槽。`name` =
+/// 注册表键（混合轨 = `NativePluginId::id()`；纯轨 = 文件词干
+/// `plugin_<name>`）；`prefix` = `Some` 混合轨点名 / `None` 纯轨自报派生。
 fn load_with_gate(
-    id: NativePluginId,
+    name: &str,
     outcome: GateOutcome,
     workspace: &Path,
     config_json: &str,
-    prefix: &str,
+    prefix: Option<&str>,
 ) -> NativeLoadOutcome {
-    let name = id.id();
     match outcome {
         GateOutcome::DisabledBySwitch => NativeLoadOutcome::DisabledBySwitch,
+        GateOutcome::DefaultOff => {
+            tracing::info!(
+                target: "native_plugin",
+                "[{name}] 缺省不装载（无用户开关意志 + 签名未验过编译期根 Valid——如需启用请置开关）"
+            );
+            NativeLoadOutcome::DefaultOff
+        }
         GateOutcome::BlockedBySignature(reason) => {
             let msg = format!("签名策略拦截：{reason}");
             tracing::error!(target: "native_plugin", "[{name}] {msg}");
             NativeLoadOutcome::Rejected(msg)
         }
-        GateOutcome::Allow { path } => {
+        GateOutcome::Allow { path, signature } => {
             let Some(path) = path else {
                 return NativeLoadOutcome::Absent;
             };
@@ -418,15 +501,20 @@ fn load_with_gate(
                 return NativeLoadOutcome::Rejected(msg);
             }
             match load_core(name, &path, prefix, workspace, config_json) {
-                Ok(entry) => {
+                Ok(mut entry) => {
+                    // 签名裁定随闸落快照（闸验的就是这个文件——单一真相源，
+                    // UI 直调信任阶梯零二次验签）。
+                    entry.signature = signature;
                     // 前缀占用闸（工具名互踩防线）：注册名唯一之外，前缀也
                     // 必须唯一——两插件同前缀 = agent 面工具名 `<prefix>_<bare>`
                     // 互踩，后注册者静默覆盖前者的供给面。装配点自律之外，
                     // 装载链兜底诚实拒载（load_core 已 init/start 的实例回滚）。
-                    if let Some(other) = prefix_owner(prefix) {
+                    // 纯轨前缀在 load_core 内派生——消费 entry.prefix 单源。
+                    if let Some(other) = prefix_owner(&entry.prefix) {
                         (entry.handle.shutdown)();
                         let msg = format!(
-                            "工具面前缀 {prefix:?} 已被插件 {other} 占用（同前缀双插件 = 工具名互踩）——拒载"
+                            "工具面前缀 {} 已被插件 {other} 占用（同前缀双插件 = 工具名互踩）——拒载",
+                            entry.prefix
                         );
                         tracing::error!(target: "native_plugin", "[{name}] {msg}");
                         return NativeLoadOutcome::Rejected(msg);
@@ -453,26 +541,6 @@ fn load_with_gate(
     }
 }
 
-/// 生产装配臂形态：统一闸（[`gate_load`]——名册开关 + 三态签名）→ 装载。
-/// P0.5 勾陈臂已接线（ctx.rs `#[cfg(feature = "gouchen")]` 块）；后续
-/// 契约插件臂同款调用形态。
-#[cfg_attr(not(feature = "gouchen"), allow(dead_code))]
-pub fn load_native_plugin(
-    id: NativePluginId,
-    config_dir: &Path,
-    workspace: &Path,
-    config_json: &str,
-    prefix: &str,
-) -> NativeLoadOutcome {
-    load_with_gate(
-        id,
-        gate_load(config_dir, id),
-        workspace,
-        config_json,
-        prefix,
-    )
-}
-
 /// 路径感知装载（自带查找规则的装载点 / 测试夹具形态）：policy 仍走统一
 /// 闸的 [`gate_load_path`]——enforce 态验的就是本路径，与实际装载同文件
 /// （「验了 A 装 B」的解耦在闸侧已封死，本入口保持同源）。
@@ -486,12 +554,49 @@ pub fn gated_load_at_path(
     prefix: &str,
 ) -> NativeLoadOutcome {
     load_with_gate(
-        id,
+        id.id(),
         gate_load_path(config_dir, id, Some(path)),
         workspace,
         config_json,
-        prefix,
+        Some(prefix),
     )
+}
+
+// ---------------------------------------------------------------------------
+// 纯轨装载循环（P0.7 基建通用化：任意 plugin_<name> 库文件 + 一行开关 = 插件）
+// ---------------------------------------------------------------------------
+
+/// 纯轨装载循环：扫描 exe 旁 `plugins/` 的 `plugin_<name>` 候选（非混合
+/// 名册库文件，[`crate::native_plugins::scan_pure_candidates`]——文件名按
+/// 平台归一，Windows `plugin_<name>.dll` / Unix `libplugin_<name>.so`），
+/// 逐个过纯轨闸（三态开关 + 签名锚定缺省）装载。注册名 = 开关键 = 文件
+/// 身份词干 `plugin_<name>`；工具前缀 = 插件自报 `np_plugin_name`
+/// （load_core 内一致性闸保证 = 裸名）。已装载同名 = 幂等跳过（防与显式
+/// 臂双装）。返回逐候选 `(注册名, 结果)` 供装配点留痕；返回序 = 扫描序
+/// （稳定）。
+pub fn load_pure_track(
+    config_dir: &Path,
+    workspace: &Path,
+    config_json: &str,
+    exe_dir: &Path,
+) -> Vec<(String, NativeLoadOutcome)> {
+    let mut results = Vec::new();
+    for (path, bare) in crate::native_plugins::scan_pure_candidates(exe_dir) {
+        let name = format!("plugin_{bare}");
+        if loaded(&name).is_some() {
+            results.push((name.clone(), NativeLoadOutcome::Loaded(name)));
+            continue;
+        }
+        let outcome = load_with_gate(
+            &name,
+            crate::native_plugins::gate_load_pure(config_dir, &name, Some(&path)),
+            workspace,
+            config_json,
+            None,
+        );
+        results.push((name, outcome));
+    }
+    results
 }
 
 // ---------------------------------------------------------------------------
@@ -551,11 +656,11 @@ pub fn spawn_estop_bridge(
 // ---------------------------------------------------------------------------
 
 /// 读插件运行态 JSON（`np_status`，spawn_blocking + free_string 归还）。
-/// `None` = 未装载。
+/// `None` = 未装载。`plugins.native.status` 数据源消费（P0.7 通用化：
+/// 取代 P0.5 时代的插件专属状态探针）。
 ///
 /// 注：free_string 缺席的纯生命周期插件若 status 返回非空指针，字符串
 /// 无法归还——进程生命周期泄漏（量小、插件契约缺陷方向，诚实豁免）。
-#[cfg_attr(not(feature = "gouchen"), allow(dead_code))] // gouchen.status 探针消费
 pub async fn call_status(name: &str) -> Option<Result<String, String>> {
     let entry = loaded(name)?;
     let h = entry.handle;
@@ -773,5 +878,7 @@ pub fn connect_plugin_event_hub(
     Ok(hub)
 }
 
+#[cfg(test)]
+mod pure_e2e_tests;
 #[cfg(test)]
 mod tests;

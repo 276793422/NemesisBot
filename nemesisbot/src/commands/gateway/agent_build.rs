@@ -403,8 +403,8 @@ pub(crate) async fn init_agent(
     }
 
     // 通用原生插件（C-ABI，Native Plugin ABI `np_` 契约）装配——P0 通用
-    // 基建轮，注册表空 = 纯 no-op（零影响）；P0.5 消费轮各插件臂在本块
-    // 之前经 load_native_plugin 装载，此处接管运行期三件事：
+    // 基建轮，注册表空 = 纯 no-op（零影响）；插件装载一律经纯轨装载循环
+    // （P0.7 基建通用化），此处接管运行期三件事：
     // ① 宿主 LLM 面接线（vtable v3 llm_complete 真实调用器 + 并发守卫 +
     //    estop 闸 + usage 记账键 plugin:<名>/llm）——进程级一次；
     // ② per-plugin 通道独立两槽（裁决 b）：独立审计 sink（安全审计链在场时

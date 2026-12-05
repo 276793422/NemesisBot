@@ -157,6 +157,10 @@ const UNCONDITIONAL_MODULES: &[&str] = &[
     "charter",
     // 知识库重定向（天工系统 v1）：knowledge.get/set（2026-11-26）。
     "knowledge",
+    // 插件 UI 通用服务面（P0.6 漏列，随本清单补齐）。
+    "plugins.ui",
+    // 原生插件 UI 直调数据面（P0.7）：plugins.native.call/status/trust。
+    "plugins.native",
 ];
 
 // 结构不变量
@@ -180,7 +184,6 @@ fn registry_all_modules_nonempty_no_dupes() {
         cfg!(feature = "connectors"), // 同时带 paperbroker，两个模块
         cfg!(feature = "ziwei"),      // 进下限清单（紫微管理面 feature 门控，此前漏列）
         cfg!(feature = "browser"),    // 浏览器接管管理面（2026-11-15 browser.* 八命令）
-        cfg!(feature = "gouchen"),    // 勾陈大帝系统管理面（P0.5 消费轮 gouchen.status）
         cfg!(feature = "tiangong"),   // 天工知识库生成面（2026-12-03 计划 B2 六命令）
     ];
     let expected_floor = UNCONDITIONAL_MODULES.len()
@@ -354,10 +357,15 @@ fn registry_anchor_commands_present() {
             );
         }
     }
-    // 勾陈大帝系统（P0.5 消费轮）：单命令锚点。
-    if cfg!(feature = "gouchen") {
-        assert!(cmds_of(&reg, "gouchen").contains(&"status"));
+    // 原生插件 UI 直调数据面（P0.7）：call/status/trust 三命令锚点。
+    for anchor in ["call", "status", "trust"] {
+        assert!(
+            cmds_of(&reg, "plugins.native").contains(&anchor),
+            "plugins.native module missing anchor command {anchor}"
+        );
     }
+    // 插件 UI 通用服务面（P0.6）：whoami 锚点（漏列补齐后的在位证据）。
+    assert!(cmds_of(&reg, "plugins.ui").contains(&"whoami"));
 }
 
 // system.commands dispatch 链路
@@ -421,7 +429,6 @@ fn docs_generation_writes_wsapi_commands_md() {
         "mail",
         "browser",  // 浏览器接管管理面（不带 browser 重跑会把 browser.* 八命令整模块冲没）
         "profile", // 用户习惯画像（Forge 化重构后随 forge gate；不带会把 profile.* 九命令整模块冲没）
-        "gouchen", // 勾陈大帝系统（P0.5 消费轮；不带会把 gouchen.status 整模块冲没）
         "tiangong", // 天工知识库生成面（2026-12-03 计划 B2；不带会把 tiangong.* 六命令整模块冲没）
     ];
     let missing_module = GATED_DOC_MODULES
@@ -446,7 +453,7 @@ fn docs_generation_writes_wsapi_commands_md() {
              docs/INFO/wsapi-commands.md 冲成残表。带全 feature 重跑：cargo test -p \
              nemesis-web --features \"board,connectors,cluster,workflow,memory,security,scanner,\
              forge,voice,voice-capture,sandbox,skins,plugins-wasm,lsp,vm,ziwei,events,loop,\
-             goals,mail,browser,gouchen,tiangong\" docs_generation"
+             goals,mail,browser,tiangong\" docs_generation"
         );
         return;
     }
@@ -459,7 +466,7 @@ docs_generation_writes_wsapi_commands_md` 从 `ModuleHandler::commands()` \
 静态清单生成——**勿手改**。改任何 handler 的命令臂后**带全 feature** 重跑 \
 `cargo test -p nemesis-web --features \"board,connectors,cluster,workflow,memory,\
 security,scanner,forge,voice,voice-capture,sandbox,skins,plugins-wasm,lsp,vm,ziwei,\
-events,loop,goals,mail,browser,gouchen,tiangong\" docs_generation` 刷新本文件\
+events,loop,goals,mail,browser,tiangong\" docs_generation` 刷新本文件\
 （feature 不全时本测试诚实 SKIP 不写盘，防止把完整文档冲成残表）。\n\n",
     );
     md.push_str(&format!("共 {} 个模块 / {} 条命令。\n\n", reg.len(), total));

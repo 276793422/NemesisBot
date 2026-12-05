@@ -3,12 +3,13 @@ name = "plugin-gouchen"
 version = "0.1.0"
 license = "AGPL-3.0-only"
 edition = "2024"
-description = "勾陈大帝系统 C-ABI 插件本体 — 通用 Native Plugin ABI 的首个生产契约消费者（经通用装载器装载）"
+description = "勾陈大帝系统 C-ABI 插件本体 — 通用 Native Plugin ABI 契约消费者（P0.7 起经纯轨装载）"
 
 # Standalone project — NOT part of the main workspace（三方插件开发形态：
 # 契约文件逐字节副本 + drift 测试钉死，不依赖宿主 workspace）。
-# 独立构建/签名/分发：主产品默认构建零勾陈代码（nemesisbot gouchen feature
-# 【非默认】），DLL 在场与否是唯一功能开关（缺席 = 装载臂诚实降级）。
+# 独立构建/分发：宿主零勾陈专属代码（P0.7 基建通用化），DLL 在场与否是
+# 唯一功能开关——纯轨装载（目录扫描 + np_plugin_name 一致性闸），开关键
+# `plugin_gouchen`（config.plugin.native.json，缺席 + 签名 Valid = 缺省装载）。
 # Build: cargo build --release --manifest-path plugins/plugin-gouchen/Cargo.toml
 # Output: plugins/plugin-gouchen/target/release/plugin_gouchen.dll
 #         (libplugin_gouchen.so / .dylib)

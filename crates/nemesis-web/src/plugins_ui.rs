@@ -16,7 +16,7 @@
 //!    凭据；资源端点自带闸 = dashboard token 头**或**本插件作用域 cookie
 //!    精确匹配——统一中间件表达不了 per-plugin cookie）。
 //!
-//! 注入反转（[`handlers::gouchen`] STATUS_PROBE 同款）：清单/资源取数闭包
+//! 注入反转（[`handlers::plugins_native`] 数据面同款）：清单/资源取数闭包
 //! 住 nemesisbot（依赖方向够不到），gateway 装配期经 [`set_ui_providers`]
 //! 注入一次（**通用面，无条件注入**——不 gate 任何 feature）。槽空 =
 //! 非 gateway 装配形态，`plugins.ui.list` 诚实报空 + 插件面零服务（404）。
@@ -41,7 +41,7 @@ use crate::api_handlers::AppState;
 use crate::ws_router::{ModuleHandler, RequestContext};
 
 // ---------------------------------------------------------------------------
-// 注入槽（gateway 装配点 → 本模块消费；gouchen STATUS_PROBE 同款先例）
+// 注入槽（gateway 装配点 → 本模块消费；plugins_native 数据面同款先例）
 // ---------------------------------------------------------------------------
 
 /// UI 插件快照（装载器 `list_ui_plugins` 投影——nemesis-web 不依赖

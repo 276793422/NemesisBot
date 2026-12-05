@@ -26,7 +26,11 @@
 //!
 //! - 插件持有 runtime 时 vtable/句柄静态存活（Box::leak，永不 unload）；
 //! - 宿主侧跨 FFI 调用一律 `spawn_blocking`，不卡 async executor 线程；
-//! - 宿主侧 FFI 边界 `catch_unwind`（插件 panic 转结构化错误，gateway 不倒）。
+//! - 宿主侧 FFI 边界 `catch_unwind`（插件 panic 转结构化错误，gateway 不倒）；
+//! - 工具/UI/生命周期导出必须**线程安全**（P0.7 明示为契约义务）：宿主
+//!   多入口并发进同一 DLL——agent 面多会话并行 + UI 直调数据面/资源
+//!   服务面可与 agent 面同时调用；宿主不做运行期 FFI 全局串行化（仅
+//!   装载链互斥），插件侧自持同步原语（Atomic*/Mutex）。
 //!
 //! # 字符串所有权（resources 先例同款：谁分配谁释放）
 //!
@@ -53,6 +57,9 @@
 //!   （`np_ui_manifest` / `np_ui_resource`）+ manifest/resource JSON
 //!   schema。可选项——v1 插件缺席 UI 面照常装载（双向闸是**相等**闸，
 //!   升 v2 后旧 DLL 必须随宿主重编，与工具面轮次同纪律）。
+//! - v3（2026-12-05，P0.7 基建通用化）：UI manifest 新增 `ui_tool_scope`
+//!   自声明字段（可选，缺省 read）——UI 直调信任阶梯的权限声明位。
+//!   字段可缺省，但双向闸是**相等**闸：升 v3 后旧 DLL 必须随宿主重编。
 
 use serde::{Deserialize, Serialize};
 use std::os::raw::{c_char, c_int};
@@ -60,7 +67,7 @@ use std::os::raw::{c_char, c_int};
 use crate::host_services::HostServices;
 
 /// 宿主侧 ABI 版本（插件侧同款常量双向闸，两侧相等才装载）。
-pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 2;
+pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 3;
 
 // ---------------------------------------------------------------------------
 // 错误码（生命周期与 cancel 返回值；负数 = 错误，对齐 host_services buf 语义）
@@ -90,6 +97,12 @@ pub const NP_STOP_SYMBOL: &str = "np_stop";
 pub const NP_STATUS_SYMBOL: &str = "np_status";
 pub const NP_SHUTDOWN_SYMBOL: &str = "np_shutdown";
 pub const NP_EMERGENCY_STOP_SYMBOL: &str = "np_emergency_stop";
+/// 插件自声明名（可选；返回裸名 C 串，非 JSON）。宿主与库文件名派生名做
+/// 一致性校验（文件名约定 `plugin_<name>.dll` / Unix `libplugin_<name>.so`；
+/// 不一致拒载），并取作工具面前缀。混合轨装载（宿主显式传 prefix）不消费；
+/// **纯轨装载（prefix=None）必需**——缺席诚实拒载。返回指针归宿主所有，
+/// 经 `np_free_string` 释放。
+pub const NP_PLUGIN_NAME_SYMBOL: &str = "np_plugin_name";
 pub const NP_TOOLS_LIST_SYMBOL: &str = "np_tools_list";
 pub const NP_TOOL_EXECUTE_SYMBOL: &str = "np_tool_execute";
 pub const NP_JOB_POLL_SYMBOL: &str = "np_job_poll";
@@ -168,6 +181,10 @@ pub type NpFreeStringFn = unsafe extern "C" fn(ptr: *mut c_char);
 /// 进程生命周期稳定。NULL = 失败。
 pub type NpUiManifestFn = unsafe extern "C" fn() -> *mut c_char;
 
+/// 返回插件自声明名（裸名 C 串，UTF-8；NULL = 失败）。装载期一次性调用
+/// ——返回值宿主取走后进程生命周期持有，插件侧无需驻留。
+pub type NpPluginNameFn = unsafe extern "C" fn() -> *mut c_char;
+
 /// 取一个 UI 资源。`name` 是插件内资源名（如 `index.html`）——宿主侧先过
 /// [`validate_ui_resource_name`] 路径安全闸再调。返回 [`NpUiResource`]
 /// JSON（mime + base64 内容）。NULL = 资源不存在/失败（宿主诚实 404）。
@@ -197,6 +214,8 @@ pub struct NativePluginHandle {
     pub ui_manifest: Option<NpUiManifestFn>,
     /// UI 资源导出（v2 可选）。
     pub ui_resource: Option<NpUiResourceFn>,
+    /// 插件自声明名（可选；纯轨装载必需——见 [`NP_PLUGIN_NAME_SYMBOL`]）。
+    pub plugin_name: Option<NpPluginNameFn>,
 }
 
 impl NativePluginHandle {
@@ -362,6 +381,58 @@ pub struct NpUiSection {
     pub entry: bool,
 }
 
+/// UI 直调工具范围自声明（P0.7 唯一新增契约位）：累计阶梯
+/// `read`（缺省）⊂ `write` ⊂ `all`。安全字段——未知值（含非字符串
+/// 类型）反序列化期 fail-closed 归 [`UiToolScope::Read`]（越界告警在
+/// parse_ui_manifest 归一点补可见性；反序列化须保持纯函数）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum UiToolScope {
+    /// 只读：UI 直调仅放行声明 `read` 的工具。
+    #[default]
+    Read,
+    /// 读 + 写（文档/记录类插件无需被迫声明 all 过度放权）。
+    Write,
+    /// 全部（含 `exec` / `network`）。
+    All,
+}
+
+impl<'de> Deserialize<'de> for UiToolScope {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // 先落 Value 保总函数：非字符串类型（数字/对象等）同属「未知值」
+        // ——声明面类型异常也是 fail-closed 归 read，不拒载（声明面不
+        // 给插件判死刑；WARN 可见性在 parse_ui_manifest 归一点补）。
+        let v = serde_json::Value::deserialize(d)?;
+        Ok(match v.as_str() {
+            Some("read") => UiToolScope::Read,
+            Some("write") => UiToolScope::Write,
+            Some("all") => UiToolScope::All,
+            _ => UiToolScope::Read, // 未知值 fail-closed（保守最小）
+        })
+    }
+}
+
+impl UiToolScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UiToolScope::Read => "read",
+            UiToolScope::Write => "write",
+            UiToolScope::All => "all",
+        }
+    }
+
+    /// UI 直调范围预筛（单一真相源）：累计阶梯对工具声明的
+    /// `operation_type` 裁决。未知 op 串只被 `all` 放行（保守）——
+    /// `read`/`write` 档不猜。
+    pub fn allows(self, operation_type: &str) -> bool {
+        matches!(
+            (self, operation_type),
+            (UiToolScope::All, _)
+                | (UiToolScope::Read, "read")
+                | (UiToolScope::Write, "read" | "write")
+        )
+    }
+}
+
 /// UI 清单——插件自带页面的分区结构（框架照此画导航，页面本体归插件）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct NpUiManifest {
@@ -371,14 +442,34 @@ pub struct NpUiManifest {
     pub title: String,
     /// 分区清单（非空——空清单 = 没有可展示分区，诚实拒载）。
     pub sections: Vec<NpUiSection>,
+    /// UI 直调工具范围自声明（缺省 [`UiToolScope::Read`]）。信任语义：
+    /// 只有签名 Valid（或用户本运行期显式信任）才按此声明预筛；
+    /// 不信任 = 预筛不做、每笔照走完整安全管线（宿主侧裁决）。
+    #[serde(default)]
+    pub ui_tool_scope: UiToolScope,
 }
 
 /// 解析并校验 UI 清单 JSON（装载期诚实拒绝——破损清单 = 整体拒载）。
 ///
 /// 校验点：sections 非空；每条 id 裸名合法且不重复；label 1..=64 字符；
 /// icon ≤8 字符；group ≤32 字符；entry 全清单至多一个 true；version
-/// 1..=32 字符；title 1..=64 字符。
+/// 1..=32 字符；title 1..=64 字符。`ui_tool_scope` 非法值不拒载——
+/// 反序列化已 fail-closed 归 read，此处只补越界告警（安全字段保守
+/// 处理可见性）。
 pub fn parse_ui_manifest(raw: &str) -> Result<NpUiManifest, String> {
+    // 越界可见性：typed 反序列化吞掉原始串，先看一眼 Value 原样声明。
+    // eprintln 而非宿主 tracing：契约文件是三方插件逐字节副本，零依赖
+    // 纪律（宿主/插件两侧装载 stderr 同可见）。
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw)
+        && let Some(scope) = v.get("ui_tool_scope")
+    {
+        match scope.as_str() {
+            Some("read" | "write" | "all") => {}
+            other => eprintln!(
+                "ui manifest ui_tool_scope={other:?} 越值域（read|write|all）——按 read 保守处理（fail-closed）"
+            ),
+        }
+    }
     let m: NpUiManifest =
         serde_json::from_str(raw).map_err(|e| format!("ui manifest JSON 解析失败: {e}"))?;
     if m.sections.is_empty() {

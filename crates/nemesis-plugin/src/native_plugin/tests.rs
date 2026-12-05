@@ -235,6 +235,7 @@ fn handle_with(
         free_string: free.then_some(free_ptr as NpFreeStringFn),
         ui_manifest: None,
         ui_resource: None,
+        plugin_name: None,
     }
 }
 
@@ -394,6 +395,60 @@ fn ui_manifest_rejects_bad_version_and_title() {
 
     let raw = r#"{"version":"1","title":"","sections":[{"id":"a","label":"b"}]}"#;
     assert!(parse_ui_manifest(raw).is_err(), "空 title 必须被拒");
+}
+
+#[test]
+fn ui_manifest_tool_scope_defaults_read_and_typed_values() {
+    // 缺省 read（P0.7：ui_tool_scope 可选，缺省 = 最保守档）。
+    let m = parse_ui_manifest(&manifest_json(&section_json("a", ""))).unwrap();
+    assert_eq!(m.ui_tool_scope, UiToolScope::Read);
+    // 显式三值各归其位。
+    for (decl, want) in [
+        ("read", UiToolScope::Read),
+        ("write", UiToolScope::Write),
+        ("all", UiToolScope::All),
+    ] {
+        let raw = format!(
+            r#"{{"version":"1","title":"t","ui_tool_scope":"{decl}","sections":[{{"id":"a","label":"b"}}]}}"#
+        );
+        let m = parse_ui_manifest(&raw).expect("合法 ui_tool_scope 必须通过");
+        assert_eq!(m.ui_tool_scope, want, "decl={decl}");
+    }
+}
+
+#[test]
+fn ui_manifest_tool_scope_unknown_value_fails_closed_to_read() {
+    // 未知值不拒载——反序列化 fail-closed 归 read（WARN 在 parse 点补）。
+    let raw = r#"{"version":"1","title":"t","ui_tool_scope":"sudo-everything","sections":[{"id":"a","label":"b"}]}"#;
+    let m = parse_ui_manifest(raw).expect("未知 ui_tool_scope 值按 read 保守处理，不拒载");
+    assert_eq!(m.ui_tool_scope, UiToolScope::Read);
+    // 非字符串值同归 read。
+    let raw =
+        r#"{"version":"1","title":"t","ui_tool_scope":42,"sections":[{"id":"a","label":"b"}]}"#;
+    assert_eq!(
+        parse_ui_manifest(raw).unwrap().ui_tool_scope,
+        UiToolScope::Read
+    );
+}
+
+#[test]
+fn ui_tool_scope_ladder_is_cumulative() {
+    // read ⊂ write ⊂ all 累计阶梯（对工具声明 operation_type 预筛）。
+    assert!(UiToolScope::Read.allows("read"));
+    assert!(!UiToolScope::Read.allows("write"));
+    assert!(!UiToolScope::Read.allows("exec"));
+    assert!(!UiToolScope::Read.allows("network"));
+    assert!(UiToolScope::Write.allows("read"));
+    assert!(UiToolScope::Write.allows("write"));
+    assert!(!UiToolScope::Write.allows("exec"));
+    assert!(!UiToolScope::Write.allows("network"));
+    for op in ["read", "write", "exec", "network"] {
+        assert!(UiToolScope::All.allows(op), "all 放行 {op}");
+    }
+    // 未知 op 串：只有 all 放行（read/write 档不猜，保守拒绝）。
+    assert!(!UiToolScope::Read.allows("unknown"));
+    assert!(!UiToolScope::Write.allows("unknown"));
+    assert!(UiToolScope::All.allows("unknown"));
 }
 
 #[test]

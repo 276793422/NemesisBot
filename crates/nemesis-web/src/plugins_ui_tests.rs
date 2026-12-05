@@ -25,6 +25,9 @@ use axum::response::Response;
 
 #[test]
 fn ticket_issue_redeem_once_and_plugin_bound() {
+    // 票据注册表是进程级单例——与所有触票据用例共用串行闸（缺闸实录：
+    // 并行用例未兑票据在册 → 绝对零断言假红）。
+    let _serial = PROVIDER_SLOT_LOCK.lock();
     let t = issue_ticket("plugin-a");
     // 首兑成功
     assert_eq!(redeem_ticket(&t, "plugin-a"), RedeemOutcome::Valid);
@@ -48,6 +51,7 @@ fn ticket_issue_redeem_once_and_plugin_bound() {
 
 #[test]
 fn ticket_uuid_shape_and_uniqueness() {
+    let _serial = PROVIDER_SLOT_LOCK.lock();
     let a = issue_ticket("p");
     let b = issue_ticket("p");
     assert_ne!(a, b, "同插件连发两票必须不同（uuid v4）");
@@ -304,7 +308,8 @@ async fn unknown_command_is_honest() {
 // HTTP 端点：票据兑换 + 资源服务（票据桥安全语义全链——一次性/绑定/双闸）
 // ---------------------------------------------------------------------------
 
-/// provider 槽串行闸（进程级单例——触槽用例全走此锁）。
+/// provider 槽 + 票据注册表串行闸（两者皆进程级单例——触任一态的用例
+/// 全走此锁；票据零断言只在此闸下成立）。
 static PROVIDER_SLOT_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// 注入单插件（plugin-a）清单 + 定制资源闭包；返回后由调用方 reset。

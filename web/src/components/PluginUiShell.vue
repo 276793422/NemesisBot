@@ -2,9 +2,10 @@
 // 通用插件 UI shell（P0.6 插件 UI 通用服务面）：manifest 驱动竖导航 +
 // iframe 宿主 + 一次性票据桥。
 //
-// 机制 100% 通用——本组件不认识任何具体插件；消费者（如 GouchenView）
-// 传插件注册名实例化。框架只画导航并承载页面，页面本体归插件（v2 契约
-// 单 DLL 内嵌资源，np_ui_manifest 定分区结构 / np_ui_resource 出页面）。
+// 机制 100% 通用——本组件不认识任何具体插件；消费者（通用插件页
+// PluginUiView）传插件注册名实例化。框架只画导航并承载页面，页面本体归
+// 插件（v2 契约单 DLL 内嵌资源，np_ui_manifest 定分区结构 /
+// np_ui_resource 出页面）。
 //
 // 票据桥时序（后端契约见 nemesis_web::plugins_ui 模块头）：
 //   iframe 加载后发 `npui-ready` → shell 调 WSAPI `plugins.ui.ticket`

@@ -286,20 +286,6 @@ desc = "plugin_mail（SMTP/POP3 服务端 + 发信 + 按地址分库）+ mail.* 
 category = "subsystems"
 default = true
 
-# NOTE: `gouchen` 勾陈大帝系统（P0.5 消费轮）【非默认】：plugin_gouchen.dll
-# 经通用 Native Plugin ABI 装载器装载（首个生产契约消费者），装载臂随本
-# feature 进出；名册开关（config.plugin.native.json，缺省启用）是运行期
-# 第二道闸。穿透 nemesis-web/gouchen = gouchen.* WSAPI + GouchenView
-# （VITE_FEATURE_GOUCHEN 同闸）。关 = 装载臂/WSAPI/页面整体退出；
-# 基建（契约/通用装载器/工具桥）恒在，零勾陈语义。DLL 单独构建/签名/分发
-# （plugins/plugin-gouchen/ 独立 workspace，不在主产品默认构建内）。
-[[feature]]
-id = "gouchen"
-label = "勾陈系统"
-desc = "勾陈大帝系统插件（操作侧大脑/控制台；经通用原生插件装载器装载，gouchen.* WSAPI + 管理页）。非默认——需单独分发插件 DLL，IoT/主产品默认构建关"
-category = "subsystems"
-default = false
-
 # NOTE: `tiangong` 天工知识库引擎（2026-12-03）：三阶段流水线（盘点→逐文件
 # 摘要→分层综合）程序主导生成知识库（config.knowledge.json pairs 的
 # TIANGONG.md/伴生摘要由引擎产出）。穿透 nemesis-web/tiangong = tiangong.*

@@ -29,6 +29,11 @@ pub fn profile_arg(cfg: &BuildConfig) -> String {
 /// Validate a config against a manifest: returns problems like features that
 /// are enabled but not declared, enum selections outside allowed options, or
 /// dependency/conflict violations. Empty vec = OK.
+///
+/// Stale-key tolerance（P0.7 基建通用化）：`.config` 里**关着的**已退役
+/// feature 键不再报错——旧勾选状态文件的残留 = 用户从未启用它，不构成
+/// 意志，静默忽略（对应 cargo 调用也不带该键）。**开着的**未知键仍
+/// loud 报错（对已不存在的东西喊开 = 真意志落空，必须让用户看见）。
 pub fn validate(cfg: &BuildConfig, manifest: &FeatureManifest) -> Vec<String> {
     let mut problems = Vec::new();
     let known: std::collections::HashSet<&str> =
@@ -36,6 +41,9 @@ pub fn validate(cfg: &BuildConfig, manifest: &FeatureManifest) -> Vec<String> {
 
     for (id, on) in &cfg.features {
         if !known.contains(id.as_str()) {
+            if !on {
+                continue; // 退役 feature 的关闭残留 = 无意志，容忍
+            }
             problems.push(format!("feature `{id}` is selected but not in manifest"));
         }
         if !on {

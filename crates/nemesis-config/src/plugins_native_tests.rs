@@ -72,7 +72,7 @@ fn immediate_effect_only_eval() {
     assert!(!NativePluginId::PluginWasm.immediate_effect());
     assert!(!NativePluginId::PluginVm.immediate_effect());
     assert!(!NativePluginId::PluginRoaming.immediate_effect());
-    assert!(!NativePluginId::PluginGouchen.immediate_effect());
+    assert!(!NativePluginId::PluginMail.immediate_effect());
 }
 
 #[test]

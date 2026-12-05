@@ -783,6 +783,11 @@ pub(crate) async fn run_runtime(
             // Runtime Policy 快照——已并入 wire_approval_responder（当前
             // loop 与重建重放同源设置）。
             info!("[Gateway] Approval manager wired (dashboard web approval, M7)");
+            // P0.7 基建通用化 Batch 1：原生插件信任管理面注入——
+            // plugins.native.trust（撤销臂直落位；授予臂 CRITICAL 审批卡）。
+            // 审批卡/审计链依赖 security 装配，随本块同闸；security_plugin
+            // 缺席 = trust 槽空，WSAPI 诚实报「未注入」。
+            crate::native_ui_bridge::inject_trust_manager(web_mgr.clone(), plugin.clone());
             // L07（2026-11-01）：审批卡 estop 挂点——急停触发时全部未决卡
             // 立即关闭（等待方收到拒绝裁决、前端摘卡、台账留 orphaned 痕），
             // 不再挂满超时窗口。watch 订阅单点覆盖全部触发入口（WSAPI /
@@ -1021,6 +1026,13 @@ pub(crate) async fn run_runtime(
             }
         }
     }
+
+    // P0.7 基建通用化 Batch 1：原生插件 UI 直调数据面注入（恒装配——
+    // dispatcher 与 security/feature 无关，工具执行安全归 dispatch 瀑布
+    // 本体）。捕获 loop 持有器（W7 同款：与 AppState 同一 Arc，agent 重启
+    // 自动跟进；None = 停机窗口诚实拒）。缺席形态（非 gateway 装配）=
+    // call 槽空，WSAPI 诚实报「未注入」。
+    crate::native_ui_bridge::inject_dispatcher(agent_adapter.loop_ref_handle());
 
     // 项1（质变级能力开发计划 2026-11-16）：事件驱动唤醒泵已迁 post_agent.rs
     // 装配（构造 + 观测快照注入 web 面 + 启动一处完成——runtime 阶段 web
@@ -1408,6 +1420,8 @@ pub(crate) async fn run_runtime(
                                         "[Gateway] open_dashboard 忽略：plugin_ui 未通过签名策略（{d}）"
                                     )
                                 }
+                                // 纯轨缺省态——混合轨闸结构性不产出；穷尽性守卫臂。
+                                crate::native_plugins::GateOutcome::DefaultOff => {}
                             }
                         }
                         #[cfg(not(all(feature = "desktop", not(target_os = "android"))))]
@@ -1705,6 +1719,9 @@ pub(crate) async fn run_runtime(
                 tracing::warn!("[Gateway] plugin_ui 未通过签名策略（{d}）——系统托盘不装配");
                 break 'tray;
             }
+            // 纯轨缺省态——混合轨闸结构性不产出；穷尽性守卫臂（防御性
+            // 同非放行臂处置：不装配）。
+            crate::native_plugins::GateOutcome::DefaultOff => break 'tray,
         }
 
         let mut tray = PlatformTray::new();
