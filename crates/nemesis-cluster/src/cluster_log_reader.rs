@@ -372,10 +372,12 @@ fn read_log_entries(log_dir: &Path, days: u32) -> Vec<ClusterLogEvent> {
             continue;
         }
 
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(_) => continue,
+        // BUG-20261205-016：read_to_string 对无效 UTF-8 全量失败 = 整日集群
+        // 事件静默消失；lossy 解码让坏行落进逐行 JSON 容错、其余照常回收。
+        let Ok(raw) = std::fs::read(&path) else {
+            continue;
         };
+        let content = String::from_utf8_lossy(&raw);
 
         for line in content.lines() {
             let line = line.trim();

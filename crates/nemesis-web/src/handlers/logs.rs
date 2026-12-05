@@ -1233,9 +1233,12 @@ fn collect_audit_segments(main_path: &Path) -> Vec<PathBuf> {
 fn read_all_audit_events(main_path: &Path) -> Vec<AuditEvent> {
     let mut events = Vec::new();
     for path in collect_audit_segments(main_path) {
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        // BUG-20261205-016：read_to_string 对无效 UTF-8 全量失败 = 整段审计
+        // 记录静默消失；lossy 解码让坏行落进逐行 JSON 容错、其余照常回收。
+        let Ok(raw) = std::fs::read(&path) else {
             continue;
         };
+        let content = String::from_utf8_lossy(&raw);
         for line in content.lines() {
             if line.trim().is_empty() {
                 continue;

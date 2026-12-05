@@ -737,6 +737,33 @@ fn agt_audit_chain_segment_collection_arms() {
 }
 
 #[cfg(feature = "security")]
+#[test]
+fn agt_audit_segment_torn_utf8_recovers_events() {
+    // BUG-20261205-016：段内撕裂多字节 UTF-8 不再整段消失——坏行落逐行
+    // JSON 容错，前后合法事件照常回收。
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("audit_chain.jsonl");
+    let e1 = agt_audit_event(&"0".repeat(64), "op1");
+    let e2 = agt_audit_event(&"0".repeat(64), "op2");
+    let mut torn = "{\"id\":\"evt-torn\",\"operation\":\"写入中文"
+        .as_bytes()
+        .to_vec();
+    torn.truncate(torn.len() - 1); // 悬挂「文」的前 2 字节
+    torn.push(b'\n');
+    let mut bytes = serde_json::to_string(&e1).unwrap().into_bytes();
+    bytes.push(b'\n');
+    bytes.extend_from_slice(&torn);
+    bytes.extend_from_slice(serde_json::to_string(&e2).unwrap().as_bytes());
+    bytes.push(b'\n');
+    std::fs::write(&main, bytes).unwrap();
+
+    let events = read_all_audit_events(&main);
+    assert_eq!(events.len(), 2, "撕裂行丢弃、前后事件回收");
+    assert_eq!(events[0].operation, "op1");
+    assert_eq!(events[1].operation, "op2");
+}
+
+#[cfg(feature = "security")]
 #[tokio::test]
 async fn agt_chain_list_prev_hash_mismatch_break_reason() {
     let dir = tempfile::tempdir().unwrap();

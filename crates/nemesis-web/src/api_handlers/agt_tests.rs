@@ -2,8 +2,8 @@
 //! 互补，聚焦仍缺的确定性臂（直调私有函数 / handler，免 axum 路由壳）：
 //! - find_latest_request_summary 顶层**非目录**项的 continue 臂（s10b 只种
 //!   目录，普通文件项从未进过循环跳过分支）
-//! - read_log_entries 非法 UTF-8 读失败兜底（read_to_string 对含 0xFF 的
-//!   文件必败，Windows/Unix 同构）
+//! - read_log_entries 撕裂多字节 UTF-8 lossy 回收（BUG-20261205-016：旧
+//!   read_to_string 全量失败 = 整窗静默变空，改 read_to_end + lossy）
 //! - /api/internal `shutdown` 的 mpsc 发送失败 → 500（rx 预先 drop）
 //! - resolve_fork_store 活 agent 店分支（agent_loop Some + session_store
 //!   Some → 直接返回活店，不走 fallback）——真 AgentLoop + 哑 Provider
@@ -105,19 +105,28 @@ fn agt_find_latest_skips_nondir_top_level_entries() {
     assert!(got.ends_with("b.md"), "got {got}");
 }
 
-// read_log_entries：非法 UTF-8 → 读失败兜底
+// read_log_entries：撕裂多字节 UTF-8 → lossy 解码，坏行丢弃、好行照常回收
+// （BUG-20261205-016：旧 read_to_string 全量失败会把整窗历史静默变空）
 
 #[test]
-fn agt_read_log_entries_invalid_utf8_returns_empty() {
+fn agt_read_log_entries_invalid_utf8_lossy_recovers_valid_lines() {
     let dir = tempfile::tempdir().unwrap();
-    let p = dir.path().join("bad.jsonl");
-    let mut bytes = b"{\"id\":1}\n".to_vec();
-    bytes.push(0xFF); // 非法 UTF-8 字节
-    bytes.extend_from_slice(b"\n");
+    let p = dir.path().join("torn.jsonl");
+    // 生产链复刻：合法行（含中文，serde_json 原生 UTF-8 输出常态）→ 部分写
+    // 把行尾 3 字节汉字撕掉末字节 → resilient writer 半行修复补 \n → 继续
+    // 写入后续合法行。撕裂行 JSON parse 失败被丢弃，前后好行必须可见。
+    let mut bytes = b"{\"seq\":1,\"message\":\"ok\"}\n".to_vec();
+    let mut torn = "{\"seq\":2,\"message\":\"完成".as_bytes().to_vec();
+    torn.truncate(torn.len() - 1); // 悬挂「成」的前 2 字节
+    torn.push(b'\n'); // 半行修复形态
+    bytes.extend_from_slice(&torn);
+    bytes.extend_from_slice(b"{\"seq\":3,\"level\":\"WARN\",\"message\":\"recovered\"}\n");
     std::fs::write(&p, bytes).unwrap();
 
-    // size>0、seek 成功，read_to_string 必败 → 空 vec。
-    assert!(read_log_entries(p.to_str().unwrap(), 5).is_empty());
+    let entries = read_log_entries(p.to_str().unwrap(), 10);
+    assert_eq!(entries.len(), 2, "坏行丢弃、前后好行回收: {entries:?}");
+    assert_eq!(entries[0]["message"], "ok");
+    assert_eq!(entries[1]["message"], "recovered");
 }
 
 // /api/internal：shutdown 发送失败 → 500

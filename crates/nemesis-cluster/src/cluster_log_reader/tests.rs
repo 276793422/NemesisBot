@@ -496,6 +496,38 @@ fn test_read_recent_events_skips_unreadable_blank_and_invalid_lines() {
     assert_eq!(events[0].r#type, "system");
 }
 
+/// 撕裂多字节 UTF-8（部分写 + 半行修复形态）不再让整日事件消失：
+/// lossy 解码后坏行落逐行 JSON 容错，前后合法行照常回收（BUG-20261205-016）。
+#[test]
+fn test_read_recent_events_torn_utf8_recovers_valid_lines() {
+    let temp_dir = TempDir::new().unwrap();
+    let log_dir = temp_dir.path();
+
+    let mut bytes =
+        b"{\"event\":\"cluster_start\",\"ts\":\"2024-01-01T10:00:00+00:00\"}\n".to_vec();
+    let mut torn = "{\"event\":\"任务完成：".as_bytes().to_vec();
+    torn.truncate(torn.len() - 1); // 悬挂「：」的前 2 字节
+    torn.push(b'\n');
+    bytes.extend_from_slice(&torn);
+    bytes.extend_from_slice(b"{\"event\":\"cluster_stop\",\"ts\":\"2024-01-01T11:00:00+00:00\"}\n");
+    let yesterday = Local::now() - chrono::Duration::days(1);
+    fs::write(
+        log_dir.join(format!("cluster_{}.log", yesterday.format("%Y-%m-%d"))),
+        bytes,
+    )
+    .unwrap();
+
+    let events = read_recent_events(log_dir, 10);
+    assert_eq!(
+        events.len(),
+        2,
+        "torn line dropped, valid lines survive: {:?}",
+        events
+    );
+    assert_eq!(events[0].r#type, "system");
+    assert_eq!(events[1].r#type, "system");
+}
+
 /// Timestamps that are not RFC3339 fall back to substring extraction or
 /// verbatim copy; remaining format_event arms get exercised.
 #[test]
