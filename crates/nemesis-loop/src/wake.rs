@@ -116,7 +116,8 @@ pub fn sweep_loop(st: &mut LoopState, now_ms: i64, estop: bool) -> Option<SweepO
     if !due {
         return None;
     }
-    st.spent.turns += 1;
+    // BUG-20261205-048：turn 计数移到投递裁决之后——cron 重算失败停车并未
+    // 投递任何唤醒，旧序先 +1 会让本次凭空消耗预算（幻影 turn）。
     // cron 周期 → 重算下次；一次性 → 清排程（agent 须再 loop_wakeup——
     // 自配速核心：下次何时醒来由 agent 自己决定）。
     if let Some(expr) = st.cron.clone() {
@@ -136,6 +137,9 @@ pub fn sweep_loop(st: &mut LoopState, now_ms: i64, estop: bool) -> Option<SweepO
     } else {
         st.next_wake_ms = None;
     }
+    // BUG-20261205-046：saturating——盘上坏值 u64::MAX 裸 +1 debug panic
+    // （驱动器任务死亡）/ release 回绕清零（账面谎报）。
+    st.spent.turns = st.spent.turns.saturating_add(1);
     let message = wake_message(st, now_ms);
     Some(SweepOutcome::Wake { message })
 }

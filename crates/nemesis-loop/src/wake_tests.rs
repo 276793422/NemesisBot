@@ -258,6 +258,36 @@ fn sweep_parks_when_cron_became_invalid() {
     assert_eq!(s.status, LoopStatus::Parked);
 }
 
+// BUG-20261205-048：cron 重算失败停车未投递任何唤醒，turn 不计——幻影
+// turn 会凭空消耗预算（resume 后立即被预算闸误拦）。
+#[test]
+fn sweep_cron_invalid_park_does_not_count_turn() {
+    let mut s = active("g");
+    s.cron = Some("garbage".to_string());
+    s.next_wake_ms = Some(1000);
+    s.budget.max_turns_total = 10;
+    let out = sweep_loop(&mut s, 1001, false).unwrap();
+    assert!(matches!(
+        out,
+        SweepOutcome::Park {
+            dim: "cron_invalid"
+        }
+    ));
+    assert_eq!(s.spent.turns, 0, "未投递的唤醒不得计 turn");
+}
+
+// BUG-20261205-046：盘上坏值 u64::MAX 裸 +1 debug panic / release 回绕
+// 清零——saturating 后投递照常且账面不谎报。
+#[test]
+fn sweep_wake_saturates_turns_on_bad_disk_value() {
+    let mut s = active("g");
+    s.spent.turns = u64::MAX;
+    s.next_wake_ms = Some(1000);
+    let out = sweep_loop(&mut s, 1001, false).unwrap();
+    assert!(matches!(out, SweepOutcome::Wake { .. }));
+    assert_eq!(s.spent.turns, u64::MAX, "saturating 不回绕");
+}
+
 #[test]
 fn wake_after_restart_picks_up_past_due() {
     // durable 语义（G5 同款单测面）：重启后 sweep 从盘上状态恢复——

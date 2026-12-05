@@ -376,3 +376,69 @@ async fn test_gate_slug_sanitized_no_escape() {
     let canonical_file = skill_file(&ws, &records[0].slug).canonicalize().unwrap();
     assert!(canonical_file.starts_with(&canonical_ws));
 }
+
+// BUG-20261205-045：refine 修正稿 tests 段机械对账——LLM 为过测试而弱化
+// tests（reward hacking）时，闸跑的还是原 spec（行为面等效强断言），过闸
+// 落盘的却是弱断言版本 = 回归网静默永久弱化。修正稿 tests 与原 spec 语义
+// 不一致必须拒绝落盘。
+#[tokio::test]
+async fn test_gate_refine_rejects_weakened_tests() {
+    let (_g, ws) = workspace();
+    let runner = Arc::new(ContentKeyedRunner::passing());
+    // 修正稿：body 含 FIXED（跑原 spec 会过——finals="ok" 命中原 contains），
+    // 但 tests 段断言被换成弱断言 contains:["e"]。
+    let weakened = "---\nname: gate-demo\ndescription: demo\nassert_marker: FIXED\ntests:\n  - name: smoke\n    turns:\n      - user: hi\n    expect:\n      contains: [\"e\"]\n---\nbody FIXED\n";
+    let fixer = Arc::new(ScriptedFixer::new(vec![Ok(weakened.to_string())]));
+    let records = gate_skill_drafts(
+        Some(&(runner.clone() as Arc<dyn SkillTestRunner>)),
+        Some(&(fixer.clone() as Arc<dyn LLMCaller>)),
+        &ws,
+        &[draft("demo", valid_md("BROKEN"))],
+        &stopped_fn(false),
+        8192,
+        0.7,
+    )
+    .await;
+    assert!(
+        matches!(records[0].verdict, GateVerdict::FailedAfterRefine),
+        "弱化 tests 的修正稿必须被拒: {:?}",
+        records[0]
+    );
+    assert!(
+        records[0].last_failures.iter().any(|f| f.contains("篡改")),
+        "失败明细必须点名 tests 篡改: {:?}",
+        records[0]
+    );
+    assert!(
+        !skill_file(&ws, &records[0].slug).exists(),
+        "弱断言版本不得落盘"
+    );
+}
+
+// 同族：refine 删掉整个 tests 段（parse 回 Ok(None)）——同拒。
+#[tokio::test]
+async fn test_gate_refine_rejects_missing_tests_section() {
+    let (_g, ws) = workspace();
+    let no_tests =
+        "---\nname: gate-demo\ndescription: demo\nassert_marker: FIXED\n---\nbody FIXED\n";
+    let fixer = Arc::new(ScriptedFixer::new(vec![Ok(no_tests.to_string())]));
+    let records = gate_skill_drafts(
+        Some(&(Arc::new(ContentKeyedRunner::passing()) as Arc<dyn SkillTestRunner>)),
+        Some(&(fixer.clone() as Arc<dyn LLMCaller>)),
+        &ws,
+        &[draft("demo", valid_md("BROKEN"))],
+        &stopped_fn(false),
+        8192,
+        0.7,
+    )
+    .await;
+    assert!(
+        matches!(records[0].verdict, GateVerdict::FailedAfterRefine),
+        "删 tests 段的修正稿必须被拒: {:?}",
+        records[0]
+    );
+    assert!(
+        !skill_file(&ws, &records[0].slug).exists(),
+        "无 tests 版本不得落盘"
+    );
+}

@@ -56,24 +56,32 @@ pub fn save_loop(dir: &Path, st: &LoopState) -> Result<(), String> {
     nemesis_utils::write_file_atomic(&path.to_string_lossy(), body.as_bytes(), 0o644)
 }
 
-/// 读单条（None = 文件不存在）。
+/// 读单条（None = 文件不存在；BUG-20261205-049：exists→read 窗口内被并发
+/// 删除时按 NotFound 归一为 None，不再误报成读错误）。
 pub fn load_loop(dir: &Path, id: &str) -> Result<Option<LoopState>, String> {
     let path = loop_path(dir, id)?;
-    if !path.exists() {
-        return Ok(None);
-    }
-    let body = std::fs::read_to_string(&path)
-        .map_err(|e| format!("read {} failed: {e}", path.display()))?;
+    let body = match std::fs::read_to_string(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read {} failed: {e}", path.display())),
+    };
     serde_json::from_str(&body)
         .map(Some)
         .map_err(|e| format!("parse {} failed: {e}", path.display()))
 }
 
-/// 列全部（按 id 字典序；坏文件 warn + 跳过——单条损坏不炸整表）。
+/// 列全部（按 id 字典序；坏文件 warn + 跳过——单条损坏不炸整表；
+/// BUG-20261205-050：目录读失败 NotFound = 目录未建（合法空表）静默，
+/// 其他失败 warn 留线索不再静默吞成空表）。
 pub fn list_loops(dir: &Path) -> Vec<LoopState> {
     let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return out;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return out,
+        Err(e) => {
+            tracing::warn!("[Loop] read_dir {} failed: {e}——按空表处理", dir.display());
+            return out;
+        }
     };
     let mut paths: Vec<PathBuf> = entries
         .filter_map(|e| e.ok())
@@ -114,24 +122,34 @@ pub fn remove_loop(dir: &Path, id: &str) -> Result<bool, String> {
 
 /// 分配下一个 id（扫描 `L<n>.json` 取 max+1；空目录 = L1）。文本复用
 /// （如 L2 删除后新建仍取 max+1=L3）——id 单调不复用，台账/审计不留歧义。
-pub fn alloc_id(dir: &Path) -> String {
+/// BUG-20261205-047：Result 化——`max+1` 在手放 `L<u64::MAX>.json` 时
+/// debug panic / release 回绕 L0（后续创建全撞 L0 互覆）；目录读失败
+/// （非 NotFound）时已存 id 集未知，冒险分配可能撞号覆写，一律诚实 Err。
+pub fn alloc_id(dir: &Path) -> Result<String, String> {
     let mut max = 0u64;
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for e in entries.filter_map(|e| e.ok()) {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            let Some(stem) = name.strip_suffix(".json") else {
-                continue;
-            };
-            let Some(num) = stem.strip_prefix('L') else {
-                continue;
-            };
-            if let Ok(n) = num.parse::<u64>() {
-                max = max.max(n);
-            }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(format!("L{}", max + 1));
+        }
+        Err(e) => return Err(format!("扫描 loops 目录 {} 失败: {e}", dir.display())),
+    };
+    for e in entries.filter_map(|e| e.ok()) {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        let Some(num) = stem.strip_prefix('L') else {
+            continue;
+        };
+        if let Ok(n) = num.parse::<u64>() {
+            max = max.max(n);
         }
     }
-    format!("L{}", max + 1)
+    max.checked_add(1)
+        .map(|n| format!("L{n}"))
+        .ok_or_else(|| "loop id 空间已耗尽（u64::MAX 已在用），无法分配新 id".to_string())
 }
 
 /// 进程级状态互斥锁（BUG-20261125-003）：全部「读→改→写」状态文件的操作
@@ -156,7 +174,7 @@ pub fn create_loop(
     build: impl FnOnce(String) -> Result<LoopState, String>,
 ) -> Result<LoopState, String> {
     let _guard = STATE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let id = alloc_id(dir);
+    let id = alloc_id(dir)?;
     let st = build(id.clone())?;
     save_loop(dir, &st)?;
     Ok(st)
