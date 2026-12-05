@@ -279,6 +279,46 @@ async fn organ_hard_stop_at_100_percent() {
     );
 }
 
+/// BUG-20261205-067：持续态预算闸重复撞闸不堆积 notice——出站 Error 每次
+/// 照常，历史内 MARKER notice 恰一条（用户消息入史夹在两次撞闸之间，
+/// 真实堆积形态）。
+#[tokio::test]
+async fn organ_hard_stop_notice_not_duplicated_on_repeated_breaches() {
+    let _logs = capture_logs();
+    let dir = tempfile::tempdir().unwrap();
+    let agent_loop = agent_loop_with_budget(dir.path(), 1000);
+    let instance = test_instance();
+    let ctx = test_context("sess-organ-dedup");
+    agent_loop.record_session_tokens(&ctx.session_key, 1000);
+
+    let err_of = |ev: crate::types::AgentEvent| match ev {
+        crate::types::AgentEvent::Error(t) => t,
+        other => panic!("expected AgentEvent::Error, got {other:?}"),
+    };
+    // 第一次撞闸：Error + notice 入史。
+    let t1 = err_of(
+        agent_loop
+            .check_session_budget(&instance, &ctx)
+            .await
+            .expect("first breach stops"),
+    );
+    // 用户下一条消息入史后再次撞闸：Error 照常出站，notice 不重复入史。
+    instance.add_user_message("再聊一句");
+    let t2 = err_of(
+        agent_loop
+            .check_session_budget(&instance, &ctx)
+            .await
+            .expect("second breach still stops"),
+    );
+    assert_eq!(t1, t2, "持续态出站文案稳定");
+    let marker_count = instance
+        .get_history()
+        .iter()
+        .filter(|t| t.role == "assistant" && t.content.contains(SESSION_TOKEN_BUDGET_MARKER))
+        .count();
+    assert_eq!(marker_count, 1, "notice 不得随消息数堆积");
+}
+
 #[tokio::test]
 async fn organ_soft_notice_fires_once_below_100() {
     let _logs = capture_logs();

@@ -1,5 +1,7 @@
 //! #30 全局用量配额纯裁决测试（W1）：budget_breach 四维矩阵 + 边界 +
-//! 窗口起点换算。接线器官（data_store 依赖）归真链路验证（集成面）。
+//! 窗口起点换算。接线器官（data_store 依赖）归真链路验证（集成面）；
+//! 例外：BUG-20261205-067 防重入史回归锁在本文件（token_budget_tests
+//! 同款 organ 测试形态）。
 
 use super::usage_budget_guard::{UsageWindowAgg, budget_breach, unix_secs_at_local_midnight};
 use chrono::{Datelike, Timelike};
@@ -94,4 +96,138 @@ fn local_midnight_unix_secs_matches_manual_computation() {
     let month_midnight = unix_secs_at_local_midnight(month_first).unwrap();
     assert!(month_midnight <= midnight);
     assert!(midnight - month_midnight <= 31 * 86_400);
+}
+
+// ---------- 接线器官（BUG-20261205-067 防重入史；fixture 自建不跨文件）----------
+
+struct OrganStubProvider;
+
+#[async_trait::async_trait]
+impl crate::r#loop::LlmProvider for OrganStubProvider {
+    async fn chat(
+        &self,
+        _model: &str,
+        _messages: Vec<crate::r#loop::LlmMessage>,
+        _options: Option<crate::types::ChatOptions>,
+        _tools: Vec<crate::types::ToolDefinition>,
+    ) -> Result<crate::r#loop::LlmResponse, String> {
+        unimplemented!("organ 防重测试直调顶检器官，不触发 LLM");
+    }
+}
+
+fn organ_agent_loop(cfg_path: std::path::PathBuf) -> crate::r#loop::AgentLoop {
+    let agent_loop = crate::r#loop::AgentLoop::new(
+        Box::new(OrganStubProvider),
+        crate::types::AgentConfig {
+            model: "test-model".to_string(),
+            system_prompt: Some("test".to_string()),
+            system_prompt_split: None,
+            max_turns: 5,
+            tools: Vec::new(),
+            models: std::collections::HashMap::new(),
+            tool_fence_profession: None,
+        },
+    );
+    agent_loop.set_config_path(cfg_path);
+    agent_loop
+}
+
+fn organ_context(session_key: &str) -> crate::RequestContext {
+    crate::RequestContext {
+        channel: "web".to_string(),
+        chat_id: "c1".to_string(),
+        user: "u1".to_string(),
+        session_key: session_key.to_string(),
+        root_session_key: session_key.to_string(),
+        correlation_id: None,
+        async_callback: None,
+        tool_path_base: None,
+        approval_ref: None,
+        secrets: std::sync::Arc::new(Vec::new()),
+        tool_images: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        log_session_key: None,
+    }
+}
+
+fn organ_usage_row(session_key: &str, input: i64, output: i64) -> nemesis_data::RequestLog {
+    nemesis_data::RequestLog {
+        id: 0,
+        trace_id: format!("t-ub-{session_key}-{input}-{output}"),
+        model: "test-model".to_string(),
+        provider_type: String::new(),
+        input_tokens: input,
+        output_tokens: output,
+        cache_creation_tokens: 0,
+        cache_read_tokens: 0,
+        total_cost_usd: 0.0,
+        latency_ms: 1,
+        status_code: 200,
+        error_message: None,
+        is_streaming: false,
+        created_at: chrono::Local::now().timestamp(),
+        pricing_model: String::new(),
+        input_cost_usd: 0.0,
+        output_cost_usd: 0.0,
+        cache_creation_cost_usd: 0.0,
+        cache_read_cost_usd: 0.0,
+        first_token_ms: None,
+        session_key: session_key.to_string(),
+    }
+}
+
+/// BUG-20261205-067：mode=reject 持续态撞闸不堆积 notice——出站 Error 每次
+/// 照常，历史内同文 notice 恰一条（用户消息入史夹在两次撞闸之间）。
+#[tokio::test]
+async fn organ_reject_notice_not_duplicated_on_repeated_breaches() {
+    let _logs = crate::test_support::capture_logs();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"usage":{"budget":{"daily_token_limit":100,"mode":"reject"}}}"#,
+    )
+    .unwrap();
+    let ds = std::sync::Arc::new(
+        nemesis_data::DataStore::open(&dir.path().join("ub-organ.db")).unwrap(),
+    );
+    // 今日 110 token ≥ 日上限 100（aggregate 口径 = input+creation+read+output）。
+    ds.insert_request_log(&organ_usage_row("sess-ub", 60, 50))
+        .unwrap();
+
+    let mut agent_loop = organ_agent_loop(cfg_path);
+    agent_loop.set_data_store(ds);
+    let instance = crate::AgentInstance::new(crate::types::AgentConfig {
+        model: "test-model".to_string(),
+        system_prompt: Some("test".to_string()),
+        system_prompt_split: None,
+        max_turns: 5,
+        tools: Vec::new(),
+        models: std::collections::HashMap::new(),
+        tool_fence_profession: None,
+    });
+    let ctx = organ_context("sess-ub");
+
+    let err_of = |ev: crate::types::AgentEvent| match ev {
+        crate::types::AgentEvent::Error(t) => t,
+        other => panic!("expected AgentEvent::Error, got {other:?}"),
+    };
+    let t1 = err_of(
+        agent_loop
+            .check_usage_budget_round(&instance, &ctx)
+            .expect("first breach stops"),
+    );
+    assert!(t1.contains("[用量配额已达上限]"), "got: {t1}");
+    instance.add_user_message("再聊一句");
+    let t2 = err_of(
+        agent_loop
+            .check_usage_budget_round(&instance, &ctx)
+            .expect("second breach still stops"),
+    );
+    assert_eq!(t1, t2, "持续态出站文案稳定");
+    let notice_count = instance
+        .get_history()
+        .iter()
+        .filter(|t| t.role == "assistant" && t.content.contains("[用量配额已达上限]"))
+        .count();
+    assert_eq!(notice_count, 1, "notice 不得随消息数堆积");
 }
