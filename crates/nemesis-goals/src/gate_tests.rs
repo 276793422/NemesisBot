@@ -185,4 +185,13 @@ fn fence_protection_matrix() {
     // goals 之外的路径放行
     assert!(fence_denial("src/main.rs", &human).is_none());
     assert!(fence_denial("config/config.json", &agent).is_none());
+    // BUG-20261206-073：config 目录节点同拒（delete_dir 整删连带注册表）
+    assert!(fence_denial("config", &agent).is_some());
+    // 头段大小写折叠（消费方 canonicalize 返回磁盘真实大小写）
+    assert!(fence_denial("Config", &agent).is_some());
+    assert!(fence_denial("Config/goals.json", &agent).is_some());
+    assert!(fence_denial("CONFIG\\GOALS.JSON", &agent).is_some());
+    // config/ 下非注册表路径照旧放行
+    assert!(fence_denial("config/notes.txt", &agent).is_none());
+    assert!(fence_denial("config/sub/x.md", &agent).is_none());
 }
