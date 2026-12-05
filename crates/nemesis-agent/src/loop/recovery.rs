@@ -65,6 +65,25 @@ pub(crate) struct StreamPartial {
     pub(crate) has_tool_calls: bool,
 }
 
+/// 流中断错误形态判定（头行前缀锚 + 黑名单架构前缀，2026-11-24 C1）。
+///
+/// 两个消费时机各调一次，**锚的语义主体不同**：
+/// - 首呼分类（`err` 小写）：选恢复环——首错定环；
+/// - 终局臂（`last_err` 小写）：S16 账本行 / history 瘦身 / connect-error
+///   用户文案豁免的语义主体都是**末错**——恢复环内错误类别可切换（首错
+///   timeout、重试途中撞流中断等混合序列），首错旗标在终局失真会把
+///   partial 全文放进 history 并漏 S16 账本行（BUG-20261205-066）。
+///
+/// 黑名单架构前缀：流内失败事件未收录文案/无 message →
+/// "stream failure (model X):" 前缀化 Unknown（failover 侧翻转）。Display
+/// 前段是 "unknown error from provider X: " → contains 锚定自产前缀。
+/// 排除语义同门：这类错误的尾段同样可能携带上游原文/JSON excerpt 数字
+/// （如 "remaining":429），不得误入 context/限流环。
+pub(crate) fn is_stream_interrupted_error(err_lower: &str) -> bool {
+    err_lower.starts_with("stream interrupted from provider")
+        || err_lower.contains("stream failure (model ")
+}
+
 /// 网络不可达形态识别（纯函数，退避资格补充判据）。
 ///
 /// 背景（2026-11-03 BUG：退避闸误伤网络不可达）：退避资格此前纯按失败耗时
@@ -311,15 +330,7 @@ impl AgentLoop {
                 // contains 匹配都会被内容污染误路由（对抗用例 /，设计
                 // 文档）。用 starts_with 头行前缀锚——头行只含 provider
                 // /model/reason 字段，不可被 partial 内容伪造。
-                let is_stream_interrupted = err_lower.starts_with("stream interrupted from provider")
-                        // 黑名单架构前缀（2026-11-24 C1）：流内失败事件未
-                        // 收录文案/无 message → "stream failure (model X):"
-                        // 前缀化 Unknown（failover 侧翻转）。Display 前段
-                        // 是 "unknown error from provider X: " → contains
-                        // 锚定自产前缀。排除语义同门：这类错误的尾段同样
-                        // 可能携带上游原文/JSON excerpt 数字（如
-                        // "remaining":429），不得误入 context/限流环。
-                        || err_lower.contains("stream failure (model ");
+                let is_stream_interrupted = is_stream_interrupted_error(&err_lower);
                 let is_transport_connect_error = err_lower.contains("connect error");
                 // B29（2026-11-06 设计 §1.2 D2）：触发条件 = 分类器
                 // ContextOverflow ∪ 收窄后词表（token/context/length）。
@@ -649,7 +660,16 @@ impl AgentLoop {
                         // estimated 账本行——partial 非空 = ceil(N/4) 估算
                         // 注记行；空 partial = usage_missing 注记行；头行
                         // 解析失败零行不造数。token 列全 0 → 不入计价。
-                        if is_stream_interrupted {
+                        // 终局流中断判定以 **last_err 重算**（首错旗标
+                        // `is_stream_interrupted` 只服务首呼定环）：混合
+                        // 失败序列（首错 timeout/connect → 重试途中撞流
+                        // 中断耗尽）下语义主体是末错——锚首错会把 partial
+                        // 全文放进 history + 漏 S16 账本行。
+                        // BUG-20261205-066。
+                        let last_err_lower = last_err.to_lowercase();
+                        let terminal_stream_interrupted =
+                            is_stream_interrupted_error(&last_err_lower);
+                        if terminal_stream_interrupted {
                             self.record_stream_interrupted_ledger_row(
                                 context,
                                 trace_id,
@@ -664,7 +684,7 @@ impl AgentLoop {
                         // （半截文本永不单独成为 assistant turn，设计文档
                         // ）。出站文本（下方 formatted）保留全文给用户；
                         // observer/capture 是观测面同样保留全文。
-                        let history_err = if is_stream_interrupted {
+                        let history_err = if terminal_stream_interrupted {
                             last_err.lines().next().unwrap_or("").to_string()
                         } else {
                             last_err.clone()
@@ -694,9 +714,9 @@ impl AgentLoop {
                         // （上方三处已用 last_err 原文，诊断保真与
                         // finish_llm_error_no_retry 同款分层）。流中断不适用
                         // （其文案走上方 history 瘦身 + 全文出站路径）。
-                        let user_err = if !is_stream_interrupted
+                        let user_err = if !terminal_stream_interrupted
                             && transient_retries > 0
-                            && last_err.to_lowercase().contains("connect error")
+                            && last_err_lower.contains("connect error")
                         {
                             format!(
                                 "Error: 无法连接模型服务（网络层错误），已自动重试 {} 次仍未成功。请检查网络连接、VPN/代理设置与服务端地址是否可达，然后重发消息（原始错误：{}）",

@@ -10,7 +10,9 @@
 
 use super::observer::parse_stream_interrupted_received_chars;
 use super::rate_limit::MAX_TRANSIENT_RETRIES;
-use super::recovery::{STREAM_PARTIAL_SEPARATOR, STREAM_TOOL_CALLS_TRUNCATED_MARK};
+use super::recovery::{
+    STREAM_PARTIAL_SEPARATOR, STREAM_TOOL_CALLS_TRUNCATED_MARK, is_stream_interrupted_error,
+};
 use super::*;
 use std::time::Duration;
 
@@ -411,4 +413,133 @@ async fn s16_terminal_interrupted_round_writes_exactly_one_row() {
     assert_eq!(row.output_tokens, 0, "估算不入 token 列");
     assert_eq!(row.total_cost_usd, 0.0, "估算不入计价");
     assert_eq!(row.session_key, "session:s16wire");
+}
+
+// -- E. 终局判定锚末错（BUG-20261205-066）------------------------------------
+
+#[test]
+fn stream_interrupted_classifier_anchors_head_line() {
+    // 头行前缀锚（首呼分类与终局重算共用单一真相源）。
+    assert!(is_stream_interrupted_error(
+        &stream_err_display("abc", false).to_lowercase()
+    ));
+    // 黑名单架构前缀（"stream failure (model " contains 臂，2026-11-24 C1）。
+    assert!(is_stream_interrupted_error(
+        "unknown error from provider x: stream failure (model m): boom"
+    ));
+    // 非流中断。
+    assert!(!is_stream_interrupted_error("timeout calling provider x/y"));
+    assert!(!is_stream_interrupted_error(""));
+    // 前缀只出现在头行之后（伪造/上游原文引用）不命中——starts_with 锚。
+    let forged = format!("timeout\n{}", stream_err_display("x", false));
+    assert!(!is_stream_interrupted_error(&forged.to_lowercase()));
+}
+
+/// 混合失败序列 provider：前 3 次调用（首呼 + 重试1-2）返回纯 transient
+/// （timeout 词表、立即失败形态不退避），第 4 次（重试3）返回流中断
+/// Display → 耗尽出口 last_err = 流中断。
+struct MixedFailing {
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stream_err: String,
+}
+
+#[async_trait]
+impl LlmProvider for MixedFailing {
+    async fn chat(
+        &self,
+        _model: &str,
+        _messages: Vec<LlmMessage>,
+        _options: Option<crate::types::ChatOptions>,
+        _tools: Vec<crate::types::ToolDefinition>,
+    ) -> Result<LlmResponse, String> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n == 3 {
+            Err(self.stream_err.clone())
+        } else {
+            Err("timeout calling provider after 30s".to_string())
+        }
+    }
+}
+
+/// BUG-20261205-066：首错 timeout → 重试途中撞流中断 → 耗尽时末错=流中断
+/// 的混合序列，终局判定必须锚 **last_err** 重算：
+/// ①history 瘦身生效——partial 全文不进模型上下文（半截文本永不单独成为
+/// assistant turn）；②S16 estimated 账本行照落（锚首错时是 0 行）；
+/// ③出站保留 partial 全文（分层不变，观测面诊断保真）。
+#[tokio::test(start_paused = true)]
+async fn s16_mixed_sequence_terminal_anchor_is_last_err() {
+    let _logs = crate::test_support::capture_logs();
+    const PARTIAL: &str = "首错超时后重试撞流中断的半截文本";
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let provider = MixedFailing {
+        calls: calls.clone(),
+        stream_err: stream_err_display(PARTIAL, false),
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ds = std::sync::Arc::new(
+        nemesis_data::DataStore::open(&dir.path().join("s16_mixed.db")).expect("open datastore"),
+    );
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    let mut agent_loop = AgentLoop::new_bus(
+        Box::new(provider),
+        test_config(),
+        tx,
+        ConcurrentMode::Reject,
+        8,
+        0,
+    );
+    agent_loop.set_data_store(ds.clone());
+    let instance = AgentInstance::new(test_config());
+    let context = RequestContext::new("web", "chat1", "user1", "session:s16mixed");
+
+    let events = agent_loop.run(&instance, "Hello", &context).await;
+
+    // 漏斗路径：1 首呼 + MAX_TRANSIENT_RETRIES 重试，末错 = 流中断。
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1 + MAX_TRANSIENT_RETRIES as usize,
+        "transient 环耗尽路径（1 初次 + MAX_TRANSIENT_RETRIES 重试）"
+    );
+    // ③出站保留 partial 全文（用户面诊断保真，分层不变）。
+    let errs: Vec<&String> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Error(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errs.len(), 1, "终局恰好一次 Error: {events:?}");
+    assert!(errs[0].contains(PARTIAL), "出站保留 partial 全文");
+    // ①history 瘦身：错误 assistant turn 只含 Display 头行，partial 全文
+    // 不进模型上下文。
+    let history = instance.get_history();
+    let err_turn = history
+        .iter()
+        .rev()
+        .find(|t| t.role == "assistant" && t.content.contains("stream interrupted from provider"))
+        .expect("终局错误 assistant turn 在场");
+    assert!(
+        !err_turn.content.contains(PARTIAL),
+        "partial 全文不得进 history（半截文本不单独成为 assistant turn）: {}",
+        err_turn.content
+    );
+    assert!(
+        err_turn.content.contains("（已接收"),
+        "瘦身只取头行（含已接收 N 字符元信息）: {}",
+        err_turn.content
+    );
+    // ②S16 estimated 账本行照落（锚首错旗标时此序列为 0 行）。
+    let (rows, total) = ds
+        .query_logs(0, i64::MAX, 1, 50, &no_filter())
+        .expect("query");
+    assert_eq!(total, 1, "混合序列终局恰好一条流中断账本行: {rows:?}");
+    let msg = rows[0]
+        .error_message
+        .as_deref()
+        .expect("error_message 在场");
+    let n = PARTIAL.chars().count();
+    assert!(
+        msg.starts_with("[estimated]") && msg.contains(&format!("{n} 字符")),
+        "estimated 注记携带 N={n}: {msg}"
+    );
 }
