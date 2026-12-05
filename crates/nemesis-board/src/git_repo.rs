@@ -184,6 +184,18 @@ fn commit_worktree_in(repo: &Repository, message: &str) -> Result<Option<String>
     index
         .add_all(["**"], IndexAddOption::DEFAULT, None)
         .map_err(|e| format!("stage 工作集失败: {e}"))?;
+    // 入树闸（BUG-20261205-010）：与变更集闸（merge_changeset）和读侧闸
+    //（export_head_tree::walk_tree）同源 validate_rel_path。此前写侧不校验、
+    // 读侧硬拒 = 非对称：项目目录混入 `x~1.png`（8.3 短名形态）等文件会被
+    // 静默 commit 入树，随后每次基线导出（walk_tree）永久 Err——错误文案
+    // 还误指「变更集路径」，而真凶是初次建档/工作集 commit 收进来的文件。
+    // fail-fast 在入树前：校验失败不动 tree、不产 commit（index 未 write，
+    // 盘上零残留）。
+    for entry in index.iter() {
+        let path = String::from_utf8_lossy(&entry.path);
+        validate_rel_path(&path)
+            .map_err(|e| format!("工作集含不可入树路径，commit 拒绝（请改名后重试）: {e}"))?;
+    }
     let tree_oid = index.write_tree().map_err(|e| e.to_string())?;
     index.write().map_err(|e| format!("写 index 失败: {e}"))?;
 
@@ -806,6 +818,22 @@ pub fn sync_repo_remote(
 // 外循环：交付分支发布原语（副本仓内重建交付的本地半边）
 // ---------------------------------------------------------------------------
 
+/// reset --hard 回 head（字节精确契约：disable_filters 压行尾过滤器）。
+/// **必须带 remove_untracked**：libgit2 reset --hard 只写不删（index 先行
+/// 重置后，checkout 把目标树没有的文件当 untracked 保留——merge_changeset
+/// 删除补刀同款机制），patch **新增**的文件 reset 后以 untracked 残留工作
+/// 区；本函数入口脏闸在幂等复用路径之前，残留会让 push/PR 失败后的重试
+/// 撞「工作区有未提交/未跟踪改动」永久卡死（BUG-20261205-009）。
+/// remove_untracked 只删非 ignored 文件——ignored 残留不进脏闸判定且可能
+/// 是合法本地件，不动。
+fn reset_hard_to_head(repo: &Repository, head: &git2::Commit<'_>) -> Result<(), git2::Error> {
+    let mut co = git2::build::CheckoutBuilder::new();
+    co.force();
+    co.disable_filters(true);
+    co.remove_untracked(true);
+    repo.reset(head.as_object(), ResetType::Hard, Some(&mut co))
+}
+
 /// 发布链本地半边：从 HEAD 建新分支 + 应用 patch + commit，返回新 commit
 /// hex。工作区**保持停在原分支原 commit**（commit 后 hard reset 回 HEAD
 /// ——交付内容已安全落在发布分支上，副本工作区不留脏态）。
@@ -899,14 +927,26 @@ pub fn apply_patch_new_branch(
     match apply_and_commit() {
         Ok(commit_hex) => {
             // 工作区回到原分支状态（交付已 commit 到发布分支，不落脏态）。
-            let _ = repo.reset(head.as_object(), ResetType::Hard, None);
+            // 复位失败只 warn：commit 已落库，卫生动作不翻转交付结果
+            // （BUG-20261112-104 sweep 同款纪律）。
+            if let Err(e) = reset_hard_to_head(&repo, &head) {
+                tracing::warn!(
+                    target: "nemesis_board::git_repo",
+                    "交付 commit 后工作区复位失败（commit 已落库，工作区可能残留 patch 文件）: {e}"
+                );
+            }
             Ok(commit_hex)
         }
         Err(e) => {
             if let Ok(mut b) = repo.find_branch(branch, git2::BranchType::Local) {
                 let _ = b.delete();
             }
-            let _ = repo.reset(head.as_object(), ResetType::Hard, None);
+            if let Err(e) = reset_hard_to_head(&repo, &head) {
+                tracing::warn!(
+                    target: "nemesis_board::git_repo",
+                    "交付失败回滚后工作区复位失败（工作区可能残留 patch 文件）: {e}"
+                );
+            }
             Err(e)
         }
     }
