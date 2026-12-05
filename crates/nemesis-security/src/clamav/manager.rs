@@ -86,6 +86,11 @@ impl Manager {
             })?;
             tracing::info!(path = %clamav_path, "[Scanner] Auto-detected ClamAV");
         }
+        // BUG-20261206-072：`~` 前缀路径先展开再 canonicalize（细节见
+        // BUG-20261206-072 文档——无展开会静默在 cwd 下建字面 ~ 目录树）。
+        let clamav_path = nemesis_config::expand_tilde(&clamav_path)
+            .to_string_lossy()
+            .to_string();
 
         // Resolve to absolute path
         let clamav_path = std::path::Path::new(&clamav_path)
@@ -101,7 +106,7 @@ impl Manager {
         let data_dir = if self.config.data_dir.is_empty() {
             std::path::PathBuf::from(&clamav_path)
         } else {
-            std::path::PathBuf::from(&self.config.data_dir)
+            nemesis_config::expand_tilde(&self.config.data_dir)
         };
         let data_dir = data_dir
             .canonicalize()

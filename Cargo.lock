@@ -3999,6 +3999,7 @@ dependencies = [
  "hmac",
  "http",
  "k256",
+ "nemesis-config",
  "nemesis-mail-protocol",
  "nemesis-path",
  "nemesis-types",

@@ -66,8 +66,12 @@ impl StdioTransport {
     ///
     /// The subprocess is not started until `connect()` is called.
     pub fn new(command: impl Into<String>, args: Vec<String>, env: Vec<String>) -> Self {
+        let command = command.into();
         Self {
-            command: command.into(),
+            // BUG-20261206-072：`~` 前缀命令路径构造期展开（154 单一真相源）。
+            command: nemesis_config::expand_tilde(&command)
+                .to_string_lossy()
+                .to_string(),
             args,
             env,
             child: None,
