@@ -952,10 +952,22 @@ pub async fn handle_workflow_chat_info(
 /// Body: `{ "index": string, "password": string }`. On success returns the
 /// workflow metadata (same shape as `chat/info` minus `needs_password`,
 /// plus `verified: true`). On failure returns 401.
+///
+/// **公开端点加固（BUG-20261205-013）**：auth_exempt 豁免 + 凭据验证面
+/// （密码穷举入口）+ argon2 重 CPU——①per-IP 限流先于一切（webhook 同款
+/// 哲学「rate limit first」）；②argon2 verify 移 spawn_blocking（同步
+/// 50-100ms CPU 直跑 tokio worker，无限流下并发即可 worker 池饥饿）。
 pub async fn handle_workflow_chat_verify(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    // Rate limit first — even before payload parsing, so abusers can't
+    // burn argon2 (webhook 同款哲学；webhook_rate_limiter 复用：同一滥用
+    // IP 共享公开面预算)。
+    if let Err(retry_after) = state.webhook_rate_limiter.check(addr.ip()).await {
+        return Err(rate_limited(retry_after));
+    }
     let engine = match state.workflow_engine.clone() {
         Some(e) => e,
         None => return Err(engine_missing()),
@@ -982,8 +994,21 @@ pub async fn handle_workflow_chat_verify(
 
     // Always run verify (constant-time on configured indexes; consumes time
     // on missing ones via DECOY_HASH) so the response time doesn't leak
-    // whether an index is known.
-    if !state.chat_secret_store.verify_password(&index, password) {
+    // whether an index is known. argon2 是同步重 CPU（~19MB 内存参数）——
+    // spawn_blocking 移出 tokio worker（share.rs read_chat_log 同款纪律）。
+    let store = state.chat_secret_store.clone();
+    let verify_index = index.clone();
+    let verify_password = password.to_string();
+    let password_ok =
+        tokio::task::spawn_blocking(move || store.verify_password(&verify_index, &verify_password))
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "chat verify task join failed" })),
+                )
+            })?;
+    if !password_ok {
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({

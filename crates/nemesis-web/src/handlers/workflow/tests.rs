@@ -175,6 +175,13 @@ async fn rate_limiter_sweeps_expired_entries_to_admit_new_ip() {
 
 /// Build a minimal AppState for workflow handler tests. Most fields
 /// are unused by run/list/etc. — they just need to satisfy the struct.
+/// BUG-20261205-013 限流接线后的 handler 签名带 ConnectInfo——测试统一用
+/// 本 helper 提供回环地址。每测试独立 AppState（各自 limiter 实例），
+/// 同一 IP 跨测试不共享窗口。
+fn chat_verify_test_addr() -> axum::extract::ConnectInfo<std::net::SocketAddr> {
+    axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 39001)))
+}
+
 fn make_test_state(auth_token: &str) -> Arc<AppState> {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::time::Instant;
@@ -2325,10 +2332,33 @@ async fn chat_info_engine_missing_not_found_eligible_and_human_review() {
 }
 
 #[tokio::test]
+async fn chat_verify_rate_limited_before_any_verify_work() {
+    // BUG-20261205-013：公开密码验证端点必须限流先于一切（webhook 同款
+    // 哲学）——打满同一 IP 的 60/min 窗口后，下一次调用立即 429，
+    // 不烧 argon2（即便 index/password 全错也不走 401 臂）。
+    let state = state_with_engine(build_test_engine());
+    let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    for _ in 0..60 {
+        state.webhook_rate_limiter.check(ip).await.unwrap();
+    }
+    let (status, body) = handle_workflow_chat_verify(
+        axum::extract::State(state),
+        chat_verify_test_addr(),
+        Json(serde_json::json!({ "index": "whatever", "password": "x" })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"], "rate limited");
+    assert!(body.get("retry_after_secs").is_some());
+}
+
+#[tokio::test]
 async fn chat_verify_missing_index_wrong_password_orphan_and_success() {
     // engine 缺失
     let (status, _) = handle_workflow_chat_verify(
         axum::extract::State(make_test_state("")),
+        chat_verify_test_addr(),
         Json(serde_json::json!({ "index": "x", "password": "y" })),
     )
     .await
@@ -2338,6 +2368,7 @@ async fn chat_verify_missing_index_wrong_password_orphan_and_success() {
     // 缺 index 字段 → 400
     let (status, body) = handle_workflow_chat_verify(
         axum::extract::State(state_with_engine(build_test_engine())),
+        chat_verify_test_addr(),
         Json(serde_json::json!({ "password": "y" })),
     )
     .await
@@ -2358,6 +2389,7 @@ async fn chat_verify_missing_index_wrong_password_orphan_and_success() {
         .unwrap();
     let (status, body) = handle_workflow_chat_verify(
         axum::extract::State(state.clone()),
+        chat_verify_test_addr(),
         Json(serde_json::json!({ "index": index, "password": "WRONG" })),
     )
     .await
@@ -2373,6 +2405,7 @@ async fn chat_verify_missing_index_wrong_password_orphan_and_success() {
         .unwrap();
     let (status, body) = handle_workflow_chat_verify(
         axum::extract::State(state2),
+        chat_verify_test_addr(),
         Json(serde_json::json!({ "index": "deadbeef", "password": "pw" })),
     )
     .await
@@ -2383,6 +2416,7 @@ async fn chat_verify_missing_index_wrong_password_orphan_and_success() {
     // 成功 → verified:true + 元数据
     let Json(json) = handle_workflow_chat_verify(
         axum::extract::State(state),
+        chat_verify_test_addr(),
         Json(serde_json::json!({ "index": index, "password": "pw123" })),
     )
     .await
@@ -2470,6 +2504,7 @@ async fn chat_verify_legacy_link_works_across_migration_states() {
         .unwrap();
     let Json(json) = handle_workflow_chat_verify(
         axum::extract::State(state.clone()),
+        chat_verify_test_addr(),
         Json(serde_json::json!({ "index": legacy8, "password": "old" })),
     )
     .await
@@ -2484,6 +2519,7 @@ async fn chat_verify_legacy_link_works_across_migration_states() {
         .unwrap();
     let Json(json) = handle_workflow_chat_verify(
         axum::extract::State(state.clone()),
+        chat_verify_test_addr(),
         Json(serde_json::json!({ "index": legacy8, "password": "new" })),
     )
     .await
@@ -2491,6 +2527,7 @@ async fn chat_verify_legacy_link_works_across_migration_states() {
     assert_eq!(json["verified"], true);
     let (status, body) = handle_workflow_chat_verify(
         axum::extract::State(state.clone()),
+        chat_verify_test_addr(),
         Json(serde_json::json!({ "index": legacy8, "password": "old" })),
     )
     .await
@@ -2501,6 +2538,7 @@ async fn chat_verify_legacy_link_works_across_migration_states() {
     // canonical 形态同样可验。
     let Json(json) = handle_workflow_chat_verify(
         axum::extract::State(state),
+        chat_verify_test_addr(),
         Json(serde_json::json!({ "index": canonical, "password": "new" })),
     )
     .await
