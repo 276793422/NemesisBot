@@ -2391,6 +2391,48 @@ async fn test_b3_stream_think_stripper_emits_closed_block_fragment() {
     assert_eq!(fin.reasoning_content.as_deref(), Some("secret plan"));
 }
 
+#[tokio::test]
+async fn test_b3_stream_think_stripper_multi_block_single_chunk_joined() {
+    // 单 chunk 双闭合块（代理/网关聚合形态）：终态 reasoning 带 \n\n
+    // 分隔——状态机逐段归一，调用方 per-take join 补不进来
+    //（BUG-20261205-065）。
+    let server = MockServer::start().await;
+    let sse_body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"<think>aa</think><think>bb</think>visible\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_string(sse_body),
+        )
+        .mount(&server)
+        .await;
+
+    let provider = b_wire_provider(server.uri());
+    let rx = provider.chat_stream(&b_one_message(), &[], "gpt-4", &ChatOptions::default());
+    let chunks = b_collect_stream(rx).await;
+
+    // 净正文照常流动（两块全剥净）。
+    let content: String = chunks
+        .iter()
+        .filter_map(|c| c.as_ref().ok())
+        .map(|c| c.delta.as_str())
+        .collect();
+    assert_eq!(content, "visible");
+
+    // 终态全文：双块 \n\n 拼接（非流式同内容产出一致）。
+    let fin = chunks
+        .iter()
+        .filter_map(|c| c.as_ref().ok())
+        .find(|c| c.finish_reason.is_some())
+        .expect("must have final chunk");
+    assert_eq!(fin.reasoning_content.as_deref(), Some("aa\n\nbb"));
+}
+
 // ---- per-request extra_body 合并（effort probe 消费面，2026-11-09 二期）----
 
 #[test]

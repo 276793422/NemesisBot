@@ -124,10 +124,12 @@ pub struct ThinkStripper {
     state: StripState,
     /// 未决字节：待判定的疑似标签前缀（Plain）或未下发思考尾（InThink）。
     buf: String,
-    /// 已剥出的思考原文（未修剪；`take`/`finish` 时统一 trim）。
+    /// 已剥出的思考原文（逐段 trim 后以 `\n\n` 拼接；闭合/终态时归一）。
     thinking: String,
     /// 是否已闭合过至少一个块（`take_thinking` 的交出门闩）。
     block_closed: bool,
+    /// 当前未闭合块在 `thinking` 中的起始字节（仅 InThink 有意义）。
+    block_start: usize,
 }
 
 impl ThinkStripper {
@@ -137,6 +139,7 @@ impl ThinkStripper {
             buf: String::new(),
             thinking: String::new(),
             block_closed: false,
+            block_start: 0,
         }
     }
 
@@ -154,6 +157,7 @@ impl ThinkStripper {
                         out.push_str(&self.buf[..i]);
                         self.buf.drain(..i + OPEN_TAG.len());
                         self.state = StripState::InThink;
+                        self.block_start = self.thinking.len();
                     } else {
                         let keep = pending_tag_len(&self.buf, OPEN_TAG);
                         let emit = self.buf.len() - keep;
@@ -166,6 +170,7 @@ impl ThinkStripper {
                     if let Some(i) = self.buf.find(CLOSE_TAG) {
                         self.thinking.push_str(&self.buf[..i]);
                         self.buf.drain(..i + CLOSE_TAG.len());
+                        self.normalize_current_block();
                         self.state = StripState::Plain;
                         self.block_closed = true;
                     } else {
@@ -185,7 +190,8 @@ impl ThinkStripper {
     ///
     /// 门闩语义：至少一个块闭合后才交出——流中途每 chunk 都调时，未闭合
     /// 块的半截思考不会被提前取走劈段（调用方模式 = 每 chunk `feed` 后
-    /// `take_thinking`，终态再 `finish` 兜底）。
+    /// `take_thinking`，终态再 `finish` 兜底）。同一 take 窗口内闭合的
+    /// 多个块由状态机以 `\n\n` 拼接（与 [`strip_inline_thinking`] 同契约）。
     pub fn take_thinking(&mut self) -> Option<String> {
         if !self.block_closed {
             return None;
@@ -201,6 +207,7 @@ impl ThinkStripper {
     /// 流中途调用会把真标签前缀提前当正文放走。返回值是要补发的正文增量。
     pub fn finish(&mut self, reasoning: &mut String) -> String {
         let flushed = self.flush();
+        self.normalize_current_block();
         if let Some(th) = self.drain_thinking() {
             if !reasoning.is_empty() {
                 reasoning.push_str("\n\n");
@@ -220,6 +227,26 @@ impl ThinkStripper {
                 String::new()
             }
         }
+    }
+
+    /// 当前块段落归一：trim + 与前文 `\n\n` 接续、空段跳过（对齐
+    /// [`strip_inline_thinking`] 的逐段语义）。闭合转换与 finish 各调
+    /// 一次——单 take 窗口多块闭合 / 批量不取的批量消费形态下，调用方
+    /// 的 per-take join 补不进来，分隔必须状态机自己补。BUG-20261205-065。
+    fn normalize_current_block(&mut self) {
+        if self.state != StripState::InThink {
+            return;
+        }
+        let start = self.block_start.min(self.thinking.len());
+        let seg = self.thinking[start..].trim().to_string();
+        self.thinking.truncate(start);
+        if !seg.is_empty() {
+            if !self.thinking.is_empty() {
+                self.thinking.push_str("\n\n");
+            }
+            self.thinking.push_str(&seg);
+        }
+        self.block_start = self.thinking.len();
     }
 
     /// 取走并清空累积思考（trim 后空段 = `None`）。内部无门闩版。

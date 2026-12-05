@@ -197,6 +197,51 @@ fn streamer_multiple_blocks_cross_chunk() {
 }
 
 #[test]
+fn streamer_multi_block_in_one_take_joined_with_blank_line() {
+    // 两个完整块落在同一 chunk（代理/网关聚合形态）：take 一次交出，
+    // 分隔由状态机补——与 strip_inline_thinking 同契约（BUG-20261205-065）。
+    let mut s = ThinkStripper::new();
+    let out = s.feed("<think>aa</think><think>bb</think>x");
+    assert_eq!(out, "x");
+    assert_eq!(s.take_thinking(), Some("aa\n\nbb".to_string()));
+    assert_eq!(s.finish(&mut String::new()), "");
+}
+
+#[test]
+fn streamer_block_edge_whitespace_normalized_per_segment() {
+    // 单窗口双闭合 + 块内边缘空白：逐段 trim（非全串 trim）——与
+    // strip_inline_thinking 字节一致（BUG-20261205-065）。
+    let mut s = ThinkStripper::new();
+    let _ = s.feed("<think>aa\n</think><think>\nbb</think>");
+    assert_eq!(s.take_thinking(), Some("aa\n\nbb".to_string()));
+}
+
+#[test]
+fn streamer_whitespace_only_block_skipped_no_separator() {
+    // 纯空白块按空壳跳过：不留 \n\n（对齐非流式 skip-empty-seg）。
+    let mut s = ThinkStripper::new();
+    let _ = s.feed("<think>   </think><think>real</think>");
+    assert_eq!(s.take_thinking(), Some("real".to_string()));
+}
+
+#[test]
+fn streamer_unclosed_block_after_taken_block_joined() {
+    // 已取走的闭合块 + 未闭合残留：finish 归一并 \n\n 接续（对齐
+    // 非流式 unclosed 语义）。
+    let mut s = ThinkStripper::new();
+    let mut reasoning = String::new();
+    let _ = s.feed("<think>aa</think>");
+    if let Some(th) = s.take_thinking() {
+        reasoning.push_str(&th);
+    }
+    let _ = s.feed("<think>tail");
+    assert_eq!(s.take_thinking(), None);
+    let flushed = s.finish(&mut reasoning);
+    assert_eq!(flushed, "");
+    assert_eq!(reasoning, "aa\n\ntail");
+}
+
+#[test]
 fn streamer_empty_feed_noop() {
     let mut s = ThinkStripper::new();
     assert_eq!(s.feed(""), "");
