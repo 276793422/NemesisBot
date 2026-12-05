@@ -34,11 +34,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
+use crate::smtp_server::{LineRead, TLS_HANDSHAKE_TIMEOUT, WRITE_TIMEOUT, read_line_bounded};
 use crate::store::MailStore;
 
 /// POP3 段配置（resolved 形态；`password_ref` 由宿主解析后以 `password`
@@ -144,14 +145,24 @@ pub async fn run(
                 let acceptor = acceptor.clone();
                 tokio::spawn(async move {
                     match acceptor {
-                        Some(a) => match a.accept(stream).await {
-                            Ok(s) => handle_session(s, ctx, settings).await,
-                            Err(e) => crate::log(
-                                crate::MAIL_LOG_INFO,
-                                "pop3",
-                                &format!("TLS 握手失败（{peer}）：{e}"),
-                            ),
-                        },
+                        Some(a) => {
+                            // BUG-20261205-030：握手固定 30s 帽（idle 只管读
+                            // 等待，管不到协议协商——悬挂握手会话收口）。
+                            match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, a.accept(stream)).await
+                            {
+                                Ok(Ok(s)) => handle_session(s, ctx, settings).await,
+                                Ok(Err(e)) => crate::log(
+                                    crate::MAIL_LOG_INFO,
+                                    "pop3",
+                                    &format!("TLS 握手失败（{peer}）：{e}"),
+                                ),
+                                Err(_) => crate::log(
+                                    crate::MAIL_LOG_INFO,
+                                    "pop3",
+                                    &format!("POP3S 握手超时（{peer}）"),
+                                ),
+                            }
+                        }
                         None => handle_session(stream, ctx, settings).await,
                     }
                 });
@@ -167,7 +178,9 @@ where
     let idle = crate::idle_or_max(settings.idle_timeout_secs);
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(reader);
-    let _ = writer.write_all(b"+OK mailbot POP3 ready\r\n").await;
+    if !write_line(&mut writer, "+OK mailbot POP3 ready\r\n", idle).await {
+        return;
+    }
 
     // USER 解析结果：None = 未发 USER（免认证并集形态）；Some(addr) = 本库。
     let mut mailbox: Option<String> = None;
@@ -175,12 +188,17 @@ where
     // 不允许静默回落并集视图（显式点名 ≠ 未点名，语义必须分开）。
     let mut user_rejected = false;
     let mut authed = settings.password.is_empty(); // 开放形态直接视为已认证
-    let mut snap: Vec<SnapMsg> = Vec::new();
+    // BUG-20261205-034：None = 未定格（is_empty() 哨兵把空库快照当未构建
+    // ——每命令重建 + 会话中途新信可见，TRANSACTION 快照定格语义破）。
+    let mut snap: Option<Vec<SnapMsg>> = None;
 
     loop {
         let Some(line) = read_line(&mut reader, idle).await else {
             return;
         };
+        // BUG-20261205-033：密码含首尾空白合法——PASS 参数取 CRLF 剥离后的
+        // 原始形态（通用 arg.trim 会把「  secret 」型密码判死）。
+        let raw_line = line.trim_end_matches(['\r', '\n']).to_string();
         let trimmed = line.trim_end();
         let (cmd, arg) = match trimmed.split_once(' ') {
             Some((c, a)) => (c.to_uppercase(), a.trim().to_string()),
@@ -191,22 +209,44 @@ where
             "USER" => {
                 // USER 任何形态都改变库视图语义——旧快照必须作废重建
                 // （不清则换库后 STAT 复用上一视图：并集误报单库计数）。
-                snap.clear();
+                snap = None;
                 if arg.is_empty() {
                     // 空 USER = 并集形态入口。
                     mailbox = None;
                     user_rejected = false;
                     "+OK union mailbox mode\r\n".to_string()
                 } else {
-                    let registered = ctx.store.list_addresses().unwrap_or_default();
-                    if registered.iter().any(|a| a.address == arg) {
-                        mailbox = Some(arg);
-                        user_rejected = false;
-                        "+OK\r\n".to_string()
-                    } else {
-                        mailbox = None;
-                        user_rejected = true;
-                        "-ERR unknown user\r\n".to_string()
+                    match ctx.store.list_addresses() {
+                        Err(e) => {
+                            // BUG-20261205-032：注册表读取失败 = 本地临时错误
+                            //（旧的 unwrap_or_default() 把故障伪装成「无注册
+                            // 用户」永久拒绝）。
+                            crate::log(
+                                crate::MAIL_LOG_ERROR,
+                                "pop3",
+                                &format!("USER 注册表读取失败：{e}"),
+                            );
+                            "-ERR local error, try later\r\n".to_string()
+                        }
+                        Ok(registered) => {
+                            // BUG-20261205-028：地址匹配大小写不敏感，命中取
+                            // 注册表规范形（投递/快照目录一律用注册原形）。
+                            match registered
+                                .iter()
+                                .find(|a| a.address.eq_ignore_ascii_case(&arg))
+                            {
+                                Some(entry) => {
+                                    mailbox = Some(entry.address.clone());
+                                    user_rejected = false;
+                                    "+OK\r\n".to_string()
+                                }
+                                None => {
+                                    mailbox = None;
+                                    user_rejected = true;
+                                    "-ERR unknown user\r\n".to_string()
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -214,40 +254,80 @@ where
                 if authed {
                     // 开放形态重复 PASS / 无 USER 直接 PASS：宽容 +OK。
                     "+OK\r\n".to_string()
-                } else if constant_time_eq(&arg, &settings.password) {
-                    authed = true;
-                    "+OK authenticated\r\n".to_string()
                 } else {
-                    "-ERR authentication failed\r\n".to_string()
+                    // BUG-20261205-033：raw 形态与 trim 形态任一命中（双恒时
+                    // 比对——宽容宽松客户端多打空格，不宽容把空白密码判死）。
+                    let raw_arg = pop3_pass_raw_arg(&raw_line, &arg);
+                    if constant_time_eq(&raw_arg, &settings.password)
+                        || constant_time_eq(&arg, &settings.password)
+                    {
+                        authed = true;
+                        "+OK authenticated\r\n".to_string()
+                    } else {
+                        "-ERR authentication failed\r\n".to_string()
+                    }
                 }
             }
+            "QUIT" => {
+                // BUG-20261205-026：RFC 1939 §4——QUIT 在 AUTHORIZATION 态
+                // 同样合法（+OK 后关连接）；留在 authed/user_rejected 闸后
+                // 会让未认证会话挂到 idle 超时（600s）才释放。DELE 标记只在
+                // 已认证事务态存在（未认证时 snap 必为 None，无删可落）。
+                if let Some(s) = snap.as_ref() {
+                    apply_deletes(&ctx, s);
+                }
+                let _ = write_line(&mut writer, "+OK mailbot signing off\r\n", idle).await;
+                return;
+            }
             "APOP" => "-ERR APOP not supported\r\n".to_string(),
-            "STAT" | "LIST" | "UIDL" | "RETR" | "TOP" | "DELE" | "RSET" | "NOOP" | "QUIT" => {
+            "STAT" | "LIST" | "UIDL" | "RETR" | "TOP" | "DELE" | "RSET" | "NOOP" => {
                 if !authed {
                     "-ERR not authenticated\r\n".to_string()
                 } else if user_rejected {
                     "-ERR unknown user\r\n".to_string()
-                } else if cmd == "QUIT" {
-                    apply_deletes(&ctx, &snap);
-                    let _ = writer.write_all(b"+OK mailbot signing off\r\n").await;
-                    return;
                 } else {
-                    if snap.is_empty() {
-                        snap = build_snapshot(&ctx.store, mailbox.as_deref());
+                    if snap.is_none() {
+                        snap = Some(build_snapshot(&ctx.store, mailbox.as_deref()));
                     }
-                    transaction(&mut snap, &cmd, &arg).await
+                    transaction(snap.as_mut().unwrap(), &cmd, &arg, &ctx.store).await
                 }
             }
             _ => "-ERR unrecognized command\r\n".to_string(),
         };
-        if writer.write_all(resp.as_bytes()).await.is_err() {
+        if !write_line(&mut writer, &resp, idle).await {
             return;
         }
     }
 }
 
+/// 带超时写（BUG-20261205-030：对端不读时 write_all 随发送缓冲填满悬挂
+/// ——idle 窗与 30s 取小；false = 写死，会话收口）。
+async fn write_line<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    line: &str,
+    idle: Option<Duration>,
+) -> bool {
+    let budget = idle.map_or(WRITE_TIMEOUT, |d| d.min(WRITE_TIMEOUT));
+    tokio::time::timeout(budget, writer.write_all(line.as_bytes()))
+        .await
+        .map(|r| r.is_ok())
+        .unwrap_or(false)
+}
+
+/// PASS 原始参数提取（BUG-20261205-033：`PASS ` 前缀大小写不敏感剥离后的
+/// 剩余部分；前缀不匹配的边角回落 trim 形 arg。字节比较成功 ⇒ 前 5 字节
+/// 恰为 ASCII "PASS " ⇒ `raw_line[5..]` 必在字符边界）。
+fn pop3_pass_raw_arg(raw_line: &str, trimmed_arg: &str) -> String {
+    let b = raw_line.as_bytes();
+    if b.len() >= 5 && b[..4].eq_ignore_ascii_case(b"PASS") && b[4] == b' ' {
+        raw_line[5..].to_string()
+    } else {
+        trimmed_arg.to_string()
+    }
+}
+
 /// TRANSACTION 态命令应答（STAT/LIST/UIDL/RETR/TOP/DELE/RSET/NOOP）。
-async fn transaction(snap: &mut [SnapMsg], cmd: &str, arg: &str) -> String {
+async fn transaction(snap: &mut [SnapMsg], cmd: &str, arg: &str, store: &MailStore) -> String {
     match cmd {
         "STAT" => {
             let (n, bytes) = snap
@@ -298,8 +378,14 @@ async fn transaction(snap: &mut [SnapMsg], cmd: &str, arg: &str) -> String {
             let Some(m) = msg_by_num(&msgs, arg) else {
                 return "-ERR no such message".to_string();
             };
-            let Ok(eml) = std::fs::read_to_string(&m.path) else {
-                return "-ERR message unreadable".to_string();
+            // BUG-20261205-036：快照路径可能因会话中途 dashboard mark_read
+            //（new→cur 平移）失效——读失败回源按 id 重定位再读一次。
+            let eml = match std::fs::read_to_string(&m.path) {
+                Ok(e) => e,
+                Err(_) => match store.read_raw(&m.id) {
+                    Ok(e) => e,
+                    Err(_) => return "-ERR message unreadable".to_string(),
+                },
             };
             let mut out = format!("+OK {} octets\r\n", eml.len());
             out.push_str(&dot_stuff(&eml));
@@ -318,8 +404,12 @@ async fn transaction(snap: &mut [SnapMsg], cmd: &str, arg: &str) -> String {
             let Some(m) = msg_by_num(&msgs, num) else {
                 return "-ERR no such message".to_string();
             };
-            let Ok(eml) = std::fs::read_to_string(&m.path) else {
-                return "-ERR message unreadable".to_string();
+            let eml = match std::fs::read_to_string(&m.path) {
+                Ok(e) => e,
+                Err(_) => match store.read_raw(&m.id) {
+                    Ok(e) => e,
+                    Err(_) => return "-ERR message unreadable".to_string(),
+                },
             };
             let (headers, body) = split_headers_body(&eml);
             let head_lines: Vec<&str> = body.lines().take(k).collect();
@@ -473,6 +563,8 @@ fn split_headers_body(eml: &str) -> (String, String) {
     }
 }
 
+/// 读一行（BUG-20261205-024：与 SMTP 同源的有界原语——2048 限长先限长后
+/// 缓冲；None = 流结束/IO 错误/超限/非 UTF-8）。
 async fn read_line<S>(
     reader: &mut BufReader<tokio::io::ReadHalf<S>>,
     idle: Option<Duration>,
@@ -480,26 +572,8 @@ async fn read_line<S>(
 where
     S: tokio::io::AsyncRead + Unpin,
 {
-    let mut line = String::new();
-    let res = if let Some(t) = idle {
-        tokio::time::timeout(t, reader.read_line(&mut line))
-            .await
-            .unwrap_or(Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "idle timeout",
-            )))
-    } else {
-        reader.read_line(&mut line).await
-    };
-    match res {
-        Ok(0) => return None,
-        Ok(_) if line.len() > 2048 => return None,
-        Ok(_) => {}
-        Err(_) => return None,
+    match read_line_bounded(reader, 2048, idle).await {
+        LineRead::Line(s) => Some(s),
+        _ => None,
     }
-    let mut s = line;
-    while s.ends_with('\n') || s.ends_with('\r') {
-        s.pop();
-    }
-    Some(s)
 }
