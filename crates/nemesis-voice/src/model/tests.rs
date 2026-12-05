@@ -1730,6 +1730,19 @@ fn part_disposition_three_states() {
     assert_eq!(part_disposition(9, None), PartDisposition::Resume);
 }
 
+/// BUG-20261205-070：Content-Length: 0（服务器谎报空长度）归一为 None——
+/// 与 bootstrap::known_total_size 同族纪律。不归一则 Some(0) 把续传 part
+/// 误判 TooLarge 删掉（existing > 0 恒成立）、stream_to_file 进度除零出
+/// "inf%"。get_remote_size 全部消费点（part_disposition / stream_to_file）
+/// 都以本函数输出为唯一 total 来源，归一在此单点收口。
+#[test]
+fn content_length_to_total_normalizes_zero_as_unknown() {
+    assert_eq!(content_length_to_total(Some("0")), None);
+    assert_eq!(content_length_to_total(Some("12345")), Some(12345));
+    assert_eq!(content_length_to_total(Some("junk")), None);
+    assert_eq!(content_length_to_total(None), None);
+}
+
 /// 回归锁（BUG-20261117-080）：part 比远端大 = 远端文件已换版本（re-release
 /// 变小），旧 part 内容不可信——必须删 part 全量重下，不许旧内容冒充新文件。
 /// 旧实现 `existing_size >= t` 直接 rename：本测试在旧行为下拿到旧 9 字节
