@@ -570,11 +570,12 @@ fn test_cmd_enable_preserves_existing_forge_config() {
 #[test]
 fn test_cmd_disable_sets_false() {
     let tmp = tempfile::TempDir::new().unwrap();
+    let forge_dir = tmp.path().join("workspace").join("forge");
     let cfg_path = tmp.path().join("config.json");
     let cfg = serde_json::json!({"forge": {"enabled": true, "some_field": "kept"}});
     std::fs::write(&cfg_path, serde_json::to_string(&cfg).unwrap()).unwrap();
 
-    cmd_disable(&cfg_path).unwrap();
+    cmd_disable(&cfg_path, &forge_dir).unwrap();
 
     let loaded: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
@@ -591,6 +592,91 @@ fn test_cmd_disable_sets_false() {
             .and_then(|f| f.get("some_field"))
             .and_then(|v| v.as_str()),
         Some("kept")
+    );
+}
+
+// BUG-20261205-021：enable/disable 必须同步 config.forge.json 的 `enabled`
+// 键（WSAPI forge.config_save 同契约）——此前 CLI 只写 config.json，enable
+// 新建的 side-file 还是 default 的 enabled=false，forge.config_get / 最小
+// 装配路径读到假关态。
+
+#[test]
+fn test_cmd_enable_syncs_side_file_enabled_true() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().join(".nemesisbot");
+    let cfg_path = home.join("config.json");
+    let forge_dir = home.join("workspace").join("forge");
+    std::fs::create_dir_all(&home).unwrap();
+    let cfg = serde_json::json!({});
+    std::fs::write(&cfg_path, serde_json::to_string(&cfg).unwrap()).unwrap();
+
+    // side-file 缺席 → enable 建档且 enabled=true（修复前 = default false）。
+    cmd_enable(&cfg_path, &forge_dir).unwrap();
+
+    let side = nemesis_forge::config::load_forge_config(&runtime_forge_config_path(&forge_dir));
+    assert!(
+        side.enabled,
+        "enable 新建的 side-file 必须是 enabled=true（修复前 default false）"
+    );
+}
+
+#[test]
+fn test_cmd_enable_preserves_side_file_fields_sets_true() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().join(".nemesisbot");
+    let cfg_path = home.join("config.json");
+    let forge_dir = home.join("workspace").join("forge");
+    std::fs::create_dir_all(&home).unwrap();
+    let cfg = serde_json::json!({});
+    std::fs::write(&cfg_path, serde_json::to_string(&cfg).unwrap()).unwrap();
+
+    // side-file 已在（enabled=false + 自定义 learning 键）→ enable 只翻转
+    // enabled，其余字段保留。
+    let mut existing = nemesis_forge::config::ForgeConfig::default();
+    existing.enabled = false;
+    existing.learning.enabled = true;
+    let side_path = runtime_forge_config_path(&forge_dir);
+    nemesis_forge::config::save_forge_config(&side_path, &existing).unwrap();
+
+    cmd_enable(&cfg_path, &forge_dir).unwrap();
+
+    let side = nemesis_forge::config::load_forge_config(&side_path);
+    assert!(side.enabled, "enable 翻转 side-file enabled");
+    assert!(
+        side.learning.enabled,
+        "side-file 其余字段（learning.enabled）保留不被重置"
+    );
+}
+
+#[test]
+fn test_cmd_disable_syncs_side_file_enabled_false() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().join(".nemesisbot");
+    let cfg_path = home.join("config.json");
+    let forge_dir = home.join("workspace").join("forge");
+    std::fs::create_dir_all(&home).unwrap();
+    let cfg = serde_json::json!({"forge": {"enabled": true}});
+    std::fs::write(&cfg_path, serde_json::to_string(&cfg).unwrap()).unwrap();
+
+    // side-file 已在且 enabled=true → disable 同步翻转 false。
+    let mut existing = nemesis_forge::config::ForgeConfig::default();
+    existing.enabled = true;
+    let side_path = runtime_forge_config_path(&forge_dir);
+    nemesis_forge::config::save_forge_config(&side_path, &existing).unwrap();
+
+    cmd_disable(&cfg_path, &forge_dir).unwrap();
+
+    let side = nemesis_forge::config::load_forge_config(&side_path);
+    assert!(!side.enabled, "disable 同步翻转 side-file enabled=false");
+    // config.json 总闸同样翻转
+    let loaded: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        loaded
+            .get("forge")
+            .and_then(|f| f.get("enabled"))
+            .and_then(|v| v.as_bool()),
+        Some(false)
     );
 }
 
@@ -771,8 +857,10 @@ fn test_cmd_enable_no_existing_config_file() {
 fn test_cmd_disable_no_config_file() {
     let tmp = tempfile::TempDir::new().unwrap();
     let cfg_path = tmp.path().join("config.json");
-    // Don't create config file - should be a no-op
-    cmd_disable(&cfg_path).unwrap();
+    let forge_dir = tmp.path().join("workspace").join("forge");
+    // Don't create config file - config.json 臂是 no-op；side-file 同步照走
+    // （BUG-20261205-021：建 default+false 档）。
+    cmd_disable(&cfg_path, &forge_dir).unwrap();
 }
 
 #[test]
@@ -1906,7 +1994,7 @@ mod wave_b {
 // ===========================================================================
 // r10（覆盖率 A 类 miss 补充）：fresh enable 的产物做「内容级」断言 +
 // enable→disable 往返。既有批次只断言文件存在性；这里钉：
-// - 全新安装写入的 forge.json == 完整默认配置（313-316）；
+// - 全新安装写入的 forge.json == 完整默认配置 + enabled=true（313-316）；
 // - registry.json 恰为空数组文本 "[]"（319-322）；
 // - disable 在 config.json 上只翻 forge.enabled、其余键原样（331-352
 //   含 347-348 写回臂）。
@@ -1924,15 +2012,18 @@ fn r10_fresh_enable_writes_default_config_empty_registry_then_disable_roundtrip(
 
     cmd_enable(&cfg_path, &forge_dir).unwrap();
 
-    // runtime config 内容必须等于完整 typed 默认配置（CFG-04）。
+    // runtime config 内容必须等于完整 typed 默认配置 + enabled=true
+    // （CFG-04；BUG-20261205-021：修复前落 default enabled=false 违背 enable
+    // 意图——side-file 是 is_enabled 无 master_switch_path 时的回落真相源）。
     let forged: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(runtime_forge_config_path(&forge_dir)).unwrap(),
     )
     .unwrap();
+    let mut expected = serde_json::to_value(nemesis_forge::config::ForgeConfig::default()).unwrap();
+    expected["enabled"] = serde_json::Value::Bool(true);
     assert_eq!(
-        forged,
-        serde_json::to_value(nemesis_forge::config::ForgeConfig::default()).unwrap(),
-        "全新 enable 必须落一份完整默认 config.forge.json"
+        forged, expected,
+        "全新 enable 必须落一份完整默认 config.forge.json（enabled=true）"
     );
     // registry.json 恰为空数组文本（不是缺失、不是对象）。
     let reg = std::fs::read_to_string(forge_dir.join("registry.json")).unwrap();
@@ -1951,8 +2042,9 @@ fn r10_fresh_enable_writes_default_config_empty_registry_then_disable_roundtrip(
         "再次 enable 不得覆盖已有 config.forge.json"
     );
 
-    // disable 写回：enabled=false，config.json 其它键原样保留。
-    cmd_disable(&cfg_path).unwrap();
+    // disable 写回：enabled=false（config.json + side-file 双写），config.json
+    // 其它键原样保留。
+    cmd_disable(&cfg_path, &forge_dir).unwrap();
     let cfg: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
     assert_eq!(cfg["forge"]["enabled"], false);
@@ -1983,7 +2075,7 @@ fn enable_disable_config_write_is_atomic_and_lossless() {
     let forge_dir = home.join("workspace").join("forge");
 
     cmd_enable(&cfg_path, &forge_dir).unwrap();
-    cmd_disable(&cfg_path).unwrap();
+    cmd_disable(&cfg_path, &forge_dir).unwrap();
 
     let no_tmp_residue = |dir: &std::path::Path| {
         let residue: Vec<_> = std::fs::read_dir(dir)
