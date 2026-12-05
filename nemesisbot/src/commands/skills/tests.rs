@@ -308,6 +308,94 @@ fn test_cmd_validate_with_skill_md() {
 }
 
 // -------------------------------------------------------------------------
+// BUG-20261205-056 / BUG-20261205-057 回归锁
+// -------------------------------------------------------------------------
+
+// BUG-20261205-057：steps 双形态判定——`steps:` YAML 键与 `## ` 小节标题
+// 都算有步骤（权威模板 workspace/skills/ 全为小节形态，旧单键检查对生态
+// 恒 false）。
+#[test]
+fn test_skill_has_steps_dual_shape() {
+    assert!(skill_has_steps("steps:\n- a"));
+    assert!(skill_has_steps("---\nname: x\n---\n\n## Steps\n\n1. do"));
+    assert!(skill_has_steps("## Workflow\n\n1. fetch"));
+    assert!(!skill_has_steps(
+        "---\nname: x\ndescription: y\n---\n\nplain body only"
+    ));
+    assert!(!skill_has_steps("# Title\n\nno sections"));
+}
+
+// BUG-20261205-056：LintWarning 渲染含全部诊断字段（此前 CLI 只报计数，
+// 内容不可见）。
+#[test]
+fn test_format_lint_warning_includes_fields() {
+    let w = nemesis_skills::lint::LintWarning {
+        category: nemesis_skills::lint::LintCategory::Recon,
+        message: "possible port scan".to_string(),
+        pattern: "nmap".to_string(),
+        pattern_id: "RECN-001".to_string(),
+        line: Some(3),
+        matched_text: "nmap -sS target".to_string(),
+        severity: nemesis_skills::lint::LintSeverity::Medium,
+        file: Some("scripts/scan.sh".to_string()),
+    };
+    let s = format_lint_warning(&w);
+    assert!(s.contains("medium/recon"), "s: {s}");
+    assert!(s.contains("RECN-001"), "s: {s}");
+    assert!(s.contains("line 3"), "s: {s}");
+    assert!(s.contains("[file: scripts/scan.sh]"), "s: {s}");
+    assert!(s.contains("possible port scan"), "s: {s}");
+    assert!(s.contains("nmap -sS target"), "s: {s}");
+}
+
+// BUG-20261205-056：matched_text 超 100 字符截断（省略号收尾）。
+#[test]
+fn test_format_lint_warning_truncates_matched() {
+    let long = "x".repeat(300);
+    let w = nemesis_skills::lint::LintWarning {
+        category: nemesis_skills::lint::LintCategory::Destructive,
+        message: "m".to_string(),
+        pattern: "p".to_string(),
+        pattern_id: "DEST-001".to_string(),
+        line: None,
+        matched_text: long.clone(),
+        severity: nemesis_skills::lint::LintSeverity::Low,
+        file: None,
+    };
+    let s = format_lint_warning(&w);
+    assert!(!s.contains("line "), "s: {s}");
+    assert!(s.contains('…'), "s: {s}");
+    assert!(s.chars().count() < long.len(), "s: {s}");
+}
+
+// BUG-20261205-057：install-builtin 生成物 = 权威形态（frontmatter
+// name/description + `## Steps` 小节），生成即过自家 steps/description 判定；
+// loader 面同理（get_skill_metadata 能读出 description）。
+#[test]
+fn test_cmd_install_builtin_generates_canonical_shape() {
+    let tmp = TempDir::new().unwrap();
+    let skills_dir = tmp.path().join("skills");
+
+    cmd_install_builtin(&skills_dir, Some("calculator")).unwrap();
+
+    let content = std::fs::read_to_string(skills_dir.join("calculator").join("SKILL.md")).unwrap();
+    assert!(
+        content.starts_with("---\n"),
+        "frontmatter missing: {content}"
+    );
+    assert!(content.contains("name: calculator"), "s: {content}");
+    assert!(content.contains("description: Mathematical calculations"));
+    assert!(content.contains("## Steps"));
+    assert!(skill_has_steps(&content));
+
+    let meta =
+        nemesis_skills::loader::get_skill_metadata(&skills_dir.join("calculator").join("SKILL.md"))
+            .unwrap();
+    assert_eq!(meta.name, "calculator");
+    assert_eq!(meta.description, "Mathematical calculations");
+}
+
+// -------------------------------------------------------------------------
 // parse_github_url additional edge cases
 // -------------------------------------------------------------------------
 

@@ -1185,6 +1185,33 @@ fn cmd_source_remove(skills_cfg: &std::path::Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// BUG-20261205-057：steps 形态判定单一真相源（`steps:` YAML 键 ∥ `## `
+/// 小节标题——权威模板全为小节形态）。
+fn skill_has_steps(content: &str) -> bool {
+    content
+        .lines()
+        .any(|l| l.trim().starts_with("steps:") || l.trim().starts_with("## "))
+}
+
+/// BUG-20261205-056：LintWarning → 单行人读形态（matched_text 超 100 字符
+/// 截断）。
+fn format_lint_warning(w: &nemesis_skills::lint::LintWarning) -> String {
+    let line_part = w.line.map(|n| format!(" line {}", n)).unwrap_or_default();
+    let file_part = w
+        .file
+        .as_deref()
+        .map(|f| format!(" [file: {}]", f))
+        .unwrap_or_default();
+    let mut matched = w.matched_text.chars().take(100).collect::<String>();
+    if w.matched_text.chars().count() > 100 {
+        matched.push('…');
+    }
+    format!(
+        "[{}/{}] {}{}{}: {} (matched: \"{}\")",
+        w.severity, w.category, w.pattern_id, line_part, file_part, w.message, matched
+    )
+}
+
 fn cmd_validate(path: &str) -> Result<()> {
     println!("Validating skill: {}", path);
     let skill_path = std::path::Path::new(path);
@@ -1206,7 +1233,10 @@ fn cmd_validate(path: &str) -> Result<()> {
             let has_description = content
                 .lines()
                 .any(|l| l.trim().starts_with("description:"));
-            let has_steps = content.lines().any(|l| l.trim().starts_with("steps:"));
+            // BUG-20261205-057：steps 双形态（`steps:` YAML 键 ∥ `## ` 小节）——
+            // 权威模板（workspace/skills/）全用 `## <Section>` 小节形态，旧单键
+            // 检查对整个生态恒 false。
+            let has_steps = skill_has_steps(&content);
             println!("  Has name: {}", has_name);
             println!("  Has description: {}", has_description);
             println!("  Has steps: {}", has_steps);
@@ -1231,6 +1261,12 @@ fn cmd_validate(path: &str) -> Result<()> {
                     "  Security: warnings found ({} issues)",
                     check.lint_result.warnings.len()
                 );
+                // BUG-20261205-056：逐条打印警告内容（severity/category/
+                // pattern_id/line/file/message/matched_text），此前只报计数，
+                // 八字段诊断全弃——CLI 面看不到任何一条警告长什么样。
+                for w in &check.lint_result.warnings {
+                    println!("    - {}", format_lint_warning(w));
+                }
             } else {
                 println!("  Security: OK");
             }
@@ -1265,9 +1301,13 @@ fn cmd_install_builtin(skills_dir: &std::path::Path, name: Option<&str>) -> Resu
         }
         std::fs::create_dir_all(&target)?;
 
+        // BUG-20261205-057：生成物对齐权威形态（frontmatter name/description
+        // + `## Steps` 小节）——旧形态（`# ` 标题 + 纯文本描述）被自家
+        // validate 判 Has description/Has steps 双 false。
         let skill_md = format!(
-            "# {}\n\n{}\n\n## Steps\n\n1. Follow the workflow defined in this skill\n",
-            skill_name, desc
+            "---\nname: {name}\ndescription: {desc}\n---\n\n# {name}\n\n{desc}\n\n## Steps\n\n1. Follow the workflow defined in this skill\n",
+            name = skill_name,
+            desc = desc
         );
         std::fs::write(target.join("SKILL.md"), skill_md)?;
         println!("  {} installed", skill_name);
