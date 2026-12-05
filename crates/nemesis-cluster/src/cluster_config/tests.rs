@@ -477,19 +477,56 @@ fn test_append_peer_zero_rpc_port_preserves_explicit_port() {
 }
 
 #[test]
-fn test_append_peer_to_file_corrupt_fallback() {
-    // If peers.toml is corrupt (invalid TOML), append_peer_to_file should
-    // fall back to a fresh table rather than failing.
+fn test_append_peer_to_file_corrupt_preserves_file() {
+    // BUG-20261204-051：corrupt（TOML 语法错）时诚实报错且原文件字节不动
+    // ——旧实现回落空表写回，把 [node] 段与手编 peers 整体抹掉。
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("peers.toml");
-    std::fs::write(&path, "this is [not valid {{{{toml").unwrap();
+    let original = "[node]\n\
+                    id = \"local-node-001\"\n\n\
+                    this is [not valid {{{{toml\n";
+    std::fs::write(&path, original).unwrap();
 
-    // Should succeed by falling back to empty table
-    append_peer_to_file(&path, "Node-X", "10.0.0.5:11950", "worker", "general", 0).unwrap();
+    let result = append_peer_to_file(&path, "Node-X", "10.0.0.5:11950", "worker", "general", 0);
+    assert!(result.is_err(), "corrupt peers.toml must fail honestly");
 
     let content = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(content, original, "corrupt peers.toml must not be touched");
+}
+
+#[test]
+fn test_append_peer_to_file_with_bom_preserves_node_section() {
+    // BUG-20261204-051 同族：带 BOM 的 peers.toml（记事本保存形态）追加时
+    // [node] 段与既有 peers 必须保留（读取走 BOM 剥除门面）。
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("peers.toml");
+    let mut original = String::new();
+    original.push('\u{FEFF}');
+    original.push_str(
+        "[node]\n\
+         id = \"local-node-001\"\n\n\
+         [peers.Node-A]\n\
+         address = \"10.0.0.1:11950\"\n\
+         role = \"worker\"\n",
+    );
+    std::fs::write(&path, &original).unwrap();
+
+    append_peer_to_file(&path, "Node-B", "10.0.0.2:11951", "worker", "general", 0).unwrap();
+
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(content.contains("[node]"), "content was: {}", content);
     assert!(
-        content.contains("[peers.Node-X]"),
+        content.contains("local-node-001"),
+        "content was: {}",
+        content
+    );
+    assert!(
+        content.contains("[peers.Node-A]"),
+        "content was: {}",
+        content
+    );
+    assert!(
+        content.contains("[peers.Node-B]"),
         "content was: {}",
         content
     );

@@ -1244,11 +1244,13 @@ impl Cluster {
             if !path.exists() {
                 return Ok(toml::Value::Table(toml::value::Table::new()));
             }
-            let content =
-                std::fs::read_to_string(path).map_err(|e| format!("read peers.toml: {}", e))?;
+            // BUG-20261204-051：走 BOM 剥除门面 + parse 失败诚实 Err——
+            // 静默回落空表会让下方 persist 把用户整个 peers.toml 抹掉。
+            let content = nemesis_utils::fsutil::read_config_string(path)
+                .map_err(|e| format!("read peers.toml: {}", e))?;
             content
                 .parse::<toml::Value>()
-                .or_else(|_| Ok(toml::Value::Table(toml::value::Table::new())))
+                .map_err(|e| format!("parse peers.toml: {}", e))
         })() {
             Ok(v) => v,
             Err(e) => {

@@ -1873,6 +1873,28 @@ fn resolve_pair_rejects_workspace_overlap() {
         engine.resolve_pair(&code2.path().to_string_lossy()).is_ok(),
         "info_root ⊆ workspace 不应被拒"
     );
+    // BUG-20261204-052：info_root 反含工作区（祖先方向）→ 拒——full 族
+    // 清扫面会删到工作区无关 .md。info 取 ws 父目录（纯路径判定无 IO）。
+    let code3 = TempDir::new().unwrap();
+    let info_parent = ws.path().parent().unwrap().to_path_buf();
+    write_knowledge_config(ws.path(), &default_pair(code3.path(), &info_parent));
+    let err = engine
+        .resolve_pair(&code3.path().to_string_lossy())
+        .unwrap_err();
+    assert!(
+        err.contains("包含 bot 工作区"),
+        "拒绝应说明知识库目录包含工作区: {err}"
+    );
+    // 相等同罪（info_root == workspace = 清扫面就是工作区）。
+    let code4 = TempDir::new().unwrap();
+    write_knowledge_config(ws.path(), &default_pair(code4.path(), ws.path()));
+    let err = engine
+        .resolve_pair(&code4.path().to_string_lossy())
+        .unwrap_err();
+    assert!(
+        err.contains("包含 bot 工作区"),
+        "info_root == workspace 应同拒: {err}"
+    );
 }
 
 #[tokio::test]

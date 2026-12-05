@@ -1773,6 +1773,18 @@ impl TiangongEngine {
                 self.workspace.display()
             ));
         }
+        // BUG-20261204-052：info_root 反含工作区（祖先方向，含相等）→ 拒
+        // ——full 族伴生孤儿清扫/陈旧文档清扫/恢复清空面覆盖工作区，工作区
+        // 乃至更上层的无关 .md 会被当孤儿伴生批量删除。住工作区里面（⊆）
+        // 仍是合法形态，不在此查。
+        let info = PathBuf::from(&pair.info_root);
+        if path_components_prefix_of(&info, &self.workspace) {
+            return Err(format!(
+                "知识库目录包含 bot 工作区（{} ⊇ {}）：生成/恢复的清扫面会删到工作区无关文件，知识库目录必须在 bot 工作区之外（住工作区里面合法）",
+                pair.info_root,
+                self.workspace.display()
+            ));
+        }
         Ok((pair, cfg.tiangong.clone().unwrap_or_default()))
     }
 
