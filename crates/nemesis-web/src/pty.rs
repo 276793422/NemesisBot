@@ -346,17 +346,20 @@ async fn handle_pty_socket(
     // （认证失败的连接一个执行体都不产生）。10s 超时 + 3 次失败断开。
     let auth_token = state.auth_token.clone();
     let socket = match crate::ws_auth::authenticate_socket(socket, "Pty", |frame| {
-        // 引导态空 token 放行（drive-by 闸已在 upgrade 期把关）。
-        if auth_token.is_empty() {
-            return Ok(());
-        }
-        let supplied = frame.token.as_deref().unwrap_or_default();
-        if crate::api_handlers::verify_token(supplied, &auth_token) {
+        // token 校验是恒时比较（内存操作）——同步裁决包 ready future 即可
+        // （异步化签名 BUG-20261205-064：主 WS pwd 臂需 spawn_blocking）。
+        Box::pin(std::future::ready(if auth_token.is_empty() {
+            // 引导态空 token 放行（drive-by 闸已在 upgrade 期把关）。
             Ok(())
         } else {
-            tracing::warn!("[Pty] first-frame authentication failed");
-            Err(())
-        }
+            let supplied = frame.token.as_deref().unwrap_or_default();
+            if crate::api_handlers::verify_token(supplied, &auth_token) {
+                Ok(())
+            } else {
+                tracing::warn!("[Pty] first-frame authentication failed");
+                Err(())
+            }
+        }))
     })
     .await
     {

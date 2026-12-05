@@ -2592,6 +2592,105 @@ async fn wsapi_verify_chat_password_legacy_link() {
     assert_eq!(r["index"], canonical);
 }
 
+// BUG-20261205-064：WS 首帧 workflow-chat pwd 臂（verify_first_frame_auth）
+// ——per-IP 限流先于 argon2 + spawn_blocking（013 同族横向补漏）。
+
+fn ws_chat_auth_frame(index: &str, pwd: Option<&str>) -> crate::ws_auth::AuthFrame {
+    crate::ws_auth::AuthFrame {
+        token: None,
+        workflow_chat: Some(index.to_string()),
+        pwd: pwd.map(|p| p.to_string()),
+    }
+}
+
+fn ws_chat_auth_test_ip() -> std::net::IpAddr {
+    "127.0.0.1".parse().unwrap()
+}
+
+#[tokio::test]
+async fn ws_chat_pwd_auth_correct_password_accepted_wrong_rejected() {
+    let engine = build_test_engine();
+    reg_workflow(&engine, "wspwdwf", "delay");
+    let index = nemesis_workflow::engine::WorkflowEngine::chat_index("wspwdwf");
+    let state = state_with_engine(engine);
+    state
+        .chat_secret_store
+        .set_password(&index, "pw123")
+        .unwrap();
+    let ip = ws_chat_auth_test_ip();
+
+    // 错密码 → Err。
+    let r = crate::websocket_handler::verify_first_frame_auth(
+        &state,
+        &ws_chat_auth_frame(&index, Some("WRONG")),
+        ip,
+    )
+    .await;
+    assert!(r.is_err());
+
+    // 正确密码 → Ok 且 session 绑定 workflow。
+    let r = crate::websocket_handler::verify_first_frame_auth(
+        &state,
+        &ws_chat_auth_frame(&index, Some("pw123")),
+        ip,
+    )
+    .await;
+    assert!(
+        matches!(
+            r,
+            Ok(crate::session::AuthMethod::WorkflowChat { ref workflow }) if workflow == "wspwdwf"
+        ),
+        "correct pwd must yield WorkflowChat auth"
+    );
+}
+
+#[tokio::test]
+async fn ws_chat_pwd_auth_rate_limited_before_verify() {
+    // 限流先于 argon2：打满 60/min 窗口后，**正确密码**也被拒——
+    // 若闸在 verify 之后，正确密码会 Ok，本断言即红。
+    let engine = build_test_engine();
+    reg_workflow(&engine, "wsrlwf", "delay");
+    let index = nemesis_workflow::engine::WorkflowEngine::chat_index("wsrlwf");
+    let state = state_with_engine(engine);
+    state
+        .chat_secret_store
+        .set_password(&index, "pw123")
+        .unwrap();
+    let ip = ws_chat_auth_test_ip();
+    for _ in 0..60 {
+        state.webhook_rate_limiter.check(ip).await.unwrap();
+    }
+    let r = crate::websocket_handler::verify_first_frame_auth(
+        &state,
+        &ws_chat_auth_frame(&index, Some("pw123")),
+        ip,
+    )
+    .await;
+    assert!(r.is_err(), "rate limit gate must precede argon2 verify");
+}
+
+#[tokio::test]
+async fn ws_chat_pwd_auth_no_password_configured_accepts_any() {
+    // 未设密码 → 任意 pwd（含空/缺省）放行（既有语义保持，不烧 argon2）。
+    let engine = build_test_engine();
+    reg_workflow(&engine, "wsnopwd", "delay");
+    let index = nemesis_workflow::engine::WorkflowEngine::chat_index("wsnopwd");
+    let state = state_with_engine(engine);
+    let ip = ws_chat_auth_test_ip();
+    for pwd in [None, Some(""), Some("whatever")] {
+        let r = crate::websocket_handler::verify_first_frame_auth(
+            &state,
+            &ws_chat_auth_frame(&index, pwd),
+            ip,
+        )
+        .await;
+        assert!(
+            matches!(r, Ok(crate::session::AuthMethod::WorkflowChat { .. })),
+            "no-pwd index must accept any pwd ({pwd:?})"
+        );
+    }
+}
+
 // WSAPI 成功路径残差 ----------------------------------------------
 
 #[tokio::test]

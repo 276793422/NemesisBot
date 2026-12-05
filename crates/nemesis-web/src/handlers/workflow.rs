@@ -1510,9 +1510,12 @@ impl crate::ws_router::ModuleHandler for WorkflowHandler {
             }
 
             "verify_chat_password" => {
-                // Public: callable from the standalone page. Returns metadata
-                // (workflow_name + description) on success so the page can
-                // render without a separate resolve call.
+                // Dashboard-authed WSAPI 面（ws_router 对 workflow-chat 会话
+                // deny 全路由，独立页面的真实验证路径是 WS 首帧认证——旧注释
+                // "Public: callable from the standalone page" 失实）。返回
+                // metadata（workflow_name + description）供调用方渲染。
+                // BUG-20261205-064：argon2 spawn_blocking（013 同纪律；此前
+                // 同步直跑 tokio worker）。
                 let data = data.ok_or("missing data")?;
                 let index = data
                     .get("index")
@@ -1527,7 +1530,14 @@ impl crate::ws_router::ModuleHandler for WorkflowHandler {
                 // the HTTP chat/verify endpoint.
                 let index = canonical_chat_index(engine, index);
                 let store = ctx.state.chat_secret_store.clone();
-                if !store.verify_password(&index, password) {
+                let verify_index = index.clone();
+                let verify_password = password.to_string();
+                let password_ok = tokio::task::spawn_blocking(move || {
+                    store.verify_password(&verify_index, &verify_password)
+                })
+                .await
+                .map_err(|e| format!("chat verify task join failed: {}", e))?;
+                if !password_ok {
                     return Err("unauthorized".to_string());
                 }
                 let name = engine.workflow_by_chat_index(&index);
