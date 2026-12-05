@@ -1681,3 +1681,73 @@ fn r48_merge_rmw_uses_immediate_transaction() {
         .expect("merge after lock release");
     assert_eq!(merged["note"], "x");
 }
+
+// BUG-20261205-042：confirm 必须同步清 notify_outbox 重试债（事务臂行为
+// 锁）——义务走完终点，箱内残留会让已确认交付仍被重投一次。
+#[test]
+fn confirm_clears_notify_outbox_debt() {
+    let (_dir, path) = temp_db("confirm_outbox");
+    let db = TaskDb::open(&path).expect("open");
+    let payload = serde_json::json!({"k": "v"});
+    assert!(
+        db.record_delivery("ck", Some("rt"), "ck", &payload, true)
+            .expect("record")
+    );
+    db.notify_enqueue_failure("ck", "m", "boom")
+        .expect("enqueue");
+    {
+        let conn = rusqlite_conn(&path);
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM notify_outbox WHERE delivery_key = 'ck'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "enqueue 后箱内必须有重试债");
+    }
+    assert!(db.confirm_delivery("ck").expect("confirm"));
+    {
+        let conn = rusqlite_conn(&path);
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM notify_outbox WHERE delivery_key = 'ck'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0, "confirm 必须同步清箱（重试债不得残留）");
+    }
+    let rec = db.delivery_by_key("ck").expect("read").expect("present");
+    assert_eq!(rec.notify_state, "confirmed");
+}
+
+// BUG-20261205-044：行级 payload 损坏降级 Null 且读取不炸（warn 可观测性
+// 由 decode_payload_warned 实现，黑盒锁降级行为）。
+#[test]
+fn corrupted_payload_row_degrades_to_null_not_err() {
+    let (_dir, path) = temp_db("corrupt_payload");
+    let db = TaskDb::open(&path).expect("open");
+    let payload = serde_json::json!({"ok": true});
+    assert!(
+        db.record_delivery("cp", Some("rt"), "cp", &payload, false)
+            .expect("record")
+    );
+    {
+        let conn = rusqlite_conn(&path);
+        conn.execute(
+            "UPDATE deliveries SET payload = '{broken' WHERE idempotency_key = 'cp'",
+            [],
+        )
+        .unwrap();
+    }
+    let rec = db
+        .delivery_by_key("cp")
+        .expect("损坏 payload 不得让读取 Err")
+        .expect("present");
+    assert_eq!(
+        rec.payload,
+        serde_json::Value::Null,
+        "损坏 payload 降级 Null"
+    );
+}

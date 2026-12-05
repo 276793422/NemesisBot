@@ -58,7 +58,7 @@ fn row_to_delivery(r: &rusqlite::Row<'_>) -> rusqlite::Result<DeliveryRecord> {
         kind: r.get(2)?,
         idempotency_key: r.get(3)?,
         status: r.get(4)?,
-        payload: serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null),
+        payload: crate::db::decode_payload_warned("delivery payload", &payload_str),
         created_at: r.get(6)?,
         delivered_at: r.get(7)?,
         confirmed_at: r.get(8)?,
@@ -219,7 +219,14 @@ impl TaskDb {
     #[cfg(feature = "sqlite")]
     pub fn confirm_delivery(&self, idempotency_key: &str) -> Result<bool, String> {
         self.with_conn(|conn| {
-            let n = conn
+            // BUG-20261205-042：UPDATE + 清箱 DELETE 包同一 IMMEDIATE 事务
+            // ——两语句 autocommit 分提时中途失败会返回 Err 但 UPDATE 已
+            // 生效（账面 confirmed、箱内残留重试债），调用方按失败重试撞
+            // n=0 后清箱分支永不执行，误导性失败语义。
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| format!("tasks.db confirm delivery begin failed: {e}"))?;
+            let n = tx
                 .execute(
                     "UPDATE deliveries SET status = 'confirmed', confirmed_at = ?2, \
                      notify_state = 'confirmed', notify_next_retry_at = NULL \
@@ -231,12 +238,14 @@ impl TaskDb {
             // notify_outbox.next_retry_at 为准（deliveries.notify_next_retry_at
             // 只是镜像），只置 NULL 不清箱会让已确认的交付仍被重投一次。
             if n > 0 {
-                conn.execute(
+                tx.execute(
                     "DELETE FROM notify_outbox WHERE delivery_key = ?1",
                     params![idempotency_key],
                 )
                 .map_err(|e| format!("tasks.db clear notify outbox failed: {e}"))?;
             }
+            tx.commit()
+                .map_err(|e| format!("tasks.db confirm delivery commit failed: {e}"))?;
             Ok(n > 0)
         })
     }
@@ -254,8 +263,16 @@ impl TaskDb {
         last_error: &str,
     ) -> Result<(), String> {
         self.with_conn(|conn| {
+            // BUG-20261205-043：读-算-写包同一 IMMEDIATE 事务——库明示
+            // 多连接 WAL 是既定形态，autocommit 下两连接同时读到同一
+            // attempts 会双双写回同值（一次失败被吞，退避/死信闸/审计面
+            // 全失真）；mark_delivery_published_with_payload 同文件已示范
+            // 该 RMW 纪律。
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| format!("tasks.db enqueue notify begin failed: {e}"))?;
             let now = now_rfc3339();
-            let existing: Option<i64> = conn
+            let existing: Option<i64> = tx
                 .query_row(
                     "SELECT attempts FROM notify_outbox WHERE delivery_key = ?1",
                     params![delivery_key],
@@ -265,7 +282,7 @@ impl TaskDb {
                 .map_err(|e| format!("tasks.db read notify outbox failed: {e}"))?;
             let attempts = existing.unwrap_or(0) + 1;
             let next_retry = crate::tasks::rfc3339_after_secs(notify_backoff_secs(attempts));
-            conn.execute(
+            tx.execute(
                 "INSERT INTO notify_outbox (id, delivery_key, message, created_at, \
                  attempts, last_error, next_retry_at)
                  VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)
@@ -285,12 +302,14 @@ impl TaskDb {
             .map_err(|e| format!("tasks.db enqueue notify retry failed: {e}"))?;
             // 交付侧记账：累计次数 + 最近错误（可观测面；调度仍以
             // notify_outbox.next_retry_at 为准）。
-            conn.execute(
+            tx.execute(
                 "UPDATE deliveries SET notify_attempts = ?2, notify_last_error = ?3, \
                  notify_next_retry_at = ?4 WHERE idempotency_key = ?1",
                 params![delivery_key, attempts, last_error, next_retry],
             )
             .map_err(|e| format!("tasks.db update delivery notify state failed: {e}"))?;
+            tx.commit()
+                .map_err(|e| format!("tasks.db enqueue notify commit failed: {e}"))?;
             Ok(())
         })
     }
@@ -365,7 +384,13 @@ impl TaskDb {
     #[cfg(feature = "sqlite")]
     pub fn reject_delivery(&self, idempotency_key: &str, reason: &str) -> Result<bool, String> {
         self.with_conn(|conn| {
-            let n = conn
+            // BUG-20261205-042：UPDATE + 清箱 DELETE 包同一 IMMEDIATE 事务
+            // （同 confirm 臂——中途失败不得留「账面 rejected、箱内残留」
+            // 的误导性 Err）。
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| format!("tasks.db reject delivery begin failed: {e}"))?;
+            let n = tx
                 .execute(
                     "UPDATE deliveries SET status = 'rejected', rejected_at = ?2, \
                      reject_reason = ?3, notify_next_retry_at = NULL \
@@ -374,12 +399,14 @@ impl TaskDb {
                 )
                 .map_err(|e| format!("tasks.db reject delivery failed: {e}"))?;
             if n > 0 {
-                conn.execute(
+                tx.execute(
                     "DELETE FROM notify_outbox WHERE delivery_key = ?1",
                     params![idempotency_key],
                 )
                 .map_err(|e| format!("tasks.db clear notify outbox failed: {e}"))?;
             }
+            tx.commit()
+                .map_err(|e| format!("tasks.db reject delivery commit failed: {e}"))?;
             Ok(n > 0)
         })
     }

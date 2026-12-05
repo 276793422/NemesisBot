@@ -319,3 +319,17 @@ impl TaskDb {
         Ok(Arc::new(TaskDb {}))
     }
 }
+
+/// 行级 JSON payload 解码（BUG-20261205-044）：损坏 JSON 降级 Null 但必须
+/// warn——与 tasks.rs row_task_strict 的响亮纪律对齐可观测性，保留降级
+/// 形态不放大故障面（列表页一条坏行不得让整个查询 Err）。
+#[cfg(feature = "sqlite")]
+pub(crate) fn decode_payload_warned(what: &str, raw: &str) -> serde_json::Value {
+    match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("tasks.db {what} decode failed (降级 Null): {e}");
+            serde_json::Value::Null
+        }
+    }
+}

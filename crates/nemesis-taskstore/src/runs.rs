@@ -167,7 +167,7 @@ impl TaskDb {
             status: r.get(3)?,
             action: r.get(4)?,
             peer_id: r.get(5)?,
-            payload: serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null),
+            payload: crate::db::decode_payload_warned("run payload", &payload_str),
             result: result_str.and_then(|s| serde_json::from_str(&s).ok()),
             created_at: r.get(8)?,
             completed_at: r.get(9)?,

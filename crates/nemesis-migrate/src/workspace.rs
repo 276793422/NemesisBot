@@ -136,6 +136,14 @@ impl WorkspaceMigrator {
                 }
                 ActionType::Backup => {
                     if let Some(ref src) = action.source {
+                        // 幂等短路（BUG-20261205-039）：重跑同一迁移（源未变）
+                        // 跳过 backup+copy——.bak 不被上一跑写入的内容顶掉，
+                        // 用户迁移前的原始备份得以保留。
+                        if crate::content_identical(Path::new(src), Path::new(&action.destination))
+                        {
+                            skipped += 1;
+                            continue;
+                        }
                         // Backup existing destination
                         let backup_path = format!("{}.bak", action.destination);
                         let dst = Path::new(&action.destination);
