@@ -2429,8 +2429,12 @@ pub fn get_audit_log(auditor: &SecurityAuditor, filter: &AuditFilter) -> Vec<Aud
         return Vec::new();
     }
 
-    let content = match std::fs::read_to_string(&log_path) {
-        Ok(c) => c,
+    let content = match std::fs::read(&log_path) {
+        Ok(bytes) => {
+            // BUG-20261205-016：read_to_string 对无效 UTF-8 全量失败 = 整个
+            // 审计日志静默变空；lossy 解码让坏行落进既有逐行容错。
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
         Err(e) => {
             tracing::warn!(path = %log_path.display(), error = %e, "[Security] Failed to read audit log");
             return Vec::new();

@@ -148,6 +148,74 @@ fn hash_output_represented_as_id_lands_elsewhere() {
     assert_eq!(sanitize_path_segment(&victim), relay);
 }
 
+// ----------（BUG-20261205-017）：非 ASCII / 控制字符塌缩区分度 ----------
+
+#[test]
+fn non_ascii_ids_get_distinguishing_hash_suffix() {
+    // 塌缩碰撞本体：「甲」「乙」旧映射同出 `___`（≤80 直通无区分度）——
+    // 中文节点名 / 用户配置 session key / 远端自报 transfer_id 可达，
+    // 跨会话串读。修复后各得唯一段。
+    let a = sanitize_path_segment("甲");
+    let b = sanitize_path_segment("乙");
+    assert_ne!(a, b, "塌缩后必须可区分: {a:?} vs {b:?}");
+    // 形态：head(消毒后) + `_` + 16hex——单 `_` 分隔（77 字节上限形态），
+    // 不进 78 撞形判定域；输出域仍是白名单字符。
+    assert!(a.len() <= 77, "形态: {a:?}");
+    assert!(
+        a.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+        "输出域: {a:?}"
+    );
+    assert!(
+        a.len() >= 17 && a[a.len() - 16..].chars().all(|c| c.is_ascii_hexdigit()),
+        "尾 16 hex: {a:?}"
+    );
+    // 混合形态：ASCII 前缀保留 + 塌缩段 hash 区分。
+    let m1 = sanitize_path_segment("agents:主会话:session:1");
+    let m2 = sanitize_path_segment("agents:备份:session:1");
+    assert_ne!(m1, m2);
+    assert!(m1.starts_with("agents_"), "ASCII 前缀保留: {m1:?}");
+    // 控制字符同触发（`a\x00b` vs `a\x01b` 旧映射同出 `a_b`）。
+    assert_ne!(
+        sanitize_path_segment("a\u{0}b"),
+        sanitize_path_segment("a\u{1}b")
+    );
+    // 确定性：同输入恒同输出（读写两侧同源）。
+    assert_eq!(sanitize_path_segment("甲"), a);
+    // 读侧再消毒幂等（77 字节形态不撞 is_hash_suffix_form 判定域——
+    // 撞形会被强制改道破坏幂等，logs.rs ledger_file_name 显式依赖）。
+    assert_eq!(sanitize_path_segment(&a), a);
+    // 满 60 ASCII 头的非 ASCII 输入：输出恰 77 字节仍不进撞形域。
+    let long_head = sanitize_path_segment(&format!("{}甲", "a".repeat(60)));
+    assert_eq!(long_head.len(), 77, "60+1+16: {long_head:?}");
+    assert_eq!(sanitize_path_segment(&long_head), long_head, "幂等");
+    // 纯 ASCII 运行时键族逐字节不变（零迁移边界钉）。
+    assert_eq!(
+        sanitize_path_segment("cluster_rpc:node-x/9"),
+        "cluster_rpc_node-x_9"
+    );
+}
+
+#[test]
+fn sanitize_agent_id_neutralizes_reserved_device_names() {
+    use super::sanitize_agent_id;
+    // BUG-20261205-018：白名单纯字母数字的保留设备名此前逐字节直通，
+    // join 进 agents/agent/<id>/ 中段仍设备解析（BUG-20261111-083 同理由；
+    // sibling sanitize_path_segment 出口已同款中和）。前缀 `_` 断开。
+    for name in ["con", "nul", "NUL", "aux", "com1", "lpt9"] {
+        assert_eq!(
+            sanitize_agent_id(name),
+            format!("_{name}"),
+            "{name} must be neutralized"
+        );
+    }
+    // 非保留词 / 生产 uuid hex 形态恒等。
+    assert_eq!(sanitize_agent_id("console"), "console");
+    assert_eq!(sanitize_agent_id("0af9c1e2d3b4"), "0af9c1e2d3b4");
+    assert_eq!(sanitize_agent_id("agent_x-1"), "agent_x-1");
+    // 塌缩后带尾字符的形态不再是保留名精确匹配（`nul_` 是普通文件名）。
+    assert_eq!(sanitize_agent_id("nul!"), "nul_");
+}
+
 #[test]
 fn csv_plain_field_passes_through_unquoted() {
     // 普通字段逐字节直通——档案 usage.csv 现网行形态不受影响（无谓引号

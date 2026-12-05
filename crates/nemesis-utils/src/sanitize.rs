@@ -19,7 +19,9 @@
 /// The
 /// result is capped at 80 chars so a hostile long id cannot blow path
 /// limits — over-limit ids keep a deterministic hash suffix instead of a
-/// bare truncation, which would collide (see fn doc). Trailing `.` is
+/// bare truncation, which would collide (see fn doc). Ids containing
+/// non-ASCII/control characters get a hash suffix too (whitelist collapse
+/// would make them collide, BUG-20261205-017). Trailing `.` is
 /// trimmed (Windows strips trailing dots in filenames), whether it survived
 /// the guard or the cap.
 ///
@@ -85,11 +87,26 @@ pub fn sanitize_path_segment(raw: &str) -> String {
     // 分支产出」：撞形输入强制进 hash 分支（输出仍是 head60__hash16，
     // 但输入域里不再有第二条路抵达该形态；FNV-1a64 碰撞界 2^-64 与既有
     // 方案同量级）。
-    if char_count <= 80 && !is_hash_suffix_form(trimmed) {
-        return trimmed.to_string();
+    // 非白名单塌缩区分度（BUG-20261205-017）：含非 ASCII / 控制字符的
+    // 输入逐字符塌成 `_` 无区分度（「甲」「乙」同出 `___`）——集群
+    // transfer_id（远端节点自报、validate 只查非空）、用户配置 session
+    // key、中文主机名节点 id 均可达，跨会话/跨传输串读（legacy chat_log
+    // 只 replace ':'，非 ASCII 原样保留本不碰撞——白名单化引入的回归）。
+    // 此类输入恒进 hash 分支、对**原始字节**哈希（out 已塌缩无区分度）；
+    // 分隔用单 `_`（总长 77 字节）避开 78 撞形判定域——撞形输出再喂会被
+    // 强制改道、破坏读侧再消毒幂等（logs.rs ledger_file_name 显式依赖）。
+    // 纯 ASCII 路径逐字节不变（运行时键族零迁移）；ASCII 白名单外标点
+    // 塌缩同形（`a:b` vs `a;b`）是 legacy 既接受语义，诚实边界不扩。
+    let needs_disambiguation = raw.chars().any(|c| !c.is_ascii() || c.is_control());
+    if !needs_disambiguation {
+        if char_count <= 80 && !is_hash_suffix_form(trimmed) {
+            return trimmed.to_string();
+        }
+        let head: String = out.chars().take(60).collect();
+        return format!("{head}__{:016x}", fnv1a64(out.as_bytes()));
     }
     let head: String = out.chars().take(60).collect();
-    format!("{head}__{:016x}", fnv1a64(out.as_bytes()))
+    format!("{head}_{:016x}", fnv1a64(raw.as_bytes()))
 }
 
 /// Agent 实体 id 消毒（路径层防线，第十一轮横扫 2026-11-27）：只保留
@@ -107,7 +124,7 @@ pub fn sanitize_path_segment(raw: &str) -> String {
 /// `sanitize_box_suffix` 同字符规则同理由）。消费方：nemesis-path 全部
 /// `resolve_agent_*_in_workspace` join 点（home / memory 物理目录）。
 pub fn sanitize_agent_id(agent_id: &str) -> String {
-    agent_id
+    let mut out: String = agent_id
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
@@ -116,7 +133,16 @@ pub fn sanitize_agent_id(agent_id: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    // Windows 保留设备名中和（BUG-20261205-018）：白名单纯字母数字的
+    // `nul`/`con` 等此前逐字节直通，join 进 `<ws>/agents/agent/<id>/` 中段
+    // 同样设备解析（BUG-20261111-083 同理由；sibling
+    // `sanitize_path_segment` 出口已同款中和，本出口漏对称）——前缀 `_`
+    // 断开。生产 uuid hex 形态映射不变。
+    if is_windows_reserved_device_base(&out) {
+        out.insert(0, '_');
+    }
+    out
 }
 
 /// Validate a model identifier at every write entry point that creates a

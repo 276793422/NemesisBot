@@ -608,6 +608,36 @@ fn test_canonicalize_target_symlink_follows() {
     );
 }
 
+/// dangling symlink（BUG-20261205-019）：canonicalize 必败，解析须落链接
+/// 目标（保链——旧回落原路径会让 rename 把链接条目替换成普通文件）；
+/// 经 write_file_atomic 全链路验证链接本体存活、目标复活。
+#[cfg(unix)]
+#[test]
+fn test_canonicalize_target_dangling_symlink_resolves_to_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real.txt"); // 目标不存在（dangling 前提）
+    let link = dir.path().join("link.txt");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let got = canonicalize_write_target(&link);
+    assert_eq!(
+        got,
+        real,
+        "dangling symlink 须解析到链接目标: {}",
+        got.display()
+    );
+
+    // 全链路：写经 dangling 链接 → 链接本体不被替换、目标复活（旧 follow
+    // 直写语义）。
+    write_file_atomic(&link.to_string_lossy(), b"after", 0o644).unwrap();
+    let meta = fs::symlink_metadata(&link).unwrap();
+    assert!(
+        meta.file_type().is_symlink(),
+        "dangling symlink must not be replaced by a regular file"
+    );
+    assert_eq!(fs::read_to_string(&real).unwrap(), "after");
+}
+
 // ===== BUG-20261123-015：read_lossy_to_string 撕裂尾安全读契约 =====
 
 /// 合法 UTF-8 round-trip：与 read_to_string 等价（好文件零行为变化）。

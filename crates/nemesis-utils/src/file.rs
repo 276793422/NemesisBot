@@ -173,6 +173,9 @@ pub fn write_file_atomic(path: &str, data: &[u8], perm: u32) -> Result<(), Strin
 /// - 最后一跳是 **symlink** → 整路径 canonicalize 保链（rename 落真实
 ///   目标，BUG-20261117-074 语义）。symlink 被并发替换的窗口极窄且解析
 ///   结果自洽（解析当下真实存在的链接目标），不属本 BUG 修复面。
+///   dangling symlink（BUG-20261205-019）：canonicalize 必败时 read_link
+///   解析链接目标保链——回落原路径会让 rename 把链接条目本身替换成普通
+///   文件；链中链递归，深度 8 上限截环。
 /// - 目标是**普通文件** → 只规范化**父目录**再拼回原文件名。整路径
 ///   canonicalize 在 Windows 走按句柄解析（GetFinalPathNameByHandle）：
 ///   并发写者 `rename(tmp→target)` 替换目标的瞬间，本任务已打开的句柄
@@ -184,8 +187,32 @@ pub fn write_file_atomic(path: &str, data: &[u8], perm: u32) -> Result<(), Strin
 /// - 目标**不存在**（含父目录未建）→ 原路径直用（create 语义；整路径
 ///   canonicalize 对不存在路径本就失败回落原路径，行为一致）。
 fn canonicalize_write_target(path: &Path) -> PathBuf {
+    canonicalize_write_target_depth(path, 0)
+}
+
+fn canonicalize_write_target_depth(path: &Path, depth: u8) -> PathBuf {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_symlink() => path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
+        Ok(meta) if meta.is_symlink() => {
+            // BUG-20261205-019：dangling symlink 的 canonicalize 必败，旧
+            // 回落原路径会让 rename 把链接条目本身替换成普通文件（违背
+            // BUG-20261117-074 保链语义——旧 follow 直写在链接目标处复活
+            // 文件、链接保住）。read_link 对悬空链接仍可解析：落链接目标
+            // 保链；递归继续（链中链/环由深度上限截断）。
+            if depth >= 8 {
+                return path.to_path_buf();
+            }
+            match fs::read_link(path) {
+                Ok(target) => {
+                    let resolved = if target.is_absolute() {
+                        target
+                    } else {
+                        path.parent().unwrap_or_else(|| Path::new(".")).join(target)
+                    };
+                    canonicalize_write_target_depth(&resolved, depth + 1)
+                }
+                Err(_) => path.to_path_buf(),
+            }
+        }
         Ok(_) => {
             let parent = path.parent().unwrap_or_else(|| Path::new("."));
             match (parent.canonicalize(), path.file_name()) {

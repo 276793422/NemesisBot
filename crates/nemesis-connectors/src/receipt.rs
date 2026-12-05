@@ -148,8 +148,11 @@ pub fn list_receipts(
     let mut out = Vec::new();
     for name in names {
         let path = dir.join(&name);
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| format!("读回执文件失败 {}: {e}", path.display()))?;
+        // BUG-20261205-016：read_to_string 对无效 UTF-8 全量失败 = 整个回执
+        // 文件静默丢失；lossy 解码让坏行落进既有逐行 JSON 容错。
+        let raw =
+            std::fs::read(&path).map_err(|e| format!("读回执文件失败 {}: {e}", path.display()))?;
+        let text = String::from_utf8_lossy(&raw);
         for line in text.lines().rev() {
             if line.trim().is_empty() {
                 continue;

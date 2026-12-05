@@ -1280,9 +1280,12 @@ fn sanitize_session_key(key: &str) -> String {
 /// TIMESTAMP | EVENT_ID | DECISION | OPERATION | USER | SOURCE | TARGET | DANGER | REASON | POLICY
 /// ```
 fn parse_security_audit_file(path: &Path) -> Vec<serde_json::Value> {
-    let Ok(content) = std::fs::read_to_string(path) else {
+    // BUG-20261205-016：read_to_string 对无效 UTF-8 全量失败 = 整份审计日志
+    // 静默变空；lossy 解码让坏行落进既有逐行 parse 容错、好行照常回收。
+    let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };
+    let content = String::from_utf8_lossy(&bytes);
     let mut out = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
