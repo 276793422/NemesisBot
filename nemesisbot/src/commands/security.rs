@@ -970,12 +970,9 @@ pub async fn run(action: SecurityAction, local: bool) -> Result<()> {
             if cfg_path.exists() {
                 let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
                 let cfg: serde_json::Value = serde_json::from_str(&data)?;
-                let restrict = cfg
-                    .get("agents")
-                    .and_then(|a| a.get("defaults"))
-                    .and_then(|d| d.get("restrict_to_workspace"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                // BUG-20261206-079：显示走围栏档位联动 resolver（与运行时/
+                // Web 总览页同源——此前缺席恒显 true，off 档显示错位）。
+                let restrict = nemesis_config::resolve_restrict_to_workspace_raw(Some(&cfg));
                 println!("  Workspace restricted: {}", restrict);
             }
 

@@ -1040,13 +1040,23 @@ pub fn resolve_security_enabled_raw(cfg: Option<&serde_json::Value>) -> bool {
 }
 
 /// 工作区围栏开关（`agents.defaults.restrict_to_workspace`；off 档批新增
-/// ——**新接入档位表**的开关）。显式键照读；缺席 → `level != Off`
+/// ——**新接入档位表**的开关）。env override 最高（部署意志，
+/// `NEMESISBOT_AGENTS_DEFAULTS_RESTRICT_TO_WORKSPACE`，与 io.rs overlay
+/// 同键同解析）；显式键照读；缺席 → `level != Off`
 /// （off 档缺省放开围栏，其余档缺省 true = 现状不变）。
 ///
 /// ⚠ 消费面纪律：typed `AgentDefaults.restrict_to_workspace`（serde 缺省
 /// true）无法区分「缺席」与「显式 true」，off 档联动依赖「键缺席可观测」
 /// ——生产消费点一律走本 resolver 读 raw config JSON（executor 同款纪律）。
+///
+/// BUG-20261206-080：env overlay 通道只进 typed Config，raw resolver 消费
+/// 点此前读不到 env 显式设置——env 优先读收敛到本 resolver 单一真相源。
 pub fn resolve_restrict_to_workspace_raw(cfg: Option<&serde_json::Value>) -> bool {
+    if let Ok(v) = std::env::var("NEMESISBOT_AGENTS_DEFAULTS_RESTRICT_TO_WORKSPACE")
+        && let Some(b) = nemesis_utils::env_flag::parse_env_bool(&v)
+    {
+        return b;
+    }
     cfg.and_then(|v| v.get("agents"))
         .and_then(|a| a.get("defaults"))
         .and_then(|d| d.get("restrict_to_workspace"))

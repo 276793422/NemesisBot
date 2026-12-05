@@ -278,7 +278,10 @@ pub fn build_executor_channel_with_extra_roots(
     // 主 loop 边界同点同源：agent_factory 的 WorkspaceBoundary.restrict
     // 也是装配期读 cfg，重启才变，两侧不会漂移；不像 sandbox/strict 走
     // live 探针——那两个是运行期可翻的开关，restrict 不是）。
-    let restrict_child = config_handle.read().agents.defaults.restrict_to_workspace;
+    // BUG-20261206-079：镜像走围栏档位联动 resolver（与主 loop 同源——
+    // 此前 typed 字段缺席恒 true，off 档下主 loop 放开而子进程围栏仍关，
+    // 「同点同源」一致性破缺；同函数 resolve_executor_enabled 同款形态）。
+    let restrict_child = nemesis_config::resolve_restrict_to_workspace_raw(raw.as_ref());
 
     // exec deny 自定义词表镜像（2026-11-08 接线激活）——装配期一次读。
     // 2026-11-20 C4 热生效语义后本值降级为**快照兜底**：子进程经

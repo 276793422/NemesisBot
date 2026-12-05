@@ -56,6 +56,12 @@ pub fn build_cluster_agent_loop(
     let config_path = shared.home.join("config.json");
     let cfg = nemesis_config::load_config(&config_path)
         .map_err(|e| anyhow::anyhow!("Failed to load config: {}", e))?;
+    // raw config Value（tier 解析 + 围栏档位联动共用；BUG-20261206-079：
+    // 前移自 tier 解析处，discipline 构造需要 raw 形态区分「键缺席」）。
+    let cfg_json: serde_json::Value = nemesis_utils::fsutil::read_config_string(&config_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(serde_json::Value::Null);
 
     // 2. Resolve LLM model → create provider.
     let llm_ref = nemesis_config::get_effective_llm(Some(&cfg));
@@ -152,7 +158,10 @@ pub fn build_cluster_agent_loop(
         let discipline_state = nemesis_agent::discipline::DisciplineState::new(
             true,
             shared.workspace_dir(),
-            cfg.agents.defaults.restrict_to_workspace,
+            // BUG-20261206-079：围栏档位联动（raw resolver，与主 loop 同款
+            // ——此前 typed 字段缺席恒 true，off 档不联动，三 loop 证伪
+            // exec 围栏语义分叉）。
+            nemesis_config::resolve_restrict_to_workspace_raw(Some(&cfg_json)),
         );
         discipline_state.set_estop(shared.estop.clone());
         agent_loop.add_tool_hook(Arc::new(
@@ -286,10 +295,7 @@ pub fn build_cluster_agent_loop(
     // is a dynamic field there), then remember the config path so the loop's
     // check_config_reload re-resolves the tier live when config.json changes
     // on disk (dashboard model add / CLI `model set-tier`) cluster-side too.
-    let cfg_json: serde_json::Value = nemesis_utils::fsutil::read_config_string(&config_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(serde_json::Value::Null);
+    // （cfg_json 读取已前移到函数开头——BUG-20261206-079 围栏档位联动共用。）
     let resolved_tier = nemesis_types::capability::resolve_active_tier(&cfg_json, &model_name);
     info!(
         "[AgentFactory] Cluster model '{}' capability tier: {}",

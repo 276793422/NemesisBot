@@ -704,3 +704,52 @@ fn w2b3_resolve_preinstall_scan_mode() {
         "强制不可关"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261206-080：围栏 resolver env 优先
+// （env 部署意志 > 文件显式键 > 档位联动缺省；env 通道此前只进 typed
+// overlay，raw resolver 消费点读不到）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn restrict_resolver_env_override_wins_over_file_and_tier() {
+    let _guard = GLOBAL_STATE_LOCK.lock().unwrap();
+    let cfg_off_absent = serde_json::json!({ "security": { "level": "off" } });
+
+    // 无 env 基线：off + 键缺席 → 联动放开（false）
+    assert!(!resolve_restrict_to_workspace_raw(Some(&cfg_off_absent)));
+
+    // env=true 压过 off 档联动缺省（部署意志最高）
+    // SAFETY: env 写窗口由 GLOBAL_STATE_LOCK 串行化。
+    unsafe {
+        std::env::set_var("NEMESISBOT_AGENTS_DEFAULTS_RESTRICT_TO_WORKSPACE", "true");
+    }
+    assert!(
+        resolve_restrict_to_workspace_raw(Some(&cfg_off_absent)),
+        "env 显式 true 压过 off 档联动缺省"
+    );
+
+    // env=true > 文件显式 false
+    let cfg_explicit_false = serde_json::json!({
+        "agents": { "defaults": { "restrict_to_workspace": false } }
+    });
+    assert!(
+        resolve_restrict_to_workspace_raw(Some(&cfg_explicit_false)),
+        "env > 文件显式键"
+    );
+
+    // env 非法值 → 忽略，回落档位联动
+    unsafe {
+        std::env::set_var("NEMESISBOT_AGENTS_DEFAULTS_RESTRICT_TO_WORKSPACE", "bogus");
+    }
+    assert!(
+        !resolve_restrict_to_workspace_raw(Some(&cfg_off_absent)),
+        "env 非法值忽略 → off 联动缺省（不静默纠偏为 true）"
+    );
+
+    // 清 env 后恢复基线
+    unsafe {
+        std::env::remove_var("NEMESISBOT_AGENTS_DEFAULTS_RESTRICT_TO_WORKSPACE");
+    }
+    assert!(!resolve_restrict_to_workspace_raw(Some(&cfg_off_absent)));
+}
