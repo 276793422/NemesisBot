@@ -111,6 +111,10 @@ const SYS_SAMPLE_EVERY: u32 = 8;
 const DISK_REFRESH_EVERY: u32 = 40;
 /// probe 到期检查周期（4 × 250ms = 1s 粒度；周期下限 5s 见 rules）。
 const PROBE_CHECK_EVERY: u32 = 4;
+/// 监听存活对账周期（240 × 250ms = 60s；BUG-20261205-014 消失重建根的自愈
+/// 上界。 FsWatcher::reconcile——每周期每根一次 metadata 存在性检查，fs 规则
+/// 通常个位数，开销可忽略；与 proc/sys/probe 计数器同款 tick 分频形态）。
+const WATCH_RECONCILE_EVERY: u32 = 240;
 /// probe 结果 channel 容量（规则数级别，128 充裕）。
 const PROBE_CHANNEL_CAP: usize = 128;
 /// fs content_pattern 首见基线窗（字节）：只读尾部这段做初始匹配，不扫全文件。
@@ -1266,6 +1270,7 @@ impl EventWatchManager {
             let mut sys_tick: u32 = 0;
             let mut disk_tick: u32 = 0;
             let mut probe_tick: u32 = 0;
+            let mut watch_tick: u32 = 0;
             loop {
                 // 前置 is_cancelled：预取消零工作，确定性退出不与停机竞速。
                 if terminal.is_cancelled() {
@@ -1303,6 +1308,14 @@ impl EventWatchManager {
                 }
                 if st.check_reload(&self.rules_path) {
                     watcher.rearm(&st.watch_roots());
+                }
+                // 监听存活对账（BUG-20261205-014）：挂上后被外部删除+重建的根
+                // 在 armed 差分基准里无痕死亡、rearm 永不重挂——周期对账摘除
+                // 消失根 + 重挂存活缺席根（自愈上界 WATCH_RECONCILE_EVERY）。
+                watch_tick += 1;
+                if watch_tick >= WATCH_RECONCILE_EVERY {
+                    watch_tick = 0;
+                    watcher.reconcile(&st.watch_roots());
                 }
                 proc_tick += 1;
                 if proc_tick >= PROC_SAMPLE_EVERY {
