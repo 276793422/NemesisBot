@@ -39,6 +39,7 @@ use super::GatewayCtx;
 use super::GatewayLlmJudge;
 #[cfg(all(feature = "memory", feature = "security"))]
 use super::GatewayMemoryGate;
+use super::GatewayOutputReviewer;
 use super::print_gateway_banner;
 #[cfg(not(target_os = "android"))]
 use super::trigger_global_shutdown;
@@ -578,7 +579,11 @@ pub(crate) async fn run_runtime(
                             .get("note")
                             .and_then(|v| v.as_str())
                             .map(String::from);
-                        let delivered = respond_mgr.respond(&request_id, approved, false, note)?;
+                        // M5 下行批复：always 钉死 false（规则记忆只允许本地
+                        // Dashboard 显式落盘）；task_scope 同钉 false（#40
+                        // 任务粒度规则不下行为远程下行通道）。
+                        let delivered =
+                            respond_mgr.respond(&request_id, approved, false, false, note)?;
                         Ok(serde_json::json!({
                             "delivered": true,
                             "approved": delivered,
@@ -1019,6 +1024,30 @@ pub(crate) async fn run_runtime(
                     );
                 }
             }
+
+            // W5 #50（2026-12-05）：出侧语义风险审查器 attach——裸键
+            // `output_semantic_review: true` 开启（默认关：每条终局回复
+            // 一次 LLM 调用，成本双刃剑同 guardian）。审查器模型与
+            // guardian judge 同走 resolve_guardian_judge_lane 三级阶梯；
+            // 审查器构造缺席（开关开但 judge lane 未配好——实际上 lane
+            // 恒有主模型回落，此臂仅为防御）= 开关开着但不 attach +
+            // WARN，漏斗侧放行 + WARN 可见。
+            if plugin.output_semantic_review() {
+                let (review_provider, review_model, review_source) =
+                    resolve_guardian_judge_lane(&cfg, &home, llm_provider.clone(), &model_name);
+                plugin.set_output_reviewer(Arc::new(GatewayOutputReviewer {
+                    provider: review_provider,
+                    model: review_model,
+                }));
+                info!(
+                    "[Gateway] Output semantic reviewer attached (policy:output_semantic_review, model={})",
+                    review_source
+                );
+            } else {
+                info!(
+                    "[Gateway] Output semantic reviewer NOT attached (default off); set \"output_semantic_review\": true in config.security.json to enable the final-response semantic risk review"
+                );
+            }
         }
     }
 
@@ -1075,6 +1104,8 @@ pub(crate) async fn run_runtime(
                 for name in &stale {
                     loop_arc.remove_plugin_tool(name);
                     nemesis_security::types::undeclare_tool_operation(name);
+                    // （#37 实例级权限）对称撤销资源实例声明（重装=重声明）。
+                    nemesis_security::types::undeclare_tool_resource(name);
                 }
                 if !ev.add {
                     if !stale.is_empty() {
@@ -1126,6 +1157,13 @@ pub(crate) async fn run_runtime(
                 {
                     nemesis_security::types::declare_tool_operation(&actual, op);
                 }
+                // （#37 实例级权限）配套声明资源实例身份 `plugin:<slug>`——
+                // ABAC 规则 resource 约束按此匹配（与启动装载同源，见
+                // plugin_bridge::register_plugin_tools）。
+                nemesis_security::types::declare_tool_resource(
+                    &actual,
+                    &format!("plugin:{}", ev.slug),
+                );
                 info!("[WasmPlugin] tool hot-registered: {actual}");
                 // 接管面对账：enable/升级装载后按 manifest 声明 wrap 对应
                 // 内置工具（幂等——已在管则只翻开关位）。

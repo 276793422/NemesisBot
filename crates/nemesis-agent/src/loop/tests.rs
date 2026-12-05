@@ -4206,6 +4206,7 @@ async fn test_handle_tool_call_with_security_block() {
             pattern: ".*".to_string(),
             action: "deny".to_string(),
             comment: "block all file writes".to_string(),
+            ..Default::default()
         }],
         dir_rules: vec![],
         process_rules: vec![],
@@ -4277,6 +4278,7 @@ fn output_preview_sanitizer_masks_real_credential_when_plugin_present() {
             pattern: ".*".to_string(),
             action: "allow".to_string(),
             comment: "allow all (本测只打出侧复扫面)".to_string(),
+            ..Default::default()
         }],
     };
     let mut agent_loop = AgentLoop::new(Box::new(MockLlmProvider::new(vec![])), test_config());

@@ -605,6 +605,9 @@ async fn execute_new_task(
     // the callback. Async-path tasks skip this; they'll be persisted by
     // resume_task when the callback comes back and the task actually completes.
     persist_session_history(agent_loop, &instance, &task.source.session_key);
+    // #40 任务粒度规则回收：任务终态摘除本任务会话的 🧷 任务内规则
+    // （best-effort：失败只 WARN 不阻塞任务收尾；会话删除级联兜底）。
+    purge_task_scoped_rules(agent_loop, &task.source.session_key);
     let usage = extract_task_usage(agent_loop, &task.source.session_key, &usage_before);
     // （真机日志分析）：失败终止的 turn（校验预算耗尽 / LLM 重试
     // 耗尽 / 升级硬停，末事件为 Error）必须发 error 回调，不得包装成 success
@@ -895,6 +898,8 @@ async fn resume_task(
     // the resumed turn's tool result / final response are all in the instance
     // history already, so no separate content args are needed.
     persist_session_history(agent_loop, &instance, &task.source.session_key);
+    // #40 任务粒度规则回收（同 execute_new_task 终态臂）。
+    purge_task_scoped_rules(agent_loop, &task.source.session_key);
     // 二期多跳账：本续行轮差值 + async 暂存的此前各跳累计 = 全程用量。
     let usage = extract_task_usage(agent_loop, &task.source.session_key, &usage_before)
         .map(|leg| task_usage_merge(carried_usage.as_ref(), &leg));
@@ -1343,6 +1348,37 @@ fn restore_session_history(
     }
     count
 }
+
+/// #40 任务粒度规则回收：worker 任务终态（execute_new_task / resume_task
+/// 的同步完成路径）摘除审批卡「🧷 本任务内允许」写入的任务内规则——
+/// 规则 identity 是 (op, pattern, scope=session_key)，任务会话键不复用，
+/// 残留规则永不命中但会随规则表膨胀。best-effort：workspace 缺席 /
+/// 摘除失败只 WARN 不阻塞任务收尾；会话删除级联（handlers/sessions.rs）
+/// 仍会兜底回收。DND/全局规则（scope=None）不受影响。
+#[cfg(feature = "security")]
+fn purge_task_scoped_rules(agent_loop: &AgentLoop, session_key: &str) {
+    let Some(ws) = agent_loop.workspace_root() else {
+        return;
+    };
+    let rules_path = nemesis_security::approval_rules::resolve_rules_path_in_workspace(&ws);
+    match nemesis_security::approval_rules::purge_rules_for_scope(&rules_path, session_key) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(
+            session_key = %session_key,
+            removed = n,
+            "[ClusterAgent] Purged task-scoped approval rules on task completion"
+        ),
+        Err(e) => tracing::warn!(
+            session_key = %session_key,
+            error = %e,
+            "[ClusterAgent] Failed to purge task-scoped approval rules (best-effort)"
+        ),
+    }
+}
+
+/// 非 security 构建无规则表，回收面退化为 no-op。
+#[cfg(not(feature = "security"))]
+fn purge_task_scoped_rules(_agent_loop: &AgentLoop, _session_key: &str) {}
 
 /// Persist the full instance history + summary cache for a session to
 /// SessionStore.

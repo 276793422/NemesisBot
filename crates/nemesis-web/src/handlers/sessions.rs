@@ -1296,11 +1296,33 @@ pub(crate) async fn delete_session_body(
     //    已删会话的帧；环是易逝缓存但删除到重启之间的窗口必须清）。
     // ③ episodic 记忆随删（memory 装配时检索面不再命中已删会话）；
     //    best-effort，失败留痕不阻塞删除主链。
+    // ④ 任务内审批规则随删（#40 任务粒度回收）：「🧷 本任务内允许」规则
+    //    以 session_key 为 scope——同键重建不得继承前任授权；集群会话键
+    //    有确定性复用形态（board:{n}），残留会把前任授权泄漏给下一任任务
+    //    （软删/硬删都清）。best-effort，失败留痕不阻塞删除主链。
     #[cfg(feature = "security")]
     if let Some(st) = crate::handlers::security::session_allow_all_state() {
         st.remove(session_key);
     }
     crate::chat_event_log::evict_session(session_key);
+    #[cfg(feature = "security")]
+    if let Some(ws) = ctx.workspace.as_deref() {
+        let rules_path = nemesis_security::approval_rules::resolve_rules_path_in_workspace(
+            std::path::Path::new(ws),
+        );
+        match nemesis_security::approval_rules::purge_rules_for_scope(&rules_path, session_key) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(
+                "[sessions] delete cascade: purged {n} task-scoped approval rule(s) of {}",
+                session_key
+            ),
+            Err(e) => tracing::warn!(
+                "[sessions] delete cascade: task-scoped rule purge failed for {}: {}",
+                session_key,
+                e
+            ),
+        }
+    }
     #[cfg(feature = "memory")]
     if let Some(mgr) = ctx.state.memory_manager.as_ref() {
         match mgr.get_episodic_store().delete_session(session_key).await {

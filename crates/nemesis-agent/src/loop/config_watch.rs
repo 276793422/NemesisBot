@@ -578,10 +578,27 @@ impl AgentLoop {
         nemesis_config::resolve_chat_scan(self.config_generation().as_deref())
     }
 
-    /// W1 #46（同批）：`security.untrusted_wrap` 世代快照读（缺省开，
+    /// W1 #26（同批）：`security.untrusted_wrap` 世代快照读（缺省开，
     /// 极性与 image_downscale 同：读不到按开，包裹能力保持可用）。
     pub(crate) fn current_untrusted_wrap(&self) -> bool {
         nemesis_config::resolve_untrusted_wrap(self.config_generation().as_deref())
+    }
+
+    /// W5 #28（2026-12-05）：`security.data_routing.enabled` 世代快照读
+    /// （缺省关——路由闸开了才有约束，缺省零行为变化）。
+    #[cfg(feature = "security")]
+    pub(crate) fn current_data_routing(&self) -> bool {
+        nemesis_config::resolve_data_routing(self.config_generation().as_deref())
+    }
+
+    /// W6 #27（2026-12-05）：`security.data_residency` 段世代快照读 →
+    /// 驻留策略（enabled / allowed_regions / warn_only）。键路径/缺省/
+    /// action 解析的单一真相源 `nemesis_config::resolve_data_residency`
+    /// （typed 字段同源）。唯一消费点在 security cfg 块内（turn.rs 入站
+    /// 跨境闸），定义随 feature 门控（同 current_data_routing）。
+    #[cfg(feature = "security")]
+    pub(crate) fn current_data_residency(&self) -> nemesis_config::DataResidencyPolicy {
+        nemesis_config::resolve_data_residency(self.config_generation().as_deref())
     }
 
     /// W1 #45（同批）：`security.result_scan` 世代快照读（缺省 note）。

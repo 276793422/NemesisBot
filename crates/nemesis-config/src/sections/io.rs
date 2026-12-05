@@ -538,6 +538,7 @@ pub fn default_config() -> Config {
             },
             list: vec![],
             experts: ExpertsModeConfig::default(),
+            skills_disabled: Vec::new(),
         },
         bindings: vec![],
         session: SessionConfig::default(),

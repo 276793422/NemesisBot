@@ -191,6 +191,14 @@ impl AgentLoop {
         // （多花一轮 400+剥键，B 还会在已修对的配置上误标 stale）。此处
         // 先发布，round 开始的检查点继续兜 mid-turn 变化。
         self.check_config_reload();
+        // #41 通用授权决策器：turn 开始清零漂移信号。TurnState（含
+        // turn_guard 失败计数）每 turn 重建，而 SecurityPlugin 的漂移表
+        // 跨 turn 持久——不清零则下一 turn 首个 dispatch 会读到上一 turn
+        // 的陈旧连击数（漂移是 turn 内语义）。0 = 表内清除。
+        #[cfg(feature = "security")]
+        if let Some(plugin) = self.security.security_plugin.as_deref() {
+            plugin.set_session_drift(&context.session_key, 0);
+        }
         let mut st = TurnState {
             turns_used: 0,
             validation_failures: 0,

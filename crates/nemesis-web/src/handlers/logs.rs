@@ -444,6 +444,9 @@ fn read_jsonl_lines(path: &Path) -> Vec<serde_json::Value> {
     };
     let mut out = Vec::new();
     for line in BufReader::new(file).lines().map_while(Result::ok) {
+        // #59 静态加密：信封行先解密再 parse（明文行零拷贝放行；DEK 取不到
+        // / 篡改行按原串放行由 parse 失败跳过——与 agent 侧读纪律同源）。
+        let line = nemesis_utils::storage_enc::decrypt_line(&line);
         let t = line.trim();
         if t.is_empty() {
             continue;
@@ -1230,7 +1233,10 @@ fn collect_audit_segments(main_path: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(feature = "security")]
-fn read_all_audit_events(main_path: &Path) -> Vec<AuditEvent> {
+/// 链段全集读取（解密 + 解析单一真相源）：logs 链视图与 security
+/// residency.evidence（#27 证据包，W6）共用——加密段读面分裂会重演
+/// 「诊断面把加密链读成残链」的 BUG 族。
+pub(crate) fn read_all_audit_events(main_path: &Path) -> Vec<AuditEvent> {
     let mut events = Vec::new();
     for path in collect_audit_segments(main_path) {
         let Ok(content) = std::fs::read_to_string(&path) else {
@@ -1240,12 +1246,30 @@ fn read_all_audit_events(main_path: &Path) -> Vec<AuditEvent> {
             if line.trim().is_empty() {
                 continue;
             }
-            if let Ok(ev) = serde_json::from_str::<AuditEvent>(line) {
+            // #59 静态加密：信封行解密后再解析（Dashboard 链视图与
+            // AuditChain 读面同源——不解密则加密链在诊断面读成残链）。
+            let line = nemesis_utils::storage_enc::decrypt_line(line);
+            if let Ok(ev) = serde_json::from_str::<AuditEvent>(line.trim()) {
                 events.push(ev);
             }
         }
     }
     events
+}
+
+/// 链文件里是否存在信封行（raw 扫描，不解密）。chain_verify 的诚实注记
+/// 消费：加密行在场 = 盘上是加密链；叠 DEK 不可用 = 部分行读不进来。
+#[cfg(feature = "security")]
+fn audit_chain_has_envelope_lines(main_path: &Path) -> bool {
+    collect_audit_segments(main_path).iter().any(|path| {
+        std::fs::read_to_string(path)
+            .map(|content| {
+                content
+                    .lines()
+                    .any(|l| l.starts_with(nemesis_utils::storage_enc::ENVELOPE_PREFIX))
+            })
+            .unwrap_or(false)
+    })
 }
 
 /// 事件 hash 单一真相源委托（BUG-20261102-305：此处原是
@@ -1748,6 +1772,21 @@ impl LogsHandler {
         let events = read_all_audit_events(&main_path);
         let total = events.len() as u64;
 
+        // #59 静态加密配套（W3 计划原文：加密链锁定时诚实报「需解锁
+        // vault」不猜）：盘上存在信封行而 DEK 当前取不到 → 加密段未
+        // 参与校验，结论不完整（计数偏小 / 在拼接点误报断裂）——注记
+        // 随响应带出。DEK 可用时加密段已随 read_all_audit_events 解密，
+        // 走同一条校验路径，注记恒 None。
+        let enc_note = if audit_chain_has_envelope_lines(&main_path)
+            && nemesis_utils::storage_enc::dek_unavailable("audit_chain")
+        {
+            Some(
+                "链文件含加密行但 DEK 当前不可用（vault 未解锁或未初始化）——加密段未参与本次校验，结论不完整；解锁 vault 后重新校验",
+            )
+        } else {
+            None
+        };
+
         let valid = nemesis_security::integrity::AuditChain::verify_chain(&events);
         if valid {
             return Ok(Some(serde_json::json!({
@@ -1755,6 +1794,7 @@ impl LogsHandler {
                 "total_segments": total,
                 "first_broken_index": null,
                 "broken_count": 0,
+                "note": enc_note,
             })));
         }
 
@@ -1781,6 +1821,7 @@ impl LogsHandler {
             "total_segments": total,
             "first_broken_index": first_broken,
             "broken_count": broken_count,
+            "note": enc_note,
         })))
     }
 

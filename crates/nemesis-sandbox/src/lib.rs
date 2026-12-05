@@ -197,3 +197,70 @@ mod denial_tests;
 
 #[cfg(test)]
 pub(crate) mod test_util;
+
+// ---------------------------------------------------------------------------
+// #12 环境基线核查探针（W3 批二 2026-12-05）
+// ---------------------------------------------------------------------------
+
+/// 沙盒健康度探针（nemesis-security::baseline 第 5 族消费）。
+///
+/// 返回 `(status, detail)`，status ∈ {"pass","warn","fail","info"}——与
+/// `nem_security::baseline::CheckStatus` 词表对齐的**字符串解耦形态**：
+/// nemesis-sandbox 不反向依赖 nemesis-security（依赖方向 = 宿主把本函数
+/// 包进探针闭包注入 baseline，一行 `CheckStatus::from_str_lossy` 映射）。
+///
+/// Windows：runtime 未装 = Info（可选子系统）；装了但引擎未就绪 =
+/// WARN（已装未就绪是真实漂移）；就绪 = Pass（engine_ready 三元组单一
+/// 权威，勿在调用点重抄条件）。非 Windows：U11 用户态后端 trivial 探针。
+pub fn baseline_probe(home: &std::path::Path) -> (&'static str, String) {
+    #[cfg(windows)]
+    {
+        let paths = SandboxPaths::new(home);
+        if !paths.start_exe().exists() {
+            return (
+                "info",
+                "Sandboxie runtime 未安装（可选子系统，缺席不判）".to_string(),
+            );
+        }
+        if paths.engine_ready() {
+            return (
+                "pass",
+                "Start.exe 在场 + SbieSvc 运行中 + 引擎本方安装".to_string(),
+            );
+        }
+        let drv = status::service_state(DRIVER_SERVICE);
+        let svc = status::service_state(USERMODE_SERVICE);
+        (
+            "warn",
+            format!("runtime 已装但引擎未就绪（SbieDrv={drv:?}, SbieSvc={svc:?}）"),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let probes = backend::probe_userland_backends();
+        if probes.is_empty() {
+            return ("info", "无用户态沙盒后端可探测".to_string());
+        }
+        let mut full = Vec::new();
+        let mut partial = Vec::new();
+        let mut unavailable = Vec::new();
+        for p in probes {
+            match p.availability {
+                backend::Availability::Full => full.push(p.name),
+                backend::Availability::Partial(gaps) => {
+                    partial.push(format!("{}（{}）", p.name, gaps.join("/")))
+                }
+                backend::Availability::Unavailable(reason) => {
+                    unavailable.push(format!("{}: {}", p.name, reason))
+                }
+            }
+        }
+        if !full.is_empty() {
+            ("pass", format!("可用后端: {}", full.join(", ")))
+        } else if !partial.is_empty() {
+            ("warn", format!("后端有缺口: {}", partial.join("; ")))
+        } else {
+            ("info", format!("后端不可用: {}", unavailable.join("; ")))
+        }
+    }
+}

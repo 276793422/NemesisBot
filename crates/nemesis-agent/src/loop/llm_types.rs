@@ -190,15 +190,27 @@ impl AgentLoop {
         tools: Vec<crate::types::ToolDefinition>,
     ) -> Result<LlmResponse, String> {
         let call = provider.chat(model, messages, options, tools);
-        if call_timeout == 0 {
-            return call.await;
+        let result = if call_timeout == 0 {
+            call.await
+        } else {
+            match tokio::time::timeout(std::time::Duration::from_secs(call_timeout), call).await {
+                Ok(r) => r,
+                Err(_) => Err(format!(
+                    "上游调用超时（{call_timeout}s 无响应，upstream timed out）"
+                )),
+            }
+        };
+        // #13 端点健康埋点（W3 批二）：主通道单一出口——首捕/429 环/
+        // transient 环/hook 重呼/长度阶梯重发全经此（流式形态是 provider
+        // 包装器，包装后同样从 chat() 进）。杂务通道（compact/标题/探针）
+        // 不经此函数，不污染主模型健康判定。record 内部 fire-and-forget。
+        #[cfg(feature = "security")]
+        {
+            let ok = result.is_ok();
+            let alias = model.to_string();
+            nemesis_security::endpoint_health::record(&alias, ok);
         }
-        match tokio::time::timeout(std::time::Duration::from_secs(call_timeout), call).await {
-            Ok(r) => r,
-            Err(_) => Err(format!(
-                "上游调用超时（{call_timeout}s 无响应，upstream timed out）"
-            )),
-        }
+        result
     }
 
     /// Wait until the e-stop watch flips to engaged, or forever if no

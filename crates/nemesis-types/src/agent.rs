@@ -572,6 +572,11 @@ pub trait ApprovalResponder: Send + Sync {
     /// `Err`=请求不存在（已超时清理、已裁决过、或 manager 未装配）。
     /// `always`=批准并记住（F3：写入「总是允许」规则表，同 pattern 之后
     /// 自动放行；仅 approved=true 且层级安全门放行时生效，否则忽略）。
+    /// `task_scope`（#40 任务粒度回收）=`always` 的作用域变体：规则只对
+    /// 本会话生效（scope 由服务端从 pending 条目 session_key 派生，客户端
+    /// 只送旗标——无信任面）；与 `always` 同设时 task_scope 胜（更窄作用域
+    /// = 更安全方向）。仅 approved=true 且层级安全门放行时生效。session_key
+    /// 为空的条目降级为全局规则（无会话可挂）。
     /// `note`=拒绝备注（F6：approved=false 时随裁决送达，auditor 拼进拒绝
     /// 消息回灌给模型——「User rejected ...: {note}」；approved=true 时忽略）。
     fn respond(
@@ -579,6 +584,7 @@ pub trait ApprovalResponder: Send + Sync {
         request_id: &str,
         approved: bool,
         always: bool,
+        task_scope: bool,
         note: Option<String>,
     ) -> Result<bool, String>;
 
@@ -604,13 +610,15 @@ pub trait ApprovalResponder: Send + Sync {
     /// skipped=竞速败方——respond/超时已先裁决，记账让位不计入；
     /// responded_ids=裁决生效卡的 request_id 清单，供装饰器逐卡上行摘
     /// master 同步卡）；`Err`=批号下没有未决卡、批号为空、或 manager 不
-    /// 支持批量裁决（默认实现，IM 卡 / 测试 stub 零改动）。`always`/`note`
-    /// 语义同 [`Self::respond`]（逐卡生效；不可记忆项 warn 不 fail）。
+    /// 支持批量裁决（默认实现，IM 卡 / 测试 stub 零改动）。`always`/
+    /// `task_scope`/`note` 语义同 [`Self::respond`]（逐卡生效；不可记忆项
+    /// warn 不 fail；task_scope 按各卡自己的 session_key 逐卡派生作用域）。
     fn respond_batch(
         &self,
         _batch_id: &str,
         _approved: bool,
         _always: bool,
+        _task_scope: bool,
         _note: Option<String>,
     ) -> Result<serde_json::Value, String> {
         Err("batch respond not supported".to_string())

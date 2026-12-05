@@ -85,8 +85,11 @@ pub(crate) use self::bridges::ClusterForgeBridgeAdapter;
 pub(crate) use self::bridges::GatewayAgentRunner;
 #[cfg(feature = "security")]
 pub(crate) use self::bridges::GatewayLlmJudge;
+// W5 #50：出侧语义风险审查器（guardian judge 的出侧孪生，runtime attach）。
 #[cfg(all(feature = "memory", feature = "security"))]
 pub(crate) use self::bridges::GatewayMemoryGate;
+#[cfg(feature = "security")]
+pub(crate) use self::bridges::GatewayOutputReviewer;
 #[cfg(all(test, feature = "desktop", feature = "security"))]
 pub(crate) use self::bridges::plugin_ui_library_exists;
 #[cfg(feature = "cluster")]

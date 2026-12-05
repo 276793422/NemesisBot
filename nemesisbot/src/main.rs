@@ -156,6 +156,11 @@ mod estop_follower;
 /// rules 管理命令在所有平台可用）。
 #[cfg(feature = "eval")]
 mod eval_assessor;
+/// #24 自动加固（W5 安全图谱）：eval 风险结论 → LLM 加固建议生成/落盘/
+/// 人工确认写回。模块本体纯逻辑跨平台（apply 是纯文件操作），生成侧
+/// 只被 Windows-only 的 eval 评估链调用。
+#[cfg(feature = "eval")]
+mod eval_hardening;
 #[cfg(feature = "eval")]
 mod eval_worker;
 /// broadcast 事件收尾排干（Lagged 穿透）—— NDJSON 与 ACP update
@@ -302,6 +307,11 @@ mod review_ledger;
 /// 与 commands::security 同闸。
 #[cfg(feature = "security")]
 mod security_calibrate;
+/// #56 处置联动执行器（W3 批一）：#53 安全事件流 pre-rule tap 消费面——
+/// 窗口阈值判定 + 四动作（看板评论/worker 暂停派发/自动禁插件/自动禁
+/// 技能）+ 审计留痕 + 集群 pause/resume RPC handler 构造。缺省全关。
+#[cfg(feature = "security")]
+mod security_response;
 /// SecurityPlugin 构造统一定义（gateway /
 /// headless `run` 共用，安全 9 层在无端口形态不降级）。
 mod security_setup;
@@ -315,6 +325,11 @@ mod selfupdate_tool;
 mod session_group_sweeper;
 /// 会话执行统计聚合器（事件泵 + loop sink + 读侧）。
 mod session_stats;
+/// 静态加密（#59，W3 批二）装配点：`security.storage_encryption` 配置 →
+/// DEK provision（vault:storage/<component>）+ provider 注册。门控随
+/// nemesis-security（security feature off 时 vault 无宿主，明文照旧）。
+#[cfg(feature = "security")]
+mod storage_enc_setup;
 /// （devtool-upgrade）：Dashboard 审批管理器——auditor 的
 /// require_approval 走 dashboard 审批卡（AgentEvent 广播 + WSAPI respond）。
 /// 太微子系统 FFI 桥接层（2026-11-13 静态直链形态）：nemesis-taiwei 不再

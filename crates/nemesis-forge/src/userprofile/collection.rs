@@ -194,6 +194,9 @@ fn collect_rows_from_file(
     let Ok(content) = std::fs::read_to_string(p) else {
         return;
     };
+    // #59 静态加密：画像采集读 chat_log——信封行先解密（明文行零拷贝；
+    // DEK 缺席/篡改行按原串放行 → parse 跳行，纪律同 agent 读侧）。
+    let content = nemesis_utils::storage_enc::decrypt_content(&content);
     for line in content.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;

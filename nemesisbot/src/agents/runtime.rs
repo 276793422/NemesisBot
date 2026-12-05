@@ -56,6 +56,41 @@ use nemesis_path::resolve_agent_home_in_workspace;
 /// supervision 面没有不限：卡死的执行体必须被 watchdog/超时回收）。
 const FALLBACK_CALL_TIMEOUT_SECS: u64 = 600;
 
+/// executor.credential / credential_ttl_secs **现读**（#32：与
+/// `persistent_settings` 同纪律——磁盘是唯一依据；缺段/缺键/文件缺失/
+/// 解析失败 = serde default（credential=true / ttl=90000），与
+/// `ExecutorSeparationConfig` 同缺省——**安全缺省开**，老 config 无键即
+/// 升级生效）。ttl=0 非法（0 不是「永不过期」，是装配错误）→ WARN +
+/// 钳回缺省，与 exec_world 装配臂同语义。
+#[cfg(feature = "security")]
+fn executor_credential_settings(config_path: &std::path::Path) -> (bool, u64) {
+    let default_ttl = nemesis_security::executor_credential::DEFAULT_TTL_SECS;
+    let read = || -> Option<(bool, u64)> {
+        let raw = nemesis_utils::fsutil::read_config_string(config_path).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let sec = v.get("executor")?;
+        let credential = sec
+            .get("credential")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(true);
+        let ttl = sec
+            .get("credential_ttl_secs")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(default_ttl);
+        Some((credential, ttl))
+    };
+    let (credential, ttl) = read().unwrap_or((true, default_ttl));
+    if ttl == 0 {
+        tracing::warn!(
+            "[Agents] executor.credential_ttl_secs=0 非法（0 不是「永不过期」，\
+             是装配错误），钳回缺省 {default_ttl}s"
+        );
+        (credential, default_ttl)
+    } else {
+        (credential, ttl)
+    }
+}
+
 /// 常驻执行体 spawn 的基础 env 对（stdio / 盒两条路径共用的单一装配点，
 /// 防 drift）：执行体角色 + 双根（`WORKSPACE` = **exec_root**——工具
 /// cwd 锚，main=workspace / project=项目目录 / selfbuilt=home，与
@@ -66,13 +101,19 @@ const FALLBACK_CALL_TIMEOUT_SECS: u64 = 600;
 /// server 行为零变化；仅执行体上下文内 spawn 的浏览器类 server 拿到
 /// per-agent profile）。运输层专用键由调用方按路径补（PIPE /
 /// SANDBOX_BACKEND）。
+///
+/// fallible（#32）：credential 开（缺省）时 spawn 期现签短效凭据 env 对
+/// （签发需要 exec_root 可 canonicalize 求指纹）——失败即 Err，调用方
+/// 上游映射 Unavailable → per-call 回落（per-call 同样 fail-closed），
+/// 绝不无凭据静默 spawn。
 fn base_executor_env(
+    config_path: &std::path::Path,
     exec_root: &std::path::Path,
     home: &std::path::Path,
     agent_id: &str,
     knowledge_config_path: Option<&std::path::Path>,
     knowledge_roots: &[std::path::PathBuf],
-) -> Vec<(String, String)> {
+) -> Result<Vec<(String, String)>, String> {
     let mut env = vec![
         ("NEMESISBOT_ROLE".to_string(), "executor".to_string()),
         (
@@ -132,7 +173,27 @@ fn base_executor_env(
             kp.to_string_lossy().into_owned(),
         ));
     }
-    env
+    // #32 可验证执行体凭据（feature=security 门控）：spawn 期现签短效
+    // token + 验证公钥两组 env 对。签名钥 = 进程级临时钥
+    // （`process_signing_key`，与 per-call 通道共用同一钥）；token 绑定
+    // exec_root 指纹（子侧校验锚=它的 WORKSPACE env，同值同源）。
+    // credential=false → 不注入（子侧 Absent 三态兼容）；签发失败 →
+    // Err fail-closed（不无凭据静默 spawn）。非 security 构建两侧一致
+    // no-op（子进程校验点随 cfg 消失）。
+    #[cfg(feature = "security")]
+    {
+        use nemesis_security::executor_credential as ec;
+        let (enabled, ttl) = executor_credential_settings(config_path);
+        if enabled {
+            let signing = ec::process_signing_key();
+            let token = ec::issue(signing, exec_root, ttl)?;
+            env.push((ec::ENV_TOKEN.to_string(), token));
+            env.push((ec::ENV_PUBKEY.to_string(), ec::public_key_b64(signing)));
+        }
+    }
+    #[cfg(not(feature = "security"))]
+    let _ = config_path;
+    Ok(env)
 }
 
 /// 知识库常驻子进程面派生（天工系统 v1 第三轮横扫，2026-11-27）：按
@@ -946,12 +1007,13 @@ impl AgentRuntimeSupervisor {
         let (knowledge_path, knowledge_roots) =
             knowledge_executor_env_parts(&self.workspace, exec_root, agent_id);
         cmd.envs(base_executor_env(
+            &self.config_path,
             exec_root,
             &home,
             agent_id,
             knowledge_path.as_deref(),
             &knowledge_roots,
-        ));
+        )?);
         // PLAN Linux 项：`executor.sandbox=true` 时挂标记——子进程
         // exec_worker 启动自装 landlock/bwrap（与 per-call 非 Windows 臂同源
         // 语义，stdio 传输不变）。Windows 的盒臂在上面处理隔离；引擎未就绪
@@ -1091,12 +1153,13 @@ impl AgentRuntimeSupervisor {
         cmd.envs(filter_env_allowlist(env_vars_lossy()));
         cmd.envs(home_redirect_env_pairs(home));
         cmd.envs(base_executor_env(
+            &self.config_path,
             exec_root,
             home,
             agent_id,
             knowledge_path.as_deref(),
             &knowledge_roots,
-        ));
+        )?);
         cmd.env("NEMESISBOT_EXECUTOR_PIPE", &pipe);
         // 台账标签证据化：真盒才标 sandboxie 后端名（与 per-call 管线路径
         // 同纪律——无盒 PIPE 传输不冒标）。

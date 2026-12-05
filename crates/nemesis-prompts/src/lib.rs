@@ -47,6 +47,7 @@ pub mod aux;
 pub mod board;
 pub mod forge;
 pub mod guardian;
+pub mod output_review;
 pub mod persona_gen;
 pub mod professions;
 pub mod slash;

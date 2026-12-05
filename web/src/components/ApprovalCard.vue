@@ -29,6 +29,14 @@ import {
  * worker 本地 pending；**无「总是允许」**（后端 always 钉死 false——规则
  * 记忆只允许 worker 本地 Dashboard 显式批准落盘）。卡片带「节点」徽标，
  * 复用本地卡样式。
+ *
+ * #40 任务粒度授权（2026-12-05）：本地卡多一枚「🧷 本任务内允许」——
+ * 「总是允许」写全局规则（此后所有会话同类操作免问），本钮只把规则记在
+ * **当前任务会话**内（后端 scope 从条目 session_key 派生，会话删除 /
+ * 集群任务终态自动摘）。闸与「总是允许」同源（canAlways）再叠加「卡带
+ * 会话键」——无会话键的卡后端会降级成全局规则，这里不显示本钮，防
+ * 「以为只对本任务生效却写成全局」的误导。批卡同理（批内每项都可记
+ * 且都带会话键才显示）。远程卡两钮皆无（M5 不变）。
  */
 
 const { pendingApprovals, pendingRemoteApprovals, now, respondTo, respondBatch, respondRemoteTo } =
@@ -97,6 +105,13 @@ function batchCanAlways(items: ApprovalRequest[]): boolean {
   return items.every(canAlways)
 }
 
+/** #40「全部本任务内允许」UX 镜像：批内每一项都可记规则**且带会话键**
+ * （作用域逐卡从自身 session_key 派生——任一项无会话键即整钮隐藏，
+ * 防该项被后端降级成全局规则）。 */
+function batchCanAllowInTask(items: ApprovalRequest[]): boolean {
+  return items.every(canAllowInTask)
+}
+
 /** 回显将写入的 pattern 去重清单（同批不同 pattern 时逐项落规则）。 */
 function batchPatterns(items: ApprovalRequest[]): string[] {
   return [...new Set(items.filter(canAlways).map(i => i.pattern as string))]
@@ -110,9 +125,9 @@ function denyBatch(g: ApprovalGroup) {
   delete noteDrafts[key]
 }
 
-function approveBatch(g: ApprovalGroup, always = false) {
+function approveBatch(g: ApprovalGroup, always = false, taskScope = false) {
   if (!g.batchId) return
-  respondBatch(g.batchId, true, always)
+  respondBatch(g.batchId, true, always, undefined, taskScope)
 }
 
 /** M5：远程拒绝（备注随裁决 RPC 下发 worker）。 */
@@ -160,6 +175,19 @@ function canAlways(req: ApprovalRequest): boolean {
   if (req.risk_level.toUpperCase() !== 'CRITICAL') return true
   const op = req.operation.toLowerCase()
   return op === 'process_exec' || op === 'process_spawn'
+}
+
+/** #40「本任务内允许」UX 镜像：在「总是允许」闸之上再要求卡带会话键
+ * ——任务内规则挂在会话键上，无会话键的卡后端会降级成全局规则（无会话
+ * 可挂），这里不显示本钮，杜绝「以为只对本任务生效却写成全局」。 */
+function canAllowInTask(req: ApprovalRequest): boolean {
+  return canAlways(req) && !!req.session_key
+}
+
+/** #40：单卡「🧷 本任务内允许」= always + task_scope 双旗标（后端
+ * task_scope 胜 → 规则 scope = 本卡会话键）。 */
+function allowInTask(req: ApprovalRequest) {
+  respondTo(req.request_id, true, true, undefined, true)
 }
 
 /** L07（2026-11-01）：预览按行拆分（CRLF 容错）——逐行渲染供行首染色。 */
@@ -221,6 +249,10 @@ function previewLineClass(line: string, format?: 'diff' | 'text'): string {
             <span class="approval-label">记住</span>
             <code class="approval-value approval-target">{{ batchPatterns(g.items).join('；') }}</code>
           </div>
+          <!-- #40 作用域说明：两枚记忆钮并存时点明差别（窄作用域在前）。 -->
+          <div v-if="batchCanAllowInTask(g.items)" class="approval-scope-hint">
+            「总是允许」= 全局规则；「本任务内允许」= 仅当前任务会话，任务结束自动清除
+          </div>
           <!-- F6：整批拒绝备注（可选）——随裁决送达，auditor 逐卡拼进拒绝消息。 -->
           <input
             v-model="noteDrafts[`batch:${g.batchId}`]"
@@ -238,6 +270,15 @@ function previewLineClass(line: string, format?: 'diff' | 'text'): string {
           </span>
           <div class="approval-actions">
             <button class="btn btn-danger" @click="denyBatch(g)">全部拒绝</button>
+            <button
+              v-if="batchCanAllowInTask(g.items)"
+              class="btn approval-btn-task"
+              data-test="approval-batch-allow-in-task"
+              title="批准整批，各项规则只在当前任务会话内记住（任务结束或会话删除后自动清除）"
+              @click="approveBatch(g, true, true)"
+            >
+              🧷 全部本任务内允许
+            </button>
             <button
               v-if="batchCanAlways(g.items)"
               class="btn"
@@ -299,6 +340,10 @@ function previewLineClass(line: string, format?: 'diff' | 'text'): string {
               <span class="approval-label">记住</span>
               <code class="approval-value approval-target">{{ req.pattern }}</code>
             </div>
+            <!-- #40 作用域说明：两枚记忆钮并存时点明差别。 -->
+            <div v-if="canAllowInTask(req)" class="approval-scope-hint">
+              「总是允许」= 全局规则；「本任务内允许」= 仅当前任务会话，任务结束自动清除
+            </div>
             <!-- L07（2026-11-01）：操作预览快照（unified diff 染色 / 命令现场）。
                  快照非授权面——批准的仍是操作本身；后端保证截断（64KB）。 -->
             <div v-if="req.preview" class="approval-preview">
@@ -328,6 +373,15 @@ function previewLineClass(line: string, format?: 'diff' | 'text'): string {
             <span class="approval-countdown">⏱ {{ remaining(req.expiresAt) }}s 后自动拒绝</span>
             <div class="approval-actions">
               <button class="btn btn-danger" @click="deny(req)">拒绝</button>
+              <button
+                v-if="canAllowInTask(req)"
+                class="btn approval-btn-task"
+                data-test="approval-allow-in-task"
+                title="批准本次，并只在当前任务会话内记住该规则（任务结束或会话删除后自动清除）"
+                @click="allowInTask(req)"
+              >
+                🧷 本任务内允许
+              </button>
               <button
                 v-if="canAlways(req)"
                 class="btn"
@@ -443,9 +497,11 @@ function previewLineClass(line: string, format?: 'diff' | 'text'): string {
   align-items: baseline;
 }
 
+/* 标签列按最长标签「拒绝后果」定宽（4em）：此前 width:3em 装不下四字
+   标签，尾字折行成孤字（真链路截图自检抓出）；min-width 保各行值列对齐。 */
 .approval-label {
   flex-shrink: 0;
-  width: 3em;
+  min-width: 4em;
   font-size: var(--text-xs);
   color: var(--text-muted);
 }
@@ -533,9 +589,32 @@ function previewLineClass(line: string, format?: 'diff' | 'text'): string {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
+  /* #40：四枚裁决钮 + 倒计时在 520px 卡内放不进一行——允许换行（倒计时
+     独占首行、按钮区右对齐整体下沉；窄视口下按钮区自身再换行）。 */
+  flex-wrap: wrap;
+}
+
+.approval-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-left: auto;
 }
 
 .approval-countdown {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+/* #40「本任务内允许」：虚线描边 + info 色 = 「限定范围 / 临时」的视觉
+   语言，与实线的全局「总是允许」和 success「批准」区分。 */
+.approval-btn-task {
+  color: var(--info);
+  background: var(--info-bg);
+  border-style: dashed;
+  border-color: var(--info);
+}
+
+.approval-scope-hint {
   font-size: var(--text-xs);
   color: var(--text-muted);
 }

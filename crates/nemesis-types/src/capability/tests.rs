@@ -1459,3 +1459,161 @@ fn normalize_vision_pin_write_roundtrip_through_resolver() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// #28 敏感级路由（W5）：请求敏感级 × data_class 判定矩阵
+// ---------------------------------------------------------------------------
+
+#[test]
+fn data_class_ord_and_required_mapping() {
+    use super::{DataClass, RequestSensitivity, required_data_class};
+    // 声明序：Public < Internal < Sensitive（判定靠 Ord）。
+    assert!(DataClass::Public < DataClass::Internal);
+    assert!(DataClass::Internal < DataClass::Sensitive);
+    assert_eq!(
+        required_data_class(RequestSensitivity::Low),
+        DataClass::Public
+    );
+    assert_eq!(
+        required_data_class(RequestSensitivity::Medium),
+        DataClass::Internal
+    );
+    assert_eq!(
+        required_data_class(RequestSensitivity::High),
+        DataClass::Sensitive
+    );
+    assert_eq!(RequestSensitivity::Low.as_str(), "low");
+    assert_eq!(DataClass::Sensitive.as_str(), "sensitive");
+}
+
+#[test]
+fn data_class_admits_matrix() {
+    use super::{DataClass, RequestSensitivity, data_class_admits};
+    // 未声明 = 不设限恒放行（旧行为字节兼容）。
+    for level in [
+        RequestSensitivity::Low,
+        RequestSensitivity::Medium,
+        RequestSensitivity::High,
+    ] {
+        assert!(data_class_admits(None, level), "未声明应恒放行 {level:?}");
+    }
+    // public 只收 Low。
+    assert!(data_class_admits(
+        Some(DataClass::Public),
+        RequestSensitivity::Low
+    ));
+    assert!(!data_class_admits(
+        Some(DataClass::Public),
+        RequestSensitivity::Medium
+    ));
+    assert!(!data_class_admits(
+        Some(DataClass::Public),
+        RequestSensitivity::High
+    ));
+    // internal 收 Low/Medium。
+    assert!(data_class_admits(
+        Some(DataClass::Internal),
+        RequestSensitivity::Low
+    ));
+    assert!(data_class_admits(
+        Some(DataClass::Internal),
+        RequestSensitivity::Medium
+    ));
+    assert!(!data_class_admits(
+        Some(DataClass::Internal),
+        RequestSensitivity::High
+    ));
+    // sensitive 全收。
+    assert!(data_class_admits(
+        Some(DataClass::Sensitive),
+        RequestSensitivity::High
+    ));
+}
+
+#[test]
+fn resolve_model_data_class_matrix() {
+    use super::resolve_model_data_class;
+    let cfg = serde_json::json!({
+        "model_list": [
+            {"model_name": "cloud", "model": "cloud/x", "data_class": "public"},
+            {"model_name": "edge", "model": "edge/y", "data_class": " Sensitive "},
+            {"model_name": "internal-m", "model": "z/internal", "data_class": "INTERNAL"},
+            {"model_name": "plain", "model": "plain/z"},
+            {"model_name": "bad", "model": "bad/w", "data_class": "top-secret"},
+            {"model_name": "num", "model": "num/v", "data_class": 3}
+        ]
+    });
+    assert_eq!(
+        resolve_model_data_class(&cfg, "cloud"),
+        Some(super::DataClass::Public)
+    );
+    // 读取端宽容：trim + 大小写折叠（resolve_active_tier 同纪律）。
+    assert_eq!(
+        resolve_model_data_class(&cfg, "edge"),
+        Some(super::DataClass::Sensitive)
+    );
+    assert_eq!(
+        resolve_model_data_class(&cfg, "internal-m"),
+        Some(super::DataClass::Internal)
+    );
+    // 缺席/未知值/非字符串 = None（不设限）。
+    assert_eq!(resolve_model_data_class(&cfg, "plain"), None);
+    assert_eq!(resolve_model_data_class(&cfg, "bad"), None);
+    assert_eq!(resolve_model_data_class(&cfg, "num"), None);
+    assert_eq!(resolve_model_data_class(&cfg, "absent"), None);
+}
+
+#[test]
+fn resolve_model_region_matrix() {
+    use super::resolve_model_region;
+    let cfg = serde_json::json!({
+        "model_list": [
+            {"model_name": "cn", "model": "a/cn", "region": "cn"},
+            {"model_name": "spaced", "model": "b/x", "region": "  Local  "},
+            {"model_name": "empty", "model": "c/y", "region": ""},
+            {"model_name": "num", "model": "d/z", "region": 3},
+            {"model_name": "unset", "model": "e/w"}
+        ]
+    });
+    // 申报值 trim 后原样返回（大小写比对在闸内做，这里不折叠）。
+    assert_eq!(resolve_model_region(&cfg, "cn"), Some("cn".to_string()));
+    assert_eq!(
+        resolve_model_region(&cfg, "spaced"),
+        Some("Local".to_string())
+    );
+    // 空串 = 未申报；非字符串/缺席 = 未申报。
+    assert_eq!(resolve_model_region(&cfg, "empty"), None);
+    assert_eq!(resolve_model_region(&cfg, "num"), None);
+    assert_eq!(resolve_model_region(&cfg, "unset"), None);
+    assert_eq!(resolve_model_region(&cfg, "absent"), None);
+}
+
+#[test]
+fn eligible_models_for_sensitivity_lists_qualifying_entries() {
+    use super::{RequestSensitivity, eligible_models_for_sensitivity};
+    let cfg = serde_json::json!({
+        "model_list": [
+            {"model_name": "pub-m", "model": "a/pub", "data_class": "public"},
+            {"model_name": "int-m", "model": "b/int", "data_class": "internal"},
+            {"model_name": "sen-m", "model": "c/sen", "data_class": "sensitive"},
+            {"model_name": "unset-m", "model": "d/unset"}
+        ]
+    });
+    assert_eq!(
+        eligible_models_for_sensitivity(&cfg, RequestSensitivity::Low),
+        vec!["a/pub", "b/int", "c/sen", "d/unset"]
+    );
+    assert_eq!(
+        eligible_models_for_sensitivity(&cfg, RequestSensitivity::Medium),
+        vec!["b/int", "c/sen", "d/unset"]
+    );
+    assert_eq!(
+        eligible_models_for_sensitivity(&cfg, RequestSensitivity::High),
+        vec!["c/sen", "d/unset"]
+    );
+    // 无 model_list = 空清单。
+    assert!(
+        eligible_models_for_sensitivity(&serde_json::json!({}), RequestSensitivity::High)
+            .is_empty()
+    );
+}

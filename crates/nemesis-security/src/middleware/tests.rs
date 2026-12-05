@@ -2863,6 +2863,7 @@ fn test_operation_request_fields() {
         approved_at: None,
         denied_reason: None,
         force_approval: None,
+        ..Default::default()
     };
     assert_eq!(req.id, "test");
     assert!(req.approver.is_none());

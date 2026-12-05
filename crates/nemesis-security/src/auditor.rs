@@ -278,6 +278,12 @@ pub struct OperationRequest {
     /// 升级只覆盖「本会放行」的判定。
     #[serde(default)]
     pub force_approval: Option<String>,
+    /// （#37 实例级权限）请求携带的资源实例身份（`skill:<slug>` /
+    /// `mcp:<server>` / `plugin:<slug>`；空 = 身份不明或工具无实例面）。
+    /// 实例规则（rule.resource 非空）只打身份匹配的请求——身份缺席时
+    /// 实例规则不命中，无约束规则维持旧行为。
+    #[serde(default)]
+    pub resource: String,
 }
 
 impl Default for OperationRequest {
@@ -294,6 +300,7 @@ impl Default for OperationRequest {
             approved_at: None,
             denied_reason: None,
             force_approval: None,
+            resource: String::new(),
         }
     }
 }
@@ -493,6 +500,104 @@ impl SecurityAuditor {
                 audit_verdict(
                     "denied",
                     format!("guardian judge failed ({reason}); approval unavailable: {e}"),
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// #41 通用授权决策器（W5 2026-12-05）：漂移升格审批——turn_guard
+    /// 漂移信号（会话内 (tool,error) 签名连击）+ #2 分级档位达升格阈值时，
+    /// 规则层/guardian 双放行的高危操作改为**人工审批**（上下文感知动态
+    /// 权限的整合消费点）。裁决落审计（同 guardian 两变体口径：人为
+    /// 放行/拒绝是安全链上最重的决定）。op_type 占位口径同上（ProcessExec）。
+    pub fn request_policy_escalation_approval(
+        &self,
+        tool: &str,
+        danger: &str,
+        reason: &str,
+        ctx: Option<&ApprovalContext>,
+    ) -> Result<ApprovalVerdict, String> {
+        let mgr_opt = self.approval_manager.read().clone();
+        let Some(mgr) = mgr_opt.as_ref() else {
+            return Err(
+                "policy escalation required and no approval manager is available".to_string(),
+            );
+        };
+        if !mgr.is_running() {
+            return Err(
+                "policy escalation required and the approval manager is not running".to_string(),
+            );
+        }
+        let request_id = format!("policy-esc-{}", uuid::Uuid::new_v4());
+        let danger_norm = {
+            let d = danger.trim().to_uppercase();
+            if d.is_empty() {
+                "UNKNOWN".to_string()
+            } else {
+                d
+            }
+        };
+        let verdict = match ctx {
+            Some(c) => mgr.request_approval_sync_ctx(
+                &request_id,
+                "policy_escalation",
+                tool,
+                &danger_norm,
+                reason,
+                self.config.approval_timeout_secs,
+                c,
+            ),
+            None => mgr.request_approval_sync(
+                &request_id,
+                "policy_escalation",
+                tool,
+                &danger_norm,
+                reason,
+                self.config.approval_timeout_secs,
+            ),
+        };
+        let audit_verdict = |decision: &str, why: String| {
+            self.log_audit_event(&AuditEvent {
+                event_id: uuid::Uuid::new_v4().to_string(),
+                request: OperationRequest {
+                    id: request_id.clone(),
+                    op_type: OperationType::ProcessExec,
+                    danger_level: if danger_norm == "CRITICAL" {
+                        DangerLevel::Critical
+                    } else {
+                        DangerLevel::High
+                    },
+                    source: "policy_escalation".to_string(),
+                    target: tool.to_string(),
+                    ..Default::default()
+                },
+                decision: decision.to_string(),
+                reason: why,
+                timestamp: chrono::Local::now().to_rfc3339(),
+                policy_rule: "drift_escalation".to_string(),
+            });
+        };
+        match verdict {
+            Ok(v) => {
+                let why = if v.approved {
+                    format!("drift escalation ({reason}); user approved")
+                } else {
+                    let note = v.note.as_deref().map(str::trim).filter(|n| !n.is_empty());
+                    match note {
+                        Some(n) => format!("drift escalation ({reason}); user rejected: {n}"),
+                        None => format!(
+                            "drift escalation ({reason}); user rejected or approval timeout"
+                        ),
+                    }
+                };
+                audit_verdict(if v.approved { "approved" } else { "denied" }, why);
+                Ok(v)
+            }
+            Err(e) => {
+                audit_verdict(
+                    "denied",
+                    format!("drift escalation ({reason}); approval unavailable: {e}"),
                 );
                 Err(e)
             }
@@ -1071,11 +1176,17 @@ impl SecurityAuditor {
         {
             hot.check();
             let rules = hot.get();
+            // #40 任务粒度回收：作用域源 = ctx.session_key（空键视同无
+            // 会话——cron 等幂面只吃全局规则，任务内规则永不越会话生效）。
+            let rule_session = ctx
+                .map(|c| c.session_key.as_str())
+                .filter(|s| !s.is_empty());
             if let Some(rule) = crate::approval_rules::find_auto_allow_rule(
                 &rules,
                 &req.op_type.to_string(),
                 &req.target,
                 &req.danger_level.to_string(),
+                rule_session,
             ) {
                 // 敏感 flag 放行臂二次校验：**粗**记忆规则的归约形态
                 // （exec `git push *`）不区分破坏性 flag——已批准
@@ -1158,13 +1269,18 @@ impl SecurityAuditor {
                 }
                 if !flag_blocked && !subst_blocked {
                     self.allowed_count.fetch_add(1, Ordering::SeqCst);
+                    let scope_note = rule
+                        .scope
+                        .as_deref()
+                        .map(|s| format!(" task_scope={s}"))
+                        .unwrap_or_default();
                     let event = AuditEvent {
                         event_id: uuid::Uuid::new_v4().to_string(),
                         request: req.clone(),
                         decision: "allowed".to_string(),
                         reason: format!(
-                            "auto allowed by approval rule ({} {})",
-                            rule.op, rule.pattern
+                            "auto allowed by approval rule ({} {}{})",
+                            rule.op, rule.pattern, scope_note
                         ),
                         timestamp: chrono::Local::now().to_rfc3339(),
                         policy_rule: format!("auto_by_rule:{}", rule.pattern),
@@ -1235,11 +1351,15 @@ impl SecurityAuditor {
                 let op = req.op_type.to_string();
                 let risk = req.danger_level.to_string();
                 let target = req.target.clone();
+                // 免打扰集群持久化保持全局规则（None）：显式无人值守意志 +
+                // 加速语义——任务内（scoped）形态只归「本任务内允许」按钮，
+                // 节点级加速规则不随单任务终态消失。
                 match crate::approval_rules::persist_auto_allow_rule(
                     &rules_path,
                     &op,
                     &target,
                     &risk,
+                    None,
                 ) {
                     Ok(Some(pattern)) => {
                         // 落盘即自刷新：规则当轮可见，不赌下次 ask 的
@@ -1853,6 +1973,18 @@ impl SecurityAuditor {
                 _ => rule.pattern == "*" || matcher::match_path_rule(&rule.pattern, &req.target),
             }
         };
+        // （#37 实例级权限）资源闸：规则带 resource 约束时，请求须携带
+        // 匹配的资源身份才命中（身份缺席 = 不命中——实例规则不打身份
+        // 不明的请求，`*` 通配也不豁免：身份缺席时「任意实例」无从谈起；
+        // 无约束规则维持旧行为字节不变）。三遍扫与解释器内层载荷扫描
+        // 共用同一闸：实例约束是**整条规则的适用域**，不是 target 匹配的
+        // 附加条件——资源不适用时内层载荷同样不该看见这条规则（否则实例
+        // allow 规则会拦住别的实例的载荷语义）。
+        let rule_resource_ok = |rule: &SecurityRule| -> bool {
+            rule.resource.is_empty()
+                || (!req.resource.is_empty()
+                    && matcher::match_resource_rule(&rule.resource, &req.resource))
+        };
 
         // 三遍扫的 deny/ask 两遍先行；allow 遍刻意延后到解释器拆段扫描
         // 之后——外层 `python *` allow 若先命中就直接放行，内层载荷扫描
@@ -1863,8 +1995,15 @@ impl SecurityAuditor {
                     if action_bucket(&rule.action) != want {
                         continue;
                     }
-                    if rule_matches(want, rule) {
-                        let reason = format!("rule matched: pattern={}", rule.pattern);
+                    if rule_resource_ok(rule) && rule_matches(want, rule) {
+                        let reason = if rule.resource.is_empty() {
+                            format!("rule matched: pattern={}", rule.pattern)
+                        } else {
+                            format!(
+                                "rule matched: pattern={} resource={}",
+                                rule.pattern, rule.resource
+                            )
+                        };
                         return (
                             normalize_decision(&rule.action),
                             reason,
@@ -1891,7 +2030,9 @@ impl SecurityAuditor {
                             if action_bucket(&rule.action) != want {
                                 continue;
                             }
-                            if matcher::glob_contains(&rule.pattern.to_lowercase(), &payload) {
+                            if rule_resource_ok(rule)
+                                && matcher::glob_contains(&rule.pattern.to_lowercase(), &payload)
+                            {
                                 inner_hit = Some((
                                     normalize_decision(&rule.action),
                                     format!(
@@ -1932,7 +2073,7 @@ impl SecurityAuditor {
                 if action_bucket(&rule.action) != "allow" {
                     continue;
                 }
-                if rule_matches("allow", rule) {
+                if rule_resource_ok(rule) && rule_matches("allow", rule) {
                     // 敏感 flag 放行臂二次校验：规则表 allow 的
                     // pattern 归约（`git push *`）不区分破坏性 flag，
                     // 命中 = 不放行，降级弹卡 + reason 带 flag_hit 供
@@ -1984,7 +2125,14 @@ impl SecurityAuditor {
                     }
                     return (
                         normalize_decision(&rule.action),
-                        format!("rule matched: pattern={}", rule.pattern),
+                        if rule.resource.is_empty() {
+                            format!("rule matched: pattern={}", rule.pattern)
+                        } else {
+                            format!(
+                                "rule matched: pattern={} resource={}",
+                                rule.pattern, rule.resource
+                            )
+                        },
                         format!("rule[{}]", i),
                     );
                 }

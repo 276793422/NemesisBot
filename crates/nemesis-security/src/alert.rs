@@ -33,8 +33,13 @@
 //!   jsonl + tracing 面）。
 //! - 事件历史面 = jsonl 文件本身（EventHub 内存环形重启即丢是既有 L2
 //!   边界）；#60 态势页历史卡直接读 jsonl。
-//! - 规则动作词表批一只有 `"alert"`；未知动作装配期 WARN 剥除，批二 #56
-//!   处置动作在此接力。
+//! - 规则动作词表只有 `"alert"`；未知动作装配期 WARN 剥除。#56 处置
+//!   联动**不经规则 actions 接力**（2026-12-05 定案）：执行器以
+//!   [`register_response_tap`] pre-rule tap 形态消费原始事件——内置规则
+//!   只放 critical 全量，HIGH 级事件（处置的触发面）默认无规则命中，
+//!   走 actions 语义永远到不了；executor 自带 enabled/阈值/窗口闸。
+//!   已知依赖：`alerts.enabled=false` 时 emit 前置短路，tap 不跑（处置
+//!   联动随告警器总闸整体停用）。
 
 use nemesis_config::eval_rules::{Condition, get_field, match_value};
 use nemesis_config::{AlertRuleConfig, SecurityAlertsConfig};
@@ -107,6 +112,20 @@ pub enum AlertKind {
     BaselineDrift,
     /// 批二 #13 预留：模型端点退化。
     ModelEndpointDegradation,
+    /// W5 #54：行为统计基线偏离（AEBA——频率/类型/失败率三维阈值越界）。
+    BehaviorAnomaly,
+    /// W5 #50：出侧语义风险审查命中（编码泄密/规避式泄露/社工促成）。
+    OutputSemanticRisk,
+    /// W5 #41：漂移升格审批触发（turn_guard 漂移 + #2 档位阈值达升格线，
+    /// 高危操作从静默放行改为人工审批——无论裁决如何，触发即告警）。
+    PolicyDriftEscalation,
+    /// W6 #17/#18/#19：内容安全审查命中（词表/规范化端点判定违规，
+    /// 回复替换为分类代答模板）。
+    ContentSafetyHit,
+    /// W6 #27：数据跨境违规事件（敏感级请求 × 活跃模型 region 未申报/
+    /// 不在允许集——block 档本轮拦截，warn 档放行记账；触发即告警，
+    /// 同时是申报证据面的台账来源）。
+    CrossBorderAttempt,
 }
 
 impl AlertKind {
@@ -124,6 +143,11 @@ impl AlertKind {
             AlertKind::ChainVerifyFailed => "chain_verify_failed",
             AlertKind::BaselineDrift => "baseline_drift",
             AlertKind::ModelEndpointDegradation => "model_endpoint_degradation",
+            AlertKind::BehaviorAnomaly => "behavior_anomaly",
+            AlertKind::OutputSemanticRisk => "output_semantic_risk",
+            AlertKind::PolicyDriftEscalation => "policy_drift_escalation",
+            AlertKind::ContentSafetyHit => "content_safety_hit",
+            AlertKind::CrossBorderAttempt => "cross_border_attempt",
         }
     }
 }
@@ -140,6 +164,15 @@ pub struct SecurityAlertEvent {
     /// 工具名/操作面（无则空串）。
     pub tool: String,
     pub summary: String,
+    /// 具体工具名（#56 处置联动归因，2026-12-05；与 `tool` 的差异面：
+    /// 管线拦截事件 `tool` 存的是 operation 档语义，`tool_name` 是原始
+    /// 工具名）。`#[serde(default)]` 兼容旧 jsonl 行（缺字段 = 空串）。
+    #[serde(default)]
+    pub tool_name: String,
+    /// 处置归因目标（#56：该禁谁——技能名 / 插件 slug / 文件路径），
+    /// `types::alert_target_for` 产出。`#[serde(default)]` 兼容旧 jsonl。
+    #[serde(default)]
+    pub target: String,
 }
 
 impl SecurityAlertEvent {
@@ -157,6 +190,24 @@ impl SecurityAlertEvent {
             session_key: session_key.to_string(),
             tool: tool.to_string(),
             summary,
+            tool_name: String::new(),
+            target: String::new(),
+        }
+    }
+
+    fn now_attributed(
+        kind: AlertKind,
+        level: AlertLevel,
+        session_key: &str,
+        tool: &str,
+        tool_name: &str,
+        target: &str,
+        summary: String,
+    ) -> Self {
+        Self {
+            tool_name: tool_name.to_string(),
+            target: target.to_string(),
+            ..Self::now(kind, level, session_key, tool, summary)
         }
     }
 }
@@ -198,6 +249,10 @@ struct HubState {
     rules: Vec<CompiledRule>,
     /// 出口闭包（gateway 注册 SSE；webhook 由 configure 内建注册）。
     outlets: Vec<(String, Arc<dyn Fn(&SecurityAlertEvent) + Send + Sync>)>,
+    /// #56 处置联动 tap（在规则路由**之前**消费原始事件——内置规则只放
+    /// critical 全量，HIGH 级事件默认到不了 outlets；executor 自带
+    /// enabled/阈值/窗口闸，tap 面只管投递）。gateway 装配期注册。
+    response_tap: Option<Arc<dyn Fn(&SecurityAlertEvent) + Send + Sync>>,
     /// cooldown 键：(rule_id, session_key) → 上次发射时刻。
     cooldowns: HashMap<(String, String), Instant>,
     /// 每出口预算窗口。
@@ -217,6 +272,7 @@ impl HubState {
             budget_per_min: DEFAULT_BUDGET_PER_MIN,
             rules: Vec::new(),
             outlets: Vec::new(),
+            response_tap: None,
             cooldowns: HashMap::new(),
             budgets: HashMap::new(),
             pending_digests: Vec::new(),
@@ -228,6 +284,12 @@ impl HubState {
 }
 
 static HUB: LazyLock<Mutex<HubState>> = LazyLock::new(|| Mutex::new(HubState::new()));
+
+/// HUB 测试串行锁（仅测试编译）：跨模块测试互斥——alert/tests 与
+/// baseline/tests 都 reset/configure 同一静态 HUB，并行测试线程互相冲掉
+/// 对方装配。两个测试模块的首个 jsonl 断言用例都必须持锁。
+#[cfg(test)]
+pub(crate) static HUB_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// 预算窗口滚动时物化的一条聚合摘要（水泵取走后推 SSE）。
 #[derive(Debug, Clone, serde::Serialize)]
@@ -326,7 +388,9 @@ fn compile_rule(r: &AlertRuleConfig) -> Option<CompiledRule> {
     }
     for a in &r.actions {
         if a != "alert" {
-            // 批二 #56 处置动作在此接力；批一先剥除并留痕。
+            // #56 处置动作不经规则 actions 接力——执行器以 pre-rule tap
+            // 形态消费原始事件（自带 enabled/阈值/窗口闸），规则动作面
+            // 维持「alert 一种」；其余动作名照旧剥除留痕。
             tracing::warn!(
                 "[security-alert] rule '{}' action '{}' not supported yet, stripped",
                 r.id,
@@ -350,6 +414,16 @@ pub fn register_outlet(name: &str, handler: Arc<dyn Fn(&SecurityAlertEvent) + Se
     }
 }
 
+/// 注册 #56 处置联动 tap（gateway 装配期一次）。**在规则路由之前消费
+/// 原始事件**——内置规则只放 critical 全量，HIGH 级事件默认到不了
+/// outlets；处置闸（enabled/阈值/窗口）由 executor 自备，tap 面零过滤
+/// 只管投递。已知依赖（文档化）：`alerts.enabled=false` 时 emit_event
+/// 前置短路，tap 不跑——处置联动随告警器整体停用，属既有总闸语义。
+pub fn register_response_tap(handler: Arc<dyn Fn(&SecurityAlertEvent) + Send + Sync>) {
+    let mut st = HUB.lock();
+    st.response_tap = Some(handler);
+}
+
 // ---------------------------------------------------------------------------
 // 发射
 // ---------------------------------------------------------------------------
@@ -371,13 +445,51 @@ pub fn emit(
     ));
 }
 
+/// 带归因发射入口（#56 处置联动用，2026-12-05）。`tool_name`/`target`
+/// 进事件结构随 jsonl 落盘随出口派发，处置执行器据此定位「该禁谁」。
+/// 其余语义与 [`emit`] 完全同源。
+pub fn emit_attributed(
+    kind: AlertKind,
+    level: AlertLevel,
+    session_key: &str,
+    tool: &str,
+    tool_name: &str,
+    target: &str,
+    summary: impl Into<String>,
+) {
+    emit_event(SecurityAlertEvent::now_attributed(
+        kind,
+        level,
+        session_key,
+        tool,
+        tool_name,
+        target,
+        summary.into(),
+    ));
+}
+
 /// 完整事件发射（jsonl 回放/测试用）。
+///
+/// 两段短锁结构（#56 tap 接线后的重构）：锁①只做 enabled 检查 + tap
+/// 快照，锁外跑 tap（tap 闭包可能做配置读/审计/RPC——严禁持主锁执行）；
+/// 锁②做规则路由/cooldown/budget/jsonl 簿记。tap 在规则路由**之前**
+/// 消费原始事件（不受规则匹配短路影响——HIGH 级事件默认无规则命中，
+/// 处置闸在 executor 侧自备）。
 pub fn emit_event(event: SecurityAlertEvent) {
-    let plan = {
-        let mut st = HUB.lock();
+    // 锁①：enabled 前置短路 + tap 快照。
+    let tap = {
+        let st = HUB.lock();
         if !st.enabled {
             return;
         }
+        st.response_tap.clone()
+    };
+    if let Some(tap) = tap {
+        tap(&event);
+    }
+
+    let plan = {
+        let mut st = HUB.lock();
         // 规则路由（AND 条件组；rules 空 = 内置 critical 全量）。
         let Some(rule_id) = first_matching_rule(&st, &event) else {
             return;

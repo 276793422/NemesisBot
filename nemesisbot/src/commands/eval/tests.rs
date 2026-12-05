@@ -749,6 +749,7 @@ fn eval_common() -> EvalCommon {
         observe_secs: 1800,
         local: false,
         fail_on_risk: false,
+        no_hardening: true,
     }
 }
 

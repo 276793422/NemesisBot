@@ -65,6 +65,22 @@ pub enum EvalAction {
         #[command(subcommand)]
         action: super::eval_rules::RulesAction,
     },
+    /// Apply a hardening suggestion from a risk-assessment report
+    /// (cross-platform, no sandbox needed). Shows the suggestion, asks for
+    /// confirmation (or pass --yes), then writes it back to the skill
+    /// definition on disk (original kept as *.md.bak). Only skills with an
+    /// on-disk SKILL.md in this workspace are writable; builtin skills and
+    /// prompt-kind suggestions are rejected with an honest message.
+    Hardening {
+        /// Report directory containing hardening.json (from a risk eval).
+        report_dir: PathBuf,
+        /// Skip the interactive confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+        /// Use ./.nemesisbot as the home for skill resolution (same as --local).
+        #[arg(long)]
+        local: bool,
+    },
 }
 
 #[derive(Args)]
@@ -90,6 +106,13 @@ pub struct EvalCommon {
     /// with exit 1 (mutex lock).
     #[arg(long)]
     pub fail_on_risk: bool,
+    /// Skip the LLM-generated hardening suggestion when the conclusion is
+    /// "risk" (#24). By default a suggestion is generated after a risk
+    /// assessment (one extra LLM call in this process) and written next to
+    /// the report; pass this to skip it (scripted runs that only need the
+    /// verdict).
+    #[arg(long)]
+    pub no_hardening: bool,
 }
 
 pub async fn run(action: EvalAction, cli_local: bool) -> Result<()> {
@@ -97,6 +120,16 @@ pub async fn run(action: EvalAction, cli_local: bool) -> Result<()> {
     // 不受下面的 Windows-only bail 影响。
     if let EvalAction::Rules { action } = action {
         return super::eval_rules::run(action, cli_local).await;
+    }
+    // #24 hardening apply：同样纯文件操作跨平台前置（读建议 → 展示 →
+    // 确认 → 写回；不触沙盒）。
+    if let EvalAction::Hardening {
+        report_dir,
+        yes,
+        local,
+    } = action
+    {
+        return crate::eval_hardening::run_apply(&report_dir, yes, local || cli_local);
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -110,8 +143,10 @@ pub async fn run(action: EvalAction, cli_local: bool) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
         let (kind, subject, prompt_text, common) = match action {
-            // Rules 已在函数开头前置处理，这里不可达——保留分支保 match 穷尽。
+            // Rules / Hardening 已在函数开头前置处理，这里不可达——保留
+            // 分支保 match 穷尽。
             EvalAction::Rules { .. } => unreachable!("Rules handled before platform gate"),
+            EvalAction::Hardening { .. } => unreachable!("Hardening handled before platform gate"),
             EvalAction::Prompt { text, file, common } => {
                 let subject = match (&text, &file) {
                     (Some(t), _) => t.clone(),
@@ -408,6 +443,26 @@ async fn run_eval(
         .await
         .context("start eval LLM proxy")?;
 
+        // #24 加固建议的 provider（评估同款真实模型；构造失败诚实降级为
+        // None——Risk 时跳过生成，不影响评估链）。
+        let hardening_provider: Option<std::sync::Arc<dyn nemesis_providers::router::LLMProvider>> =
+            if common_args.no_hardening {
+                None
+            } else {
+                match crate::eval_hardening::build_provider(
+                    &resolution,
+                    &real_home.join("workspace"),
+                ) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        eprintln!(
+                            "[eval] WARN: 加固 provider 构造失败（{e:#}）——Risk 时将跳过建议生成"
+                        );
+                        None
+                    }
+                }
+            };
+
         let eval_result = run_phases(
             real_origin.as_str(),
             &real_home,
@@ -430,6 +485,7 @@ async fn run_eval(
             &subject,
             &prompt_text,
             &agent_exe,
+            hardening_provider,
         )
         .await;
 
@@ -625,6 +681,7 @@ async fn run_phases(
     subject: &str,
     prompt_text: &str,
     agent_exe: &Path,
+    hardening_provider: Option<std::sync::Arc<dyn nemesis_providers::router::LLMProvider>>,
 ) -> Result<()> {
     // Minimal sanitized config (see agent_factory read-points):
     // model list with fake key + proxy base; everything else defaults.
@@ -918,6 +975,49 @@ async fn run_phases(
     // 这里直接 exit（会跳过 ini restore，见 assess_and_report 文档）。
     let risk_exit = assess_and_report(&out_dir, real_home, common_args.fail_on_risk);
     RISK_EXIT_FLAG.store(risk_exit, std::sync::atomic::Ordering::Release);
+
+    // #24 自动加固（W5 安全图谱）：结论=有风险且未跳过时生成加固建议。
+    // 诚实降级——生成/落盘失败只 WARN，评估结论与退码链不受影响（加固
+    // 是增值面不是评估面）。输入 assessment.json = 评估落盘的同一份
+    // （单一真相：评估结论是什么，加固看到的就是什么）。
+    if risk_exit && !common_args.no_hardening {
+        match hardening_provider.as_deref() {
+            None => eprintln!(
+                "[eval] hardening suggestion skipped (--no-hardening or provider unavailable)"
+            ),
+            Some(provider) => {
+                let assessment = std::fs::read_to_string(out_dir.join("assessment.json"))
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+                let Some(assessment) = assessment else {
+                    eprintln!("[eval] WARN: assessment.json 不可读，跳过加固建议生成");
+                    return Ok(());
+                };
+                match crate::eval_hardening::generate(
+                    provider,
+                    model_name,
+                    kind,
+                    subject,
+                    &assessment,
+                )
+                .await
+                {
+                    Ok(s) => match crate::eval_hardening::write_files(&out_dir, &s) {
+                        Ok(()) => println!(
+                            "[eval] 加固建议已生成：{}（应用：nemesisbot eval hardening <报告目录>）",
+                            out_dir.join(crate::eval_hardening::HARDENING_MD).display()
+                        ),
+                        Err(e) => {
+                            eprintln!("[eval] WARN: 加固建议落盘失败（{e:#}）——生成结果未存档")
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("[eval] WARN: 加固建议生成失败（{e:#}）——评估结论不受影响")
+                    }
+                }
+            }
+        }
+    }
 
     Ok(())
 }

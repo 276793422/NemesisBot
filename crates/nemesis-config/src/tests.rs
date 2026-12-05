@@ -242,6 +242,7 @@ fn test_save_and_load_security_config() {
                 pattern: "/workspace/**".to_string(),
                 action: "allow".to_string(),
                 comment: String::new(),
+                ..Default::default()
             }],
             ..Default::default()
         }),
@@ -573,17 +574,20 @@ fn test_security_config_roundtrip() {
                 pattern: "/workspace/**".to_string(),
                 action: "allow".to_string(),
                 comment: String::new(),
+                ..Default::default()
             }],
             write: vec![
                 SecurityRule {
                     pattern: "/workspace/**".to_string(),
                     action: "allow".to_string(),
                     comment: String::new(),
+                    ..Default::default()
                 },
                 SecurityRule {
                     pattern: "*.key".to_string(),
                     action: "deny".to_string(),
                     comment: String::new(),
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -593,6 +597,7 @@ fn test_security_config_roundtrip() {
                 pattern: "rm -rf *".to_string(),
                 action: "deny".to_string(),
                 comment: String::new(),
+                ..Default::default()
             }],
             ..Default::default()
         }),
@@ -789,6 +794,7 @@ fn test_full_config_roundtrip() {
                 default: true,
             }],
             experts: crate::ExpertsModeConfig::default(),
+            skills_disabled: Vec::new(),
         },
         model_list: vec![ModelConfig {
             extra: Default::default(),
@@ -930,6 +936,7 @@ fn test_security_rule_serialization() {
         pattern: "/workspace/**".to_string(),
         action: "allow".to_string(),
         comment: String::new(),
+        ..Default::default()
     };
     let json = serde_json::to_string(&rule).unwrap();
     let parsed: SecurityRule = serde_json::from_str(&json).unwrap();
@@ -5197,5 +5204,90 @@ fn test_typed_config_map_fields_roundtrip_bytes_deterministic() {
     assert!(
         s1.find(r#""aa""#).unwrap() < s1.find(r#""zz""#).unwrap(),
         "scanner.engines 键序必须字典序"
+    );
+}
+
+/// （#37 实例级权限）typed SecurityRule 的 `resource` 字段 round-trip：
+/// 带实例约束的规则序列化/反序列化后 resource 保持；旧盘 JSON 无此键
+/// 时 serde default 落空串（旧行为字节不变）。
+#[test]
+fn test_security_rule_resource_roundtrip() {
+    // 带 resource：typed 往返保持。
+    let cfg = SecurityConfig {
+        file_rules: Some(FileSecurityRules {
+            write: vec![SecurityRule {
+                pattern: "**".to_string(),
+                action: "deny".to_string(),
+                comment: "禁用危险技能实例".to_string(),
+                resource: "skill:dangerous-skill".to_string(),
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let json = serde_json::to_string_pretty(&cfg).unwrap();
+    assert!(
+        json.contains("\"resource\": \"skill:dangerous-skill\""),
+        "序列化必须携带 resource 字段"
+    );
+    let parsed: SecurityConfig = serde_json::from_str(&json).unwrap();
+    let rule = &parsed.file_rules.as_ref().unwrap().write[0];
+    assert_eq!(rule.resource, "skill:dangerous-skill");
+
+    // 旧盘形态（无 resource 键）：default 空串，不炸不猜。
+    let legacy: SecurityRule =
+        serde_json::from_str(r#"{"pattern": "**", "action": "allow"}"#).unwrap();
+    assert_eq!(
+        legacy.resource, "",
+        "旧 JSON 无 resource 键必须 default 空串"
+    );
+    assert_eq!(legacy.pattern, "**");
+    assert_eq!(legacy.action, "allow");
+}
+
+#[test]
+fn test_security_config_chains_roundtrip() {
+    // （#38 链式访问控制）chains typed round-trip：带 chains 保存后
+    // 回读保持逐字段；旧盘 JSON 无 chains 键 → default 空（功能关）。
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.security.json");
+    let cfg = SecurityConfig {
+        chains: vec![ChainRule {
+            tool: "web_fetch".to_string(),
+            resource: String::new(),
+            user: "human".to_string(),
+            source: "web".to_string(),
+            comment: "web 人工可用".to_string(),
+        }],
+        ..Default::default()
+    };
+    save_security_config(&path, &cfg).unwrap();
+    // 空维度字段 skip_serializing_if 不落盘（字节干净）——resource/user/
+    // source/comment 全空时只应有 tool + comment？comment 也空 skip。
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(content.contains("\"chains\""), "chains 段必须落盘");
+    assert!(content.contains("\"tool\": \"web_fetch\""));
+    let parsed: SecurityConfig = serde_json::from_str(&content).unwrap();
+    assert_eq!(parsed.chains.len(), 1);
+    assert_eq!(parsed.chains[0].tool, "web_fetch");
+    assert_eq!(parsed.chains[0].user, "human");
+    assert_eq!(parsed.chains[0].source, "web");
+
+    // 旧盘 JSON 无 chains 键 → default 空（功能关）。
+    let legacy = serde_json::json!({"default_action": "deny"});
+    std::fs::write(&path, legacy.to_string()).unwrap();
+    let parsed: SecurityConfig =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(
+        parsed.chains.is_empty(),
+        "旧盘缺 chains 键必须落 default 空"
+    );
+    // 空表保存 → 键不落盘（旧配置字节不变纪律）。
+    let cfg2 = SecurityConfig::default();
+    save_security_config(&path, &cfg2).unwrap();
+    let content2 = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !content2.contains("chains"),
+        "空 chains 不得落盘（skip_serializing_if Vec::is_empty）"
     );
 }

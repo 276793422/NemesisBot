@@ -558,3 +558,112 @@ async fn u11_plain_layer1_boundary_still_enforced_without_sandbox() {
     );
     let _ = std::fs::remove_file(&outside);
 }
+
+// ---------------------------------------------------------------------------
+// #32 可验证执行体凭据 e2e（feature=security）：真子进程验签拒绝面
+// ---------------------------------------------------------------------------
+
+/// 有效凭据：issuer 现签短效 token（workspace 指纹绑定）→ 子进程验签 +
+/// claims 全查通过 → 工具调用成功（spawn 时刻身份证明的正向通路）。
+#[cfg(feature = "security")]
+#[tokio::test]
+async fn credential_valid_token_round_trips() {
+    use nemesis_security::executor_credential as ec;
+
+    let ws = workspace();
+    let issuer: nemesis_agent::CredentialIssuer = {
+        let ws_path = std::path::PathBuf::from(&ws);
+        Arc::new(move || {
+            let signing = ec::process_signing_key();
+            let token = ec::issue(signing, &ws_path, ec::DEFAULT_TTL_SECS)?;
+            let pubkey = ec::public_key_b64(signing);
+            Ok(vec![
+                (ec::ENV_TOKEN.to_string(), token),
+                (ec::ENV_PUBKEY.to_string(), pubkey),
+            ])
+        })
+    };
+    let ch = Arc::new(
+        ExecutorChannel::new(nemesisbot_exe(), ws, Arc::new(|| false))
+            .with_credential_issuer(issuer),
+    );
+    let res = ch
+        .spawn_and_call("sleep", r#"{"seconds":1}"#, &ctx())
+        .await
+        .expect("有效凭据必须通过子侧验签");
+    assert!(res.contains("Slept"), "unexpected sleep result: {res}");
+}
+
+/// 篡改凭据：payload 的 exp 拨到过去后重编码（签名不匹配篡改后 payload）
+/// → 子进程 fail-closed 拒绝，网关侧收到含 credential 语义的协议错误。
+#[cfg(feature = "security")]
+#[tokio::test]
+async fn credential_tampered_token_rejected() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use nemesis_security::executor_credential as ec;
+
+    let ws = workspace();
+    let issuer: nemesis_agent::CredentialIssuer = {
+        let ws_path = std::path::PathBuf::from(&ws);
+        Arc::new(move || {
+            let signing = ec::process_signing_key();
+            let token = ec::issue(signing, &ws_path, ec::DEFAULT_TTL_SECS)?;
+            // 篡改 payload（exp 拨回 10s）——签名仍是对原 payload 的，验签必败。
+            let parts: Vec<&str> = token.split('.').collect();
+            assert_eq!(parts.len(), 3, "JWS compact 三段结构");
+            let payload = URL_SAFE_NO_PAD.decode(parts[1]).expect("payload b64");
+            let mut claims: serde_json::Value = serde_json::from_slice(&payload).expect("claims");
+            claims["exp"] = serde_json::json!(claims["exp"].as_u64().expect("exp u64") - 10);
+            let tampered = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+            let bad = format!("{}.{}.{}", parts[0], tampered, parts[2]);
+            let pubkey = ec::public_key_b64(signing);
+            Ok(vec![
+                (ec::ENV_TOKEN.to_string(), bad),
+                (ec::ENV_PUBKEY.to_string(), pubkey),
+            ])
+        })
+    };
+    let ch = Arc::new(
+        ExecutorChannel::new(nemesisbot_exe(), ws, Arc::new(|| false))
+            .with_credential_issuer(issuer),
+    );
+    let err = ch
+        .spawn_and_call("sleep", r#"{"seconds":1}"#, &ctx())
+        .await
+        .expect_err("篡改凭据必须被子侧 fail-closed 拒绝");
+    assert!(
+        err.contains("credential"),
+        "拒绝错误必须透传凭据语义: {err}"
+    );
+}
+
+/// 半注入（只有 token 无公钥 env）→ 子进程 Invalid loud 拒（半注入不给
+/// 过——三态 middle arm）。
+#[cfg(feature = "security")]
+#[tokio::test]
+async fn credential_half_env_rejected() {
+    use nemesis_security::executor_credential as ec;
+
+    let ws = workspace();
+    let issuer: nemesis_agent::CredentialIssuer = {
+        let ws_path = std::path::PathBuf::from(&ws);
+        Arc::new(move || {
+            let signing = ec::process_signing_key();
+            let token = ec::issue(signing, &ws_path, ec::DEFAULT_TTL_SECS)?;
+            Ok(vec![(ec::ENV_TOKEN.to_string(), token)])
+        })
+    };
+    let ch = Arc::new(
+        ExecutorChannel::new(nemesisbot_exe(), ws, Arc::new(|| false))
+            .with_credential_issuer(issuer),
+    );
+    let err = ch
+        .spawn_and_call("sleep", r#"{"seconds":1}"#, &ctx())
+        .await
+        .expect_err("半注入凭据必须被子侧拒绝");
+    assert!(
+        err.contains("credential"),
+        "拒绝错误必须透传凭据语义: {err}"
+    );
+}

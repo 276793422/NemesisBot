@@ -2297,23 +2297,36 @@ fn handle_claimable_list(
         .cluster
         .get_peer(from_node)
         .map(|info| claimer_candidate(&info));
+    // #56 处置联动（W3 批二）：暂停中的 worker 浏览面诚实标注（id/名
+    // 双匹配——集合存派发/处置时的原样字符串，两族不同源）。
+    let paused = deps.cluster.is_paused_node(from_node)
+        || claimer
+            .as_ref()
+            .is_some_and(|c| deps.cluster.is_paused_node(&c.name));
     let mut items = Vec::new();
     for issue in all {
         // 资格闸 Err = 状态/被领/父单/在途派发/依赖未完，browse 一律跳过。
         if deps.store.claimable_check(issue.id).is_err() {
             continue;
         }
-        let (eligible, blocked_reason) = match &claimer {
-            Some(c) => match claim_gate(&issue, c) {
-                Ok(()) => (true, None),
-                Err(reason) => (false, Some(reason)),
-            },
-            None => (
+        let (eligible, blocked_reason) = if paused {
+            (
                 false,
-                Some(format!(
-                    "本节点（{from_node}）不在 master 节点注册表，无法认领"
-                )),
-            ),
+                Some("本节点处于处置暂停态（security.response），认领已停——master 侧 nodes.resume 恢复".to_string()),
+            )
+        } else {
+            match &claimer {
+                Some(c) => match claim_gate(&issue, c) {
+                    Ok(()) => (true, None),
+                    Err(reason) => (false, Some(reason)),
+                },
+                None => (
+                    false,
+                    Some(format!(
+                        "本节点（{from_node}）不在 master 节点注册表，无法认领"
+                    )),
+                ),
+            }
         };
         items.push(serde_json::json!({
             "issue_id": issue.id,
@@ -2397,6 +2410,17 @@ fn handle_claim(deps: &MasterBusDeps, env: &Envelope, from_node: &str) -> Envelo
         );
     };
     let claimer = claimer_candidate(&info);
+    // ⑤.5 #56 处置联动闸（W3 批二）：暂停中的 worker 认领诚实拒绝（id/名
+    // 双匹配，与派发闸同源）。恢复 = master 侧 nodes.resume。
+    if deps.cluster.is_paused_node(from_node) || deps.cluster.is_paused_node(&info.base.name) {
+        return EnvelopeResponse::failure(
+            env,
+            EnvelopeError::new(
+                envelope::error_code::VALIDATION,
+                "本节点处于处置暂停态（security.response），认领已停——master 侧 nodes.resume 恢复",
+            ),
+        );
+    }
     // ⑥ 硬闸（强制 profession/tier 匹配、严格不松弛、原因明示）。
     if let Err(reason) = claim_gate(&issue, &claimer) {
         return EnvelopeResponse::failure(

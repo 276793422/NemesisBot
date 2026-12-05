@@ -321,6 +321,44 @@ fn migrate_legacy_vector_store(workspace: &str) {
     }
 }
 
+/// #60 态势视图隔离区在押数（2026-12-05）。读路径单一真相源 =
+/// `entries_quarantine_list` 同款双臂镜像（manager 在场且 vector 启用走
+/// manager；否则 JSONL 摘章扫描——臂条件与 entries_store 同源，vector 关
+/// 时 manager store 读空会假「为空」）。读失败 = None（security 侧投影
+/// available:false 诚实降级，不猜 0）。
+pub(crate) async fn quarantine_count(
+    workspace: &str,
+    ctx: &crate::ws_router::RequestContext,
+) -> Option<u64> {
+    #[cfg(feature = "memory")]
+    if let Some(mgr) = ctx.state.memory_manager.as_ref()
+        && mgr.is_vector_enabled()
+    {
+        return mgr.list_quarantined().await.ok().map(|v| v.len() as u64);
+    }
+    let jsonl_path = vector_store_jsonl_path(workspace);
+    let content = std::fs::read_to_string(&jsonl_path).ok()?;
+    Some(
+        content
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                if line.is_empty() {
+                    return None;
+                }
+                serde_json::from_str::<serde_json::Value>(line).ok()
+            })
+            // 章位键字面量与 META_QUARANTINE 同源（该 const cfg(memory) 门控，
+            // 本函数两 feature 形态共用 fallback 臂）。
+            .filter(|e| {
+                e.get("metadata")
+                    .and_then(|m| m.get("quarantine"))
+                    .is_some()
+            })
+            .count() as u64,
+    )
+}
+
 /// Read the `memory.enabled` field from the main config.json.
 fn read_main_switch(home: &str) -> bool {
     let cfg_path = PathBuf::from(home).join("config.json");

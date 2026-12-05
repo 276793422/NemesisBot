@@ -551,6 +551,7 @@ fn test_approval_responder_is_object_safe() {
             _request_id: &str,
             _approved: bool,
             _always: bool,
+            _task_scope: bool,
             _note: Option<String>,
         ) -> Result<bool, String> {
             Ok(true)
@@ -561,7 +562,7 @@ fn test_approval_responder_is_object_safe() {
     }
     // trait 对象可持有（nemesis-web 经 agent_loop 槽触达的形态）。
     let r: std::sync::Arc<dyn ApprovalResponder> = std::sync::Arc::new(Dummy);
-    assert!(r.respond("x", true, false, None).unwrap());
+    assert!(r.respond("x", true, false, false, None).unwrap());
     assert!(r.pending().is_empty());
 }
 

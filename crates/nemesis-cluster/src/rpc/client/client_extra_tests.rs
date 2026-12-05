@@ -1691,3 +1691,182 @@ async fn test_s4_auth_client_decrypt_garbage_response_fails() {
     }
     assert_eq!(server.requests.load(Ordering::SeqCst), 1);
 }
+
+// ===========================================================================
+// #34：节点签名注入（dispatch 咽喉 step 0.5）
+// ===========================================================================
+
+mod node_sig_inject {
+    use super::*;
+    use crate::config_loader::NodeSigMode;
+    use crate::roaming::mandate::{MandateKeyFile, now_unix, signing_key_from_hex};
+    use crate::roaming::node_sig::{NodeSigPolicy, NodeSigSigner, extract_sig};
+    use crate::roaming::trust::mandate_pin_forced;
+    use p256::ecdsa::SigningKey;
+    use rand::rngs::OsRng;
+    use std::path::PathBuf;
+
+    fn ns_temp_ws(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("nb_l13b_ns_inject_{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn ns_key_file(tag: &str) -> MandateKeyFile {
+        let sk = SigningKey::random(&mut OsRng);
+        MandateKeyFile {
+            private_key: hex::encode(sk.to_bytes().as_slice()),
+            public_key: hex::encode(crate::roaming::mandate::public_key_bytes(
+                sk.verifying_key(),
+            )),
+            created_at: format!("test-{tag}"),
+        }
+    }
+
+    fn ns_request(payload: serde_json::Value) -> RPCRequest {
+        RPCRequest {
+            id: "req-ns-1".into(),
+            action: ActionType::Known(KnownAction::PeerChat),
+            payload,
+            source: "node-a".into(),
+            target: Some("node-b".into()),
+        }
+    }
+
+    #[test]
+    fn ns_inject_no_signer_leaves_payload_untouched() {
+        let client = RpcClient::new();
+        let mut req = ns_request(serde_json::json!({"task_id": "t-1"}));
+        let before = req.payload.clone();
+        client.inject_node_sig_if_needed(&mut req);
+        assert_eq!(req.payload, before, "签名器缺席 = 载荷零改动");
+        assert!(req.payload.get("_node_sig").is_none());
+    }
+
+    #[test]
+    fn ns_inject_inserts_verifiable_signature_a_to_b_closed_loop() {
+        let ws = ns_temp_ws("closed-loop");
+        let kf = ns_key_file("cl");
+        // B 端钉存 A 端公钥（announce 分发同语义）。
+        mandate_pin_forced(&ws, "node-a", &kf.public_key).unwrap();
+        let client = RpcClient::new();
+        client.set_node_sig_signer(Arc::new(NodeSigSigner::from_key_file(&kf).unwrap()));
+        let mut req = ns_request(serde_json::json!({"task_id": "t-1"}));
+        client.inject_node_sig_if_needed(&mut req);
+        req.payload.get("_node_sig").expect("签名键必须注入");
+        // B 端 dispatch 同款裁决：摘签 → check（Require 全链）。
+        let mut payload = req.payload.clone();
+        let extracted = extract_sig(&mut payload).expect("摘签");
+        let policy = NodeSigPolicy::new(ws.clone(), NodeSigMode::Require, 300);
+        policy
+            .check(
+                "node-a",
+                "node-b",
+                "req-ns-1",
+                "peer_chat",
+                &payload,
+                Some(&extracted),
+                now_unix(),
+            )
+            .expect("A 端注入签名必须被 B 端 policy 验过（闭环）");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn ns_inject_replaces_stale_signature() {
+        let ws = ns_temp_ws("stale");
+        let kf = ns_key_file("sr");
+        mandate_pin_forced(&ws, "node-a", &kf.public_key).unwrap();
+        let client = RpcClient::new();
+        client.set_node_sig_signer(Arc::new(NodeSigSigner::from_key_file(&kf).unwrap()));
+        // 预置过期旧签（ts = now - 10_000，window 300 早已 Expired）。
+        let stale_body = crate::roaming::node_sig::NodeSigBody {
+            v: 1,
+            from: "node-a".into(),
+            to: "node-b".into(),
+            id: "req-ns-1".into(),
+            action: "peer_chat".into(),
+            ts: now_unix().saturating_sub(10_000),
+            ph: "00".repeat(32),
+        };
+        let stale_sig = serde_json::to_value(
+            crate::roaming::node_sig::sign_node_sig(
+                &stale_body,
+                &signing_key_from_hex(&kf.private_key).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut req = ns_request(serde_json::json!({"task_id": "t-2"}));
+        req.payload
+            .as_object_mut()
+            .unwrap()
+            .insert("_node_sig".into(), stale_sig);
+        // inject：幂等新签——旧签被摘除，新签对剥签后载荷。
+        client.inject_node_sig_if_needed(&mut req);
+        // B 端裁决：新签在现时窗内必须验过（旧签若未摘除会 Expired 拒）。
+        let mut payload = req.payload.clone();
+        let extracted = extract_sig(&mut payload).expect("新签在场");
+        assert_ne!(
+            extracted.get("ph").and_then(|v| v.as_str()),
+            Some(stale_body.ph.as_str()),
+            "新签摘要必须对应剥签后载荷（非旧签残留）"
+        );
+        let policy = NodeSigPolicy::new(ws.clone(), NodeSigMode::Verify, 300);
+        policy
+            .check(
+                "node-a",
+                "node-b",
+                "req-ns-1",
+                "peer_chat",
+                &payload,
+                Some(&extracted),
+                now_unix(),
+            )
+            .expect("幂等新签必须通过时窗/摘要全链");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn ns_inject_non_object_payload_skipped() {
+        let kf = ns_key_file("no");
+        let client = RpcClient::new();
+        client.set_node_sig_signer(Arc::new(NodeSigSigner::from_key_file(&kf).unwrap()));
+        // 数组载荷 = 无法承载签名键，跳过（verify 侧缺失同语义放行）。
+        let mut req = ns_request(serde_json::json!([1, 2, 3]));
+        client.inject_node_sig_if_needed(&mut req);
+        assert_eq!(
+            req.payload,
+            serde_json::json!([1, 2, 3]),
+            "非对象载荷零改动"
+        );
+    }
+
+    #[test]
+    fn wire_action_string_matches_wire_from_request_for_all_actions() {
+        let actions = [
+            ActionType::Known(KnownAction::PeerChat),
+            ActionType::Known(KnownAction::PeerChatCallback),
+            ActionType::Known(KnownAction::ForgeShare),
+            ActionType::Known(KnownAction::Ping),
+            ActionType::Known(KnownAction::Status),
+            ActionType::Custom("diagnostics.query".into()),
+        ];
+        for action in actions {
+            let req = RPCRequest {
+                id: "req-x".into(),
+                action: action.clone(),
+                payload: serde_json::json!({}),
+                source: "node-a".into(),
+                target: Some("node-b".into()),
+            };
+            assert_eq!(
+                super::super::wire_action_string(&action),
+                super::super::wire_from_request(&req).action,
+                "签名绑定 action 与线上字节必须同源（单一真相源防漂移）"
+            );
+        }
+    }
+}

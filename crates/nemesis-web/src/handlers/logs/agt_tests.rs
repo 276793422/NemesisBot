@@ -737,6 +737,37 @@ fn agt_audit_chain_segment_collection_arms() {
 }
 
 #[cfg(feature = "security")]
+#[test]
+fn agt_audit_chain_envelope_lines_skipped_in_direct_reader() {
+    // #59 静态加密：直读者逐行 decrypt_line——明文行零拷贝放行（既有
+    // 断言不漂移）；信封行 ct 为乱码（无论 provider 态 AEAD 必失败或
+    // 解出非 UTF-8 → 原串放行）+ 损坏 nonce（长度非法，解码侧闸拦，
+    // 不炸读者进程）→ 解析失败 = 诚实跳过，不误计。
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("audit_chain.jsonl");
+    let e1 = agt_audit_event(&"0".repeat(64), "plain-op");
+    std::fs::write(
+        &main,
+        format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::to_string(&e1).unwrap(),
+            r#"{"enc":"a256gcm","kid":"audit_chain","nonce":"QUJDRA==","ct":"bm90LXJlYWwtY2lwaGVydGV4dA=="}"#,
+            r#"{"enc":"a256gcm","kid":"audit_chain","nonce":"!!!","ct":"@@@"}"#,
+            "not-json-at-all",
+        ),
+    )
+    .unwrap();
+
+    let events = read_all_audit_events(&main);
+    assert_eq!(
+        events.len(),
+        1,
+        "envelope lines (undecryptable/corrupt) skipped; plaintext parsed"
+    );
+    assert_eq!(events[0].operation, "plain-op");
+}
+
+#[cfg(feature = "security")]
 #[tokio::test]
 async fn agt_chain_list_prev_hash_mismatch_break_reason() {
     let dir = tempfile::tempdir().unwrap();

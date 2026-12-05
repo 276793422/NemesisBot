@@ -1265,6 +1265,34 @@ impl AgentLoop {
             response
         };
 
+        // W6 #17/#18/#19（2026-12-05）：内容安全出站审查（#18 词表快路径
+        // → #17 规范化审核端点 → #19 分类代答模板替换，默认关）——W1
+        // 复扫之后、#50 语义审查之前同闸位（终局回复才审；回执/错误文案
+        // 不背）。裸键 security.content_safety 段配置（endpoint 非空或
+        // 词表非空才启用）；命中落审计链（hash-only）+ #53 告警。
+        // 命中替换后短路 #50：省一次 LLM judge，且代答模板本身无需语义
+        // 审查（内容未变才进 #50）。
+        #[cfg(feature = "security")]
+        let response = if err.is_none() && !receipt {
+            let before = response.clone();
+            let after = chat_guard_scan::content_safety_outbound(
+                self.security.security_plugin.as_deref(),
+                response,
+            )
+            .await;
+            if after == before {
+                chat_guard_scan::semantic_review_outbound(
+                    self.security.security_plugin.as_deref(),
+                    after,
+                )
+                .await
+            } else {
+                after
+            }
+        } else {
+            response
+        };
+
         // 降级用户面标注（fallback 链末跳，按会话键取件——BUG-20261120-013）：
         // 仅终局回复（非回执、非错误文案）消费**本会话键**的注记——排队
         // 回执/slash 确认（receipt=true）与错误文案（err=Some）既不背标注

@@ -860,6 +860,57 @@ pub fn resolve_result_scan(cfg: Option<&serde_json::Value>) -> ResultScanMode {
     }
 }
 
+/// #28 敏感级路由（W5）：raw config JSON 读取 `security.data_routing.enabled`
+/// （缺省 **false**——路由闸开了才有约束，缺省零行为变化；typed 字段
+/// [`sections::misc::DataRoutingConfig`] 与本解析共用缺省值）。
+pub fn resolve_data_routing(cfg: Option<&serde_json::Value>) -> bool {
+    cfg.and_then(|v| v.get("security"))
+        .and_then(|s| s.get("data_routing"))
+        .and_then(|s| s.get("enabled"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false)
+}
+
+/// #27 数据驻留策略（W6）：raw config JSON 读取 `security.data_residency`
+/// 段（enabled / allowed_regions / action）。缺省 = 关（零行为变化）。
+/// action 解析：`"warn"` → 只告警放行；其余（block/空/未知）→ 拦截
+///（保护优先缺省，与 DataResidencyConfig 文档同向）。typed 字段
+/// [`sections::misc::DataResidencyConfig`] 与本解析共用缺省值。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DataResidencyPolicy {
+    pub enabled: bool,
+    pub allowed_regions: Vec<String>,
+    /// true = 违规事件放行但审计 + #53 告警（warn 档）；false = 拦截。
+    pub warn_only: bool,
+}
+
+pub fn resolve_data_residency(cfg: Option<&serde_json::Value>) -> DataResidencyPolicy {
+    let sec = cfg
+        .and_then(|v| v.get("security"))
+        .and_then(|s| s.get("data_residency"));
+    DataResidencyPolicy {
+        enabled: sec
+            .and_then(|s| s.get("enabled"))
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false),
+        allowed_regions: sec
+            .and_then(|s| s.get("allowed_regions"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().to_string())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        warn_only: sec
+            .and_then(|s| s.get("action"))
+            .and_then(|x| x.as_str())
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case("warn")),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // #2 安全分级（W2 批，2026-11-20 拍板：三档基线按草案）
 // ---------------------------------------------------------------------------

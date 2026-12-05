@@ -270,6 +270,23 @@ pub trait BridgeSend: Send + Sync {
     >;
 }
 
+/// `ActionType` → wire action 字符串（单一真相源：[`wire_from_request`]
+/// 与节点签名绑定共用——签名绑定的 action 必须与线上字节逐字节一致，
+/// 两处各写一份 match 迟早漂移）。
+pub(crate) fn wire_action_string(action: &crate::rpc_types::ActionType) -> String {
+    match action {
+        crate::rpc_types::ActionType::Known(k) => match k {
+            crate::rpc_types::KnownAction::PeerChat => "peer_chat",
+            crate::rpc_types::KnownAction::PeerChatCallback => "peer_chat_callback",
+            crate::rpc_types::KnownAction::ForgeShare => "forge_share",
+            crate::rpc_types::KnownAction::Ping => "ping",
+            crate::rpc_types::KnownAction::Status => "status",
+        }
+        .to_string(),
+        crate::rpc_types::ActionType::Custom(s) => s.clone(),
+    }
+}
+
 /// `RPCRequest` → `WireMessage` 请求帧。TCP 路径与桥路径共用——同一请求
 /// 在两条路径下的线上字节语义一致（action 映射/from/to/id 全同）。
 pub(crate) fn wire_from_request(request: &RPCRequest) -> WireMessage {
@@ -279,17 +296,7 @@ pub(crate) fn wire_from_request(request: &RPCRequest) -> WireMessage {
         msg_type: "request".into(),
         from: request.source.clone(),
         to: request.target.clone().unwrap_or_default(),
-        action: match &request.action {
-            crate::rpc_types::ActionType::Known(k) => match k {
-                crate::rpc_types::KnownAction::PeerChat => "peer_chat",
-                crate::rpc_types::KnownAction::PeerChatCallback => "peer_chat_callback",
-                crate::rpc_types::KnownAction::ForgeShare => "forge_share",
-                crate::rpc_types::KnownAction::Ping => "ping",
-                crate::rpc_types::KnownAction::Status => "status",
-            },
-            crate::rpc_types::ActionType::Custom(s) => s.as_str(),
-        }
-        .into(),
+        action: wire_action_string(&request.action),
         payload: request.payload.clone(),
         timestamp: chrono::Local::now().timestamp(),
         error: String::new(),
@@ -381,6 +388,10 @@ pub struct RpcClient {
     /// `None` = 不签名（sign_enabled=false 或密钥不可用）——出站 payload 与
     /// 旧版逐字节一致（开关即回滚）。RwLock 因装配晚于构造（同 bridge_transport）。
     mandate_signer: RwLock<Option<Arc<crate::roaming::mandate::MandateSigner>>>,
+    /// #34：节点签名器（gateway 装配期注入一次；密钥复用 mandate_key.json）。
+    /// `None` = 不签名（sign_enabled=false 或密钥不可用）——出站 payload 与
+    /// 旧版逐字节一致（开关即回滚）。
+    node_signer: RwLock<Option<Arc<crate::roaming::node_sig::NodeSigSigner>>>,
 }
 
 impl RpcClient {
@@ -401,6 +412,7 @@ impl RpcClient {
             roaming_dialer: RwLock::new(None),
             roaming_pool: Arc::new(super::roaming_pool::RoamingSessionPool::new()),
             mandate_signer: RwLock::new(None),
+            node_signer: RwLock::new(None),
         }
     }
 
@@ -490,6 +502,19 @@ impl RpcClient {
             .map(|s| (s.public_key.clone(), s.key_fp.clone()))
     }
 
+    /// #34：注入节点签名器（gateway 装配期；重复调用 = 覆盖）。
+    pub fn set_node_sig_signer(&self, signer: Arc<crate::roaming::node_sig::NodeSigSigner>) {
+        *self.node_signer.write() = Some(signer);
+    }
+
+    /// 节点签名器状态查询（`cluster status` 显示面）。
+    pub fn node_sig_signer_state(&self) -> Option<(String, String)> {
+        self.node_signer
+            .read()
+            .clone()
+            .map(|s| (s.public_key.clone(), s.key_fp.clone()))
+    }
+
     // -- High-level API -------------------------------------------------------
 
     /// b（三期）：mandate 签名注入 step 0（dispatch 咽喉）。
@@ -530,6 +555,45 @@ impl RpcClient {
                     request_id = %request.id,
                     error = %e,
                     "[RpcClient] mandate 签名失败，本次派发不带 mandate（兼容放行）"
+                );
+            }
+        }
+    }
+
+    /// #34：节点签名注入 step 0.5（dispatch 咽喉，**mandate 注入之后**——
+    /// 签名摘要覆盖含 mandate 在内的全部载荷）。每条出站请求都签（含
+    /// 探针/结果查询/回调；服务端 ping 免验故 ping 带不带签名都放行）。
+    /// 绑定四元组 (from,to,id,action) 与 [`wire_from_request`] 同源
+    /// （`wire_action_string` 单点）；载荷非对象 = 无法承载签名键，跳过
+    /// （verify 侧对缺失同语义放行）。先摘旧签再插新签（**幂等新签**）：
+    /// 同一 request 对象重试复用时旧 ts 签名被覆盖，对端不会因旧签名过期
+    /// 误拒合法重试——签名失败时同样保持无签名态（不留过期旧签）。
+    /// 签名器缺席 = 不注入（payload 与旧版逐字节一致）；签名失败 = 诚实
+    /// 放行 + warn（mandate 同纪律：宁可不签，不冒充）。pub(crate) 供
+    /// 单测免网络直测注入判定。
+    pub(crate) fn inject_node_sig_if_needed(&self, request: &mut RPCRequest) {
+        let Some(signer) = self.node_signer.read().clone() else {
+            return;
+        };
+        if !request.payload.is_object() {
+            return;
+        }
+        let action = wire_action_string(&request.action);
+        let to = request.target.clone().unwrap_or_default();
+        // 幂等新签：先摘旧签（无论后续成败——失败时保持无签名态）。
+        let _ = crate::roaming::node_sig::extract_sig(&mut request.payload);
+        match signer.sign_for_request(&request.source, &to, &request.id, &action, &request.payload)
+        {
+            Ok(sig) => {
+                if let Some(obj) = request.payload.as_object_mut() {
+                    obj.insert(crate::roaming::node_sig::PAYLOAD_KEY.to_string(), sig);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    request_id = %request.id,
+                    error = %e,
+                    "[RpcClient] 节点签名失败，本次请求不带签名（兼容放行）"
                 );
             }
         }
@@ -598,6 +662,8 @@ impl RpcClient {
         // verify 模式对缺失 mandate 放行）。逻辑抽成
         // [`Self::inject_mandate_if_needed`]——单测免网络直测注入判定。
         self.inject_mandate_if_needed(&mut request);
+        // #34：节点签名注入（step 0.5，mandate 之后——签名覆盖 mandate）。
+        self.inject_node_sig_if_needed(&mut request);
 
         // 1. Rate limiting (async retry matching Go's blocking Acquire)
         if let Err(e) = self.rate_limiter.acquire_async(peer_id).await {

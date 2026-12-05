@@ -1373,6 +1373,7 @@ fn test_scan_skill_security_disabled_is_noop() {
         builtin_skills: PathBuf::from("/nonexistent/builtin"),
         enable_security: false,
         linter: None,
+        disabled: parking_lot::RwLock::new(std::collections::HashSet::new()),
     };
     let mut info = SkillInfo {
         name: "x".to_string(),
@@ -1402,6 +1403,7 @@ fn test_scan_skill_security_without_linter_is_noop() {
         builtin_skills: PathBuf::from("/nonexistent/builtin"),
         enable_security: true,
         linter: None,
+        disabled: parking_lot::RwLock::new(std::collections::HashSet::new()),
     };
     let mut info = SkillInfo {
         name: "x".to_string(),

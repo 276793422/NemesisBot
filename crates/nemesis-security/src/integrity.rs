@@ -14,6 +14,11 @@ use std::path::{Path, PathBuf};
 /// 版本必须同时改本常量与 `compute_event_hash` 的对应 `>=` 臂。
 pub const MAX_SUPPORTED_HASH_VERSION: u8 = 3;
 
+/// #59 静态加密组件名（信封 `kid` 字段 / `security.storage_encryption.
+/// components` 值域；`nemesis_utils::storage_enc` 的 encrypt/decrypt 都
+/// 以此寻 DEK——`vault:storage/audit_chain` 别名条目）。
+pub(crate) const STORAGE_ENC_COMPONENT: &str = "audit_chain";
+
 /// Audit event for the integrity chain.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
@@ -324,13 +329,17 @@ impl AuditChain {
         // 盘脱节：verify 按盘上行链式校验从此必 FAIL，事发时刻零可见。
         let json = serde_json::to_string(&event)
             .map_err(|e| format!("audit event serialize failed: {e}"))?;
+        // #59 静态加密：信封包在整行外侧（hash 公式零改动——哈希在
+        // compute_event_hash 已对明文字段算完）。闸关/DEK 缺席 = 原样
+        // 明文落盘（storage_enc 降级纪律）。
+        let line = nemesis_utils::storage_enc::encrypt_line(STORAGE_ENC_COMPONENT, &json);
         if let Err(e) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&storage_path)
             .and_then(|mut f| {
                 use std::io::Write;
-                writeln!(f, "{json}")
+                writeln!(f, "{line}")
             })
         {
             tracing::error!(
@@ -738,6 +747,9 @@ impl AuditChain {
         if self.config.storage_path.exists()
             && let Ok(content) = std::fs::read_to_string(&self.config.storage_path)
         {
+            // #59 静态加密：解密后再解析（导出物是明文 JSON——外部可
+            // 验证形态，导出即脱密是导出语义的一部分）。
+            let content = nemesis_utils::storage_enc::decrypt_content(&content);
             for line in content.lines() {
                 if let Ok(event) = serde_json::from_str::<AuditEvent>(line) {
                     all_events.push(event);
@@ -757,6 +769,8 @@ impl AuditChain {
             segment_files.sort();
             for path in segment_files {
                 if let Ok(content) = std::fs::read_to_string(&path) {
+                    // #59 静态加密：同主文件——解密后再解析。
+                    let content = nemesis_utils::storage_enc::decrypt_content(&content);
                     for line in content.lines() {
                         if let Ok(event) = serde_json::from_str::<AuditEvent>(line) {
                             all_events.push(event);
@@ -798,7 +812,10 @@ impl AuditChain {
         use std::io::Write;
         for event in &events {
             let json = serde_json::to_string(event).map_err(|e| e.to_string())?;
-            writeln!(f, "{}", json).map_err(|e| e.to_string())?;
+            // #59 静态加密：回写进在链存储走同款信封（与 append 单点
+            // 同源——导出文件本身仍是明文 JSON，导入侧 serde 直读不变）。
+            let line = nemesis_utils::storage_enc::encrypt_line(STORAGE_ENC_COMPONENT, &json);
+            writeln!(f, "{line}").map_err(|e| e.to_string())?;
         }
 
         Ok(count)
@@ -872,6 +889,10 @@ impl AuditChain {
             };
             let mut lines_this_seg: u64 = 0;
             if let Ok(content) = std::fs::read_to_string(&path) {
+                // #59 静态加密：信封行先解密再解析（明文行零拷贝放行，
+                // 新旧行平滑共存）。DEK 不可用时信封行原样放行 → 解析
+                // 失败跳行 → 计数失配/verify 红（诚实可见，不假绿）。
+                let content = nemesis_utils::storage_enc::decrypt_content(&content);
                 for line in content.lines() {
                     if let Ok(event) = serde_json::from_str::<AuditEvent>(line) {
                         total += 1;
@@ -917,6 +938,8 @@ impl AuditChain {
 
         for path in files {
             if let Ok(content) = std::fs::read_to_string(&path) {
+                // #59 静态加密：同 load_segments——解密后再解析。
+                let content = nemesis_utils::storage_enc::decrypt_content(&content);
                 for line in content.lines() {
                     if let Ok(event) = serde_json::from_str::<AuditEvent>(line) {
                         if count == index {
@@ -1011,6 +1034,8 @@ impl AuditChain {
                 break;
             }
             if let Ok(content) = std::fs::read_to_string(&path) {
+                // #59 静态加密：同 load_segments——解密后再解析。
+                let content = nemesis_utils::storage_enc::decrypt_content(&content);
                 for line in content.lines() {
                     if let Ok(event) = serde_json::from_str::<AuditEvent>(line) {
                         events.push(event);
@@ -1113,24 +1138,27 @@ fn heal_segment_tail(path: &Path) -> Result<TailHeal, String> {
     let mut residue = vec![0u8; residue_len];
     f.read_exact(&mut residue)
         .map_err(|e| format!("heal read: {e}"))?;
-    // ① 残迹整体是完整事件 → 补换行恢复（证据零丢失）。
-    if let Ok(s) = std::str::from_utf8(&residue)
-        && let Ok(event) = serde_json::from_str::<AuditEvent>(s.trim_end_matches('\r'))
-    {
-        let mut af = std::fs::OpenOptions::new()
-            .append(true)
-            .open(path)
-            .map_err(|e| format!("heal open: {e}"))?;
-        use std::io::Write as _;
-        af.write_all(b"\n")
-            .map_err(|e| format!("heal newline: {e}"))?;
-        let _ = af.sync_all();
-        tracing::warn!(
-            target: "nemesis_security::integrity",
-            segment = %path.display(),
-            "[AuditChain] 撕裂尾自愈：尾区为丢换行的完整事件，已补换行恢复"
-        );
-        return Ok(TailHeal::Restored(Box::new(event)));
+    // ① 残迹整体是完整事件 → 补换行恢复（证据零丢失）。#59 静态加密：
+    // 信封行先解密再解析——DEK 可用则撕裂事件照常恢复；DEK 不可用 =
+    // 解析失败落 ② 截断（诚实丢弃，不可解密的事件无法自愈）。
+    if let Ok(s) = std::str::from_utf8(&residue) {
+        let plain = nemesis_utils::storage_enc::decrypt_line(s.trim_end_matches('\r'));
+        if let Ok(event) = serde_json::from_str::<AuditEvent>(plain.trim()) {
+            let mut af = std::fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .map_err(|e| format!("heal open: {e}"))?;
+            use std::io::Write as _;
+            af.write_all(b"\n")
+                .map_err(|e| format!("heal newline: {e}"))?;
+            let _ = af.sync_all();
+            tracing::warn!(
+                target: "nemesis_security::integrity",
+                segment = %path.display(),
+                "[AuditChain] 撕裂尾自愈：尾区为丢换行的完整事件，已补换行恢复"
+            );
+            return Ok(TailHeal::Restored(Box::new(event)));
+        }
     }
     // ② 截到最后 '\n'（残迹随截丢弃，丢弃量可观测）。
     let af = std::fs::OpenOptions::new()

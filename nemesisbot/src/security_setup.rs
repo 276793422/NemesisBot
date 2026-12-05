@@ -224,6 +224,12 @@ pub(crate) async fn build_security_plugin_with(
     home: &std::path::Path,
     security_enabled: bool,
 ) -> Option<Arc<nemesis_security::pipeline::SecurityPlugin>> {
+    // 静态加密装配（#59，W3 批二）：在主闸裁决**之前**——它有独立的
+    // 显式开关（security.storage_encryption.enabled），不受 security.level/
+    // enabled 管辖（off 档是管线语义；落盘加密是独立的用户意志）。DEK
+    // provision + provider 注册在安全插件构造前完成，链/日志首笔写入
+    // 即走信封。
+    crate::storage_enc_setup::setup(home);
     if !security_enabled {
         info!("[Security] plugin disabled by configuration");
         return None;
@@ -574,8 +580,22 @@ pub(crate) async fn build_security_plugin_with(
 
 /// `security` feature 编译掉时的空桩：headless `run` 与 gateway 共用同一
 /// 调用点，返回 `None` = 无安全插件（与 feature 裁剪语义一致）。
+/// 静态加密配置显式开启时诚实 WARN（feature off = vault 无宿主，DEK
+/// 无处安放——明文照旧，不静默吞配置）。
 #[cfg(not(feature = "security"))]
-pub(crate) async fn build_security_plugin(_home: &std::path::Path) -> Option<()> {
+pub(crate) async fn build_security_plugin(home: &std::path::Path) -> Option<()> {
+    if read_home_config_raw(home)
+        .as_ref()
+        .and_then(|v| v.get("security"))
+        .and_then(|v| v.get("storage_encryption"))
+        .and_then(|v| v.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        tracing::warn!(
+            "[StorageEnc] security.storage_encryption.enabled=true 但 security feature 未编译——静态加密不可用，明文照旧"
+        );
+    }
     None
 }
 
@@ -787,6 +807,13 @@ pub(crate) fn parse_rules(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
+            // （#37 实例级权限）资源实例约束：缺键 = 空 = 任意实例（旧
+            // 行为）；非空走 auditor 资源闸（match_resource_rule 通配）。
+            resource: item
+                .get("resource")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
         });
     }
     rules
@@ -864,6 +891,57 @@ pub(crate) fn load_security_rules(
     if let Some(mode) = config.get("guardian_mode").and_then(|v| v.as_str()) {
         plugin.set_guardian_mode(mode);
         info!("[Security] guardian_mode: {}", mode);
+    }
+
+    // （W5 #50）出侧语义风险审查（guardian 出侧版，默认 false）：
+    // 覆盖面开关 + 故障姿态开关，键存在才注入——缺键 = false = 审查器
+    // 不装配（零 LLM 成本）。装配点（gateway set_output_reviewer）与
+    // 消费点（agent loop finish_message semantic_review_outbound）同读
+    // plugin 上这一份。
+    if let Some(enabled) = config
+        .get("output_semantic_review")
+        .and_then(|v| v.as_bool())
+    {
+        plugin.set_output_semantic_review(enabled);
+        info!("[Security] output_semantic_review: {}", enabled);
+    }
+    if let Some(policy) = config
+        .get("output_review_failure_policy")
+        .and_then(|v| v.as_str())
+    {
+        plugin.set_output_review_failure_policy(policy);
+        info!("[Security] output_review_failure_policy: {}", policy);
+    }
+
+    // （W6 #17/#18/#19）内容安全出站审查（默认关）：裸 JSON 键
+    // `content_safety` 段（object）整体注入——endpoint（规范化审核端点，
+    // 非空启用）/ timeout_ms / failure_policy（open|closed）/ wordlist
+    //（#18 本地词表）/ templates（#19 代答模板覆盖）/ max_chars。键存在
+    // 才注入；形状非法 loud WARN + 跳过（不猜不静默）；endpoint 非空时
+    // 同步装配 HTTP 审查器（set_content_safety_config 内）；is_enabled
+    // =false 时诚实 log（配了段但既无端点也无词表 = 不启用）。
+    if let Some(v) = config.get("content_safety") {
+        match serde_json::from_value::<nemesis_security::content_safety::ContentSafetyConfig>(
+            v.clone(),
+        ) {
+            Ok(cs) => {
+                let enabled = cs.is_enabled();
+                plugin.set_content_safety_config(cs);
+                if enabled {
+                    info!("[Security] content_safety: enabled");
+                } else {
+                    info!(
+                        "[Security] content_safety segment present but disabled (no endpoint, no wordlist)"
+                    );
+                }
+            }
+            Err(e) => {
+                warn!(
+                    "[Security] content_safety 段形状非法，已跳过（不启用）: {}",
+                    e
+                );
+            }
+        }
     }
 
     // File rules
@@ -1024,7 +1102,63 @@ pub(crate) fn load_security_rules(
         info!("[Security] registry_rules loaded");
     }
 
+    // （#38 链式访问控制）链条声明表：顶层键 `chains`（可选数组）。解析
+    // 后 set_chains 热注入；空/缺键 = 功能关（旧行为字节不变）。
+    if let Some(chains) = config.get("chains").and_then(|v| v.as_array()) {
+        let parsed = parse_chains(chains);
+        let kept = parsed.len();
+        plugin.set_chains(parsed);
+        info!("[Security] chains loaded ({} rules)", kept);
+    }
+
     info!("[Security] config loaded from {}", config_path.display());
+}
+
+/// （#38 链式访问控制）解析 `chains` 数组：四维 glob 字段全部可选（缺键
+/// = 空 = 该维度不约束），`tool` 是适用域锚点——空 tool 条目 loud WARN
+/// 跳过（不进 runtime，否则该条要么永不适用要么被误当全局）。
+#[cfg(feature = "security")]
+pub(crate) fn parse_chains(
+    value: &[serde_json::Value],
+) -> Vec<nemesis_security::pipeline::ChainRule> {
+    let mut chains = Vec::new();
+    for (idx, item) in value.iter().enumerate() {
+        let tool = item
+            .get("tool")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if tool.is_empty() {
+            warn!(
+                "[Security] chains[{idx}] 缺少 tool 字符串字段（适用域锚点），已跳过（请补 tool，如 \"web_fetch\" / \"mcp_*\"）"
+            );
+            continue;
+        }
+        chains.push(nemesis_security::pipeline::ChainRule {
+            tool,
+            resource: item
+                .get("resource")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            user: item
+                .get("user")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            source: item
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            comment: item
+                .get("comment")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    chains
 }
 
 /// Load scanner full config from `config.scanner.json`.

@@ -1403,6 +1403,9 @@ impl GatewayCtx {
                 .to_string();
             let loader =
                 nemesis_skills::loader::SkillsLoader::new(&workspace_str, &global_skills_str, "");
+            // #56 处置联动：config 预置禁用清单播种（security.response.disable_skill
+            // 动作的持久真相源 agents.skills_disabled——重启后 loader 重建时恢复禁用态）。
+            loader.seed_disabled(&cfg.agents.skills_disabled);
             info!(
                 "[Gateway] Skills loader created (workspace={}, global_skills={})",
                 workspace_str, global_skills_str

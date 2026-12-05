@@ -38,6 +38,11 @@ pub mod config;
 /// wire 接线在 rpc/client（A 端签名注入）与 rpc/peer_chat_handler（B 端
 /// 前置闸）。
 pub mod mandate;
+/// #34：节点签名（传输层短效令牌——每请求 P2P 自签）——数据形态 +
+/// 密码学内核（复用 mandate 身份钥/TOFU 钉存/P-256 原语）；wire 接线在
+/// rpc/client（A 端每请求签名注入）与 rpc/server（B 端 dispatch 单一
+/// 漏斗验签）。
+pub mod node_sig;
 /// C-ABI 桥（QUIC 插件化控制面 + 连接面）：插件句柄槽 +
 /// spawn_blocking 调用 + 三态裁决 + 成员回流漏斗 + dial/accept 交接与
 /// 端点启停。依赖 `nemesis-plugin`（optional，随本 feature）。

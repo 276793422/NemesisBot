@@ -837,6 +837,261 @@ pub struct SecurityFlagConfig {
     /// 告警」规则、cooldown 60s、budget 20/min）。见 [`SecurityAlertsConfig`]。
     #[serde(default)]
     pub alerts: Option<SecurityAlertsConfig>,
+    /// #56 处置联动（W3 批二）：高危事件窗口 → 四自动处置动作。None =
+    /// 全默认（**enabled=false——自动处置有误伤面，保守起步**）。见
+    /// [`SecurityResponseConfig`]。
+    #[serde(default)]
+    pub response: Option<SecurityResponseConfig>,
+    /// #12 环境基线核查（W3 批二）：OS/敏感文件 ACL/声明端口/外部依赖
+    /// 版本线/沙盒健康度五族检查。None = 全默认（enabled=true、间隔 24h
+    /// ——观测面默认开）。见 [`BaselineConfig`]。
+    #[serde(default)]
+    pub baseline: Option<BaselineConfig>,
+    /// #54 行为统计基线（W5）：审计链 → 7 天滚动基线 → 阈值偏离检测
+    /// 与报告落盘。None = 全默认（enabled=true、间隔 1h——纯观测面）。
+    /// 见 [`BehaviorBaselineConfig`]。
+    #[serde(default)]
+    pub behavior_baseline: Option<BehaviorBaselineConfig>,
+    /// #28 敏感级路由（W5）：入站请求敏感级信号 × model_list `data_class`
+    /// 声明 → 路由闸。缺省关（零行为变化——开了才有约束）。
+    #[serde(default)]
+    pub data_routing: DataRoutingConfig,
+    /// #27 数据跨境（W6）：入站请求敏感级信号 × model_list `region`
+    /// 声明 × 允许区域集 → 跨境闸。缺省关（零行为变化）。
+    #[serde(default)]
+    pub data_residency: DataResidencyConfig,
+}
+
+/// #28 敏感级路由配置（`security.data_routing` 段，W5）。
+///
+/// 开启后：入站用户文本经 DLP + 凭据扫描产出请求敏感级（low/medium/high），
+/// 若活跃模型 `data_class` 声明低于该级 → 本轮请求被拒（诚实文案给达标
+/// 模型清单与 /model 提示；blocked 消息不进会话历史）。缺省 false =
+/// 扫描仍照常 log-only 记账（#26 入站语义不变），只是不拒绝。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DataRoutingConfig {
+    /// 总开关（Default = false = 零行为变化；derive 与 serde 缺省同向，
+    /// BUG-20261031-226 纪律）。
+    pub enabled: bool,
+}
+
+/// #27 数据跨境配置（`security.data_residency` 段，W6）。
+///
+/// 开启后：入站用户文本经 DLP + 凭据扫描产出请求敏感级（与 #28 同核），
+/// Medium/High 级请求若活跃模型 `region` 声明未申报或不在
+/// `allowed_regions` 允许集 → 跨境事件（`action=block` 缺省=本轮拒绝；
+/// `action=warn`=放行但审计链 + #53 告警记账——申报证据面）。Low 级
+/// （公开数据）不论区域放行。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DataResidencyConfig {
+    /// 总开关（Default = false = 零行为变化；derive 与 serde 缺省同向）。
+    pub enabled: bool,
+    /// 允许的数据驻留区域集（大小写不敏感比对；模型 `region` 声明命中
+    /// 任一条即视为区域内。空集 = 所有已申报区域都不在允许集——全拦，
+    /// 这是有意义的严格姿态不是配置错误）。
+    pub allowed_regions: Vec<String>,
+    /// 处置动作：`"block"`（缺省，本轮拒绝）| `"warn"`（放行 + 记账）。
+    /// 未知值回落缺省 block（保护优先）。
+    pub action: String,
+}
+
+/// #56 处置联动配置（`security.response` 段，W3 批二）。
+/// 触发源 = #53 事件流中 level ≥ HIGH 的事件（estop 触发 / turn_guard
+/// 熔断硬停 / 记忆隔离入区等既有告警事件族全部 High+ 级，自然落闸）。
+/// 窗口内高危事件数 ≥ [`Self::high_events_per_window`] 且未处于处置episode
+/// 时触发一轮处置（episode 锁：触发后同窗口不重复触发，窗口静默自然重臂）。
+///
+/// **四动作缺省全关**——自动处置有误伤面，保守起步；每次实际执行的动作
+/// 都落审计链（有链时）+ tracing WARN。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecurityResponseConfig {
+    /// 总闸（**缺省 false**——与四动作各自的键正交：总闸关 = 执行器整体
+    /// 不消费事件；总闸开但某动作关 = 只执行开了的动作）。
+    pub enabled: bool,
+    /// 动作①看板挂评论：对涉事节点当前 in_progress 的派发单挂系统评论
+    /// （事件 kind + 归因 + 会话锚点）。本节点侧评论本节点名下的单子；
+    /// master 收到 worker 暂停通知时按本节点本键决定是否代挂评论。
+    pub board_comment: bool,
+    /// 动作②worker 暂停派发：本节点加入 master 侧暂停注册表（board 派发
+    /// matcher 跳过）；恢复 = 手动 `nodes.resume`。单机部署 no-op。
+    pub pause_worker: bool,
+    /// 动作③自动禁用插件：窗口内 wasm 插件工具（`plugin.<slug>.*`）触发
+    /// 的事件 ≥ 阈值 → 涉事 slug 写 `config.plugin.wasm.json` enabled=false
+    /// （与既有 disable 同路径；运行中 gateway 的热摘除走既有 ToolSync
+    /// hook——本动作只写开关位，与 CLI enable/disable 同语义）。
+    pub disable_plugin: bool,
+    /// 动作④自动禁用技能：窗口内技能族工具（install_skill/skill_manage）
+    /// 触发的事件 ≥ 阈值 → 技能进 `agents.skills_disabled` 禁用清单
+    /// （loader 供给面过滤即时生效 + config.json 落盘重启保持）。
+    pub disable_skill: bool,
+    /// 触发阈值：窗口内 level ≥ HIGH 的事件数（缺省 3；0 视为缺省）。
+    pub high_events_per_window: u32,
+    /// 滚动窗口秒数（缺省 300；0 视为缺省）。窗口内条目按时间老化剪枝，
+    /// 窗口清空 = episode 复位（处置自然重臂）。
+    pub window_secs: u64,
+}
+
+impl SecurityResponseConfig {
+    /// 现读 config.json 的 `security.response` 段（BOM 剥除 + 缺段 = None +
+    /// 形态坏 = None）。缺省形态（未配置）是常态路径，纯读不落 WARN；
+    /// 读失败 = 视为关闭（处置诚实降级不误动作）。执行器（nemesisbot）与
+    /// WSAPI 投影（nemesis-web）同源消费——单一真相源，两处不各自手搓。
+    pub fn read_from(config_path: &std::path::Path) -> Option<Self> {
+        let raw = nemesis_utils::fsutil::read_config_string(config_path).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let section = v.pointer("/security/response")?.clone();
+        serde_json::from_value::<Self>(section).ok()
+    }
+
+    /// 阈值归一（0 视为缺省 3——「0 = 不限」在处置语境是危险语义，不提供）。
+    pub fn effective_threshold(&self) -> u32 {
+        if self.high_events_per_window == 0 {
+            3
+        } else {
+            self.high_events_per_window
+        }
+    }
+
+    /// 窗口秒数归一（0 视为缺省 300）。
+    pub fn effective_window_secs(&self) -> u64 {
+        if self.window_secs == 0 {
+            300
+        } else {
+            self.window_secs
+        }
+    }
+}
+
+/// #12 环境基线核查配置（`security.baseline` 段，W3 批二 2026-12-05）。
+///
+/// 观测面默认开（段缺席与段在键缺同向 true——BUG-20261109-035 方向纪律，
+/// 手写 `{"baseline": {}}` 不得静默关闭核查）。`interval_secs` 0/缺席 =
+/// 缺省 86400（24h）。`enabled=false` 只关 gateway 启动/周期两路；WSAPI
+/// `baseline.run` / CLI `security baseline` 手动触发不受闸（显式意志）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BaselineConfig {
+    /// 总闸（缺省 true——核查是纯观测面，不拦截不改动）。
+    pub enabled: bool,
+    /// 周期核查间隔秒数（缺省 86400；0 视为缺省）。
+    pub interval_secs: u64,
+}
+
+impl Default for BaselineConfig {
+    /// 与段缺席的消费点缺省同向（enabled=true；间隔 0 归一走
+    /// [`Self::effective_interval_secs`]）。
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_secs: 0,
+        }
+    }
+}
+
+impl BaselineConfig {
+    /// 现读 config.json 的 `security.baseline` 段（BOM 剥除 + 缺段 = None +
+    /// 形态坏 = None）。消费方（gateway 循环 / WSAPI 投影）同源——单一
+    /// 真相源，两处不各自手搓（SecurityResponseConfig::read_from 同款）。
+    pub fn read_from(config_path: &std::path::Path) -> Option<Self> {
+        let raw = nemesis_utils::fsutil::read_config_string(config_path).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let section = v.pointer("/security/baseline")?.clone();
+        serde_json::from_value::<Self>(section).ok()
+    }
+
+    /// 周期间隔归一（0 视为缺省 86400）。
+    pub fn effective_interval_secs(&self) -> u64 {
+        if self.interval_secs == 0 {
+            86_400
+        } else {
+            self.interval_secs
+        }
+    }
+}
+
+/// #54 行为统计基线配置（`security.behavior_baseline` 段，W5 2026-12-05）。
+///
+/// 审计链 → 7 天滚动基线（频率/类型/失败率三维；时长维度 v1 不做——
+/// 链无执行时长字段）→ 阈值偏离检测 → #53 事件流 + 报告落盘。
+/// 观测面默认开（段缺席与段内键缺同向 true——BUG-20261109-035 方向纪律）。
+/// `enabled=false` 只关 gateway 启动/周期两路；WSAPI `security.behavior.run`
+/// / CLI `security behavior` 手动触发不受闸（显式意志）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BehaviorBaselineConfig {
+    /// 总闸（缺省 true——统计是纯观测面，不拦截不改动）。
+    pub enabled: bool,
+    /// 周期分析间隔秒数（缺省 3600；0 视为缺省）。
+    pub interval_secs: u64,
+    /// 基线窗口天数（D-window..D-1 切片；缺省 7）。
+    pub window_days: u32,
+    /// 频率规则倍率：今日总数 > max(K × 活跃日均, 下限)。
+    pub freq_multiplier: f64,
+    /// 频率规则绝对下限（防小基线噪声）。
+    pub freq_floor_abs: u64,
+    /// 类型规则倍率：单类型今日数 > max(K × 类型活跃日均, 下限)。
+    pub type_multiplier: f64,
+    /// 类型规则绝对下限。
+    pub type_floor_abs: u64,
+    /// 失败率规则增量：今日率 ≥ 基线率 + delta。
+    pub fail_rate_delta: f64,
+    /// 失败率规则今日 denied 下限（防 1/1=100% 噪声）。
+    pub min_today_denies: u64,
+    /// 样本闸：基线窗口总事件数低于此值 = 建立期，全规则静默只落报告。
+    pub min_baseline_events: u64,
+}
+
+impl Default for BehaviorBaselineConfig {
+    /// 与段缺席的消费点缺省同向（enabled=true；间隔 0 归一走
+    /// [`Self::effective_interval_secs`]；阈值族缺省与
+    /// `nemesis_security::behavior::Thresholds::default` 字段同形）。
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_secs: 0,
+            window_days: 7,
+            freq_multiplier: 3.0,
+            freq_floor_abs: 20,
+            type_multiplier: 5.0,
+            type_floor_abs: 5,
+            fail_rate_delta: 0.25,
+            min_today_denies: 3,
+            min_baseline_events: 10,
+        }
+    }
+}
+
+impl BehaviorBaselineConfig {
+    /// 现读 config.json 的 `security.behavior_baseline` 段（BOM 剥除 +
+    /// 缺段 = None + 形态坏 = None）。消费方（gateway 循环 / WSAPI / CLI）
+    /// 同源——单一真相源（BaselineConfig::read_from 同款）。
+    pub fn read_from(config_path: &std::path::Path) -> Option<Self> {
+        let raw = nemesis_utils::fsutil::read_config_string(config_path).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let section = v.pointer("/security/behavior_baseline")?.clone();
+        serde_json::from_value::<Self>(section).ok()
+    }
+
+    /// 周期间隔归一（0 视为缺省 3600）。
+    pub fn effective_interval_secs(&self) -> u64 {
+        if self.interval_secs == 0 {
+            3600
+        } else {
+            self.interval_secs
+        }
+    }
+
+    /// 窗口天数归一（0 视为缺省 7；上限 90 防误配超长窗口拖慢切片）。
+    pub fn effective_window_days(&self) -> u32 {
+        if self.window_days == 0 {
+            7
+        } else {
+            self.window_days.min(90)
+        }
+    }
 }
 
 /// #53 安全事件流配置（`security.alerts` 段，W3 批一）。
@@ -912,6 +1167,11 @@ impl Default for SecurityFlagConfig {
             result_scan: default_result_scan_mode(),
             rate_limit: RateLimitConfig::default(),
             alerts: None,
+            response: None,
+            baseline: None,
+            behavior_baseline: None,
+            data_routing: DataRoutingConfig::default(),
+            data_residency: DataResidencyConfig::default(),
         }
     }
 }

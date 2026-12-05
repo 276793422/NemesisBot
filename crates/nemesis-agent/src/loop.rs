@@ -1645,6 +1645,14 @@ mod chat_guard_tests;
 // W1 #26/#45 效果面测试（真扫描器真秘密：脱敏必发生）。
 #[cfg(all(test, feature = "security"))]
 mod chat_guard_scan_tests;
+// W5 #50 出侧语义审查 agent 侧漏斗效果面测试（mock reviewer + 审计链
+// 零内容纪律 + 故障姿态双臂）。
+#[cfg(all(test, feature = "security"))]
+mod output_review_gate_tests;
+// W6 #17/#18/#19 内容安全出站审查 agent 侧漏斗效果面测试（mock fetcher +
+// hash-only 台账纪律 + 故障姿态双臂）。
+#[cfg(all(test, feature = "security"))]
+mod content_safety_gate_tests;
 // W1 #30 全局用量配额纯裁决测试（budget_breach 四维矩阵 + 窗口起点）。
 #[cfg(test)]
 mod usage_budget_guard_tests;

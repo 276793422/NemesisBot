@@ -188,6 +188,19 @@ pub struct SecurityPluginConfig {
     pub registry_rules: Vec<SecurityRule>,
 }
 
+/// （#38 链式访问控制）链条单条声明（runtime 形态；磁盘 typed 形态在
+/// `nemesis-config::sections::security::ChainRule`，security_setup 解析
+/// 时逐字段映射）。四维度 glob 词法 = `match_resource_rule`（`*` 通配、
+/// 元字符字面、大小写敏感）；`tool` 是适用域锚点（解析层 loud 拒空 tool）。
+#[derive(Debug, Clone, Default)]
+pub struct ChainRule {
+    pub tool: String,
+    pub resource: String,
+    pub user: String,
+    pub source: String,
+    pub comment: String,
+}
+
 impl Default for SecurityPluginConfig {
     fn default() -> Self {
         Self {
@@ -223,9 +236,17 @@ impl Default for SecurityPluginConfig {
     }
 }
 
+/// #41（W5 2026-12-05）：漂移信号表会话数上界——漂移是 turn 内短命
+/// 信号，512 并发会话远超现实部署形态；满逐任意键（同会话下一批次重写）。
+pub(crate) const SESSION_DRIFT_CAP: usize = 512;
+
 /// Security plugin - 8-layer pipeline.
 pub struct SecurityPlugin {
     config: SecurityPluginConfig,
+    /// （#38 链式访问控制）链条声明表。独立 RwLock（与 guardian_mode
+    /// 同款热 setter 形态）：装配点 = `load_security_rules` 按裸 JSON 键
+    /// `chains` 解析注入（所有规则同一注入点）；空 = 功能关。
+    chains: RwLock<Vec<ChainRule>>,
     auditor: Arc<SecurityAuditor>,
     injection_detector: Option<InjectionDetector>,
     command_guard: Option<CommandGuard>,
@@ -253,6 +274,39 @@ pub struct SecurityPlugin {
     /// 由 security_setup 按裸 JSON 键 `guardian_mode` 注入；装配点
     /// （gateway set_judge）与消费点（agent loop）同读此闸。
     guardian_mode: RwLock<String>,
+    /// #50 出侧语义审查器（guardian 出侧版，默认不装配）。final response
+    /// 交付前过一次 LLM 审查（编码泄密/规避式泄露/社工促成三类）。
+    /// 装配点（gateway set_output_reviewer）与消费点（agent loop
+    /// finish_message）同读 plugin 上这一份。
+    output_reviewer: RwLock<Option<Arc<dyn crate::output_review::OutputReviewer>>>,
+    /// #50 覆盖开关（默认关——每条终局回复一次 LLM 调用，成本由开启者
+    /// 承担）。由 security_setup 按裸 JSON 键 `output_semantic_review`
+    /// 注入；装配点与消费点同读。
+    output_semantic_review: RwLock<bool>,
+    /// #50 审查器故障姿态（"open" 缺省 = Err 放行 + WARN；"closed" =
+    /// Err 扣发 + WARN——保护优先）。由 security_setup 按裸 JSON 键
+    /// `output_review_failure_policy` 注入（键存在才注入，缺键 = open）。
+    output_review_failure_policy: RwLock<String>,
+    /// #41 通用授权决策器（W5 2026-12-05）：会话漂移信号表
+    ///（session_key → 本 turn 最坏 (tool,error) 签名连击数）。写方 =
+    /// agent loop（每批次 check_escalation 喂实时值；turn 开始清零——
+    /// TurnState 每 turn 重建，漂移语义 = turn 内）。读方 =
+    /// `policy_engine::drift_escalation_gate`（dispatch 安全段消费，
+    /// HIGH/CRITICAL 升格审批）。有界（CAP 512 会话，满逐任意键）。
+    session_drift: RwLock<std::collections::HashMap<String, u32>>,
+    /// #41：#2 安全分级档位快照（"" = 未注入 = basic 语义）。单一来源 =
+    /// `with_security_level`（与审计链盖章同源同值，无新配置键）——
+    /// policy_engine 按档位选漂移升格阈值。
+    policy_security_level: RwLock<String>,
+    /// #17/#18/#19 内容安全配置（W6 2026-12-05，默认 None = 关）。
+    /// 由 security_setup 按裸 JSON 键 `content_safety` 段注入；endpoint
+    /// 非空时构造器同步装配 HTTP 审查器（[`set_content_safety_config`]），
+    /// 测试可另注 mock（[`set_content_safety_fetcher`]）。消费点 =
+    /// agent loop finish_message `content_safety_outbound`。
+    content_safety: RwLock<Option<crate::content_safety::ContentSafetyConfig>>,
+    /// #17 审查器（规范化合同 HTTP 直连或测试 mock）。
+    content_safety_fetcher:
+        RwLock<Option<std::sync::Arc<dyn crate::content_safety::ContentSafetyFetcher>>>,
     /// pre-exec 脚本内容扫描器。`preexec_scan_enabled`
     /// 关 = 不装配 = 扫描短路（None）。
     preexec: Option<crate::preexec::PreExecScanner>,
@@ -424,6 +478,9 @@ impl SecurityPlugin {
 
         let plugin = Self {
             config,
+            // （#38）链条表构造期恒空——装配点 load_security_rules 按裸
+            // JSON 键 `chains` set_chains 注入（单一注入点，与规则同路）。
+            chains: RwLock::new(Vec::new()),
             auditor,
             injection_detector,
             command_guard,
@@ -439,6 +496,15 @@ impl SecurityPlugin {
             judge: RwLock::new(None),
             guardian_failure_policy: RwLock::new(String::new()),
             guardian_mode: RwLock::new(String::new()),
+            output_reviewer: RwLock::new(None),
+            output_semantic_review: RwLock::new(false),
+            output_review_failure_policy: RwLock::new(String::new()),
+            session_drift: RwLock::new(std::collections::HashMap::new()),
+            policy_security_level: RwLock::new(String::new()),
+            // #17/#18/#19（W6 2026-12-05）：默认关——装配点按裸 JSON 键
+            // `content_safety` 注入（set_content_safety_config）。
+            content_safety: RwLock::new(None),
+            content_safety_fetcher: RwLock::new(None),
             preexec,
             sensitive_read,
         };
@@ -467,7 +533,12 @@ impl SecurityPlugin {
     /// 事件走 hash v3（v2 字段 + security_level 进防篡改覆盖：审计叙述
     /// 「这条放行发生在什么安全姿态下」）；None/未调用 = v2 及以下字节
     /// 不变。审计链未启用时为诚实 no-op（无面可注）。
+    ///
+    /// #41（W5 2026-12-05）：同值另存 `policy_security_level` 快照——
+    /// policy_engine 按档位选漂移升格阈值（单一来源纪律：与审计盖章
+    /// 同一次注入，无新配置键）。
     pub fn with_security_level(self, security_level: Option<String>) -> Self {
+        *self.policy_security_level.write() = security_level.clone().unwrap_or_default();
         if let Some(chain) = self.audit_chain.as_ref() {
             chain.set_security_level(security_level);
         }
@@ -527,6 +598,114 @@ impl SecurityPlugin {
     /// await, so the guardian review happens just after `execute` returns allow.
     pub fn judge(&self) -> Option<Arc<dyn crate::guardian::LlmJudge>> {
         self.judge.read().clone()
+    }
+
+    /// #50 出侧语义审查器装配（gateway；与 set_judge 同款注入纪律）。
+    pub fn set_output_reviewer(&self, reviewer: Arc<dyn crate::output_review::OutputReviewer>) {
+        *self.output_reviewer.write() = Some(reviewer);
+    }
+
+    /// #50 出侧语义审查器读取（agent loop finish_message 消费点）。
+    pub fn output_reviewer(&self) -> Option<Arc<dyn crate::output_review::OutputReviewer>> {
+        self.output_reviewer.read().clone()
+    }
+
+    /// #50 覆盖开关注入（security_setup 按裸 JSON 键
+    /// `output_semantic_review`；缺省 false = 零 LLM 成本）。
+    pub fn set_output_semantic_review(&self, enabled: bool) {
+        *self.output_semantic_review.write() = enabled;
+    }
+
+    /// #50 覆盖开关读取。
+    pub fn output_semantic_review(&self) -> bool {
+        *self.output_semantic_review.read()
+    }
+
+    /// #50 审查器故障姿态注入（"open"/"closed"；空串/未知 = open 旧行为）。
+    pub fn set_output_review_failure_policy(&self, policy: &str) {
+        *self.output_review_failure_policy.write() = policy.trim().to_lowercase();
+    }
+
+    /// #50 故障姿态读取（true = closed 扣发臂）。
+    pub fn output_review_failure_hold(&self) -> bool {
+        self.output_review_failure_policy.read().trim() == "closed"
+    }
+
+    // ------------------------------------------------------------------
+    // #41 通用授权决策器（W5 2026-12-05）：漂移信号表 + 分级档位快照
+    // ------------------------------------------------------------------
+
+    /// #41 漂移信号写入（agent loop 每批次喂实时值 / turn 开始清零）。
+    /// 有界：超过 [`SESSION_DRIFT_CAP`] 会话逐任意键（漂移是 turn 内
+    /// 短命信号，任意逐出不损语义——同会话下一批次会重写）。
+    pub fn set_session_drift(&self, session_key: &str, max_streak: u32) {
+        let mut map = self.session_drift.write();
+        if max_streak == 0 {
+            map.remove(session_key);
+            return;
+        }
+        map.insert(session_key.to_string(), max_streak);
+        while map.len() > SESSION_DRIFT_CAP {
+            if let Some(k) = map.keys().next().cloned() {
+                map.remove(&k);
+            }
+        }
+    }
+
+    /// #41 漂移信号读取（无记录 = 0 = 无漂移）。
+    pub fn session_drift_of(&self, session_key: &str) -> u32 {
+        self.session_drift
+            .read()
+            .get(session_key)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// #41 分级档位快照读取（"" = 未注入 = basic 语义）。
+    pub fn policy_security_level(&self) -> String {
+        self.policy_security_level.read().clone()
+    }
+
+    // #17/#18/#19 内容安全（W6 2026-12-05）
+    // ------------------------------------------------------------------
+
+    /// #17/#18/#19 配置注入（security_setup 裸 JSON 键 `content_safety`
+    /// 单点）。endpoint 非空时同步构造 HTTP 审查器；None/未调用 = 功能关。
+    /// 纯词表模式（endpoint 空 + wordlist 非空）不装 fetcher。
+    pub fn set_content_safety_config(&self, config: crate::content_safety::ContentSafetyConfig) {
+        let fetcher: Option<std::sync::Arc<dyn crate::content_safety::ContentSafetyFetcher>> =
+            if config.endpoint.trim().is_empty() {
+                None
+            } else {
+                Some(std::sync::Arc::new(
+                    crate::content_safety::HttpContentSafety::new(
+                        config.endpoint.trim(),
+                        config.timeout_ms,
+                    ),
+                ))
+            };
+        *self.content_safety_fetcher.write() = fetcher;
+        *self.content_safety.write() = Some(config);
+    }
+
+    /// 测试/嵌入式调用方注入自定义审查器（mock / 厂商网关薄壳）。
+    pub fn set_content_safety_fetcher(
+        &self,
+        fetcher: std::sync::Arc<dyn crate::content_safety::ContentSafetyFetcher>,
+    ) {
+        *self.content_safety_fetcher.write() = Some(fetcher);
+    }
+
+    /// #17/#18/#19 配置快照（None = 未配置 = 关）。
+    pub fn content_safety_config(&self) -> Option<crate::content_safety::ContentSafetyConfig> {
+        self.content_safety.read().clone()
+    }
+
+    /// #17 审查器快照（Arc clone；None = 未装配）。
+    pub fn content_safety_fetcher(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::content_safety::ContentSafetyFetcher>> {
+        self.content_safety_fetcher.read().clone()
     }
 
     /// Register ABAC rules from the internal configuration into the auditor.
@@ -836,6 +1015,13 @@ impl SecurityPlugin {
             .unwrap_or_else(|| self.effective_tool_operation(&invocation.tool_name));
 
         let target = extract_target(&invocation.tool_name, &invocation.args);
+        // #56 处置联动归因（W3 批二）：与审计 target 分轨——技能/插件族
+        // 工具归因取「该禁谁」（技能名/插件 slug），其余回落 extract_target。
+        let alert_target = crate::types::alert_target_for(&invocation.tool_name, &invocation.args);
+        // （#37 实例级权限）资源实例身份：声明表 lookup-first（MCP/插件
+        // 注册期钉死）+ 技能族 args 提取；身份不明 = 空串——实例规则
+        // （rule.resource 非空）不命中，无约束规则维持旧行为。
+        let resource = crate::types::extract_resource(&invocation.tool_name, &invocation.args);
 
         // Layer 1: Injection Detection
         if let Some(ref detector) = self.injection_detector {
@@ -851,6 +1037,8 @@ impl SecurityPlugin {
                     &result.level.to_string(),
                     &format!("injection detected (score: {:.2})", result.score),
                     "injection_detector",
+                    &invocation.tool_name,
+                    &alert_target,
                 );
                 return (
                     false,
@@ -884,6 +1072,8 @@ impl SecurityPlugin {
                 "HIGH",
                 &format!("command guard: {}", e),
                 "command_guard",
+                &invocation.tool_name,
+                &alert_target,
             );
             return (
                 false,
@@ -929,6 +1119,8 @@ impl SecurityPlugin {
                 "HIGH",
                 &reason,
                 "preexec_scan",
+                &invocation.tool_name,
+                &alert_target,
             );
             preexec_force = Some(reason);
         }
@@ -963,6 +1155,8 @@ impl SecurityPlugin {
                     "HIGH",
                     &reason,
                     "sensitive_read",
+                    &invocation.tool_name,
+                    &alert_target,
                 );
                 sensitive_force = Some(reason);
             }
@@ -970,15 +1164,24 @@ impl SecurityPlugin {
 
         // Layer 3: ABAC (Auditor)
         // 强审批合并：override_force_approval（connector op `confirm =
-        // "required"` 声明）、preexec 命中理由、敏感读命中理由并存时都
-        // 保留（审批卡多因展示）；三者皆缺 = None。
+        // "required"` 声明）、preexec 命中理由、敏感读命中理由、#38 链条
+        // 闸理由并存时都保留（审批卡多因展示）；四者皆缺 = None。
         let override_force = invocation
             .metadata
             .get("override_force_approval")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        // （#38 链式访问控制）链条闸：声明命中的工具/实例必须全链匹配，
+        // 无一全配 = force 审批卡。deny 规则/硬拦不受影响（force 只升格
+        // 「本会放行」的判定，auditor 硬拒臂在前已短路）。
+        let chain_force = self.evaluate_chains(
+            &invocation.tool_name,
+            &resource,
+            &invocation.user,
+            &invocation.source,
+        );
         let mut force_parts: Vec<String> = Vec::new();
-        for f in [preexec_force, override_force, sensitive_force]
+        for f in [preexec_force, override_force, sensitive_force, chain_force]
             .into_iter()
             .flatten()
         {
@@ -997,6 +1200,7 @@ impl SecurityPlugin {
             approved_at: None,
             denied_reason: None,
             force_approval,
+            resource,
         };
         // (b): 从 invocation metadata 提取审批来源上下文（loop 构造
         // invocation 时填入）——RequireApproval 时审批卡按它路由回发起
@@ -1047,6 +1251,8 @@ impl SecurityPlugin {
                 &get_danger_level(op_type).to_string(),
                 err.as_deref().unwrap_or("denied by policy"),
                 "abac",
+                &invocation.tool_name,
+                &alert_target,
             );
             // auditor 的 err 是自由文本策略理由：summary/policy 都携带原文，
             // 缺失时回落固定文案（!allowed 但 err=None 的防御臂）。
@@ -1075,6 +1281,8 @@ impl SecurityPlugin {
                 "CRITICAL",
                 &format!("credential leak: {}", result.summary),
                 "credential_scanner",
+                &invocation.tool_name,
+                &alert_target,
             );
             return (
                 false,
@@ -1127,6 +1335,8 @@ impl SecurityPlugin {
                         "HIGH",
                         &format!("DLP: {} | matches: {}", result.summary, detail),
                         "dlp_engine",
+                        &invocation.tool_name,
+                        &alert_target,
                     );
                     return (
                         false,
@@ -1154,6 +1364,8 @@ impl SecurityPlugin {
                         dlp_match_detail(&result.matches)
                     ),
                     "dlp_engine",
+                    &invocation.tool_name,
+                    &alert_target,
                 );
             }
         }
@@ -1173,6 +1385,8 @@ impl SecurityPlugin {
                     "HIGH",
                     &format!("SSRF: {}", e),
                     "ssrf_guard",
+                    &invocation.tool_name,
+                    &alert_target,
                 );
                 return (
                     false,
@@ -1330,6 +1544,8 @@ impl SecurityPlugin {
                         "CRITICAL",
                         &reason_info.summary,
                         "virus_scanner",
+                        tool_name.as_str(),
+                        &crate::types::alert_target_for(&tool_name, &args),
                     );
                 }
                 return (false, reason);
@@ -1361,6 +1577,8 @@ impl SecurityPlugin {
                 &get_danger_level(op_type).to_string(),
                 "passed all security layers",
                 "pipeline",
+                &invocation.tool_name,
+                &alert_target,
             );
         }
 
@@ -1368,6 +1586,12 @@ impl SecurityPlugin {
     }
 
     /// Log an audit event to the file-based audit logger.
+    ///
+    /// #56 扩展（2026-12-05）：末尾两参供 denied 漏斗的告警事件归因——
+    /// `tool_name` = 原始工具名（`operation` 是 operation 档语义，处置
+    /// 执行器要具体工具名）、`alert_target` = 处置归因目标（`target`
+    /// 参数可能已被改写/为空的点如 SSRF 臂传原始 url）。11 个调用点全在
+    /// execute_inner 作用域（`tool_name`/`alert_target` 就地计算）。
     fn log_audit_event(
         &self,
         decision: &str,
@@ -1378,6 +1602,8 @@ impl SecurityPlugin {
         danger: &str,
         reason: &str,
         policy: &str,
+        tool_name: &str,
+        alert_target: &str,
     ) {
         {
             let mut guard = self.audit_logger.write();
@@ -1390,13 +1616,16 @@ impl SecurityPlugin {
         }
         // #53 安全事件流（W3 批一）：denied 漏斗是 ①–⑦ 层拦截的单一汇聚
         // 点——观测者形态只多发一份告警事件，不动拦截语义。管线事件无会话
-        // 语境（session_key 空）。
+        // 语境（session_key 空）。#56（W3 批二）：emit → emit_attributed，
+        // tool_name/target 进事件供处置执行器归因。
         if decision == "denied" {
-            crate::alert::emit(
+            crate::alert::emit_attributed(
                 crate::alert::AlertKind::PipelineIntercept,
                 crate::alert::AlertLevel::parse(danger).unwrap_or(crate::alert::AlertLevel::Medium),
                 "",
                 operation,
+                tool_name,
+                alert_target,
                 format!("{policy}: {reason}"),
             );
         }
@@ -1405,6 +1634,58 @@ impl SecurityPlugin {
     // -----------------------------------------------------------------------
     // Accessor methods
     // -----------------------------------------------------------------------
+
+    /// （#38 链式访问控制）链条闸评估：`chains` 非空时，声明命中的
+    /// 工具/实例必须全链匹配（tool/resource/user/source 四维 glob）任一条，
+    /// 否则返回 force 审批理由（走既有 force_approval 审批卡通道；人工放行
+    /// 一次后 pattern 记忆表按既有纪律接管——链条闸只在「无记忆」时重拦）。
+    /// 返回 None = 无适用链条（未声明的工具/实例维持原样，不受影响）。
+    /// 语义是**约束**不是 deny：全配命中 = 放行；适用但不全配 = 人工。
+    fn evaluate_chains(
+        &self,
+        tool_name: &str,
+        resource: &str,
+        user: &str,
+        source: &str,
+    ) -> Option<String> {
+        let chains = self.chains.read().clone();
+        if chains.is_empty() {
+            return None;
+        }
+        let mut any_applicable = false;
+        for chain in &chains {
+            // 适用域判定：tool 维度必命中（解析层已拒空 tool，防御臂兜底
+            // 静默跳过）；resource 维度 = 声明空（任意实例）或请求身份
+            // 非空且命中（身份缺席不适用——与 #37 资源闸同语义）。
+            if chain.tool.is_empty() || !crate::matcher::match_resource_rule(&chain.tool, tool_name)
+            {
+                continue;
+            }
+            let resource_ok = chain.resource.is_empty()
+                || (!resource.is_empty()
+                    && crate::matcher::match_resource_rule(&chain.resource, resource));
+            if !resource_ok {
+                continue;
+            }
+            any_applicable = true;
+            let full = crate::matcher::match_chain_dim(&chain.user, user)
+                && crate::matcher::match_chain_dim(&chain.source, source);
+            if full {
+                return None;
+            }
+        }
+        any_applicable.then(|| {
+            format!(
+                "chain policy: no declared chain fully matches (tool={tool_name} user={user} source={source} resource={resource}); human review required"
+            )
+        })
+    }
+
+    /// （#38 链式访问控制）热注入链条声明表（装配点 `load_security_rules`
+    /// 按裸 JSON 键 `chains` 调用；解析层已拒空 tool 条目）。空表 = 功能关。
+    pub fn set_chains(&self, chains: Vec<ChainRule>) {
+        *self.chains.write() = chains;
+    }
 
     /// Get the auditor reference.
     pub fn auditor(&self) -> Arc<SecurityAuditor> {

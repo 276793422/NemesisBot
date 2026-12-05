@@ -202,6 +202,14 @@ pub struct AgentsConfig {
     /// 静默抹键（AgentsConfig 无 flatten extra 的同类预防）。
     #[serde(default)]
     pub experts: ExpertsModeConfig,
+    /// 技能禁用清单（`agents.skills_disabled`，#56 处置联动前置交付）。
+    /// 在册技能名从 loader 供给面（list_skills/load_skill → 工具面
+    /// skills_list/skills_info/find_skills 与技能上下文注入）过滤掉，
+    /// 返回 not-found 语义（诚实不存在，不暴露「被禁用」状态差异）。
+    /// #56 自动禁用技能动作追加条目；恢复 = 移除条目（既有 config 编辑
+    /// 面）。`#[serde(default)]` + Vec = 缺键空清单零迁移。
+    #[serde(default)]
+    pub skills_disabled: Vec<String>,
 }
 
 /// `agents.experts` 配置节：专家子代理模式总开关与无匹配专家自动降级。
@@ -293,6 +301,7 @@ impl Default for AgentsConfig {
             probe_effort_on_save: default_true(),
             probe_effort_refresh_days: default_probe_effort_refresh_days(),
             experts: ExpertsModeConfig::default(),
+            skills_disabled: Vec::new(),
         }
     }
 }

@@ -94,6 +94,12 @@ pub mod sse;
 // 存储世代化迁移链骨架（四条铁律的代码化
 // 模板——零接线，未来破坏性格式变更时按设计文档契约接线）。
 pub mod storage_gen;
+// 静态加密（#59，W3 批二）：敏感落盘组件（chat_log/audit_chain）的行级
+// AES-256-GCM 信封 + 读侧双形态探测。放本 crate 的原因同 degraded——
+// 写入方（nemesis-agent/nemesis-security/nemesis-forge/nemesis-web）与
+// DEK 宿主（gateway/vault）的共同下沉依赖；aes-gcm/base64 纯 Rust 零
+// C 依赖，不进 sqlite-preflight/http 那样的 feature 门。
+pub mod storage_enc;
 // 统一 WorkPool 设施（CPU 准入 max(1,N-1) /
 // reader-compute-writer 分池 / 双上限背压+类型化 overloaded / 取消三事实分离）。
 pub mod workpool;

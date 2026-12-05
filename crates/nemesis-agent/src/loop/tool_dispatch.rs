@@ -1550,6 +1550,23 @@ impl AgentLoop {
                 {
                     return text;
                 }
+                // #41 通用授权决策器（W5 2026-12-05）——漂移升格审批闸，
+                // 四输入收敛单点：漂移信号（tool_batch 每批次喂入/turn 开始
+                // 清零）+ 危险分级（上方 guardian_danger）+ guardian 裁决
+                // （走到此处 = guardian Allow）+ #2 分级档位（plugin 快照）。
+                // 零漂移 = None 即返（行为不变性）；漂移达标 + HIGH/CRITICAL
+                // = 人工审批，拒绝/无通道 fail-closed。gate 位置在 guardian
+                // 之后：guardian Blocked 已返回，本闸只处理「双放行但会话
+                // 已失控」的残余风险。
+                if let Some(block) = nemesis_security::policy_engine::drift_escalation_gate(
+                    security,
+                    &context.session_key,
+                    &tool_call.name,
+                    &guardian_danger,
+                    Some(&approval_ctx),
+                ) {
+                    return block;
+                }
             }
         }
 

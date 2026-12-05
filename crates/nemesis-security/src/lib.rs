@@ -29,6 +29,14 @@ pub mod approval_rules;
 pub mod audit_log;
 #[cfg(feature = "security")]
 pub mod auditor;
+/// #12 环境基线核查（W3 批二 2026-12-05）：五族检查 + 报告落盘 +
+/// WARN 接入 #53 事件流。沙盒探针经 Option 闭包注入（不依赖
+/// nemesis-sandbox——customize 明文「不建强制依赖」）。
+pub mod baseline;
+/// #54 AEBA 行为统计基线（W5 2026-12-05）：审计链 → 7 天滚动基线
+///（频率/类型/失败率三维）→ 阈值偏离检测 → #53 事件流 + 报告落盘。
+/// 纯观测面（不拦截不改动）；user 切片参数预留给 #55 UEBA。
+pub mod behavior;
 #[cfg(feature = "scanner")]
 pub mod clamav;
 #[cfg(feature = "security")]
@@ -37,6 +45,11 @@ pub mod classifier;
 pub mod command;
 #[cfg(feature = "security")]
 pub mod command_arity;
+/// #17/#18/#19 内容安全三件套（W6 2026-12-05）：出站文本合规审查适配器
+/// （规范化审核接口 + HTTP 适配器 + 本地词表兜底 + 分类代答模板）。默认关
+/// （config.security.json `content_safety` 段，endpoint 非空或配词表才启用）。
+#[cfg(feature = "security")]
+pub mod content_safety;
 #[cfg(feature = "security")]
 pub mod credential;
 pub mod credential_auto;
@@ -44,6 +57,17 @@ pub mod credential_auto;
 pub mod dlp;
 #[cfg(feature = "security")]
 pub mod editor_access;
+/// #13 模型端点健康（W3 批二 2026-12-05）：LLM 主通道调用出口失败率
+/// 环形计数 + 突增告警（只报不切）。埋点单点在 nemesis-agent
+/// chat_call_bounded（security feature 门控）。
+#[cfg(feature = "security")]
+pub mod endpoint_health;
+/// #32 可验证执行体凭据（W4 2026-12-05）：gateway spawn executor 子进程时
+/// 注入短效 Ed25519 JWS 令牌 + 验证公钥 env，子进程 spawn 时刻验签 +
+/// claims 全查（sub/aud/exp/jti/workspace 绑定），fail-closed。密钥形态 =
+/// 网关进程内临时钥（不持久化——诚实边界见模块文档）。
+#[cfg(feature = "security")]
+pub mod executor_credential;
 #[cfg(feature = "security")]
 pub mod guardian;
 #[cfg(feature = "security")]
@@ -56,8 +80,16 @@ pub mod matcher;
 pub mod merkle;
 #[cfg(feature = "security")]
 pub mod middleware;
+/// #50 出侧语义风险审查（W5 2026-12-05）：guardian 出侧版——final
+/// response 交付前过一次 LLM 审查（small_model 杂务通道），检测编码泄密/
+/// 规避式泄露/社工促成三类语义风险。默认关
+/// （config.security.json `output_semantic_review: true` 开启）。
+#[cfg(feature = "security")]
+pub mod output_review;
 #[cfg(feature = "security")]
 pub mod pipeline;
+#[cfg(feature = "security")]
+pub mod policy_engine;
 #[cfg(feature = "security")]
 pub mod preexec;
 #[cfg(feature = "security")]

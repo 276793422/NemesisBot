@@ -459,6 +459,7 @@ onMounted(async () => {
                 </button>
                 <div v-if="chainVerifyResult" class="hint" data-test="chain-verify-result">
                   校验结果：{{ chainVerifyResult.valid ? `✅ 通过（${chainVerifyResult.total_segments ?? chain.segments} 段未被改写）` : `❌ 失败：首破段 #${chainVerifyResult.first_broken_index ?? '?'} · 破坏 ${chainVerifyResult.broken_count ?? '?'} 段` }}
+                  <span v-if="chainVerifyResult.note" class="chain-note">ℹ️ {{ chainVerifyResult.note }}</span>
                 </div>
               </div>
               <div class="stats-grid" style="margin-top: var(--space-2);">
@@ -567,6 +568,12 @@ onMounted(async () => {
   color: var(--text-muted, #888);
   margin-top: var(--space-1);
   max-width: 640px;
+}
+/* #59 静态加密：vault 锁定时加密段未参与校验——后端诚实注记展示 */
+.chain-note {
+  display: block;
+  color: #d97706;
+  margin-top: var(--space-1);
 }
 .mono {
   font-family: var(--font-mono, 'Consolas', monospace);

@@ -60,6 +60,40 @@ pub fn match_path_rule(pattern: &str, target: &str) -> bool {
     }
 }
 
+/// （#37 实例级权限）资源实例规则匹配（auditor 资源闸单一入口；
+/// `security rules test` 预览同源消费）。资源身份是 `family:id` 形态
+/// （skill:weather / mcp:github / plugin:translate），无路径语义：
+/// `*` 通配任意序列（含 `:` 与空串），大小写**敏感**——server 名/slug
+/// 是配置面身份，折叠会造成跨实例误命中（deny fail-open / allow 误放
+/// 双向都不接受）。通配契约与 [`wildcard_to_regex`] 同纪律：只认 `*`，
+/// 其余正则元字符一律字面（`?` 是字面问号不是单字符通配）。
+pub fn match_resource_rule(pattern: &str, resource: &str) -> bool {
+    let mut regex = String::with_capacity(pattern.len() * 2);
+    regex.push('^');
+    for c in pattern.chars() {
+        match c {
+            '*' => regex.push_str(".*"),
+            '^' | '$' | '+' | '.' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\' => {
+                regex.push('\\');
+                regex.push(c);
+            }
+            other => regex.push(other),
+        }
+    }
+    regex.push('$');
+    match nemesis_utils::regex_cache::compiled(&regex) {
+        Some(re) => re.is_match(resource),
+        None => false,
+    }
+}
+
+/// （#38 链式访问控制）链条单维度匹配：pattern 空 = 该维度不约束（任意）；
+/// 非空 pattern 对**空值恒不命中**——身份缺席时带该维度约束的链条不适用
+/// （与 #37 资源闸同语义：缺失不是通配）。词法复用 `match_resource_rule`。
+pub fn match_chain_dim(pattern: &str, value: &str) -> bool {
+    pattern.is_empty() || (!value.is_empty() && match_resource_rule(pattern, value))
+}
+
 /// Convert a wildcard pattern to a regex and match against the target.
 fn do_match(pattern: &str, target: &str) -> bool {
     let regex_pattern = wildcard_to_regex(pattern);

@@ -861,13 +861,15 @@ impl ApprovalManager for CompositeApprovalManager {
                 timeout_secs,
                 chat_id: ctx.chat_id.clone(),
             });
-            return self.default.request_approval_sync(
+            // 带 ctx（见下方不变量）：worker 会话键/工具入参随卡落默认管理器。
+            return self.default.request_approval_sync_ctx(
                 request_id,
                 operation,
                 target,
                 risk_level,
                 reason,
                 timeout_secs,
+                ctx,
             );
         }
         // web 通道 = Dashboard 卡片（默认管理器的领地）；空 channel/chat =
@@ -875,18 +877,28 @@ impl ApprovalManager for CompositeApprovalManager {
         // → 通道卡片；**不在出站白名单的合成通道名**（flow-engine 等，
         // publish 审批卡不可见根修）→ 默认管理器——卡片发 bus
         // 无投递面只会静默丢弃、ask 无声等满超时（的 cluster 同族）。
-        if ctx.channel.is_empty()
+        //
+        // 不变量：凡落默认管理器的分支一律带 ctx 调 `_ctx` 形态——默认管理器
+        // 是 ApprovalContext 各消费面的唯一落点（会话键→任务粒度规则作用域
+        // / 续执行回灌原会话；tool_args→差异预览；batch_id→并行批聚合；
+        // chat_id/sender_id→回源对话）。trait 默认实现 = 忽略 ctx 委托旧
+        // 方法，未 override `_ctx` 的实现零影响。此前本层对默认管理器调的
+        // 是无 ctx 形态，上述消费面在 gateway 生产路径全量拿空值
+        // （ApprovalContext 生产链路透传根修，2026-12-05）。
+        let to_default = ctx.channel == "cluster"
+            || ctx.channel.is_empty()
             || ctx.chat_id.is_empty()
             || ctx.channel == "web"
-            || !self.routed_via_channel_card(&ctx.channel)
-        {
-            self.default.request_approval_sync(
+            || !self.routed_via_channel_card(&ctx.channel);
+        if to_default {
+            self.default.request_approval_sync_ctx(
                 request_id,
                 operation,
                 target,
                 risk_level,
                 reason,
                 timeout_secs,
+                ctx,
             )
         } else {
             self.channel.request_approval_sync_ctx(

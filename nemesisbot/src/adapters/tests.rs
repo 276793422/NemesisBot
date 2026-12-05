@@ -933,6 +933,7 @@ impl nemesis_types::agent::ApprovalResponder for StubWiringResponder {
         _request_id: &str,
         _approved: bool,
         _always: bool,
+        _task_scope: bool,
         _note: Option<String>,
     ) -> Result<bool, String> {
         Err("stub".to_string())

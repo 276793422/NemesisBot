@@ -767,8 +767,43 @@ impl AgentLoop {
         // 工具面，用户消息此前零检查。只观测不改写：用户输入是主体意志，
         // 改写破坏对话保真；命中 WARN 记账（泄露路径可见），处置交给出
         // 站红线。安全模块未装配 = 零操作。
+        //
+        // W5 #28（2026-12-05）：同一扫描核产出请求敏感级信号；
+        // `security.data_routing.enabled` 开启且活跃模型 data_class 低于
+        // 该级 → 本轮拒绝（blocked 不进历史，hook block 同语义）。缺省关
+        // = 只有 #26 的 log-only 记账，行为与既往字节一致。单点调用
+        // data_routing_gate（扫描先行无论开关——关闸不关观测）。
         #[cfg(feature = "security")]
-        chat_guard_scan::scan_chat_inbound(self.security.security_plugin.as_deref(), user_message);
+        {
+            let plugin = self.security.security_plugin.as_deref();
+            let active_model = self.active_model.read().clone();
+            if let Some(blocked) = chat_guard_scan::data_routing_gate(
+                plugin.and_then(|p| p.credential_scanner()),
+                plugin.and_then(|p| p.dlp_engine()),
+                self.current_data_routing(),
+                self.config_generation().as_deref(),
+                &active_model,
+                user_message,
+            ) {
+                return vec![AgentEvent::Done(blocked)];
+            }
+            // W6 #27（2026-12-05）：数据跨境闸——#28 同一敏感级信号 ×
+            // 活跃模型 region 申报 × 允许区域集。缺省关 = 零行为变化。
+            // 违规事件（block 拦下 / warn 放行）都落审计链 + #53 告警
+            //（申报证据面）；两闸同开时各自独立扫描（正则本地廉价）。
+            let policy = self.current_data_residency();
+            if let Some(blocked) = chat_guard_scan::data_residency_gate(
+                plugin,
+                plugin.and_then(|p| p.credential_scanner()),
+                plugin.and_then(|p| p.dlp_engine()),
+                &policy,
+                self.config_generation().as_deref(),
+                &active_model,
+                user_message,
+            ) {
+                return vec![AgentEvent::Done(blocked)];
+            }
+        }
         // Add user message to instance history.
         // （多模态）：带图片路径引用的变体（引用进 ConversationTurn.image_refs，
         // build_messages 每轮水合；无图时与 add_user_message 等价）。

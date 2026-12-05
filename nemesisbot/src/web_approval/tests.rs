@@ -79,7 +79,7 @@ fn approve_flow_resolves_true_and_clears_pending() {
     let result_rx = request_async(mgr.clone(), "req-a", 300);
     // 请求线程需要一点时间进入 pending。
     wait_pending(&mgr, 1);
-    assert!(mgr.respond("req-a", true, false, None).unwrap());
+    assert!(mgr.respond("req-a", true, false, false, None).unwrap());
     let v = result_rx
         .recv_timeout(Duration::from_secs(2))
         .unwrap()
@@ -94,7 +94,7 @@ fn deny_flow_resolves_false() {
     let mgr = std::sync::Arc::new(WebApprovalManager::new(None, None, None));
     let result_rx = request_async(mgr.clone(), "req-d", 300);
     wait_pending(&mgr, 1);
-    assert!(!mgr.respond("req-d", false, false, None).unwrap());
+    assert!(!mgr.respond("req-d", false, false, false, None).unwrap());
     let v = result_rx
         .recv_timeout(Duration::from_secs(2))
         .unwrap()
@@ -113,7 +113,7 @@ fn timeout_denies_and_removes_pending() {
     assert!(!v.approved, "timeout must deny");
     assert!(mgr.pending().is_empty(), "timeout must clean pending");
     // 超时后迟到的 respond 诚实报 unknown。
-    assert!(mgr.respond("req-t", true, false, None).is_err());
+    assert!(mgr.respond("req-t", true, false, false, None).is_err());
 }
 
 #[test]
@@ -122,11 +122,11 @@ fn double_respond_is_first_wins() {
     let result_rx = request_async(mgr.clone(), "req-r", 300);
     wait_pending(&mgr, 1);
     assert!(
-        mgr.respond("req-r", true, false, None).is_ok(),
+        mgr.respond("req-r", true, false, false, None).is_ok(),
         "first respond wins"
     );
     assert!(
-        mgr.respond("req-r", false, false, None).is_err(),
+        mgr.respond("req-r", false, false, false, None).is_err(),
         "second respond must see unknown request"
     );
     let v = result_rx
@@ -150,7 +150,7 @@ fn pending_lists_request_metadata() {
     assert_eq!(list[0]["timeout_secs"], 300);
     // 「总是允许」pattern 随 pending 下发（归约：cargo publish *）。
     assert_eq!(list[0]["pattern"], "cargo publish *");
-    assert!(mgr.respond("req-p", true, false, None).unwrap());
+    assert!(mgr.respond("req-p", true, false, false, None).unwrap());
     let _ = result_rx.recv_timeout(Duration::from_secs(2));
 }
 
@@ -183,14 +183,14 @@ async fn broadcast_carries_full_request_payload() {
     assert_eq!(payload["data"]["timeout_secs"], 300);
     // pattern 随事件下发。
     assert_eq!(payload["data"]["pattern"], "/tmp/x");
-    assert!(mgr.respond("req-b", true, false, None).unwrap());
+    assert!(mgr.respond("req-b", true, false, false, None).unwrap());
     let _ = result_rx.recv_timeout(Duration::from_secs(2));
 }
 
 #[test]
 fn respond_without_request_is_unknown_error() {
     let mgr = WebApprovalManager::new(None, None, None);
-    let err = mgr.respond("nope", true, false, None).unwrap_err();
+    let err = mgr.respond("nope", true, false, false, None).unwrap_err();
     assert!(err.contains("unknown approval request"), "err: {}", err);
 }
 
@@ -210,7 +210,7 @@ async fn request_in_tokio_context_uses_block_in_place_and_still_resolves() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(mgr.respond("req-bip", true, false, None).unwrap());
+    assert!(mgr.respond("req-bip", true, false, false, None).unwrap());
     assert!(waiter.await.unwrap().unwrap().approved);
 }
 
@@ -226,7 +226,7 @@ fn respond_always_approved_writes_exec_prefix_rule() {
     let result_rx = request_async(mgr.clone(), "req-always", 300);
     wait_pending(&mgr, 1);
 
-    mgr.respond("req-always", true, true, None).unwrap();
+    mgr.respond("req-always", true, true, false, None).unwrap();
 
     let raw = std::fs::read_to_string(&path).unwrap();
     let rules: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
@@ -245,7 +245,7 @@ fn respond_always_false_writes_nothing() {
     let mgr = std::sync::Arc::new(WebApprovalManager::new(None, Some(path.clone()), None));
     let result_rx = request_async(mgr.clone(), "req-once", 300);
     wait_pending(&mgr, 1);
-    mgr.respond("req-once", true, false, None).unwrap();
+    mgr.respond("req-once", true, false, false, None).unwrap();
     assert!(!path.exists(), "plain approve must not create rules file");
     let _ = result_rx.recv_timeout(Duration::from_secs(2));
 }
@@ -257,7 +257,7 @@ fn respond_always_denied_writes_nothing() {
     let mgr = std::sync::Arc::new(WebApprovalManager::new(None, Some(path.clone()), None));
     let result_rx = request_async(mgr.clone(), "req-deny", 300);
     wait_pending(&mgr, 1);
-    mgr.respond("req-deny", false, true, None).unwrap();
+    mgr.respond("req-deny", false, true, false, None).unwrap();
     assert!(!path.exists(), "deny must not create rules file");
     let _ = result_rx.recv_timeout(Duration::from_secs(2));
 }
@@ -285,7 +285,7 @@ fn respond_always_on_critical_nonexec_op_is_ignored() {
     wait_pending(&mgr, 1);
 
     // respond 返回 Ok（批准生效）。
-    assert!(mgr.respond("req-crit", true, true, None).unwrap());
+    assert!(mgr.respond("req-crit", true, true, false, None).unwrap());
     let _ = rx.recv_timeout(Duration::from_secs(2));
     assert!(
         !path.exists(),
@@ -319,7 +319,7 @@ fn respond_always_on_credential_use_writes_no_rule_death_letter_skip() {
     wait_pending(&mgr, 1);
 
     // respond 返回 Ok（本次批准生效——死信跳过不改变本次裁决语义）。
-    assert!(mgr.respond("req-cred", true, true, None).unwrap());
+    assert!(mgr.respond("req-cred", true, true, false, None).unwrap());
     let _ = rx.recv_timeout(Duration::from_secs(2));
     assert!(
         !path.exists(),
@@ -332,7 +332,9 @@ fn respond_always_without_rules_path_is_honest_error() {
     let mgr = std::sync::Arc::new(WebApprovalManager::new(None, None, None));
     let result_rx = request_async(mgr.clone(), "req-nopath", 300);
     wait_pending(&mgr, 1);
-    let err = mgr.respond("req-nopath", true, true, None).unwrap_err();
+    let err = mgr
+        .respond("req-nopath", true, true, false, None)
+        .unwrap_err();
     assert!(
         err.contains("approval rules not configured"),
         "err: {}",
@@ -351,7 +353,7 @@ fn always_rule_upsert_is_idempotent() {
     for rid in ["req-u1", "req-u2"] {
         let result_rx = request_async(mgr.clone(), rid, 300);
         wait_pending(&mgr, 1);
-        mgr.respond(rid, true, true, None).unwrap();
+        mgr.respond(rid, true, true, false, None).unwrap();
         let _ = result_rx.recv_timeout(Duration::from_secs(2));
     }
 
@@ -380,6 +382,7 @@ async fn late_skills_gate_ignores_install_rules_always_card() {
         pattern: "github:acme/demo".to_string(),
         action: "allow".to_string(),
         created_at: chrono::Local::now().to_rfc3339(),
+        scope: None,
     }];
     nemesis_security::approval_rules::save_rules(&path, &rules).unwrap();
 
@@ -422,8 +425,14 @@ fn deny_note_flows_to_waiter_verdict() {
     let result_rx = request_async(mgr.clone(), "req-note", 300);
     wait_pending(&mgr, 1);
     assert!(
-        !mgr.respond("req-note", false, false, Some("这是生产库，别动".into()))
-            .unwrap()
+        !mgr.respond(
+            "req-note",
+            false,
+            false,
+            false,
+            Some("这是生产库，别动".into()),
+        )
+        .unwrap()
     );
     let v = result_rx
         .recv_timeout(Duration::from_secs(2))
@@ -439,7 +448,7 @@ fn deny_blank_note_is_normalized_to_none() {
     let mgr = std::sync::Arc::new(WebApprovalManager::new(None, None, None));
     let result_rx = request_async(mgr.clone(), "req-blank", 300);
     wait_pending(&mgr, 1);
-    mgr.respond("req-blank", false, false, Some("   ".into()))
+    mgr.respond("req-blank", false, false, false, Some("   ".into()))
         .unwrap();
     let v = result_rx
         .recv_timeout(Duration::from_secs(2))
@@ -456,7 +465,7 @@ fn approve_ignores_note() {
     let result_rx = request_async(mgr.clone(), "req-appr", 300);
     wait_pending(&mgr, 1);
     assert!(
-        mgr.respond("req-appr", true, false, Some("随手批的".into()))
+        mgr.respond("req-appr", true, false, false, Some("随手批的".into()))
             .unwrap()
     );
     let v = result_rx
@@ -481,7 +490,7 @@ async fn resolved_broadcast_fires_on_respond_and_timeout() {
     // 首个事件是 ApprovalRequested。
     let req_ev = recv_scoped(&mut events).await;
     assert_eq!(req_ev["kind"], "ApprovalRequested");
-    assert!(mgr.respond("req-res1", true, false, None).unwrap());
+    assert!(mgr.respond("req-res1", true, false, false, None).unwrap());
     let resolved = recv_scoped(&mut events).await;
     assert_eq!(resolved["kind"], "ApprovalResolved");
     assert_eq!(resolved["data"]["request_id"], "req-res1");
@@ -526,7 +535,7 @@ fn save_always_rule_is_exclusive_with_config_family_lock() {
     std::thread::scope(|s| {
         let sa = s.spawn(|| {
             for _ in 0..5 {
-                mgr.save_always_rule("process_exec", "cmd-0", "medium")
+                mgr.save_always_rule("process_exec", "cmd-0", "medium", None)
                     .expect("save rule ok");
             }
         });
@@ -606,7 +615,7 @@ fn journal_records_pending_and_live_decision() {
     assert_eq!(e.broker, "web");
     assert_eq!(e.status, nemesis_types::approval_journal::status::PENDING);
 
-    assert!(mgr.respond("req-jl", true, false, None).unwrap());
+    assert!(mgr.respond("req-jl", true, false, false, None).unwrap());
     let e = journal.entry("req-jl").unwrap();
     assert_eq!(e.status, nemesis_types::approval_journal::status::APPROVED);
     assert_eq!(e.decided_by.as_deref(), Some("web-user"));
@@ -614,7 +623,7 @@ fn journal_records_pending_and_live_decision() {
 
     // 晚到的二次 respond：map-miss → 重启补裁路径撞「已裁决」= 诚实报错
     // （幂等条件更新先到先得，裁决只生效一次）。
-    assert!(mgr.respond("req-jl", true, false, None).is_err());
+    assert!(mgr.respond("req-jl", true, false, false, None).is_err());
 }
 
 #[test]
@@ -634,7 +643,7 @@ fn journal_timeout_records_expired() {
     assert_eq!(e.status, nemesis_types::approval_journal::status::EXPIRED);
     assert_eq!(e.decided_by.as_deref(), Some("timeout"));
     // 超时后晚到 respond 走补裁 → 撞 expired → 诚实报错（不二次生效）。
-    assert!(mgr.respond("req-jt", true, false, None).is_err());
+    assert!(mgr.respond("req-jt", true, false, false, None).is_err());
 }
 
 #[test]
@@ -678,9 +687,13 @@ fn journal_restart_resume_stale_card_decidable_exactly_once() {
     assert_eq!(stale[0]["operation"], "process_exec");
 
     // 补裁恰好生效一次（记账性质；二次 = already decided 诚实报错）。
-    assert!(mgr.respond("req-stale-1", true, false, None).unwrap());
     assert!(
-        mgr.respond("req-stale-1", true, false, None).is_err(),
+        mgr.respond("req-stale-1", true, false, false, None)
+            .unwrap()
+    );
+    assert!(
+        mgr.respond("req-stale-1", true, false, false, None)
+            .is_err(),
         "second stale respond must see already-decided"
     );
     // 终态落账；二次 pending() 不再出卡。
@@ -743,11 +756,11 @@ fn stale_respond_records_approval_signal() {
     // 「重启后」：新进程重开 tasks.db，各补裁一票（批准 + 拒绝）。
     let mgr = WebApprovalManager::new(None, Some(rules.clone()), Some(home.clone()));
     mgr.set_journal(journal_at(&db_path));
-    assert!(mgr.respond("req-sig-ok", true, false, None).unwrap());
+    assert!(mgr.respond("req-sig-ok", true, false, false, None).unwrap());
     // respond_stale 回执 = Ok(approved)——拒绝补裁成功 = Ok(false)
     // （拒绝回显；「已裁决」才是 Err），与既有 approve-only 测试互补。
     assert_eq!(
-        mgr.respond("req-sig-bad", false, false, None).ok(),
+        mgr.respond("req-sig-bad", false, false, false, None).ok(),
         Some(false),
         "denied stale respond must record and echo Ok(false)"
     );
@@ -815,7 +828,7 @@ fn cross_broker_pending_entry_is_neither_surfaced_nor_adjudicable() {
 
     // respond 撞他 broker 的活卡 = 诚实拒绝（不抢先记账）；台账保持 pending。
     let err = mgr
-        .respond("req-channel-live", true, false, None)
+        .respond("req-channel-live", true, false, false, None)
         .expect_err("cross-broker respond must be refused");
     assert!(
         err.contains("channel"),
@@ -860,7 +873,10 @@ fn web_broker_stale_card_still_surfaced_and_adjudicable() {
         "web-broker leftover must surface: {cards:?}"
     );
     assert_eq!(stale[0]["stale"], true);
-    assert!(mgr.respond("req-web-stale", true, false, None).unwrap());
+    assert!(
+        mgr.respond("req-web-stale", true, false, false, None)
+            .unwrap()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1007,7 +1023,7 @@ fn journal_pending_persists_before_map_visible_and_broadcast() {
     let e = sqlite.entry("req-ord").unwrap();
     assert_eq!(e.status, nemesis_types::approval_journal::status::PENDING);
 
-    assert!(mgr.respond("req-ord", true, false, None).unwrap());
+    assert!(mgr.respond("req-ord", true, false, false, None).unwrap());
     let e = sqlite.entry("req-ord").unwrap();
     assert_eq!(e.status, nemesis_types::approval_journal::status::APPROVED);
     let _ = result_rx.recv_timeout(Duration::from_secs(2));
@@ -1033,7 +1049,7 @@ fn respond_after_expired_records_no_verdict_and_errors() {
         let (tx, rx) = mpsc::channel();
         let m = mgr.clone();
         std::thread::spawn(move || {
-            let r = m.respond("req-race1", true, false, None);
+            let r = m.respond("req-race1", true, false, false, None);
             let _ = tx.send(r);
         });
         rx
@@ -1083,7 +1099,7 @@ fn timeout_honors_raced_respond_and_recovers_verdict() {
         let (tx, rx) = mpsc::channel();
         let m = mgr.clone();
         std::thread::spawn(move || {
-            let r = m.respond("req-race2", true, false, None);
+            let r = m.respond("req-race2", true, false, false, None);
             let _ = tx.send(r);
         });
         rx
@@ -1167,7 +1183,7 @@ fn late_respond_in_timeout_record_window_stays_live() {
     // 窗口内迟到的 respond（同步调用：完成 live 记账后才继续，确定性时序）
     // ——必须走 live 路径（map.remove 拿到 Some），不是 stale 补裁。
     assert!(
-        mgr.respond("req-window", true, false, None).unwrap(),
+        mgr.respond("req-window", true, false, false, None).unwrap(),
         "窗口内 respond 必须成功（live 路径）"
     );
 
@@ -1232,7 +1248,7 @@ fn respond_still_delivers_when_journal_errors() {
     let result_rx = request_async(mgr.clone(), "req-dberr", 300);
     wait_pending(&mgr, 1);
     assert!(
-        mgr.respond("req-dberr", true, false, None).unwrap(),
+        mgr.respond("req-dberr", true, false, false, None).unwrap(),
         "台账 Err 不得阻断裁决送达"
     );
     let v = result_rx
@@ -1314,7 +1330,7 @@ fn stale_approve_delivers_continuation_to_session() {
     let inj = std::sync::Arc::new(CapturingInjector::new(true));
     inj.install(&mgr);
 
-    assert!(mgr.respond("req-ba", true, false, None).unwrap());
+    assert!(mgr.respond("req-ba", true, false, false, None).unwrap());
     let calls = inj.calls();
     assert_eq!(calls.len(), 1, "批准回灌恰好一条（实际 {calls:?}）");
     assert_eq!(calls[0].0, "agent:main:session:s1");
@@ -1342,7 +1358,7 @@ fn stale_deny_delivers_denial_notice_to_session() {
     let inj = std::sync::Arc::new(CapturingInjector::new(true));
     inj.install(&mgr);
 
-    assert!(!mgr.respond("req-bd", false, false, None).unwrap());
+    assert!(!mgr.respond("req-bd", false, false, false, None).unwrap());
     let calls = inj.calls();
     assert_eq!(calls.len(), 1, "拒绝回灌恰好一条（实际 {calls:?}）");
     assert_eq!(calls[0].0, "agent:main:session:s2");
@@ -1362,7 +1378,7 @@ fn stale_legacy_entry_without_session_key_is_audit_only() {
     let inj = std::sync::Arc::new(CapturingInjector::new(true));
     inj.install(&mgr);
 
-    assert!(mgr.respond("req-leg", true, false, None).unwrap());
+    assert!(mgr.respond("req-leg", true, false, false, None).unwrap());
     assert!(
         inj.calls().is_empty(),
         "无 session_key 的历史条目不得回灌（诚实留账，不造假投递）"
@@ -1382,7 +1398,7 @@ fn stale_respond_unknown_id_reports_unknown_not_already_decided() {
     mgr.set_journal(journal_at(&dir.path().join("tasks.db")));
 
     let err = mgr
-        .respond("never-existed-id", true, false, None)
+        .respond("never-existed-id", true, false, false, None)
         .expect_err("未知编号必须报错");
     assert!(
         err.contains("unknown approval request"),
@@ -1406,9 +1422,9 @@ fn stale_respond_decided_id_still_reports_already_decided() {
     );
     // 第一次 respond = 补裁记账生效（Approved）；第二次 = 条件更新打空
     // 但条目存在 → 必须报 already decided（真已裁决），不是 unknown。
-    assert!(mgr.respond("req-real", true, false, None).unwrap());
+    assert!(mgr.respond("req-real", true, false, false, None).unwrap());
     let err = mgr
-        .respond("req-real", true, false, None)
+        .respond("req-real", true, false, false, None)
         .expect_err("已裁决编号二次 respond 必须报错");
     assert!(
         err.contains("already decided"),
@@ -1428,11 +1444,11 @@ fn stale_undeliverable_session_degrades_and_stays_exactly_once() {
     let inj = std::sync::Arc::new(CapturingInjector::new(false));
     inj.install(&mgr);
 
-    assert!(mgr.respond("req-gone", true, false, None).unwrap());
+    assert!(mgr.respond("req-gone", true, false, false, None).unwrap());
     let calls = inj.calls();
     assert_eq!(calls.len(), 1, "投递尝试恰好一次（实际 {calls:?}）");
     // 裁决照常生效（记账不受投递失败影响）；二次 respond = already decided。
-    assert!(mgr.respond("req-gone", true, false, None).is_err());
+    assert!(mgr.respond("req-gone", true, false, false, None).is_err());
     assert_eq!(mgr.pending().len(), 0);
 }
 
@@ -1486,7 +1502,7 @@ fn ctx_request_routes_session_key_into_entry_and_journal() {
         e.payload
     );
 
-    assert!(mgr.respond("req-ctx", true, false, None).unwrap());
+    assert!(mgr.respond("req-ctx", true, false, false, None).unwrap());
     let v = rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
     assert!(v.approved);
 }
@@ -1636,7 +1652,7 @@ fn orphan_cleanup_after_respond_raced_is_noop() {
     let mgr = std::sync::Arc::new(WebApprovalManager::new(None, None, None));
     let rx = request_async(mgr.clone(), "req-race", 300);
     wait_pending(&mgr, 1);
-    assert!(mgr.respond("req-race", true, false, None).unwrap());
+    assert!(mgr.respond("req-race", true, false, false, None).unwrap());
     assert_eq!(
         ApprovalResponder::resolve_orphans(mgr.as_ref(), "estop engaged"),
         0
@@ -1691,7 +1707,7 @@ async fn preview_flows_through_ctx_request_into_card_and_broadcast() {
     assert!(card["preview"].as_str().unwrap().contains("rm -rf build/"));
     assert_eq!(card["preview_format"], "text");
 
-    assert!(mgr.respond("req-pv", true, false, None).unwrap());
+    assert!(mgr.respond("req-pv", true, false, false, None).unwrap());
     let _ = rx.recv_timeout(Duration::from_secs(2));
 }
 
@@ -1731,7 +1747,7 @@ async fn preview_absent_when_tool_args_null_or_unmatched() {
         .expect("card visible");
     assert!(card.get("preview").is_none());
     assert!(card.get("preview_format").is_none());
-    assert!(mgr.respond("req-nopv", true, false, None).unwrap());
+    assert!(mgr.respond("req-nopv", true, false, false, None).unwrap());
     let _ = rx.recv_timeout(Duration::from_secs(2));
 }
 
@@ -1818,11 +1834,11 @@ async fn batch_requested_event_carries_batch_id_solo_does_not() {
 
     // 清场：批拒绝 + solo 单卡批准，两个等待方都醒来。
     let out = mgr
-        .respond_batch("batch-x", false, false, Some("整批拒绝".to_string()))
+        .respond_batch("batch-x", false, false, false, Some("整批拒绝".to_string()))
         .unwrap();
     assert_eq!(out["responded"], 2);
     assert_eq!(out["skipped"], 0);
-    assert!(mgr.respond("req-solo", true, false, None).unwrap());
+    assert!(mgr.respond("req-solo", true, false, false, None).unwrap());
     assert!(mgr.pending().is_empty());
 }
 
@@ -1835,7 +1851,13 @@ async fn respond_batch_denies_all_members_with_shared_note() {
     wait_pending(&mgr, 2);
 
     let out = mgr
-        .respond_batch("batch-deny", false, false, Some("整批拒绝".to_string()))
+        .respond_batch(
+            "batch-deny",
+            false,
+            false,
+            false,
+            Some("整批拒绝".to_string()),
+        )
         .unwrap();
     assert_eq!(out["responded"], 2);
     assert_eq!(out["skipped"], 0);
@@ -1864,9 +1886,9 @@ async fn respond_batch_denies_all_members_with_shared_note() {
     assert!(mgr.pending().is_empty());
 
     // 空批号 / 未知批号 = 诚实报错（不静默成功）。
-    assert!(mgr.respond_batch("", false, false, None).is_err());
+    assert!(mgr.respond_batch("", false, false, false, None).is_err());
     assert!(
-        mgr.respond_batch("batch-unknown", false, false, None)
+        mgr.respond_batch("batch-unknown", false, false, false, None)
             .is_err()
     );
 }
@@ -1883,8 +1905,10 @@ async fn respond_batch_race_single_respond_first_wins() {
     // 先摘走的卡不在集合内（同锁互斥，竞速败方落空），skipped 只计「drain 到
     // 但台账输掉竞速（如超时抢先）」的卡，此处恒 0。先赢语义由 v1 只收到
     // 单卡裁决 + 批未重发 req-m1 共同证明。
-    assert!(mgr.respond("req-m1", true, false, None).unwrap());
-    let out = mgr.respond_batch("batch-race", true, false, None).unwrap();
+    assert!(mgr.respond("req-m1", true, false, false, None).unwrap());
+    let out = mgr
+        .respond_batch("batch-race", true, false, false, None)
+        .unwrap();
     assert_eq!(out["responded"], 1, "剩余成员 req-m2 按批裁决放行");
     assert_eq!(out["skipped"], 0, "respond 先摘走的卡不进批集合");
 

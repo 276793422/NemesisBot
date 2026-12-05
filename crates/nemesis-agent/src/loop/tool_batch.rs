@@ -792,6 +792,14 @@ impl AgentLoop {
         turn_guard: &mut crate::turn_guard::TurnGuard,
         context: &RequestContext,
     ) -> Option<AgentEvent> {
+        // #41 通用授权决策器：漂移信号喂入（per-call 节奏——本函数在批内
+        // 每 tool-call 循环调用一次）。喂 turn 内最坏签名连击数；安全段
+        // dispatch 侧 policy_engine::drift_escalation_gate 按档位阈值消费。
+        // 无 security 装配 = no-op（成本一次 RwLock 读，正常路径零分支）。
+        #[cfg(feature = "security")]
+        if let Some(plugin) = self.security.security_plugin.as_deref() {
+            plugin.set_session_drift(&context.session_key, turn_guard.max_failure_streak());
+        }
         if let Some((sig, count)) = turn_guard.escalating_signature() {
             let approved = self
                 .ask_doom_loop_terminal(&sig, count, context)

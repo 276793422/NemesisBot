@@ -179,6 +179,24 @@ impl ModuleHandler for SecurityHandler {
             // + 主闸恒关语义，与 loop 构造期 resolver 同源）。
             "level.get",
             "level.set",
+            // #56 处置联动（W3 批二）：`security.response` 段读取/白名单
+            // 单键补丁 + 运行态投影（暂停注册表/禁用技能清单）。
+            "response.config",
+            "response.status",
+            // #12 环境基线核查（W3 批二）：手动触发 + 最新报告。
+            "baseline.run",
+            "baseline.get",
+            // #54 行为统计基线（W5）：手动触发一轮 + 最新报告。
+            "behavior.run",
+            "behavior.get",
+            "user_behavior.run",
+            "user_behavior.get",
+            // #13 模型端点核查（W3 批二）：静态可达性探测 + 动态失败率快照。
+            "endpoint.probe",
+            "endpoint.status",
+            // #27 数据跨境证据包（W6）：策略快照 + model_list region 申报
+            // 全表 + 审计链违规台账——企业侧申报留存的只读证据投影。
+            "residency.evidence",
         ]
     }
 
@@ -251,10 +269,17 @@ impl ModuleHandler for SecurityHandler {
                     .get("pattern")
                     .and_then(|v| v.as_str())
                     .ok_or("missing pattern")?;
+                // 可选 scope（#40）：缺键/null = 全局规则身份；带串 = 任务内
+                // 规则身份——同 (op, pattern) 的全局/任务内是不同规则行。
+                let scope = data
+                    .get("scope")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
                 let removed = nemesis_security::approval_rules::remove_manual_rule(
                     &approval_rules_path(workspace),
                     op,
                     pattern,
+                    scope,
                 )?;
                 Ok(Some(serde_json::json!({ "removed": removed })))
             }
@@ -322,7 +347,7 @@ impl ModuleHandler for SecurityHandler {
             // ── 十层页面化（2026-11-10）────────────────────────────
             // 总览页聚合快照（全部只读；层开关/审计计数/链/estop/Plan/
             // Full Access/免打扰/签名/⑦ scanner/总闸/executor 十一段）。
-            "overview" => self.overview(ctx, workspace),
+            "overview" => self.overview(ctx, workspace).await,
             // 第②层页：内置命令黑名单只读快照（§2.7 核实：编译期静态表，
             // 扩展 API 生产零接线——`extra_wired:false` 供层页诚实注记）。
             "command_blocklist" => Ok(Some(Self::command_blocklist())),
@@ -362,6 +387,26 @@ impl ModuleHandler for SecurityHandler {
                 let data = data.ok_or("missing data")?;
                 Ok(Some(self.level_set(ctx, &data)?))
             }
+            "response.config" => Ok(Some(self.response_config(ctx, data.as_ref())?)),
+            "response.status" => self.response_status(ctx),
+            // #12 环境基线核查（W3 批二）：手动触发一轮（spawn_blocking——
+            // 进程 spawn/端口探测是阻塞操作）+ 最新报告读取。
+            "baseline.run" => Ok(Some(self.baseline_run(ctx).await?)),
+            "baseline.get" => Ok(Some(self.baseline_get(workspace)?)),
+            // #54 行为统计基线（W5）：手动触发一轮（spawn_blocking——链家族
+            // 文件全量读）+ 最新报告读取。
+            "behavior.run" => Ok(Some(self.behavior_run(ctx).await?)),
+            "behavior.get" => Ok(Some(self.behavior_get(workspace)?)),
+            "user_behavior.run" => Ok(Some(self.user_behavior_run(ctx).await?)),
+            "user_behavior.get" => Ok(Some(self.user_behavior_get(workspace)?)),
+            "endpoint.probe" => Ok(Some(self.endpoint_probe(ctx).await?)),
+            "endpoint.status" => Ok(Some(nemesis_security::endpoint_health::snapshot())),
+            // #27 数据跨境证据包（W6）：策略取 config.json（home 根），
+            // 台账取审计链（workspace 根）——两根都要。
+            "residency.evidence" => {
+                let home = require_home(ctx)?;
+                self.residency_evidence(workspace, &home)
+            }
             _ => Err(format!("unknown command: security.{}", cmd)),
         }
     }
@@ -370,6 +415,42 @@ impl ModuleHandler for SecurityHandler {
 fn security_config_path(workspace: &str) -> PathBuf {
     // 委托 nemesis-path 唯一拼接点。
     nemesis_path::resolve_security_config_path_in_workspace(Path::new(workspace))
+}
+
+/// #13 可达性探针（W3 批二）：GET {api_base} 根——LLM API 根常 404/401，
+/// HTTP 应答即可达（不判状态码语义）。1.5s 硬超时；证书校验错误单列 warn
+/// （自签/过期/主机名不符——错误链文本含 "certificate"）；连接失败/超时 =
+/// info 不可达（模型端点可能只在用时启动，只报事实不判 warn）。
+async fn probe_reachability(api_base: &str) -> (&'static str, String) {
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(1500))
+        .connect_timeout(std::time::Duration::from_millis(1500))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return ("fail", format!("HTTP client 构造失败: {e}")),
+    };
+    match client.get(api_base).send().await {
+        Ok(resp) => ("pass", format!("可达（HTTP {}）", resp.status().as_u16())),
+        Err(e) => {
+            let mut chain = format!("{e}");
+            let mut src: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&e);
+            while let Some(s) = src {
+                chain.push_str(&format!(": {s}"));
+                src = s.source();
+            }
+            if chain.to_ascii_lowercase().contains("certificate") {
+                (
+                    "warn",
+                    format!("TLS 证书校验失败（自签/过期/主机名不符）——{chain}"),
+                )
+            } else if e.is_connect() || e.is_timeout() {
+                ("info", format!("不可达（{chain}）"))
+            } else {
+                ("info", format!("探测失败（{chain}）"))
+            }
+        }
+    }
 }
 
 /// config.security.json RMW 事务唯一入口——写串行锁在函数内取得，罩
@@ -560,6 +641,78 @@ impl SecurityHandler {
         })))
     }
 
+    /// #27 数据跨境证据包（W6，只读投影）：企业侧申报留存的证据面。
+    /// 三段：① 策略快照——config.json `security.data_residency` 经
+    /// `resolve_data_residency`（与 loop 构造期裁决同源同函数，展示面
+    /// 不分叉）；② model_list region **申报全表**——申报本身是管控面
+    /// 核心动作，未申报条目原样列出（证据面反映申报覆盖度，不是只列
+    /// 合规项）；③ 审计链 `data_residency` 违规事件台账（解密读侧单一
+    /// 真相源 `read_all_audit_events`——加密链照常读；事件 reason 是
+    /// hash-only 摘要，不含消息原文）。
+    fn residency_evidence(
+        &self,
+        workspace: &str,
+        home: &str,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let raw = crate::handlers::config::read_raw_config(home)?;
+        let policy = nemesis_config::resolve_data_residency(Some(&raw));
+        // ② 申报全表：BTreeMap 键序确定（重复审计请求输出字节稳定，同
+        // typed config 段纪律）；同名条目后写覆盖前写（config.json 数组
+        // 语义下同名条目本身是配置错误，证据面取最后声明）。
+        let mut declarations = std::collections::BTreeMap::new();
+        if let Some(list) = raw.get("model_list").and_then(|v| v.as_array()) {
+            for entry in list {
+                let Some(model) = entry.get("model").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let region = entry
+                    .get("region")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                declarations.insert(model.to_string(), region);
+            }
+        }
+        let declarations: Vec<serde_json::Value> = declarations
+            .into_iter()
+            .map(|(model, region)| {
+                serde_json::json!({
+                    "model": model,
+                    // null = 未申报（跨境闸按违规处置的形态）。
+                    "region": region,
+                })
+            })
+            .collect();
+        // ③ 违规台账：审计链（workspace 顶层 security_chain/，nemesis-path
+        // 单一拼接点）过滤 operation=="data_residency"。
+        let chain_path = nemesis_path::resolve_audit_chain_path_in_workspace(Path::new(workspace));
+        let violations: Vec<serde_json::Value> =
+            crate::handlers::logs::read_all_audit_events(&chain_path)
+                .into_iter()
+                .filter(|ev| ev.operation == "data_residency")
+                .map(|ev| {
+                    serde_json::json!({
+                        "timestamp": ev.timestamp,
+                        "decision": ev.decision,
+                        "model": ev.target,
+                        "summary": ev.reason,
+                        "hash": ev.hash,
+                    })
+                })
+                .collect();
+        Ok(Some(serde_json::json!({
+            "policy": {
+                "enabled": policy.enabled,
+                "allowed_regions": policy.allowed_regions,
+                "action": if policy.warn_only { "warn" } else { "block" },
+            },
+            "declarations": declarations,
+            "violations": violations,
+            "note": "证据包为只读投影：策略与闸裁决同源（config.json）；台账来自审计链 data_residency 事件（hash-only，不含消息原文）。",
+        })))
+    }
+
     /// 档位切换：raw patch 单键（`update_raw_config`——不走 typed 整档落
     /// 盘，未建模键零丢失风险；写串行锁在事务内取）→ 缺省 `apply=true`
     /// 落盘后 stop/start 重启主 Agent（persona 换人格同款装配点——loop
@@ -642,6 +795,372 @@ impl SecurityHandler {
                 "note": "config saved; agent service not connected (apply skipped)",
             })),
         }
+    }
+
+    /// #56 处置联动配置投影（单一真相源 `SecurityResponseConfig::read_from`
+    /// ——与 nemesisbot 执行器同一读取路径，页面投影与真实生效配置不分叉；
+    /// 段缺席/形态坏 = read_from None → 全缺省投影，`configured:false`
+    /// 注记「从未配置」。threshold/window 的 0=缺省归一也走执行器同款
+    /// effective_* 归一（0 视为缺省 3/300，「0 = 不限」在处置语境危险不提供）。
+    fn response_projection(&self, home: &str) -> Result<serde_json::Value, String> {
+        let raw = crate::handlers::config::read_raw_config(home)?;
+        let configured = raw
+            .pointer("/security/response")
+            .is_some_and(|v| v.is_object());
+        let cfg = nemesis_config::SecurityResponseConfig::read_from(
+            &crate::handlers::config::config_path(home),
+        )
+        .unwrap_or_default();
+        Ok(serde_json::json!({
+            "configured": configured,
+            "enabled": cfg.enabled,
+            "board_comment": cfg.board_comment,
+            "pause_worker": cfg.pause_worker,
+            "disable_plugin": cfg.disable_plugin,
+            "disable_skill": cfg.disable_skill,
+            "high_events_per_window": cfg.high_events_per_window,
+            "window_secs": cfg.window_secs,
+            "effective_threshold": cfg.effective_threshold(),
+            "effective_window_secs": cfg.effective_window_secs(),
+        }))
+    }
+
+    /// `security.response` 读取 / 白名单 raw 单键补丁（level.set 同款
+    /// update_raw_config 形态——不走 typed 整档落盘，未建模键零丢失）。
+    /// 白名单 = 布尔五键 + 数值两键；未知键 loud 拒绝（防手滑把动作开关
+    /// 写错名静默无效）。空 data/空对象 = 纯读投影。补丁只动
+    /// `security.response` 子段，`security` 其余键零触碰。
+    fn response_config(
+        &self,
+        ctx: &RequestContext,
+        data: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, String> {
+        let home = crate::handlers::require_home(ctx)?;
+        let patch = match data {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => {
+                crate::handlers::require_object(v, "response config")?;
+                let obj = v.as_object().expect("checked is_object above");
+                if obj.is_empty() { None } else { Some(obj) }
+            }
+        };
+        let Some(patch) = patch else {
+            return self.response_projection(home);
+        };
+        // 白名单词表：布尔动作开关五键 + 数值两键。
+        const BOOL_KEYS: [&str; 5] = [
+            "enabled",
+            "board_comment",
+            "pause_worker",
+            "disable_plugin",
+            "disable_skill",
+        ];
+        const NUM_KEYS: [&str; 2] = ["high_events_per_window", "window_secs"];
+        // 先全量校验再落盘（任一键非法 = 整单拒绝，不做半写）。
+        let mut validated: Vec<(String, serde_json::Value)> = Vec::new();
+        for (key, value) in patch {
+            if BOOL_KEYS.contains(&key.as_str()) {
+                let b = value
+                    .as_bool()
+                    .ok_or_else(|| format!("field '{key}' must be a boolean"))?;
+                validated.push((key.clone(), serde_json::json!(b)));
+            } else if NUM_KEYS.contains(&key.as_str()) {
+                let n = value
+                    .as_u64()
+                    .ok_or_else(|| format!("field '{key}' must be a non-negative integer"))?;
+                validated.push((key.clone(), serde_json::json!(n)));
+            } else {
+                return Err(format!(
+                    "unknown field '{key}': response config allows only {BOOL_KEYS:?} (bool) and {NUM_KEYS:?} (u64)"
+                ));
+            }
+        }
+        crate::handlers::config::update_raw_config(home, |cfg| {
+            let doc = cfg
+                .as_object_mut()
+                .ok_or("config.json is not a JSON object")?;
+            let entry = doc
+                .entry("security")
+                .or_insert_with(|| serde_json::json!({}));
+            if !entry.is_object() {
+                // typed `Option<SecurityFlagConfig>` 序列化 None →
+                // `security: null`：null 重置为空对象；其余杂形 loud 拒绝
+                // （level_set 同款守卫）。
+                if entry.is_null() {
+                    *entry = serde_json::json!({});
+                } else {
+                    return Err("config.security is not a JSON object".into());
+                }
+            }
+            let sec = entry.as_object_mut().expect("checked is_object above");
+            let resp = sec
+                .entry("response")
+                .or_insert_with(|| serde_json::json!({}));
+            if !resp.is_object() {
+                // typed `Option<SecurityResponseConfig>` 序列化 None →
+                // `security.response: null`：同款 null 重置；杂形 loud 拒绝。
+                if resp.is_null() {
+                    *resp = serde_json::json!({});
+                } else {
+                    return Err("config.security.response is not a JSON object".into());
+                }
+            }
+            let resp_obj = resp.as_object_mut().expect("checked is_object above");
+            for (key, value) in validated {
+                resp_obj.insert(key, value);
+            }
+            Ok(())
+        })?;
+        tracing::info!(
+            "[Security] security.response patched via dashboard: keys={}",
+            patch.keys().cloned().collect::<Vec<_>>().join(",")
+        );
+        // 生效语义：执行器每事件现读配置（read_response_config 每次事件
+        // 重读），配置落盘即热生效——无需重启。返回更新后投影。
+        let mut projection = self.response_projection(home)?;
+        if let Some(obj) = projection.as_object_mut() {
+            obj.insert("saved".into(), serde_json::json!(true));
+            obj.insert(
+                "apply_semantics".into(),
+                serde_json::json!("hot (executor re-reads config per event)"),
+            );
+        }
+        Ok(projection)
+    }
+
+    /// 处置联动运行态投影：配置投影 + 本节点暂停注册表（cluster 缺席 =
+    /// 空数组——单机部署诚实空）+ 技能禁用清单 + 恢复语义注记（暂停 =
+    /// `nodes.resume`；插件 = 插件页/CLI enable；技能 = 从
+    /// `agents.skills_disabled` 移除条目）。
+    fn response_status(&self, ctx: &RequestContext) -> Result<Option<serde_json::Value>, String> {
+        let home = crate::handlers::require_home(ctx)?;
+        let config = self.response_projection(home)?;
+        let raw = crate::handlers::config::read_raw_config(home)?;
+        let skills_disabled: Vec<String> = raw
+            .pointer("/agents/skills_disabled")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // 暂停注册表：cluster 缺席（开发/降级装配/单机无集群）= 诚实空数组
+        // 不误判成「无暂停」与「有暂停都恢复了」混淆——注记 cluster_absent。
+        // cluster feature 裁掉（customize 明文不建强制依赖）：AppState.cluster
+        // 是 () 占位恒 None，恒诚实空数组——双形态语义一致。
+        #[cfg(feature = "cluster")]
+        let (paused, cluster_absent) = match ctx.state.cluster.as_ref() {
+            Some(c) => (c.paused_workers(), false),
+            None => (Vec::new(), true),
+        };
+        #[cfg(not(feature = "cluster"))]
+        let (paused, cluster_absent) = (Vec::<String>::new(), true);
+        Ok(Some(serde_json::json!({
+            "config": config,
+            "paused_workers": paused,
+            "cluster_absent": cluster_absent,
+            "skills_disabled": skills_disabled,
+            "recovery": {
+                "paused_worker": "WSAPI nodes.resume {node} (or cluster resume)",
+                "plugin": "PluginsView enable (or plugin enable <slug>)",
+                "skill": "remove the entry from agents.skills_disabled in config.json",
+            },
+        })))
+    }
+
+    /// #12 手动触发一轮环境基线核查（W3 批二）。manual 不受
+    /// `security.baseline.enabled` 闸（显式意志）；沙盒探针随 sandbox
+    /// feature 注入（nemesis-sandbox::baseline_probe 字符串解耦——web 侧
+    /// 一行映射，nemesis-security 不依赖 nemesis-sandbox）。
+    async fn baseline_run(&self, ctx: &RequestContext) -> Result<serde_json::Value, String> {
+        let home = crate::handlers::require_home(ctx)?;
+        let workspace = crate::handlers::require_workspace(ctx)?;
+        let raw = crate::handlers::config::read_raw_config(home)?;
+        #[cfg(feature = "sandbox")]
+        let probe: Option<Box<nemesis_security::baseline::SandboxProbe>> = {
+            let hp = std::path::PathBuf::from(home);
+            Some(Box::new(move || {
+                let (s, d) = nemesis_sandbox::baseline_probe(&hp);
+                (
+                    nemesis_security::baseline::CheckStatus::from_str_lossy(s),
+                    d,
+                )
+            }))
+        };
+        #[cfg(not(feature = "sandbox"))]
+        let probe: Option<Box<nemesis_security::baseline::SandboxProbe>> = None;
+        let ws = std::path::PathBuf::from(workspace);
+        let hm = std::path::PathBuf::from(home);
+        let report = tokio::task::spawn_blocking(move || {
+            nemesis_security::baseline::run_baseline(&ws, &hm, &raw, "manual", probe.as_deref())
+        })
+        .await
+        .map_err(|e| format!("baseline task join error: {e}"))?;
+        let report_path =
+            nemesis_security::baseline::latest_report(std::path::Path::new(workspace))
+                .map(|(p, _)| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+        Ok(serde_json::json!({
+            "report_path": report_path,
+            "report": serde_json::to_value(&report).unwrap_or_default(),
+        }))
+    }
+
+    /// #12 最新基线报告读取：文件名倒序首个 = 时间最新；无报告 =
+    /// `{present:false}`（从未跑过或目录被清）——不猜默认值冒充读到。
+    fn baseline_get(&self, workspace: &str) -> Result<serde_json::Value, String> {
+        match nemesis_security::baseline::latest_report(std::path::Path::new(workspace)) {
+            Some((path, report)) => Ok(serde_json::json!({
+                "present": true,
+                "path": path.to_string_lossy(),
+                "report": report,
+            })),
+            None => Ok(serde_json::json!({ "present": false })),
+        }
+    }
+
+    /// #54 手动触发一轮行为统计基线分析（W5）。manual 不受
+    /// `security.behavior_baseline.enabled` 闸（显式意志）；spawn_blocking
+    /// ——审计链家族文件全量读是阻塞操作；阈值配置现读（热生效同 #12）。
+    async fn behavior_run(&self, ctx: &RequestContext) -> Result<serde_json::Value, String> {
+        let home = crate::handlers::require_home(ctx)?;
+        let workspace = crate::handlers::require_workspace(ctx)?;
+        // 与 gateway 同源：主 config.json 的 `security.behavior_baseline`
+        // 段现读（read_from 缺段 = None → unwrap_or_default，单一真相源）。
+        let config_path = crate::handlers::config::config_path(home);
+        let cfg =
+            nemesis_config::BehaviorBaselineConfig::read_from(&config_path).unwrap_or_default();
+        let ws = std::path::PathBuf::from(workspace);
+        let report = tokio::task::spawn_blocking(move || {
+            nemesis_security::behavior::run_behavior_baseline(&ws, "manual", &cfg)
+        })
+        .await
+        .map_err(|e| format!("behavior task join error: {e}"))?;
+        let report_path =
+            nemesis_security::behavior::latest_report(std::path::Path::new(workspace))
+                .map(|(p, _)| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+        Ok(serde_json::json!({
+            "report_path": report_path,
+            "report": serde_json::to_value(&report).unwrap_or_default(),
+        }))
+    }
+
+    /// #54 最新行为基线报告读取：文件名倒序首个；无报告 = `{present:false}`
+    ///（从不猜默认值冒充读到）。
+    fn behavior_get(&self, workspace: &str) -> Result<serde_json::Value, String> {
+        match nemesis_security::behavior::latest_report(std::path::Path::new(workspace)) {
+            Some((path, report)) => Ok(serde_json::json!({
+                "present": true,
+                "path": path.to_string_lossy(),
+                "report": report,
+            })),
+            None => Ok(serde_json::json!({ "present": false })),
+        }
+    }
+
+    /// #55 UEBA 手动触发一轮用户维度行为基线分析（W5）。manual 不受
+    /// enabled 闸（显式意志）；spawn_blocking + 配置现读与 behavior_run
+    /// 同源。用户宇宙 = 链中非空 user 集合（匿名事件不进用户维度，
+    /// 全局维度已覆盖——决策注记见交付报告）。
+    async fn user_behavior_run(&self, ctx: &RequestContext) -> Result<serde_json::Value, String> {
+        let home = crate::handlers::require_home(ctx)?;
+        let workspace = crate::handlers::require_workspace(ctx)?;
+        let config_path = crate::handlers::config::config_path(home);
+        let cfg =
+            nemesis_config::BehaviorBaselineConfig::read_from(&config_path).unwrap_or_default();
+        let ws = std::path::PathBuf::from(workspace);
+        let report = tokio::task::spawn_blocking(move || {
+            nemesis_security::behavior::run_user_behavior_baseline(&ws, "manual", &cfg)
+        })
+        .await
+        .map_err(|e| format!("user_behavior task join error: {e}"))?;
+        let report_path =
+            nemesis_security::behavior::latest_user_report(std::path::Path::new(workspace))
+                .map(|(p, _)| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+        Ok(serde_json::json!({
+            "report_path": report_path,
+            "report": serde_json::to_value(&report).unwrap_or_default(),
+        }))
+    }
+
+    /// #55 最新用户维度基线报告读取：与 behavior_get 同契约。
+    fn user_behavior_get(&self, workspace: &str) -> Result<serde_json::Value, String> {
+        match nemesis_security::behavior::latest_user_report(std::path::Path::new(workspace)) {
+            Some((path, report)) => Ok(serde_json::json!({
+                "present": true,
+                "path": path.to_string_lossy(),
+                "report": report,
+            })),
+            None => Ok(serde_json::json!({ "present": false })),
+        }
+    }
+
+    /// #13 模型端点静态核查（W3 批二）：config.json `model_list` 现读，
+    /// 按 api_base 分组（同 base 多别名探一次），每端点两维——scheme 面
+    /// （`classify_scheme` 纯函数）+ 可达性探针（GET 根，HTTP 应答 = 可达；
+    /// 证书错 = warn 自签/过期；连不上 = info 未达——模型端点可能只在用
+    /// 时启动，不判 warn 只报事实）。**无状态命令**：不落盘、不触发告警
+    /// ——动态劣化走 LLM 调用出口埋点（endpoint_health::record），本命令
+    /// 是按需人查面。
+    async fn endpoint_probe(&self, ctx: &RequestContext) -> Result<serde_json::Value, String> {
+        let home = crate::handlers::require_home(ctx)?;
+        let raw = crate::handlers::config::read_raw_config(home)?;
+        // model_list 条目抽取（首见序分组：同 api_base 多别名探一次）。
+        let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
+        if let Some(list) = raw.get("model_list").and_then(|v| v.as_array()) {
+            for entry in list {
+                let base = entry
+                    .get("api_base")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let alias = entry
+                    .get("model_name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| entry.get("model").and_then(|v| v.as_str()))
+                    .unwrap_or("(unnamed)")
+                    .to_string();
+                if let Some((_, g)) = grouped.iter_mut().find(|(b, _)| *b == base) {
+                    if !g.contains(&alias) {
+                        g.push(alias);
+                    }
+                } else {
+                    grouped.push((base, vec![alias]));
+                }
+            }
+        }
+        let mut endpoints = Vec::new();
+        for (base, aliases) in &grouped {
+            if base.is_empty() {
+                endpoints.push(serde_json::json!({
+                    "api_base": "",
+                    "aliases": aliases,
+                    "tls": {"status": "info", "detail": "未配置 api_base（按 provider 前缀默认推断）——跳过探测"},
+                    "reachability": {"status": "info", "detail": "无端点地址可探"},
+                }));
+                continue;
+            }
+            let tls = nemesis_security::endpoint_health::classify_scheme(base);
+            let reach = probe_reachability(base).await;
+            endpoints.push(serde_json::json!({
+                "api_base": base,
+                "aliases": aliases,
+                "tls": {"status": tls.0, "detail": tls.1},
+                "reachability": {"status": reach.0, "detail": reach.1},
+            }));
+        }
+        Ok(serde_json::json!({
+            "probed_at_ms": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+            "endpoints": endpoints,
+        }))
     }
 
     fn config_get(&self, workspace: &str) -> Result<Option<serde_json::Value>, String> {
@@ -880,9 +1399,12 @@ impl SecurityHandler {
         // 已落的 credential_use「记住」规则无任何消费者（合成 op 串，
         // RequireApproval 规则臂永不命中——写侧 save_always_rule 已跳过新
         // 死信）；列表面不再展示，避免「已记住却还弹」的误导。
+        // （2026-12-05 键名勘误：规则行 serde 键是 `op` 不是 `operation`
+        // ——旧过滤键恒不命中 = 过滤器从未生效的死代码；修正后死信行真正
+        // 从列表消失。）
         let rules: Vec<serde_json::Value> = rules
             .into_iter()
-            .filter(|r| r.get("operation").and_then(|v| v.as_str()) != Some("credential_use"))
+            .filter(|r| r.get("op").and_then(|v| v.as_str()) != Some("credential_use"))
             .collect();
         Ok(Some(serde_json::json!({ "rules": rules })))
     }
@@ -1097,7 +1619,12 @@ impl SecurityHandler {
     /// `security.overview`：总览页聚合快照（闸门启停态（①…⑬ + 凭据
     /// 隔离行）+ 按 policy 聚合的
     /// 拦截计数 + 链在场态 + estop/Plan/Full Access/免打扰/签名快照）。
-    fn overview(
+    /// #60 态势视图（W3 批一收尾）增五段：events_timeline / trends /
+    /// quarantine / eval / alerts（批一自产数据源 = #53 alert jsonl +
+    /// #56 审计链 operation=security_response）+ endpoint 健康段（批二
+    /// #13：动态失败率快照，`endpoint.available` 恒真；明细命令
+    /// `endpoint.status` / 静态探测 `endpoint.probe`）。
+    async fn overview(
         &self,
         ctx: &RequestContext,
         workspace: &str,
@@ -1117,7 +1644,275 @@ impl SecurityHandler {
             "scanner": Self::scanner_snapshot(workspace),
             "global": Self::global_switch_snapshot(ctx),
             "executor": Self::executor_snapshot(ctx),
+            // ── #60 态势段 ──
+            "events_timeline": Self::alert_events_timeline(workspace, 30),
+            "alerts": Self::alerts_summary(workspace),
+            "trends": Self::audit_trends(workspace),
+            "quarantine": Self::quarantine_snapshot(ctx, workspace).await,
+            "eval": Self::eval_overview(workspace),
+            "response_actions": Self::response_actions_projection(workspace),
+            "endpoint": {
+                "available": true,
+                "health": nemesis_security::endpoint_health::snapshot(),
+            },
         })))
+    }
+
+    // ── #60 态势段数据面（全部只读投影；明细照旧走既有命令）──────────
+
+    /// alert jsonl 日轮转文件清单（目录名 YYYY-MM-DD.jsonl 倒序 = 新→旧）。
+    fn alert_jsonl_paths(workspace: &str) -> Vec<std::path::PathBuf> {
+        let dir = PathBuf::from(workspace)
+            .join("logs")
+            .join("security_alerts");
+        let mut paths: Vec<std::path::PathBuf> = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.len() >= 10 && n.as_bytes()[4] == b'-')
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        // read_dir 顺序是平台实现细节（NTFS/ext4 各异）——按文件名倒序。
+        paths.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+        paths
+    }
+
+    /// 事件时间线（最近 `max` 条，新→旧；解析失败行跳过——观测面不是
+    /// 账本，与 audit() 同口径）。
+    fn alert_events_timeline(workspace: &str, max: usize) -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
+        'files: for path in Self::alert_jsonl_paths(workspace) {
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for line in content.lines().rev() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                    // ts：jsonl 行唯一承载字段是 ts_ms（SecurityAlertEvent），
+                    // 裸 ts 键留作未来扩展——回放行缺 ts 键时回落 ts_ms，
+                    // 否则时间线回放面时间戳恒空。
+                    let ts = v
+                        .get("ts")
+                        .or_else(|| v.get("ts_ms"))
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    out.push(serde_json::json!({
+                        "ts": ts,
+                        "kind": v.get("kind").cloned().unwrap_or(serde_json::Value::Null),
+                        "level": v.get("level").cloned().unwrap_or(serde_json::Value::Null),
+                        "session_key": v.get("session_key").cloned().unwrap_or(serde_json::Value::Null),
+                        "tool": v.get("tool").cloned().unwrap_or(serde_json::Value::Null),
+                        "tool_name": v.get("tool_name").cloned().unwrap_or(serde_json::Value::Null),
+                        "target": v.get("target").cloned().unwrap_or(serde_json::Value::Null),
+                        "summary": v.get("summary").cloned().unwrap_or(serde_json::Value::Null),
+                    }));
+                    if out.len() >= max {
+                        break 'files;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 告警汇总（#53 自产数据源）：全量计数（按 kind/level）+ 近 7 天
+    /// 按日计数（日界来自文件名——append_jsonl 按日轮转的命名即日戳）。
+    fn alerts_summary(workspace: &str) -> serde_json::Value {
+        let mut total = 0u64;
+        let mut by_kind: std::collections::BTreeMap<String, u64> = Default::default();
+        let mut by_level: std::collections::BTreeMap<String, u64> = Default::default();
+        let mut by_day: std::collections::BTreeMap<String, u64> = Default::default();
+        for path in Self::alert_jsonl_paths(workspace) {
+            let day = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.get(..10))
+                .unwrap_or("")
+                .to_string();
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let day_count = content
+                .lines()
+                .filter(|l| serde_json::from_str::<serde_json::Value>(l).is_ok())
+                .count() as u64;
+            total += day_count;
+            if !day.is_empty() {
+                *by_day.entry(day).or_insert(0) += day_count;
+            }
+            for line in content.lines() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                    let key = |f: &str| {
+                        v.get(f)
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("unknown")
+                            .to_string()
+                    };
+                    *by_kind.entry(key("kind")).or_insert(0) += 1;
+                    *by_level.entry(key("level")).or_insert(0) += 1;
+                }
+            }
+        }
+        serde_json::json!({
+            "total": total,
+            "by_kind": by_kind,
+            "by_level": by_level,
+            "by_day": by_day,
+        })
+    }
+
+    /// 近 7 天按日审计趋势（数据源 `logs/security_logs/*.jsonl`，排除
+    /// audit_chain.jsonl——与 audit_policy_aggregate 同一过滤语义）。
+    /// 日界来自行内 timestamp 前 10 字符（RFC3339 日期段）。denied =
+    /// decision 非 allow* 且非 approved（flatten_audit_entry 同款归一）。
+    fn audit_trends(workspace: &str) -> serde_json::Value {
+        let log_dir = security_log_dir(workspace);
+        let mut by_day: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
+        if let Ok(rd) = std::fs::read_dir(&log_dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+                    || path.file_name().and_then(|n| n.to_str()) == Some("audit_chain.jsonl")
+                {
+                    continue;
+                }
+                let Ok(content) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                for line in content.lines() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                        let day = v
+                            .get("timestamp")
+                            .and_then(|t| t.as_str())
+                            .and_then(|t| t.get(..10))
+                            .unwrap_or("")
+                            .to_string();
+                        if day.is_empty() {
+                            continue;
+                        }
+                        let decision = v.get("decision").and_then(|d| d.as_str()).unwrap_or("");
+                        let denied = !decision.starts_with("allow")
+                            && !decision.eq_ignore_ascii_case("approved");
+                        let e = by_day.entry(day).or_insert((0, 0));
+                        e.0 += 1;
+                        if denied {
+                            e.1 += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // 只取最近 7 天（含今日），旧→新输出。
+        let today = chrono::Utc::now().date_naive();
+        let days: Vec<serde_json::Value> = (0..7)
+            .rev()
+            .map(|i| {
+                let d = (today - chrono::Duration::days(i)).format("%Y-%m-%d");
+                let (total, denied) = by_day.get(&d.to_string()).copied().unwrap_or((0, 0));
+                serde_json::json!({ "date": d.to_string(), "total": total, "denied": denied })
+            })
+            .collect();
+        serde_json::json!({ "days": days })
+    }
+
+    /// 隔离区在押数（读路径单一真相源 = memory handler 的
+    /// `quarantine_count`——双臂镜像逻辑住 memory.rs，security 侧不手搓
+    /// 第二份）。manager 缺席/读失败 = available:false 诚实降级。
+    #[cfg(feature = "memory")]
+    async fn quarantine_snapshot(ctx: &RequestContext, workspace: &str) -> serde_json::Value {
+        match crate::handlers::memory::quarantine_count(workspace, ctx).await {
+            Some(count) => serde_json::json!({ "available": true, "count": count }),
+            None => serde_json::json!({ "available": false, "count": serde_json::Value::Null }),
+        }
+    }
+
+    /// memory feature 裁掉（customize 明文不建强制依赖）：隔离区读面整个
+    /// 不存在 = available:false，与 manager 缺席降级臂同形状（前端隔离卡
+    /// 恒显示不可用，不炸接口）。
+    #[cfg(not(feature = "memory"))]
+    async fn quarantine_snapshot(_ctx: &RequestContext, _workspace: &str) -> serde_json::Value {
+        serde_json::json!({ "available": false, "count": serde_json::Value::Null })
+    }
+
+    /// eval 报告聚合（`logs/eval/*_prompt|*_skill` 两族目录）：总数 +
+    /// 按结论计数 + 最新一条（assessment 缺失/损坏 = conclusion null 占位，
+    /// 与 prompt_eval_list 同口径）。
+    fn eval_overview(workspace: &str) -> serde_json::Value {
+        let eval_root = PathBuf::from(workspace).join("logs").join("eval");
+        let mut names: Vec<(String, Option<serde_json::Value>)> = Vec::new();
+        if let Ok(dirs) = std::fs::read_dir(&eval_root) {
+            for dir_entry in dirs.flatten() {
+                let name = dir_entry.file_name().to_string_lossy().to_string();
+                if !dir_entry.path().is_dir()
+                    || !(name.ends_with("_prompt") || name.ends_with("_skill"))
+                {
+                    continue;
+                }
+                let assessment = std::fs::read_to_string(dir_entry.path().join("assessment.json"))
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+                names.push((name, assessment));
+            }
+        }
+        // read_dir 顺序是平台实现细节——按目录名（时间戳前缀）倒序 = 新→旧。
+        names.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut by_conclusion: std::collections::BTreeMap<String, u64> = Default::default();
+        for (_, a) in &names {
+            let c = a
+                .as_ref()
+                .and_then(|x| x.get("conclusion"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("unknown");
+            *by_conclusion.entry(c.to_string()).or_insert(0) += 1;
+        }
+        let latest = names.first().map(|(name, a)| {
+            serde_json::json!({
+                "dir": name,
+                "conclusion": a.as_ref().and_then(|x| x.get("conclusion")).cloned().unwrap_or(serde_json::Value::Null),
+            })
+        });
+        serde_json::json!({
+            "total_reports": names.len(),
+            "by_conclusion": by_conclusion,
+            "latest": latest.unwrap_or(serde_json::Value::Null),
+        })
+    }
+
+    /// 处置联动历史（#56 自产数据源 = 审计链 operation=security_response
+    /// 行，最近 10 条新→旧；链未启用/文件缺席 = 空数组诚实降级）。
+    fn response_actions_projection(workspace: &str) -> Vec<serde_json::Value> {
+        let path =
+            nemesis_path::resolve_audit_chain_path_in_workspace(std::path::Path::new(workspace));
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for line in content.lines().rev() {
+            // #59 静态加密：信封行解密后再过滤（DEK 不可用时解密原样
+            // 放行 → operation 过滤不命中 → 空数组，与「链未启用」同一
+            // 诚实降级语义）。
+            let line = nemesis_utils::storage_enc::decrypt_line(line);
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim())
+                && v.get("operation").and_then(|o| o.as_str()) == Some("security_response")
+            {
+                out.push(serde_json::json!({
+                    "ts": v.get("timestamp").cloned().unwrap_or(serde_json::Value::Null),
+                    "action": v.get("tool_name").cloned().unwrap_or(serde_json::Value::Null),
+                    "target": v.get("target").cloned().unwrap_or(serde_json::Value::Null),
+                    "decision": v.get("decision").cloned().unwrap_or(serde_json::Value::Null),
+                    "reason": v.get("reason").cloned().unwrap_or(serde_json::Value::Null),
+                }));
+                if out.len() >= 10 {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     /// 层开关投影——**raw JSON 直读，镜像 runtime 消费语义**。
@@ -1700,3 +2495,26 @@ mod guardian_stats_tests;
 // 后 off 语义仍成立）+ apply 语义（agent 服务缺席诚实降级）。
 #[cfg(test)]
 mod level_tests;
+
+// #12 环境基线核查（W3 批二 2026-12-05）：baseline.run 手动触发真跑
+//（报告落盘 + 端口面 Pass/Warn 效果断言）+ baseline.get 读回 / 缺席
+// present:false + commands() 清单 drift 锁。
+#[cfg(test)]
+mod baseline_tests;
+
+// #13 模型端点核查（W3 批二 2026-12-05）：endpoint.probe 静态探测效果
+// 面（真 loopback listener + 空 base 跳过注记）+ endpoint.status 动态
+// 快照投影 + commands() 清单 drift 锁。
+#[cfg(test)]
+mod endpoint_tests;
+
+// #54 行为统计基线（W5 2026-12-05）：behavior.run 手动触发真跑（种子
+// 审计链 + 偏离检测效果断言）+ behavior.get 读回 / 缺席 present:false
+// + commands() 清单 drift 锁。
+#[cfg(test)]
+mod behavior_tests;
+
+// #27 数据跨境证据包（W6 2026-12-05）：residency.evidence 三段投影 +
+// 出厂空态 + 清单 drift 锁。
+#[cfg(test)]
+mod residency_tests;

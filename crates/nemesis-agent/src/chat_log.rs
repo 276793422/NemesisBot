@@ -14,6 +14,14 @@ use std::path::{Path, PathBuf};
 use crate::r#loop::FileChange;
 use crate::work_timeline::WorkTimeline;
 
+/// #59 静态加密组件名（`security.storage_encryption.components` 值域；
+/// `nemesis_utils::storage_enc` 以此寻 DEK——`vault:storage/chat_log`
+/// 别名条目）。作用面 = 本模块的会话消息 jsonl 三个写入点
+/// （write_chat_entry / fork 批写 / truncate 原子重写）与全部读点
+/// （read_chat_log / patch_last_user_row_images）；boundary 侧车无消息
+/// 正文不入 v1 加密范围（模块文档诚实边界）。
+const STORAGE_ENC_COMPONENT: &str = "chat_log";
+
 /// 进程单例访问口——本模块全部寻址（jsonl/meta/pending/boundary/迁移）的
 /// 唯一入口。测试构建下首访先把单例 home 重定向到进程级临时目录
 /// （`crate::test_home`），单元测试的 chat_log / meta 侧车写入不再泄漏
@@ -506,7 +514,11 @@ fn write_chat_entry(
     // 续行 final vs 主循环下一条 user 行）可把别人的行插进本行 JSON 片段
     // 中间 → 行撕裂。单次 write 的追加定位是原子的（POSIX O_APPEND /
     // Windows FILE_APPEND_DATA），行间只可能整体排序、不可能半行插入。
-    let mut line = entry.to_string();
+    // #59 静态加密：信封包在整行外侧（下方 ledger/FTS 吃明文 entry——
+    // 账本与 FTS 索引面是 v1 明文范围的计划明文边界）；闸关/DEK 缺席 =
+    // 明文原样（storage_enc 降级纪律，不 fail-closed）。
+    let mut line =
+        nemesis_utils::storage_enc::encrypt_line(STORAGE_ENC_COMPONENT, &entry.to_string());
     line.push('\n');
     // FTS 索引原子性：取增量插入互斥句柄并**持锁跨「文件写入 + 索引插行」**
     // ——reindex 的 mtime 采样在索引锁外、全量重读在锁内，不持锁的 append
@@ -596,9 +608,13 @@ pub fn read_chat_log(
         // 计数含 Err 项（旧 count() 语义逐字节保持）；Err 后中断（旧
         // count 照数、pass2 读不到——窗口端等价于在此截断）。
         total += 1;
-        let Ok(line) = item else {
+        let Ok(raw) = item else {
             break;
         };
+        // #59 静态加密：信封行先解密再进窗/解析（明文行零拷贝放行，
+        // 新旧行平滑共存）；total 保持 raw 行号坐标（解密不改行数——
+        // rewind message_index 锚与前端行编号链的契约不受影响）。
+        let line = nemesis_utils::storage_enc::decrypt_line(&raw);
         let i = total - 1;
         if let Some(bi) = before_index
             && i >= bi
@@ -614,7 +630,7 @@ pub fn read_chat_log(
                 parsed_window.pop_front();
             }
         } else {
-            raw_window.push_back(line);
+            raw_window.push_back(line.into_owned());
             if raw_window.len() > limit {
                 raw_window.pop_front();
             }
@@ -1393,6 +1409,9 @@ fn write_chat_log_rows_inner(new_key: &str, rows: &[Value]) -> Result<usize, Cha
         let Ok(line) = serde_json::to_string(v) else {
             continue;
         };
+        // #59 静态加密：fork 复制行落盘走同款信封（源行经 read_chat_log
+        // 已解密成 Value；每行新 nonce，与源文件信封字节不同但语义等价）。
+        let line = nemesis_utils::storage_enc::encrypt_line(STORAGE_ENC_COMPONENT, &line);
         buf.push_str(&line);
         buf.push('\n');
         written += 1;
@@ -1497,6 +1516,8 @@ pub fn patch_last_user_row_images(session_key: &str, images: &[String]) {
     let Ok(raw) = nemesis_utils::file::read_lossy_to_string(&path) else {
         return;
     };
+    // #59 静态加密：信封行解密后再解析（改写走 truncate 出口重新加密）。
+    let raw = nemesis_utils::storage_enc::decrypt_content(&raw);
     let mut rows: Vec<Value> = Vec::new();
     for line in raw.lines().filter(|l| !l.trim().is_empty()) {
         match serde_json::from_str::<Value>(line) {
@@ -1560,10 +1581,14 @@ pub fn truncate_chat_log_rows(session_key: &str, kept: &[Value]) -> usize {
     }
     // T6（扩展计划 D5）：改写前先取原文件原始行——rename 成功后按
     // 「原行 vs kept 前缀」差集把**被删行全文**入账（永不丢已提交数据）。
+    // #59 静态加密：信封行先解密——T6 差集记账与 kept 的明文序列化串
+    // 可比（信封逐行新 nonce，密文形态永不字节相等；不解密则保留行也
+    // 会被误记「被删」），被删行全文按明文入账（与加密前语义一致）。
     let raw_lines: Vec<String> = fs::File::open(&path)
         .map(|f| {
             std::io::BufReader::new(f)
                 .lines()
+                .map(|l| l.map(|l| nemesis_utils::storage_enc::decrypt_line(&l).into_owned()))
                 .map_while(Result::ok)
                 .collect()
         })
@@ -1585,7 +1610,14 @@ pub fn truncate_chat_log_rows(session_key: &str, kept: &[Value]) -> usize {
         let Ok(line) = serde_json::to_string(v) else {
             continue;
         };
-        body.push_str(&line);
+        // #59 静态加密：重写落盘走同款信封（kept 来自解密后的 Value；
+        // 每行新 nonce）。原样重写的 VERBATIM 语义在加密开启下 = 「明文
+        // 内容逐字节保留 + 每行新信封」——nonce 刷新不改变行语义，redo
+        // 回填（undo 条目里的解密 Value）与本出口同源。
+        body.push_str(&nemesis_utils::storage_enc::encrypt_line(
+            STORAGE_ENC_COMPONENT,
+            &line,
+        ));
         body.push('\n');
         written += 1;
     }
@@ -1841,7 +1873,12 @@ pub fn write_chat_log_from_store(
             "timestamp": m.timestamp,
         });
         if let Ok(line) = serde_json::to_string(&entry) {
-            lines.push(line);
+            // #59 静态加密：self-heal 重建/import 落盘同走信封（与 append
+            // 单点同源；明文行 = 加密关窗降级语义）。
+            lines.push(nemesis_utils::storage_enc::encrypt_line(
+                STORAGE_ENC_COMPONENT,
+                &line,
+            ));
         }
     }
     if lines.is_empty() {
@@ -1989,10 +2026,12 @@ pub fn clear_chat_log(session_key: &str) -> Result<(), String> {
     }
     // T6（扩展计划 D5）：清空即全删——清空前取原始行，成功后全额按
     // truncate 语义入账（被清内容全文可从账本找回，与 rewind 同一保障）。
+    // #59 静态加密：信封行先解密再入账（账本按明文全文，与加密前一致）。
     let raw_lines: Vec<String> = fs::File::open(&path)
         .map(|f| {
             std::io::BufReader::new(f)
                 .lines()
+                .map(|l| l.map(|l| nemesis_utils::storage_enc::decrypt_line(&l).into_owned()))
                 .map_while(Result::ok)
                 .collect()
         })

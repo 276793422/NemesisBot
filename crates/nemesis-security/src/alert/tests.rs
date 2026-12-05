@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// 进程级 HUB 的测试串行锁（B4 background_registry 同款纪律，2026-11-20）：
 /// HUB 是静态注册表，reset_for_tests/configure 在并行测试线程上互相冲掉
 /// 对方装配（实录：6 用例并行互踩假红，计数 1 vs 3）。每个用例首行持锁。
-static TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+/// 本体 = alert::HUB_TEST_LOCK（2026-12-05 起提升到生产模块，baseline
+/// tests 的 jsonl 断言用例与本模块共用同一把锁）。
+use super::HUB_TEST_LOCK as TEST_LOCK;
 
 fn cond(field: &str, op: &str, value: serde_json::Value) -> Condition {
     Condition {

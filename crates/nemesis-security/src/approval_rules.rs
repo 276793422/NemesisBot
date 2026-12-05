@@ -1,7 +1,8 @@
-//! 审批 pattern 记忆（devtool-upgrade，「总是允许」语义）。
-//!
 //! 「总是允许」规则表：`{op, pattern, action: "allow"}` 持久化在
-//! `<workspace>/config/approval_rules.json`（[`resolve_rules_path`]）。
+//! `<workspace>/config/approval_rules.json`（[`resolve_rules_path`]）；
+//! 任务内规则额外带 `scope`（#40 任务粒度回收：审批卡「🧷 本任务内允许」
+//! 写入，仅该会话命中，会话删除/集群任务终态经 [`purge_rules_for_scope`]
+//! 摘除）。
 //! auditor 命中 require_approval 时先查本表，命中（且层级安全门放行）则
 //! 自动放行并在审计事件标注 `auto_by_rule`；审批卡「总是允许」按钮
 //! respond 时写入规则。读取走 `nemesis_config::HotReloader` 热载（模式照
@@ -35,6 +36,13 @@ pub struct ApprovalRule {
     pub action: String,
     /// 写入时刻（RFC3339，诊断用）。
     pub created_at: String,
+    /// 作用域（#40 任务粒度回收）：`None` = 全局规则（旧行为，任意会话
+    /// 命中）；`Some(session_key)` = 任务内规则（仅该会话命中；会话删除
+    /// [`purge_rules_for_scope`] 与集群 worker 任务终态即时摘除——集群
+    /// 会话键（`board:{n}` 等确定性派生）有跨任务复用形态，残留会把
+    /// 前任的授权泄漏给下一任）。serde 缺键 = None（存量规则文件零迁移）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 /// exec 类操作：target 是命令行，pattern 走归约。
@@ -184,30 +192,48 @@ pub fn matches_rule(rule_op: &str, rule_pattern: &str, op: &str, target: &str) -
 }
 
 /// 查第一条可自动放行的命中规则（层级安全门不过 → None）。
+///
+/// 作用域匹配（#40）：全局规则（`scope: None`）任意会话命中（含无会话
+/// 上下文——cron 等幂面）；任务内规则（`scope: Some(s)`）仅当
+/// `session == Some(s)` 命中，session 缺席/为空（无会话可挂）永不命中
+/// ——作用域收窄方向安全。两遍扫描：任务内规则优先（更具体的意图先落
+/// 审计标记），无命中再退全局——与「规则表 → 会话放行 → 免打扰 → 人工卡」
+/// 的具体度递减阶梯同构。
 pub fn find_auto_allow_rule<'a>(
     rules: &'a [ApprovalRule],
     op: &str,
     target: &str,
     risk: &str,
+    session: Option<&str>,
 ) -> Option<&'a ApprovalRule> {
     if !rule_permitted_for(op, risk) {
         return None;
     }
-    rules
-        .iter()
-        .find(|r| r.action == "allow" && matches_rule(&r.op, &r.pattern, op, target))
+    let hit =
+        |r: &'a ApprovalRule| r.action == "allow" && matches_rule(&r.op, &r.pattern, op, target);
+    let scoped = session.and_then(|s| {
+        rules
+            .iter()
+            .find(|r| r.scope.as_deref() == Some(s) && hit(r))
+    });
+    scoped.or_else(|| rules.iter().find(|r| r.scope.is_none() && hit(r)))
 }
 
-/// upsert 一条规则：同 (op, pattern) 已存在则只刷新 created_at。
+/// upsert 一条规则：同 (op, pattern, scope) 已存在则只刷新 created_at。
 /// 返回是否发生变更（新插入或刷新）。
-pub fn upsert_rule(rules: &mut Vec<ApprovalRule>, op: &str, pattern: &str) -> bool {
+pub fn upsert_rule(
+    rules: &mut Vec<ApprovalRule>,
+    op: &str,
+    pattern: &str,
+    scope: Option<&str>,
+) -> bool {
     if pattern.is_empty() {
         return false;
     }
     let now = chrono::Local::now().to_rfc3339();
     if let Some(existing) = rules
         .iter_mut()
-        .find(|r| r.op == op && r.pattern == pattern)
+        .find(|r| r.op == op && r.pattern == pattern && r.scope.as_deref() == scope)
     {
         if existing.created_at != now {
             existing.created_at = now;
@@ -219,6 +245,7 @@ pub fn upsert_rule(rules: &mut Vec<ApprovalRule>, op: &str, pattern: &str) -> bo
         pattern: pattern.to_string(),
         action: "allow".to_string(),
         created_at: now,
+        scope: scope.map(str::to_string),
     });
     true
 }
@@ -276,11 +303,14 @@ static RULES_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 /// 返回 `Some(pattern)` = 已落盘；`Ok(None)` = 层级门不过（CRITICAL 仅
 /// process_exec 豁免 + 安装类永不入规则），调用方 warn 忽略；`Err` = 写盘
 /// 失败（调用方裁决是否影响主流程—— 主流程批准已生效不回滚，同）。
+/// `scope`（#40）：`None` = 全局规则（旧行为）；`Some(session_key)` =
+/// 任务内规则（仅该会话命中，会话删除/任务终态即摘）。
 pub fn persist_auto_allow_rule(
     path: &Path,
     operation: &str,
     target: &str,
     risk_level: &str,
+    scope: Option<&str>,
 ) -> Result<Option<String>, String> {
     if !rule_permitted_for(operation, risk_level) {
         return Ok(None);
@@ -305,9 +335,30 @@ pub fn persist_auto_allow_rule(
     // 叠加 config 家族写串行锁（与 approvals.clear 互斥；锁序见函数头）。
     let _cfg_serial = nemesis_config::config_write_lock();
     let mut stored = load_rules(path);
-    upsert_rule(&mut stored, operation, &pattern);
+    upsert_rule(&mut stored, operation, &pattern, scope);
     save_rules(path, &stored)?;
     Ok(Some(pattern))
+}
+
+/// 按作用域摘除全部任务内规则（#40 任务粒度回收：会话删除级联 +
+/// 集群 worker 任务终态共用）。scope = 会话键（`web:<id>` / 集群复合键
+/// `board:{n}` 等）。返回摘除条数（0 = 无此作用域规则，不写盘）。
+/// 空作用域串诚实返回 0（无会话键的 scoped 规则本就不该存在）。
+/// 锁序与写路径一致：RULES_WRITE_LOCK → config_write_lock。
+pub fn purge_rules_for_scope(path: &Path, scope: &str) -> Result<usize, String> {
+    if scope.is_empty() {
+        return Ok(0);
+    }
+    let _w = RULES_WRITE_LOCK.lock();
+    let _cfg_serial = nemesis_config::config_write_lock();
+    let mut stored = load_rules(path);
+    let before = stored.len();
+    stored.retain(|r| r.scope.as_deref() != Some(scope));
+    let removed = before - stored.len();
+    if removed > 0 {
+        save_rules(path, &stored)?;
+    }
+    Ok(removed)
 }
 
 /// 人工规则管理（Dashboard SecurityView 审批规则表单）：显式 upsert 一条
@@ -376,21 +427,30 @@ pub fn upsert_manual_rule(
     let _w = RULES_WRITE_LOCK.lock();
     let _cfg_serial = nemesis_config::config_write_lock();
     let mut stored = load_rules(path);
-    upsert_rule(&mut stored, op, pattern);
+    // 人工表单 v1 只产全局规则（任务内规则唯一来源 = 审批卡「本任务内
+    // 允许」，scope 由服务端从 entry.session_key 派生，无手工形态）。
+    upsert_rule(&mut stored, op, pattern, None);
     save_rules(path, &stored)?;
     Ok(pattern.to_string())
 }
 
-/// 人工删除规则（Dashboard SecurityView 行级删除）：按 (op, pattern) 精确
-/// 移除。返回移除条数（0 = 无此规则，诚实上报不报错、不写盘）。
-pub fn remove_manual_rule(path: &Path, op: &str, pattern: &str) -> Result<usize, String> {
+/// 人工删除规则（Dashboard SecurityView 行级删除）：按 (op, pattern, scope)
+/// 精确移除——任务内规则（`scope: Some(s)`）与全局规则是不同身份，删全局
+/// 不动任务内、反之亦然。返回移除条数（0 = 无此规则，诚实上报不报错、
+/// 不写盘）。
+pub fn remove_manual_rule(
+    path: &Path,
+    op: &str,
+    pattern: &str,
+    scope: Option<&str>,
+) -> Result<usize, String> {
     let op = op.trim();
     let pattern = pattern.trim();
     let _w = RULES_WRITE_LOCK.lock();
     let _cfg_serial = nemesis_config::config_write_lock();
     let mut stored = load_rules(path);
     let before = stored.len();
-    stored.retain(|r| !(r.op == op && r.pattern == pattern));
+    stored.retain(|r| !(r.op == op && r.pattern == pattern && r.scope.as_deref() == scope));
     let removed = before - stored.len();
     if removed > 0 {
         save_rules(path, &stored)?;

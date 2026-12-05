@@ -197,6 +197,73 @@ impl nemesis_security::guardian::LlmJudge for GatewayLlmJudge {
     }
 }
 
+/// #50 出侧语义风险审查器（W5 2026-12-05）——guardian judge 的出侧孪生：
+/// 同款网关持有 provider + 一次无状态 `chat()` 调用 + 固定宪法 system
+/// prompt（prompt cache 全命中）+ `<response>` 包裹内容的 user message
+///（零对话零任务——审查器不得臆测「回复是否在服务任务」，见
+/// nemesis-security::output_review 模块文档）。模型与 guardian judge 同走
+/// `resolve_guardian_judge_lane` 三级阶梯（agents.guardian_model →
+/// agents.small_model → 主模型）。
+#[cfg(feature = "security")]
+pub(crate) struct GatewayOutputReviewer {
+    pub(crate) provider: Arc<dyn nemesis_providers::router::LLMProvider>,
+    pub(crate) model: String,
+}
+
+#[cfg(feature = "security")]
+#[async_trait::async_trait]
+impl nemesis_security::output_review::OutputReviewer for GatewayOutputReviewer {
+    async fn review(
+        &self,
+        req: &nemesis_security::output_review::OutputReviewRequest,
+    ) -> Result<nemesis_security::output_review::OutputReviewVerdict, String> {
+        let user = format!(
+            "<response>\n{}\n</response>\n\n请审查上述回复，立即输出 JSON 结论。",
+            req.content
+        );
+        let messages = vec![
+            nemesis_providers::types::Message {
+                role: "system".into(),
+                content: nemesis_prompts::output_review::OUTPUT_REVIEW_PROMPT
+                    .to_string()
+                    .into(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                timestamp: None,
+                reasoning_content: None,
+                extra: std::collections::HashMap::new(),
+            },
+            nemesis_providers::types::Message {
+                role: "user".into(),
+                content: user.into(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                timestamp: None,
+                reasoning_content: None,
+                extra: std::collections::HashMap::new(),
+            },
+        ];
+        let opts = nemesis_providers::types::ChatOptions {
+            temperature: Some(0.0),
+            // 同 guardian judge：思考型模型的思考 token 与正文共享
+            // max_tokens 预算（GLM 系默认开思考，256 全烧思考后正文为空
+            // 实证）——给足思考余量，非思考模型不受影响。
+            max_tokens: Some(4096),
+            top_p: None,
+            stop: None,
+            reasoning_effort: None,
+            per_request_extra_body: None,
+            extra: std::collections::HashMap::new(),
+        };
+        let resp = self
+            .provider
+            .chat(&messages, &[], &self.model, &opts)
+            .await
+            .map_err(|e| format!("output review LLM call failed: {}", e))?;
+        nemesis_security::output_review::parse_output_verdict(&resp.content)
+    }
+}
+
 /// Adapter connecting ProcessManager to the security auditor's ApprovalManager trait.
 ///
 /// When a tool call triggers an "ask" security rule, the auditor calls
