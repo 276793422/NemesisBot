@@ -859,8 +859,8 @@ pub async fn run(action: ClusterAction, local: bool) -> Result<()> {
                     }
                     generate_token(length).map_err(|e| anyhow::anyhow!(e))?
                 } else {
-                    println!("Error: provide a token value or use --generate.");
-                    return Ok(());
+                    // BUG-20261205-059：自称 Error 却 Ok(())=退码假成功。
+                    anyhow::bail!("provide a token value or use --generate.");
                 };
                 let cfg_path = common::cluster_config_path(&home);
                 if cfg_path.exists() {

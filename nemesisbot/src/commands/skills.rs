@@ -1065,8 +1065,8 @@ async fn cmd_source_add(skills_cfg: &std::path::Path, url: &str) -> Result<()> {
         {
             Ok(resp) => {
                 if resp.status() == reqwest::StatusCode::NOT_FOUND {
-                    println!("Error: Repository '{}' not found (404).", full_repo);
-                    return Ok(());
+                    // BUG-20261205-059：自称 Error 却 Ok(())=退码假成功。
+                    anyhow::bail!("Repository '{}' not found (404).", full_repo);
                 } else if resp.status() == reqwest::StatusCode::FORBIDDEN {
                     println!(
                         "Warning: GitHub API rate limit hit. Proceeding without verification."
@@ -1125,8 +1125,8 @@ async fn cmd_source_add(skills_cfg: &std::path::Path, url: &str) -> Result<()> {
 
     // Check for duplicates
     if config.github_sources.iter().any(|s| s.name == name) {
-        println!("Error: Registry source '{}' already exists.", name);
-        return Ok(());
+        // BUG-20261205-059：自称 Error 却 Ok(())=退码假成功。
+        anyhow::bail!("Registry source '{}' already exists.", name);
     }
 
     // Add new GitHub source with detected settings
@@ -1216,8 +1216,8 @@ fn cmd_validate(path: &str) -> Result<()> {
     println!("Validating skill: {}", path);
     let skill_path = std::path::Path::new(path);
     if !skill_path.exists() {
-        println!("  Error: Path does not exist.");
-        return Ok(());
+        // BUG-20261205-059：自称 Error 却 Ok(())=退码假成功。
+        anyhow::bail!("Path does not exist.");
     }
     let skill_md = if skill_path.is_dir() {
         skill_path.join("SKILL.md")

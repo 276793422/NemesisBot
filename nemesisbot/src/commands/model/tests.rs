@@ -1551,8 +1551,9 @@ async fn test_s11b_run_remove_default_protected() {
             "agents": {"defaults": {"llm": "glm-4.7"}}
         }),
     );
-    // 默认模型（alias 命中）→ 拒绝删除，Ok 返回不 bails
-    super::run(
+    // 默认模型（alias 命中）→ 拒绝删除（BUG-20261205-059：Err 非零退码，
+    // 此前自称 Error 却 Ok 假成功）
+    let err = super::run(
         super::ModelAction::Remove {
             name: "glm-4.7".into(),
             force: true,
@@ -1560,8 +1561,9 @@ async fn test_s11b_run_remove_default_protected() {
         false,
     )
     .await
-    .unwrap();
-    // 默认模型（全名命中）
+    .unwrap_err();
+    assert!(err.to_string().contains("current default"), "{err}");
+    // 默认模型（全名命中）→ 同守卫臂拒绝
     super::run(
         super::ModelAction::Remove {
             name: "zhipu/glm-4.7".into(),
@@ -1570,7 +1572,7 @@ async fn test_s11b_run_remove_default_protected() {
         false,
     )
     .await
-    .unwrap();
+    .unwrap_err();
     assert_eq!(
         s11b_read_cfg(&th.home)["model_list"]
             .as_array()
@@ -3595,8 +3597,9 @@ mod w5b2 {
             .await
             .expect("List 必须成功");
 
-        // ⑤ Remove 默认守卫：目标是当前默认 → Cannot remove + 提前 Ok。
-        super::super::run(
+        // ⑤ Remove 默认守卫：目标是当前默认 → 拒绝且退码非零
+        //（BUG-20261205-059：此前自称 Error 却 Ok 假成功）。
+        let err = super::super::run(
             ModelAction::Remove {
                 name: "probe-m".into(),
                 force: true,
@@ -3604,7 +3607,8 @@ mod w5b2 {
             false,
         )
         .await
-        .expect("默认模型守卫臂按 Ok 早退");
+        .expect_err("默认守卫臂必须拒绝（Err=非零退码）");
+        assert!(err.to_string().contains("current default"), "{err}");
         let cfg = super::s11b_read_cfg(&th.home);
         assert_eq!(
             cfg["model_list"].as_array().map(|a| a.len()),

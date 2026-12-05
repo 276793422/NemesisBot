@@ -864,12 +864,12 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
                 });
 
             if is_default {
-                println!(
-                    "  Error: Cannot remove model '{}' - it is the current default.",
+                // BUG-20261205-059：自称 Error 却 Ok(())=退码假成功（自动化契约：靠退出码判断成败）。
+                anyhow::bail!(
+                    "Cannot remove model '{}' - it is the current default. \
+                     Change the default first: nemesisbot agent set llm <other-model>",
                     name
                 );
-                println!("  Change the default first: nemesisbot agent set llm <other-model>");
-                return Ok(());
             }
 
             // Confirmation prompt

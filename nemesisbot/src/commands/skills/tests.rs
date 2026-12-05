@@ -1101,7 +1101,9 @@ fn test_cmd_validate_file_directly() {
 
 #[test]
 fn test_cmd_validate_nonexistent() {
-    cmd_validate("/nonexistent/path/to/skill").unwrap();
+    // BUG-20261205-059：路径不存在拒绝臂退码非零（自称 Error 却 Ok 假成功）。
+    let err = cmd_validate("/nonexistent/path/to/skill").unwrap_err();
+    assert!(err.to_string().contains("Path does not exist"), "{err}");
 }
 
 #[test]
@@ -1624,14 +1626,20 @@ fn test_run_skills_validate_variants() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let th = temp_home_env();
-    // 路径不存在
-    run(
+    // 路径不存在 → 拒绝且退码非零（BUG-20261205-059：自称 Error 却 Ok 假成功）
+    let miss_err = run(
         SkillsAction::Validate {
             path: "Z:/no/such/path".into(),
         },
         false,
-    )
-    .unwrap();
+    );
+    assert!(
+        miss_err.is_err()
+            && miss_err
+                .unwrap_err()
+                .to_string()
+                .contains("Path does not exist")
+    );
     // 目录带 SKILL.md
     let skill_dir = th.home.join("vskill");
     std::fs::create_dir_all(&skill_dir).unwrap();
@@ -2831,9 +2839,12 @@ mod r10_wave {
         );
         let cfg = skills_cfg_of(&home);
 
-        cmd_source_add(&cfg, R10_URL)
+        // BUG-20261205-059：重名拒绝臂自称 Error，改 bail 后必须 Err
+        //（拒绝语义不变：不加新条目不写 legacy）。
+        let dup_err = cmd_source_add(&cfg, R10_URL)
             .await
-            .expect("重名时提前返回 Ok（打印 Error 后结束）");
+            .expect_err("重名拒绝臂必须 Err（非零退码）");
+        assert!(dup_err.to_string().contains("already exists"), "{dup_err}");
 
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();

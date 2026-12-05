@@ -827,8 +827,10 @@ fn test_cmd_reflect_forge_dir_not_exists() {
     std::fs::create_dir_all(&home).unwrap();
     let cfg = serde_json::json!({"forge": {"enabled": true}});
     std::fs::write(&cfg_path, serde_json::to_string(&cfg).unwrap()).unwrap();
-    // forge_dir doesn't exist - should print error and return Ok
-    cmd_reflect(&home, &cfg_path, &forge_dir).unwrap();
+    // forge_dir doesn't exist - must bail（BUG-20261205-059：自称 Error 却
+    // Ok 假成功，改 bail 后退码非零）
+    let err = cmd_reflect(&home, &cfg_path, &forge_dir).unwrap_err();
+    assert!(err.to_string().contains("not initialized"), "{err}");
 }
 
 // -------------------------------------------------------------------------
@@ -1270,7 +1272,9 @@ mod r7_cmd_paths {
         clear_env();
 
         r1.expect("reflect disabled-guard returns Ok");
-        r2.expect("reflect uninitialized-guard returns Ok");
+        // BUG-20261205-059：uninitialized 守卫臂自称 Error，改 bail 后必须 Err。
+        let e2 = r2.expect_err("reflect uninitialized-guard must bail");
+        assert!(e2.to_string().contains("not initialized"), "{e2}");
         r3.expect("reflect empty-experiences returns Ok");
     }
 

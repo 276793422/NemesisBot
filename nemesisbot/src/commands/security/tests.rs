@@ -326,8 +326,9 @@ fn test_cmd_rules_add_invalid_type() {
     let path = dir.join("config.security.json");
     write_rules_config(&path, &default_security_config()).unwrap();
 
-    cmd_rules_add(&path, "invalid", "read", None, None).unwrap();
-    // Should succeed (prints error) but not add a rule
+    // BUG-20261205-059：非法参数拒绝臂退码非零（自称 Error 却 Ok 假成功）。
+    let err = cmd_rules_add(&path, "invalid", "read", None, None).unwrap_err();
+    assert!(err.to_string().contains("Invalid rule type"), "{err}");
     let cfg = read_rules_config(&path).unwrap();
     assert!(cfg.get("file_rules").is_none());
 }
@@ -339,7 +340,9 @@ fn test_cmd_rules_add_invalid_operation() {
     let path = dir.join("config.security.json");
     write_rules_config(&path, &default_security_config()).unwrap();
 
-    cmd_rules_add(&path, "file", "launch", None, None).unwrap();
+    // BUG-20261205-059：非法参数拒绝臂退码非零。
+    let err = cmd_rules_add(&path, "file", "launch", None, None).unwrap_err();
+    assert!(err.to_string().contains("Invalid file operation"), "{err}");
     let cfg = read_rules_config(&path).unwrap();
     assert!(cfg.get("file_rules").is_none());
 }
@@ -351,7 +354,9 @@ fn test_cmd_rules_add_invalid_action() {
     let path = dir.join("config.security.json");
     write_rules_config(&path, &default_security_config()).unwrap();
 
-    cmd_rules_add(&path, "file", "read", None, Some("destroy")).unwrap();
+    // BUG-20261205-059：非法参数拒绝臂退码非零。
+    let err = cmd_rules_add(&path, "file", "read", None, Some("destroy")).unwrap_err();
+    assert!(err.to_string().contains("Invalid action"), "{err}");
     let cfg = read_rules_config(&path).unwrap();
     assert!(cfg.get("file_rules").is_none());
 }
@@ -1542,16 +1547,22 @@ async fn test_s11b_run_security_test_allowed_blocked_invalid_json() {
     )
     .await
     .unwrap();
-    // 非法 JSON args → 错误打印
-    run(
+    // 非法 JSON args → 拒绝且退码非零（BUG-20261205-059：自称 Error 却 Ok 假成功）
+    let bad_json_err = run(
         SecurityAction::Test {
             tool: "read_file".into(),
             args: "not json".into(),
         },
         false,
     )
-    .await
-    .unwrap();
+    .await;
+    assert!(
+        bad_json_err.is_err()
+            && bad_json_err
+                .unwrap_err()
+                .to_string()
+                .contains("Invalid JSON args")
+    );
 }
 
 // ------------------------------- Rules ------------------------------------
@@ -2648,8 +2659,9 @@ mod w5r2 {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tmp.path().join("rules.json");
         w5_write_raw(&cfg, r#"{"file_rules": "not an object"}"#);
-        cmd_rules_add(&cfg, "file", "read", Some("*.txt"), Some("deny")).unwrap();
-        // 不炸即为臂已走（报错走 println 通道）。
+        // BUG-20261205-059：坏档拒绝臂退码非零（报错走 Err 通道）。
+        let err = cmd_rules_add(&cfg, "file", "read", Some("*.txt"), Some("deny")).unwrap_err();
+        assert!(err.to_string().contains("malformed config"), "{err}");
     }
 
     /// rules test：非法 operation → 校验报错臂。
@@ -2659,7 +2671,9 @@ mod w5r2 {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tmp.path().join("rules.json");
         w5_write_raw(&cfg, r#"{"file_rules": {"read": []}}"#);
-        cmd_rules_test(&cfg, "file", "notanop", "x.txt").unwrap();
+        // BUG-20261205-059：非法 operation 拒绝臂退码非零。
+        let err = cmd_rules_test(&cfg, "file", "notanop", "x.txt").unwrap_err();
+        assert!(err.to_string().contains("Invalid file operation"), "{err}");
     }
 
     /// rules test：规则 action 值不在已知集合 → 归 deny 桶兜底。

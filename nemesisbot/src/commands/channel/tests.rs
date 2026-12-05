@@ -1614,14 +1614,21 @@ fn test_run_web_auth_interactive_eof_empty_token() {
         .unwrap_or_else(|e| e.into_inner());
     let th = temp_home_env();
     write_main_cfg(&th.home, &serde_json::json!({ "channels": { "web": {} } }));
-    // stdin EOF → token 空 → 报错提前返回，不写配置
-    run(
+    // stdin EOF → token 空 → 拒绝且退码非零（BUG-20261205-059：自称
+    // Error 却 Ok 假成功），不写配置
+    let eof_err = run(
         ChannelAction::Web {
             action: WebAction::Auth,
         },
         false,
-    )
-    .unwrap();
+    );
+    assert!(
+        eof_err.is_err()
+            && eof_err
+                .unwrap_err()
+                .to_string()
+                .contains("Token cannot be empty")
+    );
     assert!(
         read_main_cfg(&th.home)["channels"]["web"]
             .get("auth_token")
@@ -1672,16 +1679,22 @@ fn test_run_web_auth_set_short_and_empty() {
         read_main_cfg(&th.home)["channels"]["web"]["auth_token"],
         serde_json::json!("abc")
     );
-    // 空 token → 报错提前返回（覆盖 4 字符以下 "***" 分支前的早退）
-    run(
+    // 空 token → 拒绝且退码非零（BUG-20261205-059：自称 Error 却 Ok 假成功）
+    let empty_err = run(
         ChannelAction::Web {
             action: WebAction::AuthSet {
                 token: String::new(),
             },
         },
         false,
-    )
-    .unwrap();
+    );
+    assert!(
+        empty_err.is_err()
+            && empty_err
+                .unwrap_err()
+                .to_string()
+                .contains("Token cannot be empty")
+    );
     assert_eq!(
         read_main_cfg(&th.home)["channels"]["web"]["auth_token"],
         serde_json::json!("abc")

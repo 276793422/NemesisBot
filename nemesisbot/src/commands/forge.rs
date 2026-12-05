@@ -496,8 +496,8 @@ fn cmd_reflect(
 
     // Check forge directory exists
     if !forge_dir.exists() {
-        println!("Error: Forge workspace not initialized. Run 'nemesisbot forge enable' first.");
-        return Ok(());
+        // BUG-20261205-059：自称 Error 却 Ok(())=退码假成功。
+        anyhow::bail!("Forge workspace not initialized. Run 'nemesisbot forge enable' first.");
     }
 
     // Check if experiences exist
@@ -1003,8 +1003,8 @@ async fn cmd_learn_run(home: &std::path::Path, forge_dir: &std::path::Path) -> R
         }
     }
     if !forge_dir.exists() {
-        println!("Error: Forge workspace not initialized. Run 'nemesisbot forge enable' first.");
-        return Ok(());
+        // BUG-20261205-059：自称 Error 却 Ok(())=退码假成功。
+        anyhow::bail!("Forge workspace not initialized. Run 'nemesisbot forge enable' first.");
     }
 
     let workspace = forge_dir.parent().unwrap_or(forge_dir).to_path_buf();

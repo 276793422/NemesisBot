@@ -284,8 +284,8 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                     io::stdin().read_line(&mut token).ok();
                     let token = token.trim().to_string();
                     if token.is_empty() {
-                        println!("  Error: Token cannot be empty.");
-                        return Ok(());
+                        // BUG-20261205-059：自称 Error 却 Ok(())=退码假成功。
+                        anyhow::bail!("Token cannot be empty.");
                     }
                     if token.len() < 8 {
                         println!(
@@ -313,8 +313,8 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                 }
                 WebAction::AuthSet { token } => {
                     if token.is_empty() {
-                        println!("  Error: Token cannot be empty.");
-                        return Ok(());
+                        // BUG-20261205-059：自称 Error 却 Ok(())=退码假成功。
+                        anyhow::bail!("Token cannot be empty.");
                     }
                     if token.len() < 8 {
                         println!(
