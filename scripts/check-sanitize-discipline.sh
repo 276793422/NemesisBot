@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# SAN-05 纪律守卫：路径成分派生禁止裸 `replace(':')` / `replace([':'…)`——
+# SAN-05 纪律守卫：路径成分派生禁止裸 `replace(':')` / `replace([':'…)` /
+# `replace(":")` / `replace(&':')`（BUG-20261206-078：旧正则漏双引号
+# str Pattern 与 &char 两种自然书写形态）——
 # 一律用仓内单一真相源 `nemesis_utils::sanitize::sanitize_path_segment`
 # （白名单 + 点守卫 + 80 截断）。历史上 8 处裸 replace 造成 B 端复合键
 # `{node}/{chat}` 嵌套目录（SAN-01）与多套分歧消毒器并存（`..` 曾穿透
@@ -17,8 +19,8 @@
 #     边界的 episodic 多字符 blacklist 形态同类：取舍记录在函数 doc，
 #     不适用白名单真相源。锚在命中行内 → 内容豁免，新增裸 replace 仍红。
 #
-# 覆盖范围边界（D-5，复核 2026-09-16）：本脚本只守「单字符/前缀冒号」两
-# 形态（replace(':') / replace([':…)。多字符 blacklist 形态（如
+# 覆盖范围边界（D-5，复核 2026-09-16；BUG-20261206-078 扩至单引号/数组/
+# 双引号/&char 四形态）：多字符 blacklist 形态（如
 # nemesis-memory episodic::session_file 的
 # replace(['/','\\',':','*','?','"','<','>','|'])）**不在 grep 覆盖内**——
 # 它与真相源白名单的映射有差异（保留空格/非 ASCII/`@`），迁移需带旧名
@@ -26,11 +28,12 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-hits=$(grep -rnE "replace\(':'|replace\(\[':" crates nemesisbot/src --include='*.rs' 2>/dev/null \
+hits=$(grep -rnE "replace\(':'|replace\(\[':|replace\(\":\"|replace\(&':" crates nemesisbot/src --include='*.rs' 2>/dev/null \
   | grep -v '/tests' \
   | grep -v '_tests\.rs' \
   | grep -vE ':[0-9]+:[[:space:]]*//' \
   | grep -vF "replace(':', \"\")" \
+  | grep -vF 'replace(":", "")' \
   | grep -v 'SAN-05-EXEMPT' \
   || true)
 

@@ -5,12 +5,13 @@
 # 字面量 = msg_class 漏填/误标风险面（serde default=User 陷阱，检测网兜底
 # 之外的静态第一道）。
 #
-# 规则：非白名单文件出现单词边界的 `InboundMessage {` 字面量 = 逃逸（exit 1）。
+# 规则：非白名单文件出现单词边界的 `InboundMessage{` 字面量（`{` 前空白 0..N；
+# BUG-20261206-077：旧正则钉死单空格，无空格/多空格自然书写形态逃逸）= 逃逸（exit 1）。
 #   - 构造器家族（user_ingress / notice / instruction / continuation）不在
 #     检测面（不带字面量大括号）；
-#   - `fn f() -> InboundMessage`（返回类型）、`impl InboundMessage`、
-#     `dyn InboundMessage`、`&InboundMessage` 等类型位不匹配 `InboundMessage {`
-#     字面量形态（`{` 前必须是词边界空白/行首，类型位是 `>`/`&` 等）。
+#   - `fn f() -> InboundMessage`（返回类型+函数体大括号）由排除项同步豁免；
+#     `impl`/`dyn`/`&` 等无尾随字面量大括号类型位天然不命中（impl 均在
+#     nemesis-types 白名单内）。
 #
 # 白名单（文件级，B4）：
 #   - crates/nemesis-types/**        枚举与构造器定义本体（struct 定义处）
@@ -32,9 +33,9 @@ while IFS=$'\t' read -r file lineno text; do
     violations=$((violations + 1))
 done < <(
     git ls-files '*.rs' | grep -v -E '^crates/nemesis-types/|^crates/nemesis-agent/src/loop/run_loop\.rs$|^crates/nemesis-agent/src/loop/client_spawn\.rs$|(^|/)(tests?\.rs|[^/]*_tests\.rs)$|/tests?/|_tests/' |
-        xargs -d '\n' grep -n -E '(^|[^a-zA-Z0-9_])InboundMessage \{' 2>/dev/null |
+        xargs -d '\n' grep -n -E '(^|[^a-zA-Z0-9_])InboundMessage[[:space:]]*\{' 2>/dev/null |
         grep -v -E '(pub |pub\(crate\) )?struct [A-Za-z]*InboundMessage' |
-        grep -v -E '\-> *(nemesis_types::channel::)?InboundMessage \{'
+        grep -v -E '\-> *(nemesis_types::channel::)?InboundMessage[[:space:]]*\{'
 )
 
 if [ "$violations" -gt 0 ]; then
