@@ -176,8 +176,9 @@ async fn install_qemu_packages(entry: &QemuPlatformEntry) -> Result<QemuInstallR
 // （QEMU 关键二进制名对已矩阵化——`super::qemu_config::required_binaries_for`
 // 按条目 binaries 取，安装与探针同源消费。）
 
-/// 分块调度：`total_len` 均分为 `parallel` 块（余数并入末块），返回
-/// `(start, len)` 序列。`parallel<=1` 或 `total_len==0` = 单块全覆盖。
+/// 分块调度：`total_len` 均分为 `parallel` 块（余数摊进前 r 块、每块 +1，
+/// 覆盖恰为 total_len——BUG-20261206-075：旧注释「余数并入末块」与实现相悖），
+/// 返回 `(start, len)` 序列。`parallel<=1` 或 `total_len==0` = 单块全覆盖。
 pub fn plan_chunks(total_len: u64, parallel: usize) -> Vec<(u64, u64)> {
     if total_len == 0 {
         return vec![(0, 0)];
