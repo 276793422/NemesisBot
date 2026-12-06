@@ -43,6 +43,9 @@ fn version_parse_and_compare() {
     assert!(version_below(&[7, 67, 9], MIN_CURL));
 }
 
+// parse_icacls_grants 是 cfg(windows) 生产件（icacls = Windows 专有 ACL 工具）——
+// 测试同门：非 Windows 编译期整段裁掉，否则 Linux inline-tests 编译 E0425。
+#[cfg(windows)]
 #[test]
 fn icacls_grants_parse_owner_only_vs_offenders() {
     // 所有者白名单形态（真机 tempdir 默认 ACL）。
