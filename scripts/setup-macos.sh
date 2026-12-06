@@ -89,7 +89,8 @@ fi
 
 # Detect macOS version
 MACOS_VER="$(sw_vers -productVersion 2>/dev/null || echo "unknown")"
-MACOS_NAME="$(sw_vers -productVersion 2>/dev/null | cut -d. -f1)"
+# BUG-20261207-014: || true 防 set -e 在 sw_vers 缺席时静默杀脚本（下行 case *) 兜底才是设计路径）
+MACOS_NAME="$(sw_vers -productVersion 2>/dev/null | cut -d. -f1 || true)"
 case "$MACOS_NAME" in
     12)  MACOS_NAME="Monterey" ;;
     13)  MACOS_NAME="Ventura" ;;
