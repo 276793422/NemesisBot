@@ -215,7 +215,10 @@ pub fn sign_connector_dir(dir: &Path, private_key_hex: &str) -> Result<String, S
     let sig_json =
         serde_json::to_string_pretty(&envelope).map_err(|e| format!("签名信封序列化失败: {e}"))?;
     let sig_path = dir.join(SIG_FILE);
-    std::fs::write(&sig_path, sig_json)
+    // BUG-20261206-102：原子写（tmp+rename）——裸截断写在进程中断/断电窗口
+    // 撕裂信封 = 半截 JSON = 条目验签失败拒收（fail-closed 方向，但信任
+    // 状态依赖私钥才能重签，非可重生成产物）。与清单/sidecar 同纪律。
+    nemesis_utils::write_file_atomic(&sig_path.to_string_lossy(), sig_json.as_bytes(), 0o644)
         .map_err(|e| format!("写 {} 失败: {e}", sig_path.display()))?;
     Ok(public_key)
 }

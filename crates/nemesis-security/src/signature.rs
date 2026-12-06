@@ -1065,7 +1065,9 @@ pub fn sign_skill(
         .map_err(|e| format!("failed to marshal signature: {}", e))?;
 
     let sig_path = skill_path.join(SIGNATURE_FILE_NAME);
-    std::fs::write(&sig_path, &json)
+    // BUG-20261206-102：原子写（同族：connectors signing / skills signer
+    // 同批收口）——撕裂 = 半截信封 = 验签拒收，信任状态依赖私钥可重签性。
+    nemesis_utils::write_file_atomic(&sig_path.to_string_lossy(), json.as_bytes(), 0o644)
         .map_err(|e| format!("failed to write signature file: {}", e))?;
 
     Ok(())
