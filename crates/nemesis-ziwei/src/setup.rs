@@ -2764,7 +2764,22 @@ async fn read_addr(
 // ── Toolhelp 目标定位（windows）────────────────────────────────────────
 
 /// 主模块（exe）定位：(base, size, exe_path, module_name)。
-/// Module32FirstW 首条即主可执行模块（Windows Toolhelp 语义）。
+///
+/// 身份核对：以目标进程 PEB 的 `ImageBaseAddress`（内核创建进程时写入的
+/// 初始映像基址，`nemesis_injector::remote_image_base` 单一真相源）为权威
+/// 锚，遍历模块条目取 `modBaseAddr` 与之相等者。「Module32FirstW 首条即
+/// 主模块」只在 loader 完成后成立——启动窗口内快照可能只含一条 ntdll.dll
+/// （内核先映射 ntdll、用户态 loader 尚未把 exe 链入 PEB_LDR_DATA 模块
+/// 表），无条件取首条会把向导误绑到 ntdll（BUG 档
+/// `2026-12-06_ziwei活体select_target可抢入ntdll主模块窗口`：活体测试偶发
+/// import_dlls=0 即此，生产 select_target 对刚启动目标同样可误绑）。
+///
+/// 无匹配 / PEB 不可读 = Err（诚实失败）：活体测试自带 20×250ms 重试循环
+/// 天然兜住；生产 WSAPI 调用方得到可重试的明确错误而非静默绑错。快照成功
+/// ⇒ 权限够（TH32CS_SNAPMODULE 本身要求 PROCESS_QUERY_INFORMATION |
+/// PROCESS_VM_READ），故 OpenProcess 用同组权限不多要新权限。WOW64(x86)
+/// 目标：PEB64.ImageBaseAddress 与 32 位模块快照的 exe 条目 modBaseAddr
+/// 同值，相等匹配跨位数成立。
 #[cfg(windows)]
 pub(crate) fn main_module(pid: u32) -> Result<(u64, u32, String, String), String> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -2772,6 +2787,23 @@ pub(crate) fn main_module(pid: u32) -> Result<(u64, u32, String, String), String
         CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
         TH32CS_SNAPMODULE32,
     };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    };
+
+    let handle =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid) };
+    if handle.is_null() {
+        return Err(format!(
+            "pid {pid} OpenProcess 失败（进程不存在或权限不足）"
+        ));
+    }
+    let want_base = unsafe { nemesis_injector::remote_image_base(handle) }
+        .map_err(|e| format!("pid {pid} PEB ImageBase 读取失败：{e}"));
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    let want_base = want_base?;
 
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
@@ -2782,17 +2814,27 @@ pub(crate) fn main_module(pid: u32) -> Result<(u64, u32, String, String), String
         }
         let mut entry: MODULEENTRY32W = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
-        let mut result = Err("模块枚举为空".to_string());
+        let mut result = Err(format!(
+            "pid {pid} 主模块尚未就绪（PEB 基址 0x{want_base:X} 不在模块表中——进程启动窗口期，稍后重试）"
+        ));
         if Module32FirstW(snap, &mut entry) != 0 {
-            let name = String::from_utf16_lossy(
-                &entry.szModule[..entry.szModule.iter().position(|&c| c == 0).unwrap_or(0)],
-            );
-            let path = String::from_utf16_lossy(
-                &entry.szExePath[..entry.szExePath.iter().position(|&c| c == 0).unwrap_or(0)],
-            );
-            result = Ok((entry.modBaseAddr as u64, entry.modBaseSize, path, name));
+            loop {
+                if entry.modBaseAddr as u64 == want_base {
+                    let name = String::from_utf16_lossy(
+                        &entry.szModule[..entry.szModule.iter().position(|&c| c == 0).unwrap_or(0)],
+                    );
+                    let path = String::from_utf16_lossy(
+                        &entry.szExePath
+                            [..entry.szExePath.iter().position(|&c| c == 0).unwrap_or(0)],
+                    );
+                    result = Ok((entry.modBaseAddr as u64, entry.modBaseSize, path, name));
+                    break;
+                }
+                if Module32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
         }
-        while Module32NextW(snap, &mut entry) != 0 {}
         let _ = CloseHandle(snap);
         result
     }
