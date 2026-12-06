@@ -353,6 +353,77 @@ fn executor_sandbox_requested_follows_config_disk_state() {
 }
 
 // ---------------------------------------------------------------------------
+// 槽锁后序列直驱（无进程）
+// ---------------------------------------------------------------------------
+
+// BUG-20261206-101 回归锁：get_or_spawn 交出槽 Arc 之后、execute 拿到槽
+// 锁之前，sleep_agent / remove_and_shutdown（agents.sleep / watchdog idle /
+// evict 三入口）可先出 map、拿锁完成 shutdown（session.take() → None）再
+// 放锁；旧 execute 在该交错下 `session()` 的 expect panic 炸调用任务。真交
+// 错无法经公共 API 确定性注入（map 空后 get_or_spawn 直接重 spawn）——以
+// 手工构造的 None 槽直驱 call_locked_slot（execute 拿锁后的同一序列）。
+// 修复语义：None 与死槽同路重建；重建失败 = Unavailable（调用未发出，
+// 回落安全），绝不 panic。
+#[tokio::test]
+async fn execute_on_shutdown_taken_slot_rebuilds_instead_of_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"executor":{"persistent":{"enabled":true,"max_slots":2,"idle_shutdown_secs":0,"call_timeout_secs":60}}}"#,
+    )
+    .unwrap();
+    let sup = AgentRuntimeSupervisor::new(
+        // 重建臂必然失败（exe 不存在）——断言面收在 Unavailable：证明走到
+        // 了重建（不再 panic），失败分型正确。
+        PathBuf::from("definitely-not-a-real-exe"),
+        dir.path().to_path_buf(),
+        dir.path().to_path_buf(),
+        cfg_path,
+    );
+    // 「shutdown 已完成」的槽现场（sleep_agent 放锁时的真形态）。
+    let slot = std::sync::Arc::new(tokio::sync::Mutex::new(super::AgentSlot {
+        session: None,
+        spawned_at: std::time::Instant::now(),
+        last_used: std::time::Instant::now(),
+        exec_root: dir.path().to_path_buf(),
+        isolation: super::Isolation::Stdio,
+    }));
+    let mut guard = slot.lock().await;
+    let c = nemesis_agent::context::RequestContext::new("web", "chat-101", "tester", "sess-101");
+    let context_value = serde_json::to_value(&c).unwrap();
+    let call_id = nemesis_agent::executor_transport::new_call_id();
+    let request_line =
+        nemesis_agent::executor_transport::PersistentExecutorSession::build_v2_request_line(
+            "exec",
+            r#"{"command":"echo x"}"#,
+            &context_value,
+            &call_id,
+        )
+        .unwrap();
+    let r = sup
+        .call_locked_slot(
+            &mut guard,
+            "agent-a",
+            dir.path(),
+            "exec",
+            &call_id,
+            &request_line,
+            60,
+        )
+        .await;
+    match r {
+        Err(crate::agents::runtime::SupervisorError::Unavailable(m)) => {
+            assert!(
+                m.contains("rebuild dead session"),
+                "None 槽必须走重建臂: {m}"
+            );
+        }
+        other => panic!("None 槽必须走重建臂（Unavailable），不得 panic，得到: {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 隔离策略判读（ExecutorIsolationPolicy，无进程）
 // ---------------------------------------------------------------------------
 
