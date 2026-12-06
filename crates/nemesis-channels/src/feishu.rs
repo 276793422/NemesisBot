@@ -136,10 +136,16 @@ struct ApiResponse<T> {
 }
 
 /// Tenant access token response.
-#[derive(Debug, Deserialize)]
-struct TenantTokenResponse {
-    tenant_access_token: String,
+// BUG-20261207-002:tenant_access_token 是凭据,Debug 走脱敏宏(SEC-002 纪律)。
+#[derive(Deserialize)]
+pub(crate) struct TenantTokenResponse {
+    pub(crate) tenant_access_token: String,
 }
+
+crate::debug_redact::impl_redacted_debug!(TenantTokenResponse {
+    plain {}
+    secret { tenant_access_token }
+});
 
 /// Feishu WebSocket endpoint response.
 #[derive(Debug, Deserialize)]

@@ -15,7 +15,8 @@
 //! 纪律：新增带凭据字段的通道配置结构必须走本宏（或手写 Debug——
 //! wecom `webhooks` 路由表等 map 形态宏罩不住），不得 derive(Debug)；
 //! 与 nemesis-config 侧同族宏同形独立（该侧 helper 是 pub(crate)，
-//! 跨 crate 不可复用）。
+//! 跨 crate 不可复用）。BUG-20261207-002：纪律覆盖面不止 Config——
+//! 运行期凭据结构（token response / webhook event 等）同适用。
 
 /// 凭据字段的 Debug 形态：空值 `<empty>`、非空 `<redacted>`（诊断信息
 /// 以 config.json / Dashboard 回显为准，日志不落明文凭据）。
@@ -45,6 +46,9 @@ pub(crate) fn debug_secret_value(v: &str) -> &'static str {
     feature = "onebot",
     feature = "telegram",
     feature = "whatsapp",
+    feature = "dingtalk",
+    feature = "tencent",
+    feature = "line",
     test
 ))]
 pub(crate) fn debug_secret_option(v: Option<&str>) -> &'static str {

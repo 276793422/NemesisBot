@@ -381,7 +381,6 @@ fn save_config(home: &str, config: &mut nemesis_config::Config) -> Result<(), St
 }
 
 /// set_default 运行时热切参数（canonical_swap_params 返回值）。
-#[derive(Debug)]
 struct SwapParams {
     llm_ref: String,
     model: String,
@@ -401,6 +400,33 @@ struct SwapParams {
     /// per-model 请求体逃生舱（extra_body 键）：仅 HttpCompat lane 消费，
     /// 构造期消费。缺省 Null = 零合并。
     extra_body: serde_json::Value,
+}
+
+// BUG-20261207-002:api_key 是明文凭据、proxy 可嵌 userinfo 凭据,
+// Debug 手写脱敏(SEC-002 纪律;nemesis-web 无同族宏)。
+impl std::fmt::Debug for SwapParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |s: &str| {
+            if s.is_empty() {
+                "<empty>"
+            } else {
+                "<redacted>"
+            }
+        };
+        f.debug_struct("SwapParams")
+            .field("llm_ref", &self.llm_ref)
+            .field("model", &self.model)
+            .field("api_key", &redact(&self.api_key))
+            .field("api_base", &self.api_base)
+            .field("connect_mode", &self.connect_mode)
+            .field("protocol", &self.protocol)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("proxy", &redact(&self.proxy))
+            .field("stream_mode", &self.stream_mode)
+            .field("cache_breakpoints", &self.cache_breakpoints)
+            .field("extra_body", &self.extra_body)
+            .finish()
+    }
 }
 
 impl ModelsHandler {

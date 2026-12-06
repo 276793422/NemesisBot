@@ -84,11 +84,18 @@ impl Default for QQConfig {
 }
 
 /// QQ access token response.
-#[derive(Debug, Deserialize)]
-struct AccessTokenResponse {
-    access_token: Option<String>,
-    expires_in: Option<u64>,
+// BUG-20261207-002:access_token 是凭据,Debug 走脱敏宏(SEC-002 纪律)。
+#[derive(Deserialize)]
+pub(crate) struct AccessTokenResponse {
+    pub(crate) access_token: Option<String>,
+    pub(crate) expires_in: Option<u64>,
 }
+
+crate::debug_redact::impl_redacted_debug!(AccessTokenResponse {
+    plain { expires_in }
+    secret {}
+    opt_secret { access_token }
+});
 
 /// QQ WebSocket gateway response.
 #[derive(Debug, Deserialize)]

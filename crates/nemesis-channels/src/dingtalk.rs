@@ -123,13 +123,20 @@ struct DingTalkConversationMessage {
 /// "no access_token in response"、流 loop Step 1 取 `unwrap_or_default()`
 /// 空串 → "auth returned empty token, backing off" 死循环，通道永远无法上线。
 /// alias 保留 snake_case 形态兼容（同文件身份字段双形态惯例）。
-#[derive(Debug, Deserialize)]
-struct AccessTokenResponse {
+// BUG-20261207-002:access_token 是凭据,Debug 走脱敏宏(SEC-002 纪律)。
+#[derive(Deserialize)]
+pub(crate) struct AccessTokenResponse {
     #[serde(rename = "accessToken", alias = "access_token")]
-    access_token: Option<String>,
+    pub(crate) access_token: Option<String>,
     #[serde(rename = "expireIn", alias = "expire_in")]
-    expire_in: Option<i64>,
+    pub(crate) expire_in: Option<i64>,
 }
+
+crate::debug_redact::impl_redacted_debug!(AccessTokenResponse {
+    plain { expire_in }
+    secret {}
+    opt_secret { access_token }
+});
 
 /// Markdown reply request.
 #[derive(Serialize)]
