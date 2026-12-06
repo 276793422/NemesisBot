@@ -2775,6 +2775,88 @@ fn persist_unknowns_dedup_against_existing_marks() {
     );
 }
 
+// BUG-20261207-005 回归锁:去重必须逐行精确匹配(消费侧 finish.rs 同款),
+// substring contains 的两条假阴路径——前缀碰撞 / 人工引用标记原文——都
+// 会让新 unknown 批次漏落,FINISH 谓词 ④ 漏看未裁决批次提前收口。
+fn system_comment_has_unknown_line(
+    store: &nemesis_board::BoardStore,
+    issue_id: i64,
+    text: &str,
+) -> bool {
+    let marker = format!("unknown: {text}");
+    store
+        .list_comments(issue_id)
+        .unwrap()
+        .iter()
+        .filter(|c| c.author.kind == "system")
+        .any(|c| c.content.lines().any(|l| l.trim() == marker))
+}
+
+#[test]
+fn persist_unknowns_prefix_collision_logs_new_batch() {
+    let (deps, _ws) = review_deps("persist-unknowns-prefix");
+    let (_pid, parent) = f3_fixture(&deps, "存疑前缀碰撞");
+    // 历史批次:长 unknown 落盘 + admin 回复裁决。
+    persist_unknowns(&deps.store, parent.id, &["内存泄漏在池X".to_string()]);
+    deps.store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: parent.id,
+            author: nemesis_board::Actor::admin("human"),
+            content: "内存泄漏在池X 已修复。".to_string(),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Comment,
+        })
+        .unwrap();
+    // 新轮短前缀 unknown:substring 时代被历史行误吞,逐行匹配必须落盘。
+    persist_unknowns(&deps.store, parent.id, &["内存泄漏".to_string()]);
+    assert!(
+        system_comment_has_unknown_line(&deps.store, parent.id, "内存泄漏"),
+        "短前缀 unknown 必须落新批次"
+    );
+    // 历史长项同文重放仍幂等(逐行匹配不影响同文去重)。
+    persist_unknowns(&deps.store, parent.id, &["内存泄漏在池X".to_string()]);
+    let long_marks = deps
+        .store
+        .list_comments(parent.id)
+        .unwrap()
+        .into_iter()
+        .filter(|c| {
+            c.author.kind == "system"
+                && c.content
+                    .lines()
+                    .any(|l| l.trim() == "unknown: 内存泄漏在池X")
+        })
+        .count();
+    assert_eq!(long_marks, 1, "同文重放不重复落");
+}
+
+#[test]
+fn persist_unknowns_human_quote_does_not_suppress_new_batch() {
+    let (deps, _ws) = review_deps("persist-unknowns-human-quote");
+    let (_pid, parent) = f3_fixture(&deps, "存疑人工引用");
+    // 人工回复引用了某 unknown 原文(该文本从未由评审落过系统批次)。
+    deps.store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: parent.id,
+            author: nemesis_board::Actor::admin("human"),
+            content: "关于 unknown: 环境依赖是否计入验收,请补充说明。".to_string(),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Comment,
+        })
+        .unwrap();
+    // 评审轮标记同一 unknown:substring 时代被人工回复误吞,必须落新批次
+    // (批次裁决语义:admin 引用≠裁决,未落批次=FINISH ④ 永远看不到)。
+    persist_unknowns(
+        &deps.store,
+        parent.id,
+        &["环境依赖是否计入验收".to_string()],
+    );
+    assert!(
+        system_comment_has_unknown_line(&deps.store, parent.id, "环境依赖是否计入验收"),
+        "人工回复引用不得压制评审新批次落盘"
+    );
+}
+
 #[test]
 fn persist_unknowns_noop_when_empty_or_all_deduped() {
     let (deps, _ws) = review_deps("persist-unknowns-noop");
