@@ -387,13 +387,8 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
             // 共用同一组资格检查。默认引用判定：agents.defaults.llm 存
             // alias（add 写）或 model_name（set_default/rename 同步写），
             // 命中旧条目任一键即视为当前默认。
-            let current_default_llm = cfg
-                .get("agents")
-                .and_then(|a| a.get("defaults"))
-                .and_then(|d| d.get("llm"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            // BUG-20261206-085：默认引用经 resolver 取生效值（env 钉住 > 文件键）。
+            let current_default_llm = nemesis_config::resolve_default_llm_ref(Some(&cfg));
             let replaces_current_default = existing_entry
                 .as_ref()
                 .map(|old| {
@@ -564,12 +559,7 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
                     .and_then(|v| v.as_array())
                     .map(|a| a.len())
                     .unwrap_or(0);
-                let current_default = cfg
-                    .get("agents")
-                    .and_then(|a| a.get("defaults"))
-                    .and_then(|d| d.get("llm"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let current_default = nemesis_config::resolve_default_llm_ref(Some(&cfg));
                 if model_count == 1 && current_default.is_empty() {
                     if is_image_entry {
                         // 守卫①b：图像协议条目不自动坐默认对话模型槽（唯一消费点
@@ -720,12 +710,13 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
             // 旧版这里回退读顶层 default_model 键——该键
             // 装配层从不消费（写侧 CLI/dashboard/migrate/模板零来源），手写
             // 会被显示误导（Default: X 而实际跑 fallback 模型）。显示不谎报。
-            let default_model = cfg
-                .get("agents")
-                .and_then(|a| a.get("defaults"))
-                .and_then(|d| d.get("llm"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("(none)");
+            // BUG-20261206-085：默认引用经 resolver 取生效值（env 钉住 > 文件键）。
+            let default_model = nemesis_config::resolve_default_llm_ref(Some(&cfg));
+            let default_model = if default_model.is_empty() {
+                "(none)"
+            } else {
+                default_model.as_str()
+            };
 
             println!("  Default: {}", default_model);
             println!();
@@ -838,12 +829,8 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
             let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
 
             // Check if this model is the current default via agents.defaults.llm
-            let default_model = cfg
-                .get("agents")
-                .and_then(|a| a.get("defaults"))
-                .and_then(|d| d.get("llm"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            // BUG-20261206-085：默认引用经 resolver 取生效值（env 钉住 > 文件键）。
+            let default_model = nemesis_config::resolve_default_llm_ref(Some(&cfg));
 
             // 顶层 default_model 兼容读取已删——装配层
             // （get_effective_llm）不读该键，防误删判定与装配同源，不再让
@@ -866,9 +853,14 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
             if is_default {
                 // BUG-20261205-059：自称 Error 却 Ok(())=退码假成功（自动化契约：靠退出码判断成败）。
                 anyhow::bail!(
-                    "Cannot remove model '{}' - it is the current default. \
-                     Change the default first: nemesisbot agent set llm <other-model>",
-                    name
+                    "Cannot remove model '{}' - it is the current default. {}",
+                    name,
+                    // BUG-20261206-085：env 钉住的默认引用不随文件键切换——改指环境变量。
+                    if nemesis_config::env_default_llm_ref().is_some() {
+                        "The default is pinned by env NEMESISBOT_AGENTS_DEFAULTS_LLM: update that environment variable instead"
+                    } else {
+                        "Change the default first: nemesisbot agent set llm <other-model>"
+                    }
                 );
             }
 
@@ -920,14 +912,12 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
             // 默认模型唯一依据 agents.defaults.llm（与
             // 装配 get_effective_llm 同源）；顶层 default_model 兼容回退已删
             // （装配层不读，显示不谎报）。
-            let default_model = cfg
-                .get("agents")
-                .and_then(|a| a.get("defaults"))
-                .and_then(|d| d.get("llm"))
-                .and_then(|v| v.as_str());
-            match default_model {
-                Some(m) => println!("Default model: {}", m),
-                None => println!("No default model configured."),
+            // BUG-20261206-085：默认引用经 resolver 取生效值（env 钉住 > 文件键）。
+            let default_model = nemesis_config::resolve_default_llm_ref(Some(&cfg));
+            if default_model.is_empty() {
+                println!("No default model configured.");
+            } else {
+                println!("Default model: {}", default_model);
             }
         }
         ModelAction::SetTier { name, tier } => {

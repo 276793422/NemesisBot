@@ -3785,6 +3785,9 @@ mod r9_gateway_boot_scenarios {
             if let Some(profile) = r9_coverage_profile(name) {
                 cmd.env("LLVM_PROFILE_FILE", profile);
             }
+            // BUG-20261206-092：网关子进程运行期消费 NEMESISBOT_* 钉住值
+            // （BUG-085 族），不得继承父测试进程的 env 钉住窗口。
+            test_harness::strip_nemesisbot_env_tokio(&mut cmd);
             let child = cmd.spawn().unwrap_or_else(|e| panic!("spawn {name}: {e}"));
             Self {
                 child: Some(child),

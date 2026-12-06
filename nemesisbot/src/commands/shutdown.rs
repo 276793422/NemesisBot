@@ -95,8 +95,16 @@ pub fn run(local: bool) -> Result<()> {
 /// - 整数 / 字符串整数 = 归一（字符串形态与 gateway typed 侧
 ///   `deserialize_flexible_i64` 兼容历史 CLI 写入的口径一致——raw 读侧
 ///   若拒字符串会制造「gateway 跑着、shutdown 拒发」的口径分裂）；
-/// - 其余（负数 / 越域 / 非整数形态）= Err 诚实拒绝走 HTTP 臂。
+/// - 其余（负数 / 越域 / 非整数形态）= Err 诚实拒绝走 HTTP 臂；
+/// - env overlay 钉住的端口（`NEMESISBOT_CHANNELS_WEB_PORT`，BUG-20261206-085）
+///   最优先——gateway 按 env 端口监听时读 raw 文件端口，会把停机请求（含
+///   X-Auth-Token）打到文件端口上的无关本机服务；同走 `config_port_to_u16`
+///   值域闸，不可解析 = 不钉（与 io.rs overlay 一致，沿用文件值）。
 fn resolve_shutdown_port(cfg: &serde_json::Value) -> Result<u16, String> {
+    if let Some(port_i) = nemesis_config::env_web_port() {
+        return nemesis_config::config_port_to_u16(port_i, "channels.web.port")
+            .map_err(|e| e.to_string());
+    }
     let raw = cfg
         .get("channels")
         .and_then(|c| c.get("web"))

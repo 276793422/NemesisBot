@@ -257,16 +257,15 @@ fn cmd_status(
     println!("==========================");
 
     // Check if forge is enabled in main config
-    let enabled = if cfg_path.exists() {
+    // BUG-20261206-085：经 resolver 取生效值（env 钉住 > 文件键）——裸读
+    // raw 看不到 env 显式设置，显示与 gateway 运行态矛盾。
+    let cfg = if cfg_path.exists() {
         let data = nemesis_utils::fsutil::read_config_string(cfg_path)?;
-        let cfg: serde_json::Value = serde_json::from_str(&data)?;
-        cfg.get("forge")
-            .and_then(|f| f.get("enabled"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
+        Some(serde_json::from_str::<serde_json::Value>(&data)?)
     } else {
-        false
+        None
     };
+    let enabled = nemesis_config::resolve_forge_enabled_raw(cfg.as_ref());
     println!("  Enabled: {}", enabled);
 
     // Show forge config details（CFG-04：runtime 真相源 typed ForgeConfig，
@@ -471,25 +470,31 @@ fn cmd_disable(cfg_path: &std::path::Path, forge_dir: &std::path::Path) -> Resul
     Ok(())
 }
 
+/// forge 总闸前置裁决（`cmd_reflect` / `cmd_learn_run` 同款闸）：config.json
+/// 可读 → 生效值（env 钉住 > 文件键，BUG-20261206-085——闸与 gateway 运行态
+/// 的 `Forge::is_enabled` 同源）；文件缺席/读失败 → 旧形态不设闸，仅 env
+/// 显式钉关时拦（env 是部署意志，不依赖文件可读）。
+fn master_switch_allows(cfg_path: &std::path::Path) -> bool {
+    let cfg = cfg_path
+        .exists()
+        .then(|| nemesis_utils::fsutil::read_config_string(cfg_path).ok())
+        .flatten()
+        .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok());
+    match cfg {
+        Some(ref c) => nemesis_config::resolve_forge_enabled_raw(Some(c)),
+        None => nemesis_config::env_forge_enabled().unwrap_or(true),
+    }
+}
+
 fn cmd_reflect(
     home: &std::path::Path,
     cfg_path: &std::path::Path,
     forge_dir: &std::path::Path,
 ) -> Result<()> {
     // Check if forge is enabled in main config
-    if cfg_path.exists()
-        && let Ok(data) = nemesis_utils::fsutil::read_config_string(cfg_path)
-        && let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&data)
-    {
-        let enabled = cfg
-            .get("forge")
-            .and_then(|f| f.get("enabled"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if !enabled {
-            println!("Forge module is not enabled. Run 'nemesisbot forge enable' first.");
-            return Ok(());
-        }
+    if !master_switch_allows(cfg_path) {
+        println!("Forge module is not enabled. Run 'nemesisbot forge enable' first.");
+        return Ok(());
     }
 
     println!("Triggering manual reflection...");
@@ -988,19 +993,9 @@ fn cmd_learning_status(forge_dir: &std::path::Path) -> Result<()> {
 async fn cmd_learn_run(home: &std::path::Path, forge_dir: &std::path::Path) -> Result<()> {
     // forge 总闸检查（与 cmd_reflect 同款）。
     let cfg_path = crate::common::config_path(home);
-    if cfg_path.exists()
-        && let Ok(data) = nemesis_utils::fsutil::read_config_string(&cfg_path)
-        && let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&data)
-    {
-        let enabled = cfg
-            .get("forge")
-            .and_then(|f| f.get("enabled"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if !enabled {
-            println!("Forge module is not enabled. Run 'nemesisbot forge enable' first.");
-            return Ok(());
-        }
+    if !master_switch_allows(&cfg_path) {
+        println!("Forge module is not enabled. Run 'nemesisbot forge enable' first.");
+        return Ok(());
     }
     if !forge_dir.exists() {
         // BUG-20261205-059：自称 Error 却 Ok(())=退码假成功。

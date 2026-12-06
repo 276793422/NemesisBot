@@ -162,7 +162,14 @@ pub fn alloc_id(workspace: &Path) -> Result<String, String> {
     let entries = match std::fs::read_dir(goals_dir(workspace)) {
         Ok(e) => Some(e),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("扫描 goals 目录失败: {e}")),
+        // BUG-20261206-087：错误必须带目录现场（此前裸 io 错误无路径，
+        // 占位文件/权限问题无法从日志定位到 goals 目录）。
+        Err(e) => {
+            return Err(format!(
+                "扫描 goals 目录 {} 失败: {e}",
+                goals_dir(workspace).display()
+            ))
+        }
     };
     if let Some(entries) = entries {
         for e in entries.filter_map(|e| e.ok()) {

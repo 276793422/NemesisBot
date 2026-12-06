@@ -535,6 +535,14 @@ fn off_level_defaults_match_basic_off_side() {
 
 #[test]
 fn off_main_gate_constant_off_enabled_key_exempt() {
+    // BUG-20261206-088：主闸 resolver 读 env（085），非 off 正向断言要求
+    // env 缺席——持进程级锁 + 清场（并行 env 测试互踩实录见
+    // off_restrict_resolver_three_states 头注）。
+    let _guard = GLOBAL_STATE_LOCK.lock().unwrap();
+    // SAFETY: env 写窗口由 GLOBAL_STATE_LOCK 串行化。
+    unsafe {
+        std::env::remove_var("NEMESISBOT_SECURITY_ENABLED");
+    }
     // 主闸恒关例外（PLAN §2.2，typed 物化地雷）：off 档下 enabled 键
     // **不参与裁决**——显式键优先纪律的唯一明文例外。
     // 非 off 基线不变：
@@ -580,6 +588,15 @@ fn off_main_gate_constant_off_enabled_key_exempt() {
 
 #[test]
 fn off_restrict_resolver_three_states() {
+    // BUG-20261206-088：resolver 读 env（080），本用例断言「无 env」三态——
+    // 必须持进程级锁 + 清场，否则与并行 env 测试互踩（实录：并行钉住
+    // NEMESISBOT_AGENTS_DEFAULTS_RESTRICT_TO_WORKSPACE=true 让「非布尔值按
+    // 档位表回落」分支恒真）。
+    let _guard = GLOBAL_STATE_LOCK.lock().unwrap();
+    // SAFETY: env 写窗口由 GLOBAL_STATE_LOCK 串行化。
+    unsafe {
+        std::env::remove_var("NEMESISBOT_AGENTS_DEFAULTS_RESTRICT_TO_WORKSPACE");
+    }
     // 围栏档位联动（PLAN §2.3）：显式键照读，缺席按档位查表。
     // 缺席形态：
     assert!(

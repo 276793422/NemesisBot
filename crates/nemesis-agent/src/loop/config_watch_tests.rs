@@ -52,8 +52,27 @@ fn override_of(loop_: &AgentLoop, alias: &str) -> Option<u32> {
     loop_.current_max_tokens_override(Some(alias))
 }
 
+/// BUG-20261206-085：`current_*` 族读 env（进程全局状态）。env 用例与本文件
+/// 既有「无 env」断言共用一把模块锁串行化 + 入口清场，防并行互踩。
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn env_clear_085() {
+    for k in [
+        "NEMESISBOT_AGENTS_DEFAULTS_MAX_TOKENS",
+        "NEMESISBOT_AGENTS_DEFAULTS_TEMPERATURE",
+        "NEMESISBOT_AGENTS_DEFAULTS_MAX_TOOL_ITERATIONS",
+    ] {
+        // SAFETY: env 写窗口由 ENV_LOCK 串行化。
+        unsafe {
+            std::env::remove_var(k);
+        }
+    }
+}
+
 #[test]
 fn valid_value_passthrough() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
     let (_dir, loop_) = loop_with_config(serde_json::json!({
         "model_list": [
             {"model": "m/ok", "model_name": "m-ok", "max_output_tokens": 1234}
@@ -64,6 +83,8 @@ fn valid_value_passthrough() {
 
 #[test]
 fn negative_value_treated_as_absent_not_wrapped() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
     // 修复前：-1i64 as u32 = 4294967291 → 每轮请求带巨值 max_tokens。
     let (_dir, loop_) = loop_with_config(serde_json::json!({
         "model_list": [
@@ -75,6 +96,8 @@ fn negative_value_treated_as_absent_not_wrapped() {
 
 #[test]
 fn zero_value_treated_as_absent_reaches_default_fallback() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
     // resolver 层补 `.filter(>0)` 前穿透——try_from(0)=Ok(0)
     // 是值域内合法值，unwrap_or(DEFAULT) 不触发 → 请求体 max_tokens: 0 →
     // provider 400（要求 ≥1）。修复后 0 按缺席处理，调用方回落 64K 默认。
@@ -88,6 +111,8 @@ fn zero_value_treated_as_absent_reaches_default_fallback() {
 
 #[test]
 fn over_u32_value_treated_as_absent_not_truncated() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
     // 修复前：99_999_999_999i64 as u32 高位截断成无意义小值。
     let (_dir, loop_) = loop_with_config(serde_json::json!({
         "model_list": [
@@ -100,6 +125,8 @@ fn over_u32_value_treated_as_absent_not_truncated() {
 
 #[test]
 fn absent_key_still_none() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
     // 对照：键缺席 = None（resolver 家族语义不受影响）。
     let (_dir, loop_) = loop_with_config(serde_json::json!({
         "model_list": [
@@ -502,6 +529,8 @@ fn stale_mark_and_accepted_read_tolerate_bom_config() {
 
 #[test]
 fn temperature_reader_follows_config_value() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
     let (_dir, loop_) = loop_with_config(serde_json::json!({
         "agents": {"defaults": {"temperature": 0.3}}
     }));
@@ -513,6 +542,8 @@ fn temperature_reader_follows_config_value() {
 
 #[test]
 fn temperature_reader_defaults_when_key_absent() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
     let (_dir, loop_) = loop_with_config(serde_json::json!({}));
     let got = loop_.current_temperature();
     let want = nemesis_config::DEFAULT_TEMPERATURE as f32;
@@ -520,5 +551,154 @@ fn temperature_reader_defaults_when_key_absent() {
         (got - want).abs() < 1e-6,
         "缺键 = 缺省 {}（接活前主循环硬编码同值，零漂移）",
         want
+    );
+}
+
+// ---- BUG-20261206-085：env overlay 进世代快照读（raw 读面消费点）----
+// env overlay 只进 typed Config；世代快照读 raw 的消费点若不经 env 访问器，
+// env 显式设置会被静默无视（部署意志丢失）。
+
+#[test]
+fn env_max_tokens_is_intermediate_fallback_level() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
+    // SAFETY: env 写窗口由 ENV_LOCK 串行化。
+    unsafe {
+        std::env::set_var("NEMESISBOT_AGENTS_DEFAULTS_MAX_TOKENS", "5555");
+    }
+
+    // per-model 仍最高（env 是中间级，不顶掉条目级）。
+    let (_d1, loop1) = loop_with_config(serde_json::json!({
+        "model_list": [{"model": "m/ok", "model_name": "m-ok", "max_output_tokens": 1234}]
+    }));
+    assert_eq!(override_of(&loop1, "m-ok"), Some(1234), "per-model > env");
+
+    // 无 per-model：env > agents.defaults.max_tokens（旧实现中间级死键）。
+    let (_d2, loop2) = loop_with_config(serde_json::json!({
+        "agents": {"defaults": {"max_tokens": 777}}
+    }));
+    assert_eq!(
+        loop2.current_max_tokens_override(None),
+        Some(5555),
+        "env > 文件缺省键"
+    );
+
+    // 无世代（standalone）：env 直达。
+    let loop3 = Arc::new(AgentLoop::new(Box::new(NoopProvider), cw_config()));
+    assert_eq!(
+        loop3.current_max_tokens_override(None),
+        Some(5555),
+        "无代 = env 独臂生效"
+    );
+
+    // 撤 env → 文件缺省键接上（env 是可撤的中间级，不是顶掉文件）。
+    // SAFETY: env 写窗口由 ENV_LOCK 串行化。
+    unsafe {
+        std::env::remove_var("NEMESISBOT_AGENTS_DEFAULTS_MAX_TOKENS");
+    }
+    assert_eq!(
+        loop2.current_max_tokens_override(None),
+        Some(777),
+        "撤 env 回文件键"
+    );
+}
+
+#[test]
+fn env_max_tokens_nonpositive_or_unparseable_is_absent() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
+    let (_d, loop_) = loop_with_config(serde_json::json!({
+        "agents": {"defaults": {"max_tokens": 777}}
+    }));
+    // SAFETY: env 写窗口由 ENV_LOCK 串行化。
+    unsafe {
+        std::env::set_var("NEMESISBOT_AGENTS_DEFAULTS_MAX_TOKENS", "0");
+    }
+    assert_eq!(
+        loop_.current_max_tokens_override(None),
+        Some(777),
+        "env ≤0 = 中间级缺席（值域闸与文件键同口径）"
+    );
+    unsafe {
+        std::env::set_var("NEMESISBOT_AGENTS_DEFAULTS_MAX_TOKENS", "abc");
+    }
+    assert_eq!(
+        loop_.current_max_tokens_override(None),
+        Some(777),
+        "env 非数 = 缺席"
+    );
+    unsafe {
+        std::env::remove_var("NEMESISBOT_AGENTS_DEFAULTS_MAX_TOKENS");
+    }
+}
+
+#[test]
+fn env_max_tool_iterations_wins_over_file_and_over_u32_ignored() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
+    // SAFETY: env 写窗口由 ENV_LOCK 串行化。
+    unsafe {
+        std::env::set_var("NEMESISBOT_AGENTS_DEFAULTS_MAX_TOOL_ITERATIONS", "42");
+    }
+    let (_d, loop_) = loop_with_config(serde_json::json!({
+        "agents": {"defaults": {"max_tool_iterations": 10}}
+    }));
+    assert_eq!(
+        loop_.current_max_tool_iterations(),
+        Some(42),
+        "env > 文件键"
+    );
+    unsafe {
+        std::env::remove_var("NEMESISBOT_AGENTS_DEFAULTS_MAX_TOOL_ITERATIONS");
+    }
+    assert_eq!(
+        loop_.current_max_tool_iterations(),
+        Some(10),
+        "撤 env → 文件键"
+    );
+
+    // >u32::MAX 的 env 值不得截断成「不限」（None 是不限语义，越域值回落
+    // 文件键，绝不放大成不限）。
+    unsafe {
+        std::env::set_var(
+            "NEMESISBOT_AGENTS_DEFAULTS_MAX_TOOL_ITERATIONS",
+            "99999999999",
+        );
+    }
+    assert_eq!(
+        loop_.current_max_tool_iterations(),
+        Some(10),
+        "env >u32::MAX = 缺席"
+    );
+    unsafe {
+        std::env::remove_var("NEMESISBOT_AGENTS_DEFAULTS_MAX_TOOL_ITERATIONS");
+    }
+
+    // env 与文件键都缺席 → None（调用方回落启动值）。
+    let (_d2, loop2) = loop_with_config(serde_json::json!({}));
+    assert_eq!(loop2.current_max_tool_iterations(), None);
+}
+
+#[test]
+fn temperature_reader_env_pin() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
+    // SAFETY: env 写窗口由 ENV_LOCK 串行化。
+    unsafe {
+        std::env::set_var("NEMESISBOT_AGENTS_DEFAULTS_TEMPERATURE", "1.25");
+    }
+    let (_d, loop_) = loop_with_config(serde_json::json!({
+        "agents": {"defaults": {"temperature": 0.3}}
+    }));
+    assert!(
+        (loop_.current_temperature() - 1.25).abs() < 1e-6,
+        "env > 文件键（resolve_temperature env 臂）"
+    );
+    unsafe {
+        std::env::remove_var("NEMESISBOT_AGENTS_DEFAULTS_TEMPERATURE");
+    }
+    assert!(
+        (loop_.current_temperature() - 0.3).abs() < 1e-6,
+        "撤 env → 文件键"
     );
 }

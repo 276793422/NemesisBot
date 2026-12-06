@@ -2354,3 +2354,67 @@ mod cov_f {
         assert!(res.is_err(), "技能缺席必须 Err");
     }
 }
+
+// BUG-20261206-085：master_switch_allows 生效值矩阵（env 钉住 > 文件键；
+// 文件缺席/损坏时 env 仍是部署意志——显式钉关即拦，与 gateway Forge::is_enabled
+// 同源，显示面不得与运行态矛盾）。
+#[test]
+fn master_switch_allows_env_pin_matrix() {
+    let _guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            // SAFETY: env 写窗口由 GLOBAL_STATE_LOCK 串行化。
+            unsafe {
+                std::env::remove_var("NEMESISBOT_FORGE_ENABLED");
+            }
+        }
+    }
+    let _reset = Reset;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.json");
+    // 文件开 + env 钉关 → 拦。
+    std::fs::write(&cfg, r#"{"forge":{"enabled":true}}"#).unwrap();
+    // SAFETY: 同上。
+    unsafe {
+        std::env::set_var("NEMESISBOT_FORGE_ENABLED", "false");
+    }
+    assert!(!master_switch_allows(&cfg), "env 钉关必须压过文件开");
+    // 文件关 + env 钉开 → 放。
+    std::fs::write(&cfg, r#"{"forge":{"enabled":false}}"#).unwrap();
+    // SAFETY: 同上。
+    unsafe {
+        std::env::set_var("NEMESISBOT_FORGE_ENABLED", "true");
+    }
+    assert!(master_switch_allows(&cfg), "env 钉开必须压过文件关");
+    // 文件缺席 + env 钉关 → 拦（不依赖文件可读）。
+    std::fs::remove_file(&cfg).unwrap();
+    // SAFETY: 同上。
+    unsafe {
+        std::env::set_var("NEMESISBOT_FORGE_ENABLED", "false");
+    }
+    assert!(!master_switch_allows(&cfg), "文件缺席时 env 钉关仍须拦");
+    // 文件缺席 + env 钉开 → 放。
+    // SAFETY: 同上。
+    unsafe {
+        std::env::set_var("NEMESISBOT_FORGE_ENABLED", "true");
+    }
+    assert!(master_switch_allows(&cfg));
+    // 撤 env 回旧形态：文件缺席 = 不设闸。
+    // SAFETY: 同上。
+    unsafe {
+        std::env::remove_var("NEMESISBOT_FORGE_ENABLED");
+    }
+    assert!(master_switch_allows(&cfg), "无 env 无文件 = 旧形态不设闸");
+    // 文件损坏（解析失败 = None 臂）+ 无 env → 旧形态不设闸。
+    std::fs::write(&cfg, "{broken").unwrap();
+    assert!(master_switch_allows(&cfg));
+    // 文件损坏 + env 钉关 → 拦。
+    // SAFETY: 同上。
+    unsafe {
+        std::env::set_var("NEMESISBOT_FORGE_ENABLED", "false");
+    }
+    assert!(!master_switch_allows(&cfg), "文件不可读时 env 钉关仍须拦");
+}

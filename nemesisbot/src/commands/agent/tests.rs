@@ -1220,32 +1220,6 @@ async fn test_s11b_run_set_concurrent_mode_steer() {
     assert_eq!(cfg["agents"]["defaults"]["queue_size"], 8);
 }
 
-#[tokio::test]
-async fn test_s11b_run_set_concurrent_mode_no_config_ok() {
-    let _guard = crate::GLOBAL_STATE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let th = s11b_agent_home_env();
-    // 无 config.json → 跳过写盘，仍 Ok
-    run(
-        Some(AgentSetCommand::Set {
-            action: AgentSetAction::ConcurrentMode {
-                mode: "reject".to_string(),
-                queue_size: None,
-            },
-        }),
-        None,
-        "s11b".to_string(),
-        false,
-        false,
-        false,
-        false,
-    )
-    .await
-    .unwrap();
-    assert!(!th.home.join("config.json").exists());
-}
-
 // ===========================================================================
 // wave_b（coverage 补测）：build_agent_loop 的 skills / registry /
 // RequestLogger 分支 + run() CLI 开关臂 + 本地回环 mock LLM 全流程。

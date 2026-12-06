@@ -3336,3 +3336,65 @@ mod cov_ch_062_063 {
         );
     }
 }
+
+// BUG-20261206-085：web 三键显示生效值（env 钉住 > 文件值 > 缺省链）——
+// channel status 显示与 gateway 实际监听形态同源，env 钉住不得被文件键盖住。
+#[test]
+fn web_effective_helpers_env_pin_and_fallback() {
+    let _guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    const KEYS: [&str; 3] = [
+        "NEMESISBOT_CHANNELS_WEB_ENABLED",
+        "NEMESISBOT_CHANNELS_WEB_HOST",
+        "NEMESISBOT_CHANNELS_WEB_PORT",
+    ];
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            // SAFETY: env 写窗口由 GLOBAL_STATE_LOCK 串行化。
+            unsafe {
+                for k in KEYS {
+                    std::env::remove_var(k);
+                }
+            }
+        }
+    }
+    let _reset = Reset;
+    let web = serde_json::json!({"enabled": true, "host": "127.0.0.1", "port": 8080});
+    // env 三键全钉 → 全按 env。
+    // SAFETY: 同上。
+    unsafe {
+        std::env::set_var("NEMESISBOT_CHANNELS_WEB_ENABLED", "false");
+        std::env::set_var("NEMESISBOT_CHANNELS_WEB_HOST", "0.0.0.0");
+        std::env::set_var("NEMESISBOT_CHANNELS_WEB_PORT", "49001");
+    }
+    assert_eq!(web_enabled_effective(Some(&web)), Some(false));
+    assert_eq!(web_host_effective(Some(&web)), "0.0.0.0");
+    assert_eq!(web_port_effective(Some(&web)), "49001");
+    // 撤 env → 回文件值。
+    // SAFETY: 同上。
+    unsafe {
+        for k in KEYS {
+            std::env::remove_var(k);
+        }
+    }
+    assert_eq!(web_enabled_effective(Some(&web)), Some(true));
+    assert_eq!(web_host_effective(Some(&web)), "127.0.0.1");
+    assert_eq!(web_port_effective(Some(&web)), "8080");
+    // 段缺席 + 无 env → 缺省链（None / "0.0.0.0" / 8080）。
+    assert_eq!(web_enabled_effective(None), None);
+    assert_eq!(web_host_effective(None), "0.0.0.0");
+    assert_eq!(web_port_effective(None), "8080");
+    // 不可解析 env 端口 = 不钉（overlay 同语义）→ 文件值生效。
+    // SAFETY: 同上。
+    unsafe {
+        std::env::set_var("NEMESISBOT_CHANNELS_WEB_PORT", "not-a-port");
+    }
+    assert_eq!(web_port_effective(Some(&web)), "8080");
+    // 撤干净（Reset::drop 兜底，但显式撤避免后续断言窗口泄漏）。
+    // SAFETY: 同上。
+    unsafe {
+        std::env::remove_var("NEMESISBOT_CHANNELS_WEB_PORT");
+    }
+}

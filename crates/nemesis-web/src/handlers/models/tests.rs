@@ -43,6 +43,8 @@ const SEED: &str = r#"{
 /// DROP them. Editing one field must preserve every other key on disk.
 #[test]
 fn update_field_tier_roundtrip_preserves_raw_extras() {
+    let _env = models_env_lock();
+    models_env_clear();
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), SEED);
     let h = ModelsHandler::new();
@@ -73,6 +75,8 @@ fn update_field_tier_roundtrip_preserves_raw_extras() {
 /// the dashboard list shows both, and set_default accepts either.
 #[test]
 fn update_field_matches_model_key_too() {
+    let _env = models_env_lock();
+    models_env_clear();
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), SEED);
     let h = ModelsHandler::new();
@@ -92,6 +96,8 @@ fn update_field_matches_model_key_too() {
 
 #[test]
 fn update_field_validation_rejects_bad_values() {
+    let _env = models_env_lock();
+    models_env_clear();
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), SEED);
     let h = ModelsHandler::new();
@@ -157,6 +163,8 @@ fn update_field_validation_rejects_bad_values() {
 /// numeric fields accept JSON strings and store as numbers.
 #[test]
 fn update_field_effort_and_size_normalization() {
+    let _env = models_env_lock();
+    models_env_clear();
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), SEED);
     let h = ModelsHandler::new();
@@ -218,6 +226,8 @@ fn update_field_effort_and_size_normalization() {
 /// 含新键 / models.list 透传。
 #[test]
 fn update_field_compact_context_tokens_set_clear_reject() {
+    let _env = models_env_lock();
+    models_env_clear();
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), SEED);
     let h = ModelsHandler::new();
@@ -304,6 +314,7 @@ fn update_field_compact_context_tokens_set_clear_reject() {
 /// models.list 透传 `compact_context_tokens`（缺省 null = 未设，前端按未设渲染）。
 #[test]
 fn list_passthrough_compact_context_tokens() {
+    let _env = models_env_lock();
     let dir = tempfile::tempdir().unwrap();
     let home = home_str(&dir);
     write_config(
@@ -335,6 +346,8 @@ fn list_passthrough_compact_context_tokens() {
 /// 而非移键（resolver 对空串同样按自动推断处理）。
 #[test]
 fn update_field_api_base_set_clear_reject() {
+    let _env = models_env_lock();
+    models_env_clear();
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), SEED);
     let h = ModelsHandler::new();
@@ -561,6 +574,35 @@ pub(super) fn make_ctx(dir: &tempfile::TempDir) -> crate::ws_router::RequestCont
     make_ctx_with_estop(dir, None)
 }
 
+/// BUG-20261206-085：update_field/rename/delete 读 env 钉住的默认引用
+///（`NEMESISBOT_AGENTS_DEFAULTS_LLM`，进程全局）。env 用例与断言「无 env」
+/// 语义的既有用例共用一把锁串行化 + 入口清场，防并行互踩。
+pub(super) static MODELS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 清掉 models 面消费的 env 键（须持 [`MODELS_ENV_LOCK`] 调用）。
+pub(super) fn models_env_clear() {
+    // SAFETY: env 写窗口由 MODELS_ENV_LOCK 串行化。
+    unsafe {
+        std::env::remove_var("NEMESISBOT_AGENTS_DEFAULTS_LLM");
+    }
+}
+
+/// 取锁的毒锁容忍形态：持锁窗口内的失败已由 [`EnvPinGuard`] 兜底清场，
+/// 单一真失败保持可见，而非全组 PoisonError 级联放大。
+pub(super) fn models_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    MODELS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// env 清场 RAII 守卫：断言失败 unwind 时 Drop 必然执行，杜绝钉住的
+/// NEMESISBOT_AGENTS_DEFAULTS_LLM 泄漏进并行测试（实录：泄漏的悬空
+/// env ref 经 typed load overlay 进入 list 显示面 → 默认行 0 假红）。
+pub(super) struct EnvPinGuard;
+impl Drop for EnvPinGuard {
+    fn drop(&mut self) {
+        models_env_clear();
+    }
+}
+
 /// BUG-20261128-016：estop 注入变体（急停冻结门测试专用）。
 fn make_ctx_with_estop(
     dir: &tempfile::TempDir,
@@ -695,6 +737,8 @@ async fn add_preserves_sibling_extras_and_autofills_catalog() {
 
 #[test]
 fn delete_preserves_survivor_extras() {
+    let _env = models_env_lock();
+    models_env_clear();
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), SEED);
     let h = ModelsHandler::new();
@@ -794,6 +838,8 @@ fn set_default_rejects_non_conversation_role_entry() {
 /// 非默认条目照常放行（图像条目的正常创建路径就是属性编辑）。
 #[test]
 fn update_field_rejects_image_protocol_in_place_on_default_entry() {
+    let _env = models_env_lock();
+    models_env_clear();
     let seed = r#"{
         "agents": {"defaults": {"llm": "chat"}},
         "model_list": [
@@ -885,6 +931,8 @@ fn set_default_syncs_state_model_snapshot() {
 
 #[test]
 fn delete_default_model_refused() {
+    let _env = models_env_lock();
+    models_env_clear();
     let dir = tempfile::tempdir().unwrap();
     // SEED + agents.defaults.llm 指向 m1 → 删除 m1 必须被拒。
     let mut v: serde_json::Value = serde_json::from_str(SEED).unwrap();
@@ -1033,6 +1081,8 @@ fn set_default_syncs_forge_provider_bridge() {
 
 #[test]
 fn real_name_is_trimmed_on_update() {
+    let _env = models_env_lock();
+    models_env_clear();
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), SEED);
     let h = ModelsHandler::new();
@@ -1051,6 +1101,7 @@ fn real_name_is_trimmed_on_update() {
 
 #[test]
 fn catalog_entries_without_key_are_skipped() {
+    let _env = models_env_lock();
     if nemesis_config::global().is_some() {
         eprintln!("skip catalog_entries_without_key: process-global ConfigStore installed");
         return;
@@ -1078,6 +1129,7 @@ fn catalog_entries_without_key_are_skipped() {
 /// ref 只携带引用名（VAR 名 / alias），绝不携带明文。
 #[test]
 fn list_key_source_covers_all_four_kinds() {
+    let _env = models_env_lock();
     if nemesis_config::global().is_some() {
         eprintln!("skip list_key_source: process-global ConfigStore installed");
         return;
@@ -1329,6 +1381,8 @@ async fn add_persists_stream_and_rejects_invalid() {
 
 #[test]
 fn update_field_stream_normalization_and_reset() {
+    let _env = models_env_lock();
+    models_env_clear();
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), SEED);
     let h = ModelsHandler::new();
@@ -1396,6 +1450,8 @@ fn update_field_stream_normalization_and_reset() {
 
 #[test]
 fn update_field_protocol_set_clear_alias_and_reject() {
+    let _env = models_env_lock();
+    models_env_clear();
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), SEED);
     let h = ModelsHandler::new();
@@ -1479,6 +1535,8 @@ fn set_default_writes_default_slot() {
 /// api_base：条目解析得显式 base，推断臂得 openai 默认 base。
 #[test]
 fn update_field_proxy_swap_resolves_by_entry_model_name() {
+    let _env = models_env_lock();
+    models_env_clear();
     let dir = tempfile::tempdir().unwrap();
     write_config(
         dir.path(),
@@ -1509,6 +1567,8 @@ fn update_field_proxy_swap_resolves_by_entry_model_name() {
 /// 条目的 model_name（"dm"）；非默认条目改 stream 不触发热切，槽保持不动。
 #[test]
 fn update_field_stream_swap_fires_for_default_entry() {
+    let _env = models_env_lock();
+    models_env_clear();
     let dir = tempfile::tempdir().unwrap();
     write_config(
         dir.path(),
@@ -1603,6 +1663,8 @@ async fn models_probe_effort_frozen_under_estop() {
 /// （可发现性）。
 #[test]
 fn update_field_vision_pin_set_clear_reject() {
+    let _env = models_env_lock();
+    models_env_clear();
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), SEED);
     let h = ModelsHandler::new();
@@ -1778,6 +1840,7 @@ async fn add_persists_vision_and_rejects_invalid() {
 /// 同名两条无闸，劈半读）。
 #[test]
 fn read_raw_model_entries_duplicate_name_takes_first() {
+    let _env = models_env_lock();
     let dir = tempfile::tempdir().unwrap();
     write_config(
         dir.path(),
@@ -1815,4 +1878,51 @@ fn read_raw_model_entries_duplicate_name_takes_first() {
     assert_eq!(dup["api_key"], "k1", "整条目投影取首条，字段不得混拼");
     // 唯一名字条目不受影响。
     assert_eq!(map.get("solo").unwrap()["custom_note"], "keep");
+}
+
+// ---- BUG-20261206-085：env 钉住默认引用的删除守卫 ----
+
+/// env 钉住的默认条目：文件键改指他人也删不得（is_default 按 env 解析），
+/// 拒绝信息点名 env 键；非钉住条目照常删。
+#[test]
+fn delete_env_pinned_default_refused_even_if_file_points_elsewhere() {
+    let _env = models_env_lock();
+    let _pin = EnvPinGuard;
+    models_env_clear();
+    let dir = tempfile::tempdir().unwrap();
+    // 文件默认 = m2；env 钉住 m1。
+    let mut v: serde_json::Value = serde_json::from_str(SEED).unwrap();
+    v["agents"]["defaults"]["llm"] = serde_json::json!("m2");
+    std::fs::write(
+        dir.path().join("config.json"),
+        serde_json::to_string_pretty(&v).unwrap(),
+    )
+    .unwrap();
+    // SAFETY: env 写窗口由 MODELS_ENV_LOCK 串行化。
+    unsafe {
+        std::env::set_var("NEMESISBOT_AGENTS_DEFAULTS_LLM", "m1");
+    }
+    let h = ModelsHandler::new();
+    let err = h.delete(&home_str(&dir), "m1").unwrap_err();
+    assert!(
+        err.contains("NEMESISBOT_AGENTS_DEFAULTS_LLM"),
+        "拒绝信息必须点名 env 键: {err}"
+    );
+    assert_eq!(
+        read_config_raw(dir.path())["model_list"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "不落盘"
+    );
+    // 非钉住条目照常删。
+    h.delete(&home_str(&dir), "m2").unwrap().unwrap();
+    assert_eq!(
+        read_config_raw(dir.path())["model_list"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }

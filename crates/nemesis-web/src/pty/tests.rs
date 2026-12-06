@@ -114,7 +114,15 @@ async fn start_server(state: Arc<AppState>) -> std::net::SocketAddr {
         .route("/ws/pty", axum::routing::get(handle_pty_upgrade))
         .with_state(state);
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        // BUG-20261206-086：与生产 server.rs 同形挂载（ConnectInfo 扩展在位）——
+        // 裸 Router 形态下夹具与生产静默分叉，handler 一旦提取 ConnectInfo
+        //（限流/审计）测试必 500。
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     addr
 }

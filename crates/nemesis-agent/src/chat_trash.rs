@@ -1287,6 +1287,20 @@ fn trash_restore_tree_in(
         .ok_or_else(|| format!("条目 {entry} 清单损坏（tree:true 缺 home_id）——树落点不可重算"))?;
     let home_type = manifest.home_type.clone();
 
+    // BUG-20261206-095：清单是盘上文件（回收站条目内、agent 可写域），C16
+    // 三元组的清单分量必须过形态闸树落点才可信——类型段白名单 + home id
+    // 受控形态。违例 = 清单损坏/被篡改：诚实拒绝（条目保留可 purge），不
+    // 向重算落点移动任何材料。
+    let type_ok = home_type
+        .as_deref()
+        .map(nemesis_path::session_kind::is_valid_type_segment)
+        .unwrap_or(true);
+    if !type_ok || !crate::session_home::is_controlled_home_id(&home_id) {
+        return Err(format!(
+            "条目 {entry} 清单损坏（home_type/home_id 非法）——树落点不可信，不支持恢复（可 purge 清除）"
+        ));
+    }
+
     // 改名恢复（web 键限定）——约束与平面形态同源。
     let (target_key, renamed) = match new_sid {
         None => (original_key.clone(), false),

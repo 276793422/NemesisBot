@@ -4972,3 +4972,133 @@ async fn test_s11b_add_vision_flag_persists() {
         "非法值拒绝后不得新增条目"
     );
 }
+
+// BUG-20261206-085：remove 守卫按 env 生效值判定当前默认（env 钉住的引用
+// 不随文件键切换）——env 钉住引用的条目删除必须拒绝并点名 env 键；env
+// 引用悬空/指向他条目时，非默认条目照常可删。
+#[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+#[tokio::test]
+async fn s085_remove_env_pinned_default_refused() {
+    let _guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let th = s11b_temp_home_env();
+    // 文件默认 m2；env 钉住 m1（别名形态）。删 m1 → 拒且点名 env 键。
+    s11b_write_cfg(
+        &th.home,
+        serde_json::json!({
+            "agents": {"defaults": {"llm": "m2"}},
+            "model_list": [
+                {"model": "zhipu/glm-4.7", "model_name": "m1", "api_key": "k1"},
+                {"model": "test/testai-1.1", "model_name": "m2", "api_key": "k2"}
+            ]
+        }),
+    );
+    const ENV_KEY: &str = "NEMESISBOT_AGENTS_DEFAULTS_LLM";
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            // SAFETY: env 写窗口由 GLOBAL_STATE_LOCK 串行化。
+            unsafe {
+                std::env::remove_var(ENV_KEY);
+            }
+        }
+    }
+    let _reset = Reset;
+    // SAFETY: 同上。
+    unsafe {
+        std::env::set_var(ENV_KEY, "m1");
+    }
+    let err = super::run(
+        super::ModelAction::Remove {
+            name: "m1".into(),
+            force: true,
+        },
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("NEMESISBOT_AGENTS_DEFAULTS_LLM"),
+        "拒绝信息必须点名 env 键: {err}"
+    );
+    // 写盘前拒绝：两条目原样。
+    let cfg = s11b_read_cfg(&th.home);
+    assert_eq!(cfg["model_list"].as_array().unwrap().len(), 2);
+
+    // 撤 env 后同一删除放行（文件默认 m2 未受 env 影响）。
+    // SAFETY: 同上。
+    unsafe {
+        std::env::remove_var(ENV_KEY);
+    }
+    super::run(
+        super::ModelAction::Remove {
+            name: "m1".into(),
+            force: true,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let cfg = s11b_read_cfg(&th.home);
+    let names: Vec<&str> = cfg["model_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["model_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["m2"], "撤 env 后 m1 可删");
+}
+
+#[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+#[tokio::test]
+async fn s085_remove_unrelated_entry_allowed_while_env_pin_dangling() {
+    let _guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let th = s11b_temp_home_env();
+    s11b_write_cfg(
+        &th.home,
+        serde_json::json!({
+            "agents": {"defaults": {"llm": "m1"}},
+            "model_list": [
+                {"model": "zhipu/glm-4.7", "model_name": "m1", "api_key": "k1"},
+                {"model": "test/testai-1.1", "model_name": "m2", "api_key": "k2"}
+            ]
+        }),
+    );
+    // env 钉住悬空引用（部署笔误形态）：解析不到任何条目，不是「删默认」，
+    // m2 照常可删（守卫不得误拦）。
+    const ENV_KEY: &str = "NEMESISBOT_AGENTS_DEFAULTS_LLM";
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            // SAFETY: env 写窗口由 GLOBAL_STATE_LOCK 串行化。
+            unsafe {
+                std::env::remove_var(ENV_KEY);
+            }
+        }
+    }
+    let _reset = Reset;
+    // SAFETY: 同上。
+    unsafe {
+        std::env::set_var(ENV_KEY, "zz-envpin-r4119");
+    }
+    super::run(
+        super::ModelAction::Remove {
+            name: "m2".into(),
+            force: true,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let cfg = s11b_read_cfg(&th.home);
+    let names: Vec<&str> = cfg["model_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["model_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["m1"], "悬空 env 引用不得误拦非默认条目删除");
+}

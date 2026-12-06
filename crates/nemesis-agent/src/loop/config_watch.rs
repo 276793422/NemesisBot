@@ -1291,9 +1291,9 @@ impl AgentLoop {
 
     /// Resolve the active model's per-model output token cap (`max_output_tokens`)
     /// from config.json, used as the chat request's `max_tokens`. Reads config
-    /// fresh each call (like `current_display_model`). Fallback chain
-    /// per-model `max_output_tokens` >
-    /// `agents.defaults.max_tokens` > caller-side `unwrap_or(DEFAULT_MAX_TOKENS)`
+    /// fresh each call (like `current_display_model`). Fallback chain:
+    /// per-model `max_output_tokens` → env `NEMESISBOT_AGENTS_DEFAULTS_MAX_TOKENS`
+    /// → `agents.defaults.max_tokens` → caller-side `unwrap_or(DEFAULT_MAX_TOKENS)`
     /// (64K, see `nemesis_types::capability::DEFAULT_MAX_TOKENS`). Lets each
     /// model declare its real output ceiling so large files write in one shot
     /// instead of truncating at a blanket cap.
@@ -1306,11 +1306,17 @@ impl AgentLoop {
             Some(m) => m.to_string(),
             None => self.active_model.read().clone(),
         };
-        let cfg = self.config_generation()?;
-        // 回退链：条目 max_output_tokens > agents.defaults.
+        // BUG-20261206-085：env overlay 只进 typed，世代快照读 raw——env 显式
+        // 设置作回退链中间级（per-model 仍最高；值域与文件键同闸 ≤0 = 缺席）。
+        let env_default = nemesis_config::env_agents_max_tokens().filter(|n| *n > 0);
+        let Some(cfg) = self.config_generation() else {
+            return env_default.and_then(|n| u32::try_from(n).ok());
+        };
+        // 回退链：条目 max_output_tokens > env > agents.defaults.
         // max_tokens > 调用方 unwrap_or(DEFAULT_MAX_TOKENS)。旧实现跳过中间
         // 级——config 里 agents.defaults.max_tokens 在主轮路径是死键。
         nemesis_types::capability::resolve_max_output_tokens(&cfg, &active)
+            .or(env_default)
             .or_else(|| nemesis_types::capability::resolve_agents_default_max_tokens(&cfg))
             // u32 值域外（负数 / >u32::MAX）= 配置坏值，按缺席处理（调用方
             // 回落 DEFAULT_MAX_TOKENS 默认）。裸 `as` 会把 -1 回绕成
@@ -1343,6 +1349,13 @@ impl AgentLoop {
     /// None = 无代（standalone / 绑定后未发布）或键缺席——调用方回落启动值
     /// `config.max_turns`。负值照透传（消费侧 <=0 = 不限）。
     pub(crate) fn current_max_tool_iterations(&self) -> Option<i64> {
+        // BUG-20261206-085：env overlay 只进 typed，世代快照读 raw——env
+        // 显式设置优先（u32::MAX 闸与文件键同闸，越域值不得截断成「不限」）。
+        if let Some(n) =
+            nemesis_config::env_agents_max_tool_iterations().filter(|n| *n <= u32::MAX as i64)
+        {
+            return Some(n);
+        }
         let v = self.config_generation()?;
         nemesis_types::capability::resolve_max_tool_iterations(&v)
     }

@@ -431,13 +431,8 @@ pub async fn handle_api_models(
         })
         .collect();
 
-    let default_llm = config
-        .get("agents")
-        .and_then(|a| a.get("defaults"))
-        .and_then(|d| d.get("llm"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    // BUG-20261206-085：默认引用经 resolver 取生效值（env 钉住 > 文件键）。
+    let default_llm = nemesis_config::resolve_default_llm_ref(Some(&config));
 
     let current_model = state.model_name.lock().clone();
 

@@ -138,9 +138,12 @@ impl ExpertsStore {
 
     /// 名字 → slug。ASCII 可辨名直通 sanitize；中文名/纯符号名 sanitize
     /// 成下划线串（不可辨且易撞）——退化为 `expert-<millis>` 时间戳形态。
+    /// 可辨性判定必须看原始 name（BUG-20261206-089）：sanitize 非 ASCII
+    /// 消歧分支追加的 hex16 后缀是 ASCII 字母数字，按输出判定会把纯中文名
+    /// 误判可辨直通、产出 `_` 前缀 slug 撞保留名守卫（创建恒败）。
     fn slug_for_name(name: &str) -> String {
         let base = nemesis_utils::sanitize::sanitize_path_segment(name);
-        let has_alnum = base.chars().any(|c| c.is_ascii_alphanumeric());
+        let has_alnum = name.chars().any(|c| c.is_ascii_alphanumeric());
         if has_alnum && base != "_" {
             base
         } else {

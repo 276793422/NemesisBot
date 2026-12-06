@@ -125,12 +125,16 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                 let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
                 let cfg: serde_json::Value = serde_json::from_str(&data)?;
                 for ch in KNOWN_CHANNELS {
-                    let enabled = cfg
-                        .get("channels")
-                        .and_then(|c| c.get(*ch))
-                        .and_then(|c| c.get("enabled"))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
+                    let section = cfg.get("channels").and_then(|c| c.get(*ch));
+                    // BUG-20261206-085：web 的 enabled 经 env 优先取值。
+                    let enabled = if *ch == "web" {
+                        web_enabled_effective(section)
+                    } else {
+                        section
+                            .and_then(|c| c.get("enabled"))
+                            .and_then(|v| v.as_bool())
+                    }
+                    .unwrap_or(false);
                     println!(
                         "{:<12} {:<12}",
                         ch,
@@ -203,11 +207,17 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                 let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
                 let cfg: serde_json::Value = serde_json::from_str(&data)?;
                 if let Some(ch) = cfg.get("channels").and_then(|c| c.get(&name)) {
-                    let enabled = ch.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                    // BUG-20261206-085：web 三键 env 优先。
+                    let enabled = (if name == "web" {
+                        web_enabled_effective(Some(ch))
+                    } else {
+                        ch.get("enabled").and_then(|v| v.as_bool())
+                    })
+                    .unwrap_or(false);
                     match name.as_str() {
                         "web" => {
-                            let host = ch.get("host").and_then(|v| v.as_str()).unwrap_or("0.0.0.0");
-                            let port = read_port_flex(ch.get("port"), 8080);
+                            let host = web_host_effective(Some(ch));
+                            let port = web_port_effective(Some(ch));
                             let auth = ch.get("auth_token").and_then(|v| v.as_str()).unwrap_or("");
                             let has_auth = !auth.is_empty();
                             println!("  Enabled: {}", enabled);
@@ -357,15 +367,10 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                         let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
                         let cfg: serde_json::Value = serde_json::from_str(&data)?;
                         if let Some(web) = cfg.get("channels").and_then(|c| c.get("web")) {
-                            let enabled = web
-                                .get("enabled")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            let host = web
-                                .get("host")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("0.0.0.0");
-                            let port = read_port_flex(web.get("port"), 8080);
+                            // BUG-20261206-085：enabled/host/port 经 env 优先取值。
+                            let enabled = web_enabled_effective(Some(web)).unwrap_or(false);
+                            let host = web_host_effective(Some(web));
+                            let port = web_port_effective(Some(web));
                             let auth = web.get("auth_token").and_then(|v| v.as_str()).unwrap_or("");
                             let ws_path = web.get("path").and_then(|v| v.as_str()).unwrap_or("/ws");
                             let has_auth = !auth.is_empty();
@@ -420,12 +425,10 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                         let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
                         let cfg: serde_json::Value = serde_json::from_str(&data)?;
                         if let Some(web) = cfg.get("channels").and_then(|c| c.get("web")) {
-                            let enabled = web.get("enabled").and_then(|v| v.as_bool());
-                            let host = web
-                                .get("host")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("0.0.0.0");
-                            let port = read_port_flex(web.get("port"), 8080);
+                            // BUG-20261206-085：enabled/host/port 经 env 优先取值。
+                            let enabled = web_enabled_effective(Some(web));
+                            let host = web_host_effective(Some(web));
+                            let port = web_port_effective(Some(web));
                             let auth = web.get("auth_token").and_then(|v| v.as_str()).unwrap_or("");
                             let ws_path = web.get("path").and_then(|v| v.as_str()).unwrap_or("/ws");
                             let tls_cert = web.get("tls_cert").and_then(|v| v.as_str());
@@ -1043,6 +1046,37 @@ fn read_port_flex(v: Option<&serde_json::Value>, default: u16) -> u64 {
         Some(serde_json::Value::String(s)) => s.trim().parse().unwrap_or(default as u64),
         _ => default as u64,
     }
+}
+
+/// `channels.web.enabled` 的显示生效值（BUG-20261206-085）：env overlay
+/// （`NEMESISBOT_CHANNELS_WEB_ENABLED`，io.rs 只覆盖 typed Config）优先，其次
+/// 文件值；两者皆无 = None（调用方沿用各自显示兜底）。裸读 raw 会让显示与
+/// gateway 实际监听态矛盾。
+fn web_enabled_effective(web: Option<&serde_json::Value>) -> Option<bool> {
+    nemesis_config::env_web_enabled()
+        .or_else(|| web.and_then(|w| w.get("enabled")).and_then(|v| v.as_bool()))
+}
+
+/// `channels.web.host` 的显示生效值（env `NEMESISBOT_CHANNELS_WEB_HOST` 非空
+/// 优先 > 文件值 > "0.0.0.0"）。
+fn web_host_effective(web: Option<&serde_json::Value>) -> String {
+    nemesis_config::env_web_host()
+        .or_else(|| {
+            web.and_then(|w| w.get("host"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "0.0.0.0".to_string())
+}
+
+/// `channels.web.port` 的显示值（字符串形态）：env
+/// `NEMESISBOT_CHANNELS_WEB_PORT` 可解析即按字面显示（越域值 gateway 起不
+/// 来，照实显示不回绕）；否则沿用 `read_port_flex`（数字/数字字符串容错，
+/// 其余缺省 8080）。
+fn web_port_effective(web: Option<&serde_json::Value>) -> String {
+    nemesis_config::env_web_port()
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| read_port_flex(web.and_then(|w| w.get("port")), 8080).to_string())
 }
 
 /// BUG-20261205-063：凭据键判定词表（子串匹配，大小写不敏感）。

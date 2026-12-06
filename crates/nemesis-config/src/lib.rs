@@ -705,6 +705,14 @@ pub const TEMPERATURE_MAX: f64 = 2.0;
 /// 非数/NaN/越域（<0 或 >2）→ 缺省 **0.7**（= 接活前硬编码行为，配置
 /// 零漂移）；合法域 0.0..=2.0 与 SettingsView 表单校验同界。
 pub fn resolve_temperature(cfg: Option<&serde_json::Value>) -> f64 {
+    // BUG-20261206-085：env overlay（io.rs 同键同解析）只进 typed Config，
+    // 本 resolver 的世代快照消费点读 raw——env 显式设置必须在此可见
+    // （值域校验与文件键同闸）。
+    if let Some(crate::io::OverlayValue::Temperature(t)) =
+        crate::io::env_pinned(crate::io::env_keys::AGENTS_TEMPERATURE)
+    {
+        return t;
+    }
     cfg.and_then(|v| {
         v.get("agents")?
             .get("defaults")?
@@ -1033,6 +1041,12 @@ pub fn resolve_security_enabled_raw(cfg: Option<&serde_json::Value>) -> bool {
     if resolve_security_level(cfg) == SecurityLevel::Off {
         return false;
     }
+    // BUG-20261206-085：env overlay（NEMESISBOT_SECURITY_ENABLED，io.rs 同键
+    // 同解析）只进 typed Config——resolver 消费点（组件门/agent 装配/显示）
+    // 读 raw 看不到 env 显式设置；off 恒关例外保持最外层（env 不顶掉 off）。
+    if let Some(b) = env_bool_overlay(crate::io::env_keys::SECURITY_ENABLED) {
+        return b;
+    }
     cfg.and_then(|v| v.get("security"))
         .and_then(|s| s.get("enabled"))
         .and_then(|b| b.as_bool())
@@ -1052,9 +1066,7 @@ pub fn resolve_security_enabled_raw(cfg: Option<&serde_json::Value>) -> bool {
 /// BUG-20261206-080：env overlay 通道只进 typed Config，raw resolver 消费
 /// 点此前读不到 env 显式设置——env 优先读收敛到本 resolver 单一真相源。
 pub fn resolve_restrict_to_workspace_raw(cfg: Option<&serde_json::Value>) -> bool {
-    if let Ok(v) = std::env::var("NEMESISBOT_AGENTS_DEFAULTS_RESTRICT_TO_WORKSPACE")
-        && let Some(b) = nemesis_utils::env_flag::parse_env_bool(&v)
-    {
+    if let Some(b) = env_bool_overlay(crate::io::env_keys::AGENTS_RESTRICT_TO_WORKSPACE) {
         return b;
     }
     cfg.and_then(|v| v.get("agents"))
@@ -1063,6 +1075,109 @@ pub fn resolve_restrict_to_workspace_raw(cfg: Option<&serde_json::Value>) -> boo
         .and_then(|b| b.as_bool())
         .unwrap_or_else(|| resolve_security_level(cfg) != SecurityLevel::Off)
 }
+
+/// 默认模型引用（`agents.defaults.llm`）的生效值：env overlay 最高
+/// （`NEMESISBOT_AGENTS_DEFAULTS_LLM` 非空字符串，与 io.rs overlay 同键
+/// 同语义）> raw config 显式键 > 空串（未设，调用方沿用各自兜底）。
+///
+/// ⚠ 消费面纪律：typed `AgentDefaults.llm` 已经 overlay；读 raw config
+/// JSON 的默认归属判定/显示面必须经本 resolver，不得裸读该键。
+pub fn resolve_default_llm_ref(cfg: Option<&serde_json::Value>) -> String {
+    env_default_llm_ref().unwrap_or_else(|| {
+        cfg.and_then(|v| v.get("agents"))
+            .and_then(|a| a.get("defaults"))
+            .and_then(|d| d.get("llm"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    })
+}
+
+/// env overlay 钉住的默认模型引用（`NEMESISBOT_AGENTS_DEFAULTS_LLM` 非空
+/// 字符串 = Some）。BUG-20261206-085：钉住时 env 引用无法由本程序改写
+/// ——会使其悬空的变更（删除/改名/换 ID）写盘前拒绝。
+pub fn env_default_llm_ref() -> Option<String> {
+    env_str_overlay(crate::io::env_keys::AGENTS_LLM)
+}
+
+/// `forge.enabled` 的生效值（raw 读面）：env overlay 最高
+/// （`NEMESISBOT_FORGE_ENABLED`，io.rs 同键同布尔解析）> raw config 显式
+/// 键 > false。消费面纪律同 [`resolve_default_llm_ref`]——CLI 的开关显示与
+/// 前置闸读 raw config JSON 必须经本 resolver（运行时 `Forge::is_enabled`
+/// 走 typed `load_config`，天然 env 可见）。
+pub fn resolve_forge_enabled_raw(cfg: Option<&serde_json::Value>) -> bool {
+    env_forge_enabled().unwrap_or_else(|| {
+        cfg.and_then(|v| v.get("forge"))
+            .and_then(|f| f.get("enabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    })
+}
+
+/// env overlay 钉住的 forge 总闸（`NEMESISBOT_FORGE_ENABLED`，io.rs 同键同
+/// 布尔解析；未设/不可识别 = None）。
+pub fn env_forge_enabled() -> Option<bool> {
+    env_bool_overlay(crate::io::env_keys::FORGE_ENABLED)
+}
+
+/// env overlay 钉住的 web 通道开关（`NEMESISBOT_CHANNELS_WEB_ENABLED`，
+/// io.rs 同键同布尔解析；未设/不可识别 = None，调用方沿用文件值）。
+pub fn env_web_enabled() -> Option<bool> {
+    env_bool_overlay(crate::io::env_keys::WEB_ENABLED)
+}
+
+/// env overlay 钉住的 web 通道主机（`NEMESISBOT_CHANNELS_WEB_HOST` 非空
+/// 字符串 = Some，io.rs 同键同语义）。
+pub fn env_web_host() -> Option<String> {
+    env_str_overlay(crate::io::env_keys::WEB_HOST)
+}
+
+/// env overlay 钉住的 web 通道端口（`NEMESISBOT_CHANNELS_WEB_PORT` 可解析
+/// i64 = Some，io.rs 同键同语义——越域值照样钉，gateway 装配侧
+/// `config_port_to_u16` loud 拒绝，raw 读面沿用同一值域闸）。
+pub fn env_web_port() -> Option<i64> {
+    env_i64_overlay(crate::io::env_keys::WEB_PORT)
+}
+
+/// env overlay 钉住的 `agents.defaults.max_tokens`（
+/// `NEMESISBOT_AGENTS_DEFAULTS_MAX_TOKENS` 可解析 i64 = Some，io.rs 同键
+/// 同语义；值域闸由消费方的回退链自持——≤0 = 该级缺席）。
+pub fn env_agents_max_tokens() -> Option<i64> {
+    env_i64_overlay(crate::io::env_keys::AGENTS_MAX_TOKENS)
+}
+
+/// env overlay 钉住的 `agents.defaults.max_tool_iterations`（
+/// `NEMESISBOT_AGENTS_DEFAULTS_MAX_TOOL_ITERATIONS` 可解析 i64 = Some，
+/// io.rs 同键同语义）。
+pub fn env_agents_max_tool_iterations() -> Option<i64> {
+    env_i64_overlay(crate::io::env_keys::AGENTS_MAX_TOOL_ITERATIONS)
+}
+
+/// env overlay 钉住值的取用形态（BUG-20261206-085：io.rs `apply_env_overrides`
+/// 只覆盖 typed Config，读 raw config JSON 的显示/决策面经这组访问器取 env
+/// 钉住值）。BUG-20261206-088：取值走 io.rs 槽位表（`env_pinned`）——与
+/// typed overlay 同键、同解析、同值域，两处不再各写一份解析。
+fn env_bool_overlay(key: &str) -> Option<bool> {
+    match crate::io::env_pinned(key)? {
+        crate::io::OverlayValue::Bool(b) => Some(b),
+        _ => None,
+    }
+}
+
+fn env_str_overlay(key: &str) -> Option<String> {
+    match crate::io::env_pinned(key)? {
+        crate::io::OverlayValue::Str(s) => Some(s),
+        _ => None,
+    }
+}
+
+fn env_i64_overlay(key: &str) -> Option<i64> {
+    match crate::io::env_pinned(key)? {
+        crate::io::OverlayValue::Int(n) => Some(n),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // #16 提示词安全常态化 / #14 装前扫描（W2 批三，2026-11-20 拍板）
 // ---------------------------------------------------------------------------
@@ -1385,3 +1500,8 @@ mod unattended_hardening_tests;
 // 结构体「缺键反序列化 == Default::default()」全量一致性回归网。
 #[cfg(test)]
 mod defaults_consistency_tests;
+
+// BUG-20261206-088：env overlay 槽位表（typed 保存不物化 env 钉住值 /
+// raw 读面访问器与 overlay 镜像一致）回归网。
+#[cfg(test)]
+mod env_overlay_tests;
