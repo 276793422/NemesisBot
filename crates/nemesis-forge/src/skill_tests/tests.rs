@@ -158,12 +158,18 @@ fn parse_rejects_block_indent_bomb() {
 }
 
 #[test]
-fn parse_depth_guard_counts_brackets_inside_quotes_not() {
-    // 引号内的 `[`/`{` 是字面量不计深度：含 >64 个引号内括号的合法
-    // 描述字段不触闸（正常解析路径继续走，最终因 tests 缺失返 None）。
+fn parse_depth_guard_counts_brackets_inside_quotes_conservative() {
+    // BUG-20261206-096 契约翻转（原钉死「引号内不计深」是同行幻影引号
+    // 绕过的漏计臂根源——词法无法区分真引号与 plain scalar 撇号，引号
+    // 猜测一旦介入「宁可多计不可漏计」必然失守）：括号无条件计入。
+    // 引号内 >64 层不配对括号触闸 = 保守方向误拒（可接受，真实 schema
+    // 深度 ≤ 10）；正常描述字段（单层配对括号）不误伤。
     let desc = "[".repeat(FRONTMATTER_MAX_NESTING_DEPTH + 10);
     let content = format!("---\nname: d\ndescription: \"{desc}\"\n---\nbody");
-    assert!(parse_skill_tests(&content).unwrap().is_none());
+    let err = parse_skill_tests(&content).unwrap_err();
+    assert!(err.contains("nesting depth"), "{err}");
+    let ok = "---\nname: d\ndescription: \"see [1] reference\"\n---\nbody".to_string();
+    assert!(parse_skill_tests(&ok).unwrap().is_none());
 }
 
 #[test]
