@@ -1851,6 +1851,82 @@ async fn test_loop_stub_condition_unprovable_leftover_stops_early() {
     assert_eq!(result.output["iterations"].as_u64().unwrap(), 1);
 }
 
+// ---------------------------------------------------------------------------
+// BUG-20261206-083：composite body 内 condition 子节点的可证性判定视野——
+// local_wf_ctx 以空 node_results 起步且 body 子节点从不记账，外层已完成
+// 节点不在 completed 集合：引用已完成节点输出中不存在的字段（能力表承诺
+// 运行期直接 Failed、绝不静默选边）在 body 内静默降级 Ok(false) 按不成立。
+// 修复 = composite 的 local_wf_ctx 完整继承父 wf_ctx（Clone 含 node_results）。
+// ---------------------------------------------------------------------------
+
+/// loop body 内 condition 子节点引用已完成节点的幻觉字段 → loop 诚实
+/// Failed（对齐顶层 condition 节点契约）；修复前静默 condition_result=false
+/// 跑满轮数 Completed。
+#[tokio::test]
+async fn test_loop_body_condition_child_inherits_parent_node_results() {
+    let registry = NodeExecutorRegistry::new_with_composite();
+    let exec = registry.get("loop").unwrap();
+    let wf_ctx = wf_ctx_with_completed_condition("a", true);
+    // 模拟顶层 build_executor_context 合并视图：整体键 + 展开键。
+    let mut context = HashMap::new();
+    context.insert(
+        "a".to_string(),
+        serde_json::json!({ "condition_result": true }),
+    );
+    context.insert("a.condition_result".to_string(), serde_json::json!(true));
+
+    let mut config = HashMap::new();
+    config.insert("max_iterations".to_string(), serde_json::json!(3));
+    config.insert(
+        "nodes".to_string(),
+        serde_json::json!([
+            { "id": "chk", "node_type": "condition",
+              "config": { "condition": "{{a.missing_field}} == \"y\"" } }
+        ]),
+    );
+    let node = make_node("n1", "loop", config);
+    let result = exec.execute(&node, &context, &wf_ctx).await.unwrap();
+    assert_eq!(
+        result.state,
+        ExecutionState::Failed,
+        "body 内 condition 子节点引用已完成节点的幻觉字段必须诚实失败：{result:?}"
+    );
+    let err = result.error.unwrap_or_default();
+    assert!(err.contains("a.missing_field"), "{err}");
+}
+
+/// parallel body 内同形态 → Failed（per-branch local_wf_ctx 同缺陷面）。
+#[tokio::test]
+async fn test_parallel_body_condition_child_inherits_parent_node_results() {
+    let registry = NodeExecutorRegistry::new_with_composite();
+    let exec = registry.get("parallel").unwrap();
+    let wf_ctx = wf_ctx_with_completed_condition("a", true);
+    let mut context = HashMap::new();
+    context.insert(
+        "a".to_string(),
+        serde_json::json!({ "condition_result": true }),
+    );
+    context.insert("a.condition_result".to_string(), serde_json::json!(true));
+
+    let mut config = HashMap::new();
+    config.insert(
+        "nodes".to_string(),
+        serde_json::json!([
+            { "id": "chk", "node_type": "condition",
+              "config": { "condition": "{{a.missing_field}} == \"y\"" } }
+        ]),
+    );
+    let node = make_node("n1", "parallel", config);
+    let result = exec.execute(&node, &context, &wf_ctx).await.unwrap();
+    assert_eq!(
+        result.state,
+        ExecutionState::Failed,
+        "parallel 分支内 condition 子节点引用已完成节点的幻觉字段必须诚实失败：{result:?}"
+    );
+    let err = result.error.unwrap_or_default();
+    assert!(err.contains("a.missing_field"), "{err}");
+}
+
 #[tokio::test]
 async fn test_sub_workflow_node_with_engine() {
     let engine = WorkflowEngine::new_arc();
@@ -2126,7 +2202,9 @@ async fn test_inline_node_execution_for_unknown_type() {
         timeout: None,
         is_terminal: false,
     };
-    let result = execute_inline_node(&node, &HashMap::new()).await.unwrap();
+    let result = execute_inline_node(&node, &HashMap::new(), &empty_wf_ctx())
+        .await
+        .unwrap();
     assert_eq!(result.state, ExecutionState::Failed);
     assert!(
         result
@@ -2148,7 +2226,9 @@ async fn test_inline_node_execution_transform() {
         timeout: None,
         is_terminal: false,
     };
-    let result = execute_inline_node(&node, &HashMap::new()).await.unwrap();
+    let result = execute_inline_node(&node, &HashMap::new(), &empty_wf_ctx())
+        .await
+        .unwrap();
     assert_eq!(result.state, ExecutionState::Completed);
 }
 
@@ -2165,7 +2245,9 @@ async fn test_inline_node_execution_condition() {
         timeout: None,
         is_terminal: false,
     };
-    let result = execute_inline_node(&node, &HashMap::new()).await.unwrap();
+    let result = execute_inline_node(&node, &HashMap::new(), &empty_wf_ctx())
+        .await
+        .unwrap();
     assert_eq!(result.state, ExecutionState::Completed);
 }
 
@@ -5694,7 +5776,7 @@ async fn w4a_execute_inline_node_dispatches_basic_types() {
         timeout: None,
         is_terminal: false,
     };
-    let r = execute_inline_node(&http_def, &HashMap::new())
+    let r = execute_inline_node(&http_def, &HashMap::new(), &empty_wf_ctx())
         .await
         .unwrap();
     assert_eq!(r.state, ExecutionState::Completed);
@@ -5710,7 +5792,7 @@ async fn w4a_execute_inline_node_dispatches_basic_types() {
         timeout: None,
         is_terminal: false,
     };
-    let r = execute_inline_node(&script_def, &HashMap::new())
+    let r = execute_inline_node(&script_def, &HashMap::new(), &empty_wf_ctx())
         .await
         .unwrap();
     assert_eq!(r.state, ExecutionState::Completed);
@@ -5726,7 +5808,7 @@ async fn w4a_execute_inline_node_dispatches_basic_types() {
         timeout: None,
         is_terminal: false,
     };
-    let r = execute_inline_node(&review_def, &HashMap::new())
+    let r = execute_inline_node(&review_def, &HashMap::new(), &empty_wf_ctx())
         .await
         .unwrap();
     assert_eq!(r.state, ExecutionState::Waiting);

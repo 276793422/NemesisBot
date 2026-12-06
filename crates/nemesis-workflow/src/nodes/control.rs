@@ -118,13 +118,17 @@ impl NodeExecutor for ParallelNodeExecutor {
         // 旧实现 `WorkflowContext::new` 落全空默认值，parallel 块里的 tool
         // 子节点经 SecureExecutor 透传的 RequestContext 三键全空（审批卡
         // 无法回源触发会话 / 会话级豁免不命中 / 归因清空），fresh run 即
-        // 中招。identity 在 spawn 前克隆，子任务内 new_with_identity 重建。
-        let identity = wf_ctx.identity().clone();
+        // 中招。
+        // BUG-20261206-083：还必须继承父 node_results——`new_with_identity`
+        // 以空 node_results 起步，分支内 condition 子节点的可证性判定
+        // （completed 集合）恒空：引用已完成节点输出中不存在的字段（顶层
+        // 承诺 Err 诚实失败）在分支内静默降级 Ok(false)。整克隆继承
+        // （每分支独立快照，分支内写入互不污染）。
         for (idx, child_def) in children.into_iter().enumerate() {
             let registry = Arc::clone(&self.registry);
             let ctx = context.clone();
             let branch_key = format!("branch_{}", idx);
-            let identity = identity.clone();
+            let branch_wf_ctx = wf_ctx.clone();
 
             children_set.spawn(async move {
                 let executor = match registry.get(&child_def.node_type) {
@@ -142,9 +146,7 @@ impl NodeExecutor for ParallelNodeExecutor {
 
                 // Create a local context for the child node since we cannot
                 // borrow the parent's wf_ctx across spawn boundaries.
-                let local_wf_ctx =
-                    WorkflowContext::new_with_identity(identity.clone(), ctx.clone());
-                let result = executor.execute(&child_def, &ctx, &local_wf_ctx).await;
+                let result = executor.execute(&child_def, &ctx, &branch_wf_ctx).await;
                 (branch_key, result)
             });
         }

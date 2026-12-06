@@ -361,7 +361,7 @@ impl NodeExecutor for ParallelNodeStub {
         &self,
         node: &NodeDef,
         context: &HashMap<String, serde_json::Value>,
-        _wf_ctx: &WorkflowContext,
+        wf_ctx: &WorkflowContext,
     ) -> Result<NodeResult, String> {
         let now = Local::now();
         let children = get_config_node_list(&node.config, "nodes");
@@ -391,10 +391,12 @@ impl NodeExecutor for ParallelNodeStub {
             } else {
                 child_def.id.clone()
             };
+            // BUG-20261206-083：per-branch 整克隆继承父 wf_ctx。
+            let stub_wf_ctx = wf_ctx.clone();
 
             children_set.spawn(async move {
                 // Execute child node based on its type
-                let result = execute_inline_node(&child_def, &ctx).await;
+                let result = execute_inline_node(&child_def, &ctx, &stub_wf_ctx).await;
                 (branch_key, result)
             });
         }
@@ -536,7 +538,7 @@ impl NodeExecutor for LoopNodeStub {
             // Execute child nodes sequentially within the loop body
             let mut iteration_failed = false;
             for child_def in &children {
-                match execute_inline_node(child_def, &local_ctx).await {
+                match execute_inline_node(child_def, &local_ctx, wf_ctx).await {
                     Ok(result) => {
                         if result.state == ExecutionState::Failed {
                             loop_error = result.error.clone().or_else(|| {
@@ -691,9 +693,13 @@ impl NodeExecutor for SubWorkflowNodeStub {
 async fn execute_inline_node(
     node_def: &NodeDef,
     context: &HashMap<String, serde_json::Value>,
+    wf_ctx: &WorkflowContext,
 ) -> Result<NodeResult, String> {
-    // Create a local workflow context for inline execution
-    let local_wf_ctx = WorkflowContext::new(context.clone());
+    // Create a local workflow context for inline execution.
+    // BUG-20261206-083：整克隆继承父 wf_ctx（identity + node_results）——
+    // 旧 `WorkflowContext::new` 全空起步，body 内 condition 子节点的可证性
+    // 判定 completed 集合恒空，幻觉字段静默降级 Ok(false)。
+    let local_wf_ctx = wf_ctx.clone();
     match node_def.node_type.as_str() {
         "delay" => {
             DelayNodeExecutor
