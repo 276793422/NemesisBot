@@ -2483,7 +2483,8 @@ impl FlowEngine {
     /// 非 cluster 形态诚实不可派发）。`declared` = fixloop 步显式声明的
     /// 执行面（模板 args `target`）：`self` = 本节点 / 节点名 = 指定节点
     /// ——一等声明、钉住即走、不在线诚实停车，不走匹配器与兜底阶梯
-    /// （无回退语义；缺省 None 才落既有匹配阶梯）。
+    /// （无回退语义）；缺省 None 才落档位分臂（本地档 = self 本地执行，
+    /// 集群档 = 匹配阶梯，BUG-20261206-082）。
     #[cfg(feature = "cluster")]
     fn dispatch_issue(&self, issue: &nemesis_board::Issue, declared: Option<&str>) -> bool {
         let explicit = declared.map(materialize_exec_target);
