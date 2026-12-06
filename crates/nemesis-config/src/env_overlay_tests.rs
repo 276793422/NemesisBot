@@ -503,3 +503,107 @@ fn unparseable_and_empty_values_do_not_pin() {
     assert!(io::env_pinned(io::env_keys::AGENTS_TEMPERATURE).is_none());
     clear_env(io::env_keys::AGENTS_TEMPERATURE);
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261207-011：键缺席联动键防物化——typed 整档落盘不得把 serde default
+// 物化成显式键（否则 off 档围栏联动 / strict 档执行体分离联动被永久顶掉）。
+// ---------------------------------------------------------------------------
+
+/// 基线缺席（无 agents.defaults / executor 段）+ 保存无关键：联动键必须
+/// 保持缺席形态，resolver 联动仍活。
+#[test]
+fn typed_save_preserves_absence_of_tier_linked_keys() {
+    let _g = GLOBAL_STATE_LOCK.lock().unwrap();
+    let _clean = Clean::take();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(&path, r#"{"security": {"level": "off"}}"#).unwrap();
+
+    let store = ConfigStore::load(&path).unwrap();
+    store
+        .update(|c| {
+            c.user_profile
+                .get_or_insert_with(crate::UserProfileConfig::default)
+                .enabled = true;
+        })
+        .unwrap();
+
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        raw.pointer("/agents/defaults/restrict_to_workspace"),
+        None,
+        "restrict_to_workspace 不得被 serde default true 物化（off 档联动依赖缺席）"
+    );
+    assert_eq!(
+        raw.pointer("/executor/enabled"),
+        None,
+        "executor.enabled 不得被 serde default false 物化（档位查表依赖缺席）"
+    );
+    assert!(!crate::resolve_restrict_to_workspace_raw(Some(&raw)));
+    assert!(!crate::resolve_executor_enabled(Some(&raw)));
+    assert_eq!(
+        raw.pointer("/user_profile/enabled"),
+        Some(&serde_json::Value::Bool(true)),
+        "无关键（本次保存的真实意图）必须落盘"
+    );
+
+    // strict 档：缺席 → 查表开（缺席形态在 strict 下同样保持 + 联动活）。
+    std::fs::write(&path, r#"{"security": {"level": "strict"}}"#).unwrap();
+    let store = ConfigStore::load(&path).unwrap();
+    store.update(|_| {}).unwrap();
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(raw.pointer("/executor/enabled"), None);
+    assert!(
+        crate::resolve_executor_enabled(Some(&raw)),
+        "strict 档 executor.enabled 缺席 → 查表开（物化 false 会静默关闭执行体分离）"
+    );
+}
+
+/// 对偶面：显式意志照落盘——缺席基线上显式设非 default 值落显式键；
+/// 基线已有键（任何值，含 ==default）不剥。
+#[test]
+fn typed_save_explicit_linked_key_values_land() {
+    let _g = GLOBAL_STATE_LOCK.lock().unwrap();
+    let _clean = Clean::take();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(&path, r#"{"security": {"level": "off"}}"#).unwrap();
+
+    let store = ConfigStore::load(&path).unwrap();
+    store
+        .update(|c| {
+            c.agents.defaults.restrict_to_workspace = false; // 缺席基线 + 显式 false
+            c.executor.get_or_insert_with(Default::default).enabled = true; // 缺席基线 + 显式 true（≠default false）
+        })
+        .unwrap();
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        raw.pointer("/agents/defaults/restrict_to_workspace"),
+        Some(&serde_json::Value::Bool(false)),
+        "显式 false（≠default true）照落盘"
+    );
+    assert_eq!(
+        raw.pointer("/executor/enabled"),
+        Some(&serde_json::Value::Bool(true)),
+        "显式 true（≠default false）照落盘"
+    );
+
+    // 基线已有键（==default true）→ 永不剥（显式 true 保持显式形态）。
+    std::fs::write(
+        &path,
+        r#"{"agents": {"defaults": {"restrict_to_workspace": true}}}"#,
+    )
+    .unwrap();
+    let store = ConfigStore::load(&path).unwrap();
+    store.update(|_| {}).unwrap();
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        raw.pointer("/agents/defaults/restrict_to_workspace"),
+        Some(&serde_json::Value::Bool(true)),
+        "基线已有键不剥（显式 true 保持）"
+    );
+}

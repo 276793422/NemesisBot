@@ -234,7 +234,14 @@ pub fn save_config(config_path: &Path, config: &mut Config) -> Result<()> {
     adjust_paths_for_local_mode_save(config_path, config);
     adjust_paths_for_local_mode_save(config_path, &mut out);
 
-    let content = serde_json::to_string_pretty(&out).map_err(|e| {
+    let mut value = serde_json::to_value(&out).map_err(|e| {
+        error!("[Config] Failed to serialize config: {}", e);
+        e
+    })?;
+    // BUG-20261207-011：键缺席联动键防物化（restrict_to_workspace /
+    // executor.enabled 的档位联动依赖 raw JSON 键缺席形态）。
+    preserve_absence_load_bearing_keys(config_path, &mut value);
+    let content = serde_json::to_string_pretty(&value).map_err(|e| {
         error!("[Config] Failed to serialize config: {}", e);
         e
     })?;
@@ -249,6 +256,56 @@ pub fn save_config(config_path: &Path, config: &mut Config) -> Result<()> {
         })?;
     info!("[Config] Config saved successfully");
     Ok(())
+}
+
+/// BUG-20261207-011：「键缺席可观测」联动键——生效语义依赖 raw JSON 的键
+/// 缺席形态（typed bool 无法区分缺席与显式 default；细节见 BUG 归档）。
+/// typed 整档落盘把 serde default 物化成显式键会永久顶掉联动，落盘前按
+/// 「基线缺席 ∧ 落盘值==default → 剥键」防物化；基线已有键（任何值）或
+/// 落盘值 ≠ default（显式意志）照落盘。文件不存在 = 全键缺席（首次落盘
+/// 保持缺席）；读/解析失败或父段非对象 = 保守不剥。走 Value 形态序列化后
+/// 键序为字母序（preserve_order 未启用）——raw RMW 路径（update_raw_config）
+/// 本就产出字母序，键序无消费方，一次性重排可接受。
+const ABSENCE_LOAD_BEARING_KEYS: &[(&str, &str, bool)] = &[
+    // resolve_restrict_to_workspace_raw：缺席 → `level != Off`（off 档放开）。
+    ("/agents/defaults", "restrict_to_workspace", true),
+    // resolve_executor_enabled：缺席 → 按档位查表（strict 开；出厂模板刻意摘键）。
+    ("/executor", "enabled", false),
+];
+
+fn preserve_absence_load_bearing_keys(config_path: &Path, value: &mut serde_json::Value) {
+    // 外层 Some = 文件存在；内层 Some = 读+解析成功。
+    let baseline: Option<Option<serde_json::Value>> = if config_path.exists() {
+        Some(
+            nemesis_utils::fsutil::read_config_string(config_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()),
+        )
+    } else {
+        None
+    };
+    for &(parent_ptr, key, default) in ABSENCE_LOAD_BEARING_KEYS {
+        let baseline_lacks = match &baseline {
+            None => true,        // 文件不存在 → 全键缺席
+            Some(None) => false, // 存在但读/解析失败 → 保守不剥
+            Some(Some(raw)) => match raw.pointer(parent_ptr) {
+                None => true, // 父段缺席 → 键缺席
+                Some(seg) => seg
+                    .as_object()
+                    .map(|o| !o.contains_key(key))
+                    .unwrap_or(false),
+            },
+        };
+        if baseline_lacks
+            && value.pointer(&format!("{parent_ptr}/{key}"))
+                == Some(&serde_json::Value::Bool(default))
+            && let Some(obj) = value
+                .pointer_mut(parent_ptr)
+                .and_then(|v| v.as_object_mut())
+        {
+            obj.remove(key);
+        }
+    }
 }
 
 /// Check if we're in local mode (config is in current directory's.nemesisbot).
