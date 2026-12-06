@@ -1750,6 +1750,7 @@ impl GatewayCtx {
                             Some(nemesis_web::plugins_ui::UiPluginSummary {
                                 plugin: e.name.clone(),
                                 title: ui.manifest.title.clone(),
+                                nav_label: ui.manifest.nav_label.clone(),
                                 version: ui.manifest.version.clone(),
                                 sections: ui
                                     .manifest
@@ -1760,6 +1761,7 @@ impl GatewayCtx {
                                         label: s.label.clone(),
                                         icon: s.icon.clone(),
                                         group: s.group.clone(),
+                                        badge: s.badge.clone(),
                                         entry: s.entry,
                                     })
                                     .collect(),

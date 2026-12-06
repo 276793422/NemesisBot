@@ -117,4 +117,20 @@ pub struct HostServices {
     /// -3=目录创建失败，-4=workspace 基准未就绪）。
     pub get_plugin_owned_config_dir:
         Option<extern "C" fn(plugin_name: *const c_char, buf: *mut c_char, buf_len: usize) -> i32>,
+
+    // ---- 凭据取回（v4 尾插）----
+    /// 从宿主凭据 vault 取回秘密原文（v4 尾插）。宿主把 vault 按
+    /// `plugin/<注册名>/` 命名空间强制——alias 必须带本插件前缀
+    /// （如 `plugin/plugin_gouchen/platform_token`），越界别名宿主侧诚实拒。
+    /// out_value：成功时宿主填秘密字符串指针（调用方所有——经 free_string
+    /// 释放）；失败且细节可得时也填（同样归调用方）。
+    /// 返回：0=成功；-1=参数无效（含命名空间越界）；-3=别名不存在；
+    /// -4=vault 不可用（未接线/锁定/IO）。
+    pub secret_get: Option<
+        extern "C" fn(
+            plugin_name: *const c_char,
+            alias: *const c_char,
+            out_value: *mut *mut c_char,
+        ) -> i32,
+    >,
 }

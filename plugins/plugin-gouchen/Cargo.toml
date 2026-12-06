@@ -26,3 +26,10 @@ serde_json = "1"
 base64 = "0.22"
 # 状态槽锁（started_at / init_config；与宿主 parking_lot 同源选型）。
 parking_lot = "0.12"
+# 内容指纹 MD5（议题幂等键 / 结论缓存键成分）。
+md5 = "0.7"
+# 检测规则形态正则（三层规则匹配；纯 Rust 无链路依赖）。
+regex = "1"
+# HTTP 客户端（批次 B 落依赖；批次 C 入口探活/入口管理首消费——rustls
+# 纯 Rust TLS 链路，无 OpenSSL）。
+ureq = { version = "3", default-features = false, features = ["rustls"] }

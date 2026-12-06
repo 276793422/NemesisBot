@@ -607,3 +607,145 @@ fn llm_complete_unwired_takes_precedence_over_estop_gate() {
     );
     set_llm_estop_gate(None);
 }
+
+// ==================== v4：secret_get（凭据命名空间取回） ====================
+// （勾陈得分物提交通道轮 2026-12-06 尾插；调用器是全局 RwLock 可置可清，
+// 与 v3 共用 INVOKER_LOCK 串行防并行互踩。）
+
+#[test]
+fn v4_slot_present_in_built_vtable() {
+    let _v = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hs = build_host_services(&std::env::temp_dir());
+    assert!(
+        hs.secret_get.is_some(),
+        "v4 secret_get 槽必须恒填（未接线 = 调用时诚实报 -4）"
+    );
+}
+
+#[test]
+fn secret_get_param_and_namespace_gates_return_minus_1() {
+    let _v = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _i = INVOKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_secret_get_invoker(None); // 闸测试不依赖接线态
+    let hs = build_host_services(&std::env::temp_dir());
+    let f = hs.secret_get.unwrap();
+    let name = CString::new("p").unwrap();
+    let alias = CString::new("plugin/p/k").unwrap();
+    let mut out: *mut c_char = std::ptr::null_mut();
+    // null 三参各自 -1。
+    assert_eq!(f(std::ptr::null(), alias.as_ptr(), &mut out), -1);
+    assert_eq!(f(name.as_ptr(), std::ptr::null(), &mut out), -1);
+    assert_eq!(f(name.as_ptr(), alias.as_ptr(), std::ptr::null_mut()), -1);
+    assert!(out.is_null(), "参数无效路径不得写 out");
+    // 名段非法（消毒与 owned-config-dir 同源）。
+    for bad in ["a/b", "con", "", "含中文"] {
+        let bad_name = CString::new(bad).unwrap();
+        assert_eq!(
+            f(bad_name.as_ptr(), alias.as_ptr(), &mut out),
+            -1,
+            "非法名段 {bad:?} 必须 -1"
+        );
+    }
+    // 命名空间越界（宿主权威单点）。
+    let cases = [
+        ("p", "plugin/other/k", "跨插件别名"),
+        ("p", "k", "裸别名（无前缀）"),
+        ("p", "plugin/p/", "纯前缀（名后为空）"),
+        ("p", "plugin/p", "只有插件段（无别名段）"),
+    ];
+    for (n, a, why) in cases {
+        let n = CString::new(n).unwrap();
+        let a = CString::new(a).unwrap();
+        assert_eq!(
+            f(n.as_ptr(), a.as_ptr(), &mut out),
+            -1,
+            "{why} 必须 -1 拒绝"
+        );
+    }
+    assert!(out.is_null(), "拒绝路径不写 out");
+}
+
+#[test]
+fn secret_get_unwired_returns_minus_4() {
+    let _v = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _i = INVOKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_secret_get_invoker(None);
+    let hs = build_host_services(&std::env::temp_dir());
+    let f = hs.secret_get.unwrap();
+    let name = CString::new("fixture").unwrap();
+    let alias = CString::new("plugin/fixture/token").unwrap();
+    let mut out: *mut c_char = std::ptr::null_mut();
+    assert_eq!(f(name.as_ptr(), alias.as_ptr(), &mut out), -4, "未接线 -4");
+    assert!(out.is_null(), "未接线无细节，不写 out");
+}
+
+#[test]
+fn secret_get_wired_success_and_failure_envelopes() {
+    let _v = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _i = INVOKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hs = build_host_services(&std::env::temp_dir());
+    let f = hs.secret_get.unwrap();
+    let name = CString::new("fixture").unwrap();
+    let alias = CString::new("plugin/fixture/token").unwrap();
+
+    // 成功臂：0 + 原文 + free_string 归还；plugin_name 透传（记账主体）。
+    set_secret_get_invoker(Some(std::sync::Arc::new(
+        |plugin: &str, a: &str| -> Result<String, SecretLookupFail> {
+            assert_eq!(plugin, "fixture", "plugin_name 必须透传给调用器");
+            assert_eq!(a, "plugin/fixture/token", "alias 全文透传");
+            Ok("sekrit-value".to_string())
+        },
+    )));
+    let mut out: *mut c_char = std::ptr::null_mut();
+    assert_eq!(f(name.as_ptr(), alias.as_ptr(), &mut out), 0);
+    assert!(!out.is_null());
+    let got = unsafe { std::ffi::CStr::from_ptr(out) }
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(got, "sekrit-value", "成功臂回原文不回信封");
+    (hs.free_string.unwrap())(out);
+    out = std::ptr::null_mut();
+
+    // -3 臂：别名不存在 + error 信封（归插件，free_string 归还）。
+    set_secret_get_invoker(Some(std::sync::Arc::new(
+        |_p: &str, _a: &str| -> Result<String, SecretLookupFail> {
+            Err(SecretLookupFail::AliasMissing)
+        },
+    )));
+    assert_eq!(f(name.as_ptr(), alias.as_ptr(), &mut out), -3);
+    assert!(!out.is_null(), "-3 信封必须可得");
+    let ev: serde_json::Value =
+        serde_json::from_str(&unsafe { std::ffi::CStr::from_ptr(out) }.to_string_lossy())
+            .expect("失败信封必须是合法 JSON");
+    assert!(
+        ev["error"]
+            .as_str()
+            .map(|s| s.contains("别名不存在"))
+            .unwrap_or(false),
+        "-3 信封必须点名别名不存在"
+    );
+    (hs.free_string.unwrap())(out);
+    out = std::ptr::null_mut();
+
+    // -4 臂：vault 不可用 + 细节信封。
+    set_secret_get_invoker(Some(std::sync::Arc::new(
+        |_p: &str, _a: &str| -> Result<String, SecretLookupFail> {
+            Err(SecretLookupFail::Unavailable("vault locked".to_string()))
+        },
+    )));
+    assert_eq!(f(name.as_ptr(), alias.as_ptr(), &mut out), -4);
+    assert!(!out.is_null(), "-4 信封必须可得");
+    let ev4: serde_json::Value =
+        serde_json::from_str(&unsafe { std::ffi::CStr::from_ptr(out) }.to_string_lossy())
+            .expect("失败信封必须是合法 JSON");
+    assert!(
+        ev4["error"]
+            .as_str()
+            .map(|s| s.contains("vault locked"))
+            .unwrap_or(false),
+        "-4 信封必须携带根因"
+    );
+    (hs.free_string.unwrap())(out);
+
+    set_secret_get_invoker(None); // 恢复未接线态，不污染其他测试
+}

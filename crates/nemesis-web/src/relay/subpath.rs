@@ -10,7 +10,13 @@
 //! 2. **base 注入**：对 HTML 响应注入 `<base href>`——直连注入
 //!    `<base href="/">`、剥前缀请求注入 `<base href="/d/<node_id>/">`。
 //!    配合前端构建相对化（vite `base: './'`），页面里的相对资源引用
-//!    按 base 解析，两种访问形态都落到正确路径；
+//!    按 base 解析，两种访问形态都落到正确路径。**例外**：插件 UI 资源
+//!    文档（`/plugins/{plugin}/ui/{*path}`）不注入——插件页面按文档目录
+//!    相对引用子资源（`framework.css` 这类裸名），document URL 自带全
+//!    路径，浏览器按目录解析在直连/桥两形态都天然正确；注入 base 反而
+//!    把相对引用拽到站点根（`/framework.css` 404 断链，页面 CSS/JS 全灭）。
+//!    壳作者要 base 可在页面自带 `<base>` 标签（注入对已有 base 的 HTML
+//!    本就不动）。
 //! 3. **他人前缀不动**：`/d/<其他 node_id>/...` 是本机内置中继的转发
 //!    请求（多设备汇聚：别的设备桥到本机）——不剥不注入，原样交给
 //!    relay 转发路由。远程设备的 HTML 由**远程设备自己**注入 base。
@@ -70,6 +76,16 @@ impl Service<Request<Body>> for BridgeSubpathService {
     fn call(&mut self, mut req: Request<Body>) -> Self::Future {
         // URI 改写必须在**同步段**完成（内层 Router 匹配前）。
         let inject_base = strip_self_prefix(&self.node_id, req.uri_mut());
+        // 插件 UI 资源文档不注入 base（剥前缀后的统一判定——直连与桥两
+        // 形态走到这里路径都是 `/plugins/{plugin}/ui/...`）。插件页面按
+        // 文档目录相对引用子资源，document URL 自带全路径，浏览器按目录
+        // 解析两形态都正确；注入 base 反而把相对引用拽到站点根
+        // （`/framework.css` 404——页面 CSS/JS 全灭，实机首载抓到）。
+        let inject_base = if plugin_ui_document_path(req.uri().path()) {
+            None
+        } else {
+            inject_base
+        };
         let mut inner = self.inner.clone();
         Box::pin(async move {
             let res = inner.call(req).await?;
@@ -79,6 +95,18 @@ impl Service<Request<Body>> for BridgeSubpathService {
             })
         })
     }
+}
+
+/// 请求路径是否为插件 UI 资源文档（`/plugins/{plugin}/ui/{*path}` 路由
+/// 形态）。命中 = 外壳跳过强制 base 注入（插件页面的相对子资源引用按
+/// 文档目录解析——见模块头 §2 例外说明）。宽容匹配无害：非路由路径本就
+/// 落 404，跳过注入只影响 HTML 响应形态。
+pub(crate) fn plugin_ui_document_path(path: &str) -> bool {
+    let mut segs = path.split('/').filter(|s| !s.is_empty());
+    matches!(
+        (segs.next(), segs.next(), segs.next()),
+        (Some("plugins"), Some(_), Some("ui"))
+    )
 }
 
 /// 自身桥前缀剥离（URI 原位改写）+ 注入基准判定。

@@ -398,6 +398,31 @@ fn ui_manifest_rejects_bad_version_and_title() {
 }
 
 #[test]
+fn ui_manifest_badge_parse_cap_and_default() {
+    // 拆参先落绑定——短行跨 edition 2021/2024 的 rustfmt 排版一致
+    // （四拷贝字节等价纪律要求两个工作区 fmt 都不动它）。
+    let with_badge = section_json("a", r#","badge":"三""#);
+    let m = parse_ui_manifest(&manifest_json(&with_badge)).expect("合法 badge 必须通过");
+    assert_eq!(m.sections[0].badge, "三");
+    let plain = section_json("plain", "");
+    let m = parse_ui_manifest(&manifest_json(&plain)).expect("badge 缺席 = 空");
+    assert_eq!(m.sections[0].badge, "");
+
+    // 帽 16：16 字符放行、17 字符拒。
+    let tmpl = |n: usize| {
+        format!(
+            r#"{{"version":"1","title":"t","sections":[{{"id":"a","label":"b","badge":"{}"}}]}}"#,
+            "批".repeat(n)
+        )
+    };
+    let ok = tmpl(16);
+    assert!(parse_ui_manifest(&ok).is_ok(), "16 字符 badge 放行");
+    let raw = tmpl(17);
+    let err = parse_ui_manifest(&raw).unwrap_err();
+    assert!(err.contains("badge"), "报错点名 badge: {err}");
+}
+
+#[test]
 fn ui_manifest_tool_scope_defaults_read_and_typed_values() {
     // 缺省 read（P0.7：ui_tool_scope 可选，缺省 = 最保守档）。
     let m = parse_ui_manifest(&manifest_json(&section_json("a", ""))).unwrap();

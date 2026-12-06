@@ -52,6 +52,10 @@ pub struct UiPluginSummary {
     pub plugin: String,
     /// 工作台标题（manifest.title）。
     pub title: String,
+    /// 侧栏短名（manifest.nav_label，可选）——标签列空间有限，长标题
+    /// 插件自报短导航名；缺席 = None 不回传（前端回落 title）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nav_label: Option<String>,
     /// 版本串（manifest.version，资源 URL 缓存参数 `?v=`）。
     pub version: String,
     /// 分区结构（shell 竖导航数据源）。
@@ -65,6 +69,8 @@ pub struct UiSectionSummary {
     pub label: String,
     pub icon: String,
     pub group: String,
+    /// 导航角标短标记（空 = 无徽标；灰置分区批次注记）。
+    pub badge: String,
     pub entry: bool,
 }
 

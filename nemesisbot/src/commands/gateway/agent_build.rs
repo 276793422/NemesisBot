@@ -428,14 +428,20 @@ pub(crate) async fn init_agent(
             shared_resources.estop.clone(),
             shared_resources.data_store.clone(),
         );
+        // v4 secret_get 宿主面（vault 背书）同点接线——同为进程级全局槽，
+        // 同吃 LLM_SLOT_TEST_LOCK（后装覆盖先装的互踩面同形）。
+        crate::vault_runtime::install_native_plugin_secret_get(&home);
     }
     #[cfg(not(test))]
-    crate::native_llm_bridge::install(
-        &home,
-        &common::workspace_path(&home),
-        shared_resources.estop.clone(),
-        shared_resources.data_store.clone(),
-    );
+    {
+        crate::native_llm_bridge::install(
+            &home,
+            &common::workspace_path(&home),
+            shared_resources.estop.clone(),
+            shared_resources.data_store.clone(),
+        );
+        crate::vault_runtime::install_native_plugin_secret_get(&home);
+    }
     for plugin in crate::native_plugin_loader::list_loaded() {
         #[cfg(feature = "security")]
         if let Some(sec) = security_plugin.as_ref() {
@@ -459,6 +465,10 @@ pub(crate) async fn init_agent(
             &shared_resources.estop,
         );
     }
+
+    // 原生插件事件文件桥（通用面）：任何已装载插件数据目录写 events.jsonl
+    // 即被桥接（2s 轮询 tail → 独立 EventHub + tracing WARN/INFO）。
+    crate::native_plugin_event_bridge::spawn(common::workspace_path(&home));
 
     // （凭据 vault）：凭据索要卡 broker——**先于
     // build_agent_loop** 装全局槽（工厂构造 loop 时读 current() 挂入；

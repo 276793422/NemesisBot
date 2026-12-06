@@ -261,12 +261,14 @@ async fn ticket_requires_known_plugin_and_returns_ttl() {
             vec![UiPluginSummary {
                 plugin: "plugin-a".to_string(),
                 title: "工作台".to_string(),
+                nav_label: None,
                 version: "1.0.0".to_string(),
                 sections: vec![UiSectionSummary {
                     id: "overview".to_string(),
                     label: "总览".to_string(),
                     icon: String::new(),
                     group: String::new(),
+                    badge: String::new(),
                     entry: true,
                 }],
             }]
@@ -287,13 +289,14 @@ async fn ticket_requires_known_plugin_and_returns_ttl() {
     assert_eq!(out["ttl_secs"], 60);
     let ticket = out["ticket"].as_str().unwrap().to_string();
     assert_eq!(redeem_ticket(&ticket, "plugin-a"), RedeemOutcome::Valid);
-    // list 透传 provider 投影
+    // list 透传 provider 投影（含分区 badge 角标——D4 契约尾插）
     let listed = handler()
         .handle_cmd("list", None, &ctx)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(listed["plugins"][0]["plugin"], "plugin-a");
+    assert_eq!(listed["plugins"][0]["sections"][0]["badge"], "");
     reset_ui_providers_for_test();
 }
 
@@ -319,12 +322,14 @@ fn inject_providers_with_resource(resource: ResourceProvider) {
             vec![UiPluginSummary {
                 plugin: "plugin-a".to_string(),
                 title: "工作台".to_string(),
+                nav_label: None,
                 version: "1.0.0".to_string(),
                 sections: vec![UiSectionSummary {
                     id: "overview".to_string(),
                     label: "总览".to_string(),
                     icon: String::new(),
                     group: String::new(),
+                    badge: String::new(),
                     entry: true,
                 }],
             }]

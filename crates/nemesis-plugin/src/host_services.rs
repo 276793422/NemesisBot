@@ -112,6 +112,25 @@ pub struct HostServices {
     /// -3=目录创建失败，-4=workspace 基准未就绪）。
     pub get_plugin_owned_config_dir:
         Option<extern "C" fn(plugin_name: *const c_char, buf: *mut c_char, buf_len: usize) -> i32>,
+
+    // ---- 凭据取回（v4 尾插）----
+    /// 从宿主凭据 vault 取回秘密原文（v4 尾插）。宿主把 vault 按
+    /// `plugin/<注册名>/` 命名空间强制——alias 必须带本插件前缀
+    /// （如 `plugin/plugin_gouchen/platform_token`），越界别名宿主侧诚实拒
+    /// （跨插件取凭据不给探测面）。
+    /// `plugin_name`：记账主体（名段消毒与 [`validate_plugin_dir_name`] 同源）。
+    /// out_value：成功时宿主填秘密字符串指针（调用方所有——经 `free_string`
+    /// 释放）；失败且细节可得时也填（`{"error":...}` 信封，同样归调用方）。
+    /// 返回：0=成功；-1=参数无效（空指针/名段非法/别名越界）；-3=别名不存在；
+    /// -4=vault 不可用（未接线/锁定/IO）。
+    /// **同步阻塞调用**——插件侧不得在异步 executor 线程直呼（spawn_blocking 纪律）。
+    pub secret_get: Option<
+        extern "C" fn(
+            plugin_name: *const c_char,
+            alias: *const c_char,
+            out_value: *mut *mut c_char,
+        ) -> i32,
+    >,
 }
 
 // ---------------------------------------------------------------------------
@@ -128,7 +147,11 @@ pub struct HostServices {
 ///   （每插件配置子目录，host 强制名段消毒）。尾插纪律：旧插件副本读
 ///   prefix 布局不受影响（`#[repr(C)]` 只追加），version 字段仅作功能
 ///   支持度判断、无相等闸（三个相等闸全在各插件专属 vtable 的 abi_version）。
-pub const HOST_SERVICES_VERSION: u32 = 3;
+/// - v3→v4（2026-12-06，勾陈得分物提交通道轮）：尾插 `secret_get`
+///   （凭据 vault 按插件命名空间取回，真实调用器经 [`set_secret_get_invoker`]
+///   装配期注入——nemesis-plugin 不依赖 vault 实现）。命名空间由 host
+///   单点强制：alias 必须带 `plugin/<plugin_name>/` 前缀，越界 = -1。
+pub const HOST_SERVICES_VERSION: u32 = 4;
 
 // Static storage for path pointers (process-lifetime, set once)
 // Wrap raw pointer in a Send+Sync newtype for static storage.
@@ -171,6 +194,7 @@ pub fn build_host_services(workspace_dir: &Path) -> HostServices {
         decode_png: None,                      // caller must set if available
         llm_complete: Some(host_llm_complete), // 调用器未注入 = 调用时诚实报 -4
         get_plugin_owned_config_dir: Some(host_get_plugin_owned_config_dir),
+        secret_get: Some(host_secret_get), // 调用器未注入 = 调用时诚实报 -4
     }
 }
 
@@ -332,6 +356,81 @@ extern "C" fn host_get_plugin_owned_config_dir(
         Err(_) => return -3,
     };
     write_cstr_to_buf(cstr.as_ptr(), buf, buf_len)
+}
+
+// ---------------------------------------------------------------------------
+// v4: 凭据取回调用器注入点（llm_complete 同款「caller wires the real impl」）
+// ---------------------------------------------------------------------------
+
+/// vault 查找失败语义（机器可读码跨插件边界稳定锚定：AliasMissing→-3 /
+/// Unavailable→-4——错误文案字符串是脆弱契约，不给；细节走 `{"error":...}`
+/// 信封与宿主日志）。
+pub enum SecretLookupFail {
+    /// 别名在 vault 无存储条目。
+    AliasMissing,
+    /// vault 不可用（后端未开/锁定/解密失败/IO 失败）。
+    Unavailable(String),
+}
+
+/// 秘密取回调用器（gateway 装配期注入）。入参 `(plugin_name, alias)`，
+/// 返回秘密原文或查找失败语义。命名空间强制、vault 读取、审计记账全部
+/// 住在注入侧（nemesisbot 装载器）——nemesis-plugin 不依赖 vault 实现。
+pub type SecretGetInvoker =
+    std::sync::Arc<dyn Fn(&str, &str) -> Result<String, SecretLookupFail> + Send + Sync>;
+
+static SECRET_GET_INVOKER: OnceLock<parking_lot::RwLock<Option<SecretGetInvoker>>> =
+    OnceLock::new();
+
+fn secret_invoker_slot() -> &'static parking_lot::RwLock<Option<SecretGetInvoker>> {
+    SECRET_GET_INVOKER.get_or_init(|| parking_lot::RwLock::new(None))
+}
+
+/// 注入/更换秘密取回调用器（gateway 装配期调用；None = 摘除，之后
+/// `secret_get` 调用诚实报 -4 未接线）。
+pub fn set_secret_get_invoker(invoker: Option<SecretGetInvoker>) {
+    *secret_invoker_slot().write() = invoker;
+}
+
+extern "C" fn host_secret_get(
+    plugin_name: *const c_char,
+    alias: *const c_char,
+    out_value: *mut *mut c_char,
+) -> i32 {
+    if plugin_name.is_null() || alias.is_null() || out_value.is_null() {
+        return -1;
+    }
+    let name = unsafe { CStr::from_ptr(plugin_name) }.to_string_lossy();
+    // 命名空间单点强制（宿主权威）：名段消毒与 get_plugin_owned_config_dir
+    // 同源；alias 必须带本插件自己的 `plugin/<名>/` 前缀且前缀后非空——
+    // 跨插件/越界别名一律 -1，不给跨插件取凭据的探测面。
+    if !validate_plugin_dir_name(&name) {
+        return -1;
+    }
+    let alias_s = unsafe { CStr::from_ptr(alias) }.to_string_lossy();
+    let ns = format!("plugin/{name}/");
+    if !alias_s.starts_with(&ns) || alias_s.len() <= ns.len() {
+        return -1;
+    }
+    let invoker = secret_invoker_slot().read().clone();
+    let Some(invoker) = invoker else {
+        // 信封留空——未接线无细节可给。
+        return -4;
+    };
+    let code_and_detail = match invoker(&name, &alias_s) {
+        Ok(v) => match std::ffi::CString::new(v) {
+            Ok(c) => {
+                unsafe { *out_value = c.into_raw() };
+                return 0;
+            }
+            Err(_) => (-4, "秘密原文含 NUL 字节，无法经 C ABI 传递".to_string()),
+        },
+        Err(SecretLookupFail::AliasMissing) => (-3, format!("别名不存在: {alias_s}")),
+        Err(SecretLookupFail::Unavailable(d)) => (-4, d),
+    };
+    // 失败信封（{"error":...}）也经宿主分配器，插件 free_string 归还；填充
+    // 失败不改变失败码（信封是细节增益不是语义面）。
+    let _ = fill_error_envelope(out_value, &code_and_detail.1);
+    code_and_detail.0
 }
 
 // ---- Log implementation ----

@@ -1,0 +1,17 @@
+{
+  "table_version": 1,
+  "banner_grace_ms": 1500,
+  "connect_timeout_ms": 1500,
+  "families": [
+    {"port": 21, "service": "FTP", "default": true, "banner": true},
+    {"port": 22, "service": "SSH", "default": true, "banner": true},
+    {"port": 3306, "service": "MySQL", "default": true, "banner": true},
+    {"port": 5432, "service": "PostgreSQL", "default": true, "banner": false},
+    {"port": 1433, "service": "MSSQL", "default": true, "banner": false},
+    {"port": 6379, "service": "Redis", "default": true, "banner": true},
+    {"port": 11211, "service": "Memcached", "default": true, "banner": true},
+    {"port": 80, "service": "HTTP", "default": false, "banner": false},
+    {"port": 443, "service": "HTTPS", "default": false, "banner": false},
+    {"port": 3389, "service": "RDP", "default": false, "banner": false}
+  ]
+}

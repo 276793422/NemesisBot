@@ -376,6 +376,10 @@ pub struct NpUiSection {
     /// 分组头文本（空 = 无分组；同组分区渲染在同一组头下，组序 = 首现序）。
     #[serde(default)]
     pub group: String,
+    /// 导航按钮角标短标记（空 = 无徽标；非空 ≤16 字符）——灰置分区的
+    /// 批次注记（如「三」/「四」），点亮分区空。
+    #[serde(default)]
+    pub badge: String,
     /// 默认分区（进入工作台先展示；全清单至多一个 true，零 true = 首分区）。
     #[serde(default)]
     pub entry: bool,
@@ -440,6 +444,10 @@ pub struct NpUiManifest {
     pub version: String,
     /// 工作台标题（shell 头部/导航分组标题），1..=64 字符。
     pub title: String,
+    /// 侧栏短名（可选）——标签列空间有限，长标题插件自报短导航名；
+    /// 缺席 = 宿主回落 title。1..=16 字符。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nav_label: Option<String>,
     /// 分区清单（非空——空清单 = 没有可展示分区，诚实拒载）。
     pub sections: Vec<NpUiSection>,
     /// UI 直调工具范围自声明（缺省 [`UiToolScope::Read`]）。信任语义：
@@ -452,8 +460,10 @@ pub struct NpUiManifest {
 /// 解析并校验 UI 清单 JSON（装载期诚实拒绝——破损清单 = 整体拒载）。
 ///
 /// 校验点：sections 非空；每条 id 裸名合法且不重复；label 1..=64 字符；
-/// icon ≤8 字符；group ≤32 字符；entry 全清单至多一个 true；version
-/// 1..=32 字符；title 1..=64 字符。`ui_tool_scope` 非法值不拒载——
+/// icon ≤8 字符；group ≤32 字符；badge ≤16 字符；entry 全清单至多一个
+/// true；version 1..=32 字符；title 1..=64 字符；nav_label（可选）
+/// 1..=16 字符。
+/// `ui_tool_scope` 非法值不拒载——
 /// 反序列化已 fail-closed 归 read，此处只补越界告警（安全字段保守
 /// 处理可见性）。
 pub fn parse_ui_manifest(raw: &str) -> Result<NpUiManifest, String> {
@@ -484,6 +494,11 @@ pub fn parse_ui_manifest(raw: &str) -> Result<NpUiManifest, String> {
     if m.title.is_empty() || m.title.chars().count() > 64 {
         return Err("ui manifest title 必须 1..=64 字符".to_string());
     }
+    if let Some(n) = &m.nav_label
+        && (n.is_empty() || n.chars().count() > 16)
+    {
+        return Err("ui manifest nav_label 必须 1..=16 字符（侧栏短名）".to_string());
+    }
     let mut seen = std::collections::BTreeSet::new();
     let mut entry_count = 0usize;
     for s in &m.sections {
@@ -496,6 +511,9 @@ pub fn parse_ui_manifest(raw: &str) -> Result<NpUiManifest, String> {
         }
         if s.group.chars().count() > 32 {
             return Err(format!("分区 {} 的 group 超 32 字符", s.id));
+        }
+        if s.badge.chars().count() > 16 {
+            return Err(format!("分区 {} 的 badge 超 16 字符", s.id));
         }
         if s.entry {
             entry_count += 1;

@@ -21,8 +21,9 @@ pub mod wrapper;
 mod roaming_tests;
 
 pub use host_services::{
-    HOST_SERVICES_VERSION, HostServices, LlmCompleteInvoker, LlmEstopGate, build_host_services,
-    set_llm_complete_invoker, set_llm_estop_gate,
+    HOST_SERVICES_VERSION, HostServices, LlmCompleteInvoker, LlmEstopGate, SecretGetInvoker,
+    SecretLookupFail, build_host_services, set_llm_complete_invoker, set_llm_estop_gate,
+    set_secret_get_invoker,
 };
 pub use mail::{HOST_MAIL_ABI_VERSION, HostMailVTable, MailPluginHandle};
 pub use native_plugin::{

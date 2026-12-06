@@ -8,19 +8,26 @@
 // np_ui_resource 出页面）。
 //
 // 票据桥时序（后端契约见 nemesis_web::plugins_ui 模块头）：
-//   iframe 加载后发 `npui-ready` → shell 调 WSAPI `plugins.ui.ticket`
-//   （Dashboard 会话）→ postMessage `npui-ticket` 回 iframe → iframe
-//   POST /api/plugins/{p}/ui/exchange 兑换作用域凭据（60s 一次性票据）。
+//   ① 装载前 shell（Dashboard 会话）领一枚票据代为兑换，只为把插件作用域
+//      cookie 预植进浏览器 cookie jar（见 plantScopeCookie——页面资源是带
+//      不了自定义头的导航/子资源请求，闸只认这个 cookie）
+//   ② iframe 加载后发 `npui-ready` → shell 调 WSAPI `plugins.ui.ticket`
+//      （Dashboard 会话）→ postMessage `npui-ticket` 回 iframe → iframe
+//      POST /api/plugins/{p}/ui/exchange 兑换作用域凭据（60s 一次性票据）。
 //   握手由 iframe 发起（防票据早于页面就绪丢失）；postMessage 用同源
 //   origin（非 '*'）+ source 校验。
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useWSAPI } from '../composables/useWSAPI'
+import { useTheme } from '../composables/useTheme'
+import { authedFetch } from '../lib/authFetch'
 
 interface UiSection {
   id: string
   label: string
   icon: string
   group: string
+  /** 导航角标短标记（空 = 无徽标；灰置分区批次注记）。 */
+  badge: string
   entry: boolean
 }
 interface UiPluginSummary {
@@ -33,6 +40,11 @@ interface UiPluginSummary {
 const props = defineProps<{ plugin: string }>()
 
 const { request } = useWSAPI()
+// 主题一致性（勾陈 UI 框架拍板的官方通道）：插件页拿不到宿主 CSS 变量，
+// 主题经 `?theme=` 查询参数随分区 URL 下发；运行中切主题 = iframe 按当前
+// 分区重载（分区态本就无共享运行时，重载无代价）。插件侧自会 fallback 到
+// 系统偏好——旧插件不认这个参数也不受影响。
+const { theme } = useTheme()
 
 const loading = ref(true)
 const loadError = ref('')
@@ -59,8 +71,46 @@ function sectionUrl(id: string): string {
   if (!m) return 'about:blank'
   const v = encodeURIComponent(m.version)
   // hash 承载分区 id（插件页面自行消费）；?v= 版本参数 = 资源缓存 bust
-  //（插件换版重载后 URL 变化，浏览器缓存天然失效）。
-  return `/plugins/${encodeURIComponent(props.plugin)}/ui/index.html?v=${v}#/${encodeURIComponent(id)}`
+  //（插件换版重载后 URL 变化，浏览器缓存天然失效）；?theme= = 宿主主题
+  // 下发（插件页自管配色一致性）。
+  return `/plugins/${encodeURIComponent(props.plugin)}/ui/index.html?v=${v}&theme=${encodeURIComponent(theme.value)}#/${encodeURIComponent(id)}`
+}
+
+// 首屏引导（作用域 cookie 预植）。iframe 文档与页面子资源是浏览器导航 /
+// <link> / <script> 请求，**带不了自定义头**——正式态资源闸只认 dashboard
+// token 头或本插件作用域 cookie，而 cookie 是 HttpOnly、只能由票据兑换
+// 下发（兑换又要页面 JS 先跑起来）。先有鸡先有蛋在此解：iframe 装载之前
+// 由 Dashboard 会话领一枚票据代为兑换，只取响应的 Set-Cookie（同源共享
+// cookie jar，Path 限本插件 UI 子树）；凭据本体丢弃不用——页面自己的凭据
+// 仍走页面发起的握手（npui-ready → 新票据 → 页面自己兑换），父页面不经手
+// 页面凭据的边界不变。失败不阻断装载：引导态（auth_token 空）资源闸本就
+// 放行，正式态失败则 iframe 如实呈现服务端拒绝。
+async function plantScopeCookie(): Promise<boolean> {
+  try {
+    const out = (await request('plugins.ui', 'ticket', { plugin: props.plugin })) as {
+      ticket?: string
+    }
+    if (!out?.ticket) return false
+    const resp = await authedFetch(`/api/plugins/${encodeURIComponent(props.plugin)}/ui/exchange`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ticket: out.ticket }),
+    })
+    return resp.ok
+  } catch {
+    return false
+  }
+}
+
+// 装载一个分区：先预植 cookie，再给 iframe 赋 src（每次装载都重植——
+// cookie 是会话级且随凭据 12h TTL，不依赖上次残留）。
+let loadSeq = 0
+async function loadSection(id: string) {
+  const seq = ++loadSeq
+  await plantScopeCookie()
+  // 等待期间用户又切了分区/主题 → 本次作废（最后一次操作说了算）。
+  if (seq !== loadSeq) return
+  iframeSrc.value = sectionUrl(id)
 }
 
 function select(id: string) {
@@ -68,8 +118,13 @@ function select(id: string) {
   active.value = id
   // 分区切换 = iframe 重载（每分区独立页面加载——v1 形态，页面间无共享
   // 运行时是插件侧职责边界的一部分）。
-  iframeSrc.value = sectionUrl(id)
+  void loadSection(id)
 }
+
+// 运行中切主题：按当前分区重载 iframe（新主题参数随 URL 下发）。
+watch(theme, () => {
+  if (manifest.value && active.value) void loadSection(active.value)
+})
 
 let ticketInFlight = false
 async function sendTicket() {
@@ -110,7 +165,8 @@ onMounted(async () => {
     }
     const entry = manifest.value.sections.find((s) => s.entry) ?? manifest.value.sections[0]
     active.value = entry.id
-    iframeSrc.value = sectionUrl(entry.id)
+    // 首载同样先预植 cookie 再给 src（见 plantScopeCookie）。
+    void loadSection(entry.id)
   } catch {
     loadError.value = 'plugins.ui.list 查询失败（网关不可达）。'
   } finally {
@@ -123,11 +179,12 @@ onBeforeUnmount(() => window.removeEventListener('message', onMessage))
 
 <template>
   <div class="pui-shell">
-    <!-- 加载中 / 不在册 / 查询失败 三态（空态上移 shell 层——机制通用，
-         消费者页面不再各自实现这三态） -->
+    <!-- 加载中 / 不可用（不在册 或 清单查询失败）两态（空态上移 shell 层——
+         机制通用，消费者页面不再各自实现这两态）。查询失败同样落空态卡：
+         loadError 只在两个失败分支写入，此处按它在场与否裁决。 -->
     <div v-if="loading" class="pui-empty"><span class="muted">查询插件 UI 清单…</span></div>
 
-    <div v-else-if="notRegistered" class="pui-empty">
+    <div v-else-if="notRegistered || loadError" class="pui-empty">
       <div class="empty-icon">◫</div>
       <h2>插件页面不可用</h2>
       <p class="empty-hint">{{ loadError }}</p>
@@ -152,13 +209,19 @@ onBeforeUnmount(() => window.removeEventListener('message', onMessage))
             >
               <span v-if="s.icon" class="pui-icon">{{ s.icon }}</span>
               <span class="pui-label">{{ s.label }}</span>
+              <span v-if="s.badge" class="pui-badge">{{ s.badge }}</span>
             </button>
           </div>
         </nav>
       </aside>
       <div class="pui-frame-host">
+        <!-- :key 绑 src：分区间 src 差异全在 fragment（?v=&theme= 相同），只改
+             src 属性 = 浏览器同文档 fragment 导航——不重载、旧页面原地不动
+             （活机证据：src 已 #/analysis、内文仍是总览）。key 变化 = 元素整体
+             替换，强制真实导航，兑现「每分区独立页面加载」语义。 -->
         <iframe
           v-if="iframeSrc"
+          :key="iframeSrc"
           ref="frameEl"
           class="pui-frame"
           :src="iframeSrc"
@@ -173,6 +236,11 @@ onBeforeUnmount(() => window.removeEventListener('message', onMessage))
 /* 主题 token 全走 theme.css 真相源；不引用 --nb-*。 */
 .pui-shell {
   display: flex;
+  /* 必须显式撑满消费者容器（shell-host 是 flex 行）：缺省 content-sizing 会
+     收缩成 nav(200px) + iframe 默认宽(300px) = 500px 窄条——iframe 的
+     flex:1 再正确也分不到空间（活机实测 iframe 恒 300px）。 */
+  flex: 1;
+  min-width: 0;
   gap: 0;
   height: 100%;
   min-height: 0;
@@ -245,6 +313,15 @@ onBeforeUnmount(() => window.removeEventListener('message', onMessage))
 }
 .pui-icon { width: 18px; text-align: center; opacity: 0.85; }
 .pui-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pui-badge {
+  flex: none;
+  font-size: 11px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--text-dim, #999) 18%, transparent);
+  color: var(--text-dim, #999);
+}
 
 .pui-frame-host { flex: 1; min-width: 0; display: flex; }
 .pui-frame { flex: 1; border: none; background: var(--surface); }

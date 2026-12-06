@@ -3,8 +3,9 @@
 //! 四个原生插件（plugin_ui / plugin_onnx / eval_monitor_dll / plugin_wasm）
 //! 的装载点分散在 gateway 装配与 eval 会话各处；本模块给它们三个统一件：
 //!
-//! - **开关闸**：`<workspace>/config/plugins_native.json`（用户要求的独立
-//!   长期记忆配置；读写真相源在 nemesis-config `plugins_native`）。关 =
+//! - **开关闸**：`<workspace>/config/config.plugin.native.json`（用户要求的
+//!   独立长期记忆配置；读写真相源在 nemesis-config `plugins_native`，旧名
+//!   `plugins_native.json` 首读惰性迁移）。关 =
 //!   对应子系统诚实跳过 + 日志注记（eval 即时生效，其余重启生效）。
 //! - **签名策略**：与 exe 启动自验**同一三态矩阵**（`verify_policy:
 //!   resolve_mode` 单一权威定义；`security.signature_verify` off/warn/enforce

@@ -90,6 +90,47 @@ fn resolve_alias(path: &Path, alias: &str) -> Result<String, String> {
     resolve_alias_at(path, alias.strip_prefix("vault:").unwrap_or(alias))
 }
 
+/// 原生插件 `secret_get` 宿主面（HostServices v4 尾插，2026-12-06 勾陈
+/// 得分物提交通道轮）。命名空间强制住宿主 vtable 单点
+/// （nemesis-plugin::host_secret_get——alias 必须带调用插件自己的
+/// `plugin/<注册名>/` 前缀，越界 -1 不到达本闭包）；本闭包只管 vault
+/// 读取：现开现解锁现查（与 `vault:` 解析器同纪律无缓存），别名不存在
+/// = 机器可读 AliasMissing（-3），文件缺席/锁定/IO/解密失败 =
+/// Unavailable（-4，细节走信封与宿主日志）。错误串不含秘密原文。
+pub fn install_native_plugin_secret_get(home: &Path) {
+    let ws = crate::common::workspace_path(home);
+    let path = nemesis_path::resolve_vault_path_in_workspace(&ws);
+    let invoker: nemesis_plugin::SecretGetInvoker = std::sync::Arc::new(
+        move |plugin_name: &str, alias: &str| -> Result<String, nemesis_plugin::SecretLookupFail> {
+            use nemesis_plugin::SecretLookupFail;
+            use nemesis_security::vault::VaultError;
+            let store = open_unlocked_at(&path).map_err(|e| {
+                tracing::warn!(
+                    target: "native_plugin",
+                    "[vault_runtime] plugin {plugin_name} 取 {alias}: {e}"
+                );
+                SecretLookupFail::Unavailable(e)
+            })?;
+            match store.get(alias) {
+                Ok(v) => Ok(v),
+                Err(VaultError::UnknownAlias(_)) => Err(SecretLookupFail::AliasMissing),
+                Err(e) => {
+                    tracing::warn!(
+                        target: "native_plugin",
+                        "[vault_runtime] plugin {plugin_name} 取 {alias}: {e}"
+                    );
+                    Err(SecretLookupFail::Unavailable(e.to_string()))
+                }
+            }
+        },
+    );
+    nemesis_plugin::set_secret_get_invoker(Some(invoker));
+    tracing::info!(
+        target: "native_plugin",
+        "[vault_runtime] secret_get 宿主面已接线（plugin/<注册名>/ 命名空间 + 现开现查无缓存）"
+    );
+}
+
 /// 打开并解锁 vault 的 pub 变体（agent 迁移的凭据导出用——迁移
 /// 编排需要拿整个 [`VaultStore`] 做 export_entries，不是单别名读取）。
 /// 语义与私有 [`open_unlocked`] 完全同源（现开现解锁、argon2 走

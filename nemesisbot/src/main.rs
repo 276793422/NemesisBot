@@ -254,6 +254,12 @@ mod memory_content_gate;
 /// gateway 装配期 [`native_llm_bridge::install`] 一次注入。不依赖 security
 /// feature（工具桥才依赖——LLM 面与安全 8 层无交集）。
 mod native_llm_bridge;
+/// 原生插件事件文件桥（通用面，宿主零插件专属代码）：任何已装载原生插件
+/// 在其数据目录（根或一级子目录）写 `events.jsonl` 即被桥接——std 线程 2s
+/// 轮询 tail（字节偏移游标：文件收缩/消失重置，轮转语义安全；启动只 tail
+/// 新行不回放），逐行转发插件独立 EventHub + tracing（失败类 WARN，经 SSE
+/// 日志桥进宿主 Logs 面）。
+mod native_plugin_event_bridge;
 /// 通用原生插件装载器（Native Plugin ABI，`np_` 符号族——C-ABI 解冻第五例）：
 /// 参数化装载 mechanics（dlopen→双向 ABI 闸→符号解析→init→start→工具清单
 /// →注册表）+ estop watch 桥（通知即移交责任）+ 多插件注册表。policy

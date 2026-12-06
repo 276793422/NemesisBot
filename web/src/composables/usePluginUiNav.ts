@@ -14,10 +14,14 @@ import { ref } from 'vue'
 import type { NavItemModel } from '../skins/navModel'
 import { useWSAPI } from './useWSAPI'
 
-/** 插件清单条目（UiPluginSummary 的前端投影，消费 plugin/title 两字段）。 */
+/**
+ * 插件清单条目（UiPluginSummary 的前端投影，消费 plugin/title/nav_label）。
+ */
 export interface UiPluginEntry {
   plugin: string
   title: string
+  /** 侧栏短名（manifest 自报，可选）——标签列空间有限，缺席回落 title。 */
+  nav_label?: string
   version?: string
 }
 
@@ -33,7 +37,8 @@ let inflight: Promise<void> | null = null
 export function pluginUiNavItems(): NavItemModel[] {
   return plugins.value.map((p) => ({
     id: `pluginui/${p.plugin}`,
-    label: p.title || p.plugin,
+    // 标签列空间有限：短名（nav_label）优先，回落 title，再回落注册名。
+    label: p.nav_label || p.title || p.plugin,
     icon: PLUGIN_UI_NAV_ICON,
     route: `/plugins-ui/${p.plugin}`,
   }))
@@ -55,7 +60,12 @@ export function usePluginUiNav() {
         const next: UiPluginEntry[] = Array.isArray(resp?.plugins)
           ? resp.plugins
               .filter((p: any) => typeof p?.plugin === 'string')
-              .map((p: any) => ({ plugin: p.plugin, title: p.title ?? '', version: p.version }))
+              .map((p: any) => ({
+                plugin: p.plugin,
+                title: p.title ?? '',
+                nav_label: typeof p.nav_label === 'string' ? p.nav_label : undefined,
+                version: p.version,
+              }))
           : []
         // 变化去重：Sidebar 10s 轮询常态下内容不变——整单替换会打爆
         // 依赖 plugins 的 computed（usePanels 同款纪律）。
