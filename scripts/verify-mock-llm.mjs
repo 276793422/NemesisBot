@@ -12,6 +12,9 @@
  *           命令含 E2E_APPROVAL_MARKER，由 e2e workspace 的安全 ask 规则拦审批）
  *         - 最后一条 user 含 E2E_TOOL_SPAWN(2) → spawn 工具调用（background=true，
  *           子代理胶囊视觉自测用；SPAWN2 先于 SPAWN 判——子串包含关系）
+ *         - 最后一条 user 含 E2E_TOOL_MESSAGE → message 工具调用（中途回复
+ *           接线 e2e 用；EMPTY 后缀变体 = 工具结果回来后回空正文终答，验证
+ *           空终局收作终局；普通变体回非空终答）
  *         - 最后一条 user 含 E2E_TOOL_MULTI → 多工具轮（2026-11-26 scroll-follow
  *           E2E 用）：连续 MULTI_TOOL_ROUNDS 次 sleep 调用再终答——live 时间线
  *           多轮展开，轮末折叠是大幅净收缩（复现 HOOK 场景收缩幅度；
@@ -119,6 +122,16 @@ const STEER_STREAM_CHUNKS = Number(process.env.STEER_STREAM_CHUNKS ?? 0)
 // toContainText 子串形态，追加安全——演示用更长文本让预览卡有内容可长）。
 const STEER_REPLY_EXTRA = process.env.STEER_REPLY_EXTRA ?? ''
 
+// message 工具中途回复臂（2026-12-07 接线批 e2e）：首轮回 message 工具调用
+//（工具行 + 绿色时间线段 + 💬 徽标的活体验证载荷），工具结果回来后按变体
+// 收尾——普通变体回非空终答（中途回复与终局各归各载体）；EMPTY 变体回空
+// 正文终答（空终局收作终局拍板：中途回复文本直接成为正式终局，不 nudge）。
+const MESSAGE_MID_TEXT = 'E2E_MID_REPLY_TEXT：阶段性快报——构建已通过（12/14 用例绿），继续跑部署验证。'
+// 收尾轮延迟（2026-12-07 接线批 e2e 截图窗口）：中途回复实时帧与终局帧
+// 之间的 live 绿色段可见窗口 = 本延迟——0 则两帧同秒到达，Playwright 轮询
+// 窗赶不上 live 态（RESUME 零延迟 ~20ms 的同族教训）。
+const MESSAGE_FINAL_MS = Number(process.env.MESSAGE_FINAL_MS ?? 4_000)
+
 // 子代理胶囊视觉自测的 spawn 任务文本（含 E2E_SLOW 标记 → 子代理 LLM
 // 调用走慢速臂，注册表 running 行维持 ~20s；两条任务文本可区分）。
 const SPAWN_TASKS = {
@@ -189,6 +202,11 @@ function routeRequest(body) {
       if (name === 'background_start') return 'phantom_sleep'
       if (name === 'sleep') return 'phantom_final'
     }
+    // message 中途回复收尾（2026-12-07 接线批）：工具结果回来后按变体——
+    // EMPTY 判先（'E2E_TOOL_MESSAGE_EMPTY' 含 'E2E_TOOL_MESSAGE' 子串）。
+    if (bodyHasMarker(body, 'E2E_TOOL_MESSAGE')) {
+      return bodyHasMarker(body, 'E2E_TOOL_MESSAGE_EMPTY') ? 'message_final_empty' : 'message_final'
+    }
     return 'final'
   }
   // 幻影通告修复验收（2026-11-21）：忙时通告走 stash → 轮边界合并注入，
@@ -212,6 +230,9 @@ function routeRequest(body) {
   // 幻影通告复现阶段 1（新 turn，marker 在场）：background_start 起短命任务。
   if (text.includes('E2E_PHANTOM_BG')) return 'phantom_bg'
   if (text.includes('E2E_TOOL_EXEC')) return 'exec_tool'
+  // message 中途回复首臂（2026-12-07 接线批）：EMPTY 判先（子串包含）。
+  if (text.includes('E2E_TOOL_MESSAGE_EMPTY')) return 'message_tool'
+  if (text.includes('E2E_TOOL_MESSAGE')) return 'message_tool'
   // SPAWN2 必须先于 SPAWN 判——'E2E_TOOL_SPAWN2' 包含 'E2E_TOOL_SPAWN' 子串。
   if (text.includes('E2E_TOOL_SPAWN2')) return 'spawn_tool_2'
   if (text.includes('E2E_TOOL_SPAWN')) return 'spawn_tool'
@@ -518,6 +539,43 @@ function messagePayload(route, body) {
       usage: { prompt_tokens: 300, completion_tokens: 40, total_tokens: 340 },
     }
   }
+  // message 工具调用（中途回复接线 e2e 2026-12-07）：schema 只必填 content
+  //（loop_tools/messaging.rs）。两个变体首臂同形——收尾差异在 role=tool 轮。
+  if (route === 'message_tool') {
+    return {
+      ...base,
+      choices: [
+        {
+          index: 0,
+          message: {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+              {
+                id: 'call_mock_message',
+                type: 'function',
+                function: {
+                  name: 'message',
+                  arguments: JSON.stringify({ content: MESSAGE_MID_TEXT }),
+                },
+              },
+            ],
+          },
+          finish_reason: 'tool_calls',
+        },
+      ],
+      usage: { prompt_tokens: 300, completion_tokens: 40, total_tokens: 340 },
+    }
+  }
+  // 收尾普通变体：非空终答（中途回复段与终局气泡各归各载体）。
+  if (route === 'message_final') {
+    return textReply(base, 'E2E_MESSAGE_MAIN_DONE：全部任务已完成，以上为最终结论。')
+  }
+  // 收尾 EMPTY 变体：正文为空的终答 → 空终局收作终局（最后一条中途回复
+  // 直接成为正式终局回复气泡，不 nudge 不补轮）。
+  if (route === 'message_final_empty') {
+    return textReply(base, '')
+  }
   // spawn 工具调用（子代理胶囊视觉自测）：schema 只必填 task（spawn.rs），
   // background=true 走后台注册表 → 前端胶囊；tools=readonly 让自动派生
   // 角色走只读档（不碰写面，无审批面）。
@@ -731,6 +789,8 @@ const server = http.createServer((req, res) => {
       else if (route === 'slow_text') setTimeout(respond, SLOW_MS)
       else if (route === 'steer_reply') setTimeout(respond, STEER_REPLY_MS)
       else if (route === 'steer_resume') setTimeout(respond, STEER_RESUME_MS)
+      else if (route === 'message_final' || route === 'message_final_empty')
+        setTimeout(respond, MESSAGE_FINAL_MS)
       else respond()
     })
     return

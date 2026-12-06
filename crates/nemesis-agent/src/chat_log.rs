@@ -389,6 +389,37 @@ pub fn append_bg_notice_note(session_key: &str, content: &str) {
     );
 }
 
+/// message 工具中途回复注记追加入口（2026-12-07 中途回复接线批）：system
+/// 行 + `"note_kind": "mid_reply"` 标记。注记的**渲染真相** = 同 turn
+/// assistant 行 work 键的独立回复轮（WorkRecorder::record_mid_reply——
+/// 前端在时间线过程流里看中途回复段）；本 jsonl 行是会话日志/审计面的
+/// 持久真相（前端聊天视图整行隐藏渲染），内容 = 工具原始 content 全文。
+/// 实时帧由接线点经同一 note_kind 发出（live 载体，前端并入 pendingWork
+/// 与隐藏行锚，照 steer_inject 双载体纪律）。仅面向人的会话调用——机器
+/// 会话（内部通道 + rpc）整个接线点跳过（B 端集群链路已有 request_logger
+/// 全量转录，本行是重复）。行不被任何终局扫除逻辑清掉（bg_notice 同款
+/// 「不被扫除」语义）——持久行，重载一致。
+pub fn append_mid_reply_note(session_key: &str, content: &str) {
+    write_chat_entry(
+        session_key,
+        "system",
+        content,
+        None,
+        None,
+        None,
+        &[],
+        &[],
+        &[],
+        None,
+        None,
+        false,
+        None,
+        None,
+        Some("mid_reply"),
+        None,
+    );
+}
+
 /// Write core shared by all append variants (single source of truth for the
 /// jsonl entry shape). `images` non-empty → extra `"images"` array field.
 /// `file_changes` non-empty → extra `"file_changes"` array field.

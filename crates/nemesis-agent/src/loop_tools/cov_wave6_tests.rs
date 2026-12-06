@@ -2,7 +2,8 @@
 //! - `checks_commands` node/go/python/maven 未覆盖格 + filter trim/空白
 //! - 三个 `Default` 实现（McpDiscover/CliReference/HistorySearch）
 //! - trait getter（is_read_only / is_parallel_safe / limit_categories）
-//! - MessageTool set_context + 空 RequestContext 回退臂
+//! - MessageTool set_context（trait no-op）+ 纯提取（2026-12-07 接线批，
+//!   stored 回退臂随死字段清理退役）
 //! - apply_edit_to_content 级联 Ambiguous / span_note 两臂
 //! - Windows 文件锁错误注入（delete_file / create_dir / delete_dir）+ exec cwd
 //! - RunChecks 非法 JSON / filter+timeout 提取 / 无生态早退
@@ -148,15 +149,15 @@ fn trait_getter_arms() {
 }
 
 // ---------------------------------------------------------------------------
-// MessageTool：set_context + 空 ctx 回退
+// MessageTool：set_context（trait no-op）+ 纯提取（2026-12-07 接线批：stored
+// 回退臂已随死字段清理退役——上下文由 loop 侧接线点消费）
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn message_tool_set_context_and_stored_fallback() {
     let tool = MessageTool::new();
+    // set_context 走 Tool trait 默认 no-op（状态面已删），调用不 panic。
     tool.set_context("covw6_ch", "covw6_chat");
-    // 空 ctx channel/chat_id → 走 stored 回退（152/160 臂）；无 callback →
-    // passthrough 返回 content。
     let out = tool
         .execute(r#"{"content":"hello covw6"}"#, &empty_ctx())
         .await

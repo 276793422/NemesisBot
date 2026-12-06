@@ -384,9 +384,13 @@ fn test_register_default_tools_count() {
     let tools = register_default_tools();
     // A7（2026-09-06）：+1 = multiedit；2026-11-06：-1 = append_file 并入
     // edit_file（action=append），基线回落 10；2026-11-15：+1 = read_image
-    // （Phase 5 图像工具层），基线 11。
-    assert_eq!(tools.len(), 11);
-    assert!(tools.contains_key("message"));
+    // （Phase 5 图像工具层）；2026-12-07：-1 = message 移出基线集（改
+    // register_shared_tools 总闸注册——中途回复接线批），基线回落 10。
+    assert_eq!(tools.len(), 10);
+    assert!(
+        !tools.contains_key("message"),
+        "message 不在基线集（总闸注册）"
+    );
     assert!(tools.contains_key("read_file"));
     assert!(tools.contains_key("write_file"));
     assert!(tools.contains_key("list_dir"));
@@ -868,117 +872,83 @@ fn test_register_extended_tools_with_web_search() {
 
 #[test]
 fn test_message_tool_default() {
-    let tool = MessageTool::default();
-    assert!(!tool.has_sent_in_round());
+    // 单元结构体（2026-12-07 接线批：send_callback/sent_in_round/stored
+    // 死字段清理后零状态）——Default = new = 单元结构体字面量，构造路径
+    // 全部在场（clippy：单元结构体勿经 ::default() 构造）。
+    let _a = MessageTool;
+    let _b = MessageTool::new();
 }
 
-// BUG-20261126-100 回归锁：工具描述必须诚实——不得宣称投递
-// （「Send a message to user」是假声明：send 回调零生产接线，全通道
-// 零投递），必须明示「does NOT deliver / final reply」journal-only 语义。
+// 2026-12-07 中途回复接线批：描述升级为投递语义（取代 BUG-20261126-100
+// 的 journal-only 诚实化描述——接线落地后旧契约过时）。回归锁反向更新：
+// 新契约 = 明示中途回复即时投递 + 空终局收作终局指引，不得再出现
+// 「does NOT deliver」旧契约字样。
 #[test]
-fn test_message_tool_description_honest_no_delivery_claim() {
+fn test_message_tool_description_delivery_semantics() {
     let d = MessageTool::new().description();
     assert!(
-        !d.contains("Send a message to user"),
-        "description must not claim delivery (BUG-20261126-100): {d}"
+        d.contains("Deliver a mid-turn message"),
+        "description must state mid-turn delivery semantics: {d}"
     );
     assert!(
-        d.contains("does NOT deliver"),
-        "description must state the no-delivery contract: {d}"
+        !d.contains("does NOT deliver"),
+        "journal-only contract superseded by the 2026-12-07 wiring: {d}"
     );
     assert!(
-        d.contains("final reply"),
-        "description must point user-facing content at the final reply: {d}"
+        d.contains("empty final reply"),
+        "description must guide empty-final adoption: {d}"
     );
 }
 
-// BUG-20261126-100 配套：无回调形态（生产形态）零投递零置位——
-// sent_in_round 恒 false，execute 只回显内容（journal-only 契约）。
+// 纯提取契约：JSON content 提取（工具本体只回喂模型，投递三连在 loop
+// 侧接线点）。
 #[tokio::test]
-async fn test_message_tool_no_callback_is_inert_passthrough() {
+async fn test_message_tool_extracts_content_from_json() {
     let tool = MessageTool::new();
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
     let result = tool.execute(r#"{"content": "note"}"#, &ctx).await.unwrap();
     assert_eq!(result, "note");
-    assert!(
-        !tool.has_sent_in_round(),
-        "no-callback path must not set sent_in_round"
-    );
-}
-
-#[test]
-fn test_message_tool_sent_in_round_cycle() {
-    let tool = MessageTool::new();
-    assert!(!tool.has_sent_in_round());
-    tool.reset_sent_in_round();
-    assert!(!tool.has_sent_in_round());
 }
 
 #[tokio::test]
-async fn test_message_tool_with_send_callback() {
+async fn test_message_tool_non_json_args_passthrough() {
     let tool = MessageTool::new();
-    let sent_content = Arc::new(std::sync::Mutex::new(String::new()));
-    let sent_content_clone = sent_content.clone();
-    tool.set_send_callback(Box::new(move |_ch, _cid, content| {
-        *sent_content_clone.lock().unwrap() = content.to_string();
-    }));
-
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
-    let result = tool
-        .execute(r#"{"content": "test message"}"#, &ctx)
-        .await
-        .unwrap();
-    assert_eq!(result, "test message");
-    assert!(tool.has_sent_in_round());
-    assert_eq!(*sent_content.lock().unwrap(), "test message");
+    let result = tool.execute("plain text", &ctx).await.unwrap();
+    assert_eq!(result, "plain text");
 }
 
 #[tokio::test]
-async fn test_message_tool_with_rpc_context() {
+async fn test_message_tool_json_without_content_field_passthrough() {
     let tool = MessageTool::new();
-    let sent = Arc::new(std::sync::Mutex::new(String::new()));
-    let sent_clone = sent.clone();
-    tool.set_send_callback(Box::new(move |_ch, _cid, content| {
-        *sent_clone.lock().unwrap() = content.to_string();
-    }));
+    let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
+    let result = tool.execute(r#"{"text": "x"}"#, &ctx).await.unwrap();
+    assert_eq!(result, r#"{"text": "x"}"#);
+}
 
+// rpc 上下文：工具本体不做 RPC 前缀（接线点投递干净文本——前缀只对
+// rpc 通道响应匹配有意义，而 rpc 通道整个接线点跳过，落盘/时间线/IM
+// 都要干净文本）。
+#[tokio::test]
+async fn test_message_tool_rpc_context_no_prefix() {
+    let tool = MessageTool::new();
     let mut ctx = RequestContext::new("rpc", "chat1", "user1", "sess1");
     ctx.correlation_id = Some("corr-123".to_string());
     let result = tool.execute(r#"{"content": "hello"}"#, &ctx).await.unwrap();
     assert_eq!(result, "hello");
-    // The sent content should have RPC prefix
-    let sent_val = sent.lock().unwrap().clone();
-    assert!(sent_val.contains("[rpc:corr-123]"));
+    assert!(!result.contains("[rpc:corr-123]"));
 }
 
-#[test]
-fn test_message_tool_set_context() {
+// set_context 走 Tool trait 默认 no-op（2026-12-07 死字段清理——投递
+// 上下文全部由 loop 侧接线点从 RequestContext 取用，工具本体零状态）；
+// 空 channel 的 RequestContext 照常执行（无 stored fallback 依赖）。
+#[tokio::test]
+async fn test_message_tool_set_context_trait_default_noop() {
     let tool = MessageTool::new();
     tool.set_context("discord", "channel-abc");
-    // Context is stored internally; verify it works by executing
-}
-
-#[tokio::test]
-async fn test_message_tool_fallback_channel_from_stored() {
-    let tool = MessageTool::new();
-    tool.set_context("stored_channel", "stored_chat");
-
-    // Execute with empty channel in context -> should use stored
     let ctx = RequestContext::new("", "", "user1", "sess1");
-    let result = tool.execute(r#"{"content": "test"}"#, &ctx).await;
-    assert!(result.is_ok());
-}
-
-#[tokio::test]
-async fn test_message_tool_no_callback_passthrough() {
-    let tool = MessageTool::new();
-    let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
-    let result = tool
-        .execute(r#"{"content": "passthrough"}"#, &ctx)
-        .await
-        .unwrap();
-    assert_eq!(result, "passthrough");
-    assert!(!tool.has_sent_in_round());
+    let result = tool.execute(r#"{"content": "test"}"#, &ctx).await.unwrap();
+    assert_eq!(result, "test");
 }
 
 // --- extract_path and extract_path_and_content coverage ---
@@ -1726,7 +1696,9 @@ fn test_register_shared_tools_default() {
     let config = SharedToolConfig::default();
     let tools = register_shared_tools(&config);
     // Default config: no web search, no cluster, no spawn, no MCP
-    assert!(tools.contains_key("message"));
+    // 2026-12-07 中途回复接线批：message 同表口径——总闸默认关 = 不注册
+    // （模型不可见，接线点按名识别永不命中）。
+    assert!(!tools.contains_key("message"));
     assert!(tools.contains_key("web_fetch"));
     // BUG-20261201-158：Default（memory_executor=None）= memory 四工具
     // 不注册（与同表 spawn/web_search/cluster_rpc 的 None=缺席口径一致）；
@@ -2168,7 +2140,8 @@ fn test_web_fetch_tool_new() {
 #[test]
 fn test_register_default_tools_has_expected_tools() {
     let tools = register_default_tools();
-    assert!(tools.contains_key("message"));
+    // 2026-12-07 接线批：message 移出基线集（register_shared_tools 总闸
+    // 注册），基线断言同步摘除。
     assert!(tools.contains_key("read_file"));
     assert!(tools.contains_key("write_file"));
     assert!(tools.contains_key("list_dir"));
@@ -3651,8 +3624,9 @@ async fn test_sleep_tool_with_json_duration() {
 #[test]
 fn test_register_default_tools_tool_names() {
     let tools = register_default_tools();
+    // 2026-12-07 接线批：message 移出基线集（register_shared_tools 总闸
+    // 注册），名单同步摘除（read_image 在上方 count 测试单独断言）。
     let expected = [
-        "message",
         "read_file",
         "write_file",
         "list_dir",

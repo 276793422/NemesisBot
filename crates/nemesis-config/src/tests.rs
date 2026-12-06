@@ -1716,6 +1716,30 @@ fn test_hardware_security_rules_defaults_v2() {
 }
 
 #[test]
+fn test_message_tools_config_defaults_and_roundtrip() {
+    // 2026-12-07 中途回复接线批：`tools.message` 段默认关（i2c 同款纪律
+    // ——缺席不注册工具，显式 enabled=true 才注册）。
+    let cfg = MessageToolsConfig::default();
+    assert!(!cfg.enabled, "默认 false（注册总闸缺省关）");
+
+    // 段缺席 → enabled=false（serde 路与 typed 路一致）。
+    let parsed: ToolsConfig = serde_json::from_str("{}").unwrap();
+    assert!(!parsed.message.enabled);
+
+    // 显式开启 → round-trip 保留该键（typed save 不抹键）。
+    let v = serde_json::json!({ "message": { "enabled": true } });
+    let parsed: ToolsConfig = serde_json::from_value(v).unwrap();
+    assert!(parsed.message.enabled);
+    let round = serde_json::to_value(&parsed).unwrap();
+    assert_eq!(round["message"]["enabled"], true);
+
+    // 显式 false → 照读（显式键优先，不静默翻 true）。
+    let v = serde_json::json!({ "message": { "enabled": false } });
+    let parsed: ToolsConfig = serde_json::from_value(v).unwrap();
+    assert!(!parsed.message.enabled);
+}
+
+#[test]
 fn test_registry_security_rules_defaults_v2() {
     let rules = RegistrySecurityRules::default();
     assert!(rules.read.is_empty());

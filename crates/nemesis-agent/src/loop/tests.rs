@@ -9651,6 +9651,212 @@ async fn steer_injection_persists_note_and_emits_badge_frame() {
     );
 }
 
+/// message 工具中途回复接线（2026-12-07，计划六拍板）：面向人的会话里模型
+/// 中途调 `message` 工具投递阶段结论——① 实时徽标帧（note_kind=mid_reply
+/// + receipt=true + occupies=Some(true)，占行锚）；② jsonl system 注记行
+/// （note_kind=mid_reply，终局行之前）；③ assistant 行 work 键带独立回复
+/// 轮（text/reasoning/tools 皆空 + mid_reply 有值）；④ 空终局收作终局
+/// （拍板 4：本轮发过中途回复且终局正文为空 → 中途回复直接收作正式终局
+/// ——assistant 终局行 = 中途回复内容，不 nudge 不假警报）。
+#[tokio::test]
+async fn mid_reply_frame_persists_and_empty_final_adopts_it() {
+    let key = format!(
+        "agent:test:session:mid_reply_empty_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel(16);
+    let provider = MockLlmProvider::new(vec![
+        // 第一轮：中途调 message 工具投递阶段结论。
+        LlmResponse {
+            finish_reason: None,
+            escalated_to: None,
+            content: String::new(),
+            tool_calls: vec![ToolCallInfo {
+                id: "mr_1".to_string(),
+                name: "message".to_string(),
+                arguments: r#"{"content":"阶段性结论：构建已通过"}"#.to_string(),
+            }],
+            finished: false,
+            reasoning_content: None,
+            usage: None,
+            raw_request_body: None,
+            raw_response_body: None,
+        },
+        // 第二轮：空终局（收作终局拍板的命中形态）。
+        LlmResponse {
+            finish_reason: None,
+            escalated_to: None,
+            content: String::new(),
+            tool_calls: Vec::new(),
+            finished: true,
+            reasoning_content: None,
+            usage: None,
+            raw_request_body: None,
+            raw_response_body: None,
+        },
+    ]);
+    let mut agent_loop = AgentLoop::new_bus(
+        Box::new(provider),
+        test_config(),
+        outbound_tx,
+        ConcurrentMode::Steer,
+        8,
+        0,
+    );
+    agent_loop.register_tool(
+        "message".to_string(),
+        Box::new(crate::loop_tools::MessageTool::new()),
+    );
+
+    let msg = make_inbound("跑个长任务", "web", "chat1", "user1", &key);
+    let (_id, _resp, _err, _) = agent_loop.process_inbound_message(&msg).await;
+
+    // ① 实时徽标帧：note_kind=mid_reply + receipt + 占行锚 + 路由。
+    let mut found_frame = false;
+    while let Ok(frame) = outbound_rx.try_recv() {
+        if frame.meta.note_kind.as_deref() == Some("mid_reply") {
+            assert!(frame.meta.receipt, "徽标帧必须 receipt=true");
+            assert_eq!(frame.meta.occupies, Some(true), "注记行已落盘占行锚");
+            assert_eq!(frame.content, "阶段性结论：构建已通过");
+            assert_eq!(frame.chat_id, "chat1");
+            found_frame = true;
+        }
+    }
+    assert!(found_frame, "必须有 mid_reply 徽标帧");
+
+    // ② jsonl：system 注记行在 assistant 终局行之前；④ 空终局收作终局
+    // ——终局行 = 中途回复内容（不是空串、不是 nudge 假警报报错）。
+    crate::test_home::ensure_redirected();
+    let path = crate::chat_log::log_path(&key);
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .expect("session jsonl must exist")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let note_idx = rows
+        .iter()
+        .position(|r| r.get("note_kind").and_then(|v| v.as_str()) == Some("mid_reply"))
+        .expect("mid_reply note row must be persisted");
+    assert_eq!(rows[note_idx]["role"], "system");
+    assert_eq!(rows[note_idx]["content"], "阶段性结论：构建已通过");
+    let final_idx = rows
+        .iter()
+        .position(|r| r["role"] == "assistant")
+        .expect("assistant final row must be persisted");
+    assert!(final_idx > note_idx, "assistant 终局行在注记之后");
+    assert_eq!(
+        rows[final_idx]["content"].as_str(),
+        Some("阶段性结论：构建已通过"),
+        "空终局收作终局：终局行 = 最后一条中途回复"
+    );
+
+    // ③ work 时间线独立回复轮（text/tools 皆空、mid_reply 有值）。
+    let work = rows[final_idx]
+        .get("work")
+        .expect("mid-reply turn carries work key");
+    let rounds = work["rounds"].as_array().expect("rounds array");
+    let reply_round = rounds
+        .iter()
+        .find(|r| r.get("mid_reply").is_some())
+        .expect("work timeline must contain mid-reply round");
+    assert_eq!(reply_round["mid_reply"], "阶段性结论：构建已通过");
+    assert_eq!(reply_round["text"].as_str(), Some(""), "回复轮无叙述");
+    assert!(
+        reply_round["tools"].as_array().unwrap().is_empty(),
+        "回复轮无工具批次（message 自身批次挂纯工具轮，不并回复轮）"
+    );
+}
+
+/// message 中途回复 + 非空终局：终局保持终局（收作终局拍板只对空终局
+/// 生效），中途回复照常落盘（注记行 + work 回复轮）。
+#[tokio::test]
+async fn mid_reply_with_nonempty_final_stays_separate() {
+    let key = format!(
+        "agent:test:session:mid_reply_final_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel(16);
+    let provider = MockLlmProvider::new(vec![
+        LlmResponse {
+            finish_reason: None,
+            escalated_to: None,
+            content: String::new(),
+            tool_calls: vec![ToolCallInfo {
+                id: "mr_1".to_string(),
+                name: "message".to_string(),
+                arguments: r#"{"content":"进度：一半完成"}"#.to_string(),
+            }],
+            finished: false,
+            reasoning_content: None,
+            usage: None,
+            raw_request_body: None,
+            raw_response_body: None,
+        },
+        LlmResponse {
+            finish_reason: None,
+            escalated_to: None,
+            content: "任务全部完成".to_string(),
+            tool_calls: Vec::new(),
+            finished: true,
+            reasoning_content: None,
+            usage: None,
+            raw_request_body: None,
+            raw_response_body: None,
+        },
+    ]);
+    let mut agent_loop = AgentLoop::new_bus(
+        Box::new(provider),
+        test_config(),
+        outbound_tx,
+        ConcurrentMode::Steer,
+        8,
+        0,
+    );
+    agent_loop.register_tool(
+        "message".to_string(),
+        Box::new(crate::loop_tools::MessageTool::new()),
+    );
+
+    let msg = make_inbound("再跑一个", "web", "chat1", "user1", &key);
+    let (_id, _resp, _err, _) = agent_loop.process_inbound_message(&msg).await;
+    let _ = outbound_rx.try_recv();
+
+    crate::test_home::ensure_redirected();
+    let path = crate::chat_log::log_path(&key);
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .expect("session jsonl must exist")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let _note_idx = rows
+        .iter()
+        .position(|r| r.get("note_kind").and_then(|v| v.as_str()) == Some("mid_reply"))
+        .expect("mid_reply note row must be persisted");
+    let final_idx = rows
+        .iter()
+        .position(|r| r["role"] == "assistant")
+        .expect("assistant final row must be persisted");
+    assert_eq!(
+        rows[final_idx]["content"].as_str(),
+        Some("任务全部完成"),
+        "非空终局保持终局，不被中途回复覆盖"
+    );
+    let work = rows[final_idx].get("work").expect("work key");
+    let rounds = work["rounds"].as_array().expect("rounds array");
+    assert!(
+        rounds.iter().any(|r| r.get("mid_reply").is_some()),
+        "work timeline 带 mid-reply 轮"
+    );
+}
+
 /// Free session → Admitted: the gate acquires the session and mints the
 /// cancel token on the turn's behalf (everything the pre-split monolith had
 /// at the same point).

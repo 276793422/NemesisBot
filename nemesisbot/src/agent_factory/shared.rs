@@ -589,6 +589,10 @@ pub(super) fn build_shared_tool_config(
         // 2026-11-06：硬件总线工具（i2c/spi）注册总闸（`tools.hardware`
         // 段 `enabled` 键，默认关）。
         hardware_tools_enabled: cfg.tools.hardware.enabled,
+        // （2026-12-07 中途回复接线批）message 工具注册总闸
+        // （`tools.message` 段 `enabled` 键，默认关——默认部署工具不注册，
+        // 模型不可见；中途回复能力显式开）。
+        message_tools_enabled: cfg.tools.message.enabled,
         // （三批合并）：GPIO/I2C 地址白名单（config
         // `tools.hardware` 段；空段列表 = 内置默认 0x08-0x77）。
         hardware_policy: Some(Arc::new(nemesis_tools::hardware::HardwarePolicy {

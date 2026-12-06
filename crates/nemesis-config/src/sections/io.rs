@@ -608,6 +608,7 @@ pub fn default_config() -> Config {
                 ..Default::default()
             },
             image_gen: ImageGenConfig::default(),
+            message: MessageToolsConfig::default(),
         },
         heartbeat: HeartbeatConfig {
             enabled: true,
