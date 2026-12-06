@@ -552,15 +552,31 @@ impl GatewayCtx {
                     if !terminal_loop_tick(terminal_cancel_token(), ticker.tick()).await {
                         break;
                     }
-                    let exec_removed = nemesis_workflow::persistence::sweep_stale_execution_files(
-                        &sweep_exec_dir,
-                        WORKFLOW_SWEEP_TTL,
-                    );
-                    let cp_removed =
-                        nemesis_workflow::checkpoint::file_store::sweep_stale_checkpoint_dirs(
-                            &sweep_cp_root,
-                            WORKFLOW_SWEEP_TTL,
-                        );
+                    // BUG-20261207-003：两 sweep 内部走 fsutil 韧性删除
+                    // （thread::sleep 退避），spawn_blocking offload 不堵 worker。
+                    let exec_dir = sweep_exec_dir.clone();
+                    let cp_root = sweep_cp_root.clone();
+                    let swept = tokio::task::spawn_blocking(move || {
+                        let exec_removed =
+                            nemesis_workflow::persistence::sweep_stale_execution_files(
+                                &exec_dir,
+                                WORKFLOW_SWEEP_TTL,
+                            );
+                        let cp_removed =
+                            nemesis_workflow::checkpoint::file_store::sweep_stale_checkpoint_dirs(
+                                &cp_root,
+                                WORKFLOW_SWEEP_TTL,
+                            );
+                        (exec_removed, cp_removed)
+                    })
+                    .await;
+                    let (exec_removed, cp_removed) = match swept {
+                        Ok(v) => v,
+                        Err(e) => {
+                            warn!("[Gateway] Workflow sweep join failed: {}", e);
+                            (0, 0)
+                        }
+                    };
                     if exec_removed + cp_removed > 0 {
                         info!(
                             "[Gateway] Workflow sweep removed {} stale execution files and {} \

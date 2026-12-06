@@ -164,7 +164,10 @@ impl CheckpointStore for FileCheckpointStore {
                     error = %e,
                     "corrupt checkpoint file; quarantining"
                 );
-                self.quarantine_corrupt(execution_id, &path);
+                // BUG-20261207-003:隔离内含韧性删除,守卫 offload 不堵 worker。
+                nemesis_utils::blocking::run_off_worker(|| {
+                    self.quarantine_corrupt(execution_id, &path)
+                });
                 Err(StoreError::Corrupt(format!(
                     "checkpoint {checkpoint_id} for execution {execution_id}: {e}"
                 )))
@@ -218,7 +221,10 @@ impl CheckpointStore for FileCheckpointStore {
                         error = %e,
                         "corrupt checkpoint file during latest() scan; quarantining"
                     );
-                    self.quarantine_corrupt(execution_id, &path);
+                    // BUG-20261207-003:隔离内含韧性删除,守卫 offload。
+                    nemesis_utils::blocking::run_off_worker(|| {
+                        self.quarantine_corrupt(execution_id, &path)
+                    });
                     continue;
                 }
             };
@@ -260,7 +266,10 @@ impl CheckpointStore for FileCheckpointStore {
             let cp: Checkpoint = match serde_json::from_slice(&bytes) {
                 Ok(c) => c,
                 Err(_) => {
-                    self.quarantine_corrupt(execution_id, &path);
+                    // BUG-20261207-003:隔离内含韧性删除,守卫 offload。
+                    nemesis_utils::blocking::run_off_worker(|| {
+                        self.quarantine_corrupt(execution_id, &path)
+                    });
                     continue;
                 }
             };

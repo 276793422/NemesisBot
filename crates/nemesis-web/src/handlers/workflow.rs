@@ -1150,7 +1150,9 @@ impl crate::ws_router::ModuleHandler for WorkflowHandler {
                 let wf: nemesis_workflow::types::Workflow = serde_json::from_value(wf_raw.clone())
                     .map_err(|e| format!("invalid workflow definition: {}", e))?;
                 let name = wf.name.clone();
-                engine.persist_workflow(wf).map_err(|e| e.to_string())?;
+                // BUG-20261207-003:persist 内含韧性删除,守卫 offload 不堵 worker。
+                nemesis_utils::blocking::run_off_worker(move || engine.persist_workflow(wf))
+                    .map_err(|e| e.to_string())?;
                 Ok(Some(serde_json::json!({
                     "name": name,
                     "created": true,
@@ -1171,7 +1173,9 @@ impl crate::ws_router::ModuleHandler for WorkflowHandler {
                 // Force the name to match the URL/param — caller can't rename
                 // via update; renames require delete + create.
                 wf.name = name.clone();
-                engine.persist_workflow(wf).map_err(|e| e.to_string())?;
+                // BUG-20261207-003:persist 内含韧性删除,守卫 offload。
+                nemesis_utils::blocking::run_off_worker(move || engine.persist_workflow(wf))
+                    .map_err(|e| e.to_string())?;
                 Ok(Some(serde_json::json!({
                     "name": name,
                     "updated": true,
@@ -1184,8 +1188,8 @@ impl crate::ws_router::ModuleHandler for WorkflowHandler {
                     .get("name")
                     .and_then(|v| v.as_str())
                     .ok_or("missing field: name")?;
-                engine
-                    .delete_workflow_file(name)
+                // BUG-20261207-003:delete 内含韧性删除,守卫 offload。
+                nemesis_utils::blocking::run_off_worker(|| engine.delete_workflow_file(name))
                     .map_err(|e| e.to_string())?;
                 Ok(Some(serde_json::json!({
                     "name": name,
@@ -1602,7 +1606,9 @@ impl crate::ws_router::ModuleHandler for WorkflowHandler {
                     .ok_or("missing field: name")?;
                 let store = nemesis_workflow::drafts::DraftStore::from_engine(engine)
                     .ok_or("workflow definitions directory is not configured")?;
-                let applied = store.apply(engine, name)?;
+                // BUG-20261207-003:apply 内含韧性删除+persist 重 IO,守卫 offload。
+                let applied =
+                    nemesis_utils::blocking::run_off_worker(|| store.apply(engine, name))?;
                 Ok(Some(
                     serde_json::to_value(applied)
                         .map_err(|e| format!("serialize result: {}", e))?,
