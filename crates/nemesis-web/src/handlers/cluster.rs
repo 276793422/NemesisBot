@@ -2765,7 +2765,10 @@ impl ClusterHandler {
             // 无 EXPERTISE 概念），与本入口不同族。
             let stale = crate::handlers::resolve_path(workspace, "cluster/EXPERTISE.md")?;
             if stale.exists() {
-                nemesis_utils::fsutil::remove_file_resilient(&stale);
+                // BUG-20261207-001：守卫 offload——韧性删除睡眠退避不堵 worker。
+                nemesis_utils::blocking::run_off_worker(|| {
+                    nemesis_utils::fsutil::remove_file_resilient(&stale)
+                });
             }
         }
 

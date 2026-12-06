@@ -2332,13 +2332,19 @@ impl ModuleHandler for PersonaHandler {
                 let d = data.ok_or("missing data")?;
                 let name = get_str(&d, "name")?;
                 validate_persona_name(&name)?;
-                let result = self.cmd_activate(workspace, &name)?;
+                // BUG-20261207-001：守卫 offload——激活链（归档/清理/搬移）
+                // 含韧性删除睡眠退避，sync handler 直跑堵 worker。
+                let result = nemesis_utils::blocking::run_off_worker(|| {
+                    self.cmd_activate(workspace, &name)
+                })?;
                 restart_agent(ctx)?;
                 trigger_persona_eval(workspace, ctx);
                 Ok(result)
             }
             "restore" => {
-                let result = self.cmd_activate(workspace, "default")?;
+                let result = nemesis_utils::blocking::run_off_worker(|| {
+                    self.cmd_activate(workspace, "default")
+                })?;
                 restart_agent(ctx)?;
                 trigger_persona_eval(workspace, ctx);
                 Ok(result)
@@ -2355,7 +2361,10 @@ impl ModuleHandler for PersonaHandler {
                     .read_active(workspace)
                     .unwrap_or_default()
                     .eq_ignore_ascii_case(&name);
-                let result = self.cmd_remove(workspace, &name)?;
+                // BUG-20261207-001：守卫 offload——remove 链（归档韧性删除）
+                // 睡眠退避不堵 worker。
+                let result =
+                    nemesis_utils::blocking::run_off_worker(|| self.cmd_remove(workspace, &name))?;
                 // 次生修复：remove-active 在 cmd_remove 内部落
                 // default（文件面已切），但此前不同步重启 agent——activate/restore
                 // 臂都经 restart_agent 加载新人格，remove-active 漏重启让 agent

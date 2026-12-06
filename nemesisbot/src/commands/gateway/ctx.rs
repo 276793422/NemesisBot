@@ -818,7 +818,34 @@ impl GatewayCtx {
                         continue;
                     };
                     let retention = maint_cfg.discussion.retention_days;
-                    match store.sweep_channel_messages(retention) {
+                    // BUG-20261207-001：清扫+备份段 spawn_blocking offload——
+                    // backup_database 内含 remove_file_retry/resilient 睡眠
+                    // 退避（备份目标先删 + keep 裁剪），tokio 任务直跑堵
+                    // worker；Join 失败按本轮跳过（下拍重来）。
+                    let store2 = std::sync::Arc::clone(store);
+                    let db_for_backup = db_path_for_maint.clone();
+                    let backups_for_prune = backups_dir.clone();
+                    let keep = maint_cfg.backup.keep as usize;
+                    let (sweep_res, backup_res) = match tokio::task::spawn_blocking(move || {
+                        let sweep = store2.sweep_channel_messages(retention);
+                        let backup = nemesis_board::backup::backup_database(
+                            &db_for_backup,
+                            &backups_for_prune,
+                            keep,
+                        );
+                        (sweep, backup)
+                    })
+                    .await
+                    {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            warn!(
+                                "[Gateway] Board maintenance task join failed (skip this tick): {e}"
+                            );
+                            continue;
+                        }
+                    };
+                    match sweep_res {
                         Ok(0) => {}
                         Ok(n) => info!(
                             "[Gateway] Board channel sweep removed {} messages (retention={}d)",
@@ -826,11 +853,7 @@ impl GatewayCtx {
                         ),
                         Err(e) => warn!("[Gateway] Board channel sweep failed: {}", e),
                     }
-                    match nemesis_board::backup::backup_database(
-                        &db_path_for_maint,
-                        &backups_dir,
-                        maint_cfg.backup.keep as usize,
-                    ) {
+                    match backup_res {
                         Ok(Some(p)) => info!("[Gateway] Board backup written: {}", p.display()),
                         Ok(None) => {}
                         Err(e) => warn!("[Gateway] Board backup failed: {}", e),

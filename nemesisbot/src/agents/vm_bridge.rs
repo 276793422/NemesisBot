@@ -720,8 +720,10 @@ fn log_line(path: &Path, line: &str) {
 /// 版——原注释「fsutil 在 nemesis-cluster 内部 pub(crate) 不跨 crate」已
 /// 过时，fsutil 已提升 nemesis-utils pub mod 全仓共享，本 crate 早已依赖）。
 /// 残留只影响整洁度（下次构建覆盖同名文件），warn 不阻塞。
-fn remove_dir_resilient(dir: &Path) {
-    if !nemesis_utils::fsutil::remove_dir_all_resilient(dir) {
+/// BUG-20261207-001：async 版——唯一调用方在后台任务 async 上下文，
+/// 睡眠退避不堵 worker。
+async fn remove_dir_resilient(dir: &Path) {
+    if !nemesis_utils::fsutil::remove_dir_all_resilient_async(dir).await {
         tracing::warn!(
             "[vm-bridge] staging 残留未清（不影响下次构建）: {}",
             dir.display()
@@ -1680,7 +1682,7 @@ async fn run_image_build(
 ) {
     let log_path = image_build_log_path(&workspace);
     let _ = std::fs::create_dir_all(log_path.parent().unwrap_or_else(|| Path::new(".")));
-    let _ = nemesis_utils::fsutil::remove_file_resilient(&log_path); // 截断重写
+    let _ = nemesis_utils::fsutil::remove_file_resilient_async(&log_path).await; // 截断重写（BUG-20261207-001）
     let route_note = if program == "wsl.exe" {
         "经 WSL"
     } else {
@@ -1800,7 +1802,7 @@ async fn run_image_build(
             &format!("换装失败：{e}；staging 与现有镜像均保持原位（数据无损），任务结束"),
         );
     } else {
-        remove_dir_resilient(&staging);
+        remove_dir_resilient(&staging).await;
         log_line(&log_path, &format!("{IMAGE_BUILD_DONE_LINE}；任务结束"));
     }
     IMAGE_JOB.lock().expect("image job lock").take();
@@ -1812,7 +1814,7 @@ async fn run_image_build(
 async fn run_qemu_install(workspace: PathBuf) {
     let log_path = bootstrap_log_path(&workspace);
     let _ = std::fs::create_dir_all(log_path.parent().unwrap_or_else(|| Path::new(".")));
-    let _ = nemesis_utils::fsutil::remove_file_resilient(&log_path); // 截断重写
+    let _ = nemesis_utils::fsutil::remove_file_resilient_async(&log_path).await; // 截断重写（BUG-20261207-001）
     log_line(&log_path, &format!("[{}] QEMU 安装启动", now_ms()));
 
     let result = do_qemu_install(&workspace, &log_path).await;

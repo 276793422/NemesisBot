@@ -444,7 +444,9 @@ pub async fn run(
     // 跨进程锁：CAS 过了再抢锁文件（锁文件失败 = 别的进程在跑）。声明
     // 在 BusyGuard 之后——Drop 逆序，锁文件先释放、CAS 后释放，两层
     // 对称收口。
-    let _file_lock = FileLockGuard::acquire(lock_path)?;
+    // BUG-20261207-001：陈锁接管臂走韧性删除（睡眠退避），守卫 offload
+    // 不堵 async run 所在 worker（Drop 是裸单发删除，无需 offload）。
+    let _file_lock = nemesis_utils::blocking::run_off_worker(|| FileLockGuard::acquire(lock_path))?;
 
     let mut outcome = LearnDialogueOutcome {
         truncated: pack.truncated,

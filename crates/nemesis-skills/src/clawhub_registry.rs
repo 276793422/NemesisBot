@@ -207,7 +207,9 @@ impl ClawHubRegistry {
         // staging（回落成功时本函数返回 Ok，installer 的错误臂 staging
         // 清理永远看不到 Err，包级硬闸被回落语义整体中和）。
         if let Ok(body) = self.download_zip_body(slug).await {
-            extract_zip_to_dir(&body, target_dir)?;
+            // BUG-20261207-001：解压含韧性删除（睡眠退避），守卫 offload
+            // 不堵 async 调用方 worker。
+            nemesis_utils::blocking::run_off_worker(|| extract_zip_to_dir(&body, target_dir))?;
             debug!(
                 "ClawHub skill installed via ZIP: slug={}, owner={}",
                 slug, owner

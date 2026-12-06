@@ -799,7 +799,16 @@ impl AgentLoop {
         // begin 的 turn 也不参与本侧口径（其盘面波及归 redo 冲突预检
         // 按路径级 diff 拦截，不再击穿守卫 2）。
         if let (Some(t), Some(cp)) = (restore_turn, self.attached_checkpoint()) {
-            cp.truncate_from_scoped(t, Some(session_key));
+            // BUG-20261207-001：截断+gc 段 spawn_blocking offload——turn
+            // 镜像韧性删除（睡眠退避）与 gc_now 同步段不堵 worker；await
+            // 保序（post_tree 必须读在截断之后）。
+            let cp2 = std::sync::Arc::clone(&cp);
+            let sk2 = session_key.to_string();
+            if let Err(e) =
+                tokio::task::spawn_blocking(move || cp2.truncate_from_scoped(t, Some(&sk2))).await
+            {
+                warn!("[AgentLoop] rewind checkpoint 截断任务失败（panic/join）: {e}");
+            }
             post_tree = cp.latest_tree_hex_scoped(Some(session_key));
         }
 

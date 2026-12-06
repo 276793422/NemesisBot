@@ -1972,7 +1972,21 @@ pub(super) fn spawn_daily_spill_cleanup(
             if retention == 0 {
                 continue;
             }
-            let deleted = nemesis_agent::spill::cleanup_expired(&spill_root, retention);
+            // BUG-20261207-001：清扫段 spawn_blocking offload——
+            // cleanup_expired 内含韧性删除 thread::sleep 退避，tokio::spawn
+            // 任务直跑会阻塞 worker。
+            let spill_root = spill_root.clone();
+            let deleted = match tokio::task::spawn_blocking(move || {
+                nemesis_agent::spill::cleanup_expired(&spill_root, retention)
+            })
+            .await
+            {
+                Ok(deleted) => deleted,
+                Err(e) => {
+                    warn!(error = %e, "[AgentFactory] spill cleanup task join failed");
+                    0
+                }
+            };
             if deleted > 0 {
                 info!(
                     deleted,

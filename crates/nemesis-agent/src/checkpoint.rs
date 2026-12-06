@@ -2172,8 +2172,11 @@ impl CheckpointStore {
         };
 
         // ----：repo 锁内做 tree diff + checkout，随即放锁 ----
+        // BUG-20261207-001：git 段守卫 offload——含首次 git_backend() 装配
+        // 期 heal（remove_file_retry 睡眠退避）与 git2 同步 checkout，
+        // 本 fn 在 async loop worker 上直跑。
         #[cfg(feature = "checkpoint-git")]
-        let mut result = match self.git_backend() {
+        let mut result = nemesis_utils::blocking::run_off_worker(|| match self.git_backend() {
             Some(gb) => {
                 // （BUG-20261119-205）：持 op_lock——git_restore 内部
                 // write_current_tree + checkout_tree 与并发会话 begin 的
@@ -2198,7 +2201,7 @@ impl CheckpointStore {
                 );
                 RestoreReport::default()
             }
-        };
+        });
         // checkpoint-git 关：git 时代索引（tree Some）诚实 no-op，不误删。
         #[cfg(not(feature = "checkpoint-git"))]
         let mut result: RestoreReport = {

@@ -25,6 +25,10 @@ pub mod child_decode;
 pub mod degraded;
 pub mod file;
 pub mod fsutil;
+// sync handler 守卫 block_in_place offload 单一真相源（BUG-20261207-001）：
+// BUG-172 家族第二批收编——nemesis-web/cluster 等 sync handler 内的
+// thread::sleep 退避重试段改走本 helper，不再手抄守卫副本。
+pub mod blocking;
 // 进程内活跃文件注册表（BUG-20261126-112）：「文件打开 ⇒ 路径在册」守卫
 // ——mtime TTL 清扫对活着但静默的长驻 append 句柄文件（B4 tee / PTY 审计）
 // 删除前跳过；Unix unlink 不受打开句柄阻挡，注册表是跨平台单一真相源。

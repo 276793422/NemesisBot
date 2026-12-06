@@ -434,7 +434,7 @@ async fn execute_new_task(
             None,
         )
         .await;
-        task_list.complete_task(&task.task_id);
+        nemesis_utils::blocking::run_off_worker(|| task_list.complete_task(&task.task_id)); // BUG-20261207-001：守卫 offload，韧性删除睡眠退避不堵 worker
         return Ok(());
     }
 
@@ -548,7 +548,7 @@ async fn execute_new_task(
             None,
         )
         .await;
-        task_list.complete_task(&task.task_id);
+        nemesis_utils::blocking::run_off_worker(|| task_list.complete_task(&task.task_id)); // BUG-20261207-001：守卫 offload，韧性删除睡眠退避不堵 worker
         return Ok(());
     }
 
@@ -649,14 +649,19 @@ async fn execute_new_task(
         // exec 副本）从副本就地 diff——主 workspace 影子库 JSON 形态捕获恒
         // 缺席，改动与捕获对象错位；非 exec 任务走原主路径不变。
         match (context.tool_path_base.as_ref(), agent_loop.workspace_root()) {
-            (Some(exec_dir), Some(ws)) => crate::delivery_gate::capture_task_delivery_exec(
-                exec_dir,
-                &ws,
-                &task.task_id,
-                self_node_id,
-                checks,
-                exec_baseline_sha.as_deref(),
-            ),
+            (Some(exec_dir), Some(ws)) => {
+                // BUG-20261207-001：守卫 offload——捕获段含 heal/git 同步阻塞。
+                nemesis_utils::blocking::run_off_worker(|| {
+                    crate::delivery_gate::capture_task_delivery_exec(
+                        exec_dir,
+                        &ws,
+                        &task.task_id,
+                        self_node_id,
+                        checks,
+                        exec_baseline_sha.as_deref(),
+                    )
+                })
+            }
             _ => {
                 // 版本绑定：checks 窗口关闭时刻的实时影子 tree（与 capture 时刻
                 // 的 tree 独立派生，评审门交叉对账「检查就在交付那棵树上跑的」）。
@@ -688,7 +693,7 @@ async fn execute_new_task(
         agent_loop.workspace_root().as_deref(),
     )
     .await;
-    task_list.complete_task(&task.task_id);
+    nemesis_utils::blocking::run_off_worker(|| task_list.complete_task(&task.task_id)); // BUG-20261207-001：守卫 offload，韧性删除睡眠退避不堵 worker
     nemesis_cluster::logger::log_task(
         "exec_done",
         &task.task_id,
@@ -839,7 +844,7 @@ async fn resume_task(
             None,
         )
         .await;
-        task_list.complete_task(&task.task_id);
+        nemesis_utils::blocking::run_off_worker(|| task_list.complete_task(&task.task_id)); // BUG-20261207-001：守卫 offload，韧性删除睡眠退避不堵 worker
         return Ok(());
     }
 
@@ -936,14 +941,19 @@ async fn resume_task(
         // exec 副本）从副本就地 diff——主 workspace 影子库 JSON 形态捕获恒
         // 缺席，改动与捕获对象错位；非 exec 任务走原主路径不变。
         match (context.tool_path_base.as_ref(), agent_loop.workspace_root()) {
-            (Some(exec_dir), Some(ws)) => crate::delivery_gate::capture_task_delivery_exec(
-                exec_dir,
-                &ws,
-                &task.task_id,
-                self_node_id,
-                checks,
-                exec_baseline_sha.as_deref(),
-            ),
+            (Some(exec_dir), Some(ws)) => {
+                // BUG-20261207-001：守卫 offload——捕获段含 heal/git 同步阻塞。
+                nemesis_utils::blocking::run_off_worker(|| {
+                    crate::delivery_gate::capture_task_delivery_exec(
+                        exec_dir,
+                        &ws,
+                        &task.task_id,
+                        self_node_id,
+                        checks,
+                        exec_baseline_sha.as_deref(),
+                    )
+                })
+            }
             _ => {
                 // 版本绑定：checks 窗口关闭时刻的实时影子 tree（与 capture 时刻
                 // 的 tree 独立派生，评审门交叉对账「检查就在交付那棵树上跑的」）。
@@ -975,7 +985,7 @@ async fn resume_task(
         agent_loop.workspace_root().as_deref(),
     )
     .await;
-    task_list.complete_task(&task.task_id);
+    nemesis_utils::blocking::run_off_worker(|| task_list.complete_task(&task.task_id)); // BUG-20261207-001：守卫 offload，韧性删除睡眠退避不堵 worker
     nemesis_cluster::logger::log_task(
         "exec_done",
         &task.task_id,
@@ -1902,7 +1912,7 @@ async fn handle_task_error(
         None,
     )
     .await;
-    task_list.complete_task(&task.task_id);
+    nemesis_utils::blocking::run_off_worker(|| task_list.complete_task(&task.task_id)); // BUG-20261207-001：守卫 offload，韧性删除睡眠退避不堵 worker
 }
 
 // ---------------------------------------------------------------------------

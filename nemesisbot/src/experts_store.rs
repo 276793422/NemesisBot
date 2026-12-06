@@ -405,7 +405,11 @@ impl ExpertsStore {
         if !dir.is_dir() {
             return Err(format!("专家 '{}' 目录缺席", resolved.slug));
         }
-        if nemesis_utils::fsutil::remove_dir_all_resilient(&dir) {
+        // BUG-20261207-001：守卫 offload——韧性删除睡眠退避不堵 async
+        // 调用方 worker（WSAPI experts.remove 链直跑）。
+        if nemesis_utils::blocking::run_off_worker(|| {
+            nemesis_utils::fsutil::remove_dir_all_resilient(&dir)
+        }) {
             Ok(())
         } else {
             Err(format!(

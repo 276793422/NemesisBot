@@ -554,8 +554,12 @@ impl SkillsHandler {
         }
         let skill_dir = ws_path.join("skills").join(name);
         if skill_dir.exists() {
-            nemesis_utils::fsutil::remove_dir_all_retry(&skill_dir)
-                .map_err(|e| format!("failed to remove skill dir: {}", e))?;
+            // BUG-20261207-001：守卫 offload——韧性删除睡眠退避不堵 worker
+            //（sync handler 在 async dispatch 链内直跑）。
+            nemesis_utils::blocking::run_off_worker(|| {
+                nemesis_utils::fsutil::remove_dir_all_retry(&skill_dir)
+                    .map_err(|e| format!("failed to remove skill dir: {}", e))
+            })?;
         }
         nemesis_skills::learned::remove_learned(ws_path, name)?;
         Ok(Some(serde_json::json!({ "removed": true, "name": name })))

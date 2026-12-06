@@ -825,15 +825,15 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                             }
                             // 只动 mtime 早于 TTL 的目录；常态空目录一次
                             // read_dir，开销可忽略。
-                            sink_ref.sweep_stale_staging(TRANSFER_STALE_TTL);
-                            // 已落地未消费任务目录同闸（横扫四轮）：消费方
-                            // 全事件驱动，取消/重置/A 端崩溃路径的落地残留
-                            // 此前无删除路径。
-                            sink_ref.sweep_stale_landed(TRANSFER_STALE_TTL);
-                            // 幂等重放回执同闸（横扫六轮）：回执唯一用途
-                            // = end 重试短窗幂等重放，重试窗（dispatch_
-                            // timeout / RPC ACK）远小于 TTL。
-                            sink_ref.sweep_stale_done_receipts(TRANSFER_STALE_TTL);
+                            // BUG-20261207-001：三清扫段 spawn_blocking
+                            // offload——韧性删除睡眠退避不堵 worker。
+                            let sink_for_sweep = std::sync::Arc::clone(&sink_ref);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                sink_for_sweep.sweep_stale_staging(TRANSFER_STALE_TTL);
+                                sink_for_sweep.sweep_stale_landed(TRANSFER_STALE_TTL);
+                                sink_for_sweep.sweep_stale_done_receipts(TRANSFER_STALE_TTL);
+                            })
+                            .await;
                         }
                     });
                 }

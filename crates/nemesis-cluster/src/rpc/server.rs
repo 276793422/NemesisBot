@@ -623,7 +623,15 @@ impl RpcServer {
 
         // Execute handler
         let handler_start = std::time::Instant::now();
-        let result = handler(payload);
+        // BUG-20261207-001：sync handler 守卫 offload 单点——dispatch 内直调
+        // 的全部 sync handler 跑在 server tokio worker 上，handler 可能内含
+        // 睡眠退避重试/同步 IO/子进程等待（BUG-20261118-172 家族收口）；
+        // ping（高频探针，handler 恒轻量）保持直跑免 block_in_place 开销。
+        let result = if is_ping {
+            handler(payload)
+        } else {
+            nemesis_utils::blocking::run_off_worker(|| handler(payload))
+        };
         let handler_duration_ms = handler_start.elapsed().as_millis() as u64;
 
         // Log inbound RPC call to cluster_{date}.log for Dashboard audit trail.
