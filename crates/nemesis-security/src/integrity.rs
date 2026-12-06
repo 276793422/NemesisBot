@@ -227,6 +227,39 @@ impl AuditChain {
         // append，否则链分叉（结构体注释）。
         let _chain = self.append_lock.lock();
 
+        // 跨进程互斥 + 锁内盘上状态对齐（BUG-20261206-081）：append_lock 只
+        // 串行本进程——gateway 与 headless run/ACP 并存（有意支持的部署形态，
+        // gateway.rs 锁注释明文）时两个进程各自 load_segments 到同一链尾，各
+        // 以同一 prev 落盘 ⇒ 第二个写者事件 prev ≠ 盘上前一行，verify 恒红
+        // （实机复现：双进程同窗交错后 4 行链第 3 行 prev 断链；交错是中间
+        // 损坏，heal 只管尾，无自愈路径）——第 8 层防篡改能力被支持形态打穿。
+        // 文件锁跨进程串行 + align_memory_with_disk_locked 把内存链尾/段游标
+        // 采纳为盘上真实尾后续链。锚写（write_anchor_locked）随之入锁——
+        // 此前双进程 truncate 写锚互覆（最后写者赢）一并根治。
+        with_chain_file_lock(&self.config.storage_path, || {
+            self.align_memory_with_disk_locked()?;
+            self.append_locked(
+                operation, tool_name, user, source, target, decision, reason, sign,
+            )
+        })
+    }
+
+    /// append 主体（BUG-20261206-081 调用约定）：必须在 append_lock（进程内
+    /// 串行）+ 跨进程文件锁内调用，且 [`Self::align_memory_with_disk_locked`]
+    /// 已先行对齐（盘上尾 = 内存尾，prev 才可信）。自 append_with_sign 原样
+    /// 迁入（heal → prev → hash → 盘先行 → 计数 → rotate → 锚），行为零变更。
+    #[allow(clippy::too_many_arguments)]
+    fn append_locked(
+        &self,
+        operation: &str,
+        tool_name: &str,
+        user: &str,
+        source: &str,
+        target: &str,
+        decision: &str,
+        reason: &str,
+        sign: Option<String>,
+    ) -> Result<AuditEvent, String> {
         // 撕裂尾防护（BUG-20261114-005，BUG-20261113-168 event_ledger 同族）：
         // 上一笔 writeln 撕裂（磁盘满中途落盘/进程死）留下的半行残迹若不
         // 处理，本笔追加会拼接其后成不可解析行——新事件内存链尾已推进但盘上
@@ -809,103 +842,52 @@ impl AuditChain {
     /// Reads the main segment file and all rotated segment files,
     /// updates the last hash and counters.
     pub fn load_segments(&self) -> Result<u64, String> {
-        let mut total: u64 = 0;
-        let mut last_hash =
-            "0000000000000000000000000000000000000000000000000000000000000000".to_string();
-        // 段游标恢复（BUG-20261120-001）：发生过段轮转的链重启后，若
-        // segment_count 不回载，append 会回写主文件（seg1 时代路径）——
-        // 新事件物理位置落在链中段文件的**前面**，盘上物理序与链序永久
-        // 错位，verify 从此恒红且无自愈路径。回载语义：当前段 = 已见的
-        // 最高段号文件（rotate 后新段立即在写），event_count = 该段行数
-        //（不回载则轮转计数每次重启清零，主文件/当前段可能无限增长）。
-        // 主文件 = 段 1。只有主文件（未轮转）→ seg=1、count=主文件行数
-        //（顺带修「重启后轮转永不触发」变体）。
-        let mut max_seg: u64 = 0;
-        let mut last_seg_lines: u64 = 0;
-        let stem = self
-            .config
-            .storage_path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "audit_chain".to_string());
-
-        // Collect all segment files sorted
-        let mut files: Vec<PathBuf> = Vec::new();
-        let parent = self.config.storage_path.parent().unwrap_or(Path::new("."));
-
-        if self.config.storage_path.exists() {
-            files.push(self.config.storage_path.clone());
-        }
-
-        if let Ok(entries) = std::fs::read_dir(parent) {
-            let mut seg_files: Vec<PathBuf> = entries
-                .flatten()
-                .filter(|e| {
-                    let name = e.file_name().to_string_lossy().to_string();
-                    name.starts_with(&stem) && name.contains("_seg")
-                })
-                .map(|e| e.path())
-                .collect();
-            seg_files.sort();
-            files.extend(seg_files);
-        }
-
-        for path in files {
-            // 撕裂尾防护（BUG-20261114-005）：断电/崩溃可撕裂任意历史段
-            // （写 syscall 完成不保证落盘完成）——解析前先自愈每段尾部，
-            // 恢复的事件随本函数既有解析循环自然入账。
-            if let Err(e) = heal_segment_tail(&path) {
-                tracing::warn!(
-                    target: "nemesis_security::integrity",
-                    segment = %path.display(),
-                    error = %e,
-                    "[AuditChain] 段撕裂尾自愈失败（按原样解析）: {e}"
-                );
-            }
-            let seg_no = if path == self.config.storage_path {
-                1
-            } else {
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(|n| segment_no_from_name(n, &stem))
-                    .unwrap_or(0)
-            };
-            let mut lines_this_seg: u64 = 0;
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                for line in content.lines() {
-                    if let Ok(event) = serde_json::from_str::<AuditEvent>(line) {
-                        total += 1;
-                        lines_this_seg += 1;
-                        last_hash = event.hash.clone();
-                    }
+        // 跨进程文件锁（BUG-20261206-081）：回载读到的链尾/段游标须是另一
+        // 进程未在写的稳定视图；回载窗口期的外部推进由 append 侧锁内对齐
+        // 兜底（align_memory_with_disk_locked）。
+        with_chain_file_lock(&self.config.storage_path, || {
+            let files = self.collect_segment_files();
+            for path in &files {
+                // 撕裂尾防护（BUG-20261114-005）：断电/崩溃可撕裂任意历史段
+                // （写 syscall 完成不保证落盘完成）——解析前先自愈每段尾部，
+                // 恢复的事件随下方解析循环自然入账。
+                if let Err(e) = heal_segment_tail(path) {
+                    tracing::warn!(
+                        target: "nemesis_security::integrity",
+                        segment = %path.display(),
+                        error = %e,
+                        "[AuditChain] 段撕裂尾自愈失败（按原样解析）: {e}"
+                    );
                 }
             }
-            if seg_no >= max_seg && seg_no >= 1 {
-                if seg_no > max_seg {
-                    max_seg = seg_no;
-                    last_seg_lines = lines_this_seg;
-                } else {
-                    last_seg_lines += lines_this_seg;
-                }
+
+            // 段游标恢复（BUG-20261120-001）：发生过段轮转的链重启后，若
+            // segment_count 不回载，append 会回写主文件（seg1 时代路径）——
+            // 新事件物理位置落在链中段文件的**前面**，盘上物理序与链序永久
+            // 错位，verify 从此恒红且无自愈路径。回载语义：当前段 = 已见的
+            // 最高段号文件（rotate 后新段立即在写），event_count = 该段行数
+            //（不回载则轮转计数每次重启清零，主文件/当前段可能无限增长）。
+            // 主文件 = 段 1。只有主文件（未轮转）→ seg=1、count=主文件行数
+            //（顺带修「重启后轮转永不触发」变体）。扫描语义单一真相源
+            // [`Self::scan_disk_segments`]（与 append 侧跨进程对齐共用）。
+            let state = self.scan_disk_segments(&files);
+
+            if state.total > 0 {
+                *self.last_hash.lock() = state.last_hash;
+                self.total_events
+                    .store(state.total, std::sync::atomic::Ordering::SeqCst);
+                self.segment_count
+                    .store(state.max_seg.max(1), std::sync::atomic::Ordering::SeqCst);
+                self.event_count
+                    .store(state.last_seg_lines, std::sync::atomic::Ordering::SeqCst);
             }
-        }
 
-        if total > 0 {
-            *self.last_hash.lock() = last_hash;
-            self.total_events
-                .store(total, std::sync::atomic::Ordering::SeqCst);
-            let seg = max_seg.max(1);
-            self.segment_count
-                .store(seg, std::sync::atomic::Ordering::SeqCst);
-            self.event_count
-                .store(last_seg_lines, std::sync::atomic::Ordering::SeqCst);
-        }
+            // 外置锚对账（BUG-6 检测面）：空链 + 有账锚 = 整链被清可检测；
+            // 链尾 ≠ 锚头 = 截断/篡改或锚滞后可检测。见 reconcile_anchor。
+            self.reconcile_anchor(state.total);
 
-        // 外置锚对账（BUG-6 检测面）：空链 + 有账锚 = 整链被清可检测；
-        // 链尾 ≠ 锚头 = 截断/篡改或锚滞后可检测。见 reconcile_anchor。
-        self.reconcile_anchor(total);
-
-        Ok(total)
+            Ok(state.total)
+        })
     }
 
     /// Get a specific event by index from the chain file.
@@ -1027,6 +1009,187 @@ impl AuditChain {
         }
         Ok(events[from..to.min(events.len())].to_vec())
     }
+
+    /// 段文件 → 段号：主文件 = 1，`{stem}_segNNNN` = NNNN，其余 = 0。
+    /// [`Self::scan_disk_segments`] 与 [`Self::align_memory_with_disk_locked`]
+    /// 共用的判别单点（与 [`AuditChain::get_current_segment_path`] 构造对称）。
+    fn segment_no_of(&self, path: &Path, stem: &str) -> u64 {
+        if path == self.config.storage_path {
+            1
+        } else {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| segment_no_from_name(n, stem))
+                .unwrap_or(0)
+        }
+    }
+
+    /// 扫描盘上全部段文件（不 heal——调用方按场景决定 heal 时机），返回
+    /// 链状态投影：total/last_hash/max_seg/last_seg_lines。单一真相源：
+    /// [`Self::load_segments`]（启动回载）与
+    /// [`Self::align_memory_with_disk_locked`]（跨进程对齐）共用——两处
+    /// 各自手写扫描循环会漂移（BUG-20261102-305 同族教训）。
+    fn scan_disk_segments(&self, files: &[PathBuf]) -> DiskChainState {
+        let mut total: u64 = 0;
+        let mut last_hash =
+            "0000000000000000000000000000000000000000000000000000000000000000".to_string();
+        let mut max_seg: u64 = 0;
+        let mut last_seg_lines: u64 = 0;
+        let stem = self
+            .config
+            .storage_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "audit_chain".to_string());
+
+        for path in files {
+            let seg_no = self.segment_no_of(path, &stem);
+            let mut lines_this_seg: u64 = 0;
+            if let Ok(content) = std::fs::read_to_string(path) {
+                for line in content.lines() {
+                    if let Ok(event) = serde_json::from_str::<AuditEvent>(line) {
+                        total += 1;
+                        lines_this_seg += 1;
+                        last_hash = event.hash.clone();
+                    }
+                }
+            }
+            if seg_no >= max_seg && seg_no >= 1 {
+                if seg_no > max_seg {
+                    max_seg = seg_no;
+                    last_seg_lines = lines_this_seg;
+                } else {
+                    last_seg_lines += lines_this_seg;
+                }
+            }
+        }
+
+        DiskChainState {
+            total,
+            last_hash,
+            max_seg,
+            last_seg_lines,
+        }
+    }
+
+    /// 跨进程对齐：锁内把内存链状态对齐到盘上真实状态（BUG-20261206-081）。
+    ///
+    /// 调用约定：必须在跨进程文件锁内调用（append_lock 只串行本进程——
+    /// 另一进程可能在我们的上次 append 之后推进过链：追加到当前段 / 轮转
+    /// 出新段 / 整链清空）。不对齐就以内存尾作 prev 落盘 ⇒ 新行 prev ≠
+    /// 盘上前一行，verify 恒红且无自愈路径（交错是中间损坏，heal 只管尾）。
+    ///
+    /// - 快路径（热路径常态）：盘上最高段 == 内存段 且 段尾 hash == 内存尾
+    ///   → 已对齐（read_dir + 一次 8KB 尾读 + heal 尾字节检查）；
+    /// - 分歧（外部推进）：heal 后全量扫描，采纳盘上链尾/段游标/计数器 +
+    ///   warn——「另一进程推进链尾」是合法并存形态（CLI+gateway 有意并存），
+    ///   采纳续链而非拒绝。内存段游标领先盘上一位（本进程刚轮转、盘上新段
+    ///   文件尚未落盘）也走此臂——游标采纳回盘上真值，与 load_segments
+    ///   语义一致（空段号从未物化，无害）；
+    /// - fail-closed：盘上事件数落后于内存（整链被清 / 段被截）→ Err 拒绝
+    ///   追加——append-only 台账对「盘比内存少」没有安全的续链方向（把
+    ///   内存尾写到短链上 = 悬挂 prev），由 append_or_observe 降级登记
+    ///   可观测。
+    fn align_memory_with_disk_locked(&self) -> Result<(), String> {
+        let mem_total = self.total_event_count();
+        let mem_seg = self.segment_count().max(1);
+        let mem_count = self.event_count();
+        let mem_tail = self.current_hash();
+        let files = self.collect_segment_files();
+
+        if files.is_empty() {
+            if mem_total == 0 {
+                return Ok(()); // 全新链（首启或他进程尚未落盘），无事可做。
+            }
+            return Err(format!(
+                "audit chain files missing on disk while memory holds {mem_total} events — chain likely cleared externally; refusing to append (fail-closed)"
+            ));
+        }
+
+        let stem = self
+            .config
+            .storage_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "audit_chain".to_string());
+        let max_seg = files
+            .iter()
+            .map(|p| self.segment_no_of(p, &stem))
+            .max()
+            .unwrap_or(0);
+
+        if max_seg == mem_seg {
+            // 快路径：当前段尾 == 内存尾 → 已对齐，不做全量扫描。
+            let cur = self.get_current_segment_path();
+            if let Err(e) = heal_segment_tail(&cur) {
+                tracing::warn!(
+                    target: "nemesis_security::integrity",
+                    segment = %cur.display(),
+                    error = %e,
+                    "[AuditChain] 对齐阶段撕裂尾自愈失败（交由分歧慢路径兜底）: {e}"
+                );
+            }
+            if read_last_event_hash(&cur).as_deref() == Some(mem_tail.as_str()) {
+                return Ok(());
+            }
+        }
+
+        // 轮转边界（本进程或已采纳游标的对齐刚轮转、新段文件尚未物化）：
+        // 盘上最高段 = 内存段 - 1 且当前段计数 0 = 没人往新段写过——游标
+        // 正确，本 append 创建新段文件。不识别会把游标「回滚」到旧段（本
+        // 进程自己的轮转被对齐撤销，新事件回写满段，rotate 永不物化——
+        // test_rotation_restart_resumes_current_segment 首轮就红）。
+        if mem_seg == max_seg + 1 && mem_count == 0 {
+            return Ok(());
+        }
+
+        // 分歧（外部追加到当前段 / 外部轮转 / 游标领先盘上）：heal 全部段后
+        // 全量扫描采纳（计数可信）。扫描语义与 load_segments 同源
+        // （scan_disk_segments）。
+        for path in &files {
+            if let Err(e) = heal_segment_tail(path) {
+                tracing::warn!(
+                    target: "nemesis_security::integrity",
+                    segment = %path.display(),
+                    error = %e,
+                    "[AuditChain] 对齐阶段段撕裂尾自愈失败（按原样解析）: {e}"
+                );
+            }
+        }
+        let state = self.scan_disk_segments(&files);
+        if state.total < mem_total {
+            return Err(format!(
+                "disk events ({}) behind memory ({mem_total}) — chain truncated/cleared externally; refusing to append (fail-closed)",
+                state.total
+            ));
+        }
+        if state.total == mem_total
+            && state.last_hash == mem_tail
+            && state.max_seg.max(1) == mem_seg
+        {
+            // 状态实际一致（快路径 heal/read 瞬时失败落慢路径）：无事可做，
+            // 不发「外部推进」告警（误导）。
+            return Ok(());
+        }
+        tracing::warn!(
+            target: "nemesis_security::integrity",
+            mem_tail = %mem_tail,
+            disk_tail = %state.last_hash,
+            mem_seg,
+            disk_seg = state.max_seg.max(1),
+            mem_total,
+            disk_total = state.total,
+            "[AuditChain] 跨进程对齐：另一进程已推进审计链——采纳盘上链尾/段游标/计数续链（CLI+gateway 并存为有意支持的部署形态）"
+        );
+        *self.last_hash.lock() = state.last_hash;
+        self.total_events
+            .store(state.total, std::sync::atomic::Ordering::SeqCst);
+        self.segment_count
+            .store(state.max_seg.max(1), std::sync::atomic::Ordering::SeqCst);
+        self.event_count
+            .store(state.last_seg_lines, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1044,6 +1207,90 @@ fn segment_no_from_name(name: &str, stem: &str) -> Option<u64> {
         return None;
     }
     digits.parse::<u64>().ok()
+}
+
+// ---------------------------------------------------------------------------
+// 跨进程 append 互斥（BUG-20261206-081）：文件锁 + 锁内盘上状态对齐
+// ---------------------------------------------------------------------------
+
+/// 盘上链状态投影（[`AuditChain::scan_disk_segments`] 返回值）。
+#[derive(Debug, Clone)]
+struct DiskChainState {
+    /// 全部段可解析事件总数。
+    total: u64,
+    /// 最后一个可解析事件的 hash（空链 = genesis 全零）。
+    last_hash: String,
+    /// 已见最高段号（主文件 = 1；0 = 无段文件）。
+    max_seg: u64,
+    /// 最高段文件内的可解析行数（轮转计数回载值）。
+    last_seg_lines: u64,
+}
+
+/// 跨进程互斥锁文件路径：与链主文件同目录 `{stem}.lock`。命名不含 `_seg`
+/// ⇒ 与段文件过滤（`contains("_seg")`）天然不相干，不会被回载/导出误收。
+fn chain_lock_path(storage_path: &Path) -> PathBuf {
+    let stem = storage_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "audit_chain".to_string());
+    storage_path
+        .parent()
+        .map(|p| p.join(format!("{stem}.lock")))
+        .unwrap_or_else(|| PathBuf::from(format!("{stem}.lock")))
+}
+
+/// 在跨进程文件锁内执行 `f`（BUG-20261206-081）。fd-lock 阻塞式排他写锁：
+/// Windows = `LockFileEx` 按句柄互斥、Unix = `flock` 按 open-file-description
+/// 互斥——同进程不同句柄（测试双实例）与跨进程（gateway + headless run）
+/// 均真实互斥；进程崩溃 OS 回收句柄自动释放，无陈锁。锁文件按次打开
+/// （append 热路径一次 open + 一次 LockFileEx，无长持句柄）。
+fn with_chain_file_lock<T>(
+    storage_path: &Path,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    use fd_lock::RwLock;
+    let lock_path = chain_lock_path(storage_path);
+    // 刻意不做 create_dir_all（BUG-20261206-081 修复期回归教训）：目录缺失
+    // = 落盘失败注入点（test_append_persist_failure_does_not_advance_chain
+    // 依赖 open 必失败），防御性建目录会抹平故障面；装配点
+    // （build_security_plugin）已显式自建链目录，锁文件 open 失败 = 诚实 Err。
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("audit chain lock open failed ({lock_path:?}): {e}"))?;
+    let mut lock = RwLock::new(file);
+    // guard 借用 lock 本体——两者必须同 scope 存活（workspace_lease 同纪律），
+    // guard Drop = 锁释放。
+    let _guard = lock
+        .write()
+        .map_err(|e| format!("audit chain lock acquire failed ({lock_path:?}): {e}"))?;
+    f()
+}
+
+/// 读段文件最后一行完整事件的 hash（BUG-20261206-081 对齐快路径）。
+/// None = 文件不存在 / 为空 / 尾行不可解析（撕裂——调用方先 heal）。
+/// O(8KB) 尾部扫描（非 O(文件)——append 热路径）；尾行超 8KB（超长
+/// target 字段）时截到行中解析失败 → None → 调用方落全量扫描慢路径，
+/// 结果仍正确。
+fn read_last_event_hash(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let size = std::fs::metadata(path).ok()?.len();
+    if size == 0 {
+        return None;
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    const CHUNK: u64 = 8192;
+    let start = size.saturating_sub(CHUNK);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = vec![0u8; (size - start) as usize];
+    f.read_exact(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let line = text.lines().last()?;
+    let event = serde_json::from_str::<AuditEvent>(line.trim_end_matches('\r')).ok()?;
+    Some(event.hash)
 }
 
 // ---------------------------------------------------------------------------
@@ -1147,6 +1394,8 @@ fn heal_segment_tail(path: &Path) -> Result<TailHeal, String> {
 
 #[cfg(test)]
 mod anchor_tests;
+#[cfg(test)]
+mod append_lock_tests;
 #[cfg(test)]
 mod cov_tests;
 #[cfg(test)]
