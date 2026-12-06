@@ -237,6 +237,9 @@ pub fn baseline_probe(home: &std::path::Path) -> (&'static str, String) {
     }
     #[cfg(not(windows))]
     {
+        // home 仅 Windows 臂（SandboxPaths 锚点）消费；非 Windows U11 用户态
+        // 后端探针无 home 形参面——显式消费压 unused_variables（-D warnings）。
+        let _ = home;
         let probes = backend::probe_userland_backends();
         if probes.is_empty() {
             return ("info", "无用户态沙盒后端可探测".to_string());
