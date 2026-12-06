@@ -105,12 +105,37 @@ pub fn sweep_loop(st: &mut LoopState, now_ms: i64, estop: bool) -> Option<SweepO
     if let Some(dim) = budget_exhausted(st, now_ms) {
         st.status = LoopStatus::Parked;
         st.next_wake_ms = None;
-        st.cron = None;
+        // BUG-20261206-084（R4044/F1 决策 D1.a 用户拍板）：cron 排程保留——
+        // 预算停车是「资金暂停」不是「排程作废」，cron 表达式仍然有效；
+        // resume 回 active 后 sweep 自愈重算下次唤醒（下方 next_wake 缺失
+        // 自愈块），纯人配置的周期 loop 不再永久静默。cron 重算失败臂
+        // （下方）仍清 cron：表达式已坏，清是应得的。
         st.push_progress(
             now_ms,
-            format!("[parked] 预算耗尽（{dim}），已停车转人工——resume 前请先调整 budget"),
+            format!(
+                "[parked] 预算耗尽（{dim}），已停车转人工——cron 排程保留，resume 调整 budget 后自动恢复唤醒"
+            ),
         );
         return Some(SweepOutcome::Park { dim });
+    }
+    // BUG-20261206-084：resume 自愈——预算停车清了 next_wake 却保留 cron，
+    // resume 回 active 后首个 sweep 在此按表达式重排；否则 cron loop
+    // next_wake 恒空、due 恒假，永不唤醒。坏表达式走与唤醒后重算相同的
+    // cron_invalid 停车臂（清 cron）。
+    if st.next_wake_ms.is_none() {
+        if let Some(expr) = st.cron.clone() {
+            match cron_next_ms(now_ms, &expr) {
+                Ok(next) => st.next_wake_ms = Some(next),
+                Err(e) => {
+                    st.status = LoopStatus::Parked;
+                    st.cron = None;
+                    st.push_progress(now_ms, format!("[parked] cron 重算失败（{e}），已停车"));
+                    return Some(SweepOutcome::Park {
+                        dim: "cron_invalid",
+                    });
+                }
+            }
+        }
     }
     let due = st.next_wake_ms.map(|w| w <= now_ms).unwrap_or(false);
     if !due {

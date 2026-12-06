@@ -208,6 +208,7 @@ fn sweep_parks_on_budget_before_wake() {
     s.budget.max_turns_total = 1;
     s.spent.turns = 1;
     s.next_wake_ms = Some(1000);
+    s.cron = Some("0 9 * * *".to_string());
     let out = sweep_loop(&mut s, 1001, false).unwrap();
     let SweepOutcome::Park { dim } = out else {
         panic!("expected Park");
@@ -215,10 +216,70 @@ fn sweep_parks_on_budget_before_wake() {
     assert_eq!(dim, "max_turns_total");
     assert_eq!(s.status, LoopStatus::Parked);
     assert_eq!(s.next_wake_ms, None);
-    assert!(s.cron.is_none());
+    // BUG-20261206-084（D1.a 用户拍板）：预算停车保留 cron 排程。
+    assert!(s.cron.is_some());
     let last = s.progress_log.last().unwrap();
     assert!(last.text.contains("[parked]"));
     assert!(last.text.contains("max_turns_total"));
+}
+
+// BUG-20261206-084（D1.a 用户拍板）：预算停车保留 cron——resume（调大预算
+// 回 active）后首个 sweep 自愈重算排程，纯人配置的周期 loop 不再永久静默。
+#[test]
+fn budget_park_keeps_cron_and_resume_rearms() {
+    let mut s = active("g");
+    s.cron = Some("0 9 * * *".to_string());
+    s.next_wake_ms = Some(1000);
+    s.budget.max_turns_total = 1;
+    s.spent.turns = 1;
+    let out = sweep_loop(&mut s, 1001, false).unwrap();
+    assert!(matches!(out, SweepOutcome::Park { .. }));
+    assert!(s.cron.is_some(), "预算停车不得清排程");
+    assert_eq!(s.next_wake_ms, None);
+    // resume：人工调大预算回 active，next_wake 已清。
+    s.status = LoopStatus::Active;
+    s.budget.max_turns_total = 100;
+    let out2 = sweep_loop(&mut s, 2000, false);
+    assert!(out2.is_none(), "重算出的排程未到期，本 sweep 零动作");
+    assert!(
+        s.next_wake_ms.is_some(),
+        "resume 后首个 sweep 必须按 cron 重算排程"
+    );
+    // 快进到重算出的排程到期 → 正常唤醒。
+    let wake_at = s.next_wake_ms.unwrap();
+    let SweepOutcome::Wake { .. } = sweep_loop(&mut s, wake_at + 1, false).unwrap() else {
+        panic!("expected Wake after rearmed cron schedule");
+    };
+}
+
+// BUG-20261206-084 自愈块的坏表达式臂：resume 后重算失败同样走
+// cron_invalid 停车（清 cron），不与唤醒后重算臂行为劈叉。
+#[test]
+fn budget_park_resume_rearm_invalid_cron_parks() {
+    let mut s = active("g");
+    s.cron = Some("garbage".to_string());
+    s.next_wake_ms = Some(1000);
+    s.budget.max_turns_total = 1;
+    s.spent.turns = 1;
+    let out = sweep_loop(&mut s, 1001, false).unwrap();
+    assert!(matches!(
+        out,
+        SweepOutcome::Park {
+            dim: "max_turns_total"
+        }
+    ));
+    assert!(s.cron.is_some(), "预算停车保留 cron");
+    s.status = LoopStatus::Active;
+    s.budget.max_turns_total = 100;
+    let out2 = sweep_loop(&mut s, 2000, false).unwrap();
+    assert!(matches!(
+        out2,
+        SweepOutcome::Park {
+            dim: "cron_invalid"
+        }
+    ));
+    assert!(s.cron.is_none(), "重算失败清 cron");
+    assert_eq!(s.status, LoopStatus::Parked);
 }
 
 #[test]

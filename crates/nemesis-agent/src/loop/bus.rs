@@ -1286,8 +1286,9 @@ impl AgentLoop {
             // （mark_sent_in_round 生产零调用、MessageTool send 回调零
             // 接线），本检查是假死机制而非活去重；设计意图（工具发送
             // 轮吞并终局发布）由 push_connector_receipt_card 的绕行注记
-            // 背书，接线与否待用户拍板。检查照常执行：一旦接线补齐
-            // 这里立即复活，无需改动本路径。
+            // 背书。设计保留：不接线（Go 镜像前瞻占位，BUG-20261126-100
+            // 裁决 b）。检查照常执行：一旦未来接线，这里立即复活，
+            // 无需改动本路径。
             let already_sent = self.sent_in_round.has_sent_in_round(&msg.session_key);
             // Only clear this session's flag, not all sessions.
             // Go clears per-tool-instance state, so clearing only the current

@@ -1,3 +1,7 @@
+// R4116 决策 D5.b：evaluate 已标 deprecated（非运行期求值器）——本测试
+// 文件是对该纯函数行为的历史锚定，保留运行，压制弃用告警。
+#![allow(deprecated)]
+
 use super::*;
 
 #[test]

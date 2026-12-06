@@ -75,9 +75,9 @@ impl Tool for MessageTool {
         // channel」是假声明——send 回调自 Rust 移植 INIT 起零生产接线
         // （全仓仅测试安装），本工具从不投递任何通道；内容只作为工具
         // 结果落转录（Dashboard 工具卡可见，IM 通道中途不可见）。用户
-        // 面投递只发生在回合终局（finish_message）。接线是否补齐属
-        // 用户拍板项（.claude/bug_hunt_decisions.md [D]），描述先行
-        // 诚实化。
+        // 面投递只发生在回合终局（finish_message）。设计保留：不接线
+        // （Go 镜像前瞻占位，机制留待真实需求再评估，BUG-20261126-100
+        // 裁决 b），描述先行诚实化。
         "Record a note for the user in the session transcript (visible on \
          Dashboard tool cards). This does NOT deliver a chat/IM message \
          mid-turn — the user only receives your final reply, so put \
