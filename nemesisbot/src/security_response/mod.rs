@@ -30,7 +30,7 @@
 //!
 //! 每次实际执行 append 审计链（operation=`security_response`，decision=
 //! `executed`，reason 带证据锚点）；链未启用 = tracing 兜底。处置历史面 =
-//! 审计链 + alert jsonl（#60 态势页消费）。
+//! 审计链 + alert jsonl（态势页消费）。
 //!
 //! ## 已知边界（诚实声明）
 //!

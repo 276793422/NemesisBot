@@ -235,7 +235,7 @@ pub struct SharedToolConfig {
     /// `tools.hardware.enabled`，默认 false——桌面/服务器部署不注册，
     /// IoT/嵌入式场景显式开）。
     pub hardware_tools_enabled: bool,
-    /// P8（2026-09-25 三批合并）：GPIO/I2C 地址访问策略（`tools.hardware`
+    /// （2026-09-25 三批合并） GPIO/I2C 地址访问策略（`tools.hardware`
     /// 段，agent_factory 从 config 构造）。None = 内置默认白名单
     /// （可自由寻址空间 0x08-0x77）。loop_tools 桩与 nemesis-tools 真实
     /// 实现共用同一 `HardwarePolicy` 统一定义。

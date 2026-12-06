@@ -1582,7 +1582,7 @@ fn prune_backups_zero_padded_version_ordering() {
 
 #[test]
 fn zip_entry_rel_name_slip_defense() {
-    // P4：slip 防御单点——合法相对路径归一放行，越界形态全拒。
+    // slip 防御单点——合法相对路径归一放行，越界形态全拒。
     assert_eq!(zip_entry_rel_name("src/a.rs"), Some("src/a.rs".to_string()));
     assert_eq!(
         zip_entry_rel_name("src\\a.rs"),
@@ -1612,7 +1612,7 @@ fn zip_entry_rel_name_slip_defense() {
 
 #[test]
 fn parse_backup_name_and_archive_validation() {
-    // P4：引擎产物文件名从尾部解析（prefix 内含 `_`）+ 入口闸拒绝形态。
+    // 引擎产物文件名从尾部解析（prefix 内含 `_`）+ 入口闸拒绝形态。
     let (v, ts) = parse_backup_name("C__code_x_v000003_20261204-153012.123.zip");
     assert_eq!(v, Some(3));
     assert_eq!(ts.as_deref(), Some("20261204-153012.123"));
@@ -1629,7 +1629,7 @@ fn parse_backup_name_and_archive_validation() {
 
 #[tokio::test]
 async fn backup_list_restore_delete_roundtrip() {
-    // P4：备份清单（归属正算 + 版本/时间解析）→ 恢复（旧 meta 回带 +
+    // 备份清单（归属正算 + 版本/时间解析）→ 恢复（旧 meta 回带 +
     // 当前库自动备份 + 第二代伴生清扫）→ 删除（含非法名/不存在拒绝）。
     let stub = StubInvoker::auto().arc();
     let rig = rig(stub.clone());
@@ -1679,7 +1679,7 @@ async fn backup_list_restore_delete_roundtrip() {
         rig.engine.backup_restore(&root_of(&rig), &foreign).is_err(),
         "跨库恢复拒绝"
     );
-    // 孤儿标记（P5）：手放一个异前缀 zip → 清单里 matched=None。
+    // 孤儿标记：手放一个异前缀 zip → 清单里 matched=None。
     let orphan = backup_dir_of(rig._ws.path()).join("orphan_v000001_2026.zip");
     std::fs::write(&orphan, b"z").unwrap();
     let list3 = rig.engine.backups().unwrap();
@@ -1844,7 +1844,7 @@ fn backup_restore_rejects_parked_and_running_meta() {
 
 #[test]
 fn resolve_pair_rejects_workspace_overlap() {
-    // P3（2026-12-04 第二轮自查）：项目目录落在工作区内 → 拒（生成会把
+    // （2026-12-04 第二轮自查） 项目目录落在工作区内 → 拒（生成会把
     // 工作区扫描进库）；info_root ⊆ workspace 是合法形态（隔离部署惯例）。
     let stub = StubInvoker::auto().arc();
     let ws = TempDir::new().unwrap();
@@ -1918,7 +1918,7 @@ async fn estop_release_auto_resumes() {
     assert_eq!(meta.history[0].mode, "full");
 }
 
-// ── 盘点分片（B4 真仓库试点规模根修）─────────────────────────────────────
+// ── 盘点分片（真仓库试点规模根修）─────────────────────────────────────
 
 fn synthetic_listing(dirs: &[&str], files: &[&str]) -> TreeListing {
     TreeListing {

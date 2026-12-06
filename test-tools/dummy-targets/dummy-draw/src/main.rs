@@ -119,7 +119,7 @@ unsafe fn gdi_heartbeat() {
 
 /// 数据推送实现 —— **锚点预埋函数**：
 /// 入口 8×0x90 nop（byte_pattern `90 90 90 90 90 90 90 90`）+
-/// `mov eax, 0x5A6B7C8D` 原始字节（B8 8D 7C 6B 5A，imm_const 锚点）。
+/// `mov eax, 0x5A6B7C8D` 原始字节（8D 7C 6B 5A，imm_const 锚点）。
 /// 两段 .byte 在 x86/x64 都是合法且唯一的编码。
 #[inline(never)]
 unsafe fn push_record(area: *mut DataArea, idx: usize, delta: i64) {
@@ -181,7 +181,7 @@ unsafe fn render_record(area: *const DataArea, idx: usize) -> i64 {
     }
 }
 
-/// M4 超时靶：自旋约 ms 毫秒后返回 ms（call_fn 看门狗 + 单飞拒绝专用）。
+/// 超时靶：自旋约 ms 毫秒后返回 ms（call_fn 看门狗 + 单飞拒绝专用）。
 /// 入口 8×0x90 + `mov eax, 0x00112233`（imm_const 锚 0x112233）。
 #[inline(never)]
 unsafe fn slow_op(ms: u32) -> u32 {
@@ -201,7 +201,7 @@ unsafe fn slow_op(ms: u32) -> u32 {
     ms
 }
 
-/// M4 SEH 靶：volatile 空指针写 → ACCESS_VIOLATION（payload VEH 救援专用，
+/// SEH 靶：volatile 空指针写 → ACCESS_VIOLATION（payload VEH 救援专用，
 /// 宿主必须存活）。入口 8×0x90 + `mov eax, 0x0BADF00D`（imm_const 锚）。
 #[inline(never)]
 unsafe fn crash_op(cookie: u32) -> u32 {
@@ -294,7 +294,7 @@ fn main() {
     println!("LAYOUT={}", if mutate { 2 } else { 1 });
     println!("MAGIC={:#010x}", if mutate { MAGIC_V2 } else { MAGIC_V1 });
     println!("DATA_ADDR={data_addr:#x}");
-    // M4 靶函数运行时入口（stdout 契约；call_fn/hook_set 直用）
+    // 靶函数运行时入口（stdout 契约；call_fn/hook_set 直用）
     println!(
         "FN_PUSH_RECORD={:#x}",
         push_record as unsafe fn(*mut DataArea, usize, i64) as usize

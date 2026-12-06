@@ -15,7 +15,7 @@ fn future_now() -> SystemTime {
     SystemTime::now() + Duration::from_secs(40 * DAY_SECS)
 }
 
-/// temp workspace 夹具：注册表（P1 活跃目录在 / P2 目录消失）+ 四个带
+/// temp workspace 夹具：注册表（活跃目录在 / P2 目录消失）+ 四个带
 /// 归属会话 + 一个对话组会话。返回 workspace 路径。
 ///
 /// - s_p1（project_id=P1，活跃组）→ 不入报告
@@ -131,7 +131,7 @@ fn orphan_and_inactive_reported_active_and_dialogue_skipped() {
     assert_eq!(g.session_count, 2);
     assert_eq!(g.sessions, vec!["s_p2a", "s_p2b"]);
 
-    // 活跃组（P1 目录在）与对话组（无归属）都不在报告。
+    // 活跃组（目录在）与对话组（无归属）都不在报告。
     let s = serde_json::to_string(&report).unwrap();
     assert!(!s.contains("s_p1"), "活跃组不入报告");
     assert!(!s.contains("s_none"), "对话组不入报告");

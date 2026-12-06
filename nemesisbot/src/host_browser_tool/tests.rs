@@ -118,7 +118,7 @@ fn credential_slot_is_text_only() {
 
 #[test]
 fn min_tier_is_big_trusted_input_is_high_risk() {
-    // F20 回归锁：trusted 输入注入是高危面，交付文档承诺「host_browser 恒
+    // 回归锁：trusted 输入注入是高危面，交付文档承诺「host_browser 恒
     // big 档」（供给秩比较 + dispatch 拒低档双闸按 trait 消费）——override
     // 漏写时本闸静默消失，小模型拿到浏览器接管面。
     let t = tool_for_screenshot(std::env::temp_dir());
@@ -300,7 +300,7 @@ fn screenshot_result_is_saved_to_disk_with_path_metadata() {
     assert_eq!(meta.get("bytes"), Some(&json!(bytes.len())));
     assert_eq!(&bytes[0..4], b"\x89PNG");
     assert_eq!(meta.get("session_id"), Some(&json!("b7")));
-    // F12 回归锁：连拍两次文件名必不同（毫秒时间戳会撞名——run_script 连续
+    // 回归锁：连拍两次文件名必不同（毫秒时间戳会撞名——run_script 连续
     // 两步 screenshot 可在同一毫秒内完成，后者覆盖前者；序号后缀保证唯一）。
     let meta2 = t
         .save_screenshot("b7", &result)
@@ -339,7 +339,7 @@ fn script_steps_cap_is_bounded() {
     }
 }
 
-// --- F48 estop 停车契约对称（2026-11-16 十一审）---
+// --- estop 停车契约对称（2026-11-16 十一审）---
 
 #[test]
 fn script_summary_estop_arm_carries_stop_fields_f48() {
@@ -416,7 +416,7 @@ fn dom_action_summary_projects_compact_fields() {
     );
 }
 
-// --- F42 脚本级前置校验（2026-11-16 八审）---
+// --- 脚本级前置校验（2026-11-16 八审）---
 
 #[test]
 fn script_plan_validation_rejects_malformed_without_execution() {
@@ -492,7 +492,7 @@ fn script_plan_validation_accepts_all_basic_actions() {
 
 #[tokio::test]
 async fn run_script_live_orchestrates_type_click_extract() {
-    // D12 核心需求活体验证：真 spawn Edge（无 Edge 诚实 SKIP——同
+    // 核心需求活体验证：真 spawn Edge（无 Edge 诚实 SKIP——同
     // nemesis-browser edge_live 纪律），run_script 编排 navigate→type→
     // click→extract→inspect→snapshot→get_dom 七步全回执，extract 拿到
     // type+click 的效果文本；DOM 三步回执 = 摘要投影（§3.6：tag/open /
@@ -550,7 +550,7 @@ async fn run_script_live_orchestrates_type_click_extract() {
             {"action": "get_dom", "selector": "#d", "max_chars": 500}
         ]
     });
-    // F42：编排签名 = 前置校验产物（ScriptPlan）——生产 execute 链路
+    // 编排签名 = 前置校验产物（ScriptPlan）——生产 execute 链路
     // （validate → pick_alive → run_script）在此镜像。
     let plan = HostBrowserTool::validate_script_plan(&args).expect("plan validation failed");
     let out = t

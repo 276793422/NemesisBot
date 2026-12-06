@@ -761,7 +761,7 @@ fn test_full_config_roundtrip() {
             guardian_model: None,
             doom_loop_approval: false,
             image_downscale: true,
-            // B30 工具结果统一 cap（serde 缺省 8000）——全字段初始化器补齐。
+            // 工具结果统一 cap（serde 缺省 8000）——全字段初始化器补齐。
             tool_result_cap: crate::default_tool_result_cap(),
             // 持续性预算（serde 缺省 2=旧常量行为；显式 0=不限 opt-in）
             // ——全字段初始化器补齐。
@@ -5207,7 +5207,7 @@ fn test_typed_config_map_fields_roundtrip_bytes_deterministic() {
     );
 }
 
-/// （#37 实例级权限）typed SecurityRule 的 `resource` 字段 round-trip：
+/// （实例级权限）typed SecurityRule 的 `resource` 字段 round-trip：
 /// 带实例约束的规则序列化/反序列化后 resource 保持；旧盘 JSON 无此键
 /// 时 serde default 落空串（旧行为字节不变）。
 #[test]
@@ -5247,7 +5247,7 @@ fn test_security_rule_resource_roundtrip() {
 
 #[test]
 fn test_security_config_chains_roundtrip() {
-    // （#38 链式访问控制）chains typed round-trip：带 chains 保存后
+    // （链式访问控制）chains typed round-trip：带 chains 保存后
     // 回读保持逐字段；旧盘 JSON 无 chains 键 → default 空（功能关）。
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.security.json");

@@ -1,4 +1,4 @@
-//! #53 安全事件流（W3 批一，2026-11-20）：统一发射漏斗 + 规则路由 +
+//! #53 安全事件流（批一，2026-11-20）：统一发射漏斗 + 规则路由 +
 //! 双出口（SSE 由 gateway 注册 / webhook 内建直发）+ 防风暴三闸 + jsonl
 //! 落盘。上游真相源：`docs/PLAN/2026-11-20_安全图谱W3运行时运营批计划.md`
 //! §二；上游评估：`docs/REPORT/2026-11-19_智能体安全能力图谱对照评估.md` #53。
@@ -83,7 +83,7 @@ struct HubState {
     rules: Vec<CompiledRule>,
     /// 出口闭包（gateway 注册 SSE；webhook 由 configure 内建注册）。
     outlets: Vec<(String, Arc<dyn Fn(&SecurityAlertEvent) + Send + Sync>)>,
-    /// #56 处置联动 tap（在规则路由**之前**消费原始事件——内置规则只放
+    /// 处置联动 tap（在规则路由**之前**消费原始事件——内置规则只放
     /// critical 全量，HIGH 级事件默认到不了 outlets；executor 自带
     /// enabled/阈值/窗口闸，tap 面只管投递）。gateway 装配期注册。
     response_tap: Option<Arc<dyn Fn(&SecurityAlertEvent) + Send + Sync>>,
@@ -213,7 +213,7 @@ fn compile_rule(r: &AlertRuleConfig) -> Option<CompiledRule> {
     }
     for a in &r.actions {
         if a != "alert" {
-            // #56 处置动作不经规则 actions 接力——执行器以 pre-rule tap
+            // 处置动作不经规则 actions 接力——执行器以 pre-rule tap
             // 形态消费原始事件（自带 enabled/阈值/窗口闸），规则动作面
             // 维持「alert 一种」；其余动作名照旧剥除留痕。
             tracing::warn!(
@@ -270,7 +270,7 @@ pub fn emit(
     ));
 }
 
-/// 带归因发射入口（#56 处置联动用，2026-12-05）。`tool_name`/`target`
+/// 带归因发射入口（处置联动用，2026-12-05）。`tool_name`/`target`
 /// 进事件结构随 jsonl 落盘随出口派发，处置执行器据此定位「该禁谁」。
 /// 其余语义与 [`emit`] 完全同源。
 pub fn emit_attributed(
@@ -295,7 +295,7 @@ pub fn emit_attributed(
 
 /// 完整事件发射（jsonl 回放/测试用）。
 ///
-/// 两段短锁结构（#56 tap 接线后的重构）：锁①只做 enabled 检查 + tap
+/// 两段短锁结构（tap 接线后的重构）：锁①只做 enabled 检查 + tap
 /// 快照，锁外跑 tap（tap 闭包可能做配置读/审计/RPC——严禁持主锁执行）；
 /// 锁②做规则路由/cooldown/budget/jsonl 簿记。tap 在规则路由**之前**
 /// 消费原始事件（不受规则匹配短路影响——HIGH 级事件默认无规则命中，

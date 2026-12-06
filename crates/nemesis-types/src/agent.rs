@@ -284,7 +284,7 @@ pub enum AgentEvent {
         /// 同一回复内的块序号（0 起）——前端按 (session_id, index) 幂等 upsert。
         index: usize,
     },
-    /// N5（2026-10-13 机会项）：交付物登记事件。`present_files` 工具登记的
+    /// （2026-10-13 机会项） 交付物登记事件。`present_files` 工具登记的
     /// 交付物随 assistant 行落盘（chat_log 权威源）后发布；web pump 转 SSE
     /// `deliverables` + WS push `deliverables`（不入 chat_event_log 环——
     /// 历史映射是权威恢复源，环内重放只会重复），前端缓冲挂到即将落地的
@@ -295,7 +295,7 @@ pub enum AgentEvent {
         /// 本 turn 的交付物清单（已按 path 去重；title/note 取最后登记）。
         files: Vec<PresentedFile>,
     },
-    /// L10（2026-10-13 内部专项 T3）provider 流式输出事件。主 turn 的 LLM
+    /// （2026-10-13 内部专项 T3） provider 流式输出事件。主 turn 的 LLM
     /// 调用经流式 lane（provider 支持 `chat_stream` 且 `agents.provider_
     /// stream_events` 开启）时按增量发布；web pump 转 SSE `provider_stream_
     /// event` + WS push——**易逝事件**（EventHub `publish_ephemeral`：不盖
@@ -317,7 +317,7 @@ pub enum AgentEvent {
         /// 自流开始的墙钟（毫秒）——end/error 阶段携带。
         elapsed_ms: Option<u64>,
     },
-    /// 凭据索要卡事件（B4，2026-10-18 凭据 vault §7）：工具槽位 / 模型
+    /// 凭据索要卡事件（2026-10-18 凭据 vault §7）：工具槽位 / 模型
     /// API key 缺凭据时由 WebCredentialBroker 发布；web pump 转 SSE
     /// `credential-requested` 全局广播，前端凭据卡渲染（key_name + reason
     /// 与倒计时）。**全局卡**：无会话字段（凭据是进程级资产，同
@@ -337,7 +337,7 @@ pub enum AgentEvent {
         /// 走原错误路径，不是错误）。
         timeout_secs: u64,
     },
-    /// 凭据已了结事件（B4）。respond 落 vault 成功、用户拒绝或超时后由
+    /// 凭据已了结事件。respond 落 vault 成功、用户拒绝或超时后由
     /// broker 发布；web pump 转 SSE `credential-resolved`——所有窗口据此
     /// 摘除本地凭据卡（与 approval-resolved 同语义）。
     CredentialResolved {
@@ -400,7 +400,7 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cron_job_id: Option<String>,
     },
-    /// B47（2026-12-04）：LLM 请求发起只读观测事件（WASM observer 通道）。
+    /// （2026-12-04） LLM 请求发起只读观测事件（WASM observer 通道）。
     ///
     /// 主 loop 每次向 LLM 发起逻辑请求前（`run_loop.rs` 首呼与 `recovery.rs`
     /// post-hook 重呼，与 `ObserverEvent::LlmRequest` 1:1 对齐）经
@@ -442,7 +442,7 @@ pub enum TodoStatus {
     Completed,
 }
 
-/// N5（2026-10-13 机会项）：`present_files` 工具登记的**交付物**——agent
+/// （2026-10-13 机会项） `present_files` 工具登记的**交付物**——agent
 /// 认为本 turn 的用户应该去看的产物文件（报告/图/导出物）。单一真相源在
 /// nemesis-types（`AgentEvent::DeliverablesRegistered` 载荷 + nemesis-agent
 /// chat_log 的 `deliverables` 字段共用，两处 serde 形态天然一致）；路径
@@ -494,7 +494,7 @@ impl AgentEvent {
             AgentEvent::ExpertDegraded { chat_id, .. } => chat_id,
             // 系统注入行绑定注入会话（web pump 转 receive 帧定向房间）。
             AgentEvent::SystemNotice { chat_id, .. } => chat_id,
-            // B47 LLM 请求发起只读观测事件绑定发起会话。
+            // LLM 请求发起只读观测事件绑定发起会话。
             AgentEvent::LlmRequestStarted { chat_id, .. } => chat_id,
         }
     }
@@ -528,7 +528,7 @@ impl AgentEvent {
             AgentEvent::ExpertDegraded { session_key, .. } => Some(session_key),
             // 系统注入行绑注入会话。
             AgentEvent::SystemNotice { session_key, .. } => Some(session_key),
-            // B47 LLM 请求发起只读观测事件绑发起会话。
+            // LLM 请求发起只读观测事件绑发起会话。
             AgentEvent::LlmRequestStarted { session_key, .. } => Some(session_key),
         }
     }
@@ -560,7 +560,7 @@ impl AgentEvent {
     }
 }
 
-/// 审批响应端 trait（M7，devtool-upgrade 阶段 5）。
+/// 审批响应端 trait（devtool-upgrade 阶段 5）。
 ///
 /// 与 `nemesis_security::auditor::ApprovalManager`（auditor → manager 方向，
 /// 同步阻塞等结果）互补：本 trait 是 WSAPI → manager 方向——dashboard 审批卡
@@ -572,7 +572,7 @@ pub trait ApprovalResponder: Send + Sync {
     /// `Err`=请求不存在（已超时清理、已裁决过、或 manager 未装配）。
     /// `always`=批准并记住（F3：写入「总是允许」规则表，同 pattern 之后
     /// 自动放行；仅 approved=true 且层级安全门放行时生效，否则忽略）。
-    /// `task_scope`（#40 任务粒度回收）=`always` 的作用域变体：规则只对
+    /// `task_scope`（任务粒度回收）=`always` 的作用域变体：规则只对
     /// 本会话生效（scope 由服务端从 pending 条目 session_key 派生，客户端
     /// 只送旗标——无信任面）；与 `always` 同设时 task_scope 胜（更窄作用域
     /// = 更安全方向）。仅 approved=true 且层级安全门放行时生效。session_key
@@ -591,14 +591,14 @@ pub trait ApprovalResponder: Send + Sync {
     /// 当前等待裁决的审批请求元数据列表（前端刷新/恢复用）。
     fn pending(&self) -> Vec<serde_json::Value>;
 
-    /// L07（2026-11-01）终局清理：关闭**全部**未决卡（estop 触发 / agent
+    /// （2026-11-01） 终局清理：关闭**全部**未决卡（estop 触发 / agent
     /// loop 停止）。每张卡效果恒等于拒绝（清理绝不产生批准）+ 审计留痕。
     /// 返回关闭数。默认空实现 = 既有实现（IM 卡 / 测试 stub）零改动。
     fn resolve_orphans(&self, _reason: &str) -> usize {
         0
     }
 
-    /// L07 终局清理（定向版）：只关闭指定会话的未决卡（会话 clear）。
+    /// 终局清理（定向版）：只关闭指定会话的未决卡（会话 clear）。
     /// session_key 为空的卡不命中（空键卡只在全量清理时关闭）。
     fn resolve_orphans_for_session(&self, _session_key: &str, _reason: &str) -> usize {
         0
@@ -625,7 +625,7 @@ pub trait ApprovalResponder: Send + Sync {
     }
 }
 
-/// B8（提问两形态）：表单字段定义（question 工具 form 形态的单个字段）。
+/// （提问两形态） 表单字段定义（question 工具 form 形态的单个字段）。
 /// 序列化形态对齐工具 schema（`type` 键）与前端渲染需求。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionField {
@@ -645,7 +645,7 @@ pub struct QuestionField {
     pub options: Vec<String>,
 }
 
-/// F7（devtool-upgrade 阶段 5）：单次结构化提问请求（question 工具 →
+/// （devtool-upgrade 阶段 5） 单次结构化提问请求（question 工具 →
 /// broker 方向的载荷）。`question_id` 由工具侧生成（进程内自增，如 `q-1`）。
 #[derive(Debug, Clone)]
 pub struct QuestionRequest {
@@ -656,7 +656,7 @@ pub struct QuestionRequest {
     pub options: Vec<String>,
     /// `true` = 用户可多选；`false` = 单选。
     pub multi: bool,
-    /// B8：表单字段；**空 = 选项形态**（legacy 单/多选），非空 = 表单形态
+    /// 表单字段；**空 = 选项形态**（legacy 单/多选），非空 = 表单形态
     /// （此时 `options`/`multi` 不参与语义）。
     pub fields: Vec<QuestionField>,
     /// 提问所属会话（事件透传给前端）。
@@ -672,8 +672,8 @@ pub struct QuestionRequest {
     pub bypass_auto_approve: bool,
 }
 
-/// F7：提问结局。`Answered` 携带用户选中项（单选恰一项，均为工具给过的
-/// 选项原文）；`AnsweredForm`（B8）携带表单作答（键=字段 key，值=文本或
+/// 提问结局。`Answered` 携带用户选中项（单选恰一项，均为工具给过的
+/// 选项原文）；`AnsweredForm`携带表单作答（键=字段 key，值=文本或
 /// 选中项原文；可选空值字段已剔除）；`Timeout` = 窗口内无人作答（工具侧
 /// 回灌「按最佳判断继续」，不是错误）；`Cancelled`（循环干预阶梯，
 /// 2026-10-24）= 急停触发时 broker 对全部 pending 提问的强制了结
@@ -687,7 +687,7 @@ pub enum QuestionOutcome {
     Cancelled,
 }
 
-/// 结构化提问发起端 trait（F7，question 工具 → broker 方向）。
+/// 结构化提问发起端 trait（question 工具 → broker 方向）。
 ///
 /// 与 [`ApprovalResponder`]（WSAPI → manager 方向）互补，实现方
 /// （nemesisbot 的 `WebQuestionBroker`）同时实现两者。同步阻塞语义
@@ -700,7 +700,7 @@ pub trait QuestionAsker: Send + Sync {
     fn ask(&self, request: QuestionRequest) -> Result<QuestionOutcome, String>;
 }
 
-/// 结构化提问响应端 trait（F7，WSAPI → broker 方向）。放在 nemesis-types
+/// 结构化提问响应端 trait（WSAPI → broker 方向）。放在 nemesis-types
 /// 让 nemesis-web 经 agent_loop 槽触达（同 [`ApprovalResponder`] 先例）。
 pub trait QuestionResponder: Send + Sync {
     /// 送出用户作答（选项形态）。`Ok(true)` = 送达（先到先得）；`Err` =
@@ -709,7 +709,7 @@ pub trait QuestionResponder: Send + Sync {
     /// 对表单形态的请求诚实报错（表单须走 [`QuestionResponder::respond_form`]）。
     fn respond(&self, question_id: &str, selected: Vec<String>) -> Result<bool, String>;
 
-    /// B8（提问两形态）：送出用户表单作答（`values` 键=字段 key，值=文本
+    /// （提问两形态） 送出用户表单作答（`values` 键=字段 key，值=文本
     /// 或选中项原文）。校验语义同 [`QuestionResponder::respond`]：`Ok(true)`
     /// = 送达；`Err` = 请求不存在 / 载荷非法（未知键/必填空值/select 非候
     /// 选——校验失败时请求留在 pending，用户可修正重试）。对选项形态的
@@ -735,7 +735,7 @@ pub trait QuestionResponder: Send + Sync {
     }
 }
 
-/// B4（2026-10-18 凭据 vault §7）：单次凭据索要请求（触发点 → broker 方向
+/// （2026-10-18 凭据 vault §7） 单次凭据索要请求（触发点 → broker 方向
 /// 的载荷）。触发点 = recovery Auth 臂（模型 API key 401/403）与 connector
 /// 工具必需凭据槽位缺失；`key_name` 是 vault 别名（bare，无 `vault:`
 /// 前缀）。
@@ -754,7 +754,7 @@ pub struct CredentialRequest {
     pub timeout_secs: u64,
 }
 
-/// B4：凭据索要结局。**通道只传裁决不传值**——`Stored` 表示用户已提交且
+/// 凭据索要结局。**通道只传裁决不传值**——`Stored` 表示用户已提交且
 /// broker 已把值落 vault（调用方原地重解析即续行）；值从不经本通道。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialOutcome {
@@ -764,7 +764,7 @@ pub enum CredentialOutcome {
     Denied,
 }
 
-/// 凭据索要发起端 trait（B4，触发点 → broker 方向）。
+/// 凭据索要发起端 trait（触发点 → broker 方向）。
 ///
 /// 与 [`CredentialResponder`]（WSAPI → broker 方向）互补，实现方
 /// （nemesisbot 的 `WebCredentialBroker`）同时实现两者。同步阻塞语义
@@ -777,7 +777,7 @@ pub trait CredentialBroker: Send + Sync {
     fn request_credential(&self, request: &CredentialRequest) -> Result<CredentialOutcome, String>;
 }
 
-/// 凭据索要响应端 trait（B4，WSAPI → broker 方向）。
+/// 凭据索要响应端 trait（WSAPI → broker 方向）。
 ///
 /// respond 侧职责：**先落 vault 再送裁决**——值经本 trait 进入 broker 后
 /// 立即写 vault（force 语义=卡片提交即显式轮换意图），成功才回 `Stored`；

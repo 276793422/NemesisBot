@@ -227,7 +227,7 @@ impl ProjectLoopManager {
     /// lenient 读（空表），目录消失的项目 warn + skip 不炸启动。同时从
     /// meta sidecar 扫出归属索引。
     pub fn start_all(&self) {
-        // B38（P1-2）孤儿组老化：先 sweep 再 spawn——超 TTL
+        // （P1-2） 孤儿组老化：先 sweep 再 spawn——超 TTL
         // （默认 7 天，projects.orphan_ttl_secs；0=关）的缺失目录条目自动
         // 解除分组，不再为死项目建 loop。与手动移除同语义：会话数据与项目
         // 目录内文件零删除（会话落「已移除」灰组），重新注册同名项目自动
@@ -1735,7 +1735,7 @@ fn conflict_cancel_outbound(
 /// 盖，web.rs 投影出的 receive 帧缺 `session_id` 字段。前端 L6++ 按帧归属
 /// 过滤+清算 busy 的 D-3 路径因此失效：报错气泡落进「当前打开的面板」而非
 /// 归属会话，面板在别的会话时还会清算错会话的 busy（归属会话 busy 悬挂到
-/// B2 硬上限）。与 loop 侧全部出站路径（admission/compact/rate_limit/
+/// 硬上限）。与 loop 侧全部出站路径（admission/compact/rate_limit/
 /// loop_continuation 均带 `session_key: Some(完整键)`）对齐；server.rs 剥
 /// `agent:main:session:` 前缀后投影 session_id。空键（无会话锚的通道消息
 /// ——项目归属只可能来自 web 会话绑定，实践中恒非空）保持缺省，不造

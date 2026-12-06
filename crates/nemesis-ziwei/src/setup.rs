@@ -1,4 +1,4 @@
-//! setup —— 配置期引擎 SetupManager（M3，总控 §5.1 / `docs/PLAN/2026-10-23_紫微系统M3配置期引擎技术方案.md`）。
+//! setup —— 配置期引擎 SetupManager（总控 §5.1 / `docs/PLAN/2026-10-23_紫微系统M3配置期引擎技术方案.md`）。
 //!
 //! 六步向导的 bot 侧状态机：选目标 → 快照 → 分析 → 候选/差分 → 标注 → 提交。
 //! 分析计算全在 [`nemesis_ziwei_rev`]（纯函数、进程无关）；本模块只做编排：
@@ -7,7 +7,7 @@
 //! draft 纪律（不走 `ProfileStore::save`）：draft 允许中途形态（tools 空、
 //! functions 空），全量校验只在 commit 时跑；commit = validate → 迁移到
 //! `workspace/ziwei/profiles/<id>/`（ProfileStore 写 profile.json + anchors.json）
-//! → setup 快照迁移到 profile 名下（M5 找回消费）→ 删 draft 目录。
+//! → setup 快照迁移到 profile 名下（找回消费）→ 删 draft 目录。
 //!
 //! 单向导会话：同一 gateway 进程同时只允许一个活跃 draft（`select_target`
 //! 幂等拒绝）。状态在内存；gateway 重启后 draft 目录仍在——`analyze` 可重算
@@ -102,16 +102,16 @@ struct AnalysisCache {
     exports: Vec<pe::Export>,
     /// .pdata 异常表（None = 无该数据目录；pe 查询/pdata 对账消费）。
     pdata: Option<Vec<(u32, u32)>>,
-    /// CFG 合法间接调用目标表（B2 存表；v2 池 vtable 先验，查询面暂不暴露）。
+    /// CFG 合法间接调用目标表（存表；v2 池 vtable 先验，查询面暂不暴露）。
     #[allow(dead_code)] // v2 池消费（summary 对账面已用界内计数）
     cfg_funcs: Vec<u32>,
-    /// TLS 回调 RVA（B2；None = 目录缺席；pe tls 查询消费）。
+    /// TLS 回调 RVA（None = 目录缺席；pe tls 查询消费）。
     tls_callbacks: Option<Vec<u32>>,
-    /// Debug 目录（B2；PDB 路径白送语义；pe debug 查询消费）。
+    /// Debug 目录（PDB 路径白送语义；pe debug 查询消费）。
     debug: Option<pe::DebugInfo>,
-    /// Rich 头工具链指纹（B2；pe rich 查询消费）。
+    /// Rich 头工具链指纹（pe rich 查询消费）。
     rich: Option<pe::RichInfo>,
-    /// 重定位表（B2 存表；v2 池 vtable 扫描先验，查询面不暴露）。
+    /// 重定位表（存表；v2 池 vtable 扫描先验，查询面不暴露）。
     #[allow(dead_code)] // v2 池消费
     relocs: Option<pe::RelocTable>,
     #[allow(dead_code)] // M5 找回实装时消费（rescan 需要 arch）
@@ -603,14 +603,14 @@ impl SetupManager {
         let set = funcs::recover(arch, &img, &seeds, &sled_seeds, bounds);
         let mut imports = pe::parse_imports_file(&exe_file, &img.pe).unwrap_or_default();
         // 延迟导入并入同形清单：xref 的 call [iat] 归因与 import_dlls 计数
-        // 自动覆盖 dd[13]（B2 失名补全）。
+        // 自动覆盖 dd[13]（失名补全）。
         let delay = pe::parse_delay_imports_file(&exe_file, &img.pe).unwrap_or_default();
         imports.extend(delay);
         let idx = xref::build(&img, &set, &imports);
         let reverse = xref::build_reverse(&idx, &set);
         let crt = crtsigs::fold(&img, &set, &imports);
 
-        // B2 目录解析面（缓存进 AnalysisCache；pe tls/debug/rich 查询与
+        // 目录解析面（缓存进 AnalysisCache；pe tls/debug/rich 查询与
         // v2 池消费）。pdata/exports 单独取全量清单（对账与 pe 查询要
         // 未过滤形态——供给器里那份是界内过滤后的）。
         let exports = pe::parse_exports_file(&exe_file, &img.pe).unwrap_or_default();
@@ -632,7 +632,7 @@ impl SetupManager {
                 .collect::<std::collections::BTreeSet<u32>>()
                 .len()
         });
-        // CFG 对账（B2）：CFG 表声明为合法间接调用目标的界内起点数 vs
+        // CFG 对账：CFG 表声明为合法间接调用目标的界内起点数 vs
         // discovered——guard:cf 目标上两者应高度一致，差值即漏网线索。
         let cfg_funcs_inb = cfg_funcs
             .iter()
@@ -806,7 +806,7 @@ impl SetupManager {
         self.with_analysis(workspace, f).and_then(|r| r)
     }
 
-    // ── 查询面（B1 计划 §2/§3 Phase B）：只读、无审批、有界返回 ─────────
+    // ── 查询面（计划 §2/§3 Phase B）：只读、无审批、有界返回 ─────────
 
     /// disasm：函数体反汇编投影（体内地址自动按起点 + 注记；无主地址诚实报错）。
     pub fn query_disasm(
@@ -1905,7 +1905,7 @@ impl SetupManager {
             .get("note")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        // B4：参数签名（LLM 推断的参数数/类型/描述——define_tool/call_fn 消费）。
+        // 参数签名（LLM 推断的参数数/类型/描述——define_tool/call_fn 消费）。
         let params_in = data.get("params").and_then(|v| v.as_array());
         let args: Vec<ArgSpec> = match params_in {
             None => Vec::new(),
@@ -2328,7 +2328,7 @@ impl SetupManager {
         // 用户毫无线索（旧实现 `let _`）。
         let mut cleanup_warnings: Vec<String> = Vec::new();
 
-        // setup 快照迁到 profile 名下（M5 找回消费）
+        // setup 快照迁到 profile 名下（找回消费）
         let setup_dir = workspace.join("ziwei").join("setup").join(&info.profile_id);
         let setup_snaps = setup_dir.join("snapshots");
         let target_snaps = store.snapshots_dir(&info.profile_id);

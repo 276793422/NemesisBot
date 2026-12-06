@@ -352,7 +352,7 @@ async fn todowrite_reports_sessions_dir_creation_failure() {
     let err = tool
         .execute(
             &todo_args(),
-            // v3 双根感知（D21）：不分配档 workflow-node 键才走平面位
+            // v3 双根感知：不分配档 workflow-node 键才走平面位
             // （ws/sessions 才是真实写触点，破坏注入才有效）。
             &RequestContext::new("web", "c", "u", "workflow:covw6a"),
         )
@@ -372,7 +372,7 @@ async fn todowrite_overwrites_corrupt_existing_file() {
     let sessions = tmp.path().join("sessions");
     std::fs::create_dir_all(&sessions).unwrap();
     // 模拟旧固定临时名互踩产出的撕裂档：非法 UTF-8 + 截断 JSON。
-    // v3 双根感知（D21）：不分配档 workflow-node 键走平面位。
+    // v3 双根感知：不分配档 workflow-node 键走平面位。
     std::fs::write(sessions.join("todo_workflow_covw6b.json"), b"\xde\xad{torn").unwrap();
     let tool = todo_tool(tmp.path());
     tool.execute(
@@ -389,7 +389,7 @@ async fn todowrite_overwrites_corrupt_existing_file() {
 async fn todowrite_reports_rename_failure_when_target_is_dir() {
     let tmp = tempfile::tempdir().unwrap();
     let sessions = tmp.path().join("sessions");
-    // v3 双根感知（D21）：不分配档 workflow-node 键走平面位，目录占位
+    // v3 双根感知：不分配档 workflow-node 键走平面位，目录占位
     // 挡住真实写触点。
     std::fs::create_dir_all(sessions.join("todo_workflow_covw6c.json")).unwrap();
     let tool = todo_tool(tmp.path());

@@ -306,7 +306,7 @@ pub fn create_provider(cfg: &FactoryConfig) -> Result<Arc<dyn LLMProvider>, Stri
         });
     }
 
-    // extra_body 仅 HttpCompat lane 消费（U1 强度翻译逃生舱）；其他 lane
+    // extra_body 仅 HttpCompat lane 消费（强度翻译逃生舱）；其他 lane
     // 显式配置 = 配置对该 lane 无效，同款进程内一次 WARN，行为照旧。
     static EXTRA_BODY_WARN: std::sync::Once = std::sync::Once::new();
     if !cfg.extra_body.is_null() && !matches!(sel.provider_type, ProviderType::HttpCompat) {

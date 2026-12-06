@@ -968,7 +968,7 @@ async fn dashboard_session_key_still_injects_session_id() {
     pump.abort();
 }
 
-// B47（2026-12-04）：LlmRequestStarted 仅服务 WASM observer 事件泵，web
+// （2026-12-04） LlmRequestStarted 仅服务 WASM observer 事件泵，web
 // 事件泵显式 continue 忽略——不得发 WS 帧、不得进 SSE hub、不得污染
 // chat_event_log 补拉环。
 #[tokio::test]

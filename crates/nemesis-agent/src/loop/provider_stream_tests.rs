@@ -475,7 +475,7 @@ async fn wrapper_error_path_emits_error_frame() {
 }
 
 // ===========================================================================
-// B3（2026-11-09）思考流相位：think_start（惰性首发）→ think_delta* →
+// （2026-11-09） 思考流相位：think_start（惰性首发）→ think_delta* →
 // think_end（finish/error 收口）。与正文流共用同一 seq 计数器（流内全局
 // 单调）；纯思考流（零正文）finish 走 think-only 臂——正文 end 帧不发，
 // think_end 照常收口；reset_for_new_stream 清思考相位状态。

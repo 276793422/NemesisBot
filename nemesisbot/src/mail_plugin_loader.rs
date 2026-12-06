@@ -71,7 +71,7 @@ static HANDLE: OnceLock<MailPluginHandle> = OnceLock::new();
 /// 锁内无重入路径（mail_init_json / server_start 均不再进 load）。
 static LOAD_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-/// 通知分发槽（B3 注入；None = tracing 留痕）。
+/// 通知分发槽（注入；None = tracing 留痕）。
 type NotifySink = Arc<dyn Fn(&str) + Send + Sync>;
 static NOTIFY_IN_SINK: RwLock<Option<NotifySink>> = RwLock::new(None);
 static NOTIFY_SENT_SINK: RwLock<Option<NotifySink>> = RwLock::new(None);
@@ -86,7 +86,7 @@ pub fn set_notify_sent_sink(sink: NotifySink) {
     *NOTIFY_SENT_SINK.write() = Some(sink);
 }
 
-/// 审计分发槽（B3 注入安全审计链；None = tracing 留痕）。参数 = (event, detail)。
+/// 审计分发槽（注入安全审计链；None = tracing 留痕）。参数 = (event, detail)。
 type AuditSink = Arc<dyn Fn(&str, &str) + Send + Sync>;
 static AUDIT_SINK: RwLock<Option<AuditSink>> = RwLock::new(None);
 

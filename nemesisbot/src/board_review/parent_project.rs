@@ -202,7 +202,7 @@ pub(super) async fn review_parent_issue(
         // 面；返工承接有自己的轮数预算）。
         &[],
     );
-    // 交付形态注记（D2，2026-12-01）：父单汇总覆盖的子单交付同为落盘
+    // 交付形态注记（2026-12-01）：父单汇总覆盖的子单交付同为落盘
     // 形态，档位解析与子单同源（单据显式 > 项目档 > 默认本地）。
     if let Some(note) = super::render_execution_form_note(super::effective_execution(
         parent.execution,
@@ -1085,7 +1085,7 @@ pub(super) async fn review_project_completion(
         // 项目收口不走跨轮缺口清账（同父单口径）。
         &[],
     );
-    // 交付形态注记（D2，2026-12-01）：项目执行团队档直读（v29 列）。
+    // 交付形态注记（2026-12-01）：项目执行团队档直读（v29 列）。
     if let Some(note) = super::render_execution_form_note(project.execution) {
         prompt.push_str(&note);
     }
@@ -1597,7 +1597,7 @@ pub(super) fn apply_project_review_outcome(
     Ok(())
 }
 
-/// AutoAccept 收货 + settle 联动（#0 断链修复）：评论「自动收货」→
+/// AutoAccept 收货 + settle 联动（断链修复）：评论「自动收货」→
 /// 落 done → **必须**走 `on_issue_settled`（父单状态同步 + 依赖子单补派）
 /// ——与 WSAPI issue.status 落 done/cancelled 同一权威定义；漏调即
 /// 断链（子单 done 后续依赖子单永不派发、父单永不收口）。独立成 fn 供

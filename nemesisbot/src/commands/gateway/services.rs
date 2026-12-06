@@ -647,7 +647,7 @@ pub(crate) async fn init_services(
                 }
             })
         });
-        // #53/#56/#12/#54/#55 装配块（W3 批）：security × compliance 双闸
+        // 装配块（批）：security × compliance 双闸
         //（批 0 编译裁剪 2026-12-06）——事件流/处置联动/基线循环/行为基线
         // 消费 nemesis-security compliance 射程模块（alert/baseline/
         // behavior）与 security_response（同双闸）。security-only 组合下
@@ -695,7 +695,7 @@ pub(crate) async fn init_services(
                     }
                 }
             });
-            // #56 处置联动执行器（W3 批一）：pre-rule tap 消费告警事件
+            // 处置联动执行器（批一）：pre-rule tap 消费告警事件
             //（内置规则只放 critical，HIGH 级触发面默认无规则命中——执行器
             // 自带 enabled/阈值/窗口闸）。缺省全关（config
             // security.response.enabled）。槽族：cluster 晚绑槽（身份事件
@@ -712,7 +712,7 @@ pub(crate) async fn init_services(
                 ctx.skills_loader_arc.clone(),
                 ctx.outbound_dlp_slot.clone(),
             );
-            // #12 环境基线核查循环（W3 批二 2026-12-05）：启动延迟 15s 首跑
+            // 环境基线核查循环（批二 2026-12-05）：启动延迟 15s 首跑
             //（等 web/cluster 端口 bind——装配点早于 Step 17 web 启动，不宽限
             // 会假警「声明端口未监听」）+ 周期循环（缺省 24h；0=缺省）。
             // enabled=false 两路都不跑；WSAPI/CLI manual 不受闸（显式意志）。
@@ -802,7 +802,7 @@ pub(crate) async fn init_services(
                     );
                 }
             }
-            // #54 行为统计基线循环（W5 2026-12-05）：审计链 → 7 天滚动基线
+            // 行为统计基线循环（2026-12-05）：审计链 → 7 天滚动基线
             // → 阈值偏离告警。启动延迟 60s 首跑（启动期审计链尚在积累，且
             // 避开装配 IO 风暴——样本闸只防告警不省 IO）+ 周期循环（缺省
             // 1h；0=缺省）。enabled=false 两路都不跑；WSAPI/CLI manual 不受
@@ -843,7 +843,7 @@ pub(crate) async fn init_services(
                             let cfg =
                                 nemesis_config::BehaviorBaselineConfig::read_from(&b_cfg_path)
                                     .unwrap_or_default();
-                            // #55 用户维度与全局共用同一份配置快照（先克隆——
+                            // 用户维度与全局共用同一份配置快照（先克隆——
                             // cfg 随第一个闭包 move）。
                             let cfg_u = cfg.clone();
                             let ws = b_ws.clone();
@@ -864,7 +864,7 @@ pub(crate) async fn init_services(
                                 ),
                                 Err(e) => warn!("[behavior-baseline] 执行任务中断: {e}"),
                             }
-                            // #55 UEBA：同一 tick 顺序跑用户维度切片（同一份链
+                            // UEBA：同一 tick 顺序跑用户维度切片（同一份链
                             // 家族读取的进程外重复成本可忽略——链文件已在 OS 页
                             // 缓存；同 trigger 同报告目录族）。
                             let ws = b_ws.clone();
@@ -1053,7 +1053,7 @@ pub(crate) async fn init_services(
                     }
                 });
 
-                // 资产盘点快照周期刷新（W1 #11+#6–10 AI-BOM）：启动即刷
+                // 资产盘点快照周期刷新（#11+#6–10 AI-BOM）：启动即刷
                 // 一次 + 每 `assets.inventory_refresh_secs` 刷一次（0 = 只
                 // 启动一次）。跑在 web bind 之后——RUNNING_APP_STATE 在
                 // start() 内先于 bind 落槽，此处 running_app_state() 必有

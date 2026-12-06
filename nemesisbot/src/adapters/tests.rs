@@ -631,7 +631,7 @@ mod r10 {
             bus.publish_inbound(r10_inbound(i));
         }
         // 当前线程 runtime：轮转让 bridge 消化背压（第一次 recv 即 Lagged
-        // 分支 total_dropped += n；随后 Ok(#2) 穿过桥入 mpsc；agent 任务
+        // 分支 total_dropped += n；随后 Ok 穿过桥入 mpsc；agent 任务
         // run_bus_arc 也被真实轮询——mock provider 单轮即收尾）。
         for _ in 0..200 {
             tokio::task::yield_now().await;

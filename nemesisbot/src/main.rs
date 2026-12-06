@@ -165,7 +165,7 @@ mod estop_follower;
 /// rules 管理命令在所有平台可用）。
 #[cfg(feature = "eval")]
 mod eval_assessor;
-/// #24 自动加固（W5 安全图谱）：eval 风险结论 → LLM 加固建议生成/落盘/
+/// 自动加固（安全图谱）：eval 风险结论 → LLM 加固建议生成/落盘/
 /// 人工确认写回。模块本体纯逻辑跨平台（apply 是纯文件操作），生成侧
 /// 只被 Windows-only 的 eval 评估链调用。eval × compliance 双闸（批 0
 /// 编译裁剪 2026-12-06）：W5 合规增强包射程——eval-only 组合下整模块缺席。
@@ -253,7 +253,7 @@ mod loop_state_tool;
 /// 暴露给 Claude Code / Cursor 等客户端；式装配与 gateway 同源
 /// （安全 8 层全量生效，MCP 出口不是安全旁路）。
 mod mcp_serve;
-/// #47 记忆投毒隔离的内容闸桥（W2 批三）：注入检测 + eval 规则双信号
+/// 记忆投毒隔离的内容闸桥（批三）：注入检测 + eval 规则双信号
 /// 扫描，挂 `MemoryManager::set_content_gate`——可疑记忆入库隔离留取证。
 #[cfg(all(feature = "memory", feature = "security"))]
 mod memory_content_gate;
@@ -317,7 +317,7 @@ mod review_ledger;
 /// 与 commands::security 同闸。
 #[cfg(feature = "security")]
 mod security_calibrate;
-/// #56 处置联动执行器（W3 批一）：#53 安全事件流 pre-rule tap 消费面——
+/// 处置联动执行器（批一）：#53 安全事件流 pre-rule tap 消费面——
 /// 窗口阈值判定 + 四动作（看板评论/worker 暂停派发/自动禁插件/自动禁
 /// 技能）+ 审计留痕 + 集群 pause/resume RPC handler 构造。缺省全关。
 /// security × compliance 双闸（批 0 编译裁剪 2026-12-06）：消费
@@ -331,13 +331,13 @@ mod security_setup;
 /// 人类闸=编排内 CRITICAL 审批卡）。主 loop 专属注册，编译闸=selfupdate。
 #[cfg(feature = "selfupdate")]
 mod selfupdate_tool;
-/// B38：残留会话组归档提示 sweep——灰组（项目已移除）/ inactive 组
+/// 残留会话组归档提示 sweep——灰组（项目已移除）/ inactive 组
 /// （注册表在、项目目录消失）纯扫描 + 报告（logs/maintenance/
 /// session-groups.json），零删除（会话是用户数据），启动扫一次 + 每 6h 一拍。
 mod session_group_sweeper;
 /// 会话执行统计聚合器（事件泵 + loop sink + 读侧）。
 mod session_stats;
-/// 静态加密（#59，W3 批二）装配点：`security.storage_encryption` 配置 →
+/// 静态加密（批二）装配点：`security.storage_encryption` 配置 →
 /// DEK provision（vault:storage/<component>）+ provider 注册。security ×
 /// compliance 双闸（批 0 编译裁剪 2026-12-06）：vault 宿主（security）+
 /// nemesis-utils::storage_enc 真实现（compliance；utils 侧裁剪态以 no-op
@@ -1232,7 +1232,7 @@ async fn run_command(cli: Cli) -> Result<()> {
             let use_default = default || args.iter().any(|a| a == "default");
             let home = common::resolve_home(cli.local);
 
-            // `onboard template <场景>`（#5 安全模板）：分级 × 场景安全预设。
+            // `onboard template <场景>`（安全模板）：分级 × 场景安全预设。
             if let Some(pos) = args.iter().position(|a| a == "template") {
                 let scenario_str = args.get(pos + 1).map(String::as_str).unwrap_or("");
                 let scenario =

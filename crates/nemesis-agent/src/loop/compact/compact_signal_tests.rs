@@ -350,7 +350,7 @@ async fn force_adoption_clears_stale_provider_signal() {
 }
 
 // ---------------------------------------------------------------------------
-// B2 实报锚定：锚点 + 增量信号（compact_signal_components 单一真相源）
+// 实报锚定：锚点 + 增量信号（compact_signal_components 单一真相源）
 // ---------------------------------------------------------------------------
 
 /// 锚点 + 增量精确断言：note(tokens=90, at_len=8) 锚点新鲜 → signal = 实报
@@ -1047,10 +1047,10 @@ async fn noop_prefix_gate_blocks_then_opens_as_history_grows() {
 }
 
 // ---------------------------------------------------------------------------
-// B17（2026-11-08 七轮调研落地批次③）：任务边界压缩——轮末触发点提前
+// （2026-11-08 七轮调研落地批次③） 任务边界压缩——轮末触发点提前
 // ---------------------------------------------------------------------------
 
-/// B17 配置助手：keep + `agents.defaults.compact_boundary` 开关二合一
+/// 配置助手：keep + `agents.defaults.compact_boundary` 开关二合一
 /// （`boundary=None` = 键不写 = 缺省 off；条目带 context_window=100 →
 /// trigger=75、soft=50）。
 fn boundary_config(tag: &str, keep: usize, boundary: Option<bool>) -> std::path::PathBuf {
@@ -1216,7 +1216,7 @@ async fn b17_below_soft_no_trigger_even_boundary_on() {
 // 轮顶压力闸（2026-11-27 turn 中途自动压缩）：at_turn_end=false 轴分离
 // ---------------------------------------------------------------------------
 
-/// B17 开启 + 轮顶调用点 + 信号落 [soft, trigger) 区间 → 不触发：
+/// 开启 + 轮顶调用点 + 信号落 [soft, trigger) 区间 → 不触发：
 /// 中途压缩恒用标准触发位，不参与轮末 soft 提前（B17 用户不会在 50%
 /// 窗口被频繁中间压缩）。同一历史 + at_turn_end=true 即触发
 /// （b17_boundary_on_compacts_at_soft_band 已钉）。
@@ -1248,7 +1248,7 @@ async fn round_top_ignores_b17_soft_band() {
     let _ = std::fs::remove_file(&cfg_path);
 }
 
-/// B17 开启 + 轮顶调用点 + 信号达标准触发位 → 照常触发：轴分离只收窄
+/// 开启 + 轮顶调用点 + 信号达标准触发位 → 照常触发：轴分离只收窄
 /// 触发窗口（soft 之下不压），不吞标准触发位之上的正常中途压缩。
 #[tokio::test]
 async fn round_top_uses_standard_trigger_even_boundary_on() {

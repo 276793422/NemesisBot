@@ -345,7 +345,7 @@ async fn agt_replay_explicit_request_id_without_round_envelope() {
     assert!(note.contains("没有此轮次"), "note: {note}");
 }
 
-// v3 批次 3（B6）读侧跟进回归锁：树内会话的报文住在会话 `llm/`（meta 锚
+// v3 批次 3读侧跟进回归锁：树内会话的报文住在会话 `llm/`（meta 锚
 // 解析），replay_verify 自动匹配必须先扫 llm/ 命中——此前单臂只扫
 // request_logs 一级，定形入树会话的重放定位失明（no_recording）。
 #[tokio::test]
@@ -739,7 +739,7 @@ fn agt_audit_chain_segment_collection_arms() {
 #[cfg(feature = "security")]
 #[test]
 fn agt_audit_chain_envelope_lines_skipped_in_direct_reader() {
-    // #59 静态加密：直读者逐行 decrypt_line——明文行零拷贝放行（既有
+    // 静态加密：直读者逐行 decrypt_line——明文行零拷贝放行（既有
     // 断言不漂移）；信封行 ct 为乱码（无论 provider 态 AEAD 必失败或
     // 解出非 UTF-8 → 原串放行）+ 损坏 nonce（长度非法，解码侧闸拦，
     // 不炸读者进程）→ 解析失败 = 诚实跳过，不误计。

@@ -278,7 +278,7 @@ pub struct OperationRequest {
     /// 升级只覆盖「本会放行」的判定。
     #[serde(default)]
     pub force_approval: Option<String>,
-    /// （#37 实例级权限）请求携带的资源实例身份（`skill:<slug>` /
+    /// （实例级权限）请求携带的资源实例身份（`skill:<slug>` /
     /// `mcp:<server>` / `plugin:<slug>`；空 = 身份不明或工具无实例面）。
     /// 实例规则（rule.resource 非空）只打身份匹配的请求——身份缺席时
     /// 实例规则不命中，无约束规则维持旧行为。
@@ -506,7 +506,7 @@ impl SecurityAuditor {
         }
     }
 
-    /// #41 通用授权决策器（W5 2026-12-05）：漂移升格审批——turn_guard
+    /// 通用授权决策器（2026-12-05）：漂移升格审批——turn_guard
     /// 漂移信号（会话内 (tool,error) 签名连击）+ #2 分级档位达升格阈值时，
     /// 规则层/guardian 双放行的高危操作改为**人工审批**（上下文感知动态
     /// 权限的整合消费点）。裁决落审计（同 guardian 两变体口径：人为
@@ -1176,7 +1176,7 @@ impl SecurityAuditor {
         {
             hot.check();
             let rules = hot.get();
-            // #40 任务粒度回收：作用域源 = ctx.session_key（空键视同无
+            // 任务粒度回收：作用域源 = ctx.session_key（空键视同无
             // 会话——cron 等幂面只吃全局规则，任务内规则永不越会话生效）。
             let rule_session = ctx
                 .map(|c| c.session_key.as_str())
@@ -1973,7 +1973,7 @@ impl SecurityAuditor {
                 _ => rule.pattern == "*" || matcher::match_path_rule(&rule.pattern, &req.target),
             }
         };
-        // （#37 实例级权限）资源闸：规则带 resource 约束时，请求须携带
+        // （实例级权限）资源闸：规则带 resource 约束时，请求须携带
         // 匹配的资源身份才命中（身份缺席 = 不命中——实例规则不打身份
         // 不明的请求，`*` 通配也不豁免：身份缺席时「任意实例」无从谈起；
         // 无约束规则维持旧行为字节不变）。三遍扫与解释器内层载荷扫描

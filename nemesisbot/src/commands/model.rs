@@ -655,7 +655,7 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
                 }
             }
 
-            // B39：保存时轻校验（WSAPI models.add 同源，probe_model_entry
+            // 保存时轻校验（WSAPI models.add 同源，probe_model_entry
             // SaveCheck 深度：HTTP lane 5s ping / CLI 型 lane 诚实 skip）。
             // 校验失败不拒存——条目已落盘，结果一行三态如实打印。
             {

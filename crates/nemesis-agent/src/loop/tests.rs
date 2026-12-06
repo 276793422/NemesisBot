@@ -1227,7 +1227,7 @@ async fn cron_budget_exhaustion_writes_boundary_marker() {
 
     // Sidecar: exactly one budget_exhausted turn_end (no turn_start — the
     // cron exemption suppresses those).
-    // v3 双根感知（D21）：boundary sidecar 路径真相源取路（写侧分派同源）。
+    // v3 双根感知：boundary sidecar 路径真相源取路（写侧分派同源）。
     let sidecar = crate::chat_log::boundary_path("agent:u12-budget-bnd");
     let content = std::fs::read_to_string(&sidecar).unwrap_or_default();
     let turn_ends: Vec<&str> = content
@@ -1768,7 +1768,7 @@ async fn validation_budget_actually_stops_turn() {
 
 #[tokio::test]
 async fn resume_execution_grace_round_on_max_turns() {
-    // #3 cluster-continuation path: resume_execution (used by cluster_agent to
+    // cluster-continuation path: resume_execution (used by cluster_agent to
     // resume a remote task) now goes through the grace round. Verifies that a
     // resumed execution hitting max_turns produces a resumable Done (the message
     // extract_final_message surfaces to the requesting node) instead of the old
@@ -7286,7 +7286,7 @@ fn unique_test_session_key(name: &str) -> String {
 
 /// Remove the chat log file for a given session key.
 fn cleanup_session_log(session_key: &str) {
-    // v3 双根感知（D21）：jsonl（树/平面双根）+ meta 一并摘除，残留不跨用例。
+    // v3 双根感知：jsonl（树/平面双根）+ meta 一并摘除，残留不跨用例。
     crate::chat_log::delete_chat_log(session_key);
 }
 
@@ -7308,7 +7308,7 @@ fn populate_session_log(session_key: &str, count: usize) {
 async fn test_history_returns_all_messages() {
     let _lock = CHAT_LOG_INTEGRATION_LOCK.lock().unwrap();
     let key = "agent:main:session:legacy";
-    // v3 双根感知（D21）：预清走删除真相源（jsonl 双根 + meta）。
+    // v3 双根感知：预清走删除真相源（jsonl 双根 + meta）。
     crate::chat_log::delete_chat_log(key);
     for i in 0..3 {
         crate::chat_log::append_chat_log(key, "user", &format!("User msg {}", i));
@@ -7398,7 +7398,7 @@ fn test_history_read_all() {
 async fn test_history_e2e_via_bus_arc() {
     let _lock = CHAT_LOG_INTEGRATION_LOCK.lock().unwrap();
     let key = "agent:main:session:legacy";
-    // v3 双根感知（D21）：预清走删除真相源（jsonl 双根 + meta）。
+    // v3 双根感知：预清走删除真相源（jsonl 双根 + meta）。
     crate::chat_log::delete_chat_log(key);
     populate_session_log(key, 2); // 4 messages
 
@@ -9559,7 +9559,7 @@ async fn steer_injection_persists_note_and_emits_badge_frame() {
 
     // ② jsonl：system 注记行在 steer user 行之后、assistant 终局行之前。
     crate::test_home::ensure_redirected();
-    // v3 双根感知（D21）：定形分派真相源取路（append 后幂等复取）。
+    // v3 双根感知：定形分派真相源取路（append 后幂等复取）。
     let path = crate::chat_log::log_path(&key);
     let rows: Vec<serde_json::Value> = std::fs::read_to_string(&path)
         .expect("session jsonl must exist")
@@ -10054,7 +10054,7 @@ fn test_b30_cap_passthrough_records_projection_for_session_consistency() {
     );
 }
 
-/// P1-3（B30 自查收口，2026-11-19）：`mcp_*` 命名工具的超长
+/// P1-3（自查收口，2026-11-19）：`mcp_*` 命名工具的超长
 /// 结果回灌**有界**。自查结论（落档）：mcp 两形态（惰性供给 `mcp_call`
 /// 解包 → 内层 `mcp_*` 递归 dispatch（同批号）；直连供给 `mcp_*` 直进
 /// registry）在 LLM 循环尾汇入**同一** `apply_tool_guards` 闸——闸对
@@ -10062,7 +10062,7 @@ fn test_b30_cap_passthrough_records_projection_for_session_consistency() {
 /// 文案），零旁路（dispatch 返回原始结果是契约：闸在回灌面不在返回值）。
 /// 本测试以 `mcp_echo` 假工具走两段真实链钉住：① dispatch 接受 mcp_*
 /// 命名并执行（返回原始超长结果）；② 回灌闸把 30000 字符整成有界形态
-/// （marker 带真实工具名）；③ history 保留原文（X1 可恢复性语义），
+/// （marker 带真实工具名）；③ history 保留原文（可恢复性语义），
 /// 默认 cap（8000）与 const 重算同构 → 不记投影（ledger 零漂移）。
 #[tokio::test]
 async fn test_b30_mcp_named_tool_result_backfill_is_bounded() {
@@ -11166,7 +11166,7 @@ async fn one_turn_appends_exactly_user_and_assistant_rows() {
     assert_eq!(response, "hd reply");
 
     // jsonl 行数 = 恰好 2（user + assistant）。
-    // v3 双根感知（D21）：定形分派真相源取路（append 后幂等复取）。
+    // v3 双根感知：定形分派真相源取路（append 后幂等复取）。
     let path = crate::chat_log::log_path(&key);
     let content = std::fs::read_to_string(&path).unwrap();
     let rows: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();

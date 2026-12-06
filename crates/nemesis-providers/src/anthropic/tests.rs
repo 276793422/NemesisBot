@@ -582,7 +582,7 @@ fn test_assistant_with_tool_calls_and_function_fallback() {
     assert_eq!(content[0]["name"], "search"); // from function.name fallback
 }
 
-// H4 (U16 half): reasoning effort → thinking budget mapping
+// H4 (half): reasoning effort → thinking budget mapping
 #[test]
 fn test_effort_anthropic_budget_mapping() {
     let provider = AnthropicProvider::new(AnthropicConfig::default());
@@ -1243,7 +1243,7 @@ fn test_request_body_bytesnapshot_pure_text() {
 }
 
 // ============================================================
-// T3：Anthropic image blocks（goal T3）
+// Anthropic image blocks（goal T3）
 // ============================================================
 
 #[test]
@@ -2168,7 +2168,7 @@ async fn test_bug_20261115_024_success_body_over_cap_maps_unknown_retriable() {
 }
 
 // ---------------------------------------------------------------------------
-// B13 缓存断点显式化（2026-10-18 B 级清零）：cache_breakpoints 只在
+// 缓存断点显式化（2026-10-18 B 级清零）：cache_breakpoints 只在
 // anthropic lane 的 request body 注入 ephemeral 断点；缺省关 = 字节兼容。
 // ---------------------------------------------------------------------------
 

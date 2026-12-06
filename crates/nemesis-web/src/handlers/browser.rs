@@ -56,7 +56,7 @@ async fn pick_session(
             let s = manager
                 .session(&id)
                 .ok_or_else(|| format!("会话 {id} 不存在"))?;
-            // F45（2026-11-16 九审）：显式臂同样验活——与工具侧 F40 同源
+            // （2026-11-16 九审） 显式臂同样验活——与工具侧 F40 同源
             // 同语义（竞窗死亡/手动直调时给可理解文案，而非底层 ws 拒连
             // 的传输层错误）；close 不走此处（关死会话是合法清卡动作）。
             if !s.is_alive().await {

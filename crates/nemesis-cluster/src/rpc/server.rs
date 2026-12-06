@@ -77,7 +77,7 @@ pub struct RpcServer {
     conn_count: Arc<AtomicUsize>,
     /// Handle to the accept loop task — aborted on stop() to release the TCP port immediately.
     accept_handle: RwLock<Option<tokio::task::JoinHandle<()>>>,
-    /// #34：节点签名验签策略槽。Arc 槽穿透 accept_loop / roaming 受理臂
+    /// 节点签名验签策略槽。Arc 槽穿透 accept_loop / roaming 受理臂
     /// （每请求现读 live 槽——装配晚于 start 也能生效，与 handler 表同一
     /// live 纪律；auth_token 的值快照语义不同，勿类比）。`None` = 子系统
     /// 未启用（dispatch 不验签，载荷照旧）。
@@ -112,7 +112,7 @@ impl RpcServer {
         *self.auth_token.write() = token.to_string();
     }
 
-    /// #34：注入节点签名验签策略（重复调用 = 覆盖，热生效——每请求现读
+    /// 注入节点签名验签策略（重复调用 = 覆盖，热生效——每请求现读
     /// live 槽，装配晚于 start 也可）。
     pub fn set_node_sig_policy(&self, policy: crate::roaming::node_sig::NodeSigPolicy) {
         *self.node_sig_policy.write() = Some(Arc::new(policy));
@@ -405,7 +405,7 @@ impl RpcServer {
             match conn.receive().await {
                 Some(wire_msg) => {
                     if wire_msg.msg_type == "request" {
-                        // #34：policy 每请求现读 live 槽（装配/热改即见）。
+                        // policy 每请求现读 live 槽（装配/热改即见）。
                         let node_sig = node_sig_slot.read().clone();
                         Self::handle_request(&conn, &wire_msg, &handlers, node_sig.as_deref())
                             .await;
@@ -452,7 +452,7 @@ impl RpcServer {
 
         // 快照受理参数（与旧 roaming_conn_handler 同口径：同一 handler 表
         // ——动态注册即见、同一 AEAD token、同一空闲超时、同一写回超时；
-        // #34 节点签名策略槽为 Arc 快照——策略本体每请求现读）。
+        // 节点签名策略槽为 Arc 快照——策略本体每请求现读）。
         let handlers = Arc::clone(&self.handlers);
         let auth_token = self.auth_token.read().clone();
         let node_sig_slot = Arc::clone(&self.node_sig_policy);
@@ -599,13 +599,13 @@ impl RpcServer {
         // Parse payload as JSON value
         let mut payload = wire_msg.payload.clone();
 
-        // #34：节点签名验签（在 _rpc 注入前——签的是剥签名后的业务载荷）。
+        // 节点签名验签（在 _rpc 注入前——签的是剥签名后的业务载荷）。
         // 签名键无条件摘除（handler 永不见 `_node_sig`）；policy 缺席 =
         // 子系统未启用（载荷照旧）。ping 免验：roaming 心跳保活是裸帧路径
         // （不过 client dispatch 咽喉），且 ping 无业务载荷、不触碰服务端
         // 拓扑状态（拓扑学习在 announce 面）——伪造 ping 效应上限 = 换
         // 一个 pong；require 验 ping 会打断心跳/探针活性链路（自伤）。
-        // G2 健康探针走 client dispatch（带真 from），正常被签不被豁免。
+        // 健康探针走 client dispatch（带真 from），正常被签不被豁免。
         let sig_value = crate::roaming::node_sig::extract_sig(&mut payload);
         if let Some(policy) = node_sig
             && !is_ping

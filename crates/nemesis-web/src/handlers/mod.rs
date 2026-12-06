@@ -11,7 +11,7 @@ pub mod agent;
 pub mod agents;
 pub mod approval;
 pub mod assets;
-/// 用途登记（W1 #1：agent_charter.json + charter.get/set + plan 建议投影）。
+/// 用途登记（#1：agent_charter.json + charter.get/set + plan 建议投影）。
 pub mod charter;
 // 看板三模块（board.* WSAPI / U-B 本地封存数据面 / Swarm 资产下载端点）
 // 随 `board` feature 进出——nemesis-board 是 optional 依赖（rusqlite bundled
@@ -268,7 +268,7 @@ mod sessions_l22_tests;
 #[cfg(test)]
 mod sessions_list_order_tests;
 
-// v3 批次 3（B8）：sessions.llm_logs 报文直读——轮清单/轮详情/封顶
+// v3 批次 3：sessions.llm_logs 报文直读——轮清单/轮详情/封顶
 // 截断/穿越拒绝/未绑定键空清单。
 #[cfg(test)]
 mod sessions_llm_logs_tests;
@@ -416,10 +416,10 @@ pub fn register_all(router: &mut crate::ws_router::WsRouter) {
     router.register(Arc::new(channels::ChannelsHandler::new()));
     router.register(Arc::new(identity::IdentityHandler));
     router.register(Arc::new(tools::ToolsHandler));
-    // 资产盘点 + AI-BOM（W1 #11+#6–10：实时聚合视图 + 快照落盘）。
-    // 资产盘点管理面（W1 #11+#6–10 AI-BOM；inventory 实时聚合 + 快照落盘）。
+    // 资产盘点 + AI-BOM（#11+#6–10：实时聚合视图 + 快照落盘）。
+    // 资产盘点管理面（#11+#6–10 AI-BOM；inventory 实时聚合 + 快照落盘）。
     router.register(Arc::new(assets::AssetsHandler));
-    // 用途登记管理面（W1 #1：agent_charter.json；charter.get/set）。
+    // 用途登记管理面（#1：agent_charter.json；charter.get/set）。
     router.register(Arc::new(charter::CharterHandler));
     #[cfg(feature = "scanner")]
     {

@@ -719,7 +719,7 @@ impl ModelsHandler {
             ))
         })?;
 
-        // B39：保存时轻校验（CLI `model add` 同源，`probe_model_entry`
+        // 保存时轻校验（CLI `model add` 同源，`probe_model_entry`
         // SaveCheck 深度）——**不拒存**：写盘已成功，探测结果（ok/fail/
         // skipped/unsupported 四态）只如实附在回执 `verify` 字段。
         // Err（调用方级失败，罕见）→ skipped 形态兜底，add 本身不失败。
@@ -1313,7 +1313,7 @@ impl ModelsHandler {
 
     /// 模型连通性测试（五项增强 ①：stub → 真实现）。
     ///
-    /// B39 起核心逻辑整体下沉到 [`probe_model_entry`]（单一真相源——
+    /// 核心逻辑整体下沉到 [`probe_model_entry`]（单一真相源——
     /// `models.add` 保存时轻校验与 CLI `model add` 同源共用）；本方法只
     /// 负责 WSAPI 形态：`data.timeout_secs` 覆盖（钳 1..=120）+ Option 包装。
     async fn test(
@@ -1769,13 +1769,13 @@ fn error_kind(msg: &str) -> &'static str {
         }
         Some(LlmErrorClass::Format) => "format",
         Some(LlmErrorClass::Overloaded) => "overloaded",
-        // B29/D1：上下文溢出单列 kind（前端可辨识，不冒充 format）。
+        // 上下文溢出单列 kind（前端可辨识，不冒充 format）。
         Some(LlmErrorClass::ContextOverflow) => "context_overflow",
         None => "other",
     }
 }
 
-// B39：保存时轻校验 + models.test 单一真相源
+// 保存时轻校验 + models.test 单一真相源
 //
 // `probe_model_entry` 三入口共用：WSAPI `models.test`（Interactive）、
 // `models.add` 写盘后轻校验（SaveCheck）、CLI `model add` 写盘后轻校验
@@ -1784,7 +1784,7 @@ fn error_kind(msg: &str) -> &'static str {
 // create_provider → max_tokens=16 ping）：协议 lane、流式配置、api_key
 // 引用（env:/yaml:/vault）全部与生产一致——测过 = 真能用。
 
-/// 探测深度（B39）。
+/// 探测深度。
 pub enum ProbeDepth {
     /// `models.test` 语义：lane 默认超时（HTTP 30s / CLI 型 lane 60s——
     /// spawn 成本），`Some(n)` 为调用方覆盖（已钳 1..=120）。
@@ -1798,7 +1798,7 @@ pub enum ProbeDepth {
 /// 保存时轻校验的 HTTP lane ping 预算（秒）——轻校验不当长测。
 const SAVE_CHECK_TIMEOUT_SECS: u64 = 5;
 
-/// 模型条目连通性探测核心（B39 单一真相源）。
+/// 模型条目连通性探测核心（单一真相源）。
 ///
 /// 返回值形态（`models.test` 前端圆点状态机的唯一输入；保存轻校验的
 /// `verify` 字段同形）：
@@ -2644,7 +2644,7 @@ async fn fire_probe_request(
     }
 }
 
-/// B39 启动缺 key 主动提问的应答执行体（nemesisbot runtime 装配期调用，
+/// 启动缺 key 主动提问的应答执行体（nemesisbot runtime 装配期调用，
 /// pub 供跨 crate）：写 key 进 config 对应条目（raw RMW 保留兄弟 extras，
 /// 与 add/set_default 同一事务口）→ [`ModelsHandler::apply_runtime_swap`]
 /// 唯一 chokepoint 热切（展示三字段 / provider / fallback 链 / default_slot
@@ -2872,7 +2872,7 @@ mod copy_rename_tests;
 #[cfg(test)]
 mod migrate_keys_tests;
 
-// B39 保存时轻校验 + 启动缺 key 应答执行体：probe_model_entry 四态
+// 保存时轻校验 + 启动缺 key 应答执行体：probe_model_entry 四态
 // （Err/skip/unsupported/死回环 connect fail）、add 回执 verify 不拒存、
 // runtime_fill_model_key 写盘+热切+条目不存在回滚。
 #[cfg(test)]

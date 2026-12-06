@@ -209,7 +209,7 @@ mod turn;
 pub use turn::*;
 #[allow(unused_imports)]
 pub(crate) use turn::*;
-// W1 #30（2026-11-19）：全局用量配额顶检器官（usage.budget；run_loop
+// （2026-11-19） 全局用量配额顶检器官（usage.budget；run_loop
 // 骨架 mandate 块之后挂；纯裁决 budget_breach 与接线同文件）。
 mod usage_budget_guard;
 #[allow(unused_imports)]
@@ -719,7 +719,7 @@ pub struct AgentLoop {
     /// 注册点=turn 起点（`run_agent_loop_internal`），detached 子代理/
     /// 集群 worker 不注册 = 零写由构造保证。
     wip_journal: crate::wip_journal::WipJournal,
-    /// 会话级强度 override（G3，2026-11-09）：session_key → reasoning_effort
+    /// 会话级强度 override（2026-11-09）：session_key → reasoning_effort
     /// （off/low/medium/high）。`chat.set_effort` 写入，仅内存态（重启清空
     /// 回落 config 模型级值）；取值点 run_loop chat_opts 组装处，优先级
     /// 会话 override > config 模型级。杂务通道（aux_chat_options 强制 off）
@@ -857,7 +857,7 @@ pub struct AgentLoop {
     /// context digest.
     workspace_root: parking_lot::RwLock<Option<std::path::PathBuf>>,
     /// vault 域绑定 sidecar 权威路径（`<主workspace>/config/config.vault.json`；
-    /// L26 路径分裂修复 2026-11-11：此前 dispatch 闸从 config.json 同目录
+    /// 路径分裂修复 2026-11-11：此前 dispatch 闸从 config.json 同目录
     /// 推导——与 CLI `vault bind` 写入侧（workspace config 目录）路径分裂，
     /// 绑定生产永不生效）。装配点显式注入（agent_factory 主/集群/项目三
     /// builder 同源主 workspace——项目 loop 的 workspace_root 是项目目录，
@@ -1595,7 +1595,7 @@ mod m5_hook_boundary_tests;
 // pub：接管 wrapper（bot 层）需在 execute 入口自调注入——
 // dispatch 层读槽位与 execute 之间的翻位竞态要求「注入+路径决策」同点原子。
 pub mod credential_injection;
-// B4（2026-11-08 批次④）：会话作用域凭据占位符（`{{vault:<alias>}}`
+// （2026-11-08 批次④） 会话作用域凭据占位符（`{{vault:<alias>}}`
 // 模板展开 + 结果掩码）——question 凭据形态收取的会话内凭据的使用侧。
 pub mod session_secrets;
 // vault（计划）：声明式量化风险限制（滑动窗口 + 超限升级）。
@@ -1605,10 +1605,10 @@ pub mod limits;
 // （BUG-20261110-049），delegate_registry/tests 也要引用。
 #[cfg(test)]
 pub(crate) mod credential_injection_tests;
-// B4 会话凭据占位符测试（展开/作用域闸/掩码纯函数 + 收取侧掩码占位）。
+// 会话凭据占位符测试（展开/作用域闸/掩码纯函数 + 收取侧掩码占位）。
 #[cfg(test)]
 mod session_secrets_tests;
-// B4 误拦修复（2026-11-10）管线级回归：Layer 4/5 模板豁免 → 展开 →
+// 误拦修复（2026-11-10）管线级回归：Layer 4/5 模板豁免 → 展开 →
 // 结果掩码跨层协同（需 security feature）。
 #[cfg(all(test, feature = "security"))]
 mod session_secrets_pipeline_tests;
@@ -1621,13 +1621,13 @@ mod credential_domain_tests;
 // 双关三臂矩阵（免卡直放 + 统计打点 + 出卡计数为零证明卡路径未触达）。
 #[cfg(all(test, feature = "security"))]
 mod credential_gate_auto_tests;
-// W1 #46（2026-11-19 安全图谱批）：内容隔离——外部来源工具结果
+// （2026-11-19 安全图谱批） 内容隔离——外部来源工具结果
 // <untrusted_content> 包裹 + 快照边界声明（纯字符串面，零安全依赖，
 // security feature 关闭时包裹照常可用）。pub = 治理面消费窄导出
 // （connector 回执提取剥壳 strip_untrusted_wrap；包裹与剥壳必须同源
 // 单一真相源，壳格式变两处一起变）。
 pub mod chat_guard;
-// W1 #26/#45（同批）：聊天面扫描（入站 log-only / 出站 redact 复用
+// （同批） 聊天面扫描（入站 log-only / 出站 redact 复用
 // rescan_pair 同源双扫描器）+ 工具结果间接注入注记（安全 crate 扫描器，
 // security 门控）。
 // compliance 双闸（批 0 编译裁剪）：出入站闸族 = 合规增强包射程
@@ -1642,21 +1642,21 @@ mod output_rescan;
 // ②：复扫测试（凭据/DLP 双路 + 组合 + 观测档不改写）。
 #[cfg(all(test, feature = "security"))]
 mod output_rescan_tests;
-// W1 #46 包裹/逃逸防护/声明测试（纯字符串面）。
+// 包裹/逃逸防护/声明测试（纯字符串面）。
 #[cfg(test)]
 mod chat_guard_tests;
-// W1 #26/#45 效果面测试（真扫描器真秘密：脱敏必发生）。
+// 效果面测试（真扫描器真秘密：脱敏必发生）。
 #[cfg(all(test, feature = "security", feature = "compliance"))]
 mod chat_guard_scan_tests;
-// W5 #50 出侧语义审查 agent 侧漏斗效果面测试（mock reviewer + 审计链
+// 出侧语义审查 agent 侧漏斗效果面测试（mock reviewer + 审计链
 // 零内容纪律 + 故障姿态双臂）。
 #[cfg(all(test, feature = "security", feature = "compliance"))]
 mod output_review_gate_tests;
-// W6 #17/#18/#19 内容安全出站审查 agent 侧漏斗效果面测试（mock fetcher +
+// 内容安全出站审查 agent 侧漏斗效果面测试（mock fetcher +
 // hash-only 台账纪律 + 故障姿态双臂）。
 #[cfg(all(test, feature = "security", feature = "compliance"))]
 mod content_safety_gate_tests;
-// W1 #30 全局用量配额纯裁决测试（budget_breach 四维矩阵 + 窗口起点）。
+// 全局用量配额纯裁决测试（budget_breach 四维矩阵 + 窗口起点）。
 #[cfg(test)]
 mod usage_budget_guard_tests;
 // （内部专项）：续行回灌路径复扫测试（cluster/子代理两条
@@ -1731,7 +1731,7 @@ mod tool_fence_tests;
 // 按秩过滤 + dispatch 拦截）测试。
 #[cfg(test)]
 mod min_tier_tests;
-// B18 工具缺失归因：内置 tier 白名单 dispatch 闸（单一真相源
+// 工具缺失归因：内置 tier 白名单 dispatch 闸（单一真相源
 // `tier_supplies_tool` 两臂共用）+ Unknown tool 轻归因测试。
 #[cfg(test)]
 mod b18_tier_gate_tests;

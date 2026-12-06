@@ -36,7 +36,7 @@ pub struct ApprovalRule {
     pub action: String,
     /// 写入时刻（RFC3339，诊断用）。
     pub created_at: String,
-    /// 作用域（#40 任务粒度回收）：`None` = 全局规则（旧行为，任意会话
+    /// 作用域（任务粒度回收）：`None` = 全局规则（旧行为，任意会话
     /// 命中）；`Some(session_key)` = 任务内规则（仅该会话命中；会话删除
     /// [`purge_rules_for_scope`] 与集群 worker 任务终态即时摘除——集群
     /// 会话键（`board:{n}` 等确定性派生）有跨任务复用形态，残留会把
@@ -146,7 +146,7 @@ pub fn matches_rule(rule_op: &str, rule_pattern: &str, op: &str, target: &str) -
                 // 写侧归约剥了读侧没剥 = 规则永远弹卡。
                 let seg_tokens_v = crate::command_arity::tokenize_command(seg);
                 let seg_tokens = crate::command_arity::strip_env_tokens(&seg_tokens_v);
-                // B26 读侧臂：命令含敏感 flag 而 pattern 前缀不含该
+                // 读侧臂：命令含敏感 flag 而 pattern 前缀不含该
                 // flag → 不命中（走重新审批）。原始洞：批准不含 flag 的
                 // `git push origin main` 产出的存量粗 pattern
                 // `git push *`，不再放行后续 `git push origin main
@@ -193,7 +193,7 @@ pub fn matches_rule(rule_op: &str, rule_pattern: &str, op: &str, target: &str) -
 
 /// 查第一条可自动放行的命中规则（层级安全门不过 → None）。
 ///
-/// 作用域匹配（#40）：全局规则（`scope: None`）任意会话命中（含无会话
+/// 作用域匹配：全局规则（`scope: None`）任意会话命中（含无会话
 /// 上下文——cron 等幂面）；任务内规则（`scope: Some(s)`）仅当
 /// `session == Some(s)` 命中，session 缺席/为空（无会话可挂）永不命中
 /// ——作用域收窄方向安全。两遍扫描：任务内规则优先（更具体的意图先落
@@ -303,7 +303,7 @@ static RULES_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 /// 返回 `Some(pattern)` = 已落盘；`Ok(None)` = 层级门不过（CRITICAL 仅
 /// process_exec 豁免 + 安装类永不入规则），调用方 warn 忽略；`Err` = 写盘
 /// 失败（调用方裁决是否影响主流程—— 主流程批准已生效不回滚，同）。
-/// `scope`（#40）：`None` = 全局规则（旧行为）；`Some(session_key)` =
+/// `scope`：`None` = 全局规则（旧行为）；`Some(session_key)` =
 /// 任务内规则（仅该会话命中，会话删除/任务终态即摘）。
 pub fn persist_auto_allow_rule(
     path: &Path,

@@ -619,7 +619,7 @@ fn review_lens_table_invariants() {
 
 #[test]
 fn constraint_lens_without_reference_renders_skip_body() {
-    // D1 降级臂（2026-12-01）：服务端确认无架构工件禁令节 → 禁令镜整段
+    // 降级臂（2026-12-01）：服务端确认无架构工件禁令节 → 禁令镜整段
     // 换跳过指令，不得再要求「清单缺席声明无法核对」（必然 UNSURE 根因）。
     let lens = board::review_lens_for_profession("dev").expect("dev 有分镜");
     assert_eq!(lens.id, board::CONSTRAINT_LENS_ID);
@@ -891,7 +891,7 @@ fn review_prompts_both_tiers_carry_per_criterion_discipline() {
 }
 
 // ---------------------------------------------------------------------------
-// #50 出侧语义审查类目化（批 2，2026-12-06）：类目目录 + 组装器契约。
+// 出侧语义审查类目化（批 2，2026-12-06）：类目目录 + 组装器契约。
 // compliance 门（批 0 编译裁剪）：output_review 模块在门后，测试随同门。
 // ---------------------------------------------------------------------------
 

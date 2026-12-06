@@ -13,7 +13,7 @@ use nemesis_agent::cc_hooks::WEB_SESSION_KEY_PREFIX;
 
 pub struct SessionsHandler;
 
-/// L22 sessions.import 单次行数上限（与 export 读侧 100_000 上限同量级
+/// sessions.import 单次行数上限（与 export 读侧 100_000 上限同量级
 /// 取整——正常会话远达不到，挡的是误传巨型载荷/恶意输入）。
 const IMPORT_MAX_ROWS: usize = 50_000;
 
@@ -89,7 +89,7 @@ impl ModuleHandler for SessionsHandler {
                         Some(s)
                     })
                     .collect();
-                // M5（2026-09-05）：侧栏条目回填 tokens/cost（session_key
+                // （2026-09-05） 侧栏条目回填 tokens/cost（session_key
                 // 聚合；无记录时缺省，前端不展示）。
                 crate::handlers::logs::backfill_session_usage(ctx, &mut web);
                 // 会话级全部放行投影（2026-10-24 长任务无人值守计划）：列表
@@ -118,7 +118,7 @@ impl ModuleHandler for SessionsHandler {
                         row["allow_all"] = serde_json::Value::Bool(false);
                     }
                 }
-                // L22（2026-11-03 snooze 排队）：暂停期排队条数投影（>0 才
+                // （2026-11-03 snooze 排队） 暂停期排队条数投影（>0 才
                 // 加字段，前端据此渲染 💤+n 徽标）。一次 stat + 小文件读，
                 // 无 pending 的会话（常态）接近零开销。
                 for row in web.iter_mut() {
@@ -184,7 +184,7 @@ impl ModuleHandler for SessionsHandler {
                 ))
             }
             "mark_delivered" => {
-                // P2（2026-09-11 真机日志）：前端拉取会话历史后清零未送达
+                // （2026-09-11 真机日志） 前端拉取会话历史后清零未送达
                 // 标记（adapters 推送失败时打点）。零计数/缺席 sidecar 幂等。
                 let session_id = data
                     .as_ref()
@@ -200,7 +200,7 @@ impl ModuleHandler for SessionsHandler {
                 Ok(Some(serde_json::json!({ "cleared": cleared })))
             }
             "snooze" => {
-                // B11（2026-10-18 snooze）：暂停会话到指定时刻（相对秒或
+                // （2026-10-18 snooze） 暂停会话到指定时刻（相对秒或
                 // RFC3339）。幂等 upsert（重复 snooze = 改期）；到期由
                 // gateway snooze sweeper 摘标记 + 注入恢复 system 行。期间
                 // 消息照常处理——snooze 只是 UI 标记 + 到期唤醒语义。
@@ -266,7 +266,7 @@ impl ModuleHandler for SessionsHandler {
                 ))
             }
             "unsnooze" => {
-                // B11：立即解除暂停。无标记 = 幂等成功（unsnoozed=false 仍回
+                // 立即解除暂停。无标记 = 幂等成功（unsnoozed=false 仍回
                 // 200，前端刷新列表即可）。L22：解除后立即重放暂停期排队的
                 // 消息（同 wake 重放语义；幂等臂无标记也照调——幂等调用的
                 // 前提通常是前一次唤醒失败滞留，重放是无害的单次消费）。
@@ -305,7 +305,7 @@ impl ModuleHandler for SessionsHandler {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                 {
-                    // E7 同款 title 解析（显式命名 = manual）。
+                    // 同款 title 解析（显式命名 = manual）。
                     let explicit_title = data
                         .as_ref()
                         .and_then(|d| d.get("title"))
@@ -371,7 +371,7 @@ impl ModuleHandler for SessionsHandler {
                     })?;
                     bridge.bind_session(&session_key, &project_id)?;
                 }
-                // E7：显式命名 = 用户意志（manual，自动标题永不覆盖）；
+                // 显式命名 = 用户意志（manual，自动标题永不覆盖）；
                 // 未带 title = 默认占位符（自动标题可覆盖）。
                 let explicit_title = data
                     .as_ref()
@@ -457,7 +457,7 @@ impl ModuleHandler for SessionsHandler {
                     WEB_SESSION_KEY_PREFIX,
                     nemesis_agent::session::SessionStore::sanitize_session_id(&session_id)
                 );
-                // E7：rename 是用户意志——置 manual 标记，自动标题永不覆盖。
+                // rename 是用户意志——置 manual 标记，自动标题永不覆盖。
                 nemesis_agent::chat_log::write_session_meta_manual(&session_key, &title);
                 Ok(Some(
                     serde_json::json!({ "session_id": session_id, "title": title }),
@@ -572,7 +572,7 @@ impl ModuleHandler for SessionsHandler {
                 })))
             }
             "import" => {
-                // L22（2026-11-03 跨设备移动）：sessions.export 的配对面——
+                // （2026-11-03 跨设备移动） sessions.export 的配对面——
                 // 导入导出消息行重建会话（搬运最小形态）。messages 行保持
                 // 导出形态（jsonl Value 数组，逐行 VERBATIM 落盘——时间戳/
                 // 模型徽标等全保真）；session_id 可选（缺省生成 uuid）；
@@ -680,7 +680,7 @@ impl ModuleHandler for SessionsHandler {
                 ))
             }
             "changed_files" => {
-                // L22 session PR（最小形态）：分支会话的变更文件清单——
+                // session PR（最小形态）：分支会话的变更文件清单——
                 // jsonl assistant 行 `file_changes` 聚合去重（按首次出现序）。
                 // 前端拿清单逐文件调 `sessions.file_diff` 展示 unified diff。
                 let session_id = data
@@ -706,12 +706,12 @@ impl ModuleHandler for SessionsHandler {
                     serde_json::json!({ "session_id": session_id, "files": files }),
                 ))
             }
-            // E3（devtool-upgrade 阶段 5）：消息级回退——会话截断 + 文件恢复
+            // （devtool-upgrade 阶段 5） 消息级回退——会话截断 + 文件恢复
             // 到锚 turn 开始时的状态 + 压 undo 栈。message_index 契约：本模块
             // `export`（= logs.session_detail 的行序，同一 jsonl）里
             // messages 数组下标。编排在 AgentLoop（checkpoint/undo 栈都住
             // 那边），这里只做参数解析与 agent_loop 装配检查。
-            // P20（2026-09-25 能力扩展）：可选 `force`（bool，默认 false）——
+            // （2026-09-25 能力扩展） 可选 `force`（bool，默认 false）——
             // 冲突预检检出「文件在 checkpoint 后被外部修改」时默认零副作用
             // 拒绝（blocked:true + 结构化冲突清单），force=true 强过（回执
             // 与日志留痕）。
@@ -742,7 +742,7 @@ impl ModuleHandler for SessionsHandler {
                     .and_then(|d| d.get("mode"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("turn");
-                // B2 锚定（2026-11-11 slash 回声漂移机制解）：可选锚内容 =
+                // 锚定（2026-11-11 slash 回声漂移机制解）：可选锚内容 =
                 // 前端在 message_index 处看到的消息正文——后端按内容重定位
                 // 真实行（漂移的 live 计行不盲信）；缺省 = 旧前端兼容路径。
                 let anchor_content = data
@@ -806,7 +806,7 @@ impl ModuleHandler for SessionsHandler {
                 out["session_id"] = serde_json::Value::String(session_id);
                 Ok(Some(out))
             }
-            // E3 redo：弹本会话 undo 栈顶反向恢复（行回填 + 文件前向恢复；
+            // redo：弹本会话 undo 栈顶反向恢复（行回填 + 文件前向恢复；
             // 陈旧性守卫在 AgentLoop 侧）。undo 栈是内存态，网关重启即失。
             "redo" => {
                 let session_id = data
@@ -821,7 +821,7 @@ impl ModuleHandler for SessionsHandler {
                     nemesis_agent::session::SessionStore::sanitize_session_id(&session_id)
                 );
                 // L6++ G6：redo 的 undo 栈住 loop 实例，同 rewind 路由项目会话。
-                // M4（2026-10-27 整改）：可选 force——冲突预检（回退窗口内
+                // （2026-10-27 整改） 可选 force——冲突预检（回退窗口内
                 // 外部漂移）拒绝时前端确认后带 force 重试。
                 let force = data
                     .as_ref()
@@ -833,7 +833,7 @@ impl ModuleHandler for SessionsHandler {
                 out["session_id"] = serde_json::Value::String(session_id);
                 Ok(Some(out))
             }
-            // M3（devtool-upgrade 阶段 5）：会话级文件 diff——聚合侧在
+            // （devtool-upgrade 阶段 5） 会话级文件 diff——聚合侧在
             // 前端（session_detail 行的 file_changes），这里按 (session_id,
             // path) 取「最早 checkpoint 基线 vs 现盘」unified diff。编排
             // 在 AgentLoop 侧（checkpoint store 住那边）。
@@ -861,7 +861,7 @@ impl ModuleHandler for SessionsHandler {
                 out["session_id"] = serde_json::Value::String(session_id);
                 Ok(Some(out))
             }
-            // T6（扩展计划 D5）：会话事件账本全链重算验证。链断裂/篡改 =
+            // （扩展计划 D5） 会话事件账本全链重算验证。链断裂/篡改 =
             // Err（消息即失败原因），成功返回统计。
             "ledger_verify" => {
                 let session_id = data
@@ -895,7 +895,7 @@ impl ModuleHandler for SessionsHandler {
                     "rows_total": stats.rows_total,
                 })))
             }
-            // L4（devtool-upgrade 阶段 7）：会话分享——创建/列出/撤销只读
+            // （devtool-upgrade 阶段 7） 会话分享——创建/列出/撤销只读
             // 分享 token（存储 + 白名单投影 + 公开 GET 端点都在 crate::share）。
             "share_create" => {
                 let workspace = require_workspace(ctx)?;
@@ -1047,7 +1047,7 @@ impl ModuleHandler for SessionsHandler {
                 let n = nemesis_agent::chat_trash::trash_purge_all()?;
                 Ok(Some(serde_json::json!({ "purged": n })))
             }
-            // L14 会话执行统计：8 字段只读视图（工具调用/失败/重试/校验失败/
+            // 会话执行统计：8 字段只读视图（工具调用/失败/重试/校验失败/
             // 压缩/审批三面）。读盘不读内存——先经聚合器 flush pending 增量
             // 落盘再读 sidecar meta，进程重启后统计不归零。聚合器未装配
             // （headless 形态或老 gateway）= 诚实报错。
@@ -1079,7 +1079,7 @@ impl ModuleHandler for SessionsHandler {
                     "stats": s,
                 })))
             }
-            // v3 批次 3（B8）：会话报文子页（llm/ 直读快路径）。
+            // v3 批次 3：会话报文子页（llm/ 直读快路径）。
             // `{session_id, dir?}`——无 dir 列轮清单，带 dir 回传该轮文件
             // 内容。读盘纪律同 sessions.list（同步阻塞 IO 移出 tokio worker）。
             "llm_logs" => {
@@ -1112,12 +1112,12 @@ impl ModuleHandler for SessionsHandler {
     }
 }
 
-/// 单文件回传封顶（B8）：raw envelope（save_raw=true）载荷可达 MB 级，
+/// 单文件回传封顶：raw envelope（save_raw=true）载荷可达 MB 级，
 /// 详情页只需要可读性预览，不做字节级全量回传。
 const LLM_LOG_FILE_CAP: u64 = 2 * 1024 * 1024;
 
 impl SessionsHandler {
-    /// v3 批次 3（B8）：会话报文直读（会话 home `llm/` 的 LLM 请求日志）。
+    /// v3 批次 3：会话报文直读（会话 home `llm/` 的 LLM 请求日志）。
     ///
     /// - `round=None`：列轮目录（名称降序），轻量清单（名称 + 文件名 +
     ///   杂务尾缀标记 `_aux`/`_subagent`）。
@@ -1296,7 +1296,7 @@ pub(crate) async fn delete_session_body(
     //    已删会话的帧；环是易逝缓存但删除到重启之间的窗口必须清）。
     // ③ episodic 记忆随删（memory 装配时检索面不再命中已删会话）；
     //    best-effort，失败留痕不阻塞删除主链。
-    // ④ 任务内审批规则随删（#40 任务粒度回收）：「🧷 本任务内允许」规则
+    // ④ 任务内审批规则随删（任务粒度回收）：「🧷 本任务内允许」规则
     //    以 session_key 为 scope——同键重建不得继承前任授权；集群会话键
     //    有确定性复用形态（board:{n}），残留会把前任授权泄漏给下一任任务
     //    （软删/硬删都清）。best-effort，失败留痕不阻塞删除主链。
@@ -1417,7 +1417,7 @@ pub(crate) async fn delete_session_body(
             }
         }
     }
-    // L23（三期 2026-11-03）：看板 autopilot 父会话绑定级联——绑定本会话
+    // （三期 2026-11-03） 看板 autopilot 父会话绑定级联——绑定本会话
     // 的启用规则自动暂停 + 评论留痕（父会话删除后规则孤儿运行 = 绑定语义
     // 破约；回收站软删同样移走 chat_log → 一致裁决）。board 未装配 = 无
     // 绑定语义，跳过。
@@ -1501,7 +1501,7 @@ async fn clear_session_body(ctx: &RequestContext, session_key: &str) -> Result<(
     if let Some(bridge) = crate::handlers::projects::projects_bridge() {
         bridge.forget_session(session_key);
     }
-    // L23（三期 2026-11-03）：看板 autopilot 父会话绑定级联——clear 后
+    // （三期 2026-11-03） 看板 autopilot 父会话绑定级联——clear 后
     // 父会话账本空（chat_log 截空 = L23 存活判据不成立），绑定规则自动
     // 暂停（规格明确 clear 也在裁决范围：空会话继承零上下文 = 绑定无意义，
     // 与 cron job 的「clear 不级联」刻意不同——那边会话骨架还在）。board
@@ -1525,7 +1525,7 @@ async fn clear_session_body(ctx: &RequestContext, session_key: &str) -> Result<(
 }
 
 // ---------------------------------------------------------------------------
-// B11（2026-10-18 snooze）：暂停时刻解析 + 到期唤醒 sweeper
+// （2026-10-18 snooze） 暂停时刻解析 + 到期唤醒 sweeper
 // ---------------------------------------------------------------------------
 
 /// 解析暂停时刻：i64 相对秒（自现在起）或 RFC3339 绝对时刻，统一归一为
@@ -1633,7 +1633,7 @@ pub(crate) fn replay_pending_for(session_key: &str) -> usize {
     }
 }
 
-/// L22 滞留兜底（sweeper 每轮）：摘标记后 loop 短暂不可用的停机窗口会把
+/// 滞留兜底（sweeper 每轮）：摘标记后 loop 短暂不可用的停机窗口会把
 /// pending 滞留在盘上（标记已摘，正常唤醒不再覆盖）——每轮扫 pending
 /// 残留，对「非暂停中」的会话补投。会话已删除（jsonl 没了）= 重放无主，
 /// 就地清 pending（防复活已删会话 + 防无限重试）。hook 返 0（loop 仍缺
@@ -1709,7 +1709,7 @@ fn replay_persisted_for(
 /// sweeper 必须跳过 take——活会话持有区被周期性盗取 → busy 闸重持有 →
 /// 每 10s sweep 指数级复制（非 cron 指令每副本烧一轮真 LLM；通告重复
 /// 文本挤占 stash 容量逐出异类通告）。与 [`drain_orphan_pending`] 的
-/// 「仍在暂停期 → continue」守卫同纪律（L22 族早有，A3 族补齐）。
+/// 「仍在暂停期 → continue」守卫同纪律（族早有，A3 族补齐）。
 /// None（单测/未装配）= false = 照常 take（孤儿 hydrate 行为不变）。
 /// 竞态注记：探针-then-take 窗口内新到持有条目仍可能单份重复（探针判空
 /// 后恰有消息入持）——有界一次，与设计声明的崩溃窗口重复同类，至少一次
@@ -1936,7 +1936,7 @@ pub(crate) fn wake_due_sessions() -> usize {
                 "snoozed_until": serde_json::Value::Null,
             }),
         );
-        // L22：重放暂停期排队的消息（标记已摘——重放消息过 gate 不再被
+        // 重放暂停期排队的消息（标记已摘——重放消息过 gate 不再被
         // 排队）。loop 缺席（停机窗口）= 0，pending 落盘保留，sweeper 下
         // 轮的 orphan 兜底臂补投（自愈不丢失）。
         let delivered = replay_pending_for(&session_key);

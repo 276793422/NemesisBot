@@ -844,7 +844,7 @@ fn test_presented_file_serde_defaults() {
     );
 }
 
-/// B47（2026-12-04）：LlmRequestStarted 的 serde 形状 + accessors。
+/// （2026-12-04） LlmRequestStarted 的 serde 形状 + accessors。
 #[test]
 fn test_agent_event_llm_request_started_serde_and_accessors() {
     use super::AgentEvent;

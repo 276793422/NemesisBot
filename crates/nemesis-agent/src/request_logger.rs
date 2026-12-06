@@ -326,7 +326,7 @@ impl RequestLogger {
         }
     }
 
-    /// v3 批次 3（B6，2026-11-28）：报文面路由构造——**显式 base_dir +
+    /// v3 批次 3（2026-11-28）：报文面路由构造——**显式 base_dir +
     /// 可选轮目录尾缀**。base_dir 由调用方（observer 路由单点）按事件
     /// session_key 解析：会话 `llm/`（有 home）或 `logs/request_logs/
     /// _no_session/` 安全网（不可解析）——不再经 `resolve_log_path` 从

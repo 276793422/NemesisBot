@@ -215,7 +215,7 @@ impl AgentLoop {
         tool: Box<dyn nemesis_mcp::adapter::Tool>,
         server_name: &str,
     ) {
-        // （#37）server_name 只在 security feature 块消费；无该 feature
+        // server_name 只在 security feature 块消费；无该 feature
         // 编译路径（如作为未启用 security 的依赖被构建）诚实静默。
         #[cfg(not(feature = "security"))]
         let _ = server_name;
@@ -249,7 +249,7 @@ impl AgentLoop {
             &name,
             nemesis_security::types::OperationType::FileRead,
         );
-        // （#37 实例级权限）配套声明资源实例身份 `mcp:<server>`——ABAC 规则
+        // （实例级权限）配套声明资源实例身份 `mcp:<server>`——ABAC 规则
         // 的 `resource` 约束按此匹配。用改名后的最终注册名声明（撞名改名后
         // 仍归属原 server）。server 名空（理论不达：manager 拒空名）跳过，
         // 资源身份缺席 = 实例规则不命中（诚实降级）。
@@ -273,7 +273,7 @@ impl AgentLoop {
             // 配套：注销时同步撤销操作类型声明（重注册 = 重声明，不残留旧档）。
             #[cfg(feature = "security")]
             nemesis_security::types::undeclare_tool_operation(name);
-            // （#37 实例级权限）配套：对称撤销资源实例声明。
+            // （实例级权限）配套：对称撤销资源实例声明。
             #[cfg(feature = "security")]
             nemesis_security::types::undeclare_tool_resource(name);
             debug!("[AgentLoop] Removed shared tool: {}", name);

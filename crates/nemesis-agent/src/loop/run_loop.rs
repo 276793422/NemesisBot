@@ -1,4 +1,4 @@
-//! run_llm_loop 原样搬迁（P2 解剖对象：轮循环/重试环/工具批/steer/estop）。
+//! run_llm_loop 原样搬迁（解剖对象：轮循环/重试环/工具批/steer/estop）。
 //!
 //! P1 自 `loop.rs` 物理搬迁（docs/PLAN/2026-09-23_agentloop-god-object-decomposition.md §3.2）；语义零变化。
 #[cfg(not(target_os = "linux"))]
@@ -6,7 +6,7 @@ use super::prelude::*;
 use super::*;
 
 /// 一轮（round）的结局（§4.1）：继续下一轮，或携带终局事件结束本 turn。
-/// crate 内私有（P2 白名单：不进 pub 面）——P2-5 起器官 7（run_loop.rs）
+/// crate 内私有（白名单：不进 pub 面）——P2-5 起器官 7（run_loop.rs）
 /// 与器官 8（tool_batch.rs）的统一返回面。
 pub(crate) enum TurnFlow {
     Continue,
@@ -47,7 +47,7 @@ pub(crate) struct TurnState {
     pub(crate) degenerate_nudge_pending: Option<String>,
     /// ⑧ 待再注入的跨轮行文重复 nudge（同上瞬时模式）。
     pub(crate) repetition_nudge_pending: Option<String>,
-    /// I1 (U7)：一次性 escape-hatch 闩（Accept 分支：终答在即但有未认领
+    /// 一次性 escape-hatch 闩（Accept 分支：终答在即但有未认领
     /// steer——多给一轮，防 `!` 刷屏无限续 turn）。
     pub(crate) steer_escape_used: bool,
     /// 插话专轮（steer phase，2026-11-21）：阶段进行中闩。置位 = claim
@@ -64,14 +64,14 @@ pub(crate) struct TurnState {
     /// Accept 臂（闩不清）又豁免计数 → turns_used 冻结 → 无限 LLM 轮
     /// （builtin 裁决空内容有 empty_final_count 预算，不受此面影响）。
     pub(crate) steer_exempt_rounds: u32,
-    /// L2：break 点记录的终端原因（turn_end 边界标记不再靠文案嗅探）。
+    /// break 点记录的终端原因（turn_end 边界标记不再靠文案嗅探）。
     pub(crate) terminal_reason: Option<&'static str>,
-    /// K2 (U14)：turn-end 钩子（Stop 方言）续命计数；预算 = config
+    /// turn-end 钩子（Stop 方言）续命计数；预算 = config
     /// `agents.turn_end_continues`（缺省 2=旧常量行为；**显式 0=不限
     /// opt-in**）；有限帽耗尽 → 仍停（fail-open，与 MAX_LLM_HOOK_RETRIES
     /// 同纪律）。
     pub(crate) turn_end_continues: u32,
-    /// K2 扩展（提示词型钩子 / LLM 执行体）：turn-end 钩子返回
+    /// 扩展（提示词型钩子 / LLM 执行体）：turn-end 钩子返回
     /// [`crate::hooks::TurnEndDecision::Inject`] 时暂存的提示词。turn 照常
     /// 收尾（Done 照发、checkpoint 照落），`run_llm_loop` 在
     /// [`Self::finalize_turn`] 之后把它作为新的用户消息注入会话开启全新
@@ -79,10 +79,10 @@ pub(crate) struct TurnState {
     /// 的自然副作用（每轮结束 Stop 钩点触发 → 注入 → 新轮 → 再触发）；
     /// estop/取消打断 turn 走非 Accept 路径，本字段保持 None，循环自然停。
     pub(crate) pending_prompt_inject: Option<String>,
-    /// P30（WS14）：canvas 语法预检回灌预算（本 turn 内计数；[`crate::canvas::MAX_SYNTAX_RETRIES`]
+    /// （WS14） canvas 语法预检回灌预算（本 turn 内计数；[`crate::canvas::MAX_SYNTAX_RETRIES`]
     /// 封顶，耗尽后诚实放行——canvas 块按普通代码块留在正文，不发 CanvasOpen）。
     pub(crate) canvas_retries: u32,
-    /// I3 (U9)：turn 边界标记开关（heartbeat/cron/内部通道豁免）。
+    /// turn 边界标记开关（heartbeat/cron/内部通道豁免）。
     pub(crate) log_boundaries: bool,
     /// 本 turn 的 LLM 调用选项（max_tokens/temperature/reasoning_effort）。
     pub(crate) chat_opts: crate::types::ChatOptions,
@@ -110,7 +110,7 @@ pub(crate) const LENGTH_CONTINUE_PROMPT: &str = "Output limit reached. Continue 
      no recap, no apology. If you were writing a large file, \
      break it into smaller writes.";
 
-/// L29（2026-11-02 改进项三期）流中断拼接续写提示：语境是「流被中断」而非
+/// （2026-11-02 改进项三期） 流中断拼接续写提示：语境是「流被中断」而非
 /// 「输出撞上限」，措辞与 LENGTH_CONTINUE_PROMPT 同族但场景化。partial 作
 /// assistant 前缀 + 本提示追加，模型从中断点续写。
 pub(crate) const STREAM_CONTINUE_PROMPT: &str = "Your previous response was interrupted mid-stream. \
@@ -139,7 +139,7 @@ pub(crate) const STEER_RESUME_PROMPT: &str = "[E2E_STEER_RESUME] The interjectio
 impl AgentLoop {
     /// Core LLM loop shared by `run_with_trace()` and `resume_execution()`.
     ///
-    /// `turn_budget` (T3/U12): per-turn tool-round override. When set (>0) it
+    /// `turn_budget`: per-turn tool-round override. When set (>0) it
     /// REPLACES `config.max_turns` for this turn — the per-fire budget of a
     /// cron continuation. Exhaustion reuses the grace-round semantics (one
     /// finalize round, then a resumable stop with reason `budget_exhausted`).
@@ -154,7 +154,7 @@ impl AgentLoop {
     ) -> Vec<AgentEvent> {
         let mut events = Vec::new();
 
-        // I3 (U9): durable turn boundary markers. Heartbeat sessions are
+        // durable turn boundary markers. Heartbeat sessions are
         // exempt — they run periodically and would grow heartbeat.jsonl
         // without bound (3+ boundary lines per beat, forever).
         // 4th-pass fix: the heartbeat exemption keys on the CONTEXT user
@@ -191,7 +191,7 @@ impl AgentLoop {
         // （多花一轮 400+剥键，B 还会在已修对的配置上误标 stale）。此处
         // 先发布，round 开始的检查点继续兜 mid-turn 变化。
         self.check_config_reload();
-        // #41 通用授权决策器：turn 开始清零漂移信号。TurnState（含
+        // 通用授权决策器：turn 开始清零漂移信号。TurnState（含
         // turn_guard 失败计数）每 turn 重建，而 SecurityPlugin 的漂移表
         // 跨 turn 持久——不清零则下一 turn 首个 dispatch 会读到上一 turn
         // 的陈旧连击数（漂移是 turn 内语义）。0 = 表内清除。
@@ -236,8 +236,8 @@ impl AgentLoop {
                 // 死键接活——此前恒硬编码 0.7，dashboard/env/迁移写路径全部
                 // 落空；世代快照读，改键下一轮生效。缺键回落 0.7 零漂移）。
                 temperature: Some(self.current_temperature()),
-                // H4 (U16 half): per-model reasoning effort from config.json.
-                // G3 (2026-11-09)：会话级 override（chat.set_effort）优先；
+                // H4 (half): per-model reasoning effort from config.json.
+                // (2026-11-09)：会话级 override（chat.set_effort）优先；
                 // 无 override（或已清除）回落 config 模型级解析，原路径
                 // 字节不变。杂务通道（aux 强制 off）走独立路径不受影响。
                 reasoning_effort: self.session_effort(&context.session_key).or_else(|| {
@@ -249,7 +249,7 @@ impl AgentLoop {
             },
         };
 
-        // K1b (U14) 沿革：此处曾有 `'turn:` 标签，供 LLM post-hook 重呼环
+        // K1b 沿革：此处曾有 `'turn:` 标签，供 LLM post-hook 重呼环
         // `break 'turn` 直停本 turn；P2 器官化后各出口改经器官返回值
         // （§4.3 Err/Stop 约定）由骨架统一 push + break，标签闲置遂除
         // （P2-5）。裸 `break` 仍只跳出最近层循环，语义不变。
@@ -262,7 +262,7 @@ impl AgentLoop {
                 if let Some(r) = reason {
                     st.terminal_reason = Some(r);
                 }
-                // E5（2026-10-15 收尾保障）：预算暂停前的收尾编译探针——
+                // （2026-10-15 收尾保障） 预算暂停前的收尾编译探针——
                 // 本轮写过代码时跑一次快速编译检查，把树状态诚实注记进
                 // 暂停消息（只报告不回滚；无写操作/配置关/无生态标记全部
                 // 静默直通，暂停消息一字不动）。
@@ -273,7 +273,7 @@ impl AgentLoop {
                 break;
             }
 
-            // P8（集群无人值守硬化 A2）：会话 token 预算顶检。hard ≥100% =
+            // （集群无人值守硬化 A2） 会话 token 预算顶检。hard ≥100% =
             // 终局 Error（文案以 SESSION_TOKEN_BUDGET_MARKER 开头——worker
             // classify_terminal_failure 识别为 fail_class=token_budget，走
             // 既有 error 回调链回 master）；soft ≥75% = 一次性提示 + 压缩，
@@ -296,7 +296,7 @@ impl AgentLoop {
                 break;
             }
 
-            // W1 #30（2026-11-19）：全局用量配额顶检。usage.budget 四维
+            // （2026-11-19） 全局用量配额顶检。usage.budget 四维
             // 各 0 = 关（默认全关零开销直通）；任一超限 = mode=reject 终局
             // 停车 / mode=warn 只告警。data_store 缺席/聚合失败 = 诚实下界
             // （按 0 放行，宁可晚炸不误炸）。
@@ -308,7 +308,7 @@ impl AgentLoop {
 
             // 轮顶压力闸（2026-11-27，turn 中途自动压缩；同日第二批起为
             // **唯一**压缩点）：与 turn 末同一条 maybe_update_summary 路径
-            // ——自量压力（B2 混合信号）、自带全套守卫（tool-safe 边界/
+            // ——自量压力（混合信号）、自带全套守卫（tool-safe 边界/
             // 推进闸/空转前缀闸/stuck 闩/policy 槽），低压 = 纯计算 no-op
             // 零事件。压缩期间走既有 compaction_start 徽章 + 完成注记，UI
             // 零新增。estop/cancel 已由上方器官 1 顶检兜住；此处再查一次
@@ -356,9 +356,9 @@ impl AgentLoop {
             // 器官 4（§4.2）：LLM 调用 + 上下文/429/transient 三恢复环 +
             // post-hooks——P2-1 搬入 loop/recovery.rs。终局出口经 Err 返回
             // 事件（§4.3 约定），骨架在此统一 push + break。
-            // P32（cache-warmer）：开关开启时快照本轮请求（消息 + 工具 defs
+            // （cache-warmer） 开关开启时快照本轮请求（消息 + 工具 defs
             // 字节级副本）——warm 重放 = 同一请求 max_tokens=1，快照是「前缀
-            // 字节不变」的唯一真相源（G1 纪律同源）。默认关 = 仅一次新鲜读，
+            // 字节不变」的唯一真相源（纪律同源）。默认关 = 仅一次新鲜读，
             // 无克隆；多轮 turn 后写覆盖 → 天然收敛到最后一轮请求。
             // detached 模型覆盖回合不快照——warm 重放走 loop 主 provider/
             // 主模型，与覆盖请求不同源（重放会打到错误模型）。
@@ -532,7 +532,7 @@ impl AgentLoop {
         // 器官 9（§4.2）：turn 收尾——state Idle + turn_end 边界标记。
         self.finalize_turn(instance, context, cancel_token, &st);
 
-        // K2 扩展（提示词型钩子 / LLM 执行体）：turn **完整收尾后**注入。
+        // 扩展（提示词型钩子 / LLM 执行体）：turn **完整收尾后**注入。
         // Done 已发、checkpoint 已落、前端已看到本轮回复——注入发生在轮与
         // 轮之间。通道 = inbox next-turn 队列（gate 排队同款机理，用户拍板
         // 「按正常方式执行 HOOK 点」）：enqueue 进 inbox → run_llm_loop 返回
@@ -664,7 +664,7 @@ impl AgentLoop {
             // 会对未截断响应误触发。
             Some(u) => (u.completion_tokens as u64) >= token_cap,
             // 无 usage（上游剥离 usage 的代理/流形态）：回落 finish_reason
-            // 判定（B1，2026-10-18 B 级清零）——finish_reason=="length" 是
+            // 判定（2026-10-18 B 级清零）——finish_reason=="length" 是
             // provider 的权威截断信号，不依赖本地 cap 猜测（chat_opts 缺省
             // 8192 的 false-positive 风险也随之消失）。CLI lane（claude-cli/
             // codex-cli）恒 "stop"/"tool_calls"（子进程吞截断信息），此回落
@@ -859,7 +859,7 @@ impl AgentLoop {
                         instance.add_user_message(STEER_RESUME_PROMPT);
                         return Some(TurnFlow::Continue);
                     }
-                    // P30（WS14）：canvas 块检出 + JS 语法预检。有问题且回灌
+                    // （WS14） canvas 块检出 + JS 语法预检。有问题且回灌
                     // 预算未尽 → 反馈落 user 消息续一轮（模型整条重发自纠，
                     // 与 length-continuation / turn-end hook 同一持久回灌
                     // 形态）；预算耗尽 → 诚实放行（canvas 块按普通代码块
@@ -887,7 +887,7 @@ impl AgentLoop {
                             st.canvas_retries
                         );
                     }
-                    // I1 (U7) turn escape hatch: the model is about to
+                    // turn escape hatch: the model is about to
                     // finish, but an unclaimed steer message arrived in
                     // the last moments — hand it to the model for one
                     // more round instead of answering past it — pending
@@ -907,7 +907,7 @@ impl AgentLoop {
                         // iteration injects the steer message(s).
                         return Some(TurnFlow::Continue);
                     }
-                    // K2 (U14): turn-end lifecycle hooks (Stop
+                    // turn-end lifecycle hooks (Stop
                     // dialect event). Runs after the assistant message
                     // is recorded, before the Done event. `Continue`
                     // injects the hook feedback as a user message and
@@ -919,7 +919,7 @@ impl AgentLoop {
                     // heartbeat (its own branch above), GiveUp and
                     // error/stop paths do not.
                     //
-                    // K2 扩展（提示词型钩子 / LLM 执行体）：`Inject` 把
+                    // 扩展（提示词型钩子 / LLM 执行体）：`Inject` 把
                     // 提示词暂存进 st.pending_prompt_inject，turn 照常
                     // 收尾（下面的 Done 照发、finalize_turn 照跑、
                     // checkpoint 照落），收尾后由 run_llm_loop 注入开启
@@ -990,7 +990,7 @@ impl AgentLoop {
                             }
                         }
                     }
-                    // P30（WS14）：终答合法且含 canvas 块 → 逐块发布
+                    // （WS14） 终答合法且含 canvas 块 → 逐块发布
                     // CanvasOpen（index 0 起递增）。放在 steer-escape /
                     // turn-end hook 判定**之后**：只有真正 Done 时才发布，
                     // 续轮重答时按新终答重新扫描，不产生双重 emit。
@@ -1033,7 +1033,7 @@ impl AgentLoop {
     }
 
     /// 器官 9（§4.2）：turn 收尾——state Idle + turn_end 边界标记。
-    /// I3 终端原因取 break-site latch（`st.terminal_reason`），不从 Done
+    /// 终端原因取 break-site latch（`st.terminal_reason`），不从 Done
     /// 文案嗅探；`cancel_token` 入参为 cancelled 判定所需（计划签名漏列，
     /// 如实补上）。
     fn finalize_turn(
@@ -1045,8 +1045,8 @@ impl AgentLoop {
     ) {
         instance.set_state(crate::types::AgentState::Idle);
 
-        // I3 (U9): durable turn_end marker with the terminal reason.
-        // L2 (full review): the reason comes from the break-site latch
+        // durable turn_end marker with the terminal reason.
+        // (full review): the reason comes from the break-site latch
         // (terminal_reason), not from sniffing the Done text — a model
         // reply containing the paused-after wording can no longer be
         // misclassified as max_turns.
@@ -1058,7 +1058,7 @@ impl AgentLoop {
         if st.log_boundaries {
             crate::chat_log::append_boundary_event(&context.session_key, "turn_end", end_reason);
         } else if st.terminal_reason == Some("budget_exhausted") {
-            // T3 (U12): cron turns are exempt from per-turn boundary events
+            // cron turns are exempt from per-turn boundary events
             // (a recurring job would grow the sidecar unboundedly), but a
             // budget-exhausted stop is a rare, one-shot terminal fact worth
             // exactly one marker — the budget's observability requirement.
@@ -1130,7 +1130,7 @@ impl AgentLoop {
         }
 
         // ①/② max_turns cap + grace round. max_turns == 0 means unlimited
-        // (opt-in). T3 (U12): when a per-turn budget override is set
+        // (opt-in). T3: when a per-turn budget override is set
         // (cron continuation's max_rounds), it REPLACES the global cap for
         // this turn. On the first hit we grant one grace round (with
         // GRACE_ROUND_NUDGE injected below) so the model can finalize from
@@ -1159,7 +1159,7 @@ impl AgentLoop {
                     "[AgentLoop] paused after {} tool-call rounds (per-turn budget exhausted, grace round spent, cron={})",
                     effective_max_turns, is_cron_turn
                 );
-                // T3 (U12): budget-driven stop, message keyed by budget
+                // budget-driven stop, message keyed by budget
                 // ORIGIN (2026-10-15): cron continuation is resumable (the
                 // job that fired this turn is NOT deleted — the next fire
                 // re-budgets), but a detached run (headless `run` /
@@ -1213,7 +1213,7 @@ impl AgentLoop {
         if st.steer_phase_active {
             return;
         }
-        // I1 (U7): inbox claim — before EVERY LLM call of this turn, take
+        // inbox claim — before EVERY LLM call of this turn, take
         // all pending steer messages (next-step) into history as real user
         // messages (persisted: they ARE genuine user input). Placement
         // after the existing history = same position as the time/env
@@ -1240,13 +1240,13 @@ impl AgentLoop {
                 );
             }
             for m in &steer_batch {
-                // L4 (full review) + round-5: strip the marker via the
+                // (full review) + round-5: strip the marker via the
                 // SINGLE shared rule (inbox::strip_steer_marker) — it is a
                 // ROUTING signal, not content, and the same message must
                 // arrive marker-free whether injected in-turn (here) or
                 // replayed post-turn (drain path).
                 let content = crate::inbox::strip_steer_marker(&m.msg.content).to_string();
-                // I2：steer 消息与首轮同源（B1 原则延伸）——@文件引用同样
+                // steer 消息与首轮同源（原则延伸）——@文件引用同样
                 // 展开（同基准/同安全闸），不因注入时点而异。
                 let at_base = self
                     .workspace_root
@@ -1262,7 +1262,7 @@ impl AgentLoop {
                     #[cfg(not(feature = "security"))]
                     None,
                 );
-                // B1（2026-09-03 二次回归）：steer 消息与首轮同源——同样可能
+                // （2026-09-03 二次回归） steer 消息与首轮同源——同样可能
                 // 携带图片（media 引用 + 文本点名路径）。走与 process_admitted
                 // 同一附加链（URL 预取 + 统一附加 + 诚实注记 + image_refs），
                 // 不静默丢图。
@@ -1291,7 +1291,7 @@ impl AgentLoop {
                     None,
                 )
                 .await;
-                // J6：同 process_admitted——降采样开关 fresh-read，产物落 uploads。
+                // 同 process_admitted——降采样开关 fresh-read，产物落 uploads。
                 let downscale_dir = self.current_image_downscale().then(|| uploads_dir.clone());
                 let attach = crate::image_attach::attach_turn_images(
                     &content,
@@ -1311,7 +1311,7 @@ impl AgentLoop {
                 }
                 .merge_into_text(content);
                 instance.add_user_message_with_images(&content, &attach.ref_strings());
-                // L3（2026-09-04 四轮盲审）：steer 的 chat_log 行也要带图片
+                // （2026-09-04 四轮盲审） steer 的 chat_log 行也要带图片
                 // 路径引用——首轮路径用 append_chat_log_full_with_images，
                 // steer 路径却用 3 参变体丢掉 images → 会话浏览器/self-heal
                 // 重建/fork 时 steer 轮的图片凭空消失（instance 里有图、
@@ -1476,13 +1476,13 @@ impl AgentLoop {
         // Build the message list from instance history (AFTER the steer
         // claim so injected turns are already included).
         //
-        // T8 (U9 ②): the annotated build + the injection records below
+        // the annotated build + the injection records below
         // form this round's projection ledger — everything a later
         // byte-exact replay needs beyond the session store (the
         // transient injections are never persisted). See `crate::replay`.
-        // WS9/P18：传会话 key——分支前情提要（Branch Context）节按会话
+        // 传会话 key——分支前情提要（Branch Context）节按会话
         // sidecar meta 注入（无摘要/非 fork 会话 = 字节不变）。
-        // prompt-pack pro（M4）：同时传来源通道——Pro 体系外部通道触发
+        // prompt-pack pro：同时传来源通道——Pro 体系外部通道触发
         // 来源降权节（Classic 体系该参数字节不变）。
         let (mut messages, build_annotation) = self.build_messages_with_memory_annotated_for(
             instance,
@@ -1588,7 +1588,7 @@ impl AgentLoop {
 
         debug!("[AgentLoop] Sending {} messages to LLM", messages.len());
 
-        // K1b (U14): LLM-call-level pre hooks. Runs AFTER messages are
+        // K1b: LLM-call-level pre hooks. Runs AFTER messages are
         // built (nudges included) and BEFORE the LlmRequest observer
         // event — appended messages land in request_log and in the T8
         // replay ledger (byte-exact replay keeps holding).
@@ -1674,11 +1674,11 @@ impl AgentLoop {
         instance.set_state(crate::types::AgentState::Thinking);
         let round_start = std::time::Instant::now();
 
-        // I3 (U9): durable llm_request marker (model + size estimate,
+        // durable llm_request marker (model + size estimate,
         // no bodies). Heartbeat/internal-channel exemption (see
         // turn_start).
         //
-        // T8 (U9 ②): projection-ledger sidecar for this round — the
+        // projection-ledger sidecar for this round — the
         // durable record of every non-persisted injection (full bodies),
         // enabling byte-exact replay from the session store. Same
         // cron/heartbeat/internal exemption as the marker above: those
@@ -1694,7 +1694,7 @@ impl AgentLoop {
                     turns_used
                 ),
             );
-            // L24: content-addressed snapshots of the instruction/tool faces
+            // content-addressed snapshots of the instruction/tool faces
             // this round actually sent (persona edits later must not blur
             // what a historical round saw). Best-effort store; the hashes
             // are recorded either way.
@@ -1720,7 +1720,7 @@ impl AgentLoop {
             });
         }
 
-        // T10（多模态 D4 ③）：provider 兜底提示的判定输入——最终请求里
+        // （多模态 D4 ③） provider 兜底提示的判定输入——最终请求里
         // 是否真的带了图片字节（vision=yes/默认放行时图才会进来；nudge/
         // hook 注入消息恒无图）。
         let request_had_images = messages.iter().any(|m| !m.images.is_empty());
@@ -1742,7 +1742,7 @@ impl AgentLoop {
 #[path = "m4b_empty_cap_tests.rs"]
 mod m4b_empty_cap_tests;
 
-// B1（2026-10-18 B 级清零）：无 usage 时 finish_reason 截断回退测试。
+// （2026-10-18 B 级清零） 无 usage 时 finish_reason 截断回退测试。
 #[cfg(test)]
 #[path = "length_fallback_tests.rs"]
 mod length_fallback_tests;

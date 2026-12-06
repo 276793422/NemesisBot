@@ -272,7 +272,7 @@ fn snip(s: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// P3 D1: board_issue agent 工具路径（全自动流转 P3 IT）
+// board_issue agent 工具路径（全自动流转 P3 IT）
 // ---------------------------------------------------------------------------
 
 /// 「对 master 说一句话建单 → 父单出现 → plan 发车」全链（agent 工具路径）。
@@ -283,7 +283,7 @@ fn snip(s: &str) -> String {
 /// （auto_confirm 发车，cluster.enabled=false 下派发诚实降级落系统评论，
 /// 子单照建——与 WSAPI issue.plan 单节点语义一致）。
 ///
-/// 与 anchor 套件的差别：anchor 走 WSAPI issue.plan 入口（P2 链路）；
+/// 与 anchor 套件的差别：anchor 走 WSAPI issue.plan 入口（链路）；
 /// 本套件走 **主 agent 工具 dispatch**（P3 D1 新入口，board_issue 工具
 /// 注册 + tier 闸 + moderator 槽的运行时证明）。
 pub async fn test_board_agent_tool_issue_flow(ws: &TestWorkspace, bin: &Path) -> Vec<TestResult> {
@@ -564,7 +564,7 @@ pub async fn test_board_agent_tool_issue_flow(ws: &TestWorkspace, bin: &Path) ->
     results
 }
 
-/// P4 配置面 IT（全自动流转 E1/F3 单机可达部分）：board.config.set/get 六个
+/// 配置面 IT（全自动流转 E1/F3 单机可达部分）：board.config.set/get 六个
 /// 新键（review.max_turns / review.selfcheck / review.auto_close_project +
 /// budget 三键）round-trip + 未知键 loud 拒绝 + 默认值恢复。
 ///

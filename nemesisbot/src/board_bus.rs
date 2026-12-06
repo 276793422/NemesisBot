@@ -2312,7 +2312,7 @@ fn handle_claimable_list(
         .cluster
         .get_peer(from_node)
         .map(|info| claimer_candidate(&info));
-    // #56 处置联动（W3 批二）：暂停中的 worker 浏览面诚实标注（id/名
+    // 处置联动（批二）：暂停中的 worker 浏览面诚实标注（id/名
     // 双匹配——集合存派发/处置时的原样字符串，两族不同源）。
     let paused = deps.cluster.is_paused_node(from_node)
         || claimer
@@ -2425,7 +2425,7 @@ fn handle_claim(deps: &MasterBusDeps, env: &Envelope, from_node: &str) -> Envelo
         );
     };
     let claimer = claimer_candidate(&info);
-    // ⑤.5 #56 处置联动闸（W3 批二）：暂停中的 worker 认领诚实拒绝（id/名
+    // ⑤.5 #56 处置联动闸（批二）：暂停中的 worker 认领诚实拒绝（id/名
     // 双匹配，与派发闸同源）。恢复 = master 侧 nodes.resume。
     if deps.cluster.is_paused_node(from_node) || deps.cluster.is_paused_node(&info.base.name) {
         return EnvelopeResponse::failure(

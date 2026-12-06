@@ -40,7 +40,7 @@ fn tool_with(ws: &std::path::Path) -> TodoWriteTool {
 }
 
 fn todo_path(ws: &std::path::Path, session_key: &str) -> std::path::PathBuf {
-    // v3 双根感知（D21）：写位真相源取路（execute 后定形已完成，幂等复取；
+    // v3 双根感知：写位真相源取路（execute 后定形已完成，幂等复取；
     // 分配档键落 singleton 树 home/todo.json，不分配档落 ws 平面旧位公式）。
     crate::chat_log::session_todo_write_path(ws, session_key)
 }

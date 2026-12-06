@@ -1130,7 +1130,7 @@ pub(crate) async fn init_post_agent(
                         .and_then(|v| v.get("enabled"))
                         .and_then(|b| b.as_bool())
                         .unwrap_or(false);
-                    // #2 安全分级（W2）：载体开关走 raw resolver（键缺席 →
+                    // 安全分级：载体开关走 raw resolver（键缺席 →
                     // 档位缺省）——strict 档缺省开执行体隔离时，本 WARN 不应
                     // 因「模板键缺席」误报。
                     let carrier_on = nemesis_config::resolve_executor_enabled(full_cfg.as_ref());
@@ -1567,7 +1567,7 @@ pub(crate) async fn init_post_agent(
     }
 
     // 项1（质变级能力开发计划 2026-11-16）：事件驱动唤醒——EventWatchManager
-    // 构造 + 观测快照注入 + 泵启动（P2 EventsView 同点接线）。规则文件
+    // 构造 + 观测快照注入 + 泵启动（EventsView 同点接线）。规则文件
     // <workspace>/config/events.json（mtime 热重载，解析失败保留旧规则）；
     // 注入复用 web_approval 续行注入器的 bus 先例（channel "web" sender
     // "system"，会话在位检查 chat_log_exists 在注入器内做——会话已删=
@@ -2139,7 +2139,7 @@ pub(crate) async fn init_post_agent(
         crate::roaming_plugin_loader::refresh_roaming_config(&relay_refresh_cfg)
     }));
 
-    // ---- 邮件基础设施（B3）：WSAPI 句柄 + notify/audit 消费面 + 通知钩子 ----
+    // ---- 邮件基础设施：WSAPI 句柄 + notify/audit 消费面 + 通知钩子 ----
     // 句柄注入（roaming 同款——句柄 fn 指针 Copy，直接解引用值拷贝；未装载
     // = web 面保持 None，mail.* 命令诚实报「插件未装载」）。
     if let Some(handle) = crate::mail_plugin_loader::plugin_handle() {

@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use nemesis_types::agent::{AgentEvent, ApprovalResponder};
 
-/// #53 安全事件流（W3 批一）：审批拒绝/超时告警（fire-and-forget）。
+/// 安全事件流（批一）：审批拒绝/超时告警（fire-and-forget）。
 /// 本模块整体 `#[cfg(feature = "security")]` 门控，`nemesis_security` 恒在。
 fn alert_denial(
     kind: nemesis_security::AlertKind,
@@ -255,7 +255,7 @@ impl WebApprovalManager {
     /// `Ok(None)` = 层级门不过（CRITICAL 仅 process_exec 豁免 + 安装类
     /// 永不入规则），`Err` = pattern 推导失败或写盘失败（空 pattern =
     /// run_script 无 target 提取，这类操作保持每次人工）。
-    /// `scope`（#40）：`Some(session_key)` = 任务内规则（「🧷 本任务内
+    /// `scope`：`Some(session_key)` = 任务内规则（「🧷 本任务内
     /// 允许」；仅该会话命中，会话删除/集群任务终态即摘）；None = 全局。
     fn save_always_rule(
         &self,
@@ -438,7 +438,7 @@ impl WebApprovalManager {
                      approval was raised; decision recorded for audit, original operation is gone"
                 );
                 if let Some(e) = entry {
-                    // #53：stale 拒绝也是真实用户裁决，照常告警。
+                    // stale 拒绝也是真实用户裁决，照常告警。
                     if !approved {
                         alert_denial(
                             nemesis_security::AlertKind::ApprovalDenied,
@@ -862,7 +862,7 @@ impl WebApprovalManager {
                                 "[WebApproval] approval journal timeout record failed for {request_id}: {e}"
                             );
                         }
-                        // #53：超时真裁决（respond 赢竞速走上一臂，不重复告警）。
+                        // 超时真裁决（respond 赢竞速走上一臂，不重复告警）。
                         alert_denial(
                             nemesis_security::AlertKind::ApprovalTimeout,
                             operation,
@@ -957,7 +957,7 @@ impl ApprovalResponder for WebApprovalManager {
             );
             return Err(format!("approval already decided: {request_id}"));
         }
-        // #53：用户拒绝 = High 告警（批准不告警——审批卡本身已是可见面）。
+        // 用户拒绝 = High 告警（批准不告警——审批卡本身已是可见面）。
         if !approved {
             alert_denial(
                 nemesis_security::AlertKind::ApprovalDenied,
@@ -1194,7 +1194,7 @@ impl ApprovalResponder for WebApprovalManager {
                 skipped += 1;
                 continue;
             }
-            // #53：批量拒绝逐卡告警。
+            // 批量拒绝逐卡告警。
             if !approved {
                 alert_denial(
                     nemesis_security::AlertKind::ApprovalDenied,
@@ -1234,7 +1234,7 @@ impl ApprovalResponder for WebApprovalManager {
             responded += 1;
             responded_ids.push(id.clone());
             if approved && always {
-                // #40：批内逐卡各带自己的 session_key——task_scope 按卡派生
+                // 批内逐卡各带自己的 session_key——task_scope 按卡派生
                 // 作用域（同批不同会话的卡各写各的 scope，不串台）。
                 let scope = if task_scope {
                     Some(entry.session_key.as_str()).filter(|s| !s.is_empty())

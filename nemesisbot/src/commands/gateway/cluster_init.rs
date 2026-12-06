@@ -1276,7 +1276,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
             }
         }
 
-        // --- #56 处置联动 pause/resume 通知 handler（W3 批一，全员注册）---
+        // --- 处置联动 pause/resume 通知 handler（批一，全员注册）---
         // 任何节点都是通知接收方（与 asset/migrate 同款「每节点都注册」纪
         // 律）：worker 收到 = 自己的暂停注册表进人；master 收到 = 派发闸/
         // claim 闸数据源更新 +（board_comment 旗标开）代挂看板评论。

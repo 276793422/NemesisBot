@@ -12,7 +12,7 @@ pub async fn test_cli_model_prices(ws: &TestWorkspace, bin: &Path) -> Vec<TestRe
     let mut results = Vec::new();
     print_suite_header(suite);
 
-    // ① add：基础价 + 两条阶梯价（L3 --price-tier 重复参数）。
+    // ① add：基础价 + 两条阶梯价（--price-tier 重复参数）。
     let output = ws
         .run_cli(
             bin,

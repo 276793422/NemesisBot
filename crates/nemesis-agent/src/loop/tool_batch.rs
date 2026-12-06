@@ -498,7 +498,7 @@ impl AgentLoop {
         let hint_subagent = self.tools.read().contains_key("spawn");
         let mut spill_applied = false;
         let mut prune_hinted = false;
-        // B30（2026-11-06 三方对比整改）：cap 世代快照读（fresh-read，改键
+        // （2026-11-06 三方对比整改） cap 世代快照读（fresh-read，改键
         // 下轮生效）。0 = 关：prune 闸不裁；spill 层不受影响——那是可恢复
         // 性机制（≥65536 落盘 + locator），不是封顶闸。
         let tool_result_cap = self.current_tool_result_cap();
@@ -567,7 +567,7 @@ impl AgentLoop {
                             tc.name, tool_result_cap
                         );
                         prune_hinted = hint_subagent;
-                        // B30/X1：unhinted cap 裁剪与 const 纯重算**不同构**
+                        // unhinted cap 裁剪与 const 纯重算**不同构**
                         // 时才记投影（缺省 cap=8000 下 >8192 深超限与 legacy
                         // 逐字节同形 → 纯重算照常，ledger 零漂移；灰区
                         // ≤8192 或头尾预算收缩 → 必须记，否则重算 None/异形
@@ -792,7 +792,7 @@ impl AgentLoop {
         turn_guard: &mut crate::turn_guard::TurnGuard,
         context: &RequestContext,
     ) -> Option<AgentEvent> {
-        // #41 通用授权决策器：漂移信号喂入（per-call 节奏——本函数在批内
+        // 通用授权决策器：漂移信号喂入（per-call 节奏——本函数在批内
         // 每 tool-call 循环调用一次）。喂 turn 内最坏签名连击数；安全段
         // dispatch 侧 policy_engine::drift_escalation_gate 按档位阈值消费。
         // 无 security 装配 = no-op（成本一次 RwLock 读，正常路径零分支）。

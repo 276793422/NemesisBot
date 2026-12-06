@@ -273,7 +273,7 @@ impl Pool {
                     // 但账面漂移，get_stats 的 node_conns 同步失真）。
                     return Ok((key, entry.conn));
                 }
-                // Connection is dead, remove it（T5，2026-10-17）：拨号时
+                // Connection is dead, remove it（2026-10-17）：拨号时
                 // permit.forget() 消耗的许可在此归还 + 节点计数回落——旧
                 // 代码只减 active_count，注释声称「许可留作复用」是谎话
                 //（forget 掉的许可拿不回来，随后的 dial 取的是新许可），

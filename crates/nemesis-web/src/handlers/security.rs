@@ -188,24 +188,24 @@ const SECURITY_SCOPE_CMDS: &[&str] = &[
 /// compliance 射程命令清单（W1-W6 增强段；`commands()` 消费）。
 #[cfg(feature = "compliance")]
 const COMPLIANCE_SCOPE_CMDS: &[&str] = &[
-    // #16 提示词安全常态化观测面（W2 批三）：prompt 评估报告清单。
+    // 提示词安全常态化观测面（批三）：prompt 评估报告清单。
     "prompt_eval.list",
-    // #56 处置联动（W3 批二）：`security.response` 段读取/白名单
+    // 处置联动（批二）：`security.response` 段读取/白名单
     // 单键补丁 + 运行态投影（暂停注册表/禁用技能清单）。
     "response.config",
     "response.status",
-    // #12 环境基线核查（W3 批二）：手动触发 + 最新报告。
+    // 环境基线核查（批二）：手动触发 + 最新报告。
     "baseline.run",
     "baseline.get",
-    // #54 行为统计基线（W5）：手动触发一轮 + 最新报告。
+    // 行为统计基线：手动触发一轮 + 最新报告。
     "behavior.run",
     "behavior.get",
     "user_behavior.run",
     "user_behavior.get",
-    // #13 模型端点核查（W3 批二）：静态可达性探测 + 动态失败率快照。
+    // 模型端点核查（批二）：静态可达性探测 + 动态失败率快照。
     "endpoint.probe",
     "endpoint.status",
-    // #27 数据跨境证据包（W6）：策略快照 + model_list region 申报
+    // 数据跨境证据包：策略快照 + model_list region 申报
     // 全表 + 审计链违规台账——企业侧申报留存的只读证据投影。
     "residency.evidence",
     // 供应商合规档案 + 义务边界声明证据包（国标批 4）：model_list
@@ -327,7 +327,7 @@ impl ModuleHandler for SecurityHandler {
                     .get("pattern")
                     .and_then(|v| v.as_str())
                     .ok_or("missing pattern")?;
-                // 可选 scope（#40）：缺键/null = 全局规则身份；带串 = 任务内
+                // 可选 scope：缺键/null = 全局规则身份；带串 = 任务内
                 // 规则身份——同 (op, pattern) 的全局/任务内是不同规则行。
                 let scope = data
                     .get("scope")
@@ -375,7 +375,7 @@ impl ModuleHandler for SecurityHandler {
             }
             #[cfg(feature = "security")]
             "eval_rules.reset" => self.eval_rules_reset(workspace),
-            // #16 提示词安全常态化观测面（W2 批三）：自动/手动 prompt 评估
+            // 提示词安全常态化观测面（批三）：自动/手动 prompt 评估
             // 报告清单（<workspace>/logs/eval/*_prompt/assessment.json 投影
             // ——`eval prompt` 的 slug 恒为 "prompt"，onboard/persona 自动
             // 触发与 CLI 手动跑同目录形态）。
@@ -467,13 +467,13 @@ impl ModuleHandler for SecurityHandler {
             "response.config" => Ok(Some(self.response_config(ctx, data.as_ref())?)),
             #[cfg(feature = "compliance")]
             "response.status" => self.response_status(ctx),
-            // #12 环境基线核查（W3 批二）：手动触发一轮（spawn_blocking——
+            // 环境基线核查（批二）：手动触发一轮（spawn_blocking——
             // 进程 spawn/端口探测是阻塞操作）+ 最新报告读取。
             #[cfg(feature = "compliance")]
             "baseline.run" => Ok(Some(self.baseline_run(ctx).await?)),
             #[cfg(feature = "compliance")]
             "baseline.get" => Ok(Some(self.baseline_get(workspace)?)),
-            // #54 行为统计基线（W5）：手动触发一轮（spawn_blocking——链家族
+            // 行为统计基线：手动触发一轮（spawn_blocking——链家族
             // 文件全量读）+ 最新报告读取。
             #[cfg(feature = "compliance")]
             "behavior.run" => Ok(Some(self.behavior_run(ctx).await?)),
@@ -487,7 +487,7 @@ impl ModuleHandler for SecurityHandler {
             "endpoint.probe" => Ok(Some(self.endpoint_probe(ctx).await?)),
             #[cfg(feature = "compliance")]
             "endpoint.status" => Ok(Some(nemesis_security::endpoint_health::snapshot())),
-            // #27 数据跨境证据包（W6）：策略取 config.json（home 根），
+            // 数据跨境证据包：策略取 config.json（home 根），
             // 台账取审计链（workspace 根）——两根都要。
             #[cfg(feature = "compliance")]
             "residency.evidence" => {
@@ -513,7 +513,7 @@ fn security_config_path(workspace: &str) -> PathBuf {
     nemesis_path::resolve_security_config_path_in_workspace(Path::new(workspace))
 }
 
-/// #13 可达性探针（W3 批二）：GET {api_base} 根——LLM API 根常 404/401，
+/// 可达性探针（批二）：GET {api_base} 根——LLM API 根常 404/401，
 /// HTTP 应答即可达（不判状态码语义）。1.5s 硬超时；证书校验错误单列 warn
 /// （自签/过期/主机名不符——错误链文本含 "certificate"）；连接失败/超时 =
 /// info 不可达（模型端点可能只在用时启动，只报事实不判 warn）。
@@ -748,7 +748,7 @@ impl SecurityHandler {
         })))
     }
 
-    /// #27 数据跨境证据包（W6，只读投影）：企业侧申报留存的证据面。
+    /// 数据跨境证据包（只读投影）：企业侧申报留存的证据面。
     /// 三段：① 策略快照——config.json `security.data_residency` 经
     /// `resolve_data_residency`（与 loop 构造期裁决同源同函数，展示面
     /// 不分叉）；② model_list region **申报全表**——申报本身是管控面
@@ -1007,7 +1007,7 @@ impl SecurityHandler {
         }
     }
 
-    /// #56 处置联动配置投影（单一真相源 `SecurityResponseConfig::read_from`
+    /// 处置联动配置投影（单一真相源 `SecurityResponseConfig::read_from`
     /// ——与 nemesisbot 执行器同一读取路径，页面投影与真实生效配置不分叉；
     /// 段缺席/形态坏 = read_from None → 全缺省投影，`configured:false`
     /// 注记「从未配置」。threshold/window 的 0=缺省归一也走执行器同款
@@ -1182,7 +1182,7 @@ impl SecurityHandler {
         })))
     }
 
-    /// #12 手动触发一轮环境基线核查（W3 批二）。manual 不受
+    /// 手动触发一轮环境基线核查（批二）。manual 不受
     /// `security.baseline.enabled` 闸（显式意志）；沙盒探针随 sandbox
     /// feature 注入（nemesis-sandbox::baseline_probe 字符串解耦——web 侧
     /// 一行映射，nemesis-security 不依赖 nemesis-sandbox）。
@@ -1221,7 +1221,7 @@ impl SecurityHandler {
         }))
     }
 
-    /// #12 最新基线报告读取：文件名倒序首个 = 时间最新；无报告 =
+    /// 最新基线报告读取：文件名倒序首个 = 时间最新；无报告 =
     /// `{present:false}`（从未跑过或目录被清）——不猜默认值冒充读到。
     #[cfg(feature = "compliance")]
     fn baseline_get(&self, workspace: &str) -> Result<serde_json::Value, String> {
@@ -1235,7 +1235,7 @@ impl SecurityHandler {
         }
     }
 
-    /// #54 手动触发一轮行为统计基线分析（W5）。manual 不受
+    /// 手动触发一轮行为统计基线分析。manual 不受
     /// `security.behavior_baseline.enabled` 闸（显式意志）；spawn_blocking
     /// ——审计链家族文件全量读是阻塞操作；阈值配置现读（热生效同 #12）。
     #[cfg(feature = "compliance")]
@@ -1263,7 +1263,7 @@ impl SecurityHandler {
         }))
     }
 
-    /// #54 最新行为基线报告读取：文件名倒序首个；无报告 = `{present:false}`
+    /// 最新行为基线报告读取：文件名倒序首个；无报告 = `{present:false}`
     ///（从不猜默认值冒充读到）。
     #[cfg(feature = "compliance")]
     fn behavior_get(&self, workspace: &str) -> Result<serde_json::Value, String> {
@@ -1277,7 +1277,7 @@ impl SecurityHandler {
         }
     }
 
-    /// #55 UEBA 手动触发一轮用户维度行为基线分析（W5）。manual 不受
+    /// UEBA 手动触发一轮用户维度行为基线分析。manual 不受
     /// enabled 闸（显式意志）；spawn_blocking + 配置现读与 behavior_run
     /// 同源。用户宇宙 = 链中非空 user 集合（匿名事件不进用户维度，
     /// 全局维度已覆盖——决策注记见交付报告）。
@@ -1304,7 +1304,7 @@ impl SecurityHandler {
         }))
     }
 
-    /// #55 最新用户维度基线报告读取：与 behavior_get 同契约。
+    /// 最新用户维度基线报告读取：与 behavior_get 同契约。
     #[cfg(feature = "compliance")]
     fn user_behavior_get(&self, workspace: &str) -> Result<serde_json::Value, String> {
         match nemesis_security::behavior::latest_user_report(std::path::Path::new(workspace)) {
@@ -1317,7 +1317,7 @@ impl SecurityHandler {
         }
     }
 
-    /// #13 模型端点静态核查（W3 批二）：config.json `model_list` 现读，
+    /// 模型端点静态核查（批二）：config.json `model_list` 现读，
     /// 按 api_base 分组（同 base 多别名探一次），每端点两维——scheme 面
     /// （`classify_scheme` 纯函数）+ 可达性探针（GET 根，HTTP 应答 = 可达；
     /// 证书错 = warn 自签/过期；连不上 = info 未达——模型端点可能只在用
@@ -1684,7 +1684,7 @@ impl SecurityHandler {
         Ok(Some(json))
     }
 
-    /// #16 提示词安全常态化观测面（W2 批三）：prompt 评估报告清单。
+    /// 提示词安全常态化观测面（批三）：prompt 评估报告清单。
     /// 扫描 `<workspace>/logs/eval/` 下 `*_prompt` 报告目录，读
     /// assessment.json 投影结论 + 命中明细；目录名前缀
     /// （YYYYMMDD_HHMMSS）即时间（新→旧倒序）。报告缺失/损坏 →
@@ -1855,10 +1855,10 @@ impl SecurityHandler {
     /// `security.overview`：总览页聚合快照（闸门启停态（①…⑬ + 凭据
     /// 隔离行）+ 按 policy 聚合的
     /// 拦截计数 + 链在场态 + estop/Plan/Full Access/免打扰/签名快照）。
-    /// #60 态势视图（W3 批一收尾）增五段：events_timeline / trends /
+    /// 态势视图（批一收尾）增五段：events_timeline / trends /
     /// quarantine / eval / alerts（批一自产数据源 = #53 alert jsonl +
-    /// #56 审计链 operation=security_response）+ endpoint 健康段（批二
-    /// #13：动态失败率快照，`endpoint.available` 恒真；明细命令
+    /// 审计链 operation=security_response）+ endpoint 健康段（批二
+    /// 动态失败率快照，`endpoint.available` 恒真；明细命令
     /// `endpoint.status` / 静态探测 `endpoint.probe`）。
     #[cfg(feature = "security")]
     async fn overview(
@@ -1884,7 +1884,7 @@ impl SecurityHandler {
             "scanner": Self::scanner_snapshot(workspace),
             "global": Self::global_switch_snapshot(ctx),
             "executor": Self::executor_snapshot(ctx),
-            // ── #60 态势段 ──
+            // ── 态势段 ──
             "events_timeline": Self::alert_events_timeline(workspace, 30),
             "alerts": Self::alerts_summary(workspace),
             "trends": Self::audit_trends(workspace),
@@ -1910,7 +1910,7 @@ impl SecurityHandler {
         Ok(Some(out))
     }
 
-    // ── #60 态势段数据面（全部只读投影；明细照旧走既有命令）──────────
+    // ── 态势段数据面（全部只读投影；明细照旧走既有命令）──────────
 
     /// alert jsonl 日轮转文件清单（目录名 YYYY-MM-DD.jsonl 倒序 = 新→旧）。
     #[cfg(feature = "security")]
@@ -1974,7 +1974,7 @@ impl SecurityHandler {
         out
     }
 
-    /// 告警汇总（#53 自产数据源）：全量计数（按 kind/level）+ 近 7 天
+    /// 告警汇总（自产数据源）：全量计数（按 kind/level）+ 近 7 天
     /// 按日计数（日界来自文件名——append_jsonl 按日轮转的命名即日戳）。
     #[cfg(feature = "security")]
     fn alerts_summary(workspace: &str) -> serde_json::Value {
@@ -2153,7 +2153,7 @@ impl SecurityHandler {
         };
         let mut out = Vec::new();
         for line in content.lines().rev() {
-            // #59 静态加密：信封行解密后再过滤（DEK 不可用时解密原样
+            // 静态加密：信封行解密后再过滤（DEK 不可用时解密原样
             // 放行 → operation 过滤不命中 → 空数组，与「链未启用」同一
             // 诚实降级语义）。
             let line = nemesis_utils::storage_enc::decrypt_line(line);
@@ -2784,28 +2784,28 @@ mod guardian_stats_tests;
 #[cfg(test)]
 mod level_tests;
 
-// #12 环境基线核查（W3 批二 2026-12-05）：baseline.run 手动触发真跑
+// 环境基线核查（批二 2026-12-05）：baseline.run 手动触发真跑
 //（报告落盘 + 端口面 Pass/Warn 效果断言）+ baseline.get 读回 / 缺席
 // present:false + commands() 清单 drift 锁。
 #[cfg(all(test, feature = "compliance"))]
 #[cfg(test)]
 mod baseline_tests;
 
-// #13 模型端点核查（W3 批二 2026-12-05）：endpoint.probe 静态探测效果
+// 模型端点核查（批二 2026-12-05）：endpoint.probe 静态探测效果
 // 面（真 loopback listener + 空 base 跳过注记）+ endpoint.status 动态
 // 快照投影 + commands() 清单 drift 锁。
 #[cfg(all(test, feature = "compliance"))]
 #[cfg(test)]
 mod endpoint_tests;
 
-// #54 行为统计基线（W5 2026-12-05）：behavior.run 手动触发真跑（种子
+// 行为统计基线（2026-12-05）：behavior.run 手动触发真跑（种子
 // 审计链 + 偏离检测效果断言）+ behavior.get 读回 / 缺席 present:false
 // + commands() 清单 drift 锁。
 #[cfg(all(test, feature = "compliance"))]
 #[cfg(test)]
 mod behavior_tests;
 
-// #27 数据跨境证据包（W6 2026-12-05）：residency.evidence 三段投影 +
+// 数据跨境证据包（2026-12-05）：residency.evidence 三段投影 +
 // 出厂空态 + 清单 drift 锁。
 #[cfg(all(test, feature = "security", feature = "compliance"))]
 #[cfg(test)]

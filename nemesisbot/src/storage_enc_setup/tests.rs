@@ -30,7 +30,7 @@ fn decode_dek_hex_rejects_bad_shapes() {
 
 // ---------- provision 幂等（真实 vault，平台默认模式） ----------
 
-/// vault 测试串行（B4 纪律同款）：provider 槽是进程级全局，并行互踩会让
+/// vault 测试串行（纪律同款）：provider 槽是进程级全局，并行互踩会让
 /// 对方闭包按错 vault 解析（audit_chain 断言假绿/假红）。
 static VAULT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

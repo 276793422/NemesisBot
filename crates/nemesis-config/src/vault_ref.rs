@@ -180,7 +180,7 @@ fn is_alias_char(c: char) -> bool {
 /// 剔除字符串中全部 vault **引用形态**——完整模板 `{{vault:<alias>}}` +
 /// 裸引用 `vault:<alias>`——返回「假如这些引用都不存在」的文本。
 ///
-/// ══ 为什么存在（B4 误拦修复 2026-11-10；裸形态用户拍板选 1）══
+/// ══ 为什么存在（误拦修复 2026-11-10；裸形态用户拍板选 1）══
 ///
 /// 安全层的明文秘密检测（nemesis-security 凭据扫描 `secret_assignment`
 /// / DLP `secret_password_assignment`）按「关键词 + =/: + 8+ 字符值」的

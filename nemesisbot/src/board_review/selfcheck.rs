@@ -92,7 +92,7 @@ async fn run_second_stage_review(
         allow_selfcheck: false,
         evidence: Some(response.to_string()),
         retry: 0,
-        // B7：二段评审不带执行会话归因（exec_session_key=None——项目键由
+        // 二段评审不带执行会话归因（exec_session_key=None——项目键由
         // review_issue 内集中推导（issue.project_id），无归属时才落 _no_session）。
         exec_session_key: None,
     };

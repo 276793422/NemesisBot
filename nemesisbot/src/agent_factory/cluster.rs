@@ -183,7 +183,7 @@ pub fn build_cluster_agent_loop(
     // 任务的相对路径重写静默失效（worker 文件落 workspace 根，变更集丢失）。
     agent_loop.set_workspace_root(shared.workspace_dir());
 
-    // vault 域绑定 sidecar 权威路径（L26 修复 2026-11-11）：集群 loop 与
+    // vault 域绑定 sidecar 权威路径（修复 2026-11-11）：集群 loop 与
     // 主 loop 同源主 workspace config（worker 执行远端任务同样走域绑定闸）。
     agent_loop.set_vault_domain_config_path(shared.vault_domain_config_path());
 
@@ -204,7 +204,7 @@ pub fn build_cluster_agent_loop(
         if let Some(ref plugin) = shared.security_plugin {
             agent_loop.set_security_plugin(plugin.clone());
             info!("[AgentFactory] cluster loop security 8-layer pipeline attached (ASM-01)");
-            // W5 #50 批 2（2026-12-06 类目化）：worker 出侧语义审查器同闸
+            // 批 2（2026-12-06 类目化）：worker 出侧语义审查器同闸
             // 同款（第二 attach）——与主 loop 同一插件 Arc 同一开关同一
             // lane 阶梯；B 端终局回复交付前审查与本地形态对齐（以前只有
             // gateway runtime 本地臂，worker 是出侧审查盲区）。
@@ -566,7 +566,7 @@ pub fn build_cluster_agent_loop(
                     // 会话资产区树根（主 workspace）：publish 相对路径优先
                     // 锚调用方会话 home——generate_image 产物自 2026-11-12
                     // 会话资产区改造后落会话 home，worker 发布刚生成的图像
-                    // 必须能命中（U5 断裂根修：publish 与 generate 同锚）。
+                    // 必须能命中（断裂根修：publish 与 generate 同锚）。
                     .with_homes_root(shared.workspace_dir()),
             ),
         );

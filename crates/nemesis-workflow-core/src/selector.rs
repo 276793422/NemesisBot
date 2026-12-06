@@ -9,14 +9,14 @@
 //! 形态共用同一决策面（混源解耦标准）。
 
 /// 准入停车评论标记（与 PARK_NOTICE_MARK 分开：原因不同、去重不互斥）。
-/// gateway sweep 监察环（nemesisbot）自治重派前置闸（B37 人优先槽位）
+/// gateway sweep 监察环（nemesisbot）自治重派前置闸（人优先槽位）
 /// 同款去重标记——两处共用一个标记，互见即去重（同一「目标满载」事实不
 /// 双写评论），跨 crate。
 pub const INFLIGHT_NOTICE_MARK: &str = "在途派发已达上限";
 
 /// 准入判定（纯函数，单测直测）：目标 worker 在途派发数达到上限（上限
 /// 大于 0 时）= 满，自动派发不派、留 backlog 等承接。gateway sweep
-/// 监察环（nemesisbot）自治重派闸同源消费（B37 人优先槽位），跨 crate。
+/// 监察环（nemesisbot）自治重派闸同源消费（人优先槽位），跨 crate。
 pub fn inflight_full(
     load: &std::collections::HashMap<String, usize>,
     target: &str,

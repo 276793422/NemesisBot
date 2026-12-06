@@ -425,7 +425,7 @@ async fn backup_commands_round_trip() {
     assert!(err.contains("archive"), "缺 archive 应报错: {err}");
 }
 
-/// commands() 静态清单与模块名（L1 文档生成消费面）。
+/// commands() 静态清单与模块名（文档生成消费面）。
 #[test]
 fn commands_manifest() {
     let h = TiangongHandler;

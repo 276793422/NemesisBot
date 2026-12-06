@@ -45,7 +45,7 @@ fn exists_when_chat_log_jsonl_present() {
 
 #[test]
 fn exists_when_anchor_meta_present_tree_session() {
-    // v3 批次 6（D20 回归锁）：树会话（记录面全在 typed 树内，平面 store
+    // v3 批次 6（回归锁）：树会话（记录面全在 typed 树内，平面 store
     // json 与平面 jsonl 双 miss）靠锚 meta 臂存活——批次 6 前本形态被误判
     // 已删，cron job 被自动暂停（真实后果非 UI 瑕疵）。meta 单独在场
     // （create 后未言、树未物化）同样判存在。

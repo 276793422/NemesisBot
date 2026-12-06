@@ -206,7 +206,7 @@ impl Default for WebServerConfig {
 // Web server
 // ---------------------------------------------------------------------------
 
-// B39：启动后的 AppState 句柄（进程级 OnceLock，`build_router` 首次构造时
+// 启动后的 AppState 句柄（进程级 OnceLock，`build_router` 首次构造时
 // 存入）。gateway runtime 装配期（web server 已 start）经 `running_app_state()`
 // 取用——支撑「启动缺 key question」应答后的写盘+热切接线
 // （handlers::models::runtime_fill_model_key 需要 Arc<AppState> 构造
@@ -216,7 +216,7 @@ impl Default for WebServerConfig {
 static RUNNING_APP_STATE: std::sync::OnceLock<std::sync::Arc<AppState>> =
     std::sync::OnceLock::new();
 
-/// 启动后的 AppState 句柄（B39）：`build_router` 已运行 → `Some`。
+/// 启动后的 AppState 句柄：`build_router` 已运行 → `Some`。
 /// 生产 gateway 单台单次构造；测试多实例以首台为准（OnceLock 语义）。
 pub fn running_app_state() -> Option<std::sync::Arc<AppState>> {
     RUNNING_APP_STATE.get().cloned()
@@ -265,7 +265,7 @@ pub struct WebServer {
     cluster: Option<()>,
     /// QUIC 中继运行面句柄（QUIC 插件化 M1：plugin_roaming C-ABI，fn 指针
     /// Copy 直接持值；nemesisbot gateway 装载插件后经 set_roaming_plugin 注入）。
-    /// M4 起恒编译（cluster-roaming feature 已删，插件缺席 = None 诚实降级）。
+    /// 恒编译（cluster-roaming feature 已删，插件缺席 = None 诚实降级）。
     quic_relay: Option<nemesis_plugin::roaming::RoamingPluginHandle>,
     /// plugin_mail 运行面句柄（邮件基础设施：SMTP/POP3/客户端/存储在插件内；
     /// nemesisbot gateway 装载后经 set_mail_plugin 注入。fn 指针 Copy 持值）。
@@ -315,9 +315,9 @@ pub struct WebServer {
     /// 签名验证启动自验状态（接入计划 §4；gateway 从 verify_policy 快照映射
     /// 注入，flows into AppState for security.signature_verify_status）。
     signature_verify: Option<Arc<crate::handlers::signature_status::SignatureVerifyStatus>>,
-    /// WS4 技能装前审批门（P13；gateway 注入，flows into AppState）。
+    /// 技能装前审批门（gateway 注入，flows into AppState）。
     skills_install_gate: Option<nemesis_skills::install_gate::SharedInstallGate>,
-    /// L14：会话执行统计读侧（gateway 注入 nemesisbot 聚合器；flows into
+    /// 会话执行统计读侧（gateway 注入 nemesisbot 聚合器；flows into
     /// AppState for sessions.stats）。
     session_stats: Option<Arc<dyn nemesis_agent::SessionStatsReader>>,
     /// Runtime cron service (set by gateway; flows into AppState for tasks.cron.*).
@@ -390,7 +390,7 @@ pub struct WebServer {
     /// （不进 WebServerConfig——同 skins 理由：测试字面量装配面大），
     /// build_router 时 clone 进 AppState。None = 未注入，handler 诚实报错。
     cors_manager: Option<Arc<crate::cors::CORSManager>>,
-    /// #25 网关流控器（W1，gateway 注入——`set_rate_limiter`；不进
+    /// 网关流控器（W1，gateway 注入——`set_rate_limiter`；不进
     /// WebServerConfig 同 cors_manager 理由：47 处测试字面量不动）。
     /// None = 流控不挂载（默认部署形态）。
     rate_limiter: Option<Arc<crate::rate_limit::GatewayRateLimiter>>,
@@ -459,7 +459,7 @@ impl WebServer {
         }
     }
 
-    /// #25 网关流控注入（须在 `build_router` 前调用）：`/api/*` 令牌桶
+    /// 网关流控注入（须在 `build_router` 前调用）：`/api/*` 令牌桶
     /// QPS + SSE 流并发闸。None（缺省/未调用）= 不挂流控中间件。
     pub fn set_rate_limiter(&mut self, limiter: Arc<crate::rate_limit::GatewayRateLimiter>) {
         self.rate_limiter = Some(limiter);
@@ -669,7 +669,7 @@ impl WebServer {
         self.events_snapshot = Some(snap);
     }
 
-    /// L14（2026-11-01）：注入会话执行统计读侧（nemesisbot 聚合器，
+    /// （2026-11-01） 注入会话执行统计读侧（nemesisbot 聚合器，
     /// `sessions.stats` 消费）。None = 未装配（诚实返回 unavailable）。
     pub fn set_session_stats(&mut self, reader: Arc<dyn nemesis_agent::SessionStatsReader>) {
         self.session_stats = Some(reader);
@@ -855,14 +855,14 @@ impl WebServer {
 
         let state = Arc::new(state);
 
-        // B39：进程级保留启动后的 AppState 句柄——gateway runtime 装配期
+        // 进程级保留启动后的 AppState 句柄——gateway runtime 装配期
         // （web server 已 start）经 `running_app_state()` 取用，支撑「启动
         // 缺 key question」应答后的写盘+热切接线。此前 AppState 构造后即
         // 移入 router，进程内无句柄。重复 build_router 以首次为准
         // （OnceLock 幂等；测试多实例无害——生产 gateway 单台单次）。
         let _ = RUNNING_APP_STATE.set(state.clone());
 
-        // L8 PTY 内嵌终端：模块级会话管理器（terminal feature 门控；
+        // PTY 内嵌终端：模块级会话管理器（terminal feature 门控；
         // 幂等 OnceLock，重复 build_router 不覆盖）。cwd 取自 config
         // 的 workspace（None = 继承进程 cwd）。
         #[cfg(feature = "terminal")]
@@ -947,7 +947,7 @@ impl WebServer {
             )
             // SSE event stream
             .route("/api/events/stream", get(handle_events_stream))
-            // T8（多模态）：Dashboard 图片上传（raw body + ?name=；25MB 上限
+            // （多模态） Dashboard 图片上传（raw body + ?name=；25MB 上限
             // 需放宽 axum 默认 2MB body 限制，+1MB 余量留给超限错误路径）。
             .route(
                 "/api/upload/image",
@@ -984,7 +984,7 @@ impl WebServer {
                 "/api/chat/sessions/{id}/fork",
                 axum::routing::post(crate::api_handlers::handle_api_chat_session_fork),
             )
-            // L4 会话分享（2026-09-07）：公开只读端点。**故意不过
+            // 会话分享（2026-09-07）：公开只读端点。**故意不过
             // verify_token** —— token 即凭据（分享链接发给无凭据的接收方），
             // 未知/撤销/会话已删一律 404；见 crate::share 模块头。
             .route("/api/share/{token}", get(crate::share::handle_api_share));
@@ -1063,7 +1063,7 @@ impl WebServer {
             router
         };
 
-        // L8 PTY 内嵌终端端点（terminal feature 门控；config
+        // PTY 内嵌终端端点（terminal feature 门控；config
         // terminal.enabled 运行闸 + token 闸在 handler 内）。
         #[cfg(feature = "terminal")]
         let router = if self.relay_only {
@@ -1250,7 +1250,7 @@ impl WebServer {
             )
         };
 
-        // F1（2026-09-22 审计修复）：REST 控制面统一鉴权。route_layer 只
+        // （2026-09-22 审计修复） REST 控制面统一鉴权。route_layer 只
         // 作用于其上已注册的路由（含 /api/internal），静态文件 fallback
         // 不受影响；豁免清单见 `auth_exempt_path`。relay-only 形态**不挂**：
         // 其路由面（/bridge、/d/*、/relay、/relay/login、/api/relay/status、
@@ -1314,7 +1314,7 @@ impl WebServer {
                     async move { auth_middleware(AxumState(state), req, next, &ws_path).await }
                 },
             ));
-            // #25（W1，2026-11-19）：网关流控——挂在 auth **外层**（洪水
+            // （2026-11-19） 网关流控——挂在 auth **外层**（洪水
             // 先于鉴权被拒，不给未认证请求消耗鉴权/处理器资源的机会），
             // CORS 再外一层（preflight OPTIONS 不计费）。缺省未注入 =
             // 不挂（enabled 缺省 false，既有部署零行为变化）。
@@ -1824,7 +1824,7 @@ async fn serve_embedded_static_inner(
             .into_response();
     }
 
-    // 2c. 会话分享只读页（L4，2026-09-07）：`/share` 与 `/share/` 直达
+    // 2c. 会话分享只读页（2026-09-07）：`/share` 与 `/share/` 直达
     //     share 壳（token 在 ?t= 查询参数里，无子路径语义）。不加此规则
     //     两者都会落到 SPA fallback 的 Dashboard index.html——分享链接
     //     打开的是错页面。资产（js/css）带 hash 后缀走规则 1 精确匹配。
@@ -2015,7 +2015,7 @@ pub async fn handle_health(AxumState(state): AxumState<Arc<AppState>>) -> Json<s
 /// Subscribes to the EventHub and streams events to the client as
 /// `event: <type>\ndata: <json>\nid: <seq>\n\n` frames. Includes an initial heartbeat.
 ///
-/// L2（devtool-upgrade 阶段 6）断线补拉：每帧带 `id: <seq>`；浏览器
+/// （devtool-upgrade 阶段 6） 断线补拉：每帧带 `id: <seq>`；浏览器
 /// EventSource 重连时**自动**回传 `Last-Event-ID` header——端点开头从
 /// EventHub 环形缓冲重放 seq>last 的事件（先重放后进 live，seq 游标去重）；
 /// 缺口已滑出缓冲 → 先发 `resync` 提示事件（前端全量刷新兜底）。
@@ -2064,7 +2064,7 @@ pub async fn handle_events_stream(
             .event("heartbeat")
             .data(heartbeat_data.to_string()));
 
-        // L2 断线补拉：先重放缓冲内缺口
+        // 断线补拉：先重放缓冲内缺口
         if let Some(hint) = gap_hint {
             yield Ok(SseEvent::default().event("resync").data(hint));
         }
@@ -2093,7 +2093,7 @@ pub async fn handle_events_stream(
             };
             match recv_res {
                 Ok(event) => {
-                    // L10：ephemeral 事件（seq==0，publish_ephemeral）——无 id、
+                    // ephemeral 事件（seq==0，publish_ephemeral）——无 id、
                     // 不推进 last_sent 游标、不参与重放去重；只投递在线订阅者
                     // （缺省去重分支 `0 <= last_sent` 恒真会把它整类丢掉，故
                     // 前置专发）。
@@ -2114,7 +2114,7 @@ pub async fn handle_events_stream(
                         .data(data));
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    // L2：慢消费者丢帧从环形缓冲回捞（原实现裸 continue=丢事件
+                    // 慢消费者丢帧从环形缓冲回捞（原实现裸 continue=丢事件
                     // 无补偿）；滑出缓冲才 resync。
                     tracing::warn!("[WebServer] SSE client lagged by {} events, backfilling from replay buffer", n);
                     let (backfill, gap) = state.event_hub.replay_after(last_sent);
@@ -2208,7 +2208,7 @@ pub async fn process_messages_with_router(
             router.bind(&session_key, &msg.chat_id);
         }
 
-        // P8 补全（2026-09-21）：user 行入环 + 发起连接回声帧。此前 user 行
+        // 补全（2026-09-21）：user 行入环 + 发起连接回声帧。此前 user 行
         // 只落 chat_log（loop.rs turn 开始时）与发送方本地视图，环形补拉窗
         // 口里没有 user 行——多端场景（第二标签）的落后信号即便走增量 sync
         // 也拉不到它，而「游标短路」修掉无谓全量刷新后它就没有任何到达路径
@@ -2225,7 +2225,7 @@ pub async fn process_messages_with_router(
         // request_type=="history"（loop.rs 两处），其余按用户消息处理。
         let is_history_request =
             msg.metadata.get("request_type").map(String::as_str) == Some("history");
-        // L12（改进项三期 2026-11-02）：写入侧幂等键——(session_key,
+        // （改进项三期 2026-11-02） 写入侧幂等键——(session_key,
         // client_msg_id) 命中去重索引 = 不重复入环、不二次触发 agent（短路
         // bus 转发），回声帧带**原 seq + deduped:true**。幂等窗口有界
         // （chat_dedup LRU cap，超窗重复 = 正常重复处理，文档口径）。
@@ -2280,7 +2280,7 @@ pub async fn process_messages_with_router(
                 None,
                 None,
             );
-            // L12：首投登记幂等键（seq = 本次环行原 seq）。
+            // 首投登记幂等键（seq = 本次环行原 seq）。
             if let Some(cmid) = client_msg_id {
                 crate::chat_dedup::insert(&session_key, cmid, seq);
             }
@@ -2304,7 +2304,7 @@ pub async fn process_messages_with_router(
                 }
             }
         } else if let Some(cmid) = client_msg_id {
-            // L12：纯图消息（content 空带 media）——不入环不回声（P8 语义
+            // 纯图消息（content 空带 media）——不入环不回声（P8 语义
             // 不变），幂等键照常登记（seq=0 标记「无环行」；重复提交仍被
             // 上方 lookup 短路，回声臂 seq>0 闸自动跳过）。
             crate::chat_dedup::insert(&session_key, cmid, 0);
@@ -2393,7 +2393,7 @@ pub const WS_BROADCAST_TIMEOUT: Duration = Duration::from_secs(3);
 /// so the Dashboard can render a per-message "供应商·模型名" badge; `None`
 /// omits it (non-assistant / badge-less deliveries).
 ///
-/// `session_key`（L2，optional）是 agent 会话键——chat_event_log 环形缓冲的
+/// `session_key`（optional）是 agent 会话键——chat_event_log 环形缓冲的
 /// 记录键。缺省回退到 `session_id`（连接级 id；旧路径/无元数据帧仍可补拉，
 /// 只是跨连接补拉要靠会话键才寻址得到）。
 ///
@@ -2459,7 +2459,7 @@ pub async fn send_to_session(
     if voice_relay {
         data["voice_relayed"] = serde_json::Value::Bool(true);
     }
-    // L2（devtool-upgrade 阶段 6）：chat 帧盖会话内单调 seq 并进 per-session
+    // （devtool-upgrade 阶段 6） chat 帧盖会话内单调 seq 并进 per-session
     // 环形缓冲——`chat.sync {session_id, after_seq}` 断线补拉的数据源。
     // 记录键优先会话键（跨连接稳定），无元数据才退连接 id。
     let record_key = session_key.unwrap_or(session_id);
@@ -2643,7 +2643,7 @@ pub async fn pump_agent_events(
                         continue;
                     }
                 };
-                // M7（devtool-upgrade 阶段 5）：审批请求走独立 SSE 事件类型
+                // （devtool-upgrade 阶段 5） 审批请求走独立 SSE 事件类型
                 // `approval-requested` 全局广播（useSSE 白名单订阅）——审批不
                 // 属于单一会话，不做 web: 定向 ws push；审批卡渲染在 App 级。
                 // BUG-B（2026-09-20）：前端契约是 AgentEvent 的**内层 data**
@@ -2663,7 +2663,7 @@ pub async fn pump_agent_events(
                     );
                     continue;
                 }
-                // F6（devtool-upgrade 阶段 5）：裁决结果同走全局广播——所有
+                // （devtool-upgrade 阶段 5） 裁决结果同走全局广播——所有
                 // 前端窗口据此摘除本地审批卡（竞速败方不再挂到倒计时结束）。
                 if matches!(
                     event,
@@ -2676,7 +2676,7 @@ pub async fn pump_agent_events(
                     );
                     continue;
                 }
-                // F7（devtool-upgrade 阶段 5）：结构化提问同走全局广播——
+                // （devtool-upgrade 阶段 5） 结构化提问同走全局广播——
                 // question 工具阻塞等答，QuestionCard 渲染选项卡；了结事件
                 // 让所有窗口摘卡（与 approval-resolved 同语义）。
                 if matches!(
@@ -2700,7 +2700,7 @@ pub async fn pump_agent_events(
                     );
                     continue;
                 }
-                // B4（2026-10-18 凭据 vault §7）：凭据索要卡同走全局广播——
+                // （2026-10-18 凭据 vault §7） 凭据索要卡同走全局广播——
                 // 全局卡（无会话字段），前端凭据卡渲染 key_name/reason +
                 // 倒计时；凭据值绝不进事件载荷。展平内层同 BUG-B 族。
                 if matches!(
@@ -2795,7 +2795,7 @@ pub async fn pump_agent_events(
                     );
                     continue;
                 }
-                // P30（WS14）：canvas 打开 → SSE `canvas.open`（内层 data 展平
+                // （WS14） canvas 打开 → SSE `canvas.open`（内层 data 展平
                 // + session_id 注入，approval/session.created 同款单发形态）。
                 // 刻意不走默认 tool_event 路径：HTML 载荷大（整个 canvas 文档），
                 // 不入 chat_event_log 环（重连/切页不重发——面板状态在前端本地
@@ -2815,7 +2815,7 @@ pub async fn pump_agent_events(
                     event_hub.publish("canvas.open", payload);
                     continue;
                 }
-                // L10（2026-10-13）：provider 流式输出 → SSE `provider_stream_
+                // （2026-10-13） provider 流式输出 → SSE `provider_stream_
                 // event`（**ephemeral**：publish_ephemeral 不盖章不入补拉环——
                 // 流式增量是易逝观测，断线重放半截流无意义，且高频 delta 会
                 // 冲刷 1000 帧环挤掉真正需要补拉的事件）+ WS push（**恒可丢**
@@ -2859,7 +2859,7 @@ pub async fn pump_agent_events(
                     }
                     continue;
                 }
-                // N5（2026-10-13 机会项）：交付物登记 → SSE `deliverables` +
+                // （2026-10-13 机会项） 交付物登记 → SSE `deliverables` +
                 // WS push `deliverables`。不入 chat_event_log 环——交付物已
                 // 随 assistant 行持久化在 chat_log（历史映射是权威恢复源，
                 // 重连/重载走 loadHistory 即恢复），环内重放只会让前端重复
@@ -2960,7 +2960,7 @@ pub async fn pump_agent_events(
                     }
                     continue;
                 }
-                // B47（2026-12-04）：LLM 请求发起元数据仅服务 WASM observer
+                // （2026-12-04） LLM 请求发起元数据仅服务 WASM observer
                 // 事件泵，不推前端 WS / SSE、不入 chat_event_log 环（防污染
                 // 前端对话视图与补拉环）。
                 if matches!(
@@ -2987,14 +2987,14 @@ pub async fn pump_agent_events(
                 {
                     inner["session_id"] = serde_json::Value::String(sid.to_string());
                 }
-                // P1（2026-09-21）：工具事件入 chat_event_log（与 chat 行同
+                // （2026-09-21） 工具事件入 chat_event_log（与 chat 行同
                 // 键空间、同 seq 序列）——sync/replay 回放通道据此恢复工具卡
                 // （切页/重连/重载后「中间流程」可见，此前工具事件只走本
                 // WS 实时 push、无任何持久化）。键取 session_key，与
                 // send_to_session 的 record 同域；无 session_key 的事件不落
                 // （归属不到前端会话，回放无意义）。载荷存帧 data 原样
                 // （含上方注入的 session_id）——回放端复用实时帧同款处理。
-                // P8 精修：seq 注入实时帧（record_tool 返回值）——前端对
+                // 精修：seq 注入实时帧（record_tool 返回值）——前端对
                 // chat 行与 tool 条目统一推进补拉游标，chat.activity 信号
                 // 的 seq ≤ 游标短路才能生效（否则本端每个工具事件都被误判
                 // 「落后」触发无谓全量刷新）。存环条目不注入 seq（回放端
@@ -3003,7 +3003,7 @@ pub async fn pump_agent_events(
                     let tool_seq = crate::chat_event_log::record_tool(sk, data.clone());
                     data["seq"] = serde_json::Value::from(tool_seq);
                 }
-                // 子代理可见性（D3，2026-11-03）：子代理事件的 chat_id =
+                // 子代理可见性（2026-11-03）：子代理事件的 chat_id =
                 // 注册表 id（detached RequestContext 以 session_key 顶替，
                 // `subagent:{uuid}` 形态），天然够不着下面的 `web:` 房间
                 // 广播——查注册表取 parent_chat_id 作为投递房间；payload
@@ -3235,7 +3235,7 @@ pub async fn dispatch_outbound(bus: Arc<MessageBus>, session_manager: Arc<Sessio
 }
 
 // ---------------------------------------------------------------------------
-// F1（2026-09-22 审计修复）：REST 控制面统一鉴权
+// （2026-09-22 审计修复） REST 控制面统一鉴权
 // ---------------------------------------------------------------------------
 
 /// 统一鉴权豁免路径（[`auth_middleware`] 内短路）。
@@ -3409,7 +3409,7 @@ mod agent_event_pump_tests;
 #[cfg(all(test, feature = "workflow"))]
 mod extra_tests;
 
-// F1（2026-09-22 审计修复）：统一鉴权中间件测试（无 workflow 依赖）。
+// （2026-09-22 审计修复） 统一鉴权中间件测试（无 workflow 依赖）。
 #[cfg(test)]
 mod auth_tests;
 

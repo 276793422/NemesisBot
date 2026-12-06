@@ -412,7 +412,7 @@ pub fn apply_env_overrides(config: &mut Config) {
     // Security
     if let Ok(v) = std::env::var("NEMESISBOT_SECURITY_ENABLED") {
         match parse_env_bool(&v) {
-            // W1（2026-11-19）：env 覆盖改走字段级赋值——整结构体替换会把
+            // （2026-11-19） env 覆盖改走字段级赋值——整结构体替换会把
             // 文件里的 chat_scan/untrusted_wrap/result_scan/rate_limit 一并
             // 丢掉（新键加入后显形）。
             Some(enabled) => match config.security.as_mut() {
@@ -505,7 +505,7 @@ pub fn default_config() -> Config {
             guardian_model: None,
             doom_loop_approval: false,
             image_downscale: true,
-            // B30 工具结果统一 cap（serde 缺省 8000）——全字段初始化器补齐。
+            // 工具结果统一 cap（serde 缺省 8000）——全字段初始化器补齐。
             tool_result_cap: default_tool_result_cap(),
             // 持续性预算（serde 缺省 2=旧常量行为；显式 0=不限 opt-in）
             // ——全字段初始化器补齐。

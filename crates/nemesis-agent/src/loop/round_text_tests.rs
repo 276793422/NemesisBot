@@ -287,7 +287,7 @@ async fn final_answer_reasoning_published_as_empty_content_round() {
     assert!(events.iter().any(|e| matches!(e, AgentEvent::Done(_))));
 }
 
-/// B47（2026-12-04）：主循环每次向 LLM 发起逻辑请求前经 `agent_event_tx`
+/// （2026-12-04） 主循环每次向 LLM 发起逻辑请求前经 `agent_event_tx`
 /// 广播 `AgentEvent::LlmRequestStarted`（元数据：session_key/chat_id/model/
 /// message_count/tool_count/round，round 1 起递增，多轮时 message_count 增长）。
 #[tokio::test]

@@ -1679,7 +1679,7 @@ fn store_gate_config(addr: std::net::SocketAddr) -> EmailConfig {
     }
 }
 
-/// D1 主证（修复前红）：STORE 恒 NO（READ-ONLY 邮箱形态）+ 邮件无
+/// 主证（修复前红）：STORE 恒 NO（READ-ONLY 邮箱形态）+ 邮件无
 /// Message-ID（seen_uids 无法兜底）→ 修复前吞错 STORE 照常发布，邮件永远
 /// UNSEEN = 每轮 poll 重复发布（默认 30s 一条的无限风暴）；修复后 STORE
 /// 失败不得发布——窗口内零发布。
@@ -1699,7 +1699,7 @@ async fn test_poll_loop_store_failure_never_publishes() {
     ch.stop().await.unwrap();
 }
 
-/// D1 恢复面（修复前红）：第一次 STORE NO（瞬时失败）、其后 OK → 修复前
+/// 恢复面（修复前红）：第一次 STORE NO（瞬时失败）、其后 OK → 修复前
 /// 两轮各发布一次（吞错 + 空Message-ID 无进程内去重 = 恰好重复）；修复后
 /// 第一轮不发布、第二轮 STORE 成功后发布 = 窗口内**恰好一条**。
 #[tokio::test]

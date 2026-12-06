@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn test_safe_key_conversion() {
-    // v3 双根感知（D21）：平面 sanitize 公式只服务不分配档——legacy 键
+    // v3 双根感知：平面 sanitize 公式只服务不分配档——legacy 键
     // （`agent:{x}:session:legacy`）逐段 ':' → '_' 落平面 .jsonl；分配档键
     // 落 v3 树（键形不参与文件名，home 内固定名 chat_log.jsonl）。
     let flat = log_path("agent:main:session:legacy");
@@ -152,7 +152,7 @@ fn test_session_occupied_meta_only_counts_boundary_does_not() {
 
     delete_chat_log(&key);
 
-    // v3 分配档臂（D21 语义注记）：分配档键的 boundary 写触点 = 定形 =
+    // v3 分配档臂（语义注记）：分配档键的 boundary 写触点 = 定形 =
     // 锚 meta 物化 → occupied=true 是诚实形态（键已进树、home 在场）。
     let key2 = format!(
         "test:occupied:{}",
@@ -479,7 +479,7 @@ fn test_delete_chat_log_with_dir_squatters_does_not_panic() {
     let lp = log_path(&key);
     let bp = boundary_path(&key);
     let mp = meta_path(&key);
-    // 定形副作用（D21）：lp/bp 是写侧分派——分配档键在上面两次取路已把
+    // 定形副作用：lp/bp 是写侧分派——分配档键在上面两次取路已把
     // 锚 meta **文件**写在 mp 平面位（锚必须落在不知道树的位置才可发现）。
     // 摆目录占位前先摘锚文件，否则 create_dir_all 撞已存在文件
     // （os error 183）。破坏注入必须落在真实写触点才构成失败臂。
@@ -535,7 +535,7 @@ fn test_write_session_meta_dir_squatter_warns() {
     std::fs::remove_dir(&mp).unwrap();
 }
 
-// --- E4 (2026-09-05): sidecar meta 扩展 fork 血缘（parent/forked_at_turn）---
+// --- (2026-09-05): sidecar meta 扩展 fork 血缘（parent/forked_at_turn）---
 
 fn e4_uniq_key(tag: &str) -> String {
     format!(
@@ -790,7 +790,7 @@ fn test_session_meta_project_roundtrip() {
     delete_chat_log(&key);
 }
 
-/// clear_session_project 契约（M4 sessions.delete/clear 的 forget 联动）：
+/// clear_session_project 契约（sessions.delete/clear 的 forget 联动）：
 /// 文件缺失 / 本就无归属 = no-op false；有归属 = true 且摘双字段保 title；
 /// 摘除后二次 clear = false（幂等，不空写）。
 #[test]
@@ -852,7 +852,7 @@ fn test_session_meta_legacy_without_project_loads() {
     delete_chat_log(&key);
 }
 
-/// P2（2026-09-11 真机日志）：未送达标记 round-trip——mark 累加、clear 归零
+/// （2026-09-11 真机日志） 未送达标记 round-trip——mark 累加、clear 归零
 /// 幂等、既有字段（title）保留、旧形态 meta（无 undelivered 字段）兼容。
 #[test]
 fn test_undelivered_mark_and_clear_roundtrip() {
@@ -1197,7 +1197,7 @@ fn test_write_chat_log_rows_squat_silent_loser_and_hook() {
 }
 
 // ---------------------------------------------------------------------------
-// L14（2026-11-01）：会话执行统计 sidecar 字段（stats）读写契约
+// （2026-11-01） 会话执行统计 sidecar 字段（stats）读写契约
 // ---------------------------------------------------------------------------
 
 /// stats round-trip：写入八字段 → 读回逐字段一致；全零不落盘（旧 meta
@@ -1454,7 +1454,7 @@ fn test_record_root_global_flat_candidates_single() {
     assert_eq!(root.dir(), singleton().sessions_log_dir());
 }
 
-/// D23 缓存失效：meta 重写（mtime/len 变化）与删除后分派读到新真相，
+/// 缓存失效：meta 重写（mtime/len 变化）与删除后分派读到新真相，
 /// 不吃陈旧缓存（内容长度刻意不同，规避 Windows mtime 粒度同刻碰撞）。
 #[test]
 fn test_meta_cache_invalidation_on_rewrite_and_delete() {

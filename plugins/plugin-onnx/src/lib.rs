@@ -128,7 +128,7 @@ fn mean_pool(output: &[f32], mask: &[i64], seq_len: usize, dim: usize) -> Vec<f3
     result
 }
 
-/// L2 normalize a vector in place.
+/// normalize a vector in place.
 fn l2_normalize(vec: &mut [f32]) {
     let sum_sq: f32 = vec.iter().map(|v| v * v).sum();
     if sum_sq > 0.0 {
@@ -524,7 +524,7 @@ pub extern "C" fn plugin_embed(text: *const c_char, out: *mut f32, dim: i32) -> 
     let mask_i64: Vec<i64> = attention_mask.iter().map(|&m| m as i64).collect();
     let mut pooled = mean_pool(output_data, &mask_i64, seq_len, dim_usize);
 
-    // L2 normalization
+    // normalization
     l2_normalize(&mut pooled);
 
     // Write result

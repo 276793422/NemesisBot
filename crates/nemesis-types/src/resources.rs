@@ -174,12 +174,12 @@ impl ResourceProvider {
 /// 投影；当前 4 方法封顶起步（每个方法都必须有明确类目消费方——
 /// `inbox_pending` 消费方 = execution）。将来出现无归属方法即删。
 pub trait SessionLoopApi {
-    /// 委托既有 `AgentLoop::session_context_status`（M5 快照，现成）。
+    /// 委托既有 `AgentLoop::session_context_status`（快照，现成）。
     fn context_status(&self, session_key: &str) -> Option<Value>;
-    /// 委托既有 `AgentLoop::inbox_status`（P4 WS8）——(steer, follow_up)
+    /// 委托既有 `AgentLoop::inbox_status`——(steer, follow_up)
     /// 两条队列计数。消费方 = execution 类目（排队中消息是执行态的一部分）。
     fn inbox_pending(&self, session_key: &str) -> (usize, usize);
-    /// loop 运行态快照（B1 新建）：当前轮次在跑什么工具、何时开始。
+    /// loop 运行态快照（新建）：当前轮次在跑什么工具、何时开始。
     /// None = 该会话当前无在跑轮次（空闲）。
     fn work_timeline(&self, session_key: &str) -> Option<Value>;
     /// 等待队列只读快照（2026-11-24 资源看板「等待队列」气泡）：

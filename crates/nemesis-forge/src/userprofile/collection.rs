@@ -13,7 +13,7 @@
 //! - [`collect_todos`]：`<ws>/sessions/todo_*.json` 读（todo 是用户「流程化
 //!   执行仪式」的机器可读痕迹，数据已在盘上零成本可采）；
 //! - [`append_event`]：负反馈事件落盘（veto/forget/rewind）——负样本回流
-//!   的原始素材（G7 证据面）；
+//!   的原始素材（证据面）；
 //! - [`append_signal`]：交互强信号落盘（批 C ④⑤——审批卡决策耗时/类别、
 //!   estop 触发/释放）。**独立 signals.jsonl**，与 events.jsonl 分文件：
 //!   events 是反思负样本回灌面（「不要再提同类结论」），signals 是行为
@@ -116,7 +116,7 @@ pub fn collect_dialogue_after(
 ///   Ok(空) 处理，不留每 tick warn 噪声（四路评审 B-Minor1 根修）；
 /// - `read_dir` 结果显式排序（NTFS/ext4 目录序是平台实现细节，结果顺序
 ///   必须与时间排序解耦确定）。
-/// - v3 批次 6 双根聚合（D20）：树内会话 chat_log（`agents/{类型}/{id}/
+/// - v3 批次 6 双根聚合：树内会话 chat_log（`agents/{类型}/{id}/
 ///   home/chat_log.jsonl`，锚驱动枚举 = nemesis-path 单一真相源）与平面
 ///   文件同权入采集——同 stem 双残留（定形后平面旧文件仍在）时平面条目
 ///   剔除（树内是读面真相，first_existing 树内优先同口径）；树内条目的
@@ -160,7 +160,7 @@ pub fn collect_dialogue_after_scope(
     // 确定性处理序：read_dir/枚举序是平台实现细节，统一按实际路径排序。
     targets.sort_by(|a, b| a.0.cmp(&b.0));
     for (p, meta_probe, session) in &targets {
-        // scope 分流（D5）：本项目 scope 才读，异 scope 整文件跳过。
+        // scope 分流：本项目 scope 才读，异 scope 整文件跳过。
         if sidecar_is_project(meta_probe) != (scope == super::store::ProfileScope::Project) {
             continue;
         }
@@ -194,7 +194,7 @@ fn collect_rows_from_file(
     let Ok(content) = std::fs::read_to_string(p) else {
         return;
     };
-    // #59 静态加密：画像采集读 chat_log——信封行先解密（明文行零拷贝；
+    // 静态加密：画像采集读 chat_log——信封行先解密（明文行零拷贝；
     // DEK 缺席/篡改行按原串放行 → parse 跳行，纪律同 agent 读侧）。
     let content = nemesis_utils::storage_enc::decrypt_content(&content);
     for line in content.lines() {
@@ -256,7 +256,7 @@ fn collect_rows_from_file(
     }
 }
 
-/// 会话 sidecar 项目判定（D5）：同名 `.meta.json` 的 `project_id` 非空 =
+/// 会话 sidecar 项目判定：同名 `.meta.json` 的 `project_id` 非空 =
 /// 项目会话。sidecar 缺席/非法 JSON/键缺失/空白串 = 对话会话（诚实缺省，
 /// `session_evidence::sidecar_scope` 同款语义——损坏不猜测）。
 ///

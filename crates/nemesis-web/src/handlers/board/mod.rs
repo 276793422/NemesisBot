@@ -221,7 +221,7 @@ impl ModuleHandler for BoardHandler {
         require_workspace(ctx)?;
         let store = require_board(ctx)?;
         let actor = ctx_actor(ctx);
-        // P2：触点恢复钩子装配（install-once；首个 board 命令即装，之后
+        // 触点恢复钩子装配（install-once；首个 board 命令即装，之后
         // 零开销 OnceLock 早退）——确认/超时默认后 spec→规划链续跑的桥。
         #[cfg(feature = "cluster")]
         touchpoints::ensure_touchpoint_resume_hook_installed(ctx.state.clone());
@@ -265,7 +265,7 @@ impl ModuleHandler for BoardHandler {
                 for (issue_id, dep_id) in store.all_dependency_edges()? {
                     deps_by_issue.entry(issue_id).or_default().push(dep_id);
                 }
-                // 人工触点徽标批量投影（P1）：活卡一次查询，per-issue 只做
+                // 人工触点徽标批量投影：活卡一次查询，per-issue 只做
                 // map 命中（同依赖徽标模式，不 N+1）。同一单多个活卡取最早
                 // deadline 的（list 按 deadline 升序 + 首见覆盖）——「评审中」
                 // 列置顶排序 + 触点卡渲染的数据源。
@@ -318,7 +318,7 @@ impl ModuleHandler for BoardHandler {
                         if let Some(nu) = needs_user_projection(&handoffs, issue) {
                             obj.insert("needs_user".to_string(), nu);
                         }
-                        // 人工触点（P1）：活卡轻投影（badge/置顶/倒计时数据源；
+                        // 人工触点：活卡轻投影（badge/置顶/倒计时数据源；
                         // 全量触点走 touchpoint.list / workbench.get）。None
                         // 不插键（无卡单前端零感）。
                         if let Some(tp) = pending_tp_by_issue.get(&issue.id) {
@@ -774,7 +774,7 @@ impl ModuleHandler for BoardHandler {
                 // 语法 + 语义双闸：解析通过但永不匹配的
                 // 表达式在写 store 前拒绝，不留「已创建」的静默僵尸规则。
                 validate_autopilot_schedule(&cron_expr, enabled)?;
-                // B34（D3 拍板）：新建规则默认影子模式（首轮触发只建单
+                // （拍板） 新建规则默认影子模式（首轮触发只建单
                 // 留痕不派发）；显式传 mode:"live" 才直上全真，非法值
                 // loud 拒绝（校验单点在 models::validate_autopilot_mode，
                 // 与 CLI/store 同源）。
@@ -807,7 +807,7 @@ impl ModuleHandler for BoardHandler {
                     session_key: get_opt_str(&data, "session_key")
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty()),
-                    // B34 触发模式（D3：缺省影子）。
+                    // 触发模式（D3：缺省影子）。
                     mode,
                 })?;
                 // cron 已注入 → 即时登记并回填 cron_job_id；未注入（单测/
@@ -854,7 +854,7 @@ impl ModuleHandler for BoardHandler {
                         // 父会话绑定（Some("") = 解除绑定；缺省 = 不改）。
                         session_key: get_opt_str(&data, "session_key")
                             .map(|s| s.trim().to_string()),
-                        // B34：mode 切换（影子⇄全真双向；缺省 = 不改；
+                        // mode 切换（影子⇄全真双向；缺省 = 不改；
                         // 非法值 loud 拒绝）。
                         mode: data
                             .get("mode")
@@ -1866,7 +1866,7 @@ impl ModuleHandler for BoardHandler {
                 let outcome = bridge.publish(&data).await?;
                 Ok(Some(outcome))
             }
-            // 人工触点（P1）：看板侧列表（触点卡徽标/过滤片数据源；
+            // 人工触点：看板侧列表（触点卡徽标/过滤片数据源；
             // 页面动作走 workbench.get/respond——列表归看板，页面归工作台）。
             "touchpoint.list" => {
                 let data = data.unwrap_or(serde_json::json!({}));
@@ -1948,7 +1948,7 @@ fn board_config_set(
                     .filter(|v| *v >= 0)
                     .ok_or("worker_max_inflight 需要非负整数")?;
             }
-            // （B36）职能工具供给裁剪总开关（D5 拍板做成开关，默认
+            // 职能工具供给裁剪总开关（D5 拍板做成开关，默认
             // false=零行为变化；true = B 端按 CATALOG tool_trim 声明裁面，
             // 下轮任务装配 fresh-read 生效）。
             "worker.tool_trim.enabled" => {
@@ -2262,7 +2262,7 @@ fn board_config_set(
                 _ => None,
             }
         } else if let Some(field) = key.strip_prefix("worker.tool_trim.") {
-            // B36 三段键：board.worker.tool_trim.<field> 三跳定位
+            // 三段键：board.worker.tool_trim.<field> 三跳定位
             // （通用两跳臂只认 parent.leaf 形态，够不到这层）。
             board_json
                 .get("worker")

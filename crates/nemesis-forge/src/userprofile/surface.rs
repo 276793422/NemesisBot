@@ -1,6 +1,6 @@
 //! 用户习惯 API 面（Forge 化重构批一）：web handler 与 CLI 的共源。
 //!
-//! veto/forget 是**负样本**入口（G7 证据面）：操作落 store 的同时落
+//! veto/forget 是**负样本**入口（证据面）：操作落 store 的同时落
 //! events.jsonl（`{kind, content, ts}`），反思通道下轮把它们当「不要再提
 //! 同类结论」的注记回灌 prompt——用户的否定从「只删一条」升级为「教学习
 //! 器一个反例」。

@@ -126,7 +126,7 @@ pub struct DetachedOpts<'a> {
     /// 注册表（Cancelled > Done > Failed 裁决 + 轮数/摘要摘录）；None =
     /// 零动作（headless 等无注册表路径行为不变）。
     pub registry_id: Option<String>,
-    /// v3 批次 3（B7，2026-11-28）：**报文归因键**——合成
+    /// v3 批次 3（2026-11-28）：**报文归因键**——合成
     /// ConversationStart 事件的 `session_key` 字段改用本值（观察者按它
     /// 把本回合 LLM 报文路由进归属会话的 `llm/` 目录）。None = 维持
     /// 派生键（`subagent:…`，不分配档 → 报文落 `_no_session` 安全网，
@@ -413,7 +413,7 @@ impl AgentLoop {
             .await;
 
         // turn 末收尾 = 共享函数 [`Self::finalize_turn_shared`]（续行回主路
-        // B1 抽取：run_agent_loop_internal 与集群/后台续行交接
+        // 抽取：run_agent_loop_internal 与集群/后台续行交接
         // （bus.rs `run_continuation_turn`）共用同一实现——单一真相源，
         // 纯搬移，正常路径字节级不变（golden 护住）。
         self.finalize_turn_shared(
@@ -762,13 +762,13 @@ impl AgentLoop {
             }
         }
 
-        // W1 #26（2026-11-19 安全图谱批）：入站聊天文本扫描
+        // （2026-11-19 安全图谱批） 入站聊天文本扫描
         // （security.chat_scan.inbound，缺省 log-only）——8 层管线只看
         // 工具面，用户消息此前零检查。只观测不改写：用户输入是主体意志，
         // 改写破坏对话保真；命中 WARN 记账（泄露路径可见），处置交给出
         // 站红线。安全模块未装配 = 零操作。
         //
-        // W5 #28（2026-12-05）：同一扫描核产出请求敏感级信号；
+        // （2026-12-05） 同一扫描核产出请求敏感级信号；
         // `security.data_routing.enabled` 开启且活跃模型 data_class 低于
         // 该级 → 本轮拒绝（blocked 不进历史，hook block 同语义）。缺省关
         // = 只有 #26 的 log-only 记账，行为与既往字节一致。单点调用
@@ -788,7 +788,7 @@ impl AgentLoop {
             ) {
                 return vec![AgentEvent::Done(blocked)];
             }
-            // W6 #27（2026-12-05）：数据跨境闸——#28 同一敏感级信号 ×
+            // （2026-12-05） 数据跨境闸——#28 同一敏感级信号 ×
             // 活跃模型 region 申报 × 允许区域集。缺省关 = 零行为变化。
             // 违规事件（block 拦下 / warn 放行）都落审计链 + #53 告警
             //（申报证据面）；两闸同开时各自独立扫描（正则本地廉价）。
@@ -944,7 +944,7 @@ impl AgentLoop {
         // LLM 调用不可回放。与 cluster_agent worker 任务同一处置。
         self.emit_observer_sync(crate::loop_executor::ObserverEvent::ConversationStart {
             trace_id: trace_id.clone(),
-            // B7（v3 批次 3）：报文归因键——观察者按此把 LLM 报文路由进
+            // （v3 批次 3） 报文归因键——观察者按此把 LLM 报文路由进
             // 归属会话 `llm/`（普通子代理=父会话；None=派生键落安全网）。
             // 全仓无人消费合成事件的 session_key 字段，替换安全。
             session_key: opts

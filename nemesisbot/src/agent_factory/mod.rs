@@ -58,12 +58,12 @@ mod route_resolver_tests;
 #[cfg(feature = "cluster")]
 mod cluster_bom_tests;
 
-// L26 vault 域绑定路径公式对齐锁（无 feature 门——闸读/CLI 写两侧
+// vault 域绑定路径公式对齐锁（无 feature 门——闸读/CLI 写两侧
 // 同 home 必须落到同一文件；模块名含 vault_domain 对齐过滤词）。
 #[cfg(test)]
 mod vault_domain_formula_tests;
 
-// #2 三档基线档位 → 默认对话模式效果面测试（无 feature 门——装配链路
+// 三档基线档位 → 默认对话模式效果面测试（无 feature 门——装配链路
 // build_agent_loop 默认构建必跑；模块名含 security_level 对齐过滤词）。
 #[cfg(test)]
 mod security_level_tests;
@@ -403,7 +403,7 @@ impl SharedResources {
     }
 
     /// vault 域绑定 sidecar 权威路径（`<workspace>/config/config.vault.json`，
-    /// L26 路径分裂修复 2026-11-11 的单一推导点：CLI `vault bind` 写入侧
+    /// 路径分裂修复 2026-11-11 的单一推导点：CLI `vault bind` 写入侧
     /// 同款公式，dispatch 闸经三装配点 `set_vault_domain_config_path` 消费
     /// 同一值——写读两侧不再各拼各的路径）。项目 loop 的 workspace_root
     /// 是项目目录，**不可**从它推导——恒走本 helper（主 workspace 锚）。
@@ -546,7 +546,7 @@ pub(crate) fn register_request_logger_observer(
     true
 }
 
-/// #2 安全分级（W2，2026-11-20）：默认对话模式按档位起步——strict 档
+/// 安全分级（2026-11-20）：默认对话模式按档位起步——strict 档
 /// plan 模式（写类工具闸先收紧，用户 `/build` 或 `chat.set_mode` 放开），
 /// 其余档位 build（= 旧缺省，零行为变化）。
 ///

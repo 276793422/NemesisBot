@@ -116,7 +116,7 @@ async fn level_get_off_reports_disabled_and_open_boundary() {
     let mut raw = read_raw(dir.path());
     raw["security"] = serde_json::json!({ "level": "off" });
     // 出厂序列化把 restrict_to_workspace: true 显式物化（typed bool 无
-    // skip）——显式键照读是另一条语义（P2 边界测试已盖）。这里测「键缺席」
+    // skip）——显式键照读是另一条语义（边界测试已盖）。这里测「键缺席」
     // 形态，须先把物化键摘掉。
     if let Some(d) = raw
         .get_mut("agents")

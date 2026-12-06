@@ -914,7 +914,7 @@ async fn test_return_connection_curtain_recheck_closes_race_window() {
 // BUG-20261119-204 回归锁：get_inner 取出活连接不得减 per-node 计数
 //
 // node_count 语义 = 该 node 占用连接数（借出 + 池内，镜像 dial 的消耗——
-// T5 注释钦定）。取出（池内→借出）是占用态转移，三账均不得变；旧实现
+// 注释钦定）。取出（池内→借出）是占用态转移，三账均不得变；旧实现
 // 取出时 dec、归还 insert 不补，「池内↔借出」循环一轮计数虚低 1，
 // per-node limit 渐进失效（假限流失效方向），且池里来的借出连接在
 // dup/dead/remove 终止路径双 dec（saturating 兜住不 panic 但账面漂移，

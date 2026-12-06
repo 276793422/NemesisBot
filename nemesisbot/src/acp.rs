@@ -1232,7 +1232,7 @@ impl SessionFactory for RealSessionFactory {
             });
             let agent_loop = crate::agent_factory::build_agent_loop(&shared)
                 .map_err(|e| format!("failed to build agent loop: {e}"))?;
-            // #2 安全分级（W2）：ACP 是编辑面（用户开编辑器就是来改代码的），
+            // 安全分级：ACP 是编辑面（用户开编辑器就是来改代码的），
             // 且 ACP v1 无模式切换入口——strict 档的 plan 起步默认（工厂
             // apply_default_chat_mode 已应用）在这里显式重置回 build，否则
             // 编辑会话被写闸砖死（写类工具全被 plan 供给闸拦）。

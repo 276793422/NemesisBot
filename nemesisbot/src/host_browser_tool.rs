@@ -51,7 +51,7 @@ pub const TOOL_NAME: &str = "host_browser";
 /// 会话 operating 位）。
 pub const MAX_SCRIPT_STEPS: usize = 32;
 
-/// 前置校验产物（F42，2026-11-16 八审）：畸形脚本零副作用失败——所有
+/// 前置校验产物（2026-11-16 八审）：畸形脚本零副作用失败——所有
 /// 步骤先解析（缺 action / 嵌套 / 参数不合法都在校验期诚实拒绝），循环
 /// 内不再有 `?` 裸逃逸点。此前畸形步在编排中途整调 Err，已执行步的回执
 /// 全部丢弃，模型拿不到现场只能整脚本重发 = 前序副作用二次执行。
@@ -284,7 +284,7 @@ impl HostBrowserTool {
             "bytes": bytes.len(),
             "session_id": session_id,
         });
-        // F32（2026-11-15 六审）：坐标系元数据透传——模型从截图量坐标时
+        // （2026-11-15 六审） 坐标系元数据透传——模型从截图量坐标时
         // 需要知道图与 Input 坐标同空间（css_px）；视口读取失败的降级形态
         // 是 device_px（坐标需按 dpr 换算或改用 selector）。
         for k in ["viewport", "dpr", "coordinate_space"] {
@@ -363,7 +363,7 @@ impl HostBrowserTool {
         Ok((session, note))
     }
 
-    /// 脚本级前置校验（F42，2026-11-16 八审）：所有步骤先解析再执行任何
+    /// 脚本级前置校验（2026-11-16 八审）：所有步骤先解析再执行任何
     /// 一步——缺 action / 嵌套 run_script / 参数不合法 / 空 steps / 步数
     /// 超限都在这里诚实拒绝（错误注明「脚本未执行任何步骤」，模型可直接
     /// 修正重发、无需核实页面状态）。校验产物 = 编排计划。
@@ -426,7 +426,7 @@ impl HostBrowserTool {
     /// 天然支持，2026-11-18 计划 §3.6）。每步：estop 边界 → 安全闸
     /// （per-op slug）→ 凭据自解析（步骤 text 别名 → 明文 + 三守卫）→
     /// act → 回执。失败停（continue_on_error 缺省 false）+ 失败截图。
-    /// 步骤已前置校验（F42）——本函数循环内无 `?` 裸逃逸点，一切失败
+    /// 步骤已前置校验——本函数循环内无 `?` 裸逃逸点，一切失败
     /// 都回执化（已执行步的回执永不丢失）。
     async fn run_script(
         &self,
@@ -435,10 +435,10 @@ impl HostBrowserTool {
         caller: Option<&str>,
     ) -> Result<String, String> {
         let mut receipts: Vec<serde_json::Value> = Vec::with_capacity(plan.steps.len());
-        // F17：executed 只数真执行步（estop 伪回执不进计数——estop 停车时
+        // executed 只数真执行步（estop 伪回执不进计数——estop 停车时
         // receipts.len() 会把伪回执也算成「已执行」）。
         let mut executed_steps: usize = 0;
-        // F48（2026-11-16 十一审）：estop 停车位（汇总补 stopped_at/stop_reason，
+        // （2026-11-16 十一审） estop 停车位（汇总补 stopped_at/stop_reason，
         // 与其余三停车臂契约对称）。
         let mut estop_stopped_at: Option<usize> = None;
         for (i, step) in plan.steps.iter().enumerate() {
@@ -493,7 +493,7 @@ impl HostBrowserTool {
 
             // 步骤凭据自解析：type 步 text 槽 vault 别名 → 明文 + 三守卫
             //（嵌套 steps 不在 dispatch 声明槽射程，工具内现解现守）。
-            // F42：解析/守卫失败不再 `?` 整调 Err（已执行步回执会丢）——
+            // 解析/守卫失败不再 `?` 整调 Err（已执行步回执会丢）——
             // 按步回执停车（credential_rejected；不带失败截图——凭据拒绝
             // 与页面状态无关）。
             let mut wa_step = step.action.clone();
@@ -721,7 +721,7 @@ impl Tool for HostBrowserTool {
 
     /// trusted 输入注入是高危面（坐标点击/键盘派发可驱动页面任意交互），
     /// 恒 big 档——双闸（供给秩比较 + dispatch 拒低档）按 trait 消费。
-    /// F20（2026-11-15 三审）：交付文档明文承诺「host_browser 恒 big」
+    /// （2026-11-15 三审） 交付文档明文承诺「host_browser 恒 big」
     /// 但 impl 漏写 override——闸在文档里存在、在代码里缺席。
     fn min_tier(&self) -> Option<&str> {
         Some("big")
@@ -853,7 +853,7 @@ impl Tool for HostBrowserTool {
         }
 
         if action_str == "run_script" {
-            // F42：前置校验先于会话解析——畸形脚本零副作用失败，也不需要
+            // 前置校验先于会话解析——畸形脚本零副作用失败，也不需要
             // 活浏览器才能发现脚本写错了。
             let plan = Self::validate_script_plan(&parsed)?;
             let (session, note) = self

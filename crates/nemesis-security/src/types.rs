@@ -182,7 +182,7 @@ pub struct SecurityRule {
     pub action: String,
     #[serde(default)]
     pub comment: String,
-    /// （#37 实例级权限）资源实例约束：`skill:<slug>` / `mcp:<server>` /
+    /// （实例级权限）资源实例约束：`skill:<slug>` / `mcp:<server>` /
     /// `plugin:<slug>` 形态（`*` 通配，[`crate::matcher::match_resource_rule`]
     /// 语义）。空 = 任意实例（旧行为字节不变）；非空 = 请求须携带匹配的
     /// 资源身份才命中本规则——请求身份缺席（[`extract_resource`] 空）时
@@ -417,7 +417,7 @@ fn declared_tool_operation(tool_name: &str) -> Option<OperationType> {
 }
 
 // ---------------------------------------------------------------------------
-// （#37 实例级权限）资源实例声明表 —— 与 DECLARED_TOOL_OPERATIONS 镜像形态
+// （实例级权限）资源实例声明表 —— 与 DECLARED_TOOL_OPERATIONS 镜像形态
 // ---------------------------------------------------------------------------
 
 static DECLARED_TOOL_RESOURCES: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
@@ -426,7 +426,7 @@ fn declared_resources() -> &'static RwLock<HashMap<String, String>> {
     DECLARED_TOOL_RESOURCES.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-/// （#37）声明（或覆盖）一个工具名的资源实例身份（动态注册面在注册期
+/// 声明（或覆盖）一个工具名的资源实例身份（动态注册面在注册期
 /// 调用；重注册语义 = 覆盖）。身份形态 `mcp:<server>` / `plugin:<slug>`。
 /// MCP 扁平工具名（`mcp_{sanitize(server)}_{tool}`）反解 server 名有固有
 /// 歧义（`pet.v2` 与 `pet-v2` sanitize 同形；工具名自身也含 `_`）——
@@ -438,7 +438,7 @@ pub fn declare_tool_resource(tool_name: &str, resource: &str) {
     map.insert(tool_name.to_string(), resource.to_string());
 }
 
-/// （#37）撤销资源声明（工具注销时调用；未声明过 = no-op）。
+/// 撤销资源声明（工具注销时调用；未声明过 = no-op）。
 pub fn undeclare_tool_resource(tool_name: &str) {
     let mut map = declared_resources()
         .write()
@@ -446,7 +446,7 @@ pub fn undeclare_tool_resource(tool_name: &str) {
     map.remove(tool_name);
 }
 
-/// （#37）按前缀批量撤销资源声明（MCP server 重载 / 插件卸载场景）。
+/// 按前缀批量撤销资源声明（MCP server 重载 / 插件卸载场景）。
 pub fn undeclare_tool_resources_with_prefix(prefix: &str) {
     let mut map = declared_resources()
         .write()
@@ -464,14 +464,14 @@ fn declared_tool_resource(tool_name: &str) -> Option<String> {
         .cloned()
 }
 
-/// （#37）工具的资源实例身份（声明表 lookup-first）。
+/// 工具的资源实例身份（声明表 lookup-first）。
 /// `None` = 无声明（消费方决定回落——[`extract_resource`] 落 args 提取，
 /// 身份仍不明则空串）。
 pub fn tool_resource(tool_name: &str) -> Option<String> {
     declared_tool_resource(tool_name)
 }
 
-/// （#37 实例级权限）工具调用的资源实例身份提取（管线 ABAC 评估前调用；
+/// （实例级权限）工具调用的资源实例身份提取（管线 ABAC 评估前调用；
 /// 与 [`alert_target_for`] 同形态的纯函数 + 进程级声明表 lookup-first）。
 ///
 /// 提取序：① 注册期声明（[`declare_tool_resource`]，MCP/插件动态工具）；
@@ -606,7 +606,7 @@ pub fn tool_to_operation(tool_name: &str) -> Option<OperationType> {
         // 扫描/DLP/审计链全跑；不做 executor 隔离（不出 MOVE_TOOLS——
         // 沙盒断网反而打不通端点）。
         "generate_image" => Some(OperationType::NetworkRequest),
-        // 邮件 agent 工具（B4，2026-11-18）：主分档走 `MailTool::
+        // 邮件 agent 工具（2026-11-18）：主分档走 `MailTool::
         // operation_override` 按 action 投影（send=NetworkRequest /
         // list=read=Internal，workflow 三合一同款）——本静态表只兜底 args
         // 畸形 / action 缺失的调用（override None → 落本表），按最危险
@@ -898,7 +898,7 @@ pub fn extract_target(tool_name: &str, args: &serde_json::Value) -> String {
     }
 }
 
-/// #56 处置联动归因目标（`alert_target_for`，W3 批二）。
+/// 处置联动归因目标（`alert_target_for`，W3 批二）。
 ///
 /// 与 [`extract_target`] 语义分轨：extract_target 服务审计链/ABAC
 /// （target=操作对象语义），本函数服务处置动作归因（target=「该禁谁」）。

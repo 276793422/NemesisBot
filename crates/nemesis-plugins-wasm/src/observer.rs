@@ -1,6 +1,6 @@
 //! 观察者事件泵：AgentEvent 广播 → 脱敏投影 → per-plugin 有界队列。
 //!
-//! v1 事件型 = `tool_start` / `tool_end` / `llm_request`（B47，2026-12-04 新增）
+//! v1 事件型 = `tool_start` / `tool_end` / `llm_request`（2026-12-04 新增）
 //! 三型（对齐 AgentEvent 广播承载形态）。投影是**结构化元数据**：不含
 //! args/result 预览、消息正文、prompt 或错误正文（内容体不出宿主——观察者
 //! 拿到的只有形状）。`turn` / `final` / `error` 三型为 schema 预留挂 v2
@@ -52,7 +52,7 @@ pub fn project_event(event: &AgentEvent) -> Option<String> {
             round,
             ..
         } => {
-            // B47 只读观察面：零内容体，仅投影结构化元数据（chat_id 与正文不出宿主）。
+            // 只读观察面：零内容体，仅投影结构化元数据（chat_id 与正文不出宿主）。
             v.insert("type".into(), "llm_request".into());
             v.insert("ts_ms".into(), serde_json::json!(unix_millis()));
             v.insert("session_key".into(), serde_json::json!(session_key));

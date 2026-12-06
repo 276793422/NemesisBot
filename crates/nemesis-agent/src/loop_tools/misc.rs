@@ -287,7 +287,7 @@ impl Tool for CronTool {
                     context.chat_id.clone()
                 };
 
-                // H1 (U12): continue_session=true routes the fired job back
+                // H1: continue_session=true routes the fired job back
                 // into THIS conversation's session (context/persona kept,
                 // reply persisted to this chat's history) via add_job_ext's
                 // session_key — the gateway's on_job handler consumes it.
@@ -298,7 +298,7 @@ impl Tool for CronTool {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
 
-                // T3 (U12): per-fire tool-round budget, only meaningful with
+                // per-fire tool-round budget, only meaningful with
                 // continue_session=true. Fixed enum tiers (5/10/20) — the
                 // args_validator rejects off-enum values before dispatch, so a
                 // model cannot free-form this into a 1000-round budget. Default
@@ -592,7 +592,7 @@ use nemesis_tools::registry::Tool as _;
 ///
 /// BUG-13（2026-10-14）根修：此前是回显桩（假成功、无真实 I/O——模型以为
 /// 写入成功而硬件什么都没发生）。真实实现（ioctl 扫描/读写、参数校验、
-/// P8 地址策略、非 Linux 平台诚实报错）全在
+/// 地址策略、非 Linux 平台诚实报错）全在
 /// [`nemesis_tools::hardware::I2CTool`]，本层只做 `&str`→`Value` 解析与
 /// `ToolResult` 折叠（is_error→Err(for_llm)）；description/parameters
 /// 直接透传真实实现（单一真相源，随之获得 confirm/bus 等完整 schema

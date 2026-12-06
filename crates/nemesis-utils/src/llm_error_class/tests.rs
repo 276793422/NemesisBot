@@ -384,7 +384,7 @@ fn context_overflow_family_forms_are_classified() {
 
 #[test]
 fn context_overflow_negatives_do_not_misclassify() {
-    // G2 失败模式回归锁：泛词不得裸误配——图像/凭据/限流等既有分类不被劫持。
+    // 失败模式回归锁：泛词不得裸误配——图像/凭据/限流等既有分类不被劫持。
     // "image exceeds the maximum size" 缺 token/context/prompt 同现 → 不入族
     // （否则图像错误被误吸进压缩环，白受必败重呼）。
     assert!(!is_context_overflow(
@@ -427,7 +427,7 @@ fn context_overflow_negatives_do_not_misclassify() {
 
 #[test]
 fn l02_short_circuit_still_precedes_overflow_family() {
-    // L02 头行前缀锚必须仍最先行——partial 尾段携带的溢出文案不得把流中断
+    // 头行前缀锚必须仍最先行——partial 尾段携带的溢出文案不得把流中断
     // 误吸进压缩环（流中断是瞬态可重试，溢出是确定性失败，处置相反）。
     let display = stream_interrupted_display(
         "上游说 prompt is too long: 999999 tokens > 8192 maximum context",

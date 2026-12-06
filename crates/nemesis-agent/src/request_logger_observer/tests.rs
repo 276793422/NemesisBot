@@ -858,7 +858,7 @@ fn llm_response_skips_tool_calls_without_name() {
 /// 的 observer 事件落 `{秒.微秒}_{rand}_aux` 尾缀会话目录（此前照常落
 /// `{timestamp}_{rand}` 对话目录——空消息空回复看着像「bot 在跟谁说话」）；
 /// 普通用户对话照旧默认命名（带微秒、不带 _aux 尾缀）不受影响。
-/// v3 批次 3（B6）后夹具键未绑定 → 落 `_no_session` 安全网，断言随之
+/// v3 批次 3后夹具键未绑定 → 落 `_no_session` 安全网，断言随之
 /// 深一层（安全网目录内找会话目录）。
 #[test]
 fn summarizer_events_land_in_aux_tagged_dir() {
@@ -906,7 +906,7 @@ fn summarizer_events_land_in_aux_tagged_dir() {
 }
 
 // ===========================================================================
-// v3 批次 3（B6）：报文路由三臂测试——可解析键 → 会话 home/llm/；
+// v3 批次 3：报文路由三臂测试——可解析键 → 会话 home/llm/；
 // 未绑定/不分配键 → `_no_session` 安全网（尾缀 = 会话键消毒段）；
 // in-session 杂务尾缀（_aux/_subagent）。test_home 重定向保护内的
 // Some 臂真实落盘断言（nemesisbot 侧测试无此机制，只测 None 臂）。

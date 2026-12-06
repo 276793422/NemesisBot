@@ -3503,7 +3503,7 @@ fn l01_f3_memory_rule_flag_gate_e2e() {
 fn l01_f3_memory_rule_explicit_flag_pattern_auto_allows() {
     let auditor = ask_auditor();
 
-    // 臂 1：显式 flag 规则 → flag 请求自动放行（B26 细化的存在意义）。
+    // 臂 1：显式 flag 规则 → flag 请求自动放行（细化的存在意义）。
     let dir = tempfile::tempdir().unwrap();
     let force_rule = crate::approval_rules::ApprovalRule {
         op: "process_exec".to_string(),
@@ -3893,7 +3893,7 @@ fn test_audit_filter_time_window_same_offset_form_still_works() {
     assert!(zfilter.matches(&odd));
 }
 
-// ---- （#37 实例级权限）资源闸：rule.resource 实例约束 ----
+// ---- （实例级权限）资源闸：rule.resource 实例约束 ----
 
 fn resource_req(id: &str, target: &str, resource: &str) -> OperationRequest {
     OperationRequest {

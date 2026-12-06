@@ -946,10 +946,10 @@ pub fn is_conversation_role(role: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// #28 敏感级路由（W5 智能与路由批）：请求敏感级信号 × 模型 data_class 声明
+// 敏感级路由（智能与路由批）：请求敏感级信号 × 模型 data_class 声明
 // ---------------------------------------------------------------------------
 
-/// 请求敏感级（#28）：入站聊天文本经 DLP + 凭据扫描产出的信号，
+/// 请求敏感级：入站聊天文本经 DLP + 凭据扫描产出的信号，
 /// 表达「这条请求携带多敏感的数据」。信号计算在 nemesis-agent
 /// （`chat_guard_scan::request_sensitivity_with`——双扫描器组合核同纪律），
 /// 判定原语在本模块（与模型声明面同文件防漂移）。
@@ -975,7 +975,7 @@ impl RequestSensitivity {
     }
 }
 
-/// 模型数据类别声明（#28）：`model_list[]` 条目 `data_class` 键，声明该
+/// 模型数据类别声明：`model_list[]` 条目 `data_class` 键，声明该
 /// 模型**允许处理**的最高数据敏感级。缺省（键缺席）= 不设限（旧行为
 /// 字节兼容——只有显式声明的条目才受路由闸约束）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -999,7 +999,7 @@ impl DataClass {
     }
 }
 
-/// 请求敏感级 → 最低允许 `data_class`（#28 判定单一真相源）：
+/// 请求敏感级 → 最低允许 `data_class`（判定单一真相源）：
 /// Low→Public、Medium→Internal、High→Sensitive。
 pub fn required_data_class(level: RequestSensitivity) -> DataClass {
     match level {
@@ -1009,7 +1009,7 @@ pub fn required_data_class(level: RequestSensitivity) -> DataClass {
     }
 }
 
-/// #28 放行判定：模型 `data_class` 声明是否接受该请求级。`None`（条目未
+/// 放行判定：模型 `data_class` 声明是否接受该请求级。`None`（条目未
 /// 声明）= 不设限恒放行；`Some(c)` = `c >= required_data_class(level)`。
 pub fn data_class_admits(class: Option<DataClass>, level: RequestSensitivity) -> bool {
     match class {
@@ -1018,7 +1018,7 @@ pub fn data_class_admits(class: Option<DataClass>, level: RequestSensitivity) ->
     }
 }
 
-/// 解析 `model_list[]` 中活跃模型条目的 `data_class` 声明（#28）。条目
+/// 解析 `model_list[]` 中活跃模型条目的 `data_class` 声明。条目
 /// 匹配复用 [`find_model_entry`]（六层匹配）；键缺席 = `None`（不设限，
 /// 旧行为字节兼容）。读取端宽容纪律（[`resolve_active_tier`] 同款）：
 /// trim + 大小写折叠后解析，非法值照落 `None`（不设限 = 放行侧缺省，
@@ -1027,7 +1027,7 @@ pub fn resolve_model_data_class(cfg: &serde_json::Value, active_alias: &str) -> 
     parse_data_class_field(find_model_entry(cfg, active_alias)?)
 }
 
-/// #28：扫描全表返回该敏感级下**达标**的模型名清单（data_class 放行该级
+/// 扫描全表返回该敏感级下**达标**的模型名清单（data_class 放行该级
 /// 的条目，含未声明条目；按 model_list 数组序）。拒绝文案的「可切模型」
 /// 提示与测试断言共用（`model` 字段原值）。直接按条目本体解析（不走
 /// [`resolve_model_data_class`] 的六层匹配——同名条目互不串）。
@@ -1057,7 +1057,7 @@ fn parse_data_class_field(entry: &serde_json::Value) -> Option<DataClass> {
     }
 }
 
-/// #27 模型数据驻留区域声明：`model_list[]` 条目 `region` 键（如
+/// 模型数据驻留区域声明：`model_list[]` 条目 `region` 键（如
 /// `"cn"` / `"eu"` / `"local"`——运营者对端点数据驻留地的事实申报）。
 /// 条目匹配复用 [`find_model_entry`]（六层匹配）；键缺席/空串 =
 /// `None`（**未申报**——residency 闸开启时未申报 ≠ 放行，是「目的地
