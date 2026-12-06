@@ -539,7 +539,12 @@ impl ExecutorChannel {
         if self.start_exe.is_none()
             && let Some(hook) = &self.dacl_spawn
         {
-            match hook() {
+            // BUG-20261207-008:hook 内含秒级阻塞面（整树 ACL 铺设/exec_out
+            // 清扫），async 上下文守卫 offload——spawn_fn 事务已在
+            // spawn_and_call_dacl 的 spawn_blocking 包裹，问询侧同样不让渡
+            // 会阻塞 tokio worker。
+            let hook = Arc::clone(hook);
+            match nemesis_utils::blocking::run_off_worker(move || hook()) {
                 Ok(Some(spawn_fn)) => {
                     return self
                         .spawn_and_call_dacl(spawn_fn, &request_line, tool)
