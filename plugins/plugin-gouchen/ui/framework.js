@@ -781,6 +781,49 @@
     var remainTimer = setInterval(paintRemain, 1000);
     paintRemain();
     onWsReady(function () { refreshStatus().then(function () { paintRound(); paintRemain(); }).catch(function () { /* 快照仍在 */ }); });
+
+    // 执行面聚合卡（批次三 E——调度器/载荷服务/编排实例三类状态一行看全）。
+    var execKv = h('div');
+    var execCard = card('执行面', '调度器 / 载荷分发 / 编排实例三类状态聚合（详情见调度·载荷·流水线子页）');
+    var execRefresh = h('button', {
+      class: 'gc-btn', text: '↻ 刷新',
+      onclick: function () { execRefresh.disabled = true; paintExec().then(function () { execRefresh.disabled = false; }).catch(function () { execRefresh.disabled = false; }); },
+    });
+    execCard.querySelector('.gc-card-head').appendChild(execRefresh);
+    execCard.appendChild(execKv);
+    root.appendChild(execCard);
+    function paintExec() {
+      clear(execKv);
+      return Promise.all([
+        call('schedule_list').catch(function () { return null; }),
+        call('payload_status').catch(function () { return null; }),
+        call('pipe_runs').catch(function () { return null; }),
+      ]).then(function (rs) {
+        clear(execKv);
+        var s = rs[0] && unwrap(rs[0]);
+        var p = rs[1] && unwrap(rs[1]);
+        var pr = rs[2] && unwrap(rs[2]);
+        var schedStr = s
+          ? (s.scheduler && s.scheduler.pause ? badge('挂起', 'warn') + ' ' : '') + '启用 ' + (s.enabled || 0) + ' / 共 ' + (s.count || 0) + ' 条'
+          : '加载失败';
+        var payStr = p
+          ? (p.serving ? badge('服务中 :' + p.port, 'ok') + ' blob ' + (p.blobs || 0) + ' 个' : badge('停止', '')) + (p.bind_err ? ' · ⚠ ' + p.bind_err : '')
+          : '加载失败';
+        var items = pr && pr.items || [];
+        var active = items.filter(function (i) { return i.active; }).length;
+        var pipeStr = pr ? '活动 ' + active + ' / 累计 ' + (pr.count !== undefined ? pr.count : items.length) + ' 实例' : '加载失败';
+        execKv.appendChild(kvList([
+          ['调度器', schedStr],
+          ['载荷分发', payStr],
+          ['编排实例', pipeStr],
+        ]));
+      });
+    }
+    paintExec();
+    onWsReady(paintExec);
+    onEvent(function (ev) {
+      if (ev.type === 'native_tool.finished') paintExec().catch(function () { /* ignore */ });
+    });
   }
 
   function safeJson(s) {
@@ -1438,8 +1481,9 @@
   }
 
   // ------------------------------------------------------------------
-  // 分区：攻击行动（批次 C——资产子页点亮：入口/后门台账 + 请求编辑器 +
-  // 缴获区；其余五子页灰置占位随批次三装配）
+  // 分区：攻击行动（批次三——资产/动作/编排/调度四子页点亮：入口/后门台账 +
+  // 请求编辑器 + 缴获区 / 动作库 + 终端 / 契约库 + 运行实例 / 行动计划 +
+  // 调度清单；载荷库/情报两子页灰置占位随批次三装配）
   // ------------------------------------------------------------------
 
   var ENTRY_PROBE_LABEL = { alive: '存活', dead: '失活', unknown: '未探' };
@@ -1450,14 +1494,15 @@
   var CAPTURE_STATUS_CLS = { stored: 'warn', confirmed: 'ok' };
   var HTTP_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'];
 
-  // 攻击行动子页骨架（六枚——资产点亮，编排/动作/调度/载荷库/情报批次三）。
+  // 攻击行动子页骨架（六枚全点亮——批次三 A-C 资产/动作/编排/调度，
+  // 批次三 D 载荷库/情报；ghost 字段留作钉住历史断言，渲染分支已退役）。
   var WEB_ACTION_TABS = [
     { id: 'assets', title: '资产', ghost: false },
-    { id: 'orchestrate', title: '编排', ghost: true },
-    { id: 'moves', title: '动作', ghost: true },
-    { id: 'schedule', title: '调度', ghost: true },
-    { id: 'payloads', title: '载荷库', ghost: true },
-    { id: 'intel', title: '情报', ghost: true },
+    { id: 'orchestrate', title: '编排', ghost: false },
+    { id: 'moves', title: '动作', ghost: false },
+    { id: 'schedule', title: '调度', ghost: false },
+    { id: 'payloads', title: '载荷库', ghost: false },
+    { id: 'intel', title: '情报', ghost: false },
   ];
 
   // 极简模态（编辑/请求编辑器/入库/转入口共用——单开不叠放；点背景不关，
@@ -1530,6 +1575,69 @@
     return btoa(unescape(encodeURIComponent(s)));
   }
 
+  // 执行通道声明字段组（新建/编辑入口共用）。enabled=是否勾选、exec=已有
+  // 声明（编辑回填）；read() 返回声明对象或 null（未勾选）——提交时
+  // entry_add 带 exec 对象 / entry_update 按三态带对象或 null。
+  function execDeclFields(enabled, exec) {
+    var chk = h('input', { type: 'checkbox' });
+    chk.checked = !!enabled;
+    var box = h('div');
+    var param = wideInput('cmd', (exec && exec.param) || 'cmd');
+    var place = selectOf(['query', 'body', 'header'], (exec && exec.place) || 'query');
+    var encode = selectOf(['raw', 'base64'], (exec && exec.encode) || 'raw');
+    var outP = wideInput('OUT·（可空）', (exec && exec.out_prefix) || '');
+    var outS = wideInput('·END（可空）', (exec && exec.out_suffix) || '');
+    function paint() {
+      clear(box);
+      if (!chk.checked) {
+        box.appendChild(h('div', { class: 'gc-note', text: '未声明执行通道——该入口不能发命令（act_run 的 exec 步 / 终端不可用）。' }));
+        return;
+      }
+      box.appendChild(formRow('参数名', param, '命令值落位的参数名'));
+      box.appendChild(formRow('落位', place, 'query=URL 追加 / body=整替请求体 / header=注入头'));
+      box.appendChild(formRow('编码', encode, 'raw 原样 / base64'));
+      box.appendChild(formRow('输出起标', outP, '成对声明——响应按 双marker 切取命令输出；缺席=全 body'));
+      box.appendChild(formRow('输出止标', outS));
+    }
+    chk.onchange = paint;
+    paint();
+    function read() {
+      if (!chk.checked) return null;
+      var decl = { param: param.value.trim(), place: place.value, encode: encode.value };
+      var p = outP.value.trim(), s = outS.value.trim();
+      if (p || s) { decl.out_prefix = p; decl.out_suffix = s; }
+      return decl;
+    }
+    return { chk: chk, box: box, read: read };
+  }
+
+  // 'k=v; k2=v2' → {k:v,…}（终端会话连续性——本端持态回传；空文本=null
+  // 不带 cookies 参数）。
+  function parseCookieText(text) {
+    var out = {};
+    String(text || '').split(';').forEach(function (pair) {
+      var i = pair.indexOf('=');
+      if (i <= 0) return;
+      var k = pair.slice(0, i).trim();
+      var v = pair.slice(i + 1).trim();
+      if (k) out[k] = v;
+    });
+    return Object.keys(out).length ? out : null;
+  }
+
+  // 'Key=Value' 行 → {Key:Value,…}（act_run 调用方变量；空文本=null）。
+  function parseVarsText(text) {
+    var out = {};
+    String(text || '').split('\n').forEach(function (line) {
+      var i = line.indexOf('=');
+      if (i <= 0) return;
+      var k = line.slice(0, i).trim();
+      var v = line.slice(i + 1).trim();
+      if (k) out[k] = v;
+    });
+    return Object.keys(out).length ? out : null;
+  }
+
   // 目标选择器（本机 + 远端；缺省当前目标）。
   function targetSelect(current) {
     var s = h('select', { class: 'gc-select' });
@@ -1555,7 +1663,7 @@
       clear(tabBar);
       WEB_ACTION_TABS.forEach(function (t) {
         tabBar.appendChild(h('button', {
-          class: 'gc-tab' + (t.id === curTab ? ' is-active' : '') + (t.ghost ? ' is-ghost' : ''),
+          class: 'gc-tab' + (t.id === curTab ? ' is-active' : ''),
           text: t.title,
           onclick: function () { curTab = t.id; paintTabs(); paintPane(); },
         }));
@@ -1566,14 +1674,1445 @@
       clear(pane);
       var t = WEB_ACTION_TABS.filter(function (x) { return x.id === curTab; })[0];
       if (!t) return;
-      if (t.ghost) {
-        pane.appendChild(emptyBanner(
-          '「' + t.title + '」子页待批次三点亮',
-          '动作编排 / 调度 / 载荷库 / 情报随批次三装配；全部动作经宿主安全闸（审批/审计/estop）后放行。'
-        ));
-        return;
-      }
+      if (t.id === 'moves') { paintMoves(pane); return; }
+      if (t.id === 'orchestrate') { paintOrchestrate(pane); return; }
+      if (t.id === 'schedule') { paintSchedule(pane); return; }
+      if (t.id === 'payloads') { paintPayloads(pane); return; }
+      if (t.id === 'intel') { paintIntel(pane); return; }
       paintAssets(pane);
+    }
+
+    // ================= 动作子页（批次三 A——动作即数据文件） =================
+    var ACT_CATEGORY_LABEL = {
+      strike: '首轮打击', recon: '侦察', privilege: '提权',
+      credential: '凭据', custom: '自定义',
+    };
+    var ACT_RISK_CLS = { low: 'ok', medium: 'warn', high: 'danger', critical: 'danger' };
+
+    function paintMoves(host) {
+      var actList = h('div', { class: 'gc-issue-list' });
+      var actBar = h('div', { class: 'gc-toolbar' });
+      var errBanner = h('div');
+      var actCard = card('动作库', '动作即数据文件（config/actions/*.json）——手编即生效；坏包不炸清单也不静默（errors 诚实列）。运行经宿主安全闸（审批/审计/急停）后放行。');
+      actCard.appendChild(actBar);
+      actCard.appendChild(errBanner);
+      actCard.appendChild(actList);
+      host.appendChild(actCard);
+
+      var runList = h('div', { class: 'gc-issue-list' });
+      var runCard = card('运行史', 'act_run 落档（新在前）——expect 判定 / on_fail 语义 / 急停中止点都在记录里。');
+      runCard.appendChild(runList);
+      host.appendChild(runCard);
+
+      // ================= 后门工作区（批次三 E——落点评估 + 模板部署 + 探活） =================
+      var bdCard = card('后门工作区', 'bd_site_eval 机械评估落点（webroot/可写/临时分类——参考位非已验证可写，路径按现场核对）；bd_deploy 渲染语言模板（{pass} 门）base64 经执行通道写入 + 探活回读校验；语言包在插件配置目录 language/<lang>/bd.tmpl。');
+      var bdBar = h('div', { class: 'gc-toolbar' });
+      var bdLangBar = h('div', { class: 'gc-note' });
+      var bdCandList = h('div', { class: 'gc-issue-list' });
+      bdCard.appendChild(bdBar);
+      bdCard.appendChild(bdLangBar);
+      bdCard.appendChild(bdCandList);
+      var bdDepBox = h('div');
+      bdCard.appendChild(bdDepBox);
+      host.appendChild(bdCard);
+
+      var bdLangs = [];
+
+      function paintBdBar() {
+        clear(bdBar);
+        bdBar.appendChild(h('button', { class: 'gc-btn', text: '↻ 刷新', onclick: loadBd }));
+        bdBar.appendChild(h('button', {
+          class: 'gc-btn', text: '◎ 落点评估',
+          onclick: function () {
+            bdCandList.appendChild(h('div', { class: 'gc-none-row', text: '评估中…' }));
+            call('bd_site_eval').then(function (r) { paintBdCands(unwrap(r)); }).catch(function (err) {
+              clear(bdCandList);
+              bdCandList.appendChild(emptyBanner('落点评估失败', err.message));
+            });
+          },
+        }));
+      }
+
+      function paintBdLangs() {
+        clear(bdLangBar);
+        if (!bdLangs.length) {
+          bdLangBar.textContent = '语言包：未部署（配置目录 language/<lang>/bd.tmpl 缺席——种子包 language/ 拷入即生效）。';
+          return;
+        }
+        bdLangBar.textContent = '语言包：';
+        bdLangs.forEach(function (l) {
+          bdLangBar.appendChild(h('span', { class: 'gc-note', text: ' ' }));
+          bdLangBar.appendChild(badge(l.lang + ' · 模板 ' + l.template_chars + ' 字', l.has_template ? 'plan' : ''));
+        });
+      }
+
+      function paintBdCands(v) {
+        clear(bdCandList);
+        bdCandList.appendChild(h('div', { class: 'gc-note', text: '快照 ' + (v.recon_id || '—') + ' · 目录 ' + (v.dirs_seen || 0) + ' 个' }));
+        (v.notes || []).forEach(function (n) {
+          bdCandList.appendChild(h('div', { class: 'gc-note', text: n }));
+        });
+        var cands = v.items || [];
+        if (!cands.length) {
+          bdCandList.appendChild(h('div', { class: 'gc-none-row', text: '无候选——先跑结构侦察（检测研判页发起扫描）再评估。' }));
+          return;
+        }
+        bdCandList.appendChild(h('div', { class: 'gc-note', text: '候选列出 ' + (v.listed || cands.length) + ' / 共 ' + (v.total || cands.length) + '（分类分排序）' }));
+        cands.forEach(function (c) {
+          bdCandList.appendChild(h('div', { class: 'gc-issue-row', 'data-bdpath': c.path }, [
+            badge('分 ' + c.score, 'warn'),
+            h('span', { class: 'gc-issue-path', text: c.path }),
+            h('span', { class: 'gc-issue-rule', text: (c.classes || []).join('/') + ' · ' + (c.why || '') }),
+            h('button', { class: 'gc-btn', text: '用此落点', onclick: function (ev) { ev.stopPropagation(); depPath.value = c.path; } }),
+          ]));
+        });
+      }
+
+      // 部署表单（入口=执行通道入口；目标→入口级联与运行动作同构）。
+      var bdT = targetSelect(null);
+      var bdEntrySel = h('select', { class: 'gc-select' });
+      var depLang = h('select', { class: 'gc-select' });
+      var depPath = wideInput('落点绝对路径（≤256 字符；从落点评估候选「用此落点」带填）', '');
+      var depPass = wideInput('口令（4-64 字符）', '');
+      var depShell = h('select', { class: 'gc-select' });
+      ['sh', 'cmd'].forEach(function (s) { depShell.appendChild(h('option', { value: s, text: s })); });
+      var depTimeout = wideInput('秒（1-60，缺省 15）', '');
+      var depResult = h('div');
+      bdDepBox.appendChild(formRow('执行入口', bdEntrySel, 'bd_deploy 经该入口执行通道写入+探活——选已探活的后门/入口（entry_add kind=backdoor）'));
+      bdDepBox.appendChild(formRow('语言', depLang));
+      bdDepBox.appendChild(formRow('落点路径', depPath));
+      bdDepBox.appendChild(formRow('口令', depPass));
+      bdDepBox.appendChild(formRow('壳', depShell, '写入与探活命令按壳派生（sh=base64 管道 / cmd=PowerShell 字节读写）'));
+      bdDepBox.appendChild(formRow('超时', depTimeout));
+      bdDepBox.appendChild(h('button', {
+        class: 'gc-btn is-primary', text: '⇩ 部署后门',
+        onclick: function () {
+          if (!bdEntrySel.value) { alert('先选执行入口'); return; }
+          if (!depLang.value) { alert('先选语言包'); return; }
+          var args = { entry_id: bdEntrySel.value, lang: depLang.value, path: depPath.value.trim(), pass: depPass.value };
+          if (args.path.indexOf("'") >= 0) { alert('路径含单引号——换路径'); return; }
+          if (!args.path) { alert('先填落点路径'); return; }
+          if (depShell.value) args.shell = depShell.value;
+          if (depTimeout.value.trim()) args.timeout_secs = parseInt(depTimeout.value, 10);
+          clear(depResult);
+          depResult.appendChild(h('div', { class: 'gc-none-row', text: '部署中（写入+探活）…' }));
+          call('bd_deploy', args).then(function (r) {
+            var v = unwrap(r);
+            clear(depResult);
+            depResult.appendChild(h('div', { class: 'gc-evidence' }, [
+              h('div', { class: 'gc-evidence-line' }, [
+                v.probe_ok ? badge('探活通过', 'ok') : badge('探活未过', 'danger'),
+                h('span', { class: 'gc-note', text: v.lang + ' → ' + v.path + ' · ' + v.rendered_chars + ' 字 · 写入 ' + v.write_code }),
+              ]),
+              v.probe_output ? h('div', { class: 'gc-evidence-line' }, [h('code', { class: 'gc-evidence-snippet', text: '探活回读: ' + v.probe_output })]) : null,
+            ].filter(Boolean)));
+            (v.notes || []).forEach(function (n) {
+              depResult.appendChild(h('div', { class: 'gc-note', text: n }));
+            });
+          }).catch(function (err) {
+            clear(depResult);
+            depResult.appendChild(emptyBanner('部署失败', err.message));
+          });
+        },
+      }));
+      bdDepBox.appendChild(depResult);
+
+      function loadBd() {
+        paintBdBar();
+        return call('lang_list').then(function (r) {
+          bdLangs = unwrap(r).items || [];
+          paintBdLangs();
+          clear(depLang);
+          bdLangs.forEach(function (l) {
+            depLang.appendChild(h('option', { value: l.lang, text: l.lang + (l.has_template ? '' : '（模板缺席）') }));
+          });
+        }).catch(function (err) {
+          clear(bdLangBar);
+          bdLangBar.textContent = '语言包清单加载失败：' + err.message;
+        });
+      }
+
+      function loadBdEntries() {
+        call('entry_list', { target_id: bdT.value }).then(function (r) {
+          var items = unwrap(r).items || [];
+          clear(bdEntrySel);
+          bdEntrySel.appendChild(h('option', { value: '', text: '— 选择执行入口 —' }));
+          items.filter(function (e) { return e.has_exec; }).forEach(function (e) {
+            bdEntrySel.appendChild(h('option', { value: e.entry_id, text: e.title + '（' + e.entry_id + '）' }));
+          });
+        }).catch(function () { /* 入口清单失败保持空选——部署时引擎诚实拒 */ });
+      }
+      bdT.onchange = loadBdEntries;
+      loadBdEntries();
+      loadBd();
+
+      var actions = [], runs = [];
+
+      function paintActBar() {
+        clear(actBar);
+        actBar.appendChild(h('button', { class: 'gc-btn', text: '↻ 刷新', onclick: load }));
+      }
+
+      function paintActions() {
+        clear(actList);
+        if (!actions.length) {
+          actList.appendChild(h('div', { class: 'gc-none-row', text: '无动作——种子包未部署到 config/actions/（部署后即生效，无需重启）。' }));
+          return;
+        }
+        actions.forEach(function (a) {
+          actList.appendChild(h('div', { class: 'gc-issue-row', 'data-act': a.action_id }, [
+            badge(ACT_CATEGORY_LABEL[a.category] || a.category, 'plan'),
+            h('span', { class: 'gc-issue-path', text: a.title }),
+            h('span', { class: 'gc-issue-rule', text: a.action_id + ' · ' + (a.steps_count || 0) + ' 步' }),
+            badge('风险 ' + a.risk, ACT_RISK_CLS[a.risk] || ''),
+          ]));
+        });
+        Array.prototype.forEach.call(actList.querySelectorAll('[data-act]'), function (row) {
+          row.addEventListener('click', function () { openActRun(row.getAttribute('data-act')); });
+        });
+      }
+
+      function paintRuns() {
+        clear(runList);
+        if (!runs.length) {
+          runList.appendChild(h('div', { class: 'gc-none-row', text: '暂无运行记录。' }));
+          return;
+        }
+        runs.forEach(function (r) {
+          runList.appendChild(h('div', { class: 'gc-issue-row', 'data-run': r.run_id }, [
+            r.ok ? badge('成功', 'ok') : badge('失败', 'danger'),
+            h('span', { class: 'gc-issue-path', text: r.action_title }),
+            h('span', { class: 'gc-issue-rule', text: r.run_id + ' · ' + (r.steps_count || 0) + ' 步' }),
+            h('span', { class: 'gc-note', text: fmtTs(r.finished_ms) }),
+          ]));
+        });
+        Array.prototype.forEach.call(runList.querySelectorAll('[data-run]'), function (row) {
+          row.addEventListener('click', function () { openRunDetail(row.getAttribute('data-run')); });
+        });
+      }
+
+      // 运行动作（表单模态——按步骤构成出参数面）。
+      function openActRun(actionId) {
+        call('act_get', { action_id: actionId }).then(function (r) {
+          var a = unwrap(r);
+          openModal('运行动作（' + a.title + '）', function (body) {
+            var stepsPreview = (a.steps || []).map(function (s) {
+              return s.step_id + '（' + s.kind + '，on_fail=' + s.on_fail + '）';
+            }).join(' → ');
+            body.appendChild(h('div', { class: 'gc-none-row', text: '步骤: ' + stepsPreview }));
+            if (a.note) body.appendChild(h('div', { class: 'gc-note', text: a.note }));
+            var tSel = targetSelect(null);
+            body.appendChild(formRow('目标', tSel));
+            var hasExecStep = (a.steps || []).some(function (s) { return s.kind === 'exec'; });
+            var entrySel = null;
+            if (hasExecStep) {
+              entrySel = h('select', { class: 'gc-select' });
+              body.appendChild(formRow('入口', entrySel, 'exec 步必填——仅列已声明执行通道的入口'));
+              function loadEntryOptions() {
+                call('entry_list', { target_id: tSel.value }).then(function (r2) {
+                  var items = unwrap(r2).items || [];
+                  clear(entrySel);
+                  entrySel.appendChild(h('option', { value: '', text: '— 选择入口 —' }));
+                  items.filter(function (e) { return e.has_exec; }).forEach(function (e) {
+                    entrySel.appendChild(h('option', { value: e.entry_id, text: e.title + '（' + e.entry_id + '）' }));
+                  });
+                }).catch(function () { /* 入口清单失败保持空选——运行时引擎诚实拒 */ });
+              }
+              tSel.onchange = loadEntryOptions;
+              loadEntryOptions();
+            }
+            var needCmd = (a.steps || []).some(function (s) {
+              return s.kind === 'exec' && (!s.args || !s.args.cmd || String(s.args.cmd).indexOf('{cmd}') >= 0);
+            });
+            var cmd = wideInput('要执行的命令（{cmd} 占位符动作必填）', '');
+            if (needCmd) body.appendChild(formRow('命令', cmd));
+            var timeout = wideInput('秒（1-60，缺省 15）', '');
+            body.appendChild(formRow('超时', timeout));
+            var varsArea = wideArea('Key=Value（每行一个，可空）', '', 2);
+            body.appendChild(formRow('变量', varsArea, '调用方变量（如 user/pass）——锚点解析值后盖'));
+            var result = h('div');
+            body.appendChild(h('button', {
+              class: 'gc-btn is-primary', text: '▶ 运行',
+              onclick: function () {
+                var args = { action_id: actionId, target_id: tSel.value };
+                if (hasExecStep && entrySel && entrySel.value) args.entry_id = entrySel.value;
+                if (needCmd && cmd.value.trim()) args.cmd = cmd.value.trim();
+                if (timeout.value.trim()) args.timeout_secs = parseInt(timeout.value, 10);
+                var vars = parseVarsText(varsArea.value);
+                if (vars) args.vars = vars;
+                clear(result);
+                result.appendChild(h('div', { class: 'gc-none-row', text: '运行中…' }));
+                call('act_run', args).then(function (r3) {
+                  var v = unwrap(r3);
+                  clear(result);
+                  result.appendChild(h('div', { class: 'gc-inline' }, [
+                    v.ok ? badge('成功', 'ok') : badge('失败', 'danger'),
+                    h('span', { class: 'gc-note', text: '运行 ' + v.run_id }),
+                  ]));
+                  (v.steps || []).forEach(function (s) {
+                    var bits = [
+                      (s.ok && s.expect_ok) ? badge('✓', 'ok') : badge('✕', 'danger'),
+                      h('span', { class: 'gc-issue-path', text: s.step_id + '（' + s.title + '）' }),
+                    ];
+                    if (s.code !== null && s.code !== undefined) bits.push(h('span', { class: 'gc-note', text: 'HTTP ' + s.code }));
+                    if (s.latency_ms !== null && s.latency_ms !== undefined) bits.push(h('span', { class: 'gc-note', text: s.latency_ms + 'ms' }));
+                    result.appendChild(h('div', { class: 'gc-evidence' }, [
+                      h('div', { class: 'gc-evidence-line' }, bits),
+                      s.output ? h('div', { class: 'gc-evidence-line' }, [h('code', { class: 'gc-evidence-snippet', text: s.output + (s.output_truncated ? '…（截断）' : '') })]) : null,
+                      s.error ? h('div', { class: 'gc-evidence-line' }, [h('span', { class: 'gc-note', text: s.error })]) : null,
+                    ].filter(Boolean)));
+                  });
+                  (v.notes || []).forEach(function (n) {
+                    result.appendChild(h('div', { class: 'gc-note', text: n }));
+                  });
+                  load();
+                }).catch(function (err) {
+                  clear(result);
+                  result.appendChild(emptyBanner('运行失败', err.message));
+                });
+              },
+            }));
+            body.appendChild(result);
+          });
+        }).catch(function (err) { alert(err.message); });
+      }
+
+      // 运行史详情（act_run_get——全步骤记录）。
+      function openRunDetail(runId) {
+        call('act_run_get', { run_id: runId }).then(function (r) {
+          var v = unwrap(r);
+          openModal('运行 ' + v.run_id, function (body) {
+            var pairs = [
+              ['动作', (v.action_title || '') + '（' + v.action_id + ' · ' + v.category + ' · 风险 ' + v.risk + '）'],
+              ['结果', v.ok ? '成功' : '失败'],
+              ['时间', fmtTs(v.started_ms) + ' → ' + fmtTs(v.finished_ms)],
+              ['入口', v.entry_id || '—'],
+              ['目标', v.target_id || '—'],
+            ];
+            body.appendChild(kvList(pairs));
+            (v.steps || []).forEach(function (s) {
+              var bits = [
+                (s.ok && s.expect_ok) ? badge('✓', 'ok') : badge('✕', 'danger'),
+                h('span', { class: 'gc-issue-path', text: s.step_id + '（' + s.title + ' · ' + s.kind + '）' }),
+              ];
+              if (s.code !== null && s.code !== undefined) bits.push(h('span', { class: 'gc-note', text: 'HTTP ' + s.code }));
+              body.appendChild(h('div', { class: 'gc-evidence' }, [
+                h('div', { class: 'gc-evidence-line' }, bits),
+                s.output ? h('div', { class: 'gc-evidence-line' }, [h('code', { class: 'gc-evidence-snippet', text: s.output + (s.output_truncated ? '…（截断）' : '') })]) : null,
+                s.error ? h('div', { class: 'gc-evidence-line' }, [h('span', { class: 'gc-note', text: s.error })]) : null,
+              ].filter(Boolean)));
+            });
+            (v.notes || []).forEach(function (n) {
+              body.appendChild(h('div', { class: 'gc-note', text: n }));
+            });
+          });
+        }).catch(function (err) { alert(err.message); });
+      }
+
+      function load() {
+        paintActBar();
+        return call('act_list').then(function (r) {
+          var v = unwrap(r);
+          actions = v.items || [];
+          clear(errBanner);
+          (v.errors || []).forEach(function (e) {
+            errBanner.appendChild(h('div', { class: 'gc-note', text: '⚠ 坏动作包 ' + e.file + '：' + e.error }));
+          });
+          paintActions();
+        }).catch(function (err) {
+          clear(actList);
+          actList.appendChild(emptyBanner('动作清单加载失败', err.message));
+        }).then(loadRuns);
+      }
+
+      function loadRuns() {
+        return call('act_runs').then(function (r) {
+          runs = unwrap(r).items || [];
+          paintRuns();
+        }).catch(function (err) {
+          clear(runList);
+          runList.appendChild(emptyBanner('运行史加载失败', err.message));
+        });
+      }
+
+      load();
+    }
+
+    // ================= 编排子页（批次三 B——契约即数据文件 + 扇出实例） =================
+    var PIPE_STATUS_BADGE = {
+      running: ['执行中', 'warn'],
+      done: ['完成', 'ok'],
+      failed: ['失败', 'danger'],
+      cancelled: ['取消', ''],
+    };
+
+    function paintOrchestrate(host) {
+      var pipeList = h('div', { class: 'gc-issue-list' });
+      var pipeBar = h('div', { class: 'gc-toolbar' });
+      var errBanner = h('div');
+      var pipeCard = card('契约库', '契约即数据文件（config/pipes/*.json）——保存即校验非法拒存；手编文件 pipe_list 装载同口径，坏包不炸清单（errors 诚实列）。扇出 = 契约 × 目标清单，每目标一个运行实例；harvest 未接线步型 pipe_run 前置诚实拒（批次 E 接线；script 已接线批次 D）。');
+      pipeCard.appendChild(pipeBar);
+      pipeCard.appendChild(errBanner);
+      pipeCard.appendChild(pipeList);
+      host.appendChild(pipeCard);
+
+      var runList = h('div', { class: 'gc-issue-list' });
+      var runCard = card('运行实例', 'pipe_run 落档写透（每步一存——运行中可读进度）；取消旗标步进间生效；estop/赛后闸步进间检查。');
+      runCard.appendChild(runList);
+      host.appendChild(runCard);
+
+      var pipes = [], runs = [];
+
+      function paintPipeBar() {
+        clear(pipeBar);
+        pipeBar.appendChild(h('button', { class: 'gc-btn', text: '↻ 刷新', onclick: load }));
+        pipeBar.appendChild(h('button', { class: 'gc-btn', text: '＋ 新契约（JSON 编辑器）', onclick: function () { openPipeEditor(null); } }));
+      }
+
+      function paintPipes() {
+        clear(pipeList);
+        if (!pipes.length) {
+          pipeList.appendChild(h('div', { class: 'gc-none-row', text: '无契约——种子包未部署到 config/pipes/ 或经 JSON 编辑器新建。' }));
+          return;
+        }
+        pipes.forEach(function (p) {
+          pipeList.appendChild(h('div', { class: 'gc-issue-row', 'data-pipe': p.pipe_id }, [
+            h('span', { class: 'gc-issue-path', text: p.title }),
+            h('span', { class: 'gc-issue-rule', text: p.pipe_id + ' · ' + (p.steps_count || 0) + ' 步' }),
+            badge('风险 ' + p.risk, ACT_RISK_CLS[p.risk] || ''),
+            h('span', { class: 'gc-note', text: (p.vars || []).length ? 'vars: ' + p.vars.join('/') : '' }),
+          ]));
+        });
+        Array.prototype.forEach.call(pipeList.querySelectorAll('[data-pipe]'), function (row) {
+          row.addEventListener('click', function () { openPipeRunModal(row.getAttribute('data-pipe')); });
+        });
+      }
+
+      function paintRuns() {
+        clear(runList);
+        if (!runs.length) {
+          runList.appendChild(h('div', { class: 'gc-none-row', text: '暂无运行实例。' }));
+          return;
+        }
+        runs.forEach(function (r) {
+          var sb = PIPE_STATUS_BADGE[r.status] || [r.status, ''];
+          var row = h('div', { class: 'gc-issue-row', 'data-prun': r.run_id }, [
+            badge(sb[0], sb[1]),
+            h('span', { class: 'gc-issue-path', text: r.pipe_title }),
+            h('span', { class: 'gc-issue-rule', text: r.run_id + ' · ' + (r.steps_done || 0) + '/' + (r.steps_total || 0) + ' 步' }),
+            h('span', { class: 'gc-note', text: (r.target_id || '—') + ' · ' + fmtTs(r.finished_ms || r.started_ms) }),
+          ]);
+          if (r.active) {
+            var cancelBtn = h('button', { class: 'gc-btn is-danger', text: '✕ 取消' });
+            cancelBtn.addEventListener('click', function (ev) {
+              ev.stopPropagation();
+              call('pipe_cancel', { run_id: r.run_id }).then(function () { loadRuns(); })
+                .catch(function (err) { alert(err.message); });
+            });
+            row.appendChild(cancelBtn);
+          }
+          runList.appendChild(row);
+        });
+        Array.prototype.forEach.call(runList.querySelectorAll('[data-prun]'), function (row) {
+          row.addEventListener('click', function () { openPipeRunDetail(row.getAttribute('data-prun')); });
+        });
+      }
+
+      // 发起扇出（表单模态——目标清单一行一个）。
+      function openPipeRunModal(pipeId) {
+        call('pipe_get', { pipe_id: pipeId }).then(function (r) {
+          var p = unwrap(r);
+          openModal('发起流水线（' + p.title + '）', function (body) {
+            var stepsPreview = (p.steps || []).map(function (s) {
+              return s.step_id + '（' + s.kind + '，on_fail=' + s.on_fail + (s.degrade && s.degrade.length ? '，降级 ' + s.degrade.join('/') : '') + '）';
+            }).join(' → ');
+            body.appendChild(h('div', { class: 'gc-none-row', text: '步骤: ' + stepsPreview }));
+            if (p.note) body.appendChild(h('div', { class: 'gc-note', text: p.note }));
+            var targets = wideArea('目标 id，一行一个（扇出 = 契约 × 目标，≤16）', '', 4);
+            body.appendChild(formRow('目标清单', targets));
+            var hasExec = (p.steps || []).some(function (s) { return s.kind === 'exec'; });
+            var entryIn = wideInput('entry_id（全目标共用）', '');
+            if (hasExec) {
+              body.appendChild(formRow('入口', entryIn, '契约含 exec 步——入口必须已声明执行通道；每目标不同入口请走 agent 工具 pipe_run 带 entry_ids 平行表'));
+            }
+            var needCmd = (p.steps || []).some(function (s) {
+              return s.kind === 'exec' && (!s.args || !s.args.cmd || s.args.cmd.indexOf('{cmd}') >= 0);
+            });
+            var cmdIn = wideInput('id / cat /flag*', '');
+            if (needCmd) {
+              body.appendChild(formRow('命令', cmdIn, '{cmd} 占位符的命令值'));
+            }
+            var timeoutIn = wideInput('秒（1-60，缺省 15）', '');
+            body.appendChild(formRow('超时', timeoutIn));
+            var varsArea = wideArea('collect_url=…（每行一个，可空）', '', 3);
+            body.appendChild(formRow('调用方变量', varsArea, '契约声明 vars（如 {collect_url}）——target/entry_id/flag_dir/round/cmd 锚点解析值后盖'));
+            var result = h('div');
+            body.appendChild(result);
+            body.appendChild(h('div', { class: 'gc-toolbar' }, [
+              h('button', {
+                class: 'gc-btn is-primary',
+                text: '▶ 发起扇出',
+                onclick: function () {
+                  var tids = String(targets.value || '').split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
+                  if (!tids.length) { alert('目标清单空——至少一行目标 id'); return; }
+                  var args = { pipe_id: pipeId, target_ids: tids };
+                  if (hasExec && entryIn.value.trim()) args.entry_id = entryIn.value.trim();
+                  if (needCmd && cmdIn.value.trim()) args.cmd = cmdIn.value.trim();
+                  var to = parseInt(timeoutIn.value, 10);
+                  if (!isNaN(to) && to > 0) args.timeout_secs = to;
+                  var vs = parseVarsText(varsArea.value);
+                  if (vs) args.vars = vs;
+                  call('pipe_run', args).then(function (rr) {
+                    var v = unwrap(rr);
+                    clear(result);
+                    (v.runs || []).forEach(function (x) {
+                      result.appendChild(h('div', { class: 'gc-evidence' }, [
+                        h('div', { class: 'gc-evidence-line' }, [
+                          badge('已派发', 'ok'),
+                          h('span', { class: 'gc-note', text: x.run_id + ' → ' + x.target_id + (x.entry_id ? ' · ' + x.entry_id : '') }),
+                        ]),
+                      ]));
+                    });
+                    if (v.spawn_failed && v.spawn_failed.length) {
+                      result.appendChild(h('div', { class: 'gc-note', text: '⚠ 线程启动失败: ' + v.spawn_failed.join('、') }));
+                    }
+                    load();
+                  }).catch(function (err) {
+                    clear(result);
+                    result.appendChild(h('div', { class: 'gc-note is-err', text: '✕ ' + err.message }));
+                  });
+                },
+              }),
+            ]));
+          });
+        }).catch(function (err) { alert(err.message); });
+      }
+
+      // JSON 编辑器（新建/编辑共用——保存即校验非法拒存）。
+      function openPipeEditor(existing) {
+        var fill = existing ? JSON.stringify(existing, null, 2) : JSON.stringify({
+          schema_version: 1, pipe_id: '', title: '', risk: 'medium', note: '',
+          vars: [], steps: [
+            { step_id: 's1', title: '', kind: 'request', args: { url: 'http://…' }, expect: { output_contains: [] }, on_fail: 'abort' },
+          ],
+        }, null, 2);
+        openModal(existing ? '编辑契约（' + existing.pipe_id + '）' : '新建契约', function (body) {
+          body.appendChild(h('div', { class: 'gc-note', text: '契约 JSON 全量编辑——保存即校验（schema/步型/降级链 retry:N/占位符拼写），非法拒存不落盘。args 里小写 {ident} 按占位符解析；expect 断言与 ${var} 豁免。' }));
+          var area = h('textarea', { class: 'gc-input is-wide gc-area', rows: 18 });
+          area.value = fill;
+          area.spellcheck = false;
+          body.appendChild(area);
+          var result = h('div');
+          body.appendChild(result);
+          body.appendChild(h('div', { class: 'gc-toolbar' }, [
+            h('button', {
+              class: 'gc-btn is-primary',
+              text: '💾 保存（校验非法拒存）',
+              onclick: function () {
+                var obj;
+                try { obj = JSON.parse(area.value); } catch (e) { clear(result); result.appendChild(h('div', { class: 'gc-note is-err', text: '✕ JSON 解析失败: ' + e.message })); return; }
+                call('pipe_save', { pipe: obj }).then(function (rr) {
+                  var v = unwrap(rr);
+                  clear(result);
+                  result.appendChild(h('div', { class: 'gc-note', text: '✓ 已保存 ' + v.pipe.pipe_id + '（' + v.pipe.steps_count + ' 步）' }));
+                  load();
+                }).catch(function (err) {
+                  clear(result);
+                  result.appendChild(h('div', { class: 'gc-note is-err', text: '✕ 校验拒存: ' + err.message }));
+                });
+              },
+            }),
+          ]));
+        });
+      }
+
+      function openPipeRunDetail(runId) {
+        call('pipe_run_get', { run_id: runId }).then(function (r) {
+          var v = unwrap(r);
+          openModal('实例 ' + v.run_id, function (body) {
+            var sb = PIPE_STATUS_BADGE[v.status] || [v.status, ''];
+            var pairs = [
+              ['流水线', (v.pipe_title || '') + '（' + v.pipe_id + ' · 风险 ' + v.risk + '）'],
+              ['状态', (v.active ? '执行中（活动实例）' : sb[0]) + (v.ok ? ' · 成功' : ' · 未完成')],
+              ['进度', (v.steps || []).length + '/' + (v.steps_total || 0) + ' 步'],
+              ['时间', fmtTs(v.started_ms) + ' → ' + fmtTs(v.finished_ms)],
+              ['入口', v.entry_id || '—'],
+              ['目标', v.target_id || '—'],
+            ];
+            body.appendChild(kvList(pairs));
+            (v.steps || []).forEach(function (s) {
+              var bits = [
+                (s.ok && s.expect_ok) ? badge('✓', 'ok') : badge('✕', 'danger'),
+                h('span', { class: 'gc-issue-path', text: s.step_id + '（' + s.title + ' · ' + s.kind + '）' }),
+              ];
+              if (s.code !== null && s.code !== undefined) bits.push(h('span', { class: 'gc-note', text: 'HTTP ' + s.code }));
+              if (s.attempts > 1) bits.push(h('span', { class: 'gc-note', text: '重试 ×' + (s.attempts - 1) }));
+              body.appendChild(h('div', { class: 'gc-evidence' }, [
+                h('div', { class: 'gc-evidence-line' }, bits),
+                s.output ? h('div', { class: 'gc-evidence-line' }, [h('code', { class: 'gc-evidence-snippet', text: s.output + (s.output_truncated ? '…（截断）' : '') })]) : null,
+                s.error ? h('div', { class: 'gc-evidence-line' }, [h('span', { class: 'gc-note', text: s.error })]) : null,
+              ].filter(Boolean)));
+            });
+            (v.notes || []).forEach(function (n) {
+              body.appendChild(h('div', { class: 'gc-note', text: n }));
+            });
+          });
+        }).catch(function (err) { alert(err.message); });
+      }
+
+      function load() {
+        paintPipeBar();
+        return call('pipe_list').then(function (r) {
+          var v = unwrap(r);
+          pipes = v.items || [];
+          clear(errBanner);
+          (v.errors || []).forEach(function (e) {
+            errBanner.appendChild(h('div', { class: 'gc-note', text: '⚠ 坏契约包 ' + e.file + '：' + e.error }));
+          });
+          paintPipes();
+        }).catch(function (err) {
+          clear(pipeList);
+          pipeList.appendChild(emptyBanner('契约清单加载失败', err.message));
+        }).then(loadRuns);
+      }
+
+      function loadRuns() {
+        return call('pipe_runs').then(function (r) {
+          runs = unwrap(r).items || [];
+          paintRuns();
+        }).catch(function (err) {
+          clear(runList);
+          runList.appendChild(emptyBanner('运行实例加载失败', err.message));
+        });
+      }
+
+      load();
+    }
+
+    // ================= 调度子页（批次三 C——行动计划批准闸 + 三触发型调度器） =================
+    var PLAN_STATUS_BADGE = {
+      proposed: ['待批', 'warn'],
+      approved: ['已批', 'ok'],
+      revoked: ['已撤', 'danger'],
+      invalid: ['失效', 'danger'],
+    };
+    var SCHED_KIND_LABEL = {
+      round_anchored: '轮次锚定',
+      interval: '固定间隔',
+      event_reset: '事件触发',
+    };
+
+    function paintSchedule(host) {
+      var stateBar = h('div', { class: 'gc-toolbar' });
+      host.appendChild(stateBar);
+
+      var planList = h('div', { class: 'gc-issue-list' });
+      var planBar = h('div', { class: 'gc-toolbar' });
+      var planCard = card('行动计划（免审自动化凭证）', '计划即数据文件（config/plans.json）——提案恒待批；批准即对 cover 清单内的调度放行免逐发审批；修订 = 新建计划重新批准（覆盖面交集的旧批自动撤，superseded_by 留痕）；批准 operator 署名必填、撤销 reason 必填。');
+      planCard.appendChild(planBar);
+      planCard.appendChild(planList);
+      host.appendChild(planCard);
+
+      var schedList = h('div', { class: 'gc-issue-list' });
+      var schedBar = h('div', { class: 'gc-toolbar' });
+      var schedCard = card('调度清单', '调度即数据文件（config/schedules.json，手编热重载）——启用必须挂 approved 计划，无批拒臂；错过轮次不补发只留痕；固定间隔 30s 下限防风暴、装载即重臂；手动立即发车 = 操作员意志即授权，不占轮次记账。');
+      schedCard.appendChild(schedBar);
+      schedCard.appendChild(schedList);
+      host.appendChild(schedCard);
+
+      var plans = [], scheds = [], schedState = null;
+
+      function paintPlanBar() {
+        clear(planBar);
+        planBar.appendChild(h('button', { class: 'gc-btn', text: '↻ 刷新', onclick: load }));
+        planBar.appendChild(h('button', { class: 'gc-btn', text: '＋ 新计划提案（JSON 编辑器）', onclick: function () { openPlanEditor(); } }));
+      }
+
+      function paintSchedBar() {
+        clear(schedBar);
+        schedBar.appendChild(h('button', { class: 'gc-btn', text: '＋ 新调度草稿（JSON 编辑器）', onclick: function () { openSchedEditor(); } }));
+      }
+
+      // 调度器状态条（暂停原因投影 + 时钟依赖注记——轮次锚定/固定间隔全靠本机时钟）。
+      function paintState() {
+        clear(stateBar);
+        var bits = [];
+        if (schedState) {
+          var paused = !!schedState.pause;
+          bits.push(badge(paused ? '⏸ 调度暂停' : '▶ 调度器运行', paused ? 'warn' : 'ok'));
+          bits.push(h('span', { class: 'gc-note', text: 'tick ' + schedState.tick_ms + 'ms · 启用 ' + schedState.enabled + '/' + schedState.count }));
+          if (paused) bits.push(h('span', { class: 'gc-note', text: schedState.pause }));
+        }
+        bits.push(h('span', { class: 'gc-note', text: '轮次锚定与固定间隔依赖本机时钟——开赛前 NTP 对时；错过轮次只留痕不补发。' }));
+        stateBar.appendChild(h('div', { class: 'gc-inline' }, bits));
+      }
+
+      function paintPlans() {
+        clear(planList);
+        if (!plans.length) {
+          planList.appendChild(h('div', { class: 'gc-none-row', text: '无计划——先提案（JSON 编辑器）再批准；无批调度不放行。' }));
+          return;
+        }
+        plans.forEach(function (p) {
+          var sb = PLAN_STATUS_BADGE[p.status] || [p.status, ''];
+          var trace = '';
+          if (p.approved) trace = '批 · ' + (p.approved.operator || '—');
+          else if (p.revoked) trace = '撤 · ' + (p.revoked.reason || '');
+          planList.appendChild(h('div', { class: 'gc-issue-row', 'data-plan': p.plan_id }, [
+            badge(sb[0], sb[1]),
+            h('span', { class: 'gc-issue-path', text: p.title }),
+            h('span', { class: 'gc-issue-rule', text: p.plan_id + ' · cover ' + (p.cover || []).length + ' 项' }),
+            h('span', { class: 'gc-note', text: trace }),
+          ]));
+        });
+        Array.prototype.forEach.call(planList.querySelectorAll('[data-plan]'), function (row) {
+          row.addEventListener('click', function () { openPlanDetail(row.getAttribute('data-plan')); });
+        });
+      }
+
+      function paintScheds() {
+        clear(schedList);
+        paintState();
+        if (!scheds.length) {
+          schedList.appendChild(h('div', { class: 'gc-none-row', text: '无调度——JSON 编辑器新建草稿（保存即校验；启用走启用臂计划批准闸）。' }));
+          return;
+        }
+        scheds.forEach(function (s) {
+          var last = '从未发车';
+          var lastErr = false;
+          if (s.last_result) {
+            lastErr = !s.last_result.ok;
+            last = lastErr
+              ? '上次发车 ✕ ' + (s.last_result.error || '')
+              : '上次发车 ✓ ' + (s.last_result.count || 0) + ' 实例';
+          }
+          if (s.last_fired_ms) last += ' · ' + fmtTs(s.last_fired_ms);
+          var row = h('div', { class: 'gc-issue-row', 'data-sched': s.sched_id }, [
+            badge(s.enabled ? '启用' : '草稿', s.enabled ? 'ok' : 'plan'),
+            h('span', { class: 'gc-issue-path', text: s.title }),
+            h('span', { class: 'gc-issue-rule', text: s.sched_id + ' · ' + (SCHED_KIND_LABEL[s.kind] || s.kind) + ' · ' + s.pipe_id + ' · ' + s.targets + ' 目标' }),
+            h('span', { class: 'gc-note', text: '挂靠 ' + s.plan_id }),
+            h('span', { class: 'gc-note' + (lastErr ? ' is-err' : ''), text: last }),
+          ]);
+          if (s.enabled) {
+            var disBtn = h('button', { class: 'gc-btn', text: '⏸ 禁用' });
+            disBtn.addEventListener('click', function (ev) {
+              ev.stopPropagation();
+              call('schedule_disable', { sched_id: s.sched_id }).then(load).catch(schedFail);
+            });
+            row.appendChild(disBtn);
+          }
+          schedList.appendChild(row);
+        });
+        Array.prototype.forEach.call(schedList.querySelectorAll('[data-sched]'), function (row) {
+          row.addEventListener('click', function () { openSchedDetail(row.getAttribute('data-sched')); });
+        });
+      }
+
+      // 动作臂失败面（失败原文 alert 不吞 + 重载——启用被计划闸拒时原因即
+      // 闸臂文案）。
+      function schedFail(err) {
+        alert(err.message);
+        load();
+      }
+
+      // 调度详情（全量记录经 schedule_get——列表投影是行级，目标清单/偏移/
+      // 命令/变量在详情核对；启停/手动发车/移除/编辑——模态单开不叠放）。
+      function openSchedDetail(schedId) {
+        var s = scheds.filter(function (x) { return x.sched_id === schedId; })[0];
+        if (!s) return;
+        call('schedule_get', { sched_id: schedId }).then(function (r) {
+          var full = unwrap(r);
+          openModal('调度 ' + schedId, function (body, close) {
+            var pairs = [
+              ['标题', full.title],
+              ['触发型', (SCHED_KIND_LABEL[full.kind] || full.kind) + (full.enabled ? ' · 启用中' : ' · 草稿（未启用）')],
+              ['挂靠计划', full.plan_id],
+              ['契约', full.pipe_id],
+              ['目标', (full.target_ids || []).join('、')],
+              ['入口', full.entry_id || '—（契约含 exec 步时须有全目标共用入口）'],
+            ];
+            if ((full.entry_ids || []).length) pairs.push(['入口平行表', full.entry_ids.join('、')]);
+            if (full.cmd) pairs.push(['命令', full.cmd]);
+            if (full.timeout_secs) pairs.push(['超时', full.timeout_secs + 's']);
+            var vkeys = Object.keys(full.vars || {});
+            if (vkeys.length) pairs.push(['变量', vkeys.map(function (k) { return k + '=' + full.vars[k]; }).join('；')]);
+            if (full.kind === 'round_anchored') pairs.push(['轮内偏移', (full.round_offset_secs || 0) + 's（落维护窗口推迟到窗口尾）']);
+            if (full.kind === 'interval') pairs.push(['间隔', full.interval_secs + 's']);
+            if (full.kind === 'event_reset') pairs.push(['冷却', full.cooldown_secs + 's']);
+            if (full.last_fired_ms) pairs.push(['上次发车点', fmtTs(full.last_fired_ms)]);
+            if (full.last_round_fired !== null && full.last_round_fired !== undefined) pairs.push(['发车点所属轮次', 'R' + full.last_round_fired]);
+            body.appendChild(kvList(pairs));
+            if (full.last_result) {
+              body.appendChild(h('div', { class: 'gc-evidence' }, [
+                h('div', { class: 'gc-evidence-line' }, [
+                  full.last_result.ok ? badge('✓ 发车成功', 'ok') : badge('✕ 发车失败', 'danger'),
+                  h('span', { class: 'gc-note', text: full.last_result.ok ? ((full.last_result.count || 0) + ' 个运行实例已派发') : (full.last_result.error || '') }),
+                ]),
+              ]));
+            }
+            body.appendChild(h('div', { class: 'gc-toolbar' }, [
+              full.enabled
+                ? h('button', { class: 'gc-btn', text: '⏸ 禁用', onclick: function () { close(); call('schedule_disable', { sched_id: schedId }).then(load).catch(schedFail); } })
+                : h('button', { class: 'gc-btn is-primary', text: '▶ 启用（过计划批准闸）', onclick: function () { close(); call('schedule_enable', { sched_id: schedId }).then(load).catch(schedFail); } }),
+              h('button', { class: 'gc-btn', text: '▶ 立即发车（手动）', onclick: function () { close(); schedRunNow(full); } }),
+              h('button', {
+                class: 'gc-btn', text: '✏ 编辑（JSON）',
+                onclick: function () {
+                  if (full.enabled) { alert('启用中的调度不可改——先禁用（运行态改写会撕裂发车记账）'); return; }
+                  close();
+                  openSchedEditor(full);
+                },
+              }),
+              h('button', {
+                class: 'gc-btn is-danger', text: '🗑 移除草稿',
+                onclick: function () {
+                  if (full.enabled) { alert('启用中的调度不可移除——先禁用'); return; }
+                  if (!confirm('移除调度 ' + schedId + '？')) return;
+                  close();
+                  call('schedule_remove', { sched_id: schedId }).then(load).catch(schedFail);
+                },
+              }),
+            ]));
+            body.appendChild(h('div', { class: 'gc-note', text: '发车点一次性消费、成败同记：被计划闸拒也占本次发车点（原因进上次发车结果 + 事件留痕），不逐秒重试。手动立即发车不走计划闸（操作员意志即授权）且不占发车记账——实例进度见「编排」运行实例。' }));
+          });
+        }).catch(function (err) {
+          alert('调度详情读取失败: ' + err.message);
+          load();
+        });
+      }
+
+      // 手动立即发车（结果面同扇出——run_id 逐条列出）。
+      function schedRunNow(s) {
+        call('schedule_run_now', { sched_id: s.sched_id }).then(function (r) {
+          var v = unwrap(r);
+          openModal('手动发车（' + s.sched_id + '）', function (body) {
+            (v.runs || []).forEach(function (x) {
+              body.appendChild(h('div', { class: 'gc-evidence' }, [
+                h('div', { class: 'gc-evidence-line' }, [
+                  badge('已派发', 'ok'),
+                  h('span', { class: 'gc-note', text: x.run_id + ' → ' + x.target_id + (x.entry_id ? ' · ' + x.entry_id : '') }),
+                ]),
+              ]));
+            });
+            if (v.spawn_failed && v.spawn_failed.length) {
+              body.appendChild(h('div', { class: 'gc-note', text: '⚠ 线程启动失败: ' + v.spawn_failed.join('、') }));
+            }
+            body.appendChild(h('div', { class: 'gc-note', text: '手动发车不占发车记账（轮次标记不动）——自动发车的「同轮不双发」不受手动影响。' }));
+          });
+          load();
+        }).catch(function (err) { alert(err.message); });
+      }
+
+      // 计划详情（凭证态 + 批准/撤销入口——模态单开不叠放，先关再开）。
+      function openPlanDetail(planId) {
+        var p = plans.filter(function (x) { return x.plan_id === planId; })[0];
+        if (!p) return;
+        openModal('计划 ' + p.plan_id, function (body, close) {
+          var sb = PLAN_STATUS_BADGE[p.status] || [p.status, ''];
+          body.appendChild(h('div', { class: 'gc-inline' }, [
+            badge(sb[0], sb[1]),
+            h('span', { class: 'gc-issue-path', text: p.title }),
+          ]));
+          var revokeTrace = '—';
+          if (p.revoked) {
+            revokeTrace = (p.revoked.reason || '') + (p.revoked.superseded_by ? '（接管计划 ' + p.revoked.superseded_by + '）' : '') + ' · ' + fmtTs(p.revoked.at_ms);
+          }
+          body.appendChild(kvList([
+            ['计划号', p.plan_id],
+            ['覆盖调度', (p.cover || []).join('、') || '—'],
+            ['建档', fmtTs(p.created_ms)],
+            ['批准留痕', p.approved ? ((p.approved.operator || '—') + ' · ' + fmtTs(p.approved.at_ms)) : '—'],
+            ['撤销/失效留痕', revokeTrace],
+          ]));
+          if (p.note) body.appendChild(h('div', { class: 'gc-note', text: p.note }));
+          var bar = h('div', { class: 'gc-toolbar' });
+          if (p.status === 'proposed') {
+            bar.appendChild(h('button', {
+              class: 'gc-btn is-primary', text: '✓ 批准（operator 署名）',
+              onclick: function () { close(); openApproveModal(p); },
+            }));
+          }
+          if (p.status === 'proposed' || p.status === 'approved') {
+            bar.appendChild(h('button', {
+              class: 'gc-btn is-danger', text: '✕ 撤销（reason 必填）',
+              onclick: function () { close(); openRevokeModal(p); },
+            }));
+          }
+          body.appendChild(bar);
+          if (p.status === 'invalid') {
+            body.appendChild(h('div', { class: 'gc-note', text: '失效是终态（赛后归档整体失效）——新赛季重新提案并批准；启用中的调度已同步禁用。' }));
+          }
+          if (p.status === 'revoked') {
+            body.appendChild(h('div', { class: 'gc-note', text: '已撤是终态——修订走新计划（新 plan_id）重新批准。挂靠本计划的启用中调度在每个发车点被计划闸拒一次（原因进上次发车结果 + 事件留痕）——请同步禁用或改挂新计划。' }));
+          }
+          if (p.status === 'approved') {
+            body.appendChild(h('div', { class: 'gc-note', text: '已批计划是免审凭证——挂靠它的调度发车不再逐发过审（工具调用路径的宿主审批/审计/estop 照过）；不放心先撤销。' }));
+          }
+        });
+      }
+
+      // 批准（operator 署名必填——免审凭证可追责）。
+      function openApproveModal(p) {
+        openModal('批准计划 ' + p.plan_id, function (body, close) {
+          body.appendChild(h('div', { class: 'gc-note', text: '批准即对 cover 清单内的调度放行免逐发审批（启用时验在场）；覆盖面交集的旧 approved 计划自动撤销（superseded_by 留痕）。' }));
+          var opIn = wideInput('操作员署名（必填留痕）', '');
+          body.appendChild(formRow('operator', opIn));
+          var result = h('div');
+          body.appendChild(result);
+          body.appendChild(h('div', { class: 'gc-toolbar' }, [
+            h('button', {
+              class: 'gc-btn is-primary',
+              text: '✓ 确认批准',
+              onclick: function () {
+                var op = opIn.value.trim();
+                if (!op) { alert('operator 必填——批准留痕署名'); return; }
+                call('plan_approve', { plan_id: p.plan_id, operator: op }).then(function (r) {
+                  var v = unwrap(r);
+                  close();
+                  var sup = v.superseded || [];
+                  if (sup.length) alert('已批准；覆盖面交集的旧批自动撤销：' + sup.join('、'));
+                  load();
+                }).catch(function (err) {
+                  clear(result);
+                  result.appendChild(h('div', { class: 'gc-note is-err', text: '✕ ' + err.message }));
+                });
+              },
+            }),
+          ]));
+        });
+      }
+
+      // 撤销（reason 必填——免审凭证废止可追溯）。
+      function openRevokeModal(p) {
+        openModal('撤销计划 ' + p.plan_id, function (body, close) {
+          body.appendChild(h('div', { class: 'gc-note', text: '撤销是终态——挂靠本计划的启用中调度从下个发车点起被计划闸拒（不自动禁用，原因进上次发车结果）。修订请走新计划。' }));
+          var rsIn = wideInput('撤销理由（必填留痕）', '');
+          body.appendChild(formRow('reason', rsIn));
+          var result = h('div');
+          body.appendChild(result);
+          body.appendChild(h('div', { class: 'gc-toolbar' }, [
+            h('button', {
+              class: 'gc-btn is-danger',
+              text: '✕ 确认撤销',
+              onclick: function () {
+                var reason = rsIn.value.trim();
+                if (!reason) { alert('reason 必填——撤销留痕'); return; }
+                call('plan_revoke', { plan_id: p.plan_id, reason: reason }).then(function () {
+                  close();
+                  load();
+                }).catch(function (err) {
+                  clear(result);
+                  result.appendChild(h('div', { class: 'gc-note is-err', text: '✕ ' + err.message }));
+                });
+              },
+            }),
+          ]));
+        });
+      }
+
+      // 计划 JSON 编辑器（提案——引擎钉死 status/approved，恒 proposed）。
+      function openPlanEditor() {
+        openModal('新计划提案（JSON 编辑器）', function (body) {
+          body.appendChild(h('div', { class: 'gc-note', text: '计划 JSON 全量编辑——保存即校验非法拒存。plan_id 留空自动生成；status/approved 等凭证字段由引擎钉死（提案恒待批）。修订 = 换新 plan_id 重新批准，不可原地改写已批凭证。' }));
+          var area = h('textarea', { class: 'gc-input is-wide gc-area', rows: 10 });
+          area.value = JSON.stringify({ plan_id: '', title: '', note: '', cover: ['sched-id'] }, null, 2);
+          area.spellcheck = false;
+          body.appendChild(area);
+          var result = h('div');
+          body.appendChild(result);
+          body.appendChild(h('div', { class: 'gc-toolbar' }, [
+            h('button', {
+              class: 'gc-btn is-primary',
+              text: '💾 提案保存（校验非法拒存）',
+              onclick: function () {
+                var obj;
+                try { obj = JSON.parse(area.value); } catch (e) { clear(result); result.appendChild(h('div', { class: 'gc-note is-err', text: '✕ JSON 解析失败: ' + e.message })); return; }
+                call('plan_save', { plan: obj }).then(function (rr) {
+                  var v = unwrap(rr);
+                  clear(result);
+                  result.appendChild(h('div', { class: 'gc-note', text: '✓ 已提案 ' + (v.plan ? v.plan.plan_id : '') + '（待批）——在计划清单点行批准' }));
+                  load();
+                }).catch(function (err) {
+                  clear(result);
+                  result.appendChild(h('div', { class: 'gc-note is-err', text: '✕ 校验拒存: ' + err.message }));
+                });
+              },
+            }),
+          ]));
+        });
+      }
+
+      // 调度 JSON 编辑器（新建草稿 / 既有调度编辑——同 sched_id 重存保存即
+      // 校验；启用中的须先禁用；重存保留发车记账）。prefill = schedule_get
+      // 全量记录（编辑回填——只挑业务字段，enabled 与运行态 last_* 由引擎
+      // 管理：enabled 省略恒草稿，last_* 盘上为准）。
+      function openSchedEditor(prefill) {
+        openModal(prefill ? '调度编辑（' + prefill.sched_id + '）' : '调度草稿（JSON 编辑器）', function (body) {
+          body.appendChild(h('div', { class: 'gc-note', text: '调度 JSON 全量编辑——保存即校验非法拒存（kind 词表 / interval 30s-24h / offset 与 cooldown ≤24h / target_ids 1..=16）。enabled 省略恒 false（草稿）——启用走启用臂计划批准闸。编辑既有调度 = 同 sched_id 重存全量 JSON（先禁用；发车记账保留）。' }));
+          var area = h('textarea', { class: 'gc-input is-wide gc-area', rows: 16 });
+          area.value = JSON.stringify(prefill ? {
+            sched_id: prefill.sched_id,
+            title: prefill.title,
+            kind: prefill.kind,
+            plan_id: prefill.plan_id,
+            pipe_id: prefill.pipe_id,
+            target_ids: prefill.target_ids || [],
+            entry_ids: prefill.entry_ids || [],
+            entry_id: prefill.entry_id || undefined,
+            cmd: prefill.cmd || undefined,
+            timeout_secs: prefill.timeout_secs || undefined,
+            vars: prefill.vars || {},
+            round_offset_secs: prefill.kind === 'round_anchored' ? (prefill.round_offset_secs || 0) : undefined,
+            interval_secs: prefill.kind === 'interval' ? (prefill.interval_secs || 600) : undefined,
+            cooldown_secs: prefill.kind === 'event_reset' ? (prefill.cooldown_secs || 0) : undefined,
+          } : {
+            sched_id: 's-' + Date.now().toString(36),
+            title: '',
+            kind: 'round_anchored',
+            plan_id: '',
+            pipe_id: '',
+            target_ids: [],
+            round_offset_secs: 300,
+          }, null, 2);
+          area.spellcheck = false;
+          body.appendChild(area);
+          var result = h('div');
+          body.appendChild(result);
+          body.appendChild(h('div', { class: 'gc-toolbar' }, [
+            h('button', {
+              class: 'gc-btn is-primary',
+              text: '💾 保存草稿（校验非法拒存）',
+              onclick: function () {
+                var obj;
+                try { obj = JSON.parse(area.value); } catch (e) { clear(result); result.appendChild(h('div', { class: 'gc-note is-err', text: '✕ JSON 解析失败: ' + e.message })); return; }
+                call('schedule_save', { schedule: obj }).then(function (rr) {
+                  var v = unwrap(rr);
+                  clear(result);
+                  result.appendChild(h('div', { class: 'gc-note', text: '✓ 已保存草稿 ' + (v.schedule ? v.schedule.sched_id : '') + '——在调度清单启用（过计划批准闸）' }));
+                  load();
+                }).catch(function (err) {
+                  clear(result);
+                  result.appendChild(h('div', { class: 'gc-note is-err', text: '✕ 校验拒存: ' + err.message }));
+                });
+              },
+            }),
+          ]));
+        });
+      }
+
+      function load() {
+        paintPlanBar();
+        paintSchedBar();
+        return call('plan_list').then(function (r) {
+          plans = unwrap(r).items || [];
+          paintPlans();
+        }).catch(function (err) {
+          clear(planList);
+          planList.appendChild(emptyBanner('计划清单加载失败', err.message));
+        }).then(loadScheds);
+      }
+
+      function loadScheds() {
+        return call('schedule_list').then(function (r) {
+          var v = unwrap(r);
+          var sch = v.scheduler || {};
+          scheds = v.items || [];
+          schedState = { pause: sch.pause || '', tick_ms: sch.tick_ms, enabled: v.enabled, count: v.count };
+          paintScheds();
+        }).catch(function (err) {
+          clear(schedList);
+          schedList.appendChild(emptyBanner('调度清单加载失败', err.message));
+        });
+      }
+
+      load();
+    }
+
+    // ================= 载荷库子页（批次三 D——内容寻址库 + knocker 分发 + 本地脚本缝） =================
+    function paintPayloads(host) {
+      var stateBar = h('div', { class: 'gc-toolbar' });
+      host.appendChild(stateBar);
+
+      var plList = h('div', { class: 'gc-issue-list' });
+      var plBar = h('div', { class: 'gc-toolbar' });
+      var plCard = card('载荷清单', '载荷即数据文件（data/payloads/：manifest.json + 内容寻址 blobs）——入库即算 sha256，同 id 幂等覆盖，同内容多 id 共享 blob（引用计数回收）。script_run 与契约 script 步把成员临时落盘跑解释器：{payload_path} 注入实际路径，args 空白切分（无引号语义）。');
+      plCard.appendChild(plBar);
+      plCard.appendChild(plList);
+      host.appendChild(plCard);
+
+      var payloads = [], svc = null;
+
+      function paintState() {
+        clear(stateBar);
+        var bits = [];
+        if (svc) {
+          var stx = svc.serving ? ['▶ 分发在监听 · 口 ' + svc.port, 'ok']
+            : (svc.enabled ? ['⏸ 已登记待接管', 'warn'] : ['■ 分发未启用', 'plan']);
+          bits.push(badge(stx[0], stx[1]));
+          if (svc.enabled) {
+            bits.push(h('span', { class: 'gc-note', text: '在册 ' + svc.blobs + ' · 敲门窗口 ' + svc.knock_window_secs + 's' }));
+            if (svc.windows && svc.windows.length) {
+              bits.push(h('span', { class: 'gc-note', text: '开窗 ' + svc.windows.map(function (w) { return w.ip + '（' + w.expires_in_secs + 's）'; }).join('、') }));
+            }
+            if (svc.bind_err) bits.push(h('span', { class: 'gc-note is-err', text: '⚠ ' + svc.bind_err }));
+          }
+        }
+        bits.push(h('span', { class: 'gc-note', text: '拉取 = 先敲门（/k/<knock_token> 开窗）再带 token 拉（/p/<sha256>?t=<token>）；窗口过期需重敲门；急停即时解绑（状态保留，release 恢复）；重启自动接管上次启停态。' }));
+        stateBar.appendChild(h('div', { class: 'gc-inline' }, bits));
+      }
+
+      function paintPlBar() {
+        clear(plBar);
+        plBar.appendChild(h('button', { class: 'gc-btn', text: '↻ 刷新', onclick: load }));
+        plBar.appendChild(h('button', {
+          class: 'gc-btn',
+          text: svc && svc.enabled ? '⏸ 停止分发' : '▶ 启用分发',
+          onclick: function () {
+            var req = { enabled: !(svc && svc.enabled) };
+            if (!(svc && svc.enabled)) req.port = (svc && svc.configured_port) || 0;
+            call('payload_serve', req).then(load).catch(plFail);
+          },
+        }));
+        plBar.appendChild(h('button', { class: 'gc-btn', text: '＋ 新载荷（JSON 编辑器）', onclick: function () { openPayloadEditor(); } }));
+      }
+
+      function paintList() {
+        clear(plList);
+        paintState();
+        if (!payloads.length) {
+          plList.appendChild(h('div', { class: 'gc-none-row', text: '无载荷——JSON 编辑器入库（base64 内容 ≤1MB，入库即内容寻址）。' }));
+          return;
+        }
+        payloads.forEach(function (p) {
+          plList.appendChild(h('div', { class: 'gc-issue-row', 'data-pid': p.payload_id }, [
+            badge('载荷', 'plan'),
+            h('span', { class: 'gc-issue-path', text: p.payload_id }),
+            h('span', { class: 'gc-issue-rule', text: (p.sha256 || '').slice(0, 16) + ' · ' + (p.size || 0) + ' B' }),
+            h('span', { class: 'gc-note', text: p.note || '' }),
+            h('span', { class: 'gc-note', text: fmtTs(p.added_ms) }),
+          ]));
+        });
+        Array.prototype.forEach.call(plList.querySelectorAll('[data-pid]'), function (row) {
+          row.addEventListener('click', function () { openPayloadDetail(row.getAttribute('data-pid')); });
+        });
+      }
+
+      function plFail(err) {
+        alert(err.message);
+        load();
+      }
+
+      // 载荷详情：元数据 + 本地脚本跑通 + 移除（引用计数语义在按钮注记）。
+      function openPayloadDetail(pid) {
+        var p = payloads.filter(function (x) { return x.payload_id === pid; })[0];
+        if (!p) return;
+        openModal('载荷 ' + pid, function (body, close) {
+          body.appendChild(kvList([
+            ['载荷号', p.payload_id],
+            ['sha256', p.sha256],
+            ['体积', (p.size || 0) + ' B'],
+            ['入库', fmtTs(p.added_ms)],
+          ]));
+          if (p.note) body.appendChild(h('div', { class: 'gc-note', text: p.note }));
+          body.appendChild(h('div', {
+            class: 'gc-note',
+            text: svc && svc.serving
+              ? '拉取链 /p/' + p.sha256 + '?t=<token>（先敲门 /k/<knock_token> 开窗）'
+              : '分发未启用——先在工具栏启用分发再拉取。',
+          }));
+          body.appendChild(h('div', { class: 'gc-toolbar' }, [
+            h('button', { class: 'gc-btn is-primary', text: '▶ 本地脚本跑通', onclick: function () { close(); openScriptRun(p); } }),
+            h('button', {
+              class: 'gc-btn is-danger', text: '🗑 移除',
+              onclick: function () {
+                if (!confirm('移除载荷 ' + pid + '？（同内容多 id 共享 blob 时只摘条不删盘）')) return;
+                close();
+                call('payload_remove', { payload_id: pid }).then(load).catch(plFail);
+              },
+            }),
+          ]));
+        });
+      }
+
+      // script_run 表单模态（解释器/参数/后缀/超时——退出码与输出就地回显）。
+      function openScriptRun(p) {
+        openModal('本地脚本跑通（' + p.payload_id + '）', function (body) {
+          body.appendChild(h('div', { class: 'gc-note', text: '成员临时落盘 → 解释器执行（{payload_path} 注入实际路径；args 空白切分；契约 script 步共用本执行臂）。风险档 CRITICAL——宿主安全闸/审批照过。' }));
+          var interpIn = wideInput('解释器（cmd / python / sh …）', 'cmd');
+          body.appendChild(formRow('interp', interpIn));
+          var argsIn = wideInput('参数（可用 {payload_path} 占位符）', '/c {payload_path}');
+          body.appendChild(formRow('args', argsIn));
+          var extIn = wideInput('临时文件后缀（bat / ps1 / py …缺省 bin）', 'bat');
+          body.appendChild(formRow('ext', extIn));
+          var toIn = wideInput('超时秒（缺省 30）', '');
+          body.appendChild(formRow('timeout_secs', toIn));
+          var result = h('div');
+          body.appendChild(result);
+          body.appendChild(h('div', { class: 'gc-toolbar' }, [
+            h('button', {
+              class: 'gc-btn is-primary', text: '▶ 执行',
+              onclick: function () {
+                var req = { payload_id: p.payload_id, interp: interpIn.value };
+                if (argsIn.value.trim()) req.args = argsIn.value;
+                if (extIn.value.trim()) req.ext = extIn.value.trim();
+                var to = parseInt(toIn.value, 10);
+                if (to > 0) req.timeout_secs = to;
+                call('script_run', req).then(function (rr) {
+                  var v = unwrap(rr);
+                  clear(result);
+                  result.appendChild(h('div', { class: 'gc-evidence' }, [
+                    h('div', { class: 'gc-evidence-line' }, [
+                      v.code === 0 ? badge('✓ 退出码 0', 'ok') : badge('✕ 退出码 ' + v.code, 'danger'),
+                      h('span', { class: 'gc-note', text: v.latency_ms + 'ms' + (v.output_truncated ? ' · 输出已截断' : '') }),
+                    ]),
+                  ]));
+                  if (v.output) result.appendChild(h('div', { class: 'gc-evidence', text: v.output }));
+                }).catch(function (err) {
+                  clear(result);
+                  result.appendChild(h('div', { class: 'gc-note is-err', text: '✕ ' + err.message }));
+                });
+              },
+            }),
+          ]));
+        });
+      }
+
+      // 载荷 JSON 编辑器（入库——payload_id + content_b64 + note；同 id 幂等覆盖）。
+      function openPayloadEditor() {
+        openModal('新载荷（JSON 编辑器）', function (body) {
+          body.appendChild(h('div', { class: 'gc-note', text: '载荷入库 JSON——payload_id + content_b64（内容 base64，≤1MB）+ note 可选。同 id 重存 = 幂等覆盖；入库即 sha256 内容寻址。' }));
+          var area = h('textarea', { class: 'gc-input is-wide gc-area', rows: 10 });
+          area.value = JSON.stringify({ payload_id: 'poc-' + Date.now().toString(36), content_b64: '', note: '' }, null, 2);
+          area.spellcheck = false;
+          body.appendChild(area);
+          var result = h('div');
+          body.appendChild(result);
+          body.appendChild(h('div', { class: 'gc-toolbar' }, [
+            h('button', {
+              class: 'gc-btn is-primary', text: '💾 入库',
+              onclick: function () {
+                var obj;
+                try { obj = JSON.parse(area.value); } catch (e) { clear(result); result.appendChild(h('div', { class: 'gc-note is-err', text: '✕ JSON 解析失败: ' + e.message })); return; }
+                call('payload_add', obj).then(function (rr) {
+                  var v = unwrap(rr);
+                  clear(result);
+                  result.appendChild(h('div', { class: 'gc-note', text: '✓ 已入库 ' + v.payload_id + ' · sha ' + (v.sha256 || '').slice(0, 16) + (v.replaced ? '（覆盖）' : '') }));
+                  load();
+                }).catch(function (err) {
+                  clear(result);
+                  result.appendChild(h('div', { class: 'gc-note is-err', text: '✕ 拒收: ' + err.message }));
+                });
+              },
+            }),
+          ]));
+        });
+      }
+
+      function load() {
+        paintPlBar();
+        return call('payload_list').then(function (r) {
+          payloads = unwrap(r).items || [];
+          paintList();
+        }).catch(function (err) {
+          clear(plList);
+          plList.appendChild(emptyBanner('载荷清单加载失败', err.message));
+        }).then(loadState);
+      }
+
+      function loadState() {
+        return call('payload_status').then(function (r) {
+          svc = unwrap(r);
+          paintState();
+        }).catch(function () { svc = null; paintState(); });
+      }
+
+      load();
+    }
+
+    // ================= 情报子页（批次三 D——指纹匹配知识库） =================
+    function paintIntel(host) {
+      var matchBar = h('div', { class: 'gc-toolbar' });
+      var matchList = h('div', { class: 'gc-issue-list' });
+      var matchCard = card('指纹匹配', '把侦察/探测产出的指纹集（web 指纹、组件指纹、CVE 号…）拿来匹配打法条目——指纹双向子串（输入含指纹或指纹含输入都算命中），候选按命中数降序，同分保持入库序。');
+      matchCard.appendChild(matchBar);
+      matchCard.appendChild(matchList);
+      host.appendChild(matchCard);
+
+      var itList = h('div', { class: 'gc-issue-list' });
+      var itBar = h('div', { class: 'gc-toolbar' });
+      var srList = h('div', { class: 'gc-issue-list' });
+      var itCard = card('情报清单', '情报即数据文件（config/intel.json，手编热重载；坏条目不炸库——装载诚实拒并指明条目需人工修复）——title/cve/fingerprints/poc_ref/note；fingerprints 1..=16 条是匹配键，缺键条目不可命中。');
+      itCard.appendChild(itBar);
+      itCard.appendChild(srList);
+      itCard.appendChild(itList);
+      host.appendChild(itCard);
+
+      var items = [];
+
+      function paintItBar() {
+        clear(itBar);
+        var sq = wideInput('关键词检索（大小写不敏感子串扫 title/cve/note/poc_ref/指纹）', '');
+        sq.style.flex = '1';
+        itBar.appendChild(sq);
+        itBar.appendChild(h('button', {
+          class: 'gc-btn', text: '🔍 检索',
+          onclick: function () {
+            var q = sq.value.trim();
+            if (!q) { alert('先填检索关键词'); return; }
+            call('intel_search', { query: q }).then(function (r) {
+              var v = unwrap(r);
+              clear(srList);
+              if (!v.count) {
+                srList.appendChild(h('div', { class: 'gc-none-row', text: '无命中——换个关键词试试（子串扫 title/cve/note/poc_ref/指纹）。' }));
+                return;
+              }
+              srList.appendChild(h('div', { class: 'gc-note', text: '命中 ' + v.count + ' 条：' }));
+              (v.items || []).forEach(function (e) {
+                srList.appendChild(h('div', { class: 'gc-issue-row', 'data-sid': e.intel_id }, [
+                  badge('命中', 'ok'),
+                  h('span', { class: 'gc-issue-path', text: e.title }),
+                  h('span', { class: 'gc-issue-rule', text: e.intel_id }),
+                ]));
+              });
+              Array.prototype.forEach.call(srList.querySelectorAll('[data-sid]'), function (row) {
+                row.addEventListener('click', function () { openIntelDetail(row.getAttribute('data-sid')); });
+              });
+            }).catch(function (err) { alert(err.message); });
+          },
+        }));
+        itBar.appendChild(h('button', { class: 'gc-btn', text: '↻ 刷新', onclick: function () { clear(srList); load(); } }));
+        itBar.appendChild(h('button', { class: 'gc-btn', text: '＋ 新情报（JSON 编辑器）', onclick: function () { openIntelEditor(); } }));
+      }
+
+      function paintMatchBar() {
+        clear(matchBar);
+        var in1 = wideInput('指纹集（逗号/空格分隔，如 thinkphp,cve-2022-46169）', '');
+        in1.style.flex = '1';
+        matchBar.appendChild(in1);
+        matchBar.appendChild(h('button', {
+          class: 'gc-btn is-primary', text: '🎯 匹配',
+          onclick: function () {
+            var fps = in1.value.split(/[\s,;，；]+/).filter(Boolean);
+            if (!fps.length) { alert('先填至少一枚指纹'); return; }
+            call('intel_match', { fingerprints: fps }).then(function (r) {
+              paintMatchResult(unwrap(r));
+            }).catch(function (err) { alert(err.message); });
+          },
+        }));
+      }
+
+      function paintMatchResult(v) {
+        clear(matchList);
+        if (!v.count) {
+          matchList.appendChild(h('div', { class: 'gc-none-row', text: '无命中候选——指纹没进库或没对上。' }));
+          return;
+        }
+        (v.items || []).forEach(function (m) {
+          matchList.appendChild(h('div', { class: 'gc-issue-row' }, [
+            badge('命中 ' + m.hits, 'ok'),
+            h('span', { class: 'gc-issue-path', text: m.entry.title }),
+            h('span', { class: 'gc-issue-rule', text: (m.matched || []).join('、') }),
+            h('span', { class: 'gc-note', text: m.entry.intel_id }),
+          ]));
+        });
+      }
+
+      function paintList() {
+        clear(itList);
+        if (!items.length) {
+          itList.appendChild(h('div', { class: 'gc-none-row', text: '情报库空——JSON 编辑器入库（title + fingerprints 必填；fingerprints 是匹配键）。' }));
+          return;
+        }
+        items.forEach(function (e) {
+          itList.appendChild(h('div', { class: 'gc-issue-row', 'data-iid': e.intel_id }, [
+            badge('情报', 'plan'),
+            h('span', { class: 'gc-issue-path', text: e.title }),
+            h('span', { class: 'gc-issue-rule', text: e.intel_id + (e.cve ? ' · ' + e.cve : '') }),
+            h('span', { class: 'gc-note', text: (e.fingerprints || []).length + ' 指纹' }),
+          ]));
+        });
+        Array.prototype.forEach.call(itList.querySelectorAll('[data-iid]'), function (row) {
+          row.addEventListener('click', function () { openIntelDetail(row.getAttribute('data-iid')); });
+        });
+      }
+
+      // 情报详情：全字段 + 指纹清单 + 移除。
+      function openIntelDetail(iid) {
+        var e = items.filter(function (x) { return x.intel_id === iid; })[0];
+        if (!e) return;
+        openModal('情报 ' + iid, function (body, close) {
+          body.appendChild(kvList([
+            ['情报号', e.intel_id],
+            ['标题', e.title],
+            ['CVE', e.cve || '—'],
+            ['POC', e.poc_ref || '—'],
+            ['入库', fmtTs(e.added_ms)],
+          ]));
+          if ((e.fingerprints || []).length) {
+            body.appendChild(h('div', { class: 'gc-evidence', text: e.fingerprints.join('、') }));
+          }
+          if (e.note) body.appendChild(h('div', { class: 'gc-note', text: e.note }));
+          body.appendChild(h('div', { class: 'gc-toolbar' }, [
+            h('button', {
+              class: 'gc-btn is-danger', text: '🗑 移除',
+              onclick: function () {
+                if (!confirm('移除情报 ' + iid + '？')) return;
+                close();
+                call('intel_remove', { intel_id: iid }).then(load).catch(function (err) { alert(err.message); load(); });
+              },
+            }),
+          ]));
+        });
+      }
+
+      // 情报 JSON 编辑器（同 id 幂等覆盖——修订即重存；保存即校验）。
+      function openIntelEditor() {
+        openModal('新情报（JSON 编辑器）', function (body) {
+          body.appendChild(h('div', { class: 'gc-note', text: '情报条目 JSON——intel_id/title/fingerprints 必填（fingerprints 1..=16 条是匹配键），cve/poc_ref/note 可选。同 id 重存 = 幂等覆盖（首登时间保留）；保存即校验非法拒存。' }));
+          var area = h('textarea', { class: 'gc-input is-wide gc-area', rows: 12 });
+          area.value = JSON.stringify({
+            intel_id: 'i-' + Date.now().toString(36),
+            title: '', cve: '', fingerprints: [], poc_ref: '', note: '',
+          }, null, 2);
+          area.spellcheck = false;
+          body.appendChild(area);
+          var result = h('div');
+          body.appendChild(result);
+          body.appendChild(h('div', { class: 'gc-toolbar' }, [
+            h('button', {
+              class: 'gc-btn is-primary', text: '💾 入库',
+              onclick: function () {
+                var obj;
+                try { obj = JSON.parse(area.value); } catch (e2) { clear(result); result.appendChild(h('div', { class: 'gc-note is-err', text: '✕ JSON 解析失败: ' + e2.message })); return; }
+                call('intel_add', { entry: obj }).then(function (rr) {
+                  var v = unwrap(rr);
+                  clear(result);
+                  result.appendChild(h('div', { class: 'gc-note', text: '✓ 已入库 ' + v.entry.intel_id + (v.replaced ? '（覆盖）' : '') }));
+                  load();
+                }).catch(function (err) {
+                  clear(result);
+                  result.appendChild(h('div', { class: 'gc-note is-err', text: '✕ 拒收: ' + err.message }));
+                });
+              },
+            }),
+          ]));
+        });
+      }
+
+      function load() {
+        paintItBar();
+        paintMatchBar();
+        return call('intel_list').then(function (r) {
+          items = unwrap(r).items || [];
+          paintList();
+        }).catch(function (err) {
+          clear(itList);
+          itList.appendChild(emptyBanner('情报清单加载失败', err.message));
+        });
+      }
+
+      load();
     }
 
     // ================= 资产子页 =================
@@ -1664,6 +3203,9 @@
           }
           if (en.body_template) pairs.push(['请求体模板', h('code', { class: 'gc-evidence-snippet', text: en.body_template })]);
           if (en.trigger_template) pairs.push(['触发模板', h('code', { class: 'gc-evidence-snippet', text: en.trigger_template })]);
+          if (en.exec) {
+            pairs.push(['执行通道', en.exec.place + ' 落位 · 参数 ' + en.exec.param + ' · ' + en.exec.encode + (en.exec.out_prefix ? ' · marker 切取' : ' · 全 body')]);
+          }
           (en.notes || []).forEach(function (n, i) {
             pairs.push(['注记 ' + (i + 1), n]);
           });
@@ -1688,6 +3230,12 @@
             class: 'gc-btn', text: '➤ 请求编辑器',
             onclick: function () { openEntryEditor(en); },
           }));
+          if (en.exec) {
+            acts.appendChild(h('button', {
+              class: 'gc-btn', text: '⌨ 终端',
+              onclick: function () { openTerminal(en); },
+            }));
+          }
           acts.appendChild(h('button', {
             class: 'gc-btn', text: '✏ 注记/认领',
             onclick: function () { openEntryNote(en); },
@@ -1721,7 +3269,7 @@
         return wrap;
       }
 
-      // 新建入口（表单模态）。
+      // 新建入口（表单模态；执行通道声明可选）。
       function openEntryAdd() {
         openModal('新建入口（origin=manual）', function (body, close) {
           var tSel = targetSelect(selTarget);
@@ -1732,6 +3280,7 @@
           var headers = wideArea('Key: Value（每行一个，可空）', '', 3);
           var bodyT = wideArea('请求体模板（可空）', '', 3);
           var trig = wideArea('触发模板（可空）', '', 2);
+          var execF = execDeclFields(false, null);
           body.appendChild(formRow('目标', tSel));
           body.appendChild(formRow('形态', kindSel));
           body.appendChild(formRow('标题', title));
@@ -1740,6 +3289,8 @@
           body.appendChild(formRow('请求头', headers));
           body.appendChild(formRow('体模板', bodyT));
           body.appendChild(formRow('触发模板', trig));
+          body.appendChild(formRow('执行通道', execF.chk, '声明后可发命令（act_run exec 步 / 终端）'));
+          body.appendChild(execF.box);
           body.appendChild(h('button', {
             class: 'gc-btn is-primary', text: '建立',
             onclick: function () {
@@ -1750,6 +3301,8 @@
                 headers: parseHeaderLines(headers.value),
                 body: bodyT.value, trigger_template: trig.value,
               };
+              var decl = execF.read();
+              if (decl) args.exec = decl;
               if (!args.title || !args.url) { alert('标题与 URL 必填'); return; }
               call('entry_add', args).then(function () { close(); loadEntries(); })
                 .catch(function (err) { alert(err.message); });
@@ -1758,7 +3311,8 @@
         });
       }
 
-      // 编辑入口（绑定场变更提示——探活结论作废）。
+      // 编辑入口（绑定场变更提示——探活结论作废；执行通道三态：勾选=声明
+      // / 不勾选=null 清除）。
       function openEntryEdit(entryId) {
         call('entry_get', { entry_id: entryId }).then(function (r) {
           var en = unwrap(r);
@@ -1769,6 +3323,7 @@
             var headers = wideArea('', headerLines(en.headers), 3);
             var bodyT = wideArea('', en.body_template, 3);
             var trig = wideArea('', en.trigger_template, 2);
+            var execF = execDeclFields(!!en.exec, en.exec);
             body.appendChild(h('div', { class: 'gc-none-row', text: '绑定场（URL/方法/体模板）任一变更 → 探活指纹重算，探活态重置未探——旧探活结论对新材料不再作数。' }));
             body.appendChild(formRow('标题', title));
             body.appendChild(formRow('URL', url));
@@ -1776,6 +3331,8 @@
             body.appendChild(formRow('请求头', headers));
             body.appendChild(formRow('体模板', bodyT));
             body.appendChild(formRow('触发模板', trig));
+            body.appendChild(formRow('执行通道', execF.chk, '取消勾选=清除声明（保存生效）'));
+            body.appendChild(execF.box);
             body.appendChild(h('button', {
               class: 'gc-btn is-primary', text: '保存',
               onclick: function () {
@@ -1787,6 +3344,7 @@
                   headers: parseHeaderLines(headers.value),
                   body: bodyT.value,
                   trigger_template: trig.value,
+                  exec: execF.read(),
                 }).then(function () { close(); openEntryDetail(entryId); loadEntries(); })
                   .catch(function (err) { alert(err.message); });
               },
@@ -1857,6 +3415,48 @@
         });
       }
 
+      // 目标交互终端（entry_exec 逐发循环——底层即单发执行臂；会话连续性
+      // 由本端持态回传 cookie，引擎无会话状态；急停期发送被诚实拒绝）。
+      function openTerminal(en) {
+        openModal('终端（' + en.title + ' · ' + en.entry_id + '）', function (body) {
+          var scroll = h('div', { class: 'gc-term-scroll' });
+          var cookie = wideInput('k=v; k2=v2（可空）', '');
+          var cmdIn = h('input', { class: 'gc-input is-wide', placeholder: '命令（Enter 发送）' });
+          function appendLine(text, cls) {
+            scroll.appendChild(h('div', { class: 'gc-term-line' + (cls ? ' ' + cls : ''), text: String(text) }));
+            scroll.scrollTop = scroll.scrollHeight;
+          }
+          function send() {
+            var c = cmdIn.value.trim();
+            if (!c) return;
+            cmdIn.value = '';
+            appendLine('$ ' + c, 'is-cmd');
+            var args = { entry_id: en.entry_id, cmd: c };
+            var ck = parseCookieText(cookie.value);
+            if (ck) args.cookies = ck;
+            call('entry_exec', args).then(function (r) {
+              var v = unwrap(r);
+              appendLine('HTTP ' + v.code + ' · ' + v.latency_ms + 'ms', 'is-meta');
+              appendLine(v.output || '(空输出)' + (v.output_truncated ? '…（截断）' : ''), '');
+              if (v.note) appendLine('注记: ' + v.note, 'is-meta');
+            }).catch(function (err) {
+              appendLine('失败: ' + err.message, 'is-err');
+            });
+          }
+          cmdIn.addEventListener('keydown', function (ev) {
+            if (ev.key === 'Enter') { ev.preventDefault(); send(); }
+          });
+          body.appendChild(scroll);
+          body.appendChild(formRow('Cookie', cookie, '会话连续性——本端持态回传（引擎无会话状态）'));
+          var bar = h('div', { class: 'gc-toolbar' });
+          bar.appendChild(cmdIn);
+          bar.appendChild(h('button', { class: 'gc-btn is-primary', text: '发送', onclick: send }));
+          body.appendChild(bar);
+          appendLine('终端已接入 ' + en.entry_id + '（执行通道 ' + (en.exec && en.exec.place || '?') + ' 落位 · ' + (en.exec && en.exec.encode || '?') + ' 编码）——急停期发送会被拒绝。', 'is-meta');
+          cmdIn.focus();
+        });
+      }
+
       function loadEntries() {
         var args = {};
         if (selTarget) args.target_id = selTarget;
@@ -1895,12 +3495,75 @@
             badge(c.kind, 'plan'),
             h('span', { class: 'gc-issue-path', text: c.name }),
             h('span', { class: 'gc-issue-rule', text: (c.note || '') + (c.confirmed_entry_id ? ' → ' + c.confirmed_entry_id : '') }),
+            h('button', {
+              class: 'gc-btn', text: '⚔ 利用候选',
+              onclick: function (ev) { ev.stopPropagation(); openCaptureLeverage(c); },
+            }),
             c.status === 'stored' ? h('button', {
               class: 'gc-btn', text: '转入口',
               onclick: function (ev) { ev.stopPropagation(); openCaptureConfirm(c); },
             }) : null,
           ].filter(Boolean));
           capList.appendChild(row);
+        });
+      }
+
+      // 缴获利用候选（capture_leverage——LLM 臂 lane=small / 机械兜底；
+      // 候选只给引用，一键落入口 = 对已确认入口 entry_update 触发模板）。
+      function openCaptureLeverage(c) {
+        openModal('利用候选（' + c.name + '）', function (body) {
+          var url = wideInput('站点基址（可空——注入候选提示词帮助生成可直达的请求）', '');
+          var result = h('div');
+          body.appendChild(formRow('基址', url));
+          body.appendChild(h('button', {
+            class: 'gc-btn is-primary', text: '⚔ 生成候选',
+            onclick: function () {
+              clear(result);
+              result.appendChild(h('div', { class: 'gc-none-row', text: '生成中（LLM 臂，未接线自动机械兜底）…' }));
+              call('capture_leverage', { capture_id: c.capture_id, url: url.value.trim() || undefined }).then(function (r) {
+                var v = unwrap(r);
+                var cand = v.candidate || {};
+                clear(result);
+                result.appendChild(h('div', { class: 'gc-evidence' }, [
+                  h('div', { class: 'gc-evidence-line' }, [
+                    badge(v.source === 'llm' ? 'LLM 臂' : '机械兜底', v.source === 'llm' ? 'ok' : 'warn'),
+                    h('span', { class: 'gc-note', text: (cand.method || '?') + ' ' + (cand.title || '') }),
+                  ]),
+                  cand.url ? h('div', { class: 'gc-evidence-line' }, [h('code', { class: 'gc-evidence-snippet', text: 'URL: ' + cand.url })]) : null,
+                  cand.body_template ? h('div', { class: 'gc-evidence-line' }, [h('code', { class: 'gc-evidence-snippet', text: '体: ' + cand.body_template })]) : null,
+                  cand.trigger_template ? h('div', { class: 'gc-evidence-line' }, [h('code', { class: 'gc-evidence-snippet', text: '触发: ' + cand.trigger_template })]) : null,
+                  cand.reason ? h('div', { class: 'gc-evidence-line' }, [h('span', { class: 'gc-note', text: cand.reason })]) : null,
+                ].filter(Boolean)));
+                (v.notes || []).forEach(function (n) {
+                  result.appendChild(h('div', { class: 'gc-note', text: n }));
+                });
+                // 一键落入口：已确认（有入口）→ entry_update 触发模板；未确认
+                // = 诚实注记（先转入口再落，候选可复制）。
+                if (c.confirmed_entry_id && cand.trigger_template) {
+                  result.appendChild(h('button', {
+                    class: 'gc-btn is-primary', text: '⇩ 落入口（' + c.confirmed_entry_id + '）',
+                    onclick: function () {
+                      call('entry_update', {
+                        entry_id: c.confirmed_entry_id,
+                        trigger_template: cand.trigger_template,
+                      }).then(function () {
+                        clear(result);
+                        result.appendChild(h('div', { class: 'gc-note', text: '✓ 触发模板已写入入口 ' + c.confirmed_entry_id + '（绑定场变更 → 探活态重置，记得重探）。' }));
+                      }).catch(function (err) { alert(err.message); });
+                    },
+                  }));
+                } else {
+                  result.appendChild(h('div', { class: 'gc-note', text: c.confirmed_entry_id
+                    ? '候选缺触发模板——落入口不可用，可手动复制各字段。'
+                    : '缴获未确认转入口——先「转入口」再一键落地（候选字段可手动复制）。' }));
+                }
+              }).catch(function (err) {
+                clear(result);
+                result.appendChild(emptyBanner('候选生成失败', err.message));
+              });
+            },
+          }));
+          body.appendChild(result);
         });
       }
 

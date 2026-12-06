@@ -473,3 +473,24 @@ code, .gc-mono { font-family: var(--gc-mono); }
 .gc-input.is-wide { width: 100%; box-sizing: border-box; flex: 1; min-width: 0; }
 .gc-area { resize: vertical; line-height: 1.5; }
 .gc-inline { display: inline-flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+/* 注记行的错误态（编辑器校验拒存 / 调度上次发车失败等——原文如实着色）。 */
+.gc-note.is-err { color: var(--gc-danger); }
+
+/* 目标交互终端（entry_exec 逐发循环的回显面）。 */
+.gc-term-scroll {
+  height: 300px;
+  overflow: auto;
+  background: var(--gc-bg);
+  border: 1px solid var(--gc-border);
+  border-radius: var(--gc-radius);
+  padding: 10px;
+  font-family: var(--gc-mono);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.gc-term-line { white-space: pre-wrap; word-break: break-all; color: var(--gc-text); }
+.gc-term-line.is-cmd { color: var(--gc-accent); font-weight: 600; }
+.gc-term-line.is-meta { color: var(--gc-text-dim); }
+.gc-term-line.is-err { color: var(--gc-danger); }

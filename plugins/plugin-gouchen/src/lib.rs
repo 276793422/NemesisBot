@@ -176,14 +176,14 @@ unsafe fn read_c(ptr: *const c_char) -> Option<String> {
 const TOOLS_LIST_JSON: &str = r#"[
   {
     "name": "action",
-    "description": "勾陈统一行动入口（单一工具，按 action 子动作分发：status=运行态查询；scan_start=发起本机扫描返回 scan_id；scan_status=查扫描进度统计；scan_cancel=取消运行中扫描；issue_list=议题清单（可按状态/层别/目标过滤分页）；issue_get=议题详情与研判九字段结论；issue_feedback=操作员反馈三值（false_positive 误报标记 / whitelist 豁免加白 / miss_judged 漏报改判，支持 issue_ids 批量）；issue_rejudge=失效该议题内容缓存并重研判；target_list=目标花名册与当前目标；target_add=接入远端目标（名称+host）；target_disable=禁用目标（停调度）；target_enable=启用目标（禁用的逆转移，幂等）；target_remove=移除目标（软删留档，终态）；target_select=选定当前目标；dataset_status=数据集状态与赛后边界；dataset_init=开赛初始化（归档旧树重建新数据集）；dataset_archive=赛后归档（调度闸关闭读面照常）；dataset_clear=归档区清场；recon_run=本机结构侦察（walk 扫描根产快照：指纹识别/敏感检查单/文件清单基料）；recon_list=侦察快照清单；recon_get=侦察快照详情；recon_diff=快照结构 diff（对照基线看新增/移除/变更）；recon_tables=侦察数据面直读（指纹表/检查单/端口族表/双平台命令表）；probe_run=远端目标服务面探测（TCP 三态+banner+基线 diff 命中报重置疑似）；probe_get=探测报告读取（最新+史册摘要）；entry_add=接入入口/后门句柄（kind+title+url+method+headers+body+trigger；探活绑定指纹落定）；entry_list=入口清单（按目标/形态过滤；列表面不出 headers 与注记史）；entry_get=入口详情（全量字段）；entry_update=编辑入口（探活绑定场变更→探活态重置 unknown）；entry_probe=入口探活（真实 HTTP 请求，任何响应=alive；estop/赛后闸罩）；entry_send=请求编辑器重发（entry_id 预填自由覆盖；结果只回预览不落盘不改探活态）；entry_note=入口注记/认领（注记追加史≤50 条；claim 单向认领）；entry_delete=删除入口（硬删，缺席诚实拒）；capture_add=缴获入库（base64 内容落语料旁车文件；名 sanitize；≤256KB）；capture_list=缴获清单（按目标）；capture_confirm=缴获确认转入口（origin=capture 留痕；一缴获一入口，重复确认诚实拒）；flag_add=收割登记得分物入台账（content 短串 ≤256 字符；同目标同内容去重）；flag_list=得分物台账（按目标过滤+状态计数汇总）；flag_submit=提交得分物到计分平台（flag_ids 显式批量或缺省当前目标全部可提交；estop/赛后闸罩；传输失败重试帽 3 耗尽转 failed；任何 HTTP 响应=submitted，裁定归平台）；channel_get=提交通道读取（缺席=未配置）；channel_set=提交通道配置（url/method/headers/body/vault 别名/超时；url 或 body 至少一处必须带 {flag} 占位符；selfcheck_submit=true 顺手自检）；channel_test=试提交自检（金丝雀 GOUCHEN_SELFCHECK_* 渲染模板真发一单；不碰 flag 台账；结论写回通道）；rule_test=规则试跑（sample 过规则集报命中不落议题；rules_json 缺席=当前合并集、在场=草案）；rule_stats=规则调优统计（按规则聚合命中数/误报数/加白数——议题库账面）)",
+    "description": "勾陈统一行动入口（单一工具按子动作分发：status=运行态查询；scan_start=发起扫描返回 scan_id；scan_status=查进度；scan_cancel=取消；issue_list=议题清单（状态/层别/目标过滤分页）；issue_get=议题详情（九字段）；issue_feedback=反馈三值（误报/加白/漏报，可批量）；issue_rejudge=缓存重研判；target_list=目标花名册；target_add=接入远端目标（名称+host）；target_disable=禁用目标（停调度）；target_enable=启用（幂等）；target_remove=移除（软删）；target_select=选定当前目标；dataset_status=数据集状态与赛后边界；dataset_init=开赛初始化（归档旧树重建）；dataset_archive=赛后归档（调度闸关）；dataset_clear=归档区清场；recon_run=结构侦察产快照（指纹/敏感单/文件清单）；recon_list=快照清单；recon_get=快照详情；recon_diff=快照结构 diff；recon_tables=侦察数据面直读；probe_run=服务面探测（TCP 三态+banner+重置疑似）；probe_get=探测报告（最新+史册）；entry_add=接入入口/后门（kind+title+url 等；探活绑定指纹）；entry_list=入口清单（不出 headers）；entry_get=入口详情全量；entry_update=编辑入口（绑定场变更重置探活态）；entry_probe=入口探活（真实 HTTP）；entry_send=请求编辑器重发（自由覆盖只回预览）；entry_note=入口注记/认领（史≤50 条；claim 单向）；entry_delete=删除入口（硬删，缺席拒）；entry_exec=单发执行（marker 切取输出；cookies 续会话）；act_list=动作清单；act_get=动作详情；act_run=动作执行（占位符渲染+expect 判定）；act_runs=动作史清单；act_run_get=动作史详情；pipe_list=契约清单；pipe_get=契约详情；pipe_save=契约保存（非法拒存）；pipe_run=扇出执行（契约×目标；exec 步入口对齐；harvest 拒）；pipe_runs=实例清单；pipe_run_get=实例详情；pipe_cancel=取消实例（步进间生效）；plan_save=计划提案（免审凭证；修订=重新提案批）；plan_approve=计划批准（署名；旧批交集自动撤）；plan_revoke=计划撤销（reason 必填）；plan_list=计划清单；schedule_save=调度草稿（保存即校验）；schedule_enable=调度启用（挂靠计划须已批且覆盖）；schedule_disable=调度禁用；schedule_remove=调度移除（启用中拒）；schedule_list=调度清单+调度器状态；schedule_get=调度详情（编辑面预填）；schedule_run_now=手动立即发车（不占轮次记账）；capture_add=缴获入库（base64；≤256KB）；capture_list=缴获清单（按目标）；capture_confirm=缴获确认转入口；flag_add=得分物登记（去重）；flag_list=台账（过滤+状态计数）；flag_submit=提交计分平台（批量或缺省当前目标）；channel_get=提交通道读取；channel_set=通道配置（url/body 至少一处带 {flag}）；channel_test=试提交自检；rule_test=规则试跑（缺席=当前合并集）；rule_stats=规则调优统计（命中/误报/加白账面）；payload_add=载荷入库（base64 内容寻址；同 id 覆盖）；payload_list=载荷清单；payload_remove=载荷移除（引用计数删 blob）；payload_serve=分发启停（敲门必经；重启恢复）；payload_status=分发状态（实际口/token/窗口清单）；script_run=本地脚本执行（载荷成员+解释器跑通）；intel_add=情报入库（指纹→打法条目；同 id 覆盖）；intel_list=情报清单；intel_search=情报检索（子串扫全字段）；intel_match=指纹匹配（指纹集→候选按命中降序）；intel_remove=情报移除；lang_list=后门语言包清单；bd_site_eval=落点机械评估（webroot/可写/临时排序）；bd_deploy=后门部署（模板渲染写入+探活回读）；capture_leverage=缴获利用候选（LLM/机械兜底；落入口走 entry_update）)",
     "parameters": {
       "type": "object",
       "properties": {
         "action": {
           "type": "string",
           "description": "子动作名",
-          "enum": ["status", "scan_start", "scan_status", "scan_cancel", "issue_list", "issue_get", "issue_feedback", "issue_rejudge", "target_list", "target_add", "target_disable", "target_enable", "target_remove", "target_select", "dataset_status", "dataset_init", "dataset_archive", "dataset_clear", "recon_run", "recon_list", "recon_get", "recon_diff", "recon_tables", "probe_run", "probe_get", "entry_add", "entry_list", "entry_get", "entry_update", "entry_probe", "entry_send", "entry_note", "entry_delete", "capture_add", "capture_list", "capture_confirm", "flag_add", "flag_list", "flag_submit", "channel_get", "channel_set", "channel_test", "rule_test", "rule_stats"]
+          "enum": ["status", "scan_start", "scan_status", "scan_cancel", "issue_list", "issue_get", "issue_feedback", "issue_rejudge", "target_list", "target_add", "target_disable", "target_enable", "target_remove", "target_select", "dataset_status", "dataset_init", "dataset_archive", "dataset_clear", "recon_run", "recon_list", "recon_get", "recon_diff", "recon_tables", "probe_run", "probe_get", "entry_add", "entry_list", "entry_get", "entry_update", "entry_probe", "entry_send", "entry_note", "entry_delete", "entry_exec", "act_list", "act_get", "act_run", "act_runs", "act_run_get", "pipe_list", "pipe_get", "pipe_save", "pipe_run", "pipe_runs", "pipe_run_get", "pipe_cancel", "plan_save", "plan_approve", "plan_revoke", "plan_list", "schedule_save", "schedule_enable", "schedule_disable", "schedule_remove", "schedule_list", "schedule_get", "schedule_run_now", "capture_add", "capture_list", "capture_confirm", "flag_add", "flag_list", "flag_submit", "channel_get", "channel_set", "channel_test", "rule_test", "rule_stats", "payload_add", "payload_list", "payload_remove", "payload_serve", "payload_status", "script_run", "intel_add", "intel_list", "intel_search", "intel_match", "intel_remove", "lang_list", "bd_site_eval", "bd_deploy", "capture_leverage"]
         },
         "profile_id": {
           "type": "string",
@@ -209,7 +209,7 @@ const TOOLS_LIST_JSON: &str = r#"[
         },
         "note": {
           "type": "string",
-          "description": "issue_feedback 可选：反馈注记（落规则增量文件）；entry_note 可选：入口注记（追加史，≤200 字符）"
+          "description": "issue_feedback 可选：反馈注记（落规则增量文件）；entry_note 可选：入口注记（追加史，≤200 字符）；payload_add/intel_add 可选：注记"
         },
         "status": {
           "type": "string",
@@ -253,7 +253,7 @@ const TOOLS_LIST_JSON: &str = r#"[
         },
         "recon_id": {
           "type": "string",
-          "description": "recon_get/recon_diff 必填：侦察快照 id"
+          "description": "recon_get/recon_diff 必填：侦察快照 id；bd_site_eval 可选（缺省=最新快照）"
         },
         "baseline_id": {
           "type": "string",
@@ -266,7 +266,7 @@ const TOOLS_LIST_JSON: &str = r#"[
         },
         "entry_id": {
           "type": "string",
-          "description": "entry_get/entry_update/entry_probe/entry_note/entry_delete 必填；entry_send 可选（缺省场从入口字段预填）"
+          "description": "entry_get/entry_update/entry_probe/entry_note/entry_delete/entry_exec 必填；entry_send 可选（缺省场从入口字段预填）；act_run 可选（exec 步必填）"
         },
         "kind": {
           "type": "string",
@@ -278,7 +278,7 @@ const TOOLS_LIST_JSON: &str = r#"[
         },
         "url": {
           "type": "string",
-          "description": "entry_add/entry_update 可选必填场（http(s) 形态 ≤512 字符）；capture_confirm/entry_send 必填（entry_send 无 entry_id 预填时）；channel_set 可选（提交端点，空=清除配置；可带 {flag}/{target}/{token} 占位符）"
+          "description": "entry_add/entry_update 可选必填场（http(s) 形态 ≤512 字符）；capture_confirm/entry_send 必填（entry_send 无 entry_id 预填时）；channel_set 可选（提交端点，空=清除配置；可带 {flag}/{target}/{token} 占位符）；capture_leverage 可选（站点基址注入利用候选提示词，空=跳过）"
         },
         "method": {
           "type": "string",
@@ -297,17 +297,61 @@ const TOOLS_LIST_JSON: &str = r#"[
           "type": "string",
           "description": "entry_add/entry_update/capture_confirm 可选：触发模板（如唤醒后门的一句话）"
         },
+        "exec": {
+          "type": "object",
+          "description": "entry_add 可选；entry_update 三态（缺席=不动/null=清除/对象=设置）：执行通道声明 {param, place: query|body|header, encode: raw|base64, out_prefix?, out_suffix?}——out_prefix/out_suffix 成对声明（输出切取 marker）"
+        },
+        "cmd": {
+          "type": "string",
+          "description": "entry_exec 必填：要执行的命令（≤8192 字符）；act_run/pipe_run 可选：exec 步 {cmd} 占位符的命令值"
+        },
+        "cookies": {
+          "type": "object",
+          "additionalProperties": {"type": "string"},
+          "description": "entry_exec 可选：Cookie 键值对（UI 终端会话连续性回传面）"
+        },
+        "action_id": {
+          "type": "string",
+          "description": "act_get/act_run 必填：动作 id（裸名词表 [a-z0-9_-]）"
+        },
+        "run_id": {
+          "type": "string",
+          "description": "act_run_get/pipe_run_get/pipe_cancel 必填：运行记录 id（act_=动作史，pipe_=流水线实例）"
+        },
+        "pipe_id": {
+          "type": "string",
+          "description": "pipe_get/pipe_run 必填：契约 id（裸名词表 [a-z0-9_-]）"
+        },
+        "pipe": {
+          "type": "object",
+          "description": "pipe_save 必填：契约 JSON 全量 {schema_version, pipe_id, title, risk, note?, vars?, steps: [{step_id, title, kind: exec|request|script|harvest, args, expect?, on_fail?, degrade?}]}——保存即校验，非法拒存"
+        },
+        "target_ids": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "pipe_run 必填（与 target_id 二选一）：扇出目标清单（≤16；entry_ids 平行表时长度必须一致）"
+        },
+        "entry_ids": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "pipe_run 可选：与 target_ids 一一对应的入口平行表（与 entry_id 二选一——契约含 exec 步时必填其一）"
+        },
+        "vars": {
+          "type": "object",
+          "additionalProperties": {"type": "string"},
+          "description": "act_run/pipe_run 可选：占位符变量表（模板自定义变量如 {user}/{pass}；target/entry_id/flag_dir/round/cmd 锚点解析值后盖调用方）"
+        },
         "claim": {
           "type": "boolean",
           "description": "entry_note 可选：认领入口（单向；true=已认领）"
         },
         "capture_id": {
           "type": "string",
-          "description": "capture_confirm 必填：缴获 id"
+          "description": "capture_confirm/capture_leverage 必填：缴获 id"
         },
         "content_b64": {
           "type": "string",
-          "description": "capture_add 必填：缴获内容 base64（解码后 ≤256KB 且非空）"
+          "description": "capture_add 必填：缴获内容 base64（解码后 ≤256KB 且非空）；payload_add 必填：载荷内容 base64（解码后 ≤1MB 且非空）"
         },
         "source": {
           "type": "string",
@@ -332,7 +376,7 @@ const TOOLS_LIST_JSON: &str = r#"[
         },
         "timeout_secs": {
           "type": "integer",
-          "description": "channel_set 可选：提交超时秒（0=缺省 15；帽 60）"
+          "description": "channel_set 可选：提交超时秒（0=缺省 15；帽 60）；entry_exec/act_run/pipe_run 可选：单请求总超时秒（缺省 15，1..=60）；script_run 可选：脚本墙钟预算秒（缺省 30）；bd_deploy 可选：写入+探活单请求超时秒（缺省 15，1..=60）"
         },
         "selfcheck_submit": {
           "type": "boolean",
@@ -349,6 +393,87 @@ const TOOLS_LIST_JSON: &str = r#"[
         "rule_id": {
           "type": "string",
           "description": "rule_stats 可选：按规则 id 过滤（缺席=全部规则账面）"
+        },
+        "plan": {
+          "type": "object",
+          "description": "plan_save 必填：计划 JSON {plan_id?, title, note?, cover: [sched_id...]}——plan_id 缺席自动生成；修订=新计划重新批准（已批凭证不可原地改写）"
+        },
+        "plan_id": {
+          "type": "string",
+          "description": "plan_approve/plan_revoke 必填：计划 id"
+        },
+        "operator": {
+          "type": "string",
+          "description": "plan_approve 必填：批准留痕署名（免审凭证可追责）"
+        },
+        "reason": {
+          "type": "string",
+          "description": "plan_revoke 必填：撤销理由（留痕可追溯）"
+        },
+        "schedule": {
+          "type": "object",
+          "description": "schedule_save 必填：调度 JSON {sched_id, title, kind: round_anchored|interval|event_reset, plan_id, pipe_id, target_ids(≤16), entry_ids?, entry_id?, cmd?, timeout_secs?, vars?, round_offset_secs?|interval_secs?(30..86400)|cooldown_secs?}——enabled 省略恒 false（启用走 schedule_enable 过计划闸）"
+        },
+        "sched_id": {
+          "type": "string",
+          "description": "schedule_get/schedule_enable/schedule_disable/schedule_remove/schedule_run_now 必填：调度 id"
+        },
+        "payload_id": {
+          "type": "string",
+          "description": "payload_add/payload_remove/script_run 必填：载荷 id（裸名词表 [a-z0-9_-]）"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "payload_serve 必填：分发服务欲态（true=启用 false=停登——supervisor 下个周期生效）"
+        },
+        "port": {
+          "type": "integer",
+          "description": "payload_serve 可选：监听口（缺省=上次配置或默认口；0=系统临时口——实际口以 payload_status 为准）"
+        },
+        "interp": {
+          "type": "string",
+          "description": "script_run 必填：解释器可执行名（python/sh/cmd…；pipe script 步 args.interp 同口径）"
+        },
+        "args": {
+          "type": "string",
+          "description": "script_run 可选：解释器参数模板（{payload_path}=载荷临时路径、{target}/{flag_dir} 等占位符照渲染；空白切分无引号语义；缺 {payload_path} 时尾追加）"
+        },
+        "ext": {
+          "type": "string",
+          "description": "script_run 可选：载荷临时落盘扩展名（只放行字母数字；缺省 bin——sh 不挑后缀，cmd 形态给 bat）"
+        },
+        "query": {
+          "type": "string",
+          "description": "intel_search 必填：检索子串（大小写不敏感扫 title/cve/note/poc_ref/fingerprints）"
+        },
+        "fingerprints": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "intel_match 必填：recon/probe 产出的指纹清单（与条目匹配键双向子串交集；候选按命中数降序）"
+        },
+        "intel_id": {
+          "type": "string",
+          "description": "intel_remove 必填：情报条目 id"
+        },
+        "entry": {
+          "type": "object",
+          "description": "intel_add 必填：情报条目 JSON {intel_id, title(≤128), cve?, fingerprints[](1..=16 每条≤128), poc_ref?, note?}——同 id 幂等覆盖"
+        },
+        "lang": {
+          "type": "string",
+          "description": "bd_deploy 必填：语言包名（language/<lang>/bd.tmpl 已部署形态；lang_list 列出）"
+        },
+        "path": {
+          "type": "string",
+          "description": "bd_deploy 必填：落点绝对路径（≤256 字符；经执行通道以 base64 写入）"
+        },
+        "pass": {
+          "type": "string",
+          "description": "bd_deploy 必填：口令（4..=64 字符，渲染进模板 {pass} 占位符；探活按回读校验）"
+        },
+        "shell": {
+          "type": "string",
+          "description": "bd_deploy 可选：执行通道壳（sh/cmd，缺省 sh）"
         }
       },
       "required": ["action"]
@@ -404,6 +529,8 @@ fn status_payload(st: &PluginState) -> serde_json::Value {
             "current_target": eng.current_target(),
             "dataset": eng.dataset_status(),
             "last_sweep": eng.last_sweep_snapshot(),
+            // 批次 C：调度器状态投影（暂停原因/启用计数——运维诚实面）。
+            "scheduler": eng.scheduler_projection(),
         },
     })
 }
@@ -821,6 +948,10 @@ fn tool_entry_add(st: &PluginState, args: &serde_json::Value) -> native_plugin::
     use native_plugin::NpToolResult;
     let run = || -> Result<serde_json::Value, String> {
         let headers = opt_headers(args)?.unwrap_or_default();
+        let exec = match args.get("exec") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(parse_exec_decl(v)?),
+        };
         let v = st.engine.entry_add(
             opt_str(args, "target_id")?,
             req_str(args, "kind")?,
@@ -830,6 +961,7 @@ fn tool_entry_add(st: &PluginState, args: &serde_json::Value) -> native_plugin::
             headers,
             opt_str(args, "body")?,
             opt_str(args, "trigger_template")?,
+            exec,
         )?;
         Ok(serde_json::json!({ "added": true, "entry": v }))
     };
@@ -837,6 +969,30 @@ fn tool_entry_add(st: &PluginState, args: &serde_json::Value) -> native_plugin::
         Ok(v) => NpToolResult::ok(v.to_string()),
         Err(e) => NpToolResult::err(e),
     }
+}
+
+/// exec 段解析（入口执行通道声明——entry_add/entry_update 的工具参数面）。
+/// 对象形态：`{param, place, encode, out_prefix?, out_suffix?}`；结构合法
+/// 性（词表/配对）由 EntryExec::validate 在引擎层统一裁决。
+fn parse_exec_decl(v: &serde_json::Value) -> Result<crate::model::EntryExec, String> {
+    let obj = v.as_object().ok_or_else(|| {
+        "exec 必须是对象 {param, place, encode, out_prefix?, out_suffix?}".to_string()
+    })?;
+    let s = |k: &str| -> Result<String, String> {
+        obj.get(k)
+            .and_then(|x| x.as_str())
+            .map(|x| x.to_string())
+            .ok_or_else(|| format!("exec.{k} 必填（字符串）"))
+    };
+    let opt =
+        |k: &str| -> Option<String> { obj.get(k).and_then(|x| x.as_str()).map(|x| x.to_string()) };
+    Ok(crate::model::EntryExec {
+        param: s("param")?,
+        place: s("place")?,
+        encode: s("encode")?,
+        out_prefix: opt("out_prefix"),
+        out_suffix: opt("out_suffix"),
+    })
 }
 
 fn tool_entry_list(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
@@ -862,6 +1018,12 @@ fn tool_entry_get(st: &PluginState, args: &serde_json::Value) -> native_plugin::
 fn tool_entry_update(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
     use native_plugin::NpToolResult;
     let run = || -> Result<serde_json::Value, String> {
+        // exec 三态：缺席 = 不动 / null = 清除 / 对象 = 设置（声明或改声明）。
+        let exec = match args.get("exec") {
+            None => None,
+            Some(serde_json::Value::Null) => Some(None),
+            Some(v) => Some(Some(parse_exec_decl(v)?)),
+        };
         let v = st.engine.entry_update(
             req_str(args, "entry_id")?,
             opt_str(args, "title")?,
@@ -870,6 +1032,7 @@ fn tool_entry_update(st: &PluginState, args: &serde_json::Value) -> native_plugi
             opt_headers(args)?,
             opt_str(args, "body")?,
             opt_str(args, "trigger_template")?,
+            exec,
         )?;
         Ok(serde_json::json!({ "updated": true, "entry": v }))
     };
@@ -929,6 +1092,533 @@ fn tool_entry_note(st: &PluginState, args: &serde_json::Value) -> native_plugin:
 fn tool_entry_delete(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
     use native_plugin::NpToolResult;
     match req_str(args, "entry_id").and_then(|id| st.engine.entry_delete(id)) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+/// cookies 可选参数解析（对象键值对——UI 终端会话连续性回传面）。
+fn opt_cookies(
+    args: &serde_json::Value,
+) -> Result<Option<std::collections::BTreeMap<String, String>>, String> {
+    match args.get("cookies") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Object(m)) => {
+            let mut out = std::collections::BTreeMap::new();
+            for (k, v) in m {
+                match v.as_str() {
+                    Some(s) => {
+                        out.insert(k.clone(), s.to_string());
+                    }
+                    None => return Err(format!("cookies[{k}] 值必须是字符串")),
+                }
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err("cookies 必须是对象（键值对，值字符串）".to_string()),
+    }
+}
+
+/// vars 可选参数解析（占位符变量表——动作/契约模板的自定义变量面）。
+fn opt_vars(
+    args: &serde_json::Value,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    match args.get("vars") {
+        None | Some(serde_json::Value::Null) => Ok(Default::default()),
+        Some(serde_json::Value::Object(m)) => {
+            let mut out = std::collections::BTreeMap::new();
+            for (k, v) in m {
+                match v.as_str() {
+                    Some(s) => {
+                        out.insert(k.clone(), s.to_string());
+                    }
+                    None => return Err(format!("vars[{k}] 值必须是字符串")),
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err("vars 必须是对象（键值对，值字符串）".to_string()),
+    }
+}
+
+fn tool_entry_exec(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        st.engine.entry_exec(
+            req_str(args, "entry_id")?,
+            req_str(args, "cmd")?,
+            args.get("timeout_secs").and_then(|v| v.as_u64()),
+            opt_cookies(args)?.as_ref(),
+        )
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_act_list(st: &PluginState) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.action_list() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_act_get(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match req_str(args, "action_id").and_then(|id| st.engine.action_get(id)) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_act_run(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        st.engine.action_run(
+            req_str(args, "action_id")?,
+            opt_str(args, "entry_id")?,
+            opt_str(args, "target_id")?,
+            opt_str(args, "cmd")?,
+            args.get("timeout_secs").and_then(|v| v.as_u64()),
+            &opt_vars(args)?,
+        )
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_act_runs(st: &PluginState) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.action_runs() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_act_run_get(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match req_str(args, "run_id").and_then(|id| st.engine.action_run_get(id)) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+/// 字符串数组可选参数（缺/空 = 空表；元素必须全字符串）。
+fn opt_str_vec(args: &serde_json::Value, key: &str) -> Result<Vec<String>, String> {
+    match args.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::Array(a)) => {
+            let mut out = Vec::with_capacity(a.len());
+            for v in a {
+                match v.as_str() {
+                    Some(s) => out.push(s.to_string()),
+                    None => return Err(format!("{key} 元素必须是字符串")),
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!("{key} 必须是字符串数组")),
+    }
+}
+
+fn tool_pipe_list(st: &PluginState) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.pipe_list() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_pipe_get(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match req_str(args, "pipe_id").and_then(|id| st.engine.pipe_get(id)) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_pipe_save(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        let def: crate::model::PipeDef =
+            serde_json::from_value(args.get("pipe").cloned().ok_or_else(|| {
+                "缺少参数 pipe（契约 JSON 对象——schema 见 pipe_get 投影）".to_string()
+            })?)
+            .map_err(|e| format!("pipe 契约 JSON 解析失败: {e}"))?;
+        st.engine.pipe_save(def)
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_pipe_run(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        // 扇出清单：target_ids 数组为主形态；单值 target_id 兼容形态归一。
+        let mut target_ids = opt_str_vec(args, "target_ids")?;
+        if target_ids.is_empty()
+            && let Some(t) = opt_str(args, "target_id")?.filter(|t| !t.trim().is_empty())
+        {
+            target_ids.push(t.trim().to_string());
+        }
+        st.engine.pipe_run(
+            req_str(args, "pipe_id")?,
+            &target_ids,
+            &opt_str_vec(args, "entry_ids")?,
+            opt_str(args, "entry_id")?,
+            opt_str(args, "cmd")?,
+            args.get("timeout_secs").and_then(|v| v.as_u64()),
+            &opt_vars(args)?,
+        )
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_pipe_runs(st: &PluginState) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.pipe_runs() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_pipe_run_get(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match req_str(args, "run_id").and_then(|id| st.engine.pipe_run_get(id)) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_pipe_cancel(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match req_str(args, "run_id").and_then(|id| st.engine.pipe_cancel(id)) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+// ---- 行动计划/周期调度（批次 C——免审自动化凭证面；红线：无批拒臂）----
+
+fn tool_plan_save(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        let plan: crate::model::Plan =
+            serde_json::from_value(args.get("plan").cloned().ok_or_else(|| {
+                "缺少参数 plan（计划 JSON 对象——title 必填，cover=覆盖调度 id 清单）".to_string()
+            })?)
+            .map_err(|e| format!("plan 计划 JSON 解析失败: {e}"))?;
+        st.engine.plan_save(plan)
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_plan_approve(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        st.engine
+            .plan_approve(req_str(args, "plan_id")?, req_str(args, "operator")?)
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_plan_revoke(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        st.engine
+            .plan_revoke(req_str(args, "plan_id")?, req_str(args, "reason")?)
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_plan_list(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match opt_str(args, "status").and_then(|s| st.engine.plan_list(s)) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_schedule_save(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        let sched: crate::model::Schedule = serde_json::from_value(
+            args.get("schedule").cloned().ok_or_else(|| {
+                "缺少参数 schedule（调度 JSON 对象——sched_id/title/kind/plan_id/pipe_id/target_ids 必填；enabled 省略=false）".to_string()
+            })?,
+        )
+        .map_err(|e| format!("schedule 调度 JSON 解析失败: {e}"))?;
+        st.engine.schedule_save(sched)
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_schedule_enable(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match req_str(args, "sched_id").and_then(|id| st.engine.schedule_enable(id)) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_schedule_disable(
+    st: &PluginState,
+    args: &serde_json::Value,
+) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match req_str(args, "sched_id").and_then(|id| st.engine.schedule_disable(id)) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_schedule_remove(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match req_str(args, "sched_id").and_then(|id| st.engine.schedule_remove(id)) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_schedule_list(st: &PluginState) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.schedule_list() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_schedule_get(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match req_str(args, "sched_id").and_then(|id| st.engine.schedule_get(id)) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_schedule_run_now(
+    st: &PluginState,
+    args: &serde_json::Value,
+) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match req_str(args, "sched_id").and_then(|id| st.engine.schedule_run_now(id)) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 批次 D：载荷分发 + 本地脚本缝 + 情报库（11 子动作工具面）
+// ---------------------------------------------------------------------------
+
+fn tool_payload_add(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        st.engine.payload_add(
+            req_str(args, "payload_id")?,
+            req_str(args, "content_b64")?,
+            opt_str(args, "note")?,
+        )
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_payload_list(st: &PluginState) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.payload_list() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_payload_remove(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match req_str(args, "payload_id").and_then(|id| st.engine.payload_remove(id)) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_payload_serve(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        let enabled = args
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| "缺少必填布尔参数: enabled".to_string())?;
+        let port = match args.get("port").and_then(|v| v.as_u64()) {
+            None => None,
+            Some(raw) => Some(u16::try_from(raw).map_err(|_| format!("port 超出 u16 域: {raw}"))?),
+        };
+        st.engine.payload_serve(enabled, port)
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_payload_status(st: &PluginState) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.payload_status() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_script_run(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
+        st.engine.script_run(
+            req_str(args, "payload_id")?,
+            req_str(args, "interp")?,
+            opt_str(args, "args")?,
+            opt_str(args, "ext")?,
+            timeout_secs,
+        )
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_intel_add(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        let entry: crate::model::IntelEntry = serde_json::from_value(
+            args.get("entry")
+                .cloned()
+                .ok_or_else(|| "缺少必填对象参数: entry".to_string())?,
+        )
+        .map_err(|e| format!("entry 非法: {e}"))?;
+        st.engine.intel_add(entry)
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_intel_list(st: &PluginState) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.intel_list() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_intel_search(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match req_str(args, "query").and_then(|q| st.engine.intel_search(q)) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_intel_match(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        let fps = match args.get("fingerprints") {
+            Some(serde_json::Value::Array(a)) => {
+                let mut v = Vec::new();
+                for x in a {
+                    v.push(
+                        x.as_str()
+                            .ok_or_else(|| "fingerprints 元素必须是字符串".to_string())?
+                            .to_string(),
+                    );
+                }
+                v
+            }
+            _ => return Err("fingerprints 必须是字符串数组".to_string()),
+        };
+        st.engine.intel_match(&fps)
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_intel_remove(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match req_str(args, "intel_id").and_then(|id| st.engine.intel_remove(id)) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_lang_list(st: &PluginState) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.lang_list() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_bd_site_eval(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match opt_str(args, "recon_id").and_then(|id| st.engine.bd_site_eval(id)) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_bd_deploy(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
+        st.engine.bd_deploy(
+            req_str(args, "entry_id")?,
+            req_str(args, "lang")?,
+            req_str(args, "path")?,
+            req_str(args, "pass")?,
+            opt_str(args, "shell")?,
+            timeout_secs,
+        )
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_capture_leverage(
+    st: &PluginState,
+    args: &serde_json::Value,
+) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        st.engine
+            .capture_leverage(req_str(args, "capture_id")?, opt_str(args, "url")?)
+    };
+    match run() {
         Ok(v) => NpToolResult::ok(v.to_string()),
         Err(e) => NpToolResult::err(e),
     }
@@ -1154,6 +1844,30 @@ fn tool_action(st: &PluginState, args_json: &str) -> native_plugin::NpToolResult
         "entry_send" => tool_entry_send(st, &parsed),
         "entry_note" => tool_entry_note(st, &parsed),
         "entry_delete" => tool_entry_delete(st, &parsed),
+        "entry_exec" => tool_entry_exec(st, &parsed),
+        "act_list" => tool_act_list(st),
+        "act_get" => tool_act_get(st, &parsed),
+        "act_run" => tool_act_run(st, &parsed),
+        "act_runs" => tool_act_runs(st),
+        "act_run_get" => tool_act_run_get(st, &parsed),
+        "pipe_list" => tool_pipe_list(st),
+        "pipe_get" => tool_pipe_get(st, &parsed),
+        "pipe_save" => tool_pipe_save(st, &parsed),
+        "pipe_run" => tool_pipe_run(st, &parsed),
+        "pipe_runs" => tool_pipe_runs(st),
+        "pipe_run_get" => tool_pipe_run_get(st, &parsed),
+        "pipe_cancel" => tool_pipe_cancel(st, &parsed),
+        "plan_save" => tool_plan_save(st, &parsed),
+        "plan_approve" => tool_plan_approve(st, &parsed),
+        "plan_revoke" => tool_plan_revoke(st, &parsed),
+        "plan_list" => tool_plan_list(st, &parsed),
+        "schedule_save" => tool_schedule_save(st, &parsed),
+        "schedule_enable" => tool_schedule_enable(st, &parsed),
+        "schedule_disable" => tool_schedule_disable(st, &parsed),
+        "schedule_remove" => tool_schedule_remove(st, &parsed),
+        "schedule_list" => tool_schedule_list(st),
+        "schedule_get" => tool_schedule_get(st, &parsed),
+        "schedule_run_now" => tool_schedule_run_now(st, &parsed),
         "capture_add" => tool_capture_add(st, &parsed),
         "capture_list" => tool_capture_list(st, &parsed),
         "capture_confirm" => tool_capture_confirm(st, &parsed),
@@ -1165,6 +1879,21 @@ fn tool_action(st: &PluginState, args_json: &str) -> native_plugin::NpToolResult
         "channel_test" => tool_channel_test(st),
         "rule_test" => tool_rule_test(st, &parsed),
         "rule_stats" => tool_rule_stats(st, &parsed),
+        "payload_add" => tool_payload_add(st, &parsed),
+        "payload_list" => tool_payload_list(st),
+        "payload_remove" => tool_payload_remove(st, &parsed),
+        "payload_serve" => tool_payload_serve(st, &parsed),
+        "payload_status" => tool_payload_status(st),
+        "script_run" => tool_script_run(st, &parsed),
+        "intel_add" => tool_intel_add(st, &parsed),
+        "intel_list" => tool_intel_list(st),
+        "intel_search" => tool_intel_search(st, &parsed),
+        "intel_match" => tool_intel_match(st, &parsed),
+        "intel_remove" => tool_intel_remove(st, &parsed),
+        "lang_list" => tool_lang_list(st),
+        "bd_site_eval" => tool_bd_site_eval(st, &parsed),
+        "bd_deploy" => tool_bd_deploy(st, &parsed),
+        "capture_leverage" => tool_capture_leverage(st, &parsed),
         "" => {
             const ACTIONS: &[&str] = &[
                 "status",
@@ -1200,6 +1929,30 @@ fn tool_action(st: &PluginState, args_json: &str) -> native_plugin::NpToolResult
                 "entry_send",
                 "entry_note",
                 "entry_delete",
+                "entry_exec",
+                "act_list",
+                "act_get",
+                "act_run",
+                "act_runs",
+                "act_run_get",
+                "pipe_list",
+                "pipe_get",
+                "pipe_save",
+                "pipe_run",
+                "pipe_runs",
+                "pipe_run_get",
+                "pipe_cancel",
+                "plan_save",
+                "plan_approve",
+                "plan_revoke",
+                "plan_list",
+                "schedule_save",
+                "schedule_enable",
+                "schedule_disable",
+                "schedule_remove",
+                "schedule_list",
+                "schedule_get",
+                "schedule_run_now",
                 "capture_add",
                 "capture_list",
                 "capture_confirm",
@@ -1211,6 +1964,21 @@ fn tool_action(st: &PluginState, args_json: &str) -> native_plugin::NpToolResult
                 "channel_test",
                 "rule_test",
                 "rule_stats",
+                "payload_add",
+                "payload_list",
+                "payload_remove",
+                "payload_serve",
+                "payload_status",
+                "script_run",
+                "intel_add",
+                "intel_list",
+                "intel_search",
+                "intel_match",
+                "intel_remove",
+                "lang_list",
+                "bd_site_eval",
+                "bd_deploy",
+                "capture_leverage",
             ];
             NpToolResult::err(format!(
                 "缺少 action 参数（{} 子动作：{}）",
@@ -1431,7 +2199,7 @@ const UI_MANIFEST_JSON: &str = r#"{
     {"id": "overview", "label": "总览", "icon": "▤"},
     {"id": "web_recon", "label": "信息收集", "icon": "⌕", "group": "WEB"},
     {"id": "web_detect", "label": "检测研判", "icon": "⚖", "group": "WEB"},
-    {"id": "web_action", "label": "攻击行动", "icon": "⚔", "group": "WEB", "badge": "三"},
+    {"id": "web_action", "label": "攻击行动", "icon": "⚔", "group": "WEB"},
     {"id": "web_flag", "label": "得分物", "icon": "⚑", "group": "WEB"},
     {"id": "defense_monitor", "label": "文件监控", "icon": "◉", "group": "防守", "badge": "四"},
     {"id": "defense_traffic", "label": "流量与日志", "icon": "≋", "group": "防守", "badge": "四"},

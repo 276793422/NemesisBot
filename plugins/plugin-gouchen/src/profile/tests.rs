@@ -238,3 +238,86 @@ fn profile_segment_differs_by_terminology() {
     assert!(sb.contains("得分物=凭证"), "{sb}");
     assert_ne!(sa, sb);
 }
+
+/// 维护窗口：缺席 = None（PROFILE_A 无 maintenance 段——旧档案零迁移）。
+#[test]
+fn maintenance_absent_is_none() {
+    let p = parse_profile(PROFILE_A, "a.json").unwrap();
+    assert!(p.round.is_some());
+    assert!(p.maintenance.is_none(), "无 maintenance 段 = 无窗口");
+}
+
+/// 维护窗口解析：数字秒与时长串两形态；避让推算（落窗推迟到窗口尾、
+/// 窗外原样）。
+#[test]
+fn maintenance_parse_and_deferral() {
+    let raw = r#"{
+      "profile_version": 1,
+      "profile_id": "maint-ctf",
+      "scoring": {
+        "round": {
+          "开赛时刻": "2026-12-06T09:00:00+08:00",
+          "轮次时长": "1h",
+          "maintenance": {"轮内偏移": 300, "窗口时长": "10m"}
+        }
+      }
+    }"#;
+    let p = parse_profile(raw, "m.json").unwrap();
+    let w = p.maintenance.expect("窗口在场");
+    assert_eq!(w.offset_secs, 300);
+    assert_eq!(w.duration_secs, 600);
+    let anchor = p.round.as_ref().unwrap();
+    // 发车偏移落窗内 → 推迟到窗口尾；窗外偏移原样。
+    assert_eq!(
+        anchor.fire_offset_secs(600, Some(&w)),
+        900,
+        "600 ∈ [300,900) → 推到 900"
+    );
+    assert_eq!(
+        anchor.fire_offset_secs(300, Some(&w)),
+        900,
+        "窗口起点落窗 → 推到窗口尾"
+    );
+    assert_eq!(anchor.fire_offset_secs(0, Some(&w)), 0, "窗外偏移原样");
+    assert_eq!(
+        anchor.fire_offset_secs(1200, Some(&w)),
+        1200,
+        "窗外偏移原样"
+    );
+    assert_eq!(anchor.fire_offset_secs(600, None), 600, "无窗口 = 原样");
+}
+
+/// maintenance 半配（只有一键）= 档案破损诚实拒；窗口时长 0 拒。
+#[test]
+fn maintenance_rejects_half_config_and_zero() {
+    let half = r#"{
+      "profile_version": 1,
+      "profile_id": "half-maint",
+      "scoring": {"round": {
+        "开赛时刻": "2026-12-06T09:00:00+08:00", "轮次时长": "1h",
+        "maintenance": {"轮内偏移": 300}
+      }}
+    }"#;
+    let e = parse_profile(half, "h.json").unwrap_err();
+    assert!(e.contains("窗口时长"), "{e}");
+    let zero = r#"{
+      "profile_version": 1,
+      "profile_id": "zero-maint",
+      "scoring": {"round": {
+        "开赛时刻": "2026-12-06T09:00:00+08:00", "轮次时长": "1h",
+        "maintenance": {"轮内偏移": 300, "窗口时长": 0}
+      }}
+    }"#;
+    let e = parse_profile(zero, "z.json").unwrap_err();
+    assert!(e.contains("窗口时长必须为正"), "{e}");
+    let badunit = r#"{
+      "profile_version": 1,
+      "profile_id": "bad-maint",
+      "scoring": {"round": {
+        "开赛时刻": "2026-12-06T09:00:00+08:00", "轮次时长": "1h",
+        "maintenance": {"轮内偏移": "5x", "窗口时长": 600}
+      }}
+    }"#;
+    let e = parse_profile(badunit, "b.json").unwrap_err();
+    assert!(e.contains("轮内偏移"), "{e}");
+}

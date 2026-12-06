@@ -33,3 +33,5 @@ regex = "1"
 # HTTP 客户端（批次 B 落依赖；批次 C 入口探活/入口管理首消费——rustls
 # 纯 Rust TLS 链路，无 OpenSSL）。
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+# 载荷内容寻址 sha256（批次 D——blob 文件名即完整性真相；纯 Rust）。
+sha2 = "0.10"

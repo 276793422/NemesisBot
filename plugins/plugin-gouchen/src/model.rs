@@ -110,6 +110,22 @@ pub mod event_type {
     pub const FLAG_SUBMIT_FAILED: &str = "flag.submit_failed";
     /// 提交成功（批次 D 接线——台账实时性）。
     pub const FLAG_SUBMITTED: &str = "flag.submitted";
+    /// 调度发车成功（批次 C——发车留痕：sched_id/kind/plan_id/round/结果摘要）。
+    pub const SCHED_FIRED: &str = "sched.fired";
+    /// 调度发车失败（计划闸拒绝 / pipe_run 前置臂拒绝——错误原文进 payload）。
+    pub const SCHED_FIRE_FAILED: &str = "sched.fire_failed";
+    /// 调度跨轮错过（停机/暂停跨轮——错过轮次跳过不补，恢复轮可见）。
+    pub const SCHED_MISSED: &str = "sched.missed";
+    /// 调度/计划台账变更（enable/disable/批/撤/归档失效——审计面）。
+    pub const SCHED_CHANGED: &str = "sched.changed";
+    /// 计划台账变更（批次 C 与 SCHED_CHANGED 分流：计划动作走 PLAN_CHANGED）。
+    pub const PLAN_CHANGED: &str = "plan.changed";
+    /// 载荷分发服务状态迁移（批次 D——监听起/停/绑定失败，审计面）。
+    pub const PAYLOAD_SERVER: &str = "payload.server";
+    /// 敲门命中（批次 D——源 IP 开窗留痕；不含 token 值本身）。
+    pub const PAYLOAD_KNOCK: &str = "payload.knock";
+    /// 载荷拉取（批次 D——peer + 短哈希 + 体积留痕，不含内容）。
+    pub const PAYLOAD_PULLED: &str = "payload.pulled";
 }
 
 /// 本机目标 id（扫描锚点——文件级扫描硬闸只认它；远端目标侦察批次三）。
@@ -930,6 +946,12 @@ pub mod capture_source {
     pub const ALL: [&str; 2] = [TOOL, MANUAL];
 }
 
+/// 利用候选生成来源词表（capture_leverage——LLM 臂 / 机械兜底臂）。
+pub mod leverage_source {
+    pub const LLM: &str = "llm";
+    pub const MECHANICAL: &str = "mechanical";
+}
+
 /// 缴获名 sanitize：非「字母数字（Unicode——CJK 名可用）/`.`/`_`/`-`」替换
 /// `_`（相邻重复压一个，路径分隔/Windows 保留字符全灭），截
 /// `{CAPTURE_NAME_CHARS_CAP}` 字符。纯函数零 IO——空/全下划线结果由调用方
@@ -977,6 +999,70 @@ impl Default for EntryProbe {
     }
 }
 
+/// 入口执行通道参数落位词表（query = URL 查询串 / body = 请求体 / header =
+/// 请求头——`{param}` 名即落位键）。
+pub mod entry_exec_place {
+    pub const QUERY: &str = "query";
+    pub const BODY: &str = "body";
+    pub const HEADER: &str = "header";
+    pub const ALL: [&str; 3] = [QUERY, BODY, HEADER];
+}
+
+/// 入口执行通道命令值编码词表（raw = 原样 / base64 = 标准字母表——payload
+/// 过滤与 WAF 形态的常见绕形；解码侧由靶机语言包执行臂声明）。
+pub mod entry_exec_encode {
+    pub const RAW: &str = "raw";
+    pub const BASE64: &str = "base64";
+    pub const ALL: [&str; 2] = [RAW, BASE64];
+}
+
+/// 入口执行通道声明（Entry 可选段——`#[serde(default)]` 缺席 = 无执行
+/// 通道，旧条目零迁移）。单发执行循环（entry_exec）的渲染契约：命令值按
+/// `encode` 编码后落 `place` 声明的位置（键 = `param`）；响应按 `out_prefix`
+/// / `out_suffix` 双 marker 切取输出（缺省全 body）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EntryExec {
+    /// 命令注入参数名（如 cmd / 1 / c——语言包执行臂声明形态）。
+    pub param: String,
+    /// 参数落位（query / body / header）。
+    pub place: String,
+    /// 命令值编码（raw / base64）。
+    pub encode: String,
+    /// 输出切取起 marker（可选——靶机模板回显包裹形态用）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_prefix: Option<String>,
+    /// 输出切取止 marker（可选——与 out_prefix 配对使用）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_suffix: Option<String>,
+}
+
+impl EntryExec {
+    /// 结构校验（param 非空 ≤64 / place+encode 词表内 / 双 marker 配对——
+    /// 只给一边 = 半配置，诚实拒）。
+    pub fn validate(&self) -> Result<(), String> {
+        let param = self.param.trim();
+        if param.is_empty() || param.chars().count() > 64 {
+            return Err("exec.param 必须非空且 ≤64 字符".to_string());
+        }
+        if !entry_exec_place::ALL.contains(&self.place.as_str()) {
+            return Err(format!(
+                "exec.place 必须是 {} 之一",
+                entry_exec_place::ALL.join("|")
+            ));
+        }
+        if !entry_exec_encode::ALL.contains(&self.encode.as_str()) {
+            return Err(format!(
+                "exec.encode 必须是 {} 之一",
+                entry_exec_encode::ALL.join("|")
+            ));
+        }
+        if self.out_prefix.is_some() != self.out_suffix.is_some() {
+            return Err("exec.out_prefix/out_suffix 必须配对给出（半配置诚实拒）".to_string());
+        }
+        Ok(())
+    }
+}
+
 /// 入口/后门（`<data>/attack/entries/<entry_id>.json`）。探活绑定指纹 =
 /// md5(url + method + body_template)——三者任一编辑变更 → 指纹变 → 探活
 /// 态重置 unknown（编辑即失效：旧探活结论对新村料不再作数）。
@@ -998,6 +1084,9 @@ pub struct Entry {
     /// 触发请求模板（说明性——该入口如何触发利用的展示面）。
     #[serde(default)]
     pub trigger_template: String,
+    /// 执行通道声明（批次三——可选；缺席 = 无执行通道，entry_exec 诚实拒）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec: Option<EntryExec>,
     #[serde(default)]
     pub probe: EntryProbe,
     /// 探活绑定指纹（add/update 与失效判定同一真相源）。
@@ -1035,6 +1124,7 @@ impl Entry {
             "title": self.title,
             "url": self.url,
             "method": self.method,
+            "has_exec": self.exec.is_some(),
             "probe": self.probe,
             "claimed": self.claimed,
             "origin": self.origin,
@@ -1237,6 +1327,171 @@ impl SubmitChannel {
     }
 }
 
+/// 动作步骤类别词表（动作数据文件 `seeds/actions` 与用户数据目录同 schema；
+/// category 是 UI 分组与审计叙述面——引擎零类别假设）。
+pub mod action_category {
+    pub const STRIKE: &str = "strike";
+    pub const RECON: &str = "recon";
+    pub const PRIVILEGE: &str = "privilege";
+    pub const CREDENTIAL: &str = "credential";
+    pub const CUSTOM: &str = "custom";
+    pub const ALL: [&str; 5] = [STRIKE, RECON, PRIVILEGE, CREDENTIAL, CUSTOM];
+}
+
+/// 动作风险分档词表（与宿主操作风险级别同词汇——CRITICAL 在 agent 工具
+/// 路径由宿主审批卡闸承接，插件侧只做声明与 UI 分档展示）。
+pub mod action_risk {
+    pub const LOW: &str = "low";
+    pub const MEDIUM: &str = "medium";
+    pub const HIGH: &str = "high";
+    pub const CRITICAL: &str = "critical";
+    pub const ALL: [&str; 4] = [LOW, MEDIUM, HIGH, CRITICAL];
+}
+
+/// 动作步骤类型词表（v1 两型：exec = 经挂载入口执行通道发命令 / request =
+/// 直发 HTTP 请求——两者共用占位符模板渲染）。
+pub mod action_step_kind {
+    pub const EXEC: &str = "exec";
+    pub const REQUEST: &str = "request";
+    pub const ALL: [&str; 2] = [EXEC, REQUEST];
+}
+
+/// 动作步骤失败处置词表（abort = 停止后续步 / continue = 记失败继续）。
+pub mod action_on_fail {
+    pub const ABORT: &str = "abort";
+    pub const CONTINUE: &str = "continue";
+    pub const ALL: [&str; 2] = [ABORT, CONTINUE];
+}
+
+/// 动作步骤期望后置条件（v1 = 输出包含子串全命中——诊断巡检喂料面，
+/// 批次五 AI 巡检消费步骤记录）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ActionExpect {
+    #[serde(default)]
+    pub output_contains: Vec<String>,
+}
+
+/// 动作步骤（动作数据文件的执行单元）。args 为参数模板表：exec 型键 =
+/// `cmd`（命令本体，可含占位符）；request 型键 = `url`/`method`/`body` +
+/// `headers`（「Key: Value」多行文本，同入口编辑面形态）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionStep {
+    pub step_id: String,
+    pub title: String,
+    /// exec / request。
+    pub kind: String,
+    #[serde(default)]
+    pub args: BTreeMap<String, String>,
+    #[serde(default)]
+    pub expect: ActionExpect,
+    /// abort / continue。
+    #[serde(default = "default_action_on_fail")]
+    pub on_fail: String,
+}
+
+fn default_action_on_fail() -> String {
+    action_on_fail::ABORT.to_string()
+}
+
+/// 动作定义（`<config>/actions/<action_id>.json`——种子包部署拷贝 +
+/// 用户自造同 schema，与规则/档案同住自有配置目录；数据文件 mtime 热加载
+/// 语义见批次三统一）。数据驱动纪律：动作即数据，新打法入库即可用，
+/// 引擎零动作假设。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionDef {
+    pub schema_version: u32,
+    pub action_id: String,
+    pub title: String,
+    /// strike / recon / privilege / credential / custom。
+    pub category: String,
+    /// low / medium / high / critical。
+    pub risk: String,
+    #[serde(default)]
+    pub note: String,
+    pub steps: Vec<ActionStep>,
+}
+
+impl ActionDef {
+    /// 结构校验（fail-loud——坏动作在装载/运行前被看见，不半执行）。
+    pub fn validate(&self) -> Result<(), String> {
+        crate::native_plugin::validate_bare_name(&self.action_id)
+            .map_err(|e| format!("动作 {} action_id 非法（进文件名）: {e}", self.action_id))?;
+        if !action_category::ALL.contains(&self.category.as_str()) {
+            return Err(format!(
+                "动作 {} category 必须是 {} 之一",
+                self.action_id,
+                action_category::ALL.join("|")
+            ));
+        }
+        if !action_risk::ALL.contains(&self.risk.as_str()) {
+            return Err(format!(
+                "动作 {} risk 必须是 {} 之一",
+                self.action_id,
+                action_risk::ALL.join("|")
+            ));
+        }
+        if self.steps.is_empty() {
+            return Err(format!("动作 {} steps 不能为空", self.action_id));
+        }
+        if self.steps.len() > 32 {
+            return Err(format!("动作 {} steps 超帽（≤32）", self.action_id));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for s in &self.steps {
+            if !action_step_kind::ALL.contains(&s.kind.as_str()) {
+                return Err(format!(
+                    "动作 {} 步骤 {} kind 必须是 {} 之一",
+                    self.action_id,
+                    s.step_id,
+                    action_step_kind::ALL.join("|")
+                ));
+            }
+            if !action_on_fail::ALL.contains(&s.on_fail.as_str()) {
+                return Err(format!(
+                    "动作 {} 步骤 {} on_fail 必须是 {} 之一",
+                    self.action_id,
+                    s.step_id,
+                    action_on_fail::ALL.join("|")
+                ));
+            }
+            if s.title.trim().is_empty() || s.title.chars().count() > 128 {
+                return Err(format!(
+                    "动作 {} 步骤 {} title 必须非空且 ≤128 字符",
+                    self.action_id, s.step_id
+                ));
+            }
+            if s.kind == action_step_kind::REQUEST
+                && s.args.get("url").is_none_or(|u| u.trim().is_empty())
+            {
+                return Err(format!(
+                    "动作 {} 步骤 {} 是 request 型——args.url 必填",
+                    self.action_id, s.step_id
+                ));
+            }
+            if !seen.insert(s.step_id.as_str()) {
+                return Err(format!(
+                    "动作 {} 步骤 step_id 重复: {}",
+                    self.action_id, s.step_id
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// 列表投影（steps 不出列表面——详情面出）。
+    pub fn project(&self) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": self.schema_version,
+            "action_id": self.action_id,
+            "title": self.title,
+            "category": self.category,
+            "risk": self.risk,
+            "note": self.note,
+            "steps_count": self.steps.len(),
+        })
+    }
+}
+
 /// 单遍模板渲染：逐段扫描占位符 `{flag}`/`{target}`/`{token}`，命中即
 /// 换成经 `enc` 编码的值并跳过整段占位符——**替换产物不参与后续匹配**。
 /// 未识别的 `{...}` 原样保留（平台 url 自带 `{}` 字面时不被吞）。
@@ -1289,9 +1544,850 @@ fn render_template(
     out
 }
 
+/// 通用占位符渲染（动作/契约步骤参数模板面）。vars 是变量表——渲染为
+/// 单遍扫描：命中 `{key}`（key ∈ vars）换成值并跳过整段占位符，**替换
+/// 产物不参与后续匹配**（与 render_template 同纪律）；未识别的 `{...}`
+/// 原样保留。值原样替换不编码——编码是落位方职责（url 走 percent、
+/// body 字面）。变量名合法性随数据文件校验面（见管道契约校验）。
+pub fn render_placeholders(template: &str, vars: &BTreeMap<String, String>) -> String {
+    if vars.is_empty() {
+        return template.to_string();
+    }
+    let mut out = String::with_capacity(template.len() + 32);
+    let mut rest = template;
+    loop {
+        match rest.find('{') {
+            None => {
+                out.push_str(rest);
+                break;
+            }
+            Some(pos) => {
+                out.push_str(&rest[..pos]);
+                let tail = &rest[pos..];
+                // 占位符键 ≤64 字符（数据校验面同帽）——窗内找闭合 `}`。
+                let close = tail.find('}').filter(|&i| i <= 65);
+                let hit = close.and_then(|i| {
+                    let key = &tail[1..i];
+                    vars.get(key).map(|v| (v.clone(), i + 1))
+                });
+                match hit {
+                    Some((v, len)) => {
+                        out.push_str(&v);
+                        rest = &tail[len..];
+                    }
+                    None => {
+                        out.push('{');
+                        rest = &tail[1..];
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 动作运行记录 schema 版本。
+pub const ACTION_RUN_SCHEMA_VERSION: u32 = 1;
+
+/// 动作运行单步记录（act_run 落档面——输出按帽截断，全量在现场响应里）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionRunStep {
+    pub step_id: String,
+    pub title: String,
+    pub kind: String,
+    pub ok: bool,
+    /// expect 后置条件判定（true = 满足 / 未声明；false = output_contains 未命中）。
+    pub expect_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    pub output: String,
+    pub output_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// 动作运行记录（`<data>/attack/action_runs/<run_id>.json`——历史持久 +
+/// 帽裁最旧；动作执行是同步的，记录落档供动作面板历史页与审计回查）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionRun {
+    pub schema_version: u32,
+    pub run_id: String,
+    pub action_id: String,
+    pub action_title: String,
+    pub category: String,
+    pub risk: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    pub started_ms: u64,
+    pub finished_ms: u64,
+    pub ok: bool,
+    pub steps: Vec<ActionRunStep>,
+}
+
+impl ActionRun {
+    /// 历史投影（steps 不出列表页——详情面出）。
+    pub fn project(&self) -> serde_json::Value {
+        serde_json::json!({
+            "run_id": self.run_id,
+            "action_id": self.action_id,
+            "action_title": self.action_title,
+            "category": self.category,
+            "risk": self.risk,
+            "entry_id": self.entry_id,
+            "target_id": self.target_id,
+            "started_ms": self.started_ms,
+            "finished_ms": self.finished_ms,
+            "ok": self.ok,
+            "steps_count": self.steps.len(),
+        })
+    }
+}
+
+/// 流水线步骤类型词表（批次三 B——动作两型上加声明位）：exec = 经入口
+/// 执行通道发命令 / request = 直发 HTTP（执行臂本批落地）；script = 操作机
+/// 本地脚本（D6 接入缝，批次 D 落地执行臂）/ harvest = 缴获收割（批次 E
+/// 接线）——后两型契约可声明，pipe_run 前置诚实拒（不半执行）。
+pub mod pipe_step_kind {
+    pub const EXEC: &str = "exec";
+    pub const REQUEST: &str = "request";
+    pub const SCRIPT: &str = "script";
+    pub const HARVEST: &str = "harvest";
+    pub const ALL: [&str; 4] = [EXEC, REQUEST, SCRIPT, HARVEST];
+}
+
+/// 流水线运行实例状态词表（running = 步进中 / done = 全步成功 /
+/// failed = 有步败 / cancelled = 取消或急停中止）。
+pub mod pipe_run_status {
+    pub const RUNNING: &str = "running";
+    pub const DONE: &str = "done";
+    pub const FAILED: &str = "failed";
+    pub const CANCELLED: &str = "cancelled";
+    /// 值域清单（schema 文档面；Rust 侧无 validate 消费点——终态是
+    /// worker 收口单向推导，不校验）。
+    #[allow(dead_code)]
+    pub const ALL: [&str; 4] = [RUNNING, DONE, FAILED, CANCELLED];
+}
+
+/// 流水线契约占位符单一真相源（D2 拍板七键）——pipe_validate 按此表 +
+/// 契约声明 vars 查占位符拼写；表外占位符 = 拒存（typo 保存时被看见，
+/// 不静默留字面）。payload_base/payload_token 属载荷分发面（批次 D 注入
+/// 真实值——本批运行期原样保留 + 诚实注记）。cmd = exec 步调用方命令
+/// 注入位（运行期由 cmd 参数填）。
+pub const PIPE_PLACEHOLDERS_KNOWN: [&str; 7] = [
+    "target",
+    "target_host",
+    "entry_id",
+    "flag_dir",
+    "payload_base",
+    "payload_token",
+    "round",
+];
+
+/// 流水线步骤期望后置条件（输出包含子串全命中 + 可选期望状态码）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PipeExpect {
+    #[serde(default)]
+    pub output_contains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expects_code: Option<u16>,
+}
+
+/// 流水线步骤（契约执行单元）。args 为参数模板表：exec 型键 = `cmd`；
+/// request 型键 = `url`/`method`/`body`/`headers`/`timeout_secs`。degrade
+/// 为声明降级链 v1 = `["retry:N"]`（N 1..=10——步败重试 N 次；备用端点/
+/// 备用方式两臂 schema 预留，执行面批次五随 AI 代班落地）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipeStep {
+    pub step_id: String,
+    pub title: String,
+    /// exec / request / script / harvest。
+    pub kind: String,
+    #[serde(default)]
+    pub args: BTreeMap<String, String>,
+    #[serde(default)]
+    pub expect: PipeExpect,
+    /// abort / continue。
+    #[serde(default = "default_action_on_fail")]
+    pub on_fail: String,
+    #[serde(default)]
+    pub degrade: Vec<String>,
+}
+
+/// 流水线契约（`<config>/pipes/<pipe_id>.json`——pipe_save 保存即校验，
+/// 非法拒存；手编文件走 pipe_list 装载同 fail-loud 列 errors）。扇出 =
+/// 契约 × 目标清单，每目标一个运行实例（执行实例控制面）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipeDef {
+    pub schema_version: u32,
+    pub pipe_id: String,
+    pub title: String,
+    /// low / medium / high / critical（UI 分档展示；宿主审批闸照常）。
+    pub risk: String,
+    #[serde(default)]
+    pub note: String,
+    /// 契约声明的调用方变量名（{user}/{pass} 类——占位符校验放行集；
+    /// 运行期由调用方 vars 注入，未注入原样保留 + 诚实注记）。
+    #[serde(default)]
+    pub vars: Vec<String>,
+    pub steps: Vec<PipeStep>,
+}
+
+/// 扫描文本里的 `{ident}` 占位符（ident = 小写开头的 `[a-z_][a-z0-9_]*`；
+/// `${ident}` shell 变量语法豁免——花括号紧随 `$` 不算占位符）。占位符
+/// 校验与渲染共用此口径：大写/花体不是占位符（字面保留），args 模板里
+/// 写小写花括号串（如 flag{} 样例字面）会被当占位符——契约模板按约定
+/// 不放字面样例。
+pub fn scan_placeholders(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '{' && (i == 0 || chars[i - 1] != '$') {
+            let mut j = i + 1;
+            let mut name = String::new();
+            while j < chars.len()
+                && name.chars().count() < 64
+                && (chars[j].is_ascii_alphanumeric() || chars[j] == '_')
+            {
+                name.push(chars[j]);
+                j += 1;
+            }
+            let ident_ok = name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase() || c == '_');
+            if ident_ok && j < chars.len() && chars[j] == '}' {
+                out.push(name);
+                i = j; // 循环尾 +1 = 跳过闭括号
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+impl PipeDef {
+    /// 结构校验（fail-loud——pipe_save 保存即校验非法拒存；手编文件装载
+    /// 时同此口径）。占位符全查：args 模板里每个 `{ident}` 必须在已知表
+    /// ∪ 契约声明 vars ∪ {cmd} 内（script 型步额外放行运行期注入位
+    /// {payload_path}）。
+    pub fn validate(&self) -> Result<(), String> {
+        crate::native_plugin::validate_bare_name(&self.pipe_id)
+            .map_err(|e| format!("契约 {} pipe_id 非法（进文件名）: {e}", self.pipe_id))?;
+        if self.title.trim().is_empty() || self.title.chars().count() > 128 {
+            return Err(format!("契约 {} title 必须非空且 ≤128 字符", self.pipe_id));
+        }
+        if !action_risk::ALL.contains(&self.risk.as_str()) {
+            return Err(format!(
+                "契约 {} risk 必须是 {} 之一",
+                self.pipe_id,
+                action_risk::ALL.join("|")
+            ));
+        }
+        if self.steps.is_empty() {
+            return Err(format!("契约 {} steps 不能为空", self.pipe_id));
+        }
+        if self.steps.len() > 32 {
+            return Err(format!("契约 {} steps 超帽（≤32）", self.pipe_id));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for s in &self.steps {
+            if !pipe_step_kind::ALL.contains(&s.kind.as_str()) {
+                return Err(format!(
+                    "契约 {} 步骤 {} kind 必须是 {} 之一",
+                    self.pipe_id,
+                    s.step_id,
+                    pipe_step_kind::ALL.join("|")
+                ));
+            }
+            if !action_on_fail::ALL.contains(&s.on_fail.as_str()) {
+                return Err(format!(
+                    "契约 {} 步骤 {} on_fail 必须是 {} 之一",
+                    self.pipe_id, s.step_id, s.on_fail
+                ));
+            }
+            if s.title.trim().is_empty() || s.title.chars().count() > 128 {
+                return Err(format!(
+                    "契约 {} 步骤 {} title 必须非空且 ≤128 字符",
+                    self.pipe_id, s.step_id
+                ));
+            }
+            if s.kind == pipe_step_kind::REQUEST
+                && s.args.get("url").is_none_or(|u| u.trim().is_empty())
+            {
+                return Err(format!(
+                    "契约 {} 步骤 {} 是 request 型——args.url 必填",
+                    self.pipe_id, s.step_id
+                ));
+            }
+            if s.degrade.len() > 1 {
+                return Err(format!(
+                    "契约 {} 步骤 {} degrade 降级链 v1 仅支持单条 retry:N（备用端点/备用方式臂批次五随 AI 代班落地）",
+                    self.pipe_id, s.step_id
+                ));
+            }
+            for d in &s.degrade {
+                let n = d
+                    .strip_prefix("retry:")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .ok_or_else(|| {
+                        format!(
+                            "契约 {} 步骤 {} degrade 项非法: {d}（v1 语法 = retry:N，N 整数）",
+                            self.pipe_id, s.step_id
+                        )
+                    })?;
+                if !(1..=10).contains(&n) {
+                    return Err(format!(
+                        "契约 {} 步骤 {} degrade retry:N 的 N 越域（1..=10，现 {n}）",
+                        self.pipe_id, s.step_id
+                    ));
+                }
+            }
+            if !seen.insert(s.step_id.as_str()) {
+                return Err(format!(
+                    "契约 {} 步骤 step_id 重复: {}",
+                    self.pipe_id, s.step_id
+                ));
+            }
+        }
+        let mut allow: std::collections::BTreeSet<&str> =
+            PIPE_PLACEHOLDERS_KNOWN.iter().copied().collect();
+        allow.insert("cmd");
+        for v in &self.vars {
+            crate::native_plugin::validate_bare_name(v)
+                .map_err(|e| format!("契约 {} 声明变量 {v} 非法: {e}", self.pipe_id))?;
+            allow.insert(v.as_str());
+        }
+        for s in &self.steps {
+            // script 型运行期注入位：{payload_path}（script_execute 落临时
+            // 文件后注入实际路径）——仅 script 型步合法，其余型仍拒。
+            let mut allow_step = allow.clone();
+            if s.kind == pipe_step_kind::SCRIPT {
+                allow_step.insert("payload_path");
+            }
+            for (k, val) in &s.args {
+                for ph in scan_placeholders(val) {
+                    if !allow_step.contains(ph.as_str()) {
+                        return Err(format!(
+                            "契约 {} 步骤 {} args.{k} 含未知占位符 {{{ph}}}——已知表 {} + 声明 vars（{}）；字面花括号样例不要写进模板",
+                            self.pipe_id,
+                            s.step_id,
+                            PIPE_PLACEHOLDERS_KNOWN.join("/"),
+                            self.vars.join("/")
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 列表投影（steps 不出列表面——详情面出）。
+    pub fn project(&self) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": self.schema_version,
+            "pipe_id": self.pipe_id,
+            "title": self.title,
+            "risk": self.risk,
+            "note": self.note,
+            "vars": self.vars,
+            "steps_count": self.steps.len(),
+        })
+    }
+}
+
+pub const PIPE_RUN_SCHEMA_VERSION: u32 = 1;
+
+/// 流水线运行实例单步记录（attempts 记声明降级链实耗次数——含首发）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipeRunStep {
+    pub step_id: String,
+    pub title: String,
+    pub kind: String,
+    pub ok: bool,
+    pub expect_ok: bool,
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    pub output: String,
+    pub output_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// 流水线运行实例（执行实例控制面：pipe_runs 历史 + pipe_cancel 句柄 +
+/// pipe_run_get 进度/详情；每步完成即写透——运行中可读进度）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipeRun {
+    pub schema_version: u32,
+    pub run_id: String,
+    pub pipe_id: String,
+    pub pipe_title: String,
+    pub risk: String,
+    /// running / done / failed / cancelled。
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    pub steps_total: u32,
+    pub started_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<u64>,
+    pub ok: bool,
+    pub steps: Vec<PipeRunStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+impl PipeRun {
+    /// 历史投影（steps 不出列表页——详情面出）。
+    pub fn project(&self) -> serde_json::Value {
+        serde_json::json!({
+            "run_id": self.run_id,
+            "pipe_id": self.pipe_id,
+            "pipe_title": self.pipe_title,
+            "risk": self.risk,
+            "status": self.status,
+            "entry_id": self.entry_id,
+            "target_id": self.target_id,
+            "steps_total": self.steps_total,
+            "steps_done": self.steps.len(),
+            "started_ms": self.started_ms,
+            "finished_ms": self.finished_ms,
+            "ok": self.ok,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 周期调度 + 行动计划（批次 C——调度表/计划表同数据文件语义：保存即校验 +
+// mtime 热重载，执行中用已加载版本、下一轮生效）
+// ---------------------------------------------------------------------------
+
+pub const SCHED_SCHEMA_VERSION: u32 = 1;
+
+/// 调度触发三型词表。
+pub mod sched_kind {
+    /// 轮次锚定（档案 RoundAnchor + 轮内偏移；维护窗口避让推迟到窗口尾）。
+    pub const ROUND: &str = "round_anchored";
+    /// 固定间隔（装载即重臂——锚点 = 装载/启用时刻，历史欠账不补）。
+    pub const INTERVAL: &str = "interval";
+    /// 事件触发（重置疑似 → 冷却窗口内自动重打）。
+    pub const EVENT_RESET: &str = "event_reset";
+    pub const ALL: [&str; 3] = [ROUND, INTERVAL, EVENT_RESET];
+}
+
+/// 调度触发参数域（保存即校验硬闸——防风暴/防漂移配置）。
+pub const SCHED_INTERVAL_MIN_SECS: u64 = 30;
+pub const SCHED_INTERVAL_MAX_SECS: u64 = 86_400;
+pub const SCHED_OFFSET_MAX_SECS: u64 = 86_400;
+pub const SCHED_COOLDOWN_MAX_SECS: u64 = 86_400;
+
+/// 调度条目（schedules.json 单条）。计划挂靠 = 免审自动化存在的唯一凭证
+/// （红线：启用必须挂 approved 计划——无批拒臂）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Schedule {
+    #[serde(default = "default_sched_schema_version")]
+    pub schema_version: u32,
+    pub sched_id: String,
+    pub title: String,
+    pub kind: String,
+    /// 运行闸（启用走 schedule_enable——计划批准闸在臂上，保存恒 false；
+    /// default 兼容工具入参省略形态）。
+    #[serde(default)]
+    pub enabled: bool,
+    /// 挂靠计划（enable 闸验 approved 且 cover 含本调度）。
+    pub plan_id: String,
+    /// 发什么：流水线契约 + 扇出目标/入口 + 调用方变量（fire = pipe_run 同参）。
+    pub pipe_id: String,
+    pub target_ids: Vec<String>,
+    #[serde(default)]
+    pub entry_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub vars: BTreeMap<String, String>,
+    /// round_anchored：轮内偏移秒（0 = 轮首发车；落维护窗口推迟到窗口尾）。
+    #[serde(default)]
+    pub round_offset_secs: u64,
+    /// interval：间隔秒。
+    #[serde(default)]
+    pub interval_secs: u64,
+    /// event_reset：冷却秒（窗口内重复重置疑似不再排队）。
+    #[serde(default)]
+    pub cooldown_secs: u64,
+    // ---- 引擎写回运行态（操作员手写可省——热重载/引擎回写兼容）----
+    /// 上次发车点消费毫秒（引擎回写；**成败同记**——last_result 区分成败；
+    /// 发车点一次性消费，闸拒不会逐 tick 重试）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fired_ms: Option<u64>,
+    /// round_anchored 型上次发车点所属轮次（引擎回写；成败同记；缺席 =
+    /// 从未到点消费）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_round_fired: Option<u64>,
+    /// 最近一次发车摘要（run_ids / 错误原文——诚实面；引擎回写）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_result: Option<serde_json::Value>,
+}
+
+fn default_sched_schema_version() -> u32 {
+    SCHED_SCHEMA_VERSION
+}
+
+impl Schedule {
+    /// 字段域校验（装载与保存**共用单一真相源**）：词表/参数域/挂靠形态全查。
+    /// 不含「草稿闸」——装载期启用中调度是引擎回写的盘上常态（enable 后
+    /// save_schedules 落盘），enabled 闸只在工具保存路径生效。
+    pub fn validate_fields(&self) -> Result<(), String> {
+        if self.schema_version != SCHED_SCHEMA_VERSION {
+            return Err(format!(
+                "调度 {} schema_version={}：本引擎只认 v{SCHED_SCHEMA_VERSION}",
+                self.sched_id, self.schema_version
+            ));
+        }
+        crate::native_plugin::validate_bare_name(&self.sched_id)
+            .map_err(|e| format!("sched_id 非法: {e}"))?;
+        if self.title.trim().is_empty() || self.title.chars().count() > 128 {
+            return Err(format!("调度 {} title 必须非空且 ≤128 字符", self.sched_id));
+        }
+        if !sched_kind::ALL.contains(&self.kind.as_str()) {
+            return Err(format!(
+                "调度 {} kind 必须是 {} 之一",
+                self.sched_id,
+                sched_kind::ALL.join("|")
+            ));
+        }
+        crate::native_plugin::validate_bare_name(&self.plan_id)
+            .map_err(|e| format!("调度 {} plan_id 非法: {e}", self.sched_id))?;
+        crate::native_plugin::validate_bare_name(&self.pipe_id)
+            .map_err(|e| format!("调度 {} pipe_id 非法: {e}", self.sched_id))?;
+        if self.target_ids.is_empty() || self.target_ids.len() > 16 {
+            return Err(format!(
+                "调度 {} target_ids 必须 1..=16 条（扇出帽对齐 pipe_run）",
+                self.sched_id
+            ));
+        }
+        match self.kind.as_str() {
+            sched_kind::ROUND if self.round_offset_secs > SCHED_OFFSET_MAX_SECS => {
+                return Err(format!(
+                    "调度 {} round_offset_secs 越域（≤{SCHED_OFFSET_MAX_SECS}）",
+                    self.sched_id
+                ));
+            }
+            sched_kind::INTERVAL
+                if !(SCHED_INTERVAL_MIN_SECS..=SCHED_INTERVAL_MAX_SECS)
+                    .contains(&self.interval_secs) =>
+            {
+                return Err(format!(
+                    "调度 {} interval_secs 越域（{SCHED_INTERVAL_MIN_SECS}..={SCHED_INTERVAL_MAX_SECS} 秒——下限防风暴）",
+                    self.sched_id
+                ));
+            }
+            sched_kind::EVENT_RESET if self.cooldown_secs > SCHED_COOLDOWN_MAX_SECS => {
+                return Err(format!(
+                    "调度 {} cooldown_secs 越域（≤{SCHED_COOLDOWN_MAX_SECS}）",
+                    self.sched_id
+                ));
+            }
+            _ => {}
+        }
+        for v in self.vars.keys() {
+            crate::native_plugin::validate_bare_name(v)
+                .map_err(|e| format!("调度 {} 声明变量 {v} 非法: {e}", self.sched_id))?;
+        }
+        Ok(())
+    }
+
+    /// 保存即校验（schedule_save 同源）：字段域 + 草稿闸（enabled 必 false
+    /// ——启用走 schedule_enable 臂，计划批准闸在臂上）。
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_fields()?;
+        if self.enabled {
+            return Err(format!(
+                "调度 {} enabled 必须为 false（草稿保存；启用走 schedule_enable——计划批准闸在臂上）",
+                self.sched_id
+            ));
+        }
+        Ok(())
+    }
+
+    /// 列表投影（运行态在场——调度器停走原因见 schedule_list 投影）。
+    pub fn project(&self) -> serde_json::Value {
+        serde_json::json!({
+            "sched_id": self.sched_id,
+            "title": self.title,
+            "kind": self.kind,
+            "enabled": self.enabled,
+            "plan_id": self.plan_id,
+            "pipe_id": self.pipe_id,
+            "targets": self.target_ids.len(),
+            "entry_id": self.entry_id,
+            "last_fired_ms": self.last_fired_ms,
+            "last_round_fired": self.last_round_fired,
+            "last_result": self.last_result,
+        })
+    }
+}
+
+pub const PLAN_SCHEMA_VERSION: u32 = 1;
+
+/// 行动计划状态词表。
+pub mod plan_status {
+    /// 已提案（待批）。
+    pub const PROPOSED: &str = "proposed";
+    /// 已批准（免审自动化凭证）。
+    pub const APPROVED: &str = "approved";
+    /// 已撤销（操作员撤 / 被新批准计划覆盖自动撤）。
+    pub const REVOKED: &str = "revoked";
+    /// 已失效（赛后归档整体失效）。
+    pub const INVALID: &str = "invalid";
+    pub const ALL: [&str; 4] = [PROPOSED, APPROVED, REVOKED, INVALID];
+}
+
+/// 行动计划（plans.json 单条）——批量预授权凭证：批准即对 cover 清单内的
+/// 调度放行免逐发审批；全程 key_event 留痕；超计划动作照走逐发。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Plan {
+    #[serde(default = "default_plan_schema_version")]
+    pub schema_version: u32,
+    /// 计划号（缺席/空串 = plan_save 臂自动生成——工具入参省略形态与数据
+    /// 文件同解；盘上条目漏写仍被 validate 的裸名闸诚实拒）。
+    #[serde(default)]
+    pub plan_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub note: String,
+    /// 覆盖的调度 id 清单（enable 闸验在场；批准时覆盖面交集旧批自动撤）。
+    #[serde(default)]
+    pub cover: Vec<String>,
+    /// 凭证态（引擎管理——plan_save 恒 proposed；default 兼容工具入参形态）。
+    #[serde(default)]
+    pub status: String,
+    /// 批准留痕（at_ms + 操作员署名）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved: Option<serde_json::Value>,
+    /// 撤销/失效留痕（reason 必带）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked: Option<serde_json::Value>,
+    #[serde(default)]
+    pub created_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_ms: Option<u64>,
+}
+
+fn default_plan_schema_version() -> u32 {
+    PLAN_SCHEMA_VERSION
+}
+
+impl Plan {
+    /// 结构校验（plan_save 同源；状态机转移在 engine 臂）。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != PLAN_SCHEMA_VERSION {
+            return Err(format!(
+                "计划 {} schema_version={}：本引擎只认 v{PLAN_SCHEMA_VERSION}",
+                self.plan_id, self.schema_version
+            ));
+        }
+        crate::native_plugin::validate_bare_name(&self.plan_id)
+            .map_err(|e| format!("plan_id 非法: {e}"))?;
+        if self.title.trim().is_empty() || self.title.chars().count() > 128 {
+            return Err(format!("计划 {} title 必须非空且 ≤128 字符", self.plan_id));
+        }
+        if !plan_status::ALL.contains(&self.status.as_str()) {
+            return Err(format!(
+                "计划 {} status 必须是 {} 之一",
+                self.plan_id,
+                plan_status::ALL.join("|")
+            ));
+        }
+        for c in &self.cover {
+            crate::native_plugin::validate_bare_name(c)
+                .map_err(|e| format!("计划 {} cover 项 {c} 非法: {e}", self.plan_id))?;
+        }
+        Ok(())
+    }
+
+    /// 列表投影。
+    pub fn project(&self) -> serde_json::Value {
+        serde_json::json!({
+            "plan_id": self.plan_id,
+            "title": self.title,
+            "note": self.note,
+            "cover": self.cover,
+            "status": self.status,
+            "approved": self.approved,
+            "revoked": self.revoked,
+            "created_ms": self.created_ms,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 载荷库 + 分发服务 + 情报库（批次 D）
+// ---------------------------------------------------------------------------
+
+pub const PAYLOAD_SCHEMA_VERSION: u32 = 1;
+
+/// 载荷单条体积帽（1 MiB——脚本/小件库；不是固件仓库，截在此诚实报错）。
+pub const PAYLOAD_MAX_BYTES: usize = 1024 * 1024;
+
+/// 拉取/敲门 token 长度（hex 字符数——256 位摘要空间取前 40 位十六进制）。
+pub const PAYLOAD_TOKEN_HEX_LEN: usize = 40;
+
+/// 敲门开放窗口秒数（/k/ 命中后源 IP 可拉取 /p/ 的时长；进程内存态）。
+pub const PAYLOAD_KNOCK_WINDOW_SECS: u64 = 300;
+
+/// 分发服务默认监听口（payload_serve 显式 port=0 走系统临时口）。
+pub const PAYLOAD_DEFAULT_PORT: u16 = 47777;
+
+/// 载荷库条目（payloads/manifest.json 清单单条 + payloads/blobs/<sha256>
+/// 内容寻址 blob）。payload_id 是操作员引用名；sha256 是 blob 真相——同
+/// 内容多 id 共享同一 blob，移除按引用计数（最后一引用才删盘）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PayloadEntry {
+    pub payload_id: String,
+    pub sha256: String,
+    pub size: u64,
+    #[serde(default)]
+    pub note: String,
+    pub added_ms: u64,
+}
+
+impl PayloadEntry {
+    /// 条目校验（装载与写入口共用——manifest 是引擎写入面，手编文件
+    /// 装载同口径诚实拒）。
+    pub fn validate(&self) -> Result<(), String> {
+        crate::native_plugin::validate_bare_name(&self.payload_id)
+            .map_err(|e| format!("payload_id 非法: {e}"))?;
+        if self.sha256.len() != 64 || !self.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "载荷 {} sha256 必须是 64 位十六进制",
+                self.payload_id
+            ));
+        }
+        if self.size == 0 {
+            return Err(format!("载荷 {} size 必须大于 0", self.payload_id));
+        }
+        Ok(())
+    }
+
+    /// 列表投影（sha256 截前 16 位——完整性真相在 blob 文件名，展示层短哈希）。
+    pub fn project(&self) -> serde_json::Value {
+        serde_json::json!({
+            "payload_id": self.payload_id,
+            "sha256": self.sha256,
+            "sha16": &self.sha256[..16],
+            "size": self.size,
+            "note": self.note,
+            "added_ms": self.added_ms,
+        })
+    }
+}
+
+/// 脚本临时文件扩展名（script 步/script_run 共用）：缺省 bin（sh 不挑
+/// 后缀）；cmd 形态必须 bat/cmd（Windows 批处理按扩展名认执行语义）。
+pub fn script_ext_valid(ext: &str) -> Result<(), String> {
+    if ext.is_empty() || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(format!(
+            "ext 非法: {ext}（只放行字母数字——防路径拼接；cmd 形态给 bat）"
+        ));
+    }
+    Ok(())
+}
+
+pub const PAYLOAD_SERVER_SCHEMA_VERSION: u32 = 1;
+
+/// 分发服务持久化状态（data_root/payload_server.json）——重启恢复上次
+/// 启停态（enabled=true → supervisor 接管监听）；token/knock_token 首次
+/// 启用时生成，数据文件在场即复用（轮换 = 手删该文件后重新 serve）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PayloadServerState {
+    pub schema_version: u32,
+    pub enabled: bool,
+    pub port: u16,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub knock_token: String,
+}
+
+pub const INTEL_SCHEMA_VERSION: u32 = 1;
+
+/// 情报条目（intel.json 单条）——指纹匹配键 → CVE → POC 载荷引用 → 攻击
+/// 候选（「指纹→打法」机械主干：recon/probe 指纹集喂 intel_match 出候选；
+/// AI 选型接入点批次五；在线源检索批次五）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntelEntry {
+    pub intel_id: String,
+    pub title: String,
+    /// CVE 编号（可空——打法不一定挂 CVE）。
+    #[serde(default)]
+    pub cve: String,
+    /// 指纹匹配键（≥1 条；匹配口径 = 双向大小写不敏感子串——输入指纹
+    /// 含键或键含输入指纹都算命中，Web 根指纹粗粒度可用）。
+    pub fingerprints: Vec<String>,
+    /// POC 载荷引用（payload_id 或外部脚本名——候选只给引用不自动执行）。
+    #[serde(default)]
+    pub poc_ref: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub added_ms: u64,
+}
+
+impl IntelEntry {
+    /// 条目校验（intel_add 与 intel.json 装载同源——手编热重载同口径诚实拒）。
+    pub fn validate(&self) -> Result<(), String> {
+        crate::native_plugin::validate_bare_name(&self.intel_id)
+            .map_err(|e| format!("intel_id 非法: {e}"))?;
+        if self.title.trim().is_empty() || self.title.chars().count() > 128 {
+            return Err(format!("情报 {} title 必须非空且 ≤128 字符", self.intel_id));
+        }
+        if self.fingerprints.is_empty() {
+            return Err(format!(
+                "情报 {} fingerprints 必须 ≥1 条（无匹配键的条目不可命中）",
+                self.intel_id
+            ));
+        }
+        for f in &self.fingerprints {
+            if f.trim().is_empty() || f.chars().count() > 128 {
+                return Err(format!(
+                    "情报 {} fingerprint 必须非空且 ≤128 字符: {f}",
+                    self.intel_id
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// 列表/候选投影。
+    pub fn project(&self) -> serde_json::Value {
+        serde_json::json!({
+            "intel_id": self.intel_id,
+            "title": self.title,
+            "cve": self.cve,
+            "fingerprints": self.fingerprints,
+            "poc_ref": self.poc_ref,
+            "note": self.note,
+            "added_ms": self.added_ms,
+        })
+    }
+}
+
 /// percent-encoding（RFC 3986）：unreserved `A-Z a-z 0-9 - _ . ~` 之外
 /// 全部按 UTF-8 字节编成 `%XX` 大写十六进制。
-fn percent_encode(v: &str) -> String {
+pub fn percent_encode(v: &str) -> String {
     let mut out = String::with_capacity(v.len());
     for b in v.bytes() {
         match b {

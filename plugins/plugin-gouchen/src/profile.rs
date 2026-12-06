@@ -47,6 +47,38 @@ impl RoundAnchor {
         let round = self.current_round(at_ms)?;
         Some(self.start_ms + round * self.duration_secs * 1000)
     }
+
+    /// 第 round 轮的轮首毫秒（round ≥ 1）。
+    pub fn round_start_ms(&self, round: u64) -> u64 {
+        self.start_ms + (round - 1) * self.duration_secs * 1000
+    }
+
+    /// 维护窗口避让：发车偏移落窗口内 → 推迟到窗口尾（同轮内补发语义）。
+    /// 无窗口 = 原偏移原样返回。
+    pub fn fire_offset_secs(&self, offset_secs: u64, m: Option<&MaintenanceWindow>) -> u64 {
+        match m {
+            None => offset_secs,
+            Some(w) => {
+                let w_start = w.offset_secs;
+                let w_end = w.offset_secs + w.duration_secs;
+                if offset_secs >= w_start && offset_secs < w_end {
+                    w_end
+                } else {
+                    offset_secs
+                }
+            }
+        }
+    }
+}
+
+/// 维护窗口（scoring.round.maintenance——轮内锚定：窗口起点 = 轮边界 +
+/// 轮内偏移；窗口内不发车，发车点落窗推迟到窗口尾）。缺省无窗口。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaintenanceWindow {
+    /// 轮内偏移秒。
+    pub offset_secs: u64,
+    /// 窗口时长秒。
+    pub duration_secs: u64,
 }
 
 /// 解析后的赛制档案。
@@ -72,8 +104,12 @@ pub struct Profile {
     pub scan_root_default: Option<String>,
     /// environment["排除目录"]（排除前缀，正斜杠 + 尾斜杠归一）。
     pub exclude_prefixes: Vec<String>,
+    /// environment["得分物路径"]（占位符 {flag_dir} 解析源；None = 未声明）。
+    pub flag_dir_hint: Option<String>,
     /// scoring.round 锚点（None = 档案未声明轮次结构）。
     pub round: Option<RoundAnchor>,
+    /// scoring.round.maintenance 维护窗口（None = 无窗口——发车点不避让）。
+    pub maintenance: Option<MaintenanceWindow>,
 }
 
 /// 档案 JSON 解析 + 校验（fail-loud：坏档案必须被人看见，不静默降默认）。
@@ -140,11 +176,17 @@ pub fn parse_profile(raw: &str, source_name: &str) -> Result<Profile, String> {
         }
     }
 
-    // 环境按键消费：扫描根默认 + 排除目录。
+    // 环境按键消费：扫描根默认 + 排除目录 + 得分物路径（动作/契约占位符
+    // {flag_dir} 的解析源——缺席 = 占位符原样保留）。
     let scan_root_default = environment
         .get("扫描根默认")
         .and_then(|x| x.as_str())
         .map(|s| s.replace('\\', "/"));
+    let flag_dir_hint = environment
+        .get("得分物路径")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let mut exclude_prefixes = Vec::new();
     if let Some(list) = environment.get("排除目录") {
         let arr = list
@@ -188,6 +230,38 @@ pub fn parse_profile(raw: &str, source_name: &str) -> Result<Profile, String> {
         }
     };
 
+    // 维护窗口：round 段可选 maintenance（半配 = 档案破损诚实拒；缺席/null
+    // = 无窗口）。两键均收数字秒或时长串（"300s"/"5m"——与轮次时长同解析）。
+    let maintenance = match round
+        .as_ref()
+        .and_then(|_| scoring.get("round"))
+        .map(|r| r.get("maintenance"))
+    {
+        None | Some(None) | Some(Some(serde_json::Value::Null)) => None,
+        Some(Some(m)) => {
+            let m = m.as_object().ok_or_else(|| {
+                format!("档案 {source_name} scoring.round.maintenance 必须是对象")
+            })?;
+            let off_v = m.get("轮内偏移").ok_or_else(|| {
+                format!("档案 {source_name} scoring.round.maintenance 缺 轮内偏移")
+            })?;
+            let dur_v = m.get("窗口时长").ok_or_else(|| {
+                format!("档案 {source_name} scoring.round.maintenance 缺 窗口时长")
+            })?;
+            let offset_secs = parse_secs_value(off_v, source_name, "maintenance.轮内偏移")?;
+            let duration_secs = parse_secs_value(dur_v, source_name, "maintenance.窗口时长")?;
+            if duration_secs == 0 {
+                return Err(format!(
+                    "档案 {source_name} scoring.round.maintenance 窗口时长必须为正"
+                ));
+            }
+            Some(MaintenanceWindow {
+                offset_secs,
+                duration_secs,
+            })
+        }
+    };
+
     Ok(Profile {
         profile_version: version as u32,
         profile_id: profile_id.to_string(),
@@ -197,9 +271,25 @@ pub fn parse_profile(raw: &str, source_name: &str) -> Result<Profile, String> {
         actions,
         terminology,
         scan_root_default,
+        flag_dir_hint,
         exclude_prefixes,
         round,
+        maintenance,
     })
+}
+
+/// 维护窗口秒值解析（数字 = 秒；字符串 = 时长形态走 parse_duration_secs）。
+fn parse_secs_value(v: &serde_json::Value, source_name: &str, key: &str) -> Result<u64, String> {
+    match v {
+        serde_json::Value::Number(n) => n
+            .as_u64()
+            .ok_or_else(|| format!("档案 {source_name} scoring.round.{key} 必须是非负整数秒: {n}")),
+        serde_json::Value::String(s) => parse_duration_secs(s)
+            .map_err(|e| format!("档案 {source_name} scoring.round.{key}: {e}")),
+        _ => Err(format!(
+            "档案 {source_name} scoring.round.{key} 必须是秒数（数字或 \"300s\"/\"5m\" 形态）"
+        )),
+    }
 }
 
 /// 排除前缀归一：反斜杠转正斜杠、去头斜杠、保尾斜杠（前缀语义）。

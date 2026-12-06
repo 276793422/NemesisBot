@@ -103,6 +103,17 @@ impl StorePaths {
         self.attack_dir.join("entries")
     }
 
+    /// 动作运行史（`<attack>/action_runs/<run_id>.json`——act_run 落档面）。
+    pub fn action_runs_dir(&self) -> PathBuf {
+        self.attack_dir.join("action_runs")
+    }
+
+    /// 流水线运行实例（`<attack>/pipe_runs/<run_id>.json`——pipe_run 落档
+    /// 面，每步完成写透：运行中可读进度）。
+    pub fn pipe_runs_dir(&self) -> PathBuf {
+        self.attack_dir.join("pipe_runs")
+    }
+
     /// 缴获目录（批次 C——元数据 + 内容旁车同树平文件）。
     pub fn captures_dir(&self) -> PathBuf {
         self.attack_dir.join("captures")
@@ -134,6 +145,36 @@ impl StorePaths {
         self.data_root.join("archives")
     }
 
+    /// 载荷库根（批次 D——data_root 层：操作机工具料，随数据集归档不删）。
+    pub fn payloads_dir(&self) -> PathBuf {
+        self.data_root.join("payloads")
+    }
+
+    /// 内容寻址 blob 目录（payloads/blobs/<sha256>）。
+    pub fn payload_blobs_dir(&self) -> PathBuf {
+        self.payloads_dir().join("blobs")
+    }
+
+    /// blob 文件（sha256 hex64 为文件名——路径穿越不可行：调用方先过 hex 闸）。
+    pub fn payload_blob_file(&self, sha256: &str) -> PathBuf {
+        self.payload_blobs_dir().join(sha256)
+    }
+
+    /// 脚本执行临时目录（script 步/script_run blob 落点，跑完即清）。
+    pub fn payload_tmp_dir(&self) -> PathBuf {
+        self.payloads_dir().join("tmp")
+    }
+
+    /// 载荷清单文件（payloads/manifest.json）。
+    pub fn payload_manifest_file(&self) -> PathBuf {
+        self.payloads_dir().join("manifest.json")
+    }
+
+    /// 分发服务状态文件（data_root/payload_server.json——重启恢复上次启停态）。
+    pub fn payload_server_file(&self) -> PathBuf {
+        self.data_root.join("payload_server.json")
+    }
+
     /// 建全目录树（幂等）。
     pub fn ensure(&self) -> Result<(), String> {
         for d in [
@@ -145,6 +186,8 @@ impl StorePaths {
             self.recons_dir(),
             self.probes_dir(),
             self.entries_dir(),
+            self.action_runs_dir(),
+            self.pipe_runs_dir(),
             self.captures_dir(),
             self.flags_dir(),
         ] {
@@ -157,7 +200,29 @@ impl StorePaths {
 
 fn write_json_pretty<T: serde::Serialize>(path: &Path, v: &T) -> Result<(), String> {
     let s = serde_json::to_string_pretty(v).map_err(|e| format!("序列化失败: {e}"))?;
-    std::fs::write(path, s).map_err(|e| format!("写盘失败 {}: {e}", path.display()))
+    // 原子落盘：先写同目录临时文件再改名就位。运行实例走「每步写透」语义，
+    // 轮询读者与写者并发是常态——就地截断写会被读者撞见半截 JSON
+    // （EOF/trailing characters 撕裂读）；改名后读者只见完整旧文件或完整新文件。
+    // 清单按 .json 后缀过滤，残留 .tmp 不入册。改名撞瞬时句柄（AV/并发读者）
+    // 退避重试三次，仍败则清理临时文件并诚实报错。
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &s).map_err(|e| format!("写盘失败 {}: {e}", tmp.display()))?;
+    let mut last_err = None;
+    for _ in 0..3 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(format!(
+        "落盘失败 {}: {:?}",
+        path.display(),
+        last_err.map(|e| e.to_string())
+    ))
 }
 
 fn parse_json<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
@@ -1307,6 +1372,116 @@ impl EntryStore {
     }
 }
 
+/// 动作运行史存储（run_id 一文件；帽裁最旧由 engine 落档路径执行）。
+pub struct ActionRunStore;
+
+impl ActionRunStore {
+    fn run_path(dir: &Path, run_id: &str) -> PathBuf {
+        dir.join(format!("{run_id}.json"))
+    }
+
+    /// 保存运行记录（写透）。
+    pub fn save(dir: &Path, run: &crate::model::ActionRun) -> Result<(), String> {
+        write_json_pretty(&Self::run_path(dir, &run.run_id), run)
+    }
+
+    /// 读单条运行记录（缺席 = None；破损 = honest Err——审计面坏数据必须可见）。
+    pub fn load(dir: &Path, run_id: &str) -> Result<Option<crate::model::ActionRun>, String> {
+        let path = Self::run_path(dir, run_id);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("运行记录读取失败 {run_id}: {e}"))?;
+        let r: crate::model::ActionRun =
+            parse_json(&raw).map_err(|err| format!("运行记录解析失败 {run_id}: {err}"))?;
+        Ok(Some(r))
+    }
+
+    /// 列装（started_ms 降序——新在前；破损文件跳过并进注记）。
+    pub fn list(dir: &Path) -> (Vec<crate::model::ActionRun>, Vec<String>) {
+        let mut items = Vec::new();
+        let mut notes = Vec::new();
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return (items, notes); // 目录缺席 = 首跑
+        };
+        let mut names: Vec<String> = rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".json"))
+            .collect();
+        names.sort();
+        for n in names {
+            let path = dir.join(&n);
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                notes.push(format!("action_runs/{n}: 读取失败"));
+                continue;
+            };
+            match parse_json::<crate::model::ActionRun>(&raw) {
+                Ok(r) => items.push(r),
+                Err(e) => notes.push(format!("action_runs/{n}: {e}")),
+            }
+        }
+        items.sort_by_key(|b| std::cmp::Reverse(b.started_ms));
+        (items, notes)
+    }
+}
+
+/// 流水线运行实例存储（每步完成写透——运行中可读进度；终态一次收口）。
+pub struct PipeRunStore;
+
+impl PipeRunStore {
+    fn run_path(dir: &Path, run_id: &str) -> PathBuf {
+        dir.join(format!("{run_id}.json"))
+    }
+
+    /// 保存运行实例（写透）。
+    pub fn save(dir: &Path, run: &crate::model::PipeRun) -> Result<(), String> {
+        write_json_pretty(&Self::run_path(dir, &run.run_id), run)
+    }
+
+    /// 读单条运行实例（缺席 = None；破损 = honest Err）。
+    pub fn load(dir: &Path, run_id: &str) -> Result<Option<crate::model::PipeRun>, String> {
+        let path = Self::run_path(dir, run_id);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("运行实例读取失败 {run_id}: {e}"))?;
+        let r: crate::model::PipeRun =
+            parse_json(&raw).map_err(|err| format!("运行实例解析失败 {run_id}: {err}"))?;
+        Ok(Some(r))
+    }
+
+    /// 列装（started_ms 降序——新在前；破损文件跳过并进注记）。
+    pub fn list(dir: &Path) -> (Vec<crate::model::PipeRun>, Vec<String>) {
+        let mut items = Vec::new();
+        let mut notes = Vec::new();
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return (items, notes); // 目录缺席 = 首跑
+        };
+        let mut names: Vec<String> = rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".json"))
+            .collect();
+        names.sort();
+        for n in names {
+            let path = dir.join(&n);
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                notes.push(format!("pipe_runs/{n}: 读取失败"));
+                continue;
+            };
+            match parse_json::<crate::model::PipeRun>(&raw) {
+                Ok(r) => items.push(r),
+                Err(e) => notes.push(format!("pipe_runs/{n}: {e}")),
+            }
+        }
+        items.sort_by_key(|b| std::cmp::Reverse(b.started_ms));
+        (items, notes)
+    }
+}
+
 /// 缴获存储（元数据一文件 + 内容旁车文件——base64 解码后的原始字节）。
 pub struct CaptureStore;
 
@@ -1512,6 +1687,231 @@ impl ChannelStore {
             std::fs::create_dir_all(parent).map_err(|e| format!("提交通道目录创建失败: {e}"))?;
         }
         write_json_pretty(path, channel)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 行动计划 + 调度表存储（批次 C——<config>/plans.json、schedules.json；
+// 数据文件语义：保存即校验在 model 层，这里管读写 + 损坏诚实注记；
+// mtime 热重载在 engine 调度器侧统一）
+// ---------------------------------------------------------------------------
+
+/// 计划表文件封套。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PlansFile {
+    schema_version: u32,
+    plans: Vec<crate::model::Plan>,
+}
+
+/// 行动计划存储。
+pub struct PlanStore;
+
+impl PlanStore {
+    pub fn path(config_dir: &Path) -> PathBuf {
+        config_dir.join("plans.json")
+    }
+
+    /// 读全部计划（缺席 = 空；损坏 = honest Err——计划是免审自动化凭证，
+    /// 静默回空 = 凭证蒸发，不可接受）。
+    pub fn load(config_dir: &Path) -> Result<Vec<crate::model::Plan>, String> {
+        let path = Self::path(config_dir);
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("计划表读取失败 {}: {e}", path.display()))?;
+        let f: PlansFile = parse_json(&raw)
+            .map_err(|e| format!("计划表解析失败 {}: {e}（需人工修复）", path.display()))?;
+        if f.schema_version != crate::model::PLAN_SCHEMA_VERSION {
+            return Err(format!(
+                "计划表 schema_version={}：本引擎只认 v{}",
+                f.schema_version,
+                crate::model::PLAN_SCHEMA_VERSION
+            ));
+        }
+        Ok(f.plans)
+    }
+
+    /// 写全部计划（整文件重写——条目级并发由 engine 侧互斥保证）。
+    pub fn save(config_dir: &Path, plans: &[crate::model::Plan]) -> Result<(), String> {
+        let f = PlansFile {
+            schema_version: crate::model::PLAN_SCHEMA_VERSION,
+            plans: plans.to_vec(),
+        };
+        write_json_pretty(&Self::path(config_dir), &f)
+    }
+}
+
+/// 调度表文件封套。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SchedulesFile {
+    schema_version: u32,
+    schedules: Vec<crate::model::Schedule>,
+}
+
+/// 调度表存储。
+pub struct ScheduleStore;
+
+impl ScheduleStore {
+    pub fn path(config_dir: &Path) -> PathBuf {
+        config_dir.join("schedules.json")
+    }
+
+    /// 读全部调度（缺席 = 空；损坏 = honest Err——调度表静默蒸发 = 自动化
+    /// 停摆无人知晓）。
+    pub fn load(config_dir: &Path) -> Result<Vec<crate::model::Schedule>, String> {
+        let path = Self::path(config_dir);
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("调度表读取失败 {}: {e}", path.display()))?;
+        let f: SchedulesFile = parse_json(&raw)
+            .map_err(|e| format!("调度表解析失败 {}: {e}（需人工修复）", path.display()))?;
+        if f.schema_version != crate::model::SCHED_SCHEMA_VERSION {
+            return Err(format!(
+                "调度表 schema_version={}：本引擎只认 v{}",
+                f.schema_version,
+                crate::model::SCHED_SCHEMA_VERSION
+            ));
+        }
+        Ok(f.schedules)
+    }
+
+    /// 写全部调度（整文件重写——含引擎回写的运行态字段）。
+    pub fn save(config_dir: &Path, schedules: &[crate::model::Schedule]) -> Result<(), String> {
+        let f = SchedulesFile {
+            schema_version: crate::model::SCHED_SCHEMA_VERSION,
+            schedules: schedules.to_vec(),
+        };
+        write_json_pretty(&Self::path(config_dir), &f)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 载荷库 + 分发服务 + 情报库存储（批次 D——载荷/服务态在 data_root 层
+// （操作机工具料，随数据集归档不删）；情报在 <config> 数据文件语义面）
+// ---------------------------------------------------------------------------
+
+/// 载荷清单封套。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PayloadManifestFile {
+    schema_version: u32,
+    items: Vec<crate::model::PayloadEntry>,
+}
+
+/// 载荷清单存储（data_root/payloads/manifest.json——引擎写入面：add/remove
+/// 臂维护；blob 内容寻址以文件名为真相，清单只存引用与元数据）。
+pub struct PayloadStore;
+
+impl PayloadStore {
+    /// 读全部载荷（缺席 = 空；损坏 = honest Err——清单静默蒸发 = 引用名
+    /// 断链，script/分发全瞎）。
+    pub fn load(path: &Path) -> Result<Vec<crate::model::PayloadEntry>, String> {
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("载荷清单读取失败 {}: {e}", path.display()))?;
+        let f: PayloadManifestFile = parse_json(&raw)
+            .map_err(|e| format!("载荷清单解析失败 {}: {e}（需人工修复）", path.display()))?;
+        if f.schema_version != crate::model::PAYLOAD_SCHEMA_VERSION {
+            return Err(format!(
+                "载荷清单 schema_version={}：本引擎只认 v{}",
+                f.schema_version,
+                crate::model::PAYLOAD_SCHEMA_VERSION
+            ));
+        }
+        Ok(f.items)
+    }
+
+    /// 写全部载荷（整文件重写——add/remove 臂互斥在 engine 侧保证）。
+    pub fn save(path: &Path, items: &[crate::model::PayloadEntry]) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("载荷目录创建失败: {e}"))?;
+        }
+        let f = PayloadManifestFile {
+            schema_version: crate::model::PAYLOAD_SCHEMA_VERSION,
+            items: items.to_vec(),
+        };
+        write_json_pretty(path, &f)
+    }
+}
+
+/// 分发服务状态存储（data_root/payload_server.json——PayloadServerState
+/// 自带 schema_version，直序列化无封套；重启恢复上次启停态）。
+pub struct PayloadServerStore;
+
+impl PayloadServerStore {
+    pub fn load(path: &Path) -> Result<Option<crate::model::PayloadServerState>, String> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("分发服务状态读取失败 {}: {e}", path.display()))?;
+        let s: crate::model::PayloadServerState = parse_json(&raw)
+            .map_err(|e| format!("分发服务状态解析失败 {}: {e}（需人工修复）", path.display()))?;
+        if s.schema_version != crate::model::PAYLOAD_SERVER_SCHEMA_VERSION {
+            return Err(format!(
+                "分发服务状态 schema_version={}：本引擎只认 v{}",
+                s.schema_version,
+                crate::model::PAYLOAD_SERVER_SCHEMA_VERSION
+            ));
+        }
+        Ok(Some(s))
+    }
+
+    pub fn save(path: &Path, s: &crate::model::PayloadServerState) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("分发服务状态写入失败: {e}"))?;
+        }
+        write_json_pretty(path, s)
+    }
+}
+
+/// 情报库封套。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct IntelFile {
+    schema_version: u32,
+    items: Vec<crate::model::IntelEntry>,
+}
+
+/// 情报库存储（<config>/intel.json——数据文件语义：手编热重载同 plans/
+/// schedules 口径，mtime 缓存与装载逐条校验在 engine 侧统一）。
+pub struct IntelStore;
+
+impl IntelStore {
+    pub fn path(config_dir: &Path) -> PathBuf {
+        config_dir.join("intel.json")
+    }
+
+    /// 读全部情报（缺席 = 空；损坏 = honest Err——情报库静默回空 = 「指纹
+    /// →打法」主干瞎，候选面无人知晓地消失）。
+    pub fn load(config_dir: &Path) -> Result<Vec<crate::model::IntelEntry>, String> {
+        let path = Self::path(config_dir);
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("情报库读取失败 {}: {e}", path.display()))?;
+        let f: IntelFile = parse_json(&raw)
+            .map_err(|e| format!("情报库解析失败 {}: {e}（需人工修复）", path.display()))?;
+        if f.schema_version != crate::model::INTEL_SCHEMA_VERSION {
+            return Err(format!(
+                "情报库 schema_version={}：本引擎只认 v{}",
+                f.schema_version,
+                crate::model::INTEL_SCHEMA_VERSION
+            ));
+        }
+        Ok(f.items)
+    }
+
+    pub fn save(config_dir: &Path, items: &[crate::model::IntelEntry]) -> Result<(), String> {
+        let f = IntelFile {
+            schema_version: crate::model::INTEL_SCHEMA_VERSION,
+            items: items.to_vec(),
+        };
+        write_json_pretty(&Self::path(config_dir), &f)
     }
 }
 

@@ -751,6 +751,92 @@ fn seed_data_files_parse_clean() {
             c.service
         );
     }
+
+    // 动作种子包（批次三 A）：真实 ActionDef 反序列化 + fail-loud 校验全过。
+    let actions_dir = seeds.join("actions");
+    let mut action_paths: Vec<std::path::PathBuf> = std::fs::read_dir(&actions_dir)
+        .expect("seeds/actions 在场")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    action_paths.sort();
+    assert!(!action_paths.is_empty(), "seeds/actions 至少要有一个动作包");
+    let mut action_ids = Vec::new();
+    let mut categories = std::collections::BTreeSet::new();
+    for p in &action_paths {
+        let raw = std::fs::read_to_string(p).expect("动作包可读");
+        let def: crate::model::ActionDef = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("动作包 {} 须过反序列化: {e}", p.display()));
+        def.validate()
+            .unwrap_or_else(|e| panic!("动作包 {} 校验失败: {e}", p.display()));
+        categories.insert(def.category.clone());
+        action_ids.push(def.action_id.clone());
+    }
+    for expected in [
+        "strike-first-blood",
+        "exec-single",
+        "priv-sweep-linux",
+        "priv-sweep-windows",
+        "cred-form-login",
+    ] {
+        assert!(
+            action_ids.contains(&expected.to_string()),
+            "种子动作包缺 {}: 双壳/首轮覆盖承诺缩水",
+            expected
+        );
+    }
+    for cat in ["strike", "privilege", "credential"] {
+        assert!(categories.contains(cat), "动作种子包必须覆盖类别 {cat}");
+    }
+    // cred-form-login：占位符由调用方 vars 传入——种子不内置任何具体口令。
+    let cred_raw =
+        std::fs::read_to_string(actions_dir.join("cred-form-login.json")).expect("凭据种子在场");
+    assert!(
+        cred_raw.contains("{user}") && cred_raw.contains("{pass}"),
+        "凭据种子必须以 {{user}}/{{pass}} 占位符形态声明（不内置口令）"
+    );
+    // strike-first-blood：首轮打击消费 {flag_dir} 档案锚。
+    let strike_raw =
+        std::fs::read_to_string(actions_dir.join("strike-first-blood.json")).expect("打击种子在场");
+    assert!(
+        strike_raw.contains("{flag_dir}"),
+        "首轮打击种子必须消费 {{flag_dir}} 占位符"
+    );
+
+    // 流水线契约种子包（批次三 B）：真实 PipeDef 反序列化 + fail-loud 校验全过。
+    let pipes_dir = seeds.join("pipes");
+    let mut pipe_paths: Vec<std::path::PathBuf> = std::fs::read_dir(&pipes_dir)
+        .expect("seeds/pipes 在场")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    pipe_paths.sort();
+    assert!(!pipe_paths.is_empty(), "seeds/pipes 至少要有一个契约包");
+    let mut pipe_ids = Vec::new();
+    for p in &pipe_paths {
+        let raw = std::fs::read_to_string(p).expect("契约包可读");
+        let def: crate::model::PipeDef = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+            .unwrap_or_else(|e| panic!("契约包 {} 须过反序列化: {e}", p.display()));
+        def.validate()
+            .unwrap_or_else(|e| panic!("契约包 {} 校验失败: {e}", p.display()));
+        pipe_ids.push(def.pipe_id.clone());
+    }
+    assert!(
+        pipe_ids.contains(&"flag-grab-report".to_string()),
+        "种子契约包缺 flag-grab-report（取旗回报链承诺缩水）"
+    );
+    // 取旗回报链：exec 读旗 + request 回报两步型都在场；占位符全部可解析
+    // （校验已过 = 无未知占位符），回报步消费调用方变量 {collect_url}。
+    let chain_raw =
+        std::fs::read_to_string(pipes_dir.join("flag-grab-report.json")).expect("链式种子在场");
+    assert!(
+        chain_raw.contains("\"kind\": \"exec\"") && chain_raw.contains("\"kind\": \"request\""),
+        "链式种子必须同时演示 exec 与 request 两步型"
+    );
+    assert!(
+        chain_raw.contains("{collect_url}"),
+        "回报步必须消费声明的调用方变量 {{collect_url}}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -960,7 +1046,7 @@ fn every_declared_action_has_dispatch_arm() {
         .iter()
         .map(|v| v.as_str().unwrap().to_string())
         .collect();
-    assert_eq!(actions.len(), 44, "枚举数量哨兵——增子动作同步本文档");
+    assert_eq!(actions.len(), 83, "枚举数量哨兵——增子动作同步本文档");
 
     // 每个枚举项都进真分发臂：报错只许是参数级（缺句柄/值域），不许是
     // 路由级（未知 action / 缺 action 参数）。
@@ -1864,4 +1950,856 @@ fn flag_channel_subactions_end_to_end() {
     assert!(v["total_issues"].is_u64(), "{}", r.content);
     assert!(v["rules"].is_array());
     assert!(v["ruleset_fingerprint"].is_string());
+}
+
+// ---------------------------------------------------------------------------
+// 批次三 A：执行通道 + 动作数据面（分发级全链）
+// ---------------------------------------------------------------------------
+
+/// 分发级全链：entry_add 带 exec 声明 → entry_exec 真实 loopback HTTP
+/// （query percent-encode + marker 切取）→ entry_update exec 三态在清单
+/// 投影（has_exec）→ actions 目录坏包诚实列（act_list errors）/ 好包可查
+/// （act_get）→ act_run 真实 request 步 + expect 判定 + 运行史三读
+/// （run / runs / run_get）。
+#[test]
+fn dispatch_entry_exec_and_action_surface_end_to_end() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop);
+    let ok = |st: &PluginState, args: &str| -> serde_json::Value {
+        let r = call_tool(st, args);
+        assert!(!r.is_error, "args={args} 应成功: {}", r.content);
+        serde_json::from_str(&r.content).unwrap_or_else(|e| panic!("payload 不可解: {e}"))
+    };
+    let err = |st: &PluginState, args: &str| -> String {
+        let r = call_tool(st, args);
+        assert!(r.is_error, "args={args} 应被拒绝: {}", r.content);
+        r.content
+    };
+
+    // 两个 loopback 端点：一个给 entry_exec（query 形态），一个给动作
+    // request 步（直接打点）。
+    let (url1, h1) =
+        spawn_capture_endpoint("HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\nuid=0 OUT:gc:END");
+    let (url2, h2) =
+        spawn_capture_endpoint("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nuid=0 gid=0");
+
+    // 目标 + 带 exec 声明的入口。
+    let v = ok(
+        &st,
+        r#"{"action":"target_add","name":"host-a","host":"10.0.0.7"}"#,
+    );
+    let tid = v["target"]["target_id"]
+        .as_str()
+        .expect("target_id 在场")
+        .to_string();
+    let exec_decl = serde_json::json!({
+        "param": "cmd", "place": "query", "encode": "raw",
+        "out_prefix": "OUT:", "out_suffix": ":END"
+    })
+    .to_string();
+    let v = ok(
+        &st,
+        &format!(
+            r#"{{"action":"entry_add","target_id":"{tid}","kind":"entry","title":"shell1","url":"{url1}exec.php","exec":{exec_decl}}}"#
+        ),
+    );
+    assert_eq!(
+        v["entry"]["has_exec"], true,
+        "带 exec 声明的入口清单投影 has_exec=true"
+    );
+    let eid = v["entry"]["entry_id"]
+        .as_str()
+        .expect("entry_id 在场")
+        .to_string();
+
+    // 单发执行：query 形态 percent-encode + marker 切取。
+    let v = ok(
+        &st,
+        &format!(r#"{{"action":"entry_exec","entry_id":"{eid}","cmd":"id -un"}}"#),
+    );
+    assert_eq!(v["output"], "gc", "marker 切取输出: {}", v);
+    assert_eq!(v["code"], 200);
+    let captured = h1.join().expect("端点线程收尾");
+    assert!(
+        captured.contains("GET /exec.php?cmd=id%20-un"),
+        "query 形态 percent-encode: {captured}"
+    );
+
+    // 未声明执行通道的入口：诚实拒绝（错误自带修复路径）。
+    let v = ok(
+        &st,
+        &format!(
+            r#"{{"action":"entry_add","target_id":"{tid}","kind":"entry","title":"plain","url":"{url2}plain.php"}}"#
+        ),
+    );
+    let eid_plain = v["entry"]["entry_id"]
+        .as_str()
+        .expect("entry_id 在场")
+        .to_string();
+    let e = err(
+        &st,
+        &format!(r#"{{"action":"entry_exec","entry_id":"{eid_plain}","cmd":"id"}}"#),
+    );
+    assert!(e.contains("未声明执行通道"), "got: {e}");
+
+    // entry_update exec 三态在分发面：null 清除 → has_exec=false；对象回设
+    // → has_exec=true。
+    let _ = ok(
+        &st,
+        &format!(r#"{{"action":"entry_update","entry_id":"{eid}","exec":null}}"#),
+    );
+    let v = ok(
+        &st,
+        &format!(r#"{{"action":"entry_list","target_id":"{tid}"}}"#),
+    );
+    let row = v["items"]
+        .as_array()
+        .expect("items 数组")
+        .iter()
+        .find(|e| e["entry_id"] == serde_json::json!(eid))
+        .expect("入口行在场")
+        .clone();
+    assert_eq!(row["has_exec"], false, "exec=null 清除后 has_exec=false");
+    let _ = ok(
+        &st,
+        &format!(r#"{{"action":"entry_update","entry_id":"{eid}","exec":{exec_decl}}}"#),
+    );
+    let v = ok(
+        &st,
+        &format!(r#"{{"action":"entry_list","target_id":"{tid}"}}"#),
+    );
+    let row = v["items"]
+        .as_array()
+        .expect("items 数组")
+        .iter()
+        .find(|e| e["entry_id"] == serde_json::json!(eid))
+        .expect("入口行在场")
+        .clone();
+    assert_eq!(row["has_exec"], true, "exec 回设后 has_exec=true");
+
+    // 动作数据面：坏包诚实列 + 好包可查 + 未知动作诚实拒。
+    let actions_dir = env.config_dir.join("actions");
+    std::fs::create_dir_all(&actions_dir).unwrap();
+    std::fs::write(actions_dir.join("act-bad.json"), "{broken json").unwrap();
+    let smoke = serde_json::json!({
+        "schema_version": 1,
+        "action_id": "smoke-request",
+        "title": "烟囱动作",
+        "category": "custom",
+        "risk": "medium",
+        "steps": [{
+            "step_id": "s1", "title": "打点", "kind": "request",
+            "args": {"url": format!("{url2}ping"), "method": "GET"},
+            "on_fail": "continue",
+            "expect": {"output_contains": ["uid=0"]}
+        }]
+    });
+    std::fs::write(actions_dir.join("smoke-request.json"), smoke.to_string()).unwrap();
+    let v = ok(&st, r#"{"action":"act_list"}"#);
+    assert_eq!(v["count"], 1, "坏包不进清单: {}", v);
+    assert_eq!(v["errors"][0]["file"], "act-bad.json", "坏包诚实列: {}", v);
+    let v = ok(&st, r#"{"action":"act_get","action_id":"smoke-request"}"#);
+    assert_eq!(v["steps"].as_array().expect("steps").len(), 1);
+    let e = err(&st, r#"{"action":"act_get","action_id":"nope"}"#);
+    assert!(e.contains("动作不存在"), "got: {e}");
+
+    // act_run：request 步真发 + expect 命中 + 运行史三读。
+    let v = ok(
+        &st,
+        &format!(r#"{{"action":"act_run","action_id":"smoke-request","target_id":"{tid}"}}"#),
+    );
+    assert_eq!(v["ok"], true, "运行应成功: {}", v);
+    assert_eq!(v["steps"][0]["expect_ok"], true);
+    assert_eq!(v["steps"][0]["code"], 200);
+    let run_id = v["run_id"].as_str().expect("run_id 在场").to_string();
+    let captured2 = h2.join().expect("端点二线程收尾");
+    assert!(
+        captured2.contains("GET /ping"),
+        "request 步真发: {captured2}"
+    );
+
+    let v = ok(&st, r#"{"action":"act_runs"}"#);
+    assert_eq!(v["count"], 1, "运行史计数: {}", v);
+    assert_eq!(v["items"][0]["run_id"], serde_json::json!(run_id));
+    let v = ok(
+        &st,
+        &format!(r#"{{"action":"act_run_get","run_id":"{run_id}"}}"#),
+    );
+    assert_eq!(v["action_id"], "smoke-request");
+    assert_eq!(v["steps"].as_array().expect("steps").len(), 1);
+}
+
+/// 流水线子动作分发面端到端：pipe_save（保存即校验非法拒存）→ pipe_list/
+/// pipe_get → pipe_run 扇出经工具面（含 script 未接线前置拒）→ pipe_run_get
+/// 轮询到终态（写透进度可读）→ pipe_cancel 终态实例诚实拒。
+#[test]
+fn pipe_surface_dispatch_end_to_end() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop);
+    let ok = |st: &PluginState, args: &str| -> serde_json::Value {
+        let r = call_tool(st, args);
+        assert!(!r.is_error, "args={args} 应成功: {}", r.content);
+        serde_json::from_str(&r.content).unwrap_or_else(|e| panic!("payload 不可解: {e}"))
+    };
+    let err = |st: &PluginState, args: &str| -> String {
+        let r = call_tool(st, args);
+        assert!(r.is_error, "args={args} 应被拒绝: {}", r.content);
+        r.content
+    };
+
+    // 目标 + exec 入口（单连接端点——契约只有一步 exec，一次命中）。
+    let (url, h) =
+        spawn_capture_endpoint("HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\nuid=0 OUT:gc:END");
+    let v = ok(
+        &st,
+        r#"{"action":"target_add","name":"host-a","host":"10.0.0.7"}"#,
+    );
+    let tid = v["target"]["target_id"]
+        .as_str()
+        .expect("target_id 在场")
+        .to_string();
+    let exec_decl = serde_json::json!({
+        "param": "cmd", "place": "query", "encode": "raw",
+        "out_prefix": "OUT:", "out_suffix": ":END"
+    })
+    .to_string();
+    let v = ok(
+        &st,
+        &format!(
+            r#"{{"action":"entry_add","target_id":"{tid}","kind":"entry","title":"shell1","url":"{url}exec.php","exec":{exec_decl}}}"#
+        ),
+    );
+    let eid = v["entry"]["entry_id"]
+        .as_str()
+        .expect("entry_id 在场")
+        .to_string();
+
+    // pipe_save 工具面：坏步型拒存（保存即校验，磁盘无残留）。
+    let e = err(
+        &st,
+        r#"{"action":"pipe_save","pipe":{"schema_version":1,"pipe_id":"p-bad","title":"x","risk":"high","note":"","steps":[{"step_id":"a","title":"a","kind":"weird","args":{}}]}}"#,
+    );
+    assert!(e.contains("非法步型") || e.contains("kind"), "got: {e}");
+    assert!(
+        !env.config_dir.join("pipes").join("p-bad.json").exists(),
+        "拒存不落盘"
+    );
+
+    // 好契约保存 → 清单/详情可查。
+    let pipe = serde_json::json!({
+        "schema_version": 1, "pipe_id": "p-e2e", "title": "e2e", "risk": "medium", "note": "",
+        "steps": [{
+            "step_id": "ex", "title": "e", "kind": "exec", "args": {"cmd": "{cmd}"},
+            "expect": {"output_contains": ["gc"]}
+        }]
+    });
+    let v = ok(&st, &format!(r#"{{"action":"pipe_save","pipe":{pipe}}}"#));
+    assert_eq!(v["saved"], true);
+    let v = ok(&st, r#"{"action":"pipe_list"}"#);
+    assert_eq!(v["count"], 1, "坏契约拒存后仅 1 份在场: {}", v);
+    let v = ok(&st, r#"{"action":"pipe_get","pipe_id":"p-e2e"}"#);
+    assert_eq!(v["pipe_id"], "p-e2e");
+
+    // pipe_run 前置闸工具面：script 步已接线（批次 D）——空 args 契约照常
+    // 派发、步级诚实失败（缺 payload_id）；未知契约诚实拒。
+    // 手写契约文件（不经 pipe_save——绕开校验面直落数据包，引擎加载时校验）。
+    let script_dir = env.config_dir.join("pipes");
+    std::fs::create_dir_all(&script_dir).unwrap();
+    std::fs::write(
+        script_dir.join("p-script.json"),
+        serde_json::json!({
+            "schema_version": 1, "pipe_id": "p-script", "title": "s",
+            "risk": "medium", "note": "",
+            "steps": [{"step_id": "sc", "title": "s", "kind": "script", "args": {}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let v = ok(
+        &st,
+        &format!(
+            r#"{{"action":"pipe_run","pipe_id":"p-script","target_ids":["{tid}"],"entry_id":"{eid}"}}"#
+        ),
+    );
+    let script_run_id = v["runs"][0]["run_id"]
+        .as_str()
+        .expect("script 契约照常派发 run_id 在场")
+        .to_string();
+    assert!(
+        wait_until(
+            || {
+                let r = call_tool(
+                    &st,
+                    &format!(r#"{{"action":"pipe_run_get","run_id":"{script_run_id}"}}"#),
+                );
+                !r.is_error && r.content.contains("\"status\":\"failed\"")
+            },
+            std::time::Duration::from_secs(10),
+        ),
+        "script 步缺参应步级失败落 failed 终态",
+    );
+    let r = call_tool(
+        &st,
+        &format!(r#"{{"action":"pipe_run_get","run_id":"{script_run_id}"}}"#),
+    );
+    assert!(
+        r.content.contains("payload_id"),
+        "步级错误自带缺参名: {}",
+        r.content
+    );
+
+    // 扇出执行经工具面 → 轮询 pipe_run_get 到终态（写透可读）。
+    let v = ok(
+        &st,
+        &format!(
+            r#"{{"action":"pipe_run","pipe_id":"p-e2e","target_ids":["{tid}"],"entry_id":"{eid}","cmd":"id -un"}}"#
+        ),
+    );
+    let run_id = v["runs"][0]["run_id"]
+        .as_str()
+        .expect("run_id 在场")
+        .to_string();
+    assert!(
+        wait_until(
+            || {
+                let r = call_tool(
+                    &st,
+                    &format!(r#"{{"action":"pipe_run_get","run_id":"{run_id}"}}"#),
+                );
+                !r.is_error
+                    && r.content.contains("\"status\":\"")
+                    && !r.content.contains("\"status\":\"running\"")
+            },
+            Duration::from_secs(30),
+        ),
+        "运行实例 {run_id} 未在时限内离开 running 态"
+    );
+    let v = ok(
+        &st,
+        &format!(r#"{{"action":"pipe_run_get","run_id":"{run_id}"}}"#),
+    );
+    assert_eq!(v["status"], "done", "期望命中 → done: {}", v);
+    assert_eq!(v["ok"], true);
+    assert_eq!(
+        v["steps"][0]["output"], "gc",
+        "marker 切取输出进步骤记录: {}",
+        v
+    );
+    assert_eq!(v["steps"][0]["expect_ok"], true);
+
+    // 终态实例 pipe_cancel 诚实拒（不在执行中）。
+    let e = err(
+        &st,
+        &format!(r#"{{"action":"pipe_cancel","run_id":"{run_id}"}}"#),
+    );
+    assert!(e.contains("不在执行中"), "got: {e}");
+
+    let _ = h.join().expect("端点线程收尾");
+}
+
+/// 行动计划/周期调度子动作分发面端到端（批次 C——工具臂契约）：plan_save
+/// 凭证字段引擎钉死（入参带 status/approved 也恒 proposed）→ schedule_save
+/// 保存即校验（enabled=true / 坏 kind 拒存；缺参与解析失败文案）→ 无批启用
+/// 拒臂文案经工具面 → plan_approve（operator 必填）→ 契约缺席启用前置拒 →
+/// schedule_get 全量记录 → 启用 → schedule_list 状态段 → schedule_run_now
+/// 真扇出到终态（手动发车不占记账）→ 启用中改写/移除诚实拒 → 禁用 →
+/// 移除 → 修订接管自动撤旧批 → plan_revoke（reason 必填；终态再撤拒）→
+/// 急停罩读面。
+#[test]
+fn plan_schedule_surface_dispatch_end_to_end() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop);
+    let ok = |st: &PluginState, args: &str| -> serde_json::Value {
+        let r = call_tool(st, args);
+        assert!(!r.is_error, "args={args} 应成功: {}", r.content);
+        serde_json::from_str(&r.content).unwrap_or_else(|e| panic!("payload 不可解: {e}"))
+    };
+    let err = |st: &PluginState, args: &str| -> String {
+        let r = call_tool(st, args);
+        assert!(r.is_error, "args={args} 应被拒绝: {}", r.content);
+        r.content
+    };
+
+    // ---- plan_save：凭证字段引擎钉死（提案恒待批）----
+    let e = err(&st, r#"{"action":"plan_save"}"#);
+    assert!(e.contains("缺少参数 plan"), "got: {e}");
+    let e = err(&st, r#"{"action":"plan_save","plan":{"note":"缺 title"}}"#);
+    assert!(e.contains("plan 计划 JSON 解析失败"), "got: {e}");
+    let e = err(
+        &st,
+        r#"{"action":"plan_save","plan":{"plan_id":"pl-x","title":""}}"#,
+    );
+    assert!(e.contains("title 必须非空"), "got: {e}");
+    let e = err(
+        &st,
+        r#"{"action":"plan_save","plan":{"plan_id":"pl-x","title":"坏覆盖项","cover":["含 空格"]}}"#,
+    );
+    assert!(e.contains("cover 项"), "got: {e}");
+    let v = ok(
+        &st,
+        r#"{"action":"plan_save","plan":{"plan_id":"pl-c","title":"赛点重打","note":"开局 5 分钟一次","cover":["s-c","s-other"],"status":"approved","approved":{"at_ms":1,"operator":"forged"},"revoked":{"reason":"forged"}}}"#,
+    );
+    assert_eq!(v["saved"], true);
+    assert_eq!(v["plan"]["status"], "proposed", "入参凭证态不采信: {v}");
+    assert!(v["plan"]["approved"].is_null(), "入参批准留痕不采信: {v}");
+    assert!(v["plan"]["revoked"].is_null(), "入参撤销留痕不采信: {v}");
+    assert_eq!(v["plan"]["cover"], serde_json::json!(["s-c", "s-other"]));
+    // plan_id 缺席自动生成；显式重复诚实拒（修订 = 新计划）。
+    let v = ok(
+        &st,
+        r#"{"action":"plan_save","plan":{"title":"自动号","cover":[]}}"#,
+    );
+    let auto_id = v["plan"]["plan_id"].as_str().expect("plan_id 在场");
+    assert!(auto_id.starts_with("plan-"), "自动号形态: {auto_id}");
+    let e = err(
+        &st,
+        r#"{"action":"plan_save","plan":{"plan_id":"pl-c","title":"重复号"}}"#,
+    );
+    assert!(e.contains("计划已存在"), "got: {e}");
+    let v = ok(&st, r#"{"action":"plan_list"}"#);
+    assert_eq!(v["count"], 2, "{v}");
+    let v = ok(&st, r#"{"action":"plan_list","status":"approved"}"#);
+    assert_eq!(v["count"], 0, "尚无批准计划: {v}");
+    let e = err(&st, r#"{"action":"plan_list","status":"weird"}"#);
+    assert!(e.contains("status 过滤值非法"), "got: {e}");
+
+    // ---- schedule_save：保存即校验非法拒存 ----
+    let e = err(&st, r#"{"action":"schedule_save"}"#);
+    assert!(e.contains("缺少参数 schedule"), "got: {e}");
+    let e = err(
+        &st,
+        r#"{"action":"schedule_save","schedule":{"sched_id":"s-c","title":"缺 kind"}}"#,
+    );
+    assert!(e.contains("schedule 调度 JSON 解析失败"), "got: {e}");
+    let e = err(
+        &st,
+        r#"{"action":"schedule_save","schedule":{"sched_id":"s-c","title":"坏触发型","kind":"weird","plan_id":"pl-c","pipe_id":"p-c","target_ids":["t-x"]}}"#,
+    );
+    assert!(e.contains("kind 必须是"), "got: {e}");
+    let e = err(
+        &st,
+        r#"{"action":"schedule_save","schedule":{"sched_id":"s-c","title":"风暴配置","kind":"interval","interval_secs":5,"plan_id":"pl-c","pipe_id":"p-c","target_ids":["t-x"]}}"#,
+    );
+    assert!(e.contains("interval_secs 越域"), "got: {e}");
+    let e = err(
+        &st,
+        r#"{"action":"schedule_save","schedule":{"sched_id":"s-c","title":"带启用位","kind":"interval","interval_secs":600,"plan_id":"pl-c","pipe_id":"p-c","target_ids":["t-x"],"enabled":true}}"#,
+    );
+    assert!(e.contains("enabled 必须为 false"), "got: {e}");
+    let v = ok(
+        &st,
+        r#"{"action":"schedule_save","schedule":{"sched_id":"s-c","title":"赛点重打","kind":"interval","interval_secs":600,"plan_id":"pl-c","pipe_id":"p-c","target_ids":["t-x"],"cmd":"id -un"}}"#,
+    );
+    assert_eq!(v["saved"], true);
+    assert_eq!(v["schedule"]["sched_id"], "s-c");
+    assert_eq!(v["schedule"]["enabled"], false);
+    assert_eq!(v["schedule"]["targets"], 1);
+
+    // ---- 无批启用：拒臂文案经工具面（红线：免审自动化不存在）----
+    let e = err(&st, r#"{"action":"schedule_enable"}"#);
+    assert!(e.contains("缺少必填字符串参数: sched_id"), "got: {e}");
+    let e = err(&st, r#"{"action":"schedule_enable","sched_id":"s-none"}"#);
+    assert!(e.contains("调度不存在: s-none"), "got: {e}");
+    let e = err(&st, r#"{"action":"schedule_enable","sched_id":"s-c"}"#);
+    assert!(e.contains("挂靠计划未批准（status=proposed）"), "got: {e}");
+
+    // ---- plan_approve：operator 署名必填 ----
+    let e = err(&st, r#"{"action":"plan_approve","plan_id":"pl-c"}"#);
+    assert!(e.contains("缺少必填字符串参数: operator"), "got: {e}");
+    let e = err(
+        &st,
+        r#"{"action":"plan_approve","plan_id":"pl-c","operator":"  "}"#,
+    );
+    assert!(e.contains("operator 必填"), "got: {e}");
+    let e = err(
+        &st,
+        r#"{"action":"plan_approve","plan_id":"pl-none","operator":"op"}"#,
+    );
+    assert!(e.contains("计划不存在: pl-none"), "got: {e}");
+    let v = ok(
+        &st,
+        r#"{"action":"plan_approve","plan_id":"pl-c","operator":"op-alice"}"#,
+    );
+    assert_eq!(v["plan"]["status"], "approved");
+    assert_eq!(v["plan"]["approved"]["operator"], "op-alice");
+    assert!(
+        v["plan"]["approved"]["at_ms"]
+            .as_u64()
+            .is_some_and(|t| t > 0)
+    );
+    assert_eq!(v["superseded"], serde_json::json!([]));
+    let e = err(
+        &st,
+        r#"{"action":"plan_approve","plan_id":"pl-c","operator":"op-alice"}"#,
+    );
+    assert!(e.contains("仅 proposed 可批准"), "got: {e}");
+
+    // ---- 契约缺席：启用前置拒（fail 早于第一次发车）----
+    let e = err(&st, r#"{"action":"schedule_enable","sched_id":"s-c"}"#);
+    assert!(e.contains("契约不存在: p-c"), "got: {e}");
+
+    // ---- schedule_get：全量记录（列表投影没有的目标清单/命令/间隔在场）----
+    let e = err(&st, r#"{"action":"schedule_get"}"#);
+    assert!(e.contains("缺少必填字符串参数: sched_id"), "got: {e}");
+    let v = ok(&st, r#"{"action":"schedule_get","sched_id":"s-c"}"#);
+    assert_eq!(v["sched_id"], "s-c");
+    assert_eq!(v["kind"], "interval");
+    assert_eq!(v["plan_id"], "pl-c");
+    assert_eq!(v["pipe_id"], "p-c");
+    assert_eq!(v["target_ids"], serde_json::json!(["t-x"]));
+    assert_eq!(v["cmd"], "id -un");
+    assert_eq!(v["interval_secs"], 600);
+    assert_eq!(v["enabled"], false);
+    assert!(v["last_fired_ms"].is_null(), "从未发车: {v}");
+    let v = ok(&st, r#"{"action":"schedule_list"}"#);
+    assert_eq!(v["count"], 1);
+    assert_eq!(v["enabled"], 0);
+    assert_eq!(v["scheduler"]["pause"], "");
+    assert!(
+        v["scheduler"]["tick_ms"].as_u64().is_some_and(|t| t > 0),
+        "tick_ms 在场: {v}"
+    );
+
+    // ---- 目标 + exec 入口 + 契约（手动发车真扇出面）----
+    let (url, h) =
+        spawn_capture_endpoint("HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\nuid=0 OUT:gc:END");
+    let v = ok(
+        &st,
+        r#"{"action":"target_add","name":"host-a","host":"10.0.0.7"}"#,
+    );
+    let tid = v["target"]["target_id"]
+        .as_str()
+        .expect("target_id 在场")
+        .to_string();
+    let exec_decl = serde_json::json!({
+        "param": "cmd", "place": "query", "encode": "raw",
+        "out_prefix": "OUT:", "out_suffix": ":END"
+    })
+    .to_string();
+    let v = ok(
+        &st,
+        &format!(
+            r#"{{"action":"entry_add","target_id":"{tid}","kind":"entry","title":"shell1","url":"{url}exec.php","exec":{exec_decl}}}"#
+        ),
+    );
+    let eid = v["entry"]["entry_id"]
+        .as_str()
+        .expect("entry_id 在场")
+        .to_string();
+    let pipe = serde_json::json!({
+        "schema_version": 1, "pipe_id": "p-c", "title": "赛点重打", "risk": "medium", "note": "",
+        "steps": [{
+            "step_id": "ex", "title": "e", "kind": "exec", "args": {"cmd": "{cmd}"},
+            "expect": {"output_contains": ["gc"]}
+        }]
+    });
+    let v = ok(&st, &format!(r#"{{"action":"pipe_save","pipe":{pipe}}}"#));
+    assert_eq!(v["saved"], true);
+
+    // 编辑 = 同 sched_id 重存（改指真实目标 + 全目标共用入口）。
+    let sched_edit = serde_json::json!({
+        "sched_id": "s-c", "title": "赛点重打", "kind": "interval", "interval_secs": 600,
+        "plan_id": "pl-c", "pipe_id": "p-c", "target_ids": [tid], "entry_id": eid, "cmd": "id -un",
+    });
+    let v = ok(
+        &st,
+        &format!(r#"{{"action":"schedule_save","schedule":{sched_edit}}}"#),
+    );
+    assert_eq!(v["schedule"]["targets"], 1);
+    assert_eq!(v["schedule"]["entry_id"], eid);
+
+    // ---- 启用（幂等文案）→ 状态段 ----
+    let v = ok(&st, r#"{"action":"schedule_enable","sched_id":"s-c"}"#);
+    assert_eq!(v["schedule"]["enabled"], true);
+    let v = ok(&st, r#"{"action":"schedule_enable","sched_id":"s-c"}"#);
+    assert_eq!(v["note"], "已在启用中（幂等）");
+    let v = ok(&st, r#"{"action":"schedule_list"}"#);
+    assert_eq!(v["enabled"], 1);
+    assert_eq!(v["items"][0]["entry_id"], eid);
+
+    // 启用中：改写/移除诚实拒（先禁用）。
+    let e = err(
+        &st,
+        &format!(r#"{{"action":"schedule_save","schedule":{sched_edit}}}"#),
+    );
+    assert!(e.contains("在启用中——先 schedule_disable 再改"), "got: {e}");
+    let e = err(&st, r#"{"action":"schedule_remove","sched_id":"s-c"}"#);
+    assert!(
+        e.contains("在启用中——先 schedule_disable 再移除"),
+        "got: {e}"
+    );
+
+    // ---- 手动立即发车：真扇出 → 轮询终态；不占发车记账 ----
+    let v = ok(&st, r#"{"action":"schedule_run_now","sched_id":"s-c"}"#);
+    let runs = v["runs"].as_array().expect("runs 在场");
+    assert_eq!(runs.len(), 1, "{v}");
+    assert_eq!(runs[0]["target_id"], tid);
+    assert_eq!(runs[0]["entry_id"], eid);
+    let run_id = runs[0]["run_id"].as_str().expect("run_id 在场").to_string();
+    assert!(
+        wait_until(
+            || {
+                let r = call_tool(
+                    &st,
+                    &format!(r#"{{"action":"pipe_run_get","run_id":"{run_id}"}}"#),
+                );
+                !r.is_error && !r.content.contains("\"status\":\"running\"")
+            },
+            Duration::from_secs(30),
+        ),
+        "运行实例 {run_id} 未在时限内离开 running 态"
+    );
+    let v = ok(
+        &st,
+        &format!(r#"{{"action":"pipe_run_get","run_id":"{run_id}"}}"#),
+    );
+    assert_eq!(v["status"], "done", "期望命中 → done: {v}");
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["steps"][0]["output"], "gc", "marker 切取输出: {v}");
+    let v = ok(&st, r#"{"action":"schedule_get","sched_id":"s-c"}"#);
+    assert!(v["last_fired_ms"].is_null(), "手动发车不占记账: {v}");
+
+    // ---- 禁用（幂等文案）→ 移除 → 详情缺席诚实报 ----
+    let v = ok(&st, r#"{"action":"schedule_disable","sched_id":"s-c"}"#);
+    assert_eq!(v["schedule"]["enabled"], false);
+    let v = ok(&st, r#"{"action":"schedule_disable","sched_id":"s-c"}"#);
+    assert_eq!(v["note"], "已在禁用中（幂等）");
+    let v = ok(&st, r#"{"action":"schedule_remove","sched_id":"s-c"}"#);
+    assert_eq!(v["removed"], true);
+    let e = err(&st, r#"{"action":"schedule_get","sched_id":"s-c"}"#);
+    assert!(e.contains("调度不存在: s-c"), "got: {e}");
+    let e = err(&st, r#"{"action":"schedule_remove","sched_id":"s-c"}"#);
+    assert!(e.contains("调度不存在: s-c"), "got: {e}");
+    let e = err(&st, r#"{"action":"schedule_run_now","sched_id":"s-c"}"#);
+    assert!(e.contains("调度不存在: s-c"), "got: {e}");
+
+    // ---- 修订接管：新计划覆盖面交集 → 旧批自动撤（superseded_by 留痕）----
+    let v = ok(
+        &st,
+        r#"{"action":"plan_save","plan":{"plan_id":"pl-c2","title":"赛点重打 v2","cover":["s-c"]}}"#,
+    );
+    assert_eq!(v["plan"]["status"], "proposed");
+    let v = ok(
+        &st,
+        r#"{"action":"plan_approve","plan_id":"pl-c2","operator":"op-bob"}"#,
+    );
+    assert_eq!(v["superseded"], serde_json::json!(["pl-c"]));
+    let v = ok(&st, r#"{"action":"plan_list"}"#);
+    let items = v["items"].as_array().expect("items");
+    let pl_c = items
+        .iter()
+        .find(|p| p["plan_id"] == "pl-c")
+        .expect("pl-c 在场");
+    assert_eq!(pl_c["status"], "revoked");
+    assert_eq!(pl_c["revoked"]["superseded_by"], "pl-c2");
+    assert_eq!(pl_c["revoked"]["reason"], "被新批准计划覆盖（修订接管）");
+
+    // ---- plan_revoke：reason 必填；终态再撤拒 ----
+    let e = err(&st, r#"{"action":"plan_revoke","plan_id":"pl-c2"}"#);
+    assert!(e.contains("缺少必填字符串参数: reason"), "got: {e}");
+    let e = err(
+        &st,
+        r#"{"action":"plan_revoke","plan_id":"pl-c2","reason":" "}"#,
+    );
+    assert!(e.contains("reason 必填"), "got: {e}");
+    let e = err(
+        &st,
+        r#"{"action":"plan_revoke","plan_id":"pl-c","reason":"已撤再撤"}"#,
+    );
+    assert!(
+        e.contains("仅 proposed/approved 可撤（当前 status=revoked）"),
+        "got: {e}"
+    );
+    let e = err(
+        &st,
+        r#"{"action":"plan_revoke","plan_id":"pl-none","reason":"x"}"#,
+    );
+    assert!(e.contains("计划不存在: pl-none"), "got: {e}");
+    let v = ok(
+        &st,
+        r#"{"action":"plan_revoke","plan_id":"pl-c2","reason":"作战变更"}"#,
+    );
+    assert_eq!(v["plan"]["status"], "revoked");
+    assert_eq!(v["plan"]["revoked"]["reason"], "作战变更");
+
+    // ---- 急停罩：批次 C 读面同样拒（插件拒绝新受理）----
+    st.emergency.store(true, Ordering::SeqCst);
+    for args in [
+        r#"{"action":"plan_list"}"#,
+        r#"{"action":"schedule_list"}"#,
+        r#"{"action":"schedule_get","sched_id":"s-c"}"#,
+    ] {
+        let e = err(&st, args);
+        assert!(e.contains("急停冻结"), "args={args} got: {e}");
+    }
+    st.emergency.store(false, Ordering::SeqCst);
+
+    let _ = h.join().expect("端点线程收尾");
+}
+
+/// 载荷分发/情报库子动作分发面端到端（批次 D——工具臂契约）：payload_add
+/// 入库（base64 → sha256 内容寻址；坏 base64 诚实拒）→ list → 同 id 幂等
+/// 覆盖 → serve/status（欲态登记 + token/knock 在场 + serving=false——工具
+/// 进程不 tick，监听归 supervisor 线程）→ serve(false) 停 → intel 全链
+/// add/list/search/match/remove（双向子串命中 + 空/形态错 fingerprints 拒）
+/// → Windows 形态 script_run 真实跑通（cmd /c bat 回显 marker）。
+#[test]
+fn payload_intel_surface_dispatch_end_to_end() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop);
+    let ok = |st: &PluginState, args: &str| -> serde_json::Value {
+        let r = call_tool(st, args);
+        assert!(!r.is_error, "args={args} 应成功: {}", r.content);
+        serde_json::from_str(&r.content).unwrap_or_else(|e| panic!("payload 不可解: {e}"))
+    };
+    let err = |st: &PluginState, args: &str| -> String {
+        let r = call_tool(st, args);
+        assert!(r.is_error, "args={args} 应被拒绝: {}", r.content);
+        r.content
+    };
+
+    // ---- payload_add / list：入库 + 内容寻址 + 幂等覆盖 ----
+    let e = err(
+        &st,
+        r#"{"action":"payload_add","payload_id":"p1","content_b64":"!not-b64!"}"#,
+    );
+    assert!(e.contains("base64"), "got: {e}");
+    let v = ok(
+        &st,
+        r#"{"action":"payload_add","payload_id":"p1","content_b64":"aGVsbG8=","note":"demo"}"#,
+    );
+    assert_eq!(v["replaced"], false);
+    let sha = v["sha256"].as_str().expect("sha256 在场");
+    assert_eq!(sha.len(), 64, "内容寻址 sha256 全长");
+    let v = ok(
+        &st,
+        r#"{"action":"payload_add","payload_id":"p1","content_b64":"aGVsbG8="}"#,
+    );
+    assert_eq!(v["replaced"], true, "同 id 幂等覆盖");
+    let v = ok(&st, r#"{"action":"payload_list"}"#);
+    assert_eq!(v["count"], 1);
+
+    // ---- serve/status：欲态登记（工具进程不 tick——serving 归 supervisor）----
+    let e = err(&st, r#"{"action":"payload_serve"}"#);
+    assert!(e.contains("缺少必填布尔参数: enabled"), "got: {e}");
+    let v = ok(&st, r#"{"action":"payload_serve","enabled":true,"port":0}"#);
+    assert_eq!(v["enabled"], true);
+    let v = ok(&st, r#"{"action":"payload_status"}"#);
+    assert_eq!(v["enabled"], true);
+    assert_eq!(
+        v["serving"], false,
+        "工具进程不 tick——serving 只在 supervisor 线程置真"
+    );
+    assert!(
+        !v["token"].as_str().unwrap_or("").is_empty(),
+        "token 在场: {}",
+        v
+    );
+    assert!(
+        !v["knock_token"].as_str().unwrap_or("").is_empty(),
+        "knock token 在场: {}",
+        v
+    );
+    let v = ok(&st, r#"{"action":"payload_serve","enabled":false}"#);
+    assert_eq!(v["enabled"], false);
+
+    // ---- intel 全链：add / list / search / match / remove ----
+    let e = err(&st, r#"{"action":"intel_add"}"#);
+    assert!(e.contains("缺少必填对象参数: entry"), "got: {e}");
+    let entry = serde_json::json!({
+        "intel_id": "i-demo", "title": "示例条目",
+        "fingerprints": ["demo-fp", "demo2"]
+    });
+    let v = ok(
+        &st,
+        &format!(r#"{{"action":"intel_add","entry":{}}}"#, entry),
+    );
+    assert_eq!(v["replaced"], false);
+    let v = ok(&st, r#"{"action":"intel_list"}"#);
+    assert_eq!(v["count"], 1);
+    let v = ok(&st, r#"{"action":"intel_search","query":"示例"}"#);
+    assert_eq!(v["count"], 1, "title 子串命中");
+    let v = ok(
+        &st,
+        r#"{"action":"intel_match","fingerprints":["demo-fp","zzz"]}"#,
+    );
+    assert_eq!(v["count"], 1);
+    assert_eq!(v["items"][0]["hits"], 1);
+    let e = err(&st, r#"{"action":"intel_match","fingerprints":[]}"#);
+    assert!(e.contains("fingerprints 为空"), "got: {e}");
+    let e = err(&st, r#"{"action":"intel_match","fingerprints":"x"}"#);
+    assert!(e.contains("fingerprints 必须是字符串数组"), "got: {e}");
+    let v = ok(&st, r#"{"action":"intel_remove","intel_id":"i-demo"}"#);
+    assert_eq!(v["removed"], true);
+
+    // ---- script_run 工具臂（Windows 真实执行；unix 形态引擎侧测试覆盖）----
+    #[cfg(windows)]
+    {
+        use base64::Engine as _;
+        let content = "@echo off\r\necho TOOL_SCRIPT_OK\r\n";
+        let b64s = base64::engine::general_purpose::STANDARD.encode(content.as_bytes());
+        let v = ok(
+            &st,
+            &format!(r#"{{"action":"payload_add","payload_id":"t-echo","content_b64":"{b64s}"}}"#),
+        );
+        assert_eq!(v["replaced"], false);
+        let v = ok(
+            &st,
+            r#"{"action":"script_run","payload_id":"t-echo","interp":"cmd","args":"/c {payload_path}","ext":"bat"}"#,
+        );
+        assert_eq!(v["code"], 0, "{}", v);
+        assert!(
+            v["output"].as_str().unwrap().contains("TOOL_SCRIPT_OK"),
+            "工具臂真实执行回显: {}",
+            v
+        );
+    }
+}
+
+/// 批次三 E 四臂分发面：lang_list / bd_site_eval / bd_deploy / capture_leverage
+/// 经 call_tool 走通（参数级错误面 + 语言包/快照缺席诚实拒）。
+#[test]
+fn batch3e_arms_lang_bd_and_leverage_dispatch() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop);
+    let ok = |st: &PluginState, args: &str| -> serde_json::Value {
+        let r = call_tool(st, args);
+        assert!(!r.is_error, "args={args} 应成功: {}", r.content);
+        serde_json::from_str(&r.content).unwrap_or_else(|e| panic!("不可解: {e}"))
+    };
+    let err = |st: &PluginState, args: &str| -> String {
+        let r = call_tool(st, args);
+        assert!(r.is_error, "args={args} 应被拒绝: {}", r.content);
+        r.content
+    };
+
+    // lang_list：语言包目录缺席 = count 0 + 注记（不炸）。
+    let v = ok(&st, r#"{"action":"lang_list"}"#);
+    assert_eq!(v["count"], 0);
+    assert!(v["notes"][0].as_str().unwrap().contains("语言包目录缺席"));
+
+    // bd_site_eval：无快照诚实拒。
+    let e = err(&st, r#"{"action":"bd_site_eval"}"#);
+    assert!(e.contains("无侦察快照"), "got: {e}");
+
+    // bd_deploy：参数级错误面（壳/口令/路径）逐层拦。
+    let e = err(
+        &st,
+        r#"{"action":"bd_deploy","entry_id":"e1","lang":"php","path":"/tmp/g.php","pass":"abc"}"#,
+    );
+    assert!(e.contains("4..=64"), "got: {e}");
+    let e = err(
+        &st,
+        r#"{"action":"bd_deploy","entry_id":"e1","lang":"php","path":"/tmp/g.php","pass":"okpass","shell":"pwsh"}"#,
+    );
+    assert!(e.contains("未知 shell"), "got: {e}");
+
+    // capture_leverage：缴获缺席诚实拒。
+    let e = err(&st, r#"{"action":"capture_leverage","capture_id":"cap-x"}"#);
+    assert!(e.contains("缴获不存在"), "got: {e}");
 }

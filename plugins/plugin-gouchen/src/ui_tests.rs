@@ -62,7 +62,8 @@ fn ui_manifest_parses_and_matches_growth_table() {
     assert_eq!(m.sections[3].label, "检测研判", "P1 活体分区");
     assert_eq!(m.sections.last().unwrap().label, "设置");
     // 批次角标（灰置分区注记批次，点亮分区空——D4 契约）：
-    // web_action「三」；防守八项「四」；web_flag 批次二点亮 = 空。
+    // web_action 批次三点亮（批次三 E 收口）= 空；防守八项「四」；web_flag
+    // 批次二点亮 = 空。
     let badge_of = |id: &str| -> &str {
         m.sections
             .iter()
@@ -70,7 +71,7 @@ fn ui_manifest_parses_and_matches_growth_table() {
             .map(|s| s.badge.as_str())
             .unwrap_or("?")
     };
-    assert_eq!(badge_of("web_action"), "三");
+    assert_eq!(badge_of("web_action"), "");
     let defense = [
         "defense_monitor",
         "defense_traffic",
@@ -89,6 +90,7 @@ fn ui_manifest_parses_and_matches_growth_table() {
         "overview",
         "web_recon",
         "web_detect",
+        "web_action",
         "web_flag",
         "settings",
     ] {
@@ -295,6 +297,30 @@ fn tools_list_is_single_action_tool() {
             "entry_send",
             "entry_note",
             "entry_delete",
+            "entry_exec",
+            "act_list",
+            "act_get",
+            "act_run",
+            "act_runs",
+            "act_run_get",
+            "pipe_list",
+            "pipe_get",
+            "pipe_save",
+            "pipe_run",
+            "pipe_runs",
+            "pipe_run_get",
+            "pipe_cancel",
+            "plan_save",
+            "plan_approve",
+            "plan_revoke",
+            "plan_list",
+            "schedule_save",
+            "schedule_enable",
+            "schedule_disable",
+            "schedule_remove",
+            "schedule_list",
+            "schedule_get",
+            "schedule_run_now",
             "capture_add",
             "capture_list",
             "capture_confirm",
@@ -306,8 +332,23 @@ fn tools_list_is_single_action_tool() {
             "channel_test",
             "rule_test",
             "rule_stats",
+            "payload_add",
+            "payload_list",
+            "payload_remove",
+            "payload_serve",
+            "payload_status",
+            "script_run",
+            "intel_add",
+            "intel_list",
+            "intel_search",
+            "intel_match",
+            "intel_remove",
+            "lang_list",
+            "bd_site_eval",
+            "bd_deploy",
+            "capture_leverage",
         ],
-        "action 枚举 = 44 子动作全量（P1 八 + 批次二目标六/数据集四 + 批次 B 侦察五/探测二 + 批次 C 入口八/缴获三 + 批次 D 得分物/通道/规则面八）"
+        "action 枚举 = 83 子动作全量（P1 八 + 批次二目标六/数据集四 + 批次 B 侦察五/探测二 + 批次 C 入口八/缴获三 + 批次 D 得分物/通道/规则面八 + 批次三 A 执行通道一/动作五 + 批次三 B 流水线七 + 批次三 C 计划五/调度七 + 批次三 D 载荷五/脚本一/情报五 + 批次三 E 后门三/利用一）"
     );
     // 清单自洽：description 逐子动作带说明（枚举里有名字、说明里缺席 =
     // 模型无从得知语义）。分发臂全覆盖归 tool_tests.rs（要真 PluginState）。
@@ -336,45 +377,75 @@ fn tools_list_params_are_handle_only() {
         names,
         vec![
             "action",
+            "action_id",
+            "args",
             "baseline_id",
             "body",
             "capture_id",
             "claim",
+            "cmd",
             "content",
             "content_b64",
+            "cookies",
+            "enabled",
             "end_ms",
+            "entry",
             "entry_id",
+            "entry_ids",
+            "exec",
+            "ext",
             "feedback",
+            "fingerprints",
             "flag_ids",
             "headers",
             "host",
+            "intel_id",
+            "interp",
             "issue_id",
             "issue_ids",
             "keep",
             "kind",
             "label",
+            "lang",
             "layer",
             "limit",
             "method",
             "name",
             "note",
             "offset",
+            "operator",
+            "pass",
+            "path",
+            "payload_id",
+            "pipe",
+            "pipe_id",
+            "plan",
+            "plan_id",
+            "port",
             "ports",
             "profile_id",
+            "query",
+            "reason",
             "recon_id",
             "round",
             "rule_id",
             "rules_json",
+            "run_id",
             "sample",
             "scan_id",
+            "sched_id",
+            "schedule",
             "selfcheck_submit",
+            "shell",
             "source",
             "status",
             "target_id",
+            "target_ids",
             "timeout_secs",
             "title",
             "trigger_template",
             "url",
+            "vars",
             "vault_alias",
         ],
         "句柄集固定——新增子动作参数必须显式进 schema 与本断言"
@@ -382,8 +453,10 @@ fn tools_list_params_are_handle_only() {
     // 受控载荷面豁免键（计划 §四句柄键表点名，都是带帽受控场不是自由
     // payload 槽）：批次 C 三键 body（请求体模板）/ content_b64（缴获内容
     // base64）/ trigger_template（触发模板）；批次 D 一键 content（得分物
-    // 内容——短串 ≤256 引擎帽的结构化句柄，非自由 blob）。其余 payload/
-    // data/text 类自由文本槽照旧禁止。
+    // 内容——短串 ≤256 引擎帽的结构化句柄，非自由 blob）；批次三 D 三键
+    // content_b64（载荷内容 ≤1MB 内容寻址）/ args（脚本参数模板——占位符
+    // 渲染后空白切分）/ entry（情报条目 JSON——schema 校验对象）。
+    // 其余 payload/data/text 类自由文本槽照旧禁止。
     for banned in ["payload", "data", "text"] {
         assert!(!props.contains_key(banned), "禁止自由载荷槽: {banned}");
     }
@@ -477,7 +550,7 @@ fn ui_framework_web_action_batch_c_surface() {
         normalized.contains("web_action:{title:'攻击行动',render:renderWebAction}"),
         "web_action 分区必须挂 renderWebAction"
     );
-    // 子页签骨架六枚 + 资产点亮（其余灰置占位——批次三装配面）。
+    // 子页签骨架六枚全点亮（动作/编排/调度/载荷库/情报各有专项钉）。
     for tab in [
         "assets",
         "orchestrate",
@@ -532,6 +605,508 @@ fn ui_framework_web_action_batch_c_surface() {
     assert!(
         js.contains("缴获是证据，入口是行动句柄"),
         "转入口模态必须带 URL 必填提示"
+    );
+}
+
+/// 批次三 A 攻击行动子页契约（renderWebAction 字符串钉——漂移警报）：
+/// 动作子页点亮 + act_* 六臂直调面 + 执行通道表单组 + 目标交互终端。
+#[test]
+fn ui_framework_web_action_batch3a_moves_surface() {
+    let js = UI_FRAMEWORK_JS;
+    let normalized = js.replace(' ', "");
+    // 动作子页点亮（ghost=false——不再是灰置占位）。
+    assert!(
+        normalized.contains("{id:'moves',title:'动作',ghost:false}"),
+        "动作子页必须点亮（ghost=false）"
+    );
+    assert!(
+        !js.contains("待批次三点亮"),
+        "灰置占位文案里的「动作」语义已随点亮移除（其余子页文案改为批次三 B-E）"
+    );
+    // act_* 五臂 + 终端底层 entry_exec 直调面全接。
+    for action in [
+        "act_list",
+        "act_get",
+        "act_run",
+        "act_runs",
+        "act_run_get",
+        "entry_exec",
+    ] {
+        assert!(
+            js.contains(&format!("call('{action}'")),
+            "动作子页缺子动作直调: {action}"
+        );
+    }
+    // 动作库卡：数据文件语义 + 坏包诚实列（errors 不静默）。
+    assert!(
+        js.contains("动作即数据文件"),
+        "动作库卡必须声明数据文件语义"
+    );
+    assert!(
+        js.contains("坏包不炸清单也不静默"),
+        "动作库卡必须声明坏包诚实列语义"
+    );
+    // 运行表单：exec 步按需出入口/命令参数（has_exec 过滤 + {cmd} 检测）。
+    assert!(
+        js.contains("仅列已声明执行通道的入口"),
+        "运行表单必须声明入口过滤语义"
+    );
+    assert!(
+        js.contains("调用方变量"),
+        "运行表单必须带调用方变量行（user/pass 种子契约）"
+    );
+    // 执行通道字段组（add/edit 共用）——三态语义 + marker 成对声明提示。
+    assert!(
+        js.contains("未声明执行通道——该入口不能发命令"),
+        "执行通道字段组必须带未声明语义提示"
+    );
+    assert!(
+        js.contains("取消勾选=清除声明"),
+        "编辑模态必须带执行通道三态（null 清除）提示"
+    );
+    assert!(
+        js.contains("双marker 切取命令输出"),
+        "执行通道字段组必须带输出切取 marker 提示"
+    );
+    // 目标交互终端：回显面 + Enter 发送 + Cookie 持态回传语义。
+    assert!(js.contains("gc-term-scroll"), "终端回显面样式类必须在场");
+    assert!(js.contains("Enter 发送"), "终端必须带 Enter 发送语义");
+    assert!(
+        js.contains("会话连续性——本端持态回传"),
+        "终端必须声明 Cookie 持态回传语义（引擎无会话状态）"
+    );
+    assert!(
+        js.contains("⌨ 终端"),
+        "入口详情必须带终端按钮（en.exec 条件出）"
+    );
+    // CSS：终端回显面 token 化配色（主题两态都要可读）。
+    assert!(
+        UI_FRAMEWORK_CSS.contains(".gc-term-scroll"),
+        "framework.css 缺终端回显面样式"
+    );
+    assert!(
+        UI_FRAMEWORK_CSS.contains(".gc-term-line.is-err"),
+        "framework.css 缺终端错误行样式"
+    );
+}
+
+/// 批次三 B 编排子页契约（renderWebAction 字符串钉——漂移警报）：
+/// 编排子页点亮 + pipe_* 七臂直调面 + JSON 编辑器（保存即校验）+
+/// 运行实例取消面。
+#[test]
+fn ui_framework_web_action_batch3b_orchestrate_surface() {
+    let js = UI_FRAMEWORK_JS;
+    let normalized = js.replace(' ', "");
+    // 编排子页点亮（ghost=false——不再是灰置占位）。
+    assert!(
+        normalized.contains("{id:'orchestrate',title:'编排',ghost:false}"),
+        "编排子页必须点亮（ghost=false）"
+    );
+    // pipe_* 七臂直调面全接。
+    for action in [
+        "pipe_list",
+        "pipe_get",
+        "pipe_save",
+        "pipe_run",
+        "pipe_runs",
+        "pipe_run_get",
+        "pipe_cancel",
+    ] {
+        assert!(
+            js.contains(&format!("call('{action}'")),
+            "编排子页缺子动作直调: {action}"
+        );
+    }
+    // 契约库卡：数据文件语义 + 保存即校验 + 坏包诚实列 + 扇出语义。
+    assert!(
+        js.contains("契约即数据文件"),
+        "契约库卡必须声明数据文件语义"
+    );
+    assert!(
+        js.contains("保存即校验非法拒存"),
+        "契约库卡必须声明保存即校验语义"
+    );
+    assert!(
+        js.contains("坏包不炸清单"),
+        "契约库卡必须声明坏包诚实列语义"
+    );
+    assert!(
+        js.contains("扇出 = 契约 × 目标清单"),
+        "契约库卡必须声明扇出语义"
+    );
+    assert!(
+        js.contains("harvest 未接线步型 pipe_run 前置诚实拒"),
+        "契约库卡必须声明未接线步型诚实边界"
+    );
+    assert!(
+        js.contains("script 已接线批次 D"),
+        "契约库卡必须声明 script 接线态（批次 D 起可执行）"
+    );
+    // JSON 编辑器：模板骨架 + 校验拒存错误面。
+    assert!(js.contains("JSON 解析失败"), "编辑器必须带 JSON 解析错误面");
+    assert!(js.contains("校验拒存"), "编辑器必须带校验拒存错误面");
+    // 运行实例面：状态徽标（running/done/failed/cancelled）+ 活动实例取消钮。
+    for st in ["running", "done", "failed", "cancelled"] {
+        assert!(js.contains(&format!("{st}:")), "运行实例状态徽标缺 {st}");
+    }
+    assert!(
+        js.contains("✕ 取消"),
+        "运行实例行必须带取消按钮（active 条件出）"
+    );
+    assert!(
+        !js.contains("操作员取消"),
+        "取消语义注记在引擎侧 notes——UI 不复写"
+    );
+    // 运行表单：目标清单 + {cmd} 命令行 + 调用方变量行。
+    assert!(
+        js.contains("目标 id，一行一个"),
+        "扇出表单必须带目标清单输入（一行一个）"
+    );
+    assert!(
+        js.contains("调用方变量"),
+        "扇出表单必须带调用方变量行（collect_url 种子契约）"
+    );
+}
+
+/// 批次三 C 调度子页契约（renderWebAction 字符串钉——漂移警报）：
+/// 调度子页点亮 + plan_*/schedule_* 十臂直调面 + 计划批准闸红线文案 +
+/// 调度器状态条（时钟依赖）+ 账本语义（发车点一次性消费）+ 两枚 JSON 编辑器。
+#[test]
+fn ui_framework_web_action_batch3c_schedule_surface() {
+    let js = UI_FRAMEWORK_JS;
+    let normalized = js.replace(' ', "");
+    // 调度子页点亮（ghost=false——不再是灰置占位）+ 分发臂挂真渲染器。
+    assert!(
+        normalized.contains("{id:'schedule',title:'调度',ghost:false}"),
+        "调度子页必须点亮（ghost=false）"
+    );
+    assert!(
+        js.contains("if (t.id === 'schedule') { paintSchedule(pane); return; }"),
+        "paintPane 缺调度分发臂"
+    );
+    // 批次三 D 起六枚全点亮——ghost 渲染分支退役（灰置文案与 is-ghost 类
+    // 不得残留）。
+    assert!(
+        !js.contains("子页待批次三 D-E 点亮"),
+        "载荷库/情报点亮后灰置占位文案必须退役"
+    );
+    assert!(
+        !js.contains("is-ghost"),
+        "ghost 渲染机制退役后 is-ghost 类不得残留"
+    );
+    // plan_* 四臂 + schedule_* 七臂直调面全接。
+    for action in [
+        "plan_save",
+        "plan_approve",
+        "plan_revoke",
+        "plan_list",
+        "schedule_save",
+        "schedule_get",
+        "schedule_enable",
+        "schedule_disable",
+        "schedule_remove",
+        "schedule_list",
+        "schedule_run_now",
+    ] {
+        assert!(
+            js.contains(&format!("call('{action}'")),
+            "调度子页缺子动作直调: {action}"
+        );
+    }
+    // 详情模态走 schedule_get 全量记录（列表投影是行级——目标清单/偏移/
+    // 命令/变量在详情核对），编辑入口从全量记录预填（disabled 限定）。
+    assert!(
+        js.contains("call('schedule_get', { sched_id: schedId })"),
+        "调度详情模态必须经 schedule_get 取全量记录"
+    );
+    assert!(
+        js.contains("openSchedEditor(full)"),
+        "调度编辑入口必须从 schedule_get 全量记录预填编辑器"
+    );
+    assert!(
+        js.contains("启用中的调度不可改——先禁用"),
+        "调度编辑入口必须保留 disabled 限定护栏"
+    );
+    // 词表徽标与 model 同步（计划四态 + 触发三型——词表漂移警报）。
+    for pair in [
+        "proposed: ['待批', 'warn']",
+        "approved: ['已批', 'ok']",
+        "revoked: ['已撤', 'danger']",
+        "invalid: ['失效', 'danger']",
+        "round_anchored: '轮次锚定'",
+        "interval: '固定间隔'",
+        "event_reset: '事件触发'",
+    ] {
+        assert!(js.contains(pair), "调度子页词表徽标漂移: {pair}");
+    }
+    // 红线文案：启用必须挂批准计划 / operator 署名必填 / 撤销 reason 必填。
+    assert!(
+        js.contains("启用必须挂 approved 计划"),
+        "调度清单卡必须声明计划批准闸红线"
+    );
+    assert!(
+        js.contains("operator 署名必填"),
+        "计划卡必须声明批准署名必填"
+    );
+    assert!(
+        js.contains("撤销 reason 必填"),
+        "计划卡必须声明撤销理由必填"
+    );
+    // 调度语义注记：时钟依赖（NTP）/ 防风暴下限 / 装载即重臂 / 错过不补。
+    assert!(
+        js.contains("开赛前 NTP 对时"),
+        "状态条必须声明本机时钟依赖（NTP 对时）"
+    );
+    assert!(
+        js.contains("固定间隔 30s 下限防风暴"),
+        "调度清单卡必须声明间隔下限防风暴"
+    );
+    assert!(
+        js.contains("装载即重臂"),
+        "调度清单卡必须声明装载即重臂语义"
+    );
+    assert!(
+        js.contains("错过轮次不补发只留痕"),
+        "调度清单卡必须声明错过轮次语义"
+    );
+    // 账本语义：发车点一次性消费（闸拒不逐秒重试）+ 手动发车不占记账。
+    assert!(
+        js.contains("发车点一次性消费、成败同记"),
+        "调度详情必须声明发车点消费语义"
+    );
+    assert!(
+        js.contains("手动立即发车不走计划闸"),
+        "调度详情必须声明手动发车语义"
+    );
+    assert!(
+        js.contains("不占轮次记账"),
+        "调度清单卡必须声明手动发车不占记账"
+    );
+    // 两枚 JSON 编辑器：计划提案 / 调度草稿（草稿恒 false——启用走计划闸）。
+    assert!(
+        js.contains("call('plan_save', { plan: obj })"),
+        "计划 JSON 编辑器必须走 plan_save"
+    );
+    assert!(
+        js.contains("call('schedule_save', { schedule: obj })"),
+        "调度 JSON 编辑器必须走 schedule_save"
+    );
+    assert!(
+        js.contains("enabled 省略恒 false（草稿）"),
+        "调度编辑器必须声明草稿恒 false 语义"
+    );
+    // 批准/撤销是署名/理由表单（非一键）。
+    assert!(
+        js.contains("call('plan_approve', { plan_id: p.plan_id, operator: op })"),
+        "批准必须带 operator 署名入参"
+    );
+    assert!(
+        js.contains("call('plan_revoke', { plan_id: p.plan_id, reason: reason })"),
+        "撤销必须带 reason 入参"
+    );
+    // CSS：注记行错误态着色（上次发车失败 / 校验拒存如实显示）。
+    assert!(
+        UI_FRAMEWORK_CSS.contains(".gc-note.is-err"),
+        "framework.css 缺注记错误态样式"
+    );
+}
+
+/// 批次三 D 载荷库/情报子页契约（renderWebAction 字符串钉——漂移警报）：
+/// 两子页点亮 + ghost 渲染机制退役 + payload_* 五臂与 script_run、intel_*
+/// 五臂直调面 + 内容寻址/knocker 双闸红线文案 + script_run CRITICAL 档 +
+/// 指纹双向子串匹配语义 + 两枚 JSON 编辑器。
+#[test]
+fn ui_framework_web_action_batch3d_payload_intel_surface() {
+    let js = UI_FRAMEWORK_JS;
+    let normalized = js.replace(' ', "");
+    // 两子页点亮 + 分发臂挂真渲染器（ghost 字段留钉：false = 已点亮）。
+    assert!(
+        normalized.contains("{id:'payloads',title:'载荷库',ghost:false}"),
+        "载荷库子页必须点亮（ghost=false）"
+    );
+    assert!(
+        normalized.contains("{id:'intel',title:'情报',ghost:false}"),
+        "情报子页必须点亮（ghost=false）"
+    );
+    assert!(
+        js.contains("if (t.id === 'payloads') { paintPayloads(pane); return; }"),
+        "paintPane 缺载荷库分发臂"
+    );
+    assert!(
+        js.contains("if (t.id === 'intel') { paintIntel(pane); return; }"),
+        "paintPane 缺情报分发臂"
+    );
+    // 十一臂直调面全接（payload 五 + script_run + intel 五）。
+    for action in [
+        "payload_add",
+        "payload_list",
+        "payload_remove",
+        "payload_serve",
+        "payload_status",
+        "script_run",
+        "intel_add",
+        "intel_list",
+        "intel_search",
+        "intel_match",
+        "intel_remove",
+    ] {
+        assert!(
+            js.contains(&format!("call('{action}'")),
+            "载荷/情报子页缺子动作直调: {action}"
+        );
+    }
+    // 载荷清单卡：内容寻址 + 幂等覆盖 + 共享 blob 引用计数 + script 缝诚实边界。
+    assert!(
+        js.contains("入库即算 sha256"),
+        "载荷清单卡必须声明内容寻址语义"
+    );
+    assert!(
+        js.contains("同 id 幂等覆盖"),
+        "载荷清单卡必须声明幂等覆盖语义"
+    );
+    assert!(
+        js.contains("同内容多 id 共享 blob（引用计数回收）"),
+        "载荷清单卡必须声明共享 blob 引用计数语义"
+    );
+    assert!(
+        js.contains("args 空白切分（无引号语义）"),
+        "script 缝必须声明 args 空白切分诚实边界"
+    );
+    // 分发状态条：knocker 双闸 + 窗口语义 + 急停/重启语义。
+    assert!(
+        js.contains("先敲门（/k/<knock_token> 开窗）再带 token 拉（/p/<sha256>?t=<token>）"),
+        "分发状态条必须声明敲门+token 双闸拉取链"
+    );
+    assert!(
+        js.contains("窗口过期需重敲门"),
+        "分发状态条必须声明窗口过期语义"
+    );
+    assert!(
+        js.contains("急停即时解绑（状态保留，release 恢复）"),
+        "分发状态条必须声明急停语义"
+    );
+    assert!(
+        js.contains("重启自动接管上次启停态"),
+        "分发状态条必须声明重启恢复语义"
+    );
+    // script_run 模态：CRITICAL 档 + {payload_path} 注入位 + 与契约步共用执行臂。
+    assert!(
+        js.contains("{payload_path} 注入实际路径"),
+        "script_run 模态必须声明 {{payload_path}} 注入语义"
+    );
+    assert!(
+        js.contains("契约 script 步共用本执行臂"),
+        "script_run 模态必须声明与契约步同源"
+    );
+    assert!(
+        js.contains("风险档 CRITICAL——宿主安全闸/审批照过"),
+        "script_run 模态必须声明风险档与宿主闸语义"
+    );
+    // 情报卡：数据文件语义 + 双向子串 + 命中降序 + 坏条目诚实拒。
+    assert!(
+        js.contains("config/intel.json"),
+        "情报清单卡必须声明数据文件语义"
+    );
+    assert!(
+        js.contains("手编热重载"),
+        "情报清单卡必须声明手编热重载语义"
+    );
+    assert!(
+        js.contains("坏条目不炸库——装载诚实拒并指明条目需人工修复"),
+        "情报清单卡必须声明坏条目诚实拒语义"
+    );
+    assert!(
+        js.contains("指纹双向子串（输入含指纹或指纹含输入都算命中）"),
+        "指纹匹配卡必须声明双向子串语义"
+    );
+    assert!(
+        js.contains("候选按命中数降序"),
+        "指纹匹配卡必须声明降序语义"
+    );
+    assert!(
+        js.contains("fingerprints 1..=16 条是匹配键"),
+        "情报清单卡必须声明匹配键约束"
+    );
+    // 两枚 JSON 编辑器：载荷入库 / 情报入库。
+    assert!(
+        js.contains("call('payload_add', obj)"),
+        "载荷 JSON 编辑器必须走 payload_add"
+    );
+    assert!(
+        js.contains("call('intel_add', { entry: obj })"),
+        "情报 JSON 编辑器必须走 intel_add（entry 包裹）"
+    );
+}
+
+/// 批次三 E 契约（字符串钉——漂移警报）：总览执行面聚合卡（调度器/载荷/
+/// 编排三臂拉取）+ 动作面板后门工作区（语言包/落点评估/部署+探活）+ 缴获
+/// 区利用候选（LLM/机械兜底来源徽标 + 一键落入口 entry_update）+
+/// web_action 徽标「三」摘除（批次三收口点亮）。
+#[test]
+fn ui_framework_web_action_batch3e_bd_leverage_execface() {
+    let js = UI_FRAMEWORK_JS;
+    let normalized = js.replace(' ', "");
+
+    // 总览执行面聚合卡：三类状态各一臂拉取 + 卡题 + 刷新按钮。
+    assert!(
+        normalized.contains("card('执行面','调度器/载荷分发/编排实例三类状态聚合"),
+        "总览缺执行面聚合卡"
+    );
+    for action in ["schedule_list", "payload_status", "pipe_runs"] {
+        assert!(
+            js.contains(&format!("call('{action}')")),
+            "执行面聚合卡缺 {action} 拉取臂"
+        );
+    }
+
+    // 后门工作区卡：语言包消费 + 落点评估 + 部署探活全链 + 诚实边界文案。
+    assert!(js.contains("card('后门工作区'"), "动作面板缺后门工作区卡");
+    assert!(
+        js.contains("参考位非已验证可写"),
+        "后门卡必须声明落点评估诚实边界"
+    );
+    assert!(
+        js.contains("language/<lang>/bd.tmpl"),
+        "后门卡必须指路语言包位置"
+    );
+    for action in ["lang_list", "bd_site_eval", "bd_deploy"] {
+        assert!(
+            js.contains(&format!("call('{action}'")),
+            "后门工作区缺 {action} 直调"
+        );
+    }
+    assert!(js.contains("◎ 落点评估"), "后门卡缺落点评估按钮");
+    assert!(js.contains("⇩ 部署后门"), "后门卡缺部署按钮");
+    assert!(js.contains("用此落点"), "落点候选行缺一键带填按钮");
+    assert!(js.contains("探活通过"), "部署结果缺探活徽标");
+    assert!(js.contains("探活未过"), "部署结果缺探活未过徽标");
+    assert!(
+        js.contains("写入与探活命令按壳派生"),
+        "壳选择行必须声明双壳命令形态语义"
+    );
+
+    // 缴获区利用候选：per-row 按钮 + 模态生成 + 来源徽标 + 一键落入口
+    // （entry_update 触发模板）+ 未确认诚实注记。
+    assert!(js.contains("⚔ 利用候选"), "缴获行缺利用候选按钮");
+    assert!(
+        js.contains("call('capture_leverage'"),
+        "利用候选模态缺 capture_leverage 直调"
+    );
+    assert!(
+        js.contains("v.source === 'llm' ? 'LLM 臂' : '机械兜底'"),
+        "候选必须区分 LLM/机械来源徽标"
+    );
+    assert!(
+        js.contains("call('entry_update', {"),
+        "一键落入口必须走 entry_update"
+    );
+    assert!(
+        js.contains("绑定场变更 → 探活态重置，记得重探"),
+        "落入口必须提示探活态重置"
+    );
+    assert!(
+        js.contains("缴获未确认转入口——先「转入口」再一键落地（候选字段可手动复制）"),
+        "未确认缴获必须给诚实注记"
     );
 }
 
