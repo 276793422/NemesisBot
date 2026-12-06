@@ -696,7 +696,7 @@ async fn install_qemu_archive(
 
     // 残 install_dir（半安装态：system 缺席或 img 缺席）= 清掉再装。
     if dirs.install_dir.exists()
-        && !nemesis_utils::fsutil::remove_dir_all_resilient(&dirs.install_dir)
+        && !nemesis_utils::fsutil::remove_dir_all_resilient_async(&dirs.install_dir).await
     {
         bail!(
             "清理半安装目录失败：{}（Windows 瞬时句柄占用？）",
@@ -728,7 +728,7 @@ async fn install_qemu_archive(
 
     // 3. 7z 直解（NSIS 免安装直跑—— 实证；sync IO → spawn_blocking）。
     let unpack = dirs.work_dir.join(UNPACK_DIR_NAME);
-    if unpack.exists() && !nemesis_utils::fsutil::remove_dir_all_resilient(&unpack) {
+    if unpack.exists() && !nemesis_utils::fsutil::remove_dir_all_resilient_async(&unpack).await {
         bail!("清理旧解包目录失败：{}", unpack.display());
     }
     let installer_c = installer.clone();
@@ -799,7 +799,9 @@ async fn install_qemu_archive(
 
     // 7. 暂存清盘（installer/unpack；fsutil 韧性删，尽力而为；空壳目录
     //    一并收走——remove_dir 只删空目录，非空即留不给误删面）。
-    let _ = nemesis_utils::fsutil::remove_dir_all_resilient(&unpack);
+    //    BUG-20261206-097 横向扫：目录删除同走 async 包装（同函数内文件
+    //    删除早已用 resilient_async——此处是同族漏网点）。
+    let _ = nemesis_utils::fsutil::remove_dir_all_resilient_async(&unpack).await;
     let _ = nemesis_utils::fsutil::remove_file_resilient_async(&installer).await;
     let _ = tokio::fs::remove_dir(&dirs.work_dir).await;
 

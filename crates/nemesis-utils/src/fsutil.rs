@@ -61,6 +61,19 @@ pub fn remove_dir_all_resilient(dir: impl AsRef<Path>) -> bool {
     }
 }
 
+/// [`remove_dir_all_resilient`] 的异步包装（清理类变体，错误不向上传播）。
+///
+/// BUG-20261206-097 横向扫补位：韧性删除内部 `thread::sleep` 退避最坏
+/// ~4.4s/条，async 上下文直调阻塞 tokio worker（BUG-172 家族纪律）。
+/// `spawn_blocking` 移入阻塞线程池，实现单一真相源不变；spawn 本身失败
+/// （join error）= false，与同步版 best-effort 语义一致。
+pub async fn remove_dir_all_resilient_async(dir: impl AsRef<Path>) -> bool {
+    let dir = dir.as_ref().to_path_buf();
+    tokio::task::spawn_blocking(move || remove_dir_all_resilient(&dir))
+        .await
+        .unwrap_or(false)
+}
+
 /// 带退避重试的单层空目录删除（rmdir 语义：目录非空时失败）。
 ///
 /// 与 [`remove_dir_all_retry`] 的差异是**安全性而非递归性**：「非空即败」

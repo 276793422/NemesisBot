@@ -728,7 +728,10 @@ impl SkillsHandler {
         }
         // 恢复式清扫：in-flight 备份经登记表识别跳过（见
         // recover_stale_rollbacks 注），真遗孤照常收编。
-        installer.recover_stale_rollbacks();
+        // BUG-20261206-097：async handler 直调同步清扫体（韧性删除 +
+        // rename）阻塞 tokio worker——方法已是 spawn_blocking 包装的
+        // async 形态，此处 .await。
+        installer.recover_stale_rollbacks().await;
         let mut backup: Option<PathBuf> = None;
         let mut rollback_guard: Option<RollbackGuard> = None;
         if force && target_dir.is_dir() {

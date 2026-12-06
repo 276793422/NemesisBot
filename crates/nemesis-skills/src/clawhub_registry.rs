@@ -197,8 +197,17 @@ impl ClawHubRegistry {
             detail.latest_version.version
         };
 
-        // Strategy 1: Try ZIP download.
-        if let Ok(()) = self.download_skill_zip(slug, target_dir).await {
+        // Strategy 1: ZIP download（传输）→ 解压（内容闸）。
+        // BUG-20261206-098：回落仅限**传输阶段**失败（请求/状态/响应体帽
+        // ——全部发生在任何写盘之前）。解压阶段的错误（路径穿越 / 解压
+        // 炸弹 Security、畸形包 Io）必须原样上抛：解压是逐条目写循环，
+        // Security 拒绝时 ZIP 前段条目可能已落盘；旧形态
+        // `if let Ok(())` 把这类内容性拒绝也吞掉静默换源 GitHub——攻击包
+        // 只需一条穿越条目触发拒绝，其余过闸文件与 GitHub 文件混进同一
+        // staging（回落成功时本函数返回 Ok，installer 的错误臂 staging
+        // 清理永远看不到 Err，包级硬闸被回落语义整体中和）。
+        if let Ok(body) = self.download_zip_body(slug).await {
+            extract_zip_to_dir(&body, target_dir)?;
             debug!(
                 "ClawHub skill installed via ZIP: slug={}, owner={}",
                 slug, owner
@@ -212,7 +221,7 @@ impl ClawHubRegistry {
         }
 
         debug!(
-            "ZIP download failed, falling back to GitHub Trees API for {}",
+            "ZIP download failed (transport), falling back to GitHub Trees API for {}",
             slug
         );
 
@@ -562,8 +571,12 @@ impl ClawHubRegistry {
         Ok(results)
     }
 
-    /// Download a skill as a ZIP from the Convex site and extract it.
-    async fn download_skill_zip(&self, slug: &str, target_dir: &str) -> Result<()> {
+    /// Download a skill ZIP body from the Convex site — **transport phase
+    /// only**（请求/状态/Content-Type/响应体帽，全部发生在任何写盘之前）。
+    /// BUG-20261206-098：从 download_skill_zip 拆出——解压（内容闸）由
+    /// [`Self::download_and_install`] 在传输成功后单独执行且错误原样上抛，
+    /// 回落语义只允许传输失败触发。
+    async fn download_zip_body(&self, slug: &str) -> Result<Vec<u8>> {
         let site_url = self.site_url();
         let download_url = format!(
             "{}/api/v1/download?slug={}",
@@ -608,10 +621,7 @@ impl ClawHubRegistry {
             .await
             .map_err(NemesisError::Other)?;
 
-        // Extract ZIP to target directory.
-        extract_zip_to_dir(&body, target_dir)?;
-
-        Ok(())
+        Ok(body)
     }
 }
 
@@ -686,6 +696,28 @@ fn extract_zip_to_dir_capped(data: &[u8], target_dir: &str, total_cap: u64) -> R
 
     // Determine prefix to strip (flatten single top-level dir).
     let prefix = find_common_prefix(&entries).unwrap_or_default();
+
+    // BUG-20261206-098：词法闸 pre-pass——全部条目的 stripped relative
+    // 路径在任何落盘前复判（与写循环内逐条目检查同一真相源判定）。旧形态
+    // 边写边检 = 恶意包前 N-1 条已落盘才在第 N 条拒绝；pre-pass 后内容性
+    // 拒绝零落盘（对齐 github_tree 预算闸「写盘前拒绝」家族契约）。目录/
+    // 空名条目不落盘，跳过语义与写循环一致。写循环内检查保留（防御纵深）。
+    for name in &entries {
+        if name.ends_with('/') {
+            continue;
+        }
+        let relative = if name.starts_with(&prefix) {
+            &name[prefix.len()..]
+        } else {
+            name.as_str()
+        };
+        if !relative.is_empty() && nemesis_utils::zip_util::is_unsafe_rel_path(relative) {
+            return Err(NemesisError::Security(format!(
+                "path traversal detected: {}",
+                relative
+            )));
+        }
+    }
 
     // Re-read and extract.
     let reader = Cursor::new(data);

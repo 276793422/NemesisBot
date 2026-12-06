@@ -1718,8 +1718,8 @@ async fn test_install_duplicate_target_detected_at_commit() {
 
 // 回归锁：回滚备份恢复式清扫——遗孤（skills/<slug> 缺失）
 // 先恢复原位；过期备份（原位已在）直接删；skill 本体永不被动。
-#[test]
-fn r118_rollback_recover_restores_orphans_and_drops_stale() {
+#[tokio::test]
+async fn r118_rollback_recover_restores_orphans_and_drops_stale() {
     let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
 
@@ -1736,7 +1736,7 @@ fn r118_rollback_recover_restores_orphans_and_drops_stale() {
     std::fs::create_dir_all(&stale_backup).unwrap();
     std::fs::write(stale_backup.join("SKILL.md"), "# stale old").unwrap();
 
-    let recovered = installer.recover_stale_rollbacks();
+    let recovered = installer.recover_stale_rollbacks().await;
 
     assert_eq!(
         recovered,
@@ -1756,15 +1756,15 @@ fn r118_rollback_recover_restores_orphans_and_drops_stale() {
         "在场的新版技能不被清扫触碰"
     );
     // 根内无残留（round 2 = 幂等 no-op）。
-    assert!(installer.recover_stale_rollbacks().is_empty());
+    assert!(installer.recover_stale_rollbacks().await.is_empty());
 }
 
 // （复评）回归锁：恢复式清扫跳过在册 in-flight 备份——
 // 本进程正在更新的活备份不得被并发安装的清扫误判遗孤搬回原位；注销后
 // （守卫 Drop 统一出口）真遗孤语义照常。登记表键 = 备份完整路径，不同
 // workspace 的同 slug 备份互不误伤。
-#[test]
-fn r_f4_recover_skips_registered_inflight_backup() {
+#[tokio::test]
+async fn r_f4_recover_skips_registered_inflight_backup() {
     let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     std::fs::create_dir_all(dir.path().join("skills")).unwrap();
@@ -1778,7 +1778,7 @@ fn r_f4_recover_skips_registered_inflight_backup() {
 
     // 在册 → 清扫跳过（不恢复、不删除）。
     assert!(
-        installer.recover_stale_rollbacks().is_empty(),
+        installer.recover_stale_rollbacks().await.is_empty(),
         "in-flight backup must not be adopted by the sweep"
     );
     assert!(backup.exists(), "in-flight backup must stay untouched");
@@ -1790,7 +1790,7 @@ fn r_f4_recover_skips_registered_inflight_backup() {
     // 注销（Drop 出口）→ 下次清扫照常收编（进程死后的真遗孤语义）。
     SkillInstaller::unregister_inflight_backup(&backup);
     assert!(!SkillInstaller::inflight_backup_registered(&backup));
-    let recovered = installer.recover_stale_rollbacks();
+    let recovered = installer.recover_stale_rollbacks().await;
     assert_eq!(recovered, vec![dir.path().join("skills").join("live")]);
     assert_eq!(
         std::fs::read_to_string(dir.path().join("skills/live/SKILL.md")).unwrap(),
@@ -1800,8 +1800,8 @@ fn r_f4_recover_skips_registered_inflight_backup() {
 
 // 回归锁：含点 slug（validate_skill_identifier 允许）的回滚
 // 备份——解析必须按**最后一个** ".old-" 分隔，而非 split('.') 首段切分。
-#[test]
-fn r150_dotted_slug_backup_parses_last_old_marker() {
+#[tokio::test]
+async fn r150_dotted_slug_backup_parses_last_old_marker() {
     let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
 
@@ -1821,7 +1821,7 @@ fn r150_dotted_slug_backup_parses_last_old_marker() {
     std::fs::create_dir_all(&dotted_backup).unwrap();
     std::fs::write(dotted_backup.join("SKILL.md"), "# parser saved").unwrap();
 
-    let mut recovered = installer.recover_stale_rollbacks();
+    let mut recovered = installer.recover_stale_rollbacks().await;
     recovered.sort();
 
     assert_eq!(
@@ -1924,8 +1924,8 @@ async fn bug372_install_non_utf8_skill_md_fails_loud_not_silent_pass() {
 /// 顺带钉住 checked_sub 守卫下的正常路径行为（时钟早于 epoch+24h 的
 /// None 分支需要系统时钟控制，无法单测——守卫失败形态 = 跳过清扫，
 /// 由代码注释与函数文档钉死）。
-#[test]
-fn test_sweep_stale_staging_removes_only_old_tx_dirs() {
+#[tokio::test]
+async fn test_sweep_stale_staging_removes_only_old_tx_dirs() {
     let dir = test_tempdir();
     let installer = SkillInstaller::new(&dir.path().to_string_lossy());
     let staging = dir.path().join(".skill-staging");
@@ -1958,7 +1958,7 @@ fn test_sweep_stale_staging_removes_only_old_tx_dirs() {
         handle.set_modified(old_mtime).unwrap();
     }
 
-    installer.sweep_stale_staging();
+    installer.sweep_stale_staging().await;
 
     assert!(!stale.exists(), "25h 前的遗孤事务目录应被清扫");
     assert!(fresh.exists(), "当前事务目录不应被误删");

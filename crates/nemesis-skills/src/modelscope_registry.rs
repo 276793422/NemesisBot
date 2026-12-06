@@ -30,6 +30,12 @@ pub struct ModelScopeRegistry {
     /// mirrored a scraped SKILL.md). Keeps the install from hanging when
     /// GitHub is unreachable (e.g. behind a network that blocks api.github.com).
     github_client: Client,
+    /// GitHub API base（trees API；BUG-20261206-099 测试 seam 化——此前是
+    /// `download_and_install` 回落臂内的硬编码字面量，测试无法 mock 回落
+    /// 链路。`new()` 填生产原值，生产行为不变）。
+    github_api_url: String,
+    /// GitHub raw content base（回落臂单文件下载；同上 seam 化）。
+    github_base_url: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -253,6 +259,8 @@ impl ModelScopeRegistry {
             base_url: "https://www.modelscope.cn/api/v1/dolphin/skills".to_string(),
             content_base_url: "https://www.modelscope.cn/api/v1/skills".to_string(),
             github_client,
+            github_api_url: "https://api.github.com".to_string(),
+            github_base_url: "https://raw.githubusercontent.com".to_string(),
         }
     }
 
@@ -634,8 +642,8 @@ impl ModelScopeRegistry {
             let repo_str = format!("{}/{}", owner, repo);
             match download_skill_tree_from_github(
                 &self.github_client,
-                "https://api.github.com",
-                "https://raw.githubusercontent.com",
+                &self.github_api_url,
+                &self.github_base_url,
                 &repo_str,
                 branch,
                 gh_path,
@@ -657,12 +665,36 @@ impl ModelScopeRegistry {
                         summary: meta.summary,
                     });
                 }
-                Err(e) => warn!(
-                    "GitHub fallback for skill '{}' failed ({}); ModelScope mirror has only {} file(s)",
-                    slug,
-                    e,
-                    files.len()
-                ),
+                Err(e) => {
+                    // BUG-20261206-099：GitHub 回落失败前可能已把部分文件写
+                    // 进 target_dir（树遍历是逐条目写循环，单文件 raw 传输
+                    // 失败经 `?` 中段中止——前面条目已落盘）。不清理就落穿
+                    // 会让镜像文件与 GitHub 残留混装（旧镜像 SKILL.md 覆盖
+                    // 新 GitHub SKILL.md、GitHub companion 共存 = 版本错交
+                    // 杂装；与 clawhub 回落臂同族「回落臂复用被部分写入的
+                    // staging」）。落穿前韧性清场（spawn_blocking——
+                    // remove_dir_all_resilient 退避最坏 ~4.4s，BUG-172 家族
+                    // 纪律）；清理失败诚实上抛（staging 归 installer 拒绝
+                    // 臂统一回收，绝不带着混合内容继续装）。
+                    let t = target_dir.to_string();
+                    let cleaned = tokio::task::spawn_blocking(move || {
+                        nemesis_utils::fsutil::remove_dir_all_resilient(std::path::Path::new(&t))
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !cleaned {
+                        return Err(NemesisError::Other(format!(
+                            "skill '{}': GitHub fallback failed ({}) and staging cleanup failed — install aborted to avoid mixed-source staging",
+                            slug, e
+                        )));
+                    }
+                    warn!(
+                        "GitHub fallback for skill '{}' failed ({}); ModelScope mirror has only {} file(s)",
+                        slug,
+                        e,
+                        files.len()
+                    );
+                }
             }
         }
 
