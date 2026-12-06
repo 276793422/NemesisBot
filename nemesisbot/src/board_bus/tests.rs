@@ -2927,8 +2927,12 @@ mod m5_approval {
 
     /// 置换窗口守卫（question_broker 同款，Drop 恢复 Some(disabled)）：
     /// 窗口内 panic 若把进程级槽留在 enabled 会毒化后续全部 ask 路径测试。
+    /// （批 0 编译裁剪：install_auto_approve/approval_auto 均在 security
+    /// 门后，守卫与用例同门。）
+    #[cfg(feature = "security")]
     struct AutoApproveSwapGuard;
 
+    #[cfg(feature = "security")]
     impl AutoApproveSwapGuard {
         fn install() -> Self {
             nemesis_web::handlers::security::install_auto_approve(std::sync::Arc::new(
@@ -2938,6 +2942,7 @@ mod m5_approval {
         }
     }
 
+    #[cfg(feature = "security")]
     impl Drop for AutoApproveSwapGuard {
         fn drop(&mut self) {
             nemesis_web::handlers::security::install_auto_approve(std::sync::Arc::new(
@@ -2950,6 +2955,7 @@ mod m5_approval {
     /// 直接应答 `auto_approved: true`（worker 侧放行继续）；裁决下发由
     /// spawn 的 send_verdict 负责（裸 Cluster 无 RPC 客户端 → 后台诚实失败
     /// ——不 join，断言不依赖它）。
+    #[cfg(feature = "security")]
     #[tokio::test]
     async fn ask_register_auto_approve_short_circuits_registration() {
         let _serial = slot_lock();

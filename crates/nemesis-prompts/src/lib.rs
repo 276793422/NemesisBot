@@ -47,6 +47,10 @@ pub mod aux;
 pub mod board;
 pub mod forge;
 pub mod guardian;
+// 出侧语义审查提示词资产（#50，W5）：纯静态文本。compliance feature 门控
+// （批 0 编译裁剪 2026-12-06）——消费者 nemesis-security/output_review 与
+// nemesisbot bridges 同 feature 织入，裁剪态三处同步退出编译。
+#[cfg(feature = "compliance")]
 pub mod output_review;
 pub mod persona_gen;
 pub mod professions;

@@ -42,6 +42,14 @@ pub mod mandate;
 /// 密码学内核（复用 mandate 身份钥/TOFU 钉存/P-256 原语）；wire 接线在
 /// rpc/client（A 端每请求签名注入）与 rpc/server（B 端 dispatch 单一
 /// 漏斗验签）。
+/// compliance feature 门控（批 0 编译裁剪，2026-12-06）：射程 =
+/// #33/#34 每请求签名 + #42 dispatch 验签漏斗 + trust.toml TOFU 钉存。
+/// 裁剪态 = 同名 shim（验签恒过 / 出站恒不签 = 增强包之前的旧行为；
+/// extract_sig 摘键契约与类型面逐字节保留，见 node_sig_stub.rs）。
+#[cfg(feature = "compliance")]
+pub mod node_sig;
+#[cfg(not(feature = "compliance"))]
+#[path = "node_sig_stub.rs"]
 pub mod node_sig;
 /// C-ABI 桥（QUIC 插件化控制面 + 连接面）：插件句柄槽 +
 /// spawn_blocking 调用 + 三态裁决 + 成员回流漏斗 + dial/accept 交接与

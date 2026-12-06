@@ -138,7 +138,9 @@ pub fn build_cluster_agent_loop(
         },
         ..Default::default()
     };
-    let adapter = ProviderAdapter::new(provider_arc, model_name.clone());
+    // （clone 而非 move：provider_arc 还要给出侧审查器 lane 回落臂持有——
+    // 与 main.rs 工厂同款纪律。）
+    let adapter = ProviderAdapter::new(provider_arc.clone(), model_name.clone());
     let mut agent_loop = AgentLoop::new(Box::new(adapter), config.clone());
 
     // 5. Set cluster reference (enables cluster_rpc tool).
@@ -202,6 +204,18 @@ pub fn build_cluster_agent_loop(
         if let Some(ref plugin) = shared.security_plugin {
             agent_loop.set_security_plugin(plugin.clone());
             info!("[AgentFactory] cluster loop security 8-layer pipeline attached (ASM-01)");
+            // W5 #50 批 2（2026-12-06 类目化）：worker 出侧语义审查器同闸
+            // 同款（第二 attach）——与主 loop 同一插件 Arc 同一开关同一
+            // lane 阶梯；B 端终局回复交付前审查与本地形态对齐（以前只有
+            // gateway runtime 本地臂，worker 是出侧审查盲区）。
+            #[cfg(feature = "compliance")]
+            crate::commands::gateway::attach_output_reviewer(
+                plugin,
+                &cfg,
+                &shared.home,
+                provider_arc.clone(),
+                &model_name,
+            );
         }
     } else {
         info!(

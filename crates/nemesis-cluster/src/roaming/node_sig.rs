@@ -171,7 +171,7 @@ pub fn verify_node_sig(
 /// A 端节点签名器（gateway 装配期构造一次，注入
 /// [`crate::rpc::client::RpcClient::set_node_sig_signer`]——dispatch 咽喉
 /// 对每条出站请求签名）。密钥复用 mandate_key.json（每节点运行时身份）。
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct NodeSigSigner {
     key: Arc<SigningKey>,
     /// 公钥指纹（hex 小写；`cluster status` 状态行显示用）。

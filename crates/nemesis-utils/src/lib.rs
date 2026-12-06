@@ -75,6 +75,10 @@ pub mod pipe_cap;
 pub mod platform;
 // 提示词安全常态化触发（W2 批三 #16）：人格资产变更后 detached spawn
 // `eval prompt`（fire-and-forget；非 Windows 恒 no-op + SKIP 落日志）。
+// compliance feature 门控（批 0 编译裁剪 2026-12-06）：W1-W6 增强包射程，
+// 裁剪态模块整体退出编译（消费点 nemesis-web persona / nemesisbot onboard
+// 同步 cfg 织入）。
+#[cfg(feature = "compliance")]
 pub mod prompt_eval;
 // 代理 URL 日志脱敏（SEC-002 口径，BUG-20261120-018 收口）：代理 URL 可
 // 携带 userinfo 凭据，日志/错误上下文只落 scheme 不落完整 URL——全仓
@@ -99,6 +103,12 @@ pub mod storage_gen;
 // 写入方（nemesis-agent/nemesis-security/nemesis-forge/nemesis-web）与
 // DEK 宿主（gateway/vault）的共同下沉依赖；aes-gcm/base64 纯 Rust 零
 // C 依赖，不进 sqlite-preflight/http 那样的 feature 门。
+// compliance 双态声明（批 0 编译裁剪 2026-12-06）：裁剪态以同名 no-op
+// stub 顶替（行为 =「总闸关」逐字节一致，类型面完整防消费方 API 漂移）。
+#[cfg(feature = "compliance")]
+pub mod storage_enc;
+#[cfg(not(feature = "compliance"))]
+#[path = "storage_enc_stub.rs"]
 pub mod storage_enc;
 // 统一 WorkPool 设施（CPU 准入 max(1,N-1) /
 // reader-compute-writer 分池 / 双上限背压+类型化 overloaded / 取消三事实分离）。

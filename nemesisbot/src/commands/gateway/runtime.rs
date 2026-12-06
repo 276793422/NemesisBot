@@ -13,8 +13,11 @@
 //（AgentWiring.security_plugin 同款：真身随门 + 空桩保全组合可构造）。
 // ctx 侧 home/cfg/bus/cron_service/model_name 克隆 + bridge_outbound_handle
 // 取引用（JoinHandle 非 Clone，仅 Step 24 .abort()）+ forge_for_web@forge/
-// llm_provider@any(workflow,security) 克隆。注释死码 dispatch_handle.abort()
-// 原样随迁（计划 §8：是否删除另行拍板）。
+// llm_provider@security 克隆（消费点只剩 guardian judge lane 一处（批 2
+// 2026-12-06 出侧审查 attach 下沉 bridges 后），在 security 装配段内——旧
+// 写法 any(workflow,security) 的 workflow 臂已无消费点，security-off 组合
+// 下 unused variable；批 0 四组合矩阵实捕）。注释死码
+// dispatch_handle.abort() 原样随迁（计划 §8：是否删除另行拍板）。
 // ---------------------------------------------------------------------------
 
 use std::sync::Arc;
@@ -29,9 +32,13 @@ use tracing::{info, warn};
 
 // M5（2026-10-10 集群无人值守硬化）：RPC 下行 handler 闭包内直调 trait 方法
 // （approval.respond/pending 捕获 web_mgr）。无 cfg 门——L07（2026-11-01）
-// estop 挂点（下方**无门控**区域直调 resolve_orphans）是全特征组合下的
+// estop 挂点（approval 装配块内直调 resolve_orphans）是全特征组合下的
 // 必有用点；曾挂 cfg(all(cluster,security)) 使 cluster-off 构建在此处
-// E0599（BUG-20261112-108，check-vm-trim 收窄态实捕）。
+// E0599（BUG-20261112-108，check-vm-trim 收窄态实捕）。闸只随 security：
+// 全部消费点（approval.respond/pending 闭包 + estop 孤儿收卡）都在下方
+// security 装配块内——security-off 组合下导入无消费点（批 0 四组合矩阵
+// 实捕 unused import）。
+#[cfg(feature = "security")]
 use nemesis_types::agent::ApprovalResponder;
 
 use super::GatewayCtx;
@@ -39,7 +46,6 @@ use super::GatewayCtx;
 use super::GatewayLlmJudge;
 #[cfg(all(feature = "memory", feature = "security"))]
 use super::GatewayMemoryGate;
-use super::GatewayOutputReviewer;
 use super::print_gateway_banner;
 #[cfg(not(target_os = "android"))]
 use super::trigger_global_shutdown;
@@ -47,103 +53,12 @@ use super::trigger_global_shutdown;
 use super::{open_browser, open_plugin_window};
 use crate::common;
 
-/// B7（2026-10-13）：guardian judge 模型通道三级阶梯（单一真相源，原内联
-/// match 抽取 + guardian_model 前置级）。优先级：`agents.guardian_model`
-/// （审计专用——审计点独立于 /compact 杂务，可单独选档）→
-/// `agents.small_model`（杂务通道，/compact 先例）→ 主模型。各级未配置 /
-/// 解析失败 / provider 构造失败 = 提示 + 落下一级，绝不阻断启动。返回
-/// (provider, model, 来源描述)。
+/// B7（2026-10-13）：guardian judge 模型通道三级阶梯——批 2 2026-12-06
+/// 迁 `crate::security_setup`（pub(crate) 单一真相源；出侧审查器装配随批
+/// 下沉 `bridges::attach_output_reviewer` 五入口工厂同源后，lane 不再是
+/// gateway runtime 私有件）。
 #[cfg(feature = "security")]
-fn resolve_guardian_judge_lane(
-    cfg: &nemesis_config::Config,
-    home: &std::path::Path,
-    main_provider: Arc<dyn nemesis_providers::router::LLMProvider>,
-    main_model: &str,
-) -> (
-    Arc<dyn nemesis_providers::router::LLMProvider>,
-    String,
-    String,
-) {
-    // 单级尝试：model_ref → resolve → FactoryConfig → create_provider。
-    // Err = 该级不可用的原因（调用方落下一级；两类失败消息在级内分别 warn）。
-    fn try_rung(
-        cfg: &nemesis_config::Config,
-        home: &std::path::Path,
-        model_ref: &str,
-    ) -> std::result::Result<(Arc<dyn nemesis_providers::router::LLMProvider>, String), String>
-    {
-        let resolution = nemesis_config::resolve_model_config(cfg, model_ref)
-            .map_err(|e| format!("not resolvable ({e})"))?;
-        let judge_factory_cfg = nemesis_providers::factory::FactoryConfig {
-            proxy: resolution.proxy.clone(),
-            stream_mode: resolution.stream_mode.clone(),
-            cache_breakpoints: resolution.cache_breakpoints,
-            extra_body: resolution.extra_body.clone(),
-            llm_ref: format!("{}/{}", resolution.provider_name, resolution.model_name),
-            api_key: resolution.api_key.clone(),
-            api_base: resolution.api_base.clone(),
-            workspace: home.join("workspace").to_string_lossy().to_string(),
-            connect_mode: resolution.connect_mode.clone(),
-            protocol: resolution.protocol.clone(),
-            timeout_secs: resolution.timeout_secs,
-            account_id: String::new(),
-            headers: std::collections::HashMap::new(),
-        };
-        let provider = nemesis_providers::factory::create_provider(&judge_factory_cfg)
-            .map_err(|e| format!("provider create failed ({e})"))?;
-        Ok((provider, resolution.model_name))
-    }
-
-    // 级 1：guardian_model 专用通道。
-    if let Some(guardian_ref) = cfg
-        .agents
-        .guardian_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        match try_rung(cfg, home, guardian_ref) {
-            Ok((provider, model)) => {
-                return (provider, model, format!("guardian model '{guardian_ref}'"));
-            }
-            Err(e) => warn!(
-                "[Gateway] Guardian judge: agents.guardian_model '{}' {e}; falling to agents.small_model ladder",
-                guardian_ref
-            ),
-        }
-    }
-
-    // 级 2：small_model 杂务通道。
-    if let Some(small_ref) = cfg
-        .agents
-        .small_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        match try_rung(cfg, home, small_ref) {
-            Ok((provider, model)) => {
-                return (provider, model, format!("small model '{small_ref}'"));
-            }
-            Err(e) => warn!(
-                "[Gateway] Guardian judge: agents.small_model '{}' {e}; falling back to the main model",
-                small_ref
-            ),
-        }
-    }
-
-    // 级 3：主模型回落（两级均未配置才 info 提示；失败落下的已有各自 warn）。
-    if cfg.agents.guardian_model.is_none() && cfg.agents.small_model.is_none() {
-        info!(
-            "[Gateway] Guardian judge: agents.guardian_model/agents.small_model not configured; using the main model (set agents.guardian_model to keep audit cost off the main model)"
-        );
-    }
-    (
-        main_provider,
-        main_model.to_string(),
-        "main model".to_string(),
-    )
-}
+use crate::security_setup::resolve_guardian_judge_lane;
 
 /// PB-8/PB-9 门控三件入参打包（§4.2 B7）：字段双臂声明——真身随 feature
 /// 门，@not 臂空桩（Option<()> / ()）保持结构体全组合可构造；体内消费点
@@ -237,7 +152,7 @@ pub(crate) async fn run_runtime(
     let bridge_outbound_handle = &ctx.bridge_outbound_handle;
     #[cfg(feature = "forge")]
     let forge_for_web = ctx.forge_for_web.clone();
-    #[cfg(any(feature = "workflow", feature = "security"))]
+    #[cfg(feature = "security")]
     let llm_provider = ctx.llm_provider.clone();
     // 门控三件解包影子：名与原局部一致（体逐字），门随消费点。
     #[cfg(feature = "security")]
@@ -1025,29 +940,12 @@ pub(crate) async fn run_runtime(
                 }
             }
 
-            // W5 #50（2026-12-05）：出侧语义风险审查器 attach——裸键
-            // `output_semantic_review: true` 开启（默认关：每条终局回复
-            // 一次 LLM 调用，成本双刃剑同 guardian）。审查器模型与
-            // guardian judge 同走 resolve_guardian_judge_lane 三级阶梯；
-            // 审查器构造缺席（开关开但 judge lane 未配好——实际上 lane
-            // 恒有主模型回落，此臂仅为防御）= 开关开着但不 attach +
-            // WARN，漏斗侧放行 + WARN 可见。
-            if plugin.output_semantic_review() {
-                let (review_provider, review_model, review_source) =
-                    resolve_guardian_judge_lane(&cfg, &home, llm_provider.clone(), &model_name);
-                plugin.set_output_reviewer(Arc::new(GatewayOutputReviewer {
-                    provider: review_provider,
-                    model: review_model,
-                }));
-                info!(
-                    "[Gateway] Output semantic reviewer attached (policy:output_semantic_review, model={})",
-                    review_source
-                );
-            } else {
-                info!(
-                    "[Gateway] Output semantic reviewer NOT attached (default off); set \"output_semantic_review\": true in config.security.json to enable the final-response semantic risk review"
-                );
-            }
+            // W5 #50 批 2（2026-12-06 类目化）：出侧语义审查器装配已下沉
+            // `bridges::attach_output_reviewer`（开关闸 / lane resolve /
+            // 类目组装单一归宿），由 agent_factory 两工厂在 build_agent_loop
+            // security 装配段调用——gateway 本地 loop 同经工厂装配，此处
+            // 不再重复 attach（审查器消费是 plugin 读时取用，装配先后
+            // 无关正确性）。
         }
     }
 
@@ -1911,6 +1809,10 @@ pub(crate) async fn run_runtime(
         // BUG-20261118-096：托盘入口与 CLI/Dashboard 同款落审计链（source=tray
         // 区分入口）；审计链未启用 = append None（内部 warn），tracing 兜底。
         let estop_engage = Arc::clone(&shared_resources.estop);
+        // 审计链句柄与其消费块随 security（security_plugin 绑定挂 security
+        // cfg——批 0 四组合矩阵实捕：desktop × security-off 组合下此处
+        // E0425）。security-off = 无审计链，托盘 estop 只走 tracing。
+        #[cfg(feature = "security")]
         let tray_audit_engage = security_plugin.clone();
         // 用户行为学习信号（复查 2026-11-24）：托盘入口与 WSAPI/CLI 同款落
         // signals.jsonl（复用 nemesis-web 单点实现；forge feature 闸，裁掉
@@ -1936,6 +1838,7 @@ pub(crate) async fn run_runtime(
                 Some(&tray_estop_ws),
                 "engage",
             );
+            #[cfg(feature = "security")]
             if let Some(plugin) = tray_audit_engage.as_ref()
                 && plugin
                     .append_direct_audit_event(
@@ -1957,6 +1860,7 @@ pub(crate) async fn run_runtime(
         }));
 
         let estop_release = Arc::clone(&shared_resources.estop);
+        #[cfg(feature = "security")]
         let tray_audit_release = security_plugin.clone();
         tray.set_on_release(Box::new(move || {
             estop_release.release();
@@ -1966,6 +1870,7 @@ pub(crate) async fn run_runtime(
                 Some(&tray_release_ws),
                 "release",
             );
+            #[cfg(feature = "security")]
             if let Some(plugin) = tray_audit_release.as_ref()
                 && plugin
                     .append_direct_audit_event(

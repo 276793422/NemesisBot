@@ -20,8 +20,9 @@
 use anyhow::Result;
 
 // 仅测试消费的再导出（Phase A 先例）：姊妹 tests.rs 经 `use super:*` 取用，
-// 后 run() 骨架不再直接用 Arc。
-#[cfg(test)]
+// 后 run() 骨架不再直接用 Arc。批 0 编译裁剪：唯一消费面（SecurityPlugin
+// 构造族测试）在 security 门后。
+#[cfg(all(test, feature = "security"))]
 use std::sync::Arc;
 
 // （devtool-upgrade）：apply_security_layer_switches /
@@ -85,11 +86,13 @@ pub(crate) use self::bridges::ClusterForgeBridgeAdapter;
 pub(crate) use self::bridges::GatewayAgentRunner;
 #[cfg(feature = "security")]
 pub(crate) use self::bridges::GatewayLlmJudge;
-// W5 #50：出侧语义风险审查器（guardian judge 的出侧孪生，runtime attach）。
 #[cfg(all(feature = "memory", feature = "security"))]
 pub(crate) use self::bridges::GatewayMemoryGate;
-#[cfg(feature = "security")]
-pub(crate) use self::bridges::GatewayOutputReviewer;
+// W5 #50 批 2（2026-12-06）类目化：出侧语义审查器装配单一归宿
+//（attach_output_reviewer，五入口工厂同源调用）；GatewayOutputReviewer
+// 结构体不再跨模块构造（只在 bridges 内），re-export 摘除。
+#[cfg(all(feature = "security", feature = "compliance"))]
+pub(crate) use self::bridges::attach_output_reviewer;
 #[cfg(all(test, feature = "desktop", feature = "security"))]
 pub(crate) use self::bridges::plugin_ui_library_exists;
 #[cfg(feature = "cluster")]

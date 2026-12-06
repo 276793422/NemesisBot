@@ -560,12 +560,13 @@ async fn u11_plain_layer1_boundary_still_enforced_without_sandbox() {
 }
 
 // ---------------------------------------------------------------------------
-// #32 可验证执行体凭据 e2e（feature=security）：真子进程验签拒绝面
+// #32 可验证执行体凭据 e2e（security×compliance 双闸——executor_credential
+// 模块批 0 改挂 compliance，凭据 e2e 走两 feature 同开形态）：真子进程验签拒绝面
 // ---------------------------------------------------------------------------
 
 /// 有效凭据：issuer 现签短效 token（workspace 指纹绑定）→ 子进程验签 +
 /// claims 全查通过 → 工具调用成功（spawn 时刻身份证明的正向通路）。
-#[cfg(feature = "security")]
+#[cfg(all(feature = "security", feature = "compliance"))]
 #[tokio::test]
 async fn credential_valid_token_round_trips() {
     use nemesis_security::executor_credential as ec;
@@ -596,7 +597,7 @@ async fn credential_valid_token_round_trips() {
 
 /// 篡改凭据：payload 的 exp 拨到过去后重编码（签名不匹配篡改后 payload）
 /// → 子进程 fail-closed 拒绝，网关侧收到含 credential 语义的协议错误。
-#[cfg(feature = "security")]
+#[cfg(all(feature = "security", feature = "compliance"))]
 #[tokio::test]
 async fn credential_tampered_token_rejected() {
     use base64::Engine as _;
@@ -640,7 +641,7 @@ async fn credential_tampered_token_rejected() {
 
 /// 半注入（只有 token 无公钥 env）→ 子进程 Invalid loud 拒（半注入不给
 /// 过——三态 middle arm）。
-#[cfg(feature = "security")]
+#[cfg(all(feature = "security", feature = "compliance"))]
 #[tokio::test]
 async fn credential_half_env_rejected() {
     use nemesis_security::executor_credential as ec;

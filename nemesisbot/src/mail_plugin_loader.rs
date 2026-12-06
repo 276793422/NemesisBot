@@ -92,6 +92,9 @@ static AUDIT_SINK: RwLock<Option<AuditSink>> = RwLock::new(None);
 
 /// 注入审计消费面（gateway 装配期接 SecurityPlugin `append_direct_audit_event`
 /// ——收信/发信/删信/地址变更全事件进审计链；estop audit hook 同款形态）。
+/// 唯一生产注入点在 gateway 装配的 security 闸内——security-off 构建槽恒
+/// None（loader 侧 tracing 兜底），按门豁免 dead_code。
+#[cfg_attr(not(feature = "security"), allow(dead_code))]
 pub fn set_audit_sink(sink: AuditSink) {
     *AUDIT_SINK.write() = Some(sink);
 }

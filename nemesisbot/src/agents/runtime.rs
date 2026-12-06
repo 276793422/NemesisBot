@@ -62,7 +62,7 @@ const FALLBACK_CALL_TIMEOUT_SECS: u64 = 600;
 /// `ExecutorSeparationConfig` 同缺省——**安全缺省开**，老 config 无键即
 /// 升级生效）。ttl=0 非法（0 不是「永不过期」，是装配错误）→ WARN +
 /// 钳回缺省，与 exec_world 装配臂同语义。
-#[cfg(feature = "security")]
+#[cfg(all(feature = "security", feature = "compliance"))]
 fn executor_credential_settings(config_path: &std::path::Path) -> (bool, u64) {
     let default_ttl = nemesis_security::executor_credential::DEFAULT_TTL_SECS;
     let read = || -> Option<(bool, u64)> {
@@ -180,7 +180,7 @@ fn base_executor_env(
     // credential=false → 不注入（子侧 Absent 三态兼容）；签发失败 →
     // Err fail-closed（不无凭据静默 spawn）。非 security 构建两侧一致
     // no-op（子进程校验点随 cfg 消失）。
-    #[cfg(feature = "security")]
+    #[cfg(all(feature = "security", feature = "compliance"))]
     {
         use nemesis_security::executor_credential as ec;
         let (enabled, ttl) = executor_credential_settings(config_path);
@@ -191,7 +191,7 @@ fn base_executor_env(
             env.push((ec::ENV_PUBKEY.to_string(), ec::public_key_b64(signing)));
         }
     }
-    #[cfg(not(feature = "security"))]
+    #[cfg(not(all(feature = "security", feature = "compliance")))]
     let _ = config_path;
     Ok(env)
 }
@@ -807,8 +807,9 @@ impl AgentRuntimeSupervisor {
             .remove(agent_id);
     }
 
-    /// 测试观测面：当前重拉计数（熔断断言用）。
-    #[cfg(test)]
+    /// 测试观测面：当前重拉计数（熔断断言用）。cfg 与唯一消费方
+    /// tests.rs（批 0 编译裁剪同闸）对齐——消费方缺席时观测面同步缺席。
+    #[cfg(all(test, feature = "security", feature = "compliance"))]
     fn respawn_attempt_count(&self, agent_id: &str) -> u32 {
         self.respawn_attempts
             .lock()
@@ -1264,5 +1265,5 @@ impl nemesis_agent::remote_executor_tool::PersistentExecutor for AgentRuntimeSup
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "security", feature = "compliance"))]
 mod tests;

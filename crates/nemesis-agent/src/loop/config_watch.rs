@@ -568,10 +568,11 @@ impl AgentLoop {
     /// W1 #26（2026-11-19 安全图谱批）：`security.chat_scan` 世代快照读
     /// → (入站, 出站) 模式对。键路径/缺省/非法值语义的单一真相源
     /// `nemesis_config::resolve_chat_scan`（typed 字段同源）。无
-    /// config_path / 无代 = 缺省（log / redact）。唯一消费点在 security
-    /// cfg 块内（bus 出站脱敏），定义随 feature 门控（非 security 编译
-    /// 时本 fn 不存在，避免 dead_code）。
-    #[cfg(feature = "security")]
+    /// config_path / 无代 = 缺省（log / redact）。唯一消费点在 bus 出站
+    /// 脱敏块内，定义随消费点双闸（批 0 编译裁剪：#26 属合规增强包射程
+    /// ——security-only 组合下消费点缺席，定义同步缺席避免 dead_code；
+    /// 本文件四个 W1/W5/W6 世代快照 getter 同纪律）。
+    #[cfg(all(feature = "security", feature = "compliance"))]
     pub(crate) fn current_chat_scan(
         &self,
     ) -> (nemesis_config::ChatScanMode, nemesis_config::ChatScanMode) {
@@ -585,8 +586,9 @@ impl AgentLoop {
     }
 
     /// W5 #28（2026-12-05）：`security.data_routing.enabled` 世代快照读
-    /// （缺省关——路由闸开了才有约束，缺省零行为变化）。
-    #[cfg(feature = "security")]
+    /// （缺省关——路由闸开了才有约束，缺省零行为变化）。定义随消费点
+    /// 双闸（同 current_chat_scan）。
+    #[cfg(all(feature = "security", feature = "compliance"))]
     pub(crate) fn current_data_routing(&self) -> bool {
         nemesis_config::resolve_data_routing(self.config_generation().as_deref())
     }
@@ -594,17 +596,17 @@ impl AgentLoop {
     /// W6 #27（2026-12-05）：`security.data_residency` 段世代快照读 →
     /// 驻留策略（enabled / allowed_regions / warn_only）。键路径/缺省/
     /// action 解析的单一真相源 `nemesis_config::resolve_data_residency`
-    /// （typed 字段同源）。唯一消费点在 security cfg 块内（turn.rs 入站
-    /// 跨境闸），定义随 feature 门控（同 current_data_routing）。
-    #[cfg(feature = "security")]
+    /// （typed 字段同源）。唯一消费点在 turn.rs 入站跨境闸，定义随消费点
+    /// 双闸（同 current_data_routing）。
+    #[cfg(all(feature = "security", feature = "compliance"))]
     pub(crate) fn current_data_residency(&self) -> nemesis_config::DataResidencyPolicy {
         nemesis_config::resolve_data_residency(self.config_generation().as_deref())
     }
 
     /// W1 #45（同批）：`security.result_scan` 世代快照读（缺省 note）。
-    /// 唯一消费点在 security cfg 块内（tool_dispatch 注入尾注），定义随
-    /// feature 门控（同 current_chat_scan）。
-    #[cfg(feature = "security")]
+    /// 唯一消费点在 tool_dispatch 注入尾注，定义随消费点双闸（同
+    /// current_chat_scan）。
+    #[cfg(all(feature = "security", feature = "compliance"))]
     pub(crate) fn current_result_scan(&self) -> nemesis_config::ResultScanMode {
         nemesis_config::resolve_result_scan(self.config_generation().as_deref())
     }

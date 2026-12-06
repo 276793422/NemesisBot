@@ -1534,6 +1534,38 @@ pub(crate) async fn init_post_agent(
         info!("[Gateway] E-stop audit hook injected into web server");
     }
 
+    // 投诉举报通道审计钩子（国标 6.4 批 3，`compliance` 门控）：submit/
+    // resolve/config_set 落 Merkle 审计链——投诉受理与处置是服务义务动作，
+    // 台账之外须有防篡改留痕。estop hook 同款形态（闭包持 SecurityPlugin
+    // 真身走 append_direct_audit_event）；未注入/审计链未启用 = tracing
+    // 兜底诚实降级（投诉受理本身不受影响）。
+    #[cfg(all(feature = "compliance", feature = "security"))]
+    if let Some(plugin) = agent.security_plugin.clone() {
+        let hook: nemesis_web::handlers::feedback::FeedbackAuditHook = std::sync::Arc::new(
+            move |action: &str, detail: &str| {
+                let reason = format!("feedback channel {action}: {detail}");
+                if plugin
+                    .append_direct_audit_event(
+                        "feedback",
+                        "feedback_channel",
+                        "user",
+                        "dashboard",
+                        "gateway",
+                        "allow",
+                        &reason,
+                    )
+                    .is_none()
+                {
+                    tracing::debug!(
+                        "[Gateway] feedback audit event not recorded (chain disabled or append failed); tracing fallback only"
+                    );
+                }
+            },
+        );
+        nemesis_web::handlers::feedback::set_audit_hook(hook);
+        info!("[Gateway] feedback audit hook injected into web server");
+    }
+
     // 项1（质变级能力开发计划 2026-11-16）：事件驱动唤醒——EventWatchManager
     // 构造 + 观测快照注入 + 泵启动（P2 EventsView 同点接线）。规则文件
     // <workspace>/config/events.json（mtime 热重载，解析失败保留旧规则）；

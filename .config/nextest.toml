@@ -48,6 +48,9 @@ max-threads = 1
 [test-groups.selfupdate-anchor]
 max-threads = 1
 
+[test-groups.security-process-ops]
+max-threads = 1
+
 [[profile.default.overrides]]
 # 模块真名：commands::gateway::{r9_live_tests,scenario_tests}（nemesisbot/src/
 # commands/gateway.rs:122/129，Windows-only cfg(test)）。用子串谓词（0.9.146
@@ -119,3 +122,13 @@ test-group = 'edge-live'
 # memory-plugin-detect 先例）。
 filter = 'package(nemesis-web) and (test(selfupdate) or test(skins))'
 test-group = 'selfupdate-anchor'
+
+[[profile.default.overrides]]
+# security-process-ops（家族第 7 例，2026-12-06 本地全量实录）：nemesis-security
+# middleware 的 extra_process_* 全家族（23 用例，spawn/kill/terminate/wait 真
+# 子进程操作）与 background-registry 同根因——真子进程洪泛 + 墙钟断言窗口在
+# nextest 并发下被进程操作延迟放大（实录：spawn 洪泛用例 10s marker 窗口撞破
+# FAIL+LEAK、单跑 0.154s 恒绿）。组内串行收口（同 background-registry 先例，
+# 宁多勿漏整族入组）。
+filter = 'package(nemesis-security) and test(extra_process_)'
+test-group = 'security-process-ops'

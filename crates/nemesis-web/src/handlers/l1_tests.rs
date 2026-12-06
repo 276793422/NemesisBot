@@ -181,6 +181,7 @@ fn registry_all_modules_nonempty_no_dupes() {
         cfg!(feature = "ziwei"),      // 进下限清单（紫微管理面 feature 门控，此前漏列）
         cfg!(feature = "browser"),    // 浏览器接管管理面（2026-11-15 browser.* 八命令）
         cfg!(feature = "tiangong"),   // 天工知识库生成面（2026-12-03 计划 B2 六命令）
+        cfg!(feature = "compliance"), // 投诉举报通道 feedback.* + 透明度 transparency.*（国标 6.4/6.2 批 3，2026-12-06）
     ];
     let expected_floor = UNCONDITIONAL_MODULES.len()
         + gated_on.iter().filter(|b| **b).count()
@@ -394,6 +395,8 @@ fn docs_generation_writes_wsapi_commands_md() {
     // 进出——三者缺一都会静默冲掉命令行（真实发生：只带 12 feature 不带 lsp
     // 跑，coding 3 命令被冲成 1）。ziwei 进闸（
     // 真实发生：不带 ziwei 重跑，紫微 23 命令整模块冲没且旧闸放行不 SKIP）。
+    // security 模块在「带 security 不带 compliance」下仍非空但 W1-W6 增强
+    // 段静默缩掉——代表命令 prompt_eval.list 核查兜住（批 0 编译裁剪）。
     const GATED_DOC_MODULES: &[&str] = &[
         "cluster",
         "outbox",
@@ -417,6 +420,8 @@ fn docs_generation_writes_wsapi_commands_md() {
         "browser",  // 浏览器接管管理面（不带 browser 重跑会把 browser.* 八命令整模块冲没）
         "profile", // 用户习惯画像（Forge 化重构后随 forge gate；不带会把 profile.* 九命令整模块冲没）
         "tiangong", // 天工知识库生成面（2026-12-03 计划 B2；不带会把 tiangong.* 六命令整模块冲没）
+        "feedback", // 投诉举报通道（国标 6.4 批 3；不带 compliance 会把 feedback.* 六命令整模块冲没）
+        "transparency", // 服务透明度管理面（国标 6.2 批 3；不带 compliance 会把 transparency.* 两命令整模块冲没）
     ];
     let missing_module = GATED_DOC_MODULES
         .iter()
@@ -425,6 +430,10 @@ fn docs_generation_writes_wsapi_commands_md() {
     let wasm_missing = !cmds_of(&reg, "plugins").contains(&"wasm.list");
     let loops_missing = !cmds_of(&reg, "loops").contains(&"create");
     let goals_missing = !cmds_of(&reg, "goals").contains(&"create");
+    // 合规增强包（批 0 编译裁剪）：security 模块在带 security 不带
+    // compliance 时仍非空（8 层基础命令段在），W1-W6 增强段却会静默
+    // 缩掉——is_empty 闸拦不住，需代表命令核查（与 lsp/wasm/loops/goals 同型）。
+    let compliance_missing = !cmds_of(&reg, "security").contains(&"prompt_eval.list");
     // 注：quic.relay.*（与集群解耦）挂在 quic 模块下且**恒注册**
     //（无 feature 闸，handler 内诚实降级）——命令表面不随 feature 进出，
     // 文档无被冲风险，不设前置闸（与上面 feature 门控行的区别是刻意的）。
@@ -434,11 +443,12 @@ fn docs_generation_writes_wsapi_commands_md() {
         .or(wasm_missing.then_some("plugins(wasm.*)"))
         .or(loops_missing.then_some("loops(create)"))
         .or(goals_missing.then_some("goals(create)"))
+        .or(compliance_missing.then_some("security(prompt_eval.list，合规增强段)"))
     {
         eprintln!(
             "SKIP docs_generation: 编译缺 feature 门控模块 `{missing}`——重写会把 \
              docs/INFO/wsapi-commands.md 冲成残表。带全 feature 重跑：cargo test -p \
-             nemesis-web --features \"board,connectors,cluster,workflow,memory,security,scanner,\
+             nemesis-web --features \"compliance,board,connectors,cluster,workflow,memory,security,scanner,\
              forge,voice,voice-capture,sandbox,skins,plugins-wasm,lsp,vm,ziwei,events,loop,\
              goals,mail,browser,tiangong\" docs_generation"
         );

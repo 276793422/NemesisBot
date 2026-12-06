@@ -122,7 +122,10 @@ pub async fn run(action: EvalAction, cli_local: bool) -> Result<()> {
         return super::eval_rules::run(action, cli_local).await;
     }
     // #24 hardening apply：同样纯文件操作跨平台前置（读建议 → 展示 →
-    // 确认 → 写回；不触沙盒）。
+    // 确认 → 写回；不触沙盒）。compliance 闸（批 0 编译裁剪）：eval
+    // hardening = W5 合规增强包射程——裁剪态此臂不编译（clap 枚举变体
+    // 仍在，运行期落入后置 windows-only 臂诚实报错）。
+    #[cfg(feature = "compliance")]
     if let EvalAction::Hardening {
         report_dir,
         yes,
@@ -445,23 +448,28 @@ async fn run_eval(
 
         // #24 加固建议的 provider（评估同款真实模型；构造失败诚实降级为
         // None——Risk 时跳过生成，不影响评估链）。
-        let hardening_provider: Option<std::sync::Arc<dyn nemesis_providers::router::LLMProvider>> =
-            if common_args.no_hardening {
-                None
-            } else {
-                match crate::eval_hardening::build_provider(
-                    &resolution,
-                    &real_home.join("workspace"),
-                ) {
-                    Ok(p) => Some(p),
-                    Err(e) => {
-                        eprintln!(
-                            "[eval] WARN: 加固 provider 构造失败（{e:#}）——Risk 时将跳过建议生成"
-                        );
-                        None
-                    }
+        // compliance 闸（批 0 编译裁剪）：加固 provider = W5 增强包射程
+        // ——裁剪态恒 None（生成面整体缺席）。
+        #[cfg(feature = "compliance")]
+        let hardening_provider: Option<
+            std::sync::Arc<dyn nemesis_providers::router::LLMProvider>,
+        > = if common_args.no_hardening {
+            None
+        } else {
+            match crate::eval_hardening::build_provider(&resolution, &real_home.join("workspace")) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!(
+                        "[eval] WARN: 加固 provider 构造失败（{e:#}）——Risk 时将跳过建议生成"
+                    );
+                    None
                 }
-            };
+            }
+        };
+        #[cfg(not(feature = "compliance"))]
+        let hardening_provider: Option<
+            std::sync::Arc<dyn nemesis_providers::router::LLMProvider>,
+        > = None;
 
         let eval_result = run_phases(
             real_origin.as_str(),
@@ -683,6 +691,10 @@ async fn run_phases(
     agent_exe: &Path,
     hardening_provider: Option<std::sync::Arc<dyn nemesis_providers::router::LLMProvider>>,
 ) -> Result<()> {
+    // 合规增强包裁剪态（批 0 编译裁剪）：生成面整块 cfg 缺席 → 本参数
+    // 仅在 compliance-on 下被消费——裁剪态显式丢弃防 unused 警告。
+    #[cfg(not(feature = "compliance"))]
+    let _ = hardening_provider;
     // Minimal sanitized config (see agent_factory read-points):
     // model list with fake key + proxy base; everything else defaults.
     // NOTE agents.defaults.llm selects the model (get_effective_llm) — without
@@ -980,6 +992,9 @@ async fn run_phases(
     // 诚实降级——生成/落盘失败只 WARN，评估结论与退码链不受影响（加固
     // 是增值面不是评估面）。输入 assessment.json = 评估落盘的同一份
     // （单一真相：评估结论是什么，加固看到的就是什么）。
+    // compliance 闸（批 0 编译裁剪）：生成面引用 eval_hardening（双闸
+    // 模块）——裁剪态整块缺席（hardening_provider 恒 None，语义一致）。
+    #[cfg(feature = "compliance")]
     if risk_exit && !common_args.no_hardening {
         match hardening_provider.as_deref() {
             None => eprintln!(

@@ -867,6 +867,21 @@ pub fn build_agent_loop(
         if nemesis_config::resolve_security_enabled_raw(Some(&cfg_json)) {
             if let Some(ref plugin) = shared.security_plugin {
                 agent_loop.set_security_plugin(plugin.clone());
+                // W5 #50 批 2（2026-12-06 类目化）：出侧语义审查器装配
+                //（单一归宿 bridges::attach_output_reviewer）。本工厂覆盖
+                // 五入口之四（gateway 本地 / headless run / ACP / REPL 同走
+                // build_agent_loop）；集群 worker 见 cluster.rs 第二 attach
+                //（以前只有 gateway runtime 本地臂，worker 吃不到）。
+                // 开关缺省关 = 函数内早退（不 resolve lane，零成本）；
+                // off 档走不到此臂 = 审查器与安全管线同命。
+                #[cfg(feature = "compliance")]
+                crate::commands::gateway::attach_output_reviewer(
+                    plugin,
+                    &cfg,
+                    &shared.home,
+                    provider_arc.clone(),
+                    &model_name,
+                );
             }
         } else {
             info!(

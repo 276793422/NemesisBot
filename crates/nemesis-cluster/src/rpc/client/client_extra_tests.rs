@@ -1696,6 +1696,9 @@ async fn test_s4_auth_client_decrypt_garbage_response_fails() {
 // #34：节点签名注入（dispatch 咽喉 step 0.5）
 // ===========================================================================
 
+// 批 0 编译裁剪：node_sig 测试随模块走——compliance 裁剪态下 shim 行为
+// （恒过/恒不签）由装配点降级测试覆盖，本真实现矩阵不编译。
+#[cfg(feature = "compliance")]
 mod node_sig_inject {
     use super::*;
     use crate::config_loader::NodeSigMode;

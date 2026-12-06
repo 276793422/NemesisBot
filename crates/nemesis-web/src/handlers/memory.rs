@@ -325,7 +325,10 @@ fn migrate_legacy_vector_store(workspace: &str) {
 /// `entries_quarantine_list` 同款双臂镜像（manager 在场且 vector 启用走
 /// manager；否则 JSONL 摘章扫描——臂条件与 entries_store 同源，vector 关
 /// 时 manager store 读空会假「为空」）。读失败 = None（security 侧投影
-/// available:false 诚实降级，不猜 0）。
+/// available:false 诚实降级，不猜 0）。唯一消费方 = security handler
+/// `overview` 态势段——定义随消费方挂 security 闸（批 0 四组合矩阵实捕：
+/// security-off 组合下 dead_code）。
+#[cfg(feature = "security")]
 pub(crate) async fn quarantine_count(
     workspace: &str,
     ctx: &crate::ws_router::RequestContext,

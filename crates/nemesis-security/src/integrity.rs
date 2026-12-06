@@ -172,7 +172,8 @@ impl AuditChain {
     /// [`Self::load_segments`] **之前**，回载对账才生效；None = 锚面关闭）。
     /// 锚的父目录在注入时一次性创建（复核 2026-11-26：此前每次 append 在
     /// append_lock 内重跑 create_dir_all——热路径双倍 fs syscall；装配期
-    /// 一次建好，写失败路径 warn 诚实兜底）。语义见字段注释与
+    /// 一次建好，写失败路径 warn 诚实兜底；运行中父目录被外力删除由
+    /// append 的 NotFound 自愈臂兜底，2026-12-06）。语义见字段注释与
     /// [`Self::reconcile_anchor`]。
     pub fn set_anchor_path(&self, path: Option<PathBuf>) {
         if let Some(p) = &path
@@ -333,15 +334,49 @@ impl AuditChain {
         // compute_event_hash 已对明文字段算完）。闸关/DEK 缺席 = 原样
         // 明文落盘（storage_enc 降级纪律）。
         let line = nemesis_utils::storage_enc::encrypt_line(STORAGE_ENC_COMPONENT, &json);
-        if let Err(e) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&storage_path)
-            .and_then(|mut f| {
-                use std::io::Write;
-                writeln!(f, "{line}")
-            })
+        // NotFound 自愈臂（vault create_retrying 同族环境灾害，2026-12-06
+        // 本机四连复现定性）：装配期一次建好的 storage 父目录会被**外力**
+        // 删掉（AV 扫描 / 临时区保留清理 / 并行测试会话清扫 .tmp*——vault
+        // 侧 CI 实录 2026-11-06/09/11/25 四次，本机 security-only 套件
+        // `integrity::tests` 连红复现，tempdir 金丝鸟窗口内被删实证外因）。
+        // NotFound 族（os error 3 = 父目录消失 / os error 2 = 段文件被删）
+        // → 重建父目录后重试**一次**：只失败臂触碰 fs（2026-11-26 摘热路径
+        // create_dir_all 的零税前提保持），盘先行纪律不变（内存链尾只在
+        // 真正落盘后推进）。重试仍失败 = 真实故障，照常上抛不吞。
+        let persist_line = || -> std::io::Result<()> {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&storage_path)
+                .and_then(|mut f| {
+                    use std::io::Write;
+                    writeln!(f, "{line}")
+                })
+        };
+        let mut persisted = persist_line();
+        if let Err(first) = persisted.as_ref()
+            && first.kind() == std::io::ErrorKind::NotFound
         {
+            // Windows 删除挂起幻影窗口（CLAUDE.md diff 自检速查既有条目）：
+            // RemoveDirectory 已受理但名字尚在删挂起态时 CreateDirectory
+            // 必败——单发重建+重试可能仍撞窗口（2026-12-06 套件实录一次
+            // 穿透），vault create_retrying 同款 3 发退避。退避只在失败
+            // 臂触碰 fs + 睡眠（append_lock 内，毫秒级，灾后恢复语义）。
+            for _ in 0..3 {
+                if let Some(parent) = storage_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                persisted = persist_line();
+                match persisted.as_ref() {
+                    Ok(()) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        if let Err(e) = persisted {
             tracing::error!(
                 target: "nemesis_security::integrity",
                 segment = %storage_path.display(),

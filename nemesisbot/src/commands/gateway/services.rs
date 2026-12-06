@@ -647,9 +647,12 @@ pub(crate) async fn init_services(
                 }
             })
         });
-        // #53 安全事件流装配（W3 批一）：configure + SSE 出口注册 + digest
-        // 水泵。security feature 闸下（告警子系统随安全中间件裁剪）。
-        #[cfg(feature = "security")]
+        // #53/#56/#12/#54/#55 装配块（W3 批）：security × compliance 双闸
+        //（批 0 编译裁剪 2026-12-06）——事件流/处置联动/基线循环/行为基线
+        // 消费 nemesis-security compliance 射程模块（alert/baseline/
+        // behavior）与 security_response（同双闸）。security-only 组合下
+        // 整块缺席（alert emit 点骑行 shim 恒静默）；降级泵在本块外恒开。
+        #[cfg(all(feature = "security", feature = "compliance"))]
         {
             let alerts_cfg = cfg
                 .security
@@ -698,7 +701,7 @@ pub(crate) async fn init_services(
             // security.response.enabled）。槽族：cluster 晚绑槽（身份事件
             // 时刻现解析，cluster 动态 start/stop）+ 出站 DLP 槽同源（审计
             // 链追加面 = security plugin 单例，Step 9b 已回填）。
-            #[cfg(feature = "security")]
+            // （模块闸 = 本块闸：security × compliance 双闸，批 0 编译裁剪）
             crate::security_response::install(
                 config_path.clone(),
                 common::workspace_path(&home),

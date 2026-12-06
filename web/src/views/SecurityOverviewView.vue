@@ -220,6 +220,10 @@ const quarantine = computed(() => overview.value?.quarantine ?? { available: fal
 const evalInfo = computed(() => overview.value?.eval ?? { total_reports: 0, by_conclusion: {}, latest: null })
 const responseActions = computed<any[]>(() => overview.value?.response_actions ?? [])
 const endpoint = computed(() => overview.value?.endpoint ?? { available: false, note: '' })
+// 合规增强包门控（批 0 编译裁剪 2026-12-06）：VITE_FEATURE_SECURITY_COMPLIANCE
+// !== 'false' = 默认包含；customize 裁剪态（'false'）下 W3-W6 增量面板
+//（端点健康 + 处置联动）tree-shake 掉，基础视图保留。
+const complianceEnabled = import.meta.env.VITE_FEATURE_SECURITY_COMPLIANCE !== 'false'
 // ── #13 模型端点健康（W3 批二 2026-12-05）：动态失败率快照（overview
 // endpoint.health 段，LLM 主通道调用出口埋点自动积累）+ 按需静态探测
 // （endpoint.probe：scheme 面 + 可达性）。──
@@ -248,6 +252,135 @@ function endpointStatusTone(s?: string): string {
   if (s === 'fail') return 'tone-off'
   return 'tone-na'
 }
+// ── 国标批 3（2026-12-06）：投诉举报通道（6.4）+ 服务透明度公开页（6.2）。
+// 数据面 = feedback.* / transparency.* WSAPI；裁剪态（compliance off）模块
+// 整体缺席，本段 UI 随 v-if="complianceEnabled" 编译期剔除。──
+interface FeedbackEntry {
+  id: string
+  category: string
+  content: string
+  source: string
+  status: string
+  created_ts_ms: number
+  deadline_ts_ms: number
+  resolved_ts_ms: number | null
+  note: string | null
+  overdue: boolean
+}
+const feedbackEntries = ref<FeedbackEntry[]>([])
+const feedbackStats = ref<{ total: number; pending: number; overdue: number }>({
+  total: 0,
+  pending: 0,
+  overdue: 0,
+})
+const feedbackDeadline = ref(72)
+const fbCategory = ref('投诉')
+const fbContent = ref('')
+const fbSubmitting = ref(false)
+
+async function loadFeedback() {
+  try {
+    const [list, cfg] = await Promise.all([
+      request('feedback', 'list'),
+      request('feedback', 'config_get'),
+    ])
+    feedbackStats.value = {
+      total: list?.total ?? 0,
+      pending: list?.pending ?? 0,
+      overdue: list?.overdue ?? 0,
+    }
+    feedbackEntries.value = list?.entries ?? []
+    feedbackDeadline.value = cfg?.deadline_hours ?? 72
+  } catch {
+    // feedback 模块缺席（裁剪态）——面板不渲染，静默即可
+  }
+}
+
+async function submitFeedback() {
+  const content = fbContent.value.trim()
+  if (!content) return
+  fbSubmitting.value = true
+  try {
+    await request('feedback', 'submit', { category: fbCategory.value, content })
+    fbContent.value = ''
+    toast.success('投诉已受理，台账已留痕')
+    await loadFeedback()
+  } catch (e: any) {
+    toast.error('提交失败: ' + e)
+  } finally {
+    fbSubmitting.value = false
+  }
+}
+
+async function resolveFeedback(e: FeedbackEntry) {
+  const note = window.prompt(`处置注记（${e.id}，可空）`) ?? ''
+  try {
+    await request('feedback', 'resolve', { id: e.id, note: note.trim() || undefined })
+    toast.success(`${e.id} 已处置`)
+    await loadFeedback()
+  } catch (err: any) {
+    toast.error('处置失败: ' + err)
+  }
+}
+
+async function saveDeadline() {
+  const hours = Number(feedbackDeadline.value)
+  if (!Number.isFinite(hours) || hours < 1 || hours > 8760) {
+    toast.error('处理时限须在 1..=8760 小时内')
+    return
+  }
+  try {
+    await request('feedback', 'config_set', { deadline_hours: hours })
+    toast.success(`处理时限已更新为 ${hours} 小时（只影响新受理单）`)
+  } catch (e: any) {
+    toast.error('保存失败: ' + e)
+  }
+}
+
+const transparency = ref<any>({
+  enabled: false,
+  service_name: '',
+  operator: '',
+  contact: '',
+  statement: '',
+  ai_disclosure: '',
+  data_retention: '',
+  updated_at: '',
+})
+const tpSaving = ref(false)
+
+async function loadTransparency() {
+  try {
+    transparency.value = (await request('transparency', 'get')) || transparency.value
+  } catch {
+    // transparency 模块缺席（裁剪态）——面板不渲染，静默即可
+  }
+}
+
+async function saveTransparency() {
+  tpSaving.value = true
+  try {
+    transparency.value = await request('transparency', 'set', {
+      enabled: !!transparency.value.enabled,
+      service_name: transparency.value.service_name ?? '',
+      operator: transparency.value.operator ?? '',
+      contact: transparency.value.contact ?? '',
+      statement: transparency.value.statement ?? '',
+      ai_disclosure: transparency.value.ai_disclosure ?? '',
+      data_retention: transparency.value.data_retention ?? '',
+    })
+    toast.success(
+      transparency.value.enabled
+        ? '已保存——公开页已开启：GET /api/transparency（无需登录）'
+        : '已保存——公开页保持关闭（端点 404）',
+    )
+  } catch (e: any) {
+    toast.error('保存失败: ' + e)
+  } finally {
+    tpSaving.value = false
+  }
+}
+
 const loopGovernance = computed(() => Number(alerts.value.by_kind?.loop_governance ?? 0))
 
 const KIND_LABELS: Record<string, string> = {
@@ -583,6 +716,8 @@ async function stopAgent() {
 
 onMounted(async () => {
   await Promise.all([loadOverview(), loadConfig(), loadLevel(), loadAgentStatus()])
+  // 国标批 3：投诉台账 + 透明度配置（裁剪态模块缺席 → load 内部静默 catch）
+  await Promise.all([loadFeedback(), loadTransparency()])
   loading.value = false
 })
 </script>
@@ -870,6 +1005,7 @@ onMounted(async () => {
                 <span class="layer-status" :class="conclusionTone(evalInfo.latest?.conclusion)">{{ evalInfo.latest?.conclusion || '未知' }}</span>
                 <span class="mono" style="margin-left: var(--space-2);">{{ evalInfo.latest?.dir || '' }}</span>
               </div>
+              <template v-if="complianceEnabled">
               <div class="hint" style="margin-top: var(--space-2); display: flex; align-items: center; gap: var(--space-2);">
                 <span>模型端点健康</span>
                 <button class="btn btn-sm" data-test="endpoint-probe" :disabled="endpointProbing" @click="probeEndpoint">
@@ -901,6 +1037,7 @@ onMounted(async () => {
                   </div>
                 </div>
               </template>
+              </template>
             </div>
           </div>
 
@@ -920,7 +1057,7 @@ onMounted(async () => {
             </div>
           </div>
 
-          <div class="card">
+          <div v-if="complianceEnabled" class="card">
             <div class="card-header"><h3>处置联动</h3></div>
             <div class="card-body">
               <div v-if="responseActions.length === 0" class="hint" data-test="actions-empty">
@@ -933,6 +1070,106 @@ onMounted(async () => {
                 <span class="tl-ts">{{ fmtTimelineTs(a.ts) }}</span>
               </div>
               <div class="hint">恢复入口：暂停节点走节点页 resume；插件 PluginsView 开启；技能删 config 的 agents.skills_disabled 条目</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 国标批 3（2026-12-06）：投诉举报通道（6.4）+ 服务透明度（6.2） -->
+        <div v-if="complianceEnabled" class="card" style="margin-top: var(--space-4);" data-test="feedback-card">
+          <div class="card-header">
+            <h3>投诉举报通道</h3>
+            <button class="btn btn-sm" data-test="feedback-refresh" @click="loadFeedback">刷新</button>
+          </div>
+          <div class="card-body">
+            <div class="hint" data-test="feedback-stats">
+              台账 {{ feedbackStats.total }} 条 · 待处理
+              <span :class="feedbackStats.pending > 0 ? 'tone-warn' : 'tone-on'">{{ feedbackStats.pending }}</span>
+              · 逾期
+              <span :class="feedbackStats.overdue > 0 ? 'tone-off' : 'tone-on'">{{ feedbackStats.overdue }}</span>
+            </div>
+            <div style="display: flex; gap: var(--space-2); margin-top: var(--space-2); flex-wrap: wrap;">
+              <select v-model="fbCategory" class="form-select" style="width: auto;" data-test="fb-category">
+                <option>投诉</option>
+                <option>举报</option>
+                <option>内容问题</option>
+                <option>功能问题</option>
+                <option>其他</option>
+              </select>
+              <input
+                v-model="fbContent"
+                class="form-input"
+                style="flex: 1; min-width: 200px;"
+                placeholder="投诉 / 举报内容"
+                data-test="fb-content"
+                @keydown.enter="submitFeedback"
+              />
+              <button class="btn btn-sm" :disabled="fbSubmitting" data-test="fb-submit" @click="submitFeedback">提交</button>
+            </div>
+            <div v-if="feedbackEntries.length === 0" class="hint" data-test="fb-empty" style="margin-top: var(--space-2);">
+              暂无投诉举报记录
+            </div>
+            <div
+              v-for="e in feedbackEntries"
+              :key="e.id"
+              class="tl-row"
+              data-test="fb-row"
+              style="margin-top: var(--space-2);"
+            >
+              <span class="layer-status" :class="e.status === 'resolved' ? 'tone-on' : e.overdue ? 'tone-off' : 'tone-warn'">
+                {{ e.status === 'resolved' ? '已处置' : e.overdue ? '逾期' : '待处理' }}
+              </span>
+              <span class="tl-kind">{{ e.id }} · {{ e.category }}</span>
+              <span class="tl-detail">{{ e.content }}</span>
+              <span class="tl-ts">{{ fmtTimelineTs(e.created_ts_ms) }}</span>
+              <button
+                v-if="e.status !== 'resolved'"
+                class="btn btn-sm"
+                :data-test="`fb-resolve-${e.id}`"
+                style="margin-left: var(--space-2);"
+                @click="resolveFeedback(e)"
+              >处置</button>
+            </div>
+            <div style="display: flex; gap: var(--space-2); margin-top: var(--space-3); align-items: center;">
+              <label>处理时限（小时）：</label>
+              <input
+                v-model.number="feedbackDeadline"
+                type="number"
+                min="1"
+                max="8760"
+                class="form-input"
+                style="width: 90px;"
+                data-test="fb-deadline"
+              />
+              <button class="btn btn-sm" data-test="fb-deadline-save" @click="saveDeadline">保存</button>
+              <span class="hint">只影响新受理单，不回溯既有条目</span>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="complianceEnabled" class="card" style="margin-top: var(--space-4);" data-test="transparency-card">
+          <div class="card-header">
+            <h3>服务透明度公开页</h3>
+            <label style="display: flex; align-items: center; gap: var(--space-2); font-weight: normal;">
+              <input v-model="transparency.enabled" type="checkbox" data-test="tp-enabled" />
+              开启公开页
+            </label>
+          </div>
+          <div class="card-body">
+            <div class="hint">
+              开启后 <code>GET /api/transparency</code> 公开可读（无需登录）；关闭或缺席时端点 404。
+              适用范围声明模板见工作区根目录 <code>APPLICABILITY_STATEMENT.md</code>。
+            </div>
+            <div style="display: flex; gap: var(--space-2); margin-top: var(--space-2); flex-wrap: wrap;">
+              <input v-model="transparency.service_name" class="form-input" style="flex: 1; min-width: 160px;" placeholder="服务名称" data-test="tp-service-name" />
+              <input v-model="transparency.operator" class="form-input" style="flex: 1; min-width: 160px;" placeholder="运营主体" data-test="tp-operator" />
+              <input v-model="transparency.contact" class="form-input" style="flex: 1; min-width: 160px;" placeholder="联系方式" data-test="tp-contact" />
+            </div>
+            <textarea v-model="transparency.statement" class="form-textarea" style="margin-top: var(--space-2);" rows="2" placeholder="服务声明（能力边界、适用范围）" data-test="tp-statement"></textarea>
+            <textarea v-model="transparency.ai_disclosure" class="form-textarea" style="margin-top: var(--space-2);" rows="2" placeholder="AI 使用披露（哪些环节由 AI 参与生成）" data-test="tp-ai-disclosure"></textarea>
+            <textarea v-model="transparency.data_retention" class="form-textarea" style="margin-top: var(--space-2);" rows="2" placeholder="数据保留说明（留存项 / 期限 / 删除途径）" data-test="tp-data-retention"></textarea>
+            <div style="display: flex; gap: var(--space-2); margin-top: var(--space-2); align-items: center;">
+              <button class="btn btn-sm" :disabled="tpSaving" data-test="tp-save" @click="saveTransparency">保存</button>
+              <span v-if="transparency.updated_at" class="hint">最近更新：{{ transparency.updated_at }}</span>
             </div>
           </div>
         </div>

@@ -195,7 +195,9 @@ impl AgentLoop {
         // turn_guard 失败计数）每 turn 重建，而 SecurityPlugin 的漂移表
         // 跨 turn 持久——不清零则下一 turn 首个 dispatch 会读到上一 turn
         // 的陈旧连击数（漂移是 turn 内语义）。0 = 表内清除。
-        #[cfg(feature = "security")]
+        // compliance 双闸（批 0 编译裁剪）：漂移追踪属 #41 W5 增强包射程
+        //（SecurityPlugin 侧方法挂 compliance cfg）。
+        #[cfg(all(feature = "security", feature = "compliance"))]
         if let Some(plugin) = self.security.security_plugin.as_deref() {
             plugin.set_session_drift(&context.session_key, 0);
         }

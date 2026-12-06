@@ -1339,6 +1339,9 @@ fn test_inbound_conn_config_default_matches_rpc_server_config() {
 // #34：节点签名验签（dispatch 单一漏斗 wire 集成面）
 // ===========================================================================
 
+// 批 0 编译裁剪：node_sig 测试随模块走——compliance 裁剪态下 shim 行为
+// （恒过/恒不签）由装配点降级测试覆盖，本真实现矩阵不编译。
+#[cfg(feature = "compliance")]
 mod node_sig_wire {
     use super::*;
     use crate::config_loader::NodeSigMode;

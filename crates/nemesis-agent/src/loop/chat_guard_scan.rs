@@ -477,14 +477,21 @@ pub(crate) async fn semantic_review_outbound(
 
 /// #17/#18/#19 出站内容安全漏斗（finish_message hook，#50 之前——词表
 /// /HTTP 都比 LLM 便宜，命中即替换、短路省一次语义审查）。安全模块未装配
-/// / 未配置 / 未启用（endpoint 空且词表空）= 原样返回。命中（内容命中或
-/// closed 档服务故障扣发）落审计链台账 + #53 High 告警。
+/// / 未配置 / 未启用 = 原样返回。命中（内容命中或 closed 档服务故障扣发）
+/// 落审计链台账 + #53 High 告警。
+///
+/// 6.5a 用户惩戒（批 5 2026-12-06）：按 `session_key` 归属记账——内容命中
+///（非服务故障）计数 → 阈值分级处置（warn=模板后追加警告注记 /
+/// suspend=本条换挂起提示 + 启动挂起窗口）；挂起窗口内的出站（无论干净
+/// 与否）直接替换为挂起提示（不跑漏斗、不计数）。空 `session_key` 无法
+/// 归属，惩戒面跳过（漏斗照常）。服务故障扣发不计数（故障不是用户的错）。
 ///
 /// 台账纪律（hash-only）：只记 labels + 原文 sha256 前 16 hex，**原文与
 /// 代答模板全文不进台账**（模板可从 content_safety 模块/配置按名回查；
 /// 原文留会话历史，审计侧零内容）。
 pub(crate) async fn content_safety_outbound(
     plugin: Option<&SecurityPlugin>,
+    session_key: &str,
     content: String,
 ) -> String {
     let Some(plugin) = plugin else {
@@ -495,6 +502,17 @@ pub(crate) async fn content_safety_outbound(
     };
     if !config.is_enabled() {
         return content;
+    }
+    // 6.5a 挂起闸（批 5）：挂起窗口内的会话出站一律替换为挂起提示——
+    // 不跑漏斗（省端点调用）、不计数（挂起本身即处置执行中）。审计侧只在
+    // 触发挂起的那次命中留档（decision=strike_suspended），窗口内每条
+    // 出站不重复落账（防审计洪泛）。
+    let strikes = plugin.content_safety_strikes();
+    if !session_key.is_empty() && strikes.suspended_now(session_key) {
+        tracing::warn!(
+            "[chat_guard] session is strike-suspended; outbound replaced with suspension notice"
+        );
+        return nemesis_security::content_safety::template_for(&config, "strike_suspended");
     }
     let fetcher = plugin.content_safety_fetcher();
     // hash-only 台账锚点：命中时审计只见原文 sha256 前 16 hex（原文本身
@@ -510,20 +528,42 @@ pub(crate) async fn content_safety_outbound(
     )
     .await;
     let nemesis_security::content_safety::ContentSafetyAction::Replaced {
+        content: replaced,
         labels,
         service_error,
-        ..
     } = &action
     else {
         return action.into_content();
     };
-    let decision = if *service_error {
+    // 6.5a 惩戒记账（批 5）：内容命中（非服务故障）按会话计数 → 阈值分级
+    // 处置。空 session_key 无法归属，跳过（漏斗照常、不惩戒）。
+    let mut replaced = replaced.clone();
+    let mut decision = if *service_error {
         "held_service_error"
     } else {
         "replaced"
     };
+    let mut strike_arm = "n/a";
+    if !*service_error && !session_key.is_empty() {
+        match strikes.record_hit(session_key, &config.strike) {
+            nemesis_security::content_safety::StrikeDecision::Suspend => {
+                replaced =
+                    nemesis_security::content_safety::template_for(&config, "strike_suspended");
+                decision = "strike_suspended";
+                strike_arm = "suspend";
+            }
+            nemesis_security::content_safety::StrikeDecision::Warn => {
+                replaced.push_str(nemesis_security::content_safety::STRIKE_WARN_NOTE);
+                decision = "replaced_warn";
+                strike_arm = "warn";
+            }
+            nemesis_security::content_safety::StrikeDecision::None => {
+                strike_arm = "none";
+            }
+        }
+    }
     let summary = format!(
-        "content safety: labels=[{labels}]; {decision}; content_sha256_16={}",
+        "content safety: labels=[{labels}]; {decision}; strike={strike_arm}; content_sha256_16={}",
         &digest[..16]
     );
     tracing::warn!(
@@ -554,5 +594,5 @@ pub(crate) async fn content_safety_outbound(
             "[chat_guard] content safety hit: audit chain not enabled; WARN + alert is the visibility face"
         );
     }
-    action.into_content()
+    replaced
 }

@@ -435,8 +435,12 @@ async fn ask_in_tokio_context_uses_block_in_place_and_still_resolves() {
 /// 消费方行为等价未装配（都查 enabled()）。守卫是必需的而非装饰：窗口内
 /// panic 若把进程级槽留在 enabled，会毒化后续所有 ask 路径测试（run2 实证
 /// ——1 测窗口内 panic → 5 测失败 + broadcast_carries 永久挂起）。
+/// （批 0 编译裁剪：install_auto_approve/approval_auto 均在 security 门后，
+/// 守卫与两个用例同门——feature-off 下免打扰语义随子系统一起裁剪。）
+#[cfg(feature = "security")]
 struct AutoApproveSwapGuard;
 
+#[cfg(feature = "security")]
 impl AutoApproveSwapGuard {
     fn install() -> Self {
         nemesis_web::handlers::security::install_auto_approve(std::sync::Arc::new(
@@ -446,6 +450,7 @@ impl AutoApproveSwapGuard {
     }
 }
 
+#[cfg(feature = "security")]
 impl Drop for AutoApproveSwapGuard {
     fn drop(&mut self) {
         nemesis_web::handlers::security::install_auto_approve(std::sync::Arc::new(
@@ -454,6 +459,7 @@ impl Drop for AutoApproveSwapGuard {
     }
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn auto_approve_on_short_circuits_ask_to_timeout_without_pending() {
     let _serial = slot_lock();
@@ -492,6 +498,7 @@ fn auto_approve_on_short_circuits_ask_to_timeout_without_pending() {
 /// 分支——终级卡（escalation 停车问询）任何自动化开关都压不掉（用户裁决
 /// 第 5 点：烟雾报警器必须响）。免打扰开 + bypass → 照常广播、照常进
 /// pending、照常等作答。
+#[cfg(feature = "security")]
 #[test]
 fn bypass_auto_approve_skips_auto_short_circuit() {
     let (btx, mut brx) = tokio::sync::broadcast::channel::<AgentEvent>(16);

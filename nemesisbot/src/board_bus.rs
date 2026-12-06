@@ -192,6 +192,21 @@ fn str_field(body: &serde_json::Value, key: &str) -> String {
         .to_string()
 }
 
+/// 免打扰开关态（单一裁决点）。开关本体住 nemesis-web security handler
+/// 的运行时态槽（`security` 射程——无 8 层 auditor 的裁剪态没有审批卡，
+/// 也就没有免打扰开关）：security-off 组合恒 false，远程 ask 走常规
+/// 登记路径（批 0 四组合矩阵实捕：裸调在 security-off 下 E0433/E0425）。
+#[cfg(feature = "security")]
+fn approval_auto_enabled() -> bool {
+    nemesis_web::handlers::security::approval_auto_state().is_some_and(|s| s.enabled())
+}
+
+/// security-off 臂：开关不存在 = 未开启。
+#[cfg(not(feature = "security"))]
+fn approval_auto_enabled() -> bool {
+    false
+}
+
 /// worker ask 上行登记（ns="approval" op="ask_register"）。`_rpc.from`
 /// 即 worker 身份（RPC server 注入，防伪造）；登记进远程审批注册表并广播
 /// SSE `approval-remote-requested`（master Dashboard 卡片数据源）。同
@@ -224,7 +239,7 @@ fn handle_approval_ask_register(
             EnvelopeError::new(envelope::error_code::VALIDATION, "missing request_id"),
         );
     };
-    if nemesis_web::handlers::security::approval_auto_state().is_some_and(|s| s.enabled()) {
+    if approval_auto_enabled() {
         tracing::info!(
             target: "board_bus",
             worker = %from_node,

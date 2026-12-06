@@ -773,7 +773,8 @@ impl AgentLoop {
         // 该级 → 本轮拒绝（blocked 不进历史，hook block 同语义）。缺省关
         // = 只有 #26 的 log-only 记账，行为与既往字节一致。单点调用
         // data_routing_gate（扫描先行无论开关——关闸不关观测）。
-        #[cfg(feature = "security")]
+        // compliance 双闸（批 0 编译裁剪）：#28/#27 入站闸族属合规增强包射程。
+        #[cfg(all(feature = "security", feature = "compliance"))]
         {
             let plugin = self.security.security_plugin.as_deref();
             let active_model = self.active_model.read().clone();

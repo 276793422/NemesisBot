@@ -238,6 +238,8 @@ impl Default for SecurityPluginConfig {
 
 /// #41（W5 2026-12-05）：漂移信号表会话数上界——漂移是 turn 内短命
 /// 信号，512 并发会话远超现实部署形态；满逐任意键（同会话下一批次重写）。
+/// 随 compliance（批 0 编译裁剪：唯一消费者 set_session_drift 同挂）。
+#[cfg(feature = "compliance")]
 pub(crate) const SESSION_DRIFT_CAP: usize = 512;
 
 /// Security plugin - 8-layer pipeline.
@@ -278,35 +280,64 @@ pub struct SecurityPlugin {
     /// 交付前过一次 LLM 审查（编码泄密/规避式泄露/社工促成三类）。
     /// 装配点（gateway set_output_reviewer）与消费点（agent loop
     /// finish_message）同读 plugin 上这一份。
+    /// compliance feature 门控（批 0 编译裁剪，W1-W6 增强包射程）。
+    #[cfg(feature = "compliance")]
     output_reviewer: RwLock<Option<Arc<dyn crate::output_review::OutputReviewer>>>,
     /// #50 覆盖开关（默认关——每条终局回复一次 LLM 调用，成本由开启者
     /// 承担）。由 security_setup 按裸 JSON 键 `output_semantic_review`
     /// 注入；装配点与消费点同读。
+    /// compliance feature 门控（批 0 编译裁剪，W1-W6 增强包射程）。
+    #[cfg(feature = "compliance")]
     output_semantic_review: RwLock<bool>,
     /// #50 审查器故障姿态（"open" 缺省 = Err 放行 + WARN；"closed" =
     /// Err 扣发 + WARN——保护优先）。由 security_setup 按裸 JSON 键
     /// `output_review_failure_policy` 注入（键存在才注入，缺键 = open）。
+    /// compliance feature 门控（批 0 编译裁剪，W1-W6 增强包射程）。
+    #[cfg(feature = "compliance")]
     output_review_failure_policy: RwLock<String>,
+    /// #50 类目子集（批 2 2026-12-06 类目化）：active 类目 id 列表；
+    /// 空 = 全类目（组装侧语义：attach 时空 Vec → 提示词全类目形态）。
+    /// 由 security_setup 按裸 JSON 键 `output_review_categories` 注入
+    /// （未知 id WARN 丢弃、非字符串项 WARN 跳过——配置层裁决，插件存
+    /// 已裁决结果）。
+    /// compliance feature 门控（批 0 编译裁剪，W1-W6 增强包射程）。
+    #[cfg(feature = "compliance")]
+    output_review_categories: RwLock<Vec<String>>,
     /// #41 通用授权决策器（W5 2026-12-05）：会话漂移信号表
     ///（session_key → 本 turn 最坏 (tool,error) 签名连击数）。写方 =
     /// agent loop（每批次 check_escalation 喂实时值；turn 开始清零——
     /// TurnState 每 turn 重建，漂移语义 = turn 内）。读方 =
     /// `policy_engine::drift_escalation_gate`（dispatch 安全段消费，
     /// HIGH/CRITICAL 升格审批）。有界（CAP 512 会话，满逐任意键）。
+    /// compliance feature 门控（批 0 编译裁剪，W1-W6 增强包射程）。
+    #[cfg(feature = "compliance")]
     session_drift: RwLock<std::collections::HashMap<String, u32>>,
     /// #41：#2 安全分级档位快照（"" = 未注入 = basic 语义）。单一来源 =
     /// `with_security_level`（与审计链盖章同源同值，无新配置键）——
     /// policy_engine 按档位选漂移升格阈值。
+    /// compliance feature 门控（批 0 编译裁剪，W1-W6 增强包射程；注入点
+    /// `with_security_level` 是混合方法——审计盖章段随 security 恒在）。
+    #[cfg(feature = "compliance")]
     policy_security_level: RwLock<String>,
     /// #17/#18/#19 内容安全配置（W6 2026-12-05，默认 None = 关）。
     /// 由 security_setup 按裸 JSON 键 `content_safety` 段注入；endpoint
     /// 非空时构造器同步装配 HTTP 审查器（[`set_content_safety_config`]），
     /// 测试可另注 mock（[`set_content_safety_fetcher`]）。消费点 =
     /// agent loop finish_message `content_safety_outbound`。
+    /// compliance feature 门控（批 0 编译裁剪，W1-W6 增强包射程）。
+    #[cfg(feature = "compliance")]
     content_safety: RwLock<Option<crate::content_safety::ContentSafetyConfig>>,
     /// #17 审查器（规范化合同 HTTP 直连或测试 mock）。
+    /// compliance feature 门控（批 0 编译裁剪，W1-W6 增强包射程）。
+    #[cfg(feature = "compliance")]
     content_safety_fetcher:
         RwLock<Option<std::sync::Arc<dyn crate::content_safety::ContentSafetyFetcher>>>,
+    /// 6.5a 用户惩戒台账（批 5 2026-12-06）：按会话累计出站命中，阈值
+    /// 分级处置（warn 注记 → suspend 挂起）。构造期 Default（进程内存态，
+    /// 重启清零），消费点 = `content_safety_outbound`。
+    /// compliance feature 门控（批 0 编译裁剪，W1-W6 增强包射程）。
+    #[cfg(feature = "compliance")]
+    content_safety_strikes: crate::content_safety::StrikeLedger,
     /// pre-exec 脚本内容扫描器。`preexec_scan_enabled`
     /// 关 = 不装配 = 扫描短路（None）。
     preexec: Option<crate::preexec::PreExecScanner>,
@@ -496,15 +527,27 @@ impl SecurityPlugin {
             judge: RwLock::new(None),
             guardian_failure_policy: RwLock::new(String::new()),
             guardian_mode: RwLock::new(String::new()),
+            #[cfg(feature = "compliance")]
             output_reviewer: RwLock::new(None),
+            #[cfg(feature = "compliance")]
             output_semantic_review: RwLock::new(false),
+            #[cfg(feature = "compliance")]
             output_review_failure_policy: RwLock::new(String::new()),
+            #[cfg(feature = "compliance")]
+            output_review_categories: RwLock::new(Vec::new()),
+            #[cfg(feature = "compliance")]
             session_drift: RwLock::new(std::collections::HashMap::new()),
+            #[cfg(feature = "compliance")]
             policy_security_level: RwLock::new(String::new()),
             // #17/#18/#19（W6 2026-12-05）：默认关——装配点按裸 JSON 键
             // `content_safety` 注入（set_content_safety_config）。
+            #[cfg(feature = "compliance")]
             content_safety: RwLock::new(None),
+            #[cfg(feature = "compliance")]
             content_safety_fetcher: RwLock::new(None),
+            // 6.5a 惩戒台账（批 5）：构造期 Default（进程内存态，重启清零）。
+            #[cfg(feature = "compliance")]
+            content_safety_strikes: crate::content_safety::StrikeLedger::new(),
             preexec,
             sensitive_read,
         };
@@ -536,9 +579,14 @@ impl SecurityPlugin {
     ///
     /// #41（W5 2026-12-05）：同值另存 `policy_security_level` 快照——
     /// policy_engine 按档位选漂移升格阈值（单一来源纪律：与审计盖章
-    /// 同一次注入，无新配置键）。
+    /// 同一次注入，无新配置键）。快照槽随 compliance（批 0 编译裁剪）：
+    /// 只裁增强形态下本方法仍编译（审计盖章段随 security 恒在），
+    /// 仅快照写入缺席。
     pub fn with_security_level(self, security_level: Option<String>) -> Self {
-        *self.policy_security_level.write() = security_level.clone().unwrap_or_default();
+        #[cfg(feature = "compliance")]
+        {
+            *self.policy_security_level.write() = security_level.clone().unwrap_or_default();
+        }
         if let Some(chain) = self.audit_chain.as_ref() {
             chain.set_security_level(security_level);
         }
@@ -601,43 +649,66 @@ impl SecurityPlugin {
     }
 
     /// #50 出侧语义审查器装配（gateway；与 set_judge 同款注入纪律）。
+    /// compliance feature 门控（批 0 编译裁剪，W1-W6 增强包射程）。
+    #[cfg(feature = "compliance")]
     pub fn set_output_reviewer(&self, reviewer: Arc<dyn crate::output_review::OutputReviewer>) {
         *self.output_reviewer.write() = Some(reviewer);
     }
 
     /// #50 出侧语义审查器读取（agent loop finish_message 消费点）。
+    #[cfg(feature = "compliance")]
     pub fn output_reviewer(&self) -> Option<Arc<dyn crate::output_review::OutputReviewer>> {
         self.output_reviewer.read().clone()
     }
 
     /// #50 覆盖开关注入（security_setup 按裸 JSON 键
     /// `output_semantic_review`；缺省 false = 零 LLM 成本）。
+    #[cfg(feature = "compliance")]
     pub fn set_output_semantic_review(&self, enabled: bool) {
         *self.output_semantic_review.write() = enabled;
     }
 
     /// #50 覆盖开关读取。
+    #[cfg(feature = "compliance")]
     pub fn output_semantic_review(&self) -> bool {
         *self.output_semantic_review.read()
     }
 
     /// #50 审查器故障姿态注入（"open"/"closed"；空串/未知 = open 旧行为）。
+    #[cfg(feature = "compliance")]
     pub fn set_output_review_failure_policy(&self, policy: &str) {
         *self.output_review_failure_policy.write() = policy.trim().to_lowercase();
     }
 
     /// #50 故障姿态读取（true = closed 扣发臂）。
+    #[cfg(feature = "compliance")]
     pub fn output_review_failure_hold(&self) -> bool {
         self.output_review_failure_policy.read().trim() == "closed"
     }
 
+    /// #50 类目子集注入（security_setup 按裸 JSON 键
+    /// `output_review_categories`；空 Vec = 全类目缺省语义）。
+    #[cfg(feature = "compliance")]
+    pub fn set_output_review_categories(&self, ids: Vec<String>) {
+        *self.output_review_categories.write() = ids;
+    }
+
+    /// #50 类目子集读取（装配点组提示词时消费）。
+    #[cfg(feature = "compliance")]
+    pub fn output_review_categories(&self) -> Vec<String> {
+        self.output_review_categories.read().clone()
+    }
+
     // ------------------------------------------------------------------
     // #41 通用授权决策器（W5 2026-12-05）：漂移信号表 + 分级档位快照
+    //（全组随 compliance——批 0 编译裁剪，W1-W6 增强包射程；消费点
+    // nemesis-agent tool_dispatch drift_escalation_gate 同挂 all）
     // ------------------------------------------------------------------
 
     /// #41 漂移信号写入（agent loop 每批次喂实时值 / turn 开始清零）。
     /// 有界：超过 [`SESSION_DRIFT_CAP`] 会话逐任意键（漂移是 turn 内
     /// 短命信号，任意逐出不损语义——同会话下一批次会重写）。
+    #[cfg(feature = "compliance")]
     pub fn set_session_drift(&self, session_key: &str, max_streak: u32) {
         let mut map = self.session_drift.write();
         if max_streak == 0 {
@@ -653,6 +724,7 @@ impl SecurityPlugin {
     }
 
     /// #41 漂移信号读取（无记录 = 0 = 无漂移）。
+    #[cfg(feature = "compliance")]
     pub fn session_drift_of(&self, session_key: &str) -> u32 {
         self.session_drift
             .read()
@@ -662,16 +734,19 @@ impl SecurityPlugin {
     }
 
     /// #41 分级档位快照读取（"" = 未注入 = basic 语义）。
+    #[cfg(feature = "compliance")]
     pub fn policy_security_level(&self) -> String {
         self.policy_security_level.read().clone()
     }
 
-    // #17/#18/#19 内容安全（W6 2026-12-05）
+    // #17/#18/#19 内容安全（W6 2026-12-05；全组随 compliance——批 0
+    // 编译裁剪，W1-W6 增强包射程）
     // ------------------------------------------------------------------
 
     /// #17/#18/#19 配置注入（security_setup 裸 JSON 键 `content_safety`
     /// 单点）。endpoint 非空时同步构造 HTTP 审查器；None/未调用 = 功能关。
     /// 纯词表模式（endpoint 空 + wordlist 非空）不装 fetcher。
+    #[cfg(feature = "compliance")]
     pub fn set_content_safety_config(&self, config: crate::content_safety::ContentSafetyConfig) {
         let fetcher: Option<std::sync::Arc<dyn crate::content_safety::ContentSafetyFetcher>> =
             if config.endpoint.trim().is_empty() {
@@ -689,6 +764,7 @@ impl SecurityPlugin {
     }
 
     /// 测试/嵌入式调用方注入自定义审查器（mock / 厂商网关薄壳）。
+    #[cfg(feature = "compliance")]
     pub fn set_content_safety_fetcher(
         &self,
         fetcher: std::sync::Arc<dyn crate::content_safety::ContentSafetyFetcher>,
@@ -697,15 +773,23 @@ impl SecurityPlugin {
     }
 
     /// #17/#18/#19 配置快照（None = 未配置 = 关）。
+    #[cfg(feature = "compliance")]
     pub fn content_safety_config(&self) -> Option<crate::content_safety::ContentSafetyConfig> {
         self.content_safety.read().clone()
     }
 
     /// #17 审查器快照（Arc clone；None = 未装配）。
+    #[cfg(feature = "compliance")]
     pub fn content_safety_fetcher(
         &self,
     ) -> Option<std::sync::Arc<dyn crate::content_safety::ContentSafetyFetcher>> {
         self.content_safety_fetcher.read().clone()
+    }
+
+    /// 6.5a 惩戒台账（批 5）：共享引用（StrikeLedger 内部 Mutex，克隆无意义）。
+    #[cfg(feature = "compliance")]
+    pub fn content_safety_strikes(&self) -> &crate::content_safety::StrikeLedger {
+        &self.content_safety_strikes
     }
 
     /// Register ABAC rules from the internal configuration into the auditor.

@@ -204,7 +204,9 @@ impl AgentLoop {
         // transient 环/hook 重呼/长度阶梯重发全经此（流式形态是 provider
         // 包装器，包装后同样从 chat() 进）。杂务通道（compact/标题/探针）
         // 不经此函数，不污染主模型健康判定。record 内部 fire-and-forget。
-        #[cfg(feature = "security")]
+        // compliance 双闸（批 0 编译裁剪）：endpoint_health 模块属 W1-W6
+        // 增强包射程（nemesis-security 侧挂 compliance cfg）。
+        #[cfg(all(feature = "security", feature = "compliance"))]
         {
             let ok = result.is_ok();
             let alias = model.to_string();

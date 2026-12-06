@@ -92,9 +92,10 @@ fn executor_main() -> Result<()> {
     // **之前**（被替换的二进制不得借任何沙盒/围栏路径先执行代码）；双 env
     // 缺席 = 老网关 / executor.credential=false 兼容跳过（现状字节不变），
     // 半注入 = loud 拒绝。盒内 re-exec 进程重跑 executor_main 会再验一次
-    // （同 env 同结果，语义正确）。feature 裁剪一致性：security 关 →
-    // nemesis-security 不在依赖树 → 本块随 cfg 消失，两侧一致 no-op。
-    #[cfg(feature = "security")]
+    // （同 env 同结果，语义正确）。feature 裁剪一致性：security/compliance
+    // 任一关 → executor_credential（合规增强包射程）缺席 → 本块随 cfg
+    // 消失，两侧一致 no-op。
+    #[cfg(all(feature = "security", feature = "compliance"))]
     {
         match nemesis_security::executor_credential::check_env_credential(std::path::Path::new(
             &workspace,

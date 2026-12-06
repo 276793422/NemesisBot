@@ -642,9 +642,10 @@ fn max_failure_streak_tracks_worst_signature() {
 /// #41 跨 crate drift lock：policy_engine 升格阈值 == turn_guard 干预阶梯
 /// 锚（两族常量必须同源漂移——一侧改阈值另一侧测试即红，防「阶梯已放宽
 /// 而升格仍按旧锚」类语义分叉）。security feature 未开时无需锁（漂移升格
-/// 整体缺席）。
+/// 整体缺席）。compliance 双闸（批 0 编译裁剪）：阈值常量随 policy_engine
+/// 模块挂 compliance。
 #[test]
-#[cfg(feature = "security")]
+#[cfg(all(feature = "security", feature = "compliance"))]
 fn drift_lock_policy_engine_thresholds_match_ladder_anchors() {
     // 完整路径引用（非 use 别名）：锁的是 crate 间契约，不是本文件局部符号。
     assert_eq!(

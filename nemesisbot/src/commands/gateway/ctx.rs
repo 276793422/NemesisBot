@@ -180,8 +180,11 @@ pub(crate) struct GatewayCtx {
     #[cfg(feature = "security")]
     pub outbound_dlp_slot:
         Arc<std::sync::OnceLock<Option<Arc<nemesis_security::pipeline::SecurityPlugin>>>>,
-    /// 默认跟随 wrapper 快照（workflow 引擎 / PB-8 guardian judge 消费）。
-    #[cfg(any(feature = "workflow", feature = "security"))]
+    /// 默认跟随 wrapper 快照（PB-8 guardian judge 消费）。workflow 引擎走
+    /// `build` 内同名局部绑定，不经本字段。批 0 编译裁剪：唯一读者在
+    /// security 门后（runtime guardian lane 克隆），字段随读者同门，
+    /// workflow-only 构建下字段缺席（构造点同门对齐）。
+    #[cfg(feature = "security")]
     pub llm_provider: Arc<dyn nemesis_providers::router::LLMProvider>,
 }
 
@@ -1698,7 +1701,8 @@ impl GatewayCtx {
             board_asset_url_slot,
             #[cfg(all(feature = "board", feature = "cluster"))]
             board_quota,
-            #[cfg(any(feature = "workflow", feature = "security"))]
+            // 批 0 编译裁剪：字段随唯一读者（runtime guardian lane）security 门。
+            #[cfg(feature = "security")]
             llm_provider,
         }))
     }

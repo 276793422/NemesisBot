@@ -1630,7 +1630,10 @@ pub mod chat_guard;
 // W1 #26/#45（同批）：聊天面扫描（入站 log-only / 出站 redact 复用
 // rescan_pair 同源双扫描器）+ 工具结果间接注入注记（安全 crate 扫描器，
 // security 门控）。
-#[cfg(feature = "security")]
+// compliance 双闸（批 0 编译裁剪）：出入站闸族 = 合规增强包射程
+// （#26/#27/#28/#45 扫描核 + #50 semantic_review + #17 内容安全出站
+// 漏斗），载体 SecurityPlugin 归 security——两 feature 同开才编译。
+#[cfg(all(feature = "security", feature = "compliance"))]
 mod chat_guard_scan;
 // ②：主线工具输出凭据/DLP 复扫（脱敏式；
 // 8 层管线只看入参，出侧此前零检查）。
@@ -1643,15 +1646,15 @@ mod output_rescan_tests;
 #[cfg(test)]
 mod chat_guard_tests;
 // W1 #26/#45 效果面测试（真扫描器真秘密：脱敏必发生）。
-#[cfg(all(test, feature = "security"))]
+#[cfg(all(test, feature = "security", feature = "compliance"))]
 mod chat_guard_scan_tests;
 // W5 #50 出侧语义审查 agent 侧漏斗效果面测试（mock reviewer + 审计链
 // 零内容纪律 + 故障姿态双臂）。
-#[cfg(all(test, feature = "security"))]
+#[cfg(all(test, feature = "security", feature = "compliance"))]
 mod output_review_gate_tests;
 // W6 #17/#18/#19 内容安全出站审查 agent 侧漏斗效果面测试（mock fetcher +
 // hash-only 台账纪律 + 故障姿态双臂）。
-#[cfg(all(test, feature = "security"))]
+#[cfg(all(test, feature = "security", feature = "compliance"))]
 mod content_safety_gate_tests;
 // W1 #30 全局用量配额纯裁决测试（budget_breach 四维矩阵 + 窗口起点）。
 #[cfg(test)]

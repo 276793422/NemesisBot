@@ -55,7 +55,7 @@ use nemesis_config::ConfigHandle;
 /// 共用同一钥；进程重启即换钥，旧凭据自然失效）。装配期打一条 info 日志
 /// （钥/工作区**指纹**——不带任何密钥材料）。ttl=0 已在装配入口钳回缺省，
 /// 本函数假定 >0。
-#[cfg(feature = "security")]
+#[cfg(all(feature = "security", feature = "compliance"))]
 fn build_executor_credential_issuer(
     workspace_dir: &Path,
     ttl_secs: u64,
@@ -342,7 +342,7 @@ pub fn build_executor_channel_with_extra_roots(
     // 非法值回落先例）。**装配期快照**（与 restrict_child / deny_patterns
     // 同点同源——重启生效；spawn 签发钥是进程级，改 ttl 需 agent 重启重建
     // 通道）。
-    #[cfg(feature = "security")]
+    #[cfg(all(feature = "security", feature = "compliance"))]
     let credential_issuer: Option<nemesis_agent::CredentialIssuer> = {
         let ec_cfg = config_handle.read().executor.clone().unwrap_or_default();
         let ttl = if ec_cfg.credential_ttl_secs == 0 {
@@ -817,7 +817,7 @@ pub fn build_executor_channel_with_extra_roots(
                 .with_knowledge_config_path(knowledge_config_path.clone());
             // #32 可验证凭据（feature=security 注入；None = 显式关 → 不设
             // env，子进程跳过校验）。
-            #[cfg(feature = "security")]
+            #[cfg(all(feature = "security", feature = "compliance"))]
             let channel = match credential_issuer.clone() {
                 Some(issuer) => channel.with_credential_issuer(issuer),
                 None => channel,
@@ -901,7 +901,7 @@ pub fn build_executor_channel_with_extra_roots(
             }
         });
     // #32 可验证凭据（stdio 臂同盒臂——四条传输路共用同一装配语义）。
-    #[cfg(feature = "security")]
+    #[cfg(all(feature = "security", feature = "compliance"))]
     let channel = match credential_issuer {
         Some(issuer) => channel.with_credential_issuer(issuer),
         None => channel,

@@ -989,6 +989,16 @@ impl WebServer {
             // 未知/撤销/会话已删一律 404；见 crate::share 模块头。
             .route("/api/share/{token}", get(crate::share::handle_api_share));
 
+        // 服务透明度公开页（国标 6.2 批 3）：公开只读端点，**故意不过
+        // verify_token**（公众阅读面）——但 config 闸 fail-closed 是唯一
+        // 暴露闸（enabled=false / 配置缺席 = 404 不暴露存在性）；见
+        // crate::transparency 模块头。compliance 关：路由整体退出编译。
+        #[cfg(feature = "compliance")]
+        let router = router.route(
+            "/api/transparency",
+            get(crate::transparency::handle_api_transparency),
+        );
+
         // 配置备份传输面（2026-12-03 off 档批后补）：备份 zip 上传
         // （config.import 浏览器通道，64MB 上限 + 1MB 余量）+ 导出包下载。
         // security 关：路由整体退出编译（IoT 裁剪无 zip 面）。
@@ -3254,6 +3264,13 @@ fn auth_exempt_path(path: &str) -> bool {
         || path.starts_with("/api/sdk/")
         // 事件源 webhook（2026-11-16 事件源扩展 P1）：token 即凭据的公开端点。
         || path.starts_with("/api/events/webhook/")
+        // 服务透明度公开页（国标 6.2，2026-12-06）：**config 闸即凭据语义**
+        // （`transparency.rs` 模块头注释）——部署方显式 enabled 才暴露，关闭/
+        // 缺席恒 404 不暴露存在性；无 token 可读是「公众信息披露」语义的一
+        // 部分（与 /api/share/ 同类）。统一鉴权豁免清单漏列会在 auth 中间件
+        // 恒 401——公开契约失效（/api/sdk/ 漏列同类事故第四次，e2e 实捕）。
+        // 路由本身 compliance 门控（feature 关 = 整体退出编译，永不匹配）。
+        || path == "/api/transparency"
         // relay 自有信任边界（BUG-20261107-006，2026-11-07）：/bridge、/d/*、
         // /relay、/relay/login、/relay/login-nonce、/api/relay/status 六条路由
         // 面在 relay-only 与全量（dashboard hub）两种形态共用（build_router 里

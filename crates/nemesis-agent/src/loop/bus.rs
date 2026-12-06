@@ -1254,7 +1254,8 @@ impl AgentLoop {
         // 同源双扫描器（rescan_pair），明文秘密不落 IM 通道。终局回复
         // 才扫（回执/错误文案不背）。位置在 RPC correlation 前缀组装
         // 之前：寻址语义不受脱敏改写影响。
-        #[cfg(feature = "security")]
+        // compliance 双闸（批 0 编译裁剪）：#26 出站复扫属合规增强包射程。
+        #[cfg(all(feature = "security", feature = "compliance"))]
         let response = if err.is_none() && !receipt {
             chat_guard_scan::guard_chat_outbound(
                 self.security.security_plugin.as_deref(),
@@ -1266,17 +1267,20 @@ impl AgentLoop {
         };
 
         // W6 #17/#18/#19（2026-12-05）：内容安全出站审查（#18 词表快路径
-        // → #17 规范化审核端点 → #19 分类代答模板替换，默认关）——W1
+        // → #17 规范化审核端点 → #19 分类代答模板替换）——W1
         // 复扫之后、#50 语义审查之前同闸位（终局回复才审；回执/错误文案
-        // 不背）。裸键 security.content_safety 段配置（endpoint 非空或
-        // 词表非空才启用）；命中落审计链（hash-only）+ #53 告警。
-        // 命中替换后短路 #50：省一次 LLM judge，且代答模板本身无需语义
-        // 审查（内容未变才进 #50）。
-        #[cfg(feature = "security")]
+        // 不背）。裸键 security.content_safety 段配置；命中落审计链
+        //（hash-only）+ #53 告警。命中替换后短路 #50：省一次 LLM judge，
+        // 且代答模板本身无需语义审查（内容未变才进 #50）。
+        // 6.5a 惩戒（批 5 2026-12-06）：按 msg.session_key 归属记账（warn
+        // 注记/suspend 挂起），挂起期出站替换为挂起提示。
+        // compliance 双闸（批 0 编译裁剪）：#17/#50 出站审查属合规增强包射程。
+        #[cfg(all(feature = "security", feature = "compliance"))]
         let response = if err.is_none() && !receipt {
             let before = response.clone();
             let after = chat_guard_scan::content_safety_outbound(
                 self.security.security_plugin.as_deref(),
+                &msg.session_key,
                 response,
             )
             .await;

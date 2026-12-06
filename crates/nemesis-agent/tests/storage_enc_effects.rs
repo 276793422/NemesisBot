@@ -1,5 +1,11 @@
 //! #59 静态加密 × chat_log 效果面回归（独立测试二进制 = 进程隔离）。
 //!
+//! ⚠ compliance-gated（#59 是合规增强包射程）：断言加密信封行为，裁剪态
+//!（storage_enc no-op shim 恒明文）下这些断言必然失败——文件级守卫使本
+//! 目标在裁剪态空编译（0 用例），默认关 opt-in（2026-12-06 晚拍板）下
+//! 仅带 feature 时进测试面。
+#![cfg(feature = "compliance")]
+//!
 //! WHY 独立二进制：storage_enc 的组件闸/provider 槽是进程级全局；lib
 //! 测试二进制里有大量兄弟测试直接断言盘上原始字节为明文（c4/r100/t6
 //! 族 read_to_string(log_path)）——加密窗口与它们并行交错必假红。本

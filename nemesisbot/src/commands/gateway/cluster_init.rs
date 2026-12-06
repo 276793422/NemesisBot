@@ -1280,6 +1280,9 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
         // 任何节点都是通知接收方（与 asset/migrate 同款「每节点都注册」纪
         // 律）：worker 收到 = 自己的暂停注册表进人；master 收到 = 派发闸/
         // claim 闸数据源更新 +（board_comment 旗标开）代挂看板评论。
+        // security_response × compliance 双闸（批 0 编译裁剪）：cluster 闸
+        // 由本文件装配上下文继承，此处补 security × compliance。
+        #[cfg(all(feature = "security", feature = "compliance"))]
         {
             let pause_handler = crate::security_response::build_pause_handler(
                 cluster.clone(),

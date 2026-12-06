@@ -796,7 +796,9 @@ impl AgentLoop {
         // 每 tool-call 循环调用一次）。喂 turn 内最坏签名连击数；安全段
         // dispatch 侧 policy_engine::drift_escalation_gate 按档位阈值消费。
         // 无 security 装配 = no-op（成本一次 RwLock 读，正常路径零分支）。
-        #[cfg(feature = "security")]
+        // compliance 双闸（批 0 编译裁剪）：漂移追踪属 #41 W5 增强包射程
+        //（SecurityPlugin 侧方法挂 compliance cfg）。
+        #[cfg(all(feature = "security", feature = "compliance"))]
         if let Some(plugin) = self.security.security_plugin.as_deref() {
             plugin.set_session_drift(&context.session_key, turn_guard.max_failure_streak());
         }

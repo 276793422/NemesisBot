@@ -40,9 +40,15 @@
 //! 触发即告警（[`crate::alert::AlertKind::PolicyDriftEscalation`]）+ 裁决
 //! 落审计链（人为放行/拒绝是安全链上最重的决定，同 guardian 两变体口径）。
 
-use crate::alert::{self, AlertKind, AlertLevel};
+// compliance-only 组合（security off）下模块只剩纯函数面——深依赖接线
+// 函数级挂 security（计划 §批 0 定稿语义：auditor/pipeline 接线随 security）。
+#[cfg(feature = "security")]
 use crate::auditor::ApprovalContext;
+#[cfg(feature = "security")]
 use crate::pipeline::SecurityPlugin;
+// alert 恒在（三态，见 lib.rs）：真实现 / shim 签名一致，纯函数段不引用。
+#[allow(unused_imports)]
+use crate::alert::{self, AlertKind, AlertLevel};
 
 /// 升格阈值——strict Elevated（= agent turn_guard ALTERNATING_LOOP_THRESHOLD，
 /// 进入干预阶梯的第一档）。
@@ -121,6 +127,9 @@ pub fn should_require_approval(level: DriftLevel, danger: &str) -> bool {
 ///
 /// 触发链：streak 读取 → 级别判定 → 危险过滤 → 审批（auditor 审批直通
 /// 车，裁决落审计）→ 触发即告警。审批拒绝/无通道 = fail-closed。
+/// security feature 门控（批 0 编译裁剪）：深依赖 auditor/pipeline，
+/// compliance-only 组合下诚实缺席（调用点 nemesis-agent 同挂 all）。
+#[cfg(feature = "security")]
 pub fn drift_escalation_gate(
     plugin: &SecurityPlugin,
     session_key: &str,

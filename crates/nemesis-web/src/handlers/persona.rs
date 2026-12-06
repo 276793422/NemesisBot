@@ -2268,6 +2268,10 @@ pub struct PersonaHandler;
 /// 评估对象 = workspace 根人格四件（IDENTITY/SOUL/USER/AGENT，在场的
 /// 拼接）——activate/restore 后根文件即新人格；file.save 存量人格时根
 /// 文件未变，评估的是生效面（保存内容激活时自会被再次评估），诚实边界。
+/// compliance 闸（批 0 编译裁剪）：trigger_prompt_eval 在 nemesis-utils
+/// 侧挂 compliance cfg——feature 关闭时整个挂点缺席（恒静默纪律，不
+/// warn 不 report degraded）。
+#[cfg(feature = "compliance")]
 fn trigger_persona_eval(workspace: &str, ctx: &RequestContext) {
     let Some(home) = ctx.home.as_deref() else {
         return;
@@ -2334,12 +2338,14 @@ impl ModuleHandler for PersonaHandler {
                 validate_persona_name(&name)?;
                 let result = self.cmd_activate(workspace, &name)?;
                 restart_agent(ctx)?;
+                #[cfg(feature = "compliance")]
                 trigger_persona_eval(workspace, ctx);
                 Ok(result)
             }
             "restore" => {
                 let result = self.cmd_activate(workspace, "default")?;
                 restart_agent(ctx)?;
+                #[cfg(feature = "compliance")]
                 trigger_persona_eval(workspace, ctx);
                 Ok(result)
             }
@@ -2383,6 +2389,7 @@ impl ModuleHandler for PersonaHandler {
                 validate_persona_name(&name)?;
                 validate_persona_file(&file)?;
                 let result = self.cmd_file_save(workspace, &name, &file, &content)?;
+                #[cfg(feature = "compliance")]
                 trigger_persona_eval(workspace, ctx);
                 Ok(result)
             }

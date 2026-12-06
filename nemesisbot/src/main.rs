@@ -127,6 +127,15 @@ mod conflict_resolver;
 /// ——nemesis-connectors 整包随它进出（连带 nemesis-security）。
 #[cfg(feature = "connectors")]
 mod connector_tools;
+/// 5.3b 常态化内容安全巡检（批 5 2026-12-06）：gateway 装配期 spawn 周期
+/// 任务——内置题库（content_safety::bank）逐题喂出站审查漏斗（直调
+/// `review_outbound_with`，不经 agent 侧包装、不推进惩戒台账/审计链），
+/// 逐域命中面统计落 `logs/content_safety_patrol/` 台账。排程间隔
+/// `content_safety.patrol_interval_secs`（缺省 86400，0=关）。security ×
+/// compliance 双闸（批 0 编译裁剪）：消费 SecurityPlugin（security）+
+/// content_safety 漏斗（compliance）。
+#[cfg(all(feature = "security", feature = "compliance"))]
+mod content_safety_patrol;
 /// （凭据 vault）：凭据索要卡 broker——值不 transit 通道。
 /// 门控随 vault_runtime（security feature off = 无 vault 可落，卡片无意义；
 /// 触发点槽空走原错误路径零回归）。
@@ -158,8 +167,9 @@ mod estop_follower;
 mod eval_assessor;
 /// #24 自动加固（W5 安全图谱）：eval 风险结论 → LLM 加固建议生成/落盘/
 /// 人工确认写回。模块本体纯逻辑跨平台（apply 是纯文件操作），生成侧
-/// 只被 Windows-only 的 eval 评估链调用。
-#[cfg(feature = "eval")]
+/// 只被 Windows-only 的 eval 评估链调用。eval × compliance 双闸（批 0
+/// 编译裁剪 2026-12-06）：W5 合规增强包射程——eval-only 组合下整模块缺席。
+#[cfg(all(feature = "eval", feature = "compliance"))]
 mod eval_hardening;
 #[cfg(feature = "eval")]
 mod eval_worker;
@@ -310,7 +320,9 @@ mod security_calibrate;
 /// #56 处置联动执行器（W3 批一）：#53 安全事件流 pre-rule tap 消费面——
 /// 窗口阈值判定 + 四动作（看板评论/worker 暂停派发/自动禁插件/自动禁
 /// 技能）+ 审计留痕 + 集群 pause/resume RPC handler 构造。缺省全关。
-#[cfg(feature = "security")]
+/// security × compliance 双闸（批 0 编译裁剪 2026-12-06）：消费
+/// SecurityPlugin（security）+ alert/baseline/behavior 增强面（compliance）。
+#[cfg(all(feature = "security", feature = "compliance"))]
 mod security_response;
 /// SecurityPlugin 构造统一定义（gateway /
 /// headless `run` 共用，安全 9 层在无端口形态不降级）。
@@ -326,9 +338,11 @@ mod session_group_sweeper;
 /// 会话执行统计聚合器（事件泵 + loop sink + 读侧）。
 mod session_stats;
 /// 静态加密（#59，W3 批二）装配点：`security.storage_encryption` 配置 →
-/// DEK provision（vault:storage/<component>）+ provider 注册。门控随
-/// nemesis-security（security feature off 时 vault 无宿主，明文照旧）。
-#[cfg(feature = "security")]
+/// DEK provision（vault:storage/<component>）+ provider 注册。security ×
+/// compliance 双闸（批 0 编译裁剪 2026-12-06）：vault 宿主（security）+
+/// nemesis-utils::storage_enc 真实现（compliance；utils 侧裁剪态以 no-op
+/// stub 顶替，明文照旧）。
+#[cfg(all(feature = "security", feature = "compliance"))]
 mod storage_enc_setup;
 /// （devtool-upgrade）：Dashboard 审批管理器——auditor 的
 /// require_approval 走 dashboard 审批卡（AgentEvent 广播 + WSAPI respond）。
@@ -1622,7 +1636,10 @@ pub(crate) static APPROVAL_AUTO_SLOT_LOCK: std::sync::Mutex<()> = std::sync::Mut
 // （native warn 态检查读到 plugin_bridge 注入的 dev DLL
 // 路径，Allow 携带对象断言假红）。持锁跨整个用例体（env 必须活到用例内
 // 的 loader/闸读取完成）。获取侧 poison-aware，同上约定。
-#[cfg(test)]
+// 批 0 编译裁剪：三消费面（plugin_bridge / plugin_bootstrap_tests /
+// native_plugins_tests enforce 臂）全在 plugins-wasm 门后——锁随消费方
+// 同门，无插件构建下静态缺席（否则 dead_code 警告）。
+#[cfg(all(test, feature = "plugins-wasm"))]
 pub(crate) static WASM_HOST_DLL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // 全局 vault resolver 槽（nemesis_config 进程单例）触碰类测试的共享串行锁

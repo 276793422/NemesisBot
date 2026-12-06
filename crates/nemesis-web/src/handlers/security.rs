@@ -1,21 +1,39 @@
-//! Security handler — config.get/config.save/audit/stats/signature_verify_status.
+//! Security handler（批 0 编译裁剪双闸模块，2026-12-06）：
+//! - `security` 射程：8 层底座命令段（config/audit/stats/approvals/
+//!   eval_rules/session_allow/signature/overview 聚合/exec_deny/level）；
+//! - `compliance` 射程：W1-W6 增强命令段（prompt_eval/response/
+//!   baseline/behavior/user_behavior/endpoint/residency）。
+//!
+//! 裁剪态 = 对应命令退出 commands() 清单与 handle_cmd 分派（L1 注册表
+//! /wsapi 文档闸联动）；模块本体在任一 feature 开启时注册。
 
 use crate::handlers::{require_home, require_workspace};
 use crate::ws_router::{ModuleHandler, RequestContext};
+// 会话键推导公式常量——仅 security 射程（session_allow 族）消费。
+#[cfg(feature = "security")]
 use nemesis_agent::cc_hooks::WEB_SESSION_KEY_PREFIX;
-use std::path::{Path, PathBuf};
+// `Path` 只被 security 射程命令消费（compliance-only 组合下 unused
+// import——批 0 四组合矩阵实捕）。
+#[cfg(feature = "security")]
+use std::path::Path;
+use std::path::PathBuf;
+// 头部运行时态槽族（approval_auto/session_allow_all）随 security 射程
+// 进出——compliance-only 组合下无 8 层 auditor，槽族整体缺席。
+#[cfg(feature = "security")]
 use std::sync::Arc;
 
 /// 免打扰运行时态槽（Part 2，editor.rs 同款依赖方向：
 /// `ApprovalAutoApproveState` 本体在 nemesis-security，gateway 装配处
 /// `install_auto_approve` 注入，本 handler `approvals.status` 读 +
 /// `config.save` 热翻——统一定义 Arc；config.security.json 是持久真相源）。
+#[cfg(feature = "security")]
 static APPROVAL_AUTO: std::sync::RwLock<
     Option<Arc<nemesis_security::approval_auto::ApprovalAutoApproveState>>,
 > = std::sync::RwLock::new(None);
 
 /// gateway 装配处（security_setup.rs）调用；未注入 = headless/降级形态，
 /// `approvals.status` 返回 `injected: false`（前端展示「未装配」不误判）。
+#[cfg(feature = "security")]
 pub fn install_auto_approve(state: Arc<nemesis_security::approval_auto::ApprovalAutoApproveState>) {
     *APPROVAL_AUTO
         .write()
@@ -24,6 +42,7 @@ pub fn install_auto_approve(state: Arc<nemesis_security::approval_auto::Approval
 
 /// 全局槽只读访问（question broker 等 nemesisbot 侧消费方复用同一 Arc；
 /// editor.rs 依赖方向同款）。未注入 = `None`。
+#[cfg(feature = "security")]
 pub fn approval_auto_state()
 -> Option<Arc<nemesis_security::approval_auto::ApprovalAutoApproveState>> {
     APPROVAL_AUTO
@@ -34,7 +53,7 @@ pub fn approval_auto_state()
 
 /// 槽置换口（仅测试，editor.rs `set_editor_access_for_test` 同款）：
 /// None = 恢复未装配形态。
-#[cfg(test)]
+#[cfg(all(test, feature = "security"))]
 pub(crate) fn set_approval_auto_for_test(
     state: Option<Arc<nemesis_security::approval_auto::ApprovalAutoApproveState>>,
 ) {
@@ -45,9 +64,10 @@ pub(crate) fn set_approval_auto_for_test(
 
 /// 槽触碰类测试的共享串行锁（editor.rs EDITOR_TEST_LOCK 同款纪律——
 /// 进程级槽是共享态，并行测试互相置换会 flake）。
-#[cfg(test)]
+#[cfg(all(test, feature = "security"))]
 pub(crate) static APPROVAL_AUTO_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
+#[cfg(feature = "security")]
 fn approval_auto() -> Option<Arc<nemesis_security::approval_auto::ApprovalAutoApproveState>> {
     approval_auto_state()
 }
@@ -56,12 +76,14 @@ fn approval_auto() -> Option<Arc<nemesis_security::approval_auto::ApprovalAutoAp
 /// 同款双注入：gateway 装配处 `install_session_allow_all` 注入，本 handler
 /// `session_allow`/`session_allow_status` 读写——统一定义 Arc；持久真相源
 /// = 会话 sidecar `allow_all` 字段，set 时双写内存 + sidecar）。
+#[cfg(feature = "security")]
 static SESSION_ALLOW_ALL: std::sync::RwLock<
     Option<Arc<nemesis_security::session_allow_all::SessionAllowAllState>>,
 > = std::sync::RwLock::new(None);
 
 /// gateway 装配处（security_setup.rs）调用；未注入 = headless/降级形态，
 /// `session_allow*` 返回 `injected: false`（前端展示「未装配」不误判）。
+#[cfg(feature = "security")]
 pub fn install_session_allow_all(
     state: Arc<nemesis_security::session_allow_all::SessionAllowAllState>,
 ) {
@@ -71,7 +93,7 @@ pub fn install_session_allow_all(
 }
 
 /// 槽置换口（仅测试，set_approval_auto_for_test 同款）。
-#[cfg(test)]
+#[cfg(all(test, feature = "security"))]
 pub(crate) fn set_session_allow_all_for_test(
     state: Option<Arc<nemesis_security::session_allow_all::SessionAllowAllState>>,
 ) {
@@ -83,7 +105,7 @@ pub(crate) fn set_session_allow_all_for_test(
 /// 槽触碰类测试的共享串行锁（APPROVAL_AUTO_TEST_LOCK 同款纪律）。
 /// 用 tokio Mutex 而非 parking_lot：异步用例持锁跨 await（tokio::test 单线程
 /// 串行执行，无竞争），sync guard 跨 await 会撞 clippy await_holding_lock。
-#[cfg(test)]
+#[cfg(all(test, feature = "security"))]
 pub(crate) static SESSION_ALLOW_ALL_TEST_LOCK: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
 
@@ -92,11 +114,13 @@ pub(crate) static SESSION_ALLOW_ALL_TEST_LOCK: tokio::sync::Mutex<()> =
 /// 「后发的 disable 先写盘、先发的 enable 后写盘」会让内存终值=关而磁盘
 /// 终值=开（重启恢复出放行）。parking_lot 同步锁：handler 全同步（fs 写），
 /// 无 await 点。
+#[cfg(feature = "security")]
 static SESSION_ALLOW_PERSIST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// 槽读取口。pub：资源盘点装配点（nemesisbot post_agent）取同一 Arc 构造
 /// SessionAllowProvider——盘点与 auditor / security handler 三方共享同一
 /// 运行时态（approval_auto() getter 同款先例）。
+#[cfg(feature = "security")]
 pub fn session_allow_all_state()
 -> Option<Arc<nemesis_security::session_allow_all::SessionAllowAllState>> {
     SESSION_ALLOW_ALL
@@ -106,6 +130,7 @@ pub fn session_allow_all_state()
 }
 
 /// 当前全部启用中的会话键（sessions.list 投影用；未注入 = 空集）。
+#[cfg(feature = "security")]
 pub(crate) fn session_allow_enabled_keys() -> std::collections::HashSet<String> {
     session_allow_all_state()
         .map(|s| s.enabled_keys().into_iter().collect())
@@ -115,6 +140,7 @@ pub(crate) fn session_allow_enabled_keys() -> std::collections::HashSet<String> 
 /// 会话键推导（chat.rs:61-63 `chat.sync` 同一公式——**字节一致是硬契约**：
 /// 两处口径不一致 = 开关静默不命中）。入参是前端持有的 session_id
 ///（sessions.list 行 `id` 字段）。
+#[cfg(feature = "security")]
 fn derive_session_key(session_id: &str) -> String {
     format!(
         "{}{}",
@@ -122,6 +148,70 @@ fn derive_session_key(session_id: &str) -> String {
         nemesis_agent::session::SessionStore::sanitize_session_id(session_id)
     )
 }
+
+/// security 射程命令清单（8 层底座段；`commands()` 消费，顺序保留历史
+/// commands() 排序——清单语义无序，仅稳定输出）。
+#[cfg(feature = "security")]
+const SECURITY_SCOPE_CMDS: &[&str] = &[
+    "config.get",
+    "config.save",
+    "audit",
+    "stats",
+    "approvals.list",
+    "approvals.clear",
+    "approvals.add",
+    "approvals.remove",
+    "approvals.status",
+    "eval_rules.list",
+    "eval_rules.add",
+    "eval_rules.update",
+    "eval_rules.remove",
+    "eval_rules.set_enabled",
+    "eval_rules.reset",
+    "session_allow",
+    "session_allow_status",
+    "signature_verify_status",
+    // 十层页面化（2026-11-10）：总览聚合 + ② 黑名单/④ 凭据规则只读快照。
+    "overview",
+    "command_blocklist",
+    "credential_rules",
+    // 危险闸页面（2026-11-20）：工具执行词表（内置 deny 元数据化 +
+    // 逐条开关 + 自定义追加；exec 热读即刻生效）。
+    "exec_deny_list",
+    "exec_deny_set",
+    // 安全档位（2026-12-02 off 档批）：档位读取/切档（raw 单键补丁
+    // + 主闸恒关语义，与 loop 构造期 resolver 同源）。
+    "level.get",
+    "level.set",
+];
+
+/// compliance 射程命令清单（W1-W6 增强段；`commands()` 消费）。
+#[cfg(feature = "compliance")]
+const COMPLIANCE_SCOPE_CMDS: &[&str] = &[
+    // #16 提示词安全常态化观测面（W2 批三）：prompt 评估报告清单。
+    "prompt_eval.list",
+    // #56 处置联动（W3 批二）：`security.response` 段读取/白名单
+    // 单键补丁 + 运行态投影（暂停注册表/禁用技能清单）。
+    "response.config",
+    "response.status",
+    // #12 环境基线核查（W3 批二）：手动触发 + 最新报告。
+    "baseline.run",
+    "baseline.get",
+    // #54 行为统计基线（W5）：手动触发一轮 + 最新报告。
+    "behavior.run",
+    "behavior.get",
+    "user_behavior.run",
+    "user_behavior.get",
+    // #13 模型端点核查（W3 批二）：静态可达性探测 + 动态失败率快照。
+    "endpoint.probe",
+    "endpoint.status",
+    // #27 数据跨境证据包（W6）：策略快照 + model_list region 申报
+    // 全表 + 审计链违规台账——企业侧申报留存的只读证据投影。
+    "residency.evidence",
+    // 供应商合规档案 + 义务边界声明证据包（国标批 4）：model_list
+    // vendor_* 档案全表（覆盖度如实报告）+ obligations 三机制状态段。
+    "evidence",
+];
 
 pub struct SecurityHandler {
     _priv: (),
@@ -146,58 +236,18 @@ impl ModuleHandler for SecurityHandler {
     }
 
     fn commands(&self) -> &'static [&'static str] {
-        &[
-            "config.get",
-            "config.save",
-            "audit",
-            "stats",
-            "approvals.list",
-            "approvals.clear",
-            "approvals.add",
-            "approvals.remove",
-            "approvals.status",
-            "eval_rules.list",
-            "eval_rules.add",
-            "eval_rules.update",
-            "eval_rules.remove",
-            "eval_rules.set_enabled",
-            "eval_rules.reset",
-            // #16 提示词安全常态化观测面（W2 批三）：prompt 评估报告清单。
-            "prompt_eval.list",
-            "session_allow",
-            "session_allow_status",
-            "signature_verify_status",
-            // 十层页面化（2026-11-10）：总览聚合 + ② 黑名单/④ 凭据规则只读快照。
-            "overview",
-            "command_blocklist",
-            "credential_rules",
-            // 危险闸页面（2026-11-20）：工具执行词表（内置 deny 元数据化 +
-            // 逐条开关 + 自定义追加；exec 热读即刻生效）。
-            "exec_deny_list",
-            "exec_deny_set",
-            // 安全档位（2026-12-02 off 档批）：档位读取/切档（raw 单键补丁
-            // + 主闸恒关语义，与 loop 构造期 resolver 同源）。
-            "level.get",
-            "level.set",
-            // #56 处置联动（W3 批二）：`security.response` 段读取/白名单
-            // 单键补丁 + 运行态投影（暂停注册表/禁用技能清单）。
-            "response.config",
-            "response.status",
-            // #12 环境基线核查（W3 批二）：手动触发 + 最新报告。
-            "baseline.run",
-            "baseline.get",
-            // #54 行为统计基线（W5）：手动触发一轮 + 最新报告。
-            "behavior.run",
-            "behavior.get",
-            "user_behavior.run",
-            "user_behavior.get",
-            // #13 模型端点核查（W3 批二）：静态可达性探测 + 动态失败率快照。
-            "endpoint.probe",
-            "endpoint.status",
-            // #27 数据跨境证据包（W6）：策略快照 + model_list region 申报
-            // 全表 + 审计链违规台账——企业侧申报留存的只读证据投影。
-            "residency.evidence",
-        ]
+        // 双闸单一真相源（批 0 编译裁剪）：清单按 feature 分片，任一组合
+        // 下取并集投影——L1 system.commands 与 wsapi 文档生成闸同源消费，
+        // 两个 feature-off 降级测试钉各自动收缩后的清单。
+        static CMDS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
+            let mut v: Vec<&'static str> = Vec::new();
+            #[cfg(feature = "security")]
+            v.extend(SECURITY_SCOPE_CMDS);
+            #[cfg(feature = "compliance")]
+            v.extend(COMPLIANCE_SCOPE_CMDS);
+            v
+        });
+        &CMDS
     }
 
     async fn handle_cmd(
@@ -208,11 +258,14 @@ impl ModuleHandler for SecurityHandler {
     ) -> Result<Option<serde_json::Value>, String> {
         let workspace = require_workspace(ctx)?;
         match cmd {
+            #[cfg(feature = "security")]
             "config.get" => self.config_get(workspace),
+            #[cfg(feature = "security")]
             "config.save" => {
                 let data = data.ok_or("missing data")?;
                 self.config_save(workspace, &data)
             }
+            #[cfg(feature = "security")]
             "audit" => {
                 let limit = data
                     .as_ref()
@@ -226,15 +279,19 @@ impl ModuleHandler for SecurityHandler {
                     .unwrap_or(0) as usize;
                 self.audit(workspace, limit, offset)
             }
+            #[cfg(feature = "security")]
             "stats" => self.stats(workspace),
             // 审批记忆规则表管理（文件直读，与 config.get/audit 同形态；
             // 运行中的 gateway 经 HotReloader mtime 在下一次审批查询时自动
             // 感知 clear）。
+            #[cfg(feature = "security")]
             "approvals.list" => self.approvals_list(workspace),
+            #[cfg(feature = "security")]
             "approvals.clear" => self.approvals_clear(workspace),
             // 条目级管理（SecurityView 表单 + 行级删除）：写入/删除走
             // nemesis-security 同源闸（安装类拒 + 危级静态闸 + 读侧死形态
             // 拒）——人工写入与「总是允许」自动写入同一准入，无旁路。
+            #[cfg(feature = "security")]
             "approvals.add" => {
                 let data = data.ok_or("missing data")?;
                 let op = data
@@ -259,6 +316,7 @@ impl ModuleHandler for SecurityHandler {
                     serde_json::json!({ "added": true, "pattern": stored }),
                 ))
             }
+            #[cfg(feature = "security")]
             "approvals.remove" => {
                 let data = data.ok_or("missing data")?;
                 let op = data
@@ -288,19 +346,24 @@ impl ModuleHandler for SecurityHandler {
             // 消费同一模块）；路径真相源 nemesis-path（与 CLI
             // rules_file_path 同一拼接点）。写命令语义镜像 CLI（add 冲突拒、
             // update/remove/set_enabled 不存在报错、reset 回内置默认集）。
+            #[cfg(feature = "security")]
             "eval_rules.list" => self.eval_rules_list(workspace),
+            #[cfg(feature = "security")]
             "eval_rules.add" => {
                 let rule = eval_rules_payload(data)?;
                 self.eval_rules_add(workspace, rule)
             }
+            #[cfg(feature = "security")]
             "eval_rules.update" => {
                 let rule = eval_rules_payload(data)?;
                 self.eval_rules_update(workspace, rule)
             }
+            #[cfg(feature = "security")]
             "eval_rules.remove" => {
                 let id = require_str_field(data.as_ref(), "id")?;
                 self.eval_rules_remove(workspace, id)
             }
+            #[cfg(feature = "security")]
             "eval_rules.set_enabled" => {
                 let id = require_str_field(data.as_ref(), "id")?;
                 let enabled = data
@@ -310,17 +373,21 @@ impl ModuleHandler for SecurityHandler {
                     .ok_or("missing enabled")?;
                 self.eval_rules_set_enabled(workspace, id, enabled)
             }
+            #[cfg(feature = "security")]
             "eval_rules.reset" => self.eval_rules_reset(workspace),
             // #16 提示词安全常态化观测面（W2 批三）：自动/手动 prompt 评估
             // 报告清单（<workspace>/logs/eval/*_prompt/assessment.json 投影
             // ——`eval prompt` 的 slug 恒为 "prompt"，onboard/persona 自动
             // 触发与 CLI 手动跑同目录形态）。
+            #[cfg(feature = "compliance")]
             "prompt_eval.list" => self.prompt_eval_list(workspace),
             // 免打扰开关状态（运行期投影透传；config.get 的 approvals
             // 段是持久真相源，enabled 可能已被 config.save 热翻）。
+            #[cfg(feature = "security")]
             "approvals.status" => Ok(Some(Self::approvals_status())),
             // 会话级全部放行（长任务）：set 双写
             // （内存即时生效 + sidecar 重启恢复）；status 供前端刷新。
+            #[cfg(feature = "security")]
             "session_allow" => {
                 let data = data.ok_or("missing data")?;
                 let session_id = data
@@ -333,6 +400,7 @@ impl ModuleHandler for SecurityHandler {
                     .ok_or("missing enabled")?;
                 self.session_allow(session_id, enabled)
             }
+            #[cfg(feature = "security")]
             "session_allow_status" => {
                 let data = data.unwrap_or(serde_json::Value::Null);
                 let session_id = data
@@ -343,16 +411,20 @@ impl ModuleHandler for SecurityHandler {
             }
             // 签名验证状态（只读；无 set 命令——开关只走 config 且只读于
             // 启动，不开运行时写入口，少一个可篡改面）。
+            #[cfg(feature = "security")]
             "signature_verify_status" => Ok(Some(self.signature_verify_status(ctx))),
             // ── 十层页面化（2026-11-10）────────────────────────────
             // 总览页聚合快照（全部只读；层开关/审计计数/链/estop/Plan/
             // Full Access/免打扰/签名/⑦ scanner/总闸/executor 十一段）。
+            #[cfg(feature = "security")]
             "overview" => self.overview(ctx, workspace).await,
             // 第②层页：内置命令黑名单只读快照（§2.7 核实：编译期静态表，
             // 扩展 API 生产零接线——`extra_wired:false` 供层页诚实注记）。
+            #[cfg(feature = "security")]
             "command_blocklist" => Ok(Some(Self::command_blocklist())),
             // 第④层页：内置凭据规则名只读快照（§2.7 核实：32 条 OnceLock
             // 纯硬编码，无 config 扩展面）。
+            #[cfg(feature = "security")]
             "credential_rules" => Ok(Some(Self::credential_rules())),
             // ── 危险闸页面（2026-11-20）：工具执行词表 ─────────────────
             // list = 内置词条元数据 + 逐条 enabled 投影 + 自定义追加表；
@@ -363,7 +435,9 @@ impl ModuleHandler for SecurityHandler {
             // 与全站 config 读写 handler（channels/forge/models）同口径；
             // 传 workspace 会写 `{home}/workspace/config.json`，保存永不
             // 生效（第二轮自查抓出的缺陷，2026-11-21 修复）。
+            #[cfg(feature = "security")]
             "exec_deny_list" => Ok(Some(self.exec_deny_list(require_home(ctx)?)?)),
+            #[cfg(feature = "security")]
             "exec_deny_set" => {
                 let data = data.ok_or("missing data")?;
                 let parse_list = |key: &str| -> Vec<String> {
@@ -382,36 +456,58 @@ impl ModuleHandler for SecurityHandler {
                     parse_list("extra"),
                 )?))
             }
+            #[cfg(feature = "security")]
             "level.get" => self.level_get(require_home(ctx)?),
+            #[cfg(feature = "security")]
             "level.set" => {
                 let data = data.ok_or("missing data")?;
                 Ok(Some(self.level_set(ctx, &data)?))
             }
+            #[cfg(feature = "compliance")]
             "response.config" => Ok(Some(self.response_config(ctx, data.as_ref())?)),
+            #[cfg(feature = "compliance")]
             "response.status" => self.response_status(ctx),
             // #12 环境基线核查（W3 批二）：手动触发一轮（spawn_blocking——
             // 进程 spawn/端口探测是阻塞操作）+ 最新报告读取。
+            #[cfg(feature = "compliance")]
             "baseline.run" => Ok(Some(self.baseline_run(ctx).await?)),
+            #[cfg(feature = "compliance")]
             "baseline.get" => Ok(Some(self.baseline_get(workspace)?)),
             // #54 行为统计基线（W5）：手动触发一轮（spawn_blocking——链家族
             // 文件全量读）+ 最新报告读取。
+            #[cfg(feature = "compliance")]
             "behavior.run" => Ok(Some(self.behavior_run(ctx).await?)),
+            #[cfg(feature = "compliance")]
             "behavior.get" => Ok(Some(self.behavior_get(workspace)?)),
+            #[cfg(feature = "compliance")]
             "user_behavior.run" => Ok(Some(self.user_behavior_run(ctx).await?)),
+            #[cfg(feature = "compliance")]
             "user_behavior.get" => Ok(Some(self.user_behavior_get(workspace)?)),
+            #[cfg(feature = "compliance")]
             "endpoint.probe" => Ok(Some(self.endpoint_probe(ctx).await?)),
+            #[cfg(feature = "compliance")]
             "endpoint.status" => Ok(Some(nemesis_security::endpoint_health::snapshot())),
             // #27 数据跨境证据包（W6）：策略取 config.json（home 根），
             // 台账取审计链（workspace 根）——两根都要。
+            #[cfg(feature = "compliance")]
             "residency.evidence" => {
                 let home = require_home(ctx)?;
-                self.residency_evidence(workspace, &home)
+                self.residency_evidence(workspace, home)
+            }
+            // 供应商合规档案 + 义务边界声明证据包（国标批 4）：vendor 档案
+            // 全表（model_list 扫 vendor_* 键，未填条目照常列出=覆盖度如实
+            // 报告）+ obligations 义务边界声明段。单根 home（config.json）。
+            #[cfg(feature = "compliance")]
+            "evidence" => {
+                let home = require_home(ctx)?;
+                self.compliance_evidence(home)
             }
             _ => Err(format!("unknown command: security.{}", cmd)),
         }
     }
 }
 
+#[cfg(feature = "security")]
 fn security_config_path(workspace: &str) -> PathBuf {
     // 委托 nemesis-path 唯一拼接点。
     nemesis_path::resolve_security_config_path_in_workspace(Path::new(workspace))
@@ -421,6 +517,7 @@ fn security_config_path(workspace: &str) -> PathBuf {
 /// HTTP 应答即可达（不判状态码语义）。1.5s 硬超时；证书校验错误单列 warn
 /// （自签/过期/主机名不符——错误链文本含 "certificate"）；连接失败/超时 =
 /// info 不可达（模型端点可能只在用时启动，只报事实不判 warn）。
+#[cfg(feature = "compliance")]
 async fn probe_reachability(api_base: &str) -> (&'static str, String) {
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(1500))
@@ -459,6 +556,7 @@ async fn probe_reachability(api_base: &str) -> (&'static str, String) {
 /// （Mutex 非重入，嵌套即死锁）。（同类横扫七期补网。）
 /// 可见（2026-11-23 ABCD 批 A）：vault handler `credential_set` 复用
 /// 同一事务入口（单一真相源，不另开写路径）。
+#[cfg(feature = "security")]
 pub(crate) fn update_security_config<T>(
     workspace: &str,
     f: impl FnOnce(&mut nemesis_config::SecurityConfig) -> Result<T, String>,
@@ -474,16 +572,19 @@ pub(crate) fn update_security_config<T>(
 }
 
 /// 审批记忆规则表管理（list/clear）。路径唯一依据 nemesis-path。
+#[cfg(feature = "security")]
 fn approval_rules_path(workspace: &str) -> PathBuf {
     nemesis_path::resolve_approval_rules_path_in_workspace(Path::new(workspace))
 }
 
 /// eval 评估规则表路径（CLI rules_file_path 经 nemesis-path 委托同一拼接点
 /// ——两端字节一致是硬契约）。
+#[cfg(feature = "security")]
 fn eval_rules_path(workspace: &str) -> PathBuf {
     nemesis_path::resolve_eval_rules_path_in_workspace(Path::new(workspace))
 }
 
+#[cfg(feature = "security")]
 fn security_log_dir(workspace: &str) -> PathBuf {
     PathBuf::from(workspace).join("logs/security_logs")
 }
@@ -495,6 +596,7 @@ fn security_log_dir(workspace: &str) -> PathBuf {
 /// where `result` is normalized to "allow" or "deny", `decision` keeps the original
 /// string ("allowed"/"denied"/"approved"/...), and `raw` carries the full JSONL line
 /// for the detail panel.
+#[cfg(feature = "security")]
 pub(crate) fn flatten_audit_entry(val: &serde_json::Value) -> serde_json::Value {
     let req = val.get("request");
     let raw_decision = val.get("decision").and_then(|v| v.as_str()).unwrap_or("");
@@ -535,6 +637,7 @@ pub(crate) fn flatten_audit_entry(val: &serde_json::Value) -> serde_json::Value 
 /// escalate 判定数恒等，故误拦率 = approved ÷ escalated。审计未接线或
 /// guardian 未开启时全零 + `available=false`，前端诚实显示无数据——统计
 /// 是尽力而为观测面不是账本，粘行 parse 失败跳过与条目解析同口径。
+#[cfg(feature = "security")]
 #[derive(Default)]
 struct GuardianAuditStats {
     /// LLM judge 总判定数（allow + escalate）
@@ -549,6 +652,7 @@ struct GuardianAuditStats {
     denied_after_review: usize,
 }
 
+#[cfg(feature = "security")]
 impl GuardianAuditStats {
     /// 单行观测：非 guardian 源或链形态行（顶层 source/decision，无嵌套
     /// request）一律不计数。
@@ -595,6 +699,7 @@ impl GuardianAuditStats {
 }
 
 /// Extract risk_level from a raw JSONL audit entry (nested in request.danger_level).
+#[cfg(feature = "security")]
 pub(crate) fn extract_risk_level(val: &serde_json::Value) -> &str {
     val.get("request")
         .and_then(|r| r.get("danger_level"))
@@ -606,6 +711,7 @@ pub(crate) fn extract_risk_level(val: &serde_json::Value) -> &str {
 impl SecurityHandler {
     /// 签名验证状态（只读透传；未注入 = 开发/降级形态，返回
     /// `injected: false` 让前端展示「无数据」而非误判成 off）。
+    #[cfg(feature = "security")]
     fn signature_verify_status(&self, ctx: &RequestContext) -> serde_json::Value {
         match ctx.state.signature_verify.as_ref() {
             Some(s) => serde_json::json!({
@@ -626,6 +732,7 @@ impl SecurityHandler {
     /// 正是 raw 形态，展示面必须同源（同一函数、同一 IO 形态），否则
     /// 页面档位与真实生效档位会分叉。`resolve_security_level_checked`
     /// 带非法值注记（装配面 WARN 的展示投影）。
+    #[cfg(feature = "security")]
     fn level_get(&self, home: &str) -> Result<Option<serde_json::Value>, String> {
         let raw = crate::handlers::config::read_raw_config(home)?;
         let (level, invalid_note) = nemesis_config::resolve_security_level_checked(Some(&raw));
@@ -649,11 +756,17 @@ impl SecurityHandler {
     /// 合规项）；③ 审计链 `data_residency` 违规事件台账（解密读侧单一
     /// 真相源 `read_all_audit_events`——加密链照常读；事件 reason 是
     /// hash-only 摘要，不含消息原文）。
+    #[cfg(feature = "compliance")]
     fn residency_evidence(
         &self,
         workspace: &str,
         home: &str,
     ) -> Result<Option<serde_json::Value>, String> {
+        // compliance-only 组合：workspace 只被下方 security 闸内的违规
+        // 台账读消费，该组合台账段诚实置空（批 0 四组合矩阵实捕 unused
+        // variable）。
+        #[cfg(not(feature = "security"))]
+        let _ = workspace;
         let raw = crate::handlers::config::read_raw_config(home)?;
         let policy = nemesis_config::resolve_data_residency(Some(&raw));
         // ② 申报全表：BTreeMap 键序确定（重复审计请求输出字节稳定，同
@@ -686,8 +799,15 @@ impl SecurityHandler {
             .collect();
         // ③ 违规台账：审计链（workspace 顶层 security_chain/，nemesis-path
         // 单一拼接点）过滤 operation=="data_residency"。
-        let chain_path = nemesis_path::resolve_audit_chain_path_in_workspace(Path::new(workspace));
-        let violations: Vec<serde_json::Value> =
+        // security 闸拆分（批 0 编译裁剪）：读侧单一真相源
+        // read_all_audit_events 与 AuditEvent 类型在 logs.rs /
+        // nemesis-security 侧挂 security；compliance-only 组合下台账段
+        // 诚实置空——JSON 形状不变（violations 键恒在，空数组），策略与
+        // 申报两段照常。
+        #[cfg(feature = "security")]
+        let violations: Vec<serde_json::Value> = {
+            let chain_path =
+                nemesis_path::resolve_audit_chain_path_in_workspace(Path::new(workspace));
             crate::handlers::logs::read_all_audit_events(&chain_path)
                 .into_iter()
                 .filter(|ev| ev.operation == "data_residency")
@@ -700,7 +820,10 @@ impl SecurityHandler {
                         "hash": ev.hash,
                     })
                 })
-                .collect();
+                .collect()
+        };
+        #[cfg(not(feature = "security"))]
+        let violations: Vec<serde_json::Value> = Vec::new();
         Ok(Some(serde_json::json!({
             "policy": {
                 "enabled": policy.enabled,
@@ -713,10 +836,97 @@ impl SecurityHandler {
         })))
     }
 
+    /// 供应商合规档案 + 义务边界声明证据包（国标批 4，2026-12-06）。
+    ///
+    /// 两段投影（residency_evidence 同款只读形态）：
+    /// ① `vendor_registry`：model_list 逐条目扫 vendor_filing /
+    ///    vendor_agreement / vendor_data_source 三键（WSAPI models.add /
+    ///    models.update_field / CLI `model add --vendor-*` 同一存储通道——
+    ///    raw extra flatten，typed round-trip 不丢）。未填键 = null（覆盖度
+    ///    如实报告，evidence 包不美化）；条目数随 model_list 全量（未备案
+    ///    条目照常列出——覆盖缺口本身是证据面的一部分）。
+    /// ② `obligations`：义务边界声明段（拍板③口径的载体）——逐机制声明
+    ///    在场性与归属（mechanism_present=机制内置默认生效；不支持的点=
+    ///    部署方义务边界），不判定「合规与否」（判定权在评估方，证据包只
+    ///    提供事实）。
+    ///
+    /// 裁剪态：整方法不编译（命令清单同闸）——机制缺席时义务边界声明
+    /// 也缺席，诚实一致。
+    #[cfg(feature = "compliance")]
+    fn compliance_evidence(&self, home: &str) -> Result<Option<serde_json::Value>, String> {
+        let raw = crate::handlers::config::read_raw_config(home)?;
+        let mut vendors = Vec::new();
+        if let Some(list) = raw.get("model_list").and_then(|v| v.as_array()) {
+            for entry in list {
+                let Some(model) = entry.get("model").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                // pick：键缺席/非字符串/空白 = None（投影 null = 未备案）。
+                let pick = |key: &str| -> Option<String> {
+                    entry
+                        .get(key)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                };
+                vendors.push(serde_json::json!({
+                    "model": model,
+                    "vendor_filing": pick("vendor_filing"),
+                    "vendor_agreement": pick("vendor_agreement"),
+                    "vendor_data_source": pick("vendor_data_source"),
+                }));
+            }
+        }
+        Ok(Some(serde_json::json!({
+            "vendor_registry": vendors,
+            "obligations": [
+                {
+                    "item": "generated_content_labeling",
+                    "clause": "5.2e",
+                    "status": "mechanism_present",
+                    "detail": "图像生成产物显式标识内置（aigc_ 文件名前缀 + PNG tEXt 元数据标记 + 结果注记）；compliance 裁剪构建下机制缺席，标识义务由部署方承担。",
+                },
+                {
+                    "item": "provider_registry",
+                    "clause": "4.1/4.2",
+                    "status": "recording_channel",
+                    "detail": "供应商备案号/协议声明/数据来源声明的记录通道内置（本证据包 vendor_registry 段即其只读投影）；记录内容由部署方维护，平台不代填不代证。",
+                },
+                {
+                    "item": "source_attribution",
+                    "clause": "A.3a",
+                    "status": "mechanism_present",
+                    "detail": "web_fetch 成功获取的外部内容前置归因头（url/domain/fetched_at RFC3339），随对话历史工具结果全文持久化——归因元数据载体即历史存储，无独立归因库。",
+                },
+                {
+                    "item": "complaint_channel",
+                    "clause": "6.4",
+                    "status": "mechanism_present",
+                    "detail": "投诉举报通道内置（feedback.* WSAPI + 台账 + 处置时限配置）；受理与处置流程由部署方运营。",
+                },
+                {
+                    "item": "service_transparency",
+                    "clause": "6.2",
+                    "status": "config_gate",
+                    "detail": "服务透明度公开页机制内置（GET /api/transparency 公开端点，config 闸 fail-closed）；披露内容的真实性由部署方负责维护。",
+                },
+                {
+                    "item": "applicability_statement",
+                    "clause": "6.1",
+                    "status": "template_present",
+                    "detail": "适用范围声明模板随工作区预置（APPLICABILITY_STATEMENT.md，工作区根）；适用性判定与定稿由部署方完成。",
+                },
+            ],
+            "note": "本证据包为只读投影。口径：机制内置且默认生效的点如实标注 mechanism_present；不内置或依赖部署方运营的点逐条声明义务边界（recording_channel/config_gate/template_present）。平台不代证供应商义务的履行，vendor_registry 只反映部署方的备案记录覆盖度。",
+        })))
+    }
+
     /// 档位切换：raw patch 单键（`update_raw_config`——不走 typed 整档落
     /// 盘，未建模键零丢失风险；写串行锁在事务内取）→ 缺省 `apply=true`
     /// 落盘后 stop/start 重启主 Agent（persona 换人格同款装配点——loop
     /// 构造期重读 config，新档位即刻生效）。
+    #[cfg(feature = "security")]
     fn level_set(
         &self,
         ctx: &RequestContext,
@@ -802,6 +1012,7 @@ impl SecurityHandler {
     /// 段缺席/形态坏 = read_from None → 全缺省投影，`configured:false`
     /// 注记「从未配置」。threshold/window 的 0=缺省归一也走执行器同款
     /// effective_* 归一（0 视为缺省 3/300，「0 = 不限」在处置语境危险不提供）。
+    #[cfg(feature = "compliance")]
     fn response_projection(&self, home: &str) -> Result<serde_json::Value, String> {
         let raw = crate::handlers::config::read_raw_config(home)?;
         let configured = raw
@@ -830,6 +1041,7 @@ impl SecurityHandler {
     /// 白名单 = 布尔五键 + 数值两键；未知键 loud 拒绝（防手滑把动作开关
     /// 写错名静默无效）。空 data/空对象 = 纯读投影。补丁只动
     /// `security.response` 子段，`security` 其余键零触碰。
+    #[cfg(feature = "compliance")]
     fn response_config(
         &self,
         ctx: &RequestContext,
@@ -932,6 +1144,7 @@ impl SecurityHandler {
     /// 空数组——单机部署诚实空）+ 技能禁用清单 + 恢复语义注记（暂停 =
     /// `nodes.resume`；插件 = 插件页/CLI enable；技能 = 从
     /// `agents.skills_disabled` 移除条目）。
+    #[cfg(feature = "compliance")]
     fn response_status(&self, ctx: &RequestContext) -> Result<Option<serde_json::Value>, String> {
         let home = crate::handlers::require_home(ctx)?;
         let config = self.response_projection(home)?;
@@ -973,6 +1186,7 @@ impl SecurityHandler {
     /// `security.baseline.enabled` 闸（显式意志）；沙盒探针随 sandbox
     /// feature 注入（nemesis-sandbox::baseline_probe 字符串解耦——web 侧
     /// 一行映射，nemesis-security 不依赖 nemesis-sandbox）。
+    #[cfg(feature = "compliance")]
     async fn baseline_run(&self, ctx: &RequestContext) -> Result<serde_json::Value, String> {
         let home = crate::handlers::require_home(ctx)?;
         let workspace = crate::handlers::require_workspace(ctx)?;
@@ -1009,6 +1223,7 @@ impl SecurityHandler {
 
     /// #12 最新基线报告读取：文件名倒序首个 = 时间最新；无报告 =
     /// `{present:false}`（从未跑过或目录被清）——不猜默认值冒充读到。
+    #[cfg(feature = "compliance")]
     fn baseline_get(&self, workspace: &str) -> Result<serde_json::Value, String> {
         match nemesis_security::baseline::latest_report(std::path::Path::new(workspace)) {
             Some((path, report)) => Ok(serde_json::json!({
@@ -1023,6 +1238,7 @@ impl SecurityHandler {
     /// #54 手动触发一轮行为统计基线分析（W5）。manual 不受
     /// `security.behavior_baseline.enabled` 闸（显式意志）；spawn_blocking
     /// ——审计链家族文件全量读是阻塞操作；阈值配置现读（热生效同 #12）。
+    #[cfg(feature = "compliance")]
     async fn behavior_run(&self, ctx: &RequestContext) -> Result<serde_json::Value, String> {
         let home = crate::handlers::require_home(ctx)?;
         let workspace = crate::handlers::require_workspace(ctx)?;
@@ -1049,6 +1265,7 @@ impl SecurityHandler {
 
     /// #54 最新行为基线报告读取：文件名倒序首个；无报告 = `{present:false}`
     ///（从不猜默认值冒充读到）。
+    #[cfg(feature = "compliance")]
     fn behavior_get(&self, workspace: &str) -> Result<serde_json::Value, String> {
         match nemesis_security::behavior::latest_report(std::path::Path::new(workspace)) {
             Some((path, report)) => Ok(serde_json::json!({
@@ -1064,6 +1281,7 @@ impl SecurityHandler {
     /// enabled 闸（显式意志）；spawn_blocking + 配置现读与 behavior_run
     /// 同源。用户宇宙 = 链中非空 user 集合（匿名事件不进用户维度，
     /// 全局维度已覆盖——决策注记见交付报告）。
+    #[cfg(feature = "compliance")]
     async fn user_behavior_run(&self, ctx: &RequestContext) -> Result<serde_json::Value, String> {
         let home = crate::handlers::require_home(ctx)?;
         let workspace = crate::handlers::require_workspace(ctx)?;
@@ -1087,6 +1305,7 @@ impl SecurityHandler {
     }
 
     /// #55 最新用户维度基线报告读取：与 behavior_get 同契约。
+    #[cfg(feature = "compliance")]
     fn user_behavior_get(&self, workspace: &str) -> Result<serde_json::Value, String> {
         match nemesis_security::behavior::latest_user_report(std::path::Path::new(workspace)) {
             Some((path, report)) => Ok(serde_json::json!({
@@ -1105,6 +1324,7 @@ impl SecurityHandler {
     /// 时启动，不判 warn 只报事实）。**无状态命令**：不落盘、不触发告警
     /// ——动态劣化走 LLM 调用出口埋点（endpoint_health::record），本命令
     /// 是按需人查面。
+    #[cfg(feature = "compliance")]
     async fn endpoint_probe(&self, ctx: &RequestContext) -> Result<serde_json::Value, String> {
         let home = crate::handlers::require_home(ctx)?;
         let raw = crate::handlers::config::read_raw_config(home)?;
@@ -1163,6 +1383,7 @@ impl SecurityHandler {
         }))
     }
 
+    #[cfg(feature = "security")]
     fn config_get(&self, workspace: &str) -> Result<Option<serde_json::Value>, String> {
         let path = security_config_path(workspace);
         let config = nemesis_config::load_security_config(&path)
@@ -1172,6 +1393,7 @@ impl SecurityHandler {
         Ok(Some(json))
     }
 
+    #[cfg(feature = "security")]
     fn config_save(
         &self,
         workspace: &str,
@@ -1199,6 +1421,7 @@ impl SecurityHandler {
 
     /// 免打扰状态（未注入 = 开发/降级形态，返回 `injected: false` 让
     /// 前端展示「未装配」而非误判成关）。
+    #[cfg(feature = "security")]
     fn approvals_status() -> serde_json::Value {
         match approval_auto() {
             Some(state) => serde_json::json!({
@@ -1214,6 +1437,7 @@ impl SecurityHandler {
     /// 返回 set 后快照 `(enabled, since, count)` 供前端即时渲染；`persisted`
     /// 标注持久半边是否真的落盘（持久化失败不再谎报普通成功
     /// 响应带 `persisted:false` + `warning`，内存态按用户当次意志保留）。
+    #[cfg(feature = "security")]
     fn session_allow(
         &self,
         session_id: &str,
@@ -1262,6 +1486,7 @@ impl SecurityHandler {
     }
 
     /// 会话级全部放行状态（前端刷新用；未注入 = `injected: false`）。
+    #[cfg(feature = "security")]
     fn session_allow_status(session_id: &str) -> serde_json::Value {
         match session_allow_all_state() {
             Some(state) => {
@@ -1289,6 +1514,7 @@ impl SecurityHandler {
         }
     }
 
+    #[cfg(feature = "security")]
     fn audit(
         &self,
         workspace: &str,
@@ -1343,6 +1569,7 @@ impl SecurityHandler {
         })))
     }
 
+    #[cfg(feature = "security")]
     fn stats(&self, workspace: &str) -> Result<Option<serde_json::Value>, String> {
         let log_dir = security_log_dir(workspace);
         if !log_dir.exists() {
@@ -1382,6 +1609,7 @@ impl SecurityHandler {
 
     /// 列出「总是允许」规则表（纯 JSON 读——nemesis-web 不依赖
     /// nemesis-security，规则条目原样透传给前端展示）。
+    #[cfg(feature = "security")]
     fn approvals_list(&self, workspace: &str) -> Result<Option<serde_json::Value>, String> {
         let path = approval_rules_path(workspace);
         let rules: Vec<serde_json::Value> = if path.exists() {
@@ -1411,6 +1639,7 @@ impl SecurityHandler {
 
     /// 清空「总是允许」规则表（写回空表；文件保留 = 运行中 gateway 的
     /// HotReloader 照常经 mtime 感知）。
+    #[cfg(feature = "security")]
     fn approvals_clear(&self, workspace: &str) -> Result<Option<serde_json::Value>, String> {
         // 写串行锁：approval_rules.json 与 WebApprovalManager::save_always_rule
         // 是同一文件的两个写者——「总是允许」RMW 已持 config_write_lock（叠加
@@ -1446,6 +1675,7 @@ impl SecurityHandler {
     // update_security_config 同纪律：方法内不得再取锁）。运行中的 eval
     // 每次评估现读盘，写入即对下一次评估生效（无热载问题）。
 
+    #[cfg(feature = "security")]
     fn eval_rules_list(&self, workspace: &str) -> Result<Option<serde_json::Value>, String> {
         // 与 CLI list 同源：load_rules 缺文件时种子默认集（首访即见内置规则）。
         let file = nemesis_config::eval_rules::load_rules(&eval_rules_path(workspace))
@@ -1459,6 +1689,7 @@ impl SecurityHandler {
     /// assessment.json 投影结论 + 命中明细；目录名前缀
     /// （YYYYMMDD_HHMMSS）即时间（新→旧倒序）。报告缺失/损坏 →
     /// assessment=null 诚实占位（评估可能还在跑或已损坏）。
+    #[cfg(feature = "compliance")]
     fn prompt_eval_list(&self, workspace: &str) -> Result<Option<serde_json::Value>, String> {
         let eval_root = PathBuf::from(workspace).join("logs").join("eval");
         let mut entries: Vec<(String, serde_json::Value)> = Vec::new();
@@ -1502,6 +1733,7 @@ impl SecurityHandler {
         ))
     }
 
+    #[cfg(feature = "security")]
     fn eval_rules_add(
         &self,
         workspace: &str,
@@ -1526,6 +1758,7 @@ impl SecurityHandler {
         Ok(Some(serde_json::json!({ "added": true, "id": rule.id })))
     }
 
+    #[cfg(feature = "security")]
     fn eval_rules_update(
         &self,
         workspace: &str,
@@ -1548,6 +1781,7 @@ impl SecurityHandler {
         Ok(Some(serde_json::json!({ "updated": true, "id": rule.id })))
     }
 
+    #[cfg(feature = "security")]
     fn eval_rules_remove(
         &self,
         workspace: &str,
@@ -1567,6 +1801,7 @@ impl SecurityHandler {
         Ok(Some(serde_json::json!({ "removed": true, "id": id })))
     }
 
+    #[cfg(feature = "security")]
     fn eval_rules_set_enabled(
         &self,
         workspace: &str,
@@ -1588,6 +1823,7 @@ impl SecurityHandler {
         Ok(Some(serde_json::json!({ "id": id, "enabled": enabled })))
     }
 
+    #[cfg(feature = "security")]
     fn eval_rules_reset(&self, workspace: &str) -> Result<Option<serde_json::Value>, String> {
         let path = eval_rules_path(workspace);
         let _serial = nemesis_config::config_write_lock();
@@ -1624,12 +1860,16 @@ impl SecurityHandler {
     /// #56 审计链 operation=security_response）+ endpoint 健康段（批二
     /// #13：动态失败率快照，`endpoint.available` 恒真；明细命令
     /// `endpoint.status` / 静态探测 `endpoint.probe`）。
+    #[cfg(feature = "security")]
     async fn overview(
         &self,
         ctx: &RequestContext,
         workspace: &str,
     ) -> Result<Option<serde_json::Value>, String> {
-        Ok(Some(serde_json::json!({
+        // 可变性只被下方 compliance 闸内的 endpoint 段插回消费——
+        // security-only 组合下无写点（批 0 四组合矩阵实捕 unused_mut）。
+        #[cfg_attr(not(feature = "compliance"), allow(unused_mut))]
+        let mut out = serde_json::json!({
             "layers": Self::layers_projection(workspace)?,
             "intercepts": Self::audit_policy_aggregate(workspace)?,
             "chain": Self::chain_snapshot(workspace),
@@ -1651,16 +1891,29 @@ impl SecurityHandler {
             "quarantine": Self::quarantine_snapshot(ctx, workspace).await,
             "eval": Self::eval_overview(workspace),
             "response_actions": Self::response_actions_projection(workspace),
-            "endpoint": {
-                "available": true,
-                "health": nemesis_security::endpoint_health::snapshot(),
-            },
-        })))
+        });
+        // endpoint 段按射程插回（批 0 编译裁剪）：endpoint_health 属
+        // compliance 射程（nemesis-security 侧挂 compliance cfg）——
+        // security-only 组合下该键缺席，前端按键缺失诚实降级。
+        #[cfg(feature = "compliance")]
+        {
+            out.as_object_mut()
+                .expect("overview payload is a json object")
+                .insert(
+                    "endpoint".to_string(),
+                    serde_json::json!({
+                        "available": true,
+                        "health": nemesis_security::endpoint_health::snapshot(),
+                    }),
+                );
+        }
+        Ok(Some(out))
     }
 
     // ── #60 态势段数据面（全部只读投影；明细照旧走既有命令）──────────
 
     /// alert jsonl 日轮转文件清单（目录名 YYYY-MM-DD.jsonl 倒序 = 新→旧）。
+    #[cfg(feature = "security")]
     fn alert_jsonl_paths(workspace: &str) -> Vec<std::path::PathBuf> {
         let dir = PathBuf::from(workspace)
             .join("logs")
@@ -1685,6 +1938,7 @@ impl SecurityHandler {
 
     /// 事件时间线（最近 `max` 条，新→旧；解析失败行跳过——观测面不是
     /// 账本，与 audit() 同口径）。
+    #[cfg(feature = "security")]
     fn alert_events_timeline(workspace: &str, max: usize) -> Vec<serde_json::Value> {
         let mut out = Vec::new();
         'files: for path in Self::alert_jsonl_paths(workspace) {
@@ -1722,6 +1976,7 @@ impl SecurityHandler {
 
     /// 告警汇总（#53 自产数据源）：全量计数（按 kind/level）+ 近 7 天
     /// 按日计数（日界来自文件名——append_jsonl 按日轮转的命名即日戳）。
+    #[cfg(feature = "security")]
     fn alerts_summary(workspace: &str) -> serde_json::Value {
         let mut total = 0u64;
         let mut by_kind: std::collections::BTreeMap<String, u64> = Default::default();
@@ -1770,6 +2025,7 @@ impl SecurityHandler {
     /// audit_chain.jsonl——与 audit_policy_aggregate 同一过滤语义）。
     /// 日界来自行内 timestamp 前 10 字符（RFC3339 日期段）。denied =
     /// decision 非 allow* 且非 approved（flatten_audit_entry 同款归一）。
+    #[cfg(feature = "security")]
     fn audit_trends(workspace: &str) -> serde_json::Value {
         let log_dir = security_log_dir(workspace);
         let mut by_day: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
@@ -1824,6 +2080,7 @@ impl SecurityHandler {
     /// `quarantine_count`——双臂镜像逻辑住 memory.rs，security 侧不手搓
     /// 第二份）。manager 缺席/读失败 = available:false 诚实降级。
     #[cfg(feature = "memory")]
+    #[cfg(feature = "security")]
     async fn quarantine_snapshot(ctx: &RequestContext, workspace: &str) -> serde_json::Value {
         match crate::handlers::memory::quarantine_count(workspace, ctx).await {
             Some(count) => serde_json::json!({ "available": true, "count": count }),
@@ -1835,6 +2092,7 @@ impl SecurityHandler {
     /// 不存在 = available:false，与 manager 缺席降级臂同形状（前端隔离卡
     /// 恒显示不可用，不炸接口）。
     #[cfg(not(feature = "memory"))]
+    #[cfg(feature = "security")]
     async fn quarantine_snapshot(_ctx: &RequestContext, _workspace: &str) -> serde_json::Value {
         serde_json::json!({ "available": false, "count": serde_json::Value::Null })
     }
@@ -1842,6 +2100,7 @@ impl SecurityHandler {
     /// eval 报告聚合（`logs/eval/*_prompt|*_skill` 两族目录）：总数 +
     /// 按结论计数 + 最新一条（assessment 缺失/损坏 = conclusion null 占位，
     /// 与 prompt_eval_list 同口径）。
+    #[cfg(feature = "security")]
     fn eval_overview(workspace: &str) -> serde_json::Value {
         let eval_root = PathBuf::from(workspace).join("logs").join("eval");
         let mut names: Vec<(String, Option<serde_json::Value>)> = Vec::new();
@@ -1885,6 +2144,7 @@ impl SecurityHandler {
 
     /// 处置联动历史（#56 自产数据源 = 审计链 operation=security_response
     /// 行，最近 10 条新→旧；链未启用/文件缺席 = 空数组诚实降级）。
+    #[cfg(feature = "security")]
     fn response_actions_projection(workspace: &str) -> Vec<serde_json::Value> {
         let path =
             nemesis_path::resolve_audit_chain_path_in_workspace(std::path::Path::new(workspace));
@@ -1928,6 +2188,7 @@ impl SecurityHandler {
     /// 生效（装配期快照：插件装配点唯一 = gateway init_agent Step 9b，
     /// 运行期 dispatch 闸是内存旗标、生产零写者；`reload_config` 生产
     /// 零调用 = R537 观察④钉住区），另段投影（BUG-20261126-099）。
+    #[cfg(feature = "security")]
     fn layers_projection(workspace: &str) -> Result<serde_json::Value, String> {
         let path = security_config_path(workspace);
         let raw = match nemesis_utils::fsutil::read_config_string(&path) {
@@ -2009,6 +2270,7 @@ impl SecurityHandler {
     /// ——链段是 Merkle 记账不是审计事件；现有 `audit()`/`stats()` 不过滤，
     /// 本聚合是层页过滤语义的聚合面）。policy ← JSONL 行 `policy_rule`
     /// 字段（flatten_audit_entry 同源）；空 = "unknown" 桶。
+    #[cfg(feature = "security")]
     fn audit_policy_aggregate(workspace: &str) -> Result<serde_json::Value, String> {
         let log_dir = security_log_dir(workspace);
         let mut total = 0u64;
@@ -2079,6 +2341,7 @@ impl SecurityHandler {
 
     /// 审计链在场态（轻量：文件行数 = 链段数；真 Merkle 校验走
     /// `logs.chain_verify`，层页「校验」按钮消费——本快照只回答「链在不在」）。
+    #[cfg(feature = "security")]
     fn chain_snapshot(workspace: &str) -> serde_json::Value {
         // BUG-6：链已迁 workspace 顶层 security_chain/（nemesis-path
         // 单一真相源，与写方 security_setup、logs.chain_list 同源）。
@@ -2093,6 +2356,7 @@ impl SecurityHandler {
         }
     }
 
+    #[cfg(feature = "security")]
     fn estop_snapshot(ctx: &RequestContext) -> serde_json::Value {
         match ctx.state.estop.as_ref() {
             Some(e) => serde_json::json!({ "injected": true, "engaged": e.is_engaged() }),
@@ -2100,6 +2364,7 @@ impl SecurityHandler {
         }
     }
 
+    #[cfg(feature = "security")]
     fn plan_mode_snapshot(ctx: &RequestContext) -> serde_json::Value {
         let guard = ctx.state.agent_loop.read();
         match guard.as_ref() {
@@ -2111,6 +2376,7 @@ impl SecurityHandler {
     /// Full Access / 外部写删只读态（editor.rs 槽透传；未注入 = headless/
     /// 降级形态）。操作面在 SettingsView【编辑器】TAB 与 ChatPanel，总览
     /// 只读呈现（用户拍板 2）。
+    #[cfg(feature = "security")]
     fn editor_snapshot() -> serde_json::Value {
         match crate::handlers::editor::editor_access_state() {
             Some(state) => {
@@ -2129,6 +2395,7 @@ impl SecurityHandler {
     /// guardian_failure_policy 是构造期键（装配读定、保存需重启生效），
     /// 配置文件即真相源——与 [`Self::layers_projection`] 同款 raw 直读
     /// （缺席 = runtime 默认：mode=off / policy=ask）。
+    #[cfg(feature = "security")]
     fn guardian_snapshot(workspace: &str) -> serde_json::Value {
         let raw = match nemesis_utils::fsutil::read_config_string(security_config_path(workspace)) {
             Ok(s) => serde_json::from_str::<serde_json::Value>(&s).unwrap_or(serde_json::json!({})),
@@ -2150,6 +2417,7 @@ impl SecurityHandler {
     /// （`<workspace>/config/vault.enc`）。vault 无「装配」半边（子系统
     /// 恒在），初始化与否由存储文件存在性表达。不占闸门编号（2026-11-21
     /// 起 ⑬ = 危险闸，凭据托管是基础设施不是拦截闸）。
+    #[cfg(feature = "security")]
     fn vault_snapshot(workspace: &str) -> serde_json::Value {
         let path = nemesis_path::resolve_vault_path_in_workspace(Path::new(workspace));
         serde_json::json!({
@@ -2165,6 +2433,7 @@ impl SecurityHandler {
     /// `custom_replacement_active` 语义——替换不激活时内置条目开关仍参
     /// 与生效表）。home 缺席/主 config 读不了 = `available:false`（诚实
     /// 降级，同 global_switch_snapshot 形态）。
+    #[cfg(feature = "security")]
     fn exec_deny_snapshot(ctx: &RequestContext) -> serde_json::Value {
         let total = nemesis_tools::shell::DEFAULT_EXEC_DENY_ENTRIES.len();
         let Some(home) = ctx.state.home.as_deref() else {
@@ -2217,6 +2486,7 @@ impl SecurityHandler {
     /// ⑦ 病毒扫描层快照（`load_scanner_status` 单一真相源投影 + 计数；
     /// scanner feature 裁掉时该模块不存在——本函数不依赖 scanner 模块，
     /// 只读 config.scanner.json，裁剪形态照常投影 enabled:false）。
+    #[cfg(feature = "security")]
     fn scanner_snapshot(workspace: &str) -> serde_json::Value {
         let status = crate::api_handlers::load_scanner_status(workspace);
         let engines = status.get("engines").and_then(|v| v.as_array());
@@ -2240,6 +2510,7 @@ impl SecurityHandler {
     /// 钉住区，真热语义是否改造待用户裁决）——前端标「重启网关生效」
     /// （BUG-20261126-099）。home 缺席/主 config 读不了 =
     /// `available:false`（诚实降级，不猜默认值冒充读到了）。
+    #[cfg(feature = "security")]
     fn global_switch_snapshot(ctx: &RequestContext) -> serde_json::Value {
         let Some(home) = ctx.state.home.as_deref() else {
             return serde_json::json!({ "available": false });
@@ -2262,6 +2533,7 @@ impl SecurityHandler {
     /// 缺省 false（ExecutorSeparationConfig `#[serde(default)]`）；enabled
     /// 走 raw resolver（#2 安全分级：键缺席 → 档位缺省 strict 开——状态页
     /// 必须报**生效值**，否则 strict 用户看到 false 而隔离实际在跑）。
+    #[cfg(feature = "security")]
     fn executor_snapshot(ctx: &RequestContext) -> serde_json::Value {
         let Some(home) = ctx.state.home.as_deref() else {
             return serde_json::json!({ "available": false });
@@ -2293,6 +2565,7 @@ impl SecurityHandler {
     /// 内置表编译期静态（~60 条 OnceLock）；扩展 API（extra_patterns /
     /// add_entry）存在但生产零接线（生产构造 `CommandGuard::new(true)`）——
     /// `extra_wired:false` 让层页诚实注记「本期不开放编辑」，不谎报可编辑。
+    #[cfg(feature = "security")]
     fn command_blocklist() -> serde_json::Value {
         let entries: Vec<serde_json::Value> = nemesis_security::command::builtin_blocklist()
             .iter()
@@ -2316,6 +2589,7 @@ impl SecurityHandler {
     /// 第④层页数据：内置凭据规则名只读快照。§2.7 核实结论：32 条 OnceLock
     /// 纯硬编码，无任何 config 扩展面；类别分组由前端按规则名映射
     /// （Rust 侧无类别元数据）。
+    #[cfg(feature = "security")]
     fn credential_rules() -> serde_json::Value {
         let rules: Vec<serde_json::Value> =
             nemesis_security::credential::builtin_credential_rules()
@@ -2338,6 +2612,7 @@ impl SecurityHandler {
     ///
     /// `home` = 配置根（config.json 所在目录，home 根而非 workspace）——
     /// 与 exec 工具热读路径 `shared.home.join("config.json")` 同一文件。
+    #[cfg(feature = "security")]
     fn exec_deny_list(&self, home: &str) -> Result<serde_json::Value, String> {
         let cfg = super::config::load_config(home)?;
         let exec = &cfg.tools.exec;
@@ -2372,6 +2647,7 @@ impl SecurityHandler {
     ///
     /// `home` = 配置根（config.json 所在目录，home 根而非 workspace）——
     /// 与 exec 工具热读路径 `shared.home.join("config.json")` 同一文件。
+    #[cfg(feature = "security")]
     fn exec_deny_set(
         &self,
         home: &str,
@@ -2420,6 +2696,7 @@ impl SecurityHandler {
 
 /// eval_rules.add/update 的 `data.rule` 载荷提取（单点：字段缺失/形态错
 /// 统一口径）。
+#[cfg(feature = "security")]
 fn eval_rules_payload(
     data: Option<serde_json::Value>,
 ) -> Result<nemesis_config::eval_rules::Rule, String> {
@@ -2432,6 +2709,7 @@ fn eval_rules_payload(
 }
 
 /// 顶层字符串字段提取（id 等）。
+#[cfg(feature = "security")]
 fn require_str_field<'a>(
     data: Option<&'a serde_json::Value>,
     field: &str,
@@ -2443,78 +2721,106 @@ fn require_str_field<'a>(
 
 // (, quality-hardening goal 冲刺 web): audit paging +
 // decision normalization + flatten/extract fallback arms + config error arms.
+#[cfg(all(test, feature = "security"))]
 #[cfg(test)]
 mod s10b_tests;
 
 // (, devtool-upgrade): approvals.list / approvals.clear
 // 规则表管理命令。
+#[cfg(all(test, feature = "security"))]
 #[cfg(test)]
 mod f3_tests;
 
 // AGT 覆盖率批次：Default 转发、signature_verify_status 双槽
 // （未注入降级 / 注入六字段透传）、audit·stats 非 jsonl 项跳过臂、
 // approvals.clear 无文件 removed=0 + config 目录创建失败上抛。
+#[cfg(all(test, feature = "security"))]
 #[cfg(test)]
 mod agt_tests;
 
 // 免打扰（Part 2）：approvals.status 双臂 +
 // config.save 热翻投影。
+#[cfg(all(test, feature = "security"))]
 #[cfg(test)]
 mod approval_auto_tests;
 
 // 会话级全部放行（长任务）：session_allow 双写 /
 // status 双臂 / 会话键推导与 chat.sync 字节一致。
+#[cfg(all(test, feature = "security"))]
 #[cfg(test)]
 mod session_allow_tests;
 
 // 条目级规则管理（批次 3）：approvals.add/remove（nemesis-security
 // upsert/remove_manual_rule 同源闸）+ eval_rules CRUD（数据半边
 // nemesis-config::eval_rules 同源，语义镜像 CLI eval rules *）。
+#[cfg(all(test, feature = "security"))]
 #[cfg(test)]
 mod rule_mgmt_tests;
 
 // 十层页面化（2026-11-10）：security.overview 聚合投影（层开关 raw
 // 语义/审计聚合排除链文件/chain/estop/plan/editor/scanner/global/executor
 // 降级臂）+ command_blocklist / credential_rules 只读快照契约。
+#[cfg(all(test, feature = "security"))]
 #[cfg(test)]
 mod overview_tests;
 
 // 危险闸页面（2026-11-20）：exec_deny_list 契约投影 + exec_deny_set
 // 清洗/校验/abort 语义 + 与 agent 生效表合成函数的盘上形态同源验证。
+#[cfg(all(test, feature = "security"))]
 #[cfg(test)]
 mod exec_deny_tests;
 
 // Guardian 二审误拦统计（2026-11-20）：GuardianAuditStats 四类行计数 /
 // 链形态行不混入 / 误拦率分母边界 + audit() 集成（粘行跳过 + 空/缺
 // 目录诚实降级）。
+#[cfg(all(test, feature = "security"))]
 #[cfg(test)]
 mod guardian_stats_tests;
 
 // 安全档位面（2026-12-02 off 档批）：level.get 投影同源契约 +
 // level.set raw 单键补丁（typed save 不顶掉回归锁——显式 enabled 物化
 // 后 off 语义仍成立）+ apply 语义（agent 服务缺席诚实降级）。
+#[cfg(all(test, feature = "security"))]
 #[cfg(test)]
 mod level_tests;
 
 // #12 环境基线核查（W3 批二 2026-12-05）：baseline.run 手动触发真跑
 //（报告落盘 + 端口面 Pass/Warn 效果断言）+ baseline.get 读回 / 缺席
 // present:false + commands() 清单 drift 锁。
+#[cfg(all(test, feature = "compliance"))]
 #[cfg(test)]
 mod baseline_tests;
 
 // #13 模型端点核查（W3 批二 2026-12-05）：endpoint.probe 静态探测效果
 // 面（真 loopback listener + 空 base 跳过注记）+ endpoint.status 动态
 // 快照投影 + commands() 清单 drift 锁。
+#[cfg(all(test, feature = "compliance"))]
 #[cfg(test)]
 mod endpoint_tests;
 
 // #54 行为统计基线（W5 2026-12-05）：behavior.run 手动触发真跑（种子
 // 审计链 + 偏离检测效果断言）+ behavior.get 读回 / 缺席 present:false
 // + commands() 清单 drift 锁。
+#[cfg(all(test, feature = "compliance"))]
 #[cfg(test)]
 mod behavior_tests;
 
 // #27 数据跨境证据包（W6 2026-12-05）：residency.evidence 三段投影 +
 // 出厂空态 + 清单 drift 锁。
+#[cfg(all(test, feature = "security", feature = "compliance"))]
 #[cfg(test)]
 mod residency_tests;
+
+// 供应商合规档案 + 义务边界声明证据包（国标批 4 2026-12-06）：
+// security.evidence 投影 + 出厂空态 + 清单 drift 锁。只需 compliance
+//（读 config.json 单根，违规台账段不在射程）。
+#[cfg(all(test, feature = "compliance"))]
+#[cfg(test)]
+mod evidence_tests;
+
+// 合规增强包裁剪态降级（批 0 编译裁剪 2026-12-06）：security 在 /
+// compliance 缺组合下 commands() 只含基础段 + 增强命令臂落 unknown
+// 兜底。默认全量构建下不进编译（定向 --features "security" 跑）。
+#[cfg(all(test, feature = "security", not(feature = "compliance")))]
+#[cfg(test)]
+mod compliance_off_tests;

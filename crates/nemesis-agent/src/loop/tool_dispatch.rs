@@ -1558,6 +1558,10 @@ impl AgentLoop {
                 // = 人工审批，拒绝/无通道 fail-closed。gate 位置在 guardian
                 // 之后：guardian Blocked 已返回，本闸只处理「双放行但会话
                 // 已失控」的残余风险。
+                // compliance 双闸（批 0 编译裁剪）：#41 漂移升格闸 =
+                // 合规增强包射程（policy_engine::drift_escalation_gate 挂
+                // all(security, compliance)——security-only 组合下诚实缺席）。
+                #[cfg(all(feature = "security", feature = "compliance"))]
                 if let Some(block) = nemesis_security::policy_engine::drift_escalation_gate(
                     security,
                     &context.session_key,
@@ -2618,7 +2622,8 @@ impl AgentLoop {
         // medium 及以上命中追加诚实尾注提醒模型（闸=medium 的理由见
         // chat_guard_scan::injection_note_with 注释；开关 security.result_scan，
         // 缺省 note，世代快照读）。注记落在包裹闭合标签之后（若有包裹）。
-        #[cfg(feature = "security")]
+        // compliance 双闸（批 0 编译裁剪）：#45 注入注记属合规增强包射程。
+        #[cfg(all(feature = "security", feature = "compliance"))]
         let result = match chat_guard_scan::injection_note(
             self.security.security_plugin.as_deref(),
             self.current_result_scan(),

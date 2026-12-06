@@ -612,6 +612,41 @@ impl ModelsHandler {
             )?
         };
 
+        // 供应商合规档案三键（国标批 4，compliance 增强包）：可选透明记录
+        // 键（备案号/协议声明/数据来源声明）。compliance 开：非空 trim 后
+        // 随条目落盘（raw extra flatten 通道，typed round-trip 不丢——
+        // vision/stream 同族）；空 = 不写键（条目零噪音）。compliance 关：
+        // 提交即 loud 拒绝（机制随包裁剪，不接受静默丢弃——显式提交是
+        // 当次意志）。
+        #[cfg(feature = "compliance")]
+        let vendor = {
+            let mut m = std::collections::BTreeMap::new();
+            for key in ["vendor_filing", "vendor_agreement", "vendor_data_source"] {
+                let v = crate::handlers::get_opt_str(data, key)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if !v.is_empty() {
+                    m.insert(key.to_string(), v);
+                }
+            }
+            m
+        };
+        #[cfg(not(feature = "compliance"))]
+        {
+            for key in ["vendor_filing", "vendor_agreement", "vendor_data_source"] {
+                if !crate::handlers::get_opt_str(data, key)
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()
+                {
+                    return Err(format!(
+                        "'{key}' requires a compliance-feature build (security-compliance)"
+                    ));
+                }
+            }
+        }
+
         // Raw RMW via the transaction entry (NOT typed save): preserves the
         // tier/size/real_name/context_window extras other entries may carry —
         // the typed ModelConfig does not model them, so a typed round-trip
@@ -658,6 +693,12 @@ impl ModelsHandler {
             )?;
             if let Some(pin) = vision {
                 entry["vision"] = serde_json::Value::String(pin);
+            }
+            // 供应商合规档案三键（非空才写键，缺省条目零噪音——键缺席 =
+            // 未备案语义，evidence 投影按覆盖度如实报告）。
+            #[cfg(feature = "compliance")]
+            for (key, val) in &vendor {
+                entry[key.as_str()] = serde_json::Value::String(val.clone());
             }
 
             // parity: auto-fill context_window / max_output_tokens from the
@@ -1454,9 +1495,28 @@ impl ModelsHandler {
                 }
                 serde_json::Value::String(s.to_string())
             }
+            "vendor_filing" | "vendor_agreement" | "vendor_data_source" => {
+                // 供应商合规档案三键（国标批 4，2026-12-06）：透明记录键
+                // （备案号/协议声明/数据来源声明）。空串 = 清除（Null 哨兵
+                // 移键，compact_context_tokens 同款）；非空 trim 落盘。
+                // 纯记录键——无运行期消费（compliance.evidence 投影时只读
+                // 汇总），无热切分支（不进上方 matches! 联动）。compliance
+                // 增强包闸：裁剪态这些字段名落 default 臂「unknown field」
+                // ——机制随包裁剪；raw extra flatten 通道 typed round-trip
+                // 不丢（vision/stream 同族）。
+                let s = value
+                    .as_str()
+                    .ok_or_else(|| format!("{field} must be a string"))?;
+                let s = s.trim();
+                if s.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::String(s.to_string())
+                }
+            }
             _ => {
                 return Err(format!(
-                    "unknown field '{field}'. Supported: model_tier | reasoning_effort | model_size_b | real_name | context_window | compact_context_tokens | protocol | proxy | stream | api_base | vision"
+                    "unknown field '{field}'. Supported: model_tier | reasoning_effort | model_size_b | real_name | context_window | compact_context_tokens | protocol | proxy | stream | api_base | vision | vendor_filing | vendor_agreement | vendor_data_source"
                 ));
             }
         };
@@ -2824,3 +2884,9 @@ mod b39_probe_tests;
 // （缺条目/图像/非 HttpCompat skip/基准失败）+ list 标记面。
 #[cfg(test)]
 mod effort_probe_tests;
+
+// 供应商合规档案三键（国标批 4，2026-12-06）：add 三可选键落盘/缺省
+// 零噪音 + update_field set/clear/非串拒绝/Supported 清单。compliance
+// 门控（写入路径同闸；裁剪态整文件退出编译）。
+#[cfg(all(test, feature = "compliance"))]
+mod vendor_tests;

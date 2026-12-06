@@ -61,7 +61,9 @@ struct ScriptStep {
     action_name: String,
     /// 已解析动作（act 面不再重解析）。
     action: WebAction,
-    /// 原始步骤 JSON（安全闸面看别名原文）。
+    /// 原始步骤 JSON（安全闸面看别名原文）。唯一读取点在 security 闸内
+    /// （编排循环 per-step 安全闸）——security-off 构建只写不读，按门豁免。
+    #[cfg_attr(not(feature = "security"), allow(dead_code))]
     raw: serde_json::Value,
 }
 

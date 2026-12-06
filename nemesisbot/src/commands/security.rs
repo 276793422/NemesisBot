@@ -1164,7 +1164,9 @@ pub async fn run(action: SecurityAction, local: bool) -> Result<()> {
     // 文件）需要 DEK provider——装配点同款 setup（幂等：DEK 已在 vault
     // 则跳过生成；总闸关 = 零副作用；vault 打不开 = WARN + 信封行按原
     // 串放行被解析跳过，CLI 不炸不挂——vault_runtime 全族不交互 prompt）。
-    #[cfg(feature = "security")]
+    // compliance 闸（批 0 编译裁剪）：storage_enc_setup 模块 security ×
+    // compliance 双闸——security-only 下 utils 侧为 no-op stub，无需装配。
+    #[cfg(all(feature = "security", feature = "compliance"))]
     crate::storage_enc_setup::setup(&home);
 
     match action {
@@ -1172,54 +1174,66 @@ pub async fn run(action: SecurityAction, local: bool) -> Result<()> {
         // baseline.run 同源（manual 不受 security.baseline.enabled 闸——
         // 显式意志）。沙盒探针随 sandbox feature 注入（字符串解耦映射）。
         SecurityAction::Baseline => {
-            let raw = std::fs::read_to_string(&cfg_path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .unwrap_or(serde_json::Value::Null);
-            let workspace = common::workspace_path(&home);
-            #[cfg(feature = "sandbox")]
-            let probe: Option<Box<nemesis_security::baseline::SandboxProbe>> = {
-                let hp = home.clone();
-                Some(Box::new(move || {
-                    let (s, d) = nemesis_sandbox::baseline_probe(&hp);
-                    (
-                        nemesis_security::baseline::CheckStatus::from_str_lossy(s),
-                        d,
-                    )
-                }))
-            };
-            #[cfg(not(feature = "sandbox"))]
-            let probe: Option<Box<nemesis_security::baseline::SandboxProbe>> = None;
-            let report = nemesis_security::baseline::run_baseline(
-                &workspace,
-                &home,
-                &raw,
-                "manual",
-                probe.as_deref(),
-            );
-            println!(
-                "🛡️ Environment Baseline ({})  —  {}",
-                report.ts, report.trigger
-            );
-            println!(
-                "   pass={} warn={} fail={} info={}",
-                report.summary.pass, report.summary.warn, report.summary.fail, report.summary.info
-            );
-            for item in &report.items {
-                let icon = match item.status {
-                    nemesis_security::baseline::CheckStatus::Pass => "✔",
-                    nemesis_security::baseline::CheckStatus::Warn => "⚠",
-                    nemesis_security::baseline::CheckStatus::Fail => "✘",
-                    nemesis_security::baseline::CheckStatus::Info => "ℹ",
+            // compliance 闸（批 0 编译裁剪）：#12 环境基线 = W3 合规
+            // 增强包射程——裁剪态诚实报缺（枚举变体仍在，穷尽性保持）。
+            #[cfg(feature = "compliance")]
+            {
+                let raw = std::fs::read_to_string(&cfg_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                let workspace = common::workspace_path(&home);
+                #[cfg(feature = "sandbox")]
+                let probe: Option<Box<nemesis_security::baseline::SandboxProbe>> = {
+                    let hp = home.clone();
+                    Some(Box::new(move || {
+                        let (s, d) = nemesis_sandbox::baseline_probe(&hp);
+                        (
+                            nemesis_security::baseline::CheckStatus::from_str_lossy(s),
+                            d,
+                        )
+                    }))
                 };
-                println!("  [{icon}] {:<18} {}", item.id, item.detail);
+                #[cfg(not(feature = "sandbox"))]
+                let probe: Option<Box<nemesis_security::baseline::SandboxProbe>> = None;
+                let report = nemesis_security::baseline::run_baseline(
+                    &workspace,
+                    &home,
+                    &raw,
+                    "manual",
+                    probe.as_deref(),
+                );
+                println!(
+                    "🛡️ Environment Baseline ({})  —  {}",
+                    report.ts, report.trigger
+                );
+                println!(
+                    "   pass={} warn={} fail={} info={}",
+                    report.summary.pass,
+                    report.summary.warn,
+                    report.summary.fail,
+                    report.summary.info
+                );
+                for item in &report.items {
+                    let icon = match item.status {
+                        nemesis_security::baseline::CheckStatus::Pass => "✔",
+                        nemesis_security::baseline::CheckStatus::Warn => "⚠",
+                        nemesis_security::baseline::CheckStatus::Fail => "✘",
+                        nemesis_security::baseline::CheckStatus::Info => "ℹ",
+                    };
+                    println!("  [{icon}] {:<18} {}", item.id, item.detail);
+                }
+                println!(
+                    "   报告: {}",
+                    workspace
+                        .join("logs")
+                        .join(nemesis_security::baseline::REPORT_DIR)
+                        .display()
+                );
             }
+            #[cfg(not(feature = "compliance"))]
             println!(
-                "   报告: {}",
-                workspace
-                    .join("logs")
-                    .join(nemesis_security::baseline::REPORT_DIR)
-                    .display()
+                "环境基线核查（security baseline）属合规增强包：当前构建未编译 security-compliance feature，子命令不可用"
             );
         }
         // #54 行为统计基线（W5 2026-12-05）：CLI 手动触发，与 WSAPI
@@ -1227,107 +1241,126 @@ pub async fn run(action: SecurityAction, local: bool) -> Result<()> {
         // .enabled 闸——显式意志）。阈值配置现读主 config.json（与 gateway
         // 循环同源）。
         SecurityAction::Behavior => {
-            let workspace = common::workspace_path(&home);
-            let cfg =
-                nemesis_config::BehaviorBaselineConfig::read_from(&cfg_path).unwrap_or_default();
-            let report =
-                nemesis_security::behavior::run_behavior_baseline(&workspace, "manual", &cfg);
-            println!(
-                "📊 Behavior Baseline ({})  —  {}",
-                report.ts, report.trigger
-            );
-            println!(
-                "   基线 {} 天总事件={}（活跃 {} 天）  今日={}（denied={}）  样本闸={}",
-                report.baseline.window_days,
-                report.baseline.total,
-                report.baseline.valid_days,
-                report.today.total,
-                report.today.denied,
-                if report.baseline_immature {
-                    "未达（建立期——只落报告不告警）"
-                } else {
-                    "已达"
-                }
-            );
-            if report.skipped_lines > 0 {
+            // compliance 闸（批 0 编译裁剪）：#54 行为基线 = W5 合规
+            // 增强包射程——裁剪态诚实报缺。
+            #[cfg(feature = "compliance")]
+            {
+                let workspace = common::workspace_path(&home);
+                let cfg = nemesis_config::BehaviorBaselineConfig::read_from(&cfg_path)
+                    .unwrap_or_default();
+                let report =
+                    nemesis_security::behavior::run_behavior_baseline(&workspace, "manual", &cfg);
                 println!(
-                    "   ⚠ 链解析跳行 {}（#59 信封 DEK 缺席 / 损坏行）",
-                    report.skipped_lines
+                    "📊 Behavior Baseline ({})  —  {}",
+                    report.ts, report.trigger
+                );
+                println!(
+                    "   基线 {} 天总事件={}（活跃 {} 天）  今日={}（denied={}）  样本闸={}",
+                    report.baseline.window_days,
+                    report.baseline.total,
+                    report.baseline.valid_days,
+                    report.today.total,
+                    report.today.denied,
+                    if report.baseline_immature {
+                        "未达（建立期——只落报告不告警）"
+                    } else {
+                        "已达"
+                    }
+                );
+                if report.skipped_lines > 0 {
+                    println!(
+                        "   ⚠ 链解析跳行 {}（#59 信封 DEK 缺席 / 损坏行）",
+                        report.skipped_lines
+                    );
+                }
+                if report.deviations.is_empty() {
+                    println!("   ✔ 无阈值偏离");
+                } else {
+                    for d in &report.deviations {
+                        println!("  [⚠] {:<18} {}", d.kind, d.detail);
+                    }
+                }
+                println!(
+                    "   报告: {}",
+                    workspace
+                        .join("logs")
+                        .join(nemesis_security::behavior::REPORT_DIR)
+                        .display()
                 );
             }
-            if report.deviations.is_empty() {
-                println!("   ✔ 无阈值偏离");
-            } else {
-                for d in &report.deviations {
-                    println!("  [⚠] {:<18} {}", d.kind, d.detail);
-                }
-            }
+            #[cfg(not(feature = "compliance"))]
             println!(
-                "   报告: {}",
-                workspace
-                    .join("logs")
-                    .join(nemesis_security::behavior::REPORT_DIR)
-                    .display()
+                "行为统计基线（security behavior）属合规增强包：当前构建未编译 security-compliance feature，子命令不可用"
             );
         }
         // #55 UEBA（W5）：用户维度切片（复用 #54 基建：同一阈值族/同一样本
         // 闸/同一告警面）。manual 不受 enabled 闸；匿名（空 user）不进用户
         // 维度——聚合无语义，全局维度已覆盖。
         SecurityAction::UserBehavior => {
-            let workspace = common::workspace_path(&home);
-            let cfg =
-                nemesis_config::BehaviorBaselineConfig::read_from(&cfg_path).unwrap_or_default();
-            let report =
-                nemesis_security::behavior::run_user_behavior_baseline(&workspace, "manual", &cfg);
-            println!(
-                "📊 User Behavior Baseline ({})  —  {}",
-                report.ts, report.trigger
-            );
-            println!(
-                "   用户数={}  报告条目={}{}  链跳行={}",
-                report.users_analyzed,
-                report.users.len(),
-                if report.truncated {
-                    "（已截断，只显示今日量前 100）"
-                } else {
-                    ""
-                },
-                report.skipped_lines
-            );
-            if report.users.is_empty() {
-                println!("   ✔ 链中无非空 user 事件（匿名流量不进用户维度）");
-            } else {
-                for u in &report.users {
-                    if u.deviations.is_empty() {
-                        println!(
-                            "   ✔ {:<24} 今日={} denied={} 基线={}（{} 天）",
-                            u.user,
-                            u.today_total,
-                            u.today_denied,
-                            u.baseline_total,
-                            if u.baseline_immature {
-                                "建立期"
-                            } else {
-                                "成熟"
-                            }
-                        );
+            // compliance 闸（批 0 编译裁剪）：#55 UEBA = W5 合规增强
+            // 包射程——裁剪态诚实报缺。
+            #[cfg(feature = "compliance")]
+            {
+                let workspace = common::workspace_path(&home);
+                let cfg = nemesis_config::BehaviorBaselineConfig::read_from(&cfg_path)
+                    .unwrap_or_default();
+                let report = nemesis_security::behavior::run_user_behavior_baseline(
+                    &workspace, "manual", &cfg,
+                );
+                println!(
+                    "📊 User Behavior Baseline ({})  —  {}",
+                    report.ts, report.trigger
+                );
+                println!(
+                    "   用户数={}  报告条目={}{}  链跳行={}",
+                    report.users_analyzed,
+                    report.users.len(),
+                    if report.truncated {
+                        "（已截断，只显示今日量前 100）"
                     } else {
-                        println!(
-                            "  [⚠] {:<24} 今日={} denied={} 基线={}",
-                            u.user, u.today_total, u.today_denied, u.baseline_total
-                        );
-                        for d in &u.deviations {
-                            println!("       {:<18} {}", d.kind, d.detail);
+                        ""
+                    },
+                    report.skipped_lines
+                );
+                if report.users.is_empty() {
+                    println!("   ✔ 链中无非空 user 事件（匿名流量不进用户维度）");
+                } else {
+                    for u in &report.users {
+                        if u.deviations.is_empty() {
+                            println!(
+                                "   ✔ {:<24} 今日={} denied={} 基线={}（{} 天）",
+                                u.user,
+                                u.today_total,
+                                u.today_denied,
+                                u.baseline_total,
+                                if u.baseline_immature {
+                                    "建立期"
+                                } else {
+                                    "成熟"
+                                }
+                            );
+                        } else {
+                            println!(
+                                "  [⚠] {:<24} 今日={} denied={} 基线={}",
+                                u.user, u.today_total, u.today_denied, u.baseline_total
+                            );
+                            for d in &u.deviations {
+                                println!("       {:<18} {}", d.kind, d.detail);
+                            }
                         }
                     }
                 }
+                println!(
+                    "   报告: {}",
+                    workspace
+                        .join("logs")
+                        .join(nemesis_security::behavior::USER_REPORT_DIR)
+                        .display()
+                );
             }
+            #[cfg(not(feature = "compliance"))]
             println!(
-                "   报告: {}",
-                workspace
-                    .join("logs")
-                    .join(nemesis_security::behavior::USER_REPORT_DIR)
-                    .display()
+                "用户行为基线（security user-behavior）属合规增强包：当前构建未编译 security-compliance feature，子命令不可用"
             );
         }
         SecurityAction::Status => {

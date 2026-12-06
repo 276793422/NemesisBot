@@ -73,14 +73,19 @@ const HTTP_BODY_CAP: usize = 8 * 1024;
 const SUMMARY_CAP: usize = 160;
 /// find 单 connector 镜像清单条数上限（边界补强：大接管面
 /// 全量输出 = 上下文爆炸；截断数以 mirrors_truncated 注记）。
+/// 消费点 = `ConnectorFindTool::mirrors_of`（security 同闸）。
+#[cfg(feature = "security")]
 const MIRROR_LIST_CAP: usize = 64;
 /// find 单条镜像 args_schema 序列化字节上限（超限置 null + 注记；参数
-/// 形态以 invoke 期校验回灌为准）。
+/// 形态以 invoke 期校验回灌为准）。消费点同上（security 同闸）。
+#[cfg(feature = "security")]
 const MIRROR_SCHEMA_CAP_BYTES: usize = 4 * 1024;
 
 /// connector op 执行失败的统一判别（工具结果文本前缀）：`Tool error: ` 是
 /// invoke 通路的失败回灌形态，`⛔` 是安全/审批拦截形态。消费方 = flow 引擎
-/// fetch/publish 步（失败即 fail-outcome，不把失败文本当数据处理）。
+/// fetch/publish 步（失败即 fail-outcome，不把失败文本当数据处理）——
+/// 两处消费函数都在 security 闸内，security-off 构建无消费点（按门豁免）。
+#[cfg_attr(not(feature = "security"), allow(dead_code))]
 pub(crate) fn is_tool_error(text: &str) -> bool {
     text.starts_with("Tool error: ") || text.starts_with('⛔')
 }
@@ -93,6 +98,8 @@ pub(crate) fn is_tool_error(text: &str) -> bool {
 /// 查既有条目，409 duplicate 即该臂的服务端形态），不做「未发出」的确定
 /// 性断言。口径刻意只锚 `⛔` 一个前缀：错误文本形态（honest_err 各 producer）
 /// 演进不破分类；改判别语义必须同步复核 publish.rs create 臂。
+/// 生产消费点在 security 闸内，security-off 构建只剩单测消费（按门豁免）。
+#[cfg_attr(not(feature = "security"), allow(dead_code))]
 pub(crate) fn error_text_dispatch_rejected(text: &str) -> bool {
     let body = text.strip_prefix("Tool error: ").unwrap_or(text);
     body.starts_with('⛔')
@@ -1609,6 +1616,11 @@ impl ConnectorInvokeTool {
         op_args: &serde_json::Value,
         context: &RequestContext,
     ) -> Result<InvocationOutcome, String> {
+        // security-off 组合：context 只被下方凭据索要卡的无人值守通道判定
+        // 消费（security 闸内）——显式丢弃防 unused 警告（批 0 四组合矩阵
+        // 实捕）。
+        #[cfg(not(feature = "security"))]
+        let _ = context;
         let base = c
             .base_url
             .as_deref()

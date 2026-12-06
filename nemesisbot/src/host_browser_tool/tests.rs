@@ -16,7 +16,8 @@ fn tool_for_screenshot(workspace: PathBuf) -> HostBrowserTool {
         manager,
         workspace,
         Arc::new(EstopState::new()),
-        #[cfg(feature = "security")]
+        // 第 4 参两 cfg 臂恒存在（security-off = Option<()>），None 双合法，
+        // 不得挂 cfg——挂了 security-off 下变 3 参 E0061。
         None,
     )
 }
