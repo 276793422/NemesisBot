@@ -450,3 +450,89 @@ fn continue_round_bump_applies_when_estop_released() {
         "estop 未触发时 CONTINUE 的轮数 bump 必须照常落地"
     );
 }
+
+// ============================================================
+// BUG-20261207-013 回归锁：评估不得阻塞 watcher 帧消费
+// ============================================================
+
+/// 出站触发帧必须 spawn 独立评估任务，select 循环保持消费两侧通道——
+/// 内联 await 形态下 watcher 会被评估（分钟级 LLM）停在 select 臂里：
+/// 事件帧停止处理（下一轮评估材料缺工具调用）且后续触发帧堆积，广播
+/// 缓冲溢出即 Lagged 永久丢失（触发帧丢失 = goal 会话该 turn 的评估
+/// 不再发生 → Continue 注入不发 → 自主链静默断链；本 watcher 无 SSE
+/// 同款 resync 兜底，丢帧不可恢复）。突变验证：把出站臂改回内联
+/// `engine.evaluate(&key).await` 本测必红——评估任务卡在 eval_lock 上
+/// 时事件臂不再被轮询，tool_calls 停留空表（3 条 ToolStarted 永不登记）。
+#[tokio::test]
+async fn eval_scheduling_keeps_watcher_consuming_frames() {
+    use nemesis_types::channel::OutboundMessage;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    let sk = "agent:main:session:block-test";
+    let bus = Arc::new(nemesis_bus::MessageBus::with_capacity(64));
+    let (event_tx, event_rx) =
+        tokio::sync::broadcast::channel::<nemesis_types::agent::AgentEvent>(64);
+    let (_watcher, engine) = super::spawn_goals_engine_with_engine(
+        Arc::clone(&bus),
+        Arc::new(parking_lot::RwLock::new(None)),
+        Arc::new(nemesis_agent::estop::EstopState::new()),
+        ws.to_path_buf(),
+        event_rx,
+        Arc::new(nemesis_web::ConvRouter::new()),
+    );
+    // 让 watcher 先行到订阅点（spawn 不即时运行；先发布会在订阅前蒸发）。
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // 钉死评估：外部持有 eval_lock，watcher spawn 的评估任务全部排队在
+    // 锁上（生产里分钟级评估 LLM 调用的确定性替身）。
+    let lock_guard = engine.eval_lock.lock().await;
+    // 5 条合格出站触发帧（带 session_key、无 receipt/occupies）。
+    for i in 0..5 {
+        let mut m = OutboundMessage::new("web", "chat-b", &format!("r{i}"));
+        m.meta.session_key = Some(sk.to_string());
+        bus.publish_outbound(m);
+    }
+    // 事件帧紧随其后：watcher 若被评估阻塞（旧形态），这些事件永不登记。
+    for c in ["c1", "c2", "c3"] {
+        event_tx
+            .send(nemesis_types::agent::AgentEvent::ToolStarted {
+                session_key: sk.to_string(),
+                chat_id: "chat-b".to_string(),
+                call_id: c.to_string(),
+                tool: "exec".to_string(),
+                args_preview: "ls".to_string(),
+            })
+            .unwrap();
+    }
+    // 事件臂活性：评估排队期间事件照常登记（旧形态此处 0 ≠ 3 红）。
+    let mut recorded = 0;
+    for _ in 0..40 {
+        recorded = engine
+            .tool_calls
+            .lock()
+            .unwrap()
+            .get(sk)
+            .map(|s| s.order.len())
+            .unwrap_or(0);
+        if recorded >= 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        recorded, 3,
+        "评估排队在锁上时 watcher 必须继续消费事件帧——select 臂被评估阻塞即事件停滞"
+    );
+    // 放锁：排队的评估任务依次运行，入口 take 消费全部记录（无 goal
+    // 绑定早退，BUG-20261118-154 同款入口消费语义）。
+    drop(lock_guard);
+    let mut drained = false;
+    for _ in 0..40 {
+        if engine.tool_calls.lock().unwrap().get(sk).is_none() {
+            drained = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(drained, "放锁后排队的评估任务必须运行并在入口消费工具记录");
+    _watcher.abort();
+}
