@@ -2085,7 +2085,8 @@ impl SelfUpdateManager {
                     DownloadFailure::Transport(m) => (m, true),
                     DownloadFailure::Other(m) => (m, false),
                 };
-                clear_updates_dir(exe_path);
+                // BUG-20261207-004:整清内含韧性删除,守卫 offload。
+                nemesis_utils::blocking::run_off_worker(|| clear_updates_dir(exe_path));
                 let mut p = self.download_progress.lock();
                 p.active = false;
                 p.phase = "error".to_string();
@@ -2205,7 +2206,8 @@ impl SelfUpdateManager {
             p.total_bytes = hint_total;
         }
         // 干净起步（异常/中断不恢复不续传，整清重来；.part 残留同清）。
-        clear_updates_dir(exe_path);
+        // BUG-20261207-004:整清内含韧性删除,守卫 offload。
+        nemesis_utils::blocking::run_off_worker(|| clear_updates_dir(exe_path));
         let part = pending_package_part_path(exe_path, TARGET_ASSET);
         // 进度回调（Fn 闭包——可变状态全部走 Arc 槽；SSE 100ms 节流用
         // AtomicU64 存上次发射时刻，compare_exchange 防并发抖动）。
@@ -2402,7 +2404,8 @@ impl SelfUpdateManager {
                         .and_then(|meta| meta.body_commit())
                         .unwrap_or_default();
                 if !force && !latest.is_empty() && commit_matches(current_commit, &latest) {
-                    clear_updates_dir(&exe_path);
+                    // BUG-20261207-004:整清内含韧性删除,守卫 offload。
+                    nemesis_utils::blocking::run_off_worker(|| clear_updates_dir(&exe_path));
                     self.audit_event("selfupdate", "denied", "reconcile: already at latest");
                     return Err(format!(
                         "当前已是最新版本（commit {}），待装包已清空。",
@@ -2413,7 +2416,8 @@ impl SelfUpdateManager {
                     && !pending.target_commit.is_empty()
                     && !commit_matches(&pending.target_commit, &latest)
                 {
-                    clear_updates_dir(&exe_path);
+                    // BUG-20261207-004:整清内含韧性删除,守卫 offload。
+                    nemesis_utils::blocking::run_off_worker(|| clear_updates_dir(&exe_path));
                     self.audit_event(
                         "selfupdate",
                         "denied",
@@ -2446,7 +2450,8 @@ impl SelfUpdateManager {
         //    魔数分派不按平台）。
         let pkg_path = pending_package_path(&exe_path, &pending.asset);
         let pkg_bytes = std::fs::read(&pkg_path).map_err(|e| {
-            clear_updates_dir(&exe_path);
+            // BUG-20261207-004:整清内含韧性删除,守卫 offload。
+            nemesis_utils::blocking::run_off_worker(|| clear_updates_dir(&exe_path));
             let msg = format!(
                 "读取待装包失败（{}）：{e}（updates/ 已清空）",
                 pkg_path.display()
@@ -2457,7 +2462,8 @@ impl SelfUpdateManager {
         // 解包失败 = 包结构损坏（sha 对但 zip/tar 坏）：与 load_pending 的
         // 「坏包宁可重下」同策略——整清 updates/，不给永久失败循环留现场。
         let extracted = extract_update_bundle(&pkg_bytes).map_err(|e| {
-            clear_updates_dir(&exe_path);
+            // BUG-20261207-004:整清内含韧性删除,守卫 offload。
+            nemesis_utils::blocking::run_off_worker(|| clear_updates_dir(&exe_path));
             let msg = format!("解包更新包失败：{e}（updates/ 已清空，请重新下载）");
             self.audit_event("selfupdate", "denied", &msg);
             msg
@@ -2576,7 +2582,8 @@ impl SelfUpdateManager {
         //    作废清空，回干净态）。force（强制更新）跳过——同版重装是强制
         //    更新的合法意志（本地包残了自救）。
         if !force && commit_matches(current_commit, &target_commit) {
-            clear_updates_dir(&exe_path);
+            // BUG-20261207-004:整清内含韧性删除,守卫 offload。
+            nemesis_utils::blocking::run_off_worker(|| clear_updates_dir(&exe_path));
             self.audit_event("selfupdate", "denied", "already at target commit");
             return Err(format!(
                 "当前已是目标版本（commit {}），待装包已清空。",
@@ -2764,7 +2771,8 @@ impl SelfUpdateManager {
             // 双回滚走与 boot 收口同一回滚本体（幂等诚实化）：两者皆成功才清
             // journal；任一失败保留 staging 现场，下次启动 boot 收口重试
             // （届时已成功的一侧自动 noop 收敛）。
-            match rollback_update(&journal, &exe_path) {
+            // BUG-20261207-004:回滚本体含多处韧性删除,守卫 offload。
+            match nemesis_utils::blocking::run_off_worker(|| rollback_update(&journal, &exe_path)) {
                 Ok((detail, _noop)) => {
                     if !clear_journal(&self.workspace) {
                         self.audit_event("staging", "denied", "journal 清理失败，残留仍在");
@@ -2801,7 +2809,8 @@ impl SelfUpdateManager {
         self.audit_event("restart", "allowed", &target_desc);
         // 更新一次性完成 → 删包收口（更新完删除；journal/安装收口
         // 照旧由新进程 boot 承担）。
-        clear_updates_dir(&exe_path);
+        // BUG-20261207-004:整清内含韧性删除,守卫 offload。
+        nemesis_utils::blocking::run_off_worker(|| clear_updates_dir(&exe_path));
 
         // ── 步骤 6b：旧进程优雅停机（新进程在等本进程退场）──
         let shutdown = self.shutdown.clone();
