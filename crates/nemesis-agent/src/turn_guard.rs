@@ -282,6 +282,15 @@ impl TurnGuard {
             .map(|(sig, count)| (sig.clone(), *count))
     }
 
+    /// #41 通用授权决策器（W5 2026-12-05）：turn 内最坏 `(tool, error)`
+    /// 签名的连击数（无失败 = 0）。agent loop 每批次喂进 SecurityPlugin
+    /// 漂移信号表（`set_session_drift`），policy_engine 按安全档位阈值
+    /// 判定是否把高危操作升格人工审批——只读不写，失败循环治理
+    /// （阶梯/硬停）语义零变化。
+    pub fn max_failure_streak(&self) -> u32 {
+        self.fail_freq.values().max().copied().unwrap_or(0)
+    }
+
     /// escalation 停轮文案（签名 + 次数 → 用户可见消息）。审批被拒 /
     /// 超时 / 通路缺失时 loop 侧用同一文案停轮，与 [`Self::escalation_check`]
     /// 的输出一字不差。

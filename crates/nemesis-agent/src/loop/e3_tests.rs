@@ -121,7 +121,7 @@ async fn e3_redo_retry_drifted_self_restore_reports_conflict() {
 async fn review_nov02_original_rewind_commit_failure_keeps_checkpoint() {
     use std::os::windows::fs::OpenOptionsExt;
     let (al, key, dir) = stage_two_turns("nov02-old-rewind").await;
-    // v3 双根感知（D21）：定形分派真相源取路（seed 后定形已完成）。
+    // v3 双根感知：定形分派真相源取路（seed 后定形已完成）。
     let log = crate::chat_log::log_path(&key);
     let lock = std::fs::OpenOptions::new()
         .read(true)
@@ -549,7 +549,7 @@ async fn redo_writeback_failure_restores_undo_entry_for_retry() {
 
     al.rewind_to_message(&key, 0, false, None).await.unwrap();
 
-    // 锁会话 jsonl：v3 双根感知（D21）——定形分派真相源取路（rewind 后
+    // 锁会话 jsonl：v3 双根感知——定形分派真相源取路（rewind 后
     // jsonl 在场，log_path 幂等复取）。
     let jsonl = crate::chat_log::log_path(&key);
     let lock = std::fs::OpenOptions::new()

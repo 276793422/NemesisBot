@@ -406,7 +406,7 @@ pub async fn sweep_missing_archives(
         };
         // 本地派发（接收者词 self / expert:<slug>，词表判定
         // [`nemesis_workflow_core::dispatch::parse_local_receiver`]——双档
-        // B2 后本地账本 worker_id 落的是原始接收者词，字面 == "self" 判不中
+        // 后本地账本 worker_id 落的是原始接收者词，字面 == "self" 判不中
         // expert:*，漏网单会对着不存在的节点永续 transfer_pull 刷屏）没有
         // 远端 worker：无档案可拉。执行记录在 master 本机，档案簿记不适用
         // worker 回推语义。

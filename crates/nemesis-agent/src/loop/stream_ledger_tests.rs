@@ -1,7 +1,7 @@
 //! S16（2026-11-06 B29/B30 设计 §3）流中断终局 estimated 账本行测试：
 //!
 //! - 头行解析纯函数（防伪造）：只锚 Display 契约头行，partial 全文里的
-//!   伪造「已接收 999 字符」永不参与匹配（L02 头行前缀锚同款纪律）；
+//!   伪造「已接收 999 字符」永不参与匹配（头行前缀锚同款纪律）；
 //! - providers `estimated_output_tokens` 跨锚互证：agent 侧解析 +
 //!   `ceil(N/4)` 与 providers 侧访问器同源（同一 Display 契约两个消费方
 //!   不得漂移）；空 partial 的**刻意分歧**钉死（parse=Some(0) 落

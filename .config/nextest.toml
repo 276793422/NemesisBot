@@ -42,6 +42,15 @@ max-threads = 1
 [test-groups.background-registry]
 max-threads = 1
 
+[test-groups.edge-live]
+max-threads = 1
+
+[test-groups.selfupdate-anchor]
+max-threads = 1
+
+[test-groups.security-process-ops]
+max-threads = 1
+
 [[profile.default.overrides]]
 # 模块真名：commands::gateway::{r9_live_tests,scenario_tests}（nemesisbot/src/
 # commands/gateway.rs:122/129，Windows-only cfg(test)）。用子串谓词（0.9.146
@@ -90,3 +99,36 @@ test-group = 'ra-serialize'
 # 进程内锁照旧（两态并存同 legacy-chat-log 先例）。
 filter = 'package(nemesis-agent) and test(background_registry::tests::)'
 test-group = 'background-registry'
+
+[[profile.default.overrides]]
+# edge_live 家族（家族第 5 例，2026-12-05 本地全量 nextest 两轮实录）：
+# nemesis-browser 真 Edge 活体矩阵（full_matrix / ownership_closed_loop 等）
+# 靠进程内静态锁串行——nextest 每 test 一进程锁失效，双活体并行各拉一个
+# Edge 实例互踩 CDP socket（已知 os error 10054 家族），单跑恒绿、全量偶发
+# 挂。组内串行收口（同 background-registry 先例）；本地 cargo test 的进程内
+# 锁照旧（两态并存）。
+filter = 'package(nemesis-browser) and test(edge_live)'
+test-group = 'edge-live'
+
+[[profile.default.overrides]]
+# selfupdate-anchor（家族第 6 例，2026-12-05 本地全量三轮实录）：nemesis-web
+# selfupdate 全家族（gated/boot_recovery/rollback/handlers 投影）在真实 exe
+# 旁共享 updates/ 目录（nextest 每 test 一进程但 current_exe 同一文件 →
+# 磁盘目录共享）首尾 clear_updates_dir 互踩；RuntimeAnchorGuard 写进程级
+# env NEMESIS_ROOT_ANCHOR 与 skins 锚测试同键互踩。UPDATES_SHARED_LOCK /
+# ANCHOR_ENV_LOCK 都是进程内锁，nextest 下失效——实录挂面三轮漂移
+# （download_flight_busy / download_pending_ready / apply_reaches_pending
+# 轮流挂、单跑恒绿）。子串覆盖两族全部测试入组串行（宁多勿漏，同
+# memory-plugin-detect 先例）。
+filter = 'package(nemesis-web) and (test(selfupdate) or test(skins))'
+test-group = 'selfupdate-anchor'
+
+[[profile.default.overrides]]
+# security-process-ops（家族第 7 例，2026-12-06 本地全量实录）：nemesis-security
+# middleware 的 extra_process_* 全家族（23 用例，spawn/kill/terminate/wait 真
+# 子进程操作）与 background-registry 同根因——真子进程洪泛 + 墙钟断言窗口在
+# nextest 并发下被进程操作延迟放大（实录：spawn 洪泛用例 10s marker 窗口撞破
+# FAIL+LEAK、单跑 0.154s 恒绿）。组内串行收口（同 background-registry 先例，
+# 宁多勿漏整族入组）。
+filter = 'package(nemesis-security) and test(extra_process_)'
+test-group = 'security-process-ops'

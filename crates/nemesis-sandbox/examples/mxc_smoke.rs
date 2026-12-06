@@ -919,7 +919,7 @@ fn main() {
         }),
         runtime_config: None,
     };
-    // B1: open 档 egress 全放行 → 公网可达（正向控制）；loopback/LAN 目标
+    // open 档 egress 全放行 → 公网可达（正向控制）；loopback/LAN 目标
     // 被拒 = **生产形态基线**（2026-11-16 第四轮改判，原「期望 200」是恒红
     // 断言）：
     // - loopback：open_policy 恒带 ingress.host_loopback=Deny（生产 open 臂
@@ -958,7 +958,7 @@ fn main() {
             }
         }
     }
-    // B2: locked 空白名单 → 全拒（loopback / 公网）。
+    // locked 空白名单 → 全拒（loopback / 公网）。
     if variant == "net-locked-deny" {
         ensure_host_http();
         for (label, url) in [
@@ -980,9 +980,9 @@ fn main() {
             }
         }
     }
-    // B3: locked 白名单命中（cidr:port 精确）。egress 白名单机器的**正向
+    // locked 白名单命中（cidr:port 精确）。egress 白名单机器的**正向
     // 控制在 B7 远程臂**（net-locked-remote-hit 404 / miss-ip / miss-port，
-    // B7 注释已写明：loopback/LAN 目标撞宿主 ingress Deny 测不出 egress
+    // 注释已写明：loopback/LAN 目标撞宿主 ingress Deny 测不出 egress
     // 白名单本身）。本变体（2026-11-16 第四轮改判）断言安全基线：白名单
     // 命中 + 生产 ingress 双 Deny 下宿主 loopback 仍不可达（host_loopback
     // 是独立闸门，egress 白名单放行不越过它）——diag-b 实证闸门本身可用
@@ -1028,7 +1028,7 @@ fn main() {
             Err(e) => println!("[net-locked-allow-lan] ERR {e}"),
         }
     }
-    // B4: locked 白名单未命中 → 默认拒（allow 不含目标网段/端口）。
+    // locked 白名单未命中 → 默认拒（allow 不含目标网段/端口）。
     if variant == "net-locked-allow-miss" {
         ensure_host_http();
         for (label, url) in [
@@ -1049,7 +1049,7 @@ fn main() {
             }
         }
     }
-    // B7: egress 白名单远程精确性（B3/B4 目标撞宿主 ingress Deny 测不出
+    // egress 白名单远程精确性（B3/B4 目标撞宿主 ingress Deny 测不出
     // egress 白名单本身——换远程目标：cidr 命中放行 / 换 IP 拒 / 换端口拒）。
     if variant == "net-locked-remote-allow" {
         // a) cidr:port 精确命中 → 放行（阿里 DNS HTTP 服务恒回 404）
@@ -1102,7 +1102,7 @@ fn main() {
         }
     }
 
-    // B6: loopback 语义诊断（B1/B3 不可达基线的**正向机制证明**）。三臂：
+    // loopback 语义诊断（不可达基线的**正向机制证明**）。三臂：
     // a) 容器内 ipconfig（容器网络视图）；b) ingress.host_loopback=Allow
     // 再试宿主 loopback；c) ingress 全 Allow 再试 loopback+LAN。
     // 结论（2026-11-16 第四轮定案）：b/c 的 loopback 臂 200 通 = 挡容器→
@@ -1177,7 +1177,7 @@ fn main() {
         }
     }
 
-    // B5: 入站恒拒 → 容器内起监听，宿主连不上。**控制臂先行**（ingress
+    // 入站恒拒 → 容器内起监听，宿主连不上。**控制臂先行**（ingress
     // Allow → 宿主连得上 = 监听真的起来了；否则 Deny 臂的拒连是假阳性——
     // powershell 在 ui=None 默认策略下死 0xC0000142，首跑实录）。两臂都挂
     // 生产 UI 细粒度档（监听器起得来是前提）。
@@ -1396,7 +1396,7 @@ fn main() {
     }
 
     // ── D. UI 面 ──
-    // D1: 剪贴板隔离（宿主备份 → 设值 → 容器 clip 写 → 宿主应不变 → 恢复）。
+    // 剪贴板隔离（宿主备份 → 设值 → 容器 clip 写 → 宿主应不变 → 恢复）。
     if variant == "clipboard-isolated" {
         let ps = |script: &str| -> String {
             let out = std::process::Command::new("powershell")
@@ -1432,7 +1432,7 @@ fn main() {
     }
 
     // ── E. 生产事务面（spawn_contained 全路径）──
-    // E1: 全链 exec echo（env 含 NEMESISBOT_SANDBOX_BACKEND=mxc 台账标签）。
+    // 全链 exec echo（env 含 NEMESISBOT_SANDBOX_BACKEND=mxc 台账标签）。
     if variant == "spawn-contained-e2e" {
         let spec = nemesis_sandbox::mxc_backend::MxcSpawnSpec {
             exe: std::path::PathBuf::from(exe),
@@ -1473,7 +1473,7 @@ fn main() {
             Err(e) => println!("[spawn-contained-e2e] ERR {e}"),
         }
     }
-    // E2: 全链秘密读拒绝（exec type denied 文件 → 容器内失败语义回传）。
+    // 全链秘密读拒绝（exec type denied 文件 → 容器内失败语义回传）。
     if variant == "spawn-contained-secret-probe" {
         let spec = nemesis_sandbox::mxc_backend::MxcSpawnSpec {
             exe: std::path::PathBuf::from(exe),

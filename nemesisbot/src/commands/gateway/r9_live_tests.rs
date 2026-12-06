@@ -9,7 +9,7 @@
 //! | 3 | cluster_rpc 工具选型 (2099-2126) | 同上：A 模型脚本第一条即 ToolCall(cluster_rpc)，peers_fn 注入 + call_fn 异步 ack 全链路真跑（本测试与 #2 合并在同一场景）|
 //! | 4 | heartbeat 多臂 (3146-3252) | 实例 a：BOOTSTRAP.md 在 → 零 LLM 命中；实例 b：HEARTBEAT.md 有任务行 + interval=5min（BUG-64 收编后 gateway 走 HeartbeatConfig::new，<5min 钳到下限）→ 第一拍(+1s)喂 passthrough 文本、第二拍(≈+301s，interval_at 节奏)喂 " HEARTBEAT_OK\n"（trim 归一命中）|
 //! | 5 | workflow message/event 触发驱动 | definitions/ 放两条 YAML：wf-r9-msg(message 触发, transform 节点零依赖) + wf-r9-event(event 触发, 匹配 workflow.completed 且 workflow_name==wf-r9-msg 防自递归)；由同一条 cron InboundMessage 广播级联点亮 2908-3078 两个订阅任务；断言 workspace/workflow/executions/*.jsonl |
-//! | 6 | approval ask 规则链 (196-274) | config.security.json file_rules.write=[{pattern:"*",action:"ask"}] + MockAi 首条 write_file 工具调用 → WebApprovalManager 审批卡无人应答 → approval_timeout_secs=300s 到点自动 deny（起 plugin-ui 早拒臂已死，2026-09-08 更名对齐）；工具结果回灌后出终文本 |
+//! | 6 | approval ask 规则链 (196-274) | config.security.json file_rules.write=[{pattern:"*",action:"ask"}] + MockAi 首条 write_file 工具调用 → WebApprovalManager 审批卡无人应答 → approval_timeout_secs=300s 到点自动 deny（plugin-ui 早拒臂已死，2026-09-08 更名对齐）；工具结果回灌后出终文本 |
 //! | 7 | open_dashboard / shutdown 内部命令 | POST /api/internal {"cmd":"open_dashboard"} 拿 {"status":"ok"} ack。fixture 显式停用 plugin_ui（config.plugin.native.json）→ gateway 走 DisabledBySwitch 生产分支，确定性无窗口——注意 dll 缺席时 Allow 臂反而会 fallback 开浏览器（display.rs），守卫靠开关不靠 dll 检测；随后每实例的优雅停机本身走 Shutdown 臂 (3601-3608) |
 //!
 //! 无 WS 说明：nemesisbot dev-deps 只有 tempfile + test-harness（tokio-tungstenite
@@ -534,7 +534,7 @@ async fn graceful_teardown(mut gw: ManagedProcess, web_port: u16, token: &str, l
 }
 
 // ===========================================================================
-// #1 cron on_job 双分支（1348-1397）
+// cron on_job 双分支（1348-1397）
 // ===========================================================================
 
 /// 预种子两个过期 "at" 任务：
@@ -664,7 +664,7 @@ async fn r9_live_cron_on_job_both_branches_fire_and_mark_store() {
 }
 
 // ===========================================================================
-// #2/#3/#7 cluster 双节点 peer_chat 全链 + cluster_rpc 选型 + 内部命令臂
+// cluster 双节点 peer_chat 全链 + cluster_rpc 选型 + 内部命令臂
 // ===========================================================================
 
 /// 写节点侧 peers.toml：[node] 身份 + [peers.<对端>] 静态表（地址=对端 UDP 口，
@@ -782,7 +782,7 @@ async fn r9_live_dual_node_peer_chat_full_chain_with_cluster_rpc_tool() {
     install_home_config(&home_a, &cfg_a);
     install_peers_toml(&home_a, "R9NODEA", "R9NODEB", udp_b);
     install_cluster_app_config(&home_a, udp_a, rpc_a, &cluster_token);
-    // #7 open_dashboard 走 DisabledBySwitch：显式停用 plugin_ui（gateway 侧
+    // open_dashboard 走 DisabledBySwitch：显式停用 plugin_ui（gateway 侧
     // open_dash_cfg_dir = <home>/workspace/config，runtime.rs 读开关在查 dll 之前），
     // 两种 dll 部署形态（在场/缺席）都确定性无窗口。Allow 臂的窗口行为机器相关，
     // 归 native_plugins_tests 单元层覆盖。
@@ -862,7 +862,7 @@ async fn r9_live_dual_node_peer_chat_full_chain_with_cluster_rpc_tool() {
     })
     .await;
 
-    // —— #7 open_dashboard：ack 是 mpsc fire-and-forget，无论下游 spawn 成败都回 ok。
+    // —— open_dashboard：ack 是 mpsc fire-and-forget，无论下游 spawn 成败都回 ok。
     // fixture 已显式停用 plugin_ui → POST 走 DisabledBySwitch 生产分支，确定性无窗口
     // （Allow 臂在 dll 缺席时会 fallback 开浏览器，在场时弹 WebView——机器相关，不在此覆盖）。
     {
@@ -889,7 +889,7 @@ async fn r9_live_dual_node_peer_chat_full_chain_with_cluster_rpc_tool() {
 }
 
 // ===========================================================================
-// #5 workflow message/event 触发驱动（2908-3078）
+// workflow message/event 触发驱动（2908-3078）
 // ===========================================================================
 
 /// 级联设计：
@@ -1037,7 +1037,7 @@ async fn r9_live_workflow_message_trigger_cascades_to_event_trigger() {
 }
 
 // ===========================================================================
-// #4 heartbeat 多臂（3146-3252）
+// heartbeat 多臂（3146-3252）
 // ===========================================================================
 
 /// 实例 a：BOOTSTRAP.md 存在 → 服务级 should_skip + handler 早退双双短路，
@@ -1170,7 +1170,7 @@ async fn r9_live_heartbeat_two_ticks_passthrough_then_heartbeat_ok_match() {
 }
 
 // ===========================================================================
-// #6 approval ask 规则链（194-274 + load_security_rules 371-506）
+// approval ask 规则链（194-274 + load_security_rules 371-506）
 // ===========================================================================
 
 /// 预种子 cron 驱动一轮 agent： LLM 脚本发出 write_file 工具调用，命中

@@ -73,14 +73,14 @@ pub struct ConversationTrace {
     /// Trace start time (RFC 3339).
     pub start_time: String,
     /// Total rounds of interaction = llm_turn 事件数（缺陷整改批次
-    /// D2：旧实现按事件总数代理——tool_call 密集的会话轮数被灌水）。
+    /// 旧实现按事件总数代理——tool_call 密集的会话轮数被灌水）。
     /// 旧轨迹（无 llm_turn 事件，agent 未发）诚实为 0。
     pub total_rounds: u32,
     /// Duration in milliseconds (first→last event span).
     pub duration_ms: i64,
     /// Tool steps in the conversation.
     pub tool_steps: Vec<ToolStep>,
-    /// llm_turn 事件时间戳序列（D3 事件级 before/after 切分的轮数分母）。
+    /// llm_turn 事件时间戳序列（事件级 before/after 切分的轮数分母）。
     pub round_ts: Vec<String>,
     /// Detected signals (empty = success).
     pub signals: Vec<String>,
@@ -94,7 +94,7 @@ pub struct ToolStep {
     /// Whether the step succeeded（D2 事件粒度 success_rate 的分子来源；
     /// 旧事件缺 ok 字段时诚实回 true——无从判定就不假造失败）。
     pub ok: bool,
-    /// Step duration in milliseconds（D2 步级 avg_duration 的样本）。
+    /// Step duration in milliseconds（步级 avg_duration 的样本）。
     pub duration_ms: i64,
     /// Step timestamp (RFC 3339, D3 事件级切分的锚点)。
     pub ts: String,
@@ -273,9 +273,9 @@ impl DeploymentMonitor {
     /// matching to find relevant traces, then computes before/after metrics.
     ///
     /// 缺陷整改批次 D1+D3：
-    /// - D1 分桶比较换解析序（`ts_before`：双侧可解析=时刻序，跨时区偏移
+    /// - 分桶比较换解析序（`ts_before`：双侧可解析=时刻序，跨时区偏移
     ///   正确；任一侧不可解析回落字符串序——不劣于旧实现）。
-    /// - D3 事件级切分——长命会话跨部署点不再整桶掺水。每条 matched
+    /// - 事件级切分——长命会话跨部署点不再整桶掺水。每条 matched
     ///   trace 的 tool_steps / round_ts 按 `ts_before(事件 ts, deploy_time)`
     ///   拆 ≤2 条子轨迹；子轨迹非空 = 有步或有轮（一侧无事件不计样本，
     ///   不再让「整条轨迹挂 before 名下」稀释 after 指标）。avg_rounds
@@ -705,7 +705,7 @@ fn parse_ts(s: &str) -> Option<chrono::DateTime<chrono::Local>> {
     nemesis_utils::ts_order::parse_rfc3339_local(s)
 }
 
-/// 事件/步时间戳与分界点的比较（D1/D3 共用）。
+/// 事件/步时间戳与分界点的比较（共用）。
 ///
 /// 双侧可解析 = 时刻序（跨时区偏移正确）；任一侧解析失败 = 回落字符串序
 /// （同偏移写入的时间戳字符串序 == 时刻序，正确性不劣于旧实现）。
@@ -745,7 +745,7 @@ pub fn normalize(before: f64, after: f64) -> f64 {
 
 /// Calculate average total rounds across traces.
 ///
-/// Matches Go's `avgRounds()`. total_rounds = llm_turn 计数（D2）——
+/// Matches Go's `avgRounds()`. total_rounds = llm_turn 计数——
 /// 旧轨迹无 llm_turn 事件时贡献 0（诚实无轮数，不拿 tool_call 数灌水）。
 pub fn avg_rounds(traces: &[&ConversationTrace]) -> f64 {
     if traces.is_empty() {

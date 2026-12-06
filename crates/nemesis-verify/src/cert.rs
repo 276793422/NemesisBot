@@ -1,13 +1,13 @@
 //! 证书与证书链（**v4：X.509 v3 解析 + 链验证**，Authenticode 对齐）。
 //!
-//! # 信任链（D4）
+//! # 信任链
 //! ```text
 //! 根私钥（离线，30y 自签）→ 根证书（默认不安装，SHA-256 指纹作编译期锚）
 //!   └签→ 发行锚 CA（10y，opt-in 可安装）→ leaf 代码签名证书（3y，EKU codeSigning）
 //!           └签→ exe（CMS SignedData 证书集带全链，P2）
 //! ```
 //!
-//! # 链终止条件（S4-2 根锚口径）
+//! # 链终止条件（根锚口径）
 //! **SHA-256(根证书 DER) == 编译期根锚指纹**。S0-4/S0-5 实证：嵌入根 ≠ 信任根
 //! （Windows 链引擎只认 Root store 中的自签根），全链嵌入只为链引擎提供终止点，
 //! 信任由锚指纹钉死——自方 verifier 恒锚定编译期根，与目标机安装状态无关。
@@ -20,7 +20,7 @@
 //! - AKI/SKI 匹配（两者在场时必须一致；X.509 扩展可省略，省略时跳过匹配）
 //! - 逐级 ECDSA-P256/SHA-256 签名（只认自家套件 `1.2.840.10045.4.3.2`）
 //! - 根必须自签（AKI==SKI 或 AKI 缺省 + 自签名验过）且 SHA-256(DER) 匹配锚
-//! - leaf 必带 codeSigning EKU `1.3.6.1.5.5.7.3.3`（D4）
+//! - leaf 必带 codeSigning EKU `1.3.6.1.5.5.7.3.3`
 //!
 //! # 签名验证字节口径
 //! 对证书 DER 中 **TBS 原始字节段**（byte-exact 切片，不重编码——防非规范 DER
@@ -28,7 +28,7 @@
 //!
 //! # 依赖
 //! `x509-cert` 0.2（re-export `der`/`spki`）声明式类型 + `p256` 原语；零字节级手撸
-//! DER（D8），零 C ABI。
+//! DER，零 C ABI。
 
 use der::asn1::{GeneralizedTime, ObjectIdentifier, OctetString, Utf8StringRef};
 use der::{Any, Decode, Encode, Header, Reader, SliceReader};
@@ -57,7 +57,7 @@ pub const OID_ECDSA_WITH_SHA256: ObjectIdentifier =
 pub const OID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
 /// secp256r1 / prime256v1（P-256 命名曲线参数）。
 pub const OID_P256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
-/// id-kp-codeSigning（D4 leaf 必带）。
+/// id-kp-codeSigning（leaf 必带）。
 pub const OID_EKU_CODE_SIGNING: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.3");
 /// id-at-commonName（2.5.4.3）。
@@ -84,7 +84,7 @@ pub struct Certificate {
     der: Vec<u8>,
 }
 
-/// 证书链验证错误（v4）。verify 层（S4-1）把它们映射进 `VerifyOutcome`。
+/// 证书链验证错误（v4）。verify 层把它们映射进 `VerifyOutcome`。
 #[derive(Debug, PartialEq)]
 pub enum ChainError {
     Empty,
@@ -106,7 +106,7 @@ pub enum ChainError {
     IssuerNotCa,
     /// BasicConstraints.pathLenConstraint 违规（签发者之下中间 CA 数超限）。
     PathLenExceeded,
-    /// leaf 缺 codeSigning EKU（D4）。
+    /// leaf 缺 codeSigning EKU。
     MissingCodeSigningEku,
 }
 
@@ -278,7 +278,7 @@ impl Certificate {
         Ok(now_unix >= nb && now_unix <= na)
     }
 
-    /// 是否带 codeSigning EKU（D4 leaf 必带）。
+    /// 是否带 codeSigning EKU（leaf 必带）。
     pub fn has_code_signing_eku(&self) -> Result<bool, ChainError> {
         let cert = self.parsed()?;
         match cert
@@ -396,7 +396,7 @@ pub fn verify_chain(
         return Err(ChainError::NoRootForIssuer);
     }
 
-    // leaf 职责约束：codeSigning EKU（D4）。
+    // leaf 职责约束：codeSigning EKU。
     if !chain[0].has_code_signing_eku()? {
         return Err(ChainError::MissingCodeSigningEku);
     }

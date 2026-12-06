@@ -75,7 +75,7 @@ impl BrowserSession {
         std::fs::create_dir_all(&profile_dir)
             .map_err(|e| format!("创建 profile 目录 {}: {e}", profile_dir.display()))?;
 
-        // F37（2026-11-15 六审）：孤儿收养——gateway 重启后注册表为空，但旧
+        // （2026-11-15 六审） 孤儿收养——gateway 重启后注册表为空，但旧
         // 窗口仍在屏上持有 profile（D13「不杀窗」契约的副产品）。直接 spawn
         // 撞单实例墙：二号进程把 URL 转发给旧实例后自退，被预清理删掉的
         // DevToolsActivePort 永不重写 → 120s 假超时 + 屏上留下不可管理的
@@ -189,7 +189,7 @@ impl BrowserSession {
             .spawn()
             .map_err(|e| format!("启动浏览器 {}: {e}", executable.display()))?;
         let pid = child.id().unwrap_or(0);
-        // F29（2026-11-15 五审）：stale 端口文件闸的判定起点（须早于浏览器
+        // （2026-11-15 五审） stale 端口文件闸的判定起点（须早于浏览器
         // 写文件——spawn 前取，新浏览器写入的 mtime 必然晚于此）。
         let spawn_wall_start = std::time::SystemTime::now();
 
@@ -208,7 +208,7 @@ impl BrowserSession {
         // 等 relaunch 形态把启动参数转发给接力进程后退出原始进程（11-23
         // 现场：DevTools listening 已就绪、窗口开屏，被「提前退出」误杀）。
         // 终裁（2026-11-23 relaunch 修复 A）：装配端口仍活 = 同端口接力成
-        // 功 → 转 3s 端口探针（F37 收养同款投影语义，不置位）；端口死 =
+        // 功 → 转 3s 端口探针（收养同款投影语义，不置位）；端口死 =
         // 置位（ms 级，F27 手关投影不劣化——不设等待窗口）。换端口接力形
         // 态 = 诚实死当 + warn（driver 端口运行期不可换）：重新点「启动」
         // 由收养臂按新端口接管，可恢复不假活。kill_on_drop 缺省 false——
@@ -285,7 +285,7 @@ impl BrowserSession {
                 return Err($msg);
             }};
         }
-        // fresh 闸闭包（F29，2026-11-15 五审）：stale 端口文件闸——上方预
+        // fresh 闸闭包（2026-11-15 五审）：stale 端口文件闸——上方预
         // 清理 remove 失败（AV/索引器瞬时句柄，Windows 常态）时旧文件残留，
         // 会被误读成新端口 → wait_for_endpoint 撞死端口失败 → 杀掉健康新
         // 浏览器 + 误导性报错。只认 spawn 起点之后写入的文件；metadata 瞬时
@@ -431,7 +431,7 @@ impl BrowserSession {
         &self.driver
     }
 
-    /// 仅测试构造（F27/F28 回归锁）：不走真 spawn。is_alive 语义由 exited
+    /// 仅测试构造（回归锁）：不走真 spawn。is_alive 语义由 exited
     /// 旗标与端口探测臂决定（exited=true 短路 false；false + 假 HTTP 端口
     /// = true）。
     #[cfg(test)]
@@ -465,7 +465,7 @@ impl BrowserSession {
     /// tab 注册表快照 + 工作指针/附着/加载态徽标投影。
     pub async fn tabs_snapshot(&self) -> Result<Vec<Value>, String> {
         let tabs = self.driver.list_tabs().await?;
-        // F31（2026-11-15 五审）：死连接缓存 GC——close_tab 加入工具面后
+        // （2026-11-15 五审） 死连接缓存 GC——close_tab 加入工具面后
         // driver.close_tab 自摘连接，但用户手关 tab 不走工具面，其缓存
         // conn 永不触发 act 失败摘除（tab 没了就不会再 act），长寿命会话
         // 反复开关 tab = 死 socket 堆积。快照心跳点 retain GC 保留兜底
@@ -627,7 +627,7 @@ impl BrowserSession {
     /// None（人面调用）不归因。
     pub async fn act(&self, action: &WebAction, caller: Option<&str>) -> Result<Value, String> {
         let tab = self.require_working_tab()?;
-        // F34（2026-11-15 六审）：工作 tab 被用户手关 = 死指针。act 撞死
+        // （2026-11-15 六审） 工作 tab 被用户手关 = 死指针。act 撞死
         // target 报传输层错误（ws connect 404 / connection closed），而模型
         // 无自恢复面（attach 点名是 Dashboard 用户专属语义）——不预检则
         // 每次尝试都撞传输层错误死循环。tab 不在存活列表 = 清指针 + 诚实
@@ -647,13 +647,13 @@ impl BrowserSession {
             }
             Err(_) => None,
         };
-        // F35（2026-11-15 六审）：operating 徽标 RAII——act 的 future 被
+        // （2026-11-15 六审） operating 徽标 RAII——act 的 future 被
         // cancel（任务 abort）或 panic 时 set_operating(false) 恒执行，
         // 「AI 操作中」徽标不再永久卡死。
         let _operating = OperatingGuard(self);
         let result = self.driver.act(&tab, action).await;
         if result.is_err() {
-            // F13：失败摘连接缓存（tab 手关/半开死后不再每次撞 30s 超时）。
+            // 失败摘连接缓存（tab 手关/半开死后不再每次撞 30s 超时）。
             self.driver.evict_conn(&tab);
         }
         // 归因 diff（堵洞②）：act 窗口内新增 target 归属调用方。bot 面
@@ -788,7 +788,7 @@ impl BrowserSession {
             "port": self.port,
             "started_at": self.started_at.to_rfc3339(),
             "pid": self.pid,
-            // F27（2026-11-15 五审）：死当投影——用户手关窗口（共享驾驶的
+            // （2026-11-15 五审） 死当投影——用户手关窗口（共享驾驶的
             // 常态操作）后 reaper ms 级置位，summary 同步可读。前端凭此渲染
             // 「已退出」置灰 + 跳过死实例轮询；没有这个字段，死实例卡恒
             // 绿点「运行中」、点名面板 tabs 恒「读取中…」（拉取失败被吞）。
@@ -807,7 +807,7 @@ async fn tab_project(t: &TabInfo, working: Option<&str>, session: &BrowserSessio
         match session.driver().tab_ready_state(&t.id).await {
             Ok(s) => s,
             Err(_) => {
-                // F13 同族（三审补）：快照路径失败同样摘死连接——连接死透时
+                // 同族（三审补）：快照路径失败同样摘死连接——连接死透时
                 // 只摘缓存才能让下轮 2s 跟随重连复活；导航窗口内的瞬时失败
                 // 摘后重连自愈（几 ms），比死连接粘着恒 unknown 好。
                 session.driver().evict_conn(&t.id);
@@ -867,7 +867,7 @@ pub(crate) fn tab_list_row(t: &TabInfo) -> String {
     format!("「{}」{} ({})", t.title, t.url, t.id)
 }
 
-/// operating 徽标 RAII 守卫（F35，2026-11-15 六审）：析构恒摘旗标——
+/// operating 徽标 RAII 守卫（2026-11-15 六审）：析构恒摘旗标——
 /// act future 被 cancel（任务 abort）或 panic 两条非正常退出路径都安全，
 /// 「AI 操作中」徽标不再永久卡死（旧写法 set_operating(true)…(false) 在
 /// 取消点跳过 false 臂）。
@@ -905,7 +905,7 @@ fn pid_targetable(pid: u32) -> bool {
 
 /// 进程是否还活着（强杀前的窗口期判定）。
 fn process_alive(pid: u32) -> bool {
-    // F36（2026-11-15 六审）：pid=0 是保留值——Windows tasklist 语义查不到
+    // （2026-11-15 六审） pid=0 是保留值——Windows tasklist 语义查不到
     // （System Idle Process 占 0）；Unix kill(0,0) 语义是「探测本进程组」
     // 恒真。spawn 竞态的 unwrap_or(0) 与收养会话（孤儿收养 pid 未知=0）
     // 都不许被误判成活进程（收养会话靠 exited 探针旗标判活，不走这里）。
@@ -942,7 +942,7 @@ fn process_alive(pid: u32) -> bool {
 
 /// 强杀进程（优雅关闭超时后的兜底）。
 fn kill_process(pid: u32) {
-    // F36（2026-11-15 六审）：pid=0 禁杀——Unix `kill(0, SIGKILL)` 的语义是
+    // （2026-11-15 六审） pid=0 禁杀——Unix `kill(0, SIGKILL)` 的语义是
     // 「信号发给整个进程组」= 网关自己被杀（不是杀不动，是杀反了）。可达
     // 路径：spawn 竞态 `child.id().unwrap_or(0)` → fail! 兜底；收养会话
     // （pid=0）close 的强杀兜底臂。0 号一律诚实 no-op。
@@ -976,7 +976,7 @@ unsafe extern "C" {
 
 /// 读文件尾部 N 行（spawn 失败诊断现场）。
 ///
-/// F30（2026-11-15 五审）：字节读 + UTF-8 lossy——旧 `read_to_string` 严格
+/// （2026-11-15 五审） 字节读 + UTF-8 lossy——旧 `read_to_string` 严格
 /// UTF-8，中文 Windows 上浏览器 stderr 是本地代码页（GBK）→ 读取 Err →
 /// 尾部静默变空串，「浏览器进程提前退出」恰恰在最需要诊断现场的时刻丢
 /// 现场。非 UTF-8 字节 lossy 替换（ASCII 骨架——路径/URL/错误码——保真，

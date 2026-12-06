@@ -42,7 +42,7 @@ pub enum LoopStatus {
     Parked,
     /// agent `loop_finish` 收尾。
     Done,
-    /// 预留（P1 无生产写入点）。
+    /// 预留（无生产写入点）。
     Failed,
 }
 

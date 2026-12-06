@@ -212,7 +212,7 @@ fn corpus() -> Vec<(&'static str, &'static str, String, bool)> {
         false,
     );
     // ── slack_token ──
-    // L4 regex 三段（xoxb-数字-值）对四段 docs 占位结构性不命中（四段形态
+    // regex 三段（xoxb-数字-值）对四段 docs 占位结构性不命中（四段形态
     // 的豁免面在 DLP validator，见 dlp_placeholder_forms_demoted）。
     g(
         &mut c,
@@ -621,7 +621,7 @@ fn corpus() -> Vec<(&'static str, &'static str, String, bool)> {
     c
 }
 
-/// L4 矩阵主锁：逐格断言 `has_matches == expect`。期望翻转一格即红——
+/// 矩阵主锁：逐格断言 `has_matches == expect`。期望翻转一格即红——
 /// 豁免表判据被误删/放宽/收紧都会在此暴露。
 #[test]
 fn l4_corpus_matrix() {

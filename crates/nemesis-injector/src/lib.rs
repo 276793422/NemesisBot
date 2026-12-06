@@ -149,14 +149,27 @@ fn validate_dll_path(dll_path: &str) -> Result<(), InjectError> {
     Ok(())
 }
 
-/// 读远程进程的 OEP（ImageBase + PE AddressOfEntryPoint）。
-fn get_remote_oep(hp: HANDLE) -> Result<u64, InjectError> {
+/// 读远程进程 PEB 的 `ImageBaseAddress`（初始映像 = 主模块 exe 基址，x64 PEB
+/// +0x10）。
+///
+/// 内核创建进程时写入、不依赖用户态 loader——进程启动窗口内（ToolHelp 模块
+/// 快照可能只有一条 ntdll.dll 的状态）该值已有效。WOW64(x86) 目标下 PEB64
+/// 的该字段同样指 32 位 exe 基址（内核写初始映像基址不分位数）。
+///
+/// 注入路径（OEP 定位）与 ziwei 目标选择路径（主模块身份核对）共用本实现
+/// （单一真相源）。
+///
+/// # Safety
+///
+/// `hp` 必须是以 `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ` 权限
+/// 打开的合法进程句柄——本函数对其解引用读远程内存。
+pub unsafe fn remote_image_base(hp: HANDLE) -> Result<u64, InjectError> {
     unsafe {
         let mut pbi = ProcessBasicInfo::default();
         let mut ret: u32 = 0;
         if NtQueryInformationProcess(
             hp,
-            0,
+            0, // ProcessBasicInformation
             &mut pbi as *mut _ as *mut _,
             std::mem::size_of::<ProcessBasicInfo>() as u32,
             &mut ret,
@@ -179,6 +192,15 @@ fn get_remote_oep(hp: HANDLE) -> Result<u64, InjectError> {
         {
             return Err(InjectError::ReadPeb);
         }
+        Ok(image_base)
+    }
+}
+
+/// 读远程进程的 OEP（ImageBase + PE AddressOfEntryPoint）。
+fn get_remote_oep(hp: HANDLE) -> Result<u64, InjectError> {
+    let image_base = unsafe { remote_image_base(hp) }?;
+    unsafe {
+        let mut done: usize = 0;
         let mut hdr = [0u8; 0x40];
         if ReadProcessMemory(
             hp,

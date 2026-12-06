@@ -945,5 +945,134 @@ pub fn is_conversation_role(role: &str) -> bool {
     r.is_empty() || r == "conversation"
 }
 
+// ---------------------------------------------------------------------------
+// 敏感级路由（智能与路由批）：请求敏感级信号 × 模型 data_class 声明
+// ---------------------------------------------------------------------------
+
+/// 请求敏感级：入站聊天文本经 DLP + 凭据扫描产出的信号，
+/// 表达「这条请求携带多敏感的数据」。信号计算在 nemesis-agent
+/// （`chat_guard_scan::request_sensitivity_with`——双扫描器组合核同纪律），
+/// 判定原语在本模块（与模型声明面同文件防漂移）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RequestSensitivity {
+    /// 无命中 / 仅低置信命中（误报面保护，W1 #26 风险点 3 同口径）。
+    Low,
+    /// Medium/High 置信的 Medium 级 DLP 命中（如 `password=` 键值形态）。
+    Medium,
+    /// 凭据扫描命中（凭据模式高置信设计）或 Medium/High 置信的
+    /// High/Critical 级 DLP 命中（私钥/AWS key/JWT 等固定前缀结构）。
+    High,
+}
+
+impl RequestSensitivity {
+    /// 显示/文案形态（拒绝文案与测试断言共用，单一真相源）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RequestSensitivity::Low => "low",
+            RequestSensitivity::Medium => "medium",
+            RequestSensitivity::High => "high",
+        }
+    }
+}
+
+/// 模型数据类别声明：`model_list[]` 条目 `data_class` 键，声明该
+/// 模型**允许处理**的最高数据敏感级。缺省（键缺席）= 不设限（旧行为
+/// 字节兼容——只有显式声明的条目才受路由闸约束）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DataClass {
+    /// 仅公开数据（网页抓取总结等）。
+    Public,
+    /// 内部数据及以下。
+    Internal,
+    /// 最高档：敏感/机密数据（本地模型或合规审核过的端点）。
+    Sensitive,
+}
+
+impl DataClass {
+    /// 落盘/显示形态（canonical 小写；写入侧归一与读取侧解析共用）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DataClass::Public => "public",
+            DataClass::Internal => "internal",
+            DataClass::Sensitive => "sensitive",
+        }
+    }
+}
+
+/// 请求敏感级 → 最低允许 `data_class`（判定单一真相源）：
+/// Low→Public、Medium→Internal、High→Sensitive。
+pub fn required_data_class(level: RequestSensitivity) -> DataClass {
+    match level {
+        RequestSensitivity::Low => DataClass::Public,
+        RequestSensitivity::Medium => DataClass::Internal,
+        RequestSensitivity::High => DataClass::Sensitive,
+    }
+}
+
+/// 放行判定：模型 `data_class` 声明是否接受该请求级。`None`（条目未
+/// 声明）= 不设限恒放行；`Some(c)` = `c >= required_data_class(level)`。
+pub fn data_class_admits(class: Option<DataClass>, level: RequestSensitivity) -> bool {
+    match class {
+        None => true,
+        Some(c) => c >= required_data_class(level),
+    }
+}
+
+/// 解析 `model_list[]` 中活跃模型条目的 `data_class` 声明。条目
+/// 匹配复用 [`find_model_entry`]（六层匹配）；键缺席 = `None`（不设限，
+/// 旧行为字节兼容）。读取端宽容纪律（[`resolve_active_tier`] 同款）：
+/// trim + 大小写折叠后解析，非法值照落 `None`（不设限 = 放行侧缺省，
+/// 路由闸宁可放过不误伤正常对话）。
+pub fn resolve_model_data_class(cfg: &serde_json::Value, active_alias: &str) -> Option<DataClass> {
+    parse_data_class_field(find_model_entry(cfg, active_alias)?)
+}
+
+/// 扫描全表返回该敏感级下**达标**的模型名清单（data_class 放行该级
+/// 的条目，含未声明条目；按 model_list 数组序）。拒绝文案的「可切模型」
+/// 提示与测试断言共用（`model` 字段原值）。直接按条目本体解析（不走
+/// [`resolve_model_data_class`] 的六层匹配——同名条目互不串）。
+pub fn eligible_models_for_sensitivity(
+    cfg: &serde_json::Value,
+    level: RequestSensitivity,
+) -> Vec<String> {
+    let Some(arr) = cfg.get("model_list").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter(|m| data_class_admits(parse_data_class_field(m), level))
+        .filter_map(|m| m.get("model").and_then(|v| v.as_str()))
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// 条目内 `data_class` 字段解析（[`resolve_model_data_class`] 与
+/// [`eligible_models_for_sensitivity`] 共用的最后一公里）。
+fn parse_data_class_field(entry: &serde_json::Value) -> Option<DataClass> {
+    let s = entry.get("data_class")?.as_str()?;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "public" => Some(DataClass::Public),
+        "internal" => Some(DataClass::Internal),
+        "sensitive" => Some(DataClass::Sensitive),
+        _ => None,
+    }
+}
+
+/// 模型数据驻留区域声明：`model_list[]` 条目 `region` 键（如
+/// `"cn"` / `"eu"` / `"local"`——运营者对端点数据驻留地的事实申报）。
+/// 条目匹配复用 [`find_model_entry`]（六层匹配）；键缺席/空串 =
+/// `None`（**未申报**——residency 闸开启时未申报 ≠ 放行，是「目的地
+/// 未知」按违规处置并提示申报流程；与 data_class 的「未声明=不设限」
+/// 极性相反，因为申报本身就是这条管控面的核心动作）。解析只 trim +
+/// 非空判断，区域值原样返回（允许集比对在闸内大小写不敏感）。
+pub fn resolve_model_region(cfg: &serde_json::Value, active_alias: &str) -> Option<String> {
+    let entry = find_model_entry(cfg, active_alias)?;
+    let s = entry.get("region")?.as_str()?.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests;

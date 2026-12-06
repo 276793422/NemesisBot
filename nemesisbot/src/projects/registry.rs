@@ -69,7 +69,7 @@ pub struct ProjectEntry {
     /// undo 对 extra_dirs 的变更无回退网，文件树可见性不在多根范围。
     #[serde(default)]
     pub extra_dirs: Vec<String>,
-    /// B38 孤儿组老化：**首次观测到目录缺失**的时间戳（RFC3339，本地时区
+    /// 孤儿组老化：**首次观测到目录缺失**的时间戳（RFC3339，本地时区
     /// 同 created_at）。`#[serde(default)]` 老条目/存活条目零迁移（None）。
     /// 语义：sweep 只在启动装配跑——目录存在 = 清除（复活面是目录存在性
     /// 检查，非一次性快照：TTL 内恢复自动归零）；目录缺失 + None = 记现在；
@@ -334,7 +334,7 @@ pub fn set_project_trust(path: &Path, id: &str, trusted: bool) -> Result<Project
     Ok(updated)
 }
 
-/// 校验附加放行目录（D3 add_dir 入参）：非空、绝对、存在且为目录、canonical
+/// 校验附加放行目录（add_dir 入参）：非空、绝对、存在且为目录、canonical
 /// 后与主 workspace 任何重叠拒绝；与项目主根/已有 extra_dir **精确相等 =
 /// 共享放行**、**嵌套（祖先/后代）拒绝**（围栏嵌套歧义禁令）。规则单一化
 /// （2026-11-25 用户裁决）：精确相等共享是合法工作流（同一资产目录挂多个
@@ -467,7 +467,7 @@ pub fn find_project(path: &Path, id: &str) -> Option<ProjectEntry> {
 /// sweep 结果：`(本轮新标记 missing_since 的条目, 老化解除分组的条目)`。
 pub type MissingSweep = (Vec<ProjectEntry>, Vec<ProjectEntry>);
 
-/// B38 孤儿组老化 sweep（启动装配期一次）：按**目录存在性**逐条判定——
+/// 孤儿组老化 sweep（启动装配期一次）：按**目录存在性**逐条判定——
 /// 存在 = 清除 `missing_since`（复活）；缺失 + 无戳 = 记现在（首次观测）；
 /// 缺失 + 超 `ttl_secs` = 条目从注册表移除（与手动 remove 同语义：只解除
 /// 分组，会话/项目目录内文件零删除；重新注册同名项目自动重新收编）。

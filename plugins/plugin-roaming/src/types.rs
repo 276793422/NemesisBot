@@ -197,7 +197,7 @@ pub fn valid_iroh_id(s: &str) -> Result<(), String> {
 
 /// 成员拨号地址（`iroh:<hex>@<relay>`；成员 relay_url 空回落 fallback——
 /// 宿主 rendezvous.rs 同名函数镜像，M3 客户端面收编后为插件内唯一形态）。
-/// M2 阶段仅 tests 消费（cdylib 不导出纯 Rust fn）。
+/// 阶段仅 tests 消费（cdylib 不导出纯 Rust fn）。
 #[allow(dead_code)]
 pub fn member_dial_address(m: &RendezvousMember, fallback_relay_url: &str) -> String {
     let relay = if m.relay_url.is_empty() {

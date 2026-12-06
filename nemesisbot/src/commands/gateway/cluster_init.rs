@@ -639,45 +639,52 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
         let mandate_cfg = &cluster_app_cfg.mandate;
         let mandate_key =
             nemesis_cluster::roaming::mandate::load_or_generate_mandate_key(&mandate_ws);
-        match mandate_key {
-            Ok(kf) => {
-                // peers.toml [node].pubkey 与运行时密钥的 mismatch warn 在
-                // set_mandate_pubkey 内部（槽位现值 = Cluster::new 种入的
-                // 静态声明）。
-                cluster.set_mandate_pubkey(kf.public_key.clone());
-                if mandate_cfg.sign_enabled {
-                    match nemesis_cluster::roaming::mandate::MandateSigner::from_key_file(
-                        &kf,
-                        mandate_cfg.allowlist_or_unlimited(),
-                        mandate_cfg.window_secs,
-                        mandate_cfg.max_tokens,
-                        mandate_cfg.max_tool_calls,
-                    ) {
-                        Ok(signer) => {
-                            let signer = std::sync::Arc::new(signer);
-                            if let Some(client) = rpc_client.as_ref() {
-                                client.set_mandate_signer(signer.clone());
-                                info!(
-                                    "[Gateway] mandate 签名器就绪（key_fp={}，window={}s，allowlist={}）",
-                                    signer.key_fp,
-                                    mandate_cfg.window_secs,
-                                    match mandate_cfg.allowlist_or_unlimited() {
-                                        Some(list) => list.join(","),
-                                        None => "不限".to_string(),
-                                    }
-                                );
+        // kf 留给 #34 节点签名段复用（同钥一次 IO——二次 load-or-generate
+        // 语义幂等但多一次读，没必要）。
+        let mandate_kf: Option<nemesis_cluster::roaming::mandate::MandateKeyFile> =
+            match mandate_key {
+                Ok(kf) => {
+                    // peers.toml [node].pubkey 与运行时密钥的 mismatch warn 在
+                    // set_mandate_pubkey 内部（槽位现值 = Cluster::new 种入的
+                    // 静态声明）。
+                    cluster.set_mandate_pubkey(kf.public_key.clone());
+                    if mandate_cfg.sign_enabled {
+                        match nemesis_cluster::roaming::mandate::MandateSigner::from_key_file(
+                            &kf,
+                            mandate_cfg.allowlist_or_unlimited(),
+                            mandate_cfg.window_secs,
+                            mandate_cfg.max_tokens,
+                            mandate_cfg.max_tool_calls,
+                        ) {
+                            Ok(signer) => {
+                                let signer = std::sync::Arc::new(signer);
+                                if let Some(client) = rpc_client.as_ref() {
+                                    client.set_mandate_signer(signer.clone());
+                                    info!(
+                                        "[Gateway] mandate 签名器就绪（key_fp={}，window={}s，allowlist={}）",
+                                        signer.key_fp,
+                                        mandate_cfg.window_secs,
+                                        match mandate_cfg.allowlist_or_unlimited() {
+                                            Some(list) => list.join(","),
+                                            None => "不限".to_string(),
+                                        }
+                                    );
+                                }
                             }
+                            Err(e) => warn!(
+                                "[Gateway] mandate 签名器构造失败（出站不签名，B 端 verify 对缺失放行）: {e}"
+                            ),
                         }
-                        Err(e) => warn!(
-                            "[Gateway] mandate 签名器构造失败（出站不签名，B 端 verify 对缺失放行）: {e}"
-                        ),
                     }
+                    Some(kf)
                 }
-            }
-            Err(e) => warn!(
-                "[Gateway] mandate 密钥不可用（本节点不签名不宣告公钥；对端 verify 模式对缺失放行）: {e}"
-            ),
-        }
+                Err(e) => {
+                    warn!(
+                        "[Gateway] mandate 密钥不可用（本节点不签名不宣告公钥；对端 verify 模式对缺失放行）: {e}"
+                    );
+                    None
+                }
+            };
         // mode 词表声明为「未知值按 verify 处理 + WARN（装配期）」——
         // verify 是保守缺省，但用户想配 require（严格档）写错字时静默落
         // verify 是 fail-open 方向的静默降级，必须 loud 可见（对齐
@@ -699,6 +706,70 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
         });
         if mandate_cfg.resolve_mode() == nemesis_cluster::config_loader::MandateMode::Require {
             info!("[Gateway] mandate B 端 posture=require（缺失 mandate 的旧节点任务将被拒绝）");
+        }
+
+        // --- #34：节点签名（传输层短效令牌——每请求 P2P 自签）装配 ---
+        // A 端签名器注入 RpcClient（dispatch 咽喉每请求签，密钥复用
+        // mandate_key.json）；B 端 NodeSigPolicy 注入 RpcServer（dispatch
+        // 单一漏斗验签，TOFU 钉存复用 trust.toml mandate 面）。mode=off 时
+        // 也显式装配——None 语义是 verify，必须显式 Off 才能关。任何失败
+        // 只降级 + warn，不阻断 cluster 启动。
+        {
+            let node_sig_cfg = &cluster_app_cfg.node_sig;
+            let node_sig_ws = home.join("workspace");
+            // mode 词表未知值 loud WARN（mandate 同款——写错字静默落 verify
+            // 是 fail-open 方向的静默降级）。
+            {
+                let normalized = node_sig_cfg.mode.trim().to_lowercase();
+                if !normalized.is_empty()
+                    && !matches!(normalized.as_str(), "off" | "verify" | "require")
+                {
+                    warn!(
+                        "[Gateway] node_sig mode 未知值 '{}'，按 verify 处理（词表：off | verify | require）",
+                        node_sig_cfg.mode
+                    );
+                }
+            }
+            // A 端：签名器（sign_enabled 闸；密钥复用 mandate_kf——同钥一次
+            // IO；密钥不可用 = 不签名 + warn，mandate 失败臂已统一告警）。
+            if node_sig_cfg.sign_enabled {
+                match mandate_kf
+                    .as_ref()
+                    .map(nemesis_cluster::roaming::node_sig::NodeSigSigner::from_key_file)
+                {
+                    Some(Ok(signer)) => {
+                        if let Some(client) = rpc_client.as_ref() {
+                            info!(
+                                "[Gateway] 节点签名器就绪（key_fp={}，window={}s）",
+                                signer.key_fp, node_sig_cfg.window_secs
+                            );
+                            client.set_node_sig_signer(std::sync::Arc::new(signer));
+                        }
+                    }
+                    Some(Err(e)) => warn!(
+                        "[Gateway] 节点签名器构造失败（出站不签名，对端 verify 对缺失放行）: {e}"
+                    ),
+                    None => warn!(
+                        "[Gateway] 节点签名密钥不可用（复用 mandate_key.json，见上方 mandate 密钥告警；出站不签名）"
+                    ),
+                }
+            }
+            // B 端：验签策略注入 RpcServer（live 槽——装配晚于 start 也生效；
+            // cluster.rpc_server() 缺席 = server 未启动，诚实跳过）。
+            if let Some(server) = cluster.rpc_server() {
+                server.set_node_sig_policy(nemesis_cluster::roaming::node_sig::NodeSigPolicy::new(
+                    node_sig_ws,
+                    node_sig_cfg.resolve_mode(),
+                    node_sig_cfg.window_secs,
+                ));
+                if node_sig_cfg.resolve_mode()
+                    == nemesis_cluster::config_loader::NodeSigMode::Require
+                {
+                    info!(
+                        "[Gateway] 节点签名 B 端 posture=require（缺失签名的旧节点请求将被拒绝）"
+                    );
+                }
+            }
         }
 
         // --- /-（看板项目档案 goal）：分块档案传输栈 ---
@@ -1200,6 +1271,47 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                 }
                 Err(e) => warn!(
                     "[Gateway] agent_migrate_commit handler registration skipped: {}",
+                    e
+                ),
+            }
+        }
+
+        // --- 处置联动 pause/resume 通知 handler（批一，全员注册）---
+        // 任何节点都是通知接收方（与 asset/migrate 同款「每节点都注册」纪
+        // 律）：worker 收到 = 自己的暂停注册表进人；master 收到 = 派发闸/
+        // claim 闸数据源更新 +（board_comment 旗标开）代挂看板评论。
+        // security_response × compliance 双闸（批 0 编译裁剪）：cluster 闸
+        // 由本文件装配上下文继承，此处补 security × compliance。
+        #[cfg(all(feature = "security", feature = "compliance"))]
+        {
+            let pause_handler = crate::security_response::build_pause_handler(
+                cluster.clone(),
+                #[cfg(feature = "board")]
+                board_store.clone(),
+                common::config_path(&home),
+            );
+            let resume_handler = crate::security_response::build_resume_handler(cluster.clone());
+            match cluster.register_rpc_handler(
+                nemesis_cluster::cluster::ACTION_SECURITY_WORKER_PAUSE,
+                pause_handler,
+            ) {
+                Ok(()) => {
+                    info!("[Gateway] Registered security_worker_pause handler (#56 处置联动通知)")
+                }
+                Err(e) => warn!(
+                    "[Gateway] security_worker_pause handler registration skipped: {}",
+                    e
+                ),
+            }
+            match cluster.register_rpc_handler(
+                nemesis_cluster::cluster::ACTION_SECURITY_WORKER_RESUME,
+                resume_handler,
+            ) {
+                Ok(()) => {
+                    info!("[Gateway] Registered security_worker_resume handler (#56 处置联动通知)")
+                }
+                Err(e) => warn!(
+                    "[Gateway] security_worker_resume handler registration skipped: {}",
                     e
                 ),
             }

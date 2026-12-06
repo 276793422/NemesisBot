@@ -632,7 +632,7 @@ fn open_resolve_session_root_vs_main_workspace() {
     assert_eq!(t.path, proj.path().join("note.md"));
     assert!(t.exists);
 
-    // 锚链跨根：项目根没有的文件回落主 workspace 命中（B1 根修回归锁）。
+    // 锚链跨根：项目根没有的文件回落主 workspace 命中（根修回归锁）。
     let t = resolve_click_target(
         proj.path().to_str().unwrap(),
         ws.path().to_str().unwrap(),

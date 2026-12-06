@@ -178,7 +178,7 @@ fn subscribe_log_reports_post_subscription_total() {
 }
 
 // —— msg_class 检测网自证锁（2026-11-21 msg_class 架构 B2/B3，§11）——
-// 三条逃逸路（B3 收窄标记表）× panic 态 + warn 态放行 + 纯净 User 放行。
+// 三条逃逸路（收窄标记表）× panic 态 + warn 态放行 + 纯净 User 放行。
 
 /// panic 态：User class + 任一内部形状标记 → 当场炸（catch_unwind 断言，
 /// 不污染进程）。三臂覆盖标记表三族：channel=system / sender 前缀 /

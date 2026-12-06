@@ -483,7 +483,7 @@ async fn plan_rejection_message_names_actual_products_dir() {
     );
 }
 
-// legacy 键支撑（D21）：override 臂要求 plan_products_dir_for 走 fallback
+// legacy 键支撑：override 臂要求 plan_products_dir_for 走 fallback
 // （resolve_session_home None）——legacy 不分配档永不带锚，唯一化防同进程
 // 其他测试的 singleton 残留干扰。
 fn unique_legacy_key(tag: &str) -> String {

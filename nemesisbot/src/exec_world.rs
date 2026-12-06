@@ -47,6 +47,44 @@ use std::sync::Arc;
 
 use nemesis_config::ConfigHandle;
 
+/// #32 可验证执行体凭据（2026-12-05，feature=security 门控）：凭据签发钩子
+/// 构造——每次 spawn 现签短效 token（workspace 指纹绑定 + jti 单调），token
+/// 与验证公钥经 issuer 返回的 env 对清单进子进程 env。签名钥 =
+/// `nemesis_security::executor_credential::process_signing_key()`（进程级
+/// 临时钥，per-call 本文件两构造点与 persistent `agents/runtime.rs` 装配
+/// 共用同一钥；进程重启即换钥，旧凭据自然失效）。装配期打一条 info 日志
+/// （钥/工作区**指纹**——不带任何密钥材料）。ttl=0 已在装配入口钳回缺省，
+/// 本函数假定 >0。
+#[cfg(all(feature = "security", feature = "compliance"))]
+fn build_executor_credential_issuer(
+    workspace_dir: &Path,
+    ttl_secs: u64,
+) -> nemesis_agent::CredentialIssuer {
+    use nemesis_security::executor_credential as ec;
+    let key_fp_full = nemesis_security::signature::compute_fingerprint(&ec::public_key_b64(
+        ec::process_signing_key(),
+    ));
+    let key_fp16 = &key_fp_full[..16];
+    let ws_fp = ec::workspace_fingerprint(workspace_dir);
+    tracing::info!(
+        key_fp = %key_fp16,
+        workspace_fp = ?ws_fp,
+        ttl_secs,
+        "[Executor] 可验证凭据签发就绪（Ed25519，进程内临时钥；spawn 时刻 \
+         验签 + workspace 绑定，验证失败 fail-closed）"
+    );
+    let workspace = workspace_dir.to_path_buf();
+    Arc::new(move || {
+        let signing = ec::process_signing_key();
+        let token = ec::issue(signing, &workspace, ttl_secs)?;
+        let pubkey = ec::public_key_b64(signing);
+        Ok(vec![
+            (ec::ENV_TOKEN.to_string(), token),
+            (ec::ENV_PUBKEY.to_string(), pubkey),
+        ])
+    })
+}
+
 /// （三方复评）：**常驻执行体侧**的隔离策略判读（supervisor
 /// spawn/execute 决策消费；三轮复查修正措辞——per-call 通道
 /// **不消费本结构**，见下「与 per-call 侧的关系」）。
@@ -294,6 +332,36 @@ pub fn build_executor_channel_with_extra_roots(
         if enabled && !patterns.is_empty() {
             Some(patterns)
         } else {
+            None
+        }
+    };
+
+    // #32 可验证凭据装配读（2026-12-05，feature=security 门控）：typed 读
+    // executor 段两新键（credential 缺省 true = 安全缺省；ttl 缺省 90000 =
+    // 25h）。ttl=0 → 响亮 WARN + 钳回缺省（不炸子系统，对齐 security.level
+    // 非法值回落先例）。**装配期快照**（与 restrict_child / deny_patterns
+    // 同点同源——重启生效；spawn 签发钥是进程级，改 ttl 需 agent 重启重建
+    // 通道）。
+    #[cfg(all(feature = "security", feature = "compliance"))]
+    let credential_issuer: Option<nemesis_agent::CredentialIssuer> = {
+        let ec_cfg = config_handle.read().executor.clone().unwrap_or_default();
+        let ttl = if ec_cfg.credential_ttl_secs == 0 {
+            tracing::warn!(
+                "[Executor] executor.credential_ttl_secs=0 非法（0 = 凭据立即过期，\
+                 每次 spawn 都会被拒），钳回缺省 {}s",
+                nemesis_security::executor_credential::DEFAULT_TTL_SECS
+            );
+            nemesis_security::executor_credential::DEFAULT_TTL_SECS
+        } else {
+            ec_cfg.credential_ttl_secs
+        };
+        if ec_cfg.credential {
+            Some(build_executor_credential_issuer(workspace_dir, ttl))
+        } else {
+            tracing::info!(
+                "[Executor] executor.credential=false：凭据 env 不注入，子进程 \
+                 spawn 时刻跳过校验（兼容/显式关闭语义）"
+            );
             None
         }
     };
@@ -747,6 +815,13 @@ pub fn build_executor_channel_with_extra_roots(
                 .with_protect_log_tree_child(protect_log_tree_child)
                 .with_deny_patterns(deny_patterns_child.clone())
                 .with_knowledge_config_path(knowledge_config_path.clone());
+            // #32 可验证凭据（feature=security 注入；None = 显式关 → 不设
+            // env，子进程跳过校验）。
+            #[cfg(all(feature = "security", feature = "compliance"))]
+            let channel = match credential_issuer.clone() {
+                Some(issuer) => channel.with_credential_issuer(issuer),
+                None => channel,
+            };
             // DACL hook 挂载（盒在场时 agent 侧 start_exe 闸保证不咨询）。
             #[cfg(all(feature = "sandbox", windows))]
             let channel = match dacl_hook {
@@ -825,6 +900,12 @@ pub fn build_executor_channel_with_extra_roots(
                 Arc::new(|| false)
             }
         });
+    // #32 可验证凭据（stdio 臂同盒臂——四条传输路共用同一装配语义）。
+    #[cfg(all(feature = "security", feature = "compliance"))]
+    let channel = match credential_issuer {
+        Some(issuer) => channel.with_credential_issuer(issuer),
+        None => channel,
+    };
     // MXC 护栏后端 spawn hook（backend="mxc" 装配期注入；其他后端 None =
     // 现状字节不变）。
     #[cfg(feature = "sandbox-mxc")]

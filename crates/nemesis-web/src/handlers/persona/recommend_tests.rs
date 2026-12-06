@@ -246,7 +246,7 @@ async fn items_carry_source_and_recommended_for() {
 // ------------------------------------------------------------
 
 /// 集群聘用免先下载臂：builtin 源未安装 → live 强败（离线确定性）→ 内嵌
-/// 模板释放后直接聘用（B2 语义与 download 兜底臂一致）。
+/// 模板释放后直接聘用（语义与 download 兜底臂一致）。
 #[cfg(feature = "cluster")]
 #[tokio::test]
 async fn builtin_hire_without_download_releases_template() {

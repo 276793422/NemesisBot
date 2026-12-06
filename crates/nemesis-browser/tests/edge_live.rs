@@ -161,7 +161,7 @@ setTimeout(function() {
     }
 
     async fn tall_page() -> axum::response::Html<&'static str> {
-        // F38（2026-11-16 七审）截图滚动词域测试页：纯静态两色块（2000px），
+        // （2026-11-16 七审） 截图滚动词域测试页：纯静态两色块（2000px），
         // **刻意无**滚动指示器/固定定位元素/任何动态内容——滚动指示器会在
         // 滚动后改变顶部区文本，把「滚动前后截图必须不同」的断言架空
         // （旧缺陷下两截图都取文档顶部，但指示器文本已变 = 字节差假阳）。
@@ -203,7 +203,7 @@ ta.addEventListener('input', function() {
     }
 
     async fn coord_page() -> axum::response::Html<&'static str> {
-        // F54 坐标闭环验证页（2026-11-16 十四轮）：用户锚定场景（截图→量
+        // 坐标闭环验证页（2026-11-16 十四轮）：用户锚定场景（截图→量
         // 坐标→点击→命中）端到端实证面——已知绝对位置按钮 + rect 自报。
         // rectinfo 随 scroll 实时刷新 DOC（文档坐标）/VIEW（视口坐标）双段
         // ——测试从 VIEW 段取「截图上应看到的像素位置」，闭环不依赖滚动手
@@ -514,7 +514,7 @@ async fn edge_live_full_matrix() {
     // panic/断言失败路径兜底树杀——close 步骤之前 panic = 没人收 Edge。
     // panic hook 在 unwinding 前同步树杀，不依赖 Drop 语义与 async。
     // 正常路径 close 已优雅关树，hook 不触发。
-    // F53（2026-11-16 十三轮）：树杀命令按平台分支——taskkill 是 Windows
+    // （2026-11-16 十三轮） 树杀命令按平台分支——taskkill 是 Windows
     // only，Linux 上静默失败仍漏树（kill -9 主进程，Chromium 子进程随主
     // 进程退出机制兜底）。
     let spawned_pid = session.pid;
@@ -542,7 +542,7 @@ async fn edge_live_full_matrix() {
         .expect("set_working_tab");
     assert_eq!(tab.id, first);
     assert_eq!(session.working_tab_id().as_deref(), Some(first.as_str()));
-    // F11 回归锁：attach（点名）必须真建页面级连接——点名后 working 行的
+    // 回归锁：attach（点名）必须真建页面级连接——点名后 working 行的
     // load_state 应为真实 readyState（about:blank 页 = "complete"），不是
     // "unknown"（unknown = 连接没建上，徽标永远失明）。
     let tabs = session.tabs_snapshot().await.expect("attach 后快照");
@@ -628,7 +628,7 @@ async fn edge_live_full_matrix() {
         )
         .await
         .unwrap();
-    // F55 回归见证（2026-11-23）：导航后首次 trusted 坐标点击。修复前
+    // 回归见证（2026-11-23）：导航后首次 trusted 坐标点击。修复前
     // press+release 被输入管线静默吞（6/6 挂，coordlog 恒空）；driver 侧
     // mouseMoved 暖场后此断言必须稳定通过。
     session
@@ -739,7 +739,7 @@ async fn edge_live_full_matrix() {
         )
         .await
         .expect("trusted 点击聚焦 #kb");
-    // F49（2026-11-16 十二审）：能力闸显式前置断言——v1 ChromiumCdpDriver
+    // （2026-11-16 十二审） 能力闸显式前置断言——v1 ChromiumCdpDriver
     // caps.trusted_input 恒 true，Edge 活体上 Key Err = 真缺陷而非环境缺席；
     // 旧写法「if let Err = eprintln 跳过」把任意 Key 失败（含回归）当环境
     // 原因静默吞掉 = 假绿通道（违反诚实 SKIP 纪律：跳过必须钉死在能力真
@@ -883,7 +883,7 @@ async fn edge_live_full_matrix() {
         Ok(_) => panic!("大写键 Down 相位应诚实拒绝"),
     }
 
-    // --- Ctrl 组合键（F52 候选坐实段，2026-11-16 十三轮）：显式按住路径
+    // --- Ctrl 组合键（候选坐实段，2026-11-16 十三轮）：显式按住路径
     // （ctrl down → a down → a up → ctrl up）的修饰状态面逐帧验证——
     // modifier_bits 是 per-call 无状态：own 位（Ctrl 帧 ctrl=true）与
     // 跨帧缺失（a 帧 ctrl=false）在此坐实。 ---
@@ -933,7 +933,7 @@ async fn edge_live_full_matrix() {
         "Ctrl 自身帧应带 ctrl=true（modifier_bits own 位），实测: {:?}",
         log
     );
-    // F52 修复面：复合键名单调用（ctrl+a press）——a 帧必须带 ctrl=true
+    // 修复面：复合键名单调用（ctrl+a press）——a 帧必须带 ctrl=true
     // （跨帧缺失由组合位补齐；显式按住路径的 a 帧 ctrl=false 是无状态边界，
     // 由上方现状锁钉死）。
     session
@@ -1129,7 +1129,7 @@ async fn edge_live_full_matrix() {
     let bytes = decode_b64(b64);
     assert!(bytes.len() > 8, "PNG 字节过短");
     assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "PNG magic 不符");
-    // F32（2026-11-15 六审）：截图归一 CSS 像素坐标系（clip scale=1），
+    // （2026-11-15 六审） 截图归一 CSS 像素坐标系（clip scale=1），
     // 与 Input.dispatchMouseEvent 坐标 1:1——元数据面可自查。
     assert_eq!(
         r["coordinate_space"],

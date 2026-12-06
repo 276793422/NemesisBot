@@ -22,6 +22,13 @@ vi.mock('../../composables/useConfigBackup', () => ({
   downloadConfigExport: (...args: any[]) => downloadZipMock(...args),
 }))
 
+// useSSE：mock 掉（MemoryView.spec 同款）——SSE handler 从 on mock 的
+// calls 里提取驱动，不建真连接。
+vi.mock('../../composables/useSSE', () => ({
+  on: vi.fn(),
+  off: vi.fn(),
+}))
+
 import SecurityOverviewView from '../SecurityOverviewView.vue'
 
 function overviewResult() {
@@ -49,6 +56,29 @@ function overviewResult() {
     scanner: { enabled: true, total: 1, enabled_count: 1, ready_count: 1 },
     global: { available: true, enabled: true },
     executor: { available: true, enabled: false, sandbox: false, vm: false },
+    // #60 态势段（2026-12-05）
+    events_timeline: [
+      { ts: '2026-12-04T10:00:00Z', kind: 'pipeline_intercept', level: 'high', session_key: 's1', tool: 'exec', tool_name: '', target: 'rm -rf /', summary: '危险命令拦截' },
+      { ts: '2026-12-04T09:00:00Z', kind: 'loop_governance', level: 'critical', session_key: 's2', tool: '', tool_name: '', target: '', summary: '交替循环熔断硬停' },
+    ],
+    alerts: { total: 7, by_kind: { loop_governance: 1, pipeline_intercept: 6 }, by_level: { critical: 3, high: 4 }, by_day: {} },
+    trends: { days: Array.from({ length: 7 }, (_, i) => ({ date: `2026-12-0${i + 1}`, total: i, denied: i > 2 ? 1 : 0 })) },
+    quarantine: { available: true, count: 3 },
+    eval: { total_reports: 5, by_conclusion: { safe: 4, risk: 1 }, latest: { dir: '20261204_x_prompt', conclusion: 'risk' } },
+    response_actions: [
+      { ts: '2026-12-04T10:05:00Z', action: 'pause_worker', target: 'node-a', decision: 'executed', reason: 'HIGH 风暴窗口' },
+    ],
+    // #13 端点健康段（2026-12-05 批二）：available 恒真 + 动态快照。
+    endpoint: {
+      available: true,
+      health: {
+        watching: true,
+        models: [
+          { model: 'glm-5', total: 42, fail: 1, window: 20, recent_fail_rate: 0.05, degraded_watch: false, last_alert_secs_ago: null },
+          { model: 'gpt-test', total: 20, fail: 7, window: 0, recent_fail_rate: 0, degraded_watch: true, last_alert_secs_ago: 12 },
+        ],
+      },
+    },
   }
 }
 
@@ -172,6 +202,96 @@ describe('SecurityOverviewView JSON 编辑器', () => {
     expect(useToast().toasts.some(t => t.type === 'error')).toBe(true)
     expect(w.find('[data-test="json-editor"]').exists()).toBe(true)
     w.unmount()
+  })
+})
+
+// #60 安全态势段（2026-12-05）：计数条 / 趋势 7 柱 / 时间线回放+SSE 实时 /
+// 处置联动 / 端点占位。SSE handler 从 useSSE on mock 的 calls 提取驱动
+//（MemoryView.spec 同款）。
+import { on as sseOn, off as sseOff } from '../../composables/useSSE'
+
+describe('SecurityOverviewView 安全态势段（#60）', () => {
+  it('态势四卡渲染：计数条/趋势 7 柱/时间线回放/处置动作/端点健康行', async () => {
+    const w = await mountView()
+    const s = w.find('[data-test="situation-section"]')
+    expect(s.exists()).toBe(true)
+    expect(s.find('[data-test="stat-alerts"]').text()).toBe('7')
+    expect(s.find('[data-test="stat-loopgov"]').text()).toBe('1')
+    expect(s.find('[data-test="stat-quarantine"]').text()).toBe('3')
+    expect(s.find('[data-test="stat-eval"]').text()).toBe('5')
+    expect(s.findAll('.trend-col')).toHaveLength(7)
+    // 时间线回放 2 行 + kind 中文标签
+    expect(s.findAll('[data-test="timeline-row"]')).toHaveLength(2)
+    expect(s.text()).toContain('管线拦截')
+    expect(s.text()).toContain('循环治理')
+    // 处置动作 1 行（decision=executed）
+    expect(s.findAll('[data-test="action-row"]')).toHaveLength(1)
+    expect(s.text()).toContain('pause_worker')
+    // 端点健康行（#13 夹具两模型：正常/劣化徽标 + 失败率投影）
+    const rows = s.findAll('[data-test="endpoint-row"]')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].text()).toContain('glm-5')
+    expect(rows[0].text()).toContain('正常')
+    expect(rows[0].text()).toContain('5%')
+    expect(rows[1].text()).toContain('劣化')
+    expect(rows[1].text()).toContain('12s 前告警')
+    w.unmount()
+  })
+
+  it('探测端点按钮 → security.endpoint.probe；结果行渲染两维状态', async () => {
+    const w = await mountView()
+    ;(requestMock as unknown as import('vitest').Mock).mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'overview') return Promise.resolve(overviewResult())
+      if (cmd === 'endpoint.probe') {
+        return Promise.resolve({
+          probed_at_ms: 1,
+          endpoints: [
+            { api_base: 'https://api.example.com/v1', aliases: ['glm-5'], tls: { status: 'pass', detail: 'TLS 加密' }, reachability: { status: 'pass', detail: '可达（HTTP 404）' } },
+            { api_base: '', aliases: ['fallback'], tls: { status: 'info', detail: '未配置' }, reachability: { status: 'info', detail: '无端点地址可探' } },
+          ],
+        })
+      }
+      if (cmd === 'config.get') return Promise.resolve({ default_action: 'deny' })
+      if (cmd === 'chain_verify') return Promise.resolve({ valid: true, total_segments: 12, first_broken_index: null, broken_count: 0 })
+      return Promise.resolve({})
+    })
+    await w.find('[data-test="endpoint-probe"]').trigger('click')
+    await flushPromises()
+    const calls = requestMock.mock.calls.filter(c => c[1] === 'endpoint.probe')
+    expect(calls).toHaveLength(1)
+    const probeRows = w.findAll('[data-test="probe-row"]')
+    expect(probeRows).toHaveLength(2)
+    expect(probeRows[0].text()).toContain('https://api.example.com/v1')
+    expect(probeRows[0].text()).toContain('TLS 加密')
+    expect(probeRows[1].text()).toContain('未配置 api_base')
+    w.unmount()
+  })
+
+  it('SSE security_alert 实时 prepend + cap 30；卸载时 off 摘除同 handler', async () => {
+    ;(sseOn as unknown as import('vitest').Mock).mockClear()
+    ;(sseOff as unknown as import('vitest').Mock).mockClear()
+    const w = await mountView()
+    const handler = (sseOn as unknown as import('vitest').Mock).mock.calls
+      .filter(c => c[0] === 'security_alert').at(-1)![1] as (d: any) => void
+    handler({ kind: 'estop_triggered', level: 'critical', session_key: 'sx', tool: '', summary: '急停触发' })
+    await flushPromises()
+    expect(w.text()).toContain('急停触发')
+    // 回放 2 + 实时 1
+    expect(w.findAll('[data-test="timeline-row"]')).toHaveLength(3)
+    // 无 kind 的杂载荷诚实忽略
+    handler({ level: 'high' })
+    await flushPromises()
+    expect(w.findAll('[data-test="timeline-row"]')).toHaveLength(3)
+    // cap 30：再灌 28 条 → 31 超 cap → 弹出最旧（回放第二行，时间线数组新→旧序）
+    for (let i = 0; i < 28; i++) {
+      handler({ kind: 'pipeline_intercept', level: 'low', summary: `事件${i}` })
+    }
+    await flushPromises()
+    expect(w.findAll('[data-test="timeline-row"]')).toHaveLength(30)
+    expect(w.text()).not.toContain('交替循环熔断硬停')
+    // 卸载 → off 同 handler（导航去回不累积死 handler）
+    w.unmount()
+    expect(sseOff).toHaveBeenCalledWith('security_alert', handler)
   })
 })
 

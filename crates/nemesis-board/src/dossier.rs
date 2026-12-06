@@ -658,7 +658,7 @@ fn collect_process_materials(
         .collect();
 
     // ---- ① llm 报文 → llm_calls/ + INDEX.tsv ----
-    // 换锚（D4，批次 4）：home 在场 → 源 = `home/llm/`（批次 2 起项目链
+    // 换锚（批次 4）：home 在场 → 源 = `home/llm/`（批次 2 起项目链
     // 全轮次物理收拢于此；缺席 = 零匹配收录情况，**不回落平面旧锚**——
     // 新旧锚混收会造假象）；home 缺席（存量项目）→ 平面 request_logs 旧锚。
     let (llm_src, home_sourced) = match home {

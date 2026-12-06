@@ -2453,7 +2453,7 @@ async fn bus_flow_midturn_round_top_compression_after_tool_bloat() {
     let mut agent_loop = AgentLoop::new_bus(
         Box::new(MockLlmProvider::new(vec![
             // 轮 1：非 final，带两个并行 s9big 调用（MidResultTool 40k，
-            // B30 cap 8000 → 各裁到 ≈8k 字符落历史）。
+            // cap 8000 → 各裁到 ≈8k 字符落历史）。
             LlmResponse {
                 tool_calls: vec![s9_call("r1a", "s9big", "{}"), s9_call("r1b", "s9big", "{}")],
                 finished: false,

@@ -310,7 +310,7 @@ fn extra_body_non_object_ignored() {
 #[test]
 fn aux_off_semantics_glm_disables() {
     // aux_chat_options 强制 off → GLM 请求带 thinking disabled =
-    // 杂务不烧思考 token（B1 核心收益）。
+    // 杂务不烧思考 token（核心收益）。
     let mut b = base_body();
     apply_effort_to_body(&mut b, "glm-4.7", "", "OFF", true, &serde_json::Value::Null);
     assert_eq!(b["thinking"], json!({ "type": "disabled" }));

@@ -1,4 +1,4 @@
-//! 邮件基础设施 WSAPI（B3，`mail` feature 门控）——`mail.*` 命令薄代理。
+//! 邮件基础设施 WSAPI（`mail` feature 门控）——`mail.*` 命令薄代理。
 //!
 //! **零业务逻辑**：每条命令 = 组参数 → `spawn_blocking` 调契约函数
 //! （[`nemesis_plugin::mail::MailPluginHandle`]）→ JSON 透传。插件句柄 =
@@ -24,7 +24,7 @@
 //!
 //! 治理面与 agent 面分离（能力矩阵「不可删」）：本模块含 `mail.delete`
 //! （人类授权删信路之一）与 `mail.addr_*`（注册制管理面）——agent 工具面
-//! 两者都不供给（B4 工具 schema 层面不存在）。
+//! 两者都不供给（工具 schema 层面不存在）。
 //!
 //! 实时性：SMTP 落信 → 插件 notify_mail_in 回调 → 宿主静态槽 → SSE
 //! `mailbox.updated` 广播（gateway 注入闭包，本模块不参与）；前端订阅后

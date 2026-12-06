@@ -86,7 +86,7 @@ fn ws2_raw_json_resolver_matches_typed_surface() {
 }
 
 // ---------------------------------------------------------------------------
-// B17（2026-11-08 七轮调研落地批次③）：`agents.defaults.compact_boundary`
+// （2026-11-08 七轮调研落地批次③） `agents.defaults.compact_boundary`
 // 配置面（serde 缺省 / roundtrip / raw-JSON 解析）。
 // ---------------------------------------------------------------------------
 

@@ -267,7 +267,7 @@ async fn cross_session_call_id_collision_does_not_swallow_candidate() {
 /// BUG-20261030-204：轮转失败不杀 WAL、不静默丢行。老代码轮转判定+rename
 /// 在文件锁外做——rename 失败（.old 位点被占/瞬时句柄）时 guard 永久停在
 /// None，此后所有 log 行被 `if let Some` **静默**丢弃（无 per-write warn、
-/// M2 degraded 报告永不触发）。修复后轮转在锁内做 + 失败重开原文件续写。
+/// degraded 报告永不触发）。修复后轮转在锁内做 + 失败重开原文件续写。
 #[tokio::test]
 async fn rotation_failure_does_not_kill_wal_or_drop_lines() {
     let dir = tmp_dir("rotate-fail");

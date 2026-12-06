@@ -537,8 +537,9 @@ fn index_one_jsonl(path: &std::path::Path, stem: &str) -> (bool, bool) {
                 // 磁盘满等瞬态）不登记 mtime——登记会让后续 reindex
                 // 恒跳过本文件，半索引尾部缺口持久到 mtime 再变；
                 // 不登记则下轮 DELETE-first 整文件重建自愈（幂等）。
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
-                    && insert_row(conn, stem, seq, &v).is_err()
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(
+                    nemesis_utils::storage_enc::decrypt_line(&line).trim(),
+                ) && insert_row(conn, stem, seq, &v).is_err()
                 {
                     return;
                 }
@@ -850,7 +851,11 @@ fn search_linear(query: &str, limit: usize) -> Vec<HistoryHit> {
             .map_while(Result::ok)
             .enumerate()
         {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            // #59 静态加密：兜底臂同样过解密（明文行零拷贝；DEK 缺席/
+            // 篡改信封行按原串放行 → parse 失败跳行，纪律与 reindex 同源）。
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(
+                nemesis_utils::storage_enc::decrypt_line(&line).trim(),
+            ) else {
                 continue;
             };
             let content = v.get("content").and_then(|c| c.as_str()).unwrap_or("");

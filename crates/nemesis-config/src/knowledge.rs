@@ -184,7 +184,7 @@ pub fn validate_knowledge_config(cfg: &KnowledgeConfig) -> Result<(), String> {
             }
         }
     }
-    // code↔info 嵌套拒绝（F4 防线，2026-12-04 边界批）：任一配对的项目
+    // code↔info 嵌套拒绝（防线，2026-12-04 边界批）：任一配对的项目
     // 目录与任一知识库目录（含同配对、含相等）互为前缀 → loud 拒。同配对
     // 嵌套 = 生成引擎枚举 code_root 时把知识库当代码扫描（库自喂进知识库）
     // 或伴生写进代码区；跨配对同罪（j 的枚举面吃进 i 的库、agent 写面互
@@ -206,7 +206,7 @@ pub fn validate_knowledge_config(cfg: &KnowledgeConfig) -> Result<(), String> {
             }
         }
     }
-    // info↔info 重叠拒绝（P1 2026-12-04 第二轮自查）：任两配对的知识库
+    // info↔info 重叠拒绝（2026-12-04 第二轮自查）：任两配对的知识库
     // 目录互为前缀（含相等、含跨配对）→ loud 拒。相等 = 两任务写同一
     // tiangong.meta.json 互踩 + full 孤儿清扫互删对方伴生；嵌套 = 父库
     // full 清扫下钻子库删其伴生、父库目录综合读进子库 TIANGONG.md（库

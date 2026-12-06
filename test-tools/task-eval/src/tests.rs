@@ -409,7 +409,7 @@ fn extract_final_picks_last_final_or_error() {
         Some("error: 装配失败")
     );
 
-    // final 后跟 error（K2 契约收尾按序，二者取最后出现者）。
+    // final 后跟 error（契约收尾按序，二者取最后出现者）。
     let both = "{\"type\":\"final\",\"text\":\"a\"}\n{\"type\":\"error\",\"message\":\"b\"}\n";
     assert_eq!(extract_final_from_stdout(both).as_deref(), Some("error: b"));
 

@@ -106,7 +106,7 @@ fn w_run_list_empty_then_create_then_list_nonempty() {
     assert_eq!(rules[0].cron, "0 9 * * *");
     assert!(rules[0].enabled, "未传 --disabled 默认启用");
     assert_eq!(rules[0].acceptance_criteria.as_deref(), Some("has summary"));
-    // D3 拍板：未传 --live 默认影子模式。
+    // 拍板：未传 --live 默认影子模式。
     assert_eq!(rules[0].mode, AUTOPILOT_MODE_SHADOW);
     drop(store);
     // 非空列表臂。
@@ -294,7 +294,7 @@ fn w_run_fire_targeted_rule_rejected_without_cluster() {
     assert!(history.is_empty(), "拒绝路径不得留下半成品单");
 }
 
-/// B34（D3 拍板）CLI 全链：默认影子 fire → 建单留痕零派发 → promote 转
+/// （拍板） CLI 全链：默认影子 fire → 建单留痕零派发 → promote 转
 /// 全真 → 二次 fire 与现行 live 全同。本地留痕文件（Run 臂新装配的
 /// `<workspace>/logs/autopilot_shadow/`）一并断言。
 #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
@@ -333,7 +333,7 @@ fn w_run_shadow_fire_then_promote_then_live_fire() {
         "影子单应带决策意图系统评论：{:?}",
         comments.iter().map(|c| &c.content).collect::<Vec<_>>()
     );
-    // 本地留痕文件（D2 补充：logs/autopilot_shadow/ 不可删持久层）。
+    // 本地留痕文件（补充：logs/autopilot_shadow/ 不可删持久层）。
     // 路径以进程实际生效的 handoff 根为准（OnceLock 全局首装为准：全量
     // 跑时 gateway 场景测试并发抢先装配自己的临时工作区，本测试 Run 臂
     // 的 install 静默 no-op——真实 CLI 单 fire 进程无此态；写入点

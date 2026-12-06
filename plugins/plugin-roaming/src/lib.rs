@@ -61,9 +61,9 @@ struct RoamingState {
     workspace: PathBuf,
     runtime: Arc<tokio::runtime::Runtime>,
     relay: Mutex<Option<relay_server::RelayServerHandle>>,
-    /// 名册发现循环（M2；None = 未启动）。
+    /// 名册发现循环（None = 未启动）。
     registry: Mutex<Option<registry_client::RegistryLoopHandle>>,
-    /// 客户端连接面端点（M3；None = 未启动）。
+    /// 客户端连接面端点（None = 未启动）。
     endpoint: Mutex<Option<Arc<endpoint::EndpointHandle>>>,
 }
 
@@ -349,7 +349,7 @@ pub unsafe extern "C" fn roaming_status() -> *const c_char {
             .unwrap_or(serde_json::Value::Null);
         (running, sync)
     };
-    // 客户端连接面快照（M3）：running/node_id/拨号路径观测（宿主桥
+    // 客户端连接面快照：running/node_id/拨号路径观测（宿主桥
     // roaming_status_snapshot 提取 endpoint 段）。
     let endpoint_slot = s.endpoint.lock();
     let mut v = serde_json::json!({
@@ -526,7 +526,7 @@ pub extern "C" fn roaming_close_conn(conn_id: u64) -> *const c_char {
 
 // ---------------------------------------------------------------------------
 // identity（4）—— M2 接线：身份自产自销（插件是 roaming.key 唯一读写者；
-// M3 起 endpoint 也在插件内，seed 不再出插件——identity_payload 一律
+// endpoint 也在插件内，seed 不再出插件——identity_payload 一律
 // with_secret=false，宿主只见 node_id）。
 // ---------------------------------------------------------------------------
 
@@ -551,14 +551,14 @@ fn state_ws_runtime() -> Result<(PathBuf, Arc<tokio::runtime::Runtime>), *const 
 }
 
 fn identity_payload(id: &Identity, created: bool) -> serde_json::Value {
-    // M3：secret 不出插件（seed 只在插件内落盘/消费）；`created` 是契约
+    // secret 不出插件（seed 只在插件内落盘/消费）；`created` 是契约
     // 承诺字段（宿主桥 IdentityInfo 反序列化依赖）。
     serde_json::json!({ "ok": true, "created": created, "iroh_id": id.node_id_hex() })
 }
 
 /// keygen：`{"force":bool}`（缺省 false）。force=false = load_or_create
 /// （镜像旧宿主 CLI 语义：无文件生成 + 落盘，有文件原样加载）；force=true =
-/// 无条件重生成覆盖。响应带 `created` / `iroh_id`（M3 起 secret 不出插件）。
+/// 无条件重生成覆盖。响应带 `created` / `iroh_id`（secret 不出插件）。
 ///
 /// # Safety
 /// `arg` 须为合法 NUL 结尾 C 字符串。

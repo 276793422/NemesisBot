@@ -315,7 +315,7 @@ async fn test_comment_post_happy_path_and_idempotent() {
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].content, "第一条");
 
-    // 同 id 重发 → 相同首响，不重复落库（G12）。
+    // 同 id 重发 → 相同首响，不重复落库。
     let (ok2, _, body2) = parse_reply(handle_nb_bus(
         &deps,
         post_payload("u-1", "channel", ch.id, "第一条"),
@@ -394,7 +394,7 @@ async fn test_sync_returns_ledger_entries() {
 }
 
 // ---------------------------------------------------------------------------
-// Worker 侧（G4 wake.post 下行 + G8 sync 过滤）
+// Worker 侧（wake.post 下行 + G8 sync 过滤）
 // ---------------------------------------------------------------------------
 
 /// worker 侧组装依赖（含活跃 inbox——调用方需要时自行 set_sender）。
@@ -482,7 +482,7 @@ async fn test_worker_wake_post_happy_duplicate_and_routing() {
     assert_eq!(event.reply_to, Some(4));
     assert_eq!(event.messages.len(), 1);
 
-    // 同 seq 重发（RPC 层重传）→ duplicate:true，不再入队（G12 下行侧）。
+    // 同 seq 重发（RPC 层重传）→ duplicate:true，不再入队（下行侧）。
     let reply = handle_worker_nb_bus(
         &deps,
         wake_payload("issue", 7, 4, "@node-b 看这个", "node-master"),
@@ -664,7 +664,7 @@ fn test_sync_entry_targets_me() {
     ));
 }
 
-/// G8 游标推进回归（2026-09-18 T26 根因）：sync 第一拍跑在 cluster agent
+/// 游标推进回归（2026-09-18 T26 根因）：sync 第一拍跑在 cluster agent
 /// loop 就绪之前 → inbox.send 失败。此前 advance_watermark 无条件推进
 /// latest → 该条目被跳过且永不重拉，补拉机制自己吞掉 wake 事件，离线
 /// 韧性失效。修复后失败条目前停住，下一拍重拉重试。
@@ -714,7 +714,7 @@ async fn test_local_post_ingress_happy_and_idempotent() {
     assert_eq!(msgs[0].sender.id, "zoo");
     assert_eq!(msgs[0].content, "大家好");
 
-    // 同 client_msg_id 重发 → 缓存首响，不重复落库（G12）。
+    // 同 client_msg_id 重发 → 缓存首响，不重复落库。
     let second = ingress
         .post(
             &Actor::admin("zoo"),
@@ -766,7 +766,7 @@ async fn test_local_post_quota_denial_maps_to_message() {
 }
 
 // =======================================================================
-// G8（2026-09-09）：WorkerWakeState 持久化——重启零重放
+// （2026-09-09） WorkerWakeState 持久化——重启零重放
 // =======================================================================
 
 #[test]
@@ -924,7 +924,7 @@ fn test_task_started_marks_dispatch_running() {
     assert!(!ok3, "来源与派发 worker 不匹配应被拒");
 }
 
-// claim 竞速（T43 实证）：dispatch_issue_core 的派发行在 submit ACK 之后
+// claim 竞速（实证）：dispatch_issue_core 的派发行在 submit ACK 之后
 // 才落库，空闲 worker 的 started 上报可跑赢插行——此刻任务正在执行，
 // 必须回 UNAVAILABLE（worker 退避重报）而不是 VALIDATION（永久拒绝）。
 // 行已存在但状态/worker 不符才维持 VALIDATION。
@@ -2676,7 +2676,7 @@ mod w5r2 {
     }
 }
 
-/// M5（2026-10-10 集群无人值守硬化）：ns="approval" 路由（ask 上行登记/摘除）
+/// （2026-10-10 集群无人值守硬化） ns="approval" 路由（ask 上行登记/摘除）
 /// 与看板评论回源 relay。注册表是进程全局——用例用独立 request_id + 结尾
 /// 摘除防串扰；SSE EventHub 未安装 = 发布静默跳过（不炸）。
 mod m5_approval {
@@ -2927,8 +2927,12 @@ mod m5_approval {
 
     /// 置换窗口守卫（question_broker 同款，Drop 恢复 Some(disabled)）：
     /// 窗口内 panic 若把进程级槽留在 enabled 会毒化后续全部 ask 路径测试。
+    /// （批 0 编译裁剪：install_auto_approve/approval_auto 均在 security
+    /// 门后，守卫与用例同门。）
+    #[cfg(feature = "security")]
     struct AutoApproveSwapGuard;
 
+    #[cfg(feature = "security")]
     impl AutoApproveSwapGuard {
         fn install() -> Self {
             nemesis_web::handlers::security::install_auto_approve(std::sync::Arc::new(
@@ -2938,6 +2942,7 @@ mod m5_approval {
         }
     }
 
+    #[cfg(feature = "security")]
     impl Drop for AutoApproveSwapGuard {
         fn drop(&mut self) {
             nemesis_web::handlers::security::install_auto_approve(std::sync::Arc::new(
@@ -2950,6 +2955,7 @@ mod m5_approval {
     /// 直接应答 `auto_approved: true`（worker 侧放行继续）；裁决下发由
     /// spawn 的 send_verdict 负责（裸 Cluster 无 RPC 客户端 → 后台诚实失败
     /// ——不 join，断言不依赖它）。
+    #[cfg(feature = "security")]
     #[tokio::test]
     async fn ask_register_auto_approve_short_circuits_registration() {
         let _serial = slot_lock();
@@ -2998,7 +3004,7 @@ mod m5_approval {
 }
 
 // ---------------------------------------------------------------------------
-// D2 读取臂：comment.list（worker 轮询线程；纯查表不占额度）
+// 读取臂：comment.list（worker 轮询线程；纯查表不占额度）
 // ---------------------------------------------------------------------------
 
 fn list_payload(thread_kind: &str, thread_id: i64) -> serde_json::Value {

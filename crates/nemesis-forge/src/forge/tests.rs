@@ -1013,7 +1013,7 @@ async fn test_pattern_tool_chain_detection() {
     let cycle_store = crate::cycle_store::CycleStore::new(dir.path());
     let engine = crate::learning_engine::LearningEngine::new(config, registry, cycle_store);
 
-    // B1 会话级语义：5 个会话重复同形 2 步链（min_pattern_frequency=5）。
+    // 会话级语义：5 个会话重复同形 2 步链（min_pattern_frequency=5）。
     // 链频按跨会话聚合，单会话只数 1。
     let mut experiences = vec![];
     for s in 0..5 {
@@ -1048,7 +1048,7 @@ async fn test_pattern_error_recovery_detection() {
     let cycle_store = crate::cycle_store::CycleStore::new(dir.path());
     let engine = crate::learning_engine::LearningEngine::new(config, registry, cycle_store);
 
-    // B1 会话级语义：恢复链 = 失败工具 → （同会话内）不同工具成功。
+    // 会话级语义：恢复链 = 失败工具 → （同会话内）不同工具成功。
     // 5 个会话重复 web_fetch 失败 → web_search 成功（freq 5 = min_freq）。
     let mut experiences = vec![];
     for s in 0..5 {
@@ -1082,7 +1082,7 @@ async fn test_pattern_efficiency_issue_detection() {
     let cycle_store = crate::cycle_store::CycleStore::new(dir.path());
     let engine = crate::learning_engine::LearningEngine::new(config, registry, cycle_store);
 
-    // B1 会话级语义：慢会话（avg_dur > 2× 全局均值）× min_freq 重复。
+    // 会话级语义：慢会话（avg_dur > 2× 全局均值）× min_freq 重复。
     // 9 个快会话（2 步 @100ms）压低全局均值；5 个慢会话（同形 2 步链
     // @100000ms）聚合到 count=5 过 min_freq=5 闸。慢/全局 = 100000/35779
     // ≈ 2.8× > 2× ✓（快会话过半时慢会话会拉爆全局均值，必须保持快多慢少）。
@@ -1134,7 +1134,7 @@ async fn test_pattern_success_template_detection() {
     let cycle_store = crate::cycle_store::CycleStore::new(dir.path());
     let engine = crate::learning_engine::LearningEngine::new(config, registry, cycle_store);
 
-    // B1 会话级语义：全成功会话的同形链跨会话重复 ≥ min_freq。
+    // 会话级语义：全成功会话的同形链跨会话重复 ≥ min_freq。
     let mut experiences = vec![];
     for s in 0..5 {
         experiences.push(make_session_experience(

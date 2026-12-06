@@ -2,12 +2,16 @@
 //! （装配点 `SharedResources::vault_domain_config_path`）与 CLI `vault
 //! bind` 写入路径（`commands::vault::vault_domain_config_path`）必须对
 //! 同一 home 推导出**同一个文件**——BUG 实录：两侧各拼各的路径，绑定在
-//! 生产永不生效。无 feature 门（纯路径公式，默认构建必跑）。
+//! 生产永不生效。workspace 覆盖臂无 feature 门恒跑；CLI 对照臂随
+//! security 门（批 0 编译裁剪：`commands::vault` 模块在门后）。
 
 use super::SharedResources;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// 批 0 编译裁剪：唯一消费测试（gate_path_matches_cli_bind_path…）在
+/// security 门后（CLI 对照臂读 commands::vault），助手随同门。
+#[cfg(feature = "security")]
 fn make_shared(home: &std::path::Path) -> Arc<SharedResources> {
     let (outbound_tx, _rx) = tokio::sync::mpsc::channel(16);
     Arc::new(SharedResources {
@@ -22,6 +26,7 @@ fn make_shared(home: &std::path::Path) -> Arc<SharedResources> {
 }
 
 /// 同一 home 下闸读路径 == CLI 写路径（单一文件，写读两侧不再各奔东西）。
+#[cfg(feature = "security")]
 #[test]
 fn gate_path_matches_cli_bind_path_for_same_home() {
     let tmp = tempfile::TempDir::new().unwrap();

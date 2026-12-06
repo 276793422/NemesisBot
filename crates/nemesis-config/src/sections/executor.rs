@@ -76,6 +76,29 @@ pub struct ExecutorSeparationConfig {
     /// 缺省 = 网络全放行（与 native 现状一致，零破坏））。见 [`ExecutorMxcConfig`]。
     #[serde(default)]
     pub mxc: ExecutorMxcConfig,
+    /// 可验证执行体凭据（`executor.credential`，缺省 **true** = 安全缺省）：
+    /// gateway spawn executor 子进程时注入短效 Ed25519 签名令牌
+    /// （`NEMESISBOT_EXECUTOR_CRED` + 公钥 env），子进程 spawn 时刻验签 +
+    /// 校验 claims（sub/aud/exp/jti/workspace 绑定）；验证失败 fail-closed
+    /// 拒绝执行。跨用户攻击者（能替换/伪造子进程二进制）拿不到网关签名钥，
+    /// 无法伪造合法凭据。`false` = 关闭（env 不注入 + 子进程跳过校验），
+    /// 与子进程侧「双 env 缺席 = 跳过」的兼容语义对齐（老网关升级窗口）。
+    #[serde(default = "default_executor_credential")]
+    pub credential: bool,
+    /// 凭据有效期秒数（`executor.credential_ttl_secs`，缺省 90000 = 25h）：
+    /// 覆盖 per-call 单请求 24h 超时上限 + 持久会话周期 + slack。0 或非法
+    /// 小值 = 装配期响亮 WARN 并钳回缺省（不炸子系统，对齐 security.level
+    /// 非法值回落先例）。
+    #[serde(default = "default_executor_credential_ttl_secs")]
+    pub credential_ttl_secs: u64,
+}
+
+fn default_executor_credential() -> bool {
+    true
+}
+
+fn default_executor_credential_ttl_secs() -> u64 {
+    90_000
 }
 
 /// `executor.persistent` 段：常驻执行体（per-agent 长驻子进程）的
@@ -213,6 +236,8 @@ impl Default for ExecutorSeparationConfig {
             persistent: ExecutorPersistentConfig::default(),
             vm: ExecutorVmConfig::default(),
             mxc: ExecutorMxcConfig::default(),
+            credential: default_executor_credential(),
+            credential_ttl_secs: default_executor_credential_ttl_secs(),
         }
     }
 }

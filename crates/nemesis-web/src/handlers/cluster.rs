@@ -103,6 +103,8 @@ impl ModuleHandler for ClusterHandler {
             "pair",
             "nodes.refresh",
             "nodes.detail",
+            // #56 处置联动恢复入口（W3 批二）：暂停注册表摘除 + 对称广播。
+            "nodes.resume",
             "tasks.list",
             "tasks.cancel",
             "tasks.detail",
@@ -187,6 +189,12 @@ impl ModuleHandler for ClusterHandler {
                 let data = data.ok_or("missing data")?;
                 let node_id = data["node_id"].as_str().ok_or("missing node_id")?;
                 self.nodes_detail(node_id, ctx)
+            }
+            // #56 处置联动恢复入口：node 收 peer 名或节点 id（canonical 归一）。
+            "nodes.resume" => {
+                let data = data.ok_or("missing data")?;
+                let node = data["node"].as_str().ok_or("missing node")?;
+                self.nodes_resume(node, ctx)
             }
             "tasks.list" => {
                 let status_filter = data
@@ -1180,6 +1188,54 @@ impl ClusterHandler {
         let cluster = require_cluster(ctx)?;
         let ok = cluster.remove_node(node_id);
         Ok(Some(serde_json::json!({ "removed": ok })))
+    }
+
+    /// #56 处置联动恢复入口（W3 批二）：`nodes.resume {node}`。
+    ///
+    /// 双面对称恢复：① 本地暂停注册表摘除（`canonical_peer_id` 归一 name→
+    /// 运行时 id + 原样串兜底都摘——双身份坑位：派发行存 peer 名、运行时
+    /// 是节点 id）；② `broadcast_worker_resume` RPC 广播对称清 worker 侧
+    /// 自暂停（fire-and-forget，对端缺席诚实容忍——重启回读兜底）。
+    /// `node` 收人读/机读两种形态（peer 名或节点 id，canonical 归一同款）。
+    fn nodes_resume(
+        &self,
+        node: &str,
+        ctx: &RequestContext,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let cluster = require_cluster(ctx)?;
+        if node.trim().is_empty() {
+            return Err("missing node".to_string());
+        }
+        let canonical = cluster.canonical_peer_id(node);
+        let node_id = canonical.unwrap_or_else(|| node.to_string());
+        let node_name = cluster
+            .get_peer(&node_id)
+            .map(|p| p.base.name.clone())
+            .unwrap_or_default();
+
+        let mut resumed = cluster.resume_worker(&node_id);
+        if node != node_id {
+            resumed |= cluster.resume_worker(node);
+        }
+        if !node_name.is_empty() && node_name != node_id {
+            resumed |= cluster.resume_worker(&node_name);
+        }
+        // 对称广播（内部自守卫：无 rpc client / 无 runtime / 无 peer 静默
+        // 跳过——单机部署 zero-cost no-op）。
+        cluster.broadcast_worker_resume(&node_id, &node_name);
+        tracing::info!(
+            node = %node,
+            node_id = %node_id,
+            resumed = %resumed,
+            "[cluster] nodes.resume：暂停注册表恢复入口（#56 处置联动）"
+        );
+        Ok(Some(serde_json::json!({
+            "resumed": resumed,
+            "node": node,
+            "node_id": node_id,
+            "node_name": node_name,
+            "paused": cluster.paused_workers(),
+        })))
     }
 
     /// 批量清理 Offline 节点记录（BUG-20261118 批次 C）。

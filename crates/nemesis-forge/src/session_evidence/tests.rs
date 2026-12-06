@@ -247,7 +247,7 @@ fn test_scan_workspace_logs_sorted_and_filtered() {
 
 #[test]
 fn test_scan_workspace_logs_includes_tree_chat_logs() {
-    // v3 批次 6 双根聚合（D20 回归锁）：锚 meta + 树内 chat_log 的会话与
+    // v3 批次 6 双根聚合（回归锁）：锚 meta + 树内 chat_log 的会话与
     // 平面会话同权取证；同 stem 平面残留剔除；树内场景戳走虚拟平面路径。
     let dir = tempfile::tempdir().unwrap();
     let ws = dir.path();

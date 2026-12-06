@@ -67,6 +67,7 @@ LangChain / LangGraph / Deep Agents / LangSmith 等通用框架覆盖了图编�
 ## 已支持能力全景
 
 - **安全体系（8+1 层）**：注入检测 → 命令守卫 → ABAC → 凭据扫描 → DLP → SSRF → 病毒扫描 → 审计链，八层管线在工具执行前按序拦截；第 9 层 Sandboxie 沙盒盒级物理隔离兜底。工作区隔离、危险操作审批卡、急停开关（CLI / 托盘 / Dashboard / WSAPI 四入口）。
+- **国家标准符合性**：本项目符合 GB/T 45654—2025《网络安全技术 生成式人工智能服务安全基本要求》安全要求（推荐性国家标准，2025-04-25 发布，2025-11-01 实施，现行版本）——31 类风险与正文条款逐条机制自查全绿，符合性口径与逐条判级细节见 [国标安全自查清单](docs/INFO/2026-12-05_国标安全自查清单.md)。
 - **执行体隔离**：LLM 高危操作（exec / 文件 / grep / git）可剥离到独立子进程，进 Sandboxie 盒全隔离（断网 + 降权，盒内写入手动审阅后提交）。Linux / macOS 提供用户态后端（landlock / bubblewrap / Seatbelt），另有 QEMU 桌面级 VM 后端。
 - **分布式集群**：加密 UDP 自动发现 + QUIC 跨网组网（iroh 打洞，打不通回落自建中继）；异步 RPC + LLM 上下文续行快照；看板任务按专业职能与能力档位硬条件派发；Dashboard 六页签管理。
 - **多入口编码代理**：headless `run`（NDJSON 事件流）、ACP 编辑器接入（Zed 等）、plan / build 双模式、审批卡与结构化提问、checkpoint / undo / redo / diff、LSP 诊断回灌、后台进程注册表、PTY 内嵌终端。安全体系在所有入口同源生效。

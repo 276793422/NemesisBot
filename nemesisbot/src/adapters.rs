@@ -362,6 +362,11 @@ impl AgentLoopServiceAdapter {
     /// `set_approval_responder`）。stash 进 [`RuntimeWiring`] + 立即打到
     /// 当前 loop（若在运行）——stop→start 重建路径由 start() 重放，
     /// 重启后 Dashboard 审批卡照常可答。
+    ///
+    /// 唯一生产调用点（run_runtime M7 块）在 security 装配段内——
+    /// security-off 构建无调用路径（仅 wiring 回归测试消费），按门豁免
+    /// dead_code（批 0 四组合矩阵实捕）。
+    #[cfg_attr(not(feature = "security"), allow(dead_code))]
     pub fn wire_approval_responder(
         &self,
         responder: Arc<dyn nemesis_types::agent::ApprovalResponder>,

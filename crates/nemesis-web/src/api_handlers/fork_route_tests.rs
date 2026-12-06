@@ -589,7 +589,7 @@ async fn test_fork_message_index_converts_to_turn() {
     nemesis_agent::chat_log::delete_chat_log(&key);
 }
 
-/// B2 锚漂移防护：前端 message_index 漂移（点「回答二」却报 row 4 之外
+/// 锚漂移防护：前端 message_index 漂移（点「回答二」却报 row 4 之外
 /// 的错位值）时按 anchor_content 重定位真实行再换算；锚零命中 = 500
 /// fail-closed（绝不按漂移 index 盲切）。
 #[tokio::test]

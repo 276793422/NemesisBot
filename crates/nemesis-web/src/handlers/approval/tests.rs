@@ -112,8 +112,8 @@ fn bare_loop() -> nemesis_agent::r#loop::AgentLoop {
 /// 记录型 FakeResponder：respond 记录裁决并回显，pending 返回固定条目；
 /// respond_batch（并行批聚合面）单独记录批裁决。
 struct FakeResponder {
-    calls: parking_lot::Mutex<Vec<(String, bool, bool, Option<String>)>>,
-    batch_calls: parking_lot::Mutex<Vec<(String, bool, bool, Option<String>)>>,
+    calls: parking_lot::Mutex<Vec<(String, bool, bool, bool, Option<String>)>>,
+    batch_calls: parking_lot::Mutex<Vec<(String, bool, bool, bool, Option<String>)>>,
 }
 
 impl ApprovalResponder for FakeResponder {
@@ -122,11 +122,12 @@ impl ApprovalResponder for FakeResponder {
         request_id: &str,
         approved: bool,
         always: bool,
+        task_scope: bool,
         note: Option<String>,
     ) -> Result<bool, String> {
         self.calls
             .lock()
-            .push((request_id.to_string(), approved, always, note));
+            .push((request_id.to_string(), approved, always, task_scope, note));
         Ok(approved)
     }
     fn respond_batch(
@@ -134,11 +135,12 @@ impl ApprovalResponder for FakeResponder {
         batch_id: &str,
         approved: bool,
         always: bool,
+        task_scope: bool,
         note: Option<String>,
     ) -> Result<serde_json::Value, String> {
         self.batch_calls
             .lock()
-            .push((batch_id.to_string(), approved, always, note));
+            .push((batch_id.to_string(), approved, always, task_scope, note));
         Ok(serde_json::json!({
             "responded": 2,
             "skipped": 0,
@@ -261,7 +263,7 @@ async fn respond_delivers_verdict_to_responder() {
     assert_eq!(out["delivered"], true);
     assert_eq!(
         *fake.calls.lock(),
-        vec![("r1".to_string(), true, false, None)]
+        vec![("r1".to_string(), true, false, false, None)]
     );
 }
 
@@ -281,7 +283,7 @@ async fn respond_passes_always_flag_through() {
     // always 透传给 responder（规则写入是 responder 侧职责）。
     assert_eq!(
         *fake.calls.lock(),
-        vec![("r2".to_string(), true, true, None)]
+        vec![("r2".to_string(), true, true, false, None)]
     );
 }
 
@@ -301,7 +303,41 @@ async fn respond_defaults_missing_always_to_false() {
     // 缺 always 键 = 旧前端兼容路径，按 false。
     assert_eq!(
         *fake.calls.lock(),
-        vec![("r3".to_string(), true, false, None)]
+        vec![("r3".to_string(), true, false, false, None)]
+    );
+}
+
+#[tokio::test]
+async fn respond_passes_task_scope_through() {
+    // #40 任务粒度回收：task_scope 键缺键 false / 在场 true，均透传。
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, fake) = wired_ctx(&dir);
+    ApprovalHandler
+        .handle_cmd(
+            "respond",
+            Some(
+                serde_json::json!({ "request_id": "rs1", "approved": true, "always": true, "task_scope": true }),
+            ),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    ApprovalHandler
+        .handle_cmd(
+            "respond",
+            Some(serde_json::json!({ "request_id": "rs2", "approved": true, "always": true })),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        *fake.calls.lock(),
+        vec![
+            ("rs1".to_string(), true, true, true, None),
+            ("rs2".to_string(), true, true, false, None),
+        ]
     );
 }
 
@@ -339,9 +375,10 @@ async fn respond_passes_note_through_and_defaults_to_none() {
                 "r4".to_string(),
                 false,
                 false,
+                false,
                 Some("别动生产配置".to_string())
             ),
-            ("r5".to_string(), true, false, None),
+            ("r5".to_string(), true, false, false, None),
         ]
     );
 }
@@ -386,6 +423,7 @@ async fn respond_batch_delivers_to_responder() {
         *fake.batch_calls.lock(),
         vec![(
             "batch-abc".to_string(),
+            false,
             false,
             false,
             Some("整批拒绝".to_string())

@@ -26,9 +26,14 @@
 #   nemesisbot/src/commands/gateway/post_agent.rs streaming 槽（wrapper）——
 #                                               2026-09-23 gateway 拆解 PB-5/B5 自 gateway.rs
 #                                               纯搬迁，语义零新增
-#   nemesisbot/src/commands/gateway/runtime.rs  guardian small_model 一次性通道——
-#                                               2026-09-23 gateway 拆解 PB-9/B7 自 gateway.rs
-#                                               纯搬迁，语义零新增
+#   nemesisbot/src/security_setup.rs            B7 guardian judge 三级阶梯通道——
+#                                               2026-12-06 批 2 自 commands/gateway/runtime.rs
+#                                               纯搬迁（resolve_guardian_judge_lane 整函数随
+#                                               出侧审查器装配下沉落位；runtime.rs 旧位已无
+#                                               装配点，白名单条目随迁，同 board_plan_effect
+#                                               74b9c6fd2 先例；解析非默认槽 guardian_model/
+#                                               small_model，wrapper 不适用——同 recall_gate/
+#                                               dreaming_job 先例）
 #   nemesisbot/src/commands/run.rs              一次性 CLI（run --model）
 #   nemesisbot/src/commands/model.rs            probe 一次性 CLI
 #   nemesisbot/src/projects/manager.rs          ProjectLoopManager::reload_providers 自热切
@@ -39,6 +44,11 @@
 #                                                       由调用方决定）
 #   nemesisbot/src/commands/session.rs          F5 CLI 分支摘要一次性通道
 #                                               （block_on 即跑即退，无长生命周期）
+#   nemesisbot/src/eval_hardening.rs            eval CLI 加固建议一次性通道
+#                                               （批 0 2026-12-06：eval 会话启动时按
+#                                               当前 config 即建即用即退，构造失败诚实
+#                                               降级 None；同 security_calibrate/run.rs
+#                                               一次性先例）
 #   nemesisbot/src/commands/gateway/dreaming_job.rs  记忆 dreaming per-sweep 一次性
 #                                               通道（cron 每轮重读盘上 config 再
 #                                               构造，配置变更自然跟随；同
@@ -85,7 +95,7 @@ cd "$(dirname "$0")/.."
 hits=$(grep -rnE "create_provider(_or_null)?\s*\(" crates nemesisbot/src --include='*.rs' 2>/dev/null \
   | grep -v '/tests' \
   | grep -v '_tests\.rs' \
-  | grep -vE '^(crates/nemesis-providers/src/factory\.rs|crates/nemesis-providers/src/fallback_provider\.rs|nemesisbot/src/agent_factory/main\.rs|nemesisbot/src/agent_factory/spec\.rs|nemesisbot/src/agent_factory/shared\.rs|nemesisbot/src/agent_factory/cluster\.rs|nemesisbot/src/commands/gateway/ctx\.rs|nemesisbot/src/commands/gateway/post_agent\.rs|nemesisbot/src/commands/gateway/runtime\.rs|nemesisbot/src/commands/gateway/dreaming_job\.rs|nemesisbot/src/commands/run\.rs|nemesisbot/src/commands/model\.rs|nemesisbot/src/commands/session\.rs|nemesisbot/src/projects/manager\.rs|crates/nemesis-web/src/handlers/models\.rs|crates/nemesis-web/src/handlers/forge\.rs|nemesisbot/src/board_plan_effect\.rs|nemesisbot/src/security_calibrate\.rs|nemesisbot/src/recall_gate\.rs):' \
+  | grep -vE '^(crates/nemesis-providers/src/factory\.rs|crates/nemesis-providers/src/fallback_provider\.rs|nemesisbot/src/agent_factory/main\.rs|nemesisbot/src/agent_factory/spec\.rs|nemesisbot/src/agent_factory/shared\.rs|nemesisbot/src/agent_factory/cluster\.rs|nemesisbot/src/commands/gateway/ctx\.rs|nemesisbot/src/commands/gateway/post_agent\.rs|nemesisbot/src/security_setup\.rs|nemesisbot/src/eval_hardening\.rs|nemesisbot/src/commands/gateway/dreaming_job\.rs|nemesisbot/src/commands/run\.rs|nemesisbot/src/commands/model\.rs|nemesisbot/src/commands/session\.rs|nemesisbot/src/projects/manager\.rs|crates/nemesis-web/src/handlers/models\.rs|crates/nemesis-web/src/handlers/forge\.rs|nemesisbot/src/board_plan_effect\.rs|nemesisbot/src/security_calibrate\.rs|nemesisbot/src/recall_gate\.rs):' \
   || true)
 
 if [ -n "$hits" ]; then

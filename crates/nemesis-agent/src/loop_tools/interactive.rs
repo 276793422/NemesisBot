@@ -10,7 +10,7 @@ use super::*;
 /// - **表单形态**（`fields`）：多个 text 输入框 + select 下拉字段组成的
 ///   表单卡；回答以 object（键=字段 key）回灌。`fields` 非空时生效，
 ///   `options`/`multi` 被忽略。
-/// - **凭据形态**（B4，2026-11-08 批次④）：`type: "secret"` 字段——密码
+/// - **凭据形态**（2026-11-08 批次④）：`type: "secret"` 字段——密码
 ///   输入，值**不回灌上下文**，直写 vault 会话作用域别名
 ///   `agent/<会话>/<key>`，回灌掩码占位 + `{{vault:<别名>}}` 使用指引；
 ///   后续在工具**声明凭据槽位内**以占位符引用（槽位收紧 2026-11-11；
@@ -100,7 +100,7 @@ fn parse_question_fields(
         match field_type {
             "text" => {}
             "secret" => {
-                // B4 凭据形态：无选项；required 语义与 text 相同。
+                // 凭据形态：无选项；required 语义与 text 相同。
                 if !options.is_empty() {
                     return Err(format!(
                         "fields[{}] ({}) is secret: 'options' is not applicable",
@@ -260,7 +260,7 @@ impl Tool for QuestionTool {
         } else {
             (Vec::new(), false)
         };
-        // B4 凭据形态：先记下哪些字段是 secret（fields 随 req move 走）。
+        // 凭据形态：先记下哪些字段是 secret（fields 随 req move 走）。
         let secret_keys: Vec<String> = fields
             .iter()
             .filter(|f| f.field_type == "secret")
@@ -315,7 +315,7 @@ impl Tool for QuestionTool {
                 if values.is_empty() {
                     return Ok("User submitted the form with all fields empty.".to_string());
                 }
-                // B4（2026-11-08 批次④）凭据形态：secret 字段值不回灌
+                // （2026-11-08 批次④） 凭据形态：secret 字段值不回灌
                 // 上下文——直写 vault 会话作用域别名（agent/<会话>/<key>），
                 // 回灌掩码占位 + `{{vault:<别名>}}` 使用指引。写失败 fail
                 // loud（工具 Err），凭据永不落历史/session_log。

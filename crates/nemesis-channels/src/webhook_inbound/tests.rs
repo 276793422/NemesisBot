@@ -20,7 +20,7 @@ fn test_validate_api_key_no_auth() {
         ..Default::default()
     };
     let ch = WebhookInboundChannel::new(config).unwrap();
-    // F9 fail-closed：未配置 api_key = 端点不开放，一律拒绝。
+    // fail-closed：未配置 api_key = 端点不开放，一律拒绝。
     assert!(!ch.validate_api_key("anything"));
     assert!(!ch.validate_api_key(""));
 }
@@ -180,7 +180,7 @@ fn test_validate_api_key_empty_vs_empty() {
         ..Default::default()
     };
     let ch = WebhookInboundChannel::new(config).unwrap();
-    // F9 fail-closed：空配置拒绝空串和任意提供串。
+    // fail-closed：空配置拒绝空串和任意提供串。
     assert!(!ch.validate_api_key(""));
     assert!(!ch.validate_api_key("any-random-key"));
 }

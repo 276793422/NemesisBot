@@ -137,7 +137,7 @@ fn delta_collector() -> Arc<std::sync::Mutex<Vec<String>>> {
 #[tokio::test]
 async fn gate_non_preferred_falls_back_to_chat_preserving_usage_and_raw() {
     // 偏好非流式 + 流 lane 可用（若被调到即失败）：闸必须短路在 chat_stream
-    // 之前，chat() 的 usage / raw 请求响应体原样透传（T37/T42 的生命线）。
+    // 之前，chat() 的 usage / raw 请求响应体原样透传（的生命线）。
     let mock = Arc::new(GateMock::new(false, true));
     let adapter = ProviderAdapter::new(mock.clone(), "mock/model".to_string());
     let deltas = delta_collector();
@@ -364,7 +364,7 @@ async fn stream_lane_phantom_tool_call_not_repaired() {
 }
 
 // ---------------------------------------------------------------------------
-// 流中断 partial 保留（L02 契约在 chat_streamed 自带聚合循环的接线，2026-11-01）
+// 流中断 partial 保留（契约在 chat_streamed 自带聚合循环的接线，2026-11-01）
 //
 // chat_streamed 不走 provider.chat() 内部的 collect_stream_response，自带
 // 聚合循环——中途 Err 臂漏接 StreamInterrupted 包装即 partial 丢弃（L21
@@ -465,7 +465,7 @@ async fn mid_stream_err_with_partial_content_wraps_stream_interrupted() {
         err.starts_with("stream interrupted from provider break-mock/mock/model"),
         "头行前缀缺失：{err}"
     );
-    // 根因链保留 + partial 全文随注记框架携带（L02 生命线）。
+    // 根因链保留 + partial 全文随注记框架携带（生命线）。
     assert!(
         err.contains("unexpected EOF during chunk size line"),
         "{err}"

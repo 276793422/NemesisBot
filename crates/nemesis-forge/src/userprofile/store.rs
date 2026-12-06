@@ -18,7 +18,7 @@
 //!   （溯源）/`auto`（固定规则产物标记）——serde default 向后兼容，老
 //!   条目缺字段 = 旧形态单句条目原样可读；
 //! - `auto=true` 条目（统计规则/确定性挖掘器固定产物）单独配额
-//!   [`AUTO_MAX_ENTRIES`]，不再与反思通道细粒度习惯挤同一批名额（G8）；
+//!   [`AUTO_MAX_ENTRIES`]，不再与反思通道细粒度习惯挤同一批名额；
 //! - 渲染升级：带 steps 条目 = 步骤清单块（步骤同样过安全边界 + 单行折叠）。
 
 use nemesis_types::safety::violates_security_boundary;
@@ -35,7 +35,7 @@ pub const STATUS_VETOED: &str = "vetoed";
 pub const CONFIDENCE_THRESHOLD: f64 = 0.7;
 /// 注入条目上限（非 auto 桶）。
 pub const MAX_ENTRIES: usize = 10;
-/// auto 条目（统计规则/挖掘器固定产物）单独配额（G8 名额挤压根修）。
+/// auto 条目（统计规则/挖掘器固定产物）单独配额（名额挤压根修）。
 pub const AUTO_MAX_ENTRIES: usize = 3;
 /// 衰减天数（active→decaying；decaying→expired 同值再段）。
 pub const DECAY_DAYS: i64 = 30;
@@ -106,7 +106,7 @@ pub struct HabitEntry {
     pub rule_id: String,
     /// **持久标记**（serde default 落盘——豁免理由必须与翻桶结果同寿，
     /// 见下）：legacy 静态回填在加载侧翻桶的条目（[backfill_legacy_static_rules]）。
-    /// G8 auto 配额截断豁免（[`prune_and_cap_with_max`]）——被翻条目是
+    /// auto 配额截断豁免（[`prune_and_cap_with_max`]）——被翻条目是
     /// 存量长寿数据不是可再生挖掘产物，进 auto 桶参与 [`AUTO_MAX_ENTRIES`]
     /// 截断会在 sweep 被静默删除（2026-11-26 BUG，回归锁 store/tests.rs）。
     ///
@@ -283,7 +283,7 @@ impl ProfileScope {
 }
 
 /// 手动条目来源标记（批「注入内容页」D8）：TAB1 手动习惯编辑器落库形态。
-/// 用户意志锚点级保护（D9）：decay 跳过、AI 反思改写排除、兜底 upsert
+/// 用户意志锚点级保护：decay 跳过、AI 反思改写排除、兜底 upsert
 /// 撞文丢弃、prune 不占名额；治理唯一入口 = 编辑器整体替换（[`manual_save`]）。
 pub const SOURCE_MANUAL: &str = "manual";
 
@@ -422,7 +422,7 @@ pub fn enable_profile(workspace: &Path, max_entries: usize) -> Result<UserProfil
     }
     prune_and_cap_with_max(&mut profile, max_entries.max(1));
     save_profile_locked(workspace, &profile)?;
-    // 项目画像锚点同步（D3）：同锁内第二份文件。失败不回滚对话画像
+    // 项目画像锚点同步：同锁内第二份文件。失败不回滚对话画像
     // （锚点写入幂等；显式 enable 与项目 sweep 的锚点自动回填
     // [`backfill_project_anchor_locked`]（批次〇）都会补齐）——但诚实上抛。
     let mut project = try_load_profile_scope(workspace, ProfileScope::Project)?;
@@ -469,7 +469,7 @@ pub fn backfill_project_anchor_locked(workspace: &Path) -> Result<bool, String> 
 /// 上榜前清洗：剔除 expired + 安全违规条目；**vetoed 条目保留驻留**（二轮
 /// 复查根修：负样本压制语义——vetoed 一旦被 prune 删除，规则通道的固定
 /// 字符串候选会在下一轮 sweep 原样重新生成，否决失效；驻留时 upsert 命中
-/// 同内容条目保持 vetoed 态，天然抑制重生成）；条数上限分桶计数（G8）：
+/// 同内容条目保持 vetoed 态，天然抑制重生成）；条数上限分桶计数：
 /// 非 auto 条目按置信度截 [`MAX_ENTRIES`]（config 可调），auto 条目
 /// （固定规则/挖掘器产物）单独截 [`AUTO_MAX_ENTRIES`]，vetoed 不占任何
 /// 名额。pinned 条目优先保留（用户意志不被截断）。
@@ -513,7 +513,7 @@ pub fn prune_and_cap_with_max(profile: &mut UserProfile, max_entries: usize) {
     non_auto.sort_by(|a, b| sort_key(a, b));
     auto.sort_by(|a, b| sort_key(a, b));
     non_auto.truncate(max_entries);
-    // G8 配额只作用于**可再生真产物**：legacy 静态回填翻桶的条目（持久
+    // 配额只作用于**可再生真产物**：legacy 静态回填翻桶的条目（持久
     // 标记，2026-11-26 BUG 根修）是存量长寿数据，随行不占名额——否则
     // 翻桶即落败（置信度通常低于新鲜产物），首个 sweep 静默删除存量。
     // 有机归并翻桶（信号确认）不带标记，照常竞争。两子桶各自保序。

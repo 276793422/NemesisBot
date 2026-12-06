@@ -247,7 +247,7 @@ async fn test_auth_exempt_health_passes_without_token() {
 
 #[tokio::test]
 async fn test_auth_share_endpoint_passes_auth_layer() {
-    // L4 分享：token 即凭据——不持 dashboard token 也不该 401；
+    // 分享：token 即凭据——不持 dashboard token 也不该 401；
     // 未知分享号按 share 语义 404（非 401 即证明过了鉴权闸）。
     let resp = router_oneshot("/api/share/nonexistent-token", None, None).await;
     assert_ne!(resp.status(), 401);

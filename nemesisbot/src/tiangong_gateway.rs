@@ -200,7 +200,7 @@ pub fn spawn_tiangong_surface(
     if marked > 0 {
         tracing::info!("[Gateway] tiangong: 重启遗留 running 任务标 interrupted ×{marked}");
     }
-    // estop release 自动续跑 watcher（B3 拍板 13：estop 是暂停不是取消）。
+    // estop release 自动续跑 watcher（拍板 13：estop 是暂停不是取消）。
     engine.attach_estop_release_watcher();
     // SSE 泵：引擎事件 → EventHub（Dashboard WS push + SSE 事件流同源）。
     // 引擎 drop（gateway 停机）→ recv 返回 None → 泵自然退出。

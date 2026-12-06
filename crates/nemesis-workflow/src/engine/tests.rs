@@ -7316,7 +7316,7 @@ async fn make_orphan(
     exec.id
 }
 
-/// T1：级联取消——cancel_execution(P) 必须沿 SubWorkflow.parent_execution_id
+/// 级联取消——cancel_execution(P) 必须沿 SubWorkflow.parent_execution_id
 /// 链把 Running/Waiting 的后代一并取消（孙子层也到，transitivity），
 /// 且所有在途 token 在复查窗后摘净（兜底任务收口）。
 #[tokio::test]
@@ -7378,7 +7378,7 @@ async fn test_bug_20261129_004_cascade_cancel_reaches_subworkflow_descendants() 
     }
 }
 
-/// T2：孤儿检测兜底——token 在场但 run future 已死时，cancel_execution
+/// 孤儿检测兜底——token 在场但 run future 已死时，cancel_execution
 /// 跳过即时 settle/emit（判别器语义），兜底任务必须在复查窗后补发恰好
 /// 一次 Cancelled 事件（观察者面）并摘 token。
 #[tokio::test]
@@ -7431,7 +7431,7 @@ async fn test_bug_20261129_004_orphaned_cancel_gets_retro_settle_and_event() {
     );
 }
 
-/// T3：exactly-once 栅栏——真活 run_async future 被取消时走正常收口尾段
+/// exactly-once 栅栏——真活 run_async future 被取消时走正常收口尾段
 /// （终态 insert → 摘 token → emit），兜底任务复查时 token 已缺席 →
 /// 必须零补发（活收口先摘先赢）。同时钉死「活收口不延迟」：Cancelled
 /// 事件在复查窗之前就到达（run 尾段即时 emit）。

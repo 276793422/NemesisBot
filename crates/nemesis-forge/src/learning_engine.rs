@@ -10,7 +10,7 @@
 //! - efficiency_issue: Slow or wasteful tool usage
 //! - success_template: Consistently successful tool patterns
 //!
-//! 线 A（B2 决策表 + LLM 草稿生成/校验/部署）已随自学习铺路批次三整体
+//! 线 A（决策表 + LLM 草稿生成/校验/部署）已随自学习铺路批次三整体
 //! 退役——学习动作改由多轮学习对话引擎（`learn_dialogue`）承担，本模块
 //! 只保留监控与实效闭环（run_cycle Steps 1-4）。
 
@@ -31,7 +31,7 @@ use nemesis_types::forge::LearningCycle;
 // 学习动作由多轮学习对话引擎（`learn_dialogue`）承担。本模块收窄为
 // 监控与实效闭环（run_cycle Steps 1-4 + suggest 家族批次四保留件）。
 // 模式检测单一来源：`crate::pattern::extract_conversation_patterns`
-// （B1 全换——四个弱内联检测器已删）。
+// （全换——四个弱内联检测器已删）。
 
 /// Detected pattern from experience analysis.
 #[derive(Debug, Clone)]
@@ -228,7 +228,7 @@ impl LearningEngine {
 
     /// Extract patterns from collected experiences.
     ///
-    /// B1（缺陷整改批次 2026-11-14）：检测逻辑单一来源 =
+    /// （缺陷整改批次 2026-11-14） 检测逻辑单一来源 =
     /// `crate::pattern::extract_conversation_patterns`（会话级检测器，
     /// 镜像 Go 的 ConversationPattern：SHA256 指纹去重、first/last_seen、
     /// 参数键聚合、类型专属字段）。本方法只剩频率阈值下传 +
@@ -257,7 +257,7 @@ impl LearningEngine {
             crate::pattern::extract_conversation_patterns(experiences, min_freq)
                 .into_iter()
                 .map(|cp| {
-                    // 结构化 tools（B1）：链型按 → 拆链；error_recovery 用
+                    // 结构化 tools：链型按 → 拆链；error_recovery 用
                     // error_tool + recovery_tool 双工具（失败后恢复的完整链）。
                     let tools: Vec<String> = match cp.pattern_type {
                         crate::pattern::ConversationPatternType::ErrorRecovery => {

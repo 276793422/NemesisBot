@@ -11,7 +11,7 @@ use std::sync::Mutex as StdMutex;
 /// 内层 responder 桩：记录 respond 调用；`fail_ids` 命中的请求诚实 Err
 /// （模拟「裁决权威 = unknown」路径）。
 struct MockResponder {
-    calls: StdMutex<Vec<(String, bool, bool)>>,
+    calls: StdMutex<Vec<(String, bool, bool, bool)>>,
     fail_ids: Vec<String>,
 }
 
@@ -30,6 +30,7 @@ impl ApprovalResponder for MockResponder {
         request_id: &str,
         approved: bool,
         always: bool,
+        task_scope: bool,
         _note: Option<String>,
     ) -> Result<bool, String> {
         if self.fail_ids.iter().any(|f| f == request_id) {
@@ -38,7 +39,7 @@ impl ApprovalResponder for MockResponder {
         self.calls
             .lock()
             .unwrap()
-            .push((request_id.to_string(), approved, always));
+            .push((request_id.to_string(), approved, always, task_scope));
         Ok(true)
     }
 
@@ -59,15 +60,19 @@ async fn decorator_forwards_verdict_and_fires_ask_closed() {
     let mock = Arc::new(MockResponder::new(vec![]));
     let decorated = RemoteNotifyResponder::new(mock.clone(), cluster.clone());
     let delivered = decorated
-        .respond("req-decorator-1", true, false, Some("ok".into()))
+        .respond("req-decorator-1", true, false, false, Some("ok".into()))
         .expect("inner respond must succeed");
     assert!(delivered);
     // 内层收到裁决（always 原样透传——钉死 false 是 master 下行 handler
-    // 的职责，装饰器不二次改写）。guard 在块内释放，不跨下面的 await。
+    // 的职责，装饰器不二次改写；task_scope 同样原样转发）。guard 在块内
+    // 释放，不跨下面的 await。
     {
         let calls = mock.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0], ("req-decorator-1".to_string(), true, false));
+        assert_eq!(
+            calls[0],
+            ("req-decorator-1".to_string(), true, false, false)
+        );
     }
     // ask_closed 上行：裸 Cluster 无在线 coordinator → 静默 Ok（spawn 的
     // 任务即使先跑完也不炸、不影响已生效裁决）。
@@ -80,7 +85,7 @@ async fn decorator_inner_failure_propagates_without_panic() {
     let mock = Arc::new(MockResponder::new(vec!["req-gone".to_string()]));
     let decorated = RemoteNotifyResponder::new(mock, cluster);
     let err = decorated
-        .respond("req-gone", true, false, None)
+        .respond("req-gone", true, false, false, None)
         .expect_err("unknown id must propagate Err");
     assert!(err.contains("unknown approval request"), "err: {err}");
 }

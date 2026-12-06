@@ -45,6 +45,18 @@ describe('IntegrityChain 展示', () => {
     expect(w.text()).toContain('（共 3 条事件）')
   })
 
+  it('#59 静态加密：verifyResult.note 在场时展示诚实注记；缺席不渲染', async () => {
+    const w = mount(IntegrityChain, { props: { segments: SEGS } })
+    await w.setProps({ verifyResult: { valid: true, first_broken_index: null, broken_count: 0, total_segments: 3 } })
+    expect(w.find('.status-note').exists()).toBe(false)
+
+    await w.setProps({ verifyResult: { valid: false, first_broken_index: 0, broken_count: 1, total_segments: 2, note: '链文件含加密行但 DEK 当前不可用——加密段未参与本次校验' } })
+    const note = w.find('.status-note')
+    expect(note.exists()).toBe(true)
+    expect(note.text()).toContain('DEK 当前不可用')
+    expect(note.text()).toContain('加密段未参与本次校验')
+  })
+
   it('验证/刷新按钮 emit', async () => {
     const w = mount(IntegrityChain, { props: { segments: SEGS } })
     await w.findAll('button').find(b => b.text().includes('验证全部完整性'))!.trigger('click')

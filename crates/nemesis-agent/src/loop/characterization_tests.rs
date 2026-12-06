@@ -389,7 +389,7 @@ fn session_key() -> String {
 
 fn chat_log_path() -> std::path::PathBuf {
     crate::test_home::ensure_redirected(); // 直调单例前显式重定向（幂等；见 test_home doc）
-    // v3 双根感知（D21）：落盘侧定形分派真相源取路——append 后定形已完成，
+    // v3 双根感知：落盘侧定形分派真相源取路——append 后定形已完成，
     // log_path 幂等复取（typed 会话树内 / 存量会话平面旧位）。
     crate::chat_log::log_path(&session_key())
 }

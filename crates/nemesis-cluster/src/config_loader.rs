@@ -124,6 +124,11 @@ pub struct AppConfig {
     /// B 端 verify（mandate 缺失放行 = 旧行为，旧节点兼容）。
     #[serde(default)]
     pub mandate: MandateConfig,
+    /// #34：节点签名段。全部键可缺省（serde default）——旧
+    /// config.cluster.json 零迁移；默认形态 = A 端每请求签名开 + B 端
+    /// verify（签名缺失放行 = 旧行为，旧节点兼容）。
+    #[serde(default)]
+    pub node_sig: NodeSigConfig,
 }
 
 fn default_worker_discipline() -> bool {
@@ -228,6 +233,72 @@ pub enum MandateMode {
     Require,
 }
 
+/// #34：节点签名配置（config.cluster.json `[node_sig]` 段；JSON 嵌套
+/// 对象）。模式词表同 mandate（off/verify/require）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NodeSigConfig {
+    /// B 端 posture：`off`（不验）/ `verify`（在场即验，缺失放行 = 旧行
+    /// 为）/ `require`（缺失也拒 = 严格 opt-in）。缺省 verify。未知值按
+    /// verify 处理 + WARN（装配期，mandate 同款）。
+    #[serde(default = "default_node_sig_mode")]
+    pub mode: String,
+    /// A 端：出站请求附节点签名。缺省 true；密钥不可用时禁用签名 + warn
+    /// （fail-open 到兼容态，不崩 gateway）。
+    #[serde(default = "default_node_sig_sign_enabled")]
+    pub sign_enabled: bool,
+    /// 每请求签名时窗（秒）：Expired = now >= ts + window_secs。缺省
+    /// 300——每请求独立签名（ts = 签发时刻），窗口只需覆盖传输时延 +
+    /// 收包验签，不承担任务时长（mandate 的 7200 语义不同）。
+    #[serde(default = "default_node_sig_window_secs")]
+    pub window_secs: u64,
+}
+
+fn default_node_sig_mode() -> String {
+    "verify".into()
+}
+
+fn default_node_sig_sign_enabled() -> bool {
+    true
+}
+
+fn default_node_sig_window_secs() -> u64 {
+    300
+}
+
+impl Default for NodeSigConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_node_sig_mode(),
+            sign_enabled: default_node_sig_sign_enabled(),
+            window_secs: default_node_sig_window_secs(),
+        }
+    }
+}
+
+impl NodeSigConfig {
+    /// mode 词表解析：off/verify/require；未知值 = verify
+    /// （保守缺省 + 调用方 WARN，mandate 同款）。
+    pub fn resolve_mode(&self) -> NodeSigMode {
+        match self.mode.trim().to_lowercase().as_str() {
+            "off" => NodeSigMode::Off,
+            "require" => NodeSigMode::Require,
+            _ => NodeSigMode::Verify,
+        }
+    }
+}
+
+/// B 端节点签名 posture（`NodeSigConfig::resolve_mode` 产物；
+/// [`crate::roaming::node_sig::NodeSigPolicy`] 消费）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeSigMode {
+    /// 忽略节点签名（不验不拒——回滚开关）。
+    Off,
+    /// 在场即验，缺失放行（默认；旧行为兼容）。
+    Verify,
+    /// 缺失也拒（严格 opt-in；防剥离攻击）。
+    Require,
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -246,6 +317,7 @@ impl Default for AppConfig {
             outbox_per_target_concurrency: default_outbox_per_target_concurrency(),
             roaming_heartbeat_interval_secs: default_roaming_heartbeat_interval_secs(),
             mandate: MandateConfig::default(),
+            node_sig: NodeSigConfig::default(),
         }
     }
 }

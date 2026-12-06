@@ -9,7 +9,7 @@ use nemesis_board::models::TouchpointKind;
 /// 恢复载荷（确认/超时默认后触发一次；挂卡方经 hook 续跑机器链）。
 #[derive(Debug, Clone)]
 pub struct TouchpointResume {
-    /// 承载触点单的 issue id（P2 恢复规划链的锚点）。
+    /// 承载触点单的 issue id（恢复规划链的锚点）。
     pub issue_id: i64,
     pub touchpoint_id: i64,
     pub kind: TouchpointKind,
@@ -38,7 +38,7 @@ pub fn fire_touchpoint_resume(r: &TouchpointResume) {
         Some(hook) => {
             if let Err(e) = hook(r) {
                 // 钩子同步失败不回滚已提交的触点状态（确认已落账）；
-                // 续跑链自己的失败路径自兜底（P2 接线点负责）。
+                // 续跑链自己的失败路径自兜底（接线点负责）。
                 tracing::warn!(
                     "[Touchpoint] resume hook 同步失败 tp={} issue={} action={}: {e}",
                     r.touchpoint_id,

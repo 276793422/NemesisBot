@@ -106,6 +106,7 @@ impl nemesis_types::agent::ApprovalResponder for RecordingResponder {
         request_id: &str,
         approved: bool,
         _always: bool,
+        _task_scope: bool,
         _note: Option<String>,
     ) -> Result<bool, String> {
         self.responds
@@ -528,6 +529,7 @@ mod security_integration {
             request_id: &str,
             approved: bool,
             _always: bool,
+            _task_scope: bool,
             _note: Option<String>,
         ) -> Result<bool, String> {
             self.responds
@@ -669,7 +671,9 @@ mod security_integration {
             .unwrap()
             .clone()
             .expect("request id captured by blocking manager");
-        responder.respond(&req_id, true, false, None).unwrap();
+        responder
+            .respond(&req_id, true, false, false, None)
+            .unwrap();
         assert_eq!(
             responds.lock().unwrap().clone(),
             vec![(req_id, true)],

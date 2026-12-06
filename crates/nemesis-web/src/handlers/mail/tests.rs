@@ -174,14 +174,14 @@ fn mail_module_name_and_command_surface() {
             "config_set",
         ]
     );
-    // 十三命令，无重名（L1 汇总去重依赖）。
+    // 十三命令，无重名（汇总去重依赖）。
     let mut sorted = cmds.to_vec();
     sorted.sort_unstable();
     let before = sorted.len();
     sorted.dedup();
     assert_eq!(sorted.len(), before, "命令清单存在重名");
     // 治理面与 agent 面分离：delete 与 addr_* 是宿主治理面命令，
-    // agent 工具面（B4）schema 层面不存在——清单在场是治理面契约的一部分。
+    // agent 工具面 schema 层面不存在——清单在场是治理面契约的一部分。
     assert!(cmds.contains(&"delete"));
     assert!(cmds.contains(&"addr_add"));
 }

@@ -7,7 +7,7 @@ use nemesis_agent::request_logger_observer::{
 };
 use tempfile::TempDir;
 
-// v3 批次 3（B6/B9）测试口径：本 crate 测试无 nemesis-agent 的进程级
+// v3 批次 3测试口径：本 crate 测试无 nemesis-agent 的进程级
 // test_home 重定向（chat_log 单例 OnceLock 首访后 env 失效，且 meta 写入
 // 会泄漏真实 home），因此全部走 `_no_session` 安全网臂——夹具键用
 // `workflow:` 前缀（WorkflowNode = 不分配档，`get_or_create_session_home`
@@ -148,7 +148,7 @@ fn make_end_event(trace: &str, rounds: usize) -> ConversationEvent {
 }
 
 // ---------------------------------------------------------------------------
-// B6 路由测试（None 臂 = `_no_session` 安全网；Some 臂归 nemesis-agent 测试）
+// 路由测试（None 臂 = `_no_session` 安全网；Some 臂归 nemesis-agent 测试）
 // ---------------------------------------------------------------------------
 
 #[test]

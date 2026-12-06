@@ -192,6 +192,21 @@ fn str_field(body: &serde_json::Value, key: &str) -> String {
         .to_string()
 }
 
+/// 免打扰开关态（单一裁决点）。开关本体住 nemesis-web security handler
+/// 的运行时态槽（`security` 射程——无 8 层 auditor 的裁剪态没有审批卡，
+/// 也就没有免打扰开关）：security-off 组合恒 false，远程 ask 走常规
+/// 登记路径（批 0 四组合矩阵实捕：裸调在 security-off 下 E0433/E0425）。
+#[cfg(feature = "security")]
+fn approval_auto_enabled() -> bool {
+    nemesis_web::handlers::security::approval_auto_state().is_some_and(|s| s.enabled())
+}
+
+/// security-off 臂：开关不存在 = 未开启。
+#[cfg(not(feature = "security"))]
+fn approval_auto_enabled() -> bool {
+    false
+}
+
 /// worker ask 上行登记（ns="approval" op="ask_register"）。`_rpc.from`
 /// 即 worker 身份（RPC server 注入，防伪造）；登记进远程审批注册表并广播
 /// SSE `approval-remote-requested`（master Dashboard 卡片数据源）。同
@@ -224,7 +239,7 @@ fn handle_approval_ask_register(
             EnvelopeError::new(envelope::error_code::VALIDATION, "missing request_id"),
         );
     };
-    if nemesis_web::handlers::security::approval_auto_state().is_some_and(|s| s.enabled()) {
+    if approval_auto_enabled() {
         tracing::info!(
             target: "board_bus",
             worker = %from_node,
@@ -2297,23 +2312,36 @@ fn handle_claimable_list(
         .cluster
         .get_peer(from_node)
         .map(|info| claimer_candidate(&info));
+    // 处置联动（批二）：暂停中的 worker 浏览面诚实标注（id/名
+    // 双匹配——集合存派发/处置时的原样字符串，两族不同源）。
+    let paused = deps.cluster.is_paused_node(from_node)
+        || claimer
+            .as_ref()
+            .is_some_and(|c| deps.cluster.is_paused_node(&c.name));
     let mut items = Vec::new();
     for issue in all {
         // 资格闸 Err = 状态/被领/父单/在途派发/依赖未完，browse 一律跳过。
         if deps.store.claimable_check(issue.id).is_err() {
             continue;
         }
-        let (eligible, blocked_reason) = match &claimer {
-            Some(c) => match claim_gate(&issue, c) {
-                Ok(()) => (true, None),
-                Err(reason) => (false, Some(reason)),
-            },
-            None => (
+        let (eligible, blocked_reason) = if paused {
+            (
                 false,
-                Some(format!(
-                    "本节点（{from_node}）不在 master 节点注册表，无法认领"
-                )),
-            ),
+                Some("本节点处于处置暂停态（security.response），认领已停——master 侧 nodes.resume 恢复".to_string()),
+            )
+        } else {
+            match &claimer {
+                Some(c) => match claim_gate(&issue, c) {
+                    Ok(()) => (true, None),
+                    Err(reason) => (false, Some(reason)),
+                },
+                None => (
+                    false,
+                    Some(format!(
+                        "本节点（{from_node}）不在 master 节点注册表，无法认领"
+                    )),
+                ),
+            }
         };
         items.push(serde_json::json!({
             "issue_id": issue.id,
@@ -2397,6 +2425,17 @@ fn handle_claim(deps: &MasterBusDeps, env: &Envelope, from_node: &str) -> Envelo
         );
     };
     let claimer = claimer_candidate(&info);
+    // ⑤.5 #56 处置联动闸（批二）：暂停中的 worker 认领诚实拒绝（id/名
+    // 双匹配，与派发闸同源）。恢复 = master 侧 nodes.resume。
+    if deps.cluster.is_paused_node(from_node) || deps.cluster.is_paused_node(&info.base.name) {
+        return EnvelopeResponse::failure(
+            env,
+            EnvelopeError::new(
+                envelope::error_code::VALIDATION,
+                "本节点处于处置暂停态（security.response），认领已停——master 侧 nodes.resume 恢复",
+            ),
+        );
+    }
     // ⑥ 硬闸（强制 profession/tier 匹配、严格不松弛、原因明示）。
     if let Err(reason) = claim_gate(&issue, &claimer) {
         return EnvelopeResponse::failure(

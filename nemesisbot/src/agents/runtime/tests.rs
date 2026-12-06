@@ -142,7 +142,14 @@ fn base_executor_env_keys_pinned() {
         "/tmp/agent-home"
     });
     let agent_id = "ag-42";
-    let env = super::base_executor_env(&exec_root, &home, agent_id, None, &[]);
+    // credential=false（#32：凭据缺省开，本用例钉的是基础键集合——显式
+    // 关闭保持 7/6 键钉死不受凭据 env 对影响；凭据开形态由下方专属用例
+    // 钉死）。
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(&cfg_path, r#"{"executor":{"credential":false}}"#).unwrap();
+    let env = super::base_executor_env(&cfg_path, &exec_root, &home, agent_id, None, &[])
+        .expect("credential=false：基础装配不得失败");
 
     assert_eq!(env.len(), 7, "装配点键集合变化必须显式更新本测试");
     let get = |k: &str| {
@@ -175,7 +182,8 @@ fn base_executor_env_keys_pinned() {
     );
 
     // 两根重合（selfbuilt）：不写第二根键，键集合回落 6 键旧行为。
-    let env_same = super::base_executor_env(&exec_root, &exec_root, agent_id, None, &[]);
+    let env_same = super::base_executor_env(&cfg_path, &exec_root, &exec_root, agent_id, None, &[])
+        .expect("credential=false：基础装配不得失败");
     assert_eq!(
         env_same.len(),
         6,
@@ -211,14 +219,20 @@ fn base_executor_env_knowledge_wiring() {
     let kp = exec_root.join("config").join("config.knowledge.json");
     let root_a = exec_root.join("proj");
     let root_b = home.join("kb");
-    // 根顺序故意 b 前 a 后：排序职责在装配点不在调用侧。
+    // 根顺序故意 b 前 a 后：排序职责在装配点不在调用侧。credential=false
+    // 同上——本用例钉知识库键，凭据 env 由专属用例钉。
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(&cfg_path, r#"{"executor":{"credential":false}}"#).unwrap();
     let env = super::base_executor_env(
+        &cfg_path,
         &exec_root,
         &home,
         "ag-42",
         Some(&kp),
         &[root_b.clone(), root_a.clone()],
-    );
+    )
+    .expect("credential=false：基础装配不得失败");
     let get = |k: &str| {
         env.iter()
             .find(|(key, _)| key == k)
@@ -239,6 +253,82 @@ fn base_executor_env_knowledge_wiring() {
         parsed, want,
         "EXTRA_ROOTS = home + 知识库双根（排序去重合并，排序职责在装配点）"
     );
+}
+
+/// #32 可验证凭据（缺省开形态）：config 缺席 = 缺省 credential=true →
+/// 装配点追加 token + 公钥两组 env 对；token 当场可用进程钥验证，wid
+/// 绑定 exec_root 指纹（与子侧校验锚 WORKSPACE env 同值同源）。
+#[cfg(feature = "security")]
+#[test]
+fn base_executor_env_credential_injection() {
+    use nemesis_security::executor_credential as ec;
+
+    let dir = tempfile::tempdir().unwrap();
+    let exec_root = dir.path().join("ws-root");
+    std::fs::create_dir_all(&exec_root).unwrap();
+    let home = dir.path().join("agent-home");
+    std::fs::create_dir_all(&home).unwrap();
+    // config.json 缺席 = 缺省（credential=true / ttl=90000）——老 config
+    // 升级即生效的安全缺省形态。
+    let cfg_path = dir.path().join("config.json");
+    let env = super::base_executor_env(&cfg_path, &exec_root, &home, "ag-42", None, &[])
+        .expect("凭据缺省开：签发必须成功");
+
+    let get = |k: &str| env.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+    let token = get(ec::ENV_TOKEN).expect("token env 必须在场");
+    let pubkey = get(ec::ENV_PUBKEY).expect("公钥 env 必须在场");
+
+    // token 当场可验（进程钥 + exec_root 指纹）。
+    let expected_wid = ec::workspace_fingerprint(&exec_root).expect("真目录必有指纹");
+    let vk = ec::process_signing_key().verifying_key();
+    let claims = ec::verify(&vk, &token, &expected_wid, ec::now_secs())
+        .expect("装配点现签 token 必须当场可验");
+    assert_eq!(claims.sub, "executor");
+    assert_eq!(claims.aud, "executor");
+    assert_eq!(
+        claims.wid.as_deref(),
+        Some(expected_wid.as_str()),
+        "wid 必须绑定 exec_root（子侧校验锚=WORKSPACE env 同值）"
+    );
+    // 公钥 env 与进程钥一致（子侧没有第三钥来源）。
+    assert_eq!(pubkey, ec::public_key_b64(ec::process_signing_key()));
+}
+
+/// #32 ttl=0 钳回：config 显式 `credential_ttl_secs: 0` 非法 → 装配点钳回
+/// 缺省 90000——token 实际时窗可证（iat+89999 仍 Valid，iat+90000 已
+/// Expired，exp 排他）。
+#[cfg(feature = "security")]
+#[test]
+fn base_executor_env_credential_ttl_zero_clamped() {
+    use nemesis_security::executor_credential as ec;
+
+    let dir = tempfile::tempdir().unwrap();
+    let exec_root = dir.path().join("ws-root");
+    std::fs::create_dir_all(&exec_root).unwrap();
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(&cfg_path, r#"{"executor":{"credential_ttl_secs":0}}"#).unwrap();
+    let env = super::base_executor_env(&cfg_path, &exec_root, &exec_root, "ag-42", None, &[])
+        .expect("ttl=0 钳回缺省：签发必须成功");
+    let token = env
+        .iter()
+        .find(|(k, _)| k == ec::ENV_TOKEN)
+        .map(|(_, v)| v.clone())
+        .expect("token env 必须在场");
+
+    let wid = ec::workspace_fingerprint(&exec_root).unwrap();
+    let vk = ec::process_signing_key().verifying_key();
+    let claims = ec::verify(&vk, &token, &wid, ec::now_secs()).expect("现签 token 必须当场可验");
+    let ttl_used = claims.exp - claims.iat;
+    assert_eq!(
+        ttl_used,
+        ec::DEFAULT_TTL_SECS,
+        "ttl=0 必须钳回缺省 90000（0 不是「永不过期」，是装配错误）"
+    );
+    // 排他上界实证：到期秒本身已过期（与 executor_credential 单测同纪律）。
+    assert!(matches!(
+        ec::verify(&vk, &token, &wid, claims.exp),
+        Err(ec::CredentialError::Expired { .. })
+    ));
 }
 
 /// 常驻执行体知识库形态判别（`knowledge_executor_env_parts` 三臂）：

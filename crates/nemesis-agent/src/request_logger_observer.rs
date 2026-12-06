@@ -125,7 +125,7 @@ struct ConversationState {
     last_request_time: Option<chrono::DateTime<Local>>,
 }
 
-/// v3 批次 3（B6）：会话内轮目录尾缀规则——压缩杂务 `_aux`、归因子代理
+/// v3 批次 3：会话内轮目录尾缀规则——压缩杂务 `_aux`、归因子代理
 /// `_subagent`；其余 `None`（默认时间戳方案，目录名与常规轮同形，
 /// dashboard 解析器直接兼容）。pub：集群 observer（B 端 worker）复用同一规则。
 pub fn in_session_tag(sender_id: &str) -> Option<&'static str> {
@@ -136,7 +136,7 @@ pub fn in_session_tag(sender_id: &str) -> Option<&'static str> {
     }
 }
 
-/// v3 批次 3（B6）：`_no_session` 安全网目录尾缀——压缩杂务仍标 `_aux`；
+/// v3 批次 3：`_no_session` 安全网目录尾缀——压缩杂务仍标 `_aux`；
 /// 其余按会话键消毒段命名（workflow 节点 / legacy / 未绑定键各归其位，
 /// 来源一眼可辨）。`sanitize_path_segment` 出口恒非空（空输入映射 `_`），
 /// 消毒段天然可直接作目录段。pub：集群 observer（B 端 worker）复用同一规则。
@@ -208,7 +208,7 @@ impl RequestLoggerObserver {
         timestamp: chrono::DateTime<Local>,
         data: &ConversationStartData,
     ) {
-        // v3 批次 3（B6，2026-11-28）：报文路由单点——按事件 session_key
+        // v3 批次 3（2026-11-28）：报文路由单点——按事件 session_key
         // 解析会话目录。键可解析（有 home）→ `<home>/llm/` 轮目录（目录
         // 命名沿用现有格式：默认 `{秒.微秒}_{rand}`，杂务 `_aux` / 归因
         // 子代理 `_subagent` 尾缀）；不可解析（未绑定 / 不分配档 / legacy）

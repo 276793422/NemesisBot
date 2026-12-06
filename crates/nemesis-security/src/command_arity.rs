@@ -13,7 +13,7 @@
 //!    未命中 → 退首 token。
 //! 4. 剩余 token 数 ≤ 保留数 → 原样输出整个命令（不加 ` *`，
 //!    此时命令本身已是完整可枚举 pattern）；否则截断补 ` *`。
-//! 5. 敏感 flag 细化（B26）：命令行含 [`SENSITIVE_FLAGS`] 而保留前缀
+//! 5. 敏感 flag 细化：命令行含 [`SENSITIVE_FLAGS`] 而保留前缀
 //!    不含 → 把 flag 插入 pattern 前缀尾部再补 ` *`（`git push origin
 //!    main --force` → `git push --force *`）——破坏力升级维度必须成为
 //!    pattern 的显式组成部分，否则「批准过一次 push」就罩住后续 force
@@ -338,7 +338,7 @@ pub fn reduce_command(cmd: &str) -> String {
         rest.join(" ")
     } else {
         let prefix = &rest[..keep];
-        // B26 写侧臂：命令含敏感 flag 而保留前缀不含 → flag 插入前缀
+        // 写侧臂：命令含敏感 flag 而保留前缀不含 → flag 插入前缀
         // 尾部（`git push origin main --force` → `git push --force *`）。
         // flag 已在 prefix（`git push --force x`）或无 flag → 原形态。
         let missing: Vec<&str> = sensitive_flags_in(rest)

@@ -56,7 +56,7 @@ pub fn prune_tool_result(result: &str, tool_name: &str, hint_subagent: bool) -> 
     )
 }
 
-/// B30（2026-11-06 三方对比整改）：cap 参数化形态——`agents.tool_result_cap`
+/// （2026-11-06 三方对比整改） cap 参数化形态——`agents.tool_result_cap`
 /// 的 dispatch 后整形入口（gate 调用；`cap` 来自 AgentLoop 世代快照读，
 /// fresh-read 改键下轮生效）。
 ///
@@ -68,7 +68,7 @@ pub fn prune_tool_result(result: &str, tool_name: &str, hint_subagent: bool) -> 
 ///   ——诚实性高于字节预算）。
 /// - 重算路径（types.rs 纯投影）保持 [`prune_tool_result`] 的 const 缺省
 ///   口径不变——gate 侧裁剪结果与重算**同构**时（缺省 cap 下 >8192 深超限）
-///   不记投影（X1 纯重算照常，[`cap_prune_matches_recompute`] 判定），
+///   不记投影（纯重算照常，[`cap_prune_matches_recompute`] 判定），
 ///   不同构时（灰区 ≤8192 / 头尾预算收缩）以 `tool_result_projection`
 ///   记录（cap 是 dispatch 时点状态，不可由 history 状态重导出），X1
 ///   重放字节稳定不受本键影响。
@@ -99,7 +99,7 @@ fn cap_head_budget(cap: usize, hint_subagent: bool) -> usize {
     ((cap.saturating_sub(reserve)) / 2).min(PRUNE_HEAD_CHARS)
 }
 
-/// B30：gate 侧 cap 整形结果（unhinted 形态，含「未裁全文放行」）是否与
+/// gate 侧 cap 整形结果（unhinted 形态，含「未裁全文放行」）是否与
 /// types.rs 纯重算路径（[`prune_tool_result`]，const 8192/3600/3600）
 /// **同构**。
 ///

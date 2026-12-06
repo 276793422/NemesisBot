@@ -1662,7 +1662,7 @@ fn unique_cont_test_session_key(label: &str) -> String {
 
 /// Remove the session log file produced by `append_chat_log` for this key.
 fn cleanup_cont_session_log(session_key: &str) {
-    // v3 双根感知（D21）：jsonl（树/平面双根）+ meta 一并摘除。
+    // v3 双根感知：jsonl（树/平面双根）+ meta 一并摘除。
     crate::chat_log::delete_chat_log(session_key);
 }
 
@@ -1723,7 +1723,7 @@ async fn test_handle_cluster_continuation_writes_session_log() {
     // Drain the outbound so the runtime doesn't see a dropped sender.
     let _ = outbound_rx.try_recv();
 
-    // v3 双根感知（D21）：定形分派真相源取路（append 后幂等复取）。
+    // v3 双根感知：定形分派真相源取路（append 后幂等复取）。
     let log_path = crate::chat_log::log_path(&session_key);
     assert!(
         log_path.exists(),
@@ -2034,7 +2034,7 @@ async fn test_disk_recovery_preserves_session_key_for_handle() {
     let _ = outbound_rx.try_recv();
 
     // Verify the recovered session_key reached the chat_log file.
-    // v3 双根感知（D21）：定形分派真相源取路（append 后幂等复取）。
+    // v3 双根感知：定形分派真相源取路（append 后幂等复取）。
     let log_path = crate::chat_log::log_path(&session_key);
     assert!(
         log_path.exists(),
@@ -3072,7 +3072,7 @@ async fn handle_continuation_with_observer_manager_persists_and_sends() {
 }
 
 // ---------------------------------------------------------------------------
-// T6（多模态）：快照带图片路径引用 —— 磁盘剥离字节 / 加载重水合 / 旧快照兼容
+// （多模态） 快照带图片路径引用 —— 磁盘剥离字节 / 加载重水合 / 旧快照兼容
 // ---------------------------------------------------------------------------
 
 /// 最小 PNG（8 字节签名 + IHDR 长度前缀；与 image_attach 测试同形）。
@@ -3346,7 +3346,7 @@ fn t6_rehydrate_noop_without_refs() {
 }
 
 // ---------------------------------------------------------------------------
-// L1（2026-09-04 四轮盲审）：按 user 轮的图片引用快照 + 逐轮恢复
+// （2026-09-04 四轮盲审） 按 user 轮的图片引用快照 + 逐轮恢复
 // ---------------------------------------------------------------------------
 
 /// 最小合法 PNG 写入（与 T6 相关测试同款）。

@@ -2633,7 +2633,7 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for TraceCapture {
 #[test]
 fn rebuild_persist_failure_warns_not_silent() {
     let dir = tempfile::tempdir().unwrap();
-    // v3 双根感知（D21）：sabotage 必须落在真实写触点——store save 的写位
+    // v3 双根感知：sabotage 必须落在真实写触点——store save 的写位
     // 分派（store_json_write_path）对**已定形**（分配档）键落 singleton 树
     // `home/session.json`，tempdir 平面占位形同虚设（save 成功进树 → 无
     // warn → 假红）。改用不分配档 legacy 键（写位恒平面 `dir/{safe}.json`），

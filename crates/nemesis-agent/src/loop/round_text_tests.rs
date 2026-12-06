@@ -286,3 +286,83 @@ async fn final_answer_reasoning_published_as_empty_content_round() {
     }
     assert!(events.iter().any(|e| matches!(e, AgentEvent::Done(_))));
 }
+
+/// （2026-12-04） 主循环每次向 LLM 发起逻辑请求前经 `agent_event_tx`
+/// 广播 `AgentEvent::LlmRequestStarted`（元数据：session_key/chat_id/model/
+/// message_count/tool_count/round，round 1 起递增，多轮时 message_count 增长）。
+#[tokio::test]
+async fn llm_request_started_emitted_per_round_with_metadata() {
+    let provider = ScriptedProvider {
+        responses: std::sync::Mutex::new(vec![
+            resp("先调一次 echo。", vec![echo_call("tc_b47")], false),
+            resp("完成。", Vec::new(), true),
+        ]),
+    };
+    let mut al = AgentLoop::new(Box::new(provider), rt_config());
+    al.register_tool("echo".to_string(), Box::new(EchoTool));
+    let (tx, mut rx) = tokio::sync::broadcast::channel(32);
+    al.set_agent_event_tx(Some(tx));
+
+    let instance = AgentInstance::new(rt_config());
+    let context = RequestContext::new("web", "b47chat", "b47user", "b47session");
+    let events = al.run(&instance, "触发两轮 LLM 请求", &context).await;
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Done(_))));
+
+    let mut reqs = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(
+            ev,
+            nemesis_types::agent::AgentEvent::LlmRequestStarted { .. }
+        ) {
+            reqs.push(ev);
+        }
+    }
+    assert_eq!(
+        reqs.len(),
+        2,
+        "两轮 LLM 调用各发一条 LlmRequestStarted: {reqs:?}"
+    );
+
+    let (r1_msgs, r1_tools) = match &reqs[0] {
+        nemesis_types::agent::AgentEvent::LlmRequestStarted {
+            session_key,
+            chat_id,
+            model,
+            message_count,
+            tool_count,
+            round,
+        } => {
+            assert_eq!(session_key, "b47session");
+            assert_eq!(chat_id, "b47chat");
+            assert!(!model.is_empty(), "model 应填 effective_model");
+            assert!(
+                *message_count >= 2,
+                "首轮至少含 system+user: {message_count}"
+            );
+            assert!(*tool_count >= 1, "已注册 echo 工具: {tool_count}");
+            assert_eq!(*round, 1);
+            (*message_count, *tool_count)
+        }
+        other => panic!("预期 LlmRequestStarted，实际 {other:?}"),
+    };
+    assert_eq!(reqs[0].kind(), "LlmRequestStarted");
+    assert_eq!(reqs[0].chat_id(), "b47chat");
+    assert_eq!(reqs[0].session_key(), Some("b47session"));
+
+    match &reqs[1] {
+        nemesis_types::agent::AgentEvent::LlmRequestStarted {
+            message_count,
+            tool_count,
+            round,
+            ..
+        } => {
+            assert_eq!(*round, 2);
+            assert!(
+                *message_count > r1_msgs,
+                "次轮追加 assistant+tool 消息后 message_count 必增: r1={r1_msgs}, r2={message_count}"
+            );
+            assert_eq!(*tool_count, r1_tools);
+        }
+        other => panic!("预期 LlmRequestStarted，实际 {other:?}"),
+    }
+}

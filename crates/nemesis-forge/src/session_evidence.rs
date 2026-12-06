@@ -515,7 +515,7 @@ pub fn scan_workspace_logs(workspace: &Path) -> Vec<CandidateDraft> {
     let Ok(entries) = std::fs::read_dir(&logs_dir) else {
         return Vec::new();
     };
-    // v3 批次 6 双根聚合（D20）：树内会话 chat_log（锚驱动枚举 =
+    // v3 批次 6 双根聚合：树内会话 chat_log（锚驱动枚举 =
     // nemesis-path 单一真相源，画像采集同源）与平面文件同权入扫描——同
     // stem 双残留（定形后平面旧文件仍在）时平面条目剔除（树内是读面
     // 真相）。
@@ -557,8 +557,18 @@ pub fn scan_workspace_logs(workspace: &Path) -> Vec<CandidateDraft> {
     targets.sort_by(|a, b| a.0.cmp(&b.0)); // NTFS/ext4 目录序不可依赖，显式排序
     let mut out = Vec::new();
     for (p, stem, meta_probe) in targets {
-        let Ok(bytes) = std::fs::read(&p) else {
+        let Ok(raw) = std::fs::read(&p) else {
             continue;
+        };
+        // 静态加密：学习证据扫描读 chat_log——信封行先解密再扫（明文
+        // 零拷贝原样；DEK 缺席/篡改信封行按原串放行 → parse 跳行，纪律同
+        // agent 读侧）。
+        let bytes: std::borrow::Cow<'_, [u8]> = match std::str::from_utf8(&raw) {
+            Ok(s) => match nemesis_utils::storage_enc::decrypt_content(s) {
+                std::borrow::Cow::Owned(t) => std::borrow::Cow::Owned(t.into_bytes()),
+                std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(raw.as_slice()),
+            },
+            Err(_) => std::borrow::Cow::Borrowed(raw.as_slice()),
         };
         let scope = sidecar_scope(&meta_probe);
         out.extend(scan_chat_log(&stem, scope.as_deref(), &bytes));

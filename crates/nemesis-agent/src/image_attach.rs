@@ -109,7 +109,7 @@ fn gate_and_hash(
         };
         let (allowed, deny) = sec.execute(&invocation);
         if !allowed {
-            // F5: DenyInfo 结构化回执 → 错误串带 layer 前缀（summary 原文）。
+            // DenyInfo 结构化回执 → 错误串带 layer 前缀（summary 原文）。
             let msg = match deny {
                 Some(info) => {
                     format!("[layer:{}] {}", info.layer, info.summary)
@@ -288,7 +288,7 @@ fn redirect_note(url: &str, location: &str) -> String {
     )
 }
 
-/// T9（多模态 goal 2026-09-03）：URL media 预取——把 http(s) 引用改为本地
+/// （多模态 goal 2026-09-03） URL media 预取——把 http(s) 引用改为本地
 /// 路径引用，随后统一走同步附加链（验真/安全闸/hash 审计/去重/历史持久化
 /// 全复用，URL 项不新增旁路）。
 ///
@@ -338,7 +338,7 @@ pub async fn fetch_url_media(
 
     for m in &media {
         let url = m.url.trim();
-        // L4（2026-09-04 四轮盲审）：内联 base64（MediaAttachment.data）与
+        // （2026-09-04 四轮盲审） 内联 base64（MediaAttachment.data）与
         // data: URI 不在设计面内（media 形态 = {id}|{path}|http(s) URL），
         // 诚实注明而非静默丢/当路径误报文件不存在。
         if url.is_empty() || is_data_url(url) {
@@ -351,7 +351,7 @@ pub async fn fetch_url_media(
             continue;
         }
         if !is_http_url(url) {
-            // 本地路径引用（T7/T8 落盘产物 / 用户点名路径）原样保留。
+            // 本地路径引用（落盘产物 / 用户点名路径）原样保留。
             kept.push(m.clone());
             continue;
         }
@@ -599,15 +599,15 @@ fn pick_url_ext(url: &str, content_type: &str) -> String {
 
 /// 轮次摄取统一附加入口（loop.rs process_admitted / steer 路径调用）。
 ///
-/// 来源 1：文本提取路径（T4 检测器，验真已含存在性/大小/magic/去重）。
+/// 来源 1：文本提取路径（检测器，验真已含存在性/大小/magic/去重）。
 /// 来源 2：`media` 引用——本地路径（T7 Telegram / T8 Web 上传 / T9 URL 预取
 ///         落盘产物；URL 须先经 [`fetch_url_media`] 预取，本同步入口不拉
 ///         网络，直接收到 URL 属调用方误用，诚实注明）。
 /// 两来源统一过安全闸 + 跨来源去重（解析路径大小写不敏感）。
-/// 张数上限（D6）：两来源合计 ≤[`image_path_detector::MAX_IMAGES_PER_MESSAGE`]，
+/// 张数上限：两来源合计 ≤[`image_path_detector::MAX_IMAGES_PER_MESSAGE`]，
 /// 超出部分不附加、聚合成一条诚实注记（先到先得：文本出现序 → media 追加序）。
 ///
-/// J6（devtool-upgrade 阶段 6）：`downscale_uploads = Some(uploads 目录)` 时，
+/// （devtool-upgrade 阶段 6） `downscale_uploads = Some(uploads 目录)` 时，
 /// 超限候选（>25MB 或最长边 >8000px）先过降采样闸（[`image_downscale`]），
 /// 产物（uploads 内容寻址 `down_*.jpg`）替代原图走后续同一验真/闸门链；
 /// `None`（`agents.image_downscale` 关）= 原 25MB 硬拒绝行为，零变化。
@@ -624,7 +624,7 @@ pub fn attach_turn_images(
     let mut seen: HashSet<String> = HashSet::new();
     let mut overflow: Vec<String> = Vec::new();
 
-    // 来源 1：文本提取路径（T4）。非 Ok 候选按 failure_reason 诚实注明。
+    // 来源 1：文本提取路径。非 Ok 候选按 failure_reason 诚实注明。
     for candidate in image_path_detector::detect_image_paths(text, workspace_dir) {
         // R841（J6 次序副作用根修）：降采样闸只在**验真链会放行或需要它
         // 救回**的候选上先行（Ok / TooLarge）。NotFound / NotImage /
@@ -711,7 +711,7 @@ pub fn attach_turn_images(
             );
             continue;
         }
-        // 本地路径引用（T7/T8 落盘产物）：与文本候选同一验真 + 闸门链。
+        // 本地路径引用（落盘产物）：与文本候选同一验真 + 闸门链。
         // R841：验真**先行**（canonical 注记不顶替，同文本来源），降采样
         // 闸只对 Ok / TooLarge 候选接入——J6 闸先行的次序副作用同根修。
         let path = PathBuf::from(url);
@@ -789,7 +789,7 @@ pub fn attach_turn_images(
         }
     }
 
-    // D6 张数上限溢出：聚合成一条诚实注记（列表 = 被忽略的原文，按忽略序）。
+    // 张数上限溢出：聚合成一条诚实注记（列表 = 被忽略的原文，按忽略序）。
     if !overflow.is_empty() {
         outcome.notes.push(format!(
             "[图片未附加: 超过每消息 {} 张上限，已忽略 {} 张: {}]",

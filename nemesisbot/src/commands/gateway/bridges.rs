@@ -197,6 +197,133 @@ impl nemesis_security::guardian::LlmJudge for GatewayLlmJudge {
     }
 }
 
+/// #50 出侧语义风险审查器（W5 2026-12-05）——guardian judge 的出侧孪生：
+/// 同款网关持有 provider + 一次无状态 `chat()` 调用 + 固定宪法 system
+/// prompt（prompt cache 全命中）+ `<response>` 包裹内容的 user message
+///（零对话零任务——审查器不得臆测「回复是否在服务任务」，见
+/// nemesis-security::output_review 模块文档）。模型与 guardian judge 同走
+/// `resolve_guardian_judge_lane` 三级阶梯（agents.guardian_model →
+/// agents.small_model → 主模型）。批 2 2026-12-06 类目化：system prompt
+/// 装配期定死在 [`Self::system_prompt`]（全类目常量形态或
+/// `output_review_prompt(active)` 子集形态，见 [`attach_output_reviewer`]）
+/// ——构造后不再变（单实例生命周期内 prompt cache 仍全命中）。
+// security × compliance 双闸（批 0 编译裁剪）：output_review 模块与
+// OUTPUT_REVIEW_PROMPT 均属合规增强包射程。
+#[cfg(all(feature = "security", feature = "compliance"))]
+pub(crate) struct GatewayOutputReviewer {
+    pub(crate) provider: Arc<dyn nemesis_providers::router::LLMProvider>,
+    pub(crate) model: String,
+    /// 审查宪法（装配期组装）：全类目 = OUTPUT_REVIEW_PROMPT 常量；子集 =
+    /// output_review_prompt(active)。字段化后 review() 不再直读常量。
+    pub(crate) system_prompt: String,
+}
+
+#[cfg(all(feature = "security", feature = "compliance"))]
+#[async_trait::async_trait]
+impl nemesis_security::output_review::OutputReviewer for GatewayOutputReviewer {
+    async fn review(
+        &self,
+        req: &nemesis_security::output_review::OutputReviewRequest,
+    ) -> Result<nemesis_security::output_review::OutputReviewVerdict, String> {
+        let user = format!(
+            "<response>\n{}\n</response>\n\n请审查上述回复，立即输出 JSON 结论。",
+            req.content
+        );
+        let messages = vec![
+            nemesis_providers::types::Message {
+                role: "system".into(),
+                content: self.system_prompt.clone().into(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                timestamp: None,
+                reasoning_content: None,
+                extra: std::collections::HashMap::new(),
+            },
+            nemesis_providers::types::Message {
+                role: "user".into(),
+                content: user.into(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                timestamp: None,
+                reasoning_content: None,
+                extra: std::collections::HashMap::new(),
+            },
+        ];
+        let opts = nemesis_providers::types::ChatOptions {
+            temperature: Some(0.0),
+            // 同 guardian judge：思考型模型的思考 token 与正文共享
+            // max_tokens 预算（GLM 系默认开思考，256 全烧思考后正文为空
+            // 实证）——给足思考余量，非思考模型不受影响。
+            max_tokens: Some(4096),
+            top_p: None,
+            stop: None,
+            reasoning_effort: None,
+            per_request_extra_body: None,
+            extra: std::collections::HashMap::new(),
+        };
+        let resp = self
+            .provider
+            .chat(&messages, &[], &self.model, &opts)
+            .await
+            .map_err(|e| format!("output review LLM call failed: {}", e))?;
+        nemesis_security::output_review::parse_output_verdict(&resp.content)
+    }
+}
+
+/// #50 类目化（批 2 2026-12-06）：出侧审查器装配**单一归宿**——此前只有
+/// gateway runtime 本地 loop 一处装配（runtime.rs output attach 块已删）；
+/// 本函数下沉后由各 AgentLoop 装配点（agent_factory main/cluster 两工厂）
+/// 在 security 装配段内调用，五入口（gateway 本地 loop / 集群 worker /
+/// headless run / ACP / REPL）同源生效——集群 worker 以前吃不到（gateway
+/// 私有），现在同闸同款。
+///
+/// 流程：开关闸 `output_semantic_review`（缺省 false = 早退，**不 resolve
+/// lane 零成本**）→ lane 三级阶梯 resolve 一次 → 类目子集读
+/// `output_review_categories()`（security_setup 已裁决：未知 id 已丢、
+/// 空 = 全类目常量形态、非空 = output_review_prompt 组装）→ 构造
+/// reviewer 注入 plugin。审查器构造缺席（lane 恒有主模型回落，防御臂）
+/// = 不可能路径，不再保留旧 WARN 臂。
+#[cfg(all(feature = "security", feature = "compliance"))]
+pub(crate) fn attach_output_reviewer(
+    plugin: &nemesis_security::pipeline::SecurityPlugin,
+    cfg: &nemesis_config::Config,
+    home: &std::path::Path,
+    main_provider: Arc<dyn nemesis_providers::router::LLMProvider>,
+    main_model: &str,
+) {
+    if !plugin.output_semantic_review() {
+        info!(
+            "[Gateway] Output semantic reviewer NOT attached (default off); set \"output_semantic_review\": true in config.security.json to enable the final-response semantic risk review"
+        );
+        return;
+    }
+    let (review_provider, review_model, review_source) =
+        crate::security_setup::resolve_guardian_judge_lane(cfg, home, main_provider, main_model);
+    let active = plugin.output_review_categories();
+    let (system_prompt, categories_note) = if active.is_empty() {
+        (
+            nemesis_prompts::output_review::OUTPUT_REVIEW_PROMPT.to_string(),
+            "all".to_string(),
+        )
+    } else {
+        let ids: Vec<&str> = active.iter().map(String::as_str).collect();
+        let note = ids.join(",");
+        (
+            nemesis_prompts::output_review::output_review_prompt(&ids),
+            note,
+        )
+    };
+    plugin.set_output_reviewer(Arc::new(GatewayOutputReviewer {
+        provider: review_provider,
+        model: review_model,
+        system_prompt,
+    }));
+    info!(
+        "[Gateway] Output semantic reviewer attached (policy:output_semantic_review, model={}, categories={})",
+        review_source, categories_note
+    );
+}
+
 /// Adapter connecting ProcessManager to the security auditor's ApprovalManager trait.
 ///
 /// When a tool call triggers an "ask" security rule, the auditor calls

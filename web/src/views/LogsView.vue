@@ -31,7 +31,7 @@ const chainSegments = ref<ChainSegment[]>([])
 
 const loadedTabs = new Set<string>()
 const loadingTab = ref<string | null>(null)
-const chainVerifyResult = ref<{ valid: boolean; first_broken_index: number | null; broken_count: number; total_segments: number } | null>(null)
+const chainVerifyResult = ref<{ valid: boolean; first_broken_index: number | null; broken_count: number; total_segments: number; note?: string | null } | null>(null)
 
 const counts = computed(() => ({
   events: 0,

@@ -178,7 +178,7 @@ impl exports::nemesis::plugin::loop_policy::Guest for PolicySamplePlugin {
                     return Ok(r#"{"verdict":"skip"}"#.to_string());
                 }
                 // 确定性占位摘要：内容可预测（契约测试断言用），省幅由宿主
-                // B2 无进展守卫复检——组件不越权保证省幅。
+                // 无进展守卫复检——组件不越权保证省幅。
                 let summary = format!(
                     "[policy-sample] 已折叠 {} 条历史（window={}，model={}）",
                     e.prefix.len(),

@@ -9,6 +9,7 @@ const props = defineProps<{
     first_broken_index: number | null
     broken_count: number
     total_segments: number
+    note?: string | null
   } | null
 }>()
 
@@ -45,6 +46,8 @@ function verifyAll() {
           {{ totalCount }} 个链段
           <span v-if="verifyResult">（共 {{ verifyResult.total_segments }} 条事件）</span>
         </div>
+        <!-- #59 静态加密：vault 锁定时加密段未参与校验——后端诚实注记原样展示（不猜） -->
+        <div v-if="verifyResult?.note" class="status-note">ℹ️ {{ verifyResult.note }}</div>
       </div>
       <div class="chain-actions">
         <button
@@ -176,6 +179,12 @@ function verifyAll() {
 .status-meta {
   font-size: var(--text-xs);
   color: var(--text-muted);
+}
+
+.status-note {
+  font-size: var(--text-xs);
+  color: #d97706;
+  max-width: 420px;
 }
 
 .chain-actions {

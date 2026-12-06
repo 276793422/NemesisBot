@@ -1,0 +1,84 @@
+//! 服务透明度公开页管理面（国标 6.2 批 3；`compliance` 门控）handler —
+//! `transparency.get/set`。
+//!
+//! 分工：本面是部署方**编辑面**（dashboard 鉴权，写
+//! `config.transparency.json`）；公众阅读面 = `GET /api/transparency`
+//! （crate::transparency 公开端点，config 闸 fail-closed）。
+//!
+//! `set` 全量覆盖 + 自动盖 `updated_at` 时间戳；`get` 返回全貌（管理面
+//! 可见 enabled 与全部字段，无脱敏——字段本身即部署方意图公开内容）。
+
+use crate::transparency::{load_config, save_config};
+use crate::ws_router::{ModuleHandler, RequestContext};
+use std::sync::Mutex;
+
+/// 配置写互斥（进程内；RMW 全程罩住，session_shares 同款纪律）。
+static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+pub struct TransparencyHandler;
+
+#[async_trait::async_trait]
+impl ModuleHandler for TransparencyHandler {
+    fn module_name(&self) -> &str {
+        "transparency"
+    }
+
+    fn commands(&self) -> &'static [&'static str] {
+        &["get", "set"]
+    }
+
+    async fn handle_cmd(
+        &self,
+        cmd: &str,
+        data: Option<serde_json::Value>,
+        ctx: &RequestContext,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let workspace = ctx
+            .workspace
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or("workspace not available")?
+            .to_string();
+        match cmd {
+            "get" => {
+                let cfg = load_config(&workspace);
+                Ok(Some(serde_json::to_value(&cfg).map_err(|e| e.to_string())?))
+            }
+            "set" => {
+                let data = data.unwrap_or(serde_json::Value::Null);
+                let mut cfg = load_config(&workspace);
+                // 全量覆盖语义：data 给什么写什么，缺字段保留现值（部分
+                // 更新对多字段声明面更友好）；enabled 是唯一闸字段。
+                if let Some(v) = data.get("enabled").and_then(|v| v.as_bool()) {
+                    cfg.enabled = v;
+                }
+                for (key, field) in [
+                    ("service_name", &mut cfg.service_name),
+                    ("operator", &mut cfg.operator),
+                    ("contact", &mut cfg.contact),
+                    ("statement", &mut cfg.statement),
+                    ("ai_disclosure", &mut cfg.ai_disclosure),
+                    ("data_retention", &mut cfg.data_retention),
+                ] {
+                    if let Some(v) = data.get(key).and_then(|v| v.as_str()) {
+                        *field = v.to_string();
+                    }
+                }
+                cfg.updated_at = chrono::Utc::now().format("%Y-%m-%d").to_string();
+                {
+                    let _g = CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    save_config(&workspace, &cfg)?;
+                }
+                tracing::info!(
+                    "[feedback/transparency] disclosure page enabled={}",
+                    cfg.enabled
+                );
+                Ok(Some(serde_json::to_value(&cfg).map_err(|e| e.to_string())?))
+            }
+            _ => Err(format!("unknown command: transparency.{}", cmd)),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "compliance"))]
+mod tests;

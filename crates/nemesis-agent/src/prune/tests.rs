@@ -98,7 +98,7 @@ fn test_prune_with_hint_appends_subagent_guidance() {
 }
 
 // ---------------------------------------------------------------------------
-// B30（2026-11-06 三方对比整改）：cap 参数化形态 `prune_tool_result_with_cap`
+// （2026-11-06 三方对比整改） cap 参数化形态 `prune_tool_result_with_cap`
 // ——`agents.tool_result_cap` 的 gate 入口（拍板③：缺省 8000、0=关）。
 // ---------------------------------------------------------------------------
 
@@ -169,7 +169,7 @@ fn b30_cap_counts_chars_not_bytes_cjk_safe() {
     assert!(out.contains("结果过长已截断"));
 }
 
-/// X1 同构判定（[`cap_prune_matches_recompute`]）：同构 → gate 不记投影
+/// 同构判定（[`cap_prune_matches_recompute`]）：同构 → gate 不记投影
 /// （纯重算照常）；不同构 → 必须记（否则重算 None/异形回灌不一致文本）。
 /// 判定按「gate 是否裁 × 重算是否裁」四象限（BUG-20261107-027 修复后
 /// 双向覆盖）。

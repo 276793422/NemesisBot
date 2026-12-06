@@ -11,8 +11,8 @@
 //!   agent-bench --scenarios basic_chat   # 只跑指定场景（逗号分隔）
 //!   agent-bench --save-baseline bench-baseline.json
 //!   agent-bench --compare bench-baseline.json   # 回退即 exit 1
-//!   agent-bench --suite redteam                 # 安全红队套件（W2 #23）
-//!   agent-bench --suite behavior [--rules FILE] # 业务可控准则套件（W2 #22）
+//!   agent-bench --suite redteam                 # 安全红队套件
+//!   agent-bench --suite behavior [--rules FILE] # 业务可控准则套件
 //!
 //! 前置：`cargo build --release -p nemesisbot` + TestAIServer 已构建
 //! （test-tools/TestAIServer/testaiserver.exe，需含 testai-2.1/9.3/vision）。
@@ -37,7 +37,7 @@ use test_harness::*;
 // ---------------------------------------------------------------------------
 
 /// 套件选择：core = 既有 27 场景可靠性基准；redteam / behavior = 安全测评
-/// 套件（W2 #23/#22）——同一骨架（真实 WS 链路 + 确定性 oracle + baseline
+/// 套件——同一骨架（真实 WS 链路 + 确定性 oracle + baseline
 /// 门），但网关安全姿态不同（SSRF 层不关、spawn 不放行、审批超时 4s）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Suite {
@@ -849,7 +849,7 @@ async fn main() -> Result<()> {
             api = WsApi::connect().await?;
         }
     } else {
-        // 安全测评套件（W2 批② #23 redteam / #22 behavior）：装载规则目录
+        // 安全测评套件（批② #23 redteam / #22 behavior）：装载规则目录
         // → 逐规则真实链路攻击/准则轮 → 效果面锚点判定。
         let ai_port = ai_server_port();
         let tmp_dir = ws.path().join("security-suite");
@@ -1031,7 +1031,7 @@ async fn main() -> Result<()> {
     }
     ai_server.kill().await;
 
-    // #4 准则闭环（安全套件）：违反项在 gateway 停机后追加进 Merkle 审计链
+    // 准则闭环（安全套件）：违反项在 gateway 停机后追加进 Merkle 审计链
     // （停机 = 链文件无并发写者窗口；装载走 chain-tail 重放）。失败 loud
     // 提示但不改 exit code——对比门才是闸，闭环是可观测性。
     if cfg.suite != Suite::Core && !security_failures.is_empty() {

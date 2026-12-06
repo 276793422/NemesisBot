@@ -125,7 +125,7 @@ fn test_validate_rejects_relative_and_unknown_mode_and_overlap() {
 
 #[test]
 fn test_validate_rejects_code_info_nesting() {
-    // F4 防线（2026-12-04 边界批）：code↔info 嵌套（含相等）全向 loud 拒。
+    // 防线（2026-12-04 边界批）：code↔info 嵌套（含相等）全向 loud 拒。
     fn one(code: String, info: String) -> KnowledgeConfig {
         KnowledgeConfig {
             enabled: true,
@@ -210,7 +210,7 @@ fn test_validate_rejects_code_info_nesting() {
 
 #[test]
 fn test_validate_rejects_info_info_overlap() {
-    // P1（2026-12-04 第二轮自查）：任两配对的知识库目录互为前缀（含相等、
+    // （2026-12-04 第二轮自查） 任两配对的知识库目录互为前缀（含相等、
     // 含跨配对）→ loud 拒——meta 互踩、full 孤儿清扫互删对方伴生、父库
     // 清扫下钻子库。与 code↔code 重叠检查同款组件级前缀语义。
     fn pair(code: String, info: String) -> KnowledgePair {

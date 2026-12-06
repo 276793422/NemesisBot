@@ -97,7 +97,7 @@ fn test_consume_stages_pending_and_register_truncates() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let j = WipJournal::default();
-    // 唯一 legacy 键（D21）：通用裸键会被同进程其他测试定形进共享
+    // 唯一 legacy 键：通用裸键会被同进程其他测试定形进共享
     // singleton 树，register 分派进树 → tempdir 平面断言落空。
     let sk = unique_key("consume");
     j.register(root, &sk);

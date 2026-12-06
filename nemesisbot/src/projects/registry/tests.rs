@@ -466,7 +466,7 @@ fn test_add_remove_project_dir_happy_path_and_canonical_form() {
     );
 }
 
-// ===== B38 孤儿组老化（2026-11-19）=====
+// ===== 孤儿组老化（2026-11-19）=====
 
 /// 落一条指定 missing_since 的条目（直写 jsonl——走 save_projects 同一
 /// 序列化面；项目目录可选创建）。

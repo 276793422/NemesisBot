@@ -157,7 +157,7 @@ fn sanitize_key(key: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// P3 session 种子（gateway 启动前调用——live store 构造时 load_from_disk）
+// session 种子（gateway 启动前调用——live store 构造时 load_from_disk）
 // ---------------------------------------------------------------------------
 
 /// 种入 2 轮会话 `agent:main:session:itui1`（cli_series 同款格式）。
@@ -769,7 +769,7 @@ pub async fn test_ui_p3_models_update_field(ws: &TestWorkspace) -> Vec<TestResul
             e.get("model_tier").and_then(|v| v.as_str()) == Some("mini")
                 && e.get("model_size_b").and_then(|v| v.as_u64()) == Some(30)
                 && e.get("real_name").and_then(|v| v.as_str()) == Some("UiP3-Test")
-                // G4 (U15)：key_source 必须随 list 下发（真实网关响应证明）。
+                // key_source 必须随 list 下发（真实网关响应证明）。
                 && e.get("key_source").and_then(|k| k.get("kind")).and_then(|v| v.as_str()).is_some()
         });
     results.push(if echo_ok {
@@ -1073,7 +1073,7 @@ pub async fn test_ui_p4_hooks(ws: &TestWorkspace) -> Vec<TestResult> {
         )
     });
 
-    // P4 附加：盘上损坏文件 → get 返回 valid:false + 原文
+    // 附加：盘上损坏文件 → get 返回 valid:false + 原文
     std::fs::write(&hooks_path, "corrupt {{{").unwrap();
     let (data, err) = api.call("hooks", "get", None).await;
     let corrupt_ok = err.is_none()
@@ -1265,7 +1265,7 @@ pub async fn test_ui_p5_sandbox(ws: &TestWorkspace) -> Vec<TestResult> {
 /// ① `bootstrap.status` **只读无闸**——关闭态也返回全量探针（查询不是安装
 /// 动作，关闭态安装卡要能显示引导）；② `install_qemu` / `enable_accel`
 /// **enabled 闸诚实拒绝**（自举验收总门 #4——关闭态零激活铁律的表面钉）；
-/// ③ `overview` 形状（P5 桥在真进程 gateway 已装配）。
+/// ③ `overview` 形状（桥在真进程 gateway 已装配）。
 pub async fn test_ui_p5_vm_bootstrap(_ws: &TestWorkspace) -> Vec<TestResult> {
     let suite = "ui/p5_vm_bootstrap";
     let mut results = Vec::new();

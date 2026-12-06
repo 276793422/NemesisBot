@@ -775,7 +775,7 @@ impl CronService {
         // add_job_internal_at 登记（锁段③）」三段分离——并发同名挂载
         // （gateway 启动 sync 与 WSAPI autopilot.update 即时 arm 交错、
         // 两个 update 请求竞争）时，T2 的收集可落在 T1 摘除之后、登记之前：
-        // T2 收集为空（remove_job 对已消失条目 Ok(false) 静默继续）然后照常
+        // 收集为空（remove_job 对已消失条目 Ok(false) 静默继续）然后照常
         // 登记 → 双份同名作业 = 每个调度点双触发——正是 011 要防的带病叠加，
         // 并发窗口是它的残面。合并进单临界区后：T2 整体在 T1 临界区外排队，
         // 进锁后 retain 连 T1 刚登记的作业一并摘除再登记，恒单份。save 失败

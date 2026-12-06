@@ -1,5 +1,5 @@
-//! userprofile::reflection 单测：触发判定（G1）/ digest 构建器（G2）/
-//! 响应解析（G3 steps + 扩容类别）/ ledger IO。
+//! userprofile::reflection 单测：触发判定/ digest 构建器/
+//! 响应解析（steps + 扩容类别）/ ledger IO。
 
 use super::*;
 use crate::userprofile::collection::DialogueRow;
@@ -9,7 +9,7 @@ fn row(ts_ms: i64, role: &str, session: &str, content: &str) -> DialogueRow {
     DialogueRow::new(ts_ms, role, content, session, Vec::new())
 }
 
-// ---- should_reflect（G1 触发重构）----
+// ---- should_reflect（触发重构）----
 
 #[test]
 fn should_reflect_by_sweep_counter() {
@@ -30,7 +30,7 @@ fn should_reflect_by_sweep_counter() {
 
 #[test]
 fn should_reflect_by_new_message_count() {
-    // 消息数主触发（G1）：活跃用户攒够 25 条新消息即可反思。
+    // 消息数主触发：活跃用户攒够 25 条新消息即可反思。
     assert!(should_reflect(3, 20, 25, 25));
     assert!(should_reflect(3, 20, 30, 25));
     assert!(!should_reflect(3, 20, 24, 25));
@@ -38,7 +38,7 @@ fn should_reflect_by_new_message_count() {
     assert!(!should_reflect(3, 20, 999, 0));
 }
 
-// ---- build_digest（G2 结构化摘要）----
+// ---- build_digest（结构化摘要）----
 
 #[test]
 fn digest_groups_by_session_in_order() {
@@ -92,7 +92,7 @@ fn digest_drops_oldest_sessions_with_honest_note() {
     assert_eq!(build_digest(&[]), "");
 }
 
-// ---- parse_reflection_response（G3）----
+// ---- parse_reflection_response----
 
 #[test]
 fn parse_accepts_steps_and_extended_categories() {

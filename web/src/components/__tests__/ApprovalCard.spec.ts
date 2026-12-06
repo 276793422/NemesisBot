@@ -677,4 +677,156 @@ describe('ApprovalCard', () => {
     expect(batch.text()).not.toContain('target-one')
     w.unmount()
   })
+
+  // ---- #40 任务粒度授权（2026-12-05：「🧷 本任务内允许」= always + task_scope）----
+  // 任务内规则挂在卡自身的会话键上：闸 = 「总是允许」闸（canAlways）+ 卡带
+  // 会话键。无会话键的卡后端会降级成全局规则——不给入口（防「以为只对
+  // 本任务生效却写成全局」的误导）。
+
+  const SESSION_40 = 'agent:main:session:s-task-40'
+
+  it('#40: 带会话键 + pattern → 「本任务内允许」可见 + 作用域说明行；点击 → always+task_scope 双旗标', async () => {
+    const w = await mounted()
+    fireApproval(makePayload('r-task-1', { pattern: 'cargo test *', session_key: SESSION_40 }))
+    await vi.advanceTimersByTimeAsync(0)
+
+    const btn = w.find('[data-test="approval-allow-in-task"]')
+    expect(btn.exists()).toBe(true)
+    expect(btn.text()).toContain('本任务内允许')
+    // 两枚记忆钮并存 → 作用域说明行在场（点明全局 vs 任务内差别）。
+    const hint = w.find('.approval-scope-hint')
+    expect(hint.exists()).toBe(true)
+    expect(hint.text()).toContain('全局规则')
+    expect(hint.text()).toContain('任务结束自动清除')
+    // 「总是允许」照常在场（两钮并存，非替换）。
+    expect(w.findAll('button').find(b => b.text() === '总是允许')).toBeTruthy()
+
+    await btn.trigger('click')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(wsapiRequest).toHaveBeenCalledWith('approval', 'respond', {
+      request_id: 'r-task-1',
+      approved: true,
+      always: true,
+      task_scope: true,
+    })
+    expect(w.find('.approval-backdrop').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('#40: 无会话键 → 「本任务内允许」隐藏（后端会降级成全局规则），「总是允许」照常', async () => {
+    const w = await mounted()
+    fireApproval(makePayload('r-task-2', { pattern: 'cargo test *' }))
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(w.find('[data-test="approval-allow-in-task"]').exists()).toBe(false)
+    expect(w.find('.approval-scope-hint').exists()).toBe(false)
+    expect(w.findAll('button').find(b => b.text() === '总是允许')).toBeTruthy()
+    w.unmount()
+  })
+
+  it('#40: CRITICAL 非 exec（「总是允许」闸不过）→ 「本任务内允许」同样隐藏（闸同源）', async () => {
+    const w = await mounted()
+    fireApproval(
+      makePayload('r-task-3', {
+        operation: 'file_write',
+        target: '/etc/passwd',
+        risk_level: 'CRITICAL',
+        pattern: '/etc/passwd',
+        session_key: SESSION_40,
+      }),
+    )
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(w.find('[data-test="approval-allow-in-task"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('#40: CRITICAL exec + 会话键 → 「本任务内允许」可见（exec 豁免同样适用）', async () => {
+    const w = await mounted()
+    fireApproval(
+      makePayload('r-task-4', { risk_level: 'CRITICAL', pattern: 'cargo build *', session_key: SESSION_40 }),
+    )
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(w.find('[data-test="approval-allow-in-task"]').exists()).toBe(true)
+    w.unmount()
+  })
+
+  it('#40: credential_use 凭据卡 → 「本任务内允许」隐藏（死信收敛闸同源）', async () => {
+    const w = await mounted()
+    fireApproval(
+      makePayload('r-task-5', {
+        operation: 'credential_use',
+        target: 'exec',
+        risk_level: 'HIGH',
+        pattern: 'exec',
+        session_key: SESSION_40,
+      }),
+    )
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(w.find('[data-test="approval-allow-in-task"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('#40: 批卡——批内每项都带会话键 + pattern → 「全部本任务内允许」→ respond_batch always+task_scope', async () => {
+    wsapiRequest.mockResolvedValue({ responded: 2, skipped: 0 })
+    const w = await mounted()
+    fireApproval(
+      makePayload('tb-1', { batch_id: 'batch-t', pattern: 'cargo test *', session_key: SESSION_40 }),
+    )
+    fireApproval(
+      makePayload('tb-2', {
+        batch_id: 'batch-t',
+        target: 'kubectl apply',
+        pattern: 'kubectl apply *',
+        session_key: SESSION_40,
+      }),
+    )
+    await vi.advanceTimersByTimeAsync(0)
+
+    const batch = w.find('.approval-card.batch')
+    expect(batch.find('.approval-scope-hint').exists()).toBe(true)
+    const btn = batch.find('[data-test="approval-batch-allow-in-task"]')
+    expect(btn.exists()).toBe(true)
+    expect(btn.text()).toContain('本任务内允许')
+
+    await btn.trigger('click')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(wsapiRequest).toHaveBeenCalledWith('approval', 'respond_batch', {
+      batch_id: 'batch-t',
+      approved: true,
+      always: true,
+      task_scope: true,
+    })
+    expect(w.find('.approval-card.batch').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('#40: 批卡——任一项无会话键 → 「全部本任务内允许」隐藏，「全部总是允许」照常', async () => {
+    const w = await mounted()
+    fireApproval(
+      makePayload('tb-3', { batch_id: 'batch-t2', pattern: 'cargo test *', session_key: SESSION_40 }),
+    )
+    fireApproval(makePayload('tb-4', { batch_id: 'batch-t2', pattern: 'cargo build *' }))
+    await vi.advanceTimersByTimeAsync(0)
+
+    const batch = w.find('.approval-card.batch')
+    expect(batch.find('[data-test="approval-batch-allow-in-task"]').exists()).toBe(false)
+    expect(batch.find('.approval-scope-hint').exists()).toBe(false)
+    expect(w.findAll('button').find(b => b.text() === '全部总是允许')).toBeTruthy()
+    w.unmount()
+  })
+
+  it('#40: 远程审批卡无「本任务内允许」（M5 下行批复不记忆规则，含任务内）', async () => {
+    const w = await mounted()
+    fireRemoteApproval(makeRemotePayload('77777777-aaaa-bbbb-cccc-dddddddddddd'))
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(w.find('[data-test="approval-allow-in-task"]').exists()).toBe(false)
+    expect(
+      w.findAll('button').filter(b => b.text().includes('本任务内允许')).length,
+    ).toBe(0)
+    w.unmount()
+  })
 })

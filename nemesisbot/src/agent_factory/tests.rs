@@ -1077,6 +1077,8 @@ async fn asm08_cluster_loop_critical_wiring_matrix() {
 
     let status: std::collections::HashMap<&str, bool> =
         agent_loop.wiring_status().into_iter().collect();
+    // security-off 时下方 push 臂消失，mut 仅 security-on 用到。
+    #[allow(unused_mut)]
     let mut keys = vec!["estop", "workspace_root", "config_path", "pricing_store"];
     #[cfg(feature = "security")]
     keys.push("security_plugin");
@@ -1144,8 +1146,12 @@ async fn asm02_cluster_loop_memory_approval_gate_survives_empty_slot_boot_order(
 }
 
 /// BUG-20261204-046 测试基建：tracing fmt 层的缓冲 writer（捕获 WARN 文本）。
+/// 批 0 编译裁剪：唯一消费测试（asm02b…）在 memory+security 双门后，
+/// 基建随同门防孤儿化 dead_code。
+#[cfg(all(feature = "memory", feature = "security"))]
 struct SinkWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
+#[cfg(all(feature = "memory", feature = "security"))]
 impl std::io::Write for SinkWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(buf);
@@ -1809,6 +1815,8 @@ async fn project_factory_happy_path_wires_discipline_small_model_and_boundary() 
     std::fs::create_dir_all(&project_dir).unwrap();
 
     let (event_tx, _rx) = tokio::sync::broadcast::channel::<nemesis_types::agent::AgentEvent>(16);
+    // security-off 时下方 security_plugin 注入块消失，mut 仅 security-on 用到。
+    #[allow(unused_mut)]
     let mut shared = SharedResources {
         home: home.clone(),
         agent_event_tx: Some(event_tx),
@@ -2347,8 +2355,12 @@ async fn cluster_factory_degrades_when_model_unresolvable() {
 }
 
 /// approval_slot 预填用的最小桩管理器（is_running=false = 永不真弹窗）。
+/// （批 0 编译裁剪：与唯一消费方 cluster_factory_provider_create_warn_and_
+/// approval_gate_wired 同三重门，security-off 下不留孤儿。）
+#[cfg(all(feature = "desktop", feature = "memory", feature = "security"))]
 struct SlotStubMgr;
 
+#[cfg(all(feature = "desktop", feature = "memory", feature = "security"))]
 impl nemesis_security::auditor::ApprovalManager for SlotStubMgr {
     fn is_running(&self) -> bool {
         false

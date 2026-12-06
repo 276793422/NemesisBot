@@ -2139,7 +2139,7 @@ async fn r735_cleanup_episodic_i64_max_days_does_not_panic() {
 // BUG-20261112-087 回归锁：embed 后端故障不毙掉搜索（keyword fallback）
 // ===================================================================
 
-// M6：vector query Err（embed 后端故障）→ search / query_semantic 落
+// vector query Err（embed 后端故障）→ search / query_semantic 落
 // keyword fallback 照常命中；search_auto_inject 与 vector inactive 同
 // 路径返回空（vector-only 语义，不误用 keyword）。旧实现：三处全部
 // `.map_err(..)?` 上抛——embed 故障期间记忆搜索整体不可用。

@@ -45,11 +45,11 @@ async fn savevm_migrate_query_status_stubs() {
 
     let (mut stream, mut reader) = connect_and_handshake(handle.addr());
 
-    // savevm → return {}（G1 闸命令 1）。
+    // savevm → return {}（闸命令 1）。
     let resp = exec_cmd(&mut stream, &mut reader, "savevm");
     assert!(resp.get("return").is_some(), "{resp}");
 
-    // migrate → return {}（G1 闸命令 2）。
+    // migrate → return {}（闸命令 2）。
     let resp = exec_cmd(&mut stream, &mut reader, "migrate");
     assert!(resp.get("return").is_some(), "{resp}");
 

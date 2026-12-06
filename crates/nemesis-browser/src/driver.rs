@@ -394,7 +394,7 @@ impl ChromiumCdpDriver {
             .await
         {
             Ok(v) => v,
-            // F33（2026-11-15 六审）：evaluate 超时最常见的可恢复根因 =
+            // （2026-11-15 六审） evaluate 超时最常见的可恢复根因 =
             // JS 对话框（alert/confirm/prompt）暂停了页面 JS——不处理则
             // 每个 evaluate 都撞满 30s（wait_document_ready/wait_for 轮询
             // = 超时风暴）。自动关闭 + 诚实回报（轮询调用下一轮自愈）。
@@ -407,7 +407,7 @@ impl ChromiumCdpDriver {
                         None => false,
                     };
                 if dismissed {
-                    // F39（2026-11-16 七审）：不带「可重试」的盲目鼓励——
+                    // （2026-11-16 七审） 不带「可重试」的盲目鼓励——
                     // 若对话框由本动作的 JS 处理器**同步**弹出（el.click()
                     // → handler → alert），evaluate 被暂停前副作用已发生，
                     // 无脑重试 = 二次点击/二次提交。文案按「轮询自愈 +
@@ -649,7 +649,7 @@ impl ChromiumCdpDriver {
     /// `dialog_dismissed`（六轮复核：等待期间的关框是自愈副作用，模型
     /// 必须可感知）。
     ///
-    /// F14（2026-11-15 三审）：Page.navigate 的响应到达时导航仅「开始」
+    /// （2026-11-15 三审） Page.navigate 的响应到达时导航仅「开始」
     /// （commit 前），旧文档 readyState 仍是 complete——无脑 poll 会在首轮
     /// 假命中旧文档的 complete 提前返回，模型立刻 extract 读到旧页内容
     /// （慢站必翻车）。以 performance.timeOrigin 为文档身份锚：新文档
@@ -791,12 +791,12 @@ impl BrowserDriver for ChromiumCdpDriver {
         match action {
             WebAction::Navigate { url, timeout_ms } => {
                 let conn = self.page_conn(target_id).await?;
-                // F33 同族（六轮复核 2026-11-18）：对话框开着时锚点
+                // 同族（六轮复核 2026-11-18）：对话框开着时锚点
                 // evaluate 撞满 30s 超时被 `.ok()` 吞错 → same_doc 保守
-                // 判定（F14 闸退化），Page.navigate 与加载等待同样被阻塞
+                // 判定（闸退化），Page.navigate 与加载等待同样被阻塞
                 // ——动作入口前置探测关闭（探针即关框，无框毫秒级）。
                 let dismissed_entry = dismiss_dialog_if_open(&conn, None).await;
-                // F14：导航前采文档身份锚 + 同文档判定（见
+                // 导航前采文档身份锚 + 同文档判定（见
                 // wait_document_ready 注释——commit 前旧文档 complete 会
                 // 假命中）。
                 let old_origin = self
@@ -841,10 +841,10 @@ impl BrowserDriver for ChromiumCdpDriver {
                 } else if let Some((x, y)) = x.zip(*y) {
                     // trusted 坐标点击（canvas 游戏路径）。
                     let conn = self.page_conn(target_id).await?;
-                    // F33：对话框开着时 trusted 输入被渲染器静默吞（命令
+                    // 对话框开着时 trusted 输入被渲染器静默吞（命令
                     // ok 但页面无反应）——派发前探测关闭 + 回执注明。
                     let dismissed = dismiss_dialog_if_open(&conn, None).await;
-                    // F55（2026-11-23 live 实证）：导航后首个合成输入事件会被
+                    // （2026-11-23 live 实证） 导航后首个合成输入事件会被
                     // 输入管线静默吞——press+release 双双蒸发（5/6 现场，连
                     // document 捕获级监听都收不到），第二个事件起稳定落盘，
                     // 与坐标无关（(200,150) 首点同样被吞、(120,80) 作为第二
@@ -913,14 +913,14 @@ impl BrowserDriver for ChromiumCdpDriver {
                     }
                 }
                 let conn = self.page_conn(target_id).await?;
-                // F33：对话框开着时 trusted 键事件整包被渲染器静默丢弃——
+                // 对话框开着时 trusted 键事件整包被渲染器静默丢弃——
                 // 派发前探测关闭（焦点承接的 evaluate 若撞对话框由其超时
                 // 臂自行处理，无需此处重复）。
                 let dismissed = dismiss_dialog_if_open(&conn, None).await;
-                // F52：复合键名（ctrl+shift+a）解析——修饰物理帧序列 + 基键
+                // 复合键名（ctrl+shift+a）解析——修饰物理帧序列 + 基键
                 // （base.extra_mods 已并入组合位）。无 '+' 单键 = 空修饰序列。
                 let (mut mods, spec) = parse_combo(key)?;
-                // F41：大写字母键自动 shift 包裹（组合序列未显式含 shift 时
+                // 大写字母键自动 shift 包裹（组合序列未显式含 shift 时
                 // 补挂——"ctrl+A" = Shift 物理帧 + A 帧 modifiers=10，与
                 // "ctrl+shift+A" 等效）。
                 if spec.shifted && !mods.iter().any(|m| m.key == "Shift") {
@@ -960,7 +960,7 @@ impl BrowserDriver for ChromiumCdpDriver {
             }
             WebAction::Scroll { x, y, dx, dy } => {
                 let conn = self.page_conn(target_id).await?;
-                // F33：滚轮与点击同族（对话框开着 = 静默吞）。
+                // 滚轮与点击同族（对话框开着 = 静默吞）。
                 let dismissed = dismiss_dialog_if_open(&conn, None).await;
                 // 视口中心缺省（mouseWheel 必须带坐标）。
                 let (cx, cy) = match (x, y) {
@@ -1014,12 +1014,12 @@ impl BrowserDriver for ChromiumCdpDriver {
                     return Err("当前驱动不支持截图".to_string());
                 }
                 let conn = self.page_conn(target_id).await?;
-                // F33 同族（六轮复核 2026-11-18）：视口 metrics evaluate
+                // 同族（六轮复核 2026-11-18）：视口 metrics evaluate
                 // 渲染器绑定，对话框开着时五个 `.ok()` 全吞错 → vw/vh/dpr
                 // 全 None → 连坐 device_px 降级截图（F32 坐标归一被击穿，
                 // 缩放屏上模型量坐标恒脱靶）。动作入口前置探测关闭。
                 let dismissed = dismiss_dialog_if_open(&conn, None).await;
-                // F32（2026-11-15 六审）：坐标系归一。裸 captureScreenshot
+                // （2026-11-15 六审） 坐标系归一。裸 captureScreenshot
                 // 按设备缩放输出**物理像素**（Windows 125%/150% 缩放是常态
                 // 而非例外），而 Input.dispatchMouseEvent 的 x/y 是 **CSS
                 // 像素**——模型从截图量出的坐标直接喂点击会按 DPR 比例
@@ -1042,7 +1042,7 @@ impl BrowserDriver for ChromiumCdpDriver {
                     .await
                     .ok()
                     .and_then(|s| s.trim().parse::<f64>().ok());
-                // F38：clip 锚当前滚动位置（视口左上角的文档坐标）。
+                // clip 锚当前滚动位置（视口左上角的文档坐标）。
                 let sx = self
                     .eval_string(target_id, "String(window.scrollX)")
                     .await
@@ -1092,7 +1092,7 @@ impl BrowserDriver for ChromiumCdpDriver {
                     .min(WAIT_FOR_MAX_MS);
                 let expr = js_exists(selector);
                 let conn = self.page_conn(target_id).await?;
-                // F33 同族（六轮复核 2026-11-18）：等待中的元素常与对话框
+                // 同族（六轮复核 2026-11-18）：等待中的元素常与对话框
                 // 并存（页面 alert 挡住渲染/脚本）——存在性轮询撞框会假报
                 // 「未命中」。入口前置探测 + 轮询短超时（撞框由 eval_conn
                 // 超时臂自愈），关框阻塞不计入等待预算（deadline 一次性
@@ -1101,7 +1101,7 @@ impl BrowserDriver for ChromiumCdpDriver {
                 let mut deadline_extended = false;
                 let budget = Duration::from_millis(timeout);
                 let mut deadline = std::time::Instant::now() + budget;
-                // F15：报实际等待时长而非配额上限（秒中即中却报「等了 10s」
+                // 报实际等待时长而非配额上限（秒中即中却报「等了 10s」
                 // 是结果面撒谎，模型按此判断页面状态会被误导）。
                 let started = std::time::Instant::now();
                 let waited = |d: Duration| d.as_millis() as u64;
@@ -1259,7 +1259,7 @@ impl BrowserDriver for ChromiumCdpDriver {
 }
 
 // ---------------------------------------------------------------------------
-// JS 对话框守卫（F33，2026-11-15 六审）
+// JS 对话框守卫（2026-11-15 六审）
 // ---------------------------------------------------------------------------
 
 /// F14 同文档导航判定（BUG-20261130-077 纯函数面）：仅 fragment 不同
@@ -1267,7 +1267,7 @@ impl BrowserDriver for ChromiumCdpDriver {
 /// 新文档；base 相同且 fragment 相同（**含双无 = 完全同 URL**）= 刷新，
 /// HTML 规范的**新文档导航**（timeOrigin 更新）——旧实现只比去 fragment
 /// 的 base，把刷新误判成同文档跳过身份闸，wait_document_ready 首轮撞
-/// 旧文档 complete 假命中（F14 要防的形态在刷新动作上复活）；base 不同
+/// 旧文档 complete 假命中（要防的形态在刷新动作上复活）；base 不同
 /// = 跨页导航。
 fn is_same_doc_navigation(old_href: &str, target: &str) -> bool {
     let (old_base, old_frag) = old_href.split_once('#').unwrap_or((old_href, ""));
@@ -1275,12 +1275,12 @@ fn is_same_doc_navigation(old_href: &str, target: &str) -> bool {
     old_base == tgt_base && old_frag != tgt_frag
 }
 
-/// 截图参数构造（F32 纯函数面；F38 滚动词域修正）：视口尺寸可读时加
+/// 截图参数构造（纯函数面；F38 滚动词域修正）：视口尺寸可读时加
 /// clip scale:1 归一到 CSS 像素坐标系（与 Input.dispatchMouseEvent 坐标
 /// 1:1——截图→视觉→坐标点击闭环的前提）；尺寸不可读/非法 = 裸截图诚实
 /// 降级（物理像素）。
 ///
-/// F38（2026-11-16 七审）：clip 的 x/y 是**文档坐标**（page-relative），
+/// （2026-11-16 七审） clip 的 x/y 是**文档坐标**（page-relative），
 /// 锚 (0,0) 截的是文档顶部——页面一滚动截图就与用户所见画面脱节（坐标
 /// 也对不上：截图里量到的元素在视口坐标里要减去 scroll）。锚点改取
 /// scrollX/scrollY（当前视口左上角在文档中的位置）+ 显式
@@ -1725,14 +1725,14 @@ struct KeySpec {
 /// 键名 → CDP 规格（游戏 WASD + 表单键 + 方向/修饰；单字符 ASCII 兜底按
 /// 大写 VK 码推导）。不认识的键名诚实拒绝。
 ///
-/// F41（2026-11-16 八审）：大写字母键 = shift 包裹语义（Puppeteer 同款）——
+/// （2026-11-16 八审） 大写字母键 = shift 包裹语义（Puppeteer 同款）——
 /// 此前整体 `to_ascii_lowercase()` 后匹配，模型发 `key="A"` 静默键入小写
 /// "a"：表单大写丢失、游戏 shift+W 冲刺语义荡然无存。现大写单 ASCII 字母
 /// 保留大写 key/text/VK 并标记 `shifted`，Press 相位自动包 shift down/up；
 /// Down/Up 相位遇大写诚实报错（不猜用户想按住什么）。
 fn key_spec(name: &str) -> Result<KeySpec, String> {
     let n = name.trim();
-    // F41：大写单 ASCII 字母最优先（必须在 named lowercase 匹配之前——
+    // 大写单 ASCII 字母最优先（必须在 named lowercase 匹配之前——
     // 否则 "W" 被 named "w" 分支吃掉，游戏 sprint 最常发的形态照样静默
     // 小写）。"w"（小写）走 named 分支不包 shift；"W"（大写）= shift+w。
     {
@@ -1883,7 +1883,7 @@ fn modifier_bits(spec: &KeySpec) -> u32 {
     own | if spec.shifted { 8 } else { 0 } | spec.extra_mods
 }
 
-/// F52（2026-11-16 十三轮）：复合键名解析——`ctrl+shift+a` 形态。
+/// （2026-11-16 十三轮） 复合键名解析——`ctrl+shift+a` 形态。
 ///
 /// 背景（活体坐实）：修饰状态是 per-call 无状态的——「先 ctrl down 再 a
 /// down」的显式按住路径里，a 帧 modifiers 恒 0（页面 event.ctrlKey=false），

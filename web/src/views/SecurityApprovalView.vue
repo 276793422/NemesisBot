@@ -103,10 +103,35 @@ async function addApprovalRule() {
   }
 }
 
+/** #40 规则作用域：`scope` 缺席 = 全局规则（审批卡「总是允许」/ 人工表单
+ * 写入，所有会话命中）；带会话键 = 任务内规则（审批卡「🧷 本任务内允许」
+ * 写入，仅该会话命中，会话删除 / 集群任务终态自动摘）。人工表单 v1 只产
+ * 全局规则。 */
+function ruleIsScoped(r: any): boolean {
+  return typeof r.scope === 'string' && r.scope.length > 0
+}
+
+/** 任务内规则行的会话键缩略（完整键进 title）——键形态如
+ * `agent:main:session:<id>` / `cluster_rpc:<节点>/<任务>`，只展示尾段。 */
+function shortScope(scope: string): string {
+  const parts = scope.split(/[:/]/).filter(Boolean)
+  const tail = parts.length ? parts[parts.length - 1] : scope
+  return tail.length > 18 ? tail.slice(0, 18) + '…' : tail
+}
+
 async function removeApprovalRule(r: any) {
-  if (!confirm(`删除规则 ${r.op} / ${r.pattern}？`)) return
+  const scoped = ruleIsScoped(r)
+  const kind = scoped ? '任务内规则' : '规则'
+  const where = scoped ? `（作用域：${shortScope(r.scope)}）` : ''
+  if (!confirm(`删除${kind} ${r.op} / ${r.pattern}${where}？`)) return
   try {
-    await request('security', 'approvals.remove', { op: r.op, pattern: r.pattern })
+    // #40：规则身份 = (op, pattern, scope)——任务内规则删除必须带 scope，
+    // 缺键删的是同 (op, pattern) 的全局规则（或什么都删不到）。
+    await request('security', 'approvals.remove', {
+      op: r.op,
+      pattern: r.pattern,
+      ...(scoped ? { scope: r.scope } : {}),
+    })
     await loadApprovalRules()
   } catch (e: any) {
     toast.error('删除失败: ' + e)
@@ -114,7 +139,7 @@ async function removeApprovalRule(r: any) {
 }
 
 async function clearApprovalRules() {
-  if (!confirm('清空全部审批记忆规则？（运行中网关下一次审批查询自动感知）')) return
+  if (!confirm('清空全部审批记忆规则（含任务内规则）？（运行中网关下一次审批查询自动感知）')) return
   try {
     await request('security', 'approvals.clear', {})
     toast.success('已清空')
@@ -387,6 +412,8 @@ onMounted(async () => {
           <div class="card-body">
             <div class="hint" style="margin: 0 0 var(--space-2);">
               审批卡点「总是允许」自动写入的规则表，这里可人工补充/删除。写入走与自动写入同一套闸：安装类操作永不入表；CRITICAL 非 exec 操作规则不生效（永远人工）；exec 类 pattern 建议带 <code>*</code> 后缀表示前缀放行（如 <code>cargo test *</code>）。规则修改即时生效（下一次审批查询现读）。
+              <br />
+              作用域：<strong>全局</strong>规则对所有会话生效；<strong>🧷 任务内</strong>规则由审批卡「本任务内允许」写入，只在对应任务会话内命中，会话删除或集群任务结束后自动清除（此处也可手动删除）。同一 pattern 的全局 / 任务内是两条独立规则。
             </div>
             <div class="ar-form">
               <input
@@ -412,11 +439,26 @@ onMounted(async () => {
             </div>
             <div v-else class="table-wrap">
               <table data-test="approval-rules-table">
-                <thead><tr><th>操作</th><th>匹配 pattern</th><th>动作</th><th>写入时间</th><th></th></tr></thead>
+                <thead><tr><th>操作</th><th>匹配 pattern</th><th>作用域</th><th>动作</th><th>写入时间</th><th></th></tr></thead>
                 <tbody>
-                  <tr v-for="(r, i) in approvalRules" :key="i">
+                  <tr v-for="(r, i) in approvalRules" :key="i" :class="{ 'ar-scoped-row': ruleIsScoped(r) }">
                     <td class="mono">{{ r.op }}</td>
                     <td class="mono">{{ r.pattern }}</td>
+                    <!-- #40 作用域列：全局 / 任务内（带会话键缩略，完整键进 title）。 -->
+                    <td>
+                      <span
+                        v-if="ruleIsScoped(r)"
+                        class="badge badge-info ar-scope"
+                        data-test="approval-rule-scope-task"
+                        :title="`任务内规则 · 仅该会话命中 · 会话键：${r.scope}`"
+                      >🧷 任务内 <span class="ar-scope-key">{{ shortScope(r.scope) }}</span></span>
+                      <span
+                        v-else
+                        class="badge ar-scope"
+                        data-test="approval-rule-scope-global"
+                        title="全局规则：所有会话命中"
+                      >全局</span>
+                    </td>
                     <td>{{ r.action }}</td>
                     <td style="font-size: var(--text-xs);">{{ formatDate(r.created_at) }}</td>
                     <td><button class="btn btn-sm danger" :data-test="'approval-rule-remove-' + i" @click="removeApprovalRule(r)">删除</button></td>
@@ -571,6 +613,22 @@ onMounted(async () => {
   background: var(--success-bg, rgba(45, 164, 78, 0.15));
   color: var(--success, #2da44e);
   border: 1px solid var(--success, #2da44e);
+}
+/* #40 作用域列：任务内规则徽标带虚线描边（与审批卡「本任务内允许」钮
+   同一视觉语言 = 限定范围），会话键缩略弱化显示。 */
+.ar-scope {
+  white-space: nowrap;
+}
+.badge-info.ar-scope {
+  border: 1px dashed var(--info);
+}
+.ar-scope-key {
+  font-family: var(--font-mono, 'Consolas', monospace);
+  font-weight: 400;
+  opacity: 0.8;
+}
+.ar-scoped-row td {
+  background: var(--info-bg, rgba(59, 130, 246, 0.06));
 }
 
 /* 评估规则模态与表格 */

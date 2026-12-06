@@ -524,7 +524,7 @@ async fn main() -> Result<()> {
     all_results.extend(cli_tests::test_cli_dashboard_help(&ws, &cfg.gateway_bin).await);
     all_results.extend(cli_tests::test_cli_voice_help(&ws, &cfg.gateway_bin).await);
 
-    // --- Board CLI: issue / autopilot（W2 P3/P4，直接操作共享 board.db）---
+    // --- Board CLI: issue / autopilot（直接操作共享 board.db）---
     println!("  [1.18] Board CLI (issue / autopilot)...");
     all_results.extend(cli_tests::board::test_cli_issue_crud(&ws, &cfg.gateway_bin).await);
     all_results.extend(cli_tests::board::test_cli_autopilot_crud(&ws, &cfg.gateway_bin).await);
@@ -760,7 +760,7 @@ async fn main() -> Result<()> {
     }
 
     // Start Gateway
-    // UI 批次（P3）session 种子必须在 gateway spawn 前落盘——live agent
+    // UI 批次 session 种子必须在 gateway spawn 前落盘——live agent
     // store 构造时 load_from_disk 才能看到（生产「重启后仍可见」路径）。
     ui_batch_series::seed_fork_sessions(&ws);
     let mut gateway = ManagedProcess::spawn(
@@ -882,37 +882,37 @@ async fn main() -> Result<()> {
     all_results.extend(projects_ws_tests::test_projects_session_chat_roundtrip(&ws).await);
     all_results.extend(projects_ws_tests::test_projects_unroutable_after_remove(&ws).await);
 
-    // ---- P2 B1: board anchor 拆解锚点行落库（全自动流转 IT） ----
+    // ---- B1: board anchor 拆解锚点行落库（全自动流转 IT） ----
     // 最末位：热切默认模型 + 改 board config + 写 board.db，结束后自恢复。
     println!("\n[Phase 2d] Board anchor WSAPI series (P2 B1)...");
     println!("{}", "-".repeat(60));
     all_results.extend(board_ws_tests::test_board_anchor_plan_chain(&ws, &cfg.gateway_bin).await);
 
-    // ---- P3 D1: board_issue agent 工具路径（全自动流转 IT） ----
+    // ---- D1: board_issue agent 工具路径（全自动流转 IT） ----
     // 同样最末位：热切默认模型 + 改 board config + 写 board.db。
     println!("\n[Phase 2e] Board agent tool issue flow (P3 D1)...");
     println!("{}", "-".repeat(60));
     all_results
         .extend(board_ws_tests::test_board_agent_tool_issue_flow(&ws, &cfg.gateway_bin).await);
 
-    // ---- P4 E1/F3: board 配置面（全自动流转 IT；行为断言归 cluster-uat T34/T35）----
+    // ---- E1/F3: board 配置面（全自动流转 IT；行为断言归 cluster-uat T34/T35）----
     println!("\n[Phase 2f] Board P4 config surface (P4 E1/F3)...");
     println!("{}", "-".repeat(60));
     all_results.extend(board_ws_tests::test_board_p4_config_surface(&ws, &cfg.gateway_bin).await);
 
-    // ---- P5 E2: 审计（决策流）表面（全自动流转 IT；回滚 happy path 归 cluster-uat T37）----
+    // ---- E2: 审计（决策流）表面（全自动流转 IT；回滚 happy path 归 cluster-uat T37）----
     println!("\n[Phase 2g] Board P5 audit surface (P5 E2)...");
     println!("{}", "-".repeat(60));
     all_results.extend(board_ws_tests::test_board_p5_audit_surface(&ws, &cfg.gateway_bin).await);
     all_results.extend(board_ws_tests::test_board_p1_progress_surface(&ws, &cfg.gateway_bin).await);
 
-    // ---- P1 A2/A2b: 归档/取消排除 + 取消单清理表面（看板项目档案 goal）----
+    // ---- A2/A2b: 归档/取消排除 + 取消单清理表面（看板项目档案 goal）----
     println!("\n[Phase 2h] Board archive filter surface (A2/A2b)...");
     println!("{}", "-".repeat(60));
     all_results
         .extend(board_ws_tests::test_board_archive_filter_surface(&ws, &cfg.gateway_bin).await);
 
-    // ---- P2 B+C: 项目档案目录绑定/脚手架/防绕过/plan.md 里程碑（看板项目档案 goal）----
+    // ---- B+C: 项目档案目录绑定/脚手架/防绕过/plan.md 里程碑（看板项目档案 goal）----
     // 同样最末位：热切默认模型 + 改 board config + 写 board.db + 落盘档案目录。
     println!("\n[Phase 2i] Board project archive surface (P2 B/C)...");
     println!("{}", "-".repeat(60));

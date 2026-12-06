@@ -264,7 +264,7 @@ async fn unknown_command_is_loud() {
     assert!(err.contains("unknown command"), "got: {err}");
 }
 
-/// commands() 清单钉死（L1 注册表面漂移闸）。
+/// commands() 清单钉死（注册表面漂移闸）。
 #[test]
 fn commands_surface_is_pinned() {
     assert_eq!(

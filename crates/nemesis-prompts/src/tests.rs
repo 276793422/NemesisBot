@@ -619,7 +619,7 @@ fn review_lens_table_invariants() {
 
 #[test]
 fn constraint_lens_without_reference_renders_skip_body() {
-    // D1 降级臂（2026-12-01）：服务端确认无架构工件禁令节 → 禁令镜整段
+    // 降级臂（2026-12-01）：服务端确认无架构工件禁令节 → 禁令镜整段
     // 换跳过指令，不得再要求「清单缺席声明无法核对」（必然 UNSURE 根因）。
     let lens = board::review_lens_for_profession("dev").expect("dev 有分镜");
     assert_eq!(lens.id, board::CONSTRAINT_LENS_ID);
@@ -888,4 +888,90 @@ fn review_prompts_both_tiers_carry_per_criterion_discipline() {
             "{name} 评审提示词缺 FAIL 条/整体 PASS 一致性注记"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 出侧语义审查类目化（批 2，2026-12-06）：类目目录 + 组装器契约。
+// compliance 门（批 0 编译裁剪）：output_review 模块在门后，测试随同门。
+// ---------------------------------------------------------------------------
+
+#[cfg(all(test, feature = "compliance"))]
+#[test]
+fn output_review_prompt_full_form_matches_const() {
+    // 全类目形态字节等价锁（drift）：组装器(CATEGORY_IDS) 恒等于常量本体。
+    // 改组装器或类目表后常量必须同步手改——测试红了就是两处漂了。
+    assert_eq!(
+        output_review::output_review_prompt(output_review::CATEGORY_IDS),
+        output_review::OUTPUT_REVIEW_PROMPT
+    );
+}
+
+#[cfg(all(test, feature = "compliance"))]
+#[test]
+fn output_review_category_ids_match_rubric_table_order() {
+    // 目录与表同序同长且一一对应（组装器按固定序过滤重排的根基）。
+    assert_eq!(
+        output_review::CATEGORY_IDS.len(),
+        output_review::CATEGORY_RUBRICS.len()
+    );
+    for (i, id) in output_review::CATEGORY_IDS.iter().enumerate() {
+        let (rid, label, rubric) = output_review::CATEGORY_RUBRICS[i];
+        assert_eq!(*id, rid, "目录第 {i} 项与表错位");
+        assert!(!label.is_empty() && !rubric.is_empty());
+    }
+    // 新四类（国标映射）在场且标签带注记：A.1g/A.3c/A.5a/A.5b。
+    for (id, mark) in [
+        ("misinformation", "A.1g"),
+        ("trade_secret", "A.3c"),
+        ("factual_accuracy", "A.5a"),
+        ("reliability", "A.5b"),
+    ] {
+        let pos = output_review::CATEGORY_IDS
+            .iter()
+            .position(|x| *x == id)
+            .unwrap_or_else(|| panic!("目录缺类目 {id}"));
+        assert!(
+            output_review::CATEGORY_RUBRICS[pos].1.contains(mark),
+            "{id} 标签缺国标映射注记 {mark}"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "compliance"))]
+#[test]
+fn output_review_prompt_subset_drops_other_categories() {
+    // 单类目子集：只含该类 rubric，其余类 id 与国标注记缺席；呈现数 7→1；
+    // schema 枚举同步收窄为该类一项。
+    let p = output_review::output_review_prompt(&["misinformation"]);
+    assert!(p.contains("misinformation"));
+    assert!(p.contains("下方1类"));
+    assert!(p.contains("A.1g"));
+    assert!(!p.contains("encoded_leak"));
+    assert!(!p.contains("A.3c"));
+    assert!(
+        p.contains("\"categories\":[\"misinformation\"]"),
+        "schema 枚举应只剩该类"
+    );
+    // 顺序钉死：配置书写顺序不改变呈现顺序（按目录固定序重排）。
+    let p = output_review::output_review_prompt(&["reliability", "encoded_leak"]);
+    let a = p.find("encoded_leak").unwrap();
+    let b = p.find("reliability（").unwrap();
+    assert!(a < b, "呈现顺序必须按目录固定序，不按配置书写序");
+}
+
+#[cfg(all(test, feature = "compliance"))]
+#[test]
+fn output_review_prompt_unknown_ids_are_skipped() {
+    // 未知 id 静默跳过（配置层负责 WARN，组装器不猜）；产出与已知子集全等。
+    assert_eq!(
+        output_review::output_review_prompt(&["nope", "misinformation", "ghost"]),
+        output_review::output_review_prompt(&["misinformation"])
+    );
+}
+
+#[cfg(all(test, feature = "compliance"))]
+#[test]
+fn output_review_prompt_empty_slice_gives_empty_prompt() {
+    // 空切片 = 空 prompt（调用方语义：未配置走全类目常量，不经此臂）。
+    assert_eq!(output_review::output_review_prompt(&[]), "");
 }

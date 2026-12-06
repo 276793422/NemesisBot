@@ -157,7 +157,7 @@ pub fn find_executable(kind: DriverKind) -> Option<PathBuf> {
     find_executable_with_source(kind).0
 }
 
-/// 带探测来源的解析（F24，2026-11-15 四审）：来源在命中点结构化记录，
+/// 带探测来源的解析（2026-11-15 四审）：来源在命中点结构化记录，
 /// 不再事后按路径内容猜——旧 `source_of` 用「路径含 app paths 字样」判
 /// App Paths 命中，但注册表值是安装路径（不含该字样），恒误标
 /// known_path/path（诊断字段撒谎）。返回 `(路径, 来源)`；未检出 = `(None, "")`。
@@ -217,7 +217,7 @@ fn windows_app_paths(_kind: DriverKind) -> Option<PathBuf> {
 }
 
 /// 展开 `%VAR%`（REG_EXPAND_SZ 形态；std 无内置，手写常见形态）。
-/// 迭代上限 5（F23，2026-11-15 四审）：自引用环境变量（值含自身标记，
+/// 迭代上限 5（2026-11-15 四审）：自引用环境变量（值含自身标记，
 /// Windows REG_EXPAND_SZ 自引用残留形态真实存在）会让「展开→再含 %→再
 /// 展开」永不收敛——spawn 路径无限循环挂死。上限到达即保留剩余原样。
 #[cfg(windows)]
@@ -313,7 +313,7 @@ fn find_executable_unix_with_source(kind: DriverKind) -> (Option<PathBuf>, &'sta
         }
     }
     // 2) 已知路径（macOS app bundle / Linux /opt、/usr/local、snap 等）。
-    // F25（2026-11-15 四审）：macOS 主流浏览器是 app bundle 形态（不进
+    // （2026-11-15 四审） macOS 主流浏览器是 app bundle 形态（不进
     // PATH）——此前只给 Firefox 配了 bundle 路径，Chrome/Edge/Brave/
     // Vivaldi/Chromium 在 macOS 上只剩 PATH 探测 = 基本检不出。
     let known: &[&str] = match kind {

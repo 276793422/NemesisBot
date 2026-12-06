@@ -4,3 +4,12 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 description = "提示词资产单一真相源：全仓 LLM 提示词文本集中存放（纯静态文本 + 纯函数渲染，零运行时依赖）"
+
+# 安全合规增强包开关（批 0 编译裁剪，2026-12-06；默认关 opt-in——2026-12-06
+# 晚用户拍板翻转默认态，由 nemesisbot `security-compliance` 总开关显式转发）：
+# 射程 = output_review 提示词资产（#50 出侧语义审查，消费者 = nemesis-security/
+# output_review 与 nemesisbot bridges）。裁剪态 = 模块退出编译（静态文本不进
+# 轻量二进制）。
+[features]
+default = []
+compliance = []

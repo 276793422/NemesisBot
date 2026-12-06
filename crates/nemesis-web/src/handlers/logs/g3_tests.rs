@@ -25,7 +25,7 @@ fn make_spill_file(
 #[test]
 fn spill_status_reports_tree_and_defaults() {
     let dir = tempfile::tempdir().unwrap();
-    // 2026-08-31 spill 迁回 workspace：根 = workspace/logs/spill（U4 设计位）
+    // 2026-08-31 spill 迁回 workspace：根 = workspace/logs/spill（设计位）
     let root = dir.path().join("workspace").join("logs").join("spill");
     make_spill_file(&root, "s1", "newer.txt", 24 * 3600, "0123456789"); // 10 B
     make_spill_file(&root, "s2", "older.txt", 24 * 3600, "ab"); // 2 B

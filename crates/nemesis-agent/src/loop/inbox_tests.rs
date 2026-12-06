@@ -614,7 +614,7 @@ async fn test_boundary_turn_end_carries_reason() {
 /// (`<workspace>/logs/boundary/<key>.jsonl`), not the message jsonl —
 /// resolve with the same convention the chat_log module uses.
 fn crates_chat_log_lines(session_key: &str) -> Vec<String> {
-    // v3 双根感知（D21）：boundary sidecar 路径真相源取路（写侧分派同源）。
+    // v3 双根感知：boundary sidecar 路径真相源取路（写侧分派同源）。
     let path = crate::chat_log::boundary_path(session_key);
     std::fs::read_to_string(&path)
         .map(|c| c.lines().map(|l| l.to_string()).collect())

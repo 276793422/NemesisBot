@@ -112,7 +112,8 @@ async fn approvals_add_happy_and_matches() {
             &stored,
             "process_exec",
             "cargo test --release",
-            "CRITICAL"
+            "CRITICAL",
+            None
         )
         .is_some()
     );
@@ -424,4 +425,99 @@ async fn eval_rules_add_rejects_invalid_structure() {
         .await
         .unwrap_err();
     assert!(err.contains("missing rule"), "got: {err}");
+}
+
+/// （#37 实例级权限）config.save → config.get 往返保持规则 `resource`
+/// 实例约束：save 带 resource 的 file write 规则，get 回读字段原样在
+/// （typed round-trip 不丢实例维度——丢键=设置页保存即抹约束）。
+#[test]
+fn security_config_save_get_roundtrip_preserves_rule_resource() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().to_str().unwrap().to_string();
+    let handler = SecurityHandler::new();
+
+    let data = serde_json::json!({
+        "enabled": true,
+        "default_action": "allow",
+        "file_rules": {
+            "write": [
+                {
+                    "pattern": "**",
+                    "action": "deny",
+                    "comment": "禁用危险技能实例",
+                    "resource": "skill:dangerous-skill"
+                },
+                {
+                    "pattern": "/workspace/**",
+                    "action": "allow",
+                    "comment": "无实例约束（旧行为）"
+                }
+            ]
+        }
+    });
+    handler.config_save(&workspace, &data).unwrap();
+
+    let got = handler.config_get(&workspace).unwrap().unwrap();
+    let rules = got["file_rules"]["write"].as_array().unwrap();
+    assert_eq!(rules.len(), 2);
+    assert_eq!(
+        rules[0]["resource"], "skill:dangerous-skill",
+        "带约束规则 resource 必须往返保持"
+    );
+    assert_eq!(rules[0]["action"], "deny");
+    // 无约束规则：resource 缺席时 typed round-trip 落空串（非 null/非报错）。
+    assert_eq!(
+        rules[1]["resource"], "",
+        "旧形态规则 resource 必须 default 空串"
+    );
+}
+
+#[test]
+fn security_config_save_get_roundtrip_preserves_chains() {
+    // （#38 链式访问控制）chains typed round-trip：保存面带 chains 的
+    // 手写配置 → config_get 回读逐字段保持；旧形态（无 chains 键）不炸。
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().to_str().unwrap().to_string();
+    let handler = SecurityHandler::new();
+
+    let data = serde_json::json!({
+        "enabled": true,
+        "default_action": "allow",
+        "chains": [
+            {
+                "tool": "web_fetch",
+                "user": "human",
+                "source": "web",
+                "comment": "web 人工可用 web_fetch"
+            },
+            {
+                "tool": "mcp_call",
+                "resource": "mcp:github",
+                "user": "",
+                "source": "",
+                "comment": ""
+            }
+        ]
+    });
+    handler.config_save(&workspace, &data).unwrap();
+
+    let got = handler.config_get(&workspace).unwrap().unwrap();
+    let chains = got["chains"].as_array().expect("chains 必须往返在场");
+    assert_eq!(chains.len(), 2);
+    assert_eq!(chains[0]["tool"], "web_fetch");
+    assert_eq!(chains[0]["user"], "human");
+    assert_eq!(chains[0]["source"], "web");
+    assert_eq!(chains[0]["comment"], "web 人工可用 web_fetch");
+    // 缺省维度字段 default 空串（非 null 非丢键）。
+    assert_eq!(chains[1]["resource"], "mcp:github");
+    assert_eq!(chains[1]["user"], "");
+
+    // 旧形态（无 chains 键）→ 回读无 chains 键（skip 空表）。
+    let legacy = serde_json::json!({"enabled": true, "default_action": "deny"});
+    handler.config_save(&workspace, &legacy).unwrap();
+    let got2 = handler.config_get(&workspace).unwrap().unwrap();
+    assert!(
+        got2.get("chains").is_none(),
+        "空 chains 不得出现在回读（skip_serializing_if）"
+    );
 }

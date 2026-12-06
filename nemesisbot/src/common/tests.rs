@@ -1136,7 +1136,7 @@ mod r9_zero {
     }
 }
 
-/// P0 复审（fail-closed，2026-09-21）：鉴权验证类凭据解析失败必须回一次性
+/// 复审（fail-closed，2026-09-21）：鉴权验证类凭据解析失败必须回一次性
 /// 随机 token，绝不回空串——verify_token(expected=空) 对所有请求放行。
 #[test]
 fn resolve_auth_token_or_random_fail_closed_on_broken_reference() {

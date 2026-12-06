@@ -255,17 +255,17 @@ pub struct StoredMessage {
     pub timestamp: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub reasoning_content: Option<String>,
-    /// X1 (U3 projection prune): tool name for role="tool" turns (feeds the
+    /// (projection prune): tool name for role="tool" turns (feeds the
     /// deterministic prune-marker recompute). See `ConversationTurn::tool_name`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub tool_name: Option<String>,
-    /// X1 (U3 projection prune): recorded model-facing override for oversized
+    /// (projection prune): recorded model-facing override for oversized
     /// tool results (spill locator / guard nudges). Must round-trip the store
     /// or a reload would silently change what the model sees. See
     /// `ConversationTurn::tool_result_projection`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub tool_result_projection: Option<String>,
-    /// T5/T6（多模态）：图片路径引用（与 `ConversationTurn.image_refs` 同源，
+    /// （多模态） 图片路径引用（与 `ConversationTurn.image_refs` 同源，
     /// store round-trip 必须保留否则重载后图片丢失）。旧文件无此键 → default 空。
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub image_refs: Vec<String>,
@@ -1579,7 +1579,7 @@ pub fn estimate_tokens_for_turns(turns: &[ConversationTurn]) -> usize {
     turns.iter().map(|t| estimate_tokens(&t.content)).sum()
 }
 
-/// X1 (U3 projection prune): estimate over the MODEL-FACING projection.
+/// (projection prune): estimate over the MODEL-FACING projection.
 /// Compaction pressure must track what the provider actually receives —
 /// since the size gates moved to the projection, history keeps full
 /// originals and the raw estimate would over-trigger summarization for a
@@ -1682,7 +1682,7 @@ pub fn is_internal_channel(channel: &str) -> bool {
 /// single-source-of-truth predicate [`crate::chat_log::is_projected_chat_row`]
 /// (empty-content assistant intermediates skipped); tool_calls stay empty
 /// (chat_log never recorded them); timestamps keep their jsonl values.
-/// F-E（2026-09-04 四轮盲审）：行内 `"images": [路径...]` 数组（T6 起写入）
+/// F-E（2026-09-04 四轮盲审）：行内 `"images": [路径...]` 数组（起写入）
 /// 必须还原进 `image_refs`——硬编码 `Vec::new()` 会让 self-heal 重建和
 /// fork_session 的图片引用凭空消失（store 里有图、jsonl 里也有图、重建后
 /// 没图；vision=no 投影/重水合都失去依据）。

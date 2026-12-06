@@ -310,6 +310,7 @@ async fn run_phases_writes_config_and_fails_at_injection_with_fake_paths() {
         observe_secs: 1,
         local: false,
         fail_on_risk: false,
+        no_hardening: true,
     };
 
     let result = run_phases(
@@ -334,6 +335,8 @@ async fn run_phases_writes_config_and_fails_at_injection_with_fake_paths() {
         "cov subject",
         "cov prompt",
         &agent_exe,
+        // #24 加固建议：cov 测试不带 provider（Risk 时诚实跳过生成）。
+        None,
     )
     .await;
 

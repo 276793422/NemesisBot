@@ -29,7 +29,7 @@ pub(crate) struct CompactState {
     /// （见 [`compact_signal_components`]）；无 usage 的 lane（claude-cli/
     /// codex-cli）保持 None = 纯估算诚实回落。
     pub(crate) last_provider_prompt_tokens: Option<u64>,
-    /// （B2 实报锚定）：锚点时刻的会话历史长度。note 点在轮次 assistant
+    /// （实报锚定）：锚点时刻的会话历史长度。note 点在轮次 assistant
     /// turn 追加**之前**（run_loop 器官 5 之后、handle_length_continuation /
     /// judge_final_answer 之前），此刻 `history.len()` 恰为刚完成请求的
     /// 构建时长度。与 [`Self::last_provider_prompt_tokens`] 同点写入、同点
@@ -110,7 +110,7 @@ impl Drop for SummarizingSlotGuard {
     }
 }
 
-/// （B2 实报锚定）压缩混合信号单一真相源：判定面
+/// （实报锚定）压缩混合信号单一真相源：判定面
 /// [`AgentLoop::maybe_update_summary`] 与观测面
 /// [`AgentLoop::session_context_status`] 同源消费，防轴间口径漂移。
 ///
@@ -305,7 +305,7 @@ pub fn resolve_compact_trigger(
     }
 }
 
-/// B17（2026-11-08 七轮调研落地批次③）：轮末有效触发点（纯函数）。
+/// （2026-11-08 七轮调研落地批次③） 轮末有效触发点（纯函数）。
 /// 任务边界压缩开启时触发点提前到 soft 位（trigger ×2/3——soft 的既有
 /// 定义，默认路径数学恒等窗口 50%）；关闭时与压缩点重合（行为与现状
 /// 逐位一致）。只动触发时机，不动判定核心（混合信号/守卫/摘要链零变化）。
@@ -559,14 +559,14 @@ pub(crate) fn summarize_was_ineffective(last_summary_tokens: usize, current_toke
 
 /// Voice-playback suffix appended to the last user message when voice mode is
 /// on (transient — never persisted to instance history / session_log).
-/// (②): hoisted from an inline literal so the replay ledger records the
+/// hoisted from an inline literal so the replay ledger records the
 /// exact same bytes the provider saw (single source of truth).
 pub(crate) const VOICE_PLAYBACK_SUFFIX: &str = "（语音播报模式已开启，请用简洁、便于口语播报的方式回复，避免使用代码块、表格等不适合语音的内容。）";
 
 /// Fold the summary cache over the history + enforce tool-pair consistency —
 /// the persisted-derived projection every main-loop LLM request starts from.
 ///
-/// (②): extracted from `build_messages_with_memory` so the replay
+/// extracted from `build_messages_with_memory` so the replay
 /// ledger (`crate::replay`) rebuilds requests through the SAME code path —
 /// production build and audit replay cannot drift apart (single source of
 /// truth; same lesson as the memory-tool schema-drift fix).
@@ -671,7 +671,7 @@ impl AgentLoop {
     /// （每轮 LLM 调用前）。轮末 finalize 的调用点已停用（turn.rs 注释
     /// 保留备还原——它会阻塞最终回复出站；防溢出由轮顶「下 turn 第 1 轮、
     /// 任何调用前必压」结构性承担）。两轴语义不变：`at_turn_end=true` =
-    /// 任务边界轴（B17 soft 位），现由轮顶首回合（turns_used==0 +
+    /// 任务边界轴（soft 位），现由轮顶首回合（turns_used==0 +
     /// compact_boundary 开）消费；`false` = 标准触发位（「别撞墙」到点
     /// 即压），轮顶其余回合消费。
     pub(crate) async fn maybe_update_summary(
@@ -709,7 +709,7 @@ impl AgentLoop {
         // size gates moved to build_messages, so the raw estimate would count
         // a 70KB original the provider only ever sees as a bounded locator.
         let tail_tokens = estimate_tokens_for_turns_projected(&history[c..]);
-        // 混合信号（B2 实报锚定，单一真相源 compact_signal_components）：
+        // 混合信号（实报锚定，单一真相源 compact_signal_components）：
         // 锚点在 = 实报 + 锚后增量估算（误差每轮被新实报清零，双向收敛）；
         // legacy (Some, None) 保守 max；无 usage lane 回落纯估算。软位/
         // 触发/失效判定/记账全部用同一信号，守卫比较只认同轴估算（见下方
@@ -728,7 +728,7 @@ impl AgentLoop {
         // 「1M 模型设 200K 压缩点」场景于 500K 才响——压缩点早过了）。
         let soft = trig.trigger * 2 / 3;
         let threshold = trig.trigger;
-        // B17 任务边界压缩：开启时**轮末**触发点提前到 soft 位——此刻最终回复
+        // 任务边界压缩：开启时**轮末**触发点提前到 soft 位——此刻最终回复
         // 已出、下一任务未开始，压缩永远发生在任务边界且带足余量（中途撞
         // overflow 应急链=cache 全失效重算的概率随之坍缩）。轮顶中途调用点
         // （at_turn_end=false）不参与该提前——恒用标准触发位。
@@ -775,7 +775,7 @@ impl AgentLoop {
         // 触发比较用混合信号（锚点实报 + 增量，双向收敛）。`new_c > c`
         // 闸保留——可折叠前缀没变化时（尾巴太短/工具与 system 占大头）摘要帮
         // 不上，交给 force_compression，不空转。
-        // B17：比较轴 = effective_threshold（边界压缩开启时为 soft 位）。
+        // 比较轴 = effective_threshold（边界压缩开启时为 soft 位）。
         let mut will_summarize = signal >= effective_threshold && new_c > c;
 
         // 循环策略槽（WASM 样板工程）：触发裁决开放（盘点 #17）。
@@ -910,7 +910,7 @@ impl AgentLoop {
                 }
             } else if signal < effective_threshold {
                 // Breathing room — clear the stuck latch (both axes).
-                // B17：清闩轴与触发轴同源（effective）——触发点提前后
+                // 清闩轴与触发轴同源（effective）——触发点提前后
                 // 「回落到触发点以下」的判定跟着走，两轴不劈叉。
                 st.consecutive_failures = 0;
                 st.stuck = false;
@@ -1259,7 +1259,7 @@ impl AgentLoop {
         st.last_provider_prompt_at_len = Some(at_len);
     }
 
-    /// （B2 实报锚定）作废 provider 锚点（tokens + at_len 同置 None）。
+    /// （实报锚定）作废 provider 锚点（tokens + at_len 同置 None）。
     /// 锚点描述的是某一时刻的整请求，其状态被替换后即失真：压缩成功采用
     /// （auto / force——实报含已折叠前缀）、rewind 截断、clear 清空四个
     /// 时点都必须作废，回落纯估算；下一条消息的真实请求实报重新注入。
@@ -1395,7 +1395,7 @@ impl AgentLoop {
         nemesis_config::resolve_compact_keep_recent_tokens(cfg.as_ref())
     }
 
-    /// B17：`agents.defaults.compact_boundary`（任务边界压缩，默认 off）。
+    /// `agents.defaults.compact_boundary`（任务边界压缩，默认 off）。
     /// fresh-read（同 [`Self::current_compact_keep_recent_tokens`] 模式——
     /// config.json 唯一依据，运行中改键下一轮生效）；键路径与缺省值的
     /// 统一定义在 `nemesis_config::resolve_compact_boundary`（typed
@@ -1732,7 +1732,7 @@ impl AgentLoop {
             .filter(|&c| c >= 1)
             .unwrap_or(0)
             .min(history.len());
-        // token 实报锚定（B2）：与判定面（maybe_update_summary signal）
+        // token 实报锚定：与判定面（maybe_update_summary signal）
         // 同公式单一真相源（compact_signal_components）——锚点在 = 实报 +
         // 锚后增量（anchor_tokens/delta_tokens 分量上报，anchor_state 三态
         // fresh/stale/absent 供前端叙事）；legacy (Some, None) 保守 max；
@@ -1760,7 +1760,7 @@ impl AgentLoop {
         };
         // 兼容字段：裸存储实报值（锚点 tokens；None → 0）。
         let provider_reported = anchor_tokens.unwrap_or(0);
-        // B17：展示轴与触发轴同源（effective）——边界压缩开启时徽标的
+        // 展示轴与触发轴同源（effective）——边界压缩开启时徽标的
         // 「距压缩还有多远」按提前后的触发点算（off 时二者相同，值零变化；
         // trigger_source 继续描述触发点推导来源，语义不变）。
         let effective = turn_end_effective_trigger(self.current_compact_boundary(), trig.trigger);
@@ -1939,7 +1939,7 @@ impl AgentLoop {
             // 回查用）。
             "estimated_tokens": estimated,
             "provider_reported_tokens": provider_reported,
-            // （B2 实报锚定）：锚点分量 + 三态——anchor_tokens= 实报锚点
+            // （实报锚定）：锚点分量 + 三态——anchor_tokens= 实报锚点
             // 值（null=无锚）、delta_tokens= 锚后新增轮次的当前估算、
             // anchor_state: fresh（锚点新鲜，at_len==len）/ stale（有锚但
             // 有未重锚增量）/ absent（纯估算回落）。前端叙事：●实报锚定 /
@@ -2775,7 +2775,7 @@ where
         }
         let start_event = ObserverEvent::ConversationStart {
             trace_id: trace_id.clone(),
-            // B7（v3 批次 3）：真实会话键穿线——aux 轮报文落被压缩会话的
+            // （v3 批次 3） 真实会话键穿线——aux 轮报文落被压缩会话的
             // `llm/{...}_aux/`（此前恒 label，观察者解析不了非会话键形态）。
             session_key: session_key.to_string(),
             channel: String::new(),

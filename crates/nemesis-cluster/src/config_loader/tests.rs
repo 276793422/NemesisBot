@@ -71,6 +71,7 @@ fn test_app_config_roundtrip() {
         outbox_per_target_concurrency: 2,
         roaming_heartbeat_interval_secs: 30,
         mandate: Default::default(),
+        node_sig: Default::default(),
     };
 
     save_app_config(workspace, &config).unwrap();
@@ -167,6 +168,7 @@ fn test_app_config_serialization_roundtrip() {
         outbox_per_target_concurrency: 2,
         roaming_heartbeat_interval_secs: 30,
         mandate: Default::default(),
+        node_sig: Default::default(),
     };
     let json = serde_json::to_string_pretty(&config).unwrap();
     let parsed: AppConfig = serde_json::from_str(&json).unwrap();
@@ -178,6 +180,9 @@ fn test_app_config_serialization_roundtrip() {
     assert_eq!(parsed.health_check_failure_threshold, 5);
     assert_eq!(parsed.announce_expiry_secs, 0);
     assert_eq!(parsed.token, "tok-xyz");
+    // #34：node_sig 段 round-trip 保真。
+    assert_eq!(parsed.node_sig.mode, "verify");
+    assert_eq!(parsed.node_sig.window_secs, 300);
 }
 
 #[test]
@@ -193,6 +198,28 @@ fn test_app_config_deserialization_defaults() {
     assert_eq!(config.announce_expiry_secs, 120);
     // CFG-09：旧文件缺 token → 空串（= 无鉴权，语义不变）。
     assert!(config.token.is_empty());
+    // #34：旧 config.cluster.json 缺 node_sig 段 → 默认形态（A 端签名开 +
+    // B 端 verify + 时窗 300），零迁移。
+    assert_eq!(config.node_sig.mode, "verify");
+    assert!(config.node_sig.sign_enabled);
+    assert_eq!(config.node_sig.window_secs, 300);
+    assert_eq!(config.node_sig.resolve_mode(), NodeSigMode::Verify);
+}
+
+/// #34：node_sig 段解析三态（off/require/未知值回落 verify）。
+#[test]
+fn test_node_sig_mode_resolution() {
+    let mk = |mode: &str| -> NodeSigConfig {
+        serde_json::from_str(&format!(r#"{{"mode": "{}"}}"#, mode)).unwrap()
+    };
+    assert_eq!(mk("off").resolve_mode(), NodeSigMode::Off);
+    assert_eq!(mk("require").resolve_mode(), NodeSigMode::Require);
+    assert_eq!(mk("verify").resolve_mode(), NodeSigMode::Verify);
+    // 未知值 = verify（保守缺省，装配期 WARN 由消费方打）。
+    assert_eq!(mk("nonsense").resolve_mode(), NodeSigMode::Verify);
+    // 大小写不敏感。
+    assert_eq!(mk("OFF").resolve_mode(), NodeSigMode::Off);
+    assert_eq!(mk(" Require ").resolve_mode(), NodeSigMode::Require);
 }
 
 /// CFG-09：token 的生产读取方（`Cluster::load_rpc_auth_token` /

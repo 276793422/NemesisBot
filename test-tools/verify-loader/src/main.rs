@@ -88,7 +88,7 @@ fn main() -> Result<()> {
         Cmd::Sign { keys, target, out } => {
             let h = KeyHierarchy::load(&keys)?;
             let content = std::fs::read(&target)?;
-            // v4 Authenticode（S5-3）：PE → CMS + Certificate Table，ELF/raw → CMS +
+            // v4 Authenticode：PE → CMS + Certificate Table，ELF/raw → CMS +
             // v4 footer 载体（分派在 sign_content_v4 内，与 verify 管线同源）。
             let signed =
                 verify::sign_content_v4(&content, &h.leaf_sk, now_secs(), &h.chain(), None)?;
@@ -123,7 +123,7 @@ fn main() -> Result<()> {
 }
 
 /// 注入根锚到 NEMESIS_ROOT_ANCHOR（DLL 侧 lib.rs `builtin_root_anchors` 读，
-/// S4-2：值形态 = 根证书 SHA-256 指纹 hex）。锚来源二选一：keys 包内根证书
+/// 值形态 = 根证书 SHA-256 指纹 hex）。锚来源二选一：keys 包内根证书
 /// （不要求任何私钥在场）或根证书 DER 文件（纯公开材料）。
 fn inject_root(keys: Option<&str>, root_cert: Option<&str>) -> Result<()> {
     let anchor = match (keys, root_cert) {

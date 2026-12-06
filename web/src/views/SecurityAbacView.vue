@@ -10,9 +10,11 @@ import SecurityLayerHeader from '../components/security/SecurityLayerHeader.vue'
 // 同源——操作面在设置页【编辑器】TAB）+ 会话级放行说明（操作面在
 // ChatPanel/SettingsView，本页只说明机制）。
 //
-// 规则形状 = {pattern, action, comment}（SecurityRule；comment 不可丢——
-// CFG-01 同族教训：typed round-trip 缺字段即抹）。action 归一值集
-// allow/ask/deny（auditor action_bucket 兼容别名，写入统一规范形）。
+// 规则形状 = {pattern, action, comment, resource}（SecurityRule；
+// comment/resource 不可丢——CFG-01 同族教训：typed round-trip 缺字段即
+// 抹）。action 归一值集 allow/ask/deny（auditor action_bucket 兼容别名，
+// 写入统一规范形）。resource = #37 实例级权限：资源实例约束
+// （skill:<slug> / mcp:<server> / plugin:<slug>，* 通配；空 = 任意实例）。
 
 const { request } = useWSAPI()
 const toast = useToast()
@@ -128,7 +130,7 @@ function selectBucket(famKey: string, bKey: string) {
 function addRule() {
   const fam = config.value[familyKey.value] || (config.value[familyKey.value] = {})
   if (!Array.isArray(fam[bucketKey.value])) fam[bucketKey.value] = []
-  fam[bucketKey.value].push({ pattern: '', action: 'deny', comment: '' })
+  fam[bucketKey.value].push({ pattern: '', action: 'deny', comment: '', resource: '' })
 }
 
 /** 直接改 config 载体数组（computed rules 只是投影——在投影上 splice
@@ -153,6 +155,26 @@ function moveRule(i: number, delta: number) {
 
 // 规则匹配按声明序首中即决（auditor for want in ["deny","ask"] 优先扫描 +
 // allow 桶次之）——顺序有意义，提供上移/下移。
+
+// （#38 链式访问控制）链条声明：{user → agent(source) → 工具/实例} 完整
+// 路径约束。四个维度都是 glob（空 = 该维度不约束），tool 是适用域锚点。
+// 约束语义：只约束声明命中的工具/实例——全链匹配放行、适用但不全配弹
+// 审批卡、未声明工具不受影响。与规则表共用 config 载体与保存按钮。
+const chains = computed<any[]>(() => {
+  const arr = config.value?.chains
+  return Array.isArray(arr) ? arr : []
+})
+
+function addChain() {
+  if (!Array.isArray(config.value.chains)) config.value.chains = []
+  config.value.chains.push({ tool: '', resource: '', user: '', source: '', comment: '' })
+}
+
+function removeChain(i: number) {
+  if (!Array.isArray(config.value.chains)) return
+  config.value.chains.splice(i, 1)
+}
+
 async function save() {
   saving.value = true
   try {
@@ -213,7 +235,7 @@ onMounted(async () => {
     <SecurityLayerHeader
       num="③"
       title="ABAC 访问控制"
-      duty="基于属性的访问控制策略引擎：按「族 × 子类目」声明 pattern 规则（支持通配），命中按动作放行/送审批/硬拦；匹配按声明序首中即决，未命中规则走默认姿态。随安全总闸常驻（无独立层开关）。"
+      duty="基于属性的访问控制策略引擎：按「族 × 子类目」声明 pattern 规则（支持通配），命中按动作放行/送审批/硬拦；匹配按声明序首中即决，未命中规则走默认姿态。链条策略做完整路径约束（user→通道→工具/实例全链匹配）。随安全总闸常驻（无独立层开关）。"
       status-label="常驻"
       status-tone="on"
       effective="restart"
@@ -247,13 +269,14 @@ onMounted(async () => {
             </div>
             <div style="padding: var(--space-3);">
               <div class="hint" style="margin: 0 0 var(--space-2);">
-                {{ family.label }} · {{ bucket.label }}。pattern 支持通配（如 <code>*</code>、<code>C:\Projects\**</code>）；action：allow 放行 / ask 弹审批卡 / deny 硬拦。保存前改动只在本地，整档写回。
+                {{ family.label }} · {{ bucket.label }}。pattern 支持通配（如 <code>*</code>、<code>C:\Projects\**</code>）；action：allow 放行 / ask 弹审批卡 / deny 硬拦。resource 为实例级约束（可留空）：技能 <code>skill:名称</code>、MCP <code>mcp:服务器名</code>、插件 <code>plugin:slug</code>，支持 <code>*</code> 通配（如 <code>mcp:*</code>）；留空 = 任意实例。保存前改动只在本地，整档写回。
               </div>
               <table v-if="rules.length" class="abac-table" data-test="abac-rules-table">
-                <thead><tr><th style="width: 34%;">pattern</th><th style="width: 170px;">action</th><th>comment</th><th style="width: 130px;"></th></tr></thead>
+                <thead><tr><th style="width: 30%;">pattern</th><th style="width: 21%;">resource · 实例</th><th style="width: 150px;">action</th><th>comment</th><th style="width: 130px;"></th></tr></thead>
                 <tbody>
                   <tr v-for="(r, i) in rules" :key="i" :data-test="'abac-rule-row-' + i">
                     <td><input v-model="r.pattern" class="form-input mono" placeholder="路径 / 命令 / 域名 pattern" /></td>
+                    <td><input v-model="r.resource" class="form-input mono" data-test="abac-rule-resource" placeholder="如 mcp:github（可留空）" /></td>
                     <td>
                       <select v-model="r.action" class="form-select" style="width: 100%;">
                         <option v-for="a in ACTIONS" :key="a.value" :value="a.value">{{ a.label }}</option>
@@ -273,6 +296,37 @@ onMounted(async () => {
               </div>
               <button class="btn btn-sm" data-test="abac-rule-add" style="margin-top: var(--space-2);" @click="addRule">+ 加规则</button>
             </div>
+          </div>
+        </div>
+
+        <!-- （#38）链条策略 -->
+        <div class="card" style="margin-bottom: var(--space-4);" data-test="abac-chains-card">
+          <div class="card-header">
+            <h3>链条策略 <span class="hint-inline">共 {{ chains.length }} 条 · 声明命中的工具/实例必须全链匹配任一条，否则送审批卡</span></h3>
+          </div>
+          <div class="card-body" style="padding: var(--space-3);">
+            <div class="hint" style="margin: 0 0 var(--space-2);">
+              完整路径约束 <code>{user → agent(source) → 工具/实例}</code>：四个维度都是通配（留空 = 该维度不约束），<code>tool</code> 是适用域锚点必填。语义是<strong>约束</strong>不是白名单：只约束声明命中的工具——全链匹配放行、适用但不全配弹审批卡、未声明工具完全不受影响。resource 形态同规则表（<code>skill:名称</code> / <code>mcp:服务器名</code> / <code>plugin:slug</code>）；user 如 <code>human</code> / <code>cluster:*</code>；source 是通道名（<code>web</code> / <code>telegram</code> / <code>cluster</code> 等）。与规则表共用顶部保存按钮，重启网关生效。
+            </div>
+            <table v-if="chains.length" class="abac-table" data-test="abac-chains-table">
+              <thead><tr><th style="width: 20%;">tool · 工具（必填）</th><th style="width: 20%;">resource · 实例</th><th style="width: 17%;">user · 发起人</th><th style="width: 17%;">source · 通道</th><th>comment</th><th style="width: 60px;"></th></tr></thead>
+              <tbody>
+                <tr v-for="(c, i) in chains" :key="i" :data-test="'abac-chain-row-' + i">
+                  <td><input v-model="c.tool" class="form-input mono" data-test="abac-chain-tool" placeholder="如 web_fetch / mcp_*" /></td>
+                  <td><input v-model="c.resource" class="form-input mono" data-test="abac-chain-resource" placeholder="可留空" /></td>
+                  <td><input v-model="c.user" class="form-input mono" data-test="abac-chain-user" placeholder="可留空" /></td>
+                  <td><input v-model="c.source" class="form-input mono" data-test="abac-chain-source" placeholder="可留空" /></td>
+                  <td><input v-model="c.comment" class="form-input" placeholder="备注" /></td>
+                  <td style="white-space: nowrap;">
+                    <button class="btn btn-sm danger" data-test="abac-chain-remove" @click="removeChain(i)">删</button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <div v-else class="empty-state" style="padding: var(--space-4);">
+              <p style="margin: 0;">未声明链条——链条闸关闭，所有工具维持原样。</p>
+            </div>
+            <button class="btn btn-sm" data-test="abac-chain-add" style="margin-top: var(--space-2);" @click="addChain">+ 加链条</button>
           </div>
         </div>
 

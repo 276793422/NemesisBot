@@ -63,6 +63,12 @@ pub trait MessageBus: Send + Sync {
 pub const DEFAULT_UDP_PORT: u16 = 11949;
 pub const DEFAULT_RPC_PORT: u16 = 21949;
 pub const DEFAULT_BROADCAST_INTERVAL: Duration = Duration::from_secs(30);
+/// #56 处置联动 RPC action 名（单一真相源）：worker 自暂停通知（接收方
+/// 把节点标记进自己的暂停注册表 + 旗标闸决定是否代挂看板评论）。
+pub const ACTION_SECURITY_WORKER_PAUSE: &str = "security_worker_pause";
+/// #56 处置联动 RPC action 名：手动 resume 的对称广播（worker 侧自暂停
+/// 注册表同清）。
+pub const ACTION_SECURITY_WORKER_RESUME: &str = "security_worker_resume";
 
 /// agent 实体清单提供者：nemesisbot 装配期注入，闭包内
 /// 现读 AgentManager（fresh read）。放 Cluster 侧只依赖本 crate 类型，
@@ -206,6 +212,14 @@ pub struct Cluster {
     bus: Arc<Mutex<Option<Arc<dyn MessageBus>>>>,
     /// Blacklisted peer IDs — removed nodes that should not be re-discovered.
     removed_peers: parking_lot::RwLock<std::collections::HashSet<String>>,
+
+    /// #56 处置联动（W3 批二）：暂停派发的 worker 注册表（节点 id 或名，
+    /// 双匹配；master 侧权威——worker 收到处置通知也自注册，恢复 = 手动
+    /// `nodes.resume`）。board 派发 matcher 与 claim 闸消费。持久化 =
+    /// `<workspace>/cluster/paused.json`（构造后回读；与
+    /// removed_peers 同款 parking_lot RwLock 纪律）。单机部署（无集群）
+    /// 天然 no-op——注册表只被派发路径消费。
+    paused_workers: parking_lot::RwLock<std::collections::HashSet<String>>,
 
     // -- Cluster Agent --
     cluster_task_list: Mutex<Option<Arc<crate::cluster_task::ClusterTaskList>>>,
@@ -371,6 +385,7 @@ impl Cluster {
             stop_tx,
             bus: Arc::new(Mutex::new(None)),
             removed_peers: parking_lot::RwLock::new(std::collections::HashSet::new()),
+            paused_workers: parking_lot::RwLock::new(std::collections::HashSet::new()),
             route_stats: Arc::new(Mutex::new(std::collections::HashMap::new())),
             route_recorded: Arc::new(Mutex::new(
                 crate::cluster::tasks::RouteRecordedSet::default(),
@@ -383,6 +398,10 @@ impl Cluster {
         };
         cluster.install_route_record_hook();
         cluster.install_stale_kill_hook();
+        // #56 处置联动（W3 批二）：paused.json 回读——注册表先于任何
+        // 派发路径可用（与 state.toml 回读族同形态）。workspace 为空的
+        // 构造路径（new()）无持久化面，load 内部跳过。
+        cluster.load_paused_from_disk();
         cluster
     }
 
@@ -633,6 +652,7 @@ impl Cluster {
             stop_tx,
             bus: Arc::new(Mutex::new(None)),
             removed_peers: parking_lot::RwLock::new(std::collections::HashSet::new()),
+            paused_workers: parking_lot::RwLock::new(std::collections::HashSet::new()),
             route_stats: Arc::new(Mutex::new(std::collections::HashMap::new())),
             route_recorded: Arc::new(Mutex::new(
                 crate::cluster::tasks::RouteRecordedSet::default(),
@@ -645,6 +665,10 @@ impl Cluster {
         };
         cluster.install_route_record_hook();
         cluster.install_stale_kill_hook();
+        // #56 处置联动（W3 批二）：paused.json 回读——注册表先于任何
+        // 派发路径可用（与 state.toml 回读族同形态）。workspace 为空的
+        // 构造路径（new()）无持久化面，load 内部跳过。
+        cluster.load_paused_from_disk();
         cluster
     }
 
@@ -1656,6 +1680,203 @@ impl Cluster {
     /// creates nested child tasks that loop back to the same node.
     pub fn get_online_peers_excluding_self(&self) -> Vec<ExtendedNodeInfo> {
         self.registry.list_online_excluding(&self.node_id)
+    }
+
+    // -- #56 处置联动（W3 批二）：worker 暂停派发注册表 ----------------
+    //
+    // master 侧权威注册表：处置执行器（security.response.pause_worker）
+    // 与手动 `nodes.resume` 写入；board 派发 matcher（dispatch 过滤）与
+    // claim 闸消费。集合存「节点 id 或名」原样字符串（消费侧双匹配——
+    // 派发行 worker_id 存派发时 peer 名，运行时身份是节点 id，两族不同源
+    // 是既有坑位，双匹配一次收编）。持久化 = <workspace>/cluster/
+    // paused.json（小文件整读整写；与 continuation 快照同目录家族）。
+
+    /// 暂停一个 worker 的看板派发。幂等；持久化落盘。
+    pub fn pause_worker(&self, node: &str) {
+        if node.is_empty() {
+            return;
+        }
+        let inserted = self.paused_workers.write().insert(node.to_string());
+        if inserted {
+            tracing::warn!(
+                node = %node,
+                "[security-response] worker paused from board dispatch"
+            );
+            self.persist_paused();
+        }
+    }
+
+    /// 恢复一个 worker（手动 resume 面）。幂等；持久化落盘。
+    /// 恢复整集 = [`Self::resume_worker`] 逐个（或传集合里原样字符串）。
+    pub fn resume_worker(&self, node: &str) -> bool {
+        let removed = self.paused_workers.write().remove(node);
+        if removed {
+            tracing::info!(
+                node = %node,
+                "[security-response] worker resumed from board dispatch"
+            );
+            self.persist_paused();
+        }
+        removed
+    }
+
+    /// 查询是否暂停（id 或名双匹配）。
+    pub fn is_paused_node(&self, node: &str) -> bool {
+        if node.is_empty() {
+            return false;
+        }
+        let set = self.paused_workers.read();
+        set.contains(node)
+    }
+
+    /// 快照（WSAPI 投影/处置状态展示）。
+    pub fn paused_workers(&self) -> Vec<String> {
+        let set = self.paused_workers.read();
+        let mut v: Vec<String> = set.iter().cloned().collect();
+        v.sort();
+        v
+    }
+
+    /// #56 处置联动 RPC 广播（fire-and-forget，alert webhook 同纪律：链路
+    /// 故障不反噬主管线）。通知全部在线 peer 把节点标记进**自己的**暂停
+    /// 注册表（master 侧派发闸/claim 闸的数据源；接收方各自的
+    /// `security.response.board_comment` 旗标决定是否代挂看板评论——
+    /// 集群模式下看板 DB 权威在 master，worker 本地评论面通常落空）。
+    /// 无 RPC client / 无 tokio runtime = 静默跳过（同步上下文只有本地面）。
+    pub fn broadcast_worker_pause(&self, payload: serde_json::Value) {
+        self.broadcast_security_worker_action(ACTION_SECURITY_WORKER_PAUSE, payload);
+    }
+
+    /// resume 广播（对称面）：手动 `nodes.resume`（WSAPI）触发——master
+    /// 本地 resume + 广播，worker 侧自暂停注册表同清。
+    pub fn broadcast_worker_resume(&self, node_id: &str, node_name: &str) {
+        self.broadcast_security_worker_action(
+            ACTION_SECURITY_WORKER_RESUME,
+            serde_json::json!({ "node_id": node_id, "node_name": node_name }),
+        );
+    }
+
+    fn broadcast_security_worker_action(&self, action: &'static str, payload: serde_json::Value) {
+        use crate::rpc_types::{ActionType, RPCRequest};
+        let Some(client) = self.rpc_client_arc() else {
+            tracing::debug!("[security-response] RPC client absent, {action} broadcast skipped");
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            tracing::debug!("[security-response] no tokio runtime, {action} broadcast skipped");
+            return;
+        };
+        let source = self.node_id().to_string();
+        let peers = self.get_online_peers_excluding_self();
+        let peers: Vec<_> = peers
+            .into_iter()
+            .filter(|p| !p.base.id.is_empty() && p.base.id != source)
+            .collect();
+        if peers.is_empty() {
+            return;
+        }
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        tracing::info!(
+            action = %action,
+            peers = peers.len(),
+            "[security-response] broadcasting {} to online peers",
+            action
+        );
+        for peer in peers {
+            let req = RPCRequest {
+                id: format!("sec-resp-{millis}-{}", peer.base.id),
+                action: ActionType::Custom(action.to_string()),
+                payload: payload.clone(),
+                source: source.clone(),
+                target: Some(peer.base.id.clone()),
+            };
+            let client = client.clone();
+            let peer_id = peer.base.id.clone();
+            handle.spawn(async move {
+                if let Err(e) = client
+                    .call_with_timeout(&peer_id, req, std::time::Duration::from_secs(10))
+                    .await
+                {
+                    tracing::debug!(
+                        peer = %peer_id,
+                        error = %e,
+                        "[security-response] {action} broadcast delivery failed (fire-and-forget)"
+                    );
+                }
+            });
+        }
+    }
+
+    /// paused.json 路径（workspace 空串 = 无持久化面，纯内存态）。
+    fn paused_state_path(&self) -> Option<PathBuf> {
+        if self.workspace.as_os_str().is_empty() {
+            None
+        } else {
+            Some(self.workspace.join("cluster").join("paused.json"))
+        }
+    }
+
+    /// 落盘（pause/resume 写侧）。失败只 WARN——处置联动状态丢失可接受
+    /// （重启回读到旧态，恢复面永远在），不反噬调用方。
+    fn persist_paused(&self) {
+        let Some(path) = self.paused_state_path() else {
+            return;
+        };
+        let payload = serde_json::json!({
+            "paused": self.paused_workers(),
+            "updated_at_ms": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+        });
+        let body = serde_json::to_string_pretty(&payload).unwrap_or_default();
+        if let Some(parent) = path.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            tracing::warn!("[security-response] paused.json mkdir failed: {}", e);
+            return;
+        }
+        if let Err(e) = std::fs::write(&path, body) {
+            tracing::warn!("[security-response] paused.json write failed: {}", e);
+        }
+    }
+
+    /// 回读（with_workspace 构造后一次）。损坏/形态不符 = 忽略（空注册
+    /// 表起步，诚实 WARN），不 fail-closed 把派发全停。
+    pub fn load_paused_from_disk(&self) {
+        let Some(path) = self.paused_state_path() else {
+            return;
+        };
+        let Ok(body) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        #[derive(serde::Deserialize)]
+        struct PausedFile {
+            #[serde(default)]
+            paused: Vec<String>,
+        }
+        match serde_json::from_str::<PausedFile>(&body) {
+            Ok(f) => {
+                let mut set = self.paused_workers.write();
+                for name in f.paused {
+                    if !name.is_empty() {
+                        set.insert(name);
+                    }
+                }
+                if !set.is_empty() {
+                    tracing::warn!(
+                        count = set.len(),
+                        "[security-response] restored paused workers from paused.json"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::warn!("[security-response] paused.json unreadable, ignored: {}", e);
+            }
+        }
     }
 
     /// Set ports.

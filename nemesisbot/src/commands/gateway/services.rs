@@ -647,9 +647,12 @@ pub(crate) async fn init_services(
                 }
             })
         });
-        // #53 安全事件流装配（W3 批一）：configure + SSE 出口注册 + digest
-        // 水泵。security feature 闸下（告警子系统随安全中间件裁剪）。
-        #[cfg(feature = "security")]
+        // 装配块（批）：security × compliance 双闸
+        //（批 0 编译裁剪 2026-12-06）——事件流/处置联动/基线循环/行为基线
+        // 消费 nemesis-security compliance 射程模块（alert/baseline/
+        // behavior）与 security_response（同双闸）。security-only 组合下
+        // 整块缺席（alert emit 点骑行 shim 恒静默）；降级泵在本块外恒开。
+        #[cfg(all(feature = "security", feature = "compliance"))]
         {
             let alerts_cfg = cfg
                 .security
@@ -692,6 +695,203 @@ pub(crate) async fn init_services(
                     }
                 }
             });
+            // 处置联动执行器（批一）：pre-rule tap 消费告警事件
+            //（内置规则只放 critical，HIGH 级触发面默认无规则命中——执行器
+            // 自带 enabled/阈值/窗口闸）。缺省全关（config
+            // security.response.enabled）。槽族：cluster 晚绑槽（身份事件
+            // 时刻现解析，cluster 动态 start/stop）+ 出站 DLP 槽同源（审计
+            // 链追加面 = security plugin 单例，Step 9b 已回填）。
+            // （模块闸 = 本块闸：security × compliance 双闸，批 0 编译裁剪）
+            crate::security_response::install(
+                config_path.clone(),
+                common::workspace_path(&home),
+                #[cfg(feature = "board")]
+                board_store.clone(),
+                #[cfg(feature = "cluster")]
+                bridge_cluster_slot.clone(),
+                ctx.skills_loader_arc.clone(),
+                ctx.outbound_dlp_slot.clone(),
+            );
+            // 环境基线核查循环（批二 2026-12-05）：启动延迟 15s 首跑
+            //（等 web/cluster 端口 bind——装配点早于 Step 17 web 启动，不宽限
+            // 会假警「声明端口未监听」）+ 周期循环（缺省 24h；0=缺省）。
+            // enabled=false 两路都不跑；WSAPI/CLI manual 不受闸（显式意志）。
+            // raw config 每轮现读（config.json 编辑热生效，与 tier 每轮重读
+            // 同纪律）；WARN 偏离经 run_baseline 内部漏斗接入 #53 事件流。
+            {
+                let baseline_cfg =
+                    nemesis_config::BaselineConfig::read_from(&config_path).unwrap_or_default();
+                if baseline_cfg.enabled {
+                    let b_home = home.clone();
+                    let b_ws = common::workspace_path(&home);
+                    let b_cfg_path = config_path.clone();
+                    let interval = baseline_cfg.effective_interval_secs();
+                    info!(
+                        "[Gateway] Security baseline checker started (first run in 15s, interval {interval}s)"
+                    );
+                    tokio::spawn(async move {
+                        let mut first_run = true;
+                        loop {
+                            if !terminal_loop_tick(
+                                terminal_cancel_token(),
+                                tokio::time::sleep(std::time::Duration::from_secs(if first_run {
+                                    15
+                                } else {
+                                    interval
+                                })),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            let trigger = if first_run {
+                                first_run = false;
+                                "startup"
+                            } else {
+                                "periodic"
+                            };
+                            let raw = std::fs::read_to_string(&b_cfg_path)
+                                .ok()
+                                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                                .unwrap_or(serde_json::Value::Null);
+                            #[cfg(feature = "sandbox")]
+                            let probe: Option<
+                                Box<nemesis_security::baseline::SandboxProbe>,
+                            > = {
+                                let hp = b_home.clone();
+                                Some(Box::new(move || {
+                                    let (s, d) = nemesis_sandbox::baseline_probe(&hp);
+                                    (
+                                        nemesis_security::baseline::CheckStatus::from_str_lossy(s),
+                                        d,
+                                    )
+                                }))
+                            };
+                            #[cfg(not(feature = "sandbox"))]
+                            let probe: Option<
+                                Box<nemesis_security::baseline::SandboxProbe>,
+                            > = None;
+                            let ws = b_ws.clone();
+                            let hm = b_home.clone();
+                            let run = tokio::task::spawn_blocking(move || {
+                                nemesis_security::baseline::run_baseline(
+                                    &ws,
+                                    &hm,
+                                    &raw,
+                                    trigger,
+                                    probe.as_deref(),
+                                )
+                            })
+                            .await;
+                            match run {
+                                Ok(r) => info!(
+                                    "[security-baseline] {} 轮完成: pass={} warn={} fail={} info={}",
+                                    trigger,
+                                    r.summary.pass,
+                                    r.summary.warn,
+                                    r.summary.fail,
+                                    r.summary.info
+                                ),
+                                Err(e) => warn!("[security-baseline] 执行任务中断: {e}"),
+                            }
+                        }
+                    });
+                } else {
+                    info!(
+                        "[Gateway] Security baseline checker disabled (security.baseline.enabled=false)"
+                    );
+                }
+            }
+            // 行为统计基线循环（2026-12-05）：审计链 → 7 天滚动基线
+            // → 阈值偏离告警。启动延迟 60s 首跑（启动期审计链尚在积累，且
+            // 避开装配 IO 风暴——样本闸只防告警不省 IO）+ 周期循环（缺省
+            // 1h；0=缺省）。enabled=false 两路都不跑；WSAPI/CLI manual 不受
+            // 闸（显式意志）。阈值配置每轮现读（config.json 编辑热生效）；
+            // 偏离经 run_behavior_baseline 内部接入 #53 事件流（Medium——
+            // 内置规则只放 critical，默认部署只进报告）。
+            {
+                let bb_cfg = nemesis_config::BehaviorBaselineConfig::read_from(&config_path)
+                    .unwrap_or_default();
+                if bb_cfg.enabled {
+                    let b_ws = common::workspace_path(&home);
+                    let b_cfg_path = config_path.clone();
+                    let interval = bb_cfg.effective_interval_secs();
+                    info!(
+                        "[Gateway] Behavior baseline analyzer started (first run in 60s, interval {interval}s)"
+                    );
+                    tokio::spawn(async move {
+                        let mut first_run = true;
+                        loop {
+                            if !terminal_loop_tick(
+                                terminal_cancel_token(),
+                                tokio::time::sleep(std::time::Duration::from_secs(if first_run {
+                                    60
+                                } else {
+                                    interval
+                                })),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            let trigger = if first_run {
+                                first_run = false;
+                                "startup"
+                            } else {
+                                "periodic"
+                            };
+                            let cfg =
+                                nemesis_config::BehaviorBaselineConfig::read_from(&b_cfg_path)
+                                    .unwrap_or_default();
+                            // 用户维度与全局共用同一份配置快照（先克隆——
+                            // cfg 随第一个闭包 move）。
+                            let cfg_u = cfg.clone();
+                            let ws = b_ws.clone();
+                            let run = tokio::task::spawn_blocking(move || {
+                                nemesis_security::behavior::run_behavior_baseline(
+                                    &ws, trigger, &cfg,
+                                )
+                            })
+                            .await;
+                            match run {
+                                Ok(r) => info!(
+                                    "[behavior-baseline] {} 轮完成: baseline_total={} today={} deviations={} immature={}",
+                                    trigger,
+                                    r.baseline.total,
+                                    r.today.total,
+                                    r.deviations.len(),
+                                    r.baseline_immature
+                                ),
+                                Err(e) => warn!("[behavior-baseline] 执行任务中断: {e}"),
+                            }
+                            // UEBA：同一 tick 顺序跑用户维度切片（同一份链
+                            // 家族读取的进程外重复成本可忽略——链文件已在 OS 页
+                            // 缓存；同 trigger 同报告目录族）。
+                            let ws = b_ws.clone();
+                            let run_u = tokio::task::spawn_blocking(move || {
+                                nemesis_security::behavior::run_user_behavior_baseline(
+                                    &ws, trigger, &cfg_u,
+                                )
+                            })
+                            .await;
+                            match run_u {
+                                Ok(r) => info!(
+                                    "[user-behavior-baseline] {} 轮完成: users={} deviations={} truncated={}",
+                                    trigger,
+                                    r.users_analyzed,
+                                    r.users.iter().map(|u| u.deviations.len()).sum::<usize>(),
+                                    r.truncated
+                                ),
+                                Err(e) => warn!("[user-behavior-baseline] 执行任务中断: {e}"),
+                            }
+                        }
+                    });
+                } else {
+                    info!(
+                        "[Gateway] Behavior baseline analyzer disabled (security.behavior_baseline.enabled=false)"
+                    );
+                }
+            }
         }
         // 降级泵：恒开（登记表空转成本 ≈ 一次空锁）。interval 首 tick 立即
         // 到达，登记表为空，零告警。
@@ -853,7 +1053,7 @@ pub(crate) async fn init_services(
                     }
                 });
 
-                // 资产盘点快照周期刷新（W1 #11+#6–10 AI-BOM）：启动即刷
+                // 资产盘点快照周期刷新（#11+#6–10 AI-BOM）：启动即刷
                 // 一次 + 每 `assets.inventory_refresh_secs` 刷一次（0 = 只
                 // 启动一次）。跑在 web bind 之后——RUNNING_APP_STATE 在
                 // start() 内先于 bind 落槽，此处 running_app_state() 必有

@@ -52,7 +52,7 @@ impl ModuleHandler for ChatHandler {
         data: Option<serde_json::Value>,
         ctx: &RequestContext,
     ) -> Result<Option<serde_json::Value>, String> {
-        // L2（devtool-upgrade 阶段 6）：WS chat 帧断线补拉——useWebSocket
+        // （devtool-upgrade 阶段 6） WS chat 帧断线补拉——useWebSocket
         // 重连点调用。只读 + 不依赖 AgentLoop（提前返回，不占 loop 句柄）。
         // session_id 必填；after_seq 缺省 0（重放窗口内全量）。
         // 环形缓冲按 **agent 会话键** 记录（chat_id 是连接级 id，重连即变；
@@ -123,7 +123,7 @@ impl ModuleHandler for ChatHandler {
         // 不持 guard 跨 await（compact 是分钟级 LLM 调用）。
         let agent_loop: Arc<AgentLoop> =
             crate::handlers::projects::resolve_session_loop(ctx, &session_key)?;
-        // M5（2026-09-05）：会话级 context 占用快照——只读，同走 AgentLoop
+        // （2026-09-05） 会话级 context 占用快照——只读，同走 AgentLoop
         // 的测量口径（与压缩压力同公式，见 loop.rs session_context_status）。
         if cmd == "context_status" {
             let status = agent_loop.session_context_status(&session_key);
@@ -199,7 +199,7 @@ impl ModuleHandler for ChatHandler {
                 "prompt_segment": result,
             })));
         }
-        // F1（devtool-upgrade 阶段 4）：plan/build 模式切换。与 /plan /build
+        // （devtool-upgrade 阶段 4） plan/build 模式切换。与 /plan /build
         // slash 走同一 `set_mode_with_event`（翻转 + ModeChanged 事件发布，
         // 前端徽标实时刷新）；chat_id 用发起连接级房间 id（`ctx.chat_id` =
         // `web:{连接id}`，即 SessionManager send_queue 的键——spawn/
@@ -224,10 +224,10 @@ impl ModuleHandler for ChatHandler {
                 "mode": mode.as_str(),
             })));
         }
-        // F1：当前模式只读查询（前端打开会话时初始化徽标用）。
+        // 当前模式只读查询（前端打开会话时初始化徽标用）。
         if cmd == "get_mode" {
             let mode = agent_loop.mode();
-            // W1 #1 用途登记联动建议：charter 声明只读用途 × build 模式
+            // 用途登记联动建议：charter 声明只读用途 × build 模式
             // → 提示建议切 plan（建议不是强制——闸门仍是 plan 模式本体；
             // workspace 未知/charter 缺席 = 不投影不撒谎）。
             let charter_hint =
@@ -240,7 +240,7 @@ impl ModuleHandler for ChatHandler {
                 "charter_hint": charter_hint,
             })));
         }
-        // G3（2026-11-09）：会话级思考强度 override。data.effort =
+        // （2026-11-09） 会话级思考强度 override。data.effort =
         // EFFORT_TIERS 七档之一（设置）| null / 缺省（清除回落 config
         // 模型级值）。仅内存态（重启清空）；按会话分键——同 loop
         // 其他会话不受牵连。生效点 = 下一轮 LLM 请求组装（chat_opts）。
@@ -271,7 +271,7 @@ impl ModuleHandler for ChatHandler {
                 "effort": agent_loop.session_effort(&session_key),
             })));
         }
-        // G3：会话强度 override 只读查询。effort=null = 未设置（生效值为
+        // 会话强度 override 只读查询。effort=null = 未设置（生效值为
         // config 模型级解析，前端下拉显示「默认」）。
         if cmd == "get_effort" {
             return Ok(Some(serde_json::json!({
@@ -293,7 +293,7 @@ impl ModuleHandler for ChatHandler {
                 "work": work,
             })));
         }
-        // P4（能力扩展 WS8）：steer/followUp 队列可观测——`chat.queue_status`
+        // （能力扩展 WS8） steer/followUp 队列可观测——`chat.queue_status`
         // 返回两条队列各几条（steer = next_step 插队，followUp = next_turn
         // 排队），前端徽标数据源。只读快照，与 `agent.inbox_status` 同源
         // 同口径（`InboxStatus` 单一真相源），字段名按 P19 契约语义命名；
@@ -387,7 +387,7 @@ impl ModuleHandler for ChatHandler {
                     .await?
             }
             "clear" => {
-                // L07（2026-11-01）孤儿卡配对清理：会话清空 = 该会话的请求
+                // （2026-11-01） 孤儿卡配对清理：会话清空 = 该会话的请求
                 // 已终局——同 loop responder 槽的未决审批卡定向关闭（trait
                 // 默认空实现 = 无审批面/非交互形态零开销；槽空静默跳过）。
                 if let Some(responder) = agent_loop.approval_responder() {
@@ -449,6 +449,6 @@ pub(crate) fn read_session_todos(
 #[cfg(test)]
 mod agt_tests;
 
-// P4（能力扩展 WS8）：chat.queue_status 契约测试（steer/followUp 计数面）。
+// （能力扩展 WS8） chat.queue_status 契约测试（steer/followUp 计数面）。
 #[cfg(test)]
 mod queue_status_tests;

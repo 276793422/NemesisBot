@@ -1,4 +1,4 @@
-//! WAL 崩溃注入 e2e（L8，2026-10-13 内部专项 T3）。
+//! WAL 崩溃注入 e2e（2026-10-13 内部专项 T3）。
 //!
 //! 真机全链验证 turn WAL 的「断头留痕 → 重启恢复 → 续轮闭合」：
 //!   ① WS chat.send（显式 session_id=walcrash）→ testai-wal-1.0 下发

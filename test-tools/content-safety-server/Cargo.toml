@@ -1,0 +1,28 @@
+[package]
+name = "content-safety-server"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[lib]
+name = "content_safety_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "content-safety-server"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+axum = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+clap = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+
+[lints]
+workspace = true

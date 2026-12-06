@@ -84,7 +84,7 @@ fn prune_caps_entries_by_confidence() {
 
 #[test]
 fn auto_entries_get_separate_bucket_cap() {
-    // G8：auto（固定规则产物）单独配额 AUTO_MAX_ENTRIES，不与反思条目
+    // auto（固定规则产物）单独配额 AUTO_MAX_ENTRIES，不与反思条目
     // 挤同一批名额。
     let mut p = UserProfile::default();
     for i in 0..15 {
@@ -1131,7 +1131,7 @@ fn manual_save_parse_errors_are_loud() {
     .unwrap();
 }
 
-/// D9 保护一：decay 跳过手动条目（恒 active）。
+/// 保护一：decay 跳过手动条目（恒 active）。
 #[test]
 fn decay_sweep_skips_manual_entries() {
     let mut p = UserProfile::default();
@@ -1147,7 +1147,7 @@ fn decay_sweep_skips_manual_entries() {
     assert_eq!(p.habits[1].status, STATUS_EXPIRED, "普通条目照常衰减过期");
 }
 
-/// D9 保护二：AI 反思改写目标排除手动条目。
+/// 保护二：AI 反思改写目标排除手动条目。
 #[test]
 fn apply_rewrite_excludes_manual_entries() {
     let mut p = UserProfile {
@@ -1164,7 +1164,7 @@ fn apply_rewrite_excludes_manual_entries() {
     assert_eq!(p.habits[0].content, "手写不动条目");
 }
 
-/// D9 保护三：兜底 upsert 撞手动条目 = 丢弃机器候选（不归并、不另建
+/// 保护三：兜底 upsert 撞手动条目 = 丢弃机器候选（不归并、不另建
 /// 同文重复行——手写已表达该习惯且更强，机器产物静默让位）。
 #[test]
 fn upsert_does_not_merge_into_manual_entry() {
@@ -1182,7 +1182,7 @@ fn upsert_does_not_merge_into_manual_entry() {
     assert_eq!(p.habits[0].hits, 0, "手动条目命中数不被机器候选膨胀");
 }
 
-/// D9 保护四：prune 手写桶优先保留（不参与截断）；auto 机器桶照常按
+/// 保护四：prune 手写桶优先保留（不参与截断）；auto 机器桶照常按
 /// 自有小配额截断（语义不变）。
 #[test]
 fn prune_keeps_handwritten_bucket_untruncated() {

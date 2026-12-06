@@ -133,6 +133,17 @@ forge = ["dep:nemesis-forge"]
 memory = ["dep:nemesis-memory"]
 workflow = ["dep:nemesis-workflow"]
 security = ["dep:nemesis-security", "nemesis-security/security", "dep:zip"]
+# 安全合规增强包（批 0 编译裁剪，2026-12-06）：射程 = security handler 的
+# W1-W6 命令段（response/baseline/behavior/user_behavior/endpoint/residency
+# 证据 + prompt_eval）与 persona handler 的 prompt_eval 挂点。裁剪态 =
+# 命令面退出注册表（commands() 清单随 cfg 收缩，L1/wsapi 文档闸联动）。
+# dep:nemesis-security = compliance-only 组合下 handler 引用增强域模块的
+# 依赖面（不带 security feature——8 层不在）；`nemesis-security/compliance`
+# 转发 = 增强域模块（baseline/behavior/endpoint_health 等）在依赖侧点亮
+# （workspace 声明 default-features=false，不转发 = 模块缺席 = E0433）；
+# `nemesis-utils/compliance` 转发 = persona handler 的 prompt_eval 挂点
+# （trigger_prompt_eval 在 nemesis-utils，compliance 射程）。
+compliance = ["dep:nemesis-security", "nemesis-security/compliance", "nemesis-utils/compliance"]
 # scanner：病毒扫描管理面（WSAPI scanner.* + Dashboard ScannerView 后端）。
 # implies security（第 7 层在 pipeline 内），并穿透 nemesis-security/scanner。
 scanner = ["security", "nemesis-security/scanner"]

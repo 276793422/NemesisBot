@@ -60,7 +60,7 @@ pub use nemesis_types::constants::SEMANTIC_ASSERT_ENV;
 /// 构造器家族的逃逸（构造器烤死 class；serde default 陷阱漏填；
 /// `..Default::default()` 漏填），当场抓。
 ///
-/// 收窄纪律（B3）：`sender=="system"` 单条过宽（真实平台用户 sender_id
+/// 收窄纪律：`sender=="system"` 单条过宽（真实平台用户 sender_id
 /// 可能恰为 "system"）——收窄为 `sender=="system" && channel=="system"`
 /// 组合 + `channel=="system"`（内部通道名，平台通道不用此名）+ 前缀/键。
 fn internal_shape_marker(msg: &InboundMessage) -> Option<String> {
@@ -338,7 +338,7 @@ impl MessageBus {
     /// 构造器家族的逃逸口（构造器烤死 class；`#[serde(default)]` 陷阱漏
     /// 填；手写字面量漏填）。检查**语义**而非写法——三条逃逸路都抓。
     ///
-    /// 处置（B2 显式开关，非 cfg!(test)）：panic 态（构造注入或 env）
+    /// 处置（显式开关，非 cfg!(test)）：panic 态（构造注入或 env）
     /// → panic 当场炸（回归当场现形）；默认 warn 态 → 限频一条（生产
     /// 兜底观测，不炸运行）。
     fn assert_inbound_semantics(&self, msg: &InboundMessage) {

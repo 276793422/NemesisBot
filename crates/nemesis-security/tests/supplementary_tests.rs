@@ -70,6 +70,7 @@ mod types_extra {
             pattern: "test".to_string(),
             action: "deny".to_string(),
             comment: String::new(),
+            ..Default::default()
         };
         let json = serde_json::to_string(&rule).unwrap();
         assert!(json.contains("test"));
@@ -230,6 +231,7 @@ mod auditor_extra {
             approved_at: None,
             denied_reason: None,
             force_approval: None,
+            ..Default::default()
         };
         assert_eq!(req.op_type, OperationType::FileRead);
         assert_eq!(req.target, "/tmp/test.txt");

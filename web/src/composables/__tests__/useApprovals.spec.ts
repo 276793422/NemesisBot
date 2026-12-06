@@ -517,4 +517,99 @@ describe('useApprovals', () => {
       expect(pendingApprovals.map(a => a.request_id)).toEqual(['late-1']),
     )
   })
+
+  // ---- #40 任务粒度授权（2026-12-05：task_scope 旗标透传）----
+  // 契约：规则写入只在后端 approved && always 时发生，`task_scope` 只收窄
+  // 作用域（会话键由后端从审批条目派生，客户端只送旗标）。前端镜像闸 =
+  // `always && taskScope` 才发旗标——不带 always 的悬空 task_scope 不上线。
+
+  it('#40: respondTo(r, true, true, undefined, true) → always + task_scope 双旗标 + toast 标注「仅本任务内」', async () => {
+    wsapiRequest.mockResolvedValue({ delivered: true })
+    const { respondTo, initApprovals } = useApprovals()
+    initApprovals()
+
+    await respondTo('r-task', true, true, undefined, true)
+    expect(wsapiRequest).toHaveBeenLastCalledWith('approval', 'respond', {
+      request_id: 'r-task',
+      approved: true,
+      always: true,
+      task_scope: true,
+    })
+    const ok = toasts.find(t => t.type === 'success')
+    expect(ok?.msg).toContain('仅本任务内')
+  })
+
+  it('#40: task_scope 不与 always 同用 → 不发悬空旗标（后端 approved&&always 才写规则）', async () => {
+    wsapiRequest.mockResolvedValue({ delivered: true })
+    const { respondTo, initApprovals } = useApprovals()
+    initApprovals()
+
+    // 批准本次（无 always）：旗标丢弃。
+    await respondTo('r-task-na', true, false, undefined, true)
+    expect(wsapiRequest).toHaveBeenLastCalledWith('approval', 'respond', {
+      request_id: 'r-task-na',
+      approved: true,
+      always: false,
+    })
+    // 拒绝（无 always）：旗标丢弃，note 照常。
+    await respondTo('r-task-rej', false, false, '不做', true)
+    expect(wsapiRequest).toHaveBeenLastCalledWith('approval', 'respond', {
+      request_id: 'r-task-rej',
+      approved: false,
+      always: false,
+      note: '不做',
+    })
+  })
+
+  it('#40: 既有调用形态零漂移——不带 task_scope 的 always 载荷无 task_scope 键 + 全局 toast', async () => {
+    wsapiRequest.mockResolvedValue({ delivered: true })
+    const { respondTo, initApprovals } = useApprovals()
+    initApprovals()
+
+    await respondTo('r-legacy', true, true)
+    expect(wsapiRequest).toHaveBeenLastCalledWith('approval', 'respond', {
+      request_id: 'r-legacy',
+      approved: true,
+      always: true,
+    })
+    const ok = toasts.find(t => t.type === 'success')
+    expect(ok?.msg).toBe('已批准并记住该规则')
+  })
+
+  it('#40: SSE payload 的 session_key 入列（镜像闸数据源）', () => {
+    const { pendingApprovals, initApprovals } = useApprovals()
+    initApprovals()
+    fireApproval(makePayload('r-sk', { session_key: 'agent:main:session:s-40' }))
+    expect(pendingApprovals[0].session_key).toBe('agent:main:session:s-40')
+    // 空串 = undefined（后端会降级成全局规则，前端镜像闸据此不给 🧷 钮）。
+    fireApproval(makePayload('r-sk-empty', { session_key: '' }))
+    expect(pendingApprovals[1].session_key).toBeUndefined()
+  })
+
+  it('#40: respondBatch(batch, true, true, undefined, true) → always + task_scope + toast 标注；拒绝路径不带旗标', async () => {
+    wsapiRequest.mockResolvedValue({ responded: 2, skipped: 0 })
+    const { respondBatch, initApprovals } = useApprovals()
+    initApprovals()
+
+    await respondBatch('batch-t', true, true, undefined, true)
+    expect(wsapiRequest).toHaveBeenLastCalledWith('approval', 'respond_batch', {
+      batch_id: 'batch-t',
+      approved: true,
+      always: true,
+      task_scope: true,
+    })
+    expect(toasts.some(t => t.type === 'success' && t.msg.includes('仅在本任务内记住'))).toBe(true)
+
+    toasts.length = 0
+    await respondBatch('batch-t2', false, false, '不做', true)
+    expect(wsapiRequest).toHaveBeenLastCalledWith('approval', 'respond_batch', {
+      batch_id: 'batch-t2',
+      approved: false,
+      always: false,
+      note: '不做',
+    })
+    // 全局整批批准（旧形态）toast 不带任务内注记。
+    await respondBatch('batch-t3', true, true)
+    expect(toasts.some(t => t.type === 'success' && t.msg.includes('本任务内'))).toBe(false)
+  })
 })

@@ -126,6 +126,7 @@ fn batch_permission_individual_operation_denied_after_summary_ok() {
             pattern: "*".into(),
             action: "allow".into(),
             comment: "cov allow summary".into(),
+            ..Default::default()
         }],
     );
     let mw = mw_with(auditor, PermissionPreset::Standard, "");

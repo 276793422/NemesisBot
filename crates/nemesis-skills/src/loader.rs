@@ -161,6 +161,12 @@ pub struct SkillsLoader {
     builtin_skills: PathBuf,
     enable_security: bool,
     linter: Option<SkillLinter>,
+    /// 禁用技能清单（#56 处置联动前置交付，2026-12-05）。在册名字从
+    /// 供给面（list_skills / load_skill → 技能上下文注入与技能族工具）
+    /// 过滤，load 返回 None = not-found 语义（诚实不存在，不暴露「被
+    /// 禁用」状态差异）。持久化真相源 = config.json
+    /// `agents.skills_disabled[]`（构造点播种 + 处置执行器追加）。
+    disabled: parking_lot::RwLock<std::collections::HashSet<String>>,
 }
 
 impl SkillsLoader {
@@ -173,6 +179,7 @@ impl SkillsLoader {
             builtin_skills: PathBuf::from(builtin_skills),
             enable_security: false,
             linter: None,
+            disabled: parking_lot::RwLock::new(std::collections::HashSet::new()),
         }
     }
 
@@ -180,6 +187,31 @@ impl SkillsLoader {
     pub fn enable_security(&mut self) {
         self.enable_security = true;
         self.linter = Some(SkillLinter::new());
+    }
+
+    /// 播种禁用清单（#56 前置交付，gateway 装配期一次：config.json
+    /// `agents.skills_disabled[]` → 内存态）。后续运行期增删走
+    /// [`Self::set_disabled`]。
+    pub fn seed_disabled(&self, names: &[String]) {
+        let mut set = self.disabled.write();
+        set.extend(names.iter().cloned());
+    }
+
+    /// 启停单个技能的禁用态（#56 disable_skill 动作写入点；恢复 =
+    /// `false` 摘除）。
+    pub fn set_disabled(&self, name: &str, disabled: bool) {
+        let mut set = self.disabled.write();
+        if disabled {
+            set.insert(name.to_string());
+        } else {
+            set.remove(name);
+        }
+    }
+
+    /// 当前禁用清单快照（WSAPI/投影用；顺序不保证，按名消费）。
+    pub fn disabled_skills(&self) -> Vec<String> {
+        let set = self.disabled.read();
+        set.iter().cloned().collect()
     }
 
     /// Run security scanning on a skill's content.
@@ -220,8 +252,10 @@ impl SkillsLoader {
     /// List all skills from workspace, global, and builtin directories.
     ///
     /// Workspace skills override global, which override builtin (by name).
+    /// 禁用清单内的技能不出现（#56 disable_skill 供给面过滤）。
     pub fn list_skills(&self) -> Vec<SkillInfo> {
         let mut skills = Vec::new();
+        let disabled = self.disabled.read().clone();
 
         // 1. Workspace skills (highest priority)
         self.scan_directory_into(
@@ -230,6 +264,7 @@ impl SkillsLoader {
             &mut skills,
             &HashSet::new(),
         );
+        skills.retain(|s| !disabled.contains(&s.name));
 
         // 2. Global skills - skipped if already present in workspace
         let workspace_names: HashSet<String> = skills
@@ -258,7 +293,12 @@ impl SkillsLoader {
     /// Load a single skill's content by name, stripping frontmatter.
     ///
     /// Priority order: workspace -> global -> builtin.
+    /// 禁用清单内的名字返回 None（= not-found 语义，#56 disable_skill
+    /// 供给面过滤——不暴露「被禁用」状态差异）。
     pub fn load_skill(&self, name: &str) -> Option<String> {
+        if self.disabled.read().contains(name) {
+            return None;
+        }
         // BUG-20261204-035：两级链接闸（技能目录 + SKILL.md 本体）——
         // read_to_string 跟随链接，界外全文曾直读进 LLM 注入。路径段
         // [a-z0-9_-] 等既有校验在 callers 侧，这里按链接面 fail-closed。

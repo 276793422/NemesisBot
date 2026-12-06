@@ -310,7 +310,7 @@ pub fn issue_to_view(
                 }),
             );
         }
-        // 人工触点投影（P1 看板层轻徽标）：最近一条触点（含终态——超时
+        // 人工触点投影（看板层轻徽标）：最近一条触点（含终态——超时
         // 横条要能显示「已按默认动作收口」）。轻量面不含 payload/audit/
         // human_input（重正文归工作台 workbench.get 单独取）；None 不插键
         // （无触点单 = undefined falsy，存量单零感）。

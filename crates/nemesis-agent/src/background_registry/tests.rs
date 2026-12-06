@@ -1158,7 +1158,7 @@ fn spawn_piped_shell(command: &str) -> (tokio::process::Child, Option<u32>) {
     (child, pid)
 }
 
-/// 收编（B43）生命周期：seed 先入缓冲（超时前输出不丢）、转发流可达
+/// 收编生命周期：seed 先入缓冲（超时前输出不丢）、转发流可达
 /// （收编后输出实时进注册表缓冲）、kill 树杀、终态 killed 如实。
 #[tokio::test]
 async fn adopt_exec_seed_forward_kill_lifecycle() {
@@ -1265,7 +1265,7 @@ async fn adopt_exec_rejects_when_full_and_all_running() {
     reg.kill(holder).await.unwrap();
 }
 
-/// exec 超时收编 e2e（B43）：ExecTool + 注册表装配 → 超时文本保持失败
+/// exec 超时收编 e2e：ExecTool + 注册表装配 → 超时文本保持失败
 /// 形态前缀（exec_output_passed 判定依赖），带 job_id 与四动词指引；
 /// 注册表恰一条在跑；seed（超时前 echo）进缓冲；kill 收尾。
 #[tokio::test]
@@ -1323,7 +1323,7 @@ async fn exec_timeout_adopts_into_registry_end_to_end() {
     assert_eq!(killed["killed"].as_bool(), Some(true));
 }
 
-/// exec 超时收编失败回落 e2e（B43）：注册表满员全在跑 → 超时文本保持
+/// exec 超时收编失败回落 e2e：注册表满员全在跑 → 超时文本保持
 /// 旧失败形态（进程被杀），带收编失败原因与残余输出；注册表不收垃圾。
 #[tokio::test]
 async fn exec_timeout_falls_back_to_kill_when_adopt_rejected() {
@@ -1432,7 +1432,7 @@ async fn tee_disabled_when_no_log_dir() {
     );
 }
 
-/// 收编同样 tee（B43 × 2026-11-22）：收编即建镜像文件 + seed 双写；转发
+/// 收编同样 tee（× 2026-11-22）：收编即建镜像文件 + seed 双写；转发
 /// 泵输出随 chunk 进镜像。
 #[tokio::test]
 async fn adopt_exec_teeds_seed_and_forwarded_output() {

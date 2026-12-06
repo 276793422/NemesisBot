@@ -35,5 +35,11 @@ tracing-subscriber = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
+[features]
+# 合规增强包内部闸（批 0 统一名；2026-12-06 批 4 起 web_fetch 来源归因
+# attribution 头消费）。默认关 = 裁剪态零行为变化（输出纯文本与现状逐
+# 字节一致）；nemesisbot security-compliance 转发开启。
+compliance = []
+
 [lints]
 workspace = true

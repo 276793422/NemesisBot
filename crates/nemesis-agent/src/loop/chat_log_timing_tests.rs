@@ -101,7 +101,7 @@ fn timing_log_path(session_key: &str) -> std::path::PathBuf {
     // 与断言读取，bootstrap（CRT 段）在增量链接下可能被丢弃（2026-11-19
     // 实证夹具写进真实 home），正确性不依赖它——在此收敛。
     crate::test_home::ensure_redirected();
-    // v3 双根感知（D21）：落盘侧定形分派真相源取路（append 后幂等复取）。
+    // v3 双根感知：落盘侧定形分派真相源取路（append 后幂等复取）。
     crate::chat_log::log_path(session_key)
 }
 

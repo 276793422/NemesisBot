@@ -101,14 +101,22 @@ impl ModuleHandler for ApprovalHandler {
                     .get("always")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                // 「🧷 本任务内允许」（#40 任务粒度回收）——always 的会话
+                // 作用域变体；缺键按 false（旧前端兼容）。作用域服务端从
+                // pending 条目 session_key 派生，客户端只送旗标。
+                let task_scope = data
+                    .get("task_scope")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 // 拒绝备注——缺键/非串按 None（approved=true 时被 manager 忽略）。
                 let note = data.get("note").and_then(|v| v.as_str()).map(String::from);
-                let result = responder.respond(request_id, approved, always, note)?;
+                let result = responder.respond(request_id, approved, always, task_scope, note)?;
                 tracing::info!(
-                    "[Web/WSAPI] approval.respond id={} approved={} always={} -> delivered={}",
+                    "[Web/WSAPI] approval.respond id={} approved={} always={} task_scope={} -> delivered={}",
                     request_id,
                     approved,
                     always,
+                    task_scope,
                     result
                 );
                 Ok(Some(serde_json::json!({
@@ -136,13 +144,22 @@ impl ModuleHandler for ApprovalHandler {
                     .get("always")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                // 「🧷 本任务内允许」（#40）：always 的会话作用域变体，
+                // 逐卡按各自 session_key 派生作用域；缺键按 false（旧前端
+                // 兼容）。
+                let task_scope = data
+                    .get("task_scope")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let note = data.get("note").and_then(|v| v.as_str()).map(String::from);
-                let result = responder.respond_batch(batch_id, approved, always, note)?;
+                let result =
+                    responder.respond_batch(batch_id, approved, always, task_scope, note)?;
                 tracing::info!(
-                    "[Web/WSAPI] approval.respond_batch batch={} approved={} always={} -> {}",
+                    "[Web/WSAPI] approval.respond_batch batch={} approved={} always={} task_scope={} -> {}",
                     batch_id,
                     approved,
                     always,
+                    task_scope,
                     result
                 );
                 Ok(Some(result))

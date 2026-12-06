@@ -19,7 +19,7 @@
 //! `paused`/`parked` 只能由**人**经 WSAPI/CLI 置/解——agent 工具面不含
 //! 暂停/恢复（防自锁死循环，计划钦定）。`parked` 由驱动器在预算耗尽或
 //! 目标会话缺席时自动置（诚实停车留痕，非静默）。`done` 由 agent
-//! `loop_finish` 置。`failed` 预留（P1 无生产写入点）。
+//! `loop_finish` 置。`failed` 预留（无生产写入点）。
 //!
 //! 预算三维（board.budget 先例，0=不限）：turns（唤醒次数）/ 墙钟
 //! （started_at 起算）/ tokens（usage 台账，宿主喂入）。耗尽 → parked。

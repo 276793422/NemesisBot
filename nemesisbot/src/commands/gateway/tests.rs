@@ -324,6 +324,7 @@ fn test_print_gateway_banner_long_token() {
 // 新增混合畸形断言钉「丢弃条目 WARN + 合法兄弟存活」。）
 // -------------------------------------------------------------------------
 
+#[cfg(feature = "security")]
 #[test]
 fn test_parse_security_rules_from_json() {
     let rules = crate::security_setup::parse_rules(
@@ -341,6 +342,7 @@ fn test_parse_security_rules_from_json() {
     assert_eq!(rules[1].action, "allow");
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn test_parse_security_rules_empty_array() {
     // 空数组 = 空规则集；非数组值（含调用点的 Null 占位）同样落空集。
@@ -360,6 +362,7 @@ fn test_parse_security_rules_empty_array() {
     );
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn test_parse_security_rules_missing_fields() {
     // 畸形条目（缺 pattern/action）全部丢弃——修复后丢弃伴随 WARN（段名+
@@ -375,6 +378,7 @@ fn test_parse_security_rules_missing_fields() {
     assert!(rules.is_empty()); // Both fields required
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn test_parse_security_rules_malformed_entries_warn_and_skip_valid_siblings() {
     // BUG-20261124-039 回归锁：畸形条目（非字符串 pattern/action）逐条
@@ -456,6 +460,7 @@ fn test_load_scanner_full_config_invalid_json() {
 // Security config loading tests
 // -------------------------------------------------------------------------
 
+#[cfg(feature = "security")]
 #[test]
 fn test_load_security_rules_missing_file() {
     let plugin = Arc::new(nemesis_security::pipeline::SecurityPlugin::new(
@@ -470,6 +475,7 @@ fn test_load_security_rules_missing_file() {
 
 /// 缺失自愈：配置不存在 → 按平台模板落盘且内容合法；
 /// 已存在（用户改过）→ 绝不覆盖。
+#[cfg(feature = "security")]
 #[test]
 fn test_ensure_security_config_self_heals_and_never_overwrites() {
     let dir = std::env::temp_dir().join(format!(
@@ -499,6 +505,7 @@ fn test_ensure_security_config_self_heals_and_never_overwrites() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn test_load_security_rules_valid_config() {
     let plugin = Arc::new(nemesis_security::pipeline::SecurityPlugin::new(
@@ -526,6 +533,7 @@ fn test_load_security_rules_valid_config() {
     crate::security_setup::load_security_rules(&plugin, &path);
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn test_load_security_rules_with_append() {
     let plugin = Arc::new(nemesis_security::pipeline::SecurityPlugin::new(
@@ -544,6 +552,7 @@ fn test_load_security_rules_with_append() {
     crate::security_setup::load_security_rules(&plugin, &path);
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn test_load_security_rules_invalid_json() {
     let plugin = Arc::new(nemesis_security::pipeline::SecurityPlugin::new(
@@ -559,6 +568,7 @@ fn test_load_security_rules_invalid_json() {
 /// 无上下文 LLM 命令审计：`guardian_mode` 裸 JSON 键经
 /// load_security_rules 注入 plugin——键存在才注入（缺键 = 空 = off），
 /// 大小写归一；装配点（set_judge 闸）与消费点同读这一份。
+#[cfg(feature = "security")]
 #[test]
 fn test_load_security_rules_injects_guardian_mode() {
     // 键存在（含大小写/空白）→ 注入 + 归一。
@@ -644,6 +654,7 @@ fn test_security_templates_dir_rules_key_and_catchall() {
 /// exec 规则必须覆盖递归删除变体：`rm -rf <path>` / `rm -r <path>` /
 /// `rm -fr <path>` 在 windows/linux/darwin 模板下必须命中 deny 规则
 /// （F-：旧模板只 deny `rm -rf /*` 字面前缀，`rm -r` 直落 allow）。
+#[cfg(feature = "security")]
 #[test]
 fn test_security_templates_exec_recursive_rm_covered() {
     let cases: &[(&str, &str, &str)] = &[
@@ -821,6 +832,7 @@ fn test_security_templates_batch2_policy_keys_and_section_layout() {
 
 /// 历史键名 `directory_rules` 必须按 `dir_rules` 别名生效（F- 兼容
 /// 臂：存量部署的旧模板不因改名而整段失效）。
+#[cfg(feature = "security")]
 #[test]
 fn test_load_security_rules_directory_rules_legacy_alias() {
     let plugin = Arc::new(nemesis_security::pipeline::SecurityPlugin::new(
@@ -854,6 +866,7 @@ fn test_load_security_rules_directory_rules_legacy_alias() {
         approved_at: None,
         denied_reason: None,
         force_approval: None,
+        ..Default::default()
     };
     // 白名单放行（证明规则真的装进了 DirDelete，而非整段失明落 default deny）。
     let (allowed_tmp, err, _) = plugin.auditor().request_permission(&mk("/workspace/tmp/a"));
@@ -868,6 +881,7 @@ fn test_load_security_rules_directory_rules_legacy_alias() {
 // 死键 bug 的回归测试）
 // -------------------------------------------------------------------------
 
+#[cfg(feature = "security")]
 #[test]
 fn test_apply_security_layer_switches_all_off() {
     let json = serde_json::json!({
@@ -888,6 +902,7 @@ fn test_apply_security_layer_switches_all_off() {
     assert!(cfg.dlp_enabled);
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn test_apply_security_layer_switches_absent_keys_keep_defaults() {
     // 只有 dlp 段（合法形状）：其余 layer 开关保持默认全开
@@ -900,6 +915,7 @@ fn test_apply_security_layer_switches_absent_keys_keep_defaults() {
     assert!(cfg.ssrf_enabled);
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn test_apply_security_layer_switches_ssrf_allowed_hosts() {
     // 白名单接线（connector e2e 实需）：allowed_hosts 是放行
@@ -926,6 +942,7 @@ fn test_apply_security_layer_switches_ssrf_allowed_hosts() {
     assert!(cfg.ssrf_allowed_hosts.is_empty());
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn test_apply_security_layer_switches_no_layers_section() {
     // 完全没有 layers 段（最小配置文件）：不 panic、不改任何值
@@ -935,6 +952,7 @@ fn test_apply_security_layer_switches_no_layers_section() {
     assert!(cfg.ssrf_enabled && cfg.injection_enabled);
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn test_apply_security_layer_switches_partial_override() {
     // 只关 ssrf，其余默认开（e2e 的实际形状）
@@ -949,6 +967,7 @@ fn test_apply_security_layer_switches_partial_override() {
 
 // CFG-06（死键接线）：注入阈值 layers.injection.extra.threshold
 // 此前构造期从未读取（恒 Default 0.7），只在 reload 里读后丢弃。
+#[cfg(feature = "security")]
 #[test]
 fn test_apply_security_layer_switches_injection_threshold_wired() {
     let json = serde_json::json!({
@@ -959,6 +978,7 @@ fn test_apply_security_layer_switches_injection_threshold_wired() {
     assert_eq!(cfg.injection_threshold, 0.9);
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn test_apply_security_layer_switches_injection_threshold_out_of_range_rejected() {
     let json = serde_json::json!({
@@ -976,6 +996,7 @@ fn test_apply_security_layer_switches_injection_threshold_out_of_range_rejected(
 // 校准漏接 = 部署扩展名单命中报 allow（假 FN）/扫描开关失真（假 FP））
 // -------------------------------------------------------------------------
 
+#[cfg(feature = "security")]
 #[test]
 fn test_apply_preexec_scan_enabled_false_passthrough() {
     let json = serde_json::json!({"preexec_scan_enabled": false});
@@ -987,6 +1008,7 @@ fn test_apply_preexec_scan_enabled_false_passthrough() {
     );
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn test_apply_preexec_scan_enabled_true_overrides_current() {
     // 已被置假的当前值被显式 true 覆盖（对称透传）
@@ -997,6 +1019,7 @@ fn test_apply_preexec_scan_enabled_true_overrides_current() {
     assert!(cfg.preexec_scan_enabled);
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn test_apply_preexec_scan_enabled_absent_or_non_bool_keeps_default() {
     // 缺键：保持 Default true（不能被误关）
@@ -1011,6 +1034,7 @@ fn test_apply_preexec_scan_enabled_absent_or_non_bool_keeps_default() {
     assert!(cfg.preexec_scan_enabled);
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn test_apply_sensitive_read_names_array_parsed() {
     let json = serde_json::json!({"sensitive_read_names": ["deploy_key.md", "secrets.env"]});
@@ -1022,6 +1046,7 @@ fn test_apply_sensitive_read_names_array_parsed() {
     );
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn test_apply_sensitive_read_names_absent_or_non_array_keeps_current() {
     // 缺键：保持 Default 空（Matcher 内置名单恒在，扩展名单为空）
@@ -1036,6 +1061,7 @@ fn test_apply_sensitive_read_names_absent_or_non_array_keeps_current() {
     assert!(cfg.sensitive_read_names.is_empty());
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn test_apply_sensitive_read_names_non_string_entries_filtered() {
     // 非字符串条目忽略（不炸、不污染）
@@ -1045,6 +1071,7 @@ fn test_apply_sensitive_read_names_non_string_entries_filtered() {
     assert_eq!(cfg.sensitive_read_names, vec!["wallet_seed.md".to_string()]);
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn test_apply_sensitive_read_names_empty_array_does_not_override() {
     // 空数组不覆盖已有扩展名单（与旧行为一致：Default 空表不折腾）
@@ -2442,6 +2469,7 @@ fn test_approval_action_missing_defaults_rejected() {
 // Security rules with all operation types
 // -------------------------------------------------------------------------
 
+#[cfg(feature = "security")]
 #[test]
 fn test_load_security_rules_with_process_rules() {
     let plugin = Arc::new(nemesis_security::pipeline::SecurityPlugin::new(
@@ -2462,6 +2490,7 @@ fn test_load_security_rules_with_process_rules() {
     // Verify no panic
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn test_load_security_rules_with_network_rules() {
     let plugin = Arc::new(nemesis_security::pipeline::SecurityPlugin::new(
@@ -2480,6 +2509,7 @@ fn test_load_security_rules_with_network_rules() {
     crate::security_setup::load_security_rules(&plugin, &path);
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn test_load_security_rules_with_hardware_rules() {
     let plugin = Arc::new(nemesis_security::pipeline::SecurityPlugin::new(
@@ -2498,6 +2528,7 @@ fn test_load_security_rules_with_hardware_rules() {
     crate::security_setup::load_security_rules(&plugin, &path);
 }
 
+#[cfg(feature = "security")]
 #[test]
 fn test_load_security_rules_with_registry_rules() {
     let plugin = Arc::new(nemesis_security::pipeline::SecurityPlugin::new(

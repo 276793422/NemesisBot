@@ -605,6 +605,7 @@ async fn mcp_discover_stdio_command_hits_process_deny_rule_e2e() {
                 pattern: "remove-item*".to_string(),
                 action: "deny".to_string(),
                 comment: "no Remove-Item via discovery probe".to_string(),
+                ..Default::default()
             }],
             ..Default::default()
         },

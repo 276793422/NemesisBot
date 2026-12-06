@@ -892,7 +892,7 @@ pub(super) fn inject_spawn_fn(
                                 // 子代理可见性：会话键/注册表 id 同键；取消
                                 // 令牌直达执行链（注册表 cancel 面）。
                                 session_key_override: Some(registry_id.clone()),
-                                // v3 批次 3（B7）：报文归因随父会话——合成
+                                // v3 批次 3：报文归因随父会话——合成
                                 // ConversationStart 用父键路由，LLM 报文落
                                 // 父会话 home/llm/ 的 `_subagent` 轮目录。
                                 log_session_key: Some(parent_session_key.clone()),
@@ -1024,7 +1024,7 @@ pub(super) fn inject_spawn_fn(
                                         // 子代理可见性：会话键/注册表 id 同键；
                                         // 取消令牌直达执行链；完成状态自动收尾。
                                         session_key_override: Some(bg_registry_id.clone()),
-                                        // v3 批次 3（B7）：后台子代理报文归因同
+                                        // v3 批次 3：后台子代理报文归因同
                                         // 前台——随父会话（`_subagent` 轮目录）。
                                         log_session_key: Some(bg_parent_session_key.clone()),
                                         cancel_token: Some(bg_cancel_token.clone()),
@@ -1706,7 +1706,7 @@ pub(super) fn memory_manager_for_data_dir(
             &shared.workspace_dir().join("config"),
         ),
     );
-    // #47 记忆投毒隔离：命名空间/项目域与主 workspace 同源双信号内容闸
+    // 记忆投毒隔离：命名空间/项目域与主 workspace 同源双信号内容闸
     //（项目域不旁路）。
     #[cfg(feature = "security")]
     crate::memory_content_gate::install_content_gate(&mgr, &shared.workspace_dir());

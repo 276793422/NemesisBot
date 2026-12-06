@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
 import { uploadConfigZip, downloadConfigExport } from '../composables/useConfigBackup'
+import { on, off } from '../composables/useSSE'
 
 // 安全总览页（十层页面化 2026-11-10；⑪⑫⑬ 编号 2026-11-14 拍板；
 // 2026-11-21 重指：⑬=危险闸，凭据隔离撤号列尾）：
@@ -209,6 +210,266 @@ function modeLabel(mode: unknown): string {
   return String(mode ?? '--')
 }
 
+// ── #60 安全态势段（W3 批一收尾 2026-12-05）：趋势 / 计数 / 时间线 /
+// 处置联动 / 端点占位。数据全部来自 security.overview 新增段（零新增
+// 命令）；事件时间线初值 = events_timeline（jsonl 回放），SSE
+// security_alert 实时 prepend（与 AppLayout 告警条同源载荷）。 ──
+const alerts = computed(() => overview.value?.alerts ?? { total: 0, by_kind: {}, by_level: {}, by_day: {} })
+const trends = computed<any[]>(() => overview.value?.trends?.days ?? [])
+const quarantine = computed(() => overview.value?.quarantine ?? { available: false, count: null })
+const evalInfo = computed(() => overview.value?.eval ?? { total_reports: 0, by_conclusion: {}, latest: null })
+const responseActions = computed<any[]>(() => overview.value?.response_actions ?? [])
+const endpoint = computed(() => overview.value?.endpoint ?? { available: false, note: '' })
+// 合规增强包门控（批 0 编译裁剪 2026-12-06）：VITE_FEATURE_SECURITY_COMPLIANCE
+// !== 'false' = 默认包含；customize 裁剪态（'false'）下 W3-W6 增量面板
+//（端点健康 + 处置联动）tree-shake 掉，基础视图保留。
+const complianceEnabled = import.meta.env.VITE_FEATURE_SECURITY_COMPLIANCE !== 'false'
+// ── #13 模型端点健康（W3 批二 2026-12-05）：动态失败率快照（overview
+// endpoint.health 段，LLM 主通道调用出口埋点自动积累）+ 按需静态探测
+// （endpoint.probe：scheme 面 + 可达性）。──
+const endpointModels = computed<any[]>(() => endpoint.value?.health?.models ?? [])
+const endpointProbing = ref(false)
+const endpointProbeResult = ref<any>(null)
+
+async function probeEndpoint() {
+  endpointProbing.value = true
+  try {
+    endpointProbeResult.value = await request('security', 'endpoint.probe')
+  } catch (e: any) {
+    toast.error('端点探测失败: ' + e)
+  } finally {
+    endpointProbing.value = false
+  }
+}
+
+function endpointStatusLabel(s?: string): string {
+  return s === 'pass' ? '正常' : s === 'warn' ? '明文' : s === 'fail' ? '异常' : '信息'
+}
+
+function endpointStatusTone(s?: string): string {
+  if (s === 'pass') return 'tone-on'
+  if (s === 'warn') return 'tone-warn'
+  if (s === 'fail') return 'tone-off'
+  return 'tone-na'
+}
+// ── 国标批 3（2026-12-06）：投诉举报通道（6.4）+ 服务透明度公开页（6.2）。
+// 数据面 = feedback.* / transparency.* WSAPI；裁剪态（compliance off）模块
+// 整体缺席，本段 UI 随 v-if="complianceEnabled" 编译期剔除。──
+interface FeedbackEntry {
+  id: string
+  category: string
+  content: string
+  source: string
+  status: string
+  created_ts_ms: number
+  deadline_ts_ms: number
+  resolved_ts_ms: number | null
+  note: string | null
+  overdue: boolean
+}
+const feedbackEntries = ref<FeedbackEntry[]>([])
+const feedbackStats = ref<{ total: number; pending: number; overdue: number }>({
+  total: 0,
+  pending: 0,
+  overdue: 0,
+})
+const feedbackDeadline = ref(72)
+const fbCategory = ref('投诉')
+const fbContent = ref('')
+const fbSubmitting = ref(false)
+
+async function loadFeedback() {
+  try {
+    const [list, cfg] = await Promise.all([
+      request('feedback', 'list'),
+      request('feedback', 'config_get'),
+    ])
+    feedbackStats.value = {
+      total: list?.total ?? 0,
+      pending: list?.pending ?? 0,
+      overdue: list?.overdue ?? 0,
+    }
+    feedbackEntries.value = list?.entries ?? []
+    feedbackDeadline.value = cfg?.deadline_hours ?? 72
+  } catch {
+    // feedback 模块缺席（裁剪态）——面板不渲染，静默即可
+  }
+}
+
+async function submitFeedback() {
+  const content = fbContent.value.trim()
+  if (!content) return
+  fbSubmitting.value = true
+  try {
+    await request('feedback', 'submit', { category: fbCategory.value, content })
+    fbContent.value = ''
+    toast.success('投诉已受理，台账已留痕')
+    await loadFeedback()
+  } catch (e: any) {
+    toast.error('提交失败: ' + e)
+  } finally {
+    fbSubmitting.value = false
+  }
+}
+
+async function resolveFeedback(e: FeedbackEntry) {
+  const note = window.prompt(`处置注记（${e.id}，可空）`) ?? ''
+  try {
+    await request('feedback', 'resolve', { id: e.id, note: note.trim() || undefined })
+    toast.success(`${e.id} 已处置`)
+    await loadFeedback()
+  } catch (err: any) {
+    toast.error('处置失败: ' + err)
+  }
+}
+
+async function saveDeadline() {
+  const hours = Number(feedbackDeadline.value)
+  if (!Number.isFinite(hours) || hours < 1 || hours > 8760) {
+    toast.error('处理时限须在 1..=8760 小时内')
+    return
+  }
+  try {
+    await request('feedback', 'config_set', { deadline_hours: hours })
+    toast.success(`处理时限已更新为 ${hours} 小时（只影响新受理单）`)
+  } catch (e: any) {
+    toast.error('保存失败: ' + e)
+  }
+}
+
+const transparency = ref<any>({
+  enabled: false,
+  service_name: '',
+  operator: '',
+  contact: '',
+  statement: '',
+  ai_disclosure: '',
+  data_retention: '',
+  updated_at: '',
+})
+const tpSaving = ref(false)
+
+async function loadTransparency() {
+  try {
+    transparency.value = (await request('transparency', 'get')) || transparency.value
+  } catch {
+    // transparency 模块缺席（裁剪态）——面板不渲染，静默即可
+  }
+}
+
+async function saveTransparency() {
+  tpSaving.value = true
+  try {
+    transparency.value = await request('transparency', 'set', {
+      enabled: !!transparency.value.enabled,
+      service_name: transparency.value.service_name ?? '',
+      operator: transparency.value.operator ?? '',
+      contact: transparency.value.contact ?? '',
+      statement: transparency.value.statement ?? '',
+      ai_disclosure: transparency.value.ai_disclosure ?? '',
+      data_retention: transparency.value.data_retention ?? '',
+    })
+    toast.success(
+      transparency.value.enabled
+        ? '已保存——公开页已开启：GET /api/transparency（无需登录）'
+        : '已保存——公开页保持关闭（端点 404）',
+    )
+  } catch (e: any) {
+    toast.error('保存失败: ' + e)
+  } finally {
+    tpSaving.value = false
+  }
+}
+
+const loopGovernance = computed(() => Number(alerts.value.by_kind?.loop_governance ?? 0))
+
+const KIND_LABELS: Record<string, string> = {
+  pipeline_intercept: '管线拦截',
+  outbound_rescan_hit: '出站重扫命中',
+  approval_denied: '审批拒绝',
+  approval_timeout: '审批超时',
+  loop_governance: '循环治理',
+  estop_triggered: '急停触发',
+  estop_released: '急停释放',
+  memory_quarantine: '记忆隔离',
+  mcp_preinstall_risk: 'MCP 装前风险',
+  chain_verify_failed: '链校验失败',
+  baseline_drift: '环境基线漂移',
+  model_endpoint_degradation: '端点劣化',
+}
+
+function kindLabel(k: unknown): string {
+  const s = String(k ?? '')
+  return KIND_LABELS[s] || s || '--'
+}
+
+function levelTone(v: unknown): string {
+  if (v === 'critical') return 'tone-off'
+  if (v === 'high' || v === 'medium') return 'tone-warn'
+  return 'tone-na'
+}
+
+function conclusionTone(c: unknown): string {
+  if (c === 'risk') return 'tone-off'
+  if (c === 'safe') return 'tone-on'
+  return 'tone-na'
+}
+
+interface TimelineRow {
+  ts: number | string | null
+  kind: string
+  level: string
+  tool: string
+  summary: string
+}
+
+const timeline = ref<TimelineRow[]>([])
+const MAX_TIMELINE = 30
+
+function rowOf(v: any): TimelineRow {
+  return {
+    ts: v?.ts ?? null,
+    kind: String(v?.kind ?? ''),
+    level: String(v?.level ?? ''),
+    tool: String(v?.tool ?? v?.tool_name ?? ''),
+    summary: String(v?.summary ?? ''),
+  }
+}
+
+function fmtTimelineTs(ts: unknown): string {
+  if (typeof ts === 'number') return new Date(ts).toLocaleString('zh-CN')
+  return formatDate(typeof ts === 'string' ? ts : undefined)
+}
+
+function trendHeight(d: any): string {
+  const max = Math.max(1, ...trends.value.map((x) => x.total ?? 0))
+  const pct = ((d.total ?? 0) / max) * 100
+  return `${Math.max(pct, d.total ? 6 : 2)}%`
+}
+
+function trendDeniedHeight(d: any): string {
+  if (!d.total) return '0%'
+  return `${Math.min(100, ((d.denied ?? 0) / d.total) * 100)}%`
+}
+
+function shortDay(date: unknown): string {
+  const s = String(date ?? '')
+  return s.length >= 10 ? s.slice(5) : s || '--'
+}
+
+// SSE 实时 prepend（载荷字段与 useSecurityAlerts 同源；仅时间线展示，
+// 不动告警条）。cap 与后端 events_timeline 一致 = 30。命名 handler +
+// 挂载注册 / 卸载摘除（TiangongView 同款——setup 期裸注册会在导航去回
+// 时累积死 handler）。
+function onSecurityAlert(data: any) {
+  if (!data || typeof data !== 'object' || !data.kind) return
+  timeline.value.unshift(rowOf({ ...data, ts: Date.now() }))
+  if (timeline.value.length > MAX_TIMELINE) timeline.value.pop()
+}
+
+onMounted(() => on('security_alert', onSecurityAlert))
+onUnmounted(() => off('security_alert', onSecurityAlert))
+
 // ── 审计链校验（logs 模块；层页同款按钮）──────────────────────────────
 const chainVerifyResult = ref<any>(null)
 const chainVerifying = ref(false)
@@ -249,6 +510,7 @@ async function saveConfig() {
 async function loadOverview() {
   try {
     overview.value = (await request('security', 'overview')) || {}
+    timeline.value = ((overview.value?.events_timeline ?? []) as any[]).map(rowOf)
   } catch { /* ignore */ }
 }
 
@@ -454,6 +716,8 @@ async function stopAgent() {
 
 onMounted(async () => {
   await Promise.all([loadOverview(), loadConfig(), loadLevel(), loadAgentStatus()])
+  // 国标批 3：投诉台账 + 透明度配置（裁剪态模块缺席 → load 内部静默 catch）
+  await Promise.all([loadFeedback(), loadTransparency()])
   loading.value = false
 })
 </script>
@@ -675,6 +939,7 @@ onMounted(async () => {
               <div class="hint" data-test="overview-chain-result">
                 <template v-if="chainVerifyResult">
                   {{ chainVerifyResult.valid ? `✅ 通过（${chainVerifyResult.total_segments ?? 0} 段未被改写）` : `❌ 失败：首破段 #${chainVerifyResult.first_broken_index ?? '?'} · 破坏 ${chainVerifyResult.broken_count ?? '?'} 段` }}
+                  <span v-if="chainVerifyResult.note" class="chain-note">ℹ️ {{ chainVerifyResult.note }}</span>
                 </template>
                 <template v-else>审计事件 {{ intercepts.total }} 条 / 拦截 {{ intercepts.denied }} 条（最近 100 条见⑧ 审计链页）</template>
               </div>
@@ -684,6 +949,227 @@ onMounted(async () => {
                 </span>
               </div>
               <div class="hint" style="margin-top: var(--space-1);" v-if="layers.default_action">默认姿态（未命中规则）：{{ layers.default_action }}</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- #60 安全态势（W3 批一收尾）：趋势 / 计数 / 事件时间线 / 处置联动 -->
+        <div class="overview-grid" style="margin-top: var(--space-4);" data-test="situation-section">
+          <div class="card">
+            <div class="card-header"><h3>近 7 天审计趋势</h3></div>
+            <div class="card-body">
+              <div class="trend-chart" data-test="trend-chart">
+                <div v-for="d in trends" :key="d.date" class="trend-col">
+                  <div class="trend-bar-wrap">
+                    <div
+                      class="trend-bar"
+                      :style="{ height: trendHeight(d) }"
+                      :title="`${d.date}：${d.total} 事件 / ${d.denied} 拦截`"
+                    >
+                      <div class="trend-denied" :style="{ height: trendDeniedHeight(d) }"></div>
+                    </div>
+                  </div>
+                  <div class="trend-label">{{ shortDay(d.date) }}</div>
+                  <div class="trend-count">{{ d.total }}</div>
+                </div>
+              </div>
+              <div class="hint">审计事件按日计数（柱内深色段 = 拦截/拒绝）；明细见⑧ 审计链页</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><h3>安全计数</h3></div>
+            <div class="card-body">
+              <div class="stat-strip" data-test="stat-strip">
+                <div class="stat-tile">
+                  <div class="stat-val" data-test="stat-alerts">{{ alerts.total }}</div>
+                  <div class="stat-key">安全告警</div>
+                </div>
+                <div class="stat-tile">
+                  <div class="stat-val" :class="{ 'stat-hot': loopGovernance > 0 }" data-test="stat-loopgov">{{ loopGovernance }}</div>
+                  <div class="stat-key">熔断硬停</div>
+                </div>
+                <div class="stat-tile">
+                  <div class="stat-val" :class="{ 'stat-hot': quarantine.available && quarantine.count > 0 }" data-test="stat-quarantine">
+                    {{ quarantine.available ? quarantine.count : '--' }}
+                  </div>
+                  <div class="stat-key">隔离在押</div>
+                </div>
+                <div class="stat-tile">
+                  <div class="stat-val" data-test="stat-eval">{{ evalInfo.total_reports }}</div>
+                  <div class="stat-key">eval 报告</div>
+                </div>
+              </div>
+              <div v-if="evalInfo.total_reports > 0" class="hint">
+                最新评估：
+                <span class="layer-status" :class="conclusionTone(evalInfo.latest?.conclusion)">{{ evalInfo.latest?.conclusion || '未知' }}</span>
+                <span class="mono" style="margin-left: var(--space-2);">{{ evalInfo.latest?.dir || '' }}</span>
+              </div>
+              <template v-if="complianceEnabled">
+              <div class="hint" style="margin-top: var(--space-2); display: flex; align-items: center; gap: var(--space-2);">
+                <span>模型端点健康</span>
+                <button class="btn btn-sm" data-test="endpoint-probe" :disabled="endpointProbing" @click="probeEndpoint">
+                  {{ endpointProbing ? '探测中…' : '探测端点' }}
+                </button>
+              </div>
+              <div v-if="!endpoint.available" class="hint" data-test="endpoint-unavailable">端点监控不可用</div>
+              <template v-else>
+                <div v-if="endpointModels.length === 0" class="hint" data-test="endpoint-empty">
+                  监控中——尚无调用样本（主通道发起后自动积累；突发劣化 >30% 会进安全事件流）
+                </div>
+                <div v-for="m in endpointModels" :key="m.model" class="tl-row" data-test="endpoint-row">
+                  <span class="layer-status" :class="m.degraded_watch ? 'tone-warn' : 'tone-on'">
+                    {{ m.degraded_watch ? '劣化' : '正常' }}
+                  </span>
+                  <span class="tl-detail mono" :title="m.model">{{ m.model }}</span>
+                  <span class="tl-reason">{{ m.total }} 次调用 / 失败 {{ m.fail }} / 最近失败率 {{ Math.round((m.recent_fail_rate ?? 0) * 100) }}%</span>
+                  <span v-if="m.degraded_watch" class="tl-ts">{{ m.last_alert_secs_ago != null ? `${m.last_alert_secs_ago}s 前告警` : '' }}</span>
+                </div>
+              </template>
+              <template v-if="endpointProbeResult">
+                <div data-test="probe-result">
+                  <div class="hint" style="margin-top: var(--space-2);">静态探测（{{ endpointProbeResult.endpoints?.length ?? 0 }} 端点）</div>
+                  <div v-for="e in endpointProbeResult.endpoints ?? []" :key="e.api_base || '(none)'" class="tl-row" data-test="probe-row">
+                    <span class="layer-status" :class="endpointStatusTone(e.tls?.status)">{{ endpointStatusLabel(e.tls?.status) }}</span>
+                    <span class="layer-status" :class="endpointStatusTone(e.reachability?.status)">{{ endpointStatusLabel(e.reachability?.status) }}</span>
+                    <span class="tl-detail mono" :title="e.api_base">{{ e.api_base || '(未配置 api_base)' }}</span>
+                    <span class="tl-reason">{{ (e.tls?.detail || '') + '；' + (e.reachability?.detail || '') }}</span>
+                  </div>
+                </div>
+              </template>
+              </template>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>安全事件时间线</h3>
+              <span class="hint" style="margin: 0;">{{ timeline.length }} 条 · 实时</span>
+            </div>
+            <div class="card-body timeline-body">
+              <div v-if="timeline.length === 0" class="hint" data-test="timeline-empty">暂无安全事件——告警流静默即常态</div>
+              <div v-for="(e, i) in timeline" :key="(String(e.ts) || '') + '-' + i" class="tl-row" data-test="timeline-row">
+                <span class="layer-status" :class="levelTone(e.level)">{{ e.level || '--' }}</span>
+                <span class="tl-kind">{{ kindLabel(e.kind) }}</span>
+                <span class="tl-detail mono">{{ e.tool ? `[${e.tool}] ` : '' }}{{ e.summary || '--' }}</span>
+                <span class="tl-ts">{{ fmtTimelineTs(e.ts) }}</span>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="complianceEnabled" class="card">
+            <div class="card-header"><h3>处置联动</h3></div>
+            <div class="card-body">
+              <div v-if="responseActions.length === 0" class="hint" data-test="actions-empty">
+                暂无处置记录——处置联动（#56）动作未触发，或审计链未启用
+              </div>
+              <div v-for="(a, i) in responseActions" :key="i" class="tl-row" data-test="action-row">
+                <span class="layer-status tone-warn">{{ a.action || '--' }}</span>
+                <span class="tl-detail mono">{{ a.target || '--' }}</span>
+                <span class="tl-reason">{{ a.reason || '' }}</span>
+                <span class="tl-ts">{{ fmtTimelineTs(a.ts) }}</span>
+              </div>
+              <div class="hint">恢复入口：暂停节点走节点页 resume；插件 PluginsView 开启；技能删 config 的 agents.skills_disabled 条目</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 国标批 3（2026-12-06）：投诉举报通道（6.4）+ 服务透明度（6.2） -->
+        <div v-if="complianceEnabled" class="card" style="margin-top: var(--space-4);" data-test="feedback-card">
+          <div class="card-header">
+            <h3>投诉举报通道</h3>
+            <button class="btn btn-sm" data-test="feedback-refresh" @click="loadFeedback">刷新</button>
+          </div>
+          <div class="card-body">
+            <div class="hint" data-test="feedback-stats">
+              台账 {{ feedbackStats.total }} 条 · 待处理
+              <span :class="feedbackStats.pending > 0 ? 'tone-warn' : 'tone-on'">{{ feedbackStats.pending }}</span>
+              · 逾期
+              <span :class="feedbackStats.overdue > 0 ? 'tone-off' : 'tone-on'">{{ feedbackStats.overdue }}</span>
+            </div>
+            <div style="display: flex; gap: var(--space-2); margin-top: var(--space-2); flex-wrap: wrap;">
+              <select v-model="fbCategory" class="form-select" style="width: auto;" data-test="fb-category">
+                <option>投诉</option>
+                <option>举报</option>
+                <option>内容问题</option>
+                <option>功能问题</option>
+                <option>其他</option>
+              </select>
+              <input
+                v-model="fbContent"
+                class="form-input"
+                style="flex: 1; min-width: 200px;"
+                placeholder="投诉 / 举报内容"
+                data-test="fb-content"
+                @keydown.enter="submitFeedback"
+              />
+              <button class="btn btn-sm" :disabled="fbSubmitting" data-test="fb-submit" @click="submitFeedback">提交</button>
+            </div>
+            <div v-if="feedbackEntries.length === 0" class="hint" data-test="fb-empty" style="margin-top: var(--space-2);">
+              暂无投诉举报记录
+            </div>
+            <div
+              v-for="e in feedbackEntries"
+              :key="e.id"
+              class="tl-row"
+              data-test="fb-row"
+              style="margin-top: var(--space-2);"
+            >
+              <span class="layer-status" :class="e.status === 'resolved' ? 'tone-on' : e.overdue ? 'tone-off' : 'tone-warn'">
+                {{ e.status === 'resolved' ? '已处置' : e.overdue ? '逾期' : '待处理' }}
+              </span>
+              <span class="tl-kind">{{ e.id }} · {{ e.category }}</span>
+              <span class="tl-detail">{{ e.content }}</span>
+              <span class="tl-ts">{{ fmtTimelineTs(e.created_ts_ms) }}</span>
+              <button
+                v-if="e.status !== 'resolved'"
+                class="btn btn-sm"
+                :data-test="`fb-resolve-${e.id}`"
+                style="margin-left: var(--space-2);"
+                @click="resolveFeedback(e)"
+              >处置</button>
+            </div>
+            <div style="display: flex; gap: var(--space-2); margin-top: var(--space-3); align-items: center;">
+              <label>处理时限（小时）：</label>
+              <input
+                v-model.number="feedbackDeadline"
+                type="number"
+                min="1"
+                max="8760"
+                class="form-input"
+                style="width: 90px;"
+                data-test="fb-deadline"
+              />
+              <button class="btn btn-sm" data-test="fb-deadline-save" @click="saveDeadline">保存</button>
+              <span class="hint">只影响新受理单，不回溯既有条目</span>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="complianceEnabled" class="card" style="margin-top: var(--space-4);" data-test="transparency-card">
+          <div class="card-header">
+            <h3>服务透明度公开页</h3>
+            <label style="display: flex; align-items: center; gap: var(--space-2); font-weight: normal;">
+              <input v-model="transparency.enabled" type="checkbox" data-test="tp-enabled" />
+              开启公开页
+            </label>
+          </div>
+          <div class="card-body">
+            <div class="hint">
+              开启后 <code>GET /api/transparency</code> 公开可读（无需登录）；关闭或缺席时端点 404。
+              适用范围声明模板见工作区根目录 <code>APPLICABILITY_STATEMENT.md</code>。
+            </div>
+            <div style="display: flex; gap: var(--space-2); margin-top: var(--space-2); flex-wrap: wrap;">
+              <input v-model="transparency.service_name" class="form-input" style="flex: 1; min-width: 160px;" placeholder="服务名称" data-test="tp-service-name" />
+              <input v-model="transparency.operator" class="form-input" style="flex: 1; min-width: 160px;" placeholder="运营主体" data-test="tp-operator" />
+              <input v-model="transparency.contact" class="form-input" style="flex: 1; min-width: 160px;" placeholder="联系方式" data-test="tp-contact" />
+            </div>
+            <textarea v-model="transparency.statement" class="form-textarea" style="margin-top: var(--space-2);" rows="2" placeholder="服务声明（能力边界、适用范围）" data-test="tp-statement"></textarea>
+            <textarea v-model="transparency.ai_disclosure" class="form-textarea" style="margin-top: var(--space-2);" rows="2" placeholder="AI 使用披露（哪些环节由 AI 参与生成）" data-test="tp-ai-disclosure"></textarea>
+            <textarea v-model="transparency.data_retention" class="form-textarea" style="margin-top: var(--space-2);" rows="2" placeholder="数据保留说明（留存项 / 期限 / 删除途径）" data-test="tp-data-retention"></textarea>
+            <div style="display: flex; gap: var(--space-2); margin-top: var(--space-2); align-items: center;">
+              <button class="btn btn-sm" :disabled="tpSaving" data-test="tp-save" @click="saveTransparency">保存</button>
+              <span v-if="transparency.updated_at" class="hint">最近更新：{{ transparency.updated_at }}</span>
             </div>
           </div>
         </div>
@@ -774,6 +1260,12 @@ onMounted(async () => {
 .hint {
   font-size: var(--text-xs);
   color: var(--text-muted, #888);
+  margin-top: var(--space-1);
+}
+/* #59 静态加密：vault 锁定时加密段未参与校验——后端诚实注记展示 */
+.chain-note {
+  display: block;
+  color: #d97706;
   margin-top: var(--space-1);
 }
 .mono {
@@ -886,5 +1378,114 @@ onMounted(async () => {
   padding: var(--space-2);
   border-radius: var(--radius-md, 8px);
   margin: 0;
+}
+/* ── #60 安全态势段 ── */
+.trend-chart {
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-2);
+  height: 120px;
+  margin-bottom: var(--space-2);
+}
+.trend-col {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 0;
+}
+.trend-bar-wrap {
+  flex: 1;
+  width: 100%;
+  max-width: 42px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+.trend-bar {
+  width: 100%;
+  background: color-mix(in srgb, var(--success, #2da44e) 28%, transparent);
+  border-radius: 3px 3px 0 0;
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+.trend-denied {
+  width: 100%;
+  background: color-mix(in srgb, var(--error, #cf222e) 62%, transparent);
+}
+.trend-label {
+  font-size: var(--text-xs);
+  color: var(--text-muted, #888);
+  margin-top: var(--space-1);
+  white-space: nowrap;
+}
+.trend-count {
+  font-size: var(--text-xs);
+  font-family: var(--font-mono, 'Consolas', monospace);
+}
+.stat-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+.stat-tile {
+  text-align: center;
+  padding: var(--space-2) 0;
+  background: var(--bg-elev, rgba(128, 128, 128, 0.06));
+  border-radius: var(--radius-md, 8px);
+}
+.stat-val {
+  font-size: 20px;
+  font-weight: 600;
+  font-family: var(--font-mono, 'Consolas', monospace);
+}
+.stat-val.stat-hot {
+  color: var(--warning, #e5a00d);
+}
+.stat-key {
+  font-size: var(--text-xs);
+  color: var(--text-muted, #888);
+  margin-top: 2px;
+}
+.timeline-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  max-height: 320px;
+  overflow: auto;
+}
+.tl-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  min-width: 0;
+}
+.tl-kind {
+  font-weight: 500;
+  white-space: nowrap;
+}
+.tl-detail {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary, #aaa);
+}
+.tl-reason {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted, #888);
+}
+.tl-ts {
+  white-space: nowrap;
+  color: var(--text-muted, #888);
 }
 </style>

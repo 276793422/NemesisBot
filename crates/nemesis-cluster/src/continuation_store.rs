@@ -192,7 +192,7 @@ impl ContinuationStore {
     /// 续行快照由 agent 侧 twin store（`nemesis-agent` loop_continuation，
     /// 同目录同文件名映射）落盘，本 store 的内存 map 只被本 store 的
     /// [`Self::save`]/[`Self::recover_from_disk`] 填充——生产代码均不调用
-    /// （G5 崩溃恢复直接用 agent 侧 store）。用 `contains` 判在途 = 分支
+    /// （崩溃恢复直接用 agent 侧 store）。用 `contains` 判在途 = 分支
     /// 永假（board timeline 的「续行快照在场」事件从未出现过）。
     ///
     /// 文件名经 [`crate::fsutil::safe_task_file_name`]（与写入侧

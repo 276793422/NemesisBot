@@ -153,11 +153,21 @@ fn find_auto_allow_rule_hits_exec_prefix() {
         pattern: "cargo test *".to_string(),
         action: "allow".to_string(),
         created_at: "t".to_string(),
+        scope: None,
     }];
     assert!(
-        find_auto_allow_rule(&rules, "process_exec", "cargo test --release", "CRITICAL").is_some()
+        find_auto_allow_rule(
+            &rules,
+            "process_exec",
+            "cargo test --release",
+            "CRITICAL",
+            None
+        )
+        .is_some()
     );
-    assert!(find_auto_allow_rule(&rules, "process_exec", "cargo publish", "CRITICAL").is_none());
+    assert!(
+        find_auto_allow_rule(&rules, "process_exec", "cargo publish", "CRITICAL", None).is_none()
+    );
 }
 
 #[test]
@@ -167,9 +177,10 @@ fn find_auto_allow_rule_critical_nonexec_blocked() {
         pattern: "/tmp/a.txt".to_string(),
         action: "allow".to_string(),
         created_at: "t".to_string(),
+        scope: None,
     }];
-    assert!(find_auto_allow_rule(&rules, "file_write", "/tmp/a.txt", "CRITICAL").is_none());
-    assert!(find_auto_allow_rule(&rules, "file_write", "/tmp/a.txt", "HIGH").is_some());
+    assert!(find_auto_allow_rule(&rules, "file_write", "/tmp/a.txt", "CRITICAL", None).is_none());
+    assert!(find_auto_allow_rule(&rules, "file_write", "/tmp/a.txt", "HIGH", None).is_some());
 }
 
 #[test]
@@ -179,8 +190,9 @@ fn find_auto_allow_rule_ignores_non_allow_action() {
         pattern: "cargo test *".to_string(),
         action: "deny".to_string(),
         created_at: "t".to_string(),
+        scope: None,
     }];
-    assert!(find_auto_allow_rule(&rules, "process_exec", "cargo test", "CRITICAL").is_none());
+    assert!(find_auto_allow_rule(&rules, "process_exec", "cargo test", "CRITICAL", None).is_none());
 }
 
 // ---------- upsert ----------
@@ -188,23 +200,33 @@ fn find_auto_allow_rule_ignores_non_allow_action() {
 #[test]
 fn upsert_dedupes_same_op_pattern() {
     let mut rules = Vec::new();
-    assert!(upsert_rule(&mut rules, "process_exec", "cargo test *"));
-    assert!(upsert_rule(&mut rules, "process_exec", "cargo test *"));
+    assert!(upsert_rule(
+        &mut rules,
+        "process_exec",
+        "cargo test *",
+        None
+    ));
+    assert!(upsert_rule(
+        &mut rules,
+        "process_exec",
+        "cargo test *",
+        None
+    ));
     assert_eq!(rules.len(), 1);
 }
 
 #[test]
 fn upsert_rejects_empty_pattern() {
     let mut rules = Vec::new();
-    assert!(!upsert_rule(&mut rules, "process_exec", ""));
+    assert!(!upsert_rule(&mut rules, "process_exec", "", None));
     assert!(rules.is_empty());
 }
 
 #[test]
 fn upsert_appends_distinct_patterns() {
     let mut rules = Vec::new();
-    upsert_rule(&mut rules, "process_exec", "cargo test *");
-    upsert_rule(&mut rules, "process_exec", "cargo build *");
+    upsert_rule(&mut rules, "process_exec", "cargo test *", None);
+    upsert_rule(&mut rules, "process_exec", "cargo build *", None);
     assert_eq!(rules.len(), 2);
 }
 
@@ -232,6 +254,7 @@ fn save_and_load_roundtrip() {
         pattern: "cargo test *".to_string(),
         action: "allow".to_string(),
         created_at: "2026-09-06T00:00:00+08:00".to_string(),
+        scope: None,
     }];
     save_rules(&path, &rules).unwrap();
     let loaded = load_rules(&path);
@@ -345,9 +368,17 @@ fn bug_20261203_047_single_quote_pipe_not_auto_allowed_on_windows() {
         pattern: "git status *".to_string(),
         action: "allow".to_string(),
         created_at: "t".to_string(),
+        scope: None,
     }];
     assert!(
-        find_auto_allow_rule(&rules, "process_exec", "git status 'x|calc.exe '", "HIGH").is_none()
+        find_auto_allow_rule(
+            &rules,
+            "process_exec",
+            "git status 'x|calc.exe '",
+            "HIGH",
+            None
+        )
+        .is_none()
     );
     assert!(!matches_rule(
         "process_exec",
@@ -362,7 +393,9 @@ fn bug_20261203_047_single_quote_pipe_not_auto_allowed_on_windows() {
         "git status 'x && calc.exe '"
     ));
     // 无操作符的单引号形态照常 auto-allow（UX 不回退）
-    assert!(find_auto_allow_rule(&rules, "process_exec", "git status --short", "HIGH").is_some());
+    assert!(
+        find_auto_allow_rule(&rules, "process_exec", "git status --short", "HIGH", None).is_some()
+    );
 }
 
 #[test]
@@ -375,9 +408,17 @@ fn bug_20261203_047_single_quote_pipe_is_single_command_on_posix() {
         pattern: "git status *".to_string(),
         action: "allow".to_string(),
         created_at: "t".to_string(),
+        scope: None,
     }];
     assert!(
-        find_auto_allow_rule(&rules, "process_exec", "git status 'x|calc.exe '", "HIGH").is_some()
+        find_auto_allow_rule(
+            &rules,
+            "process_exec",
+            "git status 'x|calc.exe '",
+            "HIGH",
+            None
+        )
+        .is_some()
     );
 }
 
@@ -386,8 +427,8 @@ fn persist_compound_command_returns_honest_error() {
     let dir = std::env::temp_dir().join(format!("approval_rules_cmd12_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("approval_rules.json");
-    let err =
-        persist_auto_allow_rule(&path, "process_exec", "cd /tmp && rm -rf y", "HIGH").unwrap_err();
+    let err = persist_auto_allow_rule(&path, "process_exec", "cd /tmp && rm -rf y", "HIGH", None)
+        .unwrap_err();
     assert!(err.contains("compound command"), "honest error, got: {err}");
     // 规则文件未落任何东西
     assert!(!path.exists());
@@ -602,7 +643,7 @@ fn remove_manual_rule_counts_and_persists() {
     upsert_manual_rule(&path, "process_exec", "cargo test *", "allow").unwrap();
     upsert_manual_rule(&path, "file_write", "/tmp/a.txt", "allow").unwrap();
     assert_eq!(
-        remove_manual_rule(&path, "process_exec", "cargo test *").unwrap(),
+        remove_manual_rule(&path, "process_exec", "cargo test *", None).unwrap(),
         1
     );
     let rules = load_rules(&path);
@@ -610,11 +651,245 @@ fn remove_manual_rule_counts_and_persists() {
     assert_eq!(rules[0].op, "file_write");
     // 再删同一条 = 0，诚实上报不报错
     assert_eq!(
-        remove_manual_rule(&path, "process_exec", "cargo test *").unwrap(),
+        remove_manual_rule(&path, "process_exec", "cargo test *", None).unwrap(),
         0
     );
     // 不存在的文件上删除 = Ok(0) 且不 seed 落盘
     let absent = dir.path().join("absent.json");
-    assert_eq!(remove_manual_rule(&absent, "file_write", "x").unwrap(), 0);
+    assert_eq!(
+        remove_manual_rule(&absent, "file_write", "x", None).unwrap(),
+        0
+    );
     assert!(!absent.exists());
+}
+
+// ---------- #40 任务粒度回收：scope 语义 ----------
+
+#[test]
+fn scoped_rule_hits_only_matching_session() {
+    let rules = vec![ApprovalRule {
+        op: "process_exec".to_string(),
+        pattern: "cargo test *".to_string(),
+        action: "allow".to_string(),
+        created_at: "t".to_string(),
+        scope: Some("web:sess-1".to_string()),
+    }];
+    // 同会话命中。
+    assert!(
+        find_auto_allow_rule(
+            &rules,
+            "process_exec",
+            "cargo test --release",
+            "CRITICAL",
+            Some("web:sess-1")
+        )
+        .is_some()
+    );
+    // 其他会话不命中。
+    assert!(
+        find_auto_allow_rule(
+            &rules,
+            "process_exec",
+            "cargo test --release",
+            "CRITICAL",
+            Some("web:sess-2")
+        )
+        .is_none(),
+        "scoped rule must not leak to another session"
+    );
+    // 无会话上下文（cron 等幂面）不命中 scoped 规则。
+    assert!(
+        find_auto_allow_rule(&rules, "process_exec", "cargo test", "CRITICAL", None).is_none(),
+        "session-less context must not consume scoped rules"
+    );
+}
+
+#[test]
+fn scoped_rule_preferred_over_global_when_both_hit() {
+    // 两遍扫描：任务内规则优先（更具体的意图先落审计标记），全局兜底。
+    let rules = vec![
+        ApprovalRule {
+            op: "process_exec".to_string(),
+            pattern: "cargo *".to_string(),
+            action: "allow".to_string(),
+            created_at: "t".to_string(),
+            scope: None,
+        },
+        ApprovalRule {
+            op: "process_exec".to_string(),
+            pattern: "cargo test *".to_string(),
+            action: "allow".to_string(),
+            created_at: "t".to_string(),
+            scope: Some("web:sess-1".to_string()),
+        },
+    ];
+    let hit = find_auto_allow_rule(
+        &rules,
+        "process_exec",
+        "cargo test --release",
+        "CRITICAL",
+        Some("web:sess-1"),
+    )
+    .expect("scoped hit");
+    assert_eq!(hit.scope.as_deref(), Some("web:sess-1"), "scoped wins");
+    // 同会话请求不命中 scoped pattern 的目标 → 回落全局。
+    let hit2 = find_auto_allow_rule(
+        &rules,
+        "process_exec",
+        "cargo build",
+        "CRITICAL",
+        Some("web:sess-1"),
+    )
+    .expect("global fallback hit");
+    assert!(hit2.scope.is_none(), "fall through to global rule");
+}
+
+#[test]
+fn upsert_rule_scope_is_rule_identity() {
+    // 同 (op, pattern) 的全局/任务内是不同规则行（身份三元组）。
+    let mut rules = Vec::new();
+    assert!(upsert_rule(
+        &mut rules,
+        "process_exec",
+        "cargo test *",
+        None
+    ));
+    assert!(upsert_rule(
+        &mut rules,
+        "process_exec",
+        "cargo test *",
+        Some("web:sess-1")
+    ));
+    assert_eq!(rules.len(), 2, "different scope = different rule row");
+    // 同 scope 幂等。
+    assert!(upsert_rule(
+        &mut rules,
+        "process_exec",
+        "cargo test *",
+        Some("web:sess-1")
+    ));
+    assert_eq!(rules.len(), 2);
+}
+
+#[test]
+fn legacy_rules_without_scope_key_load_as_global() {
+    // 存量兼容：规则文件无 scope 键 = 全局规则（serde default，零迁移）。
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("approval_rules.json");
+    std::fs::write(
+        &path,
+        r#"[{"op":"process_exec","pattern":"cargo test *","action":"allow","created_at":"t"}]"#,
+    )
+    .unwrap();
+    let rules = load_rules(&path);
+    assert_eq!(rules.len(), 1);
+    assert!(rules[0].scope.is_none(), "missing scope key = global rule");
+    // 且任意会话照常命中（旧行为）。
+    assert!(
+        find_auto_allow_rule(
+            &rules,
+            "process_exec",
+            "cargo test --release",
+            "CRITICAL",
+            Some("web:any")
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn purge_rules_for_scope_removes_only_scoped_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("approval_rules.json");
+    let rules = vec![
+        ApprovalRule {
+            op: "process_exec".to_string(),
+            pattern: "cargo test *".to_string(),
+            action: "allow".to_string(),
+            created_at: "t".to_string(),
+            scope: Some("web:sess-1".to_string()),
+        },
+        ApprovalRule {
+            op: "process_exec".to_string(),
+            pattern: "cargo build *".to_string(),
+            action: "allow".to_string(),
+            created_at: "t".to_string(),
+            scope: Some("web:sess-1".to_string()),
+        },
+        ApprovalRule {
+            op: "process_exec".to_string(),
+            pattern: "cargo publish *".to_string(),
+            action: "allow".to_string(),
+            created_at: "t".to_string(),
+            scope: None,
+        },
+        ApprovalRule {
+            op: "process_exec".to_string(),
+            pattern: "npm run *".to_string(),
+            action: "allow".to_string(),
+            created_at: "t".to_string(),
+            scope: Some("web:sess-2".to_string()),
+        },
+    ];
+    save_rules(&path, &rules).unwrap();
+
+    // 摘除 web:sess-1：恰好 2 条，全局与 web:sess-2 不动。
+    assert_eq!(purge_rules_for_scope(&path, "web:sess-1").unwrap(), 2);
+    let left = load_rules(&path);
+    assert_eq!(left.len(), 2);
+    assert!(
+        left.iter()
+            .all(|r| r.scope.as_deref() != Some("web:sess-1")),
+        "purged scope must be gone"
+    );
+    assert!(
+        left.iter()
+            .any(|r| r.scope.as_deref() == Some("web:sess-2")),
+        "other scope's rules must survive"
+    );
+    assert!(
+        left.iter().any(|r| r.scope.is_none()),
+        "global rules must survive"
+    );
+
+    // 再摘同作用域 = 0（幂等，不写盘）。
+    assert_eq!(purge_rules_for_scope(&path, "web:sess-1").unwrap(), 0);
+    // 空作用域串 = 诚实 0。
+    assert_eq!(purge_rules_for_scope(&path, "").unwrap(), 0);
+    // 缺席文件 = 0 不落盘。
+    let absent = dir.path().join("absent.json");
+    assert_eq!(purge_rules_for_scope(&absent, "web:x").unwrap(), 0);
+    assert!(!absent.exists());
+}
+
+#[test]
+fn remove_manual_rule_scope_is_identity() {
+    // 删全局不动任务内、删任务内不动全局。
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("approval_rules.json");
+    let mut rules = Vec::new();
+    upsert_rule(&mut rules, "process_exec", "cargo test *", None);
+    upsert_rule(
+        &mut rules,
+        "process_exec",
+        "cargo test *",
+        Some("web:sess-1"),
+    );
+    save_rules(&path, &rules).unwrap();
+
+    // 删全局身份：剩 scoped 一条。
+    assert_eq!(
+        remove_manual_rule(&path, "process_exec", "cargo test *", None).unwrap(),
+        1
+    );
+    let left = load_rules(&path);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].scope.as_deref(), Some("web:sess-1"));
+
+    // 删 scoped 身份：清空。
+    assert_eq!(
+        remove_manual_rule(&path, "process_exec", "cargo test *", Some("web:sess-1")).unwrap(),
+        1
+    );
+    assert!(load_rules(&path).is_empty());
 }

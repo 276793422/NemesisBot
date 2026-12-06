@@ -584,6 +584,7 @@ impl nemesis_types::agent::ApprovalResponder for StubApprovalResponder {
         _request_id: &str,
         _approved: bool,
         _always: bool,
+        _task_scope: bool,
         _note: Option<String>,
     ) -> Result<bool, String> {
         Err("test-only".into())

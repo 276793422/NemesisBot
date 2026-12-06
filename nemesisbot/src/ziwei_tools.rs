@@ -313,6 +313,10 @@ pub fn register_profile_tools(agent_loop: &Arc<AgentLoop>, workspace: &std::path
             });
             let final_name = agent_loop.register_plugin_tool(name.clone(), dyn_tool);
             // 安全管线 declare（配套）：ziwei 操作类型（CRITICAL 档）。
+            // security-off 组合：注册返回名无消费点——显式丢弃防 unused
+            // 警告（批 0 四组合矩阵实捕）。
+            #[cfg(not(feature = "security"))]
+            let _ = &final_name;
             #[cfg(feature = "security")]
             nemesis_security::types::declare_tool_operation(
                 &final_name,
@@ -590,6 +594,9 @@ pub fn register_bridge_tool(agent_loop: &Arc<AgentLoop>, workspace: &std::path::
             workspace: workspace.to_path_buf(),
         }),
     );
+    // security-off 组合：注册返回名无消费点（同 register 动态工具处）。
+    #[cfg(not(feature = "security"))]
+    let _ = &name;
     #[cfg(feature = "security")]
     nemesis_security::types::declare_tool_operation(
         &name,
