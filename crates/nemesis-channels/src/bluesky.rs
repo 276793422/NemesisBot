@@ -41,7 +41,9 @@ crate::debug_redact::impl_redacted_debug!(BlueskyConfig {
 });
 
 /// Session response.
-#[derive(Debug, Deserialize)]
+// BUG-20261207-010:access_jwt/refresh_jwt 是会话凭据,Debug 走脱敏宏
+// (SEC-002 纪律;BUG-20261207-002 通道横扫漏网位点)。
+#[derive(Deserialize)]
 pub struct BlueskySessionResponse {
     pub did: String,
     pub handle: String,
@@ -54,6 +56,12 @@ pub struct BlueskySessionResponse {
     pub refresh_jwt: Option<String>,
     pub active: Option<bool>,
 }
+
+crate::debug_redact::impl_redacted_debug!(BlueskySessionResponse {
+    plain { did, handle, active }
+    secret { access_jwt }
+    opt_secret { refresh_jwt }
+});
 
 /// Notifications response.
 #[derive(Debug, Deserialize)]

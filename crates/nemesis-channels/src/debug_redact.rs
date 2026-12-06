@@ -49,6 +49,7 @@ pub(crate) fn debug_secret_value(v: &str) -> &'static str {
     feature = "dingtalk",
     feature = "tencent",
     feature = "line",
+    feature = "bluesky",
     test
 ))]
 pub(crate) fn debug_secret_option(v: Option<&str>) -> &'static str {
