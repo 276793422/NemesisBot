@@ -104,16 +104,22 @@ pub fn sweep_loop(st: &mut LoopState, now_ms: i64, estop: bool) -> Option<SweepO
     // 预算闸优先于唤醒：耗尽即停车（哪怕本无到期唤醒——状态诚实优先）。
     if let Some(dim) = budget_exhausted(st, now_ms) {
         st.status = LoopStatus::Parked;
-        st.next_wake_ms = None;
         // BUG-20261206-084（R4044/F1 决策 D1.a 用户拍板）：cron 排程保留——
         // 预算停车是「资金暂停」不是「排程作废」，cron 表达式仍然有效；
         // resume 回 active 后 sweep 自愈重算下次唤醒（下方 next_wake 缺失
         // 自愈块），纯人配置的周期 loop 不再永久静默。cron 重算失败臂
         // （下方）仍清 cron：表达式已坏，清是应得的。
+        if st.cron.is_some() {
+            st.next_wake_ms = None;
+        }
+        // BUG-20261206-100：一次性形态 next_wake 就是整份排程（无表达式可
+        // 重算），清它才是真「排程作废」——保留，resume 后首个 sweep 预算
+        // 过闸按 durable 语义补投（与人 pause 不清排程、estop release 补投
+        // 同语义链）。
         st.push_progress(
             now_ms,
             format!(
-                "[parked] 预算耗尽（{dim}），已停车转人工——cron 排程保留，resume 调整 budget 后自动恢复唤醒"
+                "[parked] 预算耗尽（{dim}），已停车转人工——唤醒排程保留，resume 调整 budget 后自动恢复唤醒"
             ),
         );
         return Some(SweepOutcome::Park { dim });
