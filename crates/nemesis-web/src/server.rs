@@ -1871,6 +1871,48 @@ async fn serve_embedded_static_inner(
             .into_response();
     }
 
+    // 2d. `/workflow-chat` 与 `/workflow-chat/` 直达 workflow-chat 壳
+    //     （BUG-20261208-049：同 2b/2c 族，防裸目录形态落 SPA fallback
+    //     打开错页面；应用内规范形态 /workflow/chat/<8hex> 走规则 2）。
+    if (path == "workflow-chat" || path == "workflow-chat/")
+        && let Some(content) = files.get_file("workflow-chat/index.html")
+    {
+        return (
+            axum::http::StatusCode::OK,
+            [
+                (
+                    http::header::CONTENT_TYPE,
+                    "text/html; charset=utf-8".to_string(),
+                ),
+                (http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin),
+                (http::header::VARY, "Origin".to_string()),
+            ],
+            content,
+        )
+            .into_response();
+    }
+
+    // 2e. `/prompt-viewer` 与 `/prompt-viewer/` 直达 prompt-viewer 壳
+    //     （BUG-20261208-049：同 2b/2c 族；应用内链接的
+    //     prompt-viewer/index.html?... 相对形态走规则 1 精确匹配）。
+    if (path == "prompt-viewer" || path == "prompt-viewer/")
+        && let Some(content) = files.get_file("prompt-viewer/index.html")
+    {
+        return (
+            axum::http::StatusCode::OK,
+            [
+                (
+                    http::header::CONTENT_TYPE,
+                    "text/html; charset=utf-8".to_string(),
+                ),
+                (http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin),
+                (http::header::VARY, "Origin".to_string()),
+            ],
+            content,
+        )
+            .into_response();
+    }
+
     // 3. SPA fallback: no file extension → serve index.html
     if !path.contains('.')
         && let Some(content) = files.get_file("index.html")

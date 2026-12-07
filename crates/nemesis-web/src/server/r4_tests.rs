@@ -116,6 +116,123 @@ async fn share_path_serves_standalone_share_shell() {
 }
 
 // ============================================================
+// /workflow-chat 与 /prompt-viewer 裸目录形态直达独立壳
+// （BUG-20261208-049，同 2b/2c 族：不加规则落 SPA fallback 出错页面）。
+// ============================================================
+
+#[tokio::test]
+async fn workflow_chat_bare_dir_serves_standalone_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let wc = dir.path().join("workflow-chat");
+    std::fs::create_dir_all(&wc).unwrap();
+    std::fs::write(
+        wc.join("index.html"),
+        "<!doctype html><html>wc shell</html>",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("index.html"),
+        "<!doctype html><html>dashboard</html>",
+    )
+    .unwrap();
+
+    let mut config = base_config("127.0.0.1:0");
+    config.static_files = Some(std::sync::Arc::new(DirectoryStaticFiles::new(dir.path())));
+    let server = WebServer::new(config);
+
+    for uri in ["/workflow-chat", "/workflow-chat/"] {
+        let app = server.build_router();
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK, "uri: {uri}");
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(
+            body.contains("wc shell"),
+            "uri {uri} must serve the workflow-chat shell, got: {}",
+            &body[..body.len().min(80)]
+        );
+        assert!(
+            !body.contains("dashboard"),
+            "uri {uri} must NOT fall through to the dashboard SPA shell"
+        );
+    }
+}
+
+#[tokio::test]
+async fn prompt_viewer_bare_dir_serves_standalone_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let pv = dir.path().join("prompt-viewer");
+    std::fs::create_dir_all(&pv).unwrap();
+    std::fs::write(
+        pv.join("index.html"),
+        "<!doctype html><html>pv shell</html>",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("index.html"),
+        "<!doctype html><html>dashboard</html>",
+    )
+    .unwrap();
+
+    let mut config = base_config("127.0.0.1:0");
+    config.static_files = Some(std::sync::Arc::new(DirectoryStaticFiles::new(dir.path())));
+    let server = WebServer::new(config);
+
+    for uri in ["/prompt-viewer", "/prompt-viewer/"] {
+        let app = server.build_router();
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK, "uri: {uri}");
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(
+            body.contains("pv shell"),
+            "uri {uri} must serve the prompt-viewer shell, got: {}",
+            &body[..body.len().min(80)]
+        );
+        assert!(
+            !body.contains("dashboard"),
+            "uri {uri} must NOT fall through to the dashboard SPA shell"
+        );
+    }
+}
+
+#[tokio::test]
+async fn workflow_chat_deeper_path_still_falls_to_spa() {
+    // /workflow-chat/foo 无应用内生产者：保持 SPA fallback 语义（同 /chat/foo）。
+    let dir = tempfile::tempdir().unwrap();
+    let wc = dir.path().join("workflow-chat");
+    std::fs::create_dir_all(&wc).unwrap();
+    std::fs::write(wc.join("index.html"), "<html>wc shell</html>").unwrap();
+    std::fs::write(dir.path().join("index.html"), "<html>dashboard</html>").unwrap();
+
+    let mut config = base_config("127.0.0.1:0");
+    config.static_files = Some(std::sync::Arc::new(DirectoryStaticFiles::new(dir.path())));
+    let server = WebServer::new(config);
+
+    let app = server.build_router();
+    let req = Request::builder()
+        .uri("/workflow-chat/foo")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&bytes);
+    assert!(
+        body.contains("dashboard"),
+        "deeper path must keep SPA fallback semantics"
+    );
+}
+
+// ============================================================
 // port_walk_sequence（纯函数：走查序列生成）
 // ============================================================
 
