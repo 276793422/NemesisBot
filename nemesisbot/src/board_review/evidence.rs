@@ -807,39 +807,56 @@ pub(crate) fn challenge_declaration_text(
 /// 挑战出口从未有效使用判定（环境不可达验收自动裁决 2026-12-04 批 B：
 /// 停车臂最后通牒分支的前置闸，全量扫不轮次绑定）。**false = 出口已用尽
 /// 或已走通，声明 = 知情坚持，照旧停车**：
-/// - 通牒已发过（评论流含 [`nemesis_board::CHALLENGE_LASTCALL_MARKER`]）
+/// - 通牒已发过（[`nemesis_board::CHALLENGE_LASTCALL`] 决策审计行在账）
 ///   ——每单至多一次的硬闸；
-/// - 挑战曾被受理（含「📋 挑战受理」）——出口已真实走通。
+/// - 挑战曾被受理（[`nemesis_board::CHALLENGE_EXIT_EXERCISED`] 五词任一
+///   在账）——出口已真实走通。
 ///
-/// **true = 出口从未诚实可用**：从未有 worker 侧 `<CHALLENGE>` 提交，
-/// 或有提交但存在格式弹回（模板 BUG 期照官方模板提交必被拒——格式门
-/// 挡在证据门之前，格式弹回史 = 模板从未可用，NB-50/53/59 实证）。
-/// 注意：证据门/时效门被拒（通用拒因）不算格式弹回——那说明格式已过关、
-/// 模板诚实可用，此后的声明是知情坚持。
+/// **true = 出口从未诚实可用**：从未有 worker 侧 `<CHALLENGE>` 提交，或
+/// 有提交但存在格式弹回（[`nemesis_board::CHALLENGE_REJECTED`] 行
+/// reason=[`nemesis_board::CHALLENGE_REJECT_REASON_MALFORMED`]——模板 BUG
+/// 期照官方模板提交必被拒，格式门挡在证据门之前，格式弹回史 = 模板从未
+/// 可用，NB-50/53/59 实证）。注意：证据门/时效门被拒（通用拒因）不算格
+/// 式弹回——那说明格式已过关、模板诚实可用，此后的声明是知情坚持。
+///
+/// 批 4 评论去 IPC 化：通牒史/受理史/格式弹回史全部改读 `activity_log`
+/// 决策行（决策词常量 + [`nemesis_board::challenge_exit_never_usable`]
+/// 真值函数单一裁决）；`<CHALLENGE>` 提交史仍扫评论（worker 线格式合法，
+/// 见统一异常处置计划 R 清单 L1 类）。**有意精化**：旧实现扫「⛔ 挑战块
+/// 格式不合法」评论 + 只认旧形态「📋 挑战受理」评论——「格式弹回史 +
+/// 后来有效受理」的单会被误判再发通牒；新口径以决策行为准，走通史压倒
+/// 格式弹回史。
 pub(crate) fn challenge_exit_never_usable(
     store: &nemesis_board::BoardStore,
     issue_id: i64,
     reviewer_node_id: &str,
 ) -> Result<bool, String> {
-    let mut attempted = false;
-    let mut format_trapped = false;
-    for cm in store.list_comments(issue_id)? {
-        if cm
-            .content
-            .contains(nemesis_board::CHALLENGE_LASTCALL_MARKER)
-            || cm.content.contains("📋 挑战受理")
-        {
-            return Ok(false);
-        }
-        if cm.content.contains("⛔ 挑战块格式不合法") {
-            format_trapped = true;
-        }
-        let is_worker_side = cm.author.kind == "agent" && cm.author.id != reviewer_node_id;
-        if is_worker_side && cm.content.contains("<CHALLENGE>") {
-            attempted = true;
+    // 出口已用尽（通牒已发）或已走通（走通集任一受理路径在账）。
+    let mut exercised = store.has_auto_decide(issue_id, nemesis_board::CHALLENGE_LASTCALL)?;
+    for word in nemesis_board::CHALLENGE_EXIT_EXERCISED {
+        if store.has_auto_decide(issue_id, word)? {
+            exercised = true;
         }
     }
-    Ok(!attempted || format_trapped)
+    // 格式弹回史：`challenge_rejected` 行里 reason=malformed 的那批。
+    let format_trapped = store
+        .auto_decide_details(issue_id, nemesis_board::CHALLENGE_REJECTED)?
+        .iter()
+        .any(|v| {
+            v.get("reason").and_then(|r| r.as_str())
+                == Some(nemesis_board::CHALLENGE_REJECT_REASON_MALFORMED)
+        });
+    // 提交史仍读评论（worker 线格式；决策表无此维度）。
+    let attempted = store.list_comments(issue_id)?.iter().any(|cm| {
+        cm.author.kind == "agent"
+            && cm.author.id != reviewer_node_id
+            && cm.content.contains("<CHALLENGE>")
+    });
+    Ok(nemesis_board::challenge_exit_never_usable(
+        attempted,
+        format_trapped,
+        exercised,
+    ))
 }
 
 /// [`try_parent_remediation`] 结果：Taken = 已承接（父单不转人工）；
@@ -925,7 +942,10 @@ pub(super) fn try_parent_remediation(
         nemesis_utils::truncate(parent.title.trim(), 40)
     );
     let description = format!(
-        "父单 {num} 收口评审未通过，本单为第 {round}/{max} 轮自动返工承接——逐条闭合下列评审差距/证据缺口，不要扩大范围：\n\n{task_text}",
+        "父单 {num} 收口评审未通过，本单为第 {round}/{max} 轮自动返工承接；返工单落定后系统自动复评父单收口。\n\n\
+         **评估与挑战**：先评估可完成性——能完成则逐条闭合下列差距/证据缺口，不要扩大范围；\
+         评估后确认无法完成（需求矛盾/架构不可行/物理不可能）不要硬造交付，在交付评论申报 \
+         <CHALLENGE> 挑战（带可复现证据），由上层（架构师/需求方）修订后再战：\n\n{task_text}",
         num = parent.number,
     );
     let acceptance = format!(

@@ -14,13 +14,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::assignment::{Actor, AssignmentType};
 use crate::db;
 use crate::models::{
-    ActivityLog, Attachment, Autopilot, AutopilotPatch, BoardAsset, Channel, ChannelMember,
-    ChannelMessage, Comment, CommentType, DispatchRecord, ExecutionTier, Issue, IssueFilter,
-    IssuePatch, IssueStatus, LedgerEntry, NewAsset, NewAutopilot, NewChannel, NewChannelMessage,
-    NewComment, NewIssue, NewNotification, NewTeamMemory, NewTouchpoint, Notification,
-    PROJECT_TYPE_PROJECT_DEV, PlaytestPendingRow, PostedMessage, Project, ProjectPatch,
-    SelfcheckPendingRow, Subscriber, TeamMemoryEntry, Touchpoint, TouchpointStatus,
-    channel_message_type, dispatch_state, notification_kind, thread_kind, valid_project_type,
+    ActivityLog, Attachment, Autopilot, AutopilotPatch, BoardAsset, ChallengeGate, ChallengeNudge,
+    Channel, ChannelMember, ChannelMessage, Comment, CommentType, DispatchRecord, ExecutionTier,
+    Issue, IssueFilter, IssuePatch, IssueStatus, LedgerEntry, NewAsset, NewAutopilot, NewChannel,
+    NewChannelMessage, NewComment, NewIssue, NewNotification, NewRelayRound, NewTeamMemory,
+    NewTouchpoint, Notification, PROJECT_TYPE_PROJECT_DEV, PlaytestPendingRow, PostedMessage,
+    Project, ProjectPatch, RelayForm, RelayRound, RelayRoundState, SelfcheckPendingRow, Subscriber,
+    TeamMemoryEntry, Touchpoint, TouchpointStatus, channel_message_type, dispatch_state,
+    notification_kind, thread_kind, valid_project_type,
 };
 
 /// Thread-safe SQLite board store.
@@ -473,6 +474,29 @@ impl BoardStore {
             map.insert(id, (number, status));
         }
         Ok(map)
+    }
+
+    /// 全表 (id, parent_issue_id, status) 轻读——看板等人缺口徽标批量
+    /// 投影（前端 `waiting_gap`；子树聚合在调用方内存做，不 N+1）。
+    pub fn issue_parent_status_briefs(&self) -> Result<Vec<(i64, Option<i64>, String)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT id, parent_issue_id, status FROM issue")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
     }
 
     /// 列出某父单的全部子单（创建顺序；无子单返回空 vec）。
@@ -1608,15 +1632,7 @@ impl BoardStore {
             .optional()
             .map_err(|e| e.to_string())?;
         Ok(row.map(|(id, details)| {
-            let decision = details
-                .as_deref()
-                .and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok())
-                .and_then(|v| {
-                    v.get("decision")
-                        .and_then(|d| d.as_str())
-                        .map(|s| s.to_string())
-                })
-                .unwrap_or_default();
+            let decision = auto_decide_word(details.as_deref()).unwrap_or_default();
             (id, decision)
         }))
     }
@@ -2695,7 +2711,7 @@ impl BoardStore {
     pub fn get_dispatch(&self, task_id: &str) -> Result<Option<DispatchRecord>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT task_id, issue_id, worker_id, state, dispatched_at, completed_at, generation
+            "SELECT task_id, issue_id, worker_id, state, dispatched_at, completed_at, generation, fail_class, gap_kind, gaps_json
              FROM issue_dispatch WHERE task_id = ?1",
             params![task_id],
             row_to_dispatch,
@@ -2713,7 +2729,7 @@ impl BoardStore {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT task_id, issue_id, worker_id, state, dispatched_at, completed_at, generation
+                "SELECT task_id, issue_id, worker_id, state, dispatched_at, completed_at, generation, fail_class, gap_kind, gaps_json
                  FROM issue_dispatch WHERE issue_id = ?1 ORDER BY rowid ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -2932,7 +2948,39 @@ impl BoardStore {
         Ok(n > 0)
     }
 
-    /// 记录派发基线（基线推送成功后写；task_id → master 下发的
+    /// 落派发行评审产出结构化列（v31 评论去 IPC 化；批 4）。两个写入面
+    /// 共用：
+    /// - 写回漏斗（`write_back_board_dispatch`）：写回终结即落
+    ///   `fail_class`——失败 = worker 结构化产出 / 交付守卫合成值 / 空串
+    ///   （显式未分类）；成功 = 空串（显式无失败分类）。**列非 NULL 即
+    ///   权威**（空串也是权威值：本轮没有失败分类），NULL = 列协议未
+    ///   覆盖的行（升级前旧数据 / sweep 超时落定 / 发送失败回滚 / 列写
+    ///   失败），消费端对 NULL 行回落评论标记行；
+    /// - 评审漏斗（review_issue ❌ 重派臂）：落 `gap_kind` + `gaps_json`
+    ///   （评审缺口类 + 结转后清单）。
+    ///
+    /// `None` = 不动该列（两写入面各管各列，互不覆盖——不是整行覆写）；
+    /// `Some` = 幂等覆盖（重派同 task 复用理论不发生，防御性）。
+    /// 列是传输不做值域校验（白名单语义在消费端）。
+    pub fn set_dispatch_outcome(
+        &self,
+        task_id: &str,
+        fail_class: Option<&str>,
+        gap_kind: Option<&str>,
+        gaps_json: Option<&str>,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE issue_dispatch SET
+                fail_class = COALESCE(?2, fail_class),
+                gap_kind   = COALESCE(?3, gap_kind),
+                gaps_json  = COALESCE(?4, gaps_json)
+             WHERE task_id = ?1",
+            params![task_id, fail_class, gap_kind, gaps_json],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
     /// 档案仓库 HEAD commit hex）。worker 回传变更集时按 base_commit 对照
     /// 本表裁决归属——无基线行的派发未参与档案管线，到达的变更集不合入。
     /// 幂等 upsert（同 task_id 重派理论不会发生，防御性覆盖）。
@@ -2970,7 +3018,7 @@ impl BoardStore {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         // （goal）：running（已开跑）同样算在途。
         conn.query_row(
-            "SELECT task_id, issue_id, worker_id, state, dispatched_at, completed_at, generation
+            "SELECT task_id, issue_id, worker_id, state, dispatched_at, completed_at, generation, fail_class, gap_kind, gaps_json
              FROM issue_dispatch WHERE issue_id = ?1 AND state IN (?2, ?3)
              ORDER BY rowid DESC LIMIT 1",
             params![
@@ -2991,7 +3039,7 @@ impl BoardStore {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT task_id, issue_id, worker_id, state, dispatched_at, completed_at, generation
+                "SELECT task_id, issue_id, worker_id, state, dispatched_at, completed_at, generation, fail_class, gap_kind, gaps_json
                  FROM issue_dispatch WHERE state IN (?1, ?2) ORDER BY rowid ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -3247,6 +3295,442 @@ impl BoardStore {
         Ok(n > 0)
     }
 
+    // -----------------------------------------------------------------------
+    // 挑战入口关闭记录（表 `challenge_gate`，v32 评论去 IPC 化）
+    //
+    // 行在场 = 入口关闭中（每单至多一条，issue_id 主键）。机器消费面三处
+    // （bot 挑战受理闸 / dispatch 廉价确认段 / 人工重派意图检查）全部走
+    // 本表；「⛔ 挑战入口关闭」评论只是人读通知，不承载解析契约。写侧
+    // 失败一律 Err 由调用方 warn 降级——gate 是护栏不是主路径：写失败 =
+    // 入口保持开放（挑战书照常受理，只是失去「重复挑战不开修订循环」的
+    // 预算护栏），绝不阻断评审/派发主线。
+    // -----------------------------------------------------------------------
+
+    /// 入口关闭落账（set-or-keep）：已有记录 = 不动，返回
+    /// `just_closed = false`。关闭锚以**首次**关闭时点为准——重复收口
+    /// （评审重放会多次走到收口点）不改锚，锚漂移会让「intent 变化重开」
+    /// 判据失真。
+    pub fn close_challenge_gate(
+        &self,
+        issue_id: i64,
+        intent_hash: &str,
+        chains: u32,
+    ) -> Result<(ChallengeGate, bool), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO challenge_gate (issue_id, intent_hash, chains, closed_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    issue_id,
+                    intent_hash,
+                    chains as i64,
+                    chrono::Utc::now().timestamp()
+                ],
+            )
+            .map_err(|e| format!("close_challenge_gate: {e}"))?;
+        let gate = tx
+            .query_row(
+                "SELECT issue_id, intent_hash, chains, closed_at FROM challenge_gate
+                 WHERE issue_id = ?1",
+                params![issue_id],
+                row_to_challenge_gate,
+            )
+            .optional()
+            .map_err(|e| format!("close_challenge_gate: {e}"))?
+            .ok_or_else(|| "close_challenge_gate: 落账后读回为空".to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok((gate, inserted > 0))
+    }
+
+    /// 入口关闭记录读取：无行 = 入口开放。读失败 = Err，由消费方各自
+    /// 降级（受理闸/廉价确认段按「无 gate」继续——护栏不阻断主线；人工
+    /// 重派意图检查按「无 gate」= 不解挂 Blocked，保守）。
+    pub fn challenge_gate_of(&self, issue_id: i64) -> Result<Option<ChallengeGate>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT issue_id, intent_hash, chains, closed_at FROM challenge_gate
+             WHERE issue_id = ?1",
+            params![issue_id],
+            row_to_challenge_gate,
+        )
+        .optional()
+        .map_err(|e| format!("challenge_gate_of: {e}"))
+    }
+
+    /// 清除入口关闭记录（源单 intent 指纹变化 = 单据被改过 = 重开挑战
+    /// 入口）。返回是否有记录被清（幂等：无记录 = false）。
+    pub fn clear_challenge_gate(&self, issue_id: i64) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute(
+                "DELETE FROM challenge_gate WHERE issue_id = ?1",
+                params![issue_id],
+            )
+            .map_err(|e| format!("clear_challenge_gate: {e}"))?;
+        Ok(n > 0)
+    }
+
+    /// 旧 JSON 账本 gate 记录迁入（批 4 一次性迁移专用，
+    /// [`crate::challenge_chain::migrate_legacy_gates`] 唯一调用方）：
+    /// `closed_at` 原样保留——关闭时点是历史事实不重戳。set-or-keep：
+    /// 表内已有同单记录 = 不动，返回 false。单据已不存在（JSON 账本与
+    /// board.db 失配，如库被重建）= 不写返回 false——gate 对不存在的单
+    /// 没有意义，`foreign_keys` 恒开下硬写只会让迁移每次启动必败。
+    pub(crate) fn import_challenge_gate(&self, gate: &ChallengeGate) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute(
+                "INSERT OR IGNORE INTO challenge_gate (issue_id, intent_hash, chains, closed_at)
+                 SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM issue WHERE id = ?1)",
+                params![
+                    gate.issue_id,
+                    gate.intent_hash,
+                    gate.chains as i64,
+                    gate.closed_at
+                ],
+            )
+            .map_err(|e| format!("import_challenge_gate: {e}"))?;
+        Ok(n > 0)
+    }
+
+    // -----------------------------------------------------------------------
+    // 接力确认轮次（表 `relay_round`，v33 评论去 IPC 化）
+    //
+    // 一行 = 一轮接力生命周期：`open`（接力派发成功）→ `confirmed`（收货）
+    // | `rejected`（退回上游）。机器消费面四处（闭合判定 / reject 消耗判定 /
+    // 自继续连续计数 / 上游回查）全部走本表；「🔀 接力」「✅ 接力确认闭合」
+    // 「↩️ 接力 reject 退回」系统评论只是人读镜像。**行与镜像评论同一事务
+    // 落库**——此前账本就是那三条评论的 marker 行，评论写失败 = 账本没有
+    // 这一轮，二者天然不可能错配；入表后必须靠事务保住这条不变量。
+    // -----------------------------------------------------------------------
+
+    /// 开轮：接力派发成功后落一轮 `open` 记录 + 人读通知评论（同一事务）。
+    /// 评论与轮次必须同单（镜像评论挂错单 = 调用方状态错乱，loud 拒绝）。
+    pub fn open_relay_round(
+        &self,
+        round: &NewRelayRound,
+        comment: NewComment,
+    ) -> Result<(RelayRound, Comment), String> {
+        if comment.content.trim().is_empty() {
+            return Err("comment content must not be empty".to_string());
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let comment = add_comment_on(&tx, &comment)?;
+        if comment.issue_id != round.issue_id {
+            return Err(format!(
+                "open_relay_round: 镜像评论属于单 {}，与本轮单 {} 不符",
+                comment.issue_id, round.issue_id
+            ));
+        }
+        // 开轮时点 = 镜像评论时点（同一事务内两个 now() 跨秒界会错位 1s，
+        // 用评论的时点保证「轮与它的通知同时出现」）。
+        let now = comment.created_at;
+        tx.execute(
+            "INSERT INTO relay_round
+                 (issue_id, form, upstream, target, self_round, state, anchor_comment_id,
+                  created_at, closed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
+            params![
+                round.issue_id,
+                round.form.as_str(),
+                round.upstream,
+                round.target,
+                round.self_round as i64,
+                RelayRoundState::Open.as_str(),
+                comment.id,
+                now
+            ],
+        )
+        .map_err(|e| format!("open_relay_round: {e}"))?;
+        let saved = relay_round_by_id(&tx, tx.last_insert_rowid())
+            .map_err(|e| format!("open_relay_round: {e}"))?;
+        tx.commit().map_err(|e| e.to_string())?;
+        self.wait_registry.notify_comment(&comment);
+        Ok((saved, comment))
+    }
+
+    /// 该单全部接力轮次（id 升序 = 开轮时序；末行 = 最新一轮）。
+    pub fn list_relay_rounds(&self, issue_id: i64) -> Result<Vec<RelayRound>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {RELAY_ROUND_COLS} FROM relay_round WHERE issue_id = ?1 ORDER BY id ASC"
+            ))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![issue_id], row_to_relay_round)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    /// 闭合一轮：`open` → 终态（`confirmed` / `rejected`）+ 人读镜像评论
+    /// （同一事务）。占轮靠 `UPDATE … WHERE state = 'open'` 原子完成——
+    /// 轮不存在 / 已闭合 = 返回 `None` 且**不落评论**（镜像评论必须与
+    /// 状态转移同生同灭：没有转移就不该有「已闭合」通知）。
+    pub fn close_relay_round(
+        &self,
+        round_id: i64,
+        state: RelayRoundState,
+        comment: NewComment,
+    ) -> Result<Option<RelayRound>, String> {
+        if state == RelayRoundState::Open {
+            return Err("close_relay_round: state 必须是终态（confirmed/rejected）".to_string());
+        }
+        if comment.content.trim().is_empty() {
+            return Err("comment content must not be empty".to_string());
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let moved = tx
+            .execute(
+                "UPDATE relay_round SET state = ?2, closed_at = ?3
+                 WHERE id = ?1 AND state = 'open'",
+                params![round_id, state.as_str(), Self::now()],
+            )
+            .map_err(|e| format!("close_relay_round: {e}"))?;
+        if moved == 0 {
+            // 尚无任何写入，tx 析构回滚 = no-op。
+            return Ok(None);
+        }
+        let issue_id: i64 = tx
+            .query_row(
+                "SELECT issue_id FROM relay_round WHERE id = ?1",
+                params![round_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("close_relay_round: {e}"))?;
+        if comment.issue_id != issue_id {
+            return Err(format!(
+                "close_relay_round: 镜像评论属于单 {}，与本轮单 {} 不符",
+                comment.issue_id, issue_id
+            ));
+        }
+        let comment = add_comment_on(&tx, &comment)?;
+        let saved =
+            relay_round_by_id(&tx, round_id).map_err(|e| format!("close_relay_round: {e}"))?;
+        tx.commit().map_err(|e| e.to_string())?;
+        self.wait_registry.notify_comment(&comment);
+        Ok(Some(saved))
+    }
+
+    /// 旧评论锚点重建的轮次批量迁入（批 4 一次性迁移专用，
+    /// [`crate::relay_round::migrate_legacy_relay_anchors`] 唯一调用方）：
+    /// 全部轮次 + 完成旗标（`board_meta`）**同一事务**——中途失败整批回滚、
+    /// 旗标不落，下次启动重试；绝不会出现「迁一半」的半套轮次。单据已不
+    /// 存在的轮次跳过（`foreign_keys` 恒开下硬写只会让迁移每次启动必
+    /// 败）；`id` 不保留（轮次身份 = 单内时序，迁移按旧评论时序重排）；
+    /// 已有轮次行的单据整单跳过（set-or-keep，防任何重入路径翻倍）。
+    /// 返回实际迁入行数。
+    pub(crate) fn import_relay_rounds(
+        &self,
+        rounds: &[RelayRound],
+        done_flag: &str,
+    ) -> Result<usize, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut imported = 0usize;
+        // 单据级裁决缓存（每单只查一次库）：true = 表内已有轮次行，整单跳过
+        // （set-or-keep，防任何重入路径翻倍）；false = 迁入。迁入首行后同单
+        // 后续行不得再查库——否则会把自己刚写的行当成「已有」而漏迁。查库
+        // 失败必须上抛（不能降级成「跳过」：那会让迁移带着空表落旗标）。
+        let mut verdicts: std::collections::HashMap<i64, bool> = std::collections::HashMap::new();
+        for round in rounds {
+            if let Some(keep) = verdicts.get(&round.issue_id).copied() {
+                if keep {
+                    continue;
+                }
+            } else {
+                let exists: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM relay_round WHERE issue_id = ?1",
+                        params![round.issue_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| format!("import_relay_rounds: {e}"))?;
+                verdicts.insert(round.issue_id, exists > 0);
+                if exists > 0 {
+                    continue;
+                }
+            }
+            imported += insert_legacy_relay_round(&tx, round)?;
+        }
+        tx.execute(
+            "INSERT INTO board_meta(key, value) VALUES(?1, '1')
+             ON CONFLICT(key) DO UPDATE SET value = '1'",
+            params![done_flag],
+        )
+        .map_err(|e| format!("import_relay_rounds: {e}"))?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(imported)
+    }
+
+    // -----------------------------------------------------------------------
+    // 挑战诱导段（表 `challenge_nudge`，v33 评论去 IPC 化）
+    //
+    // 每单至多一条（issue_id 主键），写入 = 覆盖为最新。机器消费面两处
+    // （评审「已诱导过」闩 = 行在场 / dispatch 注入载荷 = 行 content 且
+    // 不早于最新派发时点）；四个落板点的诱导评论只是人读镜像，与行同一
+    // 事务落库。
+    // -----------------------------------------------------------------------
+
+    /// 落诱导段：诱导评论（人读镜像）+ 载荷行（同一事务）。评论正文
+    /// trim 后必须以 [`crate::challenge::CHALLENGE_NUDGE_MARKER`] 开头——
+    /// 诱导评论的身份就是它的开头（四个落板点共用同一渲染源），不走样
+    /// 的评论不该进这张表（loud 拒绝，防调用方把普通评论误当诱导落板）。
+    pub fn add_challenge_nudge(&self, comment: NewComment) -> Result<Comment, String> {
+        let content = comment.content.trim();
+        if !content.starts_with(crate::challenge::CHALLENGE_NUDGE_MARKER) {
+            return Err(
+                "add_challenge_nudge: 评论正文必须以挑战诱导标记开头（render_nudge_comment / \
+                 render_challenge_reject_notice / render_challenge_malformed_notice / \
+                 render_lastcall_comment 的产物）"
+                    .to_string(),
+            );
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let comment = add_comment_on(&tx, &comment)?;
+        tx.execute(
+            "INSERT INTO challenge_nudge (issue_id, content, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(issue_id) DO UPDATE SET content = ?2, created_at = ?3",
+            params![comment.issue_id, content, comment.created_at],
+        )
+        .map_err(|e| format!("add_challenge_nudge: {e}"))?;
+        tx.commit().map_err(|e| e.to_string())?;
+        self.wait_registry.notify_comment(&comment);
+        Ok(comment)
+    }
+
+    /// 诱导段读取：无行 = 本单从未落过诱导段。载荷 `content` 与评论正
+    /// 文 trim 后逐字一致（随包注入字节不变）。
+    pub fn challenge_nudge_of(&self, issue_id: i64) -> Result<Option<ChallengeNudge>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT issue_id, content, created_at FROM challenge_nudge WHERE issue_id = ?1",
+            params![issue_id],
+            row_to_challenge_nudge,
+        )
+        .optional()
+        .map_err(|e| format!("challenge_nudge_of: {e}"))
+    }
+
+    /// 旧诱导评论重建的载荷行批量迁入（批 4 一次性迁移专用，
+    /// [`crate::challenge::migrate_legacy_nudges`] 唯一调用方）：全部行 +
+    /// 完成旗标同一事务（语义同 [`Self::import_relay_rounds`]）。已有载
+    /// 荷行的单据跳过（set-or-keep）。
+    pub(crate) fn import_challenge_nudges(
+        &self,
+        nudges: &[ChallengeNudge],
+        done_flag: &str,
+    ) -> Result<usize, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut imported = 0usize;
+        for nudge in nudges {
+            imported += tx
+                .execute(
+                    "INSERT OR IGNORE INTO challenge_nudge (issue_id, content, created_at)
+                     SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM issue WHERE id = ?1)",
+                    params![nudge.issue_id, nudge.content, nudge.created_at],
+                )
+                .map_err(|e| format!("import_challenge_nudges: {e}"))?;
+        }
+        tx.execute(
+            "INSERT INTO board_meta(key, value) VALUES(?1, '1')
+             ON CONFLICT(key) DO UPDATE SET value = '1'",
+            params![done_flag],
+        )
+        .map_err(|e| format!("import_challenge_nudges: {e}"))?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(imported)
+    }
+
+    /// 评论文本包含任一针串的单据 id（升序；**批 4 旧评论协议迁移专用**——
+    /// 运行期机器事实一律读结构化列/表，不扫评论正文）。
+    pub(crate) fn issue_ids_with_comment_containing(
+        &self,
+        needles: &[&str],
+    ) -> Result<Vec<i64>, String> {
+        if needles.is_empty() {
+            return Ok(Vec::new());
+        }
+        let where_clause = needles
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("instr(content, ?{}) > 0", i + 1))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let sql = format!(
+            "SELECT DISTINCT issue_id FROM comment WHERE {where_clause} ORDER BY issue_id ASC"
+        );
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(needles), |r| r.get(0))
+            .map_err(|e| format!("issue_ids_with_comment_containing: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("issue_ids_with_comment_containing: {e}"))
+    }
+
+    // -----------------------------------------------------------------------
+    // 决策审计探针（activity_log `auto_decide` 行按决策词检索）
+    //
+    // `record_auto_decide`（bot 评审漏斗）每条决策都落一行 `auto_decide`
+    // 活动，details JSON 携带 `decision` 词——它本就是结构化审计记录。
+    // 评审链上几处「某决策发生过没有 / 发生过几次」的闩此前靠扫评论文本
+    // （「⛔ 挑战确认」「📋 挑战受理」等通知文案），通知文案成了机器契约；
+    // 改读审计行 = 读那份本就存在的结构化事实（同一落点、同一事务序
+    // 写下，不新增任何状态）。
+    // -----------------------------------------------------------------------
+
+    /// 该单指定决策词的全部 `auto_decide` 活动行 details（JSON 对象，按行
+    /// id 升序；调用方在 Rust 侧按 `reason` 等字段二次筛）。details 非
+    /// JSON / 无 `decision` 字段 / 词不精确相等的行不进结果——与
+    /// [`Self::latest_auto_decide`] 同一解析。
+    pub fn auto_decide_details(
+        &self,
+        issue_id: i64,
+        decision: &str,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT details FROM activity_log
+                 WHERE issue_id = ?1 AND action = 'auto_decide'
+                 ORDER BY id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![issue_id], |r| r.get::<_, Option<String>>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for details in rows {
+            let details = details.map_err(|e| e.to_string())?;
+            // 与 latest_auto_decide 同一理解（auto_decide_word）+ 同一 JSON
+            // 解析结果：词匹配即取该对象的 reason 等字段二次筛。
+            if let Some(value) = parse_auto_decide_details(details.as_deref())
+                && value.get("decision").and_then(|d| d.as_str()) == Some(decision)
+            {
+                out.push(value);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 该单是否存在指定决策词的 `auto_decide` 活动行。
+    pub fn has_auto_decide(&self, issue_id: i64, decision: &str) -> Result<bool, String> {
+        Ok(!self.auto_decide_details(issue_id, decision)?.is_empty())
+    }
+
+    /// 该单指定决策词的 `auto_decide` 活动行数。
+    pub fn count_auto_decide(&self, issue_id: i64, decision: &str) -> Result<usize, String> {
+        Ok(self.auto_decide_details(issue_id, decision)?.len())
+    }
+
     /// E（goal）：授予标签台账（board_meta `granted_tags`，JSON
     /// `{node_id: [tags]}`）。合并授予：节点已拥有（自报或已授予）的不重复。
     /// 返回实际新授予的标签。兜底派发场景：master 把 relaxed 掉的缺失标签
@@ -3353,7 +3837,7 @@ impl BoardStore {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT task_id, issue_id, worker_id, state, dispatched_at, completed_at, generation
+                "SELECT task_id, issue_id, worker_id, state, dispatched_at, completed_at, generation, fail_class, gap_kind, gaps_json
                  FROM issue_dispatch
                  WHERE state = ?1 AND worker_id != ?2
                  ORDER BY rowid ASC",
@@ -5029,6 +5513,112 @@ fn extract_mentions(content: &str, candidates: &[Actor]) -> Vec<Actor> {
     hits
 }
 
+fn row_to_challenge_gate(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChallengeGate> {
+    Ok(ChallengeGate {
+        issue_id: row.get(0)?,
+        intent_hash: row.get(1)?,
+        chains: row.get::<_, i64>(2)?.max(0) as u32,
+        closed_at: row.get(3)?,
+    })
+}
+
+/// `auto_decide` 活动行 details JSON（details 缺席 / 非 JSON = None）。
+/// [`BoardStore::latest_auto_decide`] 与 [`BoardStore::auto_decide_details`]
+/// 共用——两处对「这条活动的决策词是什么」必须是同一种解析。
+fn parse_auto_decide_details(details: Option<&str>) -> Option<serde_json::Value> {
+    serde_json::from_str(details?).ok()
+}
+
+/// `auto_decide` 活动行 details JSON 里的 `decision` 词（details 缺席 /
+/// 非 JSON / 无该字段 / 非字符串 = None）。
+fn auto_decide_word(details: Option<&str>) -> Option<String> {
+    let value = parse_auto_decide_details(details)?;
+    value.get("decision")?.as_str().map(|s| s.to_string())
+}
+
+/// `relay_round` 行读取列序（id, issue_id, form, upstream, target, self_round,
+/// state, anchor_comment_id, created_at, closed_at）——与
+/// [`row_to_relay_round`] 的下标一一对应。
+const RELAY_ROUND_COLS: &str = "id, issue_id, form, upstream, target, self_round, state, \
+     anchor_comment_id, created_at, closed_at";
+
+/// 线值未知（form / state）= `FromSqlConversionFailure` loud 失败——行一旦
+/// 读不出枚举说明库被外部改坏或版本倒灌，静默回落成任何一个枚举值都会
+/// 让接力判定（闭合 / 退回）在错误的轮次上生效。
+fn row_to_relay_round(row: &rusqlite::Row<'_>) -> rusqlite::Result<RelayRound> {
+    let form: String = row.get(2)?;
+    let form = RelayForm::parse(&form).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            2,
+            rusqlite::types::Type::Text,
+            format!("relay_round.form 未知线值：{form}").into(),
+        )
+    })?;
+    let state: String = row.get(6)?;
+    let state = RelayRoundState::parse(&state).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            6,
+            rusqlite::types::Type::Text,
+            format!("relay_round.state 未知线值：{state}").into(),
+        )
+    })?;
+    Ok(RelayRound {
+        id: row.get(0)?,
+        issue_id: row.get(1)?,
+        form,
+        upstream: row.get(3)?,
+        target: row.get(4)?,
+        self_round: row.get::<_, i64>(5)?.max(0) as u32,
+        state,
+        anchor_comment_id: row.get(7)?,
+        created_at: row.get(8)?,
+        closed_at: row.get(9)?,
+    })
+}
+
+fn relay_round_by_id(conn: &Connection, id: i64) -> rusqlite::Result<RelayRound> {
+    conn.query_row(
+        &format!("SELECT {RELAY_ROUND_COLS} FROM relay_round WHERE id = ?1"),
+        params![id],
+        row_to_relay_round,
+    )
+}
+
+/// 迁移迁入一行轮次：单据不存在 = 0 行（`foreign_keys` 恒开下不硬写），
+/// 否则 1 行。`created_at` / `closed_at` 原样保留（旧评论时点是历史事实）。
+fn insert_legacy_relay_round(
+    tx: &rusqlite::Transaction<'_>,
+    round: &RelayRound,
+) -> Result<usize, String> {
+    tx.execute(
+        "INSERT INTO relay_round
+             (issue_id, form, upstream, target, self_round, state, anchor_comment_id,
+              created_at, closed_at)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+         WHERE EXISTS (SELECT 1 FROM issue WHERE id = ?1)",
+        params![
+            round.issue_id,
+            round.form.as_str(),
+            round.upstream,
+            round.target,
+            round.self_round as i64,
+            round.state.as_str(),
+            round.anchor_comment_id,
+            round.created_at,
+            round.closed_at
+        ],
+    )
+    .map_err(|e| format!("import_relay_rounds: {e}"))
+}
+
+fn row_to_challenge_nudge(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChallengeNudge> {
+    Ok(ChallengeNudge {
+        issue_id: row.get(0)?,
+        content: row.get(1)?,
+        created_at: row.get(2)?,
+    })
+}
+
 fn row_to_dispatch(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchRecord> {
     Ok(DispatchRecord {
         task_id: row.get(0)?,
@@ -5038,6 +5628,9 @@ fn row_to_dispatch(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchRecord> 
         dispatched_at: row.get(4)?,
         completed_at: row.get(5)?,
         generation: row.get(6)?,
+        fail_class: row.get(7)?,
+        gap_kind: row.get(8)?,
+        gaps_json: row.get(9)?,
     })
 }
 

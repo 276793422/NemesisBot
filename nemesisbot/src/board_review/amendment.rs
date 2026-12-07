@@ -17,7 +17,8 @@
 //!       PASS+无包 → 复现失败申报成立 → 挑战被否证 → 源单恢复重派（单据
 //!         不改）→ 链 settled
 //!       FAIL → [`reject_round`] 计轮；预算内 = 拒因 + 定向重派修订作者；
-//!         预算耗尽 = 链 failed + 修订单取消 + 源单停车 + 诊断包
+//!         预算耗尽 = 链 failed + 修订单取消 + 源单终局收口（诊断包并入
+//!         缺口评论）
 //!       UNSURE → 停车 @人（轮次不消耗）
 //! ```
 //!
@@ -249,33 +250,62 @@ pub(super) async fn review_amendment_order(
         }
     };
 
-    // ---- 结构性前置（fail-closed 停车三臂）----
+    // ---- 结构性前置（fail-closed 两臂：死局终局化，不再停车）----
     let source = match store.get_issue_by_number(&origin_id) {
         Ok(s) => s,
         Err(e) => {
-            return park_amendment_order(
+            // 结构性死局（终局收口）：挑战源单缺席 = 链前提不存在——评审
+            // 与生效永不可达，停车等人只是把死局挂起来。如实终局修订单。
+            terminal_close_issue(
                 deps,
                 &order,
-                "infra",
-                format!("挑战源单 {origin_id} 不存在或读取失败：{e}"),
-                serde_json::json!({ "origin_id": origin_id }),
+                TerminalClosure {
+                    gap_kind: "process_dead",
+                    gap_label: "挑战源单缺席（修订单无法生效）",
+                    gap_detail: format!(
+                        "挑战源单 {origin_id} 不存在或读取失败：{e}。修订单由挑战受理建单，源单缺席时链前提不存在，修订评审与生效永不可达。"
+                    ),
+                    tried: "源单按号读取失败（结构臂 fail-closed）".to_string(),
+                    resume_hint: "源单恢复在场后走挑战受理正规通道（系统重建修订单）；本修订单不再复评",
+                    mention: String::new(),
+                    mail_key: "board_upgrade",
+                    audit_extra: serde_json::json!({
+                        "origin_id": origin_id,
+                        "disposition": "terminal:amendment_source_missing",
+                    }),
+                },
             );
+            return Ok(true);
         }
     };
     let mut ledger = nemesis_board::ChallengeChainLedger::load(&deps.workspace);
     let chain = match ledger.active_chain_for(source.id) {
         Some(c) => c,
         None => {
-            return park_amendment_order(
+            // 结构性死局（终局收口）：修订单必须由挑战受理建单（链账本是
+            // 轮次预算单一真相源）——手工建的同源修订单不被自动评审，该
+            // 状态不可自愈，如实终局。
+            terminal_close_issue(
                 deps,
                 &order,
-                "infra",
-                format!(
-                    "源单 {} 无活跃挑战链：修订单必须由挑战受理建单（链账本是轮次预算单一真相源），手工建的同源修订单不被自动评审",
-                    source.number
-                ),
-                serde_json::json!({ "source": source.number }),
+                TerminalClosure {
+                    gap_kind: "process_dead",
+                    gap_label: "源单无活跃挑战链（手工建单不被自动评审）",
+                    gap_detail: format!(
+                        "源单 {} 无活跃挑战链：修订单必须由挑战受理建单（链账本是轮次预算单一真相源），手工建的同源修订单不被自动评审。",
+                        source.number
+                    ),
+                    tried: "链账本查询：源单名下无活跃挑战链".to_string(),
+                    resume_hint: "走挑战受理正规通道（对源单发起挑战，由系统建修订单）；本手工修订单不再复评",
+                    mention: String::new(),
+                    mail_key: "board_upgrade",
+                    audit_extra: serde_json::json!({
+                        "source": source.number,
+                        "disposition": "terminal:amendment_no_active_chain",
+                    }),
+                },
             );
+            return Ok(true);
         }
     };
 
@@ -288,22 +318,28 @@ pub(super) async fn review_amendment_order(
             Ok(p) => match project_archive_root(p.directory.as_deref()) {
                 Ok(root) => Some(root),
                 Err(e) => {
-                    return park_amendment_order(
+                    return suspend_amendment_order(
                         deps,
                         &order,
                         "infra",
                         format!("修订工作区（项目档案目录）不可解析：{e}"),
-                        serde_json::json!({ "project": p.name }),
+                        format!(
+                            "项目档案目录恢复（重建或重新注册）后自动重入：网关重启启动重放 / review.retrigger（number={}）。",
+                            order.number
+                        ),
                     );
                 }
             },
             Err(e) => {
-                return park_amendment_order(
+                return suspend_amendment_order(
                     deps,
                     &order,
                     "infra",
                     format!("项目行读取失败：{e}"),
-                    serde_json::json!({ "project_id": pid }),
+                    format!(
+                        "项目行恢复后自动重入：网关重启启动重放 / review.retrigger（number={}）。",
+                        order.number
+                    ),
                 );
             }
         },
@@ -365,49 +401,38 @@ pub(super) async fn review_amendment_order(
                 (p.is_file() && path_within(&p, &scratch)).then_some(p)
             };
             if let Err(why) = nemesis_board::amendment_pack_review(&b, &resolve_staged) {
-                reject_round(
+                return settle_reject_outcome(
                     deps,
                     &source,
-                    &order,
-                    &mut ledger,
-                    chain.seq,
-                    cfg.challenge.max_amendment_rounds,
-                    cfg.challenge.replan_min_scope,
-                    b.issues.len() + 1,
-                    "修订包预检失败",
-                    &why,
-                    true,
                     node_id,
                     &human_mention,
-                    &scratch,
-                )?;
-                return Ok(true);
+                    reject_round(
+                        deps,
+                        &source,
+                        &order,
+                        &mut ledger,
+                        chain.seq,
+                        cfg.challenge.max_amendment_rounds,
+                        cfg.challenge.replan_min_scope,
+                        b.issues.len() + 1,
+                        "修订包预检失败",
+                        &why,
+                        true,
+                        node_id,
+                        &human_mention,
+                        &scratch,
+                    )?,
+                )
+                .await;
             }
             Some(b)
         }
         nemesis_board::AmendmentIntake::Malformed(why) => {
-            reject_round(
+            return settle_reject_outcome(
                 deps,
                 &source,
-                &order,
-                &mut ledger,
-                chain.seq,
-                cfg.challenge.max_amendment_rounds,
-                cfg.challenge.replan_min_scope,
-                1,
-                "修订包格式不合法",
-                &why,
-                true,
                 node_id,
                 &human_mention,
-                &scratch,
-            )?;
-            return Ok(true);
-        }
-        // 无块两分支：交付缺席 = 廉价 FAIL（不进 LLM）；交付在场 = 复现
-        // 失败申报 → LLM 审诚实性（物种判定执行器）。
-        nemesis_board::AmendmentIntake::NoBlock => {
-            if delivery_text.trim().is_empty() {
                 reject_round(
                     deps,
                     &source,
@@ -417,14 +442,43 @@ pub(super) async fn review_amendment_order(
                     cfg.challenge.max_amendment_rounds,
                     cfg.challenge.replan_min_scope,
                     1,
-                    "修订交付缺席",
-                    "修订单已送审但无任何交付评论（复现记录/修订包/复现失败申报均缺席）",
-                    false,
+                    "修订包格式不合法",
+                    &why,
+                    true,
                     node_id,
                     &human_mention,
                     &scratch,
-                )?;
-                return Ok(true);
+                )?,
+            )
+            .await;
+        }
+        // 无块两分支：交付缺席 = 廉价 FAIL（不进 LLM）；交付在场 = 复现
+        // 失败申报 → LLM 审诚实性（物种判定执行器）。
+        nemesis_board::AmendmentIntake::NoBlock => {
+            if delivery_text.trim().is_empty() {
+                return settle_reject_outcome(
+                    deps,
+                    &source,
+                    node_id,
+                    &human_mention,
+                    reject_round(
+                        deps,
+                        &source,
+                        &order,
+                        &mut ledger,
+                        chain.seq,
+                        cfg.challenge.max_amendment_rounds,
+                        cfg.challenge.replan_min_scope,
+                        1,
+                        "修订交付缺席",
+                        "修订单已送审但无任何交付评论（复现记录/修订包/复现失败申报均缺席）",
+                        false,
+                        node_id,
+                        &human_mention,
+                        &scratch,
+                    )?,
+                )
+                .await;
             }
             None
         }
@@ -464,12 +518,15 @@ pub(super) async fn review_amendment_order(
     let review_root = match review_root {
         Ok(r) => r,
         Err(e) => {
-            return park_amendment_order(
+            return suspend_amendment_order(
                 deps,
                 &order,
                 "infra",
                 format!("评审执行根不可解析：{e}"),
-                serde_json::json!({ "action": "review_root_decision", "result": e }),
+                format!(
+                    "评审执行根恢复后自动重入：网关重启启动重放 / review.retrigger（number={}）。",
+                    order.number
+                ),
             );
         }
     };
@@ -548,7 +605,7 @@ pub(super) async fn review_amendment_order(
                 spawn_review_retry(deps.clone(), issue_id, attempt);
                 return Ok(true);
             }
-            return park_amendment_order(
+            return suspend_amendment_order(
                 deps,
                 &order,
                 "retry_exhausted",
@@ -556,14 +613,10 @@ pub(super) async fn review_amendment_order(
                     "修订评审自身失败且重评预算耗尽（failure_retries={}）：{last_err}",
                     cfg.review.failure_retries
                 ),
-                serde_json::json!({
-                    "action": "review_retry",
-                    "result": format!(
-                        "重评 {}/{} 次后仍失败：{last_err}",
-                        ctx.retry,
-                        cfg.review.failure_retries
-                    ),
-                }),
+                format!(
+                    "评审侧故障不惩罚修订作者：修好环境（检查模型端点 / 调大 board.review.failure_retries）后自动重入——网关重启启动重放 / review.retrigger（number={}）。",
+                    order.number
+                ),
             );
         }
     };
@@ -608,18 +661,17 @@ pub(super) async fn review_amendment_order(
                         "gate": why,
                     }),
                 );
-                return park_amendment_order(
+                return suspend_amendment_order(
                     deps,
                     &order,
                     "intent_anchor_coarse",
                     format!(
-                        "修订评审通过但意图锚过粗（无法客观判定修订是否保真原意图），问询未获允许（{why}）：保守拒生效，人工核阅锚粒度后处置（修订轮次未消耗）"
+                        "修订评审通过但意图锚过粗（无法客观判定修订是否保真原意图），问询未获允许（{why}）：保守拒生效，修订轮次未消耗"
                     ),
-                    serde_json::json!({
-                        "action": "anchor_gate",
-                        "result": why,
-                        "question": question,
-                    }),
+                    format!(
+                        "锚粒度核阅后 review.retrigger（number={}）复评——复评将重新发起问询，允许放宽即按现结论生效。",
+                        order.number
+                    ),
                 );
             }
         }
@@ -644,16 +696,16 @@ pub(super) async fn review_amendment_order(
                     Ok(a) => a,
                     Err(e) => {
                         warn!("[BoardReview] 修订单 {} 修订生效失败：{e}", order.number);
-                        return park_amendment_order(
+                        return suspend_amendment_order(
                             deps,
                             &order,
                             "amendment_apply_failed",
                             format!("修订评审已通过但生效失败（不烧修订轮次）：{e}"),
-                            serde_json::json!({
-                                "action": "apply_amendment",
-                                "result": e,
-                                "scratch": scratch.display().to_string(),
-                            }),
+                            format!(
+                                "生效面故障修复后 review.retrigger（number={}）复评生效（评审已过、轮次未消耗；失败现场 scratch={}）。",
+                                order.number,
+                                scratch.display()
+                            ),
                         );
                     }
                 };
@@ -779,53 +831,49 @@ pub(super) async fn review_amendment_order(
                 output.gap.clone()
             };
             let impact_scope = block.as_ref().map_or(1, |b| b.issues.len() + 1);
-            reject_round(
+            return settle_reject_outcome(
                 deps,
                 &source,
-                &order,
-                &mut ledger,
-                chain.seq,
-                cfg.challenge.max_amendment_rounds,
-                cfg.challenge.replan_min_scope,
-                impact_scope,
-                "修订评审三检查未通过",
-                &gap,
-                false,
                 node_id,
                 &human_mention,
-                &scratch,
-            )?;
+                reject_round(
+                    deps,
+                    &source,
+                    &order,
+                    &mut ledger,
+                    chain.seq,
+                    cfg.challenge.max_amendment_rounds,
+                    cfg.challenge.replan_min_scope,
+                    impact_scope,
+                    "修订评审三检查未通过",
+                    &gap,
+                    false,
+                    node_id,
+                    &human_mention,
+                    &scratch,
+                )?,
+            )
+            .await;
         }
         nemesis_board::ReviewVerdict::Unsure => {
-            // 轮次不消耗：修订单停车 @人（证据不足不是修订作者的失败，
-            // 烧轮次会惩罚诚实申报）。
-            let handoff_note = park_with_handoff(
+            // 轮次不消耗：证据不足不是修订作者的失败，烧轮次会惩罚诚实
+            // 申报。挂起语义（终局收口 goal）：核阅补材料后 review.retrigger
+            // 即自动续跑——不写停车档案（牌永不亮）、order 名下不落审计行
+            // （挂起不是决策；source 名下的 UNSURE 记账保留——证据链可见，
+            // 且不阻塞 order 重放）。
+            notify_selfheal_pending(
                 deps,
-                &order.number,
-                order.id,
-                nemesis_board::handoff::HandoffSpec {
-                    stop_kind: "amendment_unsure",
-                    suggested_action: "manual_check",
+                &order,
+                SelfhealPending {
+                    kind: "修订评审无法判定（UNSURE）",
                     hint: format!(
-                        "修订评审无法判定（证据不足）：人工核阅修订单与修订工作区（{}）。修订轮次未消耗（{}/{}）。",
-                        scratch.display(),
+                        "修订评审无法判定（证据不足）：修订轮次未消耗（{}/{}）。核阅修订单与修订工作区（{}），补充材料后 review.retrigger（number={}）复评。",
                         chain.rounds,
-                        cfg.challenge.max_amendment_rounds
-                    ),
-                    resume_entry: format!(
-                        "review.retrigger（number={}，补充材料后复评）",
+                        cfg.challenge.max_amendment_rounds,
+                        scratch.display(),
                         order.number
                     ),
-                    environment: serde_json::json!({
-                        "source": source.number,
-                        "chain_seq": chain.seq,
-                        "rounds": chain.rounds,
-                        "max_rounds": cfg.challenge.max_amendment_rounds,
-                    }),
-                    attempted: vec![serde_json::json!({
-                        "action": "amendment_review",
-                        "result": format!("UNSURE：{}", output.reasons.join("；")),
-                    })],
+                    mail_key: "board_upgrade",
                 },
             );
             post_review_comment(
@@ -833,8 +881,12 @@ pub(super) async fn review_amendment_order(
                 order.id,
                 node_id,
                 &format!(
-                    "{}🤷 修订评审无法判定，请人工裁决（修订轮次未消耗：{}/{}）。{handoff_note}",
-                    human_mention, chain.rounds, cfg.challenge.max_amendment_rounds
+                    "{}🤷 修订评审无法判定，已挂起自动复评（证据不足；修订轮次未消耗：{}/{}）。核阅修订工作区（{}）补充材料后 review.retrigger（number={}）复评。",
+                    human_mention,
+                    chain.rounds,
+                    cfg.challenge.max_amendment_rounds,
+                    scratch.display(),
+                    order.number
                 ),
             )?;
             record_auto_decide(
@@ -849,7 +901,7 @@ pub(super) async fn review_amendment_order(
                 }),
             );
             warn!(
-                "[BoardReview] 修订单 {} 修订评审 UNSURE → 停车人工（轮次未消耗）",
+                "[BoardReview] 修订单 {} 修订评审 UNSURE → 挂起待补材料（轮次未消耗）",
                 order.number
             );
         }
@@ -857,39 +909,39 @@ pub(super) async fn review_amendment_order(
     Ok(true)
 }
 
-/// 修订单 fail-closed 停车（结构性前置失败三臂 + 生效失败 + 评审重评预算
-/// 耗尽共用出口）。恒 `Ok(true)`（停车即终局处置，交人工）。
-fn park_amendment_order(
+/// 修订单挂起自动处理（终局收口 goal 批 1：S 类持态站点共用出口）。瞬态
+/// 故障的恢复是全自动的（环境修复后网关重启重放 / review.retrigger 重入
+/// 漏斗），无需任何人裁决——挂起语义保留，但**不写停车档案**（牌永不亮）、
+/// 不落 order 名下审计行（挂起不是决策）；首拍发三通道告知 + 挂起评论。
+/// 恒 `Ok(true)`（挂起即本轮处置完毕）。结构性死局不走本助手——那些走
+/// [`terminal_close_issue`] 如实终局。
+fn suspend_amendment_order(
     deps: &BoardReviewDeps,
     order: &nemesis_board::Issue,
-    stop_kind: &'static str,
+    kind: &'static str,
     why: String,
-    attempted: serde_json::Value,
+    hint: String,
 ) -> Result<bool, String> {
     let store = deps.store.as_ref();
     let node_id = deps.identity.node_id();
     warn!(
-        "[BoardReview] 修订单 {} 停车（{stop_kind}）：{why}",
+        "[BoardReview] 修订单 {} 挂起自动处理（{kind}）：{why}",
         order.number
     );
-    let handoff_note = park_with_handoff(
+    notify_selfheal_pending(
         deps,
-        &order.number,
-        order.id,
-        nemesis_board::handoff::HandoffSpec {
-            stop_kind,
-            suggested_action: "manual_check",
-            hint: format!("修订评审结构性失败：{why}；人工核阅后处置"),
-            resume_entry: format!("review.retrigger（number={}，修复后复评）", order.number),
-            environment: serde_json::json!({ "order": order.number }),
-            attempted: vec![attempted],
+        order,
+        SelfhealPending {
+            kind: "修订评审挂起",
+            hint: format!("{why}\n\n{hint}"),
+            mail_key: "board_upgrade",
         },
     );
     post_review_comment(
         store,
         order.id,
         node_id,
-        &format!("⏸ 修订评审停车：{why}{handoff_note}"),
+        &format!("⏸ 修订评审挂起自动处理（{kind}）：{why}\n\n{hint}"),
     )?;
     Ok(true)
 }
@@ -1333,10 +1385,15 @@ fn path_within(p: &Path, root: &Path) -> bool {
 // ---------------------------------------------------------------------------
 
 /// 链收口点的入口关闭落账（批 5 同源单链上限）：源单累计终结链数达
-/// `max_chains_per_issue` → gate 落账（intent 锚 = 源单现态指纹）+
-/// marker 评论投影（dispatch 廉价确认段消费）。`max_chains_per_issue`
-/// 0 = 关（与其他 board 预算键惯例一致）；cfg 读取失败 = 诚实跳过
-/// （gate 是护栏不是主路径）。重复落账不改锚（ledger 层幂等）。
+/// `max_chains_per_issue` → gate 落 board.db `challenge_gate` 表（intent
+/// 锚 = 源单现态指纹；批 4 评论去 IPC 化——机器事实只在表，消费面
+/// 【dispatch 廉价确认段 / 受理闸 / 人工重派检查】一律读表）+ 首次
+/// 关闭落一条**人读通知**评论（不承载机器契约，落不下也不影响闸）。
+/// `max_chains_per_issue` 0 = 关（与其他 board 预算键惯例一致）；cfg
+/// 读取失败 = 诚实跳过（gate 是护栏不是主路径）。重复落账不改锚
+/// （store 层 set-or-keep：已有记录原样保留，返回 just_closed=false）。
+/// 落账失败 = warn 继续（入口保持开放：挑战书照常受理，只是失去
+/// 「重复挑战只记账不开修订循环」的预算护栏，不阻断评审主线）。
 fn maybe_close_challenge_gate(
     deps: &BoardReviewDeps,
     ledger: &mut nemesis_board::ChallengeChainLedger,
@@ -1359,16 +1416,23 @@ fn maybe_close_challenge_gate(
         .ok()
         .and_then(|d| d.last().map(|x| x.worker_id.clone()));
     let intent = nemesis_board::intent_fingerprint_of_issue(source, target.as_deref());
-    // marker 评论只在首次关闭落一条（gate 幂等锚定——重复收口不重发投影，
-    // dispatch 确认段 rfind 取最新 marker 不被新 chains 值混淆）。
-    let is_first_close = ledger.gate_of(source.id).is_none();
-    ledger.close_gate(source.id, &intent, count);
-    if is_first_close {
+    // 通知评论只在首次关闭落一条（重复收口不重发）。
+    let just_closed = match deps.store.close_challenge_gate(source.id, &intent, count) {
+        Ok((_, just_closed)) => just_closed,
+        Err(e) => {
+            warn!(
+                "[BoardReview] 源单 {} 入口关闭落账失败（挑战入口保持开放）：{e}",
+                source.number
+            );
+            return;
+        }
+    };
+    if just_closed {
         let _ = post_review_comment(
             deps.store.as_ref(),
             source.id,
             node_id,
-            &nemesis_board::render_gate_marker(count, &intent),
+            &nemesis_board::render_gate_marker(count),
         );
     }
     warn!(
@@ -1407,32 +1471,21 @@ fn replan_arm(
         &Actor::system("board-review"),
     )?;
     maybe_close_challenge_gate(deps, ledger, source, node_id);
-    // replan 起草（既有机器；spawn 异步——本臂只负责触发与停车登记）。
+    // replan 起草（既有机器；spawn 异步——本臂只负责触发与挂起登记）。
     crate::board_replan::spawn_replan_draft(deps.clone(), source.id, "challenge_replan");
-    let handoff_note = park_with_handoff(
+    // 挂起语义（终局收口 goal）：源单等 replan 落地自动流转——不写停车
+    // 档案（牌永不亮）、不落停车审计行（replan 触发记账保留见下）；首拍
+    // 三通道告知。
+    notify_selfheal_pending(
         deps,
-        &source.number,
-        source.id,
-        nemesis_board::handoff::HandoffSpec {
-            stop_kind: "challenge_replan",
-            suggested_action: "await_replan",
+        source,
+        SelfhealPending {
+            kind: "挑战链终局·触发重规划",
             hint: format!(
-                "挑战链终局（计划结构错）：修订包影响面 {impact_scope} 单 ≥ replan_min_scope={replan_min_scope}，多环节矛盾判定为计划结构错——已触发重规划从零重排（拒绝链全程留板：修订单 {} 已取消、拒因评论在案）。重排完成后按新计划继续；本单如需立即人工处置可 issue.dispatch",
+                "修订包影响面 {impact_scope} 单 ≥ replan_min_scope={replan_min_scope}，多环节矛盾判定为计划结构错——已触发重规划从零重排（拒绝链全程留板：修订单 {} 已取消、拒因评论在案）。重排完成后按新计划继续；issue.dispatch 可人工接管。",
                 order.number
             ),
-            resume_entry: "replan 确认落地后按新计划流转 / issue.dispatch（人工接管）".into(),
-            environment: serde_json::json!({
-                "amendment_order": order.number,
-                "chain_seq": chain_seq,
-                "rounds": consumed,
-                "max_rounds": max_rounds,
-                "impact_scope": impact_scope,
-                "replan_min_scope": replan_min_scope,
-            }),
-            attempted: vec![serde_json::json!({
-                "action": "amendment_rounds",
-                "result": format!("修订影响面 {impact_scope} 单 ≥ {replan_min_scope}：结构错判 replan（拒绝第 {consumed} 轮：{reason_title}）"),
-            })],
+            mail_key: "board_upgrade",
         },
     );
     post_review_comment(
@@ -1440,7 +1493,7 @@ fn replan_arm(
         source.id,
         node_id,
         &format!(
-            "{}🧭 挑战链终局（计划结构错）：修订影响面 {impact_scope} 单 ≥ replan_min_scope={replan_min_scope}——矛盾横跨多环节，逐环修订治不了结构性问题，已触发重规划从零重排（修订单 {} 已取消，拒因留板作 replan 输入）。{handoff_note}\n\n### 触发现场（第 {consumed}/{max_rounds} 轮拒绝）\n{reason_title}：{detail}",
+            "{}🧭 挑战链终局（计划结构错）：修订影响面 {impact_scope} 单 ≥ replan_min_scope={replan_min_scope}——矛盾横跨多环节，逐环修订治不了结构性问题，已触发重规划从零重排（修订单 {} 已取消，拒因留板作 replan 输入；重排落地后自动流转）。\n\n### 触发现场（第 {consumed}/{max_rounds} 轮拒绝）\n{reason_title}：{detail}",
             human_mention, order.number
         ),
     )?;
@@ -1460,7 +1513,7 @@ fn replan_arm(
         }),
     );
     warn!(
-        "[BoardReview] 修订单 {} 挑战链终局走 replan 臂（影响面 {impact_scope}≥{replan_min_scope}，第 {consumed}/{max_rounds} 轮拒绝）：链 failed，源单 {} 停车待重排",
+        "[BoardReview] 修订单 {} 挑战链终局走 replan 臂（影响面 {impact_scope}≥{replan_min_scope}，第 {consumed}/{max_rounds} 轮拒绝）：链 failed，源单 {} 挂起待重排（牌不亮）",
         order.number, source.number
     );
     Ok(())
@@ -1474,6 +1527,42 @@ fn replan_arm(
 /// 状态转移）。a 臂（物种二关通道）不在本漏斗——其判据消费点在受理闸
 /// （新挑战 vs 已证可行链，mod.rs）。
 #[allow(clippy::too_many_arguments)]
+/// 修订拒绝漏斗结局（技术总监机制计划批 3）：修订预算耗尽不再直接
+/// 终局——架构链烧尽 → 上溯产品（同步建单）；产品链烧尽 / 上溯已穷尽
+/// → 内部穷尽 → 总监（async，由调用方 settle_reject_outcome 执行）。
+#[derive(Debug)]
+pub(crate) enum RejectOutcome {
+    /// 常规拒绝已处理（预算内重派 / 已上溯产品 / 已落自愈挂起）。
+    Handled,
+    /// 内部修正链穷尽——需总监介入（调用方 async 执行）。
+    NeedDirector { trigger: String },
+}
+
+/// 拒绝漏斗结局收尾（调用方统一出口）：Handled = 照旧闭环；NeedDirector
+/// = 总监介入（主 agent loop 晚解析——缺席走自愈挂起，不编造结论）。
+async fn settle_reject_outcome(
+    deps: &BoardReviewDeps,
+    source: &nemesis_board::Issue,
+    node_id: &str,
+    human_mention: &str,
+    outcome: RejectOutcome,
+) -> Result<bool, String> {
+    if let RejectOutcome::NeedDirector { trigger } = outcome {
+        let loop_opt = super::resolve_review_agent_loop(deps, None, source.id);
+        super::director_takeover_or_close(
+            deps,
+            source,
+            loop_opt.as_ref(),
+            &trigger,
+            &Actor::agent(node_id),
+            human_mention,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(true)
+}
+
 fn reject_round(
     deps: &BoardReviewDeps,
     source: &nemesis_board::Issue,
@@ -1489,7 +1578,7 @@ fn reject_round(
     node_id: &str,
     human_mention: &str,
     scratch: &Path,
-) -> Result<(), String> {
+) -> Result<RejectOutcome, String> {
     let store = deps.store.as_ref();
     let consumed = ledger.record_round(source.id).ok_or_else(|| {
         format!(
@@ -1515,13 +1604,17 @@ fn reject_round(
             detail,
             node_id,
             human_mention,
-        );
+        )
+        .map(|_| RejectOutcome::Handled);
     }
 
     if consumed >= max_rounds {
-        // b 臂（预算耗尽 + 影响面 < scope）：真矛盾 → 链 failed + 修订单
-        // 取消 + 源单停车 + 完整诊断包（约束源 + 复现记录 + 放松史）。
-        // 诊断包是替代「五连原样重放」的一次 dense 决策点。
+        // 技术总监机制计划批 3（终局后移）：修订预算耗尽不再终局。
+        // 链 failed + 修订单取消照旧；源单去向 = 修订链层级二分：
+        // - 架构链（level≠product）且未上溯过 → 上溯产品（产品修订单：
+        //   PRD 是产品发出的，产品必然能解决——修订后涟漪 + 架构师重规划
+        //   + 源单自动重派）；
+        // - 产品链烧尽 / 已上溯过 → 内部穷尽 → 技术总监（NeedDirector）。
         let constraint_sources = ledger
             .active_chain_for(source.id)
             .map(|c| c.constraint_sources)
@@ -1547,60 +1640,66 @@ fn reject_round(
         } else {
             constraint_sources.join("、")
         };
-        let handoff_note = park_with_handoff(
-            deps,
-            &source.number,
-            source.id,
-            nemesis_board::handoff::HandoffSpec {
-                stop_kind: "challenge_budget_exhausted",
-                suggested_action: "manual_check",
-                hint: format!(
-                    "修订轮数预算耗尽（{consumed} 轮 / 上限 {max_rounds}）：自动修订未通过评审（真矛盾终局——复现实验未支持修订可行）。人工决策点：修单据（源单描述/验收标准）后人工重派；若判断矛盾不成立可 review.retrigger 复评；若判断为执行能力不足，重派走专家阶梯",
-                ),
-                resume_entry: "issue.dispatch（人工修单后重派）/ review.retrigger（复评）".into(),
-                environment: serde_json::json!({
-                    "amendment_order": order.number,
-                    "chain_seq": chain_seq,
-                    "rounds": consumed,
-                    "max_rounds": max_rounds,
-                    "constraint_sources": constraint_sources,
-                    "scratch": scratch.display().to_string(),
-                }),
-                attempted: vec![serde_json::json!({
-                    "action": "amendment_rounds",
-                    "result": format!("{consumed} 轮修订全部被拒（上限 {max_rounds}）"),
-                })],
-            },
+        let diagnosis_pack = format!(
+            "**修订烧尽诊断包**（{consumed}/{max_rounds} 轮修订全部被拒）\n- 受质疑约束源：{constraint_line}\n- 复现记录目录：{}\n- 修订放松史（修订单拒因，新→旧）：\n{diagnosis}",
+            scratch.display()
         );
-        post_review_comment(
-            store,
-            source.id,
-            node_id,
-            &format!(
-                "{}🛑 挑战修订预算耗尽：{consumed} 轮修订均未通过评审（上限 {max_rounds}），修订单 {} 已取消，本单停车待人工裁决。{handoff_note}\n\n### 真矛盾诊断包（一次 dense 决策点）\n- 受质疑约束源：{constraint_line}\n- 复现记录目录：{}\n- 修订放松史（修订单拒因，新→旧）：\n{diagnosis}",
-                human_mention,
-                order.number,
-                scratch.display()
-            ),
-        )?;
-        record_auto_decide(
-            deps,
-            source.id,
-            "challenge_budget_exhausted",
-            "FAIL",
-            serde_json::json!({
-                "order": order.number,
-                "chain_seq": chain_seq,
-                "rounds": consumed,
-                "max_rounds": max_rounds,
-                "constraint_sources": constraint_sources,
-            }),
-        );
+        let is_product_chain = order
+            .origin
+            .as_ref()
+            .and_then(|o| o.origin_meta.get("level"))
+            .is_some_and(|l| l == PRODUCT_LEVEL_KEY);
+        let already_escalated = has_product_escalation_for(deps, source).unwrap_or(true);
+        if !is_product_chain && !already_escalated {
+            match create_product_escalation_order(deps, source, &diagnosis_pack, &[]) {
+                Ok(product_order) => {
+                    info!(
+                        "[BoardReview] 修订单 {} 修订预算耗尽（{consumed}/{max_rounds}）：架构链 failed → 上溯产品（产品修订单 {product_order}）",
+                        order.number
+                    );
+                    return Ok(RejectOutcome::Handled);
+                }
+                Err(e) => {
+                    // 上溯建单失败 = 机制故障 → S 类自愈挂起（不终局不等人）。
+                    warn!(
+                        "[BoardReview] 修订单 {} 预算耗尽后上溯产品建单失败 → 自愈挂起：{e}",
+                        order.number
+                    );
+                    super::notify_selfheal_pending(
+                        deps,
+                        source,
+                        super::SelfhealPending {
+                            kind: "上溯产品·修订单建单失败",
+                            hint: format!(
+                                "架构修订链烧尽（{consumed}/{max_rounds}），应上溯产品但产品修订单建单失败：{e}。重放/复评自动重入（review.retrigger number={}）。",
+                                source.number
+                            ),
+                            mail_key: "board_upgrade",
+                        },
+                    );
+                    return Ok(RejectOutcome::Handled);
+                }
+            }
+        }
         warn!(
-            "[BoardReview] 修订单 {} 修订预算耗尽（{consumed}/{max_rounds}）：链 failed，源单 {} 停车（真矛盾诊断包）",
-            order.number, source.number
+            "[BoardReview] 修订单 {} 修订预算耗尽（{consumed}/{max_rounds}）：{} → 内部穷尽，转技术总监",
+            order.number,
+            if is_product_chain {
+                "产品链 failed"
+            } else {
+                "架构链 failed 且产品上溯已穷尽"
+            }
         );
-        return Ok(());
+        return Ok(RejectOutcome::NeedDirector {
+            trigger: format!(
+                "修订链烧尽（{consumed}/{max_rounds} 轮全拒；{}）且产品修订已穷尽（内部穷尽）",
+                if is_product_chain {
+                    "产品链"
+                } else {
+                    "架构链"
+                }
+            ),
+        });
     }
 
     // 预算内：拒因评论 + 定向重派修订作者（原 worker）。
@@ -1643,14 +1742,21 @@ fn reject_round(
     ) {
         Ok(_) => {}
         Err(e) => {
-            // estop / 在途派发等闸拒绝：诚实留痕（estop 释放后既有触发器
-            // 兜底；人工 issue.dispatch 随时可介入）。
-            let _ = post_review_comment(
-                store,
-                order.id,
-                node_id,
-                &format!("⏸ 修订重派失败：{e}；可人工 issue.dispatch 或等环境恢复后重试"),
-            );
+            // 派发 Err 三分诊（单实现）：estop / 竞态在途静默让位
+            //（estop 释放后既有触发器兜底、并发触发源数秒内自己发车——
+            // 对瞬时态写 ⏸ 评论是撒谎）；真失败诚实留痕（人工
+            // issue.dispatch 随时可介入）。
+            match triage_dispatch_err(deps, order.id, "修订重派", &e) {
+                DispatchErrTriage::EstopFrozen | DispatchErrTriage::RaceYield => {}
+                DispatchErrTriage::RealFailure => {
+                    let _ = post_review_comment(
+                        store,
+                        order.id,
+                        node_id,
+                        &format!("⏸ 修订重派失败：{e}；可人工 issue.dispatch 或等环境恢复后重试"),
+                    );
+                }
+            }
         }
     }
     record_auto_decide(
@@ -1670,7 +1776,7 @@ fn reject_round(
         "[BoardReview] 修订单 {} 修订被拒（{consumed}/{max_rounds}）：定向重派 {target}",
         order.number
     );
-    Ok(())
+    Ok(RejectOutcome::Handled)
 }
 
 // ---------------------------------------------------------------------------
@@ -1732,12 +1838,22 @@ fn restore_source_and_redispatch(
             );
         }
         Err(e) => {
-            let _ = post_review_comment(
-                store,
-                source.id,
-                node_id,
-                &format!("{head}；⚠️ 自动重派失败：{e}——可人工 issue.dispatch（目标 {target}）。"),
-            );
+            // 派发 Err 三分诊（单实现）：estop / 竞态在途静默让位（既有
+            // 触发器兜底；链照常 settled——修订/否证事实已成立，派发是
+            // 执行层事务）；真失败诚实留痕人工兜底。
+            match triage_dispatch_err(deps, source.id, "源单恢复重派", &e) {
+                DispatchErrTriage::EstopFrozen | DispatchErrTriage::RaceYield => {}
+                DispatchErrTriage::RealFailure => {
+                    let _ = post_review_comment(
+                        store,
+                        source.id,
+                        node_id,
+                        &format!(
+                            "{head}；⚠️ 自动重派失败：{e}——可人工 issue.dispatch（目标 {target}）。"
+                        ),
+                    );
+                }
+            }
         }
     }
     info!(
@@ -1745,6 +1861,167 @@ fn restore_source_and_redispatch(
         source.number
     );
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 产品上溯（技术总监机制计划批 3）：架构修订链确认原设计不可行 →
+// 上溯产品修 PRD。复用修订单全通道（AMENDMENT 交付契约 / 修订评审 /
+// settled 生效 → 源单重派 / 涟漪），差异面：职能 = product、
+// 描述 = 上溯诊断包、origin_meta.level = product（审计与「已上溯」判定）。
+// ---------------------------------------------------------------------------
+
+/// 产品修订单 origin_meta 的 level 键值。
+pub(crate) const PRODUCT_LEVEL_KEY: &str = "product";
+
+/// 源单是否已建过产品修订单（「已上溯」判定——产品链也烧尽 = 内部穷尽
+/// → 总监）。origin_id = 源单 number（与修订单受理同键），meta.level
+/// 过滤。
+pub(crate) fn has_product_escalation_for(
+    deps: &BoardReviewDeps,
+    source: &nemesis_board::Issue,
+) -> Result<bool, String> {
+    let orders = deps.store.list_issues_by_origin(
+        nemesis_board::AMENDMENT_ORIGIN_TYPE,
+        &source.number,
+        50,
+    )?;
+    Ok(orders.iter().any(|o| {
+        o.origin
+            .as_ref()
+            .and_then(|x| x.origin_meta.get("level"))
+            .map(|l| l == PRODUCT_LEVEL_KEY)
+            .unwrap_or(false)
+    }))
+}
+
+/// 建产品修订单并派发，源单挂起（受理语义与架构修订单对称）。
+/// 返回修订单号（审计面用）。
+pub(crate) fn create_product_escalation_order(
+    deps: &BoardReviewDeps,
+    source: &nemesis_board::Issue,
+    diagnosis: &str,
+    directives: &[String],
+) -> Result<String, String> {
+    let store = deps.store.as_ref();
+    let system = Actor::system("board-review");
+    let node_id = deps.identity.node_id();
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&deps.workspace);
+    let seq = ledger
+        .chains_for(source.id)
+        .iter()
+        .map(|c| c.seq)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let scratch_display = format!("board/amendments/{}-R{seq}-product", source.number);
+
+    let directives_text = if directives.is_empty() {
+        "（协商未给出具体指令——按诊断包自主判断修订方向）".to_string()
+    } else {
+        directives
+            .iter()
+            .map(|d| format!("- {d}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let description = format!(
+        "## 产品修订（上溯诊断包）\n\
+架构师确认：源单 {number} 按当前 PRD 无法达成（架构修订预算耗尽 / 协商确认原设计不可行）。\
+本单是**产品修订单**：修订 PRD 使需求可达成——收窄 AC / 调整需求 / 明确边界。\
+PRD 是产品发出的，产品必然能解决：要么修订需求定义，要么收窄验收标准，\
+要么明确该场景为非目标。\n\n\
+### 上溯诊断包\n{diagnosis}\n\n\
+### 修订方向（协商/总监产出，供参考）\n{directives_text}\n\n\
+### 交付契约\n修订落盘走 <AMENDMENT> 交付契约（与修订单同源——PRD 文件修订），\
+修订工作区：{scratch_display}",
+        number = source.number,
+    );
+
+    let mut origin_meta = std::collections::BTreeMap::new();
+    origin_meta.insert("chain_seq".to_string(), seq.to_string());
+    origin_meta.insert("level".to_string(), PRODUCT_LEVEL_KEY.to_string());
+    origin_meta.insert(
+        "diagnosis".to_string(),
+        diagnosis.chars().take(200).collect(),
+    );
+    let order = store.create_issue(nemesis_board::NewIssue {
+        title: format!("产品修订：{}（R{seq}）", source.number),
+        description,
+        acceptance_criteria: Some(nemesis_board::render_amendment_order_acceptance(
+            &scratch_display,
+        )),
+        priority: source.priority,
+        parent_issue_id: Some(source.id),
+        project_id: source.project_id,
+        required_role: source.required_role.clone(),
+        required_tags: source.required_tags.clone(),
+        required_profession: Some("product".to_string()),
+        required_backend: source.required_backend.clone(),
+        required_capabilities: source.required_capabilities.clone(),
+        origin: Some(nemesis_board::TaskOrigin {
+            origin_type: nemesis_board::AMENDMENT_ORIGIN_TYPE.into(),
+            origin_id: source.number.clone(),
+            origin_meta,
+        }),
+        ..Default::default()
+    })?;
+
+    // 执行档继承（同架构修订单受理——见 accept_and_create 注释）。
+    if let Some(tier) = source.execution {
+        store.set_issue_execution(order.id, Some(tier), &system)?;
+    }
+
+    // 派发先于挂起（时序硬约束，同 accept_and_create）。
+    let candidates = nemesis_web::handlers::board::matcher_candidates(store, &deps.cluster);
+    let backend_of = |t: &str| {
+        nemesis_web::handlers::board::resolve_remote_backend(t, Some(&deps.cluster), &deps.store)
+    };
+    let dispatch_note = match nemesis_workflow_core::dispatch::dispatch_subissue_auto_core(
+        nemesis_web::handlers::board::live_board_config().as_ref(),
+        &deps.store,
+        &candidates,
+        &backend_of,
+        &nemesis_web::handlers::experts::live_experts_roster(),
+        order.id,
+        &system,
+        true,
+    ) {
+        Ok(Some(_)) => "并已派发".to_string(),
+        Ok(None) => "（暂缓派发：等节点可用后 sweep 自动接力）".to_string(),
+        Err(e) => {
+            let _ = store.add_comment(nemesis_board::NewComment {
+                issue_id: order.id,
+                author: system.clone(),
+                content: format!(
+                    "⏸ 产品修订单自动派发失败：{e}；可人工派发（issue.dispatch）或等环境恢复后 sweep 重试"
+                ),
+                parent_id: None,
+                ctype: nemesis_board::CommentType::System,
+            });
+            "（自动派发失败：可人工 issue.dispatch）".to_string()
+        }
+    };
+
+    // 挂起源单 + 受理评论。
+    store.transition_issue(source.id, IssueStatus::Blocked, &system)?;
+    let _ = post_review_comment(
+        store,
+        source.id,
+        node_id,
+        &format!(
+            "⏸ 上溯产品：产品修订单 {} 筹建完成{dispatch_note}。架构修订确认原设计不可行，\
+             本单在 PRD 修订生效前暂停派发；修订生效后涟漪 + 架构师重规划 + 源单自动重派。",
+            order.number
+        ),
+    );
+
+    // 链开账（产品链 seq 延续——轮次预算账本同源）。
+    let record = ledger.open_chain(source.id, order.id);
+    info!(
+        "[BoardReview] 源单 {} 上溯产品：修订单 {}（链 R{}）已建{dispatch_note}",
+        source.number, order.number, record.seq
+    );
+    Ok(order.number)
 }
 
 #[cfg(test)]

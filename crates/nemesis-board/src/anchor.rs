@@ -644,8 +644,20 @@ pub fn run_anchors_dual_ext(
             // exec 的执行根：项目目录在场优先（档案管线合并产物的主落点），
             // 否则 workspace 根。cwd 语义与文件锚点的项目目录优先 fallback
             // 同构（改动四核实结论：项目目录在场优先已是现状，测试钉住）。
-            let root = project_root.unwrap_or(workspace_root);
-            match run_exec_anchor(anchor, root, *timeout_secs) {
+            // code/ 目录树形改造（2026-12-03 计划 #4）：构建/测试命令的
+            // 自然 cwd = 代码根——锚点根下 `code/` 在场优先，缺席回落锚点
+            // 根（旧平铺项目无损）。file 锚点不受影响（仍按锚点根仓库根
+            // 相对视图解析，双根核验机制不动）。
+            let anchor_root = project_root.unwrap_or(workspace_root);
+            let exec_cwd = {
+                let code = anchor_root.join("code");
+                if code.is_dir() {
+                    code
+                } else {
+                    anchor_root.to_path_buf()
+                }
+            };
+            match run_exec_anchor(anchor, &exec_cwd, *timeout_secs) {
                 ExecAnchorOutcome::Ran(passed, detail) => results.push(AnchorResult {
                     anchor: anchor.clone(),
                     passed,

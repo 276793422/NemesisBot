@@ -15,7 +15,7 @@
 //!   cargo run -p cluster-uat -- --filter T-XFER             # 名字含串者执行
 //!   cargo run -p cluster-uat -- --exclude T-XFER --exclude T-MRG  # 含串者跳过
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -491,6 +491,37 @@ fn list_residual_entries(root: &Path, cap: usize) -> Vec<String> {
     out
 }
 
+/// 收集会话历史候选文件（新旧双布局扫描）。
+///
+/// bf3e84f43（无锚 chat-send 身份化五刀）后会话落
+/// `workspace/agents/chat/<identity-hash>/home/chat_log.jsonl`，
+/// `workspace/logs/session_logs/` 只剩 `.meta.json`；旧布局
+/// `logs/session_logs/*.jsonl` 保留兜底扫描（旧版二进制/灰度共存形态）。
+/// `home` 参数 = 节点 home 目录（`.nemesisbot`），与既有
+/// `ws_x.home().join("workspace")` 用法同基准。
+fn session_log_candidates(home: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let old_dir = home.join("workspace").join("logs").join("session_logs");
+    if let Ok(entries) = std::fs::read_dir(&old_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                out.push(p);
+            }
+        }
+    }
+    let agents_dir = home.join("workspace").join("agents").join("chat");
+    if let Ok(entries) = std::fs::read_dir(&agents_dir) {
+        for e in entries.flatten() {
+            let chat_log = e.path().join("home").join("chat_log.jsonl");
+            if chat_log.is_file() {
+                out.push(chat_log);
+            }
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Configuration helpers
 // ---------------------------------------------------------------------------
@@ -574,13 +605,18 @@ fn configure_board_sweep(home: &Path, timeout_secs: u64, interval_secs: u64) -> 
         .with_context(|| format!("Reading {}", config_path.display()))?;
     let mut config: Value = serde_json::from_str(&raw)?;
     if let Some(obj) = config.as_object_mut() {
-        obj.insert(
-            "board".to_string(),
-            json!({
-                "dispatch_timeout_secs": timeout_secs,
-                "dispatch_sweep_interval_secs": interval_secs,
-            }),
-        );
+        // 合并写（BUG T29 定性 2026-12-06）：此前整段替换 board 段，抹掉
+        // auto_accept 等全部既有键 → 批 3 缺省翻转（缺省 true）让 T21+ 的
+        // 评审决策静默走 AutoAccept（run10 burst 六连 + T28② 假红根因）。
+        // 与 hot_set_board_sweep_timeout 同款 entry().or_insert() 合并写。
+        let board = obj.entry("board".to_string()).or_insert(json!({}));
+        if let Some(b) = board.as_object_mut() {
+            b.insert("dispatch_timeout_secs".to_string(), json!(timeout_secs));
+            b.insert(
+                "dispatch_sweep_interval_secs".to_string(),
+                json!(interval_secs),
+            );
+        }
     }
     std::fs::write(&config_path, serde_json::to_string_pretty(&config)?)?;
     Ok(())
@@ -2823,7 +2859,7 @@ async fn vm_on_boilerplate(
             ));
         }
     };
-    let ws = match TestWorkspace::new() {
+    let ws = match TestWorkspace::new_internal() {
         Ok(w) => w,
         Err(e) => return Err(fail(test_name, format!("workspace 创建失败: {e}"))),
     };
@@ -3003,6 +3039,178 @@ where
         println!("         {}", result.message);
     }
     result
+}
+
+// ---------------------------------------------------------------------------
+// config.json 看门狗（T47/T48/T49 追因观测仪，2026-12-06）
+// ---------------------------------------------------------------------------
+// 现象：两轮全量中 B 的 <home>/config.json 在看板重负载时段单文件失踪
+// （工作区树健在、根目录可写、运行中网关无感，T47/T48 CLI 报
+// 「Configuration not found」、T49 重启后网关不健康），静态排查穷尽
+// 生产/测试代码均无删除路径。本看门狗只读观测不改被测状态：
+// ①每秒轮询四节点 config.json 的 (exists, size, mtime)；
+// ②存在→缺席（200ms 复核防替换竞态误报）：立即把 .nemesisbot 顶层清单
+//   + config/ 清单 + 工作区根清单（含 mtime）+ gateway.log 尾 40 行
+//   dump 到 stdout 与 target/b4logs/config-vanish-<node>-<ts>.txt；
+// ③缺席→存在：记录重现；④在场时 size/mtime 变化：单行轨迹——给出
+//   config.json 全生命周期写历史与消失前最后一次写入的精确时刻。
+// 1s 精度足够与 gateway.log（ms 时间戳）对时定位删除者。
+
+fn watchdog_now() -> String {
+    chrono::Local::now().format("%H:%M:%S%.3f").to_string()
+}
+
+fn watchdog_list_dir(path: &std::path::Path, label: &str, out: &mut String) {
+    out.push_str(&format!("[scene] {label}: {}\n", path.display()));
+    let entries = match std::fs::read_dir(path) {
+        Ok(iter) => iter,
+        Err(e) => {
+            out.push_str(&format!("[scene]   <read_dir error: {e}>\n"));
+            return;
+        }
+    };
+    let mut rows: Vec<(String, u64, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let (size, mtime) = match entry.metadata() {
+            Ok(m) => (
+                if m.is_dir() { 0 } else { m.len() },
+                m.modified()
+                    .ok()
+                    .map(|t| {
+                        chrono::DateTime::<chrono::Local>::from(t)
+                            .format("%m-%d %H:%M:%S")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            Err(_) => (0, "<stat error>".into()),
+        };
+        rows.push((name, size, mtime));
+    }
+    rows.sort();
+    if rows.is_empty() {
+        out.push_str("[scene]   <empty>\n");
+    }
+    for (name, size, mtime) in rows {
+        out.push_str(&format!("[scene]   {mtime}  {size:>10}  {name}\n"));
+    }
+}
+
+fn dump_config_scene(node: &str, home: &std::path::Path) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "[scene] node={node} home={} home_exists={}\n",
+        home.display(),
+        home.exists()
+    ));
+    watchdog_list_dir(home, "home top-level", &mut out);
+    watchdog_list_dir(&home.join("config"), "home/config", &mut out);
+    let ws_root = home.parent().unwrap_or(home);
+    watchdog_list_dir(ws_root, "workspace temp root", &mut out);
+    let gw_log = ws_root.join("gateway.log");
+    if gw_log.exists() {
+        out.push_str("[scene] gateway.log tail:\n");
+        match std::fs::read(&gw_log) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                for line in text.lines().rev().take(40).collect::<Vec<_>>().iter().rev() {
+                    out.push_str(&format!("[scene]   {line}\n"));
+                }
+            }
+            Err(e) => out.push_str(&format!("[scene]   <read error: {e}>\n")),
+        }
+    } else {
+        out.push_str("[scene] gateway.log: <absent>\n");
+    }
+    // 删除时刻进程表快照：删除者进程此刻可能正在名单里（名字/内存/启动
+    // 时刻与 gateway/CLI 活动对时定性）。
+    out.push_str("[scene] process snapshot (tasklist /V):\n");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let tl = std::process::Command::new("tasklist")
+            .args(["/V", "/FO", "CSV"])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output();
+        match tl {
+            Ok(o) => {
+                let text = String::from_utf8_lossy(&o.stdout);
+                for line in text.lines().take(400) {
+                    out.push_str(&format!("[scene]   {line}\n"));
+                }
+            }
+            Err(e) => out.push_str(&format!("[scene]   <tasklist failed: {e}>\n")),
+        }
+    }
+    out
+}
+
+fn spawn_config_watchdog(
+    nodes: Vec<(String, std::path::PathBuf)>,
+    log_dir: std::path::PathBuf,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last: std::collections::HashMap<String, Option<(u64, u64)>> =
+            std::collections::HashMap::new();
+        loop {
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            for (name, home) in &nodes {
+                let cfg = home.join("config.json");
+                let mut meta = std::fs::metadata(&cfg).ok();
+                // 替换竞态复核：原子写是 tmp→rename，rename 瞬间目标可能
+                // 短暂不可见；200ms 后仍在场即恢复，仍缺席才算真消失。
+                if meta.is_none() {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    meta = std::fs::metadata(&cfg).ok();
+                }
+                let cur = meta.map(|m| {
+                    let mt = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    (m.len(), mt)
+                });
+                let prev = last.insert(name.clone(), cur);
+                if prev.as_ref() == Some(&cur) {
+                    continue;
+                }
+                match (prev.as_ref(), &cur) {
+                    (Some(Some(_)), None) => {
+                        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+                        let report = dump_config_scene(name, home);
+                        println!(
+                            "\n[CFG-WATCHDOG] {} {} config.json DISAPPEARED\n{}",
+                            watchdog_now(),
+                            name,
+                            report
+                        );
+                        let dst = log_dir.join(format!("config-vanish-{name}-{stamp}.txt"));
+                        if let Err(e) = std::fs::write(&dst, &report) {
+                            println!("[CFG-WATCHDOG] scene dump write failed: {e}");
+                        }
+                    }
+                    (p, Some((size, _))) if p.is_none_or(|v| v.is_none()) => {
+                        println!(
+                            "[CFG-WATCHDOG] {} {} config.json (RE)APPEARED size={size}",
+                            watchdog_now(),
+                            name
+                        );
+                    }
+                    (Some(Some((ps, _))), Some((cs, cm))) => {
+                        println!(
+                            "[CFG-WATCHDOG] {} {} config.json write: size {ps}→{cs} mtime_epoch={cm}",
+                            watchdog_now(),
+                            name
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
 }
 
 /// Truncate a string for display (char-boundary safe — byte-slicing Chinese
@@ -3226,6 +3434,16 @@ async fn main() {
     };
     println!("  Project root: {}", root.display());
 
+    // Phase 1.5: Route test workspaces out of %TEMP%（2026-12-06 整树擦除
+    // 取证）——隔离「按 .tmp* 路径形态狩猎的外部删除者」假设空间；现场
+    // 留在项目目录可随时取证。TestWorkspace::new 读此 env 生效。
+    // SAFETY: 套件单线程初始化点（尚未 spawn 任何并发读 env 的代码），
+    // edition 2024 下 set_var 为 unsafe。
+    unsafe {
+        std::env::set_var("NEMESIS_UAT_WS_ROOT", root.join("target").join("b4ws"));
+    }
+    let _ = std::fs::create_dir_all(root.join("target").join("b4ws"));
+
     let gateway_bin =
         resolve_nemesisbot_bin().unwrap_or_else(|_| root.join("target/release/nemesisbot.exe"));
     let ai_server_bin = resolve_ai_server_bin()
@@ -3369,6 +3587,30 @@ async fn main() {
         eprintln!("ERROR: {}", e);
         std::process::exit(1);
     }
+
+    // config.json 看门狗（T47/T48/T49 追因观测仪）：setup_node 全部完成后
+    // 四节点 config.json 必已在场，从此时起到套件收尾逐秒观测其存续与写
+    // 历史。消失即现场 dump（stdout + target/b4logs/config-vanish-*.txt）。
+    let log_dir = root.join("target").join("b4logs");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let watchdog_nodes = vec![
+        ("Node-A".to_string(), ws_a.home()),
+        ("Node-B".to_string(), ws_b.home()),
+        ("Node-C".to_string(), ws_c.home()),
+        ("Node-D".to_string(), ws_d.home()),
+    ];
+    let watchdog = spawn_config_watchdog(watchdog_nodes, log_dir);
+    println!("  Config watchdog armed (4 nodes @1s)");
+
+    // FS 删除哨兵（2026-12-06 整树擦除取证）：递归 watch 四节点 root，
+    // Remove 类事件实时打 stdout（毫秒级文件级删除序列）。删除者行动
+    // 顺序 + 与套件/gateway 活动对时 = 定性依据。
+    let _fs_sentinels = test_harness::spawn_fs_sentinels(vec![
+        ("Node-A", ws_a.path().to_path_buf()),
+        ("Node-B", ws_b.path().to_path_buf()),
+        ("Node-C", ws_c.path().to_path_buf()),
+        ("Node-D", ws_d.path().to_path_buf()),
+    ]);
 
     // ------------------------------------------------------------------
     // Phase 5: Start TestAIServer
@@ -4058,12 +4300,10 @@ async fn main() {
                 .await
             {
                 Ok(_resp) => {
-                    // Now scan Node-A's session_logs directory.
-                    let session_logs_dir = ws_a
-                        .home()
-                        .join("workspace")
-                        .join("logs")
-                        .join("session_logs");
+                    // Now scan Node-A's session history (新旧双布局：身份化
+                    // chat_log + 旧 session_logs 兜底，见
+                    // session_log_candidates 文档)。
+                    let home = ws_a.home();
 
                     // Give the filesystem a moment to flush, then scan.
                     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -4073,24 +4313,7 @@ async fn main() {
                     let mut assistant_seen = false;
                     let mut sample_line = String::new();
 
-                    let entries = match std::fs::read_dir(&session_logs_dir) {
-                        Ok(e) => e,
-                        Err(e) => {
-                            return fail(
-                                "T14",
-                                format!(
-                                    "session_logs dir not readable at {}: {}",
-                                    session_logs_dir.display(),
-                                    e
-                                ),
-                            );
-                        }
-                    };
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
-                            continue;
-                        }
+                    for path in session_log_candidates(&home) {
                         let content = match std::fs::read_to_string(&path) {
                             Ok(c) => c,
                             Err(_) => continue,
@@ -4121,9 +4344,10 @@ async fn main() {
                         return fail(
                             "T14",
                             format!(
-                                "no session_log file in {} contains marker {}; \
+                                "no session_log file under {} (logs/session_logs + \
+                                 agents/chat/*/home) contains marker {}; \
                                  regression: continuation reply not persisted",
-                                session_logs_dir.display(),
+                                home.display(),
                                 marker
                             ),
                         );
@@ -4788,10 +5012,12 @@ async fn main() {
                 Err(e) => return fail("T18", format!("WS connect to A failed: {}", e)),
             };
 
-            // 0.6. auto_accept 开（回流评审默认 PASS → 自动收货 done；默认
-            //      false 时 PASS 停 in_review 是设计语义，收口断言会假红）。
-            //      成功路径尾部复位 false——T21+ 的 in_review 期望依赖默认值；
-            //      失败路径不复位（套件已红，T21 连带红可接受，T47 同款纪律）。
+            // 0.6. auto_accept 开（回流评审默认 PASS → 自动收货 done；false
+            //      时 PASS 停 in_review 是设计语义，收口断言会假红）。
+            //      成功路径尾部复位 false——configure_board_sweep 是合并写
+            //      （BUG T29 定性修复），T21+ 继承的是这份**显式 false**（批 3
+            //      后缺省已是 true，靠显式键压住）；失败路径不复位（套件已
+            //      红，T21 连带红可接受，T47 同款纪律）。
             if let Err(e) = ws_api_request(
                 &mut ws, "board", "config.set",
                 json!({ "key": "auto_accept", "value": true }), 10,
@@ -4921,7 +5147,9 @@ async fn main() {
                 );
             }
 
-            // 6. auto_accept 复位 false（T21+ 的 in_review 期望依赖默认值）。
+            // 6. auto_accept 复位 false（T21+ 的 in_review 期望依赖这份显式
+            //    false——configure_board_sweep 合并写会保留它到底；批 3 后
+            //    缺省 true，显式键是唯一的压闸）。
             //    D 保持死亡：T21-T33 的候选池维持 {B,C}（旧全量跑同拓扑全
             //    PASS），T34 头部自行复活 D 作换节点候选、尾部杀回。
             let _ = ws_api_request(
@@ -5121,31 +5349,27 @@ async fn main() {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let mut user_seen = false;
                 let mut reply_seen = false;
-                if let Ok(entries) = std::fs::read_dir(&session_logs_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
-                            continue;
+                // 新旧双布局扫描（身份化 agents/chat/*/home/chat_log.jsonl
+                // + 旧 session_logs 兜底；bf3e84f43 后会话落新布局）。
+                for path in session_log_candidates(&ws_a.home()) {
+                    let Ok(content) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    if !content.contains(marker) && !content.contains("好的，我知道了") {
+                        continue;
+                    }
+                    for line in content.lines() {
+                        if line.contains(marker)
+                            && (line.contains(r#""role":"user""#)
+                                || line.contains(r#""role": "user""#))
+                        {
+                            user_seen = true;
                         }
-                        let Ok(content) = std::fs::read_to_string(&path) else {
-                            continue;
-                        };
-                        if !content.contains(marker) {
-                            continue;
-                        }
-                        for line in content.lines() {
-                            if line.contains(marker)
-                                && (line.contains(r#""role":"user""#)
-                                    || line.contains(r#""role": "user""#))
-                            {
-                                user_seen = true;
-                            }
-                            if line.contains("好的，我知道了")
-                                && (line.contains(r#""role":"assistant""#)
-                                    || line.contains(r#""role": "assistant""#))
-                            {
-                                reply_seen = true;
-                            }
+                        if line.contains("好的，我知道了")
+                            && (line.contains(r#""role":"assistant""#)
+                                || line.contains(r#""role": "assistant""#))
+                        {
+                            reply_seen = true;
                         }
                     }
                 }
@@ -5158,7 +5382,7 @@ async fn main() {
                 return fail(
                     "T19",
                     format!(
-                        "540s 内恢复未完成：session_logs 无 marker user 行 + 「好的，我知道了」assistant 行（dir={}）——检查 first_start 登记/恢复循环/回灌 bus 链路",
+                        "540s 内恢复未完成：session 历史无 marker user 行 + 「好的，我知道了」assistant 行（dir={}，含 agents/chat/*/home 双布局）——检查 first_start 登记/恢复循环/回灌 bus 链路",
                         session_logs_dir.display()
                     ),
                 );
@@ -6287,16 +6511,23 @@ async fn main() {
     // 前置：A 切 testai-review-1.0（评审 LLM；verdict 由验收标准里的锚点
     // 决定，见 TestAIServer models/review_model.go）+ 重启 —— 验收经 A 主
     // agent_loop run_detached 裸提示词调用（与 planner 同款），用 A 的默认
-    // 模型。board 旗标走默认（auto_review=true / auto_accept=false /
-    // max_redispatch=2）。worker=B（testai-10.0 固定四段汇报，T25 已切）。
-    // 三子场景：
-    //   ① FAIL 保险丝：验收标准埋 <REVIEW_FAIL> → FAIL→重派#1→FAIL→重派#2
-    //      →FAIL→预算(2)耗尽→转人工。断言 dispatch=3、两条 ❌ 重派评论、
-    //      🤷 转人工评论带差距锚点与预算耗尽说明、状态保持 in_review。
+    // 模型。board 旗标 = T18 复位的显式值（auto_review=true / auto_accept=
+    // false / max_redispatch=2）——configure_board_sweep 合并写修复后显式
+    // 键保留到底，本场景 PASS 期望「待人工确认」正依赖这份显式 false。
+    // worker=B（testai-10.0 固定四段汇报，T25 已切）。
+    // 三子场景（批 4 消灭等人牌：三态全部系统自主收场，不再弹出等人牌）：
+    //   ① FAIL 升级阶梯烧尽：验收标准埋 <REVIEW_FAIL> → ❌重派×2 → 幅度闸拒
+    //      → 阶梯②受限重规划×2 → 阶梯③推倒重来×1 → 🎩技术总监介入（终局
+    //      后移）→ 归因 architecture → 架构修订单（修订链烧尽）→ 上溯产品
+    //      （产品修订单烧尽）→ 总监轮 2 方案去重 = 内外全穷尽 → ⛔ 终局收口
+    //      （技术总监穷尽终局）→ cancelled 终态。断言 dispatch=5（源单自账，
+    //      修订单独立计）、两条 ❌ 重派评论、②级/③级阶梯评论、🎩介入/上溯
+    //      产品留痕、终局评论带内外全穷尽依据，状态 cancelled。
     //   ② PASS 待人工：正常标准 → PASS →「待人工确认」评论；dispatch=1、
-    //      状态保持 in_review（默认不自动 done）。
-    //   ③ UNSURE 转人工：<REVIEW_UNSURE> → 🤷 无法定案评论；dispatch=1、
-    //      in_review 保持。
+    //      状态保持 in_review（auto_accept=false 显式压闸不自动 done）。
+    //   ③ UNSURE 阶梯自愈：<REVIEW_UNSURE> → round0 非 restricted 阶梯②级
+    //      重派自愈 → round1 达闸 restricted 烧尽（amend burned + 预置满直达）
+    //      → 总监审视 → ⛔ 终局收口；2 次派发、cancelled（无等人牌）。
     all_results.push(
         run_test("T28: 自动验收三态处置 + FAIL 重派保险丝（G6）", || async {
             // 0. A 切验收模型 + 重启。
@@ -6372,14 +6603,18 @@ async fn main() {
                 }
             }
 
-            // ---- ① FAIL 保险丝：3 轮 FAIL → 2 次重派 → 预算耗尽转人工 ----
+            // ---- ① FAIL 保险丝：2 次预算内重派 → 升级阶梯烧尽终局收口 ----
+            // （决议二 2026-12-05：FAIL 预算耗尽不再「等人」——判据修订（幅度
+            // 闸拒）→受限重规划②×2→项目级推倒重来③×1→烧尽冻结④；终态=
+            // ⛔ 终局收口 + cancelled，总派发 5 次 = 1 首派 + ❌重派×2 +
+            // ②级×2 + ③级×1。）
             let created = match ws_api_request(
                 &mut ws,
                 "board",
                 "issue.create",
                 json!({ "execution": "cluster",
                     "title": "T28FAILFUSE 验收保险丝 e2e",
-                    "description": "cluster-uat T28①：FAIL→重派→预算耗尽转人工。",
+                    "description": "cluster-uat T28①：FAIL→重派→预算耗尽→升级阶梯烧尽终局收口。",
                     "acceptance_criteria": "交付物必须包含 <REVIEW_FAIL> 验收锚点材料。",
                 }),
                 15,
@@ -6407,8 +6642,10 @@ async fn main() {
             {
                 return fail("T28", format!("issue.dispatch(FAIL) failed: {e}"));
             }
-            // 终态信号 = 🤷 转人工评论（评审 FAIL 循环收口）。3 轮 worker
-            // 处理 + 3 次评审，预算 600s。
+            // 终态信号 = ⛔ 终局收口（烧尽冻结走 terminal_close_issue：cancelled
+            // 终态 + 「⛔ 终局收口（技术总监穷尽终局」评论——
+            // 决议二：FAIL 预算耗尽不再「等人裁决」）。6 轮 FAIL 评审 +
+            // 升级阶梯重规划起草，预算 600s。
             let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
             loop {
                 if tokio::time::Instant::now() >= deadline {
@@ -6418,20 +6655,20 @@ async fn main() {
                         "T28",
                         format!(
                             "600s 内 FAIL 场景未收口（dispatch={n}, status='{st}'）\
-                             —— 自动验收触发、重派链或保险丝未走通",
+                             —— 自动验收触发、重派链或升级阶梯未走通",
                         ),
                     );
                 }
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let t = comments_text(&mut ws, fail_issue).await;
-                if t.contains("验收 agent 无法定案") {
+                if t.contains("⛔ 终局收口（技术总监穷尽终局") {
                     break;
                 }
             }
             // 终态断言（dispatch 数读 BUSY 瞬态 → 小重试）。
             let mut n = dispatch_count(fail_issue);
             for _ in 0..5 {
-                if n == 3 { break; }
+                if n == 5 { break; }
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 n = dispatch_count(fail_issue);
             }
@@ -6440,20 +6677,56 @@ async fn main() {
                 Ok(s) => s,
                 Err(e) => return fail("T28", format!("issue.get(FAIL) failed: {e}")),
             };
-            if n != 3 {
-                return fail("T28", format!("FAIL 场景应重派至 3 次派发（1+2），实际 {n}"));
+            if n != 5 {
+                return fail(
+                    "T28",
+                    format!(
+                        "FAIL 场景应重派至 5 次派发（1 首派 + ❌重派×2 + ②级受限重规划×2 + ③级推倒重来×1），实际 {n}"
+                    ),
+                );
             }
             if !text.contains("第 1/2 次重派") || !text.contains("第 2/2 次重派") {
                 return fail("T28", format!("FAIL 场景缺两条 ❌ 重派评论: {}", trunc(&text, 400)));
             }
-            if !text.contains("重派预算已耗尽") || !text.contains("T28 差距锚点") {
+            if !text.contains("⏫ 升级阶梯②级") || !text.contains("⏫ 升级阶梯③级") {
                 return fail(
                     "T28",
-                    format!("转人工评论应带预算耗尽说明 + 差距锚点: {}", trunc(&text, 400)),
+                    format!("FAIL 预算耗尽后应走升级阶梯（②级受限重规划 + ③级项目级推倒重来）: {}",
+                        trunc(&text, 400)),
                 );
             }
-            if status != "in_review" {
-                return fail("T28", format!("FAIL 预算耗尽后应保持 in_review，实际 '{status}'"));
+            let freeze_seg = text
+                .split("\n---\n")
+                .find(|s| s.contains("⛔ 终局收口"))
+                .unwrap_or_default();
+            // 技术总监机制（2026-12-06 批 5）：阶梯烧尽不再直接终局——
+            // 先转总监审视（归因+方案落地主流程：修订单→修订烧尽→上溯
+            // 产品→产品修订烧尽=内部穷尽→总监轮 2 方案去重=内外全穷尽
+            // → 终局）。终局评论义务 = 内外全穷尽依据 + 触发链在场；
+            // 总监介入与上溯产品留痕可见（新链证据）。
+            if freeze_seg.is_empty() || !freeze_seg.contains("内外全穷尽") {
+                return fail(
+                    "T28",
+                    format!("⛔ 终局收口评论应携带内外全穷尽依据: {}", trunc(&freeze_seg, 400)),
+                );
+            }
+            if !text.contains("🎩 技术总监介入") {
+                return fail(
+                    "T28",
+                    format!("阶梯烧尽后应有技术总监介入留痕（终局后移）: {}", trunc(&text, 400)),
+                );
+            }
+            if !text.contains("上溯产品") {
+                return fail(
+                    "T28",
+                    format!("修订烧尽后应上溯产品（产品修订单留痕）: {}", trunc(&text, 400)),
+                );
+            }
+            if status != "cancelled" {
+                return fail(
+                    "T28",
+                    format!("烧尽终局收口后应为 cancelled（终局止损，非重派终态），实际 '{status}'"),
+                );
             }
 
             // ---- ② PASS 待人工：默认不自动 done ----
@@ -6520,14 +6793,14 @@ async fn main() {
                 );
             }
 
-            // ---- ③ UNSURE 转人工 ----
+            // ---- ③ UNSURE 阶梯自愈（不再转人工）----
             let created = match ws_api_request(
                 &mut ws,
                 "board",
                 "issue.create",
                 json!({ "execution": "cluster",
                     "title": "T28UNSUREHUMAN 验收无法定案 e2e",
-                    "description": "cluster-uat T28③：UNSURE→转人工。",
+                    "description": "cluster-uat T28③：UNSURE→阶梯②级重派自愈→③级收场。",
                     "acceptance_criteria": "按 <REVIEW_UNSURE> 锚点处理。",
                 }),
                 15,
@@ -6555,39 +6828,61 @@ async fn main() {
             {
                 return fail("T28", format!("issue.dispatch(UNSURE) failed: {e}"));
             }
+            // 终态信号 = ⛔ 终局收口（决议二：UNSURE 达闸不再「等人」——round 0
+            // 非 restricted 阶梯②级重派一波自愈；round 1 UNSURE 达闸走
+            // restricted 阶梯：amend 已 burned（round 0 拒绝落账）+ replan/
+            // project 预置满 → 直达烧尽冻结 terminal_close（cancelled），
+            // 跳过的级不发评论——终态锚只有 ⛔ 终局收口评论）。注意旧锚
+            // 「验收 agent 无法定案」已不能作终态信号（❌ 重派评论的 UNSURE
+            // 占位差距文案含同串，会提前误判）。
             let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
             loop {
                 if tokio::time::Instant::now() >= deadline {
                     let st = issue_status_of(&mut ws, unsure_issue).await.unwrap_or_default();
+                    let n = dispatch_count(unsure_issue);
                     return fail(
                         "T28",
-                        format!("300s 内 UNSURE 场景未转人工（status='{st}'）"),
+                        format!("300s 内 UNSURE 场景未走升级阶梯收口（status='{st}', dispatch={n}）"),
                     );
                 }
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let t = comments_text(&mut ws, unsure_issue).await;
-                if t.contains("验收 agent 无法定案") {
+                if t.contains("⛔ 终局收口（技术总监穷尽终局") {
                     break;
                 }
             }
+            let text_unsure = comments_text(&mut ws, unsure_issue).await;
             let status = match issue_status_of(&mut ws, unsure_issue).await {
                 Ok(s) => s,
                 Err(e) => return fail("T28", format!("issue.get(UNSURE) failed: {e}")),
             };
-            if dispatch_count(unsure_issue) != 1 {
-                return fail("T28", "UNSURE 场景不应发生重派（dispatch 应为 1）");
-            }
-            if status != "in_review" {
+            if !text_unsure.contains("⏫ 升级阶梯②级") {
                 return fail(
                     "T28",
-                    format!("UNSURE 转人工后应保持 in_review，实际 '{status}'"),
+                    format!("UNSURE 首轮应走升级阶梯②级重派自愈: {}", trunc(&text_unsure, 400)),
+                );
+            }
+            if dispatch_count(unsure_issue) != 2 {
+                let n = dispatch_count(unsure_issue);
+                return fail(
+                    "T28",
+                    format!(
+                        "UNSURE 应为 2 次派发（round0 阶梯②级重派 + round1 达闸后收场不重派），实际 {n}"
+                    ),
+                );
+            }
+            if status != "cancelled" {
+                return fail(
+                    "T28",
+                    format!("UNSURE 烧尽终局收口后应为 cancelled（终局止损），实际 '{status}'"),
                 );
             }
             pass(
                 "T28",
                 format!(
-                    "自动验收 OK：FAIL 3 轮→重派×2→预算耗尽转人工（issue {fail_issue}，保持 in_review）；\
-                     PASS→待人工确认不自动 done（issue {pass_issue}）；UNSURE→转人工（issue {unsure_issue}）"
+                    "自动验收 OK：FAIL 5 轮→重派×2→升级阶梯②级×2/③级→⛔终局收口（issue {fail_issue}，cancelled）；\
+                     PASS→待人工确认不自动 done（issue {pass_issue}）；\
+                     UNSURE→阶梯②级重派自愈→达闸烧尽⛔终局收口（issue {unsure_issue}，2 次派发，cancelled）"
                 ),
             )
         })
@@ -6989,8 +7284,8 @@ async fn main() {
     //     （⛔ 拒绝派发），不产生派发记录、issue 保持 backlog。
     //   ③FAIL 短路：re: 型不可能命中的锚点（FAIL needle）单直接 dispatch
     //     → 验收锚点确定性短路 FAIL（评论含失败锚点原文，不进 LLM）→
-    //     重派×2 预算耗尽 → 转人工保持 in_review（同 T28① 的处置链，
-    //     触发源换成客观锚点）。
+    //     重派×2 预算耗尽 → 升级阶梯烧尽 ⛔ 终局收口 cancelled（同 T28①
+    //     的处置链，触发源换成客观锚点）。
     all_results.push(
         run_test("T30: 锚点双检 e2e：全过正流 + FAIL 短路重派（P2 B1）", || async {
             // 0. A 切组合模型 + 重启。
@@ -7252,7 +7547,7 @@ async fn main() {
                 );
             }
 
-            // ---- ③ FAIL 短路：re: 型不可能命中的锚点 → 重派×2 → 预算耗尽转人工 ----
+            // ---- ③ FAIL 短路：re: 型不可能命中的锚点 → 重派×2 → 升级阶梯烧尽冻结 ----
             let created = match ws_api_request(
                 &mut ws,
                 "board",
@@ -7287,7 +7582,9 @@ async fn main() {
             {
                 return fail("T30", format!("③issue.dispatch failed: {e}"));
             }
-            // 短路 FAIL 评论（含失败锚点原文）→ 预算耗尽转人工。
+            // ⛔ 终局收口评论（含失败锚点原文）——升级阶梯烧尽 terminal_close
+            // （决议二：不再「转人工」，cancelled 终态；「最新差距」段携带
+            // 锚点明细）。
             let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
             loop {
                 if tokio::time::Instant::now() >= deadline {
@@ -7295,30 +7592,30 @@ async fn main() {
                     let st = issue_status_of(&mut ws, fail_issue).await.unwrap_or_default();
                     return fail(
                         "T30",
-                        format!("③600s 内未收口（dispatch={n}, status='{st}'）——锚点短路或重派链未走通"),
+                        format!("③600s 内未收口（dispatch={n}, status='{st}'）——锚点短路或升级阶梯未走通"),
                     );
                 }
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 let t = comments_text(&mut ws, fail_issue).await;
-                if t.contains("重派预算已耗尽") {
-                    // 锚点明细断言收在转人工评论自身段（--- 分隔），不依赖
-                    // 全评论池——❌ 重派评论也带 needle，全池断言会掩盖转人
-                    // 工评论缺明细。双格式兼容：AOR 条目化后携带「逐条差距」
+                if t.contains("⛔ 终局收口（技术总监穷尽终局") {
+                    // 锚点明细断言收在终局收口评论自身段（--- 分隔），不依赖
+                    // 全评论池——❌ 重派评论也带 needle，全池断言会掩盖终局
+                    // 评论缺明细。双格式兼容：AOR 条目化后携带「逐条差距」
                     // 条目（[anchor] 标记 + 证据），旧格式回落 gap 原文（客
                     // 观锚点检查失败…）。
-                    let escalate_seg = t
+                    let freeze_seg = t
                         .split("\n---\n")
-                        .find(|s| s.contains("重派预算已耗尽"))
+                        .find(|s| s.contains("⛔ 终局收口"))
                         .unwrap_or_default();
-                    let detail_present = escalate_seg.contains("客观锚点检查失败")
-                        || (escalate_seg.contains("[anchor]")
-                            && escalate_seg.contains("证据："));
-                    if !detail_present || !escalate_seg.contains("UAT30FAILNEEDLE") {
+                    let detail_present = freeze_seg.contains("客观锚点检查失败")
+                        || (freeze_seg.contains("[anchor]")
+                            && freeze_seg.contains("证据："));
+                    if !detail_present || !freeze_seg.contains("UAT30FAILNEEDLE") {
                         return fail(
                             "T30",
                             format!(
-                                "③转人工评论应携带锚点失败明细: {}",
-                                trunc(escalate_seg, 400)
+                                "③终局收口评论应携带锚点失败明细: {}",
+                                trunc(freeze_seg, 400)
                             ),
                         );
                     }
@@ -7327,7 +7624,7 @@ async fn main() {
             }
             let mut n = dispatch_count(fail_issue);
             for _ in 0..5 {
-                if n == 3 { break; }
+                if n == 5 { break; }
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 n = dispatch_count(fail_issue);
             }
@@ -7335,11 +7632,19 @@ async fn main() {
                 Ok(s) => s,
                 Err(e) => return fail("T30", format!("③issue.get failed: {e}")),
             };
-            if n != 3 {
-                return fail("T30", format!("③应重派至 3 次派发（1+2），实际 {n}"));
+            if n != 5 {
+                return fail(
+                    "T30",
+                    format!(
+                        "③应重派至 5 次派发（1 首派 + ❌重派×2 + ②级受限重规划×2 + ③级推倒重来×1），实际 {n}"
+                    ),
+                );
             }
-            if status != "in_review" {
-                return fail("T30", format!("③预算耗尽后应保持 in_review，实际 '{status}'"));
+            if status != "cancelled" {
+                return fail(
+                    "T30",
+                    format!("③烧尽终局收口后应为 cancelled（终局止损），实际 '{status}'"),
+                );
             }
 
             // 开关复位（本测试是套件末位，防御性恢复默认态）。
@@ -7364,7 +7669,7 @@ async fn main() {
                     "锚点双检 OK：①<PLAN_REANCHOR> 三子单链纯 re: 锚点全过（交付文本锚点命中 B 端 delivery）\
                      → 语义 → 全家桶 done（parent {parent_id}）；\
                      ②file: 锚点远端派发被拓扑硬闸拒绝（issue {gate_issue} 保持 backlog）；\
-                     ③re: FAIL 短路 → 重派×2 → 预算耗尽转人工（issue {fail_issue}）"
+                     ③re: FAIL 短路 → 重派×2 → 升级阶梯②级/③级 → ⛔终局收口（issue {fail_issue}，cancelled）"
                 ),
             )
         })
@@ -8088,9 +8393,10 @@ async fn main() {
     // 换节点候选池需要 ≥2 存活 worker）、尾部杀回（T18 前拓扑）。
     // 流程：建单（AC 带 <REVIEW_FAIL>）派 Node-B → FAIL(第 1/2 次重派)
     // 连续=1 维持同节点重派 B → FAIL(第 2/2 次重派) 连续=2 → 换历史未用过
-    // 的次优节点（C/D 择一）→ FAIL 第 3 轮重派预算(2)耗尽 → 转人工。
-    // 断言：🔁 换节点评论、第 1/2 + 第 2/2 次重派评论、转人工评论、派发
-    // 数=3、末次派发 worker != Node-B、状态 in_review。
+    // 的次优节点（C/D 择一）→ FAIL 第 3 轮重派预算(2)耗尽 → 升级阶梯烧尽
+    // → 🧊 冻结（决议二：不再转人工）。
+    // 断言：🔁 换节点评论、第 1/2 + 第 2/2 次重派评论、⛔ 终局收口评论、派发
+    // 数=5、末次派发 worker != Node-B、状态 cancelled。
     all_results.push(
         run_test("T34: 连续同节点 FAIL 换节点重派 e2e（P4 D3）", || async {
             // 0-. 复活 D（echo 默认）：换节点候选池需要 ≥2 存活 worker
@@ -8109,6 +8415,11 @@ async fn main() {
             if !out.success() {
                 return fail("T34", format!("D model add failed: {}", out.stderr));
             }
+            // 防御性杀旧 D：--filter 单跑隔离批时 T18 的杀 D 不会执行，
+            // setup 拉起的初始 D 还活着——直接复活会撞 workspace 单例锁
+            // + 37303 web 端口（身份核验诚实失败=假红）。全量轮 D 已死透，
+            // kill 对已 take 的 child 是 no-op，两形态都安全。
+            gw_d.kill().await;
             gw_d = match start_gateway_and_wait("Gateway-D", &gateway_bin, ws_d.path(), &NODES[3])
                 .await
             {
@@ -8242,7 +8553,9 @@ async fn main() {
                 return fail("T34", format!("issue.dispatch failed: {e}"));
             }
 
-            // 轮询 ≤600s：直到重派预算耗尽转人工。
+            // 轮询 ≤600s：直到升级阶梯烧尽终局收口（决议二：FAIL 预算耗尽不再
+            // 「转人工等人」——判据修订→受限重规划→项目级推倒重来→⛔ 终局
+            // 收口（cancelled）；6 轮 FAIL 评审 + 升级阶梯，预算 600s）。
             let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
             let text = loop {
                 if tokio::time::Instant::now() >= deadline {
@@ -8253,12 +8566,12 @@ async fn main() {
                         .unwrap_or(0);
                     return fail(
                         "T34",
-                        format!("600s 内未走到预算耗尽转人工（status='{st}', dispatch={n}）——重派链断"),
+                        format!("600s 内未走到升级阶梯烧尽终局收口（status='{st}', dispatch={n}）——重派链断"),
                     );
                 }
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 let t = comments_text(&mut ws, d3_issue).await;
-                if t.contains("重派预算已耗尽") {
+                if t.contains("⛔ 终局收口（技术总监穷尽终局") {
                     break t;
                 }
             };
@@ -8274,17 +8587,23 @@ async fn main() {
                     format!("缺两轮 FAIL 重派评论（第 1/2 + 第 2/2）: {}", trunc(&text, 400)),
                 );
             }
-            if !text.contains("🤷 验收 agent 无法定案，请人工裁决") {
+            if !text.contains("⏫ 升级阶梯②级") || !text.contains("⏫ 升级阶梯③级") {
                 return fail(
                     "T34",
-                    format!("预算耗尽后应转人工: {}", trunc(&text, 400)),
+                    format!(
+                        "FAIL 预算耗尽后应走升级阶梯（②级受限重规划 + ③级项目级推倒重来）: {}",
+                        trunc(&text, 400)
+                    ),
                 );
             }
             let dispatches = board_store.list_dispatches(d3_issue).unwrap_or_default();
-            if dispatches.len() != 3 {
+            if dispatches.len() != 5 {
                 return fail(
                     "T34",
-                    format!("应恰好 3 次派发（1 首派 + 2 重派），实际 {}", dispatches.len()),
+                    format!(
+                        "应恰好 5 次派发（1 首派 + ❌重派×2 + ②级受限重规划×2 + ③级推倒重来×1），实际 {}",
+                        dispatches.len()
+                    ),
                 );
             }
             let last_worker = dispatches
@@ -8298,8 +8617,11 @@ async fn main() {
                 );
             }
             let status = issue_status_of(&mut ws, d3_issue).await.unwrap_or_default();
-            if status != "in_review" {
-                return fail("T34", format!("转人工后应保持 in_review，实际 '{status}'"));
+            if status != "cancelled" {
+                return fail(
+                    "T34",
+                    format!("烧尽终局收口后应为 cancelled（终局止损，非重派终态），实际 '{status}'"),
+                );
             }
             // 尾部卫生：D 杀回（T18 前拓扑；T-MRG-5 自行复活）。
             gw_d.kill().await;
@@ -8307,7 +8629,8 @@ async fn main() {
                 "T34",
                 format!(
                     "换节点重派 OK：issue {d3_issue} FAIL×2 落 Node-B（第 1/2+第 2/2 次重派）→ \
-                     🔁 换节点 → {last_worker} → 第 3 轮预算耗尽转人工（派发数 3，in_review）"
+                     🔁 换节点 → {last_worker} → 预算耗尽走升级阶梯（②级×重规划 + ③级推倒重来）→ \
+                     ⛔ 终局收口（技术总监穷尽终局·内外全穷尽，派发数 5，cancelled）"
                 ),
             )
         })
@@ -8320,14 +8643,47 @@ async fn main() {
     //
     // 两段（budget.wall_clock_budget_secs=1 秒墙钟闸贯穿）：
     //   ①默认模式熔断：建单（AC 带 <REVIEW_FAIL>）→ 建后停 2s 保证墙钟
-    //     必超 → 派 Node-B → 首轮 FAIL 即超预算 → 🛑 停止自动重派转人工。
-    //     断言：🛑 + 超限项评论、派发数恒 1、状态 in_review。
+    //     必超 → 派 Node-B → 首轮 FAIL 即超预算 → T 类终局收口（终局收口
+    //     goal 批 1：预算是用户出的钱，超限即停不是请求追加——⛔ 终局收口
+    //     评论 + cancelled，不再 🛑 停车等人）。断言：⛔ 终局收口 +
+    //     超限项明细、派发数恒 1、状态 cancelled。
     //   ②无限模式降级：unlimited_mode=true → 预算超限降级为 WARN 继续
-    //     （不落 🛑 评论）→ 重派持续；用 auto_review=false 停链（已过闸的
+    //     （不落 ⛔ 评论）→ 重派持续；用 auto_review=false 停链（已过闸的
     //     在飞轮次至多再派 1 次，按计数稳定判定）。断言：派发数 ≥3 且稳定
-    //     不涨、全程无 🛑 评论。
+    //     不涨、全程无 ⛔ 终局收口评论。
     all_results.push(
         run_test("T35: 预算保险丝 e2e（P4 E1）", || async {
+            // 前置自足：A 切 testai-review-1.0 + 重启（评审 LLM）。--filter
+            // 单跑隔离批时 T28/T30 的模型切换不发生，A 默认模型是 setup 的
+            // 回声桩——评审请求得到非 verdict 文本 → 评审自身失败链（解析
+            // 失败×3 → 60s 重评）→ 卡 in_review 假红。全量轮重复切换冗余
+            // 但无害（T34 同款纪律）。
+            let out = ws_a
+                .run_cli(
+                    &gateway_bin,
+                    &[
+                        "model",
+                        "add",
+                        "--model",
+                        "test/testai-review-1.0",
+                        "--base",
+                        &format!("http://127.0.0.1:{}/v1", ai_server_port()),
+                        "--key",
+                        "test-key",
+                        "--default",
+                    ],
+                )
+                .await;
+            if !out.success() {
+                return fail("T35", format!("A review model add failed: {}", out.stderr));
+            }
+            gw_a.kill().await;
+            gw_a = match start_gateway_and_wait("Gateway-A", &gateway_bin, ws_a.path(), &NODES[0])
+                .await
+            {
+                Ok(g) => g,
+                Err(e) => return fail("T35", format!("A restart failed: {e}")),
+            };
             let mut ws = match ws_connect_gateway(NODES[0].web_port).await {
                 Ok(s) => s,
                 Err(e) => return fail("T35", format!("WS connect to A failed: {e}")),
@@ -8433,11 +8789,11 @@ async fn main() {
                 }
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 let t = comments_text(&mut ws, fuse1).await;
-                if t.contains("🛑 自动重派预算超限") {
+                if t.contains("⛔ 终局收口（自动重派预算超限（资源闸止损））") {
                     if !t.contains("超限项：") || !t.contains("wall_clock_budget_secs") {
                         return fail(
                             "T35",
-                            format!("①熔断评论应携带超限项明细（墙钟）: {}", trunc(&t, 400)),
+                            format!("①终局收口评论应携带超限项明细（墙钟）: {}", trunc(&t, 400)),
                         );
                     }
                     break;
@@ -8450,8 +8806,11 @@ async fn main() {
                 );
             }
             let status = issue_status_of(&mut ws, fuse1).await.unwrap_or_default();
-            if status != "in_review" {
-                return fail("T35", format!("①熔断转人工应保持 in_review，实际 '{status}'"));
+            if status != "cancelled" {
+                return fail(
+                    "T35",
+                    format!("①预算终局收口后应为 cancelled（资源闸止损），实际 '{status}'"),
+                );
             }
 
             // ---- ② 无限模式：超限降级 WARN 继续，auto_review=false 停链 ----
@@ -8472,7 +8831,7 @@ async fn main() {
                 "issue.create",
                 json!({ "execution": "cluster",
                     "title": "T35FUSE2 无限模式预算降级 e2e",
-                    "description": "cluster-uat T35②：预算超限 WARN 继续重派，无 🛑 评论。",
+                    "description": "cluster-uat T35②：预算超限 WARN 继续重派，无终局收口评论。",
                     "acceptance_criteria": "交付说明文本。\n<REVIEW_FAIL>",
                 }),
                 15,
@@ -8539,10 +8898,10 @@ async fn main() {
                 return fail("T35", format!("②停链后派发数应 ≥3，实际 {final_n}"));
             }
             let text = comments_text(&mut ws, fuse2).await;
-            if text.contains("🛑 自动重派预算超限") {
+            if text.contains("⛔ 终局收口（自动重派预算超限") {
                 return fail(
                     "T35",
-                    format!("②无限模式下超限应降级 WARN 继续（不落 🛑 评论）: {}", trunc(&text, 400)),
+                    format!("②无限模式下超限应降级 WARN 继续（不落 ⛔ 终局收口评论）: {}", trunc(&text, 400)),
                 );
             }
 
@@ -8564,8 +8923,8 @@ async fn main() {
             pass(
                 "T35",
                 format!(
-                    "预算保险丝 OK：①墙钟超限即熔断（issue {fuse1} 派发数恒 1，🛑+超限项，in_review）；\
-                     ②无限模式超限 WARN 继续（issue {fuse2} 派发 {final_n} 次无 🛑，auto_review 停链）"
+                    "预算保险丝 OK：①墙钟超限即 T 类终局收口（issue {fuse1} 派发数恒 1，⛔终局收口+超限项，cancelled）；\
+                     ②无限模式超限 WARN 继续（issue {fuse2} 派发 {final_n} 次无 ⛔，auto_review 停链）"
                 ),
             )
         })
@@ -8581,12 +8940,44 @@ async fn main() {
     //   ①PASS 收口：建项目（AC 无 FAIL 锚点，auto_start=false 手工建单）→
     //     2 张顶层父单逐一 issue.status=done（backlog→done 合法转移）→
     //     末张落定时聚合触发 → 汇总验收 PASS → 项目 completed。
-    //   ②FAIL 留痕：建项目（AC 带 <REVIEW_FAIL>）→ 1 张父单 done → 汇总
-    //     验收 FAIL → 缺口评论落父单（🏛 未定案 + 差距）；父单保持 done
-    //     （不自动重开——F3 边界）、项目保持 active（completed→in_progress
-    //     回退臂单测钉死，active 本就不动）。
+    //   ②FAIL 承接烧尽 → 终局收口：建项目（AC 带 <REVIEW_FAIL>）→ 1 张父单
+    //     done → 汇总验收 FAIL → 自动建收口补救单（常量硬上限 2 轮，
+    //     auto_accept=true 让补救单评审 PASS 自动 done 闭环滚动）→ 2 轮
+    //     烧尽 → 终局收口评论落父单（收口验收 FAIL + 差距 + 已尝试/再战
+    //     途径）；项目终局 completed（批 4 消灭等人牌：承接链烧尽不停车
+    //     等人，缺口如实留档）；父单保持 done（终局收口不动父单状态）。
     all_results.push(
         run_test("T36: 项目级收口验收 e2e（P4 F3）", || async {
+            // 前置自足：A 切 testai-review-1.0 + 重启（汇总验收 LLM）。
+            // --filter 单跑隔离批时 T28/T30 的模型切换不发生，A 默认模型是
+            // setup 的回声桩——汇总验收输出非 verdict JSON → 解析失败×3 →
+            // ⏸ 收口挂起假红（T35 同族根因，同款前置纪律）。
+            let out = ws_a
+                .run_cli(
+                    &gateway_bin,
+                    &[
+                        "model",
+                        "add",
+                        "--model",
+                        "test/testai-review-1.0",
+                        "--base",
+                        &format!("http://127.0.0.1:{}/v1", ai_server_port()),
+                        "--key",
+                        "test-key",
+                        "--default",
+                    ],
+                )
+                .await;
+            if !out.success() {
+                return fail("T36", format!("A review model add failed: {}", out.stderr));
+            }
+            gw_a.kill().await;
+            gw_a = match start_gateway_and_wait("Gateway-A", &gateway_bin, ws_a.path(), &NODES[0])
+                .await
+            {
+                Ok(g) => g,
+                Err(e) => return fail("T36", format!("A restart failed: {e}")),
+            };
             let mut ws = match ws_connect_gateway(NODES[0].web_port).await {
                 Ok(s) => s,
                 Err(e) => return fail("T36", format!("WS connect to A failed: {e}")),
@@ -8594,7 +8985,12 @@ async fn main() {
             for (key, value) in [
                 ("review.auto_close_project", json!(true)),
                 ("unlimited_mode", json!(false)),
-                ("auto_accept", json!(false)),
+                // auto_accept=true 让收口补救单评审 PASS 后自动 done——
+                // 项目收口 FAIL → 承接单（常量硬上限 2 轮，不读 config）
+                // 自动闭环滚动：FAIL→NB-x 承接→done→重检 FAIL→……→2 轮
+                // 烧尽→终局收口。auto_accept=false 会让补救单停 in_review
+                // 待人工确认（永不落定），承接链卡死测不到终局收口。
+                ("auto_accept", json!(true)),
             ] {
                 if let Err(e) = ws_api_request(
                     &mut ws,
@@ -8767,11 +9163,11 @@ async fn main() {
             {
                 return fail("T36", format!("②issue.status failed: {e}"));
             }
-            // 轮询 ≤300s：缺口评论（🏛 未定案 + 差距）落父单。
+            // 轮询 ≤300s：终局收口评论（收口验收 FAIL + 差距）落父单。
             let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
             loop {
                 if tokio::time::Instant::now() >= deadline {
-                    return fail("T36", "②300s 内缺口评论未落父单——F3 FAIL 留痕断");
+                    return fail("T36", "②300s 内终局收口评论未落父单——F3 FAIL 留痕断");
                 }
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 let got = ws_api_request(
@@ -8784,38 +9180,49 @@ async fn main() {
                 .await
                 .ok()
                 .and_then(|v| {
-                    v.get("comments")
-                        .and_then(|c| c.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|c| c.get("content").and_then(|v| v.as_str()))
-                                .collect::<Vec<_>>()
-                                .join("\n---\n")
-                        })
+                    v.get("comments").and_then(|c| c.as_array()).map(|arr| {
+                        arr.iter()
+                            .filter_map(|c| c.get("content").and_then(|v| v.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n---\n")
+                    })
                 })
                 .unwrap_or_default();
-                if got.contains("收口验收未定案") {
-                    if !got.contains("差距：") || !got.contains("T28 差距锚点") {
+                if got.contains("收口验收 FAIL") {
+                    // 差距义务 = 「差距：」段在场；LLM 评审对 AC 的 criterion
+                    // 转述是正常行为，AC 原文逐字出现不是机制要求（锚点路径
+                    // 才有 anchor.raw 原文，T30③ 已覆盖）。
+                    if !got.contains("差距：") {
                         return fail(
                             "T36",
-                            format!("②缺口评论应携带差距明细: {}", trunc(&got, 400)),
+                            format!("②终局收口评论应携带差距段: {}", trunc(&got, 400)),
                         );
                     }
                     break;
                 }
             }
-            // 不自动重开：父单保持 done；项目 active 不回退（completed 才回
-            // 退，回退臂单测钉死）。
-            let pst = issue_status_of(&mut ws, parent_fail).await.unwrap_or_default();
+            // 终局收口（批 4 消灭等人牌）：项目 completed（unlimited_mode=
+            // false 承接链不可用 → 不回滚停车，缺口如实留档）；父单保持
+            // done（终局收口只落缺口评论 + terminal_close 审计，不动状态）。
+            let pst = issue_status_of(&mut ws, parent_fail)
+                .await
+                .unwrap_or_default();
             if pst != "done" {
-                return fail("T36", format!("②父单应保持 done（F3 不自动重开），实际 '{pst}'"));
+                return fail(
+                    "T36",
+                    format!("②父单应保持 done（终局收口不动父单），实际 '{pst}'"),
+                );
             }
             let proj = project_status_of(&mut ws, pid_fail).await;
-            if proj != "active" {
-                return fail("T36", format!("②FAIL 后项目应保持 active，实际 '{proj}'"));
+            if proj != "completed" {
+                return fail(
+                    "T36",
+                    format!("②FAIL 后项目应终局 completed，实际 '{proj}'"),
+                );
             }
 
-            // 复位。
+            // 复位（auto_accept 同步回 false——本场景为补救单自动闭环翻过
+            // true，不复位会泄漏到 T37+ 场景旗标）。
             let _ = ws_api_request(
                 &mut ws,
                 "board",
@@ -8824,11 +9231,20 @@ async fn main() {
                 10,
             )
             .await;
+            let _ = ws_api_request(
+                &mut ws,
+                "board",
+                "config.set",
+                json!({ "key": "auto_accept", "value": false }),
+                10,
+            )
+            .await;
             pass(
                 "T36",
                 format!(
                     "项目收口 OK：①项目 {pid_pass} 全父单 done → 汇总 PASS → completed；\
-                     ②项目 {pid_fail} FAIL → 缺口评论落父单（差距锚点命中），父单保持 done、项目保持 active"
+                     ②项目 {pid_fail} FAIL → 收口补救单×2 轮自动闭环（承接烧尽）→ \
+                     终局收口评论落父单（差距段在场），项目终局 completed、父单保持 done"
                 ),
             )
         })
@@ -8852,8 +9268,8 @@ async fn main() {
     //   audit.list 过滤 auto_decide → audit.rollback done→in_review +
     //   系统评论 → 再回滚诚实拒绝（仅 done 可回滚）。
     // ③token 预算闸跨机：budget.max_tokens_per_parent=1 + <REVIEW_FAIL>
-    //   → 首轮 FAIL 进重派路径 → token 维超限 → 🛑 停转人工，不重派
-    //   （派发数恒 1）。
+    //   → 首轮 FAIL 进重派路径 → token 维超限 → T 类终局收口（cancelled，
+    //   不重派，派发数恒 1）。
     all_results.push(
         run_test("T37: 用量回传+审计回滚+token 预算闸 e2e（P5 E1 二期/E2）", || async {
             // 0. A/B 切组合桩 + 重启（前置自足，T34 同款；--filter 单跑时
@@ -9252,7 +9668,8 @@ async fn main() {
             {
                 return fail("T37", format!("③issue.dispatch failed: {e}"));
             }
-            // 轮询 ≤300s：🛑 预算超限评论落单（FAIL → 重派路径 → token 维熔断）。
+            // 轮询 ≤300s：预算终局收口评论落单（FAIL → 重派路径 → token 维
+            // 超限 → terminal_close budget_exhausted）。
             let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
             loop {
                 if tokio::time::Instant::now() >= deadline {
@@ -10116,19 +10533,28 @@ async fn main() {
                     }
                 }
 
-                // 6. git 历史：≥3 commit（首 commit + ≥2 笔 merge），HEAD 消息为
-                //    merge 形态；线性可 diff。
+                // 6. git 历史：≥3 commit（首 commit + ≥2 笔 merge）；历史中
+                //    ≥2 笔 merge: 合并 commit；线性可 diff。注：收口环节
+                //    封存（seal_on_settle，顶层单 = 里程碑臂）会在 merge
+                //    之后追加线性封存 commit（空标记 --allow-empty）——
+                //    HEAD 不再是 merge 形态是既定设计（seal.rs「集群档
+                //    子单封存 = 环节标记」同源），断言查历史中 merge:
+                //    commit 的存在性而非 HEAD 形态。
                 let repo = git2::Repository::open(&project_dir)
                     .map_err(|e| anyhow::anyhow!("打开项目仓库失败: {e}"))?;
                 let head = repo.head().map_err(|e| anyhow::anyhow!("仓库无 HEAD: {e}"))?
                     .peel_to_commit()
                     .map_err(|e| anyhow::anyhow!("HEAD peel 失败: {e}"))?;
                 let mut count = 0usize;
+                let mut merge_count = 0usize;
                 let mut oid = head.id();
                 loop {
                     count += 1;
                     let commit = repo.find_commit(oid)
                         .map_err(|e| anyhow::anyhow!("find_commit 失败: {e}"))?;
+                    if commit.message().unwrap_or("").contains("merge:") {
+                        merge_count += 1;
+                    }
                     if commit.parent_count() == 0 {
                         break; // 首 commit
                     }
@@ -10140,8 +10566,10 @@ async fn main() {
                 if count < 3 {
                     anyhow::bail!("git 历史仅 {count} 个 commit（应 ≥3：首 commit + 两笔合并）");
                 }
-                if !head.message().unwrap_or("").contains("merge:") {
-                    anyhow::bail!("HEAD 消息非 merge 形态: {:?}", head.message());
+                if merge_count < 2 {
+                    anyhow::bail!(
+                        "git 历史仅 {merge_count} 笔 merge: 合并 commit（应 ≥2：B/C 双方交付各一笔；封存 commit 落其后属既定设计）"
+                    );
                 }
 
                 // 7. B/C 工作副本已清扫（E3 生命周期闭环）。
@@ -10220,6 +10648,46 @@ async fn main() {
     all_results.push(
         run_test("T-MRG-2: 冲突漏斗 human 档（冻结+不株连+冻结闸+cancel 败者+resume 解冻补合并）", || async {
             let outcome: Result<String, anyhow::Error> = async {
+                // 0a. 桩自持（T-MRG-5 同款，同值切换幂等）：A 切 conflict-solver
+                //     组合桩（评审委托 PASS），B/C/**D** 全部切编辑桩。
+                //     D 必须切：I3/I4 派给在途已满（cap=1）的 B/C = 排队单，
+                //     D0b 重平衡（on_node_discovered，10s 节流）会把超载 worker
+                //     的排队单偷给有空位的 announce 节点——候选校验只看角色/
+                //     标签/职能，不看模型能力，显式 target 也不钉排队单（T47
+                //     正向断言面）。此前只有 T-MRG-1 切了 B/C，D 仍是通用组合
+                //     桩：被偷的单回 boardAckText 无变更集 → 锚点 FAIL → 重派
+                //     链拖到 resume 之后，与 I5 同锚行撞出二次冲突 → 重新冻结
+                //     停车（真机实证：同二进制一轮 PASS 一轮 FAIL，取决于
+                //     announce 相位）。凡可能接单的节点都得是真编辑桩。
+                b_switch_model(&ws_a, &gateway_bin, "test/testai-conflict-solver-1.0")
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                gw_a.kill().await;
+                gw_a = start_gateway_and_wait("Gateway-A", &gateway_bin, ws_a.path(), &NODES[0])
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                b_switch_model(&ws_b, &gateway_bin, "test/testai-board-edit-1.0")
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                gw_b.kill().await;
+                gw_b = start_gateway_and_wait("Gateway-B", &gateway_bin, ws_b.path(), &NODES[1])
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                b_switch_model(&ws_c, &gateway_bin, "test/testai-board-edit-1.0")
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                gw_c.kill().await;
+                gw_c = start_gateway_and_wait("Gateway-C", &gateway_bin, ws_c.path(), &NODES[2])
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                b_switch_model(&ws_d, &gateway_bin, "test/testai-board-edit-1.0")
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                gw_d.kill().await;
+                gw_d = start_gateway_and_wait("Gateway-D", &gateway_bin, ws_d.path(), &NODES[3])
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+
                 // 0. 配置：human 档（防前序测试残留）+ PASS 自动收货。
                 let mut ws = ws_connect_gateway(NODES[0].web_port).await?;
                 for (key, value) in [
@@ -10284,7 +10752,8 @@ async fn main() {
                 if !details.contains("\"mode\":\"human\"") {
                     anyhow::bail!("conflict 审计应 mode=human: {details}");
                 }
-                // 胜者照常走完验收（solver 桩不在位——A 保持 board-1.0 组合桩 → PASS）。
+                // 胜者照常走完验收（A 的 conflict-solver 组合桩内嵌评审委托 →
+                // PASS；human 档 conflict_auto_resolve=false 不触发硬解）。
                 wait_issue_done(&mut ws, win_id, "胜者", 240).await?;
 
                 // 4. 冻结闸：冻结项目的派发 loud 拒绝。
@@ -10310,7 +10779,7 @@ async fn main() {
                 let (id6, _num6) = create_conflict_issue(&mut ws, pid3, "T-MRG2 I6：孤岛单",
                     // <EDIT_FILE> 必带：编辑桩目标文件缺省 common.h（T-mrg-1
                     // 契约），不指定会把 solo.h 的锚打到不存在的 common.h 上
-                    // → FILE_EDIT_FAILED → 锚点检查 FAIL → 重派耗尽转人工。
+                    // → FILE_EDIT_FAILED → 锚点检查 FAIL → 重派耗尽终局收口。
                     "<EDIT_FILE>/solo.h</EDIT_FILE><EDIT_ANCHOR>#define SOLO 0|||#define SOLO 1</EDIT_ANCHOR>",
                     "[TOUCH] solo.h\n[CHECK] re:FILE_EDIT_DONE").await?;
                 ws_api_request(&mut ws, "board", "issue.dispatch", json!({ "id": id6, "target": "Node-B" }), 30).await?;
@@ -10446,13 +10915,28 @@ async fn main() {
                 let repo = git2::Repository::open(&pdir).map_err(|e| anyhow::anyhow!("打开仓库失败: {e}"))?;
                 let head = repo.head().map_err(|e| anyhow::anyhow!("无 HEAD: {e}"))?
                     .peel_to_commit().map_err(|e| anyhow::anyhow!("HEAD peel 失败: {e}"))?;
-                let head_msg = head.message().unwrap_or("").to_string();
-                if !head_msg.contains("conflict_auto_resolve") {
-                    anyhow::bail!("HEAD 消息应带 conflict_auto_resolve 标记: {head_msg}");
+                // 硬解标记查历史而非 HEAD：收口封存 commit（顶层单里程碑臂）
+                // 会落在硬解之后——HEAD 形态断言是封存接线前的过期期望。
+                let mut oid = head.id();
+                let mut marked = false;
+                loop {
+                    let commit = repo.find_commit(oid)
+                        .map_err(|e| anyhow::anyhow!("find_commit 失败: {e}"))?;
+                    if commit.message().unwrap_or("").contains("conflict_auto_resolve") {
+                        marked = true;
+                        break;
+                    }
+                    if commit.parent_count() == 0 {
+                        break;
+                    }
+                    oid = commit.parent(0).map_err(|e| anyhow::anyhow!("parent 遍历失败: {e}"))?.id();
+                }
+                if !marked {
+                    anyhow::bail!("git 历史无 conflict_auto_resolve 硬解标记 commit（封存落其后属既定设计，标记必须在历史中）");
                 }
 
                 Ok(format!(
-                    "auto 硬解 OK：{num1}+{num2} 双 done，败者硬解落定（stub 重写+审计 resolutions），HEAD 带标记"
+                    "auto 硬解 OK：{num1}+{num2} 双 done，败者硬解落定（stub 重写+审计 resolutions），历史带标记"
                 ))
             }
             .await;
@@ -11212,7 +11696,7 @@ async fn main() {
             }
 
             // 1. 搭第 5 节点 E：完整装配但 token 故意与集群不同
-            let ws_e = match TestWorkspace::new() {
+            let ws_e = match TestWorkspace::new_internal() {
                 Ok(w) => w,
                 Err(e) => return fail("T40", format!("workspace E 创建失败: {e}")),
             };
@@ -13704,6 +14188,13 @@ async fn main() {
             )
             .await;
         if !out.success() {
+            // T47/T48/T49 追因（2026-12-06）：B config.json 两轮全量在此时段
+            // 失踪，CLI 报 Configuration not found。失败即双保险现场 dump
+            // （看门狗主通道之外的同步兜底）。
+            println!(
+                "\n[T47-SCENE] B model switch failed, config scene:\n{}",
+                dump_config_scene("Node-B", &ws_b.home())
+            );
             return fail("T47", format!("B model switch failed: {}", out.stderr));
         }
         gw_b.kill().await;
@@ -13838,6 +14329,10 @@ async fn main() {
             )
             .await;
         if !out.success() {
+            println!(
+                "\n[T48-SCENE] B model add failed, config scene:\n{}",
+                dump_config_scene("Node-B", &ws_b.home())
+            );
             return fail("T48", format!("model add on B failed: {}", out.stderr));
         }
         let mut ws_b_stream = match ws_connect_gateway(NODES[1].web_port).await {
@@ -13874,6 +14369,11 @@ async fn main() {
             "board",
             "issue.create",
             json!({ "execution": "cluster",
+                // 单据级 unattended=false（优先级最高，压项目/全局无人值守
+                // 判定）——审批桥被测面就是逐张审批卡路径；缺此旗标时 A 端
+                // 无人值守判定随 wire 下行 true、B 端挂会话全部放行，删除被
+                // auto-approved，ask 永不产生（run6 T48 批准臂 90s 死局根因）。
+                "unattended": false,
                 "title": "T48M5APPROVEARM M5 approval bridge e2e",
                 "description": format!(
                     "Delete the target file exactly once. Target: <SPAWN_PATH>{}</SPAWN_PATH>",
@@ -14106,6 +14606,8 @@ async fn main() {
             "board",
             "issue.create",
             json!({ "execution": "cluster",
+                // 同批准臂：单据级 unattended=false 强制逐张审批卡路径。
+                "unattended": false,
                 "title": "T48M5DENYARM M5 approval bridge deny arm",
                 "description": format!(
                     "Delete the target file exactly once. Target: <SPAWN_PATH>{}</SPAWN_PATH>",
@@ -14653,7 +15155,7 @@ async fn main() {
     //     + log 落「agents.small_model 未配置，回落主模型」WARN。
     all_results.push(
     run_test("T-MONITOR-1: monitor 语义摘要三态 live（小模型通道/机械比对/主模型回落+WARN）", || async {
-        let ws_m = match TestWorkspace::new() {
+        let ws_m = match TestWorkspace::new_internal() {
             Ok(w) => w,
             Err(e) => return fail("T-MONITOR-1", format!("workspace 创建失败: {e}")),
         };
@@ -14911,7 +15413,7 @@ async fn main() {
             || async {
                 const OFF_WEB: u16 = 37310;
                 const OFF_HEALTH: u16 = 18798;
-                let ws_o = match TestWorkspace::new() {
+                let ws_o = match TestWorkspace::new_internal() {
                     Ok(w) => w,
                     Err(e) => return fail("VM-OFF-1", format!("workspace 创建失败: {e}")),
                 };
@@ -15037,7 +15539,7 @@ async fn main() {
             Ok(r) => r,
             Err(e) => return test_harness::skip("VM-ON-1", format!("项目根解析失败: {e}")),
         };
-        let ws_on = match TestWorkspace::new() {
+        let ws_on = match TestWorkspace::new_internal() {
             Ok(w) => w,
             Err(e) => return fail("VM-ON-1", format!("workspace 创建失败: {e}")),
         };
@@ -15339,7 +15841,7 @@ async fn main() {
             Ok(r) => r,
             Err(e) => return test_harness::skip("VM-ON-2", format!("项目根解析失败: {e}")),
         };
-        let ws_p2 = match TestWorkspace::new() {
+        let ws_p2 = match TestWorkspace::new_internal() {
             Ok(w) => w,
             Err(e) => return fail("VM-ON-2", format!("workspace 创建失败: {e}")),
         };
@@ -16759,13 +17261,23 @@ async fn main() {
                         )
                         .await;
                     if !out.success() {
+                        println!(
+                            "\n[T49-SCENE] {side} model add failed, config scene:\n{}",
+                            dump_config_scene(&format!("Node-{side}"), &ws_side.home())
+                        );
                         return fail("T49", format!("{side} board model add failed: {}", out.stderr));
                     }
                     gw.kill().await;
                     match start_gateway_and_wait(gw_name, &gateway_bin, ws_side.path(), node).await
                     {
                         Ok(g) => *gw = g,
-                        Err(e) => return fail("T49", format!("{side} restart failed: {e}")),
+                        Err(e) => {
+                            println!(
+                                "\n[T49-SCENE] {side} restart failed, config scene:\n{}",
+                                dump_config_scene(&format!("Node-{side}"), &ws_side.home())
+                            );
+                            return fail("T49", format!("{side} restart failed: {e}"));
+                        }
                     }
                 }
                 let Ok(mut ws) = ws_connect_gateway(NODES[0].web_port).await else {
@@ -17108,6 +17620,10 @@ async fn main() {
     // Final port cleanup
     cleanup_ports(&all_ports);
 
+    // config.json 看门狗停表（观测区间 = Phase 4 后 ~ 此处；Results 打印
+    // 不需要它，工作区 Drop 归属收尾前先收掉避免对归集动作误报）。
+    watchdog.abort();
+
     // ==================================================================
     // Results
     // ==================================================================
@@ -17115,6 +17631,26 @@ async fn main() {
     println!("  Cluster UAT Results");
     println!("========================================");
     let all_passed = print_results(&all_results);
+
+    // 收尾完整性自检（2026-12-06 config.json 单文件删除取证）：正常收尾时
+    // 四节点 home 顶层两件应齐全（home 顶层健康形态 = {config.json,
+    // workspace}——代码只有这两个创建点；2026-12-06 首版清单含 cluster/config
+    // 是删除后形态倒推的虚构，run6 实证修正）；缺失 loud 打印（1s 看门狗
+    // 可能漏掉亚秒删除，此处兜底盘点 + 失败轮工件可回查）。
+    for (name, ws) in [("A", &ws_a), ("B", &ws_b), ("C", &ws_c), ("D", &ws_d)] {
+        let home = ws.home();
+        let missing: Vec<&str> = ["config.json", "workspace"]
+            .into_iter()
+            .filter(|e| !home.join(e).exists())
+            .collect();
+        if !missing.is_empty() {
+            println!(
+                "[WS-AUDIT] Node-{name} home incomplete at teardown: missing {} (home={})",
+                missing.join(", "),
+                home.display()
+            );
+        }
+    }
 
     std::process::exit(if all_passed { 0 } else { 1 });
 }

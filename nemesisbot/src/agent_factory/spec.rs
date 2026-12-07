@@ -513,8 +513,9 @@ pub fn build_agent_loop_from_spec(
     {
         // off 档 loop 级裁决（2026-12-02 安全档位批）：与主/集群 loop 同源
         // 单点（loop_security_enabled）——off 期间新建的项目 loop 同样不挂
-        // 管线；既有项目 loop 不随主 Agent 重启，维持到 gateway 进程重启
-        // （诚实边界，档位计划 §2.2.1）。
+        // 管线。既有项目 loop 的档位热生效由 level_set / persona.activate
+        // 的 apply 臂联动重启（2026-12-05 缺口修复：restart_all_loops
+        // stop+spawn 全量重建，本裁决在重建构造期生效）；gateway 重启兜底。
         if super::loop_security_enabled(shared)
             && let Some(ref plugin) = shared.security_plugin
         {

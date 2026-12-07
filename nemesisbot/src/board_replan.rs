@@ -222,7 +222,8 @@ fn build_replan_user_prompt(
             c.status.as_str()
         ));
         let comments = store.list_comments(c.id).unwrap_or_default();
-        if let Some(fc) = crate::board_review::latest_fail_class(&comments) {
+        let dispatches = store.list_dispatches(c.id).unwrap_or_default();
+        if let Some(fc) = crate::board_review::resolve_latest_fail_class(&dispatches, &comments) {
             p.push_str(&format!("- 最近失败分类：{fc}\n"));
         }
         // 最新差距引用（评审 FAIL 评论的「## 差距」段取尾；`Split<&str>`
@@ -676,6 +677,161 @@ async fn draft_safe_auto_replan(
         version,
         trigger_source,
         &safe_cfg,
+    )?;
+    Ok(true)
+}
+
+/// 升级阶梯③级入口（决议二项目级推倒重来）：镜像 [`spawn_safe_auto_replan`]
+/// 的前置守卫（estop / replan 总闸 / 评审引擎 / runtime），fire-and-forget
+/// 起草**全量**重规划。前置未就绪返回 `false`，升级阶梯按 advance-on-reject
+/// 推进到冻结。
+pub(crate) fn spawn_project_level_replan(
+    deps: BoardReviewDeps,
+    trigger_issue_id: i64,
+    trigger_source: &'static str,
+) -> bool {
+    if deps.estop.is_engaged() {
+        return false;
+    }
+    let flags = match crate::board_review::load_board_flags(&deps.home) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    if !flags.replan.enabled {
+        return false;
+    }
+    if deps.moderator_loop.read().is_none() {
+        return false;
+    }
+    if tokio::runtime::Handle::try_current().is_err() {
+        return false;
+    }
+    let store = deps.store.clone();
+    let node_id = deps.identity.node_id().to_string();
+    crate::board_review::spawn_watched(
+        store,
+        node_id,
+        Some(trigger_issue_id),
+        "升级阶梯项目级推倒重来",
+        async move {
+            match draft_project_level_replan(&deps, trigger_issue_id, trigger_source).await {
+                Ok(_) => {}
+                Err(e) => warn!(
+                    "[BoardReplan] issue {trigger_issue_id} 项目级重拆解失败（{trigger_source}）：{e}"
+                ),
+            }
+        },
+    );
+    true
+}
+
+/// 项目级推倒重来执行体：与 [`draft_safe_auto_replan`] 的三点差异——
+/// ① 锚点走到 issue 树根（受限级只上跳一层到直接父单；推倒重来是对整棵
+/// 交付树重新拆解）；② **不过** [`filter_safe_replan_actions`]（受限安全集
+/// 只保护在途子单，推倒重来的定义就是连在途一起重排——策略闸
+/// [`evaluate_policy_gates`] 仍全量把守，`allow_cancel_active=true` 放行
+/// 非终态取消）；③ 审计 decision=`replan_project_auto`、评论口径「项目级
+/// 推倒重来」。诚实边界：预算在**发起**时落账（at-most-once），策略闸拒绝
+/// （如新增超 `board.replan.max_new_subissues`）不退预算——下次评审升级
+/// 阶梯直达冻结，BLOCKED 评论与 replan_blocked 审计留现场。
+async fn draft_project_level_replan(
+    deps: &BoardReviewDeps,
+    trigger_issue_id: i64,
+    trigger_source: &str,
+) -> Result<bool, String> {
+    if deps.estop.is_engaged() {
+        return Ok(false);
+    }
+    let flags = crate::board_review::load_board_flags(&deps.home)?;
+    if !flags.replan.enabled {
+        return Ok(false);
+    }
+    let Some(agent_loop) = deps.moderator_loop.read().clone() else {
+        return Ok(false);
+    };
+    let store = &deps.store;
+    let trigger = store.get_issue(trigger_issue_id)?;
+    // 锚点走到树根（防环护栏 16 层——issue 树正常深度个位数，护栏只为
+    // 脏数据不悬挂）。
+    let mut root = trigger.clone();
+    let mut hops = 0usize;
+    while let Some(pid) = root.parent_issue_id {
+        if hops >= 16 {
+            break;
+        }
+        root = store.get_issue(pid)?;
+        hops += 1;
+    }
+    let _inflight = match claim_replan_inflight(root.id) {
+        Some(g) => g,
+        None => {
+            info!(
+                "[BoardReplan] {} 项目级重拆解已在飞（去重），跳过",
+                root.number
+            );
+            return Ok(false);
+        }
+    };
+    let version = proposal_state(store, root.id)?.version;
+    let children = store.list_children(root.id)?;
+    let trigger_note = format!(
+        "{trigger_source}（触发单 {}，项目级推倒重来）",
+        trigger.number
+    );
+    let mut prompt = build_replan_user_prompt(&root, &children, store, &trigger_note);
+    let raw_output = run_replan_llm(
+        &agent_loop,
+        &mut prompt,
+        crate::board_review::board_project_log_key(root.project_id).as_deref(),
+    )
+    .await?;
+    let proposal_comment = nemesis_board::replan::render_proposal_comment(
+        version,
+        &raw_output.analysis,
+        &raw_output.actions,
+        &trigger_note,
+    );
+    store.add_comment(nemesis_board::NewComment {
+        issue_id: root.id,
+        author: replan_actor(),
+        content: format!(
+            "{proposal_comment}\n（项目级推倒重来：全量重新拆解，含在途子单重排；策略闸照常把守，非终态取消经 allow_cancel_active 放行）"
+        ),
+        parent_id: None,
+        ctype: nemesis_board::CommentType::System,
+    })?;
+    crate::board_review::record_auto_decide(
+        deps,
+        root.id,
+        "replan_project_auto",
+        trigger_source,
+        serde_json::json!({
+            "version": version,
+            "actions": raw_output.actions.len(),
+            "trigger_issue": trigger.number,
+            "root_issue": root.number,
+            "scope": "project_level",
+        }),
+    );
+    if raw_output.actions.is_empty() {
+        info!(
+            "[BoardReplan] {} 项目级重拆解 v{version} 无可执行动作",
+            root.number
+        );
+        return Ok(true);
+    }
+    let mut project_cfg = flags.replan.clone();
+    // 推倒重来 = 连在途子单一起重排；终态子单不复活（cancel 只对非终态生效，
+    // 见 evaluate_policy_gates 闸 B 终态恒过语义），策略闸其余维度照常。
+    project_cfg.allow_cancel_active = true;
+    autonomous_execute(
+        deps,
+        &root,
+        &children,
+        &raw_output,
+        version,
+        trigger_source,
+        &project_cfg,
     )?;
     Ok(true)
 }

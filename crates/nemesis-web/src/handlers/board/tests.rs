@@ -2417,6 +2417,10 @@ async fn sync_parent_status_all_done_cancel_gap_and_terminal_noop() {
     let dir = unique_dir("parent-sync");
     let ctx = make_ctx_with_board(&dir);
     let store = store_of(&ctx);
+    // 固定世界形态：自装共享录制器钩子（终局收口 goal 批 3 起 cascade 对
+    // 非终态父单 + 全终态含 cancelled 子树补发本钩子，「等待人工裁决」
+    // 缺口评论不再写；真实钩子走终局收口，录制器不落状态）。
+    let _ = set_parent_review_hook(parent_hook_recorder());
     let actor = Actor::admin("test-session");
 
     // 场景 1：backlog 父单 + 全子单 done → 垫 in_progress 后进 in_review。
@@ -2484,13 +2488,21 @@ async fn sync_parent_status_all_done_cancel_gap_and_terminal_noop() {
         store.get_issue(p2.id).unwrap().status,
         IssueStatus::InReview
     );
-    let comments = store.list_comments(p2.id).unwrap();
+    // 批 3 语义：钩子在场 = 终局收口接管可见性（⛔ 终局收口评论由钩子
+    // 侧写），「等待人工裁决」缺口评论不再写——文案与终局态矛盾。
     assert!(
-        comments
+        !store
+            .list_comments(p2.id)
+            .unwrap()
             .iter()
-            .any(|c| c.content.contains("人工裁决") && c.content.contains("cancelled")),
-        "gap comment expected, got {:?}",
-        comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+            .any(|c| c.content.contains("子任务存在未完成项")),
+        "钩子在场时缺口评论不得再写: {:?}",
+        store
+            .list_comments(p2.id)
+            .unwrap()
+            .iter()
+            .map(|c| &c.content)
+            .collect::<Vec<_>>()
     );
 
     // 场景 3：终态父单 no-op。
@@ -2506,14 +2518,19 @@ async fn sync_parent_status_all_done_cancel_gap_and_terminal_noop() {
 }
 
 /// NB-55 回归锁：CLI 直写 store 绕过 on_issue_settled（联动丢失形态）→
-/// reconcile sweep 补联动（in_review + 缺口评论）+ 幂等（第二轮零动作，
-/// 防周期 sweep 对 in_review 父单重发评审钩子刷屏）。
+/// reconcile sweep 补联动（垫升 in_review + 补发父单钩子，终局收口接管
+/// 可见性）+ 可见面幂等（第二轮零新评论/零状态变化；钩子按批 3 carve-out
+/// 签名照常补发——真实钩子终局后父单转终态不再命中，无重发风暴）。
 #[tokio::test]
 async fn reconcile_parent_status_heals_cli_bypass_stuck_parent() {
     let dir = unique_dir("parent-reconcile");
     let ctx = make_ctx_with_board(&dir);
     let store = store_of(&ctx);
     let actor = Actor::admin("test-session");
+    // 固定世界形态：自装共享录制器钩子（ whoever 赢得 OnceLock，闭包行为
+    // 统一）。批 3 起 sweep 对「非终态父单 + 全终态含 cancelled 子树」补发
+    // 本钩子（终局收口接管可见性），「钩子未注册→缺口评论」旧世界不再成立。
+    let _ = set_parent_review_hook(parent_hook_recorder());
 
     // NB-55 形态：顶层父单 + 子一 done + 子二 cancelled，全部走裸
     // transition_issue（模拟 CLI 收场——不经 on_issue_settled）。
@@ -2550,25 +2567,41 @@ async fn reconcile_parent_status_heals_cli_bypass_stuck_parent() {
         "CLI bypass simulation must leave parent un-synced"
     );
 
-    // sweep 补联动：父单进 in_review + 缺口评论。
+    // sweep 补联动：父单进 in_review + 补发父单钩子（终局收口接管可见性，
+    // 「等待人工裁决」缺口评论不再写——文案与终局态矛盾）。
     let healed = super::reconcile_parent_status_all(&store, &actor);
     assert_eq!(healed, vec![p.id], "stuck parent must be healed");
     assert_eq!(store.get_issue(p.id).unwrap().status, IssueStatus::InReview);
-    let comments = store.list_comments(p.id).unwrap();
     assert!(
-        comments
+        AGT_PARENT_REVIEW_FIRED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&p.id),
+        "sweep must have fired PARENT_REVIEW_HOOK for the healed parent"
+    );
+    assert!(
+        !store
+            .list_comments(p.id)
+            .unwrap()
             .iter()
-            .any(|c| c.content.contains("子任务存在未完成项") && c.content.contains("cancelled")),
-        "gap comment expected, got {:?}",
-        comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+            .any(|c| c.content.contains("子任务存在未完成项")),
+        "钩子在场 = 终局收口接管可见性，缺口评论不再写（文案与终局态矛盾）"
     );
 
-    // 幂等：第二轮 sweep 对 healed 后的 in_review 父单零动作（in_review
-    // 刻意不在卡死签名内——防周期 sweep 重发评审钩子刷屏）。
+    // 第二轮 sweep：补发钩子按签名照常（真实钩子终局后父单转终态不再命中，
+    // 无重发风暴；录制器不落状态），可见面必须零变化（幂等不变量）。
+    let comments_before = store.list_comments(p.id).unwrap().len();
     let healed2 = super::reconcile_parent_status_all(&store, &actor);
-    assert!(
-        healed2.is_empty(),
-        "in_review parent is replay/retrigger territory, not reconcile: {healed2:?}"
+    assert_eq!(
+        healed2,
+        vec![p.id],
+        "in_review + cancelled 子树 = 批 3 carve-out 签名，sweep 补发钩子"
+    );
+    assert_eq!(store.get_issue(p.id).unwrap().status, IssueStatus::InReview);
+    assert_eq!(
+        store.list_comments(p.id).unwrap().len(),
+        comments_before,
+        "第二轮 sweep 不得产生任何新评论（录制器不落状态，可见面零变化）"
     );
 
     // 负例：子树有在途子单（in_progress）→ 不算卡死，不补联动。
@@ -4593,7 +4626,11 @@ async fn test_notify_project_review_guards_and_hook_fire() {
         .clear();
     let fired = &AGT_PROJECT_REVIEW_FIRED;
 
-    // ① 子单 done：非触发面，早退不 fire。
+    // ① 时序缺口回归锁（BUG-1 真根因）：顶层父单先落 done、子单还挂着
+    // （评审中/未完成）→ 资格未齐不 fire。旧触发面只认「顶层父单落 done
+    // 事件」，此刻资格检查失败即静默 no-op——正是 NB-22 实录（顶层 03:06
+    // done 时 NB-50 还在 in_review → 永不补触发 → 项目挂 in_progress 零
+    // 指引）。修复后触发面 = 任意单落定都查资格；此步只是资格未齐挡住。
     let pid = f3_project_with_parents(&store, "notify全done", 1, 1);
     let top = store
         .list_issues(&nemesis_board::IssueFilter {
@@ -4613,9 +4650,16 @@ async fn test_notify_project_review_guards_and_hook_fire() {
             ..nemesis_board::NewIssue::default()
         })
         .unwrap();
-    // 子单先转 done：新资格口径（实单全集任意深度）下未 done 子单会合法
-    // 挡住资格——①要验证的是「子单非触发面」而非「子单挡资格」（挡资格
-    // 由 eligible matrix 的扁平丙单负例钉）。
+    notify_project_review_on_parent_done(&store, top.id);
+    assert!(
+        fired.lock().unwrap().is_empty(),
+        "资格未齐（子单未落定）不得触发项目收口"
+    );
+
+    // ② 子单随后落定 → 子单调用也必须补触发（BUG-1 修复点：触发面不再
+    // 过滤子单/伞单——后收场子单是补齐资格的最后一环，被过滤 = 时序缺口
+    // 永不闭合）。修复前此调用被 `parent_issue_id.is_none()` 过滤静默
+    // return，项目永久挂 in_progress。
     store
         .transition_issue(
             sub.id,
@@ -4624,14 +4668,10 @@ async fn test_notify_project_review_guards_and_hook_fire() {
         )
         .unwrap();
     notify_project_review_on_parent_done(&store, sub.id);
-    assert!(fired.lock().unwrap().is_empty(), "子单不得触发项目收口");
-
-    // ② 合格项目 + 顶层父单 done（已是 done，eligible=true）→ fire 一次。
-    notify_project_review_on_parent_done(&store, top.id);
     assert_eq!(
         fired.lock().unwrap().as_slice(),
         &[pid],
-        "合格项目的顶层父单必须触发一次收口 hook"
+        "子单落定补齐资格必须触发收口 hook（BUG-1 时序缺口回归锁）"
     );
 
     // ③ 不合格项目（父单未全 done）→ 不 fire。
@@ -5082,6 +5122,9 @@ async fn issue_cancel_without_dispatch_direct_terminal_and_parent_sync() {
     let dir = unique_dir("cancel-no-dispatch");
     let ctx = make_ctx_with_board(&dir);
     let store = store_of(&ctx);
+    // 固定世界形态：自装共享录制器钩子（批 3 起 sync 对非终态父单 + 全终态
+    // 含 cancelled 子树补发钩子，真实钩子走 range_gap 终局收口）。
+    let _ = set_parent_review_hook(parent_hook_recorder());
     let parent = store
         .create_issue(nemesis_board::NewIssue {
             title: "父".into(),
@@ -5108,18 +5151,20 @@ async fn issue_cancel_without_dispatch_direct_terminal_and_parent_sync() {
         store.get_issue(a.id).unwrap().status,
         IssueStatus::Cancelled
     );
-    // 父单联动：任一子单 cancelled → in_review + 缺口评论。
+    // 父单联动：任一子单 cancelled → in_review + 补发父单钩子（批 3：
+    // 终局收口接管可见性，「等待人工裁决」缺口评论不再写——真实钩子会
+    // range_gap 终局收口父单，录制器不落状态故父单留 in_review）。
     assert_eq!(
         store.get_issue(parent.id).unwrap().status,
         IssueStatus::InReview
     );
     assert!(
-        store
+        !store
             .list_comments(parent.id)
             .unwrap()
             .iter()
-            .any(|c| c.content.contains("未完成项")),
-        "父单收口必须留缺口评论"
+            .any(|c| c.content.contains("子任务存在未完成项")),
+        "钩子在场时缺口评论不得再写（终局收口接管可见性）"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -7456,6 +7501,9 @@ async fn test_sync_parent_status_propagates_up_through_terminal() {
     let dir = unique_dir("sync-upward");
     let store = Arc::new(BoardStore::open(&dir.join("board.db"), "NB").unwrap());
     let actor = nemesis_board::Actor::admin("test");
+    // 固定世界形态：自装共享录制器钩子（批 3 起 cascade 对非终态父单 +
+    // 全终态含 cancelled 子树补发本钩子，真实钩子走终局收口）。
+    let _ = set_parent_review_hook(parent_hook_recorder());
 
     let p = store
         .create_issue(nemesis_board::models::NewIssue {
@@ -7508,14 +7556,17 @@ async fn test_sync_parent_status_propagates_up_through_terminal() {
         .any(|cm| cm.content.contains("子任务存在未完成项") && cm.content.contains(&b.number));
     assert!(a_gap, "done 父单之下取消叶子必须显形");
 
-    // 上层 P 被继续重估：in_review + 缺口评论。
+    // 上层 P 被继续重估：in_review + 补发父单钩子（终局收口接管可见性，
+    // 「等待人工裁决」缺口评论不再写——文案与终局态矛盾）。
     assert_eq!(store.get_issue(p.id).unwrap().status, IssueStatus::InReview);
-    let p_gap = store
-        .list_comments(p.id)
-        .unwrap()
-        .iter()
-        .any(|cm| cm.content.contains("子任务存在未完成项") && cm.content.contains(&b.number));
-    assert!(p_gap, "上层缺口评论必须列出深层叶子");
+    assert!(
+        !store
+            .list_comments(p.id)
+            .unwrap()
+            .iter()
+            .any(|cm| cm.content.contains("子任务存在未完成项")),
+        "钩子在场 = 终局收口接管可见性，缺口评论不再写"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -7595,6 +7646,100 @@ async fn test_cascade_cancels_through_terminal_middle_node() {
     for num in [&g.number, &x.number, &y.number] {
         assert!(cascaded.contains(num), "cascaded 缺 {num}: {cascaded:?}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 缺口快照实时化 + 挂起铃铛（mixed 悬挂语义层回归锁）：非终态父单已
+/// in_review 时缺口评论随子树实态重写（旧防重语义「已在 in_review 不
+/// 重复写」冻结在旧快照——实况 NB-51 评论列子单 in_review，实际已
+/// cancelled）；含终局子单的挂起带站内通知；内容未变去重跳过（防刷屏，
+/// 通知不重发）。注：纯在途子树（无 cancelled）sync 直接返回不动
+/// （sync_one_parent 前置闸），父单黄字 in_review 必然伴随 cancelled
+/// 在场——本测试全程保持 cancelled 在场。
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn test_sync_parent_status_gap_snapshot_refreshes_with_bell_on_cancelled() {
+    let dir = unique_dir("gap-snapshot-bell");
+    let store = Arc::new(BoardStore::open(&dir.join("board.db"), "NB").unwrap());
+    let actor = nemesis_board::Actor::admin("test");
+    let _ = set_parent_review_hook(parent_hook_recorder());
+
+    let mk = |title: &str, parent: Option<i64>| {
+        store
+            .create_issue(nemesis_board::models::NewIssue {
+                title: title.into(),
+                parent_issue_id: parent,
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    let p = mk("顶层", None);
+    let a = mk("子A", Some(p.id)); // backlog（依赖闸未放行形态——实况 NB-58）
+    let b = mk("子B", Some(p.id));
+    store
+        .transition_issue(p.id, IssueStatus::InProgress, &actor)
+        .unwrap();
+    store
+        .transition_issue(b.id, IssueStatus::Cancelled, &actor)
+        .unwrap();
+
+    // 拍 1：any_cancelled 形态 → P 推 in_review + 缺口快照 + 铃铛。
+    super::sync_parent_status(&store, p.id, &actor).unwrap();
+    assert_eq!(store.get_issue(p.id).unwrap().status, IssueStatus::InReview);
+    let gap_contents = || -> Vec<String> {
+        store
+            .list_comments(p.id)
+            .unwrap()
+            .iter()
+            .filter(|cm| cm.content.contains("子任务存在未完成项"))
+            .map(|cm| cm.content.clone())
+            .collect()
+    };
+    let bell_count = || -> usize {
+        store
+            .list_notifications("admin", Some("admin"), false, 50)
+            .unwrap()
+            .iter()
+            .filter(|n| {
+                n.kind == nemesis_board::notification_kind::REMEDIATION_ALERT
+                    && n.issue_id == Some(p.id)
+            })
+            .count()
+    };
+    let first = gap_contents();
+    assert_eq!(first.len(), 1, "首拍必写一条缺口快照");
+    assert!(
+        first[0].contains(&a.number) && first[0].contains("backlog"),
+        "首拍快照须反映 A 在途: {}",
+        first[0]
+    );
+    assert_eq!(bell_count(), 1, "cancelled 在场的挂起必须响铃铛");
+
+    // A 开工（快照变化源），拍 2：mixed 保持（非全终态 → 钩子不触发），
+    // 快照必须随实态重写（旧语义冻结在 backlog）+ 铃铛再响。
+    store
+        .transition_issue(a.id, IssueStatus::InProgress, &actor)
+        .unwrap();
+    super::sync_parent_status(&store, p.id, &actor).unwrap();
+    let second = gap_contents();
+    assert_eq!(
+        second.len(),
+        2,
+        "mixed 快照必须随实态重写（旧语义冻结）: {second:?}"
+    );
+    assert!(
+        second
+            .iter()
+            .any(|c| c.contains(&a.number) && c.contains("in_progress")),
+        "新快照须反映 A 已开工: {second:?}"
+    );
+    assert_eq!(bell_count(), 2, "内容变化补写须随铃再响");
+
+    // 拍 3 同内容：去重跳过（防刷屏），通知不重发。
+    super::sync_parent_status(&store, p.id, &actor).unwrap();
+    assert_eq!(gap_contents().len(), 2, "内容未变必须去重跳过");
+    assert_eq!(bell_count(), 2, "同内容重入不重发通知");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -7949,6 +8094,25 @@ fn dispatch_prompt_injects_anchor_contract_block_only_when_anchored() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// PARENT_REVIEW_HOOK 的进程级共享录制器：OnceLock 先装先赢（agt_hook_setters /
+/// reconcile 补联动 / SAN-06 联动测试都可能赢得装配权），闭包统一写这里——
+/// 任何测试读同一真相，先后次序无关。终局收口 goal 批 3 起 cascade 对
+/// 「非终态父单 + 全终态含 cancelled 子树」补发本钩子（真实钩子终局后父单
+/// 转终态不再命中；录制器不落状态，可见面零变化），依赖「钩子未注册」
+/// 缺省行为的联动测试必须先自装本录制器固定世界形态。
+static AGT_PARENT_REVIEW_FIRED: std::sync::LazyLock<std::sync::Mutex<Vec<i64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+/// 父单钩子共享录制闭包（[`AGT_PARENT_REVIEW_FIRED`] 的装配形态）。
+fn parent_hook_recorder() -> std::sync::Arc<dyn Fn(i64) + Send + Sync> {
+    std::sync::Arc::new(|pid| {
+        AGT_PARENT_REVIEW_FIRED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(pid);
+    })
+}
+
 /// project_review 钩子的进程级共享录制器：OnceLock 先装先赢，两个测试
 /// （agt_hook_setters 与 test_notify_project_review_guards_and_hook_fire）
 /// 都可能赢得装配权——闭包统一写这里，双方读同一真相，先后次序无关。
@@ -7961,10 +8125,11 @@ static AGT_PROJECT_REVIEW_FIRED: std::sync::LazyLock<std::sync::Mutex<Vec<i64>>>
 fn agt_hook_setters_first_ok_second_rejected_and_notify_missing_issue() {
     let dir = unique_dir("agt-hooks");
     let store = store_of(&make_ctx_with_board(&dir));
-    // 三个 OnceLock 钩子：本进程内首次装配成功（875-881/890-896/907-913），
-    // 重复装配拒绝。project_review 与 notify 守卫用例共享录制器（赢家装
-    // 配，双方读同一 Vec），避免 OnceLock 次序假失败。
-    assert!(set_parent_review_hook(std::sync::Arc::new(|_pid| {})).is_ok());
+    // 三个 OnceLock 钩子：重复装配一律拒绝。parent hook 用共享录制器
+    // （reconcile/SAN-06 联动测试也可能先赢得装配权，闭包行为统一），
+    // project_review 与 notify 守卫用例共享录制器（赢家装配，双方读同一
+    // Vec），避免 OnceLock 次序假失败。
+    let _ = set_parent_review_hook(parent_hook_recorder());
     assert_eq!(
         set_parent_review_hook(std::sync::Arc::new(|_pid| {})).unwrap_err(),
         "parent review hook already set"
@@ -10023,6 +10188,42 @@ async fn agt_push_dispatch_baseline_paths() {
         super::push_dispatch_baseline(&store, with_proj.project_id, "agt-baseline-5", "node-b");
     let commit = out.unwrap().expect("dedup 应返回基线 commit");
     assert_eq!(commit.len(), 40, "{commit}");
+
+    // ⑤b BUG 2026-12-05 基线空树回归锁：登记**后**写入的文件必须进派发
+    // 基线（登记建仓抢跑首 commit 时目录只有投影件 → 空树 HEAD；旧语义
+    // ensure-only 不落定 → 登记后文件永不进 HEAD → 导出空树 →
+    // NothingToSend → worker 空工作副本开跑 edit_file File not found）。
+    std::fs::write(proj_dir.join("late.h"), "late baseline\n").unwrap();
+    let out =
+        super::push_dispatch_baseline(&store, with_proj.project_id, "agt-baseline-5b", "node-b");
+    let commit2 = out.unwrap().expect("登记后新增文件应补录落定");
+    assert_ne!(
+        commit2, commit,
+        "补录必须推进 HEAD（旧缺陷 = 原样复用空树 commit）"
+    );
+    {
+        let late_export = dir.join("agt-baseline-5b-export");
+        let (count, _) =
+            nemesis_board::git_repo::export_head_tree(&proj_dir, &late_export).unwrap();
+        assert_eq!(count, 2, "HEAD 树 = README.md + late.h（投影件被排除）");
+        assert!(
+            late_export.join("late.h").exists(),
+            "登记后新增文件必须在基线导出内"
+        );
+        assert!(
+            late_export.join("README.md").exists(),
+            "登记前文件照常在基线"
+        );
+        let _ = std::fs::remove_dir_all(&late_export);
+    }
+    // 幂等：工作集无新增的二次派发不产空 commit（HEAD 不动）。
+    let out =
+        super::push_dispatch_baseline(&store, with_proj.project_id, "agt-baseline-5c", "node-b");
+    assert_eq!(
+        out.unwrap().as_deref(),
+        Some(commit2.as_str()),
+        "幂等派发不得移动 HEAD"
+    );
 
     // ⑥ 本地护栏（max_bytes=1 < 文件字节）→ 不出网直接 Overlimit
     limit.store(1, std::sync::atomic::Ordering::SeqCst);

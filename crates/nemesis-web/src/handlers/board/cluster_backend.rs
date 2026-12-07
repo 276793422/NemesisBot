@@ -92,6 +92,17 @@ pub(super) fn push_dispatch_baseline(
     let root = std::path::PathBuf::from(dir);
     // 幂等 ensure（部署后首次派发补 init + 对现有内容首 commit）。
     nemesis_board::git_repo::ensure_repo(&root)?;
+    // BUG 2026-12-05 基线空树：登记建仓（archive.rs ensure_git_baseline）
+    // 先于工作集文件写入执行时首 commit 是空树（此刻在场件只有投影件，
+    // 全被 .gitignore 排除）——直接读 HEAD 的话，登记后写入的文件（测试
+    // 预置基线/用户建单后放的项目文件）永不进基线：导出空树 →
+    // NothingToSend → worker 空工作副本开跑（edit_file File not found）。
+    // 派发基线 = **当下工作集**：先落定再读（tree 无变化 = no-op 不产空
+    // commit，合并后重复派发幂等零提交）。
+    nemesis_board::git_repo::commit_worktree(
+        &root,
+        &format!("dispatch baseline: 派发前工作集落定（task {task_id}）"),
+    )?;
     let commit = nemesis_board::git_repo::head_commit_hex(&root)?
         .ok_or_else(|| "项目仓库无 HEAD commit（空仓库且 init commit 失败？）".to_string())?;
     // HEAD 树导出临时 staging（推送完即删；task 级一次性目录）。

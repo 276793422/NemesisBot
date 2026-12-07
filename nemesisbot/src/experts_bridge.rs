@@ -5,6 +5,12 @@
 //! 编辑模态走 `get`；`get` 带 prompt 全文）+ ExpertUpsert 反序列化容错。
 //! gateway 启动装配注入静态槽（`agent_build.rs`）；CLI/headless 不注入 =
 //! WSAPI 诚实报错，无旁路。
+//!
+//! 随 `board` feature 进出（skins 文件级门控先例）：trait 签名引用
+//! board-feature 的 `nemesis-workflow-core`（两 crate 侧同为 optional 依赖），
+//! 非 board 形态整文件不进编译。
+
+#![cfg(feature = "board")]
 
 use crate::experts_store::{ExpertFull, ExpertUpsert, ExpertsStore};
 use nemesis_web::handlers::experts::ExpertsBridge;

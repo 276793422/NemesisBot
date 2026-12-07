@@ -60,7 +60,9 @@ pub(crate) enum GapClass {
     /// 执行环境能力缺口：worker 循环声明 / 挑战受理史（NB-30/53 型物理缺口
     /// 或软件依赖缺席）。
     Environment,
-    /// 真·用户职权项（兜底分类）：归不出结构性缺口类型。
+    /// 组织内矛盾兜底分类（决议二 2026-12-05 重定义）：归不出结构性缺口
+    /// 类型 = 判据/路线层面无法定位，沿升级阶梯上溯（修判据 → 受限重规划
+    /// → 项目级推倒重来 → 烧尽冻结），**不再**「等人裁决」。
     Authority,
 }
 
@@ -80,7 +82,7 @@ impl GapClass {
             GapClass::Plan => "拆解缺陷",
             GapClass::Implementation => "实现缺陷",
             GapClass::Environment => "执行环境能力缺口",
-            GapClass::Authority => "待人工裁决职权项",
+            GapClass::Authority => "判据/路线不可定位（升级阶梯）",
         }
     }
 }
@@ -96,13 +98,21 @@ pub(crate) enum EnvRemedy {
     Fixable,
 }
 
-/// 零停车补救五动作（PLAN §三）。
+/// 零停车补救六动作（PLAN §三 + 决议二升级阶梯末端）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RemediationAction {
     AmendAcceptance,
     SpawnImplementation,
     SpawnEnvironment,
     AutoReplan,
+    /// 项目级推倒重来（重新拆解；决议二升级阶梯 ③ 级，仅
+    /// `execute_escalation_ladder` 使用——受限动作阶梯不供给）。
+    ProjectReplan,
+    /// 判据修订被幅度闸拒绝（结构性拒绝：差距幅度超修订上限是单据属性，
+    /// 不随签名/轮次变化）——持久化入账，后续阶梯进入直接跳过修订级，
+    /// 不再逐轮重烧幅度闸（BUG 2026-12-05 自毒循环次生缺陷一）。
+    /// 仅作 ledger 记账词，永不作为候选动作出现。
+    AmendRejected,
     NotifyOnly,
 }
 
@@ -113,6 +123,8 @@ impl RemediationAction {
             RemediationAction::SpawnImplementation => "spawn_implementation",
             RemediationAction::SpawnEnvironment => "spawn_environment",
             RemediationAction::AutoReplan => "auto_replan",
+            RemediationAction::ProjectReplan => "project_replan",
+            RemediationAction::AmendRejected => "amend_rejected",
             RemediationAction::NotifyOnly => "notify_only",
         }
     }
@@ -123,6 +135,8 @@ impl RemediationAction {
             RemediationAction::SpawnImplementation => "自动派生实现修订单",
             RemediationAction::SpawnEnvironment => "自动派生环境补齐单",
             RemediationAction::AutoReplan => "受限自动重规划",
+            RemediationAction::ProjectReplan => "项目级推倒重来（重新拆解）",
+            RemediationAction::AmendRejected => "判据修订被拒（幅度闸，入账不重试）",
             RemediationAction::NotifyOnly => "三通道异步通知（不阻塞主链）",
         }
     }
@@ -151,9 +165,12 @@ pub(crate) enum RemediationOutcome {
     ContinueRedispatch,
     /// 动作阶梯已穷尽或触发非阻塞三通道异步通知——结束本拍且不冻结其余子单。
     NotifyNonBlocking,
-    /// `GapClass::Authority`：归不出结构性缺口类型，交由调用方兼容路径处置
-    /// （调用方会叠加三通道异步通知，保持既有单测语义兼容）。
-    FallthroughPark,
+    /// 决议二升级阶梯烧尽（`Freeze{EscalationExhausted}`）：终局收口
+    /// （cancelled 终态 + 缺口评论 + 三通道通知 + `escalation_exhausted`
+    /// 审计）已在阶梯内完成——调用方清账后 `return Ok(true)`。终局不等
+    /// 人（2026-12-06 拍板「流程不该由人兜底」；冻结是墙 → 墙也终局化），
+    /// 取代旧 `FallthroughPark`（等人语义已废除）。
+    EscalationFrozen { detail: String },
 }
 
 /// 源单禁改码约束关键词（NB-59 型死锁信号：「不得修改生产源码」「只读黑盒」等）。
@@ -253,7 +270,7 @@ const PASSED_EVIDENCE_KEYS: &[&str] = &[
 pub(crate) struct GapSignals {
     /// worker 循环声明文本（REDISPATCH_LOOP marker / 挑战关闭态声明）。
     pub loop_declared: Option<String>,
-    /// 挑战受理史非空（修订单链在账 或 评论存在「📋 挑战受理」记录）。
+    /// 挑战受理史非空（修订单链在账 或 `challenge_accepted` 决策审计行在账）。
     pub challenge_history: bool,
     /// 源单约束禁改码（描述/验收标准含禁改关键词）。
     pub source_forbids_code_change: bool,
@@ -471,6 +488,12 @@ pub(crate) fn pick_candidate_actions(
         .iter()
         .copied()
         .filter(|a| !tried_for_sig.contains(&a.as_str()))
+        // 幅度闸曾拒绝（amend_rejected 在账）→ 修订路径结构性烧毁，
+        // 不再作为候选重试（拒绝是单据属性，换签名也不会通过）。
+        .filter(|a| {
+            !(*a == RemediationAction::AmendAcceptance
+                && tried_for_sig.contains(&RemediationAction::AmendRejected.as_str()))
+        })
         .filter(|a| !a.spawns_order() || orders_spawned < MAX_REMEDIATION_ORDERS_PER_ISSUE)
         .collect();
     if out.is_empty() {
@@ -529,10 +552,15 @@ pub(crate) fn collect_gap_signals(
     let has_chain_history = !nemesis_board::ChallengeChainLedger::load(&deps.workspace)
         .chains_for(issue.id)
         .is_empty();
-    let has_challenge_accept_comment = comments.iter().any(|c| c.content.contains("📋 挑战受理"));
+    // 修订单受理史（批 4 决策审计派生：`challenge_accepted` 活动行为准，
+    // 「📋 挑战受理」评论只留人读，不再被机器消费）。
+    let has_challenge_accept_history = deps
+        .store
+        .has_auto_decide(issue.id, nemesis_board::CHALLENGE_ACCEPTED)
+        .unwrap_or(false);
     GapSignals {
         loop_declared,
-        challenge_history: has_chain_history || has_challenge_accept_comment,
+        challenge_history: has_chain_history || has_challenge_accept_history,
         source_forbids_code_change: source_forbids_code_change(&issue_text),
         gap_mentions_implementation: gap_mentions_implementation(&gap_blob),
         replan_proposal_present: comments.iter().any(|c| {
@@ -613,6 +641,19 @@ impl RemediationLedger {
                     })
                     .count()
             })
+            .unwrap_or(0)
+    }
+
+    /// 议题级跨签名动作计数（决议二升级阶梯预算构造用）：升级阶梯预算是
+    /// **单据级**而非签名级——失败签名换形（每轮差距形态不同）不得重置阶梯，
+    /// 否则换形攻击让修判据/重规划预算永烧不尽。[`Self::tried_actions_for`]
+    /// 的防同方法循环语义（按签名过滤）保持不变，两套口径并存各司其职。
+    pub(crate) fn count_actions_for(&self, issue_id: i64, action: &str) -> usize {
+        let key = issue_id.to_string();
+        self.data
+            .issues
+            .get(&key)
+            .map(|recs| recs.iter().filter(|r| r.action == action).count())
             .unwrap_or(0)
     }
 
@@ -751,7 +792,12 @@ pub(crate) struct RemediationContext<'a> {
 /// 复用 `amendment::accept_and_create_amendment_order` 全自动修订单回路。
 /// 返回 `Ok(Some(order_number))` = 修订单已建并挂起源单；`Ok(None)` =
 /// 前置不满足或幅度闸拒绝（交调用方切阶梯下一动作）。
-fn try_amend_acceptance(ctx: &RemediationContext<'_>) -> Result<Option<String>, String> {
+/// `gap` = 缺口归类（评论/审计/通知口径）——动作阶梯按实际分类传入；
+/// 升级阶梯传 `GapClass::Authority`（不再硬编码 Environment）。
+fn try_amend_acceptance(
+    ctx: &RemediationContext<'_>,
+    gap: GapClass,
+) -> Result<Option<String>, String> {
     if ctx.deps.estop.is_engaged()
         || !ctx.cfg.challenge.enabled
         || super::amendment::is_amendment_order(ctx.issue)
@@ -816,7 +862,7 @@ fn try_amend_acceptance(ctx: &RemediationContext<'_>) -> Result<Option<String>, 
                  幅度闸已核验（{passed_evidence}），评审链已自动合成修订挑战并创建修订单 **{order_number}** \
                  派发修订专家处理；修订评审通过后本单自动恢复重派，无需人工等待。",
                 ctx.human_mention,
-                GapClass::Environment.label(),
+                gap.label(),
                 RemediationAction::AmendAcceptance.label()
             );
             ctx.deps
@@ -836,7 +882,7 @@ fn try_amend_acceptance(ctx: &RemediationContext<'_>) -> Result<Option<String>, 
                 ctx.output.verdict.as_str(),
                 serde_json::json!({
                     "round": ctx.round,
-                    "gap_class": GapClass::Environment.as_str(),
+                    "gap_class": gap.as_str(),
                     "action": RemediationAction::AmendAcceptance.as_str(),
                     "order": order_number,
                     "passed_evidence": passed_evidence,
@@ -847,7 +893,7 @@ fn try_amend_acceptance(ctx: &RemediationContext<'_>) -> Result<Option<String>, 
             emit_remediation_alert(
                 ctx.deps,
                 ctx.issue,
-                GapClass::Environment,
+                gap,
                 RemediationAction::AmendAcceptance,
                 &format!("已自动创建修订单 {order_number} 修订不可达验收子项"),
             );
@@ -861,6 +907,255 @@ fn try_amend_acceptance(ctx: &RemediationContext<'_>) -> Result<Option<String>, 
             Ok(None)
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 决议二升级阶梯（2026-12-05 拍板「不允许有人裁」；批2 接线）
+// ---------------------------------------------------------------------------
+
+/// 升级阶梯执行体：判据不可判定（`GapClass::Authority` 兜底 / UNSURE 域
+/// 停车臂）沿职能阶梯上溯，永不落「等人」终态——
+///
+/// ① 产品级修判据（`AmendAcceptance`，复用修订单回路 + 幅度闸）
+/// ② 烧尽/被拒 → 架构级受限重规划（换实现路线，`spawn_safe_auto_replan`）
+/// ③ 仍败 → 项目级推倒重来（重新拆解，`spawn_project_level_replan`）
+/// ④ 上限烧尽 → 冻结 + 三通道异步通知（`Freeze{EscalationExhausted}`，
+///    信息流非决策请求——用户的三种在场形态全是墙/观察席，不是裁决席）。
+///
+/// `restricted=true` = 仅修判据一级（UNSURE 域停车臂专用）：连续无法定案
+/// 是**验证判据**问题、局域于本单，重规划改拆解不修判据；且该调用域下方
+/// 无重派波（`ContinueRedispatch` 无人消费），置满 replan/project 预算直达
+/// 冻结，防单据滞留。
+///
+/// 预算从 [`RemediationLedger`] **议题级跨签名**计数构造（换失败签名不重置
+/// 阶梯——签名换形不得让预算永烧不尽）；修订上限复用
+/// `board.challenge.max_amendment_rounds`（修订单回路同源），重规划/项目级
+/// 上限走 `board.escalation.max_replan_rounds` / `max_project_replan_rounds`
+/// config 节（缺省与决策表默认相等）。rung 被拒
+/// （幅度闸 Reject / 前置未就绪）→ 该级预算置满推进下一级
+/// （advance-on-reject）：同一拍内同理由重试同一级是空转，每级至多一拍；
+/// 成功的级照常记 1 次（后续阶梯进入按 used 计数烧预算）。重规划类 rung
+/// 是 fire-and-forget 起草（预算记账在**发起**时落——任务失败不退预算，
+/// at-most-once 语义，诚实边界）。
+pub(crate) fn execute_escalation_ladder(
+    ctx: &RemediationContext<'_>,
+    restricted: bool,
+) -> Result<RemediationOutcome, String> {
+    use nemesis_board::disposition::{Disposition, GapKind, ReplanScope, decide_disposition};
+
+    let mut ledger = RemediationLedger::load(&ctx.deps.workspace);
+    let defaults = nemesis_board::disposition::EscalationState::default();
+    // 幅度闸拒绝 = 修订路径结构性烧毁（差距幅度超修订上限是单据属性，
+    // 不随签名/轮次变化）：任何一条 amend_rejected 记录 → 修订级直接
+    // 置满跳过（BUG 2026-12-05 次生缺陷一根修——此前拒绝不落账，每次
+    // 进阶梯都从 0 重烧一遍幅度闸）。成功修订仍按 amend_acceptance
+    // 计数烧轮次。
+    let amendment_burned =
+        ledger.count_actions_for(ctx.issue.id, RemediationAction::AmendRejected.as_str()) > 0;
+    let mut esc = nemesis_board::disposition::EscalationState {
+        amendment_rounds_used: if amendment_burned {
+            ctx.cfg.challenge.max_amendment_rounds
+        } else {
+            ledger.count_actions_for(ctx.issue.id, RemediationAction::AmendAcceptance.as_str())
+                as u32
+        },
+        max_amendment_rounds: ctx.cfg.challenge.max_amendment_rounds,
+        replan_rounds_used: ledger
+            .count_actions_for(ctx.issue.id, RemediationAction::AutoReplan.as_str())
+            as u32,
+        project_replan_rounds_used: ledger
+            .count_actions_for(ctx.issue.id, RemediationAction::ProjectReplan.as_str())
+            as u32,
+        max_replan_rounds: ctx.cfg.escalation.max_replan_rounds,
+        max_project_replan_rounds: ctx.cfg.escalation.max_project_replan_rounds,
+        ..defaults
+    };
+    if restricted {
+        esc.replan_rounds_used = esc.max_replan_rounds;
+        esc.project_replan_rounds_used = esc.max_project_replan_rounds;
+    }
+    loop {
+        match decide_disposition(GapKind::CriterionUndecidable, &esc) {
+            Disposition::SpawnOrder {
+                kind: nemesis_board::disposition::OrderKind::AmendAcceptance,
+            } => {
+                if let Some(order_num) = try_amend_acceptance(ctx, GapClass::Authority)? {
+                    ledger.record(
+                        ctx.issue.id,
+                        RemediationAction::AmendAcceptance,
+                        ctx.signature,
+                        ctx.round,
+                        Some(order_num.clone()),
+                    );
+                    return Ok(RemediationOutcome::ActionTaken {
+                        action: RemediationAction::AmendAcceptance,
+                        detail: order_num,
+                    });
+                }
+                // 被拒/前置不满足：预算置满推进下一级（同拍内同理由重试同
+                // 一级是空转）。拒绝同时持久化（amend_rejected）——下次
+                // 阶梯进入构造 EscalationState 时直接跳过修订级，不再逐轮
+                // 重烧幅度闸（BUG 2026-12-05：拦截评论 66/70/77 三连的根因）。
+                ledger.record(
+                    ctx.issue.id,
+                    RemediationAction::AmendRejected,
+                    ctx.signature,
+                    ctx.round,
+                    None,
+                );
+                esc.amendment_rounds_used = esc.max_amendment_rounds;
+            }
+            Disposition::Replan {
+                scope: ReplanScope::Restricted,
+            } => {
+                if crate::board_replan::spawn_safe_auto_replan(
+                    ctx.deps.clone(),
+                    ctx.issue.id,
+                    "escalation_ladder",
+                ) {
+                    ledger.record(
+                        ctx.issue.id,
+                        RemediationAction::AutoReplan,
+                        ctx.signature,
+                        ctx.round,
+                        None,
+                    );
+                    let comment = format!(
+                        "{}⏫ 升级阶梯②级（判据修订已烧尽 · 架构级受限重规划）\n\n\
+                         判据/路线矛盾沿职能阶梯上溯：已触发受限自动重规划（仅调整未开工子单\
+                         与新增项，终态与在途子单不动）；本单继续流转不停车等待。",
+                        ctx.human_mention
+                    );
+                    ctx.deps
+                        .store
+                        .add_comment(nemesis_board::NewComment {
+                            issue_id: ctx.issue.id,
+                            author: ctx.reviewer.clone(),
+                            content: comment,
+                            parent_id: None,
+                            ctype: nemesis_board::CommentType::Comment,
+                        })
+                        .map_err(|e| format!("升级阶梯②级评论写入失败：{e}"))?;
+                    super::record_auto_decide(
+                        ctx.deps,
+                        ctx.issue.id,
+                        "remediate",
+                        ctx.output.verdict.as_str(),
+                        serde_json::json!({
+                            "round": ctx.round,
+                            "gap_class": GapClass::Authority.as_str(),
+                            "action": RemediationAction::AutoReplan.as_str(),
+                            "ladder": "escalation",
+                            "reasons": super::render_reasons(&ctx.output.reasons),
+                        }),
+                    );
+                    emit_remediation_alert(
+                        ctx.deps,
+                        ctx.issue,
+                        GapClass::Authority,
+                        RemediationAction::AutoReplan,
+                        "升级阶梯②级：已触发受限自动重规划，主链继续流转",
+                    );
+                    return Ok(RemediationOutcome::ContinueRedispatch);
+                }
+                esc.replan_rounds_used = esc.max_replan_rounds;
+            }
+            Disposition::Replan {
+                scope: ReplanScope::ProjectLevel,
+            } => {
+                if crate::board_replan::spawn_project_level_replan(
+                    ctx.deps.clone(),
+                    ctx.issue.id,
+                    "escalation_ladder_project",
+                ) {
+                    ledger.record(
+                        ctx.issue.id,
+                        RemediationAction::ProjectReplan,
+                        ctx.signature,
+                        ctx.round,
+                        None,
+                    );
+                    let comment = format!(
+                        "{}⏫ 升级阶梯③级（受限重规划已烧尽 · 项目级推倒重来）\n\n\
+                         实现路线仍不通：已触发项目级重新拆解（全量重规划，含在途子单重排）；\
+                         本单随新拆解流转，不停车等待。",
+                        ctx.human_mention
+                    );
+                    ctx.deps
+                        .store
+                        .add_comment(nemesis_board::NewComment {
+                            issue_id: ctx.issue.id,
+                            author: ctx.reviewer.clone(),
+                            content: comment,
+                            parent_id: None,
+                            ctype: nemesis_board::CommentType::Comment,
+                        })
+                        .map_err(|e| format!("升级阶梯③级评论写入失败：{e}"))?;
+                    super::record_auto_decide(
+                        ctx.deps,
+                        ctx.issue.id,
+                        "remediate",
+                        ctx.output.verdict.as_str(),
+                        serde_json::json!({
+                            "round": ctx.round,
+                            "gap_class": GapClass::Authority.as_str(),
+                            "action": RemediationAction::ProjectReplan.as_str(),
+                            "ladder": "escalation",
+                            "reasons": super::render_reasons(&ctx.output.reasons),
+                        }),
+                    );
+                    emit_remediation_alert(
+                        ctx.deps,
+                        ctx.issue,
+                        GapClass::Authority,
+                        RemediationAction::ProjectReplan,
+                        "升级阶梯③级：已触发项目级推倒重来（重新拆解）",
+                    );
+                    return Ok(RemediationOutcome::ContinueRedispatch);
+                }
+                esc.project_replan_rounds_used = esc.max_project_replan_rounds;
+            }
+            // ④ 决策表对 CriterionUndecidable 只产出 SpawnOrder{Amend} /
+            // Replan{两档} / Freeze 三态；Freeze 到达 = 全部预算烧尽。
+            // catch-all 防御性兜住理论上不可达的其余 Disposition（不 panic
+            // 不等人——万一决策表演进出现新变体，冻结收口而非悬空）。
+            _ => {
+                return freeze_escalation_exhausted(ctx, &ledger, &esc);
+            }
+        }
+    }
+}
+
+/// 阶梯末端终局收口（终局收口 goal 批 1，2026-12-06）：决议二升级阶梯
+/// 烧尽 → 源单终局（`terminal_close_issue` 五件套：cancelled 终态 + 缺口
+/// 评论 + 三通道通知 + `escalation_exhausted` 审计——重放守卫
+/// `review_already_concluded` 只数 auto_decide 活动不解析 decision 字符串，
+/// 新词自动 sticky）。不再停车等人（牌机制保留作防御性保险，流程层不再
+/// 点亮）。
+fn freeze_escalation_exhausted(
+    ctx: &RemediationContext<'_>,
+    ledger: &RemediationLedger,
+    esc: &nemesis_board::disposition::EscalationState,
+) -> Result<RemediationOutcome, String> {
+    let tried_desc = format!(
+        "判据修订 {}/{} 轮 · 受限重规划 {}/{} 次 · 项目级重拆解 {}/{} 次",
+        ledger.count_actions_for(ctx.issue.id, RemediationAction::AmendAcceptance.as_str()),
+        esc.max_amendment_rounds,
+        ledger.count_actions_for(ctx.issue.id, RemediationAction::AutoReplan.as_str()),
+        esc.max_replan_rounds,
+        ledger.count_actions_for(ctx.issue.id, RemediationAction::ProjectReplan.as_str()),
+        esc.max_project_replan_rounds,
+    );
+    // 技术总监机制计划批 5（终局后移）：阶梯烧尽**不再在此终局**——
+    // EscalationFrozen 只是「阶梯烧尽」的事实标记，终局决定权上移给
+    // 调用方（director_takeover_or_close：先总监审视，穷尽才终局）。
+    // 原实现的 terminal_close_issue 调用已摘除（终局收口内核与三通道
+    // 通知由 director_terminal_close 承担）。
+    warn!(
+        "[BoardReview] issue {} 升级阶梯烧尽（{tried_desc}）→ 转技术总监审视（终局后移）",
+        ctx.issue.number
+    );
+    Ok(RemediationOutcome::EscalationFrozen { detail: tried_desc })
 }
 
 /// 补救子单分型（批3 实现修订单 vs 批4 环境补齐单共用一套健壮建单骨架）。
@@ -1102,6 +1397,11 @@ fn try_spawn_remediation_order(
 /// 批3/批4 落定闭环：补救子单（`remediation_impl` / `remediation_env`）通过
 /// `AutoAccept` 落 `Done` 后自动唤醒被挂起的源单（`Blocked → Todo → dispatch`），
 /// 复用 `amendment::restore_source_and_redispatch` 同源恢复语义。
+///
+/// （恢复统一入口批 3）本路径**刻意不走** [`request_resume`]：源单
+/// Blocked 闸串行是正确时序（estop 中源单留 Blocked，dispatch 五闸 estop
+/// 臂 + 停车场 sweep EST-02 + Todo 留池接力保证 release 后恢复不丢）。
+/// 接线表见 resume.rs 模块头。
 pub(crate) fn resume_source_after_remediation(
     deps: &BoardReviewDeps,
     order: &nemesis_board::Issue,
@@ -1296,6 +1596,7 @@ pub(crate) fn report_upgrade(
 pub(crate) fn execute_remediation(
     ctx: &RemediationContext<'_>,
 ) -> Result<RemediationOutcome, String> {
+    let mut ledger = RemediationLedger::load(&ctx.deps.workspace);
     let signals = collect_gap_signals(
         ctx.deps,
         ctx.issue,
@@ -1304,8 +1605,23 @@ pub(crate) fn execute_remediation(
         ctx.loop_note.map(str::to_string),
     );
     let gap = classify_gap(&signals);
-    if gap == GapClass::Authority {
-        return Ok(RemediationOutcome::FallthroughPark);
+    // 阶梯粘性（BUG 2026-12-05 自毒循环根修）：本单曾有升级阶梯记录
+    // （②级受限重规划 / ③级项目级重拆解由阶梯发起落账）→ 后续同单
+    // FAIL 无论被重新分类成什么（阶梯②自家落盘的重规划建议评论会让
+    // classify_gap 归 Plan；挑战史会归 Environment），都必须回到阶梯
+    // 继续烧预算——阶梯一开火就沿 ②③④ 烧到冻结为止，不得被 classify
+    // 踢出落 NotifyOnly 等人（「冻结是墙不是等人」，决议二）。候选循环
+    // 的 auto_replan 记录同样计入粘性：通用候选已试过重规划仍 FAIL，
+    // 说明问题比候选级别更深，理应上溯。
+    let has_ladder_history = ledger
+        .count_actions_for(ctx.issue.id, RemediationAction::AutoReplan.as_str())
+        > 0
+        || ledger.count_actions_for(ctx.issue.id, RemediationAction::ProjectReplan.as_str()) > 0;
+    if gap == GapClass::Authority || has_ladder_history {
+        // 决议二（2026-12-05「不允许有人裁」）：兜底分类不再「等人」——沿
+        // 升级阶梯上溯（修判据 → 受限重规划 → 项目级推倒重来 → 烧尽冻结），
+        // 取代旧 FallthroughPark→EscalateHuman 等人停车臂。
+        return execute_escalation_ladder(ctx, false);
     }
 
     let mut env_blob = ctx.worker_report.to_string();
@@ -1317,7 +1633,7 @@ pub(crate) fn execute_remediation(
     env_blob.push_str(&nemesis_board::render_gap_with_criteria(ctx.output));
     let env_remedy = classify_environment_remedy(&env_blob);
 
-    let mut ledger = RemediationLedger::load(&ctx.deps.workspace);
+    // ledger 已在函数入口装载（粘性判定与候选过滤共用同一份）。
     let tried_owned: Vec<String> = ledger
         .tried_actions_for(ctx.issue.id, ctx.signature)
         .into_iter()
@@ -1330,7 +1646,7 @@ pub(crate) fn execute_remediation(
     for action in &candidates {
         match action {
             RemediationAction::AmendAcceptance => {
-                if let Some(order_num) = try_amend_acceptance(ctx)? {
+                if let Some(order_num) = try_amend_acceptance(ctx, gap)? {
                     ledger.record(
                         ctx.issue.id,
                         RemediationAction::AmendAcceptance,
@@ -1343,6 +1659,17 @@ pub(crate) fn execute_remediation(
                         detail: order_num,
                     });
                 }
+                // 被拒入账（BUG 2026-12-05 次生缺陷一横扫：候选循环同病
+                // ——不记则同签名后续处置反复重烧幅度闸）。拒绝是结构性
+                // 的（差距幅度超修订上限），入账后候选过滤与升级阶梯
+                // 燃尽判定都认这条记录。
+                ledger.record(
+                    ctx.issue.id,
+                    RemediationAction::AmendRejected,
+                    ctx.signature,
+                    ctx.round,
+                    None,
+                );
             }
             RemediationAction::SpawnImplementation => {
                 if let Some(order_num) =
@@ -1432,6 +1759,12 @@ pub(crate) fn execute_remediation(
                     return Ok(RemediationOutcome::ContinueRedispatch);
                 }
             }
+            // ProjectReplan 不在本候选阶梯（只由升级阶梯发起，决策表
+            // Replan{ProjectLevel} rung 消费）；到达 = 分类器突变，防御性
+            // 空过落下方穷尽路径。AmendRejected 仅是记账词（拒绝已在
+            // AmendAcceptance 臂入账），同样防御性空过。
+            RemediationAction::ProjectReplan => {}
+            RemediationAction::AmendRejected => {}
             RemediationAction::NotifyOnly => {}
         }
     }
@@ -1511,28 +1844,47 @@ pub(crate) fn execute_remediation(
     Ok(RemediationOutcome::ContinueRedispatch)
 }
 
-/// 批5：项目收口 `unlimited_mode` 自动补救（项目收口评审 FAIL 且有具体差距 →
-/// 自动在项目下创建顶层收口补救单并派发；补救单落定后经 `on_issue_settled`
-/// 自动重检项目收口资格触发复评）。每项目硬上限 2 轮防无限建单。
+/// 项目收口承接单（终局收口 goal + 机制链指令重整）：项目收口评审
+/// FAIL/UNSURE 且有可行动面 → 自动在项目下创建顶层收口补救单并派发——
+/// 检查者发现问题必须把「项目情况 + 问题」一起反馈给开发者评估，开发者
+/// 评估无法完成时按挑战契约向上层（架构师/需求方）申报挑战。**反馈链
+/// 默认可用**（不再 unlimited_mode 门控——预算控制由每项目硬上限 2 轮 +
+/// 在途幂等闸承担，与父单返工承接同构对称）；补救单落定后经
+/// `on_issue_settled` 自动重检项目收口资格触发复评。承接链整体烧尽
+///（2 轮用尽/在途/无可行动面）→ 调用方走终局收口。
 pub(crate) fn try_project_remediation(
     deps: &BoardReviewDeps,
-    cfg: &nemesis_config::BoardFlagConfig,
+    _cfg: &nemesis_config::BoardFlagConfig,
     project: &nemesis_board::Project,
     output: &nemesis_board::ReviewOutput,
 ) -> Result<Option<String>, String> {
     const PROJECT_REMEDIATION_PREFIX: &str = "项目收口补救：";
     const MAX_PROJECT_REMEDIATION_ROUNDS: usize = 2;
 
-    if !cfg.unlimited_mode
-        || deps.estop.is_engaged()
-        || output.verdict != nemesis_board::ReviewVerdict::Fail
-    {
+    if deps.estop.is_engaged() {
         return Ok(None);
     }
+    // 可行动面判定（与父单承接同构）：FAIL 按渲染后差距判；UNSURE 按
+    // 差距或理由判——证据不足也是检查者发现的问题，补证据 = 补差距
+    //（用户裁决：除崩溃性问题外不让用户反复验收）。
     let gap = nemesis_board::render_gap_with_criteria(output);
-    if gap.trim().is_empty() {
+    let remediable = match output.verdict {
+        nemesis_board::ReviewVerdict::Fail => !gap.trim().is_empty(),
+        nemesis_board::ReviewVerdict::Unsure => {
+            !gap.trim().is_empty() || !output.reasons.is_empty()
+        }
+        _ => false,
+    };
+    if !remediable {
         return Ok(None);
     }
+    // 任务文本：差距条目清单优先；UNSURE 旧形态差距空时回落理由渲染
+    //（理由里就是「哪些证据缺失/哪些产物未归档」的可行动清单）。
+    let task_text = if gap.trim().is_empty() {
+        super::render_reasons(&output.reasons)
+    } else {
+        gap
+    };
     let store = deps.store.as_ref();
     let existing = store.list_issues(&nemesis_board::IssueFilter {
         project_id: Some(project.id),
@@ -1553,6 +1905,28 @@ pub(crate) fn try_project_remediation(
         return Ok(None);
     }
 
+    // 项目情况块（随差距一起反馈，开发者据此评估可完成性）：顶层单
+    // 状态概览（不含补救单自身）。
+    let mut done_n = 0usize;
+    let mut cancelled_n = 0usize;
+    let mut open_n = 0usize;
+    for i in existing
+        .iter()
+        .filter(|i| i.parent_issue_id.is_none() && !i.title.starts_with(PROJECT_REMEDIATION_PREFIX))
+    {
+        if i.status == nemesis_board::models::IssueStatus::Done {
+            done_n += 1;
+        } else if i.status == nemesis_board::models::IssueStatus::Cancelled {
+            cancelled_n += 1;
+        } else {
+            open_n += 1;
+        }
+    }
+    let verdict_word = if output.verdict == nemesis_board::ReviewVerdict::Fail {
+        "未通过（FAIL）"
+    } else {
+        "证据不足（UNSURE）"
+    };
     let round = rem_count + 1;
     let system = nemesis_board::Actor::system("board-review");
     let order = store.create_issue(nemesis_board::NewIssue {
@@ -1561,9 +1935,14 @@ pub(crate) fn try_project_remediation(
             nemesis_utils::truncate(project.name.trim(), 36)
         ),
         description: format!(
-            "项目「{}」收口评审未通过（FAIL），本单为第 {round}/{MAX_PROJECT_REMEDIATION_ROUNDS} 轮项目级自动补救单——\
-             逐条闭合下列项目收口差距并附验证证据；本单落定后系统将自动重跑项目收口验收：\n\n{gap}",
-            project.name
+            "项目「{}」收口评审{verdict_word}，本单为第 {round}/{MAX_PROJECT_REMEDIATION_ROUNDS} 轮项目级自动承接单。\n\n\
+             **项目情况**：顶层单 done {done_n} / cancelled {cancelled_n} / 在途 {open_n}；\
+             本单落定后系统将自动重跑项目收口验收。\n\n\
+             **问题**：逐条闭合下列项目收口差距/证据缺口并附验证证据：\n\n{task_text}\n\n\
+             **评估与挑战**：先评估可完成性——能完成则逐条闭合；评估后确认无法完成\
+            （需求矛盾/架构不可行/物理不可能）不要硬造交付，在交付评论申报 \
+             <CHALLENGE> 挑战（带可复现证据），由上层（架构师/需求方）修订后再战。",
+            project.name,
         ),
         acceptance_criteria: Some(
             "- 逐条闭合任务描述中的项目收口差距清单\n- 交付评论附实测命令、退出码与变更文件清单"
@@ -1592,7 +1971,7 @@ pub(crate) fn try_project_remediation(
         true,
     );
     info!(
-        "[BoardReview] 项目 {} 收口 FAIL（unlimited_mode）→ 自动建补救单 {}（第 {round}/{MAX_PROJECT_REMEDIATION_ROUNDS} 轮）",
+        "[BoardReview] 项目 {} 收口评审 {verdict_word} → 自动建承接单 {}（第 {round}/{MAX_PROJECT_REMEDIATION_ROUNDS} 轮，反馈开发者评估+挑战契约随身）",
         project.id, order.number
     );
     Ok(Some(order.number))

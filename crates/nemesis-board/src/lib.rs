@@ -21,6 +21,8 @@ pub mod challenge;
 pub mod challenge_chain;
 pub mod check_plan;
 pub mod db;
+pub mod decision;
+pub mod disposition;
 pub mod dossier;
 pub mod fail_streak;
 pub mod feedback;
@@ -36,15 +38,18 @@ pub mod node_perf;
 pub mod planner;
 pub mod project_state;
 pub mod quota;
+pub mod relay_round;
 pub mod replan;
 pub mod report;
 pub mod review;
+pub mod rework;
 pub mod service;
 pub mod state_machine;
 pub mod store;
 pub mod team_memory;
 pub mod timeline;
 pub mod touchpoint;
+pub mod transient_retry;
 pub mod wait;
 pub mod watcher;
 pub mod wrapup;
@@ -87,11 +92,17 @@ pub use challenge::{
     render_nudge_comment, text_hash_of,
 };
 pub use challenge_chain::{
-    CHALLENGE_GATE_MARKER, ChainRecord, ChallengeChainLedger, GateRecord, parse_gate_marker,
+    CHALLENGE_GATE_MARKER, ChainRecord, ChallengeChainLedger, migrate_legacy_gates,
     render_gate_marker,
 };
 pub use check_plan::{
     CheckPlanStatus, derive_check_plan, reconcile_check_plan, render_check_plan_reconciliation,
+};
+pub use decision::{
+    CHALLENGE_ACCEPTED, CHALLENGE_AMENDMENT_CREATED, CHALLENGE_CONFIRM_LOGGED,
+    CHALLENGE_EXIT_EXERCISED, CHALLENGE_LASTCALL, CHALLENGE_PROJECT_CHAIN_GATE,
+    CHALLENGE_REJECT_REASON_MALFORMED, CHALLENGE_REJECTED, CHALLENGE_SPECIES_TWO_GATE,
+    challenge_exit_never_usable,
 };
 pub use fail_streak::{
     FAIL_STREAK_THRESHOLD, FailStreakLedger, StreakOutcome, UNSURE_SIGNATURE, failure_signature,
@@ -120,14 +131,15 @@ pub use intent::{
 };
 pub use matcher::{MatchInput, PeerCandidate, RelaxDepth, pick_relaxed, rank_peers};
 pub use models::{
-    ActivityLog, Attachment, Autopilot, AutopilotPatch, BoardAsset, Channel, ChannelMember,
-    ChannelMessage, Comment, CommentType, ExecutionTier, Issue, IssueFilter, IssuePatch,
-    IssueStatus, NewAsset, NewAutopilot, NewChannel, NewChannelMessage, NewComment, NewIssue,
-    NewNotification, NewTouchpoint, Notification, PROJECT_TYPE_PROJECT_DEV, PROJECT_TYPES,
-    PlaytestPendingRow, Project, ProjectPatch, RECOVERY_ACTION_MARKERS, RECOVERY_RESUME_DONE,
-    RECOVERY_RETRIGGER_ESCALATED, RECOVERY_RETRIGGER_REVIEW, SelfcheckPendingRow, TaskOrigin,
-    Touchpoint, TouchpointKind, TouchpointStatus, channel_message_type, latest_recovery_action_at,
-    notification_kind, valid_project_type,
+    ActivityLog, Attachment, Autopilot, AutopilotPatch, BoardAsset, ChallengeGate, ChallengeNudge,
+    Channel, ChannelMember, ChannelMessage, Comment, CommentType, ExecutionTier, Issue,
+    IssueFilter, IssuePatch, IssueStatus, NewAsset, NewAutopilot, NewChannel, NewChannelMessage,
+    NewComment, NewIssue, NewNotification, NewRelayRound, NewTouchpoint, Notification,
+    PROJECT_TYPE_PROJECT_DEV, PROJECT_TYPES, PlaytestPendingRow, Project, ProjectPatch,
+    RECOVERY_ACTION_MARKERS, RECOVERY_RESUME_DONE, RECOVERY_RETRIGGER_ESCALATED,
+    RECOVERY_RETRIGGER_REVIEW, RelayForm, RelayRound, RelayRoundState, SelfcheckPendingRow,
+    TaskOrigin, Touchpoint, TouchpointKind, TouchpointStatus, channel_message_type,
+    latest_recovery_action_at, notification_kind, valid_project_type,
 };
 pub use node_perf::{
     MIN_WORKER_SAMPLES, WORKER_SAMPLE_CAP, WorkerDurationSample, normalize_category,
@@ -139,6 +151,10 @@ pub use planner::{
     feasibility_hint_comment, parse_plan, parse_plan_lenient, parse_touch_paths,
     planner_system_prompt,
 };
+pub use relay_round::{
+    CHALLENGE_NUDGE_LEGACY_MIGRATED, RELAY_ROUND_LEGACY_MIGRATED, migrate_legacy_nudges,
+    migrate_legacy_relay_anchors,
+};
 pub use report::{DeliveryReport, REPORT_FORMAT_SECTION, TASK_CARD_HEADER, parse_delivery_report};
 pub use review::{
     CriterionVerdict, ExperienceNote, GAP_LEDGER_MARKER, GapDisposition, GapStatus, LedgerItem,
@@ -146,6 +162,12 @@ pub use review::{
     build_review_user_prompt_with_limits, check_gap_closure, intent_anchor_question_text,
     parse_gap_ledger, parse_review, render_gap_ledger_prompt, render_gap_with_criteria,
     render_gap_with_ledger, selfcheck_request_text, strip_directive_lines,
+};
+pub use rework::{
+    ParsedTestVerdict, ReworkAssessment, ReworkIntake, TestVerdict, TestVerdictIntake,
+    parse_rework_assessment, parse_test_verdict, render_rework_assessment_contract,
+    render_rework_evidence_section, render_test_verdict_contract, scan_issue_test_verdict,
+    scan_project_test_verdicts,
 };
 pub use service::BoardService;
 pub use state_machine::{can_transition, validate_transition};
@@ -159,6 +181,11 @@ pub use team_memory::{
 pub use touchpoint::{
     TouchpointAuditEvent, append_audit_event, can_transition as can_transition_touchpoint,
     default_action_for,
+};
+pub use transient_retry::{
+    DirectorRounds, design_flaw_reject_bump, design_flaw_reject_count, design_flaw_reject_key_for,
+    design_flaw_reject_reset, director_key_for, director_rounds_get, director_rounds_set,
+    fnv1a64_of,
 };
 pub use wait::{ReplyWaitRegistry, WaitRegistration, WaitReply, accept_comment};
 pub use wrapup::render_project_report;

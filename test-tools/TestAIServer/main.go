@@ -83,6 +83,8 @@ func main() {
 	registry.Register(models.NewTestAIPlanner())
 	registry.Register(models.NewTestAIReview())
 	registry.Register(models.NewTestAIBoard())
+	registry.Register(models.NewTestAINegotiation())
+	registry.Register(models.NewTestAIDirector())
 	registry.Register(models.NewTestAIBoardEdit())
 	registry.Register(models.NewTestAIBoardEditSlow())
 	registry.Register(models.NewTestAIConflictSolver())

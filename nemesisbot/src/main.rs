@@ -199,6 +199,9 @@ mod flow_proto;
 /// Forge A 线行为回归执行器（SkillTestRunner 实现 + C 线重放执行面，feature=forge）。
 #[cfg(feature = "forge")]
 mod forge_test_runner;
+/// 同工作区 gateway 单实例闸（BUG-20261126-123）：`.gateway.lock` 抢建 +
+/// 持有者 pid + 句柄存活到进程退出；防端口走查副作用下的静默双 gateway。
+mod gateway_lock;
 /// 目标系统 agent 工具面（feature=`goals`）：`goal` 单工具三 action
 /// （add/delete/disable）——防自锁（无 enable/done，完成只归评估闸），
 /// 人建目标 delete 恒拒、disable 受 `goals.allow_agent_disable` 开关。
@@ -343,9 +346,6 @@ mod tiangong_gateway;
 /// 类型面随 nemesis-security——双门同闭。
 #[cfg(all(feature = "cluster", feature = "security"))]
 mod unattended_approval;
-/// 同工作区 gateway 单实例闸（BUG-20261126-123）：`.gateway.lock` 抢建 +
-/// 持有者 pid + 句柄存活到进程退出；防端口走查副作用下的静默双 gateway。
-mod gateway_lock;
 /// vault（计划）：进程级 `vault:<alias>` 解析器注入。
 /// 门控随 nemesis-security（security feature off 时 `vault:` 引用诚实报
 /// "解析器未安装"，明文/env/yaml 链路不受影响）。

@@ -161,6 +161,14 @@ pub struct ReviewOutput {
     /// 与锚 B 是否等价」的结构化问题内容）。
     #[serde(default)]
     pub anchor_question: Option<String>,
+    /// 分裂票标记（全票通过制，2026-12-05）：结论未全票且竞争性定案票
+    /// （PASS 与 FAIL）同时在场（如 2P+1F、1P+1F+1U、2 人 1:1 平票）=
+    /// 检查员分歧 → 判据不可判定（决议二升级阶梯入口）。含 Unsure 的
+    /// 非竞争分裂（如 2P+1U）与全 Unsure = false——那是证据缺口不是
+    /// 分歧，处置路径不同；单检查员无从谈分裂，恒 false。仅聚合器
+    /// （aggregate_verdicts）会置 true；单路输出与锚点短路合成恒 false。
+    #[serde(default)]
+    pub split_vote: bool,
 }
 
 /// 从评审输出提取意图锚过粗问询文本（挑战回路批 6 AC-5 挂起点）。

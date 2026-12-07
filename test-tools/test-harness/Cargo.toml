@@ -13,6 +13,8 @@ futures = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 tempfile = "3"
+# FS 删除哨兵（spawn_fs_sentinels；版本对齐 nemesis-events 的直声明）
+notify = "8"
 
 [lints]
 workspace = true

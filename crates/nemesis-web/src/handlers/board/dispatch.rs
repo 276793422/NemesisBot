@@ -51,13 +51,27 @@ struct ManualResumeInputs {
     terminal_chain_count: usize,
 }
 
-/// C 线判定输入读取（workspace 缺席 = None，判定恒 Clear——单测/极简
-/// 装配诚实降级为旧无警告行为）。
+/// C 线判定输入读取。入口关闭锚读 board.db `challenge_gate` 表（批4-4
+/// 评论去 IPC 化——与 workspace 在场与否无关；读失败按无锚降级 +
+/// warn，判定落到各自的保守臂）。停车档案/终结链数随 workspace 走，
+/// workspace 缺席 = None/0（单测/极简装配诚实降级为旧无警告行为）。
 #[cfg(feature = "cluster")]
 fn manual_resume_inputs(
+    store: &BoardStore,
     workspace: Option<&str>,
     issue: &nemesis_board::Issue,
 ) -> ManualResumeInputs {
+    let gate_intent_hash = match store.challenge_gate_of(issue.id) {
+        Ok(Some(gate)) => Some(gate.intent_hash),
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!(
+                "[Board] issue {} 入口关闭记录读取失败，按无锚降级：{e}",
+                issue.number
+            );
+            None
+        }
+    };
     match workspace {
         Some(ws) => {
             let ledger = nemesis_board::ChallengeChainLedger::load(std::path::Path::new(ws));
@@ -69,13 +83,13 @@ fn manual_resume_inputs(
                     });
             ManualResumeInputs {
                 parked_intent_hash: parked,
-                gate_intent_hash: ledger.gate_of(issue.id).map(|g| g.intent_hash),
+                gate_intent_hash,
                 terminal_chain_count: ledger.terminal_chain_count(issue.id),
             }
         }
         None => ManualResumeInputs {
             parked_intent_hash: None,
-            gate_intent_hash: None,
+            gate_intent_hash,
             terminal_chain_count: 0,
         },
     }
@@ -208,7 +222,7 @@ pub(super) async fn manual_dispatch_with_intent_gate(
     // 纯读判定先行：警告未确认时返回确认载荷（零副作用——解挂/派发都不
     // 发生，用户取消确认框 = 单据原样）。warning 恒不硬阻断：带
     // `confirm_intent: true` 重发即过（审计评论留痕）。
-    let inputs = manual_resume_inputs(ctx.state.workspace.as_deref(), &issue);
+    let inputs = manual_resume_inputs(store, ctx.state.workspace.as_deref(), &issue);
     let current = nemesis_board::intent_fingerprint_in_store(store, &issue, Some(&target));
     let check = nemesis_board::check_manual_resume_intent(
         inputs.parked_intent_hash.as_deref(),
@@ -253,11 +267,19 @@ pub(super) async fn manual_dispatch_with_intent_gate(
         .map_err(|e| format!("派发任务执行失败: {e}"))??
     };
     // D：手动重派 = 人类明确意图 → 失败账清零（「人工处理后计数作废」
-    // 在手动路径成真；熔断停车后 reopen 重派不再因存量 count 秒熔断）。与评
-    // 审链同源同一 JSON（以 nemesis-board fail_streak 为准）；清账失败不
+    // 在手动路径成真；熔断停车后 reopen 重派不再因存量 count 秒熔断）。
+    // 批4-2 清账漏斗（nemesis-board `transient_retry` 三件套齐清）：除盘上
+    // 熔断账外，进程内瞬态计数 + unlimited 告警去重集与评审链同进程——
+    // 此前只清熔断账，残留计数顶格下一轮自动瞬态重试预算。清账失败不
     // 阻断派发结果（护栏非主路径）。workspace 未注入 = 跳过（测试形态）。
     if let Some(ws) = ctx.state.workspace.as_deref() {
-        nemesis_board::fail_streak::FailStreakLedger::load(std::path::Path::new(ws)).clear(id);
+        let mut ledger =
+            nemesis_board::fail_streak::FailStreakLedger::load(std::path::Path::new(ws));
+        nemesis_board::transient_retry::clear_issue_ledgers(
+            &mut ledger,
+            std::path::Path::new(ws),
+            id,
+        );
     }
     Ok(Some(out))
 }
@@ -496,6 +518,20 @@ pub(super) async fn challenge_reject(
 
     // ① 修订单取消（评审回路随链收口诚实短路——见函数头竞态注记）。
     store.transition_issue(order.id, IssueStatus::Cancelled, &actor)?;
+    // ①' 级联取消修订单下游依赖单（mixed 悬挂死锁横向扫同类根修）：
+    // 直写 Cancelled 不接级联 = 修订单若有拆解子单/依赖单则同款死链
+    // （依赖闸只认 done、状态机无自动 reopen）。与 issue.cancel / 终局
+    // 收口漏斗同一级联机制（传导断路/父单同步/留痕全对齐），不另搓。
+    let cascaded =
+        super::cascade_cancel_dependents(store, ctx.state.cluster.as_ref(), order.id, &actor);
+    if !cascaded.is_empty() {
+        tracing::info!(
+            "[Board] 挑战驳回（修订单 {}）级联取消下游 {} 单：{}",
+            order.number,
+            cascaded.len(),
+            cascaded.join("、")
+        );
+    }
     // ② 挑战链收口：人工裁定挑战不成立（原需求正确）→ settled。
     if let Some(ws) = ctx.state.workspace.as_deref() {
         let mut ledger = nemesis_board::ChallengeChainLedger::load(std::path::Path::new(ws));

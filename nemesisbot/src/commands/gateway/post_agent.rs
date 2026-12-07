@@ -591,7 +591,12 @@ pub(crate) async fn init_post_agent(
                     ) {
                         return;
                     }
-                    crate::board_review::spawn_board_review((*retrig_deps).clone(), issue_id);
+                    // 恢复统一入口（批 3）：estop 停车（检查点①语义含
+                    // 清账）/状态让位在入口收敛，漏斗内守卫保留作纵深防御。
+                    crate::board_review::request_resume(
+                        &retrig_deps,
+                        crate::board_review::ResumeRequest::Issue { issue_id },
+                    );
                 }),
             ) {
                 warn!("[Gateway] Board review retrigger hook register failed: {e}");
@@ -614,9 +619,10 @@ pub(crate) async fn init_post_agent(
                     ) {
                         return;
                     }
-                    crate::board_review::spawn_project_review(
-                        (*proj_retrig_deps).clone(),
-                        project_id,
+                    // 恢复统一入口（批 3）：同上，单一守卫链。
+                    crate::board_review::request_resume(
+                        &proj_retrig_deps,
+                        crate::board_review::ResumeRequest::Project { project_id },
                     );
                 }),
             ) {
@@ -1888,6 +1894,49 @@ pub(crate) async fn init_post_agent(
     // board.* WSAPI commands report "board service not available").
     #[cfg(feature = "board")]
     if let Some(ref store) = board_store {
+        // 批4-4 评论去 IPC 化：挑战入口关闭记录（gate）的机器事实迁
+        // board.db `challenge_gate` 表。旧 JSON 账本
+        // `<workspace>/board/challenge_chains.json` 的 `gates` 段在网关启动
+        // 装配期一次性迁入——必须先于一切 gate 消费点（廉价确认段 / 受理
+        // 闸 / 人工重派意图检查），本块是 board 服务的唯一装配点，早于
+        // sweep / 评审 / 派发全部运行期任务。无遗留 = 零日志；单据已不
+        // 存在的旧记录跳过（计数留痕）；表写入失败 = 文件段原样保留 +
+        // warn（下次启动重试，gate 记录不丢；期间入口按开放处理——挑战
+        // 书照常受理，只是失去重复挑战的预算护栏，不阻断评审主线）。
+        match nemesis_board::migrate_legacy_gates(store.as_ref(), &shared_resources.workspace_dir())
+        {
+            Ok((0, _)) => {}
+            Ok((migrated, skipped)) => info!(
+                "[Gateway] Board challenge gates migrated into board.db (migrated={migrated}, skipped={skipped})"
+            ),
+            Err(e) => warn!(
+                "[Gateway] Board challenge gates migration failed (legacy gates kept in challenge_chains.json, retried next start): {e}"
+            ),
+        }
+        // 批4-5 同族：relay 轮次/挑战诱导载荷迁 board.db 表（`relay_round` /
+        // `challenge_nudge`）。旧 marker 评论的机器事实（轮次锚点/载荷）在
+        // 装配期一次性迁入，评论原样保留成纯历史文本。失败 = 旗标不落、
+        // 下次启动重试（期间 relay 生命周期/诱导段按无账本处理——评审主线
+        // 不阻断，relay 弹回走纯函数评论扫描的降级语义在迁移完成前为空表
+        // 行为，即首次 UNSURE 派发照常开新轮）。
+        match nemesis_board::migrate_legacy_relay_anchors(store.as_ref()) {
+            Ok((0, _)) => {}
+            Ok((migrated, skipped)) => info!(
+                "[Gateway] Board legacy relay rounds migrated into board.db (migrated={migrated}, skipped={skipped})"
+            ),
+            Err(e) => warn!(
+                "[Gateway] Board legacy relay rounds migration failed (retried next start): {e}"
+            ),
+        }
+        match nemesis_board::migrate_legacy_nudges(store.as_ref()) {
+            Ok((0, _)) => {}
+            Ok((migrated, skipped)) => info!(
+                "[Gateway] Board legacy challenge nudges migrated into board.db (migrated={migrated}, skipped={skipped})"
+            ),
+            Err(e) => warn!(
+                "[Gateway] Board legacy challenge nudges migration failed (retried next start): {e}"
+            ),
+        }
         // 角色解析（goal 硬约束①：复用 NodeRole，无平行 role 字段）：
         // - cluster 启用 → 取 cluster.role()（peers.toml [node].role；
         //   from_role_str 兼容旧值 master/manager）；

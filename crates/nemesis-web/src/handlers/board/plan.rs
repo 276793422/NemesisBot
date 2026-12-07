@@ -98,10 +98,24 @@ pub fn project_completion_eligible(store: &Arc<BoardStore>, project_id: i64) -> 
         return false;
     }
     let reals = project_real_issues(store, project_id);
-    !reals.is_empty()
-        && reals
+    if reals.is_empty()
+        || !reals
             .iter()
             .all(|p| matches!(p.status, IssueStatus::Done | IssueStatus::Cancelled))
+    {
+        return false;
+    }
+    // 技术总监机制计划批 5（收口判据归位）：任一实单最新测试结论 = FAIL
+    // → 不 eligible（计算器 3 形态封死——黑盒验收不通过的项目不可能
+    // completed；修复后复测 PASS = 最新结论覆盖 → 资格恢复）。
+    let verdicts = nemesis_board::scan_project_test_verdicts(store, project_id);
+    if verdicts
+        .iter()
+        .any(|(_, v, _)| *v == nemesis_board::TestVerdict::Fail)
+    {
+        return false;
+    }
+    true
 }
 
 /// 伞单判定（容器单；修复2 单一真相源）：origin_type=project 的顶层
@@ -115,19 +129,22 @@ pub fn is_umbrella_issue(issue: &nemesis_board::Issue) -> bool {
         .is_some_and(|o| o.origin_type == "project")
 }
 
-/// 项目收口触发面：顶层父单落 done 时调用（on_issue_settled 与
-/// review_parent_issue PASS→done 两条路径）。前置检查不过 = no-op；
+/// 项目收口触发面：**任何单落定**（done/cancelled）时调用（on_issue_settled
+/// 与 review_parent_issue PASS→done 两条路径）。前置检查不过 = no-op；
 /// 过了才 fire hook（旗标判定在 hook 内）。
 /// B1.5 零 cfg 纪律解除 cfg 门（store-only 体 + 钩子槽，回灌接缝消费）。
+/// BUG 2026-12-07 时序缺口根修：触发面从「只有顶层父单落 done」扩展为
+/// 「任何单落定都检查项目资格」——此前竞态窗口（顶层父单先收口、返工/
+/// 复审链生子单后收场）会永久错过唯一触发事件：子单收场只向上 sync 父单
+/// （父单已终态早退），项目收口面再无人走到，全终态项目挂 in_progress 且
+/// 零指引（指路评论代码在场却永不执行）。幂等由下游保证：旗标关臂 marker
+/// 评论同项目一次；旗标开臂评审内部「已收口跳过」+ estop/封存闸。
 pub fn notify_project_review_on_parent_done(store: &Arc<BoardStore>, issue_id: i64) {
     let Ok(issue) = store.get_issue(issue_id) else {
         return;
     };
-    // 只有顶层父单是项目收口的触发面（子单 done 走父单聚合）。
-    let Some(project_id) = (issue.parent_issue_id.is_none())
-        .then_some(issue.project_id)
-        .flatten()
-    else {
+    // 无项目归属（主工作区散单）不触发；顶层/子单/伞单落定都进资格检查。
+    let Some(project_id) = issue.project_id.filter(|v| *v > 0) else {
         return;
     };
     if !project_completion_eligible(store, project_id) {
@@ -795,6 +812,14 @@ pub(super) async fn board_resume(
         .read()
         .clone()
         .ok_or("agent 未运行，无法执行续做")?;
+    // 急停 Loud 闸（恢复统一入口批 3：人工直接入口显式报错形态——bot 内
+    // 部恢复路径 estop 中走停车场接力，这里 web 侧够不到 bot 停车场，
+    // 受理了也发不了车，诚实拒绝优于假受理）。
+    if let Some(estop) = ctx.state.estop.as_ref()
+        && estop.is_engaged()
+    {
+        return Err("急停（estop）生效中，续做暂不受理——释放急停后重试".into());
+    }
     let issue = if let Ok(number) = get_str(data, "number") {
         store.get_issue_by_number(&number)?
     } else if let Some(id) = data.get("id").and_then(|v| v.as_i64()) {

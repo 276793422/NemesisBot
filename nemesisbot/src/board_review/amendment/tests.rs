@@ -250,8 +250,11 @@ async fn review_malformed_block_counts_round_and_redispatches() {
     let _ = std::fs::remove_dir_all(&deps.home);
 }
 
+/// 预算耗尽主路径（技术总监机制批 3 终局后移语义）：链 failed +
+/// 修订单取消 + **上溯产品**——产品修订单接棒修 PRD（自动派发），源单
+/// 挂起（Blocked，不再终局收口），产品链新开待修订生效后自动重派。
 #[tokio::test]
-async fn review_budget_exhaustion_fails_chain_and_parks_source() {
+async fn review_budget_exhaustion_escalates_to_product_order() {
     let (deps, ws) = crate::board_review::tests::review_deps("am-budget");
     let store = deps.store.as_ref();
     let source = source_issue(store, "预算耗尽源单");
@@ -275,39 +278,55 @@ async fn review_budget_exhaustion_fails_chain_and_parks_source() {
         .expect("预算耗尽路径必须闭环");
     assert!(reviewed);
 
-    // 链 failed（rounds=2）+ 修订单 Cancelled + 源单保持 Blocked 停车。
+    // 链 failed（rounds=2）+ 修订单 Cancelled + 架构链烧尽**上溯产品**
+    // （技术总监机制批 3 终局后移：预算耗尽不再终局收口——产品修订单
+    // 接棒修 PRD，源单挂起待修订生效后自动重派）。
     let ledger = nemesis_board::ChallengeChainLedger::load(&ws);
-    assert!(ledger.active_chain_for(source.id).is_none(), "链必须收口");
     let chains = ledger.chains_for(source.id);
-    assert_eq!(chains.len(), 1);
+    assert_eq!(chains.len(), 2, "架构链 failed + 上溯产品新开产品链");
     assert_eq!(chains[0].state, "failed");
     assert_eq!(chains[0].rounds, 2);
+    assert_eq!(chains[1].state, "active", "产品链待 PRD 修订生效");
+    assert!(ledger.active_chain_for(source.id).is_some());
     assert_eq!(
         store.get_issue(order.id).unwrap().status,
         IssueStatus::Cancelled
     );
     assert_eq!(
         store.get_issue(source.id).unwrap().status,
-        IssueStatus::Blocked
+        IssueStatus::Blocked,
+        "源单挂起（不再终局收口）"
     );
-    // 源单停车评论带诊断包 + 指引。
+    // 产品修订单在场：level=product、父单=源单、自动派发（InProgress）。
+    let product_order = store
+        .list_issues(&nemesis_board::IssueFilter::default())
+        .unwrap()
+        .into_iter()
+        .find(|i| {
+            i.origin.as_ref().is_some_and(|o| {
+                o.origin_id == source.number
+                    && o.origin_meta
+                        .get("level")
+                        .is_some_and(|l| l == crate::board_review::amendment::PRODUCT_LEVEL_KEY)
+            })
+        })
+        .expect("架构链烧尽必须建产品修订单");
+    assert_eq!(
+        product_order.status,
+        IssueStatus::InProgress,
+        "产品修订单自动派发"
+    );
+    assert_eq!(product_order.parent_issue_id, Some(source.id));
+    // 上溯评论点名产品修订单号（源单可见的暂停缘由）。
     let comments = store.list_comments(source.id).unwrap();
-    let parked = comments
+    let esc = comments
         .iter()
-        .find(|c| c.content.contains("挑战修订预算耗尽"))
-        .expect("必须有预算耗尽停车评论");
-    assert!(parked.content.contains("诊断包"), "{}", parked.content);
-    assert!(parked.content.contains(&order.number), "{}", parked.content);
-    // 审计留痕。
-    let audit = store.list_activity(source.id).unwrap();
+        .find(|c| c.content.contains("上溯产品"))
+        .expect("必须有上溯产品评论");
     assert!(
-        audit.iter().any(|a| a.action == "auto_decide"
-            && a.details
-                .as_deref()
-                .unwrap_or("")
-                .contains("challenge_budget_exhausted")),
-        "{:?}",
-        audit.iter().map(|a| &a.action).collect::<Vec<_>>()
+        esc.content.contains(&product_order.number),
+        "上溯评论须点名产品修订单：{}",
+        esc.content
     );
     let _ = std::fs::remove_dir_all(&deps.home);
 }
@@ -523,16 +542,19 @@ async fn review_replan_arm_triggers_when_scope_meets_threshold() {
         "{:?}",
         audit.iter().map(|a| &a.action).collect::<Vec<_>>()
     );
+    // gate 机器事实在 board.db `challenge_gate` 表（批4-4）。
     assert!(
-        ledger.gate_of(source.id).is_none(),
+        store.challenge_gate_of(source.id).unwrap().is_none(),
         "终结链 1 条未达缺省上限，gate 不得提前关闭"
     );
     let _ = std::fs::remove_dir_all(&deps.home);
 }
 
 /// b 臂 + gate 关闭落账（max_chains_per_issue=1 → 预算耗尽即达链上限）：
-/// 链 failed + gate 关闭（marker 评论投影 + 账本记录）+ 诊断包带受质疑
-/// 约束源（受理时入账的 constraint_sources）。
+/// 链 failed + gate 关闭（board.db `challenge_gate` 行锚定 intent + 人读
+/// 通知评论）；技术总监机制批 3 终局后移——预算耗尽不再终局收口，上溯
+/// 产品建产品修订单，修订烧尽诊断包（含受理时入账的受质疑约束源）并入
+/// 产品修订单描述，源单挂起（Blocked）待 PRD 修订。
 #[tokio::test]
 async fn review_budget_exhaustion_closes_gate_and_emits_diagnosis() {
     let (deps, ws) = crate::board_review::tests::review_deps("am-budget-gate");
@@ -561,10 +583,13 @@ async fn review_budget_exhaustion_closes_gate_and_emits_diagnosis() {
         .expect("预算耗尽+gate 关闭路径必须闭环");
     assert!(reviewed);
 
-    // 链 failed + 修订单 Cancelled + gate 关闭（账本记录锚定 intent）。
+    // 链 failed + 修订单 Cancelled + gate 关闭（表行锚定 intent）。
     let ledger = nemesis_board::ChallengeChainLedger::load(&ws);
     assert_eq!(ledger.chains_for(source.id)[0].state, "failed");
-    let gate = ledger.gate_of(source.id).expect("达链上限必须关 gate");
+    let gate = store
+        .challenge_gate_of(source.id)
+        .unwrap()
+        .expect("达链上限必须关 gate（board.db challenge_gate 行）");
     assert_eq!(gate.chains, 1);
     let expected_intent = {
         let source_now = store.get_issue(source.id).unwrap();
@@ -579,24 +604,49 @@ async fn review_budget_exhaustion_closes_gate_and_emits_diagnosis() {
         gate.intent_hash, expected_intent,
         "gate 锚 = 关闭时点源单 intent 指纹"
     );
-    // marker 评论投影（dispatch 廉价确认段消费面）。
+    // 人读通知评论（纯展示——机器事实在表行，本断言不再解析评论）。
     let comments = store.list_comments(source.id).unwrap();
-    let marker = comments
+    let notice = comments
         .iter()
         .find(|c| c.content.starts_with(nemesis_board::CHALLENGE_GATE_MARKER))
-        .expect("必须有 gate marker 评论");
-    let parsed = nemesis_board::parse_gate_marker(&marker.content).expect("marker 可解析");
-    assert_eq!(parsed.0, 1);
-    assert_eq!(parsed.1, expected_intent);
-    // b 臂诊断包带受质疑约束源。
-    let parked = comments
-        .iter()
-        .find(|c| c.content.contains("真矛盾诊断包"))
-        .expect("必须有升级版诊断包评论");
+        .expect("必须有 gate 通知评论");
     assert!(
-        parked.content.contains("file:docs/prd.md"),
-        "{}",
-        parked.content
+        notice.content.contains("1 条"),
+        "通知正文带终结链数：{}",
+        notice.content
+    );
+    // 通知评论不携带机器契约：首行无旧版 `| chains=… | intent=…` 形态。
+    assert!(
+        !notice.content.contains("intent="),
+        "gate 评论不得再承载机器契约：{}",
+        notice.content
+    );
+    // b 臂（终局后移）：诊断包不再落源单评论，随上溯并入产品修订单描述
+    // （修订烧尽诊断包 + 受质疑约束源），源单挂起待 PRD 修订。
+    assert_eq!(
+        store.get_issue(source.id).unwrap().status,
+        IssueStatus::Blocked,
+        "架构链烧尽 → 上溯产品，源单挂起（不终局收口）"
+    );
+    let product_order = store
+        .list_issues(&nemesis_board::IssueFilter::default())
+        .unwrap()
+        .into_iter()
+        .find(|i| {
+            i.origin.as_ref().is_some_and(|o| {
+                o.origin_id == source.number
+                    && o.origin_meta
+                        .get("level")
+                        .is_some_and(|l| l == crate::board_review::amendment::PRODUCT_LEVEL_KEY)
+            })
+        })
+        .expect("预算耗尽必须上溯建产品修订单");
+    let desc = &product_order.description;
+    assert!(desc.contains("修订烧尽诊断包"), "{}", desc);
+    assert!(
+        desc.contains("file:docs/prd.md"),
+        "诊断包须带受理时入账的受质疑约束源：{}",
+        desc
     );
     let _ = std::fs::remove_dir_all(&deps.home);
 }

@@ -187,6 +187,26 @@ pub fn build_dispatch_prompt(
     if let Some(nudge) = challenge_nudge {
         p.push_str(&format!("\n## 系统提示（挑战诱导）\n{}\n", nudge.trim()));
     }
+    // 返工评估段契约（技术总监机制计划批 1）：重派轮（attempt ≥ 2）必答
+    // ——worker 先评估按当前任务定义能否完成（feasible / dev_blocked /
+    // design_flawed 三选一），设计问题第一拍路由协商不撞墙。首派不渲染
+    //（prompt 字节与历史一致）。
+    if let Some(n) = attempt
+        && n >= 2
+    {
+        p.push_str(&nemesis_board::rework::render_rework_assessment_contract(n));
+    }
+    // 测试结论契约（技术总监机制计划批 1）：test-whitebox / test-blackbox
+    // 职能单据交付必带 `<TEST_VERDICT>` 整体结论行——报告是证据载体，
+    // 被测对象是否达标由结论行表达；FAIL 另附未通过 AC 清单。非测试
+    // 职能不渲染（prompt 字节与历史一致）。
+    if issue
+        .required_profession
+        .as_deref()
+        .is_some_and(|p| p.starts_with("test-"))
+    {
+        p.push_str(&nemesis_board::rework::render_test_verdict_contract());
+    }
     p.push_str(
         "\n## 交付物要求\n\
          - 列出所有改动/新建文件的完整路径\n\
@@ -199,57 +219,53 @@ pub fn build_dispatch_prompt(
     p
 }
 
-/// 挑战诱导段组装（挑战回路计划批 2）：读最新 `CHALLENGE_NUDGE_MARKER`
-/// 系统评论。轮次绑定 = 只认最新派发（`dispatched_at`）之后落板的——
-/// 诱导段只对紧随其后那一次重派生效（prompt 组装发生在派发开账**之前**，
-/// list_dispatches 拿到的最后一行就是刚失败的那轮，时序自然成立）；首派
-/// 无派发史 = `None` 扫全量（历史无诱导段时自然 `None`）。查库失败诚实
-/// 降级 `None`（诱导是增值段，任何异常都不阻断派发主线）。
+/// 挑战诱导段组装（挑战回路计划批 2；批 4 评论去 IPC 化）：读
+/// `challenge_nudge` 载荷行（每单至多一行，写 = 覆盖为最新；落板的诱导
+/// 评论只是人读镜像，不再被机器消费）。轮次绑定 = 行
+/// `created_at` 不早于最新派发（`dispatched_at`）——诱导段只对紧随其后
+/// 那一次重派生效（prompt 组装发生在派发开账**之前**，list_dispatches
+/// 拿到的最后一行就是刚失败的那轮，评审时点写的诱导行 created_at 必不
+/// 早于它，时序自然成立）；首派无派发史 = `None` 不过滤（历史无载荷行
+/// 时自然 `None`）。空载荷行不渲染标题（`content.trim()` 为空诚实
+/// `None`）。查库失败诚实降级 `None`（诱导是增值段，任何异常都不阻断
+/// 派发主线）。
 fn challenge_nudge_section(
     store: &nemesis_board::store::BoardStore,
     issue_id: i64,
     dispatched_cut: Option<i64>,
 ) -> Option<String> {
-    let comments = store.list_comments(issue_id).ok()?;
-    comments
-        .iter()
-        .filter(|cm| dispatched_cut.is_none_or(|cut| cm.created_at >= cut))
-        .rfind(|cm| {
-            cm.content
-                .trim_start()
-                .starts_with(nemesis_board::CHALLENGE_NUDGE_MARKER)
-        })
-        .map(|cm| cm.content.trim().to_string())
+    let nudge = store.challenge_nudge_of(issue_id).ok()??;
+    let content = nudge.content.trim();
+    if content.is_empty() {
+        return None;
+    }
+    dispatched_cut
+        .is_none_or(|cut| nudge.created_at >= cut)
+        .then(|| content.to_string())
 }
 
 /// 挑战入口关闭期的廉价确认段组装（挑战回路计划批 5 同源单链上限）：
-/// 读最新 `CHALLENGE_GATE_MARKER` 系统评论 → 解析 gate 锚（终结链数 +
-/// intent 指纹）→ 源单现算 intent 指纹比对。匹配（单据未修订）= 入口
-/// 仍关闭，渲染确认前置段（告知既往链史、引导 worker 输出确认块而非
+/// 读 board.db 入口关闭记录（`store.challenge_gate_of`——批 4 评论去 IPC
+/// 化：此前解析 `CHALLENGE_GATE_MARKER` 系统评论首行投影，评论首行成了
+/// 机器契约）→ 源单现算 intent 指纹比对。匹配（单据未修订）= 入口仍
+/// 关闭，渲染确认前置段（告知既往链史、引导 worker 输出确认块而非
 /// 重复已知不可行路径；bot 侧受理闸对确认块只记账不重开链）；不匹配
 /// （单据被修订过）= 入口自动重开（bot 侧受理闸清账），此处不注入。
 /// 与挑战诱导段的语义差异：诱导段轮次绑定（一次诱导一次响应），gate
 /// 是入口状态面——持续生效直到 intent 变化，故**不做轮次绑定**（gate
-/// marker 落账于链收口时点，早于其后每次重派的 dispatched_at，按轮次
-/// 过滤会恒滤空）。查库/解析失败诚实降级 None（确认段是增值面，任何
-/// 异常都不阻断派发主线）。
+/// 落账于链收口时点，早于其后每次重派的 dispatched_at，按轮次过滤会恒
+/// 滤空）。查库失败诚实降级 None（确认段是增值面，任何异常都不阻断
+/// 派发主线）。
 fn cheap_confirm_section(
     store: &nemesis_board::store::BoardStore,
     issue: &nemesis_board::Issue,
 ) -> Option<String> {
-    let comments = store.list_comments(issue.id).ok()?;
-    let (chains, gate_intent) = comments
-        .iter()
-        .rfind(|cm| {
-            cm.content
-                .trim_start()
-                .starts_with(nemesis_board::CHALLENGE_GATE_MARKER)
-        })
-        .and_then(|cm| nemesis_board::parse_gate_marker(&cm.content))?;
+    let gate = store.challenge_gate_of(issue.id).ok()??;
     let current_intent = nemesis_board::intent_fingerprint_in_store(store, issue, None);
-    if current_intent != gate_intent {
+    if current_intent != gate.intent_hash {
         return None;
     }
+    let chains = gate.chains;
     Some(format!(
         "## 系统提示（挑战入口关闭·廉价确认）\n\
          此单曾有已终结挑战链 {chains} 条，矛盾未解且需求未变（挑战入口关闭中），\

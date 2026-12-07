@@ -64,6 +64,9 @@ pub trait ExpertsBridge: Send + Sync {
     /// enabled 专家 → `LocalExpertCandidate`（slug/tags/model）。默认体 =
     /// 空名册（阶梯直跳 self——桥未注入的诚实保守形态；bot 侧真实现
     /// 另做专家模式闸：`agents.experts.enabled=false` 投影为空）。
+    /// 签名引用 board-feature 的 `nemesis-workflow-core`（optional 依赖），
+    /// 非 board 形态裁掉本方法（消费点全在 board 门内 / bot 侧恒开 board）。
+    #[cfg(feature = "board")]
     fn auto_roster(&self) -> Vec<nemesis_workflow_core::expert_match::LocalExpertCandidate> {
         Vec::new()
     }
@@ -93,7 +96,9 @@ pub(crate) fn experts_bridge() -> Result<std::sync::Arc<dyn ExpertsBridge>, Stri
 /// sweep / evidence FAIL 重派 / local sweep）同源经此读取，严禁各点直查
 /// 名册自建第二投影面。桥缺席 / 专家模式关 / 名册空 = 空向量 = 阶梯直跳
 /// self（`board.expert_auto` 键闸在 dispatch 臂，不在此处——投影面只管
-/// 「名册可见性」，键管「是否使用」）。
+/// 「名册可见性」，键管「是否使用」）。随 `board` feature 进出（签名引用
+/// optional `nemesis-workflow-core`；消费点全在 board 门内 / bot 侧恒开）。
+#[cfg(feature = "board")]
 pub fn live_experts_roster() -> Vec<nemesis_workflow_core::expert_match::LocalExpertCandidate> {
     match require_bridge() {
         Ok(b) => b.auto_roster(),

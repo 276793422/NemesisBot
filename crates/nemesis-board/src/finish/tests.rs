@@ -135,8 +135,60 @@ fn fail_class_marker_distinguishes_cond2() {
     cleanup(&dir);
 }
 
+/// 批4（4-3，评论去 IPC 化）：② 失败分类判定列优先——派发行 `fail_class`
+/// 列在手即权威（无评论标记行同样算收尾）；空串是写回面「显式无分类 /
+/// 成功写回」权威值，不算带分类；列全空（升级前旧单据）回落评论标记行
+///（上一用例 `fail_class_marker_distinguishes_cond2` 钉住回落臂）。
 #[test]
-fn cancelled_child_triggers_cond5_only() {
+fn fail_class_column_authoritative_and_empty_string_is_not_a_class() {
+    let (store, dir) = temp_store("cond2-column-first");
+    // 列在手 + 无任何评论标记行 → 已收尾（② 不触发；① 仍触发）。
+    let a = make_child(&store, "列在手无评论");
+    set_status(&store, a.id, IssueStatus::InProgress);
+    store
+        .insert_dispatch("task-fc-col-1", a.id, "node-c", &Actor::agent("node-a"))
+        .unwrap();
+    store
+        .finish_dispatch("task-fc-col-1", crate::models::dispatch_state::FAILED)
+        .unwrap();
+    store
+        .set_dispatch_outcome("task-fc-col-1", Some("environmental"), None, None)
+        .unwrap();
+    let subtree = refresh(&store, &[a.id]);
+    let gaps = evaluate_parent_finish(&store, &subtree);
+    assert!(gaps.iter().any(|g| g.contains("① ")), "{gaps:?}");
+    assert!(
+        !gaps.iter().any(|g| g.contains("② ")),
+        "列在手即权威，无评论标记行也算收尾: {gaps:?}"
+    );
+
+    // 空串（显式无分类）不算带分类 → ② 照常触发。
+    let b = make_child(&store, "空串显式无分类");
+    set_status(&store, b.id, IssueStatus::InProgress);
+    store
+        .insert_dispatch("task-fc-col-2", b.id, "node-c", &Actor::agent("node-a"))
+        .unwrap();
+    store
+        .finish_dispatch("task-fc-col-2", crate::models::dispatch_state::FAILED)
+        .unwrap();
+    store
+        .set_dispatch_outcome("task-fc-col-2", Some(""), None, None)
+        .unwrap();
+    let subtree = refresh(&store, &[b.id]);
+    let gaps = evaluate_parent_finish(&store, &subtree);
+    assert!(
+        gaps.iter().any(|g| g.contains("② ")),
+        "空串 = 显式无分类，不得当带分类放行: {gaps:?}"
+    );
+    cleanup(&dir);
+}
+
+/// 终局收口 goal 批 3：⑤ cancelled 缺口闸撤下——cancelled 是已接受的终态
+/// （取消裁决在各自终局收口时完成），含 cancelled 的父单由调用方如实终局
+/// 分支承接（parent_terminal_close_range_gap）。谓词对该场景恒空，
+/// 不再产出 ⑤（也不夹带 ①②——cancelled 仍是终态、视作已收尾）。
+#[test]
+fn cancelled_child_triggers_no_gap_after_cond5_removal() {
     let (store, dir) = temp_store("cond5-cancelled");
     let done = make_child(&store, "已完成");
     let gone = make_child(&store, "已取消");
@@ -145,16 +197,8 @@ fn cancelled_child_triggers_cond5_only() {
     let subtree = refresh(&store, &[done.id, gone.id]);
     let gaps = evaluate_parent_finish(&store, &subtree);
     assert!(
-        gaps.iter().any(|g| g.contains("⑤ 子树存在 cancelled 缺口")),
-        "cancelled 缺口必须触发 ⑤: {gaps:?}"
-    );
-    assert!(
-        !gaps.iter().any(|g| g.contains("① ")),
-        "cancelled 是终态，不得触发 ①: {gaps:?}"
-    );
-    assert!(
-        !gaps.iter().any(|g| g.contains("② 子树存在未收尾失败单")),
-        "cancelled 视作已收尾，不得触发 ②: {gaps:?}"
+        gaps.is_empty(),
+        "⑤ 已撤：done ∪ cancelled 子树不再有任何谓词缺口: {gaps:?}"
     );
     cleanup(&dir);
 }
@@ -420,8 +464,10 @@ fn done_adjudication_requires_done_target_and_survives_reopen() {
     cleanup(&dir);
 }
 
+/// 终局收口 goal 批 3：入口面 ⑤ 撤下——cancelled 不再阻塞入口面；
+/// done ∪ cancelled 子树的入口面恒空（调用方如实终局分支承接）。
 #[test]
-fn entry_predicate_blocks_on_cancelled() {
+fn entry_predicate_no_longer_blocks_on_cancelled() {
     let (store, dir) = temp_store("entry-cancelled");
     let done = make_child(&store, "已完成");
     let gone = make_child(&store, "已取消");
@@ -430,14 +476,8 @@ fn entry_predicate_blocks_on_cancelled() {
     let subtree = refresh(&store, &[done.id, gone.id]);
     let entry = evaluate_parent_entry_finish(&store, &subtree);
     assert!(
-        entry
-            .iter()
-            .any(|g| g.contains("⑤ 子树存在 cancelled 缺口")),
-        "入口面必须对 cancelled 缺口触发 ⑤: {entry:?}"
-    );
-    assert!(
-        !entry.iter().any(|g| g.contains("① ") || g.contains("④ ")),
-        "cancelled 是终态且无 unknown，入口面不得夹带其他条件: {entry:?}"
+        entry.is_empty(),
+        "⑤ 已撤：入口面对 done ∪ cancelled 子树恒空: {entry:?}"
     );
     cleanup(&dir);
 }

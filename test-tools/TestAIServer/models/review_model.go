@@ -60,6 +60,16 @@ func (m *TestAIReview) Name() string { return "testai-review-1.0" }
 func (m *TestAIReview) Process(messages []Message) string {
 	input := reviewInputText(messages)
 
+	// 技术总监机制计划批 6：协商/总监调用（review-1.0 作默认模型的场景，
+	// 如 T35/T36 系列）落本桩——按签名转发专用桩（必须前置：协商/总监
+	// prompt 不含 REVIEW 锚点，不前置会落 default PASS 污染协商）。
+	if strings.Contains(input, "你是技术总监") && strings.Contains(input, "attribution") {
+		return NewTestAIDirector().Process(messages)
+	}
+	if strings.Contains(input, "revision_directives") && strings.Contains(input, "裁决") {
+		return NewTestAINegotiation().Process(messages)
+	}
+
 	// P4 B2b 二段验收：取证回报证据带 <SELFCHK_EVIDENCE_OK> → 证据成立
 	// 判 PASS。必须排在 <REVIEW_NEED_EVIDENCE> 之前——二段输入同时含两个
 	// 锚点（原验收标准 + 证据），先命中证据锚点才能定案。

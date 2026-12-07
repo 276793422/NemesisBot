@@ -500,7 +500,7 @@ onMounted(load)
         <div class="param-row">
           <div class="flag-text">
             <div class="flag-label">验收检查员数量</div>
-            <div class="flag-desc">每次验收并行请多位检查员独立评审后多数票裁决（平票转人工）；1 = 单检查员。最大 5，每多一位多一倍评审开销</div>
+            <div class="flag-desc">每次验收并行请多位检查员独立评审，全票通过（一票否决）；分裂票走判据修订阶梯，不转人工。1 = 单检查员。最大 5，每多一位多一倍评审开销</div>
           </div>
           <input
             class="form-input param-input"

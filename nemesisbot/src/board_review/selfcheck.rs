@@ -52,39 +52,32 @@ async fn run_second_stage_review(
     let store = deps.store.clone();
     if status == "error" {
         warn!(
-            "[BoardReview] issue {issue_id} 自检取证回报失败（status=error）→ 转人工（评审保持 in_review）"
+            "[BoardReview] issue {issue_id} 自检取证回报失败（status=error）→ 挂起自动处理（评审保持 in_review）"
         );
-        // U-A：取证闭环无法完成也是停车路径（worker 侧出错——重发
-        // 取证或放弃自检直评都需要明确入口）。
-        let handoff_note = match store.get_issue(issue_id) {
-            Ok(issue) => park_with_handoff(
+        // S 类：取证 worker 侧瞬态失败——评审保持 in_review，恢复链
+        //（网关重启启动重放 / review.retrigger）自动重入并按需重新取证，
+        // 无需人工裁决。不落停车档案、不落决策记录（重放守卫不挡）。
+        if let Ok(issue) = store.get_issue(issue_id) {
+            notify_selfheal_pending(
                 deps,
-                &issue.number,
-                issue_id,
-                nemesis_board::handoff::HandoffSpec {
-                    stop_kind: "retry_exhausted",
-                    suggested_action: "retry",
-                    hint: "自检取证回报失败（worker 侧出错）：核查 worker 状态后 review.retrigger 重新验收（评审会按需重新取证）".into(),
-                    resume_entry: "review.retrigger（number=NB-x）".into(),
-                    environment: last_dispatch_env(
-                        &store.list_dispatches(issue_id).unwrap_or_default(),
+                &issue,
+                SelfhealPending {
+                    kind: "自检取证挂起（worker 回报失败）",
+                    hint: format!(
+                        "自检取证回报失败（worker 侧出错）：{}\n\n评审保持 in_review；恢复后自动重入：网关重启启动重放 / review.retrigger（number={}，重新验收会按需重新取证）",
+                        nemesis_utils::truncate(response.trim(), 300),
+                        issue.number
                     ),
-                    attempted: vec![serde_json::json!({
-                        "action": "selfcheck_evidence",
-                        "result": nemesis_utils::truncate(response.trim(), 300),
-                    })],
+                    mail_key: "board_upgrade",
                 },
-            ),
-            Err(_) => String::new(),
-        };
-        let _ = post_review_comment(
-            &store,
-            issue_id,
-            deps.identity.node_id(),
-            &format!(
-                "⚠ 自检取证回报失败（worker 侧出错），取证闭环无法完成，请人工裁决或重新派发。{handoff_note}"
-            ),
-        );
+            );
+            let _ = post_review_comment(
+                &store,
+                issue_id,
+                deps.identity.node_id(),
+                "⏸ 自检取证挂起自动处理（worker 回报失败，评审保持 in_review）：取证闭环本轮未完成，恢复后自动重入（网关重启启动重放 / review.retrigger，重新验收会按需重新取证），无需人工裁决。",
+            );
+        }
         return;
     }
     info!("[BoardReview] issue {issue_id} 取证回报到位 → 二段验收");
@@ -358,50 +351,45 @@ async fn selfcheck_sweep_unrouted(
     }
 }
 
-/// 臂 B 收口：取证无法回收 → 停车登记 + 评论转人工（与回调 error 臂同
-/// 形态，入口 review.retrigger）+ TaskManager 收口 + 删行。
+/// 臂 B 收口：取证无法回收 → S 类挂起通知（与回调 error 臂同语义：评审
+/// 保持 in_review，恢复链自动重入并按需重新取证）+ TaskManager 收口 + 删行。
 async fn selfcheck_sweep_give_up(
     deps: &BoardReviewDeps,
     row: &nemesis_board::SelfcheckPendingRow,
     reason: &str,
 ) {
     warn!(
-        "[BoardReview] issue {} 自检取证无法回收（task {}，{reason}）→ 转人工",
+        "[BoardReview] issue {} 自检取证无法回收（task {}，{reason}）→ 挂起自动处理（评审保持 in_review）",
         row.issue_id, row.task_id
     );
     deps.cluster.fail_task(
         &row.task_id,
         &format!("selfcheck recovery give up: {reason}"),
     );
-    let handoff_note = match deps.store.get_issue(row.issue_id) {
-        Ok(issue) => park_with_handoff(
+    // S 类：不落停车档案、不落决策记录——评审保持 in_review，恢复链
+    //（网关重启启动重放 / review.retrigger）自动重入并按需重新取证。
+    if let Ok(issue) = deps.store.get_issue(row.issue_id) {
+        notify_selfheal_pending(
             deps,
-            &issue.number,
-            row.issue_id,
-            nemesis_board::handoff::HandoffSpec {
-                stop_kind: "retry_exhausted",
-                suggested_action: "retry",
-                hint: "自检取证回调丢失且无法恢复：核查 worker 状态后 review.retrigger 重新验收（评审会按需重新取证）".into(),
-                resume_entry: "review.retrigger（number=NB-x）".into(),
-                environment: last_dispatch_env(
-                    &deps.store.list_dispatches(row.issue_id).unwrap_or_default(),
+            &issue,
+            SelfhealPending {
+                kind: "自检取证挂起（回调丢失）",
+                hint: format!(
+                    "自检取证回调丢失且无法恢复：{reason}\n\n评审保持 in_review；恢复后自动重入：网关重启启动重放 / review.retrigger（number={}，重新验收会按需重新取证）",
+                    issue.number
                 ),
-                attempted: vec![serde_json::json!({
-                    "action": "selfcheck_evidence_recovery",
-                    "result": reason,
-                })],
+                mail_key: "board_upgrade",
             },
-        ),
-        Err(_) => String::new(),
-    };
-    let _ = post_review_comment(
-        &deps.store,
-        row.issue_id,
-        deps.identity.node_id(),
-        &format!(
-            "⚠ 自检取证回调丢失且无法恢复（{reason}），取证闭环无法完成，请人工裁决或重新验收。{handoff_note}"
-        ),
-    );
+        );
+        let _ = post_review_comment(
+            &deps.store,
+            row.issue_id,
+            deps.identity.node_id(),
+            &format!(
+                "⏸ 自检取证挂起自动处理（回调丢失：{reason}，评审保持 in_review）：恢复后自动重入（网关重启启动重放 / review.retrigger，重新验收会按需重新取证），无需人工裁决。"
+            ),
+        );
+    }
     let _ = deps.store.delete_selfcheck_pending(&row.task_id);
 }
 

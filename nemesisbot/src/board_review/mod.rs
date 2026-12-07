@@ -43,6 +43,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use nemesis_board::assignment::Actor;
+use nemesis_board::decision::{
+    CHALLENGE_ACCEPTED, CHALLENGE_AMENDMENT_CREATED, CHALLENGE_CONFIRM_LOGGED, CHALLENGE_LASTCALL,
+    CHALLENGE_PROJECT_CHAIN_GATE, CHALLENGE_REJECT_REASON_MALFORMED, CHALLENGE_REJECTED,
+    CHALLENGE_SPECIES_TWO_GATE,
+};
 use nemesis_board::models::{CommentType, IssueStatus, NewComment};
 use tracing::{debug, error, info, warn};
 
@@ -65,70 +70,16 @@ pub(crate) enum ParkedKind {
     Project,
 }
 
-/// 批二（无人值守加固）：瞬态退避重试内存计数（per-issue，进程内）。
-/// 语义 = 单次连续瞬态回合内的累计尝试数；不变量：任一非瞬态 verdict /
-/// 超限落决策表 / 派发终态都清零（review_issue 瞬态臂）。重启清零可接受
-/// （拥塞窗分钟级，重启即环境剧变——计划定案）。std Mutex：持锁不跨 await。
-///
-/// 键 = home 路径 + issue_id（[`transient_key_for`] 单一来源）：生产里
-/// 一进程一 home，等价 per-issue；带 home 段是测试并行的隔离必需——各
-/// 测试独立 BoardStore 的 issue id 都从 1 起，裸 id 键在进程级全局表里
-/// 必然串台（全量套件实录：锚点 FAIL 夹具测试的清零臂互抹他人计数）。
-static TRANSIENT_RETRY_COUNTS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u32>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-
-/// 计数键单一真相源：home + issue_id 复合（生产恒同 home = per-issue
-/// 语义；测试独立 temp home 天然互不相扰）。
-pub(crate) fn transient_key_for(home: &std::path::Path, issue_id: i64) -> String {
-    format!("{}:{issue_id}", home.display())
-}
-
-/// unlimited_mode 预算告警去重集（缺陷⑤修复）：评审触发器周期重跑 +
-/// FAIL 重派循环每轮都撞同一 breach——每轮 WARN 是刷屏不是增量信号
-/// （NB-58 接力循环实证：同单同 breach 反复打满日志）。首告警后进程内
-/// 静默接力（重启后首轮再告警一次可接受——告警幂等粒度 = 进程生命
-/// 周期；停车臂的 🛑 评论 + 决策审计不受本表影响，那些本来就是一次
-/// 性动作）。键复用 [`transient_key_for`]（测试并行串台教训同款）。
-/// std Mutex：持锁不跨 await。
-static UNLIMITED_BUDGET_WARNED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
-
-/// unlimited 预算告警节流：进程内每单首 breach 返回 true（登记），
-/// 后续轮返回 false（静默）。锁中毒 = 保守放行（宁刷屏不吞告警）。
-fn unlimited_budget_warn_should_emit(home: &std::path::Path, issue_id: i64) -> bool {
-    let key = transient_key_for(home, issue_id);
-    UNLIMITED_BUDGET_WARNED
-        .lock()
-        .map(|mut s| s.insert(key))
-        .unwrap_or(true)
-}
-
-/// 计数 +1 并返回新值（原子取增，防并发评审双计）。
-fn transient_retry_bump(key: &str) -> u32 {
-    let mut m = TRANSIENT_RETRY_COUNTS
-        .lock()
-        .expect("transient retry 计数锁中毒");
-    let e = m.entry(key.to_string()).or_insert(0);
-    *e += 1;
-    *e
-}
-
-/// 清零（终结当前瞬态回合）。
-fn transient_retry_clear(key: &str) {
-    TRANSIENT_RETRY_COUNTS
-        .lock()
-        .expect("transient retry 计数锁中毒")
-        .remove(key);
-}
-
+// 瞬态重试计数 / unlimited 告警去重集 / 单据清账漏斗已下沉 nemesis-board
+// `transient_retry` 模块（批4-2 清账语义一处定义：web 手动重派与评审链同
+// 进程，进程内表漏斗必须住两层共同可达的 crate 才能被同一漏斗清到）。
+// 同名函数经 use 引入，调用点零迁移。
 #[cfg(test)]
-pub(crate) fn transient_retry_count_for_tests(key: &str) -> Option<u32> {
-    TRANSIENT_RETRY_COUNTS
-        .lock()
-        .expect("transient retry 计数锁中毒")
-        .get(key)
-        .copied()
-}
+use nemesis_board::transient_retry::transient_retry_count_for_tests;
+use nemesis_board::transient_retry::{
+    clear_issue_ledgers, transient_key_for, transient_retry_bump, transient_retry_clear,
+    unlimited_budget_warn_should_emit,
+};
 
 /// 验收依赖集（gateway 回调闭包构造，一次快照传入）。
 /// `Clone` 供父单收口钩子每次触发时从 Arc 快照派生。
@@ -636,7 +587,7 @@ async fn review_issue(
     // estop 保险丝检查点 ①：挂起即冻结（不读配置不跑 LLM），停车等释放。
     // 停车清账：急停是世界被外力改变，release 复评时旧失败计数作废。
     if estop_fuse_engaged(deps, issue_id, ParkedKind::Issue) {
-        fail_streaks.clear(issue_id);
+        clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
         return Ok(false);
     }
     let cfg = load_board_flags(&deps.home)?;
@@ -717,13 +668,13 @@ async fn review_issue(
     // ---- 接力确认消耗侧（D8B/D9A）：换人接力轮交付带 reject 处置 → 跳过
     // LLM 评审（接力 worker 已给出方向性判定，评审再评没有增量信息——
     // 评「reject 是否合理」无人能裁），按移交差距清单退回原 worker 定向
-    // 整改；上游新交付走常规评审漏斗。relay 关 = 本块整体缺席，行为字节
-    // 不变。天然单发：退回即换生命周期锚（relay: reject marker），同一
-    // reject 不会被重扫（防 A↔B 乒乓）。
+    // 整改；上游新交付走常规评审漏斗。relay 关 = 本块整体缺席（连轮次表
+    // 都不读），行为字节不变。天然单发：退回派发成功即把该轮置 rejected
+    // （生命周期闭合），同一 reject 不会被重扫（防 A↔B 乒乓）。
     if cfg.relay.enabled
-        && let Some((upstream, gap_list, relay_worker)) = relay_reject_retarget(&comments)
+        && let Some(reject) = relay_reject_retarget(&store.list_relay_rounds(issue_id)?, &comments)
     {
-        return relay_reject_redispatch(deps, &issue, &upstream, &gap_list, &relay_worker);
+        return relay_reject_redispatch(deps, &issue, &reject);
     }
 
     // /evidence-on-demand：评审工具模式（纯函数）。计算提到最前——变更集
@@ -801,15 +752,38 @@ async fn review_issue(
     // 【评审差距】标记段）= 本轮待清账缺口。作者限定评审节点——worker
     // 汇报/讨论线程里出现同形标记不采信（防伪造清单注入「上一轮评审已
     // 判定」语境）。无标记（首评/旧格式评论）= 空清单零注入。
-    let prior_gaps: Vec<nemesis_board::LedgerItem> = comments
-        .iter()
-        .rev()
-        .filter(|c| c.author.kind == "agent" && c.author.id == self_node_id)
-        .find_map(|c| {
-            let ledger = nemesis_board::parse_gap_ledger(&c.content);
-            (!ledger.is_empty()).then_some(ledger)
-        })
-        .unwrap_or_default();
+    // 批4-1 列优先（评论去 IPC 化）：结构化清单已落派发行 gaps_json 列
+    // （评审 ❌ 臂写入），列在手即权威——包括显式空清单 "[]"（全部闭合
+    // + 无新增），不回评论文本（旧 ❌ 评论的已闭合条目复活 = 假缺口
+    // 重注入）。列缺席（升级前旧单据/首评无派发）= 评论 parse 回落
+    // （零迁移过渡）；列 parse 失败（半 corrupt）= 空清单 + warn（同样
+    // 不复活旧条目）。
+    let prior_gaps: Vec<nemesis_board::LedgerItem> = match dispatches
+        .last()
+        .and_then(|d| d.gaps_json.as_deref())
+    {
+        Some(s) => {
+            let parsed: Result<Vec<nemesis_board::LedgerItem>, _> = serde_json::from_str(s);
+            match parsed {
+                Ok(l) => l,
+                Err(e) => {
+                    warn!(
+                        "[BoardReview] issue {issue_id} gaps_json 列解析失败，按空清单处理（不回评论文本复活旧条目）：{e}"
+                    );
+                    Vec::new()
+                }
+            }
+        }
+        None => comments
+            .iter()
+            .rev()
+            .filter(|c| c.author.kind == "agent" && c.author.id == self_node_id)
+            .find_map(|c| {
+                let ledger = nemesis_board::parse_gap_ledger(&c.content);
+                (!ledger.is_empty()).then_some(ledger)
+            })
+            .unwrap_or_default(),
+    };
 
     let round = dispatches.len().saturating_sub(1) as u64;
 
@@ -842,27 +816,28 @@ async fn review_issue(
         Ok(r) => r,
         Err(e) => {
             warn!(
-                "[BoardReview] issue {issue_id} 评审执行根不可解析，拒绝评审转人工（证据根错位保护）：{e}"
+                "[BoardReview] issue {issue_id} 评审执行根不可解析，拒绝评审挂起重入（证据根错位保护）：{e}"
             );
-            let handoff_note = park_with_handoff(
+            // S 类挂起（终局收口 goal 批 2）：infra 阻塞不是决策尾巴——
+            // 挂起不写牌（手不再被 @），首拍三通道告知；项目登记修复后
+            // 启动重放 / estop 释放复评 / review.retrigger 自动重入。
+            notify_selfheal_pending(
                 deps,
-                &issue.number,
-                issue_id,
-                nemesis_board::handoff::HandoffSpec {
-                    stop_kind: "infra",
-                    suggested_action: "retry",
-                    hint: "评审执行根不可解析（项目目录未登记/项目行缺失）：核查项目登记后复评"
-                        .into(),
-                    resume_entry: "review.retrigger（number=NB-x，项目登记修复后复评）".into(),
-                    environment: last_dispatch_env(&dispatches),
-                    attempted: vec![serde_json::json!({
-                        "action": "review_root_decision",
-                        "result": e.clone(),
-                    })],
+                &issue,
+                SelfhealPending {
+                    kind: "评审执行根不可解析",
+                    hint: format!(
+                        "项目归属单的交付目录未登记或项目行读取失败——评审拒绝执行\
+                         （读错目录会拿陈旧残留判假差距，NB-21 教训）。修复项目登记后\
+                         自动重入：启动重放 / estop 释放复评 / review.retrigger\
+                         （number={}）。",
+                        issue.number
+                    ),
+                    mail_key: "board_upgrade",
                 },
             );
             let msg = format!(
-                "{}🧭 评审执行根不可解析：项目归属单的交付目录未登记或项目行读取失败——评审拒绝执行（读错目录会拿陈旧残留判假差距，NB-21 教训）。已停止自动验收，请人工核查项目登记后用 review.retrigger 复试，或直接裁决。\n\n{e}{handoff_note}",
+                "{}🧭 评审执行根不可解析：项目归属单的交付目录未登记或项目行读取失败——评审拒绝执行（读错目录会拿陈旧残留判假差距，NB-21 教训）。已挂起自动验收（不停车等人）：核查项目登记后用 review.retrigger 复试，或等启动重放自动重入。\n\n{e}",
                 human_mention
             );
             store.add_comment(nemesis_board::NewComment {
@@ -1071,34 +1046,34 @@ async fn review_issue(
         .and_then(|p| project_archive_root(p.directory.as_deref()).ok());
     // 三态分流：主根与 fallback 根都不可达 = 基础设施故障——不产出
     // 逐锚点 FAIL（那会触发重派；机器上没人能修好「根不存在」，重派循环
-    // 烧预算还惩罚不到任何人），转人工 + WARN 审计。重试入口 = 人工核查
-    // 环境后 `board.review.retrigger`。
+    // 烧预算还惩罚不到任何人）。S 类挂起（终局收口 goal 批 2）：infra
+    // 阻塞不是决策尾巴——不写牌不落 sticky 审计（sticky 会挡住重放自愈），
+    // 首拍三通道告知；环境修复后启动重放 / estop 释放复评 / review.
+    // retrigger 自动重入。
     if let Err(root_err) = nemesis_board::validate_anchor_roots(
         &anchors,
         resolve_anchor_root(deps),
         project_fallback.as_deref(),
     ) {
         warn!(
-            "[BoardReview] issue {issue_id} 锚点根不可达（基础设施故障）→ 转人工，不产出锚点 FAIL：{root_err}"
+            "[BoardReview] issue {issue_id} 锚点根不可达（基础设施故障）→ 挂起重入，不产出锚点 FAIL：{root_err}"
         );
-        let handoff_note = park_with_handoff(
+        notify_selfheal_pending(
             deps,
-            &issue.number,
-            issue_id,
-            nemesis_board::handoff::HandoffSpec {
-                stop_kind: "infra",
-                suggested_action: "retry",
-                hint: "锚点主根与项目目录均不可达（基础设施故障，非交付质量问题）：核查工作区/项目档案目录是否被移动或删除，修好后复评".into(),
-                resume_entry: "review.retrigger（number=NB-x，环境修复后复评）".into(),
-                environment: last_dispatch_env(&dispatches),
-                attempted: vec![serde_json::json!({
-                    "action": "validate_anchor_roots",
-                    "result": root_err.to_string(),
-                })],
+            &issue,
+            SelfhealPending {
+                kind: "锚点根不可达",
+                hint: format!(
+                    "锚点主根与项目目录均不可达（基础设施故障，非交付质量问题）。\
+                     核查工作区/项目档案目录是否被移动或删除，修复后自动重入：\
+                     启动重放 / estop 释放复评 / review.retrigger（number={}）。",
+                    issue.number
+                ),
+                mail_key: "board_upgrade",
             },
         );
         let msg = format!(
-            "{}🧭 客观锚点检查无法执行：锚点主根与项目目录均不可达（基础设施故障，非交付质量问题）。已停止自动验收，请人工核查工作区环境后用 board.review.retrigger 重试，或直接裁决。\n\n{root_err}{handoff_note}",
+            "{}🧭 客观锚点检查无法执行：锚点主根与项目目录均不可达（基础设施故障，非交付质量问题）。已挂起自动验收（不停车等人）：核查工作区环境后用 board.review.retrigger 重试，或等启动重放自动重入。\n\n{root_err}",
             human_mention
         );
         store.add_comment(nemesis_board::NewComment {
@@ -1108,13 +1083,6 @@ async fn review_issue(
             parent_id: None,
             ctype: CommentType::System,
         })?;
-        record_auto_decide(
-            deps,
-            issue_id,
-            "escalate_human",
-            "indeterminate",
-            serde_json::json!({ "reason": "anchor_root_missing", "detail": root_err }),
-        );
         return Ok(true);
     }
     // exec 策略闸：默认关闭 = exec 锚点诚实跳过并注记（不进失败集）。
@@ -1149,67 +1117,59 @@ async fn review_issue(
     if !required_gaps.is_empty() {
         let gaps_detail = nemesis_board::render_required_check_gaps(&required_gaps);
         warn!(
-            "[BoardReview] issue {issue_id} 必需检查契约未满足（{} 项缺口）→ 强制停车转人工，不进语义评审",
+            "[BoardReview] issue {issue_id} 必需检查契约未满足（{} 项缺口）→ 终局收口（补声明是改单主权，系统不得自改验收契约），不进语义评审",
             required_gaps.len()
         );
-        let handoff_note = park_with_handoff(
+        // T 类终局（终局收口 goal 批 1）：必需检查缺口 = 验收证据链缺失
+        //（evidence_missing）。补齐 = 修改单据 AC 或改安全/评审配置——
+        // 都是单据/配置主权，不属于自动流程可代行的裁决；终局 + 缺口档案
+        // + 再战指引（补齐后 issue.reopen / review.retrigger）。
+        terminal_close_issue(
             deps,
-            &issue.number,
-            issue_id,
-            nemesis_board::handoff::HandoffSpec {
-                stop_kind: "required_checks",
-                suggested_action: "manual_check",
-                hint: "必需检查未满足（验收标准缺少规则要求的锚点或锚点未执行）：补齐 AC 锚点声明或开启 exec 锚点后复评".into(),
-                resume_entry: "review.retrigger（number=NB-x，补齐必需检查后复评）".into(),
-                environment: last_dispatch_env(&dispatches),
-                attempted: vec![serde_json::json!({
-                    "action": "required_check_gaps",
-                    "result": gaps_detail,
-                })],
+            &issue,
+            TerminalClosure {
+                gap_kind: "evidence_missing",
+                gap_label: "必需检查契约未满足（零证据放行面封禁）",
+                gap_detail: format!(
+                    "本单命中必需检查规则，但以下锚点未覆盖（未声明 / 被跳过 / 未运行）\
+                     ——按规则不得自动验收（不进语义评审、不允许 auto_accept）。\n\n{gaps_detail}"
+                ),
+                tried:
+                    "锚点双检已执行（可运行的锚点已核验）；缺口面 = AC 未声明规则要求的锚点声明 \
+                       或 exec 锚点开关未开，属单据/配置面，自动流程无可代行修复。"
+                        .to_string(),
+                resume_hint: "补齐 AC 锚点声明或开启 exec 锚点（board.review.exec_anchors_enabled）后 \
+                             issue.reopen 重开，或 review.retrigger（number=NB-x）复评",
+                mention: human_mention.to_string(),
+                mail_key: "board_upgrade",
+                audit_extra: serde_json::json!({
+                    "disposition": "terminal:required_checks",
+                    "reason": "required_checks_unmet",
+                    "gaps": required_gaps
+                        .iter()
+                        .map(|g| serde_json::json!({
+                            "rule": match g {
+                                nemesis_board::RequiredCheckGap::NotConfigured { rule_key, .. }
+                                | nemesis_board::RequiredCheckGap::Skipped { rule_key, .. }
+                                | nemesis_board::RequiredCheckGap::NotRun { rule_key, .. } =>
+                                    rule_key.clone(),
+                            },
+                            "check": match g {
+                                nemesis_board::RequiredCheckGap::NotConfigured { check_id, .. }
+                                | nemesis_board::RequiredCheckGap::Skipped { check_id, .. }
+                                | nemesis_board::RequiredCheckGap::NotRun { check_id, .. } =>
+                                    check_id.clone(),
+                            },
+                            "kind": match g {
+                                nemesis_board::RequiredCheckGap::NotConfigured { .. } =>
+                                    "not_configured",
+                                nemesis_board::RequiredCheckGap::Skipped { .. } => "skipped",
+                                nemesis_board::RequiredCheckGap::NotRun { .. } => "not_run",
+                            },
+                        }))
+                        .collect::<Vec<_>>(),
+                }),
             },
-        );
-        let msg = format!(
-            "{}🧭 必需检查契约未满足：本单命中必需检查规则，但以下锚点未覆盖（未声明 / 被跳过 / 未运行）——按规则不得自动验收（不进语义评审、不允许 auto_accept）。请人工补齐后用 board.review.retrigger 复评，或直接裁决。\n\n{gaps_detail}{handoff_note}",
-            human_mention
-        );
-        store.add_comment(nemesis_board::NewComment {
-            issue_id,
-            author: nemesis_board::Actor::system("board-review"),
-            content: msg,
-            parent_id: None,
-            ctype: CommentType::System,
-        })?;
-        record_auto_decide(
-            deps,
-            issue_id,
-            "escalate_human",
-            "needs_validation",
-            serde_json::json!({
-                "reason": "required_checks_unmet",
-                "gaps": required_gaps
-                    .iter()
-                    .map(|g| serde_json::json!({
-                        "rule": match g {
-                            nemesis_board::RequiredCheckGap::NotConfigured { rule_key, .. }
-                            | nemesis_board::RequiredCheckGap::Skipped { rule_key, .. }
-                            | nemesis_board::RequiredCheckGap::NotRun { rule_key, .. } =>
-                                rule_key.clone(),
-                        },
-                        "check": match g {
-                            nemesis_board::RequiredCheckGap::NotConfigured { check_id, .. }
-                            | nemesis_board::RequiredCheckGap::Skipped { check_id, .. }
-                            | nemesis_board::RequiredCheckGap::NotRun { check_id, .. } =>
-                                check_id.clone(),
-                        },
-                        "kind": match g {
-                            nemesis_board::RequiredCheckGap::NotConfigured { .. } =>
-                                "not_configured",
-                            nemesis_board::RequiredCheckGap::Skipped { .. } => "skipped",
-                            nemesis_board::RequiredCheckGap::NotRun { .. } => "not_run",
-                        },
-                    }))
-                    .collect::<Vec<_>>(),
-            }),
         );
         return Ok(true);
     }
@@ -1477,6 +1437,7 @@ async fn review_issue(
             gap_closure: Vec::new(),
             intent_anchor_coarse: None,
             anchor_question: None,
+            split_vote: false,
         }
     } else if let Some(out) = vision_output {
         out
@@ -1611,28 +1572,27 @@ async fn review_issue(
                 // 分支同语义；评审预算不足的正确修复手段是调大
                 // board.review.max_turns（0=不限），不是把 worker 送回来
                 // 重写。
-                // U-A：停车现场落盘（重评预算耗尽 = retry_exhausted 停车）。
-                let handoff_note = park_with_handoff(
+                // S 类挂起（终局收口 goal 批 1）：重评预算耗尽 = 评审侧瞬态
+                // 故障持态，恢复是全自动的（启动重放 sweep / review.retrigger
+                // 探针自愈，恢复路径⑥）——无需任何人裁决。不再写 handoff
+                // 档案（牌永不亮）；首拍三通道通知（告知非请求），挂起期间
+                // 评审入口保持可达。
+                notify_selfheal_pending(
                     deps,
-                    &issue.number,
-                    issue_id,
-                    nemesis_board::handoff::HandoffSpec {
-                        stop_kind: "retry_exhausted",
-                        suggested_action: "retry",
+                    &issue,
+                    SelfhealPending {
+                        kind: "评审重试烧尽（验收未定案）",
                         hint: format!(
-                            "验收评审自身失败且重评预算耗尽（failure_retries={}）：评审侧故障不惩罚交付，修好环境（调大 board.review.max_turns（0=不限）/ 检查模型端点）后一键重试",
-                            cfg.review.failure_retries
+                            "验收评审自身失败且重评预算耗尽（failure_retries={}）：评审侧故障不惩罚交付。\
+                             修好环境（调大 board.review.max_turns（0=不限）/ 检查模型端点）后自动重入：\
+                             网关重启启动重放 / review.retrigger（number={}）",
+                            cfg.review.failure_retries, issue.number
                         ),
-                        resume_entry: "review.retrigger（number=NB-x，修好后重试）".into(),
-                        environment: last_dispatch_env(&dispatches),
-                        attempted: vec![serde_json::json!({
-                            "action": "review_retry",
-                            "result": format!("重评 {}/{} 次后仍失败：{last_err}", ctx.retry, cfg.review.failure_retries),
-                        })],
+                        mail_key: "board_upgrade",
                     },
                 );
                 let comment = format!(
-                    "{}🤷 验收 agent 无法判定（验收评审自身失败），请人工裁决。评审侧故障不惩罚交付：修好环境（如调大 board.review.max_turns（0=不限）/ 检查模型端点）后，用 review.retrigger（number=NB-N）一键重试验收。\n\n原因：{last_err}{handoff_note}",
+                    "{}⏸ 验收评审自身失败，已挂起自动验收（不停车等人）。评审侧故障不惩罚交付：修好环境（如调大 board.review.max_turns（0=不限）/ 检查模型端点）后，网关重启启动重放或 review.retrigger（number=NB-N）自动重试验收。\n\n原因：{last_err}",
                     human_mention
                 );
                 post_review_comment(store, issue_id, deps.identity.node_id(), &comment)?;
@@ -2106,7 +2066,7 @@ async fn review_issue(
     // return：熔断账本不记瞬态回合（record_and_check 在 Redispatch 臂
     // 内），非瞬态回合的记账语义不受影响。
     if output.verdict == nemesis_board::ReviewVerdict::Fail {
-        let transient = latest_fail_class(&comments)
+        let transient = resolve_latest_fail_class(&dispatches, &comments)
             .filter(|fc| redispatch_policy(fc) == FailClassPolicy::TransientRetry);
         let cap = cfg.review.transient_retry_max;
         let target = dispatches.last().map(|d| d.worker_id.clone());
@@ -2118,7 +2078,9 @@ async fn review_issue(
                     // 超限：清零落回决策表。round 已被瞬态回合推大——
                     // 非 unlimited 落 EscalateHuman；unlimited 落回重派臂
                     // 由熔断账本接手（表内回合重新记账，3 连同签名必停）。
-                    // 全程有界。
+                    // 全程有界。此处纯清瞬态计数、不走清账漏斗——决策表
+                    // 还要在熔断账本上继续记账，漏斗清掉熔断账会破坏
+                    // 「3 连同签名必停」（两处落回决策表臂同纪律）。
                     transient_retry_clear(&tkey);
                 } else {
                     // 退避等待（board.review.transient_retry_delay_secs，
@@ -2133,12 +2095,10 @@ async fn review_issue(
                     if estop_fuse_engaged(deps, issue_id, ParkedKind::Issue) {
                         return Ok(false);
                     }
-                    // 并发让位（镜像闭环-13）：退避期间其他触发源已抢到
-                    // claim → 让位，不落评论（瞬时竞态对 ⛔ 文案是误导）。
-                    if store.has_active_dispatch(issue_id).unwrap_or(false) {
-                        info!(
-                            "[BoardReview] issue {issue_id} 瞬态退避期间已有在途派发接管，重试让位"
-                        );
+                    // 并发让位（镜像闭环-13，单实现预检）：退避期间其他
+                    // 触发源已抢到 claim → 让位，不落评论（瞬时竞态对
+                    // ⛔ 文案是误导）。
+                    if race_yield_due(deps, issue_id, "瞬态退避期间") {
                         return Ok(true);
                     }
                     let msg = format!(
@@ -2177,59 +2137,344 @@ async fn review_issue(
                             Ok(true)
                         }
                         Err(e) => {
-                            // 派发 Err 三分诊（镜像重派臂）：estop → 尊重
-                            // 冻结不落评论；并发让位不落评论；其余 ⛔ 终态
+                            // 派发 Err 三分诊（单实现）：estop → 尊重冻结
+                            // 不落评论；并发让位不落评论；其余 ⛔ 终态
                             // 转人工（清计数——人工接管后回合作废）。
-                            if deps.estop.is_engaged() {
-                                debug!(
-                                    "[BoardReview] issue {issue_id} 瞬态重试受阻（estop 生效，留待 release 后复评）：{e}"
-                                );
-                                return Ok(false);
+                            match triage_dispatch_err(deps, issue_id, "瞬态重试", &e) {
+                                DispatchErrTriage::EstopFrozen => return Ok(false),
+                                DispatchErrTriage::RaceYield => return Ok(true),
+                                DispatchErrTriage::RealFailure => {
+                                    // T 类终局（终局收口 goal 批 1）：退避重试
+                                    // 派发真失败 = infra 持态、此后无人兜底
+                                    //（旧形态 sticky escalate_human + 请人工注释
+                                    // 是人兜底死态）→ 终局 + 恢复途径。清账漏斗
+                                    // 三件套齐清（熔断账 + 瞬态计数 + 告警去重集）。
+                                    clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+                                    terminal_close_issue(
+                                        deps,
+                                        &issue,
+                                        TerminalClosure {
+                                            gap_kind: "infra_down",
+                                            gap_label: "瞬态退避重试派发失败（infra 持态）",
+                                            gap_detail: format!(
+                                                "瞬态失败退避重试的派发链路失败：{e}——重试链路无法送达，\
+                                                 自动流程无可继续动作。"
+                                            ),
+                                            tried: format!(
+                                                "瞬态退避重试（fail_class: {fc}，attempt {attempt}/{cap}）派发失败：{e}"
+                                            ),
+                                            resume_hint: "节点上线/资源恢复后 issue.dispatch（重新派发）或 \
+                                                 review.retrigger（number=NB-x）复评",
+                                            mention: human_mention.to_string(),
+                                            mail_key: "board_upgrade",
+                                            audit_extra: serde_json::json!({
+                                                "disposition": "terminal:transient_dispatch_failed",
+                                                "round": round,
+                                                "fail_class": fc,
+                                                "error": e,
+                                            }),
+                                        },
+                                    );
+                                    warn!(
+                                        "[BoardReview] issue {issue_id} 瞬态退避重试派发失败 → 终局收口（infra_down）：{e}"
+                                    );
+                                    Ok(true)
+                                }
                             }
-                            if store.has_active_dispatch(issue_id).unwrap_or(false) {
-                                info!(
-                                    "[BoardReview] issue {issue_id} 瞬态重试竞态让位（在途派发已接管）：{e}"
-                                );
-                                return Ok(true);
-                            }
-                            transient_retry_clear(&tkey);
-                            let msg =
-                                format!("⛔ 瞬态退避重试失败：{e}（已停止退避，请人工派发或处置）");
-                            store.add_comment(NewComment {
-                                issue_id,
-                                author: Actor::system("board-review"),
-                                content: msg,
-                                parent_id: None,
-                                ctype: CommentType::System,
-                            })?;
-                            record_auto_decide(
-                                deps,
-                                issue_id,
-                                "escalate_human",
-                                output.verdict.as_str(),
-                                serde_json::json!({
-                                    "round": round,
-                                    "stop_kind": "transient_dispatch_failed",
-                                    "fail_class": fc,
-                                    "error": e,
-                                }),
-                            );
-                            warn!(
-                                "[BoardReview] issue {issue_id} 瞬态退避重试派发失败：{e} → 转人工"
-                            );
-                            Ok(true)
                         }
                     };
                 }
             }
             // 非瞬态 verdict / 无派发行（手工单）/ cap=0（关）：清计数落
             // 回决策表（清零 = 单次连续瞬态回合不变量：任何非瞬态回合 /
-            // 关闸 / 无目标回合都终结上一回合的计数）。
+            // 关闸 / 无目标回合都终结上一回合的计数）。纯清瞬态计数不走
+            // 漏斗（落回决策表臂纪律见上方超限臂）。
             _ => transient_retry_clear(&tkey),
         }
     }
 
+    // ==== 技术总监机制计划批 1/2：返工评估段闸 + 归因路由 ====
+    // 数据流铁律：评估段是 LLM 产出的结构化数据（marker 单行），解析与
+    // 路由全在 bot。重派轮交付缺段/坏值 = 确定性差距（结构事实零 token
+    // 可判，与证据契约闸同族）；design_flawed 主张 = 机制化协商入口
+    //（设计问题第一拍进协商，不再撞墙重派）；dev_blocked = 强制换方法/
+    // 换人（force_switch_worker 标志，决策表 Redispatch 臂消费）。
+    let rework_intake = nemesis_board::parse_rework_assessment(&worker_report);
+    // 重派轮判定 = 派发行数 ≥ 2（首派评审时 dispatches.len()==1——那条
+    // 就是本次被评审的派发；与派发侧 attempt≥2 渲染评估段契约的口径
+    // 严格对齐：契约定下发、闸定校验，同源同界）。
+    let is_rework_round = dispatches.len() >= 2;
+    let mut force_switch_worker = false;
+    // 协商/总监执行体（评审块作用域外的晚解析——resolve 幂等，主 agent
+    // 未就绪 = None，各臂按自愈挂起处理）。
+    let late_loop = resolve_review_agent_loop(deps, review_root.as_ref(), issue_id);
+    if is_rework_round {
+        match &rework_intake {
+            nemesis_board::ReworkIntake::Malformed(m) => {
+                output.verdict = nemesis_board::ReviewVerdict::Fail;
+                output
+                    .reasons
+                    .push(format!("返工评估段形态非法：{m}——交付契约要求单独一行 <REWORK_ASSESSMENT>feasible|dev_blocked|design_flawed</REWORK_ASSESSMENT>"));
+            }
+            nemesis_board::ReworkIntake::Absent
+                if output.verdict == nemesis_board::ReviewVerdict::Pass =>
+            {
+                output.verdict = nemesis_board::ReviewVerdict::Fail;
+                output.reasons.push(
+                    "返工轮交付缺 <REWORK_ASSESSMENT> 评估段（交付契约不完整——先评估按当前任务定义能否完成，再交付）".to_string(),
+                );
+            }
+            _ => {}
+        }
+        // 测试结论客观降级（批 5 数据面，同点消费）：评审判 PASS 但交付
+        // 携带 <TEST_VERDICT>FAIL —— 客观数据优先，bot 降级（评审判据
+        // 错位 = 绿灯悖论根因，测试单验收「报告合格」不等于被测对象达标）。
+        if output.verdict == nemesis_board::ReviewVerdict::Pass
+            && let nemesis_board::TestVerdictIntake::Present(tv) =
+                nemesis_board::parse_test_verdict(&worker_report)
+            && tv.verdict == nemesis_board::TestVerdict::Fail
+        {
+            output.verdict = nemesis_board::ReviewVerdict::Fail;
+            output.reasons.push(format!(
+                "测试结论为 FAIL（被测对象未通过必做验收场景）：未通过项 {}——\
+                 报告合格不等于被测对象达标；修复后重测。",
+                if tv.failed_acs.is_empty() {
+                    "（未列清单——按报告正文逐项处理）".to_string()
+                } else {
+                    tv.failed_acs.join("、")
+                }
+            ));
+        }
+        // design_flawed / dev_blocked 归因路由（FAIL 态才有路由语义）。
+        if output.verdict == nemesis_board::ReviewVerdict::Fail
+            && let nemesis_board::ReworkIntake::Present(a) = &rework_intake
+        {
+            let last_worker = dispatches
+                .last()
+                .map(|d| d.worker_id.clone())
+                .unwrap_or_else(|| "self".to_string());
+            match a {
+                nemesis_board::ReworkAssessment::DesignFlawed => {
+                    // 防滥用：连续 2 次被协商驳回后再主张按 dev_blocked 处理。
+                    let rejects = design_flaw_reject_count(&deps.home, issue_id, &last_worker);
+                    if rejects >= 2 {
+                        warn!(
+                            "[BoardReview] issue {issue_id} worker {last_worker} 的 design_flawed \
+                             已被驳回 {rejects} 次 → 本主张按 dev_blocked 处理（换人）"
+                        );
+                        force_switch_worker = true;
+                    } else {
+                        // 机制化协商（批 2）：双端协商出结论，落地走主流程。
+                        // 协商环节故障（LLM 不可用/连续无法解析）= S 类自愈
+                        // 挂起——机制故障不编造结论。
+                        match late_loop.as_ref() {
+                            Some(l) => {
+                                let review_summary = render_reasons(&output.reasons);
+                                match run_negotiation(
+                                    l,
+                                    deps,
+                                    &issue,
+                                    &worker_report,
+                                    &review_summary,
+                                    &reviewer,
+                                )
+                                .await
+                                {
+                                    Ok(outcome) => match outcome.verdict {
+                                        NegotiationVerdict::DesignFlaw => {
+                                            // 主张成立 → 架构修订单（架构师执笔改工件+重规划 AC）。
+                                            let proposal = format!(
+                                                "协商共识 design_flaw：{}",
+                                                outcome
+                                                    .rationale
+                                                    .chars()
+                                                    .take(180)
+                                                    .collect::<String>()
+                                            );
+                                            let block = nemesis_board::ChallengeBlock {
+                                                challenge_type: nemesis_board::ChallengeType::RequirementConflict,
+                                                constraints: Vec::new(),
+                                                proposal,
+                                            };
+                                            match crate::board_review::amendment::accept_and_create_amendment_order(deps, &issue, &block) {
+                                                Ok(order) => {
+                                                    design_flaw_reject_clear(&deps.home, issue_id, &last_worker);
+                                                    record_auto_decide(
+                                                        deps,
+                                                        issue_id,
+                                                        "negotiation_design_flaw",
+                                                        output.verdict.as_str(),
+                                                        serde_json::json!({
+                                                            "round": round,
+                                                            "order": order,
+                                                            "rounds_used": outcome.rounds_used,
+                                                            "rationale": outcome.rationale,
+                                                        }),
+                                                    );
+                                                    return Ok(true);
+                                                }
+                                                Err(e) => {
+                                                    // 修订单建单失败 = 机制故障 → S 类挂起（挑战主张已确认，重派无意义）。
+                                                    notify_selfheal_pending(
+                                                        deps,
+                                                        &issue,
+                                                        SelfhealPending {
+                                                            kind: "协商主张成立·修订单建单失败",
+                                                            hint: format!(
+                                                                "协商确认设计缺陷（{}）但修订单建单失败：{e}。\
+                                                                 重放/复评自动重入：网关重启启动重放 / review.retrigger（number={}）。",
+                                                                outcome.rationale, issue.number
+                                                            ),
+                                                            mail_key: "board_upgrade",
+                                                        },
+                                                    );
+                                                    return Ok(true);
+                                                }
+                                            }
+                                        }
+                                        NegotiationVerdict::ImplementationClarified => {
+                                            // 主张不成立 → 带架构师澄清重做；记驳回账。
+                                            let n = design_flaw_reject_bump(
+                                                &deps.home,
+                                                issue_id,
+                                                &last_worker,
+                                            );
+                                            output.reasons.push(format!(
+                                                "协商裁决 implementation_clarified（第 {n} 次主张不成立）：{}",
+                                                outcome.rationale
+                                            ));
+                                            if !outcome.revision_directives.is_empty() {
+                                                output.reasons.push(format!(
+                                                    "架构师指令：{}",
+                                                    outcome.revision_directives.join("；")
+                                                ));
+                                            }
+                                            // 不 return：继续走决策表重派波（差距+澄清随重派下发）。
+                                        }
+                                        NegotiationVerdict::OriginalInfeasible => {
+                                            // 双方确认原设计不可行 → 上溯产品（已上溯过 = 内部穷尽 → 总监）。
+                                            match crate::board_review::amendment::has_product_escalation_for(deps, &issue) {
+                                                Ok(false) => {
+                                                    let diagnosis = format!(
+                                                        "协商共识 original_infeasible：{}",
+                                                        outcome.rationale
+                                                    );
+                                                    match crate::board_review::amendment::create_product_escalation_order(deps, &issue, &diagnosis, &outcome.revision_directives) {
+                                                        Ok(order) => {
+                                                            record_auto_decide(
+                                                                deps,
+                                                                issue_id,
+                                                                "negotiation_product_escalation",
+                                                                output.verdict.as_str(),
+                                                                serde_json::json!({
+                                                                    "round": round,
+                                                                    "order": order,
+                                                                    "rationale": outcome.rationale,
+                                                                }),
+                                                            );
+                                                            return Ok(true);
+                                                        }
+                                                        Err(e) => {
+                                                            notify_selfheal_pending(
+                                                                deps,
+                                                                &issue,
+                                                                SelfhealPending {
+                                                                    kind: "上溯产品·产品修订单建单失败",
+                                                                    hint: format!(
+                                                                        "协商确认原设计不可行但产品修订单建单失败：{e}。\
+                                                                         重放/复评自动重入（review.retrigger number={}）。",
+                                                                        issue.number
+                                                                    ),
+                                                                    mail_key: "board_upgrade",
+                                                                },
+                                                            );
+                                                            return Ok(true);
+                                                        }
+                                                    }
+                                                }
+                                                Ok(true) => {
+                                                    clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+                                                    director_takeover_or_close(
+                                                        deps,
+                                                        &issue,
+                                                        late_loop.as_ref(),
+                                                        "协商确认不可行且产品修订已穷尽（内部穷尽）",
+                                                        &reviewer,
+                                                        &human_mention,
+                                                    )
+                                                    .await
+                                                    .map_err(|e| e.to_string())?;
+                                                    return Ok(true);
+                                                }
+                                                Err(e) => {
+                                                    notify_selfheal_pending(
+                                                        deps,
+                                                        &issue,
+                                                        SelfhealPending {
+                                                            kind: "上溯判定失败",
+                                                            hint: format!("上溯记录查询失败：{e}。重放/复评自动重入。"),
+                                                            mail_key: "board_upgrade",
+                                                        },
+                                                    );
+                                                    return Ok(true);
+                                                }
+                                            }
+                                        }
+                                    },
+                                    Err(e) => {
+                                        notify_selfheal_pending(
+                                            deps,
+                                            &issue,
+                                            SelfhealPending {
+                                                kind: "协商环节故障",
+                                                hint: format!(
+                                                    "协商 LLM 调用失败（{e}）。修复环境后自动重入：\
+                                                     网关重启启动重放 / review.retrigger（number={}）。",
+                                                    issue.number
+                                                ),
+                                                mail_key: "board_upgrade",
+                                            },
+                                        );
+                                        return Ok(true);
+                                    }
+                                }
+                            }
+                            None => {
+                                notify_selfheal_pending(
+                                    deps,
+                                    &issue,
+                                    SelfhealPending {
+                                        kind: "协商·主 agent 未就绪",
+                                        hint: format!(
+                                            "主 agent 就绪后自动重入（review.retrigger number={}）。",
+                                            issue.number
+                                        ),
+                                        mail_key: "board_upgrade",
+                                    },
+                                );
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+                nemesis_board::ReworkAssessment::DevBlocked => {
+                    force_switch_worker = true;
+                    output.reasons.push(
+                        "worker 自评 dev_blocked（开发侧受阻：工具/环境/能力/方法）——本次重派强制换方法/换人。"
+                            .to_string(),
+                    );
+                }
+                nemesis_board::ReworkAssessment::Feasible => {}
+            }
+        }
+    }
+
     let unlimited = cfg.unlimited_mode;
+    // 升级阶梯/补救链流转重派标记：execute_remediation 返回
+    // ContinueRedispatch 的重派不是决策表 FAIL 预算内重派——重派评论
+    // 不得谎报「第 N/M 次重派」保险丝计数（BUG 2026-12-05「第 3/2 次」
+    // 溢出：next_round=round+1 无闸，阶梯流转蹭了预算语义）。
+    let mut ladder_flow_redispatch = false;
     let mut action = decide_review_action(
         output.verdict,
         round,
@@ -2241,9 +2486,9 @@ async fn review_issue(
     // （UNSURE 非 unlimited / FAIL 预算耗尽）不再盲停——经 execute_remediation
     // 归类缺口并沿动作阶梯尝试源头补救（AmendAcceptance / SpawnImplementation /
     // SpawnEnvironment / AutoReplan / NotifyOnly），同签名动作逐轮切换防循环；
-    // Authority（真·用户职权项）走 FallthroughPark 落 EscalateHuman 臂（该臂
-    // 同样发三通道异步通知）。安全硬墙（token_budget/deny/Freeze/estop）在各
-    // 臂照常截停，不受本链影响。
+    // Authority（判据/路线不可定位，决议二 2026-12-05 重定义）走升级阶梯
+    // （修判据 → 受限重规划 → 项目级推倒重来 → 烧尽冻结），不再「等人」。
+    // 安全硬墙（token_budget/deny/Freeze/estop）在各臂照常截停，不受本链影响。
     if action == ReviewAction::EscalateHuman {
         let rem_sig =
             nemesis_board::fail_streak::failure_signature(&anchor_results, &output.verdict);
@@ -2263,13 +2508,31 @@ async fn review_issue(
         match remediation::execute_remediation(&rem_ctx)? {
             remediation::RemediationOutcome::ActionTaken { .. }
             | remediation::RemediationOutcome::NotifyNonBlocking => {
-                fail_streaks.clear(issue_id);
+                clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
                 return Ok(true);
             }
             remediation::RemediationOutcome::ContinueRedispatch => {
                 action = ReviewAction::Redispatch;
+                ladder_flow_redispatch = true;
             }
-            remediation::RemediationOutcome::FallthroughPark => {}
+            // 技术总监机制计划批 5（终局后移）：决议二阶梯烧尽不再直接
+            // 终局——转技术总监审视整条工作链（修正链穷尽触发）。总监
+            // RemedyDispatched = 方案已落地主流程；Infeasible/Exhausted =
+            // 内外全穷尽 → 终局 + 通知；总监环节故障 = S 类自愈挂起。
+            remediation::RemediationOutcome::EscalationFrozen { .. } => {
+                clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+                director_takeover_or_close(
+                    deps,
+                    &issue,
+                    late_loop.as_ref(),
+                    "升级阶梯烧尽（修正链穷尽）",
+                    &reviewer,
+                    &human_mention,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                return Ok(true);
+            }
         }
     }
     // 原型里程碑单机器行为闸（触点体系 P3b）：语义评审给出收货/待人工
@@ -2295,7 +2558,7 @@ async fn review_issue(
             if estop_fuse_engaged(deps, issue_id, ParkedKind::Issue) {
                 return Ok(false);
             }
-            fail_streaks.clear(issue_id);
+            clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
             // （第 6 轮审计）：决策审计在收货**生效后**落
             // ——曾先记 auto_accept 再 settle，settle Err（? 传播）时审计已
             // 记「已自动收货」而状态仍 in_review，决策流视图出现从未生效
@@ -2322,32 +2585,50 @@ async fn review_issue(
                 &issue,
                 dispatches.last().map(|d| d.task_id.as_str()),
             );
-            // 接力确认闭合（D6A）：本次收货的是一单**未闭合**的接力轮交付
-            // （最新生命周期锚点是 dispatch marker）→ 落 relay_confirmed 系
-            // 统评论——上游交付经后继核验通过的凭证，同时是自继续计数的打
-            // 断锚点。无接力轮 / 已闭合（锚点=confirmed）/ reject 退回后上
-            // 游自纠收货（锚点=reject，接力没有确认任何东西）= no-op。
-            if relay_closure_due(&comments) {
-                let upstream = last_relay_upstream(&comments).unwrap_or_else(|| {
+            // 接力确认闭合（D6A）：本次收货的是一单**未闭合**接力轮的交付
+            // （最新轮 open）→ 关轮 + 落人读确认评论——上游交付经后继核验
+            // 通过的凭证，同时是自继续计数的打断锚点。无接力轮 / 已闭合
+            // （最新轮 confirmed / rejected——reject 退回后上游自纠收货，
+            // 接力没有确认任何东西）= no-op。best-effort：读/关失败不 `?`
+            // 中断已完成的收货（收货是既成事实，决策审计已在上方落）。
+            if let Ok(rounds) = store.list_relay_rounds(issue_id)
+                && relay_closure_due(&rounds)
+                && let Some(latest) = rounds.last()
+            {
+                let upstream = if latest.upstream.trim().is_empty() {
+                    // 迁移回落轮上游缺失 → 旧兜底同源（尾派发执行者）。
                     dispatches
                         .last()
                         .map(|d| d.worker_id.clone())
                         .unwrap_or_default()
-                });
-                store.add_comment(NewComment {
-                    issue_id,
-                    author: Actor::system("board-review"),
-                    content: format!(
-                        "{RELAY_CONFIRMED_MARKER}（接力确认闭合：上游 {upstream} 的交付经后继核验验收通过，本单收货）"
+                } else {
+                    latest.upstream.clone()
+                };
+                match store.close_relay_round(
+                    latest.id,
+                    nemesis_board::RelayRoundState::Confirmed,
+                    NewComment {
+                        issue_id,
+                        author: Actor::system("board-review"),
+                        content: format!(
+                            "✅ 接力确认闭合：上游 {upstream} 的交付经后继核验验收通过，本单收货"
+                        ),
+                        parent_id: None,
+                        ctype: CommentType::System,
+                    },
+                ) {
+                    Ok(Some(_)) => {
+                        info!("[BoardReview] issue {issue_id} 接力确认闭合（上游 {upstream}）")
+                    }
+                    Ok(None) => {} // 并发闭合竞态：轮已被关，不落评论
+                    Err(e) => warn!(
+                        "[BoardReview] issue {issue_id} 接力确认闭合落账失败（收货不受影响）：{e}"
                     ),
-                    parent_id: None,
-                    ctype: CommentType::System,
-                })?;
-                info!("[BoardReview] issue {issue_id} 接力确认闭合（上游 {upstream}）");
+                }
             }
         }
         ReviewAction::SuggestManual => {
-            fail_streaks.clear(issue_id);
+            clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
             record_auto_decide(
                 deps,
                 issue_id,
@@ -2374,48 +2655,26 @@ async fn review_issue(
             // worker 入口拒接原样退回，换节点也不解（会话键收敛同一
             // worker 是派发语义），只有人工裁决能解开（调大预算 / 新建
             // 会话 / 改派发语义）。unlimited 放大的是重派次数，不是预算。
-            if latest_fail_class(&comments) == Some("token_budget") {
-                fail_streaks.clear(issue_id);
-                // U-A：停车现场落盘（verdict_chain 全程链）。
-                let handoff_note = park_with_handoff(
+            if resolve_latest_fail_class(&dispatches, &comments) == Some("token_budget") {
+                clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+                // 技术总监机制计划批 5（预算熔断的位置）：token 预算熔断
+                // 不再直接终局——预算烧尽 ≠ 机制穷尽。转技术总监审视
+                //（修正链中断型触发）：总监判「预算配置不足」→ Exhausted
+                // 终局 + 通知调预算（原止损语义由总监结论承担）；总监判
+                //「任务本身不可解」→ Infeasible 终局；总监有方案 → 落地。
+                warn!(
+                    "[BoardReview] issue {issue_id} 会话 token 预算熔断 → 技术总监介入（修正链中断审视）"
+                );
+                director_takeover_or_close(
                     deps,
-                    &issue.number,
-                    issue_id,
-                    nemesis_board::handoff::HandoffSpec {
-                        stop_kind: "budget",
-                        suggested_action: "manual_check",
-                        hint: "worker 会话 token 预算耗尽（资源闸，重派会被入口拒接原样退回、换节点也不解）：调大 agents.defaults.session_token_budget 或新建会话后重新派发".into(),
-                        resume_entry: "review.retrigger（number=NB-x，修好后复评）/ issue.dispatch（新会话重派）".into(),
-                        environment: last_dispatch_env(&dispatches),
-                        attempted: vec![serde_json::json!({
-                            "action": "redispatch",
-                            "result": "worker 入口预算闸拒接（fail_class=token_budget）",
-                        })],
-                    },
-                );
-                let comment = format!(
-                    "{}💰 会话 token 预算耗尽：worker 会话累计用量已达 \
-                     agents.defaults.session_token_budget 上限，已停止自动重派，请人工裁决（调大预算或新建会话后重新派发/复评）。{handoff_note}",
-                    human_mention
-                );
-                store.add_comment(NewComment {
-                    issue_id,
-                    author: reviewer.clone(),
-                    content: comment,
-                    parent_id: None,
-                    ctype: CommentType::Comment,
-                })?;
-                record_auto_decide(
-                    deps,
-                    issue_id,
-                    "escalate_human",
-                    output.verdict.as_str(),
-                    serde_json::json!({
-                        "round": round,
-                        "reason": "token_budget",
-                    }),
-                );
-                warn!("[BoardReview] issue {issue_id} 会话 token 预算耗尽 → 停止重派转人工");
+                    &issue,
+                    late_loop.as_ref(),
+                    "会话 token 预算熔断（修正链中断）",
+                    &reviewer,
+                    &human_mention,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
                 return Ok(true);
             }
             // 需求级挑战块臂（挑战回路计划批 2；优先于旧 worker_loop marker
@@ -2447,21 +2706,31 @@ async fn review_issue(
                         // 审计 + 回停车态——确认块不是新挑战，不重开链、不建
                         // 修订单、不经 intake 时效门；intent 已变 = 单据被
                         // 修订过 → 清账重开，挑战照常走下方受理门。
-                        let mut gate_ledger =
-                            nemesis_board::ChallengeChainLedger::load(&deps.workspace);
+                        // gate 机器事实在 board.db `challenge_gate` 表（批 4
+                        // 评论去 IPC 化）；查库失败 = 按入口开放继续（挑战
+                        // 书照常受理，不因护栏面故障吞掉真挑战）。
                         let gate_target = dispatches.last().map(|d| d.worker_id.clone());
                         let gate_intent = nemesis_board::intent_fingerprint_of_issue(
                             &issue,
                             gate_target.as_deref(),
                         );
-                        if let Some(gate) = gate_ledger.gate_of(issue_id) {
+                        let gate = match store.challenge_gate_of(issue_id) {
+                            Ok(gate) => gate,
+                            Err(e) => {
+                                warn!(
+                                    "[BoardReview] issue {issue_id} 入口关闭记录读取失败，按入口开放继续：{e}"
+                                );
+                                None
+                            }
+                        };
+                        if let Some(gate) = gate {
                             if gate.intent_hash == gate_intent {
-                                let confirm_prefix = "⛔ 挑战确认（入口关闭期）";
+                                // 确认序号 = 决策审计行计数 + 1（批 4 评论去
+                                // IPC 化：此前数「⛔ 挑战确认」评论——通知文案
+                                // 成了机器契约；确认动作本就每次必落审计行，
+                                // 同一事实同一解析）。
                                 let confirm_seq = store
-                                    .list_comments(issue_id)?
-                                    .iter()
-                                    .filter(|c| c.content.contains(confirm_prefix))
-                                    .count()
+                                    .count_auto_decide(issue_id, CHALLENGE_CONFIRM_LOGGED)?
                                     + 1;
                                 let _ = store.transition_issue(
                                     issue_id,
@@ -2472,7 +2741,7 @@ async fn review_issue(
                                     issue_id,
                                     author: reviewer.clone(),
                                     content: format!(
-                                        "{confirm_prefix}第 {confirm_seq} 次 | chains={} | intent 未变\n\
+                                        "⛔ 挑战确认（入口关闭期）第 {confirm_seq} 次 | chains={} | intent 未变\n\
                                          本单挑战入口已关闭（终结挑战链 {} 条达上限，矛盾未解且需求未变）。\
                                          本次挑战按关闭期确认记账：不重开链、不建修订单。\
                                          人工修订单据（描述/验收标准/派发目标变化）后入口自动重开。",
@@ -2484,13 +2753,15 @@ async fn review_issue(
                                 record_auto_decide(
                                     deps,
                                     issue_id,
-                                    "challenge_confirm_logged",
+                                    CHALLENGE_CONFIRM_LOGGED,
                                     output.verdict.as_str(),
                                     serde_json::json!({
                                         "round": round,
                                         "confirm_seq": confirm_seq,
                                         "chains": gate.chains,
                                         "type": block.challenge_type.as_str(),
+                                        "gap_kind": "requirement_conflict",
+                                        "disposition": "freeze:escalation_exhausted",
                                     }),
                                 );
                                 warn!(
@@ -2498,11 +2769,25 @@ async fn review_issue(
                                 );
                                 return Ok(true);
                             }
-                            gate_ledger.clear_gate(issue_id);
+                            // （恢复统一入口批 3）挑战闸重开是评审漏斗内协议
+                            //（estop 检查点①之后才可达，天然被守卫链覆盖），
+                            // 刻意不走 request_resume——接线表见 resume.rs 模块头。
+                            // 清账失败不吞挑战：旧锚 intent 已不匹配（消费面
+                            // 一律先比对 intent），残留行等同入口开放，本次
+                            // 挑战照常走受理门。
+                            if let Err(e) = store.clear_challenge_gate(issue_id) {
+                                warn!(
+                                    "[BoardReview] issue {issue_id} 入口关闭记录清账失败（旧锚已失效，等同开放）：{e}"
+                                );
+                            }
                             warn!(
                                 "[BoardReview] issue {issue_id} intent 指纹变化（单据被修订）：挑战入口重开（gate 清账）"
                             );
                         }
+                        // 链史账本：物种二闸 / 项目链数闸的判据源（入口关闭
+                        // 记录不在此账本——已迁 board.db `challenge_gate` 表）。
+                        let chain_ledger =
+                            nemesis_board::ChallengeChainLedger::load(&deps.workspace);
                         // hash 解析（intake 时效门 IO 组装）：file: 双根
                         // （主 workspace ∪ 项目档案目录——锚点双检同款）读
                         // 字节现算；issue: → 单据文本（描述+验收标准）现算；
@@ -2555,7 +2840,7 @@ async fn review_issue(
                                             .map(|c| c.source.clone())
                                             .collect();
                                         let species_two_hit =
-                                            gate_ledger.all_chains().iter().any(|c| {
+                                            chain_ledger.all_chains().iter().any(|c| {
                                                 c.source_issue_id == issue_id
                                                     && c.repro_passed == Some(true)
                                                     && c.constraint_sources
@@ -2576,7 +2861,7 @@ async fn review_issue(
                                             record_auto_decide(
                                                 deps,
                                                 issue_id,
-                                                "challenge_species_two_gate",
+                                                CHALLENGE_SPECIES_TWO_GATE,
                                                 output.verdict.as_str(),
                                                 serde_json::json!({
                                                     "round": round,
@@ -2597,7 +2882,7 @@ async fn review_issue(
                                         if cfg.challenge.max_chains_per_project > 0
                                             && issue.project_id.is_some()
                                         {
-                                            let project_chains: Vec<_> = gate_ledger
+                                            let project_chains: Vec<_> = chain_ledger
                                                 .all_chains()
                                                 .into_iter()
                                                 .filter(|c| c.is_terminal())
@@ -2613,7 +2898,11 @@ async fn review_issue(
                                             if project_terminal as u32
                                                 >= cfg.challenge.max_chains_per_project
                                             {
-                                                fail_streaks.clear(issue_id);
+                                                clear_issue_ledgers(
+                                                    &mut fail_streaks,
+                                                    &deps.home,
+                                                    issue_id,
+                                                );
                                                 let chain_summary = project_chains
                                                     .iter()
                                                     .map(|c| {
@@ -2632,61 +2921,51 @@ async fn review_issue(
                                                     })
                                                     .collect::<Vec<_>>()
                                                     .join("\n");
-                                                let handoff_note = park_with_handoff(
+                                                // T 类终局（终局收口 goal 批 1）：项目级
+                                                // 挑战链数达上限 = 项目内需求矛盾经多轮
+                                                // 挑战确认仍无法收敛——系统把招用完后
+                                                // 唯一缺的是「要不要继续投入」的裁决 →
+                                                // 终局 + 项目级诊断包进缺口评论，用户
+                                                // 逐单修订后可重派/复评（再战途径）。
+                                                terminal_close_issue(
                                                     deps,
-                                                    &issue.number,
-                                                    issue_id,
-                                                    nemesis_board::handoff::HandoffSpec {
-                                                        stop_kind: "challenge_project_chain_limit",
-                                                        suggested_action: "manual_check",
-                                                        hint: format!(
-                                                            "项目级挑战链数达上限（{project_terminal}/{}），全局乒乓总量兜底触发：核查项目内需求矛盾或调整 board.challenge.max_chains_per_project 后重派",
+                                                    &issue,
+                                                    TerminalClosure {
+                                                        gap_kind: "requirement_conflict",
+                                                        gap_label: "项目级挑战链数超限（需求矛盾不收敛）",
+                                                        gap_detail: format!(
+                                                            "本项目累计终结挑战链 {project_terminal} 条已达上限（{}）——\
+                                                             项目级乒乓总量兜底触发，挑战不再开新链。\n\n\
+                                                             ### 项目级诊断包\n\
+                                                             - 本次受质疑约束源：{}\n\
+                                                             - 本次修订方向：{}\n\
+                                                             - 项目既有终结链：\n{chain_summary}",
+                                                            cfg.challenge.max_chains_per_project,
+                                                            challenge_sources.join("、"),
+                                                            block.proposal,
+                                                        ),
+                                                        tried: format!(
+                                                            "项目终结链 {project_terminal} >= board.challenge.max_chains_per_project 上限 {}；\
+                                                             逐单修订是项目主权，自动流程不可代行",
                                                             cfg.challenge.max_chains_per_project
                                                         ),
-                                                        resume_entry:
-                                                            "issue.dispatch（单据修订后重派）/ review.retrigger（复评）"
-                                                                .into(),
-                                                        environment: last_dispatch_env(&dispatches),
-                                                        attempted: vec![serde_json::json!({
-                                                            "action": "challenge_project_chain_gate",
-                                                            "result": format!(
-                                                                "项目终结链 {project_terminal} >= 上限 {}",
-                                                                cfg.challenge.max_chains_per_project
-                                                            ),
-                                                        })],
+                                                        resume_hint: "核查项目内需求矛盾（逐单修订单据）或调整 \
+                                                             board.challenge.max_chains_per_project 后 issue.dispatch \
+                                                             重派 / review.retrigger（number=NB-x）复评",
+                                                        mention: human_mention.to_string(),
+                                                        mail_key: "board_upgrade",
+                                                        audit_extra: serde_json::json!({
+                                                            "disposition": "terminal:challenge_project_chain_limit",
+                                                            "action": CHALLENGE_PROJECT_CHAIN_GATE,
+                                                            "round": round,
+                                                            "type": block.challenge_type.as_str(),
+                                                            "project_terminal_chains": project_terminal,
+                                                            "max_chains_per_project": cfg.challenge.max_chains_per_project,
+                                                        }),
                                                     },
                                                 );
-                                                store.add_comment(NewComment {
-                                                    issue_id,
-                                                    author: reviewer.clone(),
-                                                    content: format!(
-                                                        "{human_mention}⛔ 挑战拒绝（项目链数超限）：本项目累计终结挑战链 {project_terminal} 条已达上限（{}）——项目级乒乓总量兜底触发，挑战直接落人工诊断包。\n\n\
-                                                         ### 项目级诊断包\n\
-                                                         - 本次受质疑约束源：{}\n\
-                                                         - 本次修订方向：{}\n\
-                                                         - 项目既有终结链：\n{chain_summary}\n\n\
-                                                         请人工核查项目内需求矛盾（逐单修订）或调整 board.challenge.max_chains_per_project。{handoff_note}",
-                                                        cfg.challenge.max_chains_per_project,
-                                                        challenge_sources.join("、"),
-                                                        block.proposal,
-                                                    ),
-                                                    parent_id: None,
-                                                    ctype: CommentType::Comment,
-                                                })?;
-                                                record_auto_decide(
-                                                    deps,
-                                                    issue_id,
-                                                    "challenge_project_chain_gate",
-                                                    output.verdict.as_str(),
-                                                    serde_json::json!({
-                                                        "round": round,
-                                                        "type": block.challenge_type.as_str(),
-                                                        "project_terminal_chains": project_terminal,
-                                                        "max_chains_per_project": cfg.challenge.max_chains_per_project,
-                                                    }),
-                                                );
                                                 warn!(
-                                                    "[BoardReview] issue {issue_id} 项目链数超限（{project_terminal} 条）→ 挑战转人工诊断包不建链"
+                                                    "[BoardReview] issue {issue_id} 项目链数超限（{project_terminal} 条）→ 终局收口（需求矛盾不收敛）"
                                                 );
                                                 return Ok(true);
                                             }
@@ -2695,13 +2974,17 @@ async fn review_issue(
                                         // 源单 + 建修订单 + 自动派发——停车体保留为
                                         // 建单失败时的正确降级（受理语义已成立：
                                         // 需求矛盾确认，重派无意义）。
-                                        fail_streaks.clear(issue_id);
+                                        clear_issue_ledgers(
+                                            &mut fail_streaks,
+                                            &deps.home,
+                                            issue_id,
+                                        );
                                         match crate::board_review::amendment::accept_and_create_amendment_order(deps, &issue, &block) {
                                         Ok(order_number) => {
                                             record_auto_decide(
                                                 deps,
                                                 issue_id,
-                                                "challenge_amendment_created",
+                                                CHALLENGE_AMENDMENT_CREATED,
                                                 output.verdict.as_str(),
                                                 serde_json::json!({
                                                     "round": round,
@@ -2721,55 +3004,38 @@ async fn review_issue(
                                             );
                                         }
                                     }
-                                        // 降级停车（批 2 形态原样保留）。
-                                        let handoff_note = park_with_handoff(
-                                        deps,
-                                        &issue.number,
-                                        issue_id,
-                                        nemesis_board::handoff::HandoffSpec {
-                                            stop_kind: "challenge_accepted",
-                                            suggested_action: "manual_check",
-                                            hint: format!(
-                                                "需求级挑战受理（修订方向：{}）：执行方申报约束冻结 × 验收矛盾并出示可复现证据——单据需要修订而非重做；修订后 issue.dispatch 重派",
-                                                block.proposal
-                                            ),
-                                            resume_entry:
-                                                "issue.dispatch（单据修订后重派）/ review.retrigger（复评）"
-                                                    .into(),
-                                            environment: last_dispatch_env(&dispatches),
-                                            attempted: vec![serde_json::json!({
-                                                "action": "challenge",
-                                                "result": format!(
-                                                    "requirement_conflict 受理：{}",
-                                                    block.proposal
+                                        // S 类挂起（终局收口 goal 批 1）：挑战已受理
+                                        //（需求矛盾确认，重派无意义）但修订单建单
+                                        // 失败——多为建单链路瞬态故障。恢复全自动：
+                                        // 重放/复评重入评审 → 挑战重检 → 修订单重建
+                                        // 重试。不落任何 auto_decide（结论态会把重放
+                                        // 挡在门外=自愈死锁）；不写 handoff 档案。
+                                        notify_selfheal_pending(
+                                            deps,
+                                            &issue,
+                                            SelfhealPending {
+                                                kind: "挑战已受理·修订单建单失败",
+                                                hint: format!(
+                                                    "执行方对需求级矛盾出示了可复现证据（修订方向：{}），\
+                                                     受理成立但修订单建单失败。重放/复评自动重入：网关重启启动重放 / \
+                                                     review.retrigger（number={}）→ 挑战重检 → 修订单重建",
+                                                    block.proposal, issue.number
                                                 ),
-                                            })],
-                                        },
-                                    );
-                                        let comment = format!(
-                                            "{}📋 挑战受理：执行方对需求级矛盾出示了可复现证据（修订方向：{}），已停止自动重派。本单需要的是单据修订而非继续重做——请人工修订单据后重新派发。{handoff_note}",
-                                            human_mention, block.proposal
+                                                mail_key: "board_upgrade",
+                                            },
                                         );
                                         store.add_comment(NewComment {
                                             issue_id,
                                             author: reviewer.clone(),
-                                            content: comment,
+                                            content: format!(
+                                                "{}📋 挑战受理（修订方向：{}）：执行方对需求级矛盾出示了可复现证据，已停止自动重派。修订单建单暂未成功（多为建单链路瞬态故障）——本单已挂起自动处理，网关重启启动重放或 review.retrigger（number=NB-N）会自动重入挑战受理并重试建单，无需人工介入。",
+                                                human_mention, block.proposal
+                                            ),
                                             parent_id: None,
                                             ctype: CommentType::Comment,
                                         })?;
-                                        record_auto_decide(
-                                            deps,
-                                            issue_id,
-                                            "challenge_accepted",
-                                            output.verdict.as_str(),
-                                            serde_json::json!({
-                                                "round": round,
-                                                "type": block.challenge_type.as_str(),
-                                                "proposal": block.proposal,
-                                            }),
-                                        );
                                         warn!(
-                                            "[BoardReview] issue {issue_id} 需求级挑战受理 → 停车待单据修订"
+                                            "[BoardReview] issue {issue_id} 需求级挑战受理 → 修订单建单失败，挂起等自动重入（不停车等人）"
                                         );
                                         return Ok(true);
                                     } // 'species_gate：物种二 break 落此——跳过受理与 capability_gap 留痕，直接掉出挑战臂落执行轨道
@@ -2795,7 +3061,7 @@ async fn review_issue(
                                     record_auto_decide(
                                         deps,
                                         issue_id,
-                                        "challenge_accepted",
+                                        CHALLENGE_ACCEPTED,
                                         output.verdict.as_str(),
                                         serde_json::json!({
                                             "round": round,
@@ -2832,7 +3098,10 @@ async fn review_issue(
                                     ),
                                     nemesis_board::IntakeVerdict::Accept => unreachable!(),
                                 };
-                                store.add_comment(NewComment {
+                                // 弹回落板走 add_challenge_nudge（批 4：评论
+                                // 照落 + 载荷行 upsert——dispatch 注入面读表
+                                // 不再扫评论；评论只是人读镜像）。
+                                store.add_challenge_nudge(NewComment {
                                     issue_id,
                                     author: reviewer.clone(),
                                     content: nemesis_board::render_challenge_reject_notice(
@@ -2846,7 +3115,7 @@ async fn review_issue(
                                 record_auto_decide(
                                     deps,
                                     issue_id,
-                                    "challenge_rejected",
+                                    CHALLENGE_REJECTED,
                                     output.verdict.as_str(),
                                     serde_json::json!({
                                         "round": round,
@@ -2861,7 +3130,9 @@ async fn review_issue(
                         }
                     }
                     nemesis_board::ChallengeIntake::Malformed(why) => {
-                        store.add_comment(NewComment {
+                        // 格式弹回落板走 add_challenge_nudge（同上：载荷行 =
+                        // dispatch 注入面，评论 = 人读镜像）。
+                        store.add_challenge_nudge(NewComment {
                             issue_id,
                             author: reviewer.clone(),
                             content: nemesis_board::render_challenge_malformed_notice(
@@ -2874,9 +3145,9 @@ async fn review_issue(
                         record_auto_decide(
                             deps,
                             issue_id,
-                            "challenge_rejected",
+                            CHALLENGE_REJECTED,
                             output.verdict.as_str(),
-                            serde_json::json!({ "round": round, "reason": "malformed", "detail": why }),
+                            serde_json::json!({ "round": round, "reason": CHALLENGE_REJECT_REASON_MALFORMED, "detail": why }),
                         );
                         warn!(
                             "[BoardReview] issue {issue_id} 挑战块格式不合法 → 弹回伴随重发修正版模板（marker 前缀 = 轮次绑定注入载体）+ fall through 既有处置"
@@ -2917,9 +3188,12 @@ async fn review_issue(
                 //（声明文本已预提取——块不被静默吞掉）。
                 .or(challenge_disabled_marker)
             {
-                fail_streaks.clear(issue_id);
+                clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
                 if lastcall_eligible {
-                    store.add_comment(NewComment {
+                    // 通牒落板走 add_challenge_nudge（载荷行 = dispatch 注入
+                    // 面；通牒史闩 = CHALLENGE_LASTCALL 审计行，批 4 起评论
+                    // 不再被机器消费）。
+                    store.add_challenge_nudge(NewComment {
                         issue_id,
                         author: reviewer.clone(),
                         content: nemesis_board::render_lastcall_comment(
@@ -2932,7 +3206,7 @@ async fn review_issue(
                     record_auto_decide(
                         deps,
                         issue_id,
-                        "challenge_lastcall",
+                        CHALLENGE_LASTCALL,
                         output.verdict.as_str(),
                         serde_json::json!({
                             "round": round,
@@ -2986,61 +3260,25 @@ async fn review_issue(
                             warn!(
                                 "[BoardReview] issue {issue_id} worker 循环升级标记 → 升级报告后继续重派（零停车）"
                             );
+                            ladder_flow_redispatch = true;
                         }
-                        remediation::RemediationOutcome::FallthroughPark => {
-                            // U-A：停车现场落盘（兜底臂：loop_declared 非空通常不会落 Authority）。
-                            let handoff_note = park_with_handoff(
-                                deps,
-                                &issue.number,
-                                issue_id,
-                                nemesis_board::handoff::HandoffSpec {
-                                    stop_kind: "worker_loop",
-                                    suggested_action: "manual_check",
-                                    hint: format!(
-                                        "worker 自报同一问题反复重派无解（卡点：{marker}）——执行方喊停是比失败计数更强的信号：换方法/换人/修需求书后再续"
-                                    ),
-                                    resume_entry:
-                                        "issue.dispatch（换条件重派）/ review.retrigger（复评）"
-                                            .into(),
-                                    environment: last_dispatch_env(&dispatches),
-                                    attempted: vec![serde_json::json!({
-                                        "action": "redispatch",
-                                        "result": format!("worker 循环升级标记（卡点：{marker}）"),
-                                    })],
-                                },
+                        remediation::RemediationOutcome::EscalationFrozen { detail } => {
+                            // 技术总监机制计划批 5（终局后移）：阶梯烧尽不再
+                            // 终局——转技术总监审视整条工作链。
+                            warn!(
+                                "[BoardReview] issue {issue_id} worker 循环声明 → 升级阶梯烧尽（{detail}）→ 转总监"
                             );
-                            let comment = format!(
-                                "{}🛑 worker 循环升级：执行方在交付中声明同一问题反复重派无解（卡点：{marker}），已停止自动重派，请人工裁决（换方法/换人/修需求书后重新派发或复评）。{handoff_note}",
-                                human_mention
-                            );
-                            store.add_comment(NewComment {
-                                issue_id,
-                                author: reviewer.clone(),
-                                content: comment,
-                                parent_id: None,
-                                ctype: CommentType::Comment,
-                            })?;
-                            record_auto_decide(
-                                deps,
-                                issue_id,
-                                "escalate_human",
-                                output.verdict.as_str(),
-                                serde_json::json!({
-                                    "round": round,
-                                    "reason": "worker_loop_marker",
-                                    "note": marker,
-                                }),
-                            );
-                            remediation::emit_remediation_alert(
+                            clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+                            director_takeover_or_close(
                                 deps,
                                 &issue,
-                                remediation::GapClass::Authority,
-                                remediation::RemediationAction::NotifyOnly,
-                                &format!("worker 循环升级标记（卡点：{marker}）"),
-                            );
-                            warn!(
-                                "[BoardReview] issue {issue_id} worker 循环升级标记 → 停止重派转人工"
-                            );
+                                late_loop.as_ref(),
+                                "worker 循环声明阶梯烧尽（修正链穷尽）",
+                                &reviewer,
+                                &human_mention,
+                            )
+                            .await
+                            .map_err(|e| e.to_string())?;
                             return Ok(true);
                         }
                     }
@@ -3075,7 +3313,7 @@ async fn review_issue(
                 // （retrigger 不清账），存量 count≥3 仍在账——人工修好后
                 // 首轮同签名失败即刻再熔断，「人工处理后清零复评」的承诺
                 // 在此路径落空，人工修复零重派预算。
-                fail_streaks.clear(issue_id);
+                clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
                 // 零停车升级行动链（批5）：同因熔断不再盲停——若有结构性缺口
                 // 信号（Plan / Implementation / Environment），按动作阶梯切入
                 // 源头补救（逐轮切换防重复空转）；Authority（无结构缺口）走既有
@@ -3111,63 +3349,24 @@ async fn review_issue(
                         warn!(
                             "[BoardReview] issue {issue_id} 同因熔断（签名 {streak_signature} × {n}）→ 升级报告后继续重派（零停车）"
                         );
+                        ladder_flow_redispatch = true;
                     }
-                    remediation::RemediationOutcome::FallthroughPark => {
-                        // C：熔断评论 + 审计 extra 带最后一轮评审理由；U-A：停车现场落盘。
-                        let handoff_note = park_with_handoff(
-                            deps,
-                            &issue.number,
-                            issue_id,
-                            nemesis_board::handoff::HandoffSpec {
-                                stop_kind: "fail_streak",
-                                suggested_action: "manual_check",
-                                hint: format!(
-                                    "同一失败签名「{streak_signature}」连续 {n} 轮未通过（无收敛重派）：人工核查交付/环境后复评或手动重派（清零计数）"
-                                ),
-                                resume_entry: "review.retrigger（number=NB-x，人工处理后清零复评）"
-                                    .into(),
-                                environment: last_dispatch_env(&dispatches),
-                                attempted: vec![serde_json::json!({
-                                    "action": "redispatch",
-                                    "result": format!("同因熔断：签名 {streak_signature} 连续 {n} 轮"),
-                                })],
-                            },
+                    remediation::RemediationOutcome::EscalationFrozen { detail } => {
+                        // 技术总监机制计划批 5（终局后移）：阶梯烧尽不再终局。
+                        warn!(
+                            "[BoardReview] issue {issue_id} 同因熔断（签名 {streak_signature} × {n}）→ 升级阶梯烧尽（{detail}）→ 转总监"
                         );
-                        let mut comment = format!(
-                            "{}⛔ 同因熔断：同一失败签名已连续 {n} 轮未通过（签名：{streak_signature}），已停止重派，请人工裁决（人工处理后自动复评/手动重派会清零计数）。\n{handoff_note}",
-                            human_mention
-                        );
-                        append_reasons_unless_gapped(&mut comment, &output);
-                        store.add_comment(NewComment {
-                            issue_id,
-                            author: reviewer.clone(),
-                            content: comment,
-                            parent_id: None,
-                            ctype: CommentType::Comment,
-                        })?;
-                        record_auto_decide(
-                            deps,
-                            issue_id,
-                            "escalate_human",
-                            output.verdict.as_str(),
-                            serde_json::json!({
-                                "round": round,
-                                "reason": "fail_signature_streak",
-                                "signature": streak_signature,
-                                "streak": n,
-                                "reasons": render_reasons(&output.reasons),
-                            }),
-                        );
-                        remediation::emit_remediation_alert(
+                        clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+                        director_takeover_or_close(
                             deps,
                             &issue,
-                            remediation::GapClass::Authority,
-                            remediation::RemediationAction::NotifyOnly,
-                            &format!("同因熔断：签名「{streak_signature}」连续 {n} 轮未通过"),
-                        );
-                        warn!(
-                            "[BoardReview] issue {issue_id} 同因熔断：签名「{streak_signature}」连续 {n} 轮 → 转人工不重派"
-                        );
+                            late_loop.as_ref(),
+                            "同因熔断阶梯烧尽（修正链穷尽）",
+                            &reviewer,
+                            &human_mention,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
                         return Ok(true);
                     }
                 }
@@ -3181,15 +3380,14 @@ async fn review_issue(
             // 最早第 2 拍失败起（round>=1）无论签名形态都落**——sig-arm
             // 旧边沿（Continue(2) 最小只能在 round 1 成立）被 round>=1 完
             // 全包含；本拍之后的那次重派组装时由 dispatch 读走注入提示词。
-            // 闩 = 评论流扫 CHALLENGE_NUDGE_MARKER（诱导评论前缀）——
-            // worker 无视重发只制造噪声，熔断臂（≥3）仍在上方先行 return
-            // 兜底；UNSURE 闸独立收敛不受影响。
+            // 闩 = `challenge_nudge` 载荷行在场即已诱导（批4-5 评论去
+            // IPC 化：此前扫评论 content 含 marker——通知文案成了机器契约；
+            // 落板动作本就同步 upsert 载荷行，同一事实同一落点）。读失败
+            // 容忍同旧。worker 无视重发只制造噪声，熔断臂（≥3）仍在上方
+            // 先行 return 兜底；UNSURE 闸独立收敛不受影响。
             let already_induced = store
-                .list_comments(issue_id)
-                .map(|cs| {
-                    cs.iter()
-                        .any(|c| c.content.contains(nemesis_board::CHALLENGE_NUDGE_MARKER))
-                })
+                .challenge_nudge_of(issue_id)
+                .map(|n| n.is_some())
                 .unwrap_or(false);
             if cfg.challenge.enabled
                 && output.verdict == nemesis_board::review::ReviewVerdict::Fail
@@ -3200,7 +3398,7 @@ async fn review_issue(
                 // 不受轮次绑定（None = 扫全量）。
                 let last_declaration =
                     detect_worker_loop_marker(store, issue_id, deps.identity.node_id(), None)?;
-                store.add_comment(NewComment {
+                store.add_challenge_nudge(NewComment {
                     issue_id,
                     author: Actor::system("board-review"),
                     content: nemesis_board::render_nudge_comment(
@@ -3239,74 +3437,74 @@ async fn review_issue(
                 // 字节不变）：同因 UNSURE 达闸不再直接停车——先派后继节点
                 // 接力确认上游交付（D4/D5A/D8B/D9A），无后继走自继续阶梯
                 // （D5 用户补充），自继续打满停车（D10）。真相源：
-                // docs/PLAN/2026-12-01_看板接力确认机制.md。
+                // 2026-12-01_看板评审UNSURE根修与接力确认机制交付报告。
                 // （target, is_self_relay, round）。
                 let mut relay_plan: Option<(String, bool, usize)> = None;
                 if cfg.relay.enabled {
+                    let relay_rounds = store.list_relay_rounds(issue_id).unwrap_or_default();
                     let relay_comments = store.list_comments(issue_id).unwrap_or_default();
-                    let self_count = count_consecutive_self_relay(&relay_comments);
+                    let self_count = count_consecutive_self_relay(&relay_rounds, &relay_comments);
                     match relay_branch(
                         pick_relay_target(deps, &issue, &dispatches),
                         self_count,
                         cfg.relay.self_relay_max,
                     ) {
                         RelayBranch::Exhausted => {
-                            // D10 兜底：自继续打满停车（走既有 park 收口，
-                            // stop_kind 诚实分型 relay_exhausted；U-A 档案照落）。
-                            fail_streaks.clear(issue_id);
-                            let handoff_note = park_with_handoff(
+                            // D10 兜底 + 决议二升级（2026-12-05「不允许有人裁」）：
+                            // 自继续打满不再停车等人——UNSURE 域 = 判据不可判定，
+                            // 沿 restricted 升级阶梯上溯（仅修判据一级，重规划不修
+                            // 判据且本域下方无重派波；烧尽即冻结）。旧
+                            // relay_exhausted 停车臂（stop_kind 归一批2）废除。
+                            clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+                            let rem_ctx = remediation::RemediationContext {
                                 deps,
-                                &issue.number,
-                                issue_id,
-                                nemesis_board::handoff::HandoffSpec {
-                                    stop_kind: "relay_exhausted",
-                                    suggested_action: "manual_check",
-                                    hint: format!(
-                                        "接力确认自继续已打满（连续 {self_count} 轮自继续仍无法定案，上限 {}）——换人验证与自愈均已尝试，卡点只有人能解",
-                                        cfg.relay.self_relay_max
-                                    ),
-                                    resume_entry:
-                                        "review.retrigger（number=NB-x，人工处理后清零复评）".into(),
-                                    environment: last_dispatch_env(&dispatches),
-                                    attempted: vec![serde_json::json!({
-                                        "action": "relay",
-                                        "result": format!(
-                                            "无可换后继，原 worker 自继续 {self_count} 轮（上限 {}）",
-                                            cfg.relay.self_relay_max
-                                        ),
-                                    })],
-                                },
-                            );
-                            record_auto_decide(
-                                deps,
-                                issue_id,
-                                "escalate_human",
-                                output.verdict.as_str(),
-                                serde_json::json!({
-                                    "round": n,
-                                    "reason": "relay_exhausted",
-                                    "self_relay_count": self_count,
-                                    "threshold": max_unsure,
-                                    "reasons": render_reasons(&output.reasons),
-                                }),
-                            );
-                            let mut comment = format!(
-                                "{}🤝 接力确认自继续已打满：无可换后继，原 worker 已连续 {self_count} 轮带前轮基础自继续仍无法定案（上限 {}），已停止自动接力，请人工裁决（人工处理后自动复评/手动重派会清零计数）。\n{handoff_note}",
-                                human_mention, cfg.relay.self_relay_max
-                            );
-                            append_reasons_unless_gapped(&mut comment, &output);
-                            store.add_comment(NewComment {
-                                issue_id,
-                                author: reviewer.clone(),
-                                content: comment,
-                                parent_id: None,
-                                ctype: CommentType::Comment,
-                            })?;
-                            warn!(
-                                "[BoardReview] issue {issue_id} 接力自继续打满（{self_count} 轮，上限 {}）→ 转人工",
-                                cfg.relay.self_relay_max
-                            );
-                            return Ok(true);
+                                cfg: &cfg,
+                                issue: &issue,
+                                output: &output,
+                                comments: &comments,
+                                reviewer: &reviewer,
+                                human_mention: &human_mention,
+                                round,
+                                worker_report: &worker_report,
+                                signature: &streak_signature,
+                                loop_note: None,
+                            };
+                            match remediation::execute_remediation(&rem_ctx)? {
+                                remediation::RemediationOutcome::ActionTaken { action, detail } => {
+                                    info!(
+                                        "[BoardReview] issue {issue_id} 接力自继续打满 → restricted 升级阶梯 {}（{detail}）",
+                                        action.as_str()
+                                    );
+                                    return Ok(true);
+                                }
+                                // restricted 阶梯只产 ActionTaken（修订 rung 成功）
+                                // 与 EscalationFrozen（烧尽冻结）两态；其余为防御臂。
+                                remediation::RemediationOutcome::NotifyNonBlocking
+                                | remediation::RemediationOutcome::ContinueRedispatch => {
+                                    warn!(
+                                        "[BoardReview] issue {issue_id} 接力自继续打满 → restricted 阶梯防御臂收场（本域无重派波）"
+                                    );
+                                    return Ok(true);
+                                }
+                                remediation::RemediationOutcome::EscalationFrozen { detail } => {
+                                    // 技术总监机制计划批 5（终局后移）：烧尽转总监。
+                                    warn!(
+                                        "[BoardReview] issue {issue_id} 接力自继续打满 → restricted 阶梯烧尽（{detail}）→ 转总监"
+                                    );
+                                    clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+                                    director_takeover_or_close(
+                                        deps,
+                                        &issue,
+                                        late_loop.as_ref(),
+                                        "接力自继续打满 restricted 阶梯烧尽（修正链穷尽）",
+                                        &reviewer,
+                                        &human_mention,
+                                    )
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                    return Ok(true);
+                                }
+                            }
                         }
                         RelayBranch::Successor(target) => relay_plan = Some((target, false, 0)),
                         RelayBranch::SelfRelay { round } => {
@@ -3399,31 +3597,52 @@ async fn review_issue(
                     };
                     match dispatch_result {
                         Ok(_) => {
-                            fail_streaks.clear(issue_id);
-                            let (human_line, marker_line) = if is_self {
-                                (
-                                    format!(
-                                        "🔀 同因 UNSURE 连续 {n} 轮无法定案 → 无可换后继，原 worker 带前轮基础自继续（#{round}/{}）",
-                                        cfg.relay.self_relay_max
-                                    ),
-                                    format!(
-                                        "{RELAY_DISPATCH_MARKER} → self（{RELAY_FORM_SELF} #{round}，上游 {last_worker}）"
-                                    ),
-                                )
-                            } else {
-                                (
-                                    format!(
-                                        "🔀 同因 UNSURE 连续 {n} 轮无法定案 → 接力确认派发 → {target}"
-                                    ),
-                                    format!(
-                                        "{RELAY_DISPATCH_MARKER} → {target}（{RELAY_FORM_HANDOFF}，上游 {last_worker}）"
-                                    ),
-                                )
-                            };
+                            clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+                            // 开轮（批 4 评论去 IPC 化：生命周期事实落
+                            // `relay_round` 表，行 + 人读镜像评论同一事务；自
+                            // 继续轮 target = 上游 worker 本人，旧 marker 行
+                            // 不再被机器消费）。
+                            store.open_relay_round(
+                                &nemesis_board::NewRelayRound {
+                                    issue_id,
+                                    form: if is_self {
+                                        nemesis_board::RelayForm::SelfRelay
+                                    } else {
+                                        nemesis_board::RelayForm::Handoff
+                                    },
+                                    upstream: last_worker.clone(),
+                                    target: if is_self {
+                                        last_worker.clone()
+                                    } else {
+                                        target.clone()
+                                    },
+                                    self_round: if is_self {
+                                        u32::try_from(round).unwrap_or(u32::MAX)
+                                    } else {
+                                        0
+                                    },
+                                },
+                                NewComment {
+                                    issue_id,
+                                    author: Actor::system("board-review"),
+                                    content: if is_self {
+                                        format!(
+                                            "🔀 同因 UNSURE 连续 {n} 轮无法定案 → 无可换后继，原 worker 带前轮基础自继续（#{round}/{}；上游 {last_worker}）",
+                                            cfg.relay.self_relay_max
+                                        )
+                                    } else {
+                                        format!(
+                                            "🔀 同因 UNSURE 连续 {n} 轮无法定案 → 接力确认派发 → {target}（上游 {last_worker}）"
+                                        )
+                                    },
+                                    parent_id: None,
+                                    ctype: CommentType::System,
+                                },
+                            )?;
                             record_auto_decide(
                                 deps,
                                 issue_id,
-                                "relay_dispatch",
+                                relay::DECISION_RELAY_DISPATCH,
                                 output.verdict.as_str(),
                                 serde_json::json!({
                                     "round": n,
@@ -3433,13 +3652,6 @@ async fn review_issue(
                                     "threshold": max_unsure,
                                 }),
                             );
-                            store.add_comment(NewComment {
-                                issue_id,
-                                author: Actor::system("board-review"),
-                                content: format!("{human_line}\n{marker_line}"),
-                                parent_id: None,
-                                ctype: CommentType::System,
-                            })?;
                             warn!(
                                 "[BoardReview] issue {issue_id} UNSURE 连续 {n} 轮（阈值 {max_unsure}）→ 接力确认派发 → {target}（{}）",
                                 if is_self { "自继续" } else { "换人接力" }
@@ -3447,95 +3659,109 @@ async fn review_issue(
                             return Ok(true);
                         }
                         Err(e) => {
-                            // Err 三分诊（镜像 FAIL 重派臂）：estop 中途拉闸 →
+                            // Err 三分诊（单实现）：estop 中途拉闸 →
                             // 尊重冻结；竞态在途 → 让位；其余 ⛔ 转人工。
-                            if deps.estop.is_engaged() {
-                                debug!(
-                                    "[BoardReview] issue {issue_id} 接力派发受阻（estop 生效，留待 release 后复评）：{e}"
-                                );
-                                return Ok(false);
+                            match triage_dispatch_err(deps, issue_id, "接力派发", &e) {
+                                DispatchErrTriage::EstopFrozen => return Ok(false),
+                                DispatchErrTriage::RaceYield => return Ok(true),
+                                DispatchErrTriage::RealFailure => {
+                                    // T 类终局（终局收口 goal 批 1）：接力派发真
+                                    // 失败 = infra 持态、此后无人兜底（旧形态
+                                    // sticky escalate_human + 请人工注释是人兜底
+                                    // 死态）→ 终局 + 恢复途径。
+                                    clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+                                    terminal_close_issue(
+                                        deps,
+                                        &issue,
+                                        TerminalClosure {
+                                            gap_kind: "infra_down",
+                                            gap_label: "接力确认派发失败（infra 持态）",
+                                            gap_detail: format!(
+                                                "同因 UNSURE 连续 {n} 轮触发接力确认派发，但派发链路失败：{e}\
+                                                 ——接力链路无法送达，自动流程无可继续动作。"
+                                            ),
+                                            tried: format!("接力确认派发失败：{e}"),
+                                            resume_hint: "节点上线/资源恢复后 issue.dispatch（重新派发）或 \
+                                                 review.retrigger（number=NB-x）复评",
+                                            mention: human_mention.to_string(),
+                                            mail_key: "board_upgrade",
+                                            audit_extra: serde_json::json!({
+                                                "disposition": "terminal:relay_dispatch_failed",
+                                                "round": n,
+                                                "error": e,
+                                            }),
+                                        },
+                                    );
+                                    warn!(
+                                        "[BoardReview] issue {issue_id} 接力派发失败 → 终局收口（infra_down）：{e}"
+                                    );
+                                    return Ok(true);
+                                }
                             }
-                            if store.has_active_dispatch(issue_id).unwrap_or(false) {
-                                info!(
-                                    "[BoardReview] issue {issue_id} 接力派发竞态让位（在途派发已接管）：{e}"
-                                );
-                                return Ok(true);
-                            }
-                            fail_streaks.clear(issue_id);
-                            let msg = format!("⛔ 接力确认派发失败：{e}（请人工派发或处置）");
-                            store.add_comment(NewComment {
-                                issue_id,
-                                author: Actor::system("board-review"),
-                                content: msg,
-                                parent_id: None,
-                                ctype: CommentType::System,
-                            })?;
-                            record_auto_decide(
-                                deps,
-                                issue_id,
-                                "escalate_human",
-                                output.verdict.as_str(),
-                                serde_json::json!({
-                                    "round": n,
-                                    "stop_kind": "relay_dispatch_failed",
-                                    "error": e,
-                                }),
-                            );
-                            warn!("[BoardReview] issue {issue_id} 接力派发失败：{e}");
-                            return Ok(true);
                         }
                     }
                 }
-                fail_streaks.clear(issue_id);
-                // U-A：停车现场落盘。
-                let handoff_note = park_with_handoff(
+                clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+                // 决议二升级（2026-12-05「不允许有人裁」）：UNSURE 达闸不再
+                // 停车等人——连续无法定案 = 验证判据不可判定（局域于本单），
+                // 沿 restricted 升级阶梯上溯（仅修判据一级；重规划不修判据且
+                // 本域下方无重派波，置满直达烧尽冻结）。旧 unsure_streak 停车
+                // 臂（stop_kind 归一批2）废除。
+                let rem_ctx = remediation::RemediationContext {
                     deps,
-                    &issue.number,
-                    issue_id,
-                    nemesis_board::handoff::HandoffSpec {
-                        stop_kind: "unsure_streak",
-                        suggested_action: "manual_check",
-                        hint: format!(
-                            "连续 {n} 轮验收无法定案（UNSURE 达闸 {max_unsure}）——已补齐全部证据仍不能客观判定，卡点超出无人环境能力，只有人能解"
-                        ),
-                        resume_entry: "review.retrigger（number=NB-x，人工处理后清零复评）".into(),
-                        environment: last_dispatch_env(&dispatches),
-                        attempted: vec![serde_json::json!({
-                            "action": "redispatch",
-                            "result": format!("UNSURE 连续 {n} 轮（阈值 {max_unsure}）"),
-                        })],
-                    },
-                );
-                record_auto_decide(
-                    deps,
-                    issue_id,
-                    "escalate_human",
-                    output.verdict.as_str(),
-                    serde_json::json!({
-                        "round": round,
-                        "reason": "unsure_streak",
-                        "signature": streak_signature,
-                        "streak": n,
-                        "threshold": max_unsure,
-                        "reasons": render_reasons(&output.reasons),
-                    }),
-                );
-                let mut comment = format!(
-                    "{}🤷 连续 {n} 轮验收无法定案（UNSURE，达到 board.review.max_unsure_streak={max_unsure}），已停止自动重派，请人工裁决（人工处理后自动复评/手动重派会清零计数）。\n{handoff_note}",
-                    human_mention
-                );
-                append_reasons_unless_gapped(&mut comment, &output);
-                store.add_comment(NewComment {
-                    issue_id,
-                    author: reviewer.clone(),
-                    content: comment,
-                    parent_id: None,
-                    ctype: CommentType::Comment,
-                })?;
-                warn!(
-                    "[BoardReview] issue {issue_id} UNSURE 连续 {n} 轮（阈值 {max_unsure}）→ 转人工不重派"
-                );
-                return Ok(true);
+                    cfg: &cfg,
+                    issue: &issue,
+                    output: &output,
+                    comments: &comments,
+                    reviewer: &reviewer,
+                    human_mention: &human_mention,
+                    round,
+                    worker_report: &worker_report,
+                    signature: &streak_signature,
+                    loop_note: None,
+                };
+                // 直调 restricted 阶梯（restricted=true 预置满 replan/project
+                // 预算 → 三级烧尽直达冻结终局收口）。不走 execute_remediation
+                // 中转：其内部对 Authority/ladder-history 域硬编码非 restricted，
+                // 会把本臂的 restricted 语义吃掉（阶梯按剩余预算逐级烧，每轮
+                // ContinueRedispatch 撞下方防御臂收场 → 单据滞留 in_review）。
+                match remediation::execute_escalation_ladder(&rem_ctx, true)? {
+                    remediation::RemediationOutcome::ActionTaken { action, detail } => {
+                        info!(
+                            "[BoardReview] issue {issue_id} UNSURE 连续 {n} 轮（阈值 {max_unsure}）→ restricted 升级阶梯 {}（{detail}）",
+                            action.as_str()
+                        );
+                        return Ok(true);
+                    }
+                    // restricted 阶梯只产 ActionTaken 与 EscalationFrozen 两态；
+                    // 其余为防御臂（本域无重派波，一律收场不 redispatch）。
+                    remediation::RemediationOutcome::NotifyNonBlocking
+                    | remediation::RemediationOutcome::ContinueRedispatch => {
+                        warn!(
+                            "[BoardReview] issue {issue_id} UNSURE 达闸 → restricted 阶梯防御臂收场（本域无重派波）"
+                        );
+                        return Ok(true);
+                    }
+                    remediation::RemediationOutcome::EscalationFrozen { detail } => {
+                        // 技术总监机制计划批 5（终局后移）：UNSURE 达闸烧尽
+                        // 不再终局——转技术总监审视整条工作链。
+                        warn!(
+                            "[BoardReview] issue {issue_id} UNSURE 连续 {n} 轮（阈值 {max_unsure}）→ restricted 阶梯烧尽（{detail}）→ 转总监"
+                        );
+                        clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+                        director_takeover_or_close(
+                            deps,
+                            &issue,
+                            late_loop.as_ref(),
+                            "UNSURE 达闸 restricted 阶梯烧尽（修正链穷尽）",
+                            &reviewer,
+                            &human_mention,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                        return Ok(true);
+                    }
+                }
             }
             // 批3 安全拦截停车臂（处置闭环）：worker 侧评论证据命中 deny
             // 反馈签名 = 本轮执行被安全 8 层拦停过。无人值守窗内残余 deny
@@ -3552,56 +3778,45 @@ async fn review_issue(
             let denial_evidence =
                 security_denial_evidence(store, issue_id, deps.identity.node_id(), denial_cut)?;
             if !denial_evidence.is_empty() {
-                fail_streaks.clear(issue_id);
+                clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
                 let evidence_block = denial_evidence
                     .iter()
                     .map(|l| format!("- {l}"))
                     .collect::<Vec<_>>()
                     .join("\n");
-                // U-A：停车现场落盘。
-                let handoff_note = park_with_handoff(
+                // T 类终局（终局收口 goal 批 1）：安全策略墙——策略墙是用户
+                // 立的规矩，不是裁决请求；重派同一操作必再拦已停止，绕用户
+                // deny 规则改道不是无人值守职权 → 终局 + 被拦原文进缺口评论；
+                // 用户确认拦截合理性（误伤则调策略后重派）。重规划起草保留。
+                terminal_close_issue(
                     deps,
-                    &issue.number,
-                    issue_id,
-                    nemesis_board::handoff::HandoffSpec {
-                        stop_kind: "security_denied",
-                        suggested_action: "manual_check",
-                        hint: "本轮执行被安全策略拦停（被拦操作原文见评论）——自动重派必再拦已停止；人工确认拦截合理性：误伤则调整安全策略/deny 规则后重派，拦截合理则不要改道绕行".into(),
-                        resume_entry: "issue.dispatch（调整策略后重派）/ review.retrigger（复评）"
-                            .into(),
-                        environment: last_dispatch_env(&dispatches),
-                        attempted: vec![serde_json::json!({
-                            "action": "redispatch",
-                            "result": "安全拦截证据在场（原文引用见评论），重派必再拦",
-                        })],
+                    &issue,
+                    TerminalClosure {
+                        gap_kind: "security_wall",
+                        gap_label: "安全策略墙（worker 执行被安全策略拦停）",
+                        gap_detail: format!(
+                            "worker 执行期间有操作被安全策略拦停，重派同一操作必再拦，任务冻结。\
+                             被拦操作原文：\n\n{evidence_block}\n\n{}",
+                            capability_fail_hint("security_denied")
+                        ),
+                        tried: "重派链路核验：安全拦截证据在场（原文已引用），自动重派必再拦——\
+                               策略墙之下自动流程无可代行动作（绕行不是无人值守职权）。"
+                            .to_string(),
+                        resume_hint: "确认拦截合理性：误伤则调整安全策略/deny 规则后 \
+                             issue.dispatch（重派）或 review.retrigger（number=NB-x）复评",
+                        mention: human_mention.to_string(),
+                        mail_key: "board_upgrade",
+                        audit_extra: serde_json::json!({
+                            "disposition": "terminal:security_wall",
+                            "round": round,
+                            "reason": "security_denial",
+                            "evidence_count": denial_evidence.len(),
+                            "reasons": render_reasons(&output.reasons),
+                        }),
                     },
                 );
-                let comment = format!(
-                    "{}🛡 安全拦截停车：worker 执行期间有操作被安全策略拦停，重派同一操作必再拦，已停止自动重派。被拦操作原文：\n\n{evidence_block}\n\n{}{handoff_note}",
-                    human_mention,
-                    capability_fail_hint("security_denied")
-                );
-                store.add_comment(NewComment {
-                    issue_id,
-                    author: reviewer.clone(),
-                    content: comment,
-                    parent_id: None,
-                    ctype: CommentType::Comment,
-                })?;
-                record_auto_decide(
-                    deps,
-                    issue_id,
-                    "escalate_human",
-                    output.verdict.as_str(),
-                    serde_json::json!({
-                        "round": round,
-                        "reason": "security_denial",
-                        "evidence_count": denial_evidence.len(),
-                        "reasons": render_reasons(&output.reasons),
-                    }),
-                );
                 warn!(
-                    "[BoardReview] issue {issue_id} 安全拦截证据（{} 行）→ 转人工不重派",
+                    "[BoardReview] issue {issue_id} 安全拦截证据（{} 行）→ 终局收口（策略墙）",
                     denial_evidence.len()
                 );
                 // 触发点①：重派无意义停车 → 重规划起草
@@ -3620,56 +3835,43 @@ async fn review_issue(
             // 通过闸后走正常重派（启发式护栏，非正确性不变量）。
             let preview_target = pick_redispatch_target(deps, &issue, &dispatches).ok();
             let target_switched = preview_target.as_ref().is_some_and(|c| c.is_switch());
-            let latest_fc = latest_fail_class(&comments);
+            let latest_fc = resolve_latest_fail_class(&dispatches, &comments);
             let frozen = latest_fc.filter(|fc| redispatch_policy(fc) == FailClassPolicy::Freeze);
             if let Some(fc) = frozen {
-                fail_streaks.clear(issue_id);
-                // U-A：停车现场落盘。
-                let handoff_note = park_with_handoff(
+                clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+                // T 类终局（终局收口 goal 批 1）：副作用后果不明是知情权墙——
+                // 自动重派无法评估影响范围，不盲动；继续投入与否是用户主权
+                // → 终局 + 恢复途径进缺口评论。unlimited 放大的是重派次数，
+                // 不是副作用知情权（token_budget 专用闸同语义先例）。
+                // 重规划起草保留。
+                terminal_close_issue(
                     deps,
-                    &issue.number,
-                    issue_id,
-                    nemesis_board::handoff::HandoffSpec {
-                        stop_kind: "fail_class_freeze",
-                        suggested_action: "manual_check",
-                        hint: format!(
-                            "失败分类（fail_class: {fc}）语义为副作用后果不明——自动重派无法评估影响范围，已冻结：人工检查处置后重派"
+                    &issue,
+                    TerminalClosure {
+                        gap_kind: "side_effect_unknown",
+                        gap_label: "失败副作用后果不明（知情权墙冻结）",
+                        gap_detail: format!(
+                            "失败分类（fail_class: {fc}）语义为副作用后果不明——自动重派无法评估影响范围，\
+                             任务冻结。{}\n\n恢复途径：观察席核查副作用后重派或复评。",
+                            capability_fail_hint(fc)
                         ),
-                        resume_entry: "issue.dispatch（人工处置后重派）/ review.retrigger（复评）"
-                            .into(),
-                        environment: last_dispatch_env(&dispatches),
-                        attempted: vec![serde_json::json!({
-                            "action": "redispatch",
-                            "result": format!("冻结类失败 {fc}（副作用不明不自动重派）"),
-                        })],
+                        tried: "自动重派预判：副作用不明的失败不自动重派（重派可能扩大影响）。"
+                            .to_string(),
+                        resume_hint: "人工核查副作用影响范围后 issue.dispatch（重派）或 \
+                             review.retrigger（number=NB-x）复评",
+                        mention: human_mention.to_string(),
+                        mail_key: "board_upgrade",
+                        audit_extra: serde_json::json!({
+                            "disposition": "terminal:side_effect_unknown",
+                            "round": round,
+                            "fail_class": fc,
+                            "reason": "fail_class_freeze",
+                            "reasons": render_reasons(&output.reasons),
+                        }),
                     },
                 );
-                let comment = format!(
-                    "{}🧯 失败冻结保护（fail_class: {fc}）：该失败分类的副作用后果不明，自动重派可能扩大影响，已停止自动重派，请人工检查处置。\n\n{}{handoff_note}",
-                    human_mention,
-                    capability_fail_hint(fc)
-                );
-                store.add_comment(NewComment {
-                    issue_id,
-                    author: reviewer.clone(),
-                    content: comment,
-                    parent_id: None,
-                    ctype: CommentType::Comment,
-                })?;
-                record_auto_decide(
-                    deps,
-                    issue_id,
-                    "escalate_human",
-                    output.verdict.as_str(),
-                    serde_json::json!({
-                        "round": round,
-                        "fail_class": fc,
-                        "reason": "fail_class_freeze",
-                        "reasons": render_reasons(&output.reasons),
-                    }),
-                );
                 warn!(
-                    "[BoardReview] issue {issue_id} 冻结类失败（{fc}）→ 转人工不重派（副作用不明）"
+                    "[BoardReview] issue {issue_id} 冻结类失败（{fc}）→ 终局收口（副作用不明不盲动）"
                 );
                 // 触发点①：重派无意义停车 → 重规划起草
                 // （建议≠授权；fire-and-forget，失败不影响本臂结论）。
@@ -3700,58 +3902,43 @@ async fn review_issue(
                     );
                 } else {
                     // 转人工清账（fail_streak.rs 不变量「非重派终态清账」，与
-                    // token_budget/worker_loop/熔断/UNSURE/Freeze 五臂同纪律）：
-                    // 不清则计数跨人工干预轮累积——resume_entry 指引的
-                    // review.retrigger 不清账，人工修好后同签名再败一两轮就被
-                    // 旧计数推到「同因熔断」误报（未重派的停车轮被当作
-                    // 无收敛重派轮计数）。
-                    fail_streaks.clear(issue_id);
-                    // U-A：停车现场落盘。
-                    let handoff_note = park_with_handoff(
+                    // token_budget/worker_loop/熔断/UNSURE/Freeze 臂同纪律）：
+                    // 不清则计数跨人工干预轮累积。
+                    clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+                    // T 类终局（终局收口 goal 批 1）：能力墙——同模型同环境
+                    // 大概率原样复现，无可用执行资源不硬闯 → 终局止损；
+                    // 换节点/调档位后可再战（恢复途径进缺口评论）。
+                    // 重规划起草保留。
+                    terminal_close_issue(
                         deps,
-                        &issue.number,
-                        issue_id,
-                        nemesis_board::handoff::HandoffSpec {
-                            stop_kind: "capability_fail",
-                            suggested_action: "redispatch",
-                            hint: format!(
-                                "能力类失败（fail_class: {fc}）且重派目标未换——同模型同环境大概率原样复现：换节点/换模型档位后重派"
+                        &issue,
+                        TerminalClosure {
+                            gap_kind: "capability_missing",
+                            gap_label: "能力类失败同目标（能力墙，无可用执行资源）",
+                            gap_detail: format!(
+                                "worker 在同一节点反复以相同方式失败（fail_class: {fc}），自动重派同节点\
+                                 大概率原样复现，任务冻结。{}\n\n恢复途径：换节点/调整模型档位后重派或复评。",
+                                capability_fail_hint(fc)
                             ),
-                            resume_entry: "issue.dispatch（换节点）/ 调整模型后 review.retrigger"
-                                .into(),
-                            environment: last_dispatch_env(&dispatches),
-                            attempted: vec![serde_json::json!({
-                                "action": "redispatch",
-                                "result": format!("能力类失败 {fc} + 同目标预判"),
-                            })],
+                            tried:
+                                "重派目标预判：无未用过的可用目标（pick 无切换候选），同目标重放\
+                                   大概率原样复现。"
+                                    .to_string(),
+                            resume_hint: "换节点 / 调整模型档位后 issue.dispatch（重派）或 \
+                                 review.retrigger（number=NB-x）复评",
+                            mention: human_mention.to_string(),
+                            mail_key: "board_upgrade",
+                            audit_extra: serde_json::json!({
+                                "disposition": "terminal:capability_missing",
+                                "round": round,
+                                "fail_class": fc,
+                                "reason": "capability_fail_same_target",
+                                "reasons": render_reasons(&output.reasons),
+                            }),
                         },
                     );
-                    let comment = format!(
-                        "{}🤖 能力类失败保护（fail_class: {fc}）：worker 在同一节点反复以相同方式失败，自动重派同节点大概率原样复现，已停止自动重派，请人工裁决。\n\n{}{handoff_note}",
-                        human_mention,
-                        capability_fail_hint(fc)
-                    );
-                    store.add_comment(NewComment {
-                        issue_id,
-                        author: reviewer.clone(),
-                        content: comment,
-                        parent_id: None,
-                        ctype: CommentType::Comment,
-                    })?;
-                    record_auto_decide(
-                        deps,
-                        issue_id,
-                        "escalate_human",
-                        output.verdict.as_str(),
-                        serde_json::json!({
-                            "round": round,
-                            "fail_class": fc,
-                            "reason": "capability_fail_same_target",
-                            "reasons": render_reasons(&output.reasons),
-                        }),
-                    );
                     info!(
-                        "[BoardReview] issue {issue_id} 能力类失败（{fc}）+ 同目标 → 转人工（保持 in_review）"
+                        "[BoardReview] issue {issue_id} 能力类失败（{fc}）+ 同目标 → 终局收口（能力墙）"
                     );
                     // 触发点①：重派无意义停车 → 重规划起草。
                     crate::board_replan::spawn_replan_draft(
@@ -3780,16 +3967,58 @@ async fn review_issue(
             } else {
                 cfg.max_redispatch.to_string()
             };
+            // 返工证据段（技术总监机制计划批 1，数据流铁律）：锚点客观
+            // 检查结果全量随单下发——worker 同看到结果与证据，不指望
+            // LLM 转述。无锚点单 = 空串（评论不添空段）。
+            let rework_evidence = nemesis_board::render_rework_evidence_section(&anchor_results);
+            let comment_content = if ladder_flow_redispatch {
+                // 升级阶梯/补救链流转重派：不冒充决策表预算内重派——
+                // 「第 N/M 次」只属于 decide_review_action 的 Redispatch 臂
+                // （round < max_redispatch 才有预算语义）；阶梯流转报推进
+                // 轮次。前缀「❌ agent 验收未通过」保持——dispatch 组装
+                // 「上轮验收意见」按该前缀取最后一条评论注入。
+                format!(
+                    "❌ agent 验收未通过（升级阶梯流转重派 · 第 {next_round} 轮）\n\n## 差距\n{gap}\n{}{rework_evidence}",
+                    render_reasons(&output.reasons)
+                )
+            } else {
+                format!(
+                    "❌ agent 验收未通过（第 {next_round}/{budget_display} 次重派）\n\n## 差距\n{gap}\n{}{rework_evidence}",
+                    render_reasons(&output.reasons)
+                )
+            };
             store.add_comment(NewComment {
                 issue_id,
                 author: reviewer.clone(),
-                content: format!(
-                    "❌ agent 验收未通过（第 {next_round}/{budget_display} 次重派）\n\n## 差距\n{gap}\n{}",
-                    render_reasons(&output.reasons)
-                ),
+                content: comment_content.clone(),
                 parent_id: None,
                 ctype: CommentType::Comment,
             })?;
+            // 批4-1 结构化落列（评论去 IPC 化）：评审 ❌ 臂在当前轮派发行
+            // （dispatches.last() = 本轮被评审的派发）落 gap_kind（disposition
+            // 归一分类词）+ gaps_json（结转后清单 serde JSON）——列与评论
+            // 人读镜像同源（同一份评论 parse 回清单），下轮评审列优先、
+            // 评论 parse 回落（旧单据中途升级零迁移过渡）。只有评审节点
+            // 写 gaps_json 列（防伪造语义天然成立——worker 写回面只管
+            // fail_class 列，两写入面 COALESCE 分列互不覆盖）。落列失败
+            // 不炸评审（评论镜像仍在）。
+            if let Some(d) = dispatches.last() {
+                let gap_kind = nemesis_board::disposition::classify_review_gap(&output)
+                    .map(|k| k.as_str().to_string());
+                let gaps_json =
+                    serde_json::to_string(&nemesis_board::parse_gap_ledger(&comment_content)).ok();
+                if let Err(e) = store.set_dispatch_outcome(
+                    &d.task_id,
+                    None,
+                    gap_kind.as_deref(),
+                    gaps_json.as_deref(),
+                ) {
+                    warn!(
+                        "[BoardReview] issue {issue_id} 评审结构化列写入失败 (task_id={}): {e}",
+                        d.task_id
+                    );
+                }
+            }
             // 审计时序（BUG-20261113-125 回归锁）：此处**不落**「redispatch」
             // 决策审计——记录只在下方实际派发成功后落（带 target）。此前
             // （merge 3b1ce444 冲突消解把 510839fb 已删的发车前记录带回）
@@ -3844,61 +4073,37 @@ async fn review_issue(
                         );
                     }
                 } else {
-                    // 转人工清账（非重派终态，同上方五臂纪律：调大预算后
+                    // 转人工清账（非重派终态，同上方各臂纪律：调大预算后
                     // review.retrigger 复评不被旧计数推到误熔断）。
-                    fail_streaks.clear(issue_id);
-                    // U-A：停车现场落盘。
-                    let handoff_note = park_with_handoff(
+                    clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+                    // T 类终局（终局收口 goal 批 1）：自动重派预算超限是资源
+                    // 闸——预算是用户出的钱，超限即停不是请求追加 → 终局止损；
+                    // terminal_close 内核的 terminal_close 审计行承担重放守卫
+                    // 语义（已定案不再重放，🛑 评论不跨重启刷屏），mail 通知
+                    // 走内核三通道（board_budget 键）。重规划起草保留。
+                    terminal_close_issue(
                         deps,
-                        &issue.number,
-                        issue_id,
-                        nemesis_board::handoff::HandoffSpec {
-                            stop_kind: "budget",
-                            suggested_action: "manual_check",
-                            hint: format!(
-                                "自动重派预算超限（{breach}）：调大 board.budget.*（0=关该维）后复评"
+                        &issue,
+                        TerminalClosure {
+                            gap_kind: "budget_exhausted",
+                            gap_label: "自动重派预算超限（资源闸止损）",
+                            gap_detail: format!(
+                                "自动重派预算超限，任务冻结（资源墙：预算是用户出的钱，\
+                                 超限即停不是请求追加）。\n\n超限项：{breach}"
                             ),
-                            resume_entry: "review.retrigger（number=NB-x，调预算后复评）".into(),
-                            environment: last_dispatch_env(&dispatches),
-                            attempted: vec![serde_json::json!({
-                                "action": "redispatch",
-                                "result": format!("预算超限：{breach}"),
-                            })],
+                            tried: format!("重派预算三维核验：{breach}"),
+                            resume_hint: "调大 board.budget.*（0=关该维）后 \
+                                 review.retrigger（number=NB-x）复评",
+                            mention: human_mention.to_string(),
+                            mail_key: "board_budget",
+                            audit_extra: serde_json::json!({
+                                "disposition": "terminal:budget_exhausted",
+                                "round": next_round,
+                                "breach": breach,
+                            }),
                         },
                     );
-                    let msg = format!(
-                        "{}🛑 自动重派预算超限，停止自动重派，请人工裁决。\n\n超限项：{breach}{handoff_note}",
-                        human_mention
-                    );
-                    post_review_comment(store, issue_id, deps.identity.node_id(), &msg)?;
-                    // 决策审计（重构）：预算超限转人工是终局决策，
-                    // 落 escalate_human 记录——重放守卫（review_already_
-                    // concluded）据此判「已定案」不再重放（否则每次重启都把
-                    // 本单重评审一遍再停一次车，🛑 评论跨重启刷屏）。
-                    record_auto_decide(
-                        deps,
-                        issue_id,
-                        "escalate_human",
-                        output.verdict.as_str(),
-                        serde_json::json!({
-                            "round": next_round,
-                            "stop_kind": "budget",
-                            "breach": breach,
-                        }),
-                    );
-                    info!("[BoardReview] issue {issue_id} 预算超限 → 停止重派转人工（{breach}）");
-                    // 邮件通知（B3 消费点②，计划 §6）：预算熔断停车 → 通知
-                    // （config.mail.json notify.on 含 "board_budget" 才发；
-                    // 尽力而为——停车主流程不被邮件阻塞，静态槽未安装 =
-                    // 静默 no-op）。
-                    crate::mail_notify::try_notify(
-                        "board_budget",
-                        "🛑 NemesisBot 看板预算熔断",
-                        &format!(
-                            "看板单 {} 自动重派预算超限，已停止自动重派转人工。\n\n超限项：{breach}{handoff_note}",
-                            issue.number
-                        ),
-                    );
+                    info!("[BoardReview] issue {issue_id} 预算超限 → 终局收口（{breach}）");
                     // 触发点①：重派无意义停车 → 重规划起草。
                     crate::board_replan::spawn_replan_draft(
                         deps.clone(),
@@ -3908,59 +4113,92 @@ async fn review_issue(
                     return Ok(true);
                 }
             }
-            let target = match pick_redispatch_target(deps, &issue, &dispatches) {
-                Ok(c) => {
-                    let switched = c.is_switch();
-                    let target = c.into_target();
-                    if switched {
-                        // 开关开时评论带档位注记（「（档位 prefer，
-                        // 成功率 5/6）」）——重派决策可审计；关时与现状字节一致。
-                        let note = fingerprint_note_text(deps, &issue, &target)
-                            .map(|n| format!("（{n}）"))
-                            .unwrap_or_default();
+            let target = if force_switch_worker {
+                // dev_blocked 路由（技术总监机制计划批 1）：强制换方法/换人
+                // ——排除原 worker（加权链同源；候选已过换人池过滤）。
+                let last = dispatches
+                    .last()
+                    .map(|d| d.worker_id.clone())
+                    .unwrap_or_default();
+                match pick_sweep_switch_target(deps, &issue, &last) {
+                    Some(t) => {
                         let _ = post_review_comment(
                             store,
                             issue_id,
                             deps.identity.node_id(),
-                            &format!("🔁 连续多轮未通过，本次重派换节点执行 → {target}{note}"),
+                            &format!("🔁 worker 自评开发受阻（dev_blocked）→ 强制换人执行 → {t}"),
                         );
+                        t
                     }
-                    target
+                    None => {
+                        // 无可换候选（单节点部署常态）：诚实注记原地重派
+                        //（方法指引随差距下发——评审判据里的 dev_blocked 归因明细）。
+                        warn!(
+                            "[BoardReview] issue {issue_id} dev_blocked 强制换人无可换候选，原地重派（方法指引随差距下发）"
+                        );
+                        last
+                    }
                 }
-                Err(e) => {
-                    // 转人工清账（非重派终态，同上方五臂纪律）。
-                    fail_streaks.clear(issue_id);
-                    let msg = format!("⛔ 验收未通过，确定重派目标失败：{e}（请人工派发或处置）");
-                    store.add_comment(NewComment {
-                        issue_id,
-                        author: Actor::system("board-review"),
-                        content: msg,
-                        parent_id: None,
-                        ctype: CommentType::System,
-                    })?;
-                    warn!("[BoardReview] issue {issue_id} 重派目标决策失败：{e}");
-                    // 决策审计（重构）：转人工终局决策落记录
-                    // （重放守卫据此判已定案，不跨重启反复重评审）。
-                    record_auto_decide(
-                        deps,
-                        issue_id,
-                        "escalate_human",
-                        output.verdict.as_str(),
-                        serde_json::json!({
-                            "round": next_round,
-                            "stop_kind": "target_pick_failed",
-                            "error": e,
-                        }),
-                    );
-                    return Ok(true);
+            } else {
+                match pick_redispatch_target(deps, &issue, &dispatches) {
+                    Ok(c) => {
+                        let switched = c.is_switch();
+                        let target = c.into_target();
+                        if switched {
+                            // 开关开时评论带档位注记（「（档位 prefer，
+                            // 成功率 5/6）」）——重派决策可审计；关时与现状字节一致。
+                            let note = fingerprint_note_text(deps, &issue, &target)
+                                .map(|n| format!("（{n}）"))
+                                .unwrap_or_default();
+                            let _ = post_review_comment(
+                                store,
+                                issue_id,
+                                deps.identity.node_id(),
+                                &format!("🔁 连续多轮未通过，本次重派换节点执行 → {target}{note}"),
+                            );
+                        }
+                        target
+                    }
+                    Err(e) => {
+                        // T 类终局（终局收口 goal 批 1）：重派目标决策失败 =
+                        // 当前无可用执行资源（infra_down）——此后无人兜底（旧形态
+                        // sticky escalate_human + 请人工注释是人兜底死态）→ 终局 +
+                        // 恢复途径指引；节点恢复后可重派/复评。
+                        clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+                        terminal_close_issue(
+                            deps,
+                            &issue,
+                            TerminalClosure {
+                                gap_kind: "infra_down",
+                                gap_label: "重派目标决策失败（无可用执行资源）",
+                                gap_detail: format!(
+                                    "验收未通过后确定重派目标失败：{e}——当前无可用执行资源，\
+                                 自动重派链路无可继续动作。"
+                                ),
+                                tried: format!("重派目标决策（pick_redispatch_target）失败：{e}"),
+                                resume_hint: "节点上线/资源恢复后 issue.dispatch（重新派发）或 \
+                                 review.retrigger（number=NB-x）复评",
+                                mention: human_mention.to_string(),
+                                mail_key: "board_upgrade",
+                                audit_extra: serde_json::json!({
+                                    "disposition": "terminal:target_pick_failed",
+                                    "round": next_round,
+                                    "error": e,
+                                }),
+                            },
+                        );
+                        warn!(
+                            "[BoardReview] issue {issue_id} 重派目标决策失败 → 终局收口（infra_down）：{e}"
+                        );
+                        return Ok(true);
+                    }
                 }
             };
-            // 并发让位预检（闭环-13）：评审 LLM 期间其他触发源
+            // 并发让位预检（闭环-13，单实现）：评审 LLM 期间其他触发源
             //（重试臂 / 补派波 / 人工）已抢到 claim（在途派发）→ 本轮
             // 重派让位——继续派会撞在途任务，且 Err 臂的「请人工派发」文案
             // 对这种瞬时竞态是误导（数秒后并发触发源自己完成派发）。
-            if store.has_active_dispatch(issue_id).unwrap_or(false) {
-                info!("[BoardReview] issue {issue_id} FAIL 复核期间已有在途派发接管，重派让位");
+            if race_yield_due(deps, issue_id, "FAIL 复核期间") {
                 return Ok(true);
             }
             // 发车统一走 core 入口（双档 B2 收编）：本地接收者词
@@ -4009,126 +4247,164 @@ async fn review_issue(
                     );
                 }
                 Err(e) => {
-                    // Err 三分诊：estop 中途拉闸 → 尊重冻结（release 后
-                    // 复评恢复），不落评论；并发触发源已抢到 claim（预检后
-                    // 窗口内）→ 让位，不落评论；其余（无在线节点等）→ ⛔
-                    // 留痕请人工。前两臂写 system 评论 = 对瞬时态撒谎，
-                    // 且会打断 ⛔/转人工标记链（停车去重都锚 system 评论）。
-                    if deps.estop.is_engaged() {
-                        debug!(
-                            "[BoardReview] issue {issue_id} 重派受阻（estop 生效，留待 release 后复评）：{e}"
-                        );
-                        return Ok(false);
+                    // Err 三分诊（单实现）：estop 中途拉闸 → 尊重冻结
+                    // （release 后复评恢复），不落评论；并发触发源已抢到
+                    // claim（预检后窗口内）→ 让位，不落评论；其余（无在线
+                    // 节点等）→ 终局收口。前两臂写 system 评论 =
+                    // 对瞬时态撒谎，且会打断标记链（停车去重都锚 system 评论）。
+                    match triage_dispatch_err(deps, issue_id, "FAIL 重派", &e) {
+                        DispatchErrTriage::EstopFrozen => return Ok(false),
+                        DispatchErrTriage::RaceYield => return Ok(true),
+                        DispatchErrTriage::RealFailure => {
+                            // T 类终局（终局收口 goal 批 1）：派发真失败
+                            //（无在线节点/档位冲突/发送失败等终态原因）= infra
+                            // 持态、此后无人兜底（旧形态 sticky escalate_human +
+                            // 「请人工派发」注释是人兜底死态）→ 终局 + 恢复途径。
+                            // estop/竞态让位两臂不清账——让位链未终态。
+                            clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+                            terminal_close_issue(
+                                deps,
+                                &issue,
+                                TerminalClosure {
+                                    gap_kind: "infra_down",
+                                    gap_label: "自动重派派发失败（infra 持态）",
+                                    gap_detail: format!(
+                                        "验收未通过，自动重派派发失败：{e}——重派链路无法送达，\
+                                         自动流程无可继续动作。"
+                                    ),
+                                    tried: format!("FAIL 重派（dispatch_issue_core）失败：{e}"),
+                                    resume_hint: "节点上线/资源恢复后 issue.dispatch（重新派发）或 \
+                                         review.retrigger（number=NB-x）复评",
+                                    mention: human_mention.to_string(),
+                                    mail_key: "board_upgrade",
+                                    audit_extra: serde_json::json!({
+                                        "disposition": "terminal:dispatch_failed",
+                                        "round": next_round,
+                                        "error": e,
+                                    }),
+                                },
+                            );
+                            warn!(
+                                "[BoardReview] issue {issue_id} 重派失败 → 终局收口（infra_down）：{e}"
+                            );
+                        }
                     }
-                    if store.has_active_dispatch(issue_id).unwrap_or(false) {
-                        info!("[BoardReview] issue {issue_id} 重派竞态让位（在途派发已接管）：{e}");
-                        return Ok(true);
-                    }
-                    // 转人工清账（非重派终态，同上方五臂纪律；estop/竞态让位
-                    // 两臂不清——让位链未终态，estop 全臂一致保持旧计数）。
-                    fail_streaks.clear(issue_id);
-                    let msg = format!("⛔ 验收未通过，自动重派失败：{e}（请人工派发或处置）");
-                    store.add_comment(NewComment {
-                        issue_id,
-                        author: Actor::system("board-review"),
-                        content: msg,
-                        parent_id: None,
-                        ctype: CommentType::System,
-                    })?;
-                    warn!("[BoardReview] issue {issue_id} 重派失败：{e}");
-                    // 决策审计（重构）：⛔ 转人工终局决策落记录
-                    // （重放守卫据此判已定案，不跨重启反复重评审）。
-                    record_auto_decide(
-                        deps,
-                        issue_id,
-                        "escalate_human",
-                        output.verdict.as_str(),
-                        serde_json::json!({
-                            "round": next_round,
-                            "stop_kind": "dispatch_failed",
-                            "error": e,
-                        }),
-                    );
                 }
             }
         }
         ReviewAction::EscalateHuman => {
-            // 转人工 = 人即将介入，失败账清零（人工处理后计数作废）。
-            fail_streaks.clear(issue_id);
-            // U-A：停车现场落盘——本臂也是停车路径（零预算 FAIL / 单轮
-            // UNSURE 等直接转人工形态），「全部停车分支收口 park_with_
-            // handoff 单一真相源」的最后一臂。stop_kind 按 verdict 诚实
-            // 分型：UNSURE 单轮≠ streak 闸（unsure），FAIL 预算耗尽≠
-            // token 预算（redispatch_budget）。
-            let stop_kind = match output.verdict {
-                nemesis_board::ReviewVerdict::Unsure => "unsure",
-                _ => "redispatch_budget",
-            };
-            let handoff_note = park_with_handoff(
-                deps,
-                &issue.number,
-                issue_id,
-                nemesis_board::handoff::HandoffSpec {
-                    stop_kind,
-                    suggested_action: "manual_check",
-                    hint: format!(
-                        "验收无法定案（verdict={}，重派预算 {}/已耗尽状态：round={round}）：人工核查交付与验收意见后复评或重派",
-                        output.verdict.as_str(),
-                        cfg.max_redispatch
-                    ),
-                    resume_entry: "review.retrigger（number=NB-x，人工处理后复评）/ issue.dispatch（人工裁决后重派）".into(),
-                    environment: last_dispatch_env(&dispatches),
-                    attempted: vec![serde_json::json!({
-                        "action": "review",
-                        "result": format!("verdict={}，按决策表直接转人工", output.verdict.as_str()),
-                    })],
-                },
-            );
-            record_auto_decide(
-                deps,
-                issue_id,
-                "escalate_human",
-                output.verdict.as_str(),
-                serde_json::json!({
-                    "round": round,
-                    "reasons": render_reasons(&output.reasons),
-                }),
-            );
-            let mut comment = format!("{}🤷 验收 agent 无法定案，请人工裁决\n", human_mention);
-            if output.verdict == nemesis_board::ReviewVerdict::Fail {
-                // c §③：渲染逐条条目清单（有非 PASS 条目时）；旧格式回落 gap 原文。
-                comment.push_str(&format!(
-                    "\n重派预算已耗尽（{} 次），最新差距仍在：\n{}\n",
-                    cfg.max_redispatch,
-                    nemesis_board::render_gap_with_criteria(&output)
-                ));
-            }
-            append_reasons_unless_gapped(&mut comment, &output);
-            comment.push_str(&handoff_note);
-            remediation::emit_remediation_alert(
-                deps,
-                &issue,
-                remediation::GapClass::Authority,
-                remediation::RemediationAction::NotifyOnly,
-                &render_reasons(&output.reasons),
-            );
-            store.add_comment(NewComment {
-                issue_id,
-                author: reviewer.clone(),
-                content: comment,
-                parent_id: None,
-                ctype: CommentType::Comment,
-            })?;
-            info!(
-                "[BoardReview] issue {issue_id} verdict={} → 转人工（保持 in_review）",
+            // 防御 fail-safe（决议二批2，2026-12-05）：上方拦截器已消化一切
+            // EscalateHuman（UNSURE 非 unlimited / FAIL 预算耗尽 → 升级阶梯：
+            // ActionTaken / ContinueRedispatch→Redispatch / EscalationFrozen），
+            // 到达此臂 = 决策表/拦截器不变量被破坏（动态不可达）。
+            // 历史教训（注释保留）：本臂曾是单轮 UNSURE / 零预算 FAIL 的
+            // 「请人工裁决」等人终态（stop_kind unsure / redispatch_budget），
+            // NB-30 型判据分歧与单轮证据缺口都滞留这里等人——等人语义已
+            // 废除，本臂退化为防御冻结收口（不 redispatch 不静默，档案 +
+            // 审计 + 通知照落），decision/stop_kind 均用 escalation_exhausted
+            // 归一口径并打 defensive 标记供审计区分。
+            clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+            // T 类终局（终局收口 goal 批 1）：防御臂动态不可达，到达 = 拦截器
+            // 不变量被破坏——终局收口（defensive 标记留审计供区分），五件套
+            // 走 terminal_close 单一漏斗（评审差距随 gap_detail 入档案）。
+            let mut gap_detail = format!(
+                "防御收口：本臂动态不可达（升级阶梯应已消化本形态），到达即拦截器\
+                 不变量被破坏，请查审计链。verdict={}，round={round}。",
                 output.verdict.as_str()
             );
-            // 触发点①：重派无意义停车（预算耗尽/单轮 UNSURE）
-            // → 重规划起草。
-            crate::board_replan::spawn_replan_draft(deps.clone(), issue_id, "escalate_human");
+            if output.verdict == nemesis_board::ReviewVerdict::Fail {
+                // c §③：渲染逐条条目清单（有非 PASS 条目时）；旧格式回落 gap 原文。
+                gap_detail.push_str(&format!(
+                    "\n\n最新差距：\n{}",
+                    nemesis_board::render_gap_with_criteria(&output)
+                ));
+                let mut reasons_tail = String::new();
+                append_reasons_unless_gapped(&mut reasons_tail, &output);
+                gap_detail.push_str(&reasons_tail);
+            }
+            terminal_close_issue(
+                deps,
+                &issue,
+                TerminalClosure {
+                    gap_kind: "criterion_undecidable",
+                    gap_label: "防御收口（拦截器不变量疑似破坏）",
+                    gap_detail,
+                    tried: format!(
+                        "评审链路全程执行至防御臂（verdict={}）；该臂动态不可达，到达即异常",
+                        output.verdict.as_str()
+                    ),
+                    resume_hint: "查审计链定位不变量破坏点后 review.retrigger（number=NB-x）复评",
+                    mention: human_mention.to_string(),
+                    mail_key: "board_upgrade",
+                    audit_extra: serde_json::json!({
+                        "disposition": "terminal:defensive_escalation_exhausted",
+                        "round": round,
+                        "defensive": true,
+                        "reasons": render_reasons(&output.reasons),
+                    }),
+                },
+            );
+            warn!(
+                "[BoardReview] issue {issue_id} verdict={} → 防御终局收口（动态不可达臂到达）",
+                output.verdict.as_str()
+            );
         }
     }
     Ok(true)
+}
+
+/// 派发 Err 三分诊分类（批3 收敛：瞬态退避 / 接力 / FAIL 重派 / reject
+/// 退回 / 机器闸 / sweep 自治重派 / 冲突重派 / 修订单重派等 ~10 处
+/// `dispatch_issue_core` Err 臂的复制粘贴守卫链 → 单一实现）。
+pub(crate) enum DispatchErrTriage {
+    /// estop 在场：全局冻结——尊重冻结静默让位（release 后复评恢复，
+    /// estop 停车登记链自会接住）。
+    EstopFrozen,
+    /// 已有在途派发：竞态让位（评审/退避期间并发触发源已抢到 claim，
+    /// 数秒内自己完成派发）——静默让位。
+    RaceYield,
+    /// 真失败（无在线节点/档位冲突/发送失败等终态原因）：消费方按场景
+    /// 落终态（清账 + ⛔ 评论 + 审计/回流/冻结）。
+    RealFailure,
+}
+
+/// 派发 Err 三分诊单实现（`dispatch_issue_core` Err 臂统一守卫链）。
+///
+/// 判定顺序 = estop 冻结 > 竞态让位 > 真失败。前两臂是**瞬时态**：消费方
+/// 静默让位（不评论、不落终态审计）——对瞬时态写 ⛔ 评论是对现场撒谎，
+/// 且 system 评论会打断 ⛔/转人工标记链（停车去重都锚 system 评论）；
+/// `RealFailure` 由消费方按场景收口。`scene` 只进日志（如 "FAIL 重派"）；
+/// `err` 是 `dispatch_issue_core` 的 String 错误（日志现场）。
+pub(crate) fn triage_dispatch_err(
+    deps: &BoardReviewDeps,
+    issue_id: i64,
+    scene: &str,
+    err: &str,
+) -> DispatchErrTriage {
+    if deps.estop.is_engaged() {
+        debug!(
+            "[BoardReview] issue {issue_id} {scene}受阻（estop 生效，留待 release 后复评恢复）：{err}"
+        );
+        return DispatchErrTriage::EstopFrozen;
+    }
+    if deps.store.has_active_dispatch(issue_id).unwrap_or(false) {
+        info!("[BoardReview] issue {issue_id} {scene}竞态让位（在途派发已接管）：{err}");
+        return DispatchErrTriage::RaceYield;
+    }
+    DispatchErrTriage::RealFailure
+}
+
+/// 并发让位预检（闭环-13 单实现）：发车前查在途派发，其他触发源已抢到
+/// claim → true（消费方让位返回，不落评论——瞬时竞态对 ⛔ 文案是误导）。
+/// 与 [`triage_dispatch_err`] 的 RaceYield 臂同判定源（权威 store 查证，
+/// 不靠错误文案形态）。
+pub(crate) fn race_yield_due(deps: &BoardReviewDeps, issue_id: i64, scene: &str) -> bool {
+    if deps.store.has_active_dispatch(issue_id).unwrap_or(false) {
+        info!("[BoardReview] issue {issue_id} {scene}已有在途派发接管，让位");
+        true
+    } else {
+        false
+    }
 }
 
 /// 决策审计：`auto_decide` 活动落库（决策流视图 `board.audit.list` 的
@@ -4217,14 +4493,22 @@ mod tests;
 // 各子模块项经 pub use 保持原 board_review:路径不变。
 // ---------------------------------------------------------------------------
 mod anchors;
+// 技术总监（技术总监机制计划批 4）：外部强制介入机制——修正链穷尽后
+// 内部流程自动触发，审视整条工作链归因给方案；落地全走主流程既有通道。
 mod decision;
+mod director;
 mod evidence;
 mod llm_review;
+// 协商器（技术总监机制计划批 2）：worker design_flawed 主张的机制化
+// 双端协商（上限 2 回合；产物三选一，bot 路由主流程既有通道）。
+mod negotiation;
 mod notify;
 mod parent_project;
 mod prototype_gate;
 mod relay;
 mod remediation;
+// 恢复统一入口（统一异常处置工作流批 3）：七条恢复路径单一守卫链。
+mod resume;
 mod selfcheck;
 
 // 修订单评审与生效面（挑战回路批 3）：对外暴露两个入口——分流判定与
@@ -4239,11 +4523,14 @@ pub mod ripple;
 // （子模块均无 pub 项，pub use 会报重导出可见性告警）。
 pub(crate) use anchors::*;
 pub(crate) use decision::*;
+pub(crate) use director::*;
 pub(crate) use evidence::*;
 pub(crate) use llm_review::*;
+pub(crate) use negotiation::*;
 pub(crate) use notify::*;
 pub(crate) use parent_project::*;
 pub(crate) use prototype_gate::*;
 pub(crate) use relay::*;
+pub(crate) use resume::*;
 pub(crate) use ripple::*;
 pub(crate) use selfcheck::*;

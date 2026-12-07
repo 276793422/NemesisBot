@@ -163,14 +163,17 @@ pub struct BoardFlagConfig {
     /// in_review 自动触发验收 agent（Swarm +；默认 true）。删除本键即回
     /// 「纯人工验收」。
     pub auto_review: bool,
-    /// 验收 PASS 是否自动 done（Swarm +；默认 false = 人工签字放行）。
+    /// 验收 PASS 是否自动 done（Swarm +；默认 true——终局收口 goal 批 3
+    /// 撤最后一个人工闸：PASS 后「待人工确认」与流程自主收口直接冲突。
+    /// config 显式 false 仍保留人工签字通道）。
     pub auto_accept: bool,
     /// FAIL 重派上限，超次转 UNSURE 等人工（Swarm）。
     pub max_redispatch: u32,
     /// 子单全部落定后父单自动收口（全自动流转；默认 false = 停 in_review
     /// 等人工）。true 时父单进 in_review 即触发一次汇总验收（输入=全部子单
     /// 结论 + 各子单最新交付汇报），PASS 自动 done；FAIL/UNSURE 转人工。
-    /// 存在 cancelled 子单的父单不适用（范围缺口必须人工裁决）。
+    /// 含 cancelled 子单的父单：范围裁剪在各自终局收口时已裁决，父单走
+    /// 如实终局分支（terminal:parent_range_gap），不再要求人工裁决范围缺口。
     pub auto_close_parent: bool,
     /// 无限模式（全自动流转；用户裁定；默认 false = 护栏生效）。
     /// true：max_redispatch 视为 ∞（FAIL 无限重派）、UNSURE 带「无法定案」
@@ -251,6 +254,8 @@ pub struct BoardFlagConfig {
     pub relay: BoardRelayConfig,
     /// 需求级挑战回路（`board.challenge` 段）。
     pub challenge: BoardChallengeConfig,
+    /// 升级阶梯预算（`board.escalation` 段；决议二「不允许有人裁」）。
+    pub escalation: BoardEscalationConfig,
 }
 
 /// 需求级挑战回路配置（`board.challenge` 段）。
@@ -291,6 +296,34 @@ impl Default for BoardChallengeConfig {
             max_chains_per_project: 5,
             max_chains_per_issue: 2,
             replan_min_scope: 2,
+        }
+    }
+}
+
+/// 升级阶梯预算配置（`board.escalation` 段；决议二 2026-12-05「不允许
+/// 有人裁」）。判据不可判定（CriterionUndecidable）沿职能阶梯上溯：
+/// ①判据修订 →②受限重规划 →③项目级推倒重来 →烧尽冻结+通知。
+///
+/// ①级预算**不在本段**——修订上限与修订单回路同源（复用
+/// `board.challenge.max_amendment_rounds`），单一真相源不重复；
+/// 本段只管②③级。Default 与决策表 `EscalationState::default()` 逐值
+/// 相等（config 缺省 = 决策表默认，不引入第二套隐含语义）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BoardEscalationConfig {
+    /// 受限重规划（②级，架构级换实现路线）预算上限（缺省 2）：同一议题
+    /// 跨签名累计（换失败签名不重置——签名换形不得让预算永烧不尽）。
+    pub max_replan_rounds: u32,
+    /// 项目级推倒重来（③级，重新拆解）预算上限（缺省 1）：②烧尽后
+    /// 一次性全量重规划；再败 = 组织内矛盾消化阶梯烧尽 → 冻结+通知。
+    pub max_project_replan_rounds: u32,
+}
+
+impl Default for BoardEscalationConfig {
+    fn default() -> Self {
+        Self {
+            max_replan_rounds: 2,
+            max_project_replan_rounds: 1,
         }
     }
 }
@@ -364,7 +397,7 @@ impl Default for BoardFlagConfig {
             plan: BoardPlanConfig::default(),
             dossier: BoardDossierConfig::default(),
             auto_review: true,
-            auto_accept: false,
+            auto_accept: true,
             max_redispatch: 2,
             auto_close_parent: false,
             unlimited_mode: false,
@@ -386,6 +419,7 @@ impl Default for BoardFlagConfig {
             notify: BoardNotifyConfig::default(),
             relay: BoardRelayConfig::default(),
             challenge: BoardChallengeConfig::default(),
+            escalation: BoardEscalationConfig::default(),
         }
     }
 }
@@ -649,9 +683,10 @@ pub struct BoardReviewConfig {
     /// 嵌套 map，键=职能 slug，大小写不敏感）。查表三层覆盖：职能预设 >
     /// 本结构全局字段 > 内置默认；slug 先精确匹配再裸 family 回落
     /// （`dev:cpp` 无精确键时落 `dev` 键——自定义 spec 项继承 family 预设）。
-    /// 代码内置预设：`product`（max_turns=0 + checkers=2 + selfcheck=true，
-    /// 需求源头单全维加强）、`test-blackbox`（checkers=2，人工级防线双
-    /// 检查员防单评委漏判）——config 同名键**逐维度覆盖**内置预设。
+    /// 代码内置预设：`product`（max_turns=0 + checkers=3 + selfcheck=true，
+    /// 需求源头单全维加强）、`test-blackbox`（checkers=3，人工级防线
+    /// 三检查员防漏判；奇数编制消灭对称平票——无多数走判据修订阶梯）——
+    /// config 同名键**逐维度覆盖**内置预设。
     /// 缺键零迁移（`#[serde(default)]`，空 map = 全部走全局/内置）。
     #[serde(default)]
     pub professions: std::collections::BTreeMap<String, BoardProfessionReviewPreset>,
@@ -789,7 +824,9 @@ fn builtin_profession_presets() -> [(&'static str, BoardProfessionReviewPreset);
             "product",
             BoardProfessionReviewPreset {
                 max_turns: Some(0),
-                checkers: Some(2),
+                // 三人奇数编制（决议一 2026-12-05）：奇数消灭对称平票，
+                // 1-1-1 无多数走判据修订阶梯而非等人。
+                checkers: Some(3),
                 selfcheck: Some(true),
             },
         ),
@@ -797,7 +834,7 @@ fn builtin_profession_presets() -> [(&'static str, BoardProfessionReviewPreset);
             "test-blackbox",
             BoardProfessionReviewPreset {
                 max_turns: None,
-                checkers: Some(2),
+                checkers: Some(3),
                 selfcheck: None,
             },
         ),

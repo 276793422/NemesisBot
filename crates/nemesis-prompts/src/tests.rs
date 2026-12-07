@@ -848,6 +848,56 @@ fn planner_prompt_carries_decomposition_discipline_additions() {
 }
 
 #[test]
+fn planner_prompt_carries_code_layout_convention() {
+    // code/ 目录树形改造（2026-12-03 计划 #5）：planner 提示词带目录布局
+    // 约定节 + file:code/ 单一形态锁（file:docs/ 旧形态退役——A 端围栏罩
+    // code/，worker 写不了项目根 docs/，两形态并存 = 假 FAIL 烧重派）。
+    for kw in [
+        "目录布局约定",
+        "code/",
+        "code/docs/",
+        "file:code/",
+        "file:code/src/auth.rs",
+    ] {
+        assert!(
+            board::PLANNER_SYSTEM_PROMPT.contains(kw),
+            "planner 缺目录布局约定关键词 {kw}"
+        );
+    }
+    // 单一形态锁：约定不得引导 planner 写 file:docs/...（worker 围栏内
+    // 永远无法达成该形态的锚点）。
+    assert!(
+        !board::PLANNER_SYSTEM_PROMPT.contains("file:docs/"),
+        "planner 不得出现 file:docs/ 锚点形态（围栏硬罩 code/）"
+    );
+    // 锚点示例行的项目单形态注记。
+    assert!(
+        board::PLANNER_SYSTEM_PROMPT.contains("file:code/src/auth.rs"),
+        "锚点示例须带项目单 code/ 形态样例"
+    );
+}
+
+#[test]
+fn worker_contract_carries_code_layout_discipline() {
+    // code/ 目录树形改造（2026-12-03 计划 #6）：worker 契约带树形布局纪律
+    // 行（仓库根相对形态统一 + 存量平铺不搬动）。
+    let text = std::include_str!("professions/cluster_worker.md");
+    for kw in [
+        "`code/` 子目录",
+        "仓库根（工作副本根）相对",
+        "`code/docs/`",
+        "不强行搬动存量",
+    ] {
+        assert!(text.contains(kw), "worker 契约缺 code/ 布局纪律关键词 {kw}");
+    }
+    // 单一形态锁：契约锚点样例不得出现 file:docs/。
+    assert!(
+        !text.contains("file:docs/"),
+        "worker 契约不得出现 file:docs/ 锚点形态"
+    );
+}
+
+#[test]
 fn review_prompts_both_tiers_carry_anti_loop_discipline() {
     // ①-C 防循环纪律：两档评审提示词都在场（快速档为压缩形态）。
     for (name, text) in [

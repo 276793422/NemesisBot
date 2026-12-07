@@ -206,7 +206,7 @@ pub(super) const PANEL_MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 /// 多检查员面板评审：`checkers > 1` 时并行发出 N 路独立 `run_review_llm`
 /// （每路独立 prompt 副本 + 编号后缀去相关，WorkPool 限并发（permits =
 /// [`PANEL_CONCURRENCY`]， spawn 形态），join 保序），`aggregate_verdicts`
-/// 多数票聚合。`checkers = 1`（默认）直接单路调用，与历史行为字节等价。
+/// 全票通过制聚合。`checkers = 1`（默认）直接单路调用，与历史行为字节等价。
 /// 全路解析失败 → 返回末路错误（与单路 3 轮全败语义一致）。
 ///
 /// （profession-capability-evolution）：单路 = 职能分镜
@@ -316,13 +316,15 @@ pub(super) async fn run_review_panel(
     Ok(aggregate_verdicts(checkers, oks))
 }
 
-/// 多数票聚合（纯函数，穷举可测）：多数 PASS → Pass；多数 FAIL → Fail；
-/// 其余（平票/全 Unsure）→ Unsure（转人工，fail-safe 不偏向自动收货）。
-/// reasons 首条注入投票注记（含无效路注记），其余按路合并去重保序；gap
-/// 取首个非空；criteria 取首个非空、unknowns 按序去重合并（c §③）；
-/// experience 取首个非空；need_evidence/evidence_request 仅在
-/// 聚合结论为 Unsure 时保留——多数已定案的结论不被个别证据请求改写
-/// （挂起只服务"评不了"，不推翻"评得了"）。
+/// 全票通过制聚合（纯函数，穷举可测；2026-12-05 用户拍板）：PASS 须
+/// 全票（一票否决）；FAIL 过半即否决（否决=返工，保守方向）；其余
+/// （分裂/含 Unsure）→ Unsure（fail-safe 不偏向自动收货；竞争性分裂
+/// 落 `split_vote` 走判据修订阶梯，证据缺口走取证/二段评审——不再
+/// 转人工等人）。reasons 首条注入投票注记（含无效路注记），其余按路
+/// 合并去重保序；gap 取首个非空；criteria 取首个非空、unknowns 按序
+/// 去重合并（c §③）；experience 取首个非空；need_evidence/
+/// evidence_request 仅在聚合结论为 Unsure 时保留（挂起只服务
+/// "评不了"，不推翻"评得了"）。
 /// c §③ unknowns 落盘（评审存疑事项 → issue 系统评论的
 /// `unknown: <事项>` 结构化标记行；b ⑥ FINISH 谓词消费此标记，
 /// 人工评论回应即裁决）。去重：历史轮已落的 `unknown: <同文>` 行不
@@ -385,7 +387,11 @@ pub(super) fn aggregate_verdicts(
         .filter(|o| o.verdict == nemesis_board::ReviewVerdict::Fail)
         .count();
     let unsure = n.saturating_sub(pass + fail);
-    let verdict = if pass * 2 > n {
+    // 全票通过制（2026-12-05 用户拍板）：PASS 须全票——所有计票检查员
+    // 一致才算通过（一票否决）；FAIL 过半即否决（否决=返工，保守方向
+    // 过半即可）；其余（分裂/含 Unsure）→ Unsure。单检查员（n=1）语义
+    // 不变：1P→Pass / 1F→Fail / 1U→Unsure。
+    let verdict = if pass == n && n > 0 {
         nemesis_board::ReviewVerdict::Pass
     } else if fail * 2 > n {
         nemesis_board::ReviewVerdict::Fail
@@ -394,7 +400,7 @@ pub(super) fn aggregate_verdicts(
     };
 
     let mut reasons = vec![format!(
-        "{} 位检查员投票：PASS×{pass} FAIL×{fail} UNSURE×{unsure}（多数票裁决）",
+        "{} 位检查员投票：PASS×{pass} FAIL×{fail} UNSURE×{unsure}（全票通过制）",
         requested
     )];
     if n < requested {
@@ -461,6 +467,13 @@ pub(super) fn aggregate_verdicts(
     let anchor_question = outputs
         .iter()
         .find_map(|o| o.anchor_question.clone().filter(|s| !s.trim().is_empty()));
+    // 分裂票标记（决议一/三 2026-12-05）：全票通过制下任何非全票分裂——
+    // 竞争性定案票（PASS 与 FAIL）同时在场（如 2P+1F、1P+1F+1U）——
+    // 都是检查员分歧（split_vote=true）→ 判据不可判定（决议二升级
+    // 阶梯入口）。含 Unsure 的非竞争分裂（如 2P+1U）与全 Unsure 是证据
+    // 缺口（split_vote=false → 取证/二段评审），处置路径不同；单
+    // 检查员无从谈分裂，恒 false。
+    let split_vote = verdict == nemesis_board::ReviewVerdict::Unsure && pass > 0 && fail > 0;
 
     nemesis_board::ReviewOutput {
         verdict,
@@ -474,6 +487,7 @@ pub(super) fn aggregate_verdicts(
         gap_closure,
         intent_anchor_coarse,
         anchor_question,
+        split_vote,
     }
 }
 

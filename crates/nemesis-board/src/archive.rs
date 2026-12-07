@@ -245,9 +245,30 @@ pub fn ensure_scaffold(
     status: &str,
 ) -> Result<bool, String> {
     let fresh = !root.join("project.json").exists();
-    for sub in ["docs/review", "artifacts", "records"] {
+    for sub in ["docs/review", "artifacts", "records", "code"] {
         std::fs::create_dir_all(root.join(sub))
             .map_err(|e| format!("创建档案子目录 {sub} 失败: {e}"))?;
+    }
+    // code/ 目录树形改造（2026-12-03 计划 #1）：代码进 `code/`，系统档案
+    // 留根。两个 README 都是种子写法（文件不存在才写，worker 用自己的
+    // 项目 README 覆盖 = 使命完成；幂等，存量项目补目录不覆盖已有文件）。
+    // 不动 .gitignore——两个 md 不在排除面，天然进基线（首派发基线含
+    // code/，防拍平的第二份契约）。
+    let code_readme = root.join("code").join("README.md");
+    if !code_readme.exists() {
+        std::fs::write(
+            &code_readme,
+            "# code/\n\n本目录是 worker 交付区：源码/构建脚本/测试放本目录顶层（常规项目结构），设计文档/测试报告放本目录下 docs/（仓库形态 code/docs/）。\n交付锚点按仓库根相对路径写 `file:code/...`；勿把代码拍平到项目根（根目录是系统档案区：project.json/timeline.jsonl/records/artifacts）。\n",
+        )
+        .map_err(|e| format!("创建 code/README.md 失败: {e}"))?;
+    }
+    let root_readme = root.join("README.md");
+    if !root_readme.exists() {
+        std::fs::write(
+            &root_readme,
+            "# 看板项目目录\n\n本目录由看板系统管理：\n\n- `code/` —— worker 交付区（执行根；源码/构建/测试在 code/ 顶层，worker 文档在 code/docs/）\n- `docs/` —— 系统评审投影（plan/review/summary，系统写入，勿手工编辑）\n- `artifacts/`、`records/` —— 系统工件与执行档案\n- `project.json`、`timeline.jsonl`、`.gitignore` —— 系统档案（不入 git 跟踪树）\n\n代码不要放在根目录：一律进 `code/`；worker 的设计文档/测试报告也进 `code/docs/`。\n",
+        )
+        .map_err(|e| format!("创建 README.md 失败: {e}"))?;
     }
     if fresh {
         let manifest = ProjectManifest {

@@ -364,6 +364,56 @@ impl ModuleHandler for BoardHandler {
                 // 查询（仅 in_progress 单，indexed）。
                 let handoffs = scan_live_handoffs();
                 let plan_ready = plan_ready_by_issue();
+                // 等人缺口徽标批量投影（黄字区分——mixed 悬挂语义层）：
+                // 全表三列一次读 + 内存子树聚合，不 N+1。判定与 sync 缺口
+                // 评论/铃铛同款：in_review 单的子树含 cancelled 且非全 done
+                // = 黄字等人单（缺口挂起形态——纯在途子树 sync 不推
+                // in_review，黄字 in_review 必然伴随 cancelled 在场）。
+                let waiting_gap: std::collections::HashSet<i64> = {
+                    let mut children_by_parent: std::collections::HashMap<i64, Vec<i64>> =
+                        std::collections::HashMap::new();
+                    let mut status_by_id: std::collections::HashMap<i64, String> =
+                        std::collections::HashMap::new();
+                    for (id, parent, status) in store.issue_parent_status_briefs()? {
+                        status_by_id.insert(id, status);
+                        if let Some(p) = parent {
+                            children_by_parent.entry(p).or_default().push(id);
+                        }
+                    }
+                    let mut set = std::collections::HashSet::new();
+                    for issue in &issues {
+                        if issue.status != IssueStatus::InReview {
+                            continue;
+                        }
+                        let mut stack: Vec<i64> = children_by_parent
+                            .get(&issue.id)
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut seen = std::collections::HashSet::new();
+                        let mut has_cancelled = false;
+                        let mut all_done = !stack.is_empty();
+                        while let Some(id) = stack.pop() {
+                            if !seen.insert(id) {
+                                continue;
+                            }
+                            match status_by_id.get(&id).map(String::as_str) {
+                                Some("done") => {}
+                                Some("cancelled") => {
+                                    has_cancelled = true;
+                                    all_done = false;
+                                }
+                                _ => all_done = false,
+                            }
+                            if let Some(kids) = children_by_parent.get(&id) {
+                                stack.extend(kids.iter().copied());
+                            }
+                        }
+                        if has_cancelled && !all_done {
+                            set.insert(issue.id);
+                        }
+                    }
+                    set
+                };
                 for issue in &issues {
                     let mut v =
                         serde_json::to_value(issue).map_err(|e| format!("serialize issue: {e}"))?;
@@ -400,6 +450,12 @@ impl ModuleHandler for BoardHandler {
                         // 强信号：停车等裁决（✋ 待你决策徽标数据源）。
                         if let Some(nu) = needs_user_projection(&handoffs, issue) {
                             obj.insert("needs_user".to_string(), nu);
+                        }
+                        // 等人缺口（黄字区分）：黄字 in_review + 子树含终局
+                        // 缺口 = 「⛔ 等人」徽标数据源（区别于普通审核中——
+                        // 修复 mixed 悬挂后黄字必然伴随 cancelled 在场）。
+                        if waiting_gap.contains(&issue.id) {
+                            obj.insert("waiting_gap".to_string(), serde_json::json!(true));
                         }
                         // 人工触点（P1）：活卡轻投影（badge/置顶/倒计时数据源；
                         // 全量触点走 touchpoint.list / workbench.get）。None
@@ -2172,6 +2228,15 @@ fn board_config_set(
                 // 消费侧（run_review_panel）同样收敛，这里前置拒绝给出明确文案。
                 if board.review.checkers < 1 || board.review.checkers > 5 {
                     return Err("review.checkers 需要在 1..=5 范围内".to_string());
+                }
+                // 偶数不硬拒（配置主权），但一次性 WARN 提示改奇数（决议一
+                // 2026-12-05）：奇数消灭对称平票；偶数平票落 split_vote/
+                // UNSURE 走判据修订阶梯，能走通但浪费一拍对称票。
+                if board.review.checkers > 1 && board.review.checkers % 2 == 0 {
+                    tracing::warn!(
+                        "[Board] review.checkers={} 为偶数：多检查员建议奇数编制（如 3），偶数编制可能对称分裂（PASS×n / FAIL×n），全票通过制下分裂不定案、将走判据修订阶梯（决议二）",
+                        board.review.checkers
+                    );
                 }
             }
             "budget.max_subissues_per_parent" => {

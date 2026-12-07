@@ -12,8 +12,20 @@
 //! 不为记账阻塞决策链）。本模块住在 nemesis-board：bot 评审链与 web 层
 //! （修订工单治理/视图投影）两个潜在消费方共用同一 JSON 文件，跨 crate
 //! 公开避免反向依赖。
+//!
+//! 入口关闭记录（gate）**不在本账本**：批 4 评论去 IPC 化迁入 board.db
+//! 表 `challenge_gate`（[`crate::models::ChallengeGate`]；store 三方法
+//! `close_challenge_gate` / `challenge_gate_of` / `clear_challenge_gate`）。
+//! 旧形态 gate 住本文件 `gates` 段，而 dispatch prompt 组装侧
+//! （workflow-core）无 workspace 根读不到 JSON 账本，只能靠解析「⛔ 挑战
+//! 入口关闭」评论首行投影——评论首行成了机器契约。入表后机器消费面
+//! 全部走表；本文件 `gates` 段只剩迁移读取（[`migrate_legacy_gates`]，
+//! 迁完即抹）。
 
 use std::path::{Path, PathBuf};
+
+use crate::models::ChallengeGate;
+use crate::store::BoardStore;
 
 /// 单条挑战链的在账记录。
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
@@ -53,26 +65,14 @@ impl ChainRecord {
     }
 }
 
-/// 挑战入口关闭记录（挑战回路批 5 同源单链上限）：源单终结链数达
-/// `max_chains_per_issue` 后挑战入口关闭，直到 intent 指纹变化（单据被
-/// 改过）才重开。intent 锚 = 关闭时点的源单 intent 指纹（重开判据 =
-/// 现算指纹 ≠ 锚 → 重开并清记录）。
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
-pub struct GateRecord {
-    pub issue_id: i64,
-    /// 关闭时点的源单 intent 指纹（[`crate::intent::intent_fingerprint`]）。
-    pub intent_hash: String,
-    /// 关闭时点的终结链数（廉价确认段文案素材）。
-    pub chains: u32,
-    pub closed_at: i64,
-}
-
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct LedgerFile {
     chains: Vec<ChainRecord>,
-    /// 挑战入口关闭记录（批 5；旧账本文件无此段 = serde default 空表）。
-    #[serde(default)]
-    gates: Vec<GateRecord>,
+    /// **遗留段**（批 5 起写入、批 4 迁入 board.db 后只读）：旧版入口
+    /// 关闭记录，字段与 [`ChallengeGate`] 同形。只供
+    /// [`migrate_legacy_gates`] 读取；迁完即清，空段不序列化。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    gates: Vec<ChallengeGate>,
 }
 
 /// 挑战链账本（随 workspace 走，按次落盘）。
@@ -94,40 +94,54 @@ fn now_secs() -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// 入口关闭 marker（gate 的 dispatch 投影）
+// 入口关闭通知评论（人读镜像）
 // ---------------------------------------------------------------------------
 
-/// 入口关闭系统评论前缀（挑战回路批 5）。gate 落账时 bot 侧同步落一条
-/// 本前缀评论——dispatch prompt 组装侧（workflow-core）无 workspace 根、
-/// 构造不了账本实例，改从评论面读 gate 投影（与挑战诱导段同构：marker
-/// 评论驱动，零新依赖）。解析见 [`parse_gate_marker`]。
+/// 入口关闭系统评论前缀（挑战回路批 5 引入）。批 4 评论去 IPC 化后**只是
+/// 人读通知**：gate 的机器事实在 board.db `challenge_gate` 表，消费面
+/// （bot 受理闸 / dispatch 廉价确认段 / 人工重派意图检查）一律读表——
+/// 本评论不承载任何解析契约，改文案不影响机器行为。
 pub const CHALLENGE_GATE_MARKER: &str = "⛔ 挑战入口关闭";
 
-/// 渲染入口关闭 marker 评论（首行机械字段 = 解析契约；正文人读）。
-pub fn render_gate_marker(chains: u32, intent_hash: &str) -> String {
+/// 渲染入口关闭通知评论（纯人读；首次关闭时落一条）。
+pub fn render_gate_marker(chains: u32) -> String {
     format!(
-        "{CHALLENGE_GATE_MARKER} | chains={chains} | intent={intent_hash}\n\
-         本单终结挑战链 {chains} 条达上限，挑战入口已关闭（单据内容变化后自动重开）。\
+        "{CHALLENGE_GATE_MARKER}：本单终结挑战链 {chains} 条达上限，挑战入口已关闭（单据内容变化后自动重开）。\
          后续重派将前置廉价确认段；重复挑战只记账确认、不再开修订循环。"
     )
 }
 
-/// 解析入口关闭 marker（返回 (终结链数, intent 指纹)）；形态不合法 =
-/// None（调用方诚实降级为无 gate）。
-pub fn parse_gate_marker(content: &str) -> Option<(u32, String)> {
-    let head = content.trim_start().lines().next()?;
-    let rest = head.strip_prefix(CHALLENGE_GATE_MARKER)?;
-    let mut chains: Option<u32> = None;
-    let mut intent: Option<String> = None;
-    for seg in rest.split('|') {
-        let seg = seg.trim();
-        if let Some(v) = seg.strip_prefix("chains=") {
-            chains = v.trim().parse().ok();
-        } else if let Some(v) = seg.strip_prefix("intent=") {
-            intent = Some(v.trim().to_string());
+/// 旧 JSON 账本 `gates` 段一次性迁入 board.db `challenge_gate` 表（批 4
+/// 评论去 IPC 化）：gateway 启动装配期调用，须先于派发面注入（廉价确认
+/// 段/人工重派意图检查改读表——迁移前的窗口期读到空 gate = 入口误开）。
+///
+/// 迁入 = set-or-keep（表内已有同单记录不动，`closed_at` 原样保留）→
+/// 全部成功后抹掉文件里的 `gates` 段（下次启动零工作）。单据已不存在
+/// 的旧记录（JSON 账本与 board.db 失配，如库被重建）跳过不迁——gate 对
+/// 不存在的单没有意义。任一条写入失败 = 文件不动、返回 Err（下次启动
+/// 重试，gate 记录不丢）。返回（实际迁入条数, 跳过条数）；无 `gates`
+/// 段 / 文件缺席 = Ok((0, 0))。
+pub fn migrate_legacy_gates(
+    store: &BoardStore,
+    workspace: &Path,
+) -> Result<(usize, usize), String> {
+    let _io = LEDGER_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ledger = ChallengeChainLedger::load(workspace);
+    if ledger.inner.gates.is_empty() {
+        return Ok((0, 0));
+    }
+    let mut migrated = 0usize;
+    let mut skipped = 0usize;
+    for gate in &ledger.inner.gates {
+        if store.import_challenge_gate(gate)? {
+            migrated += 1;
+        } else {
+            skipped += 1;
         }
     }
-    Some((chains?, intent?))
+    ledger.inner.gates.clear();
+    ledger.save();
+    Ok((migrated, skipped))
 }
 
 impl ChallengeChainLedger {
@@ -267,44 +281,6 @@ impl ChallengeChainLedger {
         chain.updated_at = now_secs();
         self.save();
         true
-    }
-
-    /// 入口关闭记录（链收口点查终结链数达上限时落账）。已有记录 = 不动
-    /// （关闭锚 intent 以首次关闭时点为准，重复收口不改锚——锚漂移会让
-    /// 「intent 变化重开」判据失真）。
-    pub fn close_gate(&mut self, issue_id: i64, intent_hash: &str, chains: u32) {
-        let _io = LEDGER_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        *self = std::mem::take(self).reload();
-        if self.inner.gates.iter().any(|g| g.issue_id == issue_id) {
-            return;
-        }
-        self.inner.gates.push(GateRecord {
-            issue_id,
-            intent_hash: intent_hash.to_string(),
-            chains,
-            closed_at: now_secs(),
-        });
-        self.save();
-    }
-
-    /// 入口关闭记录读取（受理闸/廉价确认段消费面）。
-    pub fn gate_of(&self, issue_id: i64) -> Option<GateRecord> {
-        self.inner
-            .gates
-            .iter()
-            .find(|g| g.issue_id == issue_id)
-            .cloned()
-    }
-
-    /// 清除入口关闭记录（intent 指纹变化 = 单据被改过 = 重开挑战入口）。
-    pub fn clear_gate(&mut self, issue_id: i64) {
-        let _io = LEDGER_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        *self = std::mem::take(self).reload();
-        let before = self.inner.gates.len();
-        self.inner.gates.retain(|g| g.issue_id != issue_id);
-        if self.inner.gates.len() != before {
-            self.save();
-        }
     }
 
     /// 活跃链修订轮次 +1（修订评审拒绝时调用），返回记账后的轮次；

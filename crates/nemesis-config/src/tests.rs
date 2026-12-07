@@ -4129,19 +4129,20 @@ fn test_board_required_checks_default_empty_and_roundtrip() {
 
 #[test]
 fn test_profession_review_preset_builtin_defaults() {
-    // 内置预设：product 单全维加强（不限取证 + 双检查员 + 自检挂起）；
-    // test-blackbox 双检查员（人工级防线防单评委漏判）；dev/test-whitebox
-    // 无内置预设 = 全局默认。空 map + 缺段两形态一致。
+    // 内置预设：product 单全维加强（不限取证 + 三检查员 + 自检挂起）；
+    // test-blackbox 三检查员（人工级防线多人防漏判，奇数编制消灭对称
+    // 平票——决议一 2026-12-05）；dev/test-whitebox 无内置预设 = 全局
+    // 默认。空 map + 缺段两形态一致。
     let cfg: BoardFlagConfig = serde_json::from_str("{}").unwrap();
     let review = &cfg.review;
 
     let product = review.resolve_for_profession(Some("product"));
     assert_eq!(product.max_turns, 0, "product 内置：不限取证");
-    assert_eq!(product.checkers, 2, "product 内置：双检查员");
+    assert_eq!(product.checkers, 3, "product 内置：三检查员（奇数）");
     assert!(product.selfcheck, "product 内置：自检挂起开");
 
     let blackbox = review.resolve_for_profession(Some("test-blackbox"));
-    assert_eq!(blackbox.checkers, 2, "test-blackbox 内置：双检查员");
+    assert_eq!(blackbox.checkers, 3, "test-blackbox 内置：三检查员（奇数）");
     assert_eq!(blackbox.max_turns, review.max_turns, "未设维度沿用全局");
     assert_eq!(blackbox.selfcheck, review.selfcheck, "未设维度沿用全局");
 
@@ -4152,7 +4153,7 @@ fn test_profession_review_preset_builtin_defaults() {
 
     // 大小写不敏感（与派发 matcher 同口径）。
     let upper = review.resolve_for_profession(Some("Product"));
-    assert_eq!(upper.checkers, 2);
+    assert_eq!(upper.checkers, 3);
 }
 
 #[test]

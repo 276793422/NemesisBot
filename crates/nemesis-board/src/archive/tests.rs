@@ -222,9 +222,22 @@ fn ensure_scaffold_first_run_creates_all_and_idempotent() {
     assert!(root.join("project.json").exists());
     assert!(root.join("timeline.jsonl").exists());
     assert!(root.join(".gitignore").exists());
-    for sub in ["docs/review", "artifacts", "records"] {
+    for sub in ["docs/review", "artifacts", "records", "code"] {
         assert!(root.join(sub).is_dir(), "{sub} 必须存在");
     }
+    // code/ 树形改造（计划 2026-12-03 #1）：code/ 种子 README 在场且口径 =
+    // 「worker 交付区（执行根）+ 仓库根相对锚点形态」；根 README 提及 code/。
+    let code_readme = root.join("code").join("README.md");
+    assert!(code_readme.is_file(), "code/README.md 种子必须存在");
+    let code_readme_text = std::fs::read_to_string(&code_readme).unwrap();
+    assert!(code_readme_text.contains("worker 交付区"));
+    assert!(code_readme_text.contains("file:code/"));
+    assert!(code_readme_text.contains("code/docs/"));
+    let root_readme_text = std::fs::read_to_string(root.join("README.md")).unwrap();
+    assert!(
+        root_readme_text.contains("code/"),
+        "根 README 必须描述 code/ 目录"
+    );
     // manifest 内容落盘正确。
     let m = read_manifest(&root).expect("manifest 可读");
     assert_eq!(m.project_id, 7);
@@ -236,6 +249,7 @@ fn ensure_scaffold_first_run_creates_all_and_idempotent() {
     // 幂等：用户改动不被覆盖（语义），fresh=false。
     std::fs::write(root.join("timeline.jsonl"), b"user data").unwrap();
     std::fs::write(root.join(".gitignore"), b"user rules").unwrap();
+    std::fs::write(root.join("code").join("README.md"), b"worker note").unwrap();
     assert!(!ensure_scaffold(&root, 9, "renamed", "done").unwrap());
     assert_eq!(
         std::fs::read(root.join("timeline.jsonl")).unwrap(),
@@ -244,6 +258,11 @@ fn ensure_scaffold_first_run_creates_all_and_idempotent() {
     assert_eq!(
         std::fs::read(root.join(".gitignore")).unwrap(),
         b"user rules"
+    );
+    assert_eq!(
+        std::fs::read(root.join("code").join("README.md")).unwrap(),
+        b"worker note",
+        "code/README.md 用户改动不得被种子覆盖"
     );
     // project.json 未重建（保留首次内容）。
     assert_eq!(read_manifest(&root).unwrap().project_id, 7);
@@ -406,6 +425,17 @@ fn git_baseline_inits_repo_and_commits_head() {
     assert!(
         tree.get_path(std::path::Path::new(".gitignore")).is_err(),
         ".gitignore 自排除，不入基线"
+    );
+    // 脚手架种子入基线（code/ 树形改造 #7）：README 与 code/README.md 是
+    // 初始工作集的一部分——基线树缺种子会让 worker 首轮 diff 带上种子增行。
+    assert!(
+        tree.get_path(std::path::Path::new("README.md")).is_ok(),
+        "README.md 种子入基线"
+    );
+    assert!(
+        tree.get_path(std::path::Path::new("code/README.md"))
+            .is_ok(),
+        "code/README.md 种子入基线"
     );
     assert_eq!(
         head.message().unwrap(),

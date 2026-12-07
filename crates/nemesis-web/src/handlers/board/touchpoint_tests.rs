@@ -34,9 +34,9 @@ const REMIND_AFTER_MS: i64 = 600_000;
 // 夹具
 // ---------------------------------------------------------------------------
 
-fn open_store(name: &str) -> (std::path::PathBuf, BoardStore) {
+fn open_store(name: &str) -> (std::path::PathBuf, Arc<BoardStore>) {
     let dir = unique_dir(name);
-    let store = BoardStore::open(&dir.join("board.db"), "NB").expect("open store");
+    let store = Arc::new(BoardStore::open(&dir.join("board.db"), "NB").expect("open store"));
     (dir, store)
 }
 

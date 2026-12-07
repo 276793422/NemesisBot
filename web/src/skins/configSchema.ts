@@ -154,7 +154,7 @@ const FIELDS: Record<string, Omit<SchemaField, 'key' | 'default'>> = {
   'board.review.max_turns': { label: '评审取证轮数（0=不限）', type: 'number', range: { min: 0, max: 10, step: 1 } },
   'board.review.selfcheck': { label: '两段式自检（取证→复核）', type: 'boolean' },
   'board.review.auto_close_project': { label: '项目自动收口（缺省 opt-in）', type: 'boolean' },
-  'board.review.checkers': { label: '多检查员路数（平票转人工）', type: 'number', range: { min: 1, max: 5, step: 1 } },
+  'board.review.checkers': { label: '多检查员路数（全票通过制）', type: 'number', range: { min: 1, max: 5, step: 1 } },
   'board.review.tier': { label: '评审档位', type: 'enum', options: ['thorough', 'fast'] },
   'board.review.exec_anchors_enabled': { label: 'exec 锚点验收（命令实测）', type: 'boolean' },
   'board.review.exec_anchor_timeout_secs': { label: 'exec 锚点单命令超时（秒）', type: 'number', range: { min: 1, max: 3600, step: 10 } },

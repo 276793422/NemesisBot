@@ -537,9 +537,10 @@ async fn gate_pass_arm(deps: &BoardReviewDeps, issue: &nemesis_board::Issue, raw
     let store = deps.store.clone();
     let reviewer = Actor::agent(deps.identity.node_id());
     let brief = render_gate_report_brief(raw);
-    // 机器闸通过 = 此前语义评审失败签名全部过时（issue 级清账）。
+    // 机器闸通过 = 此前语义评审失败签名全部过时（issue 级清账，漏斗
+    // 三件套齐清——批4-2 清账语义一处定义）。
     let mut fail_streaks = nemesis_board::fail_streak::FailStreakLedger::load(&deps.workspace);
-    fail_streaks.clear(issue_id);
+    clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
     let unattended = nemesis_web::handlers::board::touchpoints::resolve_unattended(
         &store,
         issue,
@@ -691,8 +692,9 @@ async fn gate_pass_arm(deps: &BoardReviewDeps, issue: &nemesis_board::Issue, raw
 }
 
 /// FAIL 臂：报告证据落评论 → 同因熔断账本（签名=失败场景 id 集合）→
-/// 熔断停车转人工；未熔断走重派（estop 检查点 / 预算保险丝 / 换节点 /
-/// 并发让位 / 发车分臂与既有 FAIL 重派同源），机器闸复验取代人工复验。
+/// 熔断终局收口（`terminal_close_issue` 五件套，牌不再点亮）；未熔断走
+/// 重派（estop 检查点 / 预算保险丝 / 换节点 / 并发让位 / 发车分臂与既有
+/// FAIL 重派同源），机器闸复验取代人工复验。
 async fn gate_fail_arm(
     deps: &BoardReviewDeps,
     issue: &nemesis_board::Issue,
@@ -731,58 +733,42 @@ async fn gate_fail_arm(
         "fail",
         serde_json::json!({ "failing": failing }),
     );
-    // 同因熔断（签名 = 排序失败场景集合；同一批场景反复挂 → 停车转人工，
-    // 无机械进展的重派授权到此为止）。
+    // 同因熔断（签名 = 排序失败场景集合；同一批场景反复挂 → 终局收口，
+    // 无机械进展的重派授权到此为止——打回重开/重派是用户主权再战通道）。
     let signature = format!("prototype_gate:{}", failing.join(","));
     let mut fail_streaks = nemesis_board::fail_streak::FailStreakLedger::load(&deps.workspace);
     if let nemesis_board::fail_streak::StreakOutcome::Tripped(n) =
         fail_streaks.record_and_check(issue_id, &signature)
     {
-        fail_streaks.clear(issue_id);
-        let dispatches = store.list_dispatches(issue_id).unwrap_or_default();
-        let handoff_note = park_with_handoff(
+        // 熔断终局 = 回合终局：清账漏斗三件套齐清（批4-2）。
+        clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+        terminal_close_issue(
             deps,
-            &issue.number,
-            issue_id,
-            nemesis_board::handoff::HandoffSpec {
-                stop_kind: "prototype_gate_streak",
-                suggested_action: "manual_check",
-                hint: format!(
-                    "机器行为闸同一失败签名连续 {n} 轮（失败场景：{}）：试玩复验无收敛，人工上手试玩定位后复评或手动重派",
-                    failing.join(", ")
+            issue,
+            TerminalClosure {
+                gap_kind: "impl_defect",
+                gap_label: "原型机器行为闸同因熔断",
+                gap_detail: format!(
+                    "机器行为闸同一失败签名连续 {n} 轮（失败场景：{}）：试玩复验无收敛，无机械进展的重派授权到此为止。\n\n{}",
+                    failing.join(", "),
+                    brief
                 ),
-                resume_entry: "review.retrigger（number=NB-x，人工处理后复评）".into(),
-                environment: last_dispatch_env(&dispatches),
-                attempted: vec![serde_json::json!({
-                    "action": "prototype_gate_redispatch",
-                    "result": format!("同因熔断：{signature} 连续 {n} 轮"),
-                })],
+                tried: format!(
+                    "机器闸自动重派阶梯（estop 检查点/预算保险丝/换节点/并发让位，与既有 FAIL 重派同源）已用尽；同因熔断签名 {signature} 连续 {n} 轮"
+                ),
+                resume_hint: "修复闭环后 issue.reopen / review.retrigger 重走机器闸与验收；或人工重派/新建单",
+                mention: human_mention,
+                mail_key: "board_upgrade",
+                audit_extra: serde_json::json!({
+                    "signature": signature,
+                    "streak": n,
+                    "disposition": "terminal:prototype_gate_streak",
+                }),
             },
         );
-        let comment = format!(
-            "{}⛔ 原型机器行为闸同因熔断：同一批失败场景连续 {n} 轮未通过，已停止重派，请人工上手试玩后裁决。\n{handoff_note}",
-            human_mention
+        warn!(
+            "[BoardReview] issue {issue_id} 机器闸同因熔断（{signature} ×{n}）→ 终局收口（牌不再点亮）"
         );
-        // BUG-20261118-173：熔断移交评论写失败不再静默——人工需看到「停止重派」。
-        if let Err(e) = store.add_comment(NewComment {
-            issue_id,
-            author: reviewer.clone(),
-            content: comment,
-            parent_id: None,
-            ctype: CommentType::Comment,
-        }) {
-            warn!(
-                "[BoardReview] issue {issue_id} 机器闸熔断移交评论落库失败：{e}（熔断流程照常，人工侧可见性受损）"
-            );
-        }
-        record_auto_decide(
-            deps,
-            issue_id,
-            "escalate_human",
-            "prototype_gate_fail_streak",
-            serde_json::json!({ "signature": signature, "streak": n }),
-        );
-        warn!("[BoardReview] issue {issue_id} 机器闸同因熔断（{signature} ×{n}）→ 转人工");
         return;
     }
     // estop 检查点：发车前最后一闸。
@@ -805,25 +791,32 @@ async fn gate_fail_arm(
                 "[BoardReview] issue {issue_id} 机器闸重派预算超限（unlimited_mode 仅告警继续）：{breach}"
             );
         } else {
-            if let Err(ce) = store.add_comment(NewComment {
-                issue_id,
-                author: reviewer.clone(),
-                content: format!(
-                    "{}🛑 机器闸重派预算超限，停止自动重派，请人工裁决。\n\n超限项：{breach}",
-                    human_mention
-                ),
-                parent_id: None,
-                ctype: CommentType::Comment,
-            }) {
-                warn!("[Board] 系统评论落库失败：{ce}（流程照常，人工可见性受损）");
-            }
-            record_auto_decide(
+            // T 类终局（终局收口 goal，照 mod.rs 重派预算超限先例）：预算
+            // 是用户出的钱，超限即停不是请求追加 → 终局止损；清账纪律同
+            // 先例（调大预算后 review.retrigger 复评不被旧计数推到误熔断）。
+            clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+            terminal_close_issue(
                 deps,
-                issue_id,
-                "escalate_human",
-                "prototype_gate_budget",
-                serde_json::json!({ "breach": breach }),
+                issue,
+                TerminalClosure {
+                    gap_kind: "budget_exhausted",
+                    gap_label: "机器闸重派预算超限（资源闸止损）",
+                    gap_detail: format!(
+                        "机器闸重派预算超限，任务冻结（资源墙：预算是用户出的钱，\
+                         超限即停不是请求追加）。\n\n超限项：{breach}"
+                    ),
+                    tried: format!("机器闸重派预算三维核验：{breach}"),
+                    resume_hint: "调大 board.budget.*（0=关该维）后 \
+                         review.retrigger（number=NB-x）复评（重走机器闸）",
+                    mention: human_mention,
+                    mail_key: "board_budget",
+                    audit_extra: serde_json::json!({
+                        "disposition": "terminal:budget_exhausted",
+                        "breach": breach,
+                    }),
+                },
             );
+            warn!("[BoardReview] issue {issue_id} 机器闸重派预算超限 → 终局收口（{breach}）");
             return;
         }
     }
@@ -831,28 +824,39 @@ async fn gate_fail_arm(
     let target = match pick_redispatch_target(deps, issue, &dispatches) {
         Ok(c) => c.into_target(),
         Err(e) => {
-            let msg = format!("⛔ 机器闸未通过，确定重派目标失败：{e}（请人工派发或处置）");
-            if let Err(ce) = store.add_comment(NewComment {
-                issue_id,
-                author: Actor::system("board-review"),
-                content: msg,
-                parent_id: None,
-                ctype: CommentType::System,
-            }) {
-                warn!("[Board] 系统评论落库失败：{ce}（流程照常，人工可见性受损）");
-            }
-            record_auto_decide(
+            // T 类终局（终局收口 goal，照 mod.rs 重派目标决策失败先例）：
+            // 当前无可用执行资源（infra_down）——此后无人兜底（旧 sticky
+            // escalate_human + 请人工注释是人兜底死态）→ 终局 + 恢复途径
+            // 指引；节点恢复后可重派/复评（重走机器闸）。
+            clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
+            terminal_close_issue(
                 deps,
-                issue_id,
-                "escalate_human",
-                "prototype_gate_target_pick_failed",
-                serde_json::json!({ "error": e }),
+                issue,
+                TerminalClosure {
+                    gap_kind: "infra_down",
+                    gap_label: "机器闸重派目标决策失败（无可用执行资源）",
+                    gap_detail: format!(
+                        "机器行为闸未通过后确定重派目标失败：{e}——当前无可用执行资源，\
+                         自动重派链路无可继续动作。"
+                    ),
+                    tried: format!("机器闸重派目标决策（pick_redispatch_target）失败：{e}"),
+                    resume_hint: "节点上线/资源恢复后 issue.dispatch（重新派发）或 \
+                         review.retrigger（number=NB-x）复评（重走机器闸）",
+                    mention: human_mention,
+                    mail_key: "board_upgrade",
+                    audit_extra: serde_json::json!({
+                        "disposition": "terminal:prototype_gate_target_pick_failed",
+                        "error": e,
+                    }),
+                },
+            );
+            warn!(
+                "[BoardReview] issue {issue_id} 机器闸重派目标决策失败 → 终局收口（infra_down）：{e}"
             );
             return;
         }
     };
-    if store.has_active_dispatch(issue_id).unwrap_or(false) {
-        info!("[BoardReview] issue {issue_id} 机器闸 FAIL 复核期间已有在途派发接管，重派让位");
+    if race_yield_due(deps, issue_id, "机器闸 FAIL 复核期间") {
         return;
     }
     // 发车统一走 core 入口（双档 B2 收编）：本地接收者词（self /
@@ -884,25 +888,25 @@ async fn gate_fail_arm(
             );
         }
         Err(e) => {
-            // 发车失败三分诊（与既有 FAIL 重派 Err 臂同纪律）。
-            if deps.estop.is_engaged() {
-                warn!("[BoardReview] issue {issue_id} 机器闸重派失败（estop 挂起）：{e}");
-                return;
+            // 发车失败三分诊（单实现）：竞态判定走权威 store 查证
+            // （旧「错误文案 contains 已有在途派发/并发」字符串协议
+            // 变体已收编——错误文案是实现细节，匹配它=字符串协议脆弱面）。
+            match triage_dispatch_err(deps, issue_id, "机器闸重派", &e) {
+                DispatchErrTriage::EstopFrozen => {}
+                DispatchErrTriage::RaceYield => {}
+                DispatchErrTriage::RealFailure => {
+                    warn!("[BoardReview] issue {issue_id} 机器闸重派失败：{e} → 挂卡转人工");
+                    let _ = gate_infra_arm(
+                        deps,
+                        issue,
+                        &format!(
+                            "机器闸重派发车失败：{}",
+                            nemesis_utils::string_utils::truncate(&e, 300)
+                        ),
+                    )
+                    .await;
+                }
             }
-            if e.contains("已有在途派发") || e.contains("并发") {
-                info!("[BoardReview] issue {issue_id} 机器闸重派并发让位：{e}");
-                return;
-            }
-            warn!("[BoardReview] issue {issue_id} 机器闸重派失败：{e} → 挂卡转人工");
-            let _ = gate_infra_arm(
-                deps,
-                issue,
-                &format!(
-                    "机器闸重派发车失败：{}",
-                    nemesis_utils::string_utils::truncate(&e, 300)
-                ),
-            )
-            .await;
         }
     }
 }

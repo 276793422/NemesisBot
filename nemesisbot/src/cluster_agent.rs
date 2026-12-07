@@ -1287,6 +1287,18 @@ fn truncate_str(s: &str, max_len: usize) -> String {
 /// 共用——两处口径必须一致，否则 worker 按 tool_path_base 写对的相对
 /// 路径，回传时却按进程 cwd 读不到（根修：交付回传面此前
 /// 对相对路径形同虚设）。
+///
+/// **code/ 目录树形改造裁定（2026-12-03 计划 #3 实施偏差，评审留痕）**：
+/// B 端基准**保持 exec_dir（仓库根相对）不切 code/**——worker 的文件
+/// 工具相对路径、交付清单路径、`file:` 锚点三面共用**同一仓库根相对
+/// 形态**（`code/src/main.rs`），零歧义。若基准切 code/（计划原文），
+/// worker 照锚点形态把 `code/src/main.rs` 抄进 write_file 会静默落
+/// `<exec>/code/code/src/main.rs`（围栏内无报错、位置错、锚点 MISS →
+/// 假 FAIL 烧重派预算）——静默错位比 exec 摩擦（`cargo test` 在仓库根
+/// 报 could not find Cargo.toml，worker 看得见会自愈 cd）危害大。
+/// exec 摩擦已由评审端 exec 锚 cwd=code/（anchor.rs #4）覆盖；changeset
+/// 落 code/ 子树的本意由 worker 契约布局行
+///（nemesis-prompts professions/cluster_worker.md 工作区纪律）达成。
 fn cluster_task_path_base(
     agent_loop: &AgentLoop,
     task: &nemesis_cluster::cluster_task::ClusterTask,

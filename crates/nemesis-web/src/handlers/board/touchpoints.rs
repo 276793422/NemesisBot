@@ -247,7 +247,7 @@ pub fn create_and_default_touchpoint(
 /// `confirm` / `revise_spec` / `rework_local` / `cancel` / `mute`。
 /// 返回收口后的触点 + 承载单状态。
 pub fn respond_touchpoint(
-    store: &BoardStore,
+    store: &Arc<nemesis_board::BoardStore>,
     cfg: &BoardAttendanceConfig,
     actor: &Actor,
     touchpoint_id: i64,
@@ -500,7 +500,7 @@ fn respond_rework_local_prototype(
 
 /// 取消：整单取消（承载单 → cancelled；触点终态不重开）。
 fn respond_cancel(
-    store: &BoardStore,
+    store: &Arc<nemesis_board::BoardStore>,
     actor: &Actor,
     tp: &Touchpoint,
     payload: &serde_json::Value,
@@ -530,6 +530,27 @@ fn respond_cancel(
         ctype: CommentType::System,
     })?;
     store.transition_issue(tp.issue_id, IssueStatus::Cancelled, actor)?;
+    // 落定联动（mixed 悬挂死锁横向扫同类根修，走全仓单一出口）：用户主权
+    // 取消与 issue.cancel 同源语义——直写 Cancelled 不接联动 = 依赖本单的
+    // backlog 单死链（依赖闸只认 done）+ 本单父单无人 sync（无下游时
+    // 父单黄字悬挂）。on_issue_settled = 父单同步 + 项目收口触发 +
+    // settle_dispatch_downlink（cancelled 分支内部即 cascade_cancel_
+    // dependents 级联取消）。触点面无 ctx/cluster 槽，cluster 传 None =
+    // 集群侧动作诚实降级（在途派发下行 task_cancel 跳过——触点承载单
+    // 是停车单，通常无在途派发，代价可忽略；传导断路/父单同步/留痕全
+    // 在机制内）。
+    #[cfg(feature = "cluster")]
+    {
+        let cascaded = super::on_issue_settled(store, None, tp.issue_id, actor);
+        if !cascaded.is_empty() {
+            tracing::info!(
+                "[Board] 触点取消（承载单 {}）级联取消下游 {} 单：{}",
+                tp.issue_id,
+                cascaded.len(),
+                cascaded.join("、")
+            );
+        }
+    }
     respond_result(store, tp.id)
 }
 

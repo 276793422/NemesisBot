@@ -69,15 +69,18 @@ pub(crate) fn board_loop_id(pid: i64) -> String {
 /// 执行根绑定三态裁决（纯函数，[`GatewayLocalExecutor::
 /// resolve_project_session`] 的可测核心）：
 /// - `None`（issue 无项目归属）→ `Ok(None)`，调用方回落主持人 loop；
-/// - 有归属 + 项目目录非空 → `Ok(Some((数字 pid, name, canonical dir)))`，
-///   执行根 = 项目目录；loop id 由调用方按需 [`board_loop_id`] 派生
-///   （数字 pid 是真相源——BUG 2026-12-01 归因缺失教训：返回 loop id
-///   会让消费方拿 `"board-2"` 去 parse i64 必败，报文归因断链）；
+/// - 有归属 + 项目目录非空 → `Ok(Some((数字 pid, name, canonical 项目目录,
+///   执行根)))`。**双根拆分**（code/ 目录树形改造 2026-12-03 计划 #2）：
+///   执行根（loop 边界/tool path base/写围栏）= `<项目>/code/` 在场优先，
+///   **缺席回落项目目录**（旧平铺项目无损，回落键 = 磁盘上 code/ 目录
+///   是否存在，无版本字段无配置开关）；项目目录（canonical）仍作 repo 根
+///   返回——基线 pin/捕获 diff/合并/锚点根保持项目目录不变（git 管线是
+///   仓库根相对视图，`code/` 只是被跟踪子目录）。
 /// - 有归属 + 目录缺失/空白 → `Err`（执行根错位保护：项目任务不在主
 ///   workspace 跑，拒绝发车让漏斗②收账）。
 fn board_execution_root(
     project: Option<(i64, String, Option<String>)>,
-) -> Result<Option<(i64, String, PathBuf)>, String> {
+) -> Result<Option<(i64, String, PathBuf, PathBuf)>, String> {
     match project {
         None => Ok(None),
         Some((pid, name, directory)) => {
@@ -94,7 +97,13 @@ fn board_execution_root(
             // 双方一致。
             let target =
                 nemesis_path::paths::canonicalize_for_compare(std::path::Path::new(directory));
-            Ok(Some((pid, name, target)))
+            // 执行根 = code/ 在场优先（code/ 目录树形改造：worker 代码进
+            // code/，系统档案留根）；旧平铺项目无 code/ = 回落项目目录。
+            let exec_root = {
+                let code = target.join("code");
+                if code.is_dir() { code } else { target.clone() }
+            };
+            Ok(Some((pid, name, target, exec_root)))
         }
     }
 }
@@ -114,27 +123,67 @@ fn board_store_or_err(
     })
 }
 
-/// 工作目录契约块（BUG 2026-12-01 #2 根治臂）：本地派发项目臂的 prompt
-/// 前置契约——worker 唯一的目录指引来源。事故形态：prompt = 纯任务文本
-/// 零目录契约，worker 拿到「闭合父单差距」（差距清单引用主 workspace
-/// 相对路径）后自由裁量整树 robocopy 导入，bot 状态/机密混入交付树。
-/// 契约是行为引导（理论可违抗），机器兜底在
-/// [`crate::delivery_hygiene`]（捕获前变更面卫生闸）。纯函数供回归锁
-/// 钉内容。
-pub(crate) fn workdir_contract_block(project_dir: &std::path::Path) -> String {
-    format!(
+/// 工作目录契约块（BUG 2026-12-01 #2 根治臂；code/ 目录树形改造 #2/#6
+/// 文案同步，**臂感知**）：本地派发项目臂的 prompt 前置契约——worker 唯一
+/// 的目录指引来源。事故形态：prompt = 纯任务文本零目录契约，worker 拿到
+/// 「闭合父单差距」（差距清单引用主 workspace 相对路径）后自由裁量整树
+/// robocopy 导入，bot 状态/机密混入交付树。契约是行为引导（理论可违抗），
+/// 机器兜底在 [`crate::delivery_hygiene`]（捕获前变更面卫生闸）+ 写围栏
+/// （code/ 在场时硬罩）。纯函数供回归锁钉内容。
+///
+/// 双臂（与 [`board_execution_root`] 双根拆分同键）：
+/// - code/ 在场（exec_root ≠ repo_dir）：worker 世界 = code/ 子目录——
+///   源码直接放执行根顶层（勿再自建 code/ 套娃），文档放执行根下
+///   docs/（仓库形态 code/docs/）；锚点统一 file:code/...（仓库根相对）；
+///   系统档案全在仓库根（执行根外，围栏+禁区双罩）。
+/// - code/ 缺席（exec_root == repo_dir，旧平铺项目回落）：执行根 = 项目
+///   目录，新交付按 code/ 树形落（代码进 code/、文档进 code/docs/），
+///   存量平铺不动；锚点同形态 file:code/...。
+///
+/// 统一规则四面一致（#6）：worker 一切产物（代码+文档）进 code/，
+/// 项目根 docs/ 只是系统投影区（plan/review/summary）。
+pub(crate) fn workdir_contract_block(
+    repo_dir: &std::path::Path,
+    exec_root: &std::path::Path,
+) -> String {
+    let code_present = exec_root != repo_dir;
+    let mut block = format!(
         "[工作目录契约（系统注入，必须遵守）]\n\
-         执行根 = {root}\n\
-         - 所有交付物（源码/文档/脚本/测试/产物）直接放在执行根顶层与常规项目结构中；\
-         禁止自建包装子目录（如 product/、output/、delivery/ 等重组性包装）把交付内容再包一层。\n\
+         执行根 = {root}\n",
+        root = exec_root.display()
+    );
+    if code_present {
+        block.push_str(
+            "- 执行根即仓库的 code/ 子目录（代码区）：源码/构建脚本/测试直接放执行根\
+             顶层与常规项目结构；勿再自建 code/ 子目录（套娃）。\n\
+             - 设计文档/测试报告放执行根下 docs/（仓库形态 = code/docs/）。\n\
+             - 交付锚点（[CHECK] file:...）按仓库根相对路径写，统一 file:code/... 形态\
+             （如 file:code/src/main.rs、file:code/docs/design.md）。\n\
+             - 项目根（执行根的上级目录）是系统档案区：README.md、project.json、\
+             timeline.jsonl、records/、artifacts/、docs/（评审投影）——在执行根外，\
+             勿触碰勿写入。\n",
+        );
+    } else {
+        block.push_str(
+            "- 目录布局约定（新交付按此形态，存量平铺不动）：全部代码（源码/构建脚本/\
+             测试）进 code/ 子目录；设计文档/测试报告进 code/docs/；\
+             禁止把新代码拍平到执行根顶层。\n\
+             - 交付锚点（[CHECK] file:...）按执行根相对路径写，统一 file:code/... 形态\
+             （如 file:code/src/main.rs、file:code/docs/design.md）。\n\
+             - 执行根顶层的 README.md、project.json、timeline.jsonl、records/、\
+             artifacts/、docs/ 是系统档案区，勿改动勿覆盖。\n",
+        );
+    }
+    block.push_str(
+        "- 禁止自建包装子目录（如 product/、output/、delivery/ 等重组性包装）把交付内容再包一层。\n\
          - 禁止把宿主运行目录（NemesisBot 的 workspace / home）的任何内容复制、移动或导入进执行根——\
          包括但不限于：identity.json、IDENTITY.md/SOUL.md/USER.md 等人格文件、MEMORY.md、\
          config/、board/、agents/、personas/、backups/、cron/、forge/、goals/、state/、data/ 家族。\
          这些是宿主运行状态与机密，混入交付树会被系统自动隔离移出并留审计。\n\
          - 历史轮次的产物若在执行根缺失：在执行根就地重建所需部分，不要去宿主运行目录找回。\n\
          [契约结束]\n\n",
-        root = project_dir.display()
-    )
+    );
+    block
 }
 
 /// 网关侧本地执行器：项目 loop 管理器 / 看板 store / 评审依赖集 /
@@ -235,7 +284,7 @@ impl GatewayLocalExecutor {
     fn resolve_project_session(
         &self,
         issue_id: i64,
-    ) -> Result<Option<(i64, String, PathBuf)>, String> {
+    ) -> Result<Option<(i64, String, PathBuf, PathBuf)>, String> {
         let store = board_store_or_err(self.board_store.as_ref())?;
         let issue = store.get_issue(issue_id)?;
         let Some(pid) = issue.project_id else {
@@ -550,28 +599,35 @@ impl ExecutionBackend for GatewayLocalExecutor {
         // 主持人 loop 缺席 = 诚实 Err。
         let (loop_arc, baseline, project_log_key) = match self.resolve_project_session(req.issue_id)
         {
-            Ok(Some((pid, name, dir))) => {
+            Ok(Some((pid, name, repo_dir, exec_root))) => {
                 // 懒装配：board 命名空间 loop 不进启动装配（start_all 只
                 // 读 registry），按需 ensure——在场即用，缺席即 spawn_project
                 //（幂等；重启后随下次派发自动重建）。loop id 由数字 pid
                 // 单点派生（BUG 2026-12-01：真相源直通，消费方不再 parse）。
+                // loop 边界/工具 path base/写围栏 = 执行根（code/ 在场优先，
+                // code/ 目录树形改造 #2）；基线 pin 用 repo 根（项目目录）。
                 let entry = crate::projects::registry::ProjectEntry::ad_hoc(
                     board_loop_id(pid),
                     name.clone(),
-                    dir.clone(),
+                    exec_root.clone(),
                 );
                 let l = self
                     .projects_manager
                     .ensure_project_loop(&entry)
                     .map_err(|e| format!("项目「{name}」执行引擎装配失败（{e}），本地派发拒绝"))?;
-                let baseline = pin_local_baseline(&dir, &task_id);
+                let baseline = pin_local_baseline(&repo_dir, &task_id);
                 // 工作目录契约（BUG 2026-12-01 #2）：项目臂 prompt 前置
-                // ——交付根/禁区/重建语义三件套（回落臂主 workspace 就是
-                // 正确根，无需契约）。
-                prompt = format!("{}{}", workdir_contract_block(&dir), prompt);
+                // ——执行根/布局约定/禁区/重建语义（臂感知：code/ 在场/
+                // 回落两臂文案不同，锚点形态统一 file:code/...）。
+                prompt = format!(
+                    "{}{}",
+                    workdir_contract_block(&repo_dir, &exec_root),
+                    prompt
+                );
                 tracing::info!(
-                    "[LocalDispatch] task {task_id} → 项目 loop（{} / {name}），执行根 = 项目目录",
-                    board_loop_id(pid)
+                    "[LocalDispatch] task {task_id} → 项目 loop（{} / {name}），执行根 = {}",
+                    board_loop_id(pid),
+                    exec_root.display()
                 );
                 // 看板项目会话化（2026-12-01 批次 2）：执行轮报文归因项目
                 // 会话键（传键前物化兜底 §五.6——project.create 漏接自愈；

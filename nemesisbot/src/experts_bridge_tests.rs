@@ -3,6 +3,9 @@
 //! 覆盖：hire 面必填校验（slug/name/prompt——web 侧 mock 桥不复制这些
 //! 校验，真闸在这里）+ hire 落盘往返（source=shop/hired_from/prompt）+
 //! create/get/update 的 JSON 投影（list 无 prompt 全文 / get 带全文）。
+//! 随被测桥同闸（board feature；桥文件级 #![cfg] 同款）。
+
+#![cfg(feature = "board")]
 
 use crate::experts_store::ExpertsStore;
 use nemesis_web::handlers::experts::ExpertsBridge;

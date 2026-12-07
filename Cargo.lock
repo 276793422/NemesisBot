@@ -7634,6 +7634,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "futures",
+ "notify",
  "reqwest",
  "serde_json",
  "tempfile",

@@ -892,6 +892,95 @@ fn exec_anchor_runs_in_project_root_when_present() {
     assert!(file_results[0].passed, "{}", file_results[0].detail);
 }
 
+/// exec 执行根 cwd 偏好（code/ 树形改造 #4）：锚点根下 `code/` 在场时
+/// cwd = code/（构建/测试命令的自然 cwd = 代码根）；缺席回落锚点根
+/// （旧平铺项目无损）。
+#[test]
+fn exec_anchor_cwd_prefers_code_dir_when_present() {
+    let ws = temp_workspace("exec-code-cwd");
+    // code/ 在场 + 标记文件只放 code/ 内——探针成功 = cwd 确实在 code/。
+    std::fs::create_dir_all(ws.join("code")).unwrap();
+    write_file(&ws, "code/marker.txt", "x");
+    let probe = if cfg!(windows) {
+        "if exist marker.txt (exit 0) else (exit 7)"
+    } else {
+        "test -f marker.txt"
+    };
+    let results = run_anchors_dual_ext(
+        &exec_anchor(probe),
+        &ws,
+        None,
+        "",
+        &ExecAnchorPolicy::Enabled { timeout_secs: 30 },
+    )
+    .0;
+    assert!(
+        results[0].passed,
+        "code/ 在场时 exec cwd 须为 code/: {}",
+        results[0].detail
+    );
+
+    // 回落臂：无 code/（旧平铺）→ cwd = 锚点根，标记文件放根。
+    let flat = temp_workspace("exec-flat-cwd");
+    write_file(&flat, "marker.txt", "x");
+    let results = run_anchors_dual_ext(
+        &exec_anchor(probe),
+        &flat,
+        None,
+        "",
+        &ExecAnchorPolicy::Enabled { timeout_secs: 30 },
+    )
+    .0;
+    assert!(
+        results[0].passed,
+        "无 code/ 时 exec cwd 须回落锚点根: {}",
+        results[0].detail
+    );
+}
+
+/// exec cwd 偏好 + project_root 双根组合：anchor_root 取项目目录在场
+/// 优先，再探其下 code/——workspace 根的 code/ 不参与（防跨根误判）。
+#[test]
+fn exec_anchor_cwd_code_dir_follows_project_root() {
+    let ws = temp_workspace("exec-code-ws");
+    let proj = temp_workspace("exec-code-proj");
+    // workspace 根 code/ 有标记；项目目录 code/ 无标记 → 探针失败证明
+    // cwd = proj/code/（不会回落 workspace 根的 code/）。
+    std::fs::create_dir_all(ws.join("code")).unwrap();
+    std::fs::create_dir_all(proj.join("code")).unwrap();
+    write_file(&ws, "code/marker.txt", "x");
+    let probe = if cfg!(windows) {
+        "if exist marker.txt (exit 0) else (exit 7)"
+    } else {
+        "test -f marker.txt"
+    };
+    let results = run_anchors_dual_ext(
+        &exec_anchor(probe),
+        &ws,
+        Some(&proj),
+        "",
+        &ExecAnchorPolicy::Enabled { timeout_secs: 30 },
+    )
+    .0;
+    assert!(
+        !results[0].passed,
+        "exec cwd 不得回落 workspace 根的 code/（anchor_root=项目目录在场优先）: {}",
+        results[0].detail
+    );
+
+    // 对照：标记放项目目录 code/ → 同一探针通过（cwd = proj/code/）。
+    write_file(&proj, "code/marker.txt", "x");
+    let results = run_anchors_dual_ext(
+        &exec_anchor(probe),
+        &ws,
+        Some(&proj),
+        "",
+        &ExecAnchorPolicy::Enabled { timeout_secs: 30 },
+    )
+    .0;
+    assert!(results[0].passed, "{}", results[0].detail);
+}
+
 /// exec/re 锚点不计入拓扑约束谓词（exec 锚点 worker 自证 + master
 /// 重放，跨节点安全；E2E-1 实证：exec 误计入 → 派发全体停车）。
 /// 只有 file: 三形态（存在/正则/包含）才是拓扑约束。

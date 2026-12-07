@@ -168,13 +168,24 @@ fn resume_interruptions(deps: &UnavailableProbeDeps, is_master: bool) {
             warn!("[Board][U-B] {issue_key} 档案缺 issue_id，无法续做——档案保留（人工处理）");
             continue;
         };
+        // 恢复统一入口（批 3）：review/project 臂走单一守卫链；无论
+        // outcome（含状态让位/estop 停车）都算已受理——状态被人工改 =
+        // 中断档案作废该归档，estop 停车有停车场接力不丢。
         let handled = match pending.as_str() {
             "review" => {
-                crate::board_review::spawn_board_review(deps.review.clone(), issue_id);
+                crate::board_review::request_resume(
+                    &deps.review,
+                    crate::board_review::ResumeRequest::Issue { issue_id },
+                );
                 true
             }
             "project" => {
-                crate::board_review::spawn_project_review(deps.review.clone(), issue_id);
+                crate::board_review::request_resume(
+                    &deps.review,
+                    crate::board_review::ResumeRequest::Project {
+                        project_id: issue_id,
+                    },
+                );
                 true
             }
             "plan" => resume_plan_chain(deps, issue_id),

@@ -219,6 +219,11 @@ export interface IssueRow {
   } | null
   plan_ready?: { plan_id: string; subs_count: number; created_age_secs: number } | null
   attention?: boolean
+  /** 等人缺口（mixed 悬挂语义层，issue.list 附带）：黄字 in_review 且
+   *  子树含终局缺口（cancelled 在场、非全 done）=「⛔ 等人」徽标数据源
+   *  ——与普通「评审中」区分（缺口挂起形态；纯在途子树 sync 不推
+   *  in_review，黄字必然伴随 cancelled）。 */
+  waiting_gap?: boolean
 }
 
 // ---- 决策可见性 helper（镜像 crates/nemesis-board/src/handoff.rs

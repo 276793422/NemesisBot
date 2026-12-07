@@ -2452,6 +2452,17 @@ fn restart_agent(ctx: &crate::ws_router::RequestContext) -> Result<(), String> {
     tracing::info!("[Persona] Agent stopped for persona switch");
     svc.start()?;
     tracing::info!("[Persona] Agent restarted with new persona files");
+    // 项目 loop 联动（2026-12-05 同病横扫）：项目 loop 的 system_prompt 同
+    // 样来自人格文件（构造期固化），不随主 Agent 重启——激活人格后项目
+    // 会话停留在旧人格。stop+spawn 全量重建（构造期重读人格文件）；board
+    // 派发懒装配面仅 stop（下次派发懒重建）；bridge 未装配（headless/测试）
+    // = 0 诚实跳过。
+    let restarted = crate::handlers::projects::projects_bridge()
+        .map(|b| b.restart_all_loops())
+        .unwrap_or(0);
+    if restarted > 0 {
+        tracing::info!("[Persona] 项目 loop 联动重启 x{restarted}（人格热生效）");
+    }
     Ok(())
 }
 

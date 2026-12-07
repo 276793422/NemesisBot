@@ -96,44 +96,72 @@ fn sync_one_parent(
         store.transition_issue(parent_id, IssueStatus::InReview, actor)?;
     }
     if !all_done {
+        // 终局收口（终局收口 goal 批 3）：子树全终态且含 cancelled →
+        // 触发父单如实终局收口钩子（确定性无 LLM、幂等——终局后父单
+        // is_terminal 不再命中，无重发风暴）。收口接管可见性（⛔ 终局
+        // 收口评论注记哪些子单为何终局 + 三通道通知），「等待人工裁决」
+        // 缺口评论不再写（文案与终局态矛盾）。mixed（仍有在途子单）不
+        // 触发：父单维持既有垫升/评论形态，等剩余子单落定后同步链重入。
+        // 钩子未注册（无 bot 装配形态）→ 落到下方缺口评论，人工可见性
+        // 保留。终态父单已收过口，不重复触发。
+        let all_terminal = subtree.iter().all(|c| c.status.is_terminal());
+        if !terminal
+            && all_terminal
+            && let Some(hook) = PARENT_REVIEW_HOOK.get()
+        {
+            hook(parent_id);
+            return Ok(next);
+        }
         // 缺口评论列全子树非 done 项（旧实现只列直接子单——孙层缺口不可
         // ）。终态父单（无法推列）也写：SAN-06 冻结缺口就此显形而非
-        // 永久沉默。非终态父单维持旧防重语义（已在 in_review 不重复写）。
-        if terminal || parent.status != IssueStatus::InReview {
-            let gap: Vec<String> = subtree
-                .iter()
-                .filter(|c| c.status != IssueStatus::Done)
-                .map(|c| format!("{}（{}）", c.number, c.status))
-                .collect();
-            let content = format!(
-                "⚠ 子任务存在未完成项，父任务收口进评审等待人工裁决：{}",
-                gap.join("、")
-            );
-            // C-（复核）：终态父单缺口评论去重——terminal 分支
-            // 没有状态变化可依（旧防重语义「已在 in_review 不重复写」对终态
-            // 单恒不命中），此后每次子单落定触发 sync 都会重写同款评论刷屏。
-            // 与最近一条同款系统评论逐字比较，内容未变则跳过；缺口集合变化
-            // 时仍会补写显形（SAN-06 语义不变）。
-            let duplicated = store
-                .list_comments(parent_id)
-                .map(|cs| {
-                    cs.iter()
-                        .rev()
-                        .find(|cm| {
-                            cm.ctype == nemesis_board::CommentType::System
-                                && cm.content.starts_with("⚠ 子任务存在未完成项")
-                        })
-                        .is_some_and(|cm| cm.content == content)
-                })
-                .unwrap_or(false);
-            if !duplicated {
-                store.add_comment(nemesis_board::NewComment {
-                    issue_id: parent_id,
-                    author: nemesis_board::Actor::system("board"),
-                    content,
-                    parent_id: None,
-                    ctype: nemesis_board::CommentType::System,
-                })?;
+        // 永久沉默。非终态父单也恒进入（缺口快照实时化）：旧防重语义
+        // 「已在 in_review 不重复写」会把评论冻结在旧快照上（实况 NB-51
+        // 评论列子单 in_review，实际已 cancelled）——防刷屏由下方逐字
+        // 去重管（内容未变跳过，缺口集合变化补写显形）。
+        let gap: Vec<String> = subtree
+            .iter()
+            .filter(|c| c.status != IssueStatus::Done)
+            .map(|c| format!("{}（{}）", c.number, c.status))
+            .collect();
+        let content = format!(
+            "⚠ 子任务存在未完成项，父任务收口待子树全部落定：{}",
+            gap.join("、")
+        );
+        // C-（复核）：缺口评论去重——与最近一条同款系统评论逐字比较，
+        // 内容未变则跳过（终态父单每次子单落定触发 sync 都会重入本段，
+        // 无去重即刷屏）；缺口集合变化时补写显形（SAN-06 语义不变）。
+        let duplicated = store
+            .list_comments(parent_id)
+            .map(|cs| {
+                cs.iter()
+                    .rev()
+                    .find(|cm| {
+                        cm.ctype == nemesis_board::CommentType::System
+                            && cm.content.starts_with("⚠ 子任务存在未完成项")
+                    })
+                    .is_some_and(|cm| cm.content == content)
+            })
+            .unwrap_or(false);
+        if !duplicated {
+            store.add_comment(nemesis_board::NewComment {
+                issue_id: parent_id,
+                author: nemesis_board::Actor::system("board"),
+                content: content.clone(),
+                parent_id: None,
+                ctype: nemesis_board::CommentType::System,
+            })?;
+            // 铃铛通知只对「含终局子单」的挂起形态响（缺口可感知性）：
+            // 常规流转（纯在途子单）每单落定都会重写本评论，恒响会吵；
+            // cancelled 在场的 mixed / 钩子缺席的全终态挂起才是需要人
+            // 知情的异常形态。
+            if subtree.iter().any(|c| c.status == IssueStatus::Cancelled)
+                && let Err(e) = store.notify_dispatch_event(
+                    parent_id,
+                    nemesis_board::notification_kind::REMEDIATION_ALERT,
+                    &content,
+                )
+            {
+                tracing::warn!("[Board] 父单 {parent_id} 缺口挂起站内通知失败：{e}");
             }
         }
     }
@@ -148,7 +176,11 @@ fn sync_one_parent(
 /// 卡死签名 = 有子树 + 自己未推进列（backlog/todo/in_progress/blocked——
 /// **in_review 刻意不在射程**：healed 后父单即 in_review，若纳入签名周期
 /// sweep 会对「评审已升级停车等人工」的父单反复重发 PARENT_REVIEW_HOOK 刷评
-/// 审；in_review 态归 replay/retrigger 管辖）+ 子树（Subtree）非空且全终态：
+/// 审；in_review 态归 replay/retrigger 管辖。**carve-out（终局收口 goal 批
+/// 3）**：子树全终态且含 cancelled 的 in_review 父单纳入——如实终局分支
+/// 确定性无 LLM 且终局后不再命中，无重发风暴；这是子单终局收口（不经
+/// settle 联动，terminal_close_issue 直写 transition）后父单的唯一周期性
+/// 重触发面（≤5 分钟收敛））+ 子树（Subtree）非空且全终态：
 /// 正常流转中该形态不存在（终态落定必经 settle 联动同步父单），只出现在
 /// 联动丢失场景。补跑 [`sync_parent_status`]（幂等内建：缺口评论逐字去重、
 /// in_review 不重复推列、终态父单跳过、FINISH 谓词闸 all-done 臂）。
@@ -172,11 +204,19 @@ pub fn reconcile_parent_status_all(store: &Arc<BoardStore>, actor: &Actor) -> Ve
         // NB-55 本体就是顶层单（parent_issue_id = None）——候选判据是
         // 「有子树的未推进列单据」，叶子由下方 subtree 空判据自然排除，
         // 不看 parent_issue_id。
-        if issue.status.is_terminal() || issue.status == IssueStatus::InReview {
+        if issue.status.is_terminal() {
             continue;
         }
         let subtree = store.descendants(&[issue.id], DescendantEdges::Subtree);
         if subtree.is_empty() || !subtree.iter().all(|c| c.status.is_terminal()) {
+            continue;
+        }
+        // 终局收口（批 3）carve-out：in_review 本不在射程（防钩子重发
+        // 刷评审）——但「子树全终态且含 cancelled」的 in_review 父单是
+        // 如实终局候选（确定性无 LLM、终局后不再命中）；无 cancelled 的
+        // in_review 父单维持排除（LLM 评审面归 replay/retrigger）。
+        let has_cancelled = subtree.iter().any(|c| c.status == IssueStatus::Cancelled);
+        if issue.status == IssueStatus::InReview && !has_cancelled {
             continue;
         }
         if let Err(e) = sync_parent_status(store, issue.id, actor) {
@@ -192,7 +232,9 @@ pub fn reconcile_parent_status_all(store: &Arc<BoardStore>, actor: &Actor) -> Ve
 /// dependents 中依赖已满足的待派子单补派（`dispatch_subissue_auto` 自带
 /// 状态/在途/依赖闸），随后父单状态联动。错误只 warn 不上抛（联动是
 /// 附加动作，不阻断落定本身）。接线点：WSAPI `issue.status` / `issue.move`
-/// 落到 done/cancelled 时（CLI 直写 store 不经此路径—— 已知边界）。
+/// 落到 done/cancelled 时 + CLI `issue status` 终态转移（横扫补齐，
+/// cluster=None 诚实降级）+ board_issue 工具 + replan 取消 + 终局收口
+/// 漏斗（decision.rs）。
 /// 返回级联取消的编号列表（`issue.cancel` 响应体披露）。
 /// B1.5：下行动作拆出 [`settle_dispatch_downlink`]（落定接缝的簇下行实现，
 /// 经 ISSUE_SETTLED_DISPATCH_HOOK 回调装配——本函数保留头部父单/项目联动

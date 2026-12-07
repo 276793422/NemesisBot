@@ -181,48 +181,97 @@ fn board_loop_id_namespaced_form() {
     );
 }
 
-/// 工作目录契约块回归锁（BUG 2026-12-01 #2）：执行根点名 + 黑名单家族
+/// 工作目录契约块回归锁（BUG 2026-12-01 #2；code/ 目录树形改造 #6/#7
+/// 双臂断言）：执行根点名 + code/docs 布局约定 + 锚点形态 + 黑名单家族
 /// 点名 + 包装子目录禁令 + 重建语义——worker 唯一的目录指引来源（事故
 /// 形态 = 纯任务文本零契约，worker 自由裁量整树 robocopy 导入）。
+/// 统一规则：worker 一切产物（代码+文档）进 code/，锚点统一 file:code/...。
 #[test]
 fn workdir_contract_names_root_and_blacklist() {
-    let block = workdir_contract_block(Path::new("C:/X/proj"));
-    assert!(block.contains("C:/X/proj"), "契约必须点名执行根: {block}");
-    assert!(block.contains("执行根"), "契约必须声明执行根语义");
-    // 包装子目录禁令（product/ 事故形态）。
-    assert!(block.contains("product/"), "契约必须点名包装子目录禁令");
-    // 宿主运行状态黑名单家族（点名到事故实物）。
-    for banned in [
-        "identity.json",
-        "IDENTITY.md",
-        "SOUL.md",
-        "MEMORY.md",
-        "config/",
-        "board/",
-        "agents/",
-        "personas/",
-        "backups/",
-        "cron/",
-        "forge/",
-        "goals/",
-    ] {
-        assert!(block.contains(banned), "契约必须点名黑名单家族 {banned}");
-    }
-    // 宿主禁区 + 重建语义（历史产物缺失就地重建，不回宿主目录找回）。
-    assert!(block.contains("禁止"), "契约必须是禁令形态");
-    assert!(block.contains("宿主"), "契约必须点名宿主运行目录禁区");
+    // —— code/ 在场臂（exec_root ≠ repo_dir）：worker 世界 = code/。 ——
+    let code_root = Path::new("C:/X/proj/code");
+    let block = workdir_contract_block(Path::new("C:/X/proj"), code_root);
     assert!(
-        block.contains("就地重建"),
-        "契约必须给出历史产物缺失的重建语义"
+        block.contains("C:/X/proj/code"),
+        "契约必须点名执行根: {block}"
     );
-    // 尾部双换行 = 任务文本可直接拼接（prompt = 契约块 + 任务文本）。
-    assert!(block.ends_with("\n\n"), "契约块必须以空行收尾便于拼接");
+    assert!(block.contains("执行根"), "契约必须声明执行根语义");
+    assert!(
+        block.contains("勿再自建 code/"),
+        "在场臂必须禁止 code/ 套娃: {block}"
+    );
+    assert!(
+        block.contains("code/docs/"),
+        "在场臂必须写明文档落 code/docs/（仓库形态）: {block}"
+    );
+    assert!(
+        block.contains("file:code/"),
+        "锚点必须统一 file:code/... 形态: {block}"
+    );
+    assert!(
+        block.contains("系统档案区"),
+        "在场臂必须点名项目根系统档案区（执行根外）: {block}"
+    );
+    assert!(
+        !block.contains("file:docs/"),
+        "锚点形态必须单一（file:code/...），不得出现 file:docs/ 分叉: {block}"
+    );
+    // —— code/ 缺席回落臂（exec_root == repo_dir，旧平铺项目）： ——
+    let flat = workdir_contract_block(Path::new("C:/X/old"), Path::new("C:/X/old"));
+    assert!(flat.contains("C:/X/old"), "回落臂必须点名执行根: {flat}");
+    assert!(
+        flat.contains("进 code/") && flat.contains("code/docs/"),
+        "回落臂必须写明新交付树形布局（代码进 code/、文档进 code/docs/）: {flat}"
+    );
+    assert!(
+        flat.contains("存量平铺不动"),
+        "回落臂必须声明存量不动（非破坏）: {flat}"
+    );
+    assert!(
+        flat.contains("file:code/"),
+        "回落臂锚点形态必须与在场臂一致（file:code/...）: {flat}"
+    );
+
+    // —— 双臂共有断言（黑名单/禁令/重建语义/拼接收尾）。 ——
+    for (tag, b) in [("在场臂", &block), ("回落臂", &flat)] {
+        // 包装子目录禁令（product/ 事故形态）。
+        assert!(b.contains("product/"), "{tag}必须点名包装子目录禁令");
+        // 宿主运行状态黑名单家族（点名到事故实物）。
+        for banned in [
+            "identity.json",
+            "IDENTITY.md",
+            "SOUL.md",
+            "MEMORY.md",
+            "config/",
+            "board/",
+            "agents/",
+            "personas/",
+            "backups/",
+            "cron/",
+            "forge/",
+            "goals/",
+        ] {
+            assert!(b.contains(banned), "{tag}必须点名黑名单家族 {banned}");
+        }
+        // 宿主禁区 + 重建语义（历史产物缺失就地重建，不回宿主目录找回）。
+        assert!(b.contains("禁止"), "{tag}契约必须是禁令形态");
+        assert!(b.contains("宿主"), "{tag}契约必须点名宿主运行目录禁区");
+        assert!(
+            b.contains("就地重建"),
+            "{tag}契约必须给出历史产物缺失的重建语义"
+        );
+        // 尾部双换行 = 任务文本可直接拼接（prompt = 契约块 + 任务文本）。
+        assert!(b.ends_with("\n\n"), "{tag}契约块必须以空行收尾便于拼接");
+    }
 }
 
-/// 执行根三态裁决回归锁（BUG 2026-12-01 根修）：
-/// ① 有归属 + 目录 → 绑定（执行根 = 项目目录，首元素 = 数字 pid 直通；
-///    loop id / log_key 均由 pid 单点派生——归因缺失根修：消费方不再
-///    parse loop id）；
+/// 执行根三态裁决回归锁（BUG 2026-12-01 根修；code/ 目录树形改造 #7
+/// 扩双根断言）：
+/// ① 有归属 + 目录 → 绑定四元组（首元素 = 数字 pid 直通；loop id /
+///    log_key 均由 pid 单点派生——归因缺失根修：消费方不再 parse loop
+///    id）；**双根拆分**：code/ 缺席 → 执行根回落项目目录（旧平铺项目
+///    无损），code/ 在场 → 执行根 = `<项目>/code/`（loop 边界/path base/
+///    写围栏跟随），repo 根恒为项目目录（基线/捕获/锚点不变）；
 /// ② 有归属 + 目录缺失/空白 → Err（执行根错位保护，不再回落主 workspace）；
 /// ③ 无归属 → Ok(None)（主持人 loop 回落语义保留）。
 #[test]
@@ -239,12 +288,18 @@ fn board_execution_root_tri_state() {
     };
     let bound = board_execution_root(Some((7, "计算器".to_string(), Some(proj_root.to_string()))))
         .expect("有目录必须绑定");
-    let (pid, name, dir) = bound.expect("Some = 绑定三元组");
+    let (pid, name, repo_dir, exec_root) = bound.expect("Some = 绑定四元组");
     assert_eq!(pid, 7, "首元素必须数字 pid 直通（真相源，非 loop id）");
     assert_eq!(name, "计算器");
     assert!(
-        dir.is_absolute(),
-        "绑定目录必须 canonical 绝对路径: {dir:?}"
+        repo_dir.is_absolute(),
+        "repo 根必须 canonical 绝对路径: {repo_dir:?}"
+    );
+    // code/ 缺席回落臂：目录不存在（更无 code/ 子目录）→ 执行根 = repo 根
+    // （旧平铺项目无损，回落键 = 磁盘 code/ 目录存在性）。
+    assert_eq!(
+        exec_root, repo_dir,
+        "code/ 缺席时执行根必须回落项目目录: {exec_root:?}"
     );
     // 派生链钉死：loop id 与项目会话键都从数字 pid 单点产出（BUG
     // 2026-12-01 归因缺失的回归锁——曾因返回 "board-{pid}" 致 parse 必败、
@@ -253,6 +308,31 @@ fn board_execution_root_tri_state() {
     assert_eq!(
         crate::board_review::board_project_log_key(Some(pid)).as_deref(),
         Some("board:project:7")
+    );
+
+    // ①b code/ 在场臂（真实 tempdir）：执行根 = `<项目>/code/`，repo 根
+    // 恒为项目目录。worker 的 loop 边界/写围栏随执行根，基线/捕获 diff
+    // 看仓库根（git 管线是仓库根相对视图）。
+    let td = tempfile::tempdir().expect("tempdir");
+    let code = td.path().join("code");
+    std::fs::create_dir_all(&code).expect("建 code/");
+    let bound_code = board_execution_root(Some((
+        9,
+        "树形项目".to_string(),
+        Some(td.path().to_string_lossy().into_owned()),
+    )))
+    .expect("有目录必须绑定")
+    .expect("Some = 绑定四元组");
+    let (_, _, repo_dir_code, exec_root_code) = bound_code;
+    assert_eq!(
+        exec_root_code,
+        nemesis_path::paths::canonicalize_for_compare(&code),
+        "code/ 在场时执行根必须 = <项目>/code/"
+    );
+    assert_eq!(
+        repo_dir_code,
+        nemesis_path::paths::canonicalize_for_compare(td.path()),
+        "repo 根必须恒为项目目录（基线/捕获/锚点不变）"
     );
 
     // ② 目录缺失（None / 空串 / 纯空白）→ Err，绝不回落。
