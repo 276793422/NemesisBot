@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -454,7 +454,8 @@ struct CsIo {
 
 /// 回连会话（进程内存态——活连接资源不落盘）。`io` 锁 = 该会话的在飞
 /// 命令互斥（同会话命令串行，跨会话并行）；`shut` 是同一连接的克隆句柄，
-/// 专供 cs_kill/清扫断链——不占 io 锁，在飞命令不挡断链。
+/// 专供 cs_kill/清扫断链——不占 io 锁，在飞命令不挡断链；`closed` 是
+/// 出册幂等闸（kill 与在飞命令断裂竞态同会话双触发——只发首个 CS_CLOSED）。
 pub struct CsSession {
     pub cs_id: String,
     pub peer_ip: String,
@@ -466,12 +467,18 @@ pub struct CsSession {
     pub cmds: AtomicU32,
     io: Mutex<CsIo>,
     shut: TcpStream,
+    closed: AtomicBool,
 }
 
 impl CsSession {
-    /// 列表投影（观测面——不含线路细节）。
+    /// 列表投影（观测面——不含线路细节）。busy（io 锁被占 = 命令在飞）
+    /// 时 idle 取 0——在飞本身就是当下活动；投影不阻塞（cs_kill/清扫凭
+    /// 投影定位会话，在飞命令不挡断链）。
     fn project(&self, now: u64) -> Value {
-        let last = self.io.lock().last_seen_ms;
+        let (last, busy) = match self.io.try_lock() {
+            Some(io) => (io.last_seen_ms, false),
+            None => (now, true),
+        };
         json!({
             "cs_id": self.cs_id,
             "peer": format!("{}:{}", self.peer_ip, self.peer_port),
@@ -480,7 +487,7 @@ impl CsSession {
             "age_secs": now.saturating_sub(self.connected_ms) / 1000,
             "idle_secs": now.saturating_sub(last) / 1000,
             "cmds": self.cmds.load(Ordering::SeqCst),
-            "busy": self.io.try_lock().is_none(),
+            "busy": busy,
         })
     }
 }
@@ -521,10 +528,12 @@ pub struct CsLaunchSpec<'a> {
 
 impl Engine {
     /// 回连监听状态读取（mtime 缓存——supervisor tick 高频；缺席 = None）。
+    /// 读取成功即清 cs_state_err（恢复信号——任何调用方读到成功都算）。
     fn cs_state_cached(&self) -> Result<Option<CsServerState>, String> {
         let p = self.require_data_dir()?;
         let path = p.cshell_server_file();
         if !path.is_file() {
+            self.cs_state_err.lock().take();
             return Ok(None);
         }
         let mt = std::fs::metadata(&path)
@@ -535,11 +544,16 @@ impl Engine {
             if let Some((t, s)) = cache.as_ref()
                 && *t == mt
             {
+                self.cs_state_err.lock().take();
                 return Ok(Some(s.clone()));
             }
         }
-        let s = CsServerStore::load(&path)?
-            .ok_or_else(|| "回连监听状态文件消失（读-写竞态）——下个周期重试".to_string())?;
+        let Some(s) = CsServerStore::load(&path)? else {
+            // 读-写竞态（在场检查后文件消失）——同缺席语义，下周期重试。
+            self.cs_state_err.lock().take();
+            return Ok(None);
+        };
+        self.cs_state_err.lock().take();
         *self.cs_state_cache.lock() = Some((mt, s.clone()));
         Ok(Some(s))
     }
@@ -571,7 +585,9 @@ impl Engine {
     /// 回连监听 supervisor tick（gouchen-cshell 线程周期 + 测试同步调）：
     /// 欲态 = 状态文件 enabled 且非急停；estop 即刻解绑（状态保持，release
     /// 后下个周期复原）；bind 失败一次性注记（cs_status/bind_err 可见，下
-    /// 周期重试）；在位时 accept 泵——握手逐连接独立线程（并发帽
+    /// 周期重试）；状态**读取**失败不停在位监听（瞬时句柄常态——投影
+    /// cs_status/state_err，读取恢复自愈；文件真被删走 = Ok(None) 正常解绑）；
+    /// 在位时 accept 泵——握手逐连接独立线程（并发帽
     /// {CS_HANDSHAKE_CAP}），监听锁内只做非阻塞 accept。末尾清扫死会话
     /// （对端先断的连接出册——cs_list 不留幽灵行）。
     ///
@@ -585,8 +601,23 @@ impl Engine {
             match self.cs_state_cached() {
                 Ok(s) => s.filter(|s| s.enabled).map(|s| s.port),
                 Err(e) => {
-                    self.cs_set_bind_err(format!("回连监听状态读取失败: {e}"));
-                    None
+                    // 读失败 ≠ 欲态消失：在位监听保持不动（Windows AV/索引器
+                    // 瞬时句柄是常态——读错解绑重绑 = 监听面翻动 + stopped/
+                    // listening 事件对噪声；下周期读取恢复自愈）。文件真被
+                    // 删走 = Ok(None) 走正常解绑，不受此臂。投影进 state_err
+                    // （不占 bind_err——两族分开，cs_ensure_serving 只看
+                    // bind 失败，读失败期间投放由端点解析臂诚实拒）。
+                    let msg = format!("回连监听状态读取失败: {e}");
+                    let mut err = self.cs_state_err.lock();
+                    if err.as_deref() != Some(msg.as_str()) {
+                        *err = Some(msg);
+                    }
+                    drop(err);
+                    self.cs_listener
+                        .lock()
+                        .as_ref()
+                        .and_then(|l| l.local_addr().ok())
+                        .map(|a| a.port())
                 }
             }
         };
@@ -710,34 +741,39 @@ impl Engine {
             self.cs_reject("estop", &peer);
             return;
         }
-        let seq = self.cs_accepted.load(Ordering::SeqCst) + 1;
         let now = now_ms();
         let Ok(shut) = stream.try_clone() else {
             return;
         };
-        let session = Arc::new(CsSession {
-            cs_id: model::new_id("cs"),
-            peer_ip: peer.ip().to_string(),
-            peer_port: peer.port(),
-            identity: cs_sanitize_identity(parts.next().unwrap_or_default()),
-            connected_ms: now,
-            seq,
-            cmds: AtomicU32::new(0),
-            io: Mutex::new(CsIo {
-                stream,
-                last_seen_ms: now,
-            }),
-            shut,
-        });
-        {
+        let session = {
             let mut table = self.cs_sessions.lock();
             if table.len() >= CS_SESSIONS_CAP {
+                drop(table);
                 self.cs_reject("sessions-cap", &peer);
                 return;
             }
+            // 入册序在表锁内原子取号——并发握手 load→store 竞态不重号
+            // （seq 单调 = cs_wait 基线判新的不变量）；取号与入册同锁界，
+            // accepted_total 只数真入册（帽拒在取号之前短路）。
+            let seq = self.cs_accepted.fetch_add(1, Ordering::SeqCst) + 1;
+            let session = Arc::new(CsSession {
+                cs_id: model::new_id("cs"),
+                peer_ip: peer.ip().to_string(),
+                peer_port: peer.port(),
+                identity: cs_sanitize_identity(parts.next().unwrap_or_default()),
+                connected_ms: now,
+                seq,
+                cmds: AtomicU32::new(0),
+                io: Mutex::new(CsIo {
+                    stream,
+                    last_seen_ms: now,
+                }),
+                shut,
+                closed: AtomicBool::new(false),
+            });
             table.push(Arc::clone(&session));
-        }
-        self.cs_accepted.store(seq, Ordering::SeqCst);
+            session
+        };
         self.key_event(
             event_type::CS_CONNECTED,
             None,
@@ -769,8 +805,13 @@ impl Engine {
     }
 
     /// 会话出册 + 断链（reason：killed=操作员断开 / transport=传输断裂 /
-    /// closed=对端先断——审计面）。
+    /// closed=对端先断——审计面）。幂等：closed 闸保证同会话只发首个
+    /// CS_CLOSED（kill 与在飞 exec 断裂竞态时第二臂短路——审计面不灌
+    /// 重复事件；断链动作本身天然幂等）。
     fn cs_drop(&self, session: &Arc<CsSession>, reason: &str, detail: Option<&str>) {
+        if session.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
         {
             let mut table = self.cs_sessions.lock();
             table.retain(|s| !Arc::ptr_eq(s, session));
@@ -862,8 +903,17 @@ impl Engine {
 
     /// 回连监听状态（cs_status 臂）：持久态 + supervisor 投影（在位口/
     /// 绑定错误）+ 会话计数 + 拒绝诊断 + 出口地址提示。读面——不受赛后闸。
+    /// 状态读取失败时诊断面降级不熄火（在位口/会话/拒绝诊断照常投影，
+    /// state_err 注记原因——正是最需要诊断面的时刻）。
     pub fn cs_status(&self) -> Result<Value, String> {
-        let s = self.cs_state_cached()?;
+        let s = match self.cs_state_cached() {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = format!("回连监听状态读取失败: {e}");
+                *self.cs_state_err.lock() = Some(msg);
+                None
+            }
+        };
         let (serving, actual_port) = {
             let g = self.cs_listener.lock();
             (
@@ -876,6 +926,7 @@ impl Engine {
         let sessions = self.cs_sessions.lock().len();
         let hint = self.cs_callback_host_hint().ok();
         let bind_err = self.cs_bind_err.lock().clone();
+        let state_err = self.cs_state_err.lock().clone();
         let reject_last = self.cs_reject_last.lock().clone();
         Ok(json!({
             "enabled": s.as_ref().is_some_and(|s| s.enabled),
@@ -890,6 +941,7 @@ impl Engine {
             "rejected_total": self.cs_rejected.load(Ordering::SeqCst),
             "reject_last": reject_last,
             "bind_err": bind_err,
+            "state_err": state_err,
             "callback_host_hint": hint,
             "protocol": "GC1 <token> <identity> | <cmd> | GC2 <exit> <len> + 输出（长度前缀帧）",
         }))
@@ -1023,6 +1075,21 @@ impl Engine {
             Ok(frame) => {
                 session.cmds.fetch_add(1, Ordering::SeqCst);
                 let (output, truncated) = cs_frame_text(&frame);
+                // 会话内操作审计：连接/断开/投放之外，单发命令也入事件链
+                // ——「这台靶机上执行过什么」事后可重建（战报/复盘面）。
+                self.key_event(
+                    event_type::CS_EXEC,
+                    None,
+                    json!({
+                        "cs_id": session.cs_id,
+                        "identity": session.identity,
+                        "cmd": cmd,
+                        "exit": frame.exit,
+                        "output_bytes": frame.len,
+                        "truncated": truncated,
+                        "duration_ms": started.elapsed().as_millis() as u64,
+                    }),
+                );
                 Ok(json!({
                     "cs_id": session.cs_id,
                     "cmd": cmd,

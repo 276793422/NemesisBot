@@ -335,6 +335,9 @@ pub struct Engine {
     pub cs_rejected: AtomicU64,
     /// 最近一次拒绝原因（`reason@peer`——诊断面）。
     cs_reject_last: Mutex<Option<String>>,
+    /// 回连监听状态读取错误投影（一次性注记——读失败不停在位监听，读取
+    /// 恢复即清；bind 失败走 cs_bind_err，两族分开不互斥）。
+    cs_state_err: Mutex<Option<String>>,
 }
 
 impl Engine {
@@ -449,6 +452,7 @@ impl Engine {
             cs_accepted: AtomicU64::new(0),
             cs_rejected: AtomicU64::new(0),
             cs_reject_last: Mutex::new(None),
+            cs_state_err: Mutex::new(None),
         })
     }
 

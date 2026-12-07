@@ -5283,6 +5283,20 @@ fn cs_sessions_surface_dispatch_end_to_end() {
         v
     );
     assert_eq!(v["truncated"], false);
+    // 会话内操作审计：cs.exec 事件入链（cs_id/cmd/exit——连接/断开/投放
+    // 之外，单发命令也事后可重建）。
+    let ev_path = crate::store::StorePaths::new(&env.data_dir).events_file();
+    let exec_ev: Vec<serde_json::Value> = std::fs::read_to_string(&ev_path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["type"] == "cs.exec")
+        .collect();
+    assert_eq!(exec_ev.len(), 1, "恰一条 cs.exec: {exec_ev:?}");
+    assert_eq!(exec_ev[0]["payload"]["cs_id"], cs_id0.as_str());
+    assert_eq!(exec_ev[0]["payload"]["identity"], "fake-linux@root");
+    assert_eq!(exec_ev[0]["payload"]["cmd"], "echo probe-one");
+    assert_eq!(exec_ev[0]["payload"]["exit"], 0);
     let e = err(
         &st,
         r#"{"action":"cs_exec","session_id":"nope","cmd":"echo x"}"#,
@@ -5384,6 +5398,119 @@ fn cs_sessions_surface_dispatch_end_to_end() {
     let v = ok(&st, r#"{"action":"cs_status"}"#);
     assert_eq!(v["serving"], false);
     assert_eq!(v["enabled"], false);
+}
+
+/// kill 与在飞命令断裂竞态：同会话只发首个 CS_CLOSED（closed 幂等闸——
+/// 否则审计面灌 killed+transport 双事件）。静默执行件（应答握手后不再
+/// 应答命令）制造在飞窗口：exec 臂读帧悬挂 → kill 断链 → exec 臂断裂
+/// 返回触发第二臂 cs_drop → 幂等闸短路。事件链该会话恰好一条 cs.closed。
+#[test]
+fn cs_kill_during_exec_race_single_closed_event() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = Arc::new(plugin_state(&env, Some(fake_llm_success), estop.clone()));
+    let ok = |st: &PluginState, args: &str| -> serde_json::Value {
+        let r = call_tool(st, args);
+        assert!(!r.is_error, "args={args} 应成功: {}", r.content);
+        serde_json::from_str(&r.content).unwrap_or_else(|e| panic!("JSON 不可解: {e}"))
+    };
+    let port = free_cs_port();
+    ok(
+        &st,
+        &format!(r#"{{"action":"cs_listen","enabled":true,"port":{port}}}"#),
+    );
+    let token = ok(&st, r#"{"action":"cs_status"}"#)["token"]
+        .as_str()
+        .expect("token 在场")
+        .to_string();
+    // 静默执行件：握手后只读不答（在飞命令读帧悬挂到断链）。
+    let silent = {
+        let token = token.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let mut sock =
+                std::net::TcpStream::connect(("127.0.0.1", port)).expect("静默执行件 connect");
+            sock.write_all(format!("GC1 {token} silent@proc\n").as_bytes())
+                .expect("问候写入失败");
+            sock.flush().expect("问候 flush 失败");
+            let mut buf = [0u8; 64];
+            loop {
+                match sock.read(&mut buf) {
+                    Ok(0) | Err(_) => break, // 断链退出（kill 后 read 返回）
+                    Ok(_) => {}              // 收到命令不答——制造在飞窗口
+                }
+            }
+        })
+    };
+    assert!(
+        wait_until(
+            || {
+                st.engine.cs_server_tick(); // accept 泵（无后台线程环境）
+                ok(&st, r#"{"action":"cs_status"}"#)["accepted_total"]
+                    .as_u64()
+                    .unwrap()
+                    >= 1
+            },
+            Duration::from_secs(5)
+        ),
+        "静默执行件未入册"
+    );
+    let v = ok(&st, r#"{"action":"cs_list"}"#);
+    let cs_id = v["sessions"][0]["cs_id"]
+        .as_str()
+        .expect("cs_id 在场")
+        .to_string();
+    // 在飞 exec：静默执行件不答，读帧悬挂（timeout 3 兜底）。
+    let execer = {
+        let st2 = Arc::clone(&st);
+        let args = format!(
+            r#"{{"action":"cs_exec","session_id":"{cs_id}","cmd":"echo hang","timeout_secs":3}}"#
+        );
+        std::thread::spawn(move || call_tool(&st2, &args))
+    };
+    // 在飞确认（io 锁被占 = busy——投影 try_lock 不阻塞）。
+    assert!(
+        wait_until(
+            || {
+                st.engine.cs_server_tick();
+                ok(&st, r#"{"action":"cs_list"}"#)["sessions"][0]["busy"] == true
+            },
+            Duration::from_secs(3)
+        ),
+        "exec 未进在飞窗口（busy 未置位）"
+    );
+    // kill：投影 try_lock 不阻塞，shut 句柄立即断链——在飞臂当场断裂。
+    let v = ok(
+        &st,
+        &format!(r#"{{"action":"cs_kill","session_id":"{cs_id}"}}"#),
+    );
+    assert_eq!(v["killed"], true, "{}", v);
+    let r = execer.join().expect("exec 线程 panic");
+    assert!(r.is_error, "断链后 exec 应断裂: {}", r.content);
+    assert!(r.content.contains("传输断裂"), "got: {}", r.content);
+    let _ = silent.join();
+    // 收敛不变量：该会话事件链恰好一条 cs.closed（竞态第二臂被幂等闸
+    // 短路）；reason 定为 killed（kill 臂先到——断链由它触发）。
+    let ev_path = crate::store::StorePaths::new(&env.data_dir).events_file();
+    let read_closed = || -> Vec<serde_json::Value> {
+        std::fs::read_to_string(&ev_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v["type"] == "cs.closed" && v["payload"]["cs_id"] == cs_id.as_str())
+            .collect()
+    };
+    assert!(
+        wait_until(
+            || {
+                let c = read_closed();
+                c.len() == 1 && c[0]["payload"]["reason"] == "killed"
+            },
+            Duration::from_secs(5)
+        ),
+        "该会话 cs.closed 应恰一条且 reason=killed: {:?}",
+        read_closed()
+    );
 }
 
 /// cs_launch http-drop 真流（loopback 上传面）：multipart 投送渲染执行件

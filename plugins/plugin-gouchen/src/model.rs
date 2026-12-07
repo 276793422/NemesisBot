@@ -145,6 +145,9 @@ pub mod event_type {
     pub const CS_CLOSED: &str = "cs.closed";
     /// 回连执行件投放（cs_launch——模式/语言/落点留痕；不含执行件内容）。
     pub const CS_LAUNCHED: &str = "cs.launched";
+    /// 回连会话单发命令（cs_exec——cmd/exit/字节量/耗时；会话内操作审计
+    /// 面：「这台靶机上执行过什么」事后可重建）。
+    pub const CS_EXEC: &str = "cs.exec";
     /// 调度发车成功（批次 C——发车留痕：sched_id/kind/plan_id/round/结果摘要）。
     pub const SCHED_FIRED: &str = "sched.fired";
     /// 调度发车失败（计划闸拒绝 / pipe_run 前置臂拒绝——错误原文进 payload）。

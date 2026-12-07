@@ -10260,3 +10260,60 @@ fn payload_server_steady_state_emits_no_events() {
         "启停各一次迁移事件，稳态零事件: {actions:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 反弹回连监听面（CS——supervisor tick 稳态语义）
+// ---------------------------------------------------------------------------
+
+/// 状态读取失败不停在位监听（Windows AV/索引器瞬时句柄是常态——读错解绑
+/// 重绑 = 监听面翻动 + stopped/listening 事件对噪声）：服务中写坏状态文件
+/// → tick 保持监听 + state_err 投影；文件修复读取恢复 → 自愈清投影；
+/// 文件真被删走（Ok(None)）= 欲态消失正常解绑，不受此臂。
+#[test]
+fn cs_state_read_error_keeps_listener() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, Arc::new(AtomicBool::new(false)));
+    let state_path = paths_of(&env).cshell_server_file();
+    // 抓临时口（cs_listen port 0 拒——回连口要写死）。
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    engine.cs_listen(true, Some(port)).unwrap();
+    engine.cs_server_tick();
+    let st = engine.cs_status().unwrap();
+    assert_eq!(st["serving"], true, "首 tick 接管在位: {st}");
+    assert_eq!(st["state_err"], serde_json::Value::Null, "初始无读错误");
+
+    // 写坏状态文件 → load Err → 保持监听 + state_err 投影（无解绑）。
+    let good = std::fs::read_to_string(&state_path).unwrap();
+    std::fs::write(&state_path, "!!!! 损坏内容非 JSON !!!!").unwrap();
+    engine.cs_server_tick();
+    engine.cs_server_tick();
+    let st = engine.cs_status().unwrap();
+    assert_eq!(st["serving"], true, "读失败保持监听不解绑: {st}");
+    assert!(
+        st["state_err"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("读取失败"),
+        "state_err 投影: {st}"
+    );
+
+    // 修复 → 读取恢复 → 自愈清投影。
+    std::fs::write(&state_path, good).unwrap();
+    engine.cs_server_tick();
+    let st = engine.cs_status().unwrap();
+    assert_eq!(
+        st["state_err"],
+        serde_json::Value::Null,
+        "读取恢复清投影: {st}"
+    );
+    assert_eq!(st["serving"], true);
+
+    // 对照臂：文件真被删走 = 欲态消失，正常解绑（state_err 不留旧账）。
+    std::fs::remove_file(&state_path).unwrap();
+    engine.cs_server_tick();
+    let st = engine.cs_status().unwrap();
+    assert_eq!(st["serving"], false, "缺席=欲态消失正常解绑: {st}");
+    assert_eq!(st["state_err"], serde_json::Value::Null);
+}

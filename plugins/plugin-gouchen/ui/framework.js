@@ -4107,6 +4107,7 @@
         ['累计受理 / 拒绝', (v.accepted_total || 0) + ' / ' + (v.rejected_total || 0)],
       ];
       if (v.reject_last) pairs.push(['最近拒绝', v.reject_last]);
+      if (v.state_err) pairs.push(['状态读取', v.state_err]);
       if (v.callback_host_hint) pairs.push(['回连地址提示', v.callback_host_hint]);
       lsKv.appendChild(kvList(pairs));
     }
@@ -4245,7 +4246,8 @@
               note.textContent = '✗ ' + (v.note || '窗内无新会话入册')
                 + '（监听 ' + (l.serving ? ':' + l.port : '未在位')
                 + (l.reject_last ? '；最近拒绝 ' + l.reject_last : '')
-                + (l.bind_err ? '；bind ' + l.bind_err : '') + '）';
+                + (l.bind_err ? '；bind ' + l.bind_err : '')
+                + (l.state_err ? '；状态 ' + l.state_err : '') + '）';
               note.style.color = 'var(--gc-danger)';
             }
           }).catch(function (err) {
