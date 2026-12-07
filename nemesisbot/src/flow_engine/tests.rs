@@ -1121,6 +1121,108 @@ fn parse_publish_step_protocol_stores_raw_template_values() {
     assert!(p.instance_tokens.is_empty());
 }
 
+/// BUG-20261207-029 回归钉：`steps.<id>.<field>` 投影族必须进
+/// instance_tokens 表并在发布渲染中解析——026 单遍重构把表构建域收窄到
+/// extra 键，该族（substitute_tokens 合法词表、旧 parse-time 渲染可解析）
+/// 在发布值中退化为字面量残留。全链钉 = build_instance_tokens →
+/// parse_publish_step_protocol → publish_token_lookup → render_tokens
+/// （publish.rs 生产同一组合）；并钉单遍契约并存（插入值不回扫）。
+#[test]
+fn publish_instance_tokens_cover_steps_projection_family() {
+    let inst = FlowInstance {
+        instance: "I-9".to_string(),
+        ext_key: "EXT-9".to_string(),
+        // 外部标题带 token 字样（生产真实形态：inst.title 源自外部条目）——
+        // 表值必须原样（单遍不回扫在表侧的投影）。
+        title: "外部标题 {{steps.publish.status}} 残".to_string(),
+        steps: vec![StepRun {
+            id: "publish".to_string(),
+            status: StepStatus::Failed,
+            attempts: 2,
+            error: Some("boom".to_string()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    // extra 组成对齐生产 publish_protocol（7 键，title 臂保留键读 inst）。
+    let extra = serde_json::json!({
+        "task_id": "t9",
+        "branch": "nemesis/task-t9",
+        "title": "外部标题 {{steps.publish.status}} 残",
+        "instance": "I-9",
+        "ext_key": "EXT-9",
+        "board_issue": 31,
+        "report_path": ""
+    });
+
+    // 表面：instance 族 + steps 三字段解析入表；未知步骤 id 不入表（旧
+    // 语义 lookup None → 字面量保留）。
+    let tokens = build_instance_tokens(&inst, &extra);
+    assert_eq!(tokens.get("instance").map(String::as_str), Some("I-9"));
+    assert_eq!(
+        tokens.get("steps.publish.status").map(String::as_str),
+        Some("failed")
+    );
+    assert_eq!(
+        tokens.get("steps.publish.error").map(String::as_str),
+        Some("boom")
+    );
+    assert_eq!(
+        tokens.get("steps.publish.attempts").map(String::as_str),
+        Some("2")
+    );
+    assert!(!tokens.contains_key("steps.nostep.status"));
+    // 表值不回扫：外部文本里的 token 原样入表（单遍契约表侧投影）。
+    assert_eq!(
+        tokens.get("title").map(String::as_str),
+        Some("外部标题 {{steps.publish.status}} 残")
+    );
+
+    // 渲染面：发布值中 steps 族展开（与旧 parse-time 渲染同语义）；外部
+    // 文本携带的 token 不被二次展开（026 单遍契约不受 029 影响）。
+    let args: BTreeMap<String, String> = BTreeMap::from([
+        ("create_op".to_string(), "create_pull".to_string()),
+        (
+            "create_args".to_string(),
+            r#"{"title":"[NB-31] {{steps.publish.status}} on {{instance}} ({{steps.publish.attempts}})","body":"修复 {{steps.publish.error}} 泄漏"}"#.to_string(),
+        ),
+        ("result_ref".to_string(), "$.number".to_string()),
+        ("reconcile_op".to_string(), "pr_list".to_string()),
+        (
+            "reconcile_args".to_string(),
+            r#"{"state":"{{branch}}"}"#.to_string(),
+        ),
+        (
+            "reconcile_match".to_string(),
+            "$.head.ref == {{branch}}".to_string(),
+        ),
+    ]);
+    let get = |key: &str| args.get(key).cloned();
+    let p = parse_publish_step_protocol(&get, tokens).unwrap();
+    let lookup = crate::publish::publish_token_lookup(
+        "abc123",
+        "def456",
+        "nemesis/task-t9",
+        "t9",
+        &p.instance_tokens,
+    );
+    assert_eq!(
+        crate::flow_proto::render_tokens(&p.create_args["title"], lookup),
+        "[NB-31] failed on I-9 (2)"
+    );
+    let lookup = crate::publish::publish_token_lookup(
+        "abc123",
+        "def456",
+        "nemesis/task-t9",
+        "t9",
+        &p.instance_tokens,
+    );
+    assert_eq!(
+        crate::flow_proto::render_tokens(&p.create_args["body"], lookup),
+        "修复 boom 泄漏"
+    );
+}
+
 #[test]
 fn substitute_tokens_value_tree() {
     let ws = temp_ws("tokens_tree");

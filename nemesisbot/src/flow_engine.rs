@@ -1503,6 +1503,33 @@ fn substitute_tokens(tpl: &str, inst: &FlowInstance, extra: &Value) -> String {
     out
 }
 
+/// publish 侧实例事实 token 表（BUG-20261207-026 单遍渲染兜底半边）：
+/// extra 每键经 substitute_tokens 解析入表（保留键走账面/extra 兜底，
+/// 与旧 parse-time 渲染同源），解析值原样入表不被重扫。域 = extra 键 +
+/// steps.<id>.<field> 投影族（BUG-20261207-029 补齐——后者是
+/// substitute_tokens 合法词表但不在 extra 里，漏表则发布值字面量残留）。
+fn build_instance_tokens(inst: &FlowInstance, extra: &Value) -> BTreeMap<String, String> {
+    let mut tokens: BTreeMap<String, String> = extra
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, _)| {
+            let tpl = format!("{{{{{k}}}}}");
+            (k.clone(), substitute_tokens(&tpl, inst, extra))
+        })
+        .collect();
+    // BUG-20261207-029：steps.<id>.<field>（status/error/attempts）与旧
+    // parse-time 渲染同源入表；仅已存在步骤 id（未知 id 保持字面量语义）。
+    for s in &inst.steps {
+        for f in ["status", "error", "attempts"] {
+            let key = format!("steps.{}.{}", s.id, f);
+            let tpl = format!("{{{{{key}}}}}");
+            tokens.insert(key, substitute_tokens(&tpl, inst, extra));
+        }
+    }
+    tokens
+}
+
 /// Value 树逐 String 替换：在结构上替换而非序列化串上替换——Windows 路径
 /// 反斜杠进序列化串即非法 JSON 转义（e2e 已知坑），树内替换后由
 /// serde 统一转义。非字符串标量原样克隆。
@@ -2347,7 +2374,8 @@ impl FlowEngine {
         // 取数上下文（task/branch/issue 侧事实 + 最新产物）先聚成 extra，
         // 每键再用 substitute_tokens 以 "{{key}}" 模板解析——与旧 parse-time
         // 渲染逐键语义完全同源（保留键走账面/extra 兜底，其余读 extra），
-        // 解析值原样入表（表值不被重扫——render_tokens 单遍保证）。
+        // 解析值原样入表（表值不被重扫——render_tokens 单遍保证）；含
+        // steps 投影族（BUG-20261207-029 补齐）。
         let extra = json!({
             "task_id": task_id,
             "branch": format!("nemesis/task-{task_id}"),
@@ -2357,15 +2385,7 @@ impl FlowEngine {
             "board_issue": issue.number,
             "report_path": latest_artifact_str(inst, "report_path"),
         });
-        let instance_tokens: BTreeMap<String, String> = extra
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(k, _)| {
-                let tpl = format!("{{{{{k}}}}}");
-                (k.clone(), substitute_tokens(&tpl, inst, &extra))
-            })
-            .collect();
+        let instance_tokens = build_instance_tokens(inst, &extra);
         let get_arg = |key: &str| cur.args_get(key);
         let protocol = parse_publish_step_protocol(&get_arg, instance_tokens)?;
         Ok((args, protocol))
