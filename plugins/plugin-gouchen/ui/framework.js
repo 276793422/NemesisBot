@@ -342,7 +342,7 @@
   }
 
   // ------------------------------------------------------------------
-  // 分区渲染器注册表（15 分区 = manifest sections 同序同键——ui_tests 钉）
+  // 分区渲染器注册表（分区集 = manifest sections 同序同键——ui_tests 钉）
   // ------------------------------------------------------------------
 
   var SECTIONS = {
@@ -353,6 +353,7 @@
     web_action:      { title: '攻击行动', render: renderWebAction },
     web_flag:        { title: '得分物', render: renderWebFlag },
     web_cs:          { title: '回连', render: renderWebCs },
+    web_records:     { title: '行动记录', render: renderWebRecords },
     defense_monitor: { title: '文件监控', render: renderDefenseMonitor },
     defense_traffic: { title: '流量与日志', render: renderDefenseTraffic },
     defense_handle:  { title: '处置', render: renderDefenseHandle },
@@ -751,12 +752,11 @@
       }).catch(function () { /* 桥未就绪等——空态诚实 */ });
     });
     // 工具完成事件（零内容体投影）触发队列刷新——直调反馈后队列自动跟上。
-    onEvent(function (ev) {
-      if (ev.type === 'native_tool.finished') {
-        call('issue_list', { status: 'pending', limit: 8 }).then(function (r) {
-          paintQueue(unwrap(r).items);
-        }).catch(function () { /* ignore */ });
-      }
+    // 只响应他人（agent 会话）驱动的变更——本页直调的自回声不过闸（自激励环）。
+    onForeignToolFinished(function () {
+      call('issue_list', { status: 'pending', limit: 8 }).then(function (r) {
+        paintQueue(unwrap(r).items);
+      }).catch(function () { /* ignore */ });
     });
 
     // 赛后复盘 / 战报导出卡（批次五 C——recap_run 机械统计直出 +
@@ -923,9 +923,7 @@
     }
     paintExec();
     onWsReady(paintExec);
-    onEvent(function (ev) {
-      if (ev.type === 'native_tool.finished') paintExec().catch(function () { /* ignore */ });
-    });
+    onForeignToolFinished(function () { paintExec().catch(function () { /* ignore */ }); });
   }
 
   function safeJson(s) {
@@ -1205,8 +1203,7 @@
       }).catch(function () { /* ignore */ });
     });
     // 工具完成事件 → 列表与扫描态刷新（反馈/研判/扫描收尾的页面实时性）。
-    onEvent(function (ev) {
-      if (ev.type !== 'native_tool.finished') return;
+    onForeignToolFinished(function () {
       loadList();
       refreshStatus().then(function () { paintAll(engineOf(snapshot())); }).catch(function () { /* ignore */ });
     });
@@ -1576,8 +1573,7 @@
       loadProbeLatest();
       loadTables();
     });
-    onEvent(function (ev) {
-      if (ev.type !== 'native_tool.finished') return;
+    onForeignToolFinished(function () {
       loadRecons();
     });
   }
@@ -3703,6 +3699,8 @@
                       }).then(function () {
                         clear(result);
                         result.appendChild(h('div', { class: 'gc-note', text: '✓ 触发模板已写入入口 ' + c.confirmed_entry_id + '（绑定场变更 → 探活态重置，记得重探）。' }));
+                        // 写后显式刷新（自回声闸：本页直调不再触发事件驱动刷新）。
+                        loadEntries().catch(function () { /* ignore */ });
                       }).catch(function (err) { alert(err.message); });
                     },
                   }));
@@ -3811,8 +3809,7 @@
         loadEntries();
         loadCaptures();
       });
-      onEvent(function (ev) {
-        if (ev.type !== 'native_tool.finished') return;
+      onForeignToolFinished(function () {
         loadEntries();
         loadCaptures();
       });
@@ -4108,8 +4105,7 @@
       loadChannel().catch(function () { /* 通道卡已有未配置投影 */ });
       loadLedger().catch(function () { /* ignore */ });
     });
-    onEvent(function (ev) {
-      if (ev.type !== 'native_tool.finished') return;
+    onForeignToolFinished(function () {
       loadLedger().catch(function () { /* ignore */ });
     });
   }
@@ -4435,8 +4431,7 @@
       loadStatus().catch(function () {});
       loadSessions().catch(function () {});
     });
-    onEvent(function (ev) {
-      if (ev.type !== 'native_tool.finished') return;
+    onForeignToolFinished(function () {
       loadSessions().catch(function () {});
     });
   }
@@ -4652,8 +4647,7 @@
       loadStatus().catch(function () { /* 基线缺席投影 */ });
       loadChanges().catch(function () { /* ignore */ });
     });
-    onEvent(function (ev) {
-      if (ev.type !== 'native_tool.finished') return;
+    onForeignToolFinished(function () {
       loadStatus().catch(function () { /* ignore */ });
     });
   }
@@ -4784,8 +4778,7 @@
     onWsReady(function () {
       loadList().catch(function () { /* 空库投影 */ });
     });
-    onEvent(function (ev) {
-      if (ev.type !== 'native_tool.finished') return;
+    onForeignToolFinished(function () {
       loadList().catch(function () { /* ignore */ });
     });
   }
@@ -4997,8 +4990,7 @@
       loadLogEvents().catch(function () { /* ignore */ });
       loadTapEvents().catch(function () { /* ignore */ });
     });
-    onEvent(function (ev) {
-      if (ev.type !== 'native_tool.finished') return;
+    onForeignToolFinished(function () {
       loadListen().catch(function () { /* ignore */ });
     });
   }
@@ -5168,8 +5160,7 @@
     onWsReady(function () {
       loadSummary().catch(function () { /* 欲态缺席投影 */ });
     });
-    onEvent(function (ev) {
-      if (ev.type !== 'native_tool.finished') return;
+    onForeignToolFinished(function () {
       loadSummary().catch(function () { /* ignore */ });
     });
   }
@@ -5289,8 +5280,7 @@
     onWsReady(function () {
       loadList().catch(function () { /* 空库投影 */ });
     });
-    onEvent(function (ev) {
-      if (ev.type !== 'native_tool.finished') return;
+    onForeignToolFinished(function () {
       loadList().catch(function () { /* ignore */ });
     });
   }
@@ -5580,9 +5570,7 @@
     }
 
     onWsReady(function () { paintList().catch(function () { /* ignore */ }); });
-    onEvent(function (ev) {
-      if (ev.type === 'native_tool.finished') paintList().catch(function () { /* ignore */ });
-    });
+    onForeignToolFinished(function () { paintList().catch(function () { /* ignore */ }); });
   }
 
   // ------------------------------------------------------------------
@@ -5986,6 +5974,132 @@
   }
 
   // ------------------------------------------------------------------
+  // 分区：行动记录（关键事件账本史册视图——attack/events.jsonl 落盘回查）
+  // ------------------------------------------------------------------
+
+  // 一行事件的摘要文案（类型感知；未知类型回落 JSON 预览——零内容体事件
+  // 账本是历史权威面，摘要让人一行看懂「当时做了什么」）。
+  function recordSummary(ev) {
+    var p = ev.payload || {};
+    switch (ev.type) {
+      case 'cs.server':
+      case 'payload.server':
+        if (p.action === 'on') return '开启监听 :' + p.port;
+        if (p.action === 'off') return '停止监听';
+        return JSON.stringify(p).slice(0, 160);
+      case 'cs.launched':
+        return '投放执行件 ' + (p.filename || '?') + '（' + (p.lang || '?') + '/' + (p.mode || '?') + '）· 触发 ' + (p.trigger_url || '-') + ' · 回连 ' + (p.callback || '-');
+      case 'cs.connected':
+        return '回连上线 ' + (p.identity || '?') + ' ← ' + (p.peer || '?');
+      case 'cs.exec':
+        return '$ ' + (p.cmd || '?') + '  →  exit ' + p.exit + ' · ' + p.duration_ms + 'ms · 输出 ' + (p.output_bytes || 0) + 'B';
+      case 'cs.closed':
+        return '会话断开（' + (p.reason || '?') + (p.detail ? '：' + p.detail : '') + '）· 会话内执行 ' + (p.cmds || 0) + ' 条';
+      case 'flag.submitted':
+        return '提交 ' + (p.flag_id || '?') + ' → HTTP ' + p.http_code + (p.resp_truncated ? '（回执截断）' : '');
+      case 'flag.submit_failed':
+        return '提交失败 ' + (p.flag_id || '?') + '（' + (p.reason || '?') + '）';
+      case 'payload.knock':
+        return '载荷敲门 ← ' + (p.peer || '?');
+      case 'payload.pulled':
+        return '载荷拉取 ← ' + (p.peer || '?') + '（' + (p.sha16 || '') + ' · ' + (p.size || 0) + 'B）';
+      case 'recap_run':
+        return '复盘统计' + (p.narrative ? '（含 LLM 叙事）' : '（机械直出）');
+      case 'dossier_export':
+        return '战报导出 → ' + (p.dir || '?') + '（' + (p.files || 0) + ' 文件）';
+      default:
+        return JSON.stringify(p).slice(0, 160);
+    }
+  }
+
+  function renderWebRecords(root) {
+    var filterEl = h('input', { class: 'gc-input is-wide', placeholder: '类型前缀过滤（如 cs.exec / flag. / payload.）——留空 = 全部' });
+    var sumLine = h('div', { class: 'gc-note', text: '' });
+    var listBox = h('div');
+    var oldestSeq = null; // 当前已载最旧 seq——「加载更早」游标（账本分页）
+
+    var ledgerCard = card('关键事件账本', '行动史册落盘回查（attack/events.jsonl · 轮转留一代 events.1.jsonl）——投放 / 回连 / 会话内执行 / 提交回执 / 载荷分发全事件；总览「实时事件流」只做实时，历史在这里');
+    var bar = h('div', { class: 'gc-toolbar' });
+    var refreshBtn = h('button', { class: 'gc-btn', text: '↻ 查询', onclick: function () { reload(); } });
+    bar.appendChild(filterEl);
+    bar.appendChild(refreshBtn);
+    var moreBtn = h('button', { class: 'gc-btn', text: '↑ 加载更早', onclick: function () { loadOlder(); } });
+    bar.appendChild(moreBtn);
+    ledgerCard.appendChild(bar);
+    ledgerCard.appendChild(sumLine);
+    ledgerCard.appendChild(listBox);
+    root.appendChild(ledgerCard);
+
+    function q(extra) {
+      var a = extra || {};
+      var t = filterEl.value.trim();
+      if (t) a.type = t;
+      return a;
+    }
+
+    function paint(v, append) {
+      var items = v.items || [];
+      if (!append) clear(listBox);
+      sumLine.textContent = '命中 ' + (v.total_matched || 0) + ' 条 · 本页 ' + items.length + ' 条' + (v.has_more ? ' · 还有更早——点「加载更早」' : '');
+      moreBtn.style.display = v.has_more ? '' : 'none';
+      if (!items.length && !append) {
+        listBox.appendChild(emptyBanner('账本为空', '还没有落盘的行动记录——发起投放 / 提交 / 会话执行后回来刷新（或直接问 agent 干活）。'));
+        return;
+      }
+      items.forEach(function (ev) {
+        var detail = h('pre', { class: 'gc-evidence-snippet', text: JSON.stringify(ev.payload, null, 2), style: 'display:none' });
+        var row = h('div', { class: 'gc-evidence-line', onclick: function () { detail.style.display = detail.style.display === 'none' ? '' : 'none'; } }, [
+          badge('#' + ev.seq, 'plan'),
+          h('span', { class: 'gc-time', text: fmtTs(ev.ts_ms) }),
+          h('code', { class: 'gc-etype', text: ev.type }),
+          ev.target_id ? h('span', { class: 'gc-chip', text: ev.target_id }) : null,
+          h('span', { class: 'gc-meta', text: recordSummary(ev) }),
+        ].filter(Boolean));
+        listBox.appendChild(row);
+        listBox.appendChild(detail);
+      });
+      if (append) {
+        sumLine.textContent += '（已载到 #' + oldestSeq + '）';
+      }
+    }
+
+    function trackOldest(v) {
+      var items = v.items || [];
+      if (items.length) {
+        var min = items[0].seq;
+        items.forEach(function (e) { if (e.seq < min) min = e.seq; });
+        oldestSeq = oldestSeq === null ? min : Math.min(oldestSeq, min);
+      }
+    }
+
+    function reload() {
+      oldestSeq = null;
+      listBox.appendChild(h('div', { class: 'gc-none-row', text: '查询中…' }));
+      return call('event_list', q({ limit: 100 })).then(function (r) {
+        var v = unwrap(r);
+        trackOldest(v);
+        paint(v, false);
+      }).catch(function (err) {
+        clear(listBox);
+        listBox.appendChild(emptyBanner('账本读取失败', err.message));
+      });
+    }
+
+    function loadOlder() {
+      if (oldestSeq === null) return;
+      moreBtn.disabled = true;
+      call('event_list', q({ limit: 100, before_seq: oldestSeq })).then(function (r) {
+        var v = unwrap(r);
+        trackOldest(v);
+        paint(v, true);
+      }).catch(function () { /* 游标失效等——保持现状 */ }).then(function () { moreBtn.disabled = false; });
+    }
+
+    // ---- 装配：桥就绪后拉一次（无事件驱动自动刷新——自回声闸纪律；新记录点「查询」）。 ----
+    onWsReady(function () { reload().catch(function () { /* ignore */ }); });
+  }
+
+  // ------------------------------------------------------------------
   // 订阅辅助 + 引导
   // ------------------------------------------------------------------
 
@@ -5994,6 +6108,27 @@
   // 落常驻注册表，随文档一生。
   function onBridge(fn) { (sectionScope ? listeners.sbridge : listeners.bridge).push(fn); }
   function onEvent(fn) { (sectionScope ? listeners.sevent : listeners.event).push(fn); }
+
+  // ---- 自回声闸（P0 回归锁的单一真相源）----
+  // native_tool.finished 是「零内容体」投影：本页经 call()/dcall() 直调的
+  // 每次工具调用完成后，宿主也会广播一条 finished（session_key =
+  // ui-native:<plugin>）。若分区监听对它再发起 call() 刷新，就形成
+  // 「调用→事件→再调用」的自激励环——事件驱动刷新必须只响应**他人**
+  // （agent 会话等非 ui-native 来源）驱动的变更；本页自身的写操作按既有
+  // 惯例「完成后显式刷新」。2026-12-08 实录：13 个分区监听无自回声过滤，
+  // 打开任一分区即把 ui-native 串行通道打满（每秒 ~26 次调用指数增长，
+  // 网关日志 20 分钟 2GB）。isEchoEvent / onForeignToolFinished 是唯一
+  // 合法订阅面——禁止直接 onEvent 监听 finished 后发起调用（ui_tests 钉）。
+  function isEchoEvent(ev) {
+    var p = ev && ev.payload;
+    return !!(p && typeof p.session_key === 'string' && p.session_key.indexOf('ui-native:') === 0);
+  }
+  function onForeignToolFinished(fn) {
+    onEvent(function (ev) {
+      if (ev.type !== 'native_tool.finished' || isEchoEvent(ev)) return;
+      fn(ev);
+    });
+  }
 
   function parseSection() {
     var raw = (location.hash || '').replace(/^#\/?/, '');

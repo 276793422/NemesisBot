@@ -41,6 +41,7 @@ fn ui_manifest_parses_and_matches_growth_table() {
             "web_action",
             "web_flag",
             "web_cs",
+            "web_records",
             "defense_monitor",
             "defense_traffic",
             "defense_handle",
@@ -121,9 +122,9 @@ fn ui_manifest_groups_are_consecutive() {
         }
     }
     assert_eq!(seen_groups, vec!["WEB", "防守", "配置"], "组序 = 首现序");
-    // 组内成员数（WEB 五枚 / 防守八项 / settings 独立）。
+    // 组内成员数（WEB 六枚 / 防守八项 / settings 独立）。
     let count = |name: &str| m.sections.iter().filter(|s| s.group == name).count();
-    assert_eq!(count("WEB"), 5);
+    assert_eq!(count("WEB"), 6);
     assert_eq!(count("防守"), 8);
 }
 
@@ -356,6 +357,7 @@ fn tools_list_is_dual_tool_partition() {
             "diag_run",
             "recap_run",
             "dossier_export",
+            "event_list",
             "cs_listen",
             "cs_status",
             "cs_list",
@@ -365,7 +367,7 @@ fn tools_list_is_dual_tool_partition() {
             "cs_render",
             "cs_launch",
         ],
-        "action 枚举 = 95 子动作全量（P1 八 + 批次二目标六/数据集四 + 批次 B 侦察五/探测二 + 批次 C 入口八/缴获三 + 批次 D 得分物四/通道/规则面八 + 批次三 A 执行通道一/动作五 + 批次三 B 流水线七 + 批次三 C 计划五/调度七 + 批次三 D 载荷五/脚本一/情报五 + 批次三 E 后门三/利用一 + 批次五 B 诊断一 + 批次五 C 复盘一/战报导出一 + CS 回连八）"
+        "action 枚举 = 96 子动作全量（P1 八 + 批次二目标六/数据集四 + 批次 B 侦察五/探测二 + 批次 C 入口八/缴获三 + 批次 D 得分物四/通道/规则面八 + 批次三 A 执行通道一/动作五 + 批次三 B 流水线七 + 批次三 C 计划五/调度七 + 批次三 D 载荷五/脚本一/情报五 + 批次三 E 后门三/利用一 + 批次五 B 诊断一 + 批次五 C 复盘一/战报导出一/行动记录一 + CS 回连八）"
     );
     // 清单自洽：description 逐子动作带说明（枚举里有名字、说明里缺席 =
     // 模型无从得知语义）。分发臂全覆盖归 tool_tests.rs（要真 PluginState）。
@@ -477,6 +479,7 @@ fn tools_list_params_are_handle_only() {
             "allow_takeover",
             "args",
             "baseline_id",
+            "before_seq",
             "body",
             "callback_host",
             "callback_port",
@@ -553,6 +556,7 @@ fn tools_list_params_are_handle_only() {
             "token",
             "trigger_template",
             "trigger_url",
+            "type",
             "url",
             "vars",
             "vault_alias",
@@ -680,6 +684,130 @@ fn ui_framework_js_pins_host_protocol() {
         js.contains("勾陈上宫天皇大帝系统"),
         "页面顶栏品牌名必须是勾陈上宫天皇大帝系统"
     );
+}
+
+/// 自回声闸 + 行动记录页契约（P0 回归锁，2026-12-08 网关打满事故）：
+/// native_tool.finished 事件对本页自身直调也会广播（session_key =
+/// `ui-native:<plugin>`），事件驱动刷新若对它再发起调用即成「调用→事件
+/// →再调用」自激励环——打开任一分区就把 ui-native 串行通道打满（实录：
+/// 每秒 ~26 次调用指数增长、网关日志 20 分钟 2GB）。回归锁两层：①订阅
+/// 面（isEchoEvent / onForeignToolFinished 必须在场且回声判定按
+/// ui-native: 前缀）；②结构锁（任何 onEvent 监听体内不得直接发起
+/// call()/dcall()——现存两处合法形态：总览实时流纯 DOM 追加、闸自身转发）。
+#[test]
+fn ui_framework_js_echo_gate_and_records_pins() {
+    let js = UI_FRAMEWORK_JS;
+    assert!(
+        js.contains("function isEchoEvent(ev)"),
+        "缺自回声判定（isEchoEvent）"
+    );
+    assert!(
+        js.contains("function onForeignToolFinished(fn)"),
+        "缺过滤订阅面（onForeignToolFinished）"
+    );
+    assert!(
+        js.contains("indexOf('ui-native:') === 0"),
+        "回声判定必须按 session_key 的 ui-native: 前缀"
+    );
+    assert!(
+        js.contains("写后显式刷新（自回声闸"),
+        "entry_update 落入口必须写后显式刷新（唯一曾依赖回声刷新的写点）"
+    );
+    assert!(
+        js.contains("call('event_list'"),
+        "行动记录页必须有 event_list 数据面"
+    );
+    // SECTIONS 注册表与 manifest 各多一枚（行多空格对齐——去空白比对）。
+    let normalized: String = js.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        normalized.contains("web_records:{title:'行动记录',render:renderWebRecords}"),
+        "SECTIONS 注册表缺行动记录分区"
+    );
+    // 结构锁：配对花括号提取全部 onEvent 监听体，逐体断言无直接调用。
+    let bodies = on_event_bodies(js);
+    assert!(
+        bodies.len() >= 2,
+        "onEvent 监听提取异常（实时流 + 闸自身至少两处）: {}",
+        bodies.len()
+    );
+    for b in &bodies {
+        assert!(
+            !b.contains("call("),
+            "onEvent 监听体内直接发起调用 = 自激励环回归（统一改走 onForeignToolFinished）: {}",
+            &b[..b.len().min(200)]
+        );
+    }
+}
+
+/// 提取全部 `onEvent(function …)` 监听体（配对花括号——字符串/注释/转义
+/// 逃逸感知；与验证脚本同源逻辑）。
+fn on_event_bodies(js: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = js[from..].find("onEvent(function") {
+        let marker = from + rel;
+        let Some(open_rel) = js[marker..].find('{') else {
+            break;
+        };
+        let open = marker + open_rel;
+        let Some(close) = matching_brace_byte(js, open) else {
+            break;
+        };
+        out.push(js[marker..=close].to_string());
+        from = close + 1;
+    }
+    out
+}
+
+/// 从 `open`（'{' 的字节下标）起扫描配对闭括号——跳过单/双引号字符串、
+/// 模板串、行注释与块注释，反斜杠转义感知。
+fn matching_brace_byte(s: &str, open: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str: Option<u8> = None;
+    let mut i = open;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = in_str {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'\'' | b'"' | b'`' => in_str = Some(c),
+            b'/' if i + 1 < b.len() && b[i + 1] == b'*' => {
+                // 块注释：跳到 */ 之后
+                let mut j = i + 2;
+                while j + 1 < b.len() && !(b[j] == b'*' && b[j + 1] == b'/') {
+                    j += 1;
+                }
+                i = (j + 2).min(b.len());
+                continue;
+            }
+            b'/' if i + 1 < b.len() && b[i + 1] == b'/' => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// 批次五 A：降级链 v2 与 AI 代班红线的前端面钉（契约编辑器提示 /

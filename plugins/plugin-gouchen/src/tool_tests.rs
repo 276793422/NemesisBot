@@ -1046,7 +1046,7 @@ fn every_declared_action_has_dispatch_arm() {
         .iter()
         .map(|v| v.as_str().unwrap().to_string())
         .collect();
-    assert_eq!(actions.len(), 95, "枚举数量哨兵——增子动作同步本文档");
+    assert_eq!(actions.len(), 96, "枚举数量哨兵——增子动作同步本文档");
 
     // 每个枚举项都进真分发臂：报错只许是参数级（缺句柄/值域），不许是
     // 路由级（未知 action / 缺 action 参数）。
@@ -1076,6 +1076,88 @@ fn every_declared_action_has_dispatch_arm() {
     let r = call_tool(&st, r#"{"action":"scan"}"#);
     assert!(r.is_error);
     assert_eq!(r.content, "未知 action: scan");
+}
+
+/// 行动记录回读（event_list 臂）：轮转代 + 当前代合并、最新优先、limit
+/// 截页 + has_more、类型前缀过滤、before_seq 游标翻页。
+#[test]
+fn event_list_reads_ledger_with_filter_and_cursor() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop.clone());
+    let ok = |st: &PluginState, args: &str| -> serde_json::Value {
+        let r = call_tool(st, args);
+        assert!(!r.is_error, "args={args} 应成功: {}", r.content);
+        serde_json::from_str(&r.content).unwrap_or_else(|e| panic!("payload 不可解: {e}"))
+    };
+    let paths = crate::store::StorePaths::new(&env.data_dir);
+    std::fs::create_dir_all(&paths.attack_dir).unwrap();
+    // 轮转代（seq 1-3）+ 当前代（seq 4-7）——装载序 = 轮转代在前。
+    std::fs::write(
+        paths.events_rotated_file(),
+        concat!(
+            r#"{"seq":1,"ts_ms":1,"type":"cs.connected","payload":{"peer":"p1"}}"#,
+            "\n",
+            r#"{"seq":2,"ts_ms":2,"type":"cs.exec","payload":{"cmd":"a"}}"#,
+            "\n",
+            r#"{"seq":3,"ts_ms":3,"type":"flag.submitted","payload":{}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        paths.events_file(),
+        concat!(
+            r#"{"seq":4,"ts_ms":4,"type":"cs.exec","payload":{"cmd":"b"}}"#,
+            "\n",
+            r#"{"seq":5,"ts_ms":5,"type":"cs.exec","payload":{"cmd":"c"}}"#,
+            "\n",
+            r#"{"seq":6,"ts_ms":6,"type":"payload.pulled","payload":{}}"#,
+            "\n",
+            r#"{"seq":7,"ts_ms":7,"type":"cs.connected","payload":{"peer":"p2"}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let seqs = |v: &serde_json::Value| -> Vec<u64> {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["seq"].as_u64().unwrap())
+            .collect()
+    };
+    // 全量：跨代合并 + 最新优先。
+    let v = ok(&st, r#"{"action":"event_list"}"#);
+    assert_eq!(v["total_matched"], 7, "{}", v);
+    assert_eq!(v["returned"], 7);
+    assert_eq!(v["has_more"], false);
+    assert_eq!(seqs(&v), vec![7, 6, 5, 4, 3, 2, 1]);
+    // limit 截页：最新 3 条 + has_more + oldest_seq 游标。
+    let v = ok(&st, r#"{"action":"event_list","limit":3}"#);
+    assert_eq!(seqs(&v), vec![7, 6, 5]);
+    assert_eq!(v["has_more"], true);
+    assert_eq!(v["oldest_seq"], 5);
+    // 游标翻页：从 seq<5 续读。
+    let v = ok(&st, r#"{"action":"event_list","limit":3,"before_seq":5}"#);
+    assert_eq!(seqs(&v), vec![4, 3, 2]);
+    assert_eq!(v["has_more"], true);
+    // 类型前缀过滤（cs. 命中 connected×2 + exec×3）。
+    let v = ok(&st, r#"{"action":"event_list","type":"cs."}"#);
+    assert_eq!(v["total_matched"], 5, "{}", v);
+    assert_eq!(seqs(&v), vec![7, 5, 4, 2, 1]);
+    // 过滤 + 游标叠加。
+    let v = ok(
+        &st,
+        r#"{"action":"event_list","type":"cs.","before_seq":5}"#,
+    );
+    assert_eq!(seqs(&v), vec![4, 2, 1]);
+    // 空账本（未写文件）诚实零。
+    let env2 = make_env();
+    let st2 = plugin_state(&env2, Some(fake_llm_success), estop.clone());
+    let v = ok(&st2, r#"{"action":"event_list"}"#);
+    assert_eq!(v["total_matched"], 0);
+    assert_eq!(v["items"].as_array().unwrap().len(), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -5297,6 +5379,15 @@ fn cs_sessions_surface_dispatch_end_to_end() {
     assert_eq!(exec_ev[0]["payload"]["identity"], "fake-linux@root");
     assert_eq!(exec_ev[0]["payload"]["cmd"], "echo probe-one");
     assert_eq!(exec_ev[0]["payload"]["exit"], 0);
+    // 账本随行结果文本（CS_EXEC_OUTPUT_CAP 截帽——行动记录页内容面）。
+    assert!(
+        exec_ev[0]["payload"]["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("probe-one"),
+        "cs.exec 事件须随行结果文本: {}",
+        exec_ev[0]
+    );
     let e = err(
         &st,
         r#"{"action":"cs_exec","session_id":"nope","cmd":"echo x"}"#,

@@ -4549,6 +4549,69 @@ impl Engine {
         Ok(v)
     }
 
+    /// 关键事件账本回读（event_list 臂）：events.jsonl + 轮转一代
+    /// （events.1.jsonl）全量装载 → 类型前缀过滤 → before_seq 游标翻页 →
+    /// 最新优先返回。读面——不受急停/赛后闸（史册回查正是赛后动作）。
+    /// 账本文件帽 2000 行（EVENTS_ROTATE_LINES），整读零成本；页帽 200。
+    pub fn event_list(
+        &self,
+        type_prefix: Option<&str>,
+        limit: usize,
+        before_seq: Option<u64>,
+    ) -> Result<serde_json::Value, String> {
+        let p = self.require_data_dir()?;
+        // 轮转代在前（seq 更小）、当前文件在后——同代内装载序即 seq 序；
+        // 换代重置由数据集手术闸管（归档整树搬走），两代不会跨代混载。
+        let mut all: Vec<serde_json::Value> = Vec::new();
+        for src in [p.events_rotated_file(), p.events_file()] {
+            let Ok(raw) = std::fs::read_to_string(&src) else {
+                continue;
+            };
+            for l in raw.lines() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(l) {
+                    all.push(v);
+                }
+            }
+        }
+        let prefix = type_prefix.map(str::trim).filter(|s| !s.is_empty());
+        let mut matched: Vec<&serde_json::Value> = all
+            .iter()
+            .filter(|v| {
+                prefix.is_none_or(|p| {
+                    v.get("type")
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|t| t.starts_with(p))
+                })
+            })
+            .filter(|v| {
+                before_seq
+                    .is_none_or(|b| v.get("seq").and_then(|s| s.as_u64()).is_none_or(|s| s < b))
+            })
+            .collect();
+        // 稳妥起见显式按 seq 排（装载序即 seq 序是文件形态推断，不靠它）。
+        matched.sort_by_key(|v| v.get("seq").and_then(|s| s.as_u64()).unwrap_or(0));
+        let total = matched.len();
+        let cap = limit.clamp(1, 200);
+        // 最新优先——取 seq 最大的 cap 条（降序直出，UI 首屏即最新）。
+        let page: Vec<serde_json::Value> = matched
+            .iter()
+            .rev()
+            .take(cap)
+            .map(|v| (*v).clone())
+            .collect();
+        let has_more = total > page.len();
+        let oldest = page
+            .last()
+            .and_then(|v| v.get("seq").and_then(|s| s.as_u64()));
+        Ok(serde_json::json!({
+            "total_matched": total,
+            "returned": page.len(),
+            "has_more": has_more,
+            "oldest_seq": oldest,
+            "items": page,
+        }))
+    }
+
     // -----------------------------------------------------------------------
     // 周期调度器 + 行动计划（批次 C）
     // -----------------------------------------------------------------------

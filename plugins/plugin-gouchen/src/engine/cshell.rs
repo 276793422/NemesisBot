@@ -1102,7 +1102,9 @@ impl Engine {
                 session.cmds.fetch_add(1, Ordering::SeqCst);
                 let (output, truncated) = cs_frame_text(&frame);
                 // 会话内操作审计：连接/断开/投放之外，单发命令也入事件链
-                // ——「这台靶机上执行过什么」事后可重建（战报/复盘面）。
+                // ——「这台靶机上执行过什么」事后可重建（行动记录页/战报/复
+                // 盘面）。output = 结果文本截帽随行（CS_EXEC_OUTPUT_CAP 字符
+                // ——与 flag.submitted 随 resp_body 同一口径：账本即内容面）。
                 self.key_event(
                     event_type::CS_EXEC,
                     None,
@@ -1111,6 +1113,7 @@ impl Engine {
                         "identity": session.identity,
                         "cmd": cmd,
                         "exit": frame.exit,
+                        "output": output,
                         "output_bytes": frame.len,
                         "truncated": truncated,
                         "duration_ms": started.elapsed().as_millis() as u64,

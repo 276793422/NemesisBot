@@ -176,14 +176,14 @@ unsafe fn read_c(ptr: *const c_char) -> Option<String> {
 const TOOLS_LIST_JSON: &str = r#"[
   {
     "name": "action",
-    "description": "勾陈统一行动入口（单一工具按子动作分发：status=运行态查询；scan_start=发起扫描（回 scan_id）；scan_status=查进度；scan_cancel=取消扫描；issue_list=议题清单；issue_get=议题详情；issue_feedback=反馈三值（可批量）；issue_rejudge=缓存重研判；target_list=目标花名册；target_add=接入远端目标；target_disable=禁用目标；target_enable=启用目标；target_remove=移除目标（软删）；target_select=选定当前目标；dataset_status=数据集状态与赛后边界；dataset_init=开赛初始化（归档旧树重建）；dataset_archive=赛后归档；dataset_clear=归档区清场；recon_run=结构侦察产快照；recon_list=快照清单；recon_get=快照详情；recon_diff=快照结构比对；recon_tables=侦察数据面直读；probe_run=服务面探测（TCP 三态+banner）；probe_get=探测报告；entry_add=接入入口/后门（探活绑定指纹）；entry_list=入口清单；entry_get=入口详情全量；entry_update=编辑入口；entry_probe=入口探活；entry_send=重发编辑器；entry_note=入口注记/认领；entry_delete=删除入口；entry_exec=入口单发执行（marker 切输出）；act_list=动作清单；act_get=动作详情；act_run=动作执行（占位符+expect 判定）；act_runs=动作史清单；act_run_get=动作史详情；pipe_list=契约清单；pipe_get=契约详情；pipe_save=契约保存；pipe_run=契约扇出执行；pipe_runs=实例清单；pipe_run_get=实例详情；pipe_cancel=取消实例；plan_save=计划提案；plan_approve=计划批准；plan_revoke=计划撤销；plan_list=计划清单；schedule_save=调度草稿；schedule_enable=调度启用；schedule_disable=调度禁用；schedule_remove=调度移除；schedule_list=调度清单+调度器态；schedule_get=调度详情；schedule_run_now=手动立即发车；capture_add=缴获入库（base64 ≤256KB）；capture_list=缴获清单；capture_confirm=缴获确认转入口；flag_add=得分物登记（去重）；flag_list=得分物台账；flag_submit=提交计分平台（回执预览随单返回）；flag_backfill=人工回填平台裁定；channel_get=提交通道读取；channel_set=通道配置；channel_test=试提交自检；rule_test=规则试跑；rule_stats=规则调优统计；payload_add=载荷入库（obf 掩护非加密；同 id 覆盖）；payload_list=载荷清单；payload_remove=载荷移除；payload_serve=载荷分发启停；payload_status=分发状态（实际口/token/窗口）；script_run=本地脚本执行；intel_add=情报入库；intel_list=情报清单；intel_search=情报检索；intel_match=指纹匹配；intel_remove=情报移除；lang_list=后门语言包清单；bd_site_eval=落点机械评估；bd_deploy=后门部署（写入+探活回读）；capture_leverage=缴获利用候选；diag_run=失败流水线诊断巡检；recap_run=赛后复盘；dossier_export=战报导出（自包含目录）；cs_listen=回连监听启停（欲态真相源重启恢复；启用臂同步接管回实际在位口）；cs_status=回连监听状态（在位口/token/会话/拒绝诊断）；cs_list=在册回连会话清单；cs_wait=等新会话回连（入册序判新；超时不猜成功）；cs_exec=会话内单发执行（GC1 帧；session_id 缺席=唯一在册；断链出册）；cs_kill=断开会话；cs_render=回连执行件渲染（产出文本供自定义投送）；cs_launch=回连执行件投放（url=http-drop 上传投送+触发；entry_id+path=exec-drop 写入+脱管拉起）)",
+    "description": "勾陈统一行动入口（单一工具按子动作分发：status=运行态查询；scan_start=发起扫描（回 scan_id）；scan_status=查进度；scan_cancel=取消扫描；issue_list=议题清单；issue_get=议题详情；issue_feedback=反馈三值（可批量）；issue_rejudge=缓存重研判；target_list=目标花名册；target_add=接入远端目标；target_disable=禁用目标；target_enable=启用目标；target_remove=移除目标（软删）；target_select=选定当前目标；dataset_status=数据集状态与赛后边界；dataset_init=开赛初始化（归档旧树重建）；dataset_archive=赛后归档；dataset_clear=归档区清场；recon_run=结构侦察产快照；recon_list=快照清单；recon_get=快照详情；recon_diff=快照结构比对；recon_tables=侦察数据面直读；probe_run=服务面探测（TCP 三态+banner）；probe_get=探测报告；entry_add=接入入口/后门（探活绑定指纹）；entry_list=入口清单；entry_get=入口详情全量；entry_update=编辑入口；entry_probe=入口探活；entry_send=重发编辑器；entry_note=入口注记/认领；entry_delete=删除入口；entry_exec=入口单发执行（marker 切输出）；act_list=动作清单；act_get=动作详情；act_run=动作执行（占位符+expect 判定）；act_runs=动作史清单；act_run_get=动作史详情；pipe_list=契约清单；pipe_get=契约详情；pipe_save=契约保存；pipe_run=契约扇出执行；pipe_runs=实例清单；pipe_run_get=实例详情；pipe_cancel=取消实例；plan_save=计划提案；plan_approve=计划批准；plan_revoke=计划撤销；plan_list=计划清单；schedule_save=调度草稿；schedule_enable=调度启用；schedule_disable=调度禁用；schedule_remove=调度移除；schedule_list=调度清单+调度器态；schedule_get=调度详情；schedule_run_now=手动立即发车；capture_add=缴获入库（base64 ≤256KB）；capture_list=缴获清单；capture_confirm=缴获确认转入口；flag_add=得分物登记（去重）；flag_list=得分物台账；flag_submit=提交计分平台（回执预览随单返回）；flag_backfill=人工回填平台裁定；channel_get=提交通道读取；channel_set=通道配置；channel_test=试提交自检；rule_test=规则试跑；rule_stats=规则调优统计；payload_add=载荷入库（obf 掩护非加密；同 id 覆盖）；payload_list=载荷清单；payload_remove=载荷移除；payload_serve=载荷分发启停；payload_status=分发状态（实际口/token/窗口）；script_run=本地脚本执行；intel_add=情报入库；intel_list=情报清单；intel_search=情报检索；intel_match=指纹匹配；intel_remove=情报移除；lang_list=后门语言包清单；bd_site_eval=落点机械评估；bd_deploy=后门部署（写入+探活回读）；capture_leverage=缴获利用候选；diag_run=失败流水线诊断巡检；recap_run=赛后复盘；dossier_export=战报导出（自包含目录）；event_list=关键事件账本回读（type 前缀过滤+before_seq 游标分页，最新优先）；cs_listen=回连监听启停（欲态真相源重启恢复；启用臂同步接管回实际在位口）；cs_status=回连监听状态（在位口/token/会话/拒绝诊断）；cs_list=在册回连会话清单；cs_wait=等新会话回连（入册序判新；超时不猜成功）；cs_exec=会话内单发执行（GC1 帧；session_id 缺席=唯一在册；断链出册）；cs_kill=断开会话；cs_render=回连执行件渲染（产出文本供自定义投送）；cs_launch=回连执行件投放（url=http-drop 上传投送+触发；entry_id+path=exec-drop 写入+脱管拉起）)",
     "parameters": {
       "type": "object",
       "properties": {
         "action": {
           "type": "string",
           "description": "子动作名",
-          "enum": ["status", "scan_start", "scan_status", "scan_cancel", "issue_list", "issue_get", "issue_feedback", "issue_rejudge", "target_list", "target_add", "target_disable", "target_enable", "target_remove", "target_select", "dataset_status", "dataset_init", "dataset_archive", "dataset_clear", "recon_run", "recon_list", "recon_get", "recon_diff", "recon_tables", "probe_run", "probe_get", "entry_add", "entry_list", "entry_get", "entry_update", "entry_probe", "entry_send", "entry_note", "entry_delete", "entry_exec", "act_list", "act_get", "act_run", "act_runs", "act_run_get", "pipe_list", "pipe_get", "pipe_save", "pipe_run", "pipe_runs", "pipe_run_get", "pipe_cancel", "plan_save", "plan_approve", "plan_revoke", "plan_list", "schedule_save", "schedule_enable", "schedule_disable", "schedule_remove", "schedule_list", "schedule_get", "schedule_run_now", "capture_add", "capture_list", "capture_confirm", "flag_add", "flag_list", "flag_submit", "flag_backfill", "channel_get", "channel_set", "channel_test", "rule_test", "rule_stats", "payload_add", "payload_list", "payload_remove", "payload_serve", "payload_status", "script_run", "intel_add", "intel_list", "intel_search", "intel_match", "intel_remove", "lang_list", "bd_site_eval", "bd_deploy", "capture_leverage", "diag_run", "recap_run", "dossier_export", "cs_listen", "cs_status", "cs_list", "cs_wait", "cs_exec", "cs_kill", "cs_render", "cs_launch"]
+          "enum": ["status", "scan_start", "scan_status", "scan_cancel", "issue_list", "issue_get", "issue_feedback", "issue_rejudge", "target_list", "target_add", "target_disable", "target_enable", "target_remove", "target_select", "dataset_status", "dataset_init", "dataset_archive", "dataset_clear", "recon_run", "recon_list", "recon_get", "recon_diff", "recon_tables", "probe_run", "probe_get", "entry_add", "entry_list", "entry_get", "entry_update", "entry_probe", "entry_send", "entry_note", "entry_delete", "entry_exec", "act_list", "act_get", "act_run", "act_runs", "act_run_get", "pipe_list", "pipe_get", "pipe_save", "pipe_run", "pipe_runs", "pipe_run_get", "pipe_cancel", "plan_save", "plan_approve", "plan_revoke", "plan_list", "schedule_save", "schedule_enable", "schedule_disable", "schedule_remove", "schedule_list", "schedule_get", "schedule_run_now", "capture_add", "capture_list", "capture_confirm", "flag_add", "flag_list", "flag_submit", "flag_backfill", "channel_get", "channel_set", "channel_test", "rule_test", "rule_stats", "payload_add", "payload_list", "payload_remove", "payload_serve", "payload_status", "script_run", "intel_add", "intel_list", "intel_search", "intel_match", "intel_remove", "lang_list", "bd_site_eval", "bd_deploy", "capture_leverage", "diag_run", "recap_run", "dossier_export", "event_list", "cs_listen", "cs_status", "cs_list", "cs_wait", "cs_exec", "cs_kill", "cs_render", "cs_launch"]
         },
         "profile_id": {
           "type": "string",
@@ -225,7 +225,7 @@ const TOOLS_LIST_JSON: &str = r#"[
         },
         "limit": {
           "type": "integer",
-          "description": "issue_list 可选：分页大小（默认 50，帽 500）"
+          "description": "issue_list/event_list 可选：分页大小（默认 50；issue_list 帽 500、event_list 帽 200）"
         },
         "target_id": {
           "type": "string",
@@ -499,6 +499,14 @@ const TOOLS_LIST_JSON: &str = r#"[
         "session_id": {
           "type": "string",
           "description": "cs_exec/cs_kill 可选：回连会话 id（缺席=唯一在册会话；多个在册时必须点名——cs_list 查清单）"
+        },
+        "type": {
+          "type": "string",
+          "description": "event_list 可选：事件类型前缀过滤（如 cs.exec / flag. / payload.——留空=全部）"
+        },
+        "before_seq": {
+          "type": "integer",
+          "description": "event_list 可选：翻页游标（只返回 seq 早于该值的事件——配合上次返回 oldest_seq 取更早一页）"
         },
         "expect_host": {
           "type": "string",
@@ -1950,6 +1958,24 @@ fn tool_dossier_export(st: &PluginState, _args: &serde_json::Value) -> native_pl
     }
 }
 
+fn tool_event_list(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|v| usize::try_from(v).unwrap_or(200))
+            .unwrap_or(50);
+        let before_seq = args.get("before_seq").and_then(|v| v.as_u64());
+        let prefix = opt_str(args, "type")?;
+        st.engine.event_list(prefix, limit, before_seq)
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
 fn tool_capture_add(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
     use native_plugin::NpToolResult;
     let run = || -> Result<serde_json::Value, String> {
@@ -2240,6 +2266,7 @@ fn tool_action(st: &PluginState, args_json: &str) -> native_plugin::NpToolResult
         "diag_run" => tool_diag_run(st, &parsed),
         "recap_run" => tool_recap_run(st, &parsed),
         "dossier_export" => tool_dossier_export(st, &parsed),
+        "event_list" => tool_event_list(st, &parsed),
         "cs_listen" => tool_cs_listen(st, &parsed),
         "cs_status" => tool_cs_status(st),
         "cs_list" => tool_cs_list(st),
@@ -2337,6 +2364,7 @@ fn tool_action(st: &PluginState, args_json: &str) -> native_plugin::NpToolResult
                 "diag_run",
                 "recap_run",
                 "dossier_export",
+                "event_list",
                 "cs_listen",
                 "cs_status",
                 "cs_list",
@@ -3043,14 +3071,14 @@ pub unsafe extern "C" fn np_plugin_name() -> *mut c_char {
 // ---------------------------------------------------------------------------
 
 /// UI 清单 JSON（宿主侧 parse_ui_manifest 解析校验；装载期调用一次缓存）。
-/// 15 分区 = P1 批次 D 版面（home/overview 独立 + WEB 方向组四枚连续 +
-/// 防守独立组八项连续 + settings——宿主 shell 按 group 字段连续分区归组，
-/// 组序 = 首现序）。`ui_tool_scope: "write"` 与工具面自洽（写类子动作
-/// scan_start/scan_cancel/issue_feedback/issue_rejudge 在场——诚实声明）。
-/// 灰置分区（批次二/三/四点亮）在 `ui/framework.js` 渲染器实现占位说明卡
-/// ——NpUiSection 契约无 disabled 字段，宿主 shell 零 diff 不能灰导航。
-/// 分区 id 同时是页面 hash 路由键与 `ui/framework.js` SECTIONS 注册表键
-/// ——两处必须同步（ui_tests 钉住）。
+/// 17 分区 = P1 批次 D 版面 + 行动记录页（home/overview 独立 + WEB 方向组
+/// 六枚连续 + 防守独立组八项连续 + settings——宿主 shell 按 group 字段连续
+/// 分区归组，组序 = 首现序）。`ui_tool_scope: "write"` 与工具面自洽（写类
+/// 子动作 scan_start/scan_cancel/issue_feedback/issue_rejudge 在场——诚实
+/// 声明）。灰置分区（批次二/三/四点亮）在 `ui/framework.js` 渲染器实现
+/// 占位说明卡——NpUiSection 契约无 disabled 字段，宿主 shell 零 diff 不能
+/// 灰导航。分区 id 同时是页面 hash 路由键与 `ui/framework.js` SECTIONS
+/// 注册表键——两处必须同步（ui_tests 钉住）。
 const UI_MANIFEST_JSON: &str = r#"{
   "version": "0.7.0",
   "title": "勾陈上宫天皇大帝系统",
@@ -3064,6 +3092,7 @@ const UI_MANIFEST_JSON: &str = r#"{
     {"id": "web_action", "label": "攻击行动", "icon": "⚔", "group": "WEB"},
     {"id": "web_flag", "label": "得分物", "icon": "⚑", "group": "WEB"},
     {"id": "web_cs", "label": "回连", "icon": "☎", "group": "WEB"},
+    {"id": "web_records", "label": "行动记录", "icon": "❑", "group": "WEB"},
     {"id": "defense_monitor", "label": "文件监控", "icon": "◉", "group": "防守", "badge": ""},
     {"id": "defense_traffic", "label": "流量与日志", "icon": "≋", "group": "防守", "badge": ""},
     {"id": "defense_handle", "label": "处置", "icon": "✚", "group": "防守", "badge": ""},
