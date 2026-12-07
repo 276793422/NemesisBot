@@ -7,7 +7,12 @@ use super::*;
 ///
 /// - `enabled`: Layer 1 — run execution-class tools (exec/file/grep/git/...) in
 ///   a separate child process (per-call spawn). `false` = today's in-process
-///   behavior (safe fallback).
+///   behavior (safe fallback). 三态 `Option<bool>`（BUG-20261207-021）：
+///   `None` = 键缺席（落盘 skip，档位查表联动活——strict 档缺省开），
+///   `Some(b)` = 显式意志永远生效（strict 档显式 false 关闭执行体分离）。
+///   typed bool 无法区分缺席与显式 default，曾把 serde default 物化成显式
+///   键顶掉档位联动（BUG-20261207-011 只能用落盘剥键打补丁，把显式
+///   default 值一并吞掉），三态后读写两侧天然保真。
 /// - `sandbox`: Layer 2 — wrap the child spawn with Sandboxie `Start.exe /box:`.
 ///   Requires `enabled = true` AND Sandboxie installed (next phase). The gateway
 ///   probes for Start.exe and falls back if absent.
@@ -28,8 +33,8 @@ use super::*;
 ///   ConfigStore 翻转后对后续工具调用实时生效（与 `sandbox` 同链路）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutorSeparationConfig {
-    #[serde(default)]
-    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
     #[serde(default)]
     pub sandbox: bool,
     #[serde(default)]
@@ -204,7 +209,7 @@ impl Default for ExecutorSeparationConfig {
     /// 必须落成 `"auto"` 而不是 `""`。
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: None,
             sandbox: false,
             allow_network: false,
             strict: false,

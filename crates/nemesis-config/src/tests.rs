@@ -1405,7 +1405,9 @@ fn test_save_config_creates_parent_dirs() {
 #[test]
 fn test_agent_defaults_restrict_to_workspace_default() {
     let defaults = AgentDefaults::default();
-    assert!(defaults.restrict_to_workspace);
+    // BUG-20261207-021：三态字段——typed 默认 None（键缺席形态，落盘 skip）；
+    // 「缺省开围栏」的生效语义由 resolver 档位查表承担，typed 层不猜。
+    assert_eq!(defaults.restrict_to_workspace, None);
 }
 
 #[test]
@@ -2201,7 +2203,7 @@ fn test_apply_env_overrides_bool_unparseable_keeps_config_value() {
     let mut config = Config::default();
     config.channels.web.enabled = false;
     config.heartbeat.enabled = false;
-    config.agents.defaults.restrict_to_workspace = false;
+    config.agents.defaults.restrict_to_workspace = Some(false);
     unsafe {
         std::env::set_var("NEMESISBOT_CHANNELS_WEB_ENABLED", "banana");
         std::env::set_var("NEMESISBOT_HEARTBEAT_ENABLED", "banana");
@@ -2213,7 +2215,11 @@ fn test_apply_env_overrides_bool_unparseable_keeps_config_value() {
         "unparseable NEMESISBOT_CHANNELS_WEB_ENABLED must keep config false"
     );
     assert!(!config.heartbeat.enabled);
-    assert!(!config.agents.defaults.restrict_to_workspace);
+    assert_eq!(
+        config.agents.defaults.restrict_to_workspace,
+        Some(false),
+        "unparseable NEMESISBOT_AGENTS_DEFAULTS_RESTRICT_TO_WORKSPACE must keep config false"
+    );
     unsafe {
         std::env::remove_var("NEMESISBOT_CHANNELS_WEB_ENABLED");
         std::env::remove_var("NEMESISBOT_HEARTBEAT_ENABLED");
@@ -2334,7 +2340,8 @@ fn test_deserialize_flexible_string_vec_with_bool() {
 #[test]
 fn test_config_default_values() {
     let config = default_config();
-    assert!(config.agents.defaults.restrict_to_workspace);
+    // BUG-20261207-021：模板构造器显式 Some(true)（与出厂 config.default.json 同形）。
+    assert_eq!(config.agents.defaults.restrict_to_workspace, Some(true));
     // 字段存在可读即可（默认值不进断言；旧版 `!x || x` 恒真式被 clippy deny）
     let _ = config.channels.web.enabled;
     assert!(config.gateway.port > 0);
@@ -2396,7 +2403,8 @@ fn test_apply_env_overrides_invalid_bool() {
 
     // 无法识别的布尔 env 覆盖 = 保留 config 值 + warn
     // （旧语义「强制 true」已废除）。Config::default 的
-    // restrict_to_workspace 恰为 true，此处钉的是「保留文件值」不翻转。
+    // restrict_to_workspace 为 None（BUG-20261207-021 三态：键缺席形态），
+    // 此处钉的是「保留原值」不翻转、也不被 env 物化成显式键。
     unsafe {
         std::env::set_var(
             "NEMESISBOT_AGENTS_DEFAULTS_RESTRICT_TO_WORKSPACE",
@@ -2404,7 +2412,7 @@ fn test_apply_env_overrides_invalid_bool() {
         );
     }
     apply_env_overrides(&mut config);
-    assert!(config.agents.defaults.restrict_to_workspace);
+    assert_eq!(config.agents.defaults.restrict_to_workspace, None);
 
     unsafe {
         std::env::remove_var("NEMESISBOT_AGENTS_DEFAULTS_RESTRICT_TO_WORKSPACE");

@@ -32,7 +32,7 @@ fn update_executor_preserves_allow_network_across_sibling_edits() {
 
     // Simulate `stop`: flip enabled+sandbox off — exactly what set_executor_config does.
     update_executor(home, |e| {
-        e.enabled = false;
+        e.enabled = Some(false); // BUG-20261207-021：三态字段显式意志落 Some
         e.sandbox = false;
     })
     .expect("update_executor");
@@ -328,11 +328,14 @@ fn current_executor_fallback_variants() {
     let home = dir.path();
     // 1) 无 config.json → 全默认（false）
     let e = current_executor(home);
-    assert!(!e.enabled && !e.sandbox && !e.allow_network && !e.strict);
+    // BUG-20261207-021：enabled 三态——默认形态 = None（键缺席）。
+    assert_eq!(e.enabled, None);
+    assert!(!e.sandbox && !e.allow_network && !e.strict);
     // 2) 损坏 JSON → 全默认
     std::fs::write(home.join("config.json"), "<<<").unwrap();
     let e = current_executor(home);
-    assert!(!e.enabled && !e.allow_network);
+    assert_eq!(e.enabled, None);
+    assert!(!e.allow_network);
     // 3) 有 executor 段 → 正确解析
     std::fs::write(
         home.join("config.json"),
@@ -340,7 +343,7 @@ fn current_executor_fallback_variants() {
     )
     .unwrap();
     let e = current_executor(home);
-    assert!(e.enabled);
+    assert_eq!(e.enabled, Some(true));
     assert!(e.allow_network);
     assert!(e.strict);
     assert!(!e.sandbox, "未出现的字段保持默认");

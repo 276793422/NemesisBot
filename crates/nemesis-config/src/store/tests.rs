@@ -16,8 +16,9 @@ fn tmp_store() -> (tempfile::TempDir, ConfigStore) {
 fn exec_cfg(enabled: bool, sandbox: bool) -> ExecutorSeparationConfig {
     // 加了 strict 字段；`..Default::default` 让本 helper 不随字段
     // 增减再碎一次（默认 strict=false = 现状语义）。
+    // BUG-20261207-021：enabled 三态化——helper 的 bool 参数落 Some（显式意志）。
     ExecutorSeparationConfig {
-        enabled,
+        enabled: Some(enabled),
         sandbox,
         allow_network: false,
         ..Default::default()
@@ -141,7 +142,8 @@ fn update_persists_to_disk() {
     // Brand-new store off the same file must see the persisted write.
     let store2 = ConfigStore::load(&dir.path().join("config.json")).unwrap();
     let e = store2.handle().read().executor.clone().unwrap();
-    assert!(!e.enabled && !e.sandbox);
+    assert_eq!(e.enabled, Some(false), "BUG-20261207-021 三态");
+    assert!(!e.sandbox);
 }
 
 #[test]
@@ -157,7 +159,8 @@ fn reload_picks_up_external_disk_change() {
     .unwrap();
     store.reload().unwrap();
     let e = store.handle().read().executor.clone().unwrap();
-    assert!(e.enabled && !e.sandbox);
+    assert_eq!(e.enabled, Some(true), "BUG-20261207-021 三态");
+    assert!(!e.sandbox);
 }
 
 #[test]
@@ -255,7 +258,11 @@ fn executor_backend_defaults_to_auto_for_legacy_config() {
     let store = ConfigStore::load(&path).unwrap();
     let e = store.handle().read().executor.clone().unwrap();
     assert_eq!(e.backend, "auto", "缺键 = auto（serde default fn）");
-    assert!(e.enabled);
+    assert_eq!(
+        e.enabled,
+        Some(true),
+        "显式键 = Some（BUG-20261207-021 三态）"
+    );
 
     // typed save（store.update 触发持久化）写回后仍可加载、值稳定。
     store

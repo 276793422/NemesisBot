@@ -78,6 +78,8 @@ fn pin_sample(kind: SlotKind, key: &str) -> &'static str {
     match kind {
         SlotKind::Str => "env-r4119-str",
         SlotKind::Bool => "true",
+        // 三态字段（BUG-20261207-021）：env 钉住只落 Some（显式意志）。
+        SlotKind::BoolOpt => "true",
         SlotKind::Int => "424242",
         SlotKind::Temperature => "1.25",
     }
@@ -505,12 +507,15 @@ fn unparseable_and_empty_values_do_not_pin() {
 }
 
 // ---------------------------------------------------------------------------
-// BUG-20261207-011：键缺席联动键防物化——typed 整档落盘不得把 serde default
-// 物化成显式键（否则 off 档围栏联动 / strict 档执行体分离联动被永久顶掉）。
+// BUG-20261207-011 + BUG-20261207-021：键缺席联动键防物化。011 用落盘剥键
+// 打补丁，但 typed bool 无法区分「缺席」与「显式 default 值」，剥键把显式
+// default 意志一并吞掉（021 根因）；021 起两字段改三态 `Option<bool>` +
+// skip_serializing_if——None=键缺席天然不落盘、Some=显式意志天然落盘，
+// 读写两侧无补丁层。以下两测试钉三态语义的全部四象限。
 // ---------------------------------------------------------------------------
 
-/// 基线缺席（无 agents.defaults / executor 段）+ 保存无关键：联动键必须
-/// 保持缺席形态，resolver 联动仍活。
+/// 缺席基线（无 agents.defaults / executor 段）+ 保存无关键：`None` 字段
+/// skip 序列化 → 联动键保持缺席形态，resolver 联动仍活。
 #[test]
 fn typed_save_preserves_absence_of_tier_linked_keys() {
     let _g = GLOBAL_STATE_LOCK.lock().unwrap();
@@ -561,8 +566,10 @@ fn typed_save_preserves_absence_of_tier_linked_keys() {
     );
 }
 
-/// 对偶面：显式意志照落盘——缺席基线上显式设非 default 值落显式键；
-/// 基线已有键（任何值，含 ==default）不剥。
+/// 对偶面（021 补齐 011 漏钉臂）：显式意志照落盘——**包括显式值 ==default**
+/// （typed bool 时代被 011 剥键吞掉的形态）：strict 缺席基线上显式
+/// `enabled=Some(false)` 必须落显式 false 并让 resolver 读到 false（不得被
+/// 档位查表顶掉）；off 缺席基线上显式 `restrict=Some(true)` 同理。
 #[test]
 fn typed_save_explicit_linked_key_values_land() {
     let _g = GLOBAL_STATE_LOCK.lock().unwrap();
@@ -574,8 +581,8 @@ fn typed_save_explicit_linked_key_values_land() {
     let store = ConfigStore::load(&path).unwrap();
     store
         .update(|c| {
-            c.agents.defaults.restrict_to_workspace = false; // 缺席基线 + 显式 false
-            c.executor.get_or_insert_with(Default::default).enabled = true; // 缺席基线 + 显式 true（≠default false）
+            c.agents.defaults.restrict_to_workspace = Some(false); // 缺席基线 + 显式 false（≠default true）
+            c.executor.get_or_insert_with(Default::default).enabled = Some(true); // 缺席基线 + 显式 true（≠default 查表关）
         })
         .unwrap();
     let raw: serde_json::Value =
@@ -588,10 +595,52 @@ fn typed_save_explicit_linked_key_values_land() {
     assert_eq!(
         raw.pointer("/executor/enabled"),
         Some(&serde_json::Value::Bool(true)),
-        "显式 true（≠default false）照落盘"
+        "显式 true 照落盘"
     );
 
-    // 基线已有键（==default true）→ 永不剥（显式 true 保持显式形态）。
+    // 021 核心回归臂：缺席基线 + 显式值 ==default —— strict 档显式
+    // enabled=false 必须落盘生效（档位是起点不是锁死）。
+    std::fs::write(&path, r#"{"security": {"level": "strict"}}"#).unwrap();
+    let store = ConfigStore::load(&path).unwrap();
+    store
+        .update(|c| {
+            c.executor.get_or_insert_with(Default::default).enabled = Some(false);
+        })
+        .unwrap();
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        raw.pointer("/executor/enabled"),
+        Some(&serde_json::Value::Bool(false)),
+        "strict 档显式 false（==表查 true 的反面）必须落显式键——剥键即静默重开"
+    );
+    assert!(
+        !crate::resolve_executor_enabled(Some(&raw)),
+        "strict 档显式 false 经 resolver 必须读到 false（Some 意志永远生效）"
+    );
+
+    // 021 核心回归臂（对偶）：off 档遗留 config 显式 restrict=true 必须落盘
+    // 生效（安全边界静默丢失 = 021 触发链原案）。
+    std::fs::write(&path, r#"{"security": {"level": "off"}}"#).unwrap();
+    let store = ConfigStore::load(&path).unwrap();
+    store
+        .update(|c| {
+            c.agents.defaults.restrict_to_workspace = Some(true);
+        })
+        .unwrap();
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        raw.pointer("/agents/defaults/restrict_to_workspace"),
+        Some(&serde_json::Value::Bool(true)),
+        "off 档显式 true（==serde default）必须落显式键——剥键即静默丢失围栏"
+    );
+    assert!(
+        crate::resolve_restrict_to_workspace_raw(Some(&raw)),
+        "off 档显式 true 经 resolver 必须读到 true"
+    );
+
+    // 基线已有键（==default true）→ 保持显式形态不降级为缺席。
     std::fs::write(
         &path,
         r#"{"agents": {"defaults": {"restrict_to_workspace": true}}}"#,
@@ -604,6 +653,6 @@ fn typed_save_explicit_linked_key_values_land() {
     assert_eq!(
         raw.pointer("/agents/defaults/restrict_to_workspace"),
         Some(&serde_json::Value::Bool(true)),
-        "基线已有键不剥（显式 true 保持）"
+        "基线已有键保持显式形态（Some 保真回写）"
     );
 }

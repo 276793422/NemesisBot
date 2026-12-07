@@ -169,7 +169,9 @@ fn current_executor(home: &std::path::Path) -> nemesis_config::ExecutorSeparatio
 
 fn set_executor_config(home: &std::path::Path, enabled: bool, sandbox: bool) -> Result<(), String> {
     update_executor(home, |e| {
-        e.enabled = enabled;
+        // BUG-20261207-021：三态字段——显式意志必须落 Some（typed bool 形态
+        // 下显式 false 曾被 011 剥键当 serde default 吞掉，strict 档静默重开）。
+        e.enabled = Some(enabled);
         e.sandbox = sandbox;
     })
 }
@@ -433,7 +435,10 @@ impl ModuleHandler for SandboxHandler {
                 Ok(Some(serde_json::json!({
                     "platform": platform,
                     "executor": {
-                        "enabled": executor.enabled,
+                        // BUG-20261207-021：三态字段，None（键缺席=档位联动）
+                        // 按旧线形态投影 false（wire 兼容；联动后的生效值在
+                        // overview 其余状态字段，不在此处二次裁决）。
+                        "enabled": executor.enabled.unwrap_or(false),
                         "sandbox": executor.sandbox,
                         "allow_network": executor.allow_network,
                         "strict": executor.strict,
@@ -778,7 +783,8 @@ impl ModuleHandler for SandboxHandler {
                 }
                 update_executor(&home, |e| {
                     if let Some(v) = enabled {
-                        e.enabled = v;
+                        // BUG-20261207-021：三态字段显式意志落 Some（见 set_executor_config）。
+                        e.enabled = Some(v);
                     }
                     if let Some(v) = sandbox {
                         e.sandbox = v;
@@ -812,7 +818,8 @@ impl ModuleHandler for SandboxHandler {
                 Ok(Some(serde_json::json!({
                     "ok": true,
                     "executor": {
-                        "enabled": now.enabled,
+                        // BUG-20261207-021：三态字段 wire 投影（None=缺席→表查语义，wire 报 false）。
+                        "enabled": now.enabled.unwrap_or(false),
                         "sandbox": now.sandbox,
                         "allow_network": now.allow_network,
                         "strict": now.strict,

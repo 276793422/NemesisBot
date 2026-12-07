@@ -1010,12 +1010,13 @@ pub fn security_level_from_flag(flag: Option<&SecurityFlagConfig>) -> SecurityLe
 /// 照读（显式 false 永远生效——档位是起点不是锁死）；键缺席（含段缺席
 /// 与段在场无键两态）→ 按档位查表（strict 开）。
 ///
-/// ⚠ 消费面纪律：此键的档位联动依赖「键缺席可观测」，typed
-/// `ExecutorSeparationConfig.enabled`（`#[serde(default)]` bool）无法区分
-/// 「缺席」与「显式 false」，所以生产消费点一律走本 resolver 读 raw
-/// config JSON（exec_world / formatter / gateway 装配 WARN 三处同源）；
-/// 出厂模板（config.default.json）也已摘除 `executor.enabled` 键——模板
-/// 显式写 false 会让 strict 档缺省永不生效。
+/// ⚠ 消费面纪律：此键的档位联动依赖「键缺席可观测」。BUG-20261207-021 起
+/// typed `ExecutorSeparationConfig.enabled` 已三态化（`Option<bool>` +
+/// skip_serializing_if，None=键缺席、Some=显式意志），typed 层可区分两态；
+/// 但生产消费点仍一律走本 resolver 读 raw config JSON——env overlay 与
+/// 档位查表都住在 resolver 侧（exec_world / formatter / gateway 装配 WARN
+/// 三处同源）；出厂模板（config.default.json）的 `executor.enabled` 键保持
+/// 缺席——模板显式写 false 会让 strict 档缺省永不生效。
 pub fn resolve_executor_enabled(cfg: Option<&serde_json::Value>) -> bool {
     cfg.and_then(|v| v.get("executor"))
         .and_then(|e| e.get("enabled"))
@@ -1059,9 +1060,10 @@ pub fn resolve_security_enabled_raw(cfg: Option<&serde_json::Value>) -> bool {
 /// 同键同解析）；显式键照读；缺席 → `level != Off`
 /// （off 档缺省放开围栏，其余档缺省 true = 现状不变）。
 ///
-/// ⚠ 消费面纪律：typed `AgentDefaults.restrict_to_workspace`（serde 缺省
-/// true）无法区分「缺席」与「显式 true」，off 档联动依赖「键缺席可观测」
-/// ——生产消费点一律走本 resolver 读 raw config JSON（executor 同款纪律）。
+/// ⚠ 消费面纪律：BUG-20261207-021 起 typed `AgentDefaults.restrict_to_workspace`
+/// 已三态化（`Option<bool>` + skip_serializing_if，None=键缺席、Some=显式
+/// 意志），typed 层可区分两态；但生产消费点仍一律走本 resolver 读 raw
+/// config JSON——env overlay 与档位查表都住在 resolver 侧（executor 同款纪律）。
 ///
 /// BUG-20261206-080：env overlay 通道只进 typed Config，raw resolver 消费
 /// 点此前读不到 env 显式设置——env 优先读收敛到本 resolver 单一真相源。
@@ -1160,6 +1162,10 @@ pub fn env_agents_max_tool_iterations() -> Option<i64> {
 fn env_bool_overlay(key: &str) -> Option<bool> {
     match crate::io::env_pinned(key)? {
         crate::io::OverlayValue::Bool(b) => Some(b),
+        // BUG-20261207-021：三态字段槽位（restrict_to_workspace）——env 钉住
+        // 只落 Some；BoolOpt(None) 不经 env 通道（env unset 即不钉，无「env
+        // 钉缺席」语义）。
+        crate::io::OverlayValue::BoolOpt(Some(b)) => Some(b),
         _ => None,
     }
 }
