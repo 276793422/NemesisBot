@@ -1088,6 +1088,39 @@ fn substitute_tokens_resolution() {
     );
 }
 
+/// publish 声明值**原样透传**回归钉（BUG-20261207-026）：外部事实携带的
+/// `{{...}}` 字样在 parse 期不被渲染——渲染统一推迟到 publish 执行期
+/// 单遍合并 lookup（publish_token_lookup + render_tokens，插入值不回扫）。
+/// 回归形态=有人把 parse 期值渲染加回来：外部 issue 标题里的运行时 token
+/// 会被展开进已发布条目（红证实录 log/r4183_red.log：两遍组合产出
+/// "[修复 nemesis/task-T9 泄漏]"）。
+#[test]
+fn parse_publish_step_protocol_stores_raw_template_values() {
+    let args: BTreeMap<String, String> = BTreeMap::from([
+        ("create_op".to_string(), "create_pull".to_string()),
+        (
+            "create_args".to_string(),
+            r#"{"title":"[NB-31] 修复 {{branch}} 泄漏","body":"commit {{commit}} base {{base_sha}}"}"#.to_string(),
+        ),
+        ("result_ref".to_string(), "$.number".to_string()),
+        ("reconcile_op".to_string(), "pr_list".to_string()),
+        (
+            "reconcile_args".to_string(),
+            r#"{"state":"{{title}}"}"#.to_string(),
+        ),
+        ("reconcile_match".to_string(), "$.head.ref == {{branch}}".to_string()),
+    ]);
+    let get = |key: &str| args.get(key).cloned();
+    let p = parse_publish_step_protocol(&get, BTreeMap::new()).unwrap();
+    assert_eq!(p.create_args["title"], "[NB-31] 修复 {{branch}} 泄漏");
+    assert_eq!(p.create_args["body"], "commit {{commit}} base {{base_sha}}");
+    assert_eq!(p.reconcile_args["state"], "{{title}}");
+    assert_eq!(p.reconcile_match, "$.head.ref == {{branch}}");
+    // 空表入参原样透传（parse 自身不产表——表由 publish_protocol 用实例
+    // 侧事实构建，本测试只钉值渲染缺席面）。
+    assert!(p.instance_tokens.is_empty());
+}
+
 #[test]
 fn substitute_tokens_value_tree() {
     let ws = temp_ws("tokens_tree");
@@ -1588,7 +1621,6 @@ fn build_writeback_table_v1_parse_fallback_skip_and_retry() {
 /// §六⑤：publish 声明缺失/畸形诚实报错（域知识只在模板，宿主不猜）。
 #[test]
 fn parse_publish_step_protocol_honest_errors() {
-    let noop_render = |tpl: &str| tpl.to_string();
     let base: BTreeMap<String, String> = BTreeMap::from([
         ("create_op".to_string(), "create_pull".to_string()),
         ("create_args".to_string(), r#"{"head":"h"}"#.to_string()),
@@ -1616,7 +1648,7 @@ fn parse_publish_step_protocol_honest_errors() {
                 base.get(key).cloned()
             }
         };
-        let err = parse_publish_step_protocol(&get, &noop_render).unwrap_err();
+        let err = parse_publish_step_protocol(&get, BTreeMap::new()).unwrap_err();
         assert!(
             err.contains(&format!("publish 步缺 {missing} 声明")),
             "missing={missing}, got: {err}"
@@ -1631,7 +1663,7 @@ fn parse_publish_step_protocol_honest_errors() {
             base.get(key).cloned().unwrap_or_default()
         })
     };
-    let err = parse_publish_step_protocol(&get, &noop_render).unwrap_err();
+    let err = parse_publish_step_protocol(&get, BTreeMap::new()).unwrap_err();
     assert!(err.contains("create_args 非法 JSON"), "got: {err}");
 
     // JSON 但非对象。
@@ -1642,7 +1674,7 @@ fn parse_publish_step_protocol_honest_errors() {
             base.get(key).cloned().unwrap_or_default()
         })
     };
-    let err = parse_publish_step_protocol(&get, &noop_render).unwrap_err();
+    let err = parse_publish_step_protocol(&get, BTreeMap::new()).unwrap_err();
     assert!(err.contains("create_args 必须是 JSON 对象"), "got: {err}");
 
     // 值非字符串（token 模板必须是串）。
@@ -1653,7 +1685,7 @@ fn parse_publish_step_protocol_honest_errors() {
             base.get(key).cloned().unwrap_or_default()
         })
     };
-    let err = parse_publish_step_protocol(&get, &noop_render).unwrap_err();
+    let err = parse_publish_step_protocol(&get, BTreeMap::new()).unwrap_err();
     assert!(
         err.contains("create_args.head 值必须是字符串"),
         "got: {err}"
@@ -1662,8 +1694,9 @@ fn parse_publish_step_protocol_honest_errors() {
 
 /// §六③：publish 声明契约——构造模板（外循环域剥离批 C 0.2.0 connector
 /// 原语声明形态的历史镜像——0.3.0 自持批起 bugfix-flow 本体已换 plugin 引用
-/// op；connector 原语臂的接受度由本测试继续钉住。字段名/取数期 token 渲染/
-/// 缺省值 limit·page·20·5）。
+/// op；connector 原语臂的接受度由本测试继续钉住。字段名/值原样透传
+/// （BUG-20261207-026：parse 期不做 token 渲染——渲染统一推迟到 publish
+/// 执行期单遍合并）/缺省值 limit·page·20·5）。
 #[test]
 fn parse_publish_step_protocol_gitea_declaration_contract() {
     let args: BTreeMap<String, String> = BTreeMap::from([
@@ -1685,23 +1718,17 @@ fn parse_publish_step_protocol_gitea_declaration_contract() {
         ("reconcile_match".to_string(), "$.head.ref == {{branch}}".to_string()),
     ]);
     let get = |key: &str| args.get(key).cloned();
-    // 取数期渲染上下文（publish_protocol 的 parse-time token 侧）。
-    let render = |tpl: &str| {
-        tpl.replace("{{branch}}", "nemesis/task-T9")
-            .replace("{{board_issue}}", "NB-31")
-            .replace("{{title}}", "修复持续率")
-    };
-    let p = parse_publish_step_protocol(&get, &render).unwrap();
+    let p = parse_publish_step_protocol(&get, BTreeMap::new()).unwrap();
     assert_eq!(p.create_op, "create_pull");
-    assert_eq!(p.create_args["head"], "nemesis/task-T9");
-    assert_eq!(p.create_args["title"], "[NB-31] 修复持续率");
+    // 值原样透传（模板字面量）——token 渲染在 publish 执行期单遍合并
+    //（publish_token_lookup + render_tokens），parse 期零渲染。
+    assert_eq!(p.create_args["head"], "{{branch}}");
+    assert_eq!(p.create_args["title"], "[{{board_issue}}] {{title}}");
     assert_eq!(p.create_args["base"], "main");
     assert_eq!(p.result_ref, "$.number");
     assert_eq!(p.result_url.as_deref(), Some("$.html_url"));
     assert_eq!(p.reconcile_op, "pr_list");
     assert_eq!(p.reconcile_args["state"], "all");
-    // match 比较式是运行期渲染（publish.rs rt() 补 branch 等运行时 token），
-    // parse 期保留原始模板——这是契约不是遗漏。
     assert_eq!(p.reconcile_match, "$.head.ref == {{branch}}");
     // 缺省值契约。
     assert_eq!(p.reconcile_limit_key, "limit");
@@ -1710,10 +1737,9 @@ fn parse_publish_step_protocol_gitea_declaration_contract() {
     assert_eq!(p.reconcile_max_pages, 5);
 }
 
-/// publish 声明可选键覆盖 + 非法值回落缺省（max_pages ≤0 视作未声明）。
+/// publish 声明可选键覆盖 + 非法值回落缺省（limit/max_pages ≤0 视作未声明）。
 #[test]
 fn parse_publish_step_protocol_optional_overrides() {
-    let noop = |tpl: &str| tpl.to_string();
     let args: BTreeMap<String, String> = BTreeMap::from([
         ("create_op".to_string(), "create_pull".to_string()),
         ("create_args".to_string(), r#"{"head":"h"}"#.to_string()),
@@ -1730,7 +1756,7 @@ fn parse_publish_step_protocol_optional_overrides() {
         ("reconcile_max_pages".to_string(), "3".to_string()),
     ]);
     let get = |key: &str| args.get(key).cloned();
-    let p = parse_publish_step_protocol(&get, &noop).unwrap();
+    let p = parse_publish_step_protocol(&get, BTreeMap::new()).unwrap();
     assert_eq!(p.reconcile_limit_key, "per_page");
     assert_eq!(p.reconcile_page_key, "p");
     assert_eq!(p.reconcile_limit, 50);
@@ -1741,9 +1767,20 @@ fn parse_publish_step_protocol_optional_overrides() {
     bad.insert("reconcile_limit".to_string(), "abc".to_string());
     bad.insert("reconcile_max_pages".to_string(), "0".to_string());
     let get_bad = |key: &str| bad.get(key).cloned();
-    let p_bad = parse_publish_step_protocol(&get_bad, &noop).unwrap();
+    let p_bad = parse_publish_step_protocol(&get_bad, BTreeMap::new()).unwrap();
     assert_eq!(p_bad.reconcile_limit, 20);
     assert_eq!(p_bad.reconcile_max_pages, 5);
+
+    // 可解析但 ≤0（语义非法）同样回落缺省——doc 合同「声明 ≤0 视作缺省」
+    // 对 limit/max_pages 两键同时成立（limit=0 会翻转对账页判定：0<0 恒
+    // 假 → 每页按满页推进到硬顶 → Inconclusive 保守重试）。
+    let mut bad2 = args.clone();
+    bad2.insert("reconcile_limit".to_string(), "0".to_string());
+    bad2.insert("reconcile_max_pages".to_string(), "abc".to_string());
+    let get_bad2 = |key: &str| bad2.get(key).cloned();
+    let p_bad2 = parse_publish_step_protocol(&get_bad2, BTreeMap::new()).unwrap();
+    assert_eq!(p_bad2.reconcile_limit, 20, "limit=0（≤0）须回落缺省");
+    assert_eq!(p_bad2.reconcile_max_pages, 5);
 }
 
 // ---------------------------------------------------------------------------
@@ -4593,7 +4630,6 @@ fn resolve_instance_origin_arg_table_forms() {
 
 #[test]
 fn parse_publish_step_protocol_plugin_ref_shapes() {
-    let noop = |tpl: &str| tpl.to_string();
     let mut base: BTreeMap<String, String> = BTreeMap::from([
         ("create_op".to_string(), "plugin:Bad_Slug:op".to_string()),
         ("create_args".to_string(), r#"{"head":"h"}"#.to_string()),
@@ -4608,7 +4644,7 @@ fn parse_publish_step_protocol_plugin_ref_shapes() {
     // plugin 引用形态坏 slug = 声明错误诚实报错。
     let err = {
         let get = |key: &str| base.get(key).cloned();
-        parse_publish_step_protocol(&get, &noop).unwrap_err()
+        parse_publish_step_protocol(&get, BTreeMap::new()).unwrap_err()
     };
     assert!(err.contains("plugin 引用形态但解析失败"), "{err}");
     // 合法引用过闸。
@@ -4617,7 +4653,7 @@ fn parse_publish_step_protocol_plugin_ref_shapes() {
         "plugin:bugfix-flow:create_pull".to_string(),
     );
     let get = |key: &str| base.get(key).cloned();
-    let p = parse_publish_step_protocol(&get, &noop).unwrap();
+    let p = parse_publish_step_protocol(&get, BTreeMap::new()).unwrap();
     assert_eq!(p.create_op, "plugin:bugfix-flow:create_pull");
 }
 
