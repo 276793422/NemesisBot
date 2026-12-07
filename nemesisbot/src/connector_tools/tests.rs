@@ -2804,6 +2804,63 @@ http = { method = "GET", path = "/repos/{owner}/issues/{index}" }
     );
 }
 
+/// BUG-20261207-020：http 占位符缺实参错误只引占位符名——全量 args 原文
+/// 不得进错误消息（该 Err 经决策表 Err 臂落回执 summary 并可能推 IM 卡）。
+/// 占位符在 properties 声明但不进 required——预检 required 闸放行，错误由
+/// run_http 展开臂产生。
+#[tokio::test]
+async fn test_http_missing_placeholder_error_does_not_dump_args() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path();
+    write_connector(
+        ws,
+        "ph-api",
+        r#"
+[connector]
+id = "ph-api"
+name = "Placeholder"
+version = "0.1.0"
+kind = "rest"
+
+[connector.http]
+base = "http://127.0.0.1:1"
+
+[[op]]
+id = "get_item"
+intent = ["查询"]
+risk = "low"
+class = "read"
+args_schema = { type = "object", properties = { owner = { type = "string" }, note = { type = "string" } } }
+http = { method = "GET", path = "/repos/{owner}" }
+"#,
+    );
+    let tool = invoke_tool(ws, &ws.join("config.json"));
+    let err = tool
+        .execute(
+            r#"{"connector":"ph-api","op":"get_item","args":{"note":"SECRET-ARGS-020-SENTINEL"}}"#,
+            &ctx(),
+        )
+        .await
+        .expect_err("缺占位符实参必须拒");
+    assert!(
+        err.contains("缺少路径占位符参数 `owner`"),
+        "错误指名占位符: {err}"
+    );
+    assert!(
+        !err.contains("SECRET-ARGS-020-SENTINEL"),
+        "错误消息不得 dump args 原文: {err}"
+    );
+    // 回执面同纪律（决策表 Err 臂：错误也是账）：summary 不得含 args 原文。
+    let receipts = list_receipts(ws, 50, Some("ph-api")).expect("receipts");
+    assert_eq!(receipts.len(), 1, "error 回执在场");
+    assert_eq!(receipts[0].outcome, "error");
+    assert!(
+        !receipts[0].summary.contains("SECRET-ARGS-020-SENTINEL"),
+        "回执 summary 不得含 args 原文: {}",
+        receipts[0].summary
+    );
+}
+
 /// encode_path_segment 单测：unreserved 直通、危险字符逐字节编码、
 /// `.` 也编码（防 `..` 段被规范化成层级上升）、非 ASCII 按 UTF-8。
 #[test]
