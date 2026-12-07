@@ -164,6 +164,33 @@ fn path_snippet_append_is_idempotent() -> Result<()> {
     Ok(())
 }
 
+/// BUG-20261207-015 回归锁：末行无换行的 profile 追加哨兵块必须先补分隔
+/// 换行——旧形态 `writeln!` 直拼，哨兵行合并进用户末行（`fi# >>> ...`，
+/// 词中 # 非注释，fi/done 结尾的 profile 整份语法崩，bash -n exit 2 实证）。
+#[test]
+fn path_snippet_appends_separator_when_no_trailing_newline() -> Result<()> {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir()?;
+    let profile = tmp.path().join(".profile");
+    std::fs::write(&profile, "if true; then\n  echo hi\nfi")?; // 末行 `fi` 无换行
+
+    let _path = PathGuard::set_to("/usr/bin:/bin");
+
+    assert!(append_path_snippet_at(&profile)?, "首次应追加");
+    let body = std::fs::read_to_string(&profile)?;
+    assert!(
+        body.contains("fi\n# >>> NemesisBot integration PATH >>>"),
+        "哨兵块须另起一行，不得拼进用户末行: {body:?}"
+    );
+    assert!(
+        body.starts_with("if true; then\n  echo hi\nfi\n"),
+        "用户原内容原样保留（分隔换行补在末行之后）: {body:?}"
+    );
+    // 幂等不受影响：哨兵在册二次不追加。
+    assert!(!append_path_snippet_at(&profile)?, "哨兵在册应跳过");
+    Ok(())
+}
+
 /// 019 运行时契约钉（BUG-20261129-027 红现场固化）：profile 无哨兵、
 /// 进程 PATH 已精确含 ~/.local/bin 目录 → 跳过追加（Ok(false)）且不落
 /// 哨兵块。GitHub 托管 runner 镜像即此环境——把「意外假红」转正为
