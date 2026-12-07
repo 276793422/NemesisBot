@@ -328,10 +328,10 @@ impl QQChannel {
         // 吞成 Ok(空串)——HTTP 真因（401/403）消失，下游只剩误导性的
         // "QQ access token not available"。显式回报 HTTP 状态。
         let status = resp.status();
-        let body: AccessTokenResponse = resp
-            .json()
-            .await
-            .map_err(|e| NemesisError::Channel(format!("QQ auth parse failed: {e}")))?;
+        let body: AccessTokenResponse =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| NemesisError::Channel(format!("QQ auth parse failed: {e}")))?;
         if !status.is_success() {
             return Err(NemesisError::Channel(format!(
                 "QQ auth failed: HTTP {status}"
@@ -522,7 +522,12 @@ impl QQChannel {
                         }
                     };
 
-                    let body: AccessTokenResponse = match resp.json().await {
+                    let body: AccessTokenResponse = match nemesis_utils::http_cap::read_json_capped(
+                        resp,
+                        crate::base::API_JSON_BODY_CAP,
+                    )
+                    .await
+                    {
                         Ok(b) => b,
                         Err(e) => {
                             warn!(error = %e, "[QQChannel] auth parse failed, backing off");
@@ -580,7 +585,12 @@ impl QQChannel {
                         continue;
                     }
 
-                    let body: WsGatewayResponse = match resp.json().await {
+                    let body: WsGatewayResponse = match nemesis_utils::http_cap::read_json_capped(
+                        resp,
+                        crate::base::API_JSON_BODY_CAP,
+                    )
+                    .await
+                    {
                         Ok(b) => b,
                         Err(e) => {
                             warn!(error = %e, "[QQChannel] gateway parse failed, backing off");

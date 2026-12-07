@@ -559,12 +559,15 @@ impl TelegramChannel {
                 ))
             })?;
 
-        let body: GetUpdatesResponse = resp.json().await.map_err(|e| {
-            NemesisError::Channel(redact_token(
-                format!("getUpdates parse failed: {e}"),
-                &self.config.token,
-            ))
-        })?;
+        let body: GetUpdatesResponse =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| {
+                    NemesisError::Channel(redact_token(
+                        format!("getUpdates parse failed: {e}"),
+                        &self.config.token,
+                    ))
+                })?;
 
         if !body.ok {
             return Err(NemesisError::Channel(
@@ -610,7 +613,11 @@ impl TelegramChannel {
 
                 match resp {
                     Ok(resp) => {
-                        let body: std::result::Result<GetUpdatesResponse, _> = resp.json().await;
+                        let body = nemesis_utils::http_cap::read_json_capped::<GetUpdatesResponse>(
+                            resp,
+                            crate::base::API_JSON_BODY_CAP,
+                        )
+                        .await;
                         match body {
                             Ok(body) => {
                                 if !body.ok {
@@ -923,7 +930,12 @@ impl TelegramChannel {
             .send()
             .await
             .ok()?;
-        let body: serde_json::Value = resp.json().await.ok()?;
+        // BUG-20261207-040：成功体帽化（同 Step 2 的 037 家族，json 语法糖
+        // 形态此前躲过横扫词表）。
+        let body: serde_json::Value =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .ok()?;
         if body["ok"].as_bool() != Some(true) {
             return None;
         }
@@ -1047,10 +1059,16 @@ impl TelegramChannel {
 
         let file_path = match file_resp {
             Ok(resp) => {
-                let body: serde_json::Value = match resp.json().await {
+                let body: serde_json::Value = match nemesis_utils::http_cap::read_json_capped(
+                    resp,
+                    crate::base::API_JSON_BODY_CAP,
+                )
+                .await
+                {
                     Ok(v) => v,
                     Err(e) => {
-                        // reqwest decode 错误 Display 带 URL（token 在路径里）——脱敏（BUG-20261109-006）
+                        // JsonBodyError Display 传输臂已走 URL query 脱敏；
+                        // api.redact 再剥 path 里的 bot token（20261109-006）
                         warn!(
                             "[TelegramChannel] voice: getFile parse error: {}",
                             api.redact(e)
@@ -1141,12 +1159,15 @@ impl TelegramChannel {
                 ))
             })?;
 
-        let body: GetMeResponse = resp.json().await.map_err(|e| {
-            NemesisError::Channel(redact_token(
-                format!("getMe parse failed: {e}"),
-                &self.config.token,
-            ))
-        })?;
+        let body: GetMeResponse =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| {
+                    NemesisError::Channel(redact_token(
+                        format!("getMe parse failed: {e}"),
+                        &self.config.token,
+                    ))
+                })?;
 
         if !body.ok {
             return Err(NemesisError::Channel("getMe returned not ok".to_string()));
@@ -1170,12 +1191,15 @@ impl TelegramChannel {
                 ))
             })?;
 
-        let body: SendMessageResponse = resp.json().await.map_err(|e| {
-            NemesisError::Channel(redact_token(
-                format!("sendMessage parse failed: {e}"),
-                &self.config.token,
-            ))
-        })?;
+        let body: SendMessageResponse =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| {
+                    NemesisError::Channel(redact_token(
+                        format!("sendMessage parse failed: {e}"),
+                        &self.config.token,
+                    ))
+                })?;
 
         if !body.ok {
             return Err(NemesisError::Channel(
@@ -1201,12 +1225,15 @@ impl TelegramChannel {
                 ))
             })?;
 
-        let body: EditMessageResponse = resp.json().await.map_err(|e| {
-            NemesisError::Channel(redact_token(
-                format!("editMessageText parse failed: {e}"),
-                &self.config.token,
-            ))
-        })?;
+        let body: EditMessageResponse =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| {
+                    NemesisError::Channel(redact_token(
+                        format!("editMessageText parse failed: {e}"),
+                        &self.config.token,
+                    ))
+                })?;
 
         if !body.ok {
             // BUG-20261125-001：API 拒收必须上抛 Err。send() 的 placeholder

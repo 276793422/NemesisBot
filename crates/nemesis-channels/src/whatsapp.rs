@@ -266,7 +266,12 @@ impl WhatsAppChannel {
                                     degraded = false;
                                 }
 
-                                match resp.json::<Vec<WhatsAppInboundMessage>>().await {
+                                match nemesis_utils::http_cap::read_json_capped(
+                                    resp,
+                                    crate::base::API_JSON_BODY_CAP,
+                                )
+                                .await
+                                {
                                     Ok(messages) => {
                                         for msg in &messages {
                                         // Only process message type

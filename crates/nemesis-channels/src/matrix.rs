@@ -169,10 +169,10 @@ impl MatrixChannel {
             )));
         }
 
-        let result: MatrixWhoamiResponse = resp
-            .json()
-            .await
-            .map_err(|e| NemesisError::Channel(format!("matrix whoami parse failed: {e}")))?;
+        let result: MatrixWhoamiResponse =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| NemesisError::Channel(format!("matrix whoami parse failed: {e}")))?;
 
         Ok(result.user_id)
     }
@@ -202,10 +202,10 @@ impl MatrixChannel {
             )));
         }
 
-        let sync_resp: MatrixSyncResponse = resp
-            .json()
-            .await
-            .map_err(|e| NemesisError::Channel(format!("matrix sync parse failed: {e}")))?;
+        let sync_resp: MatrixSyncResponse =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| NemesisError::Channel(format!("matrix sync parse failed: {e}")))?;
 
         *self.since_token.write() = Some(sync_resp.next_batch.clone());
         Ok(sync_resp.next_batch)
@@ -239,10 +239,10 @@ impl MatrixChannel {
             return Err(NemesisError::Channel(format!("matrix sync error: {body}")));
         }
 
-        let sync_resp: MatrixSyncResponse = resp
-            .json()
-            .await
-            .map_err(|e| NemesisError::Channel(format!("matrix sync parse failed: {e}")))?;
+        let sync_resp: MatrixSyncResponse =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| NemesisError::Channel(format!("matrix sync parse failed: {e}")))?;
 
         *self.since_token.write() = Some(sync_resp.next_batch.clone());
         Ok(sync_resp)
@@ -282,10 +282,10 @@ impl MatrixChannel {
             return Err(NemesisError::Channel(format!("matrix send error: {body}")));
         }
 
-        let result: MatrixSendResponse = resp
-            .json()
-            .await
-            .map_err(|e| NemesisError::Channel(format!("matrix send parse failed: {e}")))?;
+        let result: MatrixSendResponse =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| NemesisError::Channel(format!("matrix send parse failed: {e}")))?;
 
         Ok(result.event_id)
     }
@@ -513,7 +513,12 @@ impl Channel for MatrixChannel {
                             .await
                         {
                             Ok(r) if r.status().is_success() => {
-                                match r.json::<serde_json::Value>().await {
+                                match nemesis_utils::http_cap::read_json_capped(
+                                    r,
+                                    crate::base::API_JSON_BODY_CAP,
+                                )
+                                .await
+                                {
                                     Ok(body) => match body["next_batch"].as_str() {
                                         Some(next) => {
                                             *since_token.write() = Some(next.to_string());
@@ -591,7 +596,12 @@ impl Channel for MatrixChannel {
 
                 backoff = std::time::Duration::from_secs(1);
 
-                let body: serde_json::Value = match resp.json().await {
+                let body: serde_json::Value = match nemesis_utils::http_cap::read_json_capped(
+                    resp,
+                    crate::base::API_JSON_BODY_CAP,
+                )
+                .await
+                {
                     Ok(b) => b,
                     Err(e) => {
                         // BUG-20261125-020：parse 失败路径对称退避——请求错误

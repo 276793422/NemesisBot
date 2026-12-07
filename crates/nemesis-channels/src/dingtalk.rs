@@ -234,10 +234,10 @@ impl DingTalkChannel {
         // 吞成 Ok(空串)——HTTP 真因（401/403）消失，下游只剩误导性的
         // "token 不可用"。显式回报 HTTP 状态。
         let status = resp.status();
-        let body: AccessTokenResponse = resp
-            .json()
-            .await
-            .map_err(|e| NemesisError::Channel(format!("dingtalk auth parse failed: {e}")))?;
+        let body: AccessTokenResponse =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| NemesisError::Channel(format!("dingtalk auth parse failed: {e}")))?;
         if !status.is_success() {
             return Err(NemesisError::Channel(format!(
                 "dingtalk auth failed: HTTP {status}"
@@ -290,11 +290,14 @@ impl DingTalkChannel {
         // 200+errcode!=0 信封（关键词过滤/过期 sessionWebhook 均回 HTTP 200）
         // ——wecom 同族协议（其头注释钦定同族并实现同款检查）。仅查 HTTP
         // status 会把业务失败静默吞成成功：消息丢失而 bot 自认已送达。
-        let payload: serde_json::Value = resp.json().await.map_err(|e| {
-            NemesisError::Channel(crate::base::redact_url_secrets(format!(
-                "dingtalk reply 响应解析失败: {e}"
-            )))
-        })?;
+        let payload: serde_json::Value =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| {
+                    NemesisError::Channel(crate::base::redact_url_secrets(format!(
+                        "dingtalk reply 响应解析失败: {e}"
+                    )))
+                })?;
         let errcode = payload.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
         if errcode != 0 {
             let errmsg = payload.get("errmsg").and_then(|v| v.as_str()).unwrap_or("");
@@ -336,11 +339,14 @@ impl DingTalkChannel {
         }
 
         // errcode 闸（BUG-20261119-181）：与 send_direct_reply 同面同口径。
-        let payload: serde_json::Value = resp.json().await.map_err(|e| {
-            NemesisError::Channel(crate::base::redact_url_secrets(format!(
-                "dingtalk text reply 响应解析失败: {e}"
-            )))
-        })?;
+        let payload: serde_json::Value =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| {
+                    NemesisError::Channel(crate::base::redact_url_secrets(format!(
+                        "dingtalk text reply 响应解析失败: {e}"
+                    )))
+                })?;
         let errcode = payload.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
         if errcode != 0 {
             let errmsg = payload.get("errmsg").and_then(|v| v.as_str()).unwrap_or("");
@@ -538,7 +544,13 @@ impl DingTalkChannel {
                     .await
                 {
                     Ok(resp) => {
-                        if let Ok(body) = resp.json::<AccessTokenResponse>().await {
+                        if let Ok(body) = nemesis_utils::http_cap::read_json_capped::<
+                            AccessTokenResponse,
+                        >(
+                            resp, crate::base::API_JSON_BODY_CAP
+                        )
+                        .await
+                        {
                             body.access_token.unwrap_or_default()
                         } else {
                             String::new()
@@ -586,7 +598,12 @@ impl DingTalkChannel {
                 {
                     Ok(resp) => {
                         if resp.status().is_success() {
-                            if let Ok(body) = resp.json::<serde_json::Value>().await {
+                            if let Ok(body) = nemesis_utils::http_cap::read_json_capped(
+                                resp,
+                                crate::base::API_JSON_BODY_CAP,
+                            )
+                            .await
+                            {
                                 // Parse the stream connection response
                                 // The response contains an endpoint for the event stream
                                 if let Some(endpoint) = body

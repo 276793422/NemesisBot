@@ -172,10 +172,10 @@ impl SlackChannel {
             .await
             .map_err(|e| NemesisError::Channel(format!("slack post failed: {e}")))?;
 
-        let body: PostMessageResponse = resp
-            .json()
-            .await
-            .map_err(|e| NemesisError::Channel(format!("slack response parse failed: {e}")))?;
+        let body: PostMessageResponse =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| NemesisError::Channel(format!("slack response parse failed: {e}")))?;
 
         if !body.ok {
             return Err(NemesisError::Channel(format!(
@@ -208,16 +208,17 @@ impl SlackChannel {
 
     /// Validates the bot token by calling auth.test.
     async fn validate_bot_token(&self) -> Result<String> {
-        let resp: serde_json::Value = self
-            .http
-            .post(format!("{SLACK_API_BASE}/auth.test"))
-            .header("Authorization", format!("Bearer {}", self.config.bot_token))
-            .send()
-            .await
-            .map_err(|e| NemesisError::Channel(format!("slack auth.test failed: {e}")))?
-            .json()
-            .await
-            .map_err(|e| NemesisError::Channel(format!("slack auth.test parse failed: {e}")))?;
+        let resp: serde_json::Value = nemesis_utils::http_cap::read_json_capped(
+            self.http
+                .post(format!("{SLACK_API_BASE}/auth.test"))
+                .header("Authorization", format!("Bearer {}", self.config.bot_token))
+                .send()
+                .await
+                .map_err(|e| NemesisError::Channel(format!("slack auth.test failed: {e}")))?,
+            crate::base::API_JSON_BODY_CAP,
+        )
+        .await
+        .map_err(|e| NemesisError::Channel(format!("slack auth.test parse failed: {e}")))?;
 
         if resp["ok"].as_bool() != Some(true) {
             let err = resp["error"].as_str().unwrap_or("unknown error");
@@ -232,19 +233,22 @@ impl SlackChannel {
 
     /// Gets a Socket Mode WebSocket URL from Slack.
     async fn get_socket_mode_url(&self) -> Result<String> {
-        let resp: serde_json::Value = self
-            .http
-            .post(format!("{SLACK_API_BASE}/apps.connections.open"))
-            .header("Authorization", format!("Bearer {}", self.config.app_token))
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .send()
-            .await
-            .map_err(|e| NemesisError::Channel(format!("slack apps.connections.open failed: {e}")))?
-            .json()
-            .await
-            .map_err(|e| {
-                NemesisError::Channel(format!("slack apps.connections.open parse failed: {e}"))
-            })?;
+        let resp: serde_json::Value = nemesis_utils::http_cap::read_json_capped(
+            self.http
+                .post(format!("{SLACK_API_BASE}/apps.connections.open"))
+                .header("Authorization", format!("Bearer {}", self.config.app_token))
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .send()
+                .await
+                .map_err(|e| {
+                    NemesisError::Channel(format!("slack apps.connections.open failed: {e}"))
+                })?,
+            crate::base::API_JSON_BODY_CAP,
+        )
+        .await
+        .map_err(|e| {
+            NemesisError::Channel(format!("slack apps.connections.open parse failed: {e}"))
+        })?;
 
         if resp["ok"].as_bool() != Some(true) {
             let err = resp["error"].as_str().unwrap_or("unknown error");
@@ -285,7 +289,12 @@ impl SlackChannel {
                         .send()
                         .await
                     {
-                        Ok(resp) => match resp.json().await {
+                        Ok(resp) => match nemesis_utils::http_cap::read_json_capped(
+                            resp,
+                            crate::base::API_JSON_BODY_CAP,
+                        )
+                        .await
+                        {
                             Ok(v) => v,
                             Err(e) => {
                                 warn!(

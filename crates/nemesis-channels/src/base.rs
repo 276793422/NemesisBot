@@ -15,6 +15,13 @@ use tracing::{debug, warn};
 use nemesis_types::channel::OutboundMessage;
 use nemesis_types::error::{NemesisError, Result};
 
+/// 通道 API JSON 成功响应体的统一读入帽（BUG-20261207-040）。机制在
+/// `nemesis_utils::http_cap::read_json_capped`（单一真相源），帽值按
+/// 子系统拍板惯例定义在本子系统：IM API 响应/token 回执合法载荷均为
+/// KB~百 KB 级，4MB = 两个数量级余量（与 056 通道 text 帽同值域），
+/// 超帽即端点失控/恶意。
+pub const API_JSON_BODY_CAP: u64 = 4 * 1024 * 1024;
+
 /// Channel adapter trait for sending outbound messages.
 ///
 /// Each channel implementation must provide a name, lifecycle hooks (start/stop),

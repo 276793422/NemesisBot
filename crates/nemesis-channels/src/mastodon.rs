@@ -139,7 +139,7 @@ impl MastodonChannel {
             )));
         }
 
-        resp.json()
+        nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
             .await
             .map_err(|e| NemesisError::Channel(format!("mastodon verify parse failed: {e}")))
     }
@@ -192,10 +192,10 @@ impl MastodonChannel {
             )));
         }
 
-        let result: PostStatusResponse = resp
-            .json()
-            .await
-            .map_err(|e| NemesisError::Channel(format!("mastodon post parse failed: {e}")))?;
+        let result: PostStatusResponse =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| NemesisError::Channel(format!("mastodon post parse failed: {e}")))?;
 
         Ok(result.id)
     }
@@ -418,15 +418,21 @@ impl Channel for MastodonChannel {
 
                 backoff = std::time::Duration::from_secs(1);
 
-                let notifications: Vec<serde_json::Value> = match resp.json().await {
-                    Ok(n) => n,
-                    // BUG-20261129-046（BUG-20261125-031 同族）：解析失败诚实告警
-                    // 而非静默 continue；poll_interval 在 loop 头节流，无洪水风险。
-                    Err(e) => {
-                        warn!("[MastodonChannel] notification poll parse failed: {e}");
-                        continue;
-                    }
-                };
+                let notifications: Vec<serde_json::Value> =
+                    match nemesis_utils::http_cap::read_json_capped(
+                        resp,
+                        crate::base::API_JSON_BODY_CAP,
+                    )
+                    .await
+                    {
+                        Ok(n) => n,
+                        // BUG-20261129-046（BUG-20261125-031 同族）：解析失败诚实告警
+                        // 而非静默 continue；poll_interval 在 loop 头节流，无洪水风险。
+                        Err(e) => {
+                            warn!("[MastodonChannel] notification poll parse failed: {e}");
+                            continue;
+                        }
+                    };
 
                 // Update last_notification_id from newest first
                 if let Some(newest) = notifications.first()

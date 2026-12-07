@@ -312,16 +312,22 @@ impl Channel for SignalChannel {
 
                 backoff = std::time::Duration::from_secs(1);
 
-                let envelopes: Vec<SignalEnvelope> = match resp.json().await {
-                    Ok(e) => e,
-                    // BUG-20261129-046（BUG-20261125-031 同族）：解析失败静默
-                    // continue 让畸形响应不可观测——诚实告警；固定 poll_interval
-                    // 在 loop 头节流，无洪水风险，不加重试。
-                    Err(e) => {
-                        warn!("[SignalChannel] notification poll parse failed: {e}");
-                        continue;
-                    }
-                };
+                let envelopes: Vec<SignalEnvelope> =
+                    match nemesis_utils::http_cap::read_json_capped(
+                        resp,
+                        crate::base::API_JSON_BODY_CAP,
+                    )
+                    .await
+                    {
+                        Ok(e) => e,
+                        // BUG-20261129-046（BUG-20261125-031 同族）：解析失败静默
+                        // continue 让畸形响应不可观测——诚实告警；固定 poll_interval
+                        // 在 loop 头节流，无洪水风险，不加重试。
+                        Err(e) => {
+                            warn!("[SignalChannel] notification poll parse failed: {e}");
+                            continue;
+                        }
+                    };
 
                 for envelope in envelopes {
                     let inner = match envelope.envelope {

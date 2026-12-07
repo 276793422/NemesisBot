@@ -279,10 +279,12 @@ impl MattermostChannel {
             .map_err(|e| NemesisError::Channel(format!("mattermost users/me failed: {e}")))?;
 
         let status = resp.status();
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| NemesisError::Channel(format!("mattermost users/me parse failed: {e}")))?;
+        let body: serde_json::Value =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| {
+                    NemesisError::Channel(format!("mattermost users/me parse failed: {e}"))
+                })?;
 
         if !status.is_success() {
             let msg = body["message"].as_str().unwrap_or("unknown error");

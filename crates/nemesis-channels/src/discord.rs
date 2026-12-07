@@ -82,10 +82,10 @@ async fn fetch_gateway_bot_url(
         .await
         .map_err(|e| NemesisError::Channel(format!("discord gateway request failed: {e}")))?;
     let status = resp.status();
-    let resp: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| NemesisError::Channel(format!("discord gateway parse failed: {e}")))?;
+    let resp: serde_json::Value =
+        nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+            .await
+            .map_err(|e| NemesisError::Channel(format!("discord gateway parse failed: {e}")))?;
     if !status.is_success() {
         let msg = resp["message"].as_str().unwrap_or("unknown error");
         return Err(NemesisError::Channel(format!(
