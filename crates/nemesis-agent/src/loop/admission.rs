@@ -285,6 +285,9 @@ impl AgentLoop {
                 &[],
             )
             .await;
+        // BUG-20261207-031 work 桶收口：本函数直调 run_with_trace（不经
+        // finalize_turn_shared 的 finish 收口点），不取走桶会残留到进程结束。
+        let _ = self.work_recorder.finish(session_key);
 
         // Extract final response for the conversation end event.
         let final_response = events
@@ -395,6 +398,9 @@ impl AgentLoop {
                 &[],
             )
             .await;
+        // BUG-20261207-031 work 桶收口：同 process_direct——直调
+        // run_with_trace 的路径各自按会话键收口，不取走桶残留到进程结束。
+        let _ = self.work_recorder.finish(&context.session_key);
 
         // Extract final response for the conversation end event.
         let final_response = events

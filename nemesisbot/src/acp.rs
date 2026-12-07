@@ -1330,8 +1330,11 @@ impl PromptDriver for LoopDriver {
             let loop_ = Arc::clone(&self.agent_loop);
             let inst = Arc::clone(&self.instance);
             let cancel_for_run = cancel.clone();
+            // run 用的克隆进 spawn（loop_ 本体留给收尾的 work 桶收口，
+            // BUG-20261207-031）。
+            let loop_for_run = Arc::clone(&loop_);
             let mut handle = tokio::spawn(async move {
-                loop_
+                loop_for_run
                     .run_with_trace(
                         &inst,
                         &text,
@@ -1375,6 +1378,10 @@ impl PromptDriver for LoopDriver {
                     },
                 }
             };
+            // BUG-20261207-031 work 桶收口：prompt 直调 run_with_trace（不经
+            // finalize_turn_shared 的 finish 收口点），turn 结束取走桶防残留
+            // 到进程结束（编辑器长会话同键多轮，begin 逐轮重置不兜底）。
+            let _ = loop_.work_recorder().finish(&self.session_key);
             // 收尾排干残余工具事件（完成先行发生于 try_recv——最后的
             // tool_end 不丢，编辑器侧不留悬空 in_progress 工具卡；排干后
             // future 结束、sink drop、泵排尽退出，顺序即「update 先于响应」）。

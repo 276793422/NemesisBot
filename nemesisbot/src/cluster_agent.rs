@@ -37,6 +37,11 @@ use crate::delivery_gate::{capture_task_delivery, delivery_base_tree};
 const DEGENERATE_GIVEUP_NOTICE: &str =
     "（模型多次未给出有效答复，已停止重试。请重试或换一种问法。）";
 
+/// 六词失败纪律自报前缀（worker 契约 `cluster_worker.md` 失败纪律：失败上报
+/// 首行 `失败类别：<六选一>`）。状态改判臂与 [`classify_terminal_failure`]
+/// 的词→类桥共用（BUG-20261207-030：桥的可达前提）。
+const FAILURE_REPORT_PREFIX: &str = "失败类别：";
+
 // ---------------------------------------------------------------------------
 // DiscussionInbox — 讨论事件入站箱（worker 生产者 → cluster agent loop）
 // ---------------------------------------------------------------------------
@@ -503,6 +508,12 @@ async fn execute_new_task(
             &[],
         )
         .await;
+    // BUG-20261207-031 work 桶收口：新任务腿与 resume 腿（BUG-20261106-039）
+    // 同理——run_llm_loop 只 begin 不 finish，此处不取走桶会残留到进程结束；
+    // cluster_rpc:* 会话经 persist_session_history 进 dashboard，任务完结后
+    // 恒显幽灵「进行中」时间线。收口点先于 cancel/async/error/success 各臂
+    // ——begin 只在 run_llm_loop 内，run 返回后全臂共用这一个收口。
+    let _ = agent_loop.work_recorder().finish(&context.session_key);
     // typed checks：窗口关闭必摘槽（cancel/async/error/success 各臂共用
     // 这一份记录；只有 success 臂的交付捕获真正消费，其余臂诚实丢弃）。
     let checks = agent_loop.take_checks_capture(&task.source.session_key);
@@ -616,8 +627,18 @@ async fn execute_new_task(
     // 交付评审后盲重派（同节点重放同一任务大概率复现同一循环）。
     let error_text = terminal_error(&events);
     let escalation_stop = error_text.is_none() && result.contains(ESCALATION_MARKER);
+    // 六词失败纪律桥（BUG-20261207-030）：worker 按契约自报失败（最终回复
+    // 首行 `失败类别：`）= 失败上报不是工作交付——按 error 上报，让
+    // classify_terminal_failure 的词→类桥（解析优先级最高）真正可达。此前
+    // 桥只在 status=="error" 时执行，而契约自报恒以 Done 终结 → success
+    // 回调 → 桥死路径，A 端把失败上报当成功交付评审、重派策略拿不到类别
+    // 信号。trim_start 保证 classify 的 strip_prefix 命中。
+    let worker_failure_report =
+        error_text.is_none() && result.trim_start().starts_with(FAILURE_REPORT_PREFIX);
     let mut status = if escalation_stop {
         (result.clone(), "error")
+    } else if worker_failure_report {
+        (result.trim_start().to_string(), "error")
     } else {
         match (&error_text, result.trim().is_empty()) {
             (Some(err), _) => (err.clone(), "error"),
@@ -908,8 +929,14 @@ async fn resume_task(
     // 停止告知不是工作交付（详见 execute_new_task 同段注释）。
     let error_text = terminal_error(&events);
     let escalation_stop = error_text.is_none() && result.contains(ESCALATION_MARKER);
+    // 六词失败纪律桥（BUG-20261207-030）：同 execute_new_task——续行腿的
+    // 契约自报同样改判 error，词→类桥对多跳任务的最终腿同样可达。
+    let worker_failure_report =
+        error_text.is_none() && result.trim_start().starts_with(FAILURE_REPORT_PREFIX);
     let mut status = if escalation_stop {
         (result.clone(), "error")
+    } else if worker_failure_report {
+        (result.trim_start().to_string(), "error")
     } else {
         match (&error_text, result.trim().is_empty()) {
             (Some(err), _) => (err.clone(), "error"),
@@ -1767,7 +1794,7 @@ fn classify_terminal_failure(status: &str, response: &str, error: &str) -> Optio
     // 对齐（环境缺失/资源冲突→环境类换节点、参数问题→escalation 改写
     // 任务、超时→transient 加时长、权限不足→授权面）。类别词后可跟一句
     // 话事实，故用 starts_with。
-    if let Some(cat) = text.strip_prefix("失败类别：") {
+    if let Some(cat) = text.strip_prefix(FAILURE_REPORT_PREFIX) {
         return Some(if cat.starts_with("环境缺失") {
             "environmental"
         } else if cat.starts_with("资源冲突") {
@@ -1989,6 +2016,11 @@ async fn handle_discussion(
             &[],
         )
         .await;
+    // BUG-20261207-031 work 桶收口：讨论臂同新任务/resume 腿——单轮讨论的
+    // work 键（board:discussion:*）run_llm_loop 只 begin 不 finish，不取走
+    // 会残留到进程结束。cancelled/empty/[SILENT] 提前臂同样要收口，故紧贴
+    // run 返回放置。
+    let _ = agent_loop.work_recorder().finish(&session_key);
 
     // 先闭合观察者 trace（所有退出路径都要收尾，防 active 表泄漏），
     // 再走取消/沉默判定。
