@@ -936,7 +936,9 @@ impl Engine {
             "token": s.as_ref().map(|s| s.token.clone()).unwrap_or_default(),
             "sessions": sessions,
             "sessions_cap": CS_SESSIONS_CAP,
-            "handshakes": self.cs_handshakes.load(Ordering::SeqCst),
+            // 在途握手并发数（gauge，非累计——累计面是 accepted/rejected_total；
+            // 旧键名 handshakes 读作「累计握手数」的歧义已改名）。
+            "handshakes_inflight": self.cs_handshakes.load(Ordering::SeqCst),
             "accepted_total": self.cs_accepted.load(Ordering::SeqCst),
             "rejected_total": self.cs_rejected.load(Ordering::SeqCst),
             "reject_last": reject_last,
@@ -1002,6 +1004,22 @@ impl Engine {
             }
             if Instant::now() >= deadline {
                 let status = self.cs_status().unwrap_or(Value::Null);
+                // 超时面带在册快照——cs_wait 基线只认窗内新入册，回连先于等待
+                // 窗到达的会话不算「新」（真实环境实测的最常见超时歧义源：投
+                // 放→回连仅亚秒，操作员后布等必超时）。在册数 >0 时注记点名
+                // cs_list 核对，不让操作员对着「未触发/出口不通」白白排查。
+                let now = now_ms();
+                let snapshot: Vec<Value> = self
+                    .cs_sessions
+                    .lock()
+                    .iter()
+                    .map(|s| s.project(now))
+                    .collect();
+                let in_registry = snapshot.len();
+                let newest = snapshot
+                    .iter()
+                    .min_by_key(|s| s["age_secs"].as_u64().unwrap_or(u64::MAX))
+                    .cloned();
                 return Ok(json!({
                     "matched": false,
                     "waited_secs": secs,
@@ -1013,7 +1031,15 @@ impl Engine {
                         "reject_last": status["reject_last"],
                         "accepted_total": status["accepted_total"],
                     },
-                    "note": "窗内无新会话入册——执行件未触发/未落盘/出口不通/token 失配皆可能（reject_last 有值 = 到达了监听面但被拒）",
+                    "registry": {
+                        "count": in_registry,
+                        "newest": newest,
+                    },
+                    "note": if in_registry > 0 {
+                        "窗内无新会话入册——但在册会话已在场：回连可能先于等待窗到达（基线只认窗内新入册），cs_list 核对身份/对端（expect_host 在场时一并核对面过滤）"
+                    } else {
+                        "窗内无会话入册——执行件未触发/未落盘/出口不通/token 失配皆可能（reject_last 有值 = 到达了监听面但被拒）"
+                    },
                 }));
             }
             if self.estop.load(Ordering::SeqCst) {

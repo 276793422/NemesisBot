@@ -10317,3 +10317,84 @@ fn cs_state_read_error_keeps_listener() {
     assert_eq!(st["serving"], false, "缺席=欲态消失正常解绑: {st}");
     assert_eq!(st["state_err"], serde_json::Value::Null);
 }
+
+/// cs_wait 超时面双态注记 + 在册快照（真实环境实测回归：投放→回连亚秒级，
+/// 操作员后布等必超时——旧注记只列「未触发/出口不通/token 失配」，把最常见
+/// 的「回连先于等待窗到达」歧义藏进了失败叙事）。真握手入册一个会话后布等
+/// （expect_host 必不匹配）→ matched false + registry 快照点名 + 注记指向
+/// cs_list；空在册对照臂维持未触发叙事。顺带钉 cs_status 键名：在途握手数
+/// （gauge）= handshakes_inflight（旧键名 handshakes 读作累计握手数的歧义
+/// 改名回归锁）。
+#[test]
+fn cs_wait_timeout_snapshot_and_inflight_key() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, Arc::new(AtomicBool::new(false)));
+
+    // 抓临时口（回连口要写死）。
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    engine.cs_listen(true, Some(port)).unwrap();
+    engine.cs_server_tick();
+    let st = engine.cs_status().unwrap();
+    assert_eq!(st["serving"], true, "监听在位: {st}");
+    // 键名回归锁：在途握手 gauge = handshakes_inflight；旧键名不再在场。
+    assert_eq!(st["handshakes_inflight"], 0, "在途握手 gauge 键: {st}");
+    assert!(
+        st.get("handshakes").is_none(),
+        "旧键名 handshakes 已改名（累计/在途歧义）: {st}"
+    );
+
+    // 真握手入册一个会话（GC1 <token> <identity>），客户端流持出保活
+    // （对端断 = 清扫出册，测试结束自然收场）。
+    let token = st["token"].as_str().unwrap().to_string();
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    use std::io::Write as _;
+    client
+        .write_all(format!("GC1 {token} Linux test@www-data\n").as_bytes())
+        .unwrap();
+    let mut registered = false;
+    for _ in 0..100 {
+        // accept 泵在 tick 内（生产 = gouchen-cshell 线程周期驱动）——测试
+        // 手动逐轮泵一次，连接才被受理进握手。
+        engine.cs_server_tick();
+        if engine.cs_list().unwrap()["count"].as_u64() == Some(1) {
+            registered = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(registered, "握手 2s 内未入册");
+    let cs_id = engine.cs_list().unwrap()["sessions"][0]["cs_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 布等（expect_host 必不匹配）→ 超时面：registry 快照点名在册会话，
+    // 注记点破「先于等待窗到达」歧义并指向 cs_list，不伪装成未触发。
+    let w = engine.cs_wait(Some(1), Some("203.0.113.9")).unwrap();
+    assert_eq!(w["matched"], false);
+    assert_eq!(w["registry"]["count"], 1, "在册快照: {w}");
+    assert_eq!(
+        w["registry"]["newest"]["cs_id"],
+        cs_id.as_str(),
+        "快照点名在册会话: {w}"
+    );
+    let note = w["note"].as_str().unwrap();
+    assert!(note.contains("先于等待窗到达"), "注记点名歧义: {note}");
+    assert!(note.contains("cs_list"), "注记指向核对面: {note}");
+
+    // 对照臂：无在册会话的引擎超时 = 维持未触发叙事 + 空 registry。
+    let env2 = make_env(None);
+    let engine2 = engine_at(&env2, None, Arc::new(AtomicBool::new(false)));
+    let probe2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port2 = probe2.local_addr().unwrap().port();
+    drop(probe2);
+    engine2.cs_listen(true, Some(port2)).unwrap();
+    engine2.cs_server_tick();
+    let w2 = engine2.cs_wait(Some(1), None).unwrap();
+    assert_eq!(w2["matched"], false);
+    assert_eq!(w2["registry"]["count"], 0, "空在册: {w2}");
+    let note2 = w2["note"].as_str().unwrap();
+    assert!(note2.contains("未触发"), "未触发叙事维持: {note2}");
+}
