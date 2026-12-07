@@ -217,11 +217,14 @@ echo ""
 # 编译 WebSocket 测试客户端
 echo "=== 编译 WebSocket 测试客户端 ==="
 
-# 从项目根目录使用 Cargo 编译
+# 从项目根目录使用 Cargo 编译（workspace member 产物落仓库根 target/）
 cd ../..
-cd test-tools/websocket-client && cargo build --release
-cp target/release/websocket_chat_client.exe ../autotest/ 2>/dev/null || true
-cd ../..
+cargo build --release -p websocket-client
+# BUG-20261207-045：产物名 = websocket-client.exe（[[bin]] 名）且构建落仓库
+# 根 target/——旧指令在 member cwd 下拷 target/release/websocket_chat_client.exe
+# 是双重空转（名不存在 + member 目录无 target/）且被 `2>/dev/null || true`
+# 吞掉 → 下方校验必然误报「编译失败」；拷贝时改名对齐后续校验。
+cp target/release/websocket-client.exe test-tools/autotest/websocket_chat_client.exe
 cd test-tools/autotest
 
 # 验证编译结果

@@ -94,28 +94,22 @@ if ! cargo build --release -p nemesisbot; then
 fi
 cp target/release/nemesisbot.exe test-tools/autotest/
 
-# 编译 WebSocket 客户端（Rust 项目）
+# 编译 WebSocket 客户端（Rust 项目；workspace member，从仓库根构建——
+# BUG-20261207-045：旧流程 cd 进 member 目录后在本地探测 target/release/
+# （member 目录无 target/，产物落仓库根 target/）三候选名全 miss = 静默
+# 跳过拷贝且终检不覆盖该产物）
 echo "[3/3] Compiling WebSocket client..."
-cd test-tools/websocket-client
-if ! cargo build --release; then
+if ! cargo build --release -p websocket-client; then
     echo "ERROR: Failed to compile WebSocket client"
-    cd "$PROJECT_ROOT"
     echo "SETUP_FAILURE"
     exit 1
 fi
-# 复制编译产物（二进制名取决于 Cargo.toml 配置）
-# 尝试常见的二进制名
-for bin_name in websocket_chat_client websocket-client ws_client; do
-    if [ -f "target/release/${bin_name}.exe" ]; then
-        cp "target/release/${bin_name}.exe" ../autotest/websocket_chat_client.exe
-        break
-    fi
-done
-cd "$PROJECT_ROOT"
+cp target/release/websocket-client.exe test-tools/autotest/websocket_chat_client.exe
 
 # 验证编译产物
 if [ ! -f "test-tools/autotest/testaiserver.exe" ] || \
-   [ ! -f "test-tools/autotest/nemesisbot.exe" ]; then
+   [ ! -f "test-tools/autotest/nemesisbot.exe" ] || \
+   [ ! -f "test-tools/autotest/websocket_chat_client.exe" ]; then
     echo "ERROR: Compilation artifacts missing"
     echo "SETUP_FAILURE"
     exit 1
