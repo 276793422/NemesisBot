@@ -1,9 +1,11 @@
 //! Tool registration: default tools for the agent loop executor.
 //!
 //! Provides `register_default_tools()` which creates and returns a HashMap
-//! of built-in tools (message, read_file, write_file, list_dir,
+//! of built-in tools (read_file, write_file, list_dir,
 //! edit_file [action=edit/append], delete_file, create_dir, delete_dir,
 //! sleep) that can be registered with an `AgentLoopExecutor`.
+//! （message 工具不在基线集——register_shared_tools 按总闸注册，
+//! 2026-12-07 中途回复接线批。）
 //!
 //! Also provides additional tools:
 //! - Web search (Brave, DuckDuckGo, Perplexity)
@@ -21,7 +23,6 @@ use std::time::Duration;
 use nemesis_path::paths::canonicalize_for_compare;
 
 use async_trait::async_trait;
-use tokio::sync::Mutex;
 use tokio::time::sleep;
 use tracing::{debug, info};
 

@@ -1,7 +1,10 @@
 package handlers
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -115,5 +118,81 @@ func TestToolCallIndexWireFidelity(t *testing.T) {
 	}
 	if !strings.Contains(string(data), `"index":0`) {
 		t.Fatalf("explicit zero index must be serialized, got %s", data)
+	}
+}
+
+// super-llm 条件流中断 wiring（2026-12-07 S1）：StreamBreakerByMessages 预检
+// 在 ChatCompletions 流式分支消费——<STREAM_BREAK>/<STREAM_HEAL> 标记按请求
+// 判别，旧模型零实现零影响。走 httptest.NewServer（hijack 中断需要真连接，
+// recorder 不支持）。
+func TestSuperLLMConditionalStreamBreakWiring(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	reg := models.NewModelRegistry()
+	reg.Register(models.NewSuperLLM())
+	r := gin.New()
+	r.POST("/v1/chat/completions", NewHandler(reg, nil).ChatCompletions)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	post := func(content string) (string, error) {
+		body, _ := json.Marshal(map[string]interface{}{
+			"model":  "testai-super-1.0",
+			"stream": true,
+			"messages": []map[string]string{{"role": "user", "content": content}},
+		})
+		resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("post failed: %v", err)
+		}
+		defer resp.Body.Close()
+		b, readErr := io.ReadAll(resp.Body)
+		return string(b), readErr
+	}
+
+	// deltaContent 重构 SSE 流的 delta 文本（中断 partial 逐字符分帧，
+	// 原始 body 上 BREAK_PARTIAL_A1 不是连续子串——必须拼接后断言）。
+	deltaContent := func(s string) string {
+		var sb strings.Builder
+		for _, chunk := range parseSSEChunks(t, s) {
+			choices, _ := chunk["choices"].([]interface{})
+			if len(choices) == 0 {
+				continue
+			}
+			choice, _ := choices[0].(map[string]interface{})
+			delta, _ := choice["delta"].(map[string]interface{})
+			if c, ok := delta["content"].(string); ok {
+				sb.WriteString(c)
+			}
+		}
+		return sb.String()
+	}
+
+	// 1. <STREAM_BREAK>：恒断——partial 全文送达、无终态帧、传输层不干净收尾
+	//（J1 教训：干净 EOF 会被消费端宽容层掩成成功，中断必须以不完整读收场）。
+	s, readErr := post("任务 <STREAM_BREAK> 请开始")
+	if got := deltaContent(s); !strings.Contains(got, "BREAK_PARTIAL_A1") {
+		t.Fatalf("break response must carry the deterministic partial, got delta=%q bodyLen=%d", got, len(s))
+	}
+	if strings.Contains(s, "[DONE]") {
+		t.Fatalf("break must not send a terminal frame, got: %s", s)
+	}
+	if readErr == nil {
+		t.Fatal("break must end with an incomplete read (hijack close), got clean EOF")
+	}
+
+	// 2. <STREAM_HEAL> 第一请求：奇数 → 断（同上）。
+	s, readErr = post("<STREAM_HEAL> 场景")
+	if got := deltaContent(s); !strings.Contains(got, "BREAK_PARTIAL_A1") || strings.Contains(s, "[DONE]") || readErr == nil {
+		t.Fatalf("1st heal request must break like STREAM_BREAK, got delta=%q err %v", deltaContent(s), readErr)
+	}
+
+	// 3. <STREAM_HEAL> 第二请求：偶数 → 不中断，走正常流式（echo 兜底完整回复 + [DONE]）。
+	s, readErr = post("<STREAM_HEAL> 场景")
+	if readErr != nil {
+		t.Fatalf("2nd heal request must stream cleanly, got err %v (body %q)", readErr, s)
+	}
+	if !strings.Contains(s, "[DONE]") {
+		t.Fatalf("2nd heal request must end with [DONE], got: %s", s)
 	}
 }

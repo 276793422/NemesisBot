@@ -380,6 +380,7 @@ fn flat_family_sweep_deletes_expired_keeps_fresh() {
             ziwei: 30,
             exec_checkpoints: 1,
             forge_learn: 30,
+            content_safety_patrol: 30,
             session_tree: 30,
             session_tree_cluster: 7,
             session_tree_board: 0,
@@ -1036,7 +1037,7 @@ fn all_zero_ttl_sweeps_nothing() {
     let stats = sweep_workspace_logs(ws.path(), &LogsTtl::all_disabled_shape(), old_now());
     assert!(
         stats.iter().all(|(_, s)| s.deleted == 0 && s.failed == 0),
-        "十六族全 0 = 零触碰: {stats:?}"
+        "十八族全 0 = 零触碰: {stats:?}"
     );
     assert_eq!(names(&sl), vec!["ancient.jsonl"], "夹具原样保留");
 }
@@ -1155,7 +1156,7 @@ fn per_sweep_cap_bounds_deletions() {
 }
 
 impl LogsTtl {
-    /// 测试助记：十七族全 0 形态。
+    /// 测试助记：十八族全 0 形态。
     fn all_disabled_shape() -> Self {
         Self {
             session_logs: 0,
@@ -1175,6 +1176,7 @@ impl LogsTtl {
             ziwei: 0,
             exec_checkpoints: 0,
             forge_learn: 0,
+            content_safety_patrol: 0,
             session_tree: 0,
             session_tree_cluster: 0,
             session_tree_board: 0,
@@ -1189,12 +1191,12 @@ impl LogsTtl {
 
 #[test]
 fn read_logs_ttl_parses_config_values() {
-    // 现读 config logs 段 → 十七族 TTL 解析值（热生效语义的数据面）。
+    // 现读 config logs 段 → 十八族 TTL 解析值（热生效语义的数据面）。
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join("config.json");
     std::fs::write(
         &cfg_path,
-        r#"{"logs": {"session_logs": 9, "terminal": 3, "exec_checkpoints": 2, "forge_learn": 45}}"#,
+        r#"{"logs": {"session_logs": 9, "terminal": 3, "exec_checkpoints": 2, "forge_learn": 45, "content_safety_patrol": 60}}"#,
     )
     .unwrap();
     let ttl = read_logs_ttl(&cfg_path).expect("合法 config = Some");
@@ -1202,6 +1204,7 @@ fn read_logs_ttl_parses_config_values() {
     assert_eq!(ttl.terminal, 3);
     assert_eq!(ttl.exec_checkpoints, 2);
     assert_eq!(ttl.forge_learn, 45);
+    assert_eq!(ttl.content_safety_patrol, 60);
     // 未点名族 = 默认值（部分覆盖不抹掉其余族保留策略）。
     assert_eq!(ttl.trash, LogsTtl::default().trash);
 }
@@ -1530,6 +1533,52 @@ fn forge_learn_sweeps_trace_dirs_whole() {
         ws.path().join("forge").join("learn.lock").exists(),
         "锁文件不在族射程"
     );
+}
+
+// —— content_safety_patrol：内容安全巡检台账（第十八族，2026-12-07 国标
+// 运营挂账批补）—— 形态与写端 content_safety_patrol.rs 同构：
+// `logs/content_safety_patrol/{UTC 秒级 ts}.json` 平铺报告文件族。
+
+#[test]
+fn content_safety_patrol_family_sweeps_flat_reports() {
+    let ws = tempfile::tempdir().unwrap();
+    let cp = ws.path().join("logs").join("content_safety_patrol");
+    std::fs::create_dir_all(&cp).unwrap();
+    std::fs::write(cp.join("1765000000.json"), "{\"finding\":1}").unwrap();
+    std::fs::write(cp.join("1765086400.json"), "{\"finding\":2}").unwrap();
+
+    // 时钟拨 40 天（old_now，默认 30d）：两份巡检台账全删（平铺文件族，
+    // 逐份整删）。
+    let stats = sweep_workspace_logs(ws.path(), &LogsTtl::default(), old_now());
+    let patrol = stats
+        .iter()
+        .find(|(f, _)| f.name() == "content_safety_patrol")
+        .unwrap()
+        .1;
+    assert_eq!(patrol.deleted, 2, "巡检台账平铺报告删: {stats:?}");
+    assert!(patrol.bytes_freed > 0, "释放字节按文件累计");
+    assert_eq!(names(&cp), Vec::<String>::new(), "台账目录清空");
+
+    // 新鲜台账保留（夹具 mtime 现下，时钟不拨 = < 30d）。
+    std::fs::write(cp.join("fresh.json"), "{}").unwrap();
+    let stats = sweep_workspace_logs(ws.path(), &LogsTtl::default(), now());
+    let patrol = stats
+        .iter()
+        .find(|(f, _)| f.name() == "content_safety_patrol")
+        .unwrap()
+        .1;
+    assert_eq!(patrol.deleted, 0, "新鲜台账保留: {stats:?}");
+    assert_eq!(names(&cp), vec!["fresh.json"]);
+
+    // 族关（0）：相对拨前时钟已超龄（40d >= 30d）的文件零触碰。
+    let stats = sweep_workspace_logs(ws.path(), &LogsTtl::all_disabled_shape(), old_now());
+    let patrol = stats
+        .iter()
+        .find(|(f, _)| f.name() == "content_safety_patrol")
+        .unwrap()
+        .1;
+    assert_eq!(patrol.deleted, 0, "族关零触碰: {stats:?}");
+    assert_eq!(names(&cp), vec!["fresh.json"]);
 }
 
 // —— 看板项目会话树臂（2026-12-01 看板项目会话化改造 D2 第三分支）——

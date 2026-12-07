@@ -153,6 +153,8 @@ fn container_serde_default_matches_default_impl() {
         ClusterFlagConfig,
         MemoryFlagConfig,
         // sections::models。
+        ToolsConfig,
+        MessageToolsConfig,
         ImageGenConfig,
         BraveConfig,
         // DuckDuckGoConfig 刻意**排除**出本网：enabled 双路径分歧是

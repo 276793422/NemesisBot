@@ -149,6 +149,22 @@ pub struct ToolsConfig {
     /// 集群专业职能框架：图像生成（`generate_image` 工具）。
     #[serde(default)]
     pub image_gen: ImageGenConfig,
+    /// message 工具（中途回复投递，`tools.message` 段）。
+    #[serde(default)]
+    pub message: MessageToolsConfig,
+}
+
+/// message 工具配置（`tools.message` 段，2026-12-07）。工具语义 =
+/// 模型在回合中途向用户当前会话投递即时消息（Dashboard Work 时间线段 +
+/// IM 消息 + jsonl 注记行），终局为空时自动收作终局回复。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MessageToolsConfig {
+    /// 注册总闸。默认 false（与 i2c/spi 同款纪律，用户拍板 2026-12-07）：
+    /// 默认部署工具不注册（模型不可见，接线点按名识别自然不命中）；
+    /// 需要中途回复能力的部署显式加
+    /// `"tools": { "message": { "enabled": true } }` 开启。
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 /// 图像生成配置（`tools.image_gen` 段）。模型解析：`model` 显式别名

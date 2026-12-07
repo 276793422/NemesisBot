@@ -64,6 +64,15 @@ pub(crate) struct TurnState {
     /// Accept 臂（闩不清）又豁免计数 → turns_used 冻结 → 无限 LLM 轮
     /// （builtin 裁决空内容有 empty_final_count 预算，不受此面影响）。
     pub(crate) steer_exempt_rounds: u32,
+    /// message 工具中途回复旗标（2026-12-07 中途回复接线批）：本 turn 内
+    /// 接线点已投递过中途回复（tool_batch 成功判定后置位，per-turn 新建
+    /// 即清零）。消费点 = judge_final_answer 空终局臂——终局正文为空且本
+    /// 旗标在场 → 跳过空终答 nudge，最后一条中途回复直接收作终局。
+    pub(crate) mid_reply_sent: bool,
+    /// 本 turn 已投递的中途回复内容（按序追加；空终局收作终局时取**最后
+    /// 一条**）。与 [`Self::mid_reply_sent`] 同点维护——内容在接线点随手
+    /// 暂存，判定点无需反查时间线桶。
+    pub(crate) mid_reply_contents: Vec<String>,
     /// break 点记录的终端原因（turn_end 边界标记不再靠文案嗅探）。
     pub(crate) terminal_reason: Option<&'static str>,
     /// turn-end 钩子（Stop 方言）续命计数；预算 = config
@@ -213,6 +222,8 @@ impl AgentLoop {
             steer_escape_used: false,
             steer_phase_active: false,
             steer_exempt_rounds: 0,
+            mid_reply_sent: false,
+            mid_reply_contents: Vec::new(),
             terminal_reason: None,
             turn_end_continues: 0,
             pending_prompt_inject: None,
@@ -782,6 +793,29 @@ impl AgentLoop {
                 let formatted = context.format_rpc_message(&content);
                 return Some(TurnFlow::Stop(AgentEvent::Done(formatted)));
             }
+            // message 工具中途回复收作终局（2026-12-07 中途回复接线批，
+            // 拍板 4）：终局正文为空 + 本 turn 投递过中途回复 + 非插话
+            // 阶段 → 中途回复直接收作正式终局（取最后一条），不 nudge、
+            // 不多跑 LLM——空终答 nudge 往返与「模型多次未给出有效答复」
+            // 假警报（MAX_EMPTY_FINAL_RETRIES 耗尽）在本路径不可达；下方
+            // verdict/Accept 臂/Done 全流程自然复用（替换后的非空正文走
+            // 既有路径）。无中途回复的回合守卫行为逐字节不变（本块条件
+            // 不命中即透传）。插话阶段不适用（steer 收口空响应走自己的
+            // empty 处理——豁免预算 + RetryWithNudge，语义不同）。
+            let content = if content.trim().is_empty()
+                && st.mid_reply_sent
+                && !st.steer_phase_active
+            {
+                let adopted = st.mid_reply_contents.last().cloned().unwrap_or_default();
+                info!(
+                    "[AgentLoop] empty final answer adopted last mid-reply ({} chars), session '{}'",
+                    adopted.len(),
+                    context.session_key
+                );
+                adopted
+            } else {
+                content
+            };
             // 循环策略槽（WASM 样板工程批 1）：终答裁决开放。Builtin =
             // 内置 TurnGuard 判定；显式裁决由宿主执行与内置完全相同的
             // 分支代码（canvas/hooks/steer/Done 骨架副作用不外泄，见

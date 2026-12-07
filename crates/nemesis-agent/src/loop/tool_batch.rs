@@ -1140,6 +1140,45 @@ impl AgentLoop {
             // 成功流。
             let tool_success = !crate::turn_guard::tool_result_indicates_error(&result);
 
+            // message 工具中途回复接线点（2026-12-07 中途回复接线批，拍板
+            // 3/5）：名为 message 的工具执行成功后，面向人的会话执行投递
+            // 三连（Work 时间线段 + jsonl 注记行 + 实时帧）；机器会话
+            // （内部通道 cli/system/subagent + rpc）整个跳过——工具结果
+            // 照常回喂模型，零外部副作用（B 端时间线无观看方、落盘与集群
+            // request_logger 全量转录重复、rpc 帧有 correlation 协议干扰
+            // 面）。工具未注册时（tools.message.enabled 默认关）dispatch
+            // 失败 → tool_success=false → 本点天然不触发。内容用工具原始
+            // 返回（MessageTool::execute 纯提取——不加 RPC 前缀：rpc 通道
+            // 不投帧，落盘/时间线/IM 都要干净文本）。置位 turn 级旗标 +
+            // 暂存内容（空终局收作终局的判定料，judge_final_answer 消费）。
+            if tool_success
+                && tc.name == "message"
+                && !is_internal_channel(&context.channel)
+                && context.channel != "rpc"
+                && !result.trim().is_empty()
+            {
+                st.mid_reply_sent = true;
+                st.mid_reply_contents.push(result.clone());
+                self.work_recorder
+                    .record_mid_reply(&context.session_key, &result);
+                crate::chat_log::append_mid_reply_note(&context.session_key, &result);
+                self.send_note_badge_frame(
+                    &context.channel,
+                    &context.chat_id,
+                    &context.session_key,
+                    "mid_reply",
+                    &result,
+                    Some(true),
+                )
+                .await;
+                info!(
+                    "[AgentLoop] mid-reply delivered via message tool ({} chars), channel '{}', session '{}'",
+                    result.len(),
+                    context.channel,
+                    context.session_key
+                );
+            }
+
             // Emit tool call observer event.
             self.emit_observer_sync(crate::loop_executor::ObserverEvent::ToolCall {
                 trace_id: trace_id.to_string(),

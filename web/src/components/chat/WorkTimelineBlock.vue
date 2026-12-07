@@ -61,6 +61,11 @@ const thinkCount = computed(
 const steerCount = computed(
   () => props.work.rounds.filter(r => r.steer_note).length,
 )
+// message 工具中途回复轮数（2026-12-07 接线批：独立回复轮进时间线；头部
+// 💬 N 徽标让折叠态可发现中途回复落点——展开即见「AI 中途说过什么」）。
+const midReplyCount = computed(
+  () => props.work.rounds.filter(r => r.mid_reply).length,
+)
 
 // --- 用时（live 每秒走表；落地取 ended_at_ms 定格）---
 const nowTick = ref(Date.now())
@@ -194,6 +199,7 @@ watch(liveTailSig, () => {
       <span class="wt-title">用时 {{ formatDuration(durationMs) }}</span>
       <span v-if="live" class="wt-badge wt-live"><span class="wt-dot"></span>进行中</span>
       <span v-if="steerCount" class="wt-badge wt-steer">⚡ {{ steerCount }}</span>
+      <span v-if="midReplyCount" class="wt-badge wt-mid-reply">💬 {{ midReplyCount }}</span>
       <span v-if="thinkCount" class="wt-badge wt-think">💭 {{ thinkCount }}</span>
       <span v-if="runningCount" class="wt-badge wt-running">运行中 {{ runningCount }}</span>
       <span v-if="failedCount" class="wt-badge wt-failed">失败 {{ failedCount }}</span>
@@ -210,6 +216,15 @@ watch(liveTailSig, () => {
              本轮内容之前），用户一眼看到自己的插话在哪里被消化、后续思考
              块的出现不再突兀。 -->
         <div v-if="r.steer_note" class="wt-steer-note">{{ r.steer_note }}</div>
+        <!-- message 工具中途回复轮（2026-12-07 接线批）：独立回复轮渲染在
+             过程流内（工具执行成功时刻投递），绿色系 = 「AI 的即时发言落点」
+             ——区别于插话注记（琥珀 = 用户的话）/思考（紫）/工具（accent）。
+             终局为空时该内容被收作正式终局（绿色段与终局回复同文，各归各
+             载体——时间线是过程面，气泡是答案面）。 -->
+        <div v-if="r.mid_reply" class="wt-mid-reply">
+          <span class="wt-mid-reply-tag">💬 中途回复</span>
+          <span class="wt-mid-reply-body">{{ r.mid_reply }}</span>
+        </div>
         <!-- 插话处理窗中间面（2026-11-25 插话中间过程补全）：注记轮未收口
              且 live = 插话正在被处理。① 活动指示常驻（非流式模型无正文
              增量也有「在干活」的反馈）；② steerLiveText 非空 = provider
@@ -415,6 +430,34 @@ span.wt-badge.wt-steer {
   word-break: break-word;
   max-height: 280px;
   overflow-y: auto;
+}
+/* message 工具中途回复（2026-12-07 接线批）：头部计数徽标 + 过程流内
+   回复段。绿色系 = 「AI 的即时发言落点」（wt-tool-status.is-ok 同色族
+   ——投递成功语义），区别于插话注记（琥珀 = 用户的话）。 */
+span.wt-badge.wt-mid-reply {
+  color: #4caf7d;
+  background: rgba(76, 175, 125, 0.12);
+}
+.wt-mid-reply {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  padding: 2px 8px;
+  background: rgba(76, 175, 125, 0.08);
+  border-radius: 6px;
+}
+.wt-mid-reply-tag {
+  flex: none;
+  color: #4caf7d;
+  font-size: var(--text-xs, 12px);
+  white-space: nowrap;
+}
+.wt-mid-reply-body {
+  color: var(--text);
+  font-size: var(--text-sm, 13px);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 /* 思考链（批次二 2026-10-31）：头部计数徽标 + 正文折叠卡。元素限定选择
    器——徽标 span 与 details 共用 wt-think 类名但形态不同。紫色系 = 「思

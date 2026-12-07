@@ -114,6 +114,8 @@ fn fresh_state() -> TurnState {
         steer_escape_used: false,
         steer_phase_active: false,
         steer_exempt_rounds: 0,
+        mid_reply_sent: false,
+        mid_reply_contents: Vec::new(),
         terminal_reason: None,
         turn_end_continues: 0,
         pending_prompt_inject: None,

@@ -403,6 +403,7 @@ fn test_steer_note_only_round_persists_via_finish_and_snapshot() {
         tools: Vec::new(),
         steer_note: None,
         steer_response: None,
+        mid_reply: None,
     };
     let v = serde_json::to_value(&plain).unwrap();
     assert!(v.get("steer_note").is_none(), "无注记轮省略键");
@@ -504,4 +505,85 @@ fn test_steer_response_fallback_appends_when_no_note_round() {
     assert_eq!(tl.rounds.len(), MAX_WORK_ROUNDS);
     assert!(tl.truncated);
     assert!(tl.rounds.iter().all(|r| r.steer_response.is_none()));
+}
+
+// --- 中途回复轮（2026-12-07 message 工具中途回复接线批）---
+
+#[test]
+fn test_mid_reply_independent_round_not_reused_by_tools_or_output() {
+    // 中途回复独立成轮（text/reasoning/tools 皆空 + mid_reply 有值）；
+    // 后续工具批次开纯工具轮、后续输出开新轮——时序锚 = 工具执行成功时刻。
+    let rec = WorkRecorder::default();
+    rec.begin(SK);
+    rec.push_round_output(SK, "开始长任务", "");
+    rec.tool_started(SK, "c1", "exec", "build");
+    rec.tool_finished(SK, "c1", true, 10, "ok");
+    rec.record_mid_reply(SK, "阶段性结论：编译通过，正在跑测试");
+    // 回复后的工具批次：开纯工具轮（不误挂回复轮）。
+    rec.tool_started(SK, "c2", "grep", "pat");
+    rec.tool_finished(SK, "c2", true, 2, "hits");
+    // 回复后的输出：开新轮。
+    rec.push_round_output(SK, "最终结论", "");
+
+    let tl = rec.finish(SK).expect("timeline");
+    assert_eq!(tl.rounds.len(), 4, "叙述轮/回复轮/纯工具轮/输出轮");
+    assert_eq!(
+        tl.rounds[1].mid_reply.as_deref(),
+        Some("阶段性结论：编译通过，正在跑测试")
+    );
+    assert!(tl.rounds[1].text.is_empty());
+    assert!(tl.rounds[1].reasoning.is_empty());
+    assert!(tl.rounds[1].tools.is_empty(), "回复轮无工具");
+    assert_eq!(tl.rounds[2].tools.len(), 1, "回复后批次开纯工具轮");
+    assert_eq!(tl.rounds[2].mid_reply, None);
+    assert_eq!(tl.rounds[3].text, "最终结论");
+    assert!(tl.rounds[0].mid_reply.is_none());
+}
+
+#[test]
+fn test_mid_reply_only_round_persists_and_serializes() {
+    // 仅回复轮（claim 后直答前发中途回复）：finish 返回单轮时间线；
+    // 快照与落盘序列化带 mid_reply 键，正常轮省略该键。
+    let rec = WorkRecorder::default();
+    rec.begin(SK);
+    rec.record_mid_reply(SK, "先发个进度");
+    let v = rec.snapshot_json(SK).expect("snapshot");
+    assert_eq!(v["rounds"][0]["mid_reply"], "先发个进度");
+    let tl = rec
+        .finish(SK)
+        .expect("mid-reply-only turn carries work key");
+    assert_eq!(tl.rounds.len(), 1);
+    assert_eq!(tl.rounds[0].mid_reply.as_deref(), Some("先发个进度"));
+
+    // 落盘：回复轮带 mid_reply 键；无回复轮省略（skip_serializing_if）。
+    let v = serde_json::to_value(&tl).unwrap();
+    assert!(v["rounds"][0].get("mid_reply").is_some());
+    let plain = WorkRound {
+        text: "t".to_string(),
+        reasoning: String::new(),
+        tools: Vec::new(),
+        steer_note: None,
+        steer_response: None,
+        mid_reply: None,
+    };
+    let v = serde_json::to_value(&plain).unwrap();
+    assert!(v.get("mid_reply").is_none(), "无回复轮省略键");
+}
+
+#[test]
+fn test_mid_reply_session_gated_and_truncation_respected() {
+    // 无桶（未 begin）忽略；桶满置 truncated 诚实拒绝（不追加）。
+    let rec = WorkRecorder::default();
+    rec.record_mid_reply(SK, "无桶忽略");
+    assert!(rec.finish(SK).is_none());
+
+    rec.begin(SK);
+    for i in 0..MAX_WORK_ROUNDS {
+        rec.push_round_output(SK, &format!("r{i}"), "");
+    }
+    rec.record_mid_reply(SK, "超限拒绝");
+    let tl = rec.finish(SK).expect("timeline");
+    assert_eq!(tl.rounds.len(), MAX_WORK_ROUNDS);
+    assert!(tl.truncated);
+    assert!(tl.rounds.iter().all(|r| r.mid_reply.is_none()));
 }

@@ -4,61 +4,19 @@
 
 use super::*;
 
-/// Callback type for the MessageTool to publish outbound messages.
+/// A tool that delivers a mid-turn message to the user's current session.
 ///
-/// Arguments: (channel, chat_id, content)
-pub type SendCallback = Box<dyn Fn(&str, &str, &str) + Send + Sync>;
-
-/// A tool that sends a message back to the user via the outbound message bus.
-///
-/// When a `send_callback` is set, the tool will:
-/// 1. Extract the content from the arguments
-/// 2. Format it with the RPC correlation ID prefix if applicable
-/// 3. Call the callback to publish the outbound message
-/// 4. Return the content as the tool result
-///
-/// If no callback is set, it behaves as a simple passthrough (returns content).
-pub struct MessageTool {
-    /// Optional callback to publish outbound messages.
-    send_callback: Arc<Mutex<Option<SendCallback>>>,
-    /// Tracks whether a message was already sent in the current round.
-    sent_in_round: Arc<std::sync::atomic::AtomicBool>,
-    /// Stored channel from set_context (used when RequestContext is insufficient).
-    stored_channel: Arc<std::sync::Mutex<String>>,
-    /// Stored chat_id from set_context.
-    stored_chat_id: Arc<std::sync::Mutex<String>>,
-}
+/// 2026-12-07 中途回复接线批：投递语义落地——工具本身只做 content 纯提取；
+/// 投递由 loop 侧接线点完成（`execute_tool_batch` 内工具成功判定后按工具
+/// 名识别：Work 时间线段 + jsonl 注记行 + 实时帧三连，仅面向人的会话）。
+/// 旧 send_callback 机制（BUG-20261126-100 记录的零接线假声明）已整体拆除
+/// ——回调签名不带 session_key 且需装配期接线，loop 侧按名识别是单一归宿。
+pub struct MessageTool;
 
 impl MessageTool {
-    /// Create a new MessageTool without a send callback.
+    /// Create a new MessageTool.
     pub fn new() -> Self {
-        Self {
-            send_callback: Arc::new(Mutex::new(None)),
-            sent_in_round: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            stored_channel: Arc::new(std::sync::Mutex::new(String::new())),
-            stored_chat_id: Arc::new(std::sync::Mutex::new(String::new())),
-        }
-    }
-
-    /// Set the send callback for publishing outbound messages.
-    pub fn set_send_callback(&self, callback: SendCallback) {
-        let cb = self.send_callback.clone();
-        // Use blocking lock since this is called during setup
-        if let Ok(mut guard) = cb.try_lock() {
-            *guard = Some(callback);
-        }
-    }
-
-    /// Check whether a message was already sent in this round.
-    pub fn has_sent_in_round(&self) -> bool {
-        self.sent_in_round
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Reset the sent-in-round flag (called at the start of each LLM iteration).
-    pub fn reset_sent_in_round(&self) {
-        self.sent_in_round
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        Self
     }
 }
 
@@ -71,17 +29,15 @@ impl Default for MessageTool {
 #[async_trait]
 impl Tool for MessageTool {
     fn description(&self) -> String {
-        // BUG-20261126-100：旧描述「Send a message to user on a chat
-        // channel」是假声明——send 回调自 Rust 移植 INIT 起零生产接线
-        // （全仓仅测试安装），本工具从不投递任何通道；内容只作为工具
-        // 结果落转录（Dashboard 工具卡可见，IM 通道中途不可见）。用户
-        // 面投递只发生在回合终局（finish_message）。接线是否补齐属
-        // 用户拍板项（.claude/bug_hunt_decisions.md [D]），描述先行
-        // 诚实化。
-        "Record a note for the user in the session transcript (visible on \
-         Dashboard tool cards). This does NOT deliver a chat/IM message \
-         mid-turn — the user only receives your final reply, so put \
-         anything user-facing there instead."
+        // 投递语义描述（2026-12-07 接线批；BUG-20261126-100 的诚实化描述
+        // 由本描述取代）。单一静态串——机器会话（worker/子代理）接线点
+        // 整个跳过，调用为无害 no-op，不做场景注记。
+        "Deliver a mid-turn message to the user's current session right \
+         away (Dashboard work-timeline entry + IM message) instead of \
+         waiting for your final reply. Use it for interim conclusions or \
+         progress reports during long tasks. If you have no more work \
+         after sending, just end your turn — an empty final reply is \
+         automatically completed with your last mid-turn message."
             .to_string()
     }
 
@@ -97,62 +53,29 @@ impl Tool for MessageTool {
             "properties": {
                 "content": {
                     "type": "string",
-                    "description": "The message content to send to the user"
+                    "description": "The message content to deliver to the user"
                 }
             },
             "required": ["content"]
         })
     }
 
-    fn set_context(&self, channel: &str, chat_id: &str) {
-        if let Ok(mut guard) = self.stored_channel.lock() {
-            *guard = channel.to_string();
+    // set_context：无需 override——投递上下文（channel/chat_id/session_key）
+    // 全部由 loop 侧接线点从 RequestContext 取用，工具本体零状态。
+
+    async fn execute(&self, args: &str, _context: &RequestContext) -> Result<String, String> {
+        // Extract content from arguments（纯提取——返回值即工具结果回喂
+        // 模型；投递三连在 loop 侧接线点，不在工具执行体内）。
+        if let Some(c) = serde_json::from_str::<serde_json::Value>(args)
+            .ok()
+            .and_then(|v| {
+                v.get("content")
+                    .and_then(|c| c.as_str())
+                    .map(str::to_string)
+            })
+        {
+            return Ok(c);
         }
-        if let Ok(mut guard) = self.stored_chat_id.lock() {
-            *guard = chat_id.to_string();
-        }
-    }
-
-    async fn execute(&self, args: &str, context: &RequestContext) -> Result<String, String> {
-        // Extract content from arguments.
-        let content = if let Ok(val) = serde_json::from_str::<serde_json::Value>(args) {
-            if let Some(c) = val.get("content").and_then(|v| v.as_str()) {
-                c.to_string()
-            } else {
-                args.to_string()
-            }
-        } else {
-            args.to_string()
-        };
-
-        // Use context from RequestContext, falling back to stored context if needed.
-        let channel = if context.channel.is_empty() {
-            self.stored_channel
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        } else {
-            context.channel.clone()
-        };
-        let chat_id = if context.chat_id.is_empty() {
-            self.stored_chat_id
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        } else {
-            context.chat_id.clone()
-        };
-
-        // If a send callback is registered, publish the outbound message.
-        let guard = self.send_callback.lock().await;
-        if let Some(ref callback) = *guard {
-            // Format with RPC prefix if applicable.
-            let formatted = context.format_rpc_message(&content);
-            callback(&channel, &chat_id, &formatted);
-            self.sent_in_round
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-
-        Ok(content)
+        Ok(args.to_string())
     }
 }

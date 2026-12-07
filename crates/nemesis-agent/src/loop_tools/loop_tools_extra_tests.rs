@@ -1068,6 +1068,29 @@ fn test_register_shared_tools_i2c_spi_gated_off_by_default() {
     assert!(spi.description().contains("SPI"));
 }
 
+#[test]
+fn test_register_shared_tools_message_gated_off_by_default() {
+    // 2026-12-07 中途回复接线批：message 走 `message_tools_enabled` 总闸
+    // （i2c 同款形态），默认关——缺席不注册、接线点按名识别永不命中；
+    // 显式 `tools.message.enabled=true` 才注册。tier 白名单 Mini/Normal
+    // 名单已含 message（开启后分级供给零额外动作）。
+    let tools = register_shared_tools(&SharedToolConfig::default());
+    assert!(
+        !tools.contains_key("message"),
+        "message must NOT register by default (message_tools_enabled=false)"
+    );
+
+    // 显式开闸 → 恢复注册 + 元数据完好（描述含中途回复投递语义）。
+    let tools = register_shared_tools(&SharedToolConfig {
+        message_tools_enabled: true,
+        ..Default::default()
+    });
+    assert!(tools.contains_key("message"));
+    let m = tools.get("message").unwrap();
+    assert!(m.description().contains("Deliver a mid-turn message"));
+    assert_eq!(m.limit_categories(), &["mass_message"]);
+}
+
 // （BUG-20261118-095）原 test_register_shared_tools_with_mcp_snapshot_provided
 // 已删：SharedToolConfig.mcp_tool_snapshot 槽随 mcp_list 拦截化一并移除
 // （注册恒在由既有 register_shared_tools 冒烟覆盖）。
@@ -1190,9 +1213,10 @@ fn test_message_tool_parameters_schema() {
 #[tokio::test]
 async fn test_message_tool_set_context_idempotent() {
     let t = MessageTool::new();
+    // 2026-12-07 接线批：set_context 走 Tool trait 默认 no-op（状态面已删），
+    // 重复调用不 panic；执行零上下文依赖。
     t.set_context("a", "b");
     t.set_context("c", "d");
-    // Should not panic on rapid re-sets; final state stored
     let ctx = RequestContext::new("", "", "u1", "s1");
     let result = t.execute(r#"{"content": "x"}"#, &ctx).await;
     assert!(result.is_ok());
@@ -1483,29 +1507,25 @@ fn test_register_extended_tools_all_three_provided() {
 }
 
 // ===========================================================================
-// MessageTool: callback receives formatted RPC message
+// MessageTool: 纯提取语义（2026-12-07 接线批——callback 机制随死字段清理
+// 退役；投递上下文与三连在 loop 侧接线点，工具本体零投递零状态）
 // ===========================================================================
 
 #[tokio::test]
 async fn test_message_tool_callback_called_with_non_rpc_channel() {
     let tool = MessageTool::new();
-    let received = Arc::new(std::sync::Mutex::new((
-        String::new(),
-        String::new(),
-        String::new(),
-    )));
-    let received_clone = received.clone();
-    tool.set_send_callback(Box::new(move |ch, cid, content| {
-        let mut g = received_clone.lock().unwrap();
-        *g = (ch.to_string(), cid.to_string(), content.to_string());
-    }));
     let ctx = RequestContext::new("discord", "ch-1", "u", "s");
     let r = tool.execute(r#"{"content": "hello"}"#, &ctx).await.unwrap();
-    assert_eq!(r, "hello");
-    let g = received.lock().unwrap();
-    assert_eq!(g.0, "discord");
-    assert_eq!(g.1, "ch-1");
-    assert_eq!(g.2, "hello"); // No RPC prefix because channel != "rpc"
+    assert_eq!(r, "hello"); // 纯提取——无 RPC 前缀、无 callback 面
+    // rpc 通道同形态（前缀只在 finish_message 响应路径由通道侧消费）。
+    let mut rpc_ctx = RequestContext::new("rpc", "ch-1", "u", "s");
+    rpc_ctx.correlation_id = Some("corr-x".to_string());
+    let r2 = tool
+        .execute(r#"{"content": "hello"}"#, &rpc_ctx)
+        .await
+        .unwrap();
+    assert_eq!(r2, "hello");
+    assert!(!r2.contains("[rpc:"));
 }
 
 // ===========================================================================

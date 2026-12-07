@@ -222,6 +222,15 @@ function patchMainConfig(): void {
   security.preinstall_scan = { enabled: true }
   config.security = security
 
+  // message 工具注册总闸（2026-12-07 中途回复接线批）：缺省 false 不注册，
+  // mid-reply-visual.spec 的活体验证需要工具在场——e2e home 显式打开
+  //（生产部署点不受影响；关闸形态由 Rust 注册闸测试钉住）。
+  const tools = (config.tools ?? {}) as Record<string, unknown>
+  const messageTools = (tools.message ?? {}) as Record<string, unknown>
+  messageTools.enabled = true
+  tools.message = messageTools
+  config.tools = tools
+
   try {
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2))
   } catch (e) {

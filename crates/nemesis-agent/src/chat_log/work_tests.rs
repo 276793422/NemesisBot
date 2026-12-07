@@ -40,6 +40,7 @@ fn sample_timeline() -> WorkTimeline {
                 }],
                 steer_note: None,
                 steer_response: None,
+                mid_reply: None,
             },
             WorkRound {
                 text: "纯工具轮".to_string(),
@@ -47,6 +48,7 @@ fn sample_timeline() -> WorkTimeline {
                 tools: vec![],
                 steer_note: None,
                 steer_response: None,
+                mid_reply: None,
             },
         ],
         truncated: false,

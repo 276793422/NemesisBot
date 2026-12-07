@@ -31,6 +31,10 @@ interface Model {
   context_window?: number | string | null
   // per-model 绝对压缩点（2026-10-20；null/缺省 = 窗口×75% 默认链）。
   compact_context_tokens?: number | string | null
+  // 供应商合规档案三键（国标批 4 透明记录键；null/缺省 = 未备案，纯记录无运行期消费）。
+  vendor_filing?: string | null
+  vendor_agreement?: string | null
+  vendor_data_source?: string | null
   catalog_match?: CatalogMatch | null
   // G4 (U15)：key 来源分类（后端 classify_key_source，零明文）。
   key_source?: { kind: string; ref: string } | null
@@ -343,6 +347,9 @@ interface AttrDraft {
   protocol: string // '' = 自动识别（按名称前缀）
   stream: string // '' = auto（跟随 lane 默认）
   apiBase: string // '' = 清除（回落 provider 前缀自动推断）
+  vendorFiling: string // 供应商合规档案三键：'' = 清除（Null 哨兵移键）
+  vendorAgreement: string
+  vendorDataSource: string
 }
 const attrDrafts = ref<Record<string, AttrDraft>>({})
 
@@ -515,6 +522,9 @@ function toggleAttrs(m: Model) {
       protocol: m.protocol || '',
       stream: m.stream || '',
       apiBase: m.api_base || '',
+      vendorFiling: m.vendor_filing || '',
+      vendorAgreement: m.vendor_agreement || '',
+      vendorDataSource: m.vendor_data_source || '',
     }
   }
   expandedAttrs.value = s
@@ -545,6 +555,10 @@ function dirtyFields(m: Model): string[] {
   if ((m.protocol || '') !== d.protocol) out.push('protocol')
   if ((m.stream || '') !== d.stream) out.push('stream')
   if ((m.api_base || '') !== asStr(d.apiBase).trim()) out.push('api_base')
+  // vendor 三键 trim 后比较（后端 trim 落盘，trim 后空 = 清除）。
+  if ((m.vendor_filing || '') !== asStr(d.vendorFiling).trim()) out.push('vendor_filing')
+  if ((m.vendor_agreement || '') !== asStr(d.vendorAgreement).trim()) out.push('vendor_agreement')
+  if ((m.vendor_data_source || '') !== asStr(d.vendorDataSource).trim()) out.push('vendor_data_source')
   return out
 }
 
@@ -562,6 +576,9 @@ const FIELD_EFFECT: Record<string, string> = {
   protocol: '改默认模型立即生效（自动热切）；其他模型设为默认时生效；或重启后生效',
   stream: '改默认模型立即生效（自动热切）；其他模型设为默认时生效；或重启后生效',
   api_base: '改默认模型立即生效（自动热切并重建连接）；其他模型设为默认时生效；或重启后生效',
+  vendor_filing: '纯记录键（备案号，无运行期消费）；留空 = 清除',
+  vendor_agreement: '纯记录键（协议声明，无运行期消费）；留空 = 清除',
+  vendor_data_source: '纯记录键（数据来源声明，无运行期消费）；留空 = 清除',
 }
 
 /** P3-2: 保存属性 — 逐字段走后端 raw-JSON RMW（保留 config.json 其余键）。 */
@@ -587,6 +604,10 @@ async function saveAttrs(m: Model) {
     protocol: d.protocol, // 空串 = 自动识别（后端接受空串清除，非 null）
     stream: d.stream, // 空串 = auto（后端接受空串清除，非 null）
     api_base: asStr(d.apiBase).trim(), // 空串 = 清除（typed String 空串=未设=自动推断）
+    // vendor 三键：trim 后落盘（trim 后空串 = 后端 Null 哨兵移键清除）。
+    vendor_filing: asStr(d.vendorFiling).trim(),
+    vendor_agreement: asStr(d.vendorAgreement).trim(),
+    vendor_data_source: asStr(d.vendorDataSource).trim(),
   }
   // v1 不支持写 null：清空场景跳过该字段，保存名单只含真正落盘的字段，
   // toast 如实反映（不能宣称保存了实际没写的字段）。
@@ -620,6 +641,9 @@ async function saveAttrs(m: Model) {
       protocol: fresh.protocol || '',
       stream: fresh.stream || '',
       apiBase: fresh.api_base || '',
+      vendorFiling: fresh.vendor_filing || '',
+      vendorAgreement: fresh.vendor_agreement || '',
+      vendorDataSource: fresh.vendor_data_source || '',
     }
   }
 }
@@ -966,6 +990,25 @@ onMounted(() => {
                 <span class="attr-effect">
                   {{ FIELD_EFFECT['compact_context_tokens'] }}。建议大于尾巴保留预算（默认 20000），否则压缩无法推进
                 </span>
+              </div>
+              <!-- 供应商合规档案三键（国标批 4 透明记录键；纯录入面，无运行期消费） -->
+              <div class="attr-field">
+                <label class="form-label">供应商备案号 vendor_filing</label>
+                <input class="form-input" v-model="attrDrafts[m.model_name].vendorFiling" data-test="attr-vendor-filing"
+                  placeholder="如：京网信备 2026-001 号（留空 = 清除）" />
+                <span class="attr-effect">{{ FIELD_EFFECT['vendor_filing'] }}</span>
+              </div>
+              <div class="attr-field">
+                <label class="form-label">供应商协议声明 vendor_agreement</label>
+                <input class="form-input" v-model="attrDrafts[m.model_name].vendorAgreement" data-test="attr-vendor-agreement"
+                  placeholder="如：已签数据处理协议 v2（留空 = 清除）" />
+                <span class="attr-effect">{{ FIELD_EFFECT['vendor_agreement'] }}</span>
+              </div>
+              <div class="attr-field">
+                <label class="form-label">数据来源声明 vendor_data_source</label>
+                <input class="form-input" v-model="attrDrafts[m.model_name].vendorDataSource" data-test="attr-vendor-data-source"
+                  placeholder="如：供应商自有语料（留空 = 清除）" />
+                <span class="attr-effect">{{ FIELD_EFFECT['vendor_data_source'] }}</span>
               </div>
             </div>
             <div class="attr-actions">

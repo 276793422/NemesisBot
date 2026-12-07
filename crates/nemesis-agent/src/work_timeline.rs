@@ -102,6 +102,13 @@ pub struct WorkRound {
     /// 缺省 None（serde default 宽容读）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steer_response: Option<String>,
+    /// message 工具中途回复（2026-12-07 中途回复接线）：模型调用 message
+    /// 工具投递给用户的即时消息——**独立回复轮**形态（text/reasoning/tools
+    /// 皆空、本字段有值），时序锚 = 工具执行成功时刻。仅面向人的会话记录
+    /// （机器会话 cli/system/subagent/rpc 整个接线点跳过）。旧 jsonl 缺省
+    /// None（serde default 宽容读）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mid_reply: Option<String>,
 }
 
 /// 落盘 / 快照形态的时间线（chat_log assistant 行 `"work"` 键的值）。
@@ -152,6 +159,7 @@ impl RecordingWork {
                 tools: Vec::new(),
                 steer_note: None,
                 steer_response: None,
+                mid_reply: None,
             });
         }
         self.rounds.last_mut()
@@ -201,6 +209,7 @@ impl WorkRecorder {
             tools: Vec::new(),
             steer_note: None,
             steer_response: None,
+            mid_reply: None,
         });
     }
 
@@ -226,6 +235,7 @@ impl WorkRecorder {
             tools: Vec::new(),
             steer_note: Some(note.to_string()),
             steer_response: None,
+            mid_reply: None,
         });
     }
 
@@ -258,6 +268,35 @@ impl WorkRecorder {
             tools: Vec::new(),
             steer_note: None,
             steer_response: Some(response.to_string()),
+            mid_reply: None,
+        });
+    }
+
+    /// message 工具中途回复（2026-12-07 中途回复接线批）：追加一个**独立
+    /// 回复轮**（text/reasoning/tools 皆空、mid_reply 有值）——照
+    /// record_steer_note 形态。时序锚 = message 工具执行成功时刻（接线点
+    /// 在 execute_tool_batch 工具成功判定之后，落时间线末尾即该时刻）。
+    /// 分组安全性论证与注记轮相同：ensure_tool_round 的 reuse_last 条件
+    /// 要求末轮叙述或思考非空，回复轮（两者皆空）不会被后续工具批次复用
+    /// ——后续输出照常开新轮。仅回复轮的 turn（工具后直答且空终局收作
+    /// 终局）finish 返回该单轮时间线。无桶（未 begin / 已 finish）忽略；
+    /// 超限置 truncated。仅面向人的会话调用（机器通道接线点整个跳过）。
+    pub fn record_mid_reply(&self, session_key: &str, content: &str) {
+        let mut buckets = self.0.lock();
+        let Some(w) = buckets.get_mut(session_key) else {
+            return;
+        };
+        if w.rounds.len() >= MAX_WORK_ROUNDS {
+            w.truncated = true;
+            return;
+        }
+        w.rounds.push(WorkRound {
+            text: String::new(),
+            reasoning: String::new(),
+            tools: Vec::new(),
+            steer_note: None,
+            steer_response: None,
+            mid_reply: Some(content.to_string()),
         });
     }
 

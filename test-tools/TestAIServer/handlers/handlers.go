@@ -109,6 +109,12 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	// 条件时短路——发 partial 后中途掐断传输（见 handleStreamBreakResponse
 	// 注释：干净 EOF 会被 http_provider J1 宽容层掩成成功）。
 	if req.Stream {
+		// 条件流中断（super-llm 扩展接口，2026-12-07）：ShouldBreak 无参形态
+		// 拿不到消息，按请求标记判别的模型走本接口；旧模型零实现零影响。
+		if aware, ok := model.(models.StreamBreakerByMessages); ok && aware.ShouldBreakFor(req.Messages) {
+			h.handleStreamBreakResponse(c, model.Name(), aware.PartialContent())
+			return
+		}
 		if breaker, ok := model.(models.StreamBreaker); ok && breaker.ShouldBreak() {
 			h.handleStreamBreakResponse(c, model.Name(), breaker.PartialContent())
 			return

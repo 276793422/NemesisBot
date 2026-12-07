@@ -477,6 +477,12 @@ impl ModelsHandler {
                     "context_window": raw.get("context_window").cloned().unwrap_or(serde_json::Value::Null),
                     // per-model 绝对压缩点（compact_context_tokens；缺省 = 窗口×75%）。
                     "compact_context_tokens": raw.get("compact_context_tokens").cloned().unwrap_or(serde_json::Value::Null),
+                    // 供应商合规档案三键（国标批 4）：透明记录键投影（缺省
+                    // null = 未设，attr 编辑器 seed/清除面与 compact_context_tokens
+                    // 同族；写入面 models.update_field 全构建可用）。
+                    "vendor_filing": raw.get("vendor_filing").cloned().unwrap_or(serde_json::Value::Null),
+                    "vendor_agreement": raw.get("vendor_agreement").cloned().unwrap_or(serde_json::Value::Null),
+                    "vendor_data_source": raw.get("vendor_data_source").cloned().unwrap_or(serde_json::Value::Null),
                     // （扩展计划）：fallback 链声明（字符串数组，回显
                     // only——编辑走 config.json / attr 编辑器；装配点
                     // agent_factory::wrap_fallback_chain）。
@@ -1500,9 +1506,10 @@ impl ModelsHandler {
                 // （备案号/协议声明/数据来源声明）。空串 = 清除（Null 哨兵
                 // 移键，compact_context_tokens 同款）；非空 trim 落盘。
                 // 纯记录键——无运行期消费（compliance.evidence 投影时只读
-                // 汇总），无热切分支（不进上方 matches! 联动）。compliance
-                // 增强包闸：裁剪态这些字段名落 default 臂「unknown field」
-                // ——机制随包裁剪；raw extra flatten 通道 typed round-trip
+                // 汇总），无热切分支（不进上方 matches! 联动）。本臂无条件
+                // 编译（记录键全构建可用——Dashboard attr 编辑器同款通道）；
+                // models.add 的 vendor 提交通道仍随 compliance 包闸（裁剪态
+                // 提交即 loud 拒）。raw extra flatten 通道 typed round-trip
                 // 不丢（vision/stream 同族）。
                 let s = value
                     .as_str()

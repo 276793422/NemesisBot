@@ -3,67 +3,41 @@
 //! This test file targets specific areas with low coverage:
 //! - Error handling paths
 //! - Edge cases in tool execution
-//! - Message tool callback scenarios
+//! - Message tool extraction scenarios（2026-12-07 接线批：callback 场景随
+//!   死字段清理退役——投递三连在 loop 侧接线点，工具本体纯提取）
 //! - File tool edge cases
 //! - Async execution tool paths
 
 use super::*;
-use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 
 #[tokio::test]
-async fn test_message_tool_callback_integration() {
+async fn test_message_tool_pure_extraction() {
     let tool = MessageTool::new();
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
 
-    // Test with callback
-    let callback_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let callback_called_clone = callback_called.clone();
-
-    tool.set_send_callback(Box::new(move |channel, chat_id, content| {
-        assert_eq!(channel, "web");
-        assert_eq!(chat_id, "chat1");
-        assert_eq!(content, "test message");
-        callback_called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
-    }));
-
+    // JSON content 提取；工具本体零投递零置位（callback 机制已随
+    // BUG-20261126-100 清理退役，投递由 loop 侧接线点完成）。
     let result = tool
         .execute(r#"{"content": "test message"}"#, &ctx)
         .await
         .unwrap();
     assert_eq!(result, "test message");
-    assert!(tool.has_sent_in_round());
-    assert!(callback_called.load(std::sync::atomic::Ordering::SeqCst));
-
-    // Test reset
-    tool.reset_sent_in_round();
-    assert!(!tool.has_sent_in_round());
 }
 
 #[tokio::test]
-async fn test_message_tool_stored_context_fallback() {
+async fn test_message_tool_empty_context_channels_ignored() {
     let tool = MessageTool::new();
 
-    // Set stored context
-    tool.set_context("stored_channel", "stored_chat");
-
-    // Create empty context to trigger fallback
+    // 空 channel/chat_id 的 RequestContext 照常执行（工具本体无 stored
+    // fallback 依赖——上下文由接线点消费，非工具本体）。
     let ctx = RequestContext::new("", "", "user1", "sess1");
-
-    let callback_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let callback_called_clone = callback_called.clone();
-
-    tool.set_send_callback(Box::new(move |channel, chat_id, _content| {
-        assert_eq!(channel, "stored_channel");
-        assert_eq!(chat_id, "stored_chat");
-        callback_called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
-    }));
-
-    tool.execute(r#"{"content": "fallback test"}"#, &ctx)
+    let result = tool
+        .execute(r#"{"content": "fallback test"}"#, &ctx)
         .await
         .unwrap();
-    assert!(callback_called.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(result, "fallback test");
 }
 
 #[tokio::test]
@@ -79,12 +53,14 @@ async fn test_message_tool_rpc_formatting() {
     assert!(formatted.contains("[rpc:test-correlation-123]"));
     assert!(formatted.contains("response"));
 
-    // Test execution
+    // Test execution——工具本体不做前缀（接线点投递干净文本；前缀格式化
+    // 只在 rpc 通道响应路径由 finish_message 消费）。
     let result = tool
         .execute(r#"{"content": "response"}"#, &ctx)
         .await
         .unwrap();
-    assert!(result.contains("response"));
+    assert_eq!(result, "response");
+    assert!(!result.contains("[rpc:"));
 }
 
 #[tokio::test]
@@ -378,7 +354,8 @@ mod tool_registration_tests {
         let tools = register_default_tools();
 
         // Verify essential tools are registered
-        assert!(tools.contains_key("message"));
+        // 2026-12-07 接线批：message 移出基线集（register_shared_tools
+        // 总闸注册），基线断言同步摘除。
         assert!(tools.contains_key("read_file"));
         assert!(tools.contains_key("write_file"));
         assert!(tools.contains_key("list_dir"));

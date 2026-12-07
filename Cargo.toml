@@ -161,6 +161,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 # Regex
 regex = "1"
+# 多模式串自动化（国标分期二爬坡 2026-12-07：内置词表扩到 ≥1 万条后
+# 逐条子串扫描退化，单遍自动化匹配；已在依赖树内（regex 传递））
+aho-corasick = "1.1"
 
 # HTTP
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "blocking", "multipart", "rustls-tls", "socks"] }
