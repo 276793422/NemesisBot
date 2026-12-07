@@ -286,23 +286,10 @@ impl MemoryStore for TfIdfLocalStore {
 // ---------------------------------------------------------------------------
 
 /// Tokenize text into lowercase words, replacing punctuation with spaces.
-///
-/// This mirrors the Go `tokenize` function which uses `unicode.IsPunct`
-/// and `unicode.IsSymbol` as separators.
+/// BUG-20261207-018: 薄委托 retrieval::tokens（CJK 单字切分单一真相源）——
+/// 旧 Go 镜像实现 CJK 不切分，中文 keyword 检索恒零命中。
 fn tokenize(text: &str) -> Vec<String> {
-    text.to_lowercase()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_punctuation() || c.is_whitespace() || (!c.is_alphanumeric() && c != '_') {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .map(|s| s.to_string())
-        .collect()
+    crate::retrieval::tokens(text)
 }
 
 /// Extract all searchable tokens from an entry (content + tags + metadata values).

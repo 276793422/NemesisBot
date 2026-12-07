@@ -122,7 +122,30 @@ fn tokenize_handles_special_chars() {
 fn tokenize_handles_unicode() {
     let tokens = tokenize("hello 世界");
     assert!(tokens.contains(&"hello".to_string()));
-    assert!(tokens.contains(&"世界".to_string()));
+    // BUG-20261207-018: CJK 单字切分（retrieval::tokens 真相源），
+    // 中文不再整串成单 token。
+    assert!(tokens.contains(&"世".to_string()));
+    assert!(tokens.contains(&"界".to_string()));
+}
+
+/// BUG-20261207-018: 中文 query 必须命中中文 content（修复前两侧各成
+/// 整串 token、集合不相交，keyword 检索恒零命中）。
+#[tokio::test]
+async fn query_matches_chinese_content() {
+    let store = LocalStore::new();
+    store
+        .store(make_entry(MemoryType::LongTerm, "用户喜欢喝咖啡"))
+        .await
+        .unwrap();
+    let result = store.query("咖啡", None, 10).await.unwrap();
+    assert!(
+        result
+            .entries
+            .iter()
+            .any(|e| e.entry.content == "用户喜欢喝咖啡"),
+        "chinese query must hit chinese content, got total={}",
+        result.total
+    );
 }
 
 #[test]

@@ -82,12 +82,10 @@ impl Default for LocalStore {
 // ---------------------------------------------------------------------------
 
 /// Tokenise a string into lowercase words (splitting on whitespace / punctuation).
+/// BUG-20261207-018: 薄委托 retrieval::tokens（CJK 单字切分单一真相源）——
+/// 旧 Go 镜像实现 CJK 不切分，中文 query/doc 各成整串 token，keyword 检索恒零命中。
 fn tokenize(text: &str) -> Vec<String> {
-    text.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .collect()
+    crate::retrieval::tokens(text)
 }
 
 /// Compute a simple word-overlap score between a query and a document.

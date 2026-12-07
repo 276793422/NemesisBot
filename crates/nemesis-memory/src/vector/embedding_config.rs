@@ -643,7 +643,14 @@ fn download_file_capped(url: &str, dest: &Path, max_bytes: u64) -> Result<(), St
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
         .timeout(DOWNLOAD_TOTAL_TIMEOUT)
         .build()
-        .map_err(|e| format!("download client build failed for {}: {}", url, e))?;
+        .map_err(|e| {
+            // BUG-20261207-017: URL 脱敏后进错误串。
+            format!(
+                "download client build failed for {}: {}",
+                nemesis_utils::sanitize::sanitize_url_for_log(url),
+                e
+            )
+        })?;
     let response = client.get(url).send().map_err(|e| {
         format!(
             "download request failed for {}: {}",
@@ -653,9 +660,10 @@ fn download_file_capped(url: &str, dest: &Path, max_bytes: u64) -> Result<(), St
     })?;
 
     if !response.status().is_success() {
+        // BUG-20261207-017: URL 脱敏后进错误串（query 凭据不泄露，同 request 臂）。
         return Err(format!(
             "download failed for {}: HTTP {}",
-            url,
+            nemesis_utils::sanitize::sanitize_url_for_log(url),
             response.status()
         ));
     }
@@ -666,7 +674,11 @@ fn download_file_capped(url: &str, dest: &Path, max_bytes: u64) -> Result<(), St
         .map_err(|e| format!("failed to read download response: {}", e))?;
 
     if bytes.is_empty() {
-        return Err(format!("downloaded file is empty: {}", url));
+        // BUG-20261207-017: URL 脱敏后进错误串。
+        return Err(format!(
+            "downloaded file is empty: {}",
+            nemesis_utils::sanitize::sanitize_url_for_log(url)
+        ));
     }
 
     if let Some(parent) = dest.parent() {
