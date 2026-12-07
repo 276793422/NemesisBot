@@ -90,6 +90,15 @@ fn test_add_source_dup_and_remove() {
     // 同名同 URL = 拉取更新（非报错）。
     let s2 = add_source(ws.path(), &url, Some("dup-test"), None).expect("同名同 URL 拉取");
     assert_eq!(s2.url, s.url);
+    // 同名同 URL + 显式同 branch = 拉取更新照常（缺省 main 与在册一致）。
+    add_source(ws.path(), &url, Some("dup-test"), Some("main")).expect("同名同 branch 拉取");
+    // BUG-20261207-047 回归锁：同名同 URL + 显式异 branch = loud 拒
+    // （旧实现静默丢旗标继续拉在册 branch——flag 是当次意志，不静默纠偏）。
+    let err = add_source(ws.path(), &url, Some("dup-test"), Some("dev"))
+        .expect_err("同名同 URL 异 branch 拒");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("branch 不同"), "报错须点名 branch 不同: {msg}");
+    assert!(msg.contains("remove-source"), "报错须指引改法: {msg}");
     // 同名异 URL = 拒。
     let err = add_source(
         ws.path(),
