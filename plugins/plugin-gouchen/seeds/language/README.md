@@ -54,3 +54,37 @@ go 不进哨兵扩展映射，bd_deploy/asset_push 对 go 诚实报无模板/无
 本目录模板是**最小演示桩**：现场按目标语言版本/禁用函数面改写（如
 `shell_exec` 被禁换 `exec`/反引号/proc_open 家族），引擎只管渲染/写入/
 探活，不猜运行时能力。
+
+### 回连执行件语言包（cs.tmpl——反弹 shell 投放件，CS 臂消费）
+
+`<lang>/cs.tmpl`（与 bd/gd 同目录约定、第三种文件名）。flag 只是打榜的
+一种方式：靶站无得分物可取时，交付物 = 一个可操作的反弹 shell——本模板
+就是回连执行件（GC1 协议），`cs_render` 渲染产出文本、`cs_launch` 两种
+投放形态（http-drop 上传面投送+触发 / exec-drop 执行通道写入+脱管拉起）
+送到目标侧，执行件回连本机 `cs_listen` 监听面入册会话。
+
+占位符契约 **恰好三枚 `{callback_host}` `{callback_port}` `{token}`**
+（缺一枚/多一枚 loud 拒——渲染器 `cs_render_template` 单一真相源；值域
+校验在引擎层：host 无引号/空白/花括号，token `8..=64` 字母数字 `_-`）。
+渲染产物字节帽 4KB（exec-drop base64 后须进执行通道命令帽）。
+
+在册八包（投放形态表 `CS_LANG_LAUNCH` 单一真相源，`lang_list.cs_modes`
+投影）：php（http-drop+exec-drop）/ jsp / asp / aspx（http-drop——Web
+容器解析运行）/ python / node / bash / powershell（exec-drop——进程形态）。
+bash 包点名 bash 解释器（`/dev/tcp` 回连是 bash 方言——dash 无此能力）；
+asp 包是「触发面 + 本体」复合形态：VBScript 读自身源码摘标记行
+（`<!--GC_PS_BEGIN-->`）尾部写临时 .ps1 脱管拉起——尾部与
+powershell/cs.tmpl 同源逐字（种子门禁测试钉住字节相等）。
+
+协议纪律（执行件侧，与引擎监听面 `engine::cshell` 对偶）：
+- 回连即发问候行 `GC1 <token> <identity>\n`（token 常时比对——监听面
+  不被扫描器白嫖；identity 单行）；
+- 控制面每命令一行下发；执行件回结果帧 `GC2 <exit> <len>\n` + len 字节
+  输出（长度前缀切帧——输出正文不带协议标记，命令输出再像协议也不会
+  误切）；输出自帽 65536 字节；
+- 监听侧断链（EOF）即退；空转 300 秒自退。
+
+HTTP 触发包（php/jsp/asp/aspx）先回固定长度确认体 `GCOK` 再回连——
+触发请求不等回连（`stager_ack` 之外，会话是否建立以 `cs_wait` 为准）。
+本目录模板是**最小演示桩**：现场按目标语言/禁用函数/出网策略改写，引擎
+只管渲染/投放/会话，不猜目标侧运行时能力。

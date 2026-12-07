@@ -15,12 +15,12 @@ use crate::{
     ui_resource_payload, ui_version,
 };
 
-/// manifest 过契约校验器 + 关键字段（P1 批次 D 15 分区版面）。
+/// manifest 过契约校验器 + 关键字段（P1 批次 D 15 分区 + 回连页 16 分区版面）。
 #[test]
 fn ui_manifest_parses_and_matches_growth_table() {
     let m = parse_ui_manifest(UI_MANIFEST_JSON).expect("UI_MANIFEST_JSON 必须过契约校验器");
     assert_eq!(m.title, "勾陈上宫天皇大帝系统");
-    assert_eq!(m.version, "0.6.0");
+    assert_eq!(m.version, "0.7.0");
     assert_eq!(
         m.nav_label.as_deref(),
         Some("勾陈系统"),
@@ -40,6 +40,7 @@ fn ui_manifest_parses_and_matches_growth_table() {
             "web_detect",
             "web_action",
             "web_flag",
+            "web_cs",
             "defense_monitor",
             "defense_traffic",
             "defense_handle",
@@ -50,7 +51,7 @@ fn ui_manifest_parses_and_matches_growth_table() {
             "defense_judge",
             "settings",
         ],
-        "分区集 = P1 批次 D 版面（顺序即导航序；WEB/防守组连续排列）"
+        "分区集 = 批次版面（顺序即导航序；WEB/防守组连续排列）"
     );
     assert_eq!(
         m.sections.iter().filter(|s| s.entry).count(),
@@ -88,6 +89,7 @@ fn ui_manifest_parses_and_matches_growth_table() {
         "web_detect",
         "web_action",
         "web_flag",
+        "web_cs",
         "settings",
     ] {
         assert_eq!(badge_of(id), "", "点亮分区 {id} 无角标");
@@ -119,9 +121,9 @@ fn ui_manifest_groups_are_consecutive() {
         }
     }
     assert_eq!(seen_groups, vec!["WEB", "防守", "配置"], "组序 = 首现序");
-    // 组内成员数（WEB 四枚 / 防守八项 / settings 独立）。
+    // 组内成员数（WEB 五枚 / 防守八项 / settings 独立）。
     let count = |name: &str| m.sections.iter().filter(|s| s.group == name).count();
-    assert_eq!(count("WEB"), 4);
+    assert_eq!(count("WEB"), 5);
     assert_eq!(count("防守"), 8);
 }
 
@@ -239,7 +241,7 @@ fn ui_snapshot_script_escapes_lt() {
 fn tools_list_is_dual_tool_partition() {
     let list = parse_tools_list(TOOLS_LIST_JSON).expect("TOOLS_LIST_JSON 必须过契约校验器");
     assert_eq!(list.len(), 2, "双工具分区：恰好 action + defense 两工具");
-    // —— 攻击翼 action（87 子动作枚举不变）——
+    // —— 攻击翼 action（95 子动作枚举不变）——
     let t = list
         .iter()
         .find(|t| t.name == "action")
@@ -354,8 +356,16 @@ fn tools_list_is_dual_tool_partition() {
             "diag_run",
             "recap_run",
             "dossier_export",
+            "cs_listen",
+            "cs_status",
+            "cs_list",
+            "cs_wait",
+            "cs_exec",
+            "cs_kill",
+            "cs_render",
+            "cs_launch",
         ],
-        "action 枚举 = 87 子动作全量（P1 八 + 批次二目标六/数据集四 + 批次 B 侦察五/探测二 + 批次 C 入口八/缴获三 + 批次 D 得分物四/通道/规则面八 + 批次三 A 执行通道一/动作五 + 批次三 B 流水线七 + 批次三 C 计划五/调度七 + 批次三 D 载荷五/脚本一/情报五 + 批次三 E 后门三/利用一 + 批次五 B 诊断一 + 批次五 C 复盘一/战报导出一）"
+        "action 枚举 = 95 子动作全量（P1 八 + 批次二目标六/数据集四 + 批次 B 侦察五/探测二 + 批次 C 入口八/缴获三 + 批次 D 得分物四/通道/规则面八 + 批次三 A 执行通道一/动作五 + 批次三 B 流水线七 + 批次三 C 计划五/调度七 + 批次三 D 载荷五/脚本一/情报五 + 批次三 E 后门三/利用一 + 批次五 B 诊断一 + 批次五 C 复盘一/战报导出一 + CS 回连八）"
     );
     // 清单自洽：description 逐子动作带说明（枚举里有名字、说明里缺席 =
     // 模型无从得知语义）。分发臂全覆盖归 tool_tests.rs（要真 PluginState）。
@@ -468,6 +478,8 @@ fn tools_list_params_are_handle_only() {
             "args",
             "baseline_id",
             "body",
+            "callback_host",
+            "callback_port",
             "capture_id",
             "claim",
             "cmd",
@@ -480,8 +492,11 @@ fn tools_list_params_are_handle_only() {
             "entry_id",
             "entry_ids",
             "exec",
+            "expect_host",
             "ext",
             "feedback",
+            "field",
+            "filename",
             "fingerprints",
             "flag_id",
             "flag_ids",
@@ -526,6 +541,7 @@ fn tools_list_params_are_handle_only() {
             "sched_id",
             "schedule",
             "selfcheck_submit",
+            "session_id",
             "shell",
             "source",
             "state",
@@ -534,7 +550,9 @@ fn tools_list_params_are_handle_only() {
             "target_ids",
             "timeout_secs",
             "title",
+            "token",
             "trigger_template",
+            "trigger_url",
             "url",
             "vars",
             "vault_alias",
@@ -1717,6 +1735,71 @@ fn ui_framework_web_flag_batch2_surface() {
     // 总览倒计时 tick（1s interval——边界到点诚实警示）。
     assert!(js.contains("本轮剩余"), "总览缺本轮剩余时间倒计时");
     assert!(js.contains("本轮已到边界"), "总览缺边界到点警示");
+}
+
+/// 回连页契约（renderWebCs 字符串钉——漂移警报）：三卡（监听 / 在册会话 /
+/// 渲染投放）+ cs 八子动作全直调 + 诚实语义钉（超时硬帽 / token 失配静默拒 /
+/// 无 flag 交付面宣言 / 触发三电平）。
+#[test]
+fn ui_framework_web_cs_surface() {
+    let js = UI_FRAMEWORK_JS;
+    // web_cs 挂真渲染器（SECTIONS 行多空格对齐——去空白比对）。
+    let normalized = js.replace(' ', "");
+    assert!(
+        normalized.contains("web_cs:{title:'回连',render:renderWebCs}"),
+        "web_cs 分区必须挂 renderWebCs"
+    );
+    // 八子动作全直调（监听/状态/清单/等新/执行/断开/渲染/投放）。
+    for action in [
+        "cs_listen",
+        "cs_status",
+        "cs_list",
+        "cs_wait",
+        "cs_exec",
+        "cs_kill",
+        "cs_render",
+        "cs_launch",
+    ] {
+        assert!(
+            js.contains(&format!("call('{action}'")),
+            "回连页缺子动作直调: {action}"
+        );
+    }
+    // 诚实语义钉。
+    assert!(
+        js.contains("页面链路 15s 硬帽"),
+        "cs_wait 表单必须声明超时硬帽（WS request 15s）"
+    );
+    assert!(
+        js.contains("token 失配静默拒"),
+        "监听卡必须声明 token 失配静默拒语义"
+    );
+    assert!(
+        js.contains("靶站无得分物时交付面是回连执行件"),
+        "投放卡必须带无 flag 交付面宣言"
+    );
+    assert!(
+        js.contains("缺省 = 按上传回显拼") || js.contains("按上传回显拼"),
+        "触发地址必须声明回显派生缺省"
+    );
+    assert!(
+        js.contains("等新回连") && js.contains("期望对端"),
+        "阻塞等新会话面（expect_host 点名）必须在场"
+    );
+    // 渲染预览只读 + 投放结果投影（上传回码/触发确认/解释器/写后验证）。
+    assert!(
+        js.contains("ta.readOnly = true"),
+        "渲染预览必须只读（文本自取投送）"
+    );
+    for key in ["upload", "trigger", "interp_ok", "probe_ok", "stager_chars"] {
+        assert!(js.contains(&format!("v.{key}")), "投放结果缺投影键: {key}");
+    }
+    // exec-drop 语义钉（落盘路径无引号 + sh/cmd 两壳）。
+    assert!(js.contains("不含引号"), "落盘路径必须声明无引号约束");
+    assert!(
+        js.contains("selectOf(['sh', 'cmd']"),
+        "拉起壳必须是 sh/cmd 两选项"
+    );
 }
 
 /// framework.css 主题形态：data-theme token + 系统偏好兜底都在。

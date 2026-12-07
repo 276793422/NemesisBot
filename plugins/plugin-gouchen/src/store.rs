@@ -186,6 +186,11 @@ impl StorePaths {
         self.data_root.join("payload_server.json")
     }
 
+    /// 回连监听状态文件（data_root/cshell.json——重启恢复上次启停态）。
+    pub fn cshell_server_file(&self) -> PathBuf {
+        self.data_root.join("cshell.json")
+    }
+
     /// 防守翼存储根（data_root 层——防守语料与操作机现场伴生，随数据集
     /// 归档不删，与 payloads 同层；批次四 A）。
     pub fn defense_dir(&self) -> PathBuf {
@@ -2099,6 +2104,36 @@ impl PayloadServerStore {
     pub fn save(path: &Path, s: &crate::model::PayloadServerState) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("分发服务状态写入失败: {e}"))?;
+        }
+        write_json_pretty(path, s)
+    }
+}
+
+/// 回连监听状态存储（`<data>/cshell.json`——PayloadServerStore 同形态）。
+pub struct CsServerStore;
+
+impl CsServerStore {
+    pub fn load(path: &Path) -> Result<Option<crate::model::CsServerState>, String> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("回连监听状态读取失败 {}: {e}", path.display()))?;
+        let s: crate::model::CsServerState = parse_json(&raw)
+            .map_err(|e| format!("回连监听状态解析失败 {}: {e}（需人工修复）", path.display()))?;
+        if s.schema_version != crate::model::CS_SERVER_SCHEMA_VERSION {
+            return Err(format!(
+                "回连监听状态 schema_version={}：本引擎只认 v{}",
+                s.schema_version,
+                crate::model::CS_SERVER_SCHEMA_VERSION
+            ));
+        }
+        Ok(Some(s))
+    }
+
+    pub fn save(path: &Path, s: &crate::model::CsServerState) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("回连监听状态写入失败: {e}"))?;
         }
         write_json_pretty(path, s)
     }

@@ -176,14 +176,14 @@ unsafe fn read_c(ptr: *const c_char) -> Option<String> {
 const TOOLS_LIST_JSON: &str = r#"[
   {
     "name": "action",
-    "description": "勾陈统一行动入口（单一工具按子动作分发：status=运行态查询；scan_start=发起扫描返回 scan_id；scan_status=查进度；scan_cancel=取消；issue_list=议题清单（过滤分页）；issue_get=议题详情；issue_feedback=反馈三值（可批量）；issue_rejudge=缓存重研判；target_list=目标花名册；target_add=接入远端目标；target_disable=禁用目标；target_enable=启用（幂等）；target_remove=移除（软删）；target_select=选定当前目标；dataset_status=数据集状态与赛后边界；dataset_init=开赛初始化（归档旧树重建）；dataset_archive=赛后归档（调度闸关）；dataset_clear=归档区清场；recon_run=结构侦察产快照；recon_list=快照清单；recon_get=快照详情；recon_diff=快照结构 diff；recon_tables=侦察数据面直读；probe_run=服务面探测（TCP 三态+banner）；probe_get=探测报告（最新+史册）；entry_add=接入入口/后门（探活绑定指纹）；entry_list=入口清单（不出 headers）；entry_get=入口详情全量；entry_update=编辑入口（绑定场变更重置探活态）；entry_probe=入口探活；entry_send=重发编辑器（只回预览）；entry_note=入口注记/认领（史≤50 条；claim 单向）；entry_delete=删除入口（硬删，缺席拒）；entry_exec=单发执行（marker 切输出；续会话）；act_list=动作清单；act_get=动作详情；act_run=动作执行（占位符+expect 判定）；act_runs=动作史清单；act_run_get=动作史详情；pipe_list=契约清单；pipe_get=契约详情；pipe_save=契约保存（非法拒存）；pipe_run=扇出执行（契约×目标）；pipe_runs=实例清单；pipe_run_get=实例详情；pipe_cancel=取消实例（步进间生效）；plan_save=计划提案（修订=重新提案批）；plan_approve=计划批准（署名）；plan_revoke=计划撤销（reason 必填）；plan_list=计划清单；schedule_save=调度草稿（保存即校验）；schedule_enable=调度启用（计划须已批）；schedule_disable=调度禁用；schedule_remove=调度移除（启用中拒）；schedule_list=调度清单+调度器状态；schedule_get=调度详情（编辑面预填）；schedule_run_now=手动立即发车；capture_add=缴获入库（base64；≤256KB）；capture_list=缴获清单（按目标）；capture_confirm=缴获确认转入口；flag_add=得分物登记（去重）；flag_list=台账（过滤+状态计数）；flag_submit=提交计分平台（批量，回执预览随单返回）；flag_backfill=人工回填平台裁定进台账；channel_get=提交通道读取；channel_set=通道配置（url/body 带 {flag}）；channel_test=试提交自检；rule_test=规则试跑（缺席=当前合并集）；rule_stats=规则调优统计（命中/误报/加白账面）；payload_add=载荷入库（内容寻址；obf=none|b64|xor 形态掩护非加密；同 id 覆盖）；payload_list=载荷清单；payload_remove=载荷移除（引用计数删 blob）；payload_serve=分发启停（重启恢复）；payload_status=分发状态（实际口/token/窗口清单）；script_run=本地脚本执行（解释器跑通）；intel_add=情报入库（同 id 覆盖）；intel_list=情报清单；intel_search=情报检索（子串扫全字段）；intel_match=指纹匹配（按命中降序）；intel_remove=情报移除；lang_list=后门语言包清单；bd_site_eval=落点机械评估（webroot/可写/临时排序）；bd_deploy=后门部署（写入+探活回读）；capture_leverage=缴获利用候选（LLM/机械兜底）；diag_run=失败流水线诊断巡检（机械首坏步先行；AI 臂根因假设+契约修订提案；提案永不自动应用）；recap_run=赛后复盘（机械统计直出；LLM 叙事事后非实时；无模型回落）；dossier_export=战报导出（自包含目录七件套；只读复制不覆盖）)",
+    "description": "勾陈统一行动入口（单一工具按子动作分发：status=运行态查询；scan_start=发起扫描（回 scan_id）；scan_status=查进度；scan_cancel=取消扫描；issue_list=议题清单；issue_get=议题详情；issue_feedback=反馈三值（可批量）；issue_rejudge=缓存重研判；target_list=目标花名册；target_add=接入远端目标；target_disable=禁用目标；target_enable=启用目标；target_remove=移除目标（软删）；target_select=选定当前目标；dataset_status=数据集状态与赛后边界；dataset_init=开赛初始化（归档旧树重建）；dataset_archive=赛后归档；dataset_clear=归档区清场；recon_run=结构侦察产快照；recon_list=快照清单；recon_get=快照详情；recon_diff=快照结构比对；recon_tables=侦察数据面直读；probe_run=服务面探测（TCP 三态+banner）；probe_get=探测报告；entry_add=接入入口/后门（探活绑定指纹）；entry_list=入口清单；entry_get=入口详情全量；entry_update=编辑入口；entry_probe=入口探活；entry_send=重发编辑器；entry_note=入口注记/认领；entry_delete=删除入口；entry_exec=入口单发执行（marker 切输出）；act_list=动作清单；act_get=动作详情；act_run=动作执行（占位符+expect 判定）；act_runs=动作史清单；act_run_get=动作史详情；pipe_list=契约清单；pipe_get=契约详情；pipe_save=契约保存；pipe_run=契约扇出执行；pipe_runs=实例清单；pipe_run_get=实例详情；pipe_cancel=取消实例；plan_save=计划提案；plan_approve=计划批准；plan_revoke=计划撤销；plan_list=计划清单；schedule_save=调度草稿；schedule_enable=调度启用；schedule_disable=调度禁用；schedule_remove=调度移除；schedule_list=调度清单+调度器态；schedule_get=调度详情；schedule_run_now=手动立即发车；capture_add=缴获入库（base64 ≤256KB）；capture_list=缴获清单；capture_confirm=缴获确认转入口；flag_add=得分物登记（去重）；flag_list=得分物台账；flag_submit=提交计分平台（回执预览随单返回）；flag_backfill=人工回填平台裁定；channel_get=提交通道读取；channel_set=通道配置；channel_test=试提交自检；rule_test=规则试跑；rule_stats=规则调优统计；payload_add=载荷入库（obf 掩护非加密；同 id 覆盖）；payload_list=载荷清单；payload_remove=载荷移除；payload_serve=载荷分发启停；payload_status=分发状态（实际口/token/窗口）；script_run=本地脚本执行；intel_add=情报入库；intel_list=情报清单；intel_search=情报检索；intel_match=指纹匹配；intel_remove=情报移除；lang_list=后门语言包清单；bd_site_eval=落点机械评估；bd_deploy=后门部署（写入+探活回读）；capture_leverage=缴获利用候选；diag_run=失败流水线诊断巡检；recap_run=赛后复盘；dossier_export=战报导出（自包含目录）；cs_listen=回连监听启停（欲态真相源重启恢复；启用臂同步接管回实际在位口）；cs_status=回连监听状态（在位口/token/会话/拒绝诊断）；cs_list=在册回连会话清单；cs_wait=等新会话回连（入册序判新；超时不猜成功）；cs_exec=会话内单发执行（GC1 帧；session_id 缺席=唯一在册；断链出册）；cs_kill=断开会话；cs_render=回连执行件渲染（产出文本供自定义投送）；cs_launch=回连执行件投放（url=http-drop 上传投送+触发；entry_id+path=exec-drop 写入+脱管拉起）)",
     "parameters": {
       "type": "object",
       "properties": {
         "action": {
           "type": "string",
           "description": "子动作名",
-          "enum": ["status", "scan_start", "scan_status", "scan_cancel", "issue_list", "issue_get", "issue_feedback", "issue_rejudge", "target_list", "target_add", "target_disable", "target_enable", "target_remove", "target_select", "dataset_status", "dataset_init", "dataset_archive", "dataset_clear", "recon_run", "recon_list", "recon_get", "recon_diff", "recon_tables", "probe_run", "probe_get", "entry_add", "entry_list", "entry_get", "entry_update", "entry_probe", "entry_send", "entry_note", "entry_delete", "entry_exec", "act_list", "act_get", "act_run", "act_runs", "act_run_get", "pipe_list", "pipe_get", "pipe_save", "pipe_run", "pipe_runs", "pipe_run_get", "pipe_cancel", "plan_save", "plan_approve", "plan_revoke", "plan_list", "schedule_save", "schedule_enable", "schedule_disable", "schedule_remove", "schedule_list", "schedule_get", "schedule_run_now", "capture_add", "capture_list", "capture_confirm", "flag_add", "flag_list", "flag_submit", "flag_backfill", "channel_get", "channel_set", "channel_test", "rule_test", "rule_stats", "payload_add", "payload_list", "payload_remove", "payload_serve", "payload_status", "script_run", "intel_add", "intel_list", "intel_search", "intel_match", "intel_remove", "lang_list", "bd_site_eval", "bd_deploy", "capture_leverage", "diag_run", "recap_run", "dossier_export"]
+          "enum": ["status", "scan_start", "scan_status", "scan_cancel", "issue_list", "issue_get", "issue_feedback", "issue_rejudge", "target_list", "target_add", "target_disable", "target_enable", "target_remove", "target_select", "dataset_status", "dataset_init", "dataset_archive", "dataset_clear", "recon_run", "recon_list", "recon_get", "recon_diff", "recon_tables", "probe_run", "probe_get", "entry_add", "entry_list", "entry_get", "entry_update", "entry_probe", "entry_send", "entry_note", "entry_delete", "entry_exec", "act_list", "act_get", "act_run", "act_runs", "act_run_get", "pipe_list", "pipe_get", "pipe_save", "pipe_run", "pipe_runs", "pipe_run_get", "pipe_cancel", "plan_save", "plan_approve", "plan_revoke", "plan_list", "schedule_save", "schedule_enable", "schedule_disable", "schedule_remove", "schedule_list", "schedule_get", "schedule_run_now", "capture_add", "capture_list", "capture_confirm", "flag_add", "flag_list", "flag_submit", "flag_backfill", "channel_get", "channel_set", "channel_test", "rule_test", "rule_stats", "payload_add", "payload_list", "payload_remove", "payload_serve", "payload_status", "script_run", "intel_add", "intel_list", "intel_search", "intel_match", "intel_remove", "lang_list", "bd_site_eval", "bd_deploy", "capture_leverage", "diag_run", "recap_run", "dossier_export", "cs_listen", "cs_status", "cs_list", "cs_wait", "cs_exec", "cs_kill", "cs_render", "cs_launch"]
         },
         "profile_id": {
           "type": "string",
@@ -303,7 +303,7 @@ const TOOLS_LIST_JSON: &str = r#"[
         },
         "cmd": {
           "type": "string",
-          "description": "entry_exec 必填：要执行的命令（≤8192 字符）；act_run/pipe_run 可选：exec 步 {cmd} 占位符的命令值"
+          "description": "entry_exec 必填：要执行的命令（≤8192 字符）；act_run/pipe_run 可选：exec 步 {cmd} 占位符的命令值；cs_exec 必填：会话内单发命令（≤512 字符单行——多命令用 && / ; 串接）"
         },
         "cookies": {
           "type": "object",
@@ -397,7 +397,7 @@ const TOOLS_LIST_JSON: &str = r#"[
         },
         "timeout_secs": {
           "type": "integer",
-          "description": "channel_set 可选：提交超时秒（0=缺省 15；帽 60）；entry_exec/act_run/pipe_run 可选：单请求总超时秒（缺省 15，1..=60）；script_run 可选：脚本墙钟预算秒（缺省 30）；bd_deploy 可选：写入+探活单请求超时秒（缺省 15，1..=60）"
+          "description": "channel_set 可选：提交超时秒（0=缺省 15；帽 60）；entry_exec/act_run/pipe_run 可选：单请求总超时秒（缺省 15，1..=60）；script_run 可选：脚本墙钟预算秒（缺省 30）；bd_deploy 可选：写入+探活单请求超时秒（缺省 15，1..=60）；cs_exec 可选：单命令超时秒（缺省 15，1..=120）；cs_launch exec-drop 可选：写入/探活/拉起单请求超时秒（缺省 15，1..=60）"
         },
         "selfcheck_submit": {
           "type": "boolean",
@@ -445,11 +445,11 @@ const TOOLS_LIST_JSON: &str = r#"[
         },
         "enabled": {
           "type": "boolean",
-          "description": "payload_serve 必填：分发服务欲态（true=启用 false=停登——supervisor 下个周期生效）"
+          "description": "payload_serve/cs_listen 必填：监听服务欲态（true=启用 false=停登——supervisor 下个周期生效；cs_listen 停登只解除监听，在册会话保留）"
         },
         "port": {
           "type": "integer",
-          "description": "payload_serve 可选：监听口（缺省=上次配置或默认口；0=系统临时口——实际口以 payload_status 为准）"
+          "description": "payload_serve 可选：监听口（缺省=上次配置或默认口；0=系统临时口——实际口以 payload_status 为准）；cs_listen 可选：回连监听口（缺省=上次配置或 4444；0 拒绝——执行件回连地址要写死口）"
         },
         "interp": {
           "type": "string",
@@ -482,11 +482,11 @@ const TOOLS_LIST_JSON: &str = r#"[
         },
         "lang": {
           "type": "string",
-          "description": "bd_deploy 必填：语言包名（language/<lang>/bd.tmpl 已部署形态；lang_list 列出）"
+          "description": "bd_deploy 必填：语言包名（language/<lang>/bd.tmpl 已部署形态；lang_list 列出）；cs_render/cs_launch 必填：回连执行件语言包（language/<lang>/cs.tmpl；投放形态见 lang_list.cs_modes）"
         },
         "path": {
           "type": "string",
-          "description": "bd_deploy 必填：落点绝对路径（≤256 字符；经执行通道以 base64 写入）"
+          "description": "bd_deploy 必填：落点绝对路径（≤256 字符；经执行通道以 base64 写入）；cs_launch exec-drop 必填：目标侧落盘路径（与 entry_id 同给；无引号/换行）"
         },
         "pass": {
           "type": "string",
@@ -494,7 +494,39 @@ const TOOLS_LIST_JSON: &str = r#"[
         },
         "shell": {
           "type": "string",
-          "description": "bd_deploy 可选：执行通道壳（sh/cmd，缺省 sh）"
+          "description": "bd_deploy 可选：执行通道壳（sh/cmd，缺省 sh）；cs_launch exec-drop 可选：目标侧命令解释器（sh/cmd，缺省 sh）"
+        },
+        "session_id": {
+          "type": "string",
+          "description": "cs_exec/cs_kill 可选：回连会话 id（缺席=唯一在册会话；多个在册时必须点名——cs_list 查清单）"
+        },
+        "expect_host": {
+          "type": "string",
+          "description": "cs_wait 可选：对端 IP 精确匹配（多目标同时回连时点名；缺席=任一新会话）"
+        },
+        "callback_host": {
+          "type": "string",
+          "description": "cs_render/cs_launch 可选：执行件回连地址（字面 IP/域名；缺席=按当前目标路由探测操作机出口 IP——域名/异网段目标须显式给）"
+        },
+        "callback_port": {
+          "type": "integer",
+          "description": "cs_render/cs_launch 可选：执行件回连口（缺席=监听在位口/配置口/缺省 4444）"
+        },
+        "token": {
+          "type": "string",
+          "description": "cs_render/cs_launch 可选：回连预共享 token（8..=64 字符字母数字 _ -；缺席=监听状态文件 token）"
+        },
+        "filename": {
+          "type": "string",
+          "description": "cs_launch http-drop 可选：执行件落盘文件名（≤64 字符，无路径分隔/引号；缺席=gc_<md5前8><扩展名>）"
+        },
+        "field": {
+          "type": "string",
+          "description": "cs_launch http-drop 可选：上传面文件字段名（≤64 字符字母数字 _ . -；缺席 f）"
+        },
+        "trigger_url": {
+          "type": "string",
+          "description": "cs_launch http-drop 可选：触发地址（http(s)；缺席=上传面回显落盘相对路径 > 同目录+文件名推导）"
         }
       },
       "required": ["action"]
@@ -1758,6 +1790,142 @@ fn tool_capture_leverage(
     }
 }
 
+// -- 回连控制面（CS——反弹执行件监听/会话/投放） -------------------------------
+
+fn tool_cs_listen(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        let enabled = args
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| "缺少必填布尔参数: enabled".to_string())?;
+        let port = match args.get("port").and_then(|v| v.as_u64()) {
+            None => None,
+            Some(raw) => Some(u16::try_from(raw).map_err(|_| format!("port 超出 u16 域: {raw}"))?),
+        };
+        let mut v = st.engine.cs_listen(enabled, port)?;
+        // 启用臂同步补一次 supervisor tick——返回面直接带实际在位口（工具
+        // 进程内无 supervisor 线程时也诚实）。
+        if enabled {
+            st.engine.cs_server_tick();
+            let status = st.engine.cs_status().unwrap_or(serde_json::Value::Null);
+            v["serving"] = status["serving"].clone();
+            v["actual_port"] = status["port"].clone();
+            v["bind_err"] = status["bind_err"].clone();
+        }
+        Ok(v)
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_cs_status(st: &PluginState) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.cs_status() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_cs_list(st: &PluginState) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.cs_list() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_cs_wait(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        st.engine.cs_wait(
+            args.get("timeout_secs").and_then(|v| v.as_u64()),
+            opt_str(args, "expect_host")?,
+        )
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_cs_exec(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        st.engine.cs_exec(
+            opt_str(args, "session_id")?,
+            req_str(args, "cmd")?,
+            args.get("timeout_secs").and_then(|v| v.as_u64()),
+        )
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_cs_kill(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match opt_str(args, "session_id").and_then(|id| st.engine.cs_kill(id)) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_cs_render(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        let callback_port = match args.get("callback_port").and_then(|v| v.as_u64()) {
+            None => None,
+            Some(raw) => {
+                Some(u16::try_from(raw).map_err(|_| format!("callback_port 超出 u16 域: {raw}"))?)
+            }
+        };
+        st.engine.cs_render(
+            req_str(args, "lang")?,
+            opt_str(args, "callback_host")?,
+            callback_port,
+            opt_str(args, "token")?,
+        )
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_cs_launch(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        let callback_port = match args.get("callback_port").and_then(|v| v.as_u64()) {
+            None => None,
+            Some(raw) => {
+                Some(u16::try_from(raw).map_err(|_| format!("callback_port 超出 u16 域: {raw}"))?)
+            }
+        };
+        st.engine.cs_launch(engine::cshell::CsLaunchSpec {
+            lang: req_str(args, "lang")?,
+            callback_host: opt_str(args, "callback_host")?,
+            callback_port,
+            token: opt_str(args, "token")?,
+            url: opt_str(args, "url")?,
+            field: opt_str(args, "field")?,
+            filename: opt_str(args, "filename")?,
+            trigger_url: opt_str(args, "trigger_url")?,
+            entry_id: opt_str(args, "entry_id")?,
+            path: opt_str(args, "path")?,
+            shell: opt_str(args, "shell")?,
+            timeout_secs: args.get("timeout_secs").and_then(|v| v.as_u64()),
+        })
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
 fn tool_diag_run(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
     use native_plugin::NpToolResult;
     match req_str(args, "run_id").and_then(|id| st.engine.diag_run(id)) {
@@ -2072,6 +2240,14 @@ fn tool_action(st: &PluginState, args_json: &str) -> native_plugin::NpToolResult
         "diag_run" => tool_diag_run(st, &parsed),
         "recap_run" => tool_recap_run(st, &parsed),
         "dossier_export" => tool_dossier_export(st, &parsed),
+        "cs_listen" => tool_cs_listen(st, &parsed),
+        "cs_status" => tool_cs_status(st),
+        "cs_list" => tool_cs_list(st),
+        "cs_wait" => tool_cs_wait(st, &parsed),
+        "cs_exec" => tool_cs_exec(st, &parsed),
+        "cs_kill" => tool_cs_kill(st, &parsed),
+        "cs_render" => tool_cs_render(st, &parsed),
+        "cs_launch" => tool_cs_launch(st, &parsed),
         "" => {
             const ACTIONS: &[&str] = &[
                 "status",
@@ -2161,6 +2337,14 @@ fn tool_action(st: &PluginState, args_json: &str) -> native_plugin::NpToolResult
                 "diag_run",
                 "recap_run",
                 "dossier_export",
+                "cs_listen",
+                "cs_status",
+                "cs_list",
+                "cs_wait",
+                "cs_exec",
+                "cs_kill",
+                "cs_render",
+                "cs_launch",
             ];
             NpToolResult::err(format!(
                 "缺少 action 参数（{} 子动作：{}）",
@@ -2173,7 +2357,7 @@ fn tool_action(st: &PluginState, args_json: &str) -> native_plugin::NpToolResult
 }
 
 /// 工具分发（裸名；前缀在宿主侧拼装，插件内只见裸名）。
-/// 双工具分区纪律（2026-12-07 批次四 D1 拍板）：attack 面 `action`（83 子
+/// 双工具分区纪律（2026-12-07 批次四 D1 拍板）：attack 面 `action`（95 子
 /// 动作）+ defense 面 `defense`（防守子动作独立生长——description 4000 字
 /// 节帽装不下双翼全集，分区利于模型选型）；其余裸名一律诚实拒绝。
 fn dispatch_tool(st: &PluginState, name: &str, args: &str) -> native_plugin::NpToolResult {
@@ -2868,7 +3052,7 @@ pub unsafe extern "C" fn np_plugin_name() -> *mut c_char {
 /// 分区 id 同时是页面 hash 路由键与 `ui/framework.js` SECTIONS 注册表键
 /// ——两处必须同步（ui_tests 钉住）。
 const UI_MANIFEST_JSON: &str = r#"{
-  "version": "0.6.0",
+  "version": "0.7.0",
   "title": "勾陈上宫天皇大帝系统",
   "nav_label": "勾陈系统",
   "ui_tool_scope": "write",
@@ -2879,6 +3063,7 @@ const UI_MANIFEST_JSON: &str = r#"{
     {"id": "web_detect", "label": "检测研判", "icon": "⚖", "group": "WEB"},
     {"id": "web_action", "label": "攻击行动", "icon": "⚔", "group": "WEB"},
     {"id": "web_flag", "label": "得分物", "icon": "⚑", "group": "WEB"},
+    {"id": "web_cs", "label": "回连", "icon": "☎", "group": "WEB"},
     {"id": "defense_monitor", "label": "文件监控", "icon": "◉", "group": "防守", "badge": ""},
     {"id": "defense_traffic", "label": "流量与日志", "icon": "≋", "group": "防守", "badge": ""},
     {"id": "defense_handle", "label": "处置", "icon": "✚", "group": "防守", "badge": ""},

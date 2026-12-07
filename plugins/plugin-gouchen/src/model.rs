@@ -136,6 +136,15 @@ pub mod event_type {
     pub const FLAG_SUBMITTED: &str = "flag.submitted";
     /// 人工回填（裁定归平台——操作员把平台裁定写回台账的审计面）。
     pub const FLAG_BACKFILLED: &str = "flag.backfilled";
+    /// 回连监听服务状态迁移（监听起/停/急停解绑——审计面）。
+    pub const CS_SERVER: &str = "cs.server";
+    /// 回连会话建立（反弹执行件完成回连握手——token 校验过、身份行入册）。
+    pub const CS_CONNECTED: &str = "cs.connected";
+    /// 回连会话关闭（killed=操作员断开 / transport=传输断裂 / closed=对端
+    /// 先断——审计面）。
+    pub const CS_CLOSED: &str = "cs.closed";
+    /// 回连执行件投放（cs_launch——模式/语言/落点留痕；不含执行件内容）。
+    pub const CS_LAUNCHED: &str = "cs.launched";
     /// 调度发车成功（批次 C——发车留痕：sched_id/kind/plan_id/round/结果摘要）。
     pub const SCHED_FIRED: &str = "sched.fired";
     /// 调度发车失败（计划闸拒绝 / pipe_run 前置臂拒绝——错误原文进 payload）。
@@ -2610,6 +2619,93 @@ pub fn script_ext_valid(ext: &str) -> Result<(), String> {
 }
 
 pub const PAYLOAD_SERVER_SCHEMA_VERSION: u32 = 1;
+
+// ---------------------------------------------------------------------------
+// 回连监听（CS——反弹执行件回连的接受面；flag 之外的第二种交付物：
+// 靶站无得分物时，交付物 = 会话控制面）
+// ---------------------------------------------------------------------------
+
+/// 回连监听服务状态（`<data>/cshell.json`——重启恢复上次启停态，payload_server
+/// 同形态）。会话是活连接资源——进程内存态不落盘（重启丢会话 = 诚实边界；
+/// 执行件仍在目标侧，重触发即重建会话）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CsServerState {
+    pub schema_version: u32,
+    pub enabled: bool,
+    pub port: u16,
+    /// 回连预共享 token（执行件问候行首段比对——监听面不被网络扫描器白嫖；
+    /// 首次启用生成，状态文件在场即复用；轮换 = 手删该文件后重新 cs_listen）。
+    #[serde(default)]
+    pub token: String,
+}
+
+pub const CS_SERVER_SCHEMA_VERSION: u32 = 1;
+/// 回连监听缺省口。
+pub const CS_DEFAULT_PORT: u16 = 4444;
+/// cs_exec 命令字符帽（控制面短句——超帽走脚本缝/payload 通道）。
+pub const CS_CMD_CHARS_CAP: usize = 512;
+/// cs_exec 回读输出字符帽（会话预览面——整量取证走 entry_exec/缴获链）。
+pub const CS_EXEC_OUTPUT_CAP: usize = 4096;
+/// 问候行字符帽（身份行是单行短串——超帽截断）。
+pub const CS_GREETING_CHARS_CAP: usize = 256;
+/// cs_wait 等待窗帽（秒——执行件触发到回连通常亚秒级）。
+pub const CS_WAIT_CAP_SECS: u64 = 120;
+/// cs_exec 单命令超时帽（秒——交互命令不是长任务承载面）。
+pub const CS_EXEC_TIMEOUT_CAP_SECS: u64 = 120;
+/// 活会话数帽（连接资源上限——超帽拒新会话不挤占既有）。
+pub const CS_SESSIONS_CAP: usize = 16;
+/// 握手并发帽（问候 8s 窗内同时在途的连接数——线程数上限，防握手洪泛）。
+pub const CS_HANDSHAKE_CAP: usize = 32;
+/// 问候行魔数（协议版本段——`GC1 <token> <identity>`）。
+pub const CS_MAGIC_GREETING: &str = "GC1";
+/// 结果帧头魔数（`GC2 <exit_code> <output_len>\n` + output_len 字节输出——
+/// 长度前缀切帧，输出正文不含协议标记，命令输出再像协议也不会误切）。
+pub const CS_MAGIC_FRAME: &str = "GC2";
+/// 结果帧头行字节帽（`GC2 <i64> <u32>\n` 远小于此——超帽 = 异端）。
+pub const CS_FRAME_HEADER_BYTES_CAP: usize = 64;
+/// 结果帧长度字段合法上限（字节——执行件自帽同值；超帽 = 异端断链）。
+pub const CS_FRAME_OUTPUT_BYTES_MAX: u64 = 65536;
+/// cs_exec 回读输出保留字节帽（帽内字节进 UTF-8 lossy 转换后再按
+/// 字符帽裁——多字节字符不被字符帽截成乱码的前提是字节窗够宽）。
+pub const CS_FRAME_KEEP_BYTES: usize = CS_EXEC_OUTPUT_CAP * 4;
+
+// ---------------------------------------------------------------------------
+// 回连执行件语言包（cs.tmpl——占位符契约与投放形态单一真相源）
+// ---------------------------------------------------------------------------
+
+/// 回连执行件模板文件名（`<config>/language/<lang>/cs.tmpl`——与 bd/gd
+/// 同目录约定；三件不同文件名不同标记）。
+pub const CS_TEMPLATE_FILE: &str = "cs.tmpl";
+/// cs.tmpl 占位符全集（渲染器只认这三枚——其余 `{ident}` 形态 loud 拒）。
+pub const CS_PLACEHOLDERS: [&str; 3] = ["callback_host", "callback_port", "token"];
+
+/// 回连执行件投放形态词表。
+pub mod cs_launch_mode {
+    /// http-drop：multipart 投送执行件到无校验上传面 + GET 触发（执行件
+    /// 由 Web 容器解析运行——php/jsp/asp/aspx）。
+    pub const HTTP_DROP: &str = "http-drop";
+    /// exec-drop：经执行通道写入目标侧 + 后台脱管拉起（bash/python/node/
+    /// php/powershell——已有命令执行面时的进程形态；不占 Web worker）。
+    pub const EXEC_DROP: &str = "exec-drop";
+    /// 全量词表（测试消费——新形态落表即被 CS_LANG_LAUNCH 全量扫描钉住）。
+    #[cfg(test)]
+    pub const ALL: [&str; 2] = [HTTP_DROP, EXEC_DROP];
+}
+
+/// 语言包 → 回连执行件投放形态 + 文件扩展（cs_launch 投放臂查表；
+/// 未列语言 = 该包无 cs.tmpl 或不适用投放臂，诚实拒）。`bash` 包是
+/// bash 方言执行件（`/dev/tcp` 回连）——dash/sh 无 `/dev/tcp`，包名点名
+/// 解释器（exec-drop 拉起形态 `nohup bash '<path>' &`）。
+pub const CS_LANG_LAUNCH: [(&str, &str, &[&str]); 8] = [
+    ("php", ".php", &["http-drop", "exec-drop"]),
+    ("jsp", ".jsp", &["http-drop"]),
+    ("asp", ".asp", &["http-drop"]),
+    ("aspx", ".aspx", &["http-drop"]),
+    ("python", ".py", &["exec-drop"]),
+    ("node", ".js", &["exec-drop"]),
+    ("bash", ".sh", &["exec-drop"]),
+    ("powershell", ".ps1", &["exec-drop"]),
+];
 
 /// 分发服务持久化状态（data_root/payload_server.json）——重启恢复上次
 /// 启停态（enabled=true → supervisor 接管监听）；token/knock_token 首次

