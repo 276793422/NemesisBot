@@ -88,6 +88,12 @@ pub enum BridgeFrame {
         /// 本机网卡地址清单（同网段直连仲裁用）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         addresses: Option<Vec<String>>,
+        /// 自报职能清单（专业职能框架 slug，family[:spec]；缺省/缺键 = 未宣告）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        professions: Option<Vec<String>>,
+        /// 自报档位（role_tier 口径 mini/normal/big；缺省/缺键 = 未宣告）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tier: Option<String>,
     },
     /// 设备心跳（30s 一跳；服务端回 `Pong`）。
     Heartbeat,

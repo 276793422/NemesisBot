@@ -30,6 +30,8 @@ fn frame_round_trip_all_variants() {
             node_type: None,
             rpc_port: None,
             addresses: None,
+            professions: None,
+            tier: None,
         },
         // 二期形态：集群身份齐备。
         BridgeFrame::BridgeHello {
@@ -46,6 +48,8 @@ fn frame_round_trip_all_variants() {
             node_type: Some("agent".to_string()),
             rpc_port: Some(21949),
             addresses: Some(vec!["192.168.1.10".to_string()]),
+            professions: Some(vec!["dev:cpp".to_string()]),
+            tier: Some("big".to_string()),
         },
         BridgeFrame::Heartbeat,
         BridgeFrame::BridgeClose {
@@ -134,6 +138,8 @@ fn frame_tag_is_snake_case_type_field() {
         node_type: None,
         rpc_port: None,
         addresses: None,
+        professions: None,
+        tier: None,
     })
     .unwrap();
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -763,6 +769,8 @@ fn sample_identity(node_id: &str) -> BridgeClusterIdentity {
         node_type: "agent".to_string(),
         rpc_port: 21949,
         addresses: vec!["10.0.0.5".to_string()],
+        professions: vec![],
+        tier: None,
     }
 }
 
@@ -776,6 +784,8 @@ fn legacy_hello_without_cluster_fields_still_decodes() {
     let BridgeFrame::BridgeHello {
         cluster_node_id,
         rpc_port,
+        professions,
+        tier,
         ..
     } = frame
     else {
@@ -783,6 +793,43 @@ fn legacy_hello_without_cluster_fields_still_decodes() {
     };
     assert_eq!(cluster_node_id, None);
     assert_eq!(rpc_port, None);
+    assert_eq!(professions, None);
+    assert_eq!(tier, None);
+}
+
+#[test]
+fn hello_professions_and_tier_decode_and_roundtrip() {
+    // BUG-20261207-032：hello 携带职能/档位（桥身份链路第三环节的 wire 面）。
+    let frame = BridgeFrame::BridgeHello {
+        token: "t".into(),
+        node_id: "bridge-x".into(),
+        name: "X".into(),
+        version: "0.1.0".into(),
+        cluster_node_id: Some("node-x".into()),
+        cluster_name: Some("远端机".into()),
+        role: Some("worker".into()),
+        category: Some("general".into()),
+        tags: Some(vec![]),
+        capabilities: Some(vec![]),
+        node_type: Some("agent".into()),
+        rpc_port: Some(21949),
+        addresses: Some(vec![]),
+        professions: Some(vec!["dev:cpp".into()]),
+        tier: Some("big".into()),
+    };
+    let text = encode_frame(&frame).unwrap();
+    let decoded = decode_frame(&text).expect("新字段可解码");
+    let BridgeFrame::BridgeHello {
+        professions, tier, ..
+    } = decoded
+    else {
+        panic!("期望 BridgeHello");
+    };
+    assert_eq!(
+        professions.as_deref(),
+        Some(["dev:cpp".to_string()].as_slice())
+    );
+    assert_eq!(tier.as_deref(), Some("big"));
 }
 
 #[test]

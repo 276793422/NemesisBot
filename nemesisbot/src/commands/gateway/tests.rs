@@ -5950,6 +5950,8 @@ fn write_peers_toml(home: &std::path::Path, node_role: &str) {
              role = \"worker\"\n\
              category = \"general\"\n\
              tags = [\"rust\"]\n\
+             professions = [\"dev:cpp\"]\n\
+             tier = \"big\"\n\
              \n\
              [peers.cov-peer-empty]\n\
              name = \"EmptyAddr\"\n\
@@ -6029,6 +6031,10 @@ async fn init_cluster_disabled_builds_wiring_and_loads_static_peers() {
         .expect("peer");
     assert_eq!(peer.base.name, "CovPeerOne");
     assert_eq!(peer.base.category, "general");
+    // BUG-20261207-032 同族：静态声明 professions/tier 必须装载进注册表
+    // （PeerConfig schema 明言支持手工声明；此前装载器不读）。
+    assert_eq!(peer.professions, vec!["dev:cpp".to_string()]);
+    assert_eq!(peer.tier.as_deref(), Some("big"));
 }
 
 #[cfg(all(

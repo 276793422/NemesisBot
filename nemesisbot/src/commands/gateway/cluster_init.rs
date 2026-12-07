@@ -405,6 +405,25 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                             .collect()
                     })
                     .unwrap_or_default();
+                // 静态声明职能/档位（BUG-20261207-032：PeerConfig schema
+                // 明言 [peers.X] 手工声明远端职能/档位走这两个键；此前装载
+                // 器不读 = 声明面存在消费面缺失）。形态同 tags：trim + 滤空；
+                // 非法 slug 由 matcher 精确匹配天然不命中（不另设校验闸）。
+                let professions: Vec<String> = val
+                    .get("professions")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let tier = val
+                    .get("tier")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 if addr.is_empty() {
                     continue;
                 }
@@ -435,7 +454,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                     "[Gateway] Loading static peer: {} ({}) addr={} rpc_port={}",
                     name, peer_id, addr, rpc_port
                 );
-                cluster.handle_discovered_node(
+                cluster.handle_discovered_node_ex(
                     &peer_id,
                     name,
                     addresses,
@@ -445,6 +464,15 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                     tags,
                     vec![],
                     "unknown",
+                    professions,
+                    tier,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "",
                 );
                 // Mark as static/configured so flaky UDP discovery
                 // (e.g. multi-node on one device) can't take it

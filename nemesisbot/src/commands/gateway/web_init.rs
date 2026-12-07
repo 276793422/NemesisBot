@@ -334,6 +334,8 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
                         "category": "general",
                         "capabilities": [],
                         "node_type": "agent",
+                        "professions": members_cluster.professions(),
+                        "tier": members_cluster.tier(),
                     })];
                     for n in members_cluster.list_nodes() {
                         let port = n
@@ -365,6 +367,8 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
                             "category": n.base.category,
                             "capabilities": n.capabilities,
                             "node_type": n.node_type,
+                            "professions": n.professions,
+                            "tier": n.tier,
                         }));
                     }
                     serde_json::json!({ "members": members })

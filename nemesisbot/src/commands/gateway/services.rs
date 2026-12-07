@@ -1034,6 +1034,8 @@ pub(crate) async fn init_services(
                     node_type: c.node_type().to_string(),
                     rpc_port,
                     addresses: c.get_all_local_ips(),
+                    professions: c.professions(),
+                    tier: c.tier(),
                 })
             }
         });

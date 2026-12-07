@@ -31,6 +31,8 @@ fn identity(node_id: &str, rpc_port: u16) -> BridgeClusterIdentity {
         node_type: "agent".to_string(),
         rpc_port,
         addresses: vec!["10.0.0.5".to_string()],
+        professions: vec!["dev:cpp".to_string()],
+        tier: Some("big".to_string()),
     }
 }
 
@@ -68,6 +70,10 @@ fn online_registers_cluster_node_with_full_identity() {
     assert_eq!(peer.node_type, "agent");
     assert!(peer.addresses.contains(&"10.0.0.5".to_string()));
     assert!(peer.is_online(), "注册即 Online（发现语义）");
+    // 职能/档位透传（BUG-20261207-032：ex 签名携带，registry 可查——
+    // profession matcher 硬条件与 tier 闸的数据源）。
+    assert_eq!(peer.professions, vec!["dev:cpp".to_string()]);
+    assert_eq!(peer.tier.as_deref(), Some("big"));
 }
 
 #[test]

@@ -83,6 +83,8 @@ async fn connect_device(
         node_type: None,
         rpc_port: None,
         addresses: None,
+        professions: None,
+        tier: None,
     };
     ws.send(TungMessage::Text(encode_frame(&hello).unwrap().into()))
         .await

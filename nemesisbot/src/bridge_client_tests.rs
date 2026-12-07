@@ -1240,6 +1240,8 @@ async fn test_cluster_identity_carried_in_hello() {
         node_type: "agent".to_string(),
         rpc_port: 12345,
         addresses: vec!["192.168.1.10".to_string()],
+        professions: vec![],
+        tier: None,
     });
     let client = spawn_client(params, relay_port);
     let mut ws = relay_ws_of(relay_accept).await;

@@ -472,6 +472,8 @@ async fn agt_connect_device(
         node_type: None,
         rpc_port: None,
         addresses: None,
+        professions: None,
+        tier: None,
     };
     ws.send(TungMessage::Text(encode_frame(&hello).unwrap().into()))
         .await
@@ -561,6 +563,8 @@ async fn agt_bridge_hello_cluster_identity_assembles_snapshot() {
         node_type: Some("agent".to_string()),
         rpc_port: Some(22000),
         addresses: Some(vec!["10.0.0.9:22000".to_string()]),
+        professions: Some(vec!["dev:rust".to_string()]),
+        tier: Some("normal".to_string()),
     };
     ws.send(TungMessage::Text(encode_frame(&hello).unwrap().into()))
         .await
@@ -605,6 +609,8 @@ async fn agt_bridge_upstream_frame_ladder() {
             node_type: None,
             rpc_port: None,
             addresses: None,
+            professions: None,
+            tier: None,
         },
     )
     .await;

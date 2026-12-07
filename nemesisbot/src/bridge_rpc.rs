@@ -482,9 +482,25 @@ impl DeviceBridgeRpc {
                 .and_then(|v| v.as_str())
                 .unwrap_or("agent")
                 .to_string();
+            // 职能/档位随 member_sync 透传（BUG-20261207-032：此前解析面
+            // 无此二键，桥接 worker 在设备侧 registry 恒无职能无档位）。
+            // 老版本 hub 快照缺键 = unwrap 默认零值，兼容不炸。
+            let professions: Vec<String> = m
+                .get("professions")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let tier = m
+                .get("tier")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             // via-bridge 哨兵：标「经 hub 广播得知」的路径来源（goal）。
             let tags = vec!["via-bridge".to_string()];
-            cluster.handle_discovered_node(
+            cluster.handle_discovered_node_ex(
                 node_id,
                 &name,
                 addresses,
@@ -494,6 +510,15 @@ impl DeviceBridgeRpc {
                 tags,
                 capabilities,
                 &node_type,
+                professions,
+                tier,
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                "",
             );
         }
         *self.bridge_members.lock().expect("桥成员表锁中毒") = fresh;
