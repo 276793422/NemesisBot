@@ -739,6 +739,232 @@ fn ui_framework_js_echo_gate_and_records_pins() {
     }
 }
 
+/// 页内分区导航契约（GCUI.navigate）的回归锁：hash 变更只换分区体、桥接
+/// 会话不重放。onWsReady 是全部数据分区的首载挂钩——只挂 ws 步进监听时，
+/// 侧栏切进来的分区等不到第二个 ws ok 步进，整页空壳（2026-12-08 真浏览器
+/// 实录：21 处调用点无一幸免，首载分区有数据、页内切进来的全是空壳，须
+/// 手动点刷新）。锁三层：①已就绪桥必须延后一拍立即补拍；②步进监听仍在
+/// （首载 + 断线重连后的再刷新）；③全文件只许 onWsReady 一处监听 ws 步进
+/// ——分区渲染器私挂同类监听 = 同款空壳回归。
+#[test]
+fn ui_framework_js_in_doc_navigation_catch_up_pin() {
+    let js = UI_FRAMEWORK_JS;
+    let body = fn_body(js, "function onWsReady(fn)");
+    assert!(!body.is_empty(), "缺 onWsReady（数据分区首载挂钩）");
+    assert!(
+        body.contains("if (bridge.wsReady) setTimeout(safe, 0);"),
+        "桥已就绪时 onWsReady 必须立即补拍（页内分区导航下握手不重放）"
+    );
+    assert!(
+        body.contains("m.step === 'ws' && m.state === 'ok'"),
+        "ws ok 步进监听必须在场（首载 + 断线重连后的再刷新）"
+    );
+    assert_eq!(
+        js.matches("step === 'ws'").count(),
+        1,
+        "ws 步进监听只许住在 onWsReady 一处（分区私挂 = 页内切换空壳回归）"
+    );
+    assert!(
+        js.contains("window.addEventListener('hashchange'"),
+        "页内分区导航必须由 hashchange 驱动"
+    );
+}
+
+/// 行动记录页正文面：账本即内容面——cs.exec 输出 / 提交回执随行入账，
+/// 详情必须先出人读正文再附原始 JSON；输出随行入账之前落盘的旧记录如实
+/// 注记「只留字节数」。他人驱动的变更自动重拉，但读详情 / 翻过页时让位
+/// （徽标催手动查询——不收回读者正在看的内容）。
+#[test]
+fn ui_framework_js_records_detail_pins() {
+    let js = UI_FRAMEWORK_JS;
+    let page = fn_body(js, "function renderWebRecords(root)");
+    assert!(!page.is_empty(), "缺行动记录分区渲染器");
+    assert!(
+        page.contains("onWsReady("),
+        "行动记录页首载必须走 onWsReady（页内切进来即有数据）"
+    );
+    assert!(
+        page.contains("onForeignToolFinished("),
+        "行动记录页必须订阅他人驱动的工具完成（agent 干活后自动跟上）"
+    );
+    assert!(
+        page.contains("if (hasOpenDetail() || deepLoaded)"),
+        "读详情 / 翻过页时自动重拉必须让位"
+    );
+    let detail = fn_body(js, "function recordDetail(ev)");
+    assert!(!detail.is_empty(), "缺记录详情构造（recordDetail）");
+    assert!(
+        detail.contains("class: 'gc-record-output'"),
+        "带正文的记录必须先出人读正文"
+    );
+    assert!(
+        detail.contains("class: 'gc-record-json'"),
+        "记录详情必须附原始 JSON"
+    );
+    assert!(
+        detail.contains("账本只留了字节数"),
+        "输出随行入账之前的旧记录必须如实注记（不伪造正文）"
+    );
+    for sel in [
+        ".gc-records-sum",
+        ".gc-record-row",
+        ".gc-record-detail",
+        ".gc-record-output",
+        ".gc-record-json",
+    ] {
+        assert!(
+            UI_FRAMEWORK_CSS.contains(sel),
+            "framework.css 缺行动记录样式 {sel}"
+        );
+    }
+}
+
+/// 行动记录页跟拍：finished 事件只到「工具返回」那一刻——工具返回之后才
+/// 落盘的后续记录（cs_launch 返回 → 握手线程异步入册 → cs.connected 晚
+/// ~0.2-1s；账本实录 29→30 相隔 227ms）与不经工具调用的落盘（周期巡逻
+/// 计划 / 载荷敲门 / 断链清扫）都听不到事件，页子停在旧样子。锁：①重拉后
+/// 尾随两拍 + 常驻 5s 一拍，同走「阅读让位」闸（与 finished 来路共用
+/// onGrowth——让位规则不分来路）；②探测只比总条数，定时器驱动不在监听体
+/// 里发调用（自回声闸纪律）；③分区切走自停；④带过滤时重拉不碰基线。
+#[test]
+fn ui_framework_js_records_growth_probe_pins() {
+    let js = UI_FRAMEWORK_JS;
+    let page = fn_body(js, "function renderWebRecords(root)");
+    assert!(!page.is_empty(), "缺行动记录分区渲染器");
+    assert!(
+        page.contains("function pollGrowth()"),
+        "缺账本增量探测（pollGrowth）"
+    );
+    assert!(
+        page.contains("call('event_list', { limit: 1 })"),
+        "增量探测必须是 limit:1 的轻拍（整页拉取归 reload）"
+    );
+    assert!(
+        page.contains("var grew = ledgerTotal !== null && total > ledgerTotal;"),
+        "探测只比总条数（不过滤）——没长不动页面"
+    );
+    assert!(
+        page.contains("if (grew) onGrowth();"),
+        "探测到增长必须走与 finished 同一道闸"
+    );
+    assert!(
+        page.contains("trailAfterReload();"),
+        "重拉后必须尾随探测（工具返回之后才落盘的后续记录）"
+    );
+    assert!(
+        page.contains("var waits = [1500, 2500];"),
+        "尾随两拍节奏被改（1.5s / 再 2.5s）——慢握手会漏"
+    );
+    assert!(page.contains("}, 5000);"), "常驻探测 5s 一拍必须在场");
+    assert!(
+        page.contains("clearInterval(tick);"),
+        "分区切走常驻探测必须自停（不留空转定时器）"
+    );
+    assert!(
+        page.contains("if (!filterEl.value.trim()) ledgerTotal = v.total_matched || 0;"),
+        "不带过滤时重拉总数即探测基线；带过滤时不得把命中数当总数"
+    );
+    // 让位规则不分来路：finished 订阅必须挂同一个 onGrowth（不许私挂第二套）。
+    assert!(
+        page.contains("onForeignToolFinished(onGrowth);"),
+        "finished 来路必须与探测共用 onGrowth 闸"
+    );
+    assert_eq!(
+        page.matches("onForeignToolFinished(").count(),
+        1,
+        "行动记录页 finished 订阅只许一处"
+    );
+    // 自回声闸：监听体内不得直接发调用（三条来路都走定时器/显式刷新）。
+    for b in on_event_bodies(js) {
+        assert!(
+            !b.contains("call("),
+            "onEvent 监听体内直接发起调用 = 自激励环回归: {}",
+            &b[..b.len().min(200)]
+        );
+    }
+}
+
+/// 回连页跟拍（2026-12-08 真浏览器实录）：页面投放成功、账本已记
+/// cs.connected，在册会话表却停在「暂无在册会话」直到手点刷新——触发确认体
+/// （GCOK）先于握手线程入册，投放返回那一刻 cs_list 还是 0 条，页内没有任何
+/// 后续跟拍。锁：①投放后数秒内连拍四拍；②有在册会话才 5s 保活（断链出册 /
+/// 空闲走字 / 最近拒绝都是不经页面事件的异步态），空表零轮询；③弹窗开着
+/// 不重绘、分区切走自停；④投放注记按引擎回执分档如实转述——确认体 / 已拉起
+/// / 触发失败或非确认体（跟拍）/ 未触发（不跟拍、不报投放完成）；⑤空表不剩
+/// 光表头；⑥断开回执暂存（紧随的表重绘不冲掉）；⑦表格样式在场（13 处表格
+/// 此前无规则裸奔）。
+#[test]
+fn ui_framework_web_cs_follow_up_pins() {
+    let js = UI_FRAMEWORK_JS;
+    let page = fn_body(js, "function renderWebCs(root)");
+    assert!(!page.is_empty(), "缺回连分区渲染器");
+    // ① 投放后连拍。
+    assert!(
+        page.contains("if (oc.fired) settleSessions([400, 800, 1600, 3200]);"),
+        "投放已触发后必须数秒内连拍会话表（回连入册是异步的）"
+    );
+    // ② 保活：有在册会话才 5s 一拍，空表停。
+    assert!(
+        page.contains("if (sessionCount > 0 && keepAlive === null)"),
+        "保活跟拍必须以「有在册会话」为条件（空表零轮询）"
+    );
+    assert!(page.contains("}, 5000);"), "保活跟拍 5s 一拍");
+    assert!(
+        page.contains("} else if (sessionCount === 0) {"),
+        "会话清空后保活必须自停"
+    );
+    // ③ 弹窗不重绘 + 分区切走自停。
+    assert!(
+        page.contains("if (document.querySelector('.gc-modal-backdrop')) return;"),
+        "弹窗开着（会话执行中）保活不得重绘"
+    );
+    assert!(
+        page.contains("if (!document.body.contains(seCard)) {"),
+        "分区切走后保活/连拍必须自停"
+    );
+    // ④ 投放注记分档。
+    let outcome = fn_body(js, "function launchOutcome(v)");
+    assert!(!outcome.is_empty(), "缺投放注记分档（launchOutcome）");
+    for tier in [
+        "if (v.launch) {",
+        "if (trig.skipped) {",
+        "if (trig.error || !trig.stager_ack) {",
+        "return { fired: false, kind: 'err', text: '✗ ' + notes };",
+        "return { fired: true, kind: 'warn', text: '⚠ ' + notes",
+    ] {
+        assert!(outcome.contains(tier), "投放注记分档缺臂: {tier}");
+    }
+    assert!(
+        outcome.contains("回连入册是异步的"),
+        "确认体档必须声明回连入册异步（不替 cs_wait 下结论）"
+    );
+    assert!(
+        outcome.contains("拉起 ≠ 回连成功"),
+        "exec-drop 档必须声明拉起不等于回连成功"
+    );
+    assert!(
+        !js.contains("会话表已刷"),
+        "「会话表已刷」是假回执（投放返回时会话多半还没入册）"
+    );
+    // ⑤ 空表不剩光表头。
+    assert!(
+        page.contains("tbl.style.display = 'none';"),
+        "空表必须藏掉光表头（空态横幅说话）"
+    );
+    // ⑥ 断开回执暂存。
+    assert!(
+        page.contains("var held = seHold && Date.now() < seHold.until ? seHold : null;"),
+        "会话表重绘不得冲掉暂存的断开回执"
+    );
+    // ⑦ 表格样式。
+    for sel in [".gc-table th", ".gc-table td", ".gc-table tbody tr:hover"] {
+        assert!(
+            UI_FRAMEWORK_CSS.contains(sel),
+            "framework.css 缺表格样式 {sel}（在册会话 + 防守各台账共用）"
+        );
+    }
+}
+
 /// 提取全部 `onEvent(function …)` 监听体（配对花括号——字符串/注释/转义
 /// 逃逸感知；与验证脚本同源逻辑）。
 fn on_event_bodies(js: &str) -> Vec<String> {
@@ -757,6 +983,22 @@ fn on_event_bodies(js: &str) -> Vec<String> {
         from = close + 1;
     }
     out
+}
+
+/// 取 `head`（函数签名片段，如 `function onWsReady(fn)`）之后首个配对花括号
+/// 包住的函数体（签名到闭括号，含两端）；找不到 = 空串。
+fn fn_body(js: &str, head: &str) -> String {
+    let Some(marker) = js.find(head) else {
+        return String::new();
+    };
+    let Some(open_rel) = js[marker..].find('{') else {
+        return String::new();
+    };
+    let open = marker + open_rel;
+    match matching_brace_byte(js, open) {
+        Some(close) => js[marker..=close].to_string(),
+        None => String::new(),
+    }
 }
 
 /// 从 `open`（'{' 的字节下标）起扫描配对闭括号——跳过单/双引号字符串、

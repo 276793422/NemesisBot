@@ -499,8 +499,19 @@
   }
 
   // ws 就绪后自动刷新 status 的通用挂钩（各分区共用）。
+  // 页内分区导航（GCUI.navigate 契约）下桥接会话不重放——握手在首载分区早已
+  // 完成，侧栏切进来的分区等不到第二个 ws ok 步进。已就绪 = 延后一拍立即补拍
+  // （setTimeout 0：保证分区渲染整段跑完再回调，时序与事件路径一致）；未就绪
+  // = 照旧等步进（首载 + 断线重连后的再刷新都走这条）。回调异常与 emit 路径
+  // 同款吞掉——渲染器异常不拖垮框架。2026-12-08 实录：只挂监听不补拍 → 首载
+  // 分区有数据、页内切进来的分区全是空壳（21 处调用点无一幸免），须手动点
+  // 刷新才出数据。
   function onWsReady(fn) {
-    onBridge(function (m) { if (m.step === 'ws' && m.state === 'ok') fn(); });
+    var safe = function () {
+      try { fn(); } catch (e) { /* 渲染器异常不拖垮框架 */ }
+    };
+    if (bridge.wsReady) setTimeout(safe, 0);
+    onBridge(function (m) { if (m.step === 'ws' && m.state === 'ok') safe(); });
   }
 
   // ------------------------------------------------------------------
@@ -4188,7 +4199,12 @@
 
     function paintSessions(v) {
       clear(seBox);
-      seNote.textContent = '在册 ' + (v.count || 0) + ' / 帽 ' + (v.sessions_cap || 16);
+      sessionCount = (v.sessions || []).length;
+      // 动作回执（已断开 …）暂存数秒：紧随动作的表重绘不把它冲掉——
+      // 此前回执写入后下一次重绘（几十毫秒后）即被计数行覆盖，用户从没见到过。
+      var held = seHold && Date.now() < seHold.until ? seHold : null;
+      seNote.textContent = held ? held.text : '在册 ' + (v.count || 0) + ' / 帽 ' + (v.sessions_cap || 16);
+      seNote.style.color = held ? held.color : '';
       var tbl = h('table', { class: 'gc-table' });
       tbl.appendChild(h('thead', {}, [h('tr', {}, [
         h('th', { text: '会话' }), h('th', { text: '对端' }), h('th', { text: '身份' }),
@@ -4213,8 +4229,59 @@
       tbl.appendChild(tbody);
       seBox.appendChild(tbl);
       if (!(v.sessions || []).length) {
+        tbl.style.display = 'none'; // 空表不剩一条光表头——空态横幅说话
         seBox.appendChild(emptyBanner('暂无在册会话', '投放执行件后它回连即入册（或点「等新回连」阻塞等）。'));
       }
+      syncKeepAlive();
+    }
+
+    // 会话表保活跟拍：页面事件通道只回「工具完成」——执行件回连由握手
+    // 线程异步入册、对端自断由服务端清扫周期出册，两者都不经事件到页面；
+    // 不跟拍会话表就停在旧样子（死会话一直「在册」、在册/空闲列不走字）。
+    // 空表零轮询；有在册会话才每 5s 一拍；弹窗开着（会话执行中）不重绘
+    // ——关窗后各动作自刷；分区切走（卡片已不在文档里）自停。
+    var sessionCount = 0;
+    var seHold = null;
+    var keepAlive = null;
+    function stopKeepAlive() {
+      if (keepAlive !== null) {
+        clearInterval(keepAlive);
+        keepAlive = null;
+      }
+    }
+    function syncKeepAlive() {
+      if (sessionCount > 0 && keepAlive === null) {
+        keepAlive = setInterval(function () {
+          if (!document.body.contains(seCard)) {
+            stopKeepAlive();
+            return;
+          }
+          if (document.querySelector('.gc-modal-backdrop')) return;
+          loadSessions().catch(function () { /* 断线轮询静默重试 */ });
+          loadStatus().catch(function () { /* 同上 */ });
+        }, 5000);
+      } else if (sessionCount === 0) {
+        stopKeepAlive();
+      }
+    }
+
+    // 投放返回后的入册跟拍：触发确认体（GCOK）先于握手线程入册，投放返回
+    // 那一刻会话表多半还没有这一行（2026-12-08 真浏览器实录：页面投放成功、
+    // 账本已记 cs.connected，表却停在「暂无在册会话」直到手点刷新）。数秒
+    // 内连拍四拍（监听态同拍——token 失配等拒连现场在「最近拒绝」）；
+    // 仍无新行不替 cs_wait 下结论（注记如实指路）。
+    var settleTimer = null;
+    function settleSessions(waits) {
+      if (settleTimer) clearTimeout(settleTimer);
+      if (!waits.length) return;
+      settleTimer = setTimeout(function () {
+        settleTimer = null;
+        if (!document.body.contains(seCard)) return;
+        loadStatus().catch(function () { /* ignore */ });
+        loadSessions().catch(function () { /* ignore */ }).then(function () {
+          settleSessions(waits.slice(1));
+        });
+      }, waits[0]);
     }
 
     function loadSessions() {
@@ -4224,8 +4291,13 @@
     function killOne(s) {
       call('cs_kill', { session_id: s.cs_id }).then(function (r) {
         var v = unwrap(r);
-        seNote.textContent = '✓ 已断开 ' + (v.session && v.session.cs_id || s.cs_id);
-        seNote.style.color = 'var(--gc-ok)';
+        seHold = {
+          text: '✓ 已断开 ' + ((v.session && v.session.cs_id) || s.cs_id),
+          color: 'var(--gc-ok)',
+          until: Date.now() + 6000,
+        };
+        seNote.textContent = seHold.text;
+        seNote.style.color = seHold.color;
         loadSessions().catch(function () {});
       }).catch(function (err) {
         seNote.textContent = '✗ ' + err.message;
@@ -4396,6 +4468,33 @@
       rjKv.appendChild(kvList(pairs));
     }
 
+    // 投放注记按引擎回执分档如实转述——不替 cs_wait 下结论：
+    //   触发面回了执行件确认体（GCOK）/ exec-drop 已拉起 → 已触发；
+    //   触发请求传输失败 / 响应非确认体 → 如实转述引擎注记（可能没执行）；
+    //   上传面回码 ≥400 → 未触发。除未触发外都跟拍会话表（回连入册是异步的）。
+    function launchOutcome(v) {
+      var trig = (v.trigger && v.trigger.result) || {};
+      var notes = (v.notes && v.notes[0]) || '看上方回执';
+      if (v.launch) {
+        return {
+          fired: true, kind: 'ok',
+          text: '✓ 已拉起（拉起回码 ' + (v.launch.code === null || v.launch.code === undefined ? '—' : v.launch.code)
+            + '）——拉起 ≠ 回连成功；数秒内自动跟拍会话表，以表里出现新行为准（一直没出现看上方注记、或点「等新回连」）',
+        };
+      }
+      if (trig.skipped) {
+        return { fired: false, kind: 'err', text: '✗ ' + notes };
+      }
+      if (trig.error || !trig.stager_ack) {
+        return { fired: true, kind: 'warn', text: '⚠ ' + notes + '；会话表仍自动跟拍数秒，以表里出现新行为准' };
+      }
+      return {
+        fired: true, kind: 'ok',
+        text: '✓ 投放完成——上传面回 ' + ((v.upload && v.upload.code) || '—')
+          + '、触发面已回执行件确认体；回连入册是异步的，数秒内自动跟拍会话表，以表里出现新行为准（一直没出现点「等新回连」）',
+      };
+    }
+
     function doLaunch() {
       var args = commonArgs();
       var m = rjMode.value;
@@ -4414,8 +4513,10 @@
       call('cs_launch', args).then(function (r) {
         var v = unwrap(r);
         paintLaunch(v);
-        rjNote.textContent = '✓ 投放完成——回连即入册（会话表已刷）';
-        rjNote.style.color = 'var(--gc-ok)';
+        var oc = launchOutcome(v);
+        rjNote.textContent = oc.text;
+        rjNote.style.color = oc.kind === 'ok' ? 'var(--gc-ok)' : oc.kind === 'warn' ? 'var(--gc-warn)' : 'var(--gc-danger)';
+        if (oc.fired) settleSessions([400, 800, 1600, 3200]);
         loadStatus().catch(function () {});
         loadSessions().catch(function () {});
       }).catch(function (err) {
@@ -6012,13 +6113,63 @@
     }
   }
 
+  // 行失败态（类型 + 载荷合判——一眼扫出哪一步没成）。
+  function recordIsFail(ev) {
+    var p = ev.payload || {};
+    if (/failed$/.test(ev.type)) return true;
+    if (ev.type === 'cs.exec') return p.exit !== 0;
+    if (ev.type === 'flag.submitted') return p.http_code !== 200;
+    if (ev.type === 'cs.closed') return p.reason === 'transport';
+    return false;
+  }
+
+  // 记录详情：带正文的类型先出人读正文（cs.exec 输出 / 提交回执），再附
+  // 原始 JSON。输出随行入账（CS_EXEC_OUTPUT_CAP）之前落盘的 cs.exec 账本
+  // 只留了字节数——如实注记，不伪造正文。返回单个容器（行点击整块开合）。
+  function recordDetail(ev) {
+    var p = ev.payload || {};
+    var box = h('div', { class: 'gc-record-detail', style: 'display:none' });
+    var label = '';
+    var body = null;
+    if (ev.type === 'cs.exec') {
+      label = '输出';
+      if (typeof p.output === 'string') body = p.output;
+    } else if (ev.type === 'flag.submitted' || ev.type === 'flag.submit_failed') {
+      label = '回执';
+      if (typeof p.resp_body === 'string') body = p.resp_body;
+    }
+    if (label) {
+      if (body !== null) {
+        box.appendChild(h('div', {
+          class: 'gc-record-detail-label',
+          text: label + ' · ' + body.length + ' 字符' + (p.truncated ? '（随行入账已截帽）' : ''),
+        }));
+        box.appendChild(h('pre', { class: 'gc-record-output', text: body === '' ? '（空）' : body }));
+      } else {
+        box.appendChild(h('div', {
+          class: 'gc-record-detail-label',
+          text: label + '：这条记录落盘于「输出随行入账」之前，账本只留了字节数（' + (p.output_bytes || 0) + ' B），没有正文',
+        }));
+      }
+    }
+    box.appendChild(h('div', { class: 'gc-record-detail-label', text: '原始 JSON' }));
+    box.appendChild(h('pre', { class: 'gc-record-json', text: JSON.stringify(p, null, 2) }));
+    return box;
+  }
+
   function renderWebRecords(root) {
     var filterEl = h('input', { class: 'gc-input is-wide', placeholder: '类型前缀过滤（如 cs.exec / flag. / payload.）——留空 = 全部' });
-    var sumLine = h('div', { class: 'gc-note', text: '' });
-    var listBox = h('div');
+    var sumText = h('span', { text: '' });
+    // 读详情期间来了新动态：不重拉打断阅读，改徽标催手动查询。
+    var nudge = badge('有新动态——点「查询」刷新', 'warn');
+    nudge.style.display = 'none';
+    var sumLine = h('div', { class: 'gc-records-sum' }, [sumText, nudge]);
+    var listBox = h('div', { class: 'gc-record-list' });
     var oldestSeq = null; // 当前已载最旧 seq——「加载更早」游标（账本分页）
+    var deepLoaded = false; // 已翻过页——自动重拉会让位（收回读者翻出的页）
+    var ledgerTotal = null; // 上次探测/重拉时账本总条数（不过滤）——增量探测基线
 
-    var ledgerCard = card('关键事件账本', '行动史册落盘回查（attack/events.jsonl · 轮转留一代 events.1.jsonl）——投放 / 回连 / 会话内执行 / 提交回执 / 载荷分发全事件；总览「实时事件流」只做实时，历史在这里');
+    var ledgerCard = card('关键事件账本', '行动史册落盘回查（attack/events.jsonl · 轮转留一代 events.1.jsonl）——投放 / 回连 / 会话内执行 / 提交回执 / 载荷分发全事件，新的在上；总览「实时事件流」只做实时，历史在这里；点击行看正文与原始 JSON');
     var bar = h('div', { class: 'gc-toolbar' });
     var refreshBtn = h('button', { class: 'gc-btn', text: '↻ 查询', onclick: function () { reload(); } });
     bar.appendChild(filterEl);
@@ -6040,26 +6191,31 @@
     function paint(v, append) {
       var items = v.items || [];
       if (!append) clear(listBox);
-      sumLine.textContent = '命中 ' + (v.total_matched || 0) + ' 条 · 本页 ' + items.length + ' 条' + (v.has_more ? ' · 还有更早——点「加载更早」' : '');
+      sumText.textContent = '命中 ' + (v.total_matched || 0) + ' 条 · 本页 ' + items.length + ' 条' + (v.has_more ? ' · 还有更早——点「加载更早」' : '');
       moreBtn.style.display = v.has_more ? '' : 'none';
       if (!items.length && !append) {
         listBox.appendChild(emptyBanner('账本为空', '还没有落盘的行动记录——发起投放 / 提交 / 会话执行后回来刷新（或直接问 agent 干活）。'));
         return;
       }
       items.forEach(function (ev) {
-        var detail = h('pre', { class: 'gc-evidence-snippet', text: JSON.stringify(ev.payload, null, 2), style: 'display:none' });
-        var row = h('div', { class: 'gc-evidence-line', onclick: function () { detail.style.display = detail.style.display === 'none' ? '' : 'none'; } }, [
+        var detail = recordDetail(ev);
+        var summary = recordSummary(ev);
+        var row = h('div', {
+          class: 'gc-evidence-line gc-record-row' + (recordIsFail(ev) ? ' is-fail' : ''),
+          title: summary,
+          onclick: function () { detail.style.display = detail.style.display === 'none' ? '' : 'none'; },
+        }, [
           badge('#' + ev.seq, 'plan'),
           h('span', { class: 'gc-time', text: fmtTs(ev.ts_ms) }),
           h('code', { class: 'gc-etype', text: ev.type }),
           ev.target_id ? h('span', { class: 'gc-chip', text: ev.target_id }) : null,
-          h('span', { class: 'gc-meta', text: recordSummary(ev) }),
+          h('span', { class: 'gc-meta', text: summary }),
         ].filter(Boolean));
         listBox.appendChild(row);
         listBox.appendChild(detail);
       });
       if (append) {
-        sumLine.textContent += '（已载到 #' + oldestSeq + '）';
+        sumText.textContent += '（已载到 #' + oldestSeq + '）';
       }
     }
 
@@ -6072,13 +6228,26 @@
       }
     }
 
+    function hasOpenDetail() {
+      var ds = listBox.querySelectorAll('.gc-record-detail');
+      for (var i = 0; i < ds.length; i++) if (ds[i].style.display !== 'none') return true;
+      return false;
+    }
+
     function reload() {
       oldestSeq = null;
+      deepLoaded = false;
+      nudge.style.display = 'none';
+      clear(listBox);
       listBox.appendChild(h('div', { class: 'gc-none-row', text: '查询中…' }));
       return call('event_list', q({ limit: 100 })).then(function (r) {
         var v = unwrap(r);
         trackOldest(v);
         paint(v, false);
+        // 不带过滤时本页即全量——总数顺手当探测基线（带过滤时总数是
+        // 命中数，基线留给探测自己建）。
+        if (!filterEl.value.trim()) ledgerTotal = v.total_matched || 0;
+        trailAfterReload();
       }).catch(function (err) {
         clear(listBox);
         listBox.appendChild(emptyBanner('账本读取失败', err.message));
@@ -6092,11 +6261,77 @@
         var v = unwrap(r);
         trackOldest(v);
         paint(v, true);
+        // 翻过页 = 读者在看史册深处——自动重拉会把翻出来的页收回，改催手动。
+        deepLoaded = deepLoaded || !!(v.items && v.items.length);
       }).catch(function () { /* 游标失效等——保持现状 */ }).then(function () { moreBtn.disabled = false; });
     }
 
-    // ---- 装配：桥就绪后拉一次（无事件驱动自动刷新——自回声闸纪律；新记录点「查询」）。 ----
-    onWsReady(function () { reload().catch(function () { /* ignore */ }); });
+    // ---- 装配：桥就绪后拉一次；新动态到页三条来路共用一道闸（阅读让位）：
+    // 他人（agent 会话等非 ui-native 来源）驱动工具完成 / 尾随探测 / 常驻
+    // 探测。自回声闸纪律：本页自己的 event_list 回声由 onForeignToolFinished
+    // 滤掉，不构成「调用→事件→再调用」环；探测是定时器驱动（不在事件
+    // 监听里发起调用）。读详情或已翻页时不重拉（阅读不被打断），改徽标
+    // 催手动查询；否则去抖 400ms 重拉。 ----
+    onWsReady(function () {
+      reload().catch(function () { /* ignore */ });
+      var tick = setInterval(function () {
+        if (!document.body.contains(ledgerCard)) {
+          clearInterval(tick); // 分区已切走——自停（切回来是新分区实例，自带新拍）
+          return;
+        }
+        pollGrowth();
+      }, 5000);
+    });
+    var pendingReload = null;
+    function onGrowth() {
+      if (hasOpenDetail() || deepLoaded) {
+        nudge.style.display = '';
+        return;
+      }
+      if (pendingReload) return;
+      pendingReload = setTimeout(function () {
+        pendingReload = null;
+        reload().catch(function () { /* ignore */ });
+      }, 400);
+    }
+    onForeignToolFinished(onGrowth);
+
+    // 账本增量探测（event_list 整读——账本文件帽 2000 行，一拍零成本感）：
+    //   ① 重拉后尾随两拍——工具返回之后才落盘的后续记录靠 finished 事件
+    //      触发的重拉捞不到（cs_launch 返回 → 握手线程异步入册 →
+    //      cs.connected 晚到 ~0.2-1s；2026-12-08 账本实录 29→30 相隔 227ms）；
+    //   ② 常驻 5s 一拍——不经工具调用的落盘（周期巡逻计划 / 载荷敲门 /
+    //      会话断链清扫）没有事件可听，只能探。
+    // 只比总条数（不过滤）；没长 = 不动页面。
+    var trailTimer = null;
+    function pollGrowth() {
+      return call('event_list', { limit: 1 }).then(function (r) {
+        var total = (unwrap(r) || {}).total_matched || 0;
+        var grew = ledgerTotal !== null && total > ledgerTotal;
+        ledgerTotal = total;
+        if (grew) onGrowth();
+      }).catch(function () { /* 探测失败静默——下拍再看 */ });
+    }
+    function trailAfterReload() {
+      var waits = [1500, 2500];
+      if (trailTimer) clearTimeout(trailTimer);
+      function beat() {
+        var ms = waits.shift();
+        if (ms === undefined) {
+          trailTimer = null;
+          return;
+        }
+        trailTimer = setTimeout(function () {
+          if (!document.body.contains(ledgerCard)) {
+            trailTimer = null;
+            return;
+          }
+          pollGrowth();
+          beat();
+        }, ms);
+      }
+      beat();
+    }
   }
 
   // ------------------------------------------------------------------

@@ -155,6 +155,29 @@ code, .gc-mono { font-family: var(--gc-mono); }
 .gc-kv dt { color: var(--gc-text-dim); }
 .gc-kv dd { margin: 0; font-family: var(--gc-mono); word-break: break-all; }
 
+/* ---- 表格（回连在册会话 + 防守各台账 13 处共用） ---- */
+.gc-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.gc-table th,
+.gc-table td {
+  text-align: left;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--gc-border);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.gc-table th {
+  color: var(--gc-text-mute);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.gc-table tbody tr:hover { background: color-mix(in srgb, var(--gc-bg-raise) 70%, transparent); }
+.gc-table td .gc-btn + .gc-btn { margin-left: 6px; }
+
 /* ---- 徽标 ---- */
 .gc-badge {
   display: inline-block;
@@ -475,6 +498,75 @@ code, .gc-mono { font-family: var(--gc-mono); }
 .gc-inline { display: inline-flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 /* 注记行的错误态（编辑器校验拒存 / 调度上次发车失败等——原文如实着色）。 */
 .gc-note.is-err { color: var(--gc-danger); }
+
+/* 行动记录（账本回查）：汇总行 + 记录行 + 展开详情。记录行借用
+   `.gc-evidence-line` 的弹性行骨架，内部时间/类型/摘要不嵌在
+   `.gc-feed .gc-row` 里（那套后代选择器够不着），样式在此自给；详情块是
+   记录行的兄弟节点（不嵌在行内），同理自给。 */
+.gc-records-sum {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0 2px;
+  color: var(--gc-text-dim);
+  font-size: 12px;
+}
+.gc-record-list { display: flex; flex-direction: column; gap: 1px; margin-top: 4px; }
+.gc-record-row {
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 12.5px;
+}
+.gc-record-row:hover { background: color-mix(in srgb, var(--gc-bg-raise) 70%, transparent); }
+.gc-record-row .gc-time {
+  color: var(--gc-text-mute);
+  font-family: var(--gc-mono);
+  flex-shrink: 0;
+}
+.gc-record-row .gc-etype {
+  font-family: var(--gc-mono);
+  font-size: 12px;
+  color: var(--gc-accent);
+  flex-shrink: 0;
+}
+.gc-record-row .gc-meta {
+  flex: 1;
+  min-width: 0;
+  word-break: break-all;
+  /* 摘要最多两行——全文在 title 与展开详情里 */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.gc-record-row.is-fail .gc-etype { color: var(--gc-danger); }
+.gc-record-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 2px 0 8px 34px;
+}
+.gc-record-detail-label { color: var(--gc-text-mute); font-size: 11px; }
+.gc-record-output,
+.gc-record-json {
+  margin: 0;
+  font-family: var(--gc-mono);
+  font-size: 11.5px;
+  border-radius: 4px;
+  padding: 6px 10px;
+  word-break: break-all;
+  white-space: pre-wrap;
+  max-height: 420px;
+  overflow: auto;
+}
+.gc-record-output {
+  color: var(--gc-text);
+  background: var(--gc-bg);
+  border: 1px solid var(--gc-border);
+}
+.gc-record-json { color: var(--gc-text-dim); background: color-mix(in srgb, var(--gc-bg) 70%, transparent); }
 
 /* 目标交互终端（entry_exec 逐发循环的回显面）。 */
 .gc-term-scroll {
