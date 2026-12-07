@@ -167,6 +167,25 @@ fn current_executor(home: &std::path::Path) -> nemesis_config::ExecutorSeparatio
         .unwrap_or_default()
 }
 
+/// Effective `executor.enabled` for wire projection (BUG-20261207-035).
+/// Three-state field: Some(b) = explicit will, project as-is; None = key
+/// absent → tier-linked resolution via `resolve_executor_enabled` on raw
+/// config.json — the exact same source the engine side (exec_world / gateway
+/// assembly) consumes. The former `unwrap_or(false)` projection reported
+/// "off" while strict tier actually enables separation (live-probe evidence:
+/// engine log "executor separation enabled" + overview `enabled:false`).
+fn executor_enabled_effective(home: &std::path::Path, enabled: Option<bool>) -> bool {
+    match enabled {
+        Some(b) => b,
+        None => {
+            let raw = nemesis_utils::fsutil::read_config_string(home.join("config.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+            nemesis_config::resolve_executor_enabled(raw.as_ref())
+        }
+    }
+}
+
 fn set_executor_config(home: &std::path::Path, enabled: bool, sandbox: bool) -> Result<(), String> {
     update_executor(home, |e| {
         // BUG-20261207-021：三态字段——显式意志必须落 Some（typed bool 形态
@@ -435,10 +454,11 @@ impl ModuleHandler for SandboxHandler {
                 Ok(Some(serde_json::json!({
                     "platform": platform,
                     "executor": {
-                        // BUG-20261207-021：三态字段，None（键缺席=档位联动）
-                        // 按旧线形态投影 false（wire 兼容；联动后的生效值在
-                        // overview 其余状态字段，不在此处二次裁决）。
-                        "enabled": executor.enabled.unwrap_or(false),
+                        // BUG-20261207-035：三态字段投影走生效值——None（键缺席
+                        // =档位联动）经 resolve_executor_enabled 与引擎同源裁决
+                        // （021 旧形态 unwrap_or(false) 在 strict 档把实开的
+                        // 分离投影成关，UI 反向误导）。
+                        "enabled": executor_enabled_effective(&home, executor.enabled),
                         "sandbox": executor.sandbox,
                         "allow_network": executor.allow_network,
                         "strict": executor.strict,
@@ -818,8 +838,9 @@ impl ModuleHandler for SandboxHandler {
                 Ok(Some(serde_json::json!({
                     "ok": true,
                     "executor": {
-                        // BUG-20261207-021：三态字段 wire 投影（None=缺席→表查语义，wire 报 false）。
-                        "enabled": now.enabled.unwrap_or(false),
+                        // BUG-20261207-035：同 overview——None（键缺席）走
+                        // 档位联动生效值，显式键照读。
+                        "enabled": executor_enabled_effective(&home, now.enabled),
                         "sandbox": now.sandbox,
                         "allow_network": now.allow_network,
                         "strict": now.strict,

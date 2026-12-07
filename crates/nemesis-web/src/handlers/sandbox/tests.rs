@@ -295,6 +295,161 @@ async fn set_config_merges_field_by_field() {
         .expect_err("empty payload must be rejected");
 }
 
+// BUG-20261207-035：三态 enabled 的 wire 投影生效值（档位联动，与引擎
+// resolve_executor_enabled 同源）。既有 overview/set_config 测试全部用
+// 显式键种子，键缺席形态（None=档位联动）此前无覆盖——旧 unwrap_or(false)
+// 在 strict 档把实开的分离投影成关，活体探针实锤后才补的回归网。
+
+/// strict 档 + executor.enabled 键缺席 → overview 投影生效值 true（引擎侧
+/// exec_world 同源 resolver 裁决开；旧 unwrap_or(false) 投影报关）。
+#[tokio::test]
+async fn overview_enabled_absent_strict_tier_projects_effective_true() {
+    if nemesis_config::global().is_some() {
+        eprintln!(
+            "skip overview_enabled_absent_strict: \
+             process-global ConfigStore installed, can't isolate disk path"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // 键缺席形态一：executor 段在场但无 enabled 键
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{ "security": { "level": "strict" }, "executor": { "sandbox": false, "allow_network": false } }"#,
+    )
+    .unwrap();
+    let ctx = make_ctx(&dir);
+    let h = SandboxHandler::new();
+    let v = h
+        .handle_cmd("overview", None, &ctx)
+        .await
+        .expect("overview ok")
+        .expect("overview returns a payload");
+    assert_eq!(
+        v["executor"]["enabled"], true,
+        "strict tier + absent key must project the tier-linked effective value (BUG-20261207-035)"
+    );
+
+    // 键缺席形态二：executor 段整体缺席，同语义
+    let dir2 = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir2.path().join("config.json"),
+        r#"{ "security": { "level": "strict" } }"#,
+    )
+    .unwrap();
+    let ctx2 = make_ctx(&dir2);
+    let v2 = h
+        .handle_cmd("overview", None, &ctx2)
+        .await
+        .expect("overview ok")
+        .expect("overview returns a payload");
+    assert_eq!(
+        v2["executor"]["enabled"], true,
+        "absent executor section + strict tier = same linkage"
+    );
+}
+
+/// strict 档 + 键缺席 → set_config `{sandbox:true}`（启用流）回显投影
+/// enabled:true（旧 unwrap_or(false) 回显「分离未开」误导）；未带 enabled
+/// 键的载荷不物化 enabled——落盘保持键缺席形态。
+#[tokio::test]
+async fn set_config_echo_absent_enabled_strict_tier_projects_effective_true() {
+    if nemesis_config::global().is_some() {
+        eprintln!(
+            "skip set_config_echo_absent_enabled_strict: \
+             process-global ConfigStore installed, can't isolate disk path"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{ "security": { "level": "strict" } }"#,
+    )
+    .unwrap();
+    let ctx = make_ctx(&dir);
+    let h = SandboxHandler::new();
+    let resp = h
+        .handle_cmd(
+            "set_config",
+            Some(serde_json::json!({ "sandbox": true })),
+            &ctx,
+        )
+        .await
+        .expect("set_config ok")
+        .expect("set_config returns a payload");
+    assert_eq!(
+        resp["executor"]["enabled"], true,
+        "echo must project the tier-linked effective value (BUG-20261207-035)"
+    );
+    assert_eq!(resp["executor"]["sandbox"], true);
+    // 落盘形态：enabled 键保持缺席（不物化——021 键缺席可观测不变量）
+    let disk: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("config.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        disk["executor"]["enabled"],
+        serde_json::Value::Null,
+        "payload without enabled key must not materialize it on disk"
+    );
+}
+
+/// 档位联动语义两向：非 strict 档缺席 → 投影 false；strict 档显式 false
+/// → 显式意志压过档位，投影 false 且落盘键保持显式形态。
+#[tokio::test]
+async fn overview_enabled_non_strict_absent_and_strict_explicit_false_project_false() {
+    if nemesis_config::global().is_some() {
+        eprintln!(
+            "skip overview_enabled_non_strict_absent: \
+             process-global ConfigStore installed, can't isolate disk path"
+        );
+        return;
+    }
+    let h = SandboxHandler::new();
+    // 1) 缺省档（basic）+ 键缺席 → 联动 false
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{ "executor": { "sandbox": true } }"#,
+    )
+    .unwrap();
+    let ctx = make_ctx(&dir);
+    let v = h
+        .handle_cmd("overview", None, &ctx)
+        .await
+        .expect("overview ok")
+        .expect("overview returns a payload");
+    assert_eq!(
+        v["executor"]["enabled"], false,
+        "basic tier + absent key = off"
+    );
+
+    // 2) strict 档 + 显式 false → 显式意志压过档位
+    let dir2 = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir2.path().join("config.json"),
+        r#"{ "security": { "level": "strict" }, "executor": { "enabled": false } }"#,
+    )
+    .unwrap();
+    let ctx2 = make_ctx(&dir2);
+    let v2 = h
+        .handle_cmd("overview", None, &ctx2)
+        .await
+        .expect("overview ok")
+        .expect("overview returns a payload");
+    assert_eq!(
+        v2["executor"]["enabled"], false,
+        "explicit false overrides strict tier"
+    );
+    let disk: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir2.path().join("config.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        disk["executor"]["enabled"], false,
+        "explicit false must stay explicit on disk (no key stripping)"
+    );
+}
+
 // parse_selection / current_executor 回退 /
 // home_of / 只读探测命令（status/check/pending）/ set_network 缺参。
 // 真 Sandboxie 交互（install/start/stop/open_box 提权子进程）→ 结构性豁免。
