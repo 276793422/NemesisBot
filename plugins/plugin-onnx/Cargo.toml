@@ -13,8 +13,13 @@ crate-type = ["cdylib"]
 
 [dependencies]
 ort = { version = "2.0.0-rc.12", features = ["ndarray"] }
-ndarray = "0.17"
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+
+# ndarray 仅被测试引用（lib.rs `#[cfg(test)] use ndarray` + tests.rs 断言对照），
+# 生产推理链路走裸 Vec<f32> + shape 池化——挂 [dev-dependencies]
+# （BUG-20261207-043：原挂 [dependencies] 让 release cdylib 构建多编译一个零引用依赖树）。
+[dev-dependencies]
+ndarray = "0.17"
 
 # Build: cd plugins/plugin-onnx && cargo build --release
 # Output: target/release/plugin_onnx.dll (or .so/.dylib on other platforms)
