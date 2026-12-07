@@ -595,6 +595,26 @@ impl TestWorkspace {
         stdin_input: &str,
         timeout_secs: u64,
     ) -> CliOutput {
+        self.run_cli_with_stdin_env(nemesisbot_bin, args, stdin_input, timeout_secs, &[])
+            .await
+    }
+
+    /// [`Self::run_cli_with_stdin`] + 显式注入子进程 env（BUG-20261207-037）。
+    ///
+    /// `extra_env` 逐键 `.env(k, v)`——显式键按 strip_nemesisbot_env 的豁免
+    /// 语义（BUG-20261206-094：调用方已显式 `.env` 的键恒保留）在
+    /// `NEMESISBOT_*` 剥离后存活。用例：`NEMESISBOT_OAUTH_ISSUER` 这类
+    /// 生产面 seam 必须进 `--local` 子进程，而父进程级 env 钉住
+    /// （`EnvVarSet` 等进程级 RAII）会被 092 剥离吞掉——seam 注入必须走
+    /// 本方法的显式键通道，不能靠父进程环境继承。
+    pub async fn run_cli_with_stdin_env(
+        &self,
+        nemesisbot_bin: &Path,
+        args: &[&str],
+        stdin_input: &str,
+        timeout_secs: u64,
+        extra_env: &[(&str, &str)],
+    ) -> CliOutput {
         let mut full_args = vec!["--local"];
         full_args.extend(args);
 
@@ -606,7 +626,10 @@ impl TestWorkspace {
             .stdin(Stdio::piped())
             .kill_on_drop(true)
             .envs(coverage_cli_env());
-        strip_nemesisbot_env_tokio(&mut cmd); // BUG-20261206-092
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        strip_nemesisbot_env_tokio(&mut cmd); // BUG-20261206-092（显式键豁免见 094）
         let spawned = cmd.spawn();
         let child = match spawned {
             Ok(c) => c,
