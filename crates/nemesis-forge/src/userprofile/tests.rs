@@ -1382,3 +1382,95 @@ fn sweep_once_rewrite_never_migrates_across_scope() {
     assert!(project.habits.is_empty(), "条目不迁移进项目画像");
     assert_eq!(stats.dialogue.ai_scope_routed, 0, "原地改写不算跨文件");
 }
+
+// ---------- 并发交错回归（BUG-20261207-023） ----------
+//
+// B 拍锁外窗内（反思 LLM 阻塞中）并发 A 拍完成反思成功清零回写；B 反思
+// 失败进临界区后，计数回写必须用临界区 fresh load 值 +1（=1），不得用
+// 锁外旧快照 +1（=4，把 A 的清零覆盖回退）。确定性交错靠阻塞型 mock
+// caller 双通道：entered 信号 = B 已过快照加载进入反思；release = 放行
+// B 走失败路径。无 sleep。
+
+/// 阻塞型 mock：进入 chat 发信号，等放行后恒返 Err（B 拍反思失败）。
+/// Receiver 非 Sync（async trait 的 Send future 要求 &self Sync）→ Mutex 包一层。
+struct BlockingFailCaller {
+    entered_tx: std::sync::mpsc::Sender<()>,
+    release_rx: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[async_trait::async_trait]
+impl LLMCaller for BlockingFailCaller {
+    async fn chat(
+        &self,
+        _system_prompt: &str,
+        _user_prompt: &str,
+        _max_tokens: Option<i64>,
+    ) -> Result<String, String> {
+        let _ = self.entered_tx.send(());
+        let rx = self.release_rx.lock().unwrap();
+        match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(()) => Err("released: reflect failed".to_string()),
+            Err(_) => Err("blocking caller timeout guard".to_string()),
+        }
+    }
+}
+
+#[test]
+fn sweep_once_concurrent_reflect_reset_not_clobbered_by_stale_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    seed_workspace(ws); // 计数器 3 + 窗内 2 条用户消息 → 对话 scope 反思门开
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let caller: std::sync::Arc<dyn LLMCaller> = std::sync::Arc::new(BlockingFailCaller {
+        entered_tx,
+        release_rx: std::sync::Mutex::new(release_rx),
+    });
+
+    // B 拍后台线程：snapshot（计数 3）已在锁外定死，阻塞在反思 LLM 上。
+    let ws_bg = ws.to_path_buf();
+    let cfg_bg = ws.join("config.json");
+    let handle_bg = rt.handle().clone();
+    let caller_bg = caller.clone();
+    let bg = std::thread::spawn(move || {
+        sweep_once(&cfg_bg, &ws_bg, &handle_bg, Some(&caller_bg)).unwrap()
+    });
+
+    // 等 B 进入反思（快照已加载），模拟并发 A 拍在其锁外窗内完成反思
+    // 成功：清零计数器 + 推进反思水线（临界区写路径的盘上效果）。
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("B 拍应进入反思阻塞点");
+    {
+        let _serial = nemesis_config::config_write_lock();
+        let p = store::profile_path(ws);
+        let mut prof: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        prof["sweeps_since_reflect"] = serde_json::json!(0);
+        prof["last_reflect_ms"] = serde_json::json!(1_700_000_000_000i64);
+        std::fs::write(&p, serde_json::to_string_pretty(&prof).unwrap()).unwrap();
+    }
+
+    // 放行 B：反思失败 → reflect_done=false → 临界区回写计数。
+    release_tx.send(()).unwrap();
+    let stats = bg.join().unwrap();
+    assert!(
+        stats.dialogue.reflect_error.is_some(),
+        "B 拍反思应失败（驱动失败路径回写）"
+    );
+
+    // 修复前：snapshot.sweeps_since_reflect(3)+1=4 覆盖 A 的清零；修复后：
+    // 临界区 fresh load(0)+1=1。A 的反思水线也不得被 B 失败拍抹掉。
+    let profile = store::load_profile(ws);
+    assert_eq!(
+        profile.sweeps_since_reflect, 1,
+        "并发 A 拍清零后 B 失败拍只应 fresh+1，不得回退旧快照 3+1"
+    );
+    assert_eq!(
+        profile.last_reflect_ms,
+        Some(1_700_000_000_000),
+        "A 拍反思水线不得被 B 失败拍抹掉"
+    );
+}

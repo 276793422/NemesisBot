@@ -557,7 +557,8 @@ fn sweep_scope_once(
     profile.sweeps_since_reflect = if reflect_done {
         0
     } else {
-        snapshot.sweeps_since_reflect.saturating_add(1)
+        // BUG-20261207-023: 用临界区 fresh load 的 profile 计数 +1，锁外旧快照会覆盖并发拍的清零
+        profile.sweeps_since_reflect.saturating_add(1)
     };
     if reflect_done {
         profile.last_reflect_ms = Some(collect_started_ms);
