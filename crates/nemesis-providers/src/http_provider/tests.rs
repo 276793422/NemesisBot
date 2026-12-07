@@ -417,6 +417,74 @@ fn test_uses_completion_tokens_various() {
     assert!(!HttpProvider::uses_completion_tokens("deepseek-chat"));
 }
 
+/// BUG-20261208-048 回归锁：裸名 o1/o3 与 o4 系列此前漏识别
+/// （starts_with("o1-")/("o3-") 带连字符口径，且无 o4 臂）→ 误发
+/// max_tokens，OpenAI 端点 400。修复后无连字符前缀 + o4 臂全命中。
+#[test]
+fn test_uses_completion_tokens_bare_and_o4_family() {
+    // 裸名（无后缀）——OpenAI 官方模型阵容真实形态
+    assert!(HttpProvider::uses_completion_tokens("o1"));
+    assert!(HttpProvider::uses_completion_tokens("o3"));
+    // o4 系列整族（此前零臂命中）
+    assert!(HttpProvider::uses_completion_tokens("o4"));
+    assert!(HttpProvider::uses_completion_tokens("o4-mini"));
+    assert!(HttpProvider::uses_completion_tokens("O4-MINI")); // 大小写不敏感
+    // 前缀形态经 normalize 剥离后命中（真实调用链：build_request_body
+    // 先 normalize 再判定——uses_completion_tokens 消费 normalized 裸名）
+    let normalized = HttpProvider::normalize_model("openai/o1");
+    assert!(HttpProvider::uses_completion_tokens(&normalized));
+    // 误命中防线：o1/o3/o4 词根不吞其他常见模型名
+    assert!(!HttpProvider::uses_completion_tokens("gpt-4o"));
+    assert!(!HttpProvider::uses_completion_tokens("ollama/llama3"));
+    assert!(!HttpProvider::uses_completion_tokens("grok-1"));
+}
+
+/// BUG-20261208-048 回归锁（temperature 豁免同款口径）：裸名 o1/o3 与
+/// o4-mini 不发 temperature（reasoning 系端点 400）；非 o 系照发。
+#[test]
+fn test_build_request_body_temperature_o_family_exemption() {
+    let config = HttpProviderConfig {
+        stream_mode: String::new(),
+        name: "test".to_string(),
+        base_url: "https://api.openai.com/v1".to_string(),
+        api_key: "test-key".to_string(),
+        default_model: "gpt-4".to_string(),
+        timeout_secs: 30,
+        headers: HashMap::new(),
+        proxy: None,
+        preserve_prefix: false,
+        extra_body: serde_json::Value::Null,
+    };
+    let provider = HttpProvider::new(config);
+    for model in ["o1", "o3", "o4-mini", "o1-preview"] {
+        let body = provider.build_request_body(
+            &[],
+            &[],
+            model,
+            &ChatOptions {
+                temperature: Some(0.7),
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(
+            body.get("temperature").is_none(),
+            "model {model} must not carry temperature"
+        );
+    }
+    let body = provider.build_request_body(
+        &[],
+        &[],
+        "gpt-4",
+        &ChatOptions {
+            temperature: Some(0.7),
+            ..Default::default()
+        },
+        false,
+    );
+    assert_eq!(body["temperature"], serde_json::json!(0.7));
+}
+
 #[test]
 fn test_build_request_body_completion_tokens() {
     let config = HttpProviderConfig {
