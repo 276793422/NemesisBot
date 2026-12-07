@@ -993,6 +993,11 @@ pub fn build_agent_loop(
     // 独立（logs/project_checkpoints/<key>），不受此闸影响；过度保守边：
     // cluster feature 未编译但 config 残留 enabled=true 时同样被闸（诚实方向：
     // 宁可少 gc，不可错删）。
+    // BUG-20261207-028（同族横扫）：boot 快照只盖装配资格——集群成员资格可
+    // 运行期变更（托盘/仪表盘 start：先写 config cluster.enabled=true 再
+    // ca.start()）。standalone 形态装配的 gc 在运行期入队后须停扫：装配时
+    // 注入 per-sweep 门闸（store.gc_now 每轮现读，读失败 fail-closed 停扫），
+    // 与 027 双信号合同同款——boot 快照管装配资格，活值管运行期裁决。
     {
         let gc_cfg = cfg
             .checkpoint
@@ -1017,6 +1022,21 @@ pub fn build_agent_loop(
                         .unwrap_or_default()
                 }),
             );
+            // 运行期门闸（028）：每轮 sweep 现读 config cluster.enabled——
+            // 托盘/仪表盘 start/stop 都先写 config 再起停，config 是成员
+            // 资格的忠实活值镜像（窗口方向保守：start 先写=早停扫，stop
+            // 后写=晚恢复，均不引入竞态窗）。
+            let gate_home = shared.home.clone();
+            store.set_gc_gate(Arc::new(move || {
+                // 门闸合同（set_gc_gate）：true=放行 / false=否决。集群
+                // 在场 → false（否决）；读失败 → false（fail-closed 停扫，
+                // 宁可停扫不可错删——与 boot 装配读的 unwrap_or(false) 语义
+                // 不同源是刻意的：boot 读失败走 `?` 硬失败，此处读失败只剩
+                // 保守停扫一途）。
+                !nemesis_config::load_config(&gate_home.join("config.json"))
+                    .map(|c| c.cluster.as_ref().is_some_and(|cc| cc.enabled))
+                    .unwrap_or(true)
+            }));
             info!("[AgentFactory] checkpoint gc enabled (keep_turns/keep_days per config)");
         }
     }
