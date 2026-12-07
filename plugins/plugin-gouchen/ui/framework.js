@@ -105,9 +105,18 @@
     failReason: null,
   };
 
-  var listeners = { bridge: [], event: [] };
+  // 监听器双作用域：bridge/event = 壳级（随文档常驻）；sbridge/sevent =
+  // 分区级——renderSection 每次分区切换清空。页内分区导航（GCUI.navigate
+  // 契约）下不再整页重载，若分区监听不随切随清，旧分区闭包会跨分区积累
+  // （每切一次多挂一批，SSE 事件越派越慢 = 切换越用越卡的根因）。
+  // 注册落哪个作用域由 sectionScope 活动旗决定（onBridge/onEvent 处）。
+  var listeners = { bridge: [], event: [], sbridge: [], sevent: [] };
+  var sectionScope = false;
   function emit(kind, payload) {
     listeners[kind].forEach(function (fn) {
+      try { fn(payload); } catch (e) { /* 渲染器异常不拖垮框架 */ }
+    });
+    listeners['s' + kind].forEach(function (fn) {
       try { fn(payload); } catch (e) { /* 渲染器异常不拖垮框架 */ }
     });
   }
@@ -121,8 +130,14 @@
   // 第 1 步：向宿主 shell 要票据（iframe 发起——防票据早于页面就绪丢失）。
   function handshake() {
     var tries = 0;
-    var timer = setInterval(function () {
+    var post = function () {
       parent.postMessage({ type: 'npui-ready', plugin: PLUGIN }, location.origin);
+    };
+    // 首拍立即——setInterval 首拍要等满 500ms，整段票据握手白等半秒
+    //（重载路径首载体感的主项之一）。
+    post();
+    var timer = setInterval(function () {
+      post();
       if (++tries > 120) { clearInterval(timer); step('handshake', 'fail'); }
     }, 500);
     window.addEventListener('message', function (ev) {
@@ -354,34 +369,63 @@
   // ------------------------------------------------------------------
 
   var bodyEl = null;
+  var sectionTitleEl = null;
+  var shellMounted = false;
+
+  // 分区体渲染（每次分区切换跑）。页内 hash 导航（GCUI.navigate 契约）下
+  // 不再整页重载——桥接会话/凭据/SSE 全程存活，只换 bodyEl 内容。分区级
+  // 监听随切随清：先清空 sbridge/sevent 再渲染，本分区注册的监听只活到
+  // 下一次切换，跨分区不积累（否则每切一次多挂一批旧分区闭包，SSE 事件
+  // 派发越派越慢 = 切换越用越卡的根因）。
+  function renderSection(sectionId) {
+    var sec = SECTIONS[sectionId];
+    listeners.sbridge.length = 0;
+    listeners.sevent.length = 0;
+    clear(bodyEl);
+    if (sectionTitleEl) sectionTitleEl.textContent = TITLE + ' · ' + (sec ? sec.title : sectionId);
+    if (sec) {
+      sectionScope = true;
+      try { sec.render(bodyEl); } finally { sectionScope = false; }
+    } else {
+      bodyEl.appendChild(emptyBanner('未知分区', '清单里没有这个分区：' + sectionId));
+    }
+    paintTopTarget();
+  }
 
   function renderShell(sectionId) {
-    var root = document.getElementById('gc-root');
-    clear(root);
-    var sec = SECTIONS[sectionId];
-    var bridgeBar = h('div', { class: 'gc-bridge' });
-    var topTarget = h('span', { class: 'gc-topbar-target' });
-    topbarTargetEl = topTarget;
-    bodyEl = h('div', { class: 'gc-body' });
-    root.appendChild(h('div', { class: 'gc-shell' }, [
-      h('div', { class: 'gc-topbar' }, [
-        h('span', { class: 'gc-title', text: TITLE + ' · ' + (sec ? sec.title : sectionId) }),
-        topTarget,
-        h('span', { class: 'gc-phase', text: 'GCUI ' + (window.GCUI_VERSION || '') }),
-        h('span', { class: 'gc-spacer' }),
-        bridgeBar,
-      ]),
-      bodyEl,
-    ]));
-    paintBridge(bridgeBar);
-    paintTopTarget();
-    // 顶栏桥接状态条必须随阶段推进重绘（只在装配时刻画一次会永远停在
-    // wait——活体桥接全绿、UI 显示滞后，真浏览器首载抓到的回归）。
-    // renderShell 每次页面装载只跑一次，监听者不重挂不泄漏。
-    onBridge(function () { paintBridge(bridgeBar); paintTopTarget(); });
-    onWsReady(function () { refreshStatus().then(paintTopTarget).catch(function () { /* ignore */ }); });
-    if (sec) sec.render(bodyEl);
-    else bodyEl.appendChild(emptyBanner('未知分区', '清单里没有这个分区：' + sectionId));
+    if (!shellMounted) {
+      shellMounted = true;
+      var root = document.getElementById('gc-root');
+      clear(root);
+      var sec = SECTIONS[sectionId];
+      var bridgeBar = h('div', { class: 'gc-bridge' });
+      var topTarget = h('span', { class: 'gc-topbar-target' });
+      topbarTargetEl = topTarget;
+      sectionTitleEl = h('span', { class: 'gc-title', text: TITLE + ' · ' + (sec ? sec.title : sectionId) });
+      bodyEl = h('div', { class: 'gc-body' });
+      root.appendChild(h('div', { class: 'gc-shell' }, [
+        h('div', { class: 'gc-topbar' }, [
+          sectionTitleEl,
+          topTarget,
+          h('span', { class: 'gc-phase', text: 'GCUI ' + (window.GCUI_VERSION || '') }),
+          h('span', { class: 'gc-spacer' }),
+          bridgeBar,
+        ]),
+        bodyEl,
+      ]));
+      paintBridge(bridgeBar);
+      paintTopTarget();
+      // 顶栏桥接状态条必须随阶段推进重绘（只在装配时刻画一次会永远停在
+      // wait——活体桥接全绿、UI 显示滞后，真浏览器首载抓到的回归）。
+      // 壳级监听随文档只挂一次（此时 sectionScope=false → 落壳级注册表）；
+      // 分区渲染期间的注册落分区注册表、每切随清——两作用域互不污染。
+      onBridge(function () { paintBridge(bridgeBar); paintTopTarget(); });
+      onWsReady(function () { refreshStatus().then(paintTopTarget).catch(function () { /* ignore */ }); });
+      // 页内分区导航：宿主壳经 GCUI.navigate 改本页 hash → 就地换分区体；
+      // 首次整页装载仍走 boot → renderShell（本监听只管后续切换）。
+      window.addEventListener('hashchange', function () { renderSection(parseSection()); });
+    }
+    renderSection(sectionId);
   }
 
   function paintBridge(bar) {
@@ -5945,8 +5989,11 @@
   // 订阅辅助 + 引导
   // ------------------------------------------------------------------
 
-  function onBridge(fn) { listeners.bridge.push(fn); }
-  function onEvent(fn) { listeners.event.push(fn); }
+  // 分区渲染期间（sectionScope 旗在位）注册落分区注册表——renderSection
+  // 每次切换清空；壳级注册（renderShell 装配段 / 分区渲染外的任何时点）
+  // 落常驻注册表，随文档一生。
+  function onBridge(fn) { (sectionScope ? listeners.sbridge : listeners.bridge).push(fn); }
+  function onEvent(fn) { (sectionScope ? listeners.sevent : listeners.event).push(fn); }
 
   function parseSection() {
     var raw = (location.hash || '').replace(/^#\/?/, '');
@@ -5959,12 +6006,23 @@
     handshake();
   }
 
+  // 页内分区导航契约（宿主壳探测：GCUI.navigate 在场且返回 true = 页内
+  // 接管本次分区切换——hash 变更驱动 renderSection 就地换体，桥接会话
+  // 不重放；返回 false / 不在场 = 宿主回落整页重载，旧插件页不受影响）。
+  function navigate(sectionId) {
+    if (!SECTIONS[sectionId]) return false;
+    if (parseSection() === sectionId) return true;
+    location.hash = '/' + sectionId;
+    return true;
+  }
+
   // 框架对外面（分区渲染器演进 / 后续里程碑页面复用桥接层）。
   window.GCUI = {
     call: call,
     request: request,
     onBridge: onBridge,
     onEvent: onEvent,
+    navigate: navigate,
     bridge: bridge,
   };
 

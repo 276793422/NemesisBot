@@ -116,8 +116,13 @@ async function loadSection(id: string) {
 function select(id: string) {
   if (!manifest.value || id === active.value) return
   active.value = id
-  // 分区切换 = iframe 重载（每分区独立页面加载——v1 形态，页面间无共享
-  // 运行时是插件侧职责边界的一部分）。
+  // 页内分区导航优先（GCUI.navigate 契约——插件页自证在场即接管本次切换：
+  // 同文档 hash 导航，票据桥/作用域 WS/SSE 全程存活，切换零重载零握手重放，
+  // 毫秒级完成）。页面未实现该契约（旧插件页 / iframe 尚未装载完）→ 回落
+  // 整页重载（v1 行为：每分区独立页面加载，完整握手重放）。
+  type GcUiWindow = Window & { GCUI?: { navigate?: (sectionId: string) => boolean } }
+  const win = frameEl.value?.contentWindow as GcUiWindow | null | undefined
+  if (win?.GCUI?.navigate && win.GCUI.navigate(id)) return
   void loadSection(id)
 }
 
@@ -215,10 +220,11 @@ onBeforeUnmount(() => window.removeEventListener('message', onMessage))
         </nav>
       </aside>
       <div class="pui-frame-host">
-        <!-- :key 绑 src：分区间 src 差异全在 fragment（?v=&theme= 相同），只改
-             src 属性 = 浏览器同文档 fragment 导航——不重载、旧页面原地不动
-             （活机证据：src 已 #/analysis、内文仍是总览）。key 变化 = 元素整体
-             替换，强制真实导航，兑现「每分区独立页面加载」语义。 -->
+        <!-- :key 绑 src：分区间 src 差异全在 fragment（?v=&theme= 相同）。
+             本路径 = 回落装载（页面未实现 GCUI.navigate 页内契约 / 首载）：
+             key 变化 = 元素整体替换，强制真实导航 + 完整握手重放。已实现
+             页内导航的页面（勾陈 GCUI）切换不经过这里——select() 直接改
+             contentWindow.location.hash，本 iframe 元素原地不动。 -->
         <iframe
           v-if="iframeSrc"
           :key="iframeSrc"

@@ -322,3 +322,65 @@ describe('PluginUiShell 空态', () => {
     w.unmount()
   })
 })
+
+// select() 页内分区导航契约（GCUI.navigate 接管）——子标签切换慢的根因修复
+// 面：v1 每次切换整页重载 iframe（:key 绑 src → 元素替换）+ 完整握手重放
+// （预植 cookie + 票据 + 兑换 + WS + SSE 重连），健康链路也要 1s+。修复 =
+// 页面自证在场即接管：select() 先探测 contentWindow.GCUI.navigate，接管成功
+// → 同文档 hash 导航（桥/WS/SSE 全存活，零网络零重载）；返回 false（页面
+// 拒管该分区）或页面无 GCUI（旧插件页 / iframe 未装载完）→ 回落 v1 整页
+// 重载。jsdom 里 iframe 文档为空、contentWindow 无 GCUI，回落路径由上面
+// 「分区切换 / 主题」组覆盖；本组手工注入 GCUI 钉死三路裁决。
+describe('PluginUiShell select 页内分区导航契约（GCUI.navigate 接管）', () => {
+  function frameWindow(w: VueWrapper<any>): any {
+    return (w.find('iframe').element as HTMLIFrameElement).contentWindow
+  }
+
+  it('GCUI.navigate 接管：同文档 hash 导航——iframeSrc 不变、零预植零票据', async () => {
+    const w = await mountShell()
+    expect(ticketCalls()).toHaveLength(1) // 首载预植那张
+    const nav = vi.fn(() => true)
+    ;(frameWindow(w) as any).GCUI = { navigate: nav }
+    const srcBefore = frameSrc(w)
+    const elBefore = w.find('iframe').element
+
+    await w.findAll('.pui-item')[3].trigger('click') // 行动面板
+    await flushPromises()
+
+    expect(nav).toHaveBeenCalledTimes(1)
+    expect(nav).toHaveBeenCalledWith('action')
+    expect(w.find('.pui-item.active').text()).toBe('▶行动面板')
+    // src 不变 = :key 不变 = iframe 元素原地不动（不重载不握手重放）
+    expect(frameSrc(w)).toBe(srcBefore)
+    expect(w.find('iframe').element).toBe(elBefore)
+    // 接管路径零网络：没有第二次预植、没有第二次票据
+    expect(authedFetchMock).toHaveBeenCalledTimes(1)
+    expect(ticketCalls()).toHaveLength(1)
+    w.unmount()
+  })
+
+  it('navigate 返回 false（页面拒管该分区）：回落整页重载（先预植）', async () => {
+    const w = await mountShell()
+    const nav = vi.fn(() => false)
+    ;(frameWindow(w) as any).GCUI = { navigate: nav }
+
+    await w.findAll('.pui-item')[3].trigger('click')
+    await flushPromises()
+
+    expect(nav).toHaveBeenCalledWith('action')
+    expect(frameSrc(w)).toBe(`/plugins/${PLUGIN}/ui/index.html?v=0.4.0&theme=dark#/action`)
+    expect(authedFetchMock).toHaveBeenCalledTimes(2) // 首载 + 回落各预植一次
+    w.unmount()
+  })
+
+  it('页面无 GCUI（旧插件页）：回落整页重载（v1 行为不变）', async () => {
+    const w = await mountShell()
+    expect((frameWindow(w) as any).GCUI).toBeUndefined()
+
+    await w.findAll('.pui-item')[3].trigger('click')
+    await flushPromises()
+
+    expect(frameSrc(w)).toContain('#/action')
+    w.unmount()
+  })
+})
