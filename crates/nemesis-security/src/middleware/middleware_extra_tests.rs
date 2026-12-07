@@ -1118,7 +1118,12 @@ async fn extra_process_spawn_flood_before_marker_still_completes() {
     assert!(pid > 0);
 
     let mut appeared = false;
-    for _ in 0..100 {
+    // 60s 轮询窗（BUG-20261207-001）：窗原为 10s，与 4000 轮 cmd echo 洪泛的
+    // 健康耗时 ~4–8s 只余 2s——CI 满池争用（shards+UAT 同池）下洪泛拖过 10s
+    // 窗，marker 迟到即假红（2/2 复现于满池 shard 2，签名=精确 11.0s 窗耗尽）。
+    // 判别力不变：真楔死（piped 回归）子进程永不写 marker，60s 同样抓红；
+    // 慢而不死子进程在最恶劣负载下也远小于 60s。
+    for _ in 0..600 {
         if marker.exists() {
             appeared = true;
             break;
