@@ -315,7 +315,10 @@ impl Channel for SignalChannel {
                 let envelopes: Vec<SignalEnvelope> =
                     match nemesis_utils::http_cap::read_json_capped(
                         resp,
-                        crate::base::API_JSON_BODY_CAP,
+                        // BUG-20261207-042：批量接收端点走 16MB 帽（轮询间隙
+                        // 积压的未读信封按批量一次交付，4MB 通用帽会把极端积压
+                        // 永久卡死在超帽循环里）。
+                        crate::base::BATCH_RECEIVE_BODY_CAP,
                     )
                     .await
                     {

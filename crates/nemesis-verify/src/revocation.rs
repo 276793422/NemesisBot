@@ -95,6 +95,11 @@ fn strict_offline_from(v: Option<&str>) -> bool {
 /// 后两类不包装必炸。线程包装对无 tokio 的调用方零影响。
 /// nemesis-voice bootstrap.rs download_runtime_libs、
 /// nemesis-voice model.rs download_model_files（同款修复）。
+/// CRL 响应体帽（BUG-20261207-042）：`json()` 语法糖是无界 bytes() 全量
+/// 缓冲，失控分发点可灌流内存。CRL 是签名记账列表，体量随吊销数线性增长，
+/// 16MB 覆盖百万条级且仍是硬上界（超帽读入中途断开）。
+const CRL_BODY_CAP: u64 = 16 * 1024 * 1024;
+
 fn fetch_crl(base_url: &str, root_pub: &VerifyingKey) -> Result<Crl> {
     let url = format!("{}/v1/crl", base_url.trim_end_matches('/'));
     let resp: SignedResponse<Crl> = std::thread::spawn(move || -> Result<SignedResponse<Crl>> {
@@ -104,7 +109,13 @@ fn fetch_crl(base_url: &str, root_pub: &VerifyingKey) -> Result<Crl> {
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
-        Ok(client.get(&url).send()?.json()?)
+        // BUG-20261207-042：json() 无界缓冲改 http_cap 有帽读入（String
+        // 错误非 std Error，map_err 进 anyhow）。
+        let resp = client.get(&url).send()?;
+        let bytes = nemesis_utils::http_cap::read_body_capped_blocking(resp, CRL_BODY_CAP)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let parsed: SignedResponse<Crl> = serde_json::from_slice(&bytes)?;
+        Ok(parsed)
     })
     .join()
     .map_err(|_| anyhow::anyhow!("CRL fetch thread panicked"))??;

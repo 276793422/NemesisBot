@@ -421,7 +421,9 @@ impl Channel for MastodonChannel {
                 let notifications: Vec<serde_json::Value> =
                     match nemesis_utils::http_cap::read_json_capped(
                         resp,
-                        crate::base::API_JSON_BODY_CAP,
+                        // BUG-20261207-042：通知时间线是批量拉取端点（since_id
+                        // 不推进的失败路径原样重发同一批），走 16MB 帽。
+                        crate::base::BATCH_RECEIVE_BODY_CAP,
                     )
                     .await
                     {

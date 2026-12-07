@@ -203,7 +203,7 @@ impl MatrixChannel {
         }
 
         let sync_resp: MatrixSyncResponse =
-            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::MATRIX_SYNC_BODY_CAP)
                 .await
                 .map_err(|e| NemesisError::Channel(format!("matrix sync parse failed: {e}")))?;
 
@@ -240,7 +240,7 @@ impl MatrixChannel {
         }
 
         let sync_resp: MatrixSyncResponse =
-            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::MATRIX_SYNC_BODY_CAP)
                 .await
                 .map_err(|e| NemesisError::Channel(format!("matrix sync parse failed: {e}")))?;
 
@@ -515,7 +515,7 @@ impl Channel for MatrixChannel {
                             Ok(r) if r.status().is_success() => {
                                 match nemesis_utils::http_cap::read_json_capped(
                                     r,
-                                    crate::base::API_JSON_BODY_CAP,
+                                    crate::base::MATRIX_SYNC_BODY_CAP,
                                 )
                                 .await
                                 {
@@ -598,7 +598,7 @@ impl Channel for MatrixChannel {
 
                 let body: serde_json::Value = match nemesis_utils::http_cap::read_json_capped(
                     resp,
-                    crate::base::API_JSON_BODY_CAP,
+                    crate::base::MATRIX_SYNC_BODY_CAP,
                 )
                 .await
                 {

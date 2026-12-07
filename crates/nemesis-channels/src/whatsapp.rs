@@ -268,7 +268,10 @@ impl WhatsAppChannel {
 
                                 match nemesis_utils::http_cap::read_json_capped(
                                     resp,
-                                    crate::base::API_JSON_BODY_CAP,
+                                    // BUG-20261207-042：批量拉取端点走 16MB 帽
+                                    // （轮询间隙积压消息一次交付，4MB 通用帽会
+                                    // 把极端积压永久卡死在超帽循环里）。
+                                    crate::base::BATCH_RECEIVE_BODY_CAP,
                                 )
                                 .await
                                 {

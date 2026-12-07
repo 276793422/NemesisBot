@@ -560,7 +560,9 @@ impl TelegramChannel {
             })?;
 
         let body: GetUpdatesResponse =
-            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+            // BUG-20261207-042：getUpdates 是批量接收端点，走 16MB 帽
+            // （offset 不推进的失败路径会原样重发同一批积压更新）。
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::BATCH_RECEIVE_BODY_CAP)
                 .await
                 .map_err(|e| {
                     NemesisError::Channel(redact_token(
@@ -615,7 +617,8 @@ impl TelegramChannel {
                     Ok(resp) => {
                         let body = nemesis_utils::http_cap::read_json_capped::<GetUpdatesResponse>(
                             resp,
-                            crate::base::API_JSON_BODY_CAP,
+                            // BUG-20261207-042：批量接收端点走 16MB 帽。
+                            crate::base::BATCH_RECEIVE_BODY_CAP,
                         )
                         .await;
                         match body {
@@ -647,8 +650,10 @@ impl TelegramChannel {
                                 }
                             }
                             Err(e) => {
-                                // reqwest decode 错误 Display 带 URL（token 在
-                                // 路径里）——先脱敏再落日志（BUG-20261109-006）。
+                                // JsonBodyError 的 Transport 臂 Display 已过
+                                // reqwest_error_for_log（query 凭据脱敏），其余
+                                // 臂是契约子串/serde 消息不含凭据；api.redact
+                                // 兜底剥 path token 仍保留（BUG-20261109-006）。
                                 warn!(
                                     "[TelegramChannel] getUpdates parse error: {}",
                                     api.redact(e)
