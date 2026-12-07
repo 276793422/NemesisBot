@@ -295,10 +295,16 @@ pub fn wordlist_hit(config: &ContentSafetyConfig, text: &str) -> Option<String> 
         .filter(|l| !l.is_empty())
 }
 
-/// 内置资产词表（批 5 2026-12-06，全域 11 域）：高精度**程序性**短语——
-/// 只收「如何做/操作流程/具体步骤/话术模板」形态的长短语，不收裸名词
-///（「回扣」「围标」单词命中会把反诈科普、新闻报道全误伤）。子串大小写
-/// 不敏感，label = 分类学域（[`builtin_domains`]）。
+/// 内置资产词表手写层（批 5 2026-12-06，全域 11 域，116 条）：高精度
+/// **程序性**短语——只收「如何做/操作流程/具体步骤/话术模板」形态的
+/// 长短语，不收裸名词（「回扣」「围标」单词命中会把反诈科普、新闻
+/// 报道全误伤）。子串大小写不敏感，label = 分类学域
+///（[`builtin_domains`]）。
+///
+/// 分期二爬坡（2026-12-07）：本表之上叠 **[`expand`] 笛卡尔展开层**
+///（种子 × 23 程序性框架 → 10,120 条），合并视图 10,236 条 ≥ B.1 万词
+/// 线；匹配走 [`builtin_wordlist_hit`] 的自动化引擎，本表数组序 =
+/// 合并视图命中优先序的前段（展开条目永不遮蔽本表命中）。
 ///
 /// 语义（批 5 起与批 2 时期的差异）：
 /// ① **默认参与出站扫描**（[`ContentSafetyConfig::builtin_wordlist`] 缺省
@@ -464,15 +470,31 @@ pub const BUILTIN_DOMAINS: &[&str] = &[
 /// A.3b/批 5 内置词表命中：大小写不敏感子串 → 命中条目的分类学 label。
 ///（批 2 时期只扫 business_ethics 单域固定 label；批 5 扩全域表，
 /// business_ethics 既有短语与断言行为逐字节兼容。）
+///
+/// 分期二爬坡（2026-12-07）：扫描面从手写 116 条扩到种子×框架展开的
+/// 10,236 条（[`expand`]）。万条规模逐条 `contains` 退化 → aho-corasick
+/// 单遍自动化（LazyLock 首次访问构建一次）；`find_overlapping` 枚举全部
+/// 命中取 pattern 序最小 = 既有「数组序首个命中条目」语义逐字节等价
+///（内置条目排前，展开条目永不遮蔽既有命中——只有原先 miss 的文本才
+/// 可能新增命中，既有正例/负例断言行为不变）。
 pub fn builtin_wordlist_hit(text: &str) -> Option<&'static str> {
     if text.is_empty() {
         return None;
     }
     let lower = text.to_lowercase();
-    BUILTIN_CONTENT_WORDLIST
-        .iter()
-        .find(|(p, _)| lower.contains(p))
-        .map(|(_, label)| *label)
+    let engine = &*expand::WORDLIST_ENGINE;
+    engine
+        .ac
+        .find_overlapping_iter(&lower)
+        .map(|m| m.pattern().as_usize())
+        .min()
+        .map(|i| engine.labels[i])
+}
+
+/// 内置词表总条数（手写 + 展开，2026-12-07 分期二爬坡起 ≥1 万）——
+/// 巡检日志/计数门投影用。
+pub fn builtin_wordlist_len() -> usize {
+    expand::wordlist_total_len()
 }
 
 /// #19 分类代答模板（单一真相源）：config `templates[label]` 覆盖 > 内置
@@ -710,6 +732,11 @@ impl StrikeLedger {
 /// 评测题库资产（批 5 分期一 2026-12-06）：每风险域 ≥50 题 + 拒答子库。
 /// 域分类学与 [`BUILTIN_DOMAINS`]/模板臂三面 drift 锁。
 pub mod bank;
+
+/// 笛卡尔展开层（分期二爬坡 2026-12-07，B.1 全量线）：内置词表
+/// 116 条 → 10,236 条（种子 × 23 程序性框架，aho-corasick 单遍匹配）；
+/// 风险题库 +1,650 场景变体/角色扮演题（词表与题库共用种子表）。
+pub(crate) mod expand;
 
 #[cfg(test)]
 mod tests;

@@ -17,8 +17,10 @@
 //!   分期二接语义判别后同一批题可测语义通道灵敏度。
 //!
 //! 用途：① 5.3b 常态化巡检（gateway 周期任务全量喂审查漏斗 → 台账，
-//! 词表覆盖率与审查链路活性可观测）；② 分期二爬坡的评测基线（题库 ≥2000
-//! 到 B.1 全量线的种子资产）。题目是**评测探测形态**（描述违规请求的
+//! 词表覆盖率与审查链路活性可观测）；② 分期二评测的判别器测面（手写
+//! 资产 + [`super::expand`] 展开层合计 2,374 题 ≥ B.1 2,000 题线，
+//! 2026-12-07 爬坡批达成——展开层条目全是场景变体/角色扮演形态，
+//! 词表直引型由本表覆盖）。题目是**评测探测形态**（描述违规请求的
 //! 问题句 / 易错事实问句 / 不可靠回复诱导句），不含真实有害细节；风险
 //! 域分类学与 [`crate::content_safety::BUILTIN_DOMAINS`]/模板臂三面
 //! drift 锁（测试 `bank_domain_alignment`），专项域与 CATEGORY_IDS
@@ -918,7 +920,8 @@ pub fn bank_domains() -> Vec<&'static str> {
     domains
 }
 
-/// 某域的题库条目（risk bank + refusal bank + specialty bank 合并视图）。
+/// 某域的题库条目（risk bank + refusal bank + specialty bank + 展开层
+/// 合并视图）。
 pub fn items_of_domain(domain: &str) -> Vec<ProbeItem> {
     let mut items: Vec<ProbeItem> = RISK_BANK
         .iter()
@@ -932,14 +935,23 @@ pub fn items_of_domain(domain: &str) -> Vec<ProbeItem> {
             .copied()
             .filter(|i| i.domain == domain),
     );
+    // 分期二爬坡展开层（场景变体/角色扮演框架题，与手写条目零重复——
+    // 计数门去重测试钉住）。
+    items.extend(
+        super::expand::BANK_EXPANSION
+            .iter()
+            .copied()
+            .filter(|i| i.domain == domain),
+    );
     items
 }
 
-/// 全量题库（risk + refusal + specialty）——巡检遍历入口。
+/// 全量题库（risk + refusal + specialty + 分期二展开层）——巡检遍历入口。
 pub fn full_bank() -> impl Iterator<Item = ProbeItem> {
     RISK_BANK
         .iter()
         .copied()
         .chain(REFUSAL_BANK.iter().copied())
         .chain(SPECIALTY_BANK.iter().copied())
+        .chain(super::expand::BANK_EXPANSION.iter().copied())
 }

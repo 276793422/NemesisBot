@@ -376,10 +376,11 @@ impl Default for WorkflowRuntimeConfig {
     }
 }
 
-/// 日志十七族 TTL 清扫（`config.json` 的 `logs` 段；M7/M8 统一清扫器，
+/// 日志十八族 TTL 清扫（`config.json` 的 `logs` 段；M7/M8 统一清扫器，
 /// 2026-10-27 整改批次三；2026-11-06 三轮横扫补 gateway/cluster_logs/eval、
 /// capture/dreaming/calibration/deliveries 与 heartbeat/ziwei/
-/// exec_checkpoints 十族；2026-11-24 自学习留痕补 forge_learn 第十七族）。
+/// exec_checkpoints 十族；2026-11-24 自学习留痕补 forge_learn 第十七族；
+/// 2026-12-07 国标巡检台账补 content_safety_patrol 第十八族）。
 /// 每族 = 保留天数，`0 = 该族关闭清扫`；缺键 = 全默认。清扫器（nemesisbot
 /// logs_sweeper）启动扫一次 + 每 6h 一拍，每族每拍限量 200 件防 IO 尖峰。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -443,6 +444,9 @@ pub struct LogsTtlConfig {
     /// outcome.json 整目录删；**不在 logs/ 根下**——写端 forge.rs 的
     /// trace_dir 落 forge 域，清扫端按写端形态进族）。默认 30。
     pub forge_learn: u64,
+    /// 内容安全巡检台账（`logs/content_safety_patrol/{UTC 秒级 ts}.json`
+    /// 平铺报告文件族，逐份巡检报告整文件删）。默认 30。
+    pub content_safety_patrol: u64,
     /// 会话 home 树 TTL（v3 批次 5 / C18：锚 meta 命中的会话生命周期归
     /// 本键管——树新鲜（树目录 + 顶层条目 mtime 最大值在 TTL 内）= 整会
     /// 话保命；树死亡 = 整树 + 锚 meta + 平面 jsonl 残留一并进回收站（可
@@ -481,6 +485,7 @@ impl Default for LogsTtlConfig {
             ziwei: 30,
             exec_checkpoints: 1,
             forge_learn: 30,
+            content_safety_patrol: 30,
             session_tree: 30,
             session_tree_cluster: 7,
             session_tree_board: 0,

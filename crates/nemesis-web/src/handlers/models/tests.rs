@@ -328,6 +328,40 @@ fn list_passthrough_compact_context_tokens() {
     assert!(models[1]["compact_context_tokens"].is_null(), "缺省 = null");
 }
 
+/// models.list 透传供应商合规档案三键（国标批 4 遗留补齐：attr 编辑器
+/// seed/清除面依赖投影；缺省 null = 未设。投影无条件——记录键全构建可用，
+/// 与 update_field 写入臂同口径）。
+#[test]
+fn list_passthrough_vendor_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_str(&dir);
+    write_config(
+        dir.path(),
+        r#"{
+      "model_list": [
+        { "model_name": "m1", "model": "qwen/qwen3-30b",
+          "vendor_filing": "京网信备 2026-001 号",
+          "vendor_agreement": "已签协议 v2",
+          "vendor_data_source": "供应商自有语料" },
+        { "model_name": "m2", "model": "test/testai-1.1" }
+      ]
+    }"#,
+    );
+    if nemesis_config::global().is_some() {
+        eprintln!("skip list_passthrough_vendor_keys: process-global ConfigStore installed");
+        return;
+    }
+    let h = ModelsHandler::new();
+    let out = h.list(&home).unwrap().unwrap();
+    let models = out["models"].as_array().unwrap();
+    assert_eq!(models[0]["vendor_filing"], "京网信备 2026-001 号");
+    assert_eq!(models[0]["vendor_agreement"], "已签协议 v2");
+    assert_eq!(models[0]["vendor_data_source"], "供应商自有语料");
+    assert!(models[1]["vendor_filing"].is_null(), "缺省 = null");
+    assert!(models[1]["vendor_agreement"].is_null(), "缺省 = null");
+    assert!(models[1]["vendor_data_source"].is_null(), "缺省 = null");
+}
+
 /// C-4（2026-11-08）：api_base 行内编辑——http(s) URL 落盘 /
 /// 空串=清除回前缀自动推断 / 非法前缀 loud 拒 / trim 归一 /
 /// 未知字段报错清单含新键。注意 api_base 是 typed String（空串=「未设」

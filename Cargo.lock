@@ -4581,6 +4581,7 @@ name = "nemesis-security"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "aho-corasick",
  "argon2",
  "async-trait",
  "base64 0.22.1",

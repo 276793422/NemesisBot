@@ -139,7 +139,8 @@ async fn run_once(plugin: &SecurityPlugin) -> PatrolReport {
 }
 
 /// 台账落盘：`<logs_root>/content_safety_patrol/<UTC 秒级 ts>.json`。
-/// 同秒重跑覆盖同名文件（幂等）；目录治理挂账分期二（logs_sweeper 家族）。
+/// 同秒重跑覆盖同名文件（幂等）；目录治理已接入 logs_sweeper
+/// `content_safety_patrol` 族（2026-12-07，默认保留 30 天）。
 fn write_report(logs_root: &std::path::Path, report: &PatrolReport) -> std::io::Result<()> {
     let dir = logs_root.join("content_safety_patrol");
     std::fs::create_dir_all(&dir)?;
