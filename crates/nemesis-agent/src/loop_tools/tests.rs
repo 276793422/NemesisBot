@@ -473,6 +473,67 @@ async fn test_web_fetch_tool_invalid_url() {
     assert!(result.is_err());
 }
 
+// BUG-20261208-055 回归锁：web_fetch 传输失败的 reqwest Display 恒嵌完整 URL
+// （含 query 凭据）——闭环触发（closed port 连接拒绝），断言 query 秘密值
+// 与 " for url (" 尾巴不出现在错误串。
+#[tokio::test]
+async fn test_web_fetch_tool_transport_error_redacts_url_query() {
+    let tool = WebFetchTool::new(50000);
+    let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
+
+    let result = tool
+        .execute(
+            r#"{"url": "http://127.0.0.1:1/fetch?token=SECRET_TOKEN_ABC"}"#,
+            &ctx,
+        )
+        .await;
+    let err = result.unwrap_err();
+    assert!(err.contains("request failed"), "真实传输路径未触发: {err}");
+    assert!(!err.contains("SECRET_TOKEN_ABC"), "query 秘密值泄露: {err}");
+    assert!(
+        !err.contains(" for url ("),
+        "reqwest Display 尾巴未剥离: {err}"
+    );
+}
+
+// BUG-20261208-055 回归锁：Brave 搜索臂同款（map_err 裸 Display 位点）。
+#[tokio::test]
+async fn test_web_search_brave_transport_error_redacts_url_query() {
+    let config = WebSearchConfig {
+        brave_api_key: Some("key123".to_string()),
+        ..Default::default()
+    };
+    let tool = WebSearchTool::new(config);
+
+    let err = tool
+        .search_brave_at("http://127.0.0.1:1", "leakquery")
+        .await
+        .unwrap_err();
+    assert!(err.contains("request failed"), "真实传输路径未触发: {err}");
+    assert!(!err.contains("leakquery"), "query 泄露: {err}");
+    assert!(
+        !err.contains(" for url ("),
+        "reqwest Display 尾巴未剥离: {err}"
+    );
+}
+
+// BUG-20261208-055 回归锁：DDG 搜索臂（expand_error 位点，第一环 Display 嵌 URL）。
+#[tokio::test]
+async fn test_web_search_ddg_transport_error_redacts_url_query() {
+    let tool = WebSearchTool::new(WebSearchConfig::default());
+
+    let err = tool
+        .search_duckduckgo_at("http://127.0.0.1:1", "ddgquery")
+        .await
+        .unwrap_err();
+    assert!(err.contains("request failed"), "真实传输路径未触发: {err}");
+    assert!(!err.contains("ddgquery"), "query 泄露: {err}");
+    assert!(
+        !err.contains(" for url ("),
+        "reqwest Display 尾巴未剥离: {err}"
+    );
+}
+
 #[tokio::test]
 async fn test_cluster_rpc_tool() {
     let config = ClusterRpcConfig {

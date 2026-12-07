@@ -156,7 +156,13 @@ impl WebSearchTool {
             .header("X-Subscription-Token", &api_key)
             .send()
             .await
-            .map_err(|e| format!("request failed: {}", e))?;
+            // BUG-20261208-055：reqwest 错误串嵌完整 URL（含 query 凭据），真相源脱敏。
+            .map_err(|e| {
+                format!(
+                    "request failed: {}",
+                    nemesis_utils::http_redact::reqwest_error_for_log(&e)
+                )
+            })?;
 
         // BUG-20261122-016：非 2xx 必须报错而非进解析——Brave 4xx/429 的错误体
         // （如 {"error":[{"id":"RATE_LIMITED"}]}）没有 "web" 键，下方
@@ -339,7 +345,13 @@ impl WebSearchTool {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| format!("request failed: {}", e))?;
+            // BUG-20261208-055：reqwest 错误串嵌完整 URL（含 query 凭据），真相源脱敏。
+            .map_err(|e| {
+                format!(
+                    "request failed: {}",
+                    nemesis_utils::http_redact::reqwest_error_for_log(&e)
+                )
+            })?;
 
         let status = resp.status();
         // BUG-20261123-043：成功体有帽读（同 Brave——无帽 `.text()` 是横扫漏网残留）。
@@ -849,11 +861,20 @@ pub(super) fn truncate_str(s: &str, max_bytes: usize) -> (String, bool) {
 /// Format an error with its full source chain. reqwest collapses the real
 /// cause (TLS / DNS / connect / certificate) into an opaque "error sending
 /// request"; this surfaces the underlying reason for diagnosis.
-fn expand_error(prefix: &str, e: &dyn std::error::Error) -> String {
-    let mut msg = format!("{}: {}", prefix, e);
+/// BUG-20261208-055：reqwest::Error 的 Display 恒嵌完整 URL（含 query 凭据），
+/// 链上任一环命中即过真相源脱敏，其余环原样保留。
+fn expand_error(prefix: &str, e: &(dyn std::error::Error + 'static)) -> String {
+    // fn 签名的 dyn Error 默认继承引用生命周期非 'static，downcast_ref 须显式 + 'static。
+    fn redact(err: &(dyn std::error::Error + 'static)) -> String {
+        match err.downcast_ref::<reqwest::Error>() {
+            Some(re) => nemesis_utils::http_redact::reqwest_error_for_log(re),
+            None => err.to_string(),
+        }
+    }
+    let mut msg = format!("{}: {}", prefix, redact(e));
     let mut cur = e.source();
     while let Some(s) = cur {
-        msg.push_str(&format!(" | {}", s));
+        msg.push_str(&format!(" | {}", redact(s)));
         cur = s.source();
     }
     msg
