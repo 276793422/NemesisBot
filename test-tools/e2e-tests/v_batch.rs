@@ -1,6 +1,6 @@
 //! V 批真机 e2e（2026-08-23）。
 //!
-//! V1 (B1) 大输出 prune/spill 两档：测试 home + 真实 gateway（--local，独立
+//! V1 大输出 prune/spill 两档：测试 home + 真实 gateway（--local，独立
 //! 端口）+ 真实 WS 对话 + TestAIServer testai-8.0 脚本模型，断言：
 //!   ① 8KB-64KB 档（exec 30032 字符）→ request_log 中发给模型的是
 //!      head + 「结果过长已截断」标记 + tail，中段未发送；
@@ -8,17 +8,17 @@
 //!      且内容 = 完整工具结果；模型收到 locator；下一轮 read_file
 //!      offset/limit 取回中段切片（request_log 断言精确切片内容）。
 //!
-//! V2 (B4) 记忆前置注入两态：测试 home enable enhanced_memory（真 ONNX 插件 +
+//! V2 记忆前置注入两态：测试 home enable enhanced_memory（真 ONNX 插件 +
 //! all-MiniLM-L6-v2 模型）+ auto_inject=true → WSAPI（Dashboard 同款）
 //! memory.entries.store 存一条记忆 → 相关提问断言 `# Memory Context` 块
 //! 出现在 AI.Request.md + testai-9.0 报 MEM_INJECT_SEEN；不相关提问 →
 //! 无注入块 + MEM_NO_INJECT。
 //!
-//! V3 (B6) 只读并发批：testai-2.1 单响应 3 个 web_fetch（/slow?secs=6|3|2）
+//! V3 只读并发批：testai-2.1 单响应 3 个 web_fetch（/slow?secs=6|3|2）
 //! → 墙钟 ≈ 6s（串行 11s+）；三个结果全部回灌收尾轮；安全审计事件按
 //! 模型源序（6→3→2）落盘。pre-gateway 关 SSRF 层（loopback 会被拦）。
 //!
-//! V4 (B3) 委派真机（半边）：enable agents.claude_code_tool → testai-9.1
+//! V4 委派真机（半边）：enable agents.claude_code_tool → testai-9.1
 //! 发 claude_code 委派 → 真实 claude CLI 子进程在 cwd 建 cli_probe.txt →
 //! 文件物证 + accept_edits 差分证明（非交互能写入 ⟹ --permission-mode
 //! 真传到 CLI）+ 结果回灌 AI.Request.md。Codex 半边挂账。
@@ -635,7 +635,7 @@ async fn run_v1(ws: &TestWorkspace, cfg: &serde_json::Value) -> Result<()> {
 }
 
 // ===========================================================================
-// V2 (B4) 记忆前置注入真机 —— 两态断言
+// V2 记忆前置注入真机 —— 两态断言
 // ===========================================================================
 
 /// 与 V2 校准测试（crates/nemesis-memory/tests/real_plugin.rs
@@ -919,7 +919,7 @@ async fn run_v2(ws: &TestWorkspace, cfg: &serde_json::Value, web_port: u16) -> R
 }
 
 // ===========================================================================
-// V3 (B6) 只读并发真机 —— 墙钟 + 安全审计顺序
+// V3 只读并发真机 —— 墙钟 + 安全审计顺序
 // ===========================================================================
 
 /// V3 启动前钩子：关 SSRF 层。web_fetch 打 `127.0.0.1:<AI>/slow` 会被
@@ -1075,7 +1075,7 @@ async fn run_v3(
 }
 
 // ===========================================================================
-// V4 (B3) Claude Code 委派真机（半边；Codex 挂账）
+// V4 Claude Code 委派真机（半边；Codex 挂账）
 // ===========================================================================
 
 /// V4 启动前钩子：enable `agents.claude_code_tool`（默认关 + PATH 探测注册；
@@ -1175,7 +1175,7 @@ async fn run_v4(ws: &TestWorkspace, cfg: &serde_json::Value, web_port: u16) -> R
 }
 
 // ===========================================================================
-// V5 (B5) inbox/steer 端到端（web/WS 通道；真 IM 无凭据，挂账不变）
+// V5 inbox/steer 端到端（web/WS 通道；真 IM 无凭据，挂账不变）
 // ===========================================================================
 //
 // 前置架构事实（V5 的真 bug 与修复）：生产 pump（run_bus_arc，由

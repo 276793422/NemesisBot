@@ -173,7 +173,7 @@ fn l18_missing_file_no_generation_readers_fall_back() {
     assert!(loop_.config_generation().is_none());
     assert!(loop_.current_image_downscale(), "缺省开");
     assert_eq!(loop_.current_rate_limit_retries(), 10);
-    // B30：无代 → 缺省 8000（`agents.tool_result_cap` 缺省，拍板③）。
+    // 无代 → 缺省 8000（`agents.tool_result_cap` 缺省，拍板③）。
     assert_eq!(
         loop_.current_tool_result_cap(),
         nemesis_config::DEFAULT_TOOL_RESULT_CAP,
@@ -181,7 +181,7 @@ fn l18_missing_file_no_generation_readers_fall_back() {
     );
 }
 
-/// B30（2026-11-06 三方对比整改）：`agents.tool_result_cap` 世代快照读接线
+/// （2026-11-06 三方对比整改） `agents.tool_result_cap` 世代快照读接线
 /// ——绑定即见值 / 盘上改键不发布不生效 / round start 发布后生效 / 0=关
 /// 透传（gate 侧语义：prune 闸全关）。resolver 单一真相源在 nemesis-config
 /// （b30_raw_json_resolver_matches_typed_surface 钉死），此处只钉 L18 接线。

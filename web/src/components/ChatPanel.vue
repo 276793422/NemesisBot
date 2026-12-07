@@ -888,6 +888,14 @@ function isBgNoticeNote(msg: ChatMessage): boolean {
   return msg.noteKind === 'bg_notice'
 }
 
+/** message 工具中途回复注记谓词（2026-12-07 接线批）。注记行照常入列
+ *  （jsonl 占行锚——锚位/rewind 数学不动），渲染层整行隐藏（v-for 行
+ *  v-show）——可见面 = assistant 行 work 键回复轮（WorkTimelineBlock
+ *  过程流内绿色段）。与 steer_inject 同族形态。 */
+function isMidReplyNote(msg: ChatMessage): boolean {
+  return msg.noteKind === 'mid_reply'
+}
+
 // --- 系统通知条（2026-11-16 系统注入消息渲染成用户气泡 BUG）-------------
 // role=user 的内部注入行渲染为折叠单行通知条而非用户气泡——通知轮是真实
 // 轮次（agent 会回复），行照常占行号锚/可 rewind，只是展示形态区分于真人
@@ -957,7 +965,7 @@ function systemNoticeFamily(msg: ChatMessage): 'instruction' | 'notice' {
  *  细条（头像没出现 = 还在跑；头像出现 = 答案到了），与 live 占位行（无
  *  头像）同一语义。 */
 function isProcessRow(msg: ChatMessage): boolean {
-  return isCompactNote(msg) || isRateLimitNote(msg) || isBusyReceiptNote(msg) || isSteerInjectNote(msg) || isBgNoticeNote(msg) || isSystemNotice(msg)
+  return isCompactNote(msg) || isRateLimitNote(msg) || isBusyReceiptNote(msg) || isSteerInjectNote(msg) || isBgNoticeNote(msg) || isMidReplyNote(msg) || isSystemNotice(msg)
 }
 
 /** 压缩进行中（实时态）：驱动 context 进度条流光特效（2026-11-09 用户点名——
@@ -1441,6 +1449,15 @@ function handleWSMessage(data: any) {
         if (data.data.note_kind === 'steer_response') {
           chatStore.ingestSteerResponse(String(data.data.content ?? ''))
           return
+        }
+        // message 工具中途回复（2026-12-07 接线批）：live 载体帧并入进行中
+        // 时间线（pendingWork 回复轮，WorkTimelineBlock 绿色段），消息行
+        // 照常入列（jsonl 占行锚 occupies=true——锚位/rewind 数学不动），
+        // 渲染层隐藏（v-show）。仅 receive 帧摄取——sync 重放不调用
+        // （live 帧已在缓冲，重放再摄取成双份）；断线窗口丢失由 assistant
+        // 行 work 键兜底（后端 finish 落盘同源）。
+        if (data.data.note_kind === 'mid_reply') {
+          chatStore.ingestMidReply(String(data.data.content ?? ''))
         }
         // Skip addMessage if the watchdog already recovered this exact
         // response from session_log (late-arriving live frame, same tail).
@@ -4238,14 +4255,15 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- 插话注入注记行（2026-11-21 二次改版）整行隐藏：注记已并入 work
-           时间线（「LLM 返回的过程」内渲染插话落点），独立注记行不再露出；
-           行保留在 messages 数组（jsonl 占行锚/对齐合并数学不动），仅显示
-           面归零（v-show display:none，不占布局）。 -->
+      <!-- 插话注入注记行（2026-11-21 二次改版）+ message 中途回复注记行
+           （2026-12-07 接线批）整行隐藏：注记已并入 work 时间线（「LLM
+           返回的过程」内渲染落点），独立注记行不再露出；行保留在 messages
+           数组（jsonl 占行锚/对齐合并数学不动），仅显示面归零（v-show
+           display:none，不占布局）。 -->
       <div
         v-for="(msg, idx) in chatStore.messages"
         :key="idx"
-        v-show="!isSteerInjectNote(msg)"
+        v-show="!isSteerInjectNote(msg) && !isMidReplyNote(msg)"
         class="message"
         :class="msg.role"
       >

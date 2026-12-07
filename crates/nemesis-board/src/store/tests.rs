@@ -2716,7 +2716,7 @@ fn test_autopilot_crud_and_validation() {
     cleanup(&dir);
 }
 
-// B33/B34（授权快照升级）：autopilot.mode 字段——v25 迁移默认 live、
+// （授权快照升级） autopilot.mode 字段——v25 迁移默认 live、
 // shadow 落库 round-trip、promote（update 改 live）、非法值双闸 loud 拒绝、
 // 簿记写入（mark_run/set_cron_job）不漂移 updated_at 版本。
 #[test]
@@ -2762,7 +2762,7 @@ fn test_autopilot_mode_shadow_and_lineage_version() {
         .unwrap();
     assert_eq!(promoted.mode, "live");
 
-    // B33 版本语义：updated_at 只随内容/授权 patch 变化——触发落账与
+    // 版本语义：updated_at 只随内容/授权 patch 变化——触发落账与
     // cron job 簿记写入都不 bump（否则在途单子的 `rule:{id}@{updated_at}`
     // 血统戳逐次漂移，旧版身份回查不到）。
     let before = store.get_autopilot(live_ap.id).unwrap().updated_at;

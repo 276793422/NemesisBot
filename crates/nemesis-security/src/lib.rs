@@ -17,7 +17,20 @@
 //! - Merkle tree for proof generation/verification
 //! - ClamAV virus scanner integration
 
-#[cfg(feature = "security")]
+// 告警事件类型面（批 0 编译裁剪 2026-12-06 提取）：单一真相源，真实现
+// 与 shim 共享。security/compliance 任一开即编译（见 alert 三态注释）。
+#[cfg(any(feature = "security", feature = "compliance"))]
+pub mod alert_types;
+// 安全告警事件流三态（批 0 编译裁剪 2026-12-06）：
+// - 真：W1-W6 增强包与 8 层底座同在（默认形态）；
+// - shim：恰好只开一个 feature——恒静默顶替，类型面零漂移，8 层核心
+//   emit 点（pipeline/integrity）与增强模块 emit 点零织入；
+// - 缺席：双关（emit 点所属模块同缺席）。
+#[cfg(all(feature = "security", feature = "compliance"))]
+pub mod alert;
+#[cfg(any(feature = "security", feature = "compliance"))]
+#[cfg(not(all(feature = "security", feature = "compliance")))]
+#[path = "alert_stub.rs"]
 pub mod alert;
 #[cfg(feature = "security")]
 pub mod approval;
@@ -29,6 +42,18 @@ pub mod approval_rules;
 pub mod audit_log;
 #[cfg(feature = "security")]
 pub mod auditor;
+/// #12 环境基线核查（W3 批二 2026-12-05）：五族检查 + 报告落盘 +
+/// WARN 接入 #53 事件流。沙盒探针经 Option 闭包注入（不依赖
+/// nemesis-sandbox——customize 明文「不建强制依赖」）。
+/// compliance feature 门控（批 0 编译裁剪）：W1-W6 增强包射程。
+#[cfg(feature = "compliance")]
+pub mod baseline;
+/// #54 AEBA 行为统计基线（W5 2026-12-05）：审计链 → 7 天滚动基线
+///（频率/类型/失败率三维）→ 阈值偏离检测 → #53 事件流 + 报告落盘。
+/// 纯观测面（不拦截不改动）；user 切片参数预留给 #55 UEBA。
+/// compliance feature 门控（批 0 编译裁剪）：W1-W6 增强包射程。
+#[cfg(feature = "compliance")]
+pub mod behavior;
 #[cfg(feature = "scanner")]
 pub mod clamav;
 #[cfg(feature = "security")]
@@ -37,6 +62,13 @@ pub mod classifier;
 pub mod command;
 #[cfg(feature = "security")]
 pub mod command_arity;
+/// #17/#18/#19 内容安全三件套（W6 2026-12-05）：出站文本合规审查适配器
+/// （规范化审核接口 + HTTP 适配器 + 本地词表兜底 + 分类代答模板）。默认关
+/// （config.security.json `content_safety` 段，endpoint 非空或配词表才启用）。
+/// compliance feature 门控（批 0 编译裁剪）：W1-W6 增强包射程（原挂
+/// security cfg，随批 0 改挂——实现零依赖 security 基础设施，两态皆活）。
+#[cfg(feature = "compliance")]
+pub mod content_safety;
 #[cfg(feature = "security")]
 pub mod credential;
 pub mod credential_auto;
@@ -44,6 +76,22 @@ pub mod credential_auto;
 pub mod dlp;
 #[cfg(feature = "security")]
 pub mod editor_access;
+/// #13 模型端点健康（W3 批二 2026-12-05）：LLM 主通道调用出口失败率
+/// 环形计数 + 突增告警（只报不切）。埋点单点在 nemesis-agent
+/// chat_call_bounded（security feature 门控）。
+/// compliance feature 门控（批 0 编译裁剪）：W1-W6 增强包射程（原挂
+/// security cfg，随批 0 改挂——依赖 alert 三态，compliance-only 组合
+/// 走 shim）。
+#[cfg(feature = "compliance")]
+pub mod endpoint_health;
+/// #32 可验证执行体凭据（W4 2026-12-05）：gateway spawn executor 子进程时
+/// 注入短效 Ed25519 JWS 令牌 + 验证公钥 env，子进程 spawn 时刻验签 +
+/// claims 全查（sub/aud/exp/jti/workspace 绑定），fail-closed。密钥形态 =
+/// 网关进程内临时钥（不持久化——诚实边界见模块文档）。
+/// compliance feature 门控（批 0 编译裁剪）：W1-W6 增强包射程（原挂
+/// security cfg，随批 0 改挂）。
+#[cfg(feature = "compliance")]
+pub mod executor_credential;
 #[cfg(feature = "security")]
 pub mod guardian;
 #[cfg(feature = "security")]
@@ -56,8 +104,22 @@ pub mod matcher;
 pub mod merkle;
 #[cfg(feature = "security")]
 pub mod middleware;
+/// #50 出侧语义风险审查（W5 2026-12-05）：guardian 出侧版——final
+/// response 交付前过一次 LLM 审查（small_model 杂务通道），检测编码泄密/
+/// 规避式泄露/社工促成三类语义风险。默认关
+/// （config.security.json `output_semantic_review: true` 开启）。
+/// compliance feature 门控（批 0 编译裁剪）：W1-W6 增强包射程（原挂
+/// security cfg，随批 0 改挂——实现零依赖 security 基础设施）。
+#[cfg(feature = "compliance")]
+pub mod output_review;
 #[cfg(feature = "security")]
 pub mod pipeline;
+/// #41 漂移升格引擎（W5）：纯函数（drift_level/should_require_approval/
+/// 阈值常量）compliance-only 即活；drift_escalation_gate 深依赖
+/// auditor/pipeline（函数级挂 security cfg）——compliance-only 组合下
+/// 模块只剩纯函数面（计划 §批 0 定稿语义）。
+#[cfg(feature = "compliance")]
+pub mod policy_engine;
 #[cfg(feature = "security")]
 pub mod preexec;
 #[cfg(feature = "security")]
@@ -81,7 +143,7 @@ pub mod types;
 #[cfg(feature = "security")]
 pub mod vault;
 
-#[cfg(feature = "security")]
+#[cfg(any(feature = "security", feature = "compliance"))]
 pub use alert::{AlertDigest, AlertKind, AlertLevel, SecurityAlertEvent};
 #[cfg(feature = "security")]
 pub use approval::{ApprovalManager, ApprovalRequest, ApprovalStatus, MultiProcessApprovalManager};

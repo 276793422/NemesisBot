@@ -5271,11 +5271,11 @@ fn test_bug_20261119_189_status_no_abba_with_running_holder() {
     // running——与 start() 的 running→store 序（running guard 全程持有 +
     // recompute/save_store 请求 store）构成 ABBA 死锁。
     //
-    // 确定性红证的关键交错：**status(T2) 必须先于 T1 进入 store**。做法：
+    // 确定性红证的关键交错：**status 必须先于 T1 进入 store**。做法：
     // 主线程先持 store，T1 持 running 后停在放行栅栏前（不发 store 请求），
     // 放行 store 后 T2 是唯一竞争者（200ms 足够它卡进 store 临界区），此时
     // 才放行 T1 的 store 请求——
-    // 旧形态：T2 持 store 等 running（T1 持）、T1 等 store（T2 持）= 永久
+    // 旧形态：T2 持 store 等 running（持）、T1 等 store（持）= 永久
     //   互等，status_done 永不到达（recv_timeout 红）；
     // 新形态：T2 的 store 临界区不嵌套 running（读完即放锁、阻塞在 running
     //   上），T1 拿 store 后释放两锁，T2 立即完成（绿）。
@@ -5302,7 +5302,7 @@ fn test_bug_20261119_189_status_no_abba_with_running_holder() {
     let (release_t1_tx, release_t1_rx) = std::sync::mpsc::channel::<()>();
     let (status_done_tx, status_done_rx) = std::sync::mpsc::channel::<()>();
 
-    // T1：模拟 start() 临界区——先持 running，停在栅栏前；放行后才请求
+    // 模拟 start() 临界区——先持 running，停在栅栏前；放行后才请求
     // store（保证 T2 先入 store）。
     let svc1 = std::sync::Arc::clone(&svc);
     std::thread::spawn(move || {
@@ -5320,7 +5320,7 @@ fn test_bug_20261119_189_status_no_abba_with_running_holder() {
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("T1 must acquire running and park before the release gate");
 
-    // T2：并发 status——drop 后它是唯一的 store 竞争者（T1 还在栅栏前）。
+    // 并发 status——drop 后它是唯一的 store 竞争者（还在栅栏前）。
     let svc2 = std::sync::Arc::clone(&svc);
     std::thread::spawn(move || {
         let _ = svc2.status();

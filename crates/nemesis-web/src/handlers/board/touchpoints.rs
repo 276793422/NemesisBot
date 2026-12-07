@@ -11,7 +11,7 @@
 //!
 //! 本模块只做**漏斗**（状态机/审计/通知/单据落账）。挂卡方（P2 规格蒸馏
 //! / P3 原型里程碑）经 [`create_touchpoint_card`] 进场；确认/超时后的
-//! 机器续跑经 [`install_touchpoint_resume_hook`] 接管（P2/P3 装配）。
+//! 机器续跑经 [`install_touchpoint_resume_hook`] 接管（装配）。
 //!
 //! checkpoint 模式 = 死等语义（计划 §4 唯一例外）：等待窗到期后不默认
 //! 发车、转入同步沟通等待（通报一次），硬顶 `blocking_cap_secs` 到顶才
@@ -36,7 +36,7 @@ use super::*;
 const REMIND_AFTER_MS: i64 = 600_000;
 
 // ---------------------------------------------------------------------------
-// 恢复钩子槽（P2/P3 装配；未装配 = 诚实降级，机器不停摆）
+// 恢复钩子槽（装配；未装配 = 诚实降级，机器不停摆）
 // ---------------------------------------------------------------------------
 // B1.5b ⑧ 接缝化，B2.2 落位：槽族（TouchpointResume / TouchpointResumeFn /
 // TOUCHPOINT_RESUME_HOOK / install_touchpoint_resume_hook / fire）物理迁
@@ -365,7 +365,7 @@ fn respond_revise_spec(
 /// 局部返工（kind 分臂）：spec = 否决计数 → 熔断闸 → 同触点原载荷重挂
 /// （行内累计，复验即重问人工——无机械进展的第二次否决自然触发熔断）；
 /// prototype = 否决落账**不重挂**（每次机器周期挂新卡，卡内计数恒从 0
-/// 起）→ 恢复钩子证据回灌重派 → 机器闸复验取代人工复验（P3 语义），熔
+/// 起）→ 恢复钩子证据回灌重派 → 机器闸复验取代人工复验（语义），熔
 /// 断计数跨卡求和。钩子未装配 = 诚实降级：状态已落账、重派不发车。
 fn respond_rework_local(
     store: &BoardStore,
@@ -909,7 +909,7 @@ fn settled_issue_status(kind: TouchpointKind) -> IssueStatus {
 }
 
 // ---------------------------------------------------------------------------
-// P2 规格蒸馏闸（execute_plan_chain 前置闸）：体验型任务的规划入口在
+// 规格蒸馏闸（execute_plan_chain 前置闸）：体验型任务的规划入口在
 // 拆解之前先过这里——有人值守先蒸馏规格挂卡等人确认（确认/超时默认经
 // 恢复钩子回到拆解链，规格从触点 payload 烧进单据）；无人值守照常蒸馏
 // 但不等人（假设清单落账直通拆解）。非体验型零开销直通。
@@ -1167,7 +1167,7 @@ pub(super) fn ensure_touchpoint_resume_hook_installed(state: Arc<crate::api_hand
             None => return Err("board 服务未装配，无法续跑触点链".to_string()),
         };
         if r.kind == TouchpointKind::Prototype {
-            // P3 机器闸接线：confirm/timeout_default 补级联收口；
+            // 机器闸接线：confirm/timeout_default 补级联收口；
             // veto_local 证据回灌重派（机器闸复验取代人工复验）。
             return prototype_resume(&state, &store, r);
         }
@@ -1212,7 +1212,7 @@ pub(super) fn ensure_touchpoint_resume_hook_installed(state: Arc<crate::api_hand
     }
 }
 
-/// prototype 触点续跑（P3 机器闸接线）：按收口动作分派——
+/// prototype 触点续跑（机器闸接线）：按收口动作分派——
 /// - `confirm`/`timeout_default`：承载单已按 [`settled_issue_status`] 落账
 ///   （原型 = done），补级联收口（父单同步/依赖单补派/级联取消）。
 /// - `veto_local`：局部返工否决 → 证据回灌重派（沿用最后一次派发的

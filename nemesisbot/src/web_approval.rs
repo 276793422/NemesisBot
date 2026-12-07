@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use nemesis_types::agent::{AgentEvent, ApprovalResponder};
 
-/// #53 安全事件流（W3 批一）：审批拒绝/超时告警（fire-and-forget）。
+/// 安全事件流（批一）：审批拒绝/超时告警（fire-and-forget）。
 /// 本模块整体 `#[cfg(feature = "security")]` 门控，`nemesis_security` 恒在。
 fn alert_denial(
     kind: nemesis_security::AlertKind,
@@ -255,11 +255,14 @@ impl WebApprovalManager {
     /// `Ok(None)` = 层级门不过（CRITICAL 仅 process_exec 豁免 + 安装类
     /// 永不入规则），`Err` = pattern 推导失败或写盘失败（空 pattern =
     /// run_script 无 target 提取，这类操作保持每次人工）。
+    /// `scope`：`Some(session_key)` = 任务内规则（「🧷 本任务内
+    /// 允许」；仅该会话命中，会话删除/集群任务终态即摘）；None = 全局。
     fn save_always_rule(
         &self,
         operation: &str,
         target: &str,
         risk_level: &str,
+        scope: Option<&str>,
     ) -> Result<Option<String>, String> {
         use nemesis_security::approval_rules as rules;
         // 总是允许死信收敛（2026-11-23 ABCD 批 D）：`credential_use` 是
@@ -274,7 +277,7 @@ impl WebApprovalManager {
         let Some(path) = self.rules_path.as_ref() else {
             return Err("approval rules not configured (no workspace)".to_string());
         };
-        rules::persist_auto_allow_rule(path, operation, target, risk_level)
+        rules::persist_auto_allow_rule(path, operation, target, risk_level, scope)
     }
 
     /// 广播审批请求事件（无订阅者/通道关闭都是良性——审批等待不依赖广播）。
@@ -435,7 +438,7 @@ impl WebApprovalManager {
                      approval was raised; decision recorded for audit, original operation is gone"
                 );
                 if let Some(e) = entry {
-                    // #53：stale 拒绝也是真实用户裁决，照常告警。
+                    // stale 拒绝也是真实用户裁决，照常告警。
                     if !approved {
                         alert_denial(
                             nemesis_security::AlertKind::ApprovalDenied,
@@ -859,7 +862,7 @@ impl WebApprovalManager {
                                 "[WebApproval] approval journal timeout record failed for {request_id}: {e}"
                             );
                         }
-                        // #53：超时真裁决（respond 赢竞速走上一臂，不重复告警）。
+                        // 超时真裁决（respond 赢竞速走上一臂，不重复告警）。
                         alert_denial(
                             nemesis_security::AlertKind::ApprovalTimeout,
                             operation,
@@ -893,6 +896,7 @@ impl ApprovalResponder for WebApprovalManager {
         request_id: &str,
         approved: bool,
         always: bool,
+        task_scope: bool,
         note: Option<String>,
     ) -> Result<bool, String> {
         let entry = {
@@ -953,7 +957,7 @@ impl ApprovalResponder for WebApprovalManager {
             );
             return Err(format!("approval already decided: {request_id}"));
         }
-        // #53：用户拒绝 = High 告警（批准不告警——审批卡本身已是可见面）。
+        // 用户拒绝 = High 告警（批准不告警——审批卡本身已是可见面）。
         if !approved {
             alert_denial(
                 nemesis_security::AlertKind::ApprovalDenied,
@@ -993,14 +997,25 @@ impl ApprovalResponder for WebApprovalManager {
         // 批准 + 总是允许 → 写规则。裁决已送达不回滚；层级安全门
         // （CRITICAL 仅 process_exec 豁免 + 安装类永不入规则）不过则忽略
         // always 并 warn；规则写失败诚实回 Err（前端 toast 提示，本次批准
-        // 仍生效）。
+        // 仍生效）。task_scope=true（#40「🧷 本任务内允许」）→ 写任务内
+        // 规则（scope 服务端从 entry.session_key 派生，客户端只送旗标）；
+        // 双旗标同设 task_scope 胜（更窄作用域=更安全方向）；session_key
+        // 为空的条目降级全局（无会话可挂，诚实降级非静默）。
         if approved && always {
-            match self.save_always_rule(&entry.operation, &entry.target, &entry.risk_level) {
+            let scope = if task_scope {
+                Some(entry.session_key.as_str()).filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            match self.save_always_rule(&entry.operation, &entry.target, &entry.risk_level, scope) {
                 Ok(Some(pattern)) => {
                     tracing::info!(
-                        "[WebApproval] always-allow rule saved: {} {}",
+                        "[WebApproval] always-allow rule saved: {} {}{}",
                         entry.operation,
-                        pattern
+                        pattern,
+                        scope
+                            .map(|s| format!(" task_scope={s}"))
+                            .unwrap_or_default()
                     );
                 }
                 Ok(None) => {
@@ -1120,6 +1135,7 @@ impl ApprovalResponder for WebApprovalManager {
         batch_id: &str,
         approved: bool,
         always: bool,
+        task_scope: bool,
         note: Option<String>,
     ) -> Result<serde_json::Value, String> {
         if batch_id.is_empty() {
@@ -1178,7 +1194,7 @@ impl ApprovalResponder for WebApprovalManager {
                 skipped += 1;
                 continue;
             }
-            // #53：批量拒绝逐卡告警。
+            // 批量拒绝逐卡告警。
             if !approved {
                 alert_denial(
                     nemesis_security::AlertKind::ApprovalDenied,
@@ -1218,11 +1234,26 @@ impl ApprovalResponder for WebApprovalManager {
             responded += 1;
             responded_ids.push(id.clone());
             if approved && always {
-                match self.save_always_rule(&entry.operation, &entry.target, &entry.risk_level) {
+                // 批内逐卡各带自己的 session_key——task_scope 按卡派生
+                // 作用域（同批不同会话的卡各写各的 scope，不串台）。
+                let scope = if task_scope {
+                    Some(entry.session_key.as_str()).filter(|s| !s.is_empty())
+                } else {
+                    None
+                };
+                match self.save_always_rule(
+                    &entry.operation,
+                    &entry.target,
+                    &entry.risk_level,
+                    scope,
+                ) {
                     Ok(Some(pattern)) => tracing::info!(
-                        "[WebApproval] always-allow rule saved (batch): {} {}",
+                        "[WebApproval] always-allow rule saved (batch): {} {}{}",
                         entry.operation,
-                        pattern
+                        pattern,
+                        scope
+                            .map(|s| format!(" task_scope={s}"))
+                            .unwrap_or_default()
                     ),
                     Ok(None) => tracing::warn!(
                         "[WebApproval] always-allow ignored (batch) for {} (risk {}): CRITICAL ops \

@@ -81,7 +81,7 @@ pub(crate) enum RelayBranch {
     Successor(String),
     /// 无后继且自继续未打满 → 原 worker 带前轮基础自继续（round 从 1 起）。
     SelfRelay { round: usize },
-    /// 无后继且自继续打满 → 停车转人工（D10 兜底）。
+    /// 无后继且自继续打满 → 停车转人工（兜底）。
     Exhausted,
 }
 

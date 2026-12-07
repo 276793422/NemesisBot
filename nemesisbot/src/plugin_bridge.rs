@@ -1001,6 +1001,13 @@ pub fn register_plugin_tools(
         if let Some(op) = PluginToolBridge::map_operation(&meta.operation_type) {
             nemesis_security::types::declare_tool_operation(&meta.name, op);
         }
+        // （#37 实例级权限）配套声明资源实例身份 `plugin:<slug>`——ABAC
+        // 规则 resource 约束按此匹配（热装路径 runtime.rs ToolSync hook 同源）。
+        #[cfg(feature = "security")]
+        nemesis_security::types::declare_tool_resource(
+            &meta.name,
+            &format!("plugin:{}", reg.manifest.slug),
+        );
         agent_loop.register_tool(
             meta.name.clone(),
             Box::new(PluginToolBridge::new(meta, manager.clone())),

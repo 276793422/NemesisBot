@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn source_tag_always_matches_detection_presence() {
-    // F24 回归锁（契约面）：来源在命中点结构化记录——有路径必有来源标记、
+    // 回归锁（契约面）：来源在命中点结构化记录——有路径必有来源标记、
     // 无路径必空串，且标记值域闭合。旧 source_of 按路径内容猜（App Paths
     // 注册表值不含「app paths」字样 → 恒误标 known_path/path）的形态在本
     // 契约下不可能复现。
@@ -26,7 +26,7 @@ fn source_tag_always_matches_detection_presence() {
 #[cfg(windows)]
 #[test]
 fn expand_env_self_referential_var_terminates() {
-    // F23 回归锁：自引用环境变量（值含自身标记，REG_EXPAND_SZ 自引用残留
+    // 回归锁：自引用环境变量（值含自身标记，REG_EXPAND_SZ 自引用残留
     // 形态真实存在）曾让展开循环无限迭代——spawn 路径挂死。5 轮上限必须
     // 终止；终值保留标记原样（不再含可继续展开的完整 %VAR% 对也成立——
     // 上限语义是「停止展开」不是「清空」）。

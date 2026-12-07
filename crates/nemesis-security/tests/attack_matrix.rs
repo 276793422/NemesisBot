@@ -96,6 +96,7 @@ fn auditor_from_template(cfg: &serde_json::Value, protected: &[&str]) -> Securit
                         pattern: e["pattern"].as_str()?.to_string(),
                         action: e["action"].as_str()?.to_string(),
                         comment: e["comment"].as_str().unwrap_or("").to_string(),
+                        ..Default::default()
                     })
                 })
                 .collect();

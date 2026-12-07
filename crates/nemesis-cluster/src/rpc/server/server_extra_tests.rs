@@ -1334,3 +1334,246 @@ fn test_inbound_conn_config_default_matches_rpc_server_config() {
     assert_eq!(conn_cfg.send_timeout, server_cfg.send_timeout);
     assert_eq!(conn_cfg.idle_timeout, server_cfg.idle_timeout);
 }
+
+// ===========================================================================
+// #34：节点签名验签（dispatch 单一漏斗 wire 集成面）
+// ===========================================================================
+
+// 批 0 编译裁剪：node_sig 测试随模块走——compliance 裁剪态下 shim 行为
+// （恒过/恒不签）由装配点降级测试覆盖，本真实现矩阵不编译。
+#[cfg(feature = "compliance")]
+mod node_sig_wire {
+    use super::*;
+    use crate::config_loader::NodeSigMode;
+    use crate::roaming::mandate::MandateKeyFile;
+    use crate::roaming::node_sig::{NodeSigPolicy, NodeSigSigner};
+    use crate::roaming::trust::mandate_pin_forced;
+    use p256::ecdsa::SigningKey;
+    use rand::rngs::OsRng;
+    use std::path::PathBuf;
+
+    fn ns_temp_ws(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("nb_l13b_ns_wire_{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn ns_key_file(tag: &str) -> MandateKeyFile {
+        let sk = SigningKey::random(&mut OsRng);
+        MandateKeyFile {
+            private_key: hex::encode(sk.to_bytes().as_slice()),
+            public_key: hex::encode(crate::roaming::mandate::public_key_bytes(
+                sk.verifying_key(),
+            )),
+            created_at: format!("test-{tag}"),
+        }
+    }
+
+    fn ns_wire(from: &str, to: &str, action: &str, payload: serde_json::Value) -> WireMessage {
+        WireMessage {
+            version: "1.0".into(),
+            id: "ns-req-1".into(),
+            msg_type: "request".into(),
+            from: from.into(),
+            to: to.into(),
+            action: action.into(),
+            payload,
+            timestamp: chrono::Local::now().timestamp(),
+            error: String::new(),
+        }
+    }
+
+    /// A 端同源签名（绑定 wire 四元组 + 剥签前载荷）。
+    fn ns_sign_into(kf: &MandateKeyFile, wire: &WireMessage) -> WireMessage {
+        let signer = NodeSigSigner::from_key_file(kf).unwrap();
+        let sig = signer
+            .sign_for_request(&wire.from, &wire.to, &wire.id, &wire.action, &wire.payload)
+            .unwrap();
+        let mut w = wire.clone();
+        w.payload
+            .as_object_mut()
+            .unwrap()
+            .insert("_node_sig".into(), sig);
+        w
+    }
+
+    /// echo handler：回显收到的顶层键集 + task_id（断言 handler 永不见
+    /// `_node_sig`、业务载荷完整保留）。
+    fn register_echo(server: &RpcServer) {
+        server.register_handler(
+            "echo",
+            Box::new(|payload| {
+                Ok(serde_json::json!({
+                    "keys": payload
+                        .as_object()
+                        .map(|o| {
+                            let mut ks: Vec<String> = o.keys().cloned().collect();
+                            ks.sort();
+                            ks
+                        })
+                        .unwrap_or_default(),
+                    "echo_task": payload.get("task_id").cloned().unwrap_or(serde_json::Value::Null),
+                }))
+            }),
+        );
+    }
+
+    #[tokio::test]
+    async fn ns_wire_require_missing_sig_rejected() {
+        let ws = ns_temp_ws("require-missing");
+        let server = make_test_server();
+        register_echo(&server);
+        server.set_node_sig_policy(NodeSigPolicy::new(ws.clone(), NodeSigMode::Require, 300));
+        let resp = server
+            .handle_wire_message(ns_wire(
+                "node-a",
+                "node-b",
+                "echo",
+                serde_json::json!({"task_id": "t-1"}),
+            ))
+            .await;
+        assert!(
+            resp.error.contains("节点签名拒绝"),
+            "require + 无签必须拒: {}",
+            resp.error
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn ns_wire_signed_passes_and_handler_sees_stripped_payload() {
+        let ws = ns_temp_ws("signed-pass");
+        let kf = ns_key_file("sp");
+        mandate_pin_forced(&ws, "node-a", &kf.public_key).unwrap();
+        let server = make_test_server();
+        register_echo(&server);
+        server.set_node_sig_policy(NodeSigPolicy::new(ws.clone(), NodeSigMode::Require, 300));
+        let wire = ns_sign_into(
+            &kf,
+            &ns_wire(
+                "node-a",
+                "node-b",
+                "echo",
+                serde_json::json!({"task_id": "t-9"}),
+            ),
+        );
+        let resp = server.handle_wire_message(wire).await;
+        assert!(resp.error.is_empty(), "带合法签名必须过: {}", resp.error);
+        // handler 永不见 `_node_sig`；`_rpc` 元数据照常注入。
+        let keys: Vec<String> = resp
+            .payload
+            .get("keys")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        assert!(!keys.iter().any(|k| k == "_node_sig"), "keys: {keys:?}");
+        assert!(keys.iter().any(|k| k == "_rpc"), "keys: {keys:?}");
+        assert!(keys.iter().any(|k| k == "task_id"), "keys: {keys:?}");
+        assert_eq!(
+            resp.payload.get("echo_task"),
+            Some(&serde_json::json!("t-9")),
+            "业务载荷必须完整送达 handler"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn ns_wire_tampered_payload_rejected() {
+        let ws = ns_temp_ws("tamper");
+        let kf = ns_key_file("tp");
+        mandate_pin_forced(&ws, "node-a", &kf.public_key).unwrap();
+        let server = make_test_server();
+        register_echo(&server);
+        server.set_node_sig_policy(NodeSigPolicy::new(ws.clone(), NodeSigMode::Verify, 300));
+        // 签名对 {task_id:"t-9"}，wire 上载荷被换 → PayloadMismatch。
+        let mut wire = ns_sign_into(
+            &kf,
+            &ns_wire(
+                "node-a",
+                "node-b",
+                "echo",
+                serde_json::json!({"task_id": "t-9"}),
+            ),
+        );
+        wire.payload["task_id"] = serde_json::json!("evil");
+        let resp = server.handle_wire_message(wire).await;
+        assert!(
+            resp.error.contains("载荷摘要不匹配"),
+            "篡改载荷必须拒: {}",
+            resp.error
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn ns_wire_ping_exempt_under_require() {
+        let ws = ns_temp_ws("ping-exempt");
+        let server = make_test_server();
+        // RpcServer::new 注册了 ping 默认桩——require 模式下无签 ping 直接
+        // 成功处理（error 空）= 免验的最强证明；若验签拦截会是「节点签名
+        // 拒绝」error。
+        server.set_node_sig_policy(NodeSigPolicy::new(ws.clone(), NodeSigMode::Require, 300));
+        let resp = server
+            .handle_wire_message(ns_wire("node-a", "node-b", "ping", serde_json::json!({})))
+            .await;
+        assert!(
+            resp.error.is_empty(),
+            "ping 免验（require 下无签也放行）: {}",
+            resp.error
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn ns_wire_verify_missing_sig_allows() {
+        let ws = ns_temp_ws("verify-missing");
+        let server = make_test_server();
+        register_echo(&server);
+        server.set_node_sig_policy(NodeSigPolicy::new(ws.clone(), NodeSigMode::Verify, 300));
+        let resp = server
+            .handle_wire_message(ns_wire(
+                "node-a",
+                "node-b",
+                "echo",
+                serde_json::json!({"task_id": "t-2"}),
+            ))
+            .await;
+        assert!(
+            resp.error.is_empty(),
+            "verify + 无签 = 旧行为放行: {}",
+            resp.error
+        );
+        assert_eq!(
+            resp.payload.get("echo_task"),
+            Some(&serde_json::json!("t-2"))
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn ns_wire_verify_absent_pin_allows_dormant() {
+        let ws = ns_temp_ws("verify-dormant");
+        let kf = ns_key_file("vd");
+        let server = make_test_server();
+        register_echo(&server);
+        // 簿缺席（regime 休眠）+ 签名在场 → verify 放行（限频 warn）。
+        server.set_node_sig_policy(NodeSigPolicy::new(ws.clone(), NodeSigMode::Verify, 300));
+        let wire = ns_sign_into(
+            &kf,
+            &ns_wire(
+                "node-a",
+                "node-b",
+                "echo",
+                serde_json::json!({"task_id": "t-3"}),
+            ),
+        );
+        let resp = server.handle_wire_message(wire).await;
+        assert!(
+            resp.error.is_empty(),
+            "verify + 簿缺席（regime 休眠）= 放行: {}",
+            resp.error
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+}

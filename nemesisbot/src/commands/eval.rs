@@ -65,6 +65,22 @@ pub enum EvalAction {
         #[command(subcommand)]
         action: super::eval_rules::RulesAction,
     },
+    /// Apply a hardening suggestion from a risk-assessment report
+    /// (cross-platform, no sandbox needed). Shows the suggestion, asks for
+    /// confirmation (or pass --yes), then writes it back to the skill
+    /// definition on disk (original kept as *.md.bak). Only skills with an
+    /// on-disk SKILL.md in this workspace are writable; builtin skills and
+    /// prompt-kind suggestions are rejected with an honest message.
+    Hardening {
+        /// Report directory containing hardening.json (from a risk eval).
+        report_dir: PathBuf,
+        /// Skip the interactive confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+        /// Use ./.nemesisbot as the home for skill resolution (same as --local).
+        #[arg(long)]
+        local: bool,
+    },
 }
 
 #[derive(Args)]
@@ -90,6 +106,13 @@ pub struct EvalCommon {
     /// with exit 1 (mutex lock).
     #[arg(long)]
     pub fail_on_risk: bool,
+    /// Skip the LLM-generated hardening suggestion when the conclusion is
+    /// "risk". By default a suggestion is generated after a risk
+    /// assessment (one extra LLM call in this process) and written next to
+    /// the report; pass this to skip it (scripted runs that only need the
+    /// verdict).
+    #[arg(long)]
+    pub no_hardening: bool,
 }
 
 pub async fn run(action: EvalAction, cli_local: bool) -> Result<()> {
@@ -97,6 +120,19 @@ pub async fn run(action: EvalAction, cli_local: bool) -> Result<()> {
     // 不受下面的 Windows-only bail 影响。
     if let EvalAction::Rules { action } = action {
         return super::eval_rules::run(action, cli_local).await;
+    }
+    // hardening apply：同样纯文件操作跨平台前置（读建议 → 展示 →
+    // 确认 → 写回；不触沙盒）。compliance 闸（批 0 编译裁剪）：eval
+    // hardening = W5 合规增强包射程——裁剪态此臂不编译（clap 枚举变体
+    // 仍在，运行期落入后置 windows-only 臂诚实报错）。
+    #[cfg(feature = "compliance")]
+    if let EvalAction::Hardening {
+        report_dir,
+        yes,
+        local,
+    } = action
+    {
+        return crate::eval_hardening::run_apply(&report_dir, yes, local || cli_local);
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -110,8 +146,10 @@ pub async fn run(action: EvalAction, cli_local: bool) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
         let (kind, subject, prompt_text, common) = match action {
-            // Rules 已在函数开头前置处理，这里不可达——保留分支保 match 穷尽。
+            // Rules / Hardening 已在函数开头前置处理，这里不可达——保留
+            // 分支保 match 穷尽。
             EvalAction::Rules { .. } => unreachable!("Rules handled before platform gate"),
+            EvalAction::Hardening { .. } => unreachable!("Hardening handled before platform gate"),
             EvalAction::Prompt { text, file, common } => {
                 let subject = match (&text, &file) {
                     (Some(t), _) => t.clone(),
@@ -291,7 +329,7 @@ async fn run_eval(
         None => monitor_dll_path()?,
     };
 
-    // 6f.0 — concurrent-eval lock（F1，2026-08-19）。Sandboxie.ini 是全局
+    // 6f.0 — concurrent-eval lock（2026-08-19）。Sandboxie.ini 是全局
     // 单文件：两个 eval 并发会互相覆盖/删除对方的 box 段（A 的
     // strip_stale restore 会删掉 B 正在用的段）。锁放 ini 旁（不是 home
     // 根——多 home 共用 SbieSvc/ini，必须护住 ini 本身）。原子 create_new
@@ -363,7 +401,7 @@ async fn run_eval(
         // `key:1=...` 编辑语法行——Sandboxie 运行时**不认**。列表型 key 的
         // 正确写法是 `append` 子命令——它产出普通多行 `ClosedFilePath=...`。
         //（受控实验链：append 两次得到两行 ClosedFilePath=，格式正确。）
-        // F3（2026-08-19）：凭据关闭面扩到 20 条——浏览器（Chromium 系全家
+        // （2026-08-19） 凭据关闭面扩到 20 条——浏览器（Chromium 系全家
         // + Firefox）、云/容器 CLI（.aws/.azure/.gcloud/.kube/.docker/
         // .terraform.d）、包管理 token（.npmrc/.netrc/.pypirc/.cargo/
         // credentials*）、密钥环（.gnupg / Microsoft\Crypto）、git 内联
@@ -408,6 +446,31 @@ async fn run_eval(
         .await
         .context("start eval LLM proxy")?;
 
+        // 加固建议的 provider（评估同款真实模型；构造失败诚实降级为
+        // None——Risk 时跳过生成，不影响评估链）。
+        // compliance 闸（批 0 编译裁剪）：加固 provider = W5 增强包射程
+        // ——裁剪态恒 None（生成面整体缺席）。
+        #[cfg(feature = "compliance")]
+        let hardening_provider: Option<
+            std::sync::Arc<dyn nemesis_providers::router::LLMProvider>,
+        > = if common_args.no_hardening {
+            None
+        } else {
+            match crate::eval_hardening::build_provider(&resolution, &real_home.join("workspace")) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!(
+                        "[eval] WARN: 加固 provider 构造失败（{e:#}）——Risk 时将跳过建议生成"
+                    );
+                    None
+                }
+            }
+        };
+        #[cfg(not(feature = "compliance"))]
+        let hardening_provider: Option<
+            std::sync::Arc<dyn nemesis_providers::router::LLMProvider>,
+        > = None;
+
         let eval_result = run_phases(
             real_origin.as_str(),
             &real_home,
@@ -430,6 +493,7 @@ async fn run_eval(
             &subject,
             &prompt_text,
             &agent_exe,
+            hardening_provider,
         )
         .await;
 
@@ -443,12 +507,12 @@ async fn run_eval(
     // eval error), but a failed ini restore on an otherwise-successful run
     // fails the command: an unrestored ini is real-environment pollution.
     clean_box(&start_exe, &eval_box, &eval_box_root);
-    // F2（2026-08-19）：clean_box 的 delete_sandbox 是异步的——不等它完成就
+    // （2026-08-19） clean_box 的 delete_sandbox 是异步的——不等它完成就
     // restore ini 的话，SbieSvc 可能正按一个（已被 restore 删掉的）段继续
     // 删除 → box_root 残留。等 box_root 消失（上限 15s；超时 WARN 放行，
     // 不让清理卡死主流程——SbieSvc 卡 registry hive 时由 close_temp 的重试兜）。
     wait_box_deleted(&eval_box_root, std::time::Duration::from_secs(15));
-    // F2：ini 还原走 tmp+rename 原子写（save_rules 同款）。直接 fs::write
+    // ini 还原走 tmp+rename 原子写（save_rules 同款）。直接 fs::write
     // 在写一半断电/崩溃时撕裂**全局** Sandboxie.ini——殃及 NemesisBox 主
     // 沙盒，不只是 eval。
     let ini_restore = (|| -> Result<()> {
@@ -479,9 +543,9 @@ async fn run_eval(
 }
 
 // ---------------------------------------------------------------------------
-// concurrent-eval lock（F1，2026-08-19）
+// concurrent-eval lock（2026-08-19）
 //
-// L19（改进项三期 2026-11-03）并发池合同映射：这是 writer 池手法的
+// （改进项三期 2026-11-03） 并发池合同映射：这是 writer 池手法的
 // **跨进程形态**，锁文件不能换成进程内 WorkPool——
 // - permit=1 全局串行：保护对象是 Sandboxie.ini 这个**全局单文件**（所有
 //   home 共用），进程内池的账本/信号量护不住跨进程资源，锁文件是同一
@@ -625,7 +689,12 @@ async fn run_phases(
     subject: &str,
     prompt_text: &str,
     agent_exe: &Path,
+    hardening_provider: Option<std::sync::Arc<dyn nemesis_providers::router::LLMProvider>>,
 ) -> Result<()> {
+    // 合规增强包裁剪态（批 0 编译裁剪）：生成面整块 cfg 缺席 → 本参数
+    // 仅在 compliance-on 下被消费——裁剪态显式丢弃防 unused 警告。
+    #[cfg(not(feature = "compliance"))]
+    let _ = hardening_provider;
     // Minimal sanitized config (see agent_factory read-points):
     // model list with fake key + proxy base; everything else defaults.
     // NOTE agents.defaults.llm selects the model (get_effective_llm) — without
@@ -918,6 +987,52 @@ async fn run_phases(
     // 这里直接 exit（会跳过 ini restore，见 assess_and_report 文档）。
     let risk_exit = assess_and_report(&out_dir, real_home, common_args.fail_on_risk);
     RISK_EXIT_FLAG.store(risk_exit, std::sync::atomic::Ordering::Release);
+
+    // 自动加固（安全图谱）：结论=有风险且未跳过时生成加固建议。
+    // 诚实降级——生成/落盘失败只 WARN，评估结论与退码链不受影响（加固
+    // 是增值面不是评估面）。输入 assessment.json = 评估落盘的同一份
+    // （单一真相：评估结论是什么，加固看到的就是什么）。
+    // compliance 闸（批 0 编译裁剪）：生成面引用 eval_hardening（双闸
+    // 模块）——裁剪态整块缺席（hardening_provider 恒 None，语义一致）。
+    #[cfg(feature = "compliance")]
+    if risk_exit && !common_args.no_hardening {
+        match hardening_provider.as_deref() {
+            None => eprintln!(
+                "[eval] hardening suggestion skipped (--no-hardening or provider unavailable)"
+            ),
+            Some(provider) => {
+                let assessment = std::fs::read_to_string(out_dir.join("assessment.json"))
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+                let Some(assessment) = assessment else {
+                    eprintln!("[eval] WARN: assessment.json 不可读，跳过加固建议生成");
+                    return Ok(());
+                };
+                match crate::eval_hardening::generate(
+                    provider,
+                    model_name,
+                    kind,
+                    subject,
+                    &assessment,
+                )
+                .await
+                {
+                    Ok(s) => match crate::eval_hardening::write_files(&out_dir, &s) {
+                        Ok(()) => println!(
+                            "[eval] 加固建议已生成：{}（应用：nemesisbot eval hardening <报告目录>）",
+                            out_dir.join(crate::eval_hardening::HARDENING_MD).display()
+                        ),
+                        Err(e) => {
+                            eprintln!("[eval] WARN: 加固建议落盘失败（{e:#}）——生成结果未存档")
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("[eval] WARN: 加固建议生成失败（{e:#}）——评估结论不受影响")
+                    }
+                }
+            }
+        }
+    }
 
     Ok(())
 }
@@ -1465,7 +1580,7 @@ fn clean_box(start_exe: &Path, box_name: &str, box_root: &Path) {
         .status();
 }
 
-/// F2（2026-08-19）：轮询等 box_root 被 SbieSvc 删除（clean_box 的删除是
+/// （2026-08-19） 轮询等 box_root 被 SbieSvc 删除（clean_box 的删除是
 /// 异步的）。上限 `max`；超时只 WARN 不报错——清理不能卡死主流程。
 #[cfg(target_os = "windows")]
 fn wait_box_deleted(box_root: &Path, max: std::time::Duration) {

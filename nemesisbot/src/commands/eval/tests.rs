@@ -749,6 +749,7 @@ fn eval_common() -> EvalCommon {
         observe_secs: 1800,
         local: false,
         fail_on_risk: false,
+        no_hardening: true,
     }
 }
 
@@ -1813,7 +1814,7 @@ mod r9_real_chain {
     /// 起一个真链路子进程：env 定位 engine home（不用 --local）、中立 cwd、
     /// kill_on_drop 防泄漏。注入 CLI 覆盖 profile（测量模式下子进程计数落
     /// NEMESISBOT_COVERAGE_DIR；非测量环境 env 为空零影响）——曾因缺这行，
-    /// B1 全量插桩跑里 eval 真链路 ~280 行覆盖全部丢在子进程默认位置。
+    /// 全量插桩跑里 eval 真链路 ~280 行覆盖全部丢在子进程默认位置。
     pub(super) async fn spawn_eval(
         bin: &Path,
         args: &[&str],

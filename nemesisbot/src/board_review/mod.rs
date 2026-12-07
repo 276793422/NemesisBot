@@ -867,7 +867,7 @@ async fn review_issue(
         nemesis_board::report::MAX_INLINE_BYTES + 8 * 1024,
         &prior_gaps,
     );
-    // 交付形态注记（D2，2026-12-01）：本地档 = 直接落盘无 changeset，
+    // 交付形态注记（2026-12-01）：本地档 = 直接落盘无 changeset，
     // 「变更边界」类约束按弱核对口径裁；集群档不注入（变更集合并段照常
     // 硬核对）。vision 路径复用同一 prompt，注记自然跟随。
     if let Some(note) = render_execution_form_note(effective_execution(
@@ -1645,7 +1645,7 @@ async fn review_issue(
                 || nemesis_workflow_core::dispatch::parse_local_receiver(&d.worker_id).is_some()
         }) {
             // 本机 worker / 本地档派发（接收者词 self / expert:<slug>，双档
-            // B2 后本地账本 worker_id = 接收者词而非节点 id）：工件就在本机
+            // 后本地账本 worker_id = 接收者词而非节点 id）：工件就在本机
             // （本地执行根 = 项目目录工作树），取证走执行型评审轮（或人工），
             // 不绕 peer_chat 自发自收——本地词若落下方集群取证臂，
             // dispatch_selfcheck 对着接收者词发 submit_peer_chat 必败
@@ -4432,7 +4432,7 @@ pub(crate) fn record_auto_decide(
             obj.insert(k.clone(), v.clone());
         }
     }
-    // B33 授权血统（D1 拍板：血统从单子 origin 读，非规则现状态）——
+    // 授权血统（拍板：血统从单子 origin 读，非规则现状态）——
     // 单子出生时 origin_meta 已烧入 `rule_version={id}@{updated_at}` 与
     // `mode`（见 plan.rs autopilot_new_issue），本漏斗统一把它带上审计行：
     // 重派/验收/转人工沿用旧授权延续语义，血统戳取自单子行（不可变），

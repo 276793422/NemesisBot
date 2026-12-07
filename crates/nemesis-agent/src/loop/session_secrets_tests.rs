@@ -120,7 +120,7 @@ fn out_of_scope_alias_rejected_without_lookup() {
     let _g = VAULT_SLOT_LOCK.lock();
     let _cleanup = Cleanup;
     // resolver 一旦被调用即 panic（测试失败）——证明越界臂不查库、
-    // 不给别名存在性信号（B4 主防线）。
+    // 不给别名存在性信号（主防线）。
     set_global_vault_resolver(Arc::new(|_alias| {
         panic!("out-of-scope alias must not reach the resolver");
     }));

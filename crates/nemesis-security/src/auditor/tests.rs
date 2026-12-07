@@ -65,6 +65,7 @@ fn test_auditor_allow_with_rules() {
             pattern: "**".to_string(),
             action: "allow".to_string(),
             comment: "allow all reads".to_string(),
+            ..Default::default()
         }],
     );
 
@@ -376,6 +377,7 @@ fn test_rule_matching_with_matcher() {
             pattern: "/tmp/*.txt".to_string(),
             action: "allow".to_string(),
             comment: "allow txt in tmp".to_string(),
+            ..Default::default()
         }],
     );
 
@@ -422,6 +424,7 @@ fn test_command_pattern_matching() {
             pattern: "git *".to_string(),
             action: "allow".to_string(),
             comment: "allow git".to_string(),
+            ..Default::default()
         }],
     );
 
@@ -454,6 +457,7 @@ fn test_domain_pattern_matching() {
             pattern: "*.github.com".to_string(),
             action: "allow".to_string(),
             comment: "allow github".to_string(),
+            ..Default::default()
         }],
     );
 
@@ -681,11 +685,13 @@ fn test_auditor_multiple_rules_priority() {
                 pattern: "/tmp/safe/*".to_string(),
                 action: "allow".to_string(),
                 comment: "allow safe subdir".to_string(),
+                ..Default::default()
             },
             SecurityRule {
                 pattern: "/tmp/*".to_string(),
                 action: "deny".to_string(),
                 comment: "deny tmp".to_string(),
+                ..Default::default()
             },
         ],
     );
@@ -737,6 +743,7 @@ fn test_auditor_set_rules_overwrites() {
             pattern: "**".to_string(),
             action: "allow".to_string(),
             comment: "allow all".to_string(),
+            ..Default::default()
         }],
     );
 
@@ -762,6 +769,7 @@ fn test_auditor_set_rules_overwrites() {
             pattern: "**".to_string(),
             action: "deny".to_string(),
             comment: "deny all".to_string(),
+            ..Default::default()
         }],
     );
 
@@ -1582,6 +1590,7 @@ fn test_auditor_network_upload_rule() {
             pattern: "*.example.com".to_string(),
             action: "allow".to_string(),
             comment: "allow example.com".to_string(),
+            ..Default::default()
         }],
     );
 
@@ -1613,6 +1622,7 @@ fn test_auditor_process_suspend_rule() {
             pattern: "*".to_string(),
             action: "allow".to_string(),
             comment: "allow suspend".to_string(),
+            ..Default::default()
         }],
     );
 
@@ -1804,6 +1814,7 @@ fn test_evaluate_request_default_arm_hardware_and_system_rules() {
             pattern: "cfg-*".to_string(),
             action: "allow".to_string(),
             comment: String::new(),
+            ..Default::default()
         }],
     );
     let req = OperationRequest {
@@ -1829,6 +1840,7 @@ fn test_evaluate_request_default_arm_hardware_and_system_rules() {
             pattern: "*".to_string(),
             action: "allow".to_string(),
             comment: String::new(),
+            ..Default::default()
         }],
     );
     let req2 = OperationRequest {
@@ -2046,6 +2058,7 @@ fn cargo_rule() -> crate::approval_rules::ApprovalRule {
         pattern: "cargo test *".to_string(),
         action: "allow".to_string(),
         created_at: "t".to_string(),
+        scope: None,
     }
 }
 
@@ -2098,6 +2111,7 @@ fn approval_rule_critical_nonexec_op_stays_manual() {
         pattern: "/tmp/a.txt".to_string(),
         action: "allow".to_string(),
         created_at: "t".to_string(),
+        scope: None,
     };
     auditor.set_approval_rules(rules_hot(&dir, &[rule]));
 
@@ -2143,7 +2157,7 @@ fn approval_rule_hot_reload_picks_up_disk_change() {
     std::thread::sleep(std::time::Duration::from_millis(30));
     let path = dir.path().join("approval_rules.json");
     let mut rules = crate::approval_rules::load_rules(&path);
-    crate::approval_rules::upsert_rule(&mut rules, "process_exec", "cargo test *");
+    crate::approval_rules::upsert_rule(&mut rules, "process_exec", "cargo test *", None);
     crate::approval_rules::save_rules(&path, &rules).unwrap();
 
     let (after, _, _) = auditor.request_permission(&exec_request("r6", "cargo test --release"));
@@ -2194,6 +2208,7 @@ fn rule(pattern: &str, action: &str) -> SecurityRule {
         pattern: pattern.to_string(),
         action: action.to_string(),
         comment: String::new(),
+        ..Default::default()
     }
 }
 
@@ -2937,6 +2952,7 @@ fn deny_exec_auditor(pattern: &str) -> SecurityAuditor {
             pattern: pattern.to_string(),
             action: "deny".to_string(),
             comment: "test deny".to_string(),
+            ..Default::default()
         }],
     );
     auditor
@@ -3426,6 +3442,7 @@ fn l01_allow_rule_with_dangerous_flag_requires_approval() {
             pattern: "git push *".to_string(),
             action: "allow".to_string(),
             comment: "allow push".to_string(),
+            ..Default::default()
         }],
     );
 
@@ -3453,6 +3470,7 @@ fn l01_f3_memory_rule_flag_gate_e2e() {
         pattern: "git push *".to_string(),
         action: "allow".to_string(),
         created_at: "t".to_string(),
+        scope: None,
     };
     auditor.set_approval_rules(rules_hot(&dir, &[git_push_rule]));
 
@@ -3485,13 +3503,14 @@ fn l01_f3_memory_rule_flag_gate_e2e() {
 fn l01_f3_memory_rule_explicit_flag_pattern_auto_allows() {
     let auditor = ask_auditor();
 
-    // 臂 1：显式 flag 规则 → flag 请求自动放行（B26 细化的存在意义）。
+    // 臂 1：显式 flag 规则 → flag 请求自动放行（细化的存在意义）。
     let dir = tempfile::tempdir().unwrap();
     let force_rule = crate::approval_rules::ApprovalRule {
         op: "process_exec".to_string(),
         pattern: "git push --force *".to_string(),
         action: "allow".to_string(),
         created_at: "t".to_string(),
+        scope: None,
     };
     auditor.set_approval_rules(rules_hot(&dir, &[force_rule]));
 
@@ -3510,6 +3529,7 @@ fn l01_f3_memory_rule_explicit_flag_pattern_auto_allows() {
         pattern: "git reset --hard *".to_string(),
         action: "allow".to_string(),
         created_at: "t".to_string(),
+        scope: None,
     };
     auditor.set_approval_rules(rules_hot(&dir_h, &[hard_rule]));
     let (allowed_h, _, _) =
@@ -3525,6 +3545,7 @@ fn l01_f3_memory_rule_explicit_flag_pattern_auto_allows() {
         pattern: "docker rm *".to_string(),
         action: "allow".to_string(),
         created_at: "t".to_string(),
+        scope: None,
     };
     auditor.set_approval_rules(rules_hot(&dir_d, &[docker_rule]));
     let (allowed_d, _, _) =
@@ -3561,6 +3582,7 @@ fn subst_auditor() -> SecurityAuditor {
             pattern: "echo *".to_string(),
             action: "allow".to_string(),
             comment: "allow echo".to_string(),
+            ..Default::default()
         }],
     );
     auditor
@@ -3620,6 +3642,7 @@ fn l02_allow_rule_explicit_substitution_pattern_exempt() {
             pattern: "echo $(date) *".to_string(),
             action: "allow".to_string(),
             comment: "explicit dynamic allow".to_string(),
+            ..Default::default()
         }],
     );
     let (allowed, err, _) = auditor.request_permission(&exec_request("l02e", "echo $(date) +%s"));
@@ -3642,11 +3665,13 @@ fn l02_substitution_behind_non_allow_op_still_flows() {
                 pattern: "echo $(rm *".to_string(),
                 action: "deny".to_string(),
                 comment: "deny shell".to_string(),
+                ..Default::default()
             },
             SecurityRule {
                 pattern: "echo *".to_string(),
                 action: "allow".to_string(),
                 comment: "allow echo".to_string(),
+                ..Default::default()
             },
         ],
     );
@@ -3673,6 +3698,7 @@ fn l02_memory_rule_substitution_gate_e2e() {
         pattern: "echo *".to_string(),
         action: "allow".to_string(),
         created_at: "t".to_string(),
+        scope: None,
     };
     auditor.set_approval_rules(rules_hot(&dir, &[echo_rule]));
 
@@ -3704,6 +3730,7 @@ fn l02_memory_rule_explicit_substitution_pattern_auto_allows() {
         pattern: "echo $(date) *".to_string(),
         action: "allow".to_string(),
         created_at: "t".to_string(),
+        scope: None,
     };
     auditor.set_approval_rules(rules_hot(&dir, &[date_rule]));
     let (allowed, _, request_id) =
@@ -3901,4 +3928,157 @@ fn interpreter_payload_format_verb_still_denied() {
         err.unwrap().contains("interpreter payload"),
         "must deny on the inner-payload path"
     );
+}
+
+// ---- （实例级权限）资源闸：rule.resource 实例约束 ----
+
+fn resource_req(id: &str, target: &str, resource: &str) -> OperationRequest {
+    OperationRequest {
+        id: id.to_string(),
+        op_type: OperationType::NetworkRequest,
+        danger_level: DangerLevel::Medium,
+        user: "test".to_string(),
+        source: "test".to_string(),
+        target: target.to_string(),
+        timestamp: None,
+        resource: resource.to_string(),
+        ..Default::default()
+    }
+}
+
+/// 同实例命中 deny（reason 带 resource 注记）；异实例不命中 → default 放行。
+#[test]
+fn test_resource_scoped_deny_instance_match() {
+    let auditor = SecurityAuditor::new(AuditorConfig {
+        enabled: true,
+        default_action: "allow".to_string(),
+        ..Default::default()
+    });
+    auditor.set_rules(
+        OperationType::NetworkRequest,
+        vec![SecurityRule {
+            pattern: "*".to_string(),
+            action: "deny".to_string(),
+            comment: "禁用 github MCP 实例".to_string(),
+            resource: "mcp:github".to_string(),
+        }],
+    );
+
+    // 同实例 → 命中 deny，reason 携带 resource 注记。
+    let (allowed, err, _) =
+        auditor.request_permission(&resource_req("r1", "https://api.github.com", "mcp:github"));
+    assert!(!allowed, "同实例必须命中 deny 规则");
+    assert!(
+        err.as_deref().unwrap_or("").contains("mcp:github"),
+        "deny reason 必须带 resource 注记，got: {err:?}"
+    );
+
+    // 异实例 → 实例规则不命中 → default_action=allow。
+    let (allowed, err, _) =
+        auditor.request_permission(&resource_req("r2", "https://api.github.com", "mcp:gitlab"));
+    assert!(allowed, "异实例不得命中实例 deny 规则，err={err:?}");
+
+    // 同实例但 target 不匹配 pattern → 也不命中（资源闸与 pattern 闸是
+    // AND——裸 `*` 是惯例 match-all 对一切非空 target 恒真，AND 语义用
+    // 真实域名 pattern 验证）。
+    auditor.set_rules(
+        OperationType::NetworkRequest,
+        vec![SecurityRule {
+            pattern: "*.github.com".to_string(),
+            action: "deny".to_string(),
+            comment: "github 实例内禁 github.com 域".to_string(),
+            resource: "mcp:github".to_string(),
+        }],
+    );
+    let (allowed, _, _) =
+        auditor.request_permission(&resource_req("r3", "https://example.com", "mcp:github"));
+    assert!(allowed, "pattern 不匹配时资源命中也不能单独触发 deny");
+    let (allowed, _, _) = auditor.request_permission(&resource_req(
+        "r4",
+        "https://api.github.com/x",
+        "mcp:github",
+    ));
+    assert!(!allowed, "资源与 pattern 双匹配必须命中 deny");
+}
+
+/// 身份缺席（resource 空）时实例规则不命中——`*` 通配约束也不豁免
+/// （身份不明时「任意实例」无从谈起；否则实例 allow 规则会放行
+/// 身份不明的请求）。无约束规则对身份缺席请求照常命中。
+#[test]
+fn test_resource_scoped_rule_skips_empty_identity() {
+    let auditor = SecurityAuditor::new(AuditorConfig {
+        enabled: true,
+        default_action: "deny".to_string(),
+        ..Default::default()
+    });
+    auditor.set_rules(
+        OperationType::NetworkRequest,
+        vec![
+            SecurityRule {
+                pattern: "*".to_string(),
+                action: "allow".to_string(),
+                comment: "只放行 github 实例".to_string(),
+                resource: "mcp:github".to_string(),
+            },
+            SecurityRule {
+                pattern: "*".to_string(),
+                action: "allow".to_string(),
+                comment: "放行任意 MCP 实例".to_string(),
+                resource: "*".to_string(),
+            },
+        ],
+    );
+
+    // 身份缺席：实例规则（含 `*` 通配）都不命中 → default deny。
+    let (allowed, err, _) = auditor.request_permission(&resource_req("e1", "https://x.com", ""));
+    assert!(
+        !allowed,
+        "身份缺席时实例 allow 规则（含 `*`）不得命中，err={err:?}"
+    );
+
+    // 带身份：精确实例规则命中 → allow。
+    let (allowed, _, _) =
+        auditor.request_permission(&resource_req("e2", "https://x.com", "mcp:github"));
+    assert!(allowed, "带匹配身份的请求必须命中实例 allow 规则");
+
+    // 带任意身份：`*` 通配规则命中（第二条 allow 兜住）。
+    let (allowed, _, _) =
+        auditor.request_permission(&resource_req("e3", "https://x.com", "plugin:foo"));
+    assert!(allowed, "`*` 通配实例规则必须命中带身份请求（plugin:foo）");
+}
+
+/// allow 规则的资源闸：default deny 下，实例 allow 只对匹配身份生效；
+/// `mcp:*` 前缀通配命中全部 mcp 实例、不命中其他家族。
+#[test]
+fn test_resource_scoped_allow_and_wildcard_family() {
+    let auditor = SecurityAuditor::new(AuditorConfig {
+        enabled: true,
+        default_action: "deny".to_string(),
+        ..Default::default()
+    });
+    auditor.set_rules(
+        OperationType::NetworkRequest,
+        vec![SecurityRule {
+            pattern: "*".to_string(),
+            action: "allow".to_string(),
+            comment: "放行全部 mcp 家族实例".to_string(),
+            resource: "mcp:*".to_string(),
+        }],
+    );
+
+    let (allowed, _, _) =
+        auditor.request_permission(&resource_req("w1", "https://x.com", "mcp:github"));
+    assert!(allowed, "mcp:github 必须命中 mcp:* 通配 allow");
+
+    let (allowed, _, _) =
+        auditor.request_permission(&resource_req("w2", "https://x.com", "mcp:internal-tools"));
+    assert!(allowed, "mcp:internal-tools 必须命中 mcp:* 通配 allow");
+
+    // 家族不同 → 通配不命中 → default deny。
+    let (allowed, _, _) =
+        auditor.request_permission(&resource_req("w3", "https://x.com", "plugin:foo"));
+    assert!(!allowed, "plugin:foo 不得命中 mcp:* 通配（家族不同）");
+
+    let (allowed, _, _) = auditor.request_permission(&resource_req("w4", "https://x.com", ""));
+    assert!(!allowed, "身份缺席不得命中 mcp:* 通配");
 }

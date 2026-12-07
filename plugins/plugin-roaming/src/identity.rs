@@ -1,4 +1,4 @@
-//! 插件内身份面（M2）：roaming.key 自产自销——语义镜像宿主
+//! 插件内身份面：roaming.key 自产自销——语义镜像宿主
 //! `nemesis_cluster::roaming::endpoint::RoamingIdentity`（iroh SecretKey =
 //! ed25519 seed 32B 包装，node_id = 公钥 32B；本 crate 用 ed25519-dalek
 //! `SigningKey` 数学等价实现）。文件路径与格式不变：`<workspace>/cluster/

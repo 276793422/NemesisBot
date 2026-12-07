@@ -574,7 +574,7 @@ impl Forge {
         // （失败只 warn——包继续用既有候选，扫描是增量不是关键路径）。
         // 路径单一真相源 nemesis-path（2026-11-24 修复：此前指 logs/ 顶层
         // ——会话日志在 logs/session_logs/ 子目录，生产扫描恒空）；v3 批次 6
-        // 双根聚合（D20）：入参改传 workspace，扫描器内部平面 + 树内
+        // 双根聚合：入参改传 workspace，扫描器内部平面 + 树内
         // （锚驱动枚举）同权取证。
         let store = crate::session_evidence::CandidateStore::from_forge_dir(&self.forge_dir);
         let drafts = crate::session_evidence::scan_workspace_logs(&self.workspace);

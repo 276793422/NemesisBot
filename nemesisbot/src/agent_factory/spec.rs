@@ -345,7 +345,7 @@ pub fn build_agent_loop_from_spec(
     agent_loop.set_max_concurrent_turns(cfg.agents.defaults.max_concurrent_turns.max(0) as usize);
     agent_loop.set_tier(resolved_tier);
     agent_loop.set_config_path(config_path.clone());
-    // #2 安全分级：项目 loop 同主 loop——默认对话模式按档位（strict → plan）。
+    // 安全分级：项目 loop 同主 loop——默认对话模式按档位（strict → plan）。
     super::apply_default_chat_mode(&agent_loop, &cfg);
     // （凭据 vault）：项目 loop 同款 broker 注入（未
     // install = None 零回归；config 与主 loop 同一份）。provider_reloader
@@ -453,7 +453,7 @@ pub fn build_agent_loop_from_spec(
     // 画像（`config/user_profile_project.json`，仍在主 workspace 根）；
     // 对话会话的对话画像不受影响（scope 按 loop 归属分流）。
     agent_loop.set_profile_scope(nemesis_agent::r#loop::ProfileScope::Project);
-    // vault 域绑定 sidecar 权威路径（L26 修复 2026-11-11）：**主 workspace
+    // vault 域绑定 sidecar 权威路径（修复 2026-11-11）：**主 workspace
     // 锚**——项目 loop 的 workspace_root 是项目目录（上面一行），不可作
     // 推导根；恒走 SharedResources 单一推导点（与 CLI 写入侧同点）。
     agent_loop.set_vault_domain_config_path(shared.vault_domain_config_path());

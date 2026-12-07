@@ -27,6 +27,17 @@ fn tool_finished() -> AgentEvent {
     }
 }
 
+fn llm_request_started() -> AgentEvent {
+    AgentEvent::LlmRequestStarted {
+        session_key: "sess-1".into(),
+        chat_id: "chat-1".into(),
+        model: "glm-5.3-flash".into(),
+        message_count: 14,
+        tool_count: 32,
+        round: 2,
+    }
+}
+
 // -- 投影 ----------------------------------------------------------------
 
 #[test]
@@ -50,8 +61,29 @@ fn project_event_tool_start_and_end_shapes() {
 }
 
 #[test]
+fn project_event_llm_request_shape_and_zero_content() {
+    let json = project_event(&llm_request_started()).expect("llm_request projects");
+    let v: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+    let obj = v.as_object().expect("json object");
+    assert_eq!(
+        obj.len(),
+        7,
+        "仅投影 7 个元数据字段（严守零内容体）: {json}"
+    );
+    assert_eq!(v["type"], "llm_request");
+    assert_eq!(v["session_key"], "sess-1");
+    assert_eq!(v["model"], "glm-5.3-flash");
+    assert_eq!(v["message_count"], 14);
+    assert_eq!(v["tool_count"], 32);
+    assert_eq!(v["round"], 2);
+    assert!(v["ts_ms"].as_u64().expect("ts") > 0);
+    // 零内容体：chat_id 不出宿主。
+    assert!(!json.contains("chat-1"));
+}
+
+#[test]
 fn project_event_non_broadcast_variants_return_none() {
-    // v1 只投影 tool_start/tool_end 两型（schema 预留三型不投影）。
+    // v1 只投影 tool_start/tool_end/llm_request 三型（schema 预留三型不投影）。
     assert!(
         project_event(&AgentEvent::ModeChanged {
             session_key: "s".into(),
@@ -91,6 +123,7 @@ async fn spawn_pump_projects_and_closes_on_sender_drop() {
     let (tx, rx) = tokio::sync::broadcast::channel::<AgentEvent>(8);
     let handle = spawn_pump(mgr.clone(), rx);
 
+    tx.send(llm_request_started()).expect("send");
     tx.send(tool_started()).expect("send");
     tx.send(tool_finished()).expect("send");
     // 让泵消费完。

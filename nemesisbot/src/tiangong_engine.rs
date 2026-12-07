@@ -455,7 +455,7 @@ pub struct TiangongMeta {
     /// 只看 commit 差异，未提交改动不进增量）。
     #[serde(default)]
     pub anchored_dirty: bool,
-    /// 进行中的增量状态（B3；增量开始挂上、done 收口置 None）。
+    /// 进行中的增量状态（增量开始挂上、done 收口置 None）。
     #[serde(default)]
     pub incremental: Option<IncrementalState>,
     #[serde(default)]
@@ -536,7 +536,7 @@ impl TiangongMeta {
     }
 }
 
-// ── LLM 调用器（B2 接 GatewayLlmInvoker；B1 stub 可注入）─────────────────
+// ── LLM 调用器（接 GatewayLlmInvoker；B1 stub 可注入）─────────────────
 
 /// 调用器错误分臂（计划 §四调用器失效分臂）：`Absent` = 调用器缺席
 /// （loop 重建/estop 窗口）→ 任务 paused 不进 gap；`Content` = 单次调用
@@ -558,7 +558,7 @@ pub trait TiangongLlmInvoker: Send + Sync {
     >;
 }
 
-// ── 事件（B2 接 SSE tiangong_event；B1 内存 sink 供测试断言）──────────────
+// ── 事件（接 SSE tiangong_event；B1 内存 sink 供测试断言）──────────────
 
 #[derive(Debug, Clone, Serialize)]
 pub enum TiangongEvent {
@@ -927,7 +927,7 @@ fn hard_split_inventory(lines: &[String], cur: &mut String, out: &mut Vec<String
 /// 逐片盘点结果合并：按路径 keep-first 去重（片序传入，顺序稳定）。
 /// **刻意不设枚举白名单**——stale inventory 收敛契约依赖「枚举外目录」
 /// 的裁决条目（ignore 黑名单剪枝目录的 include=false 是硬底线记录，
-/// B4 复盘实测：白名单把它滤掉会让增量把黑名单目录变更当无记录纳入）；
+/// 复盘实测：白名单把它滤掉会让增量把黑名单目录变更当无记录纳入）；
 /// 模型自补条目（实测 432 目录片回 434 条）按裁决心智保留。
 fn merge_inventory_dirs(parts: Vec<Vec<DirClass>>, merged: &mut Vec<DirClass>) {
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -1026,7 +1026,7 @@ fn dir_decided_included(file_rel: &str, decisions: &HashMap<&str, bool>) -> bool
     best.map(|(_, inc)| inc).unwrap_or(true)
 }
 
-// ── git 锚定与增量（B3；计划 §三）────────────────────────────────────────
+// ── git 锚定与增量（计划 §三）────────────────────────────────────────
 
 /// 单条 diff 变更（`git diff --name-status -z` 解析产物）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1254,7 +1254,7 @@ fn anchor_head(code_root: &Path) -> (Option<String>, bool) {
     (head, dirty)
 }
 
-// ── zip 备份（B3；计划 §三：所有 full 前都备份——覆盖性破坏的唯一回退面）──
+// ── zip 备份（计划 §三：所有 full 前都备份——覆盖性破坏的唯一回退面）──
 
 /// 备份目录（`<workspace>/logs/tiangong/backups/`；logs_sweeper 白名单
 /// 域外，引擎自管保留 5 份——计划 §三）。
@@ -1315,7 +1315,7 @@ fn zip_walk(
         .map_err(|e| format!("备份枚举失败（{}）: {e}", dir.display()))?;
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
-        // 链接不穿越（F1 同族）：备份是 info_root 实体的完整快照——
+        // 链接不穿越（同族）：备份是 info_root 实体的完整快照——
         // p.is_dir()/is_file() 会跟随链接，界外内容会被打进备份包。
         let Ok(ft) = e.file_type() else {
             continue;
@@ -1353,7 +1353,7 @@ fn prune_backups(dir: &Path, prefix: &str, keep: usize) {
     };
     let mut names: Vec<String> = rd
         .filter_map(|e| e.ok())
-        // file_type() 不穿越链接（F1 同族横扫）：只认实体备份文件。
+        // file_type() 不穿越链接（同族横扫）：只认实体备份文件。
         .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| backup_belongs_to(n, prefix) && n.ends_with(".zip"))
@@ -1368,7 +1368,7 @@ fn prune_backups(dir: &Path, prefix: &str, keep: usize) {
     }
 }
 
-/// 备份条目投影（P4 备份管理面；serde 投影给 WSAPI）。
+/// 备份条目投影（备份管理面；serde 投影给 WSAPI）。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct BackupEntry {
     /// 文件名（恢复/删除操作的定位键）。
@@ -1434,7 +1434,7 @@ fn validate_archive_name(archive: &str) -> Result<(), String> {
 }
 
 /// 清空 info_root（恢复前置）：逐条目删除，`file_type()` 不穿越链接
-/// （F1 同族——链接删 reparse 点本身，永不穿目标）；实体目录走 fsutil
+/// （同族——链接删 reparse 点本身，永不穿目标）；实体目录走 fsutil
 /// 韧性删除（Windows AV/索引器瞬时句柄常态）。任一条目删不动 = 整体
 /// 失败（半清空态由「恢复前自动备份」兜底，可重试/再恢复）。
 fn clear_info_root(info_root: &Path) -> Result<(), String> {
@@ -1492,7 +1492,7 @@ fn zip_entry_rel_name(name: &str) -> Option<String> {
     Some(comps.join("/"))
 }
 
-// ── 清扫（B3；Phase 3 前陈旧文档 + full 族伴生孤儿）──────────────────────
+// ── 清扫（Phase 3 前陈旧文档 + full 族伴生孤儿）──────────────────────
 
 /// 陈旧 TIANGONG.md 清扫（Phase 3 前，两模式）：live = 综合 live 目录集
 /// （full = done 目录闭包 ∪ 根；增量另含受影响链——touch 目录的文档不
@@ -1523,7 +1523,7 @@ fn collect_tiangong_docs(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<std::fs::DirEntry> = rd.filter_map(|e| e.ok()).collect();
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
-        // 链接不穿越（F1 防线）：symlink 目录不下钻、链接文件不收——
+        // 链接不穿越（防线）：symlink 目录不下钻、链接文件不收——
         // p.is_dir() 会跟随链接，把枚举/清理面带出 info_root 实体子树。
         let Ok(ft) = e.file_type() else {
             continue;
@@ -1555,7 +1555,7 @@ fn sweep_orphan_companions(info_root: &Path, selected: &BTreeSet<String>) -> usi
         let mut entries: Vec<std::fs::DirEntry> = rd.filter_map(|e| e.ok()).collect();
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
-            // 链接不穿越（F1 防线）：symlink 目录不下钻（栈面恒在
+            // 链接不穿越（防线）：symlink 目录不下钻（栈面恒在
             // info_root 实体子树内——跟出去会误删界外 *.md）、链接文件
             // 不扫不删（引擎只清理自己创建的实体）。
             let Ok(ft) = e.file_type() else {
@@ -1759,7 +1759,7 @@ impl TiangongEngine {
         if !code.is_dir() {
             return Err(format!("项目目录不存在或不是目录（{}）", pair.code_root));
         }
-        // code_root↔workspace 重叠拒绝（P3 2026-12-04 第二轮自查）：项目
+        // code_root↔workspace 重叠拒绝（2026-12-04 第二轮自查）：项目
         // 目录落在工作区内或反含工作区（任一方向互为组件级前缀，含相等）
         // → 生成枚举把 bot 自身工作区当代码扫描（config/logs/审计链/知识
         // 库伴生全部自喂进库）。info_root ⊆ workspace 是合法形态（隔离
@@ -1773,14 +1773,26 @@ impl TiangongEngine {
                 self.workspace.display()
             ));
         }
+        // BUG-20261204-052：info_root 反含工作区（祖先方向，含相等）→ 拒
+        // ——full 族伴生孤儿清扫/陈旧文档清扫/恢复清空面覆盖工作区，工作区
+        // 乃至更上层的无关 .md 会被当孤儿伴生批量删除。住工作区里面（⊆）
+        // 仍是合法形态，不在此查。
+        let info = PathBuf::from(&pair.info_root);
+        if path_components_prefix_of(&info, &self.workspace) {
+            return Err(format!(
+                "知识库目录包含 bot 工作区（{} ⊇ {}）：生成/恢复的清扫面会删到工作区无关文件，知识库目录必须在 bot 工作区之外（住工作区里面合法）",
+                pair.info_root,
+                self.workspace.display()
+            ));
+        }
         Ok((pair, cfg.tiangong.clone().unwrap_or_default()))
     }
 
-    // ── 备份管理面（P4/P5，2026-12-04 第二轮自查）───────────────────────
+    // ── 备份管理面（2026-12-04 第二轮自查）───────────────────────
 
     /// 备份清单：全量列出备份目录，逐条投影归属（matched_code_root =
     /// 前缀正算命中某配对；None = 孤儿——配对已删/已改名的旧库目录，
-    /// P5 可见性）。孤儿备份可下载/删除但不可恢复（恢复必须有活跃配对）。
+    /// 可见性）。孤儿备份可下载/删除但不可恢复（恢复必须有活跃配对）。
     pub fn backups(&self) -> Result<Vec<BackupEntry>, String> {
         let dir = backup_dir_of(&self.workspace);
         if !dir.is_dir() {
@@ -1801,7 +1813,7 @@ impl TiangongEngine {
         let mut out: Vec<BackupEntry> = Vec::new();
         let rd = std::fs::read_dir(&dir).map_err(|e| format!("读取备份目录失败: {e}"))?;
         for e in rd.filter_map(|e| e.ok()) {
-            // 只认实体备份文件（F9 同款防线）。
+            // 只认实体备份文件（同款防线）。
             if !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
                 continue;
             }
@@ -1860,7 +1872,7 @@ impl TiangongEngine {
         if running.is_some() {
             return Err("已有生成任务在跑（全局单任务串行），请等当前任务完成或先取消".to_string());
         }
-        // 停车现场保护（B1，2026-12-04 第三轮自查）：恢复整库覆盖 meta，
+        // 停车现场保护（2026-12-04 第三轮自查）：恢复整库覆盖 meta，
         // paused/budget_parked/interrupted 的续跑现场会被旧快照静默顶掉
         // （resume 集恰是这三态）；遗留 running meta（gateway 重启遗留，
         // 不在 running 槽）同拒。done/cancelled/failed/idle 可恢复（失败/
@@ -2012,7 +2024,7 @@ impl TiangongEngine {
             })?;
         let head = git_head(&code_root)?;
         // 存量 gap 幸存者（源文件仍在盘的 code gap）——head == base（无新
-        // 提交）时的纯补跑窗口（P2 2026-12-04 第二轮自查）：LLM 故障造成
+        // 提交）时的纯补跑窗口（2026-12-04 第二轮自查）：LLM 故障造成
         // 的 gap 与文件变更无关，故障恢复后应可用增量补跑而不是被迫全量
         // 重建（重烧全部 token）。有新提交时 gap 照旧走下方并入段。
         let gap_survivors: Vec<String> = meta
@@ -2482,7 +2494,7 @@ async fn run_task(
                 _ => TaskPhase::Summarizing,
             }
         } else if let Some(inc) = incremental.clone() {
-            // 增量开始（B3）：①幂等删伴生（删除/改名旧臂镜像）；②摘受影响
+            // 增量开始：①幂等删伴生（删除/改名旧臂镜像）；②摘受影响
             // 链 synth_done（重综合）；③把 resummarize 摘出 done（伴生将由
             // Phase 2 重写；中断后 resume 重算窗口 = resummarize − done）；
             // ④消失文件诚实摘 gap；⑤锚前移 target + 挂增量状态；⑥跳过
@@ -2630,7 +2642,7 @@ async fn run_task(
 
     // ── Phase 3 分层综合（自底向上；计划 §二）────────────────────────────
     set_phase(&shared, TaskPhase::Synthesizing).await;
-    // Phase 3 前陈旧 TIANGONG.md 清扫（B3，两模式）：live = done 目录闭包
+    // Phase 3 前陈旧 TIANGONG.md 清扫（两模式）：live = done 目录闭包
     // ∪ 根；增量另含受影响链（touch 目录文档不误扫、delete 旧目录文档
     // 随镜像语义清扫）。
     {

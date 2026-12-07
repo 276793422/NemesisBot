@@ -7242,7 +7242,7 @@ async fn test_dispatch_rejects_unknown_target_upfront() {
     let cluster = Arc::new(nemesis_cluster::cluster::Cluster::new(
         nemesis_cluster::types::ClusterConfig::default(),
     ));
-    // 注入空 client（起 rpc client 前置检查先于归一化拒绝
+    // 注入空 client（rpc client 前置检查先于归一化拒绝
     // 裸 Cluster::new 会先撞「RPC client 未就绪」，走不到本测试要钉的
     // 「未知节点」臂；归一化拒绝发生在任何 send 之前，裸 client 足够）。
     cluster.set_rpc_client(Arc::new(nemesis_cluster::rpc::client::RpcClient::new()));
@@ -8381,7 +8381,7 @@ async fn agt_board_config_get_set_all_keys_and_rejections() {
         ("dispatch_fallback", serde_json::json!("role")),
         ("fingerprint_weighting", serde_json::json!(true)),
         ("worker_max_inflight", serde_json::json!(3)),
-        // B36：职能工具供给裁剪开关 round-trip（默认 false=关）。
+        // 职能工具供给裁剪开关 round-trip（默认 false=关）。
         ("worker.tool_trim.enabled", serde_json::json!(true)),
         ("worker.tool_trim.enabled", serde_json::json!(false)),
         ("dispatch_fallback_target", serde_json::json!("node-fix")),
@@ -12312,7 +12312,7 @@ async fn project_create_duplicate_name_friendly_error() {
 /// 读 PLAN_CACHE/RUNNING_PLANS 拦「挂有未确认计划的父单」——所有走到
 /// 派发路径的测试（含只读负例）必须持本锁，否则其他测试的残留条目按
 /// issue id 撞库误拦（9 个派发测试并行假红）。`pub(super)`：touchpoint_tests
-/// 的规格闸链测试（P2）消费同一组全局，同锁串行。
+/// 的规格闸链测试消费同一组全局，同锁串行。
 pub(super) static PLAN_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 派发闸读的两个进程级全局的开场清残留（B2.2 起两族恒编译——board-only
@@ -13868,7 +13868,7 @@ fn autopilot_id_from_job_name_shape_unit() {
     assert_eq!(autopilot_id_from_job_name("memory-dreaming:sweep"), None);
 }
 
-/// B35 聚合口径：escalated（档案在场 / 🤷 评论兜底）、fused（🛑）、
+/// 聚合口径：escalated（档案在场 / 🤷 评论兜底）、fused（🛑）、
 /// plan_failed（拆解失败/超时）、shadow（影子规则待 promote）四组各就位；
 /// 终态排除 + 排他归组（escalated 优先）+ 未触发组为空。
 #[test]

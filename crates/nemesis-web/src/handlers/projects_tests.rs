@@ -528,7 +528,7 @@ async fn projects_trust_routes_through_bridge_and_reflects_flag() {
     drop(g);
 }
 
-/// D3：`projects.add_dir` / `projects.remove_dir` 全臂——成功（响应带更新后
+/// `projects.add_dir` / `projects.remove_dir` 全臂——成功（响应带更新后
 /// extra_dirs + 诚实 note）/ 缺参 loud 拒绝 / 未知项目文案透传；入参必须
 /// 原样传给 bridge。
 #[tokio::test]

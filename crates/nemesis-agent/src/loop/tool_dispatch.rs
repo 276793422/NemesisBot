@@ -297,7 +297,7 @@ impl AgentLoop {
         count: u32,
         context: &RequestContext,
     ) -> Option<bool> {
-        // #53 安全事件流（W3 批一）：终级硬停触发即告警（CRITICAL）——
+        // 安全事件流（批一）：终级硬停触发即告警（CRITICAL）——
         // nudge 阶梯耗尽本身就是事件，无论用户随后是否批准续跑。放 asker
         // 检查之前：headless/exec 形态（asker 缺席→fail-closed 停轮）同样
         // 记账。
@@ -985,7 +985,7 @@ impl AgentLoop {
             }
         }
 
-        // B18：内置工具 tier 白名单 dispatch 闸（对齐 hidden double gate
+        // 内置工具 tier 白名单 dispatch 闸（对齐 hidden double gate
         // 形态）——供给闸（build_tool_defs tier 臂）之外的第二道闸：供给
         // 只滤 defs 清单、registry 不摘除，mini/normal 硬编调用白名单外
         // 内置工具会直接执行。判定共用单一真相源 `tier_supplies_tool`
@@ -1550,6 +1550,27 @@ impl AgentLoop {
                 {
                     return text;
                 }
+                // 通用授权决策器（2026-12-05）——漂移升格审批闸，
+                // 四输入收敛单点：漂移信号（tool_batch 每批次喂入/turn 开始
+                // 清零）+ 危险分级（上方 guardian_danger）+ guardian 裁决
+                // （走到此处 = guardian Allow）+ #2 分级档位（plugin 快照）。
+                // 零漂移 = None 即返（行为不变性）；漂移达标 + HIGH/CRITICAL
+                // = 人工审批，拒绝/无通道 fail-closed。gate 位置在 guardian
+                // 之后：guardian Blocked 已返回，本闸只处理「双放行但会话
+                // 已失控」的残余风险。
+                // compliance 双闸（批 0 编译裁剪）：#41 漂移升格闸 =
+                // 合规增强包射程（policy_engine::drift_escalation_gate 挂
+                // all(security, compliance)——security-only 组合下诚实缺席）。
+                #[cfg(all(feature = "security", feature = "compliance"))]
+                if let Some(block) = nemesis_security::policy_engine::drift_escalation_gate(
+                    security,
+                    &context.session_key,
+                    &tool_call.name,
+                    &guardian_danger,
+                    Some(&approval_ctx),
+                ) {
+                    return block;
+                }
             }
         }
 
@@ -1762,7 +1783,7 @@ impl AgentLoop {
                     // 配置不得松弛任何调用）。
                     let mut domain_preauthorized = false;
                     if !gate_refs.is_empty() {
-                        // L26 路径分裂修复（2026-11-11）：primary = 装配点
+                        // 路径分裂修复（2026-11-11）：primary = 装配点
                         // 注入的 `<主workspace>/config/config.vault.json`（CLI
                         // `vault bind` 写入侧同点）；fallback = config.json
                         // 同目录（修复前唯一形态，现只服务未注入的测试/裸
@@ -2200,7 +2221,7 @@ impl AgentLoop {
                                 Some(v) => v,
                                 None => exec_args,
                             };
-                            // B4（2026-11-08 批次④）会话凭据占位符：声明槽
+                            // （2026-11-08 批次④） 会话凭据占位符：声明槽
                             // 注入之后、execute 之前——安全 8 层已在上方跑完
                             //（各层看到占位符原文；Layer 4/DLP 的匹配级引用
                             // 豁免让引用不被误拦、审计落原文，见
@@ -2285,7 +2306,7 @@ impl AgentLoop {
                                     ))
                                 }
                             };
-                            // B4 结果掩码（纵深，尽力而为）：本调用展开过的
+                            // 结果掩码（纵深，尽力而为）：本调用展开过的
                             // 凭据明文在结果中出现即遮蔽——Ok/Err 双臂都掩
                             //（错误串也可能回显入参片段）；空清单零成本直通。
                             let exec = match exec {
@@ -2405,7 +2426,7 @@ impl AgentLoop {
                             }
                         }
                         None => {
-                            // B18：Unknown tool 轻归因——前缀嗅探把「真未
+                            // Unknown tool 轻归因——前缀嗅探把「真未
                             // 注册」与「类别性缺席」分开（hidden/tier/plan
                             // 三闸拦的都是 registry 命中的工具，到不了此
                             // 分支，不在此重复归因）。
@@ -2552,7 +2573,7 @@ impl AgentLoop {
                 }
             } => result,
         };
-        // W1 #46：内容隔离——外部来源工具结果（web 抓取/搜索/MCP/远程
+        // 内容隔离——外部来源工具结果（web 抓取/搜索/MCP/远程
         // 节点）包 <untrusted_content> 标记入上下文；快照区边界声明
         // （chat_guard::UNTRUSTED_DECLARATION）告知模型标记语义。包裹在
         // 出侧复扫之前：复扫尾注落在闭合标签之外。错误/拦截形态结果
@@ -2596,12 +2617,13 @@ impl AgentLoop {
             Some(note) => format!("{result}\n{note}"),
             None => result,
         };
-        // W1 #45：间接注入检测——工具结果入上下文前过注入检测层（Layer ①
+        // 间接注入检测——工具结果入上下文前过注入检测层（Layer ①
         // 只扫入参，结果侧此前零检查）。数据已执行、拦停无意义；
         // medium 及以上命中追加诚实尾注提醒模型（闸=medium 的理由见
         // chat_guard_scan::injection_note_with 注释；开关 security.result_scan，
         // 缺省 note，世代快照读）。注记落在包裹闭合标签之后（若有包裹）。
-        #[cfg(feature = "security")]
+        // compliance 双闸（批 0 编译裁剪）：#45 注入注记属合规增强包射程。
+        #[cfg(all(feature = "security", feature = "compliance"))]
         let result = match chat_guard_scan::injection_note(
             self.security.security_plugin.as_deref(),
             self.current_result_scan(),

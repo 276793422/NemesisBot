@@ -83,6 +83,11 @@ pub struct SecurityConfig {
     pub directory_rules: Option<DirectorySecurityRules>,
     #[serde(default)]
     pub process_rules: Option<ProcessSecurityRules>,
+    /// （#38 链式访问控制）链条声明（`{user → agent → tool/resource}` 完整
+    /// 路径约束）。空表 = 功能关（不落盘，旧配置字节不变）；typed round-trip
+    /// 保留手写条目（CFG-01 同族）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chains: Vec<ChainRule>,
     #[serde(default)]
     pub network_rules: Option<NetworkSecurityRules>,
     #[serde(default)]
@@ -139,6 +144,14 @@ pub struct SecurityConfig {
     // 部署 typed round-trip 字节不变（A- 缺省语义同款）。
     #[serde(default, skip_serializing_if = "approvals_is_default")]
     pub approvals: ApprovalsConfig,
+    // ── 静态加密（#59，W3 批二）──────────────────
+    // 敏感落盘组件（chat_log / audit_chain）行级 AES-256-GCM 信封。默认关
+    // （明文照旧）；开启后新写入行走信封，读侧双形态探测平滑兼容旧明文
+    // 行（无回填命令）。**重启生效**（gateway 装配点一次性 configure，与
+    // signature_verify 同款「只读于启动」纪律）。整段缺省不落盘（
+    // skip_serializing_if 同 approvals 纪律）。
+    #[serde(default, skip_serializing_if = "storage_encryption_is_default")]
+    pub storage_encryption: StorageEncryptionConfig,
 }
 
 /// 免打扰：审批自动批准配置段（Part 2）。
@@ -163,6 +176,38 @@ fn approvals_is_default(v: &ApprovalsConfig) -> bool {
     !v.auto_approve && !v.credential_auto_approve
 }
 
+/// 静态加密配置段（#59，W3 批二）。`components` 缺省 = 当前仅有的两个
+/// 受支持组件；未知组件名 gateway 装配点 loud WARN（值域真相源 =
+/// `nemesis_utils::storage_enc` 的组件清单纪律，装配侧校验）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StorageEncryptionConfig {
+    /// 总闸。默认 false = 明文照旧（加密是增强不是依赖，降级不 fail-closed）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enabled: bool,
+    /// 受加密组件清单。空 vec = 回落缺省清单（防手滑写空清单全失效）。
+    #[serde(default = "default_storage_enc_components")]
+    pub components: Vec<String>,
+}
+
+impl Default for StorageEncryptionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            components: default_storage_enc_components(),
+        }
+    }
+}
+
+fn default_storage_enc_components() -> Vec<String> {
+    vec!["chat_log".to_string(), "audit_chain".to_string()]
+}
+
+/// serde skip_serializing_if：关闭状态整段不落盘（开启后 components 缺省
+/// 值随段物化——用户显式开启的意志要落盘可见）。
+fn storage_encryption_is_default(v: &StorageEncryptionConfig) -> bool {
+    !v.enabled
+}
+
 /// 单类别的滑动窗口限制规则。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RateLimitRule {
@@ -179,6 +224,7 @@ impl Default for SecurityConfig {
             log_all_operations: true,
             // 死键恢复区（用户指令恢复保留，未接线，见字段区注释）
             log_denials_only: false,
+            chains: Vec::new(),
             approval_timeout_seconds: 300,
             max_pending_requests: 100,
             audit_log_retention_days: 90,
@@ -205,6 +251,8 @@ impl Default for SecurityConfig {
             signature_verify: String::new(),
             // 免打扰：缺省关。
             approvals: ApprovalsConfig::default(),
+            // 静态加密：缺省关（明文照旧）。
+            storage_encryption: StorageEncryptionConfig::default(),
         }
     }
 }
@@ -286,6 +334,35 @@ pub struct SecurityRule {
     /// 规则注释（复核）：CLI `security rules add` 会写入
     /// `comment` 字段、runtime `parse_rules` 读取展示；typed 缺此字段时
     /// Dashboard 保存一次即把手写 comment 抹掉（CFG-01 同族）。
+    #[serde(default)]
+    pub comment: String,
+    /// （#37 实例级权限）资源实例约束：`skill:<slug>` / `mcp:<server>` /
+    /// `plugin:<slug>` 形态（`*` 通配；runtime `parse_rules` 读入 auditor
+    /// 资源闸 `match_resource_rule`）。空 = 任意实例。typed 缺此字段时
+    /// Dashboard 保存一次即把手写 resource 抹掉（CFG-01 同族）。
+    #[serde(default)]
+    pub resource: String,
+}
+
+/// （#38 链式访问控制）完整路径约束声明：`{user → agent(source) → 工具/实例}`。
+/// 四个维度都是 glob（复用 `match_resource_rule` 词法；空 = 任意），`tool`
+/// 是适用域锚点（空 = 该条不适用于任何工具，runtime 解析时 loud WARN 跳过）。
+/// 语义是**约束**不是全局 allow-list：只对声明命中的工具生效——适用且全链
+/// 匹配 → 放行；适用但无一全配 → 审批卡；未声明的工具维持原样。空表 = 功能关。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChainRule {
+    /// 工具名 glob（如 `web_fetch` / `mcp_*`）。适用域锚点，必填。
+    #[serde(default)]
+    pub tool: String,
+    /// 资源实例约束（`mcp:<server>` / `skill:<slug>` 等，同 SecurityRule.resource）。
+    #[serde(default)]
+    pub resource: String,
+    /// 发起人 glob（`user`；如 `human` / `cluster:*`）。
+    #[serde(default)]
+    pub user: String,
+    /// 来源通道 glob（`source`；如 `web` / `telegram` / `cluster`）。
+    #[serde(default)]
+    pub source: String,
     #[serde(default)]
     pub comment: String,
 }

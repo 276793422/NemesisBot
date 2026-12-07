@@ -11,7 +11,7 @@ pub mod agent;
 pub mod agents;
 pub mod approval;
 pub mod assets;
-/// 用途登记（W1 #1：agent_charter.json + charter.get/set + plan 建议投影）。
+/// 用途登记（#1：agent_charter.json + charter.get/set + plan 建议投影）。
 pub mod charter;
 // 看板三模块（board.* WSAPI / U-B 本地封存数据面 / Swarm 资产下载端点）
 // 随 `board` feature 进出——nemesis-board 是 optional 依赖（rusqlite bundled
@@ -93,6 +93,14 @@ pub mod loops;
 // <workspace>/goals/*.goal.md + config/goals.json 人控面）。
 #[cfg(feature = "goals")]
 pub mod goals;
+// 投诉举报通道（feedback.* 六命令；`compliance` 门控，国标 6.4 批 3——
+// <workspace>/feedback/ledger.json 台账 + 审计热槽 gateway 注入）。
+#[cfg(feature = "compliance")]
+pub mod feedback;
+// 服务透明度公开页管理面（transparency.get/set；`compliance` 门控，国标
+// 6.2 批 3——config.transparency.json 编辑面；公众阅读面=/api/transparency）。
+#[cfg(feature = "compliance")]
+pub mod transparency;
 // 专家子代理管理面（experts.*）——bot 侧资源层经静态槽桥注入。
 pub mod experts;
 // 紫微系统管理面（ziwei.* WSAPI；ziwei feature 门控，config ziwei.enabled
@@ -163,7 +171,12 @@ pub mod vm;
 // 病毒扫描管理面（scanner feature 从 security 拆出；implies security）。
 #[cfg(feature = "scanner")]
 pub mod scanner;
-#[cfg(feature = "security")]
+// security handler 双闸（批 0 编译裁剪，2026-12-06）：security = 8 层
+// 底座命令段（config/audit/approvals/eval_rules/level/exec_deny/overview
+// 等基础设施），compliance = W1-W6 增强命令段（response/baseline/
+// behavior/user_behavior/endpoint/residency/prompt_eval）。两 feature
+// 任一开即注册模块，命令清单随 cfg 收缩（commands() 单一真相源分片）。
+#[cfg(any(feature = "security", feature = "compliance"))]
 pub mod security;
 // 皮肤包管理面（设置页「皮肤」tab；list/reload/detail/set_active）。
 pub mod sessions;
@@ -255,7 +268,7 @@ mod sessions_l22_tests;
 #[cfg(test)]
 mod sessions_list_order_tests;
 
-// v3 批次 3（B8）：sessions.llm_logs 报文直读——轮清单/轮详情/封顶
+// v3 批次 3：sessions.llm_logs 报文直读——轮清单/轮详情/封顶
 // 截断/穿越拒绝/未绑定键空清单。
 #[cfg(test)]
 mod sessions_llm_logs_tests;
@@ -360,6 +373,17 @@ pub fn register_all(router: &mut crate::ws_router::WsRouter) {
     {
         router.register(Arc::new(goals::GoalsHandler));
     }
+    // 投诉举报通道（`compliance` 门控，国标 6.4 批 3；审计热槽 gateway
+    // 注入，未注入 = tracing 兜底诚实降级）。
+    #[cfg(feature = "compliance")]
+    {
+        router.register(Arc::new(feedback::FeedbackHandler));
+    }
+    // 服务透明度公开页管理面（`compliance` 门控，国标 6.2 批 3）。
+    #[cfg(feature = "compliance")]
+    {
+        router.register(Arc::new(transparency::TransparencyHandler));
+    }
     // 紫微系统：ziwei.* 全量命令清单随 feature 进出。
     #[cfg(feature = "ziwei")]
     {
@@ -392,10 +416,10 @@ pub fn register_all(router: &mut crate::ws_router::WsRouter) {
     router.register(Arc::new(channels::ChannelsHandler::new()));
     router.register(Arc::new(identity::IdentityHandler));
     router.register(Arc::new(tools::ToolsHandler));
-    // 资产盘点 + AI-BOM（W1 #11+#6–10：实时聚合视图 + 快照落盘）。
-    // 资产盘点管理面（W1 #11+#6–10 AI-BOM；inventory 实时聚合 + 快照落盘）。
+    // 资产盘点 + AI-BOM（#11+#6–10：实时聚合视图 + 快照落盘）。
+    // 资产盘点管理面（#11+#6–10 AI-BOM；inventory 实时聚合 + 快照落盘）。
     router.register(Arc::new(assets::AssetsHandler));
-    // 用途登记管理面（W1 #1：agent_charter.json；charter.get/set）。
+    // 用途登记管理面（#1：agent_charter.json；charter.get/set）。
     router.register(Arc::new(charter::CharterHandler));
     #[cfg(feature = "scanner")]
     {
@@ -407,9 +431,15 @@ pub fn register_all(router: &mut crate::ws_router::WsRouter) {
     }
     router.register(Arc::new(skills::SkillsHandler::new()));
     router.register(Arc::new(mcp::McpHandler::new()));
-    #[cfg(feature = "security")]
+    // security handler 双闸注册（批 0 编译裁剪）：security/compliance 任一
+    // 开即注册——compliance-only 组合下命令清单只剩增强段（8 层命令诚实
+    // 报 unknown command）。
+    #[cfg(any(feature = "security", feature = "compliance"))]
     {
         router.register(Arc::new(security::SecurityHandler::new()));
+    }
+    #[cfg(feature = "security")]
+    {
         // Full Access 编辑器放行开关（用户裁决）——槽未装配时
         // handler 诚实报错，注册本身无副作用。
         router.register(Arc::new(editor::EditorHandler));

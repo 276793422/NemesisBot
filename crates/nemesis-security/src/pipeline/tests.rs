@@ -70,12 +70,16 @@ fn test_dangerous_command_forces_approval() {
 // deny 桶（None 覆盖）照旧 danger 级（attack_matrix 已钉 ABAC 层 ask/deny
 // 两形态）。出厂姿态拦截面全量可观测的前提 = alert hub 内置路由批2
 // 同步扩级（alert/tests builtin_routes_all_levels_when_no_rules）。
+// 三态裁剪（批0）：shim 态（compliance 关，默认单 crate 形态）emit 点
+// 零织入——事件断言无意义，测试跟随真态编译（workspace 全量 feature
+// 统一开启 compliance 时执行）。
+#[cfg(all(feature = "security", feature = "compliance"))]
 #[test]
 fn test_ask_surface_alerts_at_warn_level() {
     use crate::alert::{self, AlertKind};
     use nemesis_config::SecurityAlertsConfig;
-    // 与 alert::tests 共用进程级 HUB 串行锁（pub(crate)——两把锁无互斥）。
-    let _serial = crate::alert::tests::TEST_LOCK.lock();
+    // 与 alert::tests 共用进程级 HUB 串行锁（真态锁在生产模块）。
+    let _serial = crate::alert::HUB_TEST_LOCK.lock();
     alert::reset_for_tests();
     alert::configure(
         &SecurityAlertsConfig {
@@ -333,6 +337,7 @@ async fn test_mcp_discover_stdio_projection_hits_process_rules() {
             pattern: "remove-item*".to_string(),
             action: "deny".to_string(),
             comment: "no Remove-Item via discovery probe".to_string(),
+            ..Default::default()
         }],
         dlp_enabled: false,
         ..Default::default()
@@ -419,6 +424,7 @@ async fn test_register_rules() {
             pattern: "/tmp/**".to_string(),
             action: "allow".to_string(),
             comment: "allow tmp".to_string(),
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -817,6 +823,7 @@ fn test_plugin_file_rules_deny() {
             pattern: "/etc/*".to_string(),
             action: "deny".to_string(),
             comment: "protect etc".to_string(),
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -1151,6 +1158,7 @@ async fn test_plugin_set_rules_override() {
             pattern: "/tmp/**".to_string(),
             action: "deny".to_string(),
             comment: "deny tmp".to_string(),
+            ..Default::default()
         }],
     );
     let inv = ToolInvocation {
@@ -1173,6 +1181,7 @@ async fn test_plugin_process_rules() {
             pattern: "rm\\s+-rf".to_string(),
             action: "deny".to_string(),
             comment: "no recursive rm".to_string(),
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -1199,6 +1208,7 @@ async fn test_plugin_network_rules() {
             pattern: "https://trusted.com/**".to_string(),
             action: "allow".to_string(),
             comment: "trusted domain".to_string(),
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -1228,6 +1238,7 @@ fn test_plugin_hardware_rules() {
             pattern: "/dev/**".to_string(),
             action: "deny".to_string(),
             comment: "no device access".to_string(),
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -1252,6 +1263,7 @@ fn test_plugin_registry_rules() {
             pattern: "/etc/shadow".to_string(),
             action: "deny".to_string(),
             comment: "protect sensitive files".to_string(),
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -1461,6 +1473,7 @@ fn test_plugin_dir_rules_deny() {
             pattern: "/tmp/**".to_string(),
             action: "deny".to_string(),
             comment: "deny tmp dirs".to_string(),
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -2041,11 +2054,13 @@ async fn test_register_rules_hardware_and_registry_arms() {
             pattern: "**".to_string(),
             action: "deny".to_string(),
             comment: "deny all i2c/gpio".to_string(),
+            ..Default::default()
         }],
         registry_rules: vec![SecurityRule {
             pattern: "HKEY_LOCAL_MACHINE/**".to_string(),
             action: "deny".to_string(),
             comment: "deny machine software keys".to_string(),
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -2138,6 +2153,7 @@ fn test_deny_info_layer_abac() {
             pattern: "/etc/*".to_string(),
             action: "deny".to_string(),
             comment: "protect etc".to_string(),
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -2327,6 +2343,7 @@ async fn cfg05_log_all_operations_false_suppresses_allow_events_only() {
                 pattern: "*forbidden.txt".to_string(),
                 action: "deny".to_string(),
                 comment: String::new(),
+                ..Default::default()
             }],
             ..Default::default()
         });
@@ -3087,4 +3104,174 @@ async fn test_bug374_plugin_restart_replays_audit_chain_tail() {
         AuditChain::verify_chain(&events),
         "跨重启的盘上链必须 verify 通过"
     );
+}
+
+/// （#37 实例级权限）管线效果面：skill_manage 的 args.name 提取为
+/// `skill:<n>` 资源身份，实例约束 deny 规则只拦目标实例——
+/// 同实例拒、异实例放、身份缺席放（FileWrite 档经 file_rules）。
+/// Layer 7 block_in_place 需 tokio 上下文（既有管线测试同款包装）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_pipeline_skill_manage_resource_scoped_deny() {
+    let plugin = SecurityPlugin::new(SecurityPluginConfig {
+        enabled: true,
+        default_action: "allow".to_string(),
+        file_rules: vec![SecurityRule {
+            pattern: "**".to_string(),
+            action: "deny".to_string(),
+            comment: "禁用危险技能实例".to_string(),
+            resource: "skill:dangerous-skill".to_string(),
+        }],
+        ..Default::default()
+    });
+
+    let make_inv = |name: &str| ToolInvocation {
+        tool_name: "skill_manage".to_string(),
+        args: serde_json::json!({"action": "write", "name": name, "content": "x"}),
+        user: "test".to_string(),
+        source: "cli".to_string(),
+        metadata: Default::default(),
+    };
+
+    // 同实例 → deny。
+    let (allowed, err) = plugin.execute(&make_inv("dangerous-skill"));
+    assert!(!allowed, "目标实例必须被实例 deny 规则拦截，err={err:?}");
+    assert!(
+        err.unwrap().summary.contains("skill:dangerous-skill"),
+        "deny 摘要必须携带资源身份注记"
+    );
+
+    // 异实例 → 放行（默认 allow）。
+    let (allowed, err) = plugin.execute(&make_inv("benign-skill"));
+    assert!(allowed, "异实例不得被实例 deny 拦截，err={err:?}");
+
+    // 身份缺席（无 name）→ 实例规则不命中 → 放行。
+    let inv_no_name = ToolInvocation {
+        tool_name: "skill_manage".to_string(),
+        args: serde_json::json!({"action": "list"}),
+        user: "test".to_string(),
+        source: "cli".to_string(),
+        metadata: Default::default(),
+    };
+    let (allowed, err) = plugin.execute(&inv_no_name);
+    assert!(allowed, "身份缺席时实例 deny 不得命中，err={err:?}");
+}
+
+// ---- （#38 链式访问控制）链条闸效果面 ----
+// 声明命中的工具/实例必须全链匹配（tool/resource/user/source 四维）任一条：
+// 全配 = 放行；适用但不全配 = force 审批（测试环境无管理器 → pending → 不
+// 放行，理由带 "chain policy"）；未声明工具不受影响。
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_pipeline_chain_gate_full_match_passes() {
+    let plugin = SecurityPlugin::new(SecurityPluginConfig {
+        enabled: true,
+        default_action: "allow".to_string(),
+        ..Default::default()
+    });
+    plugin.set_chains(vec![ChainRule {
+        tool: "web_fetch".to_string(),
+        resource: String::new(),
+        user: "human".to_string(),
+        source: "web".to_string(),
+        comment: "仅 web 通道的人工可用 web_fetch".to_string(),
+    }]);
+
+    let make_inv = |user: &str, source: &str| ToolInvocation {
+        tool_name: "web_fetch".to_string(),
+        args: serde_json::json!({"url": "https://example.com"}),
+        user: user.to_string(),
+        source: source.to_string(),
+        metadata: Default::default(),
+    };
+
+    // 全链匹配（tool+user+source 全中）→ 放行。
+    let (allowed, err) = plugin.execute(&make_inv("human", "web"));
+    assert!(allowed, "全链匹配必须放行，err={err:?}");
+
+    // user 维度不合 → force 审批 → 测试环境无管理器 = pending 不放行。
+    let (allowed, err) = plugin.execute(&make_inv("someone-else", "web"));
+    assert!(!allowed, "user 维度不合必须被链条闸拦下（pending）");
+    assert!(
+        err.unwrap().summary.contains("chain policy"),
+        "拦截理由必须带 chain policy 注记"
+    );
+
+    // source 维度不合 → 同上。
+    let (allowed, _err) = plugin.execute(&make_inv("human", "telegram"));
+    assert!(!allowed, "source 维度不合必须被链条闸拦下");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_pipeline_chain_gate_resource_dimension_and_unconstrained_tool() {
+    let plugin = SecurityPlugin::new(SecurityPluginConfig {
+        enabled: true,
+        default_action: "allow".to_string(),
+        ..Default::default()
+    });
+    // 两条：mcp 家族限定特定实例 + 未声明工具不受影响对照组。
+    plugin.set_chains(vec![
+        ChainRule {
+            tool: "mcp_call".to_string(),
+            resource: "mcp:github".to_string(),
+            user: String::new(),
+            source: String::new(),
+            comment: "github 实例全通道放行".to_string(),
+        },
+        ChainRule {
+            tool: "exec".to_string(),
+            resource: String::new(),
+            user: "human".to_string(),
+            source: "web".to_string(),
+            comment: "exec 仅 web 人工".to_string(),
+        },
+    ]);
+
+    // resource 维度：身份命中 → 放行。
+    let inv_hit = ToolInvocation {
+        tool_name: "mcp_call".to_string(),
+        args: serde_json::json!({"tool": "github", "args": {}}),
+        user: "human".to_string(),
+        source: "telegram".to_string(),
+        metadata: Default::default(),
+    };
+    let (allowed, err) = plugin.execute(&inv_hit);
+    assert!(
+        allowed,
+        "resource 命中 + user/source 不约束 = 放行，err={err:?}"
+    );
+
+    // resource 维度：异实例身份 → 链条不适用 → 放行（约束语义：未声明
+    // 组合维持原样，不升格审批）。
+    let inv_miss = ToolInvocation {
+        tool_name: "mcp_call".to_string(),
+        args: serde_json::json!({"tool": "gitlab", "args": {}}),
+        user: "human".to_string(),
+        source: "telegram".to_string(),
+        metadata: Default::default(),
+    };
+    let (allowed, err) = plugin.execute(&inv_miss);
+    assert!(allowed, "异实例不适用链条，维持原样放行，err={err:?}");
+
+    // 未声明工具（read_file）完全不受影响。
+    let inv_other = ToolInvocation {
+        tool_name: "read_file".to_string(),
+        args: serde_json::json!({"path": "/tmp/x"}),
+        user: "someone".to_string(),
+        source: "somewhere".to_string(),
+        metadata: Default::default(),
+    };
+    let (allowed, err) = plugin.execute(&inv_other);
+    assert!(allowed, "未声明工具不受链条闸影响，err={err:?}");
+
+    // 身份缺席（args 无 tool 名）→ resource 维度不适用 → 放行（缺失不
+    // 是通配也不是拦阻；声明了 resource 的链条对无身份请求不适用）。
+    let inv_no_identity = ToolInvocation {
+        tool_name: "mcp_call".to_string(),
+        args: serde_json::json!({"args": {}}),
+        user: "human".to_string(),
+        source: "web".to_string(),
+        metadata: Default::default(),
+    };
+    let (allowed, err) = plugin.execute(&inv_no_identity);
+    assert!(allowed, "身份缺席时 resource 约束链条不适用，err={err:?}");
 }

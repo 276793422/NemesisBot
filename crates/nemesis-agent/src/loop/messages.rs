@@ -552,7 +552,7 @@ impl AgentLoop {
         out
     }
 
-    /// (②) companion: [`build_messages_with_memory`] plus a
+    /// companion: [`build_messages_with_memory`] plus a
     /// [`crate::replay::BuildAnnotation`] recording everything a later
     /// byte-exact replay needs that is NOT derivable from the final session
     /// file — the digest injection's final-vec position, the folded history
@@ -688,7 +688,7 @@ impl AgentLoop {
              - 工作区外文件：必须用完整绝对路径（如 C:/path/file.md），相对路径或裸文件名无法被前端链接解析。\n\
              - 罗列文件清单（列目录/表格式回复）时：逐条带完整路径，不要只写文件名。",
         );
-        // W1 #46（2026-11-19 安全图谱批）：内容隔离边界声明——告知模型
+        // （2026-11-19 安全图谱批） 内容隔离边界声明——告知模型
         // <untrusted_content> 标记语义（chat_guard::UNTRUSTED_DECLARATION，
         // 常量文本跨轮字节稳定，cache 纪律成立）。开关关时不注入——
         // 声明与实际包裹行为一致，不撒谎。
@@ -1111,7 +1111,7 @@ impl AgentLoop {
                 messages.extend(turns[..idx].iter().map(turn_to_msg));
                 if let Some(d) = context_digest_msg {
                     messages.push(d);
-                    // (②): final-vec position of the digest injection —
+                    // final-vec position of the digest injection —
                     // recorded because it is rebuilt-on-every-request and never
                     // persisted, so replay must re-insert it at this position.
                     annotation.digest_index = Some(messages.len() - 1);

@@ -1,4 +1,4 @@
-//! 客户端连接面（M3）：iroh Endpoint 承载整体搬插件——dial 臂（宿主
+//! 客户端连接面：iroh Endpoint 承载整体搬插件——dial 臂（宿主
 //! `roaming_dial` 消费）与 accept 臂（插件 serve → `notify_incoming`）共用
 //! 一个端点。本模块是项目内**唯一 iroh 客户端依赖点**（插件 standalone
 //! project，iroh 不进宿主二进制——体积纪律）。
@@ -93,7 +93,7 @@ pub fn node_id_from_hex(s: &str) -> Result<EndpointId, String> {
 /// 解码；非法 loud 报错）。
 ///
 /// 三种形态（自宿主 bridge.rs 平移）：
-/// - `iroh:<hex>`：仅 node_id——依赖发现层供址（N0 预设的 DNS/relay）。
+/// - `iroh:<hex>`：仅 node_id——依赖发现层供址（预设的 DNS/relay）。
 /// - `iroh:<hex>@<ip:port>`：钉直连地址——Minimal 预设 / 受限网络 / loopback
 ///   测试的诚实出口（`with_ip_addr`）。
 /// - `iroh:<hex>@http(s)://host:port`：钉中继回落地址——自建中继形态
@@ -532,7 +532,7 @@ impl EndpointHandle {
         Ok((port, conn_id))
     }
 
-    /// P1 通路探针：dial + ping/echo 往返，返回 RTT 毫秒。对端统一 handler
+    /// 通路探针：dial + ping/echo 往返，返回 RTT 毫秒。对端统一 handler
     /// 的 PING 分支回显（trust 闸同样适用——探针不是旁路）。生产通路验证由
     /// 宿主 dial 臂的帧层承担；本方法是 iroh 层探针（e2e 测试消费，未来
     /// 诊断导出可用）。
@@ -632,7 +632,7 @@ fn classify_paths(list: &iroh::endpoint::PathList<'_>) -> &'static str {
 // 统一 accept handler（trust 闸 → PING 判别 → loopback 交接）
 // ---------------------------------------------------------------------------
 
-/// ALPN accept 侧统一协议处理器（M3）：trust 闸先行 → 逐流 accept_bi →
+/// ALPN accept 侧统一协议处理器：trust 闸先行 → 逐流 accept_bi →
 /// per-stream spawn 判别/交接。
 struct BridgeAcceptor {
     workspace: PathBuf,

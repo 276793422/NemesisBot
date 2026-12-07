@@ -210,7 +210,15 @@ impl AgentLoop {
     /// `{name}_2`、`{name}_3`…——build_tool_defs 用注册键做 LLM 可见名，
     /// 改名后两个工具都诚实可见、可被调用（bridge 内部原始名只用于
     /// description/parameters，不受影响）。
-    pub(crate) fn register_mcp_tool(&self, tool: Box<dyn nemesis_mcp::adapter::Tool>) {
+    pub(crate) fn register_mcp_tool(
+        &self,
+        tool: Box<dyn nemesis_mcp::adapter::Tool>,
+        server_name: &str,
+    ) {
+        // server_name 只在 security feature 块消费；无该 feature
+        // 编译路径（如作为未启用 security 的依赖被构建）诚实静默。
+        #[cfg(not(feature = "security"))]
+        let _ = server_name;
         let base = tool.definition().name.clone();
         let mut tools = self.tools.write();
         let name = if tools.contains_key(&base) {
@@ -241,6 +249,14 @@ impl AgentLoop {
             &name,
             nemesis_security::types::OperationType::FileRead,
         );
+        // （实例级权限）配套声明资源实例身份 `mcp:<server>`——ABAC 规则
+        // 的 `resource` 约束按此匹配。用改名后的最终注册名声明（撞名改名后
+        // 仍归属原 server）。server 名空（理论不达：manager 拒空名）跳过，
+        // 资源身份缺席 = 实例规则不命中（诚实降级）。
+        #[cfg(feature = "security")]
+        if !server_name.is_empty() {
+            nemesis_security::types::declare_tool_resource(&name, &format!("mcp:{server_name}"));
+        }
         tools.insert(
             name,
             Arc::from(Box::new(crate::mcp_bridge::McpToolBridge::new(tool)) as Box<dyn Tool>),
@@ -257,6 +273,9 @@ impl AgentLoop {
             // 配套：注销时同步撤销操作类型声明（重注册 = 重声明，不残留旧档）。
             #[cfg(feature = "security")]
             nemesis_security::types::undeclare_tool_operation(name);
+            // （实例级权限）配套：对称撤销资源实例声明。
+            #[cfg(feature = "security")]
+            nemesis_security::types::undeclare_tool_resource(name);
             debug!("[AgentLoop] Removed shared tool: {}", name);
             true
         } else {
@@ -388,7 +407,7 @@ impl AgentLoop {
                     Ok(tools) => {
                         let count = tools.len();
                         for tool in tools {
-                            self.register_mcp_tool(tool);
+                            self.register_mcp_tool(tool, &server_name);
                         }
                         info!(
                             "[AgentLoop] MCP: registered {} tools from '{}'",
@@ -471,7 +490,7 @@ impl AgentLoop {
                 Ok(tools) => {
                     let count = tools.len();
                     for tool in tools {
-                        self.register_mcp_tool(tool);
+                        self.register_mcp_tool(tool, &server_name);
                     }
                     info!(
                         "[AgentLoop] MCP reload: registered {} tools from '{}'",

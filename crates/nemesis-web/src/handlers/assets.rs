@@ -1,4 +1,4 @@
-//! 资产盘点 + AI-BOM（W1 安全图谱批 #11+#6–10，2026-11-19）。
+//! 资产盘点 + AI-BOM（安全图谱批 #11+#6–10，2026-11-19）。
 //!
 //! gateway 全局资产清单（对照评估 #6–#10 + #11）：**实时聚合视图**——
 //! 每次调用现场收集各既有真相源（工具注册表 / MCP 配置 / skills 目录 +
@@ -217,7 +217,7 @@ pub fn build_inventory(
     #[cfg(not(feature = "memory"))]
     let memory = json!({ "enabled": false, "note": "memory feature 未编译" });
 
-    // WSAPI 命令注册表（L1 单一数据源；router 未装配 = 空 + note）。
+    // WSAPI 命令注册表（单一数据源；router 未装配 = 空 + note）。
     let wsapi = match state.ws_router.as_ref() {
         Some(router) => {
             let reg = router.commands_registry();
@@ -340,7 +340,7 @@ fn build_skills_section(workspace: &str) -> Value {
     json!({ "count": rows.len(), "rows": rows, "note": Value::Null })
 }
 
-/// AI-BOM 投影（#11）：inventory 的五类组件视图。各组件带
+/// AI-BOM 投影：inventory 的五类组件视图。各组件带
 /// version/source/hash/signature；**不可得字段诚实 null**（模型无文件
 /// hash、MCP 无签名面——不编造字段值）。
 pub fn bom_view(inventory: &Value) -> Value {

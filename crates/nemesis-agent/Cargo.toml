@@ -9,6 +9,17 @@ edition.workspace = true
 # 见 docs/PLAN/2026-07-01_feature-trimming-and-build-configurator.md Phase 5。
 [features]
 default = ["codemode", "forge", "memory", "workflow", "security", "lsp", "checkpoint-git", "image-process", "history-search"]
+# 安全合规增强包（批 0 编译裁剪，2026-12-06；默认关 opt-in——2026-12-06 晚
+# 用户拍板翻转默认态，由 nemesisbot `security-compliance` 总开关显式转发）：
+# 射程 = chat_guard_scan.rs
+# 出入站闸族（#26/#27/#28/#45 扫描核 + #50 semantic_review + #17 内容安全
+# 出站漏斗 + #41 drift_escalation_gate 消费点）。裁剪态 = 模块与消费点
+# 退出编译。闸的实现载体 SecurityPlugin 与
+# output_rescan 内核归 security feature；compliance-only 组合下闸随载体
+# 诚实缺席。
+# 转发用 `?` 条件形态：security off（dep 不在图）时静默跳过不隐式拉
+# nemesis-security——compliance-only 组合下闸随载体缺席的既定语义。
+compliance = ["nemesis-security?/compliance"]
 # T2（L1 codemode）：code_run 脚本工具（rquickjs QuickJS 引擎随它进出；
 # 关 = 无 code_run 工具，IoT/极小镜像可裁）。运行开关是 config
 # agents.codemode.enabled（默认开，Tools 页可关，开关热生效）。

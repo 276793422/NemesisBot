@@ -11,6 +11,8 @@ fn sample_event() -> SecurityAlertEvent {
         tool: "exec".to_string(),
         summary: "abac: approval required: rule matched: pattern=rm -r* (request ID: deny-1)"
             .to_string(),
+        tool_name: "exec".to_string(),
+        target: String::new(),
     }
 }
 
@@ -58,6 +60,8 @@ fn deliver_absent_handle_is_silent_noop() {
         session_key: String::new(),
         tool: "exec".to_string(),
         summary: "absent-handle probe".to_string(),
+        tool_name: "exec".to_string(),
+        target: String::new(),
     };
     deliver(&event);
 }

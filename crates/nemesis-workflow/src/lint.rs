@@ -174,7 +174,7 @@ fn lint_node_timeout(node: &crate::types::NodeDef, warnings: &mut Vec<String>) {
 }
 
 /// 复合节点（loop/parallel）内联子节点的死字段预警（BUG-20261129-008，
-/// F5 死配置面）：解析器把 retry_count/timeout/depends_on/is_terminal 装
+/// 死配置面）：解析器把 retry_count/timeout/depends_on/is_terminal 装
 /// 进子 NodeDef（形态被接受、validate 不拒），但全部内联执行路径
 /// （loop_sub 顺序迭代 / parallel JoinSet 并发 / 两个 stub）都直接
 /// execute 子节点——无重试循环、无超时包裹、无视 depends_on、不读

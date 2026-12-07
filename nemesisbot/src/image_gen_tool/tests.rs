@@ -331,3 +331,203 @@ async fn bound_session_lands_in_home_images() {
         "绑定会话产物不得落全局 images"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 5.2e AIGC 显式标识（批 3，compliance 态专属）
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "compliance")]
+mod aigc_marking {
+    use super::*;
+    use crate::image_gen_tool::aigc;
+
+    fn tiny_png() -> Vec<u8> {
+        base64::engine::general_purpose::STANDARD
+            .decode(TINY_PNG_B64)
+            .unwrap()
+    }
+
+    /// 块遍历器：返回 (type, data) 序列（不含签名）。
+    fn walk_chunks(png: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut pos = 8;
+        let mut out = Vec::new();
+        while pos + 12 <= png.len() {
+            let len =
+                u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
+            out.push((
+                png[pos + 4..pos + 8].to_vec(),
+                png[pos + 8..pos + 8 + len].to_vec(),
+            ));
+            pos += 12 + len;
+        }
+        out
+    }
+
+    #[test]
+    fn crc32_known_vector() {
+        // CRC-32/ISO-HDLC 标准检查值。
+        assert_eq!(aigc::crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(aigc::crc32(b""), 0);
+    }
+
+    #[test]
+    fn inject_text_chunk_structure_and_crc_valid() {
+        let png = tiny_png();
+        let marked = aigc::inject_text_chunk(&png).expect("合法 PNG 注入成功");
+        assert!(marked.len() > png.len());
+
+        // 签名保持；块序列 = IHDR..(原序列)..tEXt..IEND（tEXt 在 IEND 前）。
+        assert_eq!(&marked[..8], b"\x89PNG\r\n\x1a\n");
+        let chunks = walk_chunks(&marked);
+        let last = chunks.last().unwrap();
+        assert_eq!(last.0, b"IEND", "IEND 必须仍是末块");
+        assert_eq!(last.1.len(), 0, "IEND 载荷必须为空");
+        let text_idx = chunks
+            .iter()
+            .position(|(t, _)| t == b"tEXt")
+            .expect("tEXt 块在场");
+        assert!(text_idx < chunks.len() - 1, "tEXt 必须在 IEND 之前");
+
+        // 原有块序与字节内容不被注入扰动（IHDR..IDAT..原样保留）。
+        let original_chunks = walk_chunks(&png);
+        assert_eq!(
+            &chunks[..text_idx],
+            &original_chunks[..text_idx],
+            "注入点之前的块字节原样"
+        );
+
+        // tEXt 载荷 = keyword + NUL + text；CRC 与块内容一致（自洽复验）。
+        let data = &chunks[text_idx].1;
+        // tEXt 载荷 = keyword + NUL + text（[T]::split_once 尚未稳定，手拆）。
+        let nul_at = data.iter().position(|&b| b == 0).expect("NUL 分隔符在场");
+        let (kw, rest) = (&data[..nul_at], &data[nul_at + 1..]);
+        assert_eq!(kw, aigc::KEYWORD);
+        assert_eq!(rest, aigc::TEXT);
+
+        // 重算 CRC：需要从 marked 里定位该块的 type+data 区段。
+        let mut pos = 8;
+        for (t, d) in &chunks {
+            let type_and_data_end = pos + 8 + d.len();
+            if t == b"tEXt" {
+                let crc = u32::from_be_bytes([
+                    marked[type_and_data_end],
+                    marked[type_and_data_end + 1],
+                    marked[type_and_data_end + 2],
+                    marked[type_and_data_end + 3],
+                ]);
+                let mut buf = Vec::with_capacity(4 + d.len());
+                buf.extend_from_slice(t);
+                buf.extend_from_slice(d);
+                assert_eq!(aigc::crc32(&buf), crc, "tEXt 块 CRC 必须自洽");
+                break;
+            }
+            pos = type_and_data_end + 4;
+        }
+    }
+
+    #[test]
+    fn inject_text_chunk_rejects_non_png_and_malformed() {
+        // 非 PNG（JPEG 魔数）。
+        assert_eq!(aigc::inject_text_chunk(b"\xff\xd8\xff\xe0rest"), None);
+        // 空载荷 / 过短。
+        assert_eq!(aigc::inject_text_chunk(b""), None);
+        assert_eq!(aigc::inject_text_chunk(b"\x89PNG\r\n\x1a\n"), None);
+        // 签名正确但块长度越界（截断）。
+        let mut truncated = tiny_png();
+        truncated.truncate(truncated.len() - 4);
+        assert_eq!(aigc::inject_text_chunk(&truncated), None);
+        // 无 IEND：真实 PNG 去掉末块（12 字节 IEND 块）。
+        let png = tiny_png();
+        let mut no_iend = png.clone();
+        no_iend.truncate(no_iend.len() - 12);
+        assert_eq!(aigc::inject_text_chunk(&no_iend), None);
+    }
+
+    #[test]
+    fn default_filename_prefixes_aigc() {
+        let name = GenerateImageTool::default_filename("测试提示词");
+        assert!(
+            name.starts_with("aigc_img_") && name.ends_with(".png"),
+            "compliance 态默认产物名必须带 aigc_ 前缀: {name}"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_marks_png_with_aigc_and_reports() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"b64_json": TINY_PNG_B64}],
+            })))
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tool(&server.uri(), tmp.path());
+
+        let out = t
+            .execute(r#"{"prompt": "一只猫"}"#, &ctx())
+            .await
+            .expect("成功臂");
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["aigc_marked"], serde_json::json!(true));
+        assert!(
+            parsed["aigc_notice"]
+                .as_str()
+                .unwrap_or("")
+                .contains("AIGC"),
+            "文字提示通道必须携带显式标识文案"
+        );
+
+        // 文件名约定：aigc_img_ 前缀；文件字节含 AIGC tEXt 标记。
+        let path = parsed["path"].as_str().unwrap();
+        assert!(
+            std::path::Path::new(path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("aigc_img_"),
+            "默认产物名带 aigc_ 前缀: {path}"
+        );
+        let bytes = std::fs::read(path).expect("产物落盘");
+        let chunks = walk_chunks(&bytes);
+        let text = chunks
+            .iter()
+            .find(|(t, _)| t == b"tEXt")
+            .expect("落盘产物含 tEXt 标记");
+        assert!(text.1.starts_with(b"AIGC\x00"), "keyword=AIGC + NUL");
+    }
+
+    #[tokio::test]
+    async fn non_png_payload_skips_injection_but_reports_filename_channel() {
+        // 端点回非 PNG（假 JPEG 魔数）——元数据标记诚实跳过
+        // （aigc_marked=false），文件名/文字提示两通道仍生效，落盘照常。
+        let fake_jpeg =
+            base64::engine::general_purpose::STANDARD.encode(b"\xff\xd8\xff\xe0fake-jpeg-bytes");
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"b64_json": fake_jpeg}],
+            })))
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tool(&server.uri(), tmp.path());
+
+        let out = t
+            .execute(r#"{"prompt": "一只猫"}"#, &ctx())
+            .await
+            .expect("成功臂");
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["aigc_marked"], serde_json::json!(false));
+        let path = parsed["path"].as_str().unwrap();
+        assert!(
+            std::path::Path::new(path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("aigc_img_"),
+            "非 PNG 载荷文件名通道仍生效: {path}"
+        );
+        assert!(std::path::Path::new(path).is_file(), "产物落盘");
+    }
+}

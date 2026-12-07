@@ -150,7 +150,7 @@ fn capture_on_non_git_dir_is_false() {
     assert!(db.delivery_by_key("loc-cap-2:branch").unwrap().is_none());
 }
 
-/// 会话键形态回归锁（B2 usage 记账锚）：`board_dispatch/{task_id}` 必须
+/// 会话键形态回归锁（usage 记账锚）：`board_dispatch/{task_id}` 必须
 /// 是**斜杠形态**——`aggregate_session_usage_by_task` 以 `LIKE '%/{task_id}'
 /// ESCAPE '\'` 后缀匹配聚合 token 回传预算维；冒号形态（旧总线形态
 /// `board_dispatch:{task_id}`）不命中锚 = 本地档 token 预算维静默失踪

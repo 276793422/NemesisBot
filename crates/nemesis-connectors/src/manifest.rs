@@ -540,7 +540,7 @@ fn validate(raw: ConnectorManifestRaw) -> Result<ValidatedConnector, String> {
             return Err(format!("connector `{}`: op id `{}` 重复", meta.id, op.id));
         }
 
-        // kind↔绑定一致性 + 恰一绑定（起 script 四选一）
+        // kind↔绑定一致性 + 恰一绑定（script 四选一）
         let http = op.http.is_some();
         let tool = op.tool.is_some();
         let action = op.action.is_some();

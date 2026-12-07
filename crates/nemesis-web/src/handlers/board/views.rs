@@ -90,7 +90,7 @@ pub fn build_new_issue(data: &serde_json::Value, actor: Actor) -> Result<NewIssu
         ni.assignee = Some(at);
         ni.assignee_id = Some(aid);
     }
-    // 人工触点体系（P1）：质量档（标准/体验型——体验型才挂规格+原型
+    // 人工触点体系：质量档（标准/体验型——体验型才挂规格+原型
     // 两触点）+ 任务级无人值守覆盖（None=继承项目/全局；Some=显式表态）。
     // 缺键即缺省——存量前端/工具建单行为字节不变。
     if let Some(q) = get_opt_str(data, "quality") {
@@ -170,7 +170,7 @@ fn truncate_reason(c: &str) -> String {
     one_line.chars().take(160).collect()
 }
 
-/// B35 聚合（四组一次返回）：
+/// 聚合（四组一次返回）：
 /// - **escalated 待裁决**：停车档案在场（✋ 强信号，与 needs_user 同源投影；
 ///   状态闸 InReview|InProgress——档案是漏归档残留则不亮牌）或最后
 ///   system 评论含 🤷。

@@ -19,7 +19,7 @@ fn make_exp(tool: &str, success: bool, duration: u64) -> CollectedExperience {
 
 #[test]
 fn test_extract_tool_chain() {
-    // B1 会话级语义：同形链跨会话重复 → tool_chain + 全成功 → success_template。
+    // 会话级语义：同形链跨会话重复 → tool_chain + 全成功 → success_template。
     let exps: Vec<CollectedExperience> = (0..5)
         .flat_map(|i| {
             let s = format!("sess-{}", i);
@@ -45,7 +45,7 @@ fn test_extract_tool_chain() {
 
 #[test]
 fn test_extract_error_recovery() {
-    // B1 会话级语义：恢复链 = 失败工具 → 同会话内不同工具成功。
+    // 会话级语义：恢复链 = 失败工具 → 同会话内不同工具成功。
     let exps = vec![
         make_exp_session("tool_a", false, 100, "sess-1"),
         make_exp_session("tool_b", true, 100, "sess-1"),
@@ -63,7 +63,7 @@ fn test_extract_error_recovery() {
 
 #[test]
 fn test_efficiency_issue() {
-    // B1 会话级语义：慢会话（avg_dur > 2× 全局均值）→ efficiency_issue。
+    // 会话级语义：慢会话（avg_dur > 2× 全局均值）→ efficiency_issue。
     // 6 个快会话（单步 @50ms）压低全局均值（=(6×50+2×500)/8=162.5），
     // 慢会话 avg 500 > 2×162.5=325 ✓（min_freq=1）。
     let mut exps = Vec::new();
@@ -304,7 +304,7 @@ fn test_detect_success_templates_empty() {
 
 #[test]
 fn test_extract_patterns_tool_chain_threshold() {
-    // B1 会话级语义：链频按跨会话聚合——同形链只出现 1 次（单会话）
+    // 会话级语义：链频按跨会话聚合——同形链只出现 1 次（单会话）
     // 时过不了 min_freq=2 闸。
     let exps = vec![
         make_exp_session("rare_tool", true, 100, "only-session"),
@@ -338,7 +338,7 @@ fn test_pattern_sorted_by_confidence() {
 
 #[test]
 fn test_pattern_type_equality() {
-    // legacy PatternType 已删（B1 单一来源 = ConversationPatternType）；
+    // legacy PatternType 已删（单一来源 = ConversationPatternType）；
     // 等值/不等值语义由现类型承接。
     assert_eq!(
         ConversationPatternType::ToolChain,
@@ -709,7 +709,7 @@ fn test_detect_success_templates_all_success_included() {
 
 #[test]
 fn test_extract_patterns_efficiency_with_high_duration() {
-    // B1 会话级语义：9 快 1 慢（慢会话 avg 5000 > 2× 全局 1100）。
+    // 会话级语义：9 快 1 慢（慢会话 avg 5000 > 2× 全局 1100）。
     let mut exps = Vec::new();
     for i in 0..9 {
         exps.push(make_exp_session(
@@ -731,7 +731,7 @@ fn test_extract_patterns_efficiency_with_high_duration() {
 
 #[test]
 fn test_extract_patterns_success_template_requires_perfect() {
-    // B1 会话级语义：混入失败的经验 → 会话非全成功 → 不产 success_template。
+    // 会话级语义：混入失败的经验 → 会话非全成功 → 不产 success_template。
     let exps = vec![
         make_exp_session("tool_a", true, 100, "mixed-1"),
         make_exp_session("tool_a", true, 100, "mixed-1"),
@@ -750,7 +750,7 @@ fn test_extract_patterns_success_template_requires_perfect() {
 
 #[test]
 fn test_extract_patterns_error_recovery_mixed() {
-    // B1 会话级语义：同工具恢复不构成恢复链（须不同工具）；跨会话
+    // 会话级语义：同工具恢复不构成恢复链（须不同工具）；跨会话
     // 重复 flaky 失败 → fixer 成功 ≥2 次才产出。
     let exps = vec![
         make_exp_session("flaky", false, 100, "s1"),

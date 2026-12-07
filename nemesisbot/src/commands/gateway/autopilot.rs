@@ -198,7 +198,7 @@ pub(crate) fn sweep_dispatch_timeouts(
         } else {
             format!("派发超时（{timeout_secs}s 无回报）")
         };
-        // ---- B37 人优先槽位（D6 拍板 b 形态）：自治重派前置闸 ----
+        // ---- 人优先槽位（拍板 b 形态）：自治重派前置闸 ----
         // 目标 worker 若已满载（在途派发 ≥ `board.worker_max_inflight`），
         // 本 tick **不 fail 不重派**（record 保持 active）：超时只是观测
         // 阈值，worker 可能仍在跑原任务；一旦 fail，issue 停在 in_progress

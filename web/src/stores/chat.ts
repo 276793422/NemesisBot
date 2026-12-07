@@ -125,6 +125,11 @@ export interface WorkRoundEntry {
    *  渲染在注记行下方。瞬态 receive 帧与落盘 work 键两路同形。旧数据/
    *  普通轮省略。 */
   steer_response?: string
+  /** message 工具中途回复（2026-12-07 接线批，后端 WorkRound.mid_reply
+   *  同形镜像）——模型中途调 message 工具投递给用户的即时消息，独立
+   *  回复轮（text/tools 皆空、本字段有值），时序锚 = 工具执行成功时刻。
+   *  渲染绿色系段。旧数据/普通轮省略。 */
+  mid_reply?: string
 }
 
 export interface WorkTimeline {
@@ -744,6 +749,19 @@ export const useChatStore = defineStore('chat', () => {
     closeSteerWindow()
   }
 
+  /** 摄取 message 工具中途回复（2026-12-07 接线批）。与后端
+   *  record_mid_reply 同构：独立回复轮（text/tools 皆空、mid_reply 有
+   *  值）——恒开新轮（不被后续工具批次复用/输出并入，时序锚 = 工具
+   *  执行成功时刻）。live 载体 = mid_reply receive 帧（ChatPanel 会话
+   *  过滤后调用）；sync 重放不调用（live 帧已在缓冲，重放再摄取成双份；
+   *  断线窗口丢失由 assistant 行 work 键兜底——后端 finish 落盘同源）。 */
+  function ingestMidReply(content: string) {
+    if (!content) return
+    const w = ensurePendingWork()
+    w.rounds.push({ text: '', tools: [], mid_reply: content })
+    w.ended_at_ms = Date.now()
+  }
+
   /** 摄取工具开始。分组规则与后端 ensure_tool_round 同构：末轮有叙述或
    *  思考且尚无工具 = 本批次的输出轮；否则开纯工具轮（皆空轮不发输出，
    *  其批次不得误挂上一轮）。同 call_id 幂等（重复 Started 只刷新 args）。 */
@@ -963,6 +981,7 @@ export const useChatStore = defineStore('chat', () => {
     ingestWorkRoundText,
     ingestSteerNote,
     ingestSteerResponse,
+    ingestMidReply,
     ingestWorkToolStart,
     ingestWorkToolFinish,
     /** B3：流式思考增量摄取 + 清空（ChatPanel think_* 相位帧入口）。 */

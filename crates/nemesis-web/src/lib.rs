@@ -33,7 +33,7 @@ pub mod pricing_sync;
 pub mod resource_providers; // LLM 代理请求用量记账（裸转发 lane + /api/chat/stream 的落账出口；
 // 代理请求用量记账）。
 pub mod protocol;
-// #25 网关流控（W1 安全图谱批）：/api/* 令牌桶 QPS + SSE 流端点并发闸。
+// 网关流控（安全图谱批）：/api/* 令牌桶 QPS + SSE 流端点并发闸。
 pub mod rate_limit;
 // LLM 代理调用方 key 鉴权面（per-caller key 匹配 + mtime 缓存热生效；
 // LLM代理调用方key管理）。
@@ -56,9 +56,13 @@ pub mod session_bindings;
 // 收口不门控——任何构建都要能清残留现场）。
 pub mod selfupdate;
 pub mod share;
+// 服务透明度公开页（国标 6.2 批 3；compliance 门控——公开端点
+// /api/transparency + WSAPI transparency.get/set，部署方 opt-in）。
 #[cfg(feature = "skins")]
 pub mod skins;
 pub mod sse_chat;
+#[cfg(feature = "compliance")]
+pub mod transparency;
 // 语音 realtime 热态 + TTS 接力注册（无条件编译；真实现挂 voice feature）。
 pub mod voice_relay;
 // WS 升级 drive-by 闸（BUG-20261130-093）：引导凭据态 Origin 校验，
@@ -148,7 +152,7 @@ mod llm_bridge_s10b_tests;
 #[cfg(test)]
 mod llm_bridge_stream_gate_tests;
 
-// B3（2026-11-09）思考增量消费面：fragment chunk 契约——片段进回调、
+// （2026-11-09） 思考增量消费面：fragment chunk 契约——片段进回调、
 // 终态全文只进聚合不重复进回调。
 #[cfg(test)]
 mod llm_bridge_reasoning_tests;

@@ -407,7 +407,7 @@ impl GatewayLocalExecutor {
         if let Some(review_issue_id) = outcome.issue_for_review
             && let Some(store) = self.board_store.as_ref()
         {
-            // v3 批次 3（B7）：本机派发的执行会话在本机真实存在——评审
+            // v3 批次 3：本机派发的执行会话在本机真实存在——评审
             // 报文随其落会话 home/llm/（远端派发走 spawn_board_review，
             // None → `_no_session` 安全网）。
             crate::board_review::spawn_board_review_with_exec_key(
@@ -426,7 +426,7 @@ impl GatewayLocalExecutor {
                     security_slot: self.security_slot.clone(),
                 },
                 review_issue_id,
-                // 执行会话归因键（B7 回落臂）：与执行轮 session_key 同源
+                // 执行会话归因键（回落臂）：与执行轮 session_key 同源
                 // （斜杠形态 local_session_key）；旧冒号形态与真实执行键
                 // 不一致，评审报文归因错位（批次 2 顺手修正）。
                 Some(local_session_key(task_id)),
@@ -781,7 +781,7 @@ impl ExecutionBackend for GatewayLocalExecutor {
         })
     }
 
-    /// 本地执行体按任务叫停面（B2）：在途令牌直达 `run_detached` 执行链
+    /// 本地执行体按任务叫停面：在途令牌直达 `run_detached` 执行链
     ///（estop 臂之外的第二收场路径）。令牌在场 = 已发信号（true）；缺席 =
     /// 任务已收口/未在本机（false，调用方按「未叫停」处理）。reason 参数
     /// 为 trait 统一签名面（本地臂无远端可留痕）。收场后令牌自清（spawn

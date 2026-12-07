@@ -1093,7 +1093,7 @@ pub(super) fn autopilot_new_issue(ap: &nemesis_board::Autopilot, actor: &Actor) 
         origin: Some(nemesis_board::models::TaskOrigin {
             origin_type: "autopilot".to_string(),
             origin_id: ap.id.to_string(),
-            // B33 授权血统：单子出生即钉「哪条规则哪一版授权了它」——
+            // 授权血统：单子出生即钉「哪条规则哪一版授权了它」——
             // rule_version=`{id}@{updated_at}`（updated_at 版本语义靠簿记写入
             // 不 bump 维持，见 store.rs mark_autopilot_run 注释）；mode 记
             // 触发时授权形态（live|shadow）。board 不解释这两个键的语义，
@@ -1116,14 +1116,14 @@ pub(super) fn autopilot_new_issue(ap: &nemesis_board::Autopilot, actor: &Actor) 
     ni
 }
 
-/// B33 授权血统版本戳：`{id}@{updated_at}`。updated_at 只随内容/授权
+/// 授权血统版本戳：`{id}@{updated_at}`。updated_at 只随内容/授权
 /// （mode）patch 推进——启动同步重登记 cron job 与每次 fire 的 mark_run
 /// 簿记都不 bump（见 store.rs 同名注释），保证同一版本内时间戳稳定。
 fn autopilot_rule_version(ap: &nemesis_board::Autopilot) -> String {
     format!("{}@{}", ap.id, ap.updated_at)
 }
 
-/// B34（D2 拍板）：影子 fire 的决策意图一句话——这条规则若为 live 会做什么。
+/// （拍板） 影子 fire 的决策意图一句话——这条规则若为 live 会做什么。
 /// 三个面：直派 target / 自动拆解 auto_plan / 仅建单。
 fn autopilot_decision_intent(ap: &nemesis_board::Autopilot) -> String {
     let target = ap.target.trim();
@@ -1139,7 +1139,7 @@ fn autopilot_decision_intent(ap: &nemesis_board::Autopilot) -> String {
     "仅建单（无派发目标、未开自动拆解）".to_string()
 }
 
-/// B34（D2 拍板补充）：影子 fire 本地留痕（`<workspace>/logs/autopilot_shadow/`）。
+/// （拍板补充） 影子 fire 本地留痕（`<workspace>/logs/autopilot_shadow/`）。
 /// 每次影子触发追加一行 JSON（规则 id@版本、时间、决策意图、单子编号）——
 /// 看板单可被清理，本地文件给影子历史不可删的持久层（工作区根未装配 =
 /// `handoff_workspace_root()` None，诚实跳过只留看板评论；写盘失败 WARN
@@ -1444,7 +1444,7 @@ pub fn fire_autopilot(
         new_issue = inject_parent_context(new_issue, block);
     }
     let issue = store.create_issue(new_issue)?;
-    // B34 影子模式（D2 拍板：方案 A + 看板必须有内容 + 本地文件留痕）：
+    // 影子模式（拍板：方案 A + 看板必须有内容 + 本地文件留痕）：
     // shadow 规则 fire = 建单 + 决策意图评论 + 本地留痕，零外部动作
     // （不派发不拆解）。estop 前置闸与父会话裁决照常走（影子也是 agent
     // 活动纪律的一部分），mark_autopilot_run 照常落账（触发历史真实），
@@ -1480,7 +1480,7 @@ pub fn fire_autopilot(
     let dispatch = if target.is_empty() {
         None
     } else {
-        // B37 人优先槽位（D6 拍板 b 形态——批量侧让路）：autopilot fire 的
+        // 人优先槽位（拍板 b 形态——批量侧让路）：autopilot fire 的
         // 直派是批量注入面，与子单自动派发同一准入闸（worker_max_inflight，
         // 0=不限）。满载 = 本单不派、留 todo + ⏸ 停车评论（含
         // PARK_NOTICE_MARK → 停车场 sweep 候选，节点空闲后自动重试）；

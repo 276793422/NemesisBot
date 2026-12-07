@@ -14,6 +14,14 @@ use std::path::{Path, PathBuf};
 use crate::r#loop::FileChange;
 use crate::work_timeline::WorkTimeline;
 
+/// 静态加密组件名（`security.storage_encryption.components` 值域；
+/// `nemesis_utils::storage_enc` 以此寻 DEK——`vault:storage/chat_log`
+/// 别名条目）。作用面 = 本模块的会话消息 jsonl 三个写入点
+/// （write_chat_entry / fork 批写 / truncate 原子重写）与全部读点
+/// （read_chat_log / patch_last_user_row_images）；boundary 侧车无消息
+/// 正文不入 v1 加密范围（模块文档诚实边界）。
+const STORAGE_ENC_COMPONENT: &str = "chat_log";
+
 /// 进程单例访问口——本模块全部寻址（jsonl/meta/pending/boundary/迁移）的
 /// 唯一入口。测试构建下首访先把单例 home 重定向到进程级临时目录
 /// （`crate::test_home`），单元测试的 chat_log / meta 侧车写入不再泄漏
@@ -24,7 +32,7 @@ fn singleton() -> &'static nemesis_path::PathManager {
     default_path_manager()
 }
 
-/// N5（2026-10-13 机会项）：交付物条目单一真相源在 `nemesis_types::agent`
+/// （2026-10-13 机会项） 交付物条目单一真相源在 `nemesis_types::agent`
 /// （`AgentEvent::DeliverablesRegistered` 载荷与本字段共用同一 serde 形态，
 /// 不维护两份镜像 struct）；本模块 re-export 保持 `crate::chat_log::
 /// PresentedFile` 路径稳定。与 D3 `file_changes` 的分工：file_changes 是
@@ -33,7 +41,7 @@ fn singleton() -> &'static nemesis_path::PathManager {
 /// 不落字节（与 images 同语义）。
 pub use nemesis_types::agent::PresentedFile;
 
-/// D3（devtool-upgrade 阶段 5）：chat_log 条目在 `role`/`content` 之外的
+/// （devtool-upgrade 阶段 5） chat_log 条目在 `role`/`content` 之外的
 /// 可选元数据。jsonl 行 shape 的单一真相源仍是 [`write_chat_entry`]；本
 /// struct 是**写入 API** 的单一入口——扩字段只动这里，不再加位置参数
 /// （`append_chat_log_full*` 旧签名保留为薄包装，存量调用点不动）。
@@ -47,18 +55,18 @@ pub struct ChatLogMeta<'a> {
     pub cron_job_name: Option<&'a str>,
     /// `"images"` 字段（图片**路径引用**，不落字节）。空切片不写。
     pub images: &'a [String],
-    /// D3：`"file_changes"` 字段——本 turn 声明式文件工具的变更清单
+    /// `"file_changes"` 字段——本 turn 声明式文件工具的变更清单
     /// （`[{path, kind}]`；AgentLoop 在 dispatch 瀑布经 `preview_all`
     /// 收集，assistant 最终回复落盘时去重随行）。消息↔文件变更映射；
-    /// M3 会话级 diff 查看器的数据源。空切片不写——旧条目/无变更解析
+    /// 会话级 diff 查看器的数据源。空切片不写——旧条目/无变更解析
     /// 不受影响。
     pub file_changes: &'a [FileChange],
-    /// N5（2026-10-13 机会项）：`"deliverables"` 字段——本 turn 的交付物
+    /// （2026-10-13 机会项） `"deliverables"` 字段——本 turn 的交付物
     /// 清单（`[{path, title, note}]`；`present_files` 工具登记，assistant
     /// 最终回复落盘时去重随行）。与 `file_changes` 并列不重叠：前者服务
     /// 变更映射（rewind/diff），后者服务交付展示。空切片不写。
     pub deliverables: &'a [PresentedFile],
-    /// E3（devtool-upgrade 阶段 5）：`"checkpoint_turn"` 字段——本行所属
+    /// （devtool-upgrade 阶段 5） `"checkpoint_turn"` 字段——本行所属
     /// turn 的 checkpoint 序号（`turn_preamble` begin 的值随 admission 穿针
     /// 到行落盘点）。E3 消息级回退用它把 jsonl 行精确定位回 checkpoint
     /// turn（不靠内容/时间戳猜测）。`None` 不写——无 checkpoint store 的
@@ -101,7 +109,7 @@ pub struct ChatLogMeta<'a> {
     pub channel: Option<&'a str>,
 }
 
-/// D3：全字段追加入口（`ChatLogMeta` 携带全部可选元数据）。
+/// 全字段追加入口（`ChatLogMeta` 携带全部可选元数据）。
 pub fn append_chat_log_meta(session_key: &str, role: &str, content: &str, meta: &ChatLogMeta<'_>) {
     write_chat_entry(
         session_key,
@@ -123,7 +131,7 @@ pub fn append_chat_log_meta(session_key: &str, role: &str, content: &str, meta: 
     );
 }
 
-/// D3：把本 turn 的 FileChange 流水按 `path` 去重——保留首次出现顺序，
+/// 把本 turn 的 FileChange 流水按 `path` 去重——保留首次出现顺序，
 /// `kind` 取**最后一次**声明（同文件先 Create 后 Modify，对消息级展示的
 /// 语义就是「该文件被动过」；Create/Delete 的恢复语义由 checkpoint 保留，
 /// 不受此投影影响）。AgentLoop drain 时调用（单一投影点，M3 依赖此形状）。
@@ -156,7 +164,7 @@ pub fn dedup_file_changes_with_key(
     out
 }
 
-/// N5：把本 turn 的交付物按 `path` 去重——与 [`dedup_file_changes`] 同规则：
+/// 把本 turn 的交付物按 `path` 去重——与 [`dedup_file_changes`] 同规则：
 /// 保留首次出现顺序（展示顺序稳定），`title`/`note` 取**最后一次**登记
 /// （agent 对同一产物的最新描述胜出）。
 pub fn dedup_presented_files(files: Vec<PresentedFile>) -> Vec<PresentedFile> {
@@ -264,7 +272,7 @@ pub fn append_chat_log_full(
     );
 }
 
-/// T6（多模态）：带图片路径引用的追加变体（`append_chat_log_full` 的签名
+/// （多模态） 带图片路径引用的追加变体（`append_chat_log_full` 的签名
 /// 不动，媒体信息走此函数）。`images` 非空时写入 `"images": [路径...]`
 /// 字段——只存**路径引用**，不落 base64 字节（与 SessionStore 的
 /// `StoredMessage.image_refs` 同源同语义）；读侧缺字段 = 无图，旧条目解析
@@ -381,11 +389,42 @@ pub fn append_bg_notice_note(session_key: &str, content: &str) {
     );
 }
 
+/// message 工具中途回复注记追加入口（2026-12-07 中途回复接线批）：system
+/// 行 + `"note_kind": "mid_reply"` 标记。注记的**渲染真相** = 同 turn
+/// assistant 行 work 键的独立回复轮（WorkRecorder::record_mid_reply——
+/// 前端在时间线过程流里看中途回复段）；本 jsonl 行是会话日志/审计面的
+/// 持久真相（前端聊天视图整行隐藏渲染），内容 = 工具原始 content 全文。
+/// 实时帧由接线点经同一 note_kind 发出（live 载体，前端并入 pendingWork
+/// 与隐藏行锚，照 steer_inject 双载体纪律）。仅面向人的会话调用——机器
+/// 会话（内部通道 + rpc）整个接线点跳过（B 端集群链路已有 request_logger
+/// 全量转录，本行是重复）。行不被任何终局扫除逻辑清掉（bg_notice 同款
+/// 「不被扫除」语义）——持久行，重载一致。
+pub fn append_mid_reply_note(session_key: &str, content: &str) {
+    write_chat_entry(
+        session_key,
+        "system",
+        content,
+        None,
+        None,
+        None,
+        &[],
+        &[],
+        &[],
+        None,
+        None,
+        false,
+        None,
+        None,
+        Some("mid_reply"),
+        None,
+    );
+}
+
 /// Write core shared by all append variants (single source of truth for the
 /// jsonl entry shape). `images` non-empty → extra `"images"` array field.
-/// `file_changes` non-empty → extra `"file_changes"` array field (D3).
-/// `deliverables` non-empty → extra `"deliverables"` array field (N5).
-/// `checkpoint_turn` Some → extra `"checkpoint_turn"` numeric field (E3).
+/// `file_changes` non-empty → extra `"file_changes"` array field.
+/// `deliverables` non-empty → extra `"deliverables"` array field.
+/// `checkpoint_turn` Some → extra `"checkpoint_turn"` numeric field.
 /// `steer` true → extra `"steer": true` field (BUG-20261025-19 轮边界标记).
 /// `work` Some → extra `"work"` object field（2026-10-30 Work 时间线，turn
 /// 中间过程交错随行；直答/旧条目缺字段读侧宽容）.
@@ -423,7 +462,7 @@ fn write_chat_entry(
         Ok(f) => f,
         Err(e) => {
             tracing::warn!("[chat_log] Failed to open {}: {}", path.display(), e);
-            // M2：写入失败面可观测——进降级登记表，gateway 泵到 SSE/健康面。
+            // 写入失败面可观测——进降级登记表，gateway 泵到 SSE/健康面。
             nemesis_utils::degraded::report(
                 "chat_log",
                 format!("open failed: {} ({e})", path.display()),
@@ -456,17 +495,17 @@ fn write_chat_entry(
                 .collect(),
         );
     }
-    // D3：本 turn 声明式文件工具变更（`[{path, kind}]`）。缺字段 = 旧条目
+    // 本 turn 声明式文件工具变更（`[{path, kind}]`）。缺字段 = 旧条目
     // /无变更，读侧解析不受影响（与 model/cron/images 同一宽容读法）。
     if !file_changes.is_empty() {
         entry["file_changes"] = serde_json::to_value(file_changes).unwrap_or(Value::Null);
     }
-    // N5：本 turn 交付物（`[{path, title, note}]`）。缺字段 = 旧条目/无交付
+    // 本 turn 交付物（`[{path, title, note}]`）。缺字段 = 旧条目/无交付
     // 物，读侧解析不受影响（同一宽容读法）。
     if !deliverables.is_empty() {
         entry["deliverables"] = serde_json::to_value(deliverables).unwrap_or(Value::Null);
     }
-    // E3：本行所属 turn 的 checkpoint 序号（消息级回退的行→turn 定位锚）。
+    // 本行所属 turn 的 checkpoint 序号（消息级回退的行→turn 定位锚）。
     // 缺字段 = 无 store 时代的行，回退只截断对话不回滚文件。
     if let Some(t) = checkpoint_turn {
         entry["checkpoint_turn"] = serde_json::Value::from(t);
@@ -506,7 +545,11 @@ fn write_chat_entry(
     // 续行 final vs 主循环下一条 user 行）可把别人的行插进本行 JSON 片段
     // 中间 → 行撕裂。单次 write 的追加定位是原子的（POSIX O_APPEND /
     // Windows FILE_APPEND_DATA），行间只可能整体排序、不可能半行插入。
-    let mut line = entry.to_string();
+    // 静态加密：信封包在整行外侧（下方 ledger/FTS 吃明文 entry——
+    // 账本与 FTS 索引面是 v1 明文范围的计划明文边界）；闸关/DEK 缺席 =
+    // 明文原样（storage_enc 降级纪律，不 fail-closed）。
+    let mut line =
+        nemesis_utils::storage_enc::encrypt_line(STORAGE_ENC_COMPONENT, &entry.to_string());
     line.push('\n');
     // FTS 索引原子性：取增量插入互斥句柄并**持锁跨「文件写入 + 索引插行」**
     // ——reindex 的 mtime 采样在索引锁外、全量重读在锁内，不持锁的 append
@@ -518,14 +561,14 @@ fn write_chat_entry(
     let mut fts_guard = crate::history_search::append_guard();
     if let Err(e) = file.write_all(line.as_bytes()) {
         tracing::warn!("[chat_log] Failed to write to {}: {}", path.display(), e);
-        // M2：写入失败面可观测（磁盘满/句柄失效等）。
+        // 写入失败面可观测（磁盘满/句柄失效等）。
         nemesis_utils::degraded::report(
             "chat_log",
             format!("write failed: {} ({e})", path.display()),
         );
         return;
     }
-    // T6（扩展计划 D5）：append 记账——旁路事件账本，sha-only（chat_log
+    // （扩展计划 D5） append 记账——旁路事件账本，sha-only（chat_log
     // 本体是正文真相源，账本职责是完整性证据）。best-effort，失败不阻断。
     crate::event_ledger::ledger_record(
         session_key,
@@ -533,7 +576,7 @@ fn write_chat_entry(
         "chat_log",
         vec![crate::event_ledger::LedgerRow::from_chat_row(&entry, false)],
     );
-    // U20 (sixth batch): lazy FTS index hook — best-effort, failures inside
+    // (sixth batch): lazy FTS index hook — best-effort, failures inside
     // are swallowed (the next full reindex repairs). Timestamp mirrors the
     // entry written above. history-search 关：整段不编译（FTS 索引随
     // rusqlite 进出，chat_log 本体照常写）。持锁走 guard 变体（同锁不可
@@ -596,9 +639,13 @@ pub fn read_chat_log(
         // 计数含 Err 项（旧 count() 语义逐字节保持）；Err 后中断（旧
         // count 照数、pass2 读不到——窗口端等价于在此截断）。
         total += 1;
-        let Ok(line) = item else {
+        let Ok(raw) = item else {
             break;
         };
+        // 静态加密：信封行先解密再进窗/解析（明文行零拷贝放行，
+        // 新旧行平滑共存）；total 保持 raw 行号坐标（解密不改行数——
+        // rewind message_index 锚与前端行编号链的契约不受影响）。
+        let line = nemesis_utils::storage_enc::decrypt_line(&raw);
         let i = total - 1;
         if let Some(bi) = before_index
             && i >= bi
@@ -614,7 +661,7 @@ pub fn read_chat_log(
                 parsed_window.pop_front();
             }
         } else {
-            raw_window.push_back(line);
+            raw_window.push_back(line.into_owned());
             if raw_window.len() > limit {
                 raw_window.pop_front();
             }
@@ -771,7 +818,7 @@ impl RecordRoot {
     }
 }
 
-/// meta mtime 失效缓存（D23，对齐 config reload 先例）：`(mtime, len)` 双键
+/// meta mtime 失效缓存（对齐 config reload 先例）：`(mtime, len)` 双键
 /// 命中即复用；写路径落盘后 mtime/len 变化天然失效。容量满清全表（分派
 /// 热路径滚动窗口语义，无需 LRU）。
 const META_CACHE_CAP: usize = 4096;
@@ -1393,6 +1440,9 @@ fn write_chat_log_rows_inner(new_key: &str, rows: &[Value]) -> Result<usize, Cha
         let Ok(line) = serde_json::to_string(v) else {
             continue;
         };
+        // 静态加密：fork 复制行落盘走同款信封（源行经 read_chat_log
+        // 已解密成 Value；每行新 nonce，与源文件信封字节不同但语义等价）。
+        let line = nemesis_utils::storage_enc::encrypt_line(STORAGE_ENC_COMPONENT, &line);
         buf.push_str(&line);
         buf.push('\n');
         written += 1;
@@ -1424,7 +1474,7 @@ fn write_chat_log_rows_inner(new_key: &str, rows: &[Value]) -> Result<usize, Cha
             format!("fork copy write failed: {} ({e})", target.display()),
         );
     }
-    // T6（扩展计划 D5）：fork 记账（落新会话账本，sha-only——复制的行在
+    // （扩展计划 D5） fork 记账（落新会话账本，sha-only——复制的行在
     // 源会话仍完整存在，正文不入账）。只记真正写出的行（序列化 + writeln
     // 双成功——账本是完整性证据，不许多记）。
     if written > 0 {
@@ -1497,6 +1547,8 @@ pub fn patch_last_user_row_images(session_key: &str, images: &[String]) {
     let Ok(raw) = nemesis_utils::file::read_lossy_to_string(&path) else {
         return;
     };
+    // 静态加密：信封行解密后再解析（改写走 truncate 出口重新加密）。
+    let raw = nemesis_utils::storage_enc::decrypt_content(&raw);
     let mut rows: Vec<Value> = Vec::new();
     for line in raw.lines().filter(|l| !l.trim().is_empty()) {
         match serde_json::from_str::<Value>(line) {
@@ -1530,7 +1582,7 @@ pub fn patch_last_user_row_images(session_key: &str, images: &[String]) {
         return;
     }
     let n = truncate_chat_log_rows(session_key, &rows);
-    // E3 调用方同款全量校验（n != cut）：原子写失败返回 0，序列化跳行使
+    // 调用方同款全量校验（n != cut）：原子写失败返回 0，序列化跳行使
     // n < len——任一非全量都视为回补未生效（对齐「不做部分改写」契约）。
     if n != rows.len() {
         tracing::warn!(
@@ -1540,7 +1592,7 @@ pub fn patch_last_user_row_images(session_key: &str, images: &[String]) {
     }
 }
 
-/// E3（devtool-upgrade 阶段 5）：把会话 jsonl **原位截断**为 `kept` 里
+/// （devtool-upgrade 阶段 5） 把会话 jsonl **原位截断**为 `kept` 里
 /// 的行（VERBATIM 逐字节保留）。消息级回退/重做（`AgentLoop::rewind_to_message`
 /// / `redo_rewind`）的落盘原语。
 ///
@@ -1558,12 +1610,16 @@ pub fn truncate_chat_log_rows(session_key: &str, kept: &[Value]) -> usize {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    // T6（扩展计划 D5）：改写前先取原文件原始行——rename 成功后按
+    // （扩展计划 D5） 改写前先取原文件原始行——rename 成功后按
     // 「原行 vs kept 前缀」差集把**被删行全文**入账（永不丢已提交数据）。
+    // 静态加密：信封行先解密——T6 差集记账与 kept 的明文序列化串
+    // 可比（信封逐行新 nonce，密文形态永不字节相等；不解密则保留行也
+    // 会被误记「被删」），被删行全文按明文入账（与加密前语义一致）。
     let raw_lines: Vec<String> = fs::File::open(&path)
         .map(|f| {
             std::io::BufReader::new(f)
                 .lines()
+                .map(|l| l.map(|l| nemesis_utils::storage_enc::decrypt_line(&l).into_owned()))
                 .map_while(Result::ok)
                 .collect()
         })
@@ -1585,7 +1641,14 @@ pub fn truncate_chat_log_rows(session_key: &str, kept: &[Value]) -> usize {
         let Ok(line) = serde_json::to_string(v) else {
             continue;
         };
-        body.push_str(&line);
+        // 静态加密：重写落盘走同款信封（kept 来自解密后的 Value；
+        // 每行新 nonce）。原样重写的 VERBATIM 语义在加密开启下 = 「明文
+        // 内容逐字节保留 + 每行新信封」——nonce 刷新不改变行语义，redo
+        // 回填（undo 条目里的解密 Value）与本出口同源。
+        body.push_str(&nemesis_utils::storage_enc::encrypt_line(
+            STORAGE_ENC_COMPONENT,
+            &line,
+        ));
         body.push('\n');
         written += 1;
     }
@@ -1603,7 +1666,7 @@ pub fn truncate_chat_log_rows(session_key: &str, kept: &[Value]) -> usize {
         );
         return 0;
     }
-    // T6：rename 生效后才记账（截断真正发生）。原行按序与 kept 序列化串
+    // rename 生效后才记账（截断真正发生）。原行按序与 kept 序列化串
     // 前缀匹配；未匹配上的 = 被删行，全文（含解析不出 JSON 的裸行）入账。
     // 序列化两侧同走 serde_json::to_string(Value)（同 key 排序/转义），字节
     // 可比。差集记账是保守方向：匹配错位只会多记「被删」，不会漏记。
@@ -1616,7 +1679,7 @@ pub fn truncate_chat_log_rows(session_key: &str, kept: &[Value]) -> usize {
     written
 }
 
-/// T6（扩展计划 D5）：把 raw_lines 相对 kept_lines 的差集（=被删行）全文
+/// （扩展计划 D5） 把 raw_lines 相对 kept_lines 的差集（=被删行）全文
 /// 入账（truncate op）。truncate_chat_log_rows 与 clear_chat_log 共用。
 fn ledger_truncate_diff(session_key: &str, raw_lines: &[String], kept_lines: &[String]) {
     let mut deleted_rows = Vec::new();
@@ -1729,7 +1792,7 @@ pub fn is_user_turn_boundary(row: &Value) -> bool {
         && row.get("steer").and_then(|v| v.as_bool()) != Some(true)
 }
 
-/// B2 内容锚定位（2026-11-11 slash 回声漂移机制解；2026-11-23 fork 链复用
+/// 内容锚定位（2026-11-11 slash 回声漂移机制解；2026-11-23 fork 链复用
 /// 后从 rewind 抽此为单一真相源）：前端 message_index 由「历史批次推导 +
 /// live 递增」混合而来——被后端拦截不落盘的 slash 命令，其入环回声帧会把
 /// 前端 live 计行抬高（虚高随 slash 条数累积），直接按 index 截断会错行。
@@ -1841,7 +1904,12 @@ pub fn write_chat_log_from_store(
             "timestamp": m.timestamp,
         });
         if let Ok(line) = serde_json::to_string(&entry) {
-            lines.push(line);
+            // 静态加密：self-heal 重建/import 落盘同走信封（与 append
+            // 单点同源；明文行 = 加密关窗降级语义）。
+            lines.push(nemesis_utils::storage_enc::encrypt_line(
+                STORAGE_ENC_COMPONENT,
+                &line,
+            ));
         }
     }
     if lines.is_empty() {
@@ -1963,7 +2031,7 @@ pub fn delete_chat_log(session_key: &str) {
             e
         );
     }
-    // L22（2026-11-03 snooze 排队）：第四件套——暂停期 pending 队列随会话
+    // （2026-11-03 snooze 排队） 第四件套——暂停期 pending 队列随会话
     // 删除级联清理（会话没了，重放无主；滞留会被 orphan sweep 无限重试）。
     delete_session_pending(session_key);
 }
@@ -1987,12 +2055,14 @@ pub fn clear_chat_log(session_key: &str) -> Result<(), String> {
     if !path.exists() {
         return Ok(());
     }
-    // T6（扩展计划 D5）：清空即全删——清空前取原始行，成功后全额按
+    // （扩展计划 D5） 清空即全删——清空前取原始行，成功后全额按
     // truncate 语义入账（被清内容全文可从账本找回，与 rewind 同一保障）。
+    // 静态加密：信封行先解密再入账（账本按明文全文，与加密前一致）。
     let raw_lines: Vec<String> = fs::File::open(&path)
         .map(|f| {
             std::io::BufReader::new(f)
                 .lines()
+                .map(|l| l.map(|l| nemesis_utils::storage_enc::decrypt_line(&l).into_owned()))
                 .map_while(Result::ok)
                 .collect()
         })
@@ -2035,7 +2105,7 @@ pub(crate) fn meta_path(session_key: &str) -> PathBuf {
 
 /// Write the conversation title to the sidecar meta file.
 ///
-/// E4 (2026-09-05): read-modify-write UPSERT — preserves `parent` /
+/// (2026-09-05): read-modify-write UPSERT — preserves `parent` /
 /// `forked_at_turn` already recorded by `write_session_parent` (fork writes
 /// lineage first, then the fork endpoint writes a title; a blind overwrite
 /// would erase the lineage).
@@ -2043,7 +2113,7 @@ pub fn write_session_meta(session_key: &str, title: &str) {
     upsert_meta(session_key, |m| m.title = Some(title.to_string()));
 }
 
-/// E7: 手动标题写入（rename / 建会话时用户显式命名）——置 `title_manual`
+/// 手动标题写入（rename / 建会话时用户显式命名）——置 `title_manual`
 /// 标记，自动标题（`write_session_meta_auto_title`）永不覆盖。
 pub fn write_session_meta_manual(session_key: &str, title: &str) {
     upsert_meta(session_key, |m| {
@@ -2052,7 +2122,7 @@ pub fn write_session_meta_manual(session_key: &str, title: &str) {
     });
 }
 
-/// P6-R4（D4 预留）：会话 → principal 首绑（`process_admitted` 会话首建
+/// P6-R4（预留）：会话 → principal 首绑（`process_admitted` 会话首建
 /// 时一次写入；只写不读，空串 = 无主体不落盘）。RMW 保留既有 lineage/
 /// title 等字段（upsert_meta 同源语义）。
 pub fn write_session_meta_principal(session_key: &str, principal: &str) {
@@ -2062,11 +2132,11 @@ pub fn write_session_meta_principal(session_key: &str, principal: &str) {
     upsert_meta(session_key, |m| m.principal = Some(principal.to_string()));
 }
 
-/// E7: 会话侧栏的默认占位标题（sessions create 未显式命名时写入）。
+/// 会话侧栏的默认占位标题（sessions create 未显式命名时写入）。
 /// 自动标题允许覆盖它（占位符不是用户意志）。
 pub const DEFAULT_SESSION_TITLE: &str = "新对话";
 
-/// E7: 自动标题写入。只填充「无标题 / 仅默认占位符」的会话；手动改名或
+/// 自动标题写入。只填充「无标题 / 仅默认占位符」的会话；手动改名或
 /// 建会话时显式命名的（`title_manual=true`）与已有真实标题的一律不动。
 /// 返回是否实际写入。
 ///
@@ -2112,7 +2182,7 @@ fn auto_title_writable(meta: &SessionMeta) -> bool {
             .is_none_or(|t| t == DEFAULT_SESSION_TITLE)
 }
 
-/// E7: 自动标题资格判定——无 meta / 无标题 / 仅默认占位符，且未被手动
+/// 自动标题资格判定——无 meta / 无标题 / 仅默认占位符，且未被手动
 /// 改名。生成端（loop 的标题任务 spawn 预检）与写入端共用，双端一致。
 /// 锁外读：只承担「不值得 spawn 就别 spawn」的优化裁决；**写盘前的最终
 /// 裁决在 [`write_session_meta_auto_title`] 锁内重做**（本函数与写点之间
@@ -2124,7 +2194,7 @@ pub fn auto_title_eligible(session_key: &str) -> bool {
     }
 }
 
-/// E7: 本会话 chat log 中首条非空 user 消息（截到 `max_chars` 字符，
+/// 本会话 chat log 中首条非空 user 消息（截到 `max_chars` 字符，
 /// char 边界安全；自动标题的输入）。
 pub fn first_user_message(session_key: &str, max_chars: usize) -> Option<String> {
     // 撕裂尾安全读（BUG-20261123-015）：首条 user 消息在文件前部，
@@ -2147,7 +2217,7 @@ pub fn first_user_message(session_key: &str, max_chars: usize) -> Option<String>
     None
 }
 
-/// E4: record fork lineage (`parent` = source session key, `forked_at_turn`
+/// record fork lineage (`parent` = source session key, `forked_at_turn`
 /// = the kept-turn count) in the sidecar meta. Upsert — preserves `title`.
 /// 重新上血缘同时解除 BUG-20261030-197 的 detach 封印位（「clear 是摘除
 /// 不是封禁」的镜像面：re-fork 后新摘要可照常落盘）。
@@ -2163,7 +2233,7 @@ pub fn write_session_parent(session_key: &str, parent: &str, forked_at_turn: usi
 /// 截断用）。WS9/P18 生成侧同用此常量，双保险单一真相源。
 pub const BRANCH_SUMMARY_MAX_CHARS: usize = 4000;
 
-/// WS9/P17：记录分叉缘由（fork_session 侧「为什么分出去」的一段话）。
+/// 记录分叉缘由（fork_session 侧「为什么分出去」的一段话）。
 /// Upsert——已有 title/血缘/项目归属等字段全部保留；空串不写（无意义的
 /// 缘由不落盘，保持 meta 精简）。
 pub fn write_session_fork_reason(session_key: &str, reason: &str) {
@@ -2176,7 +2246,7 @@ pub fn write_session_fork_reason(session_key: &str, reason: &str) {
     });
 }
 
-/// WS9/P17：记录一次消息级回退（rewind 也是谱系事件——本会话在此丢掉了
+/// 记录一次消息级回退（rewind 也是谱系事件——本会话在此丢掉了
 /// 哪些行/轮）。Upsert；只保留**最近一次**（`last_rewind` 语义，完整历史
 /// 在 undo 栈/审计里，不重复记账）。
 pub fn write_session_rewind(
@@ -2195,7 +2265,7 @@ pub fn write_session_rewind(
     });
 }
 
-/// WS9/P18：把分支摘要落盘（fork/rewind 丢弃后缀 ≥3 turn 时由小模型通道
+/// 把分支摘要落盘（fork/rewind 丢弃后缀 ≥3 turn 时由小模型通道
 /// 生成；这里 trim + 空跳过 + 硬上限截断兜底——生成侧已按预算裁剪，此处
 /// 防御性二次钳制，两边共用 [`BRANCH_SUMMARY_MAX_CHARS`]）。
 /// BUG-20261030-197：detach 封印位在册时拒绝落盘——摘要 spawn 于
@@ -2390,7 +2460,7 @@ pub fn read_session_meta(session_key: &str) -> Option<String> {
     read_meta_full(session_key).and_then(|m| m.title)
 }
 
-/// P2（2026-09-11 真机日志）：assistant 回复实时推送失败时 +1——会话没有
+/// （2026-09-11 真机日志） assistant 回复实时推送失败时 +1——会话没有
 /// 活动 WS 连接（如恢复回复回到已断开的 ws-send 驱动端）时内容仍照常落盘
 /// （chat_log 是真相源），本标记只承载「有未读」这一通知事实。
 pub fn mark_undelivered_reply(session_key: &str) {
@@ -2399,7 +2469,7 @@ pub fn mark_undelivered_reply(session_key: &str) {
     });
 }
 
-/// P2：前端拉取会话历史后清零未读标记。返回是否确实清掉了非零计数。
+/// 前端拉取会话历史后清零未读标记。返回是否确实清掉了非零计数。
 pub fn clear_undelivered_replies(session_key: &str) -> bool {
     // 与 upsert_meta 同锁（同 clear_session_project 的原子性理由）。
     let _guard = META_LOCK.lock();
@@ -2422,7 +2492,7 @@ pub fn clear_undelivered_replies(session_key: &str) -> bool {
     true
 }
 
-/// B11（2026-10-18 snooze）：把会话暂停到 `until_rfc3339`（RFC3339，含时区）。
+/// （2026-10-18 snooze） 把会话暂停到 `until_rfc3339`（RFC3339，含时区）。
 /// 幂等 upsert（重复 snooze = 改期，旧 note 一并覆盖）。
 pub fn write_session_snooze(session_key: &str, until_rfc3339: &str, note: Option<&str>) {
     upsert_meta(session_key, |m| {
@@ -2431,7 +2501,7 @@ pub fn write_session_snooze(session_key: &str, until_rfc3339: &str, note: Option
     });
 }
 
-/// B11：摘除暂停标记（与 upsert_meta 同锁——check-then-write 原子性）。
+/// 摘除暂停标记（与 upsert_meta 同锁——check-then-write 原子性）。
 /// 返回被摘除的 `(until, note)`；无标记/无 meta = `None`（不空写文件）；
 /// 落盘失败也返回 `None`（BUG-20261028-122：写失败 = 标记仍在盘上，谎报
 /// 「已摘除」会让 sweeper append 恢复行后下一轮 sweep 再来一遍——磁盘故障
@@ -2454,7 +2524,7 @@ pub fn clear_session_snooze(session_key: &str) -> Option<(String, Option<String>
     Some((until, note))
 }
 
-/// B11：扫描全部暂停中的会话，返回 `(safe_stem, until, note)`。`safe_stem`
+/// 扫描全部暂停中的会话，返回 `(safe_stem, until, note)`。`safe_stem`
 /// 是 sanitize 后的 meta 文件名去 `.meta.json` 后缀（调用方按
 /// `agent_main_session_{sid}` 前缀还原裸 sid，logs.rs 同款规则）。输出按
 /// stem 排序——消费与条目顺序无关（每条独立处理），排序只为测试确定性。
@@ -2492,7 +2562,7 @@ pub fn snoozed_sessions() -> Vec<(String, String, Option<String>)> {
     out
 }
 
-/// B11：单读暂停标记（gate 同步分类点用）：`(until, note)`。无 meta /
+/// 单读暂停标记（gate 同步分类点用）：`(until, note)`。无 meta /
 /// 无标记 = `None`（热路径一次 stat 失败即走，不引入每消息可感开销）。
 pub fn session_snoozed_until(session_key: &str) -> Option<(String, Option<String>)> {
     let meta = read_meta_full(session_key)?;
@@ -2500,7 +2570,7 @@ pub fn session_snoozed_until(session_key: &str) -> Option<(String, Option<String
 }
 
 // ---------------------------------------------------------------------------
-// L22（2026-11-03 snooze 排队）：暂停期入站 pending sidecar
+// （2026-11-03 snooze 排队） 暂停期入站 pending sidecar
 // ---------------------------------------------------------------------------
 
 /// 暂停期 pending 队列上限。超限 = 诚实拒收（gate 回执），不挤掉旧条——
@@ -3019,7 +3089,7 @@ fn sidecar_sessions(exts: &[&str], own: &str) -> Vec<String> {
     out
 }
 
-/// L22 session PR：聚合会话内全部 `file_changes`（assistant 行 meta 的
+/// session PR：聚合会话内全部 `file_changes`（assistant 行 meta 的
 /// 去重路径清单，按首次出现序）。分支对比视图的文件清单真相源——前端
 /// 拿清单逐文件调 `sessions.file_diff` 展示 unified diff。
 pub fn session_file_changes(session_key: &str) -> Vec<String> {
@@ -3163,14 +3233,14 @@ fn read_meta_full(session_key: &str) -> Option<SessionMeta> {
     }
 }
 
-/// E4: read the full sidecar meta (title + fork lineage). `None` when the
+/// read the full sidecar meta (title + fork lineage). `None` when the
 /// file is absent or unparsable. Legacy files (`{"title": ...}` only)
 /// deserialize with lineage fields `None` (compatible read).
 pub fn read_session_meta_full(session_key: &str) -> Option<SessionMeta> {
     read_meta_full(session_key)
 }
 
-/// E4: full sidecar meta (`{safe_key}.meta.json`). All fields optional —
+/// full sidecar meta (`{safe_key}.meta.json`). All fields optional —
 /// pre-E4 files carry only `title`; serde defaults keep them compatible.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct SessionMeta {
@@ -3182,7 +3252,7 @@ pub struct SessionMeta {
     /// Turn boundary the fork was taken at (user-turn count kept).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_at_turn: Option<usize>,
-    /// E7: 用户手动命名过（rename / 建会话显式标题）——自动标题永不覆盖。
+    /// 用户手动命名过（rename / 建会话显式标题）——自动标题永不覆盖。
     #[serde(default, skip_serializing_if = "is_false")]
     pub title_manual: bool,
     /// L6++：项目归属（创建项目会话时烧入，不可变；None = 对话组）。
@@ -3192,20 +3262,20 @@ pub struct SessionMeta {
     /// L6++：canonical 项目目录绝对路径（与 project_id 同批写入）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_path: Option<String>,
-    /// P2（2026-09-11 真机日志）：实时推送失败（会话无活动连接，如崩溃恢复
+    /// （2026-09-11 真机日志） 实时推送失败（会话无活动连接，如崩溃恢复
     /// 回复回到已断开的驱动端）的 assistant 消息条数。前端拉取历史后经
     /// `sessions.mark_delivered` 清零。0 不落盘，兼容旧文件形态。
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub undelivered: u32,
-    /// WS9/P17：分叉缘由（fork_session 时的一段说明文字；None = 旧分叉无
+    /// 分叉缘由（fork_session 时的一段说明文字；None = 旧分叉无
     /// 记录，谱系视图回退显示「fork」）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_reason: Option<String>,
-    /// WS9/P17：最近一次消息级回退的谱系记录（回退也是谱系事件；只记最近
+    /// 最近一次消息级回退的谱系记录（回退也是谱系事件；只记最近
     /// 一次）。None = 本会话从未回退过。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_rewind: Option<RewindLineage>,
-    /// WS9/P18：分支摘要（fork/rewind 丢弃后缀 ≥3 turn 时由小模型生成的
+    /// 分支摘要（fork/rewind 丢弃后缀 ≥3 turn 时由小模型生成的
     /// 六节结构化前情提要；新会话首轮 build_messages 注入）。None = 无摘要
     /// （未达阈值 / 小模型未配置——诚实跳过）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3217,16 +3287,16 @@ pub struct SessionMeta {
     /// （write_session_parent 重新上血缘）解除封印。
     #[serde(default, skip_serializing_if = "is_false")]
     pub lineage_detached: bool,
-    /// B11（2026-10-18 snooze）：会话暂停到点（RFC3339，含时区）。None =
+    /// （2026-10-18 snooze） 会话暂停到点（RFC3339，含时区）。None =
     /// 未暂停。到期由 gateway 的 snooze sweeper 摘除标记并注入恢复 system
     /// 行；期间消息照常处理（snooze 只是 UI 标记 + 到期唤醒语义，不拦截
     /// 入站消息）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snoozed_until: Option<String>,
-    /// B11：暂停备注（用户可选说明，唤醒注入行尾追加；None = 无）。
+    /// 暂停备注（用户可选说明，唤醒注入行尾追加；None = 无）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snooze_note: Option<String>,
-    /// P6-R4（D4 预留）：会话首绑 principal（`{channel}/{sender_id}`，映射
+    /// P6-R4（预留）：会话首绑 principal（`{channel}/{sender_id}`，映射
     /// 单一真相源 `nemesis_types::channel::principal_for_channel`）。只写
     /// 不读——多租户闸不做，消费方出现前任何代码不得据它分叉行为。
     /// None = 未绑定（cron/heartbeat/system 等无主体来源，或旧文件）。
@@ -3246,7 +3316,7 @@ pub struct SessionMeta {
     /// 有损形态还原不了，hydrate 直接读本字段）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_key: Option<String>,
-    /// L14（2026-11-01）：会话执行统计（聚合器累加，节流落盘；重启读回
+    /// （2026-11-01） 会话执行统计（聚合器累加，节流落盘；重启读回
     /// 不归零）。全零不落盘，兼容旧文件形态。
     #[serde(default, skip_serializing_if = "is_default_exec_stats")]
     pub stats: SessionExecStats,
@@ -3270,7 +3340,7 @@ pub struct SessionMeta {
     pub home_type: Option<String>,
 }
 
-/// L14（2026-11-01）：会话执行统计（session sidecar meta 的 `stats` 字段）。
+/// （2026-11-01） 会话执行统计（session sidecar meta 的 `stats` 字段）。
 /// 计数语义：tool_calls=工具调用发起数；tool_failures=执行失败数；
 /// retries=LLM 瞬态错误重试次数；validation_failures=args 校验失败回灌次数；
 /// compactions=上下文压缩成功次数（auto+manual）；approvals_*=审批卡
@@ -3296,7 +3366,7 @@ pub struct SessionExecStats {
 }
 
 impl SessionExecStats {
-    /// L14：增量合并（聚合器 flush 载荷应用；逐字段饱和加，防溢出）。
+    /// 增量合并（聚合器 flush 载荷应用；逐字段饱和加，防溢出）。
     pub fn add(&mut self, delta: &Self) {
         self.tool_calls = self.tool_calls.saturating_add(delta.tool_calls);
         self.tool_failures = self.tool_failures.saturating_add(delta.tool_failures);
@@ -3312,37 +3382,37 @@ impl SessionExecStats {
         self.approvals_denied = self.approvals_denied.saturating_add(delta.approvals_denied);
     }
 
-    /// L14：是否有任一非零字段（全零 = 无需落盘）。
+    /// 是否有任一非零字段（全零 = 无需落盘）。
     pub fn is_zero(&self) -> bool {
         *self == SessionExecStats::default()
     }
 }
 
-/// L14: `skip_serializing_if` 助手（全零 stats 不落盘，兼容旧文件形态）。
+/// `skip_serializing_if` 助手（全零 stats 不落盘，兼容旧文件形态）。
 fn is_default_exec_stats(s: &SessionExecStats) -> bool {
     s.is_zero()
 }
 
-/// L14: `skip_serializing_if` 助手（0 不落盘）。
+/// `skip_serializing_if` 助手（0 不落盘）。
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
-/// L14（2026-11-01）：会话执行统计累加（聚合器节流调用的唯一写入口）。
+/// （2026-11-01） 会话执行统计累加（聚合器节流调用的唯一写入口）。
 /// 读 meta（缺省 Default）→ 闭包改 stats → 原子替换，与
 /// `write_session_project` 同款模式（META_LOCK 互斥 + upsert 语义）。
 pub fn update_session_stats(session_key: &str, f: impl FnOnce(&mut SessionExecStats)) {
     upsert_meta(session_key, |m| f(&mut m.stats));
 }
 
-/// L14（2026-11-01）：读会话执行统计（meta 缺失/字段缺席 = Default）。
+/// （2026-11-01） 读会话执行统计（meta 缺失/字段缺席 = Default）。
 pub fn read_session_stats(session_key: &str) -> SessionExecStats {
     read_meta_full(session_key)
         .map(|m| m.stats)
         .unwrap_or_default()
 }
 
-/// WS9/P17：一次消息级回退的谱系记录（`last_rewind` 的载荷）。
+/// 一次消息级回退的谱系记录（`last_rewind` 的载荷）。
 /// `dropped_rows == 0`（末尾 no-op 回退）不落盘——回退未发生时没有谱系
 /// 事实可记（rewind 侧 no-op 路径本就不调用写入）。
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -3361,17 +3431,17 @@ pub struct RewindLineage {
     pub ts: String,
 }
 
-/// WS9/P17：`skip_serializing_if` 助手（0 不落盘，兼容旧文件形态）。
+/// `skip_serializing_if` 助手（0 不落盘，兼容旧文件形态）。
 fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
-/// P2: `skip_serializing_if` 助手（0 不落盘）。
+/// `skip_serializing_if` 助手（0 不落盘）。
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
-/// E7: `skip_serializing_if` 助手（false 不落盘，兼容旧文件形态）。
+/// `skip_serializing_if` 助手（false 不落盘，兼容旧文件形态）。
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -3383,7 +3453,7 @@ mod tests;
 mod continuation_gate_tests;
 
 // ---------------------------------------------------------------------------
-// I3 (U9): boundary events (round-5 fix: sidecar file)
+// boundary events (round-5 fix: sidecar file)
 // ---------------------------------------------------------------------------
 
 /// Resolve the boundary-events SIDECAR path.
@@ -3545,17 +3615,17 @@ fn flatten_legacy_nested_dirs(root: &std::path::Path) {
 #[cfg(test)]
 mod s9_tests;
 
-// D3 (devtool-upgrade 阶段 5)：ChatLogMeta 全字段入口 + file_changes 字段
+// (devtool-upgrade 阶段 5)：ChatLogMeta 全字段入口 + file_changes 字段
 // 写入 + dedup_file_changes 投影测试。
 #[cfg(test)]
 mod d3_tests;
 
-// E3 (devtool-upgrade 阶段 5)：checkpoint_turn 行标记 + truncate_chat_log_rows
+// (devtool-upgrade 阶段 5)：checkpoint_turn 行标记 + truncate_chat_log_rows
 // 原位截断（消息级回退的落盘原语）测试。
 #[cfg(test)]
 mod e3_tests;
 
-// T6（扩展计划 D5，2026-09-24）：append/truncate/fork 三写路径的事件账本
+// （扩展计划 D5，2026-09-24） append/truncate/fork 三写路径的事件账本
 // 记账集成测试。
 #[cfg(test)]
 mod t6_tests;
@@ -3574,12 +3644,12 @@ mod cov_tests;
 #[cfg(test)]
 mod cov2_tests;
 
-// N5（2026-10-13 机会项）：deliverables 字段写入 + dedup_presented_files
+// （2026-10-13 机会项） deliverables 字段写入 + dedup_presented_files
 // 投影 + PresentedFile serde 缺省契约测试。
 #[cfg(test)]
 mod n5_tests;
 
-// B11（2026-10-18 snooze）：SessionMeta 暂停标记三函数（write 幂等 upsert /
+// （2026-10-18 snooze） SessionMeta 暂停标记三函数（write 幂等 upsert /
 // clear 摘除返回原值 / snoozed_sessions 扫描过滤）测试。
 #[cfg(test)]
 mod b11_tests;
@@ -3619,7 +3689,7 @@ mod r44_tests;
 #[cfg(test)]
 mod work_tests;
 
-// L22（2026-11-03 snooze 排队）：暂停期入站 pending sidecar 设施——
+// （2026-11-03 snooze 排队） 暂停期入站 pending sidecar 设施——
 // append/take 原子取走（rename 防双投 + `.taking` 崩溃残留臂）/ 上限诚实
 // 拒收 / 行内会话键烧入还原 / delete 级联 / session_file_changes 聚合。
 #[cfg(test)]

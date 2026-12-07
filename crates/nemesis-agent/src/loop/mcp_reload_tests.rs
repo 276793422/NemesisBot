@@ -137,9 +137,9 @@ fn mcp_reload_loop() -> AgentLoop {
 #[test]
 fn register_mcp_tool_renames_duplicates() {
     let l = mcp_reload_loop();
-    l.register_mcp_tool(Box::new(FakeMcpTool::named("mcp_github_search")));
-    l.register_mcp_tool(Box::new(FakeMcpTool::named("mcp_github_search")));
-    l.register_mcp_tool(Box::new(FakeMcpTool::named("mcp_github_search")));
+    l.register_mcp_tool(Box::new(FakeMcpTool::named("mcp_github_search")), "github");
+    l.register_mcp_tool(Box::new(FakeMcpTool::named("mcp_github_search")), "github");
+    l.register_mcp_tool(Box::new(FakeMcpTool::named("mcp_github_search")), "github");
 
     let keys = l.tools.read().keys().cloned().collect::<Vec<String>>();
     assert_eq!(keys.len(), 3);
@@ -158,7 +158,7 @@ fn register_mcp_tool_renames_duplicates() {
 #[test]
 fn register_mcp_tool_first_registration_keeps_base_name() {
     let l = mcp_reload_loop();
-    l.register_mcp_tool(Box::new(FakeMcpTool::named("mcp_alpha_fetch")));
+    l.register_mcp_tool(Box::new(FakeMcpTool::named("mcp_alpha_fetch")), "github");
     let keys = l.tools.read().keys().cloned().collect::<Vec<String>>();
     assert_eq!(keys, vec!["mcp_alpha_fetch".to_string()]);
 }
@@ -171,8 +171,8 @@ fn register_mcp_tool_rename_skips_existing_suffixes() {
     l.tools
         .write()
         .insert("mcp_alpha_fetch_2".to_string(), Arc::new(EchoToolSlot));
-    l.register_mcp_tool(Box::new(FakeMcpTool::named("mcp_alpha_fetch")));
-    l.register_mcp_tool(Box::new(FakeMcpTool::named("mcp_alpha_fetch")));
+    l.register_mcp_tool(Box::new(FakeMcpTool::named("mcp_alpha_fetch")), "github");
+    l.register_mcp_tool(Box::new(FakeMcpTool::named("mcp_alpha_fetch")), "github");
 
     let keys = l.tools.read().keys().cloned().collect::<Vec<String>>();
     assert!(keys.iter().any(|k| k == "mcp_alpha_fetch"));

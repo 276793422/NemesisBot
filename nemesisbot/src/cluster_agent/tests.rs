@@ -3650,7 +3650,7 @@ fn task_prompt_fence_switch_off_disables_but_yaml_still_stripped() {
 }
 
 // ---------------------------------------------------------------------------
-// B36：职能工具供给裁剪 trim（board.worker.tool_trim.enabled；D5 拍板做成
+// 职能工具供给裁剪 trim（board.worker.tool_trim.enabled；D5 拍板做成
 // 开关，默认关 = 零行为变化）。装配语义测试：声明常在、开闸才生效。
 // ---------------------------------------------------------------------------
 

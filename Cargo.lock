@@ -1097,6 +1097,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "content-safety-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "core-foundation"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4734,6 +4748,8 @@ dependencies = [
 name = "nemesis-utils"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
  "chrono",
  "encoding_rs",
  "parking_lot",

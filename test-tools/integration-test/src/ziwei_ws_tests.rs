@@ -1,4 +1,4 @@
-//! Ziwei WSAPI 表面契约套件（M2，2026-10-23）。
+//! Ziwei WSAPI 表面契约套件（2026-10-23）。
 //!
 //! 单节点范围：门关拒绝面（默认 enabled=false → 全命令诚实拒绝）→ 热开闸
 //! （写 config.json ziwei.enabled=true，handler 每请求现读）→ 只读面 +
@@ -53,7 +53,7 @@ pub async fn test_ziwei_surface(ws: &TestWorkspace, _bin: &Path) -> Vec<TestResu
     };
 
     // ── 门关面（默认配置 ziwei.enabled 缺席 = false）──
-    // B1 查询面：bridge-only（WSAPI 不加查询命令），此处扩的是既有管理面
+    // 查询面：bridge-only（WSAPI 不加查询命令），此处扩的是既有管理面
     // 命令的门关拒绝覆盖（5 → 15）。
     for cmd in [
         "list",
@@ -84,7 +84,7 @@ pub async fn test_ziwei_surface(ws: &TestWorkspace, _bin: &Path) -> Vec<TestResu
         }
     }
 
-    // ── L1 注册表：ziwei 模块命令清单全量在册（commands() 是裸名，模块内聚合）──
+    // ── 注册表：ziwei 模块命令清单全量在册（commands() 是裸名，模块内聚合）──
     let (dat, err) = api.call("system", "commands", None).await;
     match (&dat, &err) {
         (Some(d), None) => {

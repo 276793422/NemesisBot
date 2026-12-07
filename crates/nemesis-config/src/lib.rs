@@ -651,7 +651,7 @@ pub fn resolve_compact_keep_recent_tokens(cfg: Option<&serde_json::Value>) -> us
     .unwrap_or(DEFAULT_COMPACT_KEEP_RECENT_TOKENS as usize)
 }
 
-/// B17（2026-11-08 七轮调研落地批次③）：raw config JSON 读取
+/// （2026-11-08 七轮调研落地批次③） raw config JSON 读取
 /// `agents.defaults.compact_boundary`（任务边界压缩开关）。
 ///
 /// 与 [`resolve_compact_keep_recent_tokens`] 同模式——AgentLoop compact
@@ -668,7 +668,7 @@ pub fn resolve_compact_boundary(cfg: Option<&serde_json::Value>) -> bool {
     .unwrap_or(false)
 }
 
-/// B30（2026-11-06 三方对比整改）：工具结果统一 cap 缺省值（单一真相源：
+/// （2026-11-06 三方对比整改） 工具结果统一 cap 缺省值（单一真相源：
 /// serde 缺省 / raw-JSON 解析两方共用）。对齐业界通行 8K 字符封顶口径。
 pub const DEFAULT_TOOL_RESULT_CAP: usize = 8_000;
 
@@ -677,7 +677,7 @@ fn default_tool_result_cap() -> u64 {
     DEFAULT_TOOL_RESULT_CAP as u64
 }
 
-/// B30：raw config JSON 读取 `agents.tool_result_cap`。
+/// raw config JSON 读取 `agents.tool_result_cap`。
 ///
 /// AgentLoop 的 dispatch 后整形点走 fresh-read raw JSON（同
 /// `resolve_compact_keep_recent_tokens` 模式，运行中改键下一轮生效），不
@@ -755,24 +755,24 @@ pub fn resolve_turn_end_continues(cfg: Option<&serde_json::Value>) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// W1 安全图谱地基批（2026-11-19）：#26/#45/#46/#25/#30 缺省常量 + 解析器。
+// 安全图谱地基批（2026-11-19）：#26/#45/#46/#25/#30 缺省常量 + 解析器。
 // 单一真相源纪律：typed serde 缺省（sections/misc.rs）与 raw-JSON 解析
 // （下方 resolve_*）共用同一张常量表——两路解析方向相反但缺省同值。
 // ---------------------------------------------------------------------------
 
-/// #26 聊天面扫描入站缺省模式（只观测不阻断——用户是受信主体，防误报）。
+/// 聊天面扫描入站缺省模式（只观测不阻断——用户是受信主体，防误报）。
 pub const DEFAULT_CHAT_SCAN_INBOUND: &str = "log";
-/// #26 聊天面扫描出站缺省模式（红线脱敏：High/Medium 置信凭据命中即遮蔽）。
+/// 聊天面扫描出站缺省模式（红线脱敏：High/Medium 置信凭据命中即遮蔽）。
 pub const DEFAULT_CHAT_SCAN_OUTBOUND: &str = "redact";
-/// #45 工具结果注入扫描缺省模式（high/critical 命中追加诚实尾注）。
+/// 工具结果注入扫描缺省模式（high/critical 命中追加诚实尾注）。
 pub const DEFAULT_RESULT_SCAN_MODE: &str = "note";
-/// #25 网关流控缺省 QPS。
+/// 网关流控缺省 QPS。
 pub const DEFAULT_RATE_LIMIT_QPS: u32 = 20;
-/// #25 网关流控缺省突发桶容量。
+/// 网关流控缺省突发桶容量。
 pub const DEFAULT_RATE_LIMIT_BURST: u32 = 40;
-/// #25 网关流控缺省每凭据并发流上限。
+/// 网关流控缺省每凭据并发流上限。
 pub const DEFAULT_RATE_LIMIT_MAX_CONCURRENT_STREAMS: u32 = 4;
-/// #30 用量配额缺省达限行为。
+/// 用量配额缺省达限行为。
 pub const DEFAULT_BUDGET_MODE: &str = "reject";
 
 /// [`DEFAULT_RESULT_SCAN_MODE`] 的 serde 缺省函数形态。
@@ -780,7 +780,7 @@ fn default_result_scan_mode() -> String {
     DEFAULT_RESULT_SCAN_MODE.to_string()
 }
 
-/// #2 安全分级缺省（basic = 现形态）。
+/// 安全分级缺省（basic = 现形态）。
 pub const DEFAULT_SECURITY_LEVEL: &str = "basic";
 
 /// [`DEFAULT_SECURITY_LEVEL`] 的 serde 缺省函数形态。
@@ -788,7 +788,7 @@ fn default_security_level() -> String {
     DEFAULT_SECURITY_LEVEL.to_string()
 }
 
-/// #26 聊天面扫描解析后的方向语义。
+/// 聊天面扫描解析后的方向语义。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatScanMode {
     /// 命中只告警（tracing WARN + 审计），不改写内容。
@@ -799,7 +799,7 @@ pub enum ChatScanMode {
     Off,
 }
 
-/// #26：raw config JSON 读取 `security.chat_scan` 两方向模式。
+/// raw config JSON 读取 `security.chat_scan` 两方向模式。
 ///
 /// typed 字段（`SecurityFlagConfig.chat_scan`）与本解析共用常量表。未知
 /// 字符串值按该方向缺省处理（不做静默纠偏到 off——缺省是安全侧语义）。
@@ -828,7 +828,7 @@ pub fn resolve_chat_scan(cfg: Option<&serde_json::Value>) -> (ChatScanMode, Chat
     )
 }
 
-/// #46：raw config JSON 读取 `security.untrusted_wrap`（默认 **true**——
+/// raw config JSON 读取 `security.untrusted_wrap`（默认 **true**——
 /// 读不到/键缺失按开处理，与 image_downscale 同极性：包裹能力保持可用）。
 pub fn resolve_untrusted_wrap(cfg: Option<&serde_json::Value>) -> bool {
     cfg.and_then(|v| v.get("security"))
@@ -837,7 +837,7 @@ pub fn resolve_untrusted_wrap(cfg: Option<&serde_json::Value>) -> bool {
         .unwrap_or(true)
 }
 
-/// #45 工具结果注入扫描模式。
+/// 工具结果注入扫描模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultScanMode {
     /// high/critical 命中追加诚实尾注（不阻断——数据已执行）。
@@ -846,7 +846,7 @@ pub enum ResultScanMode {
     Off,
 }
 
-/// #45：raw config JSON 读取 `security.result_scan`（缺省 `"note"`；未知值
+/// raw config JSON 读取 `security.result_scan`（缺省 `"note"`；未知值
 /// 回落缺省）。
 pub fn resolve_result_scan(cfg: Option<&serde_json::Value>) -> ResultScanMode {
     match cfg
@@ -860,8 +860,59 @@ pub fn resolve_result_scan(cfg: Option<&serde_json::Value>) -> ResultScanMode {
     }
 }
 
+/// 敏感级路由：raw config JSON 读取 `security.data_routing.enabled`
+/// （缺省 **false**——路由闸开了才有约束，缺省零行为变化；typed 字段
+/// [`sections::misc::DataRoutingConfig`] 与本解析共用缺省值）。
+pub fn resolve_data_routing(cfg: Option<&serde_json::Value>) -> bool {
+    cfg.and_then(|v| v.get("security"))
+        .and_then(|s| s.get("data_routing"))
+        .and_then(|s| s.get("enabled"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false)
+}
+
+/// 数据驻留策略：raw config JSON 读取 `security.data_residency`
+/// 段（enabled / allowed_regions / action）。缺省 = 关（零行为变化）。
+/// action 解析：`"warn"` → 只告警放行；其余（block/空/未知）→ 拦截
+///（保护优先缺省，与 DataResidencyConfig 文档同向）。typed 字段
+/// [`sections::misc::DataResidencyConfig`] 与本解析共用缺省值。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DataResidencyPolicy {
+    pub enabled: bool,
+    pub allowed_regions: Vec<String>,
+    /// true = 违规事件放行但审计 + #53 告警（warn 档）；false = 拦截。
+    pub warn_only: bool,
+}
+
+pub fn resolve_data_residency(cfg: Option<&serde_json::Value>) -> DataResidencyPolicy {
+    let sec = cfg
+        .and_then(|v| v.get("security"))
+        .and_then(|s| s.get("data_residency"));
+    DataResidencyPolicy {
+        enabled: sec
+            .and_then(|s| s.get("enabled"))
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false),
+        allowed_regions: sec
+            .and_then(|s| s.get("allowed_regions"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().to_string())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        warn_only: sec
+            .and_then(|s| s.get("action"))
+            .and_then(|x| x.as_str())
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case("warn")),
+    }
+}
+
 // ---------------------------------------------------------------------------
-// #2 安全分级（W2 批，2026-11-20 拍板：三档基线按草案）
+// 安全分级（批，2026-11-20 拍板：三档基线按草案）
 // ---------------------------------------------------------------------------
 
 /// 安全分级档位。`security.level`，缺省 [`SecurityLevel::Basic`]（= 现形态，
@@ -913,12 +964,12 @@ impl SecurityLevel {
         }
     }
 
-    /// #25 流控 enabled 缺席缺省（basic/off 关；standard+ 开）。
+    /// 流控 enabled 缺席缺省（basic/off 关；standard+ 开）。
     pub fn rate_limit_enabled_default(self) -> bool {
         matches!(self, SecurityLevel::Standard | SecurityLevel::Strict)
     }
 
-    /// #30 日 token 配额缺席缺省（0 = 关；standard+ 2M ≈ 100 轮深度会话
+    /// 日 token 配额缺席缺省（0 = 关；standard+ 2M ≈ 100 轮深度会话
     /// ×20 的余量，烧新钱前停车的护栏而非精确配额）。费用维不设档位缺省
     /// （模型价差大，定死数字反而误伤——显式配置才生效）。
     pub fn daily_token_limit_default(self) -> u64 {
@@ -928,7 +979,7 @@ impl SecurityLevel {
         }
     }
 
-    /// #30 月 token 配额缺席缺省（日限 ×10 的量级：日限是护栏，月限是
+    /// 月 token 配额缺席缺省（日限 ×10 的量级：日限是护栏，月限是
     /// 撑爆预算的最终闸，给 10 倍余量覆盖突发 legitimate 用量）。
     pub fn monthly_token_limit_default(self) -> u64 {
         match self {
@@ -951,7 +1002,7 @@ impl SecurityLevel {
         }
     }
 
-    /// MCP/技能装前扫描是否强制（#14 闸消费；strict 强制不可关）。
+    /// MCP/技能装前扫描是否强制（闸消费；strict 强制不可关）。
     pub fn preinstall_scan_required(self) -> bool {
         self == SecurityLevel::Strict
     }
@@ -963,7 +1014,7 @@ impl SecurityLevel {
     }
 }
 
-/// #2：raw config JSON 解析档位 + 非法值注记。合法值（含大小写变体）→
+/// raw config JSON 解析档位 + 非法值注记。合法值（含大小写变体）→
 /// 对应档位；键缺席 → (Basic, None)；**键在场但值非法 → (Basic, Some(原文))**
 /// ——静默降级的风险必须在装配面响出来。
 pub fn resolve_security_level_checked(
@@ -982,13 +1033,13 @@ pub fn resolve_security_level_checked(
     }
 }
 
-/// #2：档位解析便捷形态（丢弃非法值注记——测试/展示面用；生产装配走
+/// 档位解析便捷形态（丢弃非法值注记——测试/展示面用；生产装配走
 /// `resolve_security_level_checked`）。
 pub fn resolve_security_level(cfg: Option<&serde_json::Value>) -> SecurityLevel {
     resolve_security_level_checked(cfg).0
 }
 
-/// #2：typed 形态档位解析（ConfigHandle 已解析的 `security` 段）。
+/// typed 形态档位解析（ConfigHandle 已解析的 `security` 段）。
 /// `SecurityFlagConfig.level` 的 serde 缺省 = `"basic"`，与「键缺席 →
 /// Basic」同语义；非法值 → Basic（响铃职责在装配面
 /// `resolve_security_level_checked` 的 WARN——typed 读丢失了「非法」
@@ -998,7 +1049,7 @@ pub fn security_level_from_flag(flag: Option<&SecurityFlagConfig>) -> SecurityLe
         .unwrap_or_default()
 }
 
-/// #2：执行体隔离总开关（`executor.enabled`）。**键在场粒度**：显式键
+/// 执行体隔离总开关（`executor.enabled`）。**键在场粒度**：显式键
 /// 照读（显式 false 永远生效——档位是起点不是锁死）；键缺席（含段缺席
 /// 与段在场无键两态）→ 按档位查表（strict 开）。
 ///
@@ -1054,10 +1105,10 @@ pub fn resolve_restrict_to_workspace_raw(cfg: Option<&serde_json::Value>) -> boo
         .unwrap_or_else(|| resolve_security_level(cfg) != SecurityLevel::Off)
 }
 // ---------------------------------------------------------------------------
-// #16 提示词安全常态化 / #14 装前扫描（W2 批三，2026-11-20 拍板）
+// 提示词安全常态化 / #14 装前扫描（批三，2026-11-20 拍板）
 // ---------------------------------------------------------------------------
 
-/// #16 提示词安全常态化解析后的触发设置。
+/// 提示词安全常态化解析后的触发设置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromptEvalSettings {
     /// onboard 完成后自动对人格文件（IDENTITY/SOUL/USER/AGENT 拼接）跑
@@ -1069,7 +1120,7 @@ pub struct PromptEvalSettings {
     pub on_persona_change: bool,
 }
 
-/// #16：raw config JSON 读取 `security.prompt_eval`（键/段缺席 → 缺省
+/// raw config JSON 读取 `security.prompt_eval`（键/段缺席 → 缺省
 /// on_onboard=true, on_persona_change=false；显式键照读，档位是起点不是
 /// 锁死）。
 pub fn resolve_prompt_eval(cfg: Option<&serde_json::Value>) -> PromptEvalSettings {
@@ -1087,7 +1138,7 @@ pub fn resolve_prompt_eval(cfg: Option<&serde_json::Value>) -> PromptEvalSetting
     }
 }
 
-/// #14 MCP 装前扫描模式。
+/// MCP 装前扫描模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreinstallScanMode {
     /// 关闭（现形态：接入不扫描）。
@@ -1100,7 +1151,7 @@ pub enum PreinstallScanMode {
     Enforced,
 }
 
-/// #14：raw config JSON 读取 `security.preinstall_scan`。strict 档 →
+/// raw config JSON 读取 `security.preinstall_scan`。strict 档 →
 /// [`PreinstallScanMode::Enforced`]（显式键压不过档位强制）；非 strict：
 /// 显式 `enabled == true` → [`PreinstallScanMode::On`]，否则 Off（缺省 =
 /// 现形态，升级零行为突变）。
@@ -1121,7 +1172,7 @@ pub fn resolve_preinstall_scan(cfg: Option<&serde_json::Value>) -> PreinstallSca
     }
 }
 
-/// #25 网关流控解析后的运行参数。
+/// 网关流控解析后的运行参数。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RateLimitSettings {
     pub enabled: bool,
@@ -1130,7 +1181,7 @@ pub struct RateLimitSettings {
     pub max_concurrent_streams: u32,
 }
 
-/// #25：raw config JSON 读取 `security.rate_limit`。先按 typed
+/// raw config JSON 读取 `security.rate_limit`。先按 typed
 /// `RateLimitConfig` 逐键解析（缺键 = 字段缺省），再经
 /// `RateLimitConfig::settings()` 投影（钳制单一真相源：qps/burst 钳下界
 /// 1——0 无语义 = 回落缺省，防误配把网关整体关死；`max_concurrent_streams`
@@ -1150,7 +1201,7 @@ pub fn resolve_rate_limit(cfg: Option<&serde_json::Value>) -> RateLimitSettings 
             .map(|n| n as u32)
             .unwrap_or(default)
     };
-    // #2：enabled 缺席按档位（standard+ 开）；显式 false 照常生效（档位是
+    // enabled 缺席按档位（standard+ 开）；显式 false 照常生效（档位是
     // 起点不是锁死）。
     let level = resolve_security_level(cfg);
     RateLimitConfig {
@@ -1168,7 +1219,7 @@ pub fn resolve_rate_limit(cfg: Option<&serde_json::Value>) -> RateLimitSettings 
     .settings()
 }
 
-/// #30 用量配额解析后的运行参数。
+/// 用量配额解析后的运行参数。
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageBudgetSettings {
     pub daily_token_limit: u64,
@@ -1179,7 +1230,7 @@ pub struct UsageBudgetSettings {
     pub reject: bool,
 }
 
-/// #30：raw config JSON 读取 `usage.budget`。token/费用四维：显式键照读
+/// raw config JSON 读取 `usage.budget`。token/费用四维：显式键照读
 /// （显式 0 = 关是合法意志），**键缺席按安全档位查表**（#2：basic 全 0 =
 /// 现形态；standard+ 日 2M/月 20M）。费用维无档位缺省（模型价差大）。
 pub fn resolve_usage_budget(cfg: Option<&serde_json::Value>) -> UsageBudgetSettings {
@@ -1277,7 +1328,7 @@ mod bridge_serde_tests;
 #[cfg(test)]
 mod eval_rules_tests;
 
-// B30（2026-11-06 三方对比整改）：`agents.tool_result_cap` 配置面测试。
+// （2026-11-06 三方对比整改） `agents.tool_result_cap` 配置面测试。
 #[cfg(test)]
 mod tool_result_cap_tests;
 
@@ -1289,7 +1340,7 @@ mod turn_end_continues_tests;
 #[cfg(test)]
 mod temperature_tests;
 
-// W1 安全图谱地基批（2026-11-19）：chat_scan / untrusted_wrap /
+// 安全图谱地基批（2026-11-19）：chat_scan / untrusted_wrap /
 // result_scan / rate_limit / usage.budget 配置面测试。
 #[cfg(test)]
 mod security_scan_tests;

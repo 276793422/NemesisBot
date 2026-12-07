@@ -500,7 +500,7 @@ impl ManagerState {
             .collect()
     }
 
-    /// 观测快照（P2 EventsView；泵每周期调用覆写共享句柄）。
+    /// 观测快照（EventsView；泵每周期调用覆写共享句柄）。
     pub fn snapshot(&self) -> EventSnapshot {
         EventSnapshot {
             stats: self.stats.clone(),
@@ -1121,7 +1121,7 @@ impl ManagerState {
 
 /// 事件唤醒管理器。`start()` 拉起泵任务（gateway 生命周期；返回 JoinHandle
 /// 供测试 abort / 停机 detach）。观测快照句柄在 `new()` 即创建——gateway
-/// 可在 start 之前先把它注入 web 面（P2 EventsView）。webhook 提交句柄
+/// 可在 start 之前先把它注入 web 面（EventsView）。webhook 提交句柄
 /// 同理（`webhook_handle()`，clone 共享同一泵 channel）。
 pub struct EventWatchManager {
     rules_path: PathBuf,

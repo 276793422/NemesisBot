@@ -1426,7 +1426,7 @@ async fn test_logs_request_detail_not_found() {
     assert!(result.unwrap_err().contains("not found"));
 }
 
-// v3 批次 3（B6）读侧跟进回归锁：安全网报文住在 `_no_session/` 二级
+// v3 批次 3读侧跟进回归锁：安全网报文住在 `_no_session/` 二级
 // （写侧 observer 路由单点落位），requests 列表必须把它并入全局流
 // （id 以 `_no_session/{name}` 前缀编码），此前只扫一级 = 安全网报文
 // 对 Logs 页失明。

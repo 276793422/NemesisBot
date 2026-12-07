@@ -2687,6 +2687,7 @@ fn extra_batch_operation_individual_denied_by_rule_while_summary_approved() {
             pattern: "/secret/*".to_string(),
             action: "deny".to_string(),
             comment: "deny secret reads".to_string(),
+            ..Default::default()
         }],
     );
     let mw = SecurityMiddleware::with_preset(auditor, "u", "s", "/ws", PermissionPreset::Elevated);

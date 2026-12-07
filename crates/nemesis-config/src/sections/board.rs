@@ -549,7 +549,7 @@ impl AttendanceMode {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct BoardWorkerConfig {
-    /// 职能工具供给裁剪开关（D5 拍板：做成开关，默认 false = 零行为变化）。
+    /// 职能工具供给裁剪开关（拍板：做成开关，默认 false = 零行为变化）。
     /// true 时 B 端按职能 CATALOG 声明的 `tool_trim` 清单从执行面**补集**
     /// 白名单里裁掉对应工具（声明常在、开闸才生效——关闸时 CATALOG 声明
     /// 不产生任何行为）。经 config mtime 热感知（check_config_reload 同链），

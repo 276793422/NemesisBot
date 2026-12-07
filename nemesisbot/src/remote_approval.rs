@@ -148,13 +148,14 @@ impl ApprovalResponder for RemoteNotifyResponder {
         request_id: &str,
         approved: bool,
         always: bool,
+        task_scope: bool,
         note: Option<String>,
     ) -> Result<bool, String> {
         // 先裁决后上行：裁决失败（unknown/已处理）不产生摘除信号——
         // worker 本地 pending 才为权威依据。
-        let delivered = self
-            .inner
-            .respond(request_id, approved, always, note.clone())?;
+        let delivered =
+            self.inner
+                .respond(request_id, approved, always, task_scope, note.clone())?;
         // 上行是旁路（fire-and-forget 单次尝试）——失败不影响已生效裁决。
         spawn_remote_ask_closed(self.cluster.clone(), request_id, approved, note.as_deref());
         Ok(delivered)
@@ -173,11 +174,12 @@ impl ApprovalResponder for RemoteNotifyResponder {
         batch_id: &str,
         approved: bool,
         always: bool,
+        task_scope: bool,
         note: Option<String>,
     ) -> Result<serde_json::Value, String> {
-        let summary = self
-            .inner
-            .respond_batch(batch_id, approved, always, note.clone())?;
+        let summary =
+            self.inner
+                .respond_batch(batch_id, approved, always, task_scope, note.clone())?;
         if let Some(ids) = summary.get("responded_ids").and_then(|v| v.as_array()) {
             for id in ids.iter().filter_map(|v| v.as_str()) {
                 spawn_remote_ask_closed(self.cluster.clone(), id, approved, note.as_deref());

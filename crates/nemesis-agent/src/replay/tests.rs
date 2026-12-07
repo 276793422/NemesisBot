@@ -65,7 +65,7 @@ fn cleanup_sidecars(key: &str) {
     let safe = key.replace(':', "_");
     let _ = std::fs::remove_file(dir.join(format!("{}.replay.jsonl", safe)));
     let _ = std::fs::remove_file(dir.join(format!("{}.jsonl", safe)));
-    // v3 双根感知（D21）：树内残留零定形清摘——读候选推导（不触发定形）；
+    // v3 双根感知：树内残留零定形清摘——读候选推导（不触发定形）；
     // typed 形态下首候选是树内台账，连带摘 objects 兄弟目录（平面全局
     // objects 是共享库，只在树内形态才清）。
     let ledger_cands = replay_ledger_read_candidates(key);
@@ -739,7 +739,7 @@ async fn test_full_turn_replay_byte_exact() {
         .and_then(|c| c.as_str())
         .expect("system head in recorded request");
     assert_eq!(sp, sha256_hex(sys_content), "hash = face actually sent");
-    // v3 双根感知（D21）：对象库目录随台账分派派生（typed →
+    // v3 双根感知：对象库目录随台账分派派生（typed →
     // home/boundary_objects；平面 → logs/boundary/objects），单一真相源同源。
     let objects = objects_dir_for(&replay_ledger_path(&key));
     let sp_obj = objects.join("system_prompt").join(format!("{}.txt", sp));
@@ -950,7 +950,7 @@ async fn test_x1_pruned_tool_result_replay_byte_exact() {
 #[test]
 fn append_projection_record_open_failure_warns() {
     let key = unique_key("t8_open_fail");
-    // v3 双根感知（D21）：账本路径真相源取路——目录占位必须挡住真实写触点
+    // v3 双根感知：账本路径真相源取路——目录占位必须挡住真实写触点
     // （typed 会话树内固定名）才构成 open 失败臂。
     let ledger = replay_ledger_path(&key);
     let _ = std::fs::remove_file(&ledger);
@@ -1411,7 +1411,7 @@ fn l24_store_object_idempotent_and_hex_named() {
         "txt",
     );
 
-    // v3 契约（D21）：store_object 直接收派生后的 objects 目录（不再内部
+    // v3 契约：store_object 直接收派生后的 objects 目录（不再内部
     // 拼 "objects" 段）——入参即库根，文件在 <objects_dir>/<kind>/<hash>。
     let dir = boundary.join("system_prompt");
     let mut entries: Vec<String> = std::fs::read_dir(&dir)
@@ -1467,7 +1467,7 @@ fn l24_store_object_concurrent_same_content_no_corruption() {
         h.join().expect("writer thread");
     }
 
-    // v3 契约（D21）：store_object 入参即 objects 库根（不内拼 "objects"
+    // v3 契约：store_object 入参即 objects 库根（不内拼 "objects"
     // 段）——文件落 <root>/system_prompt/<hash>.txt。
     let obj = boundary.join("system_prompt").join(format!("{hash}.txt"));
     assert_eq!(

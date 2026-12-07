@@ -1,4 +1,4 @@
-//! Provider 流式输出事件 e2e（L10，2026-10-13 内部专项 T3）。
+//! Provider 流式输出事件 e2e（2026-10-13 内部专项 T3）。
 //!
 //! 真机全链验证 `provider_stream_event` push 帧形态（验收线的「ws-api-send
 //! 断言」项：ws-api-send 是请求/响应工具拿不到 push 帧，帧形态断言落这里

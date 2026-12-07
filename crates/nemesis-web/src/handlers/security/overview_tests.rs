@@ -307,11 +307,57 @@ fn credential_rules_snapshot_lists_builtin_names() {
     assert!(resp["note"].as_str().is_some_and(|s| !s.is_empty()));
 }
 
-#[test]
-fn overview_slot_snapshots_readthrough() {
+#[tokio::test]
+async fn overview_timeline_replays_alert_jsonl_ts_ms() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_string_lossy().to_string();
+    // jsonl 行唯一承载字段 = ts_ms（SecurityAlertEvent wire 形态）——
+    // 时间线回放必须把 ts_ms 投影成 ts（否则回放行时间戳恒 null）。
+    // 行按写入序时间正序排（append-only jsonl 不变量），回放 .rev() = 新→旧。
+    let alert_dir = dir.path().join("logs/security_alerts");
+    std::fs::create_dir_all(&alert_dir).unwrap();
+    std::fs::write(
+        alert_dir.join("2026-12-05.jsonl"),
+        format!(
+            "{}\nnot-json-garbage\n{}\n",
+            serde_json::json!({
+                "kind": "pipeline_intercept", "level": "high",
+                "ts_ms": 1796400000000i64, "session_key": "",
+                "tool": "file_write", "summary": "危险命令拦截",
+                "tool_name": "", "target": ""
+            }),
+            serde_json::json!({
+                "kind": "loop_governance", "level": "critical",
+                "ts_ms": 1796410000000i64, "session_key": "s1",
+                "tool": "", "summary": "交替循环熔断硬停",
+                "tool_name": "exec", "target": "/x"
+            }),
+        ),
+    )
+    .unwrap();
+
+    let handler = SecurityHandler::new();
+    let ctx = make_ctx(&ws);
+    let resp = handler.overview(&ctx, &ws).await.unwrap().unwrap();
+    let tl = resp["events_timeline"].as_array().unwrap();
+    assert_eq!(tl.len(), 2, "垃圾行跳过");
+    // 行序：单文件内倒序（新→旧）。
+    assert_eq!(tl[0]["kind"], "loop_governance");
+    assert_eq!(tl[0]["ts"], 1796410000000i64, "ts_ms 回落投影");
+    assert_eq!(tl[0]["tool_name"], "exec");
+    assert_eq!(tl[1]["ts"], 1796400000000i64);
+    // 汇总段同源计数。
+    assert_eq!(resp["alerts"]["total"], 2);
+    assert_eq!(resp["alerts"]["by_kind"]["loop_governance"], 1);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // 持两把进程级槽锁串行化相位（测试纪律，故意跨 await）
+async fn overview_slot_snapshots_readthrough() {
     // approvals / editor 是进程级槽（并行测试互装会 flake）——锁内专测，
-    // 双槽各「未装配基线 → 注入透传 → 恢复」三相位。overview() 是同步
-    // 方法（无 await），锁纪律与 approval_auto_tests::with_slot 同款。
+    // 双槽各「未装配基线 → 注入透传 → 恢复」三相位。overview() 自 #60 批
+    // （2026-12-05）起为 async（quarantine 段走 memory manager 异步读面）
+    // ——tokio current_thread 单线程运行时 + 进程级槽锁跨 await 安全。
     let _g1 = APPROVAL_AUTO_TEST_LOCK.lock();
     let _g2 = crate::handlers::editor::EDITOR_TEST_LOCK.lock();
     let dir = tempfile::tempdir().unwrap();
@@ -322,7 +368,7 @@ fn overview_slot_snapshots_readthrough() {
     // 相位 1：未装配基线（自清理先行）。
     set_approval_auto_for_test(None);
     crate::handlers::editor::set_editor_access_for_test(None);
-    let resp = handler.overview(&ctx, &ws).unwrap().unwrap();
+    let resp = handler.overview(&ctx, &ws).await.unwrap().unwrap();
     assert_eq!(resp["approvals"]["injected"], false);
     assert_eq!(resp["editor"]["injected"], false);
 
@@ -333,7 +379,7 @@ fn overview_slot_snapshots_readthrough() {
     let editor_state = nemesis_security::editor_access::EditorAccessState::new();
     editor_state.set_flags(false, true);
     crate::handlers::editor::install_editor_access(editor_state);
-    let resp = handler.overview(&ctx, &ws).unwrap().unwrap();
+    let resp = handler.overview(&ctx, &ws).await.unwrap().unwrap();
     assert_eq!(resp["approvals"]["injected"], true);
     assert_eq!(resp["approvals"]["enabled"], true);
     assert_eq!(resp["approvals"]["auto_approved_count"], 1);
@@ -347,7 +393,7 @@ fn overview_slot_snapshots_readthrough() {
     // 相位 3：恢复未装配（进程级槽不留残态）。
     set_approval_auto_for_test(None);
     crate::handlers::editor::set_editor_access_for_test(None);
-    let resp = handler.overview(&ctx, &ws).unwrap().unwrap();
+    let resp = handler.overview(&ctx, &ws).await.unwrap().unwrap();
     assert_eq!(resp["approvals"]["injected"], false);
     assert_eq!(resp["editor"]["injected"], false);
 }

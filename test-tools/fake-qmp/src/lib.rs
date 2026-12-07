@@ -1,4 +1,4 @@
-//! fake QMP server（P5 第 1 步 mock 层，2026-10-17）。
+//! fake QMP server（第 1 步 mock 层，2026-10-17）。
 //!
 //! QEMU QMP socket 的**确定性桩**：同一 JSON 行协议（greeting →
 //! qmp_capabilities → execute/response），可编程应答行为——savevm/migrate/

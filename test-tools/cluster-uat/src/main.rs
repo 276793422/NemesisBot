@@ -1097,7 +1097,7 @@ async fn spawn_plan_ready_listener(
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
         let client = reqwest::Client::new(); // 无总超时：SSE 长连接
-        // F1 统一鉴权（2026-09-22）罩到 REST 全部路由；S26（2026-12-02）
+        // 统一鉴权（2026-09-22）罩到 REST 全部路由；S26（2026-12-02）
         // 起 query token 载体全面退役（EventSource 兜底已随前端 fetch 化
         // 删除）——REST/SSE 面只认 X-Auth-Token 头。
         let url = format!("http://127.0.0.1:{}/api/events/stream", port);
@@ -1622,7 +1622,7 @@ http = { method = "GET", path = "/ping" }
 }
 
 // ---------------------------------------------------------------------------
-// P5 冲突漏斗 UAT 辅助（T-MRG-2~7 共用）
+// 冲突漏斗 UAT 辅助（T-MRG-2~7 共用）
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
@@ -2001,7 +2001,7 @@ async fn wait_execution_landed(
     }
 }
 
-/// D6 落地凭据核验：manifest 字段自洽（chunk_count == ⌈total/chunk⌉）+
+/// 落地凭据核验：manifest 字段自洽（chunk_count == ⌈total/chunk⌉）+
 /// files/ 逐文件字节量与 sha256 一致。返回 (total, chunk_size, chunk_count, 文件数)。
 fn verify_landed_manifest(exec_dir: &Path) -> Result<(u64, u64, u64, usize), String> {
     let raw = std::fs::read_to_string(exec_dir.join("manifest.json"))
@@ -2075,7 +2075,7 @@ fn verify_landed_manifest(exec_dir: &Path) -> Result<(u64, u64, u64, usize), Str
 
 /// 轮询 A 端 `cluster.nodes.list` 直到目标节点的身份投影到位（announce
 /// 传播：广播间隔 3s + 处理延迟）。want_tier=None 断言 tier 键为 null
-/// （fail-open 态）；want_online=false 用于 B 下线等待（G2 探针判死）。
+/// （fail-open 态）；want_online=false 用于 B 下线等待（探针判死）。
 /// 返回命中时的节点行（供 further 断言）。
 /// 等待节点身份（professions/tier/online）到位。
 ///
@@ -2305,7 +2305,7 @@ const U_B_PROFESSIONS_POST_U7: [&str; 7] = [
 ];
 
 // ---------------------------------------------------------------------------
-// P5 桌面级 VM 场景辅助（VM-OFF-1 / VM-ON-1）
+// 桌面级 VM 场景辅助（VM-OFF-1 / VM-ON-1）
 // ---------------------------------------------------------------------------
 
 /// 统计当前系统 qemu-system 进程数（Windows tasklist / Unix pgrep）。
@@ -4406,7 +4406,7 @@ async fn main() {
                 Ok(s) => s,
                 Err(e) => return fail("T15", format!("WS connect to A failed: {}", e)),
             };
-            // D0 单一真相源（2026-09-13）：写回评论 author = 运行时节点 id
+            // 单一真相源（2026-09-13）：写回评论 author = 运行时节点 id
             // （dispatch target 经 canonical_peer_id 归一化），先把人读名
             // 解析成 id 再断言。
             let b_worker_id = match node_runtime_id(&mut ws, "Node-B").await {
@@ -4755,7 +4755,7 @@ async fn main() {
     // 之后等过 sweep 截止线（15s 超时 + 2s 间隔）：cancelled 记录不得被
     // sweep 误标（无"派发超时"评论）。送达失败 ⛔ 评论路径由单测覆盖，
     // 本 e2e 送达成功（B 活着），不断言。
-    // 步骤 3：重复取消幂等（B2/B3 停车场复活语义）——Ok{cancelled:true,
+    // 步骤 3：重复取消幂等（停车场复活语义）——Ok{cancelled:true,
     // task_id:null}，不再断言旧契约的「没有进行中的派发」报错。
     // 注：T17 后 B 保持 testai-1.2（套件后续无测试使用 B 的 LLM）。
     all_results.push(
@@ -4859,7 +4859,7 @@ async fn main() {
                 );
             }
 
-            // 3. 重复取消幂等（B2/B3 停车场复活语义，2026-09-11）：已终态 +
+            // 3. 重复取消幂等（停车场复活语义，2026-09-11）：已终态 +
             //    无在途派发 → Ok{cancelled:true, task_id:null, status 抵达
             //    cancelled}，不再报「没有进行中的派发」。
             let again = match ws_api_request(
@@ -5171,8 +5171,8 @@ async fn main() {
     // T19: A 崩溃 → 重启恢复（G5 端到端；2026-09-01 集群韧性 goal）。
     //
     // 场景：A 发起 peer_chat 后崩溃，B 在 A 宕机窗口内完成 —— 回调打到
-    // 空处丢失，B 的结果落盘（G1 持久化）。A 重启后 first_start 从续行
-    // 快照重建 TaskManager 登记项（G5 接线），恢复循环（120s tick，2min
+    // 空处丢失，B 的结果落盘（持久化）。A 重启后 first_start 从续行
+    // 快照重建 TaskManager 登记项（接线），恢复循环（120s tick，2min
     // 新鲜保护）查询 B 的 query_task_result → done → 回灌 bus → 续行把
     // B 的回复写进 session_log。
     //
@@ -5797,7 +5797,7 @@ async fn main() {
             .unwrap_or_default())
     }
 
-    /// 统计某节点的 agent 发言数（G3/G4 断言用）。
+    /// 统计某节点的 agent 发言数（断言用）。
     fn agent_posts_of(messages: &[Value], node_id: &str) -> usize {
         messages
             .iter()
@@ -5842,7 +5842,7 @@ async fn main() {
     // wake.post 下发 → B 的 cluster agent 消费（testai-1.1 固定回复
     // 「好的，我知道了」，不含 [SILENT]，必然发言）→ comment.post 上行
     // 落 #dev。断言：B 有发言、C/D 无发言（定向性）、A 的 gateway 日志
-    // 有 wake decision 审计行（G3 出口判据的「日志可查」）。
+    // 有 wake decision 审计行（出口判据的「日志可查」）。
     all_results.push(
         run_test("T23: 定向投递 @Node-B + worker 被动响应（G3+G4）", || async {
             // 0. B 切 testai-1.1（T17 后 B=1.2 慢速；1.1 固定快速回复，
@@ -6119,7 +6119,7 @@ async fn main() {
                 Ok(s) => s,
                 Err(e) => return fail("T25", format!("WS connect to A failed: {}", e)),
             };
-            // D0 单一真相源（2026-09-13）：delivery 首评 author = 运行时
+            // 单一真相源（2026-09-13）：delivery 首评 author = 运行时
             // 节点 id（同 T15），先把人读名解析成 id 再断言。
             let b_worker_id = match node_runtime_id(&mut ws, "Node-B").await {
                 Ok(id) => id,
@@ -7954,7 +7954,7 @@ async fn main() {
     // 流程：auto_confirm+auto_accept 同开（T31 教训：依赖闸要 done）→
     // project.create（auto_start=true + 验收标准）→ 断言父单即时建出
     // （auto_start.issue_id，project_id 绑定）且项目 active → 非法转移
-    // active→completed 被 project.update loud 拒绝（F2 转移表）→ plan 链
+    // active→completed 被 project.update loud 拒绝（转移表）→ plan 链
     // 自动发车（3 子单派 B）→ 首派成功联动项目 active→in_progress →
     // 依赖链 0→1→2 全 done → 项目保持 in_progress（completed 只归 F3/P4
     // 项目级收口，P3 不越级自动 completed）→ 清理（archived 合法转移）。
@@ -8029,7 +8029,7 @@ async fn main() {
                 }
 
                 // 2. 非法转移 live 拒绝：active→completed 必须被 loud 拒
-                //    （F2 转移表只放行 active→in_progress/archived）。
+                //    （转移表只放行 active→in_progress/archived）。
                 if let Ok(v) = ws_api_request(
                     &mut ws,
                     "board",
@@ -8046,7 +8046,7 @@ async fn main() {
                 }
 
                 // 3. 轮询 ≤300s：父单下 3 子单发车 + 项目 active→in_progress
-                //    （F2 首派联动）→ 依赖链推进全 done。
+                //    （首派联动）→ 依赖链推进全 done。
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
                 let mut subs_state: String;
                 let mut proj_status: String;
@@ -9735,7 +9735,7 @@ async fn main() {
         .await,
     );
 
-    // T-XFER-1: 执行档案分块回传正流（P3/D1 分块 + D3 双删 + D6 凭据核验）。
+    // T-XFER-1: 执行档案分块回传正流（分块 + D3 双删 + D6 凭据核验）。
     all_results.push(
         run_test("T-XFER-1: 执行档案分块回传正流（4KiB 多块 + D6 逐字节核验 + 双删）", || async {
             // B 带 4KiB 块大小重启：压小块制造多块传输（默认 1MiB 时档案单块，
@@ -9786,7 +9786,7 @@ async fn main() {
                 Ok(d) => d,
                 Err(e) => return fail("T-XFER-1", e),
             };
-            // D6 凭据核验 + 分块确实发生（chunk_size 4096 且 ≥2 块）。
+            // 凭据核验 + 分块确实发生（chunk_size 4096 且 ≥2 块）。
             let (total, chunk_size, chunk_count, file_count) = match verify_landed_manifest(&exec) {
                 Ok(v) => v,
                 Err(e) => return fail("T-XFER-1", e),
@@ -9817,7 +9817,7 @@ async fn main() {
         .await,
     );
 
-    // T-XFER-2: worker 中途 kill 重启续推（P3/D2 发件箱持久化 + 断点续传）。
+    // T-XFER-2: worker 中途 kill 重启续推（发件箱持久化 + 断点续传）。
     all_results.push(
         run_test("T-XFER-2: worker kill 重启续推（D2 发件箱持久化）", || async {
             // B 仍带 4KiB 块（T-XFER-1 的 env 重启注入）：续传 transfer_id 嵌
@@ -9883,8 +9883,8 @@ async fn main() {
             if let Err(e) = verify_landed_manifest(&exec) {
                 return fail("T-XFER-2", e);
             }
-            // 回填竞态容忍（P4 实测修正）：重启 sweep_startup 会把 cluster_logs
-            // 残留（含本任务已交付记录）重新入队（D2 设计语义），条目会短暂
+            // 回填竞态容忍（实测修正）：重启 sweep_startup 会把 cluster_logs
+            // 残留（含本任务已交付记录）重新入队（设计语义），条目会短暂
             // 重现——续推 + master 宽容接收后才再次删除。P4 起档案在 kill 前已
             // 落地合并，wait_execution_landed 瞬间通过，快照式断言会跑在回填
             // 重推收敛之前 → 假红。轮询等它删除（120s），超时才是真断链。
@@ -9917,7 +9917,7 @@ async fn main() {
         .await,
     );
 
-    // T-XFER-3: master 中途 kill 重启续收（P3/D3 先落盘后 ACK）。
+    // T-XFER-3: master 中途 kill 重启续收（先落盘后 ACK）。
     all_results.push(
         run_test("T-XFER-3: master kill 重启续收（D3 staging 持久 + 续传合并）", || async {
             // B 带双 env 重启：4KiB 块（同 T-XFER-1/2，多块传输）+
@@ -10021,7 +10021,7 @@ async fn main() {
         .await,
     );
 
-    // T-XFER-4: 重复推送去重（P3/D3 幂等：档案在场 dedup 免传）。
+    // T-XFER-4: 重复推送去重（幂等：档案在场 dedup 免传）。
     all_results.push(
         run_test("T-XFER-4: 重复推送去重（重启回填重推 → dedup 免传删条目）", || async {
             // B 恢复默认块（本测试不关心分块）。
@@ -10122,7 +10122,7 @@ async fn main() {
         .await,
     );
 
-    // T-XFER-5: 超限诚实失败（P3/D4 护栏：绝不截断 + 出卡转人工）。
+    // T-XFER-5: 超限诚实失败（护栏：绝不截断 + 出卡转人工）。
     all_results.push(
         run_test("T-XFER-5: 超限诚实失败（D4 护栏 + 决策流/收件箱出卡 + 转人工回滚）", || async {
             // B 护栏压到 1KiB + 换 30s 延迟模型（确定性「执行中」窗口），
@@ -10572,7 +10572,7 @@ async fn main() {
                     );
                 }
 
-                // 7. B/C 工作副本已清扫（E3 生命周期闭环）。
+                // 7. B/C 工作副本已清扫（生命周期闭环）。
                 // 断言口径 = 无「文件条目」残留（数据泄漏防的是变更集/工作
                 // 副本字节，不是目录壳本身）。GH runner 四轮实证 2026-09-28：
                 // 残留恰为 1 个全空任务目录、生产侧 remove_dir_all 全程零
@@ -11507,7 +11507,7 @@ async fn main() {
     //
     // 这五个场景补的是「机制有单测、场景级零覆盖」的缺口：
     //   T38 removed_peers 黑名单拦截重发现 + 重启解禁重入网 cycle
-    //   T39 announce 过期丢弃（G3 接收侧：伪造 stale 报文 → 限频 WARN + 不入表）
+    //   T39 announce 过期丢弃（接收侧：伪造 stale 报文 → 限频 WARN + 不入表）
     //   T40 token 失配负例（异 token 节点互不发现 + discovery_drops 账本）
     //   T41 node.update_identity 运行时身份编辑（热改传播 + loud 拒绝）
     //   T42 集群请求日志产物面（cluster_logs 目录形态 + 件套契约）
@@ -12380,7 +12380,7 @@ async fn main() {
     );
 
     // ==================================================================
-    // 职能框架 U 系列（M7 §4）：U-Prep → U2 → U1 → U7 → U3 → U8 → U4 → U6 → U5 → U9
+    // 职能框架 U 系列（§4）：U-Prep → U2 → U1 → U7 → U3 → U8 → U4 → U6 → U5 → U9
     //
     // 场景次序按「B 端职能/模型状态变更最小化」排布：
     //   U2 先钉 tier=mini（全场唯一 tier 闸场景）再恢复；U1 六职能全链；
@@ -13415,7 +13415,7 @@ async fn main() {
     // 单场景复跑（届时 sweep interval 烘死为 setup 的 2s、timeout 热读）。
     // ==================================================================
 
-    // ---- T43：杀 worker 执行中（F1）----
+    // ---- T43：杀 worker 执行中----
     all_results.push(
     run_test("T43: F1 杀 worker 执行中（G2 判死 → sweep ⛔ → 回流评审自动收口，账本 [failed]）", || async {
         let db_path = ws_a.home().join("workspace").join("board").join("board.db");
@@ -13584,7 +13584,7 @@ async fn main() {
     .await,
 );
 
-    // ---- T44：RPC 中断中途（F2）——形态 A SKIP ----
+    // ---- T44：RPC 中断中途——形态 A SKIP ----
     all_results.push(test_harness::skip(
     "T44: F2 RPC 中断中途",
     "形态 A 需本机防火墙写权限（屏蔽 worker RPC 端口），本会话非管理员（2026-09-30 审计，roadmap §9.5）；\
@@ -13593,7 +13593,7 @@ async fn main() {
      先例：bwrap 探针环境不满足诚实 SKIP。",
 ));
 
-    // ---- T45：集群重建（F3）----
+    // ---- T45：集群重建----
     all_results.push(
     run_test("T45: F3 集群重建（全停机 → 全量重启：state.toml 回种 + 4a 评审重放 + board 存活 + peer_chat 往返）", || async {
         let db_path = ws_a.home().join("workspace").join("board").join("board.db");
@@ -13708,7 +13708,7 @@ async fn main() {
         // 2. 杀 A（评审在 300s 窗口内被腰斩：无 auto_decide 结论落账）。
         gw_a.kill().await;
 
-        // 3. 杀 B/C/D —— 全集群停机（F3 起点）。
+        // 3. 杀 B/C/D —— 全集群停机（起点）。
         gw_b.kill().await;
         gw_c.kill().await;
         gw_d.kill().await;
@@ -13831,7 +13831,7 @@ async fn main() {
     .await,
 );
 
-    // ---- T46：网络分区与愈合（F4 形态 A 冻结变体）----
+    // ---- T46：网络分区与愈合（形态 A 冻结变体）----
     all_results.push(
     run_test("T46: F4 网络分区与愈合（NtSuspendProcess 冻结 = 等效分区 → ⛔ 回流评审分区内自动收口 done → 解冻愈合 → 迟到写回被吞）", || async {
         let db_path = ws_a.home().join("workspace").join("board").join("board.db");
@@ -15401,7 +15401,7 @@ async fn main() {
     .await,
 );
 
-    // ---- VM-OFF-1：executor.vm off-state 诚实关断（G4 ⑤，恒跑不跳过）----
+    // ---- VM-OFF-1：executor.vm off-state 诚实关断（⑤，恒跑不跳过）----
     // 独立 workspace + 独立 gateway（不写任何 executor 配置——模板默认全
     // 关）。三断言：① vm.overview 诚实关断面（enabled=false / 未装配 /
     // unknown cmd 三形态任一合法，enabled=true = off-state 回归）；② 宿主
@@ -15828,7 +15828,7 @@ async fn main() {
     // 享面假阳性）；② 强杀 gateway-1（TerminateProcess 无停机协议——QEMU
     // 无 job object 绑定 → 孤儿化，断言孤儿在场）；③ 等 SWEEP_STARTUP_GRACE
     //（120s 保护窗按 registry mtime 判——窗内记录即使是孤儿也不收割）过期
-    // 再拉 gateway-2，让启动 sweep 当场收割（G3 门 4：断言进程消失）；
+    // 再拉 gateway-2，让启动 sweep 当场收割（门 4：断言进程消失）；
     // ④ 同 workspace 冷重启重挂同 overlay → cat marker 仍在（G3 门 2：
     // 含 VM 内非共享子树路径）。
     all_results.push(
@@ -15983,7 +15983,7 @@ async fn main() {
             );
         }
         // ④ 拉起 gateway-2（换端口避 ghost socket）→ 启动 sweep 收割
-        //    孤儿（G3 门 4：断言进程消失）。
+        //    孤儿（门 4：断言进程消失）。
         if let Err(e) = configure_ports(&ws_p2.home(), P2_WEB_B, P2_HEALTH_B) {
             return fail("VM-ON-2", format!("configure_ports(2) failed: {e}"));
         }
@@ -16014,7 +16014,7 @@ async fn main() {
             let _ = p_gw2.kill().await;
             return fail("VM-ON-2", format!("启动 sweep 未清孤儿（残留 {n} 个 qemu-system）"));
         }
-        // ⑤ 持久重挂（G3 门 2）：gateway-2 同 workspace，项目 agent 档仍是
+        // ⑤ 持久重挂（门 2）：gateway-2 同 workspace，项目 agent 档仍是
         //    vm（taskstore 持久）→ exec cat 直达冷重启链路：registry 冷记录
         //    → ensure_running 冷启重挂同 overlay → guest 重新就绪 → 文件在。
         let mut stream2 = match ws_connect_retry(P2_WEB_B).await {
@@ -17013,7 +17013,7 @@ async fn main() {
     // T-MIG-2: 迁移拒绝面（全在 A 端，零副作用——各臂后记录不动且状态恒
     // active）。①不存在 agent 诚实报错（main 实体退役 2026-11-29，无
     // main 记录可迁；D1「仅 selfbuilt 可迁」规则由②钉住）；②VM 档不可迁
-    // （D3）；③未知目标节点 fail-closed（is_peer_online 闸——未知与真离
+    // ；③未知目标节点 fail-closed（is_peer_online 闸——未知与真离
     // 线共用同一拒绝路径，真离线 kill 场景不单列，诚实边界注记）；④迁移
     // 到本节点拒绝。
     all_results.push(
@@ -17034,7 +17034,7 @@ async fn main() {
                 return fail("T-MIG-2", format!("不存在 agent 拒绝文案异常: {err}"));
             }
 
-            // 臂②：VM 档自建 agent 不可迁移（D3），断言后 remove 清理。
+            // 臂②：VM 档自建 agent 不可迁移，断言后 remove 清理。
             let vm_create = match ws_api_request(&mut wsa, "agents", "create",
                 json!({ "name": "T-MIG2 VM 档工", "tier": "normal", "runtime_backend": "vm" }), 15).await
             {

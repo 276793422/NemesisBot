@@ -13,8 +13,11 @@
 //（AgentWiring.security_plugin 同款：真身随门 + 空桩保全组合可构造）。
 // ctx 侧 home/cfg/bus/cron_service/model_name 克隆 + bridge_outbound_handle
 // 取引用（JoinHandle 非 Clone，仅 Step 24 .abort()）+ forge_for_web@forge/
-// llm_provider@any(workflow,security) 克隆。注释死码 dispatch_handle.abort()
-// 原样随迁（计划 §8：是否删除另行拍板）。
+// llm_provider@security 克隆（消费点只剩 guardian judge lane 一处（批 2
+// 2026-12-06 出侧审查 attach 下沉 bridges 后），在 security 装配段内——旧
+// 写法 any(workflow,security) 的 workflow 臂已无消费点，security-off 组合
+// 下 unused variable；批 0 四组合矩阵实捕）。注释死码
+// dispatch_handle.abort() 原样随迁（计划 §8：是否删除另行拍板）。
 // ---------------------------------------------------------------------------
 
 use std::sync::Arc;
@@ -27,11 +30,15 @@ use nemesis_services::LifecycleService;
 use tracing::error;
 use tracing::{info, warn};
 
-// M5（2026-10-10 集群无人值守硬化）：RPC 下行 handler 闭包内直调 trait 方法
+// （2026-10-10 集群无人值守硬化） RPC 下行 handler 闭包内直调 trait 方法
 // （approval.respond/pending 捕获 web_mgr）。无 cfg 门——L07（2026-11-01）
-// estop 挂点（下方**无门控**区域直调 resolve_orphans）是全特征组合下的
+// estop 挂点（approval 装配块内直调 resolve_orphans）是全特征组合下的
 // 必有用点；曾挂 cfg(all(cluster,security)) 使 cluster-off 构建在此处
-// E0599（BUG-20261112-108，check-vm-trim 收窄态实捕）。
+// E0599（BUG-20261112-108，check-vm-trim 收窄态实捕）。闸只随 security：
+// 全部消费点（approval.respond/pending 闭包 + estop 孤儿收卡）都在下方
+// security 装配块内——security-off 组合下导入无消费点（批 0 四组合矩阵
+// 实捕 unused import）。
+#[cfg(feature = "security")]
 use nemesis_types::agent::ApprovalResponder;
 
 use super::GatewayCtx;
@@ -46,103 +53,12 @@ use super::trigger_global_shutdown;
 use super::{open_browser, open_plugin_window};
 use crate::common;
 
-/// B7（2026-10-13）：guardian judge 模型通道三级阶梯（单一真相源，原内联
-/// match 抽取 + guardian_model 前置级）。优先级：`agents.guardian_model`
-/// （审计专用——审计点独立于 /compact 杂务，可单独选档）→
-/// `agents.small_model`（杂务通道，/compact 先例）→ 主模型。各级未配置 /
-/// 解析失败 / provider 构造失败 = 提示 + 落下一级，绝不阻断启动。返回
-/// (provider, model, 来源描述)。
+/// （2026-10-13） guardian judge 模型通道三级阶梯——批 2 2026-12-06
+/// 迁 `crate::security_setup`（pub(crate) 单一真相源；出侧审查器装配随批
+/// 下沉 `bridges::attach_output_reviewer` 五入口工厂同源后，lane 不再是
+/// gateway runtime 私有件）。
 #[cfg(feature = "security")]
-fn resolve_guardian_judge_lane(
-    cfg: &nemesis_config::Config,
-    home: &std::path::Path,
-    main_provider: Arc<dyn nemesis_providers::router::LLMProvider>,
-    main_model: &str,
-) -> (
-    Arc<dyn nemesis_providers::router::LLMProvider>,
-    String,
-    String,
-) {
-    // 单级尝试：model_ref → resolve → FactoryConfig → create_provider。
-    // Err = 该级不可用的原因（调用方落下一级；两类失败消息在级内分别 warn）。
-    fn try_rung(
-        cfg: &nemesis_config::Config,
-        home: &std::path::Path,
-        model_ref: &str,
-    ) -> std::result::Result<(Arc<dyn nemesis_providers::router::LLMProvider>, String), String>
-    {
-        let resolution = nemesis_config::resolve_model_config(cfg, model_ref)
-            .map_err(|e| format!("not resolvable ({e})"))?;
-        let judge_factory_cfg = nemesis_providers::factory::FactoryConfig {
-            proxy: resolution.proxy.clone(),
-            stream_mode: resolution.stream_mode.clone(),
-            cache_breakpoints: resolution.cache_breakpoints,
-            extra_body: resolution.extra_body.clone(),
-            llm_ref: format!("{}/{}", resolution.provider_name, resolution.model_name),
-            api_key: resolution.api_key.clone(),
-            api_base: resolution.api_base.clone(),
-            workspace: home.join("workspace").to_string_lossy().to_string(),
-            connect_mode: resolution.connect_mode.clone(),
-            protocol: resolution.protocol.clone(),
-            timeout_secs: resolution.timeout_secs,
-            account_id: String::new(),
-            headers: std::collections::HashMap::new(),
-        };
-        let provider = nemesis_providers::factory::create_provider(&judge_factory_cfg)
-            .map_err(|e| format!("provider create failed ({e})"))?;
-        Ok((provider, resolution.model_name))
-    }
-
-    // 级 1：guardian_model 专用通道。
-    if let Some(guardian_ref) = cfg
-        .agents
-        .guardian_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        match try_rung(cfg, home, guardian_ref) {
-            Ok((provider, model)) => {
-                return (provider, model, format!("guardian model '{guardian_ref}'"));
-            }
-            Err(e) => warn!(
-                "[Gateway] Guardian judge: agents.guardian_model '{}' {e}; falling to agents.small_model ladder",
-                guardian_ref
-            ),
-        }
-    }
-
-    // 级 2：small_model 杂务通道。
-    if let Some(small_ref) = cfg
-        .agents
-        .small_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        match try_rung(cfg, home, small_ref) {
-            Ok((provider, model)) => {
-                return (provider, model, format!("small model '{small_ref}'"));
-            }
-            Err(e) => warn!(
-                "[Gateway] Guardian judge: agents.small_model '{}' {e}; falling back to the main model",
-                small_ref
-            ),
-        }
-    }
-
-    // 级 3：主模型回落（两级均未配置才 info 提示；失败落下的已有各自 warn）。
-    if cfg.agents.guardian_model.is_none() && cfg.agents.small_model.is_none() {
-        info!(
-            "[Gateway] Guardian judge: agents.guardian_model/agents.small_model not configured; using the main model (set agents.guardian_model to keep audit cost off the main model)"
-        );
-    }
-    (
-        main_provider,
-        main_model.to_string(),
-        "main model".to_string(),
-    )
-}
+use crate::security_setup::resolve_guardian_judge_lane;
 
 /// PB-8/PB-9 门控三件入参打包（§4.2 B7）：字段双臂声明——真身随 feature
 /// 门，@not 臂空桩（Option<()> / ()）保持结构体全组合可构造；体内消费点
@@ -163,7 +79,7 @@ pub(crate) struct RuntimeHandoff {
     #[cfg(not(feature = "cluster"))]
     #[allow(dead_code)]
     pub cluster_adapter: (),
-    /// WS4（P13）：技能装前审批门（LateWebSkillsGate 槽；run_runtime 审批块
+    /// 技能装前审批门（LateWebSkillsGate 槽；run_runtime 审批块
     /// bind 真身 WebApprovalManager）。@not(security) 臂空桩——无 security
     /// 构建无审批面，AppState 槽保持 None（= AlwaysAllow 语义）。
     #[cfg(feature = "security")]
@@ -226,7 +142,7 @@ pub(crate) async fn run_runtime(
     internal_cmd_rx: tokio::sync::mpsc::Receiver<nemesis_web::internal::InternalCommand>,
     runtime_handoff: RuntimeHandoff,
 ) -> Result<()> {
-    // ctx 影子重绑（B1 同款）：门控取各名字在本函数内的实际消费门。
+    // ctx 影子重绑（同款）：门控取各名字在本函数内的实际消费门。
     let home = ctx.home.clone();
     let cfg = ctx.cfg.clone();
     let bus = ctx.bus.clone();
@@ -236,7 +152,7 @@ pub(crate) async fn run_runtime(
     let bridge_outbound_handle = &ctx.bridge_outbound_handle;
     #[cfg(feature = "forge")]
     let forge_for_web = ctx.forge_for_web.clone();
-    #[cfg(any(feature = "workflow", feature = "security"))]
+    #[cfg(feature = "security")]
     let llm_provider = ctx.llm_provider.clone();
     // 门控三件解包影子：名与原局部一致（体逐字），门随消费点。
     #[cfg(feature = "security")]
@@ -416,7 +332,7 @@ pub(crate) async fn run_runtime(
     }
 
     // Wire up ApprovalManager: WebApprovalManager → SecurityPlugin auditor
-    // M7（devtool-upgrade 阶段 5）：审批交互同构替换为 Dashboard 审批卡——
+    // （devtool-upgrade 阶段 5） 审批交互同构替换为 Dashboard 审批卡——
     // auditor "ask" 规则触发时广播 SSE `approval-requested`，用户在
     // Dashboard 点批准/拒绝 → WSAPI `approval.respond` → mpsc 解除阻塞。
     // 全平台可用（desktop WebView 内嵌同一 Dashboard，天然生效），因此
@@ -426,7 +342,7 @@ pub(crate) async fn run_runtime(
     {
         if let Some(ref plugin) = security_plugin {
             let auditor = plugin.auditor();
-            // F3: 审批记忆规则表热载器（auditor 查询侧 + 审批卡写入侧共用
+            // 审批记忆规则表热载器（auditor 查询侧 + 审批卡写入侧共用
             // 同一磁盘文件 `<workspace>/config/approval_rules.json`）。
             let approval_rules_path = nemesis_path::resolve_approval_rules_path_in_workspace(
                 &shared_resources.workspace_dir(),
@@ -472,7 +388,7 @@ pub(crate) async fn run_runtime(
                     true
                 })
             });
-            // K4 (b)（devtool-upgrade 阶段 7）：IM 通道审批卡 + 组合分流——
+            // (b)（devtool-upgrade 阶段 7）：IM 通道审批卡 + 组合分流——
             // web/无上下文 → web_mgr（Dashboard 卡片，现状不变）；IM 通道
             // → ChannelApprovalManager（审批卡回发起对话 + /approve|/deny
             // 回执）。skill_manage / memory gate / responder 桥仍指 web_mgr
@@ -484,7 +400,7 @@ pub(crate) async fn run_runtime(
             // 存在回执丢失窗口——窗口内的 /approve 被 broadcast 静默丢弃，
             // 用户批复等满超时被误拒（2026-09-08 全量实证根因）。
             channel_mgr.spawn_watcher();
-            // P1 审批台账：tasks.db 打开一次，web + IM 两个审批 broker 共享
+            // 审批台账：tasks.db 打开一次，web + IM 两个审批 broker 共享
             // 同库同幂等契约（重启补裁「可裁决且只生效一次」）。开失败 =
             // 台账关闭（审批照常内存态工作，仅丢重启补裁能力）——响亮
             // error 留痕，不静默假装持久化。
@@ -536,7 +452,7 @@ pub(crate) async fn run_runtime(
                             &notice.reason,
                             notice.timeout_secs,
                         );
-                        // M5（2026-10-10 集群无人值守硬化）：跨节点批复桥——
+                        // （2026-10-10 集群无人值守硬化） 跨节点批复桥——
                         // ask 上行登记 master（远程批复入口的数据源）。
                         crate::remote_approval::spawn_remote_ask_register(
                             ask_cluster.clone(),
@@ -547,7 +463,7 @@ pub(crate) async fn run_runtime(
                 info!("[Gateway] Board ask notifier armed (cluster approval visibility)");
             }
             let adapter: Arc<dyn nemesis_security::auditor::ApprovalManager> = Arc::new(composite);
-            // M5（2026-10-10 集群无人值守硬化）：跨节点批复桥 worker 侧装配
+            // （2026-10-10 集群无人值守硬化） 跨节点批复桥 worker 侧装配
             // ——注册 RPC 下行 handler（master 转发的批复直达本节点 pending，
             // always 兜底钉死 false：规则记忆只允许本地 Dashboard 显式落盘）
             // + Dashboard 卡通路换装饰器（本节点裁决生效后上行 ask_closed
@@ -578,7 +494,11 @@ pub(crate) async fn run_runtime(
                             .get("note")
                             .and_then(|v| v.as_str())
                             .map(String::from);
-                        let delivered = respond_mgr.respond(&request_id, approved, false, note)?;
+                        // 下行批复：always 钉死 false（规则记忆只允许本地
+                        // Dashboard 显式落盘）；task_scope 同钉 false（#40
+                        // 任务粒度规则不下行为远程下行通道）。
+                        let delivered =
+                            respond_mgr.respond(&request_id, approved, false, false, note)?;
                         Ok(serde_json::json!({
                             "delivered": true,
                             "approved": delivered,
@@ -606,7 +526,7 @@ pub(crate) async fn run_runtime(
                 // 2026-10-15 的 worker handler 随 nemesis-connectors 进出）。
                 #[cfg(feature = "connectors")]
                 {
-                    // E1（收官批 2026-10-15）：远程执行面 worker handler——master
+                    // （收官批 2026-10-15） 远程执行面 worker handler——master
                     // 派发的 connector_invoke 到达本节点后走本地 handle_tool_call
                     // 完整 dispatch 瀑布（estop/hidden/Plan/安全 8 层/审批卡；
                     // confirm=required 资金单在审批点阻塞、超时自动拒——远程
@@ -746,7 +666,7 @@ pub(crate) async fn run_runtime(
             auditor.set_approval_manager(adapter.clone());
             // Bridge the same approval manager to `skill_manage` write approval.
             *shared_resources.approval_slot.write() = Some(adapter.clone());
-            // P2: bridge the same approval manager to the agent's memory write/forget
+            // bridge the same approval manager to the agent's memory write/forget
             // gate — agent memory_store/forget now pop up for approval, never
             // bypassed by YOLO/auto. No-op if no memory executor was stashed.
             // BUG-20261204-046：memory 功能关闭（memory_manager None）时 executor
@@ -759,12 +679,12 @@ pub(crate) async fn run_runtime(
                 agent_loop
                     .set_memory_approval_gate(Arc::new(GatewayMemoryGate::new(adapter.clone())));
             }
-            // M7: dashboard 审批卡的响应端点经 AgentLoop 的 responder 槽触达
+            // dashboard 审批卡的响应端点经 AgentLoop 的 responder 槽触达
             // （nemesis-web approval handler 读 agent_loop.approval_responder()）。
             // BUG-20261108-012 横向收尾：经 adapter wire（stash + 打当前
             // loop）——loop 重建路径由 start() 重放，重启后审批卡照常可答。
             agent_adapter.wire_approval_responder(responder);
-            // WS4（P13）：技能装前审批门 bind 真身——web_server AppState 里的
+            // 技能装前审批门 bind 真身——web_server AppState 里的
             // LateWebSkillsGate（gateway.rs set_skills_install_gate 注入）经此
             // 挂上同一 web_mgr，技能安装卡与 auditor 审批共用 respond 通路。
             if let Some(gate) = skills_install_gate.as_ref() {
@@ -779,11 +699,11 @@ pub(crate) async fn run_runtime(
                 gate.bind(web_mgr.clone());
                 info!("[Gateway] plugin install approval gate bound (W5-3)");
             }
-            // X2 (U8 refinement)：interactive-approval reachability 进
+            // (refinement)：interactive-approval reachability 进
             // Runtime Policy 快照——已并入 wire_approval_responder（当前
             // loop 与重建重放同源设置）。
             info!("[Gateway] Approval manager wired (dashboard web approval, M7)");
-            // L07（2026-11-01）：审批卡 estop 挂点——急停触发时全部未决卡
+            // （2026-11-01） 审批卡 estop 挂点——急停触发时全部未决卡
             // 立即关闭（等待方收到拒绝裁决、前端摘卡、台账留 orphaned 痕），
             // 不再挂满超时窗口。watch 订阅单点覆盖全部触发入口（WSAPI /
             // CLI /api/internal / 托盘菜单）；结构照抄上方 question broker
@@ -855,7 +775,7 @@ pub(crate) async fn run_runtime(
                     }
                 });
             }
-            // L06 复核点③（2026-11-01）：凭据卡 estop 挂点——急停触发时全部
+            // 复核点③（2026-11-01）：凭据卡 estop 挂点——急停触发时全部
             // 在途凭据索要卡立即关闭（等待方收 Denied、前端摘卡），不再挂满
             // 300s 超时窗口；清理只送裁决不落 vault。broker 槽在 init_agent
             // 先于本函数装好（headless 不装 → current() None = 优雅跳过）。
@@ -891,7 +811,7 @@ pub(crate) async fn run_runtime(
                     });
                 }
             }
-            // L9 selfupdate：两段式 apply/download 编排器装配（selfupdate
+            // selfupdate：两段式 apply/download 编排器装配（selfupdate
             // implies security）。审计链走 security_plugin；estop 同源；
             // 确认在 Dashboard 侧完成（审批卡已退役——v4 签名验签是安全闸）。
             // WSAPI selfupdate.* 与 /api/internal selfupdate_apply 都从
@@ -988,7 +908,7 @@ pub(crate) async fn run_runtime(
                     }
                 });
             }
-            // P5: guardian judge attach — `guardian_mode` 闸（2026-09-16
+            // guardian judge attach — `guardian_mode` 闸（2026-09-16
             // 无上下文 LLM 命令审计，用户拍板默认 off：LLM 审计耗时且贵，
             // 是双刃剑）。off/空/未知值 = 不装配 judge（零 LLM 成本，连旧
             // CRITICAL 审也不跑）；critical = 旧 CRITICAL 全审；high =
@@ -1019,6 +939,13 @@ pub(crate) async fn run_runtime(
                     );
                 }
             }
+
+            // 批 2（2026-12-06 类目化）：出侧语义审查器装配已下沉
+            // `bridges::attach_output_reviewer`（开关闸 / lane resolve /
+            // 类目组装单一归宿），由 agent_factory 两工厂在 build_agent_loop
+            // security 装配段调用——gateway 本地 loop 同经工厂装配，此处
+            // 不再重复 attach（审查器消费是 plugin 读时取用，装配先后
+            // 无关正确性）。
         }
     }
 
@@ -1027,7 +954,7 @@ pub(crate) async fn run_runtime(
     // server 已 start，无法走 set_* 注入链；loop 订阅 bus 不变量在 post_agent
     // 时点同样满足）。
 
-    // W7：插件工具面热装 hook——WSAPI wasm.install/uninstall/enable/disable
+    // 插件工具面热装 hook——WSAPI wasm.install/uninstall/enable/disable
     // 成功后经此把工具同步进**当前** AgentLoop 注册表（启动装载走
     // agent_factory 8c 的 register_plugin_tools，两路共用同一桥类型与操作
     // 类型映射）。捕获 loop 持有器（与 AppState 同一 Arc，agent 重启自动
@@ -1075,6 +1002,8 @@ pub(crate) async fn run_runtime(
                 for name in &stale {
                     loop_arc.remove_plugin_tool(name);
                     nemesis_security::types::undeclare_tool_operation(name);
+                    // （实例级权限）对称撤销资源实例声明（重装=重声明）。
+                    nemesis_security::types::undeclare_tool_resource(name);
                 }
                 if !ev.add {
                     if !stale.is_empty() {
@@ -1126,6 +1055,13 @@ pub(crate) async fn run_runtime(
                 {
                     nemesis_security::types::declare_tool_operation(&actual, op);
                 }
+                // （实例级权限）配套声明资源实例身份 `plugin:<slug>`——
+                // ABAC 规则 resource 约束按此匹配（与启动装载同源，见
+                // plugin_bridge::register_plugin_tools）。
+                nemesis_security::types::declare_tool_resource(
+                    &actual,
+                    &format!("plugin:{}", ev.slug),
+                );
                 info!("[WasmPlugin] tool hot-registered: {actual}");
                 // 接管面对账：enable/升级装载后按 manifest 声明 wrap 对应
                 // 内置工具（幂等——已在管则只翻开关位）。
@@ -1194,13 +1130,13 @@ pub(crate) async fn run_runtime(
         ));
     }
 
-    // F7（devtool-upgrade 阶段 5）：question 工具的 Dashboard 提问 broker。
+    // （devtool-upgrade 阶段 5） question 工具的 Dashboard 提问 broker。
     // 与审批不同，提问是交互动作不是安全动作——不依赖 security feature，
     // 无 cfg 门（gateway 跑起来就有 Dashboard，提问天然可答）。broker 同时
     // 扮演两个角色：question 工具的阻塞端（SharedResources.question_slot，
     // SharedToolConfig 建槽时已克隆同一 Arc，此处晚填即生效）+ WSAPI
     // question.respond/pending 的响应端（AgentLoop responder 槽）。
-    // J5（devtool-upgrade 阶段 6）：同一 Arc 再挂 AgentLoop asker 槽——
+    // （devtool-upgrade 阶段 6） 同一 Arc 再挂 AgentLoop asker 槽——
     // doom-loop escalation 审批卡（agents.doom_loop_approval，默认关）与
     // question 工具共用同一提问通路与作答 UI，不新造审批协议。
     {
@@ -1212,7 +1148,7 @@ pub(crate) async fn run_runtime(
         // ——loop 重建路径由 start() 重放，重启后 question.respond /
         // doom-loop escalation 审批卡照常可达。
         agent_adapter.wire_question_broker(broker.clone(), broker.clone());
-        // B39：启动缺 key 主动提问——检测在装配期（默认模型条目在
+        // 启动缺 key 主动提问——检测在装配期（默认模型条目在
         // model_list 里存在且解析出的 api_key 空；yaml:/vault: 引用已解
         // 引用），发问延后到 broker 就绪（本块已接线）异步发出。表单形态
         // 单可选 api_key 字段，timeout_secs=0 永不超时（estop 经上方
@@ -1428,7 +1364,7 @@ pub(crate) async fn run_runtime(
                         allow_downgrade,
                         force,
                     } => {
-                        // L9：CLI `nemesisbot selfupdate apply` 经 /api/internal
+                        // CLI `nemesisbot selfupdate apply` 经 /api/internal
                         // 落到这里——受理后 spawn 九步编排（pending 下载 +
                         // v4 验签 + staging 全程分钟级，不能占住监听）。成功路径 apply
                         // 内部已 spawn 新版本并自带优雅停机线程，此处不再动
@@ -1493,7 +1429,7 @@ pub(crate) async fn run_runtime(
         }
     }
 
-    // T8（多模态 goal 2026-09-03）：uploads 暂存目录 TTL 清扫（启动扫一次 +
+    // （多模态 goal 2026-09-03） uploads 暂存目录 TTL 清扫（启动扫一次 +
     // 每 6 小时一次，7 天 TTL）。uploads 是 temp 语义；被清扫文件的历史引用
     // 由 T6 水合层诚实降级 `[图片已失效]`，不依赖此处。路径唯一真相源
     // nemesis-path resolve_uploads_dir_in_workspace。
@@ -1502,7 +1438,7 @@ pub(crate) async fn run_runtime(
     );
     info!("[Gateway] uploads TTL sweeper started (7d TTL, 6h interval)");
 
-    // M7/M8（2026-10-27 整改批次三）：logs 十六族统一 TTL 清扫（session_logs /
+    // （2026-10-27 整改批次三） logs 十六族统一 TTL 清扫（session_logs /
     // boundary / request_logs / terminal / event_ledger / trash + 2026-11-06
     // 三轮横扫补 gateway / cluster_logs / eval / capture / dreaming /
     // calibration / deliveries / heartbeat / ziwei / exec_checkpoints；
@@ -1515,14 +1451,14 @@ pub(crate) async fn run_runtime(
     // 无需重启（此前装配期快照，改键永不生效且 UI 无提示）。
     crate::logs_sweeper::spawn_logs_sweeper(crate::common::config_path(&home));
 
-    // B38（2026-11-08 七轮调研落地批次②）：残留会话组归档提示 sweep——
+    // （2026-11-08 七轮调研落地批次②） 残留会话组归档提示 sweep——
     // 灰组（项目已移除）/ inactive 组（注册表在、项目目录消失）纯扫描 +
     // 报告（logs/maintenance/session-groups.json 滚动覆盖）+ 有残留 WARN，
     // 零删除（会话是用户数据，处置由用户显式进行）。启动扫一次 + 每 6h
     // 一拍，与 logs/uploads sweeper 同拍。
     crate::session_group_sweeper::spawn_session_group_sweeper();
 
-    // M6（2026-10-27 整改批次五）：checkpoint gc 周期拍（第二触发点；第一
+    // （2026-10-27 整改批次五） checkpoint gc 周期拍（第二触发点；第一
     // 触发点在 truncate_from_scoped 后）。默认关（checkpoint.gc.enabled），
     // 关 = 不装配线程零触碰。6h 与 uploads/logs 同拍；gc 内部并发互斥 +
     // 失败零破坏。项目 loop 的影子库只吃 truncate 触发（周期拍只挂主
@@ -1546,9 +1482,9 @@ pub(crate) async fn run_runtime(
             .unwrap_or_else(|e| warn!("[Gateway] checkpoint gc sweeper 启动失败（仅周期拍缺位，truncate 触发仍在）: {e}"));
     }
 
-    // B11（2026-10-18 snooze）：暂停会话到期唤醒 sweeper（每 10s 扫 meta
+    // （2026-10-18 snooze） 暂停会话到期唤醒 sweeper（每 10s 扫 meta
     // sidecar；到期摘标记 + 注入恢复 system 行 + 事件广播）。
-    // L22（2026-11-03 snooze 排队）：装配重放 hook——摘标记后把 `.pending`
+    // （2026-11-03 snooze 排队） 装配重放 hook——摘标记后把 `.pending`
     // sidecar 里的暂停期消息逐条注入该会话归属 loop。三臂解析与 web
     // resolve_session_loop 同序（agents → projects → 主槽；直接取 bridge
     // getter 免造 RequestContext）。注入走 loop 私有入站通道
@@ -1873,6 +1809,10 @@ pub(crate) async fn run_runtime(
         // BUG-20261118-096：托盘入口与 CLI/Dashboard 同款落审计链（source=tray
         // 区分入口）；审计链未启用 = append None（内部 warn），tracing 兜底。
         let estop_engage = Arc::clone(&shared_resources.estop);
+        // 审计链句柄与其消费块随 security（security_plugin 绑定挂 security
+        // cfg——批 0 四组合矩阵实捕：desktop × security-off 组合下此处
+        // E0425）。security-off = 无审计链，托盘 estop 只走 tracing。
+        #[cfg(feature = "security")]
         let tray_audit_engage = security_plugin.clone();
         // 用户行为学习信号（复查 2026-11-24）：托盘入口与 WSAPI/CLI 同款落
         // signals.jsonl（复用 nemesis-web 单点实现；forge feature 闸，裁掉
@@ -1898,6 +1838,7 @@ pub(crate) async fn run_runtime(
                 Some(&tray_estop_ws),
                 "engage",
             );
+            #[cfg(feature = "security")]
             if let Some(plugin) = tray_audit_engage.as_ref()
                 && plugin
                     .append_direct_audit_event(
@@ -1919,6 +1860,7 @@ pub(crate) async fn run_runtime(
         }));
 
         let estop_release = Arc::clone(&shared_resources.estop);
+        #[cfg(feature = "security")]
         let tray_audit_release = security_plugin.clone();
         tray.set_on_release(Box::new(move || {
             estop_release.release();
@@ -1928,6 +1870,7 @@ pub(crate) async fn run_runtime(
                 Some(&tray_release_ws),
                 "release",
             );
+            #[cfg(feature = "security")]
             if let Some(plugin) = tray_audit_release.as_ref()
                 && plugin
                     .append_direct_audit_event(
@@ -2024,7 +1967,7 @@ pub(crate) async fn run_runtime(
     cron_service.lock().unwrap().stop();
     info!("[Gateway] Cron scheduler stopped");
 
-    // W6（2026-10-25 加固）：优雅
+    // （2026-10-25 加固） 优雅
     // 停机 drain——先关入口（draining 闸：外部通道新消息诚实回执，内部
     // 通道静默丢），再有界等在途 turn 归零，然后才 teardown。超时明示
     // 在途数后照常强制收尾（下方 agent_adapter.stop() 会 abort 余量）。
@@ -2204,7 +2147,7 @@ pub(crate) async fn run_runtime(
     agent_adapter.stop().ok();
     // L6++：项目常驻 loop 收尾（镜像主 agent stop：摘表 + stop + abort 任务）。
     projects_manager.stop_all();
-    // G1：自建 agent 常驻 loop 收尾（同款摘表 + stop + abort；manager 槽
+    // 自建 agent 常驻 loop 收尾（同款摘表 + stop + abort；manager 槽
     // 现取——teardown 点无局部句柄，未装配形态自然跳过）。
     if let Some(lm) = crate::agents::manager().and_then(|m| m.loop_manager()) {
         lm.stop_all();

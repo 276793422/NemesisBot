@@ -21,6 +21,7 @@ fn cov_rule(op: &str, pattern: &str) -> ApprovalRule {
         pattern: pattern.to_string(),
         action: "allow".to_string(),
         created_at: "2026-09-25T00:00:00Z".to_string(),
+        scope: None,
     }
 }
 

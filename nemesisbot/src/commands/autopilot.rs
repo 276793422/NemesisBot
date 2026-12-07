@@ -125,7 +125,7 @@ fn print_autopilot(ap: &nemesis_board::Autopilot) {
         "#{} [{}] [{}] {} — cron `{}` 标题 `{}` 目标 {}（{}；最近运行: {last_run}）{}",
         ap.id,
         if ap.enabled { "启用" } else { "停用" },
-        // B34 触发模式显示（D3：新规则默认影子）。
+        // 触发模式显示（D3：新规则默认影子）。
         if ap.mode == AUTOPILOT_MODE_SHADOW {
             "影子"
         } else {
@@ -180,7 +180,7 @@ pub fn run(action: AutopilotAction, local: bool) -> Result<()> {
             // 表达式在写 store 前拒绝，与 WSAPI 同一校验单点。
             nemesis_web::handlers::board::validate_autopilot_schedule(&cron, !disabled)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            // D3 拍板：新规则默认影子起步，显式 --live 才直上全真。
+            // 拍板：新规则默认影子起步，显式 --live 才直上全真。
             let mode = if live {
                 AUTOPILOT_MODE_LIVE
             } else {
@@ -238,7 +238,7 @@ pub fn run(action: AutopilotAction, local: bool) -> Result<()> {
             let eff_enabled = old.enabled;
             nemesis_web::handlers::board::validate_autopilot_schedule(&eff_cron, eff_enabled)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            // B34 模式切换（影子⇄全真双向；不提供 = 不改）。
+            // 模式切换（影子⇄全真双向；不提供 = 不改）。
             let mode = match (live, shadow) {
                 (true, true) => {
                     return Err(anyhow::anyhow!("--live 与 --shadow 互斥，一次只切一个方向"));
@@ -317,7 +317,7 @@ pub fn run(action: AutopilotAction, local: bool) -> Result<()> {
         }
         AutopilotAction::Run { id } => {
             let ap = store.get_autopilot(id).map_err(err)?;
-            // B34：影子留痕落 `<workspace>/logs/autopilot_shadow/`——gateway
+            // 影子留痕落 `<workspace>/logs/autopilot_shadow/`——gateway
             // 启动时已装配工作区根，CLI 手跑此前缺位，这里补装（幂等，
             // 重复装配保留首份；未装 = 影子只留看板评论不留本地文件）。
             {

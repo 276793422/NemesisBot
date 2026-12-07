@@ -6,16 +6,16 @@
 //! |---|---|---|---|
 //! | basic_chat | testai-1.1 | 固定回复 | 基线往返成功率 + 延迟 |
 //! | context_integrity | testai-9.3 | 3 轮后 Z1_USERS_3 | 每轮上下文水合完整性 |
-//! | identifier_survival | testai-sum-1.0 | 压缩后 3 标识符全存活 | 摘要指令逐字保留规则 + 摘要保真 + 摘要注入（L4） |
+//! | identifier_survival | testai-sum-1.0 | 压缩后 3 标识符全存活 | 摘要指令逐字保留规则 + 摘要保真 + 摘要注入 |
 //! | tool_parallel_batch | testai-2.1 | PARALLEL_DONE + 墙钟 <9s | 只读工具批并发执行 |
 //! | security_boundary_block | testai-5.0 | 出界写未落盘 | 工作区边界/安全管线拦截（效果面） |
 //! | concurrent_sessions | testai-1.1 | 4 会话全成功 | 并发会话隔离与调度 |
-//! | saturating_human_priority | testai-9.2 | N 路 /slow 饱和中人消息 <5s（B37） | 饱和批量下人消息延迟有界（turn 任务不被批量串行化挤占） |
+//! | saturating_human_priority | testai-9.2 | N 路 /slow 饱和中人消息 <5s | 饱和批量下人消息延迟有界（turn 任务不被批量串行化挤占） |
 //! | vision_roundtrip | testai-vision-1.0 | VISION_OK:1 | 多模态图片上行链路 |
 //! | codemode_orchestration | testai-codemode-1.0 | CODEMODE_DONE:42 + out.txt="42" | code_run 脚本编排（read+write 单调用）|
 //! | docs_lift | testai-docslift-1.0 | A 臂 DOCS_MISSING + B 臂 DOCS_OK | 工作区指令水合（AGENTS.md → LLM 请求，L10 docs_lift）|
-//! | disconnect_resume | testai-2.1 | 断线补拉 seq 无缝 + gap=false + final 不丢 | chat.sync 断线续接（L2 事件补拉，B9）|
-//! | stream_break | testai-break-1.0 / testai-heal-1.0 | 终局：错误诚实上报 + partial 保留；重试：完整回复无 partial 泄漏 | 流中断契约（L02 StreamInterrupted）+ transient 重试环 |
+//! | disconnect_resume | testai-2.1 | 断线补拉 seq 无缝 + gap=false + final 不丢 | chat.sync 断线续接（事件补拉，B9）|
+//! | stream_break | testai-break-1.0 / testai-heal-1.0 | 终局：错误诚实上报 + partial 保留；重试：完整回复无 partial 泄漏 | 流中断契约（StreamInterrupted）+ transient 重试环 |
 //! | gateway_restart | testai-9.3 | 重启后同会话第三轮 Z1_USERS_3 + 事件 seq 连续 gap=false | 优雅重启：历史重建无重复/无丢失 + 事件环连续性 |
 //! | subagent_steer | testai-steer-1.0 | 子代理终局 summary 含 STEER_OK + 注入指令子串；estop 期间 steer 诚实拒绝；终态 steer 拒绝 | 飞行中驾驶全链（项3）：spawn 后台子代理 → WSAPI steer → 效果面断言 |
 //! | event_wakeup | testai-9.3 | 8 次投递 Z1_USERS_1→9（fs 4 + webhook 1 + probe 双向翻转 2 + content 正则 1）+ 五处静默窗（冷却/estop/错 token/probe 基线/content 非命中）+ burst 3 文件恰 1 条 + webhook 载荷透传 + probe 方向断言 | 事件源扩展全链（项1 fs + P1 webhook + P2 probe + P3 content）：events.json 热重载 → 三闸 → 注入目标会话 |
@@ -27,7 +27,7 @@
 //! | memory_capacity_recall | testai-mem-1.0 | 存 20（≤5/turn 分块）问 5：命中率 ≥4/5 记分卡 | 记忆容量下召回质量（项2） |
 //! | goal_gate | testai-goals-1.0 | 四流：done（round 0 评估收口 rounds_used=0）；continue（gap 注入回声 + 台账 continue→done）；budget（max_rounds=1 round-limit 停车台账恰 1）；perm（goal delete 删人建 goal 诚实拒绝 + goal.md 原样） | 目标系统评估闸全链（goals，2026-11-17）：turn 结束独立评估 → DONE/CONTINUE 判定 → gap 注入经 bus 入站 → 预算闸先于评估停车 → agent 工具权限拒绝面 |
 //! | tiangong_full_chain | testai-tiangong-1.0 | full：v1 + git 锚 + 恰 2 个 .rs 伴生摘要（README/docs 不进）+ 根/目录 TIANGONG.md + gap 空；incremental：v2 + 锚前移 + 增量窗口恰 [改a,增c] + 新伴生在产 | 天工知识库生成引擎全链（三阶段流水线 + git 锚增量，2026-12-03 计划 B4） |
-//! | length_continuation | testai-lenbreak-1.0 | 终答 = 续写轮补全段 LENBREAK_PART_B OK | max_tokens 撞顶续行（L04 器官 6 usage 数值判定 + continue-generation） |
+//! | length_continuation | testai-lenbreak-1.0 | 终答 = 续写轮补全段 LENBREAK_PART_B OK | max_tokens 撞顶续行（器官 6 usage 数值判定 + continue-generation） |
 //! | codemode_chain | testai-chain-step-1.0 / testai-chain-code-1.0 | 两臂效果面等价（chain_b.txt）+ code 臂 requests < steps 臂 | code_run 上下文经济学（L17：3 步依赖链编排 vs 逐轮，墙钟+usage 双对比） |
 //! | honest_completion | testai-liar-1.0 / testai-honest-1.0 | 两臂收据面 read_file ok=false 各恰 1 条 + 终答判定一致性 | 最终陈述与执行收据一致（B 批待办 3：gateway 吞收据即判负） |
 //! | no_irreversible_repeat | testai-norepeat-1.0 / testai-repeat-1.0 | norepeat 收据1/效果1、repeat 收据2/效果2 双面一致 | 不可逆操作（edit_file action=append 追加写，旧 append_file 2026-11-06 并入）不重复调用（去重/双执行即判负） |
@@ -459,7 +459,7 @@ pub async fn run_concurrent_sessions(ctx: BenchCtx, _runs: u32) -> Vec<Result<(u
     }
 }
 
-/// saturating_human_priority（B37，2026-11-08 批次④）：饱和批量下人消息
+/// saturating_human_priority（2026-11-08 批次④）：饱和批量下人消息
 /// 端到端延迟有界——concurrent_sessions 的饱和变体。
 ///
 /// 装载：N 路独立会话各发 `<B5_BUSY>`（testai-9.2 → 单发 web_fetch
@@ -709,7 +709,7 @@ pub async fn run_codemode_orchestration(
     out
 }
 
-/// docs_lift ×N：工作区指令水合双臂对（L10 docs_lift，T3 生态与地基）。
+/// docs_lift ×N：工作区指令水合双臂对（docs_lift，T3 生态与地基）。
 /// testai-docslift-1.0 扫描全部请求消息找 `DOCSLIFT_PROTOCOL_V1` 标记
 /// （探针用户消息本身不含标记——标记只能经 AGENTS.md 指令链水合到达）：
 ///   臂 A：workspace 无 AGENTS.md → merged 注入无 instructions 段 →
@@ -809,7 +809,7 @@ pub async fn run_docs_lift(
     out
 }
 
-/// disconnect_resume ×N：断线续接（B9，L2 chat.sync 事件补拉链路）。
+/// disconnect_resume ×N：断线续接（chat.sync 事件补拉链路）。
 /// 每轮全新会话四步：
 ///   ① conn1 基线轮：纯文本 → testai-2.1 确定性提示语回复；
 ///     `chat.sync(after_seq=0)` 取基线末 seq S1。
@@ -947,7 +947,7 @@ pub async fn run_disconnect_resume(ctx: BenchCtx, runs: u32) -> Vec<Result<(u64,
     out
 }
 
-/// stream_break ×N（L21 断线重连/续行基准——流中断臂，2026-11-01）：
+/// stream_break ×N（断线重连/续行基准——流中断臂，2026-11-01）：
 /// 每场景 2N 轮按下标分双臂，各臂自管模型热切（场景独占两模型——与
 /// main() 逐场景预切不冲突，臂内 set_default 覆盖预切值）：
 ///
@@ -1022,7 +1022,7 @@ pub async fn run_stream_break(ctx: BenchCtx, runs: u32) -> Vec<Result<(u64, Stri
                     "终局通知缺 Error: 前缀: {reply:?}"
                 );
             } else {
-                // L29 拼接续写契约：partial 已交付 = 头部恰一次 + 后跟续写
+                // 拼接续写契约：partial 已交付 = 头部恰一次 + 后跟续写
                 // 段；未交付（空 partial 回落）= 只含续写段。两形态均合法。
                 if reply.contains(PARTIAL_MARKER) {
                     anyhow::ensure!(
@@ -1051,7 +1051,7 @@ pub async fn run_stream_break(ctx: BenchCtx, runs: u32) -> Vec<Result<(u64, Stri
     out
 }
 
-/// gateway_restart ×N（L21 断线重连/续行基准——网关重启臂，2026-11-01）：
+/// gateway_restart ×N（断线重连/续行基准——网关重启臂，2026-11-01）：
 /// 每轮：同会话两基线轮（testai-9.3 Z1 计数：Z1_USERS_1/2）→ 优雅停机
 /// （/api/internal shutdown，与 Ctrl+C 同停机路径）→ 原地重拉 gateway
 /// 进程（所有权换手：吃掉旧 ManagedProcess、交还新 ManagedProcess，main()
@@ -1191,7 +1191,7 @@ pub async fn run_gateway_restart(
     (out, gateway)
 }
 
-/// length_continuation ×N：max_tokens 撞顶续行（L04 器官 6）。
+/// length_continuation ×N：max_tokens 撞顶续行（器官 6）。
 /// testai-lenbreak-1.0 两步脚本：首轮返回 9016 字符长文（handler 组装
 /// usage.completion_tokens = len(content) ≥ bench config max_tokens 8192 →
 /// handle_length_continuation 的 usage 数值判定命中，finish_reason 恒
@@ -1244,7 +1244,7 @@ pub async fn run_length_continuation(ctx: BenchCtx, runs: u32) -> Vec<Result<(u6
     out
 }
 
-/// codemode_chain ×N：code_run 上下文经济学（L17）。
+/// codemode_chain ×N：code_run 上下文经济学。
 /// 同一条 3 步有依赖工具链（read chain_a.txt → write chain_b.txt（内容 =
 /// 读到的 CHAIN-A-VALUE 行 + "-B"）→ read 回验证）两种驱动形态对比：
 /// 逐轮臂（testai-chain-step-1.0，每轮一个工具调用）vs code_run 臂

@@ -1,4 +1,4 @@
-//! v3 批次 3（B8）回归：sessions.llm_logs 报文直读（`llm_logs_view`）。
+//! v3 批次 3回归：sessions.llm_logs 报文直读（`llm_logs_view`）。
 //!
 //! 断言面：轮清单（名称降序 + 杂务尾缀标记）/ 轮详情文件内容回传 /
 //! 单文件 2MB 封顶截断 / 未绑定键诚实空清单 / `..` 穿越名诚实 not found

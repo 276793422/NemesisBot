@@ -49,11 +49,11 @@ fn content_length_missing_is_err() {
     assert!(extract_content_length("Content-Length: notanumber\r\n\r\n").is_err());
 }
 
-// --- F43 响应体预分配上限 ---
+// --- 响应体预分配上限 ---
 
 #[test]
 fn http_body_cap_rejects_overshoot_semantics() {
-    // F43（2026-11-16 八审）：cdp_http_raw 按 Content-Length 一次性预分配
+    // （2026-11-16 八审） cdp_http_raw 按 Content-Length 一次性预分配
     // body——谎报的端点可触发巨量分配。上限 16MiB（正常 /json/list 数百
     // KB 的 50 倍余量）；超限语义 = 诚实报错不分配（检查在 cdp_http_raw
     // 内，此处锁常量量级防手滑改成 usize::MAX）。

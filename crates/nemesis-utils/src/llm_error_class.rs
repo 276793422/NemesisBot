@@ -67,7 +67,7 @@ pub fn classify_llm_error(error_msg: &str) -> Option<LlmErrorClass> {
         return Some(LlmErrorClass::Timeout);
     }
 
-    // B29/D1（2026-11-06）上下文溢出文案族：高特异性短语，先于 image 维度
+    // （2026-11-06） 上下文溢出文案族：高特异性短语，先于 image 维度
     // 与状态码判定——400+overflow body 由 from_status 包成
     // Unknown{message: "status 400: <body 前 200 字>"}，body 在 message 里，
     // 文案族对 message 匹配照常命中，状态码与文案两条路同判。归
@@ -565,7 +565,7 @@ pub fn is_session_scoped_block(msg: &str) -> bool {
     MARKERS.iter().any(|p| m.contains(p))
 }
 
-/// 上下文溢出（prompt 超出模型窗口）文案族判定（B29/D1 2026-11-06）。
+/// 上下文溢出（prompt 超出模型窗口）文案族判定（2026-11-06）。
 ///
 /// 单一真相源：loop 层词表臂（recovery，D2 接线挂协调窗）与 providers 层
 /// 分派表（`classify_error` / `classify_message_error`）共用本函数。大小写

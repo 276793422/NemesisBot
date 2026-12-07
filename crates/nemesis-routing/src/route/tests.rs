@@ -1957,7 +1957,7 @@ fn test_bug_20261129013_composite_peer_guild_requires_both() {
 }
 
 /// guild+team 复合绑定：任一维漂移都不得命中（旧实现 P3 忽略 team、
-/// P4 忽略 guild——b/c 两臂分别从 guild 级/team 级漏进来）。
+/// 忽略 guild——b/c 两臂分别从 guild 级/team 级漏进来）。
 #[test]
 fn test_bug_20261129013_composite_guild_team_requires_both() {
     let resolver = bug013_resolver(AgentBinding {
@@ -2028,7 +2028,7 @@ fn test_bug_20261129013_composite_satisfied_via_parent_peer() {
         match_guild_id: Some("guild-111".to_string()),
         match_team_id: None,
     });
-    // 直接 peer 是 bob（P1 不中），parent peer 是 alice（P2 命中），
+    // 直接 peer 是 bob（不中），parent peer 是 alice（命中），
     // guild 也在场且匹配 → binding.peer.parent。
     let hit = resolver.resolve(&bug013_input(
         Some(("user", "bob")),

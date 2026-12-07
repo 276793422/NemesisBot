@@ -290,6 +290,7 @@ fn deny_rs_plugin() -> nemesis_security::pipeline::SecurityPlugin {
             pattern: "*.rs".to_string(),
             action: "deny".to_string(),
             comment: "test: deny rs file refs".to_string(),
+            ..Default::default()
         }],
         ..Default::default()
     })

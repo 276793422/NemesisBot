@@ -1,4 +1,4 @@
-//! setup —— 配置期引擎 SetupManager（M3，总控 §5.1 / `docs/PLAN/2026-10-23_紫微系统M3配置期引擎技术方案.md`）。
+//! setup —— 配置期引擎 SetupManager（总控 §5.1 / `docs/PLAN/2026-10-23_紫微系统M3配置期引擎技术方案.md`）。
 //!
 //! 六步向导的 bot 侧状态机：选目标 → 快照 → 分析 → 候选/差分 → 标注 → 提交。
 //! 分析计算全在 [`nemesis_ziwei_rev`]（纯函数、进程无关）；本模块只做编排：
@@ -7,7 +7,7 @@
 //! draft 纪律（不走 `ProfileStore::save`）：draft 允许中途形态（tools 空、
 //! functions 空），全量校验只在 commit 时跑；commit = validate → 迁移到
 //! `workspace/ziwei/profiles/<id>/`（ProfileStore 写 profile.json + anchors.json）
-//! → setup 快照迁移到 profile 名下（M5 找回消费）→ 删 draft 目录。
+//! → setup 快照迁移到 profile 名下（找回消费）→ 删 draft 目录。
 //!
 //! 单向导会话：同一 gateway 进程同时只允许一个活跃 draft（`select_target`
 //! 幂等拒绝）。状态在内存；gateway 重启后 draft 目录仍在——`analyze` 可重算
@@ -102,16 +102,16 @@ struct AnalysisCache {
     exports: Vec<pe::Export>,
     /// .pdata 异常表（None = 无该数据目录；pe 查询/pdata 对账消费）。
     pdata: Option<Vec<(u32, u32)>>,
-    /// CFG 合法间接调用目标表（B2 存表；v2 池 vtable 先验，查询面暂不暴露）。
+    /// CFG 合法间接调用目标表（存表；v2 池 vtable 先验，查询面暂不暴露）。
     #[allow(dead_code)] // v2 池消费（summary 对账面已用界内计数）
     cfg_funcs: Vec<u32>,
-    /// TLS 回调 RVA（B2；None = 目录缺席；pe tls 查询消费）。
+    /// TLS 回调 RVA（None = 目录缺席；pe tls 查询消费）。
     tls_callbacks: Option<Vec<u32>>,
-    /// Debug 目录（B2；PDB 路径白送语义；pe debug 查询消费）。
+    /// Debug 目录（PDB 路径白送语义；pe debug 查询消费）。
     debug: Option<pe::DebugInfo>,
-    /// Rich 头工具链指纹（B2；pe rich 查询消费）。
+    /// Rich 头工具链指纹（pe rich 查询消费）。
     rich: Option<pe::RichInfo>,
-    /// 重定位表（B2 存表；v2 池 vtable 扫描先验，查询面不暴露）。
+    /// 重定位表（存表；v2 池 vtable 扫描先验，查询面不暴露）。
     #[allow(dead_code)] // v2 池消费
     relocs: Option<pe::RelocTable>,
     #[allow(dead_code)] // M5 找回实装时消费（rescan 需要 arch）
@@ -603,14 +603,14 @@ impl SetupManager {
         let set = funcs::recover(arch, &img, &seeds, &sled_seeds, bounds);
         let mut imports = pe::parse_imports_file(&exe_file, &img.pe).unwrap_or_default();
         // 延迟导入并入同形清单：xref 的 call [iat] 归因与 import_dlls 计数
-        // 自动覆盖 dd[13]（B2 失名补全）。
+        // 自动覆盖 dd[13]（失名补全）。
         let delay = pe::parse_delay_imports_file(&exe_file, &img.pe).unwrap_or_default();
         imports.extend(delay);
         let idx = xref::build(&img, &set, &imports);
         let reverse = xref::build_reverse(&idx, &set);
         let crt = crtsigs::fold(&img, &set, &imports);
 
-        // B2 目录解析面（缓存进 AnalysisCache；pe tls/debug/rich 查询与
+        // 目录解析面（缓存进 AnalysisCache；pe tls/debug/rich 查询与
         // v2 池消费）。pdata/exports 单独取全量清单（对账与 pe 查询要
         // 未过滤形态——供给器里那份是界内过滤后的）。
         let exports = pe::parse_exports_file(&exe_file, &img.pe).unwrap_or_default();
@@ -632,7 +632,7 @@ impl SetupManager {
                 .collect::<std::collections::BTreeSet<u32>>()
                 .len()
         });
-        // CFG 对账（B2）：CFG 表声明为合法间接调用目标的界内起点数 vs
+        // CFG 对账：CFG 表声明为合法间接调用目标的界内起点数 vs
         // discovered——guard:cf 目标上两者应高度一致，差值即漏网线索。
         let cfg_funcs_inb = cfg_funcs
             .iter()
@@ -806,7 +806,7 @@ impl SetupManager {
         self.with_analysis(workspace, f).and_then(|r| r)
     }
 
-    // ── 查询面（B1 计划 §2/§3 Phase B）：只读、无审批、有界返回 ─────────
+    // ── 查询面（计划 §2/§3 Phase B）：只读、无审批、有界返回 ─────────
 
     /// disasm：函数体反汇编投影（体内地址自动按起点 + 注记；无主地址诚实报错）。
     pub fn query_disasm(
@@ -1905,7 +1905,7 @@ impl SetupManager {
             .get("note")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        // B4：参数签名（LLM 推断的参数数/类型/描述——define_tool/call_fn 消费）。
+        // 参数签名（LLM 推断的参数数/类型/描述——define_tool/call_fn 消费）。
         let params_in = data.get("params").and_then(|v| v.as_array());
         let args: Vec<ArgSpec> = match params_in {
             None => Vec::new(),
@@ -2328,7 +2328,7 @@ impl SetupManager {
         // 用户毫无线索（旧实现 `let _`）。
         let mut cleanup_warnings: Vec<String> = Vec::new();
 
-        // setup 快照迁到 profile 名下（M5 找回消费）
+        // setup 快照迁到 profile 名下（找回消费）
         let setup_dir = workspace.join("ziwei").join("setup").join(&info.profile_id);
         let setup_snaps = setup_dir.join("snapshots");
         let target_snaps = store.snapshots_dir(&info.profile_id);
@@ -2764,7 +2764,22 @@ async fn read_addr(
 // ── Toolhelp 目标定位（windows）────────────────────────────────────────
 
 /// 主模块（exe）定位：(base, size, exe_path, module_name)。
-/// Module32FirstW 首条即主可执行模块（Windows Toolhelp 语义）。
+///
+/// 身份核对：以目标进程 PEB 的 `ImageBaseAddress`（内核创建进程时写入的
+/// 初始映像基址，`nemesis_injector::remote_image_base` 单一真相源）为权威
+/// 锚，遍历模块条目取 `modBaseAddr` 与之相等者。「Module32FirstW 首条即
+/// 主模块」只在 loader 完成后成立——启动窗口内快照可能只含一条 ntdll.dll
+/// （内核先映射 ntdll、用户态 loader 尚未把 exe 链入 PEB_LDR_DATA 模块
+/// 表），无条件取首条会把向导误绑到 ntdll（BUG 档
+/// `2026-12-06_ziwei活体select_target可抢入ntdll主模块窗口`：活体测试偶发
+/// import_dlls=0 即此，生产 select_target 对刚启动目标同样可误绑）。
+///
+/// 无匹配 / PEB 不可读 = Err（诚实失败）：活体测试自带 20×250ms 重试循环
+/// 天然兜住；生产 WSAPI 调用方得到可重试的明确错误而非静默绑错。快照成功
+/// ⇒ 权限够（TH32CS_SNAPMODULE 本身要求 PROCESS_QUERY_INFORMATION |
+/// PROCESS_VM_READ），故 OpenProcess 用同组权限不多要新权限。WOW64(x86)
+/// 目标：PEB64.ImageBaseAddress 与 32 位模块快照的 exe 条目 modBaseAddr
+/// 同值，相等匹配跨位数成立。
 #[cfg(windows)]
 pub(crate) fn main_module(pid: u32) -> Result<(u64, u32, String, String), String> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -2772,6 +2787,23 @@ pub(crate) fn main_module(pid: u32) -> Result<(u64, u32, String, String), String
         CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
         TH32CS_SNAPMODULE32,
     };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    };
+
+    let handle =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid) };
+    if handle.is_null() {
+        return Err(format!(
+            "pid {pid} OpenProcess 失败（进程不存在或权限不足）"
+        ));
+    }
+    let want_base = unsafe { nemesis_injector::remote_image_base(handle) }
+        .map_err(|e| format!("pid {pid} PEB ImageBase 读取失败：{e}"));
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    let want_base = want_base?;
 
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
@@ -2782,17 +2814,27 @@ pub(crate) fn main_module(pid: u32) -> Result<(u64, u32, String, String), String
         }
         let mut entry: MODULEENTRY32W = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
-        let mut result = Err("模块枚举为空".to_string());
+        let mut result = Err(format!(
+            "pid {pid} 主模块尚未就绪（PEB 基址 0x{want_base:X} 不在模块表中——进程启动窗口期，稍后重试）"
+        ));
         if Module32FirstW(snap, &mut entry) != 0 {
-            let name = String::from_utf16_lossy(
-                &entry.szModule[..entry.szModule.iter().position(|&c| c == 0).unwrap_or(0)],
-            );
-            let path = String::from_utf16_lossy(
-                &entry.szExePath[..entry.szExePath.iter().position(|&c| c == 0).unwrap_or(0)],
-            );
-            result = Ok((entry.modBaseAddr as u64, entry.modBaseSize, path, name));
+            loop {
+                if entry.modBaseAddr as u64 == want_base {
+                    let name = String::from_utf16_lossy(
+                        &entry.szModule[..entry.szModule.iter().position(|&c| c == 0).unwrap_or(0)],
+                    );
+                    let path = String::from_utf16_lossy(
+                        &entry.szExePath
+                            [..entry.szExePath.iter().position(|&c| c == 0).unwrap_or(0)],
+                    );
+                    result = Ok((entry.modBaseAddr as u64, entry.modBaseSize, path, name));
+                    break;
+                }
+                if Module32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
         }
-        while Module32NextW(snap, &mut entry) != 0 {}
         let _ = CloseHandle(snap);
         result
     }

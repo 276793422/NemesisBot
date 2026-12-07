@@ -955,6 +955,11 @@ pub fn project_dispatch_candidates(
     let peers = cluster.get_online_peers_excluding_self();
     peers
         .iter()
+        // #56 处置联动（W3 批二）：暂停中的 worker 不进派发候选（id/名
+        // 双匹配——集合存派发/处置时的原样字符串，运行时身份是节点 id，
+        // 两族不同源双匹配一次收编）。单一闸点：matcher_candidates 与
+        // 兜底排序全部经本投影，paused 过滤在这里即全派发路径继承。
+        .filter(|p| !cluster.is_paused_node(&p.base.id) && !cluster.is_paused_node(&p.base.name))
         .map(|p| nemesis_board::PeerCandidate {
             id: p.base.id.clone(),
             name: p.base.name.clone(),

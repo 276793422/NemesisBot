@@ -247,19 +247,30 @@ export function useApprovals() {
 
   /** F3：`always=true` = 批准并记住（后端按层级安全门决定是否落规则：
    * CRITICAL 非 exec 忽略 always，只执行本次批准）。F6：`note` = 拒绝备注
-   * （仅 approved=false 时随裁决送达，auditor 拼进拒绝消息回灌给模型）。 */
-  async function respondTo(requestId: string, approved: boolean, always = false, note?: string) {
+   * （仅 approved=false 时随裁决送达，auditor 拼进拒绝消息回灌给模型）。
+   * #40 任务粒度授权：`taskScope=true`（须与 always 同用）= 规则只记在
+   * 本任务会话内——作用域由后端从审批条目的 session_key 派生，客户端只
+   * 送旗标；会话删除 / 集群任务终态自动摘除，不进全局规则表语义。 */
+  async function respondTo(
+    requestId: string,
+    approved: boolean,
+    always = false,
+    note?: string,
+    taskScope = false,
+  ) {
     const { request } = useWSAPI()
+    const inTask = always && taskScope
     try {
       await request('approval', 'respond', {
         request_id: requestId,
         approved,
         always,
+        ...(inTask ? { task_scope: true } : {}),
         ...(note ? { note } : {}),
       })
       removeLocal(requestId)
       if (approved && always) {
-        toast.success('已批准并记住该规则')
+        toast.success(inTask ? '已批准并记住该规则（仅本任务内）' : '已批准并记住该规则')
       } else {
         toast.success(approved ? '已批准' : '已拒绝')
       }
@@ -276,19 +287,32 @@ export function useApprovals() {
   /** 并行批审批聚合（BUG-A 第三层，2026-11-05）：一次裁决同批全部未决卡
    * （WSAPI `approval.respond_batch` → 后端漏斗逐卡落审计 + resolved 广播；
    * `always` 仅批内全部卡均可记规则才落，失败 warn 不 fail——批裁决已送达
-   * 优先，`always_failed` 目标在结果体）。成功后本地按批号整组摘卡。 */
-  async function respondBatch(batchId: string, approved: boolean, always = false, note?: string) {
+   * 优先，`always_failed` 目标在结果体）。成功后本地按批号整组摘卡。
+   * #40：`taskScope`（须与 always 同用）= 整批规则按各卡自身会话键记成
+   * 任务内规则（逐卡派生作用域，同 respondTo）。 */
+  async function respondBatch(
+    batchId: string,
+    approved: boolean,
+    always = false,
+    note?: string,
+    taskScope = false,
+  ) {
     const { request } = useWSAPI()
+    const inTask = always && taskScope
     try {
       const res = await request('approval', 'respond_batch', {
         batch_id: batchId,
         approved,
         always,
+        ...(inTask ? { task_scope: true } : {}),
         ...(note ? { note } : {}),
       })
       removeLocalByBatch(batchId)
       const responded = typeof res?.responded === 'number' ? res.responded : 0
-      toast.success(approved ? `已批准整批（${responded} 项）` : `已拒绝整批（${responded} 项）`)
+      const scopeNote = inTask ? '，规则仅在本任务内记住' : ''
+      toast.success(
+        approved ? `已批准整批（${responded} 项）${scopeNote}` : `已拒绝整批（${responded} 项）`,
+      )
     } catch (err: any) {
       const msg = String(err ?? '')
       if (msg.includes('no pending approvals in batch') || msg.includes('not wired')) {

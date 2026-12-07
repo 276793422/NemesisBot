@@ -2,7 +2,8 @@
 //! + web_fetch 本地环回）。
 //!
 //! 覆盖目标（基线缺口 → 测试）：
-//! - 141/149 MessageTool：context channel/chat 为空 → stored 回退臂。
+//! - MessageTool：JSON content 提取 + 非 JSON 原样返回（2026-12-07 接线批：
+//!   stored 回退臂 + callback 机制已随死字段清理退役——投递在 loop 侧接线点）。
 //! - 209/238-240 ReadFileTool：读目录失败臂 + is_read_only。
 //! - 277/282/296 WriteFileTool：parent 是文件 → 建目录失败；路径是目录 →
 //!   写失败；preview 的 Create 臂。
@@ -147,32 +148,19 @@ fn unset_readonly(path: &std::path::Path) {
     }
 }
 
-// ---------- MessageTool 141/149 回退臂 ----------
+// ---------- MessageTool 提取语义（2026-12-07 接线批：stored 回退臂 +
+// callback 机制随死字段清理退役——投递上下文由 loop 侧接线点消费） ----------
 
 #[tokio::test]
-async fn message_tool_falls_back_to_stored_context_and_fires_callback() {
+async fn message_tool_pure_extraction_non_json_passthrough() {
     let tool = super::MessageTool::new();
-    tool.set_context("telegram", "chat-s9d");
-    let fired = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let sink = fired.clone();
-    tool.set_send_callback(Box::new(move |ch, chat, _content| {
-        sink.lock().unwrap().push(format!("{ch}|{chat}"));
-    }));
-
     let out = tool
-        .execute(r#"{"content":"hello fallback"}"#, &empty_ctx())
+        .execute(r#"{"content":"hello extract"}"#, &empty_ctx())
         .await
         .unwrap();
-    assert_eq!(out, "hello fallback");
-    assert_eq!(
-        *fired.lock().unwrap(),
-        vec!["telegram|chat-s9d".to_string()]
-    );
-    assert!(tool.has_sent_in_round());
-    tool.reset_sent_in_round();
-    assert!(!tool.has_sent_in_round());
+    assert_eq!(out, "hello extract");
 
-    // 顺带：无 callback 注册时不 panic；非 JSON 原样返回。
+    // 非 JSON 原样返回；无上下文依赖（channel/chat 为空也照常执行）。
     let tool2 = super::MessageTool::new();
     let out2 = tool2.execute("plain text content", &ctx()).await.unwrap();
     assert_eq!(out2, "plain text content");

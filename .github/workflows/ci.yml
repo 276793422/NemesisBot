@@ -159,6 +159,16 @@ jobs:
           cargo check -p nemesisbot --features sandbox-mxc
           cargo test -p nemesis-sandbox --features mxc
 
+      # 合规增强包 opt-in 门（2026-12-06 晚默认关翻转：workspace 全量
+      # check/clippy/nextest 不再覆盖 W1-W6 合规段的编译面与测试——不设本步
+      # 则「开合规就编不过/一改就 rot」无闸；同构先例 = MXC opt-in 门）。
+      # 六 crate compliance 同开跑主测试（feature unification：web/compliance
+      # 拉 security+utils，agent 转发经 ? 归 security；显式列全为可读性）。
+      # wsapi 文档 docs_generation 闸名单含 compliance，本步同时复活其校验。
+      - name: Compliance opt-in feature gate (compile + tests)
+        run: |
+          cargo test -p nemesis-security -p nemesis-web -p nemesis-agent -p nemesis-cluster -p nemesis-prompts -p nemesis-utils --features "nemesis-security/compliance,nemesis-web/compliance,nemesis-agent/compliance,nemesis-cluster/compliance,nemesis-prompts/compliance,nemesis-utils/compliance"
+
       # 架构依赖矩阵门禁（扩展计划 T3/D7：分层规则 R1-R7 违规即红，
       # 防依赖倒流/越层直依赖——纯 cargo metadata 读图，秒级）
       - name: Architecture dependency gate

@@ -5430,7 +5430,7 @@ fn test_with_workspace_respects_user_set_id() {
     assert!(!content.contains("node-")); // no auto-generated id
 }
 
-// F9(a) 回归锁（60s 地址池翻摆节拍器根修，2026-11-26 生产实锤）：
+// (a) 回归锁（60s 地址池翻摆节拍器根修，2026-11-26 生产实锤）：
 // 探针身份合入不得重排既有可用地址。生产时序：rendezvous 先以 iroh 形态
 // 入册 → G2 探针成功 → apply_probe_announce 携自报 LAN 地址合入。修复前
 // 池从载荷重建 = LAN 顶池头（iroh 池尾）→ 云端跨网盲取首个 → SYN 黑洞
@@ -5861,6 +5861,31 @@ fn test_upgrade_peer_in_peers_toml_carries_extras_to_real_key() {
 }
 
 #[test]
+fn test_upgrade_peer_in_peers_toml_corrupt_file_skips_without_wipe() {
+    // BUG-20261204-051：升级时点 peers.toml 语法损坏（运行期手误保存等）
+    // 必须跳过且原文件不动——旧实现 parse 失败静默回落空表，persist 把
+    // [node] 段与全部手编 peers 抹掉。注意构造期 ensure_node_id 会把
+    // corrupt 文件自愈重写（启动路径刻意决策，另有测试钉死），故本测试
+    // 在构造**之后**投毒——升级时点读到 corrupt 文件才是本修复的可达场景。
+    let dir = tempfile::tempdir().unwrap();
+    let cluster_dir = dir.path().join("cluster");
+    std::fs::create_dir_all(&cluster_dir).unwrap();
+    let cluster = Cluster::with_workspace(make_config(), dir.path().to_path_buf());
+    let original = "[node]\n\
+                    id = \"local-node-001\"\n\n\
+                    [peers.ph-a]\n\
+                    address = \"127.0.0.1:9149\"\n\
+                    this is [not valid {{{{toml\n";
+    std::fs::write(cluster_dir.join("peers.toml"), original).unwrap();
+
+    let info = make_real_node_info("real-a", "Alpha Real", "10.8.8.1:21949");
+    cluster.upgrade_peer_in_peers_toml("ph-a", "real-a", &info);
+
+    let content = std::fs::read_to_string(cluster_dir.join("peers.toml")).unwrap();
+    assert_eq!(content, original, "corrupt peers.toml must not be touched");
+}
+
+#[test]
 fn test_merge_real_node_info_updates_address_for_dynamic_peer() {
     // 对照组：非静态（UDP 发现）节点，merge 照常用对端自报地址更新。
     let dir = tempfile::tempdir().unwrap();
@@ -5904,7 +5929,7 @@ fn test_merge_real_node_info_updates_address_for_dynamic_peer() {
     assert_eq!(p.base.address, "10.0.0.77:9000");
 }
 
-// F9(a) 第二漏斗回归锁：merge_real_node_info（web nodes.ping 身份合入）
+// (a) 第二漏斗回归锁：merge_real_node_info（web nodes.ping 身份合入）
 // 动态节点既有地址保序在前、自报数组只许追加——整组替换曾把 rendezvous
 // 入册的 iroh 兜底通路整个逐出池（比池尾降级更狠：iroh 直接消失）。
 #[test]
@@ -7291,9 +7316,9 @@ fn test_upgrade_peer_in_peers_toml_without_peers_table_persists_directly() {
 
 // 横向排查定性钉（非缺陷修复）：记事本（带 BOM UTF-8）
 // 手工维护的 peers.toml 走 upgrade 时照常解析并原位升级（占位条目被摘除、
-// 真实条目并入、[node] 段保留）。实测 toml crate parse 容忍前导 BOM——
-// 本测试把该容忍行为钉死：若未来 crate 升级翻转，此处先行红出来（届时
-// upgrade_peer_in_peers_toml 等裸读位点需迁 read_config_string）。
+// 真实条目并入、[node] 段保留）。BUG-20261204-051 起 upgrade 读取已迁
+// read_config_string 门面剥 BOM（不再依赖 crate 容忍），本测试降级为
+// 门面剥除路径的回归锁。
 #[test]
 fn test_upgrade_peer_in_peers_toml_bom_file_upgrades_in_place() {
     let dir = tempfile::tempdir().unwrap();
@@ -12543,7 +12568,7 @@ fn test_pick_auto_route_exploratory_neutral() {
 }
 
 // -----------------------------------------------------------------------
-// a（W2 #2）：security_level 节点身份携带（peers.toml 手工声明 →
+// a：security_level 节点身份携带（peers.toml 手工声明 →
 // announce wire → 注册表 → state.toml 持久化）。语义族同 tier：
 // 手工声明、无条件覆盖合并、静态身份回读。
 // -----------------------------------------------------------------------

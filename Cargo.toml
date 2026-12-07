@@ -62,6 +62,7 @@ members = [
     "test-tools/test-harness",
     "test-tools/e2e-tests",
     "test-tools/http-test-server",
+    "test-tools/content-safety-server",
     "test-tools/websocket-client",
     "test-tools/ws-send",
     "test-tools/ws-api-send",

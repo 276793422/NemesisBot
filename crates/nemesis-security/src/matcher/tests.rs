@@ -325,3 +325,59 @@ fn test_find_keyword_verb_position_boundary_arms() {
     );
     assert_eq!(find_keyword_verb_position("no hit here", "format "), None);
 }
+
+// ---- （#37 实例级权限）match_resource_rule ----
+
+#[test]
+fn test_match_resource_rule_wildcards() {
+    // `*` = 任意字符序列（resource 家族/实例通配）。
+    assert!(match_resource_rule("*", "mcp:github"));
+    assert!(match_resource_rule("*", "skill:weather"));
+    assert!(match_resource_rule("mcp:*", "mcp:github"));
+    assert!(match_resource_rule("mcp:*", "mcp:internal-tools"));
+    assert!(!match_resource_rule("mcp:*", "plugin:foo"));
+    assert!(!match_resource_rule("mcp:github", "mcp:gitlab"));
+    // 精确实例。
+    assert!(match_resource_rule("skill:weather", "skill:weather"));
+}
+
+#[test]
+fn test_match_resource_rule_escapes_literal_metachars() {
+    // `.` `(` `)` `+` 等正则元字符按字面匹配（实例名可含任意字符）。
+    assert!(match_resource_rule("mcp:a.b", "mcp:a.b"));
+    assert!(
+        !match_resource_rule("mcp:a.b", "mcp:axb"),
+        "`.` 必须字面，不匹配任意字符"
+    );
+    assert!(match_resource_rule("plugin:c++", "plugin:c++"));
+    assert!(!match_resource_rule("plugin:c++", "plugin:cc"));
+    assert!(match_resource_rule("skill:foo(bar)", "skill:foo(bar)"));
+}
+
+#[test]
+fn test_match_resource_rule_case_sensitive() {
+    // 与 match_path_rule 的 Windows 大小写折叠刻意不同：实例身份
+    // （slug/server 名）大小写敏感。
+    assert!(!match_resource_rule("mcp:GitHub", "mcp:github"));
+    assert!(match_resource_rule("mcp:GitHub", "mcp:GitHub"));
+}
+
+// ---- （#38 链式访问控制）match_chain_dim ----
+
+#[test]
+fn test_match_chain_dim_empty_pattern_is_unconstrained() {
+    // 空 pattern = 该维度不约束（任意值都过）。
+    assert!(match_chain_dim("", "anything"));
+    assert!(match_chain_dim("", ""));
+}
+
+#[test]
+fn test_match_chain_dim_empty_value_never_matches_constrained() {
+    // 非空 pattern 对空值恒不命中：身份缺席时带约束的链条不适用
+    // （缺失不是通配——与 #37 资源闸同语义）。
+    assert!(!match_chain_dim("human", ""));
+    assert!(!match_chain_dim("*", ""));
+    assert!(match_chain_dim("*", "human"));
+    assert!(match_chain_dim("cluster:*", "cluster:node-a"));
+    assert!(!match_chain_dim("cluster:*", "web"));
+}

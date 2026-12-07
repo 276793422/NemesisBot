@@ -176,6 +176,30 @@ impl AgentLoop {
             tracing::warn!("[AgentLoop] Failed to record stream-interrupted ledger row: {e}");
         }
     }
+
+    /// （2026-12-04） 向全局 `agent_event_tx` 广播 LLM 请求发起只读
+    /// 元数据（WASM observer 通道消费）。`agent_event_tx` 未装配（CLI /
+    /// B 端 worker / 单元测试默认）时静默 no-op；零内容体（不携带任何
+    /// 消息正文、prompt 或凭据）。
+    pub(crate) fn emit_llm_request_started(
+        &self,
+        context: &RequestContext,
+        model: &str,
+        message_count: usize,
+        tool_count: usize,
+        round: u32,
+    ) {
+        if let Some(tx) = self.agent_event_tx.read().as_ref() {
+            let _ = tx.send(nemesis_types::agent::AgentEvent::LlmRequestStarted {
+                session_key: context.session_key.clone(),
+                chat_id: context.chat_id.clone(),
+                model: model.to_string(),
+                message_count,
+                tool_count,
+                round,
+            });
+        }
+    }
 }
 
 /// S16：从流中断错误文本解析「已接收 N 字符」的 N（partial 字符数）。
@@ -183,7 +207,7 @@ impl AgentLoop {
 /// 只锚 **头行**（首个 `\n` 之前）——头行只含 provider/model/reason 元
 /// 信息（providers 侧 Display 契约，failover.rs），partial 全文是模型
 /// 生成的任意文本、可含伪造的「已接收 999 字符」片段，不参与匹配
-/// （L02 头行前缀锚同款防污染纪律）。任一环节失配（前缀缺 / 锚缺 /
+/// （头行前缀锚同款防污染纪律）。任一环节失配（前缀缺 / 锚缺 /
 /// 非数字）→ `None`（fail-closed，不猜）。N=0 合法（空 partial），
 /// 语义归调用方（[`AgentLoop::record_stream_interrupted_ledger_row`]
 /// 落 usage_missing 行）。

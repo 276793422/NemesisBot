@@ -63,7 +63,7 @@ fn parse_mixed_lines_split_anchors_and_semantic() {
 
 #[test]
 fn inline_check_marker_is_rejected_not_silently_swallowed() {
-    // 混源 UAT 实证（G6）：散文行内嵌 [CHECK] 此前静默吞成语义项——机械
+    // 混源 UAT 实证：散文行内嵌 [CHECK] 此前静默吞成语义项——机械
     // 核验闸无声失效，假 PASS 放行。升 rejected（告警评论通道）+ 仍回落
     // 语义项（不惩罚，只诚实）。
     let ac = "Delivery file exists. [CHECK] re:TOOL_DRIVE_DONE";
