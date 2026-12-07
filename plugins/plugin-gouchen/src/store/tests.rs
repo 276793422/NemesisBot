@@ -1189,6 +1189,8 @@ fn flag_store_roundtrip_state_vocab_and_list() {
         attempts: 0,
         last_error: None,
         channel_at_ms: None,
+        last_resp: None,
+        note: None,
         round: None,
         first_seen_ms: seen,
         updated_ms: seen,

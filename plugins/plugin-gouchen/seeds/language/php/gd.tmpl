@@ -1,0 +1,62 @@
+<?php
+// 勾陈哨兵语言包模板 php——记录+阻断两档（应用层哨兵拦截；现场按需改写）
+// 占位契约（渲染器单一真相源）：__GCRULES_EMBED__ = 规则表嵌入串
+// （mode=…|rule=kind:needle 单行，kind ∈ path|param）；__GCEVENTS_EMBED__ =
+// 事件档路径（哨兵同目录 <文件名>.events.jsonl）。出现 pass 占位符 = 误用后门
+// 模板（bd.tmpl 才认它），渲染器 loud 拒。
+// 运行时协议：请求命中即追加 JSONL 事件行
+// {"ts_ms":..,"ip":..,"method":..,"path":..,"params":[..],"rule_hit":"..","action":"record|block"}
+// 到事件档；命中规则且 mode=block 时 403（记录+阻断两档）；输出包裹
+// GCSDS…GCSDE（协议同构后门件、标记不同）。
+$__rules_txt = '__GCRULES_EMBED__';
+$__evf = '__GCEVENTS_EMBED__';
+$__mode = 'record';
+$__hit = '';
+foreach (explode('|', $__rules_txt) as $__seg) {
+    if (strpos($__seg, 'mode=') === 0) {
+        $__mode = substr($__seg, 5);
+    } elseif (strpos($__seg, 'rule=path:') === 0) {
+        $__nd = substr($__seg, 10);
+        $__p = isset($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '';
+        if ($__nd !== '' && strpos($__p, $__nd) !== false) { $__hit = $__seg; }
+    } elseif (strpos($__seg, 'rule=param:') === 0) {
+        $__nd = substr($__seg, 11);
+        if ($__nd === '') { continue; }
+        foreach (array($_GET, $_POST) as $__src) {
+            if (!is_array($__src)) { continue; }
+            foreach ($__src as $__k => $__v) {
+                $__kv = $__k . '=' . (is_string($__v) ? $__v : '');
+                if (strpos($__kv, $__nd) !== false) { $__hit = $__seg; break 2; }
+            }
+        }
+    }
+}
+$__act = ($__mode === 'block' && $__hit !== '') ? 'block' : 'record';
+if ($__evf !== '' && is_writable(dirname($__evf))) {
+    $__q = array();
+    foreach (array($_GET, $_POST) as $__src) {
+        if (!is_array($__src)) { continue; }
+        foreach ($__src as $__k => $__v) { $__q[] = $__k . '=' . (is_string($__v) ? $__v : ''); }
+    }
+    $__line = json_encode(array(
+        'ts_ms' => (int)round(microtime(true) * 1000),
+        'ip' => isset($_SERVER['REMOTE_ADDR']) ? $_SERVER['REMOTE_ADDR'] : '',
+        'method' => isset($_SERVER['REQUEST_METHOD']) ? $_SERVER['REQUEST_METHOD'] : '',
+        'path' => isset($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '',
+        'params' => $__q,
+        'rule_hit' => $__hit,
+        'action' => $__act,
+    ));
+    if (is_string($__line)) {
+        @file_put_contents($__evf, $__line . "\n", FILE_APPEND | LOCK_EX);
+    }
+}
+if ($__act === 'block') {
+    http_response_code(403);
+    echo 'GCSDSblockedGCSDE';
+    exit;
+}
+header('Content-Type: text/plain; charset=utf-8');
+echo 'GCSDS';
+echo $__hit !== '' ? 'hit:' . $__hit : 'recorded';
+echo 'GCSDE';

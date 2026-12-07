@@ -24,17 +24,47 @@ fn target_local_default() {
     assert_eq!(t.status, "active");
 }
 
-/// 幂等键：路径 + 指纹 + 规则三元组（收口记录 #24 折入的语义锚）。
+/// 幂等键：语料面 + 路径 + 指纹 + 规则（收口记录 #24 折入的语义锚 + 批次
+/// 四 D2 语料面前置——同文件同规则在攻/防两翼各自立账）。
 #[test]
 fn issue_key_triplet() {
-    let k1 = issue_key("a/x.php", "m1", "r1");
-    let k2 = issue_key("a/x.php", "m1", "r2");
-    let k3 = issue_key("a/x.php", "m2", "r1");
-    let k4 = issue_key("b/x.php", "m1", "r1");
+    let k1 = issue_key(face::ATTACK, issue_source::ATTACK, "a/x.php", "m1", "r1");
+    let k2 = issue_key(face::ATTACK, issue_source::ATTACK, "a/x.php", "m1", "r2");
+    let k3 = issue_key(face::ATTACK, issue_source::ATTACK, "a/x.php", "m2", "r1");
+    let k4 = issue_key(face::ATTACK, issue_source::ATTACK, "b/x.php", "m1", "r1");
     assert_ne!(k1, k2);
     assert_ne!(k1, k3);
     assert_ne!(k1, k4);
-    assert_eq!(k1, issue_key("a/x.php", "m1", "r1"), "同三元组同键");
+    assert_eq!(
+        k1,
+        issue_key(face::ATTACK, issue_source::ATTACK, "a/x.php", "m1", "r1"),
+        "同四元组同键"
+    );
+    // 语料面分区：同路径同指纹同规则，攻/防两翼键不同（D2——互不吞并）。
+    let kd = issue_key(face::DEFENSE, issue_source::MONITOR, "a/x.php", "m1", "r1");
+    assert_ne!(k1, kd, "防守语料不得吞并攻击议题幂等键");
+    // 防守翼内部不同 source 也互不吞并（monitor/log/tap 各自立账）。
+    let kl = issue_key(face::DEFENSE, issue_source::LOG, "a/x.php", "m1", "r1");
+    assert_ne!(kd, kl);
+}
+
+/// Issue 默认面与防守构造（批次四 A——source 字段零迁移 + defense 工厂）。
+#[test]
+fn issue_face_and_source_defaults() {
+    let base = Issue::new("local", "a.php", "r1", "strong", "m1", "s1");
+    assert_eq!(base.face, face::ATTACK);
+    assert_eq!(base.source, issue_source::ATTACK);
+    let d = Issue::defense(
+        issue_source::MONITOR,
+        "r1",
+        "strong",
+        "a.php",
+        "m1",
+        "mon-1",
+    );
+    assert_eq!(d.face, face::DEFENSE);
+    assert_eq!(d.source, issue_source::MONITOR);
+    assert_eq!(d.target_id, "local", "防守议题归属恒本机");
 }
 
 /// md5 指纹抽查（RFC 1321 测试向量）。
@@ -232,6 +262,8 @@ fn flag_project_shape() {
         attempts: 1,
         last_error: Some("请求失败: 连接拒".to_string()),
         channel_at_ms: None,
+        last_resp: Some("{\"status\":\"wrong\"}".to_string()),
+        note: None,
         round: Some("R2".to_string()),
         first_seen_ms: 1,
         updated_ms: 2,
@@ -242,6 +274,7 @@ fn flag_project_shape() {
     assert_eq!(v["state"], "pending");
     assert_eq!(v["attempts"], 1);
     assert_eq!(v["last_error"], "请求失败: 连接拒");
+    assert_eq!(v["last_resp"], "{\"status\":\"wrong\"}", "回执预览投影");
     assert_eq!(v["round"], "R2");
     assert_eq!(v["channel_at_ms"], serde_json::Value::Null);
 }

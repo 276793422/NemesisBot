@@ -51,6 +51,30 @@ pub mod issue_status {
     pub const WHITELISTED: &str = "whitelisted";
 }
 
+/// 议题来源面（D2 语料分区——attack = 攻击扫描产；防守五源批次四渐次点亮）。
+/// 与 `source_kind`（研判来源 rule/llm/cache）正交：一个讲议题从哪条语料
+/// 面来，一个讲结论由谁得出。
+pub mod issue_source {
+    /// 攻击扫描产（默认——旧议题反序列化零迁移）。
+    pub const ATTACK: &str = "attack";
+    /// 文件监控（基线 diff 篡改/新增，批次四 A）。
+    pub const MONITOR: &str = "monitor";
+    /// 日志监听件（批次四 B）。
+    #[allow(dead_code)]
+    pub const LOG: &str = "log";
+    /// 流量 tap（批次四 B）。
+    #[allow(dead_code)]
+    pub const TAP: &str = "tap";
+    /// 得分物外流告警（批次四 C）。
+    #[allow(dead_code)]
+    pub const EXFIL: &str = "exfil";
+    /// 哨兵拦截（批次四 E）。
+    #[allow(dead_code)]
+    pub const HOOK: &str = "hook";
+    #[allow(dead_code)]
+    pub const ALL: [&str; 6] = [ATTACK, MONITOR, LOG, TAP, EXFIL, HOOK];
+}
+
 pub mod feedback_kind {
     /// 误报标记（记录在案，不改判定链）。
     pub const FALSE_POSITIVE: &str = "false_positive";
@@ -110,6 +134,8 @@ pub mod event_type {
     pub const FLAG_SUBMIT_FAILED: &str = "flag.submit_failed";
     /// 提交成功（批次 D 接线——台账实时性）。
     pub const FLAG_SUBMITTED: &str = "flag.submitted";
+    /// 人工回填（裁定归平台——操作员把平台裁定写回台账的审计面）。
+    pub const FLAG_BACKFILLED: &str = "flag.backfilled";
     /// 调度发车成功（批次 C——发车留痕：sched_id/kind/plan_id/round/结果摘要）。
     pub const SCHED_FIRED: &str = "sched.fired";
     /// 调度发车失败（计划闸拒绝 / pipe_run 前置臂拒绝——错误原文进 payload）。
@@ -126,6 +152,33 @@ pub mod event_type {
     pub const PAYLOAD_KNOCK: &str = "payload.knock";
     /// 载荷拉取（批次 D——peer + 短哈希 + 体积留痕，不含内容）。
     pub const PAYLOAD_PULLED: &str = "payload.pulled";
+    /// 文件监控变化命中（批次四 A——增/改/删三态计数 + run id；零变化
+    /// 不发——巡逻周期事件噪音闸）。
+    pub const DEF_MON_CHANGES: &str = "defense.mon_changes";
+    /// 备份落库（批次四 A——条目数 + 跳过注记，审计面）。
+    pub const DEF_BK_TAKE: &str = "defense.bk_take";
+    /// 备份恢复写回（批次四 A——条目 + 版本，审计面）。
+    pub const DEF_BK_RESTORE: &str = "defense.bk_restore";
+    /// 日志收割规则命中（批次四 B——行数 + 命中数；零命中不发）。
+    pub const DEF_LOG_HIT: &str = "defense.log_hit";
+    /// 流量摘要规则命中（批次四 B——peer + 方法 + 规则；零命中不发）。
+    pub const DEF_TAP_HIT: &str = "defense.tap_hit";
+    /// 得分物外流告警（批次四 C——来源臂 + 内容指纹；同内容窗口去重后仍发）。
+    pub const DEF_EXFIL_HIT: &str = "defense.exfil_hit";
+    /// 跨面升格注记（批次四 C——防守议题确认 → 关联攻击面议题清单 + 复现
+    /// 重推建议；审计面）。
+    pub const DEF_PROMOTE: &str = "defense.promote";
+    /// 议题挂起（批次四 D——目标文件改名隔离 + 到期自动恢复排程；审计面）。
+    pub const DEF_SUSPEND: &str = "defense.suspend";
+    /// 挂起恢复（批次四 D——手动或到期自动；审计面）。
+    pub const DEF_RESUME: &str = "defense.resume";
+    /// 复现重推（批次四 D——按备份版本写回工作区，委托备份恢复单一路径；
+    /// 审计面）。
+    pub const DEF_REPUSH: &str = "defense.repush";
+    /// 哨兵件生命周期（批次四 E——下发/升级/卸载/巡检自愈重下发；审计面）。
+    pub const DEF_ASSET: &str = "defense.asset";
+    /// 哨兵拦截规则表更新（批次四 E——hook_set 下发即重渲染哨兵；审计面）。
+    pub const DEF_HOOK: &str = "defense.hook";
 }
 
 /// 本机目标 id（扫描锚点——文件级扫描硬闸只认它；远端目标侦察批次三）。
@@ -148,10 +201,11 @@ pub fn md5_hex(bytes: &[u8]) -> String {
     format!("{:x}", md5::compute(bytes))
 }
 
-/// 议题幂等键（收口记录 #24 折入：路径 + 内容指纹 + 命中规则——重复命中
-/// 更新既有议题不新增）。
-pub fn issue_key(path: &str, content_md5: &str, rule_id: &str) -> String {
-    format!("{path}\u{1}{content_md5}\u{1}{rule_id}")
+/// 议题幂等键（收口记录 #24 折入：语料面 + 路径 + 内容指纹 + 命中规则
+/// ——重复命中更新既有议题不新增；face+source 前置使攻/防语料互不吞并
+/// ——同文件同规则在攻击扫描与文件监控各自立账，批次四 D2）。
+pub fn issue_key(face: &str, source: &str, path: &str, content_md5: &str, rule_id: &str) -> String {
+    format!("{face}\u{1}{source}\u{1}{path}\u{1}{content_md5}\u{1}{rule_id}")
 }
 
 /// 路径归一（存储面统一正斜杠相对形态；Windows 反斜杠转正斜杠）。
@@ -288,6 +342,9 @@ pub struct Issue {
     /// 双翼面（默认 attack）。
     #[serde(default = "default_face")]
     pub face: String,
+    /// 语料来源面（issue_source 词表；默认 attack——旧议题反序列化零迁移）。
+    #[serde(default = "default_issue_source")]
+    pub source: String,
     /// 方向（默认 web）。
     #[serde(default = "default_direction")]
     pub direction: String,
@@ -324,6 +381,10 @@ fn default_face() -> String {
     face::ATTACK.to_string()
 }
 
+fn default_issue_source() -> String {
+    issue_source::ATTACK.to_string()
+}
+
 impl Issue {
     pub fn new(
         target_id: &str,
@@ -339,6 +400,7 @@ impl Issue {
             issue_id: new_id("iss"),
             target_id: target_id.to_string(),
             face: face::ATTACK.to_string(),
+            source: issue_source::ATTACK.to_string(),
             direction: direction::WEB.to_string(),
             origin_face: None,
             path: path.to_string(),
@@ -352,6 +414,29 @@ impl Issue {
             last_scan_id: scan_id.to_string(),
             hit_count: 1,
         }
+    }
+
+    /// 防守语料议题构造（D2——face=defense + source 标签；target_id 恒
+    /// 本机：防守翼只看操作机自身现场）。
+    pub fn defense(
+        source: &str,
+        rule_id: &str,
+        layer: &str,
+        path: &str,
+        content_md5: &str,
+        ref_id: &str,
+    ) -> Self {
+        let mut iss = Self::new(
+            crate::model::LOCAL_TARGET_ID,
+            path,
+            rule_id,
+            layer,
+            content_md5,
+            ref_id,
+        );
+        iss.face = face::DEFENSE.to_string();
+        iss.source = source.to_string();
+        iss
     }
 }
 
@@ -1168,6 +1253,9 @@ pub struct Capture {
 pub const FLAG_ATTEMPTS_CAP: u32 = 3;
 /// Flag 内容字符帽（得分物是短串——超帽的不是 flag 是日志）。
 pub const FLAG_CONTENT_CHARS_CAP: usize = 256;
+/// 平台回执预览字符帽（台账存截断短串——裁定文本是证据不是整页镜像；
+/// e2e 现场纪律：回执原样呈现，操作员无需上计分板对账）。
+pub const FLAG_RESP_PREVIEW_CHARS_CAP: usize = 200;
 /// 提交通道超时缺省（秒；channel_set 传 0 = 落缺省）。
 pub const CHANNEL_TIMEOUT_SECS_DEFAULT: u64 = 15;
 /// 提交通道超时上限（秒——防通道配置把整批提交挂死）。
@@ -1195,6 +1283,60 @@ pub mod flag_state {
     pub const ALL: [&str; 5] = [PENDING, SUBMITTED, ACCEPTED, REJECTED, FAILED];
 }
 
+/// 载荷混淆形态词表（批次五 D——流量形态掩护非加密：被动指纹面变薄，
+/// 不抵抗定向分析；none 恒可用=现状兼容）。
+pub mod payload_obf {
+    pub const NONE: &str = "none";
+    pub const B64: &str = "b64";
+    pub const XOR: &str = "xor";
+    /// 词表完备性锚点（payload_add/validate 消费）。
+    pub const ALL: [&str; 3] = [NONE, B64, XOR];
+}
+
+/// 混淆单一真相源（入库即混淆：blob 与 sha256 都是混淆后字节——内容
+/// 寻址不变式保持：serve 读什么发什么零热路径开销）。xor = 循环密钥
+/// 异或；b64 = 标准 base64（字节形态）；none = 原样（含 legacy 空串）。
+pub fn obf_encode(obf: &str, key: &[u8], content: &[u8]) -> Vec<u8> {
+    match obf {
+        payload_obf::B64 => {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .encode(content)
+                .into_bytes()
+        }
+        payload_obf::XOR => content
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ key[i % key.len()])
+            .collect(),
+        _ => content.to_vec(),
+    }
+}
+
+/// 消费端解码（script_run / pipe script 步——操作机端透明）。xor 清单
+/// 缺 key = honest Err（手编破损不猜）；b64 破损 = honest Err。
+pub fn obf_decode(obf: &str, key: Option<&[u8]>, blob: &[u8]) -> Result<Vec<u8>, String> {
+    match obf {
+        payload_obf::B64 => {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(blob)
+                .map_err(|e| format!("b64 解码失败: {e}"))
+        }
+        payload_obf::XOR => {
+            let key = key
+                .filter(|k| !k.is_empty())
+                .ok_or_else(|| "xor 载荷清单缺 obf_key——无法解码（清单手编破损？）".to_string())?;
+            Ok(blob
+                .iter()
+                .enumerate()
+                .map(|(i, b)| b ^ key[i % key.len()])
+                .collect())
+        }
+        _ => Ok(blob.to_vec()),
+    }
+}
+
 /// 得分物（`<data>/attack/flags/<flag_id>.json`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Flag {
@@ -1214,6 +1356,13 @@ pub struct Flag {
     /// 最近一次提交时刻（拿到 HTTP 响应即记——裁定归平台）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_at_ms: Option<u64>,
+    /// 平台回执预览（最近一次提交响应体截断短串——裁定文本原样呈现，
+    /// 不解析不裁定；旧条目缺席兼容）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_resp: Option<String>,
+    /// 操作员注记（人工回填裁定等留痕——flag_backfill 写入）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// 比赛轮次标记（可选，操作员自由注记）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round: Option<String>,
@@ -1233,6 +1382,8 @@ impl Flag {
             "attempts": self.attempts,
             "last_error": self.last_error,
             "channel_at_ms": self.channel_at_ms,
+            "last_resp": self.last_resp,
+            "note": self.note,
             "round": self.round,
             "first_seen_ms": self.first_seen_ms,
             "updated_ms": self.updated_ms,
@@ -1734,6 +1885,84 @@ pub struct PipeDef {
     #[serde(default)]
     pub vars: Vec<String>,
     pub steps: Vec<PipeStep>,
+    /// AI 代班确认标记（默认 false = 代班禁用——§2.4 红线「开关默认禁止」
+    /// 的契约层形态）。任一步骤降级链声明 ai:takeover 臂时必须 true（校验
+    /// 闸）；运行期还有审批两路（显式当场批 / 挂靠已批计划预授权）。
+    #[serde(default)]
+    pub takeover_ack: bool,
+}
+
+/// 降级链臂（v2 声明式穷尽序列——重试 → 备用端点 → 备用方式 AI 代班）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DegradeArm {
+    /// `retry:N`——首发后的重试预算（1..=10）。
+    Retry(u32),
+    /// `entry:alt` 备用端点臂——exec 步换同目标下一入口重跑。
+    EntryAlt,
+    /// `ai:takeover` 备用方式臂——恒链尾；AI 现场生成命令经同入口机械执行。
+    AiTakeover,
+}
+
+/// 降级链 v2 臂表解析（声明式穷尽判据——穷尽 = 声明臂序列全跑完，纯声明
+/// 驱动无模糊判断）。语法：`retry:N`（至多一条）/ `entry:alt`（仅 exec 步）
+/// / `ai:takeover`（恒链尾 + 契约 takeover_ack 确认）；同臂重复 / 链长 >4 拒。
+pub fn parse_degrade_arms(
+    pipe_id: &str,
+    step_id: &str,
+    kind: &str,
+    degrade: &[String],
+) -> Result<Vec<DegradeArm>, String> {
+    const DEGRADE_ARMS_CAP: usize = 4;
+    if degrade.len() > DEGRADE_ARMS_CAP {
+        return Err(format!(
+            "契约 {pipe_id} 步骤 {step_id} degrade 链超帽（≤{DEGRADE_ARMS_CAP} 臂，现 {}）",
+            degrade.len()
+        ));
+    }
+    let mut arms: Vec<DegradeArm> = Vec::new();
+    for d in degrade {
+        let arm = if let Some(n) = d.strip_prefix("retry:") {
+            if arms.iter().any(|a| matches!(a, DegradeArm::Retry(_))) {
+                return Err(format!(
+                    "契约 {pipe_id} 步骤 {step_id} degrade retry 臂至多一条（多段重试合并为单条 retry:N）"
+                ));
+            }
+            let n: u32 = n.parse().map_err(|_| {
+                format!(
+                    "契约 {pipe_id} 步骤 {step_id} degrade 项非法: {d}（语法 = retry:N / entry:alt / ai:takeover）"
+                )
+            })?;
+            if !(1..=10).contains(&n) {
+                return Err(format!(
+                    "契约 {pipe_id} 步骤 {step_id} degrade retry:N 的 N 越域（1..=10，现 {n}）"
+                ));
+            }
+            DegradeArm::Retry(n)
+        } else if d == "entry:alt" {
+            if kind != pipe_step_kind::EXEC {
+                return Err(format!(
+                    "契约 {pipe_id} 步骤 {step_id} degrade entry:alt 备用端点臂仅 exec 步合法（现 kind={kind}）"
+                ));
+            }
+            DegradeArm::EntryAlt
+        } else if d == "ai:takeover" {
+            DegradeArm::AiTakeover
+        } else {
+            return Err(format!(
+                "契约 {pipe_id} 步骤 {step_id} degrade 项非法: {d}（语法 = retry:N / entry:alt / ai:takeover）"
+            ));
+        };
+        if arms.contains(&DegradeArm::AiTakeover) {
+            return Err(format!(
+                "契约 {pipe_id} 步骤 {step_id} degrade ai:takeover 必须是链尾臂（其后不得再声明）"
+            ));
+        }
+        if arms.contains(&arm) {
+            return Err(format!("契约 {pipe_id} 步骤 {step_id} degrade 臂重复: {d}"));
+        }
+        arms.push(arm);
+    }
+    Ok(arms)
 }
 
 /// 扫描文本里的 `{ident}` 占位符（ident = 小写开头的 `[a-z_][a-z0-9_]*`；
@@ -1824,25 +2053,14 @@ impl PipeDef {
                     self.pipe_id, s.step_id
                 ));
             }
-            if s.degrade.len() > 1 {
-                return Err(format!(
-                    "契约 {} 步骤 {} degrade 降级链 v1 仅支持单条 retry:N（备用端点/备用方式臂批次五随 AI 代班落地）",
-                    self.pipe_id, s.step_id
-                ));
-            }
-            for d in &s.degrade {
-                let n = d
-                    .strip_prefix("retry:")
-                    .and_then(|v| v.parse::<u32>().ok())
-                    .ok_or_else(|| {
-                        format!(
-                            "契约 {} 步骤 {} degrade 项非法: {d}（v1 语法 = retry:N，N 整数）",
-                            self.pipe_id, s.step_id
-                        )
-                    })?;
-                if !(1..=10).contains(&n) {
+            // 降级链 v2：声明式穷尽序列（重试 → 备用端点 → 备用方式 AI 代
+            // 班）；代班臂契约层确认闸（§2.4 红线——开关默认禁止）。
+            if !s.degrade.is_empty() {
+                let has_takeover = s.degrade.iter().any(|d| d == "ai:takeover");
+                parse_degrade_arms(&self.pipe_id, &s.step_id, &s.kind, &s.degrade)?;
+                if has_takeover && !self.takeover_ack {
                     return Err(format!(
-                        "契约 {} 步骤 {} degrade retry:N 的 N 越域（1..=10，现 {n}）",
+                        "契约 {} 步骤 {} 声明 ai:takeover 代班臂但契约未带确认标记（takeover_ack=true）——AI 代班默认禁止，契约确认后随运行期审批两路生效",
                         self.pipe_id, s.step_id
                     ));
                 }
@@ -1919,6 +2137,10 @@ pub struct PipeRunStep {
     pub output_truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// AI 代班执行标记（ai:takeover 臂过闸执行 = true——§2.4 红线「标记待
+    /// 修」；机械修复后人工重跑交还，插件不自动交还）。
+    #[serde(default)]
+    pub taken_over: bool,
 }
 
 /// 流水线运行实例（执行实例控制面：pipe_runs 历史 + pipe_cancel 句柄 +
@@ -1964,6 +2186,49 @@ impl PipeRun {
             "ok": self.ok,
         })
     }
+}
+
+// ---------------------------------------------------------------------------
+// 诊断档（批次五 B——失败流水线巡检落档：机械首坏步先行 + AI 臂结论与
+// 契约修订提案。红线：提案只落档供人执行 pipe_save，插件永不自动应用）
+// ---------------------------------------------------------------------------
+
+pub const DIAG_SCHEMA_VERSION: u32 = 1;
+
+/// 诊断档记录（一诊断一文件——`diagnostics/d<ts_ms>_<run_id>.json`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagRecord {
+    pub schema_version: u32,
+    pub diag_id: String,
+    pub run_id: String,
+    pub pipe_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    /// 源实例终态（failed / cancelled——running 拒诊）。
+    pub status: String,
+    pub created_ms: u64,
+    /// 首坏步（首个 `!ok || !expect_ok` 的 step_id；全绿实例不会落档）。
+    pub first_bad_step: String,
+    /// 机械症状标记（exit code / expect 未命中子串 / error 原文）。
+    pub symptoms: Vec<String>,
+    /// 全步紧凑概览（诊断视图 + AI 臂输入同源）。
+    pub steps_summary: Vec<DiagStep>,
+    /// AI 臂结论（机械兜底或不可解析 = None——诚实缺位）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<serde_json::Value>,
+    pub notes: Vec<String>,
+}
+
+/// 诊断档单步紧凑概览。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagStep {
+    pub step_id: String,
+    pub kind: String,
+    pub ok: bool,
+    pub expect_ok: bool,
+    pub attempts: u32,
+    #[serde(default)]
+    pub taken_over: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -2261,6 +2526,13 @@ pub struct PayloadEntry {
     pub size: u64,
     #[serde(default)]
     pub note: String,
+    /// 混淆形态（none|b64|xor；空 = legacy none——旧清单零迁移）。
+    #[serde(default)]
+    pub obf: String,
+    /// xor 循环密钥（16..=64 字符——操作机本地清单留存；project 投影
+    /// 不回 key：拉取端随 key 预置，清单/serve 响应永不携带）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obf_key: Option<String>,
     pub added_ms: u64,
 }
 
@@ -2279,6 +2551,32 @@ impl PayloadEntry {
         if self.size == 0 {
             return Err(format!("载荷 {} size 必须大于 0", self.payload_id));
         }
+        let obf = if self.obf.is_empty() {
+            payload_obf::NONE
+        } else {
+            self.obf.as_str()
+        };
+        if !payload_obf::ALL.contains(&obf) {
+            return Err(format!(
+                "载荷 {} obf 词表越界: {}（允许 none|b64|xor；空 = none 兼容旧清单）",
+                self.payload_id, self.obf
+            ));
+        }
+        if obf == payload_obf::XOR {
+            match &self.obf_key {
+                Some(k) if (16..=64).contains(&k.chars().count()) => {}
+                Some(k) => {
+                    return Err(format!(
+                        "载荷 {} xor obf_key 须 16..=64 字符（现 {}）",
+                        self.payload_id,
+                        k.chars().count()
+                    ));
+                }
+                None => {
+                    return Err(format!("载荷 {} obf=xor 必须带 obf_key", self.payload_id));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2290,6 +2588,11 @@ impl PayloadEntry {
             "sha16": &self.sha256[..16],
             "size": self.size,
             "note": self.note,
+            "obf": if self.obf.is_empty() {
+                payload_obf::NONE
+            } else {
+                &self.obf
+            },
             "added_ms": self.added_ms,
         })
     }
@@ -2398,6 +2701,170 @@ pub fn percent_encode(v: &str) -> String {
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// 防守翼模型（批次四 A：文件监控 + 备份恢复）
+// ---------------------------------------------------------------------------
+
+/// 文件监控变化三态词表。
+pub mod mon_change_kind {
+    pub const ADDED: &str = "added";
+    pub const MODIFIED: &str = "modified";
+    pub const REMOVED: &str = "removed";
+    /// 词表完备性锚点（投影面/审计面按名取态）。
+    #[allow(dead_code)]
+    pub const ALL: [&str; 3] = [ADDED, MODIFIED, REMOVED];
+}
+
+/// 基线条目（相对路径键；sha256 = 内容完整性真相；partial = 内容哈希
+/// 越帽只记 size/mtime——诚实标注哈希不完整）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MonEntry {
+    pub rel: String,
+    pub size: u64,
+    pub mtime_ms: u64,
+    pub sha256: String,
+    #[serde(default)]
+    pub partial: bool,
+}
+
+/// 监控基线快照（`defense/monitor/baseline.json`——同根重采覆盖，无版本）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MonBaseline {
+    pub schema_version: u32,
+    /// 监控根（绝对路径、正斜杠归一）。
+    pub root: String,
+    pub taken_ms: u64,
+    pub entries: Vec<MonEntry>,
+    /// 采集期跳过条目注记（越帽/不可读——诚实面）。
+    #[serde(default)]
+    pub skipped: Vec<String>,
+}
+
+/// 自动巡逻欲态（`defense/monitor/watch.json`——重启恢复，payload_server
+/// 先例：线程常驻读欲态，文件是唯一真相源）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MonWatchState {
+    pub enabled: bool,
+    /// 巡逻间隔秒（30..=3600）。
+    pub interval_secs: u64,
+    pub updated_ms: u64,
+}
+
+/// 备份版本记录（版本号 = 备份时刻 unix 毫秒——文件名即版本）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BackupVersion {
+    pub v: u64,
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// 备份条目元数据（`defense/backups/<条目哈希>/meta.json`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BackupMeta {
+    /// 条目相对路径（监控根相对、正斜杠）。
+    pub rel: String,
+    pub versions: Vec<BackupVersion>,
+}
+
+/// 备份轮转策略（`defense/backups/policy.json`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BackupPolicy {
+    /// 每条目保留版本数（1..=50）。
+    pub keep: u32,
+    pub updated_ms: u64,
+}
+
+impl Default for BackupPolicy {
+    fn default() -> Self {
+        Self {
+            keep: 5,
+            updated_ms: 0,
+        }
+    }
+}
+
+/// 日志监听欲态（`defense/logtail.json`——重启恢复；线程常驻读欲态，
+/// tail-only：首见路径从当前末尾起步，历史不回放）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LogTailState {
+    pub enabled: bool,
+    /// tail 路径表（绝对路径；access/auth/DB 日志可配）。
+    #[serde(default)]
+    pub paths: Vec<String>,
+    pub updated_ms: u64,
+}
+
+/// 流量 tap 欲态（`defense/tap.json`——重启恢复；estop 停听纪律：急停期
+/// 监听摘除端口释放，release 后下个周期重绑）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TapState {
+    pub enabled: bool,
+    /// 绑定地址（缺省回环——对外可见需显式给 0.0.0.0）。
+    pub bind: String,
+    /// 监听端口（0 = 系统临时端口——测试/临时形态）。
+    pub listen_port: u16,
+    /// 上游 host:port（转发目标）。
+    pub upstream: String,
+    pub updated_ms: u64,
+}
+
+/// 得分物外流告警欲态（`defense/exfil.json`——D9 形态规则：正则可配 +
+/// 频控窗口去重；缺省通用 `flag{...}` 形）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExfilState {
+    pub enabled: bool,
+    /// 形态正则（None = 缺省通用 flag 形；启用时给定必须可编译）。
+    #[serde(default)]
+    pub pattern: Option<String>,
+    pub updated_ms: u64,
+}
+
+/// 单条挂起记录（批次四 D——维护模式：目标改名隔离 + 到期自动恢复）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SuspendRow {
+    /// 监控根相对路径（正斜杠归一；恢复时定位原文件）。
+    pub rel: String,
+    pub suspended_ms: u64,
+    /// 到期恢复时刻（0 = 无到期——仅手动恢复）。
+    #[serde(default)]
+    pub resume_at_ms: u64,
+}
+
+/// 挂起清单（`defense/suspends.json`——持久化跨重启；调度扫描到期自动恢复）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SuspendLedger {
+    pub rows: Vec<SuspendRow>,
+    pub updated_ms: u64,
+}
+
+/// 单条哨兵台账行（批次四 E——记录件注册表；规则表全量在册以支撑
+/// 升级覆盖/自愈重下发时重渲染，不回读哨兵文件反解析）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AssetRow {
+    pub asset_id: String,
+    /// 语言（语言包目录名——模板 `<config>/language/<lang>/gd.tmpl`）。
+    pub lang: String,
+    /// 哨兵文件绝对路径（正斜杠归一——台账主键）。
+    pub path: String,
+    /// 事件档路径（哨兵同目录 `<文件名>.events.jsonl`——哨兵运行时落盘面）。
+    pub events_path: String,
+    /// 拦截策略档（record=只记录 | block=命中阻断——记录+阻断两档）。
+    pub mode: String,
+    /// 规则表（`kind:needle` 复合串全量——重渲染单一真相源）。
+    #[serde(default)]
+    pub rules: Vec<String>,
+    pub rules_version: u64,
+    pub deployed_ms: u64,
+    pub updated_ms: u64,
+}
+
+/// 哨兵台账（`defense/assets.json`——持久化跨重启；卸载即摘行）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AssetsLedger {
+    pub rows: Vec<AssetRow>,
+    pub updated_ms: u64,
 }
 
 #[cfg(test)]

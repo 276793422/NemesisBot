@@ -119,6 +119,17 @@ impl StorePaths {
         self.attack_dir.join("captures")
     }
 
+    /// 诊断档目录（批次五 B——一次诊断一文件，失败流水线巡检落档面）。
+    pub fn diagnostics_dir(&self) -> PathBuf {
+        self.attack_dir.join("diagnostics")
+    }
+
+    /// 战报导出根（批次五 C——`<plugin_data>/dossiers/<ts>_<标签>/`；
+    /// attack 树外——导出是赛后动作，不随数据集手术）。
+    pub fn dossiers_dir(&self) -> PathBuf {
+        self.data_root.join("dossiers")
+    }
+
     /// 得分物目录（批次 D——一 flag 一文件）。
     pub fn flags_dir(&self) -> PathBuf {
         self.attack_dir.join("flags")
@@ -175,6 +186,111 @@ impl StorePaths {
         self.data_root.join("payload_server.json")
     }
 
+    /// 防守翼存储根（data_root 层——防守语料与操作机现场伴生，随数据集
+    /// 归档不删，与 payloads 同层；批次四 A）。
+    pub fn defense_dir(&self) -> PathBuf {
+        self.data_root.join("defense")
+    }
+
+    /// 文件监控目录（defense/monitor）。
+    pub fn defense_monitor_dir(&self) -> PathBuf {
+        self.defense_dir().join("monitor")
+    }
+
+    /// 监控基线（defense/monitor/baseline.json——同根重采覆盖）。
+    pub fn defense_baseline_file(&self) -> PathBuf {
+        self.defense_monitor_dir().join("baseline.json")
+    }
+
+    /// 变化史追加文件（defense/monitor/changes.jsonl——轮转留一代）。
+    pub fn defense_changes_file(&self) -> PathBuf {
+        self.defense_monitor_dir().join("changes.jsonl")
+    }
+
+    /// 变化史轮转留一代。
+    pub fn defense_changes_rotated_file(&self) -> PathBuf {
+        self.defense_monitor_dir().join("changes.1.jsonl")
+    }
+
+    /// 自动巡逻欲态（defense/monitor/watch.json——重启恢复）。
+    pub fn defense_watch_file(&self) -> PathBuf {
+        self.defense_monitor_dir().join("watch.json")
+    }
+
+    /// 备份库根（defense/backups/<条目哈希>/<版本毫秒>）。
+    pub fn defense_backups_dir(&self) -> PathBuf {
+        self.defense_dir().join("backups")
+    }
+
+    /// 备份轮转策略（defense/backups/policy.json）。
+    pub fn defense_backup_policy_file(&self) -> PathBuf {
+        self.defense_backups_dir().join("policy.json")
+    }
+
+    /// 日志监听欲态（defense/logtail.json——重启恢复；批次四 B）。
+    pub fn defense_logtail_file(&self) -> PathBuf {
+        self.defense_dir().join("logtail.json")
+    }
+
+    /// 日志收割行（defense/logtail.jsonl——轮转留一代）。
+    pub fn defense_log_events_file(&self) -> PathBuf {
+        self.defense_dir().join("logtail.jsonl")
+    }
+
+    /// 日志收割行轮转留一代。
+    pub fn defense_log_events_rotated_file(&self) -> PathBuf {
+        self.defense_dir().join("logtail.1.jsonl")
+    }
+
+    /// 流量 tap 欲态（defense/tap.json——重启恢复）。
+    pub fn defense_tap_state_file(&self) -> PathBuf {
+        self.defense_dir().join("tap.json")
+    }
+
+    /// 流量摘要行（defense/tapd.jsonl——轮转留一代）。
+    pub fn defense_tap_events_file(&self) -> PathBuf {
+        self.defense_dir().join("tapd.jsonl")
+    }
+
+    /// 流量摘要行轮转留一代。
+    pub fn defense_tap_events_rotated_file(&self) -> PathBuf {
+        self.defense_dir().join("tapd.1.jsonl")
+    }
+
+    /// 外流告警欲态（defense/exfil.json——D9 形态规则真相源）。
+    pub fn defense_exfil_file(&self) -> PathBuf {
+        self.defense_dir().join("exfil.json")
+    }
+
+    /// 外流告警台账（defense/exfil.jsonl——轮转留一代）。
+    pub fn defense_exfil_events_file(&self) -> PathBuf {
+        self.defense_dir().join("exfil.jsonl")
+    }
+
+    pub fn defense_exfil_events_rotated_file(&self) -> PathBuf {
+        self.defense_dir().join("exfil.1.jsonl")
+    }
+
+    /// 跨面升格台账（defense/promote.jsonl——轮转留一代；审计面）。
+    pub fn defense_promote_events_file(&self) -> PathBuf {
+        self.defense_dir().join("promote.jsonl")
+    }
+
+    pub fn defense_promote_events_rotated_file(&self) -> PathBuf {
+        self.defense_dir().join("promote.1.jsonl")
+    }
+
+    /// 挂起清单（defense/suspends.json——维护模式持久化；重启恢复 + 到期
+    /// 自动恢复调度扫描）。
+    pub fn defense_suspends_file(&self) -> PathBuf {
+        self.defense_dir().join("suspends.json")
+    }
+
+    /// 哨兵台账（defense/assets.json——记录件注册表；重启恢复 + 自愈依据）。
+    pub fn defense_assets_file(&self) -> PathBuf {
+        self.defense_dir().join("assets.json")
+    }
+
     /// 建全目录树（幂等）。
     pub fn ensure(&self) -> Result<(), String> {
         for d in [
@@ -188,8 +304,12 @@ impl StorePaths {
             self.entries_dir(),
             self.action_runs_dir(),
             self.pipe_runs_dir(),
+            self.diagnostics_dir(),
             self.captures_dir(),
             self.flags_dir(),
+            self.defense_monitor_dir(),
+            self.defense_backups_dir(),
+            self.defense_dir(),
         ] {
             std::fs::create_dir_all(&d)
                 .map_err(|e| format!("数据目录创建失败 {}: {e}", d.display()))?;
@@ -198,7 +318,7 @@ impl StorePaths {
     }
 }
 
-fn write_json_pretty<T: serde::Serialize>(path: &Path, v: &T) -> Result<(), String> {
+pub(crate) fn write_json_pretty<T: serde::Serialize>(path: &Path, v: &T) -> Result<(), String> {
     let s = serde_json::to_string_pretty(v).map_err(|e| format!("序列化失败: {e}"))?;
     // 原子落盘：先写同目录临时文件再改名就位。运行实例走「每步写透」语义，
     // 轮询读者与写者并发是常态——就地截断写会被读者撞见半截 JSON
@@ -225,7 +345,7 @@ fn write_json_pretty<T: serde::Serialize>(path: &Path, v: &T) -> Result<(), Stri
     ))
 }
 
-fn parse_json<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
+pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
     serde_json::from_str(raw.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("JSON 解析失败: {e}"))
 }
@@ -284,8 +404,13 @@ impl IssueStore {
             };
             match parse_json::<Issue>(&raw) {
                 Ok(issue) => {
-                    let key =
-                        crate::model::issue_key(&issue.path, &issue.content_md5, &issue.rule_id);
+                    let key = crate::model::issue_key(
+                        &issue.face,
+                        &issue.source,
+                        &issue.path,
+                        &issue.content_md5,
+                        &issue.rule_id,
+                    );
                     if store.index.contains_key(&key) {
                         store.corrupt.push(format!(
                             "issues/{n}: 幂等键撞车（issue_id {}）",
@@ -314,7 +439,13 @@ impl IssueStore {
         content_md5: &str,
         scan_id: &str,
     ) -> Result<UpsertOutcome, String> {
-        let key = crate::model::issue_key(path, content_md5, rule_id);
+        let key = crate::model::issue_key(
+            crate::model::face::ATTACK,
+            crate::model::issue_source::ATTACK,
+            path,
+            content_md5,
+            rule_id,
+        );
         if let Some(issue_id) = self.index.get(&key).cloned() {
             let issue = self
                 .issues
@@ -335,6 +466,49 @@ impl IssueStore {
             });
         }
         let issue = Issue::new(target_id, path, rule_id, layer, content_md5, scan_id);
+        write_json_pretty(&self.dir.join(format!("{}.json", issue.issue_id)), &issue)?;
+        self.index.insert(key, issue.issue_id.clone());
+        self.issues.insert(issue.issue_id.clone(), issue.clone());
+        Ok(UpsertOutcome::Created(issue.issue_id))
+    }
+
+    /// 防守语料 upsert（D2——face=defense + source 标签；幂等键带语料面，
+    /// 与攻击扫描同文件同规则互不吞并；target_id 恒本机）。语义与 upsert
+    /// 同构：新命中立议题 / 重复命中更新（hit_count+1，status/feedback 不动）。
+    pub fn upsert_defense(
+        &mut self,
+        source: &str,
+        rule_id: &str,
+        layer: &str,
+        path: &str,
+        content_md5: &str,
+        ref_id: &str,
+    ) -> Result<UpsertOutcome, String> {
+        let key = crate::model::issue_key(
+            crate::model::face::DEFENSE,
+            source,
+            path,
+            content_md5,
+            rule_id,
+        );
+        if let Some(issue_id) = self.index.get(&key).cloned() {
+            let issue = self
+                .issues
+                .get_mut(&issue_id)
+                .ok_or_else(|| format!("索引指向缺失议题 {issue_id}（内存不一致）"))?;
+            let mut next = issue.clone();
+            next.hit_count += 1;
+            next.last_scan_id = ref_id.to_string();
+            next.updated_ms = crate::timeutil::now_ms();
+            write_json_pretty(&self.dir.join(format!("{issue_id}.json")), &next)?;
+            let hit_count = next.hit_count;
+            *issue = next;
+            return Ok(UpsertOutcome::Updated {
+                issue_id,
+                hit_count,
+            });
+        }
+        let issue = Issue::defense(source, rule_id, layer, path, content_md5, ref_id);
         write_json_pretty(&self.dir.join(format!("{}.json", issue.issue_id)), &issue)?;
         self.index.insert(key, issue.issue_id.clone());
         self.issues.insert(issue.issue_id.clone(), issue.clone());
@@ -390,6 +564,8 @@ impl IssueStore {
             }
             if let Some(i) = self.issues.remove(&id) {
                 self.index.remove(&crate::model::issue_key(
+                    &i.face,
+                    &i.source,
                     &i.path,
                     &i.content_md5,
                     &i.rule_id,
@@ -1478,6 +1654,65 @@ impl PipeRunStore {
             }
         }
         items.sort_by_key(|b| std::cmp::Reverse(b.started_ms));
+        (items, notes)
+    }
+}
+
+/// 诊断档存储（批次五 B——一次诊断一文件，文件名带 ts 前缀新在前）。
+pub struct DiagStore;
+
+impl DiagStore {
+    fn diag_path(dir: &Path, diag_id: &str) -> PathBuf {
+        dir.join(format!("{diag_id}.json"))
+    }
+
+    /// 保存诊断档（写透）。
+    pub fn save(dir: &Path, rec: &crate::model::DiagRecord) -> Result<(), String> {
+        write_json_pretty(&Self::diag_path(dir, &rec.diag_id), rec)
+    }
+
+    /// 读单份诊断档（缺席 = None；破损 = honest Err）——批次五 C 战报导
+    /// 出消费（records/ 整编）。
+    #[allow(dead_code)]
+    pub fn load(dir: &Path, diag_id: &str) -> Result<Option<crate::model::DiagRecord>, String> {
+        let path = Self::diag_path(dir, diag_id);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw =
+            std::fs::read_to_string(&path).map_err(|e| format!("诊断档读取失败 {diag_id}: {e}"))?;
+        let r: crate::model::DiagRecord =
+            parse_json(&raw).map_err(|err| format!("诊断档解析失败 {diag_id}: {err}"))?;
+        Ok(Some(r))
+    }
+
+    /// 列装（diag_id 降序——ts 前缀新在前；破损文件跳过并进注记）——
+    /// 批次五 C 战报导出消费（records/ 整编）。
+    #[allow(dead_code)]
+    pub fn list(dir: &Path) -> (Vec<crate::model::DiagRecord>, Vec<String>) {
+        let mut items = Vec::new();
+        let mut notes = Vec::new();
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return (items, notes); // 目录缺席 = 首跑
+        };
+        let mut names: Vec<String> = rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".json"))
+            .collect();
+        names.sort();
+        for n in names {
+            let path = dir.join(&n);
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                notes.push(format!("diagnostics/{n}: 读取失败"));
+                continue;
+            };
+            match parse_json::<crate::model::DiagRecord>(&raw) {
+                Ok(r) => items.push(r),
+                Err(e) => notes.push(format!("diagnostics/{n}: {e}")),
+            }
+        }
+        items.reverse(); // 文件名 ts 前缀升序 → 降序（新在前）
         (items, notes)
     }
 }

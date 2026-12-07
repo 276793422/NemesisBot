@@ -14,9 +14,9 @@
  *   4. 微型 DOM 工具 + 分区渲染器注册表（SECTIONS——新增分区 = 加渲染器
  *      + manifest 声明，框架机制不动）。
  *
- * 工具直调数据面：plugins.native.call {plugin, tool:'action', args}（单工具
- * action 纪律——子动作并入 args.action；作用域会话只可绑定自身插件；操作
- * 安全闸全在宿主框架后端——审批/审计/estop 不经页面）。
+ * 工具直调数据面：plugins.native.call {plugin, tool:'action'|'defense', args}
+ * （双工具分区纪律——call/dcall 首参是子动作名并入 args.action；作用域会话
+ * 只可绑定自身插件；操作安全闸全在宿主框架后端——审批/审计/estop 不经页面）。
  * 页面实时性（P1）：数据桥轮询 + native_tool.finished 零内容体事件投影
  * （宿主 EventHub 无插件发布槽——P1 不做插件侧 SSE 发布）。
  * ============================================================ */
@@ -225,9 +225,10 @@
   }
 
   // 直调本插件工具（宿主框架后端全闸生效：作用域闸/信任阶梯/安全 8 层/审批）。
-  // **单工具 action 纪律（2026-12-06 拍板）**：插件只导出一个工具（裸名
-  // action，宿主注册 gouchen_action），本函数首参是**子动作名**——统一
-  // 并入 args.action 后经单一工具分发（call('status') = {action:'status'}）。
+  // **双工具分区纪律（2026-12-07 批次四 D1 拍板）**：插件导出两个裸名工具
+  // （attack 面 action 83 子动作 / defense 面 defense 独立生长），call()
+  // 首参是 attack 子动作名并入 args.action；dcall() 是 defense 面同构包装
+  // （tool: 'defense'——宿主注册 gouchen_defense，子动作并入 args.action）。
   // P1 八子动作：status/scan_start/scan_status/scan_cancel/issue_list/
   // issue_get/issue_feedback/issue_rejudge。
   function call(action, args) {
@@ -236,6 +237,15 @@
     Object.keys(a).forEach(function (k) { merged[k] = a[k]; });
     merged.action = action;
     return request('plugins.native', 'call', { plugin: PLUGIN, tool: 'action', args: merged });
+  }
+
+  // 防守翼直调（dcall——defense 工具子动作分发；与 call 同信封/同 unwrap）。
+  function dcall(action, args) {
+    var a = args || {};
+    var merged = {};
+    Object.keys(a).forEach(function (k) { merged[k] = a[k]; });
+    merged.action = action;
+    return request('plugins.native', 'call', { plugin: PLUGIN, tool: 'defense', args: merged });
   }
 
   // 工具结果信封解包：NpToolResult {is_error, content}——content 是子动作
@@ -327,14 +337,14 @@
     web_detect:      { title: '检测研判', render: renderWebDetect },
     web_action:      { title: '攻击行动', render: renderWebAction },
     web_flag:        { title: '得分物', render: renderWebFlag },
-    defense_monitor: { title: '文件监控', render: grayed('批次四', '防守翼文件监控随批次四装配：完整性基线与篡改告警在此呈现。') },
-    defense_traffic: { title: '流量与日志', render: grayed('批次四', '防守翼流量与日志分析随批次四装配。') },
-    defense_handle:  { title: '处置', render: grayed('批次四', '防守处置编排随批次四装配：处置动作全部经宿主安全闸。') },
-    defense_harden:  { title: '加固', render: grayed('批次四', '防守加固建议与落地核查随批次四装配。') },
-    defense_backup:  { title: '备份恢复', render: grayed('批次四', '备份与恢复随批次四装配。') },
-    defense_asset:   { title: '现场件', render: grayed('批次四', '防守翼现场件（远端采集守护）随批次四装配。') },
-    defense_hook:    { title: 'hook', render: grayed('批次四', '防守 hook 通道随批次四装配。') },
-    defense_judge:   { title: '防守研判视图', render: grayed('批次四', '防守翼研判视图随批次四装配（复用研判九字段结论面）。') },
+    defense_monitor: { title: '文件监控', render: renderDefenseMonitor },
+    defense_traffic: { title: '流量与日志', render: renderDefenseTraffic },
+    defense_handle:  { title: '处置', render: renderDefenseHandle },
+    defense_harden:  { title: '加固', render: renderDefenseHarden },
+    defense_backup:  { title: '备份恢复', render: renderDefenseBackup },
+    defense_asset:   { title: '现场件', render: renderDefenseAsset },
+    defense_hook:    { title: 'hook', render: renderDefenseHook },
+    defense_judge:   { title: '防守研判视图', render: renderDefenseJudge },
     settings:        { title: '设置', render: renderSettings },
   };
 
@@ -704,6 +714,44 @@
       }
     });
 
+    // 赛后复盘 / 战报导出卡（批次五 C——recap_run 机械统计直出 +
+    // dossier_export 自包含目录只读导出；LLM 叙事事后非实时，无模型回落）。
+    var recapCard = card('赛后复盘 / 战报导出', 'recap_run 机械统计直出（LLM 叙事后台追加）· dossier_export 七件套只读导出（新目录不覆盖）');
+    var recapBtns = h('div');
+    recapBtns.appendChild(h('button', {
+      class: 'gc-btn', text: '📊 复盘统计',
+      onclick: function () {
+        openModal('赛后复盘', function (body) {
+          body.appendChild(h('div', { class: 'gc-note', text: '统计中…' }));
+          call('recap_run', {}).then(function (r) {
+            clear(body);
+            var v = unwrap(r);
+            (v.notes || []).forEach(function (n) {
+              body.appendChild(h('div', { class: 'gc-evidence-line' }, [h('span', { class: 'gc-note', text: n })]));
+            });
+            if (v.narrative) body.appendChild(h('pre', { class: 'gc-evidence-snippet', text: v.narrative }));
+            body.appendChild(h('pre', { class: 'gc-evidence-snippet', text: JSON.stringify(v.stats, null, 2) }));
+          }).catch(function (err) { clear(body); body.appendChild(h('div', { class: 'gc-note is-err', text: err.message })); });
+        });
+      },
+    }));
+    recapBtns.appendChild(h('button', {
+      class: 'gc-btn', text: '📦 导出战报',
+      onclick: function () {
+        openModal('战报导出', function (body) {
+          body.appendChild(h('div', { class: 'gc-note', text: '导出中…' }));
+          call('dossier_export', {}).then(function (r) {
+            clear(body);
+            var v = unwrap(r);
+            body.appendChild(h('div', { class: 'gc-evidence-line' }, [h('span', { class: 'gc-note', text: '已导出 ' + v.files + ' 个文件 → ' + v.dir })]));
+            body.appendChild(h('div', { class: 'gc-evidence-line' }, [h('span', { class: 'gc-note', text: '议题 ' + v.issues_total + '（含研判档 ' + v.with_analysis + '）· 只读复制不动数据面 · 重复导出新目录不覆盖' })]));
+          }).catch(function (err) { clear(body); body.appendChild(h('div', { class: 'gc-note is-err', text: err.message })); });
+        });
+      },
+    }));
+    recapCard.appendChild(recapBtns);
+    root.appendChild(recapCard);
+
     // 实时事件流卡。
     var feed = h('div', { class: 'gc-feed' }, [h('span', { class: 'gc-none', text: '等待事件…（直调一次工具即可产生 native_tool.finished）' })]);
     var feedCard = card('实时事件流', '每插件独立事件通道（零内容体投影）');
@@ -782,9 +830,10 @@
     paintRemain();
     onWsReady(function () { refreshStatus().then(function () { paintRound(); paintRemain(); }).catch(function () { /* 快照仍在 */ }); });
 
-    // 执行面聚合卡（批次三 E——调度器/载荷服务/编排实例三类状态一行看全）。
+    // 执行面聚合卡（批次三 E 起步三类一行看全；批次四 E 扩第四臂哨兵现场件）；
+    // 批次四 E 补哨兵现场件第四行）。
     var execKv = h('div');
-    var execCard = card('执行面', '调度器 / 载荷分发 / 编排实例三类状态聚合（详情见调度·载荷·流水线子页）');
+    var execCard = card('执行面', '调度器 / 载荷分发 / 编排实例 / 哨兵现场件四类状态聚合（详情见各子页）');
     var execRefresh = h('button', {
       class: 'gc-btn', text: '↻ 刷新',
       onclick: function () { execRefresh.disabled = true; paintExec().then(function () { execRefresh.disabled = false; }).catch(function () { execRefresh.disabled = false; }); },
@@ -798,6 +847,7 @@
         call('schedule_list').catch(function () { return null; }),
         call('payload_status').catch(function () { return null; }),
         call('pipe_runs').catch(function () { return null; }),
+        dcall('asset_list').catch(function () { return null; }),
       ]).then(function (rs) {
         clear(execKv);
         var s = rs[0] && unwrap(rs[0]);
@@ -812,10 +862,17 @@
         var items = pr && pr.items || [];
         var active = items.filter(function (i) { return i.active; }).length;
         var pipeStr = pr ? '活动 ' + active + ' / 累计 ' + (pr.count !== undefined ? pr.count : items.length) + ' 实例' : '加载失败';
+        var al = rs[3] && unwrap(rs[3]);
+        var alRows = al && al.rows || [];
+        var alHealthy = alRows.filter(function (r) { return r.healthy; }).length;
+        var assetStr = al
+          ? '在册 ' + (al.total || 0) + ' · 健康 ' + alHealthy + (alRows.some(function (r) { return !r.healthy; }) ? '（缺失行 sweep 自动重下发）' : '')
+          : '加载失败';
         execKv.appendChild(kvList([
           ['调度器', schedStr],
           ['载荷分发', payStr],
           ['编排实例', pipeStr],
+          ['哨兵现场件', assetStr],
         ]));
       });
     }
@@ -2128,6 +2185,8 @@
             }).join(' → ');
             body.appendChild(h('div', { class: 'gc-none-row', text: '步骤: ' + stepsPreview }));
             if (p.note) body.appendChild(h('div', { class: 'gc-note', text: p.note }));
+            var hasTakeover = (p.steps || []).some(function (s) { return s.degrade && s.degrade.indexOf('ai:takeover') >= 0; });
+            if (hasTakeover) body.appendChild(h('div', { class: 'gc-note', text: '本契约含 ai:takeover 代班臂（契约确认 ' + (p.takeover_ack ? '✓ 已带' : '✕ 缺失——该臂会停步告警') + '）：运行期当场批 = 发起时勾选「允许 AI 代班」，缺省不批则代班臂停步告警永不静默接管。' }));
             var targets = wideArea('目标 id，一行一个（扇出 = 契约 × 目标，≤16）', '', 4);
             body.appendChild(formRow('目标清单', targets));
             var hasExec = (p.steps || []).some(function (s) { return s.kind === 'exec'; });
@@ -2144,6 +2203,11 @@
             }
             var timeoutIn = wideInput('秒（1-60，缺省 15）', '');
             body.appendChild(formRow('超时', timeoutIn));
+            var takeChk = null;
+            if (hasTakeover) {
+              takeChk = h('input', { type: 'checkbox' });
+              body.appendChild(formRow('允许 AI 代班', takeChk, '缺省不勾 = 代班臂未过审批闸停步告警永不静默接管；勾选 = 操作员当场批（契约另须带 takeover_ack 确认标记，两闸独立）'));
+            }
             var varsArea = wideArea('collect_url=…（每行一个，可空）', '', 3);
             body.appendChild(formRow('调用方变量', varsArea, '契约声明 vars（如 {collect_url}）——target/entry_id/flag_dir/round/cmd 锚点解析值后盖'));
             var result = h('div');
@@ -2162,6 +2226,7 @@
                   if (!isNaN(to) && to > 0) args.timeout_secs = to;
                   var vs = parseVarsText(varsArea.value);
                   if (vs) args.vars = vs;
+                  if (takeChk && takeChk.checked) args.allow_takeover = true;
                   call('pipe_run', args).then(function (rr) {
                     var v = unwrap(rr);
                     clear(result);
@@ -2197,7 +2262,7 @@
           ],
         }, null, 2);
         openModal(existing ? '编辑契约（' + existing.pipe_id + '）' : '新建契约', function (body) {
-          body.appendChild(h('div', { class: 'gc-note', text: '契约 JSON 全量编辑——保存即校验（schema/步型/降级链 retry:N/占位符拼写），非法拒存不落盘。args 里小写 {ident} 按占位符解析；expect 断言与 ${var} 豁免。' }));
+          body.appendChild(h('div', { class: 'gc-note', text: '契约 JSON 全量编辑——保存即校验（schema/步型/降级链 v2/占位符拼写），非法拒存不落盘。args 里小写 {ident} 按占位符解析；expect 断言与 ${var} 豁免。降级链逐臂声明（≤4 臂）：retry:N（重试 N 次 1..=10，至多一条）→ entry:alt（仅 exec 步，切备用入口）→ ai:takeover（恒链尾——AI 代班默认禁止，须契约带 takeover_ack=true 且运行期另有审批两闸：当场批 / 挂靠已批计划预授权；代班执行只标记待修永不静默）。' }));
           var area = h('textarea', { class: 'gc-input is-wide gc-area', rows: 18 });
           area.value = fill;
           area.spellcheck = false;
@@ -2246,7 +2311,8 @@
                 h('span', { class: 'gc-issue-path', text: s.step_id + '（' + s.title + ' · ' + s.kind + '）' }),
               ];
               if (s.code !== null && s.code !== undefined) bits.push(h('span', { class: 'gc-note', text: 'HTTP ' + s.code }));
-              if (s.attempts > 1) bits.push(h('span', { class: 'gc-note', text: '重试 ×' + (s.attempts - 1) }));
+              if (s.attempts > 1) bits.push(h('span', { class: 'gc-note', text: '降级尝试 ×' + s.attempts }));
+              if (s.taken_over) bits.push(h('span', { class: 'gc-note is-err', text: '⚠ AI 代班·待修' }));
               body.appendChild(h('div', { class: 'gc-evidence' }, [
                 h('div', { class: 'gc-evidence-line' }, bits),
                 s.output ? h('div', { class: 'gc-evidence-line' }, [h('code', { class: 'gc-evidence-snippet', text: s.output + (s.output_truncated ? '…（截断）' : '') })]) : null,
@@ -2256,6 +2322,47 @@
             (v.notes || []).forEach(function (n) {
               body.appendChild(h('div', { class: 'gc-note', text: n }));
             });
+            // 诊断巡检（批次五 B）：终态未成功实例可一键出诊断档（机械
+            // 首坏步先行 + AI 臂根因/提案；提案永不自动应用——只读展示）。
+            if (!v.active && !v.ok && (v.status === 'failed' || v.status === 'cancelled')) {
+              body.appendChild(h('div', { class: 'gc-toolbar' }, [
+                h('button', {
+                  class: 'gc-btn',
+                  text: '🔬 诊断巡检',
+                  onclick: function () { runPipeDiag(v.run_id, body); },
+                }),
+              ]));
+            }
+          });
+        }).catch(function (err) { alert(err.message); });
+      }
+
+      // 诊断巡检执行 + 记录渲染（diag_run 返回完整诊断档——机械症状 +
+      // AI 结论含 proposal_pipe 草稿；红线注记恒在：提案需人工 pipe_save）。
+      function runPipeDiag(runId, body) {
+        call('diag_run', { run_id: runId }).then(function (r) {
+          var d = unwrap(r);
+          body.appendChild(h('div', { class: 'gc-issue-path', text: '诊断档 ' + d.diag_id + '（首坏步 ' + d.first_bad_step + '）' }));
+          (d.symptoms || []).forEach(function (x) {
+            body.appendChild(h('div', { class: 'gc-evidence-line' }, [h('span', { class: 'gc-note is-err', text: '⚙ ' + x })]));
+          });
+          var ai = d.ai;
+          if (ai) {
+            body.appendChild(h('div', { class: 'gc-evidence-line' }, [
+              h('span', { class: 'gc-note', text: '根因假设：' + (ai.root_cause || '—') + (ai.model ? '（模型 ' + ai.model + '）' : '') }),
+            ]));
+            body.appendChild(h('div', { class: 'gc-evidence-line' }, [
+              h('span', { class: 'gc-note', text: '提案类别：' + (ai.proposal_kind === 'code' ? '代码级——转开发' : '数据级（pipe_save 修订草稿，人工评审后手动执行——永不自动应用）') }),
+            ]));
+            if (ai.advice) body.appendChild(h('div', { class: 'gc-evidence-line' }, [h('span', { class: 'gc-note', text: '建议：' + ai.advice })]));
+            if (ai.proposal_pipe && ai.proposal_kind === 'data') {
+              body.appendChild(h('pre', { class: 'gc-evidence-snippet', text: JSON.stringify(ai.proposal_pipe, null, 2) }));
+            }
+          } else {
+            body.appendChild(h('div', { class: 'gc-evidence-line' }, [h('span', { class: 'gc-note', text: 'AI 臂缺席——机械结论直出（无模型回落）' })]));
+          }
+          (d.notes || []).forEach(function (n) {
+            body.appendChild(h('div', { class: 'gc-evidence-line' }, [h('span', { class: 'gc-note', text: n })]));
           });
         }).catch(function (err) { alert(err.message); });
       }
@@ -2789,6 +2896,7 @@
             badge('载荷', 'plan'),
             h('span', { class: 'gc-issue-path', text: p.payload_id }),
             h('span', { class: 'gc-issue-rule', text: (p.sha256 || '').slice(0, 16) + ' · ' + (p.size || 0) + ' B' }),
+            badge('形态 ' + (p.obf || 'none'), p.obf === 'xor' ? 'warn' : 'plan'),
             h('span', { class: 'gc-note', text: p.note || '' }),
             h('span', { class: 'gc-note', text: fmtTs(p.added_ms) }),
           ]));
@@ -2812,6 +2920,7 @@
             ['载荷号', p.payload_id],
             ['sha256', p.sha256],
             ['体积', (p.size || 0) + ' B'],
+            ['形态', (p.obf || 'none') + (p.obf === 'none' ? '' : '（拉取链发混淆字节——消费端按形态解码）')],
             ['入库', fmtTs(p.added_ms)],
           ]));
           if (p.note) body.appendChild(h('div', { class: 'gc-note', text: p.note }));
@@ -2881,9 +2990,9 @@
       // 载荷 JSON 编辑器（入库——payload_id + content_b64 + note；同 id 幂等覆盖）。
       function openPayloadEditor() {
         openModal('新载荷（JSON 编辑器）', function (body) {
-          body.appendChild(h('div', { class: 'gc-note', text: '载荷入库 JSON——payload_id + content_b64（内容 base64，≤1MB）+ note 可选。同 id 重存 = 幂等覆盖；入库即 sha256 内容寻址。' }));
+          body.appendChild(h('div', { class: 'gc-note', text: '载荷入库 JSON——payload_id + content_b64（内容 base64，≤1MB）+ note 可选 + obf 形态（none|b64|xor，缺省 none；xor 需 obf_key 16-64 字符——流量形态掩护非加密，入库即混淆：blob 与 sha256 均为混淆后字节）。同 id 重存 = 幂等覆盖。' }));
           var area = h('textarea', { class: 'gc-input is-wide gc-area', rows: 10 });
-          area.value = JSON.stringify({ payload_id: 'poc-' + Date.now().toString(36), content_b64: '', note: '' }, null, 2);
+          area.value = JSON.stringify({ payload_id: 'poc-' + Date.now().toString(36), content_b64: '', note: '', obf: 'none', obf_key: '' }, null, 2);
           area.spellcheck = false;
           body.appendChild(area);
           var result = h('div');
@@ -3958,6 +4067,1268 @@
       if (ev.type !== 'native_tool.finished') return;
       loadLedger().catch(function () { /* ignore */ });
     });
+  }
+
+  // ------------------------------------------------------------------
+  // 分区：文件监控（防守翼批次四 A——基线 / 手动扫 / 自动巡逻 / 变化史）
+  // ------------------------------------------------------------------
+
+  function renderDefenseMonitor(root) {
+    // ---- 卡 1：基线（状态投影 + 采集表单） ----
+    var blRoot = wideInput('监控根绝对路径（留空 = 档案扫描根）');
+    var blNote = h('div', { class: 'gc-note' });
+    var blKv = h('div');
+    var blCard = card('监控基线', '走树 sha256 快照——完整性对比的唯一锚（同根重采覆盖）');
+    blCard.appendChild(blKv);
+    blCard.appendChild(formRow('监控根', blRoot));
+    blCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn is-primary', text: '📸 采集基线', onclick: doBaseline }),
+    ]));
+    blCard.appendChild(blNote);
+    root.appendChild(blCard);
+
+    // ---- 卡 2：手动扫（diff 结果三态 + 语料计数） ----
+    var scNote = h('div', { class: 'gc-note' });
+    var scOut = h('div');
+    var scCard = card('手动扫描', '当前树 vs 基线三态对比（增/改/删）——规则命中落防守语料议题');
+    scCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn is-primary', text: '🔍 立即扫描', onclick: doScan }),
+      h('button', { class: 'gc-btn', text: '↻ 刷新状态', onclick: loadStatus }),
+    ]));
+    scCard.appendChild(scNote);
+    scCard.appendChild(scOut);
+    root.appendChild(scCard);
+
+    // ---- 卡 3：自动巡逻（启停 + 间隔） ----
+    var wtEnabled = h('input', { type: 'checkbox' });
+    var wtInterval = wideInput('间隔秒（30..=3600，留空 = 沿用现有）');
+    var wtNote = h('div', { class: 'gc-note' });
+    var wtKv = h('div');
+    var wtCard = card('自动巡逻', 'watch.json 欲态真相源——线程常驻轮询，重启恢复；estop 冻结周期');
+    wtCard.appendChild(wtKv);
+    wtCard.appendChild(formRow('启用', wtEnabled, '周期性执行手动扫同款对比（quiet：零变化不发事件）'));
+    wtCard.appendChild(formRow('间隔秒', wtInterval));
+    wtCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn is-primary', text: '💾 应用巡逻', onclick: doWatch }),
+    ]));
+    wtCard.appendChild(wtNote);
+    root.appendChild(wtCard);
+
+    // ---- 卡 4：变化史（分页表） ----
+    var chBox = h('div');
+    var chPage = 0;
+    var chCard = card('变化史', 'rotated+current 时序拼接（新在后）——翻页查看');
+    chCard.appendChild(chBox);
+    chCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn', text: '← 上一页', onclick: function () { if (chPage > 0) { chPage -= 1; loadChanges(); } } }),
+      h('button', { class: 'gc-btn', text: '下一页 →', onclick: function () { chPage += 1; loadChanges(); } }),
+      h('button', { class: 'gc-btn', text: '↻ 刷新', onclick: function () { loadChanges(); } }),
+    ]));
+    root.appendChild(chCard);
+
+    function noteLine(el, ok, text) {
+      clear(el);
+      el.textContent = (ok ? '✓ ' : '✗ ') + text;
+      el.style.color = ok ? 'var(--gc-ok)' : 'var(--gc-danger)';
+    }
+
+    function paintBaseline(b) {
+      clear(blKv);
+      if (!b) {
+        blKv.appendChild(kvList([['状态', '基线缺席——下方采集后才有篡改对比语义']]));
+        return;
+      }
+      blKv.appendChild(kvList([
+        ['监控根', b.root],
+        ['采集时刻', fmtTs(b.taken_ms)],
+        ['条目数', b.entries],
+        ['越哈希帽（partial）', b.partial],
+        ['采集跳过', b.skipped],
+      ]));
+    }
+
+    function paintWatch(w) {
+      clear(wtKv);
+      if (!w) {
+        wtKv.appendChild(kvList([['状态', '未配置——默认停用']]));
+        wtEnabled.checked = false;
+        wtInterval.value = '';
+        return;
+      }
+      wtKv.appendChild(kvList([
+        ['欲态', w.enabled ? '巡逻中' : '停用'],
+        ['间隔', w.interval_secs + 's'],
+        ['更新时刻', fmtTs(w.updated_ms)],
+      ]));
+      wtEnabled.checked = !!w.enabled;
+      wtInterval.value = String(w.interval_secs || '');
+    }
+
+    function paintChanges(v) {
+      clear(chBox);
+      var tbl = h('table', { class: 'gc-table' });
+      var thead = h('thead', {}, [h('tr', {}, [
+        h('th', { text: '时刻' }), h('th', { text: '形态' }),
+        h('th', { text: '条目' }), h('th', { text: '大小' }),
+      ])]);
+      var tbody = h('tbody');
+      (v.items || []).forEach(function (it) {
+        var kind = it.kind || '?';
+        var kindBadge = kind === 'added' ? badge('新增', 'ok')
+          : kind === 'modified' ? badge('改动', 'warn')
+          : badge('删除', 'danger');
+        tbody.appendChild(h('tr', {}, [
+          h('td', { text: fmtTs(it.ts_ms) }),
+          h('td', {}, [kindBadge]),
+          h('td', { text: it.rel || '—' }),
+          h('td', { text: it.size ? String(it.size) : '—' }),
+        ]));
+      });
+      tbl.appendChild(thead);
+      tbl.appendChild(tbody);
+      chBox.appendChild(h('div', { class: 'gc-note', text: '共 ' + (v.total || 0) + ' 条（坏行 ' + (v.bad_lines || 0) + '）——本页 ' + (v.items || []).length + ' 条（页 ' + (chPage + 1) + '，每页 50）' }));
+      chBox.appendChild(tbl);
+      if (!(v.items || []).length) {
+        chBox.appendChild(emptyBanner('暂无变化', '基线之后监控树没有检出改动（或尚未采集基线）。'));
+      }
+    }
+
+    function paintScan(v) {
+      clear(scOut);
+      var c = v.counts || {};
+      var corpus = v.corpus || {};
+      var sum = h('div', { class: 'gc-note', text: '扫描 ' + (v.run_id || '—') + ' · 根 ' + (v.root || '—') + '：新增 ' + (c.added || 0) + ' / 改动 ' + (c.modified || 0) + ' / 删除 ' + (c.removed || 0) + ' · 语料议题 新' + (corpus.issues_new || 0) + ' 更' + (corpus.issues_updated || 0) + '（规则 ' + (corpus.rules || 0) + ' 条）' });
+      scOut.appendChild(sum);
+      var rows = [];
+      (v.added || []).forEach(function (e) { rows.push(['added', e]); });
+      (v.modified || []).forEach(function (e) { rows.push(['modified', e]); });
+      (v.removed || []).forEach(function (rel) { rows.push(['removed', { rel: rel }]); });
+      if (!rows.length) { return; }
+      var tbl = h('table', { class: 'gc-table' });
+      var tbody = h('tbody');
+      rows.forEach(function (r) {
+        var kindBadge = r[0] === 'added' ? badge('新增', 'ok')
+          : r[0] === 'modified' ? badge('改动', 'warn')
+          : badge('删除', 'danger');
+        tbody.appendChild(h('tr', {}, [
+          h('td', {}, [kindBadge]),
+          h('td', { text: r[1].rel || '—' }),
+          h('td', { text: r[1].size ? String(r[1].size) : '—' }),
+        ]));
+      });
+      tbl.appendChild(h('thead', {}, [h('tr', {}, [
+        h('th', { text: '形态' }), h('th', { text: '条目' }), h('th', { text: '大小' }),
+      ])]));
+      tbl.appendChild(tbody);
+      scOut.appendChild(tbl);
+    }
+
+    function loadStatus() {
+      return dcall('mon_status').then(function (r) {
+        var v = unwrap(r);
+        paintBaseline(v.baseline || null);
+        paintWatch(v.watch || null);
+        return v;
+      });
+    }
+
+    function loadChanges() {
+      return dcall('mon_changes', { limit: 50, offset: chPage * 50 }).then(function (r) {
+        paintChanges(unwrap(r));
+      });
+    }
+
+    function doBaseline() {
+      noteLine(blNote, true, '采集中…');
+      var args = {};
+      var rv = blRoot.value.trim();
+      if (rv) args.root = rv;
+      dcall('mon_baseline', args).then(function (r) {
+        var v = unwrap(r);
+        noteLine(blNote, true, '基线已落盘：' + v.entries + ' 条目（partial ' + v.partial + '，跳过 ' + (v.skipped || []).length + '）');
+        loadStatus().catch(function () { /* ignore */ });
+      }).catch(function (err) { noteLine(blNote, false, err.message); });
+    }
+
+    function doScan() {
+      noteLine(scNote, true, '扫描中…');
+      var args = {};
+      var rv = blRoot.value.trim();
+      if (rv) args.root = rv;
+      dcall('mon_scan', args).then(function (r) {
+        var v = unwrap(r);
+        noteLine(scNote, true, '扫描完成（' + (v.run_id || '—') + '）');
+        paintScan(v);
+        loadChanges().catch(function () { /* ignore */ });
+      }).catch(function (err) { noteLine(scNote, false, err.message); });
+    }
+
+    function doWatch() {
+      noteLine(wtNote, true, '应用中…');
+      var args = { enabled: wtEnabled.checked };
+      var iv = parseInt(wtInterval.value, 10);
+      if (iv) args.interval_secs = iv;
+      dcall('mon_watch', args).then(function (r) {
+        var v = unwrap(r);
+        noteLine(wtNote, true, v.note || '已应用');
+        paintWatch(v.watch);
+      }).catch(function (err) { noteLine(wtNote, false, err.message); });
+    }
+
+    // ---- 装配：先画骨架，桥就绪后拉数据。 ----
+    onWsReady(function () {
+      loadStatus().catch(function () { /* 基线缺席投影 */ });
+      loadChanges().catch(function () { /* ignore */ });
+    });
+    onEvent(function (ev) {
+      if (ev.type !== 'native_tool.finished') return;
+      loadStatus().catch(function () { /* ignore */ });
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // 分区：备份恢复（防守翼批次四 A——落库 / 清单 / 恢复 / 轮转策略）
+  // ------------------------------------------------------------------
+
+  function renderDefenseBackup(root) {
+    // ---- 卡 1：备份落库 ----
+    var tkPaths = wideArea('条目相对路径（每行一条；留空 = 基线全量）');
+    var tkNote = h('div', { class: 'gc-note' });
+    var tkCard = card('备份落库', '版本化备份（版本 = 备份时刻毫秒）——缺省按基线全量');
+    tkCard.appendChild(formRow('条目清单', tkPaths));
+    tkCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn is-primary', text: '💾 立即备份', onclick: doTake }),
+    ]));
+    tkCard.appendChild(tkNote);
+    root.appendChild(tkCard);
+
+    // ---- 卡 2：清单 + 恢复 ----
+    var lsBox = h('div');
+    var lsCard = card('备份清单与恢复', '条目哈希落位；恢复按版本写回监控树（缺省最新）');
+    lsCard.appendChild(lsBox);
+    root.appendChild(lsCard);
+
+    // ---- 卡 3：轮转策略 ----
+    var plKeep = wideInput('每条目保留版本数（1..=50）');
+    var plNote = h('div', { class: 'gc-note' });
+    var plCard = card('轮转策略', '对后续备份生效（存量版本不回溯收缩）');
+    plCard.appendChild(formRow('保留版本', plKeep));
+    plCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn is-primary', text: '💾 保存策略', onclick: doPolicy }),
+    ]));
+    plCard.appendChild(plNote);
+    root.appendChild(plCard);
+
+    function noteLine(el, ok, text) {
+      clear(el);
+      el.textContent = (ok ? '✓ ' : '✗ ') + text;
+      el.style.color = ok ? 'var(--gc-ok)' : 'var(--gc-danger)';
+    }
+
+    function paintList(v) {
+      clear(lsBox);
+      var p = v.policy || {};
+      plKeep.value = p.keep ? String(p.keep) : '';
+      if (!(v.items || []).length) {
+        lsBox.appendChild(emptyBanner('备份库为空', '先在文件监控分区采集基线，再执行备份落库。'));
+        return;
+      }
+      var tbl = h('table', { class: 'gc-table' });
+      var tbody = h('tbody');
+      (v.items || []).forEach(function (it) {
+        var latest = it.latest || {};
+        var sel = h('input', { type: 'checkbox' });
+        sel.setAttribute('data-rel', it.rel);
+        tbody.appendChild(h('tr', {}, [
+          h('td', {}, [sel]),
+          h('td', { text: it.rel }),
+          h('td', { text: String((it.versions || []).length) + ' 版' }),
+          h('td', { text: latest.v ? fmtTs(latest.v) : '—' }),
+          h('td', { text: latest.size ? String(latest.size) : '—' }),
+        ]));
+      });
+      tbl.appendChild(h('thead', {}, [h('tr', {}, [
+        h('th', { text: '选' }), h('th', { text: '条目' }),
+        h('th', { text: '版本数' }), h('th', { text: '最新版本' }), h('th', { text: '大小' }),
+      ])]));
+      tbl.appendChild(tbody);
+      lsBox.appendChild(h('div', { class: 'gc-note', text: '共 ' + (v.total || 0) + ' 条目（损坏 ' + (v.corrupt_entries || 0) + '）——保留策略 ' + (p.keep || '—') + ' 版' }));
+      lsBox.appendChild(tbl);
+      var selNote = h('div', { class: 'gc-note', text: '恢复版本毫秒（留空 = 最新）：' });
+      var verIn = wideInput('留空 = 最新');
+      verIn.style.maxWidth = '220px';
+      lsBox.appendChild(h('div', { class: 'gc-toolbar' }, [
+        selNote, verIn,
+        h('button', {
+          class: 'gc-btn is-primary', text: '⟲ 恢复勾选条目',
+          onclick: function () {
+            var rels = [];
+            lsBox.querySelectorAll('input[type=checkbox][data-rel]:checked').forEach(function (c) {
+              rels.push(c.getAttribute('data-rel'));
+            });
+            if (!rels.length) { noteLine(plNote, false, '先勾选要恢复的条目'); return; }
+            var args = { paths: rels };
+            var ver = parseInt(verIn.value, 10);
+            if (ver) args.version = ver;
+            noteLine(plNote, true, '恢复中…');
+            dcall('bk_restore', args).then(function (r) {
+              var v2 = unwrap(r);
+              noteLine(plNote, true, '恢复 ' + v2.restored_count + ' 条（跳过 ' + (v2.skipped || []).length + '）');
+            }).catch(function (err) { noteLine(plNote, false, err.message); });
+          },
+        }),
+      ]));
+    }
+
+    function loadList() {
+      return dcall('bk_list').then(function (r) {
+        paintList(unwrap(r));
+      });
+    }
+
+    function doTake() {
+      noteLine(tkNote, true, '备份中…');
+      var args = {};
+      var lines = String(tkPaths.value || '').split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
+      if (lines.length) args.paths = lines;
+      dcall('bk_take', args).then(function (r) {
+        var v = unwrap(r);
+        noteLine(tkNote, true, '备份 ' + v.taken_count + ' 条（跳过 ' + (v.skipped || []).length + '，轮转 ' + (v.rotated || 0) + '）');
+        loadList().catch(function () { /* ignore */ });
+      }).catch(function (err) { noteLine(tkNote, false, err.message); });
+    }
+
+    function doPolicy() {
+      noteLine(plNote, true, '保存中…');
+      var k = parseInt(plKeep.value, 10);
+      var args = k ? { keep: k } : {};
+      dcall('bk_policy', args).then(function (r) {
+        var v = unwrap(r);
+        noteLine(plNote, true, (v.policy && v.policy.keep ? '保留 ' + v.policy.keep + ' 版 · ' : '') + (v.note || '已保存'));
+      }).catch(function (err) { noteLine(plNote, false, err.message); });
+    }
+
+    // ---- 装配。 ----
+    onWsReady(function () {
+      loadList().catch(function () { /* 空库投影 */ });
+    });
+    onEvent(function (ev) {
+      if (ev.type !== 'native_tool.finished') return;
+      loadList().catch(function () { /* ignore */ });
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // 分区：流量与日志（防守翼批次四 B——日志监听 / tap 转发 / 双行史）
+  // ------------------------------------------------------------------
+
+  function renderDefenseTraffic(root) {
+    // ---- 卡 1：日志监听（tail 路径表 + 启停） ----
+    var lgPaths = wideArea('tail 绝对路径（每行一条；启用必填）');
+    var lgEnabled = h('input', { type: 'checkbox' });
+    var lgNote = h('div', { class: 'gc-note' });
+    var lgKv = h('div');
+    var lgCard = card('日志监听', 'tail-only 多路径收割——首见从当前末尾起步（历史不回放），半行不消费到换行齐，轮转从新末尾续起');
+    lgCard.appendChild(lgKv);
+    lgCard.appendChild(formRow('tail 路径表', lgPaths));
+    lgCard.appendChild(formRow('启用', lgEnabled, '启用时路径表留空 = 沿用现有欲态；停用清偏移'));
+    lgCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn is-primary', text: '💾 应用日志监听', onclick: doLogListen }),
+      h('button', { class: 'gc-btn', text: '↻ 刷新状态', onclick: loadListen }),
+    ]));
+    lgCard.appendChild(lgNote);
+    root.appendChild(lgCard);
+
+    // ---- 卡 2：日志收割行（分页表） ----
+    var leBox = h('div');
+    var lePage = 0;
+    var leCard = card('日志收割行', '完整行落史（规则命中带规则/层标记）——分页查看');
+    leCard.appendChild(leBox);
+    leCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn', text: '← 上一页', onclick: function () { if (lePage > 0) { lePage -= 1; loadLogEvents(); } } }),
+      h('button', { class: 'gc-btn', text: '下一页 →', onclick: function () { lePage += 1; loadLogEvents(); } }),
+      h('button', { class: 'gc-btn', text: '↻ 刷新', onclick: function () { loadLogEvents(); } }),
+    ]));
+    root.appendChild(leCard);
+
+    // ---- 卡 3：流量 tap（bind/port/upstream + 启停） ----
+    var tpBind = wideInput('绑定地址（留空 = 127.0.0.1；对外可见显式给 0.0.0.0）');
+    var tpPort = wideInput('监听端口（0 = 临时端口）');
+    var tpUp = wideInput('转发目标 host:port');
+    var tpEnabled = h('input', { type: 'checkbox' });
+    var tpNote = h('div', { class: 'gc-note' });
+    var tpKv = h('div');
+    var tpCard = card('流量 tap', '本机 TCP 转发（listen → forward upstream，非内核抓包——镜像口不做）；estop 停听');
+    tpCard.appendChild(tpKv);
+    tpCard.appendChild(formRow('绑定地址', tpBind));
+    tpCard.appendChild(formRow('监听端口', tpPort));
+    tpCard.appendChild(formRow('转发目标', tpUp));
+    tpCard.appendChild(formRow('启用', tpEnabled, '启用时端口/目标留空 = 沿用现有欲态'));
+    tpCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn is-primary', text: '💾 应用 tap', onclick: doTapListen }),
+    ]));
+    tpCard.appendChild(tpNote);
+    root.appendChild(tpCard);
+
+    // ---- 卡 4：流量摘要行（分页表） ----
+    var teBox = h('div');
+    var tePage = 0;
+    var teCard = card('流量摘要行', '上行首部摘要旁路记录（请求行 + Host）——分页查看');
+    teCard.appendChild(teBox);
+    teCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn', text: '← 上一页', onclick: function () { if (tePage > 0) { tePage -= 1; loadTapEvents(); } } }),
+      h('button', { class: 'gc-btn', text: '下一页 →', onclick: function () { tePage += 1; loadTapEvents(); } }),
+      h('button', { class: 'gc-btn', text: '↻ 刷新', onclick: function () { loadTapEvents(); } }),
+    ]));
+    root.appendChild(teCard);
+
+    function noteLine(el, ok, text) {
+      clear(el);
+      el.textContent = (ok ? '✓ ' : '✗ ') + text;
+      el.style.color = ok ? 'var(--gc-ok)' : 'var(--gc-danger)';
+    }
+
+    function paintListen(v) {
+      var lt = v.logtail || {};
+      var lp = lt.state || null;
+      clear(lgKv);
+      lgKv.appendChild(kvList([
+        ['欲态', lp && lp.enabled ? '监听中（' + (lp.paths || []).length + ' 路径）' : '停用'],
+        ['收割行累计', lt.rows != null ? lt.rows : '—'],
+        ['更新时刻', lp && lp.updated_ms ? fmtTs(lp.updated_ms) : '—'],
+      ]));
+      if (lp && (lp.paths || []).length) lgPaths.value = (lp.paths || []).join('\n');
+      lgEnabled.checked = !!(lp && lp.enabled);
+
+      var t = v.tap || {};
+      var ts2 = t.state || null;
+      clear(tpKv);
+      tpKv.appendChild(kvList([
+        ['欲态', ts2 && ts2.enabled ? (t.bound ? '监听中 ' + t.bound : '待绑（下周期重试）') : '停用'],
+        ['连接累计', t.connections != null ? t.connections : '—'],
+        ['摘要累计', t.digests != null ? t.digests : '—'],
+        ['更新时刻', ts2 && ts2.updated_ms ? fmtTs(ts2.updated_ms) : '—'],
+      ]));
+      if (ts2) {
+        tpBind.value = ts2.bind || '';
+        tpPort.value = ts2.listen_port != null ? String(ts2.listen_port) : '';
+        tpUp.value = ts2.upstream || '';
+      }
+      tpEnabled.checked = !!(ts2 && ts2.enabled);
+      if (v.estop) noteLine(tpNote, false, '急停冻结中——监听已摘除，release 后自动重绑');
+    }
+
+    function paintLogEvents(v) {
+      clear(leBox);
+      var tbl = h('table', { class: 'gc-table' });
+      var tbody = h('tbody');
+      (v.items || []).forEach(function (it) {
+        var ruleCell = it.rule_id
+          ? badge(it.rule_id + ' · ' + (it.layer || '?'), it.layer === 'strong' ? 'danger' : 'warn')
+          : document.createTextNode('—');
+        tbody.appendChild(h('tr', {}, [
+          h('td', { text: fmtTs(it.ts_ms) }),
+          h('td', { text: it.path || '—' }),
+          h('td', { text: it.line || '' }),
+          h('td', {}, [ruleCell]),
+        ]));
+      });
+      tbl.appendChild(h('thead', {}, [h('tr', {}, [
+        h('th', { text: '时刻' }), h('th', { text: '路径' }),
+        h('th', { text: '行' }), h('th', { text: '规则' }),
+      ])]));
+      tbl.appendChild(tbody);
+      leBox.appendChild(h('div', { class: 'gc-note', text: '共 ' + (v.total || 0) + ' 行（坏行 ' + (v.bad_lines || 0) + '）——本页 ' + (v.items || []).length + ' 行（页 ' + (lePage + 1) + '，每页 50）' }));
+      leBox.appendChild(tbl);
+      if (!(v.items || []).length) {
+        leBox.appendChild(emptyBanner('暂无收割行', '启用日志监听并给 tail 路径后，新写入的完整行落这里。'));
+      }
+    }
+
+    function paintTapEvents(v) {
+      clear(teBox);
+      var tbl = h('table', { class: 'gc-table' });
+      var tbody = h('tbody');
+      (v.items || []).forEach(function (it) {
+        var ruleCell = it.rule_id
+          ? badge(it.rule_id + ' · ' + (it.layer || '?'), it.layer === 'strong' ? 'danger' : 'warn')
+          : document.createTextNode('—');
+        tbody.appendChild(h('tr', {}, [
+          h('td', { text: fmtTs(it.ts_ms) }),
+          h('td', { text: it.peer || '—' }),
+          h('td', { text: (it.method || '?') + ' ' + (it.target || '?') }),
+          h('td', { text: it.host || '—' }),
+          h('td', {}, [ruleCell]),
+        ]));
+      });
+      tbl.appendChild(h('thead', {}, [h('tr', {}, [
+        h('th', { text: '时刻' }), h('th', { text: '来源' }),
+        h('th', { text: '请求' }), h('th', { text: 'Host' }), h('th', { text: '规则' }),
+      ])]));
+      tbl.appendChild(tbody);
+      teBox.appendChild(h('div', { class: 'gc-note', text: '共 ' + (v.total || 0) + ' 行（坏行 ' + (v.bad_lines || 0) + '）——本页 ' + (v.items || []).length + ' 行（页 ' + (tePage + 1) + '，每页 50）——tap 非内核抓包' }));
+      teBox.appendChild(tbl);
+      if (!(v.items || []).length) {
+        teBox.appendChild(emptyBanner('暂无摘要行', '启用 tap 并有连接经此转发后，上行请求头摘要落这里。'));
+      }
+    }
+
+    function loadListen() {
+      return dcall('listen_status').then(function (r) {
+        paintListen(unwrap(r));
+      });
+    }
+
+    function loadLogEvents() {
+      return dcall('log_events', { limit: 50, offset: lePage * 50 }).then(function (r) {
+        paintLogEvents(unwrap(r));
+      });
+    }
+
+    function loadTapEvents() {
+      return dcall('tap_events', { limit: 50, offset: tePage * 50 }).then(function (r) {
+        paintTapEvents(unwrap(r));
+      });
+    }
+
+    function doLogListen() {
+      noteLine(lgNote, true, '应用中…');
+      var args = { enabled: lgEnabled.checked };
+      var lines = String(lgPaths.value || '').split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
+      if (lines.length) args.paths = lines;
+      dcall('log_listen', args).then(function (r) {
+        var v = unwrap(r);
+        noteLine(lgNote, true, v.note || '已应用');
+        loadListen().catch(function () { /* ignore */ });
+      }).catch(function (err) { noteLine(lgNote, false, err.message); });
+    }
+
+    function doTapListen() {
+      noteLine(tpNote, true, '应用中…');
+      var args = { enabled: tpEnabled.checked };
+      var bv = tpBind.value.trim();
+      var pv = parseInt(tpPort.value, 10);
+      var uv = tpUp.value.trim();
+      if (bv) args.bind = bv;
+      if (!isNaN(pv)) args.listen_port = pv;
+      if (uv) args.upstream = uv;
+      dcall('tap_listen', args).then(function (r) {
+        var v = unwrap(r);
+        noteLine(tpNote, true, v.note || '已应用');
+        loadListen().catch(function () { /* ignore */ });
+      }).catch(function (err) { noteLine(tpNote, false, err.message); });
+    }
+
+    // ---- 装配：桥就绪后拉数据。 ----
+    onWsReady(function () {
+      loadListen().catch(function () { /* 欲态缺席投影 */ });
+      loadLogEvents().catch(function () { /* ignore */ });
+      loadTapEvents().catch(function () { /* ignore */ });
+    });
+    onEvent(function (ev) {
+      if (ev.type !== 'native_tool.finished') return;
+      loadListen().catch(function () { /* ignore */ });
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // 分区：防守研判视图（批次 C——外流告警 + 来源聚合 + 待处理清单 + 跨面升格注记）
+  // ------------------------------------------------------------------
+
+  function renderDefenseJudge(root) {
+    // ---- 卡 1：得分物外流告警（形态可配 + 启停 + 补扫） ----
+    var xfPattern = wideInput('形态正则（留空 = 沿用现有或缺省通用 flag 形）');
+    var xfEnabled = h('input', { type: 'checkbox' });
+    var xfNote = h('div', { class: 'gc-note' });
+    var xfKv = h('div');
+    var xfCard = card('得分物外流告警', '日志/流量两臂过形态正则（缺省通用 flag 形）——同内容窗口去重；补扫只看行史');
+    xfCard.appendChild(xfKv);
+    xfCard.appendChild(formRow('形态正则', xfPattern));
+    xfCard.appendChild(formRow('启用', xfEnabled));
+    xfCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn is-primary', text: '💾 应用外流告警', onclick: doExfilWatch }),
+      h('button', { class: 'gc-btn', text: '⟳ 全量补扫', onclick: doExfilScan }),
+    ]));
+    xfCard.appendChild(xfNote);
+    root.appendChild(xfCard);
+
+    // ---- 卡 2：来源聚合（by_source / by_status / by_layer） ----
+    var djKv = h('div');
+    var djSrcBox = h('div');
+    var djCard = card('来源聚合', 'face=defense 议题按来源/状态/层级聚合——面板与汇报单点');
+    djCard.appendChild(djKv);
+    djCard.appendChild(djSrcBox);
+    root.appendChild(djCard);
+
+    // ---- 卡 3：待处理防守议题（确认/否决 → 跨面升格注记随反馈回传） ----
+    var djListBox = h('div');
+    var djListNote = h('div', { class: 'gc-note' });
+    var djListCard = card('待处理防守议题', '确认（whitelist/miss_judged）自动关联同指纹攻击面议题并落升格台账；否决（false_positive）不升格');
+    djListBox.appendChild(djListNote);
+    djListCard.appendChild(djListBox);
+    root.appendChild(djListCard);
+
+    var checkedIds = {};
+
+    function noteLine(el, ok, text) {
+      clear(el);
+      el.textContent = (ok ? '✓ ' : '✗ ') + text;
+      el.style.color = ok ? 'var(--gc-ok)' : 'var(--gc-danger)';
+    }
+
+    function paintSummary(v) {
+      var xf = v.exfil || {};
+      var xs = xf.state || null;
+      clear(xfKv);
+      xfKv.appendChild(kvList([
+        ['欲态', xs && xs.enabled ? '告警中（同内容窗口去重）' : '停用'],
+        ['形态', xs && xs.pattern ? xs.pattern : '缺省通用 flag 形'],
+        ['命中累计', xf.hits != null ? xf.hits : '—'],
+        ['台账行', xf.ledger_rows != null ? xf.ledger_rows : '—'],
+      ]));
+      if (xs && xs.pattern) xfPattern.value = xs.pattern;
+      xfEnabled.checked = !!(xs && xs.enabled);
+      if (v.estop) noteLine(xfNote, false, '急停冻结中——外流臂静默跳过，release 后自动恢复');
+
+      clear(djKv);
+      var srcParts = [];
+      Object.keys(v.by_source || {}).forEach(function (k) {
+        var e = v.by_source[k] || {};
+        srcParts.push(k + ' ' + (e.total || 0) + '（待 ' + (e.pending || 0) + '）');
+      });
+      var statusParts = [];
+      Object.keys(v.by_status || {}).forEach(function (k) {
+        statusParts.push(k + ' ' + v.by_status[k]);
+      });
+      var layerParts = [];
+      Object.keys(v.by_layer || {}).forEach(function (k) {
+        layerParts.push(k + ' ' + v.by_layer[k]);
+      });
+      djKv.appendChild(kvList([
+        ['防守议题合计', v.total != null ? v.total : '—'],
+        ['按来源', srcParts.length ? srcParts.join('；') : '—'],
+        ['按状态', statusParts.length ? statusParts.join('；') : '—'],
+        ['按层', layerParts.length ? layerParts.join('；') : '—'],
+        ['升格台账', v.promote_ledger_rows != null ? v.promote_ledger_rows + ' 行' : '—'],
+      ]));
+
+      clear(djListBox);
+      checkedIds = {};
+      var tbl = h('table', { class: 'gc-table' });
+      var tbody = h('tbody');
+      (v.pending || []).forEach(function (it) {
+        var cb = h('input', { type: 'checkbox' });
+        cb.checked = !!checkedIds[it.issue_id];
+        cb.onchange = function () { checkedIds[it.issue_id] = cb.checked; };
+        tbody.appendChild(h('tr', {}, [
+          h('td', {}, [cb]),
+          h('td', { text: it.issue_id || '—' }),
+          h('td', { text: it.source || '—' }),
+          h('td', { text: (it.layer || '?') + ' · ' + (it.rule_id || '—') }),
+          h('td', { text: it.path || '—' }),
+          h('td', { text: '×' + (it.hit_count != null ? it.hit_count : '?') }),
+          h('td', { text: fmtTs(it.updated_ms) }),
+        ]));
+      });
+      tbl.appendChild(h('thead', {}, [h('tr', {}, [
+        h('th', { text: '✓' }), h('th', { text: '议题' }), h('th', { text: '来源' }),
+        h('th', { text: '层 · 规则' }), h('th', { text: '路径' }),
+        h('th', { text: '命中' }), h('th', { text: '更新' }),
+      ])]));
+      tbl.appendChild(tbody);
+      djListBox.appendChild(tbl);
+      if (!(v.pending || []).length) {
+        djListBox.appendChild(emptyBanner('暂无待处理防守议题', '监控/日志/流量/外流臂命中后议题落这里待研判。'));
+      }
+      djListBox.appendChild(h('div', { class: 'gc-toolbar' }, [
+        h('button', { class: 'gc-btn', text: '✓ 确认（防守权判）', onclick: function () { doFeedback('whitelist'); } }),
+        h('button', { class: 'gc-btn', text: '⚑ 确认（机械复判）', onclick: function () { doFeedback('miss_judged'); } }),
+        h('button', { class: 'gc-btn', text: '✗ 否决（误报）', onclick: function () { doFeedback('false_positive'); } }),
+      ]));
+    }
+
+    function doFeedback(kind) {
+      var ids = Object.keys(checkedIds).filter(function (k) { return checkedIds[k]; });
+      if (!ids.length) {
+        noteLine(djListNote, false, '先勾选至少一条议题');
+        return;
+      }
+      noteLine(djListNote, true, '反馈提交中（' + ids.length + ' 条）…');
+      // issue_feedback 在动作工具面（攻击/研判主工具）——call 非防御面 dcall。
+      call('issue_feedback', { issue_ids: ids, feedback: kind })
+        .then(function (r) {
+          var items = unwrap(r);
+          var promoted = (Array.isArray(items) ? items : []).filter(function (x) { return x && x.promoted; }).length;
+          noteLine(djListNote, true, '反馈已落（' + ids.length + ' 条）——升格 ' + promoted + ' 条（同指纹攻击面议题已关联）');
+          loadSummary().catch(function () { /* ignore */ });
+        })
+        .catch(function (err) { noteLine(djListNote, false, err.message); });
+    }
+
+    function doExfilWatch() {
+      noteLine(xfNote, true, '应用中…');
+      var args = { enabled: xfEnabled.checked };
+      var pv = xfPattern.value.trim();
+      if (pv) args.pattern = pv;
+      dcall('exfil_watch', args).then(function (r) {
+        var v = unwrap(r);
+        noteLine(xfNote, true, v.note || '已应用');
+        loadSummary().catch(function () { /* ignore */ });
+      }).catch(function (err) { noteLine(xfNote, false, err.message); });
+    }
+
+    function doExfilScan() {
+      noteLine(xfNote, true, '补扫中…');
+      dcall('exfil_scan', {}).then(function (r) {
+        var v = unwrap(r);
+        noteLine(xfNote, true, '补扫完成：扫 ' + (v.scanned || 0) + ' 行，新命中 ' + (v.hits || 0) + '，窗口内去重 ' + (v.deduped || 0));
+        loadSummary().catch(function () { /* ignore */ });
+      }).catch(function (err) { noteLine(xfNote, false, err.message); });
+    }
+
+    function loadSummary() {
+      return dcall('dj_summary', {}).then(function (r) {
+        paintSummary(unwrap(r));
+      });
+    }
+
+    // ---- 装配：桥就绪后拉数据。 ----
+    onWsReady(function () {
+      loadSummary().catch(function () { /* 欲态缺席投影 */ });
+    });
+    onEvent(function (ev) {
+      if (ev.type !== 'native_tool.finished') return;
+      loadSummary().catch(function () { /* ignore */ });
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // 分区：处置（防守翼批次四 D——挂起/恢复/复现重推 + 挂起清单）
+  // ------------------------------------------------------------------
+
+  function renderDefenseHandle(root) {
+    // ---- 卡 1：议题挂起 / 恢复（维护模式） ----
+    var spPaths = wideArea('条目相对路径（每行一条；监控根相对）');
+    var spTtl = wideInput('到期自动恢复秒（留空或 0 = 仅手动恢复）');
+    var spNote = h('div', { class: 'gc-note' });
+    var spCard = card('议题挂起 / 恢复', '维护模式：目标改名隔离（.gch_suspended 后缀）——ttl_secs>0 到期由调度自动改回，原路径被占诚实拒不覆盖');
+    spCard.appendChild(formRow('条目清单', spPaths));
+    spCard.appendChild(formRow('到期恢复', spTtl));
+    spCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn is-primary', text: '⏸ 挂起勾选条目', onclick: doSuspend }),
+      h('button', { class: 'gc-btn', text: '▶ 手动恢复条目', onclick: doResume }),
+    ]));
+    spCard.appendChild(spNote);
+    root.appendChild(spCard);
+
+    // ---- 卡 2：挂起清单 ----
+    var lsBox = h('div');
+    var lsCard = card('挂起清单', '持久化跨重启；到期行调度 sweep 自动恢复（estop 冻结）');
+    lsCard.appendChild(lsBox);
+    root.appendChild(lsCard);
+
+    // ---- 卡 3：复现重推（按备份版本写回） ----
+    var rpPaths = wideArea('条目相对路径（每行一条）');
+    var rpNote = h('div', { class: 'gc-note' });
+    var rpCard = card('复现重推', '按备份版本写回工作区（委托备份恢复单一路径——缺省最新版本）');
+    rpCard.appendChild(formRow('条目清单', rpPaths));
+    rpCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn is-primary', text: '⟲ 复现重推', onclick: doRepush }),
+    ]));
+    rpCard.appendChild(rpNote);
+    root.appendChild(rpCard);
+
+    function noteLine(el, ok, text) {
+      clear(el);
+      el.textContent = (ok ? '✓ ' : '✗ ') + text;
+      el.style.color = ok ? 'var(--gc-ok)' : 'var(--gc-danger)';
+    }
+
+    function pathsOf(area) {
+      return String(area.value || '').split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
+    }
+
+    function paintList(v) {
+      clear(lsBox);
+      if (!(v.rows || []).length) {
+        lsBox.appendChild(emptyBanner('挂起清单为空', '处置挂起后条目落这里；到期行由调度自动改回。'));
+        return;
+      }
+      var tbl = h('table', { class: 'gc-table' });
+      var tbody = h('tbody');
+      (v.rows || []).forEach(function (r) {
+        var due = r.resume_at_ms > 0;
+        tbody.appendChild(h('tr', {}, [
+          h('td', { text: r.rel }),
+          h('td', { text: fmtTs(r.suspended_ms) }),
+          h('td', { text: due ? fmtTs(r.resume_at_ms) : '仅手动' }),
+        ]));
+      });
+      tbl.appendChild(h('thead', {}, [h('tr', {}, [
+        h('th', { text: '条目' }), h('th', { text: '挂起时刻' }), h('th', { text: '到期恢复' }),
+      ])]));
+      tbl.appendChild(tbody);
+      lsBox.appendChild(h('div', { class: 'gc-note', text: '共 ' + (v.ledger_rows || 0) + ' 行（到期待恢复 ' + (v.due || 0) + '）' + (v.estop ? '——急停冻结中，sweep 暂停' : '') }));
+      lsBox.appendChild(tbl);
+    }
+
+    function loadList() {
+      return dcall('disp_list', {}).then(function (r) {
+        paintList(unwrap(r));
+      });
+    }
+
+    function doSuspend() {
+      var rels = pathsOf(spPaths);
+      if (!rels.length) { noteLine(spNote, false, '先填至少一条条目路径'); return; }
+      var args = { paths: rels };
+      var ttl = parseInt(spTtl.value, 10);
+      if (ttl > 0) args.ttl_secs = ttl;
+      noteLine(spNote, true, '挂起中…');
+      dcall('disp_suspend', args).then(function (r) {
+        var v = unwrap(r);
+        noteLine(spNote, true, '挂起 ' + (v.suspended || []).length + ' 条（跳过 ' + (v.skipped || []).length + '）——' + (v.note || ''));
+        loadList().catch(function () { /* ignore */ });
+      }).catch(function (err) { noteLine(spNote, false, err.message); });
+    }
+
+    function doResume() {
+      var rels = pathsOf(spPaths);
+      if (!rels.length) { noteLine(spNote, false, '先填至少一条条目路径'); return; }
+      noteLine(spNote, true, '恢复中…');
+      dcall('disp_resume', { paths: rels }).then(function (r) {
+        var v = unwrap(r);
+        noteLine(spNote, true, '恢复 ' + (v.resumed || []).length + ' 条（跳过 ' + (v.skipped || []).length + '）');
+        loadList().catch(function () { /* ignore */ });
+      }).catch(function (err) { noteLine(spNote, false, err.message); });
+    }
+
+    function doRepush() {
+      var rels = pathsOf(rpPaths);
+      if (!rels.length) { noteLine(rpNote, false, '先填至少一条条目路径'); return; }
+      noteLine(rpNote, true, '重推中…');
+      dcall('disp_repush', { paths: rels }).then(function (r) {
+        var v = unwrap(r);
+        noteLine(rpNote, true, '重推 ' + (v.restored_count || 0) + ' 条（跳过 ' + (v.skipped || []).length + '）——按备份版本写回');
+      }).catch(function (err) { noteLine(rpNote, false, err.message); });
+    }
+
+    // ---- 装配。 ----
+    onWsReady(function () {
+      loadList().catch(function () { /* 空库投影 */ });
+    });
+    onEvent(function (ev) {
+      if (ev.type !== 'native_tool.finished') return;
+      loadList().catch(function () { /* ignore */ });
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // 分区：加固（防守翼批次四 D——只读审计 / 权限臂 / 防火墙建议 / 体检）
+  // ------------------------------------------------------------------
+
+  function renderDefenseHarden(root) {
+    // ---- 卡 1：源码级危险面只读审计 ----
+    var auNote = h('div', { class: 'gc-note' });
+    var auBox = h('div');
+    var auCard = card('危险面只读审计', '走树 + 防守规则 + 敏感配置/密钥文件名在场盘点——报告不落任何改动');
+    auCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn is-primary', text: '🔍 跑只读审计', onclick: doAudit }),
+    ]));
+    auCard.appendChild(auNote);
+    auCard.appendChild(auBox);
+    root.appendChild(auCard);
+
+    // ---- 卡 2：webroot 权限执行臂 ----
+    var pmPaths = wideArea('条目相对路径（每行一条；监控根相对）');
+    var pmDry = h('input', { type: 'checkbox' });
+    pmDry.checked = true;
+    var pmNote = h('div', { class: 'gc-note' });
+    var pmCard = card('权限执行臂', 'Unix chmod 0o600——默认 dry-run 只出计划，显式去掉 dry-run 才动盘；Windows 形态诚实降级只读报告');
+    pmCard.appendChild(formRow('目标清单', pmPaths));
+    pmCard.appendChild(formRow('dry-run', pmDry));
+    pmCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn is-primary', text: '🔑 执行权限收紧', onclick: doPerms }),
+    ]));
+    pmCard.appendChild(pmNote);
+    root.appendChild(pmCard);
+
+    // ---- 卡 3：防火墙端口策略建议 ----
+    var fwPorts = wideArea('拟封锁目标端口（每行一个）');
+    var fwAllow = wideArea('操作员可达端口白名单（每行一个；留空拒绝生成——防自锁）');
+    var fwNote = h('div', { class: 'gc-note' });
+    var fwBox = h('div');
+    var fwCard = card('防火墙策略建议', 'advisory-only：生成 iptables/firewalld/netsh 命令文本供操作员人工落地——插件面不执行系统调用；gateway 自身监听端口不可探测，白名单请覆盖操作员可达端口');
+    fwCard.appendChild(formRow('拟封锁端口', fwPorts));
+    fwCard.appendChild(formRow('白名单端口', fwAllow));
+    fwCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn is-primary', text: '🛡 生成收紧建议', onclick: doFirewall }),
+    ]));
+    fwCard.appendChild(fwNote);
+    fwCard.appendChild(fwBox);
+    root.appendChild(fwCard);
+
+    // ---- 卡 4：防守姿态只读体检 ----
+    var ckNote = h('div', { class: 'gc-note' });
+    var ckBox = h('div');
+    var ckCard = card('防守姿态体检', '基线/备份/巡逻/规则/外流/tap/挂起清单/急停八项核对——不落任何改动');
+    ckCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn is-primary', text: '🩺 跑体检', onclick: doCheck }),
+    ]));
+    ckCard.appendChild(ckNote);
+    ckCard.appendChild(ckBox);
+    root.appendChild(ckCard);
+
+    function noteLine(el, ok, text) {
+      clear(el);
+      el.textContent = (ok ? '✓ ' : '✗ ') + text;
+      el.style.color = ok ? 'var(--gc-ok)' : 'var(--gc-danger)';
+    }
+
+    function linesOf(area) {
+      return String(area.value || '').split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
+    }
+
+    function portsOf(area, label) {
+      var lines = linesOf(area);
+      var out = [];
+      for (var i = 0; i < lines.length; i++) {
+        var n = parseInt(lines[i], 10);
+        if (!(n >= 0 && n <= 65535)) {
+          noteLine(fwNote, false, label + ' 含非法端口（须 0..=65535）: ' + lines[i]);
+          return null;
+        }
+        out.push(n);
+      }
+      return out;
+    }
+
+    function paintAudit(v) {
+      clear(auBox);
+      var tbl = h('table', { class: 'gc-table' });
+      var tbody = h('tbody');
+      (v.findings || []).forEach(function (f) {
+        tbody.appendChild(h('tr', {}, [
+          h('td', { text: f.rel }),
+          h('td', { text: (f.layer || '?') + ' · ' + (f.rule_id || '—') }),
+        ]));
+      });
+      tbl.appendChild(h('thead', {}, [h('tr', {}, [h('th', { text: '条目' }), h('th', { text: '层 · 规则' })])]));
+      tbl.appendChild(tbody);
+      auBox.appendChild(h('div', { class: 'gc-note', text: '文件 ' + (v.files || 0) + ' · 读内容 ' + (v.scanned || 0) + ' · 规则命中 ' + (v.findings || []).length + (v.findings_capped ? '（越帽截断）' : '') }));
+      if ((v.findings || []).length) auBox.appendChild(tbl);
+      var sens = v.sensitive || [];
+      if (sens.length) {
+        auBox.appendChild(h('div', { class: 'gc-note', text: '敏感配置/密钥在场 ' + sens.length + ' 项' + (v.sensitive_capped ? '（越帽截断）' : '') }));
+        var sTbl = h('table', { class: 'gc-table' });
+        var sBody = h('tbody');
+        sens.forEach(function (s) {
+          sBody.appendChild(h('tr', {}, [
+            h('td', { text: s.rel }),
+            h('td', { text: s.kind || '—' }),
+            h('td', { text: s.size != null ? String(s.size) : '—' }),
+          ]));
+        });
+        sTbl.appendChild(h('thead', {}, [h('tr', {}, [h('th', { text: '条目' }), h('th', { text: '类别' }), h('th', { text: '大小' })])]));
+        sTbl.appendChild(sBody);
+        auBox.appendChild(sTbl);
+      }
+      if (!(v.findings || []).length && !(sens || []).length) {
+        auBox.appendChild(emptyBanner('审计干净', '规则零命中且敏感配置文件名零在场。'));
+      }
+    }
+
+    function paintCheck(v) {
+      clear(ckBox);
+      var tbl = h('table', { class: 'gc-table' });
+      var tbody = h('tbody');
+      (v.items || []).forEach(function (it) {
+        tbody.appendChild(h('tr', {}, [
+          h('td', { text: it.ok ? '✓' : '✗', style: it.ok ? 'color:var(--gc-ok)' : 'color:var(--gc-danger)' }),
+          h('td', { text: it.item || '—' }),
+          h('td', { text: it.detail || '—' }),
+        ]));
+      });
+      tbl.appendChild(h('thead', {}, [h('tr', {}, [h('th', { text: '态' }), h('th', { text: '项' }), h('th', { text: '详情' })])]));
+      tbl.appendChild(tbody);
+      ckBox.appendChild(h('div', { class: 'gc-note', text: '通过 ' + (v.passed || 0) + '/' + (v.total || 0) }));
+      ckBox.appendChild(tbl);
+    }
+
+    function doAudit() {
+      noteLine(auNote, true, '审计中…');
+      dcall('hd_audit', {}).then(function (r) {
+        paintAudit(unwrap(r));
+        noteLine(auNote, true, '审计完成（只读——未落任何改动）');
+      }).catch(function (err) { noteLine(auNote, false, err.message); });
+    }
+
+    function doPerms() {
+      var rels = linesOf(pmPaths);
+      if (!rels.length) { noteLine(pmNote, false, '先填至少一条目标路径'); return; }
+      noteLine(pmNote, true, pmDry.checked ? 'dry-run 计划中…' : '执行收紧中…');
+      dcall('hd_perms', { paths: rels, dry_run: pmDry.checked }).then(function (r) {
+        var v = unwrap(r);
+        noteLine(pmNote, true, (v.dry_run ? 'dry-run 计划 ' : '已收紧 ') + (v.planned || []).length + ' 条 / 应用 ' + (v.applied || []).length + ' 条（跳过 ' + (v.skipped || []).length + '）');
+      }).catch(function (err) { noteLine(pmNote, false, err.message); });
+    }
+
+    function doFirewall() {
+      var ports = portsOf(fwPorts, '拟封锁端口');
+      if (ports === null) return;
+      var allow = portsOf(fwAllow, '白名单端口');
+      if (allow === null) return;
+      noteLine(fwNote, true, '生成建议中…');
+      var args = { ports: ports };
+      if (allow.length) args.allow_ports = allow;
+      dcall('hd_firewall', args).then(function (r) {
+        var v = unwrap(r);
+        clear(fwBox);
+        var s = v.suggestions || {};
+        var lines = [];
+        if (s.linux_iptables) lines.push('iptables: ' + s.linux_iptables);
+        if (s.linux_firewalld) lines.push('firewalld: ' + s.linux_firewalld);
+        if (s.windows_netsh) lines.push('netsh: ' + s.windows_netsh);
+        if (lines.length) {
+          lines.forEach(function (t) {
+            fwBox.appendChild(h('div', { class: 'gc-note', text: t }));
+          });
+        }
+        noteLine(fwNote, true, (v.note || '建议已生成') + (v.block_ports && v.block_ports.length ? '——封锁 ' + v.block_ports.join(',') : ''));
+      }).catch(function (err) { noteLine(fwNote, false, err.message); });
+    }
+
+    function doCheck() {
+      noteLine(ckNote, true, '体检中…');
+      dcall('hd_check', {}).then(function (r) {
+        paintCheck(unwrap(r));
+        noteLine(ckNote, true, '体检完成（只读——未落任何改动）');
+      }).catch(function (err) { noteLine(ckNote, false, err.message); });
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 分区：现场件（防守翼批次四 E——哨兵下发 / 台账自愈 / 卸载）
+  // ------------------------------------------------------------------
+
+  function renderDefenseAsset(root) {
+    // ---- 卡 1：哨兵下发（渲染 + 本机直写 + 读回字节比对探活） ----
+    var asLang = wideInput('php / asp / aspx / jsp / python / node');
+    var asPath = wideInput('落点路径（可选；绝对路径或监控根相对——留空按侦察快照自动探测 webroot）');
+    var asName = wideInput('基名（可选；缺省 gouchen_sentinel）');
+    var asNote = h('div', { class: 'gc-note' });
+    var asCard = card('哨兵下发', 'gd.tmpl 渲染（规则表 + 事件档位嵌入）→ 本机直写 + 读回字节比对探活；在册同落点 = 按台账升级覆盖，外来文件不覆盖');
+    asCard.appendChild(formRow('语言', asLang));
+    asCard.appendChild(formRow('落点', asPath));
+    asCard.appendChild(formRow('基名', asName));
+    asCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn is-primary', text: '🛰 下发哨兵', onclick: doPush }),
+    ]));
+    asCard.appendChild(asNote);
+    root.appendChild(asCard);
+
+    // ---- 卡 2：哨兵台账（在册即自愈对象——文件缺失 sweep 自动重下发） ----
+    var ltNote = h('div', { class: 'gc-note' });
+    var ltBox = h('div');
+    var ltCard = card('哨兵台账', '在册行 = 自愈对象——被重置/被清的哨兵由调度 sweep 按台账重下发（挂起位隔离不动；手动下线走行尾卸载）');
+    ltCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn', text: '↻ 刷新', onclick: function () { paintList().catch(function () { /* ignore */ }); } }),
+    ]));
+    ltCard.appendChild(ltNote);
+    ltCard.appendChild(ltBox);
+    root.appendChild(ltCard);
+
+    function noteLine(el, ok, text) {
+      clear(el);
+      el.textContent = (ok ? '✓ ' : '✗ ') + text;
+      el.style.color = ok ? 'var(--gc-ok)' : 'var(--gc-danger)';
+    }
+
+    function linesOf(area) {
+      return String(area.value || '').split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
+    }
+
+    function paintList() {
+      return dcall('asset_list', {}).then(function (r) {
+        var v = unwrap(r);
+        clear(ltBox);
+        var rows = v.rows || [];
+        var healthy = rows.filter(function (x) { return x.healthy; }).length;
+        ltNote.textContent = '在册 ' + (v.total || 0) + ' · 健康 ' + healthy + (v.estop ? ' · ' + badge('急停冻结', 'warn') : '') + '——缺失行由调度 sweep 自动重下发';
+        if (!rows.length) {
+          ltBox.appendChild(emptyBanner('台账空', '先下发哨兵——语言六件 php/asp/aspx/jsp/python/node（go 缝预留）；落点留空按侦察快照自动探测 webroot。'));
+          return;
+        }
+        var tbl = h('table', { class: 'gc-table' });
+        var tbody = h('tbody');
+        rows.forEach(function (row) {
+          tbody.appendChild(h('tr', {}, [
+            h('td', { text: row.path }),
+            h('td', { text: row.lang }),
+            h('td', { text: row.mode === 'block' ? '⛔ block' : '记录', style: row.mode === 'block' ? 'color:var(--gc-danger)' : '' }),
+            h('td', { text: (row.rules_count || 0) + ' 条 · v' + (row.rules_version || 1) }),
+            h('td', { text: row.healthy ? '✓ 在场' : '✗ 缺失（sweep 重下发中）', style: row.healthy ? 'color:var(--gc-ok)' : 'color:var(--gc-danger)' }),
+            h('td', { text: String(row.events_lines != null ? row.events_lines : '—') }),
+            h('td', {}, [h('button', { class: 'gc-btn', text: '卸载', onclick: function () { doRemove(row.path); } })]),
+          ]));
+        });
+        tbl.appendChild(h('thead', {}, [h('tr', {}, [
+          h('th', { text: '落点' }), h('th', { text: '语言' }), h('th', { text: '策略' }),
+          h('th', { text: '规则表' }), h('th', { text: '健康' }), h('th', { text: '事件行' }), h('th', { text: '操作' }),
+        ])]));
+        tbl.appendChild(tbody);
+        ltBox.appendChild(tbl);
+      });
+    }
+
+    function doPush() {
+      var lang = String(asLang.value || '').trim();
+      if (!lang) { noteLine(asNote, false, '先填语言（php / asp / aspx / jsp / python / node）'); return; }
+      var args = { lang: lang };
+      var path = String(asPath.value || '').trim();
+      if (path) args.path = path;
+      var name = String(asName.value || '').trim();
+      if (name) args.name = name;
+      noteLine(asNote, true, '下发中…');
+      dcall('asset_push', args).then(function (r) {
+        var v = unwrap(r);
+        noteLine(asNote, true, (v.action === 'upgrade' ? '升级覆盖' : '下发完成') + '：' + v.path + '（' + v.bytes + 'B，读回探活一致；事件档 ' + v.events_path + '）');
+        paintList().catch(function () { /* ignore */ });
+      }).catch(function (err) { noteLine(asNote, false, err.message); });
+    }
+
+    function doRemove(path) {
+      noteLine(ltNote, true, '卸载中…');
+      dcall('asset_remove', { paths: [path] }).then(function (r) {
+        var v = unwrap(r);
+        var first = (v.removed || [])[0] || {};
+        noteLine(ltNote, true, '已卸载（摘行即免自愈）——事件档保留取证，人工清理：' + (first.events_retained || path));
+        paintList().catch(function () { /* ignore */ });
+      }).catch(function (err) { noteLine(ltNote, false, err.message); });
+    }
+
+    onWsReady(function () { paintList().catch(function () { /* ignore */ }); });
+    onEvent(function (ev) {
+      if (ev.type === 'native_tool.finished') paintList().catch(function () { /* ignore */ });
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // 分区：hook（防守翼批次四 E——拦截规则表下发 / 拦截事件视图）
+  // ------------------------------------------------------------------
+
+  function renderDefenseHook(root) {
+    // ---- 卡 1：拦截规则表下发（path/param needle + record/block 两档） ----
+    var hkPaths = wideArea('哨兵路径（每行一条；绝对或监控根相对——仅在册哨兵可更新）');
+    var hkMode = h('select', {}, [
+      h('option', { value: '', text: '维持现档' }),
+      h('option', { value: 'record', text: 'record——只记录' }),
+      h('option', { value: 'block', text: 'block——命中 403' }),
+    ]);
+    var hkRules = wideArea('拦截规则（每行一条 kind:needle——kind ∈ path|param；留空 = 维持现表）');
+    var hkClear = h('input', { type: 'checkbox' });
+    var hkNote = h('div', { class: 'gc-note' });
+    var hkCard = card('拦截规则表', '下发即按台账重渲染哨兵写回（D7）；策略两档 record / block；勾选清空 = 显式清空规则表（哨兵只记录不拦）');
+    hkCard.appendChild(formRow('哨兵路径', hkPaths));
+    hkCard.appendChild(formRow('策略档', hkMode));
+    hkCard.appendChild(formRow('规则表', hkRules));
+    hkCard.appendChild(formRow('清空规则表', hkClear));
+    hkCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn is-primary', text: '⛓ 下发规则表', onclick: doHookSet }),
+    ]));
+    hkCard.appendChild(hkNote);
+    root.appendChild(hkCard);
+
+    // ---- 卡 2：拦截事件视图（哨兵运行时落盘 JSONL 回看） ----
+    var evPaths = wideArea('哨兵路径（每行一条；留空 = 全部台账行）');
+    var evLimit = wideInput('回看条数（默认 50，帽 500）');
+    var evNote = h('div', { class: 'gc-note' });
+    var evBox = h('div');
+    var evCard = card('拦截事件视图', '哨兵同目录 <文件名>.events.jsonl 直读（新在前回看最近窗）；进语料走 log_listen 挂事件档路径');
+    evCard.appendChild(formRow('哨兵路径', evPaths));
+    evCard.appendChild(formRow('回看条数', evLimit));
+    evCard.appendChild(h('div', { class: 'gc-toolbar' }, [
+      h('button', { class: 'gc-btn is-primary', text: '⚡ 拉取拦截事件', onclick: doEvents }),
+    ]));
+    evCard.appendChild(evNote);
+    evCard.appendChild(evBox);
+    root.appendChild(evCard);
+
+    function noteLine(el, ok, text) {
+      clear(el);
+      el.textContent = (ok ? '✓ ' : '✗ ') + text;
+      el.style.color = ok ? 'var(--gc-ok)' : 'var(--gc-danger)';
+    }
+
+    function linesOf(area) {
+      return String(area.value || '').split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
+    }
+
+    function doHookSet() {
+      var paths = linesOf(hkPaths);
+      if (!paths.length) { noteLine(hkNote, false, '先填至少一条哨兵路径'); return; }
+      var args = { paths: paths };
+      if (hkMode.value) args.mode = hkMode.value;
+      if (hkClear.checked) {
+        args.rules = [];
+      } else {
+        var rules = linesOf(hkRules);
+        if (rules.length) args.rules = rules;
+      }
+      if (!args.mode && args.rules === undefined) {
+        noteLine(hkNote, false, '无可更新内容——选策略档、填规则，或勾选清空规则表');
+        return;
+      }
+      noteLine(hkNote, true, '下发中…');
+      dcall('hook_set', args).then(function (r) {
+        var v = unwrap(r);
+        var hooked = v.hooked || [];
+        var skipped = v.skipped || [];
+        var skipTxt = skipped.length
+          ? '；跳过：' + skipped.map(function (s) { return s.path + '（' + s.reason + '）'; }).join('；')
+          : '';
+        noteLine(hkNote, true, '已更新 ' + hooked.length + '（版本随发 +1）' + skipTxt);
+      }).catch(function (err) { noteLine(hkNote, false, err.message); });
+    }
+
+    function doEvents() {
+      var args = {};
+      var paths = linesOf(evPaths);
+      if (paths.length) args.paths = paths;
+      var lim = parseInt(evLimit.value, 10);
+      if (lim > 0) args.limit = lim;
+      noteLine(evNote, true, '拉取中…');
+      dcall('hook_events', args).then(function (r) {
+        var v = unwrap(r);
+        clear(evBox);
+        var broken = (v.sources || []).reduce(function (a, s) { return a + (s.broken || 0); }, 0);
+        evNote.textContent = '事件总量 ' + (v.total || 0) + ' · 回看 ' + (v.returned || 0) + (broken ? ' · 坏行 ' + broken : '');
+        var items = v.items || [];
+        if (!items.length) {
+          evBox.appendChild(emptyBanner('零拦截事件', '哨兵运行时尚未落事件——访问触发后回看；事件档路径见现场件台账。'));
+          return;
+        }
+        var tbl = h('table', { class: 'gc-table' });
+        var tbody = h('tbody');
+        items.forEach(function (it) {
+          tbody.appendChild(h('tr', {}, [
+            h('td', { text: it.ts_ms ? fmtTs(it.ts_ms) : '—' }),
+            h('td', { text: it.asset_id || '—' }),
+            h('td', { text: it.ip || '—' }),
+            h('td', { text: it.method || '—' }),
+            h('td', { text: it.path || '—' }),
+            h('td', { text: it.rule_hit || '—' }),
+            h('td', { text: it.action === 'block' ? '⛔ 403' : '记录', style: it.action === 'block' ? 'color:var(--gc-danger)' : '' }),
+          ]));
+        });
+        tbl.appendChild(h('thead', {}, [h('tr', {}, [
+          h('th', { text: '时间' }), h('th', { text: '资产' }), h('th', { text: '来源' }),
+          h('th', { text: '方法' }), h('th', { text: '路径' }), h('th', { text: '命中' }), h('th', { text: '动作' }),
+        ])]));
+        tbl.appendChild(tbody);
+        evBox.appendChild(tbl);
+      }).catch(function (err) { noteLine(evNote, false, err.message); });
+    }
   }
 
   // ------------------------------------------------------------------

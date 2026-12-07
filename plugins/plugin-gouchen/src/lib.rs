@@ -176,14 +176,14 @@ unsafe fn read_c(ptr: *const c_char) -> Option<String> {
 const TOOLS_LIST_JSON: &str = r#"[
   {
     "name": "action",
-    "description": "勾陈统一行动入口（单一工具按子动作分发：status=运行态查询；scan_start=发起扫描返回 scan_id；scan_status=查进度；scan_cancel=取消；issue_list=议题清单（状态/层别/目标过滤分页）；issue_get=议题详情（九字段）；issue_feedback=反馈三值（误报/加白/漏报，可批量）；issue_rejudge=缓存重研判；target_list=目标花名册；target_add=接入远端目标（名称+host）；target_disable=禁用目标（停调度）；target_enable=启用（幂等）；target_remove=移除（软删）；target_select=选定当前目标；dataset_status=数据集状态与赛后边界；dataset_init=开赛初始化（归档旧树重建）；dataset_archive=赛后归档（调度闸关）；dataset_clear=归档区清场；recon_run=结构侦察产快照（指纹/敏感单/文件清单）；recon_list=快照清单；recon_get=快照详情；recon_diff=快照结构 diff；recon_tables=侦察数据面直读；probe_run=服务面探测（TCP 三态+banner+重置疑似）；probe_get=探测报告（最新+史册）；entry_add=接入入口/后门（kind+title+url 等；探活绑定指纹）；entry_list=入口清单（不出 headers）；entry_get=入口详情全量；entry_update=编辑入口（绑定场变更重置探活态）；entry_probe=入口探活（真实 HTTP）；entry_send=请求编辑器重发（自由覆盖只回预览）；entry_note=入口注记/认领（史≤50 条；claim 单向）；entry_delete=删除入口（硬删，缺席拒）；entry_exec=单发执行（marker 切取输出；cookies 续会话）；act_list=动作清单；act_get=动作详情；act_run=动作执行（占位符渲染+expect 判定）；act_runs=动作史清单；act_run_get=动作史详情；pipe_list=契约清单；pipe_get=契约详情；pipe_save=契约保存（非法拒存）；pipe_run=扇出执行（契约×目标；exec 步入口对齐；harvest 拒）；pipe_runs=实例清单；pipe_run_get=实例详情；pipe_cancel=取消实例（步进间生效）；plan_save=计划提案（免审凭证；修订=重新提案批）；plan_approve=计划批准（署名；旧批交集自动撤）；plan_revoke=计划撤销（reason 必填）；plan_list=计划清单；schedule_save=调度草稿（保存即校验）；schedule_enable=调度启用（挂靠计划须已批且覆盖）；schedule_disable=调度禁用；schedule_remove=调度移除（启用中拒）；schedule_list=调度清单+调度器状态；schedule_get=调度详情（编辑面预填）；schedule_run_now=手动立即发车（不占轮次记账）；capture_add=缴获入库（base64；≤256KB）；capture_list=缴获清单（按目标）；capture_confirm=缴获确认转入口；flag_add=得分物登记（去重）；flag_list=台账（过滤+状态计数）；flag_submit=提交计分平台（批量或缺省当前目标）；channel_get=提交通道读取；channel_set=通道配置（url/body 至少一处带 {flag}）；channel_test=试提交自检；rule_test=规则试跑（缺席=当前合并集）；rule_stats=规则调优统计（命中/误报/加白账面）；payload_add=载荷入库（base64 内容寻址；同 id 覆盖）；payload_list=载荷清单；payload_remove=载荷移除（引用计数删 blob）；payload_serve=分发启停（敲门必经；重启恢复）；payload_status=分发状态（实际口/token/窗口清单）；script_run=本地脚本执行（载荷成员+解释器跑通）；intel_add=情报入库（指纹→打法条目；同 id 覆盖）；intel_list=情报清单；intel_search=情报检索（子串扫全字段）；intel_match=指纹匹配（指纹集→候选按命中降序）；intel_remove=情报移除；lang_list=后门语言包清单；bd_site_eval=落点机械评估（webroot/可写/临时排序）；bd_deploy=后门部署（模板渲染写入+探活回读）；capture_leverage=缴获利用候选（LLM/机械兜底；落入口走 entry_update）)",
+    "description": "勾陈统一行动入口（单一工具按子动作分发：status=运行态查询；scan_start=发起扫描返回 scan_id；scan_status=查进度；scan_cancel=取消；issue_list=议题清单（过滤分页）；issue_get=议题详情；issue_feedback=反馈三值（可批量）；issue_rejudge=缓存重研判；target_list=目标花名册；target_add=接入远端目标；target_disable=禁用目标；target_enable=启用（幂等）；target_remove=移除（软删）；target_select=选定当前目标；dataset_status=数据集状态与赛后边界；dataset_init=开赛初始化（归档旧树重建）；dataset_archive=赛后归档（调度闸关）；dataset_clear=归档区清场；recon_run=结构侦察产快照；recon_list=快照清单；recon_get=快照详情；recon_diff=快照结构 diff；recon_tables=侦察数据面直读；probe_run=服务面探测（TCP 三态+banner）；probe_get=探测报告（最新+史册）；entry_add=接入入口/后门（探活绑定指纹）；entry_list=入口清单（不出 headers）；entry_get=入口详情全量；entry_update=编辑入口（绑定场变更重置探活态）；entry_probe=入口探活；entry_send=重发编辑器（只回预览）；entry_note=入口注记/认领（史≤50 条；claim 单向）；entry_delete=删除入口（硬删，缺席拒）；entry_exec=单发执行（marker 切输出；续会话）；act_list=动作清单；act_get=动作详情；act_run=动作执行（占位符+expect 判定）；act_runs=动作史清单；act_run_get=动作史详情；pipe_list=契约清单；pipe_get=契约详情；pipe_save=契约保存（非法拒存）；pipe_run=扇出执行（契约×目标）；pipe_runs=实例清单；pipe_run_get=实例详情；pipe_cancel=取消实例（步进间生效）；plan_save=计划提案（修订=重新提案批）；plan_approve=计划批准（署名）；plan_revoke=计划撤销（reason 必填）；plan_list=计划清单；schedule_save=调度草稿（保存即校验）；schedule_enable=调度启用（计划须已批）；schedule_disable=调度禁用；schedule_remove=调度移除（启用中拒）；schedule_list=调度清单+调度器状态；schedule_get=调度详情（编辑面预填）；schedule_run_now=手动立即发车；capture_add=缴获入库（base64；≤256KB）；capture_list=缴获清单（按目标）；capture_confirm=缴获确认转入口；flag_add=得分物登记（去重）；flag_list=台账（过滤+状态计数）；flag_submit=提交计分平台（批量，回执预览随单返回）；flag_backfill=人工回填平台裁定进台账；channel_get=提交通道读取；channel_set=通道配置（url/body 带 {flag}）；channel_test=试提交自检；rule_test=规则试跑（缺席=当前合并集）；rule_stats=规则调优统计（命中/误报/加白账面）；payload_add=载荷入库（内容寻址；obf=none|b64|xor 形态掩护非加密；同 id 覆盖）；payload_list=载荷清单；payload_remove=载荷移除（引用计数删 blob）；payload_serve=分发启停（重启恢复）；payload_status=分发状态（实际口/token/窗口清单）；script_run=本地脚本执行（解释器跑通）；intel_add=情报入库（同 id 覆盖）；intel_list=情报清单；intel_search=情报检索（子串扫全字段）；intel_match=指纹匹配（按命中降序）；intel_remove=情报移除；lang_list=后门语言包清单；bd_site_eval=落点机械评估（webroot/可写/临时排序）；bd_deploy=后门部署（写入+探活回读）；capture_leverage=缴获利用候选（LLM/机械兜底）；diag_run=失败流水线诊断巡检（机械首坏步先行；AI 臂根因假设+契约修订提案；提案永不自动应用）；recap_run=赛后复盘（机械统计直出；LLM 叙事事后非实时；无模型回落）；dossier_export=战报导出（自包含目录七件套；只读复制不覆盖）)",
     "parameters": {
       "type": "object",
       "properties": {
         "action": {
           "type": "string",
           "description": "子动作名",
-          "enum": ["status", "scan_start", "scan_status", "scan_cancel", "issue_list", "issue_get", "issue_feedback", "issue_rejudge", "target_list", "target_add", "target_disable", "target_enable", "target_remove", "target_select", "dataset_status", "dataset_init", "dataset_archive", "dataset_clear", "recon_run", "recon_list", "recon_get", "recon_diff", "recon_tables", "probe_run", "probe_get", "entry_add", "entry_list", "entry_get", "entry_update", "entry_probe", "entry_send", "entry_note", "entry_delete", "entry_exec", "act_list", "act_get", "act_run", "act_runs", "act_run_get", "pipe_list", "pipe_get", "pipe_save", "pipe_run", "pipe_runs", "pipe_run_get", "pipe_cancel", "plan_save", "plan_approve", "plan_revoke", "plan_list", "schedule_save", "schedule_enable", "schedule_disable", "schedule_remove", "schedule_list", "schedule_get", "schedule_run_now", "capture_add", "capture_list", "capture_confirm", "flag_add", "flag_list", "flag_submit", "channel_get", "channel_set", "channel_test", "rule_test", "rule_stats", "payload_add", "payload_list", "payload_remove", "payload_serve", "payload_status", "script_run", "intel_add", "intel_list", "intel_search", "intel_match", "intel_remove", "lang_list", "bd_site_eval", "bd_deploy", "capture_leverage"]
+          "enum": ["status", "scan_start", "scan_status", "scan_cancel", "issue_list", "issue_get", "issue_feedback", "issue_rejudge", "target_list", "target_add", "target_disable", "target_enable", "target_remove", "target_select", "dataset_status", "dataset_init", "dataset_archive", "dataset_clear", "recon_run", "recon_list", "recon_get", "recon_diff", "recon_tables", "probe_run", "probe_get", "entry_add", "entry_list", "entry_get", "entry_update", "entry_probe", "entry_send", "entry_note", "entry_delete", "entry_exec", "act_list", "act_get", "act_run", "act_runs", "act_run_get", "pipe_list", "pipe_get", "pipe_save", "pipe_run", "pipe_runs", "pipe_run_get", "pipe_cancel", "plan_save", "plan_approve", "plan_revoke", "plan_list", "schedule_save", "schedule_enable", "schedule_disable", "schedule_remove", "schedule_list", "schedule_get", "schedule_run_now", "capture_add", "capture_list", "capture_confirm", "flag_add", "flag_list", "flag_submit", "flag_backfill", "channel_get", "channel_set", "channel_test", "rule_test", "rule_stats", "payload_add", "payload_list", "payload_remove", "payload_serve", "payload_status", "script_run", "intel_add", "intel_list", "intel_search", "intel_match", "intel_remove", "lang_list", "bd_site_eval", "bd_deploy", "capture_leverage", "diag_run", "recap_run", "dossier_export"]
         },
         "profile_id": {
           "type": "string",
@@ -209,7 +209,7 @@ const TOOLS_LIST_JSON: &str = r#"[
         },
         "note": {
           "type": "string",
-          "description": "issue_feedback 可选：反馈注记（落规则增量文件）；entry_note 可选：入口注记（追加史，≤200 字符）；payload_add/intel_add 可选：注记"
+          "description": "issue_feedback 可选：反馈注记（落规则增量文件）；entry_note 可选：入口注记（追加史，≤200 字符）；payload_add/intel_add 可选：注记；flag_backfill 可选：回填注记（≤256 字符，缺席保留原注记）"
         },
         "status": {
           "type": "string",
@@ -316,7 +316,7 @@ const TOOLS_LIST_JSON: &str = r#"[
         },
         "run_id": {
           "type": "string",
-          "description": "act_run_get/pipe_run_get/pipe_cancel 必填：运行记录 id（act_=动作史，pipe_=流水线实例）"
+          "description": "act_run_get/pipe_run_get/pipe_cancel/diag_run 必填：运行记录 id（act_=动作史，pipe_=流水线实例）"
         },
         "pipe_id": {
           "type": "string",
@@ -341,6 +341,10 @@ const TOOLS_LIST_JSON: &str = r#"[
           "additionalProperties": {"type": "string"},
           "description": "act_run/pipe_run 可选：占位符变量表（模板自定义变量如 {user}/{pass}；target/entry_id/flag_dir/round/cmd 锚点解析值后盖调用方）"
         },
+        "allow_takeover": {
+          "type": "boolean",
+          "description": "pipe_run 可选：AI 代班臂运行期授权（缺省 false=代班臂未过闸即停步告警永不接管；true=操作员当场批——契约另须带 takeover_ack 确认标记，两闸独立；调度自动发车走挂靠已批计划预授权）"
+        },
         "claim": {
           "type": "boolean",
           "description": "entry_note 可选：认领入口（单向；true=已认领）"
@@ -352,6 +356,14 @@ const TOOLS_LIST_JSON: &str = r#"[
         "content_b64": {
           "type": "string",
           "description": "capture_add 必填：缴获内容 base64（解码后 ≤256KB 且非空）；payload_add 必填：载荷内容 base64（解码后 ≤1MB 且非空）"
+        },
+        "obf": {
+          "type": "string",
+          "description": "payload_add 可选：混淆形态 none|b64|xor（缺省 none=现状兼容）。流量形态掩护非加密——入库即混淆，blob 与 sha256 均为混淆后字节；xor 必须搭配 obf_key（16..=64 字符，留操作机本地清单）；b64/none 给 obf_key=诚实忽略"
+        },
+        "obf_key": {
+          "type": "string",
+          "description": "payload_add 可选：xor 循环密钥（16..=64 字符）；仅 obf=xor 消费，其余形态诚实忽略"
         },
         "source": {
           "type": "string",
@@ -365,6 +377,15 @@ const TOOLS_LIST_JSON: &str = r#"[
           "type": "array",
           "items": {"type": "string"},
           "description": "flag_submit 可选：批量得分物 id（缺席=当前目标全部可提交条目）"
+        },
+        "flag_id": {
+          "type": "string",
+          "description": "flag_backfill 必填：得分物 id（单条回填）"
+        },
+        "state": {
+          "type": "string",
+          "description": "flag_backfill 必填：回填台账状态（pending=拨回可重提 / submitted / accepted=平台收分 / rejected / failed）",
+          "enum": ["pending", "submitted", "accepted", "rejected", "failed"]
         },
         "round": {
           "type": "string",
@@ -474,6 +495,112 @@ const TOOLS_LIST_JSON: &str = r#"[
         "shell": {
           "type": "string",
           "description": "bd_deploy 可选：执行通道壳（sh/cmd，缺省 sh）"
+        }
+      },
+      "required": ["action"]
+    },
+    "operation_type": "write",
+    "min_tier": "auto",
+    "mode": "sync"
+  },
+  {
+    "name": "defense",
+    "description": "勾陈防守翼统一入口（单工具按子动作分发：mon_baseline=监控基线采集（走树 sha256 快照落盘，同根重采覆盖）；mon_scan=手动扫 diff（当前树 vs 基线增/改/删三态；变化落史册+规则命中落防守语料议题）；mon_status=监控状态投影（基线/巡逻欲态/最近周期）；mon_watch=自动巡逻启停（watch.json 欲态真相源+线程常驻轮询，重启恢复，estop 冻结周期）；mon_changes=变化史清单（分页窗口）；bk_take=备份落库（版本化+轮转按策略）；bk_list=备份清单（条目+版本+策略）；bk_restore=恢复写回（按条目版本写回监控树）；bk_policy=轮转策略读取/设置；log_listen=日志监听启停（logtail.json 欲态真相源，tail-only 多路径——首见从当前末尾起步不回放史，轮转/重置从新末尾续起）；log_events=日志收割行清单（分页窗口，新在后）；tap_listen=tap 启停/配置（tap.json 欲态真相源；本机 TCP tap 接收转发 upstream，非内核抓包；bind 缺省回环；estop 摘监听；启停/换参摘监听下周期重绑）；tap_events=流量摘要行清单（分页窗口，新在后）；listen_status=监听件统一状态投影（两欲态+实绑地址+计数+estop 态+诚实边界注记）；exfil_watch=得分物外流告警启停/配形（exfil.json 欲态真相源；pattern 可配缺省通用 flag 形，启用时给定必须可编译；同内容窗口去重——日志/流量两臂共享去重表）；exfil_scan=外流全量补扫（对行史 logtail 行文本+tapd 摘要过当前形态——watch 关着也能补扫，命中与 watch 同一去重窗口）；dj_summary=防守研判视图（face=defense 议题按来源/状态/层级聚合+待处理清单+外流告警面+升格台账计数——面板与汇报单点）；disp_suspend=议题挂起（维护模式：目标改名隔离 .gch_suspended 后缀+清单持久化；ttl_secs>0 到期自动恢复，0/缺席=仅手动恢复）；disp_resume=手动恢复（挂起文件改回原名+清单行摘除；原路径被占诚实拒不覆盖）；disp_repush=复现重推（按备份版本写回工作区——委托备份恢复单一路径）；disp_list=挂起清单投影（行清单+到期计数）；hd_audit=源码级危险面只读审计（走树+防守规则+敏感配置/密钥文件名在场盘点——报告不落改动）；hd_perms=webroot 权限执行臂（Unix chmod 0o600；默认 dry-run 只出计划，显式 dry_run=false 才执行；Windows 诚实降级只读报告）；hd_firewall=防火墙端口策略建议（advisory-only 生成 iptables/firewalld/netsh 命令文本；防自锁护栏：allow_ports 白名单为空拒绝生成，白名单端口从封锁集剥离；插件面不执行系统调用）；hd_check=防守姿态只读体检（基线/备份/巡逻/规则/外流/tap/挂起清单/急停八项核对）；asset_push=哨兵记录件下发（语言感知 gd.tmpl 渲染——GCSDS/GCSDE 标记协议；落点=显式 path 或 recon 快照自动探测 webroot；本机直写+读回探活；在册同落点=升级覆盖，外来文件占位诚实拒不覆盖；策略缺省 record）；asset_remove=哨兵卸载（摘哨兵文件+摘台账行，事件档保留取证面；摘行即免自愈）；asset_list=哨兵台账投影（行清单+盘面健康+事件行数——在册即自愈对象）；hook_set=拦截规则表更新（哨兵内置形态黑名单 path/param 两族 needle+record/block 两档策略——下发即按台账重渲染哨兵写回；rules 空数组=显式清空）；hook_events=拦截事件视图（哨兵落盘 JSONL 直读，新在前回看最近窗；paths 缺席=全部台账行；进语料走 log_listen 挂事件档路径）；哨兵在册即自愈对象——文件缺失由调度 sweep 自动重下发（重置重下发语义）；范围声明：应用层哨兵拦截，非内核 hook/WAF",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "description": "子动作名",
+          "enum": ["mon_baseline", "mon_scan", "mon_status", "mon_watch", "mon_changes", "bk_take", "bk_list", "bk_restore", "bk_policy", "log_listen", "log_events", "tap_listen", "tap_events", "listen_status", "exfil_watch", "exfil_scan", "dj_summary", "disp_suspend", "disp_resume", "disp_repush", "disp_list", "hd_audit", "hd_perms", "hd_firewall", "hd_check", "asset_push", "asset_remove", "asset_list", "hook_set", "hook_events"]
+        },
+        "root": {
+          "type": "string",
+          "description": "mon_baseline/mon_scan/bk_take 可选：监控根绝对路径（缺省=档案扫描根；显式给定只验存在——操作员意图）"
+        },
+        "paths": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "bk_take 可选：备份条目相对路径表（缺席=基线全量；显式根与基线根不一致时必填）；bk_restore/disp_repush 必填：恢复/重推条目相对路径表；disp_suspend/disp_resume 必填：挂起/恢复条目相对路径表（监控根相对）；hd_perms 必填：权限收紧目标相对路径表；asset_remove/hook_set 必填：哨兵路径表（绝对或监控根相对）；hook_events 可选：哨兵路径表（缺席=全部台账行）；log_listen 可选：tail 绝对路径表（缺席=沿用现有欲态）"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "mon_watch/log_listen/tap_listen/exfil_watch 必填：启停欲态（true=启 false=停）"
+        },
+        "interval_secs": {
+          "type": "integer",
+          "description": "mon_watch 可选：巡逻间隔秒（30..=3600；缺席=沿用现有或缺省 60）"
+        },
+        "limit": {
+          "type": "integer",
+          "description": "mon_changes/log_events/tap_events 可选：分页大小（默认 50，帽 500）"
+        },
+        "offset": {
+          "type": "integer",
+          "description": "mon_changes/log_events/tap_events 可选：分页起点（默认 0）"
+        },
+        "version": {
+          "type": "integer",
+          "description": "bk_restore/disp_repush 可选：恢复/重推版本毫秒（缺席=最新版本）"
+        },
+        "keep": {
+          "type": "integer",
+          "description": "bk_policy 可选：每条目保留版本数（1..=50；缺席=只读当前策略）"
+        },
+        "bind": {
+          "type": "string",
+          "description": "tap_listen 可选：监听绑定地址（缺省 127.0.0.1——对外可见显式给 0.0.0.0）"
+        },
+        "listen_port": {
+          "type": "integer",
+          "description": "tap_listen 可选：监听端口（0 = 临时端口；启用时缺席沿用现有欲态）"
+        },
+        "upstream": {
+          "type": "string",
+          "description": "tap_listen 可选：转发目标 host:port（启用时缺席沿用现有欲态）"
+        },
+        "pattern": {
+          "type": "string",
+          "description": "exfil_watch 可选：得分物形态正则（空/缺席=沿用现有或缺省通用 flag 形；启用时给定必须可编译——非法正则诚实拒绝不静默纠偏）"
+        },
+        "ttl_secs": {
+          "type": "integer",
+          "description": "disp_suspend 可选：到期自动恢复秒（0/缺席=仅手动恢复；>0 由调度 sweep 到期改回）"
+        },
+        "ports": {
+          "type": "array",
+          "items": {"type": "integer"},
+          "description": "hd_firewall 拟封锁目标端口显式列表（缺席/空=诚实无对象不生成建议；显式列表是防误封第一道闸）"
+        },
+        "dry_run": {
+          "type": "boolean",
+          "description": "hd_perms 可选：默认 true 只出计划不动盘；显式 false 才执行（Unix chmod 0o600）"
+        },
+        "allow_ports": {
+          "type": "array",
+          "items": {"type": "integer"},
+          "description": "hd_firewall 必填：操作员可达端口白名单（防自锁护栏——为空拒绝生成收紧建议；白名单端口从封锁集剥离）"
+        },
+        "lang": {
+          "type": "string",
+          "description": "asset_push 必填：哨兵语言（语言包目录名；六包 php/asp/aspx/jsp/python/node——扩展映射在册语言；go 缝预留编译形态臂声明位不进映射）"
+        },
+        "recon_id": {
+          "type": "string",
+          "description": "asset_push 可选：WebRoot 自动探测用侦察快照 id（缺席=最新快照；path 显式给出时忽略）"
+        },
+        "name": {
+          "type": "string",
+          "description": "asset_push 可选：哨兵文件基名（缺省 gouchen_sentinel；裸名校验，扩展按语言自动补）"
+        },
+        "mode": {
+          "type": "string",
+          "description": "hook_set 可选：拦截策略档（record=只记录 | block=命中阻断——记录+阻断两档；缺席=沿用台账现值）"
+        },
+        "rules": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "hook_set 可选：拦截规则表（kind:needle 复合串，kind ∈ path|param，如 \"path:/admin\"、\"param:eval(\"；空数组=显式清空；缺席=沿用台账现值）"
         }
       },
       "required": ["action"]
@@ -591,6 +718,7 @@ fn issue_summary(i: &model::Issue) -> serde_json::Value {
         "status": i.status,
         "feedback": i.feedback,
         "face": i.face,
+        "source": i.source,
         "direction": i.direction,
         "content_md5": i.content_md5,
         "first_seen_ms": i.first_seen_ms,
@@ -1275,6 +1403,10 @@ fn tool_pipe_run(st: &PluginState, args: &serde_json::Value) -> native_plugin::N
             opt_str(args, "cmd")?,
             args.get("timeout_secs").and_then(|v| v.as_u64()),
             &opt_vars(args)?,
+            // AI 代班运行期授权（§2.4 红线：缺省 false=代班臂停步告警，
+            // 显式 true=操作员当场批——契约确认标记是另一道独立闸）。
+            args.get("allow_takeover")
+                .is_some_and(|v| v.as_bool() == Some(true)),
         )
     };
     match run() {
@@ -1439,6 +1571,8 @@ fn tool_payload_add(st: &PluginState, args: &serde_json::Value) -> native_plugin
             req_str(args, "payload_id")?,
             req_str(args, "content_b64")?,
             opt_str(args, "note")?,
+            opt_str(args, "obf")?,
+            opt_str(args, "obf_key")?,
         )
     };
     match run() {
@@ -1624,6 +1758,30 @@ fn tool_capture_leverage(
     }
 }
 
+fn tool_diag_run(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match req_str(args, "run_id").and_then(|id| st.engine.diag_run(id)) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_recap_run(st: &PluginState, _args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.recap_run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_dossier_export(st: &PluginState, _args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.dossier_export() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
 fn tool_capture_add(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
     use native_plugin::NpToolResult;
     let run = || -> Result<serde_json::Value, String> {
@@ -1724,6 +1882,22 @@ fn tool_flag_submit(st: &PluginState, args: &serde_json::Value) -> native_plugin
             Some(_) => return Err("flag_ids 必须是字符串数组".to_string()),
         };
         st.engine.flag_submit(ids.as_deref())
+    };
+    match run() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_flag_backfill(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let run = || -> Result<serde_json::Value, String> {
+        let v = st.engine.flag_backfill(
+            req_str(args, "flag_id")?,
+            req_str(args, "state")?,
+            opt_str(args, "note")?,
+        )?;
+        Ok(serde_json::json!({ "backfilled": true, "flag": v }))
     };
     match run() {
         Ok(v) => NpToolResult::ok(v.to_string()),
@@ -1874,6 +2048,7 @@ fn tool_action(st: &PluginState, args_json: &str) -> native_plugin::NpToolResult
         "flag_add" => tool_flag_add(st, &parsed),
         "flag_list" => tool_flag_list(st, &parsed),
         "flag_submit" => tool_flag_submit(st, &parsed),
+        "flag_backfill" => tool_flag_backfill(st, &parsed),
         "channel_get" => tool_channel_get(st),
         "channel_set" => tool_channel_set(st, &parsed),
         "channel_test" => tool_channel_test(st),
@@ -1894,6 +2069,9 @@ fn tool_action(st: &PluginState, args_json: &str) -> native_plugin::NpToolResult
         "bd_site_eval" => tool_bd_site_eval(st, &parsed),
         "bd_deploy" => tool_bd_deploy(st, &parsed),
         "capture_leverage" => tool_capture_leverage(st, &parsed),
+        "diag_run" => tool_diag_run(st, &parsed),
+        "recap_run" => tool_recap_run(st, &parsed),
+        "dossier_export" => tool_dossier_export(st, &parsed),
         "" => {
             const ACTIONS: &[&str] = &[
                 "status",
@@ -1959,6 +2137,7 @@ fn tool_action(st: &PluginState, args_json: &str) -> native_plugin::NpToolResult
                 "flag_add",
                 "flag_list",
                 "flag_submit",
+                "flag_backfill",
                 "channel_get",
                 "channel_set",
                 "channel_test",
@@ -1979,6 +2158,9 @@ fn tool_action(st: &PluginState, args_json: &str) -> native_plugin::NpToolResult
                 "bd_site_eval",
                 "bd_deploy",
                 "capture_leverage",
+                "diag_run",
+                "recap_run",
+                "dossier_export",
             ];
             NpToolResult::err(format!(
                 "缺少 action 参数（{} 子动作：{}）",
@@ -1991,7 +2173,9 @@ fn tool_action(st: &PluginState, args_json: &str) -> native_plugin::NpToolResult
 }
 
 /// 工具分发（裸名；前缀在宿主侧拼装，插件内只见裸名）。
-/// 单工具纪律：清单恒一个 `action` 裸名，其余裸名一律诚实拒绝。
+/// 双工具分区纪律（2026-12-07 批次四 D1 拍板）：attack 面 `action`（83 子
+/// 动作）+ defense 面 `defense`（防守子动作独立生长——description 4000 字
+/// 节帽装不下双翼全集，分区利于模型选型）；其余裸名一律诚实拒绝。
 fn dispatch_tool(st: &PluginState, name: &str, args: &str) -> native_plugin::NpToolResult {
     use native_plugin::NpToolResult;
     if let Some(frozen) = emergency_guard(st) {
@@ -1999,9 +2183,503 @@ fn dispatch_tool(st: &PluginState, name: &str, args: &str) -> native_plugin::NpT
     }
     match name {
         "action" => tool_action(st, args),
+        "defense" => tool_defense(st, args),
         other => NpToolResult::err(format!(
-            "未知工具裸名: {other}（单工具纪律：只导出 action，子动作经入参 action 分发）"
+            "未知工具裸名: {other}（双工具分区：action=攻击翼 / defense=防守翼，子动作经入参 action 分发）"
         )),
+    }
+}
+
+/// 防守翼工具入口（defense 裸名——子动作分发；形态与 tool_action 同构）。
+fn tool_defense(st: &PluginState, args_json: &str) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let parsed: serde_json::Value = match serde_json::from_str(args_json) {
+        Ok(v) => v,
+        Err(e) => return NpToolResult::err(format!("args 非法 JSON: {e}")),
+    };
+    let action = parsed.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    match action {
+        "mon_baseline" => tool_mon_baseline(st, &parsed),
+        "mon_scan" => tool_mon_scan(st, &parsed),
+        "mon_status" => tool_mon_status(st),
+        "mon_watch" => tool_mon_watch(st, &parsed),
+        "mon_changes" => tool_mon_changes(st, &parsed),
+        "bk_take" => tool_bk_take(st, &parsed),
+        "bk_list" => tool_bk_list(st),
+        "bk_restore" => tool_bk_restore(st, &parsed),
+        "bk_policy" => tool_bk_policy(st, &parsed),
+        "log_listen" => tool_log_listen(st, &parsed),
+        "log_events" => tool_log_events(st, &parsed),
+        "tap_listen" => tool_tap_listen(st, &parsed),
+        "tap_events" => tool_tap_events(st, &parsed),
+        "listen_status" => tool_listen_status(st),
+        "exfil_watch" => tool_exfil_watch(st, &parsed),
+        "exfil_scan" => tool_exfil_scan(st),
+        "dj_summary" => tool_dj_summary(st),
+        "disp_suspend" => tool_disp_suspend(st, &parsed),
+        "disp_resume" => tool_disp_resume(st, &parsed),
+        "disp_repush" => tool_disp_repush(st, &parsed),
+        "disp_list" => tool_disp_list(st),
+        "hd_audit" => tool_hd_audit(st),
+        "hd_perms" => tool_hd_perms(st, &parsed),
+        "hd_firewall" => tool_hd_firewall(st, &parsed),
+        "hd_check" => tool_hd_check(st),
+        "asset_push" => tool_asset_push(st, &parsed),
+        "asset_remove" => tool_asset_remove(st, &parsed),
+        "asset_list" => tool_asset_list(st),
+        "hook_set" => tool_hook_set(st, &parsed),
+        "hook_events" => tool_hook_events(st, &parsed),
+        "" => {
+            const ACTIONS: &[&str] = &[
+                "mon_baseline",
+                "mon_scan",
+                "mon_status",
+                "mon_watch",
+                "mon_changes",
+                "bk_take",
+                "bk_list",
+                "bk_restore",
+                "bk_policy",
+                "log_listen",
+                "log_events",
+                "tap_listen",
+                "tap_events",
+                "listen_status",
+                "exfil_watch",
+                "exfil_scan",
+                "dj_summary",
+                "disp_suspend",
+                "disp_resume",
+                "disp_repush",
+                "disp_list",
+                "hd_audit",
+                "hd_perms",
+                "hd_firewall",
+                "hd_check",
+                "asset_push",
+                "asset_remove",
+                "asset_list",
+                "hook_set",
+                "hook_events",
+            ];
+            NpToolResult::err(format!(
+                "缺少 action 参数（{} 子动作：{}）",
+                ACTIONS.len(),
+                ACTIONS.join("/")
+            ))
+        }
+        other => NpToolResult::err(format!("未知 defense action: {other}")),
+    }
+}
+
+fn tool_mon_baseline(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st
+        .engine
+        .mon_baseline(args.get("root").and_then(|v| v.as_str()))
+    {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_mon_scan(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st
+        .engine
+        .mon_scan(args.get("root").and_then(|v| v.as_str()))
+    {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_mon_status(st: &PluginState) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.mon_status() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_mon_watch(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let Some(enabled) = args.get("enabled").and_then(|v| v.as_bool()) else {
+        return NpToolResult::err("缺少必填布尔参数: enabled");
+    };
+    match st
+        .engine
+        .mon_watch(enabled, args.get("interval_secs").and_then(|v| v.as_u64()))
+    {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_mon_changes(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50);
+    let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+    match st.engine.mon_changes(limit, offset) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_bk_take(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let paths = args
+        .get("paths")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect::<Vec<_>>()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty());
+    match st
+        .engine
+        .bk_take(args.get("root").and_then(|v| v.as_str()), paths)
+    {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_bk_list(st: &PluginState) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.bk_list() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_bk_restore(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let Some(paths) = args
+        .get("paths")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect::<Vec<_>>()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty())
+    else {
+        return NpToolResult::err("缺少必填数组参数: paths（恢复条目相对路径表）");
+    };
+    match st
+        .engine
+        .bk_restore(paths, args.get("version").and_then(|v| v.as_u64()))
+    {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_bk_policy(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st
+        .engine
+        .bk_policy(args.get("keep").and_then(|v| v.as_u64()).map(|v| v as u32))
+    {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_log_listen(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let Some(enabled) = args.get("enabled").and_then(|v| v.as_bool()) else {
+        return NpToolResult::err("缺少必填布尔参数: enabled");
+    };
+    let paths = args.get("paths").and_then(|v| v.as_array()).map(|a| {
+        a.iter()
+            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+            .collect::<Vec<_>>()
+    });
+    match st.engine.log_listen(enabled, paths) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_log_events(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50);
+    let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+    match st.engine.log_events(limit, offset) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_tap_listen(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let Some(enabled) = args.get("enabled").and_then(|v| v.as_bool()) else {
+        return NpToolResult::err("缺少必填布尔参数: enabled");
+    };
+    // 端口越档 loud 拒（as u16 静默回绕会把 65536 变成 0——临时端口槽）。
+    let port = match args.get("listen_port").and_then(|v| v.as_u64()) {
+        None => None,
+        Some(v) if v <= u16::MAX as u64 => Some(v as u16),
+        Some(v) => {
+            return NpToolResult::err(format!("listen_port 越档（0..=65535）: {v}"));
+        }
+    };
+    match st.engine.tap_listen(
+        enabled,
+        args.get("bind").and_then(|v| v.as_str()),
+        port,
+        args.get("upstream").and_then(|v| v.as_str()),
+    ) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_tap_events(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50);
+    let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+    match st.engine.tap_events(limit, offset) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_listen_status(st: &PluginState) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.listen_status() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_exfil_watch(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let Some(enabled) = args.get("enabled").and_then(|v| v.as_bool()) else {
+        return NpToolResult::err("缺少必填布尔参数: enabled");
+    };
+    match st
+        .engine
+        .exfil_watch(enabled, args.get("pattern").and_then(|v| v.as_str()))
+    {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_exfil_scan(st: &PluginState) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.exfil_scan() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_dj_summary(st: &PluginState) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.dj_summary() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+/// paths 数组参数解析（disp_*/hd_perms 新族共用——缺席/空 = None 交由
+/// 调用方报缺参；值只收字符串元素）。
+fn tool_paths_arg(args: &serde_json::Value) -> Option<Vec<String>> {
+    let v: Vec<String> = args
+        .get("paths")
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s.as_str().map(|t| t.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if v.is_empty() { None } else { Some(v) }
+}
+
+fn tool_disp_suspend(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let Some(paths) = tool_paths_arg(args) else {
+        return NpToolResult::err("缺少必填数组参数: paths（挂起条目相对路径表）");
+    };
+    match st
+        .engine
+        .disp_suspend(paths, args.get("ttl_secs").and_then(|v| v.as_u64()))
+    {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_disp_resume(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let Some(paths) = tool_paths_arg(args) else {
+        return NpToolResult::err("缺少必填数组参数: paths（恢复条目相对路径表）");
+    };
+    match st.engine.disp_resume(paths) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_disp_repush(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let Some(paths) = tool_paths_arg(args) else {
+        return NpToolResult::err("缺少必填数组参数: paths（复现重推条目相对路径表）");
+    };
+    match st
+        .engine
+        .disp_repush(paths, args.get("version").and_then(|v| v.as_u64()))
+    {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_disp_list(st: &PluginState) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.disp_list() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_hd_audit(st: &PluginState) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.hd_audit() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_hd_perms(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let Some(paths) = tool_paths_arg(args) else {
+        return NpToolResult::err("缺少必填数组参数: paths（权限收紧目标相对路径表）");
+    };
+    match st
+        .engine
+        .hd_perms(paths, args.get("dry_run").and_then(|v| v.as_bool()))
+    {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_hd_firewall(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let parse_ports = |key: &str| -> Result<Vec<u16>, String> {
+        match args.get(key).and_then(|v| v.as_array()) {
+            None => Ok(Vec::new()),
+            Some(a) => a
+                .iter()
+                .map(|x| {
+                    x.as_u64()
+                        .and_then(|n| u16::try_from(n).ok())
+                        .ok_or_else(|| format!("{key} 含非法端口值（须 0..=65535 整数）: {x}"))
+                })
+                .collect(),
+        }
+    };
+    let ports = match parse_ports("ports") {
+        Ok(v) => v,
+        Err(e) => return NpToolResult::err(e),
+    };
+    let allow = match parse_ports("allow_ports") {
+        Ok(v) => v,
+        Err(e) => return NpToolResult::err(e),
+    };
+    match st.engine.hd_firewall(ports, allow) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_hd_check(st: &PluginState) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.hd_check() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_asset_push(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let Some(lang) = args.get("lang").and_then(|v| v.as_str()) else {
+        return NpToolResult::err("缺少必填字符串参数: lang（哨兵语言）");
+    };
+    match st.engine.asset_push(
+        lang,
+        args.get("path").and_then(|v| v.as_str()),
+        args.get("recon_id").and_then(|v| v.as_str()),
+        args.get("name").and_then(|v| v.as_str()),
+    ) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_asset_remove(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let Some(paths) = tool_paths_arg(args) else {
+        return NpToolResult::err("缺少必填数组参数: paths（哨兵路径表）");
+    };
+    match st.engine.asset_remove(paths) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_asset_list(st: &PluginState) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.asset_list() {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_hook_set(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    let Some(paths) = tool_paths_arg(args) else {
+        return NpToolResult::err("缺少必填数组参数: paths（哨兵路径表）");
+    };
+    let rules = match args.get("rules").and_then(|v| v.as_array()) {
+        None => Ok(None),
+        Some(a) => a
+            .iter()
+            .map(|x| {
+                x.as_str()
+                    .map(|s| s.to_string())
+                    .ok_or_else(|| format!("rules 含非字符串项（kind:needle 复合串）: {x}"))
+            })
+            .collect::<Result<Vec<String>, String>>()
+            .map(Some),
+    };
+    let rules = match rules {
+        Ok(v) => v,
+        Err(e) => return NpToolResult::err(e),
+    };
+    match st
+        .engine
+        .hook_set(paths, args.get("mode").and_then(|v| v.as_str()), rules)
+    {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
+    }
+}
+
+fn tool_hook_events(st: &PluginState, args: &serde_json::Value) -> native_plugin::NpToolResult {
+    use native_plugin::NpToolResult;
+    match st.engine.hook_events(
+        tool_paths_arg(args),
+        args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50),
+    ) {
+        Ok(v) => NpToolResult::ok(v.to_string()),
+        Err(e) => NpToolResult::err(e),
     }
 }
 
@@ -2201,14 +2879,14 @@ const UI_MANIFEST_JSON: &str = r#"{
     {"id": "web_detect", "label": "检测研判", "icon": "⚖", "group": "WEB"},
     {"id": "web_action", "label": "攻击行动", "icon": "⚔", "group": "WEB"},
     {"id": "web_flag", "label": "得分物", "icon": "⚑", "group": "WEB"},
-    {"id": "defense_monitor", "label": "文件监控", "icon": "◉", "group": "防守", "badge": "四"},
-    {"id": "defense_traffic", "label": "流量与日志", "icon": "≋", "group": "防守", "badge": "四"},
-    {"id": "defense_handle", "label": "处置", "icon": "✚", "group": "防守", "badge": "四"},
-    {"id": "defense_harden", "label": "加固", "icon": "▲", "group": "防守", "badge": "四"},
-    {"id": "defense_backup", "label": "备份恢复", "icon": "⟲", "group": "防守", "badge": "四"},
-    {"id": "defense_asset", "label": "现场件", "icon": "▣", "group": "防守", "badge": "四"},
-    {"id": "defense_hook", "label": "hook", "icon": "➹", "group": "防守", "badge": "四"},
-    {"id": "defense_judge", "label": "防守研判视图", "icon": "☰", "group": "防守", "badge": "四"},
+    {"id": "defense_monitor", "label": "文件监控", "icon": "◉", "group": "防守", "badge": ""},
+    {"id": "defense_traffic", "label": "流量与日志", "icon": "≋", "group": "防守", "badge": ""},
+    {"id": "defense_handle", "label": "处置", "icon": "✚", "group": "防守", "badge": ""},
+    {"id": "defense_harden", "label": "加固", "icon": "▲", "group": "防守", "badge": ""},
+    {"id": "defense_backup", "label": "备份恢复", "icon": "⟲", "group": "防守", "badge": ""},
+    {"id": "defense_asset", "label": "现场件", "icon": "▣", "group": "防守", "badge": ""},
+    {"id": "defense_hook", "label": "hook", "icon": "➹", "group": "防守", "badge": ""},
+    {"id": "defense_judge", "label": "防守研判视图", "icon": "☰", "group": "防守", "badge": ""},
     {"id": "settings", "label": "设置", "icon": "⚙", "group": "配置"}
   ]
 }"#;

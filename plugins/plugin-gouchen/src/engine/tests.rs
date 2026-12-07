@@ -5607,7 +5607,9 @@ fn pipe_validate_arms_and_save_list_get_roundtrip() {
     ));
     assert!(def.validate().is_ok(), "{:?}", def.validate());
 
-    // 降级链 v1：多臂拒 / retry:0 拒 / retry:11 拒 / 非法语法拒 / 单条合法。
+    // 降级链 v2：重复 retry 臂拒 / retry:0 拒 / retry:11 拒 / 非法语法拒 /
+    // 单条 retry 合法 / entry:alt 仅 exec 步（request 拒 exec 合法）/
+    // ai:takeover 契约确认闸（无 ack 拒带 ack 合法）/ takeover 后缀臂拒。
     let def = parse(base(
         "p-c",
         serde_json::json!([{
@@ -5616,7 +5618,7 @@ fn pipe_validate_arms_and_save_list_get_roundtrip() {
         }]),
     ));
     let e = def.validate().unwrap_err();
-    assert!(e.contains("降级链 v1"), "{e}");
+    assert!(e.contains("retry 臂至多一条"), "{e}");
     for bad in ["retry:0", "retry:11", "backup"] {
         let def = parse(base(
             "p-d",
@@ -5635,6 +5637,55 @@ fn pipe_validate_arms_and_save_list_get_roundtrip() {
         }]),
     ));
     assert!(def.validate().is_ok(), "{:?}", def.validate());
+    // entry:alt 仅 exec 步合法。
+    let def = parse(base(
+        "p-g",
+        serde_json::json!([{
+            "step_id": "s", "title": "s", "kind": "request", "args": {"url": "u"},
+            "degrade": ["entry:alt"]
+        }]),
+    ));
+    let e = def.validate().unwrap_err();
+    assert!(e.contains("entry:alt") && e.contains("仅 exec 步"), "{e}");
+    let def = parse(base(
+        "p-h",
+        serde_json::json!([{
+            "step_id": "s", "title": "s", "kind": "exec", "args": {"cmd": "{cmd}"},
+            "degrade": ["entry:alt"]
+        }]),
+    ));
+    assert!(def.validate().is_ok(), "{:?}", def.validate());
+    // ai:takeover 契约确认闸（默认禁止——无 ack 拒）。
+    let mk_takeover = |ack: bool| {
+        let mut v = base(
+            "p-i",
+            serde_json::json!([{
+                "step_id": "s", "title": "s", "kind": "exec", "args": {"cmd": "{cmd}"},
+                "degrade": ["ai:takeover"]
+            }]),
+        );
+        if ack {
+            v["takeover_ack"] = serde_json::json!(true);
+        }
+        parse(v)
+    };
+    let e = mk_takeover(false).validate().unwrap_err();
+    assert!(e.contains("takeover_ack") && e.contains("默认禁止"), "{e}");
+    assert!(mk_takeover(true).validate().is_ok());
+    // takeover 必须是链尾臂。
+    let def = parse({
+        let mut v = base(
+            "p-j",
+            serde_json::json!([{
+                "step_id": "s", "title": "s", "kind": "exec", "args": {"cmd": "{cmd}"},
+                "degrade": ["ai:takeover", "retry:1"]
+            }]),
+        );
+        v["takeover_ack"] = serde_json::json!(true);
+        v
+    });
+    let e = def.validate().unwrap_err();
+    assert!(e.contains("链尾"), "{e}");
 
     // script/harvest schema 合法（声明位——pipe_run 执行面才拒）。
     let def = parse(base(
@@ -5735,6 +5786,7 @@ fn pipe_run_chain_happy_and_upfront_gates() {
             Some("id"),
             None,
             &BTreeMap::new(),
+            false,
         )
         .unwrap_err();
     assert!(e.contains("未接线步型") && e.contains("harvest"), "{e}");
@@ -5749,6 +5801,7 @@ fn pipe_run_chain_happy_and_upfront_gates() {
             Some("id"),
             None,
             &BTreeMap::new(),
+            false,
         )
         .unwrap_err();
     assert!(e.contains("目标清单空"), "{e}");
@@ -5763,6 +5816,7 @@ fn pipe_run_chain_happy_and_upfront_gates() {
             None,
             None,
             &BTreeMap::new(),
+            false,
         )
         .unwrap_err();
     assert!(e.contains("{cmd}"), "{e}");
@@ -5777,6 +5831,7 @@ fn pipe_run_chain_happy_and_upfront_gates() {
             Some("id"),
             None,
             &BTreeMap::new(),
+            false,
         )
         .unwrap_err();
     assert!(e.contains("契约不存在"), "{e}");
@@ -5791,6 +5846,7 @@ fn pipe_run_chain_happy_and_upfront_gates() {
             Some("id"),
             None,
             &BTreeMap::new(),
+            false,
         )
         .unwrap_err();
     assert!(e.contains("目标"), "{e}");
@@ -5822,6 +5878,7 @@ fn pipe_run_chain_happy_and_upfront_gates() {
             Some("id"),
             None,
             &BTreeMap::new(),
+            false,
         )
         .unwrap_err();
     assert!(e.contains("未声明执行通道"), "{e}");
@@ -5836,6 +5893,7 @@ fn pipe_run_chain_happy_and_upfront_gates() {
             Some("id"),
             None,
             &BTreeMap::new(),
+            false,
         )
         .unwrap_err();
     assert!(e.contains("一一对应"), "{e}");
@@ -5850,6 +5908,7 @@ fn pipe_run_chain_happy_and_upfront_gates() {
             Some("id"),
             None,
             &BTreeMap::new(),
+            false,
         )
         .unwrap();
     assert_eq!(v["dispatched"], 1);
@@ -5890,6 +5949,7 @@ fn pipe_run_chain_happy_and_upfront_gates() {
             Some("id"),
             None,
             &BTreeMap::new(),
+            false,
         )
         .unwrap_err();
     assert!(e.contains("急停"), "{e}");
@@ -5923,6 +5983,7 @@ fn pipe_run_fanout_two_targets_shared_context() {
             None,
             None,
             &BTreeMap::new(),
+            false,
         )
         .unwrap();
     assert_eq!(v["dispatched"], 2);
@@ -5975,6 +6036,7 @@ fn pipe_run_expect_miss_abort_and_retry_degrade() {
             None,
             None,
             &BTreeMap::new(),
+            false,
         )
         .unwrap();
     let rid = v["runs"][0]["run_id"].as_str().unwrap().to_string();
@@ -6015,6 +6077,7 @@ fn pipe_run_expect_miss_abort_and_retry_degrade() {
             None,
             None,
             &BTreeMap::new(),
+            false,
         )
         .unwrap();
     let rid = v["runs"][0]["run_id"].as_str().unwrap().to_string();
@@ -6028,7 +6091,7 @@ fn pipe_run_expect_miss_abort_and_retry_degrade() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        joined.contains("重试") && joined.contains("仍失败"),
+        joined.contains("retry:2") && joined.contains("仍失败"),
         "{joined}"
     );
     let _ = s2.join().unwrap();
@@ -6063,6 +6126,7 @@ fn pipe_cancel_mid_run_and_honest_surface() {
             Some("id"),
             Some(1),
             &BTreeMap::new(),
+            false,
         )
         .unwrap();
     let rid = v["runs"][0]["run_id"].as_str().unwrap().to_string();
@@ -7308,7 +7372,7 @@ fn payload_add_list_remove_content_addressing() {
 
     // 基本入库：sha256 内容寻址 + blob 落盘 + 清单条目。
     let v = engine
-        .payload_add("rev-shell", &b64(b"payload-one"), None)
+        .payload_add("rev-shell", &b64(b"payload-one"), None, None, None)
         .unwrap();
     let sha1 = v["sha256"].as_str().unwrap().to_string();
     assert_eq!(sha1.len(), 64);
@@ -7324,7 +7388,7 @@ fn payload_add_list_remove_content_addressing() {
 
     // 同内容不同 id：blob 共享（第二份入库不新增 blob 文件）。
     engine
-        .payload_add("rev-shell2", &b64(b"payload-one"), None)
+        .payload_add("rev-shell2", &b64(b"payload-one"), None, None, None)
         .unwrap();
     let st = engine.payload_status().unwrap();
     assert_eq!(st["blobs"], 2, "两 id 两清单条目");
@@ -7333,7 +7397,7 @@ fn payload_add_list_remove_content_addressing() {
     // 同 id 换内容：幂等覆盖（replaced=true）；旧 blob 仍被 rev-shell2
     // 引用 → 保留（引用计数不误删）。
     let v = engine
-        .payload_add("rev-shell", &b64(b"payload-two"), None)
+        .payload_add("rev-shell", &b64(b"payload-two"), None, None, None)
         .unwrap();
     assert_eq!(v["replaced"], true);
     let sha_two = v["sha256"].as_str().unwrap().to_string();
@@ -7376,14 +7440,22 @@ fn payload_add_list_remove_content_addressing() {
     assert_eq!(engine.payload_list().unwrap()["count"], 0);
 
     // 边界：非法 base64 / 空内容 / 超帽 / 非法 id / 移除缺席。
-    let e = engine.payload_add("bad", "!not-b64!", None).unwrap_err();
+    let e = engine
+        .payload_add("bad", "!not-b64!", None, None, None)
+        .unwrap_err();
     assert!(e.contains("base64"), "{e}");
-    let e = engine.payload_add("empty", "", None).unwrap_err();
+    let e = engine
+        .payload_add("empty", "", None, None, None)
+        .unwrap_err();
     assert!(e.contains("为空"), "{e}");
     let big = vec![b'x'; crate::model::PAYLOAD_MAX_BYTES + 1];
-    let e = engine.payload_add("big", &b64(&big), None).unwrap_err();
+    let e = engine
+        .payload_add("big", &b64(&big), None, None, None)
+        .unwrap_err();
     assert!(e.contains("超帽"), "{e}");
-    let e = engine.payload_add("Bad Id!", &b64(b"x"), None).unwrap_err();
+    let e = engine
+        .payload_add("Bad Id!", &b64(b"x"), None, None, None)
+        .unwrap_err();
     assert!(e.contains("payload_id 非法"), "{e}");
     let e = engine.payload_remove("ghost").unwrap_err();
     assert!(e.contains("不存在"), "{e}");
@@ -7394,7 +7466,7 @@ fn payload_serve_persistence_and_http_pull_e2e() {
     let env = make_env(None);
     let engine = engine_at(&env, None, no_estop());
     let v = engine
-        .payload_add("rev-shell", &b64(b"PAYLOAD-BYTES-42"), None)
+        .payload_add("rev-shell", &b64(b"PAYLOAD-BYTES-42"), None, None, None)
         .unwrap();
     let sha = v["sha256"].as_str().unwrap().to_string();
 
@@ -7501,7 +7573,9 @@ fn payload_serve_persistence_and_http_pull_e2e() {
 fn payload_knock_window_expiry_gate() {
     let env = make_env(None);
     let engine = engine_at(&env, None, no_estop());
-    let v = engine.payload_add("rev-shell", &b64(b"X"), None).unwrap();
+    let v = engine
+        .payload_add("rev-shell", &b64(b"X"), None, None, None)
+        .unwrap();
     let sha = v["sha256"].as_str().unwrap().to_string();
     engine.payload_serve(true, Some(0)).unwrap();
     let port = tick_listening(&engine);
@@ -7540,6 +7614,8 @@ fn script_run_local_execution_and_timeout() {
             "win-echo",
             &b64(script.as_bytes()),
             Some("windows 探测脚本"),
+            None,
+            None,
         )
         .unwrap();
 
@@ -7575,7 +7651,13 @@ fn script_run_local_execution_and_timeout() {
 
     // 非零退出 → code 携带 + ok 语义由调用方裁决（本臂诚实回传）。
     engine
-        .payload_add("win-fail", &b64(b"@echo off\r\nexit /b 3\r\n"), None)
+        .payload_add(
+            "win-fail",
+            &b64(b"@echo off\r\nexit /b 3\r\n"),
+            None,
+            None,
+            None,
+        )
         .unwrap();
     let v = engine
         .script_run(
@@ -7593,6 +7675,8 @@ fn script_run_local_execution_and_timeout() {
         .payload_add(
             "win-slow",
             &b64(b"@echo off\r\nping -n 30 127.0.0.1 > nul\r\n"),
+            None,
+            None,
             None,
         )
         .unwrap();
@@ -7642,7 +7726,13 @@ fn script_run_local_execution_unix() {
     let env = make_env(None);
     let engine = engine_at(&env, None, no_estop());
     engine
-        .payload_add("sh-echo", &b64(b"#!/bin/sh\necho UNIX_OK\n"), None)
+        .payload_add(
+            "sh-echo",
+            &b64(b"#!/bin/sh\necho UNIX_OK\n"),
+            None,
+            None,
+            None,
+        )
         .unwrap();
     let v = engine
         .script_run("sh-echo", "sh", None, Some("sh"), None)
@@ -7661,6 +7751,8 @@ fn pipe_script_step_executes_payload() {
         .payload_add(
             "win-echo",
             &b64(b"@echo off\r\necho STEP_SCRIPT_OK\r\n"),
+            None,
+            None,
             None,
         )
         .unwrap();
@@ -7688,6 +7780,7 @@ fn pipe_script_step_executes_payload() {
             None,
             None,
             &BTreeMap::new(),
+            false,
         )
         .unwrap();
     let run_id = v["runs"][0]["run_id"].as_str().unwrap().to_string();
@@ -7726,6 +7819,7 @@ fn pipe_script_step_executes_payload() {
             None,
             None,
             &BTreeMap::new(),
+            false,
         )
         .unwrap();
     let run_id = v["runs"][0]["run_id"].as_str().unwrap().to_string();
@@ -7740,7 +7834,7 @@ fn payload_placeholder_injection_and_fail_loud() {
     let engine = engine_at(&env, None, no_estop());
     let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
     let v = engine
-        .payload_add("rev-shell", &b64(b"INJECT-CHECK"), None)
+        .payload_add("rev-shell", &b64(b"INJECT-CHECK"), None, None, None)
         .unwrap();
     let sha = v["sha256"].as_str().unwrap().to_string();
 
@@ -7774,6 +7868,7 @@ fn payload_placeholder_injection_and_fail_loud() {
             None,
             None,
             &BTreeMap::new(),
+            false,
         )
         .unwrap_err();
     assert!(e.contains("载荷分发服务未启用"), "{e}");
@@ -7794,6 +7889,7 @@ fn payload_placeholder_injection_and_fail_loud() {
             None,
             None,
             &BTreeMap::new(),
+            false,
         )
         .unwrap();
     let run_id = v["runs"][0]["run_id"].as_str().unwrap().to_string();
@@ -7829,6 +7925,7 @@ fn payload_placeholder_injection_and_fail_loud() {
             None,
             None,
             &BTreeMap::new(),
+            false,
         )
         .unwrap_err();
     assert!(e.contains("载荷分发服务未启用"), "{e}");
@@ -8427,4 +8524,1348 @@ fn leverage_mechanical_and_parse_units() {
     );
     // 纯垃圾文本 → None。
     assert!(crate::engine::leverage_parse("no json at all", "n", None).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 批次五 A：降级链 v2 逐臂消费 + AI 代班红线
+// ---------------------------------------------------------------------------
+
+/// entry:alt 备用端点臂：同目标两入口，首入口黑洞端点（不回包）→ 臂切
+/// 备用入口成功；注记带切换轨迹；attempts = 首发 + 备用臂 = 2。
+#[test]
+fn pipe_degrade_v2_entry_alt_switches_entry() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let dead = spawn_blackhole_endpoint();
+    let dead_eid = add_exec_entry(&engine, &t.target_id, &dead);
+    let (u2, s2) = spawn_exec_endpoint(1, "OUT alive END".to_string());
+    let alive_eid = add_exec_entry(&engine, &t.target_id, &u2);
+    write_pipe(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "pipe_id": "p-alt", "title": "备用端点",
+            "risk": "medium", "note": "",
+            "steps": [{
+                "step_id": "e", "title": "e", "kind": "exec", "args": {"cmd": "id"},
+                "expect": {"output_contains": ["alive"]},
+                "degrade": ["entry:alt"]
+            }]
+        }),
+    );
+    let v = engine
+        .pipe_run(
+            "p-alt",
+            std::slice::from_ref(&t.target_id),
+            &[dead_eid],
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+    let rid = v["runs"][0]["run_id"].as_str().unwrap().to_string();
+    let r = wait_terminal(&engine, &rid);
+    assert_eq!(r["status"], "done", "{}", r["notes"]);
+    assert_eq!(r["steps"][0]["attempts"], 2, "首发 + 备用端点臂 = 2");
+    let notes = notes_join(&r);
+    assert!(notes.contains("备用端点臂切换入口"), "{notes}");
+    assert!(!alive_eid.is_empty());
+    let _ = s2.join().unwrap();
+}
+
+/// 注记数组拼接（三处复用）。
+fn notes_join(r: &serde_json::Value) -> String {
+    r["notes"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|n| n.as_str().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// ai:takeover 红线三闸（运行期两闸 + 无模型回落）。端点回显固定必败
+/// 体（不含 expect 关键词——首发恒败，代班臂真实触发；代班生成命令落同
+/// 端点同样必败——「代班执行过」与「修好了」分开断言）：
+/// ① 契约 ack + 当场 allow + fake LLM → taken_over=true + 代班执行注记；
+/// ② allow=false（不批）→ 停步告警注记「永不静默接管」，不代班；
+/// ③ 无模型 host → 代班失败停步告警。
+#[test]
+fn pipe_takeover_redline_gates() {
+    let env = make_env(None);
+    let t0 = engine_at(&env, None, no_estop());
+    let t = t0.target_add("TeamA", "10.0.0.7").unwrap();
+    // 三台引擎（①②③）先后打同端点：①首发+代班=2 请求、②③各 1 → 恰 4。
+    // accepts 必须给精确值——端点收满才退出，多给会让尾部 join 永久阻塞。
+    let (u, s) = spawn_exec_endpoint(4, "OUT TFAIL END".to_string());
+    let eid = add_exec_entry(&t0, &t.target_id, &u);
+    let mk_pipe = |pipe_id: &str| {
+        let mut v = serde_json::json!({
+            "schema_version": 1, "pipe_id": pipe_id, "title": "代班",
+            "risk": "high", "note": "",
+            "steps": [{
+                "step_id": "e", "title": "e", "kind": "exec", "args": {"cmd": "broken-cmd"},
+                "expect": {"output_contains": ["TAKEOVER-MARK"]},
+                "degrade": ["ai:takeover"]
+            }]
+        });
+        v["takeover_ack"] = serde_json::json!(true);
+        write_pipe(&env, &v);
+    };
+    extern "C" fn fake_llm_takeover(
+        _req: *const c_char,
+        _name: *const c_char,
+        out: *mut *mut c_char,
+    ) -> i32 {
+        let envp = serde_json::json!({
+            "content": "id; echo fallback",
+            "model": "takeover-fake",
+            "usage": {"input_tokens": 5, "output_tokens": 4},
+        });
+        let cs = std::ffi::CString::new(envp.to_string()).unwrap();
+        unsafe { *out = cs.into_raw() };
+        0
+    }
+    // ① ack + allow → 代班执行（端点仍回必败体 → 步骤仍败，但代班标记成立）。
+    mk_pipe("p-tk1");
+    let eng = engine_at(&env, Some(fake_llm_takeover), no_estop());
+    let v = eng
+        .pipe_run(
+            "p-tk1",
+            std::slice::from_ref(&t.target_id),
+            std::slice::from_ref(&eid),
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+            true,
+        )
+        .unwrap();
+    let rid = v["runs"][0]["run_id"].as_str().unwrap().to_string();
+    let r = wait_terminal(&eng, &rid);
+    assert_eq!(
+        r["status"],
+        "failed",
+        "代班执行≠修好——必败端点仍败 {}",
+        notes_join(&r)
+    );
+    assert_eq!(r["steps"][0]["taken_over"], true, "代班标记待修");
+    assert_eq!(r["steps"][0]["attempts"], 2, "首发 + 代班臂");
+    let notes = notes_join(&r);
+    assert!(notes.contains("AI 代班执行"), "{notes}");
+    assert!(notes.contains("标记待修"), "{notes}");
+    // ② ack 过但 allow=false（不批）→ 停步告警永不接管。
+    mk_pipe("p-tk2");
+    let eng2 = engine_at(&env, Some(fake_llm_takeover), no_estop());
+    let v = eng2
+        .pipe_run(
+            "p-tk2",
+            std::slice::from_ref(&t.target_id),
+            std::slice::from_ref(&eid),
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+    let rid = v["runs"][0]["run_id"].as_str().unwrap().to_string();
+    let r = wait_terminal(&eng2, &rid);
+    assert_eq!(r["status"], "failed");
+    assert_eq!(r["steps"][0]["taken_over"], false, "未过闸不代班");
+    assert_eq!(r["steps"][0]["attempts"], 1, "不批不再消耗臂");
+    let notes = notes_join(&r);
+    assert!(
+        notes.contains("未过审批闸") && notes.contains("永不静默接管"),
+        "{notes}"
+    );
+    // ③ 无模型 host → 代班失败停步告警（诚实降级，无模型回落）。
+    mk_pipe("p-tk3");
+    let eng3 = engine_at(&env, None, no_estop());
+    let v = eng3
+        .pipe_run(
+            "p-tk3",
+            std::slice::from_ref(&t.target_id),
+            std::slice::from_ref(&eid),
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+            true,
+        )
+        .unwrap();
+    let rid = v["runs"][0]["run_id"].as_str().unwrap().to_string();
+    let r = wait_terminal(&eng3, &rid);
+    assert_eq!(r["status"], "failed");
+    assert_eq!(r["steps"][0]["taken_over"], false, "代班失败不留标记");
+    assert_eq!(r["steps"][0]["attempts"], 1, "LLM 调用失败不计入尝试");
+    let notes = notes_join(&r);
+    assert!(
+        notes.contains("AI 代班失败") && notes.contains("停步告警"),
+        "{notes}"
+    );
+    let _ = s.join().unwrap();
+}
+
+/// 代班输出解析面：剥代码围栏取首非空行 / NOIDEA 拒 / 围栏空拒 / 空串拒 / 超长拒。
+#[test]
+fn takeover_parse_cmd_basics() {
+    assert_eq!(
+        crate::engine::takeover_parse_cmd("```bash\necho hi\n```"),
+        Some("echo hi".to_string())
+    );
+    assert_eq!(
+        crate::engine::takeover_parse_cmd("cat /flag"),
+        Some("cat /flag".to_string())
+    );
+    assert_eq!(crate::engine::takeover_parse_cmd("NOIDEA"), None);
+    assert_eq!(crate::engine::takeover_parse_cmd("```sh\n```"), None);
+    assert_eq!(crate::engine::takeover_parse_cmd(""), None);
+    assert_eq!(crate::engine::takeover_parse_cmd("   "), None);
+    let long = "x".repeat(3000);
+    assert_eq!(crate::engine::takeover_parse_cmd(&long), None);
+}
+
+// ---------------------------------------------------------------------------
+// 批次五 B：诊断巡检闭环（机械首坏步先行 + AI 臂 + 红线）
+// ---------------------------------------------------------------------------
+
+/// 假 LLM：合法诊断结论（root_cause + data 级修订提案）。
+extern "C" fn fake_llm_diag_ok(
+    _req: *const c_char,
+    _name: *const c_char,
+    out: *mut *mut c_char,
+) -> i32 {
+    let concl = serde_json::json!({
+        "root_cause": "端点回显体与 expect 断言不符",
+        "proposal_kind": "data",
+        "proposal_pipe": {"schema_version": 1, "pipe_id": "p-diag", "title": "诊断",
+            "risk": "high", "note": "",
+            "steps": [{"step_id": "e", "title": "e", "kind": "exec",
+                "args": {"cmd": "id"}, "expect": {"output_contains": ["boom"]},
+                "on_fail": "abort"}]},
+        "advice": "改 expect 或换端点",
+    });
+    let envp = serde_json::json!({
+        "content": concl.to_string(),
+        "model": "diag-fake",
+        "usage": {"input_tokens": 21, "output_tokens": 30},
+    });
+    let cs = std::ffi::CString::new(envp.to_string()).unwrap();
+    unsafe { *out = cs.into_raw() };
+    0
+}
+
+/// 假 LLM：不可解析文本（触发机械回落）。
+extern "C" fn fake_llm_diag_junk(
+    _req: *const c_char,
+    _name: *const c_char,
+    out: *mut *mut c_char,
+) -> i32 {
+    let envp = serde_json::json!({
+        "content": "抱歉，我无法给出结论。",
+        "model": "diag-fake",
+        "usage": {"input_tokens": 21, "output_tokens": 3},
+    });
+    let cs = std::ffi::CString::new(envp.to_string()).unwrap();
+    unsafe { *out = cs.into_raw() };
+    0
+}
+
+/// 构造终态失败实例：单 exec 步端点回显不含 expect 关键词 → failed。
+fn setup_failed_diag_run(env: &TestEnv) -> (String, String, std::thread::JoinHandle<Vec<String>>) {
+    let t0 = engine_at(env, None, no_estop());
+    let t = t0.target_add("TeamA", "10.0.0.7").unwrap();
+    // accepts 精确 1——端点收满才退出，多给会让测试尾部 join 永久阻塞。
+    let (u, s) = spawn_exec_endpoint(1, "OUT boom END".to_string());
+    let eid = add_exec_entry(&t0, &t.target_id, &u);
+    write_pipe(
+        env,
+        &serde_json::json!({
+            "schema_version": 1, "pipe_id": "p-diag", "title": "诊断",
+            "risk": "high", "note": "",
+            "steps": [{
+                "step_id": "e", "title": "e", "kind": "exec", "args": {"cmd": "id"},
+                "expect": {"output_contains": ["MAGIC"]}, "on_fail": "abort"
+            }]
+        }),
+    );
+    let v = t0
+        .pipe_run(
+            "p-diag",
+            std::slice::from_ref(&t.target_id),
+            std::slice::from_ref(&eid),
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+    let rid = v["runs"][0]["run_id"].as_str().unwrap().to_string();
+    wait_terminal(&t0, &rid);
+    (rid, eid, s)
+}
+
+/// 诊断三臂全链：①无模型回落（机械直出）；②AI 臂解析（结论+模型标签+
+/// 红线——提案只落档，契约文件字节不变）；③不可解析回落机械。
+#[test]
+fn diag_run_mechanical_first_and_ai_arms() {
+    let env = make_env(None);
+    let (rid, _eid, srv) = setup_failed_diag_run(&env);
+    let pipes_file = env.config_dir.join("pipes").join("p-diag.json");
+    let before = std::fs::read(&pipes_file).unwrap();
+
+    // ① 无模型 host——机械结论直出（ai 缺席 + 未接线注记 + 诊断档落盘）。
+    let eng1 = engine_at(&env, None, no_estop());
+    let d1 = eng1.diag_run(&rid).unwrap();
+    assert_eq!(d1["first_bad_step"], "e", "{}", d1);
+    assert_eq!(d1["ai_available"], false);
+    let symptoms = d1["symptoms"].as_array().unwrap();
+    let joined = symptoms
+        .iter()
+        .map(|x| x.as_str().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("expect 未命中子串"), "{joined}");
+    assert!(joined.contains("MAGIC"), "{joined}");
+    let notes = d1["notes"].as_array().unwrap();
+    let njoined = notes
+        .iter()
+        .map(|x| x.as_str().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        njoined.contains("未接线") && njoined.contains("机械结论直出"),
+        "{njoined}"
+    );
+    let diag_dir = env.data_dir.join("attack").join("diagnostics");
+    assert!(diag_dir.is_dir(), "诊断档目录落盘");
+    // 源实例注记留痕 + 红线文案。
+    let r = eng1.pipe_run_get(&rid).unwrap();
+    let rnotes = r["notes"].as_array().unwrap();
+    let rj = rnotes
+        .iter()
+        .map(|x| x.as_str().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rj.contains("诊断已出档") && rj.contains("提案永不自动应用"),
+        "{rj}"
+    );
+
+    // ② AI 臂解析——结论在档 + 模型标签；红线：契约文件字节不变。
+    let eng2 = engine_at(&env, Some(fake_llm_diag_ok), no_estop());
+    let d2 = eng2.diag_run(&rid).unwrap();
+    assert_eq!(d2["ai_available"], true, "{}", d2);
+    let ai = d2["ai"].as_object().unwrap();
+    assert_eq!(ai["root_cause"], "端点回显体与 expect 断言不符");
+    assert_eq!(ai["proposal_kind"], "data");
+    assert_eq!(ai["model"], "diag-fake");
+    assert!(ai["proposal_pipe"].is_object(), "修订草稿随档（不落契约）");
+    let after = std::fs::read(&pipes_file).unwrap();
+    assert_eq!(before, after, "红线：诊断永不改契约文件");
+
+    // ③ 不可解析输出——机械回落（ai 缺席 + 注记）。
+    let eng3 = engine_at(&env, Some(fake_llm_diag_junk), no_estop());
+    let d3 = eng3.diag_run(&rid).unwrap();
+    assert_eq!(d3["ai_available"], false);
+    let notes3 = d3["notes"].as_array().unwrap();
+    let nj3 = notes3
+        .iter()
+        .map(|x| x.as_str().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        nj3.contains("不可解析") && nj3.contains("机械结论直出"),
+        "{nj3}"
+    );
+    let _ = srv.join().unwrap();
+}
+
+/// 诊断边界拒：running 实例拒诊 / 全绿实例拒诊。
+#[test]
+fn diag_run_rejects_running_and_clean_runs() {
+    let env = make_env(None);
+    let eng = engine_at(&env, None, no_estop());
+    let dir = env.data_dir.join("attack").join("pipe_runs");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mk_step = |ok: bool| crate::model::PipeRunStep {
+        step_id: "e".into(),
+        title: "e".into(),
+        kind: "exec".into(),
+        ok,
+        expect_ok: ok,
+        attempts: 1,
+        code: Some(200),
+        latency_ms: Some(1),
+        output: "OUT x END".into(),
+        output_truncated: false,
+        error: None,
+        taken_over: false,
+    };
+    let mk_run = |run_id: &str, status: &str, ok: bool| crate::model::PipeRun {
+        schema_version: 1,
+        run_id: run_id.into(),
+        pipe_id: "p-x".into(),
+        pipe_title: "x".into(),
+        risk: "high".into(),
+        status: status.into(),
+        entry_id: None,
+        target_id: Some("t".into()),
+        steps_total: 1,
+        started_ms: 1,
+        finished_ms: Some(2),
+        ok,
+        steps: vec![mk_step(ok)],
+        notes: Vec::new(),
+    };
+    crate::store::PipeRunStore::save(&dir, &mk_run("r-run", "running", false)).unwrap();
+    crate::store::PipeRunStore::save(&dir, &mk_run("r-ok", "done", true)).unwrap();
+    let e1 = eng.diag_run("r-run").unwrap_err();
+    assert!(e1.contains("仍在执行中"), "{e1}");
+    let e2 = eng.diag_run("r-ok").unwrap_err();
+    assert!(e2.contains("无失败步骤"), "{e2}");
+}
+
+/// 诊断结论解析面：围栏剥离 / root_cause 缺席拒 / 未知 proposal_kind 拒 /
+/// kind=data 但 proposal_pipe 非对象拒 / kind=code 放行。
+#[test]
+fn diag_parse_basics() {
+    let good = r#"{"root_cause":"x","proposal_kind":"code","proposal_pipe":null}"#;
+    assert!(crate::engine::diag_parse(good).is_some());
+    let fenced = "```json\n{\"root_cause\":\"y\",\"proposal_kind\":\"data\",\"proposal_pipe\":{\"a\":1}}\n```";
+    let v = crate::engine::diag_parse(fenced).unwrap();
+    assert_eq!(v["root_cause"], "y");
+    assert_eq!(v["proposal_pipe"]["a"], 1);
+    assert!(
+        crate::engine::diag_parse("{\"proposal_kind\":\"code\"}").is_none(),
+        "缺 root_cause"
+    );
+    assert!(
+        crate::engine::diag_parse("{\"root_cause\":\"\",\"proposal_kind\":\"code\"}").is_none(),
+        "空根因"
+    );
+    assert!(
+        crate::engine::diag_parse("{\"root_cause\":\"x\",\"proposal_kind\":\"weird\"}").is_none(),
+        "未知 proposal_kind"
+    );
+    assert!(
+        crate::engine::diag_parse(
+            "{\"root_cause\":\"x\",\"proposal_kind\":\"data\",\"proposal_pipe\":\"str\"}"
+        )
+        .is_none(),
+        "data 级但提案非对象"
+    );
+    assert!(crate::engine::diag_parse("no json").is_none());
+}
+
+// ===========================================================================
+// 批次五 C：复盘 + 赛后战报导出
+// ===========================================================================
+
+/// 复盘机械统计与台账同源（种子面逐项对账）+ 无模型回落（叙事缺席 +
+/// 未接线注记）+ estop 闸（冻结中诚实拒绝）。
+#[test]
+fn recap_run_stats_same_source_and_no_model_fallback() {
+    let env = make_env(None);
+    let p = paths_of(&env);
+    p.ensure().unwrap();
+    // 用量台账：今日一行（引擎构造期装载内存副本——须先写盘再建引擎）。
+    let today = crate::timeutil::utc_date_key(crate::timeutil::now_ms());
+    let ledger_raw = format!(
+        r#"{{"days": {{"{t}": {{"input_tokens": 11, "output_tokens": 22, "llm_calls": 3}}}}}}"#,
+        t = today
+    );
+    std::fs::write(p.usage_file(), ledger_raw).unwrap();
+    let eng = engine_at(&env, None, no_estop());
+
+    // 议题 ×2（pending / analyzed 各一）。
+    let seed = |path: &str, md5: &str, status: &str| {
+        let mut issue = crate::model::Issue::new(
+            crate::model::LOCAL_TARGET_ID,
+            path,
+            "s-eval-request",
+            crate::rules::layer::STRONG,
+            md5,
+            "scan-c",
+        );
+        issue.status = status.to_string();
+        eng.with_issues_mut(|s| s.replace(issue.clone())).unwrap();
+    };
+    seed("a.php", "m-a", crate::model::issue_status::PENDING);
+    seed("b.php", "m-b", crate::model::issue_status::ANALYZED);
+
+    // 得分物 ×1（pending）。
+    let flag = crate::model::Flag {
+        schema_version: crate::model::SCHEMA_VERSION,
+        flag_id: "f-1".into(),
+        target_id: crate::model::LOCAL_TARGET_ID.into(),
+        content: "flag{t}".into(),
+        state: crate::model::flag_state::PENDING.into(),
+        attempts: 0,
+        last_error: None,
+        channel_at_ms: None,
+        last_resp: None,
+        note: None,
+        round: None,
+        first_seen_ms: 1,
+        updated_ms: 1,
+    };
+    crate::store::FlagStore::save(&p.flags_dir(), &flag).unwrap();
+
+    // 终态成功流水线实例 ×1。
+    let mk_step = |ok: bool| crate::model::PipeRunStep {
+        step_id: "e".into(),
+        title: "e".into(),
+        kind: "exec".into(),
+        ok,
+        expect_ok: ok,
+        attempts: 1,
+        code: Some(200),
+        latency_ms: Some(1),
+        output: "OUT x END".into(),
+        output_truncated: false,
+        error: None,
+        taken_over: false,
+    };
+    let run = crate::model::PipeRun {
+        schema_version: 1,
+        run_id: "r-c1".into(),
+        pipe_id: "p-c".into(),
+        pipe_title: "c".into(),
+        risk: "high".into(),
+        status: "done".into(),
+        entry_id: None,
+        target_id: Some("t".into()),
+        steps_total: 1,
+        started_ms: 1,
+        finished_ms: Some(2),
+        ok: true,
+        steps: vec![mk_step(true)],
+        notes: Vec::new(),
+    };
+    crate::store::PipeRunStore::save(&p.pipe_runs_dir(), &run).unwrap();
+
+    // 无模型 host：机械统计直出（叙事缺席 + 未接线回落注记）。
+    let r = eng.recap_run().unwrap();
+    assert!(r.get("narrative").is_none(), "无模型不得有叙事");
+    assert!(
+        r["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("未接线")),
+        "notes 须带未接线注记: {:?}",
+        r["notes"]
+    );
+    let stats = &r["stats"];
+    assert_eq!(stats["issues"]["total"], 2);
+    assert_eq!(stats["issues"]["by_status"]["pending"], 1);
+    assert_eq!(stats["issues"]["by_status"]["analyzed"], 1);
+    assert_eq!(stats["flags"]["total"], 1);
+    assert_eq!(stats["flags"]["by_state"]["pending"], 1);
+    assert_eq!(stats["pipes"]["total"], 1);
+    assert_eq!(stats["pipes"]["terminal"], 1);
+    assert_eq!(stats["pipes"]["ok"], 1);
+    assert_eq!(stats["pipes"]["ok_rate_pct"], 100);
+    assert_eq!(stats["usage"]["input_tokens"], 11);
+    assert_eq!(stats["usage"]["output_tokens"], 22);
+    assert_eq!(stats["usage"]["llm_calls"], 3);
+
+    // estop 闸：冻结中诚实拒绝。
+    let eng_frozen = engine_at(&env, None, Arc::new(AtomicBool::new(true)));
+    let e = eng_frozen.recap_run().unwrap_err();
+    assert!(e.contains("急停"), "{e}");
+}
+
+/// 战报导出七件套：目录完整性逐一断言 + 数据面零改动 + 重复导出新目录
+/// 不覆盖 + estop 不绑架（LLM 零参与——机械拼装）。
+#[test]
+fn dossier_export_tree_idempotent_and_estop_free() {
+    let env = make_env(None);
+    let p = paths_of(&env);
+    p.ensure().unwrap();
+    let eng = engine_at(&env, None, no_estop());
+
+    let seed = |path: &str, md5: &str, status: &str| -> crate::model::Issue {
+        let mut issue = crate::model::Issue::new(
+            crate::model::LOCAL_TARGET_ID,
+            path,
+            "s-eval-request",
+            crate::rules::layer::STRONG,
+            md5,
+            "scan-c",
+        );
+        issue.status = status.to_string();
+        eng.with_issues_mut(|s| s.replace(issue.clone())).unwrap();
+        issue
+    };
+    seed("a.php", "m-a", crate::model::issue_status::PENDING);
+    let analyzed = seed("b.php", "m-b", crate::model::issue_status::ANALYZED);
+
+    let flag = crate::model::Flag {
+        schema_version: crate::model::SCHEMA_VERSION,
+        flag_id: "f-1".into(),
+        target_id: crate::model::LOCAL_TARGET_ID.into(),
+        content: "flag{t}".into(),
+        state: crate::model::flag_state::PENDING.into(),
+        attempts: 0,
+        last_error: None,
+        channel_at_ms: None,
+        last_resp: None,
+        note: None,
+        round: None,
+        first_seen_ms: 1,
+        updated_ms: 1,
+    };
+    crate::store::FlagStore::save(&p.flags_dir(), &flag).unwrap();
+
+    let run = crate::model::PipeRun {
+        schema_version: 1,
+        run_id: "r-c1".into(),
+        pipe_id: "p-c".into(),
+        pipe_title: "c".into(),
+        risk: "high".into(),
+        status: "done".into(),
+        entry_id: None,
+        target_id: Some("t".into()),
+        steps_total: 1,
+        started_ms: 1,
+        finished_ms: Some(2),
+        ok: true,
+        steps: vec![crate::model::PipeRunStep {
+            step_id: "e".into(),
+            title: "e".into(),
+            kind: "exec".into(),
+            ok: true,
+            expect_ok: true,
+            attempts: 1,
+            code: Some(200),
+            latency_ms: Some(1),
+            output: "OUT x END".into(),
+            output_truncated: false,
+            error: None,
+            taken_over: false,
+        }],
+        notes: Vec::new(),
+    };
+    crate::store::PipeRunStore::save(&p.pipe_runs_dir(), &run).unwrap();
+
+    let today = crate::timeutil::utc_date_key(crate::timeutil::now_ms());
+    let ledger_raw = format!(
+        r#"{{"days": {{"{t}": {{"input_tokens": 11, "output_tokens": 22, "llm_calls": 3}}}}}}"#,
+        t = today
+    );
+    std::fs::write(p.usage_file(), ledger_raw).unwrap();
+
+    // 研判档（analysis_file 批次二预留消费点启用）：给 analyzed 议题一份结论。
+    let (fields, meta) = crate::judge::strong_direct(
+        &analyzed.issue_id,
+        &analyzed.path,
+        "s-eval-request",
+        None,
+        "probe",
+        "fp",
+        1,
+    );
+    crate::store::AnalysisStore::new(&p.analysis_dir())
+        .append(&analyzed, crate::model::AnalysisRecord { fields, meta })
+        .unwrap();
+
+    // 先复盘一次（产生 recap_run 关键事件 → timeline/audit 有料）。
+    eng.recap_run().unwrap();
+
+    // 导出①：目录完整性七件套逐一断言。
+    let v1 = eng.dossier_export().unwrap();
+    assert_eq!(v1["exported"], true);
+    let dir1 = std::path::PathBuf::from(v1["dir"].as_str().unwrap());
+    assert!(dir1.is_dir());
+    let readme = std::fs::read_to_string(dir1.join("README.md")).unwrap();
+    assert!(readme.contains("勾陈赛后战报"), "README 统计头缺席");
+    assert!(readme.contains("议题：2"), "README 议题计数与台账须同源");
+    let timeline = std::fs::read_to_string(dir1.join("timeline.md")).unwrap();
+    assert!(timeline.contains("recap_run"), "timeline 须含复盘事件行");
+    assert!(
+        dir1.join("audit").join("events.jsonl").is_file(),
+        "audit/ 事件流水照搬缺席"
+    );
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir1.join("records").join("issues_manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["issues_total"], 2);
+    assert_eq!(manifest["with_analysis"], 1);
+    assert!(
+        dir1.join("records")
+            .join("issues")
+            .join(format!("{}.json", analyzed.issue_id))
+            .is_file(),
+        "研判全档文件缺席"
+    );
+    assert!(
+        dir1.join("records")
+            .join("pipe_runs")
+            .join("r-c1.json")
+            .is_file(),
+        "流水线实例照搬缺席"
+    );
+    assert!(
+        dir1.join("records")
+            .join("flags")
+            .join("f-1.json")
+            .is_file(),
+        "得分物台账照搬缺席"
+    );
+    let csv = std::fs::read_to_string(dir1.join("usage.csv")).unwrap();
+    assert!(
+        csv.starts_with("date,input_tokens,output_tokens,llm_calls\n"),
+        "usage.csv 表头缺席: {csv}"
+    );
+    assert!(
+        csv.contains(&format!("{today},11,22,3")),
+        "usage.csv 台账行缺席"
+    );
+
+    // 数据面零改动（只读复制——议题计数不变）。
+    let issues_after = eng.with_issues(|s| s.all().len());
+    assert_eq!(issues_after, 2);
+
+    // 导出②：新目录不覆盖，首目录字节不变。
+    let readme1 = std::fs::read(dir1.join("README.md")).unwrap();
+    let v2 = eng.dossier_export().unwrap();
+    let dir2 = std::path::PathBuf::from(v2["dir"].as_str().unwrap());
+    assert_ne!(dir1, dir2, "重复导出须落新目录");
+    assert_eq!(
+        std::fs::read(dir1.join("README.md")).unwrap(),
+        readme1,
+        "首目录不得被改写"
+    );
+
+    // estop 不绑架：LLM 零参与——冻结中导出照常成功。
+    let eng_frozen = engine_at(&env, None, Arc::new(AtomicBool::new(true)));
+    eng_frozen.dossier_export().unwrap();
+}
+
+// ===========================================================================
+// 批次五 D：流量混淆（入库即混淆）
+// ===========================================================================
+
+/// 三形态入库 round-trip + 内容寻址不变式（blob 与 sha256 都是混淆后
+/// 字节）+ xor key 校验拒 + 词表越界拒 + b64/none 带 key 诚实忽略 +
+/// 清单投影不回 key（manifest 本地留存）。
+#[test]
+fn payload_obf_roundtrip_and_key_gates() {
+    let env = make_env(None);
+    let p = paths_of(&env);
+    p.ensure().unwrap();
+    let engine = engine_at(&env, None, no_estop());
+    use sha2::Digest as _;
+    let sha_hex = |b: &[u8]| format!("{:x}", sha2::Sha256::digest(b));
+
+    // xor：blob = 循环密钥异或字节；sha = 混淆后字节的 sha。
+    let key = "0123456789abcdef"; // 16 字符下限
+    let raw = b"PAYLOAD-XOR-BODY";
+    let expect_xor: Vec<u8> = raw
+        .iter()
+        .enumerate()
+        .map(|(i, b)| b ^ key.as_bytes()[i % key.len()])
+        .collect();
+    let v = engine
+        .payload_add("pl-xor", &b64(raw), None, Some("xor"), Some(key))
+        .unwrap();
+    assert_eq!(v["obf"], "xor");
+    let blob = std::fs::read(p.payload_blob_file(v["sha256"].as_str().unwrap())).unwrap();
+    assert_eq!(
+        blob, expect_xor,
+        "blob 须为混淆后字节（serve 读什么发什么）"
+    );
+    assert_eq!(
+        v["sha256"].as_str().unwrap(),
+        sha_hex(&expect_xor),
+        "sha256 须为混淆后字节的 sha（内容寻址不变式）"
+    );
+
+    // b64：blob = base64 字节形态。
+    let raw2 = b"PAYLOAD-B64-BODY";
+    let expect_b64 = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .encode(raw2)
+            .into_bytes()
+    };
+    let v2 = engine
+        .payload_add("pl-b64", &b64(raw2), None, Some("b64"), None)
+        .unwrap();
+    assert_eq!(v2["obf"], "b64");
+    let blob2 = std::fs::read(p.payload_blob_file(v2["sha256"].as_str().unwrap())).unwrap();
+    assert_eq!(blob2, expect_b64);
+    assert_eq!(v2["sha256"].as_str().unwrap(), sha_hex(&expect_b64));
+
+    // none 缺省：blob = 原样（现状兼容零迁移）。
+    let raw3 = b"PAYLOAD-RAW";
+    let v3 = engine
+        .payload_add("pl-none", &b64(raw3), None, None, None)
+        .unwrap();
+    assert_eq!(v3["obf"], "none");
+    let blob3 = std::fs::read(p.payload_blob_file(v3["sha256"].as_str().unwrap())).unwrap();
+    assert_eq!(blob3, raw3);
+
+    // 清单投影不回 key；形态词表正确；manifest 盘上本地留存 key。
+    let list = engine.payload_list().unwrap();
+    let x = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["payload_id"] == "pl-xor")
+        .unwrap();
+    assert_eq!(x["obf"], "xor");
+    assert!(x.get("obf_key").is_none(), "清单投影不得回 key");
+    let manifest_raw = std::fs::read_to_string(p.payload_manifest_file()).unwrap();
+    assert!(
+        manifest_raw.contains(key),
+        "manifest 须操作机本地留存 xor key"
+    );
+
+    // xor key 校验拒：缺席 / 过短 / 过长。
+    let e1 = engine
+        .payload_add("k1", &b64(b"x"), None, Some("xor"), None)
+        .unwrap_err();
+    assert!(e1.contains("obf_key"), "{e1}");
+    let e2 = engine
+        .payload_add("k2", &b64(b"x"), None, Some("xor"), Some("short-key-16"))
+        .unwrap_err();
+    assert!(e2.contains("16..=64"), "{e2}");
+    let long: String = "k".repeat(65);
+    let e3 = engine
+        .payload_add("k3", &b64(b"x"), None, Some("xor"), Some(long.as_str()))
+        .unwrap_err();
+    assert!(e3.contains("16..=64"), "{e3}");
+
+    // 词表越界拒。
+    let e4 = engine
+        .payload_add("k4", &b64(b"x"), None, Some("rot13"), None)
+        .unwrap_err();
+    assert!(e4.contains("词表越界"), "{e4}");
+
+    // b64/none 带 key = 诚实忽略 + 注记（不猜不静默）。
+    let v5 = engine
+        .payload_add("k5", &b64(b"x"), None, Some("b64"), Some(key))
+        .unwrap();
+    assert!(
+        v5["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("诚实忽略")),
+        "{v5}"
+    );
+}
+
+/// script_run 消费端透明解码：xor 载荷落盘执行输出原文 marker。
+#[cfg(unix)]
+#[test]
+fn payload_obf_script_run_decodes_xor() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let key = "knocker-side-prefixed-key"; // 25 字符
+    let script = b"#!/bin/sh\necho OBF_DECODED_OK\n";
+    engine
+        .payload_add("obf-sh", &b64(script), None, Some("xor"), Some(key))
+        .unwrap();
+    let v = engine
+        .script_run("obf-sh", "sh", None, Some("sh"), None)
+        .unwrap();
+    assert_eq!(v["code"], 0);
+    assert!(
+        v["output"].as_str().unwrap().contains("OBF_DECODED_OK"),
+        "xor 载荷须透明解码执行: {:?}",
+        v["output"]
+    );
+}
+
+/// xor 清单缺 key（手编破损形态）= honest Err 不猜。
+#[cfg(unix)]
+#[test]
+fn payload_obf_xor_missing_key_honest_err() {
+    let env = make_env(None);
+    let p = paths_of(&env);
+    p.ensure().unwrap();
+    let engine = engine_at(&env, None, no_estop());
+    let key = "another-prefixed-key-32ch";
+    engine
+        .payload_add(
+            "obf-sh",
+            &b64(b"#!/bin/sh\necho X\n"),
+            None,
+            Some("xor"),
+            Some(key),
+        )
+        .unwrap();
+    // 手编清单剥 key（模拟破损；清单顶层是带 schema_version 的对象——
+    // items 数组在 "items" 键下）。
+    let mpath = p.payload_manifest_file();
+    let mut m: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap();
+    m["items"].as_array_mut().expect("清单 items 须为数组")[0]["obf_key"] = serde_json::Value::Null;
+    std::fs::write(&mpath, serde_json::to_string(&m).unwrap()).unwrap();
+    let e = engine
+        .script_run("obf-sh", "sh", None, Some("sh"), None)
+        .unwrap_err();
+    assert!(e.contains("无法解码"), "{e}");
+}
+
+// ===========================================================================
+// 批次五 E：无模型模式硬验收（§一裁决 7 / §2.4 接入点表）
+// ===========================================================================
+
+/// 全链路 e2e 一条贯穿（fake host 无 llm_complete 接线）：
+/// 研判存疑挂起 → 缴获机械兜底 → 诊断机械标记 → 代班停步告警 →
+/// 复盘机械直出 → 战报导出完整。终点自洽：存疑带仍挂起给人看，
+/// 数据面零假绿（全链零 LLM 结论零计费）。
+#[test]
+fn no_model_full_chain_hard_acceptance() {
+    let env = make_env(None);
+    let p = paths_of(&env);
+    p.ensure().unwrap();
+    let engine = engine_at(&env, None, no_estop());
+
+    // ① 研判存疑挂起：强信号机械直出，混淆存疑带保持待研判给人看。
+    let scan_id = engine.start_scan(None).expect("预检应过");
+    let record = wait_scan_done(&engine, &scan_id);
+    let stats = stats_of(&record);
+    assert_eq!(stats["direct_rule"], 1, "强信号规则直判零 LLM");
+    assert_eq!(stats["judged"], 0);
+    assert_eq!(
+        stats["judge_pending"], 1,
+        "存疑带挂起给人看（§2.4 研判无模型回落）"
+    );
+    let obf = issue_by_path(&engine, "shell2.php").expect("混淆议题应存在");
+    assert_eq!(obf.status, issue_status::PENDING);
+    assert!(
+        record["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap_or("").contains("未接线")),
+        "研判诚实停注记: {:?}",
+        record["notes"]
+    );
+
+    // ② 缴获机械兜底：gc_cmd 壳缴获 → 机械模板直出利用候选。
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let shell_src = "<?php eval($_POST['gc_cmd']); ?>";
+    let cap = engine
+        .capture_add(
+            Some(&t.target_id),
+            "file",
+            "shell.php",
+            &b64(shell_src.as_bytes()),
+            None,
+            None,
+        )
+        .unwrap();
+    let lev = engine
+        .capture_leverage(cap["capture_id"].as_str().unwrap(), None)
+        .unwrap();
+    assert_eq!(
+        lev["source"], "mechanical",
+        "无模型 = 机械兜底（§2.4 缴获利用生成回落）"
+    );
+    assert_eq!(lev["candidate"]["body_template"], "gc_cmd=<命令>");
+    let lev_notes = lev["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        lev_notes.contains("未接线") && lev_notes.contains("机械兜底直出"),
+        "{lev_notes}"
+    );
+
+    // ③④ 共用执行端点：诊断失败实例 1 发 + 代班失败实例 1 发 = 恰 2
+    //（accepts 精确值——端点收满才退出，多给尾部 join 永久阻塞）。
+    let (u, srv) = spawn_exec_endpoint(2, "OUT TFAIL END".to_string());
+    let eid = add_exec_entry(&engine, &t.target_id, &u);
+
+    // ③ 诊断机械标记：契约 expect 不满足 → 机械对照定位首坏步 + 告警给人。
+    write_pipe(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "pipe_id": "p-diag", "title": "诊断",
+            "risk": "high", "note": "",
+            "steps": [{
+                "step_id": "e", "title": "e", "kind": "exec", "args": {"cmd": "id"},
+                "expect": {"output_contains": ["MAGIC"]}, "on_fail": "abort"
+            }]
+        }),
+    );
+    let v = engine
+        .pipe_run(
+            "p-diag",
+            std::slice::from_ref(&t.target_id),
+            std::slice::from_ref(&eid),
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+    let diag_rid = v["runs"][0]["run_id"].as_str().unwrap().to_string();
+    wait_terminal(&engine, &diag_rid);
+    let d = engine.diag_run(&diag_rid).unwrap();
+    assert_eq!(
+        d["first_bad_step"], "e",
+        "机械对照标记首坏步（§2.4 诊断巡检回落）"
+    );
+    assert_eq!(d["ai_available"], false);
+    let symptoms = d["symptoms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(symptoms.contains("expect 未命中子串"), "{symptoms}");
+    let d_notes = d["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        d_notes.contains("未接线") && d_notes.contains("机械结论直出"),
+        "{d_notes}"
+    );
+
+    // ④ 代班停步告警：降级链穷尽触达 ai:takeover，无模型 = 停步告警
+    //（审批闸放行后败给无模型——诚实降级，永不静默接管）。
+    let mut tk = serde_json::json!({
+        "schema_version": 1, "pipe_id": "p-tk", "title": "代班",
+        "risk": "high", "note": "",
+        "steps": [{
+            "step_id": "e", "title": "e", "kind": "exec", "args": {"cmd": "broken-cmd"},
+            "expect": {"output_contains": ["TAKEOVER-MARK"]},
+            "degrade": ["ai:takeover"]
+        }]
+    });
+    tk["takeover_ack"] = serde_json::json!(true);
+    write_pipe(&env, &tk);
+    let v = engine
+        .pipe_run(
+            "p-tk",
+            std::slice::from_ref(&t.target_id),
+            std::slice::from_ref(&eid),
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+            true, // 操作员当场批——闸放行，败给无模型
+        )
+        .unwrap();
+    let tk_rid = v["runs"][0]["run_id"].as_str().unwrap().to_string();
+    let tk_run = wait_terminal(&engine, &tk_rid);
+    assert_eq!(tk_run["status"], "failed");
+    assert_eq!(
+        tk_run["steps"][0]["taken_over"], false,
+        "停步告警 = 永不静默接管"
+    );
+    assert_eq!(tk_run["steps"][0]["attempts"], 1, "LLM 不可用不计入尝试");
+    let tk_notes = notes_join(&tk_run);
+    assert!(
+        tk_notes.contains("AI 代班失败") && tk_notes.contains("停步告警"),
+        "{tk_notes}"
+    );
+
+    // ⑤ 复盘机械直出：统计在场、叙事缺席、回落注记。
+    let r = engine.recap_run().unwrap();
+    assert!(r.get("narrative").is_none(), "无模型不得有叙事");
+    let r_notes = r["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        r_notes.contains("未接线") && r_notes.contains("机械统计直出"),
+        "{r_notes}"
+    );
+    let rs = &r["stats"];
+    assert_eq!(rs["issues"]["total"], 2, "复盘统计与台账同源");
+    assert_eq!(rs["captures"]["total"], 1);
+    assert_eq!(rs["pipes"]["terminal"], 2, "诊断+代班两实例终态");
+    assert_eq!(rs["pipes"]["ok"], 0, "全败——无模型全链不假绿");
+
+    // ⑥ 战报导出完整：复盘事件进 timeline，全链数据面进 records。
+    let v = engine.dossier_export().unwrap();
+    assert_eq!(v["exported"], true);
+    let dir = std::path::PathBuf::from(v["dir"].as_str().unwrap());
+    let readme = std::fs::read_to_string(dir.join("README.md")).unwrap();
+    assert!(readme.contains("勾陈赛后战报"));
+    assert!(readme.contains("议题：2"), "README 计数与台账同源");
+    let timeline = std::fs::read_to_string(dir.join("timeline.md")).unwrap();
+    assert!(timeline.contains("recap_run"), "复盘事件进时间线");
+    assert!(dir.join("audit").join("events.jsonl").is_file());
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("records").join("issues_manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["issues_total"], 2);
+    assert_eq!(
+        manifest["with_analysis"], 1,
+        "强信号直出有结论、存疑挂起无结论——无模型不落假结论"
+    );
+    assert!(
+        dir.join("records")
+            .join("captures")
+            .join(format!("{}.json", cap["capture_id"].as_str().unwrap()))
+            .is_file(),
+        "缴获台账进 records"
+    );
+    assert!(
+        dir.join("records")
+            .join("diagnostics")
+            .read_dir()
+            .map(|rd| rd.count())
+            .unwrap_or(0)
+            > 0,
+        "诊断档进 records"
+    );
+    assert!(
+        dir.join("records")
+            .join("pipe_runs")
+            .join(format!("{}.json", tk_rid))
+            .is_file(),
+        "代班停步实例进 records"
+    );
+    assert!(dir.join("usage.csv").is_file());
+
+    // 终点自洽：数据面零改动 + 存疑带仍挂起给人看。
+    assert_eq!(engine.with_issues(|s| s.all().len()), 2);
+    assert_eq!(
+        issue_by_path(&engine, "shell2.php").unwrap().status,
+        issue_status::PENDING,
+        "全链跑完存疑带仍挂起——无模型模式硬验收核心"
+    );
+    let _ = srv.join().unwrap();
+}
+
+/// §2.4 接入点表无模型回落清单（七点逐点钉——一测钉全表；每点断言
+/// 各自回落形态与注记词汇，与分臂深度测试互为表里）。
+#[test]
+fn no_model_fallback_inventory_seven_access_points() {
+    let env = make_env(None);
+    write_recon_seed_files(&env);
+    let p = paths_of(&env);
+    p.ensure().unwrap();
+    let engine = engine_at(&env, None, no_estop());
+
+    // ① 研判：存疑挂起给人看（judge_pending 保 pending + 诚实停注记）。
+    let scan_id = engine.start_scan(None).unwrap();
+    let record = wait_scan_done(&engine, &scan_id);
+    assert_eq!(stats_of(&record)["judge_pending"], 1);
+    assert!(
+        record["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap_or("").contains("候选保持待研判")),
+        "①研判回落注记: {:?}",
+        record["notes"]
+    );
+
+    // ② 指纹结构：机械指纹表直出（快照 fingerprint 表恒机械——零 LLM）。
+    let recon = engine.recon_run().unwrap();
+    let fps = recon["fingerprint"].as_array().unwrap();
+    assert!(
+        fps.iter().any(|f| f["name"] == "PHP"),
+        "②指纹结构机械直出: {fps:?}"
+    );
+    let sens = recon["sensitive"].as_array().unwrap();
+    assert!(
+        !sens.is_empty(),
+        "②敏感面机械存疑标记在场（§2.4 指纹结构回落）"
+    );
+
+    // ③ 攻击思路：情报库机械匹配直出候选（指纹→CVE→POC，零 LLM）。
+    let entry = serde_json::json!({
+        "intel_id": "i-thinkphp",
+        "title": "ThinkPHP RCE 集合",
+        "cve": "CVE-2022-46169",
+        "fingerprints": ["thinkphp", "tp5-rce"],
+        "poc_ref": "pocs/thinkphp",
+        "note": "5.x multi-RCE"
+    });
+    engine.intel_add(mk_intel(&entry)).unwrap();
+    let m = engine
+        .intel_match(&["php-thinkphp-rce".to_string()])
+        .unwrap();
+    assert_eq!(m["count"], 1, "③攻击思路机械匹配直出");
+    assert_eq!(m["items"][0]["matched"][0], "thinkphp");
+
+    // ④ 缴获利用生成：机械模板直出（source=mechanical + 未接线注记）。
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let shell_src = "<?php eval($_POST['gc_cmd']); ?>";
+    let cap = engine
+        .capture_add(
+            Some(&t.target_id),
+            "file",
+            "shell.php",
+            &b64(shell_src.as_bytes()),
+            None,
+            None,
+        )
+        .unwrap();
+    let lev = engine
+        .capture_leverage(cap["capture_id"].as_str().unwrap(), None)
+        .unwrap();
+    assert_eq!(lev["source"], "mechanical", "④缴获利用机械模板直出");
+
+    // ⑤⑥ 共用执行端点（各 1 发 = 恰 2）。
+    let (u, srv) = spawn_exec_endpoint(2, "OUT TFAIL END".to_string());
+    let eid = add_exec_entry(&engine, &t.target_id, &u);
+
+    // ⑤ 诊断巡检：机械对照标记首坏步 + 告警给人（机械结论直出注记）。
+    write_pipe(
+        &env,
+        &serde_json::json!({
+            "schema_version": 1, "pipe_id": "p-diag", "title": "诊断",
+            "risk": "high", "note": "",
+            "steps": [{
+                "step_id": "e", "title": "e", "kind": "exec", "args": {"cmd": "id"},
+                "expect": {"output_contains": ["MAGIC"]}, "on_fail": "abort"
+            }]
+        }),
+    );
+    let v = engine
+        .pipe_run(
+            "p-diag",
+            std::slice::from_ref(&t.target_id),
+            std::slice::from_ref(&eid),
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+    let diag_rid = v["runs"][0]["run_id"].as_str().unwrap().to_string();
+    wait_terminal(&engine, &diag_rid);
+    let d = engine.diag_run(&diag_rid).unwrap();
+    assert_eq!(d["first_bad_step"], "e", "⑤诊断机械标记首坏步");
+    let d_notes = d["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        d_notes.contains("未接线") && d_notes.contains("机械结论直出"),
+        "⑤诊断巡检回落注记: {d_notes}"
+    );
+
+    // ⑥ AI 代班：停步告警（降级链穷尽 + 开关批过仍败给无模型——永不接管）。
+    let mut tk = serde_json::json!({
+        "schema_version": 1, "pipe_id": "p-tk", "title": "代班",
+        "risk": "high", "note": "",
+        "steps": [{
+            "step_id": "e", "title": "e", "kind": "exec", "args": {"cmd": "broken-cmd"},
+            "expect": {"output_contains": ["TAKEOVER-MARK"]},
+            "degrade": ["ai:takeover"]
+        }]
+    });
+    tk["takeover_ack"] = serde_json::json!(true);
+    write_pipe(&env, &tk);
+    let v = engine
+        .pipe_run(
+            "p-tk",
+            std::slice::from_ref(&t.target_id),
+            std::slice::from_ref(&eid),
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+            true,
+        )
+        .unwrap();
+    let tk_rid = v["runs"][0]["run_id"].as_str().unwrap().to_string();
+    let tk_run = wait_terminal(&engine, &tk_rid);
+    assert_eq!(tk_run["steps"][0]["taken_over"], false, "⑥永不静默接管");
+    let tk_notes = notes_join(&tk_run);
+    assert!(
+        tk_notes.contains("AI 代班失败") && tk_notes.contains("停步告警"),
+        "⑥AI 代班回落: {tk_notes}"
+    );
+
+    // ⑦ 复盘：机械统计直出（叙事缺席 + 未接线注记 + 七点全量统计在场）。
+    let r = engine.recap_run().unwrap();
+    assert!(r.get("narrative").is_none(), "⑦无模型不得有叙事");
+    let r_notes = r["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        r_notes.contains("未接线") && r_notes.contains("机械统计直出"),
+        "⑦复盘回落注记: {r_notes}"
+    );
+    let rs = &r["stats"];
+    assert_eq!(rs["issues"]["total"], 2);
+    assert_eq!(rs["captures"]["total"], 1);
+    assert_eq!(rs["pipes"]["terminal"], 2);
+    let _ = srv.join().unwrap();
+}
+
+/// 种子渲染完整性门禁：seeds/language/*/gd.tmpl 必须全量通过 render_gd_template。
+/// 背景（2026-12-07 实弹演练发现）：哨兵注释文档自指后门占位符字节序列，触发
+/// 渲染器毒检误拒——种子从未过渲染器测试，缺口放行了这批坏种子。本门禁堵住
+/// 「种子与渲染契约脱节」类回归：模板占位缺失、毒检字节、字节帽超标在 CI 即红。
+#[test]
+fn seed_gd_templates_render_clean() {
+    let mut langs: Vec<String> =
+        std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds/language"))
+            .expect("读 seeds/language 目录")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && p.join("gd.tmpl").is_file())
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+    langs.sort(); // read_dir 顺序是平台细节，断言与报告需确定性
+    assert!(langs.len() >= 6, "种子哨兵语言目录数异常: {langs:?}");
+    for lang in &langs {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("seeds/language")
+            .join(lang)
+            .join("gd.tmpl");
+        let tmpl = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("读种子模板 {}: {e}", path.display()));
+        let out = super::defense::render_gd_template(
+            &tmpl,
+            lang,
+            "record",
+            &[r"strong:content_regex:eval\s*\(".to_string()],
+            "sentinel.events.jsonl",
+        )
+        .unwrap_or_else(|e| panic!("种子 {lang}/gd.tmpl 渲染失败: {e}"));
+        assert!(
+            out.contains("sentinel.events.jsonl"),
+            "{lang} 渲染产物缺事件档路径嵌入"
+        );
+        assert!(
+            !out.contains("__GCRULES_EMBED__") && !out.contains("__GCEVENTS_EMBED__"),
+            "{lang} 渲染产物残留占位符"
+        );
+    }
 }

@@ -1046,7 +1046,7 @@ fn every_declared_action_has_dispatch_arm() {
         .iter()
         .map(|v| v.as_str().unwrap().to_string())
         .collect();
-    assert_eq!(actions.len(), 83, "枚举数量哨兵——增子动作同步本文档");
+    assert_eq!(actions.len(), 87, "枚举数量哨兵——增子动作同步本文档");
 
     // 每个枚举项都进真分发臂：报错只许是参数级（缺句柄/值域），不许是
     // 路由级（未知 action / 缺 action 参数）。
@@ -1748,6 +1748,64 @@ fn spawn_submit_endpoint(
     (format!("http://{addr}/submit?flag={{flag}}"), handle)
 }
 
+/// flag_backfill 人工回填臂：状态词表域检 + 未知条目诚实拒 + accepted 回填
+/// （note 留痕）+ 台账计数翻账 + submitted→pending 拨回（回填注释钦定的
+/// 重提前置场景；注记缺席 = 保留原注记）。
+#[test]
+fn flag_backfill_verdict_ledger() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop.clone());
+
+    let r = call_tool(&st, r#"{"action":"flag_add","content":"NB{gc_test}"}"#);
+    assert!(!r.is_error, "{}", r.content);
+    let f: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    let fid = f["flag"]["flag_id"].as_str().unwrap().to_string();
+
+    // 域检：未知条目 / 非法状态 诚实拒。
+    let r = call_tool(
+        &st,
+        r#"{"action":"flag_backfill","flag_id":"flg-nosuch","state":"accepted"}"#,
+    );
+    assert!(r.is_error && r.content.contains("得分物不存在"));
+    let r = call_tool(
+        &st,
+        &format!(r#"{{"action":"flag_backfill","flag_id":"{fid}","state":"won"}}"#),
+    );
+    assert!(r.is_error && r.content.contains("state 必须是台账词表"));
+
+    // accepted 回填：state 翻转 + note 留痕（回执证据 → 台账裁定）。
+    let r = call_tool(
+        &st,
+        &format!(
+            r#"{{"action":"flag_backfill","flag_id":"{fid}","state":"accepted","note":"platform accepted score=100"}}"#
+        ),
+    );
+    assert!(!r.is_error, "{}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["backfilled"], true);
+    assert_eq!(v["flag"]["state"], "accepted");
+    assert_eq!(v["flag"]["note"], "platform accepted score=100");
+
+    // 台账翻账：accepted=1。
+    let r = call_tool(&st, r#"{"action":"flag_list"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["counts"]["accepted"], 1);
+
+    // 拨回 pending（重提前置）：注记缺席 = 保留原注记。
+    let r = call_tool(
+        &st,
+        &format!(r#"{{"action":"flag_backfill","flag_id":"{fid}","state":"pending"}}"#),
+    );
+    assert!(!r.is_error, "{}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["flag"]["state"], "pending");
+    assert_eq!(
+        v["flag"]["note"], "platform accepted score=100",
+        "注记缺席 = 保留原注记"
+    );
+}
+
 /// 批次 D 工具臂全链：flag_add/list/submit 经真 loopback 端点走 dispatch
 /// 全链；channel_test 金丝雀真发一单；estop 在分发入口罩下全部写面/网络
 /// 面子动作；句柄层类型域检（flag_ids 数组 / selfcheck_submit 布尔 /
@@ -1870,6 +1928,7 @@ fn flag_channel_subactions_end_to_end() {
     assert_eq!(v["parked"], false);
     assert_eq!(v["items"][0]["flag_id"], flg1.as_str());
     assert_eq!(v["items"][0]["state"], "submitted");
+    assert_eq!(v["items"][0]["resp_body"], "ok", "平台回执预览随单返回");
 
     // 台账翻账：submitted=1（本机）+ pending=1（web-a 未带）。
     let r = call_tool(&st, r#"{"action":"flag_list"}"#);
@@ -2802,4 +2861,2010 @@ fn batch3e_arms_lang_bd_and_leverage_dispatch() {
     // capture_leverage：缴获缺席诚实拒。
     let e = err(&st, r#"{"action":"capture_leverage","capture_id":"cap-x"}"#);
     assert!(e.contains("缴获不存在"), "got: {e}");
+}
+
+// ---------------------------------------------------------------------------
+// 防守翼批次四 A（双工具 defense 面——监控五 + 备份四）
+// ---------------------------------------------------------------------------
+
+/// defense 面单发调用薄壳（与 call_tool 同构——裸名 defense）。
+fn call_defense(st: &PluginState, args_json: &str) -> native_plugin::NpToolResult {
+    dispatch_tool(st, "defense", args_json)
+}
+
+/// defense 分发契约：缺 action 列全九子动作、未知 action、坏 JSON、必填
+/// 参数错误面（mon_watch enabled / bk_restore paths / 越档值）、急停罩
+/// defense 面结构化拒绝（与 action 面同闸同语义）。
+#[test]
+fn defense_dispatch_contract() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop);
+
+    // 坏 JSON。
+    let r = call_defense(&st, "{broken");
+    assert!(r.is_error);
+    assert!(r.content.contains("args 非法 JSON"), "got: {}", r.content);
+
+    // 缺 action：报错必须列全九子动作。
+    let r = call_defense(&st, "{}");
+    assert!(r.is_error);
+    for a in [
+        "mon_baseline",
+        "mon_scan",
+        "mon_status",
+        "mon_watch",
+        "mon_changes",
+        "bk_take",
+        "bk_list",
+        "bk_restore",
+        "bk_policy",
+    ] {
+        assert!(
+            r.content.contains(a),
+            "缺 action 报错缺子动作 {a}: {}",
+            r.content
+        );
+    }
+
+    // 未知 action。
+    let r = call_defense(&st, r#"{"action":"nuke"}"#);
+    assert!(r.is_error);
+    assert!(
+        r.content.contains("未知 defense action"),
+        "got: {}",
+        r.content
+    );
+
+    // mon_watch 必填 enabled（布尔）。
+    let r = call_defense(&st, r#"{"action":"mon_watch","interval_secs":120}"#);
+    assert!(r.is_error && r.content.contains("缺少必填布尔参数: enabled"));
+
+    // 间隔越档（30..=3600）。
+    let r = call_defense(
+        &st,
+        r#"{"action":"mon_watch","enabled":true,"interval_secs":20}"#,
+    );
+    assert!(
+        r.is_error && r.content.contains("越档（30..=3600）"),
+        "got: {}",
+        r.content
+    );
+
+    // bk_restore 必填 paths。
+    let r = call_defense(&st, r#"{"action":"bk_restore"}"#);
+    assert!(r.is_error && r.content.contains("缺少必填数组参数: paths"));
+
+    // bk_policy 越档（1..=50）。
+    let r = call_defense(&st, r#"{"action":"bk_policy","keep":0}"#);
+    assert!(r.is_error && r.content.contains("keep 越档（1..=50）"));
+
+    // 急停罩 defense 面（与 action 面同一入口闸——双工具不分闸）。
+    let estop2 = Arc::new(AtomicBool::new(true));
+    let st2 = plugin_state(&env, Some(fake_llm_success), estop2.clone());
+    let r = call_defense(&st2, r#"{"action":"mon_status"}"#);
+    assert!(
+        r.is_error && r.content.contains("急停冻结"),
+        "got: {}",
+        r.content
+    );
+    estop2.store(false, Ordering::SeqCst);
+    let r = call_defense(&st2, r#"{"action":"mon_status"}"#);
+    assert!(!r.is_error, "急停释放后 defense 面恢复: {}", r.content);
+}
+
+/// 防守监控全链（批次四 A 主链）：基线缺席诚实拒 → 基线采集 → 篡改检出
+/// （modified + 防守语料议题落库 face=defense）→ 变化史清单 → 监控根不
+/// 一致诚实拒 → 条目穿越拒绝。defense 规则面独立装载（rules/defense/）。
+#[test]
+fn defense_monitor_full_chain() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop);
+
+    // defense 规则面独立（同款强信号 + 混淆规则——装在 rules/defense/web.json）。
+    let defense_rules = serde_json::json!({
+        "rule_version": 1,
+        "suggestions_vocab": ["probe", "track", "ignore"],
+        "rules": [
+            {"id": "s-eval-request", "layer": "strong",
+             "match": {"kind": "content_regex", "value": "eval\\s*\\(\\s*\\$_(POST|GET|REQUEST)"},
+             "suggestion": "probe"},
+            {"id": "ob-base64", "layer": "obfuscation",
+             "match": {"kind": "content_regex", "value": "base64_decode"},
+             "suggestion": "track"}
+        ]
+    });
+    std::fs::create_dir_all(env.config_dir.join("rules").join("defense")).unwrap();
+    std::fs::write(
+        env.config_dir
+            .join("rules")
+            .join("defense")
+            .join("web.json"),
+        defense_rules.to_string(),
+    )
+    .unwrap();
+
+    // 基线缺席：mon_status 投影 null + mon_scan 诚实拒。
+    let r = call_defense(&st, r#"{"action":"mon_status"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert!(v["baseline"].is_null(), "基线缺席投影 null: {}", v);
+    let r = call_defense(&st, r#"{"action":"mon_scan"}"#);
+    assert!(
+        r.is_error && r.content.contains("监控基线缺席"),
+        "got: {}",
+        r.content
+    );
+
+    // 基线采集：www 两 shell 全入册（partial=0——都远小于哈希帽）。
+    let r = call_defense(&st, r#"{"action":"mon_baseline"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["entries"].as_u64(), Some(2), "基线条目数: {}", v);
+    assert_eq!(v["partial"].as_u64(), Some(0));
+
+    // 篡改 shell1.php（同路径不同内容——md5 变）。
+    std::fs::write(
+        env.data_dir
+            .parent()
+            .unwrap()
+            .join("www")
+            .join("shell1.php"),
+        "<?php eval($_REQUEST['zz']); ?>",
+    )
+    .unwrap();
+
+    // 手动扫：检出 modified + 规则命中落防守语料议题。
+    let r = call_defense(&st, r#"{"action":"mon_scan"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["counts"]["modified"].as_u64(), Some(1), "{}", v);
+    assert_eq!(v["counts"]["added"].as_u64(), Some(0));
+    assert_eq!(v["counts"]["removed"].as_u64(), Some(0));
+    assert_eq!(v["modified"][0]["rel"], "shell1.php");
+    assert_eq!(v["corpus"]["issues_new"].as_u64(), Some(1), "语料面: {}", v);
+    assert_eq!(
+        v["corpus"]["rules"].as_u64(),
+        Some(2),
+        "规则面装载数: {}",
+        v
+    );
+
+    // 议题落共享 IssueStore——face=defense（分区：攻击翼同文件议题不被吞）。
+    let r = call_tool(&st, r#"{"action":"issue_list","limit":100}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    let defense_items: Vec<&serde_json::Value> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["face"] == "defense")
+        .collect();
+    assert_eq!(defense_items.len(), 1, "defense 议题: {}", v);
+    assert_eq!(defense_items[0]["path"], "shell1.php");
+    assert_eq!(defense_items[0]["rule_id"], "s-eval-request");
+
+    // 变化史：一条 modified。
+    let r = call_defense(&st, r#"{"action":"mon_changes"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["total"].as_u64(), Some(1), "{}", v);
+    assert_eq!(v["items"][0]["kind"], "modified");
+
+    // 监控根不一致：显式根与基线根不同 = 诚实拒（同根才有篡改语义）。
+    let other = env._base.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let args = serde_json::json!({"action": "mon_scan", "root": other.to_string_lossy()});
+    let r = call_defense(&st, &args.to_string());
+    assert!(
+        r.is_error && r.content.contains("与基线根"),
+        "got: {}",
+        r.content
+    );
+
+    // 条目穿越拒绝（bk_restore 侧 safe_rel 闸）。
+    let r = call_defense(&st, r#"{"action":"bk_restore","paths":["../escape"]}"#);
+    assert!(r.is_error && r.content.contains(".."), "got: {}", r.content);
+    let r = call_defense(&st, r#"{"action":"bk_restore","paths":["C:\\win\\evil"]}"#);
+    assert!(
+        r.is_error && r.content.contains("冒号"),
+        "got: {}",
+        r.content
+    );
+}
+
+/// 备份恢复全链（批次四 A）：缺省按基线全量落库 → 清单投影 → 篡改后按
+/// 最新版本恢复写回（字节一致）→ 轮转策略落盘生效（keep=2 收缩）→ 版本
+/// 不在册诚实跳过。
+#[test]
+fn defense_backup_full_chain() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop);
+    let www = env._base.join("www");
+    let shell2 = www.join("shell2.php");
+    let original = "<?php $x = base64_decode($_GET['d']); ?>";
+
+    // 备份依赖基线（缺省清单=基线条目）——先采基线。
+    let r = call_defense(&st, r#"{"action":"mon_baseline"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+
+    // 缺省全量备份：两 shell 均非空 → taken_count == 2。
+    let r = call_defense(&st, r#"{"action":"bk_take"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["taken_count"].as_u64(), Some(2), "{}", v);
+    assert_eq!(v["skipped"].as_array().unwrap().len(), 0);
+    assert_eq!(v["policy_keep"].as_u64(), Some(5), "缺省保留 5 版: {}", v);
+
+    // 清单：两条目各 1 版。
+    let r = call_defense(&st, r#"{"action":"bk_list"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).expect("bk_list 载荷必须可解");
+    assert_eq!(v["total"].as_u64(), Some(2), "{}", v);
+    assert_eq!(v["items"][0]["versions"].as_array().unwrap().len(), 1);
+    assert_eq!(v["policy"]["keep"].as_u64(), Some(5));
+
+    // 篡改 shell2.php 后恢复写回（缺省最新版本）——字节一致。
+    std::fs::write(&shell2, "TAMPERED").unwrap();
+    let r = call_defense(&st, r#"{"action":"bk_restore","paths":["shell2.php"]}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["restored_count"].as_u64(), Some(1), "{}", v);
+    assert_eq!(
+        std::fs::read_to_string(&shell2).unwrap(),
+        original,
+        "恢复写回必须字节一致"
+    );
+
+    // 轮转策略：落盘 keep=2 → 后续备份收缩到 2 版。
+    let r = call_defense(&st, r#"{"action":"bk_policy","keep":2}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["policy"]["keep"].as_u64(), Some(2));
+    // 两轮追加备份（v2/v3）——keep=2 下 v1 被轮转排出。轮间显式间隔：
+    // 版本号 = ts 毫秒，快机上连续三发可落同一毫秒 → 版本坍缩 → rotated=0
+    //（Linux 联调实录）；3ms 间隔保证版本单调可分。
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    let r = call_defense(&st, r#"{"action":"bk_take","paths":["shell2.php"]}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["taken_count"].as_u64(), Some(1), "{}", v);
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    let r = call_defense(&st, r#"{"action":"bk_take","paths":["shell2.php"]}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["taken_count"].as_u64(), Some(1));
+    assert_eq!(
+        v["rotated"].as_u64(),
+        Some(1),
+        "keep=2 第三轮轮转 1 版: {}",
+        v
+    );
+    let r = call_defense(&st, r#"{"action":"bk_list"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    let item = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["rel"] == "shell2.php")
+        .expect("shell2.php 条目在册");
+    assert_eq!(
+        item["versions"].as_array().unwrap().len(),
+        2,
+        "keep=2 收缩生效: {}",
+        item
+    );
+
+    // 策略只读形态（keep 缺席）。
+    let r = call_defense(&st, r#"{"action":"bk_policy"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["policy"]["keep"].as_u64(), Some(2));
+
+    // 版本不在册：诚实跳过（不猜最近可用）。
+    let r = call_defense(
+        &st,
+        r#"{"action":"bk_restore","paths":["shell2.php"],"version":999}"#,
+    );
+    assert!(!r.is_error, "版本不在册是 skip 不是工具错: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["restored_count"].as_u64(), Some(0));
+    assert!(
+        v["skipped"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("999 不在册"),
+        "{}",
+        v
+    );
+}
+
+/// 巡逻欲态契约（watch.json 单一欲态真相源）：启停往返 + 间隔沿用现有 +
+/// mon_status 投影一致。
+#[test]
+fn defense_watch_state_roundtrip() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop);
+
+    // 初态：未配置 → mon_status.watch null。
+    let r = call_defense(&st, r#"{"action":"mon_status"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert!(v["watch"].is_null(), "初态 watch null: {}", v);
+
+    // 启用（interval 120）→ watch.json 落盘 + 投影一致。
+    let r = call_defense(
+        &st,
+        r#"{"action":"mon_watch","enabled":true,"interval_secs":120}"#,
+    );
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["watch"]["enabled"], true);
+    assert_eq!(v["watch"]["interval_secs"].as_u64(), Some(120));
+    assert!(v["note"].as_str().unwrap().contains("巡逻已启用"));
+
+    // 缺席 interval = 沿用现有（120 不漂移成缺省 60）。
+    let r = call_defense(&st, r#"{"action":"mon_watch","enabled":true}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["watch"]["interval_secs"].as_u64(), Some(120), "{}", v);
+
+    // mon_status 投影与欲态一致。
+    let r = call_defense(&st, r#"{"action":"mon_status"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["watch"]["enabled"], true);
+    assert_eq!(v["watch"]["interval_secs"].as_u64(), Some(120));
+
+    // 停用。
+    let r = call_defense(&st, r#"{"action":"mon_watch","enabled":false}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["watch"]["enabled"], false);
+    assert!(v["note"].as_str().unwrap().contains("已停"));
+
+    // 变化史窗口参数：空史投影（total 0）。
+    let r = call_defense(&st, r#"{"action":"mon_changes","limit":10,"offset":0}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["total"].as_u64(), Some(0), "{}", v);
+}
+
+/// 巡逻线程周期（defmon_tick 直调——线程体语义；on_start 才拉真线程，测试
+/// 直调免时序）：欲态缺席静默跳过 → 启用后到期即跑 quiet 扫描（变化落史
+/// 册 + last_cycle 投影）→ 未到期跳过 → estop 冻结。
+#[test]
+fn defense_patrol_tick_semantics() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop.clone());
+
+    // 欲态缺席：tick 静默跳过（不炸、无 last_cycle）。
+    st.engine.defmon_tick();
+    let r = call_defense(&st, r#"{"action":"mon_status"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert!(v["last_cycle"].is_null(), "缺席欲态 tick 无周期: {}", v);
+
+    // 基线 + 篡改 + 启用巡逻（interval=30 下限，due=0 装载即重臂）。
+    let r = call_defense(&st, r#"{"action":"mon_baseline"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    std::fs::write(
+        env.data_dir
+            .parent()
+            .unwrap()
+            .join("www")
+            .join("shell1.php"),
+        "<?php eval($_REQUEST['patrol']); ?>",
+    )
+    .unwrap();
+    let r = call_defense(
+        &st,
+        r#"{"action":"mon_watch","enabled":true,"interval_secs":30}"#,
+    );
+    assert!(!r.is_error, "got: {}", r.content);
+
+    // 到期 tick：quiet 扫描检出篡改——变化史 +1、last_cycle quiet 投影。
+    st.engine.defmon_tick();
+    let r = call_defense(&st, r#"{"action":"mon_changes"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["total"].as_u64(), Some(1), "quiet 扫描变化落史册: {}", v);
+    let r = call_defense(&st, r#"{"action":"mon_status"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    let last = &v["last_cycle"];
+    assert!(!last.is_null(), "last_cycle 投影: {}", v);
+    assert_eq!(last["counts"]["modified"].as_u64(), Some(1), "{}", last);
+
+    // 未到期（30s 间隔）：立即再 tick 跳过——last_cycle 不变。
+    st.engine.defmon_tick();
+    let r2 = call_defense(&st, r#"{"action":"mon_status"}"#);
+    let v2: serde_json::Value = serde_json::from_str(&r2.content).unwrap();
+    assert_eq!(
+        v2["last_cycle"]["ts_ms"], last["ts_ms"],
+        "未到期 tick 静默跳过"
+    );
+
+    // estop 冻结：重开引擎（独立 due）+ 启用 + 急停 → tick 跳过。
+    let env2 = make_env();
+    let estop2 = Arc::new(AtomicBool::new(false));
+    let st2 = plugin_state(&env2, Some(fake_llm_success), estop2.clone());
+    let r = call_defense(&st2, r#"{"action":"mon_baseline"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let r = call_defense(
+        &st2,
+        r#"{"action":"mon_watch","enabled":true,"interval_secs":30}"#,
+    );
+    assert!(!r.is_error, "got: {}", r.content);
+    estop2.store(true, Ordering::SeqCst);
+    st2.engine.defmon_tick();
+    estop2.store(false, Ordering::SeqCst);
+    // 释放后读投影：冻结期间 tick 被跳过——last_cycle 仍缺席。
+    let r = call_defense(&st2, r#"{"action":"mon_status"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert!(v["last_cycle"].is_null(), "estop 冻结周期: {}", v);
+}
+
+/// 批次四 B 监听件分发契约：必填布尔/路径表/端口目标参数闸 + upstream
+/// 形态闸 + 空枚举清单十四项 + 未知子动作结构化拒绝。
+#[test]
+fn defense_batch_b_dispatch_contract() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop);
+
+    // log_listen 缺 enabled → 结构化拒绝。
+    let r = call_defense(&st, r#"{"action":"log_listen"}"#);
+    assert!(
+        r.is_error && r.content.contains("缺少必填布尔参数: enabled"),
+        "got: {}",
+        r.content
+    );
+
+    // log_listen 启用无 paths（无欲态可沿用）→ 启用必带路径表。
+    let r = call_defense(&st, r#"{"action":"log_listen","enabled":true}"#);
+    assert!(
+        r.is_error && r.content.contains("启用日志监听必须给 paths"),
+        "got: {}",
+        r.content
+    );
+
+    // tap_listen 缺 enabled → 结构化拒绝。
+    let r = call_defense(&st, r#"{"action":"tap_listen"}"#);
+    assert!(
+        r.is_error && r.content.contains("缺少必填布尔参数: enabled"),
+        "got: {}",
+        r.content
+    );
+
+    // tap_listen 启用缺 port/upstream（无欲态可沿用）→ 必填参数拒绝。
+    let r = call_defense(&st, r#"{"action":"tap_listen","enabled":true}"#);
+    assert!(
+        r.is_error && r.content.contains("listen_port"),
+        "got: {}",
+        r.content
+    );
+    let r = call_defense(
+        &st,
+        r#"{"action":"tap_listen","enabled":true,"listen_port":0}"#,
+    );
+    assert!(
+        r.is_error && r.content.contains("upstream"),
+        "got: {}",
+        r.content
+    );
+
+    // tap_listen 端口越档 loud 拒（as u16 静默回绕防线）。
+    let r = call_defense(
+        &st,
+        r#"{"action":"tap_listen","enabled":true,"listen_port":70000,"upstream":"127.0.0.1:9000"}"#,
+    );
+    assert!(
+        r.is_error && r.content.contains("listen_port 越档"),
+        "got: {}",
+        r.content
+    );
+
+    // tap_listen upstream 形态闸：无冒号 / 空主机 / 端口 0 / 端口非法。
+    for bad in [
+        r#"{"action":"tap_listen","enabled":true,"listen_port":0,"upstream":"127.0.0.1"}"#,
+        r#"{"action":"tap_listen","enabled":true,"listen_port":0,"upstream":":9000"}"#,
+        r#"{"action":"tap_listen","enabled":true,"listen_port":0,"upstream":"127.0.0.1:0"}"#,
+        r#"{"action":"tap_listen","enabled":true,"listen_port":0,"upstream":"127.0.0.1:abc"}"#,
+    ] {
+        let r = call_defense(&st, bad);
+        assert!(r.is_error, "形态闸应拒: {bad} got: {}", r.content);
+    }
+
+    // 空枚举清单三十项（含批次四 E 现场件两子动作；契约随动作面演进而更新）。
+    let r = call_defense(&st, r#"{"action":""}"#);
+    assert!(
+        r.is_error && r.content.contains("30 子动作"),
+        "got: {}",
+        r.content
+    );
+    assert!(
+        r.content.contains("log_listen") && r.content.contains("listen_status"),
+        "got: {}",
+        r.content
+    );
+
+    // 未知子动作。
+    let r = call_defense(&st, r#"{"action":"tap_nope"}"#);
+    assert!(
+        r.is_error && r.content.contains("未知 defense action"),
+        "got: {}",
+        r.content
+    );
+}
+
+/// 日志监听全链（logtail_tick 直调——线程体语义）：tail-only 首见跳历史
+/// → 半行不消费 → 补齐换行收割 → 规则命中落语料（face=defense source=log）
+/// → 轮转重置从新末尾续起 → 停用清偏移（停用窗口不回放）。
+#[test]
+fn defense_logtail_full_chain() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop);
+
+    // defense 规则面（同款强信号规则——命中落语料议题）。
+    let defense_rules = serde_json::json!({
+        "rule_version": 1,
+        "suggestions_vocab": ["probe", "track", "ignore"],
+        "rules": [
+            {"id": "s-eval-request", "layer": "strong",
+             "match": {"kind": "content_regex", "value": "eval\\s*\\(\\s*\\$_(POST|GET|REQUEST)"},
+             "suggestion": "probe"}
+        ]
+    });
+    std::fs::create_dir_all(env.config_dir.join("rules").join("defense")).unwrap();
+    std::fs::write(
+        env.config_dir
+            .join("rules")
+            .join("defense")
+            .join("web.json"),
+        defense_rules.to_string(),
+    )
+    .unwrap();
+
+    // 历史内容含一行命中——tail-only 首见必须整体跳过（不回放）。
+    let log = env.data_dir.parent().unwrap().join("app.log");
+    std::fs::write(&log, "boot ok\nOLD eval($_REQUEST['pre']);\n").unwrap();
+    let args = serde_json::json!({
+        "action": "log_listen",
+        "enabled": true,
+        "paths": [log.to_string_lossy().to_string()],
+    });
+    let r = call_defense(&st, &args.to_string());
+    assert!(!r.is_error, "got: {}", r.content);
+
+    // 首见 tick：偏移 = 当前长度——历史不回放（含历史命中行）。
+    st.engine.logtail_tick();
+    let r = call_defense(&st, r#"{"action":"log_events"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["total"].as_u64(), Some(0), "tail-only 首见零收割: {}", v);
+
+    // 半行（无换行）不消费。
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        let _ = f.write_all(b"half lin");
+    }
+    st.engine.logtail_tick();
+    let r = call_defense(&st, r#"{"action":"log_events"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["total"].as_u64(), Some(0), "半行不消费: {}", v);
+
+    // 补齐换行 → 收割整行。
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        let _ = f.write_all(b"e appended\n");
+    }
+    st.engine.logtail_tick();
+    let r = call_defense(&st, r#"{"action":"log_events"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["total"].as_u64(), Some(1), "{}", v);
+    assert_eq!(v["items"][0]["line"], "half line appended", "{}", v);
+
+    // 规则命中行 → 语料议题 face=defense source=log。
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        let _ = f.write_all(b"php eval($_REQUEST['zz']); done\n");
+    }
+    st.engine.logtail_tick();
+    let r = call_defense(&st, r#"{"action":"log_events"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["total"].as_u64(), Some(2), "{}", v);
+    let hit = &v["items"][1];
+    assert_eq!(hit["rule_id"], "s-eval-request", "{}", hit);
+    assert_eq!(hit["layer"], "strong");
+    let r = call_tool(&st, r#"{"action":"issue_list","limit":100}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    let logs: Vec<&serde_json::Value> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["face"] == "defense" && x["source"] == "log")
+        .collect();
+    assert_eq!(logs.len(), 1, "logtail 语料议题: {}", v);
+
+    // 轮转重置：文件变短 → 从新末尾续起（本轮内容跳过，下轮增量收割）。
+    std::fs::write(&log, "rotated-away\n").unwrap();
+    st.engine.logtail_tick();
+    let r = call_defense(&st, r#"{"action":"log_events"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["total"].as_u64(), Some(2), "轮转当轮零收割: {}", v);
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        let _ = f.write_all(b"fresh after rotation\n");
+    }
+    st.engine.logtail_tick();
+    let r = call_defense(&st, r#"{"action":"log_events"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["total"].as_u64(), Some(3), "{}", v);
+    assert_eq!(
+        v["items"][2]["line"], "fresh after rotation",
+        "轮转后只收增量: {}",
+        v
+    );
+
+    // 停用清偏移：再启用 = tail-only 新起点（停用窗口不回放）。
+    let r = call_defense(&st, r#"{"action":"log_listen","enabled":false}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        let _ = f.write_all(b"while disabled\n");
+    }
+    let r = call_defense(&st, r#"{"action":"log_listen","enabled":true}"#);
+    assert!(!r.is_error, "沿用现有欲态路径: {}", r.content);
+    st.engine.logtail_tick();
+    let r = call_defense(&st, r#"{"action":"log_events"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["total"].as_u64(), Some(3), "停用窗口不回放: {}", v);
+}
+
+/// 流量 tap 真回环链（tap_tick 直调 + 真连接）：port 0 临时绑定 → 客户端
+/// 经 tap 转发 upstream（双向字节流）→ 上行首部摘要旁路记录（规则命中落
+/// 语料 source=tap）→ estop 停听监听摘除端口释放 → 停用欲态落盘。
+#[test]
+fn defense_tap_loopback_chain() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop.clone());
+
+    // defense 规则面：命中请求中的 eval 调用。
+    let defense_rules = serde_json::json!({
+        "rule_version": 1,
+        "suggestions_vocab": ["probe", "track", "ignore"],
+        "rules": [
+            {"id": "s-eval-request", "layer": "strong",
+             "match": {"kind": "content_regex", "value": "eval\\s*\\("},
+             "suggestion": "probe"}
+        ]
+    });
+    std::fs::create_dir_all(env.config_dir.join("rules").join("defense")).unwrap();
+    std::fs::write(
+        env.config_dir
+            .join("rules")
+            .join("defense")
+            .join("web.json"),
+        defense_rules.to_string(),
+    )
+    .unwrap();
+
+    // upstream：真 TcpListener（临时端口）——收请求原样存证 + 回两字节。
+    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let up_addr = upstream.local_addr().unwrap();
+    let (up_tx, up_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        let Ok((mut s, _)) = upstream.accept() else {
+            return;
+        };
+        let mut buf = [0u8; 4096];
+        if let Ok(n) = s.read(&mut buf) {
+            let _ = up_tx.send(buf[..n].to_vec());
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }
+        // 保持读直到对端关闭（下行拆链语义收尾）。
+        let _ = s.read(&mut buf);
+    });
+
+    // tap 启用（bind 回环 port 0 = 临时端口——共享机不撞端口）。
+    let args = serde_json::json!({
+        "action": "tap_listen",
+        "enabled": true,
+        "listen_port": 0,
+        "upstream": format!("127.0.0.1:{}", up_addr.port()),
+    });
+    let r = call_defense(&st, &args.to_string());
+    assert!(!r.is_error, "got: {}", r.content);
+    eprintln!("[tap] 已启用");
+
+    // tick → 绑定生效，listen_status 投影实绑地址。
+    st.engine.tap_tick();
+    eprintln!("[tap] 首 tick 完成");
+    let r = call_defense(&st, r#"{"action":"listen_status"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    let bound = v["tap"]["bound"]
+        .as_str()
+        .expect("绑定地址投影")
+        .to_string();
+    assert!(!bound.is_empty(), "{}", v);
+
+    // 泵线程（线程体语义：on_start 才拉真线程——测试侧复刻 250ms 泵；
+    // estop 停听段前显式停泵，防停听后重绑竞态）。
+    let pump_engine = std::sync::Arc::clone(&st.engine);
+    let pump_stop = Arc::new(AtomicBool::new(false));
+    let pump_stop2 = pump_stop.clone();
+    let pump = std::thread::spawn(move || {
+        while !pump_stop2.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(250));
+            pump_engine.tap_tick();
+        }
+    });
+
+    // 客户端经 tap 发请求（请求行含 eval——规则面命中）。
+    let mut c = std::net::TcpStream::connect(bound.as_str()).unwrap();
+    c.set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+    {
+        use std::io::Write as _;
+        c.write_all(b"GET /shell.php?c=eval($_GET[1]) HTTP/1.1\r\nHost: target-host\r\n\r\n")
+            .unwrap();
+    }
+    let mut resp = String::new();
+    {
+        use std::io::Read as _;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while resp.len() < 2 && Instant::now() < deadline {
+            let mut b = [0u8; 512];
+            match c.read(&mut b) {
+                Ok(0) => break,
+                Ok(n) => resp.push_str(&String::from_utf8_lossy(&b[..n])),
+                // 读超时继续（deadline 才是闸——阻塞读永不回来已实证过）。
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    assert!(resp.contains("ok"), "转发回包: {resp}");
+    eprintln!("[tap] 转发回包收到");
+    drop(c);
+
+    // upstream 收到原样请求（转发保真）。
+    let seen = up_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("upstream 收包");
+    eprintln!("[tap] upstream 收包确认");
+    let seen = String::from_utf8_lossy(&seen).to_string();
+    assert!(
+        seen.contains("GET /shell.php?c=eval($_GET[1])"),
+        "转发保真: {seen}"
+    );
+    assert!(seen.contains("Host: target-host"), "Host 头保真: {seen}");
+
+    // 摘要旁路记录：tap_events 出行 + 规则命中落语料（source=tap）。
+    let mut rows = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let r = call_defense(&st, r#"{"action":"tap_events","limit":10}"#);
+        let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+        if v["total"].as_u64().unwrap_or(0) >= 1 {
+            rows = Some(v);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let v = rows.expect("tap_events 摘要行在超时内落盘");
+    eprintln!("[tap] 摘要行落盘确认");
+    assert_eq!(v["items"][0]["method"], "GET", "{}", v);
+    assert_eq!(v["items"][0]["target"], "/shell.php?c=eval($_GET[1])");
+    assert_eq!(v["items"][0]["host"], "target-host");
+    assert_eq!(
+        v["items"][0]["rule_id"], "s-eval-request",
+        "规则命中: {}",
+        v
+    );
+    let r = call_tool(&st, r#"{"action":"issue_list","limit":100}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    let taps: Vec<&serde_json::Value> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["face"] == "defense" && x["source"] == "tap")
+        .collect();
+    assert_eq!(taps.len(), 1, "tap 语料议题: {}", v);
+    eprintln!("[tap] 语料议题确认");
+
+    // 停泵（estop 停听段不容泵线程重绑竞态——停泵后停听态才可断言）。
+    pump_stop.store(true, Ordering::SeqCst);
+    let _ = pump.join();
+    eprintln!("[tap] 泵线程已停");
+
+    // estop 停听：监听摘除（bound 投影 null）+ 端口释放（连接被拒）。
+    estop.store(true, Ordering::SeqCst);
+    st.engine.tap_tick();
+    estop.store(false, Ordering::SeqCst);
+    eprintln!("[tap] estop 停听完成");
+    let r = call_defense(&st, r#"{"action":"listen_status"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert!(v["tap"]["bound"].is_null(), "estop 停听监听摘除: {}", v);
+    assert!(
+        std::net::TcpStream::connect(bound.as_str()).is_err(),
+        "端口已释放（连接应失败）"
+    );
+
+    // 停用 tap：欲态落盘 enabled=false（重启不复活）。
+    let r = call_defense(&st, r#"{"action":"tap_listen","enabled":false}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["tap"]["enabled"], false);
+    assert!(v["note"].as_str().unwrap().contains("监听已摘"));
+}
+
+// ---------------------------------------------------------------------------
+// 防守翼批次四 C（外流告警 + 防守研判视图 + 跨面升格）
+// ---------------------------------------------------------------------------
+
+/// 批次 C 分发契约：exfil_watch enabled 必填 / 非法正则诚实拒绝（不静默
+/// 纠偏不 panic）/ 合法形态回显 / 停用落盘 / exfil_scan/dj_summary 空态 /
+/// 缺 action 列全二十五子动作 / 未知 action。
+#[test]
+fn defense_batch_c_dispatch_contract() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop);
+
+    // enabled 缺席。
+    let r = call_defense(&st, r#"{"action":"exfil_watch"}"#);
+    assert!(
+        r.is_error && r.content.contains("缺少必填布尔参数: enabled"),
+        "got: {}",
+        r.content
+    );
+
+    // 非法正则：启用时诚实拒绝（不 panic 不写盘）。
+    let r = call_defense(
+        &st,
+        r#"{"action":"exfil_watch","enabled":true,"pattern":"([bad"}"#,
+    );
+    assert!(
+        r.is_error && r.content.contains("外流形态正则不可编译"),
+        "got: {}",
+        r.content
+    );
+
+    // 合法自定义形态：回显 effective_pattern。
+    let r = call_defense(
+        &st,
+        r#"{"action":"exfil_watch","enabled":true,"pattern":"pwd_[0-9]+"}"#,
+    );
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["enabled"], true);
+    assert_eq!(v["pattern"], "pwd_[0-9]+");
+    assert_eq!(v["effective_pattern"], "pwd_[0-9]+");
+
+    // 停用：欲态落盘 enabled=false（pattern 保留——下次启用沿用）。
+    let r = call_defense(&st, r#"{"action":"exfil_watch","enabled":false}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["enabled"], false);
+    let disk = std::fs::read_to_string(env.data_dir.join("defense").join("exfil.json")).unwrap();
+    let disk: serde_json::Value = serde_json::from_str(&disk).unwrap();
+    assert_eq!(disk["enabled"], false);
+    assert_eq!(disk["pattern"], "pwd_[0-9]+");
+
+    // 空态补扫 / 研判视图。
+    let r = call_defense(&st, r#"{"action":"exfil_scan"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["scanned"], 0);
+    let r = call_defense(&st, r#"{"action":"dj_summary"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["total"], 0);
+    assert_eq!(v["promote_ledger_rows"], 0);
+
+    // 缺 action：报错列全三十子动作（批次四 E 现场件/hook 五子动作已接入）。
+    let r = call_defense(&st, "{}");
+    assert!(r.is_error);
+    assert!(
+        r.content.contains("30 子动作"),
+        "缺 action 必须列三十子动作: {}",
+        r.content
+    );
+    for a in [
+        "exfil_watch",
+        "exfil_scan",
+        "dj_summary",
+        "disp_suspend",
+        "disp_resume",
+        "disp_repush",
+        "disp_list",
+        "hd_audit",
+        "hd_perms",
+        "hd_firewall",
+        "hd_check",
+        "asset_push",
+        "asset_remove",
+        "asset_list",
+        "hook_set",
+        "hook_events",
+    ] {
+        assert!(r.content.contains(a), "缺 action 清单缺 {a}: {}", r.content);
+    }
+
+    // 未知 action。
+    let r = call_defense(&st, r#"{"action":"exfil_ghost"}"#);
+    assert!(
+        r.is_error && r.content.contains("未知 defense action"),
+        "got: {}",
+        r.content
+    );
+}
+
+/// 外流告警全链（批次 C D9）：缺省形态命中（flag 形）→ 语料议题
+/// （source=exfil）+ 台账 + 行史 exfil 标记 → 同内容窗口去重（重复行不
+/// 重复报）→ 异内容新报 → 补扫与 watch 共享去重窗口 → estop 冻结臂 →
+/// 自定义形态切换生效。
+#[test]
+fn defense_exfil_watch_scan_dedup_chain() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop.clone());
+
+    // 启用（缺省形态 = 通用 flag 形）。
+    let r = call_defense(&st, r#"{"action":"exfil_watch","enabled":true}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert!(
+        v["effective_pattern"].as_str().unwrap().contains("flag"),
+        "缺省形态通用 flag 形: {}",
+        v
+    );
+
+    // 日志监听（同一份行史喂外流臂）。被监听应用先落空日志文件——后续 append 打开的前提。
+    let log = env.data_dir.parent().unwrap().join("app.log");
+    std::fs::write(&log, b"").unwrap();
+    let args = serde_json::json!({
+        "action": "log_listen",
+        "enabled": true,
+        "paths": [log.to_string_lossy().to_string()],
+    });
+    let r = call_defense(&st, &args.to_string());
+    assert!(!r.is_error, "got: {}", r.content);
+    // 首 tick 建基线（首见跳历史——空文件种子 offset=0），此后增量才收割。
+    st.engine.logtail_tick();
+
+    // 计数闭包直调引擎方法——estop 冻结段（工具面急停闸全拒）也要能读数
+    // （「冻结周期零收割」断言本身要过急停闸取证据）。
+    let rows_total = |st: &PluginState| -> u64 {
+        match st.engine.log_events(100, 0) {
+            Ok(v) => v["total"].as_u64().unwrap_or(0),
+            Err(e) => panic!("log_events 报错: {e}"),
+        }
+    };
+    let exfil_hits = |st: &PluginState| -> u64 {
+        match st.engine.dj_summary() {
+            Ok(v) => v["exfil"]["hits"].as_u64().unwrap_or(0),
+            Err(e) => panic!("dj_summary 报错: {e}"),
+        }
+    };
+    let exfil_issues = |st: &PluginState| -> usize {
+        let r = call_tool(st, r#"{"action":"issue_list","limit":100}"#);
+        serde_json::from_str::<serde_json::Value>(&r.content).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| x["face"] == "defense" && x["source"] == "exfil")
+            .count()
+    };
+
+    // 第一行：flag 形命中 → 行史 exfil 标记 + 议题 + hits=1。
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        let _ = f.write_all(b"stole flag{abc123} now\n");
+    }
+    st.engine.logtail_tick();
+    let r = call_defense(&st, r#"{"action":"log_events","limit":10}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["items"][0]["exfil"], true, "{}", v);
+    assert_eq!(rows_total(&st), 1);
+    assert_eq!(exfil_hits(&st), 1);
+    assert_eq!(exfil_issues(&st), 1, "外流语料议题 source=exfil");
+
+    // 同内容重复行：窗口去重（行照落，exfil 标记 false，hits 不涨）。
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        let _ = f.write_all(b"stole flag{abc123} now\n");
+    }
+    st.engine.logtail_tick();
+    let r = call_defense(&st, r#"{"action":"log_events","limit":10}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["items"][1]["exfil"], false, "同内容窗口去重: {}", v);
+    assert_eq!(rows_total(&st), 2);
+    assert_eq!(exfil_hits(&st), 1, "去重后 hits 不涨");
+    assert_eq!(exfil_issues(&st), 1);
+
+    // 异内容：新命中。
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        let _ = f.write_all(b"other flag{zzz9} tail\n");
+    }
+    st.engine.logtail_tick();
+    assert_eq!(rows_total(&st), 3);
+    assert_eq!(exfil_hits(&st), 2);
+    assert_eq!(exfil_issues(&st), 2);
+
+    // 补扫：对行史重过形态——全在去重窗口内（scanned=3 新命中 0 去重 3）。
+    let r = call_defense(&st, r#"{"action":"exfil_scan"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["scanned"], 3, "{}", v);
+    assert_eq!(v["hits"], 0, "补扫与 watch 共享去重窗口: {}", v);
+    assert_eq!(v["deduped"], 3, "{}", v);
+    assert_eq!(exfil_hits(&st), 2);
+
+    // estop 冻结：tick 整体跳过（行不收，外流臂静默）→ release 恢复。
+    estop.store(true, Ordering::SeqCst);
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        let _ = f.write_all(b"brand new flag{est0p} x\n");
+    }
+    st.engine.logtail_tick();
+    assert_eq!(rows_total(&st), 3, "estop 冻结周期零收割");
+    estop.store(false, Ordering::SeqCst);
+    st.engine.logtail_tick();
+    assert_eq!(rows_total(&st), 4);
+    assert_eq!(exfil_hits(&st), 3);
+
+    // 自定义形态切换：flag 形不再命中，SECRET-xx 命中。
+    let r = call_defense(
+        &st,
+        r#"{"action":"exfil_watch","enabled":true,"pattern":"SECRET-[0-9]{2,}"}"#,
+    );
+    assert!(!r.is_error, "got: {}", r.content);
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        let _ = f.write_all(b"leak SECRET-42 out\n");
+    }
+    st.engine.logtail_tick();
+    let r = call_defense(&st, r#"{"action":"log_events","limit":10}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["items"][4]["exfil"], true, "自定义形态命中: {}", v);
+    assert_eq!(exfil_hits(&st), 4);
+
+    // 台账：四条唯一命中 = 四行（去重不落台账）。
+    let ledger = std::fs::read_to_string(env.data_dir.join("defense").join("exfil.jsonl"))
+        .unwrap_or_default();
+    let ledger_lines = ledger.lines().filter(|l| !l.trim().is_empty()).count();
+    assert_eq!(ledger_lines, 4, "台账行数 = 唯一命中数: {ledger}");
+    assert!(ledger.contains("SECRET-42"), "台账含命中摘录");
+
+    // 研判视图聚合（按来源）。
+    let r = call_defense(&st, r#"{"action":"dj_summary"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["by_source"]["exfil"]["total"], 4, "{}", v);
+    assert_eq!(v["by_source"]["exfil"]["pending"], 4);
+    assert_eq!(v["exfil"]["state"]["enabled"], true);
+    assert_eq!(v["exfil"]["state"]["pattern"], "SECRET-[0-9]{2,}");
+    assert_eq!(v["exfil"]["ledger_rows"], 4);
+}
+
+/// 跨面升格全链（批次 C）：攻击翼扫描立攻击面议题 → 防守翼监控立同内容
+/// 防守议题 → whitelist/miss_judged 确认 = 升格（关联同指纹/同路径攻击面
+/// 议题 + 台账行 + 建议随附）→ false_positive 否认不升格 → 幂等同值不再
+/// 重复升格。
+#[test]
+fn defense_cross_face_promote_chain() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop);
+
+    // defense 规则面（监控臂规则命中落防守语料）。
+    let defense_rules = serde_json::json!({
+        "rule_version": 1,
+        "suggestions_vocab": ["probe", "track", "ignore"],
+        "rules": [
+            {"id": "s-eval-request", "layer": "strong",
+             "match": {"kind": "content_regex", "value": "eval\\s*\\(\\s*\\$_(POST|GET|REQUEST)"},
+             "suggestion": "probe"}
+        ]
+    });
+    std::fs::create_dir_all(env.config_dir.join("rules").join("defense")).unwrap();
+    std::fs::write(
+        env.config_dir
+            .join("rules")
+            .join("defense")
+            .join("web.json"),
+        defense_rules.to_string(),
+    )
+    .unwrap();
+
+    // 基线 → 篡改 shell1 落新内容 → 攻击面扫描立同内容攻击议题 → 防守
+    // 监控立同内容防守议题（同 md5 同路径——升格关联键）。
+    let r = call_defense(&st, r#"{"action":"mon_baseline"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let www = env._base.join("www");
+    std::fs::write(
+        www.join("shell1.php"),
+        "<?php eval($_REQUEST['tamper-1']); ?>",
+    )
+    .unwrap();
+    let r = call_tool(&st, r#"{"action":"scan_start"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let scan_id: String = serde_json::from_str::<serde_json::Value>(&r.content).unwrap()["scan_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let record = wait_scan_done(&st, &scan_id);
+    assert_eq!(record["status"], "completed");
+    let r = call_defense(&st, r#"{"action":"mon_scan"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+
+    // 议题两族同册：攻击 shell1 + 防守 monitor（同 md5 同路径）。
+    let r = call_tool(&st, r#"{"action":"issue_list","limit":100}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    let items = v["items"].as_array().unwrap();
+    let attack = items
+        .iter()
+        .find(|x| x["face"] == "attack" && x["path"] == "shell1.php")
+        .expect("攻击面 shell1 议题");
+    let defense = items
+        .iter()
+        .find(|x| x["face"] == "defense" && x["source"] == "monitor")
+        .expect("防守面 monitor 议题");
+    assert_eq!(
+        attack["content_md5"], defense["content_md5"],
+        "同内容同指纹（升格关联键）"
+    );
+    let attack_id = attack["issue_id"].as_str().unwrap().to_string();
+    let defense_id = defense["issue_id"].as_str().unwrap().to_string();
+    let promote_rows = || -> usize {
+        std::fs::read_to_string(env.data_dir.join("defense").join("promote.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .count()
+    };
+    assert_eq!(promote_rows(), 0, "升格台账初始为空");
+
+    // whitelist 确认 → 升格（related 含同指纹攻击议题 + 建议随附）。
+    let args = serde_json::json!({
+        "action": "issue_feedback",
+        "issue_id": defense_id,
+        "feedback": "whitelist",
+        "note": "防守确认——测试升格",
+    });
+    let r = call_tool(&st, &args.to_string());
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    let promoted = &v["results"][0]["promoted"];
+    assert!(promoted.is_object(), "whitelist 确认必须带升格注记: {}", v);
+    assert_eq!(promoted["kind"], "whitelist");
+    let related = promoted["related_attack_ids"].as_array().unwrap();
+    assert!(
+        related
+            .iter()
+            .any(|x| x.as_str() == Some(attack_id.as_str())),
+        "升格关联同指纹攻击议题: {}",
+        promoted
+    );
+    assert!(
+        promoted["advice"].as_str().unwrap().contains("disp_repush"),
+        "升格随附复现重推建议: {}",
+        promoted
+    );
+    assert_eq!(promote_rows(), 1, "升格台账一行");
+    let ledger =
+        std::fs::read_to_string(env.data_dir.join("defense").join("promote.jsonl")).unwrap();
+    assert!(ledger.contains(&defense_id), "台账含防守议题 id");
+    assert!(ledger.contains(&attack_id), "台账含攻击议题 id");
+
+    // false_positive 否认：不升格（台账不涨）。
+    std::fs::write(
+        www.join("shell1.php"),
+        "<?php eval($_REQUEST['tamper-2']); ?>",
+    )
+    .unwrap();
+    let r = call_defense(&st, r#"{"action":"mon_scan"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let r = call_tool(&st, r#"{"action":"issue_list","limit":100}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    let defense2 = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["face"] == "defense" && x["source"] == "monitor" && x["status"] == "pending")
+        .expect("第二枚防守议题");
+    let defense2_id = defense2["issue_id"].as_str().unwrap().to_string();
+    let args = serde_json::json!({
+        "action": "issue_feedback",
+        "issue_id": defense2_id,
+        "feedback": "false_positive",
+        "note": "否认——测试不升格",
+    });
+    let r = call_tool(&st, &args.to_string());
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert!(
+        v[0].get("promoted").is_none(),
+        "false_positive 否认不升格: {}",
+        v
+    );
+    assert_eq!(promote_rows(), 1, "否认不落台账");
+
+    // 幂等同值：重复 whitelist 不再升格（同值幂等短路在升格钩子之前）。
+    let args = serde_json::json!({
+        "action": "issue_feedback",
+        "issue_id": defense_id,
+        "feedback": "whitelist",
+    });
+    let r = call_tool(&st, &args.to_string());
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["results"][0]["idempotent"], true);
+    assert_eq!(promote_rows(), 1, "幂等不重复升格");
+
+    // miss_judged 确认：升格（同路径关联——旧攻击议题 path 命中）。
+    std::fs::write(
+        www.join("shell1.php"),
+        "<?php eval($_REQUEST['tamper-3']); ?>",
+    )
+    .unwrap();
+    let r = call_defense(&st, r#"{"action":"mon_scan"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let r = call_tool(&st, r#"{"action":"issue_list","limit":100}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    let defense3 = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["face"] == "defense" && x["source"] == "monitor" && x["status"] == "pending")
+        .expect("第三枚防守议题");
+    let defense3_id = defense3["issue_id"].as_str().unwrap().to_string();
+    let args = serde_json::json!({
+        "action": "issue_feedback",
+        "issue_id": defense3_id,
+        "feedback": "miss_judged",
+        "note": "机械复判确认——测试升格",
+    });
+    let r = call_tool(&st, &args.to_string());
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    let promoted = &v["results"][0]["promoted"];
+    assert!(promoted.is_object(), "miss_judged 确认带升格注记: {}", v);
+    assert_eq!(promoted["kind"], "miss_judged");
+    assert_eq!(promote_rows(), 2, "第二行升格台账");
+
+    // 研判视图升格计数。
+    let r = call_defense(&st, r#"{"action":"dj_summary"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["promote_ledger_rows"], 2, "{}", v);
+}
+
+// ---------------------------------------------------------------------------
+// 防守翼批次四 D（处置四 + 加固四）
+// ---------------------------------------------------------------------------
+
+/// 批次 D 分发契约：disp_*/hd_perms 缺 paths 报错 / hd_firewall 防自锁
+/// 拒绝（allow_ports 空）/ 空端口列表诚实无对象 / 白名单剥离 + 建议文本 /
+/// 非法端口值诚实拒绝 / disp_list 空态 / hd_check 八项核对。
+#[test]
+fn defense_batch_d_dispatch_contract() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop);
+
+    // paths 缺席（disp_suspend/disp_resume/disp_repush/hd_perms 四臂一致）。
+    for a in ["disp_suspend", "disp_resume", "disp_repush", "hd_perms"] {
+        let r = call_defense(&st, &format!(r#"{{"action":"{a}"}}"#));
+        assert!(
+            r.is_error && r.content.contains("缺少必填数组参数: paths"),
+            "{a} 缺 paths 必须报错: {}",
+            r.content
+        );
+    }
+
+    // disp_list 空态。
+    let r = call_defense(&st, r#"{"action":"disp_list"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["ledger_rows"], 0);
+    assert_eq!(v["due"], 0);
+
+    // hd_firewall：空端口列表 = 诚实无对象。
+    let r = call_defense(
+        &st,
+        r#"{"action":"hd_firewall","ports":[],"allow_ports":[22]}"#,
+    );
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["block_ports"].as_array().unwrap().len(), 0);
+
+    // hd_firewall：白名单缺席 = 防自锁拒绝（不给建议）。
+    let r = call_defense(&st, r#"{"action":"hd_firewall","ports":[80,443]}"#);
+    assert!(
+        r.is_error && r.content.contains("防自锁护栏"),
+        "allow_ports 空必须防自锁拒绝: {}",
+        r.content
+    );
+
+    // hd_firewall：白名单剥离 + 三平台建议文本。
+    let r = call_defense(
+        &st,
+        r#"{"action":"hd_firewall","ports":[80,443,8080],"allow_ports":[8080]}"#,
+    );
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    let block = v["block_ports"].as_array().unwrap();
+    assert_eq!(block.len(), 2, "白名单端口剥离后封锁 {} ", v);
+    assert!(
+        block.contains(&serde_json::json!(80)) && block.contains(&serde_json::json!(443)),
+        "封锁集 = 80/443: {}",
+        v
+    );
+    let sugg = &v["suggestions"];
+    assert!(
+        sugg["linux_iptables"]
+            .as_str()
+            .unwrap()
+            .contains("--dport 80")
+            && sugg["linux_firewalld"]
+                .as_str()
+                .unwrap()
+                .contains("--remove-port=80/tcp")
+            && sugg["windows_netsh"]
+                .as_str()
+                .unwrap()
+                .contains("localport=80"),
+        "三平台建议文本: {}",
+        sugg
+    );
+    assert!(
+        !sugg["windows_netsh"].as_str().unwrap().contains("8080"),
+        "白名单端口不进建议: {}",
+        sugg
+    );
+
+    // hd_firewall：非法端口值诚实拒绝（不静默丢元素）。
+    let r = call_defense(
+        &st,
+        r#"{"action":"hd_firewall","ports":[80,99999],"allow_ports":[22]}"#,
+    );
+    assert!(
+        r.is_error && r.content.contains("非法端口值"),
+        "got: {}",
+        r.content
+    );
+
+    // hd_check：八项核对（基线缺席态 = baseline/backup/watch/rules/exfil/
+    // tap/suspends/estop 全数在场）。
+    let r = call_defense(&st, r#"{"action":"hd_check"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 8, "八项核对: {}", v);
+    let names: Vec<&str> = items.iter().filter_map(|i| i["item"].as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "baseline", "backup", "watch", "rules", "exfil", "tap", "suspends", "estop",
+        ],
+        "体检项固定: {:?}",
+        names
+    );
+    let baseline_ok = items.iter().find(|i| i["item"] == "baseline").unwrap()["ok"]
+        .as_bool()
+        .unwrap();
+    assert!(!baseline_ok, "基线缺席 = 体检项诚实假");
+}
+
+/// 处置链（批次 D D4）：挂起改名隔离 → 清单持久化 → estop 冻结 sweep →
+/// 到期自动恢复 → 仅手动恢复档（ttl 缺席 sweep 不动）→ 手动恢复 → 孤儿
+/// 行清账 → 目标不存在/穿越拒绝 → 原路径被占诚实拒不覆盖。
+#[test]
+fn defense_disp_suspend_resume_chain() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop.clone());
+    let www = env._base.join("www");
+    let shell1 = www.join("shell1.php");
+    let shell1_sus = www.join("shell1.php.gch_suspended");
+
+    // 基线（处置动作顺序闸——先基线后动）。
+    let r = call_defense(&st, r#"{"action":"mon_baseline"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+
+    // 穿越拒绝（safe_rel 闸）。
+    let r = call_defense(&st, r#"{"action":"disp_suspend","paths":["../escape"]}"#);
+    assert!(r.is_error, "got: {}", r.content);
+
+    // 挂起（ttl=2s 到期自动恢复档）：改名隔离 + 清单持久化。
+    let r = call_defense(
+        &st,
+        r#"{"action":"disp_suspend","paths":["shell1.php","missing.php"],"ttl_secs":2}"#,
+    );
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["suspended"].as_array().unwrap().len(), 1, "{}", v);
+    assert_eq!(
+        v["skipped"].as_array().unwrap().len(),
+        1,
+        "missing 诚实跳过"
+    );
+    assert!(!shell1.exists(), "原文件必须已改名隔离");
+    assert!(shell1_sus.exists(), "挂起位必须在场");
+    let disk = std::fs::read_to_string(env.data_dir.join("defense").join("suspends.json")).unwrap();
+    let disk: serde_json::Value = serde_json::from_str(&disk).unwrap();
+    assert_eq!(disk["rows"].as_array().unwrap().len(), 1, "{}", disk);
+
+    // 清单投影：1 行；到期未至 due=0。
+    let r = call_defense(&st, r#"{"action":"disp_list"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["ledger_rows"], 1);
+    assert_eq!(v["due"], 0);
+
+    // estop 冻结 sweep（到期也不动——冻结期诚实跳过）。
+    estop.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let swept = st.engine.disp_sweep();
+    assert_eq!(swept["skipped"], "estop", "{}", swept);
+    assert!(shell1_sus.exists(), "estop 冻结期挂起位不动");
+    estop.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // 到期后 sweep：自动恢复（清单行摘除 + 文件改回）。
+    let r = call_defense(&st, r#"{"action":"disp_list"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["due"], 1, "到期未恢复 due=1: {}", v);
+    let swept = st.engine.disp_sweep();
+    assert_eq!(swept["resumed"].as_array().unwrap().len(), 1, "{}", swept);
+    assert!(shell1.exists(), "到期自动恢复必须改回原名");
+    assert!(!shell1_sus.exists(), "挂起位必须摘除");
+    let r = call_defense(&st, r#"{"action":"disp_list"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["ledger_rows"], 0);
+
+    // 仅手动恢复档（ttl 缺席）：sweep 到期判定不触发（resume_at=0）。
+    let r = call_defense(&st, r#"{"action":"disp_suspend","paths":["shell1.php"]}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let swept = st.engine.disp_sweep();
+    assert_eq!(
+        swept["resumed"].as_array().unwrap().len(),
+        0,
+        "手动档 sweep 不动: {}",
+        swept
+    );
+    assert!(shell1_sus.exists());
+
+    // 手动恢复。
+    let r = call_defense(&st, r#"{"action":"disp_resume","paths":["shell1.php"]}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["resumed"].as_array().unwrap().len(), 1, "{}", v);
+    assert!(shell1.exists() && !shell1_sus.exists());
+
+    // 孤儿行清账：挂起位被外部删除 → 恢复诚实对账（清行 + 注记）。
+    let r = call_defense(&st, r#"{"action":"disp_suspend","paths":["shell1.php"]}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    std::fs::remove_file(&shell1_sus).unwrap();
+    let r = call_defense(&st, r#"{"action":"disp_resume","paths":["shell1.php"]}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    let skipped = v["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["ledger_orphan_cleared"], true, "{}", v);
+    let r = call_defense(&st, r#"{"action":"disp_list"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["ledger_rows"], 0);
+
+    // 原路径被占：诚实拒不覆盖 + 挂起记录保留。（孤儿案例后原文件缺席——
+    // suspend 对缺席文件诚实跳过，先补回原文件再走占用链。）
+    std::fs::write(&shell1, "orig-content").unwrap();
+    let r = call_defense(&st, r#"{"action":"disp_suspend","paths":["shell1.php"]}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    std::fs::write(&shell1, "OCCUPIED").unwrap();
+    let r = call_defense(&st, r#"{"action":"disp_resume","paths":["shell1.php"]}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    let skipped = v["skipped"].as_array().unwrap();
+    assert!(
+        skipped[0]["reason"].as_str().unwrap().contains("已被占用"),
+        "{}",
+        v
+    );
+    assert_eq!(
+        std::fs::read_to_string(&shell1).unwrap(),
+        "OCCUPIED",
+        "原文件不许被覆盖"
+    );
+    let r = call_defense(&st, r#"{"action":"disp_list"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["ledger_rows"], 1, "挂起记录保留待人工");
+    // 清场（测试尾部不留挂起位——Drop 删目录树无碍，此处恢复整洁态）。
+    std::fs::remove_file(&shell1).unwrap();
+    let r = call_defense(&st, r#"{"action":"disp_resume","paths":["shell1.php"]}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+}
+
+/// 复现重推（批次 D）：委托备份恢复单一路径——篡改后按备份版本写回 +
+/// repush 语义标记 + 版本不在册诚实跳过。
+#[test]
+fn defense_disp_repush_delegates_backup_restore() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop);
+    let www = env._base.join("www");
+    let shell1 = www.join("shell1.php");
+    let original = "<?php eval($_POST['c']); ?>";
+
+    // 基线 + 备份。
+    let r = call_defense(&st, r#"{"action":"mon_baseline"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let r = call_defense(&st, r#"{"action":"bk_take"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+
+    // 篡改后复现重推：字节一致写回 + repush 标记。
+    std::fs::write(&shell1, "REPLACED-SHELL").unwrap();
+    let r = call_defense(&st, r#"{"action":"disp_repush","paths":["shell1.php"]}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["restored_count"], 1, "{}", v);
+    assert_eq!(v["repush"], true, "复现重推语义标记: {}", v);
+    assert!(v["note"].as_str().unwrap().contains("复现重推"), "{}", v);
+    assert_eq!(std::fs::read_to_string(&shell1).unwrap(), original);
+
+    // 版本不在册：诚实跳过（不静默）。
+    let r = call_defense(
+        &st,
+        r#"{"action":"disp_repush","paths":["shell1.php"],"version":999}"#,
+    );
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["restored_count"], 0, "{}", v);
+    let skipped = v["skipped"].as_array().unwrap();
+    assert!(
+        skipped[0]["reason"].as_str().unwrap().contains("不在册"),
+        "{}",
+        v
+    );
+}
+
+/// 加固链（批次 D D5/item9）：hd_audit 只读审计（规则命中 + 敏感配置
+/// 在场，不落改动不立议题）/ hd_perms 默认 dry-run（Windows 形态诚实降
+/// 级只读报告）/ hd_check 基线在册后体检项翻转。
+#[test]
+fn defense_hd_audit_perms_chain() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop);
+    let www = env._base.join("www");
+
+    // defense 规则面（hd_audit 复用同一规则集）。
+    let defense_rules = serde_json::json!({
+        "rule_version": 1,
+        "suggestions_vocab": ["probe", "track", "ignore"],
+        "rules": [
+            {"id": "s-eval-request", "layer": "strong",
+             "match": {"kind": "content_regex", "value": "eval\\s*\\(\\s*\\$_(POST|GET|REQUEST)"},
+             "suggestion": "probe"},
+            {"id": "ob-base64", "layer": "obfuscation",
+             "match": {"kind": "content_regex", "value": "base64_decode"},
+             "suggestion": "track"}
+        ]
+    });
+    std::fs::create_dir_all(env.config_dir.join("rules").join("defense")).unwrap();
+    std::fs::write(
+        env.config_dir
+            .join("rules")
+            .join("defense")
+            .join("web.json"),
+        defense_rules.to_string(),
+    )
+    .unwrap();
+
+    // 基线 + 敏感密钥文件落位（hd_audit 走树看到）。
+    let r = call_defense(&st, r#"{"action":"mon_baseline"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    std::fs::write(www.join("id_rsa"), "FAKE-KEY-MATERIAL").unwrap();
+
+    // 只读审计：规则命中两枚（strong/obfuscation 各一）+ 敏感在场一枚；
+    // 审计不立议题、不落改动（id_rsa 内容零接触、议题零新增）。
+    let r = call_defense(&st, r#"{"action":"hd_audit"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    let findings = v["findings"].as_array().unwrap();
+    let find_of = |rel: &str| findings.iter().find(|f| f["rel"] == rel);
+    let f1 = find_of("shell1.php").expect("shell1 审计命中");
+    assert_eq!(f1["layer"], "strong");
+    assert_eq!(f1["rule_id"], "s-eval-request");
+    let f2 = find_of("shell2.php").expect("shell2 审计命中");
+    assert_eq!(f2["layer"], "obfuscation");
+    assert_eq!(f2["rule_id"], "ob-base64");
+    let sens = v["sensitive"].as_array().unwrap();
+    assert!(
+        sens.iter()
+            .any(|s| s["rel"] == "id_rsa" && s["kind"] == "敏感配置/密钥文件名"),
+        "敏感密钥在场盘点: {}",
+        v
+    );
+    // 只读边界：议题面零新增（审计只报告——不立语料议题）。
+    let r = call_defense(&st, r#"{"action":"dj_summary"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["total"], 0, "审计不立议题: {}", v);
+
+    // hd_perms：默认 dry-run（未动盘）——Windows 形态诚实降级只读报告；
+    // Unix 形态计划行带现/标模式。
+    let r = call_defense(
+        &st,
+        r#"{"action":"hd_perms","paths":["shell1.php","shell2.php"]}"#,
+    );
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["dry_run"], true, "{}", v);
+    assert_eq!(v["applied"].as_array().unwrap().len(), 0, "{}", v);
+    let planned = v["planned"].as_array().unwrap();
+    assert_eq!(planned.len(), 2, "{}", v);
+
+    // hd_perms 显式执行：Unix 收紧 0o600；Windows 诚实降级（planned 承载）。
+    let r = call_defense(
+        &st,
+        r#"{"action":"hd_perms","paths":["shell1.php"],"dry_run":false}"#,
+    );
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(v["applied"].as_array().unwrap().len(), 1, "{}", v);
+        let mode = std::fs::metadata(www.join("shell1.php"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "收紧到 0o600");
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(v["applied"].as_array().unwrap().len(), 0, "{}", v);
+        let planned = v["planned"].as_array().unwrap();
+        assert!(
+            planned[0]["note"]
+                .as_str()
+                .unwrap()
+                .contains("Windows 形态"),
+            "诚实降级注记: {}",
+            v
+        );
+    }
+
+    // hd_check：基线/备份/规则在册后体检项翻转；estop 挂起翻转。
+    // 备份在册先行（体检 backup 项 = 备份目录存在版本条目；无备份 = 诚实
+    // 报「复现重推无版本可写回」）。
+    let r = call_defense(&st, r#"{"action":"bk_take"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let r = call_defense(&st, r#"{"action":"hd_check"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    let item_ok = |name: &str| {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["item"] == name)
+            .unwrap()["ok"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(item_ok("baseline"), "{}", v);
+    assert!(item_ok("backup"), "{}", v);
+    assert!(item_ok("rules"), "{}", v);
+    assert!(item_ok("suspends"), "清单空 = ok（干净态）: {}", v);
+    assert!(item_ok("estop"), "{}", v);
+}
+
+/// 批次四 E 现场件全链（asset_push → asset_list → 升级覆盖 → 外来拒不覆盖
+/// → 自愈 sweep → asset_remove → 摘行免自愈）：语言感知渲染落盘 + 台账投影
+/// + 盘面健康。gd.tmpl 种子手工落 config_dir/language/php/（语言包文件即
+///
+/// 真相源——无部署臂）；sweep 测试直调（on_start 才拉真线程——线程无关）。
+#[test]
+fn defense_asset_push_list_remove_chain() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop);
+    let www = env._base.join("www");
+
+    // 语言包种子（两枚占位符单行字面量位——渲染契约最小合法形态）。
+    let lang_dir = env.config_dir.join("language").join("php");
+    std::fs::create_dir_all(&lang_dir).unwrap();
+    std::fs::write(
+        lang_dir.join("gd.tmpl"),
+        "<?php // GCSDS sentinel\n$gcrules = '__GCRULES_EMBED__';\n$gcevents = '__GCEVENTS_EMBED__';\n// GCSDE\n",
+    )
+    .unwrap();
+
+    // lang_list 投影（action 面——语言包是攻防共享消费面）：目录驱动计数
+    // + go 缝 reserved 注记恒在场（schema 级静态信息——目录缺席分支同构）。
+    let r = call_tool(&st, r#"{"action":"lang_list"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["count"], 1, "{}", v);
+    assert_eq!(v["items"][0]["lang"], "php", "{}", v);
+    assert!(
+        v["reserved"]["go"].as_str().unwrap().contains("预留"),
+        "go 缝 reserved 注记: {}",
+        v
+    );
+
+    // 批次 F 扩展映射实推：jsp 包种子 → asset_push 落 .jsp 扩展（转义臂
+    // jsp=Java 双引号字面量——嵌入串按表转义）。python/node 同构不重复实推
+    // （常量表单一真相源 + 六包 GD_LANG_EXTS 编译期检查）。
+    let jsp_dir = env.config_dir.join("language").join("jsp");
+    std::fs::create_dir_all(&jsp_dir).unwrap();
+    std::fs::write(
+        jsp_dir.join("gd.tmpl"),
+        "<% String r = \"__GCRULES_EMBED__\"; String e = \"__GCEVENTS_EMBED__\"; %>\n",
+    )
+    .unwrap();
+    let r = call_defense(
+        &st,
+        r#"{"action":"asset_push","lang":"jsp","path":"uploads/gouchen_sentinel.jsp"}"#,
+    );
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["lang"], "jsp", "{}", v);
+    assert!(
+        v["path"].as_str().unwrap().ends_with(".jsp"),
+        "jsp 扩展映射: {}",
+        v
+    );
+    // 卸载 jsp 行（台账回归单行——不污染后续断言）。
+    let r = call_defense(
+        &st,
+        r#"{"action":"asset_remove","paths":["uploads/gouchen_sentinel.jsp"]}"#,
+    );
+    assert!(!r.is_error, "got: {}", r.content);
+    // go 缝诚实拒（go = 编译形态预留缝——六包扩展映射外，零落盘；哨兵
+    // 记录件不适用编译臂，lang_list.reserved 注记声明）。
+    let r = call_defense(&st, r#"{"action":"asset_push","lang":"go"}"#);
+    assert!(r.is_error, "go 缝必须拒: {}", r.content);
+    assert!(r.content.contains("无哨兵扩展映射"), "{}", r.content);
+    assert!(r.content.contains("go 缝预留"), "{}", r.content);
+
+    // 下发：显式落点（监控根相对——单一路径安全闸）；新行缺省 record。
+    let r = call_defense(
+        &st,
+        r#"{"action":"asset_push","lang":"php","path":"uploads/gouchen_sentinel.php"}"#,
+    );
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["action"], "deploy", "{}", v);
+    assert_eq!(v["lang"], "php", "{}", v);
+    assert_eq!(v["mode"], "record", "新行缺省 record: {}", v);
+    let sent_abs = v["path"].as_str().unwrap().to_string();
+    let sent_path = www.join("uploads").join("gouchen_sentinel.php");
+    assert!(sent_path.is_file(), "哨兵落盘: {}", v);
+    let on_disk = std::fs::read_to_string(&sent_path).unwrap();
+    assert!(on_disk.contains("mode=record"), "规则嵌入串在文: {on_disk}");
+    assert!(
+        on_disk.contains(".events.jsonl"),
+        "事件档路径嵌入: {on_disk}"
+    );
+    let events_abs = format!("{sent_abs}.events.jsonl");
+    assert_eq!(v["events_path"], events_abs, "{}", v);
+
+    // 台账投影：一行在册、健康在场、规则零条、事件档缺席。
+    let r = call_defense(&st, r#"{"action":"asset_list"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["total"], 1, "{}", v);
+    let row = &v["rows"].as_array().unwrap()[0];
+    assert_eq!(row["lang"], "php", "{}", v);
+    assert_eq!(row["mode"], "record", "{}", v);
+    assert_eq!(row["healthy"], true, "{}", v);
+    assert_eq!(row["rules_count"], 0, "{}", v);
+    assert_eq!(row["events_exists"], false, "{}", v);
+    assert_eq!(row["events_lines"], 0, "{}", v);
+
+    // 升级覆盖：同落点再下发 = upgrade（按台账重渲染；版本递增）。
+    let r = call_defense(
+        &st,
+        r#"{"action":"asset_push","lang":"php","path":"uploads/gouchen_sentinel.php"}"#,
+    );
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["action"], "upgrade", "{}", v);
+    assert!(v["note"].as_str().unwrap().contains("升级覆盖"), "{}", v);
+
+    // 外来文件占位：盘面已有非在册文件 = 诚实拒不覆盖。
+    std::fs::write(
+        www.join("uploads").join("foreign.php"),
+        "<?php // foreign\n",
+    )
+    .unwrap();
+    let r = call_defense(
+        &st,
+        r#"{"action":"asset_push","lang":"php","path":"uploads/foreign.php"}"#,
+    );
+    assert!(r.is_error, "外来占位必须拒: {}", r.content);
+    assert!(r.content.contains("外来内容不覆盖"), "{}", r.content);
+    assert_eq!(
+        std::fs::read_to_string(www.join("uploads").join("foreign.php")).unwrap(),
+        "<?php // foreign\n",
+        "外来文件字节零接触"
+    );
+
+    // 自愈 sweep：哨兵文件被清 → 直调 sweep → 按台账重下发（重置重下发语义）。
+    std::fs::remove_file(&sent_path).unwrap();
+    let swept = st.engine.asset_sweep();
+    let healed = swept["healed"].as_array().unwrap();
+    assert_eq!(healed.len(), 1, "{}", swept);
+    assert_eq!(healed[0]["path"], sent_abs, "{}", swept);
+    assert!(sent_path.is_file(), "自愈重下发后哨兵回场");
+    // 健康在册（未被清的行不重复 Heal——healthy 供台账面预告）。
+    let r = call_defense(&st, r#"{"action":"asset_list"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["rows"][0]["healthy"], true, "{}", v);
+
+    // 卸载：摘哨兵文件 + 摘台账行；事件档保留（取证面）。
+    let r = call_defense(
+        &st,
+        r#"{"action":"asset_remove","paths":["uploads/gouchen_sentinel.php"]}"#,
+    );
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["removed"].as_array().unwrap().len(), 1, "{}", v);
+    assert_eq!(v["removed"][0]["events_retained"], events_abs, "{}", v);
+    assert_eq!(v["ledger_rows"], 0, "{}", v);
+    assert!(!sent_path.exists(), "哨兵文件摘除");
+    std::fs::write(&events_abs, "{\"ts_ms\":1}\n").unwrap();
+    assert!(
+        std::path::Path::new(&events_abs).is_file(),
+        "事件档保留取证面"
+    );
+
+    // 摘行即免自愈：再 sweep 不复活（卸载过的落点不再重生）。
+    let swept = st.engine.asset_sweep();
+    assert_eq!(swept["healed"].as_array().unwrap().len(), 0, "{}", swept);
+    assert!(!sent_path.exists(), "卸载后不复活");
+}
+
+/// 批次四 E hook 全链（hook_set 规则表 + 升档 block → D7 重渲染哨兵写回 →
+/// 校验拒绝面 → 不在册 skipped 批处理语义 → hook_events 事件档直读）：
+/// 嵌入串协议（kind:needle 复合串/两档策略）与事件视图排序。
+#[test]
+fn defense_hook_set_events_chain() {
+    let env = make_env();
+    let estop = Arc::new(AtomicBool::new(false));
+    let st = plugin_state(&env, Some(fake_llm_success), estop);
+
+    // 语言包种子 + 哨兵下发（hook 面的在册前提）。
+    let lang_dir = env.config_dir.join("language").join("php");
+    std::fs::create_dir_all(&lang_dir).unwrap();
+    std::fs::write(
+        lang_dir.join("gd.tmpl"),
+        "<?php // GCSDS sentinel\n$gcrules = '__GCRULES_EMBED__';\n$gcevents = '__GCEVENTS_EMBED__';\n// GCSDE\n",
+    )
+    .unwrap();
+    let r = call_defense(
+        &st,
+        r#"{"action":"asset_push","lang":"php","path":"hooked/gouchen_sentinel.php"}"#,
+    );
+    assert!(!r.is_error, "got: {}", r.content);
+    let sent_abs: String = {
+        let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+        v["path"].as_str().unwrap().to_string()
+    };
+    let events_abs = format!("{sent_abs}.events.jsonl");
+
+    // 版本基线（hook_set 断言相对 +1——不耦合初值）。
+    let r = call_defense(&st, r#"{"action":"asset_list"}"#);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    let ver_before = v["rows"][0]["rules_version"].as_u64().unwrap();
+
+    // 校验拒绝面（先于一切写盘——四类非法全 loud 拒）。
+    for (args, needle) in [
+        (
+            r#"{"action":"hook_set","paths":["hooked/gouchen_sentinel.php"],"mode":"drop"}"#,
+            "mode 非法",
+        ),
+        (
+            r#"{"action":"hook_set","paths":["hooked/gouchen_sentinel.php"],"rules":["nosuchcolon"]}"#,
+            "规则形态非法",
+        ),
+        (
+            r#"{"action":"hook_set","paths":["hooked/gouchen_sentinel.php"],"rules":["path:/admin|drop"]}"#,
+            "竖线",
+        ),
+        (
+            r#"{"action":"hook_set","paths":["hooked/gouchen_sentinel.php"]}"#,
+            "无可更新内容",
+        ),
+    ] {
+        let r = call_defense(&st, args);
+        assert!(r.is_error, "必须拒: {args} → {}", r.content);
+        assert!(r.content.contains(needle), "{args} → {}", r.content);
+    }
+
+    // 正常下发：升档 block + 两条规则 → 重渲染哨兵写回（D7）+ 台账版本 +1。
+    let r = call_defense(
+        &st,
+        r#"{"action":"hook_set","paths":["hooked/gouchen_sentinel.php"],"mode":"block","rules":["path:/admin","param:eval("]}"#,
+    );
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["hooked"].as_array().unwrap().len(), 1, "{}", v);
+    assert_eq!(v["hooked"][0]["path"], sent_abs, "{}", v);
+    assert_eq!(v["hooked"][0]["mode"], "block", "{}", v);
+    assert_eq!(v["hooked"][0]["rules_count"], 2, "{}", v);
+    assert_eq!(
+        v["hooked"][0]["rules_version"].as_u64().unwrap(),
+        ver_before + 1,
+        "版本随发 +1: {}",
+        v
+    );
+    let on_disk = std::fs::read_to_string(&sent_abs).unwrap();
+    assert!(
+        on_disk.contains("mode=block|rule=path:/admin|rule=param:eval("),
+        "嵌入串按序重渲染: {on_disk}"
+    );
+
+    // 不在册路径 = skipped（批处理语义——非硬错）。
+    let r = call_defense(
+        &st,
+        r#"{"action":"hook_set","paths":["nowhere/nope.php"],"mode":"record"}"#,
+    );
+    assert!(!r.is_error, "批处理语义: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["skipped"].as_array().unwrap().len(), 1, "{}", v);
+    assert!(
+        v["skipped"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("不在册"),
+        "{}",
+        v
+    );
+
+    // 事件视图：手工落事件档 JSONL（哨兵运行时形态）+ 一枚坏行 → 直读
+    // （total 权威含坏行计数、items 注入 asset_id、新在前排序、limit 截窗）。
+    std::fs::write(
+        &events_abs,
+        concat!(
+            "{\"ts_ms\":100,\"ip\":\"10.0.0.1\",\"method\":\"GET\",\"path\":\"/admin\",\"rule_hit\":\"path:/admin\",\"action\":\"block\"}\n",
+            "{\"ts_ms\":200,\"ip\":\"10.0.0.2\",\"method\":\"POST\",\"path\":\"/x\",\"rule_hit\":\"param:eval(\",\"action\":\"record\"}\n",
+            "BROKEN-NOT-JSON\n",
+        ),
+    )
+    .unwrap();
+    let r = call_defense(
+        &st,
+        r#"{"action":"hook_events","paths":["hooked/gouchen_sentinel.php"],"limit":1}"#,
+    );
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["total"], 3, "三行全计（坏行算 broken 不算 items）: {}", v);
+    assert_eq!(v["returned"], 1, "limit 截窗: {}", v);
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items[0]["ts_ms"], 200, "新在前: {}", v);
+    assert_eq!(items[0]["asset_id"], v["sources"][0]["asset_id"], "{}", v);
+    let src = &v["sources"].as_array().unwrap()[0];
+    assert_eq!(src["lines"], 3, "{}", v);
+    assert_eq!(src["broken"], 1, "{}", v);
+    assert_eq!(src["capped"], false, "{}", v);
+
+    // paths 缺席 = 全部台账行（同单行台账 → 同投影；坏行照常计数）。
+    let r = call_defense(&st, r#"{"action":"hook_events"}"#);
+    assert!(!r.is_error, "got: {}", r.content);
+    let v: serde_json::Value = serde_json::from_str(&r.content).unwrap();
+    assert_eq!(v["total"], 3, "{}", v);
+    assert_eq!(v["sources"].as_array().unwrap().len(), 1, "{}", v);
 }

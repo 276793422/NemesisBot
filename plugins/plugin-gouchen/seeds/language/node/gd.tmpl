@@ -1,0 +1,61 @@
+// 勾陈哨兵语言包模板 node——记录+阻断两档（应用层哨兵拦截；现场按需改写）
+// 占位契约（渲染器单一真相源）：__GCRULES_EMBED__ = 规则表嵌入串
+// （mode=…|rule=kind:needle 单行，kind ∈ path|param）；__GCEVENTS_EMBED__ =
+// 事件档路径。出现 pass 占位符 = 误用后门模板，渲染器 loud 拒。
+// 运行时协议：命中即追加 JSONL 事件行到事件档；命中且 mode=block 时 403；
+// 输出包裹 GCSDS…GCSDE（协议同构后门件、标记不同）。
+// 形态：Connect 风格中间件（(req,res,next)——挂 Express 等路由面；无 next
+// 时独立应答）；嵌入位 = JS 单引号字面量（渲染器 node 转义臂：反斜杠+单引号）。
+const fs = require('fs');
+const url = require('url');
+
+function gouchenSentinel(req, res, next) {
+  const grulesTxt = '__GCRULES_EMBED__';
+  const gevf = '__GCEVENTS_EMBED__';
+  let gmode = 'record';
+  let ghit = '';
+  const gp = String(req.url || '');
+  const gq = (url.parse(req.url, true).query || {});
+  const gqs = Object.keys(gq)
+    .map(function (k) { return k + '=' + String(gq[k]); })
+    .join(' ');
+  grulesTxt.split('|').forEach(function (seg) {
+    if (seg.indexOf('mode=') === 0) {
+      gmode = seg.slice(5);
+    } else if (seg.indexOf('rule=path:') === 0) {
+      const nd = seg.slice(10);
+      if (nd && gp.indexOf(nd) !== -1) { ghit = seg; }
+    } else if (seg.indexOf('rule=param:') === 0) {
+      const nd = seg.slice(11);
+      if (nd && gqs.indexOf(nd) !== -1) { ghit = seg; }
+    }
+  });
+  const gact = (gmode === 'block' && ghit !== '') ? 'block' : 'record';
+  if (gevf) {
+    try {
+      const gline = JSON.stringify({
+        ts_ms: Date.now(),
+        ip: (req.socket && req.socket.remoteAddress) || '',
+        method: req.method || '',
+        path: gp,
+        params: gqs,
+        rule_hit: ghit,
+        action: gact,
+      });
+      fs.appendFileSync(gevf, gline + '\n');
+    } catch (e) { /* 事件档写失败不拦服务 */ }
+  }
+  if (gact === 'block') {
+    res.writeHead(403, { 'Content-Type': 'text/plain' });
+    res.end('GCSDSblockedGCSDE');
+    return;
+  }
+  if (typeof next === 'function') {
+    next();
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('GCSDS' + (ghit !== '' ? 'hit:' + ghit : 'recorded') + 'GCSDE');
+}
+
+module.exports = gouchenSentinel;

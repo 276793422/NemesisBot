@@ -62,8 +62,9 @@ fn ui_manifest_parses_and_matches_growth_table() {
     assert_eq!(m.sections[3].label, "检测研判", "P1 活体分区");
     assert_eq!(m.sections.last().unwrap().label, "设置");
     // 批次角标（灰置分区注记批次，点亮分区空——D4 契约）：
-    // web_action 批次三点亮（批次三 E 收口）= 空；防守八项「四」；web_flag
-    // 批次二点亮 = 空。
+    // web_action 批次三点亮（批次三 E 收口）= 空；web_flag 批次二点亮 = 空；
+    // 防守批次四 A/B/C/D/E 点亮八枚（文件监控/流量与日志/备份恢复/防守研判
+    // 视图/处置/加固/现场件/hook）= 空，防守组无灰置余量。
     let badge_of = |id: &str| -> &str {
         m.sections
             .iter()
@@ -72,19 +73,14 @@ fn ui_manifest_parses_and_matches_growth_table() {
             .unwrap_or("?")
     };
     assert_eq!(badge_of("web_action"), "");
-    let defense = [
-        "defense_monitor",
-        "defense_traffic",
-        "defense_handle",
-        "defense_harden",
-        "defense_backup",
-        "defense_asset",
-        "defense_hook",
-        "defense_judge",
-    ];
-    for id in defense {
-        assert_eq!(badge_of(id), "四", "防守分区 {id} 批次角标");
-    }
+    assert_eq!(badge_of("defense_monitor"), "", "文件监控批次四 A 点亮");
+    assert_eq!(badge_of("defense_traffic"), "", "流量与日志批次四 B 点亮");
+    assert_eq!(badge_of("defense_backup"), "", "备份恢复批次四 A 点亮");
+    assert_eq!(badge_of("defense_judge"), "", "防守研判视图批次四 C 点亮");
+    assert_eq!(badge_of("defense_handle"), "", "处置批次四 D 点亮");
+    assert_eq!(badge_of("defense_harden"), "", "加固批次四 D 点亮");
+    assert_eq!(badge_of("defense_asset"), "", "现场件批次四 E 点亮");
+    assert_eq!(badge_of("defense_hook"), "", "hook 批次四 E 点亮");
     for id in [
         "home",
         "overview",
@@ -227,20 +223,27 @@ fn ui_snapshot_script_escapes_lt() {
     );
 }
 
-/// 单工具纪律（2026-12-06 拍板）：工具面恰好一个裸名 `action`，入参 schema
-/// 必填 `action`（能力生长走 action 枚举不走工具数量）。批次 D 得分物八
-/// 子动作 + 批次二目标六/数据集四 + 批次 B 侦察五/探测二 + 批次 C 入口八/
-/// 缴获三 + P1 八子动作 = 44 子动作枚举 + operation_type 升 write + 参数
-/// 全句柄化（无自由载荷文本槽）。目标六 = 计划表五动作 + target_enable
-/// （禁用的逆转移——入口/缴获/得分物按 target_id 归属，禁用后若只能移除
-/// 重接会丢身份关联，故补）；侦察五 = 计划四动作 + recon_tables（数据面
-/// 直读——UI 渲染命令表/端口族表单命令拉全，免四命令拼装）。
+/// 双工具分区纪律（2026-12-06 单工具拍板 → 批次四 D1 升双工具：防守翼子
+/// 动作集加入后单 description 撞 4000 字节帽，分 `action`（攻击翼 86 子
+/// 动作）/ `defense`（防守翼子动作）两工具按子动作分发；能力生长各走各的
+/// 枚举不走工具数量；宿主 dispatch_tool 按裸名路由——零宿主 diff）。
+/// 批次 D 得分物八子动作 + 批次二目标六/数据集四 + 批次 B 侦察五/探测二 +
+/// 批次 C 入口八/缴获三 + P1 八子动作 = 44 子动作枚举 + operation_type 升
+/// write + 参数全句柄化（无自由载荷文本槽）。目标六 = 计划表五动作 +
+/// target_enable（禁用的逆转移——入口/缴获/得分物按 target_id 归属，禁用
+/// 后若只能移除重接会丢身份关联，故补）；侦察五 = 计划四动作 + recon_tables
+/// （数据面直读——UI 渲染命令表/端口族表单命令拉全，免四命令拼装）。
+/// 防守翼批次四 A 九子动作 = 监控五（mon_baseline/scan/status/watch/changes）
+/// + 备份四（bk_take/list/restore/policy）。
 #[test]
-fn tools_list_is_single_action_tool() {
+fn tools_list_is_dual_tool_partition() {
     let list = parse_tools_list(TOOLS_LIST_JSON).expect("TOOLS_LIST_JSON 必须过契约校验器");
-    assert_eq!(list.len(), 1, "单工具纪律：恰好一个工具");
-    let t = &list[0];
-    assert_eq!(t.name, "action", "唯一工具裸名必须是 action");
+    assert_eq!(list.len(), 2, "双工具分区：恰好 action + defense 两工具");
+    // —— 攻击翼 action（87 子动作枚举不变）——
+    let t = list
+        .iter()
+        .find(|t| t.name == "action")
+        .expect("action 工具在场");
     assert_eq!(t.operation_type, "write", "写类子动作在场——诚实升 write");
     assert_eq!(t.mode, "sync");
     let required = t
@@ -327,6 +330,7 @@ fn tools_list_is_single_action_tool() {
             "flag_add",
             "flag_list",
             "flag_submit",
+            "flag_backfill",
             "channel_get",
             "channel_set",
             "channel_test",
@@ -347,8 +351,11 @@ fn tools_list_is_single_action_tool() {
             "bd_site_eval",
             "bd_deploy",
             "capture_leverage",
+            "diag_run",
+            "recap_run",
+            "dossier_export",
         ],
-        "action 枚举 = 83 子动作全量（P1 八 + 批次二目标六/数据集四 + 批次 B 侦察五/探测二 + 批次 C 入口八/缴获三 + 批次 D 得分物/通道/规则面八 + 批次三 A 执行通道一/动作五 + 批次三 B 流水线七 + 批次三 C 计划五/调度七 + 批次三 D 载荷五/脚本一/情报五 + 批次三 E 后门三/利用一）"
+        "action 枚举 = 87 子动作全量（P1 八 + 批次二目标六/数据集四 + 批次 B 侦察五/探测二 + 批次 C 入口八/缴获三 + 批次 D 得分物四/通道/规则面八 + 批次三 A 执行通道一/动作五 + 批次三 B 流水线七 + 批次三 C 计划五/调度七 + 批次三 D 载荷五/脚本一/情报五 + 批次三 E 后门三/利用一 + 批次五 B 诊断一 + 批次五 C 复盘一/战报导出一）"
     );
     // 清单自洽：description 逐子动作带说明（枚举里有名字、说明里缺席 =
     // 模型无从得知语义）。分发臂全覆盖归 tool_tests.rs（要真 PluginState）。
@@ -359,14 +366,93 @@ fn tools_list_is_single_action_tool() {
             "description 缺子动作 {a} 的说明"
         );
     }
+    // —— 防守翼 defense（批次四 A/B/C/D/E 三十子动作枚举）——
+    let d = list
+        .iter()
+        .find(|t| t.name == "defense")
+        .expect("defense 工具在场");
+    assert_eq!(d.operation_type, "write", "写类子动作在场——诚实升 write");
+    assert_eq!(d.mode, "sync");
+    let dreq = d
+        .parameters
+        .get("required")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    assert!(dreq.contains(&"action"), "defense schema 必填 action");
+    let dactions = d
+        .parameters
+        .get("properties")
+        .and_then(|p| p.get("action"))
+        .and_then(|a| a.get("enum"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    assert_eq!(
+        dactions,
+        vec![
+            "mon_baseline",
+            "mon_scan",
+            "mon_status",
+            "mon_watch",
+            "mon_changes",
+            "bk_take",
+            "bk_list",
+            "bk_restore",
+            "bk_policy",
+            "log_listen",
+            "log_events",
+            "tap_listen",
+            "tap_events",
+            "listen_status",
+            "exfil_watch",
+            "exfil_scan",
+            "dj_summary",
+            "disp_suspend",
+            "disp_resume",
+            "disp_repush",
+            "disp_list",
+            "hd_audit",
+            "hd_perms",
+            "hd_firewall",
+            "hd_check",
+            "asset_push",
+            "asset_remove",
+            "asset_list",
+            "hook_set",
+            "hook_events",
+        ],
+        "defense 枚举 = 批次四 A/B/C/D/E 三十子动作（监控五 + 备份四 + 监听五 + 外流研判三 + 处置四 + 加固四 + 现场件三 + hook 两）"
+    );
+    let ddesc = &d.description;
+    for a in &dactions {
+        assert!(
+            ddesc.contains(&format!("{a}=")),
+            "defense description 缺子动作 {a} 的说明"
+        );
+    }
 }
 
-/// 参数句柄化断言（计划 §七.5）：入参 schema 的 properties 恰好是句柄集
-/// ——无自由载荷文本槽（payload 类自由文本一律不进 schema）。
+/// 参数句柄化断言（计划 §七.5）：两工具入参 schema 的 properties 恰好是
+/// 句柄集——无自由载荷文本槽（payload 类自由文本一律不进 schema）。
+/// 防守翼批次四 A/B/C/D/E 独立句柄集二十二键：action/root/paths/enabled/
+/// interval_secs/limit/offset/version/keep/bind/listen_port/upstream/pattern/
+/// ttl_secs/dry_run/ports/allow_ports/lang/recon_id/name/mode/rules——
+/// 都是受控句柄场（root 缺省走档案扫描根、paths 是条目/路径表、
+/// interval/version/keep 有档位闸、bind/listen_port/upstream 是 tap 受控三键、
+/// pattern 是外流形态正则——启用时必须可编译的受控场、ttl_secs 到期恢复、
+/// dry_run 权限臂欲态、ports/allow_ports 防火墙显式端口表、
+/// lang/recon_id/name 是现场件受控三键（语言在册/快照探测/裸名基名）、
+/// mode/rules 是 hook 受控两键（两档策略/kind:needle 复合规则表））。
+/// 批次五 A 增 allow_takeover（AI 代班臂运行期授权——攻击翼句柄，
+/// 缺省 false=停步告警永不接管；契约 takeover_ack 确认标记是另一道闸）。
 #[test]
 fn tools_list_params_are_handle_only() {
     let list = parse_tools_list(TOOLS_LIST_JSON).expect("TOOLS_LIST_JSON 必须过契约校验器");
-    let props = list[0]
+    let props = list
+        .iter()
+        .find(|t| t.name == "action")
+        .expect("action 工具在场")
         .parameters
         .get("properties")
         .and_then(|v| v.as_object())
@@ -378,6 +464,7 @@ fn tools_list_params_are_handle_only() {
         vec![
             "action",
             "action_id",
+            "allow_takeover",
             "args",
             "baseline_id",
             "body",
@@ -396,6 +483,7 @@ fn tools_list_params_are_handle_only() {
             "ext",
             "feedback",
             "fingerprints",
+            "flag_id",
             "flag_ids",
             "headers",
             "host",
@@ -412,6 +500,8 @@ fn tools_list_params_are_handle_only() {
             "method",
             "name",
             "note",
+            "obf",
+            "obf_key",
             "offset",
             "operator",
             "pass",
@@ -438,6 +528,7 @@ fn tools_list_params_are_handle_only() {
             "selfcheck_submit",
             "shell",
             "source",
+            "state",
             "status",
             "target_id",
             "target_ids",
@@ -459,6 +550,51 @@ fn tools_list_params_are_handle_only() {
     // 其余 payload/data/text 类自由文本槽照旧禁止。
     for banned in ["payload", "data", "text"] {
         assert!(!props.contains_key(banned), "禁止自由载荷槽: {banned}");
+    }
+    // —— defense 翼句柄集（二十二键固定——新子动作参数同样必须显式进本断言）。
+    let dprops = list
+        .iter()
+        .find(|t| t.name == "defense")
+        .expect("defense 工具在场")
+        .parameters
+        .get("properties")
+        .and_then(|v| v.as_object())
+        .expect("defense parameters.properties 必须是对象");
+    let mut dnames: Vec<&str> = dprops.keys().map(|k| k.as_str()).collect();
+    dnames.sort_unstable();
+    assert_eq!(
+        dnames,
+        vec![
+            "action",
+            "allow_ports",
+            "bind",
+            "dry_run",
+            "enabled",
+            "interval_secs",
+            "keep",
+            "lang",
+            "limit",
+            "listen_port",
+            "mode",
+            "name",
+            "offset",
+            "paths",
+            "pattern",
+            "ports",
+            "recon_id",
+            "root",
+            "rules",
+            "ttl_secs",
+            "upstream",
+            "version",
+        ],
+        "defense 句柄集固定——都是受控场（root 缺省走档案扫描根、paths 条目表、档位键有闸、tap 三键受控、pattern 外流形态、ttl_secs 到期恢复、dry_run 权限臂欲态、ports/allow_ports 防火墙显式端口表、lang/recon_id/name 现场件三键、mode/rules hook 两键）"
+    );
+    for banned in ["payload", "data", "text"] {
+        assert!(
+            !dprops.contains_key(banned),
+            "defense 禁止自由载荷槽: {banned}"
+        );
     }
 }
 
@@ -503,10 +639,19 @@ fn ui_framework_js_pins_host_protocol() {
         js.contains("ev.source !== parent || ev.origin !== location.origin"),
         "npui-ticket 收帧必须校验 source=父窗口 + 同源"
     );
-    // 单工具 action 纪律：直调恒发裸名 action、子动作并入 args.action。
+    // 双工具分区（批次四 D1）：攻击页 call() 恒发裸名 action、防守页
+    // dcall() 恒发裸名 defense，两者都把子动作名并入 args.action。
     assert!(
         js.contains("tool: 'action'"),
-        "直调必须走单工具 action（裸名）路由"
+        "攻击翼直调必须走裸名 action 路由"
+    );
+    assert!(
+        js.contains("tool: 'defense'"),
+        "防守翼直调必须走裸名 defense 路由（dcall）"
+    );
+    assert!(
+        js.contains("function dcall(action, args)"),
+        "防守翼直调必须经 dcall 包装（缺它防守页没数据面）"
     );
     assert!(
         js.contains("merged.action = action"),
@@ -516,6 +661,44 @@ fn ui_framework_js_pins_host_protocol() {
     assert!(
         js.contains("勾陈上宫天皇大帝系统"),
         "页面顶栏品牌名必须是勾陈上宫天皇大帝系统"
+    );
+}
+
+/// 批次五 A：降级链 v2 与 AI 代班红线的前端面钉（契约编辑器提示 /
+/// 发起模态代班授权勾选透传 / run 详情 taken_over 待修徽标）。
+#[test]
+fn ui_framework_js_pins_pipe_degrade_v2() {
+    let js = UI_FRAMEWORK_JS;
+    // 契约编辑器提示降级链 v2 逐臂语法 + 代班默认禁红线。
+    assert!(
+        js.contains("降级链 v2") && js.contains("retry:N") && js.contains("entry:alt"),
+        "契约编辑器提示必须覆盖 v2 臂清单"
+    );
+    assert!(
+        js.contains("ai:takeover") && js.contains("takeover_ack"),
+        "契约编辑器提示必须点名代班臂与契约确认标记"
+    );
+    assert!(
+        js.contains("永不静默接管"),
+        "代班红线措辞必须在前端提示在场（缺省不批 = 停步告警）"
+    );
+    // 发起模态：契约带代班臂时出授权勾选并透传 allow_takeover。
+    assert!(
+        js.contains("允许 AI 代班") && js.contains("args.allow_takeover = true"),
+        "发起模态必须有当场批勾选并透传 allow_takeover"
+    );
+    assert!(
+        js.contains("indexOf('ai:takeover')"),
+        "发起模态必须按契约臂声明条件出现勾选"
+    );
+    // run 详情：降级尝试计数 + 代班待修徽标。
+    assert!(
+        js.contains("降级尝试 ×"),
+        "run 详情尝试计数措辞须与 v2 对齐（重试/切入口/代班都计入）"
+    );
+    assert!(
+        js.contains("s.taken_over") && js.contains("AI 代班·待修"),
+        "run 详情必须有代班待修徽标（红线：标记待修）"
     );
 }
 
@@ -536,6 +719,319 @@ fn ui_framework_sections_match_manifest() {
     assert!(
         normalized.contains("SECTIONS[raw]?raw:'home'"),
         "parseSection 缺省必须落 home"
+    );
+}
+
+/// 批次四 A 防守两页契约（renderDefenseMonitor/renderDefenseBackup 字符串钉
+/// ——漂移警报）：两分区点亮 + 九子动作直调面全接（监控五 + 备份四，全走
+/// dcall）+ 欲态真相源/estop 冻结/quiet 事件纪律/版本化语义文案钉。
+#[test]
+fn ui_framework_defense_batch4a_monitor_backup_surface() {
+    let js = UI_FRAMEWORK_JS;
+    let normalized = js.replace(' ', "");
+    // 两分区挂真渲染器（SECTIONS 行多空格对齐——去空白比对）。
+    assert!(
+        normalized.contains("defense_monitor:{title:'文件监控',render:renderDefenseMonitor}"),
+        "defense_monitor 分区必须挂 renderDefenseMonitor"
+    );
+    assert!(
+        normalized.contains("defense_backup:{title:'备份恢复',render:renderDefenseBackup}"),
+        "defense_backup 分区必须挂 renderDefenseBackup"
+    );
+    // 九子动作直调面全接，且全部经 dcall（dcall 发 defense 工具面；裸 call
+    // 会把防守子动作发去攻击翼 action——分区纪律漂移警报）。
+    for action in [
+        "mon_baseline",
+        "mon_scan",
+        "mon_status",
+        "mon_watch",
+        "mon_changes",
+        "bk_take",
+        "bk_list",
+        "bk_restore",
+        "bk_policy",
+    ] {
+        let needle = format!("call('{action}'");
+        let dcall_hits = js.matches(&format!("d{needle}")).count();
+        assert!(dcall_hits > 0, "防守页缺子动作直调: {action}");
+        assert_eq!(
+            js.matches(&needle).count(),
+            dcall_hits,
+            "防守子动作 {action} 出现了非 dcall 直调（会发错工具面 action）"
+        );
+    }
+    // 语义文案钉（面板上的诚实声明面）。
+    assert!(
+        js.contains("watch.json 欲态真相源"),
+        "自动巡逻卡必须声明 watch.json 欲态真相源语义"
+    );
+    assert!(
+        js.contains("estop 冻结周期"),
+        "自动巡逻卡必须声明 estop 冻结语义"
+    );
+    assert!(
+        js.contains("零变化不发事件"),
+        "自动巡逻卡必须声明 quiet 事件纪律"
+    );
+    assert!(
+        js.contains("版本 = 备份时刻毫秒"),
+        "备份落库卡必须声明版本化语义"
+    );
+    assert!(
+        js.contains("同根重采覆盖"),
+        "基线卡必须声明同根重采覆盖语义"
+    );
+    assert!(
+        js.contains("存量版本不回溯收缩"),
+        "轮转策略卡必须声明存量不回溯语义"
+    );
+}
+
+/// 批次四 B 流量与日志页契约（renderDefenseTraffic 字符串钉——漂移警报）：
+/// 分区点亮 + 五子动作直调面全接（日志两 + tap 三，全走 dcall）+
+/// tail-only/半行/轮转/非内核抓包/estop 停听语义文案钉。
+#[test]
+fn ui_framework_defense_batch4b_traffic_surface() {
+    let js = UI_FRAMEWORK_JS;
+    let normalized = js.replace(' ', "");
+    // 分区挂真渲染器。
+    assert!(
+        normalized.contains("defense_traffic:{title:'流量与日志',render:renderDefenseTraffic}"),
+        "defense_traffic 分区必须挂 renderDefenseTraffic"
+    );
+    // 五子动作直调面全接，且全部经 dcall（同批次四 A 分区纪律）。
+    for action in [
+        "log_listen",
+        "log_events",
+        "tap_listen",
+        "tap_events",
+        "listen_status",
+    ] {
+        let needle = format!("call('{action}'");
+        let dcall_hits = js.matches(&format!("d{needle}")).count();
+        assert!(dcall_hits > 0, "流量与日志页缺子动作直调: {action}");
+        assert_eq!(
+            js.matches(&needle).count(),
+            dcall_hits,
+            "防守子动作 {action} 出现了非 dcall 直调（会发错工具面 action）"
+        );
+    }
+    // 语义文案钉（面板上的诚实声明面）。
+    assert!(
+        js.contains("历史不回放"),
+        "日志监听卡必须声明 tail-only 历史不回放语义"
+    );
+    assert!(
+        js.contains("半行不消费到换行齐"),
+        "日志监听卡必须声明半行纪律"
+    );
+    assert!(
+        js.contains("轮转从新末尾续起"),
+        "日志监听卡必须声明轮转重置语义"
+    );
+    assert!(
+        js.contains("非内核抓包"),
+        "tap 卡必须声明非内核抓包诚实边界"
+    );
+    assert!(js.contains("estop 停听"), "tap 卡必须声明 estop 停听语义");
+    assert!(
+        js.contains("对外可见显式给 0.0.0.0"),
+        "tap 卡必须声明默认回环绑定语义"
+    );
+}
+
+/// 批次四 C 防守研判视图页契约（renderDefenseJudge 字符串钉——漂移警报）：
+/// 三卡骨架（外流告警/来源聚合/待处理清单）+ 三子动作 dcall 纪律 +
+/// issue_feedback 动作面豁免（反馈经 call 合法——研判主工具） +
+/// 跨面升格注记与去重语义文案钉。
+#[test]
+fn ui_framework_defense_batch4c_judge_surface() {
+    let js = UI_FRAMEWORK_JS;
+    let normalized = js.replace(' ', "");
+    // 分区挂真渲染器。
+    assert!(
+        normalized.contains("defense_judge:{title:'防守研判视图',render:renderDefenseJudge}"),
+        "defense_judge 分区必须挂 renderDefenseJudge"
+    );
+    // 三子动作直调面全接，且全部经 dcall（防守翼分区纪律）。
+    for action in ["exfil_watch", "exfil_scan", "dj_summary"] {
+        let needle = format!("call('{action}'");
+        let dcall_hits = js.matches(&format!("d{needle}")).count();
+        assert!(dcall_hits > 0, "防守研判视图缺子动作直调: {action}");
+        assert_eq!(
+            js.matches(&needle).count(),
+            dcall_hits,
+            "防守子动作 {action} 出现了非 dcall 直调（会发错工具面 action）"
+        );
+    }
+    // 反馈面豁免钉：issue_feedback 走 call（动作工具面主工具——合法唯一例外）。
+    assert!(
+        js.contains("call('issue_feedback',"),
+        "待处理清单反馈必须走 issue_feedback（动作工具面）"
+    );
+    assert!(
+        js.contains("issue_feedback 在动作工具面"),
+        "反馈调用必须带工具面注记（dcall 纪律的显式豁免说明）"
+    );
+    // 语义文案钉（面板上的诚实声明面）。
+    assert!(js.contains("同内容窗口去重"), "外流告警卡必须声明去重语义");
+    assert!(js.contains("补扫只看行史"), "外流告警卡必须声明补扫边界");
+    assert!(
+        js.contains("否决（false_positive）不升格"),
+        "待处理清单必须声明否认不升格语义"
+    );
+    assert!(js.contains("升格台账"), "来源聚合卡必须带升格台账计数");
+}
+
+/// 批次四 D 处置页契约（renderDefenseHandle 字符串钉——漂移警报）：
+/// 挂真渲染器（不再灰置）+ 处置四子动作直调面全接 + 维护模式语义文案钉。
+#[test]
+fn ui_framework_defense_batch4d_handle_surface() {
+    let js = UI_FRAMEWORK_JS;
+    let normalized = js.replace(' ', "");
+    // 分区挂真渲染器。
+    assert!(
+        normalized.contains("defense_handle:{title:'处置',render:renderDefenseHandle}"),
+        "defense_handle 分区必须挂 renderDefenseHandle"
+    );
+    // 处置四子动作直调面全接，且全部经 dcall（防守翼分区纪律）。
+    for action in ["disp_suspend", "disp_resume", "disp_repush", "disp_list"] {
+        let needle = format!("call('{action}'");
+        let dcall_hits = js.matches(&format!("d{needle}")).count();
+        assert!(dcall_hits > 0, "处置页缺子动作直调: {action}");
+        assert_eq!(
+            js.matches(&needle).count(),
+            dcall_hits,
+            "处置子动作 {action} 出现了非 dcall 直调（会发错工具面 action）"
+        );
+    }
+    // 维护模式语义文案钉。
+    assert!(js.contains(".gch_suspended"), "挂起卡必须声明改名隔离后缀");
+    assert!(js.contains("仅手动恢复"), "挂起卡必须声明 ttl 缺省语义");
+    assert!(
+        js.contains("原路径被占诚实拒不覆盖"),
+        "处置卡必须声明防覆盖语义"
+    );
+    assert!(js.contains("按备份版本写回"), "复现重推卡必须声明写回语义");
+}
+
+/// 批次四 D 加固页契约（renderDefenseHarden 字符串钉——漂移警报）：
+/// 挂真渲染器 + 加固四子动作直调面全接 + D5 边界语义文案钉（只读审计 /
+/// 默认 dry-run / advisory-only / 防自锁）。
+#[test]
+fn ui_framework_defense_batch4d_harden_surface() {
+    let js = UI_FRAMEWORK_JS;
+    let normalized = js.replace(' ', "");
+    // 分区挂真渲染器。
+    assert!(
+        normalized.contains("defense_harden:{title:'加固',render:renderDefenseHarden}"),
+        "defense_harden 分区必须挂 renderDefenseHarden"
+    );
+    // 加固四子动作直调面全接，且全部经 dcall（防守翼分区纪律）。
+    for action in ["hd_audit", "hd_perms", "hd_firewall", "hd_check"] {
+        let needle = format!("call('{action}'");
+        let dcall_hits = js.matches(&format!("d{needle}")).count();
+        assert!(dcall_hits > 0, "加固页缺子动作直调: {action}");
+        assert_eq!(
+            js.matches(&needle).count(),
+            dcall_hits,
+            "加固子动作 {action} 出现了非 dcall 直调（会发错工具面 action）"
+        );
+    }
+    // D5 边界语义文案钉（面板上的诚实声明面）。
+    assert!(js.contains("报告不落任何改动"), "审计卡必须声明只读边界");
+    assert!(js.contains("默认 dry-run"), "权限臂卡必须声明 dry-run 缺省");
+    assert!(js.contains("advisory-only"), "防火墙卡必须声明只建议不执行");
+    assert!(js.contains("防自锁"), "防火墙卡必须声明防自锁护栏");
+}
+
+/// 批次四 E 现场件页契约（renderDefenseAsset 字符串钉——漂移警报）：
+/// 挂真渲染器 + 现场件三子动作直调面全接 + 语义文案钉（升级覆盖/外来不覆盖/
+/// 读回探活/在册自愈/摘行免自愈）。
+#[test]
+fn ui_framework_defense_batch4e_asset_surface() {
+    let js = UI_FRAMEWORK_JS;
+    let normalized = js.replace(' ', "");
+    // 分区挂真渲染器。
+    assert!(
+        normalized.contains("defense_asset:{title:'现场件',render:renderDefenseAsset}"),
+        "defense_asset 分区必须挂 renderDefenseAsset"
+    );
+    // 现场件三子动作直调面全接，且全部经 dcall（防守翼分区纪律）。
+    for action in ["asset_push", "asset_remove", "asset_list"] {
+        let needle = format!("call('{action}'");
+        let dcall_hits = js.matches(&format!("d{needle}")).count();
+        assert!(dcall_hits > 0, "现场件页缺子动作直调: {action}");
+        assert_eq!(
+            js.matches(&needle).count(),
+            dcall_hits,
+            "现场件子动作 {action} 出现了非 dcall 直调（会发错工具面 action）"
+        );
+    }
+    // 语义文案钉（面板上的诚实声明面）。
+    assert!(
+        js.contains("按台账升级覆盖"),
+        "下发卡必须声明在册同落点升级语义"
+    );
+    assert!(
+        js.contains("外来文件不覆盖"),
+        "下发卡必须声明外来文件占位拒不覆盖"
+    );
+    assert!(js.contains("读回字节比对探活"), "下发卡必须声明读回探活");
+    assert!(
+        js.contains("由调度 sweep 自动重下发"),
+        "台账卡必须声明在册即自愈对象"
+    );
+    assert!(js.contains("摘行即免自愈"), "卸载必须声明摘行免自愈语义");
+}
+
+/// 批次四 E hook 页契约（renderDefenseHook 字符串钉——漂移警报）：
+/// 挂真渲染器 + hook 两子动作直调面全接 + 语义文案钉（重渲染写回/两档策略/
+/// 显式清空/kind 复合串/事件档进语料路径）。
+#[test]
+fn ui_framework_defense_batch4e_hook_surface() {
+    let js = UI_FRAMEWORK_JS;
+    let normalized = js.replace(' ', "");
+    // 分区挂真渲染器。
+    assert!(
+        normalized.contains("defense_hook:{title:'hook',render:renderDefenseHook}"),
+        "defense_hook 分区必须挂 renderDefenseHook"
+    );
+    // hook 两子动作直调面全接，且全部经 dcall（防守翼分区纪律）。
+    for action in ["hook_set", "hook_events"] {
+        let needle = format!("call('{action}'");
+        let dcall_hits = js.matches(&format!("d{needle}")).count();
+        assert!(dcall_hits > 0, "hook 页缺子动作直调: {action}");
+        assert_eq!(
+            js.matches(&needle).count(),
+            dcall_hits,
+            "hook 子动作 {action} 出现了非 dcall 直调（会发错工具面 action）"
+        );
+    }
+    // 语义文案钉（面板上的诚实声明面）。
+    assert!(
+        js.contains("下发即按台账重渲染哨兵写回"),
+        "规则表卡必须声明 D7 重渲染写回语义"
+    );
+    assert!(
+        js.contains("策略两档 record / block"),
+        "规则表卡必须声明两档策略"
+    );
+    assert!(
+        js.contains("勾选清空 = 显式清空规则表"),
+        "规则表卡必须声明显式清空语义"
+    );
+    assert!(
+        js.contains("kind ∈ path|param"),
+        "规则输入必须声明 kind 复合串形态"
+    );
+    assert!(
+        js.contains("进语料走 log_listen 挂事件档路径"),
+        "事件视图必须声明进语料路径"
+    );
+    assert!(
+        js.contains("新在前回看最近窗"),
+        "事件视图必须声明回看顺序语义"
     );
 }
 
@@ -1039,20 +1535,20 @@ fn ui_framework_web_action_batch3d_payload_intel_surface() {
 }
 
 /// 批次三 E 契约（字符串钉——漂移警报）：总览执行面聚合卡（调度器/载荷/
-/// 编排三臂拉取）+ 动作面板后门工作区（语言包/落点评估/部署+探活）+ 缴获
-/// 区利用候选（LLM/机械兜底来源徽标 + 一键落入口 entry_update）+
-/// web_action 徽标「三」摘除（批次三收口点亮）。
+/// 编排/哨兵现场件四臂拉取，批次四 E 扩第四臂）+ 动作面板后门工作区（语言包/
+/// 落点评估/部署+探活）+ 缴获区利用候选（LLM/机械兜底来源徽标 + 一键落入口
+/// entry_update）+ web_action 徽标「三」摘除（批次三收口点亮）。
 #[test]
 fn ui_framework_web_action_batch3e_bd_leverage_execface() {
     let js = UI_FRAMEWORK_JS;
     let normalized = js.replace(' ', "");
 
-    // 总览执行面聚合卡：三类状态各一臂拉取 + 卡题 + 刷新按钮。
+    // 总览执行面聚合卡：四类状态各一臂拉取 + 卡题（批次四 E 扩哨兵现场件第四臂）。
     assert!(
-        normalized.contains("card('执行面','调度器/载荷分发/编排实例三类状态聚合"),
+        normalized.contains("card('执行面','调度器/载荷分发/编排实例/哨兵现场件四类状态聚合"),
         "总览缺执行面聚合卡"
     );
-    for action in ["schedule_list", "payload_status", "pipe_runs"] {
+    for action in ["schedule_list", "payload_status", "pipe_runs", "asset_list"] {
         assert!(
             js.contains(&format!("call('{action}')")),
             "执行面聚合卡缺 {action} 拉取臂"
