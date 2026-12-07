@@ -1253,7 +1253,10 @@ pub struct StreamChunk {
     /// Finish reason — present only on the final chunk.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
-    /// Token usage — present only on the final chunk (if provided by the API).
+    /// Token usage — present on the final chunk if provided by the API.
+    /// include_usage 形态下在 finish chunk **之后**的独立 chunk 上
+    ///（本帧 `finish_reason` 为空）——消费方须「终帧 + 宽限收尾帧」
+    ///（BUG-20261208-051）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageInfo>,
     /// Accumulated reasoning content from thinking-mode models.

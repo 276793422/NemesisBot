@@ -12,7 +12,10 @@
 
 use crate::api_handlers::AppState;
 use crate::proxy_keys::{ProxyCaller, proxy_lane_session_key};
-use crate::proxy_usage::{ProxyUsageRecord, proxy_execution_model, record_proxy_usage};
+use crate::proxy_usage::{
+    ProxyUsageRecord, UsageTailOutcome, proxy_execution_model, receive_terminal_with_usage_tail,
+    record_proxy_usage,
+};
 use axum::Json;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use futures::stream::Stream;
@@ -179,6 +182,20 @@ pub(crate) async fn handle_chat_stream(
                 Ok(chunk) => {
                     let is_done = chunk.finish_reason.is_some();
                     forwarded.push_str(&chunk.delta);
+
+                    // 终帧先持有：宽限接收 usage 尾帧后再记账/投递
+                    //（BUG-20261208-051）；停机令牌触发则回循环顶的
+                    // biased 停机臂收口。
+                    let chunk = if is_done {
+                        match receive_terminal_with_usage_tail(&mut rx, chunk, &shutdown_token)
+                            .await
+                        {
+                            UsageTailOutcome::Terminal(c) => c,
+                            UsageTailOutcome::Shutdown => continue,
+                        }
+                    } else {
+                        chunk
+                    };
 
                     // 终帧记账（usage 取 providers UsageInfo 原值——下方
                     // map 会 move 掉 cache 字段）。

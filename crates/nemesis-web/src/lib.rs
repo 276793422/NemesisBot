@@ -104,6 +104,10 @@ mod api_usage_extra_tests;
 mod llm_bridge_extra_tests;
 #[cfg(all(test, feature = "workflow"))]
 mod proxy_usage_extra_tests;
+// proxy_usage 尾帧宽限接收助手单测（BUG-20261208-051）——纯 channel/时钟，
+// 无 AppState，不受 feature 闸。
+#[cfg(test)]
+mod proxy_usage_tail_tests;
 // proxy_keys 单测（AppState 构造依赖 workflow 的 ChatSecretStore，闸同
 // proxy_usage_extra_tests）。
 #[cfg(all(test, feature = "workflow"))]
