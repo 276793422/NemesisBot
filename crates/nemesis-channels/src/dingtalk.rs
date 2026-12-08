@@ -544,16 +544,24 @@ impl DingTalkChannel {
                     .await
                 {
                     Ok(resp) => {
-                        if let Ok(body) = nemesis_utils::http_cap::read_json_capped::<
-                            AccessTokenResponse,
-                        >(
-                            resp, crate::base::API_JSON_BODY_CAP
+                        // BUG-20261208-067：解析失败吞成空串会误报成「empty
+                        // token」（R736 同理），加专门 parse-failed 臂。
+                        match nemesis_utils::http_cap::read_json_capped::<AccessTokenResponse>(
+                            resp,
+                            crate::base::API_JSON_BODY_CAP,
                         )
                         .await
                         {
-                            body.access_token.unwrap_or_default()
-                        } else {
-                            String::new()
+                            Ok(body) => body.access_token.unwrap_or_default(),
+                            Err(e) => {
+                                warn!(error = %e, "[DingTalkChannel] auth parse failed, backing off");
+                                tokio::select! {
+                                    _ = tokio::time::sleep(backoff) => {}
+                                    _ = &mut cancel_rx => break,
+                                }
+                                backoff = (backoff * 2).min(MAX_BACKOFF);
+                                continue;
+                            }
                         }
                     }
                     Err(e) => {
