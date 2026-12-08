@@ -750,8 +750,6 @@ impl SkillsHandler {
             let backup_dir = PathBuf::from(workspace)
                 .join(".skill-rollback")
                 .join(format!("{}.{}", slug, suffix));
-            std::fs::create_dir_all(backup_dir.parent().unwrap())
-                .map_err(|e| format!("备份目录创建失败（未做任何改动）: {}", e))?;
             // 取消窗口兜底：future 在任何 await 点被 drop（任务取消/超时）
             // 时 Drop 触发复位；显式成功/失败路径先 disarm 再走自己的
             // 消费/回滚逻辑。
@@ -759,8 +757,18 @@ impl SkillsHandler {
             // 从此刻起就视本备份为活物，不留「备份已落盘、登记未跟上」
             // 的窗口；rename 失败提前返回时守卫 Drop 无条件注销。
             rollback_guard = Some(RollbackGuard::new(backup_dir.clone(), target_dir.clone()));
-            std::fs::rename(&target_dir, &backup_dir)
-                .map_err(|e| format!("备份旧版本失败（未做任何改动）: {}", e))?;
+            // BUG-20261208-057：备份 mkdir+rename 移出 async worker
+            // （同族纪律：成功臂 remove_dir_all_resilient 已包裹，本臂漏网）。
+            let bd = backup_dir.clone();
+            let td = target_dir.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                std::fs::create_dir_all(bd.parent().unwrap())
+                    .map_err(|e| format!("备份目录创建失败（未做任何改动）: {}", e))?;
+                std::fs::rename(&td, &bd)
+                    .map_err(|e| format!("备份旧版本失败（未做任何改动）: {}", e))
+            })
+            .await
+            .map_err(|e| format!("skills.install task join failed: {e}"))??;
             backup = Some(backup_dir);
         }
 
@@ -835,8 +843,18 @@ impl SkillsHandler {
                 // 装失败：旧目录原样复位（回滚失败 = 备份原地保留 + 诚实报错；
                 // 文案基于 backup 实检，不谎报）。
                 if let Some(b) = &backup {
-                    let _ = std::fs::create_dir_all(target_dir.parent().unwrap());
-                    if let Err(re) = std::fs::rename(b, &target_dir) {
+                    // BUG-20261208-057：回滚 mkdir+rename 移出 async worker
+                    // （同族纪律：成功臂备份清理已包裹，本臂漏网）。
+                    let b2 = b.clone();
+                    let td = target_dir.clone();
+                    let rollback = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        let _ = std::fs::create_dir_all(td.parent().unwrap());
+                        std::fs::rename(&b2, &td).map_err(|e| e.to_string())
+                    })
+                    .await
+                    .map_err(|e| format!("skills.install task join failed: {e}"))
+                    .and_then(|r| r);
+                    if let Err(re) = rollback {
                         let tail = if b.exists() {
                             format!(
                                 "回滚失败——旧版本完整备份保留在 {}（可手动复位）：{}",

@@ -130,7 +130,14 @@ impl ModuleHandler for MemoryHandler {
                     .and_then(|d| d.get("limit"))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(100) as usize;
-                self.entries_list(workspace, offset, limit)
+                // BUG-20261208-057：无界 jsonl 全读移出 async worker 线程。
+                let v = tokio::task::spawn_blocking({
+                    let ws = workspace.to_string();
+                    move || Self::entries_list(&ws, offset, limit)
+                })
+                .await
+                .map_err(|e| format!("memory.entries_list task join failed: {e}"))??;
+                Ok(v)
             }
             "entries.search" => {
                 let data = data.ok_or("missing data")?;
@@ -931,8 +938,9 @@ impl MemoryHandler {
         })))
     }
 
+    /// 不持实例状态——关联函数形态，供 spawn_blocking 闭包直接调用
+    /// （BUG-20261208-057：无界 jsonl 全读移出 async worker）。
     fn entries_list(
-        &self,
         workspace: &str,
         offset: usize,
         limit: usize,
@@ -1017,38 +1025,47 @@ impl MemoryHandler {
             })));
         }
 
-        let content = std::fs::read_to_string(&jsonl_path)
-            .map_err(|e| format!("failed to read vector store: {}", e))?;
-
+        // BUG-20261208-057：无界 jsonl 全读 + 逐行 parse 是重同步 IO/CPU，
+        // 移出 async worker 线程。
         let query_lower = query.to_lowercase();
-        let mut results: Vec<serde_json::Value> = Vec::new();
+        let mut results: Vec<serde_json::Value> = tokio::task::spawn_blocking({
+            let p = jsonl_path.clone();
+            move || -> Result<Vec<serde_json::Value>, String> {
+                let content = std::fs::read_to_string(&p)
+                    .map_err(|e| format!("failed to read vector store: {}", e))?;
+                let mut results: Vec<serde_json::Value> = Vec::new();
 
-        for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) {
-                // #47 隔离章过滤：JSONL 直读臂与 manager 臂同口径（召回面
-                // 不见隔离条目；章随 metadata 持久化）。
-                if entry
-                    .get("metadata")
-                    .and_then(|m| m.get(META_QUARANTINE))
-                    .is_some()
-                {
-                    continue;
-                }
-                let text = entry
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_lowercase();
+                for line in content.lines() {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) {
+                        // #47 隔离章过滤：JSONL 直读臂与 manager 臂同口径（召回面
+                        // 不见隔离条目；章随 metadata 持久化）。
+                        if entry
+                            .get("metadata")
+                            .and_then(|m| m.get(META_QUARANTINE))
+                            .is_some()
+                        {
+                            continue;
+                        }
+                        let text = entry
+                            .get("content")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_lowercase();
 
-                if text.contains(&query_lower) {
-                    results.push(truncate_entry_content(entry));
+                        if text.contains(&query_lower) {
+                            results.push(truncate_entry_content(entry));
+                        }
+                    }
                 }
+                Ok(results)
             }
-        }
+        })
+        .await
+        .map_err(|e| format!("memory.entries_search task join failed: {e}"))??;
 
         let total = results.len();
         results.truncate(limit);
@@ -1143,15 +1160,25 @@ impl MemoryHandler {
             serde_json::to_string(&entry).map_err(|e| format!("serialize error: {}", e))?;
         line.push('\n');
 
-        // Lock to prevent concurrent appends
-        let _guard = jsonl_write_lock().lock().unwrap();
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&jsonl_path)
-            .map_err(|e| format!("failed to open file: {}", e))?;
-        file.write_all(line.as_bytes())
-            .map_err(|e| format!("failed to write: {}", e))?;
+        // BUG-20261208-057：落盘 append 移出 async worker（写锁一并移入
+        // 阻塞线程，guard 不再占用 async 上下文）。
+        tokio::task::spawn_blocking({
+            let p = jsonl_path.clone();
+            move || -> Result<(), String> {
+                // Lock to prevent concurrent appends
+                let _guard = jsonl_write_lock().lock().unwrap();
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&p)
+                    .map_err(|e| format!("failed to open file: {}", e))?;
+                file.write_all(line.as_bytes())
+                    .map_err(|e| format!("failed to write: {}", e))?;
+                Ok(())
+            }
+        })
+        .await
+        .map_err(|e| format!("memory.entries_store task join failed: {e}"))??;
 
         Ok(Some(serde_json::json!({
             "id": id, "stored": true, "quarantined": quarantined,
@@ -1188,20 +1215,30 @@ impl MemoryHandler {
         if !jsonl_path.exists() {
             return Ok(Some(serde_json::json!({ "entry": null })));
         }
-        let content = std::fs::read_to_string(&jsonl_path)
-            .map_err(|e| format!("failed to read vector store: {}", e))?;
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+        // BUG-20261208-057：无界 jsonl 全读 + parse 移出 async worker 线程。
+        let hit = tokio::task::spawn_blocking({
+            let p = jsonl_path.clone();
+            let id = id.to_string();
+            move || -> Result<Option<serde_json::Value>, String> {
+                let content = std::fs::read_to_string(&p)
+                    .map_err(|e| format!("failed to read vector store: {}", e))?;
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(entry) = serde_json::from_str::<serde_json::Value>(trimmed)
+                        && entry.get("id").and_then(|v| v.as_str()) == Some(id.as_str())
+                    {
+                        return Ok(Some(entry));
+                    }
+                }
+                Ok(None)
             }
-            if let Ok(entry) = serde_json::from_str::<serde_json::Value>(trimmed)
-                && entry.get("id").and_then(|v| v.as_str()) == Some(id)
-            {
-                return Ok(Some(serde_json::json!({ "entry": entry })));
-            }
-        }
-        Ok(Some(serde_json::json!({ "entry": null })))
+        })
+        .await
+        .map_err(|e| format!("memory.entries_get task join failed: {e}"))??;
+        Ok(Some(serde_json::json!({ "entry": hit })))
     }
 
     /// Delete one entry by id. Manager online with vector enabled → route
@@ -1231,35 +1268,46 @@ impl MemoryHandler {
         if !jsonl_path.exists() {
             return Ok(Some(serde_json::json!({ "id": id, "deleted": false })));
         }
-        let content = std::fs::read_to_string(&jsonl_path)
-            .map_err(|e| format!("failed to read vector store: {}", e))?;
-        let mut removed = false;
-        let mut kept = String::new();
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+        // BUG-20261208-057：无界 jsonl 全读 + 行级重写是重同步 IO/CPU，
+        // 移出 async worker 线程。
+        let removed = tokio::task::spawn_blocking({
+            let p = jsonl_path.clone();
+            let id = id.to_string();
+            move || -> Result<bool, String> {
+                let content = std::fs::read_to_string(&p)
+                    .map_err(|e| format!("failed to read vector store: {}", e))?;
+                let mut removed = false;
+                let mut kept = String::new();
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let is_target = serde_json::from_str::<serde_json::Value>(trimmed)
+                        .ok()
+                        .and_then(|e| e.get("id").and_then(|v| v.as_str()).map(|s| s == id))
+                        .unwrap_or(false);
+                    if is_target {
+                        removed = true;
+                        continue;
+                    }
+                    kept.push_str(trimmed);
+                    kept.push('\n');
+                }
+                if removed {
+                    let _guard = jsonl_write_lock().lock().unwrap();
+                    // 原子重写——委托统一 helper（BUG-20261118-152 横向同族：固定
+                    // `jsonl.tmp` 临时名在跨进程并发写者（多实例部署）下互踩可把
+                    // 半截 JSONL 提交成正式向量库文件。nemesis-memory crate 同族
+                    // persist 已在 BUG-20261025-59 收编，本 handler 副本漏网）。
+                    nemesis_utils::write_file_atomic(&p.to_string_lossy(), kept.as_bytes(), 0o644)
+                        .map_err(|e| format!("failed to rewrite {}: {e}", p.display()))?;
+                }
+                Ok(removed)
             }
-            let is_target = serde_json::from_str::<serde_json::Value>(trimmed)
-                .ok()
-                .and_then(|e| e.get("id").and_then(|v| v.as_str()).map(|s| s == id))
-                .unwrap_or(false);
-            if is_target {
-                removed = true;
-                continue;
-            }
-            kept.push_str(trimmed);
-            kept.push('\n');
-        }
-        if removed {
-            let _guard = jsonl_write_lock().lock().unwrap();
-            // 原子重写——委托统一 helper（BUG-20261118-152 横向同族：固定
-            // `jsonl.tmp` 临时名在跨进程并发写者（多实例部署）下互踩可把
-            // 半截 JSONL 提交成正式向量库文件。nemesis-memory crate 同族
-            // persist 已在 BUG-20261025-59 收编，本 handler 副本漏网）。
-            nemesis_utils::write_file_atomic(&jsonl_path.to_string_lossy(), kept.as_bytes(), 0o644)
-                .map_err(|e| format!("failed to rewrite {}: {e}", jsonl_path.display()))?;
-        }
+        })
+        .await
+        .map_err(|e| format!("memory.entries_delete task join failed: {e}"))??;
         Ok(Some(serde_json::json!({ "id": id, "deleted": removed })))
     }
 
@@ -1355,23 +1403,32 @@ impl MemoryHandler {
         if !jsonl_path.exists() {
             return Ok(Some(serde_json::json!({ "entries": [], "total": 0 })));
         }
-        let content = std::fs::read_to_string(&jsonl_path)
-            .map_err(|e| format!("failed to read vector store: {}", e))?;
-        let mut items: Vec<serde_json::Value> = Vec::new();
-        for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
+        // BUG-20261208-057：无界 jsonl 全读 + parse 移出 async worker 线程。
+        let items: Vec<serde_json::Value> = tokio::task::spawn_blocking({
+            let p = jsonl_path.clone();
+            move || -> Result<Vec<serde_json::Value>, String> {
+                let content = std::fs::read_to_string(&p)
+                    .map_err(|e| format!("failed to read vector store: {}", e))?;
+                let mut items: Vec<serde_json::Value> = Vec::new();
+                for line in content.lines() {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if let Ok(entry) = serde_json::from_str::<serde_json::Value>(line)
+                        && entry
+                            .get("metadata")
+                            .and_then(|m| m.get(META_QUARANTINE))
+                            .is_some()
+                    {
+                        items.push(truncate_entry_content(entry));
+                    }
+                }
+                Ok(items)
             }
-            if let Ok(entry) = serde_json::from_str::<serde_json::Value>(line)
-                && entry
-                    .get("metadata")
-                    .and_then(|m| m.get(META_QUARANTINE))
-                    .is_some()
-            {
-                items.push(truncate_entry_content(entry));
-            }
-        }
+        })
+        .await
+        .map_err(|e| format!("memory.entries_quarantine_list task join failed: {e}"))??;
         let total = items.len();
         Ok(Some(
             serde_json::json!({ "entries": items, "total": total }),
@@ -1408,40 +1465,52 @@ impl MemoryHandler {
         if !jsonl_path.exists() {
             return Ok(Some(serde_json::json!({ "id": id, "released": false })));
         }
-        let content = std::fs::read_to_string(&jsonl_path)
-            .map_err(|e| format!("failed to read vector store: {}", e))?;
-        let mut released = false;
-        let mut kept = String::new();
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+        // BUG-20261208-057：无界 jsonl 全读 + 行级摘章重写移出 async worker。
+        let released = tokio::task::spawn_blocking({
+            let p = jsonl_path.clone();
+            let id = id.to_string();
+            move || -> Result<bool, String> {
+                let content = std::fs::read_to_string(&p)
+                    .map_err(|e| format!("failed to read vector store: {}", e))?;
+                let mut released = false;
+                let mut kept = String::new();
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let mut parsed = serde_json::from_str::<serde_json::Value>(trimmed).ok();
+                    let is_target = parsed
+                        .as_ref()
+                        .and_then(|e| e.get("id").and_then(|v| v.as_str()).map(|s| s == id))
+                        .unwrap_or(false);
+                    if is_target
+                        && let Some(entry) = parsed.as_mut()
+                        && let Some(metadata) =
+                            entry.get_mut("metadata").and_then(|m| m.as_object_mut())
+                        && metadata.remove(META_QUARANTINE).is_some()
+                    {
+                        released = true;
+                        kept.push_str(
+                            &serde_json::to_string(entry)
+                                .map_err(|e| format!("serialize error: {e}"))?,
+                        );
+                        kept.push('\n');
+                        continue;
+                    }
+                    kept.push_str(trimmed);
+                    kept.push('\n');
+                }
+                if released {
+                    let _guard = jsonl_write_lock().lock().unwrap();
+                    nemesis_utils::write_file_atomic(&p.to_string_lossy(), kept.as_bytes(), 0o644)
+                        .map_err(|e| format!("failed to rewrite {}: {e}", p.display()))?;
+                }
+                Ok(released)
             }
-            let mut parsed = serde_json::from_str::<serde_json::Value>(trimmed).ok();
-            let is_target = parsed
-                .as_ref()
-                .and_then(|e| e.get("id").and_then(|v| v.as_str()).map(|s| s == id))
-                .unwrap_or(false);
-            if is_target
-                && let Some(entry) = parsed.as_mut()
-                && let Some(metadata) = entry.get_mut("metadata").and_then(|m| m.as_object_mut())
-                && metadata.remove(META_QUARANTINE).is_some()
-            {
-                released = true;
-                kept.push_str(
-                    &serde_json::to_string(entry).map_err(|e| format!("serialize error: {e}"))?,
-                );
-                kept.push('\n');
-                continue;
-            }
-            kept.push_str(trimmed);
-            kept.push('\n');
-        }
-        if released {
-            let _guard = jsonl_write_lock().lock().unwrap();
-            nemesis_utils::write_file_atomic(&jsonl_path.to_string_lossy(), kept.as_bytes(), 0o644)
-                .map_err(|e| format!("failed to rewrite {}: {e}", jsonl_path.display()))?;
-        }
+        })
+        .await
+        .map_err(|e| format!("memory.entries_quarantine_release task join failed: {e}"))??;
         Ok(Some(serde_json::json!({ "id": id, "released": released })))
     }
 }
