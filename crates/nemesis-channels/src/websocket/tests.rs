@@ -2515,3 +2515,32 @@ async fn test_websocket_reader_tasks_reaps_finished_handles_bug20261205_007() {
     drop(read);
     ch.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn test_dead_targets_set_is_bounded_fifo() {
+    // BUG-20261209-010：同 web 通道——dead_targets 换 base::EventDedup
+    // （cap 1024 有界 FIFO），旧 HashSet insert-only 形态在长跑网关上
+    // 逐重连无界积累（client_id 每连接新生成）。回归：超 cap 后最老
+    // 条目被淘汰（unbounded HashSet 形态下 contains 恒真、note 恒
+    // false，两断言必红）；窗口内新条目保留。
+    let (bus_tx, _) = tokio::sync::broadcast::channel::<InboundMessage>(64);
+    let ch = WebSocketChannel::new(WebSocketChannelConfig::default(), bus_tx);
+    let cap = 1024usize;
+    assert!(!ch.dead_targets.contains("client-00000"));
+    assert!(ch.note_dead_target("client-00000", "websocket:client-00000"));
+    assert!(!ch.note_dead_target("client-00000", "websocket:client-00000"));
+
+    for i in 0..cap + 8 {
+        ch.note_dead_target(
+            &format!("client-{i:05}"),
+            &format!("websocket:client-{i:05}"),
+        );
+    }
+
+    // 最老条目已被 FIFO 淘汰：contains 翻假、再 note 回到 first=true。
+    assert!(!ch.dead_targets.contains("client-00000"));
+    assert!(ch.note_dead_target("client-00000", "websocket:client-00000"));
+    // 窗口内最新条目仍在。
+    let newest = format!("client-{:05}", cap + 7);
+    assert!(ch.dead_targets.contains(&newest));
+}

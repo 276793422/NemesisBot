@@ -752,6 +752,13 @@ impl EventDedup {
         }
         true
     }
+
+    /// 键当前是否仍在窗口内（不改状态）。测试/诊断用（BUG-20261209-010：
+    /// dead_targets 有界化回归断言走此探针）。
+    #[allow(dead_code)]
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.state.lock().seen.contains(key)
+    }
 }
 
 // ---------------------------------------------------------------------------

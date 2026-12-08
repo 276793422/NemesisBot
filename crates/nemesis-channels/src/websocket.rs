@@ -26,7 +26,7 @@ use tracing::{debug, info, warn};
 use nemesis_types::channel::{InboundMessage, OutboundMessage};
 use nemesis_types::error::{NemesisError, Result};
 
-use crate::base::{BaseChannel, Channel};
+use crate::base::{BaseChannel, Channel, EventDedup};
 
 /// WS 升级单连接墙钟上限：TCP 连上不发 HTTP 升级请求
 /// 的静默连接（本地扫描/挂死客户端）按超时淘汰，不得永久冻结 accept 循环。
@@ -198,7 +198,10 @@ pub struct WebSocketChannel {
     /// （web 通道同款）：已做过「目标会话不属于当前
     /// 连接」一次性 WARN 的 client_id 集合。断线重连后旧 chat_id 失效是
     /// 常态，逐条 WARN 刷屏无信息量——每目标只 WARN 一次，后续降 debug。
-    dead_targets: parking_lot::Mutex<std::collections::HashSet<String>>,
+    /// BUG-20261209-010：改用 base::EventDedup（cap 1024 有界 FIFO）——
+    /// 旧 HashSet insert-only 形态在长跑网关上逐重连无界积累（client_id
+    /// 每连接新生成；BUG-20261205-007 reader_tasks 泄漏同族教训）。
+    dead_targets: EventDedup,
 }
 
 impl WebSocketChannel {
@@ -215,14 +218,15 @@ impl WebSocketChannel {
             active_conn: Arc::new(parking_lot::Mutex::new(None)),
             accept_task: parking_lot::Mutex::new(None),
             reader_tasks: Arc::new(parking_lot::Mutex::new(Vec::new())),
-            dead_targets: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            dead_targets: EventDedup::new(),
         }
     }
 
     /// （web 通道同款）：死目标会话一次性留痕——
-    /// 同 client_id 首次 WARN（带恢复路径说明），之后 debug。
-    fn note_dead_target(&self, target_id: &str, chat_id: &str) {
-        let first = self.dead_targets.lock().insert(target_id.to_string());
+    /// 同 client_id 首次 WARN（带恢复路径说明），之后 debug。返回是否
+    /// 首次记录（测试探针）。
+    fn note_dead_target(&self, target_id: &str, chat_id: &str) -> bool {
+        let first = self.dead_targets.check_and_record(target_id);
         if first {
             warn!(
                 client_id = %target_id,
@@ -236,6 +240,7 @@ impl WebSocketChannel {
                 "[WebSocketChannel] outbound target still gone; message kept in chat history only"
             );
         }
+        first
     }
 }
 
