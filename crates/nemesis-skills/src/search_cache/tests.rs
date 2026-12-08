@@ -711,3 +711,30 @@ fn test_cache_zero_limit_always_hit_eligible() {
     // limit=0 = 不限量，小条目也可命中。
     assert!(cache.get("pdf", 0).is_some());
 }
+
+#[test]
+fn similarity_tie_breaks_deterministically() {
+    // BUG-20261208-065 回归锁：best_match 平分原由 HashMap 迭代序
+    // （RandomState）决定选中条目——同查询同缓存态跨重启/缓存增长重排
+    // 返回不同结果。修复后平局恒取字典序更小键；更高分恒胜平局规则。
+    // Dice 构造（查询 "abcdef" 的 T = abc/bcd/cde/def，|T|=4）：
+    //   abcdefg  → |S|=5, ∩=4, Dice=8/9≈0.889（更高分，恒胜）
+    //   abcdefgh → |S|=6, ∩=4, Dice=8/10=0.8（平分层，字典序小者）
+    //   abcdefij → |S|=6, ∩=4, Dice=8/10=0.8（平分层，字典序大者）
+    let cache = SearchCache::new(SearchCacheConfig::default());
+    cache.put("abcdefgh", make_search_result("reg-h", 1), 10);
+    cache.put("abcdefij", make_search_result("reg-ij", 1), 10);
+    cache.put("abcdefg", make_search_result("reg-g", 1), 10);
+    let hit = cache.get("abcdef", 10).expect("相似匹配应命中");
+    assert_eq!(
+        hit[0].registry_name, "reg-g",
+        "更高分条目应恒胜（与迭代序无关）"
+    );
+
+    // 纯平局对（无更高分条目）：恒取字典序更小键，非 RandomState 抽签。
+    let cache = SearchCache::new(SearchCacheConfig::default());
+    cache.put("abcdefgh", make_search_result("reg-h", 1), 10);
+    cache.put("abcdefij", make_search_result("reg-ij", 1), 10);
+    let hit = cache.get("abcdef", 10).expect("平局相似匹配应命中");
+    assert_eq!(hit[0].registry_name, "reg-h", "平分应恒取字典序更小键");
+}
