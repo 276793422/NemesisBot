@@ -68,6 +68,8 @@ mod native_plugin; // 契约副本（与 crates/nemesis-plugin/src/native_plugin
 mod profile; // 赛制档案 schema v1（P1 批次一）
 mod rules; // 检测规则三层合并 + 反馈增量（P1 批次一）
 mod store; // 数据树落盘（议题/扫描/研判/缓存/用量，P1 批次二）
+#[cfg(test)]
+mod testutil;
 mod timeutil; // 自造时间处理（零 chrono 依赖纪律）
 #[cfg(test)]
 mod tool_tests; // 工具臂层集成测试（dispatch_tool 全链，批次 D）

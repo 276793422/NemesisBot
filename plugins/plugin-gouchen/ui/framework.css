@@ -110,6 +110,20 @@ code, .gc-mono { font-family: var(--gc-mono); }
 .gc-bridge .gc-dot.ok { background: var(--gc-ok); opacity: 1; }
 .gc-bridge .gc-dot.fail { background: var(--gc-danger); opacity: 1; }
 .gc-bridge .gc-step[data-state="fail"] { color: var(--gc-danger); }
+/* 病因文本（恢复中 / 终止态）与重试钮：窄顶栏下病因单行截断（全文在
+   title），容器可折行——病因再长也不把四枚状态灯挤出顶栏。 */
+.gc-bridge { flex-wrap: wrap; justify-content: flex-end; }
+.gc-bridge .gc-step-text {
+  max-width: 44ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gc-bridge .gc-btn {
+  padding: 0 8px;
+  font-size: 11px;
+  line-height: 18px;
+}
 
 .gc-body {
   flex: 1;

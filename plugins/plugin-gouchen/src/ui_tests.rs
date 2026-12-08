@@ -2185,3 +2185,277 @@ fn ui_framework_css_has_theme_tokens() {
     );
     assert!(UI_FRAMEWORK_CSS.contains("--gc-accent"), "缺主色 token");
 }
+
+/// 桥接自愈结构锁（2026-12-08 重写的三条不变量）：常驻页签在网关重启 /
+/// 网络抖动 / 睡眠唤醒后自愈回「会话 + 事件流双就绪」；恢复链自身不得成为
+/// 风暴源（单飞 / 预算 / 退避封顶 / owner 判废）；顶栏灯如实反映传输态。
+/// 逐函数钉关键判定行——换句文案灯就错位的旧病（按 failReason 前缀猜步骤）
+/// 与「设计注释里有重连、代码里没有」的旧病都靠这里兜底。
+#[test]
+fn ui_framework_js_bridge_self_heal() {
+    let js = UI_FRAMEWORK_JS;
+
+    // ---- 第 1 步：要票握手——单飞 + 预算 + 节流地板 + 迟到票据丢弃 ----
+    let hs = fn_body(js, "function startHandshake(fresh)");
+    assert!(!hs.is_empty(), "startHandshake 缺席");
+    assert!(hs.contains("if (hsRunning()) return;"), "握手缺单飞闸");
+    assert!(
+        hs.contains("if (++hsTries >= HS_MAX_TRIES) {") && hs.contains("handshakeGiveUp("),
+        "单轮要票缺预算上限（宿主 shell 无应答会无限拍）"
+    );
+    assert!(
+        hs.contains("var wait = Math.max(0, hsGap - (Date.now() - hsLastRound));"),
+        "两轮要票缺节流地板（连续失败会打满宿主）"
+    );
+    let give_up = fn_body(js, "function handshakeGiveUp(msg)");
+    assert!(
+        give_up.contains("bridge.failReason = ") && give_up.contains("state: 'fail'"),
+        "预算耗尽必须转终止态（红灯），不得静默继续拍"
+    );
+    assert_eq!(
+        js.matches("window.addEventListener('message', onHostMessage)")
+            .count(),
+        1,
+        "收帧监听随文档只挂一次（重入握手重复挂 = 多票据竞态）"
+    );
+    let host_msg = fn_body(js, "function onHostMessage(ev)");
+    assert!(
+        host_msg.contains("ev.source !== parent || ev.origin !== location.origin"),
+        "收帧必须验宿主身份（同源兄弟 iframe 伪造票据）"
+    );
+    assert!(
+        host_msg.contains("if (hsTimer === null) return;"),
+        "迟到/重复票据必须丢弃（拿去兑换会拆活连接）"
+    );
+
+    // ---- 第 2 步：兑换失败回握手不再终止；换凭据先拆旧传输再连新的 ----
+    let ex = fn_body(js, "function exchange(ticket)");
+    assert!(
+        ex.contains("fetchWithWatchdog(") && ex.contains("recoverFailed("),
+        "兑换必须有连接看门狗且失败回握手（不再一票定生死）"
+    );
+    let adopt = fn_body(js, "function adoptCredential(cred)");
+    assert!(!adopt.is_empty(), "adoptCredential 缺席");
+    let teardown_off = adopt
+        .find("teardownTransports();")
+        .expect("换凭据必须先拆旧传输");
+    let cred_off = adopt.find("bridge.credential = cred;").expect("换凭据落位");
+    assert!(
+        teardown_off < cred_off,
+        "旧传输必须先拆后连（不拆 = 新旧双流重复派发事件）"
+    );
+    assert!(
+        adopt.contains("wsBackoff = BACKOFF_MIN;") && adopt.contains("sseBackoff = BACKOFF_MIN;"),
+        "新凭据落位重置两条传输的退避"
+    );
+
+    // ---- 恢复链：预算记账 / 双就绪清账 / 终止态出口 ----
+    let rf = fn_body(js, "function recoverFailed(msg)");
+    assert!(
+        rf.contains("hsFails += 1;")
+            && rf.contains("if (hsFails >= HS_MAX_FAILS)")
+            && rf.contains("hsGap = Math.min(hsGap * 2, HS_GAP_MAX);"),
+        "恢复失败必须有连续失败预算 + 轮间隔翻倍（不设限 = 自风暴）"
+    );
+    let rec = fn_body(js, "function maybeRecovered()");
+    assert!(
+        rec.contains("if (!bridge.wsReady || !bridge.sseReady) return;")
+            && rec.contains("emit('bridge', { step: 'recovered', state: 'ok' });"),
+        "双就绪才算恢复完成（单通就绪清账 = 半愈态假绿）"
+    );
+    let td = fn_body(js, "function teardownTransports()");
+    for pin in [
+        "stopHeartbeat();",
+        "t.alive = false;",
+        "cancelStream(t.reader);",
+        "failPending('作用域会话已断开');",
+    ] {
+        assert!(td.contains(pin), "拆传输缺 {pin}");
+    }
+
+    // ---- WS：owner 判废 + 掉线结算 + 指数退避排程 + 凭据失效回握手 ----
+    let wsc = fn_body(js, "function wsConnect(cred)");
+    assert_eq!(
+        wsc.matches("if (bridge.ws !== ws) return;").count(),
+        2,
+        "onopen/onmessage 都要 owner 判定（被取代的旧连接迟到回调一律作废）"
+    );
+    assert!(
+        wsc.contains("CONNECT_TIMEOUT_MS") && wsc.contains("wsLost(ws, '会话连接超时');"),
+        "WS 缺连接看门狗（黑洞路由下浏览器自身超时以分钟计）"
+    );
+    assert!(
+        wsc.contains("rehandshake('会话凭据失效——重新要票');"),
+        "auth_err 必须回握手重新要票（不是终止态）"
+    );
+    assert!(
+        wsc.contains("ws.onclose = function () { wsLost(ws, '连接断开'); };"),
+        "WS 掉线必须走统一结算"
+    );
+    let wsl = fn_body(js, "function wsLost(ws, reason)");
+    assert!(
+        wsl.contains("if (!ws || bridge.ws !== ws) return;"),
+        "掉线结算缺 owner 判定（旧连接的 close 会拆掉新连接）"
+    );
+    assert!(
+        wsl.contains("Date.now() - bridge.wsReadyAt >= STABLE_MS"),
+        "退避归零判据：稳住才算健康（连上即断的抖动持续退避）"
+    );
+    assert!(
+        wsl.contains("failPending('作用域会话已断开');") && wsl.contains("scheduleWs();"),
+        "掉线必须落败在途请求并排程重连（不设限等待 = 白等 15s 超时）"
+    );
+    let sws = fn_body(js, "function scheduleWs()");
+    assert!(
+        sws.contains("if (wsTimer !== null) return;")
+            && sws.contains("Math.min(wsBackoff * 2, BACKOFF_MAX);"),
+        "WS 重连排程缺单飞闸或退避封顶"
+    );
+
+    // ---- 心跳：半开连接按应答裁定；探针走作用域内 plugins.ui.whoami ----
+    let hbt = fn_body(js, "function heartbeatTick()");
+    assert!(
+        hbt.contains("sseStaleCheck();"),
+        "心跳拍必须带事件流静默检查"
+    );
+    assert!(
+        hbt.contains("probeTimer = setTimeout(probeVerdict, PROBE_GRACE_MS);"),
+        "探针缺裁决拍（发出去没下文 = 永远假绿）"
+    );
+    assert!(
+        hbt.contains("}, function () { /* 失败交裁决拍判——提前清账 = 请求超时反成免检 */ }"),
+        "探针失败回调不得提前清裁决（提前清 = 超时反成免检）"
+    );
+    assert_eq!(
+        js.matches("request('plugins.ui', 'whoami', {})").count(),
+        2,
+        "whoami 恰两处（auth_ok 自证 + 心跳探针）——换探针命令必须同步本锁"
+    );
+    assert!(
+        !js.contains("request('system.heartbeat"),
+        "探针不得用作用域外命令（作用域会话会被拒）"
+    );
+    let pv = fn_body(js, "function probeVerdict()");
+    assert!(
+        pv.contains("if (bridge.wsLastRx >= sentAt) return;")
+            && pv.contains("wsLost(bridge.ws, '会话无响应（半开连接）');"),
+        "半开裁定：宽限内无任何帧才判死（应答慢是排队不是断线）"
+    );
+
+    // ---- SSE：单飞 + 断点续传 + 401 回握手 + 断流重排（不终止）----
+    let ssc = fn_body(js, "function sseConnect(cred)");
+    assert!(ssc.contains("if (sseToken) return;"), "SSE 连接缺单飞闸");
+    assert!(
+        ssc.contains("'last-event-id'"),
+        "每次 SSE 连接必须回传断点游标（服务端按 id 补拉，缺口不丢）"
+    );
+    assert!(
+        ssc.contains("r.status === 401 || r.status === 403")
+            && ssc.contains("rehandshake('事件流凭据失效——重新要票');"),
+        "SSE 401 必须回握手（不是终止态）"
+    );
+    assert!(
+        ssc.contains("sseFail(token, '事件流关闭', false);")
+            && ssc.contains("'事件流首块超时'")
+            && ssc.contains("if (!token.alive) return;")
+            && ssc.contains("maybeRecovered();"),
+        "断流/首块超时必须重排不终止；被取代的旧流静默退出；首块就绪进恢复裁决"
+    );
+    let ssf = fn_body(js, "function sseFail(token, reason, reauth)");
+    assert!(
+        ssf.contains("if (sseToken !== token) return;")
+            && ssf.contains("cancelStream(token.reader);")
+            && ssf.contains("if (reauth) rehandshake(reason); else scheduleSse();"),
+        "SSE 结算缺 owner 判定 / 流取消 / 双路排程"
+    );
+    let sst = fn_body(js, "function sseStaleCheck()");
+    assert!(
+        sst.contains("SSE_STALE_MS") && sst.contains("sseFail(sseToken, '事件流静默超时', false);"),
+        "事件流缺静默判死（读 Promise 挂着不等于活着）"
+    );
+    let sss = fn_body(js, "function scheduleSse()");
+    assert!(
+        sss.contains("if (sseTimer !== null) return;")
+            && sss.contains("Math.min(sseBackoff * 2, BACKOFF_MAX);"),
+        "SSE 重连排程缺单飞闸或退避封顶"
+    );
+
+    // ---- 顶栏：灯按传输态如实亮；终止态自带重试钮；旧前缀猜测形态已死 ----
+    let pb = fn_body(js, "function paintBridge(bar)");
+    assert!(
+        pb.contains("var dead = !!bridge.failReason;")
+            && pb.contains("state(bridge.ticketed)")
+            && pb.contains("state(bridge.wsReady)")
+            && pb.contains("state(bridge.sseReady)"),
+        "四盏灯必须按桥接状态字段如实亮（不许按文案前缀猜）"
+    );
+    assert!(
+        pb.contains("startHandshake(true)") && pb.contains("'重试'"),
+        "终止态必须自带重试入口（宿主 shell 没有刷新钮）"
+    );
+    let boot = fn_body(js, "function boot()");
+    assert!(
+        boot.contains("visibilitychange")
+            && boot.contains("if (bridge.failReason) { startHandshake(true); return; }")
+            && boot.contains("startHandshake(true);"),
+        "回前台：终止态自动开新一轮；非终止态立即补拍心跳"
+    );
+
+    // ---- 旧单发实现已整体退役（回归即红）----
+    for dead in [
+        "'WS 认证被拒'",
+        "indexOf('WS') === 0",
+        "step('sse', 'fail')",
+        "step('exchanged', 'fail')",
+        "setTimeout(function () { wsConnect(cred); }, 3000);",
+    ] {
+        assert!(!js.contains(dead), "旧桥接形态复辟：{dead}");
+    }
+}
+
+/// 分区级定时器纪律锁：检测页扫描进度轮询随分区离场自停；行动记录页跟拍
+/// tick 单飞（重连重放 onWsReady 不重复挂拍）。
+#[test]
+fn ui_framework_js_section_pollers_disciplined() {
+    let js = UI_FRAMEWORK_JS;
+
+    // 检测页：scanCard 不在文档（分区切走）→ 轮询自停。
+    let detect = fn_body(js, "function renderWebDetect(root)");
+    assert!(
+        detect.contains("if (!document.body.contains(scanCard)) { clearInterval(pollTimer); pollTimer = null; return; }"),
+        "检测页扫描进度轮询缺分区离场自停闸（离场后无限空拍）"
+    );
+
+    // 行动记录页：tick 单飞 + 离场自停（重连每次重放 onWsReady）。
+    let records = fn_body(js, "function renderWebRecords(root)");
+    for pin in [
+        "var tick = null;",
+        "if (tick === null) {",
+        "if (!document.body.contains(ledgerCard)) {",
+        "clearInterval(tick);",
+        "tick = null;",
+    ] {
+        assert!(records.contains(pin), "行动记录页跟拍缺 {pin}");
+    }
+    assert_eq!(
+        js.matches("tick = setInterval(").count(),
+        1,
+        "全文件只有一个 tick 跟拍（重连重放不得重复挂）"
+    );
+}
+
+/// 桥接恢复 UI 的样式面：病因文本单行截断（全文在 title）、容器可折行、
+/// 顶栏重试钮紧凑形态——病因再长也不把四盏状态灯挤出顶栏。
+#[test]
+fn ui_framework_css_bridge_recovery_styles() {
+    for sel in [
+        ".gc-bridge { flex-wrap: wrap; justify-content: flex-end; }",
+        ".gc-bridge .gc-step-text",
+        ".gc-bridge .gc-btn",
+    ] {
+        assert!(
+            UI_FRAMEWORK_CSS.contains(sel),
+            "framework.css 缺桥接恢复样式 {sel}"
+        );
+    }
+}

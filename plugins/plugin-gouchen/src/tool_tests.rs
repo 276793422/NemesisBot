@@ -75,23 +75,18 @@ fn leak_host(f: Option<FakeLlmFn>) -> &'static HostServices {
 static ENV_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 struct TestEnv {
-    _base: std::path::PathBuf,
+    // RAII 清理（drop 时删树）——guard 必须随 TestEnv 活着，make_env 尾部
+    // 提前 drop 会把目录当场删掉。
+    _guard: crate::testutil::TempDir,
+    base: std::path::PathBuf,
     config_dir: std::path::PathBuf,
     data_dir: std::path::PathBuf,
 }
 
-impl Drop for TestEnv {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self._base);
-    }
-}
-
 fn make_env() -> TestEnv {
-    let base = std::env::temp_dir().join(format!(
-        "gouchen-tool-{}-{}",
-        std::process::id(),
-        ENV_SEQ.fetch_add(1, Ordering::SeqCst)
-    ));
+    let guard =
+        crate::testutil::TempDir::new("tool", ENV_SEQ.fetch_add(1, Ordering::SeqCst) as u128);
+    let base = guard.to_path_buf();
     let config_dir = base.join("config");
     let data_dir = base.join("data");
     let scan_root = base.join("www");
@@ -137,7 +132,8 @@ fn make_env() -> TestEnv {
     .unwrap();
 
     TestEnv {
-        _base: base,
+        _guard: guard,
+        base,
         config_dir,
         data_dir,
     }
@@ -3135,7 +3131,7 @@ fn defense_monitor_full_chain() {
     assert_eq!(v["items"][0]["kind"], "modified");
 
     // 监控根不一致：显式根与基线根不同 = 诚实拒（同根才有篡改语义）。
-    let other = env._base.join("other");
+    let other = env.base.join("other");
     std::fs::create_dir_all(&other).unwrap();
     let args = serde_json::json!({"action": "mon_scan", "root": other.to_string_lossy()});
     let r = call_defense(&st, &args.to_string());
@@ -3164,7 +3160,7 @@ fn defense_backup_full_chain() {
     let env = make_env();
     let estop = Arc::new(AtomicBool::new(false));
     let st = plugin_state(&env, Some(fake_llm_success), estop);
-    let www = env._base.join("www");
+    let www = env.base.join("www");
     let shell2 = www.join("shell2.php");
     let original = "<?php $x = base64_decode($_GET['d']); ?>";
 
@@ -4075,7 +4071,7 @@ fn defense_cross_face_promote_chain() {
     // 监控立同内容防守议题（同 md5 同路径——升格关联键）。
     let r = call_defense(&st, r#"{"action":"mon_baseline"}"#);
     assert!(!r.is_error, "got: {}", r.content);
-    let www = env._base.join("www");
+    let www = env.base.join("www");
     std::fs::write(
         www.join("shell1.php"),
         "<?php eval($_REQUEST['tamper-1']); ?>",
@@ -4359,7 +4355,7 @@ fn defense_disp_suspend_resume_chain() {
     let env = make_env();
     let estop = Arc::new(AtomicBool::new(false));
     let st = plugin_state(&env, Some(fake_llm_success), estop.clone());
-    let www = env._base.join("www");
+    let www = env.base.join("www");
     let shell1 = www.join("shell1.php");
     let shell1_sus = www.join("shell1.php.gch_suspended");
 
@@ -4485,7 +4481,7 @@ fn defense_disp_repush_delegates_backup_restore() {
     let env = make_env();
     let estop = Arc::new(AtomicBool::new(false));
     let st = plugin_state(&env, Some(fake_llm_success), estop);
-    let www = env._base.join("www");
+    let www = env.base.join("www");
     let shell1 = www.join("shell1.php");
     let original = "<?php eval($_POST['c']); ?>";
 
@@ -4529,7 +4525,7 @@ fn defense_hd_audit_perms_chain() {
     let env = make_env();
     let estop = Arc::new(AtomicBool::new(false));
     let st = plugin_state(&env, Some(fake_llm_success), estop);
-    let www = env._base.join("www");
+    let www = env.base.join("www");
 
     // defense 规则面（hd_audit 复用同一规则集）。
     let defense_rules = serde_json::json!({
@@ -4662,7 +4658,7 @@ fn defense_asset_push_list_remove_chain() {
     let env = make_env();
     let estop = Arc::new(AtomicBool::new(false));
     let st = plugin_state(&env, Some(fake_llm_success), estop);
-    let www = env._base.join("www");
+    let www = env.base.join("www");
 
     // 语言包种子（两枚占位符单行字面量位——渲染契约最小合法形态）。
     let lang_dir = env.config_dir.join("language").join("php");

@@ -3,14 +3,13 @@
 use super::*;
 use std::fs;
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "gouchen-profile-{tag}-{}-{}",
-        std::process::id(),
-        crate::timeutil::now_ms()
-    ));
-    fs::create_dir_all(&d).unwrap();
-    d
+fn temp_dir(tag: &str) -> crate::testutil::TempDir {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    // uniq 用进程内序号（并行线程同毫秒也不撞）；pid 已由守卫拼进路径。
+    crate::testutil::TempDir::new(
+        &format!("profile-{tag}"),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as u128,
+    )
 }
 
 const PROFILE_A: &str = r#"{

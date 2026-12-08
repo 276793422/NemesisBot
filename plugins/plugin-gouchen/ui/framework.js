@@ -4,7 +4,9 @@
  * 框架职责（宿主 PluginUiShell 只画导航 + 拉 iframe，页面内一切归本框架）：
  *   1. 桥接引导：npui-ready 握手 → npui-ticket → 一次性票据兑换作用域
  *      凭据 → WS 作用域会话（plugins.native 直调）+ 每插件 SSE 事件流；
- *      四步全程亮灯自证（顶栏状态灯），失败诚实标红不假装成功。
+ *      四步全程亮灯自证（顶栏状态灯），失败诚实标红不假装成功。断线自愈
+ *      （指数退避重连 / 凭据失效自动换票 / 心跳裁定半开连接 / 预算耗尽
+ *      转终止态）见「桥接引导」节的三条不变量。
  *   2. 分区路由：location.hash `#/<分区id>` → 渲染器（宿主每次分区切换
  *      重载 iframe，页面间无共享运行时——职责边界的一部分）。
  *      P1 批次 D 版面：home/overview 独立 + WEB 方向组四枚（web_detect
@@ -94,15 +96,21 @@
   // ------------------------------------------------------------------
 
   var bridge = {
-    phase: 'boot',        // boot → handshake → exchanged → ws → sse
+    phase: 'boot',        // 最近一次步进（boot → handshake → exchanged → ws → sse）——信息性，不作状态裁决
     credential: null,
+    ticketed: false,      // 本轮握手是否已收到票据（票据灯与兑换灯分开如实亮）
     ws: null,
     wsReady: false,
+    wsReadyAt: 0,         // 会话建立时刻（退避归零判据：稳住 STABLE_MS 才算健康连接）
+    wsLastRx: 0,          // 会话最近收帧时刻（半开连接裁定的依据）
     sseReady: false,
+    sseReadyAt: 0,
+    sseLastRx: 0,         // 事件流最近收块时刻（保活注释 15s 一拍——静默超时判死）
     sseLastId: 0,
     eventCount: 0,
     whoami: null,         // 作用域自证结果 {plugin, scope}
-    failReason: null,
+    failReason: null,     // 终止态病因（恢复预算耗尽；非空 = 已停止自动重试）
+    recover: null,        // 自愈中病因（非空 = 正在恢复；会话 + 事件流双就绪即清空）
   };
 
   // 监听器双作用域：bridge/event = 壳级（随文档常驻）；sbridge/sevent =
@@ -127,34 +135,117 @@
     emit('bridge', { step: name, state: state });
   }
 
-  // 第 1 步：向宿主 shell 要票据（iframe 发起——防票据早于页面就绪丢失）。
-  function handshake() {
-    var tries = 0;
-    var post = function () {
-      parent.postMessage({ type: 'npui-ready', plugin: PLUGIN }, location.origin);
-    };
-    // 首拍立即——setInterval 首拍要等满 500ms，整段票据握手白等半秒
-    //（重载路径首载体感的主项之一）。
-    post();
-    var timer = setInterval(function () {
-      post();
-      if (++tries > 120) { clearInterval(timer); step('handshake', 'fail'); }
-    }, 500);
-    window.addEventListener('message', function (ev) {
-      // 只认宿主 shell（父窗口）且同源：同源兄弟 iframe（别的插件页）持
-      // frames[] 引用也能往本窗口 postMessage——伪造票据轻则让本页拿去兑换
-      // 被拒（票据与插件绑定，换不出凭据）、重则握手被打断。
-      if (ev.source !== parent || ev.origin !== location.origin) return;
-      var d = ev.data || {};
-      if (d.type !== 'npui-ticket') return;
-      clearInterval(timer);
-      exchange(d.ticket);
-    });
+  // 恢复参数（桥接自愈的三条不变量——2026-12-08 重写的裁决依据；此前实现
+  // 「设计注释里有重连、代码里没有」：WS 只在就绪后掉线时重试一次（固定
+  // 3s）、SSE 断了不重连、凭据失效没有重新要票的路 → 网关任何一次重启，所有
+  // 开着的页签永久失联，只能手刷）：
+  //   ① 顶栏状态灯如实反映传输态——连接死了不许亮绿灯（半开连接靠心跳
+  //      应答裁定，不靠灯猜）；
+  //   ② 常驻页签自愈：网关重启 / 网络抖动 / 睡眠唤醒后，无需手刷回到
+  //      「会话 + 事件流双就绪」，分区数据随 ws ok 步进自动重拉；
+  //   ③ 恢复链自身不得成为风暴源：每条传输单飞（旧连接先拆再连新的、
+  //      迟到回调一律按 owner 判废）、指数退避封顶、稳住 STABLE_MS 才归零
+  //      退避（连上即断的抖动连接持续退避）、要票有预算有节流地板、预算
+  //      耗尽诚实转终止态（红灯 + 重试钮），不无限循环。
+  // 凭据事实（服务端 plugins_ui.rs）：凭据注册表在网关进程内存、12h 绝对
+  // TTL，且只在 WS 首帧 auth 与 SSE 连接两处校验（已建立的会话/流不复验）
+  // ——所以不做定时预续换：活着的连接到不了期，真掉线重连时 auth_err /
+  // 401 触发重新要票即可。
+  var HS_INTERVAL = 500;          // 要票重拍间隔
+  var HS_MAX_TRIES = 240;         // 单轮要票预算（~120s 宿主 shell 无应答 = 终止）
+  var HS_MAX_FAILS = 8;           // 一段恢复内连续失败上限（兑换被拒 / 新凭据再被拒）
+  var HS_ROUND_GAP = 2000;        // 两轮要票的最小间隔（节流地板，逐轮翻倍）
+  var HS_GAP_MAX = 10000;
+  var BACKOFF_MIN = 1000;         // WS / SSE 重连首拍退避
+  var BACKOFF_MAX = 10000;        // 退避封顶
+  var STABLE_MS = 30000;          // 连接稳住多久才算健康（此后掉线退避才归零）
+  var CONNECT_TIMEOUT_MS = 15000; // 连接看门狗（WS 未认证 / fetch 无响应头 / 流首块未到）
+  var HB_INTERVAL = 30000;        // 会话心跳间隔
+  var HB_MIN_GAP = 5000;          // 两次心跳探针的最小间隔（回前台补拍限频）
+  var PROBE_GRACE_MS = 10000;     // 心跳应答宽限
+  var SSE_STALE_MS = 90000;       // 事件流静默判死（服务端保活注释 15s 一拍——连丢 6 拍）
+
+  // ---- 第 1 步：向宿主 shell 要票据 ----
+  // iframe 发起——防票据早于页面就绪丢失。握手可重入（凭据失效时回本步
+  // 重走），三条纪律：单飞（同一时刻只有一轮）、有预算（单轮无应答 +
+  // 连续失败上限 → 诚实转终止态，不无限要票）、有节流地板（轮与轮之间
+  // ≥ HS_ROUND_GAP 且逐轮翻倍——即使服务端刚签的凭据转头就拒也打不满）。
+  var hsTimer = null;       // 轮内重拍定时器
+  var hsDelayTimer = null;  // 轮间节流定时器
+  var hsTries = 0;
+  var hsFails = 0;          // 一段恢复内连续失败轮数（双就绪归零）
+  var hsLastRound = 0;
+  var hsGap = HS_ROUND_GAP;
+  var hostListenerOn = false;
+
+  function hsRunning() { return hsTimer !== null || hsDelayTimer !== null; }
+
+  function postReady() {
+    parent.postMessage({ type: 'npui-ready', plugin: PLUGIN }, location.origin);
   }
 
-  // 第 2 步：一次性票据兑换作用域凭据（60s TTL 票据，兑换后即作废）。
+  function stopHandshake() {
+    if (hsTimer !== null) { clearInterval(hsTimer); hsTimer = null; }
+    if (hsDelayTimer !== null) { clearTimeout(hsDelayTimer); hsDelayTimer = null; }
+  }
+
+  function handshakeGiveUp(msg) {
+    stopHandshake();
+    bridge.recover = null;
+    bridge.failReason = msg + '——已停止自动重试（点「重试」或刷新页面）';
+    emit('bridge', { step: 'recover', state: 'fail', reason: bridge.failReason });
+  }
+
+  // fresh = 人工重试 / 回前台自动重试：失败预算重置。
+  function startHandshake(fresh) {
+    if (hsRunning()) return;
+    if (!hostListenerOn) {
+      // 收帧监听随文档只挂一次（重入握手不重复挂）。
+      hostListenerOn = true;
+      window.addEventListener('message', onHostMessage);
+    }
+    if (fresh) { hsFails = 0; hsGap = HS_ROUND_GAP; }
+    bridge.failReason = null;
+    step('handshake', 'wait');
+    var begin = function () {
+      hsDelayTimer = null;
+      hsTries = 0;
+      hsLastRound = Date.now();
+      // 首拍立即——setInterval 首拍要等满 500ms，整段票据握手白等半秒
+      //（重载路径首载体感的主项之一）。
+      postReady();
+      hsTimer = setInterval(function () {
+        postReady();
+        if (++hsTries >= HS_MAX_TRIES) {
+          handshakeGiveUp('要票超时（宿主 shell ' + Math.round(HS_MAX_TRIES * HS_INTERVAL / 1000) + 's 未应答）');
+        }
+      }, HS_INTERVAL);
+    };
+    var wait = Math.max(0, hsGap - (Date.now() - hsLastRound));
+    if (wait > 0) hsDelayTimer = setTimeout(begin, wait);
+    else begin();
+  }
+
+  function onHostMessage(ev) {
+    // 只认宿主 shell（父窗口）且同源：同源兄弟 iframe（别的插件页）持
+    // frames[] 引用也能往本窗口 postMessage——伪造票据轻则让本页拿去兑换
+    // 被拒（票据与插件绑定，换不出凭据）、重则握手被打断。
+    if (ev.source !== parent || ev.origin !== location.origin) return;
+    var d = ev.data || {};
+    if (d.type !== 'npui-ticket') return;
+    // 无要票在途 / 轮间节流中 = 迟到或重复票据（宿主对每次 npui-ready 都回
+    // 一张、票据 60s TTL）：丢弃——拿它兑换会把活连接拆掉重来。
+    if (hsTimer === null) return;
+    stopHandshake();
+    bridge.ticketed = true;
+    exchange(String(d.ticket || ''));
+  }
+
+  // ---- 第 2 步：一次性票据兑换作用域凭据（60s TTL 票据，兑换后即作废）----
+  // 失败不再终止：票据过期 / 网关重启（票据与凭据同在网关进程内存）都会
+  // 让一张票作废——回握手再要（预算内）。
   function exchange(ticket) {
-    fetch('/api/plugins/' + PLUGIN + '/ui/exchange', {
+    fetchWithWatchdog('/api/plugins/' + PLUGIN + '/ui/exchange', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ticket: ticket }),
@@ -162,43 +253,162 @@
       if (!r.ok) throw new Error('HTTP ' + r.status);
       return r.json();
     }).then(function (j) {
-      bridge.credential = j.credential;
-      step('exchanged', 'ok');
-      wsConnect(j.credential);
-      sseConnect(j.credential);
+      if (!j || !j.credential) throw new Error('兑换响应缺凭据');
+      adoptCredential(String(j.credential));
     }).catch(function (e) {
-      bridge.failReason = '票据兑换失败: ' + (e && e.message || e);
-      step('exchanged', 'fail');
+      recoverFailed('票据兑换失败: ' + errText(e));
     });
+  }
+
+  // 新凭据落位：旧传输先拆后连新的——旧 SSE 流不拆 = 新旧双流对同一事件
+  // 重复派发；在途请求全部落败（应答回不到新连接，留着只会白等 15s 超时）。
+  function adoptCredential(cred) {
+    teardownTransports();
+    bridge.credential = cred;
+    wsBackoff = BACKOFF_MIN;
+    sseBackoff = BACKOFF_MIN;
+    step('exchanged', 'ok');
+    wsConnect(cred);
+    sseConnect(cred);
+  }
+
+  // 要票/换票链上的一次失败（兑换被拒 / 刚换的凭据又被拒）：计入预算，
+  // 预算内回握手重试（轮间隔翻倍），耗尽即终止态。
+  function recoverFailed(msg) {
+    hsFails += 1;
+    if (hsFails >= HS_MAX_FAILS) { handshakeGiveUp(msg); return; }
+    hsGap = Math.min(hsGap * 2, HS_GAP_MAX);
+    setRecover(msg);
+    startHandshake(false);
+  }
+
+  // 凭据失效（WS auth_err / SSE 401）：拆传输、丢旧凭据、回握手重新要票。
+  function rehandshake(reason) {
+    teardownTransports();
+    bridge.credential = null;
+    bridge.whoami = null;
+    bridge.ticketed = false;
+    recoverFailed(reason);
+  }
+
+  function setRecover(reason) {
+    bridge.recover = reason;
+    emit('bridge', { step: 'recover', state: 'wait', reason: reason });
+  }
+
+  // 双就绪 = 恢复完成：清自愈病因、恢复预算归零。
+  function maybeRecovered() {
+    if (!bridge.wsReady || !bridge.sseReady) return;
+    hsFails = 0;
+    hsGap = HS_ROUND_GAP;
+    if (bridge.recover !== null) {
+      bridge.recover = null;
+      emit('bridge', { step: 'recovered', state: 'ok' });
+    }
+  }
+
+  // 带连接看门狗的 fetch：CONNECT_TIMEOUT_MS 内无响应头 = 按连接失败处理
+  //（网关挂起 / 黑洞路由下 fetch 可能长时间不落定——没有看门狗 = 恢复链
+  // 自己卡死在半路）。响应头一到即撤看门狗（SSE 长流不受限）。
+  function fetchWithWatchdog(url, opts) {
+    var o = {};
+    Object.keys(opts || {}).forEach(function (k) { o[k] = opts[k]; });
+    var timer = null;
+    if (typeof AbortController !== 'undefined') {
+      var ctl = new AbortController();
+      o.signal = ctl.signal;
+      timer = setTimeout(function () { ctl.abort(); }, CONNECT_TIMEOUT_MS);
+    }
+    return fetch(url, o).then(function (r) {
+      if (timer !== null) clearTimeout(timer);
+      return r;
+    }, function (e) {
+      if (timer !== null) clearTimeout(timer);
+      throw e;
+    });
+  }
+
+  function errText(e) {
+    if (e && e.name === 'AbortError') return '连接超时（' + Math.round(CONNECT_TIMEOUT_MS / 1000) + 's 无响应）';
+    return (e && e.message) || String(e);
+  }
+
+  // 取消流读取 / 响应体：cancel() 返回的 Promise 在流已出错时会落败——挂
+  // 空接手，免得拆流在控制台报未处理落败（拆流是本端主动行为，不是错误）。
+  function cancelStream(s) {
+    try {
+      var p = s.cancel();
+      if (p && p.catch) p.catch(function () { /* ignore */ });
+    } catch (e) { /* ignore */ }
+  }
+
+  // 拆掉全部传输（换凭据 / 终止前）：看门狗、心跳、重连排程一并清——排程
+  // 回调虽各自带「有凭据才连」闸，留着 = 终止态下还有定时器在醒。
+  function teardownTransports() {
+    stopHeartbeat();
+    if (wsTimer !== null) { clearTimeout(wsTimer); wsTimer = null; }
+    if (sseTimer !== null) { clearTimeout(sseTimer); sseTimer = null; }
+    var ws = bridge.ws;
+    bridge.ws = null;
+    bridge.wsReady = false;
+    if (ws) { try { ws.close(); } catch (e) { /* ignore */ } }
+    var t = sseToken;
+    sseToken = null;
+    if (t) {
+      t.alive = false;
+      if (t.watchdog !== null) { clearTimeout(t.watchdog); t.watchdog = null; }
+      if (t.reader) cancelStream(t.reader);
+    }
+    bridge.sseReady = false;
+    failPending('作用域会话已断开');
   }
 
   // 第 3 步：作用域 WS 会话（首帧 auth；请求-响应 reqId 关联）。
   var pending = {};
   var reqSeq = 0;
+  var wsTimer = null;       // 重连排程（单飞）
+  var wsBackoff = BACKOFF_MIN;
 
   function wsConnect(cred) {
     var proto = location.protocol === 'https:' ? 'wss' : 'ws';
     var ws = new WebSocket(proto + '://' + location.host + '/ws');
     bridge.ws = ws;
+    var authed = false;
+    // 连接看门狗：CONNECT_TIMEOUT_MS 内没走到 auth_ok = 按掉线处理（黑洞
+    // 路由 / 网关挂起下浏览器自己的连接超时以分钟计，页面会一直「等」）。
+    var watchdog = setTimeout(function () {
+      if (!authed) wsLost(ws, '会话连接超时');
+    }, CONNECT_TIMEOUT_MS);
     ws.onopen = function () {
+      if (bridge.ws !== ws) return;
       ws.send(JSON.stringify({ type: 'auth', token: cred }));
     };
     ws.onmessage = function (ev) {
+      // owner 判定：被新一轮取代的旧连接，迟到帧一律作废。
+      if (bridge.ws !== ws) return;
+      bridge.wsLastRx = Date.now();
       var m = {};
       try { m = JSON.parse(ev.data); } catch (e) { return; }
       if (m.type === 'auth_err') {
-        bridge.failReason = 'WS 认证被拒';
-        step('ws', 'fail');
+        // 凭据被拒（网关重启清空凭据注册表 / 12h 到期）——不是终止态：回握手
+        // 重新要票。服务端 auth_err 后不主动断连，拆除由本端负责。
+        rehandshake('会话凭据失效——重新要票');
         return;
       }
       if (m.type === 'auth_ok') {
+        if (authed) return;
+        authed = true;
+        clearTimeout(watchdog);
         bridge.wsReady = true;
+        bridge.wsReadyAt = Date.now();
         step('ws', 'ok');
+        startHeartbeat();
         // 作用域自证：whoami 回读绑定插件（fail-closed 闸的活体确认）。
         request('plugins.ui', 'whoami', {}).then(function (d) {
           bridge.whoami = d;
           emit('bridge', { step: 'whoami', state: 'ok' });
         }).catch(function () { /* 自证失败不阻断主链 */ });
+        maybeRecovered();
         return;
       }
       var p = m.reqId && pending[m.reqId];
@@ -211,31 +421,119 @@
         else p.resolve(m.data);
       }
     };
-    ws.onclose = function () {
-      if (bridge.wsReady) {
-        bridge.wsReady = false;
-        emit('bridge', { step: 'ws', state: 'fail', reason: '连接断开' });
-        // 断线重连（凭据 12h TTL 内有效；指数退避封顶 10s）。
-        setTimeout(function () { wsConnect(cred); }, 3000);
-      }
-    };
+    ws.onclose = function () { wsLost(ws, '连接断开'); };
+  }
+
+  // 当前连接掉线结算——每连接只结算一次（owner 判定）：旧连接迟到的 close /
+  // 看门狗回调一律作废，否则旧连接的 close 会拆掉新连接（Dashboard
+  // useWebSocket W7 同款坑）。无论是否曾就绪都重连（旧实现「就绪后才重连
+  // 一次」= 首连失败或第二次掉线即永久失联）。
+  function wsLost(ws, reason) {
+    if (!ws || bridge.ws !== ws) return;
+    bridge.ws = null;
+    var wasReady = bridge.wsReady;
+    bridge.wsReady = false;
+    stopHeartbeat();
+    failPending('作用域会话已断开');
+    // 退避归零判据：上一次连接稳住过才算健康——连上即断的抖动连接持续
+    // 退避到封顶（不归零 = 不打满）。
+    if (wasReady && Date.now() - bridge.wsReadyAt >= STABLE_MS) wsBackoff = BACKOFF_MIN;
+    try { ws.close(); } catch (e) { /* ignore */ }
+    if (wasReady) emit('bridge', { step: 'ws', state: 'fail', reason: reason });
+    setRecover(reason);
+    scheduleWs();
+  }
+
+  function scheduleWs() {
+    if (wsTimer !== null) return;
+    wsTimer = setTimeout(function () {
+      wsTimer = null;
+      if (bridge.credential) wsConnect(bridge.credential);
+    }, wsBackoff);
+    wsBackoff = Math.min(wsBackoff * 2, BACKOFF_MAX);
+  }
+
+  // ---- 会话心跳（半开连接裁定）----
+  // 睡眠唤醒 / 切网 / NAT 超时后的连接在浏览器侧仍是 OPEN，发得出去收不回
+  // ——不探就是「绿灯全亮但页面已死」。探针用作用域内自证命令
+  // plugins.ui.whoami：作用域会话只可调本插件模块 + plugins.ui +
+  // plugins.native（Dashboard 的 system.heartbeat.ping 会被拒）；whoami
+  // 不经 plugins.native 串行车道、不落账本。裁定按应答：宽限内收到任何帧
+  // = 通路活（应答慢是排队不是断线）；一帧未收 = 半开，拆掉重连。
+  var hbTimer = null;
+  var hbLast = 0;
+  var probeAt = null;
+  var probeTimer = null;
+
+  function startHeartbeat() {
+    if (hbTimer !== null) return;
+    hbTimer = setInterval(heartbeatTick, HB_INTERVAL);
+  }
+
+  function stopHeartbeat() {
+    if (hbTimer !== null) { clearInterval(hbTimer); hbTimer = null; }
+    stopProbe();
+  }
+
+  function heartbeatTick() {
+    sseStaleCheck();
+    if (!bridge.wsReady || probeAt !== null) return;
+    if (Date.now() - hbLast < HB_MIN_GAP) return;
+    hbLast = Date.now();
+    probeAt = Date.now();
+    probeTimer = setTimeout(probeVerdict, PROBE_GRACE_MS);
+    request('plugins.ui', 'whoami', {}).then(function (d) {
+      if (d) bridge.whoami = d; // 应答到 = 通路活，顺带续作用域自证
+      stopProbe();
+    }, function () { /* 失败交裁决拍判——提前清账 = 请求超时反成免检 */ });
+  }
+
+  function stopProbe() {
+    probeAt = null;
+    if (probeTimer !== null) { clearTimeout(probeTimer); probeTimer = null; }
+  }
+
+  function probeVerdict() {
+    probeTimer = null;
+    if (probeAt === null) return;
+    var sentAt = probeAt;
+    probeAt = null;
+    if (bridge.wsLastRx >= sentAt) return;
+    wsLost(bridge.ws, '会话无响应（半开连接）');
   }
 
   function request(module, cmd, data) {
     return new Promise(function (resolve, reject) {
-      if (!bridge.wsReady) { reject(new Error('作用域会话未就绪')); return; }
+      var ws = bridge.ws;
+      if (!bridge.wsReady || !ws) { reject(new Error('作用域会话未就绪')); return; }
       var reqId = 'gc-' + (++reqSeq) + '-' + Date.now();
       pending[reqId] = { resolve: resolve, reject: reject };
-      bridge.ws.send(JSON.stringify({
-        type: 'request', module: module, cmd: cmd,
-        reqId: reqId, data: data || {},
-      }));
+      try {
+        ws.send(JSON.stringify({
+          type: 'request', module: module, cmd: cmd,
+          reqId: reqId, data: data || {},
+        }));
+      } catch (e) {
+        delete pending[reqId];
+        reject(new Error('作用域会话已断开'));
+        return;
+      }
       setTimeout(function () {
         if (pending[reqId]) {
           delete pending[reqId];
           reject(new Error('请求超时: ' + module + '.' + cmd));
         }
       }, 15000);
+    });
+  }
+
+  // 在途请求全部落败：应答绑在掉线的那条连接上，回不到新连接——留着只会
+  // 白等 15s 超时（Dashboard 断线 failAllPendingRequests 同款）。
+  function failPending(reason) {
+    Object.keys(pending).forEach(function (id) {
+      var p = pending[id];
+      delete pending[id];
+      p.reject(new Error(reason));
     });
   }
 
@@ -272,13 +570,63 @@
   }
 
   // 第 4 步：每插件 SSE 事件流（fetch 流读取——EventSource 设不了自定义头；
-  // Last-Event-ID 断点续传由本端手工回传）。
+  // Last-Event-ID 断点续传由本端手工回传）。断流自动重连：每次重连都回传
+  // last-event-id（服务端按游标补拉，缺口不丢）；401 = 凭据失效，回握手
+  // 重新要票（同 WS auth_err）；其余（网关重启 / 429 / 网络错）指数退避重排。
+  var sseToken = null;      // 当前流 {alive, reader, watchdog}
+  var sseTimer = null;      // 重连排程（单飞）
+  var sseBackoff = BACKOFF_MIN;
+
+  function scheduleSse() {
+    if (sseTimer !== null) return;
+    sseTimer = setTimeout(function () {
+      sseTimer = null;
+      if (bridge.credential) sseConnect(bridge.credential);
+    }, sseBackoff);
+    sseBackoff = Math.min(sseBackoff * 2, BACKOFF_MAX);
+  }
+
+  // 当前流结算（owner 纪律同 WS：token 已不是当前流 = 迟到回调作废）。
+  function sseFail(token, reason, reauth) {
+    if (sseToken !== token) return;
+    sseToken = null;
+    token.alive = false;
+    if (token.watchdog !== null) { clearTimeout(token.watchdog); token.watchdog = null; }
+    if (token.reader) cancelStream(token.reader);
+    var wasReady = bridge.sseReady;
+    if (wasReady) {
+      bridge.sseReady = false;
+      emit('bridge', { step: 'sse', state: 'fail', reason: reason });
+      if (Date.now() - bridge.sseReadyAt >= STABLE_MS) sseBackoff = BACKOFF_MIN;
+    }
+    setRecover(reason);
+    if (reauth) rehandshake(reason); else scheduleSse();
+  }
+
+  // 事件流静默判死：保活注释 15s 一拍，连丢 6 拍 = 流已死（对端没了 / 中间
+  // 层吞了）——读 Promise 还挂着不等于活着，主动拆掉重连。
+  function sseStaleCheck() {
+    if (!bridge.sseReady || Date.now() - bridge.sseLastRx <= SSE_STALE_MS) return;
+    if (sseToken) sseFail(sseToken, '事件流静默超时', false);
+  }
+
   function sseConnect(cred) {
-    fetch('/api/plugins/' + PLUGIN + '/events/stream', {
+    if (sseToken) return;   // 单飞
+    var token = { alive: true, reader: null, watchdog: null };
+    sseToken = token;
+    fetchWithWatchdog('/api/plugins/' + PLUGIN + '/events/stream', {
       headers: { 'x-auth-token': cred, 'last-event-id': String(bridge.sseLastId || 0) },
     }).then(function (r) {
+      if (sseToken !== token) { cancelStream(r.body); return; }
+      if (r.status === 401 || r.status === 403) {
+        cancelStream(r.body);
+        rehandshake('事件流凭据失效——重新要票');
+        return;
+      }
       if (!r.ok) throw new Error('HTTP ' + r.status);
-      var reader = r.body.getReader();
+      token.reader = r.body.getReader();
+      // 首块看门狗：响应头到了但首块迟迟不来（流被中间层挂住）同样按失败重排。
+      token.watchdog = setTimeout(function () { sseFail(token, '事件流首块超时', false); }, CONNECT_TIMEOUT_MS);
       var decoder = new TextDecoder();
       var buf = '';
       var cur = null; // {event, id, data[]}
@@ -313,31 +661,27 @@
         }
       }
       function pump() {
-        reader.read().then(function (chunk) {
-          if (chunk.done) {
-            bridge.sseReady = false;
-            emit('bridge', { step: 'sse', state: 'fail', reason: '事件流关闭' });
-            return;
-          }
+        token.reader.read().then(function (chunk) {
+          if (!token.alive) return; // 已被新一轮取代——静默退出
+          if (token.watchdog !== null) { clearTimeout(token.watchdog); token.watchdog = null; }
+          bridge.sseLastRx = Date.now();
+          if (chunk.done) { sseFail(token, '事件流关闭', false); return; }
           if (!bridge.sseReady) {
             bridge.sseReady = true;
+            bridge.sseReadyAt = Date.now();
             step('sse', 'ok');
+            maybeRecovered();
           }
           buf += decoder.decode(chunk.value, { stream: true });
           var lines = buf.split('\n');
           buf = lines.pop();
           lines.forEach(function (l) { handleLine(l.replace(/\r$/, '')); });
           pump();
-        }).catch(function () {
-          bridge.sseReady = false;
-          emit('bridge', { step: 'sse', state: 'fail', reason: '事件流读取失败' });
-        });
+        }).catch(function () { sseFail(token, '事件流读取失败', false); });
       }
       pump();
     }).catch(function (e) {
-      bridge.sseReady = false;
-      bridge.failReason = '事件流连接失败: ' + (e && e.message || e);
-      step('sse', 'fail');
+      sseFail(token, '事件流连接失败: ' + errText(e), false);
     });
   }
 
@@ -429,13 +773,19 @@
     renderSection(sectionId);
   }
 
+  // 顶栏状态灯：裁决只看传输态（ticketed / credential / wsReady / sseReady）
+  // + 终止态标记——failReason 非空 = 已停止自动重试，未就绪的步一律红；
+  // 否则黄（等待 / 恢复中）。此前按 failReason 文本前缀猜哪一步红（换句
+  // 文案灯就错位），且握手超时不置 failReason = 四灯全黄无任何红。
   function paintBridge(bar) {
     clear(bar);
+    var dead = !!bridge.failReason;
+    var state = function (ok) { return ok ? 'ok' : (dead ? 'fail' : 'wait'); };
     var steps = [
-      ['票据', bridge.phase !== 'boot' && bridge.phase !== 'handshake' ? 'ok' : 'wait'],
-      ['兑换', bridge.credential ? 'ok' : (bridge.phase === 'exchanged' && bridge.failReason ? 'fail' : 'wait')],
-      ['会话', bridge.wsReady ? 'ok' : (bridge.failReason && bridge.failReason.indexOf('WS') === 0 ? 'fail' : 'wait')],
-      ['事件流', bridge.sseReady ? 'ok' : 'wait'],
+      ['票据', state(bridge.ticketed)],
+      ['兑换', state(bridge.credential !== null)],
+      ['会话', state(bridge.wsReady)],
+      ['事件流', state(bridge.sseReady)],
     ];
     steps.forEach(function (s) {
       bar.appendChild(h('span', { class: 'gc-step', 'data-state': s[1], title: s[0] }, [
@@ -443,8 +793,20 @@
         document.createTextNode(s[0]),
       ]));
     });
+    if (bridge.recover !== null) {
+      bar.appendChild(h('span', {
+        class: 'gc-step gc-step-text', 'data-state': 'wait', title: bridge.recover, text: '↻ ' + bridge.recover,
+      }));
+    }
     if (bridge.failReason) {
-      bar.appendChild(h('span', { class: 'gc-step', 'data-state': 'fail', text: bridge.failReason }));
+      bar.appendChild(h('span', {
+        class: 'gc-step gc-step-text', 'data-state': 'fail', title: bridge.failReason, text: bridge.failReason,
+      }));
+      // 宿主 shell 没有刷新钮——终止态自带重试入口（预算重置后再走一轮握手）。
+      bar.appendChild(h('button', {
+        class: 'gc-btn gc-bridge-retry', text: '重试',
+        onclick: function () { startHandshake(true); },
+      }));
     }
   }
 
@@ -667,8 +1029,10 @@
       clear(healthKv);
       var e = engineOf(snapshot());
       healthKv.appendChild(kvList([
-        ['票据握手', bridge.credential ? badge('已收到', 'ok') : badge('等待宿主 shell', 'warn')],
-        ['凭据兑换', bridge.credential ? badge('已兑换（12h 作用域凭据）', 'ok') : badge('未兑换', 'warn')],
+        ['票据握手', bridge.ticketed ? badge('已收到', 'ok')
+          : badge(bridge.failReason ? '要票失败（已停止自动重试）' : '等待宿主 shell', bridge.failReason ? 'danger' : 'warn')],
+        ['凭据兑换', bridge.credential ? badge('已兑换（12h 作用域凭据，掉线重连时自动换票）', 'ok')
+          : badge('未兑换', bridge.failReason ? 'danger' : 'warn')],
         ['作用域会话', bridge.wsReady ? badge('已建立', 'ok') : badge('未建立', 'warn')],
         ['会话绑定', bridge.whoami
           ? (bridge.whoami.plugin === PLUGIN
@@ -676,6 +1040,9 @@
               : badge('绑定异常', 'danger'))
           : badge('自证中', 'warn')],
         ['事件流', bridge.sseReady ? badge('在线（seq=' + bridge.sseLastId + '）', 'ok') : badge('离线', 'warn')],
+        ['桥接自愈', bridge.recover !== null
+          ? badge('恢复中：' + bridge.recover, 'warn')
+          : (bridge.failReason ? badge('已停止自动重试（顶栏可点重试）', 'danger') : badge('正常', 'ok'))],
         ['急停闸', snapshot() && snapshot().emergency ? badge('冻结中', 'danger') : badge('正常', 'ok')],
         ['数据集', e && e.dataset ? badge(e.dataset.state + (e.dataset.match_over ? '（边界过）' : ''), e.dataset.state === 'live' ? 'ok' : 'plan') : '—'],
         ['运行时长', fmtUptime(st ? st.uptime_secs : null)],
@@ -983,6 +1350,10 @@
         ]));
         if (!pollTimer) {
           pollTimer = setInterval(function () {
+            // 分区切走自停：页内导航不重载文档，切走后扫描卡已不在文档里，
+            // 不自停 = 扫描期间每 2s 一次空调用跑到扫描结束（切回来是新分区
+            // 实例，paintScan 自带新拍）。
+            if (!document.body.contains(scanCard)) { clearInterval(pollTimer); pollTimer = null; return; }
             refreshStatus().then(function () {
               var e2 = engineOf(snapshot());
               paintAll(e2);
@@ -6272,15 +6643,21 @@
     // 滤掉，不构成「调用→事件→再调用」环；探测是定时器驱动（不在事件
     // 监听里发起调用）。读详情或已翻页时不重拉（阅读不被打断），改徽标
     // 催手动查询；否则去抖 400ms 重拉。 ----
+    // 单飞：ws ok 步进每次会话重连都会重放（断线自愈 = onWsReady 再回调一
+    // 次）——不设闸 = 每重连一次多挂一个 5s 拍，探测流量随重连次数倍增。
+    var tick = null;
     onWsReady(function () {
       reload().catch(function () { /* ignore */ });
-      var tick = setInterval(function () {
-        if (!document.body.contains(ledgerCard)) {
-          clearInterval(tick); // 分区已切走——自停（切回来是新分区实例，自带新拍）
-          return;
-        }
-        pollGrowth();
-      }, 5000);
+      if (tick === null) {
+        tick = setInterval(function () {
+          if (!document.body.contains(ledgerCard)) {
+            clearInterval(tick); // 分区已切走——自停（切回来是新分区实例，自带新拍）
+            tick = null;
+            return;
+          }
+          pollGrowth();
+        }, 5000);
+      }
     });
     var pendingReload = null;
     function onGrowth() {
@@ -6373,7 +6750,16 @@
   function boot() {
     applyTheme();
     renderShell(parseSection());
-    handshake();
+    // 回到前台：终止态自动开新一轮（预算重置——人回来看 = 该再试）；非终止
+    // 态立即补一拍心跳 + 事件流静默检查——睡眠唤醒 / 切网后的半开连接不等
+    // 下一个心跳周期（后台页签定时器被浏览器限频，心跳拍可能迟到分钟级）。
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) return;
+      if (bridge.failReason) { startHandshake(true); return; }
+      hbLast = 0;
+      heartbeatTick();
+    });
+    startHandshake(true);
   }
 
   // 页内分区导航契约（宿主壳探测：GCUI.navigate 在场且返回 true = 页内

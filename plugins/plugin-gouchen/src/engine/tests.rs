@@ -109,26 +109,17 @@ fn leak_host_with(llm: Option<FakeLlmFn>, secret: Option<FakeSecretFn>) -> &'sta
 static ENV_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 struct TestEnv {
+    _guard: crate::testutil::TempDir,
     base: PathBuf,
     config_dir: PathBuf,
     data_dir: PathBuf,
     scan_root: PathBuf,
 }
 
-impl Drop for TestEnv {
-    fn drop(&mut self) {
-        // 扫描线程已join-less（自持线程）——用例等待完成态后才 drop，文件无
-        // 占用；Windows 下防御性 best-effort 清理（失败留残骸不炸用例）。
-        let _ = std::fs::remove_dir_all(&self.base);
-    }
-}
-
 fn make_env(config_json: Option<&str>) -> TestEnv {
-    let base = std::env::temp_dir().join(format!(
-        "gouchen-eng-{}-{}",
-        std::process::id(),
-        ENV_SEQ.fetch_add(1, Ordering::SeqCst)
-    ));
+    let guard =
+        crate::testutil::TempDir::new("eng", ENV_SEQ.fetch_add(1, Ordering::SeqCst) as u128);
+    let base = guard.to_path_buf();
     let config_dir = base.join("config");
     let data_dir = base.join("data");
     let scan_root = base.join("www");
@@ -197,6 +188,7 @@ fn make_env(config_json: Option<&str>) -> TestEnv {
         std::fs::write(config_dir.join("config.json"), c).unwrap();
     }
     TestEnv {
+        _guard: guard,
         base,
         config_dir,
         data_dir,
@@ -2168,9 +2160,11 @@ fn startup_notes_surface_corrupt_issue_file() {
 /// 归档代戳单调递增且跳过占用槽位（同毫秒顺延）。
 #[test]
 fn archive_slot_is_monotonic_and_skips_occupied() {
-    let dir = std::env::temp_dir().join(format!("gouchen-eng-slot-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    // 守卫托管临时目录（断言 panic 也不留残骸）；中部有意清空目录验证
+    // 「空目录 / 目录缺席直取」——guard 存活到用例结束，drop 时 NotFound
+    // 已删即静默。
+    let dir =
+        crate::testutil::TempDir::new("eng-slot", ENV_SEQ.fetch_add(1, Ordering::SeqCst) as u128);
     let now = 1_700_000_000_000u64;
     for s in [now, now + 1, now + 3] {
         std::fs::create_dir_all(dir.join(s.to_string())).unwrap();
@@ -2183,7 +2177,7 @@ fn archive_slot_is_monotonic_and_skips_occupied() {
         "未占用直取（顺延只在撞占用时发生）"
     );
     assert_eq!(next_archive_slot(&dir, now + 100), now + 100, "未占用直取");
-    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&*dir).unwrap();
     assert_eq!(next_archive_slot(&dir, now), now, "空目录直取");
     assert_eq!(next_archive_slot(&dir, now), now, "目录缺席直取");
 }

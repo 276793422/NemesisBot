@@ -4,14 +4,13 @@ use super::*;
 use crate::model::{CoreFields, JudgeMeta, source_kind, verdict};
 use std::fs;
 
-fn temp_root(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "gouchen-store-{tag}-{}-{}",
-        std::process::id(),
-        crate::timeutil::now_ms()
-    ));
-    fs::create_dir_all(&d).unwrap();
-    d
+fn temp_root(tag: &str) -> crate::testutil::TempDir {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    // uniq 用进程内序号（并行线程同毫秒也不撞）；pid 已由守卫拼进路径。
+    crate::testutil::TempDir::new(
+        &format!("store-{tag}"),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as u128,
+    )
 }
 
 fn sample_record(issue_id: &str, v: &str) -> AnalysisRecord {
@@ -1071,7 +1070,6 @@ fn target_store_without_local_anchor_is_reseeded() {
     let (ok, note) = TargetStore::load(&tpath);
     assert!(note.is_none());
     assert_eq!(ok.roster().len(), 1);
-    fs::remove_dir_all(&root).ok();
 }
 
 // ---------------------------------------------------------------------------
@@ -1117,8 +1115,6 @@ fn recon_store_roundtrip_absent_and_corrupt() {
     // 破损单读 honest Err（快照消费是 diff 决策面——坏数据比没数据危险）。
     let e = ReconStore::load(&dir, "rec-bad").unwrap_err();
     assert!(e.contains("快照解析失败"), "{e}");
-
-    fs::remove_dir_all(&root).ok();
 }
 
 /// 探测报告存储：触帽 200 行裁剪（史册保最新、最新文件权威）+ 破损史册
@@ -1166,8 +1162,6 @@ fn probe_store_history_cap_and_skipped_lines() {
     fs::write(dir.join("tgt-1.json"), "{bad").unwrap();
     let e = ProbeStore::latest(&dir, "tgt-1").unwrap_err();
     assert!(e.contains("探测报告解析失败"), "{e}");
-
-    fs::remove_dir_all(&root).ok();
 }
 
 // ---------------------------------------------------------------------------
@@ -1221,7 +1215,6 @@ fn flag_store_roundtrip_state_vocab_and_list() {
     );
     assert_eq!(notes.len(), 1, "破损文件进注记");
     assert!(notes[0].contains("flg-bad"), "{}", notes[0]);
-    fs::remove_dir_all(&root).ok();
 }
 
 /// ChannelStore：缺席 = 缺省档（未配置单一形态）；round-trip；破损 loud。
@@ -1252,5 +1245,4 @@ fn channel_store_absent_default_roundtrip_and_corrupt_loud() {
     fs::write(&path, "{bad").unwrap();
     let e = ChannelStore::load(&path).unwrap_err();
     assert!(e.contains("提交通道解析失败"), "{e}");
-    fs::remove_dir_all(&root).ok();
 }
