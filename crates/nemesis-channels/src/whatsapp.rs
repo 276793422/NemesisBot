@@ -266,7 +266,10 @@ impl WhatsAppChannel {
                                     degraded = false;
                                 }
 
-                                match nemesis_utils::http_cap::read_json_capped(
+                                // BUG-20261208-066：泛型 T 用法不可推断，恢复迁移丢失的 turbofish。
+                                match nemesis_utils::http_cap::read_json_capped::<
+                                    Vec<WhatsAppInboundMessage>,
+                                >(
                                     resp,
                                     // BUG-20261207-042：批量拉取端点走 16MB 帽
                                     // （轮询间隙积压消息一次交付，4MB 通用帽会

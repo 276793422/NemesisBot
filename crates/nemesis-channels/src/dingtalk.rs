@@ -598,9 +598,11 @@ impl DingTalkChannel {
                 {
                     Ok(resp) => {
                         if resp.status().is_success() {
-                            if let Ok(body) = nemesis_utils::http_cap::read_json_capped(
-                                resp,
-                                crate::base::API_JSON_BODY_CAP,
+                            // BUG-20261208-066：泛型 T 用法不可推断，恢复迁移丢失的 turbofish。
+                            if let Ok(body) = nemesis_utils::http_cap::read_json_capped::<
+                                serde_json::Value,
+                            >(
+                                resp, crate::base::API_JSON_BODY_CAP
                             )
                             .await
                             {

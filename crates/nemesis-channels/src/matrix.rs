@@ -513,7 +513,10 @@ impl Channel for MatrixChannel {
                             .await
                         {
                             Ok(r) if r.status().is_success() => {
-                                match nemesis_utils::http_cap::read_json_capped(
+                                // BUG-20261208-066：泛型 T 用法不可推断，恢复迁移丢失的 turbofish。
+                                match nemesis_utils::http_cap::read_json_capped::<
+                                    serde_json::Value,
+                                >(
                                     r,
                                     crate::base::MATRIX_SYNC_BODY_CAP,
                                 )
