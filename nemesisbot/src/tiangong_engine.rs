@@ -34,12 +34,14 @@
 //! 仓内内联测试纪律合法形态）。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use nemesis_config::knowledge::{
-    KnowledgePair, TiangongConfig, load_knowledge_config, path_components_prefix_of,
+    KnowledgeConfig, KnowledgePair, TiangongConfig, load_knowledge_config,
+    path_components_prefix_of,
 };
 use nemesis_prompts::tiangong as prompts;
 use serde::{Deserialize, Serialize};
@@ -104,6 +106,11 @@ pub(crate) const IGNORE_DIRS: &[&str] = &[
     "cmake-build-debug",
     "cmake-build-release",
     ".build",
+    // Go 构建缓存（GOCACHE 显式指到仓内时的惯用名，两种形态都收——
+    // 与 __pycache__/.gradle 同族；SCSDK 真仓实证：.gocache 哈希分片
+    // 一度吃光盘点记录配额）。
+    ".gocache",
+    "gocache",
 ];
 
 /// 确定性 ignore 黑名单——**文件名**（锁文件与系统杂物；生成物按
@@ -210,8 +217,16 @@ const INVENTORY_CHUNK_CAP_CHARS: usize = 16_000;
 /// 防全量文件行撑爆分片）。
 const INVENTORY_FILE_HINT_MAX: usize = 8;
 /// 盘点清单入 meta 的目录条目上限（防大仓库撑爆 meta.json；超限截断存
-/// 摘要+计数，计划 §二）。
+/// 摘要+计数，计划 §二）。**全量裁决走 sidecar**（[`InventorySidecar`]），
+/// 本上限只是 meta 投影的展示界。
 const INV_META_MAX_DIRS: usize = 512;
+/// 盘点裁决 sidecar 文件名（与 meta 同住 info_root；全量裁决真相源）。
+const INVENTORY_SIDECAR_FILE: &str = "tiangong.inventory.json";
+/// 运行留痕目录保留份数（同 pair 前缀；镜像备份保留策略）。
+const RUN_JOURNAL_KEEP: usize = 5;
+/// 运行留痕 kind 词表（`RunJournal::open` 调用点的三个静态字面量；
+/// `run_dir_belongs_to` 归属判定消费——漂移时此处必须同步）。
+const RUN_KINDS: [&str; 3] = ["full", "incremental", "resume"];
 /// 树枚举条目硬上限（防御异常巨树；触顶截断 + 注记）。
 const MAX_TREE_ENTRIES: usize = 100_000;
 /// 树枚举深度上限（防御符号链接环；symlink 目录不下钻）。
@@ -222,8 +237,14 @@ const AGG_FILE_CAP_BYTES: usize = 8 * 1024;
 const AGG_TOTAL_CAP_BYTES: usize = 32 * 1024;
 /// 子目录 TIANGONG.md 单份字节上限。
 const CHILD_DOC_CAP_BYTES: usize = 16 * 1024;
-/// 子目录 TIANGONG.md 总量字节上限。
-const CHILD_DOC_TOTAL_CAP: usize = 48 * 1024;
+/// 子目录 TIANGONG.md 总量字节上限。96K（2026-12-08 内容质量批：48K 按
+/// 字典序硬断在真实仓库把枢纽页饿穿——`crates/` 56 个 crate 只喂到前
+/// 19 个，27 个被模型写成「留白——详情待整理」）。超限不再整份丢弃，
+/// 改为每份缩水保底（[`CHILD_DOC_SLICE_MIN`]）。
+const CHILD_DOC_TOTAL_CAP: usize = 96 * 1024;
+/// 缩水保底下限（字节）：子页数极多时每份至少喂开头这么多字节——
+/// 开头一两行足以让模型知道该子目录有材料在，不再编「材料未提供」。
+const CHILD_DOC_SLICE_MIN: usize = 512;
 /// 单份伴生摘要进综合材料的字符上限（防长摘要撑爆综合输入）。
 const SUMMARY_IN_SYNTH_CAP: usize = 6_000;
 /// meta 历史条数上限（计划 §四 history[≤20]）。
@@ -238,7 +259,10 @@ pub const META_FILE_NAME: &str = "tiangong.meta.json";
 /// thinking + JSON 余量）。
 const MAX_TOKENS_INVENTORY: u32 = 16_384;
 const MAX_TOKENS_FILE_SUMMARY: u32 = 1024;
-const MAX_TOKENS_DIR_SYNTHESIS: u32 = 2048;
+/// 目录综合输出预算。4096（2026-12-08 内容质量批：2048 在宽目录上把
+/// 19 篇枢纽页写到一半截断——CJK 密集输出 2048 token ≈ 1400 字，宽
+/// 目录要点讲不完。预算是上限不是目标，窄目录页照旧提前收笔不烧钱）。
+const MAX_TOKENS_DIR_SYNTHESIS: u32 = 4096;
 const MAX_TOKENS_ROOT_SYNTHESIS: u32 = 4096;
 
 // ── 状态机（计划 §四：idle → inventorying → summarizing → bottom_round →
@@ -416,6 +440,63 @@ pub struct InventoryMeta {
     pub total_dirs: usize,
 }
 
+/// 盘点裁决 sidecar（`tiangong.inventory.json`，与 meta 同住 info_root）。
+/// **全量裁决落盘**——meta.inventory 只保留 [`INV_META_MAX_DIRS`] 条做
+/// 界面投影，Phase 2 摘要/增量 stale 收敛/续跑一律消费本文件（SCSDK
+/// 真仓实证：1982 目录全树裁决被 512 条落盘剪裁丢掉 74%，垃圾目录
+/// 排序靠前吃光配额，vendor/项目子树裁决全丢、消费端防御性纳入 →
+/// 全树当源码摘要）。旧任务无 sidecar → 回落 meta.inventory（向后兼容）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct InventorySidecar {
+    /// 生成该裁决时的 VCS 锚（与 meta.anchored_commit 同值；核对用）。
+    #[serde(default)]
+    pub anchored_commit: Option<String>,
+    /// 全树目录总数（= meta.inventory.total_dirs）。
+    #[serde(default)]
+    pub total_dirs: usize,
+    /// **全量**裁决清单（不设上限）。
+    #[serde(default)]
+    pub dirs: Vec<DirClass>,
+}
+
+/// sidecar 落盘（原子写；失败上抛——Phase 1 收尾处转 fail，诚实停车）。
+fn write_inventory_sidecar(info_root: &Path, sidecar: &InventorySidecar) -> Result<(), String> {
+    let path = info_root.join(INVENTORY_SIDECAR_FILE);
+    let json = serde_json::to_string_pretty(sidecar).map_err(|e| e.to_string())?;
+    nemesis_utils::write_file_atomic(&path.to_string_lossy(), json.as_bytes(), 0o600)
+}
+
+/// sidecar 摘除（best-effort；full 重置后清除陈旧裁决，防「meta 已空而
+/// sidecar 还带着上一代裁决」的错配窗口）。
+fn remove_inventory_sidecar(info_root: &Path) {
+    let path = info_root.join(INVENTORY_SIDECAR_FILE);
+    if path.exists() && !nemesis_utils::fsutil::remove_file_resilient(&path) {
+        tracing::warn!(
+            "[Tiangong] 陈旧盘点 sidecar 清理失败（{}）——留待下轮",
+            path.display()
+        );
+    }
+}
+
+/// 全量盘点裁决加载（单一入口）：sidecar 在场且可解析 → 全量；否则回落
+/// meta 投影（旧任务/首次续跑兼容——此时行为与旧版一致）。
+fn load_full_inventory(info_root: &Path, meta_inv: &InventoryMeta) -> Vec<DirClass> {
+    let path = info_root.join(INVENTORY_SIDECAR_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => match serde_json::from_str::<InventorySidecar>(&raw) {
+            Ok(sc) => sc.dirs,
+            Err(e) => {
+                tracing::warn!(
+                    "[Tiangong] 盘点 sidecar 损坏（{}）: {e}——回落 meta 投影",
+                    path.display()
+                );
+                meta_inv.dirs.clone()
+            }
+        },
+        Err(_) => meta_inv.dirs.clone(),
+    }
+}
+
 /// 增量状态（B3；meta.incremental 持久形态——磁盘=真相：中断/停车后
 /// resume 幂等重放删除臂、按 resummarize−done 重算摘要窗口、受影响链
 /// 从三清单重推导）。增量开始即挂上、done 收口置 None。
@@ -480,6 +561,11 @@ pub struct TiangongMeta {
     /// 「停着」时有意义；status 投影整体序列化自动透出。
     #[serde(default)]
     pub pause_reason: Option<String>,
+    /// 本代生成对应的运行留痕目录（相对 workspace，'/' 分隔；
+    /// `<logs>/tiangong/runs/<prefix>_<ts>_<kind>`）。溯源入口：运行日志、
+    /// 盘点分片原文都在里面。续跑重开新目录（覆盖写入）。
+    #[serde(default)]
+    pub run_dir: Option<String>,
 }
 
 impl TiangongMeta {
@@ -556,6 +642,12 @@ pub trait TiangongLlmInvoker: Send + Sync {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<String, InvokerError>> + Send + 'a>,
     >;
+
+    /// 实际执行的模型名（运行留痕用——裁决/摘要是哪个模型产的要可回查）。
+    /// 调用器说不准 → None（留痕落引擎侧展示标签）。默认 None。
+    fn model_name(&self) -> Option<String> {
+        None
+    }
 }
 
 // ── 事件（接 SSE tiangong_event；B1 内存 sink 供测试断言）──────────────
@@ -1007,23 +1099,36 @@ pub fn select_code_files(listing: &TreeListing, inventory: &[DirClass]) -> Vec<S
 /// 最近祖先裁决：从文件父目录向上找最长匹配的盘点条目（深度 0 = 根 "."，
 /// 任何实体目录裁决都压过根）；无记录 → true（防御性纳入）。
 fn dir_decided_included(file_rel: &str, decisions: &HashMap<&str, bool>) -> bool {
+    nearest_verdict(file_rel, decisions)
+        .map(|(_, inc)| inc)
+        .unwrap_or(true)
+}
+
+/// 最近祖先裁决定位（选码依据溯源面）：从文件父目录向上找最长匹配的
+/// 盘点条目（深度 0 = 根 "."，任何实体目录裁决都压过根），返回
+/// (裁决目录, include)；**无任何祖先目录有盘点记录 → None**（调用方
+/// 防御性纳入——这是「盘点漏项」的信号，选码留痕单列计数）。
+fn nearest_verdict<'a>(
+    file_rel: &str,
+    decisions: &HashMap<&'a str, bool>,
+) -> Option<(&'a str, bool)> {
     let mut cur = Path::new(file_rel).parent();
-    let mut best: Option<(usize, bool)> = None;
+    let mut best: Option<(usize, &'a str, bool)> = None;
     while let Some(d) = cur {
         let rel = norm_rel(&d.to_string_lossy());
-        if let Some(&inc) = decisions.get(rel.as_str()) {
-            let depth = if rel == "." {
+        if let Some((&dir, &inc)) = decisions.get_key_value(rel.as_str()) {
+            let depth = if dir == "." {
                 0
             } else {
-                rel.split('/').count()
+                dir.split('/').count()
             };
-            if best.map(|(bd, _)| depth > bd).unwrap_or(true) {
-                best = Some((depth, inc));
+            if best.map(|(bd, _, _)| depth > bd).unwrap_or(true) {
+                best = Some((depth, dir, inc));
             }
         }
         cur = d.parent();
     }
-    best.map(|(_, inc)| inc).unwrap_or(true)
+    best.map(|(_, dir, inc)| (dir, inc))
 }
 
 // ── git 锚定与增量（计划 §三）────────────────────────────────────────
@@ -1262,6 +1367,349 @@ fn backup_dir_of(workspace: &Path) -> PathBuf {
     workspace.join("logs").join("tiangong").join("backups")
 }
 
+/// 运行留痕根目录（`<workspace>/logs/tiangong/runs/`；与 backups 同域，
+/// logs_sweeper 白名单域外，引擎自管保留 5 份）。
+fn runs_dir_of(workspace: &Path) -> PathBuf {
+    workspace.join("logs").join("tiangong").join("runs")
+}
+
+/// 运行留痕目录名前缀（同 pair 归组；与备份同源 sanitize）。
+fn run_dir_prefix(code_root_label: &str) -> String {
+    nemesis_utils::sanitize_path_segment(code_root_label)
+}
+
+/// 留痕目录名归属判定（严格形态，`backup_belongs_to` 同族纪律）：引擎
+/// 产物名恒为 `{prefix}_{ts}_{kind}`，ts 恒为 `%Y%m%d-%H%M%S%.3f`
+/// （8 位日期 + `-` + 6 位时刻 + `.` + 3 位毫秒），kind ∈ [`RUN_KINDS`]。
+/// 裸 `starts_with(prefix_)` 会被 sanitize 前缀碰撞打穿——code root
+/// `D:\work` 与 `D:\work\x` 的 sanitize 前缀 `D__work` 是 `D__work_x_…`
+/// 的真前缀，prune 会把邻库留痕簿计数进来一起删（备份面 2026-12-04
+/// 第三轮自查同源缺陷：清单误归属/prune 跨项目误删）。
+fn run_dir_belongs_to(name: &str, prefix: &str) -> bool {
+    let Some(rest) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some(ts_kind) = rest.strip_prefix('_') else {
+        return false;
+    };
+    let Some(sep) = ts_kind.find('_') else {
+        return false;
+    };
+    let (ts, kind) = (&ts_kind[..sep], &ts_kind[sep + 1..]);
+    let b = ts.as_bytes();
+    b.len() == 19
+        && b[8] == b'-'
+        && b[15] == b'.'
+        && b[..8].iter().all(u8::is_ascii_digit)
+        && b[9..15].iter().all(u8::is_ascii_digit)
+        && b[16..].iter().all(u8::is_ascii_digit)
+        && RUN_KINDS.contains(&kind)
+}
+
+/// base → target 相对路径标签（'/' 分隔；越出 base 回落 Err——调用方降级
+/// 用绝对路径原文）。
+fn pathdiff_rel(base: &Path, target: &Path) -> Result<String, ()> {
+    target
+        .strip_prefix(base)
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+        .map_err(|_| ())
+}
+
+/// 运行留痕目录清理：同前缀保留最近 [`RUN_JOURNAL_KEEP`] 个（目录名内嵌
+/// ts → 字典序即时间序；镜像 prune_backups 语义，对象是目录）。候选过滤
+/// 走 [`run_dir_belongs_to`] 严格形态（裸前缀会被 sanitize 碰撞打穿，
+/// 跨 pair 误删邻库留痕）。
+fn prune_run_dirs(runs_root: &Path, prefix: &str, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(runs_root) else {
+        return;
+    };
+    let mut names: Vec<String> = rd
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| run_dir_belongs_to(n, prefix))
+        .collect();
+    names.sort();
+    names.reverse();
+    for stale in names.into_iter().skip(keep) {
+        let p = runs_root.join(&stale);
+        if !nemesis_utils::fsutil::remove_dir_all_resilient(&p) {
+            tracing::warn!(
+                "[Tiangong] 旧运行留痕目录清理失败（{}）——留待下轮",
+                p.display()
+            );
+        }
+    }
+}
+
+/// RunStart 的配置快照（排查「为什么到 N 个就停」「并发多少」不必回翻
+/// config——留痕自描述）。
+#[derive(Debug, Serialize)]
+struct RunCfg {
+    max_files_per_run: u64,
+    concurrency: usize,
+    file_retry: usize,
+    single_file_read_cap_bytes: u64,
+}
+
+impl RunCfg {
+    fn of(cfg: &TiangongConfig) -> Self {
+        Self {
+            max_files_per_run: cfg.max_files_per_run,
+            concurrency: cfg.concurrency,
+            file_retry: cfg.file_retry,
+            single_file_read_cap_bytes: cfg.single_file_read_cap_bytes,
+        }
+    }
+}
+
+/// 增量画像（三清单规模；清单本体住 meta.incremental、done 收口即摘——
+/// 留痕是 done 之后「这次增量动了多大面」的唯一回查面）。
+#[derive(Debug, Serialize)]
+struct IncrementalBrief {
+    base_commit: String,
+    target_commit: String,
+    resummarize: usize,
+    delete: usize,
+    touch: usize,
+}
+
+impl IncrementalBrief {
+    fn of(inc: &IncrementalState) -> Self {
+        Self {
+            base_commit: inc.base_commit.clone(),
+            target_commit: inc.target_commit.clone(),
+            resummarize: inc.resummarize.len(),
+            delete: inc.delete.len(),
+            touch: inc.touch.len(),
+        }
+    }
+}
+
+/// 运行留痕事件（JSONL 逐行；`at` 由 [`RunJournal::log`] 统一注入）。
+/// `op` 名即 serde 变体名（PascalCase）。
+#[derive(Debug, Serialize)]
+#[serde(tag = "op")]
+enum JournalEvent {
+    /// 任务启动（一次 run_task 调用 = 一条）。
+    RunStart {
+        kind: &'static str,
+        code_root: String,
+        info_root: String,
+        model: String,
+        /// 上一棒留痕目录（续跑/增量的回链；首次或盘上 meta 无记录 = 无键）。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prev_run: Option<String>,
+        cfg: RunCfg,
+    },
+    /// 版本锚定（meta 装配后：本轮产出对应哪个 commit；增量带画像）。
+    Anchor {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
+        dirty: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        incremental: Option<IncrementalBrief>,
+    },
+    /// 相位推进（set_phase 单点注入；from = 前值原文）。
+    Phase { from: String, to: String },
+    /// full 前备份落位（覆盖性破坏的回退面在哪）。
+    Backup { file: String, version_before: u64 },
+    /// 目录树枚举画像（盘点输入面；truncated = 触顶截断，截掉的部分
+    /// 既不进盘点也不进知识库）。
+    TreeListed {
+        dirs: usize,
+        files: usize,
+        truncated: bool,
+    },
+    /// 盘点分片：一次分片的调用画像（attempts = 实际尝试次数；原文另存
+    /// `inventory/chunk_NN.user.txt` + `chunk_NN.attemptK.response.txt`）。
+    InventoryChunk {
+        idx: usize,
+        total: usize,
+        dirs_in: usize,
+        attempts: usize,
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        duration_ms: u128,
+    },
+    /// 盘点收口：shown = 送给模型的目录数；missing = 模型没给裁决的目录
+    /// 数（漏裁信号——其下文件按最近祖先裁决/无记录防御性纳入）。
+    InventoryDone {
+        total_dirs: usize,
+        include: usize,
+        exclude: usize,
+        shown: usize,
+        missing: usize,
+        sidecar_written: bool,
+    },
+    /// Phase 2 选码：树内文件数 / 盘点裁决选中数 / 本窗口待做数 /
+    /// 孤儿伴生清扫数 / 无任何祖先盘点记录的纳入数（防御性纳入信号）。
+    /// 逐文件依据另存 `selected_files.txt`（文件 ← 裁决目录）。
+    SelectFiles {
+        tree_files: usize,
+        selected: usize,
+        jobs: usize,
+        orphans_swept: usize,
+        undecided: usize,
+    },
+    /// 单文件摘要成功（重试次数 + 墙钟 + 摘要字符数；模型响应本体 = 伴生 `.md`）。
+    FileDone {
+        path: String,
+        attempts: usize,
+        duration_ms: u128,
+        /// 摘要正文字符数（含截断疑似标注后的最终形态）。
+        chars: usize,
+    },
+    /// 单文件失败进 gap（原因原文）。
+    FileGap { path: String, reason: String },
+    /// 目录综合成功（墙钟；产物 = 该目录 TIANGONG.md）。子目录喂入
+    /// 三计数 + 输出字符数 + 引擎是否追加了导航节（2026-12-08 内容
+    /// 质量批：枢纽页输入缩水/输出截断的可溯源面）。
+    Synth {
+        dir: String,
+        duration_ms: u128,
+        /// 直接子目录总数（含无子页的）。
+        children_total: usize,
+        /// 盘上有子页、进了材料的子目录数。
+        children_paged: usize,
+        /// 被缩水截取的子页数（0 = 全文喂入）。
+        children_clipped: usize,
+        /// 产物字符数（含引擎追加的导航节）。
+        output_chars: usize,
+        /// 引擎是否追加了「## 子目录」导航节。
+        listing_appended: bool,
+    },
+    /// 引擎删了东西（伴生/目录文档；逐条清单另存
+    /// `removed-<reason>.txt`——「某个 .md 怎么没了」的回查面）。
+    Removed { reason: &'static str, count: usize },
+    /// 停车/收口（status 原文；reason 仅 fail/stall/可解释停车带）。
+    Stop {
+        status: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// 任务完成收口（版本 + 台账口径）。
+    Done {
+        version: u64,
+        files_done: usize,
+        gap: usize,
+        mode: &'static str,
+    },
+}
+
+/// 逐事件 JSONL 行（时间戳在信封层，不污染各事件字段）。
+#[derive(Debug, Serialize)]
+struct JournalLine<'a> {
+    at: String,
+    #[serde(flatten)]
+    ev: &'a JournalEvent,
+}
+
+/// 运行留痕写入器（best-effort：留痕任何失败只 debug 记账，绝不影响任务
+/// 本体——审计面不能成为可用性风险）。目录布局：
+/// `<runs>/<prefix>_<ts>_<kind>/journal.jsonl`（事件链，一行一事件）+
+/// `inventory/chunk_NN.user.txt` + `inventory/chunk_NN.attemptK.response.txt`
+/// （盘点分片的提示词/逐次模型响应原文——裁决溯源的第一现场）+
+/// `selected_files.txt`（选码依据：文件 ← 裁决目录）+
+/// `removed-<reason>.txt`（引擎删除清单）。
+///
+/// 「每一步的输入输出去哪查」：盘点 = 本目录原文；单文件摘要的响应 =
+/// 伴生 `.md`、综合的响应 = `TIANGONG.md`（产物即响应）；两者的提示词
+/// 由源文件/伴生确定性拼装（锚 commit 在 meta，可复现）——不重复落盘
+/// （C 盘纪律：留痕体量有界，只存别处没有的现场）。
+struct RunJournal {
+    dir: PathBuf,
+    file: StdMutex<Option<std::fs::File>>,
+}
+
+impl RunJournal {
+    /// 打开（目录创建失败/文件打不开 = 留痕禁用 + WARN，不拦任务）。
+    fn open(workspace: &Path, code_root_label: &str, kind: &'static str) -> Self {
+        let runs_root = runs_dir_of(workspace);
+        let prefix = run_dir_prefix(code_root_label);
+        let ts = chrono::Local::now().format("%Y%m%d-%H%M%S%.3f");
+        let dir = runs_root.join(format!("{prefix}_{ts}_{kind}"));
+        let file = std::fs::create_dir_all(dir.join("inventory"))
+            .and_then(|()| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("journal.jsonl"))
+            })
+            .map_err(|e| e.to_string());
+        if let Err(e) = &file {
+            tracing::warn!(
+                "[Tiangong] 运行留痕目录不可用（{}）: {e}——本次运行不留痕",
+                dir.display()
+            );
+        }
+        if file.is_ok() {
+            prune_run_dirs(&runs_root, &prefix, RUN_JOURNAL_KEEP);
+        }
+        Self {
+            dir,
+            file: StdMutex::new(file.ok()),
+        }
+    }
+
+    /// 相对 workspace 的展示路径（meta.run_dir 存这个；'/' 分隔）。
+    fn rel_label(&self, workspace: &Path) -> String {
+        pathdiff_rel(workspace, &self.dir)
+            .unwrap_or_else(|_| self.dir.to_string_lossy().into_owned())
+    }
+
+    /// 追加事件（best-effort）。
+    fn log(&self, ev: JournalEvent) {
+        let Ok(mut slot) = self.file.lock() else {
+            return;
+        };
+        let Some(f) = slot.as_mut() else {
+            return;
+        };
+        let line = JournalLine {
+            at: chrono::Utc::now().to_rfc3339(),
+            ev: &ev,
+        };
+        match serde_json::to_string(&line) {
+            Ok(mut s) => {
+                s.push('\n');
+                if let Err(e) = f.write_all(s.as_bytes()).and_then(|()| f.flush()) {
+                    tracing::debug!("[Tiangong] 留痕写入失败（{}）: {e}", self.dir.display());
+                }
+            }
+            Err(e) => tracing::debug!("[Tiangong] 留痕序列化失败: {e}"),
+        }
+    }
+
+    /// 原文附件（盘点分片提示词/模型响应；best-effort）。
+    fn note_raw(&self, rel: &str, content: &str) {
+        let abs = self.dir.join(rel);
+        if let Some(parent) = abs.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            tracing::debug!("[Tiangong] 留痕附件目录创建失败: {e}");
+            return;
+        }
+        if let Err(e) = std::fs::write(&abs, content) {
+            tracing::debug!("[Tiangong] 留痕附件写入失败（{}）: {e}", abs.display());
+        }
+    }
+}
+
+/// 删除清单留痕（Removed 事件 + 逐条附件 `removed-<reason>.txt`；空清单
+/// 不留——幂等重放的第二次本就为空，不造「删了 0 个」的噪声行）。
+fn journal_removed(journal: &RunJournal, reason: &'static str, removed: &[String]) {
+    if removed.is_empty() {
+        return;
+    }
+    journal.note_raw(&format!("removed-{reason}.txt"), &removed.join("\n"));
+    journal.log(JournalEvent::Removed {
+        reason,
+        count: removed.len(),
+    });
+}
+
 /// info_root 是否有内容（空库 = 首次生成，无备份对象）。
 fn info_root_has_content(info_root: &Path) -> bool {
     std::fs::read_dir(info_root)
@@ -1497,23 +1945,32 @@ fn zip_entry_rel_name(name: &str) -> Option<String> {
 /// 陈旧 TIANGONG.md 清扫（Phase 3 前，两模式）：live = 综合 live 目录集
 /// （full = done 目录闭包 ∪ 根；增量另含受影响链——touch 目录的文档不
 /// 被误扫）。删除失败 WARN 继续（Windows AV/索引器瞬时句柄常态；下轮
-/// 收敛）。
-fn sweep_stale_tiangong_docs(info_root: &Path, live: &BTreeSet<String>) {
+/// 收敛）。返回实际删除的文档清单（info_root 相对、'/' 分隔；运行留痕用）。
+fn sweep_stale_tiangong_docs(info_root: &Path, live: &BTreeSet<String>) -> Vec<String> {
     let mut docs: Vec<PathBuf> = Vec::new();
     collect_tiangong_docs(info_root, &mut docs);
+    let mut removed = Vec::new();
     for p in docs {
         let rel_dir = p
             .parent()
             .and_then(|d| d.strip_prefix(info_root).ok())
             .map(|d| norm_rel(&d.to_string_lossy()))
             .unwrap_or_else(|| ".".to_string());
-        if !live.contains(&rel_dir) && !nemesis_utils::fsutil::remove_file_resilient(&p) {
+        if live.contains(&rel_dir) {
+            continue;
+        }
+        if nemesis_utils::fsutil::remove_file_resilient(&p) {
+            if let Ok(rel) = p.strip_prefix(info_root) {
+                removed.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        } else {
             tracing::warn!(
                 "[Tiangong] 陈旧 TIANGONG.md 清理失败（{}）——留待下轮",
                 p.display()
             );
         }
     }
+    removed
 }
 
 fn collect_tiangong_docs(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -1544,9 +2001,10 @@ fn collect_tiangong_docs(dir: &Path, out: &mut Vec<PathBuf>) {
 /// TIANGONG.md、非 meta）剥尾缀后不在本轮选择集 → 删除。**无 git 时 full
 /// 是删除收敛的唯一兜底**（增量只覆盖 diff 看得见的删除）。枚举面不全
 /// （listing.truncated）时诚实跳过——删了可能误伤。
-/// 返回删除数。删除失败 WARN 继续。
-fn sweep_orphan_companions(info_root: &Path, selected: &BTreeSet<String>) -> usize {
-    let mut removed = 0usize;
+/// 返回实际删除的伴生对应的源文件清单（code_root 相对；运行留痕用）。
+/// 删除失败 WARN 继续。
+fn sweep_orphan_companions(info_root: &Path, selected: &BTreeSet<String>) -> Vec<String> {
+    let mut removed = Vec::new();
     let mut stack = vec![info_root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -1582,9 +2040,11 @@ fn sweep_orphan_companions(info_root: &Path, selected: &BTreeSet<String>) -> usi
                 } else {
                     format!("{dir_rel}/{src_rel}")
                 };
+                // 伴生名 → 源文件名（`.md` 尾缀已剥）；韧性删除内部已对
+                // 重试耗尽 WARN，此处不重复告警。
                 if !selected.contains(&full_rel) && nemesis_utils::fsutil::remove_file_resilient(&p)
                 {
-                    removed += 1;
+                    removed.push(full_rel);
                 }
             }
         }
@@ -1594,7 +2054,9 @@ fn sweep_orphan_companions(info_root: &Path, selected: &BTreeSet<String>) -> usi
 
 /// 增量删除臂（幂等；增量开始与 resume 都走）：旧源路径 → 伴生映射 →
 /// 韧性删除。meta done/gap 摘除由调用方按同一清单做（此处只管盘面）。
-fn remove_companions_for(info_root: &Path, olds: &[String]) {
+/// 返回实际删除的旧源路径清单（运行留痕用；幂等重放 = 第二次为空）。
+fn remove_companions_for(info_root: &Path, olds: &[String]) -> Vec<String> {
+    let mut removed = Vec::new();
     for old in olds {
         let Ok(comp) = companion_rel_for(Path::new(old)) else {
             continue;
@@ -1603,13 +2065,19 @@ fn remove_companions_for(info_root: &Path, olds: &[String]) {
         if !within_info_root(info_root, &abs) {
             continue;
         }
-        if abs.exists() && !nemesis_utils::fsutil::remove_file_resilient(&abs) {
+        if !abs.exists() {
+            continue;
+        }
+        if nemesis_utils::fsutil::remove_file_resilient(&abs) {
+            removed.push(old.clone());
+        } else {
             tracing::warn!(
                 "[Tiangong] 增量伴生删除失败（{}）——留待下轮收敛",
                 abs.display()
             );
         }
     }
+    removed
 }
 
 // ── 引擎 ─────────────────────────────────────────────────────────────────
@@ -1707,19 +2175,48 @@ impl TiangongEngine {
         self.workspace.join("config").join("config.knowledge.json")
     }
 
+    /// 全部作用域配置源（2026-12-07 知识库创建流程检查发现①作用域错配的
+    /// 引擎侧收口：此前引擎只读 main 作用域 config——天工页给已注册项目
+    /// 登记的配对写进项目镜像 home config，引擎看不见，该项目永远无法
+    /// 发车）。跨作用域生成 = main + bridge.list() 逐项目镜像 home config；
+    /// 确定性顺序：main 在前、项目按 bridge.list() 序（first-hit 语义 +
+    /// list 稳定排序）。bridge 未装配（headless / 引擎测试）= 只有 main
+    /// ——行为与旧形态逐字节一致。
+    fn scope_configs(&self) -> Vec<ScopeConfig> {
+        let mut out = vec![ScopeConfig {
+            scope: "main".to_string(),
+            scope_name: "main".to_string(),
+            cfg: load_knowledge_config(&self.config_path()),
+        }];
+        if let Some(bridge) = nemesis_web::handlers::projects::projects_bridge() {
+            for p in bridge.list() {
+                if let Some(path) = bridge.knowledge_config_path(&p.id) {
+                    out.push(ScopeConfig {
+                        scope: p.id.clone(),
+                        scope_name: p.name.clone(),
+                        cfg: load_knowledge_config(&path),
+                    });
+                }
+            }
+        }
+        out
+    }
+
     /// 装配期扫描：遗留 running（gateway 停机没走完）→ 诚实标 interrupted。
     /// 返回标记数。计划 §四「gateway 重启：运行中任务标 interrupted」。
+    /// 跨作用域（2026-12-07 发现①）：main + bridge 项目全部作用域都扫。
     pub fn mark_interrupted_on_boot(&self) -> usize {
-        let cfg = load_knowledge_config(&self.config_path());
         let mut n = 0;
-        for pair in &cfg.pairs {
-            let info = PathBuf::from(&pair.info_root);
-            if let Some(mut meta) = TiangongMeta::load(&info)
-                && meta.status == TaskStatus::Running.as_str()
-            {
-                meta.status = TaskStatus::Interrupted.as_str().to_string();
-                if meta.save(&info).is_ok() {
-                    n += 1;
+        for sc in self.scope_configs() {
+            for pair in &sc.cfg.pairs {
+                let info = PathBuf::from(&pair.info_root);
+                if let Some(mut meta) = TiangongMeta::load(&info)
+                    && meta.status == TaskStatus::Running.as_str()
+                {
+                    meta.status = TaskStatus::Interrupted.as_str().to_string();
+                    if meta.save(&info).is_ok() {
+                        n += 1;
+                    }
                 }
             }
         }
@@ -1733,59 +2230,12 @@ impl TiangongEngine {
     }
 
     /// pair 解析（计划 §六：引用键 = code_root 绝对路径；info_root 多
-    /// pair 共享 → 生成时诚实拒绝）。
+    /// pair 共享 → 生成时诚实拒绝）。跨作用域（2026-12-07 发现①）：
+    /// 在全部作用域（main + bridge 项目）里找 code_root 匹配的 pair。
     pub fn resolve_pair(&self, code_root: &str) -> Result<(KnowledgePair, TiangongConfig), String> {
-        let cfg = load_knowledge_config(&self.config_path());
-        if !cfg.enabled {
-            return Err("知识库功能未启用（config.knowledge.json enabled=false）".to_string());
-        }
-        let pair = cfg
-            .pairs
-            .iter()
-            .find(|p| same_path(&p.code_root, code_root))
-            .cloned()
-            .ok_or_else(|| format!("未找到该项目目录对应的配对（{code_root}）"))?;
-        for other in &cfg.pairs {
-            if !same_path(&other.code_root, &pair.code_root)
-                && same_path(&other.info_root, &pair.info_root)
-            {
-                return Err(format!(
-                    "知识库目录被多个配对共享（{}），生成会互相覆盖，拒绝执行",
-                    pair.info_root
-                ));
-            }
-        }
-        let code = PathBuf::from(&pair.code_root);
-        if !code.is_dir() {
-            return Err(format!("项目目录不存在或不是目录（{}）", pair.code_root));
-        }
-        // code_root↔workspace 重叠拒绝（2026-12-04 第二轮自查）：项目
-        // 目录落在工作区内或反含工作区（任一方向互为组件级前缀，含相等）
-        // → 生成枚举把 bot 自身工作区当代码扫描（config/logs/审计链/知识
-        // 库伴生全部自喂进库）。info_root ⊆ workspace 是合法形态（隔离
-        // 部署惯例，知识库住工作区里），不在此查。
-        if path_components_prefix_of(&code, &self.workspace)
-            || path_components_prefix_of(&self.workspace, &code)
-        {
-            return Err(format!(
-                "项目目录与 bot 工作区重叠（{} ↔ {}）：生成会把工作区文件扫描进知识库，项目目录必须在工作区之外",
-                pair.code_root,
-                self.workspace.display()
-            ));
-        }
-        // BUG-20261204-052：info_root 反含工作区（祖先方向，含相等）→ 拒
-        // ——full 族伴生孤儿清扫/陈旧文档清扫/恢复清空面覆盖工作区，工作区
-        // 乃至更上层的无关 .md 会被当孤儿伴生批量删除。住工作区里面（⊆）
-        // 仍是合法形态，不在此查。
-        let info = PathBuf::from(&pair.info_root);
-        if path_components_prefix_of(&info, &self.workspace) {
-            return Err(format!(
-                "知识库目录包含 bot 工作区（{} ⊇ {}）：生成/恢复的清扫面会删到工作区无关文件，知识库目录必须在 bot 工作区之外（住工作区里面合法）",
-                pair.info_root,
-                self.workspace.display()
-            ));
-        }
-        Ok((pair, cfg.tiangong.clone().unwrap_or_default()))
+        let scopes = self.scope_configs();
+        let (_, pair, cfg) = resolve_pair_from_scopes(&scopes, code_root, &self.workspace)?;
+        Ok((pair, cfg))
     }
 
     // ── 备份管理面（2026-12-04 第二轮自查）───────────────────────
@@ -1798,18 +2248,17 @@ impl TiangongEngine {
         if !dir.is_dir() {
             return Ok(Vec::new());
         }
-        let cfg = load_knowledge_config(&self.config_path());
         // 归属正算（与 zip_backup_library 同源同参：sanitize(code_root)）。
-        let prefixes: Vec<(String, String)> = cfg
-            .pairs
-            .iter()
-            .map(|p| {
-                (
+        // 跨作用域（2026-12-07 发现①）：全部作用域 pairs 都参与归属。
+        let mut prefixes: Vec<(String, String)> = Vec::new();
+        for sc in self.scope_configs() {
+            for p in &sc.cfg.pairs {
+                prefixes.push((
                     nemesis_utils::sanitize_path_segment(&p.code_root),
                     p.code_root.clone(),
-                )
-            })
-            .collect();
+                ));
+            }
+        }
         let mut out: Vec<BackupEntry> = Vec::new();
         let rd = std::fs::read_dir(&dir).map_err(|e| format!("读取备份目录失败: {e}"))?;
         for e in rd.filter_map(|e| e.ok()) {
@@ -2062,10 +2511,11 @@ impl TiangongEngine {
         };
         // stale inventory 收敛（计划 §三）：变更文件按既有盘点裁决收敛——
         // 剔除目录跳过（沿用盘点结论）；无记录新目录走确定性规则
-        //（ignore 黑名单 + 白名单命中即纳入），不补 LLM 盘点。
-        let decisions: HashMap<&str, bool> = meta
-            .inventory
-            .dirs
+        //（ignore 黑名单 + 白名单命中即纳入），不补 LLM 盘点。裁决取
+        // sidecar 全量（meta 投影有 512 上限——超限仓库的「剔除目录」
+        // 判决多半住在投影之外）。
+        let full_inv = load_full_inventory(&info_root, &meta.inventory);
+        let decisions: HashMap<&str, bool> = full_inv
             .iter()
             .map(|d| (d.path.as_str(), d.include))
             .collect();
@@ -2172,18 +2622,20 @@ impl TiangongEngine {
             .unwrap_or(false)
     }
 
-    /// 全 pair 概览（tiangong.list 投影面）。
+    /// 全 pair 概览（tiangong.list 投影面）。跨作用域（2026-12-07 发现①）：
+    /// main + bridge 项目全部作用域合并投影，行带 scope 标签。
     pub fn list(&self) -> Vec<PairOverview> {
-        let cfg = load_knowledge_config(&self.config_path());
-        cfg.pairs
-            .iter()
-            .map(|p| {
+        let mut out = Vec::new();
+        for sc in self.scope_configs() {
+            for p in &sc.cfg.pairs {
                 let info = PathBuf::from(&p.info_root);
                 let meta = TiangongMeta::load(&info);
-                PairOverview {
+                out.push(PairOverview {
                     code_root: p.code_root.clone(),
                     info_root: p.info_root.clone(),
                     tiangong_load: p.tiangong_load.clone(),
+                    scope: sc.scope.clone(),
+                    scope_name: sc.scope_name.clone(),
                     version: meta.as_ref().map(|m| m.version).unwrap_or(0),
                     status: meta
                         .as_ref()
@@ -2199,9 +2651,10 @@ impl TiangongEngine {
                     anchored_commit: meta.as_ref().and_then(|m| m.anchored_commit.clone()),
                     anchored_dirty: meta.as_ref().map(|m| m.anchored_dirty).unwrap_or(false),
                     is_running: self.is_running(&p.code_root),
-                }
-            })
-            .collect()
+                });
+            }
+        }
+        out
     }
 
     /// 单 pair 任务详情（tiangong.status 投影面）。
@@ -2235,6 +2688,11 @@ pub struct PairOverview {
     pub code_root: String,
     pub info_root: String,
     pub tiangong_load: String,
+    /// 作用域标签（2026-12-07 跨作用域批："main" 或 project_id——前端
+    /// 据此显示作用域徽标）。
+    pub scope: String,
+    /// 作用域显示名（"main" 或项目 name）。
+    pub scope_name: String,
     pub version: u64,
     pub status: String,
     pub phase: String,
@@ -2246,6 +2704,108 @@ pub struct PairOverview {
     /// 锚定时工作区脏注记（增量只看 commit 差异）。
     pub anchored_dirty: bool,
     pub is_running: bool,
+}
+
+/// 单个作用域的配置快照（多作用域读面的输入形态；纯函数测试直接构造，
+/// 不需要真 bridge——`set_projects_bridge_for_test` 是 nemesis-web
+/// pub(crate)，nemesisbot 侧测试够不着）。
+#[derive(Debug, Clone)]
+pub(crate) struct ScopeConfig {
+    /// 作用域标签（"main" 或 project_id）。
+    scope: String,
+    /// 作用域显示名（"main" 或项目 name）。
+    scope_name: String,
+    cfg: KnowledgeConfig,
+}
+
+/// 多作用域 pair 解析（纯函数；`TiangongEngine::resolve_pair` 的核心）。
+/// 语义（2026-12-07 发现①跨作用域生成）：
+/// - 逐作用域找 code_root 匹配（`same_path`），**enabled 作用域 first-hit
+///   胜出**——作用域顺序由调用方保证（main 在前、项目按注册表序）；
+/// - 匹配只存在于 disabled 作用域 → 精确文案（配对在，作用域没开——比
+///   笼统「未找到」可诊断）；
+/// - info_root 共享检查扩到**全部作用域**（含 disabled）：写互踩是物理
+///   事实，与作用域开关无关；
+/// - 几何检查（code is_dir / code↔workspace 双向 / info ⊇ workspace）
+///   与单作用域形态逐字节一致（含既有错误文案）。
+///
+/// 返回 (scope 标签, pair, tiangong 配置)。
+pub(crate) fn resolve_pair_from_scopes(
+    scopes: &[ScopeConfig],
+    code_root: &str,
+    workspace: &Path,
+) -> Result<(String, KnowledgePair, TiangongConfig), String> {
+    let mut hit_enabled: Option<(usize, &KnowledgePair)> = None;
+    let mut hit_disabled: Option<(&str, &KnowledgePair)> = None;
+    for (i, s) in scopes.iter().enumerate() {
+        if let Some(p) = s
+            .cfg
+            .pairs
+            .iter()
+            .find(|p| same_path(&p.code_root, code_root))
+        {
+            if s.cfg.enabled {
+                if hit_enabled.is_none() {
+                    hit_enabled = Some((i, p));
+                }
+            } else if hit_disabled.is_none() {
+                hit_disabled = Some((s.scope_name.as_str(), p));
+            }
+        }
+    }
+    let Some((si, pair)) = hit_enabled else {
+        if let Some((label, _)) = hit_disabled {
+            return Err(format!(
+                "配对存在但所在作用域（{label}）知识库功能未启用（config.knowledge.json enabled=false）"
+            ));
+        }
+        return Err(format!("未找到该项目目录对应的配对（{code_root}）"));
+    };
+    // info_root 共享检查（全部作用域扁平 pairs；disabled 也算——写互踩
+    // 与开关无关）。
+    let sharing = scopes.iter().flat_map(|s| s.cfg.pairs.iter()).any(|other| {
+        !same_path(&other.code_root, &pair.code_root)
+            && same_path(&other.info_root, &pair.info_root)
+    });
+    if sharing {
+        return Err(format!(
+            "知识库目录被多个配对共享（{}），生成会互相覆盖，拒绝执行",
+            pair.info_root
+        ));
+    }
+    let code = PathBuf::from(&pair.code_root);
+    if !code.is_dir() {
+        return Err(format!("项目目录不存在或不是目录（{}", pair.code_root));
+    }
+    // code_root↔workspace 重叠拒绝（2026-12-04 第二轮自查）：项目
+    // 目录落在工作区内或反含工作区（任一方向互为组件级前缀，含相等）
+    // → 生成枚举把 bot 自身工作区当代码扫描（config/logs/审计链/知识
+    // 库伴生全部自喂进库）。info_root ⊆ workspace 是合法形态（隔离
+    // 部署惯例，知识库住工作区里），不在此查。
+    if path_components_prefix_of(&code, workspace) || path_components_prefix_of(workspace, &code) {
+        return Err(format!(
+            "项目目录与 bot 工作区重叠（{} ↔ {}）：生成会把工作区文件扫描进知识库，项目目录必须在工作区之外",
+            pair.code_root,
+            workspace.display()
+        ));
+    }
+    // BUG-20261204-052：info_root 反含工作区（祖先方向，含相等）→ 拒
+    // ——full 族伴生孤儿清扫/陈旧文档清扫/恢复清空面覆盖工作区，工作区
+    // 乃至更上层的无关 .md 会被当孤儿伴生批量删除。住工作区里面（⊆）
+    // 仍是合法形态，不在此查。
+    let info = PathBuf::from(&pair.info_root);
+    if path_components_prefix_of(&info, workspace) {
+        return Err(format!(
+            "知识库目录包含 bot 工作区（{} ⊇ {}）：生成/恢复的清扫面会删到工作区无关文件，知识库目录必须在 bot 工作区之外（住工作区里面合法）",
+            pair.info_root,
+            workspace.display()
+        ));
+    }
+    Ok((
+        scopes[si].scope.clone(),
+        pair.clone(),
+        scopes[si].cfg.tiangong.clone().unwrap_or_default(),
+    ))
 }
 
 // ── 任务执行体 ───────────────────────────────────────────────────────────
@@ -2296,6 +2856,8 @@ struct TaskShared {
     cancel: Arc<AtomicBool>,
     /// 任务态唯一内存真相源；磁盘保存 = 它的快照（模块头纪律）。
     meta: AsyncMutex<TiangongMeta>,
+    /// 运行留痕（每步操作记录；best-effort——审计面不绑架可用性）。
+    journal: RunJournal,
     /// 本窗口已摘要文件数（保险丝计数；计划 §五。注：checkpoint 处计数，
     /// 并发 worker 在飞窗口最坏超限 concurrency-1 个文件——近似界，计划
     /// §五接受）。
@@ -2333,7 +2895,7 @@ fn fail_reason(shared: &Arc<TaskShared>) -> Option<String> {
 
 /// 阶段落盘 + 事件（phase 变更必经入口；shared.meta 单点改写）。
 async fn set_phase(shared: &Arc<TaskShared>, phase: TaskPhase) {
-    {
+    let prev = {
         let mut meta = shared.meta.lock().await;
         // 运行内推进时序裁决（秩单一真相）：回退 = 管线 bug（loud warn，
         // 不拦停——观测面先响）；同相位重申（续跑重入）与跳环（条件兜底
@@ -2358,10 +2920,15 @@ async fn set_phase(shared: &Arc<TaskShared>, phase: TaskPhase) {
         if let Err(e) = meta.save(&shared.info_root) {
             shared.set_fail(format!("meta 落盘失败: {e}"));
         }
-    }
+        prev
+    };
     shared.emit(TiangongEvent::PhaseChanged {
         code_root: shared.root_label(),
         phase: phase.as_str(),
+    });
+    shared.journal.log(JournalEvent::Phase {
+        from: prev.as_str().to_string(),
+        to: phase.as_str().to_string(),
     });
 }
 
@@ -2409,6 +2976,25 @@ async fn finish_by_stop(shared: &Arc<TaskShared>, stop: StopReason) {
         code_root: shared.root_label(),
         status: status.as_str(),
     });
+    shared.journal.log(JournalEvent::Stop {
+        status: status.as_str().to_string(),
+        reason: match &stop {
+            StopReason::Stalled(r) | StopReason::Fail(r) => Some(r.clone()),
+            // 留痕层注记（meta 语义不动）：只看 status=paused 分不清
+            // 「急停冻结」还是「模型调用器缺席」，事后排查补一句现场原因。
+            StopReason::Pause if shared.estop_engaged() => {
+                Some("急停（estop）冻结——释放后可续跑".to_string())
+            }
+            StopReason::Pause => {
+                Some("LLM 调用器缺席（agent 未就绪/重建中）——就绪后可续跑".to_string())
+            }
+            StopReason::Parked => Some(format!(
+                "单窗口文件数保险丝到顶（max_files_per_run={}）——点【继续】续跑",
+                shared.cfg.max_files_per_run
+            )),
+            _ => None,
+        },
+    });
     if let Some(reason) = reason {
         shared.emit(TiangongEvent::Failed {
             code_root: shared.root_label(),
@@ -2427,6 +3013,34 @@ async fn run_task(
 ) {
     let code_root = PathBuf::from(&pair.code_root);
     let info_root = PathBuf::from(&pair.info_root);
+    // 运行留痕开簿（一次 run_task = 一个目录；kind 区分 full/incremental/
+    // resume）。best-effort——目录不可用只 WARN 不拦任务。
+    let kind: &'static str = if resume {
+        "resume"
+    } else if incremental.is_some() {
+        "incremental"
+    } else {
+        "full"
+    };
+    // 上一棒留痕目录回链（续跑/增量接力「从哪一棒续的」；盘上 meta 现值，
+    // 首次 = 无）。全量重建不回链上一代（不是同一次构建的接力）。
+    let prev_run = if resume || incremental.is_some() {
+        TiangongMeta::load(&info_root).and_then(|m| m.run_dir)
+    } else {
+        None
+    };
+    let journal = RunJournal::open(&engine.workspace, &pair.code_root, kind);
+    journal.log(JournalEvent::RunStart {
+        kind,
+        code_root: pair.code_root.clone(),
+        info_root: pair.info_root.clone(),
+        model: engine
+            .invoker
+            .model_name()
+            .unwrap_or_else(|| engine.model_label.clone()),
+        prev_run,
+        cfg: RunCfg::of(&cfg),
+    });
     let shared = Arc::new(TaskShared {
         engine: engine.clone(),
         code_root: code_root.clone(),
@@ -2434,6 +3048,7 @@ async fn run_task(
         cfg,
         cancel,
         meta: AsyncMutex::new(TiangongMeta::fresh()),
+        journal,
         window: AtomicUsize::new(0),
         paused: AtomicBool::new(false),
         cancelled: AtomicBool::new(false),
@@ -2442,9 +3057,14 @@ async fn run_task(
 
     // 创建 info_root（缺席 = 首次生成）。
     if let Err(e) = std::fs::create_dir_all(&info_root) {
+        let reason = format!("创建知识库目录失败: {e}");
+        shared.journal.log(JournalEvent::Stop {
+            status: TaskStatus::Failed.as_str().to_string(),
+            reason: Some(reason.clone()),
+        });
         shared.emit(TiangongEvent::Failed {
             code_root: shared.root_label(),
-            reason: format!("创建知识库目录失败: {e}"),
+            reason,
         });
         engine.cleanup_running(&pair.code_root);
         return;
@@ -2457,20 +3077,32 @@ async fn run_task(
         let version = TiangongMeta::load(&info_root)
             .map(|m| m.version)
             .unwrap_or(0);
-        if let Err(e) = zip_backup_library(&engine.workspace, &pair.code_root, &info_root, version)
-        {
-            shared.emit(TiangongEvent::Failed {
-                code_root: shared.root_label(),
-                reason: format!("全量前备份失败（fail-closed）: {e}"),
-            });
-            engine.cleanup_running(&pair.code_root);
-            return;
+        match zip_backup_library(&engine.workspace, &pair.code_root, &info_root, version) {
+            Ok(path) => shared.journal.log(JournalEvent::Backup {
+                file: path.to_string_lossy().into_owned(),
+                version_before: version,
+            }),
+            Err(e) => {
+                let reason = format!("全量前备份失败（fail-closed）: {e}");
+                shared.journal.log(JournalEvent::Stop {
+                    status: TaskStatus::Failed.as_str().to_string(),
+                    reason: Some(reason.clone()),
+                });
+                shared.emit(TiangongEvent::Failed {
+                    code_root: shared.root_label(),
+                    reason,
+                });
+                engine.cleanup_running(&pair.code_root);
+                return;
+            }
         }
     }
 
     // meta 装配（shared.meta 是唯一内存真相源；此后不再有本地 meta 变量）。
-    let initial_phase = {
+    let (initial_phase, initial_prev_phase) = {
         let mut meta = TiangongMeta::load(&info_root).unwrap_or_else(TiangongMeta::fresh);
+        // 起点相位留痕用：装配覆盖前的盘上相位（续跑重入 = 「从哪续的」）。
+        let prev_phase = meta.phase.clone();
         meta.model = Some(engine.model_label.clone());
         // 任务启动清旧停车原因（新尝试开始，旧 stall 失效；若再 stall 由
         // finish_by_stop 写新值）。
@@ -2483,7 +3115,8 @@ async fn run_task(
             // 裁决直接摘要，2026-12-04 边界批堵上；Synthesizing/Done →
             // 综合段，其余 → 摘要段）。
             if let Some(inc) = meta.incremental.clone() {
-                remove_companions_for(&info_root, &inc.delete);
+                let removed = remove_companions_for(&info_root, &inc.delete);
+                journal_removed(&shared.journal, "incremental_delete", &removed);
                 let del: BTreeSet<String> = inc.delete.iter().cloned().collect();
                 meta.files.done.retain(|d| !del.contains(d));
                 meta.files.gap.retain(|g| !del.contains(&g.path));
@@ -2499,7 +3132,8 @@ async fn run_task(
             // Phase 2 重写；中断后 resume 重算窗口 = resummarize − done）；
             // ④消失文件诚实摘 gap；⑤锚前移 target + 挂增量状态；⑥跳过
             // Phase 1（盘点结论沿用——计划 §三 stale inventory 语义）。
-            remove_companions_for(&info_root, &inc.delete);
+            let removed = remove_companions_for(&info_root, &inc.delete);
+            journal_removed(&shared.journal, "incremental_delete", &removed);
             let affected = affected_dir_chain(&inc);
             let resum: BTreeSet<String> = inc.resummarize.iter().cloned().collect();
             let del: BTreeSet<String> = inc.delete.iter().cloned().collect();
@@ -2523,20 +3157,40 @@ async fn run_task(
             meta.incremental = None;
             meta.files = FilesMeta::default();
             meta.inventory = InventoryMeta::default();
+            // 陈旧盘点 sidecar 同步摘除（防「meta 已空、sidecar 还带着
+            // 上一代裁决」的错配窗口——盘点重跑前崩溃会被续跑误消费）。
+            remove_inventory_sidecar(&info_root);
             TaskPhase::Inventorying
         };
+        meta.run_dir = Some(shared.journal.rel_label(&engine.workspace));
         meta.status = TaskStatus::Running.as_str().to_string();
         meta.phase = phase.as_str().to_string();
         if let Err(e) = meta.save(&info_root) {
             shared.set_fail(format!("meta 落盘失败: {e}"));
         }
         *shared.meta.lock().await = meta;
-        phase
+        (phase, prev_phase)
     };
     shared.emit(TiangongEvent::PhaseChanged {
         code_root: shared.root_label(),
         phase: initial_phase.as_str(),
     });
+    // 起点相位留痕（装配写入不经 set_phase——这里补第一条 Phase 事件，
+    // from = 盘上前值：full = 上代收口相位、续跑 = 停车时相位）。
+    shared.journal.log(JournalEvent::Phase {
+        from: initial_prev_phase,
+        to: initial_phase.as_str().to_string(),
+    });
+    // 锚点留痕：锚了哪个 commit、工作区是否带脏改、增量接力范围
+    // （盘点/摘要/综合的输入都能由锚点+源文件确定性重建）。
+    {
+        let meta = shared.meta.lock().await;
+        shared.journal.log(JournalEvent::Anchor {
+            commit: meta.anchored_commit.clone(),
+            dirty: meta.anchored_dirty,
+            incremental: meta.incremental.as_ref().map(IncrementalBrief::of),
+        });
+    }
     if let Some(reason) = fail_reason(&shared) {
         finish_by_stop(&shared, StopReason::Fail(reason)).await;
         engine.cleanup_running(&pair.code_root);
@@ -2553,10 +3207,61 @@ async fn run_task(
                 return;
             }
         };
+        shared.journal.log(JournalEvent::TreeListed {
+            dirs: listing.dirs.len(),
+            files: listing.files.len(),
+            truncated: listing.truncated,
+        });
+        if listing.truncated {
+            tracing::warn!(
+                "[tiangong] 目录树枚举触顶截断（上限 {MAX_TREE_ENTRIES} 条 / 深 {MAX_TREE_DEPTH}）——超界部分不进盘点也不进摘要"
+            );
+        }
         match run_inventory(&shared, &listing).await {
             Ok(dirs) => {
                 let total = dirs.len();
                 let truncated = total > INV_META_MAX_DIRS;
+                // 全量裁决 sidecar 落盘（真相源；消费端 load_full_inventory）。
+                let sidecar = InventorySidecar {
+                    anchored_commit: shared.meta.lock().await.anchored_commit.clone(),
+                    total_dirs: total,
+                    dirs: dirs.clone(),
+                };
+                if let Err(e) = write_inventory_sidecar(&info_root, &sidecar) {
+                    shared.set_fail(format!("盘点 sidecar 落盘失败: {e}"));
+                }
+                let include_n = dirs.iter().filter(|d| d.include).count();
+                // 盘点漏裁烟雾报警器：枚举出来的目录没有任何裁决记录——
+                // 摘要阶段会按最近祖先裁决/无记录防御性纳入，这个计数就是
+                // 「分片吃漏了」的第一现场（SCSDK 事故同类缺陷的报警器）。
+                let verdicted: BTreeSet<&str> = dirs.iter().map(|d| d.path.as_str()).collect();
+                let missing_dirs: Vec<&str> = listing
+                    .dirs
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|p| !verdicted.contains(p))
+                    .collect();
+                if !missing_dirs.is_empty() {
+                    let head = missing_dirs
+                        .iter()
+                        .take(5)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    tracing::warn!(
+                        "[tiangong] 盘点漏裁 {} 个目录（后续按最近祖先裁决/无记录防御性纳入）：{head}{}",
+                        missing_dirs.len(),
+                        if missing_dirs.len() > 5 { " …" } else { "" }
+                    );
+                }
+                shared.journal.log(JournalEvent::InventoryDone {
+                    total_dirs: total,
+                    include: include_n,
+                    exclude: total - include_n,
+                    shown: listing.dirs.len(),
+                    missing: missing_dirs.len(),
+                    sidecar_written: fail_reason(&shared).is_none(),
+                });
                 let mut clipped = dirs;
                 clipped.truncate(INV_META_MAX_DIRS);
                 let mut meta = shared.meta.lock().await;
@@ -2655,7 +3360,8 @@ async fn run_task(
         }
         let mut live: BTreeSet<String> = synthesis_dir_order(&live_files).into_iter().collect();
         live.insert(".".to_string());
-        sweep_stale_tiangong_docs(&info_root, &live);
+        let removed = sweep_stale_tiangong_docs(&info_root, &live);
+        journal_removed(&shared.journal, "stale_tiangong_docs", &removed);
     }
     let listing = match enumerate_tree(&code_root) {
         Ok(l) => l,
@@ -2702,10 +3408,11 @@ async fn run_task(
             engine.cleanup_running(&pair.code_root);
             return;
         }
-        let materials = {
+        let (materials, feed_stats) = {
             let snap = shared.meta.lock().await.clone();
             build_dir_materials(&shared, &dir, &listing, &snap)
         };
+        let child_rels = child_dir_rels(&listing, &dir);
         let is_root = dir == ".";
         let (system, user) = if is_root {
             (
@@ -2723,6 +3430,7 @@ async fn run_task(
         } else {
             MAX_TOKENS_DIR_SYNTHESIS
         };
+        let synth_started = std::time::Instant::now();
         match invoke_with_retry(
             shared.engine.invoker.as_ref(),
             system,
@@ -2733,6 +3441,15 @@ async fn run_task(
         .await
         {
             Ok(text) => {
+                // 「## 子目录」导航节由引擎确定性追加（模型输出预算挤掉
+                // 导航条目的根修）；模型自写的（不全且与引擎版重复）剥掉。
+                let mut text = strip_model_child_listing(&text);
+                let listing_appended = build_child_listing_section(&info_root, &child_rels);
+                if let Some(section) = &listing_appended {
+                    text.push('\n');
+                    text.push_str(section);
+                }
+                let output_chars = text.chars().count();
                 let doc_abs = if is_root {
                     info_root.join("TIANGONG.md")
                 } else {
@@ -2773,6 +3490,15 @@ async fn run_task(
                         shared.set_fail(format!("meta 落盘失败: {e}"));
                     }
                 }
+                shared.journal.log(JournalEvent::Synth {
+                    dir: dir.clone(),
+                    duration_ms: synth_started.elapsed().as_millis(),
+                    children_total: child_rels.len(),
+                    children_paged: feed_stats.paged,
+                    children_clipped: feed_stats.clipped,
+                    output_chars,
+                    listing_appended: listing_appended.is_some(),
+                });
                 shared.emit(TiangongEvent::FileDone {
                     code_root: shared.root_label(),
                     path: if is_root {
@@ -2796,7 +3522,7 @@ async fn run_task(
     }
 
     // ── done（版本 +1；history 追加；增量状态收口；计划 §三/§四）─────────
-    let (version, done_n, gap_n) = {
+    let (version, done_n, gap_n, done_mode) = {
         let mut meta = shared.meta.lock().await;
         meta.version += 1;
         meta.generated_at = Some(chrono::Utc::now().to_rfc3339());
@@ -2825,13 +3551,19 @@ async fn run_task(
         if let Err(e) = meta.save(&info_root) {
             shared.set_fail(format!("meta 落盘失败: {e}"));
         }
-        (meta.version, done_n, gap_n)
+        (meta.version, done_n, gap_n, history_mode)
     };
     shared.emit(TiangongEvent::Finished {
         code_root: shared.root_label(),
         version,
         done: done_n,
         gap: gap_n,
+    });
+    shared.journal.log(JournalEvent::Done {
+        version,
+        files_done: done_n,
+        gap: gap_n,
+        mode: done_mode,
     });
     // done 终态落盘失败 = 诚实降级 failed（Finished 事件已发但真相必须跟上）。
     if let Some(reason) = fail_reason(&shared) {
@@ -2848,15 +3580,48 @@ async fn phase_two_window(shared: &Arc<TaskShared>, code_root: &Path) -> WindowO
         Ok(l) => l,
         Err(e) => return WindowOutcome::Failed(format!("目录树枚举失败: {e}")),
     };
-    let inventory = shared.meta.lock().await.inventory.dirs.clone();
+    // 全量盘点裁决消费（sidecar 优先；meta 投影只是展示界）。
+    let inventory = {
+        let meta = shared.meta.lock().await;
+        load_full_inventory(&shared.info_root, &meta.inventory)
+    };
     let files = select_code_files(&listing, &inventory);
     let is_full_family = shared.meta.lock().await.incremental.is_none();
+    let mut orphans_removed = 0usize;
     if is_full_family && !listing.truncated {
         let selected: BTreeSet<String> = files.iter().cloned().collect();
         let removed = sweep_orphan_companions(&shared.info_root, &selected);
-        if removed > 0 {
-            tracing::info!("[Tiangong] full 孤儿伴生清扫 ×{removed}");
+        orphans_removed = removed.len();
+        journal_removed(&shared.journal, "orphan_companions", &removed);
+        if orphans_removed > 0 {
+            tracing::info!("[Tiangong] full 孤儿伴生清扫 ×{orphans_removed}");
         }
+    }
+    // 选型依据留痕：每个入选文件引用哪个目录裁决（selected_files.txt，
+    // 逐行「文件<TAB>裁决目录」）；无任何祖先目录有记录 = 防御性纳入，
+    // 单列计数——SCSDK 事故（盘点吃漏全靠防御兜底）的烟雾报警器面。
+    let decisions: HashMap<&str, bool> = inventory
+        .iter()
+        .map(|d| (d.path.as_str(), d.include))
+        .collect();
+    let mut undecided = 0usize;
+    let mut basis_lines: Vec<String> = Vec::with_capacity(files.len());
+    for f in &files {
+        match nearest_verdict(f, &decisions) {
+            Some((dir, _)) => basis_lines.push(format!("{f}\t{dir}")),
+            None => {
+                undecided += 1;
+                basis_lines.push(format!("{f}\t<无盘点记录·防御性纳入>"));
+            }
+        }
+    }
+    shared
+        .journal
+        .note_raw("selected_files.txt", &basis_lines.join("\n"));
+    if undecided > 0 {
+        tracing::warn!(
+            "[tiangong] {undecided} 个入选文件无任何盘点裁决记录（防御性纳入）——盘点面可能吃漏，查 tiangong.inventory.json 与 journal"
+        );
     }
     let done: BTreeSet<String> = shared
         .meta
@@ -2867,7 +3632,18 @@ async fn phase_two_window(shared: &Arc<TaskShared>, code_root: &Path) -> WindowO
         .iter()
         .cloned()
         .collect();
-    let jobs: Vec<String> = files.into_iter().filter(|f| !done.contains(f)).collect();
+    let jobs: Vec<String> = files
+        .iter()
+        .filter(|f| !done.contains(*f))
+        .cloned()
+        .collect();
+    shared.journal.log(JournalEvent::SelectFiles {
+        tree_files: listing.files.len(),
+        selected: files.len(),
+        jobs: jobs.len(),
+        orphans_swept: orphans_removed,
+        undecided,
+    });
     summarize_window(shared.clone(), jobs).await
 }
 
@@ -2892,9 +3668,17 @@ async fn run_inventory(
     let mut parts: Vec<Vec<DirClass>> = Vec::with_capacity(chunks.len());
     for (i, chunk) in chunks.iter().enumerate() {
         let user = prompts::inventory_user_prompt(chunk);
+        let dirs_in = chunk.lines().filter(|l| l.starts_with("D ")).count();
+        // 分片留痕：提示词原文 + 模型响应原文（裁决溯源第一现场）。
+        shared
+            .journal
+            .note_raw(&format!("inventory/chunk_{:02}.user.txt", i + 1), &user);
+        let started = std::time::Instant::now();
+        let mut used = 0usize;
         let mut last = String::new();
         let mut part: Option<Vec<DirClass>> = None;
         for _ in 0..attempts {
+            used += 1;
             match shared
                 .engine
                 .invoker
@@ -2907,24 +3691,50 @@ async fn run_inventory(
             {
                 Err(InvokerError::Absent) => return Err(StopReason::Pause),
                 Err(InvokerError::Content(e)) => last = e,
-                Ok(text) => match parse_inventory_json(&text) {
-                    Ok(dirs) => {
-                        part = Some(dirs);
-                        break;
+                Ok(text) => {
+                    // 逐尝试分文件（重试时不互相覆盖——解析失败的
+                    // 前几次响应正是要查的现场）。
+                    shared.journal.note_raw(
+                        &format!("inventory/chunk_{:02}.attempt{used}.response.txt", i + 1),
+                        &text,
+                    );
+                    match parse_inventory_json(&text) {
+                        Ok(dirs) => {
+                            part = Some(dirs);
+                            break;
+                        }
+                        Err(e) => last = format!("盘点 JSON 解析失败: {e}"),
                     }
-                    Err(e) => last = format!("盘点 JSON 解析失败: {e}"),
-                },
+                }
             }
         }
         let Some(part) = part else {
             // 盘点是全链地基，任一分片重试耗尽即停车（可续跑：resume 按
             // phase 重入 Inventorying 重跑盘点——见 resume 相位映射）。
+            shared.journal.log(JournalEvent::InventoryChunk {
+                idx: i + 1,
+                total: chunks.len(),
+                dirs_in,
+                attempts: used,
+                ok: false,
+                error: Some(last.clone()),
+                duration_ms: started.elapsed().as_millis(),
+            });
             return Err(StopReason::Stalled(format!(
                 "盘点分片 {}/{} 失败: {last}",
                 i + 1,
                 chunks.len()
             )));
         };
+        shared.journal.log(JournalEvent::InventoryChunk {
+            idx: i + 1,
+            total: chunks.len(),
+            dirs_in,
+            attempts: used,
+            ok: true,
+            error: None,
+            duration_ms: started.elapsed().as_millis(),
+        });
         parts.push(part);
     }
     let mut merged = Vec::new();
@@ -3052,8 +3862,9 @@ async fn process_file(shared: &Arc<TaskShared>, rel: &str) {
     };
     let user = prompts::file_summary_user_prompt(rel, &content, truncated);
     let attempts = 1 + shared.cfg.file_retry.max(1);
+    let started = std::time::Instant::now();
     let mut last_err = String::new();
-    for _ in 0..attempts {
+    for used in 1..=attempts {
         if shared.estop_engaged() {
             shared.paused.store(true, Ordering::SeqCst);
             return;
@@ -3073,6 +3884,16 @@ async fn process_file(shared: &Arc<TaskShared>, rel: &str) {
             .await
         {
             Ok(text) => {
+                // 输出校验（2026-12-08 内容质量批）：①推脱/元话语检测——
+                // 首试模型回对话推脱（真实事故：cluster-uat main.rs 超
+                // 512K 截断喂入后回「若您希望我重新生成……」）此前被当
+                // 摘要记 done；命中即弃置重试。②剥整篇外层代码围栏 +
+                // 撞顶疑似截断标注。
+                if summary_is_chatter(&text) {
+                    last_err = "模型输出为对话推脱/元话语而非摘要（已弃置，重试）".to_string();
+                    continue;
+                }
+                let text = mark_if_cut(&strip_outer_code_fence(&text));
                 let comp_rel = match companion_rel_for(Path::new(rel)) {
                     Ok(c) => c,
                     Err(e) => {
@@ -3097,6 +3918,12 @@ async fn process_file(shared: &Arc<TaskShared>, rel: &str) {
                     0o600,
                 ) {
                     Ok(()) => {
+                        shared.journal.log(JournalEvent::FileDone {
+                            path: rel.to_string(),
+                            attempts: used,
+                            duration_ms: started.elapsed().as_millis(),
+                            chars: text.chars().count(),
+                        });
                         checkpoint_done(shared, rel).await;
                         return;
                     }
@@ -3137,8 +3964,12 @@ async fn checkpoint_done(shared: &Arc<TaskShared>, rel: &str) {
     });
 }
 
-/// gap 记账（upsert 原因；meta 落盘 + 事件）。
+/// gap 记账（upsert 原因；meta 落盘 + 事件 + 留痕）。
 async fn record_gap(shared: &Arc<TaskShared>, rel: &str, reason: String) {
+    shared.journal.log(JournalEvent::FileGap {
+        path: rel.to_string(),
+        reason: reason.clone(),
+    });
     {
         let mut meta = shared.meta.lock().await;
         if let Some(existing) = meta.files.gap.iter_mut().find(|g| g.path == rel) {
@@ -3189,12 +4020,215 @@ pub fn synthesis_dir_order(done: &[String]) -> Vec<String> {
 
 /// 目录综合材料拼装（全部有界；缺失诚实注记）：
 /// ① 本目录代码文件的伴生摘要；② 文档/配置文件节选；③ 子目录 TIANGONG.md。
+/// 直接子目录 rel 清单（排序；"." 自身排除）。
+fn child_dir_rels(listing: &TreeListing, dir_rel: &str) -> Vec<String> {
+    let mut v: Vec<String> = listing
+        .dirs
+        .iter()
+        .filter(|d| *d != "." && parent_rel(d) == dir_rel)
+        .cloned()
+        .collect();
+    v.sort();
+    v
+}
+
+/// 子页喂入统计（进 Synth 留痕）。
+struct ChildFeedStats {
+    /// 盘上有子页的子目录数。
+    paged: usize,
+    /// 被缩水截取的子页数。
+    clipped: usize,
+}
+
+/// ③ 子目录文档喂入（缩水保底版，2026-12-08 内容质量批）：有页子目录
+/// 全部喂入；总量超预算时按「预算/页数」均摊截取（下限
+/// [`CHILD_DOC_SLICE_MIN`]），不再字典序硬断整份丢弃——旧形态在真实
+/// 仓库把枢纽页饿穿（`crates/` 56 个 crate 只喂到前 19 个，27 个被
+/// 模型写成「留白——详情待整理」假缺口）。返回 (材料段, 统计)。
+fn feed_child_docs(info_root: &Path, child_docs: &[String]) -> (String, ChildFeedStats) {
+    let pages: Vec<&String> = child_docs
+        .iter()
+        .filter(|d| {
+            info_root
+                .join(d.replace('\\', "/"))
+                .join("TIANGONG.md")
+                .is_file()
+        })
+        .collect();
+    let mut stats = ChildFeedStats {
+        paged: pages.len(),
+        clipped: 0,
+    };
+    if pages.is_empty() {
+        return (String::new(), stats);
+    }
+    let per_child =
+        (CHILD_DOC_TOTAL_CAP / pages.len()).clamp(CHILD_DOC_SLICE_MIN, CHILD_DOC_CAP_BYTES);
+    let mut sections = String::new();
+    for d in &pages {
+        let doc_abs = info_root.join(d.replace('\\', "/")).join("TIANGONG.md");
+        let Ok(bytes) = std::fs::read(&doc_abs) else {
+            continue;
+        };
+        let take = bytes.len().min(per_child);
+        if take < bytes.len() {
+            stats.clipped += 1;
+        }
+        let text = String::from_utf8_lossy(&bytes[..take]);
+        sections.push_str(&format!("### 子目录 {d} 的 TIANGONG.md\n"));
+        sections.push_str(text.trim());
+        sections.push('\n');
+    }
+    if stats.clipped > 0 {
+        sections.push_str("…[子目录文档较多，每份仅按预算缩水截取开头部分]\n");
+    }
+    (sections, stats)
+}
+
+/// 子页首行（导航一句话）：首个非空行剥掉标题井号；80 字符截断。
+fn child_page_first_line(info_root: &Path, child_rel: &str) -> Option<String> {
+    let abs = info_root
+        .join(child_rel.replace('\\', "/"))
+        .join("TIANGONG.md");
+    let text = std::fs::read_to_string(&abs).ok()?;
+    let raw = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = raw.trim_start_matches('#').trim();
+    if line.is_empty() {
+        return None;
+    }
+    let mut s: String = line.chars().take(80).collect();
+    if line.chars().count() > 80 {
+        s.push('…');
+    }
+    Some(s)
+}
+
+/// 引擎确定性生成「## 子目录」导航节（2026-12-08 内容质量批）：
+/// 子目录清单不再依赖模型输出预算——旧形态 2048 token 输出上限把
+/// 67 个有独立子页的目录从父页导航里挤掉（`crates/TIANGONG.md` 里
+/// nemesis-web 全文 0 次出现）。有子页的取子页首行作一句话描述，
+/// 无子页的只列名字。子目录清单为空 = None（不追加节）。
+fn build_child_listing_section(info_root: &Path, child_docs: &[String]) -> Option<String> {
+    if child_docs.is_empty() {
+        return None;
+    }
+    let mut sb = String::from("## 子目录\n");
+    for d in child_docs {
+        let name = d.rsplit(['/', '\\']).next().unwrap_or(d);
+        match child_page_first_line(info_root, d) {
+            Some(line) => sb.push_str(&format!("- `{name}/`：{line}\n")),
+            None => sb.push_str(&format!("- `{name}/`\n")),
+        }
+    }
+    Some(sb)
+}
+
+/// 剥掉模型自写的「## 子目录」尾节（导航节由引擎统一追加，模型写的
+/// 不全且与引擎版重复）。命中规则：标题行剥井号后**恰好**为「子目录」
+/// （`## 子目录`/`### 子目录`/`##子目录` 都认）——内容性标题如
+/// 「## 子目录文档」不误吃。
+fn strip_model_child_listing(text: &str) -> String {
+    fn is_listing_heading(line: &str) -> bool {
+        let Some(rest) = line.trim().strip_prefix('#') else {
+            return false;
+        };
+        rest.trim_start_matches('#').trim() == "子目录"
+    }
+    let cut = text.lines().position(is_listing_heading);
+    match cut {
+        Some(i) => text
+            .lines()
+            .take(i)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim_end()
+            .to_string(),
+        None => text.trim_end().to_string(),
+    }
+}
+
+/// 摘要输出是否为对话推脱/元话语（真实事故：cluster-uat main.rs 超
+/// 512K 截断喂入后，模型首试回「若您希望我重新生成……请明确确认」式
+/// 推脱，引擎此前只拒空输出 → 推脱话术被当摘要记 done）。判定双臂：
+/// 开头 160 字符窗口内词表命中 ≥2，或命中 1 且总长 <400（真推脱话术
+/// 短且多词齐现；正文里偶引「请明确确认」类中文注释的单命中长摘要
+/// 不误伤——误伤代价是重试后仍推脱落 gap，少一篇摘要）。
+fn summary_is_chatter(text: &str) -> bool {
+    const NEEDLES: [&str; 8] = [
+        "若您希望",
+        "如果您希望",
+        "请明确确认",
+        "无法继续摘要",
+        "并非新的待摘要",
+        "待摘要文件",
+        "重新生成该文件",
+        "请提供下一个",
+    ];
+    let window: String = text.chars().take(160).collect();
+    let hits = NEEDLES.iter().filter(|n| window.contains(**n)).count();
+    if hits >= 2 {
+        return true;
+    }
+    if hits == 1 && text.chars().count() < 400 {
+        return true;
+    }
+    false
+}
+
+/// 剥整篇外层代码围栏（真实事故：store.rs.md 撞 1024 token 截断且带
+/// 未闭合围栏 + 4 篇整篇包在 ```markdown 里）。仅当首行是 ```lang 形态
+/// 且最后一个非空行恰为 ``` 闭合时剥除；正文内的围栏不动。
+fn strip_outer_code_fence(text: &str) -> String {
+    let lines: Vec<&str> = text.trim().lines().collect();
+    if lines.len() < 3 {
+        return text.to_string();
+    }
+    let Some(lang) = lines[0].strip_prefix("```") else {
+        return text.to_string();
+    };
+    if !lang
+        .trim()
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return text.to_string();
+    }
+    let Some(last) = lines.iter().rposition(|l| !l.trim().is_empty()) else {
+        return text.to_string();
+    };
+    if lines[last].trim() != "```" {
+        return text.to_string();
+    }
+    lines[1..last].join("\n").trim().to_string()
+}
+
+/// 输出截断疑似标注（启发式，诚实面）：长度进入撞顶区（≥2000 字符）
+/// 且末个非空行无收尾标点 → 追加注记。真摘要偶发超长但正常收笔的
+/// 不误标（有终止标点即放行）。
+fn mark_if_cut(text: &str) -> String {
+    const TERMINALS: [char; 12] = [
+        '。', '！', '？', '；', '．', '.', '!', '?', '”', '）', '】', '»',
+    ];
+    if text.chars().count() < 2000 {
+        return text.to_string();
+    }
+    let last_line = text
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    match last_line.trim_end().chars().last() {
+        Some(c) if TERMINALS.contains(&c) => text.to_string(),
+        _ => format!("{text}\n\n[摘要可能因输出上限被截断]"),
+    }
+}
+
 fn build_dir_materials(
     shared: &TaskShared,
     dir_rel: &str,
     listing: &TreeListing,
     meta: &TiangongMeta,
-) -> String {
+) -> (String, ChildFeedStats) {
     let is_root = dir_rel == ".";
     let mut sb = String::new();
     if is_root {
@@ -3272,37 +4306,10 @@ fn build_dir_materials(
         }
     }
 
-    // ③ 子目录 TIANGONG.md（直接子目录，自底向上序保证已存在）
-    let mut child_docs: Vec<String> = listing
-        .dirs
-        .iter()
-        .filter(|d| *d != "." && parent_rel(d) == dir_rel)
-        .cloned()
-        .collect();
-    child_docs.sort();
-    let mut doc_sections = String::new();
-    let mut doc_total = 0usize;
-    for d in &child_docs {
-        let doc_abs = shared
-            .info_root
-            .join(d.replace('\\', "/"))
-            .join("TIANGONG.md");
-        if !doc_abs.exists() {
-            continue;
-        }
-        if doc_total >= CHILD_DOC_TOTAL_CAP {
-            doc_sections.push_str("…[子目录文档总量超限，其余省略]\n");
-            break;
-        }
-        if let Ok(bytes) = std::fs::read(&doc_abs) {
-            let take = bytes.len().min(CHILD_DOC_CAP_BYTES);
-            let text = String::from_utf8_lossy(&bytes[..take]);
-            doc_sections.push_str(&format!("### 子目录 {d} 的 TIANGONG.md\n"));
-            doc_sections.push_str(text.trim());
-            doc_sections.push('\n');
-            doc_total += take;
-        }
-    }
+    // ③ 子目录 TIANGONG.md（直接子目录，自底向上序保证已存在；
+    // 缩水保底喂入——超预算不再字典序硬断丢弃整份）
+    let child_docs = child_dir_rels(listing, dir_rel);
+    let (doc_sections, feed_stats) = feed_child_docs(&shared.info_root, &child_docs);
     if !doc_sections.is_empty() {
         sb.push_str("## 子目录文档\n");
         sb.push_str(&doc_sections);
@@ -3313,7 +4320,7 @@ fn build_dir_materials(
             sb.push_str(&format!("- {d}/\n"));
         }
     }
-    sb
+    (sb, feed_stats)
 }
 
 /// 相对路径的父目录（"." = 根；根的父还是根）。

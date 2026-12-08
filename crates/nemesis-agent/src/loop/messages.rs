@@ -194,7 +194,14 @@ impl AgentLoop {
             {
                 return;
             }
-            let files = crate::workspace_instructions::load_dir_instruction_files(parent);
+            // 镜像优先（2026-12-07 发现②）：懒发现子目录指令同样走
+            // redirect-aware 读——三件套镜像在场读镜像，条目路径 = 实际
+            // 生效源。None（未接线）= 本地直读旧形态。
+            let handle = self.knowledge_handle.read().clone();
+            let files = crate::workspace_instructions::load_dir_instruction_files_with_redirect(
+                parent,
+                handle.as_deref(),
+            );
             if files.is_empty() {
                 // 空目录不认领：指令后到（agent/用户新写）仍可在后续
                 // read 时被发现。
@@ -230,10 +237,17 @@ impl AgentLoop {
             .unwrap_or_default()
     }
 
-    /// touch-driven digest invalidation. Called by the dispatch
-    /// path when a read_file/write_file/edit_file call touched a file that
-    /// is on the session's instruction chain — the next build_messages
-    /// re-reads the chain and re-injects. `session_key` is the stable key
+    /// touch-driven digest invalidation — SKILLS-DIGEST BASELINE RE-ANCHOR
+    /// ONLY (three-round correction, 2026-12-08). Called by the dispatch
+    /// path when a read/write/edit call touches a file that is on the
+    /// session's instruction chain. Scope-of-effect, precisely: this clears
+    /// the P2-1 skills-digest name-set snapshot (`skills_digest_state`), so
+    /// the next build re-injects the skills reminder baseline. The
+    /// instruction-chain sections do NOT depend on this — they are re-read
+    /// from disk on EVERY build_messages regardless, so chain freshness is
+    /// structural, not invalidation-driven; for the chain this call is a
+    /// no-op anchor (its observable effects: the skills reminder refresh +
+    /// the info log at the call site). `session_key` is the stable key
     /// build_messages derived (first-user-content hash); the dispatch path
     /// does not know it, so this drops the WHOLE digest state entry list is
     /// not viable — instead we clear all session keys whose chain contains
@@ -777,7 +791,15 @@ impl AgentLoop {
                 let trust = *self.instruction_trust.read();
                 if trust != crate::workspace_instructions::InstructionTrust::Isolated {
                     let cwd = root.clone(); // workspace root ≈ conversation cwd
-                    let chain = crate::workspace_instructions::load_instruction_chain(root, &cwd);
+                    // 镜像优先（2026-12-07 发现②）：链水合同走「以知识库
+                    // 为主」读形态——三件套镜像在场读镜像，条目路径 = 实际
+                    // 生效源。None（未接线）= 本地直读旧形态逐字节一致。
+                    let handle = self.knowledge_handle.read().clone();
+                    let chain = crate::workspace_instructions::load_instruction_chain_with_redirect(
+                        root,
+                        &cwd,
+                        handle.as_deref(),
+                    );
                     let mut rendered =
                         crate::workspace_instructions::render_instructions_section(&chain);
                     if !rendered.is_empty() {

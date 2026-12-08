@@ -1029,12 +1029,12 @@ impl Tool for EditFileTool {
 impl EditFileTool {
     /// action=edit（旧 EditFileTool::execute 原样搬运，行为零变更）。
     async fn execute_edit(&self, args: &str) -> Result<String, String> {
-        let (path, old_text, new_text, replace_all) = extract_edit_args(args)?;
+        let (declared_path, old_text, new_text, replace_all) = extract_edit_args(args)?;
 
         // 工作区边界（纵深防御，不单靠安全 8 层管线）+ 知识库重定向
         // （同 write_file 双段链）。
         let path = resolve_tool_path_with_redirect(
-            &path,
+            &declared_path,
             self.boundary.as_deref(),
             FenceOpFamily::WriteDelete,
             self.knowledge.as_deref(),
@@ -1042,7 +1042,26 @@ impl EditFileTool {
         let path = Path::new(&path);
 
         if !path.exists() {
-            return Err(format!("File not found: {}", path.display()));
+            // 毛边提示（2026-12-07 发现②）：镜像缺席但本地旧副本在场——
+            // 「以知识库为主」写恒镜像、本地永不落笔，edit 无从改起。
+            // 指引 write_file 在镜像侧首次创建，而不是让模型对着
+            // 裸 File not found 误判文件丢失。
+            let mut msg = format!("File not found: {}", path.display());
+            // knowledge=None 时无重定向发生（local==path）→ 提示自然不触发。
+            if let Ok(local) = resolve_tool_path(
+                &declared_path,
+                self.boundary.as_deref(),
+                FenceOpFamily::WriteDelete,
+            ) && local != path
+                && local.exists()
+            {
+                msg.push_str(&format!(
+                    "\n（本地旧副本 {} 在场，但知识库镜像缺席——知识库启用时写入恒落镜像侧：首次请用 write_file 在镜像路径 {} 创建文件。）",
+                    local.display(),
+                    path.display()
+                ));
+            }
+            return Err(msg);
         }
 
         // 读侧内存闸（同 read_file，BUG-20261110-041）：编辑语义必须

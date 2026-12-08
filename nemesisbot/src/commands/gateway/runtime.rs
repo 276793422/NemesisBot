@@ -1438,10 +1438,11 @@ pub(crate) async fn run_runtime(
     );
     info!("[Gateway] uploads TTL sweeper started (7d TTL, 6h interval)");
 
-    // （2026-10-27 整改批次三） logs 十六族统一 TTL 清扫（session_logs /
+    // （2026-10-27 整改批次三） logs 十八族统一 TTL 清扫（session_logs /
     // boundary / request_logs / terminal / event_ledger / trash + 2026-11-06
     // 三轮横扫补 gateway / cluster_logs / eval / capture / dreaming /
     // calibration / deliveries / heartbeat / ziwei / exec_checkpoints；
+    // 2026-11-24 补 forge_learn、2026-12-07 补 content_safety_patrol；
     // config `logs` 段逐族天数，0=族关，全 0 空转待命；
     // 启动扫一次 + 每 6h 一拍，与 uploads 同拍）。删除走 fsutil 韧性包装 +
     // 每族每拍限量；event_ledger 末行非 append 保留（truncate 旁证）；

@@ -757,9 +757,29 @@ impl AgentLoop {
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_default();
                     if name == "AGENTS.md" || name == "CLAUDE.md" {
+                        // 触碰 anchor（2026-12-07 发现② + 三轮同源化）：链加载
+                        // 与链水合（messages.rs build_messages）同源——带
+                        // knowledge handle 的 redirect 变体，保证「本地副本
+                        // 在场时 args 路径是本地、实际写入与链条目都是镜像」
+                        // 的路径也能在 anchor 判定里对上链条目。
+                        //
+                        // 语义如实注记：指令链 sections 每轮 build_messages
+                        // 都从盘重读，`invalidate_context_digests` 对指令链
+                        // 是结构性 no-op——本调用的现实作用是技能提醒基线
+                        // 重锚（P2-1 digest）+ 事件面 info 日志；不承诺也
+                        // 不依赖「链内容新鲜度由失效驱动」。
+                        let handle = self.knowledge_handle.read().clone();
                         let chain =
-                            crate::workspace_instructions::load_instruction_chain(root, root);
-                        if crate::workspace_instructions::path_is_on_chain(&chain, &touched) {
+                            crate::workspace_instructions::load_instruction_chain_with_redirect(
+                                root,
+                                root,
+                                handle.as_deref(),
+                            );
+                        if crate::workspace_instructions::path_touches_chain(
+                            &chain,
+                            &touched,
+                            handle.as_deref(),
+                        ) {
                             info!(
                                 "[AgentLoop] instruction-chain file touched: {} — context digest invalidated",
                                 touched.display()

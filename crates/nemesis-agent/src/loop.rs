@@ -842,6 +842,12 @@ pub struct AgentLoop {
     /// `set_knowledge_section_source`.
     knowledge_section_source:
         parking_lot::RwLock<Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>>,
+    /// 知识库句柄（2026-12-07 发现②最小修）：指令链水合与触碰失效的
+    /// redirect 依据（镜像优先读三件套）。与 knowledge_section_source 同
+    /// 面注入——v1 覆盖 main + selfbuilt + 项目 loop（集群 worker 无知识
+    /// 库面不接线）；`None` = 旧形态（本地直读）逐字节一致。Set via
+    /// `set_knowledge_handle`.
+    knowledge_handle: parking_lot::RwLock<Option<Arc<crate::knowledge::KnowledgeHandle>>>,
     /// per-session message inbox for Queue/Steer modes. Unused in
     /// Reject mode (kept anyway — trivial cost, simplifies mode switching).
     inbox: crate::inbox::SharedInbox,
@@ -1212,6 +1218,7 @@ impl AgentLoop {
             skills_digest_state: std::sync::Arc::new(crate::skills_digest::DigestState::new()),
             insights_section_source: parking_lot::RwLock::new(None),
             knowledge_section_source: parking_lot::RwLock::new(None),
+            knowledge_handle: parking_lot::RwLock::new(None),
             inbox: std::sync::Arc::new(crate::inbox::Inbox::new(crate::inbox::DEFAULT_QUEUE_SIZE)),
             turn_task_handles: parking_lot::Mutex::new(Vec::new()),
             workspace_root: parking_lot::RwLock::new(None),

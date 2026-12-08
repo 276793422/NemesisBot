@@ -721,9 +721,15 @@ pub fn build_agent_loop_from_spec(
     // 与 main 臂同锚（UAT 修正 2026-11-26——初版锚 exec_root 同病）。
     // 开关关 = None = 段缺席。
     if let Some(khandle) = knowledge_handle.clone() {
+        let decl_handle = khandle.clone();
         agent_loop.set_knowledge_section_source(std::sync::Arc::new(move || {
-            nemesis_agent::knowledge_decl_section(&khandle.get())
+            nemesis_agent::knowledge_decl_section(&decl_handle.get())
         }));
+        // 指令链水合 + 触碰失效 redirect 依据（2026-12-07 发现②最小修）：
+        // 项目/selfbuilt loop 与 main 臂同面注入——三件套读镜像优先、
+        // 写后触碰双查。None（句柄缺席 = 镜像记录缺位降级）= 本地直读
+        // 旧形态。
+        agent_loop.set_knowledge_handle(Some(khandle));
     }
     // 记忆分域：namespace 空（main/项目镜像）维持剥离——增强
     // 内存是主 workspace 资产，行为零变化；非空（自建 agent `agents/<id>`）

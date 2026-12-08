@@ -37,6 +37,11 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 regex = { workspace = true }
+# 国标分期二爬坡（2026-12-07）：内置词表扩到 ≥1 万条程序性短语后，
+# 逐条 contains 逐条扫描退化（每条出站文本 × 万次子串搜索）；单遍自动化
+#（LazyLock 构建一次）+ find_overlapping 取最小 pattern 序保持既有
+#「数组序首个命中条目」语义逐字节不变。已在依赖树内（regex 传递依赖）。
+aho-corasick = { workspace = true }
 sha2 = { workspace = true }
 chrono = { workspace = true }
 tokio = { workspace = true }

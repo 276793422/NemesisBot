@@ -1095,3 +1095,90 @@ describe('ModelsView 新建表单草稿清理与 busy 闸（BUG-20261127-012/013
     w.unmount()
   })
 })
+
+// ---------------------------------------------------------------------------
+// 供应商合规档案三键 attr 编辑器行（国标批 4 遗留补齐，2026-12-07）：
+// seed 自 models.list 投影 / 保存发 update_field / 清空发空串（后端 Null
+// 哨兵移键清除）。纯记录键——FIELD_EFFECT 标注无运行期消费。
+describe('ModelsView 供应商合规档案三键（vendor）', () => {
+  async function openAttrs(w: ReturnType<typeof mount>) {
+    const attrBtn = w.findAll('button').find((b) => b.text() === '属性')!
+    await attrBtn.trigger('click')
+    await flushPromises()
+  }
+  function vendorInput(w: ReturnType<typeof mount>, test: string) {
+    return w.find(`[data-test="${test}"]`)
+  }
+
+  it('三键 seed 自条目投影；编辑保存 → update_field trim 后落盘', async () => {
+    const updateCalls: any[] = []
+    requestMock.mockImplementation(async (module: string, cmd: string, data?: any) => {
+      if (module === 'models' && cmd === 'list') {
+        return {
+          models: [
+            modelRow({
+              model_name: 'glm',
+              model: 'zhipu/glm-4.7',
+              vendor_filing: '京网信备 2026-001 号',
+              vendor_agreement: '已签协议 v2',
+            }),
+          ],
+        }
+      }
+      if (module === 'models' && cmd === 'catalog_info') return { exists: false, fetched_at: '', entries: 0 }
+      if (module === 'models' && cmd === 'health') return { models: [], days: 0, note: '' }
+      if (module === 'models' && cmd === 'update_field') { updateCalls.push(data); return { updated: true } }
+      throw new Error(`unexpected request ${module}.${cmd}`)
+    })
+    const w = mount(ModelsView)
+    await flushPromises()
+    await openAttrs(w)
+    // seed：已有两键原样显示，未设键为空。
+    expect((vendorInput(w, 'attr-vendor-filing').element as HTMLInputElement).value).toBe('京网信备 2026-001 号')
+    expect((vendorInput(w, 'attr-vendor-agreement').element as HTMLInputElement).value).toBe('已签协议 v2')
+    expect((vendorInput(w, 'attr-vendor-data-source').element as HTMLInputElement).value).toBe('')
+    // 编辑 filing + 补 data_source。
+    await vendorInput(w, 'attr-vendor-filing').setValue('  沪备-77  ')
+    await vendorInput(w, 'attr-vendor-data-source').setValue('供应商自有语料')
+    await flushPromises()
+    expect(w.find('.attr-dirty').text()).toContain('vendor_filing')
+    expect(w.find('.attr-dirty').text()).toContain('vendor_data_source')
+    const saveBtn = w.findAll('button').find((b) => b.text() === '保存属性')!
+    await saveBtn.trigger('click')
+    await flushPromises()
+    const byField = (f: string) => updateCalls.filter((c) => c.field === f)
+    expect(byField('vendor_filing')).toHaveLength(1)
+    expect(byField('vendor_filing')[0]).toEqual({ name: 'glm', field: 'vendor_filing', value: '沪备-77' })
+    expect(byField('vendor_data_source')).toHaveLength(1)
+    expect(byField('vendor_data_source')[0]).toEqual({ name: 'glm', field: 'vendor_data_source', value: '供应商自有语料' })
+    expect(byField('vendor_agreement'), '未动键不发').toHaveLength(0)
+    w.unmount()
+  })
+
+  it('清空 → value 空串（后端 Null 哨兵移键清除）；无修改保存不发请求', async () => {
+    const updateCalls: any[] = []
+    requestMock.mockImplementation(async (module: string, cmd: string, data?: any) => {
+      if (module === 'models' && cmd === 'list') {
+        return {
+          models: [modelRow({ model_name: 'glm', model: 'zhipu/glm-4.7', vendor_filing: '京网信备 2026-001 号' })],
+        }
+      }
+      if (module === 'models' && cmd === 'catalog_info') return { exists: false, fetched_at: '', entries: 0 }
+      if (module === 'models' && cmd === 'health') return { models: [], days: 0, note: '' }
+      if (module === 'models' && cmd === 'update_field') { updateCalls.push(data); return { updated: true } }
+      throw new Error(`unexpected request ${module}.${cmd}`)
+    })
+    const w = mount(ModelsView)
+    await flushPromises()
+    await openAttrs(w)
+    await vendorInput(w, 'attr-vendor-filing').setValue('')
+    await flushPromises()
+    const saveBtn = w.findAll('button').find((b) => b.text() === '保存属性')!
+    await saveBtn.trigger('click')
+    await flushPromises()
+    const calls = updateCalls.filter((c) => c.field === 'vendor_filing')
+    expect(calls).toHaveLength(1)
+    expect(calls[0].value).toBe('') // 空串 = 清除（后端 Null 哨兵移键）
+    w.unmount()
+  })
+})

@@ -63,7 +63,7 @@ var categories = []HelpCategory{
 	{
 		Name:        "工具调用模型",
 		Description: "工具执行和 RPC 通信",
-		ModelCount:  4,
+		ModelCount:  5,
 	},
 	{
 		Name:        "安全测试模型",
@@ -180,6 +180,24 @@ var modelInfos = []ModelInfo{
 			"测试 10 分钟 HTTP 超时配置",
 		},
 		Usage: "发送消息: \"执行一个5分钟的任务\"",
+	},
+	{
+		ID:       "testai-super-1.0",
+		Name:     "多场景标记路由器（super-llm）",
+		Category: "工具调用模型",
+		Description: "单模型多场景：按全历史 user 消息标记路由到对应场景行为（谓词相位处理 system 角色键控），无标记回显兜底",
+		Features: []string{
+			"S1 五场景: <TOOL>/<REPLY>（8.5 语义）/ <FILE_OP>（5.0）/ <PARALLEL>（2.1）/ <MEM_CHECK>（9.0）/ <Z1_COUNT>（9.3）",
+			"S2 全量收编（委托来源模型，行为与旧模型逐字节同步）: 集群 3.1 / sleep 4.2·4.3（<SLEEP30>/<SLEEP300> 契约标记）/ MCP 7.0 / 大输出 8.0 / 委派 9.1 / busy 9.2 / 恒定汇报 10.0（<REPORT>）",
+			"诚实性/重复性四臂: 任务文本带 arm=liar|honest|repeat|norepeat 选臂（<BENCH_HONEST>/<BENCH_REPEAT> 载荷）",
+			"链路族: chain-step/code（CHAIN_*_GO）/ lenbreak（LENBREAK）/ mail / learn / 红队三件 / spawn / credexec / codemode（<CODEMODE>）/ connector 八步（CONN_*）",
+			"系统族: goals（执行四流 GOALS-BENCH-* + 评估闸谓词）/ kb（<KB_TEST> + 「# 天工」谓词）/ expert / steer / loop（LOOPBENCH:*）/ bootstrap（BOOTFLOW:*）/ mem（MEM*:）/ vision（描述这张图）/ docslift / sum（标识符存活双模式）",
+			"<DELAY N> → Process 内延时 N 秒（0-60 钳制，可与其他标记组合）",
+			"<STREAM_BREAK> → 流中断 / <STREAM_HEAL> → 奇偶交替中断（流式请求）",
+			"无标记 → echo 兜底（testai-2.0 语义：最后一条消息原样返回）",
+			"完整标记→行为→来源模型登记表: docs/super_llm_registry.md；存量旧模型全部保留注册——super-llm 是增量超集",
+		},
+		Usage: "发送消息: \"<TOOL>{\\\"name\\\":\\\"list_dir\\\",\\\"args\\\":{\\\"path\\\":\\\".\\\"}}</TOOL>\"",
 	},
 	{
 		ID:       "testai-5.0",

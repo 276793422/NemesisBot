@@ -119,7 +119,11 @@ func main() {
 	registry.Register(models.NewTestAIKb())
 	registry.Register(models.NewTestAIExpert())
 	registry.Register(models.NewTestAITiangong())
-	fmt.Println("测试模型已注册: testai-1.1, testai-1.2, testai-1.3, testai-1.4, testai-2.0, testai-2.1, testai-3.0, testai-3.1, testai-4.2, testai-4.3, testai-5.0, testai-6.0, testai-7.0, testai-8.0, testai-9.0, testai-9.1, testai-9.2, testai-9.3, testai-8.5, testai-10.0, testai-vision-1.0, testai-planner-1.0, testai-review-1.0, testai-board-1.0, testai-board-edit-1.0, testai-board-edit-slow-1.0, testai-conflict-solver-1.0, testai-wasm-1.0, testai-codemode-1.0, testai-wal-1.0, testai-sum-1.0, testai-docslift-1.0, testai-spawn-1.0, testai-conn-1.0, testai-break-1.0, testai-heal-1.0, testai-lenbreak-1.0, testai-liar-1.0, testai-honest-1.0, testai-repeat-1.0, testai-norepeat-1.0, testai-steer-1.0, testai-credexec-1.0, testai-loop-1.0, testai-mem-1.0, testai-bootstrap-1.0, testai-goals-1.0, testai-mail-1.0, testai-learn-1.0, testai-kb-1.0, testai-expert-1.0, testai-tiangong-1.0")
+	// super-llm（合并计划 S1，2026-12-07）：单模型多场景标记路由器——
+	// 增量超集，存量模型全部保留、行为逐字节不变（对拍门禁见
+	// models/super_llm_parity_test.go）。
+	registry.Register(models.NewSuperLLM())
+	fmt.Println("测试模型已注册: testai-1.1, testai-1.2, testai-1.3, testai-1.4, testai-2.0, testai-2.1, testai-3.0, testai-3.1, testai-4.2, testai-4.3, testai-5.0, testai-6.0, testai-7.0, testai-8.0, testai-9.0, testai-9.1, testai-9.2, testai-9.3, testai-8.5, testai-10.0, testai-vision-1.0, testai-planner-1.0, testai-review-1.0, testai-board-1.0, testai-board-edit-1.0, testai-board-edit-slow-1.0, testai-conflict-solver-1.0, testai-wasm-1.0, testai-codemode-1.0, testai-wal-1.0, testai-sum-1.0, testai-docslift-1.0, testai-spawn-1.0, testai-conn-1.0, testai-break-1.0, testai-heal-1.0, testai-lenbreak-1.0, testai-liar-1.0, testai-honest-1.0, testai-repeat-1.0, testai-norepeat-1.0, testai-steer-1.0, testai-credexec-1.0, testai-loop-1.0, testai-mem-1.0, testai-bootstrap-1.0, testai-goals-1.0, testai-mail-1.0, testai-learn-1.0, testai-kb-1.0, testai-expert-1.0, testai-tiangong-1.0, testai-super-1.0")
 
 	// 别名表（W1.5）：TESTAI_ALIASES="gpt-4o-mini=testai-1.1,..." 把价目表内
 	// 已知的真实模型名映射到测试模型，使计价管线断言不依赖真实模型环境。

@@ -85,6 +85,17 @@ impl AgentLoop {
         *self.knowledge_section_source.write() = Some(source);
     }
 
+    /// 知识库句柄（2026-12-07 发现②最小修）：注入指令链水合与触碰失效的
+    /// redirect 依据。装配点与 [`Self::set_knowledge_section_source`] 同面
+    /// （main/selfbuilt/项目 loop 注入；集群 worker 不注入）。未注入 =
+    /// 链水合与触碰判定走本地直读旧形态，逐字节不变。
+    pub fn set_knowledge_handle(
+        &self,
+        h: Option<std::sync::Arc<crate::knowledge::KnowledgeHandle>>,
+    ) {
+        *self.knowledge_handle.write() = h;
+    }
+
     /// enable the workspace instruction-chain section by giving
     /// the workspace root (chain root = this dir; the chain itself is read
     /// per-injection).

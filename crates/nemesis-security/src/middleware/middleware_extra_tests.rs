@@ -1106,10 +1106,17 @@ async fn extra_process_spawn_flood_before_marker_still_completes() {
     let tmp = tempfile::tempdir().unwrap();
     let marker = tmp.path().join("spawn_flood_marker.txt");
     let m = marker.to_string_lossy().to_string();
-    // ~200KB stdout 洪泛先行，marker 写入殿后。
+    // ~200KB stdout 洪泛先行，marker 写入殿后。stderr 落盘（BUG-20261207-001
+    // 取证轮：CI 上 marker 三轮不现而本地秒现，需子进程 stderr + pid 存活面
+    // 裁决「楔死 vs 早退」；stdout 保持 parent-handle 面不落盘——回归锁判别
+    // 力要求洪泛仍走继承句柄，child 内部 stderr 重定向不碰管道楔死面）。
+    // 无 cfg 门（err_path 在 windows 编译臂里被 format! 消费，两臂都参与
+    // 类型检查；unix 上仅声明不落盘，无 unused 面）。
+    let err_path = tmp.path().join("spawn_flood_err.txt");
     let cmd = if cfg!(target_os = "windows") {
         format!(
-            "(for /L %i in (1,1,4000) do @echo 0123456789012345678901234567890123456789) & type nul > \"{m}\""
+            "(for /L %i in (1,1,4000) do @echo 0123456789012345678901234567890123456789) 2> \"{e}\" & type nul > \"{m}\"",
+            e = err_path.to_string_lossy()
         )
     } else {
         format!("head -c 200000 /dev/zero | tr '\\0' x; : > \"{m}\"")
@@ -1118,12 +1125,35 @@ async fn extra_process_spawn_flood_before_marker_still_completes() {
     assert!(pid > 0);
 
     let mut appeared = false;
-    for _ in 0..100 {
+    // 60s 轮询窗（BUG-20261207-001）：窗原为 10s，与 4000 轮 cmd echo 洪泛的
+    // 健康耗时 ~4–8s 只余 2s——CI 满池争用（shards+UAT 同池）下洪泛拖过 10s
+    // 窗，marker 迟到即假红（2/2 复现于满池 shard 2，签名=精确 11.0s 窗耗尽）。
+    // 判别力不变：真楔死（piped 回归）子进程永不写 marker，60s 同样抓红；
+    // 慢而不死子进程在最恶劣负载下也远小于 60s。（第三轮实证：60s 窗仍红
+    // 且 65.7s 整窗耗尽——非慢，取证轮 pin 在此。）
+    for _ in 0..600 {
         if marker.exists() {
             appeared = true;
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    if !appeared {
+        // 取证三面：pid 存活（楔死/极慢）vs 死亡（早退/解析败）；child 内部
+        // stderr（for 循环运行期错误）；收尾再杀（卡死子进程在此收尸）。
+        #[cfg(windows)]
+        {
+            let err_text = std::fs::read_to_string(&err_path).unwrap_or_default();
+            let alive = std::process::Command::new("tasklist")
+                .args(["/FO", "CSV", "/FI", &format!("PID eq {pid}")])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+                .unwrap_or(false);
+            eprintln!(
+                "BUG-20261207-001 取证：pid={pid} alive={alive} stderr={err_text:?} ({}B)",
+                err_text.len()
+            );
+        }
     }
     assert!(
         appeared,
