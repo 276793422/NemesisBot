@@ -38,15 +38,29 @@ fn file_summary_prompt_truncation_note_is_honest() {
 }
 
 #[test]
-fn synthesis_prompts_require_child_pointer_section() {
-    // 目录/根综合都要求「## 子目录」小节（根综合是模型下钻路标的根基）。
-    assert!(TIANGONG_DIR_SYNTHESIS_SYSTEM.contains("## 子目录"));
-    assert!(TIANGONG_ROOT_SYNTHESIS_SYSTEM.contains("## 子目录"));
+fn synthesis_prompts_delegate_child_listing_to_engine() {
+    // 2026-12-08 内容质量批：「## 子目录」导航节改由引擎确定性追加
+    // （模型输出预算曾把 67 个有子页的目录从父页导航里挤掉）。两个
+    // 综合提示词必须明说不要模型写该节，且仍提到子目录纪律（不臆测）。
+    assert!(
+        TIANGONG_DIR_SYNTHESIS_SYSTEM.contains("自动追加"),
+        "目录综合提示词缺「引擎追加导航节」指令"
+    );
+    assert!(
+        TIANGONG_ROOT_SYNTHESIS_SYSTEM.contains("自动追加"),
+        "根综合提示词缺「引擎追加导航节」指令"
+    );
+    assert!(TIANGONG_DIR_SYNTHESIS_SYSTEM.contains("子目录"));
+    assert!(TIANGONG_ROOT_SYNTHESIS_SYSTEM.contains("子目录"));
     let user = dir_synthesis_user_prompt("src", "<materials>");
     assert!(user.contains("src"));
     assert!(user.contains("<materials>"));
     let root = root_synthesis_user_prompt("<materials>");
     assert!(root.contains("<materials>"));
+    assert!(
+        root.contains("自动追加"),
+        "根 user prompt 须与 system 同口径"
+    );
 }
 
 #[test]

@@ -61,7 +61,7 @@ pub const TIANGONG_DIR_SYNTHESIS_SYSTEM: &str = "你是软件项目知识整理�
     要求：\n\
     - 简体中文 markdown；开头一段概述本目录职责，随后分点展开要点；\n\
     - 只基于给定材料，不臆测；材料缺失的部分诚实留白，不编造；\n\
-    - 有子目录 TIANGONG.md 时，文末列「## 子目录」小节，逐个给出一句话指引；\n\
+    - 不要写「## 子目录」导航小节——系统会在你输出后自动追加子目录清单；\n\
     - 材料中出现密钥、令牌原样值时不得复述；\n\
     - 只输出 markdown 正文，不要包裹在代码块里。";
 
@@ -80,7 +80,7 @@ pub const TIANGONG_ROOT_SYNTHESIS_SYSTEM: &str = "你是软件项目知识总整
     各子目录 TIANGONG.md 的内容。你为项目根写一份全局 TIANGONG.md。\n\
     要求：\n\
     - 简体中文 markdown；概述项目整体结构与用途，给出「从哪里开始读」的路标；\n\
-    - 文末必须有「## 子目录」小节：逐个子目录一行指引（一句话 + 何时该下钻阅读它）；\n\
+    - 不要写「## 子目录」导航小节——系统会在你输出后自动追加完整子目录清单；\n\
     - 只基于给定材料，不臆测；材料缺失的部分诚实留白；\n\
     - 材料中出现密钥、令牌原样值时不得复述；\n\
     - 只输出 markdown 正文，不要包裹在代码块里。";
@@ -89,7 +89,7 @@ pub const TIANGONG_ROOT_SYNTHESIS_SYSTEM: &str = "你是软件项目知识总整
 pub fn root_synthesis_user_prompt(materials: &str) -> String {
     let mut sb = String::from("以下是一个项目根目录的整理材料：\n\n");
     sb.push_str(materials);
-    sb.push_str("\n\n请写项目根的 TIANGONG.md（全局综合 + 子目录指引）。");
+    sb.push_str("\n\n请写项目根的 TIANGONG.md（全局综合；子目录清单由系统自动追加）。");
     sb
 }
 

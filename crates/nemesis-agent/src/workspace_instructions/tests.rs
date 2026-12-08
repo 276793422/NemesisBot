@@ -192,8 +192,12 @@ fn test_touch_invalidates_digest_and_reinjects() {
     assert!(!v2.is_empty(), "digest re-emitted (not persisted)");
     assert_eq!(v1, v2, "identical when unchanged (time-insensitive)");
 
-    // 3. Touch the chain file (new content) + invalidate (dispatch path
-    //    calls invalidate_context_digests when a chain file is touched).
+    // 3. Touch the chain file (new content). The dispatch path also calls
+    //    invalidate_context_digests here — that call is a skills-baseline
+    //    re-anchor only; chain freshness is structural (re-read every
+    //    build). The assertion below holds with OR without the call —
+    //    test_build_messages_injects_mirror_chain_without_invalidate pins
+    //    the no-invalidate form explicitly.
     std::fs::write(ws.join("AGENTS.md"), "version two instructions").unwrap();
     agent_loop.invalidate_context_digests();
 
@@ -306,4 +310,267 @@ fn test_escape_close_tag_case_variants_neutralized() {
     let rb = render_instructions_section(&benign);
     assert!(rb.contains("plain rules"));
     assert!(!rb.contains("<\\/"));
+}
+
+// ---------------------------------------------------------------------------
+// 知识库重定向（2026-12-07 发现②：批一报告声称存在但实际缺失的回归锁，
+// 2026-12-08 三轮补齐）。链水合与触碰 anchor 都走 redirect-aware 形态；
+// 这组测试钉死：镜像优先 / 缺席回落本地 / None 与旧 loader 等价 /
+// duplicate collapse 跨源生效 / 触碰判定矩阵 / build_messages 端到端
+// （含「改镜像不调 invalidate 下轮生效」——链新鲜度的真实机制是每轮
+// 重读，不是失效驱动）。
+// ---------------------------------------------------------------------------
+
+/// 夹具：临时目录下建 code/（workspace 兼 code_root）与 info/（镜像根），
+/// 落一份 enabled pair 配置，返回 (code, info, handle)。
+fn redirect_fixture(name: &str) -> (PathBuf, PathBuf, crate::knowledge::KnowledgeHandle) {
+    use nemesis_config::knowledge::{
+        KnowledgeConfig, KnowledgePair, TIANGONG_LOAD_POINTER, save_knowledge_config,
+    };
+    let dir =
+        std::env::temp_dir().join(format!("nemesis_ws_instr_{}_{}", name, std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let code = dir.join("code");
+    let info = dir.join("info");
+    std::fs::create_dir_all(&code).unwrap();
+    std::fs::create_dir_all(&info).unwrap();
+    let cfg_path = dir.join("config.knowledge.json");
+    save_knowledge_config(
+        &cfg_path,
+        &KnowledgeConfig {
+            enabled: true,
+            pairs: vec![KnowledgePair {
+                code_root: code.to_string_lossy().into_owned(),
+                info_root: info.to_string_lossy().into_owned(),
+                tiangong_load: TIANGONG_LOAD_POINTER.to_string(),
+            }],
+            tiangong: None,
+        },
+    )
+    .expect("夹具配置落盘");
+    let handle = crate::knowledge::KnowledgeHandle::new(cfg_path);
+    (code, info, handle)
+}
+
+fn cleanup(code: &Path) {
+    // 夹具根（code 的父目录）整树清理——info 同住其下。
+    if let Some(d) = code.parent() {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// 链水合 redirect-aware 三态：镜像在场读镜像（条目路径=真实生效源）、
+/// 镜像删除后回落本地、handle=None 与旧 loader 逐字节一致。
+#[test]
+fn test_redirect_chain_mirror_priority_and_local_fallback() {
+    let (code, info, handle) = redirect_fixture("chain_mirror");
+    std::fs::write(code.join("AGENTS.md"), "local stale").unwrap();
+    std::fs::write(info.join("AGENTS.md"), "mirror canonical").unwrap();
+
+    // 镜像在场：条目 = 镜像路径 + 镜像内容（以知识库为主）。
+    let chain = load_instruction_chain_with_redirect(&code, &code, Some(&handle));
+    assert_eq!(chain.len(), 1);
+    assert_eq!(chain[0].0, info.join("AGENTS.md"), "条目路径应为镜像源");
+    assert_eq!(chain[0].1, "mirror canonical");
+
+    // 渲染面：Instructions from 显示真实来源（镜像），不显示被遮蔽的本地。
+    let r = render_instructions_section(&chain);
+    assert!(r.contains(&info.join("AGENTS.md").to_string_lossy().to_string()));
+    assert!(!r.contains(&code.join("AGENTS.md").to_string_lossy().to_string()));
+
+    // 镜像删除：回落本地（声明按「本地或镜像」打点的兜底）。
+    std::fs::remove_file(info.join("AGENTS.md")).unwrap();
+    let chain2 = load_instruction_chain_with_redirect(&code, &code, Some(&handle));
+    assert_eq!(chain2.len(), 1);
+    assert_eq!(chain2[0].0, code.join("AGENTS.md"), "镜像缺席应回落本地");
+    assert_eq!(chain2[0].1, "local stale");
+
+    // handle=None 与旧 loader 逐字节一致。
+    let legacy = load_instruction_chain(&code, &code);
+    let none_form = load_instruction_chain_with_redirect(&code, &code, None);
+    assert_eq!(legacy, none_form);
+    assert_eq!(legacy[0].1, "local stale");
+    cleanup(&code);
+}
+
+/// duplicate collapse 跨源生效：本地 AGENTS.md 与镜像 CLAUDE.md 同内容 →
+/// 折叠保先到；不同内容 → 两条并存（同目录规则，与本地形态一致）。
+#[test]
+fn test_redirect_chain_duplicate_collapse_across_sources() {
+    let (code, info, handle) = redirect_fixture("chain_dedup");
+    std::fs::write(code.join("AGENTS.md"), "same content").unwrap();
+    std::fs::write(info.join("CLAUDE.md"), "\nsame content\n").unwrap();
+
+    // AGENTS.md 读本地（本地镜像都无 CLAUDE.md 本地副本 → 镜像命中）；
+    // 同内容 → 折叠成一条。
+    let chain = load_instruction_chain_with_redirect(&code, &code, Some(&handle));
+    assert_eq!(chain.len(), 1, "同内容跨源折叠");
+    assert_eq!(
+        chain[0].0,
+        code.join("AGENTS.md"),
+        "保先到（AGENTS.md 配置序）"
+    );
+
+    // 内容分化 → 两条并存（镜像 CLAUDE.md 生效）。
+    std::fs::write(info.join("CLAUDE.md"), "different").unwrap();
+    let chain2 = load_instruction_chain_with_redirect(&code, &code, Some(&handle));
+    assert_eq!(chain2.len(), 2);
+    assert_eq!(chain2[1].1, "different");
+    cleanup(&code);
+}
+
+/// 触碰判定矩阵（纯函数面）：镜像在场时本地 args 路径（Write→镜像）与
+/// 镜像直写路径双形态命中；镜像缺席回落本地形态下本地命中、镜像直写不
+/// 命中（链上没有那个条目）；无关路径不命中；handle=None 与
+/// path_is_on_chain 等价。
+#[test]
+fn test_path_touches_chain_redirect_matrix() {
+    let (code, info, handle) = redirect_fixture("touch_matrix");
+    std::fs::write(code.join("AGENTS.md"), "local stale").unwrap();
+    std::fs::write(info.join("AGENTS.md"), "mirror canonical").unwrap();
+
+    // 镜像在场形态：链条目 = 镜像路径。
+    let chain = load_instruction_chain_with_redirect(&code, &code, Some(&handle));
+    assert_eq!(chain[0].0, info.join("AGENTS.md"));
+    // 形态一：args 是本地路径（本地副本在场时的真实入参形态）——
+    // Write flavor 改写到镜像 → 命中链条目。
+    assert!(
+        path_touches_chain(&chain, &code.join("AGENTS.md"), Some(&handle)),
+        "本地 args 路径经 Write 重定向应命中镜像条目"
+    );
+    // 形态二：args 是镜像路径本身——直查命中。
+    assert!(path_touches_chain(
+        &chain,
+        &info.join("AGENTS.md"),
+        Some(&handle)
+    ));
+    // 无关路径不命中。
+    assert!(!path_touches_chain(
+        &chain,
+        &code.join("other.rs"),
+        Some(&handle)
+    ));
+    assert!(!path_touches_chain(
+        &chain,
+        &info.join("CLAUDE.md"),
+        Some(&handle)
+    ));
+
+    // 镜像缺席形态：链条目回落本地路径；本地命中；镜像直写路径不命中
+    // （链上无该条目——诚实语义，不是漏判：那次「写」并不存在于链上，
+    // 下轮水合自然会读回本地内容）。
+    std::fs::remove_file(info.join("AGENTS.md")).unwrap();
+    let chain2 = load_instruction_chain_with_redirect(&code, &code, Some(&handle));
+    assert_eq!(chain2[0].0, code.join("AGENTS.md"));
+    assert!(path_touches_chain(
+        &chain2,
+        &code.join("AGENTS.md"),
+        Some(&handle)
+    ));
+    assert!(
+        !path_touches_chain(&chain2, &info.join("AGENTS.md"), Some(&handle)),
+        "镜像缺席时镜像直写路径不在链上"
+    );
+
+    // handle=None：与 path_is_on_chain 完全等价。
+    let legacy = load_instruction_chain(&code, &code);
+    assert!(path_touches_chain(&legacy, &code.join("AGENTS.md"), None));
+    assert!(!path_touches_chain(&legacy, &code.join("other.rs"), None));
+    cleanup(&code);
+}
+
+/// build_messages 端到端（真实不变量钉死）：注入 handle 后镜像优先；
+/// **改镜像不调 invalidate 下轮生效**（链新鲜度=每轮重读，结构性保障，
+/// 不依赖失效调用）；删镜像回落本地；无 handle 对照 loop 读本地。
+#[test]
+fn test_build_messages_injects_mirror_chain_without_invalidate() {
+    use crate::instance::AgentInstance;
+    use crate::r#loop::AgentLoop;
+    use crate::types::{AgentConfig, ConversationTurn};
+    use std::sync::Arc;
+
+    let (code, info, handle) = redirect_fixture("build_mirror");
+    std::fs::write(code.join("AGENTS.md"), "local stale").unwrap();
+    std::fs::write(info.join("AGENTS.md"), "mirror canonical").unwrap();
+
+    let mk_history = || {
+        vec![
+            ConversationTurn {
+                role: "system".to_string(),
+                content: "SYS".to_string(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                timestamp: String::new(),
+                reasoning_content: None,
+                tool_name: None,
+                tool_result_projection: None,
+                image_refs: Vec::new(),
+            },
+            ConversationTurn {
+                role: "user".to_string(),
+                content: "do the thing".to_string(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                timestamp: String::new(),
+                reasoning_content: None,
+                tool_name: None,
+                tool_result_projection: None,
+                image_refs: Vec::new(),
+            },
+        ]
+    };
+    let mk_instance = || {
+        let instance = AgentInstance::new(AgentConfig {
+            system_prompt: Some("SYS".to_string()),
+            system_prompt_split: None,
+            ..Default::default()
+        });
+        instance.set_history(mk_history());
+        instance
+    };
+
+    // 有 handle 的 loop：镜像优先注入。
+    let loop_with = AgentLoop::new(Box::new(NoopProviderH5), AgentConfig::default());
+    loop_with.set_workspace_root(code.clone());
+    loop_with.set_knowledge_handle(Some(Arc::new(handle)));
+    let m1 = loop_with.build_messages(&mk_instance());
+    assert!(
+        m1.iter().any(|m| m.content.contains("mirror canonical")),
+        "有 handle 时应注入镜像内容"
+    );
+    assert!(
+        !m1.iter().any(|m| m.content.contains("local stale")),
+        "本地旧副本不得注入（以知识库为主）"
+    );
+
+    // 真实不变量：改镜像、**不调 invalidate** → 下轮 build 反映新内容。
+    std::fs::write(info.join("AGENTS.md"), "mirror second").unwrap();
+    let m2 = loop_with.build_messages(&mk_instance());
+    assert!(
+        m2.iter().any(|m| m.content.contains("mirror second")),
+        "链每轮从盘重读——改镜像无需失效调用下轮即生效"
+    );
+
+    // 删镜像 → 回落本地（旧副本重新可见）。
+    std::fs::remove_file(info.join("AGENTS.md")).unwrap();
+    let m3 = loop_with.build_messages(&mk_instance());
+    assert!(
+        m3.iter().any(|m| m.content.contains("local stale")),
+        "镜像缺席应回落本地副本"
+    );
+
+    // 无 handle 对照：同布局读本地（旧形态行为不变）。
+    let loop_without = AgentLoop::new(Box::new(NoopProviderH5), AgentConfig::default());
+    loop_without.set_workspace_root(code.clone());
+    let m4 = loop_without.build_messages(&mk_instance());
+    assert!(
+        m4.iter().any(|m| m.content.contains("local stale")),
+        "无 handle 对照 loop 应照旧注入本地"
+    );
+    assert!(
+        !m4.iter().any(|m| m.content.contains("mirror canonical"))
+            && !m4.iter().any(|m| m.content.contains("mirror second")),
+        "无 handle 不得注入镜像内容; 实际消息: {m4:?}"
+    );
+    cleanup(&code);
 }

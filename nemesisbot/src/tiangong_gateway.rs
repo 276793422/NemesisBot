@@ -75,6 +75,14 @@ impl TiangongLlmInvoker for GatewayTiangongInvoker {
                 .map_err(InvokerError::Content)
         })
     }
+
+    /// 留痕用模型名：`chore_completion_ex(.., prefer_small=false)` 走的
+    /// 就是 loop 的 active_model（config_watch::resolve_summary_provider
+    /// 同源）——留痕记真名，不记「全局默认模型」这种展示标签。
+    fn model_name(&self) -> Option<String> {
+        let name = self.loop_slot.read().clone().map(|l| l.active_model())?;
+        (!name.is_empty()).then_some(name)
+    }
 }
 
 /// WSAPI 面适配器：引擎 → web crate 窄 trait 槽（JSON 进出）。
