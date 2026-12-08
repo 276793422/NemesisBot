@@ -2996,6 +2996,14 @@ fn normalize_entry_name(raw: &str) -> Result<String, String> {
     if name.split('/').any(|seg| seg == "..") {
         return Err(format!("包内存在 `..` 逃逸条目（{raw}）：已拒收"));
     }
+    // BUG-20261208-058：ADS 冒号 / Windows 保留设备名主干拒收（对齐
+    // zip_util 真相源——plugins/ 插件文件名会落盘，老系统静默缺件）。
+    if name
+        .split('/')
+        .any(|seg| seg.contains(':') || nemesis_utils::zip_util::is_windows_reserved_stem(seg))
+    {
+        return Err(format!("包内存在 Windows 特殊名条目（{raw}）：已拒收"));
+    }
     Ok(name)
 }
 

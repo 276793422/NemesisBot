@@ -341,7 +341,8 @@ fn classify_import_entry(name: &str) -> Option<ImportEntryKind> {
 }
 
 /// zip 条目名安全闸（分类前第一道）：拒 Windows 反斜杠分隔 / 绝对形态 /
-/// 盘符冒号 / `..` 段 / 空段。命中即 skipped（不炸整包——其余条目照常）。
+/// 盘符冒号 / `..` 段 / 空段 / Windows 保留设备名主干。命中即 skipped
+/// （不炸整包——其余条目照常）。
 #[cfg(feature = "security")]
 fn reject_import_entry_name(name: &str) -> Option<String> {
     if name.contains('\\') {
@@ -358,6 +359,14 @@ fn reject_import_entry_name(name: &str) -> Option<String> {
     }
     if name.split('/').any(|seg| seg.is_empty()) {
         return Some("empty path segment".into());
+    }
+    // BUG-20261208-058：保留设备名主干（纯词法闸此前拦不住 CON/NUL——
+    // 老系统写设备静默缺件、Win11 落真实文件；真相源 zip_util 跨平台一致拒绝）。
+    if name
+        .split('/')
+        .any(|seg| nemesis_utils::zip_util::is_windows_reserved_stem(seg))
+    {
+        return Some("windows reserved device name".into());
     }
     None
 }

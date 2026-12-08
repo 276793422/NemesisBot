@@ -165,6 +165,9 @@ async fn path_traversal_and_bad_ids_rejected() {
         "/skins/..%2F..%2Fsecret.css",
         "/skins/has%20space.css",
         "/skins/no_such.css",
+        // BUG-20261208-058：保留设备名 id——字母数字白名单拦不住，须 404。
+        "/skins/CON.css",
+        "/skins/COM1.css",
     ] {
         let res = a
             .clone()
@@ -173,6 +176,36 @@ async fn path_traversal_and_bad_ids_rejected() {
             .unwrap();
         assert_eq!(res.status(), 404, "bad id must 404: {bad}");
     }
+}
+
+/// BUG-20261208-058：install 侧同闸——manifest.id 为保留设备名的包拒收
+/// （内存构造包，不走 write_skin 落盘 helper——那会把坏名字先写进测试盘）。
+#[tokio::test]
+async fn install_rejects_reserved_device_id() {
+    let tmp = tempdir();
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("manifest.json", opts).unwrap();
+        std::io::Write::write_all(
+            &mut zip,
+            br#"{"id":"CON","version":"0.1.0","entry":"a.css"}"#,
+        )
+        .unwrap();
+        zip.start_file("a.css", opts).unwrap();
+        std::io::Write::write_all(&mut zip, b"html{}").unwrap();
+        zip.finish().unwrap();
+    }
+    let err = install_bytes(tmp.path().to_str().unwrap(), buf.get_ref(), false).unwrap_err();
+    assert!(
+        err.contains("非法") || err.contains("拒收"),
+        "保留设备名 id 必须拒收: {err}"
+    );
+    assert!(
+        !tmp.path().join("CON.nbskin").exists() && !tmp.path().join("CON").exists(),
+        "保留名落盘面必须干净"
+    );
 }
 
 #[tokio::test]

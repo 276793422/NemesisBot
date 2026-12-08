@@ -1467,10 +1467,12 @@ fn clear_info_root(info_root: &Path) -> Result<(), String> {
 }
 
 /// zip 条目名 → info_root 内相对路径（slip 防御单点）：统一分隔符、
-/// 拒绝对路径/`..`/盘符/ADS 冒号（Windows）/NUL/空；`./` 与重复分隔符
-/// 归一。冒号防线平台感知（2026-12-04 第三轮自查）：Windows 恒拒
-/// （`file:stream` ADS 隐蔽数据通道，且冒号文件名落盘本来就非法）；
-/// Unix 文件名合法含冒号（罕见但合法）——放行，恢复目标平台语义。
+/// 拒绝对路径/`..`/盘符/ADS 冒号（Windows）/Windows 保留设备名主干/NUL/
+/// 空；`./` 与重复分隔符归一。冒号防线平台感知（2026-12-04 第三轮自查）：
+/// Windows 恒拒（`file:stream` ADS 隐蔽数据通道，且冒号文件名落盘本来就
+/// 非法）；Unix 文件名合法含冒号（罕见但合法）——放行，恢复目标平台语义。
+/// 保留设备名主干恒拒（BUG-20261208-058，对齐 zip_util 真相源，跨平台
+/// 一致——老系统写设备静默缺件、Win11 落真实文件，恢复面 fail-closed）。
 /// None = 非法条目（调用方整体拒绝恢复）。
 fn zip_entry_rel_name(name: &str) -> Option<String> {
     let name = name.replace('\\', "/");
@@ -1483,6 +1485,8 @@ fn zip_entry_rel_name(name: &str) -> Option<String> {
             "" | "." => continue,
             ".." => return None,
             _ if c.contains(':') && cfg!(windows) => return None,
+            // BUG-20261208-058：保留设备名主干（CON/PRN/AUX/NUL/COM1-9/LPT1-9）
+            _ if nemesis_utils::zip_util::is_windows_reserved_stem(c) => return None,
             _ => comps.push(c),
         }
     }

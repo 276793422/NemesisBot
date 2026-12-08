@@ -1608,6 +1608,20 @@ fn zip_entry_rel_name_slip_defense() {
     }
     assert_eq!(zip_entry_rel_name(""), None);
     assert_eq!(zip_entry_rel_name("."), None);
+    // BUG-20261208-058：保留设备名主干恒拒（跨平台一致，真相源 zip_util）；
+    // 带扩展名的保留主干（nul.txt）同拒；形近合法名（console.md）不误伤。
+    assert_eq!(zip_entry_rel_name("CON"), None);
+    assert_eq!(zip_entry_rel_name("src/CON"), None);
+    assert_eq!(zip_entry_rel_name("nul.txt"), None);
+    assert_eq!(zip_entry_rel_name("com1/aux.md"), None);
+    assert_eq!(
+        zip_entry_rel_name("console.md"),
+        Some("console.md".to_string())
+    );
+    assert_eq!(
+        zip_entry_rel_name("src/a.con"),
+        Some("src/a.con".to_string())
+    );
 }
 
 #[test]

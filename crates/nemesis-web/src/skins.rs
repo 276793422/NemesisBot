@@ -76,6 +76,10 @@ fn valid_id(id: &str) -> bool {
         && !id.contains("..")
         && !id.contains('/')
         && !id.contains('\\')
+        // BUG-20261208-058：保留设备名主干——纯字母数字白名单拦不住
+        // CON/COM1，落盘 `CON.nbskin` 老系统写设备静默缺件（真相源
+        // zip_util 跨平台一致拒绝）。
+        && !nemesis_utils::zip_util::is_windows_reserved_stem(id)
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))

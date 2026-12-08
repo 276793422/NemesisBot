@@ -180,7 +180,10 @@ pub fn is_unsafe_rel_path(rel: &str) -> bool {
 }
 
 /// Windows 保留设备名主干判定（首 `.` 前的 stem，大小写不敏感）。
-fn is_windows_reserved_stem(comp: &str) -> bool {
+/// 单一真相源：[`is_unsafe_rel_path`] / [`sanitize_windows_entry_name`] 共用；
+/// pub 供自建解压闸位点直接复用（BUG-20261208-058：tiangong 恢复 /
+/// config 导入 / selfupdate 包条目 / 皮肤 id 四处自建闸同缺保留名拒绝）。
+pub fn is_windows_reserved_stem(comp: &str) -> bool {
     let stem = comp.split('.').next().unwrap_or("").to_ascii_uppercase();
     matches!(
         stem.as_str(),

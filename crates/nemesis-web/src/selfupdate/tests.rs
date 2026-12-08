@@ -1289,6 +1289,30 @@ mod gated {
             "逃逸条目拒收"
         );
         assert!(normalize_entry_name("").unwrap_err().contains("空"));
+        // BUG-20261208-058：ADS 冒号 / Windows 保留设备名主干拒收。
+        assert!(
+            normalize_entry_name("plugins/CON.dll")
+                .unwrap_err()
+                .contains("Windows 特殊名"),
+            "保留设备名主干拒收"
+        );
+        assert!(
+            normalize_entry_name("plugins/nul.dll")
+                .unwrap_err()
+                .contains("Windows 特殊名"),
+            "带扩展名保留主干拒收"
+        );
+        assert!(
+            normalize_entry_name("plugins/x:ads.dll")
+                .unwrap_err()
+                .contains("Windows 特殊名"),
+            "ADS 冒号条目拒收"
+        );
+        assert_eq!(
+            normalize_entry_name("plugins/libfoo.dll").unwrap(),
+            "plugins/libfoo.dll",
+            "形近合法名不误伤"
+        );
     }
 
     // sequence 顺序闸（签名清单权威，列表位次判定退役）
@@ -3305,9 +3329,18 @@ mod gated {
              （BUG-20261129-017）"
         );
         drop(guard);
-        assert!(
-            crate::skins::tests::ANCHOR_ENV_LOCK.try_lock().is_some(),
-            "guard 释放后统一锚锁必须可用"
-        );
+        // BUG-20261208-059：drop→断言窗口存在竞态——本地并行 cargo test
+        // 下其他锚测试可在窗口内合法持锁（非守卫泄漏），裸 try_lock 一次
+        // 即断言=随机假红。bounded 重试等待锁回归：守卫真泄漏（永不释放）
+        // 才会在预算内等不到 → 红。
+        let mut released = false;
+        for _ in 0..200 {
+            if crate::skins::tests::ANCHOR_ENV_LOCK.try_lock().is_some() {
+                released = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(released, "guard 释放后统一锚锁必须可用（2s 重试预算内）");
     }
 }
