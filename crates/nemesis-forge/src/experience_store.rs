@@ -229,7 +229,8 @@ impl ExperienceStore {
         // cleanup 持旧快照 → clear 删文件 → cleanup 写回 = 已清空内容复活。
         let _w = EXPERIENCES_FLAT_WRITE_LOCK.lock().await;
         if file_path.exists() {
-            tokio::fs::remove_file(&file_path).await?;
+            // BUG-20261208-060：瞬时句柄单发删除假失败，走 fsutil 重试内核。
+            nemesis_utils::fsutil::remove_file_retry_async(&file_path).await?;
         }
         Ok(())
     }
