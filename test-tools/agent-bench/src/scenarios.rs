@@ -2444,7 +2444,8 @@ async fn durable_loop_one_round() -> Result<(u64, String)> {
         // ── 流2 parked：budget.max_turns_total=1 → 唤醒 1 次 → 模型续排程
         //    → 下一 sweep 预算闸停车（优先于唤醒，[parked] 留痕带维度名）。
         //    顺手验人控恢复面：parked → resume → active + [resumed] 留痕
-        //    → remove 清场（resume 后无排程不会自驱，不留僵尸状态文件）。
+        //    → remove 清场（park 保留排程，resume 后预算仍耗尽首个 sweep
+        //    再停车，不会自驱投递；remove 清场不留僵尸状态文件）。
         {
             let session_id = fresh_session_id("bench-loop-park");
             let mut chat = ws_connect(WS_PORT, AUTH_TOKEN).await?;
@@ -2471,7 +2472,11 @@ async fn durable_loop_one_round() -> Result<(u64, String)> {
                 st["spent"]["turns"].as_u64() == Some(1),
                 "parked 流停车前应恰唤醒 1 次（预算=1）: {st}"
             );
-            anyhow::ensure!(st["next_wake"].is_null(), "parked 流应清排程: {st}");
+            // BUG-20261208-062：BUG-20261206-100 拍板后一次性形态 park 保留 next_wake（整份排程）。
+            anyhow::ensure!(
+                !st["next_wake"].is_null(),
+                "parked 流应保留排程（一次性形态 next_wake 即整份排程，BUG-20261206-100）: {st}"
+            );
             anyhow::ensure!(
                 progress_has(&st, "[parked]") && progress_has(&st, "max_turns_total"),
                 "parked 流留痕缺 [parked] 或预算维度名: {st}"
