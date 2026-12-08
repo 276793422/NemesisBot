@@ -266,13 +266,13 @@ pub fn run(action: IssueAction, local: bool) -> Result<()> {
             let issue = store.transition_issue(id, to, &actor).map_err(err)?;
             println!("状态已转移");
             // 落定联动（终态死锁横扫补齐）：done/cancelled 走全仓单一出口
-            // on_issue_settled（环节封存/父单同步/项目收口触发/级联取消-
+            // on_issue_settled（环节封存/父单同步/项目收口触发/级联阻塞-
             // 补派波），与 WSAPI issue.status / issue.move / board_issue
             // 工具同一落定语义。此前 CLI 直写 store 绕过联动（cascade.rs
             // 文档点名的已知边界）：父单悬挂黄字 / 下游依赖单死链 / 项目
             // 永不收口。CLI 进程不装配集群（cluster=None）= 集群侧动作
             // 诚实降级（无下行 task_cancel、补派自然停车），store-only
-            // 联动（父单 sync/项目收口/级联取消/留痕）全生效。
+            // 联动（父单 sync/项目收口/级联阻塞/留痕）全生效。
             // cluster 未编译形态保持旧直写（联动面随 feature 进出）。
             #[cfg(feature = "cluster")]
             if matches!(to, IssueStatus::Done | IssueStatus::Cancelled) {
@@ -281,7 +281,7 @@ pub fn run(action: IssueAction, local: bool) -> Result<()> {
                     nemesis_web::handlers::board::on_issue_settled(&store, None, id, &actor);
                 if !cascaded.is_empty() {
                     println!(
-                        "已级联取消下游 {} 单：{}",
+                        "已级联阻塞下游 {} 单：{}",
                         cascaded.len(),
                         cascaded.join("、")
                     );

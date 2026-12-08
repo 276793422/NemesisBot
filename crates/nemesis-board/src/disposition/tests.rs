@@ -88,7 +88,7 @@ fn decide_all_gap_kinds_fresh_budgets() {
 }
 
 /// 决议二升级阶梯逐级推进（CriterionUndecidable 专项）：
-/// 修订烧尽 → 受限重规划 → 项目级重拆解 → 冻结。
+/// 修订烧尽 → 受限重规划 → 项目级推倒重来收人工闸（刀4）→ 烧尽冻结。
 #[test]
 fn criterion_undecidable_climbs_ladder_never_parks_for_human() {
     // 第 0 级：产品修订。
@@ -112,7 +112,11 @@ fn criterion_undecidable_climbs_ladder_never_parks_for_human() {
         }
     );
 
-    // 第 2 级：受限重规划烧尽 → 项目级推倒重来。
+    // 第 2 级（刀4，2026-12-07）：受限重规划烧尽 → 项目级推倒重来
+    // **收人工闸**——冻结 + 决策请求（ProjectReplanNeedsHuman），不再
+    // 自动推倒。推倒重来摧毁全部已派发工作，NB-6 十一轮锚点战争实证
+    // 它是「整树 cancelled + 项目假 completed」的终局推手；高破坏性
+    // 主权决策与范围裁剪同语义，须人工授权标记放行。
     let e2 = EscalationState {
         amendment_rounds_used: e1.amendment_rounds_used,
         replan_rounds_used: e1.max_replan_rounds,
@@ -120,12 +124,12 @@ fn criterion_undecidable_climbs_ladder_never_parks_for_human() {
     };
     assert_eq!(
         decide_disposition(GapKind::CriterionUndecidable, &e2),
-        Disposition::Replan {
-            scope: ReplanScope::ProjectLevel
+        Disposition::Freeze {
+            reason: FreezeReason::ProjectReplanNeedsHuman
         }
     );
 
-    // 终态：项目级重拆解也烧尽 → 冻结 + 通知（不是等人，是墙）。
+    // 终态：project 预算也烧尽（授权执行过或置满）→ 冻结 + 通知（墙）。
     let e3 = EscalationState {
         amendment_rounds_used: e2.amendment_rounds_used,
         replan_rounds_used: e2.replan_rounds_used,

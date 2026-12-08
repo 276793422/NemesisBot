@@ -2,9 +2,11 @@
 
 use super::*;
 
-/// 父单状态联动：子树（Subtree 闭包，SAN-06/08）全部 done → 父单
-/// in_review；子树任一 cancelled → 父单 in_review + 系统评论标注缺口（人工
-/// 裁决重开或取消）。backlog/todo 先推 in_progress（状态机不允许跨列）。
+/// 父单状态联动：业务实子树（Subtree 闭包，SAN-06/08；**批 2 辅助单
+/// 排除**——修订单/涟漪单/补救单/返工单不进判定，纯辅助子树零动作）全部
+/// done → 父单 in_review；实子树任一 cancelled → 父单 in_review + 系统
+/// 评论标注缺口（人工裁决重开或取消）。backlog/todo 先推 in_progress
+/// （状态机不允许跨列）。
 /// 沿祖先链向上传播**（visited 防环）：终态父单不再早退阻断——状态机
 /// 拒绝终态转移（不强行推列）但缺口评论照写、上层继续重估。旧实现只动
 /// 直接父单且终态早退，中间层 done 之后其下取消叶子对上层永久冻结（收口
@@ -40,11 +42,27 @@ fn sync_one_parent(
     let terminal = parent.status.is_terminal();
     // 子树闭包（SAN-08 Subtree）：只走父子边，穿过中间层看全部后代。
     let subtree = store.descendants(&[parent_id], DescendantEdges::Subtree);
-    if subtree.is_empty() {
+    // 辅助单排除（处置链重设计批 2——击杀链第⑥步）：修订单/涟漪对账单/
+    // 补救子单/返工单是挂在执行单下方的临时工序，其终态（应用成功收场或
+    // 失败取消）不代表业务进度。父单联动的终态判定（all_done /
+    // any_cancelled / 缺口快照 / 终局钩子触发）只看业务实单——混入会把
+    // 「挑战链正常收尾（修订单取消）」的父单误判 any_cancelled → 如实
+    // 终局 → 级联抹掉整树（`1 healed ([7])` 根因）。纯辅助子树（如源单
+    // 只挂修订单）= 无业务子树，联动判定不适用（零动作早退：挑战链收尾
+    // 由修订评审漏斗管，不归父单联动）。FINISH 谓词保留全子树（在途
+    // 派发闸不因过滤放宽：辅助单在飞时父单不垫升，与评审入口同口径）。
+    let real_subtree: Vec<nemesis_board::models::Issue> = subtree
+        .iter()
+        .filter(|c| !is_auxiliary_issue(c))
+        .cloned()
+        .collect();
+    if real_subtree.is_empty() {
         return Ok(next);
     }
-    let all_done = subtree.iter().all(|c| c.status == IssueStatus::Done);
-    let any_cancelled = subtree.iter().any(|c| c.status == IssueStatus::Cancelled);
+    let all_done = real_subtree.iter().all(|c| c.status == IssueStatus::Done);
+    let any_cancelled = real_subtree
+        .iter()
+        .any(|c| c.status == IssueStatus::Cancelled);
     if !all_done && !any_cancelled {
         return Ok(next);
     }
@@ -96,35 +114,20 @@ fn sync_one_parent(
         store.transition_issue(parent_id, IssueStatus::InReview, actor)?;
     }
     if !all_done {
-        // 终局收口（终局收口 goal 批 3）：子树全终态且含 cancelled →
-        // 触发父单如实终局收口钩子（确定性无 LLM、幂等——终局后父单
-        // is_terminal 不再命中，无重发风暴）。收口接管可见性（⛔ 终局
-        // 收口评论注记哪些子单为何终局 + 三通道通知），「等待人工裁决」
-        // 缺口评论不再写（文案与终局态矛盾）。mixed（仍有在途子单）不
-        // 触发：父单维持既有垫升/评论形态，等剩余子单落定后同步链重入。
-        // 钩子未注册（无 bot 装配形态）→ 落到下方缺口评论，人工可见性
-        // 保留。终态父单已收过口，不重复触发。
-        let all_terminal = subtree.iter().all(|c| c.status.is_terminal());
-        if !terminal
-            && all_terminal
-            && let Some(hook) = PARENT_REVIEW_HOOK.get()
-        {
-            hook(parent_id);
-            return Ok(next);
-        }
-        // 缺口评论列全子树非 done 项（旧实现只列直接子单——孙层缺口不可
-        // ）。终态父单（无法推列）也写：SAN-06 冻结缺口就此显形而非
+        // any_cancelled 形态：父单进评审列停住等人工裁决（重开补交付或
+        // 人工取消），不自动收口。缺口评论列全子树非 done 项。终态父单
+        // （无法推列）也写：SAN-06 冻结缺口就此显形而非
         // 永久沉默。非终态父单也恒进入（缺口快照实时化）：旧防重语义
         // 「已在 in_review 不重复写」会把评论冻结在旧快照上（实况 NB-51
         // 评论列子单 in_review，实际已 cancelled）——防刷屏由下方逐字
         // 去重管（内容未变跳过，缺口集合变化补写显形）。
-        let gap: Vec<String> = subtree
+        let gap: Vec<String> = real_subtree
             .iter()
             .filter(|c| c.status != IssueStatus::Done)
             .map(|c| format!("{}（{}）", c.number, c.status))
             .collect();
         let content = format!(
-            "⚠ 子任务存在未完成项，父任务收口待子树全部落定：{}",
+            "⚠ 子任务存在未完成项，父任务收口进评审等待人工裁决：{}",
             gap.join("、")
         );
         // C-（复核）：缺口评论去重——与最近一条同款系统评论逐字比较，
@@ -152,9 +155,11 @@ fn sync_one_parent(
             })?;
             // 铃铛通知只对「含终局子单」的挂起形态响（缺口可感知性）：
             // 常规流转（纯在途子单）每单落定都会重写本评论，恒响会吵；
-            // cancelled 在场的 mixed / 钩子缺席的全终态挂起才是需要人
-            // 知情的异常形态。
-            if subtree.iter().any(|c| c.status == IssueStatus::Cancelled)
+            // cancelled 在场的挂起形态才是需要人知情的异常形态（批 2：
+            // 只看业务实单——辅助单取消是挑战链正常收尾，不响铃）。
+            if real_subtree
+                .iter()
+                .any(|c| c.status == IssueStatus::Cancelled)
                 && let Err(e) = store.notify_dispatch_event(
                     parent_id,
                     nemesis_board::notification_kind::REMEDIATION_ALERT,
@@ -176,11 +181,11 @@ fn sync_one_parent(
 /// 卡死签名 = 有子树 + 自己未推进列（backlog/todo/in_progress/blocked——
 /// **in_review 刻意不在射程**：healed 后父单即 in_review，若纳入签名周期
 /// sweep 会对「评审已升级停车等人工」的父单反复重发 PARENT_REVIEW_HOOK 刷评
-/// 审；in_review 态归 replay/retrigger 管辖。**carve-out（终局收口 goal 批
-/// 3）**：子树全终态且含 cancelled 的 in_review 父单纳入——如实终局分支
-/// 确定性无 LLM 且终局后不再命中，无重发风暴；这是子单终局收口（不经
-/// settle 联动，terminal_close_issue 直写 transition）后父单的唯一周期性
-/// 重触发面（≤5 分钟收敛））+ 子树（Subtree）非空且全终态：
+/// 审；in_review 态归 replay/retrigger 管辖——子树含 cancelled 的 in_review
+/// 父单是停车等人工裁决形态，同样不重触发）+ 业务实子树非空且全终态
+/// （**批 2 辅助单排除**：修订单/涟漪单/补救单/返工单不进签名——纯辅助
+/// 子树与「实单终态 + 辅助单在途」形态不命中，挑战挂起单（Blocked +
+/// 活跃修订单）永不治愈）：
 /// 正常流转中该形态不存在（终态落定必经 settle 联动同步父单），只出现在
 /// 联动丢失场景。补跑 [`sync_parent_status`]（幂等内建：缺口评论逐字去重、
 /// in_review 不重复推列、终态父单跳过、FINISH 谓词闸 all-done 臂）。
@@ -208,15 +213,24 @@ pub fn reconcile_parent_status_all(store: &Arc<BoardStore>, actor: &Actor) -> Ve
             continue;
         }
         let subtree = store.descendants(&[issue.id], DescendantEdges::Subtree);
-        if subtree.is_empty() || !subtree.iter().all(|c| c.status.is_terminal()) {
+        // 辅助单排除（处置链重设计批 2——缺陷③）：卡死/治愈签名只看业务
+        // 实单。纯辅助子树（如源单只挂修订单）与「实单终态 + 辅助单在途」
+        // 形态都不再命中签名——修订单取消 ≠ 源单缺口裁决，挑战链收尾由
+        // 修订评审漏斗管，对账器不得旁路（日志铁证 `1 healed ([7])` 的
+        // 根因封死）。
+        let real_subtree: Vec<_> = subtree.iter().filter(|c| !is_auxiliary_issue(c)).collect();
+        if real_subtree.is_empty() || !real_subtree.iter().all(|c| c.status.is_terminal()) {
             continue;
         }
-        // 终局收口（批 3）carve-out：in_review 本不在射程（防钩子重发
-        // 刷评审）——但「子树全终态且含 cancelled」的 in_review 父单是
-        // 如实终局候选（确定性无 LLM、终局后不再命中）；无 cancelled 的
-        // in_review 父单维持排除（LLM 评审面归 replay/retrigger）。
-        let has_cancelled = subtree.iter().any(|c| c.status == IssueStatus::Cancelled);
-        if issue.status == IssueStatus::InReview && !has_cancelled {
+        // 挑战挂起保护（belt-and-suspenders）：Blocked + 活跃修订单在场的
+        // 实单即使实子树全终态也永不「治愈」——挂起是挑战链的运行态，
+        // 不是联动丢失（is_challenge_suspended 与 dispatch.rs 拒操闸同源）。
+        if is_challenge_suspended(store, &issue) {
+            continue;
+        }
+        // in_review 父单一律不在射程（防钩子重发刷评审）：评审已停车等
+        // 人工的父单由人工 review.retrigger / 直接处置接管。
+        if issue.status == IssueStatus::InReview {
             continue;
         }
         if let Err(e) = sync_parent_status(store, issue.id, actor) {
@@ -233,9 +247,11 @@ pub fn reconcile_parent_status_all(store: &Arc<BoardStore>, actor: &Actor) -> Ve
 /// 状态/在途/依赖闸），随后父单状态联动。错误只 warn 不上抛（联动是
 /// 附加动作，不阻断落定本身）。接线点：WSAPI `issue.status` / `issue.move`
 /// 落到 done/cancelled 时 + CLI `issue status` 终态转移（横扫补齐，
-/// cluster=None 诚实降级）+ board_issue 工具 + replan 取消 + 终局收口
-/// 漏斗（decision.rs）。
-/// 返回级联取消的编号列表（`issue.cancel` 响应体披露）。
+/// cluster=None 诚实降级）+ board_issue 工具 + replan 取消 + 人工
+/// `issue.cancel`——级联落定的单一出口（2026-12-08 流程恢复后终局收口
+/// 漏斗退役，取消侧统一走本函数）。
+/// 返回级联阻塞的编号列表（`issue.cancel` 响应体披露；批 2 反转：
+/// 级联阻塞取代级联取消——环节不可抹除）。
 /// B1.5：下行动作拆出 [`settle_dispatch_downlink`]（落定接缝的簇下行实现，
 /// 经 ISSUE_SETTLED_DISPATCH_HOOK 回调装配——本函数保留头部父单/项目联动
 /// + 尾部转调）。
@@ -444,8 +460,8 @@ pub fn seal_revert_on_rollback(store: &Arc<BoardStore>, issue: &nemesis_board::m
 /// 类型——外围真实环境件随 cluster 门，与 cluster_backend.rs 分界一致；
 /// 零 cfg 核心是 writeback.rs 的 apply_review_decision + 钩子槽，本函数
 /// 是 bot 装配层经 ISSUE_SETTLED_DISPATCH_HOOK 回调注入的实现面）。
-/// 取消 → 依赖闸死链级联取消；非取消 → 依赖满足的待派子单补派。
-/// 返回级联取消的编号列表（`issue.cancel` 响应体披露）。
+/// 取消 → 依赖闸死链级联阻塞；非取消 → 依赖满足的待派子单补派。
+/// 返回级联阻塞的编号列表（`issue.cancel` 响应体披露）。
 #[cfg(feature = "cluster")]
 pub fn settle_dispatch_downlink(
     store: &Arc<BoardStore>,
@@ -459,11 +475,11 @@ pub fn settle_dispatch_downlink(
         .unwrap_or(false);
     if cancelled {
         // 依赖闸只认 done 且状态机无 reopen——依赖取消后 dependents
-        // 永远无法派发（死链）。级联取消让死链显形：各自留痕 + 父单经
-        // sync_parent_status 进 in_review + 缺口评论。（reopen 已补上
-        // cancelled→backlog 出口：级联取消的单可用 issue.reopen 复活。）
-        // F-：级联边 = 依赖边 ∪ 父子边（见 cascade_cancel_dependents）。
-        cascade_cancel_dependents(store, cluster, issue_id, actor)
+        // 永远无法派发（死链）。级联阻塞让死链显形：下游冻结（Blocked）
+        // + 各自留痕 + 父单经 sync_parent_status 缺口快照（批 2 反转：
+        // 环节不可抹除——不取消、只阻塞，上游恢复或人工放行后重派）。
+        // F-：级联边 = 依赖边 ∪ 父子边（见 cascade_block_dependents）。
+        cascade_block_dependents(store, cluster, issue_id, actor)
     } else {
         match store.dependents_of(issue_id) {
             Ok(deps) => {
@@ -500,12 +516,13 @@ pub fn settle_dispatch_downlink(
 }
 
 /// 下行 task_cancel（fire-and-forget，30s 超时）：`issue.cancel` 在途取消
-/// 与级联取消（[`cascade_cancel_dependents`]）共用的单一出口。送达失败不
+/// 与级联阻塞在途连带终结（[`cascade_block_dependents`]）共用的单一出口。
+/// 送达失败不
 /// 影响 A 侧终态（worker 回报被写回幂等早退兜住），评论留痕；RPC client
 /// 不可用时 warn 放弃（best-effort，不阻断取消本体）。
 #[cfg(feature = "cluster")]
 /// pub：replan 执行臂（nemesisbot `board_replan.rs`）跨 crate 共用（同
-/// `dispatch_issue_core`/`confirm_plan`/`cascade_cancel_dependents` 先例）
+/// `dispatch_issue_core`/`confirm_plan`/`cascade_block_dependents` 先例）
 /// 取消建议动作命中在途派发时必须走同一下行取消出口，不得另搓第二套
 ///
 pub fn spawn_task_cancel(
@@ -561,58 +578,83 @@ pub fn spawn_task_cancel(
     });
 }
 
-/// 级联取消（+ F- + SAN-08）：root 落 cancelled 后，两条「挂在
-/// 我身上就会陪葬」的边全部级联——**依赖边**（`dependents_of`：依赖我的
-/// 单，依赖闸只认 done，死链显形）+ **父子边**（`list_children`：planner
-/// 拆解的依赖边是兄弟链、从不指向父单，只走依赖边则 cancel 父单恒零级联，
-/// 子单沦为僵尸 backlog 且补派触发器还会继续派它们空烧 token）。遍历统一
-/// 走 [`nemesis_board::store::BoardStore::descendants`]（依赖∪父子闭包，
-/// visited 防环）——**穿过终态单继续下探**：旧手搓 BFS 在终态单上直接
-/// 跳过且不入队，done/cancelled 中间节点之下的死链从此不可见（依赖链
-/// 穿不过已完成的环节）。终态过滤在动作侧：只有非终态节点被取消。
-/// 在途派发连带取消（竞态守卫赢才动派发行 + 集群在则下行 task_cancel）。
-/// 每单系统评论留痕（**转移成功后**落盘，恒接在状态机自带的 status_change
-/// 评论之后——BUG-20261112-113：先斩后奏会在竞态失败的 done 单上残留
-/// 「已取消」谎言评论）；各
-/// 父单经 [`sync_parent_status`] any_cancelled 分支进 in_review + 缺口
-/// 评论。传导断路：某节点取消失败（竞态输给 worker 完成）则其下游不再
-/// 连带取消（与旧「失败不入队」语义等价）。返回被连带取消的编号列表
+/// 级联阻塞（+ F- + SAN-08；处置链重设计批 2——反转 12-07「终局级联」
+/// 决议，I1 环节不可抹除）：root 落 cancelled（人工 `issue.cancel`——流程
+/// 恢复后级联落定单一出口的唯一取消来源）后，两
+/// 条「挂在我身上就会死链」的边全部级联——**依赖边**（`dependents_of`：
+/// 依赖我的单，依赖闸只认 done，死链显形）+ **父子边**（`list_children`：
+/// planner 拆解的依赖边是兄弟链、从不指向父单，只走依赖边则 cancel 父单
+/// 恒零级联，子单沦为僵尸 backlog 且补派触发器还会继续派它们空烧
+/// token）。遍历统一走 [`nemesis_board::store::BoardStore::descendants`]
+/// （依赖∪父子闭包，visited 防环）——**穿过终态单继续下探**：done/
+/// cancelled 中间节点之下的死链同样不可派发（依赖链穿不过已完成的环
+/// 节）。终态过滤在动作侧：只有非终态节点被动作。
+///
+/// **动作从「Cancelled 终态」改为「Blocked 冻结」**：环节是资产不是消耗
+/// 品，系统自动路径永不产生 cancelled（I1；取消只能来自人工 issue.cancel
+/// 对单显式动作）。下游单 → Blocked + 系统评论「⛔ 上游 {root}
+/// 已取消/冻结，本单阻塞等待恢复」——上游恢复（重派/复核）或人工
+/// issue.reopen / issue.status 回 todo 后重派（Blocked→Todo 状态机边，
+/// 挑战恢复链先例）。冻结只按住本单及其下游，兄弟分支照常跑。
+/// 在途派发连带终结（竞态守卫赢才动派发行 + 集群在则下行 task_cancel）：
+/// worker 不再空烧，迟到回报被写回幂等早退兜住。
+/// 每单系统评论留痕（**转移成功后**落盘，恒接在状态机自带的
+/// status_change 评论之后——BUG-20261112-113 纪律）；各父单经
+/// [`sync_parent_status`] 联动（Blocked 是非终态：父单垫升/缺口快照
+/// 照常，不再触发如实终局）。**传导断路**：某节点转移失败（竞态输给
+/// worker 完成）则其下游不再连带（与旧语义等价）。**已 Blocked 节点跳过
+/// 动作**（幂等：重复取消/二次冻结不刷评论不重复在途守卫）但继续传导
+/// （其下游同为死链，可见面必须完整）。返回被连带阻塞的编号列表
 /// （cancel 响应体披露，不再无声）。
 ///
+/// 恢复通路注记：`issue.reopen` 只收 cancelled（父单存活校验），Blocked
+/// 的恢复走 `issue.status` 回 todo（状态机合法边；补派触发器状态闸对
+/// Blocked 不动单——依赖闸放行的自动重派只扫待派态），回 todo 后落定
+/// 联动/派发波按依赖闸自动派出。
+///
 /// pub：replan 执行臂（nemesisbot `board_replan.rs`）跨 crate 共用（同
-/// `dispatch_issue_core`/`confirm_plan` 先例）——取消建议动作必须走同一
-/// 级联取消机制（传导断路/在途派发取消/父单同步/留痕全对齐），不得另搓
-/// 第二套。
+/// `dispatch_issue_core`/`confirm_plan` 先例）——下行取消出口共用，不得
+/// 另搓第二套。
 #[cfg(feature = "cluster")]
-pub fn cascade_cancel_dependents(
+pub fn cascade_block_dependents(
     store: &Arc<BoardStore>,
     cluster: Option<&Arc<nemesis_cluster::cluster::Cluster>>,
     root_id: i64,
     actor: &Actor,
 ) -> Vec<String> {
-    let mut cascaded: Vec<String> = Vec::new();
+    let mut blocked: Vec<String> = Vec::new();
     let Ok(root_issue) = store.get_issue(root_id) else {
-        return cascaded;
+        return blocked;
+    };
+    let root_word = if root_issue.status == IssueStatus::Cancelled {
+        "已取消"
+    } else {
+        "冻结"
     };
     let mut stopped: std::collections::HashSet<i64> = std::collections::HashSet::new();
     for dep in store.descendants(&[root_id], DescendantEdges::CascadeUnion) {
         if dep.status.is_terminal() {
             continue;
         }
-        // 传导断路：任一直接上游（父单/依赖）取消失败 → 本单不再连带。
+        // 已 Blocked：跳过动作（幂等——重复取消/二次冻结不刷评论），
+        // 继续传导（不进 stopped：其下游仍要显形）。
+        if dep.status == IssueStatus::Blocked {
+            continue;
+        }
+        // 传导断路：任一直接上游（父单/依赖）动作失败 → 本单不再连带。
         let mut upstream_blocked = dep.parent_issue_id.is_some_and(|p| stopped.contains(&p));
         if !upstream_blocked {
             match store.dependencies_of(dep.id) {
                 Ok(ups) => upstream_blocked |= ups.iter().any(|u| stopped.contains(u)),
                 Err(e) => {
-                    tracing::warn!("[Board] 级联取消 dependencies_of({}) 查询失败：{e}", dep.id)
+                    tracing::warn!("[Board] 级联阻塞 dependencies_of({}) 查询失败：{e}", dep.id)
                 }
             }
         }
         if upstream_blocked {
             continue;
         }
-        // 在途派发连带取消：竞态守卫（赢 = 终结派发行）→ 集群在则下行
+        // 在途派发连带终结：竞态守卫（赢 = 终结派发行）→ 集群在则下行
         // task_cancel（worker 不再空烧）。输给 worker 回报/超时 sweep →
         // 不动派发行（随后的 transition 状态机会诚实拒绝）。
         if let Ok(Some(d)) = store.get_active_dispatch(dep.id) {
@@ -624,26 +666,22 @@ pub fn cascade_cancel_dependents(
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    tracing::warn!("[Board] 级联取消 {} 在途派发失败：{e}", dep.number)
+                    tracing::warn!("[Board] 级联阻塞 {} 在途派发终结失败：{e}", dep.number)
                 }
             }
         }
-        if let Err(e) = store.transition_issue(dep.id, IssueStatus::Cancelled, actor) {
-            tracing::warn!("[Board] 级联取消 {} 失败：{e}", dep.number);
+        if let Err(e) = store.transition_issue(dep.id, IssueStatus::Blocked, actor) {
+            tracing::warn!("[Board] 级联阻塞 {} 失败：{e}", dep.number);
             stopped.insert(dep.id);
             continue;
         }
-        // 留痕在转移成功后落盘（BUG-20261112-113）：此前评论先于 transition
-        // 写入——竞态输给 worker 完成（done 终态拒绝 cancelled 转移，传导断路
-        // 文档明言的现实路径）时，done 单上残留「已取消」谎言评论 + 对终态单
-        // 错误的 reopen 建议，审计线程事实性失真（cascaded 清单正确不含失败
-        // 单，但单据自身评论在撒谎）。转移成功才落盘 = 评论恒为事实，且恒接
-        // 在状态机自带的 status_change 评论之后（顺序可断言）。
+        // 留痕在转移成功后落盘（BUG-20261112-113）：评论恒为事实，且恒
+        // 接在状态机自带的 status_change 评论之后（顺序可断言）。
         if let Err(ce) = store.add_comment(nemesis_board::NewComment {
             issue_id: dep.id,
             author: nemesis_board::Actor::system("board"),
             content: format!(
-                "⛔ {} 已取消，本单级联取消（父单或依赖取消即死链；可 issue.reopen 复活）",
+                "⛔ 上游 {} {root_word}，本单阻塞等待恢复（上游恢复后人工 issue.status 回 todo 即恢复派发）",
                 root_issue.number
             ),
             parent_id: None,
@@ -654,21 +692,21 @@ pub fn cascade_cancel_dependents(
                 dep.id
             );
         }
-        cascaded.push(dep.number.clone());
+        blocked.push(dep.number.clone());
         if let Some(pid) = dep.parent_issue_id
             && let Err(e) = sync_parent_status(store, pid, actor)
         {
-            tracing::warn!("[Board] 级联取消后父单 {pid} 联动失败：{e}");
+            tracing::warn!("[Board] 级联阻塞后父单 {pid} 联动失败：{e}");
         }
     }
-    cascaded
+    blocked
 }
 
 /// `issue.cancel` 实现（cluster 编译时， per-task cancel + / 修复）：
 /// 有在途派发 → 竞态守卫（只认 dispatched 态，Some=赢）→ 终态 → 下行
 /// task_cancel；无在途派发（停车场单/依赖闸未放行单）→ 直接终态，集群
 /// 非必需。两条路径落定后统一走 [`on_issue_settled`] 联动（父单收口 +
-/// dependents 级联取消）——取消不再是孤岛操作。
+/// dependents 级联阻塞）——取消不再是孤岛操作。
 #[cfg(feature = "cluster")]
 pub(super) async fn issue_cancel(
     store: &Arc<BoardStore>,
@@ -704,7 +742,7 @@ pub(super) async fn issue_cancel(
 
         // 下行取消（fire-and-forget）：B 端 gateway 收 task_cancel → abort
         // 任务。送达失败不影响 A 侧终态（worker 回报被写回幂等早退兜住），
-        // 评论留痕。（与级联取消共用 [`spawn_task_cancel`] 单一出口。）
+        // 评论留痕。（与级联阻塞共用 [`spawn_task_cancel`] 单一出口。）
         spawn_task_cancel(store, &cluster, id, &worker_id, &tid);
     }
 
@@ -716,10 +754,11 @@ pub(super) async fn issue_cancel(
         issue
     };
 
-    // 落定联动（父单收口 + dependents 级联取消）——错误只 warn，
-    // 不回滚取消。：级联清单随响应披露（被连带取消的子单编号），不再
-    // 无声——用户据此知道哪些单被连带、可用 issue.reopen 拉回。
-    let cascade_cancelled = on_issue_settled(store, ctx.state.cluster.as_ref(), id, &actor);
+    // 落定联动（父单收口 + dependents 级联阻塞）——错误只 warn，
+    // 不回滚取消。：级联清单随响应披露（被连带阻塞的子单编号），不再
+    // 无声——用户据此知道哪些单被按住、各自评论带恢复指引（上游恢复
+    // 或人工 issue.reopen / issue.status 回 todo 后重派）。
+    let cascade_blocked = on_issue_settled(store, ctx.state.cluster.as_ref(), id, &actor);
 
     // 取消 = 已裁决（恢复动作之一）：归档停车档案。（B2.4：归档单一
     // 真相源 = core funnel，使用点全路径直连。）
@@ -727,7 +766,7 @@ pub(super) async fn issue_cancel(
     Ok(Some(serde_json::json!({
         "cancelled": true,
         "task_id": (!task_id.is_empty()).then_some(task_id),
-        "cascade_cancelled": cascade_cancelled,
+        "cascade_blocked": cascade_blocked,
         "issue": issue_to_view(store, &issue)?,
     })))
 }

@@ -473,7 +473,7 @@ async fn agt_run_planner_discussion_wait_hint_injected() {
         Box::new(AgtPromptCaptureProvider(seen.clone())),
         AgentConfig::default(),
     ));
-    run_planner(&al, &parent, Vec::new(), None, Some(600), None)
+    run_planner(&al, &parent, Vec::new(), None, Some(600), None, None)
         .await
         .unwrap();
     let first = seen.lock().unwrap()[0].clone();
@@ -504,6 +504,7 @@ async fn agt_run_planner_discussion_wait_hint_injected() {
         Some("- node-b [role=worker tags=rust]".to_string()),
         Some(600),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -518,7 +519,7 @@ async fn agt_run_planner_discussion_wait_hint_injected() {
     );
 
     // None = 不渲染（无该段——传导面关断时不污染既有 prompt 字节）。
-    run_planner(&al, &parent, Vec::new(), None, None, None)
+    run_planner(&al, &parent, Vec::new(), None, None, None, None)
         .await
         .unwrap();
     let second = seen.lock().unwrap()[2].clone();
@@ -544,7 +545,7 @@ async fn agt_run_planner_surrender_llm_fail_and_success() {
         Box::new(AgtBadPlannerProvider),
         AgentConfig::default(),
     ));
-    let err = run_planner(&al, &parent, Vec::new(), None, None, None)
+    let err = run_planner(&al, &parent, Vec::new(), None, None, None, None)
         .await
         .unwrap_err();
     assert!(err.contains("连续 3 轮无法解析"), "{err}");
@@ -554,7 +555,7 @@ async fn agt_run_planner_surrender_llm_fail_and_success() {
         Box::new(AgtDownProvider),
         AgentConfig::default(),
     ));
-    let err2 = run_planner(&al_down, &parent, Vec::new(), None, None, None)
+    let err2 = run_planner(&al_down, &parent, Vec::new(), None, None, None, None)
         .await
         .unwrap_err();
     assert!(err2.contains("planner LLM 调用失败"), "{err2}");
@@ -568,6 +569,7 @@ async fn agt_run_planner_surrender_llm_fail_and_success() {
         &al_ok,
         &parent,
         vec!["过往经验: 先补测试".into()],
+        None,
         None,
         None,
         None,
@@ -604,6 +606,7 @@ async fn w5_run_planner_retry_appends_cluster_profile() {
         &parent,
         Vec::new(),
         Some("- PyWorker [role=worker tags=python]".to_string()),
+        None,
         None,
         None,
     )

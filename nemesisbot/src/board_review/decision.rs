@@ -834,13 +834,8 @@ pub(super) fn spawn_review_retry(deps: BoardReviewDeps, issue_id: i64, attempt: 
 /// `<workspace>/board/handoffs/<NB-x>.json`）+ 返回人可读评论的档案注记
 /// 尾巴。verdict_chain 从 U-C timeline 聚合提取（每轮决策全程链，单一
 /// 真相源）。写失败只 WARN + 返回空串——停车评论照发（停车优先，档案
-/// 缺席诚实）。
-///
-/// **防御性保留件（终局收口 goal）**：终局收口改造后 board_review 流程层
-/// 不再有任何停车点调用本函数（牌不再点亮），机制保留作防御性保险
-///（人工/外部工具显式构造停车现场的通道；needs_user 投影/前端徽标/恢复
-/// 链同族保留）。dead_code 告警有意压住。
-#[allow(dead_code)]
+/// 缺席诚实）。流程恢复后停车站点（评审链各停车闸 / 修订单结构前置 /
+/// 总监穷尽等）统一经本函数落档案。
 pub(crate) fn park_with_handoff(
     deps: &BoardReviewDeps,
     issue_number: &str,
@@ -897,162 +892,11 @@ pub(crate) fn park_with_handoff(
 }
 
 // ---------------------------------------------------------------------------
-// 终局收口内核（2026-12-06 终局收口 goal 批 1）：「✋ 待你决策」牌消灭的
-// 主漏斗——决策尾巴（升级烧尽 / 预算止损 / 策略墙 / 挑战烧尽 / 父单项目
-// 未定等）不再停车等人裁决，走本函数如实终局：cancelled 终态 + 结构化
-// 缺口评论 + 三通道通知 + 决策流审计，五件齐。牌（handoff 读写归档 /
-// needs_user 投影 / 前端徽标）机制保留作防御性保险，流程层不再产生能
-// 点亮它的状态。再战 = 用户主权（issue.reopen / 手动重派 / 调预算），
-// 本漏斗不新增自动再战通道。
+// 终局收口内核（终局收口 goal 批 1）已随流程恢复（2026-12-08）整体退役：
+// 决策尾巴不再自动终局取消——验收反复不过一律停车等人（档案 + ⛔ 评论）。
+// 级联落定出口 on_issue_settled 仍由人工 issue.cancel / 看板工具 /
+// 修订单取消等取消路径共用（语义不变）。
 // ---------------------------------------------------------------------------
-
-/// 终局收口上下文（缺口档案四要素；`gap_detail` 由调用方用
-/// `render_gap_with_criteria` 等现成渲染产物填）。
-pub(crate) struct TerminalClosure<'a> {
-    /// GapKind slug（`GapKind::as_str` 词族；非 GapKind 语义的尾巴用同形
-    /// slug，如 `challenge_chain_limit`）。
-    pub gap_kind: &'a str,
-    /// 人读缺口标签（评论标题行）。
-    pub gap_label: &'a str,
-    /// 差距正文（多行人读）。
-    pub gap_detail: String,
-    /// 已尝试阶梯摘要（多行人读）。
-    pub tried: String,
-    /// 再战途径（用户主权通道指引）。
-    pub resume_hint: &'a str,
-    /// 评论开头 @提及（交付 worker 知情；空串 = 无提及）。
-    pub mention: String,
-    /// mail 通知键（`mail_notify` 白名单键；预算熔断类站点传
-    /// `board_budget`，其余默认 `board_upgrade`）。
-    pub mail_key: &'a str,
-    /// 审计 details 附加字段（round 计数/阶梯用量等每站点细节，合并进
-    /// `record_auto_decide` details）。
-    pub audit_extra: serde_json::Value,
-}
-
-/// 终局收口单一漏斗。返回 false = 未收口（已 Cancelled 幂等短路 / 状态
-/// 机拒绝——诚实 WARN，调用方不再补停车）；true = 五件齐落地。
-pub(crate) fn terminal_close_issue(
-    deps: &BoardReviewDeps,
-    issue: &nemesis_board::Issue,
-    closure: TerminalClosure<'_>,
-) -> bool {
-    // 幂等：已终局（并发收口 / 人工先关）→ 不重复评论不重复通知。
-    if issue.status == IssueStatus::Cancelled {
-        info!(
-            "[BoardReview] issue {}({}) 已是 cancelled，终局收口幂等短路",
-            issue.id, issue.number
-        );
-        return false;
-    }
-    let system = Actor::system("board-review");
-    if let Err(e) = deps
-        .store
-        .transition_issue(issue.id, IssueStatus::Cancelled, &system)
-    {
-        warn!(
-            "[BoardReview] issue {}({}) 终局收口状态转移失败：{e}",
-            issue.id, issue.number
-        );
-        return false;
-    }
-    // 遗留停车档案归档（best-effort，缺席 = no-op）：终局 ≠ 等人，旧
-    // 档案必须随收口熄灭（needs_user 投影消失），否则牌从旧停车残留在
-    // 终局单上假亮。
-    nemesis_workflow_core::funnel::archive_handoff_best_effort_in(&deps.workspace, &issue.number);
-    // 结构化缺口评论（终局档案本体；无「待你决策」标记——牌不再点亮）。
-    let body = format!(
-        "{}⛔ 终局收口（{}）\n\n{}\n\n**已尝试**：\n{}\n\n**再战途径**：{}",
-        closure.mention, closure.gap_label, closure.gap_detail, closure.tried, closure.resume_hint,
-    );
-    if let Err(e) = deps.store.add_comment(nemesis_board::NewComment {
-        issue_id: issue.id,
-        author: system.clone(),
-        content: body.clone(),
-        parent_id: None,
-        ctype: nemesis_board::CommentType::System,
-    }) {
-        warn!("[BoardReview] issue {} 终局缺口评论落库失败：{e}", issue.id);
-    }
-    emit_terminal_notice(deps, issue, &closure, &body);
-    // 决策流审计（GapKind 结构化进 details——审计行即结构化落点，无独立
-    // disposition 表；决策流 tab / rollback 面同源可见）。
-    let mut audit = serde_json::json!({
-        "gap_kind": closure.gap_kind,
-        "gap_label": closure.gap_label,
-        "terminal": true,
-    });
-    if let (Some(obj), Some(ex)) = (audit.as_object_mut(), closure.audit_extra.as_object()) {
-        for (k, v) in ex {
-            obj.insert(k.clone(), v.clone());
-        }
-    }
-    record_auto_decide(deps, issue.id, "terminal_close", closure.gap_kind, audit);
-    // 第六件：落定联动（mixed 悬挂死锁根修，走全仓单一出口）。此前漏斗
-    // 只终局本单——下游依赖单无出路（依赖闸只认 done、状态机无自动
-    // reopen → 死链）、本单父单无人 sync（无下游时黄字悬挂）、终局顶层
-    // 父单不触发项目收口检查（项目永不收口）。issue.cancel / issue.status
-    // / board_issue 工具 / replan 全走 on_issue_settled（封存 + 父单同步
-    // + 项目收口触发 + settle_dispatch_downlink——cancelled 分支内部即
-    // cascade_cancel_dependents 级联取消，done 分支为 dependents 补派波），
-    // 终局收口是同一落定语义必须同源，不得另搓第二套（横扫裁决：直接调
-    // 级联会漏父单 sync 与项目收口臂）。父单/项目收口臂（子树已全终态）
-    // 自动 no-op，无额外副作用。
-    let cascaded = nemesis_web::handlers::board::on_issue_settled(
-        &deps.store,
-        Some(&deps.cluster),
-        issue.id,
-        &system,
-    );
-    if !cascaded.is_empty() {
-        info!(
-            "[BoardReview] issue {}({}) 终局收口级联取消下游 {} 单：{}",
-            issue.id,
-            issue.number,
-            cascaded.len(),
-            cascaded.join("、")
-        );
-    }
-    info!(
-        "[BoardReview] issue {}({}) 终局收口完成：{}（牌不再点亮，机制保留）",
-        issue.id, issue.number, closure.gap_kind
-    );
-    true
-}
-
-/// 终局通知三通道（`emit_remediation_alert` 同构：铃铛 + mail + 出站
-/// 推送；全部 best-effort 不阻塞收口）。pub(crate)：项目收口终局臂
-///（父单已终态走不了内核 transition）直接复用本通道。
-pub(crate) fn emit_terminal_notice(
-    deps: &BoardReviewDeps,
-    issue: &nemesis_board::Issue,
-    closure: &TerminalClosure<'_>,
-    body: &str,
-) {
-    let title = format!("{} {}：{}", issue.number, issue.title, closure.gap_label);
-    // ① 站内铃铛（REMEDIATION_ALERT 同 kind 族——订阅者 + 创建者收件）。
-    if let Err(e) = deps.store.notify_dispatch_event(
-        issue.id,
-        nemesis_board::notification_kind::REMEDIATION_ALERT,
-        body,
-    ) {
-        warn!("[BoardReview] issue {} 终局站内通知失败：{e}", issue.id);
-    }
-    // ② mail（调用方指定白名单键；预算熔断 = board_budget，默认 board_upgrade）。
-    crate::mail_notify::try_notify(closure.mail_key, &format!("[看板终局] {title}"), body);
-    // ③ 出站推送（park 推送面复用；stop_kind=terminal_closed 语义位）。
-    super::notify::emit_park_notice(
-        &deps.home,
-        &super::notify::ParkNotice {
-            issue_number: issue.number.clone(),
-            issue_id: issue.id,
-            stop_kind: "terminal_closed",
-            suggested_action: "reopen_or_redispatch",
-            hint: body.chars().take(400).collect(),
-            resume_entry: "issue.reopen".to_string(),
-        },
-    );
-}
 
 // ---------------------------------------------------------------------------
 // S 类自愈挂起通知（终局收口 goal 批 2）：瞬态故障持态站点（评审重试
@@ -1108,12 +952,8 @@ pub(crate) fn notify_selfheal_pending(
 }
 
 /// 环境快照默认字段（最后派发 worker + 状态）——handoff `environment`
-/// 的公共底座；调用方可按需补节点/模型细节。
-///
-/// **防御性保留件（终局收口 goal）**：board_review 流程层停车点全部摘除
-/// 后本助手失去调用方（原供 park_with_handoff 各站点填 environment），
-/// 与 park_with_handoff 同族保留。dead_code 告警有意压住。
-#[allow(dead_code)]
+/// 的公共底座；调用方可按需补节点/模型细节。停车站点（评审链各停车闸 /
+/// 修订单 c 臂 / 总监穷尽）填 environment 的共用助手。
 pub(super) fn last_dispatch_env(
     dispatches: &[nemesis_board::models::DispatchRecord],
 ) -> serde_json::Value {

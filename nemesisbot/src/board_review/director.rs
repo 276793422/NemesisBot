@@ -6,9 +6,10 @@
 //! 交付 → 评审 → 协商全档案），归因到环节、判定可达性、给出修正方案。
 //!
 //! **只诊断不执笔**（用户拍板 ③）：方案落地全走主流程既有通道——
-//! product → 产品修订单 / architecture → 修订单 / plan → 重规划起草 /
-//! implementation → 返工重派（附总监澄清）/ test·review → 澄清 + 复评；
-//! 判「真做不到」或预算烧尽 → 终局 + 通知用户（改方向 / 别做）。
+//! product → 产品修订单 / architecture → 修订单 / plan → 诚实注记（自动
+//! 重排环节已停用，人工重拆解）/ implementation → 返工重派（附总监澄清）/
+//! test·review → 澄清 + 复评；判「真做不到」或预算烧尽 → 停车转人工
+//! （单子停「验收中」，等人工裁决：改方向 / 终止 / 复评）。
 //!
 //! 数据流铁律：bot 打包档案（不托付 LLM 找数据），LLM 只产出结论
 //! schema；落地由 bot 路由。V1 执行体 = 主模型 + 专属提示词单次深审
@@ -18,7 +19,7 @@
 
 use crate::board_review::BoardReviewDeps;
 use anyhow::Result;
-use nemesis_board::models::{CommentType, Issue, IssueStatus, NewComment};
+use nemesis_board::models::{CommentType, Issue, NewComment};
 use nemesis_board::{Actor, ChallengeBlock, ChallengeConstraint, ChallengeType};
 use std::sync::Arc;
 use tracing::{info, warn};
@@ -32,9 +33,9 @@ pub(crate) const DIRECTOR_MAX_ROUNDS: u32 = 2;
 pub(crate) enum DirectorOutcome {
     /// 方案已落地主流程（调用方 return，本轮消费完毕）。
     RemedyDispatched { attribution: String, note: String },
-    /// 判真做不到 → 终局 + 通知（项目改方向 / 别做——用户主权）。
+    /// 判真做不到 → 停车转人工（改方向 / 终止 / 复评——用户主权）。
     Infeasible { rationale: String },
-    /// 预算烧尽（2 轮用尽 / 方案重复）→ 终局 + 通知。
+    /// 预算烧尽（2 轮用尽 / 方案重复）→ 停车转人工。
     Exhausted { rationale: String },
 }
 
@@ -204,11 +205,13 @@ fn dispatch_director_remedy(
             .map_err(|e| anyhow::anyhow!(e))?;
             Ok(format!("架构修订单 {order} 已建并派发"))
         }
-        // plan → 项目级重拆解起草（既有通道）
-        "plan" => {
-            crate::board_replan::spawn_replan_draft(deps.clone(), issue.id, "plan_defect");
-            Ok("重规划起草已挂（board_replan）".to_string())
-        }
+        // plan → 诚实注记（自动重排环节已停用）：总监判据/方案已随裁决
+        // 评论落板（verdict_note），重拆解是人工动作——按总监指令重拆解
+        // 后复评/重派。
+        "plan" => Ok(
+            "总监归因 plan：自动重排环节已停用——总监指令已落评论，请人工按指令重拆解后复评/重派"
+                .to_string(),
+        ),
         // test / review → 澄清 + 复评（AC/评审判据修订指令随评论下发）
         "test" | "review" => {
             let note = format!(
@@ -249,7 +252,9 @@ fn dispatch_director_remedy(
     }
 }
 
-/// 总监终局收口（Infeasible / Exhausted 共用；内外全穷尽的如实记账）。
+/// 总监穷尽停车（Infeasible / Exhausted 共用；内外全穷尽的如实记账）：
+/// 单子停「验收中」转人工（流程恢复）——落停车档案与 ⛔ 评论，等人工
+/// 裁决（改方向 / 终止 / 复评），不终局取消。
 pub(crate) fn director_terminal_close(
     deps: &BoardReviewDeps,
     issue: &Issue,
@@ -257,15 +262,14 @@ pub(crate) fn director_terminal_close(
     trigger: &str,
     human_mention: &str,
 ) -> bool {
-    // 总监轮次记忆随终局漏斗清（terminal_close 内部走清账语义时由调用方
-    // 漏斗兜底；此处直清防御并发窗口残留）。
+    // 总监轮次记忆清（穷尽后人工处置，计数作废）。
     nemesis_board::director_rounds_set(
         &nemesis_board::director_key_for(&deps.home, issue.id),
         0,
         0,
     );
-    // 底层失败证据随终局下发（数据流铁律：bot 摆证据，不托付 LLM 回忆）：
-    // 终局评论必须自带「为什么会走到这一步」的原文证据——优先收割最新
+    // 底层失败证据随停车下发（数据流铁律：bot 摆证据，不托付 LLM 回忆）：
+    // 评论必须自带「为什么会走到这一步」的原文证据——优先收割最新
     // 一条锚点客观检查失败评论（含锚点逐条差距），回落最新验收差距评论；
     // 都缺席（如预算熔断先于任何评审差距落评论）则诚实省略证据段。
     let evidence = {
@@ -283,31 +287,63 @@ pub(crate) fn director_terminal_close(
         Some(ev) => format!("\n\n## 底层失败证据（最新差距摘录）\n{ev}"),
         None => String::new(),
     };
-    crate::board_review::terminal_close_issue(
+    // U-A：停车现场落盘（verdict_chain 全程链）。
+    let dispatches = deps.store.list_dispatches(issue.id).unwrap_or_default();
+    let handoff_note = super::park_with_handoff(
         deps,
-        issue,
-        crate::board_review::TerminalClosure {
-            gap_kind: "director_exhausted",
-            gap_label: "技术总监穷尽终局（内外全穷尽）",
-            gap_detail: format!(
-                "内部修正链（返工→换人→协商→架构修订→产品修订）与外部技术总监\
-                 全部穷尽后仍无法收口。触发：{trigger}。\n\n{reason}\n\n\
-                 此时需要人裁决：项目改方向，或终止本单。{evidence_seg}"
+        &issue.number,
+        issue.id,
+        nemesis_board::handoff::HandoffSpec {
+            stop_kind: "director_exhausted",
+            suggested_action: "manual_check",
+            hint: format!(
+                "内部修正链（返工→换人→协商→架构修订→产品修订）与外部技术总监全部穷尽后仍无法收口。触发：{trigger}。{reason}\n\n此时需要人裁决：项目改方向，或终止本单。"
             ),
-            tried: format!(
-                "技术总监介入预算 {DIRECTOR_MAX_ROUNDS} 轮已按方案去重规则用尽/判定不可达成"
-            ),
-            resume_hint: "改方向：修单据/PRD 后 issue.dispatch 或新建单；终止：保持 cancelled；\
-                 不同意见：review.retrigger（number=NB-x）复评",
-            mention: human_mention.to_string(),
-            mail_key: "board_upgrade",
-            audit_extra: serde_json::json!({
-                "disposition": "terminal:director_exhausted",
-                "trigger": trigger,
-                "reason": reason,
-            }),
+            resume_entry: "issue.dispatch（修订后重派）/ review.retrigger（number=NB-x）复评"
+                .into(),
+            environment: super::last_dispatch_env(&dispatches),
+            attempted: vec![serde_json::json!({
+                "action": "director",
+                "result": format!(
+                    "技术总监介入预算 {DIRECTOR_MAX_ROUNDS} 轮已按方案去重规则用尽/判定不可达成"
+                ),
+            })],
         },
-    )
+    );
+    let msg = format!(
+        "{}🎩 技术总监穷尽：内外全穷尽仍无法收口，已停止自动处理，请人工裁决（改方向：修单据/PRD 后重派；终止：人工处理；不同意见：复评）。{handoff_note}{evidence_seg}",
+        human_mention
+    );
+    let _ = deps.store.add_comment(NewComment {
+        issue_id: issue.id,
+        author: Actor::system("board-review"),
+        content: msg,
+        parent_id: None,
+        ctype: CommentType::Comment,
+    });
+    crate::mail_notify::try_notify(
+        "board_upgrade",
+        "🎩 看板技术总监穷尽停车",
+        &format!(
+            "看板单 {} 技术总监穷尽（内外全穷尽仍无法收口），已停车转人工。\n\n触发：{trigger}\n{reason}",
+            issue.number
+        ),
+    );
+    super::record_auto_decide(
+        deps,
+        issue.id,
+        "escalate_human",
+        "director_exhausted",
+        serde_json::json!({
+            "trigger": trigger,
+            "reason": reason,
+        }),
+    );
+    warn!(
+        "[BoardReview] 单 {} 总监穷尽（{trigger}）→ 停车转人工（保持 in_review）",
+        issue.number
+    );
+    true
 }
 
 // ---- LLM 调用与解析 ----
@@ -438,17 +474,31 @@ pub(crate) fn build_workchain_dossier(
 ) -> String {
     let store = &deps.store;
     let mut d = format!(
-        "# 工作链档案：{}（{}）\n\n## 触发\n{}\n\n## 本单全文\n### 标题\n{}\n### 描述\n{}\n### 验收标准\n{}\n",
-        issue.number,
-        issue.title,
-        trigger,
+        "# 工作链档案：{}（{}）\n\n## 触发\n{}\n",
+        issue.number, issue.title, trigger,
+    );
+    // 项目目录与执行根事实段（BUG 2026-12-07 批次三）：总监裁决的前提
+    // 坐标系——此前档案无执行根事实，总监不知道 code/ 树形契约存在，
+    // 对判据/交付错位纠纷两次裁决方向判反（计算器4 实录）。项目单必注
+    // 入；非项目单零注入。
+    if let Some(dir) = issue
+        .project_id
+        .and_then(|pid| store.get_project(pid).ok())
+        .and_then(|p| p.directory)
+        .filter(|d| !d.trim().is_empty())
+    {
+        d.push('\n');
+        d.push_str(&nemesis_prompts::board::project_exec_root_note(&dir));
+    }
+    d.push_str(&format!(
+        "\n## 本单全文\n### 标题\n{}\n### 描述\n{}\n### 验收标准\n{}\n",
         issue.title,
         truncate(issue.description.trim(), 4000),
         truncate(
             issue.acceptance_criteria.as_deref().unwrap_or("（未提供）"),
             3000
         ),
-    );
+    ));
 
     // 派发行（执行史）
     if let Ok(disp) = store.list_dispatches(issue.id) {
@@ -524,7 +574,7 @@ pub(crate) fn build_workchain_dossier(
 /// 总监接管共用臂（批 5 终局后移的统一出口）：修正链烧尽/预算熔断的
 /// 站点不再直接终局，先转技术总监。总监 RemedyDispatched = 方案已落地
 /// 主流程（return，本轮消费）；Infeasible/Exhausted = 内外全穷尽 →
-/// 终局 + 通知；总监环节自身故障（LLM 不可用/无法解析）或 agent loop
+/// 停车转人工；总监环节自身故障（LLM 不可用/无法解析）或 agent loop
 /// 缺席 = S 类自愈挂起（不编造结论不等人）。
 pub(crate) async fn director_takeover_or_close(
     deps: &BoardReviewDeps,
@@ -618,13 +668,6 @@ fn post_review_comment_by(
         })
         .map_err(|e| anyhow::anyhow!("总监评论落库失败：{e}"))?;
     Ok(())
-}
-
-// 状态引用保持（IssueStatus 由 transition 消费面携带；本模块不直接转移，
-// 终局走 terminal_close_issue 单一漏斗）。
-#[allow(dead_code)]
-fn _status_witness(s: IssueStatus) -> IssueStatus {
-    s
 }
 
 #[cfg(test)]

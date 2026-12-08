@@ -198,12 +198,19 @@ pub fn build_dispatch_prompt(
     }
     // 测试结论契约（技术总监机制计划批 1）：test-whitebox / test-blackbox
     // 职能单据交付必带 `<TEST_VERDICT>` 整体结论行——报告是证据载体，
-    // 被测对象是否达标由结论行表达；FAIL 另附未通过 AC 清单。非测试
-    // 职能不渲染（prompt 字节与历史一致）。
+    // 被测对象是否达标由结论行表达；FAIL 另附未通过 AC 清单。评审单
+    //（[REVIEW] 声明，BUG 2026-12-08）豁免：结论对象是被评审文档，评审
+    // 结论写报告正文即可——机器数据面不消费本契约，注入了反而诱导 worker
+    // 把对文档的 FAIL 判定落进会被 bot 机械降级的通道。非测试职能不渲染
+    //（prompt 字节与历史一致）。
     if issue
         .required_profession
         .as_deref()
         .is_some_and(|p| p.starts_with("test-"))
+        && !nemesis_board::rework::is_review_ticket(
+            issue.required_profession.as_deref(),
+            issue.acceptance_criteria.as_deref(),
+        )
     {
         p.push_str(&nemesis_board::rework::render_test_verdict_contract());
     }
@@ -1961,3 +1968,6 @@ mod prompt_nudge_tests;
 
 #[cfg(test)]
 mod unattended_tests;
+
+#[cfg(test)]
+mod test_verdict_contract_tests;

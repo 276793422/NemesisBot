@@ -2417,9 +2417,8 @@ async fn sync_parent_status_all_done_cancel_gap_and_terminal_noop() {
     let dir = unique_dir("parent-sync");
     let ctx = make_ctx_with_board(&dir);
     let store = store_of(&ctx);
-    // 固定世界形态：自装共享录制器钩子（终局收口 goal 批 3 起 cascade 对
-    // 非终态父单 + 全终态含 cancelled 子树补发本钩子，「等待人工裁决」
-    // 缺口评论不再写；真实钩子走终局收口，录制器不落状态）。
+    // 固定世界形态：自装共享录制器钩子（钉钩子与缺口评论的共存面——
+    // 钩子只在 all_done 臂触发收口评审；缺口形态不触发钩子）。
     let _ = set_parent_review_hook(parent_hook_recorder());
     let actor = Actor::admin("test-session");
 
@@ -2488,15 +2487,16 @@ async fn sync_parent_status_all_done_cancel_gap_and_terminal_noop() {
         store.get_issue(p2.id).unwrap().status,
         IssueStatus::InReview
     );
-    // 批 3 语义：钩子在场 = 终局收口接管可见性（⛔ 终局收口评论由钩子
-    // 侧写），「等待人工裁决」缺口评论不再写——文案与终局态矛盾。
+    // 流程恢复（2026-12-08）：终局收口漏斗退役——cancelled 缺口形态停
+    // 车等人，「等待人工裁决」缺口评论恒写（钩子只在 all_done 臂触发，
+    // 与缺口评论共存不互斥）。
     assert!(
-        !store
+        store
             .list_comments(p2.id)
             .unwrap()
             .iter()
-            .any(|c| c.content.contains("子任务存在未完成项")),
-        "钩子在场时缺口评论不得再写: {:?}",
+            .any(|c| c.content.contains("子任务存在未完成项") && c.content.contains("cancelled")),
+        "cancelled 缺口形态必须写缺口评论（停车等人）: {:?}",
         store
             .list_comments(p2.id)
             .unwrap()
@@ -2518,18 +2518,17 @@ async fn sync_parent_status_all_done_cancel_gap_and_terminal_noop() {
 }
 
 /// NB-55 回归锁：CLI 直写 store 绕过 on_issue_settled（联动丢失形态）→
-/// reconcile sweep 补联动（垫升 in_review + 补发父单钩子，终局收口接管
-/// 可见性）+ 可见面幂等（第二轮零新评论/零状态变化；钩子按批 3 carve-out
-/// 签名照常补发——真实钩子终局后父单转终态不再命中，无重发风暴）。
+/// reconcile sweep 补联动（垫升 in_review + 缺口评论显形，停车等人）+
+/// 可见面幂等（第二轮 sweep 不再命中——in_review 刻意不在签名射程，
+/// 「评审已停车等人工」的父单归 replay/retrigger 与人工管辖）。
 #[tokio::test]
 async fn reconcile_parent_status_heals_cli_bypass_stuck_parent() {
     let dir = unique_dir("parent-reconcile");
     let ctx = make_ctx_with_board(&dir);
     let store = store_of(&ctx);
     let actor = Actor::admin("test-session");
-    // 固定世界形态：自装共享录制器钩子（ whoever 赢得 OnceLock，闭包行为
-    // 统一）。批 3 起 sweep 对「非终态父单 + 全终态含 cancelled 子树」补发
-    // 本钩子（终局收口接管可见性），「钩子未注册→缺口评论」旧世界不再成立。
+    // 固定世界形态：自装共享录制器钩子（钉共存面：钩子只在 all_done 臂
+    // 触发收口评审；cancelled 缺口形态走停车等人，缺口评论照写）。
     let _ = set_parent_review_hook(parent_hook_recorder());
 
     // NB-55 形态：顶层父单 + 子一 done + 子二 cancelled，全部走裸
@@ -2567,41 +2566,36 @@ async fn reconcile_parent_status_heals_cli_bypass_stuck_parent() {
         "CLI bypass simulation must leave parent un-synced"
     );
 
-    // sweep 补联动：父单进 in_review + 补发父单钩子（终局收口接管可见性，
-    // 「等待人工裁决」缺口评论不再写——文案与终局态矛盾）。
+    // sweep 补联动：父单进 in_review + 缺口评论显形（cancelled 缺口形态
+    // 停车等人——收口评审钩子只在 all_done 臂触发，此处不得命中）。
     let healed = super::reconcile_parent_status_all(&store, &actor);
     assert_eq!(healed, vec![p.id], "stuck parent must be healed");
     assert_eq!(store.get_issue(p.id).unwrap().status, IssueStatus::InReview);
+    // 缺口评论在场即钉死走的是缺口臂（恢复后缺口臂不触钩子；录制器是
+    // 进程级共享累积 Vec，跨测试并行下负向断言会串扰，不做）。
     assert!(
-        AGT_PARENT_REVIEW_FIRED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&p.id),
-        "sweep must have fired PARENT_REVIEW_HOOK for the healed parent"
-    );
-    assert!(
-        !store
+        store
             .list_comments(p.id)
             .unwrap()
             .iter()
-            .any(|c| c.content.contains("子任务存在未完成项")),
-        "钩子在场 = 终局收口接管可见性，缺口评论不再写（文案与终局态矛盾）"
+            .any(|c| c.content.contains("子任务存在未完成项") && c.content.contains("cancelled")),
+        "缺口形态必须写缺口评论（停车等人显形）"
     );
 
-    // 第二轮 sweep：补发钩子按签名照常（真实钩子终局后父单转终态不再命中，
-    // 无重发风暴；录制器不落状态），可见面必须零变化（幂等不变量）。
+    // 第二轮 sweep：p 已进 in_review（签名刻意不射程——「评审已停车等
+    // 人工」归 replay/retrigger 与人工管辖），不再命中；可见面零变化
+    // （幂等不变量）。
     let comments_before = store.list_comments(p.id).unwrap().len();
     let healed2 = super::reconcile_parent_status_all(&store, &actor);
-    assert_eq!(
-        healed2,
-        vec![p.id],
-        "in_review + cancelled 子树 = 批 3 carve-out 签名，sweep 补发钩子"
+    assert!(
+        healed2.is_empty(),
+        "in_review 父单不在 sweep 签名射程: {healed2:?}"
     );
     assert_eq!(store.get_issue(p.id).unwrap().status, IssueStatus::InReview);
     assert_eq!(
         store.list_comments(p.id).unwrap().len(),
         comments_before,
-        "第二轮 sweep 不得产生任何新评论（录制器不落状态，可见面零变化）"
+        "第二轮 sweep 不得产生任何新评论（可见面零变化）"
     );
 
     // 负例：子树有在途子单（in_progress）→ 不算卡死，不补联动。
@@ -4581,6 +4575,109 @@ async fn test_project_completion_eligible_matrix() {
         .unwrap();
     assert!(!project_completion_eligible(&store, shell_only));
 
+    // BUG 2026-12-08（测试结论主语）：真测试单（无 [REVIEW] 标记）最新
+    // 结论 FAIL → 资格 false（对照——质量闸语义保持不变）；评审单（test-*
+    // 职能 + [REVIEW] 声明）同样携带 FAIL 结论 → 资格 true（结论对象是被
+    // 评审文档，FAIL 是评审正常产出，不挡收口——否则评审单 done 后项目
+    // 永久收不了口：评审单不会被重跑，最新结论恒 FAIL）。
+    let tv_ctl = store
+        .create_project(
+            "结论对照项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap()
+        .id;
+    let creator4 = nemesis_board::Actor::agent("node-a");
+    let ctl_ticket = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "黑盒验收".to_string(),
+            creator: creator4.clone(),
+            project_id: Some(tv_ctl),
+            required_profession: Some("test-blackbox".to_string()),
+            ..nemesis_board::NewIssue::default()
+        })
+        .unwrap();
+    let done_status = nemesis_board::models::IssueStatus::Done;
+    store
+        .transition_issue(
+            ctl_ticket.id,
+            nemesis_board::models::IssueStatus::InProgress,
+            &creator4,
+        )
+        .unwrap();
+    store
+        .transition_issue(ctl_ticket.id, done_status, &creator4)
+        .unwrap();
+    let fail_verdict = "<TEST_VERDICT>FAIL</TEST_VERDICT>\n<TEST_FAILED_AC>AC-02</TEST_FAILED_AC>";
+    store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: ctl_ticket.id,
+            author: nemesis_board::Actor::agent("self"),
+            content: fail_verdict.into(),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Comment,
+        })
+        .unwrap();
+    assert!(
+        !project_completion_eligible(&store, tv_ctl),
+        "真测试单 FAIL 挡收口（质量闸语义保持）"
+    );
+
+    let tv_review = store
+        .create_project(
+            "评审单项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap()
+        .id;
+    let review_ticket = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "评审PRD可测性".to_string(),
+            creator: creator4.clone(),
+            project_id: Some(tv_review),
+            required_profession: Some("test-whitebox".to_string()),
+            acceptance_criteria: Some(
+                "[REVIEW] code/docs/prd.md\n[TOUCH] code/docs/testability-review.md".to_string(),
+            ),
+            ..nemesis_board::NewIssue::default()
+        })
+        .unwrap();
+    store
+        .transition_issue(
+            review_ticket.id,
+            nemesis_board::models::IssueStatus::InProgress,
+            &creator4,
+        )
+        .unwrap();
+    store
+        .transition_issue(review_ticket.id, done_status, &creator4)
+        .unwrap();
+    store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: review_ticket.id,
+            author: nemesis_board::Actor::agent("self"),
+            content: fail_verdict.into(),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Comment,
+        })
+        .unwrap();
+    assert!(
+        project_completion_eligible(&store, tv_review),
+        "评审单（[REVIEW] 声明）FAIL 不挡收口（BUG 2026-12-08 回归锁）"
+    );
+
     // completed 项目 → false（已收口不重触发）。
     store
         .update_project(
@@ -4774,7 +4871,7 @@ async fn test_board_config_review_budget_keys_roundtrip() {
 }
 
 // 停车场复活：tags 匹配、sweep 重试、⏸ 去重、
-// 父单受阻联动、级联取消、无派发取消。
+// 父单受阻联动、级联阻塞、无派发取消。
 
 /// 独立 workspace 的离线 Cluster（不 start()，纯注册表/任务账本内存态；
 /// peers.toml 落测试目录不污染源码树）。
@@ -5122,8 +5219,8 @@ async fn issue_cancel_without_dispatch_direct_terminal_and_parent_sync() {
     let dir = unique_dir("cancel-no-dispatch");
     let ctx = make_ctx_with_board(&dir);
     let store = store_of(&ctx);
-    // 固定世界形态：自装共享录制器钩子（批 3 起 sync 对非终态父单 + 全终态
-    // 含 cancelled 子树补发钩子，真实钩子走 range_gap 终局收口）。
+    // 固定世界形态：自装共享录制器钩子（钉共存面：钩子只在 all_done 臂
+    // 触发收口评审；cancelled 缺口形态走停车等人，缺口评论照写）。
     let _ = set_parent_review_hook(parent_hook_recorder());
     let parent = store
         .create_issue(nemesis_board::NewIssue {
@@ -5151,26 +5248,28 @@ async fn issue_cancel_without_dispatch_direct_terminal_and_parent_sync() {
         store.get_issue(a.id).unwrap().status,
         IssueStatus::Cancelled
     );
-    // 父单联动：任一子单 cancelled → in_review + 补发父单钩子（批 3：
-    // 终局收口接管可见性，「等待人工裁决」缺口评论不再写——真实钩子会
-    // range_gap 终局收口父单，录制器不落状态故父单留 in_review）。
+    // 父单联动：任一子单 cancelled → in_review + 缺口评论恒写（流程恢复
+    // 后取消侧直接驱动级联落定单一出口；缺口形态停车等人，收口评审钩子
+    // 只在 all_done 臂触发，此处不得命中）。
     assert_eq!(
         store.get_issue(parent.id).unwrap().status,
         IssueStatus::InReview
     );
+    // 缺口评论在场即钉死走的是缺口臂（恢复后缺口臂不触钩子；录制器
+    // 跨测试共享不做负向断言）。
     assert!(
-        !store
-            .list_comments(parent.id)
-            .unwrap()
-            .iter()
-            .any(|c| c.content.contains("子任务存在未完成项")),
-        "钩子在场时缺口评论不得再写（终局收口接管可见性）"
+        store.list_comments(parent.id).unwrap().iter().any(|c| {
+            c.content.contains("子任务存在未完成项")
+                && c.content.contains(&format!("{}（cancelled）", a.number))
+        }),
+        "缺口形态必须写缺口评论（停车等人）"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 依赖取消后 dependents 原本是永久死链（依赖闸只认 done + 无
-/// reopen）——现在级联取消让死链显形：B/孙单全部 cancelled + ⛔ 留痕。
+/// 依赖取消后 dependents 原本是永久死链（依赖闸只认 done）——处置链
+/// 重设计批 2 反转（I1 环节不可抹除）：级联**阻塞**取代级联取消，死链
+/// 以 Blocked + ⛔ 留痕显形，恢复通路畅通（reopen / status 回 todo）。
 #[cfg(feature = "cluster")]
 #[tokio::test]
 async fn cancel_cascades_to_dependents() {
@@ -5219,7 +5318,7 @@ async fn cancel_cascades_to_dependents() {
         .transition_issue(done.id, IssueStatus::Done, &actor)
         .unwrap();
 
-    // 无在途派发直接取消 a → b、g 级联。
+    // 无在途派发直接取消 a → b、g 级联阻塞（批 2 反转：环节不可抹除）。
     let out = dispatch(&ctx, "issue.cancel", serde_json::json!({ "id": a.id }))
         .await
         .unwrap()
@@ -5232,13 +5331,13 @@ async fn cancel_cascades_to_dependents() {
     );
     assert_eq!(
         store.get_issue(b.id).unwrap().status,
-        IssueStatus::Cancelled,
-        "直接依赖必须级联取消"
+        IssueStatus::Blocked,
+        "直接依赖必须级联阻塞（不再级联取消）"
     );
     assert_eq!(
         store.get_issue(g.id).unwrap().status,
-        IssueStatus::Cancelled,
-        "传递依赖（孙单）必须级联取消"
+        IssueStatus::Blocked,
+        "传递依赖（孙单）必须级联阻塞"
     );
     assert_eq!(
         store.get_issue(done.id).unwrap().status,
@@ -5251,14 +5350,14 @@ async fn cancel_cascades_to_dependents() {
                 .list_comments(id)
                 .unwrap()
                 .iter()
-                .any(|c| c.content.contains("级联取消")),
-            "级联单必须 ⛔ 留痕"
+                .any(|c| c.content.contains("阻塞等待恢复")),
+            "级联阻塞单必须 ⛔ 留痕"
         );
     }
     // cancel 响应体必须披露级联清单（不再无声）。
-    let cascaded: Vec<&str> = out["cascade_cancelled"]
+    let cascaded: Vec<&str> = out["cascade_blocked"]
         .as_array()
-        .expect("响应必须带 cascade_cancelled 数组")
+        .expect("响应必须带 cascade_blocked 数组")
         .iter()
         .map(|v| v.as_str().expect("级联清单元素应为编号字符串"))
         .collect();
@@ -5266,20 +5365,21 @@ async fn cancel_cascades_to_dependents() {
     assert!(cascaded.contains(&b.number.as_str()), "{cascaded:?}");
     assert!(cascaded.contains(&g.number.as_str()), "{cascaded:?}");
 
-    // ④ reopen 通路：级联取消的单可用 issue.reopen 拉回 backlog（不再
-    // SQL 手术），审计评论落盘；reopen 后依赖闸重算（b 依赖 a——a 已
-    // 复活为 backlog 非 done，b 保持待派）。
-    for id in [a.id, b.id, g.id] {
-        let out = dispatch(&ctx, "issue.reopen", serde_json::json!({ "id": id }))
+    // ④ 恢复通路：a（cancelled）走 issue.reopen 回 backlog；b/g（blocked）
+    // 走 issue.status 回 todo（状态机合法边，挑战恢复链先例；reopen 只收
+    // cancelled——两条通路各归其位，均落审计评论）。恢复后依赖闸重算
+    //（b 依赖 a——a 已复活为 backlog 非 done，b 保持待派不被派出）。
+    {
+        let out = dispatch(&ctx, "issue.reopen", serde_json::json!({ "id": a.id }))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(out["reopened"], true);
-        let issue = store.get_issue(id).unwrap();
+        let issue = store.get_issue(a.id).unwrap();
         assert_eq!(issue.status, IssueStatus::Backlog);
         assert!(
             store
-                .list_comments(id)
+                .list_comments(a.id)
                 .unwrap()
                 .iter()
                 .any(|c| c.ctype == nemesis_board::CommentType::System
@@ -5287,13 +5387,26 @@ async fn cancel_cascades_to_dependents() {
             "reopen 必须落系统审计评论"
         );
     }
+    for id in [b.id, g.id] {
+        dispatch(
+            &ctx,
+            "issue.status",
+            serde_json::json!({ "id": id, "status": "todo" }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(store.get_issue(id).unwrap().status, IssueStatus::Todo);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// F-：cancel **父单**必须经父子边级联取消子单——planner 拆解的依赖
-/// 边是兄弟链、从不指向父单，只走依赖边则父单取消恒零级联（真实 UAT
-/// 事故：三子单僵尸 backlog + 补派触发器还会继续派它们空烧 token）。
-/// 在途派发的子单连带终结派发行（竞态守卫赢），披露清单含全部子单。
+/// F-：cancel **父单**必须经父子边级联阻塞子单（批 2 反转：环节不可
+/// 抹除）——planner 拆解的依赖边是兄弟链、从不指向父单，只走依赖边
+/// 则父单取消恒零级联（真实 UAT 事故：三子单僵尸 backlog + 补派触发
+/// 器还会继续派它们空烧 token）。子单以 Blocked + ⛔ 留痕显形，恢复
+/// 通路畅通（issue.status 回 todo）。在途派发的子单连带终结派发行
+/// （竞态守卫赢），披露清单含全部子单。
 #[cfg(feature = "cluster")]
 #[tokio::test]
 async fn cancel_parent_cascades_children_via_parent_edge() {
@@ -5363,15 +5476,15 @@ async fn cancel_parent_cascades_children_via_parent_edge() {
     for (id, label) in [(c1.id, "子甲"), (c2.id, "子乙"), (c3.id, "子丙")] {
         assert_eq!(
             store.get_issue(id).unwrap().status,
-            IssueStatus::Cancelled,
-            "{label} 必须随父单级联取消"
+            IssueStatus::Blocked,
+            "{label} 必须随父单级联阻塞（不再级联取消）"
         );
         assert!(
             store
                 .list_comments(id)
                 .unwrap()
                 .iter()
-                .any(|c| c.content.contains("级联取消")),
+                .any(|c| c.content.contains("阻塞等待恢复")),
             "{label} 必须 ⛔ 留痕"
         );
     }
@@ -5379,7 +5492,7 @@ async fn cancel_parent_cascades_children_via_parent_edge() {
         !store.has_active_dispatch(c2.id).unwrap(),
         "子乙的在途派发必须连带终结（worker 不再空烧）"
     );
-    let cascaded: Vec<&str> = out["cascade_cancelled"]
+    let cascaded: Vec<&str> = out["cascade_blocked"]
         .as_array()
         .expect("响应必须披露级联清单")
         .iter()
@@ -7501,8 +7614,8 @@ async fn test_sync_parent_status_propagates_up_through_terminal() {
     let dir = unique_dir("sync-upward");
     let store = Arc::new(BoardStore::open(&dir.join("board.db"), "NB").unwrap());
     let actor = nemesis_board::Actor::admin("test");
-    // 固定世界形态：自装共享录制器钩子（批 3 起 cascade 对非终态父单 +
-    // 全终态含 cancelled 子树补发本钩子，真实钩子走终局收口）。
+    // 固定世界形态：自装共享录制器钩子（钉共存面：钩子只在 all_done 臂
+    // 触发收口评审；cancelled 缺口形态走停车等人，缺口评论照写）。
     let _ = set_parent_review_hook(parent_hook_recorder());
 
     let p = store
@@ -7556,27 +7669,28 @@ async fn test_sync_parent_status_propagates_up_through_terminal() {
         .any(|cm| cm.content.contains("子任务存在未完成项") && cm.content.contains(&b.number));
     assert!(a_gap, "done 父单之下取消叶子必须显形");
 
-    // 上层 P 被继续重估：in_review + 补发父单钩子（终局收口接管可见性，
-    // 「等待人工裁决」缺口评论不再写——文案与终局态矛盾）。
+    // 上层 P 被继续重估：in_review + 缺口评论恒写（流程恢复后缺口形态
+    // 停车等人，缺口臂不触钩子——评论在场即钉死臂向，录制器跨测试共享
+    // 不做负向断言）。
     assert_eq!(store.get_issue(p.id).unwrap().status, IssueStatus::InReview);
     assert!(
-        !store
+        store
             .list_comments(p.id)
             .unwrap()
             .iter()
-            .any(|cm| cm.content.contains("子任务存在未完成项")),
-        "钩子在场 = 终局收口接管可见性，缺口评论不再写"
+            .any(|cm| cm.content.contains("子任务存在未完成项") && cm.content.contains(&b.number)),
+        "P 必须写缺口评论（缺口显形穿终态中间层，停车等人）"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// SAN-08：级联遍历穿过终态中间节点——done 子单之下的孙子单和依赖该
-/// done 单的下游单都必须被级联取消（旧手搓 BFS 在终态单上截断，死链
-/// 从此不可）；终态单本身不动。
+/// done 单的下游单都必须被级联阻塞（批 2 反转：环节不可抹除；旧手搓
+/// BFS 在终态单上截断，死链从此不可）；终态单本身不动。
 #[cfg(feature = "cluster")]
 #[tokio::test]
-async fn test_cascade_cancels_through_terminal_middle_node() {
+async fn test_cascade_blocks_through_terminal_middle_node() {
     let dir = unique_dir("cascade-terminal");
     let store = Arc::new(BoardStore::open(&dir.join("board.db"), "NB").unwrap());
     let actor = nemesis_board::Actor::admin("test");
@@ -7634,13 +7748,13 @@ async fn test_cascade_cancels_through_terminal_middle_node() {
 
     let cascaded = super::on_issue_settled(&store, None, r.id, &actor);
 
-    // 终态单不动；其下/其依赖的下游全部取消。
+    // 终态单不动；其下/其依赖的下游全部阻塞（不再取消——环节可恢复）。
     assert_eq!(store.get_issue(c.id).unwrap().status, IssueStatus::Done);
     for id in [g.id, x.id, y.id] {
         assert_eq!(
             store.get_issue(id).unwrap().status,
-            IssueStatus::Cancelled,
-            "issue {id} 必须被穿终态级联取消"
+            IssueStatus::Blocked,
+            "issue {id} 必须被穿终态级联阻塞"
         );
     }
     for num in [&g.number, &x.number, &y.number] {
@@ -7745,13 +7859,14 @@ async fn test_sync_parent_status_gap_snapshot_refreshes_with_bell_on_cancelled()
 
 /// BUG-20261112-113：级联留痕评论必须在转移成功后落盘——恒接在状态机
 /// 自带的 status_change 评论之后。此前先斩后奏（评论先于 transition 写入），
-/// 竞态输给 worker 完成（done 终态拒绝 cancelled 转移）时，done 单上残留
-/// 「已取消」谎言评论。单线程确定性回归锁：成功路径上 ⛔ 评论必须出现在
-/// status_change（"→ cancelled"）之后（list_comments 按 id ASC = 插入序）；
+/// 竞态输给 worker 完成（done 终态拒绝 blocked 转移）时，done 单上残留
+/// 「已阻塞」谎言评论。批 2 反转后锁定 Blocked 形态（级联阻塞取代级联
+/// 取消）。单线程确定性回归锁：成功路径上 ⛔ 评论必须出现在
+/// status_change（"→ blocked"）之后（list_comments 按 id ASC = 插入序）；
 /// 竞态失败路径（转移被终态拒绝）由此结构性零评论——无谎言可留。
 #[cfg(feature = "cluster")]
 #[tokio::test]
-async fn cascade_cancel_comment_lands_after_transition() {
+async fn cascade_block_comment_lands_after_transition() {
     let dir = unique_dir("cascade-comment-order");
     let store = Arc::new(BoardStore::open(&dir.join("board.db"), "NB").unwrap());
     let actor = nemesis_board::Actor::admin("test");
@@ -7764,7 +7879,7 @@ async fn cascade_cancel_comment_lands_after_transition() {
         .unwrap();
     let b = store
         .create_issue(nemesis_board::models::NewIssue {
-            title: "子(级联取消)".into(),
+            title: "子(级联阻塞)".into(),
             parent_issue_id: Some(r.id),
             ..Default::default()
         })
@@ -7774,12 +7889,9 @@ async fn cascade_cancel_comment_lands_after_transition() {
         .transition_issue(r.id, IssueStatus::Cancelled, &actor)
         .unwrap();
 
-    let cascaded = super::cascade_cancel_dependents(&store, None, r.id, &actor);
-    assert_eq!(cascaded, vec![b.number.clone()], "子单必须被级联取消");
-    assert_eq!(
-        store.get_issue(b.id).unwrap().status,
-        IssueStatus::Cancelled
-    );
+    let cascaded = super::cascade_block_dependents(&store, None, r.id, &actor);
+    assert_eq!(cascaded, vec![b.number.clone()], "子单必须被级联阻塞");
+    assert_eq!(store.get_issue(b.id).unwrap().status, IssueStatus::Blocked);
 
     // 顺序锁：⛔ 留痕必须晚于 status_change 评论（转移成功后才落盘）。
     let comments = store.list_comments(b.id).unwrap();
@@ -7789,7 +7901,7 @@ async fn cascade_cancel_comment_lands_after_transition() {
         .expect("转移必须自带 status_change 评论");
     let cascade_pos = comments
         .iter()
-        .position(|c| c.content.contains("级联取消"))
+        .position(|c| c.content.contains("阻塞等待恢复"))
         .expect("级联单必须 ⛔ 留痕");
     assert!(
         cascade_pos > status_change_pos,
@@ -9119,7 +9231,7 @@ async fn agt_autopilot_validate_and_issues_listing() {
 
 // ===========================================================================
 // AGT 覆盖率批次附录二：派发闸 / project.resume / sweep /
-// 重平衡 / 级联取消 / planner / plan 链（全部 cluster-gated）。
+// 重平衡 / 级联阻塞 / planner / plan 链（全部 cluster-gated）。
 // ===========================================================================
 
 #[cfg(feature = "cluster")]
@@ -10005,15 +10117,15 @@ async fn agt_issue_cancel_with_dispatch_cascades_union_edges() {
         "有在途派发的取消披露 task_id: {out}"
     );
     // 级联清单：父子边（child）+ 依赖边（dep）；done2 终态不连带
-    let cascaded = out["cascade_cancelled"].as_array().unwrap();
+    let cascaded = out["cascade_blocked"].as_array().unwrap();
     assert_eq!(cascaded.len(), 2, "{out}");
     assert_eq!(
         store.get_issue(child.id).unwrap().status,
-        IssueStatus::Cancelled
+        IssueStatus::Blocked
     );
     assert_eq!(
         store.get_issue(dep.id).unwrap().status,
-        IssueStatus::Cancelled
+        IssueStatus::Blocked
     );
     assert_eq!(store.get_issue(done2.id).unwrap().status, IssueStatus::Done);
     // 在途派发连带取消
@@ -10022,7 +10134,7 @@ async fn agt_issue_cancel_with_dispatch_cascades_union_edges() {
     // 级联留痕评论
     let comments = store.list_comments(child.id).unwrap();
     assert!(
-        comments.iter().any(|c| c.content.contains("级联取消")),
+        comments.iter().any(|c| c.content.contains("阻塞等待恢复")),
         "{comments:?}"
     );
     // 重复取消：已 cancelled → 幂等（不走转移，不再级联出新单）
@@ -10032,7 +10144,7 @@ async fn agt_issue_cancel_with_dispatch_cascades_union_edges() {
         .unwrap();
     assert_eq!(out2["cancelled"], serde_json::json!(true));
     assert_eq!(
-        out2["cascade_cancelled"].as_array().unwrap().len(),
+        out2["cascade_blocked"].as_array().unwrap().len(),
         0,
         "全终态后无新连带"
     );
@@ -10528,7 +10640,7 @@ async fn w5_confirm_plan_normalizes_process_backend_to_none() {
 }
 
 /// 闸臂集：在途派发重复派发暂缓（1847-1849）；兄弟有在途 → 父单不转
-/// 受阻（2043-2049）；无子单 sync 幂等（2538-2540）；级联取消根缺失早退
+/// 受阻（2043-2049）；无子单 sync 幂等（2538-2540）；级联阻塞根缺失早退
 /// （2736-2739）。
 #[cfg(feature = "cluster")]
 #[tokio::test]
@@ -10566,8 +10678,8 @@ async fn w5_gates_active_dispatch_stalled_parent_childless_cascade() {
     // 无子单 sync：Ok 幂等（子树空早退）。
     super::sync_parent_status(&store, b.id, &actor).unwrap();
 
-    // 级联取消：根单不存在 → 空列表早退。
-    assert!(super::cascade_cancel_dependents(&store, None, 999_999, &actor).is_empty());
+    // 级联阻塞：根单不存在 → 空列表早退。
+    assert!(super::cascade_block_dependents(&store, None, 999_999, &actor).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

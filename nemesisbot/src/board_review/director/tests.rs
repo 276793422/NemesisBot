@@ -61,3 +61,67 @@ fn remedy_hash_distinguishes_remedies() {
 fn director_max_rounds_frozen() {
     assert_eq!(DIRECTOR_MAX_ROUNDS, 2);
 }
+
+// ---- 判据编写链执行根适配（BUG 2026-12-07 批次三）----
+
+/// 项目单总监档案注入项目目录与执行根事实段——总监裁决的前提坐标系
+/// （此前档案无执行根事实，总监对判据/交付错位纠纷裁决方向判反）。
+#[test]
+fn workchain_dossier_injects_exec_root_note_for_project_issue() {
+    let (deps, ws) = crate::board_review::tests::review_deps("director-exec-root");
+    let creator = nemesis_board::Actor::system("board");
+    let project = deps
+        .store
+        .create_project(
+            "执行根项目",
+            "测试",
+            None,
+            "🏗️",
+            "",
+            Some(r"C:\proj\总监档案"),
+            Some(false),
+            "project-dev",
+        )
+        .expect("create project");
+    let issue = deps
+        .store
+        .create_issue(nemesis_board::NewIssue {
+            title: "根单".to_string(),
+            description: "总监档案测试".to_string(),
+            priority: 2,
+            creator: creator.clone(),
+            project_id: Some(project.id),
+            ..Default::default()
+        })
+        .unwrap();
+    let dossier = build_workchain_dossier(&deps, &issue, "连续 FAIL", &ws);
+    assert!(
+        dossier.contains("# 项目目录与执行根"),
+        "项目单总监档案必须含执行根段"
+    );
+    assert!(
+        dossier.contains(r"C:\proj\总监档案"),
+        "项目目录路径必须在场"
+    );
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+/// 非项目单总监档案零注入（不出现执行根段）。
+#[test]
+fn workchain_dossier_no_exec_root_note_for_non_project_issue() {
+    let (deps, ws) = crate::board_review::tests::review_deps("director-exec-root-none");
+    let creator = nemesis_board::Actor::system("board");
+    let issue = deps
+        .store
+        .create_issue(nemesis_board::NewIssue {
+            title: "根单".to_string(),
+            description: "总监档案测试".to_string(),
+            priority: 2,
+            creator: creator.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    let dossier = build_workchain_dossier(&deps, &issue, "连续 FAIL", &ws);
+    assert!(!dossier.contains("执行根"), "非项目单不得出现执行根段");
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}

@@ -534,8 +534,9 @@ fn respond_cancel(
     // 取消与 issue.cancel 同源语义——直写 Cancelled 不接联动 = 依赖本单的
     // backlog 单死链（依赖闸只认 done）+ 本单父单无人 sync（无下游时
     // 父单黄字悬挂）。on_issue_settled = 父单同步 + 项目收口触发 +
-    // settle_dispatch_downlink（cancelled 分支内部即 cascade_cancel_
-    // dependents 级联取消）。触点面无 ctx/cluster 槽，cluster 传 None =
+    // settle_dispatch_downlink（cancelled 分支内部即 cascade_block_
+    // dependents 级联阻塞——批 2 反转：环节不可抹除，下游以 Blocked +
+    // ⛔ 留痕显形等待恢复）。触点面无 ctx/cluster 槽，cluster 传 None =
     // 集群侧动作诚实降级（在途派发下行 task_cancel 跳过——触点承载单
     // 是停车单，通常无在途派发，代价可忽略；传导断路/父单同步/留痕全
     // 在机制内）。
@@ -544,7 +545,7 @@ fn respond_cancel(
         let cascaded = super::on_issue_settled(store, None, tp.issue_id, actor);
         if !cascaded.is_empty() {
             tracing::info!(
-                "[Board] 触点取消（承载单 {}）级联取消下游 {} 单：{}",
+                "[Board] 触点取消（承载单 {}）级联阻塞下游 {} 单：{}",
                 tp.issue_id,
                 cascaded.len(),
                 cascaded.join("、")
@@ -1214,7 +1215,7 @@ pub(super) fn ensure_touchpoint_resume_hook_installed(state: Arc<crate::api_hand
 
 /// prototype 触点续跑（机器闸接线）：按收口动作分派——
 /// - `confirm`/`timeout_default`：承载单已按 [`settled_issue_status`] 落账
-///   （原型 = done），补级联收口（父单同步/依赖单补派/级联取消）。
+///   （原型 = done），补级联收口（父单同步/依赖单补派/级联阻塞）。
 /// - `veto_local`：局部返工否决 → 证据回灌重派（沿用最后一次派发的
 ///   worker——改的是它交付的原型；无派发记录回落 self 本机），否决原因
 ///   经 `review_feedback` 渲染进 dispatch prompt → 机器闸复验取代人工

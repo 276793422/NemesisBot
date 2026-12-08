@@ -2,14 +2,12 @@
 //! `can_enter_parent_review`）的单一实现。**两级闸面**：
 //!
 //! - **入口面** [`evaluate_parent_entry_finish`]——`review_parent_issue`
-//!   开闸前的环境干净两条件（③ 活跃派发 / ④ 未决 unknown）。
-//!   ①②（终态闭包/fail_class）刻意不在入口：in-flight 子单在场
+//!   开闸前的环境干净三条件（③ 活跃派发 / ④ 未决 unknown / ⑤ cancelled
+//!   缺口）。①②（终态闭包/fail_class）刻意不在入口：in-flight 子单在场
 //!   时缺陷闸（停车泊车）/ review_issue 父单分流 / FAIL 返工承接链必须
 //!   照常跑——这是既有收口链测试钉住的行为（零回归合同），谓词在入口挡
-//!   ①② 会让缺陷漏停车、返工链哑火。⑤ cancelled 缺口闸已随终局收口
-//!   goal 批 3 撤下：cancelled 是已接受的终态（取消裁决在各自终局收口时
-//!   完成），含 cancelled 的父单由调用方如实终局分支承接（不再「等人工
-//!   裁决」）。
+//!   ①② 会让缺陷漏停车、返工链哑火。⑤ 在入口保留旧 cancelled 检查
+//!   语义（不烧 LLM token 提前让位）。
 //! - **收口面** [`evaluate_parent_finish`]（完整五条件）——web
 //!   `sync_one_parent` 全 done 垫升闸 + `review_parent_issue` Pass 臂落
 //!   done 前的终检（评审耗时数分钟，子树状态可能变化，落盘前以新鲜子树
@@ -33,9 +31,10 @@
 //!    普通 agent/system 评论不裁决，裁决评论在标记之前不算（评论按 id
 //!    升序 = 插入序比较，created_at 秒级粒度同秒不可靠）；reopen 后落的
 //!    新批次在其后 done 之前仍阻塞（评论时序天然隔离新旧批次）；
-//! ~~⑤ cancelled 缺口闸~~（终局收口 goal 批 3 撤下）——cancelled 是已接受
-//!    的终态（取消裁决在各自终局收口时完成）；含 cancelled 的父单由调用
-//!    方如实终局分支承接（parent_terminal_close_range_gap），不再设闸。
+//! ⑤ cancelled 缺口闸——业务实单子树含 cancelled = 不满足（范围缺口要人
+//!    裁决；原 review_parent_issue 的 cancelled 检查并入谓词，语义不变；
+//!    辅助单（修订单/涟漪单/补救单/返工单，[`crate::is_auxiliary_issue`]）
+//!    取消不算缺口——它们是挂在执行单下方的临时工序，取消是正常收场）。
 //!
 //! 谓词在正常路径恒真（全 done 子树、无在途派发、无未裁决 unknown），
 //! 不改变既有收口行为。不满足 → 调用方阻塞 + [`write_finish_gap_comment`]
@@ -84,8 +83,7 @@ fn closure_gaps(store: &BoardStore, subtree: &[Issue]) -> Vec<String> {
     }
 
     // ② 未收尾失败单：非 done 单有 cancelled 终态**或**失败分类收尾
-    //    即收尾（cancelled 视作已收尾——范围裁剪已在其各自终局收口时
-    //    裁决）；其余须带
+    //    即收尾（cancelled 视作已收尾，范围缺口归 ⑤ 管）；其余须带
     //    失败分类。失败分类判定 [`has_fail_class_closure`]（列优先 +
     //    评论标记行回落）按「无分类」处理 = fail-closed，宁阻塞不盲
     //    收口。注：收口面里子树全终态时 ② 恒空（非终态已被 ① 计），
@@ -189,11 +187,10 @@ fn unadjudicated_unknown_batches(comments: &[Comment]) -> Vec<(i64, Vec<String>)
     batches
 }
 
-/// 父单收口前置谓词（**入口面**，环境干净两条件）：review_parent_issue
-/// 开闸前的 ③④ 检查。①② 刻意不在入口——in-flight 子单在场时缺陷闸
-/// （停车泊车）/ 父单分流 / FAIL 返工承接链必须照常跑（零回归合同）。
-/// ⑤ cancelled 缺口闸已撤（终局收口 goal 批 3）：cancelled 是已接受的
-/// 终态，含 cancelled 的父单由调用方如实终局分支承接。
+/// 父单收口前置谓词（**入口面**，环境干净三条件）：review_parent_issue
+/// 开闸前的 ③④⑤ 检查。①② 刻意不在入口——in-flight 子单在场时缺陷闸
+/// （停车泊车）/ 父单分流 / FAIL 返工承接链必须照常跑（零回归合同）；
+/// ⑤ 在入口保留旧 cancelled 检查语义（不烧 LLM token 提前让位）。
 pub fn evaluate_parent_entry_finish(store: &BoardStore, subtree: &[Issue]) -> Vec<String> {
     let mut gaps: Vec<String> = Vec::new();
 
@@ -254,9 +251,24 @@ pub fn evaluate_parent_entry_finish(store: &BoardStore, subtree: &[Issue]) -> Ve
         ));
     }
 
-    // ⑤ cancelled 缺口闸已撤（终局收口 goal 批 3）：cancelled 是已接受的
-    // 终态（取消裁决在各自终局收口时完成）——含 cancelled 的父单由调用方
-    // 如实终局分支承接（parent_terminal_close_range_gap），不再设闸。
+    // ⑤ cancelled 缺口闸：业务实单子树含 cancelled = 范围缺口需人工裁决。
+    //    辅助单（修订单/涟漪单/补救单/返工单）取消不计——临时工序的正常
+    //    收场不是业务缺口（与 web 父单联动的实单口径同源）。
+    let cancelled: Vec<&Issue> = subtree
+        .iter()
+        .filter(|c| c.status == IssueStatus::Cancelled && !crate::is_auxiliary_issue(c))
+        .collect();
+    if !cancelled.is_empty() {
+        let listing = cancelled
+            .iter()
+            .map(|c| format!("{}（{}）", c.number, c.status))
+            .collect::<Vec<_>>()
+            .join("、");
+        gaps.push(format!(
+            "⑤ 子树存在 cancelled 缺口（范围缺口需人工裁决）：{}",
+            listing
+        ));
+    }
 
     gaps
 }

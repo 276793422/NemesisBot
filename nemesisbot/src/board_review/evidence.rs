@@ -725,6 +725,10 @@ pub(crate) fn detect_worker_loop_marker(
 /// 误报方向保守：签名含 emoji 已收窄纯文本提及面；残余极端情况
 /// （worker 引用仓库内带 emoji 的定义行）落在「该停没停 vs 不该停停了」
 /// 的后一侧——停车转人工符合处置闭环的取向。
+///
+/// 【生产链路已停用（流程恢复）】评审环回退停车转人工后生产零调用方；
+/// 保留=tests.rs 仍在引用（安全拦截取证纯函数），勿删。
+#[allow(dead_code)]
 pub(crate) fn security_denial_evidence(
     store: &nemesis_board::BoardStore,
     issue_id: i64,

@@ -165,11 +165,10 @@ pub(crate) enum RemediationOutcome {
     ContinueRedispatch,
     /// 动作阶梯已穷尽或触发非阻塞三通道异步通知——结束本拍且不冻结其余子单。
     NotifyNonBlocking,
-    /// 决议二升级阶梯烧尽（`Freeze{EscalationExhausted}`）：终局收口
-    /// （cancelled 终态 + 缺口评论 + 三通道通知 + `escalation_exhausted`
-    /// 审计）已在阶梯内完成——调用方清账后 `return Ok(true)`。终局不等
-    /// 人（2026-12-06 拍板「流程不该由人兜底」；冻结是墙 → 墙也终局化），
-    /// 取代旧 `FallthroughPark`（等人语义已废除）。
+    /// 决议二升级阶梯烧尽（`Freeze{EscalationExhausted}`）：本变体只是
+    /// 「阶梯烧尽」的事实标记（2026-12-08 流程恢复后终局收口内核退役）
+    /// ——终局决定权上移给调用方（director_takeover_or_close：先总监
+    /// 审视，Infeasible/Exhausted → 停车转人工，单子停「验收中」等裁决）。
     EscalationFrozen { detail: String },
 }
 
@@ -914,13 +913,18 @@ fn try_amend_acceptance(
 // ---------------------------------------------------------------------------
 
 /// 升级阶梯执行体：判据不可判定（`GapClass::Authority` 兜底 / UNSURE 域
-/// 停车臂）沿职能阶梯上溯，永不落「等人」终态——
+/// 停车臂）沿职能阶梯上溯——
 ///
 /// ① 产品级修判据（`AmendAcceptance`，复用修订单回路 + 幅度闸）
 /// ② 烧尽/被拒 → 架构级受限重规划（换实现路线，`spawn_safe_auto_replan`）
-/// ③ 仍败 → 项目级推倒重来（重新拆解，`spawn_project_level_replan`）
-/// ④ 上限烧尽 → 冻结 + 三通道异步通知（`Freeze{EscalationExhausted}`，
-///    信息流非决策请求——用户的三种在场形态全是墙/观察席，不是裁决席）。
+/// ③ 仍败 → **项目级推倒重来收人工闸**（刀4，2026-12-07）：冻结 + 决策
+///    请求（[`freeze_project_replan_gate`]），admin 评论含
+///    [`TEARDOWN_APPROVED_MARKER`] 授权后本闸就地放行
+///    （`spawn_project_level_replan`，消耗 project 预算）——自动推倒
+///    撤销（NB-6 十一轮锚点战争实证：整树 cancelled + 项目假 completed
+///    的终局推手；高破坏性主权决策与范围裁剪同语义须人工授权）。
+/// ④ project 预算烧尽（授权执行过/置满）→ 冻结 + 三通道异步通知
+///    （`Freeze{EscalationExhausted}` → 技术总监审视）。
 ///
 /// `restricted=true` = 仅修判据一级（UNSURE 域停车臂专用）：连续无法定案
 /// 是**验证判据**问题、局域于本单，重规划改拆解不修判据；且该调用域下方
@@ -1060,9 +1064,17 @@ pub(crate) fn execute_escalation_ladder(
                 }
                 esc.replan_rounds_used = esc.max_replan_rounds;
             }
-            Disposition::Replan {
-                scope: ReplanScope::ProjectLevel,
+            // ③ 项目级推倒重来人工闸（刀4，2026-12-07）：决策表产出
+            // Freeze{ProjectReplanNeedsHuman}——闸臂先探测本单 admin 评论
+            // 的授权标记，有人授权才放行自动推倒（预算记账照常）。
+            Disposition::Freeze {
+                reason: nemesis_board::disposition::FreezeReason::ProjectReplanNeedsHuman,
             } => {
+                let Some(authorized_by) =
+                    find_teardown_authorization(ctx.deps.store.as_ref(), ctx.issue.id)
+                else {
+                    return freeze_project_replan_gate(ctx, &ledger, &esc);
+                };
                 if crate::board_replan::spawn_project_level_replan(
                     ctx.deps.clone(),
                     ctx.issue.id,
@@ -1076,8 +1088,9 @@ pub(crate) fn execute_escalation_ladder(
                         None,
                     );
                     let comment = format!(
-                        "{}⏫ 升级阶梯③级（受限重规划已烧尽 · 项目级推倒重来）\n\n\
-                         实现路线仍不通：已触发项目级重新拆解（全量重规划，含在途子单重排）；\
+                        "{}⏫ 升级阶梯③级（项目级推倒重来 · 人工授权放行）\n\n\
+                         授权来源：{authorized_by}。\n\n\
+                         实现路线仍不通：按人工授权触发项目级重新拆解（全量重规划，含在途子单重排）；\
                          本单随新拆解流转，不停车等待。",
                         ctx.human_mention
                     );
@@ -1101,6 +1114,7 @@ pub(crate) fn execute_escalation_ladder(
                             "gap_class": GapClass::Authority.as_str(),
                             "action": RemediationAction::ProjectReplan.as_str(),
                             "ladder": "escalation",
+                            "authorized_by": authorized_by,
                             "reasons": super::render_reasons(&ctx.output.reasons),
                         }),
                     );
@@ -1109,14 +1123,16 @@ pub(crate) fn execute_escalation_ladder(
                         ctx.issue,
                         GapClass::Authority,
                         RemediationAction::ProjectReplan,
-                        "升级阶梯③级：已触发项目级推倒重来（重新拆解）",
+                        "升级阶梯③级：项目级推倒重来（人工授权）已触发",
                     );
                     return Ok(RemediationOutcome::ContinueRedispatch);
                 }
+                // 授权放行但起草失败：预算置满推进烧尽兜底（④ 冻结+通知）。
                 esc.project_replan_rounds_used = esc.max_project_replan_rounds;
             }
             // ④ 决策表对 CriterionUndecidable 只产出 SpawnOrder{Amend} /
-            // Replan{两档} / Freeze 三态；Freeze 到达 = 全部预算烧尽。
+            // Replan{Restricted} / Freeze{ProjectReplanNeedsHuman 已在闸臂
+            // 消费} / Freeze{EscalationExhausted}；到这 = 全部预算烧尽。
             // catch-all 防御性兜住理论上不可达的其余 Disposition（不 panic
             // 不等人——万一决策表演进出现新变体，冻结收口而非悬空）。
             _ => {
@@ -1126,12 +1142,104 @@ pub(crate) fn execute_escalation_ladder(
     }
 }
 
-/// 阶梯末端终局收口（终局收口 goal 批 1，2026-12-06）：决议二升级阶梯
-/// 烧尽 → 源单终局（`terminal_close_issue` 五件套：cancelled 终态 + 缺口
-/// 评论 + 三通道通知 + `escalation_exhausted` 审计——重放守卫
-/// `review_already_concluded` 只数 auto_decide 活动不解析 decision 字符串，
-/// 新词自动 sticky）。不再停车等人（牌机制保留作防御性保险，流程层不再
-/// 点亮）。
+/// 项目级推倒重来人工授权标记（刀4，2026-12-07）：admin 在本单发表含该
+/// 标记的评论 = 人工授权项目级推倒重来（全量重新拆解，摧毁全部已派发
+/// 工作）。系统永不自写该标记（I5 人工检查点——授权只能来自 admin actor；
+/// agent/system 评论不算授权——标记词出现在 worker 汇报或系统注记里不
+/// 构成人工意志；与范围裁剪授权标记 `SCOPE_CUT_APPROVED_MARKER`
+/// （parent_project）同语义）。
+pub(crate) const TEARDOWN_APPROVED_MARKER: &str = "[TEARDOWN_APPROVED]";
+
+/// 推倒重来人工授权探测（纯 store 查询）：本单存在 **admin** 评论含
+/// [`TEARDOWN_APPROVED_MARKER`] → Some（授权来源摘要，注记引用）；
+/// 全无 → None。
+fn find_teardown_authorization(store: &nemesis_board::BoardStore, issue_id: i64) -> Option<String> {
+    let comments = store.list_comments(issue_id).ok()?;
+    comments
+        .into_iter()
+        .find(|cm| cm.author.kind == "admin" && cm.content.contains(TEARDOWN_APPROVED_MARKER))
+        .map(|cm| format!("本单评论 #{}（{}）", cm.id, cm.author.id))
+}
+
+/// 阶梯③人工闸冻结臂（刀4，2026-12-07）：无授权 = 冻结 + 决策请求——
+/// 单据**保持 in_review 态不动**（`review.retrigger` 单据臂唯一入口状态，
+/// 转 Blocked 会把「授权后复评」路径锁死；sticky 审计
+/// `review_already_concluded` 防启动重放翻盘，挂起即稳定态，刀2 范围
+/// 裁剪闸「人工入口绕 sticky」同构）+ 决策请求评论（已试清单 + 两条
+/// 人工主权路径）+ sticky 审计（`project_replan_needs_human`）+ 三通道
+/// 通知。返回 [`RemediationOutcome::ActionTaken`]：调用方清熔断账后收拍
+/// 不重派（RemediationLedger 不在清理面——阶梯预算跨冻结持久，授权后
+/// retrigger 重入时修订/重规划用量照旧，直达本闸）。
+fn freeze_project_replan_gate(
+    ctx: &RemediationContext<'_>,
+    ledger: &RemediationLedger,
+    esc: &nemesis_board::disposition::EscalationState,
+) -> Result<RemediationOutcome, String> {
+    let store = ctx.deps.store.as_ref();
+    let tried_desc = format!(
+        "判据修订 {}/{} 轮 · 受限重规划 {}/{} 次",
+        ledger.count_actions_for(ctx.issue.id, RemediationAction::AmendAcceptance.as_str()),
+        esc.max_amendment_rounds,
+        ledger.count_actions_for(ctx.issue.id, RemediationAction::AutoReplan.as_str()),
+        esc.max_replan_rounds,
+    );
+    warn!(
+        "[BoardReview] issue {} 升级阶梯③级：项目级推倒重来待人工授权（{tried_desc}已试）→ 挂起",
+        ctx.issue.number
+    );
+    let comment = format!(
+        "{}🧊 升级阶梯③级挂起（项目级推倒重来需人工授权）\n\n\
+         判据/路线矛盾已烧尽自动处置预算（{tried_desc}）。下一级是项目级推倒重来\
+         （全量重新拆解，摧毁全部已派发工作）——高破坏性主权决策系统不自动执行，等待人工裁决：\n\
+         1. **授权推倒**：管理员在本单发表包含 `{}` 的评论，然后 review.retrigger（number={}）复评即放行；\n\
+         2. **不推倒**：人工修判据/重派后 review.retrigger（number={}）复评（授权标记不在场时阶梯不越过本闸）。\n\n\
+         本单保持 in_review 挂起（sticky 防重放翻盘），其余分支照常流转。",
+        ctx.human_mention, TEARDOWN_APPROVED_MARKER, ctx.issue.number, ctx.issue.number,
+    );
+    store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: ctx.issue.id,
+            author: ctx.reviewer.clone(),
+            content: comment,
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Comment,
+        })
+        .map_err(|e| format!("阶梯③人工闸决策请求评论写入失败：{e}"))?;
+    super::record_auto_decide(
+        ctx.deps,
+        ctx.issue.id,
+        "remediate",
+        ctx.output.verdict.as_str(),
+        serde_json::json!({
+            "round": ctx.round,
+            "gap_class": GapClass::Authority.as_str(),
+            "action": "project_replan_needs_human",
+            "ladder": "escalation",
+            "tried": tried_desc,
+            "reasons": super::render_reasons(&ctx.output.reasons),
+            "hint": format!(
+                "授权推倒：admin 评论含 {} 后 review.retrigger；不推倒：人工修判据/重派后 review.retrigger",
+                TEARDOWN_APPROVED_MARKER
+            ),
+        }),
+    );
+    emit_remediation_alert(
+        ctx.deps,
+        ctx.issue,
+        GapClass::Authority,
+        RemediationAction::NotifyOnly,
+        "升级阶梯③级：项目级推倒重来待人工授权，本单挂起",
+    );
+    Ok(RemediationOutcome::ActionTaken {
+        action: RemediationAction::NotifyOnly,
+        detail: "project_replan_needs_human".to_string(),
+    })
+}
+
+/// 阶梯烧尽事实标记（2026-12-08 流程恢复后措辞）：决议二升级阶梯烧尽
+/// → 本函数只落 tried_desc 与 warn，**不再终局**（终局收口内核已退役）
+/// ——终局决定权在调用方（director_takeover_or_close：先总监审视，
+/// Infeasible/Exhausted → 停车转人工，单子停「验收中」等裁决）。
 fn freeze_escalation_exhausted(
     ctx: &RemediationContext<'_>,
     ledger: &RemediationLedger,
@@ -1609,18 +1717,20 @@ pub(crate) fn execute_remediation(
     // （②级受限重规划 / ③级项目级重拆解由阶梯发起落账）→ 后续同单
     // FAIL 无论被重新分类成什么（阶梯②自家落盘的重规划建议评论会让
     // classify_gap 归 Plan；挑战史会归 Environment），都必须回到阶梯
-    // 继续烧预算——阶梯一开火就沿 ②③④ 烧到冻结为止，不得被 classify
-    // 踢出落 NotifyOnly 等人（「冻结是墙不是等人」，决议二）。候选循环
-    // 的 auto_replan 记录同样计入粘性：通用候选已试过重规划仍 FAIL，
-    // 说明问题比候选级别更深，理应上溯。
+    // 继续烧预算——阶梯一开火就沿 ②③ 闸 ④ 烧到冻结为止（③ 为刀4
+    // 人工闸：烧到即挂起待授权，授权后 retrigger 重入直达本闸），不得
+    // 被 classify 踢出落 NotifyOnly 等人（「冻结是墙不是等人」，决议二）。
+    // 候选循环的 auto_replan 记录同样计入粘性：通用候选已试过重规划仍
+    // FAIL，说明问题比候选级别更深，理应上溯。
     let has_ladder_history = ledger
         .count_actions_for(ctx.issue.id, RemediationAction::AutoReplan.as_str())
         > 0
         || ledger.count_actions_for(ctx.issue.id, RemediationAction::ProjectReplan.as_str()) > 0;
     if gap == GapClass::Authority || has_ladder_history {
-        // 决议二（2026-12-05「不允许有人裁」）：兜底分类不再「等人」——沿
-        // 升级阶梯上溯（修判据 → 受限重规划 → 项目级推倒重来 → 烧尽冻结），
-        // 取代旧 FallthroughPark→EscalateHuman 等人停车臂。
+        // 决议二（2026-12-05「不允许有人裁」+ 刀4 ③ 收人工闸）：兜底分类
+        // 不再「等人」——沿升级阶梯上溯（修判据 → 受限重规划 → 项目级
+        // 推倒重来人工闸 → 烧尽冻结），取代旧 FallthroughPark→EscalateHuman
+        // 等人停车臂。
         return execute_escalation_ladder(ctx, false);
     }
 
@@ -1759,10 +1869,10 @@ pub(crate) fn execute_remediation(
                     return Ok(RemediationOutcome::ContinueRedispatch);
                 }
             }
-            // ProjectReplan 不在本候选阶梯（只由升级阶梯发起，决策表
-            // Replan{ProjectLevel} rung 消费）；到达 = 分类器突变，防御性
-            // 空过落下方穷尽路径。AmendRejected 仅是记账词（拒绝已在
-            // AmendAcceptance 臂入账），同样防御性空过。
+            // ProjectReplan 不在本候选阶梯（只由升级阶梯③人工闸授权臂
+            // 发起，刀4 起决策表不再自动供给 ProjectLevel rung）；到达 =
+            // 分类器突变，防御性空过落下方穷尽路径。AmendRejected 仅是
+            // 记账词（拒绝已在 AmendAcceptance 臂入账），同样防御性空过。
             RemediationAction::ProjectReplan => {}
             RemediationAction::AmendRejected => {}
             RemediationAction::NotifyOnly => {}
@@ -1851,7 +1961,8 @@ pub(crate) fn execute_remediation(
 /// 默认可用**（不再 unlimited_mode 门控——预算控制由每项目硬上限 2 轮 +
 /// 在途幂等闸承担，与父单返工承接同构对称）；补救单落定后经
 /// `on_issue_settled` 自动重检项目收口资格触发复评。承接链整体烧尽
-///（2 轮用尽/在途/无可行动面）→ 调用方走终局收口。
+///（2 轮用尽/在途/无可行动面）→ 无可行动面即无承接（模块保留备查；
+/// 流程恢复后验收走不通一律停车等人，不再自动终局收口）。
 pub(crate) fn try_project_remediation(
     deps: &BoardReviewDeps,
     _cfg: &nemesis_config::BoardFlagConfig,

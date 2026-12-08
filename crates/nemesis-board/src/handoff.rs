@@ -157,7 +157,7 @@ pub fn archive_handoff(workspace: &Path, issue_number: &str) -> Result<Option<Pa
 }
 
 /// stop_kind → 人话标签（决策面板/徽标 tooltip 用；前端只渲染不翻译，
-/// 单一真相源在后端——28 种停车类型 + 未知兜底；词表与生产写入面的一致
+/// 单一真相源在后端——29 种停车类型 + 未知兜底；词表与生产写入面的一致
 /// 性由 tests::test_stop_kind_label_covers_production_kinds 钉住，
 /// 新停车路径引入新 stop_kind 必须同步补本表）。
 pub fn stop_kind_label(stop_kind: &str) -> &'static str {
@@ -200,6 +200,9 @@ pub fn stop_kind_label(stop_kind: &str) -> &'static str {
         // 安全拦截处置闭环（批3）：worker 执行被安全策略拦停，
         // 重派必再拦——停车转人工裁决拦截合理性。
         "security_denied" => "安全拦截停车",
+        // 技术总监链终态（流程恢复）：内部修正链与外部总监全穷尽仍无法
+        // 收口——停车转人工裁决（改方向 / 终止 / 复评），不终局取消。
+        "director_exhausted" => "技术总监穷尽",
         _ => "停车待处理",
     }
 }

@@ -27,7 +27,7 @@ fn reversed_brackets_fall_to_parse_error() {
 /// 「（未提供）」降级且不渲染空段（259-270 / 271 / 279-288 的否臂）。
 #[test]
 fn planner_user_prompt_empty_fields_degrade_honestly() {
-    let p = build_planner_user_prompt("父任务", "   ", None, &[], None);
+    let p = build_planner_user_prompt("父任务", "   ", None, &[], None, None);
     assert!(p.contains("描述：\n（未提供）"));
     assert!(p.contains("# 整体验收标准\n（未提供）"));
     assert!(!p.contains("团队经验"), "空经验不得渲染经验段");

@@ -15,6 +15,11 @@
 //!    （产品修判据 → 架构换路线 → 项目推倒重来 → 烧尽 = 冻结+异步
 //!    通知）。用户只以三种「墙」在场：策略墙（deny/estop）、资源墙
 //!    （预算/审批）、观察席（Dashboard 通知）——墙是冻结不是裁决。
+//!    （2026-12-07 刀4 部分取代：阶梯③项目级推倒重来改收人工闸
+//!    [`FreezeReason::ProjectReplanNeedsHuman`]——NB-6 实证自动推倒
+//!    重来是「整树 cancelled + 假 completed」的终局推手，高破坏性
+//!    主权决策与范围裁剪同语义，须人工授权标记放行；阶梯①②④与
+//!    「烧尽=冻结+通知」骨架不变。）
 
 use crate::review::{ReviewOutput, ReviewVerdict};
 
@@ -155,7 +160,11 @@ pub enum OrderKind {
 }
 
 /// 重规划范围。Restricted = 架构级受限重规划（同修订单换实现路线）；
-/// ProjectLevel = 项目级推倒重来（重新拆解——阶梯末端）。
+/// ProjectLevel = 项目级推倒重来（重新拆解）。**决策表不再自动产出
+/// ProjectLevel**（刀4，2026-12-07：该项目级推倒收人工闸
+/// `FreezeReason::ProjectReplanNeedsHuman`，授权标记在场后 bot 侧闸臂
+/// 直接调 `spawn_project_level_replan`）；变体保留供历史账本反序列化
+/// 与显式调用方使用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplanScope {
     Restricted,
@@ -175,6 +184,12 @@ pub enum FreezeReason {
     SideEffectUnknown,
     /// 升级阶梯烧尽（判据/重规划轮次耗尽——项目 Blocked）。
     EscalationExhausted,
+    /// 项目级推倒重来待人工授权（刀4，2026-12-07）：阶梯③收闸——推倒
+    /// 重来摧毁全部已派发工作重新拆解，NB-6 十一轮锚点战争实证它是
+    /// 「整树 cancelled + 项目假 completed」的终局推手，高破坏性主权
+    /// 决策不自动做（与范围裁剪授权同语义）。冻结 + 决策请求，人工
+    /// 授权标记在场后执行体就地放行。
+    ProjectReplanNeedsHuman,
     /// 瞬态退避预算烧尽。
     RetryExhausted,
 }
@@ -287,11 +302,15 @@ pub fn decide_disposition(gap: GapKind, esc: &EscalationState) -> Disposition {
         GapKind::RequirementConflict => Disposition::SpawnOrder {
             kind: OrderKind::AmendAcceptance,
         },
-        // 判据不可判定（决议二升级阶梯，2026-12-05 拍板「不允许有人裁」）：
+        // 判据不可判定（决议二升级阶梯）：
         // ① 产品级判据修订（判据改客观可判定）→ 复评
         // ② 烧尽 → 架构级受限重规划（换实现路线）
-        // ③ 仍败 → 项目级推倒重来（重新拆解）
-        // ④ 上限烧尽 → 冻结 + 异步通知（信息流非决策请求）
+        // ③ 仍败 → **项目级推倒重来收人工闸**（刀4，2026-12-07）：
+        //    推倒重来摧毁全部已派发工作，NB-6 十一轮锚点战争实证它是
+        //    「整树 cancelled + 项目假 completed」的终局推手——高破坏性
+        //    主权决策不自动做（与范围裁剪授权同语义）。冻结 + 决策请求；
+        //    人工授权标记在场后执行体就地放行（消耗 project 预算）。
+        // ④ 授权后执行仍败 / project 预算烧尽 → 冻结 + 异步通知
         GapKind::CriterionUndecidable => {
             if esc.amendment_rounds_used < esc.max_amendment_rounds {
                 Disposition::SpawnOrder {
@@ -302,8 +321,8 @@ pub fn decide_disposition(gap: GapKind, esc: &EscalationState) -> Disposition {
                     scope: ReplanScope::Restricted,
                 }
             } else if esc.project_replan_rounds_used < esc.max_project_replan_rounds {
-                Disposition::Replan {
-                    scope: ReplanScope::ProjectLevel,
+                Disposition::Freeze {
+                    reason: FreezeReason::ProjectReplanNeedsHuman,
                 }
             } else {
                 Disposition::Freeze {

@@ -518,15 +518,16 @@ pub(super) async fn challenge_reject(
 
     // ① 修订单取消（评审回路随链收口诚实短路——见函数头竞态注记）。
     store.transition_issue(order.id, IssueStatus::Cancelled, &actor)?;
-    // ①' 级联取消修订单下游依赖单（mixed 悬挂死锁横向扫同类根修）：
-    // 直写 Cancelled 不接级联 = 修订单若有拆解子单/依赖单则同款死链
-    // （依赖闸只认 done、状态机无自动 reopen）。与 issue.cancel / 终局
-    // 收口漏斗同一级联机制（传导断路/父单同步/留痕全对齐），不另搓。
+    // ①' 级联阻塞修订单下游依赖单（mixed 悬挂死锁横向扫同类根修；批 2
+    // 反转：级联阻塞取代级联取消——环节不可抹除）：直写 Cancelled 不接
+    // 级联 = 修订单若有拆解子单/依赖单则同款死链（依赖闸只认 done）。
+    // 与 issue.cancel 同一级联机制（传导断路/父单同步/留痕全对齐），
+    // 不另搓；下游冻结等待恢复，人工可 reopen/status 回 todo。
     let cascaded =
-        super::cascade_cancel_dependents(store, ctx.state.cluster.as_ref(), order.id, &actor);
+        super::cascade_block_dependents(store, ctx.state.cluster.as_ref(), order.id, &actor);
     if !cascaded.is_empty() {
         tracing::info!(
-            "[Board] 挑战驳回（修订单 {}）级联取消下游 {} 单：{}",
+            "[Board] 挑战驳回（修订单 {}）级联阻塞下游 {} 单：{}",
             order.number,
             cascaded.len(),
             cascaded.join("、")

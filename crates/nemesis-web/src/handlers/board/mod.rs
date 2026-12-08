@@ -829,8 +829,8 @@ impl ModuleHandler for BoardHandler {
             "challenge.reject" => challenge_reject(&store, actor, ctx, data).await,
             // 取消进行中的派发：A 侧派发/issue 双终态 + 下行
             // task_cancel 让 worker abort。赢竞态才动账（worker 恰好回报则
-            // 拒绝取消，issue 保持写回的状态）。响应带 cascade_cancelled
-            //（被级联取消的子单编号清单）。
+            // 拒绝取消，issue 保持写回的状态）。响应带 cascade_blocked
+            //（被级联阻塞的子单编号清单——批 2 反转：级联阻塞非取消）。
             "issue.cancel" => issue_cancel(&store, actor, ctx, data).await,
             // 只撤派发、单据存活：与 issue.cancel（连单终杀）互补——
             // 派错节点换人重派 / worker 假死不等超时 sweep 的轻量出口。

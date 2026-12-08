@@ -69,6 +69,11 @@ use nemesis_workflow_core::plan_chain::{
 /// 经 [`board_plan_model_swap`] 解析好的 (provider, 模型名) 对；Some 时本
 /// 次拆解全部 LLM 轮走该模型（per-model effort/max_tokens 同步按覆盖名
 /// 查 config），None = 主模型（字节不变）。
+///
+/// `project_directory`（BUG 2026-12-07 判据错位根修批次一）：项目单的
+/// 绑定目录（调用方查 store 传入）；Some 时渲染执行根事实段进拆解材料
+/// （判据出生即按 code/ 布局写，激活 PLANNER_SYSTEM_PROMPT code/ 段适用
+/// 前提）。None = 零注入（非项目单 prompt 字节与历史一致）。
 pub async fn run_planner(
     agent_loop: &Arc<AgentLoop>,
     parent: &nemesis_board::Issue,
@@ -76,6 +81,7 @@ pub async fn run_planner(
     cluster_profile: Option<String>,
     discussion_wait_secs: Option<u32>,
     model_swap: Option<&(std::sync::Arc<dyn LlmProvider>, String)>,
+    project_directory: Option<&str>,
 ) -> Result<(Vec<nemesis_board::PlannedSubIssue>, Vec<(usize, String)>), String> {
     let mut prompt = nemesis_board::build_planner_user_prompt(
         &parent.title,
@@ -83,6 +89,10 @@ pub async fn run_planner(
         parent.acceptance_criteria.as_deref(),
         &team_experience,
         cluster_profile.as_deref(),
+        project_directory
+            .filter(|d| !d.trim().is_empty())
+            .map(nemesis_prompts::board::project_exec_root_note)
+            .as_deref(),
     );
     if let Some(secs) = discussion_wait_secs {
         // 等待事件化 2026-12-02 批 4：节奏模板条件注入——本地档（无集群
@@ -966,6 +976,15 @@ pub async fn execute_plan_chain(
     // BUG `board.plan.model` dead-key 修复：覆盖模型解析（None =
     // 未配置/解析失败回落主模型——warn 已在 helper 内留痕）。
     let plan_model_swap = board_plan_model_swap(home);
+    // 判据编写链执行根适配（BUG 2026-12-07 根修批次一）：项目单查绑定
+    // 目录渲染执行根事实段进拆解材料——planner 判据出生即按 code/ 布局
+    // 写（此前判据写「项目根目录」与 worker 执行根错位，锚点必 MISS）。
+    // 非项目单 / 查询失败 / 目录空 = None 零注入。
+    let project_directory: Option<String> = issue
+        .project_id
+        .and_then(|pid| store.get_project(pid).ok())
+        .and_then(|p| p.directory)
+        .filter(|d| !d.trim().is_empty());
     let (subs, downgrades) = match run_planner(
         &agent_loop,
         &issue,
@@ -973,6 +992,7 @@ pub async fn execute_plan_chain(
         cluster_profile,
         Some(board_discussion_wait_secs(home)),
         plan_model_swap.as_ref(),
+        project_directory.as_deref(),
     )
     .await
     {

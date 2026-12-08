@@ -92,8 +92,8 @@ function planningDispatching(issue: IssueRow): boolean {
 }
 
 // 需求①（2026-10-15）：未完成上游依赖徽标——「🔒 等 NB-x」。done 上游不显示
-// （已满足）；已取消上游单独示警（永远无法完成 = 本单死等，级联取消的正常
-// 情况下本单也已取消、列表默认不可见，能看到即异常残留）。
+// （已满足）；已取消上游单独示警（永远无法完成 = 本单死等，级联阻塞的正常
+// 情况下本单也已 Blocked、列表默认不可见，能看到即异常残留）。
 function pendingDeps(issue: IssueRow): Array<{ id: number; number: string; status: string }> {
   return (issue.depends_on ?? []).filter((d) => d.status !== 'done')
 }
@@ -469,7 +469,7 @@ onMounted(refresh)
                 class="badge dep-badge"
                 :class="d.status === 'cancelled' ? 'badge-error' : 'badge-warning'"
                 :title="d.status === 'cancelled'
-                  ? `上游 ${d.number} 已取消：本单将永远无法开工（正常应已被级联取消，能看到即异常残留）`
+                  ? `上游 ${d.number} 已取消：本单将永远无法开工（正常应已被级联阻塞，能看到即异常残留）`
                   : `上游 ${d.number} 未完成（${statusLabel(d.status)}），完成后本单才可派发`"
               >{{ d.status === 'cancelled' ? `⚠ ${d.number} 已取消` : `🔒 等 ${d.number}` }}</span>
             </td>

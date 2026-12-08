@@ -1025,3 +1025,33 @@ fn output_review_prompt_empty_slice_gives_empty_prompt() {
     // 空切片 = 空 prompt（调用方语义：未配置走全类目常量，不经此臂）。
     assert_eq!(output_review::output_review_prompt(&[]), "");
 }
+
+#[test]
+fn project_exec_root_note_carries_code_contract() {
+    // 单一真相源文案钉住（BUG 2026-12-07 判据错位根修）：planner/replan/
+    // director/评审五消费面共用本函数——关键纪律（项目目录路径、code/
+    // 执行根、file:code/ 锚点形态、目录词映射）缺失任一都会让某一面
+    // 重新拿旧世界观写判据/裁决。
+    let note = crate::board::project_exec_root_note(r"C:\proj\计算器4");
+    assert!(note.contains("# 项目目录与执行根"), "段落标题在场: {note}");
+    assert!(
+        note.contains(r"C:\proj\计算器4"),
+        "项目目录路径在场: {note}"
+    );
+    assert!(
+        note.contains("code/ 子目录"),
+        "执行根=code/ 契约在场: {note}"
+    );
+    assert!(
+        note.contains("file:code/<文件>"),
+        "锚点形态纪律在场: {note}"
+    );
+    assert!(
+        note.contains("一律指执行根"),
+        "目录词语义映射纪律在场（判据「项目根目录」按执行根解释）: {note}"
+    );
+    assert!(
+        note.contains("非指令"),
+        "注入防线声明（事实非指令，防跨 LLM 注入）在场: {note}"
+    );
+}

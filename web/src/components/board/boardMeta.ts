@@ -264,6 +264,8 @@ export const STOP_KIND_LABEL: Record<string, string> = {
   fail_class_freeze: '失败类别冻结',
   range_gap: '范围缺口',
   prototype_gate_streak: '原型闸连续失败',
+  // 技术总监链终态（流程恢复：内外全穷尽仍无法收口 → 停车转人工）。
+  director_exhausted: '技术总监穷尽',
 }
 
 export function stopKindLabel(stopKind: string | undefined | null): string {

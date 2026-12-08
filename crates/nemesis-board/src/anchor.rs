@@ -42,12 +42,40 @@
 //! 符号链接越界（canonicalize 后前缀校验）。无法解析的 `[CHECK]` 行不
 //! 拒绝——回落语义项，诚实降级不炸验收。
 //!
-//! **双根核验（[`run_anchors_dual`]，2026-10-09 web-FPS 锚点全败根修）**：
-//! 档案管线把 worker 变更集合并在**项目目录**（`board-projects/<项目名>/`，
-//! `git_repo::merge_changeset` 的唯一落点，设计上不进主 workspace），而非
-//! 档案管线的首跑件直写主 workspace 根——两种交付形态并存时，单根核验
-//! 必然误杀其一。文件类锚点因此支持**主根 + 项目目录 fallback 的双根 OR**：
-//! 任一根满足谓词即通过；`re:` 交付文本锚点与 FS 无关，不受 fallback 影响。
+//! **归一化根链（[`run_anchors_dual`]，2026-12-07 锚点根序机械归一）**：
+//! 文件类锚点按根序 `[执行根, 项目目录, 工作区]` 逐根判定，首个满足谓词
+//! 的根即通过——工作区根保持在链尾 = 通过条件是旧双根的**严格超集**（旧
+//! 能过的新必能过，不制造新 FAIL）。
+//!
+//! 三根的来历：
+//! - **执行根** `<项目目录>/code/`（树形契约在场时）：worker 的交付坐标
+//!   系就是 code/ 执行根（`workdir_contract_block` 单点声明，判据与交付
+//!   同坐标系）。NB-6 十一轮锚点战争根修——判据 `file:docs/prd.md` 按
+//!   契约实际落 `<项目>/code/docs/prd.md`，旧双根 `[workspace, 项目目录]`
+//!   根本不含执行根 → 十一轮 FAIL → 11 次重写 → 挑战链 3 单全灭 → 阶梯③
+//!   项目级推倒重来。执行根置首后契约交付一次命中，明细带「执行根归一」
+//!   审计标记（判据坐标系与落盘坐标系在归一链下对齐的实证）。`code/`
+//!   缺席 = 旧平铺项目，执行根回落项目目录（链中不重复出现）。
+//! - **项目目录**（`board-projects/<项目名>/`，2026-10-09 web-FPS 锚点
+//!   全败根修）：档案管线把 worker 变更集合并在这里（`git_repo::
+//!   merge_changeset` 的唯一落点，设计上不进主 workspace）。
+//! - **工作区根**：非档案管线首跑件的直写落点；无项目归属时是唯一根
+//!   （行为与旧单根版 [`run_anchors`] 一致）。
+//!
+//! `re:` 交付文本锚点与 FS 无关，不受根链影响。exec: 锚点的 cwd 已是
+//! code/ 在场优先（[`run_anchors_dual_ext`]），与执行根语义同构。
+//!
+//! **§3.6 卫生闸（刀4b，2026-12-08）——契约一致性 WARN 注记**：文件类
+//! 锚点命中明细追加两形态 WARN（[`anchor_hygiene_note`]，只加可见性
+//! 不改判定）：执行根命中但低优先根存在同名副本 →「契约外副本在场」
+//! （版本漂移风险）；树形契约在场但命中落点非执行根 →「契约外落点」
+//! （带契约提醒）。**诚实边界（原案裁剪决议）**：计划 §3.6 的「违约独
+//! 命中 → 判据机械改写 + 重派一次」**不可机械执行**——项目目录命中
+//! 可以是档案管线合并产物（`merge_changeset` 唯一落点，web-FPS NB-22
+//! 双根核验根修即为此存在），工作区命中可以是首跑件直写合法形态，
+//! 锚点无法区分写入者；机械改写判据还会破坏执行根相对视图（刀1 根
+//! 相对解析架构下判据文本坐标系无关）。注记 = 该形态下机械可见性的
+//! 诚实上限，语义追责（判据修订/契约强调）归评审语义层。
 
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -1038,6 +1066,76 @@ fn strip_anchor_echo_lines(delivery_text: &str, anchor: &AnchorCheck) -> String 
     out
 }
 
+/// 文件类锚点的归一化判定根链（见模块文档「归一化根链」节）：根序
+/// `[执行根, 项目目录, 工作区]`，`code/` 缺席时执行根回落项目目录
+/// （链中不重复出现），无项目归属时只剩工作区根（旧单根行为）。
+fn anchor_root_chain(
+    workspace_root: &Path,
+    project_root: Option<&Path>,
+) -> Vec<(&'static str, PathBuf)> {
+    let mut chain: Vec<(&'static str, PathBuf)> = Vec::new();
+    if let Some(dir) = project_root {
+        let code = dir.join("code");
+        if code.is_dir() {
+            chain.push(("执行根", code));
+        }
+        chain.push(("项目目录", dir.to_path_buf()));
+    }
+    chain.push(("工作区", workspace_root.to_path_buf()));
+    chain
+}
+
+/// 命中根的明细后缀（审计可见性）：执行根命中带「执行根归一」标记
+/// （判据坐标系与 worker 落盘坐标系在归一链下对齐的实证，全链路可
+/// grep）；项目目录命中保持旧标注；工作区命中无后缀（与旧单根行为
+/// 逐字节一致，存量测试与既有评论格式零扰动）。
+fn root_label_suffix(label: &str) -> String {
+    match label {
+        "执行根" => "，执行根归一".to_string(),
+        "工作区" => String::new(),
+        other => format!("，{other}"),
+    }
+}
+
+/// §3.6 卫生闸（刀4b，2026-12-08）：文件类锚点命中明细的契约一致性
+/// WARN 注记——只加可见性，不改 PASS/FAIL。计划 §3.6 原案「违约独命中
+/// → 判据机械改写 + 重派一次带契约提醒」经裁剪否决（诚实边界，见模块
+/// 文档）：项目目录命中可以是档案管线合并产物（`merge_changeset` 唯一
+/// 落点，web-FPS NB-22 双根核验即为此存在）、工作区命中可以是首跑件
+/// 直写合法形态——锚点无法区分写入者，注记是机械可见性的上限。
+///
+/// 两形态：
+/// - **契约外副本**（执行根命中 + 低优先根同名副本在场）：不冤枉
+///   守约者，也不静默放过违例副本（版本漂移风险注记；副本探测按
+///   存在性不按谓词——旧版本副本同样是漂移风险）。
+/// - **契约外落点**（树形契约在场但命中落点非执行根）：带契约提醒
+///   与不可分性声明，不作失败判定。
+///
+/// 契约缺席（链首非执行根 = 平铺项目）两形态都不注记（旧行为零扰动）。
+fn anchor_hygiene_note(chain: &[(&'static str, PathBuf)], hit_label: &str, target: &str) -> String {
+    let contract_present = chain.first().is_some_and(|(l, _)| *l == "执行根");
+    if hit_label == "执行根" {
+        let copies: Vec<&str> = chain
+            .iter()
+            .filter(|(label, _)| *label != "执行根")
+            .filter(|(_, root)| resolve_anchor_path(root, target).is_ok())
+            .map(|(label, _)| *label)
+            .collect();
+        if copies.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "；⚠ 契约外副本在场（{}）——树形契约落点应为 code/ 下方，存在版本漂移风险",
+                copies.join("、")
+            )
+        }
+    } else if contract_present {
+        "；⚠ 契约外落点命中（树形契约在场，交付应落 code/ 执行根下方；本命中或为档案管线合并产物或首跑件直写，机械不可分，不作失败判定）".to_string()
+    } else {
+        String::new()
+    }
+}
+
 fn run_one(
     anchor: &AnchorCheck,
     workspace_root: &Path,
@@ -1089,34 +1187,52 @@ fn run_one(
             }
         }
         AnchorKind::FileExists => {
-            match resolve_anchor_path(workspace_root, &anchor.target) {
-                // resolve 内部 canonicalize 成功 = 存在。
-                Ok(path) => (true, format!("文件存在（{}）", path.display())),
-                Err(primary_err) => match project_root {
-                    // 主根缺席 → 项目目录 fallback（档案管线合并产物）。
-                    Some(dir) => match resolve_anchor_path(dir, &anchor.target) {
-                        Ok(path) => (true, format!("文件存在（{}，项目目录）", path.display())),
-                        Err(_) => (false, primary_err),
-                    },
-                    None => (false, primary_err),
-                },
-            }
-        }
-        AnchorKind::FileRegex | AnchorKind::FileContains => {
-            // 文件内容类：先解析路径（安全闸），再读内容按谓词判定。
-            // 主根判定不过（路径缺席/读取失败/谓词未命中）→ 项目目录
-            // fallback 再判一次，任一根满足即过（双根 OR）。
-            let primary = read_and_match(anchor, workspace_root);
-            if primary.0 {
-                return primary;
-            }
-            if let Some(dir) = project_root {
-                let alt = read_and_match(anchor, dir);
-                if alt.0 {
-                    return (true, format!("{}（项目目录）", alt.1));
+            // 归一化根链判定（三根 OR，按根序首个命中即过）：执行根
+            // （code/ 契约坐标）→ 项目目录（档案管线合并产物）→ 工作区
+            // （首跑件直写）。全链缺席 = 失败，明细取链首根侧错误（单一
+            // 失败归因，不拼接逐根探测噪声）。
+            let chain = anchor_root_chain(workspace_root, project_root);
+            let mut first_err: Option<String> = None;
+            for (label, root) in &chain {
+                match resolve_anchor_path(root, &anchor.target) {
+                    // resolve 内部 canonicalize 成功 = 存在。
+                    Ok(path) => {
+                        let mut detail =
+                            format!("文件存在（{}{}）", path.display(), root_label_suffix(label));
+                        detail.push_str(&anchor_hygiene_note(&chain, label, &anchor.target));
+                        return (true, detail);
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
                 }
             }
-            primary
+            (
+                false,
+                first_err.unwrap_or_else(|| "无可用判定根（链为空）".to_string()),
+            )
+        }
+        AnchorKind::FileRegex | AnchorKind::FileContains => {
+            // 文件内容类：同一归一化根链逐根判定（resolve 安全闸 → 限量
+            // 读 → 谓词），首个满足谓词的根即过；谓词未命中的根不短路
+            // （旧版本文件不拖累新版本根——内容类多根 OR 保持）。全链失败
+            // 明细取链首根侧。
+            let chain = anchor_root_chain(workspace_root, project_root);
+            let mut first: Option<(bool, String)> = None;
+            for (label, root) in &chain {
+                let r = read_and_match(anchor, root);
+                if r.0 {
+                    let mut detail = format!("{}{}", r.1, root_label_suffix(label));
+                    detail.push_str(&anchor_hygiene_note(&chain, label, &anchor.target));
+                    return (true, detail);
+                }
+                if first.is_none() {
+                    first = Some(r);
+                }
+            }
+            first.unwrap_or((false, "无可用判定根（链为空）".to_string()))
         }
         // exec 锚点由 [`run_anchors_dual_ext`] 统一分派（策略闸 + 执行根
         // 选择在那里），不经本函数。

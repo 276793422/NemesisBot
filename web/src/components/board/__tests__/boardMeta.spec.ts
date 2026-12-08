@@ -67,6 +67,10 @@ describe('挑战回路镜像表', () => {
     }
   })
 
+  it('技术总监穷尽停车有专属标签（流程恢复：总监链终态=停车转人工）', () => {
+    expect(STOP_KIND_LABEL.director_exhausted).toBe('技术总监穷尽')
+  })
+
   it('await_replan 建议处置有专属文案', () => {
     expect(SUGGESTED_ACTION_LABEL.await_replan).toBe('等待重规划落地')
     expect(suggestedActionLabel('await_replan')).toBe('等待重规划落地')

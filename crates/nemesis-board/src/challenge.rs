@@ -445,6 +445,21 @@ pub fn is_auxiliary_child_origin(origin_type: &str) -> bool {
     )
 }
 
+/// 辅助单判定（origin 四类 ∪ 返工单）：修订单/涟漪对账单/补救子单（origin
+/// 标记）+ 返工单（无 origin 标记，仅标题前缀「返工：」识别，evidence.rs /
+/// parent_project.rs 计数先例同款双前缀）。辅助单是挂在执行单下方的临时
+/// 工序，其终态不代表业务进度——父单/项目收口判定一律排除（消费面：
+/// [`crate::finish`] ⑤ cancelled 缺口闸、web 侧 `is_auxiliary_issue` /
+/// `project_real_issues` / cascade 父单联动）。
+pub fn is_auxiliary_issue(issue: &crate::models::Issue) -> bool {
+    issue
+        .origin
+        .as_ref()
+        .is_some_and(|o| is_auxiliary_child_origin(&o.origin_type))
+        || issue.title.starts_with("返工：")
+        || issue.title.starts_with("返工: ")
+}
+
 /// 修订单交付的 `<AMENDMENT>` 块内文件修订条目：`target` = 被修订工件
 /// （`file:<相对路径>`，双根解析与挑战书同款）；`staged` = 修订工作区内
 /// 的新全文文件（相对修订工作区根）。

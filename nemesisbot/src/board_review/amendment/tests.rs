@@ -473,18 +473,20 @@ async fn review_valid_block_with_missing_staged_fails_cheap() {
 }
 
 // ---------------------------------------------------------------------------
-// 终局三分流（挑战回路批 5）
+// 预算耗尽分流（挑战回路批 5；流程恢复后 c 臂 = 停车转人工）
 // ---------------------------------------------------------------------------
 
-/// c 臂提前触发（replan_min_scope=1 → 单单修订包 impact=1 即达阈）：拒绝
-/// 首轮即判计划结构错——链 failed + 修订单 Cancelled + replan 触发审计 +
-/// 源单停车（不烧后续修订轮次）；缺省链上限 2 未达 → gate 不关。
+/// c 臂（流程恢复语义）：预算耗尽 × 影响面达阈 → 停车转人工，不自动重排。
+/// max_amendment_rounds=1 + replan_min_scope=1 + 格式不合法块（影响面 1）：
+/// 首轮拒绝即烧尽（1/1），影响面 1 ≥ 1 达阈 → 链 failed + 修订单
+/// Cancelled + 源单停车（停车档案 challenge_budget_exhausted +
+/// escalate_human 审计 + ⛔ 终局评论）；终结链 1 条 < 缺省上限 → gate 不关。
 #[tokio::test]
-async fn review_replan_arm_triggers_when_scope_meets_threshold() {
+async fn review_replan_arm_parks_for_human_at_budget_exhaustion() {
     let (deps, ws) = crate::board_review::tests::review_deps("am-replan");
     std::fs::write(
         deps.home.join("config.json"),
-        r#"{"board": {"challenge": {"max_amendment_rounds": 2, "replan_min_scope": 1}}}"#,
+        r#"{"board": {"challenge": {"max_amendment_rounds": 1, "replan_min_scope": 1}}}"#,
     )
     .unwrap();
     let store = deps.store.as_ref();
@@ -503,7 +505,7 @@ async fn review_replan_arm_triggers_when_scope_meets_threshold() {
 
     let reviewed = review_amendment_order(&deps, order.id, &ReviewCtx::first_stage())
         .await
-        .expect("replan 臂路径必须闭环");
+        .expect("c 臂停车路径必须闭环");
     assert!(reviewed);
 
     // 链 failed + 修订单 Cancelled；不再定向重派修订单（派发数不涨）。
@@ -518,28 +520,49 @@ async fn review_replan_arm_triggers_when_scope_meets_threshold() {
     assert_eq!(
         store.get_issue(source.id).unwrap().status,
         IssueStatus::Blocked,
-        "源单停车待重排"
+        "源单保持挂起停车，不自动重排"
     );
-    // 源单评论带 replan 终局说明。
+    // 源单评论带挑战链终局停车说明；不得出现重规划字样。
     let comments = store.list_comments(source.id).unwrap();
-    let replan = comments
+    let terminal = comments
         .iter()
-        .find(|c| c.content.contains("计划结构错"))
-        .expect("必须有 replan 终局评论");
+        .find(|c| c.content.contains("挑战链终局（计划结构错）"))
+        .expect("必须有挑战链终局停车评论");
     assert!(
-        replan.content.contains("已触发重规划"),
+        terminal.content.contains("已停止自动处理，请人工裁决"),
         "{}",
-        replan.content
+        terminal.content
     );
-    // 审计留痕 challenge_replan_triggered；gate 未关（终结链 1 < 缺省 2）。
+    assert!(
+        !comments.iter().any(|c| c.content.contains("重规划")),
+        "结构性矛盾不得自动重排：{:?}",
+        comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+    );
+    // 停车档案：源单名下落盘，stop_kind = challenge_budget_exhausted。
+    let raw = std::fs::read_to_string(nemesis_board::handoff::handoff_path(&ws, &source.number))
+        .expect("停车档案必须落盘");
+    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(doc["stop_kind"], "challenge_budget_exhausted");
+    assert_eq!(doc["suggested_action"], "manual_check");
+    // 审计留痕 escalate_human（转人工决策）；无重规划触发痕；
+    // gate 未关（终结链 1 < 缺省 2）。
     let audit = store.list_activity(source.id).unwrap();
     assert!(
         audit.iter().any(|a| a.action == "auto_decide"
             && a.details
                 .as_deref()
                 .unwrap_or("")
-                .contains("challenge_replan_triggered")),
+                .contains("\"decision\":\"escalate_human\"")),
         "{:?}",
+        audit.iter().map(|a| &a.action).collect::<Vec<_>>()
+    );
+    assert!(
+        !audit.iter().any(|a| a
+            .details
+            .as_deref()
+            .unwrap_or("")
+            .contains("challenge_replan_triggered")),
+        "不得触发重规划审计：{:?}",
         audit.iter().map(|a| &a.action).collect::<Vec<_>>()
     );
     // gate 机器事实在 board.db `challenge_gate` 表（批4-4）。
@@ -547,6 +570,296 @@ async fn review_replan_arm_triggers_when_scope_meets_threshold() {
         store.challenge_gate_of(source.id).unwrap().is_none(),
         "终结链 1 条未达缺省上限，gate 不得提前关闭"
     );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// 击杀链形状回归锁（处置链重设计批 1）：首轮拒绝永不触发 c 臂
+/// ——影响面达阈（1 ≥ 1）也要先烧修订预算；计算器样板实证的「预检
+/// 失败首轮即取消修订单升格处置」路径从此不存在。
+#[tokio::test]
+async fn review_first_round_reject_never_triggers_replan() {
+    let (deps, ws) = crate::board_review::tests::review_deps("am-first-round");
+    std::fs::write(
+        deps.home.join("config.json"),
+        r#"{"board": {"challenge": {"max_amendment_rounds": 2, "replan_min_scope": 1}}}"#,
+    )
+    .unwrap();
+    let store = deps.store.as_ref();
+    let source = source_issue(store, "首轮拒绝源单");
+    store
+        .transition_issue(
+            source.id,
+            IssueStatus::Blocked,
+            &nemesis_board::Actor::system("t"),
+        )
+        .unwrap();
+    let order = amendment_order_in_review(store, &source, Some("## 结论\n<AMENDMENT>\n"));
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    ledger.open_chain(source.id, order.id);
+    seed_done_dispatch(store, order.id, "task-am-fr1");
+
+    let reviewed = review_amendment_order(&deps, order.id, &ReviewCtx::first_stage())
+        .await
+        .expect("首轮拒绝路径必须闭环");
+    assert!(reviewed);
+
+    // 链 active（rounds=1）+ 修订单定向重派（预算内 a 臂）——不是 replan。
+    let ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    let chain = ledger
+        .active_chain_for(source.id)
+        .expect("首轮拒绝不得收链");
+    assert_eq!(chain.rounds, 1);
+    assert_eq!(
+        store.get_issue(order.id).unwrap().status,
+        IssueStatus::InProgress,
+        "修订单预算内重派（a 臂）而非取消（c 臂）"
+    );
+    assert_eq!(store.list_dispatches(order.id).unwrap().len(), 2);
+    assert_eq!(
+        store.get_issue(source.id).unwrap().status,
+        IssueStatus::Blocked,
+        "源单保持挑战挂起（链活跃）"
+    );
+    let comments = store.list_comments(source.id).unwrap();
+    assert!(
+        !comments.iter().any(|c| c.content.contains("计划结构错")),
+        "源单不得有 replan 终局评论：{:?}",
+        comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+// ---------------------------------------------------------------------------
+// 修订工作区双根定位（处置链重设计批 1 缺陷①根修）
+// ---------------------------------------------------------------------------
+
+/// 建看板项目行 + 磁盘目录（可选 code/ 子目录）：双根 scratch 测试夹具。
+fn board_project_with_dir(
+    store: &nemesis_board::BoardStore,
+    home: &Path,
+    name: &str,
+    with_code_dir: bool,
+) -> (nemesis_board::Project, PathBuf) {
+    let dir = home.join("projects").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    if with_code_dir {
+        std::fs::create_dir_all(dir.join("code")).unwrap();
+    }
+    let project = store
+        .create_project(
+            name,
+            "测试项目",
+            None,
+            "",
+            "",
+            Some(dir.to_str().unwrap()),
+            None,
+            "project-dev",
+        )
+        .unwrap();
+    (project, dir)
+}
+
+/// 项目归属修订单形态：[`amendment_order_in_review`] + project_id 钉项目
+/// 行（评审侧按项目目录裁决修订工作区根）。
+fn project_amendment_order_in_review(
+    store: &nemesis_board::BoardStore,
+    source: &nemesis_board::Issue,
+    project_id: i64,
+    delivery: Option<&str>,
+) -> nemesis_board::Issue {
+    let reviewer = nemesis_board::Actor::agent("node-a");
+    let order = store
+        .create_issue(NewIssue {
+            title: format!("修订：{}（R1）", source.number),
+            description: "修订事实面（受理模板）".to_string(),
+            priority: source.priority,
+            acceptance_criteria: Some("修订包三件套 + 复现记录".to_string()),
+            parent_issue_id: Some(source.id),
+            project_id: Some(project_id),
+            origin: Some(nemesis_board::TaskOrigin {
+                origin_type: nemesis_board::AMENDMENT_ORIGIN_TYPE.into(),
+                origin_id: source.number.clone(),
+                origin_meta: Default::default(),
+            }),
+            required_profession: Some("architecture".to_string()),
+            creator: reviewer.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .set_issue_execution(
+            order.id,
+            Some(nemesis_board::ExecutionTier::Cluster),
+            &reviewer,
+        )
+        .unwrap();
+    store
+        .transition_issue(order.id, IssueStatus::InProgress, &reviewer)
+        .unwrap();
+    store
+        .transition_issue(order.id, IssueStatus::InReview, &reviewer)
+        .unwrap();
+    if let Some(text) = delivery {
+        store
+            .add_comment(NewComment {
+                issue_id: order.id,
+                author: nemesis_board::Actor::agent("node-b"),
+                content: text.to_string(),
+                parent_id: None,
+                ctype: CommentType::Delivery,
+            })
+            .unwrap();
+    }
+    order
+}
+
+/// 执行根 scratch 定位（缺陷①根修效果面）：code/ 在场项目，worker 修订
+/// 包落执行根（code/board/amendments/）——预检必须在执行根命中（旧代码
+/// 按项目根找 → 恒 miss → 「修订包预检失败」击杀链第④步）。预检通过
+/// 探针：进 LLM 臂后 loop 未注入 → Ok(false)，轮次零消耗。
+#[tokio::test]
+async fn review_precheck_finds_pack_in_exec_root_under_code_dir() {
+    let (deps, ws) = crate::board_review::tests::review_deps("am-execroot");
+    let store = deps.store.as_ref();
+    let (project, proj_dir) = board_project_with_dir(store, &deps.home, "execroot", true);
+    let source = source_issue(store, "执行根修订源单");
+    let scratch = proj_dir
+        .join("code")
+        .join("board")
+        .join("amendments")
+        .join(format!("{}-R1", source.number));
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::write(scratch.join("prd.revised.md"), "PRD v3 修订全文").unwrap();
+    let order = project_amendment_order_in_review(
+        store,
+        &source,
+        project.id,
+        Some(
+            "## 结论\n复现成立\n<AMENDMENT>\nfiles:\n  - target: file:docs/prd.md\n    staged: prd.revised.md\n</AMENDMENT>",
+        ),
+    );
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    ledger.open_chain(source.id, order.id);
+    seed_done_dispatch(store, order.id, "task-am-er1");
+
+    let reviewed = review_amendment_order(&deps, order.id, &ReviewCtx::first_stage())
+        .await
+        .expect("执行根预检路径必须闭环");
+    assert!(
+        !reviewed,
+        "预检通过（执行根命中）→ 进 LLM 臂 → loop 未注入 → 交人工兜底"
+    );
+    let ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    assert_eq!(
+        ledger.active_chain_for(source.id).unwrap().rounds,
+        0,
+        "预检通过不烧轮次"
+    );
+    assert!(
+        !store
+            .list_comments(order.id)
+            .unwrap()
+            .iter()
+            .any(|c| c.content.contains("修订包预检失败")),
+        "执行根命中不得有预检拒因"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// repo 根回探（处置链重设计批 1）：code/ 在场但修订包落在仓库根（历史
+/// 修订单/平铺形态）——执行根未命中时回探仓库根，命中即改用该根评审，
+/// 不拒、不计轮、不升格。
+#[tokio::test]
+async fn review_precheck_falls_back_to_repo_root_pack() {
+    let (deps, ws) = crate::board_review::tests::review_deps("am-reporoot");
+    let store = deps.store.as_ref();
+    let (project, proj_dir) = board_project_with_dir(store, &deps.home, "reporoot", true);
+    let source = source_issue(store, "仓库根修订源单");
+    let scratch = proj_dir
+        .join("board")
+        .join("amendments")
+        .join(format!("{}-R1", source.number));
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::write(scratch.join("prd.revised.md"), "PRD v3 修订全文").unwrap();
+    let order = project_amendment_order_in_review(
+        store,
+        &source,
+        project.id,
+        Some(
+            "## 结论\n复现成立\n<AMENDMENT>\nfiles:\n  - target: file:docs/prd.md\n    staged: prd.revised.md\n</AMENDMENT>",
+        ),
+    );
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    ledger.open_chain(source.id, order.id);
+    seed_done_dispatch(store, order.id, "task-am-rr1");
+
+    let reviewed = review_amendment_order(&deps, order.id, &ReviewCtx::first_stage())
+        .await
+        .expect("仓库根回探路径必须闭环");
+    assert!(
+        !reviewed,
+        "仓库根回探命中 → 预检通过 → LLM 臂 → loop 未注入 → 交人工兜底"
+    );
+    let ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    assert_eq!(
+        ledger.active_chain_for(source.id).unwrap().rounds,
+        0,
+        "回探命中不烧轮次不拒修订"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// 双 miss 预检失败（处置链重设计批 1）：执行根与仓库根都找不到 staged
+/// → 拒绝照旧，但错误信息带双根现场（worker 可自纠）；影响面 = 修订
+/// 单据数（无 +1 膨胀），首轮拒绝走预算内 a 臂重派。
+#[tokio::test]
+async fn review_precheck_dual_miss_reports_both_roots() {
+    let (deps, ws) = crate::board_review::tests::review_deps("am-dualmiss");
+    let store = deps.store.as_ref();
+    let (project, proj_dir) = board_project_with_dir(store, &deps.home, "dualmiss", true);
+    let source = source_issue(store, "双miss源单");
+    let order = project_amendment_order_in_review(
+        store,
+        &source,
+        project.id,
+        Some(
+            "## 结论\n<AMENDMENT>\nfiles:\n  - target: file:docs/prd.md\n    staged: 幽灵.md\n</AMENDMENT>",
+        ),
+    );
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    ledger.open_chain(source.id, order.id);
+    seed_done_dispatch(store, order.id, "task-am-dm1");
+
+    let reviewed = review_amendment_order(&deps, order.id, &ReviewCtx::first_stage())
+        .await
+        .expect("双 miss 路径必须闭环");
+    assert!(reviewed);
+    let comments = store.list_comments(order.id).unwrap();
+    let rej = comments
+        .iter()
+        .find(|c| c.content.contains("修订包预检失败"))
+        .expect("必须有预检拒因评论");
+    assert!(rej.content.contains("幽灵.md"), "{}", rej.content);
+    assert!(
+        rej.content.contains("双根探测现场"),
+        "拒因必须带双根现场：{}",
+        rej.content
+    );
+    assert!(
+        rej.content.contains("code"),
+        "拒因现场须含执行根（code/ 子目录）路径：{}",
+        rej.content
+    );
+    assert!(
+        rej.content.contains(proj_dir.to_string_lossy().as_ref()),
+        "拒因现场须含仓库根路径：{}",
+        rej.content
+    );
+    // 首轮拒绝（影响面 0 < 缺省阈 2）→ 预算内重派。
+    let ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    assert_eq!(ledger.active_chain_for(source.id).unwrap().rounds, 1);
+    assert_eq!(store.list_dispatches(order.id).unwrap().len(), 2);
     let _ = std::fs::remove_dir_all(&deps.home);
 }
 

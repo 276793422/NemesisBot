@@ -175,7 +175,7 @@ pub(crate) fn parse_board_issue_args(args: &str) -> Result<BoardIssueCommand, St
                 return Err("status requires \"issue\" (numeric id or NB-<n>)".to_string());
             }
             // 只放行终态转移（done/cancelled）：联动面（父单同步/补派波/
-            // 级联取消/封存）只在这两个落定点触发；非终态推列是人工编排
+            // 级联阻塞/封存）只在这两个落定点触发；非终态推列是人工编排
             // 语义，走 Dashboard 拖拽，agent 无需。
             let status = v
                 .get("status")
@@ -376,7 +376,7 @@ impl nemesis_agent::r#loop::Tool for BoardIssueTool {
                 // create/plan，agent 转移单据唯一路径是落 CLI，CLI 直写 store
                 // 绕过 on_issue_settled（cascade.rs 已知边界）→ 父单联动丢失
                 // 静默卡死。此处走 WSAPI issue.status 同款全家桶（父单同步 +
-                // 补派波 + 级联取消 + 项目收口触发）。
+                // 补派波 + 级联阻塞 + 项目收口触发）。
                 let cascaded = nemesis_web::handlers::board::on_issue_settled(
                     &self.store,
                     self.cluster.as_ref(),
@@ -384,7 +384,7 @@ impl nemesis_agent::r#loop::Tool for BoardIssueTool {
                     &self.actor(),
                 );
                 tracing::info!(
-                    "[BoardIssueTool] settled issue {} -> {} via agent tool (cascade-cancelled: {})",
+                    "[BoardIssueTool] settled issue {} -> {} via agent tool (cascade-blocked: {})",
                     issue.number,
                     issue.status,
                     cascaded.join(", ")
@@ -392,7 +392,7 @@ impl nemesis_agent::r#loop::Tool for BoardIssueTool {
                 let cascade_note = if cascaded.is_empty() {
                     String::new()
                 } else {
-                    format!("\n级联取消：{}", cascaded.join("、"))
+                    format!("\n级联阻塞：{}", cascaded.join("、"))
                 };
                 Ok(format!(
                     "已收场 {}：{}\n状态 {} · 项目 {:?}{}\n父单/项目联动已触发（子树全落定时父单进评审）。",

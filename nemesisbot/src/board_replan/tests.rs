@@ -766,3 +766,65 @@ fn execute_empty_plan_writes_honest_noop_diff() {
         "空计划不得改动子单"
     );
 }
+
+// ---------- 判据编写链执行根适配（BUG 2026-12-07 批次二）----------
+
+/// 项目单的重规划 user prompt 注入执行根事实段——replan 改判据时不再
+/// 复刻「项目根目录」错误世界观（计算器4 23 轮死结直接成因之一）。
+#[test]
+fn replan_user_prompt_injects_exec_root_note_for_project_issue() {
+    let (deps, dir) = replan_deps("replan_exec_root_inject");
+    let creator = Actor::system("board");
+    let project = deps
+        .store
+        .create_project(
+            "判据错位项目",
+            "测试",
+            None,
+            "🏗️",
+            "",
+            Some(r"C:\proj\计算器4"),
+            Some(false),
+            "project-dev",
+        )
+        .expect("create project");
+    let root = deps
+        .store
+        .create_issue(NewIssue {
+            title: "根单".to_string(),
+            description: "重规划测试夹具".to_string(),
+            priority: 2,
+            creator: creator.clone(),
+            project_id: Some(project.id),
+            ..Default::default()
+        })
+        .unwrap();
+    let prompt = build_replan_user_prompt(&root, &[], &deps.store, "评审连续 FAIL");
+    assert!(
+        prompt.contains("# 项目目录与执行根"),
+        "项目单重规划 prompt 必须含执行根段: {prompt}"
+    );
+    assert!(
+        prompt.contains(r"C:\proj\计算器4"),
+        "项目目录路径必须在场: {prompt}"
+    );
+    assert!(
+        prompt.contains("file:code/"),
+        "锚点形态纪律必须在场——replan 改 AC 统一 file:code/... 形态"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 非项目单 = 零注入字节（prompt 不出现执行根段，形态与历史一致）。
+#[test]
+fn replan_user_prompt_no_exec_root_note_for_non_project_issue() {
+    let (deps, dir) = replan_deps("replan_exec_root_none");
+    let creator = Actor::system("board");
+    let root = mk_issue(&deps.store, "根单", None, &creator);
+    let prompt = build_replan_user_prompt(&root, &[], &deps.store, "评审连续 FAIL");
+    assert!(
+        !prompt.contains("执行根"),
+        "非项目单不得出现执行根段: {prompt}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

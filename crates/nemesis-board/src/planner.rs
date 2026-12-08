@@ -10,7 +10,11 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 单批拆解子单数硬上限（防 LLM 失控爆拆；提示词同步声明）。
+/// 单批拆解子单数硬上限（防 LLM 失控爆拆；提示词同步声明）。2026-12-08
+/// 用户拍板改回 20（2026-12-07 刀3 曾收紧 20→12——12 档 + 仪式单禁令把
+/// 「先需求拆解/PRD 组装→评审→定稿→架构/UX」的深水瀑布拆解压成 8 步扁平
+/// 计划，用户当场否决；对赌失控的防线上移到变体对赌机械闸与停车流程，
+/// 不再靠砍数量档）。提示词纪律 4 同步（3-7 个为宜不变）。
 pub const MAX_SUBISSUES: usize = 20;
 
 /// planner 系统提示词（裸提示词模式的 system 段；经
@@ -152,6 +156,11 @@ pub fn parse_plan(raw: &str) -> Result<Vec<PlannedSubIssue>, PlanParseError> {
         if let Some(err) = capabilities_format_error(i, &sub.required_capabilities) {
             return Err(err);
         }
+        if let Some(err) =
+            review_marker_format_error(i, &sub.required_profession, &sub.acceptance_criteria)
+        {
+            return Err(err);
+        }
         for &dep in &sub.depends_on {
             if dep >= total {
                 return Err(PlanParseError {
@@ -183,6 +192,7 @@ pub fn parse_plan(raw: &str) -> Result<Vec<PlannedSubIssue>, PlanParseError> {
     }
     detect_cycle(&plan)?;
     analyze_shared_touch(&plan)?;
+    variant_gambling_error(&plan)?;
 
     Ok(plan)
 }
@@ -237,6 +247,45 @@ fn capabilities_format_error(index: usize, caps: &[String]) -> Option<PlanParseE
         }
     }
     None
+}
+
+/// 评审单声明校验臂（BUG 2026-12-08）：`[REVIEW]` 行只在 test-\* 职能单
+/// 上有语义（评审单判定 = test-\* 职能 + [REVIEW] 行，见
+/// `crate::rework::is_review_ticket`）。返回 `Some(PlanParseError)` =
+/// 形态非法（挂进既有回灌重试）：
+/// - 非 test-\* 单写了 `[REVIEW]` → 无消费方（结论主语悬空），回灌自纠；
+/// - test-\* 单写了 `[REVIEW]` 但缺路径 / 路径形态非法 → 回灌（路径与
+///   `file:` 锚点同族安全契约，复用 `crate::anchor::validate_anchor_path_shape`）。
+///
+/// 没写 `[REVIEW]` = `None`（测试单/普通单都不受影响）。
+fn review_marker_format_error(
+    index: usize,
+    required_profession: &str,
+    acceptance_criteria: &str,
+) -> Option<PlanParseError> {
+    let target = crate::rework::parse_review_target(acceptance_criteria)?;
+    if !required_profession.trim().starts_with("test-") {
+        return Some(PlanParseError {
+            message: format!(
+                "第 {index} 个子任务的 acceptance_criteria 含 [REVIEW] 行，但该单不是测试职能（required_profession=\"{}\"）。[REVIEW] 只用于测试职能的评审类单据（评审/评估某文档而非测试实现，结论对象=被评审文档）：评审文档的任务请把 required_profession 设为 test-whitebox 并保留该行；其余任务请删掉该行后重新输出。",
+                required_profession.trim()
+            ),
+        });
+    }
+    if target.is_empty() {
+        return Some(PlanParseError {
+            message: format!(
+                "第 {index} 个子任务的 [REVIEW] 行缺被评审文档路径。格式：[REVIEW] <工作区相对路径>（项目单按 code/ 布局，如 [REVIEW] code/docs/prd.md）。"
+            ),
+        });
+    }
+    crate::anchor::validate_anchor_path_shape(&target)
+        .err()
+        .map(|e| PlanParseError {
+            message: format!(
+                "第 {index} 个子任务的 [REVIEW] 行路径非法：{e}。写被评审文档的工作区相对路径（项目单按 code/ 布局，如 [REVIEW] code/docs/prd.md）。"
+            ),
+        })
 }
 
 /// 宽和解析结果（[`parse_plan_lenient`] 专用）：计划 + 降级清单。
@@ -316,6 +365,19 @@ pub fn parse_plan_lenient(raw: &str) -> Result<LenientPlan, PlanParseError> {
             let t = cap.trim();
             !t.is_empty() && !t.chars().any(char::is_whitespace) && t.chars().count() <= 64
         });
+        // 宽和臂评审声明处理（BUG 2026-12-08）：只 warn 留痕、保留原行
+        //（绝不摘除——摘了 [REVIEW] 会把评审单翻回测试单，FAIL 结论落进
+        // 收口数据面 = 本 BUG 要修的错位本身）。严格臂前两轮已给过自纠
+        // 机会；末轮放行优先。
+        if let Some(err) =
+            review_marker_format_error(i, &sub.required_profession, &sub.acceptance_criteria)
+        {
+            tracing::warn!(
+                index = i,
+                reason = %err.message,
+                "[Board] planner 末轮宽和：[REVIEW] 声明形态非法，保留原行放行"
+            );
+        }
         for &dep in &sub.depends_on {
             if dep >= sub_count {
                 return Err(PlanParseError {
@@ -350,6 +412,7 @@ pub fn parse_plan_lenient(raw: &str) -> Result<LenientPlan, PlanParseError> {
     }
     detect_cycle(&plan)?;
     analyze_shared_touch(&plan)?;
+    variant_gambling_error(&plan)?;
 
     Ok(LenientPlan { plan, downgraded })
 }
@@ -405,6 +468,128 @@ fn extract_json_array(raw: &str) -> Option<String> {
     Some(raw[start..=end].to_string())
 }
 
+// ---------------------------------------------------------------------------
+// 变体对赌机械闸（刀3，2026-12-07）
+// ---------------------------------------------------------------------------
+
+/// UTF-8 安全的公共前缀长度（char 级迭代，字节切片会撕裂多字节字符）。
+fn common_prefix_chars(a: &str, b: &str) -> usize {
+    a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
+}
+
+/// 取字符串前 n 个 char（char 边界安全）。
+fn char_prefix(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+/// 变体记号判定：尾段（title 去公共前缀后的剩余部分）是否呈变体标记
+/// 形态。只认尾段开头的标记形态，不扫全文关键词（误伤面控制）：
+/// - 词表直认：变体…/备选…/对赌…
+/// - 「方案X」「版本X」：词头 + 紧跟字母数字（方案A/方案一/版本2——
+///   `char::is_alphanumeric` 覆盖中文数字「一二三」）
+/// - 「vN」：v/V + 数字
+/// - 括号标签开头：（轻量版）… / (A) …
+/// - 单字符标号 + 分隔符：A（轻量）/ B：企业——第二字符非字母数字
+///   才认（「A撰写」这类正文接续不误伤）
+fn variant_tail_marked(tail: &str) -> bool {
+    let t = tail.trim_start();
+    let mut cs = t.chars();
+    let Some(first) = cs.next() else {
+        return false;
+    };
+    let second = cs.next();
+    if ["变体", "备选", "对赌"].iter().any(|w| t.starts_with(w)) {
+        return true;
+    }
+    if ["方案", "版本"].iter().any(|w| {
+        t.strip_prefix(w)
+            .is_some_and(|rest| rest.chars().next().is_some_and(char::is_alphanumeric))
+    }) {
+        return true;
+    }
+    if matches!(first, 'v' | 'V') && second.is_some_and(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if matches!(first, '（' | '(') {
+        return true;
+    }
+    first.is_alphanumeric() && second.is_some_and(|c| !c.is_alphanumeric())
+}
+
+/// 变体对赌机械闸（刀3，2026-12-07）：同批 ≥3 张子任务 title 共享 ≥6 字
+/// 公共前缀、簇内无依赖边、尾段互异，且（≥2 个尾段呈变体标记 或 共享
+/// 前缀含变体词）= 同一交付物的互斥备选方案被拆成并行子任务对赌——
+/// 「计算器」轮 PRD 方案A/B/C 三单并行、全灭于评审裁决需求决策的直因
+/// 形态。变体词在共享前缀的形态（「实现登录模块变体：简版/完整版」）
+/// 同样命中；planner 已用 depends_on 串行化的成员不拦（有真实执行顺序
+/// = 不是并行对赌，顺序迁移/流程链放行）。
+///
+/// 机械启发式，宁漏勿滥：正文接续型尾段（「…方案A撰写」的「A撰写」）
+/// 不命中；三臂 parse 均拒绝（严格臂回灌自纠；宽和臂不降级——对赌
+/// 落库 = 需求决策被执行链接管，宁可 plan_failed 落人工）。
+fn variant_gambling_error(plan: &[PlannedSubIssue]) -> Result<(), PlanParseError> {
+    const MIN_PREFIX_CHARS: usize = 6;
+    const MIN_CLUSTER: usize = 3;
+    let titles: Vec<&str> = plan.iter().map(|s| s.title.trim()).collect();
+    for i in 0..titles.len() {
+        for j in (i + 1)..titles.len() {
+            let p = common_prefix_chars(titles[i], titles[j]);
+            if p < MIN_PREFIX_CHARS {
+                continue;
+            }
+            // 以 (i, j) 为种子展开簇：与 i 共享 ≥MIN_PREFIX_CHARS 前缀的成员。
+            let mut cluster: Vec<usize> = vec![i, j];
+            for (k, t) in titles.iter().enumerate() {
+                if k != i && k != j && common_prefix_chars(titles[i], t) >= MIN_PREFIX_CHARS {
+                    cluster.push(k);
+                }
+            }
+            if cluster.len() < MIN_CLUSTER {
+                continue;
+            }
+            let prefix = char_prefix(titles[i], p);
+            // 尾段按 char 数截取（成员可能在与 i 更早的位置分叉，字节切片
+            // 会越界/撕裂——统一 skip(p) 拿余段）。
+            let tails: Vec<String> = cluster
+                .iter()
+                .map(|&k| titles[k].chars().skip(p).collect())
+                .collect();
+            let distinct = tails.iter().collect::<std::collections::HashSet<_>>().len() >= 2;
+            let hits = tails.iter().filter(|t| variant_tail_marked(t)).count();
+            // 变体词也可能落在共享前缀里（「实现登录模块变体：简版/完整版/
+            // 企业版」——记号全簇共享，尾段只剩纯中文词），前缀含变体词 =
+            // 全簇命中信号。
+            let prefix_marked = ["变体", "备选", "对赌", "方案", "版本"]
+                .iter()
+                .any(|w| prefix.contains(w));
+            // 簇内依赖边：planner 已用 depends_on 串行化的成员不是**并行**
+            // 对赌（顺序迁移/仪式链有真实先后），放行——对赌的定义形态是
+            // 互斥备选并行等裁决。
+            let has_internal_edge = cluster
+                .iter()
+                .any(|&a| plan[a].depends_on.iter().any(|d| cluster.contains(d)));
+            if distinct && !has_internal_edge && (hits >= 2 || prefix_marked) {
+                let members: Vec<String> = cluster
+                    .iter()
+                    .map(|&k| format!("第{k}个「{}」", titles[k]))
+                    .collect();
+                let tail_list = tails
+                    .iter()
+                    .map(|t| format!("「{t}」"))
+                    .collect::<Vec<_>>()
+                    .join("/");
+                return Err(PlanParseError {
+                    message: format!(
+                        "拆解呈「变体对赌」形态：子任务 {} 共享前缀「{prefix}」，尾段（{tail_list}）呈互斥备选标记。同一交付物的备选方案取舍是需求决策，不是可并行执行的任务——禁止拆成多张子任务对赌、让评审或执行链裁决。二选一改法：① 依据父任务材料自行选定唯一方案，只拆选定方案的实现链；② 材料不足以拍板时，拆一张「需求澄清」前置子任务（描述列明互斥方案与各自代价，验收标准=产出供用户拍板的方案对比清单），其余子任务 depends_on 它。请重新输出。",
+                        members.join("、")
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 批内依赖环检测（DFS 三色标记；发现环指明成员，便于回灌自纠）。
 /// pub(crate)：replan 的 add 批依赖环检测共用（同一统一定义）。
 pub(crate) fn detect_cycle(plan: &[PlannedSubIssue]) -> Result<(), PlanParseError> {
@@ -454,12 +639,21 @@ pub(crate) fn detect_cycle(plan: &[PlannedSubIssue]) -> Result<(), PlanParseErro
 
 /// 拆解用户提示词（user 段）：父任务上下文 + 可选团队经验注入槽
 /// （集体记忆接线点；空切片 = 不渲染该段）。
+///
+/// `project_context` 是项目执行根事实段（`nemesis_prompts::board::
+/// project_exec_root_note` 的产物）：`Some` = 看板项目单，注入项目目录与
+/// code/ 执行根坐标系——激活 PLANNER_SYSTEM_PROMPT code/ 段的「拆解材料
+/// 含项目目录说明」适用前提（判据错位死结根修：此前该前提永不成立，
+/// planner 走「非项目单」分支把判据写成「项目根目录」，worker 按 code/
+/// 树交付后锚点必 MISS）。`None` = 零注入字节（非项目单 prompt 与历史
+/// 一致，保 prompt cache 与存量测试）。
 pub fn build_planner_user_prompt(
     title: &str,
     description: &str,
     acceptance_criteria: Option<&str>,
     team_experience: &[String],
     cluster_profile: Option<&str>,
+    project_context: Option<&str>,
 ) -> String {
     let mut prompt = String::new();
     prompt.push_str("# 父任务\n");
@@ -478,6 +672,13 @@ pub fn build_planner_user_prompt(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("（未提供）")
     ));
+    // 执行根事实段紧跟判据（坐标系语义：判据里的路径/目录词按此段解释）。
+    if let Some(ctx) = project_context
+        && !ctx.trim().is_empty()
+    {
+        prompt.push('\n');
+        prompt.push_str(ctx);
+    }
     if !team_experience.is_empty() {
         prompt.push_str("\n# 团队经验（历史沉淀，拆解时参考）\n");
         for exp in team_experience {

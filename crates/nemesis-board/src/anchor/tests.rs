@@ -620,9 +620,11 @@ fn dual_root_fallback_exists_passes_with_note() {
     );
 }
 
-/// 主根命中 → 不查 fallback（优先语义：明细无「项目目录」字样）。
+/// 两根都有文件（无 code/）→ 项目目录优先命中并标注来源（归一化根链
+/// 根序：项目目录在工作区之前——档案管线合并产物是挂项目单子的主
+/// 落点，语义重于首跑件遗留物；旧「workspace 优先」形态已退役）。
 #[test]
-fn dual_root_primary_hit_skips_fallback() {
+fn dual_root_project_dir_takes_precedence() {
     let ws = temp_workspace("dual-ws-p");
     let proj = temp_workspace("dual-proj-p");
     write_file(&ws, "src/a.js", "primary");
@@ -631,13 +633,19 @@ fn dual_root_primary_hit_skips_fallback() {
     let results = run_anchors_dual(&anchors, &ws, Some(&proj), "");
     assert!(results[0].passed, "{}", results[0].detail);
     assert!(
-        !results[0].detail.contains("项目目录"),
-        "主根命中不得标注 fallback: {}",
+        results[0].detail.contains("项目目录"),
+        "项目目录优先命中必须标注来源: {}",
+        results[0].detail
+    );
+    assert!(
+        !results[0].detail.contains("执行根"),
+        "code/ 缺席时不得出现执行根标注: {}",
         results[0].detail
     );
 }
 
-/// 两根都缺席 → 失败，明细为主根侧错误（不泄露 fallback 探测噪声）。
+/// 两根都缺席 → 失败，明细为链首根侧错误（单一失败归因，不拼接逐根
+/// 探测噪声；无项目归属时链首 = 工作区，与旧单根行为一致）。
 #[test]
 fn dual_root_both_miss_fails_with_primary_detail() {
     let ws = temp_workspace("dual-ws-m");
@@ -645,8 +653,16 @@ fn dual_root_both_miss_fails_with_primary_detail() {
     let (anchors, _, _) = parse_anchors("[CHECK] file:src/missing.js exists");
     let results = run_anchors_dual(&anchors, &ws, Some(&proj), "");
     assert!(!results[0].passed, "{}", results[0].detail);
+    // 项目目录在场 = 链首根是项目目录（code/ 缺席），失败明细取链首根侧。
+    let proj_only = run_anchors(&anchors, &proj, "");
+    assert_eq!(
+        results[0].detail, proj_only[0].detail,
+        "失败明细 = 链首根（项目目录）侧"
+    );
+    // 无项目归属 = 链首根是工作区，与旧单根行为逐字节一致。
+    let no_proj = run_anchors_dual(&anchors, &ws, None, "");
     let legacy = run_anchors(&anchors, &ws, "");
-    assert_eq!(results[0].detail, legacy[0].detail, "失败明细 = 主根侧");
+    assert_eq!(no_proj[0].detail, legacy[0].detail, "失败明细 = 工作区侧");
 }
 
 /// FileContains：主根文件在但不含关键词、项目目录文件含 → 过（内容类
@@ -709,6 +725,179 @@ fn dual_root_content_regex_unaffected() {
         "## 结论\n交付完成，全部验收项达标",
     );
     assert!(hit[0].passed, "{}", hit[0].detail);
+}
+
+// ---------- 归一化根链：执行根（NB-6 十一轮锚点战争根修）----------
+
+/// NB-6 回归锁（2026-12-07 根序机械归一）：判据按 code/ 契约坐标系编写
+/// （`file:docs/prd.md`），worker 按契约落盘到 `<项目>/code/docs/prd.md`，
+/// workspace 与项目目录都没有该文件——旧双根 `[workspace, 项目目录]`
+/// 根本不含执行根，十一轮 FAIL → 11 次重写 → 挑战链 3 单全灭 → 阶梯③
+/// 项目级推倒重来。归一链下执行根置首，一次命中，明细带「执行根归一」
+/// 审计标记。
+#[test]
+fn normalized_chain_exec_root_hit_passes_with_marker() {
+    let ws = temp_workspace("norm-ws-exec");
+    let proj = temp_workspace("norm-proj-exec");
+    write_file(
+        &proj,
+        "code/docs/prd-variant-B.md",
+        "# PRD 变体 B\n\n按 code/ 树形契约交付。",
+    );
+    let (anchors, _, _) = parse_anchors("[CHECK] file:docs/prd-variant-B.md exists");
+    let results = run_anchors_dual(&anchors, &ws, Some(&proj), "");
+    assert!(
+        results[0].passed,
+        "契约落盘必须经执行根一次命中（十一轮 FAIL 根修）: {}",
+        results[0].detail
+    );
+    assert!(
+        results[0].detail.contains("执行根归一"),
+        "执行根命中明细必须带归一审计标记: {}",
+        results[0].detail
+    );
+}
+
+/// 归一链是旧双根的严格超集：文件只在 workspace（首跑件直写）而项目
+/// code/ 在场 → 链尾工作区根兜住，**不制造新 FAIL**；刀4b §3.6 卫生闸
+/// 起明细带「契约外落点」WARN 注记（判定不翻，可见性追加——旧单根
+/// 无契约知识故明细不再逐字节一致，刀1 逐字节断言随之退役）。
+#[test]
+fn normalized_chain_strict_superset_workspace_hit_warns_off_contract() {
+    let ws = temp_workspace("norm-ws-sup");
+    let proj = temp_workspace("norm-proj-sup");
+    write_file(&proj, "code/README.md", "# tree project");
+    write_file(&ws, "legacy/first-run.md", "首跑件直写主 workspace");
+    let (anchors, _, _) = parse_anchors("[CHECK] file:legacy/first-run.md exists");
+    let results = run_anchors_dual(&anchors, &ws, Some(&proj), "");
+    assert!(
+        results[0].passed,
+        "工作区根兜底不得缺席（严格超集）: {}",
+        results[0].detail
+    );
+    assert!(
+        results[0].detail.contains("契约外落点"),
+        "契约在场 + 命中非执行根必须带卫生闸 WARN 注记: {}",
+        results[0].detail
+    );
+    assert!(
+        results[0].detail.contains("不作失败判定"),
+        "WARN 注记必须声明不翻判定（诚实边界）: {}",
+        results[0].detail
+    );
+    assert!(
+        !results[0].detail.contains("执行根归一"),
+        "命中根是工作区，不得出现执行根标记: {}",
+        results[0].detail
+    );
+}
+
+/// §3.6 卫生闸场景 B（刀4b）：执行根命中但项目目录存在平铺旧版副本
+/// → PASS 保持 +「契约外副本在场」WARN（不冤枉守约者，也不静默放过
+/// 违例副本）。副本探测按存在性（旧版本同样算漂移风险），项目目录
+/// 命中的旧版本不拖累执行根谓词。
+#[test]
+fn normalized_chain_exec_root_hit_warns_contract_external_copy() {
+    let ws = temp_workspace("norm-ws-copy");
+    let proj = temp_workspace("norm-proj-copy");
+    write_file(&proj, "code/docs/prd.md", "# PRD v2（契约交付）");
+    write_file(&proj, "docs/prd.md", "# PRD 旧版平铺交付");
+    let (anchors, _, _) = parse_anchors("[CHECK] file:docs/prd.md exists");
+    let results = run_anchors_dual(&anchors, &ws, Some(&proj), "");
+    assert!(
+        results[0].passed,
+        "副本在场不得翻判定（WARN-only）: {}",
+        results[0].detail
+    );
+    assert!(results[0].detail.contains("执行根归一"));
+    assert!(
+        results[0].detail.contains("契约外副本"),
+        "执行根命中 + 违约副本必须带卫生闸 WARN: {}",
+        results[0].detail
+    );
+    assert!(
+        results[0].detail.contains("项目目录"),
+        "副本来源根必须可见: {}",
+        results[0].detail
+    );
+}
+
+/// §3.6 卫生闸场景 A（刀4b）：树形契约在场但只有平铺落点命中（档案
+/// 管线合并产物或首跑件直写，机械不可分）→ PASS 保持 +「契约外落点」
+/// WARN 注记。**不 FAIL 不重派**——判据机械改写原案经裁剪否决（NB-22
+/// 双根核验根修的存在前提），注记 = 机械可见性上限。
+#[test]
+fn normalized_chain_contract_present_flat_hit_warns_not_fails() {
+    let ws = temp_workspace("norm-ws-flatv");
+    let proj = temp_workspace("norm-proj-flatv");
+    write_file(&proj, "code/README.md", "# tree project");
+    write_file(
+        &proj,
+        "docs/prd.md",
+        "# 平铺交付（合并产物或违例，机械不可分）",
+    );
+    let (anchors, _, _) = parse_anchors("[CHECK] file:docs/prd.md exists");
+    let results = run_anchors_dual(&anchors, &ws, Some(&proj), "");
+    assert!(
+        results[0].passed,
+        "违约落点命中不得翻判定（档案管线合法性）: {}",
+        results[0].detail
+    );
+    assert!(results[0].detail.contains("项目目录"));
+    assert!(
+        results[0].detail.contains("契约外落点"),
+        "契约在场 + 平铺命中必须带卫生闸 WARN: {}",
+        results[0].detail
+    );
+    assert!(
+        results[0].detail.contains("档案管线合并产物"),
+        "不可分性声明必须在场（诚实边界）: {}",
+        results[0].detail
+    );
+    // 内容类同构：FileContains 平铺命中同样 WARN 不 FAIL。
+    let (anchors, _, _) = parse_anchors("[CHECK] file:docs/prd.md contains:平铺交付");
+    let results = run_anchors_dual(&anchors, &ws, Some(&proj), "");
+    assert!(results[0].passed, "{}", results[0].detail);
+    assert!(
+        results[0].detail.contains("契约外落点"),
+        "内容类契约外落点命中同带 WARN: {}",
+        results[0].detail
+    );
+}
+
+/// 内容类同构：FileContains 的关键词文件按契约落 code/docs/，执行根
+/// 置首一次命中；项目目录里的旧版本不拖累（谓词未命中不短路）。
+#[test]
+fn normalized_chain_content_class_exec_root_hit() {
+    let ws = temp_workspace("norm-ws-cc");
+    let proj = temp_workspace("norm-proj-cc");
+    write_file(&proj, "docs/api.md", "旧版无鉴权章节");
+    write_file(&proj, "code/docs/api.md", "## 鉴权\n\nBearer token 必填。");
+    let (anchors, _, _) = parse_anchors("[CHECK] file:docs/api.md contains:鉴权");
+    let results = run_anchors_dual(&anchors, &ws, Some(&proj), "");
+    assert!(results[0].passed, "{}", results[0].detail);
+    assert!(
+        results[0].detail.contains("执行根归一"),
+        "内容类执行根命中同带归一标记: {}",
+        results[0].detail
+    );
+}
+
+/// 执行根回落臂：项目目录存在但 code/ 缺席（旧平铺项目）→ 链中无执行
+/// 根，项目目录直命且不标执行根（回落语义，平铺项目零扰动）。
+#[test]
+fn normalized_chain_flat_project_falls_back_to_project_dir() {
+    let ws = temp_workspace("norm-ws-flat");
+    let proj = temp_workspace("norm-proj-flat");
+    write_file(&proj, "docs/plan.md", "# 平铺项目交付");
+    let (anchors, _, _) = parse_anchors("[CHECK] file:docs/plan.md exists");
+    let results = run_anchors_dual(&anchors, &ws, Some(&proj), "");
+    assert!(results[0].passed, "{}", results[0].detail);
+    assert!(
+        results[0].detail.contains("项目目录") && !results[0].detail.contains("执行根"),
+        "平铺项目回落项目目录且不标执行根: {}",
+        results[0].detail
+    );
 }
 
 // ---------- exec: 锚点（策略闸 / 超时 / 输出截断 / 跳过注记）----------

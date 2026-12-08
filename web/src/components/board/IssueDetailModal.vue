@@ -587,7 +587,7 @@ const decisionActions = computed<DecisionAction[]>(() => {
   const cancelAct: DecisionAction = {
     key: 'cancel',
     label: '✖ 取消',
-    title: '取消该单（级联取消子单）',
+    title: '取消该单（下游依赖/子单级联阻塞，恢复通路畅通）',
     cls: 'btn-danger',
     run: actCancel,
   }
@@ -1812,7 +1812,7 @@ async function downloadAttachment(a: AttachmentRow) {
               :title="d.status === 'done'
                 ? `${d.number} 已完成，依赖已满足`
                 : d.status === 'cancelled'
-                  ? `${d.number} 已取消：本单将永远无法开工（正常应已被级联取消）`
+                  ? `${d.number} 已取消：本单将永远无法开工（正常应已被级联阻塞）`
                   : `${d.number} 未完成（${statusLabel(d.status)}），完成后本单才可派发`"
             >{{ d.status === 'done' ? `✓ ${d.number}` : d.status === 'cancelled' ? `⚠ ${d.number} 已取消` : `🔒 等 ${d.number}（${statusLabel(d.status)}）` }}</span>
           </div>

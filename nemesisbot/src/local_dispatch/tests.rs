@@ -276,18 +276,18 @@ fn workdir_contract_names_root_and_blacklist() {
 /// ③ 无归属 → Ok(None)（主持人 loop 回落语义保留）。
 #[test]
 fn board_execution_root_tri_state() {
-    // ① 绑定臂：目录给绝对形态，canonical 表示返回（Windows verbatim 剥离）。
-    // 夹具平台中立（abs_root 运行时分支，BUG-20261202-019）：盘符路径在
-    // Linux 是相对形态，canonicalize_for_compare 找不到存在祖先 → 非绝对
-    // 断言炸。勿 #[cfg] 门——会归零 Linux 覆盖；/tmp 恒存在，走
-    // 「最近存在祖先 + 尾巴」臂得到绝对 canonical 位。
-    let proj_root = if cfg!(windows) {
-        "C:\\AI\\tmp\\calc_proj"
-    } else {
-        "/tmp/nemesisbot_calc_proj"
-    };
-    let bound = board_execution_root(Some((7, "计算器".to_string(), Some(proj_root.to_string()))))
-        .expect("有目录必须绑定");
+    // ① 绑定臂：自足 tempdir 夹具（真机残留免疫——曾用固定路径
+    // C:\AI\tmp\calc_proj 断言「目录不存在」，被同机真机看板轮留下的真
+    // 项目树（code/ 在场）打穿假设，全量套件假红；夹具生命周期必须归
+    // 测试自管，不依赖机器盘面状态）。canonical 表示返回（Windows
+    // verbatim 剥离）对真实存在的路径照常成立。
+    let td_flat = tempfile::tempdir().expect("tempdir");
+    let bound = board_execution_root(Some((
+        7,
+        "计算器".to_string(),
+        Some(td_flat.path().to_string_lossy().into_owned()),
+    )))
+    .expect("有目录必须绑定");
     let (pid, name, repo_dir, exec_root) = bound.expect("Some = 绑定四元组");
     assert_eq!(pid, 7, "首元素必须数字 pid 直通（真相源，非 loop id）");
     assert_eq!(name, "计算器");
@@ -295,11 +295,30 @@ fn board_execution_root_tri_state() {
         repo_dir.is_absolute(),
         "repo 根必须 canonical 绝对路径: {repo_dir:?}"
     );
-    // code/ 缺席回落臂：目录不存在（更无 code/ 子目录）→ 执行根 = repo 根
+    // code/ 缺席回落臂：目录在场但无 code/ 子目录 → 执行根 = repo 根
     // （旧平铺项目无损，回落键 = 磁盘 code/ 目录存在性）。
     assert_eq!(
         exec_root, repo_dir,
         "code/ 缺席时执行根必须回落项目目录: {exec_root:?}"
+    );
+    // ①-a' 目录整体缺席臂（canonicalize「最近存在祖先 + 尾巴」分支，
+    // BUG-20261202-019 的 abs_root 形态保留在自足夹具里）：项目目录本身
+    // 不存在 → 绑定照常成立，回落臂同判。
+    let ghost = td_flat.path().join("ghost_proj");
+    let (_, _, repo_dir_ghost, exec_root_ghost) = board_execution_root(Some((
+        8,
+        "幽灵项目".to_string(),
+        Some(ghost.to_string_lossy().into_owned()),
+    )))
+    .expect("有目录必须绑定")
+    .expect("Some = 绑定四元组");
+    assert!(
+        repo_dir_ghost.is_absolute(),
+        "目录缺席臂 repo 根仍须绝对: {repo_dir_ghost:?}"
+    );
+    assert_eq!(
+        exec_root_ghost, repo_dir_ghost,
+        "目录整体缺席同走 code/ 缺席回落臂: {exec_root_ghost:?}"
     );
     // 派生链钉死：loop id 与项目会话键都从数字 pid 单点产出（BUG
     // 2026-12-01 归因缺失的回归锁——曾因返回 "board-{pid}" 致 parse 必败、

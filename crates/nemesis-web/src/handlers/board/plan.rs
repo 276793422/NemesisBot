@@ -57,13 +57,17 @@ pub(super) fn issue_needs_attention(store: &BoardStore, issue: &nemesis_board::I
 // 拆解的确定性/效果面（消费经 glob 解析，无漂移）。
 
 /// 项目收口资格的实单全集（BUG 2026-12-01 扁平树兼容，单一真相源）：
-/// 项目全部非伞单单据（**不限深度**）。旧口径取「顶层实单」——隐含
-/// 「层级树 + 父单收口闸保证子树闭包」前提；伞单直挂实单的扁平树
+/// 项目全部非伞单、非辅助单单据（**不限深度**）。旧口径取「顶层实单」——
+/// 隐含「层级树 + 父单收口闸保证子树闭包」前提；伞单直挂实单的扁平树
 ///（planner 把全部子单直挂伞单）顶层实单为空，四处资格闸同死
 ///（eligible 恒 false / retrigger 报无顶层实单 / 评审防御复核 WARN 跳过 /
 /// 启动重放跳过）→ 项目收口永不发车。实单全集对健康层级树是等价超集
 ///（父单收口闸保证顶层 done ⇒ 子树终态闭包，多出的实单必已 done），
 /// 对扁平树是唯一正确的资格面。
+/// 处置链重设计批 2（缺陷③同族）：辅助单（[`is_auxiliary_issue`]）同步
+/// 排除——修订单/涟漪单/补救单挂在实单下方，收场终态（应用成功/失败
+/// 取消）不代表业务进度；混入会把挑战链正常收尾误判成范围缺口（计算器
+/// 击杀链「18 张 cancelled」注记污染源之一）。
 pub fn project_real_issues(store: &Arc<BoardStore>, project_id: i64) -> Vec<nemesis_board::Issue> {
     store
         .list_issues(&nemesis_board::models::IssueFilter {
@@ -72,8 +76,20 @@ pub fn project_real_issues(store: &Arc<BoardStore>, project_id: i64) -> Vec<neme
         })
         .unwrap_or_default()
         .into_iter()
-        .filter(|i| !is_umbrella_issue(i))
+        .filter(|i| !is_umbrella_issue(i) && !is_auxiliary_issue(i))
         .collect()
+}
+
+/// 辅助单判定（处置链重设计批 2，单一真相源）：修订单/涟漪对账单/补救
+/// 子单（origin 四类，[`nemesis_board::is_auxiliary_child_origin`]）∪
+/// 返工单（无 origin 标记，仅标题前缀「返工：」识别——evidence.rs /
+/// parent_project.rs 计数先例同款双前缀）。辅助单是挂载在执行单下方的
+/// 临时工序：其终态不代表业务进度，父单/项目收口判定、周期对账治愈
+/// 签名一律排除（消费面：[`project_real_issues`]、cascade.rs
+/// sync_one_parent / reconcile_parent_status_all、nemesisbot 侧
+/// parent_project.rs 收口判定——跨 crate，须 pub）。
+pub fn is_auxiliary_issue(issue: &nemesis_board::Issue) -> bool {
+    nemesis_board::is_auxiliary_issue(issue)
 }
 
 /// 项目收口触发的聚合前置检查（纯 store 查询；单测直测）：项目存在、
@@ -107,7 +123,9 @@ pub fn project_completion_eligible(store: &Arc<BoardStore>, project_id: i64) -> 
     }
     // 技术总监机制计划批 5（收口判据归位）：任一实单最新测试结论 = FAIL
     // → 不 eligible（计算器 3 形态封死——黑盒验收不通过的项目不可能
-    // completed；修复后复测 PASS = 最新结论覆盖 → 资格恢复）。
+    // completed；修复后复测 PASS = 最新结论覆盖 → 资格恢复）。评审单
+    //（[REVIEW] 声明，BUG 2026-12-08）在扫描器内跳过：结论对象是被评审
+    // 文档，FAIL 是评审正常产出，不挡收口。
     let verdicts = nemesis_board::scan_project_test_verdicts(store, project_id);
     if verdicts
         .iter()

@@ -8,6 +8,14 @@
 //!
 //! marker 形态沿用 `<CHALLENGE>` 先例：trim 后整行精确匹配，解析宽容空白
 //! 不宽容值域（值未知 = Malformed，不静默滑过）。
+//!
+//! **结论主语语义模型**（BUG 2026-12-08 单一真相源，[`is_review_ticket`] /
+//! [`test_verdict_downgrade_reason`]）：`<TEST_VERDICT>` 契约的定义是
+//! 「对**被测对象**下的整体结论」——被测对象是谁由单据自己声明，不由记号
+//! 猜测。**评审单**（`test-` 职能 + `[REVIEW]` 声明行）的结论对象 = 被评审
+//! 文档，「文档不可用/不可测」是评审的正常产出而非本单交付失败；**测试单**
+//! （其余 test-\* 单，缺标记 = fail-safe）的结论对象 = 被测实现，FAIL =
+//! 被测实现未达标（质量闸语义）。
 
 /// 评估段三值（返工交付契约的必答结构）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +216,81 @@ pub fn render_rework_evidence_section(results: &[crate::anchor::AnchorResult]) -
 }
 
 // ---------------------------------------------------------------------------
+// 评审单声明与结论主语判定（BUG 2026-12-08）：分类、降级判定与扫描跳过
+// 全部走本段函数——四处消费（派发契约注入 / 评审降级 / 项目收口扫描 /
+// planner 校验）同源，不许任何消费点自己复判。
+// ---------------------------------------------------------------------------
+
+/// 评审单声明行前缀：验收标准中以此开头的行声明「本单结论对象 = 被评审
+/// 文档」，行其余部分为被评审文档的工作区相对路径（如
+/// `[REVIEW] code/docs/prd.md`）。与 `[TOUCH]`/`[READ]` 同族指令行。
+pub const REVIEW_DIRECTIVE: &str = "[REVIEW]";
+
+/// 提取验收标准中的 `[REVIEW]` 目标路径：首个 trim 后以 [`REVIEW_DIRECTIVE`]
+/// 开头的行，剥前缀后的路径 trim 形态。无声明行 = `None`；声明了但没写
+/// 路径 = `Some("")`（校验臂回灌，分类不猜）。
+pub fn parse_review_target(acceptance_criteria: &str) -> Option<String> {
+    for line in acceptance_criteria.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix(REVIEW_DIRECTIVE) {
+            return Some(rest.trim().to_string());
+        }
+    }
+    None
+}
+
+/// 评审单判定（单一真相源）：`test-` 职能 **且** 验收标准含 `[REVIEW]`
+/// 声明行。缺任一 = 测试单（fail-safe：planner 忘写标记按测试单处理，
+/// 收口数据面不漏）。
+pub fn is_review_ticket(
+    required_profession: Option<&str>,
+    acceptance_criteria: Option<&str>,
+) -> bool {
+    let Some(prof) = required_profession.map(str::trim) else {
+        return false;
+    };
+    if !prof.starts_with("test-") {
+        return false;
+    }
+    acceptance_criteria.is_some_and(|ac| parse_review_target(ac).is_some())
+}
+
+/// 测试结论客观降级判定（单一真相源，评审端降级块消费）：返回
+/// `Some(reason)` = bot 用客观数据把评审 PASS 覆盖为 FAIL；`None` = 不
+/// 降级（按评审 verdict 走）。判定顺序：
+/// 1. 评审本身判 FAIL → 不降级（评审已否，无需再覆盖）；
+/// 2. 评审单 → 不降级（结论对象 = 被评审文档，FAIL 是评审的正常产出，
+///    不是本单交付失败——BUG 2026-12-08 前无主语判定，评审单被确定性
+///    死锁熔断：NB-6 实录）；
+/// 3. 测试单 + 结论 FAIL → 降级（测试单验收「报告合格」不等于被测对象
+///    达标——评审判据错位 = 绿灯悖论根因）；
+/// 4. 其余（无结论 / 结论值坏 / 结论 PASS）→ 不降级。
+pub fn test_verdict_downgrade_reason(
+    review_verdict_pass: bool,
+    review_ticket: bool,
+    intake: &TestVerdictIntake,
+) -> Option<String> {
+    if !review_verdict_pass || review_ticket {
+        return None;
+    }
+    let TestVerdictIntake::Present(tv) = intake else {
+        return None;
+    };
+    if tv.verdict != TestVerdict::Fail {
+        return None;
+    }
+    Some(format!(
+        "测试结论为 FAIL（被测对象未通过必做验收场景）：未通过项 {}——\
+         报告合格不等于被测对象达标；修复后重测。",
+        if tv.failed_acs.is_empty() {
+            "（未列清单——按报告正文逐项处理）".to_string()
+        } else {
+            tv.failed_acs.join("、")
+        }
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // 测试结论扫描器（技术总监机制计划批 5）：bot 数据面消费——资格闸
 // （带病收口不可能）与 FAIL 降级共用单点。评论流是真相源，解析器是
 // 单点（契约在本模块）；取**最新**含 marker 的评论 = 最新结论
@@ -230,7 +313,8 @@ pub fn scan_issue_test_verdict(
 }
 
 /// 项目实单测试结论汇总（资格闸输入）：`(issue_number, verdict, failed_acs)`。
-/// 跳过无测试结论的单（非测试单不挡收口）。
+/// 跳过无测试结论的单（非测试单不挡收口）；跳过评审单（[REVIEW] 声明，
+/// 结论对象是被评审文档，不挡收口——见本模块头语义模型）。
 pub fn scan_project_test_verdicts(
     store: &crate::store::BoardStore,
     project_id: i64,
@@ -243,6 +327,15 @@ pub fn scan_project_test_verdicts(
     };
     let mut out = Vec::new();
     for i in &issues {
+        // 评审单跳过（BUG 2026-12-08）：结论对象 = 被评审文档，FAIL 是
+        // 评审正常产出，不进项目收口测试结论数据面——否则评审单 done 后
+        // 项目永久收不了口（评审单不会被重跑，最新结论恒 FAIL）。
+        if is_review_ticket(
+            i.required_profession.as_deref(),
+            i.acceptance_criteria.as_deref(),
+        ) {
+            continue;
+        }
         if let Some((_, p)) = scan_issue_test_verdict(store, i.id) {
             out.push((i.number.clone(), p.verdict, p.failed_acs));
         }

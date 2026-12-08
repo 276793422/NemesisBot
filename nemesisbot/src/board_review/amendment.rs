@@ -17,8 +17,8 @@
 //!       PASS+无包 → 复现失败申报成立 → 挑战被否证 → 源单恢复重派（单据
 //!         不改）→ 链 settled
 //!       FAIL → [`reject_round`] 计轮；预算内 = 拒因 + 定向重派修订作者；
-//!         预算耗尽 = 链 failed + 修订单取消 + 源单终局收口（诊断包并入
-//!         缺口评论）
+//!         预算耗尽 = 影响面达阈 → c 臂停车转人工（结构性矛盾不自动重排）/
+//!         影响面不足 → 链 failed + 修订单取消 + 上溯产品或总监
 //!       UNSURE → 停车 @人（轮次不消耗）
 //! ```
 //!
@@ -250,68 +250,43 @@ pub(super) async fn review_amendment_order(
         }
     };
 
-    // ---- 结构性前置（fail-closed 两臂：死局终局化，不再停车）----
+    // ---- 结构性前置（fail-closed 两臂：停车等人，不自愈不终局）----
     let source = match store.get_issue_by_number(&origin_id) {
         Ok(s) => s,
         Err(e) => {
-            // 结构性死局（终局收口）：挑战源单缺席 = 链前提不存在——评审
-            // 与生效永不可达，停车等人只是把死局挂起来。如实终局修订单。
-            terminal_close_issue(
+            // 结构性前置失败（流程恢复语义）：挑战源单缺席 = 链前提不在——
+            // 不终局、不自愈，停车等人（档案亮牌），人工核阅后处置。
+            return park_amendment_order(
                 deps,
                 &order,
-                TerminalClosure {
-                    gap_kind: "process_dead",
-                    gap_label: "挑战源单缺席（修订单无法生效）",
-                    gap_detail: format!(
-                        "挑战源单 {origin_id} 不存在或读取失败：{e}。修订单由挑战受理建单，源单缺席时链前提不存在，修订评审与生效永不可达。"
-                    ),
-                    tried: "源单按号读取失败（结构臂 fail-closed）".to_string(),
-                    resume_hint: "源单恢复在场后走挑战受理正规通道（系统重建修订单）；本修订单不再复评",
-                    mention: String::new(),
-                    mail_key: "board_upgrade",
-                    audit_extra: serde_json::json!({
-                        "origin_id": origin_id,
-                        "disposition": "terminal:amendment_source_missing",
-                    }),
-                },
+                "infra",
+                format!("挑战源单 {origin_id} 不存在或读取失败：{e}"),
+                serde_json::json!({ "origin_id": origin_id }),
             );
-            return Ok(true);
         }
     };
     let mut ledger = nemesis_board::ChallengeChainLedger::load(&deps.workspace);
     let chain = match ledger.active_chain_for(source.id) {
         Some(c) => c,
         None => {
-            // 结构性死局（终局收口）：修订单必须由挑战受理建单（链账本是
-            // 轮次预算单一真相源）——手工建的同源修订单不被自动评审，该
-            // 状态不可自愈，如实终局。
-            terminal_close_issue(
+            // 结构性前置失败（流程恢复语义）：修订单必须由挑战受理建单
+            // （链账本是轮次预算单一真相源）——手工建的同源修订单不被自动
+            // 评审，停车等人，人工核阅后处置。
+            return park_amendment_order(
                 deps,
                 &order,
-                TerminalClosure {
-                    gap_kind: "process_dead",
-                    gap_label: "源单无活跃挑战链（手工建单不被自动评审）",
-                    gap_detail: format!(
-                        "源单 {} 无活跃挑战链：修订单必须由挑战受理建单（链账本是轮次预算单一真相源），手工建的同源修订单不被自动评审。",
-                        source.number
-                    ),
-                    tried: "链账本查询：源单名下无活跃挑战链".to_string(),
-                    resume_hint: "走挑战受理正规通道（对源单发起挑战，由系统建修订单）；本手工修订单不再复评",
-                    mention: String::new(),
-                    mail_key: "board_upgrade",
-                    audit_extra: serde_json::json!({
-                        "source": source.number,
-                        "disposition": "terminal:amendment_no_active_chain",
-                    }),
-                },
+                "infra",
+                format!(
+                    "源单 {} 无活跃挑战链：修订单必须由挑战受理建单（链账本是轮次预算单一真相源），手工建的同源修订单不被自动评审",
+                    source.number
+                ),
+                serde_json::json!({ "source": source.number }),
             );
-            return Ok(true);
         }
     };
 
-    // exec_root 裁决（修订工作区根）：项目档案根 or 主 workspace（与评审
-    // 同根裁决同源）。项目行读失败/目录缺失 = fail-closed 停车（宁停不读
-    // 错根，NB-21 教训同源）。
+    // repo 根裁决（项目档案目录 or 主 workspace）。项目行读失败/目录缺失
+    // = fail-closed 停车（宁停不读错根，NB-21 教训同源）。
     let project_root = match order.project_id {
         None => None,
         Some(pid) => match store.get_project(pid) {
@@ -344,13 +319,31 @@ pub(super) async fn review_amendment_order(
             }
         },
     };
-    let exec_root = project_root
+    // 修订工作区根裁决（执行根单一真相源语义，与 worker 侧同源；处置链
+    // 重设计批 1——缺陷①根修）：worker cwd = 执行根（code/ 在场优先，与
+    // 本地派发 board_execution_root 同款裁决），scratch 必须从执行根算，
+    // 不再从 repo 根（项目档案目录）算——计算器样板击杀链第④步实证：
+    // worker 修订包落 code/board/amendments/，评审侧按项目根找 → 恒 miss
+    // → 「修订包预检失败」。repo 根只作预检回探兜底（历史修订单/平铺
+    // 项目可能把修订包落在 repo 根）。
+    let repo_root = project_root
         .clone()
         .unwrap_or_else(|| deps.workspace.clone());
-    let scratch = exec_root
-        .join("board")
-        .join("amendments")
-        .join(format!("{}-R{}", source.number, chain.seq));
+    let exec_root = {
+        let code = repo_root.join("code");
+        if code.is_dir() {
+            code
+        } else {
+            repo_root.clone()
+        }
+    };
+    let scratch_at = |root: &Path| {
+        root.join("board")
+            .join("amendments")
+            .join(format!("{}-R{}", source.number, chain.seq))
+    };
+    let mut scratch = scratch_at(&exec_root);
+    let repo_scratch = scratch_at(&repo_root);
 
     // ---- 评审输入（结构化事实面，非交付叙事）----
     let comments = store.list_comments(issue_id)?;
@@ -396,11 +389,45 @@ pub(super) async fn review_amendment_order(
     // ---- 机器预检：块解析 + 修订包合法性闸（廉价失败不进 LLM）----
     let block = match nemesis_board::parse_amendment_block(&delivery_text) {
         nemesis_board::AmendmentIntake::Valid(b) => {
-            let resolve_staged = |rel: &str| {
-                let p = scratch.join(rel);
-                (p.is_file() && path_within(&p, &scratch)).then_some(p)
-            };
-            if let Err(why) = nemesis_board::amendment_pack_review(&b, &resolve_staged) {
+            // 预检双根探测（执行根优先 + repo 根回探；处置链重设计批 1）：
+            // 仅 staged 缺席类错误才回探（空包/条目缺文本与根无关）；repo
+            // 根命中即改用该根并留痕——intake 根错位不拒修订、不计轮、不
+            // 升格；双 miss 按执行根拒，错误信息带双根现场供 worker 自纠。
+            fn staged_resolver(root: &Path, rel: &str) -> Option<PathBuf> {
+                let p = root.join(rel);
+                (p.is_file() && path_within(&p, root)).then_some(p)
+            }
+            let mut precheck_err = nemesis_board::amendment_pack_review(&b, &|rel: &str| {
+                staged_resolver(&scratch, rel)
+            })
+            .err();
+            if precheck_err
+                .as_deref()
+                .is_some_and(|why| why.starts_with("staged 文件不在修订工作区"))
+            {
+                if nemesis_board::amendment_pack_review(&b, &|rel: &str| {
+                    staged_resolver(&repo_scratch, rel)
+                })
+                .is_ok()
+                {
+                    info!(
+                        "[BoardReview] 修订单 {} 修订包在仓库根命中（执行根 {} 未命中），改用仓库根评审",
+                        order.number,
+                        scratch.display()
+                    );
+                    scratch = repo_scratch;
+                    precheck_err = None;
+                } else {
+                    precheck_err = precheck_err.map(|why| {
+                        format!(
+                            "{why}（双根探测现场：执行根 {exec} 与仓库根 {repo} 均未命中；修订包应交付在执行根（当前工作目录）下的 board/amendments/… 内）",
+                            exec = exec_root.display(),
+                            repo = repo_root.display()
+                        )
+                    });
+                }
+            }
+            if let Some(why) = precheck_err {
                 return settle_reject_outcome(
                     deps,
                     &source,
@@ -414,7 +441,7 @@ pub(super) async fn review_amendment_order(
                         chain.seq,
                         cfg.challenge.max_amendment_rounds,
                         cfg.challenge.replan_min_scope,
-                        b.issues.len() + 1,
+                        b.issues.len(),
                         "修订包预检失败",
                         &why,
                         true,
@@ -830,7 +857,11 @@ pub(super) async fn review_amendment_order(
             } else {
                 output.gap.clone()
             };
-            let impact_scope = block.as_ref().map_or(1, |b| b.issues.len() + 1);
+            // 影响面 = 修订包触及的单据数（处置链重设计批 1：去 +1 膨胀
+            // ——「修订单自己」不是被修订的业务单据，虚增 1 曾使首轮拒绝
+            // 就够到 replan 阈值，击杀链第⑤步根因之一）；无块 FAIL（复现
+            // 诚实性审查不通过）= 单点影响面 1。
+            let impact_scope = block.as_ref().map_or(1, |b| b.issues.len());
             return settle_reject_outcome(
                 deps,
                 &source,
@@ -913,8 +944,8 @@ pub(super) async fn review_amendment_order(
 /// 故障的恢复是全自动的（环境修复后网关重启重放 / review.retrigger 重入
 /// 漏斗），无需任何人裁决——挂起语义保留，但**不写停车档案**（牌永不亮）、
 /// 不落 order 名下审计行（挂起不是决策）；首拍发三通道告知 + 挂起评论。
-/// 恒 `Ok(true)`（挂起即本轮处置完毕）。结构性死局不走本助手——那些走
-/// [`terminal_close_issue`] 如实终局。
+/// 恒 `Ok(true)`（挂起即本轮处置完毕）。结构性前置失败（源单缺席/无活跃
+/// 链）不走本助手——那些走 [`park_amendment_order`] 停车等人（档案亮牌）。
 fn suspend_amendment_order(
     deps: &BoardReviewDeps,
     order: &nemesis_board::Issue,
@@ -942,6 +973,43 @@ fn suspend_amendment_order(
         order.id,
         node_id,
         &format!("⏸ 修订评审挂起自动处理（{kind}）：{why}\n\n{hint}"),
+    )?;
+    Ok(true)
+}
+
+/// 修订单结构性前置失败停车（12-04 版形态恢复）：结构性死局不终局、
+/// 不自愈——写停车档案（牌亮）+ 停车评论，等人处置。
+fn park_amendment_order(
+    deps: &BoardReviewDeps,
+    order: &nemesis_board::Issue,
+    stop_kind: &'static str,
+    why: String,
+    attempted: serde_json::Value,
+) -> Result<bool, String> {
+    let store = deps.store.as_ref();
+    let node_id = deps.identity.node_id();
+    warn!(
+        "[BoardReview] 修订单 {} 停车（{stop_kind}）：{why}",
+        order.number
+    );
+    let handoff_note = super::park_with_handoff(
+        deps,
+        &order.number,
+        order.id,
+        nemesis_board::handoff::HandoffSpec {
+            stop_kind,
+            suggested_action: "manual_check",
+            hint: format!("修订评审结构性失败：{why}；人工核阅后处置"),
+            resume_entry: format!("review.retrigger（number={}，修复后复评）", order.number),
+            environment: serde_json::json!({ "order": order.number }),
+            attempted: vec![attempted],
+        },
+    );
+    post_review_comment(
+        store,
+        order.id,
+        node_id,
+        &format!("⏸ 修订评审停车：{why}{handoff_note}"),
     )?;
     Ok(true)
 }
@@ -1441,12 +1509,12 @@ fn maybe_close_challenge_gate(
     );
 }
 
-/// 终局 c 臂（计划结构错 → replan，挑战回路批 5）：修订包影响面单据数
-/// ≥ `replan_min_scope` = 链内矛盾横跨多环节——单点修订治不了结构性
-/// 矛盾，触发既有 replan 机器从零重排（拒绝链作为 replan 输入：链上
-/// 修订单 Cancelled 留板、拒因评论全量在案）。提前触发时机 = 判据满足
-/// 即触发，不等修订预算耗尽（计划钦定）；预算耗尽时影响面 < scope 的
-/// 矛盾走 b 臂（真矛盾人工诊断包）。
+/// c 臂（预算耗尽 × 影响面达阈 → 停车；挑战回路批 5 立臂）：修订包影响
+/// 面单据数 ≥ `replan_min_scope` = 链内矛盾横跨多环节——单点修订治不了
+/// 结构性矛盾，修订预算烧尽后停车转人工（拒绝链全程留板：链上修订单
+/// Cancelled 留板、拒因评论全量在案，诊断包进停车档案与评论）。**首轮
+/// 拒绝不触发本臂**（逐环修订先烧自己的预算；系统侧预检故障不再首轮
+/// 升格）；烧尽时影响面 < scope 的矛盾走 b 臂（真矛盾人工诊断包）。
 #[allow(clippy::too_many_arguments)]
 fn replan_arm(
     deps: &BoardReviewDeps,
@@ -1471,21 +1539,27 @@ fn replan_arm(
         &Actor::system("board-review"),
     )?;
     maybe_close_challenge_gate(deps, ledger, source, node_id);
-    // replan 起草（既有机器；spawn 异步——本臂只负责触发与挂起登记）。
-    crate::board_replan::spawn_replan_draft(deps.clone(), source.id, "challenge_replan");
-    // 挂起语义（终局收口 goal）：源单等 replan 落地自动流转——不写停车
-    // 档案（牌永不亮）、不落停车审计行（replan 触发记账保留见下）；首拍
-    // 三通道告知。
-    notify_selfheal_pending(
+    // 停车转人工（流程恢复）：多环节结构性矛盾不再自动重排——源单停
+    // 「验收中」落停车档案与诊断包评论，人工修订后重派/复评。
+    let dispatches = store.list_dispatches(source.id).unwrap_or_default();
+    let handoff_note = super::park_with_handoff(
         deps,
-        source,
-        SelfhealPending {
-            kind: "挑战链终局·触发重规划",
+        &source.number,
+        source.id,
+        nemesis_board::handoff::HandoffSpec {
+            stop_kind: "challenge_budget_exhausted",
+            suggested_action: "manual_check",
             hint: format!(
-                "修订包影响面 {impact_scope} 单 ≥ replan_min_scope={replan_min_scope}，多环节矛盾判定为计划结构错——已触发重规划从零重排（拒绝链全程留板：修订单 {} 已取消、拒因评论在案）。重排完成后按新计划继续；issue.dispatch 可人工接管。",
+                "修订包影响面 {impact_scope} 单 ≥ replan_min_scope={replan_min_scope}，多环节矛盾判定为计划结构错——逐环修订治不了结构性问题：人工核查修订链（拒绝链全程留板：修订单 {} 已取消、拒因评论在案）后修订需求再重派/复评",
                 order.number
             ),
-            mail_key: "board_upgrade",
+            resume_entry: "issue.dispatch（修订后重派）/ review.retrigger（number=NB-x）复评"
+                .into(),
+            environment: super::last_dispatch_env(&dispatches),
+            attempted: vec![serde_json::json!({
+                "action": "challenge",
+                "result": format!("影响面 {impact_scope} ≥ replan_min_scope={replan_min_scope}，第 {consumed}/{max_rounds} 轮拒绝"),
+            })],
         },
     );
     post_review_comment(
@@ -1493,14 +1567,14 @@ fn replan_arm(
         source.id,
         node_id,
         &format!(
-            "{}🧭 挑战链终局（计划结构错）：修订影响面 {impact_scope} 单 ≥ replan_min_scope={replan_min_scope}——矛盾横跨多环节，逐环修订治不了结构性问题，已触发重规划从零重排（修订单 {} 已取消，拒因留板作 replan 输入；重排落地后自动流转）。\n\n### 触发现场（第 {consumed}/{max_rounds} 轮拒绝）\n{reason_title}：{detail}",
+            "{}⛔ 挑战链终局（计划结构错）：修订影响面 {impact_scope} 单 ≥ replan_min_scope={replan_min_scope}——矛盾横跨多环节，逐环修订治不了结构性问题，已停止自动处理，请人工裁决（修订单 {} 已取消，拒因留板在案）。\n\n### 触发现场（第 {consumed}/{max_rounds} 轮拒绝）\n{reason_title}：{detail}\n{handoff_note}",
             human_mention, order.number
         ),
     )?;
     record_auto_decide(
         deps,
         source.id,
-        "challenge_replan_triggered",
+        "escalate_human",
         "FAIL",
         serde_json::json!({
             "order": order.number,
@@ -1513,19 +1587,21 @@ fn replan_arm(
         }),
     );
     warn!(
-        "[BoardReview] 修订单 {} 挑战链终局走 replan 臂（影响面 {impact_scope}≥{replan_min_scope}，第 {consumed}/{max_rounds} 轮拒绝）：链 failed，源单 {} 挂起待重排（牌不亮）",
+        "[BoardReview] 修订单 {} 挑战链终局（影响面 {impact_scope}≥{replan_min_scope}，第 {consumed}/{max_rounds} 轮拒绝）：链 failed，源单 {} 停车转人工",
         order.number, source.number
     );
     Ok(())
 }
 
-/// 修订评审拒绝（FAIL / 机器预检失败 / 交付缺席共用）：计一轮 → 三分——
-/// 影响面 ≥ replan_min_scope = c 臂 replan（提前触发，不等预算耗尽）；
-/// 预算耗尽（且影响面不足）= b 臂真矛盾诊断包（链 failed、修订单取消、
-/// 源单停车并附完整约束图）；预算内 = 拒因评论（可选 schema 指引）并由
-/// 修订单定向重派原作者（派发核心 InReview 派发即转 in_progress，无手工
-/// 状态转移）。a 臂（物种二关通道）不在本漏斗——其判据消费点在受理闸
-/// （新挑战 vs 已证可行链，mod.rs）。
+/// 修订评审拒绝（FAIL / 机器预检失败 / 交付缺席共用）：计一轮 → 预算内 =
+/// 拒因评论（可选 schema 指引）并由修订单定向重派原作者（派发核心
+/// InReview 派发即转 in_progress，无手工状态转移）；预算耗尽按影响面
+/// 分流——达 `replan_min_scope` = c 臂停车转人工（结构性矛盾不自动重排，
+/// 逐环修订烧尽治不了）；不足 = b 臂真矛盾诊断包（链 failed、修订单取消、
+/// 上溯产品或总监）。**首轮拒绝永不触发 c 臂**（逐环修订先烧自己的预算，
+/// 系统侧预检故障不再首轮升格）。a 臂（物种二关
+/// 通道）不在本漏斗——其判据消费点在受理闸（新挑战 vs 已证可行链，
+/// mod.rs）。
 #[allow(clippy::too_many_arguments)]
 /// 修订拒绝漏斗结局（技术总监机制计划批 3）：修订预算耗尽不再直接
 /// 终局——架构链烧尽 → 上溯产品（同步建单）；产品链烧尽 / 上溯已穷尽
@@ -1587,29 +1663,31 @@ fn reject_round(
         )
     })?;
 
-    // c 臂：影响面 ≥ replan_min_scope 即提前触发（计划钦定时机——拒绝
-    // 证明「逐环修订」这条路已被实践否证一次，多环节矛盾不烧后续轮次）。
-    if replan_min_scope > 0 && impact_scope >= replan_min_scope as usize {
-        return replan_arm(
-            deps,
-            source,
-            order,
-            ledger,
-            chain_seq,
-            consumed,
-            max_rounds,
-            impact_scope,
-            replan_min_scope,
-            reason_title,
-            detail,
-            node_id,
-            human_mention,
-        )
-        .map(|_| RejectOutcome::Handled);
-    }
-
     if consumed >= max_rounds {
-        // 技术总监机制计划批 3（终局后移）：修订预算耗尽不再终局。
+        // c 臂（预算耗尽 × 影响面达阈 → 停车）：影响面 ≥ replan_min_scope
+        // = 链内矛盾横跨多环节，逐环修订烧尽预算仍治不了结构性矛盾 →
+        // 停车转人工。**首轮拒绝不触发**（逐环修订先烧自己的预算；预检
+        // 故障不再首轮升格）。
+        if replan_min_scope > 0 && impact_scope >= replan_min_scope as usize {
+            return replan_arm(
+                deps,
+                source,
+                order,
+                ledger,
+                chain_seq,
+                consumed,
+                max_rounds,
+                impact_scope,
+                replan_min_scope,
+                reason_title,
+                detail,
+                node_id,
+                human_mention,
+            )
+            .map(|_| RejectOutcome::Handled);
+        }
+
+        // b 臂：技术总监机制计划批 3（终局后移）：修订预算耗尽不再终局。
         // 链 failed + 修订单取消照旧；源单去向 = 修订链层级二分：
         // - 架构链（level≠product）且未上溯过 → 上溯产品（产品修订单：
         //   PRD 是产品发出的，产品必然能解决——修订后涟漪 + 架构师重规划

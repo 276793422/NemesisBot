@@ -85,7 +85,7 @@ pub use challenge::{
     CHALLENGE_LASTCALL_MARKER, CHALLENGE_NUDGE_MARKER, ChallengeBlock, ChallengeConstraint,
     ChallengeIntake, ChallengeType, IntakeVerdict, REMEDIATION_ENV_ORIGIN_TYPE,
     REMEDIATION_IMPL_ORIGIN_TYPE, RIPPLE_ORIGIN_TYPE, amendment_pack_review, intake_review,
-    is_auxiliary_child_origin, parse_amendment_block, parse_challenge_block,
+    is_auxiliary_child_origin, is_auxiliary_issue, parse_amendment_block, parse_challenge_block,
     profession_for_constraints, render_amendment_order_acceptance,
     render_amendment_order_description, render_amendment_schema, render_challenge_malformed_notice,
     render_challenge_reject_notice, render_challenge_schema, render_lastcall_comment,
@@ -164,10 +164,11 @@ pub use review::{
     render_gap_with_ledger, selfcheck_request_text, strip_directive_lines,
 };
 pub use rework::{
-    ParsedTestVerdict, ReworkAssessment, ReworkIntake, TestVerdict, TestVerdictIntake,
-    parse_rework_assessment, parse_test_verdict, render_rework_assessment_contract,
-    render_rework_evidence_section, render_test_verdict_contract, scan_issue_test_verdict,
-    scan_project_test_verdicts,
+    ParsedTestVerdict, REVIEW_DIRECTIVE, ReworkAssessment, ReworkIntake, TestVerdict,
+    TestVerdictIntake, is_review_ticket, parse_review_target, parse_rework_assessment,
+    parse_test_verdict, render_rework_assessment_contract, render_rework_evidence_section,
+    render_test_verdict_contract, scan_issue_test_verdict, scan_project_test_verdicts,
+    test_verdict_downgrade_reason,
 };
 pub use service::BoardService;
 pub use state_machine::{can_transition, validate_transition};

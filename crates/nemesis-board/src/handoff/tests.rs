@@ -223,7 +223,7 @@ fn test_stop_kind_label_covers_catalog_and_falls_back() {
 /// 与 `stop_kind_label` 必须成对改。
 #[test]
 fn test_stop_kind_label_covers_production_kinds() {
-    const PRODUCTION_KINDS: [(&str, &str); 28] = [
+    const PRODUCTION_KINDS: [(&str, &str); 29] = [
         ("unsure_streak", "连续不确定"),
         ("fail_streak", "连续失败熔断"),
         ("budget", "预算耗尽"),
@@ -257,6 +257,8 @@ fn test_stop_kind_label_covers_production_kinds() {
         ("prototype_gate_streak", "原型闸连续失败"),
         // 安全拦截处置闭环（批3）：
         ("security_denied", "安全拦截停车"),
+        // 技术总监链终态（流程恢复）：
+        ("director_exhausted", "技术总监穷尽"),
     ];
     for (kind, label) in PRODUCTION_KINDS {
         assert_eq!(

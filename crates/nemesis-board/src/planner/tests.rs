@@ -147,6 +147,80 @@ fn parse_plan_allows_diamond_dependencies() {
 }
 
 // ---------------------------------------------------------------------------
+// 变体对赌机械闸（刀3，2026-12-07）
+// ---------------------------------------------------------------------------
+
+/// 「计算器」轮直因形态：同一 PRD 拆 方案A/B/C 三单并行对赌 → 必拒，
+/// 错误文案指明两条合法改法（选定唯一方案 / 拆需求澄清前置单）。
+#[test]
+fn parse_plan_rejects_variant_gambling() {
+    let raw = r#"[
+        {"title":"编写PRD文档（方案A：轻量版）","depends_on":[]},
+        {"title":"编写PRD文档（方案B：企业版）","depends_on":[]},
+        {"title":"编写PRD文档（方案C：标准版）","depends_on":[]}
+    ]"#;
+    let err = parse_plan(raw).expect_err("变体对赌拆解必须报错");
+    assert!(
+        err.message.contains("变体对赌"),
+        "回灌文本须点名形态: {err}"
+    );
+    assert!(
+        err.message.contains("需求澄清"),
+        "回灌文本须指明改法: {err}"
+    );
+}
+
+/// 词表直认形态（变体：/备选：）同样拒绝。
+#[test]
+fn parse_plan_rejects_variant_word_tails() {
+    let raw = r#"[
+        {"title":"实现登录模块变体：简版","depends_on":[]},
+        {"title":"实现登录模块变体：完整版","depends_on":[]},
+        {"title":"实现登录模块变体：企业版","depends_on":[]}
+    ]"#;
+    let err = parse_plan(raw).expect_err("变体词标对赌必须报错");
+    assert!(
+        err.message.contains("变体对赌"),
+        "回灌文本须点名形态: {err}"
+    );
+}
+
+/// 两张不构成簇（MIN_CLUSTER=3）：只有一对共享前缀不拦——宁漏勿滥。
+#[test]
+fn parse_plan_allows_two_member_variant_pair() {
+    let raw = r#"[
+        {"title":"编写方案A说明书","depends_on":[]},
+        {"title":"编写方案B说明书","depends_on":[]}
+    ]"#;
+    parse_plan(raw).expect("仅两张同前缀不构成对赌簇");
+}
+
+/// 误伤负例（宁漏勿滥）：同前缀但尾段是测试类型正文（无变体记号）
+/// ——「实现X的单元/集成/性能测试」是合法拆分，不得拦截。
+#[test]
+fn parse_plan_allows_test_suite_same_prefix() {
+    let raw = r#"[
+        {"title":"实现模块A的单元测试","depends_on":[]},
+        {"title":"实现模块A的集成测试","depends_on":[]},
+        {"title":"实现模块A的性能测试","depends_on":[]}
+    ]"#;
+    parse_plan(raw).expect("测试类型同前缀不是变体对赌");
+}
+
+/// 宽和臂同样拒绝：变体对赌不可机械降级（对赌落库=需求决策被执行链
+/// 接管），宁可 plan_failed 落人工。
+#[test]
+fn parse_plan_lenient_rejects_variant_gambling() {
+    let raw = r#"[
+        {"title":"编写PRD文档（方案A：轻量版）","depends_on":[]},
+        {"title":"编写PRD文档（方案B：企业版）","depends_on":[]},
+        {"title":"编写PRD文档（方案C：标准版）","depends_on":[]}
+    ]"#;
+    let err = parse_plan_lenient(raw).expect_err("宽和臂也不得放行变体对赌");
+    assert!(err.message.contains("变体对赌"));
+}
+
+// ---------------------------------------------------------------------------
 // 提示词构造
 // ---------------------------------------------------------------------------
 
@@ -157,6 +231,7 @@ fn planner_user_prompt_renders_sections() {
         "登录接口 + 前端表单",
         Some("null 用户名返回 400"),
         &[],
+        None,
         None,
     );
     assert!(prompt.contains("# 父任务"));
@@ -174,6 +249,7 @@ fn planner_user_prompt_injects_team_experience() {
         "",
         None,
         &["cargo 镜像用 rsproxy".to_string()],
+        None,
         None,
     );
     assert!(prompt.contains("（未提供）"), "空描述/验收须占位");
@@ -255,6 +331,30 @@ fn system_prompt_declares_ac_autonomous_reachability() {
         assert!(
             PLANNER_SYSTEM_PROMPT.contains(marker),
             "system prompt 必须含验收标准自主可达纪律标记 {marker}"
+        );
+    }
+}
+
+/// 数量档与拆解形态防漂移快照（2026-12-08 用户拍板改回）：
+/// prompt 数量档必须是 20（用户演示形态：深水瀑布计划，先需求拆解/PRD
+/// 组装→评审→定稿→架构/UX，14-20 步），且不得再携带「仪式单禁令」类
+/// 流程单收缩纪律——2026-12-07 刀3 曾把数量档砍到 12 并禁流程单独立成单，
+/// 直接把 PRD 链从拆解里消灭（8 步扁平计划），用户当场否决。钉住双向：
+/// 数量档 20 在场 + 仪式单收缩纪律不在场，将来无论往哪边改都要撞测试显式拍板。
+#[test]
+fn system_prompt_declares_variant_and_ritual_discipline() {
+    assert!(
+        PLANNER_SYSTEM_PROMPT.contains("子任务总数不超过 20 个"),
+        "system prompt 数量档必须是 20（用户拍板的拆解形态）"
+    );
+    for marker in [
+        "仪式单禁令",
+        "删掉这张单，最终交付会不会少东西",
+        "无仪式单：",
+    ] {
+        assert!(
+            !PLANNER_SYSTEM_PROMPT.contains(marker),
+            "system prompt 不得再携带仪式单收缩纪律标记 {marker}（2026-12-08 用户拍板改回深水瀑布拆解形态）"
         );
     }
 }
@@ -464,7 +564,7 @@ fn planner_prompt_under_soft_budget() {
 #[test]
 fn planner_user_prompt_renders_cluster_profile() {
     let profile = "- Alex [role=worker tags=python]\n- Bob [role=worker tags=node]";
-    let prompt = build_planner_user_prompt("标题", "描述", None, &[], Some(profile));
+    let prompt = build_planner_user_prompt("标题", "描述", None, &[], Some(profile), None);
     assert!(prompt.contains("# 可用执行节点"));
     assert!(prompt.contains("Alex"));
     assert!(prompt.contains("拆解必须"), "约束语必须出现");
@@ -472,8 +572,35 @@ fn planner_user_prompt_renders_cluster_profile() {
 
 #[test]
 fn planner_user_prompt_no_profile_no_section() {
-    let prompt = build_planner_user_prompt("标题", "描述", None, &[], None);
+    let prompt = build_planner_user_prompt("标题", "描述", None, &[], None, None);
     assert!(!prompt.contains("可用执行节点"), "无画像不得渲染空段");
+}
+
+/// code/ 执行根事实段注入（判据错位死结根修）：Some = 项目单注入执行根
+/// 坐标系（激活 PLANNER_SYSTEM_PROMPT code/ 段适用前提）。
+#[test]
+fn planner_user_prompt_injects_project_exec_root_note() {
+    let ctx = nemesis_prompts::board::project_exec_root_note(r"C:\proj\计算器4");
+    let prompt = build_planner_user_prompt("标题", "描述", None, &[], None, Some(&ctx));
+    assert!(prompt.contains("# 项目目录与执行根"));
+    assert!(prompt.contains(r"C:\proj\计算器4"), "项目目录路径必须在场");
+    assert!(
+        prompt.contains("file:code/"),
+        "锚点形态纪律（统一 file:code/...）必须出现"
+    );
+    assert!(
+        prompt.contains("一律指执行根"),
+        "目录词语义映射纪律必须出现——判据「项目根目录」按执行根解释"
+    );
+}
+
+/// None / 空串 = 零注入字节：prompt 与历史形态一致（非项目单保 prompt cache）。
+#[test]
+fn planner_user_prompt_no_project_context_zero_injection() {
+    let baseline = build_planner_user_prompt("标题", "描述", None, &[], None, None);
+    let empty = build_planner_user_prompt("标题", "描述", None, &[], None, Some("   "));
+    assert_eq!(baseline, empty, "空串 project_context 不得产生任何字节");
+    assert!(!baseline.contains("执行根"), "无注入不得出现执行根段");
 }
 
 /// R-9：[TOUCH] 行解析（去重/trim/非 TOUCH 行忽略）。
@@ -675,6 +802,89 @@ fn lenient_is_superset_of_strict() {
 }
 
 // -----------------------------------------------------------------------
+// [REVIEW] 评审单声明（BUG 2026-12-08 结论主语）
+// -----------------------------------------------------------------------
+
+/// 严格臂：非 test-\* 职能写 [REVIEW] → 回灌自纠（结论主语悬空 = 无消费
+/// 方；BUG 2026-12-08 评审单分类校验）。
+#[test]
+fn review_marker_rejected_on_non_test_profession() {
+    let raw = r#"[{"title":"子甲","required_profession":"product","acceptance_criteria":"[REVIEW] code/docs/prd.md"}]"#;
+    let err = parse_plan(raw).unwrap_err();
+    assert!(err.message.contains("[REVIEW]"), "{err}");
+    assert!(err.message.contains("test-whitebox"), "{err}");
+    // 空职能同样拒绝（无职能 = 非测试单）。
+    let err = parse_plan(r#"[{"title":"子甲","acceptance_criteria":"[REVIEW] code/docs/prd.md"}]"#)
+        .unwrap_err();
+    assert!(err.message.contains("[REVIEW]"), "{err}");
+}
+
+/// 严格臂：test-\* 职能 + 合法 [REVIEW] 路径 → 通过且 AC 原样透传
+///（行留在 AC 里给 worker/评审 LLM 看，分类靠 `is_review_ticket`）。
+#[test]
+fn review_marker_legal_on_test_profession_preserved() {
+    let raw = r#"[{"title":"评审PRD可测性","required_profession":"test-whitebox","acceptance_criteria":"[REVIEW] code/docs/prd.md\n[TOUCH] code/docs/testability-review.md"}]"#;
+    let plan = parse_plan(raw).unwrap();
+    assert_eq!(
+        plan[0].acceptance_criteria,
+        "[REVIEW] code/docs/prd.md\n[TOUCH] code/docs/testability-review.md"
+    );
+    // 分类闭环：同样的字段喂 is_review_ticket 必须判评审单。
+    assert!(crate::is_review_ticket(
+        Some(&plan[0].required_profession),
+        Some(&plan[0].acceptance_criteria)
+    ));
+}
+
+/// 严格臂：test-\* 职能写 [REVIEW] 但缺路径 / 路径形态非法（绝对路径 /
+/// `..` 越界）→ 回灌（与 file: 锚点同族安全契约）。
+#[test]
+fn review_marker_illegal_path_rejected_in_strict_parse() {
+    // 缺路径。
+    let err = parse_plan(
+        r#"[{"title":"子甲","required_profession":"test-whitebox","acceptance_criteria":"[REVIEW]"}]"#,
+    )
+    .unwrap_err();
+    assert!(err.message.contains("缺被评审文档路径"), "{err}");
+    // 绝对路径。
+    let err = parse_plan(
+        r#"[{"title":"子甲","required_profession":"test-whitebox","acceptance_criteria":"[REVIEW] C:\\evil\\prd.md"}]"#,
+    )
+    .unwrap_err();
+    assert!(err.message.contains("[REVIEW] 行路径非法"), "{err}");
+    // `..` 越界。
+    let err = parse_plan(
+        r#"[{"title":"子甲","required_profession":"test-whitebox","acceptance_criteria":"[REVIEW] ../outside/prd.md"}]"#,
+    )
+    .unwrap_err();
+    assert!(err.message.contains("[REVIEW] 行路径非法"), "{err}");
+}
+
+/// 没写 [REVIEW] 的单（测试单 / 普通单）零摩擦——校验臂只对声明行负责。
+#[test]
+fn review_marker_absent_means_no_extra_check() {
+    parse_plan(
+        r#"[{"title":"白盒测试","required_profession":"test-whitebox","acceptance_criteria":"[TOUCH] code/docs/coverage.md"}]"#,
+    )
+    .unwrap();
+    parse_plan(r#"[{"title":"普通单","acceptance_criteria":"改完自测"}]"#).unwrap();
+}
+
+/// 宽和臂：[REVIEW] 形态非法只 warn 放行、**保留原行**（绝不摘除——摘了
+/// 会把评审单翻回测试单，FAIL 结论落进收口数据面 = 本 BUG 的错位本身）；
+/// 不记 downgrades（该台账是 required_profession 专属）。
+#[test]
+fn lenient_arm_preserves_illegal_review_marker() {
+    let raw = r#"[{"title":"子甲","required_profession":"product","acceptance_criteria":"[REVIEW] code/docs/prd.md"}]"#;
+    let lp = parse_plan_lenient(raw).unwrap();
+    assert_eq!(
+        lp.plan[0].acceptance_criteria, "[REVIEW] code/docs/prd.md",
+        "原行保留不摘除"
+    );
+    assert!(lp.downgraded.is_empty());
+}
+
+// -----------------------------------------------------------------------
 // required_capabilities（16，环境能力硬闸）
 // -----------------------------------------------------------------------
 
@@ -748,6 +958,7 @@ fn planner_prompt_declares_required_capabilities_contract() {
         None,
         &[],
         Some("节点甲 role=worker tags=rust caps=chrome,docker"),
+        None,
     );
     assert!(
         user.contains("required_capabilities 只能从上述节点 caps="),
@@ -938,24 +1149,46 @@ fn system_prompt_declares_milestone_field() {
     assert!(p.contains("标了 milestone:true"), "自检 4 未声明");
 }
 
-/// 可实现性纪律（冻结 × 能力反模式，NB-12 形态确定性网）防误删快照：
-/// planner prompt 必须携带拆解纪律 15（反模式定义 + 对照仓库事实自查 +
-/// 前置子单出口）+ 自检 5；删段则 NB-12 形态（禁改依赖 × 依赖新能力验收）
-/// 回归纯 LLM 自觉。
+/// 可实现性纪律防漂移快照（2026-12-08 二次考证改回在场）：拆解纪律 15
+/// （冻结 × 能力反模式）与自检 5 是 2026-12-04 e6c380d79 提交的老纪律，
+/// 12-07 19:26 深水瀑布拆解时代即在场且未挡瀑布——「改回去」以瀑布时代
+/// 状态为准，15/自检5 必须在场；刀3 新增的仪式单禁令 16/17 与自检 6/7
+/// 仍保持撤出（另测钉住）。机械粗筛（feasibility_scan，⚡自查提示非拦截）
+/// 照常在场。钉住在场，将来重撤要撞测试显式拍板。
 #[test]
 fn system_prompt_declares_feasibility_discipline() {
     let p = super::super::planner_system_prompt();
     for marker in [
         "可实现性纪律（冻结 × 能力反模式",
-        "冻结依赖类约束",
-        "能力开放类验收",
-        "不得共存",
-        "前置子任务",
         "没有任何子任务同时携带冻结依赖类约束与能力开放类验收",
     ] {
         assert!(
             p.contains(marker),
-            "system prompt 必须含可实现性纪律标记 {marker}"
+            "system prompt 必须携带可实现性纪律标记 {marker}（瀑布时代在场纪律，2026-12-08 二次考证恢复）"
+        );
+    }
+}
+
+/// 深水瀑布拆解纪律防漂移快照（2026-12-08 用户拍板明文规定）：一句话
+/// 新产品单必须按纪律 16 瀑布结构拆（需求拆解→组装 PRD→可测性评审→
+/// 定稿→架构+UI 并行→实现链→白盒→黑盒），自检 6 同步在场。触发词与
+/// 豁免条款一并钉住；标题差异化要求防变体对赌闸误伤。
+#[test]
+fn system_prompt_declares_waterfall_structure() {
+    let p = super::super::planner_system_prompt();
+    for marker in [
+        "16. 深水瀑布拆解（一句话新产品单的固定结构）",
+        "组装 PRD",
+        "PRD 可测性评审",
+        "PRD 整改定稿",
+        "白盒测试",
+        "黑盒验收",
+        "6. 深水瀑布：",
+        "标题彼此差异化",
+    ] {
+        assert!(
+            p.contains(marker),
+            "system prompt 必须携带深水瀑布纪律标记 {marker}（2026-12-08 用户拍板明文规定瀑布拆解结构）"
         );
     }
 }
