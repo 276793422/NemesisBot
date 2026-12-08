@@ -236,12 +236,16 @@ impl MemoryManager {
         cfg.vector.plugin_path = Some(plugin_path.clone());
 
         let storage_path = data_dir.join("vector").join("vector_store.jsonl");
+        // BUG-20261209-015：此前 max_results/similarity_threshold 硬编码
+        // 10/0.7——config.enhanced_memory.json 的持久化值（config.set 写入
+        // 臂）无任何消费点。现从 emb_config 消费（serde default 与旧硬
+        // 编码一致，存量配置零迁移）。
         let store_config = StoreConfig {
             embedding_tier: "plugin".into(),
             plugin_path: Some(plugin_path),
             config_dir: cfg.vector.config_dir.clone(),
-            max_results: 10,
-            similarity_threshold: 0.7,
+            max_results: emb_config.max_results,
+            similarity_threshold: emb_config.similarity_threshold,
             storage_path: storage_path.to_string_lossy().to_string(),
         };
 
@@ -342,12 +346,16 @@ impl MemoryManager {
             Self::detect_plugin_path().ok_or_else(|| format!("{} not found", filename))?;
 
         let storage_path = self.data_dir.join("vector").join("vector_store.jsonl");
+        // BUG-20261209-015：与 build_with_config_dir 同源——运行时开关
+        // （Dashboard 子记忆启用）建的向量库同样消费持久化的召回参数，
+        // 不再硬编码 10/0.7。
+        let emb_cfg = embedding_config::load_embedding_config(config_dir);
         let store_config = StoreConfig {
             embedding_tier: "plugin".into(),
             plugin_path: Some(plugin_path),
             config_dir: Some(config_dir.to_string_lossy().to_string()),
-            max_results: 10,
-            similarity_threshold: 0.7,
+            max_results: emb_cfg.max_results,
+            similarity_threshold: emb_cfg.similarity_threshold,
             storage_path: storage_path.to_string_lossy().to_string(),
         };
 

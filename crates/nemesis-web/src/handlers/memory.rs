@@ -8,8 +8,8 @@
 //!           model.install
 
 use crate::handlers::{
-    get_opt_bool_loud, get_opt_str_loud, get_opt_u64_loud, read_workspace_file, require_home,
-    require_workspace, resolve_path, write_workspace_file,
+    get_opt_bool_loud, get_opt_f64_loud, get_opt_str_loud, get_opt_u64_loud, read_workspace_file,
+    require_home, require_workspace, resolve_path, write_workspace_file,
 };
 // team.list 的 scope 提取是 get_opt_str 唯一消费点（team.* 随 board 进出）。
 #[cfg(feature = "board")]
@@ -722,8 +722,12 @@ impl MemoryHandler {
             "main_enabled": main_enabled,
             "sub_enabled": sub_enabled,
             "active_tier": active_tier,
-            "similarity_threshold": 0.7,
-            "max_results": 10,
+            // BUG-20261209-015：此前硬编码 0.7/10——UI 滑杆加载的值永远
+            // 是默认值，保存又被 config.set 丢弃。现读真实持久化值
+            // （EmbeddingConfig serde default 与旧硬编码一致，存量配置
+            // 文件零迁移）。
+            "similarity_threshold": emb_cfg.similarity_threshold,
+            "max_results": emb_cfg.max_results,
             // (UI entry gap): auto-inject flags for the
             // "自动记忆注入" card. Read by agent_factory at AgentLoop build
             // time — changes take effect after the Agent restarts.
@@ -834,6 +838,32 @@ impl MemoryHandler {
             let mut emb_cfg =
                 nemesis_memory::vector::embedding_config::load_embedding_config(config_dir);
             emb_cfg.auto_inject_top_k = v as usize;
+            nemesis_memory::vector::embedding_config::save_embedding_config(&emb_cfg, config_dir);
+        }
+
+        // BUG-20261209-015：similarity_threshold / max_results 持久化臂。
+        // 此前 Dashboard 滑杆保存的这两个键被整臂静默丢弃（config.set 不
+        // 读、config.get 回硬编码、StoreConfig 构造硬编码——三段死管线）。
+        // 写入路径 loud 校验（在场但越界/错型拒绝，缺席不动）；生效时机
+        // 与 active_tier 同族：下一次向量库 init（网关重启/子记忆开关）
+        // 时经 StoreConfig 构造消费。UI 滑杆域 [0.1,1.0]×[1,50]，后端
+        // 校验域 [0,1]×[1,50]（比 UI 宽容：CLI/直调面不比 UI 窄）。
+        if let Some(v) = get_opt_f64_loud(data, "similarity_threshold")? {
+            if !(0.0..=1.0).contains(&v) {
+                return Err(format!("similarity_threshold 必须在 0-1 之间（收到 {v}）"));
+            }
+            let mut emb_cfg =
+                nemesis_memory::vector::embedding_config::load_embedding_config(config_dir);
+            emb_cfg.similarity_threshold = v;
+            nemesis_memory::vector::embedding_config::save_embedding_config(&emb_cfg, config_dir);
+        }
+        if let Some(v) = get_opt_u64_loud(data, "max_results")? {
+            if !(1..=50).contains(&v) {
+                return Err(format!("max_results 必须在 1-50 之间（收到 {v}）"));
+            }
+            let mut emb_cfg =
+                nemesis_memory::vector::embedding_config::load_embedding_config(config_dir);
+            emb_cfg.max_results = v as usize;
             nemesis_memory::vector::embedding_config::save_embedding_config(&emb_cfg, config_dir);
         }
 

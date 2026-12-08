@@ -62,6 +62,15 @@ pub struct EmbeddingConfig {
     /// .1: how many top-K memory hits to inject at most (default 3).
     #[serde(default = "default_auto_inject_top_k")]
     pub auto_inject_top_k: usize,
+    /// 向量召回相似度阈值 [0, 1]（每次 vector query 的 min_score；默认 0.7）。
+    /// 此前三段死管线（BUG-20261209-015）：Dashboard 滑杆保存被 config.set
+    /// 静默丢弃、config.get 回硬编码、StoreConfig 构造硬编码——持久化值
+    /// 无任何消费点。现 persist → StoreConfig init → query 全链打通。
+    #[serde(default = "default_similarity_threshold")]
+    pub similarity_threshold: f64,
+    /// 向量召回条数兜底（调用方传 limit=0 时的 fallback；默认 10）。
+    #[serde(default = "default_max_results")]
+    pub max_results: usize,
 }
 
 fn default_active() -> String {
@@ -72,6 +81,14 @@ fn default_auto_inject_top_k() -> usize {
     3
 }
 
+fn default_similarity_threshold() -> f64 {
+    0.7
+}
+
+fn default_max_results() -> usize {
+    10
+}
+
 impl Default for EmbeddingConfig {
     fn default() -> Self {
         Self {
@@ -80,6 +97,8 @@ impl Default for EmbeddingConfig {
             models: ModelsConfig::default(),
             auto_inject: false,
             auto_inject_top_k: default_auto_inject_top_k(),
+            similarity_threshold: default_similarity_threshold(),
+            max_results: default_max_results(),
         }
     }
 }
@@ -208,6 +227,8 @@ fn default_config_json() -> String {
         active: default_active(),
         auto_inject: false,
         auto_inject_top_k: default_auto_inject_top_k(),
+        similarity_threshold: default_similarity_threshold(),
+        max_results: default_max_results(),
         models: ModelsConfig {
             large: ModelConfig {
                 name: "bge-base-en-v1.5".into(),

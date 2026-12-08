@@ -1174,3 +1174,90 @@ async fn w5_stats_counts_nested_dirs_episodic_and_flat_files() {
     assert_eq!(out["graph_entities"], 2, "{out}");
     assert_eq!(out["graph_triples"], 1, "{out}");
 }
+
+// BUG-20261209-015 回归钉：similarity_threshold / max_results 持久化链。
+// 旧形态：config.set 整臂不读这两键（Dashboard 滑杆保存静默丢弃）+
+// config.get 回硬编码 0.7/10 + StoreConfig 构造硬编码——三段死管线，
+// UI 调参零效果且刷新即回默认值。
+
+#[tokio::test]
+async fn test_memory_config_set_recall_params_persist_and_get_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    ensure_config_dir(ws);
+    write_config(ws);
+    let handler = MemoryHandler;
+    let ctx = make_ctx(&dir);
+
+    let data = serde_json::json!({ "similarity_threshold": 0.42, "max_results": 23 });
+    let r = handler
+        .handle_cmd("config.set", Some(data), &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r["updated"], true);
+
+    // 落盘断言（内容而非目录存在性）
+    let emb_path = ws.join("config").join("config.enhanced_memory.json");
+    let raw = std::fs::read_to_string(&emb_path).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["similarity_threshold"], 0.42);
+    assert_eq!(v["max_results"], 23);
+
+    // config.get 回读 = 持久化值（旧形态回硬编码 0.7/10）
+    let got = handler
+        .handle_cmd("config.get", None, &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got["similarity_threshold"], 0.42);
+    assert_eq!(got["max_results"], 23);
+}
+
+#[tokio::test]
+async fn test_memory_config_set_recall_params_out_of_range_loud() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    ensure_config_dir(ws);
+    write_config(ws);
+    let handler = MemoryHandler;
+    let ctx = make_ctx(&dir);
+
+    // 越界 loud 拒绝（不在场跳过的部分保存兼容不受影响）
+    for (payload, needle) in [
+        (
+            serde_json::json!({ "similarity_threshold": 1.5 }),
+            "similarity_threshold",
+        ),
+        (
+            serde_json::json!({ "similarity_threshold": -0.1 }),
+            "similarity_threshold",
+        ),
+        (serde_json::json!({ "max_results": 0 }), "max_results"),
+        (serde_json::json!({ "max_results": 51 }), "max_results"),
+        (
+            serde_json::json!({ "similarity_threshold": "high" }),
+            "must be a number",
+        ),
+        (
+            serde_json::json!({ "max_results": "many" }),
+            "non-negative integer",
+        ),
+    ] {
+        let err = handler
+            .handle_cmd("config.set", Some(payload.clone()), &ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains(needle),
+            "payload {payload:?} → 错误文案缺「{needle}」: {err}"
+        );
+    }
+
+    // 全部拒绝后文件未被创建（拒绝臂不落盘）
+    assert!(
+        !ws.join("config")
+            .join("config.enhanced_memory.json")
+            .exists()
+    );
+}

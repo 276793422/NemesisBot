@@ -879,6 +879,19 @@ pub fn get_opt_str_loud(data: &serde_json::Value, field: &str) -> Result<Option<
     }
 }
 
+/// Same loud contract as [`get_opt_bool_loud`] for floats（BUG-20261209-015
+/// 补齐 f64 变体：memory.config.set 的 similarity_threshold 此前无 loud
+/// 读取器，键被静默丢弃）。
+pub fn get_opt_f64_loud(data: &serde_json::Value, field: &str) -> Result<Option<f64>, String> {
+    match data.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| format!("field '{}' must be a number (got {v})", field)),
+    }
+}
+
 /// Read a text file from the workspace.
 ///
 /// BUG-20261119-179：走 `read_config_string` 剥前导 UTF-8 BOM——消费方
