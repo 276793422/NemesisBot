@@ -290,6 +290,7 @@ impl AgentLoop {
             inbox: std::sync::Arc::new(crate::inbox::Inbox::new(queue_size.max(1))),
             turn_task_handles: parking_lot::Mutex::new(Vec::new()),
             workspace_root: parking_lot::RwLock::new(None),
+            workspace_extra_dirs: parking_lot::RwLock::new(Vec::new()),
             vault_domain_config_path: parking_lot::RwLock::new(None),
             session_home_root: parking_lot::RwLock::new(None),
             profile_root: parking_lot::RwLock::new(None),

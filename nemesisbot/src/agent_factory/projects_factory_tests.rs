@@ -1018,6 +1018,52 @@ fn spec_from_project_carries_extra_dirs_and_record_form_is_empty() {
     let _ = nemesis_utils::fsutil::remove_dir_all_retry(&dir);
 }
 
+/// 项目附加目录可见性工厂接线锁（2026-12-08）：
+/// `build_project_agent_loop` 必须把注册表 `entry.extra_dirs` 注入
+/// `AgentLoop::workspace_extra_dirs`（且不混入 `agent_home` / `<ws>/agents`
+/// 等内部放行根）；无附加目录项目与主 loop 均保持空 Vec。
+#[test]
+fn build_project_agent_loop_injects_only_user_extra_dirs_into_loop() {
+    let home = unique_home("extra_vis");
+    write_mini_model_config(&home);
+    let project_dir = home.join("proj_a");
+    let extra_dir = home.join("shared_assets");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::create_dir_all(&extra_dir).unwrap();
+
+    let shared = shared_for(&home);
+    let session_store = Arc::new(nemesis_agent::session::SessionStore::new_in_memory());
+
+    // 1. 带 extra_dirs 的项目 loop → loop 侧精确拿到同一列表。
+    let mut entry_with = entry_for("p_extra_vis1", &project_dir);
+    entry_with.extra_dirs = vec![extra_dir.to_string_lossy().to_string()];
+    let loop_with = build_project_agent_loop(&shared, &entry_with, Arc::clone(&session_store))
+        .expect("project loop with extra_dirs builds");
+    assert_eq!(
+        loop_with.workspace_extra_dirs(),
+        vec![extra_dir.clone()],
+        "项目 loop 必须精确注入用户 extra_dirs，不得混入内部 Bot 域放行根"
+    );
+
+    // 2. 无 extra_dirs 的项目 loop → 空 Vec（与基线逐字节一致）。
+    let entry_plain = entry_for("p_extra_vis2", &project_dir);
+    let loop_plain = build_project_agent_loop(&shared, &entry_plain, session_store)
+        .expect("plain project loop builds");
+    assert!(
+        loop_plain.workspace_extra_dirs().is_empty(),
+        "无附加目录项目 loop 不得写入任何 workspace_extra_dirs"
+    );
+
+    // 3. 主 loop → 空 Vec。
+    let main_loop = build_agent_loop(&shared).expect("main loop builds");
+    assert!(
+        main_loop.workspace_extra_dirs().is_empty(),
+        "主 loop 不得设置 workspace_extra_dirs"
+    );
+
+    let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home);
+}
+
 /// 记忆选域闸（姊妹函数 [`super::memory_manager_for_data_dir`]）：
 /// 总开关关（shared.memory_manager None）→ 项目域不旁路恒 None（
 /// 「旧数据不管」语义：增强内存不开就谁都没有）；开关开 → manager 在位
