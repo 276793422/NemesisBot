@@ -146,7 +146,12 @@ async fn exec_async_relative_cwd_anchors_workspace() {
         !out.contains("Access denied"),
         "界内相对 cwd 不得拒绝：{out}"
     );
+    // BUG-20261208-063：效果断言与 wait 窗口解耦（轮询 30s）——timeout 臂合法、子进程后台落盘。
     let landed = sub.join(proof);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !landed.is_file() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     assert!(
         landed.is_file(),
         "proof 必须落在 workspace/sub（实际执行锚点证据）：{out}"
