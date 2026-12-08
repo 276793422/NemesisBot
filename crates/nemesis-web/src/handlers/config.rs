@@ -362,9 +362,10 @@ fn reject_import_entry_name(name: &str) -> Option<String> {
     }
     // BUG-20261208-058：保留设备名主干（纯词法闸此前拦不住 CON/NUL——
     // 老系统写设备静默缺件、Win11 落真实文件；真相源 zip_util 跨平台一致拒绝）。
+    // BUG-20261209-009：闭包直呼函数 → 冗余闭包（redundant_closure 门禁红）。
     if name
         .split('/')
-        .any(|seg| nemesis_utils::zip_util::is_windows_reserved_stem(seg))
+        .any(nemesis_utils::zip_util::is_windows_reserved_stem)
     {
         return Some("windows reserved device name".into());
     }

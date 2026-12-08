@@ -283,9 +283,10 @@ impl McpManager {
     fn resolve_spawn_semantics(command: &str) -> Option<std::path::PathBuf> {
         #[cfg(not(windows))]
         {
-            return which::which(command)
+            // BUG-20261209-007：块尾即返回值；显式 return 触发 Linux clippy needless_return 门禁红
+            which::which(command)
                 .ok()
-                .and_then(|p| std::fs::canonicalize(p).ok());
+                .and_then(|p| std::fs::canonicalize(p).ok())
         }
         #[cfg(windows)]
         {

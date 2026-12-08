@@ -104,16 +104,9 @@ pub async fn finish_handshake(
     let frame = timeout(HANDSHAKE_TIMEOUT, link.read_frame())
         .await
         .map_err(|_| PipeError::HandshakeTimeout)??;
-    let text = String::from_utf8_lossy(&frame).to_string();
-    let hs = &mut link.handshake;
-    hs.proto = json_get_u64(&text, "proto").unwrap_or(0) as u32;
-    hs.token = json_get_str(&text, "token").unwrap_or_default().to_string();
-    hs.arch = json_get_str(&text, "arch").unwrap_or_default().to_string();
-    // BUG-20261123-017：握手 pid 超 u32 域归 0 哨兵（wire 元数据档——
-    // 异常握手由下方 token/proto 校验拒绝），不裸 cast 回绕成小值。
-    hs.pid = json_get_u64(&text, "pid")
-        .filter(|p| *p <= u32::MAX as u64)
-        .unwrap_or(0) as u32;
+    let text = String::from_utf8_lossy(&frame);
+    let hs = parse_handshake(&text);
+    link.handshake = hs.clone();
 
     if hs.token != expect_token {
         return Err(PipeError::TokenMismatch);
@@ -137,6 +130,20 @@ pub async fn finish_handshake(
         });
     }
     Ok(link)
+}
+
+/// BUG-20261209-006：握手 proto/pid 统一按 u32 域过滤再转，防 (1<<32)+1 回绕冒充合法 PROTO_VERSION。
+pub(crate) fn parse_handshake(text: &str) -> Handshake {
+    Handshake {
+        proto: json_get_u64(text, "proto")
+            .filter(|v| *v <= u32::MAX as u64)
+            .unwrap_or(0) as u32,
+        token: json_get_str(text, "token").unwrap_or_default().to_string(),
+        arch: json_get_str(text, "arch").unwrap_or_default().to_string(),
+        pid: json_get_u64(text, "pid")
+            .filter(|p| *p <= u32::MAX as u64)
+            .unwrap_or(0) as u32,
+    }
 }
 
 impl PipeLink {

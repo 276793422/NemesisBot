@@ -1138,6 +1138,106 @@ fn test_load_scanner_status_engine_case_insensitive_match() {
     assert_eq!(engines[0]["enabled"], true);
 }
 
+#[tokio::test]
+async fn test_handle_api_internal_estop_blocks_ziwei_active_and_vm_sync_writes() {
+    // BUG-20261209-002：/api/internal 转发面急停生效时必须拒绝 vm_sync_commit/resync 及 ziwei 活体命令。
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_string_lossy().to_string();
+    let estop = Arc::new(nemesis_agent::estop::EstopState::new());
+    estop.trigger();
+    let mut s = (*make_state(Some(ws.clone()), Some(ws), "", "test", false)).clone();
+    s.estop = Some(estop.clone());
+    let state = Arc::new(s);
+    let headers = axum::http::HeaderMap::new();
+
+    // 1) VM sync 写命令被急停拒绝，只读 vm_sync_status 放行（落到正常校验而非急停）
+    for cmd in ["vm_sync_commit", "vm_sync_resync"] {
+        let resp = handle_api_internal(
+            headers.clone(),
+            State(state.clone()),
+            Json(serde_json::json!({"cmd": cmd, "project": "p1"})),
+        )
+        .await
+        .expect("HTTP 200 业务错误");
+        assert_eq!(resp.0["status"], "error", "{cmd}: {:?}", resp.0);
+        assert!(
+            resp.0["error"].as_str().unwrap_or("").contains("急停"),
+            "{cmd} 应被急停拒绝：{:?}",
+            resp.0
+        );
+    }
+    let st_resp = handle_api_internal(
+        headers.clone(),
+        State(state.clone()),
+        Json(serde_json::json!({"cmd": "vm_sync_status", "project": ""})),
+    )
+    .await
+    .expect("HTTP 200");
+    assert!(
+        !st_resp.0["error"].as_str().unwrap_or("").contains("急停"),
+        "vm_sync_status 不得被急停阻拦：{:?}",
+        st_resp.0
+    );
+
+    // 2) Ziwei CLI 转发面活体命令与活体向导步被急停拒绝；降险/只读命令不受急停阻拦
+    #[cfg(feature = "ziwei")]
+    {
+        let blocked = [
+            serde_json::json!({"cmd": "ziwei_attach", "profile_id": "p", "pid": 1}),
+            serde_json::json!({"cmd": "ziwei_invoke", "profile_id": "p", "tool": "t"}),
+            serde_json::json!({"cmd": "ziwei_setup", "step": "select_target", "data": {"pid": 1}}),
+            serde_json::json!({"cmd": "ziwei_setup", "step": "snapshot"}),
+            serde_json::json!({"cmd": "ziwei_setup", "step": "diff_window"}),
+        ];
+        for body in blocked {
+            let resp =
+                handle_api_internal(headers.clone(), State(state.clone()), Json(body.clone()))
+                    .await
+                    .expect("HTTP 200 业务错误");
+            assert_eq!(resp.0["status"], "error", "{body}: {:?}", resp.0);
+            assert!(
+                resp.0["error"].as_str().unwrap_or("").contains("急停"),
+                "{body} 应被急停拒绝：{:?}",
+                resp.0
+            );
+        }
+        for body in [
+            serde_json::json!({"cmd": "ziwei_status"}),
+            serde_json::json!({"cmd": "ziwei_detach", "profile_id": "p"}),
+            serde_json::json!({"cmd": "ziwei_setup", "step": "status"}),
+            serde_json::json!({"cmd": "ziwei_setup", "step": "abort"}),
+        ] {
+            let resp =
+                handle_api_internal(headers.clone(), State(state.clone()), Json(body.clone()))
+                    .await
+                    .expect("HTTP 200");
+            assert!(
+                !resp.0["error"].as_str().unwrap_or("").contains("急停"),
+                "{body} 不得被急停阻拦：{:?}",
+                resp.0
+            );
+        }
+    }
+
+    // 3) 释放急停后 vm_sync_commit 恢复落到正常参数校验
+    estop.release();
+    let resp = handle_api_internal(
+        headers,
+        State(state),
+        Json(serde_json::json!({"cmd": "vm_sync_commit", "project": ""})),
+    )
+    .await
+    .expect("HTTP 200");
+    assert!(
+        resp.0["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("缺少 project"),
+        "释放急停后应落到正常参数校验：{:?}",
+        resp.0
+    );
+}
+
 #[test]
 fn test_load_scanner_status_merges_config_fields() {
     let dir = tempfile::tempdir().unwrap();

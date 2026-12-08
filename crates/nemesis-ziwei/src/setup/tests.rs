@@ -1839,6 +1839,109 @@ fn text_bounds_resolve_func_and_semantic_names_projection() {
     cleanup(&ws);
 }
 
+#[test]
+fn query_pe_imports_keeps_boundary_dll_when_truncated() {
+    // BUG-20261209-003：首个大 DLL 或跨 DLL 撞到 LIST_MAX_ROWS（64）截断时不得丢弃当前 DLL。
+    let ws = temp_ws("q-pe-imp-trunc");
+    let id = "zw-pro-dimp1";
+    seed_analyze_env(&ws, id);
+    let mgr = SetupManager::new();
+    mgr.analyze(&ws).unwrap();
+
+    // 场景 1：单个 DLL 含 70 个导入函数（>64），截断前必须保留该 DLL 的前 64 个函数。
+    {
+        let mut g = mgr.state.lock().unwrap();
+        let cache = g.as_mut().unwrap().analysis.as_mut().unwrap();
+        cache.imports = vec![
+            nemesis_ziwei_rev::pe::ImportDll {
+                dll: "KERNEL32.dll".into(),
+                funcs: (0..70).map(|i| (format!("k_fn_{i}"), 0x2000 + i)).collect(),
+            },
+            nemesis_ziwei_rev::pe::ImportDll {
+                dll: "USER32.dll".into(),
+                funcs: (0..5).map(|i| (format!("u_fn_{i}"), 0x3000 + i)).collect(),
+            },
+        ];
+    }
+    let out = mgr.query_pe(&ws, "imports").unwrap();
+    assert_eq!(out["total"].as_u64().unwrap(), 75);
+    assert_eq!(out["count"].as_u64().unwrap(), 64);
+    assert_eq!(out["truncated"], true);
+    let rows = out["imports"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "边界 DLL 不得被丢弃为空：{out}");
+    assert_eq!(rows[0]["dll"], "KERNEL32.dll");
+    assert_eq!(rows[0]["funcs"].as_array().unwrap().len(), 64);
+
+    // 场景 2：截断落在第二个 DLL 中途（60 + 4 = 64）
+    {
+        let mut g = mgr.state.lock().unwrap();
+        let cache = g.as_mut().unwrap().analysis.as_mut().unwrap();
+        cache.imports = vec![
+            nemesis_ziwei_rev::pe::ImportDll {
+                dll: "DLL1.dll".into(),
+                funcs: (0..60).map(|i| (format!("a_{i}"), 0x2000 + i)).collect(),
+            },
+            nemesis_ziwei_rev::pe::ImportDll {
+                dll: "DLL2.dll".into(),
+                funcs: (0..10).map(|i| (format!("b_{i}"), 0x3000 + i)).collect(),
+            },
+        ];
+    }
+    let out = mgr.query_pe(&ws, "imports").unwrap();
+    assert_eq!(out["total"].as_u64().unwrap(), 70);
+    assert_eq!(out["count"].as_u64().unwrap(), 64);
+    assert_eq!(out["truncated"], true);
+    let rows = out["imports"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        2,
+        "跨 DLL 截断必须保留第二个 DLL 的已收集项：{out}"
+    );
+    assert_eq!(rows[0]["funcs"].as_array().unwrap().len(), 60);
+    assert_eq!(rows[1]["dll"], "DLL2.dll");
+    assert_eq!(rows[1]["funcs"].as_array().unwrap().len(), 4);
+
+    cleanup(&ws);
+}
+
+#[test]
+fn require_info_refuses_steps_during_reservation_while_status_stays_visible() {
+    // BUG-20261209-003：select_target 预占期间拒绝并发修改/提交/分析，但 status 保持可见。
+    let ws = temp_ws("res-guard");
+    let id = "zw-pro-res1";
+    let mgr = SetupManager::new();
+    inject_reserved(&mgr, id);
+
+    assert!(mgr.require_info(&ws).unwrap_err().contains("预占"));
+    assert!(
+        mgr.annotate(
+            &ws,
+            &json!({"rva": 0x10u64, "semantic": "f", "anchors": [{"kind": "imm_const", "value": 1u64}]})
+        )
+        .unwrap_err()
+        .contains("预占")
+    );
+    assert!(
+        mgr.define_struct(&ws, &json!({"name": "S", "size": 8, "fields": []}))
+            .unwrap_err()
+            .contains("预占")
+    );
+    assert!(
+        mgr.define_tool(
+            &ws,
+            &json!({"tool_name": "t", "action": {"primitive": "poll_report", "addr": "struct:S"}})
+        )
+        .unwrap_err()
+        .contains("预占")
+    );
+    assert!(mgr.commit(&ws).unwrap_err().contains("预占"));
+    assert!(mgr.analyze(&ws).unwrap_err().contains("预占"));
+
+    let st = mgr.status(&ws).unwrap();
+    assert_eq!(st["profile_id"], id);
+    cleanup(&ws);
+}
+
 // ── select_target / 进程定位（windows；不注入真实会话，到 attach 前闸止步）──
 
 #[cfg(windows)]
@@ -2101,4 +2204,68 @@ fn corrupted_pe_search_and_gaps_saturate_no_panic() {
         "{gaps}"
     );
     cleanup(&ws);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn read_addr_on_link_times_out_and_poisons_link() {
+    // BUG-20261209-003：setup.rs 分块读必须带超时止损，防目标停摆永久占用 session.link 锁阻塞 detach/estop。
+    use crate::pipe::{PipeError, create_server, finish_handshake, read_mem};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let name = format!(
+        r"\\.\pipe\nemesis-setup-read-tmo-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let server = create_server(&name).unwrap();
+    let token = "abcdef1234567890abcdef1234567890";
+    let client = tokio::spawn(async move {
+        let mut stream = tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(&name)
+            .unwrap();
+        let hello = format!(
+            "{{\"proto\":1,\"token\":\"{token}\",\"arch\":\"x64\",\"pid\":{}}}",
+            std::process::id()
+        );
+        stream.write_u32_le(hello.len() as u32).await.unwrap();
+        stream.write_all(hello.as_bytes()).await.unwrap();
+        loop {
+            let mut len_buf = [0u8; 4];
+            if stream.read_exact(&mut len_buf).await.is_err() {
+                break;
+            }
+            let len = u32::from_le_bytes(len_buf) as usize;
+            let mut sink = vec![0u8; len];
+            if stream.read_exact(&mut sink).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut link = finish_handshake(server, token, std::process::id(), "x64")
+        .await
+        .unwrap();
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        super::read_addr_on_link(&mut link, 0x1400_0000, 64, Duration::from_millis(150)),
+    )
+    .await
+    .expect("read_addr_on_link 必须在预算内超时返回，不得永挂")
+    .unwrap_err();
+    assert!(err.contains("超时"), "got: {err}");
+    assert!(
+        matches!(
+            read_mem(&mut link, 0x1400_0000, 1).await,
+            Err(PipeError::LinkUnreliable)
+        ),
+        "超时后链路必须诚实标为 LinkUnreliable"
+    );
+
+    client.abort();
+    let _ = client.await;
 }

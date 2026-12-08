@@ -59,7 +59,10 @@ impl ResolveReport {
 
 /// mask=1 字节须相等；mask=0 通配。朴素扫描 + 首个非通配字节快跳。
 pub fn match_at(data: &[u8], bytes: &[u8], mask: &[u8]) -> bool {
-    debug_assert_eq!(bytes.len(), mask.len());
+    // BUG-20261209-006：显式校验切片长度对齐，防公开 API 传入失配切片静默截断或越界。
+    if bytes.len() != mask.len() || data.len() < bytes.len() {
+        return false;
+    }
     bytes
         .iter()
         .zip(mask)
@@ -69,7 +72,7 @@ pub fn match_at(data: &[u8], bytes: &[u8], mask: &[u8]) -> bool {
 
 /// 窗口内首次全匹配位置（无 = None）。
 pub fn find_in(window: &[u8], bytes: &[u8], mask: &[u8]) -> Option<usize> {
-    if bytes.is_empty() || window.len() < bytes.len() {
+    if bytes.is_empty() || bytes.len() != mask.len() || window.len() < bytes.len() {
         return None;
     }
     let first_idx = mask.iter().position(|&m| m == 1)?;
@@ -133,9 +136,15 @@ pub async fn resolve_locates(
     for (key, loc) in locates {
         match loc.kind {
             LocateKind::Rva => match loc.rva {
-                Some(rva) => {
-                    report.addrs.insert(key, base + rva);
-                }
+                Some(rva) => match base.checked_add(rva) {
+                    Some(addr) => {
+                        report.addrs.insert(key, addr);
+                    }
+                    // BUG-20261209-006：rva 溢出 u64 地址空间时记 note 拒绝，不回绕或 panic。
+                    None => report
+                        .notes
+                        .push(format!("{key}: rva 溢出（base={base:#x} + rva={rva:#x}）")),
+                },
                 None => report.notes.push(format!("{key}: rva 定位缺 rva 值")),
             },
             LocateKind::BytePattern => {
@@ -177,11 +186,25 @@ pub async fn resolve_locates(
         if pending.is_empty() || stalled {
             break;
         }
-        let sec_base = base + u64::from(sec.rva);
+        // BUG-20261209-006：节基址/读偏移溢出 u64 时跳过并记 note，不回绕或 panic。
+        let Some(sec_base) = base.checked_add(u64::from(sec.rva)) else {
+            report.notes.push(format!(
+                "节 {} 基址溢出（base={base:#x} + rva={:#x}）",
+                sec.name, sec.rva
+            ));
+            continue;
+        };
         let total = u64::from(sec.vsize).min(SECTION_SCAN_CAP);
         let mut carry: Vec<u8> = Vec::new();
         let mut off: u64 = 0;
         while off < total && !pending.is_empty() {
+            let Some(read_addr) = sec_base.checked_add(off) else {
+                report.notes.push(format!(
+                    "节 {} 扫描偏移溢出（sec_base={sec_base:#x} + off={off:#x}）",
+                    sec.name
+                ));
+                break;
+            };
             let want = SCAN_CHUNK.min((total - off) as u32);
             // 块读必须 CMD_TIMEOUT 包装（session read_mem/poll_events/
             // dispatch 入口同纪律）：目标停摆（挂起/死锁）时裸 await 永挂并
@@ -191,7 +214,7 @@ pub async fn resolve_locates(
             // 调用任务随之永挂——router 无外层超时）。
             let chunk = tokio::time::timeout(
                 crate::session::CMD_TIMEOUT,
-                crate::pipe::read_mem(link, sec_base + off, want),
+                crate::pipe::read_mem(link, read_addr, want),
             )
             .await;
             let buf = match chunk {
@@ -214,12 +237,19 @@ pub async fn resolve_locates(
                 }
             };
             // 窗口 = 上一块尾重叠 + 本块；窗口基址回退 carry 长度
-            let win_base = sec_base + off - carry.len() as u64;
+            let win_base = read_addr.saturating_sub(carry.len() as u64);
             let mut window = std::mem::take(&mut carry);
             window.extend_from_slice(&buf);
             pending.retain_mut(|p| {
                 if let Some(pos) = find_in(&window, &p.bytes, &p.mask) {
-                    report.addrs.insert(p.key.clone(), win_base + pos as u64);
+                    if let Some(addr) = win_base.checked_add(pos as u64) {
+                        report.addrs.insert(p.key.clone(), addr);
+                    } else {
+                        report.notes.push(format!(
+                            "{}: 命中地址溢出（win_base={win_base:#x} + pos={pos:#x}）",
+                            p.key
+                        ));
+                    }
                     false // 已命中出队
                 } else {
                     true

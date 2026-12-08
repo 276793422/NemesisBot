@@ -429,3 +429,53 @@ async fn setup_select_target_rejects_above_domain_pid() {
     .unwrap_err();
     assert!(err.contains("pid 超出有效范围"), "got: {err}");
 }
+
+/// BUG-20261209-002：急停生效中必须同时拒绝向导活体三步（select_target/snapshot/diff_window），
+/// 并放行离线/降险步（setup.status/setup.abort/detach）。
+#[tokio::test]
+async fn estop_blocks_active_setup_steps_allows_offline_steps() {
+    let (ctx, dir) = make_ctx();
+    write_config(&dir, true);
+    let estop = Arc::new(nemesis_agent::estop::EstopState::new());
+    estop.trigger();
+    let mut estopped = (*ctx.state).clone();
+    estopped.estop = Some(estop.clone());
+    let ctx_e = RequestContext {
+        session_id: ctx.session_id.clone(),
+        chat_id: ctx.chat_id.clone(),
+        workspace: ctx.workspace.clone(),
+        home: ctx.home.clone(),
+        state: Arc::new(estopped),
+        auth_method: ctx.auth_method.clone(),
+    };
+
+    for cmd in ["setup.select_target", "setup.snapshot", "setup.diff_window"] {
+        let err = call(cmd, &ctx_e, None).await.unwrap_err();
+        assert!(
+            err.contains("急停"),
+            "活体向导命令 {cmd} 应被急停闸拒绝: {err}"
+        );
+    }
+
+    // 离线与降险命令不受急停阻拦
+    assert!(call("setup.status", &ctx_e, None).await.is_ok());
+    let err_abort = call("setup.abort", &ctx_e, None).await.unwrap_err();
+    assert!(
+        !err_abort.contains("急停"),
+        "setup.abort 不应被急停阻拦: {err_abort}"
+    );
+
+    // 释放急停后 select_target 恢复进入正常参数校验
+    estop.release();
+    let err = call(
+        "setup.select_target",
+        &ctx_e,
+        Some(serde_json::json!({ "pid": 4294967297u64 })),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("pid 超出有效范围"),
+        "释放后应落回正常校验: {err}"
+    );
+}

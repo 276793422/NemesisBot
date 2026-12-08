@@ -1,9 +1,6 @@
-//! 回归锁（绿锁）：VerQueryValueW 的 pulLen 契约是**字节**
-//! 数——`/2` 修正后版本串抽取必须完好（真系统二进制对质）。
-//!
-//! 诚实边界：旧代码把字节长当 u16 元素数（from_raw_parts 读 2× 字节数，
-//! 堆越界读 UB），但平时被 NUL 提前截断掩盖——UB 无确定性红证。本锁钉住
-//! 修正不回归：真二进制抽取面完好 = 契约读法未被再次破坏。
+//! BUG-20261209-001 回归锁：VerQueryValueW 对 StringFileInfo 返回的是 UTF-16
+//! WCHAR 字符数（含终止 NUL），而非字节数；此前误除以 2 把所有版本串腰斩截断。
+//! 真系统二进制 cmd.exe 对质完整值形态。
 #![cfg(windows)]
 
 use nemesis_ziwei::verify::extract_version_resource;
@@ -21,4 +18,25 @@ fn version_resource_extraction_intact_after_len_fix() {
         "cmd.exe 版本串抽取应完好，实得键：{:?}",
         m.keys().collect::<Vec<_>>()
     );
+    if let Some(pn) = m.get("ProductName") {
+        assert!(
+            pn.contains("Windows") && pn.contains("Operating System"),
+            "ProductName 不得被腰斩截断，实得：{pn:?}"
+        );
+    }
+    if let Some(pv) = m.get("ProductVersion") {
+        let parts: Vec<&str> = pv.split('.').collect();
+        assert!(
+            parts.len() >= 4 && parts.iter().all(|s| !s.is_empty()),
+            "ProductVersion 应包含完整 4 段版本号，实得：{pv:?}"
+        );
+    }
+    if let Some(fv) = m.get("FileVersion")
+        && fv.contains('(')
+    {
+        assert!(
+            fv.contains(')'),
+            "FileVersion 括号段落不得被腰斩截断，实得：{fv:?}"
+        );
+    }
 }

@@ -1118,6 +1118,15 @@ pub async fn handle_api_internal(
         // ...}`：业务失败（项目不存在 / 非 VM 档 / 冲突清单）不是传输错误，
         // CLI 按体解析，不做状态码二值化。
         "vm_sync_status" | "vm_sync_commit" | "vm_sync_resync" => {
+            // BUG-20261209-002：对齐 WSAPI handlers/vm.rs，急停生效中拒绝 commit/resync 写操作，放行只读 vm_sync_status。
+            if matches!(cmd, "vm_sync_commit" | "vm_sync_resync")
+                && state.estop.as_ref().is_some_and(|e| e.is_engaged())
+            {
+                return Ok(Json(serde_json::json!({
+                    "status": "error",
+                    "error": "⛔ 急停（E-STOP）生效中：VM 工作副本同步（commit/resync）已冻结（先释放急停）",
+                })));
+            }
             let project = body.get("project").and_then(|v| v.as_str()).unwrap_or("");
             if project.trim().is_empty() {
                 return Ok(Json(serde_json::json!({
@@ -1138,6 +1147,22 @@ pub async fn handle_api_internal(
         // `{status: ok|error,...}`，业务失败不是传输错误。
         #[cfg(feature = "ziwei")]
         "ziwei_attach" | "ziwei_detach" | "ziwei_status" | "ziwei_invoke" | "ziwei_setup" => {
+            // BUG-20261209-002：CLI /api/internal 转发面复用同一急停活性闸，在装配检查前优先拒绝活体操作，放行 detach/status/离线向导步。
+            let is_active = matches!(cmd, "ziwei_attach" | "ziwei_invoke")
+                || (cmd == "ziwei_setup"
+                    && body
+                        .get("step")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(crate::handlers::ziwei::is_estop_blocked_setup_step));
+            if is_active
+                && let Err(error) =
+                    crate::handlers::ziwei::refuse_active_if_estopped(state.estop.as_ref())
+            {
+                return Ok(Json(serde_json::json!({
+                    "status": "error",
+                    "error": error,
+                })));
+            }
             let Some(manager) = nemesis_ziwei::session::global() else {
                 return Ok(Json(serde_json::json!({
                     "status": "error",

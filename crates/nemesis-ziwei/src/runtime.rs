@@ -24,10 +24,16 @@ pub fn callfn_args_from_slice(items: &[serde_json::Value]) -> Result<[u64; 4], S
     }
     let mut out = [0u64; 4];
     for (i, item) in items.iter().enumerate() {
-        let n = item.as_i64().ok_or_else(|| {
-            format!("args[{i}] 非整数（v1 不接受浮点/字符串/结构指针；浮点参须走后续 binary 面）")
-        })?;
-        out[i] = n as u64;
+        // BUG-20261209-006：同时接受无符号 u64（含 >i64::MAX 句柄/掩码）与有符号补码 i64。
+        let n = item
+            .as_u64()
+            .or_else(|| item.as_i64().map(|v| v as u64))
+            .ok_or_else(|| {
+                format!(
+                    "args[{i}] 非整数（v1 不接受浮点/字符串/结构指针；浮点参须走后续 binary 面）"
+                )
+            })?;
+        out[i] = n;
     }
     Ok(out)
 }

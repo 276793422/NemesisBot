@@ -449,14 +449,11 @@ pub fn recover_confirm(
     // 逐函数判定：接受且其锚全命中 → 重生锚；否则该函数保持 miss 状态。
     let mut per_function: Vec<serde_json::Value> = Vec::new();
     let mut regenerated = 0usize;
-    let mut all_recovered = true;
+    let mut all_recovered = !profile.functions.is_empty();
     for f in &profile.functions {
         let accepted = accepted_functions.iter().any(|a| a == &f.semantic);
-        let fn_anchors_ok = verdict
-            .per_anchor
-            .iter()
-            .filter(|r| r.function == f.semantic && !r.note.starts_with("bb_hash"))
-            .all(|r| r.hit);
+        // BUG-20261209-005：要求至少存在 1 条可评估非 bb_hash 锚且全命中，防空锚集合 vacuous true 误升 Active。
+        let fn_anchors_ok = fn_evaluable_anchors_all_hit(&verdict.per_anchor, &f.semantic);
         let recovered = accepted && fn_anchors_ok;
         if !recovered {
             all_recovered = false;
@@ -496,9 +493,8 @@ pub fn recover_confirm(
                 }
                 if let Some(bytes) = img.read_rva(rva, old_len) {
                     let payload: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
-                    // 规范化后比较（pattern 存储形态可能带空格）；字节未变
-                    // = 无需重生，否则未变化的锚也会被误记 regenerated。
-                    let cur = a.pattern.as_deref().map(|p| p.replace(' ', ""));
+                    // BUG-20261209-005：去全部空白并转大写再比对，防制表符/换行或小写 hex 误记 regenerated。
+                    let cur = a.pattern.as_deref().map(normalize_hex_pattern);
                     if cur.as_deref() != Some(payload.as_str()) {
                         new_payloads.push((ai, payload));
                     }
@@ -551,6 +547,42 @@ fn notes_still_stale(_p: &mut Profile) {
     // 保持 Stale（有拒绝/未命中项——诚实不猜，不给部分恢复态）
 }
 
+/// BUG-20261209-005：单函数可评估锚全命中判定（recover_confirm 与 hit_functions 单一真相源，拒绝空锚误过）。
+fn fn_evaluable_anchors_all_hit(
+    per_anchor: &[nemesis_ziwei_rev::recover::AnchorRescan],
+    semantic: &str,
+) -> bool {
+    let mut evaluable = 0usize;
+    for r in per_anchor
+        .iter()
+        .filter(|r| r.function == semantic && !r.note.starts_with("bb_hash"))
+    {
+        evaluable += 1;
+        if !r.hit {
+            return false;
+        }
+    }
+    evaluable > 0
+}
+
+fn normalize_hex_pattern(pat: &str) -> String {
+    pat.split_whitespace()
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+fn hit_functions_from_rescan(
+    per_anchor: &[nemesis_ziwei_rev::recover::AnchorRescan],
+) -> Vec<String> {
+    let mut candidates: Vec<String> = per_anchor.iter().map(|r| r.function.clone()).collect();
+    candidates.sort();
+    candidates.dedup();
+    candidates
+        .into_iter()
+        .filter(|semantic| fn_evaluable_anchors_all_hit(per_anchor, semantic))
+        .collect()
+}
+
 /// 全部锚命中的函数语义名（CLI confirm 缺省 accept 集；窄门面——bot 不摸 rev）。
 pub fn hit_functions(
     store: &ProfileStore,
@@ -561,15 +593,8 @@ pub fn hit_functions(
     let file = std::fs::read(exe_path).map_err(|e| format!("读取目标 exe：{e}"))?;
     let lites: Vec<AnchorLite> = anchors.anchors.iter().map(anchor_to_lite).collect();
     let verdict = rescan(&file, &lites)?;
-    let mut fns: Vec<String> = verdict
-        .per_anchor
-        .iter()
-        .filter(|r| r.hit)
-        .map(|r| r.function.clone())
-        .collect();
-    fns.sort();
-    fns.dedup();
-    Ok(fns)
+    // BUG-20261209-005：与 recover_confirm 共用全命中判定，部分命中的函数不再冒充全部锚命中。
+    Ok(hit_functions_from_rescan(&verdict.per_anchor))
 }
 
 /// profile::Anchor → rev::AnchorLite 中性映射。
@@ -682,6 +707,39 @@ pub fn extract_version_resource(_exe_path: &Path) -> BTreeMap<String, String> {
     BTreeMap::new()
 }
 
+/// BUG-20261209-001：按字节区间校验 VerQueryValueW 返回指针归属与边界，避免对齐与越界 UB。
+#[cfg(any(windows, test))]
+fn slice_in_buf(buf: &[u8], ptr: *const std::ffi::c_void, byte_len: usize) -> Option<&[u8]> {
+    if ptr.is_null() {
+        return None;
+    }
+    let base = buf.as_ptr() as usize;
+    let addr = ptr as usize;
+    let off = addr.checked_sub(base)?;
+    let end = off.checked_add(byte_len)?;
+    buf.get(off..end)
+}
+
+/// BUG-20261209-001：VerQueryValueW 对 StringFileInfo 返回 WCHAR 数（含 NUL）而非字节数，按 u16 单元解码。
+#[cfg(any(windows, test))]
+fn decode_utf16_in_buf(
+    buf: &[u8],
+    ptr: *const std::ffi::c_void,
+    wchar_len: usize,
+) -> Option<String> {
+    let byte_len = wchar_len.checked_mul(2)?;
+    let raw = slice_in_buf(buf, ptr, byte_len)?;
+    let mut units = Vec::with_capacity(wchar_len);
+    for chunk in raw.chunks_exact(2) {
+        let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
 #[cfg(windows)]
 fn extract_version_resource_win(exe_path: &Path) -> Option<BTreeMap<String, String>> {
     use std::ffi::c_void;
@@ -724,7 +782,7 @@ fn extract_version_resource_win(exe_path: &Path) -> Option<BTreeMap<String, Stri
         {
             return None;
         }
-        // Translation 表 → 主语言码页
+        // Translation 表 → 主语言码页（VarFileInfo\Translation 的 puLen 单位为字节，至少 4B）
         let mut tr_ptr: *mut c_void = std::ptr::null_mut();
         let mut tr_len = 0u32;
         let tr_query = wide("\\VarFileInfo\\Translation");
@@ -738,8 +796,10 @@ fn extract_version_resource_win(exe_path: &Path) -> Option<BTreeMap<String, Stri
         {
             return None;
         }
-        let tr = std::slice::from_raw_parts(tr_ptr as *const u16, 2);
-        let lang = std::format!("{:04x}{:04x}", tr[0], tr[1]);
+        let tr_bytes = slice_in_buf(&data, tr_ptr, 4)?;
+        let lang_id = u16::from_le_bytes([tr_bytes[0], tr_bytes[1]]);
+        let cp_id = u16::from_le_bytes([tr_bytes[2], tr_bytes[3]]);
+        let lang = std::format!("{lang_id:04x}{cp_id:04x}");
 
         let mut out = BTreeMap::new();
         for key in [
@@ -759,16 +819,10 @@ fn extract_version_resource_win(exe_path: &Path) -> Option<BTreeMap<String, Stri
                 &mut s_len,
             ) != 0
                 && s_len > 0
+                && let Some(value) = decode_utf16_in_buf(&data, s_ptr, s_len as usize)
+                && !value.is_empty()
             {
-                // Win32 契约：VerQueryValueW 的 pulLen 是**字节**数
-                // （此前直接当 u16 元素数用——from_raw_parts
-                // 读 2× 字节数，堆越界读正式 UB；平时靠 NUL 提前截断掩盖）。
-                let w = std::slice::from_raw_parts(s_ptr as *const u16, s_len as usize / 2);
-                let end = w.iter().position(|&c| c == 0).unwrap_or(w.len());
-                let value = String::from_utf16_lossy(&w[..end]);
-                if !value.is_empty() {
-                    out.insert(key.to_string(), value);
-                }
+                out.insert(key.to_string(), value);
             }
         }
         Some(out)
