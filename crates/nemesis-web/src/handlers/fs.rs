@@ -515,7 +515,9 @@ impl FsHandler {
     }
 
     /// 在 workspace 内做 `@` 前缀补全（同步有界遍历；deadline 兜底）。
-    fn complete_path_in(&self, workspace: &str, prefix: &str) -> Result<serde_json::Value, String> {
+    /// 不持实例状态——关联函数形态，供 spawn_blocking 闭包直接调用
+    /// （BUG-20261208-056：遍历移出 async worker）。
+    fn complete_path_in(workspace: &str, prefix: &str) -> Result<serde_json::Value, String> {
         let root = PathBuf::from(workspace);
         if !root.is_dir() {
             return Err(format!("workspace not found: {}", workspace));
@@ -589,12 +591,7 @@ impl FsHandler {
     /// 列出 workspace 内目录树。`path` 为工作区相对路径（空=根），
     /// 禁绝对路径与 `..` 逃逸；`depth` 钳到 [`MAX_TREE_DEPTH`]；条目总数
     /// 钳到 [`MAX_TREE_ENTRIES`]（含子层），到限 `truncated: true`。
-    fn tree_in(
-        &self,
-        workspace: &str,
-        path: &str,
-        depth: usize,
-    ) -> Result<serde_json::Value, String> {
+    fn tree_in(workspace: &str, path: &str, depth: usize) -> Result<serde_json::Value, String> {
         let root = PathBuf::from(workspace);
         if !root.is_dir() {
             return Err(format!("workspace not found: {}", workspace));
@@ -761,7 +758,15 @@ impl ModuleHandler for FsHandler {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                Ok(Some(self.complete_path_in(&workspace, &prefix)?))
+                // BUG-20261208-056：有界遍历（1s deadline / 2 万条目上限）
+                // 是同步盘 IO，移出 async worker 线程。
+                let v = tokio::task::spawn_blocking({
+                    let ws = workspace.clone();
+                    move || Self::complete_path_in(&ws, &prefix)
+                })
+                .await
+                .map_err(|e| format!("fs.complete_path task join failed: {e}"))??;
+                Ok(Some(v))
             }
             // 目录树（懒展开 = 前端点目录再查子层，depth=1 即一层）。
             "tree" => {
@@ -776,7 +781,14 @@ impl ModuleHandler for FsHandler {
                     .and_then(|d| d.get("depth"))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(3) as usize;
-                Ok(Some(self.tree_in(&workspace, &path, depth)?))
+                // BUG-20261208-056：目录树遍历是同步盘 IO，移出 async worker。
+                let v = tokio::task::spawn_blocking({
+                    let ws = workspace.clone();
+                    move || Self::tree_in(&ws, &path, depth)
+                })
+                .await
+                .map_err(|e| format!("fs.tree task join failed: {e}"))??;
+                Ok(Some(v))
             }
             // 文件链接打开（问题 2）：目录→文件管理器；白名单扩展名→默认
             // 应用；其余→文件管理器定位（不点击执行）。main_workspace 用
@@ -786,26 +798,35 @@ impl ModuleHandler for FsHandler {
             "open" => {
                 let raw = path_arg(data.as_ref()).to_string();
                 let main_workspace = require_workspace(ctx)?.to_string();
-                let t = resolve_click_target(&workspace, &main_workspace, &raw)?;
-                let out = if t.is_dir {
-                    shell_open::open_dir(&t.path)?;
-                    serde_json::json!({
-                        "kind": "dir", "action": "open", "path": t.path.display().to_string(),
-                        "exists": t.exists,
-                    })
-                } else if is_openable_extension(&t.path) {
-                    shell_open::open_file_default(&t.path)?;
-                    serde_json::json!({
-                        "kind": "file", "action": "open", "path": t.path.display().to_string(),
-                        "exists": t.exists,
-                    })
-                } else {
-                    shell_open::reveal_file(&t.path)?;
-                    serde_json::json!({
-                        "kind": "file", "action": "reveal", "path": t.path.display().to_string(),
-                        "exists": t.exists,
-                    })
-                };
+                // BUG-20261208-056：目标解析（盘上 metadata 遍历）+ shell
+                // 动作是同步面，移出 async worker 线程。
+                let out = tokio::task::spawn_blocking({
+                    let ws = workspace.clone();
+                    move || -> Result<serde_json::Value, String> {
+                        let t = resolve_click_target(&ws, &main_workspace, &raw)?;
+                        if t.is_dir {
+                            shell_open::open_dir(&t.path)?;
+                            Ok(serde_json::json!({
+                                "kind": "dir", "action": "open", "path": t.path.display().to_string(),
+                                "exists": t.exists,
+                            }))
+                        } else if is_openable_extension(&t.path) {
+                            shell_open::open_file_default(&t.path)?;
+                            Ok(serde_json::json!({
+                                "kind": "file", "action": "open", "path": t.path.display().to_string(),
+                                "exists": t.exists,
+                            }))
+                        } else {
+                            shell_open::reveal_file(&t.path)?;
+                            Ok(serde_json::json!({
+                                "kind": "file", "action": "reveal", "path": t.path.display().to_string(),
+                                "exists": t.exists,
+                            }))
+                        }
+                    }
+                })
+                .await
+                .map_err(|e| format!("fs.open task join failed: {e}"))??;
                 Ok(Some(out))
             }
             // 右键菜单「打开所在目录」（reveal 语义，2026-11-13）：与
@@ -817,20 +838,29 @@ impl ModuleHandler for FsHandler {
             "reveal" => {
                 let raw = path_arg(data.as_ref()).to_string();
                 let main_workspace = require_workspace(ctx)?.to_string();
-                let t = resolve_click_target(&workspace, &main_workspace, &raw)?;
-                let out = if t.is_dir {
-                    shell_open::open_dir(&t.path)?;
-                    serde_json::json!({
-                        "kind": "dir", "action": "open", "path": t.path.display().to_string(),
-                        "exists": t.exists,
-                    })
-                } else {
-                    shell_open::reveal_file(&t.path)?;
-                    serde_json::json!({
-                        "kind": "file", "action": "reveal", "path": t.path.display().to_string(),
-                        "exists": t.exists,
-                    })
-                };
+                // BUG-20261208-056：同 open 臂——解析 + shell 动作移出
+                // async worker 线程。
+                let out = tokio::task::spawn_blocking({
+                    let ws = workspace.clone();
+                    move || -> Result<serde_json::Value, String> {
+                        let t = resolve_click_target(&ws, &main_workspace, &raw)?;
+                        if t.is_dir {
+                            shell_open::open_dir(&t.path)?;
+                            Ok(serde_json::json!({
+                                "kind": "dir", "action": "open", "path": t.path.display().to_string(),
+                                "exists": t.exists,
+                            }))
+                        } else {
+                            shell_open::reveal_file(&t.path)?;
+                            Ok(serde_json::json!({
+                                "kind": "file", "action": "reveal", "path": t.path.display().to_string(),
+                                "exists": t.exists,
+                            }))
+                        }
+                    }
+                })
+                .await
+                .map_err(|e| format!("fs.reveal task join failed: {e}"))??;
                 Ok(Some(out))
             }
             // 纯决策面（不 spawn——reveal 会弹窗，复制路径等只需要
@@ -840,7 +870,14 @@ impl ModuleHandler for FsHandler {
             "resolve" => {
                 let raw = path_arg(data.as_ref()).to_string();
                 let main_workspace = require_workspace(ctx)?.to_string();
-                let t = resolve_click_target(&workspace, &main_workspace, &raw)?;
+                // BUG-20261208-056：目标解析含盘上 metadata IO，移出
+                // async worker 线程。
+                let t = tokio::task::spawn_blocking({
+                    let ws = workspace.clone();
+                    move || resolve_click_target(&ws, &main_workspace, &raw)
+                })
+                .await
+                .map_err(|e| format!("fs.resolve task join failed: {e}"))??;
                 Ok(Some(serde_json::json!({
                     "path": t.path.display().to_string(),
                     "kind": if t.is_dir { "dir" } else { "file" },

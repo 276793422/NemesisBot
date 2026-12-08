@@ -31,10 +31,7 @@ fn setup_workspace() -> TempDir {
 }
 
 fn complete(ws: &TempDir, prefix: &str) -> (Vec<String>, bool) {
-    let h = FsHandler::new();
-    let v = h
-        .complete_path_in(ws.path().to_str().unwrap(), prefix)
-        .unwrap();
+    let v = FsHandler::complete_path_in(ws.path().to_str().unwrap(), prefix).unwrap();
     let paths = v["paths"]
         .as_array()
         .unwrap()
@@ -113,20 +110,14 @@ fn test_cap_twenty_and_truncated_flag() {
     for i in 0..25 {
         std::fs::write(many.join(format!("f{:02}.txt", i)), "x").unwrap();
     }
-    let h = FsHandler::new();
-    let v = h
-        .complete_path_in(ws.path().to_str().unwrap(), "many/")
-        .unwrap();
+    let v = FsHandler::complete_path_in(ws.path().to_str().unwrap(), "many/").unwrap();
     assert_eq!(v["paths"].as_array().unwrap().len(), MAX_COMPLETIONS);
     assert!(v["truncated"].as_bool().unwrap());
 }
 
 #[test]
 fn test_nonexistent_workspace_errors() {
-    let h = FsHandler::new();
-    let err = h
-        .complete_path_in("Z:/definitely/not/here", "x")
-        .unwrap_err();
+    let err = FsHandler::complete_path_in("Z:/definitely/not/here", "x").unwrap_err();
     assert!(err.contains("workspace not found"), "{}", err);
 }
 
@@ -261,9 +252,7 @@ fn test_module_name() {
 // fs.tree 目录树（懒展开 / 忽略表 / 500 上限 / 越权拒绝）
 
 fn tree(ws: &TempDir, path: &str, depth: u64) -> serde_json::Value {
-    let h = FsHandler::new();
-    h.tree_in(ws.path().to_str().unwrap(), path, depth as usize)
-        .unwrap()
+    FsHandler::tree_in(ws.path().to_str().unwrap(), path, depth as usize).unwrap()
 }
 
 /// 根层列出：忽略表同补全（node_modules/logs 不可）、目录在前文件在后、
@@ -341,20 +330,19 @@ fn tree_lazy_expand_subdir() {
 #[test]
 fn tree_rejects_traversal_and_missing() {
     let ws = setup_workspace();
-    let h = FsHandler::new();
     let ws_str = ws.path().to_str().unwrap();
 
     for bad in ["../outside", "src/../../..", ".."] {
-        let err = h.tree_in(ws_str, bad, 1).unwrap_err();
+        let err = FsHandler::tree_in(ws_str, bad, 1).unwrap_err();
         assert!(err.contains("越出 workspace"), "bad={bad} err={err}");
     }
-    let err = h.tree_in(ws_str, "src/../..//etc", 1).unwrap_err();
+    let err = FsHandler::tree_in(ws_str, "src/../..//etc", 1).unwrap_err();
     assert!(err.contains("越出 workspace"), "{err}");
 
-    let err = h.tree_in(ws_str, "no_such_dir", 1).unwrap_err();
+    let err = FsHandler::tree_in(ws_str, "no_such_dir", 1).unwrap_err();
     assert!(err.contains("目录不存在"), "{err}");
 
-    let err = h.tree_in("Z:/definitely/not/here", "", 1).unwrap_err();
+    let err = FsHandler::tree_in("Z:/definitely/not/here", "", 1).unwrap_err();
     assert!(err.contains("workspace not found"), "{err}");
 }
 
@@ -365,22 +353,21 @@ fn tree_rejects_traversal_and_missing() {
 #[test]
 fn tree_rejects_absolute_paths() {
     let ws = setup_workspace();
-    let h = FsHandler::new();
     let ws_str = ws.path().to_str().unwrap();
 
     if cfg!(windows) {
         for bad in ["C:/Windows", "C:\\Windows", "c:/windows/system32"] {
-            let err = h.tree_in(ws_str, bad, 1).unwrap_err();
+            let err = FsHandler::tree_in(ws_str, bad, 1).unwrap_err();
             assert!(err.contains("越出 workspace"), "bad={bad} err={err}");
         }
     } else {
         // Unix 同形态输入按相对路径处理（诚实报目录不存在，不越界）。
-        let err = h.tree_in(ws_str, "C:/Windows", 1).unwrap_err();
+        let err = FsHandler::tree_in(ws_str, "C:/Windows", 1).unwrap_err();
         assert!(err.contains("目录不存在"), "{err}");
     }
 
     // 相对合法输入不受纵深闸影响（join 恒在 root 下）。
-    let v = h.tree_in(ws_str, "src", 1).unwrap();
+    let v = FsHandler::tree_in(ws_str, "src", 1).unwrap();
     assert_eq!(v["path"], "src");
     assert_eq!(v["entries"].as_array().unwrap().len(), 2);
 }
@@ -1350,10 +1337,8 @@ fn complete_path_skips_link_dir_recursion() {
 
     make_dir_link(&outside, &ws.join("linked"));
 
-    let h = FsHandler::new();
-    let v = h
-        .complete_path_in(ws.to_str().unwrap(), "l")
-        .expect("complete_path must succeed");
+    let v =
+        FsHandler::complete_path_in(ws.to_str().unwrap(), "l").expect("complete_path must succeed");
     let paths: Vec<String> = v["paths"]
         .as_array()
         .unwrap()
@@ -1383,8 +1368,7 @@ fn tree_rejects_link_dir_entry() {
 
     make_dir_link(&outside, &ws.join("linked"));
 
-    let h = FsHandler::new();
-    let err = h.tree_in(ws.to_str().unwrap(), "linked", 2).unwrap_err();
+    let err = FsHandler::tree_in(ws.to_str().unwrap(), "linked", 2).unwrap_err();
     assert!(err.contains("符号链接"), "链接目录入口必须诚实拒绝: {err}");
     // ws 层列出时链接条目照常可见（列名合法，只是不透读不跟入）。
     let v = tree(&tmp, "ws", 1);
