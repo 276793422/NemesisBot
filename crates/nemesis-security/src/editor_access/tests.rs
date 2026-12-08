@@ -231,13 +231,32 @@ fn unc_roots_and_targets() {
 
 #[test]
 fn no_roots_injected_fails_safe() {
-    // roots 未注入(gateway 未装配)→ 写删族一律 outside → fail-safe 回落。
+    // roots 未注入(gateway 未装配)或清零 → 写删族无论绝对/相对路径一律 outside → fail-safe 回落。
+    // BUG-20261208-072：相对路径不得在 roots 为空时提前返回 inside。
     let s = EditorAccessState::new();
     s.set_flags(true, false);
-    assert_eq!(
-        s.evaluate(OperationType::FileWrite, "d:/workspace/x.txt"),
-        None
+    for op in WRITE_DELETE {
+        assert_eq!(s.evaluate(*op, "d:/workspace/x.txt"), None, "{op:?} abs");
+        assert_eq!(s.evaluate(*op, "src/main.rs"), None, "{op:?} rel");
+    }
+    let gate = s.fence_gate();
+    assert!(
+        !gate("src/main.rs", true),
+        "roots 未注入时围栏闸对相对路径写删必须返回 false"
     );
+
+    // 显式清空（含纯空白过滤后为空）同效。
+    s.set_workspace_roots(vec!["   ".to_string()]);
+    assert_eq!(s.evaluate(OperationType::FileWrite, "src/main.rs"), None);
+
+    // 红证对照：注入合法 root 后同一相对路径立即恢复 inside 放行。
+    s.set_workspace_roots(vec![ROOT.to_string()]);
+    let (decision, _, policy) = s
+        .evaluate(OperationType::FileWrite, "src/main.rs")
+        .expect("注入 root 后相对路径必须恢复短路放行");
+    assert_eq!(decision, SecurityDecision::Allowed);
+    assert_eq!(policy, "editor_access:full");
+    assert!(gate("src/main.rs", true));
 }
 
 // ---------------------------------------------------------------------------

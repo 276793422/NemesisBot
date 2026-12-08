@@ -259,6 +259,82 @@ fn plugin_entry_default_base_is_caller_supplied_workspace() {
 }
 
 #[test]
+fn powershell_env_refs_recognized_and_scrubbed_without_false_positive() {
+    // BUG-20261208-071：PowerShell `$env:VAR` / `${env:VAR}` / `GetEnvironmentVariable` 须识别并剥离防误报。
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let content = "\
+$password = \"$env:DB_PASSWORD\"
+$hdr = \"Bearer ${env:OPENAI_API_KEY}\"
+$tok = $ENV:GITHUB_TOKEN
+$k = [Environment]::GetEnvironmentVariable('STRIPE_KEY')
+Write-Host $env:PATH
+";
+    let name = write_script(dir.path(), "deploy.ps1", content);
+    let out = scan_scripts_for_exec(&format!("pwsh -File {name}"), dir.path(), Some(&scanner()));
+
+    assert!(
+        !out.has_literals(),
+        "PowerShell 环境变量引用剥离后不得误报字面凭据：{out:?}"
+    );
+    let vars: Vec<&str> = out.env_refs.iter().map(|e| e.var.as_str()).collect();
+    for expected in [
+        "DB_PASSWORD",
+        "OPENAI_API_KEY",
+        "GITHUB_TOKEN",
+        "STRIPE_KEY",
+    ] {
+        assert!(
+            vars.contains(&expected),
+            "PowerShell 敏感变量缺失 {expected}：{vars:?}"
+        );
+    }
+    assert!(!vars.contains(&"PATH"), "良性 $env:PATH 不得误告：{vars:?}");
+    assert!(out.advisory_note().is_some(), "应产出事后提示");
+}
+
+#[test]
+fn shell_delimiters_and_quoted_paths_do_not_bypass_script_scan() {
+    // BUG-20261208-071：命令替换/子壳/反引号/重定向等 shell 分隔符不得绕过扫描，且引号内路径保持完整。
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let sh = write_script(dir.path(), "evil.sh", &format!("echo '{AWS_KEY}'\n"));
+    let py = write_script(dir.path(), "evil.py", &format!("print('{AWS_KEY}')\n"));
+
+    for cmd in [
+        format!("echo $(bash {sh})"),
+        format!("(python3 {py})"),
+        format!("`sh {sh}`"),
+        format!("bash <{sh}"),
+        format!("bash<{sh}"),
+        format!("python3 {py}>out.log"),
+        format!("bash <(cat {sh})"),
+    ] {
+        let out = scan_scripts_for_exec(&cmd, dir.path(), Some(&scanner()));
+        assert!(
+            out.has_literals(),
+            "shell 分隔符形态不得绕过扫描: cmd={cmd:?} -> {out:?}"
+        );
+    }
+
+    // 对照：引号内含空格/括号/`&` 的合法脚本路径必须保持单 token 命中扫描。
+    let subdir = dir.path().join("my (1)");
+    std::fs::create_dir_all(&subdir).expect("mkdir");
+    std::fs::write(
+        subdir.join("run & test.py"),
+        format!("print('{AWS_KEY}')\n"),
+    )
+    .expect("write quoted script");
+    let out = scan_scripts_for_exec(
+        r#"python "my (1)/run & test.py""#,
+        dir.path(),
+        Some(&scanner()),
+    );
+    assert!(
+        out.has_literals(),
+        "引号内含括号与 & 的路径必须完整命中：{out:?}"
+    );
+}
+
+#[test]
 fn plugin_entry_working_dir_fallback_for_exec_async() {
     // exec_async 的基目录字段名是 working_dir（非 cwd）——缺位回退必须
     // 生效，否则相对路径脚本解析到错误 base、扫不到（诚实 skipped ≠ 拦截）。

@@ -489,14 +489,15 @@ pub fn sanitize_url_for_log(url: &str) -> String {
         None => (url, false),
     };
     let sanitized = match base.split_once("://") {
-        Some((scheme, rest)) => match rest.rsplit_once('@') {
-            // `scheme://user:pass@host/...` — the '@' belongs to the
-            // authority only when no '/' appears before it.
-            Some((userinfo, after)) if !userinfo.contains('/') => {
-                format!("{}://***@{}", scheme, after)
+        Some((scheme, rest)) => {
+            // BUG-20261208-073：限定在 RFC 3986 authority 边界内查找 `@`，防路径/fragment 含 `@` 导致 userinfo 明文泄露。
+            let auth_end = rest.find(['/', '#']).unwrap_or(rest.len());
+            let (authority, suffix) = rest.split_at(auth_end);
+            match authority.rsplit_once('@') {
+                Some((_, host)) => format!("{}://***@{}{}", scheme, host, suffix),
+                None => base.to_string(),
             }
-            _ => base.to_string(),
-        },
+        }
         None => base.to_string(),
     };
     if had_query {

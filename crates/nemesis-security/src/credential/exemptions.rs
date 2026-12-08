@@ -161,7 +161,41 @@ pub(crate) fn is_screaming_vocab_placeholder(value: &str) -> bool {
 /// 与尖括号占位（`"<your-password-here>"`）。刻意用**对**而非裸模板字符：
 /// `pa$$word` 类真实口令含 `$` 但无 `${`…`}` 对，不受影响。
 pub(crate) fn is_template_placeholder_pair(value: &str) -> bool {
-    (value.contains("${") && value.contains('}')) || (value.contains('<') && value.contains('>'))
+    // BUG-20261208-070：收紧为整值成对包裹且有序闭合，防强口令因逆序/内嵌符号误豁免。
+    let v = value.trim();
+    if let Some(rest) = v.strip_prefix("${") {
+        if !rest.ends_with('}') {
+            return false;
+        }
+        let mut depth = 1usize;
+        let bytes = rest.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if i + 1 != bytes.len() {
+                            return false;
+                        }
+                        let inner = &rest[..i];
+                        return inner.bytes().any(|c| c.is_ascii_alphanumeric());
+                    }
+                }
+                _ => {}
+            }
+        }
+        return false;
+    }
+    if let Some(inner) = v.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+        let inner = inner.trim();
+        return !inner.is_empty()
+            && inner.bytes().any(|b| b.is_ascii_alphanumeric())
+            && inner.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b' ' | b'/' | b':')
+            });
+    }
+    false
 }
 
 /// 教程复合词表（secret_assignment 引号值段豁免用，2026-11-11 三次横扫
@@ -267,21 +301,22 @@ pub(crate) fn is_placeholder_db_credential(matched: &str) -> bool {
         Some((_, r)) => r,
         None => return false,
     };
-    let cred = match rest.rsplit_once('@') {
+    // BUG-20261208-070：仅在 RFC 3986 authority 边界内切分 userinfo，且只按密码段判占位。
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let cred = match authority.rsplit_once('@') {
         Some((c, _)) => c,
         None => return false,
     };
-    let (user, pass) = match cred.split_once(':') {
+    let (_user, pass) = match cred.split_once(':') {
         Some((u, p)) => (u, p),
         None => (cred, ""),
     };
-    if is_template_placeholder_pair(user) || is_template_placeholder_pair(pass) {
-        return true;
-    }
     if pass.is_empty() {
         return true;
     }
-    is_screaming_placeholder(pass) || is_canonical_placeholder_pass(pass)
+    is_template_placeholder_pair(pass)
+        || is_screaming_placeholder(pass)
+        || is_canonical_placeholder_pass(pass)
 }
 
 /// basic_auth 占位符/散文豁免单一真相源（2026-11-11 二次横扫批，目标设备
@@ -378,10 +413,10 @@ pub(crate) fn is_pem_illustration(content: &str, match_end: usize) -> bool {
 /// 泄漏 → 豁免。真实 SA JSON 的 private_key 恒为完整 PEM 体（~1600 字符
 /// base64）→ 照常拦截。
 pub(crate) fn is_template_service_account_json(content: &str) -> bool {
-    match content.find("-----BEGIN") {
-        None => true,
-        Some(pos) => is_pem_illustration(content, pos),
-    }
+    // BUG-20261208-070：遍历全部 PEM 标记，任一处存在真实私钥体即不可豁免。
+    content
+        .match_indices("-----BEGIN")
+        .all(|(pos, _)| is_pem_illustration(content, pos))
 }
 
 /// 末对引号内值段提取（`"private_key_id": "0000…"` / `password = "x"`

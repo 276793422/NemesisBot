@@ -206,10 +206,14 @@ impl EditorAccessState {
         if norm == "~" || norm.starts_with("~/") || norm.split('/').any(|seg| seg == "..") {
             return false;
         }
+        // BUG-20261208-072：roots 为空时须先于相对路径分支 fail-safe 判 outside。
+        let roots = self.workspace_roots.read();
+        if roots.is_empty() {
+            return false;
+        }
         if !is_absolute_normalized(norm) {
             return true;
         }
-        let roots = self.workspace_roots.read();
         roots
             .iter()
             .any(|r| norm == r || norm.starts_with(&format!("{}/", r)))

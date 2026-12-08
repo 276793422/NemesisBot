@@ -695,3 +695,29 @@ fn sanitize_url_log_path_at_sign_is_not_userinfo() {
         "https://example.com/u@a/resource"
     );
 }
+
+#[test]
+fn sanitize_url_log_masks_userinfo_when_path_or_fragment_has_at() {
+    // BUG-20261208-073：authority 内 `@` 与路径/fragment 内 `@` 共存时，userinfo 必须脱敏且不破坏 host/路径。
+    assert_eq!(
+        sanitize_url_for_log("https://user:hunter2@registry.npmjs.org/@scope/pkg"),
+        "https://***@registry.npmjs.org/@scope/pkg"
+    );
+    assert_eq!(
+        sanitize_url_for_log("https://user:hunter2@example.com/u@a/resource?key=k"),
+        "https://***@example.com/u@a/resource?<redacted>"
+    );
+    assert_eq!(
+        sanitize_url_for_log("https://user:p@ss@registry.npmjs.org/@scope/pkg"),
+        "https://***@registry.npmjs.org/@scope/pkg"
+    );
+    assert_eq!(
+        sanitize_url_for_log("https://user:hunter2@example.com#section@1"),
+        "https://***@example.com#section@1"
+    );
+    // 对照：无 userinfo 仅 fragment 含 `@` 时不得误掩 host。
+    assert_eq!(
+        sanitize_url_for_log("https://example.com#email@domain.com"),
+        "https://example.com#email@domain.com"
+    );
+}
