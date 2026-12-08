@@ -1022,6 +1022,7 @@ impl AgentLoop {
             // because join_all preserves iteration order. `tool_duration`
             // carries the REAL per-task wall time (measured in the pool),
             // not this near-zero clone.
+            let effective_model = self.effective_model(instance);
             let (result, tool_duration_ms) = if let Some(ref pc) = precomputed {
                 let p = &pc[batch_idx];
                 if p.validation_failed {
@@ -1031,10 +1032,10 @@ impl AgentLoop {
                         &context.session_key,
                         crate::session_stats::StatCounter::ValidationFailures,
                     );
-                    self.record_tool_validation_stats(true);
+                    self.record_tool_validation_stats(&effective_model, true);
                 } else {
                     st.validation_failures = 0;
-                    self.record_tool_validation_stats(false);
+                    self.record_tool_validation_stats(&effective_model, false);
                 }
                 (p.result.clone(), p.duration_ms)
             } else {
@@ -1052,8 +1053,10 @@ impl AgentLoop {
                     // 在 vision=no 的模型面前零 IO 拒绝（注册点
                     // vision_gated_image_tool_refusal；并行批不含图片工具，
                     // 无需并行臂）。
+                    // BUG-20261208-074：按实效模型解析 vision。
                     super::tool_dispatch::vision_gated_image_tool_refusal(
-                        self.current_vision().supported,
+                        self.current_vision_override(instance.detached_model_name().as_deref())
+                            .supported,
                         &tc.name,
                     )
                 }) {
@@ -1072,7 +1075,7 @@ impl AgentLoop {
                     None => match self.check_tool_args(tc).await {
                         crate::args_validator::Outcome::Valid => {
                             st.validation_failures = 0;
-                            self.record_tool_validation_stats(false);
+                            self.record_tool_validation_stats(&effective_model, false);
                             // (Phase 5 图像工具层) 每次串行分派前清图片槽：
                             // 上一次调用的残留（工具 push 后守卫前中断的边角）
                             // 不得泄进本次 tool 轮。取图在 apply_tool_guards。
@@ -1084,7 +1087,7 @@ impl AgentLoop {
                         }
                         crate::args_validator::Outcome::Fixed(fixed_args) => {
                             st.validation_failures = 0;
-                            self.record_tool_validation_stats(false);
+                            self.record_tool_validation_stats(&effective_model, false);
                             info!(
                                 "[AgentLoop] Auto-fixed args for tool '{}' (id={})",
                                 tc.name, tc.id
@@ -1106,7 +1109,7 @@ impl AgentLoop {
                                 &context.session_key,
                                 crate::session_stats::StatCounter::ValidationFailures,
                             );
-                            self.record_tool_validation_stats(true);
+                            self.record_tool_validation_stats(&effective_model, true);
                             warn!(
                                 "[AgentLoop] Arg validation failed for tool '{}' (id={}, class={}): {}",
                                 tc.name, tc.id, class, message

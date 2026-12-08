@@ -1987,12 +1987,18 @@ pub async fn handle_cluster_continuation<T: ToolLookup>(
             // 升档只影响下一迭代请求的 max_tokens；本轮已截断正文照常入
             // 对话续写（已有半截不丢）。升不了档（到顶）= 维持现档继续，
             // iteration 预算照旧兜底。
-            let next = (effective_cap * 2).max(crate::r#loop::length_escalation::ESCALATION_FLOOR);
-            if cap_escalations < MAX_CAP_ESCALATIONS && next <= max_tokens_ceiling {
+            // BUG-20261208-075：同源封顶钳至 wire u32::MAX 并用 checked_mul 防翻倍溢出与虚升档。
+            let effective_ceiling = max_tokens_ceiling.min(u32::MAX as u64);
+            if let Some(next) = effective_cap
+                .checked_mul(2)
+                .map(|n| n.max(crate::r#loop::length_escalation::ESCALATION_FLOOR))
+                && cap_escalations < MAX_CAP_ESCALATIONS
+                && next <= effective_ceiling
+            {
                 cap_escalations += 1;
                 warn!(
                     "[Continuation] task {task_id} 续写撞 max_tokens 顶（{effective_cap}），\
-                     翻倍至 {next} 续写（第 {cap_escalations}/{MAX_CAP_ESCALATIONS} 次升档，封顶 {max_tokens_ceiling}）"
+                     翻倍至 {next} 续写（第 {cap_escalations}/{MAX_CAP_ESCALATIONS} 次升档，封顶 {effective_ceiling}）"
                 );
                 effective_cap = next;
             }

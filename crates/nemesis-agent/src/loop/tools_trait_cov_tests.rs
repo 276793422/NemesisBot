@@ -121,9 +121,9 @@ fn record_tool_validation_stats_persists_rows() {
 
     let mut al = AgentLoop::new(Box::new(CovMcpProvider), cov_config());
     al.data_store = Some(ds.clone());
-    al.record_tool_validation_stats(true);
-    al.record_tool_validation_stats(false);
-    al.record_tool_validation_stats(false);
+    al.record_tool_validation_stats("test-model", true);
+    al.record_tool_validation_stats("test-model", false);
+    al.record_tool_validation_stats("test-model", false);
 
     let health = ds.query_model_tool_health(1).unwrap();
     assert_eq!(health.len(), 1, "one model row: {health:?}");
@@ -136,7 +136,7 @@ fn record_tool_validation_stats_persists_rows() {
 #[test]
 fn record_tool_validation_stats_without_store_is_noop() {
     let al = AgentLoop::new(Box::new(CovMcpProvider), cov_config());
-    al.record_tool_validation_stats(true);
+    al.record_tool_validation_stats("test-model", true);
 }
 
 // ---------------------------------------------------------------------------

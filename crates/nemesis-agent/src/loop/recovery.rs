@@ -185,7 +185,9 @@ impl AgentLoop {
         let first_call_start = std::time::Instant::now();
         // ②A：首捕同样包超时——挂死连接不再无限等（cancel/estop 臂
         // 仍然可打断超时等待，语义只增不减）。
-        let first_call_timeout = self.current_provider_call_timeout_secs();
+        // BUG-20261208-074：按本轮实效模型解析外层超时，保证 detached 覆盖模型超时阶梯成立。
+        let first_call_timeout =
+            self.current_provider_call_timeout_secs_override(Some(active_model));
         let chat_result = tokio::select! {
             result = self.chat_call_escalating(
                 first_call_timeout,
@@ -868,7 +870,7 @@ impl AgentLoop {
             // error 帧让前端流半开收口（首呼臂同款纪律）。
             let chat_result = tokio::select! {
                 result = self.chat_call_escalating(
-                    self.current_provider_call_timeout_secs(),
+                    self.current_provider_call_timeout_secs_override(Some(active_model)),
                     active_provider,
                     active_model,
                     compressed_messages,
@@ -1074,7 +1076,7 @@ impl AgentLoop {
         // 总预算（等待 + 调用累计）——
         // 0 = 不限；②A：单次调用超时——0 = 不设。
         let budget_secs = self.current_rate_limit_budget_secs();
-        let call_timeout = self.current_provider_call_timeout_secs();
+        let call_timeout = self.current_provider_call_timeout_secs_override(Some(active_model));
         // tokio 时钟（非 std Instant）：sleep/timeout 都走
         // tokio 定时器，预算必须同源——否则 start_paused
         // 测试下预算永不推进，真实场景语义不变。
@@ -1137,11 +1139,12 @@ impl AgentLoop {
             let label = rate_limit_display_label(&last_err);
             // 「显式进度」：每次重试对用户可见；B 端
             // outbound_tx 未装配 → 静默重试。
+            // BUG-20261208-074：按本轮实效模型展示重试模型名，避免 detached 覆盖误报主模型。
+            let display_model = self.current_display_model_override(Some(active_model));
             self.send_retry_progress(
                 context,
                 format!(
-                    "⏳ {label}（{}），第 {retries}/{max_retries} 次重试，等待 {wait} 秒…",
-                    self.current_display_model()
+                    "⏳ {label}（{display_model}），第 {retries}/{max_retries} 次重试，等待 {wait} 秒…"
                 ),
             )
             .await;
@@ -1158,7 +1161,7 @@ impl AgentLoop {
                     retry: retries,
                     max_retries,
                     wait_secs: wait,
-                    model: self.current_display_model(),
+                    model: display_model,
                     label,
                     updated_at: std::time::Instant::now(),
                 },
@@ -1309,7 +1312,7 @@ impl AgentLoop {
         stripped.reasoning_effort = None;
         let r_msgs = self.build_messages(instance);
         let r_tools = self.effective_tool_defs(instance);
-        let call_timeout = self.current_provider_call_timeout_secs();
+        let call_timeout = self.current_provider_call_timeout_secs_override(Some(active_model));
         let chat_result = tokio::select! {
             result = self.chat_call_escalating(
                 call_timeout,
@@ -1395,7 +1398,7 @@ impl AgentLoop {
         let mut retries = 0u32;
         // ②A：transient 环内调用同样包超时——挂死的
         // 「真网络等待」形态不再把有限重试环变成无限挂。
-        let call_timeout = self.current_provider_call_timeout_secs();
+        let call_timeout = self.current_provider_call_timeout_secs_override(Some(active_model));
         // 流中断拼接续写——首错为流中断且
         // partial 可续（非空、无半截 tool_calls）且开关开（默认开，
         // `agents.stream_concat_retry` 可回退）时，每次重试请求在末尾追加
@@ -1475,11 +1478,12 @@ impl AgentLoop {
             let backoff_secs = 1u64 << (retries - 1).min(2);
             if backoff_eligible {
                 let label = "上游异常";
+                // BUG-20261208-074：按本轮实效模型展示重试模型名。
+                let display_model = self.current_display_model_override(Some(active_model));
                 self.send_retry_progress(
                     context,
                     format!(
-                        "⏳ {label}（{}），第 {retries}/{MAX_TRANSIENT_RETRIES} 次重试，等待 {backoff_secs} 秒…",
-                        self.current_display_model()
+                        "⏳ {label}（{display_model}），第 {retries}/{MAX_TRANSIENT_RETRIES} 次重试，等待 {backoff_secs} 秒…"
                     ),
                 )
                 .await;
@@ -1493,7 +1497,7 @@ impl AgentLoop {
                         retry: retries,
                         max_retries: MAX_TRANSIENT_RETRIES,
                         wait_secs: backoff_secs,
-                        model: self.current_display_model(),
+                        model: display_model,
                         label,
                         updated_at: std::time::Instant::now(),
                     },
@@ -1770,7 +1774,7 @@ impl AgentLoop {
                         // 变，仍可打断超时等待）。
                         let r = tokio::select! {
                             res = self.chat_call_escalating(
-                                self.current_provider_call_timeout_secs(),
+                                self.current_provider_call_timeout_secs_override(Some(active_model)),
                                 active_provider,
                                 active_model,
                                 r_msgs,

@@ -702,3 +702,290 @@ fn temperature_reader_env_pin() {
         "撤 env → 文件键"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261208-074：detached 模型覆盖回合实效模型归账与 per-model 配置读取
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bug_20261208_074_override_readers_follow_detached_model() {
+    let (_dir, loop_) = loop_with_config(serde_json::json!({
+        "model_list": [
+            {
+                "model": "vendor/main-model",
+                "model_name": "main-model",
+                "vision": "yes",
+                "timeout_secs": 120
+            },
+            {
+                "model": "vendor/detached-model",
+                "model_name": "detached-model",
+                "vision": "no",
+                "timeout_secs": 900
+            }
+        ]
+    }));
+    loop_.set_active_model("main-model");
+
+    // 红证对照：None 走主模型；Some("detached-model") 必须命中覆盖模型条目。
+    assert!(loop_.current_vision_override(None).supported);
+    assert!(
+        !loop_
+            .current_vision_override(Some("detached-model"))
+            .supported,
+        "detached 覆盖模型 vision=no 必须生效"
+    );
+
+    assert_eq!(loop_.current_provider_call_timeout_secs_override(None), 150);
+    assert_eq!(
+        loop_.current_provider_call_timeout_secs_override(Some("detached-model")),
+        930,
+        "detached 覆盖模型外层超时阶梯必须跟随自身 timeout_secs"
+    );
+
+    assert_eq!(
+        loop_.current_display_model_override(None),
+        "vendor/main-model"
+    );
+    assert_eq!(
+        loop_.current_display_model_override(Some("detached-model")),
+        "vendor/detached-model",
+        "detached 覆盖模型展示名必须解析覆盖模型条目的 model 字段"
+    );
+}
+
+#[tokio::test]
+async fn bug_20261208_074_detached_model_swap_attributes_usage_vision_and_stats() {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingImageTool(Arc<AtomicUsize>);
+    #[async_trait]
+    impl Tool for CountingImageTool {
+        async fn execute(&self, _args: &str, _ctx: &RequestContext) -> Result<String, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok("captured".to_string())
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            })
+        }
+    }
+
+    struct SchemaTool;
+    #[async_trait]
+    impl Tool for SchemaTool {
+        async fn execute(&self, _args: &str, _ctx: &RequestContext) -> Result<String, String> {
+            Ok("ok".to_string())
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            })
+        }
+    }
+
+    struct ScriptedSwapProvider {
+        responses: std::sync::Mutex<VecDeque<LlmResponse>>,
+        seen_models: std::sync::Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl LlmProvider for ScriptedSwapProvider {
+        async fn chat(
+            &self,
+            model: &str,
+            _messages: Vec<LlmMessage>,
+            _options: Option<crate::types::ChatOptions>,
+            _tools: Vec<crate::types::ToolDefinition>,
+        ) -> Result<LlmResponse, String> {
+            self.seen_models.lock().unwrap().push(model.to_string());
+            Ok(self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| LlmResponse {
+                    content: "done".to_string(),
+                    tool_calls: Vec::new(),
+                    finished: true,
+                    reasoning_content: None,
+                    finish_reason: Some("stop".to_string()),
+                    escalated_to: None,
+                    usage: None,
+                    raw_request_body: None,
+                    raw_response_body: None,
+                }))
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string(&serde_json::json!({
+            "model_list": [
+                {
+                    "model": "vendor/main-model",
+                    "model_name": "main-model",
+                    "vision": "yes",
+                    "timeout_secs": 120
+                },
+                {
+                    "model": "vendor/detached-model",
+                    "model_name": "detached-model",
+                    "vision": "no",
+                    "timeout_secs": 900
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ds = Arc::new(nemesis_data::DataStore::open(&dir.path().join("data.db")).unwrap());
+    let mut cfg = cw_config();
+    cfg.model = "main-model".to_string();
+    let mut loop_raw = AgentLoop::new(Box::new(NoopProvider), cfg);
+    loop_raw.data_store = Some(ds.clone());
+    let image_tool_hits = Arc::new(AtomicUsize::new(0));
+    loop_raw.register_tool(
+        "read_image".to_string(),
+        Box::new(CountingImageTool(image_tool_hits.clone())),
+    );
+    loop_raw.register_tool("schema_tool".to_string(), Box::new(SchemaTool));
+    let loop_ = Arc::new(loop_raw);
+    loop_.set_config_path(cfg_path);
+
+    let swap_provider: Arc<dyn LlmProvider> = Arc::new(ScriptedSwapProvider {
+        responses: std::sync::Mutex::new(VecDeque::from(vec![
+            // Round 1: 同时触发 read_image（应被 vision=no 拦截）与缺参 schema_tool（校验失败落账）。
+            LlmResponse {
+                content: String::new(),
+                tool_calls: vec![
+                    ToolCallInfo {
+                        id: "tc_img".to_string(),
+                        name: "read_image".to_string(),
+                        arguments: r#"{"path":"a.png"}"#.to_string(),
+                    },
+                    ToolCallInfo {
+                        id: "tc_bad".to_string(),
+                        name: "schema_tool".to_string(),
+                        arguments: r#"{}"#.to_string(),
+                    },
+                ],
+                finished: false,
+                reasoning_content: None,
+                finish_reason: Some("tool_calls".to_string()),
+                escalated_to: None,
+                usage: Some(crate::loop_executor::ObserverUsageInfo {
+                    prompt_tokens: 100,
+                    completion_tokens: 20,
+                    total_tokens: 120,
+                    cached_tokens: None,
+                    cache_creation_tokens: None,
+                    cache_read_tokens: None,
+                }),
+                raw_request_body: None,
+                raw_response_body: None,
+            },
+            // Round 2: 终答（触发 record_round_usage 第二次落账）。
+            LlmResponse {
+                content: "final answer".to_string(),
+                tool_calls: Vec::new(),
+                finished: true,
+                reasoning_content: None,
+                finish_reason: Some("stop".to_string()),
+                escalated_to: None,
+                usage: Some(crate::loop_executor::ObserverUsageInfo {
+                    prompt_tokens: 150,
+                    completion_tokens: 30,
+                    total_tokens: 180,
+                    cached_tokens: None,
+                    cache_creation_tokens: None,
+                    cache_read_tokens: None,
+                }),
+                raw_request_body: None,
+                raw_response_body: None,
+            },
+        ])),
+        seen_models: std::sync::Mutex::new(Vec::new()),
+    });
+
+    let swap_pair = (swap_provider.clone(), "detached-model".to_string());
+    let events = loop_
+        .run_detached_events(
+            "inspect image and run tool",
+            DetachedOpts {
+                model_swap: Some(&swap_pair),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Done(s) if s == "final answer")),
+        "detached 回合应正常收口: {events:?}"
+    );
+
+    // 1) vision=no 工具闸：主模型 vision=yes，但覆盖模型 vision=no → read_image 零执行被拒。
+    assert_eq!(
+        image_tool_hits.load(Ordering::SeqCst),
+        0,
+        "detached 覆盖模型 vision=no 必须阻断 read_image 执行"
+    );
+
+    // 2) RequestLog 用量账本：所有轮次归账至 detached-model，而非 main-model。
+    let (logs, total) = ds
+        .query_logs(
+            0,
+            i64::MAX,
+            1,
+            20,
+            &nemesis_data::LogFilter {
+                model: None,
+                status: None,
+                session_key: None,
+            },
+        )
+        .expect("query logs");
+    assert_eq!(total, 2, "两轮 LLM 调用应写入两条账本行: {logs:?}");
+    assert!(
+        logs.iter().all(|r| r.model == "detached-model"),
+        "账本行必须归属 detached-model（修复前记成 main-model）: {logs:?}"
+    );
+
+    // 3) 工具校验统计落账：归属 detached-model（修复前记成 main-model）。
+    let health = ds.query_model_tool_health(1).expect("query health");
+    assert_eq!(health.len(), 1, "仅应有一条模型健康行: {health:?}");
+    assert_eq!(health[0].model, "detached-model");
+    assert_eq!(health[0].tool_calls, 1);
+    assert_eq!(health[0].validation_failures, 1);
+
+    // 4) 守卫事件统计落账：显式传 detached 模型名归账至 detached-model。
+    loop_.record_guard_events_stats("detached-model", 2);
+    let health_after = ds
+        .query_model_tool_health(1)
+        .expect("query health after guard");
+    assert_eq!(health_after.len(), 1);
+    assert_eq!(health_after[0].model, "detached-model");
+    assert_eq!(health_after[0].guard_events, 2);
+
+    // 5) build_messages_with_memory_annotated_for 视觉投影：红证对照（主模型不投影 vs detached 覆盖模型投影）。
+    let main_inst = AgentInstance::new(cw_config());
+    let (_, main_ann) =
+        loop_.build_messages_with_memory_annotated_for(&main_inst, None, None, None);
+    assert!(!main_ann.vision_projected, "主模型 vision=yes 不应投影");
+
+    let det_inst = AgentInstance::new(cw_config());
+    det_inst.set_detached_model(Some((swap_provider, "detached-model".to_string())));
+    let (_, det_ann) = loop_.build_messages_with_memory_annotated_for(&det_inst, None, None, None);
+    assert!(
+        det_ann.vision_projected,
+        "detached 覆盖模型 vision=no 必须触发 vision_projected"
+    );
+}

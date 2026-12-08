@@ -13,6 +13,7 @@ impl AgentLoop {
         &self,
         context: &RequestContext,
         trace_id: &str,
+        model: &str,
         response: &mut LlmResponse,
         round_duration: std::time::Duration,
         turns_used: u32,
@@ -47,7 +48,8 @@ impl AgentLoop {
         if let Some(ref ds) = self.data_store
             && let Some(ref usage) = response.usage
         {
-            let model_name = self.active_model.read().clone();
+            // BUG-20261208-074：按本轮实效模型归账与计价，避免 detached 覆盖记到主模型。
+            let model_name = model.to_string();
             let cache_creation = usage.cache_creation_tokens.unwrap_or(0);
             let cache_read = usage.cache_read_tokens.or(usage.cached_tokens).unwrap_or(0);
             // 分项计价 + 实际命中条目名（未命中 → 空名 + 全 0，

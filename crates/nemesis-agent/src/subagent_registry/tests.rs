@@ -413,3 +413,115 @@ fn archived_rows_still_subject_to_capacity_eviction() {
     assert!(reg.get("subagent:e0").is_none(), "归档行不豁免逐出");
     assert_eq!(reg.archived_count(), 9, "e0 被逐后归档计数 9");
 }
+
+#[test]
+fn bug_20261208_076_attach_token_after_cancel_or_remove_cancels_immediately() {
+    let reg = SubagentRegistry::new(None);
+
+    // 红证对照：Running 态挂载令牌保持未取消，直到显式 cancel。
+    reg.begin(begin_req("subagent:live"));
+    let live_tok = Arc::new(CancellationToken::new());
+    reg.attach_token("subagent:live", live_tok.clone());
+    assert!(!live_tok.is_cancelled(), "Running 态挂载不得误取消");
+    assert!(reg.cancel("subagent:live"));
+    assert!(live_tok.is_cancelled(), "显式 cancel 应取消令牌");
+
+    // 竞态 1：begin → cancel → attach_token（落盘窗内被取消）。
+    reg.begin(begin_req("subagent:race-cancel"));
+    assert!(reg.cancel("subagent:race-cancel"));
+    let late_cancel_tok = Arc::new(CancellationToken::new());
+    reg.attach_token("subagent:race-cancel", late_cancel_tok.clone());
+    assert!(
+        late_cancel_tok.is_cancelled(),
+        "已 Cancelled 任务迟到的 attach_token 必须立即取消"
+    );
+    assert!(
+        !reg.inner.lock().tokens.contains_key("subagent:race-cancel"),
+        "迟到令牌不得泄漏进 tokens 表"
+    );
+
+    // 竞态 2：begin → remove → attach_token（落盘窗内被物理移除）。
+    reg.begin(begin_req("subagent:race-remove"));
+    assert_eq!(reg.remove(&["subagent:race-remove".into()]), 1);
+    let late_remove_tok = Arc::new(CancellationToken::new());
+    reg.attach_token("subagent:race-remove", late_remove_tok.clone());
+    assert!(
+        late_remove_tok.is_cancelled(),
+        "已被 remove 的任务迟到的 attach_token 必须立即取消"
+    );
+    assert!(
+        !reg.inner.lock().tokens.contains_key("subagent:race-remove"),
+        "缺失行迟到令牌不得泄漏进 tokens 表"
+    );
+
+    // 竞态 3：begin → finish → attach_token（已终态）。
+    reg.begin(begin_req("subagent:race-finish"));
+    reg.finish(
+        "subagent:race-finish",
+        SubagentStatus::Done,
+        None,
+        None,
+        None,
+    );
+    let late_finish_tok = Arc::new(CancellationToken::new());
+    reg.attach_token("subagent:race-finish", late_finish_tok.clone());
+    assert!(
+        late_finish_tok.is_cancelled(),
+        "已 Done 任务迟到的 attach_token 必须立即取消"
+    );
+    assert!(
+        !reg.inner.lock().tokens.contains_key("subagent:race-finish"),
+        "终态行迟到令牌不得泄漏进 tokens 表"
+    );
+}
+
+#[test]
+fn bug_20261208_076_remove_overwrite_and_eviction_cancel_live_tokens() {
+    let reg = SubagentRegistry::new(None);
+
+    // 1) remove 活跃 Running 行：必须同步取消令牌，防孤儿失控。
+    reg.begin(begin_req("subagent:rm-live"));
+    let rm_tok = Arc::new(CancellationToken::new());
+    reg.attach_token("subagent:rm-live", rm_tok.clone());
+    assert_eq!(reg.remove(&["subagent:rm-live".into()]), 1);
+    assert!(rm_tok.is_cancelled(), "remove 活跃行必须取消其令牌");
+
+    // 2) 同 id 二次 begin 覆盖：旧令牌必须被取消。
+    reg.begin(begin_req("subagent:dup"));
+    let old_tok = Arc::new(CancellationToken::new());
+    reg.attach_token("subagent:dup", old_tok.clone());
+    reg.begin(begin_req("subagent:dup"));
+    assert!(old_tok.is_cancelled(), "同 id 覆盖 begin 必须取消旧令牌");
+    let new_tok = Arc::new(CancellationToken::new());
+    reg.attach_token("subagent:dup", new_tok.clone());
+    assert!(!new_tok.is_cancelled(), "新覆盖行挂载的新令牌保持活跃");
+
+    // 3) 重复 attach_token 覆盖同 Running 行：旧令牌必须被取消，新令牌活跃。
+    let newer_tok = Arc::new(CancellationToken::new());
+    reg.attach_token("subagent:dup", newer_tok.clone());
+    assert!(
+        new_tok.is_cancelled(),
+        "重复 attach_token 必须取消被替换的旧令牌"
+    );
+    assert!(!newer_tok.is_cancelled());
+
+    // 4) 全 Running 满载触发容量逐出：被逐最老 Running 令牌必须被取消，留存令牌不误伤。
+    let reg_cap = SubagentRegistry::new(None);
+    let mut tokens = Vec::new();
+    for i in 0..MAX_TASKS {
+        let id = format!("subagent:cap-{i}");
+        reg_cap.begin(begin_req(&id));
+        let tok = Arc::new(CancellationToken::new());
+        reg_cap.attach_token(&id, tok.clone());
+        tokens.push(tok);
+    }
+    reg_cap.begin(begin_req("subagent:cap-overflow"));
+    assert!(
+        tokens[0].is_cancelled(),
+        "容量逐出的最老 Running 任务令牌必须被取消"
+    );
+    assert!(
+        !tokens[1].is_cancelled(),
+        "未被逐出的 Running 任务令牌不得被误取消"
+    );
+}

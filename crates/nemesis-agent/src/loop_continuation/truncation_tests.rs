@@ -472,3 +472,64 @@ fn test_bug20261121023_saturate_cap_u32_no_wraparound() {
     // 回归锚点：裸 as 的回绕形态与饱和形态必须可区分。
     assert_ne!((1u64 << 33) as u32, saturate_cap_u32(1 << 33));
 }
+
+/// BUG-20261208-075 横向同族锁：续行循环在 ceiling > u32::MAX（如 u64::MAX）且
+/// 初始 cap 已达 u32::MAX 时，不得把 effective_cap 虚升到 2*u32::MAX（wire
+/// 恒发 u32::MAX 却打伪装翻倍日志并污染报错 token_cap）。
+#[tokio::test]
+async fn bug_20261208_075_continuation_ceiling_above_u32_max_no_phantom_escalation() {
+    let _logs = capture_logs();
+    // 连续两轮空截断触发 empty_length_streak==2 收口：第 1 轮后进入升档检查，
+    // 修复前 effective_cap 虚升为 2*u32::MAX，第 2 轮终局文案报出 8589934590；
+    // 修复后封顶钳位到 u32::MAX，终局文案如实报 4294967295。
+    let provider = ScriptedProvider::new(vec![
+        truncated_empty_resp(u32::MAX),
+        truncated_empty_resp(u32::MAX),
+    ]);
+    let manager = ContinuationManager::new();
+    let task = format!("bug075_cont_{}", std::process::id());
+    manager
+        .save_continuation(
+            &task,
+            vec![make_message("user", "do work")],
+            "tc_0",
+            "web",
+            "chat-bug075",
+            "",
+            "",
+        )
+        .await;
+    let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel(64);
+    handle_cluster_continuation(
+        &manager,
+        &task,
+        "task result",
+        false,
+        None,
+        &provider,
+        "test-model",
+        u32::MAX,
+        u64::MAX,
+        &HashMap::new(),
+        &outbound_tx,
+        None,
+        None,
+        true,
+        None,
+        None,
+        0.7,
+    )
+    .await;
+    assert_eq!(provider.call_count(), 2);
+    let out = outbound_rx.try_recv().expect("empty-streak outbound sent");
+    assert!(
+        out.content.contains(&u32::MAX.to_string()),
+        "终局文案应如实报告 u32::MAX 上限: {}",
+        out.content
+    );
+    assert!(
+        !out.content.contains(&(u32::MAX as u64 * 2).to_string()),
+        "不得出现超 u32::MAX 虚升档上限: {}",
+        out.content
+    );
+}

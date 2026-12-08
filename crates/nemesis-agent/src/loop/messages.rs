@@ -629,7 +629,10 @@ impl AgentLoop {
         // 投影视图，历史持久化不动（切回 vision 模型图片原样回来）。投影
         // 标志随投影台账落盘，replay 用同一共享纯函数重放。
         let mut turns = turns;
-        let vision_projected = !self.current_vision().supported;
+        // BUG-20261208-074：detached 覆盖模型按实效模型解析 vision，避免读到主模型开关。
+        let vision_projected = !self
+            .current_vision_override(instance.detached_model_name().as_deref())
+            .supported;
         if vision_projected {
             project_turns_for_no_vision(&mut turns, last_user_idx);
         }

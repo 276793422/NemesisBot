@@ -645,12 +645,23 @@ impl AgentLoop {
     /// 旧默认恒 480：低于内层 600——480~600s 诚实慢响应被外层误杀、
     /// per-model 放宽被静默截断（BUG-20261108-030）。
     pub(crate) fn current_provider_call_timeout_secs(&self) -> u64 {
+        self.current_provider_call_timeout_secs_override(None)
+    }
+
+    /// BUG-20261208-074：支持 detached 覆盖模型读取自身 per-model 超时阶梯。
+    pub(crate) fn current_provider_call_timeout_secs_override(
+        &self,
+        override_model: Option<&str>,
+    ) -> u64 {
         if let Some(v) = self.agents_defaults_opt_u64("provider_call_timeout_secs") {
             return v;
         }
         let provider_secs = match self.config_generation() {
             Some(v) => {
-                let active = self.active_model.read().clone();
+                let active = match override_model {
+                    Some(m) => m.to_string(),
+                    None => self.active_model.read().clone(),
+                };
                 nemesis_config::resolve_active_timeout_secs(&v, &active)
             }
             None => 0,
@@ -1233,7 +1244,15 @@ impl AgentLoop {
     /// back to the bare `active_model` when no generation is available
     /// (standalone mode) or the entry isn't found.
     pub(crate) fn current_display_model(&self) -> String {
-        let active = self.active_model.read().clone();
+        self.current_display_model_override(None)
+    }
+
+    /// BUG-20261208-074：支持 detached 覆盖模型解析自身展示名。
+    pub(crate) fn current_display_model_override(&self, override_model: Option<&str>) -> String {
+        let active = match override_model {
+            Some(m) => m.to_string(),
+            None => self.active_model.read().clone(),
+        };
         let Some(v) = self.config_generation() else {
             return active;
         };
@@ -1444,7 +1463,18 @@ impl AgentLoop {
     /// [`current_max_tokens`] 世代化模式——以 config.json 为准，模型
     /// 中途切换 / 盘上改动经发布点自然生效）。standalone / 条目缺失 → 默认放行。
     pub(crate) fn current_vision(&self) -> nemesis_types::capability::VisionResolution {
-        let active = self.active_model.read().clone();
+        self.current_vision_override(None)
+    }
+
+    /// BUG-20261208-074：支持 detached 覆盖模型解析自身 vision 能力。
+    pub(crate) fn current_vision_override(
+        &self,
+        override_model: Option<&str>,
+    ) -> nemesis_types::capability::VisionResolution {
+        let active = match override_model {
+            Some(m) => m.to_string(),
+            None => self.active_model.read().clone(),
+        };
         self.config_generation()
             .map(|v| nemesis_types::capability::resolve_active_vision(&v, &active))
             .unwrap_or_else(nemesis_types::capability::vision_default_allow)

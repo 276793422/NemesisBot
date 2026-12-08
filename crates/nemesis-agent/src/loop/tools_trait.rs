@@ -527,12 +527,12 @@ impl AgentLoop {
     /// 天×模型 upsert，`models.health` 数据源——worker 端 validation_budget
     /// 失败沉淀为可观测的长期趋势，供 tier 校准决策）。无 data_store 静默
     /// 跳过；写失败只 warn——审计是增值动作，不反压轮次。
-    pub(crate) fn record_tool_validation_stats(&self, failed: bool) {
-        if let Some(ref ds) = self.data_store {
-            let model = self.active_model.read().clone();
-            if let Err(e) = ds.record_tool_validation(&model, failed) {
-                tracing::warn!("[AgentLoop] record_tool_validation failed: {e}");
-            }
+    /// BUG-20261208-074：按本轮实效模型归账，避免 detached 模型覆盖记到主模型。
+    pub(crate) fn record_tool_validation_stats(&self, model: &str, failed: bool) {
+        if let Some(ref ds) = self.data_store
+            && let Err(e) = ds.record_tool_validation(model, failed)
+        {
+            tracing::warn!("[AgentLoop] record_tool_validation failed: {e}");
         }
     }
 
@@ -553,15 +553,15 @@ impl AgentLoop {
     /// （`guard_event_stats` 天×模型 upsert，`models.health` 按「原地打转」
     /// 口径消费——tier 校准建议的数据面）。0 事件不写行；无 data_store
     /// 静默跳过；写失败只 warn——审计是增值动作，不反压轮次。
-    pub(crate) fn record_guard_events_stats(&self, events: u32) {
+    /// BUG-20261208-074：按本轮实效模型归账，避免 detached 模型覆盖记到主模型。
+    pub(crate) fn record_guard_events_stats(&self, model: &str, events: u32) {
         if events == 0 {
             return;
         }
-        if let Some(ref ds) = self.data_store {
-            let model = self.active_model.read().clone();
-            if let Err(e) = ds.record_guard_events(&model, events) {
-                tracing::warn!("[AgentLoop] record_guard_events failed: {e}");
-            }
+        if let Some(ref ds) = self.data_store
+            && let Err(e) = ds.record_guard_events(model, events)
+        {
+            tracing::warn!("[AgentLoop] record_guard_events failed: {e}");
         }
     }
 

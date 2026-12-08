@@ -415,6 +415,7 @@ impl AgentLoop {
             self.record_round_usage(
                 context,
                 trace_id,
+                &active_model,
                 &mut response,
                 round_duration,
                 st.turns_used,
@@ -1058,7 +1059,10 @@ impl AgentLoop {
         // A2（2026-10-21 引入）：守卫事件随 turn 收尾落账
         // （⑥/④/⑤/⑤′/⑦/⑧/T1 nudge 总数 → `guard_event_stats` 表 →
         // `models.health` tier 校准建议）。0 事件内部短路不写行。
-        self.record_guard_events_stats(st.turn_guard.guard_event_count());
+        self.record_guard_events_stats(
+            &self.effective_model(instance),
+            st.turn_guard.guard_event_count(),
+        );
     }
 
     // -----------------------------------------------------------------------
