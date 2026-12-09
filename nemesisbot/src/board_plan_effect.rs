@@ -549,7 +549,7 @@ pub fn spawn_plan_chain(
             fut_env.hub.as_deref(),
             attempt,
             Some(&retry_respawn),
-            fut_env.estop.as_deref(),
+            fut_env.estop.as_ref(),
         )
         .await
         {
@@ -762,8 +762,10 @@ pub async fn execute_plan_chain(
     hub: Option<&EventHub>,
     attempt: u32,
     respawn: Option<&PlanRespawnFn>,
-    estop: Option<&nemesis_agent::estop::EstopState>,
+    estop: Option<&std::sync::Arc<nemesis_agent::estop::EstopState>>,
 ) -> Result<serde_json::Value, String> {
+    // 停车面总监前置（批 4）需要共享 Arc 句柄——本链内退避等待仍用裸引用。
+    let estop_state: Option<&nemesis_agent::estop::EstopState> = estop.map(|e| e.as_ref());
     let started = std::time::Instant::now();
     // U-B：LLM 端点不可用封存闸——拆解发起短路。自动/手动同闸：
     // 手动得到诚实挂起说明 + 中断档案（意图不丢，恢复后探针自动续做），
@@ -1154,7 +1156,7 @@ pub async fn execute_plan_chain(
                         }),
                     );
                 }
-                if !backoff_wait_interruptible(wait, estop).await {
+                if !backoff_wait_interruptible(wait, estop_state).await {
                     // estop 退避中断：写中断档案（重启恢复链扫 🔄 拆解中
                     // 前缀续拆；estop release 不自动补跑——急停意志优先）。
                     if let Some(ws) = handoff_workspace_root().map(|p| p.as_path()) {
@@ -1224,21 +1226,140 @@ pub async fn execute_plan_chain(
             } else {
                 format!("已自动重试至 attempt {attempt} 仍失败")
             };
-            write_side_handoff(
-                store,
-                &issue,
-                "plan_exhausted",
-                "retry",
-                format!(
-                    "planner 拆解失败（{park_ctx}）：核查模型端点后手动重拆（issue.plan），或人工直接创建子单。原因：{err_short}"
-                ),
-                "issue.plan（number=NB-x）手动重拆；或人工拆解",
-                serde_json::json!({ "plan_id": plan_id }),
-                vec![serde_json::json!({
-                    "action": "run_planner",
-                    "result": err_short,
-                })],
-            );
+            // —— 裁决类出口先总监后人工（停车出口接总监修复计划批 4）——
+            // 拆解 N 轮全败 = 判断题（端点故障 / 配置错误 / 任务本身拆不动
+            // 的归因），先总监读链上档案裁决；穷尽才落人工停车档案。拆解链
+            // 无单据外语境（无评审/锚点档案），trigger 直陈失败现场。
+            // home 缺席（无后台语义的同步入口形态）= 总监机制不装配——轮次
+            // 账本与配置读取无真相源，落既有停车面诚实保底。
+            let mut director_parked = false;
+            // RemedyDispatched 臂旗标（2026-12-10 复审补漏）：总监方案已
+            // 续转主流程（修订单已建/复评已触发）= 单据**不落停车档案**
+            // （AdjudicatedExit 契约「RemedyDispatched = 流程续转不落停车
+            // 档案」，评审链调用点与回归钉同款执行）——总监已路由续转时
+            // 再落「手动重拆」档案，操作者按档案手动重拆与总监方案双头并行。
+            let mut director_remedy_dispatched = false;
+            if let Some(home_path) = home {
+                // deps ad hoc（最小装配 = 评审链 BoardReviewDeps 的拆解链化
+                // 身）：cluster 缺席 = 离线 Cluster 台柱（内存态无 socket，
+                // 仅 identity 署名占位，不派发；Cluster::new 离线先例）。
+                let cluster_arc = cluster.clone().unwrap_or_else(|| {
+                    std::sync::Arc::new(nemesis_cluster::cluster::Cluster::new(
+                        nemesis_cluster::types::ClusterConfig {
+                            node_id: "node-headless".to_string(),
+                            bind_address: "127.0.0.1:0".to_string(),
+                            peers: vec![],
+                            node_name: String::new(),
+                        },
+                    ))
+                });
+                let deps = crate::board_review::BoardReviewDeps {
+                    store: store.clone(),
+                    workspace: handoff_workspace_root()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
+                    home: home_path.to_path_buf(),
+                    moderator_loop: Arc::new(parking_lot::RwLock::new(Some(agent_loop.clone()))),
+                    identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(
+                        cluster_arc.clone(),
+                    )),
+                    cluster: cluster_arc.clone(),
+                    estop: estop.cloned().unwrap_or_else(|| {
+                        std::sync::Arc::new(nemesis_agent::estop::EstopState::new())
+                    }),
+                    estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),
+                    selfcheck: crate::board_review::SelfcheckRegistry::with_store(Some(
+                        store.clone(),
+                    )),
+                    playtest: crate::board_review::PlaytestRegistry::with_store(Some(
+                        store.clone(),
+                    )),
+                    #[cfg(feature = "security")]
+                    security_slot: None,
+                };
+                let reviewer = Actor::agent(cluster_arc.node_id());
+                let human_mention = if issue.creator.kind == "admin" {
+                    format!("@{} ", issue.creator.id)
+                } else {
+                    String::new()
+                };
+                match crate::board_review::adjudicate_or_park(
+                    &deps,
+                    &issue,
+                    Some(&agent_loop),
+                    &format!(
+                        "planner 拆解失败（{park_ctx}，attempt {attempt}）：{err_short}——拆解链全败后的归因（端点/配置/任务可行性）是判断题，请读档案裁决并给三要素指令（诊断证据/解决方案/验收判据）。"
+                    ),
+                    &reviewer,
+                    &human_mention,
+                    Some(nemesis_board::handoff::HandoffSpec {
+                        stop_kind: "plan_exhausted",
+                        suggested_action: "retry",
+                        hint: format!(
+                            "planner 拆解失败（{park_ctx}）：核查模型端点后手动重拆（issue.plan），或人工直接创建子单。原因：{err_short}"
+                        ),
+                        resume_entry: "issue.plan（number=NB-x）手动重拆；或人工拆解".into(),
+                        environment: serde_json::json!({ "plan_id": plan_id }),
+                        attempted: vec![serde_json::json!({
+                            "action": "run_planner",
+                            "result": err_short,
+                        })],
+                    }),
+                )
+                .await
+                {
+                    crate::board_review::AdjudicatedExit::RemedyDispatched {
+                        attribution,
+                        note,
+                    } => {
+                        // director_dispatch 审计（单一漏斗；本链失败事实由
+                        // 下方 ❌ 评论与 board.plan_failed 照常承载）。
+                        crate::board_review::record_auto_decide(
+                            &deps,
+                            issue.id,
+                            "director_dispatch",
+                            "fail",
+                            serde_json::json!({
+                                "trigger_arm": "plan_exhausted",
+                                "plan_id": plan_id,
+                                "attempt": attempt,
+                                "attribution": attribution,
+                                "note": note,
+                            }),
+                        );
+                        // 契约对齐：续转不落停车档案（下方 handoff 门跳过；
+                        // ❌ 评论与 board.plan_failed 失败事实照常承载）。
+                        director_remedy_dispatched = true;
+                    }
+                    crate::board_review::AdjudicatedExit::Parked => {
+                        // 停车档案已由 terminal_close 按本臂 arm 落盘（原臂
+                        // 语义），本面跳过 write_side_handoff 防双档案。
+                        director_parked = true;
+                    }
+                    crate::board_review::AdjudicatedExit::PendingSelfheal => {
+                        // 总监前置未就绪/环节故障：⏸ 三通道通知已发。与评审
+                        // 链不同（sweep 自动重放续跑），拆解链无自动重放——
+                        // 落既有停车档案保底（人工续做的唯一现场载体）。
+                    }
+                }
+            }
+            if !director_parked && !director_remedy_dispatched {
+                write_side_handoff(
+                    store,
+                    &issue,
+                    "plan_exhausted",
+                    "retry",
+                    format!(
+                        "planner 拆解失败（{park_ctx}）：核查模型端点后手动重拆（issue.plan），或人工直接创建子单。原因：{err_short}"
+                    ),
+                    "issue.plan（number=NB-x）手动重拆；或人工拆解",
+                    serde_json::json!({ "plan_id": plan_id }),
+                    vec![serde_json::json!({
+                        "action": "run_planner",
+                        "result": err_short,
+                    })],
+                );
+            }
             if let Err(ce) = store.add_comment(NewComment {
                 issue_id: issue.id,
                 author: Actor::system("board"),

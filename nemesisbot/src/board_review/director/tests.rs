@@ -6,13 +6,14 @@ use super::*;
 
 #[test]
 fn director_verdict_plain_parse() {
-    let raw = r#"{"attribution": "architecture", "feasible": true, "remedy": "改用自定义 UIA provider", "directives": ["修订架构文档", "重规划 AC-01"], "evidence": "档案 NB-12：IAccPropServices 动态注解在真实 UIA 客户端不可见"}"#;
+    let raw = r#"{"attribution": "architecture", "feasible": true, "remedy": "改用自定义 UIA provider", "directives": ["修订架构文档", "重规划 AC-01"], "evidence": "档案 NB-12：IAccPropServices 动态注解在真实 UIA 客户端不可见", "acceptance": "AC-01 按修订后判据复评通过"}"#;
     let v = parse_director_verdict(raw).unwrap();
     assert_eq!(v.attribution, "architecture");
     assert!(v.feasible);
     assert!(v.remedy.contains("UIA"));
     assert_eq!(v.directives.len(), 2);
     assert!(v.evidence.contains("NB-12"));
+    assert_eq!(v.acceptance, "AC-01 按修订后判据复评通过");
 }
 
 #[test]
@@ -37,9 +38,41 @@ fn director_verdict_value_domain_loud() {
 
 #[test]
 fn director_verdict_prose_wrapped() {
-    let raw = "结论：{\"attribution\": \"review\", \"feasible\": true, \"remedy\": \"评审判据错误\", \"directives\": [\"修正 AC 判定\"], \"evidence\": \"差距与锚点结果矛盾\"}。";
+    let raw = "结论：{\"attribution\": \"review\", \"feasible\": true, \"remedy\": \"评审判据错误\", \"directives\": [\"修正 AC 判定\"], \"evidence\": \"差距与锚点结果矛盾\", \"acceptance\": \"按修正后判据复评 PASS\"}。";
     let v = parse_director_verdict(raw).unwrap();
     assert_eq!(v.attribution, "review");
+    assert!(v.acceptance.contains("PASS"));
+}
+
+// ---- 三要素质量闸（停车出口接总监修复计划批 1）----
+
+#[test]
+fn director_verdict_three_element_gate() {
+    // feasible 缺验收判据 → 拒收（不许模糊打回）。
+    let no_acceptance = r#"{"attribution":"implementation","feasible":true,"remedy":"修前台交接","directives":["补优雅关闭"],"evidence":"停车档案显示前台丢失"}"#;
+    assert!(
+        parse_director_verdict(no_acceptance).is_err(),
+        "feasible 裁决缺验收判据必须拒收"
+    );
+    // feasible 缺解决方案指令 → 拒收（「再试一次」式 = 退化成重派按钮）。
+    let no_directives = r#"{"attribution":"implementation","feasible":true,"remedy":"再试一次","directives":[],"evidence":"档案","acceptance":"重跑 PASS"}"#;
+    assert!(
+        parse_director_verdict(no_directives).is_err(),
+        "feasible 裁决缺指令必须拒收"
+    );
+    // 缺诊断证据 → 拒收（恒必填，含 feasible=false）。
+    let no_evidence = r#"{"attribution":"plan","feasible":false,"remedy":"做不到","directives":[],"evidence":"   "}"#;
+    assert!(
+        parse_director_verdict(no_evidence).is_err(),
+        "缺诊断证据必须拒收"
+    );
+    // 三要素齐 → 放行 + acceptance 解析。
+    let full = r#"{"attribution":"implementation","feasible":true,"remedy":"修前台交接并换条件重跑","directives":["补优雅关闭","重跑取证"],"evidence":"NB-x 停车档案","acceptance":"重跑取证输出含 EXPECTED_TOKEN"}"#;
+    let v = parse_director_verdict(full).unwrap();
+    assert!(v.acceptance.contains("EXPECTED_TOKEN"));
+    // 判不可达成：指令 / 验收判据豁免（无返工发生），证据仍必填。
+    let infeasible = r#"{"attribution":"product","feasible":false,"remedy":"需求自相矛盾","directives":[],"evidence":"AC 与非目标互斥"}"#;
+    assert!(parse_director_verdict(infeasible).is_ok());
 }
 
 // ---- 方案去重 hash ----

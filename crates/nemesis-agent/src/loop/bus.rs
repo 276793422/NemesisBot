@@ -224,6 +224,7 @@ impl AgentLoop {
                 approval_responder: parking_lot::RwLock::new(None),
                 question_responder: parking_lot::RwLock::new(None),
                 question_asker: parking_lot::RwLock::new(None),
+                doom_director_hook: parking_lot::RwLock::new(None),
                 credential_broker: parking_lot::RwLock::new(None),
                 credential_card_guard: Arc::new(
                     crate::r#loop::credential_injection::CredentialCardGuard::new(),

@@ -489,6 +489,16 @@ async fn review_replan_arm_parks_for_human_at_budget_exhaustion() {
         r#"{"board": {"challenge": {"max_amendment_rounds": 1, "replan_min_scope": 1}}}"#,
     )
     .unwrap();
+    // 总监穷尽适配（停车出口接总监批3）：判不可达成 → c 臂停车终局语义对齐。
+    crate::board_review::tests::attach_loop(
+        &deps,
+        std::sync::Arc::new(crate::board_review::tests::CapturingLlm {
+            director_reply: Some(crate::board_review::tests::director_infeasible_reply()),
+            negotiation_reply: None,
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: crate::board_review::tests::review_json("FAIL", ""),
+        }),
+    );
     let store = deps.store.as_ref();
     let source = source_issue(store, "结构错源单");
     store
@@ -522,16 +532,22 @@ async fn review_replan_arm_parks_for_human_at_budget_exhaustion() {
         IssueStatus::Blocked,
         "源单保持挂起停车，不自动重排"
     );
-    // 源单评论带挑战链终局停车说明；不得出现重规划字样。
+    // 源单评论带挑战链终局说明（两层评论契约：中性事实评论前置 + 总监
+    // 穷尽终局评论收尾）；不得出现重规划字样。
     let comments = store.list_comments(source.id).unwrap();
     let terminal = comments
         .iter()
         .find(|c| c.content.contains("挑战链终局（计划结构错）"))
         .expect("必须有挑战链终局停车评论");
     assert!(
-        terminal.content.contains("已停止自动处理，请人工裁决"),
+        terminal.content.contains("已停止自动处理"),
         "{}",
         terminal.content
+    );
+    assert!(
+        comments.iter().any(|c| c.content.contains("请人工裁决")),
+        "总监穷尽终局评论必须亮人工牌：{:?}",
+        comments.iter().map(|c| &c.content).collect::<Vec<_>>()
     );
     assert!(
         !comments.iter().any(|c| c.content.contains("重规划")),

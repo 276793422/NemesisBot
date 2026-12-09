@@ -266,7 +266,8 @@ pub(super) async fn review_amendment_order(
                 "infra",
                 format!("挑战源单 {origin_id} 不存在或读取失败：{e}"),
                 serde_json::json!({ "origin_id": origin_id }),
-            );
+            )
+            .await;
         }
     };
     let mut ledger = nemesis_board::ChallengeChainLedger::load(&deps.workspace);
@@ -285,7 +286,8 @@ pub(super) async fn review_amendment_order(
                     source.number
                 ),
                 serde_json::json!({ "source": source.number }),
-            );
+            )
+            .await;
         }
     };
 
@@ -452,7 +454,8 @@ pub(super) async fn review_amendment_order(
                         node_id,
                         &human_mention,
                         &scratch,
-                    )?,
+                    )
+                    .await?,
                 )
                 .await;
             }
@@ -479,7 +482,8 @@ pub(super) async fn review_amendment_order(
                     node_id,
                     &human_mention,
                     &scratch,
-                )?,
+                )
+                .await?,
             )
             .await;
         }
@@ -507,7 +511,8 @@ pub(super) async fn review_amendment_order(
                         node_id,
                         &human_mention,
                         &scratch,
-                    )?,
+                    )
+                    .await?,
                 )
                 .await;
             }
@@ -886,7 +891,8 @@ pub(super) async fn review_amendment_order(
                     node_id,
                     &human_mention,
                     &scratch,
-                )?,
+                )
+                .await?,
             )
             .await;
         }
@@ -983,7 +989,10 @@ fn suspend_amendment_order(
 
 /// 修订单结构性前置失败停车（12-04 版形态恢复）：结构性死局不终局、
 /// 不自愈——写停车档案（牌亮）+ 停车评论，等人处置。
-fn park_amendment_order(
+/// （停车出口接总监修复计划批 3：裁决类出口先总监后人工——流程前提
+/// 修复归因是裁决题；loop 缺席 / 总监环节故障 = S 类自愈挂起；穷尽 =
+/// 按原臂档案亮人工牌。原同步 fn 转 async：裁决者前置需要 await。）
+async fn park_amendment_order(
     deps: &BoardReviewDeps,
     order: &nemesis_board::Issue,
     stop_kind: &'static str,
@@ -996,25 +1005,53 @@ fn park_amendment_order(
         "[BoardReview] 修订单 {} 停车（{stop_kind}）：{why}",
         order.number
     );
-    let handoff_note = super::park_with_handoff(
-        deps,
-        &order.number,
-        order.id,
-        nemesis_board::handoff::HandoffSpec {
-            stop_kind,
-            suggested_action: "manual_check",
-            hint: format!("修订评审结构性失败：{why}；人工核阅后处置"),
-            resume_entry: format!("review.retrigger（number={}，修复后复评）", order.number),
-            environment: serde_json::json!({ "order": order.number }),
-            attempted: vec![attempted],
-        },
-    );
+    // 失败事实先落评论（总监档案与人工现场共用的事实底座；中立措辞，
+    // 挂起态不抢先亮人工牌）。
     post_review_comment(
         store,
         order.id,
         node_id,
-        &format!("⏸ 修订评审停车：{why}{handoff_note}"),
+        &format!("⛔ 修订评审结构性失败：{why}"),
     )?;
+    let arm_spec = nemesis_board::handoff::HandoffSpec {
+        stop_kind,
+        suggested_action: "manual_check",
+        hint: format!("修订评审结构性失败：{why}；人工核阅后处置"),
+        resume_entry: format!("review.retrigger（number={}，修复后复评）", order.number),
+        environment: serde_json::json!({ "order": order.number }),
+        attempted: vec![attempted],
+    };
+    match adjudicate_or_park(
+        deps,
+        order,
+        resolve_issue_review_loop(deps, order).as_ref(),
+        &format!(
+            "修订单 {} 结构性前置失败（{stop_kind}）：{why}——流程前提修复归因属裁决题，请读档案裁决并给三要素指令（诊断证据/解决方案/验收判据）。",
+            order.number
+        ),
+        &Actor::agent(node_id),
+        "",
+        Some(arm_spec),
+    )
+    .await
+    {
+        AdjudicatedExit::RemedyDispatched { attribution, note } => {
+            record_auto_decide(
+                deps,
+                order.id,
+                "director_dispatch",
+                "escalate",
+                serde_json::json!({
+                    "trigger_arm": stop_kind,
+                    "attribution": attribution,
+                    "note": note,
+                }),
+            );
+        }
+        // 穷尽停车由 terminal_close 统一落档案+评论+审计（本站原无审计
+        // 行，无需补记原始行）；S 类挂起不落牌不落档案。
+        AdjudicatedExit::Parked | AdjudicatedExit::PendingSelfheal => {}
+    }
     Ok(true)
 }
 
@@ -1542,8 +1579,11 @@ fn maybe_close_challenge_gate(
 /// Cancelled 留板、拒因评论全量在案，诊断包进停车档案与评论）。**首轮
 /// 拒绝不触发本臂**（逐环修订先烧自己的预算；系统侧预检故障不再首轮
 /// 升格）；烧尽时影响面 < scope 的矛盾走 b 臂（真矛盾人工诊断包）。
+/// （停车出口接总监修复计划批 3：c 臂与 b 臂同走总监，消解判力分裂——
+/// 簿记（链 failed/修订单取消/关闸）保持先于裁决；loop 缺席 / 总监环节
+/// 故障 = S 类自愈挂起；穷尽 = 按原臂档案亮人工牌。原同步 fn 转 async。）
 #[allow(clippy::too_many_arguments)]
-fn replan_arm(
+async fn replan_arm(
     deps: &BoardReviewDeps,
     source: &nemesis_board::Issue,
     order: &nemesis_board::Issue,
@@ -1566,55 +1606,90 @@ fn replan_arm(
         &Actor::system("board-review"),
     )?;
     maybe_close_challenge_gate(deps, ledger, source, node_id);
-    // 停车转人工（流程恢复）：多环节结构性矛盾不再自动重排——源单停
-    // 「验收中」落停车档案与诊断包评论，人工修订后重派/复评。
-    let dispatches = store.list_dispatches(source.id).unwrap_or_default();
-    let handoff_note = super::park_with_handoff(
-        deps,
-        &source.number,
-        source.id,
-        nemesis_board::handoff::HandoffSpec {
-            stop_kind: "challenge_budget_exhausted",
-            suggested_action: "manual_check",
-            hint: format!(
-                "修订包影响面 {impact_scope} 单 ≥ replan_min_scope={replan_min_scope}，多环节矛盾判定为计划结构错——逐环修订治不了结构性问题：人工核查修订链（拒绝链全程留板：修订单 {} 已取消、拒因评论在案）后修订需求再重派/复评",
-                order.number
-            ),
-            resume_entry: "issue.dispatch（修订后重派）/ review.retrigger（number=NB-x）复评"
-                .into(),
-            environment: super::last_dispatch_env(&dispatches),
-            attempted: vec![serde_json::json!({
-                "action": "challenge",
-                "result": format!("影响面 {impact_scope} ≥ replan_min_scope={replan_min_scope}，第 {consumed}/{max_rounds} 轮拒绝"),
-            })],
-        },
-    );
+    // 触发现场先落评论（总监档案与人工现场共用的事实底座；裁决类出口
+    // 先总监后人工，挂起态不抢先亮人工牌）。
     post_review_comment(
         store,
         source.id,
         node_id,
         &format!(
-            "{}⛔ 挑战链终局（计划结构错）：修订影响面 {impact_scope} 单 ≥ replan_min_scope={replan_min_scope}——矛盾横跨多环节，逐环修订治不了结构性问题，已停止自动处理，请人工裁决（修订单 {} 已取消，拒因留板在案）。\n\n### 触发现场（第 {consumed}/{max_rounds} 轮拒绝）\n{reason_title}：{detail}\n{handoff_note}",
+            "{}⛔ 挑战链终局（计划结构错）：修订影响面 {impact_scope} 单 ≥ replan_min_scope={replan_min_scope}——矛盾横跨多环节，逐环修订治不了结构性问题，已停止自动处理（修订单 {} 已取消，拒因留板在案）。\n\n### 触发现场（第 {consumed}/{max_rounds} 轮拒绝）\n{reason_title}：{detail}",
             human_mention, order.number
         ),
     )?;
-    record_auto_decide(
+    let dispatches = store.list_dispatches(source.id).unwrap_or_default();
+    let arm_spec = nemesis_board::handoff::HandoffSpec {
+        stop_kind: "challenge_budget_exhausted",
+        suggested_action: "manual_check",
+        hint: format!(
+            "修订包影响面 {impact_scope} 单 ≥ replan_min_scope={replan_min_scope}，多环节矛盾判定为计划结构错——逐环修订治不了结构性问题：人工核查修订链（拒绝链全程留板：修订单 {} 已取消、拒因评论在案）后修订需求再重派/复评",
+            order.number
+        ),
+        resume_entry: "issue.dispatch（修订后重派）/ review.retrigger（number=NB-x）复评".into(),
+        environment: super::last_dispatch_env(&dispatches),
+        attempted: vec![serde_json::json!({
+            "action": "challenge",
+            "result": format!("影响面 {impact_scope} ≥ replan_min_scope={replan_min_scope}，第 {consumed}/{max_rounds} 轮拒绝"),
+        })],
+    };
+    match adjudicate_or_park(
         deps,
-        source.id,
-        "escalate_human",
-        "FAIL",
-        serde_json::json!({
-            "order": order.number,
-            "chain_seq": chain_seq,
-            "rounds": consumed,
-            "max_rounds": max_rounds,
-            "impact_scope": impact_scope,
-            "replan_min_scope": replan_min_scope,
-            "reason": reason_title,
-        }),
-    );
+        source,
+        resolve_issue_review_loop(deps, source).as_ref(),
+        &format!(
+            "挑战链终局（第 {consumed}/{max_rounds} 轮拒绝，影响面 {impact_scope} 单 ≥ replan_min_scope={replan_min_scope}）：多环节结构性矛盾的处置归因（需求/拆解/执行/验收判据）属裁决题，请读档案裁决并给三要素指令（诊断证据/解决方案/验收判据）。",
+        ),
+        &Actor::agent(node_id),
+        human_mention,
+        Some(arm_spec),
+    )
+    .await
+    {
+        AdjudicatedExit::RemedyDispatched { attribution, note } => {
+            record_auto_decide(
+                deps,
+                source.id,
+                "director_dispatch",
+                "FAIL",
+                serde_json::json!({
+                    "trigger_arm": "challenge_budget_exhausted",
+                    "order": order.number,
+                    "chain_seq": chain_seq,
+                    "rounds": consumed,
+                    "max_rounds": max_rounds,
+                    "impact_scope": impact_scope,
+                    "replan_min_scope": replan_min_scope,
+                    "reason": reason_title,
+                    "attribution": attribution,
+                    "note": note,
+                }),
+            );
+        }
+        AdjudicatedExit::Parked => {
+            // 原始审计行补记（防抖/重放去重按行名匹配——terminal_close 落
+            // 的 escalate_human 行在前，原始行在后保「最新 = 本臂原语义」，
+            // 旧审计面零漂移）。
+            record_auto_decide(
+                deps,
+                source.id,
+                "escalate_human",
+                "FAIL",
+                serde_json::json!({
+                    "order": order.number,
+                    "chain_seq": chain_seq,
+                    "rounds": consumed,
+                    "max_rounds": max_rounds,
+                    "impact_scope": impact_scope,
+                    "replan_min_scope": replan_min_scope,
+                    "reason": reason_title,
+                }),
+            );
+        }
+        // S 类挂起不落牌不落档案（恢复链自动重入）。
+        AdjudicatedExit::PendingSelfheal => {}
+    }
     warn!(
-        "[BoardReview] 修订单 {} 挑战链终局（影响面 {impact_scope}≥{replan_min_scope}，第 {consumed}/{max_rounds} 轮拒绝）：链 failed，源单 {} 停车转人工",
+        "[BoardReview] 修订单 {} 挑战链终局（影响面 {impact_scope}≥{replan_min_scope}，第 {consumed}/{max_rounds} 轮拒绝）：链 failed，源单 {} 总监前置（原 c 臂停车）",
         order.number, source.number
     );
     Ok(())
@@ -1666,7 +1741,8 @@ async fn settle_reject_outcome(
     Ok(true)
 }
 
-fn reject_round(
+/// （原同步 fn 转 async：c 臂 replan_arm 接总监裁决需要 await。）
+async fn reject_round(
     deps: &BoardReviewDeps,
     source: &nemesis_board::Issue,
     order: &nemesis_board::Issue,
@@ -1711,6 +1787,7 @@ fn reject_round(
                 node_id,
                 human_mention,
             )
+            .await
             .map(|_| RejectOutcome::Handled);
         }
 

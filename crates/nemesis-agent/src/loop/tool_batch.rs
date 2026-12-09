@@ -806,11 +806,19 @@ impl AgentLoop {
     /// 分支绕过——任何自动化开关都压不掉终级卡，烟雾报警器必须响）。
     /// 批准 = 清签名计数继续；用户选停止 / 急停 cancelled / asker 缺席 /
     /// 通路异常 = 一律停轮（fail-closed）。
+    /// （2026-12-10 doom 卡接入技术总监前置裁决计划 批1）：前置臂——
+    /// `doom_director_hook` 在场 + 回合闸未亮 + 两轮预算未尽 → 先问总监：
+    /// `Remedy` = 指令入 pending（下轮注入）+ 签名重臂
+    /// [`DOOM_REARM_TARGET`]（L3 起点 18，值 6 次尝试到硬停）+ 计数；
+    /// `Exhausted`/`Unavailable`/hook 缺席/卡亮过/预算烧完 = 落终级卡
+    /// （fail-closed 现状）。`doom` 参数 = per-turn 状态
+    /// （`TurnState.doom_escalation`，生产侧；测试侧可独立构造）。
     /// `Some(Done(升级停轮文案))`；批准继续 = `None`。
     pub(crate) async fn check_escalation(
         &self,
         turn_guard: &mut crate::turn_guard::TurnGuard,
         context: &RequestContext,
+        doom: &mut crate::turn_guard::DoomEscalationState,
     ) -> Option<AgentEvent> {
         // 通用授权决策器：漂移信号喂入（per-call 节奏——本函数在批内
         // 每 tool-call 循环调用一次）。喂 turn 内最坏签名连击数；安全段
@@ -823,10 +831,56 @@ impl AgentLoop {
             plugin.set_session_drift(&context.session_key, turn_guard.max_failure_streak());
         }
         if let Some((sig, count)) = turn_guard.escalating_signature() {
+            // （2026-12-10 doom 卡接入技术总监前置裁决计划 批1）前置臂：
+            // 递进梯子原则（程序化裁决→总监→人工）在执行期的延伸——
+            // hook 在场 + 回合闸未亮 + 两轮预算未尽 → 先问总监。hook 闭包
+            // 侧做锚解析 + director LLM + 记账；这里只消费 verdict。
+            if let Some(hook) = self.doom_director_hook()
+                && !doom.card_shown
+                && doom.rounds < crate::turn_guard::DOOM_DIRECTOR_MAX_ROUNDS
+            {
+                let error_tail = turn_guard.last_error_tail().map(str::to_string);
+                match hook
+                    .adjudicate(&sig, count, error_tail.as_deref(), doom.rounds, context)
+                    .await
+                {
+                    crate::turn_guard::DoomDirectorVerdict::Remedy { directive } => {
+                        doom.rounds += 1;
+                        doom.directive_pending = Some(directive);
+                        turn_guard.rearm_signature(&sig, crate::turn_guard::DOOM_REARM_TARGET);
+                        warn!(
+                            "[AgentLoop] loop guard escalation on '{}' (x{}) — director remedy round {}/{}, signature re-armed to {}",
+                            sig.split('\x00').next().unwrap_or("tool"),
+                            count,
+                            doom.rounds,
+                            crate::turn_guard::DOOM_DIRECTOR_MAX_ROUNDS,
+                            crate::turn_guard::DOOM_REARM_TARGET,
+                        );
+                        return None;
+                    }
+                    crate::turn_guard::DoomDirectorVerdict::Exhausted => {
+                        warn!(
+                            "[AgentLoop] loop guard escalation on '{}' (x{}) — director exhausted, falling through to terminal card",
+                            sig.split('\x00').next().unwrap_or("tool"),
+                            count,
+                        );
+                    }
+                    crate::turn_guard::DoomDirectorVerdict::Unavailable => {
+                        warn!(
+                            "[AgentLoop] loop guard escalation on '{}' (x{}) — director unavailable, falling through to terminal card",
+                            sig.split('\x00').next().unwrap_or("tool"),
+                            count,
+                        );
+                    }
+                }
+            }
             let approved = self
                 .ask_doom_loop_terminal(&sig, count, context)
                 .await
                 .unwrap_or(false);
+            // 回合闸（批1）：卡亮过即置位（含批准续跑与无人应答 fail-closed
+            // 尝试）——同 turn 后续 doom 直达卡，不再问总监（防乒乓）。
+            doom.card_shown = true;
             if approved {
                 warn!(
                     "[AgentLoop] loop guard escalation on '{}' (x{}) — user approved continuing, clearing signature count",
@@ -905,6 +959,10 @@ impl AgentLoop {
         // model works — tool work is the opposite of a degenerate empty
         // final answer.
         st.degenerate_nudge_pending = None;
+        // （2026-12-10 doom 卡接入技术总监前置裁决计划 批1）：总监指令
+        // 一次性消费——本轮消息构建已注入，模型开始干活即清（与 ⑦ 同款
+        // 瞬时模式；下轮不再重复注入）。
+        st.doom_escalation.directive_pending = None;
 
         // Record the assistant's response with tool calls.
         let tool_calls = response.tool_calls.clone();
@@ -1307,7 +1365,10 @@ impl AgentLoop {
             // 器官 8e（tool_batch.rs）：两终局判定（Some = 终局
             // 事件 → terminal_reason 照记 + return Stop（骨架 push +
             // break）；批准继续 = None 落回批次）。
-            if let Some(ev) = self.check_escalation(&mut st.turn_guard, context).await {
+            if let Some(ev) = self
+                .check_escalation(&mut st.turn_guard, context, &mut st.doom_escalation)
+                .await
+            {
                 st.terminal_reason = Some("escalation");
                 return TurnFlow::Stop(ev);
             }

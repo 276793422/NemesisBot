@@ -18,6 +18,15 @@
 //! maildir append，毫秒级；cooldown 60s + budget 20/min 已把频率压到
 //! 每分钟两位数，不做异步化）。测试进程无 DLL → deliver 恒走缺席臂。
 
+// 唯一生产消费点在 services.rs 的 compliance 双闸 cfg 块内
+//（`#[cfg(all(feature = "security", feature = "compliance"))]`，compliance
+// 非默认 feature）——裸 check 下整块编出，本模块三件全死码。cfg_attr 与
+// wire_doom_director_hook 同款先例：compliance 关 = allow，开 = 正常 lint。
+#![cfg_attr(
+    not(all(feature = "security", feature = "compliance")),
+    allow(dead_code)
+)]
+
 use nemesis_security::SecurityAlertEvent;
 
 /// 告警档案专用分库（与默认主库隔离；MailboxView stats 分库卡可见）。

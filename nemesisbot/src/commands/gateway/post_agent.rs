@@ -267,6 +267,15 @@ pub(crate) async fn init_post_agent(
     // 是 dashboard 视图，非权威——角色闸保持与 write_back 触发链同级；
     // standalone（cluster.enabled=false，无 fleet）board 权威必然是本机，
     // 不受角色闸约束（修复1）。
+    //
+    // doom 总监裁决装配 stash（2026-12-10 批2）：BoardReviewDeps 只在
+    // 下方权威闸块内构造（block-local），而 agent_adapter 在块外构造——
+    // 桥构造需要这份数据穿出闸块。Option stash + 闸内赋值 = 与评审链
+    // 精确同权威（standalone 放行 / enabled+角色闸 / worker 不装）。
+    #[cfg(all(feature = "board", feature = "cluster"))]
+    let mut doom_director_assembly: Option<
+        std::sync::Arc<crate::board_review::BoardReviewDeps>,
+    > = None;
     #[cfg(all(feature = "board", feature = "cluster"))]
     {
         // 修复1（四场景真机发现#3）：standalone 判定进权威闸。此前
@@ -339,6 +348,10 @@ pub(crate) async fn init_post_agent(
                 security_slot: Some(ctx.outbound_dlp_slot.clone()),
             };
             let hook_deps = std::sync::Arc::new(deps);
+            // doom 总监裁决桥（2026-12-10 批2）同权威复用：桥是依赖的
+            // 只读消费者（store/home/moderator_loop/estop），不 move 本体
+            // ——hook_deps 本体照旧 move 进父单收口钩子闭包。
+            doom_director_assembly = Some(hook_deps.clone());
             // 启动重放（BUG-2 根修）用快照——hook_deps 本体随后 move 进
             // 父单收口钩子闭包。
             let replay_sweep_deps = hook_deps.clone();
@@ -978,6 +991,18 @@ pub(crate) async fn init_post_agent(
         agent_adapter.set_restart_hook(Arc::new(move || {
             adapter_for_restart.supervisor_restart();
         }));
+    }
+
+    // doom 终级卡前置总监裁决桥装配（2026-12-10 批2）：与评审链精确同
+    // 权威闸（上方 board 块 stash 的 BoardReviewDeps）——standalone /
+    // enabled+角色闸放行，worker / feature 裁剪形态不装（doom 卡直达，
+    // 与现状一致）。wire_* 自带 stash + start() 重放（agent 重启跟随）。
+    // 项目 loop / 集群 worker loop 不装（射程边界：卡只在 A端主 loop 存在）。
+    #[cfg(all(feature = "board", feature = "cluster"))]
+    if let Some(deps) = doom_director_assembly {
+        agent_adapter.wire_doom_director_hook(std::sync::Arc::new(
+            crate::board_review::DoomDirectorBridge::new(deps),
+        ));
     }
 
     // ---：项目常驻 loop 启动（对话/项目双分组）---

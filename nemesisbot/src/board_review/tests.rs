@@ -2144,6 +2144,17 @@ async fn f3_non_done_parent_and_cancelled_child_skip_review() {
         r#"{"board":{"review":{"auto_close_project":true}}}"#,
     )
     .unwrap();
+    // 总监穷尽适配（停车出口接总监批3）：范围缺口/项目收口臂裁决走总监，
+    // 判不可达成 → 旧「停车转人工」终局断言语义对齐。
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            director_reply: Some(director_infeasible_reply()),
+            negotiation_reply: None,
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("FAIL", ""),
+        }),
+    );
     let creator = nemesis_board::Actor::agent("node-a");
     // ① 存在非 done 顶层父单（竞态防御复核）→ 跳过。
     let pid = deps
@@ -2307,6 +2318,7 @@ async fn f3_pass_completes_project() {
         &[parent],
         &f3_output(nemesis_board::ReviewVerdict::Pass, ""),
     )
+    .await
     .unwrap();
     assert_eq!(
         deps.store.get_project(pid).unwrap().status,
@@ -2345,6 +2357,7 @@ async fn f3_fail_rolls_back_completed_and_comments_parents() {
         std::slice::from_ref(&parent),
         &f3_output(nemesis_board::ReviewVerdict::Fail, "缺少 B 模块交付"),
     )
+    .await
     .unwrap();
     assert_eq!(
         deps.store.get_project(pid).unwrap().status,
@@ -2387,6 +2400,7 @@ async fn f3_fail_on_active_project_keeps_status_but_comments() {
         std::slice::from_ref(&parent),
         &f3_output(nemesis_board::ReviewVerdict::Unsure, ""),
     )
+    .await
     .unwrap();
     assert_eq!(
         deps.store.get_project(pid).unwrap().status,
@@ -2422,6 +2436,7 @@ async fn f3_archived_project_never_rolled_back() {
         std::slice::from_ref(&parent),
         &f3_output(nemesis_board::ReviewVerdict::Fail, "迟到的差评"),
     )
+    .await
     .unwrap();
     assert_eq!(
         deps.store.get_project(pid).unwrap().status,
@@ -2496,6 +2511,7 @@ async fn f3_pass_auto_completes_umbrella_issue() {
         &[umbrella.clone(), real.clone()],
         &f3_output(nemesis_board::ReviewVerdict::Pass, ""),
     )
+    .await
     .unwrap();
 
     assert_eq!(
@@ -3970,12 +3986,13 @@ fn batch3_security_denied_class_roundtrip() {
 }
 
 /// 单节点历史 + 能力类失败（validation_budget）：非无限模式不盲重派，
-/// 转人工 + 审计留痕，状态保持 in_review。
+/// 先总监后人工（批 5 接总监：穷尽 → 按本臂语境停车 + 审计留痕），
+/// 状态保持 in_review。
 #[tokio::test]
 async fn p2a_capability_fail_blocks_blind_same_target_redispatch() {
     use nemesis_board::{CommentType, IssueStatus, NewComment};
 
-    let (deps, _ws) = review_deps("p2a-cap-block");
+    let (deps, ws) = review_deps("p2a-cap-block");
     // re: 失败锚点（远端派发合法形态， 拓扑硬闸不拦）——闸的拦截效果
     // 由此可完全归因于能力类失败保护，而非拓扑硬闸误伤。
     let issue = issue_in_review(
@@ -3983,6 +4000,16 @@ async fn p2a_capability_fail_blocks_blind_same_target_redispatch() {
         "能力失败保护",
         "[CHECK] re:验收完成标志XYZ\n[CHECK] re:交付完成",
         "## 结论\n交付完成",
+    );
+    // 批 5 接总监：装配 moderator loop（总监判不可达成 → 穷尽停车）。
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            director_reply: Some(director_infeasible_reply()),
+            negotiation_reply: None,
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("FAIL", "差距"),
+        }),
     );
     deps.store
         .insert_dispatch(
@@ -4038,15 +4065,42 @@ async fn p2a_capability_fail_blocks_blind_same_target_redispatch() {
             .any(|c| c.content.contains("❌ agent 验收未通过")),
         "闸在 ❌ 重派评论之前生效，不得再落重派意见"
     );
-    // 审计留痕：decision=escalate_human + reason=capability_fail_same_target。
+    // 审计留痕：穷尽停车 terminal_close 先记一行（director_exhausted），
+    // Parked 后补记原臂 escalate_human 行——取最新行断言原臂语义（批 3
+    // 审计映射契约）。
     let audit = deps.store.list_activity(issue.id).unwrap();
     let decide = audit
         .iter()
+        .rev()
         .find(|a| a.action == "auto_decide")
         .expect("必须有 auto_decide 审计");
     let details = decide.details.as_deref().unwrap_or("");
     assert!(details.contains("escalate_human"), "{details}");
     assert!(details.contains("capability_fail_same_target"), "{details}");
+    // 总监前置痕迹：穷尽 terminal 行 + 🎩 穷尽评论 + 停车档案保原臂
+    // stop_kind（ArmSpec 透传）。
+    assert!(
+        audit.iter().any(|a| {
+            a.action == "auto_decide"
+                && a.details
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("director_exhausted")
+        }),
+        "总监穷尽 terminal 行必须在场"
+    );
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("🎩 技术总监穷尽")),
+        "总监穷尽评论必须在场"
+    );
+    let raw = std::fs::read_to_string(nemesis_board::handoff::handoff_path(&ws, &issue.number))
+        .expect("停车档案必须落盘");
+    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(doc["stop_kind"], "capability_fail", "档案保原臂 stop_kind");
+    assert_eq!(doc["suggested_action"], "redispatch");
     // 转人工清账（BUG-20261120-024 回归锁）：能力类停车必须清熔断账本
     // （fail_streak.rs 不变量「非重派终态清账」）——resume_entry 指引的
     // review.retrigger 复评不清账，残留计数会把人工修好后的同签名再败
@@ -4055,6 +4109,85 @@ async fn p2a_capability_fail_blocks_blind_same_target_redispatch() {
         fail_streak_ledger_count(&deps.workspace, issue.id),
         None,
         "能力类转人工后账本必须已清（非重派终态清账不变量）"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// 换节点臂命中（批 5 门禁）：能力类失败（validation_budget）+ 候选池有
+/// 未用节点 → gate 放行（target_switched），不停车不亮人工牌，走正常
+/// 换节点重派（🔁 评论 + 发车新节点）。与单节点臂（上一测）合成两臂
+/// 完整覆盖：有节点换节点，无节点总监前置。
+#[tokio::test]
+async fn p2a_capability_fail_with_fresh_node_switches_instead_of_parking() {
+    use nemesis_board::{CommentType, IssueStatus, NewComment};
+
+    let (deps, _ws) = review_deps("p2a-cap-switch");
+    // 在线候选：node-b（rpc_port 非 0 过闸）——历史只有 node-c，ranked
+    // 换人池过滤后 switch 候选 = node-b。
+    deps.cluster.handle_discovered_node(
+        "node-b",
+        "Node-B",
+        vec!["127.0.0.1".to_string()],
+        19013,
+        "worker",
+        "development",
+        vec![],
+        vec![],
+        "standard",
+    );
+    let issue = issue_in_review_cluster(
+        &deps.store,
+        "能力失败换节点",
+        "[CHECK] re:验收完成标志XYZ\n[CHECK] re:交付完成",
+        "## 结论\n交付完成",
+    );
+    // 连续 2 轮同 worker node-c（DONE）→ pick 预判 Switch（排除历史）。
+    seed_dispatch(&deps.store, "t-p2a-sw-1", issue.id, "node-c");
+    seed_dispatch(&deps.store, "t-p2a-sw-2", issue.id, "node-c");
+    // worker 失败回报带能力类标记（gateway writeback 形态）。
+    deps.store
+        .add_comment(NewComment {
+            issue_id: issue.id,
+            author: nemesis_board::Actor::agent("node-c"),
+            content: worker_fail_comment(
+                "工具参数校验连续失败 2 次，已停止重试。",
+                "validation_budget",
+            ),
+            parent_id: None,
+            ctype: CommentType::Comment,
+        })
+        .unwrap();
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("换节点臂发车闭环");
+    assert!(reviewed);
+
+    // 不亮人工牌：能力类保护评论缺席（gate 被换节点预判放行）。
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    assert!(
+        !comments
+            .iter()
+            .any(|c| c.content.contains("能力类失败保护")),
+        "换节点臂命中不得触发能力类停车保护"
+    );
+    // 🔁 换节点评论 + 发车新节点。
+    let sw = comments
+        .iter()
+        .find(|c| c.content.contains("换节点执行"))
+        .expect("🔁 换节点评论必须在场");
+    assert!(
+        sw.content.contains("node-b"),
+        "评论带新目标: {}",
+        sw.content
+    );
+    let dispatches = deps.store.list_dispatches(issue.id).unwrap();
+    assert_eq!(dispatches.len(), 3, "换节点臂照常发车");
+    assert_eq!(dispatches.last().unwrap().worker_id, "node-b");
+    assert_eq!(
+        deps.store.get_issue(issue.id).unwrap().status,
+        IssueStatus::InProgress,
+        "换节点重派 = 单据继续流转（非停车）"
     );
     let _ = std::fs::remove_dir_all(&deps.home);
 }
@@ -4811,6 +4944,17 @@ async fn worker_loop_marker_parks_for_human() {
         r#"{"board": {"unlimited_mode": true, "challenge": {"enabled": false}}}"#,
     )
     .unwrap();
+    // 总监穷尽适配（停车出口接总监批3）：锚点短路 verdict 不经 LLM，唯一
+    // LLM 调用 = 总监深审——判不可达成 → 旧「停车终局」断言语义对齐。
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            director_reply: Some(director_infeasible_reply()),
+            negotiation_reply: None,
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("FAIL", ""),
+        }),
+    );
     // re: 失败锚点（远端派发合法形态，拓扑硬闸不拦）→ 短路确定性 FAIL。
     let issue = issue_in_review(
         &deps.store,
@@ -4872,8 +5016,11 @@ async fn worker_loop_marker_parks_for_human() {
         Some("escalate_human")
     );
     let audit = deps.store.list_activity(issue.id).unwrap();
+    // 总监穷尽适配（批 3）：最新 auto_decide 行 = 本臂原语义（terminal_close
+    // 的 escalate_human 行在前、原臂补记在后）——取最新行断言。
     let decide = audit
         .iter()
+        .rev()
         .find(|a| a.action == "auto_decide")
         .expect("必须有 auto_decide 审计");
     let details = decide.details.as_deref().unwrap_or("");
@@ -5088,6 +5235,16 @@ async fn worker_loop_declaration_after_lastcall_parks() {
         r#"{"board": {"unlimited_mode": true, "max_redispatch": 9}}"#,
     )
     .unwrap();
+    // 总监穷尽适配（停车出口接总监批3）：判不可达成 → 停车终局断言语义对齐。
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            director_reply: Some(director_infeasible_reply()),
+            negotiation_reply: None,
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("FAIL", ""),
+        }),
+    );
     let issue =
         issue_in_review_no_delivery(&deps.store, "通牒后停车单", "[CHECK] re:验收完成标志XYZ");
     deps.store
@@ -5927,6 +6084,16 @@ async fn challenge_project_chain_gate_stops_new_chain_at_limit() {
         r#"{"board": {"unlimited_mode": true, "challenge": {"max_chains_per_project": 2}}}"#,
     )
     .unwrap();
+    // 总监穷尽适配（停车出口接总监批3）：判不可达成 → 停车终局断言语义对齐。
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            director_reply: Some(director_infeasible_reply()),
+            negotiation_reply: None,
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("FAIL", ""),
+        }),
+    );
     let prd = deps.workspace.join("docs");
     std::fs::create_dir_all(&prd).unwrap();
     std::fs::write(prd.join("prd.md"), "PRD 项目级约束").unwrap();
@@ -6051,8 +6218,10 @@ async fn challenge_project_chain_gate_stops_new_chain_at_limit() {
         gate_comment.content
     );
     let audit = deps.store.list_activity(issue.id).unwrap();
+    // 总监穷尽适配（批 3）：最新 auto_decide 行 = 本臂原语义（取最新行断言）。
     let decide = audit
         .iter()
+        .rev()
         .find(|a| a.action == "auto_decide")
         .expect("必须有 auto_decide（challenge_project_chain_gate 决策）审计");
     let details = decide.details.as_deref().unwrap_or("");
@@ -7203,15 +7372,15 @@ impl nemesis_agent::r#loop::LlmProvider for ScriptedLlm {
 
 /// 捕获 prompt 的 mock LLM：把每次调用的消息全文存下来（注入段断言用），
 /// 固定返回 `reply`。
-struct CapturingLlm {
-    prompts: std::sync::Mutex<Vec<String>>,
-    reply: String,
+pub(crate) struct CapturingLlm {
+    pub(crate) prompts: std::sync::Mutex<Vec<String>>,
+    pub(crate) reply: String,
     /// 技术总监机制计划批 6：总监深审 prompt（含「你是技术总监」+ 契约段）
     /// 命中时返回；None = 回落 reply（旧形态字节不变）。
-    director_reply: Option<String>,
+    pub(crate) director_reply: Option<String>,
     /// 协商裁决 prompt（含 revision_directives 契约段）命中时返回；
     /// None = 回落 reply。
-    negotiation_reply: Option<String>,
+    pub(crate) negotiation_reply: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -7258,7 +7427,7 @@ impl nemesis_agent::r#loop::LlmProvider for CapturingLlm {
 }
 
 /// 合法评审 JSON（reasons 固定一条，gap 可控）。
-fn review_json(verdict: &str, gap: &str) -> String {
+pub(crate) fn review_json(verdict: &str, gap: &str) -> String {
     format!(r#"{{"verdict":"{verdict}","reasons":["系统原因甲"],"gap":"{gap}"}}"#)
 }
 
@@ -7283,11 +7452,11 @@ impl nemesis_agent::r#loop::LlmProvider for SharedLlm {
 /// 技术总监机制计划批 6：总监「判不可达成」结论 JSON——烧尽/预算熔断
 /// 场景的测试适配（终局语义经总监审视后做出，与旧「烧尽即终局」断言
 /// 对齐：终局仍发生，只是决策者从次数闸换成了总监审视）。
-fn director_infeasible_reply() -> String {
+pub(crate) fn director_infeasible_reply() -> String {
     "{\"attribution\":\"architecture\",\"feasible\":false,\"remedy\":\"确认不可达成（测试锚点）\",\"directives\":[],\"evidence\":\"全部修正链档案显示无技术路径\"}".to_string()
 }
 
-fn attach_loop(
+pub(crate) fn attach_loop(
     deps: &BoardReviewDeps,
     provider: std::sync::Arc<dyn nemesis_agent::r#loop::LlmProvider>,
 ) {
@@ -8268,7 +8437,7 @@ async fn llm_unsure_escalates_and_keeps_in_review() {
     attach_loop(
         &deps,
         Arc::new(CapturingLlm {
-            director_reply: None,
+            director_reply: Some(director_infeasible_reply()),
             negotiation_reply: None,
             prompts: std::sync::Mutex::new(Vec::new()),
             reply: review_json("UNSURE", "证据不足"),
@@ -8289,13 +8458,18 @@ async fn llm_unsure_escalates_and_keeps_in_review() {
         decided_word(&deps.store, issue.id).as_deref(),
         Some("escalate_human")
     );
+    // 批 3 两层评论契约：事实评论（不带 ask 字样）+ 🎩 终局评论承载
+    // 「请人工裁决」。
+    let comments = deps.store.list_comments(issue.id).unwrap();
     assert!(
-        deps.store
-            .list_comments(issue.id)
-            .unwrap()
+        comments
             .iter()
-            .any(|c| c.content.contains("🤷 验收 agent 无法定案，请人工裁决")),
-        "必须落转人工评论"
+            .any(|c| c.content.contains("🤷 验收 agent 无法定案")),
+        "必须落转人工事实评论"
+    );
+    assert!(
+        comments.iter().any(|c| c.content.contains("请人工裁决")),
+        "终局评论必须落裁决 ask（🎩 穷尽评论）"
     );
 }
 
@@ -8308,7 +8482,7 @@ async fn llm_fail_budget_exhausted_escalates_with_gap() {
     attach_loop(
         &deps,
         Arc::new(CapturingLlm {
-            director_reply: None,
+            director_reply: Some(director_infeasible_reply()),
             negotiation_reply: None,
             prompts: std::sync::Mutex::new(Vec::new()),
             reply: review_json("FAIL", "缺口甲"),
@@ -8563,7 +8737,7 @@ async fn evidence_gate_missing_delivery_downgrades_pass_to_fail() {
     attach_loop(
         &deps,
         Arc::new(CapturingLlm {
-            director_reply: None,
+            director_reply: Some(director_infeasible_reply()),
             negotiation_reply: None,
             prompts: std::sync::Mutex::new(Vec::new()),
             reply: review_json("PASS", ""),
@@ -8721,7 +8895,7 @@ async fn evidence_gate_global_switch_applies_to_plain_issues() {
     attach_loop(
         &deps,
         Arc::new(CapturingLlm {
-            director_reply: None,
+            director_reply: Some(director_infeasible_reply()),
             negotiation_reply: None,
             prompts: std::sync::Mutex::new(Vec::new()),
             reply: review_json("PASS", ""),
@@ -9626,7 +9800,7 @@ async fn llm_need_evidence_selfcheck_dispatch_failure_falls_back() {
     attach_loop(
         &deps,
         Arc::new(CapturingLlm {
-            director_reply: None,
+            director_reply: Some(director_infeasible_reply()),
             negotiation_reply: None,
             prompts: std::sync::Mutex::new(Vec::new()),
             reply: r#"{"verdict":"UNSURE","reasons":["证据不足"],"gap":"缺运行输出","need_evidence":true,"evidence_request":"请贴运行输出"}"#.to_string(),
@@ -9648,11 +9822,16 @@ async fn llm_need_evidence_selfcheck_dispatch_failure_falls_back() {
         deps.store.get_issue(issue.id).unwrap().status,
         IssueStatus::InReview
     );
+    // 批 3 两层评论契约：事实评论 + 🎩 终局评论（ask 字样由终局承载）。
     assert!(
         comments
             .iter()
-            .any(|c| c.content.contains("验收 agent 无法定案，请人工裁决")),
-        "取证失败必须转人工兜底"
+            .any(|c| c.content.contains("验收 agent 无法定案")),
+        "取证失败必须落转人工事实评论"
+    );
+    assert!(
+        comments.iter().any(|c| c.content.contains("请人工裁决")),
+        "取证失败必须落终局裁决 ask（🎩 穷尽评论）"
     );
     assert!(
         !deps.selfcheck.has_inflight(issue.id),
@@ -9958,7 +10137,7 @@ async fn parent_llm_fail_escalates_with_gap_comment() {
     attach_loop(
         &deps,
         Arc::new(CapturingLlm {
-            director_reply: None,
+            director_reply: Some(director_infeasible_reply()),
             negotiation_reply: None,
             prompts: std::sync::Mutex::new(Vec::new()),
             reply: review_json("FAIL", "子单结论互相矛盾"),
@@ -10108,7 +10287,7 @@ async fn parent_llm_fail_remediation_cap_exhausted_escalates() {
     attach_loop(
         &deps,
         Arc::new(CapturingLlm {
-            director_reply: None,
+            director_reply: Some(director_infeasible_reply()),
             negotiation_reply: None,
             prompts: std::sync::Mutex::new(Vec::new()),
             reply: review_json("FAIL", "仍有差距"),
@@ -10213,7 +10392,7 @@ async fn review_issue_diverts_parent_with_children_to_parent_review() {
     attach_loop(
         &deps,
         Arc::new(CapturingLlm {
-            director_reply: None,
+            director_reply: Some(director_infeasible_reply()),
             negotiation_reply: None,
             prompts: std::sync::Mutex::new(Vec::new()),
             reply: review_json("FAIL", "子单结论缺口"),
@@ -10261,7 +10440,7 @@ async fn ua_unsure_park_writes_handoff_archive() {
     attach_loop(
         &deps,
         Arc::new(CapturingLlm {
-            director_reply: None,
+            director_reply: Some(director_infeasible_reply()),
             negotiation_reply: None,
             prompts: std::sync::Mutex::new(Vec::new()),
             reply: review_json("UNSURE", "证据不足"),
@@ -10311,7 +10490,7 @@ async fn ua_budget_park_writes_handoff_archive() {
     attach_loop(
         &deps,
         Arc::new(CapturingLlm {
-            director_reply: None,
+            director_reply: Some(director_infeasible_reply()),
             negotiation_reply: None,
             prompts: std::sync::Mutex::new(Vec::new()),
             reply: review_json("FAIL", "缺口乙"),
@@ -10349,6 +10528,16 @@ async fn ua_defect_gate_park_writes_handoff_archive() {
         r#"{"board":{"auto_close_parent":true}}"#,
     )
     .unwrap();
+    // 总监穷尽适配（停车出口接总监批3）：判不可达成 → 停车档案断言语义对齐。
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            director_reply: Some(director_infeasible_reply()),
+            negotiation_reply: None,
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("FAIL", ""),
+        }),
+    );
     let creator = nemesis_board::Actor::agent("node-a");
     let parent = deps
         .store
@@ -11818,6 +12007,16 @@ mod w5r2parent {
             &deps.home,
             r#"{"auto_close_parent":true,"review":{"parent_remediation_max":0}}"#,
         );
+        // 总监穷尽适配（停车出口接总监批3）：判不可达成 → 转人工终局语义对齐。
+        attach_loop(
+            &deps,
+            Arc::new(CapturingLlm {
+                director_reply: Some(director_infeasible_reply()),
+                negotiation_reply: None,
+                prompts: std::sync::Mutex::new(Vec::new()),
+                reply: review_json("FAIL", ""),
+            }),
+        );
         let parent = w5_issue(
             &deps.store,
             "父单-锚点必败",
@@ -12645,6 +12844,16 @@ async fn parent_defect_gate_blocks_auto_close() {
         r#"{"board":{"auto_close_parent":true}}"#,
     )
     .unwrap();
+    // 总监穷尽适配（停车出口接总监批3）：判不可达成 → 缺陷闸停车断言语义对齐。
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            director_reply: Some(director_infeasible_reply()),
+            negotiation_reply: None,
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("FAIL", ""),
+        }),
+    );
     let creator = nemesis_board::Actor::agent("node-a");
     let parent = deps
         .store
@@ -12795,6 +13004,16 @@ async fn project_defect_gate_blocks_completion() {
         r#"{"board":{"review":{"auto_close_project":true}}}"#,
     )
     .unwrap();
+    // 总监穷尽适配（停车出口接总监批3）：判不可达成 → 缺陷闸停车断言语义对齐。
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            director_reply: Some(director_infeasible_reply()),
+            negotiation_reply: None,
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("FAIL", ""),
+        }),
+    );
     let creator = nemesis_board::Actor::agent("node-a");
     let pid = deps
         .store
@@ -12943,6 +13162,184 @@ async fn director_infeasible_parks_for_human_with_handoff() {
         Some("escalate_human"),
         "总监穷尽停车必须落 escalate_human 审计"
     );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+// ---- 停车出口接总监（修复计划批 1）：adjudicate_or_park 三出口 ----
+
+/// RemedyDispatched 出口：三要素齐的 feasible 裁决 = 方案落地续转——
+/// 绝不落停车档案、不落 escalate_human 审计（单据不亮人工牌）；返工
+/// 指令必须三要素齐全（依据 + 验收判据随指令下发）。
+#[tokio::test]
+async fn adjudicate_remedy_dispatched_does_not_park() {
+    let (deps, ws) = review_deps("adjudicate-remedy");
+    let issue = issue_in_review(&deps.store, "总监接管续转", "", "## 结论\n交付完成");
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            director_reply: Some(
+                r#"{"attribution":"implementation","feasible":true,"remedy":"修前台交接并换条件重跑","directives":["补优雅关闭","重跑取证"],"evidence":"停车档案显示前台丢失","acceptance":"重跑取证输出含 EXPECTED_TOKEN"}"#.to_string(),
+            ),
+            negotiation_reply: None,
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("FAIL", "差距"),
+        }),
+    );
+    let loop_arc = deps
+        .moderator_loop
+        .read()
+        .clone()
+        .expect("moderator loop 已装配");
+    let arm = nemesis_board::handoff::HandoffSpec {
+        stop_kind: "worker_loop",
+        suggested_action: "manual_check",
+        hint: "worker 自报无解".into(),
+        resume_entry: "issue.dispatch".into(),
+        environment: serde_json::json!({}),
+        attempted: vec![],
+    };
+    let exit = director::adjudicate_or_park(
+        &deps,
+        &issue,
+        Some(&loop_arc),
+        "worker 循环升级（测试）",
+        &Actor::agent("node-a"),
+        "",
+        Some(arm),
+    )
+    .await;
+    assert!(
+        matches!(exit, director::AdjudicatedExit::RemedyDispatched { .. }),
+        "三要素齐的 feasible 裁决必须续转: {exit:?}"
+    );
+    assert!(
+        !nemesis_board::handoff::handoff_path(&ws, &issue.number).exists(),
+        "RemedyDispatched 绝不落停车档案"
+    );
+    assert_eq!(
+        decided_word(&deps.store, issue.id),
+        None,
+        "续转出口不落 escalate_human 审计"
+    );
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("🎩 总监指令") && c.content.contains("验收判据")),
+        "返工指令必须带三要素（依据+验收判据随指令下发）: {:?}",
+        comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// Parked 出口 + ArmSpec 透传：总监判不可达成 → 按调用方本臂语境落
+/// 档案（stop_kind / suggested_action 保原臂语义，attempted = 原臂动作
+/// + 总监介入记录追加，hint 总监结论与原臂现场双段）。
+#[tokio::test]
+async fn adjudicate_parked_carries_caller_arm_spec() {
+    let (deps, ws) = review_deps("adjudicate-arm");
+    let issue = issue_in_review(&deps.store, "总监穷尽带臂停车", "", "## 结论\n交付完成");
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            director_reply: Some(director_infeasible_reply()),
+            negotiation_reply: None,
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("FAIL", "差距"),
+        }),
+    );
+    let loop_arc = deps
+        .moderator_loop
+        .read()
+        .clone()
+        .expect("moderator loop 已装配");
+    let arm = nemesis_board::handoff::HandoffSpec {
+        stop_kind: "worker_loop",
+        suggested_action: "redispatch",
+        hint: "worker 自报无解（卡点：MARK_X）".into(),
+        resume_entry: "issue.dispatch（换条件重派）".into(),
+        environment: serde_json::json!({ "worker": "node-b" }),
+        attempted: vec![serde_json::json!({ "action": "redispatch", "result": "循环标记" })],
+    };
+    let exit = director::adjudicate_or_park(
+        &deps,
+        &issue,
+        Some(&loop_arc),
+        "worker 循环升级（测试）",
+        &Actor::agent("node-a"),
+        "",
+        Some(arm),
+    )
+    .await;
+    assert!(
+        matches!(exit, director::AdjudicatedExit::Parked),
+        "判不可达成必须停车亮牌: {exit:?}"
+    );
+    let raw = std::fs::read_to_string(nemesis_board::handoff::handoff_path(&ws, &issue.number))
+        .expect("停车档案必须落盘");
+    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(doc["stop_kind"], "worker_loop", "stop_kind 保原臂语义");
+    assert_eq!(doc["suggested_action"], "redispatch");
+    let attempted = doc["attempted"].as_array().expect("attempted 数组");
+    assert!(
+        attempted.iter().any(|a| a["action"] == "redispatch"),
+        "原臂已试动作保留: {attempted:?}"
+    );
+    assert!(
+        attempted.iter().any(|a| a["action"] == "director"),
+        "总监介入记录追加末尾"
+    );
+    let hint = doc["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("技术总监判定不可达成"),
+        "hint 带总监结论段: {hint}"
+    );
+    assert!(
+        hint.contains("worker 自报无解"),
+        "hint 带原臂现场段: {hint}"
+    );
+    assert_eq!(
+        decided_word(&deps.store, issue.id).as_deref(),
+        Some("escalate_human"),
+        "总监穷尽停车必须落 escalate_human 审计"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// loop 缺席出口：S 类自愈挂起——三通道通知发了，但**不落档案不落牌**
+/// （挂起不是决策，decision.rs S 类纪律；恢复 = 重启重放 / retrigger
+/// 自动重入）。
+#[tokio::test]
+async fn adjudicate_loop_missing_pending_selfheal_no_archive() {
+    let (deps, ws) = review_deps("adjudicate-selfheal");
+    let issue = issue_in_review(&deps.store, "总监前置挂起", "", "## 结论\n交付完成");
+    let arm = nemesis_board::handoff::HandoffSpec {
+        stop_kind: "worker_loop",
+        suggested_action: "manual_check",
+        hint: "worker 自报无解".into(),
+        resume_entry: "issue.dispatch".into(),
+        environment: serde_json::json!({}),
+        attempted: vec![],
+    };
+    let exit = director::adjudicate_or_park(
+        &deps,
+        &issue,
+        None,
+        "worker 循环升级（测试）",
+        &Actor::agent("node-a"),
+        "",
+        Some(arm),
+    )
+    .await;
+    assert!(
+        matches!(exit, director::AdjudicatedExit::PendingSelfheal),
+        "loop 缺席必须自愈挂起: {exit:?}"
+    );
+    assert!(
+        !nemesis_board::handoff::handoff_path(&ws, &issue.number).exists(),
+        "S 类挂起不写停车档案（牌永不亮）"
+    );
+    assert_eq!(decided_word(&deps.store, issue.id), None, "挂起不落审计");
     let _ = std::fs::remove_dir_all(&deps.home);
 }
 
@@ -13432,7 +13829,7 @@ async fn parent_unsure_no_actionable_gap_escalates_with_reopen_hint() {
     attach_loop(
         &deps,
         Arc::new(CapturingLlm {
-            director_reply: None,
+            director_reply: Some(director_infeasible_reply()),
             negotiation_reply: None,
             prompts: std::sync::Mutex::new(Vec::new()),
             reply: r#"{"verdict":"UNSURE","reasons":[],"gap":""}"#.to_string(),
@@ -14110,6 +14507,16 @@ async fn transient_retry_cap_exhaustion_falls_back_to_table_and_escalates() {
         &deps.home,
         r#"{"review": {"transient_retry_max": 2, "transient_retry_delay_secs": 0}}"#,
     );
+    // 总监穷尽适配（停车出口接总监批3）：判不可达成 → 决策表转人工终局语义对齐。
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            director_reply: Some(director_infeasible_reply()),
+            negotiation_reply: None,
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("FAIL", ""),
+        }),
+    );
     let issue = issue_in_review_cluster(
         &deps.store,
         "瞬态退避超限",
@@ -14167,7 +14574,9 @@ async fn transient_retry_cap_exhaustion_falls_back_to_table_and_escalates() {
             .exists(),
         "EscalateHuman 走 park_with_handoff 单一收口，档案必须落盘"
     );
-    // 审计序列：transient_retry ×2 → escalate_human。
+    // 审计序列：transient_retry ×2 → escalate_human。总监穷尽适配（批 3）
+    // ：超限臂 terminal_close 先记一行 escalate_human（director_exhausted）
+    // 、Parked 补记原臂 escalate_human 行——尾段两行同词，序列 4 项。
     let decisions: Vec<String> = deps
         .store
         .list_activity(issue.id)
@@ -14187,8 +14596,13 @@ async fn transient_retry_cap_exhaustion_falls_back_to_table_and_escalates() {
         .collect();
     assert_eq!(
         decisions,
-        vec!["transient_retry", "transient_retry", "escalate_human"],
-        "决策审计序列必须完整：两轮退避 + 超限转人工"
+        vec![
+            "transient_retry",
+            "transient_retry",
+            "escalate_human",
+            "escalate_human"
+        ],
+        "决策审计序列必须完整：两轮退避 + 终局行 + 超限转人工原臂补记"
     );
     // 超限清零（落回决策表 = 回合作废）。
     assert_eq!(
@@ -14364,7 +14778,7 @@ async fn selfcheck_local_receiver_word_skips_dispatch_selfcheck() {
         attach_loop(
             &deps,
             Arc::new(CapturingLlm {
-                director_reply: None,
+                director_reply: Some(director_infeasible_reply()),
                 negotiation_reply: None,
                 prompts: std::sync::Mutex::new(Vec::new()),
                 reply: r#"{"verdict":"UNSURE","reasons":["证据不足"],"gap":"缺运行输出","need_evidence":true,"evidence_request":"请贴运行输出"}"#.to_string(),
@@ -14391,12 +14805,17 @@ async fn selfcheck_local_receiver_word_skips_dispatch_selfcheck() {
                 .any(|c| c.content.contains("执行档案直读取证")),
             "[{worker}] 本地词不得走集群档案直读臂（本地无档案合并记录）"
         );
+        // 批 3 两层评论契约：事实评论 + 🎩 终局评论（ask 字样由终局承载）。
         assert!(
             comments
                 .iter()
-                .any(|c| c.content.contains("验收 agent 无法定案，请人工裁决")),
-            "[{worker}] UNSURE 按现有结论转人工兜底: {:?}",
+                .any(|c| c.content.contains("验收 agent 无法定案")),
+            "[{worker}] UNSURE 按现有结论落转人工事实评论: {:?}",
             comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+        );
+        assert!(
+            comments.iter().any(|c| c.content.contains("请人工裁决")),
+            "[{worker}] 终局评论必须落裁决 ask（🎩 穷尽评论）"
         );
         assert_eq!(
             deps.store.get_issue(issue.id).unwrap().status,
@@ -16064,7 +16483,7 @@ async fn fail_streak_tripped_parks_with_handoff_after_three_rounds() {
     attach_loop(
         &deps,
         Arc::new(CapturingLlm {
-            director_reply: None,
+            director_reply: Some(director_infeasible_reply()),
             negotiation_reply: None,
             prompts: std::sync::Mutex::new(Vec::new()),
             reply: review_json("FAIL", "产品缺陷：状态复位异常"),
@@ -16102,8 +16521,10 @@ async fn fail_streak_tripped_parks_with_handoff_after_three_rounds() {
         "熔断停车必须清账（转人工清账纪律，重记应从 1 起）"
     );
     let audit = deps.store.list_activity(issue.id).unwrap();
+    // 总监穷尽适配（批 3）：最新 auto_decide 行 = 本臂原语义（取最新行断言）。
     let decide = audit
         .iter()
+        .rev()
         .find(|a| a.action == "auto_decide")
         .expect("必须有 auto_decide 审计");
     let details = decide.details.as_deref().unwrap_or("");
@@ -16818,7 +17239,7 @@ async fn test_verdict_dev_fix_parks_after_three_rounds_same_problem() {
     attach_loop(
         &deps,
         Arc::new(CapturingLlm {
-            director_reply: None,
+            director_reply: Some(director_infeasible_reply()),
             negotiation_reply: None,
             prompts: std::sync::Mutex::new(Vec::new()),
             reply: review_json("PASS", "全部用例执行完毕"),

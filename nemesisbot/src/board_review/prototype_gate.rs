@@ -741,49 +741,82 @@ async fn gate_fail_arm(
     {
         clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
         let dispatches = store.list_dispatches(issue_id).unwrap_or_default();
-        let handoff_note = park_with_handoff(
-            deps,
-            &issue.number,
-            issue_id,
-            nemesis_board::handoff::HandoffSpec {
-                stop_kind: "prototype_gate_streak",
-                suggested_action: "manual_check",
-                hint: format!(
-                    "机器行为闸同一失败签名连续 {n} 轮（失败场景：{}）：试玩复验无收敛，人工上手试玩定位后复评或手动重派",
-                    failing.join(", ")
-                ),
-                resume_entry: "review.retrigger（number=NB-x，人工处理后复评）".into(),
-                environment: last_dispatch_env(&dispatches),
-                attempted: vec![serde_json::json!({
-                    "action": "prototype_gate_redispatch",
-                    "result": format!("同因熔断：{signature} 连续 {n} 轮"),
-                })],
-            },
+        // 熔断事实先落评论（总监档案与人工现场共用的事实底座；裁决类
+        // 出口先总监后人工，停车出口接总监修复计划批 3）。
+        let streak_note = format!(
+            "⛔ 原型机器行为闸同因熔断：同一批失败场景连续 {n} 轮未通过，已停止重派（处置见后续总监裁决）。",
+            n = n
         );
-        let comment = format!(
-            "{}⛔ 原型机器行为闸同因熔断：同一批失败场景连续 {n} 轮未通过，已停止重派，请人工上手试玩后裁决。\n{handoff_note}",
-            human_mention
-        );
-        // BUG-20261118-173：熔断移交评论写失败不再静默——人工需看到「停止重派」。
         if let Err(e) = store.add_comment(NewComment {
             issue_id,
             author: reviewer.clone(),
-            content: comment,
+            content: streak_note.clone(),
             parent_id: None,
             ctype: CommentType::Comment,
         }) {
             warn!(
-                "[BoardReview] issue {issue_id} 机器闸熔断移交评论落库失败：{e}（熔断流程照常，人工侧可见性受损）"
+                "[BoardReview] issue {issue_id} 机器闸熔断事实评论落库失败：{e}（流程照常，可见性受损）"
             );
         }
-        record_auto_decide(
+        let arm_spec = nemesis_board::handoff::HandoffSpec {
+            stop_kind: "prototype_gate_streak",
+            suggested_action: "manual_check",
+            hint: format!(
+                "机器行为闸同一失败签名连续 {n} 轮（失败场景：{}）：试玩复验无收敛，人工上手试玩定位后复评或手动重派",
+                failing.join(", ")
+            ),
+            resume_entry: "review.retrigger（number=NB-x，人工处理后复评）".into(),
+            environment: last_dispatch_env(&dispatches),
+            attempted: vec![serde_json::json!({
+                "action": "prototype_gate_redispatch",
+                "result": format!("同因熔断：{signature} 连续 {n} 轮"),
+            })],
+        };
+        match adjudicate_or_park(
             deps,
-            issue_id,
-            "escalate_human",
-            "prototype_gate_fail_streak",
-            serde_json::json!({ "signature": signature, "streak": n }),
+            issue,
+            resolve_issue_review_loop(deps, issue).as_ref(),
+            &format!(
+                "机器行为闸同因熔断：失败签名 {signature} 连续 {n} 轮未通过（失败场景：{}）——机械重派授权耗尽，闸失败归因（场景设计/执行方法/判据口径）是裁决题，请读档案裁决并给三要素指令（诊断证据/解决方案/验收判据）。",
+                failing.join(", ")
+            ),
+            &reviewer,
+            &human_mention,
+            Some(arm_spec),
+        )
+        .await
+        {
+            AdjudicatedExit::RemedyDispatched { attribution, note } => {
+                record_auto_decide(
+                    deps,
+                    issue_id,
+                    "director_dispatch",
+                    "prototype_gate_fail_streak",
+                    serde_json::json!({
+                        "trigger_arm": "prototype_gate_streak",
+                        "signature": signature,
+                        "streak": n,
+                        "attribution": attribution,
+                        "note": note,
+                    }),
+                );
+            }
+            AdjudicatedExit::Parked => {
+                // 原始审计行补记（terminal_close 的 escalate_human 行在前，
+                // 原始行在后保「最新 = 本臂原语义」，既有审计面零漂移）。
+                record_auto_decide(
+                    deps,
+                    issue_id,
+                    "escalate_human",
+                    "prototype_gate_fail_streak",
+                    serde_json::json!({ "signature": signature, "streak": n }),
+                );
+            }
+            AdjudicatedExit::PendingSelfheal => {}
+        }
+        warn!(
+            "[BoardReview] issue {issue_id} 机器闸同因熔断（{signature} ×{n}）→ 总监前置（原转人工臂）"
         );
-        warn!("[BoardReview] issue {issue_id} 机器闸同因熔断（{signature} ×{n}）→ 转人工");
         return;
     }
     // estop 检查点：发车前最后一闸。

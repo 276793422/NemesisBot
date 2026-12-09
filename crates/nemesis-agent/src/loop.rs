@@ -356,6 +356,13 @@ pub(crate) struct SecurityState {
     /// 未装配 = `None` = 审批通路缺失，escalation 直接停轮（fail-closed）。
     pub(crate) question_asker:
         parking_lot::RwLock<Option<Arc<dyn nemesis_types::agent::QuestionAsker>>>,
+    /// （2026-12-10 doom 卡接入技术总监前置裁决计划 批1）：doom 终级卡
+    /// 前置总监裁决 hook。gateway 在 A端主 loop 装配闭包（session_key →
+    /// board 任务锚 → 总监两轮裁决，进程内直调）；项目 loop / 集群 loop /
+    /// headless 不装配（射程边界——它们没有卡）。未装配 = `check_escalation`
+    /// 直达终级卡 = 现状零回归。
+    pub(crate) doom_director_hook:
+        parking_lot::RwLock<Option<Arc<dyn crate::turn_guard::DoomDirectorHook>>>,
     /// （凭据 vault）：凭据索要卡 broker——Auth 失败经此向
     /// 用户发卡要凭据（值不 transit agent 事件：respond 侧先落 vault 再送
     /// 裁决，等待侧只拿 `CredentialOutcome`）。gateway 装配
@@ -1136,6 +1143,7 @@ impl AgentLoop {
                 approval_responder: parking_lot::RwLock::new(None),
                 question_responder: parking_lot::RwLock::new(None),
                 question_asker: parking_lot::RwLock::new(None),
+                doom_director_hook: parking_lot::RwLock::new(None),
                 credential_broker: parking_lot::RwLock::new(None),
                 credential_card_guard: Arc::new(
                     crate::r#loop::credential_injection::CredentialCardGuard::new(),
@@ -1875,6 +1883,11 @@ mod canvas_turn_tests;
 // check_escalation 自动批准臂（清签名继续 / 关闭态停轮 / 配置闸 AND 极性）。
 #[cfg(all(test, feature = "security"))]
 mod approval_auto_tests;
+// （2026-12-10 doom 卡接入技术总监前置裁决计划 批1）：doom 终级卡前置
+// 总监裁决 hook 消费面（三分支 / 重臂窗口 6 次 / 两轮预算 / 回合闸 /
+// 无 hook 零回归 + 卡批准链路整合钉）。
+#[cfg(test)]
+mod doom_director_tests;
 // characterization + golden transcript harness（基线在 loop/testdata/golden）。
 #[cfg(test)]
 mod characterization_tests;

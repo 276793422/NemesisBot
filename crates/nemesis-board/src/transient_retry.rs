@@ -116,6 +116,16 @@ pub fn director_key_for(home: &std::path::Path, issue_id: i64) -> String {
     format!("{}:{issue_id}", home.display())
 }
 
+/// doom 总监记录键（2026-12-10 doom 卡前置裁决计划 批3）：`{home}:{issue_id}:doom`
+/// ——与评审链总监键（[`director_key_for`]）**分命名空间**互不挤占（同单
+/// 先后吃两种总监时轮次/指纹互不串账）。值同 [`DirectorRounds`] 形态：
+/// (本轮介入序号, 上轮方案 hash)——loop 侧 TurnState 只管 per-turn 预算
+/// 计数，这里的键只落记录（评论/审计的常驻伴随账），随
+/// [`clear_issue_ledgers`] 漏斗齐清。
+pub fn doom_key_for(home: &std::path::Path, issue_id: i64) -> String {
+    format!("{}:{issue_id}:doom", home.display())
+}
+
 /// design_flawed 驳回账本键（home:issue:worker 复合）。
 pub fn design_flaw_reject_key_for(home: &std::path::Path, issue_id: i64, worker: &str) -> String {
     format!("{}:{issue_id}:{worker}", home.display())
@@ -189,6 +199,12 @@ pub fn clear_issue_ledgers(
     let dkey = director_key_for(home, issue_id);
     let _ = DIRECTOR_ROUNDS.lock().map(|mut m| {
         m.remove(&dkey);
+    });
+    // doom 总监记录键（2026-12-10 批3）：分命名空间同漏斗齐清——漏斗纪律
+    // 「多账本各臂只清自己知道的那件」的历史不一致不在这里复发。
+    let doom_key = doom_key_for(home, issue_id);
+    let _ = DIRECTOR_ROUNDS.lock().map(|mut m| {
+        m.remove(&doom_key);
     });
     // design_flawed 驳回账本按 worker 键——漏斗只有 issue 维度，扫缀清
     //（键前缀 home:issue: 全摘）。表小（活跃返工单级别），线性扫无压力。

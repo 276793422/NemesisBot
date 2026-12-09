@@ -968,6 +968,24 @@ impl nemesis_types::agent::QuestionAsker for StubWiringResponder {
     }
 }
 
+/// doom hook 接线钉子（2026-12-10 批2）：恒 Exhausted 哑实现——wiring
+/// 测试只关心 stash/重放，不跑裁决。
+struct StubDoomHook;
+
+#[async_trait::async_trait]
+impl nemesis_agent::turn_guard::DoomDirectorHook for StubDoomHook {
+    async fn adjudicate(
+        &self,
+        _sig: &str,
+        _count: u32,
+        _error_tail: Option<&str>,
+        _round: u32,
+        _context: &nemesis_agent::RequestContext,
+    ) -> nemesis_agent::turn_guard::DoomDirectorVerdict {
+        nemesis_agent::turn_guard::DoomDirectorVerdict::Exhausted
+    }
+}
+
 #[tokio::test]
 async fn runtime_wiring_survives_loop_rebuild() {
     let bus = Arc::new(nemesis_bus::MessageBus::new());
@@ -982,6 +1000,7 @@ async fn runtime_wiring_survives_loop_rebuild() {
     let stub: Arc<StubWiringResponder> = Arc::new(StubWiringResponder);
     adapter.wire_approval_responder(stub.clone());
     adapter.wire_question_broker(stub.clone(), stub);
+    adapter.wire_doom_director_hook(Arc::new(StubDoomHook));
 
     let first = adapter.current().expect("loop running");
     assert!(
@@ -991,6 +1010,10 @@ async fn runtime_wiring_survives_loop_rebuild() {
     assert!(
         first.question_responder().is_some(),
         "当前 loop 必须即时挂上 question 应答端"
+    );
+    assert!(
+        first.doom_director_hook().is_some(),
+        "当前 loop 必须即时挂上 doom 总监前置 hook"
     );
 
     // stop → factory 重建分支。
@@ -1009,6 +1032,10 @@ async fn runtime_wiring_survives_loop_rebuild() {
     assert!(
         rebuilt.question_responder().is_some(),
         "重建 loop 必须重放 question 应答端（否则 question.respond 诚实报未装配，提问挂死到超时）"
+    );
+    assert!(
+        rebuilt.doom_director_hook().is_some(),
+        "重建 loop 必须重放 doom 总监前置 hook（否则 agent 重启后 doom 直达卡，总监前置裁决静默失效）"
     );
     // asker getter 是 pub(crate)，跨 crate 断言不到——与 responder 同一
     // stash 同一重放路径，responder 在场即证明重放已跑。
@@ -1046,6 +1073,7 @@ async fn wiring_after_stop_stashes_and_replays_on_rebuild() {
     let stub: Arc<StubWiringResponder> = Arc::new(StubWiringResponder);
     adapter.wire_approval_responder(stub.clone());
     adapter.wire_question_broker(stub.clone(), stub);
+    adapter.wire_doom_director_hook(Arc::new(StubDoomHook));
     assert!(
         adapter.current().is_none(),
         "stash-only 窗口不得凭空造 loop"
@@ -1062,6 +1090,10 @@ async fn wiring_after_stop_stashes_and_replays_on_rebuild() {
     assert!(
         rebuilt.question_responder().is_some(),
         "stash-only 接线必须经 start 重放"
+    );
+    assert!(
+        rebuilt.doom_director_hook().is_some(),
+        "stash-only 的 doom hook 同样必须经 start 重放"
     );
     adapter.stop().expect("stop");
 }

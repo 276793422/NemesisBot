@@ -192,7 +192,7 @@ pub use touchpoint::{
 pub use transient_retry::{
     DirectorRounds, design_flaw_reject_bump, design_flaw_reject_count, design_flaw_reject_key_for,
     design_flaw_reject_reset, director_key_for, director_rounds_get, director_rounds_set,
-    fnv1a64_of,
+    doom_key_for, fnv1a64_of,
 };
 pub use wait::{ReplyWaitRegistry, WaitRegistration, WaitReply, accept_comment};
 pub use wrapup::render_project_report;
