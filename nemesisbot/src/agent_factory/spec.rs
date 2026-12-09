@@ -439,6 +439,12 @@ pub fn build_agent_loop_from_spec(
     // 指令链（AGENTS.md/CLAUDE.md）根锚项目目录——项目可带自己的指令
     // 文件，与主 workspace 互不影响。
     agent_loop.set_workspace_root(project_dir.clone());
+    // 项目附加放行目录清单（2026-12-08）：仅把用户注册表 extra_dirs 注入
+    // loop 单一真相源（每轮 # Environment 快照与越界拒绝纠偏共用），绝不
+    // 把 Bot 域内部放行根（agent_home / <ws>/agents / 知识库根）暴露给模型。
+    if !spec.extra_dirs.is_empty() {
+        agent_loop.set_workspace_extra_dirs(spec.extra_dirs.clone());
+    }
     // 会话资产区根（2026-11-16 污染修复）：**主 workspace 锚**——项目
     // loop 的 workspace_root 是项目目录（用户真实工作树），`agents/<id>/
     // home` 资产树不得落进去；uploads/plans/hydrate/图片/记忆域五族消费

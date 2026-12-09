@@ -635,11 +635,16 @@ pub fn tool_to_operation(tool_name: &str) -> Option<OperationType> {
         "board_claim" | "board_discuss" | "board_asset" => {
             Some(OperationType::NetworkRequest)
         }
-        // goal/loop 排程/插件提案（BUG-20261125-050 同批补齐）：goal 写
-        // goals/*.md + 注册表（delete/disable 还写 config.json 开关）、
-        // loop_wakeup/loop_finish 写 loops 排程、plugin_propose 写提案
-        // 文件（装配漏斗另有审批卡）→ FileWrite。
-        "goal" | "loop_wakeup" | "loop_finish" | "plugin_propose" => {
+        // goal/loops/events 排程/插件提案（BUG-20261125-050 同批补齐；2026-12-09
+        // loops 三工具收编为单工具六 action、events 工具族批 B 同批补齐，
+        // 混合 action 按工具名粒度映射取保守写面档——status/history 查询
+        // 随之同档，审计噪音略增、无卡不受影响）：
+        // goal 写 goals/*.md + 注册表（delete/disable 还写 config.json 开关）、
+        // loops 写 loops/*.json 排程（create/pause/finish/delete 全为状态
+        // 变更面）、events 写 config/events.json 规则（add/delete 全为状态
+        // 变更面；webhook token 明文凭据写入面）、plugin_propose 写提案文件
+        // （装配漏斗另有审批卡）→ FileWrite。
+        "goal" | "loops" | "events" | "plugin_propose" => {
             Some(OperationType::FileWrite)
         }
         // mcp_call（BUG-20261125-050 同批补齐）：stdio 臂（command 在场）
@@ -677,10 +682,12 @@ pub fn tool_to_operation(tool_name: &str) -> Option<OperationType> {
             Some(OperationType::Internal)
         }
         // 纯读/静态查询/纯声明面（BUG-20261125-050 同批补齐）：
-        // loop_status 只读排程、plugin_search 只读搜索、present_files/
+        // plugin_search 只读搜索、present_files/
         // present_plan 纯声明（零复制零改动）、tools_schema_get 静态
-        // schema 查询 → Internal（LOW，8 层照跑）。
-        | "loop_status" | "plugin_search" | "present_files" | "present_plan"
+        // schema 查询 → Internal（LOW，8 层照跑）。（loops 单工具六 action
+        // 2026-12-09 收编后含读（status）含写（create/pause/finish/delete），
+        // 按工具名粒度取保守档归 FileWrite——不再在本臂。）
+        | "plugin_search" | "present_files" | "present_plan"
         | "tools_schema_get" => {
             Some(OperationType::Internal)
         }

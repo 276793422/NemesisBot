@@ -149,8 +149,8 @@ pub fn sweep_loop(st: &mut LoopState, now_ms: i64, estop: bool) -> Option<SweepO
     }
     // BUG-20261205-048：turn 计数移到投递裁决之后——cron 重算失败停车并未
     // 投递任何唤醒，旧序先 +1 会让本次凭空消耗预算（幻影 turn）。
-    // cron 周期 → 重算下次；一次性 → 清排程（agent 须再 loop_wakeup——
-    // 自配速核心：下次何时醒来由 agent 自己决定）。
+    // cron 周期 → 重算下次；一次性 → 清排程（agent 须再 loops(action=wakeup)
+    // ——自配速核心：下次何时醒来由 agent 自己决定）。
     if let Some(expr) = st.cron.clone() {
         match cron_next_ms(now_ms, &expr) {
             Ok(next) => st.next_wake_ms = Some(next),
@@ -196,7 +196,7 @@ fn wake_message(st: &LoopState, _now_ms: i64) -> String {
         }
         msg.push('\n');
     }
-    msg.push_str("你来决定继续/调整/收尾：继续则 loop_wakeup 安排下次唤醒（可带 note 记录进度）；完成则 loop_finish 总结收尾。");
+    msg.push_str("你来决定继续/调整/收尾：继续则 loops(action=wakeup) 安排下次唤醒（可带 note 记录进度）；完成则 loops(action=finish) 总结收尾；中途要停可 loops(action=pause)（恢复需人）。");
     msg
 }
 

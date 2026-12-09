@@ -862,6 +862,13 @@ pub struct AgentLoop {
     /// chain. `None` disables the instructions section of the merged
     /// context digest.
     workspace_root: parking_lot::RwLock<Option<std::path::PathBuf>>,
+    /// 项目附加放行目录清单（2026-12-08 单一真相源）：装配期仅由项目 loop
+    /// 从 `AgentLoopSpec::extra_dirs`（用户注册表 `projects.json` 的
+    /// `extra_dirs`）注入；主/集群/headless/自建记录 loop 保持空 Vec。与
+    /// `WorkspaceBoundary::extra_roots` 刻意分离——后者混入 Bot 域内部放行根
+    /// （`agent_home`、`<ws>/agents`、知识库重定向根），不得作为用户附加目录
+    /// 暴露给模型。每轮 `# Environment` 快照与越界拒绝纠偏同读本字段。
+    workspace_extra_dirs: parking_lot::RwLock<Vec<std::path::PathBuf>>,
     /// vault 域绑定 sidecar 权威路径（`<主workspace>/config/config.vault.json`；
     /// 路径分裂修复 2026-11-11：此前 dispatch 闸从 config.json 同目录
     /// 推导——与 CLI `vault bind` 写入侧（workspace config 目录）路径分裂，
@@ -1222,6 +1229,7 @@ impl AgentLoop {
             inbox: std::sync::Arc::new(crate::inbox::Inbox::new(crate::inbox::DEFAULT_QUEUE_SIZE)),
             turn_task_handles: parking_lot::Mutex::new(Vec::new()),
             workspace_root: parking_lot::RwLock::new(None),
+            workspace_extra_dirs: parking_lot::RwLock::new(Vec::new()),
             vault_domain_config_path: parking_lot::RwLock::new(None),
             session_home_root: parking_lot::RwLock::new(None),
             profile_root: parking_lot::RwLock::new(None),
@@ -2048,3 +2056,9 @@ mod bug24_tests;
 // None 旧行为 / spawn_turn_task 带锚端到端 + Drop 清理。
 #[cfg(test)]
 mod work_timeline_tests;
+
+// 项目附加放行目录（extra_dirs）对 LLM 可见性回归锁（2026-12-08）：
+// ① # Environment 快照注入（空清单逐字节不变 / 不碰 system prompt / 不泄漏内部根）；
+// ② 越界拒绝纠偏（文件与远程执行体同源 / 不误伤 exec cwd 拒绝）。
+#[cfg(test)]
+mod extra_dirs_visibility_tests;

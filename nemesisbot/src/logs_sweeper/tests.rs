@@ -381,6 +381,7 @@ fn flat_family_sweep_deletes_expired_keeps_fresh() {
             exec_checkpoints: 1,
             forge_learn: 30,
             content_safety_patrol: 30,
+            events: 30,
             session_tree: 30,
             session_tree_cluster: 7,
             session_tree_board: 0,
@@ -1037,7 +1038,7 @@ fn all_zero_ttl_sweeps_nothing() {
     let stats = sweep_workspace_logs(ws.path(), &LogsTtl::all_disabled_shape(), old_now());
     assert!(
         stats.iter().all(|(_, s)| s.deleted == 0 && s.failed == 0),
-        "十八族全 0 = 零触碰: {stats:?}"
+        "十九族全 0 = 零触碰: {stats:?}"
     );
     assert_eq!(names(&sl), vec!["ancient.jsonl"], "夹具原样保留");
 }
@@ -1156,7 +1157,7 @@ fn per_sweep_cap_bounds_deletions() {
 }
 
 impl LogsTtl {
-    /// 测试助记：十八族全 0 形态。
+    /// 测试助记：十九族全 0 形态。
     fn all_disabled_shape() -> Self {
         Self {
             session_logs: 0,
@@ -1177,6 +1178,7 @@ impl LogsTtl {
             exec_checkpoints: 0,
             forge_learn: 0,
             content_safety_patrol: 0,
+            events: 0,
             session_tree: 0,
             session_tree_cluster: 0,
             session_tree_board: 0,
@@ -1191,7 +1193,7 @@ impl LogsTtl {
 
 #[test]
 fn read_logs_ttl_parses_config_values() {
-    // 现读 config logs 段 → 十八族 TTL 解析值（热生效语义的数据面）。
+    // 现读 config logs 段 → 十九族 TTL 解析值（热生效语义的数据面）。
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join("config.json");
     std::fs::write(
@@ -1642,4 +1644,44 @@ fn tree_arm_board_opt_in_ttl_trashes_dead_tree() {
     )
     .unwrap();
     assert_eq!(manifest["home_type"], "board");
+}
+
+// —— events：事件载荷记录账本（第十九族，2026-12-09 事件落盘批补）——
+// 形态与写端 nemesis-events/src/record.rs 同构：
+// `logs/events/{rule_id}/{ts_ms}_{seq}.json` 规则目录族（TTL 锚在规则
+// 目录层——活跃规则 mtime 随新记录刷新保命，冷规则整目录清）。
+
+#[test]
+fn events_family_sweeps_rule_dirs_and_spares_active() {
+    let ws = tempfile::tempdir().unwrap();
+    let ev = ws.path().join("logs").join("events");
+    let cold = ev.join("cold-rule");
+    std::fs::create_dir_all(&cold).unwrap();
+    std::fs::write(cold.join("1000_1.json"), "{\"v\":1}").unwrap();
+    std::fs::write(cold.join("1000_2.json"), "{\"v\":1}").unwrap();
+
+    // 时钟拨 40 天（old_now，默认 30d）：冷规则目录整删（目录级生命周期，
+    // 含全部记录文件）。「活跃规则保命」半臂不在此造：不引 filetime
+    //（suite 先例），目录 mtime 无法相对拨后时钟回拨——refresh 保命语义
+    // 由 request_logs / forge_learn 同构目录族既有测试锚定（同一
+    // entries_are_dirs 判定 + 同一整删路径）。
+    let stats = sweep_workspace_logs(ws.path(), &LogsTtl::default(), old_now());
+    let events = stats.iter().find(|(f, _)| f.name() == "events").unwrap().1;
+    assert_eq!(events.deleted, 1, "冷规则目录整删（含两记录）: {stats:?}");
+    assert_eq!(events.failed, 0);
+    assert!(!cold.exists(), "冷规则目录已清（目录级生命周期）");
+
+    // 新鲜规则目录保留（夹具 mtime 现下，时钟不拨 = < 30d）。
+    std::fs::create_dir_all(&cold).unwrap();
+    std::fs::write(cold.join("9999_9.json"), "{\"v\":1}").unwrap();
+    let stats = sweep_workspace_logs(ws.path(), &LogsTtl::default(), now());
+    let events = stats.iter().find(|(f, _)| f.name() == "events").unwrap().1;
+    assert_eq!(events.deleted, 0, "新鲜规则目录保命: {stats:?}");
+    assert_eq!(names(&cold), vec!["9999_9.json"]);
+
+    // 族关（0）：相对拨前时钟已超龄（40d >= 30d）的目录零触碰。
+    let stats = sweep_workspace_logs(ws.path(), &LogsTtl::all_disabled_shape(), old_now());
+    let events = stats.iter().find(|(f, _)| f.name() == "events").unwrap().1;
+    assert_eq!(events.deleted, 0, "族关零触碰: {stats:?}");
+    assert_eq!(names(&cold), vec!["9999_9.json"]);
 }

@@ -61,6 +61,7 @@ mod workflow;
 
 pub use cluster_rpc::*;
 pub use exec::*;
+pub(crate) use fs::OUTSIDE_WORKSPACE_DENIAL_MARKER;
 pub use fs::*;
 pub use interactive::*;
 pub use mcp::*;

@@ -1702,3 +1702,477 @@ async fn probe_client_follows_same_origin_redirect() {
         "第二跳命中同源新路径，got: {second}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 批 C：事件载荷全量落盘（记录账本）——交付消息带「完整载荷」行、闸裁决
+// 落记录、写失败不阻塞交付、落盘关闭旧形态锚定。
+// ---------------------------------------------------------------------------
+
+/// 读规则目录下全部记录文件（按文件名排序 = seq 序）。gate 丢弃场景一次
+/// flush 落一条——「先 delivered 后 dropped_*」的两 flush 场景恰两条。
+fn read_records(root: &std::path::Path, rule_id: &str) -> Vec<crate::record::EventRecord> {
+    let dir = root.join(rule_id);
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("records dir {:?} missing: {e}", dir))
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    entries
+        .into_iter()
+        .map(|p| {
+            let raw = std::fs::read_to_string(&p).unwrap();
+            serde_json::from_str(&raw)
+                .unwrap_or_else(|e| panic!("parse record {:?}: {e}\n{raw}", p))
+        })
+        .collect()
+}
+
+/// 读规则目录下唯一记录文件（测试辅助：单 flush 场景恰一条）。
+fn read_sole_record(root: &std::path::Path, rule_id: &str) -> crate::record::EventRecord {
+    let recs = read_records(root, rule_id);
+    assert_eq!(recs.len(), 1, "expect exactly one record for {:?}", rule_id);
+    recs.into_iter().next().unwrap()
+}
+
+#[test]
+fn record_delivered_with_payload_line_and_full_file() {
+    let logs = tempfile::tempdir().unwrap();
+    let mut st = ManagerState::new(DEFAULT_GLOBAL_HOURLY_CAP);
+    st.rules = vec![rule_with("r1", "C:/logs", 0, 0, 0)];
+    st.record_sink = crate::record::RecordSink::new(logs.path());
+    st.ingest(ev("C:/logs/a.txt", 1000));
+    st.ingest(ev("C:/logs/b.txt", 1100));
+    let (hits, contents, inj) = ok_injector();
+    st.run_cycle(1200, false, &inj);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    // 消息带「完整载荷」路径行
+    let msg = contents.lock().unwrap()[0].clone();
+    assert!(msg.starts_with("[事件:r1] "));
+    assert!(msg.contains("完整载荷: "));
+    // 记录文件：全量字段 + fs 去重条目 + gate_result=delivered
+    let rec = read_sole_record(logs.path(), "r1");
+    assert_eq!(rec.gate_result, crate::record::GateResult::Delivered);
+    assert_eq!(rec.rule_id, "r1");
+    assert_eq!(rec.kind, "fs");
+    assert_eq!(rec.session_key, "agent:main:session:t");
+    assert_eq!(rec.count, 2);
+    assert_eq!(rec.extra.paths, vec!["C:/logs/a.txt", "C:/logs/b.txt"]);
+    assert_eq!(rec.extra.omitted, 0);
+    assert_eq!(rec.extra.job_id, None);
+    assert!(rec.full_payload.contains("a.txt"));
+    assert!(rec.full_payload.contains("b.txt"));
+    // 消息里引用的路径 = 实际落盘路径
+    let path_line = msg.lines().find(|l| l.starts_with("完整载荷: ")).unwrap();
+    let referenced = path_line.strip_prefix("完整载荷: ").unwrap();
+    assert!(
+        std::path::Path::new(referenced).exists(),
+        "referenced record exists: {referenced}"
+    );
+}
+
+#[test]
+fn record_gate_results_cooldown_hourly_global_each_leave_record() {
+    // 闸 1：cooldown——首 flush delivered，尾随 flush dropped_cooldown
+    let logs1 = tempfile::tempdir().unwrap();
+    let mut st = ManagerState::new(DEFAULT_GLOBAL_HOURLY_CAP);
+    st.rules = vec![rule_with("rc", "C:/logs", 60, 0, 0)];
+    st.record_sink = crate::record::RecordSink::new(logs1.path());
+    st.ingest(ev("C:/logs/a.txt", 1000));
+    {
+        let (_, _, inj) = ok_injector();
+        st.run_cycle(1000, false, &inj);
+    }
+    st.ingest(ev("C:/logs/b.txt", 1100));
+    {
+        let (_, _, inj) = ok_injector();
+        st.run_cycle(1100, false, &inj);
+    }
+    let recs = read_records(logs1.path(), "rc");
+    // 两次 flush 各落一条：首 flush Delivered + 尾随 flush DroppedCooldown
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0].gate_result, crate::record::GateResult::Delivered);
+    assert_eq!(
+        recs[1].gate_result,
+        crate::record::GateResult::DroppedCooldown
+    );
+    assert_eq!(recs[1].summary, "变化 C:/logs/b.txt 共 1");
+
+    // 闸 2：per-rule 小时窗——第一条 delivered，第二条 dropped_hourly
+    let logs2 = tempfile::tempdir().unwrap();
+    let mut st = ManagerState::new(DEFAULT_GLOBAL_HOURLY_CAP);
+    st.rules = vec![rule_with("rh", "C:/logs", 0, 0, 1)];
+    st.record_sink = crate::record::RecordSink::new(logs2.path());
+    st.ingest(ev("C:/logs/a.txt", 1000));
+    {
+        let (_, _, inj) = ok_injector();
+        st.run_cycle(1000, false, &inj);
+    }
+    st.ingest(ev("C:/logs/b.txt", 1100));
+    {
+        let (_, _, inj) = ok_injector();
+        st.run_cycle(1100, false, &inj);
+    }
+    let recs = read_records(logs2.path(), "rh");
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0].gate_result, crate::record::GateResult::Delivered);
+    assert_eq!(
+        recs[1].gate_result,
+        crate::record::GateResult::DroppedHourly
+    );
+
+    // 闸 3：全局小时窗——规则一吃满全局配额，规则二 dropped_global
+    let logs3 = tempfile::tempdir().unwrap();
+    let mut st = ManagerState::new(1); // 全局 cap=1
+    st.rules = vec![
+        rule_with("g1", "C:/a", 0, 0, 0),
+        rule_with("g2", "C:/b", 0, 0, 0),
+    ];
+    st.record_sink = crate::record::RecordSink::new(logs3.path());
+    st.ingest(ev("C:/a/x.txt", 1000));
+    st.ingest(ev("C:/b/y.txt", 1010));
+    {
+        let (_, _, inj) = ok_injector();
+        st.run_cycle(1100, false, &inj);
+    }
+    let recs = read_sole_record(logs3.path(), "g2");
+    assert_eq!(recs.gate_result, crate::record::GateResult::DroppedGlobal);
+}
+
+#[test]
+fn record_dropped_delivery_when_session_absent() {
+    let logs = tempfile::tempdir().unwrap();
+    let mut st = ManagerState::new(DEFAULT_GLOBAL_HOURLY_CAP);
+    st.rules = vec![rule_with("r1", "C:/logs", 0, 0, 0)];
+    st.record_sink = crate::record::RecordSink::new(logs.path());
+    st.ingest(ev("C:/logs/a.txt", 1000));
+    let miss = |_s: &str, _c: &str| false;
+    st.run_cycle(1100, false, &miss);
+    assert_eq!(st.stats.dropped_delivery, 1);
+    // 三闸全过但注入失败 = dropped_delivery（诚实第五值，不谎报 delivered）
+    let rec = read_sole_record(logs.path(), "r1");
+    assert_eq!(rec.gate_result, crate::record::GateResult::DroppedDelivery);
+    // 不消耗配额不启动冷却（诚实失败语义不变）
+    assert_eq!(st.stats.delivered_messages, 0);
+}
+
+#[test]
+fn record_write_failure_does_not_block_delivery() {
+    // 落盘根指向一个**文件** → create_dir_all 必败 → commit Err → WARN，
+    // 交付照常（写失败不影响交付的计划钦定语义）。
+    let base = tempfile::tempdir().unwrap();
+    std::fs::write(base.path().join("blocker"), "not a dir").unwrap();
+    let mut st = ManagerState::new(DEFAULT_GLOBAL_HOURLY_CAP);
+    st.rules = vec![rule_with("r1", "C:/logs", 0, 0, 0)];
+    st.record_sink = crate::record::RecordSink::new(base.path().join("blocker"));
+    st.ingest(ev("C:/logs/a.txt", 1000));
+    let (hits, contents, inj) = ok_injector();
+    st.run_cycle(1100, false, &inj);
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "delivery unaffected");
+    assert_eq!(st.stats.delivered_messages, 1);
+    assert!(contents.lock().unwrap()[0].contains("完整载荷: "));
+}
+
+#[test]
+fn webhook_full_payload_lands_in_record_inline_stays_truncated() {
+    let logs = tempfile::tempdir().unwrap();
+    let mut st = ManagerState::new(DEFAULT_GLOBAL_HOURLY_CAP);
+    st.rules = vec![EventRule {
+        id: "wh".to_string(),
+        watch: WatchSpec {
+            kind: "webhook".to_string(),
+            token: Some("tok".to_string()),
+            ..Default::default()
+        },
+        deliver: DeliverSpec {
+            session_key: "agent:main:session:t".to_string(),
+            prompt: "载荷: {payload}".to_string(),
+            cooldown_secs: Some(0),
+            // 缺省合并窗 5s 会把 1100ms 处的 flush 挡在窗外（should_flush
+            // 不 due）——与既有 webhook 测试同解法：merge=0（到达即投）。
+            merge_window_secs: Some(0),
+            max_per_hour: Some(0),
+            enabled: Some(true),
+        },
+    }];
+    st.record_sink = crate::record::RecordSink::new(logs.path());
+    // 2KB 载荷：内联截 1024B（注记），记录面全量保真（≤8KB 不截）
+    let payload = "P".repeat(2048);
+    st.ingest_webhook("tok", &payload, 1000);
+    let (hits, contents, inj) = ok_injector();
+    st.run_cycle(1100, false, &inj);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let rec = read_sole_record(logs.path(), "wh");
+    assert_eq!(rec.gate_result, crate::record::GateResult::Delivered);
+    assert_eq!(rec.kind, "webhook");
+    assert_eq!(rec.extra.paths.len(), 1);
+    assert_eq!(rec.extra.paths[0].len(), 2048, "full payload untruncated");
+    assert_eq!(rec.full_payload, payload);
+    // 内联预览仍截 1024B + 截断注记（消息体积护栏不变）
+    assert!(rec.summary.chars().count() < 2048);
+    assert!(rec.summary.contains("已截断"));
+    let msg = contents.lock().unwrap()[0].clone();
+    assert!(msg.contains("完整载荷: "));
+}
+
+#[test]
+fn sink_disabled_keeps_legacy_message_shape_and_no_files() {
+    // 落盘关闭（缺省装配）= 消息旧形态逐字节锚定 + 零文件落盘。
+    let mut st = ManagerState::new(DEFAULT_GLOBAL_HOURLY_CAP);
+    assert!(!st.record_sink.enabled());
+    st.rules = vec![rule_with("r1", "C:/logs", 0, 0, 0)];
+    st.ingest(ev("C:/logs/a.txt", 1000));
+    let (hits, contents, inj) = ok_injector();
+    st.run_cycle(1100, false, &inj);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let msg = contents.lock().unwrap()[0].clone();
+    assert_eq!(msg, "[事件:r1] 变化 C:/logs/a.txt 共 1");
+    assert!(!msg.contains("完整载荷"));
+}
+
+#[test]
+fn proc_records_carry_job_id_and_raw_lines() {
+    let logs = tempfile::tempdir().unwrap();
+    let mut st = ManagerState::new(DEFAULT_GLOBAL_HOURLY_CAP);
+    st.rules = vec![EventRule {
+        id: "pr".to_string(),
+        watch: WatchSpec {
+            kind: "proc".to_string(),
+            job_id: Some(42),
+            pattern: Some("ERROR".to_string()),
+            ..Default::default()
+        },
+        deliver: DeliverSpec {
+            session_key: "agent:main:session:t".to_string(),
+            prompt: "任务 {job_id} 输出: {line}".to_string(),
+            cooldown_secs: Some(0),
+            merge_window_secs: Some(0), // 缺省 5s 合并窗会挡住 1100ms flush（同 webhook 测试）
+            max_per_hour: Some(0),
+            enabled: Some(true),
+        },
+    }];
+    st.record_sink = crate::record::RecordSink::new(logs.path());
+    // 直灌 pending（采样 reader 注入属 pump 集成测试域；此处验证 run_cycle
+    // 记录面——full_entries 原文 + job_id 坐标）。
+    let entry = st
+        .pending
+        .entry("pr".to_string())
+        .or_insert_with(|| crate::throttle::MergeBuffer::new(1000));
+    entry.push("行A[ERR]", "2026-12-09 ERROR raw line A 长文原文", 1000);
+    entry.push("行B[ERR]", "2026-12-09 ERROR raw line B 长文原文", 1001);
+    let (hits, _, inj) = ok_injector();
+    st.run_cycle(1100, false, &inj);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let rec = read_sole_record(logs.path(), "pr");
+    assert_eq!(rec.gate_result, crate::record::GateResult::Delivered);
+    assert_eq!(rec.kind, "proc");
+    assert_eq!(rec.extra.job_id, Some(42));
+    // proc 逐事件原文不去重
+    assert_eq!(rec.extra.paths.len(), 2);
+    assert_eq!(rec.extra.omitted, 0);
+    assert!(rec.extra.paths[0].contains("raw line A"));
+}
+
+#[tokio::test]
+async fn manager_start_wires_records_dir_and_pump_writes_records() {
+    // 端到端：EventWatchManager::start() 带 records_dir → fs 事件 → 泵 flush
+    // → 记录落盘 + 消息带「完整载荷」行。（start() 内 tokio::spawn 需要运行
+    // 时；泵任务与测试线程共享 current_thread runtime → 用 tokio sleep。）
+    let ws = tempfile::tempdir().unwrap();
+    let rules_path = ws.path().join("events.json");
+    let log_root = ws.path().join("logs");
+    std::fs::create_dir_all(&log_root).unwrap();
+    let rule_root = log_root.to_string_lossy().to_string();
+    crate::rules::save_rules(&rules_path, &[rule_with("r1", &rule_root, 0, 0, 0)]).unwrap();
+    let records = ws.path().join("logs").join("events");
+    let (hits, contents, inj_fn) = ok_injector();
+    let inj: crate::manager::InjectorFn = Arc::new(inj_fn);
+    let frozen: crate::manager::FrozenFn = Arc::new(|| false);
+    let mgr = crate::manager::EventWatchManager::new(rules_path, inj, frozen)
+        .with_records_dir(records.clone());
+    let handle = mgr.start();
+    // 等泵拉起 + 写事件文件 + 等 flush 周期
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    std::fs::write(log_root.join("a.txt"), "x").unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    handle.abort();
+    assert!(hits.load(Ordering::SeqCst) >= 1, "delivery happened");
+    let msg = contents.lock().unwrap()[0].clone();
+    assert!(msg.contains("完整载荷: "));
+    assert!(
+        records.join("r1").exists() && std::fs::read_dir(records.join("r1")).unwrap().count() >= 1,
+        "record file landed under logs/events/r1/"
+    );
+}
+
+// verbatim（canonicalize `\\?\`）路径规则热重载回归：rules 文件在 manager
+// 启动时不存在，规则后注入（events 工具热重载形态）→ rearm 挂 verbatim 根
+// → 触发写必须送达（events_tool_chain bench 假败期间对生产 verbatim 链的
+// 排除性验证沉淀，2026-12-09；假败根因在 bench 读位，生产链无罪）。
+#[tokio::test]
+async fn hot_reload_verbatim_path_delivers() {
+    let ws = tempfile::tempdir().unwrap();
+    let rules_path = ws.path().join("events.json"); // 启动时不存在！
+    let log_root = ws.path().join("logs");
+    std::fs::create_dir_all(&log_root).unwrap();
+    let records = ws.path().join("records");
+    let (hits, _contents, inj_fn) = ok_injector();
+    let inj: crate::manager::InjectorFn = Arc::new(inj_fn);
+    let frozen: crate::manager::FrozenFn = Arc::new(|| false);
+    let mgr = crate::manager::EventWatchManager::new(rules_path.clone(), inj, frozen)
+        .with_records_dir(records.clone());
+    let handle = mgr.start();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // 热重载注入：路径取 canonicalize 的 verbatim 形态（= events 工具行为）
+    let verb = std::fs::canonicalize(&log_root).unwrap();
+    let verb_str = verb.to_string_lossy().to_string();
+    crate::rules::save_rules(&rules_path, &[rule_with("rp", &verb_str, 0, 0, 0)]).unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await; // 等热重载 + rearm
+    std::fs::write(log_root.join("a.txt"), "x").unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    handle.abort();
+    assert!(
+        hits.load(Ordering::SeqCst) >= 1,
+        "hot-reload verbatim delivery happened"
+    );
+    assert!(records.join("rp").exists(), "verbatim 规则交付应落记录账本");
+}
+
+// 重叠监视回归：另一 notify 实例递归监视父树（= gateway fs_watcher 常驻
+// workspace 根的形态）不干扰 events manager 对子目录 verbatim 根的交付。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlapping_parent_watch_verbatim_delivers() {
+    use notify::Watcher;
+    let ws = tempfile::tempdir().unwrap();
+    let ws_root = ws.path().join("workspace");
+    let log_root = ws_root.join("tmp").join("evtool_watch");
+    std::fs::create_dir_all(&log_root).unwrap();
+
+    // 模拟 fs_watcher：另一个 notify 实例递归监视 workspace 父树（plain 形态）
+    let (otx, orx) = std::sync::mpsc::channel::<String>();
+    let mut outer =
+        notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
+            if let Ok(ev) = res {
+                if matches!(ev.kind, notify::EventKind::Access(_)) {
+                    return;
+                }
+                let _ = otx.send(format!("{:?}", ev.paths));
+            }
+        })
+        .unwrap();
+    outer
+        .watch(&ws_root, notify::RecursiveMode::Recursive)
+        .unwrap();
+
+    let rules_path = ws.path().join("events.json");
+    let records = ws.path().join("records");
+    let (hits, _contents, inj_fn) = ok_injector();
+    let inj: crate::manager::InjectorFn = Arc::new(inj_fn);
+    let frozen: crate::manager::FrozenFn = Arc::new(|| false);
+    let mgr = crate::manager::EventWatchManager::new(rules_path.clone(), inj, frozen)
+        .with_records_dir(records.clone());
+    let handle = mgr.start();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let verb = std::fs::canonicalize(&log_root).unwrap();
+    let verb_str = verb.to_string_lossy().to_string();
+    crate::rules::save_rules(&rules_path, &[rule_with("rc", &verb_str, 0, 0, 0)]).unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    std::fs::write(log_root.join("a.txt"), "x").unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    handle.abort();
+    assert!(
+        hits.load(Ordering::SeqCst) >= 1,
+        "父树重叠 notify 监视下 verbatim 子根仍必须送达（重叠 watcher 收到 {} 事件）",
+        orx.try_iter().count()
+    );
+}
+
+// 真实 gateway 时序回归：同一 manager 实例经历 plain watch → 重载清空
+// （unwatch 全部）→ 删建目录 → verbatim watch 全生命周期后，verbatim 根
+// 仍必须送达（rearm 差分基准在清空+重挂后不吞新根）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plain_then_verbatim_lifecycle_delivers() {
+    let ws = tempfile::tempdir().unwrap();
+    let tmp_root = ws.path().join("workspace").join("tmp");
+    let wake_dir = tmp_root.join("event_watch");
+    let tool_dir = tmp_root.join("evtool_watch");
+    std::fs::create_dir_all(&wake_dir).unwrap();
+    std::fs::create_dir_all(&tool_dir).unwrap();
+
+    let rules_path = ws.path().join("events.json");
+    let records = ws.path().join("records");
+    let (hits, _contents, inj_fn) = ok_injector();
+    let inj: crate::manager::InjectorFn = Arc::new(inj_fn);
+    let frozen: crate::manager::FrozenFn = Arc::new(|| false);
+    let mgr = crate::manager::EventWatchManager::new(rules_path.clone(), inj, frozen)
+        .with_records_dir(records.clone());
+    let handle = mgr.start();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // 阶段1：plain 路径规则（event_wakeup 形态）→ 写文件确认送达
+    let plain = wake_dir.to_string_lossy().to_string();
+    crate::rules::save_rules(&rules_path, &[rule_with("rw", &plain, 0, 0, 0)]).unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    std::fs::write(wake_dir.join("f1.txt"), "x").unwrap();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let after_phase1 = hits.load(Ordering::SeqCst);
+    assert!(after_phase1 >= 1, "phase1 plain must deliver");
+
+    // 阶段2：重载清空（unwatch 全部）
+    crate::rules::save_rules(&rules_path, &[]).unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    // 阶段3：删建 tool 目录（bench setup 形态）
+    let _ = std::fs::remove_dir_all(&tool_dir);
+    std::fs::create_dir_all(&tool_dir).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // 阶段4：verbatim 规则（agent 工具 canonicalize 形态）
+    let verb = std::fs::canonicalize(&tool_dir).unwrap();
+    let verb_str = verb.to_string_lossy().to_string();
+    crate::rules::save_rules(&rules_path, &[rule_with("rc", &verb_str, 0, 0, 0)]).unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    // 阶段5：触发写
+    std::fs::write(tool_dir.join("ev_a.txt"), "x").unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    handle.abort();
+    assert!(
+        hits.load(Ordering::SeqCst) > after_phase1,
+        "phase5 verbatim must deliver after full lifecycle"
+    );
+    assert!(records.join("rc").exists(), "verbatim 交付应落记录账本");
+}
+
+// 真实规则全形态回归：verbatim 路径 + glob *.txt + 冷却 30s/每小时 10
+// （events 工具 add 落盘的完整形状）→ 触发写命中 glob 必须送达。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verbatim_glob_throttle_rule_delivers() {
+    let ws = tempfile::tempdir().unwrap();
+    let log_root = ws.path().join("workspace").join("tmp").join("evtool_watch");
+    std::fs::create_dir_all(&log_root).unwrap();
+    let rules_path = ws.path().join("events.json");
+    let records = ws.path().join("records");
+    let (hits, _contents, inj_fn) = ok_injector();
+    let inj: crate::manager::InjectorFn = Arc::new(inj_fn);
+    let frozen: crate::manager::FrozenFn = Arc::new(|| false);
+    let mgr = crate::manager::EventWatchManager::new(rules_path.clone(), inj, frozen)
+        .with_records_dir(records.clone());
+    let handle = mgr.start();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let verb = std::fs::canonicalize(&log_root).unwrap();
+    let verb_str = verb.to_string_lossy().to_string();
+    let mut r = rule_with("rg", &verb_str, 30, 0, 10);
+    r.watch.glob = Some("*.txt".to_string());
+    crate::rules::save_rules(&rules_path, &[r]).unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    std::fs::write(log_root.join("ev_a.txt"), "x").unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    handle.abort();
+    assert!(
+        hits.load(Ordering::SeqCst) >= 1,
+        "glob+throttle+verbatim must deliver"
+    );
+    assert!(records.join("rg").exists(), "全形态规则交付应落记录账本");
+}

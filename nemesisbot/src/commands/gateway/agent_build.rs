@@ -292,6 +292,9 @@ pub(crate) async fn init_agent(
         home: home.clone(),
         // gateway 固定 canonical 布局（显式写出，不依赖 fallback）。
         workspace: home.join("workspace"),
+        // events 工具 webhook 回执 URL 基座（display host 已解析可达形态；
+        // 端口被占走查时回执注记指向启动横幅实际监听）。
+        web_base_url: Some(format!("http://{}:{}", web.web_display_host, web.web_port)),
         // 入口形态（gap ⑤）：gateway = 交互常驻（缺省，渲染字节不变）。
         entrance: nemesis_agent::prompt::Entrance::Interactive,
         bus: bus.clone(),

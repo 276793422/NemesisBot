@@ -211,6 +211,14 @@ pub struct SharedResources {
     /// 经 SharedToolConfig 注入三件套工具（background_start/output/kill）。
     pub background_registry: Arc<nemesis_agent::BackgroundProcessRegistry>,
 
+    /// events 工具 webhook 回执 URL 基座（2026-12-09 会话自管工具族批 B）：
+    /// gateway 装配期从 web wiring 拼注 `http://<display_host>:<port>`
+    /// （display host 已解析 0.0.0.0 → 可达地址形态）；端口被占走查时以
+    /// 启动横幅/Dashboard 实际监听为准（回执注记兜底）。headless（run/acp
+    /// 等，无 web 面）= None——events 工具 webhook 回执只带路径，工具其余
+    /// action 不受影响。
+    pub web_base_url: Option<String>,
+
     /// 专家子代理资源层单例（2026-11-13，workspace/experts/ 目录即注册表）。
     /// gateway 建一次跨 loop 重启存活；经 SharedToolConfig（SpawnTool
     /// list/预检）与 inject_spawn_fn（执行面解析+模型覆盖）两条路注入。
@@ -332,6 +340,7 @@ impl Default for SharedResources {
             agent_event_tx: None,
             session_stats: None,
             background_registry: Arc::new(nemesis_agent::BackgroundProcessRegistry::new()),
+            web_base_url: None,
             experts: None,
             plugin_manager: None,
             plugin_installer: None,

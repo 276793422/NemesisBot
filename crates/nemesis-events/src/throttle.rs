@@ -94,6 +94,11 @@ pub struct MergeBuffer {
     last_ms: u64,
     count: u32,
     paths: Vec<String>,
+    /// 全量条目（full-fidelity 原文/路径；逐事件追加**不去重**，批 C 记录
+    /// 落盘用——内联清单的 8 条上限只管消息体积，不再吞全量；上限
+    /// MAX_ENTRIES_PER_RECORD 超出 omitted 诚实计数）。
+    full_entries: Vec<String>,
+    full_omitted: u32,
     /// 同路径去重窗（debounce）：path → 最近一次事件时刻。
     last_seen: HashMap<String, u64>,
     /// 防抖表膨胀上限（超限整体清空——长尾路径的去重损失可接受，计数照常）。
@@ -107,6 +112,8 @@ impl MergeBuffer {
             last_ms: at_ms,
             count: 0,
             paths: Vec::new(),
+            full_entries: Vec::new(),
+            full_omitted: 0,
             last_seen: HashMap::new(),
             last_seen_cap: 256,
         }
@@ -129,12 +136,19 @@ impl MergeBuffer {
         dup
     }
 
-    /// 记入一个事件（去重判定通过后调用）。
-    pub fn push(&mut self, path: &str, at_ms: u64) {
+    /// 记入一个事件（去重判定通过后调用）。`summary` = 内联预览原文
+    /// （{paths}/{payload} 渲染源）；`full` = 全量原文（记录落盘源，fs 场景
+    /// 两者相同）。
+    pub fn push(&mut self, summary: &str, full: &str, at_ms: u64) {
         self.count += 1;
         self.last_ms = at_ms;
-        if self.paths.len() < MAX_PATHS_LISTED && !self.paths.iter().any(|p| p == path) {
-            self.paths.push(path.to_string());
+        if self.paths.len() < MAX_PATHS_LISTED && !self.paths.iter().any(|p| p == summary) {
+            self.paths.push(summary.to_string());
+        }
+        if self.full_entries.len() < crate::record::MAX_ENTRIES_PER_RECORD {
+            self.full_entries.push(full.to_string());
+        } else {
+            self.full_omitted += 1;
         }
     }
 
@@ -152,6 +166,16 @@ impl MergeBuffer {
 
     pub fn paths(&self) -> &[String] {
         &self.paths
+    }
+
+    /// 全量条目（记录落盘面）。
+    pub fn full_entries(&self) -> &[String] {
+        &self.full_entries
+    }
+
+    /// entry 上界之外被省略的条目数。
+    pub fn full_omitted(&self) -> u32 {
+        self.full_omitted
     }
 
     pub fn first_ms(&self) -> u64 {

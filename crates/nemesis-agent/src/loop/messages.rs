@@ -16,6 +16,28 @@ const SHELL_INJECTION_TIMEOUT_SECS: u64 = 3;
 /// 字符上 panic，见 str-slice 教训）。
 pub(crate) const SHELL_INJECTION_OUTPUT_CAP: usize = 4096;
 
+/// 格式化项目附加放行目录的 `# Environment` 快照片段（2026-12-08）。
+///
+/// 空清单返回空串（主/集群/headless/无附加目录项目逐字节不变）；
+/// 非空时逐条给出完整绝对路径并限定为文件工具可直接访问，不暗示
+/// `exec` `cwd` 放行（`ExecTool` 仍只认主工作区）。
+pub(crate) fn format_extra_dirs_snapshot(extra_dirs: &[std::path::PathBuf]) -> String {
+    let non_empty: Vec<&std::path::PathBuf> = extra_dirs
+        .iter()
+        .filter(|d| !d.as_os_str().is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\nextra_dirs (用户为本项目添加的附加目录，文件工具可直接用完整绝对路径访问):",
+    );
+    for dir in non_empty {
+        out.push_str(&format!("\n  - {}", dir.display()));
+    }
+    out
+}
+
 /// 扫描文本中所有 `` !`cmd` `` token，返回（token 全长 span, 命令原文
 /// trim 后）。扫描按 byte 找 `!` + `` ` ``（都是单字节 ASCII，不会落在多字
 /// 节序列内部，切片安全）；无闭合反引号的 `!` 按字面保留（不进列表）。
@@ -684,6 +706,14 @@ impl AgentLoop {
             && !root.as_os_str().is_empty()
         {
             snapshot_section.push_str(&format!("\nworkspace: {}", root.display()));
+        }
+        // 项目附加放行目录（2026-12-08）：直接把用户为本项目添加的 extra_dirs
+        // 写入每轮 # Environment 快照，让模型无需盲搜即可一次性定位目录；
+        // 放在消息区快照而非 system prompt，不破坏 prompt cache 断点；
+        // 非项目或无附加目录时为空串，逐字节零变化。
+        let extra_dirs = self.workspace_extra_dirs.read().clone();
+        if !extra_dirs.is_empty() {
+            snapshot_section.push_str(&format_extra_dirs_snapshot(&extra_dirs));
         }
         // VM 档执行环境注记（审计收口）：resolver 每 build 现查档位
         //（与 BackendRoutingExecutor 同源语义——切档下一轮即真），vm 档
