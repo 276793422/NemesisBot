@@ -78,8 +78,8 @@ auth = ["dep:nemesis-auth"]
 # 关 = 泵任务不装配、events.json 无消费者、events.* WSAPI 退出注册表面。
 events = ["dep:nemesis-events", "nemesis-web/events"]
 # loop = 自配速 durable loop（项5，质变计划 2026-11-16）：`<workspace>/loops/
-# {id}.json` 状态对象 + loop_wakeup/loop_status/loop_finish 三工具（绑定
-# 会话）+ gateway 驱动器（sweep 纯逻辑裁决 → 项1 注入面同款 bus 注入；
+# {id}.json` 状态对象 + loops 单工具六 action（绑定会话）+ gateway 驱动器
+# （sweep 纯逻辑裁决 → 项1 注入面同款 bus 注入；
 # 预算三维保险丝 → 停车场；estop 全冻结）。nemesis-web/loop 穿透 =
 # loops.* WSAPI + LoopsView 同闸。paused/parked 只能由人置（防自锁）。
 loop = ["dep:nemesis-loop", "nemesis-web/loop"]
