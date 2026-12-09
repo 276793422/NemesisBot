@@ -195,4 +195,23 @@ fn ext_from_mime_table() {
     assert_eq!(ext_from_mime("IMAGE/WEBP"), Some("webp"));
     assert_eq!(ext_from_mime("image/x-unknown"), None);
     assert_eq!(ext_from_mime(""), None);
+    // BUG-20261209-019：mime 回落只允许水合链可消费的四格式——bmp 不在
+    // magic 签名表 / media_type_for_path，产出假 saved 真永废，一律拒收。
+    assert_eq!(ext_from_mime("image/bmp"), None);
+    assert_eq!(ext_from_mime("image/bmp; charset=binary"), None);
+}
+
+/// BUG-20261209-019：真实 BMP 字节（magic `BM` 不在签名表）+ image/bmp
+/// mime → 拒收 None（adapter 回落诚实元信息注记），不得落盘假 saved——
+/// 修复前此臂产出 `.bmp` 落盘 + `[Image saved]` 注记，随后每轮水合
+/// NotImage → `[图片已失效]` 占位死循环。
+#[test]
+fn sink_rejects_bmp_mime_and_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = mcp_image_sink_for_root(Some(dir.path().to_path_buf())).unwrap();
+    // 真 BMP 头（"BM" + 任意文件长度字段）。
+    let bmp_bytes = [b'B', b'M', 0x36, 0x00, 0x00, 0x00, 0x00, 0x00];
+    assert_eq!(sink("image/bmp", &bmp_bytes), None);
+    // 大小写/参数形态 mime 同拒。
+    assert_eq!(sink("IMAGE/BMP; charset=binary", &bmp_bytes), None);
 }

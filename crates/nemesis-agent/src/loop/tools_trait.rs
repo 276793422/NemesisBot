@@ -659,9 +659,10 @@ pub(crate) fn registered_server_prefixes(
 // ---------------------------------------------------------------------------
 
 /// MCP 图像落盘槽构造：root 在场 → 返回槽闭包（[`nemesis_mcp::adapter::McpImageSink`]）
-/// ——字节超 25MB 帽 / magic 非图片 / mime 未知 / 落盘失败 → None（adapter
-/// 回落旧占位注记）；成功 → 内容寻址命名 `mcp_{sha8}_{millis}.{ext}` 落
-/// `{root}/temp/mcp/`，返回绝对路径文本（adapter 产 `[Image saved: <path>]`
+/// ——字节超 25MB 帽 / magic 非图片 / mime 不在可存四格式（BUG-20261209-019：
+/// 与水合链同口径，bmp 类 mime 回落产物会假 saved 真永废）/ 落盘失败 → None
+/// （adapter 回落旧占位注记）；成功 → 内容寻址命名 `mcp_{sha8}_{millis}.{ext}`
+/// 落 `{root}/temp/mcp/`，返回绝对路径文本（adapter 产 `[Image saved: <path>]`
 /// 注记，由 [`crate::mcp_bridge::McpToolBridge`] 解析推 `tool_images` 槽）。
 /// root 缺席（standalone/测试构造时序）→ None = 旧占位行为（零回归）。
 pub(crate) fn mcp_image_sink_for_root(
@@ -693,6 +694,10 @@ pub(crate) fn mcp_image_sink_for_root(
 }
 
 /// mime → 图片扩展名映射（`mcp_image_sink_for_root` 的 magic 嗅探回落）。
+/// 只允许**水合链可消费**的四格式（与 `ext_from_magic` 签名表 /
+/// `media_type_for_path` 同口径）：mime 回落产出的扩展名若不在其中，落盘
+/// 后每轮水合必 NotImage → `[图片已失效]` 占位死循环（BUG-20261209-019：
+/// image/bmp 臂产物全管线无处消费，sink 假 saved、真永废）。
 pub(crate) fn ext_from_mime(mime: &str) -> Option<&'static str> {
     let m = mime
         .split(';')
@@ -705,7 +710,6 @@ pub(crate) fn ext_from_mime(mime: &str) -> Option<&'static str> {
         "image/jpeg" | "image/jpg" => Some("jpg"),
         "image/gif" => Some("gif"),
         "image/webp" => Some("webp"),
-        "image/bmp" => Some("bmp"),
         _ => None,
     }
 }
