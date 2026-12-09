@@ -799,7 +799,13 @@ impl VaultPluginSecretWriter {
 }
 
 impl SecretWriter for VaultPluginSecretWriter {
+    /// RMW 串行锁（BUG-20261209-022）：open→set→save 整文件读改写，与
+    /// WSAPI vault.set / B4 writer / 凭据卡 broker 同文件并发——共用
+    /// `nemesis_security::vault::VAULT_IO_LOCK` 单一真相源。
     fn write(&self, alias: &str, value: &str) -> Result<(), String> {
+        let _io = nemesis_security::vault::VAULT_IO_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut store = crate::vault_runtime::open_or_create_unlocked_at(&self.vault_path)
             .map_err(|e| format!("secret-set 失败（{alias}）：{e}"))?;
         store

@@ -312,3 +312,97 @@ fn write_alias_at_creates_missing_dir() {
         restore_passphrase_env();
     });
 }
+
+// ===========================================================================
+// RMW 串行锁（BUG-20261209-022）——write_alias_at 必须共用
+// nemesis_security::vault::VAULT_IO_LOCK 单一真相源
+// ===========================================================================
+
+/// 锁可见性（确定性锚）：持共享锁期间 write_alias_at 必须阻塞——盘上不得
+/// 出现新条目；放锁后完成且条目在盘。守卫缺失（回归形态）= 写立即推进、
+/// 持锁窗口内条目提前在盘 → 首断言红。
+#[test]
+fn write_alias_at_blocks_while_shared_vault_io_lock_held() {
+    with_runtime_lock(|| {
+        restore_passphrase_env();
+        let tmp = tempfile::tempdir().unwrap();
+        let vp = nemesis_path::resolve_vault_path_in_workspace(&crate::common::workspace_path(
+            tmp.path(),
+        ));
+        std::fs::create_dir_all(vp.parent().unwrap()).unwrap();
+        let io_guard = nemesis_security::vault::VAULT_IO_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let vp2 = vp.clone();
+        let h = std::thread::spawn(move || {
+            let ok = write_alias_at(&vp2, "agent/lk/blocked", "v-blocked").is_ok();
+            let _ = tx.send(ok);
+            ok
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        if vp.exists() {
+            let raw = std::fs::read_to_string(&vp).unwrap();
+            assert!(
+                !raw.contains("agent/lk/blocked"),
+                "持锁期间 write_alias_at 不得落盘: {raw}"
+            );
+        }
+        drop(io_guard);
+        assert!(h.join().unwrap(), "放锁后写入必须成功");
+        assert!(rx.try_recv().unwrap_or(false), "writer 线程完成信号缺失");
+        let raw = std::fs::read_to_string(&vp).unwrap();
+        assert!(raw.contains("agent/lk/blocked"), "放锁后条目必须在盘");
+        restore_passphrase_env();
+    });
+}
+
+/// 跨写者并发存活（丢更新形态钉）：B4 writer 与 WASM secret-set writer
+/// 并发写同文件不同别名，全部落盘一个不丢。锁在场时串行化（确定性绿）；
+/// 锁缺席时后写者用旧快照整文件覆盖先写者（竞争窗口非确定性红——确定性
+/// 锚在上一用例的锁可见性断言）。
+#[test]
+fn concurrent_cross_writers_all_survive() {
+    with_runtime_lock(|| {
+        restore_passphrase_env();
+        let tmp = tempfile::tempdir().unwrap();
+        let vp = nemesis_path::resolve_vault_path_in_workspace(&crate::common::workspace_path(
+            tmp.path(),
+        ));
+        std::fs::create_dir_all(vp.parent().unwrap()).unwrap();
+        let plugin_writer = std::sync::Arc::new(
+            crate::plugin_bridge::VaultPluginSecretWriter::for_home(tmp.path()),
+        );
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let vp2 = vp.clone();
+            handles.push(std::thread::spawn(move || {
+                write_alias_at(&vp2, &format!("agent/cc/{i}"), &format!("v-{i}"))
+            }));
+        }
+        for i in 0..2 {
+            let w = plugin_writer.clone();
+            handles.push(std::thread::spawn(move || {
+                use nemesis_plugins_wasm::host_impl::SecretWriter as _;
+                w.write(&format!("plugin/cc/{i}"), &format!("pv-{i}"))
+            }));
+        }
+        for h in handles {
+            h.join().unwrap().expect("writer 线程完成");
+        }
+        let raw = std::fs::read_to_string(&vp).unwrap();
+        for i in 0..4 {
+            assert!(
+                raw.contains(&format!("agent/cc/{i}")),
+                "B4 条目 agent/cc/{i} 丢失（并发 RMW 覆盖）"
+            );
+        }
+        for i in 0..2 {
+            assert!(
+                raw.contains(&format!("plugin/cc/{i}")),
+                "插件条目 plugin/cc/{i} 丢失（并发 RMW 覆盖）"
+            );
+        }
+        restore_passphrase_env();
+    });
+}
