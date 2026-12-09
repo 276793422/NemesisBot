@@ -1084,9 +1084,10 @@ impl AgentLoop {
                     // vision_gated_image_tool_refusal；并行批不含图片工具，
                     // 无需并行臂）。
                     // BUG-20261208-074：按实效模型解析 vision。
+                    // （vision 闸 lane 感知）：传完整解析（含来源）——文案
+                    // 按判定来源分叉（通道级判否说通道）。
                     super::tool_dispatch::vision_gated_image_tool_refusal(
-                        self.current_vision_override(instance.detached_model_name().as_deref())
-                            .supported,
+                        self.current_vision_override(instance.detached_model_name().as_deref()),
                         &tc.name,
                     )
                 }) {

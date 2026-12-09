@@ -10850,7 +10850,11 @@ fn t10_project_turns_notes_and_clears_refs() {
         .filter(|_| turns.first().is_some_and(|t| t.role == "system"));
     assert_eq!(last_user_idx, Some(3));
 
-    project_turns_for_no_vision(&mut turns, last_user_idx);
+    project_turns_for_no_vision(
+        &mut turns,
+        last_user_idx,
+        nemesis_types::capability::VisionSource::User,
+    );
 
     assert!(
         turns.iter().all(|t| t.image_refs.is_empty()),
@@ -10872,14 +10876,22 @@ fn t10_project_turns_notes_and_clears_refs() {
 #[test]
 fn t10_project_turns_empty_content_no_leading_newline() {
     let mut turns = vec![t10_turn("user", "", vec!["a.png".into()])];
-    project_turns_for_no_vision(&mut turns, Some(0));
+    project_turns_for_no_vision(
+        &mut turns,
+        Some(0),
+        nemesis_types::capability::VisionSource::User,
+    );
     assert_eq!(
         turns[0].content, "[图片未发送: 当前模型 vision=no（不支持图像输入），图片已忽略]",
         "空 content 直接以占位开头，不产生前导换行"
     );
     // 已省略轮同样处理（trim 后视为空 → 不加换行，note 直接跟随）。
     let mut turns2 = vec![t10_turn("user", "  ", vec!["a.png".into()])];
-    project_turns_for_no_vision(&mut turns2, None);
+    project_turns_for_no_vision(
+        &mut turns2,
+        None,
+        nemesis_types::capability::VisionSource::User,
+    );
     assert!(
         !turns2[0].content.starts_with('\n') && turns2[0].content.contains("[图片已省略"),
         "空白 content 不前导换行，got: {:?}",

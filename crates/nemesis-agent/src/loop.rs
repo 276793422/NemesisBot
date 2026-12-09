@@ -1934,6 +1934,10 @@ mod length_escalation_tests;
 mod config_gen_tests;
 #[cfg(test)]
 mod config_watch_tests;
+// （vision 闸 lane 感知）文案分叉测试：判否注记与图片工具前置拒绝按
+// 判定来源分叉（模型级逐字节回归锁 / Lane 点名通道）。
+#[cfg(test)]
+mod vision_lane_tests;
 // 流中断拼接续写测试：extract 纯函数四态 /
 // 拼接行为 / 开关回退 / tc 不可续 / 重复中断覆盖 / 常量互锚。
 #[cfg(test)]

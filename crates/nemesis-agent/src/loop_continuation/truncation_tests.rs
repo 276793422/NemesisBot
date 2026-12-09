@@ -217,9 +217,9 @@ async fn run_continuation(
         &outbound_tx,
         None,
         None,
-        true, // vision_supported
-        None, // source_node
-        None, // estop（测试未接线 = 不设闸，旧行为）
+        nemesis_types::capability::vision_default_allow(), // vision 放行
+        None,                                              // source_node
+        None,                                              // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
@@ -396,7 +396,7 @@ async fn run_continuation_with_ceiling(
         &outbound_tx,
         None,
         None,
-        true,
+        nemesis_types::capability::vision_default_allow(),
         None,
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
@@ -516,7 +516,7 @@ async fn bug_20261208_075_continuation_ceiling_above_u32_max_no_phantom_escalati
         &outbound_tx,
         None,
         None,
-        true,
+        nemesis_types::capability::vision_default_allow(),
         None,
         None,
         0.7,
@@ -578,7 +578,7 @@ async fn bug_20261208_068_continuation_broadcasts_llm_request_started() {
         &outbound_tx,
         None,
         None,
-        true,
+        nemesis_types::capability::vision_default_allow(),
         None,
         None,
         0.7,

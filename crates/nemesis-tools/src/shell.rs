@@ -149,7 +149,15 @@ pub const DEFAULT_EXEC_DENY_ENTRIES: &[DenyEntry] = &[
         category: "destructive",
         severity: "high",
         reason: "磁盘格式化或分区工具（format/mkfs/diskpart）",
-        pattern: r"\b(format|mkfs|diskpart)\b\s",
+        // 语义单一真相源：nemesis_types::danger_patterns（format 必须带
+        // 盘符目标——`--format json` / `git format-patch` / `npm run
+        // format` 等旗标/子串形态放行）。旧 `\b(format|mkfs|diskpart)\b\s`
+        // 曾把 `nemesisbot run "任务" --format json` 假阳性硬拦（`-`→`f`
+        // 恰是词边界），且 `\bmkfs\b\s` 拦不住 `mkfs.ext4`（`.` 破坏
+        // `\s`）、`\bdiskpart\b\s` 拦不住裸 `diskpart`——统一后两漏检
+        // 修正（安全向）。跨层 drift 由 nemesis-agent
+        // tests/disk_format_drift_tests.rs 钉死。
+        pattern: nemesis_types::danger_patterns::DISK_FORMAT_FAMILY,
     },
     DenyEntry {
         name: "dd_raw_write",

@@ -1753,6 +1753,9 @@ impl AgentLoop {
                 voice_append: replay_voice,
                 summary_as_of: build_annotation.summary_as_of.clone(),
                 vision_projected: build_annotation.vision_projected,
+                vision_source: build_annotation
+                    .vision_source
+                    .map(|s| s.as_str().to_string()),
                 system_prompt_sha256,
                 tools_sha256,
             });
