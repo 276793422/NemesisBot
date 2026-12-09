@@ -2213,6 +2213,7 @@ async fn plan_list_newest_first_ordering() {
             issue_id: issue.id,
             subs: vec![sub("旧子单", vec![])],
             downgrades: Vec::new(),
+            scope_expansions: Vec::new(),
             created_at: older,
         },
     );

@@ -2207,6 +2207,7 @@ async fn agt_execute_plan_chain_evicts_stale_preview_for_same_issue() {
             issue_id: parent.id,
             subs: Vec::new(),
             downgrades: Vec::new(),
+            scope_expansions: Vec::new(),
             created_at: older,
         },
     );
@@ -2221,6 +2222,8 @@ async fn agt_execute_plan_chain_evicts_stale_preview_for_same_issue() {
         None,
         Some(&hub),
         1,
+        None,
+        None,
     )
     .await
     .unwrap();
