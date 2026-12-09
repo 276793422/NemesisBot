@@ -591,6 +591,59 @@ fn test_pack_full_assembly() {
     assert!(pack.text.contains("weather"), "技能库节");
 }
 
+// BUG-20261209-033 回归锁：失败经验 digest 摘要入包前脱敏——新记录已在
+// Collector 落库前清洗，历史盘上记录仍原始，包组装层兜底。
+#[test]
+fn test_pack_failure_digest_sanitizes_summaries() {
+    let exps = vec![experience(
+        false,
+        "exec",
+        r#"{"api_key": "sk-abcdefghijklmnopqrstuvwxyz012345"}"#,
+        "boom: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOnt9.sig",
+    )];
+    let pack = build_evidence_pack(None, &[], &[], None, None, &exps, None, None);
+    assert!(
+        !pack.text.contains("sk-abcdefghijklmnopqrstuvwxyz"),
+        "pack leaked input secret: {}",
+        pack.text
+    );
+    assert!(
+        !pack.text.contains("eyJzdWIiOnt9"),
+        "pack leaked output token: {}",
+        pack.text
+    );
+    assert!(pack.text.contains("[REDACTED]"));
+}
+
+// BUG-20261209-033 回归锁：包级出站脱敏——候选对话原文（用户粘贴密钥）
+// 进云 LLM 前必须被清洗；条目 id（cand- 前缀）不受误红。
+#[test]
+fn test_pack_sanitizes_candidate_content_outbound() {
+    let mut cand = pack_candidate("cand-20261124-001");
+    cand.draft.reply = "不对，正确配置是 api_key=sk-abcdefghijklmnopqrstuvwxyz012345".into();
+    let pack = build_evidence_pack(
+        Some("修登录 bug"),
+        &[cand],
+        &[],
+        None,
+        None,
+        &[],
+        None,
+        None,
+    );
+    assert!(
+        !pack.text.contains("sk-abcdefghijklmnopqrstuvwxyz"),
+        "pack leaked candidate secret: {}",
+        pack.text
+    );
+    assert!(pack.text.contains("[REDACTED]"));
+    assert!(
+        pack.text.contains("cand-20261124-001"),
+        "id 不受误红: {}",
+        pack.text
+    );
+}
+
 #[test]
 fn test_pack_pattern_and_report_none_omits_sections() {
     let pack = build_evidence_pack(None, &[], &[], None, None, &[], None, None);

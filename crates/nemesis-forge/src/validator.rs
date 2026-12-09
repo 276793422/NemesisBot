@@ -132,14 +132,17 @@ impl StaticValidator {
     }
 
     /// Hardcoded-secret regex errors (api_key/secret_key assignments).
+    /// 键名与分隔符间容忍引号——JSON 引号键形态 `"api_key": "sk-…"` 旧正则
+    /// （裸键名直接接 [:=]）不命中（BUG-20261209-033 横扫，与 sanitizer
+    /// RE_API_KEY 同款缺口，对齐其权威形态；.env 无引号值形态不在本正则域）。
     fn hardcoded_secret_errors(&self, content: &str) -> Vec<String> {
         let patterns: [(Regex, &str); 2] = [
             (
-                Regex::new("(?i)api[_-]?key\\s*[:=]\\s*[\"'][^\"']{8,}").unwrap(),
+                Regex::new("(?i)api[_-]?key\\s*['\"]?\\s*[:=]\\s*[\"'][^\"']{8,}").unwrap(),
                 "Contains potential API key",
             ),
             (
-                Regex::new("(?i)secret[_-]?key\\s*[:=]\\s*[\"'][^\"']{8,}").unwrap(),
+                Regex::new("(?i)secret[_-]?key\\s*['\"]?\\s*[:=]\\s*[\"'][^\"']{8,}").unwrap(),
                 "Contains potential secret key",
             ),
         ];
