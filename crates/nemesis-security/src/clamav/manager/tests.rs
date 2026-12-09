@@ -235,15 +235,25 @@ async fn test_manager_start_already_started() {
 
 #[tokio::test]
 async fn test_manager_start_missing_clamav() {
+    // BUG-20261209-023：原字面 /nonexistent/path 会被 start() 的 Step2/3
+    // 真实创建 database/config/temp/logs 四目录 + clamd.conf/freshclam.conf
+    // （本机驱动器根 C:\nonexistent 污染源之一，并翻转其他测试的
+    // 「路径不存在」前提）。改 tempdir 内从未创建的子路径——「不存在」由
+    // 构造保证；data_dir 缺省回落 clamav_path，全部落 tempdir 随 Drop 清理。
+    let tmp = tempfile::tempdir().unwrap();
     let mut manager = Manager::new(ManagerConfig {
         enabled: true,
-        clamav_path: "/nonexistent/path".to_string(),
+        clamav_path: tmp
+            .path()
+            .join("no-clamav-here")
+            .to_string_lossy()
+            .to_string(),
         data_dir: String::new(),
         address: String::new(),
         scanner: None,
         update_interval: String::new(),
     });
-    // This will fail because the path doesn't exist
+    // DB 缺失 → 拒绝启动 clamd（空库静默放行的硬闸，BUG 系语义）。
     let result = manager.start().await;
     assert!(result.is_err());
 }

@@ -293,7 +293,13 @@ fn test_cmd_validate_nonexistent_path() {
     // BUG-20261205-059 契约：路径不存在拒绝臂退码非零。838c67fa7 只更新了
     // test_cmd_validate_nonexistent / run_skills_validate_variants 两处断言，
     // 本测试漏更——merge 进 main 后首次全仓跑（shard 6）暴露。
-    let err = cmd_validate("/nonexistent/path").unwrap_err();
+    // BUG-20261209-023：字面 /nonexistent/path 的「不存在」前提不可靠——
+    // nemesis-security 测试族曾向 /nonexistent/* 写真实文件，本机残留
+    // C:\nonexistent\path 使路径实际存在、拒绝臂不触发。改用 tempdir 内
+    // 从未创建的子路径，「不存在」由构造保证，不依赖全局文件系统状态。
+    let tmp = TempDir::new().unwrap();
+    let missing = tmp.path().join("no-such-skill-dir");
+    let err = cmd_validate(&missing.to_string_lossy()).unwrap_err();
     assert!(err.to_string().contains("Path does not exist"), "{err}");
 }
 
@@ -1106,7 +1112,11 @@ fn test_cmd_validate_file_directly() {
 #[test]
 fn test_cmd_validate_nonexistent() {
     // BUG-20261205-059：路径不存在拒绝臂退码非零（自称 Error 却 Ok 假成功）。
-    let err = cmd_validate("/nonexistent/path/to/skill").unwrap_err();
+    // BUG-20261209-023：字面 /nonexistent 前提不可靠（同 BUG 见
+    // test_cmd_validate_nonexistent_path 注记）——改 tempdir 从未创建子路径。
+    let tmp = TempDir::new().unwrap();
+    let missing = tmp.path().join("no-such-skill");
+    let err = cmd_validate(&missing.to_string_lossy()).unwrap_err();
     assert!(err.to_string().contains("Path does not exist"), "{err}");
 }
 
@@ -1631,9 +1641,12 @@ fn test_run_skills_validate_variants() {
         .unwrap_or_else(|e| e.into_inner());
     let th = temp_home_env();
     // 路径不存在 → 拒绝且退码非零（BUG-20261205-059：自称 Error 却 Ok 假成功）
+    // BUG-20261209-023：原 Z:/no/such/path 依赖「Z: 盘不存在」的机器前提，
+    // 有映射盘的机器即翻红——改 tempdir 内从未创建的子路径。
+    let miss_path = th.home.join("no-such-path-validate");
     let miss_err = run(
         SkillsAction::Validate {
-            path: "Z:/no/such/path".into(),
+            path: miss_path.to_string_lossy().to_string(),
         },
         false,
     );

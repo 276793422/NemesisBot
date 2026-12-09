@@ -184,15 +184,23 @@ fn test_generate_freshclam_config_empty_db_dir() {
 
 #[test]
 fn test_generate_clamd_config_invalid_path() {
+    // BUG-20261209-023：原字面 /nonexistent/deep/path/config.conf 是真实写入
+    // 目标——generate_clamd_config 会 create_dir_all 父目录并落盘（本机驱动
+    // 器根 C:\nonexistent 污染源之一，并翻转其他测试的「路径不存在」前提）。
+    // 改 tempdir 嵌套子路径，同样覆盖 create_dir_all 父目录链，随 Drop 清理。
+    let dir = tempfile::tempdir().unwrap();
     let cfg = DaemonConfig {
-        config_file: "/nonexistent/deep/path/config.conf".to_string(),
+        config_file: dir
+            .path()
+            .join("deep/path/config.conf")
+            .to_string_lossy()
+            .to_string(),
         listen_addr: "127.0.0.1:3310".to_string(),
         ..Default::default()
     };
-    // On Windows this might succeed if the path is valid
-    let result = generate_clamd_config(&cfg);
-    // Result depends on filesystem permissions
-    let _ = result;
+    // 父目录按需创建——嵌套链一次建齐，确定性成功。
+    generate_clamd_config(&cfg).unwrap();
+    assert!(std::path::Path::new(&cfg.config_file).exists());
 }
 
 #[test]

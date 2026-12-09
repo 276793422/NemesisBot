@@ -1857,10 +1857,15 @@ fn test_is_operation_allowed() {
 
 #[test]
 fn test_export_audit_log_invalid_path() {
+    // BUG-20261209-023：原字面 /nonexistent/dir/file.log 被 auditor 的
+    // create_dir_all(parent)+write 真实落盘（本机驱动器根 C:\nonexistent
+    // 污染源之一）。改 tempdir 嵌套路径，同样覆盖父目录创建链，随 Drop 清理。
     let mw = make_middleware(PermissionPreset::Standard);
-    let result = mw.export_audit_log("/nonexistent/dir/file.log");
-    // May fail due to path not existing
-    let _ = result;
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("nested/dir/file.log");
+    let result = mw.export_audit_log(&target.to_string_lossy());
+    assert!(result.is_ok(), "{result:?}");
+    assert!(dir.path().join("nested/dir/file.log").exists());
 }
 
 #[test]
