@@ -15,7 +15,11 @@ use crate::ws_router::{ModuleHandler, RequestContext};
 use std::sync::Arc;
 
 fn make_ctx(ws: &str) -> RequestContext {
-    // s10b_tests::make_ctx 同款（AppState 全字段字面量）；home: None =
+    make_ctx_with_home(ws, None)
+}
+
+fn make_ctx_with_home(ws: &str, home: Option<&str>) -> RequestContext {
+    // s10b_tests::make_ctx 同款（AppState 全字段字面量）；home 缺省 None =
     // global/executor 降级臂的唯一可达形态（真 home 需要整份 config.json）。
     use crate::api_handlers::AppState;
     use crate::events::EventHub;
@@ -29,7 +33,7 @@ fn make_ctx(ws: &str) -> RequestContext {
         auth_token: String::new(),
         session_count: Arc::new(AtomicUsize::new(0)),
         workspace: Some(ws.to_string()),
-        home: None,
+        home: home.map(|h| h.to_string()),
         version: "test".to_string(),
         start_time: Instant::now(),
         model_name: Arc::new(parking_lot::Mutex::new(String::new())),
@@ -74,7 +78,7 @@ fn make_ctx(ws: &str) -> RequestContext {
         session_id: "overview".to_string(),
         chat_id: "chat".to_string(),
         workspace: Some(ws.to_string()),
-        home: None,
+        home: home.map(|h| h.to_string()),
         state,
         auth_method: crate::session::AuthMethod::default(),
     }
@@ -140,6 +144,63 @@ async fn overview_empty_workspace_projects_all_defaults() {
     // ⑦ scanner：无 config.scanner.json = 空投影。
     assert_eq!(resp["scanner"]["enabled"], false);
     assert_eq!(resp["scanner"]["total"], 0);
+}
+
+#[tokio::test]
+async fn overview_global_switch_reports_effective_value() {
+    // BUG-20261210-007：总闸快照必须显示 resolver 生效值——off 档恒关例外
+    // （typed 整档落盘会物化 enabled:true，raw 裸读显示「开」而装配闸关）
+    // 与 env 钉住（NEMESISBOT_SECURITY_ENABLED，resolver 侧独有）都是 raw
+    // 裸读不可见态。env 臂归 nemesis-config env_overlay_tests（跨测试 env
+    // 窗口 flake 风险）；本测 off 档臂已判别「走 resolver vs 裸读」。
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_string_lossy().to_string();
+    let handler = SecurityHandler::new();
+
+    // 臂 1：off 档 + 物化 enabled:true → 生效值 false（裸读会报 true）。
+    let home1 = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home1.path().join("config.json"),
+        r#"{"security":{"level":"off","enabled":true}}"#,
+    )
+    .unwrap();
+    let ctx = make_ctx_with_home(&ws, Some(&home1.path().to_string_lossy()));
+    let resp = handler
+        .handle_cmd("overview", None, &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp["global"]["available"], true);
+    assert_eq!(
+        resp["global"]["enabled"], false,
+        "off 档恒关例外必须压过物化 enabled:true（显示生效值非文件值）"
+    );
+
+    // 臂 2：显式 enabled:true（无 level）→ true（显式意志照读）。
+    let home2 = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home2.path().join("config.json"),
+        r#"{"security":{"enabled":true}}"#,
+    )
+    .unwrap();
+    let ctx = make_ctx_with_home(&ws, Some(&home2.path().to_string_lossy()));
+    let resp = handler
+        .handle_cmd("overview", None, &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp["global"]["enabled"], true);
+
+    // 臂 3：security 段缺席 → true（缺省，与装配闸 unwrap_or(true) 同源）。
+    let home3 = tempfile::tempdir().unwrap();
+    std::fs::write(home3.path().join("config.json"), r#"{}"#).unwrap();
+    let ctx = make_ctx_with_home(&ws, Some(&home3.path().to_string_lossy()));
+    let resp = handler
+        .handle_cmd("overview", None, &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp["global"]["enabled"], true);
 }
 
 #[tokio::test]

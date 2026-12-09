@@ -240,7 +240,11 @@ pub fn make_request(id: &str, method: &str, params: Value) -> Value {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionOutcome {
     Allowed,
+    /// 编辑器给出明确否定裁决（reject / cancelled）——真实用户决定。
     Denied,
+    /// 未获得用户决定（超时 / 编辑器断连 / 响应不可解析）——失败关闭。
+    /// BUG-20261210-004：与显式拒绝区分，审计归因不得伪造用户动作。
+    FailClosed,
 }
 
 /// 在飞的 permission 请求登记表（server 持有；响应帧按 JSON-RPC id 回灌）。
@@ -280,12 +284,13 @@ impl PendingPermissions {
         rx
     }
 
-    /// server 收到响应帧时路由。`result=None`（error 响应/丢帧）按拒绝。
+    /// server 收到响应帧时路由。`result=None`（error 响应/丢帧）按失败关闭
+    /// （BUG-20261210-004：无用户决定 ≠ 用户拒绝）。
     /// 返回 false = 无人等待（迟到/未知 id，诚实丢弃）。
     pub fn resolve(&self, rpc_id: &str, result: Option<&Value>) -> bool {
         let outcome = result
             .and_then(parse_permission_outcome)
-            .unwrap_or(PermissionOutcome::Denied);
+            .unwrap_or(PermissionOutcome::FailClosed);
         if let Some(tx) = self
             .inner
             .lock()
@@ -356,17 +361,18 @@ impl PermissionGate {
             // 客户端已断开：登记表同步自清（同族——register 先于 send，
             // 失败早退不摘条目就是泄漏）。
             self.pending.resolve(&rpc_id, None);
-            return PermissionOutcome::Denied;
+            return PermissionOutcome::FailClosed;
         }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(outcome)) => outcome,
-            // 超时 / oneshot 发送端已 drop（登记表被清）/ 接收失败 → 拒绝。
+            // 超时 / oneshot 发送端已 drop（登记表被清）/ 接收失败 → 失败
+            // 关闭（BUG-20261210-004：未获用户决定 ≠ 用户拒绝）。
             // 失败臂摘除自身 rpc_id（复用
-            // resolve 的 remove 路径，传 None = 结果 Denied、sender 丢弃）——
-            // 否则编辑器侧从不回帧时超时条目滞留登记表恒久泄漏。
+            // resolve 的 remove 路径，传 None = 结果 FailClosed、sender 丢弃）
+            // ——否则编辑器侧从不回帧时超时条目滞留登记表恒久泄漏。
             _ => {
                 self.pending.resolve(&rpc_id, None);
-                PermissionOutcome::Denied
+                PermissionOutcome::FailClosed
             }
         }
     }
@@ -442,16 +448,30 @@ impl nemesis_security::auditor::ApprovalManager for AcpApprovalManager {
             })
         });
         // 裁决记账（幂等条件更新；失败 warn 不阻断——裁决已生效）。
+        // BUG-20261210-006：台账状态对齐 web/channel 超时臂口径——FailClosed
+        // （未获用户决策）归 Expired + note 留真实归因 + decided_by "timeout"；
+        // 显式拒绝仍归 Denied（journal 头注释钦定「超时归 Expired」）。
         if let Some(j) = self.journal.as_ref() {
-            let decision = match outcome {
-                PermissionOutcome::Allowed => {
-                    nemesis_types::approval_journal::ApprovalDecision::Approved
-                }
-                PermissionOutcome::Denied => {
-                    nemesis_types::approval_journal::ApprovalDecision::Denied
-                }
+            let (decision, note, decided_by) = match outcome {
+                PermissionOutcome::Allowed => (
+                    nemesis_types::approval_journal::ApprovalDecision::Approved,
+                    None,
+                    "acp-editor",
+                ),
+                PermissionOutcome::Denied => (
+                    nemesis_types::approval_journal::ApprovalDecision::Denied,
+                    None,
+                    "acp-editor",
+                ),
+                PermissionOutcome::FailClosed => (
+                    nemesis_types::approval_journal::ApprovalDecision::Expired,
+                    Some(format!(
+                        "编辑器 {timeout_secs}s 预算内无决策，fail-closed 自动拒绝"
+                    )),
+                    "timeout",
+                ),
             };
-            if let Err(e) = j.record_decision(request_id, decision, None, "acp-editor") {
+            if let Err(e) = j.record_decision(request_id, decision, note.as_deref(), decided_by) {
                 tracing::warn!(
                     "[AcpApproval] approval journal decision record failed for {request_id}: {e}"
                 );
@@ -465,6 +485,14 @@ impl nemesis_security::auditor::ApprovalManager for AcpApprovalManager {
             PermissionOutcome::Denied => nemesis_security::auditor::ApprovalVerdict {
                 approved: false,
                 note: Some("user rejected via editor (ACP)".to_string()),
+            },
+            // BUG-20261210-004：超时/断连/不可解析归因「未获用户裁决」，
+            // 不伪造「user rejected」——对齐 web/channel 桥的 timed out 话术。
+            PermissionOutcome::FailClosed => nemesis_security::auditor::ApprovalVerdict {
+                approved: false,
+                note: Some(format!(
+                    "no user decision from editor within {timeout_secs}s budget (fail-closed)"
+                )),
             },
         })
     }
