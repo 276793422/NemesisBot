@@ -1,5 +1,5 @@
 //! 汇报包渲染测试：六节齐备 / 空项目诚实缺席 / 确认过的规格不进替决
-//! 清单 / 复核清单聚合。
+//! 清单 / 复核清单聚合 / 全臂人控字段消毒（BUG-20261210-010）。
 
 use super::*;
 use crate::assignment::Actor;
@@ -299,4 +299,84 @@ fn table_cell_survives_newline_and_carriage_return_title() {
     assert_eq!(rows, 2, "标题换行/回车不得拆行：{report}");
     assert!(report.contains("第一行 第二行"));
     assert!(report.contains("回车行 尾"));
+}
+
+/// BUG-20261210-010：汇报包渲染除 done 表（036 已钉）外全部六节此前零
+/// 消毒——project.name / issue.title / assumptions / summary / origin
+/// 等人控字段直插 markdown：换行拆行破节、`|` 破表、与固定文案撞形。
+/// 上游可达性：create_project 只查 trim 非空（store.rs），触点 payload /
+/// human_input 为自由 JSON。回归锁：所有臂经 cell()（md_table_cell）——
+/// `|` 转义 `\|`、`\n`/`\r` 折空格，报告行结构不被拆坏。
+#[test]
+fn wrapup_sanitizes_all_user_controlled_interpolations() {
+    let store = temp_store("sanitize");
+    // H1 项目名 + 单据标题 + 系统备注：竖线 + 换行。
+    let project = make_project(&store, "恶|意\n项目名");
+    let issue = make_issue(&store, "标|题\n第二行", project.id);
+    mark_done(&store, issue.id);
+    system_comment(&store, issue.id, "备注|A\n备注B");
+
+    // 规格触点超时直通：assumptions 载荷 + human_input.origin（复核清单
+    // 素材）均带竖线 + 换行。
+    let spec = hang_tp(
+        &store,
+        issue.id,
+        project.id,
+        crate::models::TouchpointKind::Spec,
+        r#"{"version":"v1","spec":"草案","assumptions":["假|设\n第二条"],"distilled":true}"#,
+    );
+    store
+        .transition_touchpoint(
+            spec.id,
+            crate::models::TouchpointStatus::TimeoutDefaulted,
+            r#"{"default_action":"proceed_with_draft","origin":"unattended|x\ny"}"#,
+        )
+        .unwrap();
+
+    // 原型触点：summary 载荷带竖线 + 换行（迷路报告素材）。
+    hang_tp(
+        &store,
+        issue.id,
+        project.id,
+        crate::models::TouchpointKind::Prototype,
+        r#"{"version":1,"machine_gate":"pass","summary":"摘要|A\n摘要B","report":"{}"}"#,
+    );
+
+    let report = render_project_report(&store, project.id, &[]).unwrap();
+
+    // H1 单行且已消毒（`|` 转义 + 换行折叠）。
+    let h1 = report.lines().next().unwrap();
+    assert_eq!(h1, "# 项目汇报包：恶\\|意 项目名", "H1 项目名须消毒：{h1}");
+
+    // done 表行恰好 1 行（标题换行不拆表）；备注列消毒。
+    let table_rows = report.lines().filter(|l| l.starts_with("| NB-")).count();
+    assert_eq!(table_rows, 1, "done 表行不得被标题/备注换行拆开：{report}");
+    assert!(
+        report.contains("备注\\|A 备注B"),
+        "系统备注须消毒：{report}"
+    );
+
+    // 假设清单/迷路报告的标题行恰好各 1 行；条目与摘要消毒。
+    let titled = report.lines().filter(|l| l.starts_with("**NB-")).count();
+    assert_eq!(titled, 2, "替决/迷路标题行不得被标题换行拆开：{report}");
+    assert!(
+        report.contains("假\\|设 第二条"),
+        "假设条目须消毒：{report}"
+    );
+    assert!(
+        report.contains("摘要\\|A 摘要B"),
+        "评审摘要须消毒：{report}"
+    );
+
+    // 行为闸 + 复核清单条目恰好各 1 行（闸行含消毒标题；复核行含消毒
+    // origin）。
+    let bullets = report.lines().filter(|l| l.starts_with("- NB-")).count();
+    assert_eq!(
+        bullets, 2,
+        "闸/复核条目不得被标题或 origin 换行拆开：{report}"
+    );
+    assert!(
+        report.contains("origin=unattended\\|x y"),
+        "复核 origin 须消毒：{report}"
+    );
 }

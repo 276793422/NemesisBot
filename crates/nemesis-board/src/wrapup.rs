@@ -38,7 +38,7 @@ pub fn render_project_report(
 
     let ts = chrono::Local::now().format("%Y-%m-%d %H:%M");
     let mut out = String::new();
-    let _ = writeln!(out, "# 项目汇报包：{}", project.name);
+    let _ = writeln!(out, "# 项目汇报包：{}", cell(&project.name));
     let _ = writeln!(out, "\n> 生成于 {ts}（系统自动聚合，LLM 零参与）");
 
     render_done_section(store, &issues, &mut out);
@@ -123,13 +123,18 @@ fn render_assumptions_section(store: &BoardStore, issues: &[Issue], out: &mut St
             continue;
         };
         any = true;
-        let _ = writeln!(out, "**{} {}**（超时按草案直通发车）", i.number, i.title);
+        let _ = writeln!(
+            out,
+            "**{} {}**（超时按草案直通发车）",
+            i.number,
+            cell(&i.title)
+        );
         let assumptions = payload_strings(&tp.payload, "assumptions");
         if assumptions.is_empty() {
             let _ = writeln!(out, "- （蒸馏无显式假设——草案即全部决定）");
         } else {
             for (n, a) in assumptions.iter().enumerate() {
-                let _ = writeln!(out, "{}. {}", n + 1, a.trim());
+                let _ = writeln!(out, "{}. {}", n + 1, cell(a.trim()));
             }
         }
         let _ = writeln!(out);
@@ -157,7 +162,7 @@ fn render_lost_section(store: &BoardStore, issues: &[Issue], out: &mut String) {
             continue;
         };
         any = true;
-        let _ = writeln!(out, "**{} {}**", i.number, i.title);
+        let _ = writeln!(out, "**{} {}**", i.number, cell(&i.title));
         let vetoes = tps
             .iter()
             .filter(|t| t.kind == TouchpointKind::Prototype)
@@ -179,7 +184,7 @@ fn render_lost_section(store: &BoardStore, issues: &[Issue], out: &mut String) {
         }
         match payload_str(&tp.payload, "summary") {
             Some(s) if !s.trim().is_empty() => {
-                let _ = writeln!(out, "- 评审摘要：{}", trunc(&s, SUMMARY_TRUNC));
+                let _ = writeln!(out, "- 评审摘要：{}", cell(&trunc(&s, SUMMARY_TRUNC)));
             }
             _ => {
                 let _ = writeln!(out, "- 评审摘要：触点载荷无摘要（诚实缺席）");
@@ -238,7 +243,13 @@ fn render_gate_section(store: &BoardStore, issues: &[Issue], out: &mut String) {
         if vetoes > 0 {
             parts.push(format!("否决 {vetoes} 次"));
         }
-        let _ = writeln!(out, "- {} {}：{}", i.number, i.title, parts.join("；"));
+        let _ = writeln!(
+            out,
+            "- {} {}：{}",
+            i.number,
+            cell(&i.title),
+            parts.join("；")
+        );
     }
     if !any {
         let _ = writeln!(out, "（本项目的单据无行为闸记录——未启用规格/原型触点。）");
@@ -286,9 +297,10 @@ fn render_review_section(store: &BoardStore, issues: &[Issue], out: &mut String)
                     let origin = payload_str(&tp.human_input, "origin")
                         .unwrap_or_else(|| "timeout".to_string());
                     entries.push(format!(
-                        "- {}：{}触点超时按默认流转（origin={origin}）",
+                        "- {}：{}触点超时按默认流转（origin={}）",
                         i.number,
-                        kind_label(tp.kind)
+                        kind_label(tp.kind),
+                        cell(&origin)
                     ));
                 }
                 TouchpointStatus::VetoedLocal | TouchpointStatus::VetoedSpec => {
