@@ -280,9 +280,12 @@ pub fn rules() -> Vec<(&'static str, Rule)> {
         ),
         (
             "nemesis-workflow-core",
+            // BUG-20261210-011（2026-12-10）：seal.rs（环节封存）落盘锚点文件
+            // 走 nemesis-path 的路径工具；1bb631268 引入依赖时漏登记本矩阵。
             Rule::Only(&[
                 "nemesis-board",
                 "nemesis-config",
+                "nemesis-path",
                 "nemesis-prompts",
                 "nemesis-taskstore",
                 "nemesis-utils",
